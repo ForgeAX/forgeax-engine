@@ -802,8 +802,9 @@ function tryBindMaterialGroup1(
     return false;
   }
   const materialHandle = extractMaterialHandleFromBindingValues(values);
-  if (materialHandle === undefined) return false;
-  bindMaterialGroup1Resources(b, materialHandle, compiledProg, live, frame, res, registry);
+  const onlyDefaultKeys = Object.keys(values).every((k) => k === 'group' || k === 'material');
+  if (materialHandle === undefined && !onlyDefaultKeys) return false;
+  bindMaterialGroup1Resources(b, materialHandle ?? 0, compiledProg, live, frame, res, registry);
   return true;
 }
 

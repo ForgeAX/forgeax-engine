@@ -1550,7 +1550,7 @@ export interface BakeCookInput {
 
 /**
  * The `modeling-bake` NativeCooker: decodes a `bakeSources` entry, runs the bake job on
- * the bundled Rust/WASM kernel (one run per distinct base, detail and settings; later maps of the
+ * the TS backend (one run per distinct base, detail and settings; later maps of the
  * same bake reuse it) and returns the map as an ordinary texture payload. An optional
  * row executor shares bakeMapsParallel's exact kernel and returns asynchronously;
  * that path retains the per-cooker map memo, while job ByteCache reuse stays serial. A failed bake

@@ -4,17 +4,19 @@
 //! - `@group(0) @binding(0)`: `var<uniform> view` (dynamic offset into `frame_uniform_buffer`)
 //! - `@group(1) @binding(0)`: `var<uniform> material` (per-material UBO, updated in-place on `param_dirty`)
 //! - `@group(2) @binding(0)`: `var<storage, read> scene_objects: array<SceneObjectGpu>` (96B/row, coalesced dirty-range sync)
-//! - `@group(2) @binding(1)`: `var<storage, read> scene_lights: array<SceneLightGpu>` (64B/light)
+//! - `@group(2) @binding(1)`: `var<storage, read> scene_lights: array<SceneLightGpu>` (`LIGHT_GPU_BYTES` per light, packed by `kernel-core::light_bvh`)
+//! - `@group(2) @binding(14)`: `var<storage, read> scene_light_tree: array<LightTreeNode>` (32B/node point-query tree)
 //! - `@group(3) @binding(0)`: `var<storage, read> instance_rows: array<u32>` (sorted/instanced row indirection)
 
 use crate::types::{NativeCustomMaterialBinding, NativeCustomMaterialLayoutEntry};
 use forgeax_render_kernel_core::pso::VIEW_UNIFORM_SLOT_STRIDE;
-use forgeax_render_kernel_core::scene::{LightRecord, RetainedRenderScene};
+use forgeax_render_kernel_core::light_bvh::{LightGpuTable, LIGHT_GPU_BYTES};
+use forgeax_render_kernel_core::scene::RetainedRenderScene;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
 pub const SCENE_OBJECT_STRIDE_BYTES: usize = 96; // mat4x4<f32> (64B) + params0 vec4 (16B) + params1 vec4 (16B)
-pub const SCENE_LIGHT_STRIDE_BYTES: usize = 64; // 4 x vec4<f32>
+pub const SCENE_LIGHT_STRIDE_BYTES: usize = LIGHT_GPU_BYTES;
 const VIEW_BINDING_SIZE: u64 = VIEW_UNIFORM_SLOT_STRIDE as u64;
 
 /// Packed 96-byte per-object GPU row (`world` + `params0` + `params1`).
@@ -24,16 +26,6 @@ struct SceneObjectGpu {
     world: [f32; 16],
     params0: [f32; 4],
     params1: [f32; 4],
-}
-
-/// Packed 64-byte per-light GPU record matching `LightRecord`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SceneLightGpu {
-    position_range: [f32; 4],
-    direction_intensity: [f32; 4],
-    color_outer_cos: [f32; 4],
-    meta: [u32; 4], // [kind, cast_shadow, cascade_count, layer_mask]
 }
 
 #[inline]
@@ -88,20 +80,6 @@ fn pack_object_row(scene: &RetainedRenderScene, row: usize) -> SceneObjectGpu {
     }
 }
 
-fn pack_light(l: &LightRecord) -> SceneLightGpu {
-    SceneLightGpu {
-        position_range: [l.position[0], l.position[1], l.position[2], l.range],
-        direction_intensity: [l.direction[0], l.direction[1], l.direction[2], l.intensity],
-        color_outer_cos: [l.color[0], l.color[1], l.color[2], l.outer_cone_cos],
-        meta: [
-            l.kind as u32,
-            u32::from(l.cast_shadow),
-            l.cascade_count as u32,
-            l.layer_mask,
-        ],
-    }
-}
-
 fn as_byte_slice<T>(slice: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
 }
@@ -131,6 +109,8 @@ pub struct Scene4BglState {
     batch_region_base: u32,
     scene_lights_buf: wgpu::Buffer,
     scene_lights_cap: usize,
+    scene_light_tree_buf: wgpu::Buffer,
+    scene_light_tree_cap_bytes: usize,
     skin_joints_buf: wgpu::Buffer,
     skin_joints_cap: usize,
     _default_white_tex: wgpu::Texture,
@@ -163,7 +143,7 @@ pub struct Scene4BglState {
     last_synced_object_count: usize,
     lights_buf_initialized: bool,
     staging_objects: Vec<SceneObjectGpu>,
-    staging_lights: Vec<SceneLightGpu>,
+    light_table: LightGpuTable,
     dirty_scratch: Vec<u32>,
     last_instance_rows: Vec<u32>,
 }
@@ -331,6 +311,16 @@ impl Scene4BglState {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -379,6 +369,13 @@ impl Scene4BglState {
         let scene_lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.scene-lights"),
             size: (scene_lights_cap * SCENE_LIGHT_STRIDE_BYTES) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let scene_light_tree_cap_bytes = 32usize * 32;
+        let scene_light_tree_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kernel.4bgl.scene-light-tree"),
+            size: scene_light_tree_cap_bytes as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -585,6 +582,7 @@ impl Scene4BglState {
             &bgl_mesh_scene,
             &scene_objects_buf,
             &scene_lights_buf,
+            &scene_light_tree_buf,
             &default_shadow_view,
             &shadow_sampler,
             &skin_joints_buf,
@@ -626,6 +624,8 @@ impl Scene4BglState {
             batch_region_base: scene_objects_cap_rows as u32,
             scene_lights_buf,
             scene_lights_cap,
+            scene_light_tree_buf,
+            scene_light_tree_cap_bytes,
             skin_joints_buf,
             skin_joints_cap,
             _default_white_tex: default_white_tex,
@@ -656,7 +656,7 @@ impl Scene4BglState {
             last_synced_object_count: usize::MAX,
             lights_buf_initialized: false,
             staging_objects: Vec::with_capacity(256),
-            staging_lights: Vec::with_capacity(16),
+            light_table: LightGpuTable::new(),
             dirty_scratch: Vec::with_capacity(256),
             last_instance_rows: Vec::with_capacity(1024),
         }
@@ -687,6 +687,7 @@ impl Scene4BglState {
         layout: &wgpu::BindGroupLayout,
         objects_buf: &wgpu::Buffer,
         lights_buf: &wgpu::Buffer,
+        light_tree_buf: &wgpu::Buffer,
         shadow_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
         skin_joints_buf: &wgpu::Buffer,
@@ -730,6 +731,10 @@ impl Scene4BglState {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(backdrop_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: light_tree_buf.as_entire_binding(),
+                },
             ],
         })
     }
@@ -746,6 +751,7 @@ impl Scene4BglState {
             &self.bgl_mesh_scene,
             &self.scene_objects_buf,
             &self.scene_lights_buf,
+            &self.scene_light_tree_buf,
             shadow_view,
             &self.shadow_sampler,
             &self.skin_joints_buf,
@@ -1293,35 +1299,47 @@ impl Scene4BglState {
             }
         }
 
-        // Sync lights buffer only when lights actually changed or buffer reallocated.
-        let light_count = scene.lights.len();
-        let mut lights_reallocated = false;
-        if light_count > self.scene_lights_cap {
-            let mut cap = self.scene_lights_cap.max(16);
-            while cap < light_count {
-                cap *= 2;
+        // Repack light rows and rebuild the light tree only when the light table changed.
+        if scene.lights_dirty || !self.lights_buf_initialized {
+            self.light_table.rebuild(&scene.lights);
+            let light_count = scene.lights.len();
+            if light_count > self.scene_lights_cap {
+                let mut cap = self.scene_lights_cap.max(16);
+                while cap < light_count {
+                    cap *= 2;
+                }
+                self.scene_lights_buf.destroy();
+                self.scene_lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("kernel.4bgl.scene-lights"),
+                    size: (cap * SCENE_LIGHT_STRIDE_BYTES) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.scene_lights_cap = cap;
+                mesh_scene_bg_dirty = true;
             }
-            self.scene_lights_buf.destroy();
-            self.scene_lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kernel.4bgl.scene-lights"),
-                size: (cap * SCENE_LIGHT_STRIDE_BYTES) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.scene_lights_cap = cap;
-            mesh_scene_bg_dirty = true;
-            lights_reallocated = true;
-        }
-        if (scene.lights_dirty || lights_reallocated || !self.lights_buf_initialized) && light_count > 0 {
-            self.staging_lights.clear();
-            for l in &scene.lights {
-                self.staging_lights.push(pack_light(l));
+            let tree_bytes = self.light_table.nodes().len();
+            if tree_bytes > self.scene_light_tree_cap_bytes {
+                let mut cap = self.scene_light_tree_cap_bytes.max(32 * 32);
+                while cap < tree_bytes {
+                    cap *= 2;
+                }
+                self.scene_light_tree_buf.destroy();
+                self.scene_light_tree_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("kernel.4bgl.scene-light-tree"),
+                    size: cap as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.scene_light_tree_cap_bytes = cap;
+                mesh_scene_bg_dirty = true;
             }
-            staging.push(&self.scene_lights_buf, 0, as_byte_slice(&self.staging_lights));
+            if light_count > 0 {
+                staging.push(&self.scene_lights_buf, 0, self.light_table.rows());
+            }
+            staging.push(&self.scene_light_tree_buf, 0, self.light_table.nodes());
             scene.lights_dirty = false;
             self.lights_buf_initialized = true;
-        } else if light_count == 0 {
-            scene.lights_dirty = false;
         }
 
         // Sync GPU skinning joint palette storage buffer (`@group(2) @binding(4)`).
@@ -1386,6 +1404,7 @@ impl Scene4BglState {
                 &self.bgl_mesh_scene,
                 &self.scene_objects_buf,
                 &self.scene_lights_buf,
+                &self.scene_light_tree_buf,
                 &self.default_shadow_view,
                 &self.shadow_sampler,
                 &self.skin_joints_buf,
@@ -1486,6 +1505,7 @@ impl Scene4BglState {
                 &self.bgl_mesh_scene,
                 &self.scene_objects_buf,
                 &self.scene_lights_buf,
+                &self.scene_light_tree_buf,
                 &self.default_shadow_view,
                 &self.shadow_sampler,
                 &self.skin_joints_buf,

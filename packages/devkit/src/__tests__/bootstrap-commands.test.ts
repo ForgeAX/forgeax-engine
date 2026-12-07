@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   chmod,
   cp,
@@ -20,7 +19,7 @@ import { UI_AUTHORING_PROFILE } from '@forgeax/engine-ui/authoring';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { doctorCommand, initCommand, newCommand } from '../bootstrap-commands.js';
-import { MINIMUM_SUPPORTED_PNPM, pnpmVersionAtLeast } from '../sdk-bootstrap.js';
+import { MINIMUM_SUPPORTED_PNPM, pnpmVersionAtLeast } from '../engine-bootstrap.js';
 import { installPackAuthorDependencies } from './fixtures/pack-author-dependencies.js';
 
 describe('pnpm support range', () => {
@@ -36,7 +35,7 @@ describe('pnpm support range', () => {
 
 const originalPath = process.env.PATH;
 const originalPnpmEntry = process.env.npm_execpath;
-const originalSdkRoot = process.env.FORGEAX_SDK_ROOT;
+const originalAuthoringRoot = process.env.FORGEAX_ENGINE_AUTHORING_ROOT;
 const originalInstallState = process.env.FORGEAX_TEST_INSTALL_STATE;
 const originalFailFirstInstall = process.env.FORGEAX_TEST_FAIL_FIRST_INSTALL;
 const originalNpmConfigOffline = process.env.npm_config_offline;
@@ -44,37 +43,39 @@ const temporaryRoots: string[] = [];
 
 interface SdkFixture {
   readonly root: string;
+  readonly authoringRoot: string;
   readonly template: string;
   readonly installState: string;
   readonly bin: string;
 }
 
-async function sdkFixture(failFirstInstall = true, withStore = true): Promise<SdkFixture> {
+async function sdkFixture(failFirstInstall = true): Promise<SdkFixture> {
   const temporaryRoot = await mkdtemp(resolve(tmpdir(), 'forgeax-devkit-new-'));
   temporaryRoots.push(temporaryRoot);
-  const root = resolve(temporaryRoot, 'sdk');
-  await mkdir(root);
-  const template = resolve(root, 'templates', 'empty');
-  const fullTemplate = resolve(root, 'templates', 'game-3d');
+  const root = resolve(temporaryRoot, 'engine');
+  const authoringRoot = resolve(root, 'authoring');
+  await mkdir(authoringRoot, { recursive: true });
+  await writeFile(
+    resolve(root, 'package.json'),
+    '{"name":"@forgeax/engine","version":"0.0.0-test"}\n',
+  );
+  const template = resolve(authoringRoot, 'templates', 'empty');
+  const fullTemplate = resolve(authoringRoot, 'templates', 'game-3d');
   const bin = resolve(root, 'bin');
   const installState = resolve(root, 'install-state');
   await mkdir(template, { recursive: true });
   await mkdir(resolve(template, 'src', '__tests__'), { recursive: true });
   await mkdir(fullTemplate, { recursive: true });
-  if (withStore) await mkdir(resolve(root, 'store', 'pnpm'), { recursive: true });
   await mkdir(bin, { recursive: true });
   const skillText = '# Test skill\n\nUse the ForgeAX test skill.\n';
-  await mkdir(resolve(root, 'skills', 'forgeax-engine-test'), { recursive: true });
-  await writeFile(resolve(root, 'skills', 'forgeax-engine-test', 'SKILL.md'), skillText);
+  await mkdir(resolve(authoringRoot, 'skills', 'forgeax-engine-test'), { recursive: true });
+  await writeFile(resolve(authoringRoot, 'skills', 'forgeax-engine-test', 'SKILL.md'), skillText);
   await writeFile(
-    resolve(root, 'sdk-manifest.json'),
+    resolve(authoringRoot, 'engine-authoring.json'),
     `${JSON.stringify({
-      schemaVersion: '1.12.0',
-      viewCommit: 'view-test',
-      sdkVersion: '0.0.0-test',
+      engineVersion: '0.0.0-test',
       engineCommit: 'test',
-      requirements: { node: '>=22.13.0', pnpm: '12.15.0', pnpmStoreFormat: 'v11' },
-      capabilities: [],
+      requirements: { node: '>=22.13.0', pnpm: '12.15.0', pnpmStoreFormat: 'registry' },
       packages: [],
       templates: [
         { id: 'empty', root: 'templates/empty' },
@@ -88,19 +89,7 @@ async function sdkFixture(failFirstInstall = true, withStore = true): Promise<Sd
           byteCount: Buffer.byteLength(skillText),
         },
       ],
-    })}\n`,
-  );
-  await mkdir(resolve(root, '.forgeax'), { recursive: true });
-  await writeFile(
-    resolve(root, '.forgeax', 'sdk-init.json'),
-    `${JSON.stringify({
-      schemaVersion: '2.0.0',
-      sdkVersion: '0.0.0-test',
-      engineCommit: 'test',
-      pnpm: '12.15.0',
-      node: process.versions.node,
-      platform: process.platform,
-      arch: process.arch,
+      artifacts: [],
     })}\n`,
   );
   await writeFile(
@@ -182,37 +171,12 @@ async function sdkFixture(failFirstInstall = true, withStore = true): Promise<Sd
     await writeFile(pnpm, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(pnpmScript)} "$@"\n`);
     await chmod(pnpm, 0o755);
   }
-  const toolchain = resolve(root, 'toolchain/cli-runtime');
-  const runtime = resolve(root, '.forgeax/cli-runtime');
-  await mkdir(toolchain, { recursive: true });
-  await mkdir(runtime, { recursive: true });
-  const hash = createHash('sha256');
-  for (const name of ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']) {
-    await cp(resolve(template, name), resolve(toolchain, name));
-    await cp(resolve(template, name), resolve(runtime, name));
-    hash.update(await readFile(resolve(toolchain, name)));
-  }
-  await mkdir(resolve(runtime, 'node_modules/@forgeax/engine/dist/bin'), { recursive: true });
-  await writeFile(
-    resolve(runtime, 'node_modules/@forgeax/engine/dist/bin/forgeax.mjs'),
-    'export {};',
-  );
-  const view = resolve(runtime, 'node_modules/@forgeax/view');
-  await mkdir(view, { recursive: true });
-  await writeFile(
-    resolve(view, 'package.json'),
-    JSON.stringify({ name: '@forgeax/view', exports: { './host.pack.json': './host.pack.json' } }),
-  );
-  await writeFile(resolve(view, 'host.pack.json'), '{}');
-  const state = JSON.parse(await readFile(resolve(root, '.forgeax/sdk-init.json'), 'utf8'));
-  state.toolInputsDigest = hash.digest('hex');
-  await writeFile(resolve(root, '.forgeax/sdk-init.json'), JSON.stringify(state));
-  process.env.FORGEAX_SDK_ROOT = root;
+  process.env.FORGEAX_ENGINE_AUTHORING_ROOT = authoringRoot;
   process.env.FORGEAX_TEST_INSTALL_STATE = installState;
   process.env.FORGEAX_TEST_FAIL_FIRST_INSTALL = failFirstInstall ? '1' : '0';
   process.env.PATH = `${bin}${process.platform === 'win32' ? ';' : ':'}${originalPath ?? ''}`;
   process.env.npm_config_offline = 'true';
-  return { root, template, installState, bin };
+  return { root, authoringRoot, template, installState, bin };
 }
 
 async function writeLocalEngine(root: string, version = '1.0.0'): Promise<string> {
@@ -299,7 +263,7 @@ async function localDoctorFixture(engineVersion = '1.0.0'): Promise<{
   await rm(resolve(sdk.template, 'pnpm-lock.yaml'));
   await writeFile(
     resolve(sdk.root, 'pnpm-workspace.yaml'),
-    'packages:\n  - templates/*\n  - packages/*\n',
+    'packages:\n  - authoring/templates/*\n  - packages/*\n',
   );
   await writeFile(
     resolve(sdk.root, 'package.json'),
@@ -311,11 +275,11 @@ async function localDoctorFixture(engineVersion = '1.0.0'): Promise<{
       "lockfileVersion: '9.0'",
       'importers:',
       '  .: {}',
-      '  templates/empty:',
+      '  authoring/templates/empty:',
       '    dependencies:',
       '      shared-runtime:',
       '        specifier: workspace:*',
-      '        version: link:../../packages/shared-runtime',
+      '        version: link:../../../packages/shared-runtime',
       '  packages/shared-runtime: {}',
       '',
     ].join('\n'),
@@ -328,7 +292,7 @@ async function localDoctorFixture(engineVersion = '1.0.0'): Promise<{
   await writeWorkspaceInstallState(
     sdk.root,
     [sdk.root, sdk.template, workspacePackage],
-    ['templates/*', 'packages/*'],
+    ['authoring/templates/*', 'packages/*'],
   );
   return { sdk, engine, workspacePackage };
 }
@@ -355,7 +319,7 @@ async function addFileDirectoryDependency(sdk: SdkFixture): Promise<string> {
   const manifest = JSON.parse(await readFile(resolve(sdk.template, 'package.json'), 'utf8')) as {
     dependencies: Record<string, string>;
   };
-  manifest.dependencies['file-runtime'] = 'file:../../file-only/file-runtime';
+  manifest.dependencies['file-runtime'] = 'file:../../../file-only/file-runtime';
   await writeFile(resolve(sdk.template, 'package.json'), JSON.stringify(manifest));
   await writeFile(
     resolve(sdk.root, 'pnpm-lock.yaml'),
@@ -363,14 +327,14 @@ async function addFileDirectoryDependency(sdk: SdkFixture): Promise<string> {
       "lockfileVersion: '9.0'",
       'importers:',
       '  .: {}',
-      '  templates/empty:',
+      '  authoring/templates/empty:',
       '    dependencies:',
       '      file-runtime:',
-      '        specifier: file:../../file-only/file-runtime',
+      '        specifier: file:../../../file-only/file-runtime',
       '        version: file:file-only/file-runtime',
       '      shared-runtime:',
       '        specifier: workspace:*',
-      '        version: link:../../packages/shared-runtime',
+      '        version: link:../../../packages/shared-runtime',
       '  packages/shared-runtime: {}',
       'packages:',
       '  file-runtime@file:file-only/file-runtime:',
@@ -383,7 +347,7 @@ async function addFileDirectoryDependency(sdk: SdkFixture): Promise<string> {
   await writeWorkspaceInstallState(
     sdk.root,
     [sdk.root, sdk.template, resolve(sdk.root, 'packages', 'shared-runtime')],
-    ['templates/*', 'packages/*'],
+    ['authoring/templates/*', 'packages/*'],
   );
   return installed;
 }
@@ -420,11 +384,11 @@ async function addRegistryEngineDependency(
       "lockfileVersion: '9.0'",
       'importers:',
       '  .: {}',
-      '  templates/empty:',
+      '  authoring/templates/empty:',
       '    dependencies:',
       '      shared-runtime:',
       '        specifier: workspace:*',
-      '        version: link:../../packages/shared-runtime',
+      '        version: link:../../../packages/shared-runtime',
       "      '@forgeax/engine':",
       '        specifier: 1.0.0',
       '        version: 1.0.0',
@@ -435,7 +399,7 @@ async function addRegistryEngineDependency(
   await writeWorkspaceInstallState(
     sdk.root,
     [sdk.root, sdk.template, resolve(sdk.root, 'packages', 'shared-runtime')],
-    ['templates/*', 'packages/*'],
+    ['authoring/templates/*', 'packages/*'],
   );
 }
 
@@ -448,7 +412,7 @@ async function stagingEntries(parent: string, target: string): Promise<string[]>
 afterEach(async () => {
   process.env.PATH = originalPath;
   process.env.npm_execpath = originalPnpmEntry;
-  process.env.FORGEAX_SDK_ROOT = originalSdkRoot;
+  process.env.FORGEAX_ENGINE_AUTHORING_ROOT = originalAuthoringRoot;
   process.env.FORGEAX_TEST_INSTALL_STATE = originalInstallState;
   process.env.FORGEAX_TEST_FAIL_FIRST_INSTALL = originalFailFirstInstall;
   process.env.npm_config_offline = originalNpmConfigOffline;
@@ -459,9 +423,9 @@ afterEach(async () => {
 
 describe('newCommand', () => {
   it('gives a CLI without authoring resources an Engine installation route before creating files', async () => {
-    const root = await mkdtemp(resolve(tmpdir(), 'forgeax-missing-sdk-'));
+    const root = await mkdtemp(resolve(tmpdir(), 'forgeax-missing-engine-'));
     temporaryRoots.push(root);
-    process.env.FORGEAX_SDK_ROOT = resolve(root, 'missing-sdk');
+    process.env.FORGEAX_ENGINE_AUTHORING_ROOT = resolve(root, 'missing-engine');
     const target = resolve(root, 'game');
 
     const result = await newCommand({ root: target, template: 'game-3d' });
@@ -469,7 +433,7 @@ describe('newCommand', () => {
     expect(result).toMatchObject({
       ok: false,
       error: {
-        code: 'sdk-context-missing',
+        code: 'engine-context-missing',
         hint: expect.stringContaining('Install @forgeax/engine globally'),
       },
     });
@@ -490,80 +454,7 @@ describe('newCommand', () => {
     }
   });
 
-  it('requires one SDK-root init before creating a game', async () => {
-    const sdk = await sdkFixture(false);
-    await rm(resolve(sdk.root, '.forgeax', 'sdk-init.json'));
-
-    const result = await newCommand({
-      root: resolve(sdk.root, '..', 'uninitialized-game'),
-      template: 'empty',
-    });
-
-    expect(result).toEqual({
-      ok: false,
-      error: expect.objectContaining({ code: 'sdk-not-initialized' }),
-    });
-    await expect(readdir(resolve(sdk.root, '..', 'uninitialized-game'))).rejects.toMatchObject({
-      code: 'ENOENT',
-    });
-  });
-
-  it('rejects a partial tool runtime even when installation exits successfully', async () => {
-    const sdk = await sdkFixture(false);
-    await rm(resolve(sdk.root, '.forgeax/sdk-init.json'));
-    await rm(resolve(sdk.root, '.forgeax/cli-runtime/node_modules/@forgeax/view'), {
-      recursive: true,
-    });
-    const result = await initCommand({ root: sdk.root });
-    expect(result).toMatchObject({ ok: false, error: { code: 'sdk-init-failed' } });
-    await expect(readFile(resolve(sdk.root, '.forgeax/sdk-init.json'))).rejects.toMatchObject({
-      code: 'ENOENT',
-    });
-  });
-
-  it('initializes the SDK closure once at the SDK root', async () => {
-    const sdk = await sdkFixture(false);
-    await rm(resolve(sdk.root, '.forgeax', 'sdk-init.json'));
-
-    const result = await initCommand({ root: sdk.root });
-
-    expect(result).toEqual({
-      ok: true,
-      value: expect.objectContaining({
-        root: sdk.root,
-        sdkVersion: '0.0.0-test',
-        store: 'offline',
-        onboarding: {
-          read: [
-            resolve(sdk.root, 'AGENTS.md'),
-            resolve(sdk.root, 'skills/forgeax-engine-sdk/SKILL.md'),
-          ],
-          templateSelection: {
-            required: true,
-            available: ['empty', 'game-3d'],
-          },
-        },
-      }),
-    });
-    expect(
-      JSON.parse(await readFile(resolve(sdk.root, '.forgeax', 'sdk-init.json'), 'utf8')),
-    ).toEqual(
-      expect.objectContaining({
-        schemaVersion: '2.0.0',
-        sdkVersion: '0.0.0-test',
-        engineCommit: 'test',
-        pnpm: '12.15.0',
-      }),
-    );
-    expect(await readFile(`${sdk.installState}.args`, 'utf8')).toContain(
-      '--side-effects-cache=true\n',
-    );
-    expect(await readFile(`${sdk.installState}.args`, 'utf8')).not.toContain(
-      '--config.pm-on-fail=ignore\n',
-    );
-  });
-
-  it.each(['root', 'nested'] as const)('refuses an SDK-owned %s target', async (scope) => {
+  it.each(['root', 'nested'] as const)('refuses an Engine-owned %s target', async (scope) => {
     const sdk = await sdkFixture(false);
     const targetRoot = scope === 'root' ? sdk.root : resolve(sdk.root, 'games', 'game');
 
@@ -572,10 +463,10 @@ describe('newCommand', () => {
     expect(result).toEqual({
       ok: false,
       error: {
-        code: 'project-target-inside-sdk',
+        code: 'project-target-inside-engine',
         expected: 'forgeax project new target to be outside the Engine installation',
         hint: 'Choose a sibling directory or an absolute path outside the Engine installation.',
-        detail: { root: targetRoot, sdkRoot: sdk.root },
+        detail: { root: targetRoot, engineRoot: sdk.authoringRoot },
       },
     });
     if (scope === 'nested') {
@@ -620,7 +511,6 @@ describe('newCommand', () => {
       verifyDepsBeforeRun: 'install',
       frozenLockfile: true,
       enableGlobalVirtualStore: false,
-      storeDir: await realpath(resolve(sdk.root, 'store', 'pnpm')),
     });
     expect(JSON.parse(await readFile(resolve(targetRoot, 'forge.json'), 'utf8'))).toEqual({
       id: target,
@@ -640,9 +530,6 @@ describe('newCommand', () => {
     );
     expect(await readFile(`${sdk.installState}.args`, 'utf8')).not.toContain(
       '--config.pm-on-fail=ignore\n',
-    );
-    expect(await readFile(`${sdk.installState}.args`, 'utf8')).toContain(
-      '--config.trust-lockfile=true\n',
     );
     expect(await readFile(`${sdk.installState}.ci`, 'utf8')).toBe('true\n');
     expect(await readFile(`${sdk.installState}.cwd`, 'utf8')).toBe(
@@ -669,9 +556,9 @@ describe('newCommand', () => {
     expect(await stagingEntries(dirname(targetRoot), targetRoot)).toEqual([]);
   });
 
-  it('contains malformed SDK manifest JSON and retries new and init in-process', async () => {
+  it('contains malformed Engine authoring manifest JSON and retries new and init in-process', async () => {
     const sdk = await sdkFixture(false);
-    const manifestPath = resolve(sdk.root, 'sdk-manifest.json');
+    const manifestPath = resolve(sdk.authoringRoot, 'engine-authoring.json');
     const validManifest = await readFile(manifestPath, 'utf8');
     const newRoot = resolve(sdk.root, '..', 'malformed-new-game');
     const initRoot = resolve(sdk.root, '..', 'malformed-init-game');
@@ -736,7 +623,6 @@ describe('newCommand', () => {
       verifyDepsBeforeRun: 'install',
       frozenLockfile: true,
       enableGlobalVirtualStore: false,
-      storeDir: await realpath(resolve(sdk.root, 'store', 'pnpm')),
     });
     expect(await stagingEntries(dirname(newRoot), newRoot)).toEqual([]);
   });
@@ -760,7 +646,7 @@ describe('newCommand', () => {
     });
   });
 
-  it('requires an explicit template and selects each named SDK template', async () => {
+  it('requires an explicit template and selects each named Engine template', async () => {
     const sdk = await sdkFixture(false);
     const defaultRoot = resolve(sdk.root, '..', 'default-game');
     const fullRoot = resolve(sdk.root, '..', 'full-game');
@@ -775,7 +661,7 @@ describe('newCommand', () => {
 
     expect(requiredResult).toEqual({
       ok: false,
-      error: expect.objectContaining({ code: 'sdk-template-required' }),
+      error: expect.objectContaining({ code: 'engine-template-required' }),
     });
     expect(defaultResult).toEqual({
       ok: true,
@@ -784,14 +670,14 @@ describe('newCommand', () => {
         onboarding: {
           read: [
             resolve(defaultRoot, 'AGENTS.md'),
-            resolve(defaultRoot, 'skills/forgeax-engine-sdk/SKILL.md'),
+            resolve(defaultRoot, 'skills/forgeax-engine-authoring/SKILL.md'),
           ],
           next: {
             cwd: defaultRoot,
             argv: ['pnpm', 'exec', 'forgeax', 'help', '--tree', '--json'],
           },
         },
-        sdkUpdate: { status: 'skipped', currentVersion: '0.0.0-test', reason: 'offline' },
+        engineUpdate: { status: 'skipped', currentVersion: '0.0.0-test', reason: 'offline' },
       }),
     });
     expect(JSON.parse(await readFile(resolve(defaultRoot, 'forge.json'), 'utf8'))).toEqual(
@@ -812,12 +698,12 @@ describe('newCommand', () => {
     );
     expect(missingResult).toEqual({
       ok: false,
-      error: expect.objectContaining({ code: 'sdk-template-not-found' }),
+      error: expect.objectContaining({ code: 'engine-template-not-found' }),
     });
   });
 
-  it('uses the registry when the npm carrier omits its offline store', async () => {
-    const sdk = await sdkFixture(false, false);
+  it('installs template dependencies from the registry without frozen lockfile', async () => {
+    const sdk = await sdkFixture(false);
     const targetRoot = resolve(sdk.root, '..', 'online-game');
 
     const result = await newCommand({ root: targetRoot, template: 'empty' });
@@ -827,7 +713,7 @@ describe('newCommand', () => {
       value: expect.objectContaining({ template: 'empty' }),
     });
     expect(await readFile(`${sdk.installState}.args`, 'utf8')).toContain(
-      'install\n--frozen-lockfile\n--ignore-scripts\n',
+      'install\n--no-frozen-lockfile\n--ignore-scripts\n',
     );
   });
 
@@ -1255,12 +1141,15 @@ describe('doctorCommand', () => {
     const lock = await readFile(lockPath, 'utf8');
     await writeFile(
       lockPath,
-      lock.replace('link:../../packages/shared-runtime', 'link:../../packages/different-runtime'),
+      lock.replace(
+        'link:../../../packages/shared-runtime',
+        'link:../../../packages/different-runtime',
+      ),
     );
     await writeWorkspaceInstallState(
       sdk.root,
       [sdk.root, sdk.template, workspacePackage, otherPackage],
-      ['templates/*', 'packages/*'],
+      ['authoring/templates/*', 'packages/*'],
     );
 
     const result = await doctorCommand({ root: sdk.template });
@@ -1338,7 +1227,7 @@ describe('doctorCommand', () => {
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
       dependencies: Record<string, string>;
     };
-    manifest.dependencies['file-runtime'] = 'file:../../file-only/file-runtime.tgz';
+    manifest.dependencies['file-runtime'] = 'file:../../../file-only/file-runtime.tgz';
     await writeFile(manifestPath, JSON.stringify(manifest));
     await writeFile(
       resolve(sdk.root, 'pnpm-lock.yaml'),
@@ -1346,14 +1235,14 @@ describe('doctorCommand', () => {
         "lockfileVersion: '9.0'",
         'importers:',
         '  .: {}',
-        '  templates/empty:',
+        '  authoring/templates/empty:',
         '    dependencies:',
         '      file-runtime:',
-        '        specifier: file:../../file-only/file-runtime.tgz',
+        '        specifier: file:../../../file-only/file-runtime.tgz',
         '        version: file:file-only/file-runtime.tgz',
         '      shared-runtime:',
         '        specifier: workspace:*',
-        '        version: link:../../packages/shared-runtime',
+        '        version: link:../../../packages/shared-runtime',
         '  packages/shared-runtime: {}',
         '',
       ].join('\n'),
@@ -1361,7 +1250,7 @@ describe('doctorCommand', () => {
     await writeWorkspaceInstallState(
       sdk.root,
       [sdk.root, sdk.template, resolve(sdk.root, 'packages', 'shared-runtime')],
-      ['templates/*', 'packages/*'],
+      ['authoring/templates/*', 'packages/*'],
     );
 
     const result = await doctorCommand({ root: sdk.template });

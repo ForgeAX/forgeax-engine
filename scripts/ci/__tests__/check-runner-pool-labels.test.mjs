@@ -247,3 +247,38 @@ test('rejects a GitHub-hosted selector in a workflow-run monitor', () => {
   assert.equal(result.workflowRun, true);
   assert.match(result.errors[0], /post-merge job must use a self-hosted runner/);
 });
+
+test('allows manual engine release workflows to package offline zips on hosted macOS and Windows only', () => {
+  const valid = checkWorkflowText(
+    [
+      'name: Engine Development Release',
+      'on:',
+      '  workflow_dispatch:',
+      'jobs:',
+      '  release:',
+      '    runs-on: [self-hosted, Linux, X64, heavy]',
+      '  offline-bundles:',
+      '    strategy:',
+      '      matrix:',
+      '        include:',
+      '          - runner: \'"macos-15"\'',
+      '          - runner: \'"windows-2022"\'',
+      ['    runs-on: $', '{{ fromJSON(matrix.runner) }}'].join(''),
+    ].join('\n'),
+    'engine-development-release.yml',
+  );
+  assert.deepEqual(valid.errors, []);
+
+  const invalidLinux = checkWorkflowText(
+    [
+      'name: Engine Development Release',
+      'on:',
+      '  workflow_dispatch:',
+      'jobs:',
+      '  release:',
+      '    runs-on: ubuntu-latest',
+    ].join('\n'),
+    'engine-development-release.yml',
+  );
+  assert.match(invalidLinux.errors[0], /GitHub-hosted Linux is disabled/);
+});

@@ -256,13 +256,13 @@ test('packaging without a build cannot relabel unverified bytes with current sou
   }
 });
 
-test('SDK and Browser use the standard source paths without a compiled profile prerequisite', () => {
-  const sdk = readFileSync('scripts/forgeax/build-sdk.mjs', 'utf8');
+test('Engine pack and Browser use the standard source paths without a compiled profile prerequisite', () => {
+  const pack = readFileSync('scripts/forgeax/pack-engine.mjs', 'utf8');
   const engine = readFileSync('scripts/build.mjs', 'utf8');
   const browser = readFileSync('scripts/ci/run-split-vitest-browser.mjs', 'utf8');
   const sourceProducer = readFileSync('scripts/build-shared-inputs.mjs', 'utf8');
-  assert.match(sdk, /\['build:engine'\]/);
-  assert.doesNotMatch(sdk, /prepare-shader-release-inputs|--compiled-shaders/);
+  assert.match(pack, /\['build:engine'\]/);
+  assert.doesNotMatch(pack, /prepare-shader-release-inputs|--compiled-shaders/);
   assert.doesNotMatch(engine, /prepare-shader-release-inputs\.mjs['"]|restoreCoreBaseShader/);
   assert.doesNotMatch(browser, /prepare-shader-release-inputs|point-ssao/);
   assert.match(

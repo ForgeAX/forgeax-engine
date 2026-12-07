@@ -4,6 +4,8 @@ import { NativeBridge } from './native-bridge.js';
 import type { NativeHostSpi } from './spi.js';
 import { createNativeIndexedDB, NativeLocalStorage } from './storage-idb.js';
 import { createNativeOpfsStorage } from './storage-opfs.js';
+import { readVfsAssetWithFallback } from './web-host/media.js';
+import { NativeCSS, patchAbortSignalStatics } from './web-host/web-globals.js';
 import { NativeWorkerPool } from './worker-pool.js';
 
 export interface InstallNativeGlobalsOptions {
@@ -120,6 +122,12 @@ export function installNativeGlobals(options: InstallNativeGlobalsOptions): Inst
   // structuredClone backed by lossless V8 serializer/deserializer
   define('structuredClone', (value: unknown) => spi.deserialize(spi.serialize(value)));
 
+  // Standard W3C CSSOM CSS namespace (CSS.escape / CSS.supports) & AbortSignal.timeout/any
+  if (typeof g.CSS === 'undefined') {
+    define('CSS', NativeCSS);
+  }
+  patchAbortSignalStatics(g);
+
   // CompressionStream / DecompressionStream ("gzip") backed by Layer 1 flate2 / SPI
   if (typeof ReadableStream !== 'undefined' && typeof WritableStream !== 'undefined') {
     define(
@@ -206,11 +214,11 @@ export function installNativeGlobals(options: InstallNativeGlobalsOptions): Inst
       typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const isRemote = /^https?:\/\//i.test(url);
     if (!isRemote) {
-      const rel = url.replace(/^\.?\//, '').split('?')[0] ?? '';
-      if (!spi.assetExists(rel)) {
+      const rel = url.replace(/^\.?\//, '').split(/[?#]/)[0] ?? '';
+      const bytes = readVfsAssetWithFallback(spi, rel);
+      if (!bytes) {
         return new Response(null, { status: 404, statusText: 'Not Found' });
       }
-      const bytes = spi.readAsset(rel);
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
       return new Response(copy.buffer, { status: 200, statusText: 'OK' });

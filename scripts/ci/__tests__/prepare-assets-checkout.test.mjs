@@ -298,7 +298,7 @@ test('ci-core prepares exact asset inputs for a clean checkout without submodule
 });
 
 test('CI asset consumers use recoverable hydration', () => {
-  for (const path of ['ci.yml', 'sdk-pr-preflight.yml', 'ci-focus.yml']) {
+  for (const path of ['ci.yml', 'ci-focus.yml']) {
     const workflow = readFileSync(resolve('.github/workflows', path), 'utf8');
     assert.doesNotMatch(workflow, /^\s+submodules: (?:recursive|true)$/m);
     const jobs = workflow.split(/\n(?= {2}[a-zA-Z0-9_-]+:\n)/);

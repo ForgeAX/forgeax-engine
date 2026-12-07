@@ -34,7 +34,7 @@ it('forwards real Engine catalogue values and failures through ToolApi, broker a
     await writeFile(join(project, 'package.json'), '{}');
     const outfile = join(root, 'catalogue.mjs');
     await build({
-      entryPoints: [resolve(import.meta.dirname, '../../../packages/devkit/src/project-catalogue-tools.ts')],
+      entryPoints: [resolve(import.meta.dirname, '../../../packages/devkit/src/known-projects.ts')],
       bundle: true, platform: 'node', format: 'esm', outfile,
       plugins: [{ name: 'installed-catalogue-dependencies', setup(builder) {
         builder.onResolve({ filter: /^[^./]/ }, async ({ path, resolveDir, pluginData }) => {

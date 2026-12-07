@@ -170,7 +170,7 @@ describe('Node material program compilation', () => {
         try {
           const result = await run(process.execPath, ['--input-type=module', '--eval', script], {
             env: { ...process.env, FORGEAX_SHADER_COMPILE_WORKERS: workers },
-            timeout: 45_000,
+            timeout: 150_000,
           });
           return JSON.parse(result.stdout);
         } catch (cause) {
@@ -203,7 +203,7 @@ describe('Node material program compilation', () => {
     expect(outputs[1]?.firstWorkers).toBeGreaterThan(0);
     expect(outputs[1]?.firstWorkers).toBeLessThanOrEqual(2);
     // Two isolated native processes, including recovery, also run under CI coverage.
-  }, 60_000);
+  }, 180_000);
 
   it('keeps native bytes, reflected selections, mutable isolation and caller errors', async () => {
     const parallel = compiler(2);

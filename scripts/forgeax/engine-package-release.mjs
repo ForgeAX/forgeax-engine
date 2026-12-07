@@ -8,6 +8,7 @@ import { basename, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { checkEngineAuthoringPackageSize } from './engine-authoring-package.mjs';
+import { streamFile, waitForNpmPublications } from './engine-package-lib.mjs';
 import { exportRepository, repositoryProducerDigest } from './export-repository.mjs';
 import { assertChannelAdvance, assertRcAboveStable, releasePolicy } from './release-policy.mjs';
 import {
@@ -20,7 +21,6 @@ import {
   verifyExportFiles,
   verifyMirrorTransport,
 } from './repository-mirror.mjs';
-import { streamFile, waitForNpmPublications } from './sdk-lib.mjs';
 
 const execFile = promisify(execute);
 const name = '@forgeax/engine';
@@ -52,7 +52,7 @@ async function packageArchive(directory, version, source) {
     manifest.name !== name ||
     manifest.version !== version ||
     authoring.engineCommit !== source ||
-    authoring.sdkVersion !== version ||
+    authoring.engineVersion !== version ||
     receipt.ok !== true ||
     receipt.package !== name ||
     receipt.version !== version ||

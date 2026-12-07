@@ -1296,6 +1296,8 @@ export interface ExtractedFrame {
   readonly lightFunctionAtlasSettings?:
     | import('./components/light-function').LightFunctionAtlasSettingsData
     | undefined;
+  /** The World's active-camera selection, in source entities; a receiver World selects the same. */
+  readonly activeCamera?: import('./systems/active-camera').ActiveCamera | undefined;
   /** Resource-owner environment facts selected once at the extract boundary. */
   readonly environment: EnvironmentFrame | undefined;
   /** False when the resource-owner world failed environment/fog selection. */

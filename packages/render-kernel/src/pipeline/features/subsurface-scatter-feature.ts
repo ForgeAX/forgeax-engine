@@ -1,6 +1,7 @@
 // Separable Screen-Space Subsurface Scattering (SSSS) KernelRenderFeature on KernelRenderGraph:
 //   - Two-pass depth- and normal-aware bilateral diffusion (horizontal + vertical)
-//   - RGB dual-lobe scatter profile (red channel diffuses further than green/blue for skin/wax/jade)
+//   - RGB dual-lobe scatter profile gated by non-metallic G-Buffer diffuse albedo so pure emission
+//     channels (albedo == 0) and metallic conductors (metallic == 1) remain untouched
 //   - Preserves sharp depth silhouettes and skips background/sky pixels cleanly
 // Executes identically across Dawn WebGPU, Native Rust wgpu, and Browser WebGL2 WASM.
 
@@ -21,7 +22,7 @@ struct SssUniforms {
   dir_params: vec4<f32>,
   // xyz: RGB scatter profile weights (normalized 0..1 per channel), w: depthThreshold
   profile_depth: vec4<f32>,
-  // x: enabled, y: maxRoughness, z: width, w: height
+  // x: enabled, y: hasGbufMask (1 when t_diffuse/t_metal_rough bound), z: width, w: height
   flags: vec4<f32>,
 };
 
@@ -40,9 +41,11 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
 @group(0) @binding(1) var t_color: texture_2d<f32>;
 @group(0) @binding(2) var t_depth: ${depthType};
 @group(0) @binding(3) var t_normal: texture_2d<f32>;
+@group(0) @binding(4) var t_diffuse: texture_2d<f32>;
+@group(0) @binding(5) var t_metal_rough: texture_2d<f32>;
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_subsurface(in: VsOut) -> @location(0) vec4<f32> {
   let c_dims = vec2<i32>(textureDimensions(t_color, 0));
   let cp = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
   let center_col = textureLoad(t_color, cp, 0);
@@ -58,6 +61,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return center_col;
   }
 
+  let use_gbuf = u_sss.flags.y > 0.5;
+  var c_mask = vec3<f32>(1.0);
+  if (use_gbuf) {
+    let g_dims = vec2<i32>(textureDimensions(t_diffuse, 0));
+    let gp = clamp(vec2<i32>(in.uv * vec2<f32>(g_dims)), vec2<i32>(0), g_dims - vec2<i32>(1));
+    let c_alb = textureLoad(t_diffuse, gp, 0).rgb;
+    let c_mr = textureLoad(t_metal_rough, gp, 0);
+    c_mask = clamp(c_alb * (1.0 - c_mr.x), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (max(c_mask.x, max(c_mask.y, c_mask.z)) <= 1e-4) {
+      return center_col;
+    }
+  }
+
   let n_dims = vec2<i32>(textureDimensions(t_normal, 0));
   let np = clamp(vec2<i32>(in.uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
   let center_n = textureLoad(t_normal, np, 0).xyz;
@@ -67,7 +83,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let profile = max(u_sss.profile_depth.xyz, vec3<f32>(0.08));
   let depth_sigma = max(u_sss.profile_depth.w, 1e-4);
 
-  var acc = center_col.rgb;
+  var delta_acc = vec3<f32>(0.0);
   var weight_sum = vec3<f32>(1.0);
   let taps = array<f32, 6>(-3.0, -2.0, -1.0, 1.0, 2.0, 3.0);
 
@@ -84,18 +100,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let s_np = clamp(vec2<i32>(s_uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
     let sample_n = textureLoad(t_normal, s_np, 0).xyz;
 
+    var pair_mask = c_mask;
+    if (use_gbuf) {
+      let g_dims = vec2<i32>(textureDimensions(t_diffuse, 0));
+      let s_gp = clamp(vec2<i32>(s_uv * vec2<f32>(g_dims)), vec2<i32>(0), g_dims - vec2<i32>(1));
+      let s_alb = textureLoad(t_diffuse, s_gp, 0).rgb;
+      let s_mr = textureLoad(t_metal_rough, s_gp, 0);
+      let s_mask = clamp(s_alb * (1.0 - s_mr.x), vec3<f32>(0.0), vec3<f32>(1.0));
+      pair_mask = min(c_mask, s_mask);
+    }
+
     let d_diff = abs(sample_d - center_d) / depth_sigma;
     let depth_w = exp(-d_diff * d_diff);
     let n_w = select(1.0, clamp(dot(normalize(center_n), normalize(sample_n)), 0.0, 1.0), dot(center_n, center_n) > 1e-4 && dot(sample_n, sample_n) > 1e-4);
     let dist_norm = abs(k) / 3.0;
     let rgb_gauss = exp(-(dist_norm * dist_norm) / max(profile * profile * 0.65, vec3<f32>(0.01)));
-    let w = rgb_gauss * depth_w * (0.25 + 0.75 * n_w);
+    let w = rgb_gauss * depth_w * (0.25 + 0.75 * n_w) * pair_mask;
     let sample_col = textureLoad(t_color, sp, 0).rgb;
-    acc = acc + sample_col * w;
+    delta_acc = delta_acc + (sample_col - center_col.rgb) * w;
     weight_sum = weight_sum + w;
   }
 
-  let diffused = acc / max(weight_sum, vec3<f32>(1e-4));
+  let diffused = center_col.rgb + delta_acc / max(weight_sum, vec3<f32>(1e-4));
   let out_rgb = mix(center_col.rgb, diffused, clamp(u_sss.dir_params.w, 0.0, 1.0));
   return vec4<f32>(max(out_rgb, vec3<f32>(0.0)), center_col.a);
 }
@@ -126,7 +152,7 @@ export interface SubsurfaceScatterKernelFeatureHandle {
 
 /**
  * Creates a Separable Screen-Space Subsurface Scattering `KernelRenderFeature` over
- * `KernelRenderGraph` reading `sceneColor`, `sceneDepth`, and G-Buffer normals.
+ * `KernelRenderGraph` reading `sceneColor`, `sceneDepth`, and G-Buffer normals/albedo/metallic.
  */
 export function createSubsurfaceScatterKernelFeature(
   assets: KernelAssetApi,
@@ -138,23 +164,29 @@ export function createSubsurfaceScatterKernelFeature(
   const shaderRes = assets.registerShaderProgram({
     code: buildSubsurfaceScatterWgsl(false),
     vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
+    fragmentEntryPoint: 'fs_subsurface',
     layoutFamilyId: 0,
     colorFormats: [hdrFormat],
-    label: `${featureName}.pass`,
+    label: 'forgeax::engine-subsurface-diffusion',
   });
   if (!shaderRes.ok) return shaderRes;
-  const msaaRes = assets.registerShaderProgram({
-    code: buildSubsurfaceScatterWgsl(true),
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    label: `${featureName}.pass.msaa`,
-  });
 
   const passShader: ShaderProgramId = shaderRes.value;
-  const passMsaaShader: ShaderProgramId = msaaRes.ok ? msaaRes.value : passShader;
+  let passMsaaShader: ShaderProgramId | undefined;
+  const resolveShader = (sampleCount: number): ShaderProgramId => {
+    if (sampleCount !== 4) return passShader;
+    if (passMsaaShader !== undefined) return passMsaaShader;
+    const msaaRes = assets.registerShaderProgram({
+      code: buildSubsurfaceScatterWgsl(true),
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_subsurface',
+      layoutFamilyId: 0,
+      colorFormats: [hdrFormat],
+      label: 'forgeax::engine-subsurface-diffusion.msaa',
+    });
+    passMsaaShader = msaaRes.ok ? msaaRes.value : passShader;
+    return passMsaaShader;
+  };
 
   const uboH = new Float32Array(12);
   const uboHBytes = new Uint8Array(uboH.buffer);
@@ -167,6 +199,7 @@ export function createSubsurfaceScatterKernelFeature(
     out: Float32Array,
     dx: number,
     dy: number,
+    hasGbufMask: boolean,
     frame: KernelStandardPipelineFrame,
   ): void => {
     const profile = params.profileRgb ?? [1.0, 0.45, 0.28];
@@ -179,7 +212,7 @@ export function createSubsurfaceScatterKernelFeature(
     out[6] = profile[2];
     out[7] = params.depthThreshold ?? 0.015;
     out[8] = params.active ? 1.0 : 0.0;
-    out[9] = 1.0;
+    out[9] = hasGbufMask ? 1.0 : 0.0;
     out[10] = frame.width;
     out[11] = frame.height;
   };
@@ -193,59 +226,63 @@ export function createSubsurfaceScatterKernelFeature(
       if (targets.sceneDepth === undefined || gbufNormal === undefined) {
         return ok(undefined);
       }
+      const gbufDiffuse = targets.extras?.gbufDiffuse;
+      const gbufMetalRough = targets.extras?.gbufMetalRough;
+      const hasGbufMask = gbufDiffuse !== undefined && gbufMetalRough !== undefined;
       const srcColor = targets.currentColor ?? targets.sceneColor;
+      const diffuseRef = gbufDiffuse ?? srcColor;
+      const mrRef = gbufMetalRough ?? srcColor;
       const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
       const midRes = builder.createTexture(`${featureName}.horiz`, { format: hdrFormat });
       if (!midRes.ok) return midRes;
       const outRes = builder.createTexture(`${featureName}.output`, { format: hdrFormat });
       if (!outRes.ok) return outRes;
 
+      const extraReads = hasGbufMask ? [diffuseRef, mrRef] : [];
       let bgH = 0;
       const passH = builder.addRasterPass(`${featureName}.h`, {
-        reads: [srcColor, depthView, gbufNormal],
+        reads: [srcColor, depthView, gbufNormal, ...extraReads],
         colorAttachments: [
           { target: midRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
         ],
         prepare: (frame, res) => {
-          packPassUbo(uboH, 1, 0, frame);
+          packPassUbo(uboH, 1, 0, hasGbufMask, frame);
           const slice = res.writeUniform(uboHBytes);
           const b = res.beginBindingSet();
           b.bindUniformSlice(0, slice.offset, slice.length);
           res.bindTexture(b, 1, srcColor);
           res.bindTexture(b, 2, depthView);
           res.bindTexture(b, 3, gbufNormal);
+          res.bindTexture(b, 4, diffuseRef);
+          res.bindTexture(b, 5, mrRef);
           bgH = b.finish();
         },
         encode: (pass, frame) => {
-          pass.drawFullscreen(
-            frame.sampleCount === 4 ? passMsaaShader : passShader,
-            bgH as BindingSetId,
-          );
+          pass.drawFullscreen(resolveShader(frame.sampleCount), bgH as BindingSetId);
         },
       });
       if (!passH.ok) return passH;
 
       let bgV = 0;
       const passV = builder.addRasterPass(`${featureName}.v`, {
-        reads: [midRes.value, depthView, gbufNormal],
+        reads: [midRes.value, depthView, gbufNormal, ...extraReads],
         colorAttachments: [
           { target: outRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
         ],
         prepare: (frame, res) => {
-          packPassUbo(uboV, 0, 1, frame);
+          packPassUbo(uboV, 0, 1, hasGbufMask, frame);
           const slice = res.writeUniform(uboVBytes);
           const b = res.beginBindingSet();
           b.bindUniformSlice(0, slice.offset, slice.length);
           res.bindTexture(b, 1, midRes.value);
           res.bindTexture(b, 2, depthView);
           res.bindTexture(b, 3, gbufNormal);
+          res.bindTexture(b, 4, diffuseRef);
+          res.bindTexture(b, 5, mrRef);
           bgV = b.finish();
         },
         encode: (pass, frame) => {
-          pass.drawFullscreen(
-            frame.sampleCount === 4 ? passMsaaShader : passShader,
-            bgV as BindingSetId,
-          );
+          pass.drawFullscreen(resolveShader(frame.sampleCount), bgV as BindingSetId);
         },
       });
       if (!passV.ok) return passV;

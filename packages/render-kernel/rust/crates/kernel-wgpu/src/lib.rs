@@ -28,6 +28,8 @@ pub use android_policy::{
 pub use android_policy::{probe_adapter_info, run_one_frame_selftest};
 pub use executor::WgpuKernelExecutor;
 #[cfg(not(target_arch = "wasm32"))]
+pub use executor::set_wgsl_harvest_dir;
+#[cfg(not(target_arch = "wasm32"))]
 pub use pipeline_cache::{resolve_pipeline_cache_dir, set_pipeline_cache_dir};
 #[cfg(not(target_arch = "wasm32"))]
 pub use present_mode::{
@@ -37,6 +39,7 @@ pub use present_mode::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use spirv_cache::{
     clear_aot_spirv_packs, register_aot_spirv_pack_bytes, set_aot_spirv_pack_path,
+    set_aot_spirv_pack_path_opt,
     CachedSpirvPair, SpirvCacheKey, SpirvCacheStats, SpirvPackArchive, SpirvPackBuilder,
     SpirvPackError, SpirvPackHeader, SpirvTargetProfile,
 };
@@ -486,6 +489,8 @@ struct SceneLightGpu {
   direction_intensity: vec4<f32>,
   color_outer_cos: vec4<f32>,
   flags_meta: vec4<u32>,
+  extra: vec4<f32>,
+  source_ext: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_view: ViewUniform;
@@ -728,6 +733,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         for f in [1.0f32, 1.0, 1.0, 0.0] {
             payload.extend_from_slice(&f.to_le_bytes()); // color + pad
+        }
+        for f in [0.0f32; 8] {
+            payload.extend_from_slice(&f.to_le_bytes()); // extra + source extent
         }
 
         let baseline = pack_fxk1(1, 1, 0, DELTA_FLAG_BASELINE, 3, &payload);

@@ -18,6 +18,8 @@ Scale parameters are query-string values (`cubes`, `pointLights`, `spotLights`) 
 http://127.0.0.1:5207/?cubes=1000&pointLights=8&spotLights=8
 ```
 
+`movingLights=1` (`PERF_MOVING_LIGHTS=1` for the comparison script) moves every punctual light each frame, in both engines, with the same motion. It is not part of the fingerprint; the comparison output records it in `config`.
+
 `smoke` drives the same built app contract through Dawn-node and records the post-spawn query oracle, frame progress, processed-cube count, renderer errors, raw frame samples, and a complete CPU `ProfileCapture`. `smoke:browser` drives the Vite dev-server front door and records screenshot/readback plus browser errors. Neither smoke is an optimization claim.
 
 ## Physical benchmark entry and manifest

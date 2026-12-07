@@ -17,7 +17,7 @@ import { completeCommand, failCommand } from './types.js';
 
 export const ENGINE_BINDING_SCHEMA_VERSION = '1.0.0' as const;
 
-export type EngineBindingMode = 'sdk' | 'local';
+export type EngineBindingMode = 'installed' | 'local';
 
 export interface EngineBinding {
   readonly schemaVersion: typeof ENGINE_BINDING_SCHEMA_VERSION;
@@ -64,7 +64,7 @@ export interface EngineStatusReport {
     readonly version: string | null;
     readonly entry: string | null;
     readonly built: boolean;
-    readonly source: 'sdk' | 'local' | 'unresolved';
+    readonly source: 'installed' | 'local' | 'unresolved';
   };
   readonly workspace: EngineWorkspaceStatus | null;
   readonly projectDependencies: 'registry' | 'workspace' | 'mixed' | 'none';
@@ -105,7 +105,7 @@ function parseBinding(value: unknown, path: string): CommandResult<EngineBinding
     return failCommand(
       'engine-binding-version-unsupported',
       `engine-binding.json schemaVersion ${ENGINE_BINDING_SCHEMA_VERSION}`,
-      'Upgrade the SDK or remove the stale binding with forgeax project engine unlink.',
+      'Upgrade @forgeax/engine or remove the stale binding with forgeax project engine unlink.',
       { path, schemaVersion: candidate.schemaVersion ?? null },
     );
   if (typeof candidate.path !== 'string' || candidate.path.length === 0)
@@ -329,7 +329,7 @@ async function readManifest(path: string): Promise<PackageManifest> {
   return value as PackageManifest;
 }
 
-/** Enumerate Engine packages in a source checkout or staged SDK closure. */
+/** Enumerate Engine packages in a local Engine checkout. */
 export async function* enginePackageManifests(packageRoot: string) {
   for (const entry of await readdir(packageRoot, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
@@ -415,7 +415,7 @@ async function inspectEnginePackages<T>(
       return failCommand(
         'engine-workspace-empty',
         'the local Engine workspace to contain @forgeax/engine packages',
-        'Pass the Engine repository or its source/engine SDK directory.',
+        'Pass a local ForgeAX Engine checkout directory.',
         { root, packageRoot },
       );
     return completeCommand(packages);
@@ -484,7 +484,7 @@ function projectDependencyMode(
   return workspace ? (registry ? 'mixed' : 'workspace') : registry ? 'registry' : 'none';
 }
 
-async function sdkResolution(root: string): Promise<EngineStatusReport['resolved']> {
+async function installedResolution(root: string): Promise<EngineStatusReport['resolved']> {
   const packageJson = resolve(root, 'node_modules', '@forgeax', 'engine', 'package.json');
   try {
     const manifest = await readManifest(packageJson);
@@ -495,7 +495,7 @@ async function sdkResolution(root: string): Promise<EngineStatusReport['resolved
       version: typeof manifest.version === 'string' ? manifest.version : null,
       entry,
       built: entry !== null && (await pathExists(entry)),
-      source: 'sdk',
+      source: 'installed',
     };
   } catch {
     return { root: null, version: null, entry: null, built: false, source: 'unresolved' };
@@ -522,7 +522,7 @@ export async function engineStatusCommand(
       schemaVersion: ENGINE_BINDING_SCHEMA_VERSION,
       root: facts.value.root,
       binding,
-      mode: binding === null ? 'sdk' : 'local',
+      mode: binding === null ? 'installed' : 'local',
       resolved,
       workspace,
       projectDependencies,
@@ -534,8 +534,8 @@ export async function engineStatusCommand(
       ...(diagnostic === undefined ? {} : { diagnostic }),
     });
   if (binding === null) {
-    const resolved = await sdkResolution(facts.value.root);
-    return status(resolved, null, resolved.source === 'sdk' && resolved.built, [
+    const resolved = await installedResolution(facts.value.root);
+    return status(resolved, null, resolved.source === 'installed' && resolved.built, [
       'pnpm install',
       'forgeax project check',
     ]);
@@ -576,7 +576,7 @@ export async function engineUseLocalCommand(
     return failCommand(
       'engine-binding-path-missing',
       'forgeax project engine use-local <engine-directory>',
-      'Pass the local Engine repository or SDK source directory.',
+      'Pass the local Engine repository directory.',
     );
   let localPath: string;
   try {
@@ -585,7 +585,7 @@ export async function engineUseLocalCommand(
     return failCommand(
       'engine-workspace-missing',
       'the local Engine directory to exist',
-      'Pass an existing Engine repository or SDK source directory.',
+      'Pass an existing local Engine repository directory.',
       {
         path: resolve(root, options.path),
         reason: cause instanceof Error ? cause.message : String(cause),
@@ -626,7 +626,7 @@ export async function engineDoctorCommand(
   if (status.value.diagnostic !== undefined) return { ok: false, error: status.value.diagnostic };
   if (!status.value.healthy)
     return failCommand(
-      status.value.mode === 'local' ? 'engine-local-build-missing' : 'engine-sdk-unresolved',
+      status.value.mode === 'local' ? 'engine-local-build-missing' : 'engine-installed-unresolved',
       'the selected Engine binding to resolve to built packages',
       status.value.mode === 'local'
         ? 'Run pnpm build:engine in the selected Engine checkout, then rerun forgeax project engine check.'

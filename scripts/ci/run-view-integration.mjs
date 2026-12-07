@@ -56,9 +56,8 @@ const steps = [
     'node',
     [
       '--test',
-      'scripts/forgeax/__tests__/sdk-view.test.mjs',
-      'scripts/forgeax/__tests__/sdk-source.test.mjs',
-      'scripts/forgeax/__tests__/sdk-stage.test.mjs',
+      'scripts/forgeax/__tests__/engine-view.test.mjs',
+      'scripts/forgeax/__tests__/engine-stage.test.mjs',
     ],
   ],
   ['contracts', 'node', ['scripts/ci/verify-view-dependency-identity.mjs']],

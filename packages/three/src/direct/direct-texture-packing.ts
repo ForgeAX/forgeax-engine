@@ -56,6 +56,8 @@ export interface DirectTextureEntry {
   textureId: TextureId;
   version: number;
   external: boolean;
+  /** True when the GPU texture was created by `uploadExternalTexturePixels` and must be destroyed on evict/GC. */
+  owned?: boolean | undefined;
   isDepthTexture: boolean;
   mipLevelCount?: number | undefined;
   lastCheckedEpoch: number;
@@ -64,10 +66,18 @@ export interface DirectTextureEntry {
 export interface DirectEnvCubemapEntry {
   readonly key: string;
   readonly textureId: TextureId;
+  readonly faceSize?: number | undefined;
   readonly mipCount: number;
   readonly prefiltered: boolean;
   readonly version: number;
   readonly owned: boolean;
+}
+
+export interface ResolvedDirectEnvCubemap {
+  readonly textureId: TextureId;
+  readonly faceSize?: number | undefined;
+  readonly mipCount: number;
+  readonly prefiltered: boolean;
 }
 
 function expandRowToRgba8(
@@ -1163,6 +1173,64 @@ function bakeEquirectU8ToCubemapRgb32f(
   return out;
 }
 
+function upsampleCubemapBilinearRgb32f(
+  src: Float32Array,
+  srcDim: number,
+  dstDim: number,
+): Float32Array {
+  const out = new Float32Array(6 * dstDim * dstDim * 3);
+  const scale = srcDim / dstDim;
+  const maxIdx = srcDim - 1;
+  for (let face = 0; face < 6; face++) {
+    const srcFace = face * srcDim * srcDim * 3;
+    const dstFace = face * dstDim * dstDim * 3;
+    for (let y = 0; y < dstDim; y++) {
+      const fy = (y + 0.5) * scale - 0.5;
+      const iy = Math.floor(fy);
+      const y0 = iy < 0 ? 0 : iy > maxIdx ? maxIdx : iy;
+      const y1 = y0 < maxIdx ? y0 + 1 : maxIdx;
+      const ty = fy < 0 ? 0 : fy > maxIdx ? 0 : fy - iy;
+      const ity = 1 - ty;
+      const row0 = srcFace + y0 * srcDim * 3;
+      const row1 = srcFace + y1 * srcDim * 3;
+      const dstRow = dstFace + y * dstDim * 3;
+      for (let x = 0; x < dstDim; x++) {
+        const fx = (x + 0.5) * scale - 0.5;
+        const ix = Math.floor(fx);
+        const x0 = ix < 0 ? 0 : ix > maxIdx ? maxIdx : ix;
+        const x1 = x0 < maxIdx ? x0 + 1 : maxIdx;
+        const tx = fx < 0 ? 0 : fx > maxIdx ? 0 : fx - ix;
+        const itx = 1 - tx;
+        const w00 = itx * ity;
+        const w10 = tx * ity;
+        const w01 = itx * ty;
+        const w11 = tx * ty;
+        const i00 = row0 + x0 * 3;
+        const i10 = row0 + x1 * 3;
+        const i01 = row1 + x0 * 3;
+        const i11 = row1 + x1 * 3;
+        const di = dstRow + x * 3;
+        out[di] =
+          (src[i00] as number) * w00 +
+          (src[i10] as number) * w10 +
+          (src[i01] as number) * w01 +
+          (src[i11] as number) * w11;
+        out[di + 1] =
+          (src[i00 + 1] as number) * w00 +
+          (src[i10 + 1] as number) * w10 +
+          (src[i01 + 1] as number) * w01 +
+          (src[i11 + 1] as number) * w11;
+        out[di + 2] =
+          (src[i00 + 2] as number) * w00 +
+          (src[i10 + 2] as number) * w10 +
+          (src[i01 + 2] as number) * w01 +
+          (src[i11 + 2] as number) * w11;
+      }
+    }
+  }
+  return out;
+}
+
 export function bakeEquirectCubemapPayload(
   img: { width?: number; height?: number; data?: ArrayBufferView } | null | undefined,
   flipY: boolean,
@@ -1180,14 +1248,21 @@ export function bakeEquirectCubemapPayload(
   const srcW = Math.max(1, Math.floor(img.width ?? 0));
   const srcH = Math.max(1, Math.floor(img.height ?? 0));
   if (img.data instanceof Float32Array || img.data instanceof Uint16Array) {
-    const baseRgb = bakeEquirectToCubemapRgb32f(
+    // Sample at CubeMapNode(image.height) resolution (e.g. 64 for 128x64 equirects) so sharp
+    // horizon/softbox transitions keep the exact 64x64 bilinear footprint, then bilinearly
+    // upsample to 128x128 before PMREM prefiltering so every cubemap retains 5 GGX specular
+    // mips (specMaxMip = 4) AND a full 4x4 diffuse irradiance mip (never 2x2).
+    const sampleSize = Math.max(32, Math.min(128, 1 << Math.floor(Math.log2(srcH))));
+    const rawBaseRgb = bakeEquirectToCubemapRgb32f(
       img.data,
       srcW,
       srcH,
       img.data instanceof Uint16Array,
-      128,
+      sampleSize,
       flipY,
     );
+    const baseRgb =
+      sampleSize < 128 ? upsampleCubemapBilinearRgb32f(rawBaseRgb, sampleSize, 128) : rawBaseRgb;
     const pmrem = prefilterEnvironmentCubemapRgb32f(baseRgb, 128);
     return {
       faceSize: pmrem.faceSize,

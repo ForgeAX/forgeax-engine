@@ -45,7 +45,7 @@ pub struct NativeUiDocument {
 impl NativeUiDocument {
     fn from_doc(doc: UiDocument) -> Self {
         let (recycle_tx, recycle_rx) = mpsc::channel();
-        let use_cpu_fallback = std::env::var("FORGEAX_BLITZ_CPU").ok().as_deref() == Some("1");
+        let use_cpu_fallback = crate::config::current().ui_cpu_fallback;
         Self {
             inner: Some(doc),
             vello_pool: Vec::with_capacity(VELLO_POOL_SLOTS),

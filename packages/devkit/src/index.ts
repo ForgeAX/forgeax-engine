@@ -99,6 +99,7 @@ export type {
   PlayWaitOptions,
   PlayWarning,
 } from './play.js';
+export { playCommand } from './play.js';
 export { readProjectFacts } from './project.js';
 export { createCliRhiDebugOperationContext } from './rhi-debug/cli-context.js';
 export type {

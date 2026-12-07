@@ -25,7 +25,6 @@ export const repairReusableJobs = Object.freeze({
     'metrics-validate-runtime',
   ],
   'native-ray-query.yml': ['native-ray-query-contract', 'native-node-gi'],
-  'sdk-pr-preflight.yml': ['consumers'],
   'webgpu-compatibility.yml': ['compatibility'],
   'modeling-ci.yml': ['engine-candidate'],
 });
@@ -84,7 +83,6 @@ function repairExecutionIsComplete(workflow, checkName, job, requiredSourceStep)
   });
 }
 
-// SDK repair aggregates validate independently qualified original reports.
 // Coverage and smoke retain their shared-producer artifact requirements.
 export const repairArtifactSuites = Object.freeze({
   'ci.yml': {
@@ -94,7 +92,6 @@ export const repairArtifactSuites = Object.freeze({
     'metrics-validate-browser': 'metrics-validate',
     'metrics-validate-runtime': 'metrics-validate',
   },
-  'sdk-pr-preflight.yml': { consumers: 'sdk-build' },
 });
 
 export const metricProducers = ['metrics-validate-browser', 'metrics-validate-runtime'];
@@ -425,21 +422,7 @@ function upstreamOnlyCoverageFailure(jobs, run, job) {
   return steps.every(inactiveCoverageStep);
 }
 
-function sdkConsumersBlocked(jobs, run) {
-  if (observedJob(jobs, run, 'sdk-seed').kind !== 'failed') return false;
-  // An omitted matrix or GitHub's skipped matrix placeholder proves no
-  // consumer ran. A real consumer result is an execution boundary.
-  return jobs
-    .filter((job) => job.name.startsWith('sdk-consumer-'))
-    .every(
-      (job) => job.run_id === run.id && job.status === 'completed' && job.conclusion === 'skipped',
-    );
-}
-
 function blockedCheck(input, run, jobs, result) {
-  if (input.workflow === 'sdk-pr-preflight.yml' && input.jobKey === 'consumers') {
-    return ['missing', 'skipped'].includes(result.kind) && sdkConsumersBlocked(jobs, run);
-  }
   if (input.workflow !== 'ci.yml' || !coreBlocked(jobs, run)) return false;
   const coverageSuite = repairArtifactSuites[input.workflow]?.[input.jobKey] === 'coverage-pnpm';
   if (coverageSuite) {
@@ -615,8 +598,6 @@ async function qualifiedAnchor(anchor, input, api) {
 async function reusableArtifactSuite(api, input, run, jobs) {
   const consumer = repairArtifactSuites[input.workflow]?.[input.jobKey];
   if (!consumer) return true;
-  // The SDK repair aggregate validates each consumer's original report and source.
-  if (input.workflow === 'sdk-pr-preflight.yml' && input.jobKey === 'consumers') return true;
   if (declaredFreshExecution(input.pr.body, consumer)) return false;
   if (input.workflow === 'ci.yml' && input.jobKey === 'coverage-pnpm-shard') return true;
   if (input.workflow === 'ci.yml' && consumer === 'metrics-validate')

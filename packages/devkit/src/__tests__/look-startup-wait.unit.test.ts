@@ -63,3 +63,39 @@ describe('look waits for a starting game on its own budget', () => {
     expect(outcome).toBe(closed);
   });
 });
+
+describe('look fails when the requested view cannot be captured', () => {
+  const stalledDriver = (outputDir: string, failure: Error): LookDriver =>
+    ({
+      execution: {
+        kind: 'page',
+        realm: { waitForFunction: () => Promise.resolve() },
+        ownerPage: { viewportSize: () => ({ width: 320, height: 200 }) },
+      },
+      outputDir,
+      nextFrame: () => Promise.reject(failure),
+      cameraControl: () => Promise.resolve('game'),
+      setCamera: () => Promise.resolve(),
+      releaseCamera: () => Promise.resolve(),
+    }) as unknown as LookDriver;
+  const outcome = async (failure: Error) =>
+    lookAtLive(stalledDriver(await mkdtemp(join(tmpdir(), 'look-stalled-')), failure), {}).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+  it('reports live-look-frame-stalled instead of returning an earlier frame', async () => {
+    const timeout = Object.assign(new Error('page.waitForFunction: Timeout exceeded.'), {
+      name: 'TimeoutError',
+    });
+    expect(await outcome(timeout)).toMatchObject({
+      code: 'live-look-frame-stalled',
+      hint: expect.stringContaining('dev status'),
+    });
+  });
+
+  it('rethrows a non-timeout frame failure as itself', async () => {
+    const closed = new Error('page.waitForFunction: Target closed');
+    expect(await outcome(closed)).toBe(closed);
+  });
+});

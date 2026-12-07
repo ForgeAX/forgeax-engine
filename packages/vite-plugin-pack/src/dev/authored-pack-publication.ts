@@ -424,6 +424,7 @@ async function publishWithExecutors(
       key: cooker.key,
       ...(cooker.concurrency === undefined ? {} : { concurrency: cooker.concurrency }),
       ...(cacheIdentity === undefined ? {} : { cacheIdentity: () => cacheIdentity.call(cooker) }),
+      ...(cooker.cacheScope === undefined ? {} : { cacheScope: cooker.cacheScope }),
       ...(discover === undefined
         ? {}
         : {

@@ -1,15 +1,38 @@
-import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import { RustEditMesh } from './edit-mesh';
 import {
-  align8,
-  jsonBlobResult,
-  readLastBlobJson,
-  requireWasm,
-  stageBytes,
+  BinWriter,
+  reviveNumber,
   stringifyWithNonFinite,
+  textDecoder,
   textEncoder,
 } from './ffi-codec';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import {
+  createModelingProtocolClient,
+  invokeModelingRpc,
+  invokeModelingRpcRaw,
+  type ModelingProtocolTransport,
+  prependU64,
+} from './protocol';
+import { err, KernelError, type KernelResult, ok } from './result';
+
+const EMPTY_BYTES = new Uint8Array(0);
+
+function parseJson<T>(bytes: Uint8Array): T {
+  return JSON.parse(textDecoder.decode(bytes), reviveNumber) as T;
+}
+
+function invokeTransportRaw(
+  transport: ModelingProtocolTransport,
+  method: `rpc.analysis.${string}`,
+  payload: Uint8Array,
+): KernelResult<Uint8Array> {
+  try {
+    return ok(transport.invoke(method, payload));
+  } catch (cause) {
+    if (cause instanceof KernelError) return err(cause);
+    return err(new KernelError('kernel-internal', method, String(cause)));
+  }
+}
 
 function disposedMeshError(): KernelResult<never> {
   return err(new KernelError('kernel-invalid-handle', 'handle', 'EditMesh has been disposed'));
@@ -17,10 +40,6 @@ function disposedMeshError(): KernelResult<never> {
 
 function disposedPartSetError(): KernelResult<never> {
   return err(new KernelError('kernel-invalid-handle', 'handle', 'PartSet has been disposed'));
-}
-
-function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustAnalysisErrorPayload {
-  return readLastBlobJson<RustAnalysisErrorPayload>(wasm);
 }
 
 function toNumberArray(values: ArrayLike<number> | Iterable<number>): readonly number[] {
@@ -209,9 +228,15 @@ export interface RustContactValidationReport {
 
 const partSetLeakRegistry =
   typeof FinalizationRegistry !== 'undefined'
-    ? new FinalizationRegistry<{ wasm: ModelingKernelWasmExports; handle: bigint }>((entry) => {
-        entry.wasm.mk_part_set_free(entry.handle);
-      })
+    ? new FinalizationRegistry<{ transport: ModelingProtocolTransport; handle: bigint }>(
+        (entry) => {
+          try {
+            entry.transport.invoke('rpc.analysis.part_set_free', prependU64(entry.handle));
+          } catch {
+            // Ignore finalization errors after host runtime teardown.
+          }
+        },
+      )
     : undefined;
 
 /** Arena-managed Rust `PartSet` handle for repeated posed interference and clearance queries. */
@@ -220,11 +245,11 @@ export class RustPartSet {
   private disposed = false;
 
   constructor(
-    readonly wasm: ModelingKernelWasmExports,
+    readonly transport: ModelingProtocolTransport,
     handle: bigint,
   ) {
     this.handle = handle;
-    partSetLeakRegistry?.register(this, { wasm, handle }, this);
+    partSetLeakRegistry?.register(this, { transport, handle }, this);
   }
 
   get rawHandle(): bigint {
@@ -239,7 +264,11 @@ export class RustPartSet {
     if (this.disposed) return;
     this.disposed = true;
     partSetLeakRegistry?.unregister(this);
-    this.wasm.mk_part_set_free(this.handle);
+    try {
+      this.transport.invoke('rpc.analysis.part_set_free', prependU64(this.handle));
+    } catch {
+      // Ignore dispose errors if host runtime was already reset.
+    }
     this.handle = 0n;
   }
 
@@ -277,9 +306,13 @@ export class RustPartSet {
     }
     packet.set(jsonBytes, off);
 
-    const ptr = stageBytes(this.wasm, packet);
-    const status = this.wasm.mk_interference_test_pose(this.handle, ptr, packet.byteLength);
-    return jsonBlobResult<RustPoseReport>(this.wasm, status);
+    const res = invokeTransportRaw(
+      this.transport,
+      'rpc.analysis.interference_test_pose',
+      prependU64(this.handle, packet),
+    );
+    if (!res.ok) return res;
+    return ok(parseJson<RustPoseReport>(res.value));
   }
 
   /** Exact interference between parts `aIdx` and `bIdx` at poses `tfA` and `tfB`. */
@@ -310,12 +343,15 @@ export class RustPartSet {
     if (options.suggest !== undefined) jsonPayload.suggest = options.suggest;
     const jsonBytes = textEncoder.encode(stringifyWithNonFinite(jsonPayload));
 
-    const totalBytes = 8 + (hasRel ? 3 : 2) * 96 + jsonBytes.byteLength;
+    const totalBytes = 16 + 8 + (hasRel ? 3 : 2) * 96 + jsonBytes.byteLength;
     const packet = new Uint8Array(totalBytes);
     const dv = new DataView(packet.buffer);
-    dv.setUint32(0, hasRel ? 1 : 0, true);
-    dv.setUint32(4, jsonBytes.byteLength >>> 0, true);
-    let off = 8;
+    dv.setBigUint64(0, this.handle, true);
+    dv.setUint32(8, aIdx >>> 0, true);
+    dv.setUint32(12, bIdx >>> 0, true);
+    dv.setUint32(16, hasRel ? 1 : 0, true);
+    dv.setUint32(20, jsonBytes.byteLength >>> 0, true);
+    let off = 24;
     off = writeAffine(dv, off, tfA);
     off = writeAffine(dv, off, tfB);
     if (hasRel && options.relative !== undefined) {
@@ -323,15 +359,9 @@ export class RustPartSet {
     }
     packet.set(jsonBytes, off);
 
-    const ptr = stageBytes(this.wasm, packet);
-    const status = this.wasm.mk_interference_pair(
-      this.handle,
-      aIdx >>> 0,
-      bIdx >>> 0,
-      ptr,
-      packet.byteLength,
-    );
-    return jsonBlobResult<RustPairInterferenceResult | null>(this.wasm, status);
+    const res = invokeTransportRaw(this.transport, 'rpc.analysis.interference_pair', packet);
+    if (!res.ok) return res;
+    return ok(parseJson<RustPairInterferenceResult | null>(res.value));
   }
 
   /** Smallest surface distance between parts `aIdx` and `bIdx` searched up to `options.limit`. */
@@ -354,12 +384,15 @@ export class RustPartSet {
         new KernelError('kernel-invalid-value', 'relative', 'relative transform needs 12 numbers'),
       );
     }
-    const totalBytes = 8 + 96 + 96 + 16 + (hasRel ? 96 : 0);
+    const totalBytes = 16 + 8 + 96 + 96 + 16 + (hasRel ? 96 : 0);
     const packet = new Uint8Array(totalBytes);
     const dv = new DataView(packet.buffer);
-    packet[0] = hasRel ? 1 : 0;
-    packet[1] = options.disjoint ? 1 : 0;
-    let off = 8;
+    dv.setBigUint64(0, this.handle, true);
+    dv.setUint32(8, aIdx >>> 0, true);
+    dv.setUint32(12, bIdx >>> 0, true);
+    packet[16] = hasRel ? 1 : 0;
+    packet[17] = options.disjoint ? 1 : 0;
+    let off = 24;
     off = writeAffine(dv, off, tfA);
     off = writeAffine(dv, off, tfB);
     dv.setFloat64(off, options.limit, true);
@@ -370,35 +403,45 @@ export class RustPartSet {
       writeAffine(dv, off, options.relative);
     }
 
-    const ptr = stageBytes(this.wasm, packet);
-    const status = this.wasm.mk_interference_pair_distance(
-      this.handle,
-      aIdx >>> 0,
-      bIdx >>> 0,
-      ptr,
-      packet.byteLength,
+    const res = invokeTransportRaw(
+      this.transport,
+      'rpc.analysis.interference_pair_distance',
+      packet,
     );
-    return jsonBlobResult<RustPartDistanceResult | null>(this.wasm, status);
+    if (!res.ok) return res;
+    return ok(parseJson<RustPartDistanceResult | null>(res.value));
   }
 
   /** Closest surface point on part `idx` (rest space) to `point`. */
   closestPoint(idx: number, point: RustAnalysisVec3): KernelResult<RustClosestPointResult | null> {
     if (this.disposed) return disposedPartSetError();
-    const status = this.wasm.mk_interference_closest_point(
-      this.handle,
-      idx >>> 0,
-      point[0],
-      point[1],
-      point[2],
+    const w = new BinWriter(36);
+    w.u64(this.handle);
+    w.u32(idx >>> 0);
+    w.p3(point);
+    const res = invokeTransportRaw(
+      this.transport,
+      'rpc.analysis.interference_closest_point',
+      w.finish(),
     );
-    return jsonBlobResult<RustClosestPointResult | null>(this.wasm, status);
+    if (!res.ok) return res;
+    return ok(parseJson<RustClosestPointResult | null>(res.value));
   }
 
   /** Approximately closest pair of surface points between parts `aIdx` and `bIdx` in rest space. */
   closestPair(aIdx: number, bIdx: number): KernelResult<RustClosestPairResult | null> {
     if (this.disposed) return disposedPartSetError();
-    const status = this.wasm.mk_interference_closest_pair(this.handle, aIdx >>> 0, bIdx >>> 0);
-    return jsonBlobResult<RustClosestPairResult | null>(this.wasm, status);
+    const w = new BinWriter(16);
+    w.u64(this.handle);
+    w.u32(aIdx >>> 0);
+    w.u32(bIdx >>> 0);
+    const res = invokeTransportRaw(
+      this.transport,
+      'rpc.analysis.interference_closest_pair',
+      w.finish(),
+    );
+    if (!res.ok) return res;
+    return ok(parseJson<RustClosestPairResult | null>(res.value));
   }
 }
 
@@ -408,21 +451,27 @@ export function createRustPartSetFromMesh(
   partTags: readonly string[],
 ): KernelResult<RustPartSet> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
   const tagsBytes = textEncoder.encode(JSON.stringify(partTags));
-  const ptr = stageBytes(wasm, tagsBytes);
-  const handle = wasm.mk_part_set_create_from_mesh(mesh.rawHandle, ptr, tagsBytes.byteLength);
-  if (handle === 0n) return err(readKernelError(wasm));
-  return ok(new RustPartSet(wasm, handle));
+  try {
+    const transport = createModelingProtocolClient({ wasm: mesh.wasm }).transport;
+    const raw = transport.invoke(
+      'rpc.analysis.part_set_from_mesh',
+      prependU64(mesh.rawHandle, tagsBytes),
+    );
+    const handle = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getBigUint64(0, true);
+    return ok(new RustPartSet(transport, handle));
+  } catch (cause) {
+    if (cause instanceof KernelError) return err(cause);
+    return err(
+      new KernelError('kernel-internal', 'rpc.analysis.part_set_from_mesh', String(cause)),
+    );
+  }
 }
 
 /** Build a retained `RustPartSet` from standalone triangle soups (supporting multi-session `Rig` parts). */
 export function createRustPartSetFromSoups(
   parts: readonly RustPartSoupInput[],
 ): KernelResult<RustPartSet> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-
   const encodedNames = parts.map((p) => textEncoder.encode(p.name));
   let totalBytes = 4;
   for (let i = 0; i < parts.length; i++) {
@@ -468,10 +517,17 @@ export function createRustPartSetFromSoups(
     }
   }
 
-  const ptr = stageBytes(wasm, packet);
-  const handle = wasm.mk_part_set_create_from_soups(ptr, packet.byteLength);
-  if (handle === 0n) return err(readKernelError(wasm));
-  return ok(new RustPartSet(wasm, handle));
+  try {
+    const transport = createModelingProtocolClient().transport;
+    const raw = transport.invoke('rpc.analysis.part_set_from_soups', packet);
+    const handle = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getBigUint64(0, true);
+    return ok(new RustPartSet(transport, handle));
+  } catch (cause) {
+    if (cause instanceof KernelError) return err(cause);
+    return err(
+      new KernelError('kernel-internal', 'rpc.analysis.part_set_from_soups', String(cause)),
+    );
+  }
 }
 
 /** Validate declared assembly contacts directly on a live `RustEditMesh`. */
@@ -481,12 +537,15 @@ export function rustMeshValidateContacts(
   tolerance?: number,
 ): KernelResult<RustContactValidationReport> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
   const payload = tolerance === undefined ? { contacts } : { contacts, tolerance };
   const bytes = textEncoder.encode(stringifyWithNonFinite(payload));
-  const ptr = stageBytes(wasm, bytes);
-  const status = wasm.mk_mesh_validate_contacts(mesh.rawHandle, ptr, bytes.byteLength);
-  return jsonBlobResult<RustContactValidationReport>(wasm, status);
+  const res = invokeModelingRpcRaw(
+    'rpc.analysis.mesh_validate_contacts',
+    prependU64(mesh.rawHandle, bytes),
+    mesh.wasm,
+  );
+  if (!res.ok) return res;
+  return ok(parseJson<RustContactValidationReport>(res.value));
 }
 
 // ---- 2. Surface Deviation ---------------------------------------------------
@@ -532,9 +591,12 @@ export function rustMeshSurfaceDeviation(
       ),
     );
   }
-  const wasm = refMesh.wasm;
-  const status = wasm.mk_mesh_surface_deviation(refMesh.rawHandle, subjMesh.rawHandle);
-  return jsonBlobResult<RustSurfaceDeviation>(wasm, status);
+  const w = new BinWriter(16);
+  w.u64(refMesh.rawHandle);
+  w.u64(subjMesh.rawHandle);
+  const res = invokeModelingRpcRaw('rpc.analysis.mesh_surface_deviation', w.finish(), refMesh.wasm);
+  if (!res.ok) return res;
+  return ok(parseJson<RustSurfaceDeviation>(res.value));
 }
 
 /** Compute two-sided unsigned Hausdorff distance and one-sided signed deviation on standalone triangle soups. */
@@ -542,9 +604,6 @@ export function rustSoupSurfaceDeviation(
   refSoup: RustTriSoupInput,
   subjSoup: RustTriSoupInput,
 ): KernelResult<RustSurfaceDeviation> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-
   const refPosLen = refSoup.pos.length;
   const refTrisLen = refSoup.tris.length;
   const subjPosLen = subjSoup.pos.length;
@@ -563,9 +622,9 @@ export function rustSoupSurfaceDeviation(
   off = writeU32Array(dv, off, refSoup.tris);
   writeU32Array(dv, off, subjSoup.tris);
 
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_soup_surface_deviation(ptr, packet.byteLength);
-  return jsonBlobResult<RustSurfaceDeviation>(wasm, status);
+  const res = invokeModelingRpcRaw('rpc.analysis.soup_surface_deviation', packet);
+  if (!res.ok) return res;
+  return ok(parseJson<RustSurfaceDeviation>(res.value));
 }
 
 // ---- 3. Shut-Lines ----------------------------------------------------------
@@ -725,37 +784,26 @@ export function rustMeshShutLines(
   breaks: readonly RustPreResolvedBreak[] = [],
 ): KernelResult<RustAnalysisDomainOutcome<RustShutLineReport>> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
-
   const optBytes = textEncoder.encode(stringifyWithNonFinite(options));
   const brkBytes =
-    breaks.length === 0 ? new Uint8Array(0) : textEncoder.encode(stringifyWithNonFinite(breaks));
+    breaks.length === 0 ? EMPTY_BYTES : textEncoder.encode(stringifyWithNonFinite(breaks));
+  const w = new BinWriter(16 + optBytes.byteLength + brkBytes.byteLength);
+  w.u64(mesh.rawHandle);
+  w.bytesWithU32Len(optBytes);
+  w.bytesWithU32Len(brkBytes);
 
-  const optAligned = align8(optBytes.byteLength);
-  const totalBytes = optAligned + brkBytes.byteLength;
-  const base = totalBytes > 0 ? align8(wasm.mk_scratch_ensure(totalBytes + 8)) : 0;
-  const mem = new Uint8Array(wasm.memory.buffer);
-  const optPtr = optBytes.byteLength > 0 ? base : 0;
-  if (optBytes.byteLength > 0) {
-    mem.set(optBytes, optPtr);
+  const res = invokeModelingRpc('rpc.analysis.mesh_shut_lines', w.finish(), mesh.wasm);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({
+      ok: false,
+      error: reviveShutLineError(parseJson<RustAnalysisErrorPayload>(res.value.bytes)),
+    });
   }
-  const brkPtr = brkBytes.byteLength > 0 ? base + optAligned : 0;
-  if (brkBytes.byteLength > 0) {
-    mem.set(brkBytes, brkPtr);
-  }
-
-  const status = wasm.mk_mesh_shut_lines(
-    mesh.rawHandle,
-    optPtr,
-    optBytes.byteLength,
-    brkPtr,
-    brkBytes.byteLength,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) {
-    return ok({ ok: false, error: reviveShutLineError(readLastBlobDomainError(wasm)) });
-  }
-  return ok({ ok: true, value: reviveShutLineReport(readLastBlobJson<RustShutLineReport>(wasm)) });
+  return ok({
+    ok: true,
+    value: reviveShutLineReport(parseJson<RustShutLineReport>(res.value.bytes)),
+  });
 }
 
 // ---- 4. Watertight & Coverage -----------------------------------------------
@@ -872,13 +920,12 @@ export function rustMeshWatertight(
   referenceSurface?: RustEditMesh | Uint8Array,
 ): KernelResult<RustAnalysisDomainOutcome<RustWatertightOutcome>> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
 
   let refMeshHandle = 0n;
-  let refFxemBytes: Uint8Array = new Uint8Array(0);
+  let refFxemBytes: Uint8Array = EMPTY_BYTES;
   if (referenceSurface instanceof RustEditMesh) {
     if (referenceSurface.isDisposed) return disposedMeshError();
-    if (referenceSurface.wasm !== wasm) {
+    if (referenceSurface.wasm !== mesh.wasm) {
       return err(
         new KernelError(
           'kernel-invalid-argument',
@@ -893,42 +940,21 @@ export function rustMeshWatertight(
   }
 
   const openList = toNumberArray(openEdges);
-  const openBytesLen = openList.length * 4;
   const optBytes = textEncoder.encode(stringifyWithNonFinite(options));
+  const w = new BinWriter(28 + openList.length * 4 + optBytes.byteLength + refFxemBytes.byteLength);
+  w.u64(mesh.rawHandle);
+  w.u64(refMeshHandle);
+  w.u32(openList.length >>> 0);
+  w.i32Array(openList);
+  w.bytesWithU32Len(optBytes);
+  w.bytesWithU32Len(refFxemBytes);
 
-  const openAligned = align8(openBytesLen);
-  const optAligned = align8(optBytes.byteLength);
-  const totalBytes = openAligned + optAligned + refFxemBytes.byteLength;
-  const base = totalBytes > 0 ? align8(wasm.mk_scratch_ensure(totalBytes + 8)) : 0;
-
-  const openPtr = openList.length > 0 ? base : 0;
-  if (openList.length > 0) {
-    const view = new Int32Array(wasm.memory.buffer, openPtr, openList.length);
-    for (let i = 0; i < openList.length; i++) view[i] = (openList[i] ?? 0) | 0;
+  const res = invokeModelingRpc('rpc.analysis.mesh_watertight', w.finish(), mesh.wasm);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustAnalysisErrorPayload>(res.value.bytes) });
   }
-  const mem = new Uint8Array(wasm.memory.buffer);
-  const optPtr = optBytes.byteLength > 0 ? base + openAligned : 0;
-  if (optBytes.byteLength > 0) {
-    mem.set(optBytes, optPtr);
-  }
-  const fxemPtr = refFxemBytes.byteLength > 0 ? base + openAligned + optAligned : 0;
-  if (refFxemBytes.byteLength > 0) {
-    mem.set(refFxemBytes, fxemPtr);
-  }
-
-  const status = wasm.mk_mesh_watertight(
-    mesh.rawHandle,
-    openPtr,
-    openList.length,
-    optPtr,
-    optBytes.byteLength,
-    refMeshHandle,
-    fxemPtr,
-    refFxemBytes.byteLength,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: readLastBlobJson<RustWatertightOutcome>(wasm) });
+  return ok({ ok: true, value: parseJson<RustWatertightOutcome>(res.value.bytes) });
 }
 
 // ---- 5. Full Lowpoly --------------------------------------------------------
@@ -1098,35 +1124,20 @@ export function rustMeshLowpolyFull(
   options: RustLowpolyFullOptions,
 ): KernelResult<RustAnalysisDomainOutcome<RustLowpolyFullReport>> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
 
   const faceList = toNumberArray(faces);
-  const facesBytesLen = faceList.length * 4;
   const optBytes = textEncoder.encode(stringifyWithNonFinite(options));
+  const w = new BinWriter(16 + faceList.length * 4 + optBytes.byteLength);
+  w.u64(mesh.rawHandle);
+  w.u32(faceList.length >>> 0);
+  w.i32Array(faceList);
+  w.bytesWithU32Len(optBytes);
 
-  const facesAligned = align8(facesBytesLen);
-  const totalBytes = facesAligned + optBytes.byteLength;
-  const base = totalBytes > 0 ? align8(wasm.mk_scratch_ensure(totalBytes + 8)) : 0;
-
-  const facesPtr = faceList.length > 0 ? base : 0;
-  if (faceList.length > 0) {
-    const view = new Int32Array(wasm.memory.buffer, facesPtr, faceList.length);
-    for (let i = 0; i < faceList.length; i++) view[i] = (faceList[i] ?? 0) | 0;
-  }
-  const optPtr = optBytes.byteLength > 0 ? base + facesAligned : 0;
-  if (optBytes.byteLength > 0) {
-    new Uint8Array(wasm.memory.buffer, optPtr, optBytes.byteLength).set(optBytes);
-  }
-
-  const status = wasm.mk_mesh_lowpoly_full(
-    mesh.rawHandle,
-    facesPtr,
-    faceList.length,
-    optPtr,
-    optBytes.byteLength,
-  );
+  const res = invokeModelingRpc('rpc.analysis.mesh_lowpoly_full', w.finish(), mesh.wasm);
   mesh.syncAfterExternalWrite();
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: readLastBlobJson<RustLowpolyFullReport>(wasm) });
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustAnalysisErrorPayload>(res.value.bytes) });
+  }
+  return ok({ ok: true, value: parseJson<RustLowpolyFullReport>(res.value.bytes) });
 }

@@ -232,6 +232,7 @@ fn run_font_region(bytes: &[u8], opts_bytes: &[u8]) -> Result<(i32, Vec<u8>), Ke
 }
 
 /// Dispatch `"rpc.font.*"` requests over `kernel-protocol`.
+#[inline(never)]
 pub fn dispatch(submethod: &str, payload: &[u8]) -> Result<Vec<u8>, KernelError> {
     match submethod {
         "parse" => {

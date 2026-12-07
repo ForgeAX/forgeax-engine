@@ -368,7 +368,8 @@ try {
   assert.equal(rendererErrors.length, 0, `renderer errors: ${JSON.stringify(rendererErrors)}`);
 
   // Drive the same renderer through the matching no-shadow World.
-  const noShadowAssets = await runtime.createPublicationAssets({ shaderManifestUrl: manifestUrl });
+  const { createPublicationAssets } = await import('@forgeax/engine-runtime/internal/asset-publication');
+  const noShadowAssets = await createPublicationAssets({ shaderManifestUrl: manifestUrl });
   const noShadowWorld = new ecs.World({assets:noShadowAssets});
   const noShadowCube = noShadowAssets.create(geometry.createPrimitiveMesh('cube').unwrap()).unwrap();
   const noShadowMaterial = noShadowWorld.assets.create(render.Materials.standard({

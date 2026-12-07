@@ -1,5 +1,5 @@
 import { describe, expect, it, onTestFinished } from 'vitest';
-import { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES } from '@forgeax/engine-render/internal';
+import { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES } from '../../../src/compare/extended-lighting-contract';
 import fixture from '../recovery.json' with { type: 'json' };
 import { validateSceneCase } from '../../../src/contracts/validate-scene-case';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';

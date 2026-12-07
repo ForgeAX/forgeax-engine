@@ -191,6 +191,32 @@ export {
   renderFeaturePlugin,
 } from './renderer-plugin';
 export * from './runtime-packs.js';
+export {
+  partitionScene,
+  type ScenePartition,
+  type ScenePartitionCell,
+  type ScenePartitionLayer,
+  type ScenePartitionOptions,
+  worldCellsOf,
+} from './streaming/scene-partition';
+export type { WorldBounds } from './streaming/world-index';
+export {
+  createWorldStreaming,
+  type WorldCell,
+  type WorldCellStatus,
+  type WorldLayer,
+  type WorldPartition,
+  type WorldStreaming,
+  WorldStreamingError,
+  type WorldStreamingErrorCode,
+  type WorldStreamingOptions,
+  type WorldStreamingStatus,
+} from './streaming/world-streaming';
+export {
+  StreamingAnchor,
+  WorldStreamingSet,
+  worldStreamingPlugin,
+} from './streaming/world-streaming-plugin';
 export { createTextureWorkspacePreview } from './texture-preview';
 export {
   createToolPreviewHost,

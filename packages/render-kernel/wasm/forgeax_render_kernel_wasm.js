@@ -395,7 +395,7 @@ export class WasmRenderKernel {
         return ret >>> 0;
     }
     /**
-     * Packs live scene lights into 64-byte GPU records matching `kernel-wgpu/src/scene_gpu.rs`.
+     * Packs live scene lights into GPU rows and rebuilds the light tree. Returns the row bytes.
      * @returns {number}
      */
     pack_scene_lights_gpu() {
@@ -519,6 +519,21 @@ export class WasmRenderKernel {
      */
     resolved_cmds_ptr() {
         const ret = wasm.wasmrenderkernel_resolved_cmds_ptr(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * Light tree bytes produced by the last `pack_scene_lights_gpu`. Never zero after a pack.
+     * @returns {number}
+     */
+    scene_light_tree_gpu_len() {
+        const ret = wasm.wasmrenderkernel_scene_light_tree_gpu_len(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    scene_light_tree_gpu_ptr() {
+        const ret = wasm.wasmrenderkernel_scene_light_tree_gpu_ptr(this.__wbg_ptr);
         return ret >>> 0;
     }
     /**

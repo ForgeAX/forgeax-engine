@@ -11,6 +11,7 @@ import {
   setDirectTslTemplateStore,
 } from '../direct/direct-node-surface';
 import {
+  getKernelCustomSurfaceShaderFingerprint,
   mergePersistedTslCachePayloads,
   serializePersistableTslTemplate,
   TSL_TEMPLATE_DISK_CACHE_VERSION,
@@ -244,7 +245,59 @@ describe('DirectNodeSurface persistent TSL->WGSL template disk cache', () => {
     expect(prepareDirectNodeSurface(matNew, false)).toBeDefined();
     flushDirectTslTemplateDiskCache();
     expect(coldBacking.saves).toBe(1);
-    const written = JSON.parse(coldBacking.blob ?? '{}') as { entries?: Record<string, unknown> };
+    const written = JSON.parse(coldBacking.blob ?? '{}') as {
+      v?: number;
+      kernelShaderHash?: string;
+      entries?: Record<string, unknown>;
+    };
+    expect(written.v).toBe(TSL_TEMPLATE_DISK_CACHE_VERSION);
+    expect(written.kernelShaderHash).toBe(getKernelCustomSurfaceShaderFingerprint());
     expect(Object.keys(written.entries ?? {}).length).toBe(1);
+  });
+
+  it('invalidates persisted disk caches and AOT seeds automatically when kernelShaderHash changes', () => {
+    // 1. Harvest a valid template payload with the live kernel shader fingerprint.
+    const harvestBacking = createMemoryBacking();
+    setDirectTslTemplateStore(harvestBacking.store);
+    clearDirectNodeSurfaceTemplateCache();
+
+    const mat = new MeshStandardNodeMaterial();
+    mat.colorNode = color(0x33aa66);
+    mat.roughnessNode = float(0.4);
+    const freshPlan = prepareDirectNodeSurface(mat, false);
+    expect(freshPlan).toBeDefined();
+    flushDirectTslTemplateDiskCache();
+    const rawValid = JSON.parse(harvestBacking.blob ?? '{}') as {
+      v: number;
+      kernelShaderHash: string;
+      entries: Record<string, { wgsl: string }>;
+    };
+    expect(rawValid.kernelShaderHash).toBe(getKernelCustomSurfaceShaderFingerprint());
+
+    // 2. Tamper only kernelShaderHash (keeping v identical) to simulate an engine shaders.ts upgrade.
+    const staleWritable = JSON.stringify({
+      ...rawValid,
+      kernelShaderHash: '0000000000000000',
+    });
+    const staleSeed = JSON.stringify({
+      v: rawValid.v,
+      entries: rawValid.entries,
+    });
+
+    const merged = mergePersistedTslCachePayloads([staleWritable, staleSeed]);
+    expect(merged.entryCount).toBe(0);
+    expect(merged.skippedInvalid).toBe(2);
+
+    const backing = createMemoryBacking(staleWritable, staleSeed);
+    setDirectTslTemplateStore(backing.store);
+    clearDirectNodeSurfaceTemplateCache();
+
+    const recompiled = prepareDirectNodeSurface(mat, false);
+    expect(recompiled).toBeDefined();
+    const stats = getDirectNodeSurfaceTemplateCacheStats();
+    expect(stats.diskHits).toBe(0);
+    expect(stats.aotSeedHits).toBe(0);
+    expect(stats.aotSeedEntries).toBe(0);
+    expect(stats.misses).toBe(1);
   });
 });

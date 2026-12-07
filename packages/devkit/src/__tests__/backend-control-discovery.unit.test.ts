@@ -147,3 +147,20 @@ it('does not discover the Host Pack when the backend help flag is false', async 
   expect(backend.stop).not.toHaveBeenCalled();
   await expect(readFile(marker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
 });
+
+it.each([
+  ['dev', 'camera', 'get'],
+  ['dev', 'find', '--name', 'sun'],
+  ['project', 'play', 'scripts/playthrough.mjs'],
+])('dispatches the built-in command %s %s without project discovery', async (...command) => {
+  const { root, marker } = await hostPackFixture();
+  const result = await runUnifiedCli([...command, '--root', root, '--json']);
+  expect(result.command).toContain(command.slice(0, 2).join(' '));
+  await expect(readFile(marker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('discovers project commands for a path no built-in command owns', async () => {
+  const { root, marker } = await hostPackFixture(false);
+  await runUnifiedCli(['backend', 'inspect', 'extra', '--root', root, '--json']);
+  expect(await readFile(marker, 'utf8')).toBe('imported');
+});

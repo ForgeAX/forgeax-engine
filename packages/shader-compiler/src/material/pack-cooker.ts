@@ -745,64 +745,110 @@ export function createMaterialPackCooker(
   // The material Worker replaces this cooker when roots/profile change; its
   // bounded preparation roster never outlives that existing owner.
   const prepareSources = createMaterialSourcePreparation(snapshot);
+  /**
+   * Every source and compiler input of this cooker. With a scope, project source text is
+   * hashed only for the named modules; every project module still contributes its path
+   * and module id, so adding, removing or renaming one changes every scoped identity.
+   */
+  const sourceIdentity = async (scope?: ReadonlySet<string>): Promise<string> => {
+    const packagedRoots = materialShaderSourceRoots();
+    const sources = await collectSources([...cookRoots, ...packagedRoots], packagedRoots);
+    const sourceRecords = [...sources.engine, ...sources.project];
+    // Package slots stay fixed even when their install paths change. Empty
+    // asset roots (for example the preview HDR kit or builtin Pack JSON) must
+    // not renumber WGSL roots when an SDK moves across a project on disk.
+    // Nonempty roots retain distinct, discovery-order-independent slots.
+    const identityRoots = [
+      ...packagedRoots,
+      ...[...new Set(cookRoots.map((root) => resolve(root)))]
+        .filter((root) =>
+          sourceRecords.some(
+            (source) => materialSourceRelativePath(source.path, root) !== undefined,
+          ),
+        )
+        .sort(),
+    ];
+    const hash = createHash('sha256').update(
+      scope === undefined ? 'material-pack-cooker/11' : 'material-pack-cooker/11/scoped',
+    );
+    const projectSources = new Set(sources.project);
+    if (options.profile !== undefined) hash.update(`\0profile:${options.profile}`);
+    if (rasterLibraryIdentity !== undefined)
+      hash.update(`\0material-raster-sources/1:${rasterLibraryIdentity}`);
+    const native = await getCompilerFingerprint();
+    if (!native.ok) throw native.error;
+    hash.update(native.value).update('\0');
+    const identifiedSources = sourceRecords.map((source) => ({
+      ...source,
+      path: materialSourceCachePath(source.path, identityRoots),
+      scoped: scope === undefined || !projectSources.has(source) || scope.has(source.moduleId),
+    }));
+    identifiedSources.sort(
+      (left, right) =>
+        left.path.localeCompare(right.path) || left.moduleId.localeCompare(right.moduleId),
+    );
+    for (const source of identifiedSources) {
+      hash
+        .update(source.path)
+        .update('\0')
+        .update(source.moduleId)
+        .update('\0')
+        .update(source.scoped ? source.source : '')
+        .update('\0');
+    }
+    // Contributor builds have no trustworthy package version. Include the
+    // executing compiler and direct runtime dependencies in the DDC identity.
+    for (const url of [
+      import.meta.url,
+      import.meta.resolve('@forgeax/engine-naga'),
+      import.meta.resolve('@forgeax/engine-shader'),
+      import.meta.resolve('@forgeax/engine-pack/material-cook'),
+      import.meta.resolve('@forgeax/engine-types'),
+    ]) {
+      hash.update(await readFile(fileURLToPath(url)));
+    }
+    return `sha256:${hash.digest('hex')}`;
+  };
   const cooker: NativeCooker = {
     key: 'material',
     publicationGeneration: 'metadata-only',
     concurrency: 'parallel',
-    async cacheIdentity() {
-      const packagedRoots = materialShaderSourceRoots();
-      const sources = await collectSources([...cookRoots, ...packagedRoots], packagedRoots);
-      const sourceRecords = [...sources.engine, ...sources.project];
-      // Package slots stay fixed even when their install paths change. Empty
-      // asset roots (for example the preview HDR kit or builtin Pack JSON) must
-      // not renumber WGSL roots when an SDK moves across a project on disk.
-      // Nonempty roots retain distinct, discovery-order-independent slots.
-      const identityRoots = [
-        ...packagedRoots,
-        ...[...new Set(cookRoots.map((root) => resolve(root)))]
-          .filter((root) =>
-            sourceRecords.some(
-              (source) => materialSourceRelativePath(source.path, root) !== undefined,
-            ),
-          )
-          .sort(),
-      ];
-      const hash = createHash('sha256').update('material-pack-cooker/11');
-      if (options.profile !== undefined) hash.update(`\0profile:${options.profile}`);
-      if (rasterLibraryIdentity !== undefined)
-        hash.update(`\0material-raster-sources/1:${rasterLibraryIdentity}`);
-      const native = await getCompilerFingerprint();
-      if (!native.ok) throw native.error;
-      hash.update(native.value).update('\0');
-      const identifiedSources = sourceRecords.map((source) => ({
-        ...source,
-        path: materialSourceCachePath(source.path, identityRoots),
-      }));
-      identifiedSources.sort(
-        (left, right) =>
-          left.path.localeCompare(right.path) || left.moduleId.localeCompare(right.moduleId),
-      );
-      for (const source of identifiedSources) {
-        hash
-          .update(source.path)
-          .update('\0')
-          .update(source.moduleId)
-          .update('\0')
-          .update(source.source)
-          .update('\0');
-      }
-      // Contributor builds have no trustworthy package version. Include the
-      // executing compiler and direct runtime dependencies in the DDC identity.
-      for (const url of [
-        import.meta.url,
-        import.meta.resolve('@forgeax/engine-naga'),
-        import.meta.resolve('@forgeax/engine-shader'),
-        import.meta.resolve('@forgeax/engine-pack/material-cook'),
-        import.meta.resolve('@forgeax/engine-types'),
-      ]) {
-        hash.update(await readFile(fileURLToPath(url)));
-      }
-      return `sha256:${hash.digest('hex')}`;
+    cacheIdentity: () => sourceIdentity(),
+    cacheScope: {
+      // A cooked record lists the files and modules it was built from; a template carries
+      // the module sources it was resolved with as its source artifact.
+      async of(outputs) {
+        const closure = new Set<string>();
+        for (const { payload, artifacts } of outputs) {
+          const material = payload as {
+            readonly cooked?: { readonly sourceClosure?: unknown };
+            readonly template?: { readonly sourceArtifact?: { readonly path?: unknown } };
+          } | null;
+          const listed = material?.cooked?.sourceClosure;
+          if (Array.isArray(listed) && listed.every((entry) => typeof entry === 'string')) {
+            for (const entry of listed) closure.add(entry);
+            continue;
+          }
+          const path = material?.template?.sourceArtifact?.path;
+          const bytes = typeof path === 'string' ? artifacts?.[path]?.bytes : undefined;
+          if (bytes === undefined) return undefined;
+          const sources = JSON.parse(new TextDecoder().decode(bytes)) as {
+            readonly project?: Readonly<Record<string, unknown>>;
+          };
+          if (sources.project === null || typeof sources.project !== 'object') return undefined;
+          for (const moduleId of Object.keys(sources.project)) closure.add(moduleId);
+        }
+        const packagedRoots = materialShaderSourceRoots();
+        const sources = await collectSources([...cookRoots, ...packagedRoots], packagedRoots);
+        return [
+          ...new Set(
+            sources.project
+              .filter((source) => closure.has(source.path) || closure.has(source.moduleId))
+              .map((source) => source.moduleId),
+          ),
+        ].sort();
+      },
+      identity: (scope) => sourceIdentity(new Set(scope)),
     },
     async cook(rawInput: unknown) {
       const input = materialInput(rawInput);

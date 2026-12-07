@@ -260,15 +260,38 @@ export interface CreateNativeVfsFetchOptions {
   readonly resolveUiBundlePath?: (url: string) => string | null;
 }
 
-function readVfsWithPrefixes(
+const DEFAULT_VFS_ASSET_PREFIXES = ['', 'bundle', 'assets'] as const;
+const ASSETS_DIR_PREFIX = 'assets/';
+
+/**
+ * Reads a relative VFS asset trying each configured prefix (`''`, `'bundle'`, `'assets'`)
+ * and, when the requested path starts with `'assets/'` (e.g. Vite/SW `/assets/...` URLs
+ * against native root/bundle staging), falls back to the unprefixed path across the same prefixes.
+ */
+export function readVfsAssetWithFallback(
   spi: Pick<NativeHostSpi, 'assetExists' | 'readAsset'>,
   relPath: string,
-  prefixes: readonly string[],
+  prefixes: readonly string[] = DEFAULT_VFS_ASSET_PREFIXES,
 ): Uint8Array | null {
-  const normalized = relPath.replace(/^\/+/, '');
+  const normalized = relPath.replace(/^(?:\.\/|\/)+/, '');
+  if (!normalized || normalized.includes('\0') || normalized.includes('\\')) return null;
+  for (const seg of normalized.split('/')) {
+    if (seg === '..') return null;
+  }
   for (const prefix of prefixes) {
-    const candidate = prefix ? `${prefix.replace(/\/+$/, '')}/${normalized}` : normalized;
+    const cleanPrefix = prefix.replace(/\/+$/, '');
+    const candidate = cleanPrefix ? `${cleanPrefix}/${normalized}` : normalized;
     if (spi.assetExists(candidate)) return spi.readAsset(candidate);
+  }
+  if (normalized.startsWith(ASSETS_DIR_PREFIX) && normalized.length > ASSETS_DIR_PREFIX.length) {
+    const stripped = normalized.slice(ASSETS_DIR_PREFIX.length);
+    const hasEmptyPrefix = prefixes.some((p) => p.replace(/\/+$/, '') === '');
+    for (const prefix of prefixes) {
+      const cleanPrefix = prefix.replace(/\/+$/, '');
+      if (hasEmptyPrefix && cleanPrefix === 'assets') continue;
+      const candidate = cleanPrefix ? `${cleanPrefix}/${stripped}` : stripped;
+      if (spi.assetExists(candidate)) return spi.readAsset(candidate);
+    }
   }
   return null;
 }
@@ -292,7 +315,7 @@ function extractFetchUrl(input: unknown): string {
 export function createNativeVfsFetch(options: CreateNativeVfsFetchOptions) {
   const encoder = new TextEncoder();
   const originHref = new URL(options.origin).origin;
-  const prefixes = options.assetPrefixes ?? ['', 'bundle', 'assets'];
+  const prefixes = options.assetPrefixes ?? DEFAULT_VFS_ASSET_PREFIXES;
   const markers = options.bundlePathMarkers ?? DEFAULT_BUNDLE_MARKERS;
 
   return async function nativeFetch(input: unknown, init?: RequestInit): Promise<Response> {
@@ -314,7 +337,7 @@ export function createNativeVfsFetch(options: CreateNativeVfsFetchOptions) {
 
     const bundledUiPath = options.resolveUiBundlePath?.(urlStr);
     if (bundledUiPath) {
-      const bytes = readVfsWithPrefixes(options.spi, bundledUiPath, prefixes);
+      const bytes = readVfsAssetWithFallback(options.spi, bundledUiPath, prefixes);
       if (bytes) return createVfsOkResponse(urlStr, bytes);
     }
 
@@ -356,7 +379,7 @@ export function createNativeVfsFetch(options: CreateNativeVfsFetchOptions) {
     relCandidates.push(clean.replace(/^\/+/, ''));
 
     for (const rel of relCandidates) {
-      const hit = readVfsWithPrefixes(options.spi, rel, prefixes);
+      const hit = readVfsAssetWithFallback(options.spi, rel, prefixes);
       if (hit) return createVfsOkResponse(urlStr, hit);
     }
     return new Response(null, { status: 404, statusText: 'Not Found' });

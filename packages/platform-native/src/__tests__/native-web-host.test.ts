@@ -1,8 +1,16 @@
 import { err, ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  createNativeV8BuildDefaults,
+  createNativeV8UnicodeRegexPlugin,
+  createNativeV8WorkerPlugins,
+  createNativeV8ZeroNodePlugin,
+  DEFAULT_ZERO_WASM_STUBS,
+} from '../vite.js';
+import {
   bindNativeImeBridge,
   createBlitzUiOverlayController,
+  createBlitzUiResourceReader,
   createGpuCapsProbe,
   createNativeCaptureController,
   createNativeDocumentProxy,
@@ -11,6 +19,8 @@ import {
   createNativeWindowShim,
   createNativeXmlHttpRequestClass,
   createOrderedDisposer,
+  cssEscape,
+  cssSupports,
   DOM_WINDOW_FORWARDED_EVENTS,
   decodeBase64ToBytes,
   FallbackNumberFormat,
@@ -20,6 +30,7 @@ import {
   installFastTextDecoder,
   installNativeDomEventConstructors,
   installWebDomShims,
+  NativeCSS,
   NativeCustomEvent,
   NativeDOMException,
   NativeDOMRect,
@@ -38,19 +49,15 @@ import {
   normalizeBundledFileUrl,
   parseBridgeEventPayload,
   parseNativeCliArg,
+  patchAbortSignalStatics,
   pollAndRouteNativeWindowEvents,
+  readVfsAssetWithFallback,
   resizeRgbaBitmap,
   resolveBlitzUiRasterSize,
+  resolveSameOriginVfsAssetPath,
   routeNativeBridgeEvent,
   sanitizeCssForBlitz,
-} from '../index.js';
-import {
-  createNativeV8BuildDefaults,
-  createNativeV8UnicodeRegexPlugin,
-  createNativeV8WorkerPlugins,
-  createNativeV8ZeroNodePlugin,
-  DEFAULT_ZERO_WASM_STUBS,
-} from '../vite.js';
+} from '../web-compat.js';
 
 describe('FastChunkedTextDecoder & Response text/json patch', () => {
   it('decodes multi-byte UTF-8 including surrogate pairs and >16KB chunked payloads', () => {
@@ -318,6 +325,82 @@ describe('Web/DOM global shims', () => {
     const customEv = new NativeCustomEvent('hud:sync', { detail: { speed: 42 } });
     expect(customEv).toBeInstanceOf(Event);
     expect(customEv.detail).toEqual({ speed: 42 });
+
+    expect(target.CSS).toBe(NativeCSS);
+    expect(shim.window.CSS).toBe(NativeCSS);
+    expect((shim.window.visualViewport as { width: number; height: number }).width).toBe(792);
+    expect((shim.window.visualViewport as { width: number; height: number }).height).toBe(363);
+  });
+
+  it('implements W3C CSSOM CSS.escape and CSS.supports across edge characters and mounts CSS/AbortSignal.timeout/any', async () => {
+    // Leading digits, hyphen + digit, single hyphen, custom property prefix
+    expect(cssEscape('0abc')).toBe('\\30 abc');
+    expect(cssEscape('9')).toBe('\\39 ');
+    expect(cssEscape('-0abc')).toBe('-\\30 abc');
+    expect(cssEscape('-1')).toBe('-\\31 ');
+    expect(cssEscape('-')).toBe('\\-');
+    expect(cssEscape('--accent-1')).toBe('--accent-1');
+    expect(cssEscape('-foo')).toBe('-foo');
+    // Null U+0000 -> U+FFFD, control characters 0x01..0x1F and 0x7F
+    expect(cssEscape('a\0b')).toBe('a\uFFFDb');
+    expect(cssEscape('\x01\x1f\x7f')).toBe('\\1 \\1f \\7f ');
+    // ASCII punctuation & quotes
+    expect(cssEscape('box:1.2#a[k="v"]')).toBe('box\\:1\\.2\\#a\\[k\\=\\"v\\"\\]');
+    // Non-ASCII Unicode (CJK + emoji) stays unescaped
+    const unicodeId = '\u80cc\u5305-01_\u{1f525}';
+    expect(cssEscape(unicodeId)).toBe(unicodeId);
+    expect(() => (cssEscape as () => string)()).toThrow(TypeError);
+
+    // CSS.supports 1-arg and 2-arg forms
+    expect(cssSupports('display', 'grid')).toBe(true);
+    expect(cssSupports('--accent', '#ff0000')).toBe(true);
+    expect(cssSupports('display', '')).toBe(false);
+    expect(cssSupports('bad prop!', '1')).toBe(false);
+    expect(cssSupports('(display: flex)')).toBe(true);
+    expect(cssSupports('selector(:is(a))')).toBe(true);
+    expect(cssSupports('')).toBe(false);
+    expect(cssSupports('invalid')).toBe(false);
+
+    // AbortSignal.timeout & AbortSignal.any polyfill on minimal V8Host AbortController/AbortSignal
+    class MinimalSignal extends EventTarget {
+      aborted = false;
+      reason: unknown = undefined;
+    }
+    class MinimalController {
+      readonly signal = new MinimalSignal();
+      abort(reason?: unknown): void {
+        if (this.signal.aborted) return;
+        this.signal.aborted = true;
+        this.signal.reason = reason ?? new Error('AbortError');
+        this.signal.dispatchEvent(new Event('abort'));
+      }
+    }
+    const g: Record<string, unknown> = {
+      AbortSignal: MinimalSignal,
+      AbortController: MinimalController,
+      setTimeout,
+    };
+    patchAbortSignalStatics(g);
+    const sigCtor = g.AbortSignal as {
+      timeout: (ms: number) => AbortSignal;
+      any: (signals: Iterable<AbortSignal>) => AbortSignal;
+    };
+    const timed = sigCtor.timeout(10);
+    expect(timed.aborted).toBe(false);
+    await new Promise((r) => setTimeout(r, 35));
+    expect(timed.aborted).toBe(true);
+    expect((timed.reason as Error).name).toBe('TimeoutError');
+
+    const c1 = new MinimalController();
+    const c2 = new MinimalController();
+    const merged = sigCtor.any([
+      c1.signal as unknown as AbortSignal,
+      c2.signal as unknown as AbortSignal,
+    ]);
+    expect(merged.aborted).toBe(false);
+    c2.abort('cancelled');
+    expect(merged.aborted).toBe(true);
+    expect(merged.reason).toBe('cancelled');
   });
 });
 
@@ -409,6 +492,78 @@ describe('RGBA bitmap resizing, createImageBitmap, VFS fetch, and XHR', () => {
       xhr.send();
     });
     expect(loaded).toEqual({ hello: 'world' });
+  });
+
+  it('strips leading assets/ prefix as VFS fallback for fetch and direct SPI reads while preserving exact-path precedence and traversal guards', async () => {
+    const origin = 'https://app.local/';
+    const enc = new TextEncoder();
+    const indexRootBytes = enc.encode('{"items":["entry_a"]}');
+    const ktxBundleBytes = new Uint8Array([0xab, 0x4b, 0x54, 0x58]);
+    const exactAssetsBytes = enc.encode('exact-assets-wins');
+    const shadowedRootBytes = enc.encode('root-fallback');
+    const mapPngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+    const secretBytes = enc.encode('top-secret');
+
+    const assets = new Map<string, Uint8Array>([
+      ['data/index.json', indexRootBytes],
+      ['bundle/textures/surface.ktx2', ktxBundleBytes],
+      ['assets/shared.txt', exactAssetsBytes],
+      ['shared.txt', shadowedRootBytes],
+      ['maps/map_flat.png', mapPngBytes],
+      ['../secret.png', secretBytes],
+    ]);
+    const spi = {
+      assetExists: (p: string) => assets.has(p),
+      readAsset: (p: string) => {
+        const hit = assets.get(p);
+        if (!hit) throw new Error(`missing ${p}`);
+        return hit;
+      },
+    };
+
+    // Direct helper: root fallback, bundle fallback, exact assets/ precedence, traversal guard
+    expect(readVfsAssetWithFallback(spi, '/assets/data/index.json')).toBe(indexRootBytes);
+    expect(readVfsAssetWithFallback(spi, './assets/textures/surface.ktx2')).toBe(ktxBundleBytes);
+    expect(readVfsAssetWithFallback(spi, 'assets/shared.txt')).toBe(exactAssetsBytes);
+    expect(readVfsAssetWithFallback(spi, 'assets/../secret.png')).toBeNull();
+    expect(readVfsAssetWithFallback(spi, 'assets/sub\\file.png')).toBeNull();
+    expect(readVfsAssetWithFallback(spi, 'assets/a\0b.png')).toBeNull();
+
+    // createNativeVfsFetch: relative & same-origin /assets/... URLs with query strings
+    const fetchFn = createNativeVfsFetch({ origin, spi });
+    const indexRes = await fetchFn('/assets/data/index.json');
+    expect(indexRes.status).toBe(200);
+    expect(await indexRes.json()).toEqual({ items: ['entry_a'] });
+
+    const ktxRes = await fetchFn('https://app.local/assets/textures/surface.ktx2?h=123');
+    expect(ktxRes.status).toBe(200);
+    expect(new Uint8Array(await ktxRes.arrayBuffer())).toEqual(ktxBundleBytes);
+
+    const exactRes = await fetchFn('/assets/shared.txt');
+    expect(exactRes.status).toBe(200);
+    expect(await exactRes.text()).toBe('exact-assets-wins');
+
+    const missingRes = await fetchFn('/assets/data/missing.json');
+    expect(missingRes.status).toBe(404);
+
+    const traversalRes = await fetchFn('/assets/../secret.png');
+    expect(traversalRes.status).toBe(404);
+
+    // Blitz UI resource reader backed by readVfsAssetWithFallback
+    const readUi = createBlitzUiResourceReader({
+      origin,
+      stylesheetUrl: 'https://app.local/assets/app.css',
+      uiBundle: {
+        read: async (url) => {
+          throw new Error(`not in native-ui bundle: ${url}`);
+        },
+      },
+      tryReadVfsAsset: (rel) => readVfsAssetWithFallback(spi, rel),
+      decoder: new TextDecoder(),
+    });
+    expect(await readUi('https://app.local/assets/maps/map_flat.png?h=35fa96dfa1')).toBe(
+      mapPngBytes,
+    );
   });
 });
 
@@ -1309,5 +1464,81 @@ describe('@forgeax/engine-platform-native/vite plugins', () => {
       false,
     );
     expect(desktopUi).toEqual({ width: 2560, height: 1440, pixelRatio: 2 });
+  });
+
+  it('normalizes same-origin static VFS URLs and rejects traversal or cross-origin paths', () => {
+    const origin = 'https://app.local';
+    expect(
+      resolveSameOriginVfsAssetPath('https://app.local/maps/map_flat.png?h=35fa96dfa1', origin),
+    ).toBe('maps/map_flat.png');
+    expect(resolveSameOriginVfsAssetPath('/maps/sub%20dir/icon.png#v2', origin)).toBe(
+      'maps/sub dir/icon.png',
+    );
+    expect(resolveSameOriginVfsAssetPath('maps/./map_flat.png?a=1', origin)).toBe(
+      'maps/map_flat.png',
+    );
+    // Reject traversal attempts (raw, collapsed, percent-encoded, backslashes, NUL) & cross-origin
+    expect(resolveSameOriginVfsAssetPath('https://app.local/../secret.png', origin)).toBeNull();
+    expect(
+      resolveSameOriginVfsAssetPath('https://app.local/a/../../secret.png', origin),
+    ).toBeNull();
+    expect(resolveSameOriginVfsAssetPath('https://app.local/%2e%2e/secret.png', origin)).toBeNull();
+    expect(resolveSameOriginVfsAssetPath('https://app.local/maps\\map.png', origin)).toBeNull();
+    expect(resolveSameOriginVfsAssetPath('https://app.local/maps/a%00b.png', origin)).toBeNull();
+    expect(
+      resolveSameOriginVfsAssetPath('https://evil.example/maps/map_flat.png', origin),
+    ).toBeNull();
+  });
+
+  it('falls back to static VFS assets when Blitz UI uiBundle.read misses (preserving CSS sanitization and traversal protection)', async () => {
+    const origin = 'https://app.local';
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const vfsMap = new Map<string, Uint8Array>([
+      ['maps/map_flat.png', pngBytes],
+      ['styles/extra.css', new TextEncoder().encode('.card { color: red; }')],
+    ]);
+    const bundleBytes = new Uint8Array([1, 2, 3]);
+    const uiBundleRead = vi.fn(async (url: string) => {
+      if (new URL(url, origin).href === 'https://app.local/assets/bundled.png') {
+        return bundleBytes;
+      }
+      throw new Error(`not in native-ui bundle: ${url}`);
+    });
+    const tryReadVfsAsset = vi.fn((rel: string) => vfsMap.get(rel) ?? null);
+
+    const read = createBlitzUiResourceReader({
+      origin,
+      stylesheetUrl: 'https://app.local/assets/app.css',
+      uiBundle: { read: uiBundleRead },
+      tryReadVfsAsset,
+      decoder: new TextDecoder(),
+    });
+
+    // 1. Bundle hit stays on uiBundle without touching VFS fallback
+    expect(await read('/assets/bundled.png')).toBe(bundleBytes);
+    expect(tryReadVfsAsset).not.toHaveBeenCalled();
+
+    // 2. Bundle miss with cache-busting query string falls back to VFS
+    expect(await read('https://app.local/maps/map_flat.png?h=35fa96dfa1')).toBe(pngBytes);
+    expect(tryReadVfsAsset).toHaveBeenCalledWith('maps/map_flat.png');
+
+    // 3. Static CSS from VFS fallback still runs through sanitizeCssForBlitz
+    const cssOut = await read('/styles/extra.css?v=2');
+    expect(new TextDecoder().decode(cssOut)).toContain('color: red');
+
+    // 4. Traversal and cross-origin URLs never hit tryReadVfsAsset and rethrow the bundle error
+    tryReadVfsAsset.mockClear();
+    await expect(read('https://app.local/%2e%2e/maps/map_flat.png')).rejects.toThrow(
+      'not in native-ui bundle',
+    );
+    await expect(read('https://evil.example/maps/map_flat.png')).rejects.toThrow(
+      'not in native-ui bundle',
+    );
+    expect(tryReadVfsAsset).not.toHaveBeenCalled();
+
+    // 5. Missing from both bundle and VFS rethrows the bundle error
+    await expect(read('https://app.local/maps/missing.png')).rejects.toThrow(
+      'not in native-ui bundle',
+    );
   });
 });

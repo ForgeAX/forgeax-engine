@@ -128,6 +128,10 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
     ...root,
     ...props(string, 'base outDir'),
     target: enumStr(['browser', 'wechat', 'tauri', 'native']),
+    player: described(
+      boolean,
+      'With --target native: build the OS-independent game directory for the ForgeaX Player.',
+    ),
     platform: enumStr(['windows', 'macos', 'linux']),
     arch: enumStr(['x64', 'arm64']),
     appid: described(string, 'WeChat Mini Game AppID; omitted uses tourist mode.'),
@@ -288,7 +292,6 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
     { ...root, ...props(string, 'input name output'), maxAtlasSize: integer, json: boolean },
     ['input', 'name'],
   ),
-  'sdk.install': schema({ ...root, version: string }),
   'preview.analyze': rootArtifactJson,
   'profile.capture': schema({
     ...root,
@@ -339,14 +342,6 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
     name: string,
     limit: { type: 'integer', minimum: 1, maximum: 100 },
   }),
-  'dev.pick': schema(
-    {
-      ...readyLive,
-      x: described(number, 'Pixel column of the presented frame (0 = left), as in dev look PNGs.'),
-      y: described(number, 'Pixel row of the presented frame (0 = top), as in dev look PNGs.'),
-    },
-    ['x', 'y'],
-  ),
   'dev.camera.release': readyLiveOnly,
   'dev.camera.get': readyLiveOnly,
   'dev.camera.set': schema({
@@ -382,14 +377,18 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
       string,
       'WxH[,WxH...] CSS viewports, as for project play (headless dev page only); omit for the current size.',
     ),
-    hideUi: described(
-      boolean,
-      'Hide #game-ui while capturing so the image and metrics show the scene alone.',
-    ),
+    hideUi: described(boolean, 'Hide #game-ui while capturing so the image shows the scene alone.'),
     view: described(
       enumStr(['final', 'luminance']),
       'luminance also writes a pre-tonemap HDR luminance heat map banded in stops around the bloom threshold.',
     ),
+    samples: {
+      type: 'array',
+      maxItems: 32,
+      description:
+        "Pixels [x, y] of each returned view PNG (0,0 = top left). Each view returns the HDR value and the frontmost surface (entity, mesh, material, world hit; transparent surfaces included) under every pixel, read through that view's camera.",
+      items: { type: 'array', items: { type: 'integer', minimum: 0 }, minItems: 2, maxItems: 2 },
+    },
   }),
 };
 
@@ -576,11 +575,6 @@ const LIVE_COMMANDS: readonly (readonly [LiveControlOperation | 'status', string
     'Find scene entities',
     'Finds names and revision-bound references in the current World.',
   ],
-  [
-    'pick',
-    'Pick at a pixel',
-    'Reports the HDR sample and the frontmost surface (entity, mesh, material, world hit; transparent surfaces included) under one canvas pixel without changing the World.',
-  ],
   ['camera/release', 'Release observation camera', 'Returns control to the game camera.'],
   [
     'focus',
@@ -596,13 +590,13 @@ const LIVE_COMMANDS: readonly (readonly [LiveControlOperation | 'status', string
   [
     'look',
     'Look at live project',
-    'Waits for the edited revision, captures fresh frames and flags a renderer error or a flat frame.',
+    'Waits for the edited revision and captures fresh frames of the requested views, with optional pixel samples taken through each view.',
   ],
 ];
 
 const LIVE_EXAMPLES: Partial<Record<LiveControlOperation, JsonValue>> = {
   focus: { name: 'Player' },
-  pick: { x: 640, y: 360 },
+  look: { hideUi: true, samples: [[640, 360]] },
   eval: { revision: '<from dev status>', code: 'return simulation.execution.report()' },
 };
 
@@ -620,6 +614,10 @@ function isPreviewManifest(value: unknown): boolean {
 function buildOptionsError(options: BuildOptions): string | undefined {
   if ((options.platform !== undefined || options.arch !== undefined) && options.target !== 'native')
     return 'platform and arch belong to the native build target';
+  if (options.player === true && options.target !== 'native')
+    return 'player belongs to the native build target';
+  if (options.player === true && (options.platform !== undefined || options.arch !== undefined))
+    return 'a Player game directory is the same for every platform and arch';
   if (options.appid !== undefined && !/^wx[0-9a-f]{16}$/.test(options.appid))
     return 'appid must be wx followed by 16 hexadecimal characters';
   if (options.appid !== undefined && options.target !== 'wechat')
@@ -925,7 +923,7 @@ export function createUnifiedCommandContributions(
       'Open project in View',
       'Starts the installed Engine View and opens the selected project.',
       async (args, context) => {
-        const hostPack = await (await import('../sdk.js')).findBundledViewHost();
+        const hostPack = await (await import('../engine-authoring.js')).findBundledViewHost();
         if (hostPack === undefined)
           return failCommand(
             'tool-capability-unavailable',
@@ -971,13 +969,6 @@ export function createUnifiedCommandContributions(
       'Import asset',
       'Imports a source asset through the project asset authority.',
       async (args) => (await import('../assets.js')).assetAddCommand(rootArgs(projectRoot, args)),
-    ),
-    command(
-      'sdk.install',
-      'Install SDK',
-      'Installs an SDK into a project directory.',
-      async (args) =>
-        (await import('../sdk-install.js')).sdkInstallCommand(rootArgs(projectRoot, args)),
     ),
     command(
       'asset.preview',

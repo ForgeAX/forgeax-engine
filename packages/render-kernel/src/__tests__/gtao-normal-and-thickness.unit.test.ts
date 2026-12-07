@@ -8,8 +8,10 @@ import {
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
   kernelMat4Multiply,
+  kernelMat4Ortho,
   kernelMat4Perspective,
   packKernelMeshVertices,
+  packViewUnprojectParams,
   WGSL_KERNEL_SSAO,
   WGSL_KERNEL_SSAO_MSAA,
 } from '../index.js';
@@ -124,10 +126,11 @@ describe('GTAO normal encoding unpack and independent radius/thickness gating', 
       const wgsl = buildGtaoHorizonWgsl(msaa);
       expect(wgsl).toContain('sampled_n4.xyz * 2.0 - vec3<f32>(1.0)');
       expect(wgsl).toContain('u_gtao.view_mat * vec4<f32>(sampled_n4.xyz, 0.0)');
-      expect(wgsl).toContain('abs(v1.z) < thickness');
-      expect(wgsl).toContain('abs(v2.z) < thickness');
-      expect(wgsl).toContain('min(len1 / radius, 1.0)');
-      expect(wgsl).toContain('min(len2 / radius, 1.0)');
+      expect(wgsl).toContain('abs(v.z) >= thickness');
+      expect(wgsl).toContain('all(sample_coord == coord)');
+      expect(wgsl).toContain('min(len / radius, 1.0)');
+      expect(wgsl).toContain('sample_horizon_cos(coord, uv0 + step_uv');
+      expect(wgsl).toContain('sample_horizon_cos(coord, uv0 - step_uv');
       expect(wgsl).not.toContain('radius * thickness');
     }
   });
@@ -209,26 +212,156 @@ describe('GTAO normal encoding unpack and independent radius/thickness gating', 
     expect(maxHaloDiff).toBeLessThanOrEqual(3);
   });
 
-  it('reconstructs GTAO and SSAO view positions at exact depth-texel centers to prevent half-res banding', () => {
+  it('reconstructs GTAO and SSAO view positions via CPU-precomputed UE-style params at texel centers with >=1px step floor', () => {
     for (const msaa of [false, true]) {
       const wgsl = buildGtaoHorizonWgsl(msaa);
+      expect(wgsl).toContain('inv_device_z_to_view_z: vec4<f32>');
+      expect(wgsl).toContain('screen_to_view: vec4<f32>');
       expect(wgsl).toContain('let uv0 = (vec2<f32>(coord) + 0.5) * inv_dims;');
       expect(wgsl).toContain('let p0 = reconstruct_view_pos(uv0, depth0);');
-      expect(wgsl).toContain('let uv1_c = (vec2<f32>(c1) + 0.5) * inv_dims;');
-      expect(wgsl).toContain('let v1 = reconstruct_view_pos(uv1_c, d1) - p0;');
-      expect(wgsl).toContain('let uv2_c = (vec2<f32>(c2) + 0.5) * inv_dims;');
-      expect(wgsl).toContain('let v2 = reconstruct_view_pos(uv2_c, d2) - p0;');
+      expect(wgsl).toContain('let uv_c = (vec2<f32>(sample_coord) + 0.5) * inv_dims;');
+      expect(wgsl).toContain('let v = reconstruct_view_pos(uv_c, d) - p0;');
+      expect(wgsl).toContain('if (raw_screen_radius < 1.0)');
+      expect(wgsl).toContain('let step_px = 1.0 + (screen_radius - 1.0) * (frac * frac);');
+      expect(wgsl).toContain('any(sample_uv_raw < vec2<f32>(0.0))');
       expect(wgsl).not.toContain('reconstruct_view_pos(in.uv, depth0)');
       expect(wgsl).not.toContain('reconstruct_view_pos(uv1, d1)');
       expect(wgsl).not.toContain('reconstruct_view_pos(uv2, d2)');
     }
     for (const ssao of [WGSL_KERNEL_SSAO, WGSL_KERNEL_SSAO_MSAA]) {
+      expect(ssao).toContain('inv_device_z_to_view_z: vec4<f32>');
+      expect(ssao).toContain('screen_to_view: vec4<f32>');
       expect(ssao).toContain('let uv0 = (vec2<f32>(px) + 0.5) * inv_dims;');
       expect(ssao).toContain('let p0 = view_pos_from_depth(uv0, d0);');
+      expect(ssao).toContain('if (raw_screen_rad_px < 1.0)');
+      expect(ssao).toContain('if (any(suv < vec2<f32>(0.0)) || any(suv >= vec2<f32>(1.0)))');
+      expect(ssao).toContain('if (all(spx == px))');
       expect(ssao).toContain(
         'let sp = view_pos_from_depth((vec2<f32>(spx) + 0.5) * inv_dims, sd);',
       );
     }
+  });
+
+  it('precomputes accurate f32 view-space reconstruction for Forward-Z, Reverse-Z, jittered perspective, and orthographic projections', () => {
+    const evalWgslF32 = (params: Float32Array, u: number, v: number, depth: number) => {
+      const f = Math.fround;
+      const z0 = params[0] ?? 0;
+      const z1 = params[1] ?? 0;
+      const z2 = params[2] ?? 0;
+      const z3 = params[3] ?? 0;
+      const sx = params[4] ?? 0;
+      const sy = params[5] ?? 0;
+      const bx = params[6] ?? 0;
+      const by = params[7] ?? 0;
+      const isPersp = Math.abs(z2) + Math.abs(z3) > 0;
+      const denom = f(f(z2 * f(1 - depth)) + f(z3 * depth));
+      const perspZ = Math.abs(denom) > 1e-7 ? f(1 / denom) : 0;
+      const zv = isPersp ? perspZ : f(f(z0 * depth) + z1);
+      const xyScale = isPersp ? zv : 1;
+      const xv = f(f(f(u * sx) + bx) * xyScale);
+      const yv = f(f(f(v * sy) + by) * xyScale);
+      return [xv, yv, zv] as const;
+    };
+
+    const projectAndVerify = (
+      proj: Float32Array,
+      points: readonly (readonly [number, number, number])[],
+      tolRel: number,
+    ) => {
+      const params = packViewUnprojectParams(proj, new Float32Array(8), 0);
+      for (const [vx, vy, vz] of points) {
+        const cx = (proj[0] ?? 0) * vx + (proj[8] ?? 0) * vz + (proj[12] ?? 0);
+        const cy = (proj[5] ?? 0) * vy + (proj[9] ?? 0) * vz + (proj[13] ?? 0);
+        const cz = (proj[10] ?? 0) * vz + (proj[14] ?? 0);
+        const cw = (proj[11] ?? 0) * vz + (proj[15] ?? 0);
+        const ndcX = cx / cw;
+        const ndcY = cy / cw;
+        const d = Math.fround(cz / cw);
+        const u = Math.fround((ndcX + 1) * 0.5);
+        const v = Math.fround((1 - ndcY) * 0.5);
+        const [rx, ry, rz] = evalWgslF32(params, u, v, d);
+        const scale = Math.max(Math.hypot(vx, vy, vz), 1);
+        expect(Math.abs(rx - vx) / scale).toBeLessThan(tolRel);
+        expect(Math.abs(ry - vy) / scale).toBeLessThan(tolRel);
+        expect(Math.abs(rz - vz) / scale).toBeLessThan(tolRel);
+      }
+    };
+
+    // 1. Forward-Z [0, 1] perspective with small near plane (0.05..260m)
+    const persp = kernelMat4Perspective(
+      (55 * Math.PI) / 180,
+      16 / 9,
+      0.05,
+      260,
+      new Float32Array(16),
+    );
+    projectAndVerify(
+      persp,
+      [
+        [0, 0, -0.15],
+        [4.2, -2.1, -18],
+        [-22.5, 11.0, -75],
+        [35.0, -15.0, -180],
+      ],
+      2e-4,
+    );
+
+    // 2. Asymmetric / TAA-jittered perspective (proj[8], proj[9] non-zero)
+    const jittered = new Float32Array(persp);
+    jittered[8] = 0.015;
+    jittered[9] = -0.02;
+    projectAndVerify(
+      jittered,
+      [
+        [0, 0, -5],
+        [-12, 8, -60],
+      ],
+      2e-4,
+    );
+
+    // 3. Reverse-Z [0, 1] perspective (finite far & infinite far)
+    const revFinite = new Float32Array(16);
+    revFinite[0] = persp[0] ?? 1;
+    revFinite[5] = persp[5] ?? 1;
+    revFinite[10] = 0.05 / (260 - 0.05);
+    revFinite[11] = -1;
+    revFinite[14] = (260 * 0.05) / (260 - 0.05);
+    projectAndVerify(
+      revFinite,
+      [
+        [0, 0, -0.5],
+        [-18, 9, -90],
+        [40, -12, -220],
+      ],
+      2e-5,
+    );
+
+    const revInf = new Float32Array(16);
+    revInf[0] = persp[0] ?? 1;
+    revInf[5] = persp[5] ?? 1;
+    revInf[10] = 0;
+    revInf[11] = -1;
+    revInf[14] = 0.05;
+    projectAndVerify(
+      revInf,
+      [
+        [1, -1, -2],
+        [-30, 15, -150],
+      ],
+      2e-5,
+    );
+
+    // 4. Off-center orthographic projection
+    const ortho = kernelMat4Ortho(-18, 26, -10, 14, 0.5, 120, new Float32Array(16));
+    projectAndVerify(
+      ortho,
+      [
+        [-10, 8, -1.5],
+        [4, -3, -42],
+        [20, 10, -110],
+      ],
+      1e-5,
+    );
   });
 
   it('produces uniform AO with zero horizontal banding on a grazing flat ground plane at half-res without G-Buffer', async () => {

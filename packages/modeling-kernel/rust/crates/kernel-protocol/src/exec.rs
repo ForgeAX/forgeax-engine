@@ -235,14 +235,22 @@ fn apply_op(
             let axis = r.read_u8()?;
             let degrees = r.read_f64()?;
             let has_pivot = r.read_u8()? != 0;
-            let pivot = if has_pivot { Some(r.read_vec3()?) } else { None };
+            let pivot = if has_pivot {
+                Some(r.read_vec3()?)
+            } else {
+                None
+            };
             let faces = session.effective_faces();
             rotate_faces(&mut session.mesh, &faces, axis, degrees, pivot)?;
         }
         OP_SCALE => {
             let factors = r.read_vec3()?;
             let has_pivot = r.read_u8()? != 0;
-            let pivot = if has_pivot { Some(r.read_vec3()?) } else { None };
+            let pivot = if has_pivot {
+                Some(r.read_vec3()?)
+            } else {
+                None
+            };
             let faces = session.effective_faces();
             scale_faces(&mut session.mesh, &faces, factors, pivot)?;
         }
@@ -299,8 +307,9 @@ fn apply_op(
         }
         OP_SUBDIVIDE => {
             let levels = r.read_u32()?;
-            let scheme = SubdivisionScheme::from_u8(r.read_u8()?)
-                .ok_or_else(|| KernelError::invalid_value("scheme", "invalid subdivision scheme"))?;
+            let scheme = SubdivisionScheme::from_u8(r.read_u8()?).ok_or_else(|| {
+                KernelError::invalid_value("scheme", "invalid subdivision scheme")
+            })?;
             let boundary = SubdivisionBoundary::from_u8(r.read_u8()?).ok_or_else(|| {
                 KernelError::invalid_value("boundary", "invalid subdivision boundary")
             })?;

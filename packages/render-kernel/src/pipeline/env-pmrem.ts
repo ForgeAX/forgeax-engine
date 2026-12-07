@@ -48,15 +48,20 @@ export function float32ToHalf(val: number): number {
   f32Scratch[0] = clamped;
   const bits = u32Scratch[0] as number;
   const sign = (bits >>> 16) & 0x8000;
-  const exp = ((bits >>> 23) & 0xff) - 127 + 15;
+  let exp = ((bits >>> 23) & 0xff) - 127 + 15;
   let mant = bits & 0x007fffff;
   if (exp <= 0) {
     if (exp < -10) return sign;
     mant = (mant | 0x00800000) >>> (1 - exp);
     return sign | ((mant + 0x00001000) >>> 13);
   }
+  mant += 0x00001000;
+  if ((mant & 0x00800000) !== 0) {
+    mant = 0;
+    exp += 1;
+  }
   if (exp >= 31) return sign | 0x7bff;
-  return sign | (exp << 10) | ((mant + 0x00001000) >>> 13);
+  return sign | (exp << 10) | (mant >>> 13);
 }
 
 function sanitizeChannel(v: number): number {
@@ -626,7 +631,8 @@ function prefilterSanitizedCubemapRgb(
   const pyramid = buildBoxPyramid(baseRgb, dim);
 
   // Stop at 4x4 for the coarsest mip (diffuse irradiance) when dim >= 16,
-  // or allow 2x2 for tiny test cubemaps.
+  // or allow 2x2 for tiny test cubemaps. Keeping irrMip >= 4x4 prevents
+  // hemisphere over-smoothing on diffuse surfaces.
   const maxFullMips = Math.floor(Math.log2(dim)) + 1;
   const mipCount = dim >= 16 ? Math.max(3, maxFullMips - 2) : Math.max(2, maxFullMips);
   const specMaxMip = mipCount - 2;
@@ -669,14 +675,15 @@ function prefilterSanitizedCubemapRgb(
   // Specular GGX mips 1 .. specMaxMip:
   // Exact inverse of UE quadratic mip mapping t = r * (1.7 - 0.7 * r) used in shaders.ts:
   //   r(t) = (1.7 - sqrt(2.89 - 2.8 * t)) / 1.4
-  // - Sharp/mid mips (r < 0.45): filtered VNDF importance sampling (48-64 samples) with smooth ONB.
-  // - Rough mips (r >= 0.45): deterministic paired solid-angle GGX integration over 16x16 source
-  //   (eliminates Hammersley undersampling blotches, tangent-frame seams, and face-edge clamping).
+  // - Sharp mips (r < 0.30): filtered VNDF importance sampling (48-64 samples) with smooth ONB.
+  // - Mid/rough mips (r >= 0.30): deterministic paired solid-angle GGX integration over 16x16 source
+  //   (eliminates Hammersley undersampling clouds/blotches at r=0.34..0.43, tangent-frame seams,
+  //   and face-edge clamping).
   for (let m = 1; m <= specMaxMip; m++) {
     const mSize = mipSizes[m] as number;
     const t = specMaxMip > 0 ? m / specMaxMip : 1;
     const roughness = t >= 1 ? 1 : (1.7 - Math.sqrt(Math.max(2.89 - 2.8 * t, 0))) / 1.4;
-    if (roughness >= 0.45) {
+    if (roughness >= 0.3) {
       convolveGgxSolidAngleMip(pairedSource, mSize, roughness, outU16, mipOffsets[m] as number);
     } else {
       const samples = mSize >= 64 ? 48 : 64;

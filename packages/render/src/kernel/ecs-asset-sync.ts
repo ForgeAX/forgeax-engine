@@ -1,10 +1,12 @@
+import { parseKtx2, transcodeBasis, transcodeKtx2 } from '@forgeax/engine-codec';
+import { VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-graphics-extras';
 // Automatic, revision-tracked synchronization of ECS `AssetRegistry` meshes, materials, and
 // textures into a `KernelSceneSource` partition. Eliminates manual `host.registerMesh` /
 // `host.registerMaterial` boilerplate when driving ordinary ECS scenes on `KernelRenderHost`.
 
 import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
 import { Time, type World } from '@forgeax/engine-ecs';
-import { meshAttributeWindow } from '@forgeax/engine-geometry';
+import { copyMeshAttribute, meshAttributeWindow } from '@forgeax/engine-geometry';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import {
   type KernelPrimitiveTopology,
@@ -60,9 +62,14 @@ function normalizeMaterialValuesToLinear(
   asset: MaterialAsset,
 ): Readonly<Record<string, MaterialValue | null>> {
   if (asset.values === undefined) return {};
+  const authored = (asset.parameters ?? []) as readonly ParamSchemaEntry[];
+  const authoredNames = new Set(authored.map((entry) => entry.name));
   const schema =
-    asset.parameters !== undefined && asset.parameters.length > 0
-      ? [...KERNEL_MATERIAL_COLOR_SCHEMA, ...(asset.parameters as readonly ParamSchemaEntry[])]
+    authored.length > 0
+      ? [
+          ...authored,
+          ...KERNEL_MATERIAL_COLOR_SCHEMA.filter((entry) => !authoredNames.has(entry.name)),
+        ]
       : KERNEL_MATERIAL_COLOR_SCHEMA;
   return materialValuesToLinearRuntime(asset.values, schema, asset.colorSpace);
 }
@@ -85,6 +92,8 @@ interface MaterialProjectionLike {
 }
 
 interface AssetRegistryLike extends GpuTextureBakeRegistryLike {
+  /** @internal */
+  _getMetrics?(): { increment(name: string): void } | null;
   getMaterialProjectionForPayload?(material: MaterialAsset): MaterialProjectionLike | undefined;
   getMaterialProjection?(handle: AssetHandle): {
     readonly ok: boolean;
@@ -703,10 +712,25 @@ function buildKernelVerticesFromMeshAsset(mesh: MeshAsset): {
   } else {
     const vertexCount = posWin.count;
     const positions = copyWindowVec3(posWin, vertexCount, 0);
-    const normals = copyWindowVec3(normWin, vertexCount, 1);
+    const unpackedNormals =
+      normWin === undefined && mesh.attributes.tangentFrame !== undefined
+        ? copyMeshAttribute(mesh, 'normal')
+        : undefined;
+    const normals =
+      unpackedNormals instanceof Float32Array && unpackedNormals.length >= vertexCount * 3
+        ? unpackedNormals
+        : copyWindowVec3(normWin, vertexCount, 1);
+    const unpackedTangents =
+      tanWin === undefined && colorWin === undefined && mesh.attributes.tangentFrame !== undefined
+        ? copyMeshAttribute(mesh, 'tangent')
+        : undefined;
+    const effectiveTanWin =
+      unpackedTangents instanceof Float32Array && unpackedTangents.length >= vertexCount * 4
+        ? { data: unpackedTangents, offset: 0, stride: 4, components: 4, count: vertexCount }
+        : tanWin;
     const uvs = copyWindowVec2(uvWin, vertexCount);
     base12 = packKernelMeshVertices(positions, normals, uvs);
-    writeTangentsOrVertexColors(base12, vertexCount, tanWin, colorWin);
+    writeTangentsOrVertexColors(base12, vertexCount, effectiveTanWin as typeof tanWin, colorWin);
   }
   if (!skinned) {
     return { vertices: base12, skinned: false, hasVertexColors };
@@ -1000,6 +1024,152 @@ function float32Equal(a: Float32Array, b: Float32Array): boolean {
  * Lazily mirrors `AssetRegistry` meshes, materials, and textures referenced by ECS entities
  * into a `KernelSceneSource`, tracking per-handle revisions so unchanged assets incur O(1) cost.
  */
+
+interface DecodedKtx2Entry {
+  readonly rev: number;
+  readonly width: number;
+  readonly height: number;
+  readonly data: Uint8Array;
+}
+
+interface DecodedVideoPixels {
+  readonly width: number;
+  readonly height: number;
+  readonly data: Uint8Array;
+  readonly stamp: number;
+}
+
+interface TrackedVideoTexture {
+  readonly key: number;
+  readonly handle: AssetHandle;
+  uploadedStamp: number;
+  pendingStamp: number;
+  decoded: DecodedVideoPixels | undefined;
+  hasPlaceholder: boolean;
+  version: number;
+  texKey: KernelResourceKey;
+  readonly materialKeys: Set<number>;
+}
+
+function isWebCodecsVideoFrame(source: unknown): source is VideoFrame {
+  return typeof VideoFrame !== 'undefined' && source instanceof VideoFrame;
+}
+
+function unpackStridedRgba(
+  buf: Uint8Array,
+  width: number,
+  height: number,
+  offset: number,
+  stride: number,
+): Uint8Array {
+  if (stride === width * 4 && offset === 0 && buf.byteLength === width * height * 4) return buf;
+  const tight = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const start = offset + y * stride;
+    tight.set(buf.subarray(start, start + width * 4), y * width * 4);
+  }
+  return tight;
+}
+
+function convertNativePlanesToRgba(
+  buf: Uint8Array,
+  width: number,
+  height: number,
+  offset: number,
+  stride: number,
+  swapRB: boolean,
+  opaqueA: boolean,
+): Uint8Array {
+  const tight = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const rowStart = offset + y * stride;
+    const dstStart = y * width * 4;
+    for (let x = 0; x < width; x++) {
+      const si = rowStart + x * 4;
+      const di = dstStart + x * 4;
+      tight[di] = buf[swapRB ? si + 2 : si] ?? 0;
+      tight[di + 1] = buf[si + 1] ?? 0;
+      tight[di + 2] = buf[swapRB ? si : si + 2] ?? 0;
+      tight[di + 3] = opaqueA ? 255 : (buf[si + 3] ?? 255);
+    }
+  }
+  return tight;
+}
+
+async function copyVideoFrameRgba(
+  cloned: VideoFrame,
+  stamp: number,
+): Promise<DecodedVideoPixels | undefined> {
+  try {
+    const width = Math.max(1, (cloned.displayWidth || cloned.codedWidth || 0) | 0);
+    const height = Math.max(1, (cloned.displayHeight || cloned.codedHeight || 0) | 0);
+    try {
+      const buf = new Uint8Array(cloned.allocationSize({ format: 'RGBA' }));
+      const layouts = await cloned.copyTo(buf, { format: 'RGBA' });
+      const data = unpackStridedRgba(
+        buf,
+        width,
+        height,
+        layouts[0]?.offset ?? 0,
+        layouts[0]?.stride ?? width * 4,
+      );
+      return { width, height, data, stamp };
+    } catch {
+      const fmt = cloned.format;
+      if (fmt !== 'RGBA' && fmt !== 'RGBX' && fmt !== 'BGRA' && fmt !== 'BGRX') {
+        return undefined;
+      }
+      const buf = new Uint8Array(cloned.allocationSize());
+      const layouts = await cloned.copyTo(buf);
+      const data = convertNativePlanesToRgba(
+        buf,
+        width,
+        height,
+        layouts[0]?.offset ?? 0,
+        layouts[0]?.stride ?? width * 4,
+        fmt === 'BGRA' || fmt === 'BGRX',
+        fmt === 'RGBX' || fmt === 'BGRX',
+      );
+      return { width, height, data, stamp };
+    }
+  } catch {
+    return undefined;
+  } finally {
+    cloned.close();
+  }
+}
+
+function readHtmlVideoRgbaSync(source: unknown): DecodedVideoPixels | undefined {
+  if (source === null || source === undefined || typeof OffscreenCanvas === 'undefined') {
+    return undefined;
+  }
+  const s = source as {
+    readonly videoWidth?: number;
+    readonly videoHeight?: number;
+    readonly currentTime?: number;
+  };
+  const width = (s.videoWidth ?? 0) | 0;
+  const height = (s.videoHeight ?? 0) | 0;
+  if (width <= 0 || height <= 0) return undefined;
+  try {
+    const canvas = new OffscreenCanvas(width, height);
+    const ctx = canvas.getContext('2d');
+    if (ctx === null) return undefined;
+    ctx.drawImage(source as CanvasImageSource, 0, 0, width, height);
+    const raw = ctx.getImageData(0, 0, width, height).data;
+    const stamp =
+      (s.currentTime ?? 0) * 1e6 + (raw[0] ?? 0) * 65536 + (raw[1] ?? 0) * 256 + (raw[2] ?? 0);
+    return {
+      width,
+      height,
+      data: new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength),
+      stamp,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export class EcsAssetSync {
   private readonly source: KernelSceneSource;
   private readonly customSurfaceSync = new EcsCustomSurfaceSync();
@@ -1028,6 +1198,10 @@ export class EcsAssetSync {
   private readonly scrollingMaterials = new Map<number, TextureUvScrollSpec>();
   private readonly samplerRevisions = new Map<number, number>();
   private readonly textureRevisions = new Map<number, number>();
+  private readonly decodedKtx2 = new Map<number, DecodedKtx2Entry>();
+  private readonly pendingKtx2 = new Set<string>();
+  private readonly videoTextures = new Map<number, TrackedVideoTexture>();
+  private currentWorld: World | undefined;
   private readonly canvasTextures = new Map<string, TrackedCanvasTexture>();
   private readonly manualMeshKeys = new Set<string>();
   private readonly manualMaterialKeys = new Set<string>();
@@ -1187,7 +1361,193 @@ export class EcsAssetSync {
     this.source.removeMesh(key);
   }
 
-  ensureTextureHandle(world: World, handle: AssetHandle): number | undefined {
+  private resolveWorldVideoFrame(handle: AssetHandle): unknown {
+    const w = this.currentWorld;
+    if (w === undefined) return undefined;
+    const clip = handle as AssetHandle<'video'>;
+    if (w.hasResource(VIDEO_SOURCE_PROVIDER_KEY)) {
+      const direct = w.getResource(VIDEO_SOURCE_PROVIDER_KEY).getSource(0 as never, clip);
+      if (direct !== undefined) return direct;
+    }
+    const raw = (
+      w as unknown as {
+        readonly resources?: ReadonlyMap<
+          { readonly name?: string },
+          { getSource?: (e: unknown, c: unknown) => unknown }
+        >;
+      }
+    ).resources;
+    if (raw === undefined) return undefined;
+    let found: unknown;
+    for (const [k, v] of raw) {
+      if (k?.name === 'VideoSourceProvider' && typeof v?.getSource === 'function') {
+        const candidate = v.getSource(0 as never, clip);
+        if (candidate !== undefined) found = candidate;
+      }
+    }
+    return found;
+  }
+
+  private scheduleVideoFrameDecode(tracked: TrackedVideoTexture, frame: VideoFrame): void {
+    const stamp = frame.timestamp ?? 0;
+    if (tracked.uploadedStamp === stamp || tracked.pendingStamp === stamp) return;
+    if (tracked.decoded?.stamp === stamp) return;
+    let cloned: VideoFrame;
+    try {
+      cloned = frame.clone();
+    } catch {
+      return;
+    }
+    tracked.pendingStamp = stamp;
+    void copyVideoFrameRgba(cloned, stamp).then((decoded) => {
+      if (tracked.pendingStamp === stamp) tracked.pendingStamp = Number.NaN;
+      if (decoded !== undefined) tracked.decoded = decoded;
+    });
+  }
+
+  private uploadDecodedVideoPixels(
+    tracked: TrackedVideoTexture,
+    pixels: DecodedVideoPixels,
+  ): KernelResourceKey | undefined {
+    if (tracked.uploadedStamp === pixels.stamp) return tracked.texKey;
+    if (!Number.isNaN(tracked.uploadedStamp) || tracked.hasPlaceholder) {
+      this.source.removeTexture(tracked.texKey);
+    }
+    tracked.version += 1;
+    tracked.texKey = `video:${tracked.key}:v${tracked.version}`;
+    const res = this.source.ensureTexture({
+      key: tracked.texKey,
+      width: pixels.width,
+      height: pixels.height,
+      data: pixels.data,
+      format: 'rgba8unorm-srgb',
+      srgb: true,
+    });
+    if (!res.ok) return undefined;
+    tracked.uploadedStamp = pixels.stamp;
+    tracked.hasPlaceholder = false;
+    return tracked.texKey;
+  }
+
+  private ensureVideoTexture(key: number, handle: AssetHandle): KernelResourceKey | undefined {
+    let tracked = this.videoTextures.get(key);
+    if (tracked === undefined) {
+      tracked = {
+        key,
+        handle,
+        uploadedStamp: Number.NaN,
+        pendingStamp: Number.NaN,
+        decoded: undefined,
+        hasPlaceholder: false,
+        version: 0,
+        texKey: `video:${key}:v0`,
+        materialKeys: new Set(),
+      };
+      this.videoTextures.set(key, tracked);
+    }
+    const source = this.resolveWorldVideoFrame(handle);
+    if (isWebCodecsVideoFrame(source)) {
+      this.scheduleVideoFrameDecode(tracked, source);
+    } else {
+      const syncPixels = readHtmlVideoRgbaSync(source);
+      if (syncPixels !== undefined) tracked.decoded = syncPixels;
+    }
+    if (tracked.decoded !== undefined) {
+      return this.uploadDecodedVideoPixels(tracked, tracked.decoded);
+    }
+    if (!tracked.hasPlaceholder && Number.isNaN(tracked.uploadedStamp)) {
+      const res = this.source.ensureTexture({
+        key: tracked.texKey,
+        width: 1,
+        height: 1,
+        data: new Uint8Array([255, 255, 255, 255]),
+        format: 'rgba8unorm-srgb',
+        srgb: true,
+      });
+      if (res.ok) tracked.hasPlaceholder = true;
+    }
+    return tracked.hasPlaceholder || !Number.isNaN(tracked.uploadedStamp)
+      ? tracked.texKey
+      : undefined;
+  }
+
+  private ensureEncodedKtx2Texture(
+    key: number,
+    rev: number,
+    asset: TextureAsset,
+  ): number | undefined {
+    const cached = this.decodedKtx2.get(key);
+    if (cached !== undefined && cached.rev === rev) {
+      this.source.removeTexture(key);
+      const res = this.source.ensureTexture({
+        key,
+        width: cached.width,
+        height: cached.height,
+        data: cached.data,
+        format: asset.colorSpace === 'srgb' ? 'rgba8unorm-srgb' : 'rgba8unorm',
+        srgb: asset.colorSpace === 'srgb',
+      });
+      if (res.ok) {
+        this.textureRevisions.set(key, rev);
+        return key;
+      }
+      return undefined;
+    }
+    const jobKey = `${key}:${rev}`;
+    if (!this.pendingKtx2.has(jobKey)) {
+      this.pendingKtx2.add(jobKey);
+      const bytes = asset.data.slice();
+      void (async () => {
+        try {
+          const parsed = parseKtx2(bytes);
+          const decoded = parsed.ok
+            ? await transcodeKtx2(parsed.value, 'rgba8unorm')
+            : await transcodeBasis(bytes, 'rgba8unorm');
+          const mip0 = decoded.ok ? decoded.value.mips[0] : undefined;
+          if (mip0 !== undefined) {
+            this.decodedKtx2.set(key, {
+              rev,
+              width: mip0.width,
+              height: mip0.height,
+              data: new Uint8Array(mip0.data),
+            });
+            this.textureRevisions.delete(key);
+            for (const matKey of this.materialRevisions.keys()) {
+              this.materialRevisions.set(matKey, -1);
+            }
+          }
+        } finally {
+          this.pendingKtx2.delete(jobKey);
+        }
+      })();
+    }
+    if (!this.textureRevisions.has(key)) {
+      this.source.ensureTexture({
+        key,
+        width: 1,
+        height: 1,
+        data: new Uint8Array([255, 255, 255, 255]),
+        format: 'rgba8unorm-srgb',
+        srgb: true,
+      });
+    }
+    return key;
+  }
+
+  private refreshVideoTextures(world: World): void {
+    for (const tracked of this.videoTextures.values()) {
+      const prev = tracked.uploadedStamp;
+      this.ensureVideoTexture(tracked.key, tracked.handle);
+      if (tracked.uploadedStamp !== prev) {
+        for (const matKey of tracked.materialKeys) {
+          this.invalidateTrackedMaterial(world, matKey);
+        }
+      }
+    }
+  }
+
+  ensureTextureHandle(world: World, handle: AssetHandle): KernelResourceKey | undefined {
+    this.currentWorld = world;
     const registry = getWorldAssetRegistry(world);
     if (registry === undefined) return undefined;
     return this.ensureTexture(registry, handle);
@@ -1271,31 +1631,20 @@ export class EcsAssetSync {
     });
   }
 
-  ensureTexture(registry: AssetRegistryLike, handle: AssetHandle): number | undefined {
-    const key = Number(handle);
-    if (key <= 0) return undefined;
-    if (this.manualTextureKeys.has(String(key))) return key;
-    const revRes = registry.revision(handle);
-    if (!revRes.ok) return undefined;
-    const rev = revRes.value;
-    const prevRev = this.textureRevisions.get(key);
-    if (prevRev === rev) return key;
-
-    const asset = readSnapshotAsset<TextureAsset | GpuTextureAsset>(registry, handle);
-    if (asset === undefined) return undefined;
-    if (asset.kind === 'gpu-texture') {
-      if (this.gpuTextureSync === undefined) return undefined;
-      return this.gpuTextureSync.ensureGeneratedTexture(registry, handle, asset);
-    }
-    if (asset.kind !== 'texture' || asset.encoding !== undefined) {
-      return undefined;
+  private uploadStaticTextureAsset(
+    key: number,
+    rev: number,
+    prevRev: number | undefined,
+    asset: TextureAsset,
+  ): number | undefined {
+    if (asset.encoding !== undefined) {
+      return this.ensureEncodedKtx2Texture(key, rev, asset);
     }
     const meta = resolveTextureShape(asset);
     if (meta === undefined) return undefined;
     if (prevRev !== undefined) {
       this.source.removeTexture(key);
     }
-
     const res = this.source.ensureTexture({
       key,
       width: meta.width,
@@ -1316,6 +1665,28 @@ export class EcsAssetSync {
       return key;
     }
     return undefined;
+  }
+
+  ensureTexture(registry: AssetRegistryLike, handle: AssetHandle): KernelResourceKey | undefined {
+    const key = Number(handle);
+    if (key <= 0) return undefined;
+    if (this.manualTextureKeys.has(String(key))) return key;
+    const revRes = registry.revision(handle);
+    if (!revRes.ok) return undefined;
+    const rev = revRes.value;
+    const prevRev = this.textureRevisions.get(key);
+    if (prevRev === rev) return key;
+
+    const asset = readSnapshotAsset<TextureAsset | GpuTextureAsset>(registry, handle);
+    if (asset === undefined) return undefined;
+    if (asset.kind === 'gpu-texture') {
+      return this.gpuTextureSync?.ensureGeneratedTexture(registry, handle, asset);
+    }
+    if ((asset as { readonly kind?: string }).kind === 'video') {
+      return this.ensureVideoTexture(key, handle);
+    }
+    if (asset.kind !== 'texture') return undefined;
+    return this.uploadStaticTextureAsset(key, rev, prevRev, asset);
   }
 
   private ensureCanvasTexture(
@@ -1372,7 +1743,11 @@ export class EcsAssetSync {
     materialKey: number,
   ): KernelResourceKey | undefined {
     const h = extractTextureHandle(val);
-    if (h !== undefined) return this.ensureTexture(registry, h);
+    if (h !== undefined) {
+      const tk = this.ensureTexture(registry, h);
+      this.videoTextures.get(Number(h))?.materialKeys.add(materialKey);
+      return tk;
+    }
     if (val !== null && val !== undefined && typeof val === 'object' && 'source' in val) {
       const src = (val as { readonly source?: unknown }).source;
       const rtBinding = resolveRenderTargetMaterialSource(src as never);
@@ -1639,29 +2014,61 @@ export class EcsAssetSync {
     };
   }
 
-  private buildSpriteMaterialInput(
+  private prepareSpriteNineSliceAndTileMetrics(
     key: number,
     rev: number,
-    asset: MaterialAsset,
+    values: Readonly<Record<string, MaterialValue | null | undefined>>,
+    pivotAndSize: readonly [number, number, number, number],
     registry: AssetRegistryLike,
-  ): { readonly input: KernelStandardMaterialInput; readonly meta: SpriteMaterialMeta } {
-    const values = normalizeMaterialValuesToLinear(asset);
+  ): KernelResourceKey | undefined {
+    const slicesAndMode = extractSpriteSlicesAndMode(values);
+    const isTileSprite =
+      (slicesAndMode !== undefined && slicesAndMode[3] < 0) ||
+      extractScalar(values.sliceMode, 0) !== 0;
+    if (isTileSprite) {
+      const smpHandle =
+        extractSamplerHandle(values.baseColorTexture) ?? extractSamplerHandle(values.texture);
+      const smpAsset =
+        smpHandle === undefined ? undefined : readSnapshotAsset<SamplerAsset>(registry, smpHandle);
+      if (
+        smpAsset?.kind === 'sampler' &&
+        (smpAsset.addressModeU !== 'repeat' || smpAsset.addressModeV !== 'repeat')
+      ) {
+        registry._getMetrics?.()?.increment('nineslice.tile-needs-repeat-sampler');
+      }
+    }
+    if (slicesAndMode === undefined) return undefined;
+    const candidateKey = `sprite_9slice:${key}:r${rev}:${slicesAndMode.map((v) => v.toFixed(4)).join(',')}`;
+    const meshRes = this.source.ensureMesh(
+      buildSpriteNineSliceMeshInput(candidateKey, slicesAndMode, pivotAndSize[0], pivotAndSize[1]),
+    );
+    return meshRes.ok ? candidateKey : undefined;
+  }
+
+  private buildSpriteBaseMaterialInput(
+    key: number,
+    asset: MaterialAsset,
+    values: Readonly<Record<string, MaterialValue | null | undefined>>,
+    flipX: boolean,
+    flipY: boolean,
+    registry: AssetRegistryLike,
+  ): KernelStandardMaterialInput {
     const flags = resolveMaterialRenderFlags(asset);
     const baseColor = extractColor4(values.colorTint ?? values.baseColor, [1, 1, 1, 1]);
     const region = extractVec4(values.region, [0, 0, 1, 1]);
-    const pivotAndSize = extractVec4(values.pivotAndSize, [0.5, 0.5, 1, 1]);
-    const flipX = extractScalar(values.flipX, 0) !== 0;
-    const flipY = extractScalar(values.flipY, 0) !== 0;
     const texVal = values.baseColorTexture ?? values.texture;
     const baseColorTextureKey = this.resolveMaterialTexture(registry, texVal, key);
     const samplerKey = this.resolveMaterialSampler(registry, values);
+    const hasExplicitPasses =
+      'passes' in asset && Array.isArray(asset.passes) && asset.passes.length > 0;
     const transparent =
-      flags.transparent || baseColor[3] < 0.999 || baseColorTextureKey !== undefined;
+      flags.transparent ||
+      (!hasExplicitPasses && (baseColor[3] < 0.999 || baseColorTextureKey !== undefined));
     const isLitSprite = isSpriteLitMaterialAsset(asset);
     const spriteLitKey = isLitSprite
       ? this.customSurfaceSync.ensureSpriteLitShader(this.source)
       : undefined;
-    const input: KernelStandardMaterialInput = {
+    return {
       key,
       baseColor,
       metallic: 0,
@@ -1672,26 +2079,34 @@ export class EcsAssetSync {
       transparent,
       alphaMode: transparent ? 'blend' : 'opaque',
       depthWrite: flags.depthWrite ?? !transparent,
+      ...(flags.noBlending === undefined ? {} : { noBlending: flags.noBlending }),
+      ...(flags.queue === undefined ? {} : { queue: flags.queue }),
       fog: false,
       uvTransform: computeSpriteUvTransform(region, flipX, flipY),
       ...(samplerKey === undefined ? {} : { samplerKey }),
       ...(spriteLitKey === undefined ? {} : { customShaderKey: spriteLitKey }),
       baseColorTextureKey,
     };
-    const slicesAndMode = extractSpriteSlicesAndMode(values);
-    let nineSliceMeshKey: KernelResourceKey | undefined;
-    if (slicesAndMode !== undefined) {
-      const candidateKey = `sprite_9slice:${key}:r${rev}:${slicesAndMode.map((v) => v.toFixed(4)).join(',')}`;
-      const meshRes = this.source.ensureMesh(
-        buildSpriteNineSliceMeshInput(
-          candidateKey,
-          slicesAndMode,
-          pivotAndSize[0],
-          pivotAndSize[1],
-        ),
-      );
-      if (meshRes.ok) nineSliceMeshKey = candidateKey;
-    }
+  }
+
+  private buildSpriteMaterialInput(
+    key: number,
+    rev: number,
+    asset: MaterialAsset,
+    registry: AssetRegistryLike,
+  ): { readonly input: KernelStandardMaterialInput; readonly meta: SpriteMaterialMeta } {
+    const values = normalizeMaterialValuesToLinear(asset);
+    const pivotAndSize = extractVec4(values.pivotAndSize, [0.5, 0.5, 1, 1]);
+    const flipX = extractScalar(values.flipX, 0) !== 0;
+    const flipY = extractScalar(values.flipY, 0) !== 0;
+    const input = this.buildSpriteBaseMaterialInput(key, asset, values, flipX, flipY, registry);
+    const nineSliceMeshKey = this.prepareSpriteNineSliceAndTileMetrics(
+      key,
+      rev,
+      values,
+      pivotAndSize,
+      registry,
+    );
     const meta: SpriteMaterialMeta = {
       revision: rev,
       baseInput: input,
@@ -1854,14 +2269,17 @@ export class EcsAssetSync {
   }
 
   syncTrackedRevisions(world: World): ReadonlySet<number> | undefined {
+    this.currentWorld = world;
+    this.refreshVideoTextures(world);
     this.syncCanvasTextureVersions(world);
     this.externalTextureSync?.syncOrdinaryTextures((matKey) => {
       this.invalidateTrackedMaterial(world, matKey);
     });
     this.syncScrollingMaterials(world);
-    if (this.meshRevisions.size === 0 && this.materialRevisions.size === 0) return undefined;
     const registry = getWorldAssetRegistry(world);
     if (registry === undefined) return undefined;
+    this.gpuTextureSync?.syncRevisions(registry);
+    if (this.meshRevisions.size === 0 && this.materialRevisions.size === 0) return undefined;
     let replacedMeshKeys: Set<number> | undefined;
     for (const [key, rev] of this.meshRevisions) {
       const handle = key as unknown as AssetHandle;
@@ -1871,11 +2289,24 @@ export class EcsAssetSync {
         replacedMeshKeys.add(key);
       }
     }
-    for (const [key, rev] of this.materialRevisions) {
-      const handle = key as unknown as AssetHandle;
-      const cur = registry.revision(handle);
-      if (cur.ok && cur.value !== rev) {
-        this.ensureMaterial(world, handle);
+    let anyTexReplaced = false;
+    for (const [texKey, texRev] of this.textureRevisions) {
+      const curTex = registry.revision(texKey as unknown as AssetHandle);
+      if (curTex.ok && curTex.value !== texRev) {
+        anyTexReplaced = true;
+      }
+    }
+    if (anyTexReplaced) {
+      for (const matKey of [...this.materialRevisions.keys()]) {
+        this.invalidateTrackedMaterial(world, matKey);
+      }
+    } else {
+      for (const [key, rev] of this.materialRevisions) {
+        const handle = key as unknown as AssetHandle;
+        const cur = registry.revision(handle);
+        if (cur.ok && cur.value !== rev) {
+          this.invalidateTrackedMaterial(world, handle as unknown as number);
+        }
       }
     }
     this.syncCustomMaterialLiveParams(registry, readWorldElapsedSeconds(world));
@@ -1909,6 +2340,7 @@ export class EcsAssetSync {
     this.scrollingMaterials.clear();
     this.samplerRevisions.clear();
     this.textureRevisions.clear();
+    this.videoTextures.clear();
     this.canvasTextures.clear();
     this.manualMeshKeys.clear();
     this.manualMaterialKeys.clear();

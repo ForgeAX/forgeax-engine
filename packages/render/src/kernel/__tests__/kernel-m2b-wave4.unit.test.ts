@@ -40,6 +40,7 @@ import {
   type SubsystemsFrameContext,
   type SubsystemsHostAdapter,
 } from '../ecs-subsystems-sync';
+import { MaterialUseIndex } from '../material-use-index';
 
 function dummyFeature(name: string): KernelRenderFeature<KernelStandardPipelineFrame> {
   return { name, stage: 'after-transparent', install: () => ok(undefined) };
@@ -97,6 +98,8 @@ function makeFrameCtx(
     },
     lights: [],
     envBinding: {},
+    // These scenes render no material-driven feature.
+    materialUse: new MaterialUseIndex(),
   };
 }
 
@@ -113,8 +116,10 @@ describe('Wave M2B-4 unit parity (MSAA, LightShafts, ShadowTarget, EditorAssista
       outputFormat: 'rgba8unorm',
       enableWaterAdvanced: () =>
         ok({ feature: dummyFeature('w'), featureName: 'w', setParams() {}, dispose() {} }),
-      enableVolumetricCloud: () =>
-        ok({ feature: dummyFeature('c'), featureName: 'c', setParams() {}, dispose() {} }),
+      enableCloudLayer: () => {
+        throw new Error('the cloud layer is not part of this test');
+      },
+      resolveCloudTexture: () => undefined,
       enableSubsurfaceScatter: () =>
         ok({ feature: dummyFeature('s'), featureName: 's', setParams() {}, dispose() {} }),
       enableOit: () =>

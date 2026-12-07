@@ -28,6 +28,17 @@ const required = <T>(v: T | null | undefined): T => {
   return v;
 };
 
+// Meshes share pooled vertex pages: the draw addresses its mesh by the bound offset and base
+// vertex, with the stride its pipeline declares.
+function drawnVertexRange(work: WorkEntry, boundOffset: number) {
+  const pipeline = work.pipeline.descriptor as {
+    desc: { vertex: { buffers: readonly { arrayStride: number }[] } };
+  };
+  const stride = required(pipeline.desc.vertex.buffers[0]).arrayStride;
+  const baseVertex = (work.drawCall as { baseVertex?: number }).baseVertex ?? 0;
+  return { first: boundOffset + baseVertex * stride, stride };
+}
+
 async function readPickingWork(replay: ReplaySession, work: WorkEntry, buffers: readonly string[]) {
   const output = required(workOutputs(work).find((entry) => entry.role === 'color'));
   const reads = (
@@ -285,11 +296,12 @@ export async function verifySkinnedPicking(
           const bytes = new DataView(vbo.bytes.buffer, vbo.bytes.byteOffset, vbo.bytes.byteLength);
           const source = scene.mesh.attributes.position as Float32Array;
           const vertexCount = source.length / 3;
-          const stride = vbo.bytes.byteLength / 4 / vertexCount;
+          const { first, stride } = drawnVertexRange(work, vertex.offset);
+          expect(first + vertexCount * stride).toBeLessThanOrEqual(vbo.bytes.byteLength);
           const delta = required(scene.mesh.morphTargets?.[0]?.position);
           for (let v = 0; v < vertexCount; v++)
             for (let axis = 0; axis < 3; axis++)
-              expect(bytes.getFloat32((v * stride + axis) * 4, true)).toBeCloseTo(
+              expect(bytes.getFloat32(first + v * stride + axis * 4, true)).toBeCloseTo(
                 (source[v * 3 + axis] as number) + weight * (delta[v * 3 + axis] as number),
                 5,
               );

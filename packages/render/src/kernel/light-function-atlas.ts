@@ -10,7 +10,6 @@ import {
   type KernelStandardLightInput,
   type KernelStandardPipelineFrame,
   type KernelStandardSceneRenderer,
-  MAX_KERNEL_LIGHTS,
   ok,
   type PipelineId,
   type Result,
@@ -212,7 +211,7 @@ export class KernelLightFunctionAtlas {
     lights: readonly KernelStandardLightInput[],
     candidates: readonly LightFunctionAtlasCandidate[] | undefined,
   ): number {
-    const lightCount = Math.min(lights.length, MAX_KERNEL_LIGHTS);
+    const lightCount = lights.length;
     this.slotByLight.clear();
     for (let i = 0; i < lightCount; i++) {
       const light = lights[i];

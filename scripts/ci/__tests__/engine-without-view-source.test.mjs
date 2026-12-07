@@ -5,7 +5,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
-import { SDK_RESOURCE_ALLOWLIST } from '../../forgeax/sdk-lib.mjs';
+import { ENGINE_RESOURCE_ALLOWLIST } from '../../forgeax/engine-package-lib.mjs';
 import { prepareEngineWithoutViewContent } from '../engine-without-view-source.mjs';
 
 test('retains ordinary Content sources in a Git projection without private Assets or View', async () => {
@@ -34,7 +34,7 @@ test('retains ordinary Content sources in a Git projection without private Asset
       false,
     );
     assert.equal(
-      SDK_RESOURCE_ALLOWLIST.some(({ package: name }) => name === '@forgeax/engine-content'),
+      ENGINE_RESOURCE_ALLOWLIST.some(({ package: name }) => name === '@forgeax/engine-content'),
       false,
     );
     for (const file of files) {
@@ -64,7 +64,7 @@ test('resource preparation preserves projected Content sources and excludes unli
   const sourceRoot = await mkdtemp(resolve(tmpdir(), 'engine-without-view-'));
   try {
     const originalRoot = resolve(import.meta.dirname, '../../..');
-    for (const entry of SDK_RESOURCE_ALLOWLIST)
+    for (const entry of ENGINE_RESOURCE_ALLOWLIST)
       await cp(resolve(originalRoot, entry.sourceRoot), resolve(repositoryRoot, entry.sourceRoot), {
         recursive: true,
       });

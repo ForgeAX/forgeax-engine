@@ -331,7 +331,14 @@ describe('Module 1 Wave M1-B: diagnostics, textureGeneration, SSR, reflection, s
       expect(info.directionalShadow?.cascadeCount).toBe(3);
       expect(info.directionalShadow?.writerPasses).toBe(3);
       expect(info.directionalShadow?.forwardReceiver?.status).toBe('accepted');
-      expect(info.pointShadow).toEqual({ status: 'ready', requested: 1, admitted: 1 });
+      expect(info.pointShadow).toEqual({
+        status: 'ready',
+        requested: 1,
+        admitted: 1,
+        shadowed: 1,
+        shadowAtlasOccupancy: 1,
+        shadowAtlasCapacity: 4,
+      });
       expect(info.capsuleShadow?.capsuleCount).toBe(1);
       expect(info.frustumStats).toEqual({ total: 0, culled: 0 });
       expect(info.renderScene?.gpuDriven.submitted).toBe(true);

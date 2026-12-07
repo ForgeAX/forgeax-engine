@@ -81,10 +81,11 @@ describe('directional PCSS receiver variant', () => {
     expect(/fn sampleDirectionalPcss\w*\(/.test(code)).toBe(!simple);
     expect(/fn pickCascadeLayer\w*\(/.test(code)).toBe(!simple);
     // Full lighting keeps the actual RectArea, IES and Cookie sample paths.
-    for (const resource of ['cookieTexture', 'ltcGgxTexture']) {
-      expect(new RegExp(`textureSampleLevel\\(${resource}\\w*,`).test(code)).toBe(!lean);
-    }
-    expect(/textureSampleLevel\(iesProfileTexture\w*,/.test(code)).toBe(true);
+    expect(/textureSampleLevel\(ltcGgxTexture\w*,/.test(code)).toBe(!lean);
+    expect(
+      /(?:textureSampleLevel|sampleSpotCookieTexture\w*)\(\s*cookieTexture\w*,/.test(code),
+    ).toBe(!lean);
+    expect(/sampleIesTexture\w*\(\s*iesProfileTexture\w*,/.test(code)).toBe(true);
     expect(code.includes('probeBlendRecords')).toBe(probe);
   });
 

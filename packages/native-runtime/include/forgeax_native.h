@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x495b29960caa1f3b
+// ABI_HASH: 0x109ca7a77bd3d621
 
 #ifndef FORGEAX_NATIVE_H
 #define FORGEAX_NATIVE_H
@@ -12,8 +12,8 @@
 extern "C" {
 #endif
 
-#define FORGEAX_NATIVE_ABI_VERSION 1u
-#define FORGEAX_NATIVE_ABI_HASH UINT64_C(0x495b29960caa1f3b)
+#define FORGEAX_NATIVE_ABI_VERSION 2u
+#define FORGEAX_NATIVE_ABI_HASH UINT64_C(0x109ca7a77bd3d621)
 
 typedef struct ForgeaxByteSlice {
   const uint8_t* ptr;
@@ -36,11 +36,12 @@ void forgeax_vfs_set_android_asset_manager(void* asset_manager);
 
 int32_t forgeax_runtime_version(ForgeaxOwnedBytes* out_value);
 int32_t forgeax_runtime_features_json(ForgeaxOwnedBytes* out_value);
+int32_t forgeax_runtime_configure(ForgeaxByteSlice config_json);
 int32_t forgeax_kernel_create(uint32_t max_in_flight, ForgeaxByteSlice window_options_json, uint64_t* out_value);
 int32_t forgeax_kernel_create_offscreen(uint64_t kernel, uint64_t* out_value);
 int32_t forgeax_kernel_import_offscreen_texture(uint64_t kernel, uint64_t source, uint32_t texture, uint32_t* out_value);
 int32_t forgeax_kernel_dispose(uint64_t kernel);
-int32_t forgeax_kernel_poll_window_events_json(uint64_t kernel, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_kernel_poll_window_events(uint64_t kernel, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_kernel_resize_window(uint64_t kernel, uint32_t width, uint32_t height);
 int32_t forgeax_kernel_window_facts_json(uint64_t kernel, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_kernel_set_window_fullscreen(uint64_t kernel, uint8_t enabled, uint8_t* out_value);

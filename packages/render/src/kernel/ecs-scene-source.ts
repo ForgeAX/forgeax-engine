@@ -24,8 +24,9 @@ import type {
   Result,
   TextureId,
 } from '@forgeax/engine-render-kernel';
+import { kernelErr } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { type MaterialTextureValue, ok } from '@forgeax/engine-types';
+import { type AssetHandle, type MaterialTextureValue, ok } from '@forgeax/engine-types';
 import { Instances } from '../components/instances';
 import { Layer } from '../components/layer';
 import { MeshFilter } from '../components/mesh-filter';
@@ -37,6 +38,7 @@ import { SpriteRegionOverride } from '../components/sprite-region-override';
 import { Visibility } from '../components/visibility';
 import { MaterialDomainMismatchError } from '../errors/render';
 import { resolveVisibility, type VisibilitySnapshot } from '../extract/visibility';
+import type { WaterFluidBed } from '../water/fluid-kernel-feature';
 import { EcsAssetSync } from './ecs-asset-sync';
 import type { ShaderSourceProviderLike } from './ecs-custom-surface-sync';
 import { EcsDerivedGeometrySync } from './ecs-derived-geometry-sync';
@@ -48,6 +50,7 @@ import {
   type ExtractedKernelWorldView,
   type ExtractWorldToKernelOptions,
   extractWorldViewToKernel,
+  isIdentityMat4At,
   writePoseMatrixAt,
 } from './ecs-extract';
 import { EcsGpuTextureSync } from './ecs-gpu-texture-sync';
@@ -57,6 +60,9 @@ import { EcsPointsSync } from './ecs-points-sync';
 import { EcsSkinSync } from './ecs-skin-sync';
 import { EcsTerrainSync } from './ecs-terrain-sync';
 import { EcsWaterSync } from './ecs-water-sync';
+import { EntitySlotTable } from './entity-slot-table';
+import { KernelObjectIdRanges, objectIdRangeClass } from './kernel-object-id-ranges';
+import { MaterialUseIndex } from './material-use-index';
 
 export interface EcsSceneSourceSkinBinding {
   readonly skinKey?: KernelResourceKey | undefined;
@@ -106,18 +112,28 @@ type RenderableQuery = Query<
   ]
 >;
 
+type GlobalTransformQuery = Query<
+  readonly [typeof MeshFilter, typeof MeshRenderer, typeof Transform, typeof GlobalTransform]
+>;
+
 interface CompiledWorldQueries {
   readonly world: World;
   readonly all: RenderableQuery;
   readonly metaChanged: readonly RenderableQuery[];
-  readonly transformChanged: readonly RenderableQuery[];
+  /** Changed Transform rows; a row already published this frame is skipped by its entity alone. */
+  readonly transformChanged: Query<
+    readonly [typeof MeshFilter, typeof MeshRenderer, typeof Transform]
+  >;
+  /** Changed GlobalTransform rows as contiguous column ranges. */
+  readonly globalTransformChanged: GlobalTransformQuery;
 }
 
 const DEFAULT_KERNEL_MATERIAL_KEY = '__forgeax_ecs_default_standard__';
 
-function encodeOrderSubmeshId(orderId: number, subIdx: number): number {
-  return ((orderId & 0xffff) << 12) | (subIdx & 0xfff);
-}
+// Mesh, instance and LOD objects share one id space below the derived-geometry bases.
+const OBJECT_ID_LIMIT = 0x2000_0000;
+// A mesh entity's range is stored as `base * 64 + sizeClass`.
+const MESH_RANGE_CLASS_RADIX = 64;
 
 function isIdentityMat4(m: Float32Array): boolean {
   for (let i = 0; i < 16; i++) {
@@ -212,14 +228,17 @@ export class EcsSceneSource {
   private readonly waterSync: EcsWaterSync;
   private readonly gpuTextureSync: EcsGpuTextureSync | undefined;
   private readonly externalTextureSync: EcsExternalTextureSync;
-  private readonly lodSync = new EcsLodSync();
+  private readonly objectIds = new KernelObjectIdRanges(1, OBJECT_ID_LIMIT);
+  private readonly lodSync = new EcsLodSync(this.objectIds);
   private readonly skinSync = new EcsSkinSync();
   private readonly morphSync = new EcsMorphSync();
   private compiled: CompiledWorldQueries | undefined;
   private lastStructureEpoch = -1;
   private readonly trackedSubmeshCounts = new Map<EntityHandle, number>();
-  private readonly entityOrderIds = new Map<EntityHandle, number>();
-  private nextEntityOrderId = 1;
+  /** Material slots of every entity this source currently renders. */
+  readonly materialUse = new MaterialUseIndex();
+  private readonly despawnedScratch: EntityHandle[] = [];
+  private readonly meshIdRanges = new Map<EntityHandle, number>();
   private readonly trackedSpriteTransformMeta = new Map<
     EntityHandle,
     {
@@ -233,9 +252,9 @@ export class EcsSceneSource {
   private activeVisibility: VisibilitySnapshot | undefined;
   private activeExcludedEntities: ReadonlySet<EntityHandle> | undefined;
   private readonly trackedInstanceRanges = new Map<EntityHandle, TrackedInstanceRange>();
-  private nextInstanceSyntheticId = 0x1000_0000;
   private defaultMaterialRegistered = false;
-  private readonly upsertedThisFrame = new Set<EntityHandle>();
+  /** Entities that published a row this frame, and the plain meshes whose transform path is direct. */
+  private readonly slots = new EntitySlotTable();
   private readonly upsertScratch: KernelStandardRenderObjectInput[] = [];
   private readonly removedScratch: number[] = [];
   private dirtyIds = new Int32Array(256);
@@ -379,6 +398,17 @@ export class EcsSceneSource {
     this.assetSync.setRenderTargetTextureResolver(resolver);
   }
 
+  /** Uploads a texture asset when needed and returns its kernel texture. */
+  resolveTextureAssetId(
+    world: World,
+    renderer: KernelStandardSceneRenderer,
+    handle: AssetHandle,
+  ): TextureId | undefined {
+    const key = this.assetSync.ensureTextureHandle(world, handle);
+    if (key === undefined) return undefined;
+    return renderer.getTextureId(this.source.scopeKey(key)) ?? renderer.getTextureId(key);
+  }
+
   resolveMaterialTextureId(
     world: World,
     renderer: KernelStandardSceneRenderer,
@@ -420,8 +450,9 @@ export class EcsSceneSource {
     }
     this.upsertScratch.length = 0;
     this.removedScratch.length = 0;
-    this.upsertedThisFrame.clear();
+    this.slots.beginFrame();
     this.dirtyCount = 0;
+    this.objectIds.takeExhausted();
 
     const fullScan = this.ensureQueriesForWorld(world);
     const queries = this.compiled;
@@ -456,22 +487,7 @@ export class EcsSceneSource {
       });
     }
     if (this.autoSyncAssets) {
-      const replacedMeshKeys = this.assetSync.syncTrackedRevisions(world);
-      const replacedMatKeys = this.assetSync.consumeReplacedMaterialKeys();
-      if (
-        (replacedMeshKeys !== undefined && replacedMeshKeys.size > 0) ||
-        (replacedMatKeys !== undefined && replacedMatKeys.size > 0)
-      ) {
-        queries.all.forEach((row) => {
-          const meshMatch = replacedMeshKeys?.has(Number(row.get(MeshFilter).assetHandle)) === true;
-          const matMatch =
-            replacedMatKeys !== undefined &&
-            row.get(MeshRenderer).materials.some((m) => replacedMatKeys.has(Number(m)));
-          if (meshMatch || matMatch) {
-            this.visitUpsertRow(world, row);
-          }
-        });
-      }
+      this.republishReplacedAssets(world, queries);
       this.syncDerivedGeometry(world, options?.elapsedSeconds ?? 0);
       this.lodSync.syncFrame(world, this.assetSync, this.upsertScratch, this.removedScratch);
     }
@@ -486,6 +502,14 @@ export class EcsSceneSource {
       elapsedSeconds: options?.elapsedSeconds,
       deltaSeconds: options?.deltaSeconds,
     });
+    if (res.ok && this.objectIds.takeExhausted()) {
+      return kernelErr(
+        'kernel-budget-exceeded',
+        'EcsSceneSource',
+        `at most ${OBJECT_ID_LIMIT - 1} live mesh, instance and LOD object ids`,
+        'Reduce live instanced or LOD objects; objects without an id were not published this frame.',
+      );
+    }
     if (res.ok) {
       this.syncStats = {
         upserts: this.upsertScratch.length,
@@ -499,6 +523,22 @@ export class EcsSceneSource {
       };
     }
     return res;
+  }
+
+  /** Re-publishes every entity whose mesh or material asset was replaced since the last sync. */
+  private republishReplacedAssets(world: World, queries: CompiledWorldQueries): void {
+    const replacedMeshKeys = this.assetSync.syncTrackedRevisions(world);
+    const replacedMatKeys = this.assetSync.consumeReplacedMaterialKeys();
+    const meshes = replacedMeshKeys !== undefined && replacedMeshKeys.size > 0;
+    const materials = replacedMatKeys !== undefined && replacedMatKeys.size > 0;
+    if (!meshes && !materials) return;
+    queries.all.forEach((row) => {
+      const meshMatch = replacedMeshKeys?.has(Number(row.get(MeshFilter).assetHandle)) === true;
+      const matMatch =
+        replacedMatKeys !== undefined &&
+        row.get(MeshRenderer).materials.some((m) => replacedMatKeys.has(Number(m)));
+      if (meshMatch || matMatch) this.visitUpsertRow(world, row);
+    });
   }
 
   private syncDerivedGeometry(world: World, elapsedSeconds: number): void {
@@ -516,18 +556,54 @@ export class EcsSceneSource {
     this.waterSync.sync(world, elapsedSeconds, this.upsertScratch, this.removedScratch);
   }
 
+  /** Lets water bodies sample the fluid simulation fields the host runs for them. */
+  setWaterFluidFields(provider: EcsWaterSync['fluidField']): void {
+    this.waterSync.fluidField = provider;
+  }
+
+  /** The waves a water body entity's surface was last drawn with. */
+  waterBodyWaves(bodyEntity: number): ReturnType<EcsWaterSync['bodyWaves']> {
+    return this.waterSync.bodyWaves(bodyEntity);
+  }
+
+  /** Lets water bodies read the bed of their Zone's WaterInfo capture. */
+  setWaterZoneBed(provider: EcsWaterSync['zoneBed']): void {
+    this.waterSync.zoneBed = provider;
+  }
+
+  /** Lets water bodies whose material names the World ocean patch output sample its field. */
+  setWaterOceanField(provider: EcsWaterSync['oceanField']): void {
+    this.waterSync.oceanField = provider;
+  }
+
+  /** The terrain bed under a water body entity, as the shallow fluid solver reads it. */
+  waterFluidBed(
+    renderer: KernelStandardSceneRenderer,
+    bodyEntity: number,
+  ): WaterFluidBed | undefined {
+    const baked = this.waterSync.bathymetry(bodyEntity);
+    if (baked === undefined) return undefined;
+    if ('captured' in baked) return baked.captured;
+    const key = baked.bathy.textureKey;
+    const texture = renderer.getTextureId(this.source.scopeKey(key)) ?? renderer.getTextureId(key);
+    if (texture === undefined) return undefined;
+    const { minX, minZ, invSpanX, invSpanZ } = baked.bathy;
+    return { texture, minX, minZ, invSpanX, invSpanZ, levelY: baked.levelY };
+  }
+
   dispose(): void {
     this.compiled = undefined;
     this.lastStructureEpoch = -1;
     this.trackedSubmeshCounts.clear();
-    this.entityOrderIds.clear();
-    this.nextEntityOrderId = 1;
+    this.materialUse.clear();
+    this.meshIdRanges.clear();
+    this.objectIds.clear();
     this.trackedSpriteTransformMeta.clear();
     this.trackedInstanceRanges.clear();
     this.hiddenEntities.clear();
     this.activeVisibility = undefined;
     this.activeExcludedEntities = undefined;
-    this.upsertedThisFrame.clear();
+    this.slots.clear();
     this.upsertScratch.length = 0;
     this.removedScratch.length = 0;
     this.dirtyCount = 0;
@@ -547,14 +623,7 @@ export class EcsSceneSource {
     if (this.compiled !== undefined && this.compiled.world === world) {
       return false;
     }
-    for (const [entity, prevCount] of this.trackedSubmeshCounts) {
-      const orderId = this.entityOrderIds.get(entity);
-      if (orderId !== undefined) {
-        for (let i = 0; i < prevCount; i++) {
-          this.removedScratch.push(encodeOrderSubmeshId(orderId, i));
-        }
-      }
-    }
+    for (const entity of [...this.meshIdRanges.keys()]) this.releaseMeshIds(entity);
     for (const range of this.trackedInstanceRanges.values()) {
       for (let i = 0; i < range.count; i++) {
         this.removedScratch.push(range.baseId + i);
@@ -562,8 +631,8 @@ export class EcsSceneSource {
     }
     this.lodSync.removeAll(this.removedScratch);
     this.trackedSubmeshCounts.clear();
-    this.entityOrderIds.clear();
-    this.nextEntityOrderId = 1;
+    this.materialUse.clear();
+    this.objectIds.clear();
     this.trackedSpriteTransformMeta.clear();
     this.trackedInstanceRanges.clear();
     this.hiddenEntities.clear();
@@ -592,7 +661,7 @@ export class EcsSceneSource {
       SpriteInstances,
       Layer,
     ] as const;
-    const xformSpecs = [GlobalTransform, Transform] as const;
+    const transformRes = world.query({ read: baseRead, changed: [Transform] });
     const metaChanged: RenderableQuery[] = [];
     for (const comp of metaSpecs) {
       const res = world.query({ read: baseRead, optional: baseOptional, changed: [comp] });
@@ -602,16 +671,13 @@ export class EcsSceneSource {
       }
       metaChanged.push(res.value);
     }
-    const transformChanged: RenderableQuery[] = [];
-    for (const comp of xformSpecs) {
-      const res = world.query({ read: baseRead, optional: baseOptional, changed: [comp] });
-      if (!res.ok) {
-        this.compiled = undefined;
-        return false;
-      }
-      transformChanged.push(res.value);
-    }
-    if (!allRes.ok) {
+    // A changed GlobalTransform implies its presence, so this query needs no optional data
+    // and can lend whole column ranges.
+    const globalRes = world.query({
+      read: [MeshFilter, MeshRenderer, Transform, GlobalTransform],
+      changed: [GlobalTransform],
+    });
+    if (!allRes.ok || !globalRes.ok || !transformRes.ok) {
       this.compiled = undefined;
       return false;
     }
@@ -619,7 +685,8 @@ export class EcsSceneSource {
       world,
       all: allRes.value,
       metaChanged,
-      transformChanged,
+      transformChanged: transformRes.value,
+      globalTransformChanged: globalRes.value,
     };
     return true;
   }
@@ -629,7 +696,8 @@ export class EcsSceneSource {
       this.visitUpsertRow(world, row);
     });
     for (const q of queries.metaChanged) q.markObserved();
-    for (const q of queries.transformChanged) q.markObserved();
+    queries.transformChanged.markObserved();
+    queries.globalTransformChanged.markObserved();
     this.lastStructureEpoch = world.getStructureEpoch();
   }
 
@@ -645,11 +713,117 @@ export class EcsSceneSource {
         this.visitUpsertRow(world, row);
       });
     }
-    for (const q of queries.transformChanged) {
-      q.forEach((row) => {
-        this.visitTransformRow(row);
+    this.syncChangedGlobalTransforms(queries);
+    this.syncChangedTransforms(queries);
+  }
+
+  /** A changed Transform publishes only where no GlobalTransform row already did this frame. */
+  private syncChangedTransforms(queries: CompiledWorldQueries): void {
+    const spans = queries.transformChanged.spans();
+    if (!spans.ok) {
+      queries.transformChanged.forEach((row) => {
+        this.visitTransformEntity(queries, row.entity);
       });
+      return;
     }
+    for (const span of spans.value) {
+      const entities = span.entities;
+      for (let i = 0; i < span.length; i++) {
+        const entity = entities[i] as EntityHandle;
+        if (!this.slots.isTransformHandled(entity)) this.visitTransformEntity(queries, entity);
+      }
+    }
+  }
+
+  /**
+   * Publishes changed world matrices straight from the GlobalTransform column. A remembered plain
+   * mesh costs one indexed classification and one matrix copy; every other entity, and any row
+   * whose result could differ (hidden intent present, identity world matrix), takes
+   * `visitTransformRow`.
+   */
+  private syncChangedGlobalTransforms(queries: CompiledWorldQueries): void {
+    const spans = queries.globalTransformChanged.spans();
+    if (!spans.ok) {
+      queries.globalTransformChanged.forEach((row) => {
+        this.visitTransformEntity(queries, row.entity);
+      });
+      return;
+    }
+    const direct = this.activeVisibility === undefined || !this.activeVisibility.hasAnyHiddenIntent;
+    for (const span of spans.value) {
+      this.publishGlobalTransformSpan(
+        queries,
+        span.entities,
+        span.get(GlobalTransform).world as Float32Array,
+        span.length,
+        direct,
+      );
+    }
+  }
+
+  /**
+   * One column range of changed world matrices. Consecutive single-object plain meshes form a
+   * block whose matrices are copied together when the block ends.
+   */
+  private publishGlobalTransformSpan(
+    queries: CompiledWorldQueries,
+    entities: Readonly<Uint32Array>,
+    worlds: Float32Array,
+    length: number,
+    direct: boolean,
+  ): void {
+    let blockStart = -1;
+    for (let i = 0; i < length; i++) {
+      const entity = entities[i] as EntityHandle;
+      const marked = this.slots.isTransformHandled(entity);
+      const baseId =
+        marked || !direct || isIdentityMat4At(worlds, i * 16) ? 0 : this.slots.plainBaseId(entity);
+      const count = baseId === 0 ? 0 : this.slots.plainSpanOf(entity);
+      if (count === 1) {
+        if (blockStart < 0) blockStart = i;
+        const pending = i - blockStart;
+        this.ensureDirtyCapacity(this.dirtyCount + pending + 1);
+        this.dirtyIds[this.dirtyCount + pending] = baseId;
+        this.slots.markTransform(entity);
+        continue;
+      }
+      if (blockStart >= 0) {
+        this.copyTransformBlock(worlds, blockStart, i);
+        blockStart = -1;
+      }
+      if (marked) continue;
+      if (baseId === 0) this.visitTransformEntity(queries, entity);
+      else this.writeSubmeshTransforms(entity, baseId, count, worlds, i * 16);
+    }
+    if (blockStart >= 0) this.copyTransformBlock(worlds, blockStart, length);
+  }
+
+  /** Rows `[start, end)` already have their ids written from `dirtyCount`. */
+  private copyTransformBlock(worlds: Float32Array, start: number, end: number): void {
+    this.dirtyMatrices.set(worlds.subarray(start * 16, end * 16), this.dirtyCount * 16);
+    this.dirtyCount += end - start;
+  }
+
+  private writeSubmeshTransforms(
+    entity: EntityHandle,
+    baseId: number,
+    count: number,
+    worlds: Float32Array,
+    source: number,
+  ): void {
+    this.ensureDirtyCapacity(this.dirtyCount + count);
+    for (let s = 0; s < count; s++) {
+      const target = (this.dirtyCount + s) * 16;
+      for (let k = 0; k < 16; k++) this.dirtyMatrices[target + k] = worlds[source + k] as number;
+      this.dirtyIds[this.dirtyCount + s] = baseId + s;
+    }
+    this.dirtyCount += count;
+    this.slots.markTransform(entity);
+  }
+
+  private visitTransformEntity(queries: CompiledWorldQueries, entity: EntityHandle): void {
+    const row = queries.all.at(entity);
+    if (row !== undefined) this.visitTransformRow(row);
   }
 
   private isEntitySuppressed(entity: EntityHandle): boolean {
@@ -695,14 +869,41 @@ export class EcsSceneSource {
     }
   }
 
-  private getOrAssignEntityOrderId(entity: EntityHandle): number {
-    let orderId = this.entityOrderIds.get(entity);
-    if (orderId === undefined) {
-      orderId = this.nextEntityOrderId++;
-      if (this.nextEntityOrderId > 0xffff) this.nextEntityOrderId = 1;
-      this.entityOrderIds.set(entity, orderId);
+  /** Queue removal of every object of a mesh entity and return its id range. */
+  private releaseMeshIds(entity: EntityHandle): void {
+    this.slots.forgetPlain(entity);
+    const packed = this.meshIdRanges.get(entity);
+    if (packed === undefined) return;
+    const base = Math.floor(packed / MESH_RANGE_CLASS_RADIX);
+    const span = this.trackedSubmeshCounts.get(entity) ?? 0;
+    for (let i = 0; i < span; i++) this.removedScratch.push(base + i);
+    this.objectIds.release(base, 2 ** (packed % MESH_RANGE_CLASS_RADIX));
+    this.meshIdRanges.delete(entity);
+    this.trackedSubmeshCounts.delete(entity);
+  }
+
+  /** Base id of a range that holds `span` submesh objects, growing the entity's range if needed. */
+  private meshIdBase(entity: EntityHandle, span: number): number | undefined {
+    const packed = this.meshIdRanges.get(entity);
+    if (packed !== undefined) {
+      if (span <= 2 ** (packed % MESH_RANGE_CLASS_RADIX)) {
+        return Math.floor(packed / MESH_RANGE_CLASS_RADIX);
+      }
+      this.releaseMeshIds(entity);
     }
-    return orderId;
+    const base = this.objectIds.allocate(span);
+    if (base === undefined) return undefined;
+    this.meshIdRanges.set(entity, base * MESH_RANGE_CLASS_RADIX + objectIdRangeClass(span));
+    return base;
+  }
+
+  private releaseInstanceRange(entity: EntityHandle): void {
+    this.slots.forgetPlain(entity);
+    const range = this.trackedInstanceRanges.get(entity);
+    if (range === undefined) return;
+    for (let i = 0; i < range.count; i++) this.removedScratch.push(range.baseId + i);
+    this.objectIds.release(range.baseId, range.count);
+    this.trackedInstanceRanges.delete(entity);
   }
 
   private collectUntrackedEnabledEntities(world: World, allQuery: RenderableQuery): void {
@@ -723,26 +924,19 @@ export class EcsSceneSource {
     for (const entity of [...this.hiddenEntities]) {
       if (allQuery.at(entity) === undefined) this.hiddenEntities.delete(entity);
     }
-    for (const [entity, prevCount] of this.trackedSubmeshCounts) {
+    for (const entity of this.materialUse.entities()) {
+      if (allQuery.at(entity) === undefined) this.despawnedScratch.push(entity);
+    }
+    for (const entity of this.despawnedScratch) this.materialUse.remove(entity);
+    this.despawnedScratch.length = 0;
+    for (const entity of this.trackedSubmeshCounts.keys()) {
       if (allQuery.at(entity) === undefined) {
-        const orderId = this.entityOrderIds.get(entity);
-        if (orderId !== undefined) {
-          for (let i = 0; i < prevCount; i++) {
-            this.removedScratch.push(encodeOrderSubmeshId(orderId, i));
-          }
-          this.entityOrderIds.delete(entity);
-        }
-        this.trackedSubmeshCounts.delete(entity);
+        this.releaseMeshIds(entity);
         this.trackedSpriteTransformMeta.delete(entity);
       }
     }
-    for (const [entity, range] of this.trackedInstanceRanges) {
-      if (allQuery.at(entity) === undefined) {
-        for (let i = 0; i < range.count; i++) {
-          this.removedScratch.push(range.baseId + i);
-        }
-        this.trackedInstanceRanges.delete(entity);
-      }
+    for (const entity of this.trackedInstanceRanges.keys()) {
+      if (allQuery.at(entity) === undefined) this.releaseInstanceRange(entity);
     }
     for (const entity of [...this.lodSync.getTrackedEntityKeys()]) {
       if (allQuery.at(entity) === undefined) {
@@ -752,25 +946,10 @@ export class EcsSceneSource {
   }
 
   private removeTrackedEntity(entity: EntityHandle): void {
-    const prevCount = this.trackedSubmeshCounts.get(entity);
-    if (prevCount !== undefined) {
-      const orderId = this.entityOrderIds.get(entity);
-      if (orderId !== undefined) {
-        for (let i = 0; i < prevCount; i++) {
-          this.removedScratch.push(encodeOrderSubmeshId(orderId, i));
-        }
-        this.entityOrderIds.delete(entity);
-      }
-      this.trackedSubmeshCounts.delete(entity);
-    }
+    this.materialUse.remove(entity);
+    this.releaseMeshIds(entity);
     this.trackedSpriteTransformMeta.delete(entity);
-    const prevRange = this.trackedInstanceRanges.get(entity);
-    if (prevRange !== undefined) {
-      for (let i = 0; i < prevRange.count; i++) {
-        this.removedScratch.push(prevRange.baseId + i);
-      }
-      this.trackedInstanceRanges.delete(entity);
-    }
+    this.releaseInstanceRange(entity);
     this.lodSync.removeEntity(entity, this.removedScratch);
   }
 
@@ -836,16 +1015,16 @@ export class EcsSceneSource {
   }
 
   private admitStandardUpsert(world: World, entity: EntityHandle, meshKey: number): boolean {
-    if (this.upsertedThisFrame.has(entity)) return false;
+    if (this.slots.isMarked(entity)) return false;
     if (world.hasComponent(entity, Points) || meshKey === 0) {
       this.removeTrackedEntity(entity);
-      this.upsertedThisFrame.add(entity);
+      this.slots.mark(entity);
       return false;
     }
     if (this.isEntitySuppressed(entity)) {
       this.removeTrackedEntity(entity);
       this.hiddenEntities.add(entity);
-      this.upsertedThisFrame.add(entity);
+      this.slots.mark(entity);
       return false;
     }
     this.hiddenEntities.delete(entity);
@@ -857,11 +1036,13 @@ export class EcsSceneSource {
     row: Parameters<Parameters<RenderableQuery['forEach']>[0]>[0],
   ): void {
     const entity = row.entity;
+    this.slots.forgetPlain(entity);
     const filter = row.get(MeshFilter);
     const meshKey = Number(filter.assetHandle);
     if (!this.admitStandardUpsert(world, entity, meshKey)) return;
     const renderer = row.get(MeshRenderer);
     const matHandles = renderer.materials;
+    this.materialUse.set(entity, matHandles);
     if (this.autoSyncAssets) {
       this.assetSync.ensureMesh(world, filter.assetHandle);
     }
@@ -899,7 +1080,7 @@ export class EcsSceneSource {
         layerMask,
         lightingChannels,
       );
-      this.upsertedThisFrame.add(entity);
+      this.slots.mark(entity);
       return;
     }
     const effectiveMeshKey = this.morphSync.getMorphedMeshKey(entity) ?? meshKey;
@@ -920,17 +1101,11 @@ export class EcsSceneSource {
         lightingChannels,
       )
     ) {
-      this.upsertedThisFrame.add(entity);
+      this.slots.mark(entity);
       return;
     }
     // Entity switched from instanced back to regular: clear old synthetic IDs.
-    const staleRange = this.trackedInstanceRanges.get(entity);
-    if (staleRange !== undefined) {
-      for (let i = 0; i < staleRange.count; i++) {
-        this.removedScratch.push(staleRange.baseId + i);
-      }
-      this.trackedInstanceRanges.delete(entity);
-    }
+    this.releaseInstanceRange(entity);
     const regionOverride = row.get(SpriteRegionOverride)?.region;
     this.emitRegularUpserts(
       world,
@@ -948,7 +1123,7 @@ export class EcsSceneSource {
       layerValue,
       lightingChannels,
     );
-    this.upsertedThisFrame.add(entity);
+    this.slots.mark(entity);
   }
 
   private resolveSubmeshMaterials(
@@ -1095,14 +1270,30 @@ export class EcsSceneSource {
       this.trackedSpriteTransformMeta.delete(entity);
     }
     const isSprite = spritePivot !== undefined;
-    const orderId = this.getOrAssignEntityOrderId(entity);
+    const span = resolved.length === 0 ? 0 : (resolved[resolved.length - 1]?.subIdx ?? 0) + 1;
+    if (span === 0) {
+      this.releaseMeshIds(entity);
+      return;
+    }
+    const previousPacked = this.meshIdRanges.get(entity);
+    const baseId = this.meshIdBase(entity, span);
+    if (baseId === undefined) return;
+    // A grown range was released as a whole; a kept range retires the slots no longer published.
+    if (previousPacked !== undefined && this.meshIdRanges.get(entity) === previousPacked) {
+      let next = 0;
+      for (let i = 0; i < prevCount; i++) {
+        if (resolved[next]?.subIdx === i) next += 1;
+        else this.removedScratch.push(baseId + i);
+      }
+    }
+    this.trackedSubmeshCounts.set(entity, span);
     for (let i = 0; i < resolved.length; i++) {
       const entry = resolved[i] as {
         readonly subIdx: number;
         readonly matKey: KernelResourceKey;
       };
       this.upsertScratch.push({
-        entityId: encodeOrderSubmeshId(orderId, entry.subIdx),
+        entityId: baseId + entry.subIdx,
         meshKey: effectiveMeshKey,
         submeshIndex: entry.subIdx,
         materialKey: entry.matKey,
@@ -1115,15 +1306,6 @@ export class EcsSceneSource {
         lightingChannels,
         ...skinFields,
       });
-    }
-    const activeCount = resolved.length;
-    for (let i = activeCount; i < prevCount; i++) {
-      this.removedScratch.push(encodeOrderSubmeshId(orderId, i));
-    }
-    if (activeCount > 0) this.trackedSubmeshCounts.set(entity, activeCount);
-    else {
-      this.trackedSubmeshCounts.delete(entity);
-      this.entityOrderIds.delete(entity);
     }
   }
 
@@ -1149,8 +1331,8 @@ export class EcsSceneSource {
     const primary = baseMats[0];
     if (primary === undefined) return;
     const pivot = this.assetSync.getSpritePivot(primary.rawMatKey);
-    const baseId = this.nextInstanceSyntheticId;
-    this.nextInstanceSyntheticId += instanceCount;
+    const baseId = this.objectIds.allocate(instanceCount);
+    if (baseId === undefined) return;
     const identityEntity = isIdentityMat4(entityWorld);
     const regionScratch = new Float32Array(4);
     for (let i = 0; i < instanceCount; i++) {
@@ -1224,8 +1406,8 @@ export class EcsSceneSource {
     const validMats = this.resolveSubmeshMaterials(world, entity, meshKey, matHandles);
     if (validMats.length === 0) return;
     const totalObjects = instanceCount * validMats.length;
-    const baseId = this.nextInstanceSyntheticId;
-    this.nextInstanceSyntheticId += totalObjects;
+    const baseId = this.objectIds.allocate(totalObjects);
+    if (baseId === undefined) return;
     const identityEntity = isIdentityMat4(entityWorld);
     let cursor = 0;
     for (let i = 0; i < instanceCount; i++) {
@@ -1278,7 +1460,7 @@ export class EcsSceneSource {
 
   private visitTransformRow(row: Parameters<Parameters<RenderableQuery['forEach']>[0]>[0]): void {
     const entity = row.entity;
-    if (this.upsertedThisFrame.has(entity)) return;
+    if (this.slots.isTransformHandled(entity)) return;
     if (
       this.activeVisibility !== undefined &&
       this.activeVisibility.effective(entity) === 'hidden'
@@ -1289,7 +1471,7 @@ export class EcsSceneSource {
       const entityWorld = new Float32Array(16);
       writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), entityWorld, 0);
       this.lodSync.updateEntityWorld(entity, entityWorld);
-      this.upsertedThisFrame.add(entity);
+      this.slots.markTransform(entity);
       return;
     }
     const instRange = this.trackedInstanceRanges.get(entity);
@@ -1319,7 +1501,7 @@ export class EcsSceneSource {
           }
         }
         this.dirtyCount += instRange.count;
-        this.upsertedThisFrame.add(entity);
+        this.slots.markTransform(entity);
       }
       return;
     }
@@ -1335,16 +1517,18 @@ export class EcsSceneSource {
       }
       applySpriteLayerZBias(this.dirtyMatrices, baseOffset, spriteMeta.layerValue);
     }
-    const orderId = this.entityOrderIds.get(entity);
-    if (orderId === undefined) return;
-    this.dirtyIds[this.dirtyCount] = encodeOrderSubmeshId(orderId, 0);
+    const packed = this.meshIdRanges.get(entity);
+    if (packed === undefined) return;
+    const baseId = Math.floor(packed / MESH_RANGE_CLASS_RADIX);
+    this.dirtyIds[this.dirtyCount] = baseId;
     for (let s = 1; s < subCount; s++) {
       const dst = (this.dirtyCount + s) * 16;
       this.dirtyMatrices.copyWithin(dst, baseOffset, baseOffset + 16);
-      this.dirtyIds[this.dirtyCount + s] = encodeOrderSubmeshId(orderId, s);
+      this.dirtyIds[this.dirtyCount + s] = baseId + s;
     }
     this.dirtyCount += subCount;
-    this.upsertedThisFrame.add(entity);
+    this.slots.markTransform(entity);
+    if (spriteMeta === undefined) this.slots.rememberPlain(entity, baseId, subCount);
   }
 }
 

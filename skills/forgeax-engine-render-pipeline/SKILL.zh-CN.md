@@ -81,7 +81,7 @@ RenderFeature plan 明确用 ok({pendingSource:{resource,reason},work:[]}) 等 i
 |:--|:--|:--|
 | Camera | Transform+Camera；fov 垂直弧度严格 (0,PI)，角度 ×PI/180；near0.1/far2000，aspect 随 Canvas | 每 World 一 active Camera，多余报 render-system-multi-camera；同时多视图用 CameraView |
 | Sun | DirectionalLight.direction 必填，intensity lux 默认1，castShadow false，无需 Transform | 任意数量，首 castShadow（否则首个）拥 CSM/View sun lane，其余独立 loop、无阴影、不计 lightCount；Atmosphere 要恰一盏 |
-| 本地光 | Transform+PointLight/SpotLight，强度 candela、range Infinity、Point decay2、Spot direction 和 inner/outerConeDeg60 | lightCount 整数1..1024，默认1024，同 cluster；超限按(kind,world,entity)留前者并警告一次、不拒帧；point shadow 另需组件和 shader entry |
+| 本地光 | Transform+PointLight/SpotLight，强度 candela（距离 d 米处的表面受光为 intensity/d²；先定天空、Skylight 和相机曝光，因为合适的灯值取决于它们，再从低值调灯；模板曝光下 60 会让 1-2 米处的表面过曝成白）、range Infinity、Point decay2、Spot direction 和 inner/outerConeDeg60 | lightCount 整数1..1024，默认1024，同 cluster；超限按(kind,world,entity)留前者并警告一次、不拒帧；point shadow 另需组件和 shader entry |
 | 环境 | Skylight{color,intensity} 或 equirect IBL，groundColor 加 Three hemisphere | 无光/Skylight 的 Standard 为黑 |
 | 天空 | Pack 生成线性 HDR EquirectAsset，绑 SkyboxBackground/Skylight | 同资产供背景/IBL，物理空气用 Atmosphere |
 | Mesh | Transform+MeshFilter{assetHandle}+MeshRenderer{materials:[handle]} | assets.load(guid,'mesh'|'material') 获取 handle |
@@ -123,7 +123,7 @@ WebGL2 Forward 完整大气用 fragment LUT、既有 integer Cluster RGB transpo
 
 ## 雾与半透明
 
-Fog.mode：exp 默认（density/height falloff，无 start distance）、exp2（Three FogExp2）、linear（near/far，Three Fog）；后二者用 view depth，可迁移 Three 值。opaque 原地 analytic-fog 在 transmission/translucent 前；每 blended writer 通过 translucent_fog/对应 blend composition View copy 在自身 depth 加雾。不能后置 fog/先合粒子。见[合成契约](../../packages/render/README.md#fog-and-translucency)，用 tape 证明 fog 先于透明 work、正确 translucentViewOffset(...)。Forward MSAA 在原4x color producer 各 sample depth 同 kernel，平均 display resolve；Water late nearest-color gather 跨 underwater translucency 保留 opaque sample ID。
+Fog.mode：exp 默认（density/height falloff，无 start distance；默认值是很淡的远景雾，density 约 0.001/米、heightFalloff 约 0.014；几十米内可见的地面雾从 density 0.02-0.05、heightFalloff 0.3-0.8 起调；Fog 的 color 取接近地平线的颜色；Fog 颜色固定，不受局部光照亮）、exp2（Three FogExp2）、linear（near/far，Three Fog）；后二者用 view depth，可迁移 Three 值。opaque 原地 analytic-fog 在 transmission/translucent 前；每 blended writer 通过 translucent_fog/对应 blend composition View copy 在自身 depth 加雾。不能后置 fog/先合粒子。见[合成契约](../../packages/render/README.md#fog-and-translucency)，用 tape 证明 fog 先于透明 work、正确 translucentViewOffset(...)。Forward MSAA 在原4x color producer 各 sample depth 同 kernel，平均 display resolve；Water late nearest-color gather 跨 underwater translucency 保留 opaque sample ID。
 
 Water SSR 借既有 temporal color owner：有 main TAA 用其 color，否则 DoF 后、MotionBlur/Bloom 前 color-only HDR snapshot。ScreenSpaceReflection.waterTemporal 用 WaterSsrTemporalValue.auto（默认，仅无 main TAA 自己 resolve）、always/off。Water MSAA 真 Forward4x opaque producer，完整 SLW/SSR raster1x，匹配 opaque normal/velocity/legal depth。
 

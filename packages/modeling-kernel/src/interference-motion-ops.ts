@@ -1,4 +1,3 @@
-import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import type {
   RustAnalysisVec3,
   RustDesignedContact,
@@ -8,20 +7,32 @@ import type {
   RustPoseReport,
 } from './analysis';
 import {
-  align8,
-  allocScratch,
   BinReader,
   BinWriter,
-  jsonBlobResult,
-  readLastBlobBytes,
-  readLastBlobJson,
-  requireWasm,
-  stageBytes,
+  reviveNumber,
   stringifyWithNonFinite,
+  textDecoder,
   textEncoder,
-  writeBytes,
 } from './ffi-codec';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { invokeModelingRpc, invokeModelingRpcRaw, prependU64 } from './protocol';
+import { err, KernelError, type KernelResult, ok } from './result';
+
+function parseJson<T>(bytes: Uint8Array): T {
+  return JSON.parse(textDecoder.decode(bytes), reviveNumber) as T;
+}
+
+function invokePartSetRaw(
+  partSet: RustPartSet,
+  method: `rpc.interf.${string}`,
+  payload: Uint8Array,
+): KernelResult<Uint8Array> {
+  try {
+    return ok(partSet.transport.invoke(method, payload));
+  } catch (cause) {
+    if (cause instanceof KernelError) return err(cause);
+    return err(new KernelError('kernel-internal', method, String(cause)));
+  }
+}
 
 // ---- Constants (matched with query/interference_motion.rs) ------------------
 
@@ -157,26 +168,6 @@ function invalidAffineError(field: string): KernelResult<never> {
   return err(new KernelError('kernel-invalid-value', field, 'affine transforms need 12 numbers'));
 }
 
-function stagePayloadAndOutF64(
-  wasm: ModelingKernelWasmExports,
-  payload: Uint8Array,
-): readonly [number, number] {
-  const payloadAligned = align8(Math.max(8, payload.byteLength));
-  const base = align8(wasm.mk_scratch_ensure(payloadAligned + 16));
-  if (payload.byteLength > 0) {
-    new Uint8Array(wasm.memory.buffer, base, payload.byteLength).set(payload);
-  }
-  return [base, base + payloadAligned];
-}
-
-function allocOutF64(wasm: ModelingKernelWasmExports): number {
-  return align8(wasm.mk_scratch_ensure(16));
-}
-
-function readOutF64(wasm: ModelingKernelWasmExports, ptr: number): number {
-  return new DataView(wasm.memory.buffer, ptr, 8).getFloat64(0, true);
-}
-
 function writeAffine(dv: DataView, off: number, tf: ArrayLike<number>): number {
   for (let i = 0; i < 12; i++) {
     dv.setFloat64(off + i * 8, tf[i] ?? 0, true);
@@ -251,18 +242,14 @@ export function rustPartNearestDistance(
   point: RustAnalysisVec3,
 ): KernelResult<number> {
   if (partSet.isDisposed) return disposedPartSetError();
-  const wasm = partSet.wasm;
-  const outPtr = allocOutF64(wasm);
-  const status = wasm.mk_part_set_nearest_distance(
-    partSet.rawHandle,
-    partIdx >>> 0,
-    point[0],
-    point[1],
-    point[2],
-    outPtr,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(readOutF64(wasm, outPtr));
+  const w = new BinWriter(36);
+  w.u64(partSet.rawHandle);
+  w.u32(partIdx >>> 0);
+  w.p3(point);
+  const res = invokePartSetRaw(partSet, 'rpc.interf.nearest_distance', w.finish());
+  if (!res.ok) return res;
+  const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
+  return ok(dv.getFloat64(0, true));
 }
 
 /** BVH raycast against part `partIdx` (rest space) beyond `CONTACT_DISTANCE` up to `maxT`. */
@@ -274,19 +261,15 @@ export function rustPartRayHit(
   maxT: number = Number.POSITIVE_INFINITY,
 ): KernelResult<RustPartRayHit | null> {
   if (partSet.isDisposed) return disposedPartSetError();
-  const wasm = partSet.wasm;
-  const status = wasm.mk_part_set_ray_hit(
-    partSet.rawHandle,
-    partIdx >>> 0,
-    origin[0],
-    origin[1],
-    origin[2],
-    dir[0],
-    dir[1],
-    dir[2],
-    maxT,
-  );
-  return jsonBlobResult<RustPartRayHit | null>(wasm, status);
+  const w = new BinWriter(68);
+  w.u64(partSet.rawHandle);
+  w.u32(partIdx >>> 0);
+  w.p3(origin);
+  w.vec3(dir);
+  w.f64(maxT);
+  const res = invokePartSetRaw(partSet, 'rpc.interf.ray_hit', w.finish());
+  if (!res.ok) return res;
+  return ok(parseJson<RustPartRayHit | null>(res.value));
 }
 
 /** Distance along `dir` from `origin` to part `partIdx`'s surface beyond `CONTACT_DISTANCE`. */
@@ -297,21 +280,15 @@ export function rustPartExitDistance(
   dir: RustAnalysisVec3,
 ): KernelResult<number> {
   if (partSet.isDisposed) return disposedPartSetError();
-  const wasm = partSet.wasm;
-  const outPtr = allocOutF64(wasm);
-  const status = wasm.mk_part_set_exit_distance(
-    partSet.rawHandle,
-    partIdx >>> 0,
-    origin[0],
-    origin[1],
-    origin[2],
-    dir[0],
-    dir[1],
-    dir[2],
-    outPtr,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(readOutF64(wasm, outPtr));
+  const w = new BinWriter(60);
+  w.u64(partSet.rawHandle);
+  w.u32(partIdx >>> 0);
+  w.p3(origin);
+  w.vec3(dir);
+  const res = invokePartSetRaw(partSet, 'rpc.interf.exit_distance', w.finish());
+  if (!res.ok) return res;
+  const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
+  return ok(dv.getFloat64(0, true));
 }
 
 /** Lazy memoized thinnest wall of closed part `partIdx` under BVH node `nodeIdx` (default root `0`). */
@@ -321,16 +298,14 @@ export function rustPartWallThickness(
   nodeIdx?: number,
 ): KernelResult<number> {
   if (partSet.isDisposed) return disposedPartSetError();
-  const wasm = partSet.wasm;
-  const outPtr = allocOutF64(wasm);
-  const status = wasm.mk_part_set_wall_thickness(
-    partSet.rawHandle,
-    partIdx >>> 0,
-    nodeIdx === undefined ? -1 : nodeIdx | 0,
-    outPtr,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(readOutF64(wasm, outPtr));
+  const w = new BinWriter(16);
+  w.u64(partSet.rawHandle);
+  w.u32(partIdx >>> 0);
+  w.i32(nodeIdx === undefined ? -1 : nodeIdx | 0);
+  const res = invokePartSetRaw(partSet, 'rpc.interf.wall_thickness', w.finish());
+  if (!res.ok) return res;
+  const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
+  return ok(dv.getFloat64(0, true));
 }
 
 // ---- 2. Approach Travel -----------------------------------------------------
@@ -353,13 +328,16 @@ export function rustPartApproachTravel(
   const hasMaxTravel = options.maxTravel !== undefined;
 
   const totalBytes =
-    24 + (hasRelative ? 3 : 2) * 96 + motionBoundBytes(motionA) + motionBoundBytes(motionB);
+    16 + 24 + (hasRelative ? 3 : 2) * 96 + motionBoundBytes(motionA) + motionBoundBytes(motionB);
   const packet = new Uint8Array(totalBytes);
   const dv = new DataView(packet.buffer);
-  packet[0] = (hasRelative ? 1 : 0) | (hasMaxTravel ? 2 : 0);
-  dv.setFloat64(8, options.reach ?? 0, true);
-  dv.setFloat64(16, options.maxTravel ?? 0, true);
-  let off = 24;
+  dv.setBigUint64(0, partSet.rawHandle, true);
+  dv.setUint32(8, partA >>> 0, true);
+  dv.setUint32(12, partB >>> 0, true);
+  packet[16] = (hasRelative ? 1 : 0) | (hasMaxTravel ? 2 : 0);
+  dv.setFloat64(24, options.reach ?? 0, true);
+  dv.setFloat64(32, options.maxTravel ?? 0, true);
+  let off = 40;
   off = writeAffine(dv, off, poseA);
   off = writeAffine(dv, off, poseB);
   if (hasRelative && options.relative !== undefined) {
@@ -368,18 +346,10 @@ export function rustPartApproachTravel(
   off = writeMotionBound(dv, off, motionA);
   writeMotionBound(dv, off, motionB);
 
-  const wasm = partSet.wasm;
-  const [payloadPtr, outPtr] = stagePayloadAndOutF64(wasm, packet);
-  const status = wasm.mk_part_set_approach_travel(
-    partSet.rawHandle,
-    partA >>> 0,
-    partB >>> 0,
-    payloadPtr,
-    packet.byteLength,
-    outPtr,
-  );
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(readOutF64(wasm, outPtr));
+  const res = invokePartSetRaw(partSet, 'rpc.interf.approach_travel', packet);
+  if (!res.ok) return res;
+  const outDv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
+  return ok(outDv.getFloat64(0, true));
 }
 
 // ---- 3. Broadphase Overlap, Test Pose, Part Groups --------------------------
@@ -407,12 +377,14 @@ export function rustPartSetOverlappingPairs(
     off = writeAffine(dv, off, poses[i] as ArrayLike<number>);
   }
 
-  const wasm = partSet.wasm;
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_part_set_overlapping_pairs(partSet.rawHandle, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
+  const res = invokePartSetRaw(
+    partSet,
+    'rpc.interf.overlapping_pairs',
+    prependU64(partSet.rawHandle, packet),
+  );
+  if (!res.ok) return res;
 
-  const blob = readLastBlobBytes(wasm);
+  const blob = res.value;
   const outDv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
   const count = outDv.getUint32(0, true);
   const pairs: [number, number][] = new Array(count);
@@ -451,10 +423,13 @@ export function rustPartSetTestPose(
   off = writeOverrides(dv, off, relativeOverrides);
   packet.set(jsonBytes, off);
 
-  const wasm = partSet.wasm;
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_part_set_test_pose(partSet.rawHandle, ptr, packet.byteLength);
-  return jsonBlobResult<RustPoseReport>(wasm, status);
+  const res = invokePartSetRaw(
+    partSet,
+    'rpc.interf.test_pose',
+    prependU64(partSet.rawHandle, packet),
+  );
+  if (!res.ok) return res;
+  return ok(parseJson<RustPoseReport>(res.value));
 }
 
 /** UnionFind contact groups and nearest-part links matching `interference.ts:partGroups`. */
@@ -496,16 +471,18 @@ export function rustPartSetPartGroups(
   off = writeOverrides(dv, off, relativeOverrides);
   packet.set(pairFlags, off);
 
-  const wasm = partSet.wasm;
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_part_set_part_groups(partSet.rawHandle, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
+  const res = invokePartSetRaw(
+    partSet,
+    'rpc.interf.part_groups',
+    prependU64(partSet.rawHandle, packet),
+  );
+  if (!res.ok) return res;
 
-  const raw = readLastBlobJson<{
+  const raw = parseJson<{
     readonly group: readonly number[];
     readonly nearest: readonly (readonly [number, RustNearestPartLink])[];
     readonly touching: readonly (readonly [number, number])[];
-  }>(wasm);
+  }>(res.value);
   const nearest = new Map<number, RustNearestPartLink>();
   for (const [idx, link] of raw.nearest) {
     nearest.set(idx, link);
@@ -561,12 +538,14 @@ export function rustPartSetScanIntervalKeep(
     off = writeIntervalKeepItem(dv, off, items[i] as RustScanIntervalItem);
   }
 
-  const wasm = partSet.wasm;
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_part_set_scan_interval_keep(partSet.rawHandle, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
+  const res = invokePartSetRaw(
+    partSet,
+    'rpc.interf.scan_interval_keep',
+    prependU64(partSet.rawHandle, packet),
+  );
+  if (!res.ok) return res;
 
-  const blob = readLastBlobBytes(wasm);
+  const blob = res.value;
   const outDv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
   const count = outDv.getUint32(0, true);
   const keep: number[] = new Array(count);
@@ -731,10 +710,13 @@ export function rustPartSetScanPathSamples(
   if (!sizeRes.ok) return sizeRes;
 
   const packet = encodeScanPathPacket(input, sizeRes.value);
-  const wasm = partSet.wasm;
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_part_set_scan_path_samples(partSet.rawHandle, ptr, packet.byteLength);
-  return jsonBlobResult<RustScanPathSamplesResult>(wasm, status);
+  const res = invokePartSetRaw(
+    partSet,
+    'rpc.interf.scan_path_samples',
+    prependU64(partSet.rawHandle, packet),
+  );
+  if (!res.ok) return res;
+  return ok(parseJson<RustScanPathSamplesResult>(res.value));
 }
 
 // ---- 5. Motion-Space Occupancy, Sorted Overlap & FXEM Directed Hausdorff ----
@@ -758,22 +740,15 @@ export interface RustFxemDirectedHausdorffResult {
   readonly sampledBa: boolean;
 }
 
-function missingMotionExportError(name: string): KernelResult<never> {
-  return err(
-    new KernelError(
-      'kernel-capability-unavailable',
-      name,
-      `bundled WASM does not export ${name}; rebuild WASM first`,
-    ),
-  );
-}
-
-function encodeF64KeysBytes(keys: Float64Array | readonly number[]): Uint8Array {
+function writeF64Keys(w: BinWriter, keys: Float64Array | readonly number[]): void {
+  w.u32(keys.length >>> 0);
   if (keys instanceof Float64Array) {
-    return new Uint8Array(keys.buffer, keys.byteOffset, keys.byteLength);
+    w.f64Array(keys);
+    return;
   }
-  const f64 = Float64Array.from(keys);
-  return new Uint8Array(f64.buffer);
+  for (let i = 0; i < keys.length; i++) {
+    w.f64(keys[i] as number);
+  }
 }
 
 /**
@@ -791,10 +766,6 @@ export function rustMotionOccupyPoses(
 ): KernelResult<RustMotionOccupyOutcome> {
   const valid = validateAffines(poses, 'poses');
   if (!valid.ok) return valid;
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const fn = wasm.mk_motion_occupy_poses;
-  if (typeof fn !== 'function') return missingMotionExportError('mk_motion_occupy_poses');
 
   const w = new BinWriter(80 + poses.length * 96 + fxsdBytes.byteLength);
   w.u32(fxsdBytes.byteLength >>> 0);
@@ -810,12 +781,11 @@ export function rustMotionOccupyPoses(
     for (let k = 0; k < 12; k++) w.f64(pose[k] ?? 0);
   }
   w.bytes(fxsdBytes);
-  const packet = w.finish();
-  const ptr = stageBytes(wasm, packet);
-  const status = fn(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  const r = new BinReader(readLastBlobBytes(wasm));
-  if (status === 1) {
+
+  const res = invokeModelingRpc('rpc.interf.motion_occupy_poses', w.finish());
+  if (!res.ok) return res;
+  const r = new BinReader(res.value.bytes);
+  if (res.value.status === 1) {
     return ok({ ok: false, outOfRangeCell: [r.i32(), r.i32(), r.i32()] });
   }
   const count = r.u32();
@@ -834,25 +804,15 @@ export function rustMotionOverlapSorted(
   voxel: number,
   includeKeys = false,
 ): KernelResult<RustMotionOverlapResult> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const fn = wasm.mk_motion_overlap_sorted;
-  if (typeof fn !== 'function') return missingMotionExportError('mk_motion_overlap_sorted');
+  const w = new BinWriter(18 + (a.length + b.length) * 8);
+  w.f64(voxel);
+  w.u8(includeKeys ? 1 : 0);
+  writeF64Keys(w, a);
+  writeF64Keys(w, b);
 
-  const rawA = encodeF64KeysBytes(a);
-  const rawB = encodeF64KeysBytes(b);
-  const bytesA = rawA.buffer === wasm.memory.buffer ? rawA.slice() : rawA;
-  const bytesB = rawB.buffer === wasm.memory.buffer ? rawB.slice() : rawB;
-  const alignedA = align8(Math.max(8, bytesA.byteLength));
-  const base = allocScratch(wasm, alignedA + Math.max(8, bytesB.byteLength));
-  const ptrA = bytesA.byteLength > 0 ? base : 0;
-  const ptrB = bytesB.byteLength > 0 ? base + alignedA : 0;
-  writeBytes(wasm, ptrA, bytesA);
-  writeBytes(wasm, ptrB, bytesB);
-
-  const status = fn(ptrA, a.length >>> 0, ptrB, b.length >>> 0, voxel, includeKeys ? 1 : 0);
-  if (status < 0) return err(readKernelError(wasm));
-  const r = new BinReader(readLastBlobBytes(wasm));
+  const res = invokeModelingRpcRaw('rpc.interf.motion_overlap_sorted', w.finish());
+  if (!res.ok) return res;
+  const r = new BinReader(res.value);
   const count = r.u32();
   const hasBounds = r.u32() !== 0;
   const volume = r.f64();
@@ -879,25 +839,13 @@ export function rustFxemDirectedHausdorff(
   fxemB: Uint8Array,
   work: number,
 ): KernelResult<RustFxemDirectedHausdorffResult> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const fn = wasm.mk_fxem_directed_hausdorff;
-  if (typeof fn !== 'function') return missingMotionExportError('mk_fxem_directed_hausdorff');
-
-  const srcA = fxemA.buffer === wasm.memory.buffer ? fxemA.slice() : fxemA;
-  const srcB = fxemB.buffer === wasm.memory.buffer ? fxemB.slice() : fxemB;
-  const alignedA = align8(Math.max(8, srcA.byteLength));
-  const alignedB = align8(Math.max(8, srcB.byteLength));
-  const base = allocScratch(wasm, alignedA + alignedB + 24);
-  const ptrA = srcA.byteLength > 0 ? base : 0;
-  const ptrB = srcB.byteLength > 0 ? base + alignedA : 0;
-  const outPtr = base + alignedA + alignedB;
-  writeBytes(wasm, ptrA, srcA);
-  writeBytes(wasm, ptrB, srcB);
-
-  const status = fn(ptrA, fxemA.byteLength >>> 0, ptrB, fxemB.byteLength >>> 0, work, outPtr);
-  if (status < 0) return err(readKernelError(wasm));
-  const dv = new DataView(wasm.memory.buffer, outPtr, 24);
+  const w = new BinWriter(16 + fxemA.byteLength + fxemB.byteLength);
+  w.f64(work);
+  w.bytesWithU32Len(fxemA);
+  w.bytesWithU32Len(fxemB);
+  const res = invokeModelingRpcRaw('rpc.interf.fxem_directed_hausdorff', w.finish());
+  if (!res.ok) return res;
+  const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
   return ok({
     ab: dv.getFloat64(0, true),
     ba: dv.getFloat64(8, true),

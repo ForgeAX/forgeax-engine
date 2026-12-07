@@ -136,6 +136,8 @@ export interface RenderPublication extends RenderPublicationIdentity {
   /** Current source page, or empty/absent after explicit withdrawal. */
   readonly surfaceDynamicInputs?: readonly import('../surface/frame-source').PublishedSurfaceDynamicInput[];
   readonly drawParameters?: import('./draw-parameters').PublishedDrawParameters | undefined;
+  /** Changes to the render World components since the last accepted publication. */
+  readonly replica?: import('@forgeax/engine-ecs/replica').WorldReplicaDelta | undefined;
   readonly programs: readonly (
     | {
         readonly key: string;

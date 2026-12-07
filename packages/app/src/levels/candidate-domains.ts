@@ -166,8 +166,12 @@ export class CandidateDomains {
     return this.physics?.inspect().participation === 'active';
   }
 
+  /**
+   * Static collision switches with the source inside the same fixed boundary, so a Level with
+   * colliders exchanges like one without.
+   */
   get canExchangeVisual(): boolean {
-    return this.physics === undefined && this.options.render.hasRasterRows && this.isCurrent();
+    return this.options.render.hasRasterRows && this.isCurrent();
   }
 
   restoreVisualSource(active: boolean): void {

@@ -9,6 +9,7 @@ import {
 } from '@forgeax/engine-ui-blitz';
 import { installNativeDomEventConstructors } from './dom-events.js';
 import { sanitizeCssForBlitz } from './utils.js';
+import { NativeCSS, patchAbortSignalStatics } from './web-globals.js';
 
 export interface NativeDOMRectInit {
   readonly x?: number;
@@ -287,6 +288,11 @@ export function installWebDomShims(options: InstallWebDomShimsOptions): void {
   target.HTMLSelectElement = makeTagClass('select');
   target.HTMLTextAreaElement = makeTagClass('textarea');
   target.HTMLButtonElement = makeTagClass('button');
+  target.HTMLFormElement = makeTagClass('form');
+  target.HTMLAnchorElement = makeTagClass('a');
+  target.HTMLDivElement = makeTagClass('div');
+  target.HTMLSpanElement = makeTagClass('span');
+  target.HTMLIFrameElement = makeTagClass('iframe');
   target.HTMLDialogElement = makeTagClass('dialog');
   target.HTMLVideoElement = makeTagClass('video');
   target.HTMLAudioElement = makeTagClass('audio');
@@ -340,6 +346,8 @@ export function installWebDomShims(options: InstallWebDomShimsOptions): void {
   if (typeof target.DOMRectReadOnly !== 'function') target.DOMRectReadOnly = NativeDOMRectReadOnly;
   if (typeof target.DOMRect !== 'function') target.DOMRect = NativeDOMRect;
   if (typeof target.DOMException !== 'function') target.DOMException = NativeDOMException;
+  if (typeof target.CSS === 'undefined') target.CSS = NativeCSS;
+  patchAbortSignalStatics(target);
   installNativeDomEventConstructors(target);
 
   target.ImageData = NativeImageData;
@@ -347,6 +355,9 @@ export function installWebDomShims(options: InstallWebDomShimsOptions): void {
   target.BroadcastChannel = NoopBroadcastChannel;
   target.MutationObserver = NoopObserver;
   target.IntersectionObserver = NoopObserver;
+  if (typeof target.PerformanceObserver !== 'function') {
+    target.PerformanceObserver = NoopObserver;
+  }
   if (blitzUi) {
     target.customElements = blitzUi.customElements;
     target.ResizeObserver = blitzUi.ResizeObserver;

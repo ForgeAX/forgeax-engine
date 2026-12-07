@@ -573,7 +573,7 @@ describe('Direct-kernel IBL flipY, planar ReflectorNode, and compiled TSL Render
         name: 'CarPaint',
         type: 'MeshPhysicalMaterial',
         iridescence: 0.8,
-        bumpMap: new Texture(),
+        displacementMap: new Texture(),
         isNodeMaterial: true,
         vertexNode: {},
       },

@@ -7,11 +7,12 @@ CLI, View, templates and authoring skills. Its compressed size must be at most
 
 | Where | Entry point |
 |:--|:--|
-| Local Linux | `NPM_TOKEN_FILE=/secure/npm-token node scripts/forgeax/local-sdk-release.mjs --stage all` |
+| Local Linux | `NPM_TOKEN_FILE=/secure/npm-token node scripts/forgeax/local-engine-release.mjs --stage all` |
 | GitHub Actions, development | `gh workflow run engine-development-release.yml --ref main` |
 | GitHub Actions, RC | `gh workflow run engine-rc-release.yml --ref main -f version=<rc-version> -f source_sha=<full-rc-sha>` |
 | GitHub Actions, stable | `gh workflow run engine-rc-release.yml --ref main -f version=<published-rc-version> -f source_sha=<exact-rc-tip-sha> -F promote_stable=true` |
 | Package a build for local inspection | `pnpm engine:pack --output <directory>` |
+| Package a portable offline `.zip` bundle | `pnpm engine:pack:offline --output <directory>` |
 
 Both release entry points use the same producer and consumer checks. Provide
 `--source-sha <full-sha>` locally or `-f source_sha=<full-sha>` with GitHub to
@@ -59,6 +60,8 @@ Use a private mode `0600` `NPM_TOKEN_FILE`. GitHub uses `NPM_TOKEN` and its
 repository token. Public source mirroring may also need the publisher token via
 `FORGEAX_GAMES_GITHUB_TOKEN_FILE` locally or `FORGEAX_GAMES_GITHUB_TOKEN` in Actions.
 
-Earlier SDK releases retain their sealed artifacts and their original Promotion
-workflow for recovery. The historical maintainer references describe those
-versions. Current game projects install only `@forgeax/engine`.
+Release tags use `v<version>` (for example `v0.8.0-dev.5.<sha>`, `v0.7.0-rc.4`,
+and `v0.7.0`). Historical releases before the single-package transition keep their
+original `sdk-v<version>` tags on GitHub; promotion and public release sync remain
+read-only compatible with those tags when resolving a previous `latest` or
+promoting an existing RC. Current game projects install only `@forgeax/engine`.

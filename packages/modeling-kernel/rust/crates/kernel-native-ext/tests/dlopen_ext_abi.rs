@@ -188,6 +188,118 @@ fn dlopen_forgeax_modeling_ext_executes_fxm1_and_parallel_zero_copy() {
         assert_eq!(pr.read_blob().unwrap(), rec.as_slice());
     }
 
+    // 4. Procedural PBR surface texture generation (always present in runtime-poly)
+    let mut pbr = BinWriter::with_capacity(112);
+    pbr.push_u32(16); // width
+    pbr.push_u32(16); // height
+    pbr.push_u8(1); // GEN_BRICK
+    pbr.push_u32(7); // seed
+    pbr.push_f64(4.0); // scale
+    pbr.push_u32(3); // octaves
+    for v in [0.35, 0.2, 0.15] {
+        pbr.push_f64(v);
+    } // base_rgb
+    for v in [0.75, 0.55, 0.45] {
+        pbr.push_f64(v);
+    } // accent_rgb
+    pbr.push_f64(0.3); // rough_min
+    pbr.push_f64(0.8); // rough_max
+    pbr.push_f64(0.05); // metallic
+    pbr.push_f64(2.0); // normal_strength
+    let pbr_rec = call("surface.generate_pbr", &pbr.finish());
+    let mut sr = BinReader::new(&pbr_rec);
+    assert_eq!(sr.read_u32().unwrap(), FXR1_MAGIC);
+    assert_eq!(sr.read_u32().unwrap(), FXM1_VERSION);
+    assert_eq!(sr.read_u64().unwrap(), 0);
+    assert_eq!(sr.read_u32().unwrap(), 16);
+    assert_eq!(sr.read_u32().unwrap(), 16);
+    assert_eq!(sr.read_u32().unwrap(), 4);
+    for expected_kind in [10u32, 11, 12, 13] {
+        assert_eq!(sr.read_u32().unwrap(), expected_kind);
+        let blob = sr.read_blob().unwrap();
+        assert_eq!(blob.len(), 16 * 16 * 4);
+    }
+
+    // 5. Migrated domain RPC methods over dlopen when built with `--features full`
+    #[cfg(feature = "full")]
+    {
+        // 5a. Exact B-Rep box build + closed-form measure + arena release (`rpc.brep.*`)
+        let mut bw = BinWriter::with_capacity(64);
+        bw.push_u32(0); // BUILD_OP_BOX
+        bw.push_u32(0); // flags
+        bw.push_u32(0); // label_len
+        bw.push_u32(0); // role_len
+        bw.push_u32(0); // pad
+        bw.push_f64(0.0); // tol
+        bw.push_f64(0.0); // max_tol
+        for v in [2.0, 3.0, 4.0] {
+            bw.push_f64(v);
+        } // size
+        let brep_built = call("rpc.brep.build", &bw.finish());
+        assert_eq!(brep_built[0], 0);
+        let brep_handle = u64::from_le_bytes(brep_built[1..9].try_into().unwrap());
+        assert_ne!(brep_handle, 0);
+
+        let mut mw = BinWriter::with_capacity(16);
+        mw.push_u64(brep_handle);
+        mw.push_u32(0); // MEASURE_MODE_SHAPE
+        mw.push_u32(0);
+        let m_out = call("rpc.brep.measure", &mw.finish());
+        assert_eq!(m_out[0], 0);
+        let mut mr = BinReader::new(&m_out[1..]);
+        let area = mr.read_f64().unwrap();
+        let vol = mr.read_f64().unwrap();
+        assert!((area - 52.0).abs() < 1e-12);
+        assert!((vol - 24.0).abs() < 1e-12);
+        assert_eq!(call("rpc.brep.free", &brep_handle.to_le_bytes()), vec![1]);
+
+        // 5b. Texture float packing (`rpc.tex.pack_f32`)
+        let mut tw = BinWriter::with_capacity(80);
+        tw.push_u32(2); // width
+        tw.push_u32(2); // height
+        tw.push_u32(0); // flags (4-channel linear RGBA f32 -> RGBA8)
+        for _ in 0..4 {
+            for ch in [0.5f32, 0.25, 0.75, 1.0] {
+                tw.push_f32(ch);
+            }
+        }
+        let packed_rgba = call("rpc.tex.pack_f32", &tw.finish());
+        assert_eq!(packed_rgba.len(), 2 * 2 * 4);
+
+        // 5c. Retained TriangleBvh create + raycast + dispose (`rpc.bvh_draw.*`)
+        let mut vw = BinWriter::with_capacity(128);
+        vw.push_u32(0); // indexed f64 triangles
+        vw.push_u32(9); // 3 vertices * 3 coords
+        vw.push_u32(3); // 1 triangle * 3 indices
+        for c in [-1.0f64, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0] {
+            vw.push_f64(c);
+        }
+        for idx in [0u32, 1, 2] {
+            vw.push_u32(idx);
+        }
+        let bvh_h_bytes = call("rpc.bvh_draw.tri_bvh_create", &vw.finish());
+        let bvh_handle = u64::from_le_bytes(bvh_h_bytes.try_into().unwrap());
+        assert_ne!(bvh_handle, 0);
+
+        let mut rw = BinWriter::with_capacity(80);
+        rw.push_u64(bvh_handle);
+        for v in [0.0, 0.0, 2.0] {
+            rw.push_f64(v);
+        } // origin
+        for v in [0.0, 0.0, -1.0] {
+            rw.push_f64(v);
+        } // dir
+        rw.push_f64(0.0); // min_t
+        rw.push_f64(10.0); // max_t
+        rw.push_u32(0); // flags
+        let hit = call("rpc.bvh_draw.tri_bvh_raycast", &rw.finish());
+        assert!(!hit.is_empty(), "expected raycast hit against z=0 triangle");
+        assert_eq!(
+            call("rpc.bvh_draw.tri_bvh_dispose", &bvh_handle.to_le_bytes()),
+            vec![1]
+        );
+    }
+
     if let Some(unload) = desc.on_unload {
         unsafe { unload() };
     }

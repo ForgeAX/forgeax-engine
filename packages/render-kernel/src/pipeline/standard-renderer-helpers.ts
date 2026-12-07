@@ -14,6 +14,7 @@ import type { KernelRenderFeature } from '../graph/types.js';
 import type { CullId } from '../handles.js';
 import type { LensFlareConsumerKind } from './lens-post.js';
 import { kernelMat4Invert, kernelMat4LookAt, kernelMat4Multiply, kernelMat4Ortho } from './math.js';
+import type { KernelViewUniform } from './shared-shaders.js';
 import { writeKernelMaterialUniform } from './shared-shaders.js';
 import type { KernelStandardGraphTopology } from './standard-graph.js';
 import type {
@@ -210,6 +211,7 @@ export function buildStandardTopologyKey(
     readonly hasShadowLight: boolean;
     readonly shadowAtlasDim: number;
     readonly shadowAtlasHeight: number;
+    readonly primaryShadowTileDim: number;
     readonly hasTransparent: boolean;
     readonly hasDebugLines: boolean;
     readonly hasUiOverlay: boolean;
@@ -221,6 +223,8 @@ export function buildStandardTopologyKey(
     readonly hasStencil: boolean;
     readonly hasTransmission: boolean;
     readonly hasContactShadow: boolean;
+    readonly hasOpaqueDepthSnapshot: boolean;
+    readonly hasOpaqueColorSnapshot: boolean;
   },
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
 ): { readonly topology: KernelStandardGraphTopology; readonly topoKey: string } {
@@ -267,9 +271,11 @@ export function buildStandardTopologyKey(
     Number(base.hasStencil),
     Number(base.hasTransmission),
     Number(base.hasContactShadow),
+    Number(base.hasOpaqueDepthSnapshot),
+    Number(base.hasOpaqueColorSnapshot),
     Number(topology.supportsScene4Bgl),
     topology.hasShadowLight
-      ? `${topology.shadowAtlasDim}x${topology.shadowAtlasHeight ?? topology.shadowAtlasDim}`
+      ? `${topology.shadowAtlasDim}x${topology.shadowAtlasHeight ?? topology.shadowAtlasDim}:${topology.primaryShadowTileDim ?? 0}`
       : 0,
     Number(topology.hasSkybox),
     Number(topology.hasTransparent),
@@ -298,93 +304,11 @@ export function buildStandardTopologyKey(
   return { topology, topoKey };
 }
 
-const MAX_KERNEL_LIGHTS = 48;
-const MAX_LIGHT_SOURCE_EXT_SLOTS = 6;
-
-function packLightExtraUniforms(
-  f: Float32Array,
-  lights: readonly KernelStandardLightInput[],
-  pointShadow: KernelStandardPointShadowState | undefined,
-): void {
-  const lightCount = Math.min(lights.length, MAX_KERNEL_LIGHTS);
-  for (let i = 0; i < lightCount; i++) {
-    const l = lights[i] as KernelStandardLightInput;
-    const base = 140 + i * 4;
-    const shInt = Math.max(0, Math.min(1, l.shadowIntensity ?? 1.0));
-    if (l.kind === 'rect') {
-      const hh = l.rectHalfHeight;
-      f[base] = hh?.[0] ?? 0;
-      f[base + 1] = hh?.[1] ?? 1;
-      f[base + 2] = hh?.[2] ?? 0;
-      f[base + 3] = hh?.[3] ?? 0.5;
-      continue;
-    }
-    if (l.kind === 'point') {
-      if (pointShadow !== undefined && i === pointShadow.lightIndex) {
-        f[base] = pointShadow.baseSlot * 4 + shInt;
-        f[base + 1] = l.decay ?? 2.0;
-        f[base + 2] = pointShadow.near;
-        f[base + 3] = pointShadow.far;
-      } else {
-        f[base] = -1;
-        f[base + 1] = l.decay ?? 2.0;
-        f[base + 2] = 0;
-        f[base + 3] = 0;
-      }
-      continue;
-    }
-    const outerCos = l.outerConeCos ?? 0.5;
-    f[base] =
-      l.innerConeCos !== undefined
-        ? Math.max(outerCos, Math.min(1.0, l.innerConeCos))
-        : Math.min(1.0, outerCos + (1.0 - outerCos) * 0.35);
-    f[base + 1] = l.decay ?? 2.0;
-    f[base + 2] = shInt;
-  }
-}
-
-function packLightSourceExtSlots(
-  f: Float32Array,
-  lights: readonly KernelStandardLightInput[],
-  metaOffset: number,
-  renderFlags: number,
-  viewportPacked = 0,
-): void {
-  const u32 = new Uint32Array(f.buffer, f.byteOffset, f.length);
-  const extOffset = metaOffset + 4;
-  const lightCount = Math.min(lights.length, MAX_KERNEL_LIGHTS);
-  let packedLo = 0;
-  let packedHi = 0;
-  let slot = 0;
-  for (let i = 0; i < lightCount && slot < MAX_LIGHT_SOURCE_EXT_SLOTS; i++) {
-    const l = lights[i] as KernelStandardLightInput;
-    const ax = l.sourceHalfAxis;
-    const rad = l.sourceRadius !== undefined && l.sourceRadius > 0 ? l.sourceRadius : 0;
-    const hasAxis = ax !== undefined && (ax[0] !== 0 || ax[1] !== 0 || ax[2] !== 0);
-    if (!hasAxis && rad <= 0) continue;
-    const base = extOffset + slot * 4;
-    f[base] = ax?.[0] ?? 0;
-    f[base + 1] = ax?.[1] ?? 0;
-    f[base + 2] = ax?.[2] ?? 0;
-    f[base + 3] = rad;
-    const tag = (i + 1) & 0xff;
-    if (slot < 4) packedLo = (packedLo | (tag << (slot * 8))) >>> 0;
-    else packedHi = (packedHi | (tag << ((slot - 4) * 8))) >>> 0;
-    slot += 1;
-  }
-  if (slot > 0) {
-    packedHi = (packedHi | ((slot & 0xff) << 24)) >>> 0;
-  }
-  u32[metaOffset] = packedLo;
-  u32[metaOffset + 1] = packedHi;
-  u32[metaOffset + 2] = renderFlags >>> 0;
-  u32[metaOffset + 3] = viewportPacked >>> 0;
-}
-
 export function encodeStandardViewRenderFlags(
   input: Omit<KernelStandardFrameInput, 'objects'>,
   shadowLight: KernelStandardLightInput | undefined,
   hasContactShadow = false,
+  isMsaa = false,
 ): number {
   const filterCode =
     shadowLight?.shadowFilter !== undefined && Number.isFinite(shadowLight.shadowFilter)
@@ -394,7 +318,71 @@ export function encodeStandardViewRenderFlags(
   if (shadowLight?.shadowBiasMode === 'constant') flags |= 16;
   if (input.camera.fogStartsAtMirror === true) flags |= 32;
   if (hasContactShadow) flags |= 64;
+  if (isMsaa) flags |= 128;
+  if (input.skylight?.irradianceOnly === true) flags |= 256;
   return flags >>> 0;
+}
+
+export const BACKGROUND_CUBE_UBO_FLOATS = 32;
+
+export function packBackgroundCubeUniform(
+  out: Float32Array,
+  invViewProj: Float32Array,
+  input: Pick<
+    KernelStandardFrameInput,
+    | 'backgroundIntensity'
+    | 'backgroundBlurriness'
+    | 'backgroundRotationRows'
+    | 'backgroundCubeMipCount'
+    | 'backgroundCubePrefiltered'
+  >,
+): void {
+  out.set(invViewProj, 0);
+  const r = input.backgroundRotationRows;
+  if (r !== undefined) {
+    out[16] = r[0];
+    out[17] = r[1];
+    out[18] = r[2];
+    out[19] = 0;
+    out[20] = r[3];
+    out[21] = r[4];
+    out[22] = r[5];
+    out[23] = 0;
+    out[24] = r[6];
+    out[25] = r[7];
+    out[26] = r[8];
+    out[27] = 0;
+  } else {
+    out[16] = 1;
+    out[17] = 0;
+    out[18] = 0;
+    out[19] = 0;
+    out[20] = 0;
+    out[21] = 1;
+    out[22] = 0;
+    out[23] = 0;
+    out[24] = 0;
+    out[25] = 0;
+    out[26] = 1;
+    out[27] = 0;
+  }
+  const intensity =
+    input.backgroundIntensity !== undefined && Number.isFinite(input.backgroundIntensity)
+      ? Math.max(0, input.backgroundIntensity)
+      : 1.0;
+  const blur =
+    input.backgroundBlurriness !== undefined && Number.isFinite(input.backgroundBlurriness)
+      ? Math.max(0, Math.min(1, input.backgroundBlurriness))
+      : 0;
+  const mipCount = Math.max(1, input.backgroundCubeMipCount ?? 1);
+  const prefiltered = input.backgroundCubePrefiltered === true;
+  const maxSpecMip = prefiltered ? Math.max(0, mipCount - 2) : Math.max(0, mipCount - 1);
+  const blurLod =
+    blur <= 0 ? 0 : prefiltered ? blur * (1.7 - 0.7 * blur) * maxSpecMip : blur * maxSpecMip;
+  out[28] = intensity;
+  out[29] = blurLod;
+  out[30] = 0;
+  out[31] = 0;
 }
 
 function isCameraProjOrtho(proj: Float32Array | undefined): boolean {
@@ -421,13 +409,17 @@ function writeViewMatrixOrIdentity(
   f[offset + 15] = 1;
 }
 
+/** Cube shadows the atlas can hold: six of its 28 slots each. Matches `point_shadows` in the view block. */
+const MAX_POINT_SHADOW_CASTERS = 4;
+
 export function packStandardViewTailUniforms(
   f: Float32Array,
   input: Omit<KernelStandardFrameInput, 'objects'>,
-  pointShadow: KernelStandardPointShadowState | undefined,
+  pointShadows: readonly KernelStandardPointShadowState[] | undefined,
   shadowNormalBias: number,
   shadowLight: KernelStandardLightInput | undefined,
   hasContactShadow: boolean,
+  isMsaa = false,
 ): void {
   const cp = input.camera.clippingPlane;
   if (cp !== undefined) {
@@ -447,8 +439,16 @@ export function packStandardViewTailUniforms(
       : input.gbufferNormalMode === 'world'
         ? 2.0
         : 0.0;
-  packLightExtraUniforms(f, input.lights, pointShadow);
-  const viewMatOffset = 140 + MAX_KERNEL_LIGHTS * 4;
+  // point_shadows: up to four cube-shadow casters, each [light index or -1, first atlas slot,
+  // near, far]. Other per-light data lives in the light rows.
+  for (let slot = 0; slot < MAX_POINT_SHADOW_CASTERS; slot++) {
+    const cast = pointShadows?.[slot];
+    f[140 + slot * 4] = cast?.lightIndex ?? -1;
+    f[141 + slot * 4] = cast?.baseSlot ?? 0;
+    f[142 + slot * 4] = cast?.near ?? 0;
+    f[143 + slot * 4] = cast?.far ?? 0;
+  }
+  const viewMatOffset = 140 + MAX_POINT_SHADOW_CASTERS * 4;
   writeViewMatrixOrIdentity(f, input.camera.view, viewMatOffset);
   const cp1 = input.camera.clippingPlane1;
   if (cp1 !== undefined) {
@@ -467,13 +467,36 @@ export function packStandardViewTailUniforms(
   const viewportPacked =
     ((Math.max(1, input.width | 0) & 0xffff) | ((Math.max(1, input.height | 0) & 0xffff) << 16)) >>>
     0;
-  packLightSourceExtSlots(
-    f,
-    input.lights,
-    viewMatOffset + 24,
-    encodeStandardViewRenderFlags(input, shadowLight, hasContactShadow),
-    viewportPacked,
+  // view_flags: [render flags, packed viewport, 0, 0].
+  const u32 = new Uint32Array(f.buffer, f.byteOffset, f.length);
+  u32[viewMatOffset + 24] = encodeStandardViewRenderFlags(
+    input,
+    shadowLight,
+    hasContactShadow,
+    isMsaa,
   );
+  u32[viewMatOffset + 25] = viewportPacked >>> 0;
+  packPointShadowBiasUniform(f, viewMatOffset + 28, input.lights, pointShadows);
+}
+
+function packPointShadowBiasUniform(
+  f: Float32Array,
+  pointBiasOffset: number,
+  lights: readonly KernelStandardLightInput[],
+  pointShadows: readonly KernelStandardPointShadowState[] | undefined,
+): void {
+  const firstPs = pointShadows?.[0];
+  const pLight = firstPs !== undefined ? lights[firstPs.lightIndex] : undefined;
+  f[pointBiasOffset] =
+    pLight?.shadowBias !== undefined && Number.isFinite(pLight.shadowBias)
+      ? Math.max(0, pLight.shadowBias)
+      : 0.08;
+  f[pointBiasOffset + 1] =
+    pLight?.shadowNormalBias !== undefined && Number.isFinite(pLight.shadowNormalBias)
+      ? Math.max(0, pLight.shadowNormalBias)
+      : 0.6;
+  f[pointBiasOffset + 2] = pLight?.shadowBiasMode !== undefined ? 1.0 : 0.0;
+  f[pointBiasOffset + 3] = pLight?.shadowBiasMode === 'constant' ? 1.0 : 0.0;
 }
 
 export function runStandardFrameCulls(
@@ -550,10 +573,8 @@ function packPhysicalMaterialParams(input: KernelStandardMaterialInput, out: Flo
   out[35] = 0.0;
 }
 
-export function packMaterialParams(input: KernelStandardMaterialInput, out: Float32Array): void {
-  const transparent =
-    input.transparent === true || input.alphaMode === 'blend' || input.additive === true;
-  const extraFlags =
+function packMaterialExtraFlags(input: KernelStandardMaterialInput): number {
+  return (
     ((input.alphaCutoff ?? 0) > 0 ? 2 : 0) |
     (input.unlit === true ? 8 : 0) |
     (input.flipYBaseColor === true ? 16 : 0) |
@@ -563,7 +584,16 @@ export function packMaterialParams(input: KernelStandardMaterialInput, out: Floa
     (input.alphaHash === true ? 256 : 0) |
     (input.alphaToCoverage === true ? 512 : 0) |
     (input.premultipliedAlpha === true ? 1024 : 0) |
-    (input.noBlending === true ? 2048 : 0);
+    (input.noBlending === true ? 2048 : 0) |
+    (input.mirroredFrontFace === true ? 4096 : 0) |
+    (input.additive === true ? 8192 : 0)
+  );
+}
+
+export function packMaterialParams(input: KernelStandardMaterialInput, out: Float32Array): void {
+  const transparent =
+    input.transparent === true || input.alphaMode === 'blend' || input.additive === true;
+  const extraFlags = packMaterialExtraFlags(input);
   writeKernelMaterialUniform(
     out,
     input,
@@ -796,4 +826,79 @@ export function buildSnappedCascadeOrthoVp(
   kernelMat4LookAt(eyeOut, snappedCenter, up, viewScratch);
   kernelMat4Ortho(-radius, radius, -radius, radius, 0.5, pullback + radius * 2, orthoScratch);
   kernelMat4Multiply(orthoScratch, viewScratch, vpOut);
+}
+
+function applyExplicitCascadeSplits(
+  f: Float32Array,
+  explicitSplits: readonly number[],
+  maxDist: number,
+  isMainView: boolean,
+  useCachedShadowVps: boolean,
+  cachedSplits: Float32Array,
+  lastShadowCascadeSplits: Float32Array,
+): void {
+  for (let c = 0; c < 3; c++) {
+    const raw = explicitSplits[Math.min(c, explicitSplits.length - 1)] ?? maxDist;
+    const val = Number.isFinite(raw) && raw > 0 ? raw : maxDist;
+    if (isMainView && (!useCachedShadowVps || (lastShadowCascadeSplits[c] ?? 0) <= 0)) {
+      lastShadowCascadeSplits[c] = val;
+    }
+    const cached = cachedSplits[c] ?? 0;
+    f[80 + c] = useCachedShadowVps && cached > 0 ? cached : val;
+  }
+}
+
+export function packStandardCascadeSplits(
+  view: KernelViewUniform,
+  f: Float32Array,
+  shadowLight: KernelStandardLightInput | undefined,
+  camera: KernelStandardCameraInput,
+  isMainView: boolean,
+  useCachedShadowVps: boolean,
+  lastShadowCascadeSplits: Float32Array,
+  cachedSplitsOverride?: Float32Array,
+): void {
+  view.cascadeSplits(shadowLight, camera);
+  const maxDist = Math.max(2, shadowLight?.shadowDistance ?? 24);
+  const explicitSplits = shadowLight?.shadowCascadeSplits;
+  const cachedSplits = cachedSplitsOverride ?? lastShadowCascadeSplits;
+  if (explicitSplits !== undefined && explicitSplits.length > 0) {
+    applyExplicitCascadeSplits(
+      f,
+      explicitSplits,
+      maxDist,
+      isMainView,
+      useCachedShadowVps,
+      cachedSplits,
+      lastShadowCascadeSplits,
+    );
+    return;
+  }
+  for (let c = 0; c < 3; c++) {
+    if (isMainView) {
+      lastShadowCascadeSplits[c] = f[80 + c] ?? maxDist * ((c + 1) * 0.25);
+    } else if (useCachedShadowVps && (cachedSplits[c] ?? 0) > 0) {
+      f[80 + c] = cachedSplits[c] as number;
+    }
+  }
+}
+
+export function resolveStandardShadowBiases(
+  shadowLight: KernelStandardLightInput | undefined,
+  vp0: Float32Array | undefined,
+): {
+  readonly shadowBias: number;
+  readonly shadowNormalBias: number;
+} {
+  const sz0 = vp0 !== undefined ? Math.hypot(vp0[2] ?? 0, vp0[6] ?? 0, vp0[10] ?? 0) : 0;
+  const defaultShadowBias = sz0 > 1e-6 ? Math.min(0.0025, Math.max(0.00015, 0.08 * sz0)) : 0.0025;
+  const shadowBias =
+    shadowLight?.shadowBias !== undefined && Number.isFinite(shadowLight.shadowBias)
+      ? shadowLight.shadowBias
+      : defaultShadowBias;
+  const shadowNormalBias =
+    shadowLight?.shadowNormalBias !== undefined && Number.isFinite(shadowLight.shadowNormalBias)
+      ? Math.max(0, shadowLight.shadowNormalBias)
+      : 0.04;
+  return { shadowBias, shadowNormalBias };
 }

@@ -86,12 +86,9 @@ const sourceOnlyNodeFiles = new Set([
   'scripts/ci/__tests__/recover-repair-shader-inputs.test.mjs',
   'scripts/ci/__tests__/run-split-vitest-browser.test.mjs',
   'scripts/ci/__tests__/run-with-runner-cpu-affinity.test.mjs',
-  'scripts/ci/__tests__/sdk-shader-artifacts.test.mjs',
   'scripts/ci/__tests__/setup-node-pnpm.test.mjs',
   'scripts/ci/__tests__/source-budget-progress.test.mjs',
   'scripts/ci/__tests__/view-diagnostic-workload.test.mjs',
-  'scripts/forgeax/__tests__/sdk-candidate-native-inputs.test.mjs',
-  'scripts/forgeax/__tests__/sdk-pr-preflight.test.mjs',
   'scripts/lib/__tests__/vite-http-readiness.test.mjs',
 ]);
 

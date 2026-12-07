@@ -16,6 +16,7 @@ import {
 } from 'three/src/Three.Core.js';
 import { Fn, screenUV, vec4 } from 'three/src/Three.TSL.js';
 import {
+  disposeThreePostProcessing,
   getDirectCompatibilityLedger,
   renderThreePostProcessing,
   type ThreePostProcessing,
@@ -182,7 +183,12 @@ function inspectMultiplyHints(node: UnknownNodeLike, out: DiscoveredGraph): void
   const a = node.aNode as UnknownNodeLike;
   const b = node.bNode as UnknownNodeLike | undefined;
   if (b?.isUniformNode) {
-    const isBloomA = a.isBloomNode || (a.node as UnknownNodeLike | undefined)?.isBloomNode;
+    const aInner = a.node as UnknownNodeLike | undefined;
+    const isBloomA =
+      a.isBloomNode === true ||
+      a.constructor?.type === 'BloomNode' ||
+      aInner?.isBloomNode === true ||
+      aInner?.constructor?.type === 'BloomNode';
     if (isBloomA) {
       out.bloomMultiplierSource = b;
     } else if (a.op === '-') {
@@ -276,7 +282,12 @@ function walkPostGraph(root: unknown): DiscoveredGraph {
     const n = cur as UnknownNodeLike;
     recordPassCandidate(n, out);
     if (n.isGTAONode === true && out.gtao === undefined) out.gtao = n;
-    if (n.isBloomNode === true && out.bloom === undefined) out.bloom = n;
+    if (
+      (n.isBloomNode === true || n.constructor?.type === 'BloomNode') &&
+      out.bloom === undefined
+    ) {
+      out.bloom = n;
+    }
     if (n.isFXAANode === true || n.isSMAANode === true || n.constructor?.type === 'SMAANode') {
       out.hasFxaa = true;
     }
@@ -482,10 +493,17 @@ export class RenderPipeline {
   }
 
   dispose(): void {
+    const plan = this.cachedTslPlan;
     this.outputNode = null;
     this.cachedOutputNode = null;
     this.cachedGraph = undefined;
     this.cachedTslPlan = undefined;
+    if (plan !== undefined) {
+      const target = this.renderer as unknown as {
+        readonly [disposeThreePostProcessing]?: (plan: DirectTslPostGraphPlan) => void;
+      };
+      target[disposeThreePostProcessing]?.(plan);
+    }
   }
 }
 

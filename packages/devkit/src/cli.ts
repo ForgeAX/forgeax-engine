@@ -1,4 +1,7 @@
-export {};
+import { useCompileCache } from './compile-cache.js';
+
+// Before any other module of the CLI is loaded.
+useCompileCache();
 
 const rawArgs = process.argv.slice(2);
 

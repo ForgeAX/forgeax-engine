@@ -1,6 +1,6 @@
 import type { RustEditMesh } from './edit-mesh';
-import { align8, readLastBlobBytes, requireWasm, stageBytes } from './ffi-codec';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { invokeModelingRpcRaw, WireEncoder } from './protocol';
+import { err, KernelError, type KernelResult, ok } from './result';
 
 const TRIM_PAD_FORMAT_RGBA8 = 0;
 const TRIM_PAD_FORMAT_F32 = 1;
@@ -121,16 +121,6 @@ export interface RustEdgeConnectedGroupsOptions {
   readonly order?: 'ascending' | 'input';
 }
 
-function missingExport(name: string): KernelResult<never> {
-  return err(
-    new KernelError(
-      'kernel-capability-unavailable',
-      name,
-      `WASM export '${name}' is not available in the loaded kernel binary`,
-    ),
-  );
-}
-
 function disposedMeshError(): KernelResult<never> {
   return err(new KernelError('kernel-invalid-handle', 'handle', 'EditMesh has been disposed'));
 }
@@ -234,42 +224,27 @@ function padRegionRaw(
   data: Uint8Array,
   rects: readonly RustTrimPadRect[],
 ): KernelResult<Uint8Array> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  if (typeof wasm.mk_trim_pad_region !== 'function') return missingExport('mk_trim_pad_region');
-
   const rectBytes = encodePadRects(rects);
-  const totalStage = align8(data.byteLength) + rectBytes.byteLength + 16;
-  const basePtr = align8(wasm.mk_scratch_ensure(totalStage));
-  const mem = new Uint8Array(wasm.memory.buffer);
-  const dataPtr = data.byteLength > 0 ? basePtr : 0;
-  if (data.byteLength > 0) mem.set(data, dataPtr);
-  const rectsPtr = rectBytes.byteLength > 0 ? basePtr + align8(data.byteLength) : 0;
-  if (rectBytes.byteLength > 0) mem.set(rectBytes, rectsPtr);
-
-  const status = wasm.mk_trim_pad_region(
-    size >>> 0,
-    format >>> 0,
-    dataPtr,
-    data.byteLength,
-    rectsPtr,
-    rects.length >>> 0,
-  );
-  if (status < 0) return err(readKernelError(wasm, 'mk_trim_pad_region failed'));
-  return ok(readLastBlobBytes(wasm));
+  const req = new WireEncoder(16 + data.byteLength + rectBytes.byteLength)
+    .u32(size >>> 0)
+    .u32(format >>> 0)
+    .u32(rects.length >>> 0)
+    .blob(data)
+    .bytes(rectBytes)
+    .finish();
+  return invokeModelingRpcRaw('rpc.uv_trim.trim_pad_region', req);
 }
 
 // ---- UV Diagnostic Texture Wrappers -------------------------------------------------------
 
 /** Generate a deterministic RGBA8 UV checker texture matching `uvCheckerTexture`. */
 export function rustUvCheckerRgba8(size = 1024, tileCount?: number): KernelResult<Uint8Array> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  if (typeof wasm.mk_uv_checker_rgba8 !== 'function') return missingExport('mk_uv_checker_rgba8');
   const cells = tileCount ?? Math.min(32, size);
-  const status = wasm.mk_uv_checker_rgba8(size >>> 0, cells >>> 0);
-  if (status < 0) return err(readKernelError(wasm, 'mk_uv_checker_rgba8 failed'));
-  return ok(readLastBlobBytes(wasm));
+  const req = new WireEncoder(8)
+    .u32(size >>> 0)
+    .u32(cells >>> 0)
+    .finish();
+  return invokeModelingRpcRaw('rpc.uv_trim.uv_checker_rgba8', req);
 }
 
 /** Rasterize UV triangles (`6` floats per triangle) into a dilated `size x size` `Int32Array` of face IDs. */
@@ -278,31 +253,17 @@ export function rustUvFaceOwners(
   uvTriangles: Float32Array | readonly number[],
   faceIds: Int32Array | readonly number[],
 ): KernelResult<Int32Array> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  if (typeof wasm.mk_uv_face_owners !== 'function') return missingExport('mk_uv_face_owners');
-
   const uvBytes = bytesOf(toFloat32Array(uvTriangles));
-  const faceArr = toInt32Array(faceIds);
-  const faceBytes = bytesOf(faceArr);
-  const totalStage = align8(uvBytes.byteLength) + faceBytes.byteLength + 16;
-  const basePtr = align8(wasm.mk_scratch_ensure(totalStage));
-  const mem = new Uint8Array(wasm.memory.buffer);
-  const uvPtr = uvBytes.byteLength > 0 ? basePtr : 0;
-  if (uvBytes.byteLength > 0) mem.set(uvBytes, uvPtr);
-  const facesPtr = faceBytes.byteLength > 0 ? basePtr + align8(uvBytes.byteLength) : 0;
-  if (faceBytes.byteLength > 0) mem.set(faceBytes, facesPtr);
-
-  const status = wasm.mk_uv_face_owners(
-    size >>> 0,
-    uvPtr,
-    uvBytes.byteLength,
-    facesPtr,
-    faceArr.length >>> 0,
-  );
-  if (status < 0) return err(readKernelError(wasm, 'mk_uv_face_owners failed'));
-  const bytes = readLastBlobBytes(wasm);
-  return ok(new Int32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4));
+  const faceBytes = bytesOf(toInt32Array(faceIds));
+  const req = new WireEncoder(12 + uvBytes.byteLength + faceBytes.byteLength)
+    .u32(size >>> 0)
+    .blob(uvBytes)
+    .blob(faceBytes)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.uv_trim.uv_face_owners', req);
+  if (!res.ok) return res;
+  const copy = res.value.slice();
+  return ok(new Int32Array(copy.buffer, 0, copy.byteLength / 4));
 }
 
 /** Paint a UV density or stretch RGBA8 heatmap matching `uvHeatmapTexture` pixel-for-pixel. */
@@ -312,40 +273,21 @@ export function rustUvHeatmapRgba8(
   faceMetrics: Float64Array | readonly number[],
   options: RustUvHeatmapOptions,
 ): KernelResult<Uint8Array> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  if (typeof wasm.mk_uv_heatmap_rgba8 !== 'function') return missingExport('mk_uv_heatmap_rgba8');
-
   const ownersBytes = bytesOf(toInt32Array(faceOwners));
   const metricsBytes = bytesOf(toFloat64Array(faceMetrics));
   const colorsBytes = encodeHeatmapColors(options.colors);
-  const totalStage =
-    align8(ownersBytes.byteLength) + align8(metricsBytes.byteLength) + colorsBytes.byteLength + 24;
-  const basePtr = align8(wasm.mk_scratch_ensure(totalStage));
-  const mem = new Uint8Array(wasm.memory.buffer);
-  const ownersPtr = ownersBytes.byteLength > 0 ? basePtr : 0;
-  if (ownersBytes.byteLength > 0) mem.set(ownersBytes, ownersPtr);
-  const metricsOff = align8(ownersBytes.byteLength);
-  const metricsPtr = metricsBytes.byteLength > 0 ? basePtr + metricsOff : 0;
-  if (metricsBytes.byteLength > 0) mem.set(metricsBytes, metricsPtr);
-  const colorsOff = metricsOff + align8(metricsBytes.byteLength);
-  const colorsPtr = colorsBytes.byteLength > 0 ? basePtr + colorsOff : 0;
-  if (colorsBytes.byteLength > 0) mem.set(colorsBytes, colorsPtr);
-
   const metricId = options.metric === 'stretch' ? 1 : 0;
-  const status = wasm.mk_uv_heatmap_rgba8(
-    size >>> 0,
-    metricId,
-    options.limit ?? 2,
-    ownersPtr,
-    ownersBytes.byteLength,
-    metricsPtr,
-    metricsBytes.byteLength,
-    colorsPtr,
-    colorsBytes.byteLength,
-  );
-  if (status < 0) return err(readKernelError(wasm, 'mk_uv_heatmap_rgba8 failed'));
-  return ok(readLastBlobBytes(wasm));
+  const req = new WireEncoder(
+    32 + ownersBytes.byteLength + metricsBytes.byteLength + colorsBytes.byteLength,
+  )
+    .u32(size >>> 0)
+    .u32(metricId)
+    .f64(options.limit ?? 2)
+    .blob(ownersBytes)
+    .blob(metricsBytes)
+    .blob(colorsBytes)
+    .finish();
+  return invokeModelingRpcRaw('rpc.uv_trim.uv_heatmap_rgba8', req);
 }
 
 function encodeHeatmapColors(colors: RustUvHeatmapColors | undefined): Uint8Array {
@@ -371,20 +313,19 @@ export function rustTrimCopyBaked(
   rect: readonly [number, number, number, number],
   palette: readonly RustTrimPaletteEntry[] = [],
 ): KernelResult<Float64Array> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  if (typeof wasm.mk_trim_copy_baked !== 'function') return missingExport('mk_trim_copy_baked');
-
   const palBytesLen = palette.length * 3;
   const palColorsLen = palette.length * 24;
-  const payload = new Uint8Array(20 + palBytesLen + palColorsLen + srcRgba8.byteLength);
+  const payload = new Uint8Array(8 + 20 + palBytesLen + palColorsLen + srcRgba8.byteLength);
   const dv = new DataView(payload.buffer);
-  dv.setUint32(0, rect[0] >>> 0, true);
-  dv.setUint32(4, rect[1] >>> 0, true);
-  dv.setUint32(8, rect[2] >>> 0, true);
-  dv.setUint32(12, rect[3] >>> 0, true);
-  dv.setUint32(16, palette.length >>> 0, true);
-  let off = 20;
+  const kindId = mapKind === 'baseColor' ? 1 : mapKind === 'materialId' ? 2 : 0;
+  dv.setUint32(0, size >>> 0, true);
+  dv.setUint32(4, kindId >>> 0, true);
+  dv.setUint32(8, rect[0] >>> 0, true);
+  dv.setUint32(12, rect[1] >>> 0, true);
+  dv.setUint32(16, rect[2] >>> 0, true);
+  dv.setUint32(20, rect[3] >>> 0, true);
+  dv.setUint32(24, palette.length >>> 0, true);
+  let off = 28;
   for (let i = 0; i < palette.length; i++) {
     const b = (palette[i] as RustTrimPaletteEntry).bytes;
     payload[off++] = b[0] & 0xff;
@@ -400,12 +341,10 @@ export function rustTrimCopyBaked(
   }
   payload.set(srcRgba8, off);
 
-  const kindId = mapKind === 'baseColor' ? 1 : mapKind === 'materialId' ? 2 : 0;
-  const ptr = stageBytes(wasm, payload);
-  const status = wasm.mk_trim_copy_baked(size >>> 0, kindId, ptr, payload.byteLength);
-  if (status < 0) return err(readKernelError(wasm, 'mk_trim_copy_baked failed'));
-  const bytes = readLastBlobBytes(wasm);
-  return ok(new Float64Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 8));
+  const res = invokeModelingRpcRaw('rpc.uv_trim.trim_copy_baked', payload);
+  if (!res.ok) return res;
+  const copy = res.value.slice();
+  return ok(new Float64Array(copy.buffer, 0, copy.byteLength / 8));
 }
 
 /** Edge-pad one or more regions inside a square RGBA8 atlas (`Uint8Array`). */
@@ -425,8 +364,8 @@ export function rustTrimPadRegionFloat32(
 ): KernelResult<Float32Array> {
   const res = padRegionRaw(size, TRIM_PAD_FORMAT_F32, bytesOf(plane), rects);
   if (!res.ok) return res;
-  const b = res.value;
-  return ok(new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4));
+  const copy = res.value.slice();
+  return ok(new Float32Array(copy.buffer, 0, copy.byteLength / 4));
 }
 
 /** Edge-pad one or more regions inside a square RGBA `Float64Array` atlas. */
@@ -437,8 +376,8 @@ export function rustTrimPadRegionFloat64(
 ): KernelResult<Float64Array> {
   const res = padRegionRaw(size, TRIM_PAD_FORMAT_F64, bytesOf(plane), rects);
   if (!res.ok) return res;
-  const b = res.value;
-  return ok(new Float64Array(b.buffer, b.byteOffset, b.byteLength / 8));
+  const copy = res.value.slice();
+  return ok(new Float64Array(copy.buffer, 0, copy.byteLength / 8));
 }
 
 /** Rasterize UV triangles (`6` `f64` values per triangle) into a `w * h` `Uint8Array` coverage mask. */
@@ -448,24 +387,17 @@ export function rustTrimRasterizeUv(
   tileU: boolean,
   uvTriangles: Float64Array | readonly number[],
 ): KernelResult<Uint8Array> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  if (typeof wasm.mk_trim_rasterize_uv !== 'function') return missingExport('mk_trim_rasterize_uv');
-
   const raw = bytesOf(toFloat64Array(uvTriangles));
-  const ptr = stageBytes(wasm, raw);
-  const status = wasm.mk_trim_rasterize_uv(
-    size >>> 0,
-    rect[0] >>> 0,
-    rect[1] >>> 0,
-    rect[2] >>> 0,
-    rect[3] >>> 0,
-    tileU ? 1 : 0,
-    ptr,
-    raw.byteLength,
-  );
-  if (status < 0) return err(readKernelError(wasm, 'mk_trim_rasterize_uv failed'));
-  return ok(readLastBlobBytes(wasm));
+  const req = new WireEncoder(24 + raw.byteLength)
+    .u32(size >>> 0)
+    .u32(rect[0] >>> 0)
+    .u32(rect[1] >>> 0)
+    .u32(rect[2] >>> 0)
+    .u32(rect[3] >>> 0)
+    .u32(tileU ? 1 : 0)
+    .bytes(raw)
+    .finish();
+  return invokeModelingRpcRaw('rpc.uv_trim.trim_rasterize_uv', req);
 }
 
 /** Compute tangent-space normals, 8-dir x 8-step horizon AO, height, and curvature maps from a sampled height grid. */
@@ -475,28 +407,22 @@ export function rustTrimHeightfieldMaps(
   heightGrid: Float32Array | readonly number[],
   params: RustTrimHeightfieldParams,
 ): KernelResult<RustTrimHeightfieldMaps> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  if (typeof wasm.mk_trim_heightfield_maps !== 'function') {
-    return missingExport('mk_trim_heightfield_maps');
-  }
-
   const gridBytes = bytesOf(toFloat32Array(heightGrid));
-  const payload = new Uint8Array(52 + gridBytes.byteLength);
-  const dv = new DataView(payload.buffer);
-  dv.setFloat64(0, params.ds, true);
-  dv.setFloat64(8, params.dt, true);
-  dv.setFloat64(16, params.heightRange, true);
-  dv.setFloat64(24, params.aoDistance, true);
-  dv.setFloat64(32, params.aoBiasDeg ?? 15, true);
-  dv.setFloat64(40, params.curvatureRange ?? 0, true);
-  dv.setUint32(48, params.tileU ? TRIM_HF_FLAG_TILE_U : 0, true);
-  payload.set(gridBytes, 52);
-
-  const ptr = stageBytes(wasm, payload);
-  const status = wasm.mk_trim_heightfield_maps(width >>> 0, height >>> 0, ptr, payload.byteLength);
-  if (status < 0) return err(readKernelError(wasm, 'mk_trim_heightfield_maps failed'));
-  return decodeHeightfieldMaps(readLastBlobBytes(wasm), width, height);
+  const req = new WireEncoder(60 + gridBytes.byteLength)
+    .u32(width >>> 0)
+    .u32(height >>> 0)
+    .f64(params.ds)
+    .f64(params.dt)
+    .f64(params.heightRange)
+    .f64(params.aoDistance)
+    .f64(params.aoBiasDeg ?? 15)
+    .f64(params.curvatureRange ?? 0)
+    .u32(params.tileU ? TRIM_HF_FLAG_TILE_U : 0)
+    .bytes(gridBytes)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.uv_trim.trim_heightfield_maps', req);
+  if (!res.ok) return res;
+  return decodeHeightfieldMaps(res.value, width, height);
 }
 
 function decodeHeightfieldMaps(
@@ -541,17 +467,11 @@ export function rustTrimNormalizeCurvature(
   rawCurvature: Float64Array | readonly number[],
   curvatureRange = 0,
 ): KernelResult<RustTrimNormalizedCurvature> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  if (typeof wasm.mk_trim_normalize_curvature !== 'function') {
-    return missingExport('mk_trim_normalize_curvature');
-  }
-
   const raw = bytesOf(toFloat64Array(rawCurvature));
-  const ptr = stageBytes(wasm, raw);
-  const status = wasm.mk_trim_normalize_curvature(curvatureRange, ptr, raw.byteLength);
-  if (status < 0) return err(readKernelError(wasm, 'mk_trim_normalize_curvature failed'));
-  const blob = readLastBlobBytes(wasm);
+  const req = new WireEncoder(8 + raw.byteLength).f64(curvatureRange).bytes(raw).finish();
+  const res = invokeModelingRpcRaw('rpc.uv_trim.trim_normalize_curvature', req);
+  if (!res.ok) return res;
+  const blob = res.value;
   if (blob.byteLength < 8) {
     return err(new KernelError('kernel-internal', 'curvature', 'truncated curvature result'));
   }
@@ -570,30 +490,16 @@ export function rustMeshWindingNumber(
   faces?: Int32Array | readonly number[],
 ): KernelResult<number> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
-  if (typeof wasm.mk_mesh_winding_number !== 'function') {
-    return missingExport('mk_mesh_winding_number');
-  }
-
-  let facesPtr = 0;
-  let faceCount = 0;
-  const useSubset = faces !== undefined ? 1 : 0;
-  if (faces !== undefined) {
-    const arr = toInt32Array(faces);
-    facesPtr = stageBytes(wasm, bytesOf(arr));
-    faceCount = arr.length;
-  }
-  const status = wasm.mk_mesh_winding_number(
-    mesh.rawHandle,
-    point[0],
-    point[1],
-    point[2],
-    facesPtr,
-    faceCount >>> 0,
-    useSubset,
-  );
-  if (status < 0) return err(readKernelError(wasm, 'mk_mesh_winding_number failed'));
-  const blob = readLastBlobBytes(wasm);
+  const faceBytes = faces !== undefined ? bytesOf(toInt32Array(faces)) : new Uint8Array(0);
+  const req = new WireEncoder(33 + faceBytes.byteLength)
+    .u64(mesh.rawHandle)
+    .vec3(point)
+    .u8(faces !== undefined ? 1 : 0)
+    .bytes(faceBytes)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.uv_trim.mesh_winding_number', req, mesh.wasm);
+  if (!res.ok) return res;
+  const blob = res.value;
   if (blob.byteLength !== 8) {
     return err(new KernelError('kernel-internal', 'windingNumber', 'expected 8-byte f64 result'));
   }
@@ -606,20 +512,15 @@ export function rustMeshShells(
   faces?: Int32Array | readonly number[],
 ): KernelResult<RustMeshShells> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
-  if (typeof wasm.mk_mesh_shells !== 'function') return missingExport('mk_mesh_shells');
-
-  let facesPtr = 0;
-  let faceCount = 0;
-  const useSubset = faces !== undefined ? 1 : 0;
-  if (faces !== undefined) {
-    const arr = toInt32Array(faces);
-    facesPtr = stageBytes(wasm, bytesOf(arr));
-    faceCount = arr.length;
-  }
-  const status = wasm.mk_mesh_shells(mesh.rawHandle, facesPtr, faceCount >>> 0, useSubset);
-  if (status < 0) return err(readKernelError(wasm, 'mk_mesh_shells failed'));
-  return decodeShellsBlob(readLastBlobBytes(wasm));
+  const faceBytes = faces !== undefined ? bytesOf(toInt32Array(faces)) : new Uint8Array(0);
+  const req = new WireEncoder(9 + faceBytes.byteLength)
+    .u64(mesh.rawHandle)
+    .u8(faces !== undefined ? 1 : 0)
+    .bytes(faceBytes)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.uv_trim.mesh_shells', req, mesh.wasm);
+  if (!res.ok) return res;
+  return decodeShellsBlob(res.value);
 }
 
 /** Partition alive faces (or a face subset) into vertex-connected components. */
@@ -628,28 +529,20 @@ export function rustMeshVertexComponents(
   options: RustMeshVertexComponentsOptions = {},
 ): KernelResult<Uint32Array[]> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
-  if (typeof wasm.mk_mesh_vertex_components !== 'function') {
-    return missingExport('mk_mesh_vertex_components');
-  }
-
-  let facesPtr = 0;
-  let faceCount = 0;
   let flags = (options.order ?? 'ascending') === 'ascending' ? TOPO_VC_FLAG_ASCENDING : 0;
+  let faceBytes: Uint8Array = new Uint8Array(0);
   if (options.faces !== undefined) {
-    const arr = toInt32Array(options.faces);
-    facesPtr = stageBytes(wasm, bytesOf(arr));
-    faceCount = arr.length;
+    faceBytes = bytesOf(toInt32Array(options.faces));
     flags |= TOPO_VC_FLAG_USE_SUBSET;
   }
-  const status = wasm.mk_mesh_vertex_components(
-    mesh.rawHandle,
-    facesPtr,
-    faceCount >>> 0,
-    flags >>> 0,
-  );
-  if (status < 0) return err(readKernelError(wasm, 'mk_mesh_vertex_components failed'));
-  return decodeU32Groups(readLastBlobBytes(wasm));
+  const req = new WireEncoder(12 + faceBytes.byteLength)
+    .u64(mesh.rawHandle)
+    .u32(flags >>> 0)
+    .bytes(faceBytes)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.uv_trim.mesh_vertex_components', req, mesh.wasm);
+  if (!res.ok) return res;
+  return decodeU32Groups(res.value);
 }
 
 /** Return all alive faces reachable from `startFaces` across shared interior edges (sorted ascending). */
@@ -658,23 +551,17 @@ export function rustMeshEdgeConnectedFaces(
   startFaces: Int32Array | readonly number[],
 ): KernelResult<Uint32Array> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
-  if (typeof wasm.mk_mesh_edge_connected_faces !== 'function') {
-    return missingExport('mk_mesh_edge_connected_faces');
-  }
-
-  const arr = toInt32Array(startFaces);
-  const ptr = stageBytes(wasm, bytesOf(arr));
-  const status = wasm.mk_mesh_edge_connected_faces(
-    mesh.rawHandle,
-    ptr,
-    arr.length >>> 0,
-    EDGE_MODE_FLOOD_FILL,
-    0,
-    0,
-  );
-  if (status < 0) return err(readKernelError(wasm, 'mk_mesh_edge_connected_faces failed'));
-  const groups = decodeU32Groups(readLastBlobBytes(wasm));
+  const faceBytes = bytesOf(toInt32Array(startFaces));
+  const req = new WireEncoder(24 + faceBytes.byteLength)
+    .u64(mesh.rawHandle)
+    .u32(EDGE_MODE_FLOOD_FILL)
+    .u32(0)
+    .f64(0)
+    .bytes(faceBytes)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.uv_trim.mesh_edge_connected_faces', req, mesh.wasm);
+  if (!res.ok) return res;
+  const groups = decodeU32Groups(res.value);
   if (!groups.ok) return groups;
   return ok(groups.value[0] ?? new Uint32Array(0));
 }
@@ -704,32 +591,22 @@ export function rustMeshEdgeConnectedFaceGroups(
   options: RustEdgeConnectedGroupsOptions,
 ): KernelResult<Uint32Array[]> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
-  if (typeof wasm.mk_mesh_edge_connected_faces !== 'function') {
-    return missingExport('mk_mesh_edge_connected_faces');
-  }
-
   const allFaces = options.faces === undefined;
-  let facesPtr = 0;
-  let faceCount = 0;
-  if (options.faces !== undefined) {
-    const arr = toInt32Array(options.faces);
-    facesPtr = stageBytes(wasm, bytesOf(arr));
-    faceCount = arr.length;
-  }
+  const faceBytes =
+    options.faces !== undefined ? bytesOf(toInt32Array(options.faces)) : new Uint8Array(0);
   const { mode, param0, param1 } = encodeEdgeJoinRule(
     options.rule,
     options.order ?? 'input',
     allFaces,
   );
-  const status = wasm.mk_mesh_edge_connected_faces(
-    mesh.rawHandle,
-    facesPtr,
-    faceCount >>> 0,
-    mode >>> 0,
-    param0 >>> 0,
-    param1,
-  );
-  if (status < 0) return err(readKernelError(wasm, 'mk_mesh_edge_connected_faces failed'));
-  return decodeU32Groups(readLastBlobBytes(wasm));
+  const req = new WireEncoder(24 + faceBytes.byteLength)
+    .u64(mesh.rawHandle)
+    .u32(mode >>> 0)
+    .u32(param0 >>> 0)
+    .f64(param1)
+    .bytes(faceBytes)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.uv_trim.mesh_edge_connected_faces', req, mesh.wasm);
+  if (!res.ok) return res;
+  return decodeU32Groups(res.value);
 }

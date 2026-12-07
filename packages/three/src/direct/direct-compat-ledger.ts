@@ -186,12 +186,9 @@ export class DirectCompatibilityLedger {
 }
 
 const UNSUPPORTED_MAT_MAPS = [
-  'bumpMap',
   'displacementMap',
-  'lightMap',
   'gradientMap',
   'specularColorMap',
-  'clearcoatMap',
   'clearcoatNormalMap',
   'sheenColorMap',
   'transmissionMap',
@@ -207,9 +204,7 @@ const UNHANDLED_NODE_SLOTS = [
   'backdropNode',
   'backdropAlphaNode',
   'envNode',
-  'lightsNode',
   'receivedShadowNode',
-  'clearcoatNode',
   'sheenNode',
   'iridescenceNode',
   'transmissionNode',

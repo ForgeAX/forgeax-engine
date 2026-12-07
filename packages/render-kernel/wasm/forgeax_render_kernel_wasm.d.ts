@@ -67,7 +67,7 @@ export class WasmRenderKernel {
      */
     pack_dirty_scene_objects_gpu(): number;
     /**
-     * Packs live scene lights into 64-byte GPU records matching `kernel-wgpu/src/scene_gpu.rs`.
+     * Packs live scene lights into GPU rows and rebuilds the light tree. Returns the row bytes.
      */
     pack_scene_lights_gpu(): number;
     /**
@@ -84,6 +84,11 @@ export class WasmRenderKernel {
     register_texture(width: number, height: number, format: number): number;
     resolved_cmds_len(): number;
     resolved_cmds_ptr(): number;
+    /**
+     * Light tree bytes produced by the last `pack_scene_lights_gpu`. Never zero after a pack.
+     */
+    scene_light_tree_gpu_len(): number;
+    scene_light_tree_gpu_ptr(): number;
     scene_lights_gpu_ptr(): number;
     scene_objects_gpu_dirty_ptr(): number;
     scene_objects_gpu_ptr(): number;
@@ -177,6 +182,8 @@ export interface InitOutput {
     readonly wasmrenderkernel_register_texture: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmrenderkernel_resolved_cmds_len: (a: number) => number;
     readonly wasmrenderkernel_resolved_cmds_ptr: (a: number) => number;
+    readonly wasmrenderkernel_scene_light_tree_gpu_len: (a: number) => number;
+    readonly wasmrenderkernel_scene_light_tree_gpu_ptr: (a: number) => number;
     readonly wasmrenderkernel_scene_lights_gpu_ptr: (a: number) => number;
     readonly wasmrenderkernel_scene_objects_gpu_dirty_ptr: (a: number) => number;
     readonly wasmrenderkernel_scene_objects_gpu_ptr: (a: number) => number;

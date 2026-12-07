@@ -26,6 +26,12 @@ import type {
   TextureView,
 } from '@forgeax/engine-rhi';
 import {
+  type BufferRange,
+  BufferRangePool,
+  type BufferRangePoolStats,
+  rangeAlignment,
+} from './buffer-range-pool.js';
+import {
   BINDING_KIND_BUFFER,
   BINDING_KIND_DYNAMIC_TEXTURE,
   BINDING_KIND_SAMPLER,
@@ -121,6 +127,7 @@ import {
   mapAndDecodeTimingSlot,
   type PendingRhiReadback,
   parseGroupBindGroupLayoutEntries,
+  poolVertexStrideOf,
   type RhiMaterialRecord,
   type RhiMeshRecord,
   type RhiPoolTexRecord,
@@ -159,6 +166,10 @@ export {
 };
 
 const MAX_DENSE_HANDLE_SLOT = 65_536;
+/** One uniform page holds 1,024 minimum-size material parameter blocks. */
+const MATERIAL_UNIFORM_PAGE_BYTES = 256 * 1024;
+/** WebGPU's default `minUniformBufferOffsetAlignment`; dynamic offsets must be multiples. */
+const MATERIAL_UNIFORM_OFFSET_ALIGNMENT = 256;
 const HANDLE_SLOT_MASK = 0xfffff;
 
 /**
@@ -218,8 +229,34 @@ export class RhiPhysicalExecutor {
   private activeRenderPipeline: RenderPipeline | undefined;
   private activePsoIs4Bgl = false;
   private activePsoHasCustomMatLayout = false;
+  /** Slot-0 stride of the active pipeline when base-vertex pooling applies, else 0. */
+  private activePsoPoolStride = 0;
+  // Physical slot-0 vertex and index bindings of the active render pass, and the pooled
+  // offsets of the logically bound mesh that draws still apply as base vertex / first index.
+  private boundVb: Buffer | undefined;
+  private boundVbOffset = 0;
+  private pendingVbOffset = 0;
+  private boundIb: Buffer | undefined;
+  private boundIbOffset = 0;
+  private boundIbUint32 = false;
+  private indexBase = 0;
+  /** Material parameter blocks; one bind group serves every block on a page. */
+  private readonly uniformPool: BufferRangePool;
+  private readonly sharedMaterialBgs = new Map<string, BindGroup>();
+  private readonly matOffsetBySlot: number[] = [];
+  private readonly matOffsetScratch: number[] = [0];
+  private readonly vertexPool: BufferRangePool;
+  private readonly indexPool: BufferRangePool;
+  private readonly poolGeometry: boolean;
   private boundScene4BglGroups = false;
   private currentViewOffset = 0;
+  private currentStreamUniformBase = 0;
+  private multiViewBatchActive = false;
+  private multiViewEncoder: RhiCommandEncoder | undefined;
+  private multiViewUniformCursor = 0;
+  private readonly multiViewRetiredTextures: Texture[] = [];
+  private readonly multiViewRetiredBuffers: Buffer[] = [];
+  private readonly multiViewSubmitWaiters: (() => void)[] = [];
   private currentExtraBindings = 0;
   private activeComputePass: RhiComputePassEncoder | undefined;
   private mipgenShader: ShaderModule | undefined;
@@ -249,6 +286,88 @@ export class RhiPhysicalExecutor {
     this.device = device;
     this.createShaderModuleImmediateFn = createShaderModuleImmediate;
     this.scene4Bgl = RhiScene4BglState.create(device);
+    this.vertexPool = new BufferRangePool(
+      device,
+      GPU_USAGE_VERTEX | GPU_USAGE_COPY_DST,
+      'kernel.mesh.vb',
+    );
+    this.indexPool = new BufferRangePool(
+      device,
+      GPU_USAGE_INDEX | GPU_USAGE_COPY_DST,
+      'kernel.mesh.ib',
+    );
+    this.uniformPool = new BufferRangePool(
+      device,
+      GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
+      'kernel.material.ubo',
+      MATERIAL_UNIFORM_PAGE_BYTES,
+    );
+    // The WebGL2 compatibility backend has no base-vertex draw, so its meshes stay dedicated.
+    this.poolGeometry = device.caps.backendKind !== 'wgpu-webgl2';
+  }
+
+  /** Shared geometry page occupancy for inspection and byte budgets. */
+  bufferPoolStats(): {
+    readonly vertex: BufferRangePoolStats;
+    readonly index: BufferRangePoolStats;
+    readonly materialUniform: BufferRangePoolStats;
+  } {
+    return {
+      vertex: this.vertexPool.stats(),
+      index: this.indexPool.stats(),
+      materialUniform: this.uniformPool.stats(),
+    };
+  }
+
+  private allocateVertexRange(
+    byteLength: number,
+    strideBytes: number,
+    label: string | undefined,
+  ): BufferRange | undefined {
+    const name = label ? `${label}.vb` : 'kernel.mesh.vb';
+    return this.poolGeometry && strideBytes > 0
+      ? this.vertexPool.allocate(byteLength, rangeAlignment(strideBytes), name)
+      : this.vertexPool.allocate(byteLength, 4, name, true);
+  }
+
+  private allocateIndexRange(
+    byteLength: number,
+    label: string | undefined,
+  ): BufferRange | undefined {
+    return this.indexPool.allocate(
+      byteLength,
+      4,
+      label ? `${label}.ib` : 'kernel.mesh.ib',
+      !this.poolGeometry,
+    );
+  }
+
+  private resetPassGeometryBindings(): void {
+    this.boundVb = undefined;
+    this.boundVbOffset = 0;
+    this.pendingVbOffset = 0;
+    this.boundIb = undefined;
+    this.boundIbOffset = 0;
+    this.indexBase = 0;
+  }
+
+  /**
+   * Base vertex for the logically bound pooled mesh. When the active pipeline cannot take a
+   * base vertex, rebind slot 0 at the exact byte offset instead and return 0.
+   */
+  private resolveVertexBase(pass: RhiRenderPassEncoder): number {
+    const offset = this.pendingVbOffset;
+    const stride = this.activePsoPoolStride;
+    if (stride > 0 && offset % stride === 0) return offset / stride;
+    this.bindPendingVertexOffset(pass);
+    return 0;
+  }
+
+  /** Rebind slot 0 at the logically bound mesh's exact byte offset. */
+  private bindPendingVertexOffset(pass: RhiRenderPassEncoder): void {
+    if (this.boundVb !== undefined) pass.setVertexBuffer(0, this.boundVb, this.pendingVbOffset);
+    this.boundVbOffset = this.pendingVbOffset;
+    this.pendingVbOffset = 0;
   }
 
   private resolvePipelineLayout(layout: PipelineLayout | 'auto'): PipelineLayout | 'auto' {
@@ -636,8 +755,8 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     this.scene4Bgl?.uploadSceneObjects(packedBytes);
   }
 
-  uploadSceneLights(packedBytes: Uint8Array): void {
-    this.scene4Bgl?.uploadSceneLights(packedBytes);
+  uploadSceneLights(rowBytes: Uint8Array, treeBytes: Uint8Array): void {
+    this.scene4Bgl?.uploadSceneLights(rowBytes, treeBytes);
   }
 
   uploadSkinJoints(slotOffset: number, jointMatrices: Float32Array): Result<void, KernelError> {
@@ -661,8 +780,27 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
         id,
       );
     }
+    if (paramBytes.byteLength > rec.uniform.capacityBytes) {
+      const next = this.allocateMaterialUniform(paramBytes.byteLength, rec.desc.label, id);
+      if (next === undefined) {
+        return kernelErr(
+          'kernel-backend-runtime-error',
+          'RhiPhysicalExecutor.updateMaterialParams',
+          'material UBO grow',
+          'material uniform allocation failed',
+          id,
+        );
+      }
+      this.releaseMaterialUniform(rec.uniform);
+      rec.uniform = next;
+      this.forgetMaterialBindGroups(id, rec);
+    }
     if (paramBytes.byteLength > 0) {
-      const w = this.device.queue.writeBuffer(rec.uniformBuffer, 0, alignBufferBytes4(paramBytes));
+      const w = this.device.queue.writeBuffer(
+        rec.uniform.buffer,
+        rec.uniform.offsetBytes,
+        alignBufferBytes4(paramBytes),
+      );
       if (!w.ok) {
         return kernelErr(
           'kernel-backend-runtime-error',
@@ -721,19 +859,46 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
       const usesCustom =
         d.customBindings?.some((b) => b.kind === 'texture' && b.textureId === textureId) === true;
       if (!usesStd && !usesCustom) continue;
-      mat.bindGroup = undefined;
-      mat.customBindGroup = undefined;
-      const slot = matId & HANDLE_SLOT_MASK;
-      if (slot < MAX_DENSE_HANDLE_SLOT) {
-        if (this.matIdBySlot[slot] === matId) {
-          this.matBgBySlot[slot] = undefined;
-          this.matIdBySlot[slot] = 0;
-        }
-        if (this.customMatIdBySlot[slot] === matId) {
-          this.customMatBgBySlot[slot] = undefined;
-          this.customMatIdBySlot[slot] = 0;
-        }
-      }
+      // Shared groups are keyed by texture id, so every group naming this texture is stale.
+      if (usesStd) this.sharedMaterialBgs.clear();
+      this.forgetMaterialBindGroups(matId, mat);
+    }
+  }
+
+  private forgetMaterialBindGroups(matId: number, mat: RhiMaterialRecord): void {
+    mat.bindGroup = undefined;
+    mat.customBindGroup = undefined;
+    const slot = matId & HANDLE_SLOT_MASK;
+    if (slot >= MAX_DENSE_HANDLE_SLOT) return;
+    if (this.matIdBySlot[slot] === matId) {
+      this.matBgBySlot[slot] = undefined;
+      this.matIdBySlot[slot] = 0;
+    }
+    if (this.customMatIdBySlot[slot] === matId) {
+      this.customMatBgBySlot[slot] = undefined;
+      this.customMatIdBySlot[slot] = 0;
+    }
+  }
+
+  private allocateMaterialUniform(
+    byteLength: number,
+    label: string | undefined,
+    id: number,
+  ): BufferRange | undefined {
+    return this.uniformPool.allocate(
+      Math.max(16, (byteLength + 15) & ~15),
+      MATERIAL_UNIFORM_OFFSET_ALIGNMENT,
+      label ? `${label}.ubo` : `kernel.material.${id}.ubo`,
+    );
+  }
+
+  /** Release a parameter block and drop shared groups bound to a page it retires. */
+  private releaseMaterialUniform(range: BufferRange): void {
+    const retired = this.uniformPool.release(range);
+    if (retired === undefined) return;
+    const prefix = `${retired.id}|`;
+    for (const key of this.sharedMaterialBgs.keys()) {
+      if (key.startsWith(prefix)) this.sharedMaterialBgs.delete(key);
     }
   }
 
@@ -804,25 +969,28 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     vertexBytes: Uint8Array,
     indexBytes?: Uint8Array,
   ): Result<void, KernelError> {
-    const vbSize = Math.max(4, (vertexBytes.byteLength + 3) & ~3);
-    const vbRes = this.device.createBuffer({
-      label: desc.label ? `${desc.label}.vb` : 'kernel.mesh.vb',
-      size: vbSize,
-      usage: GPU_USAGE_VERTEX | GPU_USAGE_COPY_DST,
-    });
-    if (!vbRes.ok) {
+    const vertexStrideBytes =
+      desc.vertexCount > 0 && vertexBytes.byteLength % desc.vertexCount === 0
+        ? vertexBytes.byteLength / desc.vertexCount
+        : 0;
+    const vb = this.allocateVertexRange(vertexBytes.byteLength, vertexStrideBytes, desc.label);
+    if (vb === undefined) {
       return kernelErr(
         'kernel-backend-runtime-error',
         'RhiPhysicalExecutor',
         'vertex buffer creation',
-        vbRes.error.hint,
+        'vertex buffer allocation failed',
         id,
       );
     }
     if (vertexBytes.byteLength > 0) {
-      const wVb = this.device.queue.writeBuffer(vbRes.value, 0, alignBufferBytes4(vertexBytes));
+      const wVb = this.device.queue.writeBuffer(
+        vb.buffer,
+        vb.offsetBytes,
+        alignBufferBytes4(vertexBytes),
+      );
       if (!wVb.ok) {
-        this.device.destroyBuffer(vbRes.value);
+        this.vertexPool.release(vb);
         return kernelErr(
           'kernel-backend-runtime-error',
           'RhiPhysicalExecutor',
@@ -832,29 +1000,27 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
         );
       }
     }
-    let ib: Buffer | undefined;
-    let ibCapacityBytes = 0;
+    let ib: BufferRange | undefined;
     if (indexBytes !== undefined && indexBytes.byteLength > 0) {
-      const ibSize = Math.max(4, (indexBytes.byteLength + 3) & ~3);
-      const ibRes = this.device.createBuffer({
-        label: desc.label ? `${desc.label}.ib` : 'kernel.mesh.ib',
-        size: ibSize,
-        usage: GPU_USAGE_INDEX | GPU_USAGE_COPY_DST,
-      });
-      if (!ibRes.ok) {
-        this.device.destroyBuffer(vbRes.value);
+      ib = this.allocateIndexRange(indexBytes.byteLength, desc.label);
+      if (ib === undefined) {
+        this.vertexPool.release(vb);
         return kernelErr(
           'kernel-backend-runtime-error',
           'RhiPhysicalExecutor',
           'index buffer creation',
-          ibRes.error.hint,
+          'index buffer allocation failed',
           id,
         );
       }
-      const wIb = this.device.queue.writeBuffer(ibRes.value, 0, alignBufferBytes4(indexBytes));
+      const wIb = this.device.queue.writeBuffer(
+        ib.buffer,
+        ib.offsetBytes,
+        alignBufferBytes4(indexBytes),
+      );
       if (!wIb.ok) {
-        this.device.destroyBuffer(vbRes.value);
-        this.device.destroyBuffer(ibRes.value);
+        this.vertexPool.release(vb);
+        this.indexPool.release(ib);
         return kernelErr(
           'kernel-backend-runtime-error',
           'RhiPhysicalExecutor',
@@ -863,14 +1029,11 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
           id,
         );
       }
-      ib = ibRes.value;
-      ibCapacityBytes = ibSize;
     }
     const rec: RhiMeshRecord = {
-      vb: vbRes.value,
-      vbCapacityBytes: Math.max(4, (vertexBytes.byteLength + 3) & ~3),
+      vb,
+      vertexStrideBytes,
       ...(ib === undefined ? {} : { ib }),
-      ibCapacityBytes,
       isUint32Index: desc.isUint32Index === true,
       desc,
     };
@@ -896,27 +1059,26 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
       );
     }
     const alignedLen = Math.max(4, (vertexBytes.byteLength + 3) & ~3);
-    if (alignedLen > rec.vbCapacityBytes) {
-      const nextVb = this.device.createBuffer({
-        label: rec.desc.label ? `${rec.desc.label}.vb` : 'kernel.mesh.vb',
-        size: alignedLen,
-        usage: GPU_USAGE_VERTEX | GPU_USAGE_COPY_DST,
-      });
-      if (!nextVb.ok) {
+    if (alignedLen > rec.vb.capacityBytes) {
+      const nextVb = this.allocateVertexRange(alignedLen, rec.vertexStrideBytes, rec.desc.label);
+      if (nextVb === undefined) {
         return kernelErr(
           'kernel-backend-runtime-error',
           'RhiPhysicalExecutor.updateMeshVertices',
           'vertex buffer grow',
-          nextVb.error.hint,
+          'vertex buffer allocation failed',
           id,
         );
       }
-      this.device.destroyBuffer(rec.vb);
-      rec.vb = nextVb.value;
-      rec.vbCapacityBytes = alignedLen;
+      this.vertexPool.release(rec.vb);
+      rec.vb = nextVb;
     }
     if (vertexBytes.byteLength > 0) {
-      const wVb = this.device.queue.writeBuffer(rec.vb, 0, alignBufferBytes4(vertexBytes));
+      const wVb = this.device.queue.writeBuffer(
+        rec.vb.buffer,
+        rec.vb.offsetBytes,
+        alignBufferBytes4(vertexBytes),
+      );
       if (!wVb.ok) {
         return kernelErr(
           'kernel-backend-runtime-error',
@@ -954,35 +1116,34 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
         id,
       );
     }
-    if (rec.ib === undefined || alignedOffset + alignedLen > rec.ibCapacityBytes) {
+    if (rec.ib === undefined || alignedOffset + alignedLen > rec.ib.capacityBytes) {
       if (alignedOffset !== 0) {
         return kernelErr(
           'kernel-delta-malformed',
           'RhiPhysicalExecutor.updateMeshIndices',
           'partial write within allocated index buffer',
-          `offset=${alignedOffset} len=${alignedLen} cap=${rec.ibCapacityBytes}`,
+          `offset=${alignedOffset} len=${alignedLen} cap=${rec.ib?.capacityBytes ?? 0}`,
           id,
         );
       }
-      const nextIb = this.device.createBuffer({
-        label: rec.desc.label ? `${rec.desc.label}.ib` : 'kernel.mesh.ib',
-        size: Math.max(4, alignedLen),
-        usage: GPU_USAGE_INDEX | GPU_USAGE_COPY_DST,
-      });
-      if (!nextIb.ok) {
+      const nextIb = this.allocateIndexRange(alignedLen, rec.desc.label);
+      if (nextIb === undefined) {
         return kernelErr(
           'kernel-backend-runtime-error',
           'RhiPhysicalExecutor.updateMeshIndices',
           'index buffer grow',
-          nextIb.error.hint,
+          'index buffer allocation failed',
           id,
         );
       }
-      if (rec.ib !== undefined) this.device.destroyBuffer(rec.ib);
-      rec.ib = nextIb.value;
-      rec.ibCapacityBytes = Math.max(4, alignedLen);
+      if (rec.ib !== undefined) this.indexPool.release(rec.ib);
+      rec.ib = nextIb;
     }
-    const wIb = this.device.queue.writeBuffer(rec.ib, alignedOffset, alignBufferBytes4(indexBytes));
+    const wIb = this.device.queue.writeBuffer(
+      rec.ib.buffer,
+      rec.ib.offsetBytes + alignedOffset,
+      alignBufferBytes4(indexBytes),
+    );
     if (!wIb.ok) {
       return kernelErr(
         'kernel-backend-runtime-error',
@@ -999,8 +1160,8 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     this.flushDeferredCommands();
     const rec = this.meshes.get(id);
     if (rec === undefined) return;
-    this.device.destroyBuffer(rec.vb);
-    if (rec.ib !== undefined) this.device.destroyBuffer(rec.ib);
+    this.vertexPool.release(rec.vb);
+    if (rec.ib !== undefined) this.indexPool.release(rec.ib);
     this.meshes.delete(id);
     const slot = id & HANDLE_SLOT_MASK;
     if (slot < MAX_DENSE_HANDLE_SLOT && this.meshIdBySlot[slot] === id) {
@@ -1128,12 +1289,22 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     }
   }
 
+  private retireOrDestroyTexture(tex: Texture): void {
+    if (this.multiViewBatchActive) this.multiViewRetiredTextures.push(tex);
+    else this.device.destroyTexture(tex);
+  }
+
+  private retireOrDestroyBuffer(buf: Buffer): void {
+    if (this.multiViewBatchActive) this.multiViewRetiredBuffers.push(buf);
+    else this.device.destroyBuffer(buf);
+  }
+
   destroyTexture(id: number): void {
     this.flushDeferredCommands();
     const rec = this.textures.get(id);
     if (rec === undefined) return;
     if (rec.borrowed !== true) {
-      this.device.destroyTexture(rec.texture);
+      this.retireOrDestroyTexture(rec.texture);
     }
     this.textures.delete(id);
   }
@@ -1347,7 +1518,7 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     this.flushDeferredCommands();
     const buf = this.buffers.get(id);
     if (buf === undefined) return;
-    this.device.destroyBuffer(buf);
+    this.retireOrDestroyBuffer(buf);
     this.buffers.delete(id);
   }
 
@@ -1469,29 +1640,24 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     desc: KernelMaterialDesc,
     initialParamBytes: Uint8Array,
   ): Result<void, KernelError> {
-    const size = Math.max(16, (initialParamBytes.byteLength + 15) & ~15);
-    const bufRes = this.device.createBuffer({
-      label: desc.label ? `${desc.label}.ubo` : `kernel.material.${id}.ubo`,
-      size,
-      usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
-    });
-    if (!bufRes.ok) {
+    const uniform = this.allocateMaterialUniform(initialParamBytes.byteLength, desc.label, id);
+    if (uniform === undefined) {
       return kernelErr(
         'kernel-backend-runtime-error',
         'RhiPhysicalExecutor',
         'material UBO',
-        bufRes.error.hint,
+        'material uniform allocation failed',
         id,
       );
     }
     if (initialParamBytes.byteLength > 0) {
       const w = this.device.queue.writeBuffer(
-        bufRes.value,
-        0,
+        uniform.buffer,
+        uniform.offsetBytes,
         alignBufferBytes4(initialParamBytes),
       );
       if (!w.ok) {
-        this.device.destroyBuffer(bufRes.value);
+        this.releaseMaterialUniform(uniform);
         return kernelErr(
           'kernel-backend-runtime-error',
           'RhiPhysicalExecutor',
@@ -1501,7 +1667,7 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
         );
       }
     }
-    this.materials.set(id, { desc, uniformBuffer: bufRes.value });
+    this.materials.set(id, { desc, uniform });
     return ok(undefined);
   }
 
@@ -1509,17 +1675,9 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     this.flushDeferredCommands();
     const rec = this.materials.get(id);
     if (rec === undefined) return;
-    this.device.destroyBuffer(rec.uniformBuffer);
     this.materials.delete(id);
-    const slot = id & HANDLE_SLOT_MASK;
-    if (slot < MAX_DENSE_HANDLE_SLOT && this.matIdBySlot[slot] === id) {
-      this.matBgBySlot[slot] = undefined;
-      this.matIdBySlot[slot] = 0;
-    }
-    if (slot < MAX_DENSE_HANDLE_SLOT && this.customMatIdBySlot[slot] === id) {
-      this.customMatBgBySlot[slot] = undefined;
-      this.customMatIdBySlot[slot] = 0;
-    }
+    this.forgetMaterialBindGroups(id, rec);
+    this.releaseMaterialUniform(rec.uniform);
   }
 
   private resolveTextureMeta(handle: number):
@@ -1711,7 +1869,14 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     if (explicitBgl1 !== undefined) {
       this.explicitPsoBgl1.set(psoRes.value as unknown as object, explicitBgl1);
     }
-    return { pipeline: psoRes.value, is4Bgl, hasCustomMatLayout, colorFormatKey, shader };
+    return {
+      pipeline: psoRes.value,
+      poolVertexStride: poolVertexStrideOf(shader),
+      is4Bgl,
+      hasCustomMatLayout,
+      colorFormatKey,
+      shader,
+    };
   }
 
   private lookupSlotPipeline(
@@ -1784,7 +1949,13 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     if (slotHit !== undefined) return slotHit;
     const ext = this.externalPipelines.get(slotId);
     if (ext !== undefined) {
-      return { pipeline: ext, is4Bgl: false, hasCustomMatLayout: false, colorFormatKey: fmtKey };
+      return {
+        pipeline: ext,
+        poolVertexStride: 0,
+        is4Bgl: false,
+        hasCustomMatLayout: false,
+        colorFormatKey: fmtKey,
+      };
     }
     const baseKey = psoKeyBigInt(w0, w1, w2, w3);
     const key = useMsaa ? baseKey | (4n << 128n) : baseKey;
@@ -1950,15 +2121,17 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
   }
 
   private uploadFrameUniforms(uniformData: Uint8Array): Result<void, KernelError> | undefined {
-    if (uniformData.byteLength === 0) return undefined;
-    if (
-      this.frameUniformBuffer === undefined ||
-      this.frameUniformCapacity < uniformData.byteLength
-    ) {
+    if (uniformData.byteLength === 0) {
+      this.currentStreamUniformBase = 0;
+      return undefined;
+    }
+    let offset = this.multiViewBatchActive ? (this.multiViewUniformCursor + 255) & ~255 : 0;
+    const needed = offset + uniformData.byteLength;
+    if (this.frameUniformBuffer === undefined || this.frameUniformCapacity < needed) {
       if (this.frameUniformBuffer !== undefined) {
-        this.device.destroyBuffer(this.frameUniformBuffer);
+        this.retireOrDestroyBuffer(this.frameUniformBuffer);
       }
-      const cap = Math.max(4096, uniformData.byteLength * 2);
+      const cap = Math.max(65_536, needed * 2);
       const bufRes = this.device.createBuffer({
         label: 'kernel.frame-uniform-ring',
         size: cap,
@@ -1974,10 +2147,13 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
       }
       this.frameUniformBuffer = bufRes.value;
       this.frameUniformCapacity = cap;
+      offset = 0;
     }
+    this.currentStreamUniformBase = offset;
+    if (this.multiViewBatchActive) this.multiViewUniformCursor = offset + uniformData.byteLength;
     const w = this.device.queue.writeBuffer(
       this.frameUniformBuffer,
-      0,
+      offset,
       alignBufferBytes4(uniformData),
     );
     if (!w.ok) {
@@ -2020,7 +2196,7 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
       existing.arrayLayerCount !== layers ||
       Boolean(existing.is3d) !== is3d
     ) {
-      if (existing !== undefined) this.device.destroyTexture(existing.texture);
+      if (existing !== undefined) this.retireOrDestroyTexture(existing.texture);
       const texRes = this.device.createTexture({
         label: `kernel.pool.${slotId}`,
         size: { width, height, depthOrArrayLayers: layers },
@@ -2207,6 +2383,8 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
         this.activePsoIs4Bgl = false;
         this.activePsoHasCustomMatLayout = false;
         this.boundScene4BglGroups = false;
+        this.activePsoPoolStride = 0;
+        this.resetPassGeometryBindings();
         this.currentViewOffset = 0;
         this.currentExtraBindings = 0;
         this.activeRenderPass = this.beginRenderPass(encoder, physCmds, cursor);
@@ -2287,6 +2465,7 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
           this.activeRenderPipeline = entry.pipeline;
           this.activePsoIs4Bgl = entry.is4Bgl;
           this.activePsoHasCustomMatLayout = entry.hasCustomMatLayout;
+          this.activePsoPoolStride = entry.poolVertexStride;
           if (!entry.is4Bgl) {
             this.boundScene4BglGroups = false;
           } else if (!this.boundScene4BglGroups) {
@@ -2337,10 +2516,11 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     switch (opcode) {
       case PHYS_DRAW: {
         this.activePassDrewWork = true;
+        const vertexBase = this.pendingVbOffset === 0 ? 0 : this.resolveVertexBase(pass);
         pass.draw(
           physCmds[cursor + 1] as number,
           physCmds[cursor + 2] as number,
-          physCmds[cursor + 3] as number,
+          (physCmds[cursor + 3] as number) + vertexBase,
           physCmds[cursor + 4] as number,
         );
         return true;
@@ -2349,6 +2529,8 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
         const buf = this.buffers.get(physCmds[cursor + 1] as number);
         if (buf !== undefined) {
           this.activePassDrewWork = true;
+          // Indirect arguments live on the GPU and cannot take a pooled base vertex.
+          if (this.pendingVbOffset !== 0) this.bindPendingVertexOffset(pass);
           pass.drawIndirect(buf, physCmds[cursor + 2] as number);
         }
         return true;
@@ -2361,6 +2543,7 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
           this.activePassDrewWork = true;
           this.activePsoIs4Bgl = false;
           this.activePsoHasCustomMatLayout = false;
+          this.activePsoPoolStride = 0;
           this.boundScene4BglGroups = false;
           this.activeRenderPipeline = pso;
           pass.setPipeline(pso);
@@ -2604,7 +2787,7 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     const size = Math.max(4, paddedRow * height);
     const old = this.pendingReadbacks.get(ticketId);
     if (old !== undefined) {
-      this.device.destroyBuffer(old.staging);
+      this.retireOrDestroyBuffer(old.staging);
       this.pendingReadbacks.delete(ticketId);
     }
     const bufRes = this.device.createBuffer({
@@ -2629,6 +2812,9 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
   }
 
   async readbackTicket(ticketId: number): Promise<Result<KernelReadbackResult, KernelError>> {
+    if (this.multiViewBatchActive) {
+      await new Promise<void>((resolve) => this.multiViewSubmitWaiters.push(resolve));
+    }
     this.flushDeferredCommands();
     const pending = this.pendingReadbacks.get(ticketId);
     if (pending === undefined) {
@@ -2716,7 +2902,7 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
         const slotId = physCmds[cursor + 1] as number;
         const existing = this.poolTextures.get(slotId);
         if (existing !== undefined) {
-          this.device.destroyTexture(existing.texture);
+          this.retireOrDestroyTexture(existing.texture);
           this.poolTextures.delete(slotId);
         }
         return undefined;
@@ -2769,15 +2955,27 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
 
   private bindHotMaterialGroup(pass: RhiRenderPassEncoder, matId: number): void {
     const slot = matId & HANDLE_SLOT_MASK;
-    const useCustom = this.activePsoHasCustomMatLayout;
-    const matBg = useCustom
-      ? this.customMatIdBySlot[slot] === matId
-        ? this.customMatBgBySlot[slot]
-        : this.getOrCreateMaterialBindGroup(matId, true)
-      : this.matIdBySlot[slot] === matId
-        ? this.matBgBySlot[slot]
-        : this.getOrCreateMaterialBindGroup(matId, false);
-    if (matBg !== undefined) pass.setBindGroup(BGL_SLOT_MATERIAL, matBg);
+    if (this.activePsoHasCustomMatLayout) {
+      const customBg =
+        this.customMatIdBySlot[slot] === matId
+          ? this.customMatBgBySlot[slot]
+          : this.getOrCreateMaterialBindGroup(matId, true);
+      if (customBg !== undefined) pass.setBindGroup(BGL_SLOT_MATERIAL, customBg);
+      return;
+    }
+    // Standard layout: the group is shared per page; the block is a dynamic offset.
+    let matBg: BindGroup | undefined;
+    let offset: number;
+    if (this.matIdBySlot[slot] === matId) {
+      matBg = this.matBgBySlot[slot];
+      offset = this.matOffsetBySlot[slot] as number;
+    } else {
+      matBg = this.getOrCreateMaterialBindGroup(matId, false);
+      offset = this.materials.get(matId)?.uniform.offsetBytes ?? 0;
+    }
+    if (matBg === undefined) return;
+    this.matOffsetScratch[0] = offset;
+    pass.setBindGroup(BGL_SLOT_MATERIAL, matBg, this.matOffsetScratch);
   }
 
   private execHotRenderPassOp(
@@ -2788,11 +2986,12 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
   ): boolean {
     if (opcode === PHYS_DRAW_INDEXED) {
       this.activePassDrewWork = true;
+      const vertexBase = this.pendingVbOffset === 0 ? 0 : this.resolveVertexBase(pass);
       pass.drawIndexed(
         physCmds[cursor + 1] as number,
         physCmds[cursor + 2] as number,
-        physCmds[cursor + 3] as number,
-        (physCmds[cursor + 4] as number) | 0,
+        (physCmds[cursor + 3] as number) + this.indexBase,
+        ((physCmds[cursor + 4] as number) | 0) + vertexBase,
         physCmds[cursor + 5] as number,
       );
       return true;
@@ -2805,46 +3004,120 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
       return true;
     }
     if (opcode === PHYS_SET_VB) {
-      const rawSlot = physCmds[cursor + 1] as number;
-      const meshOrBuf = physCmds[cursor + 2] as number;
-      const vbSlot = rawSlot & 0x7fff_ffff;
-      let buf: Buffer | undefined;
-      if ((rawSlot & 0x8000_0000) !== 0) {
-        buf = this.buffers.get(meshOrBuf);
-      } else {
-        const slot = meshOrBuf & HANDLE_SLOT_MASK;
-        const mesh = this.meshIdBySlot[slot] === meshOrBuf ? this.meshBySlot[slot] : undefined;
-        buf =
-          mesh !== undefined
-            ? mesh.vb
-            : (this.meshes.get(meshOrBuf)?.vb ?? this.buffers.get(meshOrBuf));
-      }
-      if (buf !== undefined) {
-        pass.setVertexBuffer(vbSlot, buf, physCmds[cursor + 3] as number);
-      }
+      this.bindVertexBufferOp(
+        pass,
+        physCmds[cursor + 1] as number,
+        physCmds[cursor + 2] as number,
+        physCmds[cursor + 3] as number,
+      );
       return true;
     }
     if (opcode === PHYS_SET_IB) {
-      const meshOrBuf = physCmds[cursor + 1] as number;
-      const slot = meshOrBuf & HANDLE_SLOT_MASK;
-      const mesh = this.meshIdBySlot[slot] === meshOrBuf ? this.meshBySlot[slot] : undefined;
-      const buf =
-        mesh !== undefined
-          ? mesh.ib
-          : (this.meshes.get(meshOrBuf)?.ib ?? this.buffers.get(meshOrBuf));
-      if (buf !== undefined) {
-        pass.setIndexBuffer(
-          buf,
-          (physCmds[cursor + 2] as number) !== 0 ? 'uint32' : 'uint16',
-          physCmds[cursor + 3] as number,
-        );
-      }
+      this.bindIndexBufferOp(
+        pass,
+        physCmds[cursor + 1] as number,
+        (physCmds[cursor + 2] as number) !== 0,
+        physCmds[cursor + 3] as number,
+      );
       return true;
     }
     return false;
   }
 
+  private lookupMesh(meshId: number): RhiMeshRecord | undefined {
+    const slot = meshId & HANDLE_SLOT_MASK;
+    return (
+      (this.meshIdBySlot[slot] === meshId ? this.meshBySlot[slot] : undefined) ??
+      this.meshes.get(meshId)
+    );
+  }
+
+  private bindVertexBufferOp(
+    pass: RhiRenderPassEncoder,
+    rawSlot: number,
+    meshOrBuf: number,
+    offset: number,
+  ): void {
+    const vbSlot = rawSlot & 0x7fff_ffff;
+    const mesh = (rawSlot & 0x8000_0000) !== 0 ? undefined : this.lookupMesh(meshOrBuf);
+    if (mesh === undefined) {
+      const buf = this.buffers.get(meshOrBuf);
+      if (buf === undefined) return;
+      pass.setVertexBuffer(vbSlot, buf, offset);
+      if (vbSlot === 0) this.noteVertexBinding(buf, offset, 0);
+      return;
+    }
+    const range = mesh.vb;
+    if (vbSlot !== 0) {
+      pass.setVertexBuffer(vbSlot, range.buffer, range.offsetBytes + offset);
+    } else if (offset !== 0) {
+      pass.setVertexBuffer(0, range.buffer, range.offsetBytes + offset);
+      this.noteVertexBinding(range.buffer, range.offsetBytes + offset, 0);
+    } else {
+      // Keep the shared page bound; draws address this mesh by base vertex.
+      if (this.boundVb !== range.buffer || this.boundVbOffset !== 0) {
+        pass.setVertexBuffer(0, range.buffer, 0);
+      }
+      this.noteVertexBinding(range.buffer, 0, range.offsetBytes);
+    }
+  }
+
+  private noteVertexBinding(buffer: Buffer, boundOffset: number, pendingOffset: number): void {
+    this.boundVb = buffer;
+    this.boundVbOffset = boundOffset;
+    this.pendingVbOffset = pendingOffset;
+  }
+
+  private bindIndexBufferOp(
+    pass: RhiRenderPassEncoder,
+    meshOrBuf: number,
+    isUint32: boolean,
+    offset: number,
+  ): void {
+    const mesh = this.lookupMesh(meshOrBuf);
+    const range = mesh?.ib;
+    const buffer = mesh === undefined ? this.buffers.get(meshOrBuf) : range?.buffer;
+    if (buffer === undefined) return;
+    // A mesh bound at offset 0 keeps its shared page bound and is addressed by first index.
+    const pooled = range !== undefined && offset === 0;
+    const bindOffset = pooled ? 0 : (range?.offsetBytes ?? 0) + offset;
+    if (
+      !pooled ||
+      this.boundIb !== buffer ||
+      this.boundIbOffset !== 0 ||
+      this.boundIbUint32 !== isUint32
+    ) {
+      pass.setIndexBuffer(buffer, isUint32 ? 'uint32' : 'uint16', bindOffset);
+      this.boundIb = buffer;
+      this.boundIbOffset = bindOffset;
+      this.boundIbUint32 = isUint32;
+    }
+    this.indexBase = pooled ? (range?.offsetBytes ?? 0) / (isUint32 ? 4 : 2) : 0;
+  }
+
+  private ensureMultiViewEncoder(): Result<RhiCommandEncoder, KernelError> {
+    if (this.multiViewEncoder !== undefined) return ok(this.multiViewEncoder);
+    if (this.batchEncoder !== undefined) {
+      this.multiViewEncoder = this.batchEncoder;
+      this.batchEncoder = undefined;
+      this.batchUniformOffset = 0;
+      return ok(this.multiViewEncoder);
+    }
+    const encRes = this.device.createCommandEncoder({ label: 'render-frame' });
+    if (!encRes.ok) {
+      return kernelErr(
+        'kernel-backend-runtime-error',
+        'RhiPhysicalExecutor',
+        'command encoder',
+        encRes.error.hint,
+      );
+    }
+    this.multiViewEncoder = encRes.value;
+    return ok(encRes.value);
+  }
+
   private ensureBatchEncoder(): Result<RhiCommandEncoder, KernelError> {
+    if (this.multiViewBatchActive) return this.ensureMultiViewEncoder();
     if (this.batchEncoder !== undefined) return ok(this.batchEncoder);
     const encRes = this.device.createCommandEncoder({ label: 'kernel.direct-batch' });
     if (!encRes.ok) {
@@ -3049,8 +3322,66 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     return bgRes.value;
   }
 
+  private drainMultiViewRetiredResources(): void {
+    for (const tex of this.multiViewRetiredTextures) this.device.destroyTexture(tex);
+    this.multiViewRetiredTextures.length = 0;
+    for (const buf of this.multiViewRetiredBuffers) this.device.destroyBuffer(buf);
+    this.multiViewRetiredBuffers.length = 0;
+    if (this.multiViewSubmitWaiters.length > 0) {
+      const waiters = this.multiViewSubmitWaiters.splice(0);
+      for (const w of waiters) w();
+    }
+  }
+
+  beginFrameBatch(): void {
+    if (this.multiViewBatchActive) return;
+    this.multiViewBatchActive = true;
+    this.multiViewUniformCursor = 0;
+    this.currentStreamUniformBase = 0;
+    this.scene4Bgl?.beginBatch();
+  }
+
+  abortFrameBatch(): void {
+    if (!this.multiViewBatchActive) return;
+    this.multiViewBatchActive = false;
+    this.multiViewEncoder = undefined;
+    this.multiViewUniformCursor = 0;
+    this.currentStreamUniformBase = 0;
+    this.batchUniformOffset = 0;
+    this.scene4Bgl?.endBatch();
+    this.drainMultiViewRetiredResources();
+  }
+
+  endFrameBatch(): Result<void, KernelError> {
+    if (!this.multiViewBatchActive) return ok(undefined);
+    const encoder = this.multiViewEncoder;
+    this.multiViewBatchActive = false;
+    this.multiViewEncoder = undefined;
+    this.multiViewUniformCursor = 0;
+    this.currentStreamUniformBase = 0;
+    this.batchUniformOffset = 0;
+    let res: Result<void, KernelError> = ok(undefined);
+    if (encoder !== undefined) {
+      const finRes = encoder.finish();
+      if (!finRes.ok) {
+        res = kernelErr(
+          'kernel-backend-runtime-error',
+          'RhiPhysicalExecutor',
+          'encoder.finish',
+          finRes.error.hint,
+        );
+      } else {
+        res = this.submitCommandBuffer(finRes.value, 'queue.submit');
+      }
+    }
+    this.scene4Bgl?.endBatch();
+    this.drainMultiViewRetiredResources();
+    return res;
+  }
+
   /** Flushes any deferred batched direct commands to the GPU queue in a single submit. */
   flushDeferredCommands(): Result<void, KernelError> {
+    if (this.multiViewBatchActive) return ok(undefined);
     const encoder = this.batchEncoder;
     if (encoder === undefined) return ok(undefined);
     this.batchEncoder = undefined;
@@ -3179,9 +3510,13 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     pass.setPipeline(pso);
     const bg = this.buildDirectCustomBindGroup(pso, desc, uniformSlice);
     if (bg !== undefined) pass.setBindGroup(0, bg);
-    pass.setVertexBuffer(0, mesh.vb, 0);
+    pass.setVertexBuffer(0, mesh.vb.buffer, mesh.vb.offsetBytes);
     if (desc.indexCount > 0 && mesh.ib !== undefined) {
-      pass.setIndexBuffer(mesh.ib, desc.isUint32Index ? 'uint32' : 'uint16', 0);
+      pass.setIndexBuffer(
+        mesh.ib.buffer,
+        desc.isUint32Index ? 'uint32' : 'uint16',
+        mesh.ib.offsetBytes,
+      );
       pass.drawIndexed(desc.indexCount, 1, desc.firstIndex, desc.baseVertex, 0);
     } else if (desc.vertexCount > 0) {
       pass.draw(desc.vertexCount, 1, desc.firstVertex, 0);
@@ -3199,6 +3534,26 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
    * Replays one resolved physical command stream (`PHYS_*`) onto `this.device`
    * and submits a single command buffer (coalescing any prior deferred direct passes).
    */
+  private acquireStreamEncoder(): Result<RhiCommandEncoder, KernelError> {
+    if (this.multiViewBatchActive) return this.ensureMultiViewEncoder();
+    if (this.batchEncoder !== undefined) {
+      const encoder = this.batchEncoder;
+      this.batchEncoder = undefined;
+      this.batchUniformOffset = 0;
+      return ok(encoder);
+    }
+    const encRes = this.device.createCommandEncoder({ label: 'render-frame' });
+    if (!encRes.ok) {
+      return kernelErr(
+        'kernel-backend-runtime-error',
+        'RhiPhysicalExecutor',
+        'command encoder',
+        encRes.error.hint,
+      );
+    }
+    return ok(encRes.value);
+  }
+
   executePhysicalStream(physCmds: Uint32Array, uniformData: Uint8Array): Result<void, KernelError> {
     const uniformErr = this.uploadFrameUniforms(uniformData);
     if (uniformErr !== undefined) return uniformErr;
@@ -3206,24 +3561,13 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
 
     this.frameBindingOffsets.clear();
     this.frameExternalMatBgs.clear();
-    let encoder = this.batchEncoder;
-    if (encoder !== undefined) {
-      this.batchEncoder = undefined;
-      this.batchUniformOffset = 0;
-    } else {
-      const encRes = this.device.createCommandEncoder({ label: 'kernel.frame' });
-      if (!encRes.ok) {
-        return kernelErr(
-          'kernel-backend-runtime-error',
-          'RhiPhysicalExecutor',
-          'command encoder',
-          encRes.error.hint,
-        );
-      }
-      encoder = encRes.value;
-    }
+    const encRes = this.acquireStreamEncoder();
+    if (!encRes.ok) return encRes;
+    const encoder = encRes.value;
 
-    const timingCfg = getRhiReplayHooks(this.device)?.gpuPassTiming;
+    const timingCfg = this.multiViewBatchActive
+      ? undefined
+      : getRhiReplayHooks(this.device)?.gpuPassTiming;
     const timingState = this.prepareFrameTiming(timingCfg);
     this.activeTimingSlot =
       timingState !== undefined && timingState !== 'exhausted' ? timingState : undefined;
@@ -3266,6 +3610,7 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
       this.frameExternalMatBgs.clear();
     }
 
+    if (this.multiViewBatchActive) return ok(undefined);
     const finRes = encoder.finish();
     if (!finRes.ok) {
       return kernelErr(
@@ -3318,7 +3663,7 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
               kind: 'buffer',
               value: {
                 buffer: this.frameUniformBuffer,
-                offset: handle,
+                offset: handle + this.currentStreamUniformBase,
                 ...(offset > 0 ? { size: offset } : {}),
               },
             },
@@ -3373,7 +3718,7 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
   private bindScene4BglPassGroups(pass: RhiRenderPassEncoder, words: Uint32Array): void {
     const s4 = this.scene4Bgl;
     if (s4 === undefined) return;
-    this.viewOffsetScratch[0] = this.currentViewOffset;
+    this.viewOffsetScratch[0] = this.currentViewOffset + s4.currentViewUniformBase;
     pass.setBindGroup(BGL_SLOT_VIEW, s4.viewBindGroup, this.viewOffsetScratch);
     let shadowView: TextureView | undefined;
     let envCubeView: TextureView | undefined;
@@ -3400,6 +3745,52 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     this.boundScene4BglGroups = true;
   }
 
+  private getOrCreateCustomMaterialBindGroup(
+    s4: RhiScene4BglState,
+    matId: number,
+    mat: RhiMaterialRecord,
+    customLayout: NonNullable<KernelShaderProgramDesc['customMaterialLayout']>,
+  ): BindGroup | undefined {
+    const d = mat.desc;
+    const hasExternal = customLayout.some((e) => e.kind === 'texture-external');
+    if (hasExternal) {
+      const frameCached = this.frameExternalMatBgs.get(matId);
+      if (frameCached !== undefined) return frameCached;
+    } else if (mat.customBindGroup !== undefined) {
+      return mat.customBindGroup;
+    }
+    const bg = s4.createCustomMaterialBindGroup(
+      customLayout,
+      {
+        buffer: mat.uniform.buffer,
+        offset: mat.uniform.offsetBytes,
+        size: mat.uniform.capacityBytes,
+      },
+      d.customBindings,
+      {
+        resolveTexture: (texId) => this.textures.get(texId)?.view,
+        resolve3dTexture: (texId) => this.resolve3dTextureView(texId),
+        resolveCubeTexture: (texId) => this.resolveEnvCubeTextureView(texId),
+        resolveArrayTexture: (texId) => this.resolveArrayTextureView(texId),
+        resolveSampler: (smpId) => this.samplers.get(smpId),
+        resolveBuffer: (bufId) => this.buffers.get(bufId),
+      },
+    );
+    if (bg !== undefined) {
+      if (hasExternal) {
+        this.frameExternalMatBgs.set(matId, bg);
+      } else {
+        mat.customBindGroup = bg;
+        const slot = matId & HANDLE_SLOT_MASK;
+        if (slot < MAX_DENSE_HANDLE_SLOT) {
+          this.customMatBgBySlot[slot] = bg;
+          this.customMatIdBySlot[slot] = matId;
+        }
+      }
+    }
+    return bg;
+  }
+
   private getOrCreateMaterialBindGroup(
     matId: number,
     useCustomLayout: boolean,
@@ -3412,43 +3803,19 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
       ? this.shaders.get(d.shaderProgramId)?.desc.customMaterialLayout
       : undefined;
     if (customLayout !== undefined) {
-      const hasExternal = customLayout.some((e) => e.kind === 'texture-external');
-      if (hasExternal) {
-        const frameCached = this.frameExternalMatBgs.get(matId);
-        if (frameCached !== undefined) return frameCached;
-      } else if (mat.customBindGroup !== undefined) {
-        return mat.customBindGroup;
-      }
-      const bg = s4.createCustomMaterialBindGroup(
-        customLayout,
-        mat.uniformBuffer,
-        d.customBindings,
-        {
-          resolveTexture: (texId) => this.textures.get(texId)?.view,
-          resolve3dTexture: (texId) => this.resolve3dTextureView(texId),
-          resolveCubeTexture: (texId) => this.resolveEnvCubeTextureView(texId),
-          resolveArrayTexture: (texId) => this.resolveArrayTextureView(texId),
-          resolveSampler: (smpId) => this.samplers.get(smpId),
-          resolveBuffer: (bufId) => this.buffers.get(bufId),
-        },
-      );
-      if (bg !== undefined) {
-        if (hasExternal) {
-          this.frameExternalMatBgs.set(matId, bg);
-        } else {
-          mat.customBindGroup = bg;
-          const slot = matId & HANDLE_SLOT_MASK;
-          if (slot < MAX_DENSE_HANDLE_SLOT) {
-            this.customMatBgBySlot[slot] = bg;
-            this.customMatIdBySlot[slot] = matId;
-          }
-        }
-      }
-      return bg;
+      return this.getOrCreateCustomMaterialBindGroup(s4, matId, mat, customLayout);
     }
     if (mat.bindGroup !== undefined) return mat.bindGroup;
+    const range = mat.uniform;
+    const key = `${range.page?.id ?? -matId}|${range.capacityBytes}|${d.baseColorTextureId}|${d.normalTextureId}|${d.metallicRoughnessTextureId}|${d.emissiveTextureId}|${d.occlusionTextureId}|${d.samplerId}`;
+    const shared = this.sharedMaterialBgs.get(key);
+    if (shared !== undefined) {
+      this.rememberStandardMaterialGroup(matId, mat, shared);
+      return shared;
+    }
     const bg = s4.createMaterialBindGroup({
-      uniformBuffer: mat.uniformBuffer,
+      uniformBuffer: range.buffer,
+      uniformSize: range.capacityBytes,
       baseColor:
         d.baseColorTextureId === undefined
           ? undefined
@@ -3470,14 +3837,25 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
       sampler: d.samplerId === undefined ? undefined : this.samplers.get(d.samplerId),
     });
     if (bg !== undefined) {
-      mat.bindGroup = bg;
-      const slot = matId & HANDLE_SLOT_MASK;
-      if (slot < MAX_DENSE_HANDLE_SLOT) {
-        this.matBgBySlot[slot] = bg;
-        this.matIdBySlot[slot] = matId;
-      }
+      // A dedicated block is released with its material, so only pooled groups are shared.
+      if (range.page !== undefined) this.sharedMaterialBgs.set(key, bg);
+      this.rememberStandardMaterialGroup(matId, mat, bg);
     }
     return bg;
+  }
+
+  private rememberStandardMaterialGroup(
+    matId: number,
+    mat: RhiMaterialRecord,
+    bg: BindGroup,
+  ): void {
+    mat.bindGroup = bg;
+    const slot = matId & HANDLE_SLOT_MASK;
+    if (slot < MAX_DENSE_HANDLE_SLOT) {
+      this.matBgBySlot[slot] = bg;
+      this.matOffsetBySlot[slot] = mat.uniform.offsetBytes;
+      this.matIdBySlot[slot] = matId;
+    }
   }
 
   private execRenderBindGroup(
@@ -3510,8 +3888,7 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
       return;
     }
     if (slot === BGL_SLOT_MATERIAL && this.activePsoIs4Bgl) {
-      const matBg = this.getOrCreateMaterialBindGroup(setId, this.activePsoHasCustomMatLayout);
-      if (matBg !== undefined) pass.setBindGroup(BGL_SLOT_MATERIAL, matBg);
+      this.bindHotMaterialGroup(pass, setId);
       return;
     }
     if (this.activeRenderPipeline !== undefined && setId !== INVALID_HANDLE) {
@@ -3542,7 +3919,7 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
         if (buf === undefined) continue;
         key[k++] = binding;
         key[k++] = cache.idOf(buf as unknown as object);
-        key[k++] = handle;
+        key[k++] = handle + this.currentStreamUniformBase;
         key[k++] = offset > 0 ? offset : -1;
       } else if (kind === BINDING_KIND_TEXTURE || kind === BINDING_KIND_TEMP_TEXTURE) {
         const view = this.resolveBindingTextureView(handle, offset);
@@ -3604,15 +3981,22 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
 
   dispose(): void {
     for (const m of this.meshes.values()) {
-      this.device.destroyBuffer(m.vb);
-      if (m.ib !== undefined) this.device.destroyBuffer(m.ib);
+      if (m.vb.page === undefined) this.device.destroyBuffer(m.vb.buffer);
+      if (m.ib !== undefined && m.ib.page === undefined) this.device.destroyBuffer(m.ib.buffer);
     }
+    this.vertexPool.dispose();
+    this.indexPool.dispose();
     for (const t of this.textures.values()) {
       if (t.borrowed !== true) this.device.destroyTexture(t.texture);
     }
     for (const t of this.dynamicTextures.values()) this.device.destroyTexture(t.texture);
     for (const b of this.buffers.values()) this.device.destroyBuffer(b);
-    for (const m of this.materials.values()) this.device.destroyBuffer(m.uniformBuffer);
+    for (const m of this.materials.values()) {
+      if (m.uniform.page === undefined) this.device.destroyBuffer(m.uniform.buffer);
+    }
+    this.uniformPool.dispose();
+    this.sharedMaterialBgs.clear();
+    this.matOffsetBySlot.length = 0;
     for (const p of this.poolTextures.values()) this.device.destroyTexture(p.texture);
     for (const rb of this.pendingReadbacks.values()) this.device.destroyBuffer(rb.staging);
     if (this.frameUniformBuffer !== undefined) {

@@ -7,7 +7,7 @@ import {
   publicEngineFacadeSubpaths,
   publicEngineMembers,
 } from '../../packages/engine/scripts/public-facades.mjs';
-import { checkApiIndex } from './sdk-api-index.mjs';
+import { checkApiIndex } from './engine-api-index.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const skillsRoot = resolve(root, 'skills');
@@ -234,11 +234,7 @@ for (const file of projectDocumentation) {
   checkDocumentationImports(file, source);
 }
 
-for (const file of [
-  resolve(root, 'templates/AGENTS.md'),
-  resolve(skillsRoot, 'forgeax-engine-sdk/SDK-AGENTS.md'),
-  resolve(skillsRoot, 'forgeax-engine-sdk/SDK-README.md'),
-]) {
+for (const file of [resolve(root, 'templates/AGENTS.md')]) {
   const source = await readFile(file, 'utf8');
   checkPublicFacadeImports(file, source);
   checkGameExamples(file, source);

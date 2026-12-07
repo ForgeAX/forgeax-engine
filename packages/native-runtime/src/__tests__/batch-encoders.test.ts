@@ -23,7 +23,7 @@ describe('@forgeax/engine-native-runtime Phase 1a contracts', () => {
       encoding: 'utf8',
     });
     expect(res.status, res.stderr || res.stdout).toBe(0);
-    expect(FORGEAX_NATIVE_ABI_VERSION).toBe(1);
+    expect(FORGEAX_NATIVE_ABI_VERSION).toBe(2);
     expect(FORGEAX_NATIVE_ABI_HASH).not.toBe(0n);
   });
 

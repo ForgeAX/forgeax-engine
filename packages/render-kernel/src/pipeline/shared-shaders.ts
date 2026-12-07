@@ -220,12 +220,12 @@ export const KERNEL_STANDARD_VIEW_UNIFORM = /* wgsl */ `struct ViewUniform {
 ${KERNEL_VIEW_FIELDS}
   clip_plane: vec4<f32>,
   env_meta: vec4<f32>,
-  light_extra: array<vec4<f32>, 48>,
+  point_shadows: array<vec4<f32>, 4>,
   view_mat: mat4x4<f32>,
   clip_plane1: vec4<f32>,
   clip_meta: vec4<f32>,
-  light_source_meta: vec4<u32>,
-  light_source_ext: array<vec4<f32>, 6>,
+  view_flags: vec4<u32>,
+  point_shadow_bias: vec4<f32>,
 };`;
 
 export const KERNEL_SCENE_OBJECT = /* wgsl */ `struct SceneObjectGpu {
@@ -328,6 +328,14 @@ struct SceneLightGpu {
   direction_intensity: vec4<f32>,
   color_outer_cos: vec4<f32>,
   flags_meta: vec4<u32>,
+  extra: vec4<f32>,
+  source_ext: vec4<f32>,
+};
+struct LightTreeNode {
+  box_min: vec3<f32>,
+  skip: u32,
+  box_max: vec3<f32>,
+  light: u32,
 };
 
 @group(0) @binding(0) var<uniform> u_view: ViewUniform;
@@ -341,7 +349,8 @@ struct SceneLightGpu {
 @group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
 @group(2) @binding(1) var<storage, read> s_lights: array<SceneLightGpu>;
 @group(2) @binding(2) var t_shadow: texture_depth_2d;
-@group(2) @binding(3) var s_shadow: sampler_comparison;`;
+@group(2) @binding(3) var s_shadow: sampler_comparison;
+@group(2) @binding(14) var<storage, read> s_light_tree: array<LightTreeNode>;`;
 
 const KERNEL_SKIN_BINDING = /* wgsl */ `
 @group(2) @binding(4) var<storage, read> s_skin_joints: array<mat4x4<f32>>;`;
@@ -399,18 +408,24 @@ fn decode_tangent_normal(
   duv_dy: vec2<f32>,
 ) -> vec3<f32> {
   let n_xy_raw = n_sample_raw.xy * 2.0 - vec2<f32>(1.0);
+  // Valid upper-hemisphere tangent-space RGB normals have B = n_z * 0.5 + 0.5 >= 0.5.
+  // Two-channel RG normal maps (BC5/EAC-RG11/RG8) sample B = 0.0, and 4-channel lossy formats
+  // (ASTC/BC7/ETC2) encoding a 2-channel normal with B = 0 can ring slightly above 0.001.
+  // Reconstruct Z whenever B < 0.25 so lossy B-channel ringing never collapses Z to -1.
   let n_z_raw = select(
     n_sample_raw.z * 2.0 - 1.0,
     sqrt(max(0.0, 1.0 - dot(n_xy_raw, n_xy_raw))),
-    n_sample_raw.z < 0.001,
+    n_sample_raw.z < 0.25,
   );
   let n_ts = vec3<f32>(n_xy_raw * normal_scale, max(n_z_raw, 1e-4));
-  if (abs(world_t.w) > 0.5) {
+  if (abs(world_t.w) > 1e-4) {
     let raw_t = world_t.xyz - geom_n * dot(world_t.xyz, geom_n);
     let t_len = length(raw_t);
     if (t_len > 1e-5) {
       let t_vec = raw_t / t_len;
-      let b_vec = cross(geom_n, t_vec) * world_t.w;
+      // Preserve unit bitangent across mirrored UV seams where interpolated tangent.w crosses between +1 and -1.
+      let b_sign = select(-1.0, 1.0, world_t.w >= 0.0);
+      let b_vec = cross(geom_n, t_vec) * b_sign;
       return normalize(t_vec * n_ts.x + b_vec * n_ts.y + geom_n * n_ts.z);
     }
     return geom_n;
@@ -443,6 +458,21 @@ export const KERNEL_WGSL_IBL_ENERGY_COMP = /* wgsl */ `fn env_approximate_dfg(ro
   return vec2<f32>(energy - bias, bias);
 }
 
+fn eval_dielectric_diffuse_kd(
+  f0_dielectric: vec3<f32>,
+  spec_f90: f32,
+  roughness: f32,
+  metallic: f32,
+  ndotv: f32,
+) -> vec3<f32> {
+  let dfg = env_approximate_dfg(roughness, ndotv);
+  let ems = clamp(1.0 - dfg.x - dfg.y, 0.0, 1.0);
+  let single_d = f0_dielectric * dfg.x + vec3<f32>(dfg.y * spec_f90);
+  let favg_d = f0_dielectric + (vec3<f32>(1.0) - f0_dielectric) * (1.0 / 21.0);
+  let multi_d = single_d * favg_d * ems / max(vec3<f32>(1.0) - ems * favg_d, vec3<f32>(1e-6));
+  return max(vec3<f32>(1.0) - single_d - multi_d, vec3<f32>(0.0)) * (1.0 - metallic);
+}
+
 fn eval_ibl_multiscatter(
   base: vec3<f32>,
   f0_dielectric: vec3<f32>,
@@ -473,10 +503,16 @@ fn eval_ibl_multiscatter(
   return ibl_diff + ibl_spec;
 }`;
 
+export const KERNEL_WGSL_HDR_GUARD = /* wgsl */ `fn kernel_sanitize_hdr(c: vec3<f32>) -> vec3<f32> {
+  // Clamp to IEEE-754 f16 finite range (< 65504) and reject negative / NaN values
+  // (WGSL NaN >= 0.0 is false, preventing rgba16float Inf/NaN fireflies).
+  return select(vec3<f32>(0.0), min(c, vec3<f32>(65000.0)), c >= vec3<f32>(0.0));
+}`;
+
 export const KERNEL_WGSL_PBR_BRDF = /* wgsl */ `fn d_ggx(ndoth: f32, alpha_r: f32) -> f32 {
   let a2 = max(alpha_r * alpha_r, 1e-6);
   let denom = (ndoth * a2 - ndoth) * ndoth + 1.0;
-  return a2 / max(PI * denom * denom, 1e-12);
+  return min(a2 / max(PI * denom * denom, 1e-12), 65000.0);
 }
 
 fn v_ggx_smith_correlated(ndotv: f32, ndotl: f32, alpha_r: f32) -> f32 {
@@ -492,11 +528,13 @@ fn f_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
 }
 
 fn d_ggx_aniso(ndoth: f32, tdoth: f32, bdoth: f32, at: f32, ab: f32) -> f32 {
-  let a2 = at * ab;
-  let v = vec3<f32>(ab * tdoth, at * bdoth, a2 * ndoth);
-  let v2 = dot(v, v);
-  let w2 = a2 / max(v2, 1e-7);
-  return a2 * w2 * w2 * (1.0 / PI);
+  let at_s = max(at, 0.002);
+  let ab_s = max(ab, 0.002);
+  let a2 = at_s * ab_s;
+  let x = tdoth / at_s;
+  let y = bdoth / ab_s;
+  let denom = x * x + y * y + ndoth * ndoth;
+  return min(1.0 / max(PI * a2 * denom * denom, 1e-12), 65000.0);
 }
 
 fn v_ggx_smith_aniso(
@@ -512,6 +550,27 @@ fn v_ggx_smith_aniso(
   let gv = ndotl * length(vec3<f32>(at * tdotv, ab * bdotv, ndotv));
   let gl = ndotv * length(vec3<f32>(at * tdotl, ab * bdotl, ndotl));
   return 0.5 / max(gv + gl, 1e-5);
+}
+
+fn pbr_multiscatter_comp(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
+  // Turquin (2019) / UE EnergyConservation direct-light GGX multiple-scattering factor:
+  // 1 + F0 * (1 / Ess - 1), reusing the analytic split-sum DFG integral.
+  let dfg = env_approximate_dfg(roughness, ndotv);
+  let ess = max(dfg.x + dfg.y, 1e-4);
+  return vec3<f32>(1.0) + f0 * (1.0 / ess - 1.0);
+}
+
+fn pbr_dielectric_kd(f0: vec3<f32>, base: vec3<f32>, metallic: f32, hdotv: f32) -> vec3<f32> {
+  // glTF 2.0 fresnel_mix: attenuate direct diffuse only by the dielectric Fresnel lobe so
+  // metallic-blended F0 never double-counts (1 - metallic) on low-metalness surfaces.
+  let one_minus_m = max(1.0 - metallic, 0.0);
+  let f0_d = select(
+    vec3<f32>(0.04),
+    clamp((f0 - base * metallic) / max(one_minus_m, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0)),
+    one_minus_m > 1e-3,
+  );
+  let f_d = f_schlick(hdotv, f0_d);
+  return max(vec3<f32>(1.0) - f_d, vec3<f32>(0.0)) * one_minus_m;
 }
 
 fn eval_pbr_brdf(
@@ -537,8 +596,9 @@ fn eval_pbr_brdf(
   let d_term = d_ggx(ndoth, alpha_r);
   let v_term = v_ggx_smith_correlated(ndotv, ndotl, alpha_r);
   let f_term = f_schlick(hdotv, f0);
-  let spec = d_term * v_term * f_term;
-  let kd = (vec3<f32>(1.0) - f_term) * (1.0 - metallic);
+  let ms_comp = pbr_multiscatter_comp(f0, roughness, ndotv);
+  let spec = d_term * v_term * f_term * ms_comp;
+  let kd = pbr_dielectric_kd(f0, base, metallic, hdotv);
   return (kd * base * (1.0 / PI) + spec) * ndotl;
 }
 
@@ -565,7 +625,8 @@ fn eval_pbr_brdf_aniso(
   let ndoth = max(dot(n, h), 0.0);
   let hdotv = max(dot(h, v), 0.0);
   let alpha_r = max(roughness * roughness, 0.002);
-  let at = mix(alpha_r, 1.0, anisotropy * anisotropy);
+  let aniso_c = clamp(anisotropy, 0.0, 1.0);
+  let at = mix(alpha_r, 1.0, aniso_c * aniso_c);
   let ab = alpha_r;
   let tdoth = dot(aniso_t, h);
   let bdoth = dot(aniso_b, h);
@@ -576,8 +637,9 @@ fn eval_pbr_brdf_aniso(
   let d_term = d_ggx_aniso(ndoth, tdoth, bdoth, at, ab);
   let v_term = v_ggx_smith_aniso(ndotv, ndotl, tdotv, bdotv, tdotl, bdotl, at, ab);
   let f_term = f_schlick(hdotv, f0);
-  let spec = d_term * v_term * f_term;
-  let kd = (vec3<f32>(1.0) - f_term) * (1.0 - metallic);
+  let ms_comp = pbr_multiscatter_comp(f0, roughness, ndotv);
+  let spec = d_term * v_term * f_term * ms_comp;
+  let kd = pbr_dielectric_kd(f0, base, metallic, hdotv);
   return (kd * base * (1.0 / PI) + spec) * ndotl;
 }
 
@@ -732,8 +794,9 @@ fn eval_pbr_brdf_ext(
   let d_term = d_ggx(ndoth, alpha_r);
   let v_term = v_ggx_smith_correlated(ndotv, max(ndotl_s, 1e-4), alpha_r);
   let f_term = f_schlick(hdotv, f0);
-  let spec = d_term * v_term * f_term * spec_energy * ndotl_s;
-  let kd = (vec3<f32>(1.0) - f_term) * (1.0 - metallic);
+  let ms_comp = pbr_multiscatter_comp(f0, roughness, ndotv);
+  let spec = d_term * v_term * f_term * ms_comp * spec_energy * ndotl_s;
+  let kd = pbr_dielectric_kd(f0, base, metallic, hdotv);
   return kd * base * (1.0 / PI) * ndotl + spec;
 }
 
@@ -763,7 +826,8 @@ fn eval_pbr_brdf_aniso_ext(
   let ndoth = max(dot(n, h), 0.0);
   let hdotv = max(dot(h, v), 0.0);
   let alpha_r = max(roughness * roughness, 0.002);
-  let at = mix(alpha_r, 1.0, anisotropy * anisotropy);
+  let aniso_c = clamp(anisotropy, 0.0, 1.0);
+  let at = mix(alpha_r, 1.0, aniso_c * aniso_c);
   let ab = alpha_r;
   let tdoth = dot(aniso_t, h);
   let bdoth = dot(aniso_b, h);
@@ -774,8 +838,9 @@ fn eval_pbr_brdf_aniso_ext(
   let d_term = d_ggx_aniso(ndoth, tdoth, bdoth, at, ab);
   let v_term = v_ggx_smith_aniso(ndotv, max(ndotl_s, 1e-4), tdotv, bdotv, tdotl, bdotl, at, ab);
   let f_term = f_schlick(hdotv, f0);
-  let spec = d_term * v_term * f_term * spec_energy * ndotl_s;
-  let kd = (vec3<f32>(1.0) - f_term) * (1.0 - metallic);
+  let ms_comp = pbr_multiscatter_comp(f0, roughness, ndotv);
+  let spec = d_term * v_term * f_term * ms_comp * spec_energy * ndotl_s;
+  let kd = pbr_dielectric_kd(f0, base, metallic, hdotv);
   return kd * base * (1.0 / PI) * ndotl + spec;
 }
 
@@ -851,14 +916,16 @@ fn eval_physical_brdf(
       out = out * albedo_scale + sheen_brdf;
     }
     if (clearcoat > 0.0) {
+      // UE 5.8.1 ClearCoatBxDF (ShadingModels.ush / BRDF.ush):
+      // GGX NDF + Vis_Kelemen(VoH) + F_Schlick(0.04, VoH), attenuating base by (1 - clearcoat * F(VoH)).
       let hdotv = max(dot(h, v), 0.0);
-      let cc_a = cc_rough * cc_rough;
+      let cc_r = max(cc_rough, 0.045);
+      let cc_a = cc_r * cc_r;
       let cc_d = d_ggx(ndoth, cc_a);
-      let cc_v = v_ggx_smith_correlated(ndotv, max(ndotl_s, 1e-4), cc_a);
+      let cc_v = 1.0 / (4.0 * hdotv * hdotv + 1e-5);
       let cc_f = 0.04 + 0.96 * pow(clamp(1.0 - hdotv, 0.0, 1.0), 5.0);
       let cc_spec = cc_d * cc_v * cc_f * spec_energy * ndotl_s;
-      let cc_fv = 0.04 + 0.96 * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
-      out = out * (1.0 - clearcoat * cc_fv) + vec3<f32>(clearcoat * cc_spec);
+      out = out * (1.0 - clearcoat * cc_f) + vec3<f32>(clearcoat * cc_spec);
     }
   }
   return out;
@@ -880,7 +947,7 @@ export function kernelWgslApplyFog(
 ): string {
   const mirrorOriginBlock =
     viewUniform === 'u_view'
-      ? `  if ((${viewUniform}.light_source_meta.z & 32u) != 0u) {
+      ? `  if ((${viewUniform}.view_flags.x & 32u) != 0u) {
     let p_eye = dot(${viewUniform}.clip_plane, vec4<f32>(fog_origin, 1.0));
     let p_surf = dot(${viewUniform}.clip_plane, vec4<f32>(world_pos, 1.0));
     let t_hit = clamp(p_eye / min(p_eye - p_surf, -1e-20), 0.0, 1.0);
@@ -893,7 +960,7 @@ export function kernelWgslApplyFog(
   let ortho_dist = abs((${viewUniform}.view_mat * vec4<f32>(world_pos, 1.0)).z);
   let dist = select(radial_dist, ortho_dist, ${viewUniform}.clip_meta.w > 0.5);`
     : `let dist = length(delta);`;
-  return /* wgsl */ `fn ${fnName}(hdr_in: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+  return /* wgsl */ `fn ${fnName}(hdr_in: vec3<f32>, world_pos: vec3<f32>, is_additive: bool) -> vec3<f32> {
   let fog_mode = u32(max(${viewUniform}.fog_params0.w, 0.0) + 0.5);
   if (fog_mode == 0u) {
     return hdr_in;
@@ -920,7 +987,13 @@ ${mirrorOriginBlock}  let delta = world_pos - fog_origin;
     fog_f = t * t * (3.0 - 2.0 * t);
   }
   fog_f = clamp(fog_f, 0.0, 1.0) * max_op;
-  let fog_hdr = ${viewUniform}.fog_params0.rgb * ${viewUniform}.camera_pos_exposure.w;
+  // UE ExponentialHeightFog & Three.js fog_fragment: additive-blended surfaces fade toward
+  // black (hdr_in * (1 - fog_f)) instead of adding fog in-scatter luminance.
+  let fog_hdr = select(
+    ${viewUniform}.fog_params0.rgb * ${viewUniform}.camera_pos_exposure.w,
+    vec3<f32>(0.0),
+    is_additive,
+  );
   return mix(hdr_in, fog_hdr, fog_f);
 }`;
 }
@@ -965,14 +1038,14 @@ export function kernelPbrVertex(
     let wt = (${transform} * vec4<f32>(tangent.xyz, 0.0)).xyz;
     let t_len = length(wt);
     let t_norm = select(vec3<f32>(1.0, 0.0, 0.0), wt / t_len, t_len > 1e-6);
-    out.world_t = vec4<f32>(t_norm, tangent.w);
+    out.world_t = vec4<f32>(t_norm, tangent.w * det_sign);
   } else {
     out.world_t = vec4<f32>(0.0, 0.0, 0.0, 0.0);
   }`
     : `  let wt = (${transform} * vec4<f32>(tangent.xyz, 0.0)).xyz;
   let t_len = length(wt);
   let t_norm = select(vec3<f32>(1.0, 0.0, 0.0), wt / t_len, t_len > 1e-6);
-  out.world_t = vec4<f32>(t_norm, select(1.0, tangent.w, abs(tangent.w) > 0.5));`;
+  out.world_t = vec4<f32>(t_norm, select(1.0, tangent.w, abs(tangent.w) > 0.5) * det_sign);`;
   return /* wgsl */ `struct VsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) world_pos: vec3<f32>,
@@ -998,7 +1071,10 @@ fn vs_main(
   let c0 = (${transform})[0].xyz;
   let c1 = (${transform})[1].xyz;
   let c2 = (${transform})[2].xyz;
-  let wn = cross(c1, c2) * normal.x + cross(c2, c0) * normal.y + cross(c0, c1) * normal.z;
+  // UE 5.8.1 LocalVertexFactory.ush: true inverse-transpose normal = cofactor(M) * sign(det(M)),
+  // preserving outward normals and tangent handedness on negative-determinant mirrored instances.
+  let det_sign = select(1.0, -1.0, dot(c0, cross(c1, c2)) < 0.0);
+  let wn = (cross(c1, c2) * normal.x + cross(c2, c0) * normal.y + cross(c0, c1) * normal.z) * det_sign;
   let n_len = length(wn);
   out.world_n = select(vec3<f32>(0.0, 0.0, 0.0), wn / n_len, n_len > 1e-6);
 ${tangentBlock}
@@ -1075,7 +1151,7 @@ fn sample_cascade_pcf(
   let max_uv = rect.xy + rect.zw - texel * 1.5;
   let atlas_uv = clamp(rect.xy + tile_uv * rect.zw, min_uv, max_uv);
   let cmp_depth = shadow_ndc.z - u_view.ground_color_bias.w;
-  let render_flags = u_view.light_source_meta.z;
+  let render_flags = u_view.view_flags.x;
   let filter_profile = select(0u, render_flags & 0xfu, is_directional);
   let use_plane_grad = is_directional && (render_flags & 16u) == 0u;
   let grad = select(vec2<f32>(0.0), calc_receiver_plane_gradient(cascade_idx, n), use_plane_grad);
@@ -1148,8 +1224,22 @@ fn sample_point_shadow_pcf(
   far_z: f32,
   world_pos: vec3<f32>,
   n: vec3<f32>,
+  depth_bias: f32,
+  normal_bias: f32,
 ) -> f32 {
-  let d = (world_pos + n * 0.04) - light_pos;
+  let ecs_bias_mode = u_view.point_shadow_bias.z > 0.5;
+  var d = (world_pos + n * normal_bias) - light_pos;
+  if (ecs_bias_mode) {
+    let raw_to_light = light_pos - world_pos;
+    let raw_dist = max(length(raw_to_light), 1e-4);
+    let l_dir = raw_to_light / raw_dist;
+    let cols_f = max(f32(max(u32(u_view.shadow_atlas_meta.z + 0.5), 1u)), 1.0);
+    let face_res = max((1.0 / cols_f) / max(u_view.shadow_atlas_meta.x, 1e-6), 1.0);
+    let normal_scale = select(2.0 * raw_dist / face_res, 1.0, u_view.point_shadow_bias.w > 0.5);
+    let normal_off = n * (normal_bias * normal_scale);
+    let depth_off = l_dir * min(max(depth_bias, 0.0), max(raw_dist - near_z * 0.5, 0.0));
+    d = (world_pos + normal_off + depth_off) - light_pos;
+  }
   let ad = abs(d);
   var face: u32 = 0u;
   var z_eye: f32 = 1.0;
@@ -1201,7 +1291,7 @@ fn sample_point_shadow_pcf(
   let atlas_uv = clamp(rect_xy + tile_uv * rect_zw, min_uv, max_uv);
   let safe_z = max(z_eye, near_z);
   let ndc_z = (far_z * (safe_z - near_z)) / max(safe_z * (far_z - near_z), 1e-5);
-  let cmp_depth = ndc_z - u_view.ground_color_bias.w;
+  let cmp_depth = select(ndc_z - depth_bias, clamp(ndc_z - 0.0005, 0.0, 1.0), ecs_bias_mode);
   var sum = ${compare}(t_shadow, s_shadow, atlas_uv, cmp_depth);
   sum = sum + ${compare}(t_shadow, s_shadow, clamp(atlas_uv + vec2<f32>(texel.x, 0.0), min_uv, max_uv), cmp_depth);
   sum = sum + ${compare}(t_shadow, s_shadow, clamp(atlas_uv - vec2<f32>(texel.x, 0.0), min_uv, max_uv), cmp_depth);
@@ -1257,34 +1347,33 @@ fn eval_shadow(world_pos: vec3<f32>, n: vec3<f32>, cam_dist: f32, pixel_xy: vec2
   return 1.0;
 }
 
-fn lookup_light_source_ext(light_idx: u32, packed_lo: u32, packed_hi: u32) -> vec4<f32> {
-  let count = (packed_hi >> 24u) & 0xffu;
-  if (count == 0u) {
-    return vec4<f32>(0.0);
-  }
-  let want_tag = light_idx + 1u;
-  for (var s: u32 = 0u; s < min(count, 6u); s = s + 1u) {
-    let word = select(packed_hi, packed_lo, s < 4u);
-    let shift = (s & 3u) * 8u;
-    if (((word >> shift) & 0xffu) == want_tag) {
-      return u_view.light_source_ext[s];
+// Cube shadow of one light: [light index, first atlas slot, near, far], or x < 0 when it casts none.
+fn point_shadow_for(light_idx: u32) -> vec4<f32> {
+  for (var s: u32 = 0u; s < 4u; s = s + 1u) {
+    let entry = u_view.point_shadows[s];
+    if (entry.x == f32(light_idx)) {
+      return entry;
     }
   }
-  return vec4<f32>(0.0);
+  return vec4<f32>(-1.0, 0.0, 0.0, 0.0);
 }
 
 ${KERNEL_WGSL_PBR_BRDF}`;
 }
 
 const KERNEL_PUNCTUAL_SHADOW = /* wgsl */ `
-      if (in.recv_shadow > 0.5 && light.flags_meta.y != 0u && u_view.light_meta.y != 0u) {
+      if (atten > 0.0 && in.recv_shadow > 0.5 && light.flags_meta.y != 0u && u_view.light_meta.y != 0u) {
         if (kind == 1u) {
-          if (extra.x >= 0.0) {
-            let p_slot = u32(floor(extra.x * 0.25));
-            let p_sh_int = clamp(extra.x - f32(p_slot) * 4.0, 0.0, 1.0);
-            let p_near = max(extra.z, 0.02);
-            let p_far = max(extra.w, p_near + 0.5);
-            let p_sh = sample_point_shadow_pcf(p_slot, light.position_range.xyz, p_near, p_far, in.world_pos, geom_n);
+          let p_cast = point_shadow_for(i);
+          if (p_cast.x >= 0.0) {
+            let p_slot = u32(p_cast.y);
+            let p_sh_int = clamp(extra.z, 0.0, 1.0);
+            let p_near = max(p_cast.z, 0.02);
+            let p_far = max(p_cast.w, p_near + 0.5);
+            let p_has_bias = light.direction_intensity.z > 0.5;
+            let p_bias = select(u_view.ground_color_bias.w, light.direction_intensity.x, p_has_bias);
+            let p_nbias = select(0.04, max(light.direction_intensity.y, 0.0), p_has_bias);
+            let p_sh = sample_point_shadow_pcf(p_slot, light.position_range.xyz, p_near, p_far, in.world_pos, geom_n, p_bias, p_nbias);
             atten = atten * mix(1.0, p_sh, p_sh_int);
           }
         } else if (light.flags_meta.z > 0u) {
@@ -1296,15 +1385,38 @@ const KERNEL_PUNCTUAL_SHADOW = /* wgsl */ `
         }
       }`;
 
+/**
+ * Opens the loop over the lights that can reach `position`, declaring `index` and `light`.
+ * The body may `continue`; the caller closes the loop with `}`. Lights without a finite range
+ * come first in light-table order, then local lights in tree order.
+ */
+export function kernelLightWalkOpen(index: string, light: string, position: string): string {
+  const node = `${index}_node`;
+  const next = `${index}_next`;
+  const at = `${index}_at`;
+  return /* wgsl */ `  var ${next}: u32 = 0u;
+  for (var ${at}: u32 = 0u; ${at} != 0xffffffffu; ${at} = ${next}) {
+    let ${node} = s_light_tree[${at}];
+    let ${node}_in = all(${position} >= ${node}.box_min) && all(${position} <= ${node}.box_max);
+    ${next} = select(${node}.skip, ${at} + 1u, ${node}_in && ${node}.light == 0xffffffffu);
+    if (${next} <= ${at}) {
+      ${next} = 0xffffffffu;
+    }
+    if (!${node}_in || ${node}.light == 0xffffffffu) {
+      continue;
+    }
+    let ${index} = ${node}.light;
+    let ${light} = s_lights[${index}];`;
+}
+
 // The geometry and normal inputs have been sampled by the material fragment.
 export function kernelPbrDirectLighting(
   localShadows: boolean,
   extendedLights = false,
   physical = false,
 ): string {
-  const maxLights = extendedLights ? '48u' : '16u';
   const decayBlock = extendedLights
-    ? `      let extra = u_view.light_extra[i];
+    ? `      let extra = light.extra;
       let decay = extra.y;
       if (decay <= 0.0) {
         atten = 1.0;
@@ -1336,18 +1448,45 @@ export function kernelPbrDirectLighting(
   var aniso_t = vec3<f32>(1.0, 0.0, 0.0);
   var aniso_b = vec3<f32>(0.0, 1.0, 0.0);
   if (anisotropy > 0.001) {
-    let has_wt = abs(in.world_t.w) > 0.5 && dot(in.world_t.xyz, in.world_t.xyz) > 1e-6;
-    let fallback_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.99);
-    let raw_t = select(cross(fallback_up, n), in.world_t.xyz - n * dot(in.world_t.xyz, n), has_wt);
-    let raw_t_len = length(raw_t);
-    let base_t = select(vec3<f32>(1.0, 0.0, 0.0), raw_t / raw_t_len, raw_t_len > 1e-6);
-    let base_b = cross(n, base_t) * select(1.0, in.world_t.w, has_wt);
-    let ca = cos(aniso_rot);
-    let sa = sin(aniso_rot);
-    let rot_t = base_t * ca + base_b * sa;
-    let rot_t_len = length(rot_t);
-    aniso_t = select(base_t, rot_t / rot_t_len, rot_t_len > 1e-6);
-    aniso_b = normalize(cross(n, aniso_t));
+    let has_wt = abs(in.world_t.w) > 1e-4 && dot(in.world_t.xyz, in.world_t.xyz) > 1e-6;
+    var base_t = vec3<f32>(1.0, 0.0, 0.0);
+    var base_b = vec3<f32>(0.0, 1.0, 0.0);
+    if (has_wt) {
+      let wt_hand = select(-1.0, 1.0, in.world_t.w >= 0.0);
+      let raw_t = in.world_t.xyz - geom_n * dot(in.world_t.xyz, geom_n);
+      let raw_t_len = length(raw_t);
+      base_t = select(vec3<f32>(1.0, 0.0, 0.0), raw_t / raw_t_len, raw_t_len > 1e-6);
+      let raw_b = cross(geom_n, base_t) * wt_hand;
+      let raw_b_len = length(raw_b);
+      base_b = select(vec3<f32>(0.0, 1.0, 0.0), raw_b / raw_b_len, raw_b_len > 1e-6);
+    } else {
+      // Three.js TangentUtils / Schuler cotangent frame on the geometric normal so direct
+      // anisotropic GGX and IBL bent normals share the same geometric TBN basis.
+      let frame_sign = select(-1.0, 1.0, dot(cross(dpos_dx, dpos_dy), geom_n) >= 0.0);
+      let q1perp = cross(dpos_dy, geom_n) * frame_sign;
+      let q0perp = cross(geom_n, dpos_dx) * frame_sign;
+      let uv_t = q1perp * duv_dx.x + q0perp * duv_dy.x;
+      let uv_b = q1perp * duv_dx.y + q0perp * duv_dy.y;
+      let uv_det = max(dot(uv_t, uv_t), dot(uv_b, uv_b));
+      if (uv_det > 1e-12) {
+        let inv_max = inverseSqrt(uv_det);
+        base_t = uv_t * inv_max;
+        base_b = uv_b * inv_max;
+      } else {
+        let fallback_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(geom_n.y) > 0.99);
+        let raw_t = cross(fallback_up, geom_n);
+        let raw_t_len = length(raw_t);
+        base_t = select(vec3<f32>(1.0, 0.0, 0.0), raw_t / raw_t_len, raw_t_len > 1e-6);
+        let raw_b = cross(geom_n, base_t);
+        let raw_b_len = length(raw_b);
+        base_b = select(vec3<f32>(0.0, 1.0, 0.0), raw_b / raw_b_len, raw_b_len > 1e-6);
+      }
+    }
+    let aniso_rot_p = aniso_rot - floor(aniso_rot * (1.0 / 3.14159265) + 0.25) * 3.14159265;
+    let ca = cos(aniso_rot_p);
+    let sa = sin(aniso_rot_p);
+    aniso_t = base_t * ca + base_b * sa;
+    aniso_b = base_b * ca - base_t * sa;
   }`
     : `  let f0 = mix(vec3<f32>(0.04), base, metallic);`;
   const brdfCall = physical
@@ -1361,8 +1500,7 @@ export function kernelPbrDirectLighting(
     : '';
   const sourceExtentBlock =
     physical && extendedLights
-      ? `      let lsrc = lookup_light_source_ext(i, u_view.light_source_meta.x, u_view.light_source_meta.y);
-      let ps = punctual_specular_source(l, to_light, lsrc, n, v, roughness * roughness);
+      ? `      let ps = punctual_specular_source(l, to_light, light.source_ext, n, v, roughness * roughness);
       spec_l = ps.l;
       spec_energy = ps.energy;
 `
@@ -1380,20 +1518,18 @@ export function kernelPbrDirectLighting(
 ${physicalSetup}
 
   let dir_shadow = select(1.0, eval_shadow(in.world_pos, geom_n, cam_dist, in.pos.xy), in.recv_shadow > 0.5);
-  let light_count = min(u_view.light_meta.x, ${maxLights});
   let shadow_idx = u_view.light_meta.z;
 
   var direct = vec3<f32>(0.0);${
     physical && extendedLights ? '\n  var contact_applied = false;' : ''
   }
-  for (var i: u32 = 0u; i < light_count; i = i + 1u) {
-    let light = s_lights[i];
+${kernelLightWalkOpen('i', 'light', 'in.world_pos')}
 ${channelFilter}    let kind = light.flags_meta.x;${
     physical && extendedLights
       ? `
     if (kind == 3u) {
       let half_w = light.direction_intensity.xyz * light.position_range.w;
-      let extra_r = u_view.light_extra[i];
+      let extra_r = light.extra;
       let half_h = extra_r.xyz * extra_r.w;
       let lcol = light.color_outer_cos.rgb * light.direction_intensity.w;
       let rect_color = eval_rect_area_light(
@@ -1416,14 +1552,26 @@ ${channelFilter}    let kind = light.flags_meta.x;${
       l = select(vec3<f32>(0.0, 1.0, 0.0), -light.direction_intensity.xyz / d_len, d_len > 1e-6);
       spec_l = l;
       if (i == shadow_idx && light.flags_meta.y != 0u) {
-        let dir_sh_int = clamp(u_view.light_extra[i].z, 0.0, 1.0);
+        let dir_sh_int = clamp(light.extra.z, 0.0, 1.0);
         atten = mix(1.0, dir_shadow, dir_sh_int);
+      } else if (
+        in.recv_shadow > 0.5 &&
+        light.flags_meta.y != 0u &&
+        light.flags_meta.z > 0u &&
+        u_view.light_meta.y != 0u
+      ) {
+        let dir_slot = min(light.flags_meta.z - 1u, 3u);
+        let dir_sp = sample_cascade_pcf(dir_slot, in.world_pos, geom_n, in.pos.xy, true);
+        if (dir_sp.y > 0.5) {
+          let dir_sh_int = clamp(light.extra.z, 0.0, 1.0);
+          atten = mix(1.0, dir_sp.x, dir_sh_int);
+        }
       }${
         physical && extendedLights
           ? `
       if (!contact_applied) {
         contact_applied = true;
-        if ((u_view.light_source_meta.z & 64u) != 0u && !is_transparent && in.recv_shadow > 0.5) {
+        if ((u_view.view_flags.x & 64u) != 0u && !is_transparent && in.recv_shadow > 0.5) {
           let c_dims = vec2<i32>(textureDimensions(t_scene_backdrop, 0));
           let c_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
           atten = atten * textureLoad(t_scene_backdrop, c_px, 0).r;
@@ -1433,12 +1581,16 @@ ${channelFilter}    let kind = light.flags_meta.x;${
       }
     } else {
       let to_light = light.position_range.xyz - in.world_pos;
-      let dist_sq = max(dot(to_light, to_light), 0.0025);
+      let raw_dist_sq = dot(to_light, to_light);
+      let rng = light.position_range.w;
+      if (rng > 0.0 && rng < 1e8 && raw_dist_sq >= rng * rng) {
+        continue;
+      }
+      let dist_sq = max(raw_dist_sq, 0.0025);
       let dist = sqrt(dist_sq);
       l = to_light / dist;
       spec_l = l;
 ${sourceExtentBlock}${decayBlock}
-      let rng = light.position_range.w;
       if (rng > 0.0 && rng < 1e8) {
         let ratio = dist / rng;
         let win = clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0);

@@ -2,6 +2,7 @@
 import { type BlitzUi, createSessionHistory } from '@forgeax/engine-ui-blitz';
 import type { NativeHostSpi } from '../spi.js';
 import { installNativeDomEventConstructors } from './dom-events.js';
+import { NativeCSS } from './web-globals.js';
 
 export interface NativeGpuCapsStats {
   readonly backendName: string;
@@ -210,6 +211,9 @@ export function createNativeDocumentProxy(options: CreateNativeDocumentProxyOpti
 
   return new Proxy(blitzDoc as unknown as Record<string, unknown>, {
     get(target, prop, receiver) {
+      if (prop === 'defaultView') {
+        return (globalThis as unknown as { window?: unknown }).window ?? null;
+      }
       if (prop === 'hidden') return options.getHidden?.() ?? false;
       if (prop === 'visibilityState') return options.getHidden?.() ? 'hidden' : 'visible';
       if (prop === 'pointerLockElement') return options.getPointerLockElement?.() ?? null;
@@ -348,6 +352,16 @@ export function createNativeWindowShim(
   const sessionStorage = createMemorySessionStorage();
   const matchMedia = createNativeMatchMedia(mobile);
   const domEvents = installNativeDomEventConstructors(target);
+  const cssNamespace = target.CSS ?? NativeCSS;
+  const visualViewport = Object.defineProperties(new EventTarget(), {
+    width: { get: () => viewport.logicalWidth, configurable: true, enumerable: true },
+    height: { get: () => viewport.logicalHeight, configurable: true, enumerable: true },
+    scale: { value: 1, configurable: true, enumerable: true },
+    offsetLeft: { value: 0, configurable: true, enumerable: true },
+    offsetTop: { value: 0, configurable: true, enumerable: true },
+    pageLeft: { value: 0, configurable: true, enumerable: true },
+    pageTop: { value: 0, configurable: true, enumerable: true },
+  });
 
   let winObj!: EventTarget & Record<string, unknown>;
   const sessionHistory = createSessionHistory(options.initialUrl, (state) => {
@@ -484,6 +498,12 @@ export function createNativeWindowShim(
     cancelAnimationFrame: cancelAnimationFrameFn,
     getComputedStyle: getComputedStyleSafe,
     matchMedia,
+    CSS: cssNamespace,
+    visualViewport,
+    scrollTo() {},
+    scrollBy() {},
+    focus() {},
+    blur() {},
     ...domEvents,
     URL: target.URL,
     Blob: target.Blob,
@@ -540,6 +560,8 @@ export function createNativeWindowShim(
   target.history = winObj.history;
   target.navigator = winObj.navigator;
   target.sessionStorage = sessionStorage;
+  target.CSS = cssNamespace;
+  target.visualViewport = visualViewport;
   target.matchMedia = matchMedia;
   target.getComputedStyle = getComputedStyleSafe;
   target.setTimeout = trackedSetTimeout;

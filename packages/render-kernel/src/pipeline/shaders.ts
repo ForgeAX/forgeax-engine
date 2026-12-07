@@ -10,6 +10,7 @@ import {
   KERNEL_SCENE_OBJECT,
   KERNEL_STANDARD_MATERIAL_UNIFORM,
   KERNEL_STANDARD_VIEW_UNIFORM,
+  KERNEL_WGSL_HDR_GUARD,
   KERNEL_WGSL_IBL_ENERGY_COMP,
   KERNEL_WGSL_PBR_BRDF,
   KERNEL_WGSL_PERTURB_NORMAL_ARB,
@@ -93,6 +94,12 @@ export interface Kernel4BglCustomSurfaceOptions {
    * rather than the built-in ECS `lod_fade` / `light_channels` slots.
    */
   readonly customObjectParamsXY?: boolean;
+  /**
+   * Optional starting `u_mat.extra[slot..slot+2]` vec4 index carrying a per-material `lightsNode`
+   * subset override: `extra[s] = sky_color_intensity`, `extra[s+1] = (ground_rgb, f32(0x3f800000|mask23))`,
+   * `extra[s+2] = (hemi_dir_xyz, 0)`.
+   */
+  readonly lightsOverrideExtraSlot?: number | undefined;
 }
 
 function applyCustomGroup1Wgsl(
@@ -132,8 +139,8 @@ function buildStandardVertexWgsl(
         `  var local_pos = pos;\n  var local_n = normal;\n${custom.vsDeformWgsl}\n  let wp = ${matExpr} * vec4<f32>(local_pos, 1.0);`,
       )
       .replace(
-        '  let wn = cross(c1, c2) * normal.x + cross(c2, c0) * normal.y + cross(c0, c1) * normal.z;',
-        '  let wn = cross(c1, c2) * local_n.x + cross(c2, c0) * local_n.y + cross(c0, c1) * local_n.z;',
+        '  let wn = (cross(c1, c2) * normal.x + cross(c2, c0) * normal.y + cross(c0, c1) * normal.z) * det_sign;',
+        '  let wn = (cross(c1, c2) * local_n.x + cross(c2, c0) * local_n.y + cross(c0, c1) * local_n.z) * det_sign;',
       );
   }
   const localExpr =
@@ -210,6 +217,8 @@ function composeDirectLightingWgsl(custom?: Kernel4BglCustomSurfaceOptions): str
       .replace('  let f0_dielectric =', '  var f0_dielectric =')
       .replace('  let spec_f90 =', '  var spec_f90 =')
       .replace('  let f0 =', '  var f0 =')
+      .replace('  let clearcoat =', '  var clearcoat =')
+      .replace('  let cc_rough =', '  var cc_rough =')
       .replace('  let sheen =', '  var sheen =')
       .replace('  let sheen_rough =', '  var sheen_rough =')
       .replace('  let sheen_color =', '  var sheen_color =')
@@ -243,6 +252,12 @@ function composeDirectLightingWgsl(custom?: Kernel4BglCustomSurfaceOptions): str
       `${anchor}\n${custom.fsDirectLightingDeltaWgsl}`,
     );
   }
+  if (custom?.lightsOverrideExtraSlot !== undefined) {
+    directLightingWgsl = directLightingWgsl.replace(
+      'in.light_channels',
+      `(bitcast<u32>(u_mat.extra[${custom.lightsOverrideExtraSlot + 1}].w) & 0x007fffffu)`,
+    );
+  }
   return directLightingWgsl;
 }
 
@@ -267,6 +282,14 @@ function standardPbrShader(skinned: boolean, custom?: Kernel4BglCustomSurfaceOpt
   const useMatEnv = custom?.useMaterialEnvCube === true;
   const envTexIdent = useMatEnv ? 't_mat_env_cube' : 't_env_cube';
   const envMetaExpr = useMatEnv ? 'u_mat.extra[0]' : 'u_view.env_meta';
+  const loSlot = custom?.lightsOverrideExtraSlot;
+  const skyColorIntExpr =
+    loSlot !== undefined ? `u_mat.extra[${loSlot}]` : 'u_view.sky_color_intensity';
+  const groundColorExpr =
+    loSlot !== undefined ? `u_mat.extra[${loSlot + 1}].rgb` : 'u_view.ground_color_bias.rgb';
+  const hemiDirExpr =
+    loSlot !== undefined ? `u_mat.extra[${loSlot + 2}].xyz` : 'u_view.fog_params2.yzw';
+  const skyIrrOnlyExpr = loSlot !== undefined ? 'true' : '((u_view.view_flags.x & 256u) != 0u)';
   const pbrPreamble = isUnlitOnly ? '' : `${PBR_LIGHTING}\n`;
   const iblCompPreamble = isUnlitOnly ? '' : `${KERNEL_WGSL_IBL_ENERGY_COMP}\n`;
   return /* wgsl */ `
@@ -281,13 +304,15 @@ ${bindings}
 
 ${helpers}${vsWgsl}
 
-${pbrPreamble}${kernelWgslApplyFog('u_view', 'apply_view_fog', true)}
+${iblCompPreamble}${pbrPreamble}${kernelWgslApplyFog('u_view', 'apply_view_fog', true)}
 
 ${kernelWgslTransformUv('u_mat', 'transform_mat_uv')}
 
 ${KERNEL_WGSL_PERTURB_NORMAL_ARB}
 
-${iblCompPreamble}${KERNEL_WGSL_ALPHA_HASH}
+${KERNEL_WGSL_HDR_GUARD}
+
+${KERNEL_WGSL_ALPHA_HASH}
 
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
@@ -311,19 +336,21 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
   let flat_cross = cross(dpos_dy, dpos_dx);
   let flat_len = length(flat_cross);
   let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross / flat_len, flat_len > 1e-8);
-  let raw_n = select(normalize(in.world_n), flat_n, use_flat);
-  let geom_n = select(select(-raw_n, raw_n, is_front), raw_n, use_flat);
+  let in_n_len2 = dot(in.world_n, in.world_n);
+  let safe_in_n = in.world_n * inverseSqrt(max(in_n_len2, 1e-12));
+  let raw_n = select(safe_in_n, flat_n, use_flat);
+  let eff_front = is_front != ((mat_flags & 4096u) != 0u);
+  let geom_n = select(select(-raw_n, raw_n, eff_front), raw_n, use_flat);
   var n = geom_n;
   if ((mat_flags & 4u) != 0u) {
     n = decode_tangent_normal(n_sample_raw, u_mat.normal_extra.xy, geom_n, in.world_t, dpos_dx, dpos_dy, duv_dx, duv_dy);
   }
+  // UE 5.8.1 BasePassPixelShader.usf (GeometricSpecularAA) & Three.js getGeometryRoughness:
+  // specular AA must use geometric normal derivatives only; taking dpdx/dpdy of the perturbed
+  // normal map over-inflates roughness on high-frequency strand/detail normal maps.
   let geom_spread_v = max(abs(dpdx(geom_n)), abs(dpdy(geom_n)));
-  let shad_spread_v = max(abs(dpdx(n)), abs(dpdy(n)));
-  let normal_spread = max(
-    max(max(geom_spread_v.x, geom_spread_v.y), geom_spread_v.z),
-    max(max(shad_spread_v.x, shad_spread_v.y), shad_spread_v.z),
-  );
-  var roughness = clamp(min(u_mat.pbr_params.x * mr_tex.g + 0.5 * normal_spread, 1.0), 0.045, 1.0);
+  let normal_spread = max(max(geom_spread_v.x, geom_spread_v.y), geom_spread_v.z);
+  var roughness = clamp(min(max(u_mat.pbr_params.x * mr_tex.g, 0.045) + normal_spread, 1.0), 0.045, 1.0);
   var metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
   var specular_intensity = max(u_mat.physical2.z, 0.0);
   var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
@@ -355,7 +382,9 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
       n = -normalize(select(u_view.clip_plane1.xyz, u_view.clip_plane.xyz, use_cp0));
     }
   }
-  let is_a2c = (mat_flags & 512u) != 0u;
+  // UE 5.8.1 BasePassPixelShader.usf (MATERIALBLENDING_MASKED_USING_COVERAGE):
+  // alpha-to-coverage requires an MSAA target; single-sampled masked materials use standard alphaTest discard.
+  let is_a2c = (mat_flags & 512u) != 0u && (u_view.view_flags.x & 128u) != 0u;
   if ((mat_flags & 2u) != 0u) {
     if (is_a2c) {
       alpha = smoothstep(alpha_cutoff, alpha_cutoff + max(alpha_fw, 1e-4), alpha);
@@ -375,19 +404,20 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     alpha = 1.0;
   }
   let is_premul = (mat_flags & 1024u) != 0u;
+  let is_additive = (mat_flags & 8192u) != 0u;
   let skip_fog = (mat_flags & 64u) != 0u;${
     isUnlitOnly
       ? `
   let unlit_raw = base * u_view.camera_pos_exposure.w;
-  let unlit_hdr = select(apply_view_fog(unlit_raw, in.world_pos), unlit_raw, skip_fog);
-  let unlit_out = select(unlit_hdr, unlit_hdr * alpha, is_premul);
+  let unlit_hdr = select(apply_view_fog(unlit_raw, in.world_pos, is_additive), unlit_raw, skip_fog);
+  let unlit_out = kernel_sanitize_hdr(select(unlit_hdr, unlit_hdr * alpha, is_premul));
   return vec4<f32>(unlit_out, alpha);
 }
 `
       : `
   if (${unlitCond}) {
     let unlit_raw = base * u_view.camera_pos_exposure.w;
-    let unlit_hdr = select(apply_view_fog(unlit_raw, in.world_pos), unlit_raw, skip_fog);
+    let unlit_hdr = select(apply_view_fog(unlit_raw, in.world_pos, is_additive), unlit_raw, skip_fog);
     let unlit_out = select(unlit_hdr, unlit_hdr * alpha, is_premul);
     return vec4<f32>(unlit_out, alpha);
   }
@@ -395,13 +425,14 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
 ${directLightingWgsl}
 
   let base_diff = base * (1.0 - transmission);
-  let hemi_dir = u_view.fog_params2.yzw;
+  let hemi_dir = ${hemiDirExpr};
   let hemi_len = length(hemi_dir);
   let hemi_up = select(vec3<f32>(0.0, 1.0, 0.0), hemi_dir / hemi_len, hemi_len > 1e-4);
-  let hemi = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, dot(n, hemi_up) * 0.5 + 0.5);
+  let hemi = mix(${groundColorExpr}, ${skyColorIntExpr}.rgb, dot(n, hemi_up) * 0.5 + 0.5);
   let has_env = ${envMetaExpr}.x > 0.0;
-  let sky_i = max(u_view.sky_color_intensity.w, 0.0);
-  var ambient = base_diff * (1.0 - metallic) * hemi * sky_i * ao;
+  let sky_i = max(${skyColorIntExpr}.w, 0.0);
+  let hemi_kd = eval_dielectric_diffuse_kd(f0_dielectric, spec_f90, roughness, metallic, ndotv);
+  var ambient = base_diff * hemi_kd * hemi * sky_i * ao;
   var env_irr_out = hemi * sky_i;${
     hasIndirectHook
       ? '\n  var indirect_diffuse = ambient;\n  var indirect_specular = vec3<f32>(0.0);'
@@ -411,17 +442,28 @@ ${directLightingWgsl}
     let ibl_scale = ${envMetaExpr}.x * max(u_mat.normal_extra.z, 0.0);
     let r2 = roughness * roughness;
     var ibl_n = n;
+    // Filament / glTF KHR_materials_anisotropy & Three.js r187 bentNormalView:
+    // Bend the IBL reflection normal around the geometric anisotropic bitangent (matching Three.js
+    // TBNViewMatrix before normalMap) with the fourth-power roughness falloff
+    // (1 - anisotropy * (1 - roughness))^4.
     if (anisotropy > 0.001) {
       let aniso_tangent = cross(aniso_b, v);
-      let bent_raw = cross(aniso_tangent, aniso_b);
-      let bent_len = length(bent_raw);
-      let bent_n = select(n, bent_raw / bent_len, bent_len > 1e-5);
-      let bend_factor = anisotropy * clamp(1.0 - pow(1.0 - roughness, 4.0), 0.0, 1.0);
-      ibl_n = normalize(mix(n, bent_n, bend_factor));
+      let bent_n_raw = cross(aniso_tangent, aniso_b);
+      let bent_n_len2 = dot(bent_n_raw, bent_n_raw);
+      let bent_n = select(n, bent_n_raw * inverseSqrt(bent_n_len2), bent_n_len2 > 1e-8);
+      let aniso_keep = clamp(1.0 - anisotropy * (1.0 - roughness), 0.0, 1.0);
+      let aniso_keep2 = aniso_keep * aniso_keep;
+      let ibl_n_raw = mix(bent_n, n, aniso_keep2 * aniso_keep2);
+      let ibl_n_len2 = dot(ibl_n_raw, ibl_n_raw);
+      ibl_n = select(n, ibl_n_raw * inverseSqrt(ibl_n_len2), ibl_n_len2 > 1e-8);
     }
-    // UE GetOffSpecularPeakReflectionDir (Frostbite / UE4-5)
-    let off_smooth = clamp(1.0 - r2, 0.0, 1.0);
-    let off_lerp = off_smooth * (sqrt(off_smooth) + r2);
+    // Three.js EnvironmentNode createRadianceContext: mix(reflect(-v, ibl_n), ibl_n, roughness^4)
+    // keeps anisotropic/rough specular reflections aligned with PMREM without over-pulling toward N.
+    let off_lerp = select(
+      clamp(1.0 - r2, 0.0, 1.0) * (sqrt(clamp(1.0 - r2, 0.0, 1.0)) + r2),
+      clamp(1.0 - r2 * r2, 0.0, 1.0),
+      anisotropy > 0.001,
+    );
     let r_dir = normalize(mix(ibl_n, reflect(-v, ibl_n), off_lerp));
     let is_pmrem = ${envMetaExpr}.z > 0.5;
     let spec_max_mip = select(${envMetaExpr}.y, max(${envMetaExpr}.y - 1.0, 0.0), is_pmrem);
@@ -451,18 +493,29 @@ ${custom.fsIndirectLightingWgsl}
     : `    ambient = ambient + eval_ibl_multiscatter(base_diff, f0_dielectric, spec_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, 1.0);`
 }
     if (clearcoat > 0.0) {
-      let f_cc_v = 0.04 + 0.96 * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
-      let cc_mip = clamp(cc_rough * (1.7 - 0.7 * cc_rough) * spec_max_mip, 0.0, spec_max_mip);
-      let env_cc = textureSampleLevel(${envTexIdent}, s_env_cube, reflect(-v, n), cc_mip).rgb * ibl_scale;
-      ambient = ambient * (1.0 - clearcoat * f_cc_v) + env_cc * (clearcoat * f_cc_v) * ao;
+      // UE 5.8.1 ShadingModels.ush / ReflectionEnvironmentPixelShader.usf:
+      // integrate clearcoat IBL with roughness-attenuated EnvBRDFApprox(0.04, cc_rough, NoV)
+      // instead of unfiltered Schlick (1 - NoV)^5 which over-brightens grazing rims.
+      let cc_r = max(cc_rough, 0.045);
+      let cc_r2 = cc_r * cc_r;
+      let cc_dfg = env_approximate_dfg(cc_r, ndotv);
+      let f_cc_v = 0.04 * cc_dfg.x + cc_dfg.y;
+      let cc_off_s = clamp(1.0 - cc_r2, 0.0, 1.0);
+      let cc_off_l = cc_off_s * (sqrt(cc_off_s) + cc_r2);
+      let cc_r_dir = normalize(mix(n, reflect(-v, n), cc_off_l));
+      let cc_mip = clamp(cc_r * (1.7 - 0.7 * cc_r) * spec_max_mip, 0.0, spec_max_mip);
+      let env_cc = textureSampleLevel(${envTexIdent}, s_env_cube, cc_r_dir, cc_mip).rgb * ibl_scale;
+      let cc_spec_ao = clamp(pow(max(ndotv + ao, 0.0), cc_r2) - 1.0 + ao, 0.0, 1.0);
+      ambient = ambient * (1.0 - clearcoat * f_cc_v) + env_cc * (clearcoat * f_cc_v) * cc_spec_ao;
     }
   } else {
     let solid_scale = sky_i;
     let solid_irr = hemi * solid_scale;
-    let solid_rad = u_view.sky_color_intensity.rgb * solid_scale;
+    let solid_rad = ${skyColorIntExpr}.rgb * solid_scale;
+    let sky_irradiance_only = ${skyIrrOnlyExpr};
 ${
   hasIndirectHook
-    ? `    if (solid_scale > 0.0) {
+    ? `    if (solid_scale > 0.0 && !sky_irradiance_only) {
       let _r2 = roughness * roughness;
       let _dfg = env_approximate_dfg(roughness, ndotv);
       let _ems = clamp(1.0 - _dfg.x - _dfg.y, 0.0, 1.0);
@@ -478,16 +531,22 @@ ${
       indirect_specular = solid_rad * _single * _spec_ao + solid_irr * _multi * ao;
       let _kd = max(vec3<f32>(1.0) - _single_d - _multi_d, vec3<f32>(0.0)) * (1.0 - metallic);
       indirect_diffuse = base_diff * _kd * solid_irr * ao;
+    } else {
+      indirect_diffuse = ambient;
+      indirect_specular = vec3<f32>(0.0);
     }
     ${custom.fsIndirectLightingWgsl}
     ambient = indirect_diffuse + indirect_specular;`
-    : `    if (solid_scale > 0.0) {
+    : `    if (solid_scale > 0.0 && !sky_irradiance_only) {
       ambient = eval_ibl_multiscatter(base_diff, f0_dielectric, spec_f90, roughness, metallic, ndotv, ao, solid_rad, solid_irr, 1.0);
     }`
 }
-    if (clearcoat > 0.0) {
-      let f_cc_v = 0.04 + 0.96 * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
-      ambient = ambient * (1.0 - clearcoat * f_cc_v) + solid_rad * (clearcoat * f_cc_v) * ao;
+    if (clearcoat > 0.0 && !sky_irradiance_only) {
+      let cc_r2 = cc_rough * cc_rough;
+      let cc_dfg = env_approximate_dfg(cc_rough, ndotv);
+      let f_cc_v = 0.04 * cc_dfg.x + cc_dfg.y;
+      let cc_spec_ao = clamp(pow(max(ndotv + ao, 0.0), cc_r2) - 1.0 + ao, 0.0, 1.0);
+      ambient = ambient * (1.0 - clearcoat * f_cc_v) + solid_rad * (clearcoat * f_cc_v) * cc_spec_ao;
     }
   }
   var sheen_indirect = vec3<f32>(0.0);
@@ -518,8 +577,8 @@ ${custom.fsFinishLightingWgsl}
     let backdrop_a = 1.0 - (1.0 - bg_sample.a) * trans_factor;
     alpha = clamp(alpha * mix(1.0, backdrop_a, transmission), 0.0, 1.0);
   }
-  let hdr = select(apply_view_fog(lit_raw, in.world_pos), lit_raw, skip_fog);
-  let lit_out = select(hdr, hdr * alpha, is_premul);
+  let hdr = select(apply_view_fog(lit_raw, in.world_pos, is_additive), lit_raw, skip_fog);
+  let lit_out = kernel_sanitize_hdr(select(hdr, hdr * alpha, is_premul));
   return vec4<f32>(lit_out, alpha);
 }
 `
@@ -568,18 +627,18 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
   let flat_cross = cross(dpos_dy, dpos_dx);
   let flat_len = length(flat_cross);
   let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross / flat_len, flat_len > 1e-8);
-  let raw_n = select(normalize(in.world_n), flat_n, use_flat);
-  let geom_n = select(select(-raw_n, raw_n, is_front), raw_n, use_flat);
+  let in_n_len2 = dot(in.world_n, in.world_n);
+  let safe_in_n = in.world_n * inverseSqrt(max(in_n_len2, 1e-12));
+  let raw_n = select(safe_in_n, flat_n, use_flat);
+  let eff_front = is_front != ((mat_flags & 4096u) != 0u);
+  let geom_n = select(select(-raw_n, raw_n, eff_front), raw_n, use_flat);
   var n = geom_n;
   if ((mat_flags & 4u) != 0u) {
     n = decode_tangent_normal(n_sample_raw, u_mat.normal_extra.xy, geom_n, in.world_t, dpos_dx, dpos_dy, duv_dx, duv_dy);
   }
+  // UE 5.8.1 BasePassPixelShader.usf (GeometricSpecularAA): geometric normal derivatives only.
   let geom_spread_v = max(abs(dpdx(geom_n)), abs(dpdy(geom_n)));
-  let shad_spread_v = max(abs(dpdx(n)), abs(dpdy(n)));
-  let normal_spread = max(
-    max(max(geom_spread_v.x, geom_spread_v.y), geom_spread_v.z),
-    max(max(shad_spread_v.x, shad_spread_v.y), shad_spread_v.z),
-  );
+  let normal_spread = max(max(geom_spread_v.x, geom_spread_v.y), geom_spread_v.z);
   let has_cp0 = dot(u_view.clip_plane.xyz, u_view.clip_plane.xyz) > 0.0;
   let has_cp1 = dot(u_view.clip_plane1.xyz, u_view.clip_plane1.xyz) > 0.0;
   if (has_cp0 || has_cp1) {
@@ -690,8 +749,11 @@ fn fs_shadow(in: VsOut, @builtin(front_facing) is_front: bool) {
   let flat_cross = cross(dpos_dy, dpos_dx);
   let flat_len = length(flat_cross);
   let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross / flat_len, flat_len > 1e-8);
-  let raw_n = select(normalize(in.world_n), flat_n, use_flat);
-  let geom_n = select(select(-raw_n, raw_n, is_front), raw_n, use_flat);
+  let in_n_len2 = dot(in.world_n, in.world_n);
+  let safe_in_n = in.world_n * inverseSqrt(max(in_n_len2, 1e-12));
+  let raw_n = select(safe_in_n, flat_n, use_flat);
+  let eff_front = is_front != ((mat_flags & 4096u) != 0u);
+  let geom_n = select(select(-raw_n, raw_n, eff_front), raw_n, use_flat);
   var n = geom_n;
   var roughness = clamp(u_mat.pbr_params.x * mr_tex.g, 0.045, 1.0);
   var metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
@@ -835,7 +897,8 @@ ${skinTransform}
   let c0 = model_mat[0].xyz;
   let c1 = model_mat[1].xyz;
   let c2 = model_mat[2].xyz;
-  let wn = cross(c1, c2) * normal.x + cross(c2, c0) * normal.y + cross(c0, c1) * normal.z;
+  let det_sign = select(1.0, -1.0, dot(c0, cross(c1, c2)) < 0.0);
+  let wn = (cross(c1, c2) * normal.x + cross(c2, c0) * normal.y + cross(c0, c1) * normal.z) * det_sign;
   let n_len = length(wn);
   o.world_n = select(vec3<f32>(0.0, 0.0, 0.0), wn / n_len, n_len > 1e-6);
   o.uv = uv;
@@ -846,7 +909,7 @@ ${skinTransform}
     let wt = (model_mat * vec4<f32>(tangent.xyz, 0.0)).xyz;
     let t_len = length(wt);
     let t_norm = select(vec3<f32>(1.0, 0.0, 0.0), wt / t_len, t_len > 1e-6);
-    o.world_t = vec4<f32>(t_norm, tangent.w);
+    o.world_t = vec4<f32>(t_norm, tangent.w * det_sign);
   } else {
     o.world_t = vec4<f32>(0.0, 0.0, 0.0, 0.0);
   }
@@ -857,11 +920,13 @@ ${kernelWgslTransformUv('u_draw', 'fb_transform_uv')}
 
 ${KERNEL_WGSL_PERTURB_NORMAL_ARB}
 
+${KERNEL_WGSL_HDR_GUARD}
+
 ${kernelWgslApplyFog('u_scene', 'fb_apply_fog')}
 
-${KERNEL_WGSL_PBR_BRDF}
-
 ${KERNEL_WGSL_IBL_ENERGY_COMP}
+
+${KERNEL_WGSL_PBR_BRDF}
 
 fn fb_sample_dir_shadow(world_pos: vec3<f32>, geom_n: vec3<f32>) -> f32 {
   let sh_clip = u_scene.shadow_vp * vec4<f32>(world_pos + geom_n * u_scene.shadow_meta.w, 1.0);
@@ -909,19 +974,23 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
   if ((mat_flags & 2u) != 0u && alpha < u_draw.pbr_params.z) {
     discard;
   }
+  let is_additive = (mat_flags & 8192u) != 0u;
   let skip_fog = (mat_flags & 64u) != 0u;
   if ((mat_flags & 8u) != 0u) {
     let unlit_raw = base * u_scene.camera_pos_exposure.w;
-    let unlit_hdr = select(fb_apply_fog(unlit_raw, in.world_pos), unlit_raw, skip_fog);
-    return vec4<f32>(unlit_hdr, alpha);
+    let unlit_hdr = select(fb_apply_fog(unlit_raw, in.world_pos, is_additive), unlit_raw, skip_fog);
+    return vec4<f32>(kernel_sanitize_hdr(unlit_hdr), alpha);
   }
 
   let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
   let flat_cross = cross(dpos_dy, dpos_dx);
   let flat_len = length(flat_cross);
   let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross / flat_len, flat_len > 1e-8);
-  let raw_n = select(normalize(in.world_n), flat_n, use_flat);
-  let geom_n = select(select(-raw_n, raw_n, is_front), raw_n, use_flat);
+  let in_n_len2 = dot(in.world_n, in.world_n);
+  let safe_in_n = in.world_n * inverseSqrt(max(in_n_len2, 1e-12));
+  let raw_n = select(safe_in_n, flat_n, use_flat);
+  let eff_front = is_front != ((mat_flags & 4096u) != 0u);
+  let geom_n = select(select(-raw_n, raw_n, eff_front), raw_n, use_flat);
   var n = geom_n;
   if ((mat_flags & 4u) != 0u) {
     n = decode_tangent_normal(n_sample_raw, u_draw.normal_extra.xy, geom_n, in.world_t, dpos_dx, dpos_dy, duv_dx, duv_dy);
@@ -1021,8 +1090,8 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
   let ambient = eval_ibl_multiscatter(base, vec3<f32>(0.04), 1.0, roughness, metallic, ndotv, ao, hemi_refl * sky_i, hemi * sky_i, 1.0);
 
   let lit_raw = (ambient + direct + emissive) * u_scene.camera_pos_exposure.w;
-  let hdr = select(fb_apply_fog(lit_raw, in.world_pos), lit_raw, skip_fog);
-  return vec4<f32>(hdr, alpha);
+  let hdr = select(fb_apply_fog(lit_raw, in.world_pos, is_additive), lit_raw, skip_fog);
+  return vec4<f32>(kernel_sanitize_hdr(hdr), alpha);
 }
 `;
 }
@@ -1241,7 +1310,8 @@ fn tm_reinhard(x: vec3<f32>) -> vec3<f32> {
 }
 fn tm_reinhard_extended(x: vec3<f32>) -> vec3<f32> {
   let luma = dot(x, vec3<f32>(0.2126, 0.7152, 0.0722));
-  let luma_prime = (luma * (1.0 + luma / 16.0)) / (1.0 + luma);
+  let wp2 = select(16.0, u_out.shadow_tint.w, u_out.shadow_tint.w > 1e-5);
+  let luma_prime = (luma * (1.0 + luma / wp2)) / (1.0 + luma);
   let scale = luma_prime / max(luma, 1e-5);
   return clamp(x * scale, vec3<f32>(0.0), vec3<f32>(1.0));
 }
@@ -1402,8 +1472,11 @@ fn out_hash12(p_in: vec2<f32>) -> f32 {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let sample_uv = apply_barrel_uv(in.uv);
   let hdr = textureSample(t_hdr, s_hdr, sample_uv);
-  let alpha = clamp(hdr.a, 0.0, 1.0);
-  let straight_alpha = u_out.barrel_meta.w > 0.5;
+  // UE 5.8.1 PostProcessTonemap.usf (FLAG_ALPHA_CHANNEL): opaque backbuffers force OutColor.a = 1.0
+  // and skip unpremultiply/repremultiply; only propagate SceneColor.a when clearAlpha < 1.0.
+  let propagate_alpha = u_out.grain_meta.w > 0.5;
+  let alpha = select(1.0, clamp(hdr.a, 0.0, 1.0), propagate_alpha);
+  let straight_alpha = !propagate_alpha || u_out.barrel_meta.w > 0.5;
   let rgb = select(hdr.rgb / max(alpha, 1e-6), hdr.rgb, straight_alpha);
   let exposed_signed = rgb * u_out.params.w;
   let wb_signed = vec3<f32>(
@@ -1756,9 +1829,57 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
+// UE 5.8.1 SkyAtmosphere.usf (GetScreenWorldDir): reconstruct world view ray per pixel from
+// inverse view-projection, apply environment rotation R^T, and sample cubemap with explicit blur LOD.
+export const WGSL_KERNEL_ENV_BACKGROUND_CUBE = /* wgsl */ `
+struct BgCubeUniform {
+  inv_view_proj: mat4x4<f32>,
+  rot_row0: vec4<f32>,
+  rot_row1: vec4<f32>,
+  rot_row2: vec4<f32>,
+  params: vec4<f32>, // [intensity, blur_lod, 0, 0]
+};
+@group(0) @binding(0) var t_bg_cube: texture_cube<f32>;
+@group(0) @binding(1) var s_bg: sampler;
+@group(0) @binding(2) var<uniform> u_bg: BgCubeUniform;
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) ndc: vec2<f32>,
+};
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+  var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+  var o: VsOut;
+  o.pos = vec4<f32>(p[idx], 0.0, 1.0);
+  o.ndc = p[idx];
+  return o;
+}
+${KERNEL_WGSL_HDR_GUARD}
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  let near_w = u_bg.inv_view_proj * vec4<f32>(in.ndc, 0.0, 1.0);
+  let far_w = u_bg.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
+  let raw_dir = far_w.xyz / select(far_w.w, 1e-5, abs(far_w.w) < 1e-5)
+              - near_w.xyz / select(near_w.w, 1e-5, abs(near_w.w) < 1e-5);
+  let dir_len2 = dot(raw_dir, raw_dir);
+  let dir = raw_dir * inverseSqrt(max(dir_len2, 1e-12));
+  let rot_d = vec3<f32>(
+    dot(u_bg.rot_row0.xyz, dir),
+    dot(u_bg.rot_row1.xyz, dir),
+    dot(u_bg.rot_row2.xyz, dir),
+  );
+  let rot_len2 = dot(rot_d, rot_d);
+  let sample_dir = rot_d * inverseSqrt(max(rot_len2, 1e-12));
+  let col = textureSampleLevel(t_bg_cube, s_bg, sample_dir, u_bg.params.y).rgb * u_bg.params.x;
+  return vec4<f32>(kernel_sanitize_hdr(col), 1.0);
+}
+`;
+
 export const WGSL_KERNEL_SSAO = /* wgsl */ `
 struct AoUniform {
-  inv_proj: mat4x4<f32>,
+  // UE-style InvDeviceZToWorldZTransform + ScreenToViewSpace precomputed on CPU.
+  inv_device_z_to_view_z: vec4<f32>,
+  screen_to_view: vec4<f32>,
   params: vec4<f32>, // [radius, intensity, inv_w, inv_h]
   extra: vec4<f32>,  // [samples, bias, width, height]
 };
@@ -1777,9 +1898,14 @@ fn load_depth_px(px: vec2<i32>, dims: vec2<i32>) -> f32 {
 }
 
 fn view_pos_from_depth(uv: vec2<f32>, d: f32) -> vec3<f32> {
-  let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
-  let vp = u_ao.inv_proj * ndc;
-  return vp.xyz / select(vp.w, 1e-5, abs(vp.w) < 1e-5);
+  let zp = u_ao.inv_device_z_to_view_z;
+  let is_persp = (abs(zp.z) + abs(zp.w)) > 0.0;
+  let denom = zp.z * (1.0 - d) + zp.w * d;
+  let persp_z = select(0.0, 1.0 / denom, abs(denom) > 1e-7);
+  let z_v = select(zp.x * d + zp.y, persp_z, is_persp);
+  let xy_scale = select(1.0, z_v, is_persp);
+  let xy = (uv * u_ao.screen_to_view.xy + u_ao.screen_to_view.zw) * xy_scale;
+  return vec3<f32>(xy, z_v);
 }
 
 @fragment
@@ -1794,7 +1920,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return hdr;
   }
   let uv0 = (vec2<f32>(px) + 0.5) * inv_dims;
+  let is_persp = (abs(u_ao.inv_device_z_to_view_z.z) + abs(u_ao.inv_device_z_to_view_z.w)) > 0.0;
   let p0 = view_pos_from_depth(uv0, d0);
+  let radius = max(0.05, u_ao.params.x);
+  let view_z = max(abs(p0.z), 0.2);
+  let world_height = max(abs(u_ao.screen_to_view.y) * select(1.0, view_z, is_persp), 1e-4);
+  let raw_screen_rad_px = (radius * dims_f.y) / world_height;
+  if (raw_screen_rad_px < 1.0) {
+    return hdr;
+  }
+  let screen_rad_px = min(raw_screen_rad_px, max(dims_f.y * 0.08, 1.0));
   let du = inv_dims.x;
   let dv = inv_dims.y;
   let p_r = view_pos_from_depth(uv0 + vec2<f32>(du, 0.0), load_depth_px(px + vec2<i32>(1, 0), dims));
@@ -1810,12 +1945,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   }
   let n = raw_n / n_len;
 
-  let radius = max(0.05, u_ao.params.x);
   let intensity = clamp(u_ao.params.y, 0.0, 2.0);
   let bias = max(0.005, u_ao.extra.y);
   let sample_count = clamp(i32(u_ao.extra.x + 0.5), 4, 16);
-  let inv_dist = 1.0 / max(abs(p0.z), 0.2);
-  let screen_rad = clamp(radius * inv_dist * 0.45, 0.004, 0.08);
   let noise = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
   let angle0 = noise * 6.2831853;
 
@@ -1823,10 +1955,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   for (var i: i32 = 0; i < sample_count; i = i + 1) {
     let fi = (f32(i) + 0.5) / f32(sample_count);
     let ang = angle0 + f32(i) * 2.3999632;
-    let r = sqrt(fi) * screen_rad;
-    let suv = uv0 + vec2<f32>(cos(ang), sin(ang)) * r;
+    let r_px = 1.0 + (screen_rad_px - 1.0) * sqrt(fi);
+    let suv = uv0 + vec2<f32>(cos(ang), sin(ang)) * r_px * inv_dims;
+    if (any(suv < vec2<f32>(0.0)) || any(suv >= vec2<f32>(1.0))) {
+      continue;
+    }
     let spx = clamp(vec2<i32>(suv * dims_f), vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
+    if (all(spx == px)) {
+      continue;
+    }
     let sd = load_depth_px(spx, dims);
+    if (sd >= 0.99999) {
+      continue;
+    }
     let sp = view_pos_from_depth((vec2<f32>(spx) + 0.5) * inv_dims, sd);
     let diff = sp - p0;
     let dist = length(diff);
@@ -1862,21 +2003,54 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> DepthResolveVsOut {
   return o;
 }
 
+struct DepthResolveFsOut {
+  @location(0) dummy: vec4<f32>,
+  @builtin(frag_depth) depth: f32,
+};
+
 @fragment
-fn fs_main(in: DepthResolveVsOut) -> @builtin(frag_depth) f32 {
+fn fs_main(in: DepthResolveVsOut) -> DepthResolveFsOut {
   let dims = vec2<i32>(textureDimensions(t_depth_msaa));
   let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
-  return textureLoad(t_depth_msaa, px, 0);
+  return DepthResolveFsOut(vec4<f32>(0.0), textureLoad(t_depth_msaa, px, 0));
+}
+`;
+
+export const WGSL_KERNEL_SHADOW_TILE_EXTRACT = /* wgsl */ `
+@group(0) @binding(0) var t_shadow_atlas: texture_depth_2d;
+
+struct ShadowTileVsOut {
+  @builtin(position) pos: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> ShadowTileVsOut {
+  var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+  var o: ShadowTileVsOut;
+  o.pos = vec4<f32>(p[idx], 0.0, 1.0);
+  return o;
+}
+
+struct ShadowTileFsOut {
+  @location(0) dummy: vec4<f32>,
+  @builtin(frag_depth) depth: f32,
+};
+
+@fragment
+fn fs_main(in: ShadowTileVsOut) -> ShadowTileFsOut {
+  let dims = vec2<i32>(textureDimensions(t_shadow_atlas, 0));
+  let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
+  return ShadowTileFsOut(vec4<f32>(0.0), textureLoad(t_shadow_atlas, px, 0));
 }
 `;
 
 export const WGSL_KERNEL_PRESENT_BLIT = /* wgsl */ `
-@group(0) @binding(0) var t_src: texture_2d<f32>;
+@group(0) @binding(0) var picture: texture_2d<f32>;
 @group(0) @binding(1) var s_src: sampler;
 ${KERNEL_FULLSCREEN_OUTPUT}
 ${KERNEL_FULLSCREEN_VERTEX}
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  return textureSample(t_src, s_src, in.uv);
+  return textureSample(picture, s_src, in.uv);
 }
 `;

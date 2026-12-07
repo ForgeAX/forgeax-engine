@@ -1258,10 +1258,28 @@ describe('Three.js Direct-to-RenderKernel Tier 1 suite (Dawn WebGPU)', () => {
       )) as Uint8Array;
       const topLod0 = sampleRgba(lod0Pixels, 32, 16, 4);
       const botLod0 = sampleRgba(lod0Pixels, 32, 16, 28);
-      expect(topLod0[0]).toBeGreaterThan(200);
-      expect(topLod0[2]).toBeLessThan(20);
-      expect(botLod0[2]).toBeGreaterThan(200);
-      expect(botLod0[0]).toBeLessThan(20);
+      expect(topLod0[2]).toBeGreaterThan(200);
+      expect(topLod0[0]).toBeLessThan(20);
+      expect(botLod0[0]).toBeGreaterThan(200);
+      expect(botLod0[2]).toBeLessThan(20);
+
+      reflRT.texture.flipY = true;
+      renderer.setRenderTarget(outRT);
+      await renderer.renderAsync(consumerScene, orthoCam);
+      await renderer.waitForGPU();
+      const flippedPixels = (await renderer.readRenderTargetPixelsAsync(
+        outRT,
+        0,
+        0,
+        32,
+        32,
+      )) as Uint8Array;
+      const topFlipped = sampleRgba(flippedPixels, 32, 16, 4);
+      const botFlipped = sampleRgba(flippedPixels, 32, 16, 28);
+      expect(topFlipped[0]).toBeGreaterThan(200);
+      expect(topFlipped[2]).toBeLessThan(20);
+      expect(botFlipped[2]).toBeGreaterThan(200);
+      expect(botFlipped[0]).toBeLessThan(20);
 
       // 2. scene.environment cubemap specular IBL + toggle off to null
       const rt = new RenderTarget(64, 64);

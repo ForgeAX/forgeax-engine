@@ -307,6 +307,7 @@ impl WasmWgpuRenderKernel {
         mipmap_filter: Option<String>,
         compare: Option<String>,
         label: Option<String>,
+        max_anisotropy: Option<u16>,
     ) -> Result<u32, JsValue> {
         let id = self.core.register_sampler(hash).map_err(map_core_err)?;
         let desc = NativeSamplerDesc {
@@ -317,6 +318,7 @@ impl WasmWgpuRenderKernel {
             address_mode_v,
             address_mode_w,
             compare,
+            max_anisotropy,
             label,
         };
         self.executor.create_sampler(id, &desc);

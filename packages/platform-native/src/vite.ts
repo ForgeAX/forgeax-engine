@@ -92,6 +92,10 @@ export function createDefaultEnginePackageAliases(
       engineRoot,
       'packages/platform-native/dist/index.mjs',
     ),
+    '@forgeax/engine-platform-native/web-compat': resolve(
+      engineRoot,
+      'packages/platform-native/dist/web-compat.mjs',
+    ),
     '@forgeax/engine-runtime': resolve(engineRoot, 'packages/runtime/dist/index.mjs'),
     '@forgeax/engine-runtime/internal/backend-selection': resolve(
       engineRoot,

@@ -10,6 +10,8 @@ pub mod abi_generated;
 pub mod abi_impl;
 pub mod abi_types;
 pub mod batch;
+pub mod config;
+pub mod events;
 pub mod ext_registry;
 pub mod handle_table;
 pub mod io_vfs;

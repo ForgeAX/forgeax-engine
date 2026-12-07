@@ -41,7 +41,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@bokuweb/zstd-wasm": "0.0.27",
     "@forgeax/engine-types": "workspace:*",
     "@hpcc-js/wasm-zstd": "1.17.0",
     "@noble/hashes": "^2.2.0",

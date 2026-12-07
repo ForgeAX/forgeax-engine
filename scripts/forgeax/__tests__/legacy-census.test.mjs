@@ -17,9 +17,8 @@ const consumerFiles = [
   'pnpm-workspace.yaml',
   'pnpm-lock.yaml',
   'bun.lock',
-  'scripts/forgeax/sdk-lib.mjs',
-  'scripts/forgeax/build-sdk.mjs',
-  'scripts/forgeax/verify-sdk.mjs',
+  'scripts/forgeax/engine-package-lib.mjs',
+  'scripts/forgeax/pack-engine.mjs',
   'scripts/game-default-capability-audit.mjs',
   'apps/game-capability-lab/assets/plugins/target-profile-importer.ts',
 ];

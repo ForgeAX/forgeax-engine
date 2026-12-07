@@ -32,13 +32,13 @@ import {
 } from './build/plugin-programs.js';
 import { execFileCommand } from './child-process.js';
 import { projectEngineSourceOptions } from './engine-binding.js';
+import { parsePnpmLockDocuments } from './engine-bootstrap.js';
 import {
   filesystemPathRelative,
   filesystemPathSegments,
   isFilesystemPathWithin,
 } from './filesystem-path.js';
 import { commandError, readProjectFacts } from './project.js';
-import { parsePnpmLockDocuments } from './sdk-bootstrap.js';
 import type { CommandResult, ProjectCommandOptions } from './types.js';
 import { completeCommand } from './types.js';
 
@@ -61,7 +61,7 @@ function conflict(
     hint:
       versions === undefined
         ? 'Repair detail.reason at detail.path; clone only when intentionally creating independent asset identities.'
-        : 'Align the producer and consumer dependency versions and lock evidence before retrying; cloning asset identity does not resolve SDK incompatibility.',
+        : 'Align the producer and consumer dependency versions and lock evidence before retrying; cloning asset identity does not resolve Engine incompatibility.',
     detail: {
       path,
       reason,
@@ -187,7 +187,7 @@ async function dependencyCandidate(
     const current = imports.dependencies[name] ?? imports.devDependencies?.[name];
     if (declared !== undefined && (!current || current.specifier !== declared))
       conflict(name, 'target manifest and lock differ');
-    // SDK tarballs can have different local paths but must carry identical integrity.
+    // Engine tarballs can have different local paths but must carry identical integrity.
     const integrity = (lock: Lockfile, version: string): unknown => {
       const value = lock.packages?.[`${name}@${version.split('(')[0]}`] as
         | { resolution?: { integrity?: string } }
@@ -205,7 +205,7 @@ async function dependencyCandidate(
     if (!/^\d+\.\d+\.\d+(?:[-+][^()]*)?(?:\(.*\))?$/.test(entry.version))
       conflict(
         name,
-        'local SDK dependencies need matching target integrity; new dependencies require registry versions',
+        'local Engine dependencies need matching target integrity; new dependencies require registry versions',
       );
     if (current && current.version !== entry.version)
       conflict(name, 'locked dependency versions differ', {

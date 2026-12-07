@@ -2,6 +2,7 @@
 // Usage:
 //   forgeax-v8-host <entry.mjs> [--asset-root <dir>] [--data-root <dir>]
 //                   [--jitless] [--inspect[=<port>]] [--max-workers <N>]
+#include "forgeax_native.h"
 #include "v8_host.h"
 
 #include <csignal>
@@ -24,13 +25,32 @@ void PrintUsage(const char* argv0) {
   std::fprintf(stderr,
                "Usage: %s <entry.mjs> [options]\n"
                "Options:\n"
-               "  --asset-root <dir>   Mount read-only Layer 1 VFS asset directory\n"
-               "  --data-root <dir>    Mount writable Layer 1 atomic data directory\n"
-               "  --jitless            Run V8 in --jitless mode (simulates iOS W^X)\n"
-               "  --inspect[=<port>]   Initialize V8 Inspector session (default port 9229)\n"
-               "  --max-workers <N>    Cap concurrent Multi-Isolate Workers (default 4)\n"
-               "  --present-mode <m>   Swapchain present mode: fifo (default), immediate, mailbox\n",
+               "  --asset-root <dir>         Mount read-only Layer 1 VFS asset directory\n"
+               "  --data-root <dir>          Mount writable Layer 1 atomic data directory\n"
+               "  --jitless                  Run V8 in --jitless mode (simulates iOS W^X)\n"
+               "  --inspect[=<port>]         Initialize V8 Inspector session (default port 9229)\n"
+               "  --max-workers <N>          Cap concurrent Multi-Isolate Workers (default 4)\n"
+               "  --present-mode <m>         Swapchain present mode: fifo (default), immediate, mailbox\n"
+               "  --pipeline-cache-dir <dir> Directory for persisted GPU pipeline caches\n"
+               "  --spirv-pack-path <file>   Path to build-time AOT .spvpack shader library\n"
+               "  --wgsl-harvest-dir <dir>   Development directory for harvested scene WGSL\n"
+               "  --ui-cpu-fallback          Rasterize UI on CPU instead of GPU path\n"
+               "  --trace-pump-ms <ms>       Log event-loop pumps slower than this threshold\n",
                argv0);
+}
+
+std::string EscapeJsonString(const std::string& input) {
+  std::string out;
+  out.reserve(input.size() + 8);
+  for (unsigned char c : input) {
+    if (c == '\\') out += "\\\\";
+    else if (c == '"') out += "\\\"";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else if (c >= 0x20) out.push_back(static_cast<char>(c));
+  }
+  return out;
 }
 
 }  // namespace
@@ -42,6 +62,11 @@ int main(int argc, char** argv) {
   }
 
   std::string entry_path;
+  std::string present_mode;
+  std::string pipeline_cache_dir;
+  std::string spirv_pack_path;
+  std::string wgsl_harvest_dir;
+  bool ui_cpu_fallback = false;
   forgeax::v8host::HostConfig config;
   config.is_worker = false;
   config.max_workers = 4;
@@ -53,6 +78,8 @@ int main(int argc, char** argv) {
       return 0;
     } else if (arg == "--jitless") {
       config.jitless = true;
+    } else if (arg == "--ui-cpu-fallback") {
+      ui_cpu_fallback = true;
     } else if (arg == "--inspect") {
       config.enable_inspector = true;
     } else if (arg.rfind("--inspect=", 0) == 0) {
@@ -73,19 +100,25 @@ int main(int argc, char** argv) {
       int n = std::atoi(arg.c_str() + 14);
       if (n > 0) config.max_workers = static_cast<uint32_t>(n);
     } else if (arg == "--present-mode" && i + 1 < argc) {
-      const char* mode = argv[++i];
-#ifdef _WIN32
-      _putenv_s("FORGEAX_PRESENT_MODE", mode);
-#else
-      setenv("FORGEAX_PRESENT_MODE", mode, 1);
-#endif
+      present_mode = argv[++i];
     } else if (arg.rfind("--present-mode=", 0) == 0) {
-      std::string mode = arg.substr(15);
-#ifdef _WIN32
-      _putenv_s("FORGEAX_PRESENT_MODE", mode.c_str());
-#else
-      setenv("FORGEAX_PRESENT_MODE", mode.c_str(), 1);
-#endif
+      present_mode = arg.substr(15);
+    } else if (arg == "--pipeline-cache-dir" && i + 1 < argc) {
+      pipeline_cache_dir = argv[++i];
+    } else if (arg.rfind("--pipeline-cache-dir=", 0) == 0) {
+      pipeline_cache_dir = arg.substr(21);
+    } else if (arg == "--spirv-pack-path" && i + 1 < argc) {
+      spirv_pack_path = argv[++i];
+    } else if (arg.rfind("--spirv-pack-path=", 0) == 0) {
+      spirv_pack_path = arg.substr(18);
+    } else if (arg == "--wgsl-harvest-dir" && i + 1 < argc) {
+      wgsl_harvest_dir = argv[++i];
+    } else if (arg.rfind("--wgsl-harvest-dir=", 0) == 0) {
+      wgsl_harvest_dir = arg.substr(19);
+    } else if (arg == "--trace-pump-ms" && i + 1 < argc) {
+      config.pump_trace_threshold_ms = std::atof(argv[++i]);
+    } else if (arg.rfind("--trace-pump-ms=", 0) == 0) {
+      config.pump_trace_threshold_ms = std::atof(arg.c_str() + 16);
     } else if (arg == "--") {
       for (int j = i + 1; j < argc; ++j) {
         config.args.emplace_back(argv[j]);
@@ -112,6 +145,52 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[forgeax-v8-host] Missing entry module path.\n");
     PrintUsage(argv[0]);
     return 2;
+  }
+
+  // Development flags reach the runtime as one explicit configuration, not as environment.
+  if (!present_mode.empty() || !pipeline_cache_dir.empty() || !spirv_pack_path.empty() ||
+      !wgsl_harvest_dir.empty() || ui_cpu_fallback) {
+    std::string runtime_config = "{";
+    bool first = true;
+    auto append_sep = [&]() {
+      if (!first) runtime_config += ",";
+      first = false;
+    };
+    if (!present_mode.empty()) {
+      for (char c : present_mode) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_')) {
+          std::fprintf(stderr, "[forgeax-v8-host] Invalid --present-mode: %s\n", present_mode.c_str());
+          return 2;
+        }
+      }
+      append_sep();
+      runtime_config += "\"presentMode\":\"" + present_mode + "\"";
+    }
+    if (!pipeline_cache_dir.empty()) {
+      append_sep();
+      runtime_config += "\"pipelineCacheDir\":\"" + EscapeJsonString(pipeline_cache_dir) + "\"";
+    }
+    if (!spirv_pack_path.empty()) {
+      append_sep();
+      runtime_config += "\"spirvPackPath\":\"" + EscapeJsonString(spirv_pack_path) + "\"";
+    }
+    if (!wgsl_harvest_dir.empty()) {
+      append_sep();
+      runtime_config += "\"wgslHarvestDir\":\"" + EscapeJsonString(wgsl_harvest_dir) + "\"";
+    }
+    if (ui_cpu_fallback) {
+      append_sep();
+      runtime_config += "\"uiCpuFallback\":true";
+    }
+    runtime_config += "}";
+    const ForgeaxByteSlice config_slice = {
+        reinterpret_cast<const uint8_t*>(runtime_config.data()), runtime_config.size()};
+    if (forgeax_runtime_configure(config_slice) != 0) {
+      const ForgeaxByteSlice message = forgeax_native_last_error();
+      std::fprintf(stderr, "[forgeax-v8-host] %.*s\n", static_cast<int>(message.len),
+                   reinterpret_cast<const char*>(message.ptr));
+      return 2;
+    }
   }
 
   std::error_code ec;

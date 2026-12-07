@@ -60,6 +60,18 @@ export interface NativeCooker<P = unknown, I = unknown> {
   readonly timeoutMs?: number;
   /** Stable pre-cook dependency identity required for Pack-level DDC reuse. */
   readonly cacheIdentity?: () => string | Promise<string>;
+  /**
+   * Narrows `cacheIdentity` to the sources one Pack product used. `of` reads that scope
+   * from the product's outputs of this cooker's kind and returns `undefined` when an output
+   * does not name its sources; `identity` is the cache identity for exactly one scope. A
+   * product without a scope keeps the complete `cacheIdentity`.
+   */
+  readonly cacheScope?: {
+    readonly of: (
+      outputs: readonly Pick<NativeCookDraft, 'payload' | 'artifacts'>[],
+    ) => readonly string[] | undefined | Promise<readonly string[] | undefined>;
+    readonly identity: (scope: readonly string[]) => string | Promise<string>;
+  };
   readonly discover?: (input: unknown) => I | Promise<I>;
   cook(input: I, context?: NativeCookContext): NativeCookDraft<P> | Promise<NativeCookDraft<P>>;
 }

@@ -541,11 +541,6 @@ test('source-only CI planner Focus skips package preparation and keeps every ass
     assert.deepEqual(plan.args, ['--test', selector]);
     assert.equal(focusBuildArgs(plan), undefined);
   }
-  const sdkCandidate = 'scripts/forgeax/__tests__/sdk-candidate-native-inputs.test.mjs';
-  assert.deepEqual(focusPlan('node', sdkCandidate), {
-    args: ['--test', sdkCandidate],
-    sourceOnly: true,
-  });
   assert.deepEqual(
     focusBuildArgs(focusPlan('node', 'scripts/ci/__tests__/rapier-release-payload.test.mjs')),
     ['scripts/build.mjs', '--packages-only'],

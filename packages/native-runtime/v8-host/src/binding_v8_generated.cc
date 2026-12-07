@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x495b29960caa1f3b
+// ABI_HASH: 0x109ca7a77bd3d621
 
 #include "binding_v8_generated.h"
 #include "forgeax_native.h"
@@ -140,6 +140,21 @@ void V8_runtime_features_json(const v8::FunctionCallbackInfo<v8::Value>& args) {
   args.GetReturnValue().Set(js_str);
 }
 
+void V8_runtime_configure(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  std::string s_config_json;
+  if (!args[0]->IsNullOrUndefined()) {
+    v8::String::Utf8Value utf8(isolate, args[0]);
+    if (*utf8) s_config_json.assign(*utf8, static_cast<size_t>(utf8.length()));
+  }
+  ForgeaxByteSlice a_config_json{reinterpret_cast<const uint8_t*>(s_config_json.data()), s_config_json.size()};
+  int32_t rc = forgeax_runtime_configure(a_config_json);
+  if (rc != 0) { ThrowLastNativeError(isolate, "runtime_configure"); return; }
+}
+
 void V8_kernel_create(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* isolate = args.GetIsolate();
   v8::HandleScope scope(isolate);
@@ -198,7 +213,7 @@ void V8_kernel_dispose(const v8::FunctionCallbackInfo<v8::Value>& args) {
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_dispose"); return; }
 }
 
-void V8_kernel_poll_window_events_json(const v8::FunctionCallbackInfo<v8::Value>& args) {
+void V8_kernel_poll_window_events(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* isolate = args.GetIsolate();
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
@@ -206,14 +221,9 @@ void V8_kernel_poll_window_events_json(const v8::FunctionCallbackInfo<v8::Value>
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_kernel_poll_window_events_json(a_kernel, &out_val);
-  if (rc != 0) { ThrowLastNativeError(isolate, "kernel_poll_window_events_json"); return; }
-  v8::Local<v8::String> js_str = v8::String::Empty(isolate);
-  if (out_val.ptr && out_val.len > 0) {
-    js_str = v8::String::NewFromUtf8(isolate, reinterpret_cast<const char*>(out_val.ptr), v8::NewStringType::kNormal, static_cast<int>(out_val.len)).ToLocalChecked();
-  }
-  if (out_val.release_ctx) forgeax_native_bytes_release(out_val.release_ctx);
-  args.GetReturnValue().Set(js_str);
+  int32_t rc = forgeax_kernel_poll_window_events(a_kernel, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "kernel_poll_window_events"); return; }
+  args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
 
 void V8_kernel_resize_window(const v8::FunctionCallbackInfo<v8::Value>& args) {
@@ -1579,11 +1589,12 @@ bool InstallGeneratedBindings(v8::Isolate* isolate, v8::Local<v8::Context> conte
   target->Set(context, v8::String::NewFromUtf8Literal(isolate, "abiVersion"), v8::Integer::NewFromUnsigned(isolate, FORGEAX_NATIVE_ABI_VERSION)).Check();
   if (!bind("runtimeVersion", V8_runtime_version)) return false;
   if (!bind("runtimeFeaturesJson", V8_runtime_features_json)) return false;
+  if (!is_worker && !bind("runtimeConfigure", V8_runtime_configure)) return false;
   if (!is_worker && !bind("kernelCreate", V8_kernel_create)) return false;
   if (!is_worker && !bind("kernelCreateOffscreen", V8_kernel_create_offscreen)) return false;
   if (!is_worker && !bind("kernelImportOffscreenTexture", V8_kernel_import_offscreen_texture)) return false;
   if (!is_worker && !bind("kernelDispose", V8_kernel_dispose)) return false;
-  if (!is_worker && !bind("kernelPollWindowEventsJson", V8_kernel_poll_window_events_json)) return false;
+  if (!is_worker && !bind("kernelPollWindowEvents", V8_kernel_poll_window_events)) return false;
   if (!is_worker && !bind("kernelResizeWindow", V8_kernel_resize_window)) return false;
   if (!is_worker && !bind("kernelWindowFactsJson", V8_kernel_window_facts_json)) return false;
   if (!is_worker && !bind("kernelSetWindowFullscreen", V8_kernel_set_window_fullscreen)) return false;

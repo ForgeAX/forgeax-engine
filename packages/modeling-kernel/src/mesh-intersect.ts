@@ -1,6 +1,6 @@
 import type { RustEditMesh } from './edit-mesh';
-import { readLastBlobBytes, requireWasm, stageBytes } from './ffi-codec';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { invokeModelingRpcRaw, prependU32, prependU64 } from './protocol';
+import { err, KernelError, type KernelResult, ok } from './result';
 
 // ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/mesh_intersect.rs) ----
 
@@ -158,13 +158,12 @@ export function rustMeshFaceContacts(
   fxem: Uint8Array,
   options: RustFaceContactsOptions,
 ): KernelResult<RustFaceContactsResult> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const packet = encodeFaceContactsPayload(fxem, options);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_mesh_intersect_face_contacts(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(decodeFaceContactsBlob(readLastBlobBytes(wasm)));
+  const res = invokeModelingRpcRaw(
+    'rpc.intersect.face_contacts',
+    encodeFaceContactsPayload(fxem, options),
+  );
+  if (!res.ok) return res;
+  return ok(decodeFaceContactsBlob(res.value));
 }
 
 /** Exact face contacts directly on a retained `RustEditMesh` handle (zero FXEM roundtrip). */
@@ -173,12 +172,13 @@ export function rustMeshHandleFaceContacts(
   options?: Partial<RustFaceContactsOptions>,
 ): KernelResult<RustFaceContactsResult> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
-  const packet = encodeHandleFaceContactsPayload(options);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_mesh_handle_face_contacts(mesh.rawHandle, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(decodeFaceContactsBlob(readLastBlobBytes(wasm)));
+  const res = invokeModelingRpcRaw(
+    'rpc.intersect.handle_face_contacts',
+    prependU64(mesh.rawHandle, encodeHandleFaceContactsPayload(options)),
+    mesh.wasm,
+  );
+  if (!res.ok) return res;
+  return ok(decodeFaceContactsBlob(res.value));
 }
 
 // ---- 2. Contact Pairs -------------------------------------------------------
@@ -237,13 +237,12 @@ export function rustMeshContactPairs(
   faces: ReadonlySet<number> | readonly number[],
   tolerance: number,
 ): KernelResult<[number, number][]> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const packet = encodeContactPairsPayload(fxem, toFaceList(faces), tolerance);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_mesh_intersect_contact_pairs(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(decodeContactPairsBlob(readLastBlobBytes(wasm)));
+  const res = invokeModelingRpcRaw(
+    'rpc.intersect.contact_pairs',
+    encodeContactPairsPayload(fxem, toFaceList(faces), tolerance),
+  );
+  if (!res.ok) return res;
+  return ok(decodeContactPairsBlob(res.value));
 }
 
 /** Deterministic sorted face contact pairs directly on a retained `RustEditMesh` handle. */
@@ -252,12 +251,13 @@ export function rustMeshHandleContactPairs(
   options?: RustContactPairsOptions,
 ): KernelResult<[number, number][]> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
-  const packet = encodeHandleContactPairsPayload(options);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_mesh_handle_contact_pairs(mesh.rawHandle, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(decodeContactPairsBlob(readLastBlobBytes(wasm)));
+  const res = invokeModelingRpcRaw(
+    'rpc.intersect.handle_contact_pairs',
+    prependU64(mesh.rawHandle, encodeHandleContactPairsPayload(options)),
+    mesh.wasm,
+  );
+  if (!res.ok) return res;
+  return ok(decodeContactPairsBlob(res.value));
 }
 
 // ---- 3. Edge Components -----------------------------------------------------
@@ -287,21 +287,21 @@ function decodeEdgeComponentsBlob(blob: Uint8Array): RustEdgeComponents {
 
 /** Edge-connected face components and closedness flags of an FXEM v1 mesh snapshot. */
 export function rustMeshEdgeComponents(fxem: Uint8Array): KernelResult<RustEdgeComponents> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const ptr = stageBytes(wasm, fxem);
-  const status = wasm.mk_mesh_intersect_edge_components(ptr, fxem.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(decodeEdgeComponentsBlob(readLastBlobBytes(wasm)));
+  const res = invokeModelingRpcRaw('rpc.intersect.edge_components', fxem);
+  if (!res.ok) return res;
+  return ok(decodeEdgeComponentsBlob(res.value));
 }
 
 /** Edge-connected face components and closedness flags directly on a retained `RustEditMesh` handle. */
 export function rustMeshHandleEdgeComponents(mesh: RustEditMesh): KernelResult<RustEdgeComponents> {
   if (mesh.isDisposed) return disposedMeshError();
-  const wasm = mesh.wasm;
-  const status = wasm.mk_mesh_handle_edge_components(mesh.rawHandle);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(decodeEdgeComponentsBlob(readLastBlobBytes(wasm)));
+  const res = invokeModelingRpcRaw(
+    'rpc.intersect.handle_edge_components',
+    prependU64(mesh.rawHandle),
+    mesh.wasm,
+  );
+  if (!res.ok) return res;
+  return ok(decodeEdgeComponentsBlob(res.value));
 }
 
 // ---- 4. Single & Batch Triangle / Point-Triangle Queries --------------------
@@ -340,12 +340,9 @@ function runTriangleContactBatchOp(
 ): KernelResult<RustMeshContact[]> {
   const encoded = encodeTriangleContactBatch(queries);
   if (!encoded.ok) return encoded;
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const ptr = stageBytes(wasm, encoded.value);
-  const status = wasm.mk_mesh_intersect_triangles(opId, ptr, encoded.value.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(decodeContactTags(readLastBlobBytes(wasm)));
+  const res = invokeModelingRpcRaw('rpc.intersect.triangles', prependU32(opId, encoded.value));
+  if (!res.ok) return res;
+  return ok(decodeContactTags(res.value));
 }
 
 function runSingleTriangleContactOp(
@@ -368,6 +365,13 @@ export function rustTriangleContact(
   return runSingleTriangleContactOp(OP_TRIANGLE_CONTACT, t1, t2, tolerance);
 }
 
+/** Batch exact contact classification for pairs of vertex-disjoint triangles. */
+export function rustTriangleContactBatch(
+  queries: readonly RustTriangleContactQuery[],
+): KernelResult<RustMeshContact[]> {
+  return runTriangleContactBatchOp(OP_TRIANGLE_CONTACT, queries);
+}
+
 /** Contact beyond the shared corner (vertex 0) of two triangles sharing one vertex. */
 export function rustCornerContact(
   t1: readonly RustMeshVec3[],
@@ -377,6 +381,13 @@ export function rustCornerContact(
   return runSingleTriangleContactOp(OP_CORNER_CONTACT, t1, t2, tolerance);
 }
 
+/** Batch corner-contact classification for pairs of triangles sharing vertex 0. */
+export function rustCornerContactBatch(
+  queries: readonly RustTriangleContactQuery[],
+): KernelResult<RustMeshContact[]> {
+  return runTriangleContactBatchOp(OP_CORNER_CONTACT, queries);
+}
+
 /** Contact beyond a shared edge of two triangles. */
 export function rustEdgeContact(
   t1: readonly RustMeshVec3[],
@@ -384,6 +395,13 @@ export function rustEdgeContact(
   tolerance = 0,
 ): KernelResult<RustMeshContact> {
   return runSingleTriangleContactOp(OP_EDGE_CONTACT, t1, t2, tolerance);
+}
+
+/** Batch edge-contact classification for pairs of triangles sharing an edge. */
+export function rustEdgeContactBatch(
+  queries: readonly RustTriangleContactQuery[],
+): KernelResult<RustMeshContact[]> {
+  return runTriangleContactBatchOp(OP_EDGE_CONTACT, queries);
 }
 
 function encodePointTriangleBatch(
@@ -418,16 +436,12 @@ export function rustPointTriangleDistanceBatch(
 ): KernelResult<Float64Array> {
   const encoded = encodePointTriangleBatch(queries);
   if (!encoded.ok) return encoded;
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const ptr = stageBytes(wasm, encoded.value);
-  const status = wasm.mk_mesh_intersect_triangles(
-    OP_POINT_TRIANGLE_DISTANCE,
-    ptr,
-    encoded.value.byteLength,
+  const res = invokeModelingRpcRaw(
+    'rpc.intersect.triangles',
+    prependU32(OP_POINT_TRIANGLE_DISTANCE, encoded.value),
   );
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(decodeF64Blob(readLastBlobBytes(wasm), queries.length));
+  if (!res.ok) return res;
+  return ok(decodeF64Blob(res.value, queries.length));
 }
 
 /** Euclidean distance from point `p` to closed triangle `t`. */

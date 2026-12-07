@@ -634,7 +634,7 @@ export interface BakeGroupReport {
   /** Base samples (texel samples or vertices) of the group. */
   readonly samples: number;
   /**
-   * Samples per normal-decision outcome: cage ray accepted, rescued by the
+   * Samples per normal-decision outcome (bake-ts `Baker.find`): cage ray accepted, rescued by the
    * base-normal ray, rescued by the bounded extended search, or flat (no facing detail: base normal).
    * They partition `samples`.
    */

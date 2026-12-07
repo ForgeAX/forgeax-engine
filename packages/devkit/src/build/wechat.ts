@@ -76,7 +76,7 @@ async function consumeStartupPresentation(outDir: string): Promise<{
   };
 }
 
-/** Native package preparation consumes the same SDK-owned payloads as public source builds. */
+/** Native package preparation consumes the same Engine-owned payloads as public source builds. */
 export async function prepareWechatBuild(
   facts: ProjectFacts,
   generated: string,
@@ -185,7 +185,7 @@ export async function ensureReady() { await bindings.nativeWgpuReady(); return b
         '@forgeax/engine',
         resolve(facts.root, 'package.json'),
       );
-      // SDK native owners may be nested dependencies of the selected umbrella.
+      // Engine native owners may be nested dependencies of the selected umbrella.
       const wgpuRoot = dirname(await packageManifest('@forgeax/engine-wgpu-wasm', engineManifest));
       const payloads = await Promise.all(
         nativeWasmPackages(physics).map(async (part) => ({

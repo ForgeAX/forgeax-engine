@@ -1,5 +1,5 @@
-import { align8, readLastBlobBytes, requireWasm, stageBytes } from './ffi-codec';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { invokeModelingRpcRaw, WireEncoder } from './protocol';
+import { err, KernelError, type KernelResult, ok } from './result';
 
 const TEX_PACK_FLAG_SRGB = 1 << 0;
 const TEX_PACK_FLAG_WANT_MIPS = 1 << 1;
@@ -146,8 +146,6 @@ export function rustTexPackFloat32(
   values: Float32Array,
   options: RustTexPackFloat32Options = {},
 ): KernelResult<RustTexPackResult> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
   const srgb = options.srgb ?? false;
   const wantMips = options.wantMips ?? true;
   const content = options.content ?? 'color';
@@ -155,12 +153,16 @@ export function rustTexPackFloat32(
     (srgb ? TEX_PACK_FLAG_SRGB : 0) |
     (wantMips ? TEX_PACK_FLAG_WANT_MIPS : 0) |
     (contentKindId(content) << TEX_PACK_CONTENT_SHIFT);
-  const raw = new Uint8Array(values.buffer, values.byteOffset, values.byteLength);
-  const ptr = stageBytes(wasm, raw);
-  const status = wasm.mk_tex_pack_f32(width >>> 0, height >>> 0, ptr, raw.byteLength, flags >>> 0);
-  if (status < 0) return err(readKernelError(wasm, 'mk_tex_pack_f32 failed'));
+  const req = new WireEncoder(12 + values.byteLength)
+    .u32(width >>> 0)
+    .u32(height >>> 0)
+    .u32(flags >>> 0)
+    .typedArray(values)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.tex.pack_f32', req);
+  if (!res.ok) return res;
   return ok({
-    data: readLastBlobBytes(wasm),
+    data: res.value,
     levelCount: countMipLevels(width, height, wantMips),
   });
 }
@@ -172,34 +174,22 @@ export function rustTexMipChain(
   level0Rgba8: Uint8Array,
   options: RustTexMipChainOptions,
 ): KernelResult<RustTexMipChainResult> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
   const norm = options.normalLevel0;
-  const rgbaLen = level0Rgba8.byteLength;
-  const normLen = norm?.byteLength ?? 0;
-  const totalStage = align8(rgbaLen) + normLen + 16;
-  const basePtr = align8(wasm.mk_scratch_ensure(totalStage));
-  const mem = new Uint8Array(wasm.memory.buffer);
-  const rgbaPtr = rgbaLen > 0 ? basePtr : 0;
-  if (rgbaLen > 0) mem.set(level0Rgba8, rgbaPtr);
-  const normPtr = normLen > 0 ? basePtr + align8(rgbaLen) : 0;
-  if (norm !== undefined && normLen > 0) mem.set(norm, normPtr);
-
+  const hasNorm = norm !== undefined && norm.byteLength > 0;
   const flags = options.srgb ? TEX_MIP_FLAG_SRGB : 0;
   const cutoff = options.alphaCutoff ?? 0.5;
-  const status = wasm.mk_tex_mip_chain(
-    width >>> 0,
-    height >>> 0,
-    mipLayoutId(options.layout),
-    flags,
-    cutoff,
-    rgbaPtr,
-    rgbaLen,
-    normPtr,
-    normLen,
-  );
-  if (status < 0) return err(readKernelError(wasm, 'mk_tex_mip_chain failed'));
-  return decodeMipChainBlob(readLastBlobBytes(wasm));
+  const enc = new WireEncoder(32 + level0Rgba8.byteLength + (norm?.byteLength ?? 0))
+    .u32(width >>> 0)
+    .u32(height >>> 0)
+    .u32(mipLayoutId(options.layout))
+    .u32(flags)
+    .f64(cutoff)
+    .blob(level0Rgba8)
+    .u8(hasNorm ? 1 : 0);
+  if (hasNorm) enc.blob(norm);
+  const res = invokeModelingRpcRaw('rpc.tex.mip_chain', enc.finish());
+  if (!res.ok) return res;
+  return decodeMipChainBlob(res.value);
 }
 
 /** Pack single-channel `Float32Array` values into little-endian `r16unorm` bytes with optional mips. */
@@ -209,20 +199,16 @@ export function rustTexR16Mips(
   values: Float32Array,
   wantMips = true,
 ): KernelResult<RustTexPackResult> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const raw = new Uint8Array(values.buffer, values.byteOffset, values.byteLength);
-  const ptr = stageBytes(wasm, raw);
-  const status = wasm.mk_tex_r16_mips(
-    width >>> 0,
-    height >>> 0,
-    ptr,
-    raw.byteLength,
-    wantMips ? 1 : 0,
-  );
-  if (status < 0) return err(readKernelError(wasm, 'mk_tex_r16_mips failed'));
+  const req = new WireEncoder(12 + values.byteLength)
+    .u32(width >>> 0)
+    .u32(height >>> 0)
+    .u32(wantMips ? 1 : 0)
+    .typedArray(values)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.tex.r16_mips', req);
+  if (!res.ok) return res;
   return ok({
-    data: readLastBlobBytes(wasm),
+    data: res.value,
     levelCount: countMipLevels(width, height, wantMips),
   });
 }
@@ -235,21 +221,17 @@ export function rustTexNormalFromHeight(
   strength: number,
   wantMips = true,
 ): KernelResult<RustTexPackResult> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const raw = new Uint8Array(heights.buffer, heights.byteOffset, heights.byteLength);
-  const ptr = stageBytes(wasm, raw);
-  const status = wasm.mk_tex_normal_from_height(
-    width >>> 0,
-    height >>> 0,
-    ptr,
-    raw.byteLength,
-    strength,
-    wantMips ? 1 : 0,
-  );
-  if (status < 0) return err(readKernelError(wasm, 'mk_tex_normal_from_height failed'));
+  const req = new WireEncoder(20 + heights.byteLength)
+    .u32(width >>> 0)
+    .u32(height >>> 0)
+    .f64(strength)
+    .u32(wantMips ? 1 : 0)
+    .typedArray(heights)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.tex.normal_from_height', req);
+  if (!res.ok) return res;
   return ok({
-    data: readLastBlobBytes(wasm),
+    data: res.value,
     levelCount: countMipLevels(width, height, wantMips),
   });
 }
@@ -258,20 +240,17 @@ export function rustTexNormalFromHeight(
 export function rustTexStudioEnvF16(
   options: RustTexStudioEnvOptions = {},
 ): KernelResult<RustTexStudioEnvResult> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
   const width = options.width ?? 256;
   const height = Math.max(1, Math.floor(width / 2));
-  const payload = new Uint8Array(28);
-  const view = new DataView(payload.buffer);
-  view.setUint32(0, width >>> 0, true);
-  view.setFloat64(4, options.softbox ?? 6, true);
-  view.setFloat64(12, options.wall ?? 0.35, true);
-  view.setFloat64(20, options.floor ?? 0.06, true);
-  const ptr = stageBytes(wasm, payload);
-  const status = wasm.mk_tex_studio_env_f16(ptr, payload.byteLength);
-  if (status < 0) return err(readKernelError(wasm, 'mk_tex_studio_env_f16 failed'));
-  return ok({ width, height, data: readLastBlobBytes(wasm) });
+  const payload = new WireEncoder(28)
+    .u32(width >>> 0)
+    .f64(options.softbox ?? 6)
+    .f64(options.wall ?? 0.35)
+    .f64(options.floor ?? 0.06)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.tex.studio_env_f16', payload);
+  if (!res.ok) return res;
+  return ok({ width, height, data: res.value });
 }
 
 /** Supersampled scanline even-odd coverage rasterizer returning `Float32Array` per texel. */
@@ -280,21 +259,18 @@ export function rustTexCoverage(
   height: number,
   input: RustTexCoverageInput,
 ): KernelResult<Float32Array> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
   const payload = encodeCoveragePayload(input);
-  const ptr = stageBytes(wasm, payload);
   const supersample = Math.max(1, Math.floor(input.supersample ?? 4));
-  const status = wasm.mk_tex_coverage(
-    width >>> 0,
-    height >>> 0,
-    supersample >>> 0,
-    ptr,
-    payload.byteLength,
-  );
-  if (status < 0) return err(readKernelError(wasm, 'mk_tex_coverage failed'));
-  const bytes = readLastBlobBytes(wasm);
-  return ok(new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4));
+  const req = new WireEncoder(12 + payload.byteLength)
+    .u32(width >>> 0)
+    .u32(height >>> 0)
+    .u32(supersample >>> 0)
+    .bytes(payload)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.tex.coverage', req);
+  if (!res.ok) return res;
+  const copy = res.value.slice();
+  return ok(new Float32Array(copy.buffer, 0, copy.byteLength / 4));
 }
 
 /** O(W * H) separable prefix-sum centered box blur on a `Float32Array` raster. */
@@ -304,12 +280,14 @@ export function rustTexBoxBlur(
   radius: number,
   src: Float32Array,
 ): KernelResult<Float32Array> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const raw = new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
-  const ptr = stageBytes(wasm, raw);
-  const status = wasm.mk_tex_box_blur(width >>> 0, height >>> 0, radius >>> 0, ptr, raw.byteLength);
-  if (status < 0) return err(readKernelError(wasm, 'mk_tex_box_blur failed'));
-  const bytes = readLastBlobBytes(wasm);
-  return ok(new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4));
+  const req = new WireEncoder(12 + src.byteLength)
+    .u32(width >>> 0)
+    .u32(height >>> 0)
+    .u32(radius >>> 0)
+    .typedArray(src)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.tex.box_blur', req);
+  if (!res.ok) return res;
+  const copy = res.value.slice();
+  return ok(new Float32Array(copy.buffer, 0, copy.byteLength / 4));
 }

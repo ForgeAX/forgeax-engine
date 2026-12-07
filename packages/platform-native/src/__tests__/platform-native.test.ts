@@ -6,17 +6,19 @@ import { deserialize, serialize } from 'node:v8';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
-  createNativeIndexedDB,
-  createNativeOpfsStorage,
   createNativePlatform,
   createV8HostSpi,
-  installNativeGlobals,
   NativeBridge,
-  NativeLocalStorage,
   NativeWorkerPool,
   type V8HostGlobals,
 } from '../index.js';
 import { createNodeHostSpi } from '../node-host-spi.js';
+import {
+  createNativeIndexedDB,
+  createNativeOpfsStorage,
+  installNativeGlobals,
+  NativeLocalStorage,
+} from '../web-compat.js';
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 

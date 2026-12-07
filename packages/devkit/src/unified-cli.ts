@@ -285,12 +285,18 @@ export async function runUnifiedCli(
         ? compactCliResult(result, { root: parsed.root, args, tree: parsed.tree })
         : result;
     rawCommand = parsed.path.join(' ');
-    // Owner controls do their own source scan and must also work on broken projects.
+    // Project commands cost a scan of every project source. Owner controls do their own
+    // scan and must also work on broken projects; a complete built-in command path
+    // cannot name a project command. Only help and other paths pay for discovery.
     client = await createToolClient({
       projectRoot,
       context: startup.context,
-      ...(isOwnerControl(parsed) ? { projectDiscovery: async () => [] } : {}),
+      projectDiscovery: async () => [],
     });
+    if (!isOwnerControl(parsed) && !namesBuiltinCommand(client, parsed)) {
+      await client.dispose?.().catch(() => {});
+      client = await createToolClient({ projectRoot, context: startup.context });
+    }
     if (parsed.helpRequested)
       return present({
         ok: true,
@@ -341,6 +347,14 @@ export async function runUnifiedCli(
   }
 }
 
+/** True when the tokens are a built-in command, with positionals only where it declares them. */
+function namesBuiltinCommand(builtins: ToolClient, parsed: ParsedCli): boolean {
+  if (parsed.helpRequested || parsed.args.help === true || parsed.path.length === 0) return false;
+  const { path, leaf } = resolveInvocation(builtins, parsed.path);
+  if (leaf === undefined) return false;
+  return path.length === parsed.path.length || positionalNames.has(path.join(' '));
+}
+
 /** The longest command prefix owns the remaining positional inputs. */
 function resolveInvocation(client: ToolClient, tokens: readonly string[]) {
   for (let length = tokens.length; length > 0; length--) {
@@ -362,7 +376,6 @@ const positionalNames = new Map<string, readonly string[]>([
   ['asset inspect', ['subject']],
   ['asset resolve', ['subject']],
   ['project new', ['root']],
-  ['sdk install', ['root']],
   ['project play', ['script']],
   ['project engine use-local', ['path']],
   ...discoverRhiDebugOperations()

@@ -74,8 +74,7 @@ API 细节交给各自的技能：`forgeax-engine-render-pipeline`（相机、�
 - 再加一个**高处**视角（从 50 米以上向下看）和一个**掠射**视角（水面或平地上方一米），
   都放在远离玩家出生点的地方。细节层次、可见性和雾都与视角有关：通过游戏相机看正确的场景，
   在 150 米外可能是错的，而游戏相机要等玩家走到那里才会暴露。
-- 打开每一张 PNG。`findings: []` 只表示画面不是纯色、没有渲染器错误；天空正确而地形全黑
-  的画面同样能通过。
+- 打开每一张 PNG。look 成功只表示截到了一帧；天空正确而地形全黑的画面同样是一次成功的 look。
 - 先回答 `forgeax-engine-authoring` 里的视觉自查，再回答下面的[质量标准](#质量标准)。
 
 ### 帧率
@@ -218,7 +217,7 @@ alpha 遮罩**面片**：
 - **材质：** `Materials.standard({ baseColorTexture, alphaCutoff, alphaMode: 'opaque',
   roughness: 0.9, specular: 0.25, renderState: { cullMode: 'none' } })`。不写
   `alphaMode: 'opaque'` 时，贴图的 alpha 会保留在输出里，画布在这些位置变成半透明，后面的页面
-  透出来：在白色页面上枝叶就是白的，而 `dev pick` 报告的 HDR 颜色仍然正确。用默认高光时，掠射角
+  透出来：在白色页面上枝叶就是白的，而 `dev look --samples` 报告的 HDR 颜色仍然正确。用默认高光时，掠射角
   看到的枝叶会镜面反射天空，森林发蓝灰。
 - **面片：** 每根枝条一条先上扬再下垂的带子，两到三段；再加一条绕枝条轴线滚转的带子，让枝条
   从侧面看有体积。沿渐细的树干一轮一轮排布，底部最长、最下垂。
@@ -281,7 +280,7 @@ console.log(result.ok ? Object.keys(result.value).length : result.error);
 是黑的。用测量代替目测：
 
 ```bash
-pnpm exec forgeax dev pick --x <px> --y <px> --json   # value.hdr.luminance，色调映射之前
+pnpm exec forgeax dev look --samples '[[<px>,<py>],[<px>,<py>]]' --json   # views[].samples[].hdr.luminance，色调映射之前
 ```
 
 在阳光下和阴影里各取同一种材质。日光照片的比值大约在 1:6 到 1:8。超过 1:12 阴影就会
@@ -373,7 +372,7 @@ pnpm exec forgeax dev pick --x <px> --y <px> --json   # value.hdr.luminance，�
 | 开雾时水面是纯白或雾色 | 在 Engine 提交 "Bind the frame atmosphere to the single-layer medium colour pass" 之前，水面 pass 用白色的后备天空计算雾 | 更新 Engine；要确认，把该 pass 的大气绑定与主 pass 对比 |
 | 带 LOD 的实例化网格在 TAA 下、远离出生点处出现天空色或黑色的洞 | 在 Engine 提交 "Draw cooked Standard materials in the GPU depth-and-velocity prepass" 之前，预深度画的是 LOD0，而颜色 pass 画的是所选层级 | 更新 Engine |
 | `rhi timing` 对每个 pass 都报告相同的几毫秒 | 有别的进程在使用 GPU | 用对照比较；只有 `valid` 为 true 时才给 pass 计时 |
-| alpha 测试的面片渲染成白色，而 `dev pick` 报告的 HDR 颜色正常 | 材质在输出里保留贴图 alpha（默认行为，与 Three.js 一致），画布因此半透明，页面透了出来 | 材质上写 `alphaMode: 'opaque'` |
+| alpha 测试的面片渲染成白色，而 `dev look --samples` 报告的 HDR 颜色正常 | 材质在输出里保留贴图 alpha（默认行为，与 Three.js 一致），画布因此半透明，页面透了出来 | 材质上写 `alphaMode: 'opaque'` |
 | 远处的树只剩杆子和几片枝叶 | 生成的 LOD 删掉了整张面片，或遮罩在 mip 里丢了覆盖率 | 自己写 LOD 链；把 `alphaCutoff` 传给 `textureFrom` |
 | 室内整体发白、发平 | 没有 `Atmosphere` 的 `Skylight {}` 是白色环境 | `Skylight: { intensity: 0, ambientIrradiance }` |
 | `triplanar` 材质在盒体上被拉伸，或在生成的网格上是纯色 | 在 Engine 提交 "Honour triplanar and object-space normals in cooked Standard materials" 之前，Pack 里烘焙的 Standard 材质按网格 UV 采样 | 更新 Engine；生成网格时不要写入恒定的 UV |

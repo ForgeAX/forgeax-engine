@@ -12,26 +12,47 @@ import type { BindingSetId, ShaderProgramId } from '../../handles.js';
 import { kernelMat4Invert } from '../math.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
 
+/** Bodies one frame can resolve; further bodies are reported by the owner that publishes them. */
+export const MAX_WATER_ADVANCED_BODIES = 8;
+/** Waves of a body the pass evaluates: the largest of those its surface is drawn with. */
+export const MAX_WATER_ADVANCED_WAVES = 4;
+/** Numbers per wave in `WaterAdvancedBody.waves`. */
+export const WATER_ADVANCED_WAVE_FLOATS = 5;
+// bounds, surface, flow, then two vec4 a wave.
+const BODY_FLOATS = 12 + MAX_WATER_ADVANCED_WAVES * 8;
+const BODIES_OFFSET = 36;
+
 function buildWaterAdvancedWgsl(msaaDepth: boolean): string {
   const depthType = msaaDepth ? 'texture_depth_multisampled_2d' : 'texture_depth_2d';
   const depthDims = msaaDepth
     ? 'vec2<i32>(textureDimensions(t_depth))'
     : 'vec2<i32>(textureDimensions(t_depth, 0))';
   return /* wgsl */ `
+struct WaterAdvBody {
+  // xy: boundsMinXZ, zw: boundsMaxXZ
+  bounds_xz: vec4<f32>,
+  // x: surface level y, y: wave amplitude, z: wave count
+  surface: vec4<f32>,
+  // xy: flow velocity in XZ, m/s
+  flow: vec4<f32>,
+  // Two rows a wave: (direction x, z, amplitude m, wavenumber 1/m), (angular speed 1/s, 0, 0, 0).
+  waves: array<vec4<f32>, ${MAX_WATER_ADVANCED_WAVES * 2}>,
+};
+
 struct WaterAdvUniforms {
   inv_view_proj: mat4x4<f32>,
-  // xyz: camera world pos, w: waterLevelY
+  // xyz: camera world pos, w: body count
   cam_water: vec4<f32>,
   // xyz: Beer-Lambert absorption rgb, w: elapsedTime
   abs_time: vec4<f32>,
   // xyz: underwater/deep scatter color, w: causticsIntensity
   scatter_caustics: vec4<f32>,
-  // x: foamIntensity, y: waveAmplitude, z: waveFrequency, w: meniscusBand
+  // x: foamIntensity, y: unused, z: unused, w: meniscusBand
   wave_foam: vec4<f32>,
-  // xy: boundsMinXZ, zw: boundsMaxXZ
-  bounds_xz: vec4<f32>,
   // xyz: toward-sun dir, w: enabled (1 or 0)
   sun_enabled: vec4<f32>,
+  // Bodies in overlap order; a point belongs to the first body whose bounds contain it.
+  bodies: array<WaterAdvBody, ${MAX_WATER_ADVANCED_BODIES}>,
 };
 
 struct VsOut {
@@ -49,19 +70,59 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
 @group(0) @binding(1) var t_color: texture_2d<f32>;
 @group(0) @binding(2) var t_depth: ${depthType};
 
-fn eval_wave_height(xz: vec2<f32>, t: f32, amp: f32, freq: f32) -> f32 {
-  let p = xz * freq;
-  let w1 = sin(dot(p, vec2<f32>(0.85, 0.52)) * 1.4 + t * 1.6);
-  let w2 = sin(dot(p, vec2<f32>(-0.46, 0.89)) * 2.3 - t * 2.1);
-  let w3 = sin(dot(p, vec2<f32>(0.29, -0.96)) * 3.7 + t * 2.8);
-  return (w1 * 0.5 + w2 * 0.32 + w3 * 0.18) * amp;
+// Height of a body's surface above its level: the body's own waves, in the phase convention of
+// the surface that is drawn. The Gerstner sideways shift is left out.
+fn eval_wave_height(body: i32, xz: vec2<f32>, t: f32) -> f32 {
+  let count = i32(u_water.bodies[body].surface.z);
+  var height = 0.0;
+  for (var i = 0; i < count; i += 1) {
+    let a = u_water.bodies[body].waves[i * 2];
+    let b = u_water.bodies[body].waves[i * 2 + 1];
+    height += a.z * cos(dot(xz, a.xy) * a.w - b.x * t);
+  }
+  return height;
 }
 
-fn eval_caustics(wp: vec3<f32>, sun_dir: vec3<f32>, t: f32) -> f32 {
-  let proj = wp.xz - sun_dir.xz * (wp.y / max(abs(sun_dir.y), 0.25));
+// How much the body's waves concentrate sunlight at a depth below a surface point: the inverse
+// of the area change of the refracted ray map, det(I + depth * n * H), H the height's Hessian.
+fn eval_wave_focus(body: i32, xz: vec2<f32>, t: f32, depth: f32) -> f32 {
+  let count = i32(u_water.bodies[body].surface.z);
+  var hxx = 0.0;
+  var hxz = 0.0;
+  var hzz = 0.0;
+  for (var i = 0; i < count; i += 1) {
+    let a = u_water.bodies[body].waves[i * 2];
+    let b = u_water.bodies[body].waves[i * 2 + 1];
+    let curve = -a.z * a.w * a.w * cos(dot(xz, a.xy) * a.w - b.x * t);
+    hxx += curve * a.x * a.x;
+    hxz += curve * a.x * a.y;
+    hzz += curve * a.y * a.y;
+  }
+  // 1 - 1 / 1.33
+  let e = depth * 0.248;
+  let area = (1.0 + e * hxx) * (1.0 + e * hzz) - e * e * hxz * hxz;
+  return 1.0 / max(abs(area), 0.25);
+}
+
+// Index of the body covering a world XZ position, or -1.
+fn water_body_at(xz: vec2<f32>) -> i32 {
+  let count = i32(u_water.cam_water.w);
+  for (var i = 0; i < count; i += 1) {
+    let b = u_water.bodies[i].bounds_xz;
+    if (xz.x >= b.x && xz.x <= b.z && xz.y >= b.y && xz.y <= b.w) { return i; }
+  }
+  return -1;
+}
+
+// Caustics at a submerged point of a body: a ripple pattern below the scale of the body's waves,
+// carried by its flow, brightened where the waves focus the sun.
+fn eval_caustics(body: i32, wp: vec3<f32>, depth: f32, sun_dir: vec3<f32>, t: f32) -> f32 {
+  let surface_xz = wp.xz + sun_dir.xz * (depth / max(abs(sun_dir.y), 0.25));
+  let proj = surface_xz - u_water.bodies[body].flow.xy * t;
   let a = sin(proj.x * 2.7 + t * 1.9 + sin(proj.y * 2.1 - t * 1.3));
   let b = cos(proj.y * 2.9 - t * 1.7 + cos(proj.x * 2.3 + t * 1.5));
-  return pow(clamp(0.5 + 0.5 * a * b, 0.0, 1.0), 4.0);
+  let detail = pow(clamp(0.5 + 0.5 * a * b, 0.0, 1.0), 4.0);
+  return detail * eval_wave_focus(body, surface_xz, t, depth);
 }
 
 @fragment
@@ -84,19 +145,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let wp = wp_h.xyz / max(abs(wp_h.w), 1e-5);
 
   let cam_pos = u_water.cam_water.xyz;
-  let water_y = u_water.cam_water.w;
   let t = u_water.abs_time.w;
-  let wave_amp = u_water.wave_foam.y;
-  let wave_freq = max(u_water.wave_foam.z, 0.01);
-  let local_surface_y = water_y + eval_wave_height(wp.xz, t, wave_amp, wave_freq);
-  let cam_surface_y = water_y + eval_wave_height(cam_pos.xz, t, wave_amp, wave_freq);
-
-  let inside_bounds =
-    wp.x >= u_water.bounds_xz.x && wp.x <= u_water.bounds_xz.z &&
-    wp.z >= u_water.bounds_xz.y && wp.z <= u_water.bounds_xz.w;
-  let cam_in_bounds =
-    cam_pos.x >= u_water.bounds_xz.x && cam_pos.x <= u_water.bounds_xz.z &&
-    cam_pos.z >= u_water.bounds_xz.y && cam_pos.z <= u_water.bounds_xz.w;
+  // The camera and the shaded point each resolve their own body, so a lake, a river and an
+  // ocean at different elevations keep their own levels in one view.
+  let cam_body = water_body_at(cam_pos.xz);
+  let cam_in_bounds = cam_body >= 0;
+  let cam_surface = u_water.bodies[max(cam_body, 0)].surface;
+  let cam_surface_y = cam_surface.x + eval_wave_height(max(cam_body, 0), cam_pos.xz, t);
+  let point_body = water_body_at(wp.xz);
+  let inside_bounds = point_body >= 0;
+  // Under water the medium is the camera body; a point outside every body is lit through it.
+  let medium_body = max(select(point_body, cam_body, point_body < 0), 0);
+  let surface = u_water.bodies[medium_body].surface;
+  let wave_amp = surface.y;
+  let local_surface_y = surface.x + eval_wave_height(medium_body, wp.xz, t);
 
   var col = base_col.rgb;
   let cam_underwater = cam_in_bounds && (cam_pos.y < cam_surface_y);
@@ -115,7 +177,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let trans = exp(-absorption * min(ray_dist, 80.0));
     if (!is_sky && wp.y < local_surface_y && u_water.scatter_caustics.w > 0.001) {
       let depth_below = max(local_surface_y - wp.y, 0.0);
-      let caustics = eval_caustics(wp, u_water.sun_enabled.xyz, t);
+      let caustics = eval_caustics(medium_body, wp, depth_below, u_water.sun_enabled.xyz, t);
       let c_atten = exp(-depth_below * 0.14) * u_water.scatter_caustics.w;
       col = col + vec3<f32>(0.65, 0.92, 1.0) * caustics * c_atten;
     }
@@ -128,7 +190,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (sub_depth > 0.0 && sub_depth < 18.0) {
       let trans = exp(-max(u_water.abs_time.xyz, vec3<f32>(0.01)) * sub_depth * 0.65);
       if (u_water.scatter_caustics.w > 0.001) {
-        let caustics = eval_caustics(wp, u_water.sun_enabled.xyz, t);
+        let caustics = eval_caustics(medium_body, wp, sub_depth, u_water.sun_enabled.xyz, t);
         let c_atten = exp(-sub_depth * 0.25) * u_water.scatter_caustics.w * 0.55;
         col = col + vec3<f32>(0.6, 0.9, 1.0) * caustics * c_atten;
       }
@@ -154,18 +216,34 @@ export interface WaterAdvancedKernelFeatureOptions {
   readonly enabled?: boolean | undefined;
 }
 
+export interface WaterAdvancedBody {
+  /** Surface level in world meters. */
+  readonly level: number;
+  /** Sets the width of the shore foam band. */
+  readonly waveAmplitude: number;
+  readonly boundsMinXZ: readonly [number, number];
+  readonly boundsMaxXZ: readonly [number, number];
+  /**
+   * The largest waves the body's surface is drawn with, `WATER_ADVANCED_WAVE_FLOATS` numbers
+   * each: direction x, z, amplitude m, wavenumber 1/m, angular speed 1/s. They place the
+   * waterline and focus the caustics. Absent: a flat surface.
+   */
+  readonly waves?: ArrayLike<number> | undefined;
+  /** Waves held in `waves`, at most `MAX_WATER_ADVANCED_WAVES`. */
+  readonly waveCount?: number | undefined;
+  /** Mean flow velocity in XZ, m/s; it carries the caustic ripple pattern. */
+  readonly flowXZ?: readonly [number, number] | undefined;
+}
+
 export interface WaterAdvancedRuntimeParams {
   readonly active: boolean;
-  readonly waterLevel: number;
+  /** Overlap order: the first body whose bounds contain a point owns it. */
+  readonly bodies: readonly WaterAdvancedBody[];
   readonly absorptionRgb?: readonly [number, number, number] | undefined;
   readonly scatterColor?: readonly [number, number, number] | undefined;
   readonly causticsIntensity?: number | undefined;
   readonly foamIntensity?: number | undefined;
-  readonly waveAmplitude?: number | undefined;
-  readonly waveFrequency?: number | undefined;
   readonly meniscusBand?: number | undefined;
-  readonly boundsMinXZ?: readonly [number, number] | undefined;
-  readonly boundsMaxXZ?: readonly [number, number] | undefined;
   readonly sunDirection?: readonly [number, number, number] | undefined;
   /** When true, above-water Beer-Lambert optics and foam are rendered by the SLW water surface mesh, so this pass applies only underwater view attenuation, caustics, and waterline meniscus. */
   readonly aboveWaterSurfaceHandled?: boolean | undefined;
@@ -176,6 +254,42 @@ export interface WaterAdvancedKernelFeatureHandle {
   readonly featureName: string;
   setParams(params: WaterAdvancedRuntimeParams): void;
   dispose(): void;
+}
+
+/** Packs the bodies and their wave trains into the uniform block; returns the body count. */
+function writeWaterAdvancedBodies(
+  uboF32: Float32Array,
+  bodies: readonly WaterAdvancedBody[],
+): number {
+  const bodyCount = Math.min(bodies.length, MAX_WATER_ADVANCED_BODIES);
+  for (let index = 0; index < bodyCount; index++) {
+    const body = bodies[index] as WaterAdvancedBody;
+    const at = BODIES_OFFSET + index * BODY_FLOATS;
+    uboF32[at] = body.boundsMinXZ[0];
+    uboF32[at + 1] = body.boundsMinXZ[1];
+    uboF32[at + 2] = body.boundsMaxXZ[0];
+    uboF32[at + 3] = body.boundsMaxXZ[1];
+    uboF32[at + 4] = body.level;
+    uboF32[at + 5] = body.waveAmplitude;
+    const waveCount = Math.max(
+      0,
+      Math.min(MAX_WATER_ADVANCED_WAVES, Math.trunc(body.waveCount ?? 0)),
+    );
+    uboF32[at + 6] = body.waves === undefined ? 0 : waveCount;
+    uboF32[at + 8] = body.flowXZ?.[0] ?? 0;
+    uboF32[at + 9] = body.flowXZ?.[1] ?? 0;
+    if (body.waves !== undefined)
+      for (let wave = 0; wave < waveCount; wave++) {
+        const from = wave * WATER_ADVANCED_WAVE_FLOATS;
+        const to = at + 12 + wave * 8;
+        uboF32[to] = body.waves[from] ?? 0;
+        uboF32[to + 1] = body.waves[from + 1] ?? 0;
+        uboF32[to + 2] = body.waves[from + 2] ?? 0;
+        uboF32[to + 3] = body.waves[from + 3] ?? 0;
+        uboF32[to + 4] = body.waves[from + 4] ?? 0;
+      }
+  }
+  return bodyCount;
 }
 
 /**
@@ -210,11 +324,11 @@ export function createWaterAdvancedKernelFeature(
   const passShader: ShaderProgramId = shaderRes.value;
   const passMsaaShader: ShaderProgramId = msaaRes.ok ? msaaRes.value : passShader;
 
-  const uboF32 = new Float32Array(40);
+  const uboF32 = new Float32Array(BODIES_OFFSET + MAX_WATER_ADVANCED_BODIES * BODY_FLOATS);
   const uboBytes = new Uint8Array(uboF32.buffer);
   const invVpScratch = new Float32Array(16);
 
-  let params: WaterAdvancedRuntimeParams = { active: false, waterLevel: 0 };
+  let params: WaterAdvancedRuntimeParams = { active: false, bodies: [] };
 
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: featureName,
@@ -239,7 +353,8 @@ export function createWaterAdvancedKernelFeature(
           uboF32[16] = frame.camera.position[0];
           uboF32[17] = frame.camera.position[1];
           uboF32[18] = frame.camera.position[2];
-          uboF32[19] = params.waterLevel;
+          const bodyCount = writeWaterAdvancedBodies(uboF32, params.bodies);
+          uboF32[19] = bodyCount;
           const absRgb = params.absorptionRgb ?? [0.42, 0.14, 0.08];
           uboF32[20] = absRgb[0];
           uboF32[21] = absRgb[1];
@@ -251,21 +366,20 @@ export function createWaterAdvancedKernelFeature(
           uboF32[26] = scat[2];
           uboF32[27] = params.causticsIntensity ?? 0.65;
           uboF32[28] = params.foamIntensity ?? 0.55;
-          uboF32[29] = params.waveAmplitude ?? 0.18;
-          uboF32[30] = params.waveFrequency ?? 0.35;
+          uboF32[29] = 0;
+          uboF32[30] = 0;
           uboF32[31] = params.meniscusBand ?? 0.12;
-          const minXZ = params.boundsMinXZ ?? [-1e5, -1e5];
-          const maxXZ = params.boundsMaxXZ ?? [1e5, 1e5];
-          uboF32[32] = minXZ[0];
-          uboF32[33] = minXZ[1];
-          uboF32[34] = maxXZ[0];
-          uboF32[35] = maxXZ[1];
           const sun = params.sunDirection ?? [0.35, 0.8, 0.45];
           const sLen = Math.hypot(sun[0], sun[1], sun[2]) || 1;
-          uboF32[36] = sun[0] / sLen;
-          uboF32[37] = sun[1] / sLen;
-          uboF32[38] = sun[2] / sLen;
-          uboF32[39] = !params.active ? 0.0 : params.aboveWaterSurfaceHandled === true ? 2.0 : 1.0;
+          uboF32[32] = sun[0] / sLen;
+          uboF32[33] = sun[1] / sLen;
+          uboF32[34] = sun[2] / sLen;
+          uboF32[35] =
+            !params.active || bodyCount === 0
+              ? 0.0
+              : params.aboveWaterSurfaceHandled === true
+                ? 2.0
+                : 1.0;
 
           const slice = res.writeUniform(uboBytes);
           const b = res.beginBindingSet();
@@ -295,7 +409,7 @@ export function createWaterAdvancedKernelFeature(
       params = next;
     },
     dispose() {
-      params = { active: false, waterLevel: 0 };
+      params = { active: false, bodies: [] };
     },
   });
 }

@@ -55,6 +55,11 @@ export interface CompatVolumetricFogInspection {
 }
 
 export interface KernelCompatVolumetricTracker {
+  needsColdPreparation(
+    world: World | undefined,
+    fallbackAssets: AssetRegistry,
+    deviceGeneration: number,
+  ): boolean;
   onDrawSucceeded(
     world: World,
     fallbackAssets: AssetRegistry,
@@ -150,8 +155,16 @@ export function createKernelCompatVolumetricTracker(): KernelCompatVolumetricTra
   let lkg: CompatVolumetricFogInspection | undefined;
   let current: CompatVolumetricFogInspection = OFF_VOLUMETRIC_INSPECTION;
   let bufferSlots = 1;
+  let preparedGeneration: number | undefined;
 
   return {
+    needsColdPreparation(world, fallbackAssets, deviceGeneration) {
+      if (world === undefined || preparedGeneration === deviceGeneration) return false;
+      const { ownerCount } = collectWorldVolumeOwners(world, fallbackAssets);
+      if (ownerCount === 0) return false;
+      preparedGeneration = deviceGeneration;
+      return true;
+    },
     onDrawSucceeded(world, fallbackAssets, width, height, deviceGeneration) {
       const { ownerCount, logicalDepth } = collectWorldVolumeOwners(world, fallbackAssets);
       if (ownerCount === 0) {
@@ -196,6 +209,7 @@ export function createKernelCompatVolumetricTracker(): KernelCompatVolumetricTra
     reset() {
       lkg = undefined;
       bufferSlots = 1;
+      preparedGeneration = undefined;
       current = OFF_VOLUMETRIC_INSPECTION;
     },
   };
@@ -268,7 +282,7 @@ export function buildSsrCompatInspection(params: {
 }
 
 export function buildRecoveryEvidenceCompatInspection(params: {
-  readonly state: 'alive' | 'device-lost' | 'disposed';
+  readonly state: 'alive' | 'device-lost' | 'recovering' | 'disposed';
   readonly frameId: number;
   readonly deviceGeneration: number;
   readonly graphGeneration: number;

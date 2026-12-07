@@ -149,7 +149,7 @@ const UTF8_ENC = new TextEncoder();
 const UTF8_DEC = new TextDecoder();
 const EMPTY_BYTES = new Uint8Array(0);
 
-class WireEncoder {
+export class WireEncoder {
   private buf: Uint8Array;
   private view: DataView;
   private len = 0;
@@ -190,10 +190,24 @@ class WireEncoder {
     return this;
   }
 
+  i32(v: number): this {
+    this.ensure(4);
+    this.view.setInt32(this.len, v | 0, true);
+    this.len += 4;
+    return this;
+  }
+
   u64(v: bigint): this {
     this.ensure(8);
     this.view.setBigUint64(this.len, v, true);
     this.len += 8;
+    return this;
+  }
+
+  f32(v: number): this {
+    this.ensure(4);
+    this.view.setFloat32(this.len, v, true);
+    this.len += 4;
     return this;
   }
 
@@ -213,6 +227,14 @@ class WireEncoder {
     this.buf.set(data, this.len);
     this.len += data.byteLength;
     return this;
+  }
+
+  typedArray(view: ArrayBufferView): this {
+    return this.bytes(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+  }
+
+  typedBlob(view: ArrayBufferView): this {
+    return this.u32(view.byteLength).typedArray(view);
   }
 
   str(text: string): this {
@@ -705,6 +727,35 @@ export function prependU32(value: number, payload: Uint8Array): Uint8Array {
   return out;
 }
 
+/** Prepend a little-endian `u64` arena handle to a binary payload. */
+export function prependU64(handle: bigint, payload: Uint8Array = EMPTY_BYTES): Uint8Array {
+  const out = new Uint8Array(8 + payload.byteLength);
+  new DataView(out.buffer).setBigUint64(0, handle, true);
+  if (payload.byteLength > 0) out.set(payload, 8);
+  return out;
+}
+
+/**
+ * Invoke a unified `rpc.*` domain method and return its raw response bytes without
+ * stripping a status byte (for scalar/handle/raw-blob RPC methods).
+ */
+export function invokeModelingRpcRaw(
+  method: `rpc.${string}`,
+  payload: Uint8Array = EMPTY_BYTES,
+  wasmOverride?: ModelingKernelWasmExports,
+): KernelResult<Uint8Array> {
+  try {
+    const transport =
+      wasmOverride !== undefined
+        ? createWasmModelingProtocolTransport(wasmOverride)
+        : createModelingProtocolClient().transport;
+    return ok(transport.invoke(method, payload));
+  } catch (cause) {
+    if (cause instanceof KernelError) return err(cause);
+    return err(new KernelError('kernel-internal', method, String(cause)));
+  }
+}
+
 /**
  * Invoke a unified `rpc.*` domain method over either the mounted `"forgeax.modeling"` Native
  * Extension SPI or the WASM `mk_protocol_invoke` bridge, unpacking `[status: u8, ...payload]`.
@@ -712,9 +763,14 @@ export function prependU32(value: number, payload: Uint8Array): Uint8Array {
 export function invokeModelingRpc(
   method: `rpc.${string}`,
   payload: Uint8Array = EMPTY_BYTES,
+  wasmOverride?: ModelingKernelWasmExports,
 ): KernelResult<{ readonly status: number; readonly bytes: Uint8Array }> {
   try {
-    const raw = createModelingProtocolClient().transport.invoke(method, payload);
+    const transport =
+      wasmOverride !== undefined
+        ? createWasmModelingProtocolTransport(wasmOverride)
+        : createModelingProtocolClient().transport;
+    const raw = transport.invoke(method, payload);
     if (raw.byteLength < 1) {
       return err(
         new KernelError('kernel-internal', method, 'protocol RPC returned empty status envelope'),

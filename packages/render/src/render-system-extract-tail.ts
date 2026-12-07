@@ -559,6 +559,7 @@ export function extractFrame(world: World, context: PreparedExtractContext): Ext
     reflectionProbes: environment.reflectionProbes,
     lights: environment.lights,
     lightFunctionAtlasSettings: readLightFunctionAtlasSettings(world),
+    activeCamera: getActiveCamera(world),
     environment: environment.environment,
     environmentReady: true,
     ...(environment.volumetricFog === undefined

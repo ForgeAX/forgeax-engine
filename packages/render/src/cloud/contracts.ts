@@ -74,7 +74,7 @@ export interface CloudLayerSource {
   readonly trace: CloudTracePolicy;
 }
 
-export const CLOUD_RENDERER_UNIFORM_ABI_VERSION = 2;
+export const CLOUD_RENDERER_UNIFORM_ABI_VERSION = 3;
 
 export interface CloudProgramVariant {
   readonly renderer?: {

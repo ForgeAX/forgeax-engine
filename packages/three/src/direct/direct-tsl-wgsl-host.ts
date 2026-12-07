@@ -85,6 +85,8 @@ export function createThreeWgslBuilderHost(options?: {
       getMaxAnisotropy: () => 16,
     },
     getRenderTarget: () => null,
+    getCanvasTarget: () => null,
+    copyFramebufferToTexture: () => {},
     getMRT: () => null,
     getDrawingBufferSize: (target: { set(x: number, y: number): unknown }) =>
       target.set(bufWidth, bufHeight),
@@ -345,6 +347,7 @@ export function isRenderPassTriggerNode(node: unknown): boolean {
     r.isSMAANode === true ||
     r.isFXAANode === true ||
     r.isBloomNode === true ||
+    (r.constructor as { readonly type?: string } | undefined)?.type === 'BloomNode' ||
     (r.constructor as { readonly type?: string } | undefined)?.type === 'DenoiseNode'
   );
 }

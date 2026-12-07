@@ -158,7 +158,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let box_min = mean - sigma * gamma;
   let box_max = mean + sigma * gamma;
 
-  let hist_raw = max(textureSampleLevel(t_hist, s_lin, prev_uv, 0.0).rgb, vec3<f32>(0.0));
+  var hist_raw = vec3<f32>(0.0);
+  if (u_taa.params.w > 0.5) {
+    hist_raw = max(textureLoad(t_hist, px, 0).rgb, vec3<f32>(0.0));
+    if (all(abs(hist_raw - curr_rgb) < vec3<f32>(1e-5))) {
+      return vec4<f32>(curr_rgb, curr_rgba.a);
+    }
+  } else {
+    hist_raw = max(textureSampleLevel(t_hist, s_lin, prev_uv, 0.0).rgb, vec3<f32>(0.0));
+  }
   let hist_ycc = clamp(rgb_to_ycocg(reinhard_tonemap(hist_raw)), box_min, box_max);
   let curr_ycc = rgb_to_ycocg(reinhard_tonemap(curr_rgb));
 
@@ -242,11 +250,17 @@ export function createTaaKernelFeature(
   const uboF32 = new Float32Array(40); // inv_curr_vp(16) + prev_vp(16) + params(4) + screen(4)
   const uboBytes = new Uint8Array(uboF32.buffer);
   const invCurrVp = new Float32Array(16);
-  const prevVp = new Float32Array(16);
-  let hasPrevVp = false;
+  const viewStates = new Map<
+    string,
+    { prevVp: Float32Array; hasPrevVp: boolean; historyVersion: number | undefined }
+  >();
   let blendFactor = options.blendFactor ?? 0.85;
   const varianceGamma = options.varianceClipGamma ?? 1.25;
   const historyKey = `${prefix}.color-history`;
+  const slotKeyForFrame = (frame: KernelStandardPipelineFrame): string =>
+    frame.camera.viewHistoryKey !== undefined
+      ? `${historyKey}:${frame.camera.viewHistoryKey}`
+      : historyKey;
 
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: prefix,
@@ -259,7 +273,24 @@ export function createTaaKernelFeature(
 
       let activeSlot: TemporalHistorySlot | undefined;
       const ensureSlot = (frame: KernelStandardPipelineFrame): TemporalHistorySlot | undefined => {
-        const res = historyPool.acquire(historyKey, {
+        const key = slotKeyForFrame(frame);
+        let state = viewStates.get(key);
+        if (state === undefined) {
+          state = {
+            prevVp: new Float32Array(16),
+            hasPrevVp: false,
+            historyVersion: frame.camera.historyVersion,
+          };
+          viewStates.set(key, state);
+        } else if (
+          frame.camera.historyVersion !== undefined &&
+          state.historyVersion !== frame.camera.historyVersion
+        ) {
+          state.historyVersion = frame.camera.historyVersion;
+          state.hasPrevVp = false;
+          historyPool.invalidate(key);
+        }
+        const res = historyPool.acquire(key, {
           width: frame.width,
           height: frame.height,
           format: hdrFormat === 'rgba16float' ? TEXTURE_FORMAT_RGBA16_FLOAT : hdrFormat,
@@ -292,23 +323,36 @@ export function createTaaKernelFeature(
         ],
         prepare: (frame, res) => {
           const slot = ensureSlot(frame);
+          const vState = viewStates.get(slotKeyForFrame(frame));
+          if (vState === undefined) return;
           kernelMat4Invert(frame.camera.viewProj, invCurrVp);
           uboF32.set(invCurrVp, 0);
-          uboF32.set(hasPrevVp ? prevVp : frame.camera.viewProj, 16);
+          uboF32.set(vState.hasPrevVp ? vState.prevVp : frame.camera.viewProj, 16);
           const valid =
-            slot?.historyValid === true && hasPrevVp && frame.camera.hasLodTransition !== true
+            slot?.historyValid === true &&
+            vState.hasPrevVp &&
+            frame.camera.hasLodTransition !== true
               ? 1.0
               : 0.0;
+          let stationary = vState.hasPrevVp ? 1.0 : 0.0;
+          if (stationary > 0.5) {
+            for (let i = 0; i < 16; i++) {
+              if (Math.abs((vState.prevVp[i] ?? 0) - (frame.camera.viewProj[i] ?? 0)) > 1e-6) {
+                stationary = 0.0;
+                break;
+              }
+            }
+          }
           uboF32[32] = blendFactor;
           uboF32[33] = varianceGamma;
           uboF32[34] = valid;
-          uboF32[35] = 0;
+          uboF32[35] = stationary;
           uboF32[36] = frame.width > 0 ? 1 / frame.width : 0;
           uboF32[37] = frame.height > 0 ? 1 / frame.height : 0;
           uboF32[38] = 0;
           uboF32[39] = 0;
-          prevVp.set(frame.camera.viewProj, 0);
-          hasPrevVp = true;
+          vState.prevVp.set(frame.camera.viewProj, 0);
+          vState.hasPrevVp = true;
           const slice = res.writeUniform(uboBytes);
           const b = res.beginBindingSet();
           b.bindUniformSlice(0, slice.offset, slice.length);
@@ -338,7 +382,10 @@ export function createTaaKernelFeature(
   return ok({
     feature,
     resetHistory() {
-      hasPrevVp = false;
+      for (const [k, st] of viewStates) {
+        st.hasPrevVp = false;
+        historyPool.invalidate(k);
+      }
       historyPool.invalidate(historyKey);
     },
     setBlendFactor(alpha) {

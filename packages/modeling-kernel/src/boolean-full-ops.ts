@@ -1,8 +1,8 @@
-import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import { RustEditMesh } from './edit-mesh';
-import { align8, readLastBlobJson, stageBytes, textEncoder } from './ffi-codec';
+import { reviveNumber, textDecoder, textEncoder } from './ffi-codec';
 import type { RustFullOpError } from './ops-ext-jobs';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { invokeModelingRpc, invokeModelingRpcRaw, WireEncoder } from './protocol';
+import { type KernelResult, ok } from './result';
 
 export type RustBooleanFullOperation = 'union' | 'difference' | 'intersection' | 'split';
 export type RustBooleanFullDetailsMode = 'weld' | 'float' | 'omit';
@@ -98,18 +98,6 @@ function serializeOptionsJson(options: RustBooleanFullOptions): Uint8Array {
   return textEncoder.encode(JSON.stringify(payload));
 }
 
-function stageU32Array(wasm: ModelingKernelWasmExports, values: ArrayLike<number>): number {
-  const byteLen = values.length * 4;
-  const base = align8(wasm.mk_scratch_ensure(align8(Math.max(8, byteLen)) + 16));
-  if (values.length > 0) {
-    const dst = new Uint32Array(wasm.memory.buffer, base, values.length);
-    for (let i = 0; i < values.length; i++) {
-      dst[i] = (values[i] ?? 0) >>> 0;
-    }
-  }
-  return base;
-}
-
 /**
  * Execute the full-contract CSG boolean operator directly on live `RustEditMesh` handles with
  * zero FXEM roundtrip. Mutates `target` in place on success and leaves `target` untouched on
@@ -120,33 +108,21 @@ export function rustMeshBooleanOpFull(
   operand: RustEditMesh | undefined,
   options: RustBooleanFullOptions,
 ): KernelResult<RustBooleanFullOutcome> {
-  const wasm = target.wasm;
-  if (typeof wasm.mk_mesh_boolean_op_full !== 'function') {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'boolean_full',
-        'WASM export mk_mesh_boolean_op_full is not available',
-      ),
-    );
-  }
   const encoded = serializeOptionsJson(options);
-  const optsPtr = stageBytes(wasm, encoded);
   const operandHandle = operand !== undefined ? operand.rawHandle : 0n;
-  const rc = wasm.mk_mesh_boolean_op_full(
-    target.rawHandle,
-    operandHandle,
-    optsPtr,
-    encoded.byteLength,
-    0,
-    0,
-  );
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) {
-    return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  const req = new WireEncoder(16 + encoded.byteLength)
+    .u64(target.rawHandle)
+    .u64(operandHandle)
+    .bytes(encoded)
+    .finish();
+  const res = invokeModelingRpc('rpc.bool_full.boolean_op', req, target.wasm);
+  if (!res.ok) return res;
+  const parsed = JSON.parse(textDecoder.decode(res.value.bytes), reviveNumber);
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parsed as RustFullOpError });
   }
   target.syncAfterExternalWrite();
-  return ok({ ok: true, value: readLastBlobJson<RustBooleanFullReport>(wasm) });
+  return ok({ ok: true, value: parsed as RustBooleanFullReport });
 }
 
 /**
@@ -157,19 +133,18 @@ export function rustMeshExtractFaces(
   source: RustEditMesh,
   faces: ArrayLike<number>,
 ): KernelResult<RustExtractFacesResult> {
-  const wasm = source.wasm;
-  if (typeof wasm.mk_mesh_extract_faces !== 'function') {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'boolean_full',
-        'WASM export mk_mesh_extract_faces is not available',
-      ),
-    );
+  const enc = new WireEncoder(12 + faces.length * 4).u64(source.rawHandle).u32(faces.length);
+  for (let i = 0; i < faces.length; i++) {
+    enc.u32((faces[i] ?? 0) >>> 0);
   }
-  const ptr = stageU32Array(wasm, faces);
-  const handle = wasm.mk_mesh_extract_faces(source.rawHandle, ptr, faces.length);
-  if (handle === 0n) return err(readKernelError(wasm));
-  const names = readLastBlobJson<RustBooleanFullNames>(wasm);
-  return ok({ mesh: new RustEditMesh(wasm, handle), names });
+  const res = invokeModelingRpcRaw('rpc.bool_full.extract_faces', enc.finish(), source.wasm);
+  if (!res.ok) return res;
+  const raw = res.value;
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const handle = dv.getBigUint64(0, true);
+  const names = JSON.parse(
+    textDecoder.decode(raw.subarray(8)),
+    reviveNumber,
+  ) as RustBooleanFullNames;
+  return ok({ mesh: new RustEditMesh(source.wasm, handle), names });
 }

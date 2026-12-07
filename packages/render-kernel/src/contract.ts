@@ -507,6 +507,12 @@ export interface RenderKernelExecutionTarget {
   executeDirectClear?(desc: KernelDirectClearDesc): Result<void, KernelError>;
   /** Flushes any deferred batched direct commands to the GPU queue. */
   flushDeferredCommands?(): Result<void, KernelError>;
+  /** Begins a multi-view frame batch sharing one CommandEncoder and single queue.submit. */
+  beginFrameBatch?(): void;
+  /** Finishes and submits the active multi-view frame batch CommandEncoder. */
+  endFrameBatch?(): Result<void, KernelError>;
+  /** Aborts an open multi-view frame batch without submitting on error. */
+  abortFrameBatch?(): void;
 }
 
 export interface RenderKernel extends RenderKernelExecutionTarget {

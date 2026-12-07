@@ -26,7 +26,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const TSL_TEMPLATE_DISK_CACHE_VERSION = 1;
+const TSL_TEMPLATE_DISK_CACHE_VERSION = 10;
 const MAX_PERSISTED_TSL_TEMPLATES = 512;
 const FSPM_MAGIC = Buffer.from('FSPM', 'ascii');
 const FSPM_VERSION = 1;
@@ -125,6 +125,7 @@ mkdirSync(opts.outDir, { recursive: true });
 
 // 1. Merge & validate TSL->WGSL template caches (Layer 1 read-only seed for Android + iOS).
 const mergedTsl = new Map();
+let mergedKernelShaderHash = null;
 let skippedTsl = 0;
 for (const cachePath of opts.tslCaches) {
   if (!existsSync(cachePath)) {
@@ -132,7 +133,19 @@ for (const cachePath of opts.tslCaches) {
     continue;
   }
   const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
-  if (parsed?.v !== TSL_TEMPLATE_DISK_CACHE_VERSION || !parsed.entries) {
+  const kh = typeof parsed?.kernelShaderHash === 'string' && parsed.kernelShaderHash.length > 0
+    ? parsed.kernelShaderHash
+    : null;
+  if (parsed?.v !== TSL_TEMPLATE_DISK_CACHE_VERSION || !kh || !parsed.entries) {
+    skippedTsl += 1;
+    continue;
+  }
+  if (mergedKernelShaderHash === null) {
+    mergedKernelShaderHash = kh;
+  } else if (mergedKernelShaderHash !== kh) {
+    console.warn(
+      `[bake-aot-shader-library] WARN kernelShaderHash mismatch in ${cachePath} (${kh} !== ${mergedKernelShaderHash}); skipping stale cache`,
+    );
     skippedTsl += 1;
     continue;
   }
@@ -148,13 +161,14 @@ for (const cachePath of opts.tslCaches) {
 
 const tslOutPath = join(opts.outDir, 'tsl-plan-templates-v1.json');
 let tslBytes = 0;
-if (mergedTsl.size > 0) {
+if (mergedTsl.size > 0 && mergedKernelShaderHash !== null) {
   const sortedEntries = {};
   for (const key of Array.from(mergedTsl.keys()).sort()) {
     sortedEntries[key] = mergedTsl.get(key);
   }
   const payload = JSON.stringify({
     v: TSL_TEMPLATE_DISK_CACHE_VERSION,
+    kernelShaderHash: mergedKernelShaderHash,
     entries: sortedEntries,
   });
   writeAtomic(tslOutPath, payload);

@@ -11,8 +11,18 @@ import type { KernelOwnedAssetApi } from '../../contract.js';
 import { TEXTURE_FORMAT_RGBA8_UNORM, TEXTURE_FORMAT_RGBA16_FLOAT } from '../../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
 import { TemporalHistoryPool, type TemporalHistorySlot } from '../../graph/temporal-history.js';
-import type { KernelRenderFeature, KernelRenderFeatureStage } from '../../graph/types.js';
-import type { BindingSetId, BufferId, SamplerId, ShaderProgramId } from '../../handles.js';
+import type {
+  KernelGraphTextureHandle,
+  KernelRenderFeature,
+  KernelRenderFeatureStage,
+} from '../../graph/types.js';
+import type {
+  BindingSetId,
+  BufferId,
+  SamplerId,
+  ShaderProgramId,
+  TextureId,
+} from '../../handles.js';
 import { kernelMat4Invert } from '../math.js';
 import type { KernelStandardCameraInput, KernelStandardPipelineFrame } from '../types.js';
 
@@ -118,6 +128,9 @@ struct TsrUniforms {
   params: vec4<f32>,           // 160..176: x = historySamples (16), y = varianceGamma (1.35), z = sharpness (0.18), w = exposureHint
   curr_cam_pos: vec4<f32>,     // 176..192: xyz = current camera world pos, w = unused
   prev_cam_pos: vec4<f32>,     // 192..208: xyz = previous camera world pos, w = unused
+  // Resurrection snapshots: unjittered VP at capture, and xyz = camera position, w = valid.
+  resurrect_vp: array<mat4x4<f32>, 2>,   // 208..336
+  resurrect_cam: array<vec4<f32>, 2>,    // 336..368
 };
 `;
 
@@ -278,6 +291,12 @@ ${TSR_UNIFORMS_WGSL}
 @group(0) @binding(6) var out_color: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(7) var out_stab: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(8) var<storage, read> u_eye_adapt: array<vec4<f32>>;
+@group(0) @binding(9) var t_prev_dilated: texture_2d<f32>;
+@group(0) @binding(10) var t_res_color0: texture_2d<f32>;
+@group(0) @binding(11) var t_res_guide0: texture_2d<f32>;
+@group(0) @binding(12) var t_res_color1: texture_2d<f32>;
+@group(0) @binding(13) var t_res_guide1: texture_2d<f32>;
+@group(0) @binding(14) var t_response: texture_2d<f32>;
 
 // UE 5.8.1 TSRColorSpace.ush:53, 195 HdrWeight4
 fn karis_weight(c: vec3<f32>, exposure_hint: f32) -> f32 {
@@ -333,6 +352,49 @@ fn sample_catmull5(tex: texture_2d<f32>, uv: vec2<f32>, tex_size: vec2<f32>) -> 
 fn tsr_sample_weight(kernel_u: f32, d: vec2<f32>, min_contrib: f32) -> f32 {
   let x2 = clamp(kernel_u * kernel_u * dot(d, d), 0.0, 1.0);
   return clamp((0.9 * x2 - 1.9) * x2 + 1.0 + min_contrib, 0.0, 1.0);
+}
+
+// History resurrection. A snapshot of the resolved output and its camera distances is kept from
+// an earlier frame. When a surface is revealed, its world position is looked up in a snapshot;
+// the sample is used only if the snapshot saw the same surface (distance) and it still agrees
+// with this frame's input neighborhood (SMCS box), so a moved object or changed lighting
+// falls back to the spatial path. Returns rgb and a match weight in [0, 1].
+fn tsr_resurrect(
+  color: texture_2d<f32>, guide: texture_2d<f32>, slot: i32, wp: vec3<f32>, is_sky: bool,
+  box_min: vec3<f32>, box_max: vec3<f32>, box_slack: vec3<f32>, exp_hint: f32, out_size: vec2<f32>,
+) -> vec4<f32> {
+  let cam = u_tsr.resurrect_cam[slot];
+  if (cam.w < 0.5) { return vec4<f32>(0.0); }
+  let clip = u_tsr.resurrect_vp[slot] * vec4<f32>(wp, 1.0);
+  if (clip.w <= 1e-4) { return vec4<f32>(0.0); }
+  let ndc = clip.xyz / clip.w;
+  let ruv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+  if (ruv.x < 0.0 || ruv.x > 1.0 || ruv.y < 0.0 || ruv.y > 1.0) { return vec4<f32>(0.0); }
+  let g_dims = vec2<i32>(textureDimensions(guide, 0));
+  let g_base = vec2<i32>(floor(ruv * vec2<f32>(g_dims) - vec2<f32>(0.5)));
+  let expected = length(wp - cam.xyz);
+  var best_rel = 1e9;
+  var any_surface = false;
+  for (var gy = 0; gy <= 1; gy = gy + 1) {
+    for (var gx = 0; gx <= 1; gx = gx + 1) {
+      let gp = clamp(g_base + vec2<i32>(gx, gy), vec2<i32>(0), g_dims - vec2<i32>(1));
+      let dist = textureLoad(guide, gp, 0).z;
+      if (dist > 1e-3) {
+        any_surface = true;
+        best_rel = min(best_rel, abs(dist - expected) / max(expected, 0.5));
+      }
+    }
+  }
+  if (is_sky) {
+    if (any_surface) { return vec4<f32>(0.0); }
+  } else if (best_rel > 0.05) {
+    return vec4<f32>(0.0);
+  }
+  let rgb = sample_catmull5(color, ruv, out_size);
+  let smcs = linear_to_smcs(rgb, exp_hint);
+  let energy = abs(clamp(smcs, box_min, box_max) - smcs);
+  let fit = clamp(vec3<f32>(1.0) - energy / max(box_slack, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0));
+  return vec4<f32>(rgb, min(fit.r, min(fit.g, fit.b)));
 }
 
 @compute @workgroup_size(16, 8, 1)
@@ -441,6 +503,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let vel = dil.xy + dv_dx * d_ko.x + dv_dy * d_ko.y;
   let prev_uv = out_uv + vel;
   let disocc = dil.w;
+  let resp_dims = vec2<i32>(textureDimensions(t_response));
+  let response = textureLoad(
+    t_response,
+    clamp(vec2<i32>(out_uv * vec2<f32>(resp_dims)), vec2<i32>(0), resp_dims - vec2<i32>(1)),
+    0,
+  );
+  let response_change = response.g;
   // UE 5.8.1 TSRRejectShading.usf:808, 863: InputUncertainty is VelocityEdge (parallax velocity
   // discontinuity across neighbors, NOT static depth edge — stays 1.0 on static silhouettes).
   let v_diff_px = max(
@@ -452,7 +521,60 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     clamp(1.0 - max(v_diff_px - 0.25, 0.0) * 1.5, 0.0, 1.0) *
     select(1.0, 0.0, neigh_disocc > 0.1);
 
-  if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0 || disocc > 0.75) {
+  let off_history = prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0;
+  // A surface is revealed when history holds something nearer than what is visible now. The
+  // camera-motion disocclusion above cannot see an object that moved in front of a still camera,
+  // so the previous distances are compared here; every tap must agree, which keeps jittered
+  // silhouettes out.
+  let is_sky = dil.z < 1e-3;
+  var revealed = off_history || disocc > 0.75 || response.b > 0.5;
+  if (!revealed) {
+    let pd_dims = vec2<i32>(textureDimensions(t_prev_dilated, 0));
+    let prev_jit_uv = vec2<f32>(u_tsr.curr_cam_pos.w, u_tsr.prev_cam_pos.w);
+    let pd_base = vec2<i32>(floor((prev_uv + prev_jit_uv) * vec2<f32>(pd_dims) - vec2<f32>(0.5)));
+    let cam_move = length(u_tsr.prev_cam_pos.xyz - u_tsr.curr_cam_pos.xyz);
+    revealed = true;
+    for (var hy = 0; hy <= 1; hy = hy + 1) {
+      for (var hx = 0; hx <= 1; hx = hx + 1) {
+        let pp = clamp(pd_base + vec2<i32>(hx, hy), vec2<i32>(0), pd_dims - vec2<i32>(1));
+        let prev_dist = textureLoad(t_prev_dilated, pp, 0).z;
+        let nearer = prev_dist > 1e-3 && (is_sky || prev_dist < dil.z * 0.9 - cam_move);
+        revealed = revealed && nearer;
+      }
+    }
+  }
+  if (revealed && max(u_tsr.resurrect_cam[0].w, u_tsr.resurrect_cam[1].w) > 0.5) {
+    let far_h = u_tsr.inv_curr_vp * vec4<f32>(out_uv.x * 2.0 - 1.0, 1.0 - out_uv.y * 2.0, 0.5, 1.0);
+    let view_dir = normalize(far_h.xyz / far_h.w - u_tsr.curr_cam_pos.xyz);
+    let wp = u_tsr.curr_cam_pos.xyz + view_dir * select(dil.z, 1e5, is_sky);
+    let q = vec3<f32>(1.0 / 255.0);
+    let box = max(smcs_max - smcs_min, q);
+    let slack = max(q, box * 0.25) + q;
+    let r0 = tsr_resurrect(t_res_color0, t_res_guide0, 0, wp, is_sky, smcs_min - slack,
+      smcs_max + slack, box * 0.5 + q * 2.0, exp_hint, out_size);
+    let r1 = tsr_resurrect(t_res_color1, t_res_guide1, 1, wp, is_sky, smcs_min - slack,
+      smcs_max + slack, box * 0.5 + q * 2.0, exp_hint, out_size);
+    let best = select(r0, r1, r1.w > r0.w);
+    if (best.w > 0.5) {
+      var s_sum = vec3<f32>(0.0);
+      var s_w = 0.0;
+      for (var i = 0; i < 9; i = i + 1) {
+        let kw = tsr_sample_weight(0.85, raw_d[i], 0.005) * karis_weight(raw_rgb[i], exp_hint);
+        s_sum += raw_rgb[i] * kw;
+        s_w += kw;
+      }
+      let spatial = select(raw_rgb[4], s_sum / max(s_w, 1e-5), s_w > 1e-5);
+      // The better the fit, the less the recovered sample is clamped to this frame's range.
+      let recovered = mix(clamp(best.rgb, input_min, input_max), best.rgb, best.w);
+      let keep = 0.9 * smoothstep(0.5, 0.9, best.w);
+      let validity = ceil(255.0 * max(1.0 / 16.0, 0.5 * keep)) / 255.0;
+      textureStore(out_color, vec2<i32>(gid.xy), vec4<f32>(mix(spatial, recovered, keep), center_a));
+      textureStore(out_stab, vec2<i32>(gid.xy), vec4<f32>(validity, curr_smcs_luma, 0.5, 0.0));
+      return;
+    }
+  }
+
+  if (off_history || disocc > 0.75) {
     var f_sum = vec3<f32>(0.0);
     var f_w = 0.0;
     for (var i = 0; i < 9; i = i + 1) {
@@ -474,7 +596,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // in out_stab.gba (PrevFlickeringLuma, PrevGradient, PrevTotalVariation); immediately zeroed on
   // moving pixels via b_is_static so moving ghosts are never relaxed.
   let motion_px = length(vel * out_size);
-  let b_is_static = select(0.0, 1.0, motion_px < 0.25 && disocc < 0.1);
+  let b_is_static = select(0.0, 1.0, motion_px < 0.25 && disocc < 0.1 && response_change < 0.1);
   let prev_moire_luma = prev_meta.g;
   let prev_grad = prev_meta.b * 2.0 - 1.0;
   let prev_tv = prev_meta.a * b_is_static;
@@ -566,7 +688,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let hist_luma = 0.2126 * final_hist.r + 0.7152 * final_hist.g + 0.0722 * final_hist.b;
   let min_val_stab = abs(curr_luma - hist_luma) / max(max(curr_luma, hist_luma), 1e-4);
   let max_validity = max(1.0 - 0.75 * clamp(motion_px * 0.125, 0.0, 1.0), min_val_stab);
-  prev_validity = min(prev_validity, max_validity);
+  prev_validity = min(prev_validity, max_validity) * (1.0 - response_change);
 
   let curr_w = karis_weight(curr_rgb, exp_hint) * curr_validity;
   let hist_w = karis_weight(final_hist, exp_hint) * prev_validity;
@@ -583,6 +705,127 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+// Copies the resolved output and this frame's camera distances into one resurrection snapshot.
+// Translucent draws and later effects write no depth, so their history is reprojected as the
+// surface behind them. The response is how much of a pixel's colour was added after the opaque
+// scene. History is rejected where the share it holds no longer occurs around the pixel; the
+// presence alone rejects nothing, so steady fog or a resting pane keeps accumulating.
+const WGSL_TSR_RESPONSE = /* wgsl */ `
+${TSR_UNIFORMS_WGSL}
+@group(0) @binding(0) var<uniform> u_tsr: TsrUniforms;
+@group(0) @binding(1) var t_curr: texture_2d<f32>;
+@group(0) @binding(2) var t_opaque: texture_2d<f32>;
+@group(0) @binding(3) var t_dilated: texture_2d<f32>;
+@group(0) @binding(4) var t_prev_response: texture_2d<f32>;
+@group(0) @binding(5) var out_response: texture_storage_2d<rgba8unorm, write>;
+
+// Share of the pixel's colour that was added after the opaque scene.
+fn tsr_share(at: vec2<i32>) -> f32 {
+  let cp = clamp(at, vec2<i32>(0), vec2<i32>(textureDimensions(t_curr)) - vec2<i32>(1));
+  let curr = max(textureLoad(t_curr, cp, 0).rgb, vec3<f32>(0.0));
+  let opaque = max(textureLoad(t_opaque, cp, 0).rgb, vec3<f32>(0.0));
+  let added = abs(curr - opaque);
+  let scale = max(curr, opaque);
+  return clamp(
+    max(added.r, max(added.g, added.b)) / (max(scale.r, max(scale.g, scale.b)) + 1e-3),
+    0.0,
+    1.0,
+  );
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dims = vec2<i32>(textureDimensions(out_response));
+  let p = vec2<i32>(gid.xy);
+  if (p.x >= dims.x || p.y >= dims.y) {
+    return;
+  }
+  let share = tsr_share(p);
+  // History may keep any share the current neighbourhood still shows: a resting edge moves
+  // inside it with the jitter. A share outside that range is content that has left or arrived.
+  var lo = share;
+  var hi = share;
+  for (var y = -1; y <= 1; y = y + 1) {
+    for (var x = -1; x <= 1; x = x + 1) {
+      let near = tsr_share(p + vec2<i32>(x, y));
+      lo = min(lo, near);
+      hi = max(hi, near);
+    }
+  }
+  var kept = share;
+  var reject = 0.0;
+  var drop = 0.0;
+  if (u_tsr.jitter_scale.w > 0.5) {
+    let uv = (vec2<f32>(p) + vec2<f32>(0.5)) / vec2<f32>(dims);
+    let vel = textureLoad(t_dilated, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(t_dilated)) - vec2<i32>(1)), 0).xy;
+    let prev_uv = uv - u_tsr.jitter_scale.xy + vel + vec2<f32>(u_tsr.curr_cam_pos.w, u_tsr.prev_cam_pos.w);
+    let pd = vec2<i32>(textureDimensions(t_prev_response));
+    let pos = prev_uv * vec2<f32>(pd) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(pos));
+    let fr = pos - floor(pos);
+    let last = pd - vec2<i32>(1);
+    let a = textureLoad(t_prev_response, clamp(base, vec2<i32>(0), last), 0).r;
+    let b = textureLoad(t_prev_response, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last), 0).r;
+    let c = textureLoad(t_prev_response, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last), 0).r;
+    let d = textureLoad(t_prev_response, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last), 0).r;
+    let before = mix(mix(a, b, fr.x), mix(c, d, fr.x), fr.y);
+    drop = smoothstep(0.05, 0.25, before - hi);
+    reject = max(drop, smoothstep(0.05, 0.25, lo - before));
+    // The kept share follows the colour history: same rate, same reset.
+    kept = mix(mix(before, share, 1.0 / max(u_tsr.params.x, 4.0)), share, reject);
+  }
+  // r: share held by history, g: history rejection, b: rejection because the content left.
+  textureStore(out_response, p, vec4<f32>(kept, reject, drop, 1.0));
+}
+`;
+
+const WGSL_TSR_OPAQUE = /* wgsl */ `
+@group(0) @binding(0) var t_color: texture_2d<f32>;
+struct V { @builtin(position) pos: vec4<f32> };
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> V {
+  let p = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+  return V(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0));
+}
+@fragment
+fn fs_main(v: V) -> @location(0) vec4<f32> {
+  let dims = vec2<i32>(textureDimensions(t_color));
+  return textureLoad(t_color, clamp(vec2<i32>(v.pos.xy), vec2<i32>(0), dims - vec2<i32>(1)), 0);
+}
+`;
+
+const WGSL_TSR_SNAPSHOT = /* wgsl */ `
+@group(0) @binding(0) var t_color: texture_2d<f32>;
+@group(0) @binding(1) var t_dilated: texture_2d<f32>;
+@group(0) @binding(2) var out_color: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var out_guide: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let p = vec2<i32>(gid.xy);
+  let c_dims = vec2<i32>(textureDimensions(out_color));
+  if (p.x < c_dims.x && p.y < c_dims.y) {
+    textureStore(out_color, p, textureLoad(t_color, p, 0));
+  }
+  let g_dims = vec2<i32>(textureDimensions(out_guide));
+  if (p.x < g_dims.x && p.y < g_dims.y) {
+    textureStore(out_guide, p, textureLoad(t_dilated, p, 0));
+  }
+}
+`;
+
+/** Snapshots kept for history resurrection. */
+const TSR_RESURRECTION_SLOTS = 2;
+
+export interface TsrResurrectionInspection {
+  readonly enabled: boolean;
+  /** Snapshots that currently hold a frame. */
+  readonly snapshots: number;
+  /** Bytes held by the snapshot textures. */
+  readonly bytes: number;
+  readonly captures: number;
+}
+
 export interface TsrKernelFeatureOptions {
   readonly name?: string | undefined;
   readonly stage?: KernelRenderFeatureStage | undefined;
@@ -596,6 +839,14 @@ export interface TsrKernelFeatureOptions {
   readonly varianceGamma?: number | undefined;
   /** Exposure hint for Karis HDR firefly weighting & SMCS when auto-exposure is inactive (default `1.0`). */
   readonly exposureHint?: number | undefined;
+  /**
+   * Recover revealed surfaces from an earlier resolved frame instead of restarting them from the
+   * low-resolution input (default `true`). Holds two output-resolution and two render-resolution
+   * RGBA16F textures.
+   */
+  readonly resurrection?: boolean | undefined;
+  /** Frames between snapshot captures (default `16`); the two snapshots alternate. */
+  readonly resurrectionInterval?: number | undefined;
   /** Optional provider returning the GPU EyeAdaptationBuffer (`vec4<f32>` with `.x = gain`, `.y = valid`). */
   readonly eyeAdaptationSource?: (() => BufferId | undefined) | undefined;
   readonly enabled?: boolean | undefined;
@@ -603,11 +854,17 @@ export interface TsrKernelFeatureOptions {
 
 export interface TsrKernelFeatureHandle {
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
+  /**
+   * Copies the scene colour before the transparent pass so `feature` can tell what was drawn
+   * without depth. Register it with `feature`; without it translucency gets no separate response.
+   */
+  readonly opaqueFeature: KernelRenderFeature<KernelStandardPipelineFrame>;
   setRenderScale(scale: number): void;
   getRenderScale(): number;
   setExposureHint(exposure: number): void;
   setEyeAdaptationSource(source: (() => BufferId | undefined) | undefined): void;
   resetHistory(): void;
+  inspectResurrection(): TsrResurrectionInspection;
   dispose(): void;
 }
 
@@ -627,6 +884,94 @@ function resolveTsrFallbackExposure(
   };
 }
 
+interface TsrResources {
+  readonly dilateShader: ShaderProgramId;
+  readonly reconShader: ShaderProgramId;
+  readonly linearSampler: SamplerId;
+  readonly fallbackEyeBuf: BufferId;
+  readonly snapshotShader: ShaderProgramId;
+  readonly responseShader: ShaderProgramId;
+  readonly opaqueShader: ShaderProgramId;
+}
+
+/** Registers the feature's programs, sampler and fallback buffer; on a failure none remain. */
+function registerTsrResources(
+  assets: KernelOwnedAssetApi,
+  name: string,
+  hdrFormat: GPUTextureFormat,
+): Result<TsrResources, KernelError> {
+  const release: (() => void)[] = [];
+  const compute = (code: string, label: string): Result<ShaderProgramId, KernelError> => {
+    const registered = assets.registerShaderProgram({
+      code,
+      computeEntryPoint: 'cs_main',
+      layoutFamilyId: 0,
+      label: `${name}.${label}`,
+    });
+    if (registered.ok) release.push(() => assets.destroyShaderProgram(registered.value));
+    return registered;
+  };
+  const sampler = (): Result<SamplerId, KernelError> => {
+    const created = assets.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      label: `${name}.linear`,
+    });
+    if (created.ok) release.push(() => assets.destroySampler(created.value));
+    return created;
+  };
+  const eyeBuffer = (): Result<BufferId, KernelError> => {
+    const created = assets.createBuffer(
+      { size: 32, usage: 0x08 | 0x80, label: `${name}.eye-adapt-fallback` },
+      new Uint8Array(32),
+    );
+    if (created.ok) release.push(() => assets.destroyBuffer(created.value));
+    return created;
+  };
+  const opaque = (): Result<ShaderProgramId, KernelError> => {
+    const registered = assets.registerShaderProgram({
+      code: WGSL_TSR_OPAQUE,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_main',
+      layoutFamilyId: 0,
+      colorFormats: [hdrFormat],
+      label: `${name}.opaque`,
+    });
+    if (registered.ok) release.push(() => assets.destroyShaderProgram(registered.value));
+    return registered;
+  };
+  const dilate = compute(WGSL_TSR_DILATE, 'dilate');
+  const recon = dilate.ok ? compute(WGSL_TSR_RECONSTRUCT, 'reconstruct') : dilate;
+  const linear = recon.ok ? sampler() : recon;
+  const eye = linear.ok ? eyeBuffer() : linear;
+  const snapshot = eye.ok ? compute(WGSL_TSR_SNAPSHOT, 'snapshot') : eye;
+  const response = snapshot.ok ? compute(WGSL_TSR_RESPONSE, 'response') : snapshot;
+  const opaqueProgram = response.ok ? opaque() : response;
+  if (
+    !dilate.ok ||
+    !recon.ok ||
+    !linear.ok ||
+    !eye.ok ||
+    !snapshot.ok ||
+    !response.ok ||
+    !opaqueProgram.ok
+  ) {
+    for (const undo of release) undo();
+    return opaqueProgram as Result<never, KernelError>;
+  }
+  return ok({
+    dilateShader: dilate.value,
+    reconShader: recon.value,
+    linearSampler: linear.value,
+    fallbackEyeBuf: eye.value,
+    snapshotShader: snapshot.value,
+    responseShader: response.value,
+    opaqueShader: opaqueProgram.value,
+  });
+}
+
 export function createTsrKernelFeature(
   assets: KernelOwnedAssetApi,
   options: TsrKernelFeatureOptions = {},
@@ -637,65 +982,110 @@ export function createTsrKernelFeature(
   const ownsPool = options.historyPool === undefined;
   const historyPool = options.historyPool ?? new TemporalHistoryPool(assets);
 
-  const dilateRes = assets.registerShaderProgram({
-    code: WGSL_TSR_DILATE,
-    computeEntryPoint: 'cs_main',
-    layoutFamilyId: 0,
-    label: `${name}.dilate`,
-  });
-  if (!dilateRes.ok) {
+  const resources = registerTsrResources(assets, name, hdrFormat);
+  if (!resources.ok) {
     if (ownsPool) historyPool.dispose();
-    return dilateRes;
+    return resources;
   }
+  const {
+    dilateShader,
+    reconShader,
+    linearSampler,
+    fallbackEyeBuf,
+    snapshotShader,
+    responseShader,
+    opaqueShader,
+  } = resources.value;
 
-  const reconRes = assets.registerShaderProgram({
-    code: WGSL_TSR_RECONSTRUCT,
-    computeEntryPoint: 'cs_main',
-    layoutFamilyId: 0,
-    label: `${name}.reconstruct`,
-  });
-  if (!reconRes.ok) {
-    assets.destroyShaderProgram(dilateRes.value);
-    if (ownsPool) historyPool.dispose();
-    return reconRes;
+  // Resurrection snapshots. Each slot owns one output-resolution color texture and one
+  // render-resolution guide texture; they are released on resize, history reset and dispose.
+  const resurrection = options.resurrection ?? true;
+  const resurrectionInterval = Math.max(2, Math.round(options.resurrectionInterval ?? 16));
+  interface Snapshot {
+    color: TextureId | undefined;
+    guide: TextureId | undefined;
+    valid: boolean;
+    readonly viewProj: Float32Array;
+    readonly camera: [number, number, number];
   }
-
-  const samplerRes = assets.createSampler({
-    magFilter: 'linear',
-    minFilter: 'linear',
-    addressModeU: 'clamp-to-edge',
-    addressModeV: 'clamp-to-edge',
-    label: `${name}.linear`,
-  });
-  if (!samplerRes.ok) {
-    assets.destroyShaderProgram(dilateRes.value);
-    assets.destroyShaderProgram(reconRes.value);
-    if (ownsPool) historyPool.dispose();
-    return samplerRes;
+  const snapshots: Snapshot[] = [];
+  for (let slot = 0; slot < TSR_RESURRECTION_SLOTS; slot++) {
+    snapshots.push({
+      color: undefined,
+      guide: undefined,
+      valid: false,
+      viewProj: new Float32Array(16),
+      camera: [0, 0, 0],
+    });
   }
+  let snapshotWidth = 0;
+  let snapshotHeight = 0;
+  let snapshotInWidth = 0;
+  let snapshotInHeight = 0;
+  let framesSinceReset = 0;
+  let captureSlot = -1;
+  let captures = 0;
+  const releaseSnapshots = (): void => {
+    for (const snapshot of snapshots) {
+      if (snapshot.color !== undefined) assets.destroyTexture(snapshot.color);
+      if (snapshot.guide !== undefined) assets.destroyTexture(snapshot.guide);
+      snapshot.color = undefined;
+      snapshot.guide = undefined;
+      snapshot.valid = false;
+    }
+    snapshotWidth = 0;
+    snapshotHeight = 0;
+    framesSinceReset = 0;
+    captureSlot = -1;
+  };
+  const ensureSnapshots = (width: number, height: number, inW: number, inH: number): boolean => {
+    if (!resurrection) return false;
+    if (
+      snapshotWidth === width &&
+      snapshotHeight === height &&
+      snapshotInWidth === inW &&
+      snapshotInHeight === inH
+    )
+      return true;
+    releaseSnapshots();
+    for (const snapshot of snapshots) {
+      const color = assets.createTexture({
+        width,
+        height,
+        format: TEXTURE_FORMAT_RGBA16_FLOAT,
+        usage: 0x04 | 0x08,
+        label: `${name}.resurrect-color`,
+      });
+      const guide = assets.createTexture({
+        width: inW,
+        height: inH,
+        format: TEXTURE_FORMAT_RGBA16_FLOAT,
+        usage: 0x04 | 0x08,
+        label: `${name}.resurrect-guide`,
+      });
+      if (color.ok) snapshot.color = color.value;
+      if (guide.ok) snapshot.guide = guide.value;
+      if (!color.ok || !guide.ok) {
+        releaseSnapshots();
+        return false;
+      }
+    }
+    snapshotWidth = width;
+    snapshotHeight = height;
+    snapshotInWidth = inW;
+    snapshotInHeight = inH;
+    return true;
+  };
 
-  const fallbackEyeBufRes = assets.createBuffer(
-    { size: 32, usage: 0x08 | 0x80, label: `${name}.eye-adapt-fallback` },
-    new Uint8Array(32),
-  );
-  if (!fallbackEyeBufRes.ok) {
-    assets.destroyShaderProgram(dilateRes.value);
-    assets.destroyShaderProgram(reconRes.value);
-    assets.destroySampler(samplerRes.value);
-    if (ownsPool) historyPool.dispose();
-    return fallbackEyeBufRes;
-  }
-
-  const dilateShader: ShaderProgramId = dilateRes.value;
-  const reconShader: ShaderProgramId = reconRes.value;
-  const linearSampler: SamplerId = samplerRes.value;
-  const fallbackEyeBuf: BufferId = fallbackEyeBufRes.value;
   let eyeAdaptationSource = options.eyeAdaptationSource;
   let useEyeAdaptThisFrame = false;
 
   const colorKey = `${name}.color-history`;
   const stabKey = `${name}.stab-history`;
   const dilateKey = `${name}.dilated-history`;
+  const responseKey = `${name}.response-history`;
+  // Set by `opaqueFeature` while a graph is built and taken by `feature` later in that build.
+  let opaqueCopy: KernelGraphTextureHandle | undefined;
   const STORAGE_HISTORY_USAGE = 0x01 | 0x02 | 0x04 | 0x08 | 0x10; // COPY_SRC|COPY_DST|TEXTURE|STORAGE|RENDER
 
   let renderScale = Math.max(0.5, Math.min(1.0, options.renderScale ?? 1.0));
@@ -703,13 +1093,37 @@ export function createTsrKernelFeature(
   const varianceGamma = Math.max(0.5, options.varianceGamma ?? 1.35);
   let exposureHint = Math.max(0.1, options.exposureHint ?? 1.0);
 
-  const uboF32 = new Float32Array(52); // 208 bytes (16B aligned)
+  const uboF32 = new Float32Array(92); // 368 bytes (16B aligned)
   const uboBytes = new Uint8Array(uboF32.buffer);
   const invCurrVp = new Float32Array(16);
   const prevVp = new Float32Array(16);
   const prevCamPos: [number, number, number] = [0, 0, 0];
   const prevJitterUv: [number, number] = [0, 0];
   let hasPrevVp = false;
+
+  /** Writes the snapshot slots into the uniforms and picks the slot this frame captures. */
+  const scheduleSnapshots = (usable: boolean, valid: boolean): void => {
+    for (let slot = 0; slot < TSR_RESURRECTION_SLOTS; slot++) {
+      const snapshot = snapshots[slot] as Snapshot;
+      uboF32.set(snapshot.viewProj, 52 + slot * 16);
+      const at = 84 + slot * 4;
+      uboF32[at] = snapshot.camera[0];
+      uboF32[at + 1] = snapshot.camera[1];
+      uboF32[at + 2] = snapshot.camera[2];
+      uboF32[at + 3] = usable && snapshot.valid && valid ? 1 : 0;
+    }
+    if (!valid) {
+      framesSinceReset = 0;
+      for (const snapshot of snapshots) snapshot.valid = false;
+    }
+    // Capture once history has converged, alternating slots so one snapshot is always at
+    // least an interval old.
+    framesSinceReset++;
+    captureSlot =
+      usable && framesSinceReset % resurrectionInterval === 0
+        ? (framesSinceReset / resurrectionInterval) % TSR_RESURRECTION_SLOTS
+        : -1;
+  };
 
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name,
@@ -724,6 +1138,9 @@ export function createTsrKernelFeature(
       let colorSlot: TemporalHistorySlot | undefined;
       let stabSlot: TemporalHistorySlot | undefined;
       let dilateSlot: TemporalHistorySlot | undefined;
+      let responseSlot: TemporalHistorySlot | undefined;
+      const opaqueColor = opaqueCopy ?? srcColor;
+      opaqueCopy = undefined;
 
       const ensureSlots = (frame: KernelStandardPipelineFrame): void => {
         const effScale = Math.max(0.5, Math.min(1.0, frame.renderScale ?? renderScale));
@@ -750,75 +1167,76 @@ export function createTsrKernelFeature(
         colorSlot = cRes.ok ? cRes.value : undefined;
         stabSlot = sRes.ok ? sRes.value : undefined;
         dilateSlot = dRes.ok ? dRes.value : undefined;
+        const rRes = historyPool.acquire(responseKey, {
+          width: inW,
+          height: inH,
+          format: TEXTURE_FORMAT_RGBA8_UNORM,
+          usage: STORAGE_HISTORY_USAGE,
+        });
+        responseSlot = rRes.ok ? rRes.value : undefined;
       };
 
-      const dilatedReadRes = builder.importTexture(
-        `${name}.dilated-read`,
-        { format: 'rgba16float' },
-        (f) => {
+      // Every history side is imported; the first failure, if any, ends the install below.
+      let importFailure: Result<never, KernelError> | undefined;
+      const history = (
+        label: string,
+        format: GPUTextureFormat,
+        pick: () => TextureId | undefined,
+      ): KernelGraphTextureHandle => {
+        const imported = builder.importTexture(`${name}.${label}`, { format }, (f) => {
           ensureSlots(f);
-          return dilateSlot?.read ?? (0 as never);
-        },
-      );
-      if (!dilatedReadRes.ok) return dilatedReadRes;
-      const dilatedWriteRes = builder.importTexture(
-        `${name}.dilated-write`,
-        { format: 'rgba16float' },
-        (f) => {
-          ensureSlots(f);
-          return dilateSlot?.write ?? (0 as never);
-        },
-      );
-      if (!dilatedWriteRes.ok) return dilatedWriteRes;
-      const dilatedRead = dilatedReadRes.value;
-      const dilatedWrite = dilatedWriteRes.value;
-
-      const histColorReadRes = builder.importTexture(
-        `${name}.hist-color-read`,
-        { format: hdrFormat },
-        (f) => {
-          ensureSlots(f);
-          return colorSlot?.read ?? (0 as never);
-        },
-      );
-      if (!histColorReadRes.ok) return histColorReadRes;
-      const histColorWriteRes = builder.importTexture(
-        `${name}.hist-color-write`,
-        { format: hdrFormat },
-        (f) => {
-          ensureSlots(f);
-          return colorSlot?.write ?? (0 as never);
-        },
-      );
-      if (!histColorWriteRes.ok) return histColorWriteRes;
-      const histStabReadRes = builder.importTexture(
-        `${name}.hist-stab-read`,
-        { format: 'rgba8unorm' },
-        (f) => {
-          ensureSlots(f);
-          return stabSlot?.read ?? (0 as never);
-        },
-      );
-      if (!histStabReadRes.ok) return histStabReadRes;
-      const histStabWriteRes = builder.importTexture(
-        `${name}.hist-stab-write`,
-        { format: 'rgba8unorm' },
-        (f) => {
-          ensureSlots(f);
-          return stabSlot?.write ?? (0 as never);
-        },
-      );
-      if (!histStabWriteRes.ok) return histStabWriteRes;
-
-      const histColorRead = histColorReadRes.value;
-      const histColorWrite = histColorWriteRes.value;
-      const histStabRead = histStabReadRes.value;
-      const histStabWrite = histStabWriteRes.value;
+          return pick() ?? (0 as never);
+        });
+        if (imported.ok) return imported.value;
+        importFailure ??= imported;
+        return srcColor;
+      };
+      const dilatedRead = history('dilated-read', 'rgba16float', () => dilateSlot?.read);
+      const dilatedWrite = history('dilated-write', 'rgba16float', () => dilateSlot?.write);
+      const responseRead = history('response-read', 'rgba8unorm', () => responseSlot?.read);
+      const responseWrite = history('response-write', 'rgba8unorm', () => responseSlot?.write);
+      const histColorRead = history('hist-color-read', hdrFormat, () => colorSlot?.read);
+      const histColorWrite = history('hist-color-write', hdrFormat, () => colorSlot?.write);
+      const histStabRead = history('hist-stab-read', 'rgba8unorm', () => stabSlot?.read);
+      const histStabWrite = history('hist-stab-write', 'rgba8unorm', () => stabSlot?.write);
+      if (importFailure !== undefined) return importFailure;
       const eyeAdaptBufRes = builder.importBuffer(`${name}.eye-adapt`, () =>
         useEyeAdaptThisFrame ? (eyeAdaptationSource?.() ?? fallbackEyeBuf) : fallbackEyeBuf,
       );
       if (!eyeAdaptBufRes.ok) return eyeAdaptBufRes;
       const eyeAdaptBufHandle = eyeAdaptBufRes.value;
+
+      // Each snapshot texture is imported once to be read by the resolve pass and once as the
+      // capture target, so the capture never becomes a producer the resolve pass waits for.
+      const snapshotRefs: {
+        colorRead: typeof histColorRead;
+        guideRead: typeof histColorRead;
+        colorWrite: typeof histColorRead;
+        guideWrite: typeof histColorRead;
+      }[] = [];
+      for (let slot = 0; slot < TSR_RESURRECTION_SLOTS; slot++) {
+        const snapshot = snapshots[slot] as Snapshot;
+        const imported = (label: string, pick: () => TextureId | undefined) =>
+          builder.importTexture(
+            `${name}.resurrect${slot}-${label}`,
+            { format: 'rgba16float' },
+            (f) => pick() ?? f.defaultWhiteTexture,
+          );
+        const colorRead = imported('color-read', () => snapshot.color);
+        if (!colorRead.ok) return colorRead;
+        const guideRead = imported('guide-read', () => snapshot.guide);
+        if (!guideRead.ok) return guideRead;
+        const colorWrite = imported('color-write', () => snapshot.color);
+        if (!colorWrite.ok) return colorWrite;
+        const guideWrite = imported('guide-write', () => snapshot.guide);
+        if (!guideWrite.ok) return guideWrite;
+        snapshotRefs.push({
+          colorRead: colorRead.value,
+          guideRead: guideRead.value,
+          colorWrite: colorWrite.value,
+          guideWrite: guideWrite.value,
+        });
+      }
 
       let uboOffset = 0;
       let uboLength = 0;
@@ -869,6 +1287,8 @@ export function createTsrKernelFeature(
           uboF32[49] = hasPrevVp ? prevCamPos[1] : frame.camera.position[1];
           uboF32[50] = hasPrevVp ? prevCamPos[2] : frame.camera.position[2];
           uboF32[51] = hasPrevVp ? prevJitterUv[1] : 0;
+          const usable = ensureSnapshots(frame.width, frame.height, inW, inH);
+          scheduleSnapshots(usable, valid);
 
           const slice = res.writeUniform(uboBytes);
           uboOffset = slice.offset;
@@ -891,8 +1311,48 @@ export function createTsrKernelFeature(
       });
       if (!p1.ok) return p1;
 
+      let responseBg: BindingSetId | 0 = 0;
+      const pResponse = builder.addComputePass(`${name}.response`, {
+        textureReads: [srcColor, opaqueColor, dilatedWrite, responseRead],
+        textureWrites: [responseWrite],
+        prepare(_frame, res) {
+          const b = res.beginBindingSet();
+          b.bindUniformSlice(0, uboOffset, uboLength);
+          res.bindTexture(b, 1, srcColor);
+          res.bindTexture(b, 2, opaqueColor);
+          res.bindTexture(b, 3, dilatedWrite);
+          res.bindTexture(b, 4, responseRead);
+          res.bindTexture(b, 5, responseWrite);
+          responseBg = b.finish();
+        },
+        encode(pass, frame) {
+          if (responseBg === 0) return;
+          const effScale = Math.max(0.5, Math.min(1.0, frame.renderScale ?? renderScale));
+          const inW = Math.max(1, Math.round(frame.width * effScale));
+          const inH = Math.max(1, Math.round(frame.height * effScale));
+          pass.dispatch(
+            responseShader,
+            responseBg,
+            0,
+            0,
+            Math.ceil(inW / 8),
+            Math.ceil(inH / 8),
+            1,
+          );
+        },
+      });
+      if (!pResponse.ok) return pResponse;
+
       const p2 = builder.addComputePass(`${name}.reconstruct`, {
-        textureReads: [srcColor, dilatedWrite, histColorRead, histStabRead],
+        textureReads: [
+          srcColor,
+          dilatedWrite,
+          dilatedRead,
+          histColorRead,
+          histStabRead,
+          responseWrite,
+          ...snapshotRefs.flatMap((refs) => [refs.colorRead, refs.guideRead]),
+        ],
         textureWrites: [histColorWrite, histStabWrite],
         bufferReads: [eyeAdaptBufHandle],
         prepare(frame, res) {
@@ -909,6 +1369,13 @@ export function createTsrKernelFeature(
           res.bindTexture(b, 6, histColorWrite);
           res.bindTexture(b, 7, histStabWrite);
           b.bindBuffer(8, eyeBuf);
+          res.bindTexture(b, 9, dilatedRead);
+          for (let slot = 0; slot < TSR_RESURRECTION_SLOTS; slot++) {
+            const refs = snapshotRefs[slot] as (typeof snapshotRefs)[0];
+            res.bindTexture(b, 10 + slot * 2, refs.colorRead);
+            res.bindTexture(b, 11 + slot * 2, refs.guideRead);
+          }
+          res.bindTexture(b, 14, responseWrite);
           reconBg = b.finish();
           prevVp.set(frame.camera.unjitteredViewProj ?? frame.camera.viewProj, 0);
           prevCamPos[0] = frame.camera.position[0];
@@ -935,7 +1402,77 @@ export function createTsrKernelFeature(
       });
       if (!p2.ok) return p2;
 
+      for (let slot = 0; slot < TSR_RESURRECTION_SLOTS; slot++) {
+        const refs = snapshotRefs[slot] as (typeof snapshotRefs)[0];
+        const snapshot = snapshots[slot] as Snapshot;
+        let captureBg: BindingSetId | 0 = 0;
+        const captured = builder.addComputePass(`${name}.resurrect${slot}`, {
+          textureReads: [histColorWrite, dilatedWrite],
+          textureWrites: [refs.colorWrite, refs.guideWrite],
+          when: () => captureSlot === slot,
+          prepare(frame, res) {
+            const b = res.beginBindingSet();
+            res.bindTexture(b, 0, histColorWrite);
+            res.bindTexture(b, 1, dilatedWrite);
+            res.bindTexture(b, 2, refs.colorWrite);
+            res.bindTexture(b, 3, refs.guideWrite);
+            captureBg = b.finish();
+            snapshot.viewProj.set(frame.camera.unjitteredViewProj ?? frame.camera.viewProj);
+            snapshot.camera[0] = frame.camera.position[0];
+            snapshot.camera[1] = frame.camera.position[1];
+            snapshot.camera[2] = frame.camera.position[2];
+            snapshot.valid = true;
+            captures++;
+          },
+          encode(pass, frame) {
+            if (captureBg === 0) return;
+            pass.dispatch(
+              snapshotShader,
+              captureBg,
+              0,
+              0,
+              Math.ceil(frame.width / 8),
+              Math.ceil(frame.height / 8),
+              1,
+            );
+          },
+        });
+        if (!captured.ok) return captured;
+      }
+
       targets.setCurrentColor?.(histColorWrite);
+      return ok(undefined);
+    },
+  };
+
+  const opaqueFeature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+    name: `${name}.opaque`,
+    stage: 'before-transparent',
+    enabled: true,
+    install(builder, targets) {
+      opaqueCopy = undefined;
+      if (feature.enabled === false || targets.sceneDepth === undefined) return ok(undefined);
+      const source = targets.currentColor ?? targets.sceneColor;
+      const copy = builder.createTexture(`${name}.opaque-color`, {
+        format: hdrFormat,
+        scale: targets.sceneScale ?? 1,
+      });
+      if (!copy.ok) return copy;
+      let bindings: BindingSetId | 0 = 0;
+      const pass = builder.addRasterPass(`${name}.opaque`, {
+        reads: [source],
+        colorAttachments: [{ target: copy.value, loadOp: 'clear', storeOp: 'store' }],
+        prepare(_frame, res) {
+          const b = res.beginBindingSet();
+          res.bindTexture(b, 0, source);
+          bindings = b.finish();
+        },
+        encode(encoder) {
+          if (bindings !== 0) encoder.drawFullscreen(opaqueShader, bindings);
+        },
+      });
+      if (!pass.ok) return pass;
+      opaqueCopy = copy.value;
       return ok(undefined);
     },
   };
@@ -943,6 +1480,7 @@ export function createTsrKernelFeature(
   let disposed = false;
   return ok({
     feature,
+    opaqueFeature,
     setRenderScale(scale: number): void {
       const clamped = Math.max(0.5, Math.min(1.0, scale));
       if (Math.abs(clamped - renderScale) > 1e-4) {
@@ -962,7 +1500,22 @@ export function createTsrKernelFeature(
     setEyeAdaptationSource(source: (() => BufferId | undefined) | undefined): void {
       eyeAdaptationSource = source;
     },
+    inspectResurrection(): TsrResurrectionInspection {
+      return {
+        enabled: resurrection,
+        snapshots: snapshots.filter((snapshot) => snapshot.valid).length,
+        bytes:
+          snapshotWidth === 0
+            ? 0
+            : TSR_RESURRECTION_SLOTS *
+              8 *
+              (snapshotWidth * snapshotHeight + snapshotInWidth * snapshotInHeight),
+        captures,
+      };
+    },
     resetHistory(): void {
+      framesSinceReset = 0;
+      for (const snapshot of snapshots) snapshot.valid = false;
       hasPrevVp = false;
       historyPool.invalidate(colorKey);
       historyPool.invalidate(stabKey);
@@ -971,6 +1524,10 @@ export function createTsrKernelFeature(
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      releaseSnapshots();
+      assets.destroyShaderProgram(snapshotShader);
+      assets.destroyShaderProgram(responseShader);
+      assets.destroyShaderProgram(opaqueShader);
       assets.destroyShaderProgram(dilateShader);
       assets.destroyShaderProgram(reconShader);
       assets.destroySampler(linearSampler);
@@ -981,6 +1538,7 @@ export function createTsrKernelFeature(
         historyPool.release(colorKey);
         historyPool.release(stabKey);
         historyPool.release(dilateKey);
+        historyPool.release(responseKey);
       }
     },
   });

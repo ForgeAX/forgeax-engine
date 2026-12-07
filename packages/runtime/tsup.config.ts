@@ -14,8 +14,10 @@ export default defineConfig({
     'src/shader-publication.ts',
     'src/tasks.ts',
     'src/water-buoyancy-solver.ts',
+    'src/water-render-world.ts',
   ],
   external: [
+    '@forgeax/engine-graphics-extras',
     '@forgeax/engine-ecs',
     '@forgeax/engine-math',
     '@forgeax/engine-pack',

@@ -608,9 +608,12 @@ the game. These operations do not save scene edits.
 `dev look` is the look-dev loop over the same owner page. Its route admits like
 `capture` (it waits for an edited revision), waits for the startup overlay and two
 fresh submissions, and captures each `--viewports` x `--cameras` view, restoring the
-viewport and releasing the observation camera afterwards. `look-report.ts` computes
-the per-view `metrics` (size and whether the frame is one flat colour) and `findings`
-(renderer error, flat frame) from the composed PNG; the owner keeps
+viewport and releasing the observation camera afterwards. Each view returns its
+PNG and pixel size and nothing about the picture; a look whose frame loop submits no new
+frame fails with `live-look-frame-stalled`. `--samples '[[x,y],...]'` adds, per view, the
+HDR value and frontmost surface under those pixels of that view's PNG, read while the
+view's camera and size are still held; there is no separate pixel command, so a sample
+cannot be taken through a different camera than its picture. The owner keeps
 one retained browser across reloads (each runtime page gets a fresh context, because
 development modules are bound to their program session) and serves its project
 children from a stable `.forgeax/generated/dev` root with a `.forgeax/dev/vite`
@@ -2896,8 +2899,9 @@ session handle retain offline Pack inspection, including source identity and
 revision. ScriptablePack inspection does not re-evaluate `build`. Rebuild tools
 are advertised only when the provider supplies a build owner.
 
-`engine.run.start/status/observe/reload/stop/capture/verify/eval/find/focus` and
-`engine.run.camera.*` reuse the live-dev lifecycle with independent resources.
+`engine.run.start/status/observe/reload/stop/capture/verify/eval` reuse the live-dev
+lifecycle with independent resources. A sealed run is driven and checked; scene
+inspection there goes through `eval`.
 They are available through the same ToolApi and `forgeax engine run ...` CLI.
 
 | Boundary | Contract |
@@ -3253,7 +3257,7 @@ inputs. Readiness requires matching input bytes plus the Engine CLI and exported
 Pack. Game template manifests do not install View. SDK init receipt 2.0.0 includes the
 tool input digest; old or partial installations require initialization again.
 
-The embedded View tool's file inventory in `scripts/forgeax/sdk-view.mjs`
+The embedded View tool's file inventory in `scripts/forgeax/engine-view.mjs`
 also owns its public Node probes and their local dependencies. Staging and test
 fixtures consume that same inventory. Installed probes retain their failure
 evidence helper; npm-pack tests load those helpers after removing the source

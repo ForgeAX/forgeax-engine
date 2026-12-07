@@ -1,6 +1,6 @@
 import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import type { RustEditMesh } from './edit-mesh';
-import { readLastBlobJson, textEncoder } from './ffi-codec';
+import { reviveNumber, textDecoder, textEncoder } from './ffi-codec';
 import {
   align4,
   align8,
@@ -10,10 +10,9 @@ import {
   readI32Slice,
   writeF64,
   writeI32,
-  writeU32,
 } from './ops-ext';
+import { invokeModelingRpc, invokeModelingRpcRaw, WireEncoder } from './protocol';
 import { err, type KernelResult, ok, readKernelError } from './result';
-import { copyScratch } from './wasm-io';
 
 const DEFORM_REPORT_F64_COUNT = 204;
 const DEFORM_REPORT_I32_COUNT = 139;
@@ -659,6 +658,175 @@ export function rustExtArapReport(
   });
 }
 
+export interface RustBooleanOutputMetrics {
+  readonly treeNodes: number;
+  readonly fragments: number;
+  readonly faces: number;
+  readonly welded: number;
+  readonly slivers: number;
+  readonly collapsed: number;
+  readonly tJunctions: number;
+  readonly nonManifold: number;
+  readonly openEdges: number;
+  readonly attempts: number;
+}
+
+export interface RustBooleanProvenance {
+  readonly operand: Uint8Array;
+  readonly face: Int32Array;
+  readonly triangle: Int32Array;
+}
+
+export interface RustBooleanLocation {
+  readonly reason: 'open-edge' | 'non-manifold-edge';
+  readonly output: number;
+  readonly position: readonly [number, number, number];
+}
+
+export interface RustBooleanJobReport {
+  readonly inputTriangles: number;
+  readonly toolComponents: number;
+  readonly outputs: readonly {
+    readonly metrics: RustBooleanOutputMetrics;
+    readonly provenance: RustBooleanProvenance;
+  }[];
+  readonly locations: readonly RustBooleanLocation[];
+  readonly workSpent: number;
+}
+
+function readBooleanOutputMetrics(iv: Int32Array, b: number): RustBooleanOutputMetrics {
+  return {
+    treeNodes: iv[b] ?? 0,
+    fragments: iv[b + 1] ?? 0,
+    faces: iv[b + 2] ?? 0,
+    welded: iv[b + 3] ?? 0,
+    slivers: iv[b + 4] ?? 0,
+    collapsed: iv[b + 5] ?? 0,
+    tJunctions: iv[b + 6] ?? 0,
+    nonManifold: iv[b + 7] ?? 0,
+    openEdges: iv[b + 8] ?? 0,
+    attempts: iv[b + 9] ?? 0,
+  };
+}
+
+function readBooleanOutputs(
+  iv: Int32Array,
+  provAll: Int32Array,
+  outputCount: number,
+): { metrics: RustBooleanOutputMetrics; provenance: RustBooleanProvenance }[] {
+  const outputs: { metrics: RustBooleanOutputMetrics; provenance: RustBooleanProvenance }[] = [];
+  let cursor = 0;
+  for (let k = 0; k < outputCount; k++) {
+    const n = provAll[cursor++] ?? 0;
+    const operand = new Uint8Array(n);
+    const face = new Int32Array(n);
+    const triangle = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      operand[i] = provAll[cursor++] ?? 0;
+      face[i] = provAll[cursor++] ?? 0;
+      triangle[i] = provAll[cursor++] ?? 0;
+    }
+    outputs.push({
+      metrics: readBooleanOutputMetrics(iv, 4 + k * 10),
+      provenance: { operand, face, triangle },
+    });
+  }
+  return outputs;
+}
+
+function decodeBooleanJobResponse(raw: Uint8Array, maxLoc: number): RustBooleanJobReport {
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const fCount = 1 + maxLoc * 3;
+  const f = new Float64Array(fCount);
+  let off = 0;
+  for (let i = 0; i < fCount; i++, off += 8) f[i] = dv.getFloat64(off, true);
+  const iCount = 24 + maxLoc * 2;
+  const iv = new Int32Array(iCount);
+  for (let i = 0; i < iCount; i++, off += 4) iv[i] = dv.getInt32(off, true);
+  const provLen = dv.getUint32(off, true);
+  off += 4;
+  const provAll = new Int32Array(provLen);
+  for (let i = 0; i < provLen; i++, off += 4) provAll[i] = dv.getInt32(off, true);
+
+  const outputCount = iv[2] ?? 1;
+  const locCount = Math.min(maxLoc, iv[3] ?? 0);
+  const locations: RustBooleanLocation[] = [];
+  for (let i = 0; i < locCount; i++) {
+    locations.push({
+      reason: (iv[24 + i * 2] ?? 0) === 1 ? 'non-manifold-edge' : 'open-edge',
+      output: iv[24 + i * 2 + 1] ?? 0,
+      position: [f[1 + i * 3] ?? 0, f[1 + i * 3 + 1] ?? 0, f[1 + i * 3 + 2] ?? 0],
+    });
+  }
+  return {
+    inputTriangles: iv[0] ?? 0,
+    toolComponents: iv[1] ?? 0,
+    outputs: readBooleanOutputs(iv, provAll, outputCount),
+    locations,
+    workSpent: f[0] ?? 0,
+  };
+}
+
+export function rustExtBooleanJob(
+  meshA: RustEditMesh,
+  meshB: RustEditMesh,
+  operation: 'union' | 'difference' | 'intersection' | 'split',
+  tolerance: number,
+  workBudget: number,
+  outMesh0: RustEditMesh,
+  splitMesh?: RustEditMesh,
+): KernelResult<RustBooleanJobReport> {
+  const MAX_LOC = 32;
+  const opCode =
+    operation === 'union'
+      ? 0
+      : operation === 'difference'
+        ? 1
+        : operation === 'intersection'
+          ? 2
+          : 3;
+  const req = new WireEncoder(49)
+    .u64(meshA.rawHandle)
+    .u64(meshB.rawHandle)
+    .u64(outMesh0.rawHandle)
+    .u64(splitMesh !== undefined ? splitMesh.rawHandle : 0n)
+    .u8(opCode)
+    .f64(tolerance)
+    .f64(workBudget)
+    .finish();
+  const res = invokeModelingRpcRaw('rpc.ops_job.boolean_job', req, meshA.wasm);
+  outMesh0.syncAfterExternalWrite();
+  if (splitMesh !== undefined) splitMesh.syncAfterExternalWrite();
+  if (!res.ok) return res;
+  return ok(decodeBooleanJobResponse(res.value, MAX_LOC));
+}
+
+const CAVITY_FAULT_KINDS = ['flat', 'touching', 'orphan', 'crossing', 'nested'] as const;
+
+export interface RustCavityFault {
+  readonly kind: (typeof CAVITY_FAULT_KINDS)[number];
+  readonly component: number;
+  readonly polygons: number;
+}
+
+export function rustExtBooleanCavityFault(
+  mesh: RustEditMesh,
+  eps: number,
+  workBudget: number,
+): KernelResult<RustCavityFault | undefined> {
+  const req = new WireEncoder(24).u64(mesh.rawHandle).f64(eps).f64(workBudget).finish();
+  const res = invokeModelingRpcRaw('rpc.ops_job.boolean_cavity_fault', req, mesh.wasm);
+  if (!res.ok) return res;
+  const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
+  if (dv.getInt32(0, true) === 0) return ok(undefined);
+  const kind = CAVITY_FAULT_KINDS[dv.getInt32(4, true)] ?? 'flat';
+  return ok({
+    kind,
+    component: dv.getInt32(8, true),
+    polygons: dv.getInt32(12, true),
+  });
+}
+
 export function rustExtBooleanCloseSoup(
   wasmMesh: RustEditMesh,
   ids: readonly (readonly number[])[],
@@ -671,54 +839,30 @@ export function rustExtBooleanCloseSoup(
   readonly inserted: number;
   readonly collapsed: number;
 }> {
-  const wasm = wasmMesh.wasm;
-  const flat: number[] = [];
-  const lens: number[] = [];
+  let totalIds = 0;
+  for (const lp of ids) totalIds += lp.length;
+  const enc = new WireEncoder(16 + ids.length * 8 + totalIds * 4 + positions.length * 24)
+    .u32(ids.length)
+    .u32(positions.length)
+    .f64(eps);
+  for (const lp of ids) enc.u32(lp.length);
   for (const lp of ids) {
-    lens.push(lp.length);
-    for (const v of lp) flat.push(v);
+    for (const v of lp) enc.i32(v);
   }
-  const posFlat: number[] = [];
-  for (const p of positions) posFlat.push(p[0], p[1], p[2]);
-  const fBytes = align8(Math.max(4, flat.length * 4));
-  const lBytes = align8(Math.max(4, lens.length * 4));
-  const sBytes = align8(Math.max(4, sources.length * 4));
-  const pBytes = align8(Math.max(8, posFlat.length * 8));
-  const outIBytes = align8(16);
-  const base = align8(wasm.mk_scratch_ensure(fBytes + lBytes + sBytes + pBytes + outIBytes + 32));
-  let cursor = base;
-  const fPtr = cursor;
-  if (flat.length > 0) writeI32(wasm, fPtr, flat);
-  cursor += fBytes;
-  const lPtr = cursor;
-  if (lens.length > 0) writeU32(wasm, lPtr, lens);
-  cursor += lBytes;
-  const sPtr = cursor;
-  if (sources.length > 0) writeI32(wasm, sPtr, sources);
-  cursor += sBytes;
-  const pPtr = cursor;
-  if (posFlat.length > 0) writeF64(wasm, pPtr, posFlat);
-  cursor += pBytes;
-  const outIPtr = cursor;
-  const st = wasm.mk_boolean_close_soup(
-    fPtr,
-    lPtr,
-    sPtr,
-    ids.length,
-    pPtr,
-    positions.length,
-    eps,
-    outIPtr,
-  );
-  if (st !== 0) return err(readKernelError(wasm));
-  const iv = new Int32Array(wasm.memory.buffer, outIPtr, 4);
-  const loopCount = iv[0] ?? 0;
-  const slivers = iv[1] ?? 0;
-  const inserted = iv[2] ?? 0;
-  const collapsed = iv[3] ?? 0;
-  const packedPtr = wasm.mk_last_i32s_ptr();
-  const packedLen = wasm.mk_last_i32s_len();
-  const packed = copyScratch(wasm, Int32Array, packedPtr, packedLen);
+  for (const s of sources) enc.i32(s);
+  for (const p of positions) enc.vec3(p);
+
+  const res = invokeModelingRpcRaw('rpc.ops_job.boolean_close_soup', enc.finish(), wasmMesh.wasm);
+  if (!res.ok) return res;
+  const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
+  const loopCount = dv.getInt32(0, true);
+  const slivers = dv.getInt32(4, true);
+  const inserted = dv.getInt32(8, true);
+  const collapsed = dv.getInt32(12, true);
+  const packedLen = dv.getUint32(16, true);
+  const packed = new Int32Array(packedLen);
+  let off = 20;
+  for (let i = 0; i < packedLen; i++, off += 4) packed[i] = dv.getInt32(off, true);
   const loops: { loop: number[]; source: number }[] = [];
   let c = 0;
   for (let i = 0; i < loopCount; i++) {
@@ -729,6 +873,308 @@ export function rustExtBooleanCloseSoup(
     loops.push({ loop, source });
   }
   return ok({ loops, slivers, inserted, collapsed });
+}
+
+export function rustExtBspSplitPoly(
+  wasmMesh: RustEditMesh,
+  plane: { readonly n: readonly [number, number, number]; readonly w: number },
+  poly: {
+    readonly points: readonly (readonly [number, number, number])[];
+    readonly plane: { readonly n: readonly [number, number, number]; readonly w: number };
+  },
+  eps: number,
+  settle = true,
+): KernelResult<{
+  readonly front?: readonly [number, number, number][];
+  readonly back?: readonly [number, number, number][];
+  readonly coplanar?: readonly [number, number, number][];
+  readonly aligned: boolean;
+}> {
+  const enc = new WireEncoder(80 + poly.points.length * 24)
+    .vec3(plane.n)
+    .f64(plane.w)
+    .vec3(poly.plane.n)
+    .f64(poly.plane.w)
+    .u32(poly.points.length)
+    .u8(settle ? 1 : 0)
+    .f64(eps);
+  for (const p of poly.points) enc.vec3(p);
+
+  const res = invokeModelingRpcRaw('rpc.ops_job.bsp_split_poly', enc.finish(), wasmMesh.wasm);
+  if (!res.ok) return res;
+  const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
+  const fl = dv.getInt32(0, true);
+  const bl = dv.getInt32(4, true);
+  const cl = dv.getInt32(8, true);
+  const aligned = dv.getInt32(12, true) !== 0;
+  let off = 16;
+  const readPts = (n: number): [number, number, number][] => {
+    const out: [number, number, number][] = [];
+    for (let i = 0; i < n; i++) {
+      out.push([
+        dv.getFloat64(off, true),
+        dv.getFloat64(off + 8, true),
+        dv.getFloat64(off + 16, true),
+      ]);
+      off += 24;
+    }
+    return out;
+  };
+  return ok({
+    ...(fl > 0 ? { front: readPts(fl) } : {}),
+    ...(bl > 0 ? { back: readPts(bl) } : {}),
+    ...(cl > 0 ? { coplanar: readPts(cl) } : {}),
+    aligned,
+  });
+}
+
+export interface RustRemeshJobFlowAlong {
+  readonly along: readonly [number, number, number];
+}
+export interface RustRemeshJobFlowAround {
+  readonly around: {
+    readonly axis: readonly [number, number, number];
+    readonly center: readonly [number, number, number];
+  };
+}
+export interface RustRemeshJobFlowFrom {
+  readonly from: readonly [number, number, number];
+}
+export interface RustRemeshJobFlowCurve {
+  readonly curve: readonly (readonly [number, number, number])[];
+}
+export type RustRemeshJobFlow =
+  | RustRemeshJobFlowAlong
+  | RustRemeshJobFlowAround
+  | RustRemeshJobFlowFrom
+  | RustRemeshJobFlowCurve;
+
+export interface RustRemeshJobConfig {
+  readonly operation: 'simplify' | 'isotropic' | 'tiling';
+  readonly faces: readonly number[] | 'all';
+  readonly constraints: {
+    readonly boundary: 'free' | 'slide' | 'pin';
+    readonly sharp: 'free' | 'slide' | 'pin';
+    readonly seam: 'free' | 'slide' | 'pin';
+    readonly material: 'free' | 'slide' | 'pin';
+    readonly label: 'free' | 'slide' | 'pin';
+  };
+  readonly quadric?: 'plane' | 'volume' | 'attribute';
+  readonly targetFaces?: number;
+  readonly maxError?: number;
+  readonly clearance?: number;
+  readonly maxAspect?: number;
+  readonly maxValence?: number;
+  readonly silhouette?: {
+    readonly eyes: readonly (readonly [number, number, number])[];
+    readonly weight: number;
+  };
+  readonly targetEdgeLength?: number;
+  readonly adaptive?: { readonly error: number; readonly minEdge: number };
+  readonly iterations?: number;
+  readonly smoothing?: number;
+  readonly direction?: {
+    readonly guides:
+      | 'principal'
+      | readonly {
+          readonly faces?: readonly number[];
+          readonly flow: RustRemeshJobFlow;
+          readonly anisotropy?: number;
+        }[];
+    readonly anisotropy: number;
+    readonly constrain?: readonly number[];
+  };
+}
+
+export interface RustRemeshJobReport {
+  readonly status: 'ok' | 'partial';
+  readonly workSpent: number;
+  readonly provenance: Int32Array;
+  readonly locations: readonly [number, number, number][];
+  readonly metrics: Record<string, number>;
+}
+
+function packRemeshScalars(config: RustRemeshJobConfig): number[] {
+  return [
+    config.targetFaces ?? Number.NaN,
+    config.maxError ?? Number.NaN,
+    config.clearance ?? Number.NaN,
+    config.maxAspect ?? Number.NaN,
+    config.maxValence ?? Number.NaN,
+    config.silhouette?.weight ?? Number.NaN,
+    config.targetEdgeLength ?? Number.NaN,
+    config.adaptive?.error ?? Number.NaN,
+    config.adaptive?.minEdge ?? Number.NaN,
+    config.iterations ?? Number.NaN,
+    config.smoothing ?? Number.NaN,
+    config.direction?.anisotropy ?? Number.NaN,
+  ];
+}
+
+function packRemeshGuides(dir: RustRemeshJobConfig['direction']): {
+  dirMode: number;
+  guideCount: number;
+  guideMeta: number[];
+  guideFaces: number[];
+  guideF64: number[];
+} {
+  const guideMeta: number[] = [];
+  const guideFaces: number[] = [];
+  const guideF64: number[] = [];
+  if (dir === undefined) {
+    return { dirMode: 0, guideCount: 0, guideMeta, guideFaces, guideF64 };
+  }
+  if (dir.guides === 'principal') {
+    return { dirMode: 1, guideCount: 0, guideMeta, guideFaces, guideF64 };
+  }
+  const curvePts: number[] = [];
+  for (const g of dir.guides) {
+    const fOff = guideFaces.length;
+    const fLen = g.faces === undefined ? -1 : g.faces.length;
+    if (g.faces !== undefined) {
+      for (const fid of g.faces) guideFaces.push(fid);
+    }
+    let flowKind = 0;
+    let v0: readonly [number, number, number] = [0, 0, 0];
+    let v1: readonly [number, number, number] = [0, 0, 0];
+    const cOff = curvePts.length / 3;
+    let cLen = 0;
+    if ('along' in g.flow) {
+      flowKind = 0;
+      v0 = g.flow.along;
+    } else if ('around' in g.flow) {
+      flowKind = 1;
+      v0 = g.flow.around.axis;
+      v1 = g.flow.around.center;
+    } else if ('from' in g.flow) {
+      flowKind = 2;
+      v0 = g.flow.from;
+    } else {
+      flowKind = 3;
+      cLen = g.flow.curve.length;
+      for (const pt of g.flow.curve) curvePts.push(pt[0], pt[1], pt[2]);
+    }
+    guideMeta.push(flowKind, fOff, fLen, cOff, cLen);
+    guideF64.push(g.anisotropy ?? Number.NaN, v0[0], v0[1], v0[2], v1[0], v1[1], v1[2]);
+  }
+  for (const x of curvePts) guideF64.push(x);
+  return { dirMode: 2, guideCount: dir.guides.length, guideMeta, guideFaces, guideF64 };
+}
+
+const REMESH_OPTIONAL_METRICS: readonly (readonly [string, number])[] = [
+  ['collapses', 4],
+  ['blockedCollapses', 5],
+  ['clearanceBlocked', 6],
+  ['lastCollapseError', 7],
+  ['stoppedByMaxError', 8],
+  ['splits', 9],
+  ['flips', 10],
+  ['iterations', 11],
+  ['normalFlipsPrevented', 12],
+  ['passes', 13],
+  ['prevented', 14],
+  ['fieldConstrained', 15],
+  ['fieldRoughness', 16],
+  ['volumeBefore', 20],
+  ['volumeAfter', 21],
+  ['volumeChange', 22],
+  ['edgeLengthMean', 23],
+  ['edgeLengthMin', 24],
+  ['edgeLengthMax', 25],
+  ['edgesInRange', 26],
+];
+
+function decodeRemeshJobResponse(raw: Uint8Array): RustRemeshJobReport {
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const mv = new Float64Array(27);
+  let off = 0;
+  for (let i = 0; i < 27; i++, off += 8) mv[i] = dv.getFloat64(off, true);
+  const status = (mv[0] ?? 0) === 0 ? 'ok' : 'partial';
+  const workSpent = mv[1] ?? 0;
+  const metrics: Record<string, number> = {
+    trianglesBefore: mv[2] ?? 0,
+    trianglesAfter: mv[3] ?? 0,
+    hausdorff: mv[17] ?? 0,
+    hausdorffMean: mv[18] ?? 0,
+    hausdorffRelative: mv[19] ?? 0,
+  };
+  for (const [name, idx] of REMESH_OPTIONAL_METRICS) {
+    const v = mv[idx] ?? Number.NaN;
+    if (!Number.isNaN(v)) metrics[name] = v;
+  }
+
+  const provLen = dv.getUint32(off, true);
+  off += 4;
+  const provenance = new Int32Array(provLen);
+  for (let i = 0; i < provLen; i++, off += 4) provenance[i] = dv.getInt32(off, true);
+
+  const locCount = dv.getUint32(off, true);
+  off += 4;
+  const locations: [number, number, number][] = [];
+  for (let i = 0; i < locCount; i++) {
+    locations.push([
+      dv.getFloat64(off, true),
+      dv.getFloat64(off + 8, true),
+      dv.getFloat64(off + 16, true),
+    ]);
+    off += 24;
+  }
+  return { status, workSpent, provenance, locations, metrics };
+}
+
+export function rustExtRemeshJob(
+  inputMesh: RustEditMesh,
+  outMesh: RustEditMesh,
+  config: RustRemeshJobConfig,
+  workBudget: number,
+): KernelResult<RustRemeshJobReport> {
+  const opKind = config.operation === 'simplify' ? 0 : config.operation === 'isotropic' ? 1 : 2;
+  const quadricKind = config.quadric === 'plane' ? 0 : config.quadric === 'attribute' ? 2 : 1;
+  const lvl = (l: 'free' | 'slide' | 'pin') => (l === 'free' ? 0 : l === 'pin' ? 2 : 1);
+  const cBits =
+    lvl(config.constraints.boundary) |
+    (lvl(config.constraints.sharp) << 2) |
+    (lvl(config.constraints.seam) << 4) |
+    (lvl(config.constraints.material) << 6) |
+    (lvl(config.constraints.label) << 8);
+
+  const isAll = config.faces === 'all';
+  const facesArr = isAll ? [] : config.faces;
+  const scalars = packRemeshScalars(config);
+  const eyes = config.silhouette?.eyes ?? [];
+  const constrainArr = config.direction?.constrain ?? [];
+  const { dirMode, guideCount, guideMeta, guideFaces, guideF64 } = packRemeshGuides(
+    config.direction,
+  );
+
+  const enc = new WireEncoder(256 + facesArr.length * 4 + guideF64.length * 8)
+    .u64(inputMesh.rawHandle)
+    .u64(outMesh.rawHandle)
+    .u8(opKind)
+    .u8(quadricKind)
+    .u8(dirMode)
+    .u32(cBits)
+    .u32(isAll ? 0xffffffff : facesArr.length);
+  if (!isAll) {
+    for (const f of facesArr) enc.i32(f);
+  }
+  for (const s of scalars) enc.f64(s);
+  enc.u32(eyes.length);
+  for (const e of eyes) enc.vec3(e);
+  enc.u32(constrainArr.length);
+  for (const c of constrainArr) enc.i32(c);
+  enc.u32(guideCount);
+  for (const gm of guideMeta) enc.i32(gm);
+  enc.u32(guideFaces.length);
+  for (const gf of guideFaces) enc.i32(gf);
+  enc.u32(guideF64.length);
+  for (const gv of guideF64) enc.f64(gv);
+  enc.f64(workBudget);
+
+  const res = invokeModelingRpcRaw('rpc.ops_job.remesh_job', enc.finish(), inputMesh.wasm);
+  if (!res.ok) return res;
+  outMesh.syncAfterExternalWrite();
+  return ok(decodeRemeshJobResponse(res.value));
 }
 
 export interface RustFullOpError {
@@ -785,61 +1231,34 @@ export function rustExtBevelFull(
   | { readonly ok: true; readonly report: RustBevelFullReport }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wasm = mesh.wasm;
   const pe = options.perEdge ?? [];
   const rolesStr = pe.length > 0 ? pe.map((p) => p.role ?? '').join('\0') : '';
   const rolesBytes = rolesStr.length > 0 ? textEncoder.encode(rolesStr) : new Uint8Array(0);
 
-  const eBytes = align8(Math.max(4, edges.length * 4));
-  const peIdBytes = align8(Math.max(4, pe.length * 4));
-  const peWBytes = align8(Math.max(8, pe.length * 8));
-  const rBytes = align8(Math.max(4, rolesBytes.length));
-  const base = align8(wasm.mk_scratch_ensure(eBytes + peIdBytes + peWBytes + rBytes + 16));
-  const ePtr = base;
-  const peIdPtr = ePtr + eBytes;
-  const peWPtr = peIdPtr + peIdBytes;
-  const rPtr = peWPtr + peWBytes;
+  const enc = new WireEncoder(64 + edges.length * 4 + pe.length * 12 + rolesBytes.byteLength)
+    .u64(mesh.rawHandle)
+    .f64(options.width)
+    .u32(options.segments)
+    .u8(options.material !== undefined ? 1 : 0)
+    .i32(options.material ?? 0)
+    .f64(options.tolerance)
+    .i32(options.label)
+    .i32(options.tag)
+    .u32(edges.length);
+  for (const e of edges) enc.i32(e);
+  enc.u32(pe.length);
+  for (const p of pe) enc.i32(p.edge);
+  for (const p of pe) enc.f64(p.width);
+  enc.blob(rolesBytes);
 
-  if (edges.length > 0) writeI32(wasm, ePtr, edges);
-  if (pe.length > 0) {
-    writeI32(
-      wasm,
-      peIdPtr,
-      pe.map((p) => p.edge),
-    );
-    writeF64(
-      wasm,
-      peWPtr,
-      pe.map((p) => p.width),
-    );
-  }
-  if (rolesBytes.length > 0) {
-    new Uint8Array(wasm.memory.buffer, rPtr, rolesBytes.length).set(rolesBytes);
-  }
-
-  const st = wasm.mk_bevel_full(
-    mesh.rawHandle,
-    ePtr,
-    edges.length,
-    options.width,
-    options.segments,
-    options.material !== undefined ? 1 : 0,
-    options.material ?? 0,
-    options.tolerance,
-    options.label,
-    options.tag,
-    peIdPtr,
-    peWPtr,
-    pe.length,
-    rPtr,
-    rolesBytes.length,
-  );
-  if (st < 0) return err(readKernelError(wasm));
+  const res = invokeModelingRpc('rpc.ops_job.bevel_full', enc.finish(), mesh.wasm);
+  if (!res.ok) return res;
   mesh.syncAfterExternalWrite();
-  if (st === 1) {
-    return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  const parsed = JSON.parse(textDecoder.decode(res.value.bytes), reviveNumber);
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parsed as RustFullOpError });
   }
-  return ok({ ok: true, report: readLastBlobJson<RustBevelFullReport>(wasm) });
+  return ok({ ok: true, report: parsed as RustBevelFullReport });
 }
 
 export function rustExtPanelLineFull(
@@ -865,40 +1284,36 @@ export function rustExtPanelLineFull(
   | { readonly ok: true; readonly report: RustPanelLineFullReport }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wasm = mesh.wasm;
   const ids = target.kind === 'edges' ? target.edges : target.faces;
-  const idsPtr = align8(wasm.mk_scratch_ensure(Math.max(4, ids.length * 4) + 8));
-  if (ids.length > 0) writeI32(wasm, idsPtr, ids);
   const pt = target.kind === 'plane' ? target.point : ([0, 0, 0] as const);
   const nm = target.kind === 'plane' ? target.normal : ([0, 0, 0] as const);
   const profCode = options.profile === 'v' ? 1 : options.profile === 'u' ? 2 : 0;
 
-  const st = wasm.mk_panel_line_full(
-    mesh.rawHandle,
-    target.kind === 'edges' ? 0 : 1,
-    idsPtr,
-    ids.length,
-    pt[0],
-    pt[1],
-    pt[2],
-    nm[0],
-    nm[1],
-    nm[2],
-    options.width,
-    options.depth,
-    profCode,
-    options.material !== undefined ? 1 : 0,
-    options.material ?? 0,
-    options.tolerance,
-    options.label,
-    options.tag,
-  );
-  if (st < 0) return err(readKernelError(wasm));
+  const enc = new WireEncoder(112 + ids.length * 4)
+    .u64(mesh.rawHandle)
+    .u32(target.kind === 'edges' ? 0 : 1)
+    .u32(ids.length);
+  for (const id of ids) enc.i32(id);
+  enc
+    .vec3(pt)
+    .vec3(nm)
+    .f64(options.width)
+    .f64(options.depth)
+    .u32(profCode)
+    .u8(options.material !== undefined ? 1 : 0)
+    .i32(options.material ?? 0)
+    .f64(options.tolerance)
+    .i32(options.label)
+    .i32(options.tag);
+
+  const res = invokeModelingRpc('rpc.ops_job.panel_line_full', enc.finish(), mesh.wasm);
+  if (!res.ok) return res;
   mesh.syncAfterExternalWrite();
-  if (st === 1) {
-    return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  const parsed = JSON.parse(textDecoder.decode(res.value.bytes), reviveNumber);
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parsed as RustFullOpError });
   }
-  return ok({ ok: true, report: readLastBlobJson<RustPanelLineFullReport>(wasm) });
+  return ok({ ok: true, report: parsed as RustPanelLineFullReport });
 }
 
 export interface RustUnitOffsetsReport {
@@ -927,15 +1342,15 @@ export function rustExtUnitOffsetsFull(
   | { readonly ok: true; readonly report: RustUnitOffsetsReport }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wasm = mesh.wasm;
-  const fPtr = align8(wasm.mk_scratch_ensure(Math.max(4, faces.length * 4) + 8));
-  if (faces.length > 0) writeI32(wasm, fPtr, faces);
-  const st = wasm.mk_unit_offsets_full(mesh.rawHandle, fPtr, faces.length);
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) {
-    return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  const enc = new WireEncoder(12 + faces.length * 4).u64(mesh.rawHandle).u32(faces.length);
+  for (const f of faces) enc.i32(f);
+  const res = invokeModelingRpc('rpc.ops_job.unit_offsets_full', enc.finish(), mesh.wasm);
+  if (!res.ok) return res;
+  const parsed = JSON.parse(textDecoder.decode(res.value.bytes), reviveNumber);
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parsed as RustFullOpError });
   }
-  return ok({ ok: true, report: readLastBlobJson<RustUnitOffsetsReport>(wasm) });
+  return ok({ ok: true, report: parsed as RustUnitOffsetsReport });
 }
 
 export function rustExtShellFull(
@@ -961,7 +1376,6 @@ export function rustExtShellFull(
   | { readonly ok: true; readonly report: RustShellFullReport }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wasm = mesh.wasm;
   const folds = options.folds ?? [];
   const foldF64: number[] = [];
   const foldSpans: number[] = [];
@@ -975,49 +1389,35 @@ export function rustExtShellFull(
       for (const f of fold.at) foldAtFaces.push(f);
     }
   }
-
-  const fBytes = align8(Math.max(4, faces.length * 4));
-  const oBytes = align8(Math.max(4, open.length * 4));
-  const ffBytes = align8(Math.max(8, foldF64.length * 8));
-  const fsBytes = align8(Math.max(4, foldSpans.length * 4));
-  const faBytes = align8(Math.max(4, foldAtFaces.length * 4));
-  const base = align8(wasm.mk_scratch_ensure(fBytes + oBytes + ffBytes + fsBytes + faBytes + 16));
-  const fPtr = base;
-  const oPtr = fPtr + fBytes;
-  const ffPtr = oPtr + oBytes;
-  const fsPtr = ffPtr + ffBytes;
-  const faPtr = fsPtr + fsBytes;
-
-  if (faces.length > 0) writeI32(wasm, fPtr, faces);
-  if (open.length > 0) writeI32(wasm, oPtr, open);
-  if (foldF64.length > 0) writeF64(wasm, ffPtr, foldF64);
-  if (foldSpans.length > 0) writeI32(wasm, fsPtr, foldSpans);
-  if (foldAtFaces.length > 0) writeI32(wasm, faPtr, foldAtFaces);
-
   const dirCode = options.direction === 'out' ? 1 : options.direction === 'both' ? 2 : 0;
-  const st = wasm.mk_shell_full(
-    mesh.rawHandle,
-    fPtr,
-    faces.length,
-    oPtr,
-    open.length,
-    options.thickness,
-    dirCode,
-    options.clamp ? 1 : 0,
-    options.taper !== undefined ? 1 : 0,
-    options.taper ?? 0,
-    options.label,
-    options.tolerance,
-    folds.length,
-    ffPtr,
-    fsPtr,
-    faPtr,
-    foldAtFaces.length,
-  );
-  if (st < 0) return err(readKernelError(wasm));
+  const enc = new WireEncoder(
+    64 + faces.length * 4 + open.length * 4 + foldF64.length * 8 + foldAtFaces.length * 4,
+  )
+    .u64(mesh.rawHandle)
+    .u32(faces.length);
+  for (const f of faces) enc.i32(f);
+  enc.u32(open.length);
+  for (const o of open) enc.i32(o);
+  enc
+    .f64(options.thickness)
+    .u32(dirCode)
+    .u8(options.clamp ? 1 : 0)
+    .u8(options.taper !== undefined ? 1 : 0)
+    .f64(options.taper ?? 0)
+    .i32(options.label)
+    .f64(options.tolerance)
+    .u32(folds.length);
+  for (const fv of foldF64) enc.f64(fv);
+  for (const fs of foldSpans) enc.i32(fs);
+  enc.u32(foldAtFaces.length);
+  for (const fa of foldAtFaces) enc.i32(fa);
+
+  const res = invokeModelingRpc('rpc.ops_job.shell_full', enc.finish(), mesh.wasm);
+  if (!res.ok) return res;
   mesh.syncAfterExternalWrite();
-  if (st === 1) {
-    return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  const parsed = JSON.parse(textDecoder.decode(res.value.bytes), reviveNumber);
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parsed as RustFullOpError });
   }
-  return ok({ ok: true, report: readLastBlobJson<RustShellFullReport>(wasm) });
+  return ok({ ok: true, report: parsed as RustShellFullReport });
 }

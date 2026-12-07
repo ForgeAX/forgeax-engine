@@ -143,6 +143,8 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
   directional.castShadow = DIRECTIONAL_LIGHT_CAST_SHADOW;
   scene.add(directional, directional.target);
 
+  const movingLights: { light: PointLight | SpotLight; base: readonly [number, number, number] }[] = [];
+  const moveLights = params.get('movingLights') === '1';
   const lightRandom = mulberry32(PERF_WORKLOAD_SEED ^ 0x9e3779b9);
   for (let index = 0; index < options.pointLightCount; index += 1) {
     const x = -18 + lightRandom() * 36;
@@ -155,6 +157,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
       PUNCTUAL_DECAY_EXPONENT,
     );
     light.position.set(x, y, z);
+    movingLights.push({ light, base: [x, y, z] });
     scene.add(light);
   }
   for (let index = 0; index < options.spotLightCount; index += 1) {
@@ -170,6 +173,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
       PUNCTUAL_DECAY_EXPONENT,
     );
     light.position.set(x, y, z);
+    movingLights.push({ light, base: [x, y, z] });
     light.target.position.set(0, 0, 0);
     // Three's SpotLight target is a scene object and must be attached for the
     // target transform to participate in the render traversal.
@@ -224,6 +228,13 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
         cube.rotation.y = elapsed * (0.35 + (processed % 17) * 0.013) + processed * 0.0007;
         processed += 1;
       }
+      if (moveLights)
+        for (const [index, { light, base }] of movingLights.entries())
+          light.position.set(
+            base[0] + Math.sin(elapsed * 1.3 + index) * 2,
+            base[1] + Math.cos(elapsed * 0.9 + index) * 2,
+            base[2],
+          );
       evidence.cubeUpdateSamplesMs.push(performance.now() - updateStart);
       evidence.processedCubeCount = processed;
       evidence.cameraRotationRadians = elapsed * 0.18;

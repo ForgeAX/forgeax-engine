@@ -250,8 +250,9 @@ describe('directional CSM shadowOnly cascade packing', () => {
     expect(primary?.shadowCascadeVps).toHaveLength(4);
   });
 
-  it('triggers shadow atlas refresh when packed far cascade sets needsUpdate while ignoring unslotted dynSun', () => {
+  it('triggers shadow atlas refresh when packed far cascade or dynamic-only dynSun sets needsUpdate while ignoring unslotted static shadow-only lights', () => {
     const sunDir = new Vector3(0.7, 0.7, -0.1).normalize();
+    const misalignedDir = new Vector3(-0.7, 0.7, 0.1).normalize();
     const target = new Vector3(10, 0, 10);
     const sun = makeDirectional({
       color: 0xfff6ea,
@@ -277,6 +278,18 @@ describe('directional CSM shadowOnly cascade packing', () => {
       autoUpdate: false,
       needsUpdate: false,
     });
+    const unslottedStatic = makeDirectional({
+      color: 0x000000,
+      intensity: 1,
+      target,
+      sunDir: misalignedDir,
+      dist: 600,
+      halfExtent: 260,
+      near: 10,
+      far: 1500,
+      autoUpdate: false,
+      needsUpdate: false,
+    });
     const dynSun = makeDirectional({
       color: 0x000000,
       intensity: 1,
@@ -287,17 +300,26 @@ describe('directional CSM shadowOnly cascade packing', () => {
       near: 10,
       far: 260,
       autoUpdate: false,
-      needsUpdate: true,
+      needsUpdate: false,
       dynShadowOnly: true,
     });
 
     const collected = createCollectedThreeLights();
-    collected.directional.push(sun, farSun, dynSun);
+    collected.directional.push(sun, farSun, unslottedStatic, dynSun);
     const pending: DirectShadowLightLike[] = [];
 
-    // Only unslotted dynSun has needsUpdate=true -> must NOT force full-atlas re-render.
-    const dynOnly = evaluateDirectShadowUpdates(collected, true, true, pending);
-    expect(dynOnly).toEqual({ skipShadowRender: true, forceRevisionBump: false });
+    // Non-dynamic unslotted shadow light setting needsUpdate=true must NOT force full-atlas re-render.
+    unslottedStatic.shadow.needsUpdate = true;
+    const unslottedOnly = evaluateDirectShadowUpdates(collected, true, true, pending);
+    expect(unslottedOnly).toEqual({ skipShadowRender: true, forceRevisionBump: false });
+    expect(pending).toEqual([unslottedStatic]);
+    clearPendingShadowUpdates(pending);
+
+    // Dynamic-only shadow overlay (dynSun) setting needsUpdate=true MUST refresh the atlas
+    // so moving actors never freeze on stale pre-spawn static shadow frames.
+    dynSun.shadow.needsUpdate = true;
+    const dynDirty = evaluateDirectShadowUpdates(collected, true, true, pending);
+    expect(dynDirty).toEqual({ skipShadowRender: false, forceRevisionBump: true });
     expect(pending).toEqual([dynSun]);
 
     // Packed farSun sets needsUpdate=true -> MUST refresh atlas and clear pending updates.

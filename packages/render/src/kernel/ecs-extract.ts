@@ -41,6 +41,7 @@ import {
   TONEMAP_REINHARD_EXTENDED,
   TONEMAP_UE_FILMIC,
 } from '../components/camera';
+import { CameraView } from '../components/camera-view';
 import { ClippingPlanes, extractClippingPlanes } from '../components/clipping-planes';
 import { DirectionalLight } from '../components/directional-light';
 import { Fog, FogModeValue } from '../components/fog';
@@ -60,6 +61,7 @@ import { readDirectLightFunction } from '../extract/light-function';
 import { resolveVisibility } from '../extract/visibility';
 import type { LightFunctionAtlasCandidate } from '../prepare/light-function-atlas/types';
 import { buildRectAreaWorldFrame } from '../render-system-extract';
+import { getActiveCamera } from '../systems/active-camera';
 import type { KernelLightModifierCandidate } from './light-modifiers';
 
 export interface ExtractWorldToKernelOptions {
@@ -76,22 +78,27 @@ export interface ExtractWorldToKernelOptions {
   readonly contactShadows?: boolean | undefined;
 }
 
-function isIdentityMat4(m: ArrayLike<number>): boolean {
+/** The identity test of `writePoseMatrixAt`, on the matrix starting at `o`. */
+export function isIdentityMat4At(m: ArrayLike<number>, o: number): boolean {
   return (
-    m[0] === 1 &&
-    m[5] === 1 &&
-    m[10] === 1 &&
-    m[15] === 1 &&
-    m[12] === 0 &&
-    m[13] === 0 &&
-    m[14] === 0 &&
-    m[1] === 0 &&
-    m[2] === 0 &&
-    m[4] === 0 &&
-    m[6] === 0 &&
-    m[8] === 0 &&
-    m[9] === 0
+    m[o] === 1 &&
+    m[o + 5] === 1 &&
+    m[o + 10] === 1 &&
+    m[o + 15] === 1 &&
+    m[o + 12] === 0 &&
+    m[o + 13] === 0 &&
+    m[o + 14] === 0 &&
+    m[o + 1] === 0 &&
+    m[o + 2] === 0 &&
+    m[o + 4] === 0 &&
+    m[o + 6] === 0 &&
+    m[o + 8] === 0 &&
+    m[o + 9] === 0
   );
+}
+
+function isIdentityMat4(m: ArrayLike<number>): boolean {
+  return isIdentityMat4At(m, 0);
 }
 
 function composeTrsMat4At(
@@ -205,6 +212,7 @@ function extractCameraBloom(cam: {
   readonly bloom: number;
   readonly bloomThreshold: number;
   readonly bloomIntensity: number;
+  readonly bloomRadius: number;
 }) {
   const active =
     cam.postProcessing !== false &&
@@ -215,6 +223,7 @@ function extractCameraBloom(cam: {
     enabled: true as const,
     threshold: cam.bloomThreshold,
     intensity: cam.bloomIntensity,
+    radius: cam.bloomRadius,
   };
 }
 
@@ -247,19 +256,22 @@ function extractCameraOptics(
     readonly far: number;
     readonly fov: number;
     readonly aspect: number;
+    readonly autoAspect?: boolean | undefined;
     readonly left: number;
     readonly right: number;
     readonly bottom: number;
     readonly top: number;
   },
   fallbackAspect: number,
+  hasCameraView = false,
 ) {
   const proj = new Float32Array(16);
   const isOrtho = cam.projection === CAMERA_PROJECTION_ORTHOGRAPHIC;
   const near = Math.max(0.01, cam.near);
   const far = Math.max(cam.far, 1);
   const fov = cam.fov > 0 ? cam.fov : (60 * Math.PI) / 180;
-  const aspect = cam.aspect > 0 ? cam.aspect : fallbackAspect;
+  const useAuthoredAspect = hasCameraView ? cam.autoAspect === false : true;
+  const aspect = useAuthoredAspect && cam.aspect > 0 ? cam.aspect : fallbackAspect;
   if (isOrtho) {
     kernelMat4Ortho(cam.left, cam.right, cam.bottom, cam.top, near, far, proj);
   } else {
@@ -407,10 +419,12 @@ function buildExtractedCameraFromRow(
       readonly far: number;
       readonly fov: number;
       readonly aspect: number;
+      readonly autoAspect?: boolean | undefined;
       readonly clearColor: ArrayLike<number> | undefined;
       readonly postProcessing: boolean | undefined;
       readonly antialias: number;
       readonly exposure: number;
+      readonly whitePoint?: number;
       readonly tonemap: number;
       readonly cullMask: number;
       readonly temperature: number;
@@ -422,10 +436,11 @@ function buildExtractedCameraFromRow(
   lensFields: ReturnType<typeof extractCameraLensFields>,
   aspect: number,
   defaultClearColor: readonly [number, number, number, number],
+  hasCameraView = false,
 ): KernelStandardCameraInput {
   const camWorld = resolvePoseMatrix(globalTransform, transform);
   const view = kernelMat4Invert(camWorld, new Float32Array(16));
-  const optics = extractCameraOptics(cam, aspect);
+  const optics = extractCameraOptics(cam, aspect, hasCameraView);
   const viewProj = kernelMat4Multiply(optics.proj, view, new Float32Array(16));
   const cc = cam.clearColor;
   const clearColor: readonly [number, number, number, number] =
@@ -446,6 +461,9 @@ function buildExtractedCameraFromRow(
     clearColor,
     exposure: autoExposure !== undefined ? 1.0 : cam.exposure > 0 ? cam.exposure : 1.0,
     ...(autoExposure === undefined ? {} : { autoExposure }),
+    ...(typeof cam.whitePoint === 'number' && Number.isFinite(cam.whitePoint) && cam.whitePoint > 0
+      ? { whitePoint: cam.whitePoint }
+      : {}),
     tonemap: mapCameraTonemap(cam.tonemap),
     cullMask: cam.cullMask >>> 0 || 0xffff_ffff,
     ...(bloom === undefined ? {} : { bloom }),
@@ -454,19 +472,43 @@ function buildExtractedCameraFromRow(
     fxaa,
   };
 }
+/**
+ * The camera the World names as active, when the draw names none. A selection that borrows another
+ * camera's view draws that camera from the selected entity's pose. A selection that no longer
+ * names a camera is ignored, which leaves the first display camera.
+ */
+function activeCameraSelection(
+  world: World,
+): { readonly camera: EntityHandle; readonly pose?: EntityHandle } | undefined {
+  const active = getActiveCamera(world);
+  if (active === undefined) return undefined;
+  const entity = active.entity as EntityHandle;
+  if (!world.hasComponent(entity, Camera)) return undefined;
+  const view = active.viewEntity as EntityHandle | undefined;
+  if (view === undefined || view === entity || !world.hasComponent(view, Camera))
+    return { camera: entity };
+  return { camera: view, pose: entity };
+}
+
 function extractCamera(
   world: World,
   width: number,
   height: number,
   defaultClearColor: readonly [number, number, number, number],
-  cameraEntity?: EntityHandle | undefined,
+  requestedCamera?: EntityHandle | undefined,
 ): KernelStandardCameraInput {
+  const active = requestedCamera === undefined ? activeCameraSelection(world) : undefined;
+  const cameraEntity = requestedCamera ?? active?.camera;
+  const pose = active?.pose;
+  const poseGlobal = pose === undefined ? undefined : world.get(pose, GlobalTransform);
+  const poseLocal = pose === undefined ? undefined : world.get(pose, Transform);
   const aspect = Math.max(width, 1) / Math.max(height, 1);
   let selected: KernelStandardCameraInput | undefined;
   let fallback: KernelStandardCameraInput | undefined;
   const q = world.query({
     read: [Camera],
     optional: [
+      CameraView,
       Transform,
       GlobalTransform,
       ClippingPlanes,
@@ -489,15 +531,28 @@ function extractCamera(
         row.get(MotionBlur),
         cam,
       );
-      const built = buildExtractedCameraFromRow(
-        cam,
-        row.get(GlobalTransform),
-        row.get(Transform),
-        row.get(ClippingPlanes),
-        lensFields,
-        aspect,
-        defaultClearColor,
-      );
+      const built = {
+        ...buildExtractedCameraFromRow(
+          cam,
+          isMatch && pose !== undefined
+            ? poseGlobal?.ok
+              ? poseGlobal.value
+              : undefined
+            : row.get(GlobalTransform),
+          isMatch && pose !== undefined
+            ? poseLocal?.ok
+              ? poseLocal.value
+              : undefined
+            : row.get(Transform),
+          row.get(ClippingPlanes),
+          lensFields,
+          aspect,
+          defaultClearColor,
+          row.get(CameraView) !== undefined,
+        ),
+        viewHistoryKey: `camera:${Number(row.entity)}`,
+        historyVersion: cam.historyVersion ?? 0,
+      };
       if (isMatch) selected = built;
       else fallback = built;
     });
@@ -588,6 +643,9 @@ function buildPointLightInput(
         readonly nearPlane: number;
         readonly farPlane: number;
         readonly shadowIntensity: number;
+        readonly depthBias?: number | undefined;
+        readonly normalBias?: number | undefined;
+        readonly shadowBiasMode?: number | undefined;
       }
     | undefined,
   mat: Float32Array,
@@ -613,7 +671,13 @@ function buildPointLightInput(
     ),
     ...(ps === undefined
       ? {}
-      : buildLocalShadowFields(ps.nearPlane, ps.farPlane, ps.shadowIntensity, finiteRange)),
+      : {
+          ...buildLocalShadowFields(ps.nearPlane, ps.farPlane, ps.shadowIntensity, finiteRange),
+          shadowBias: Number.isFinite(ps.depthBias) ? ps.depthBias : 0.08,
+          shadowNormalBias: Number.isFinite(ps.normalBias) ? ps.normalBias : 0.6,
+          shadowBiasMode:
+            ps.shadowBiasMode === 1 ? ('constant' as const) : ('receiverPlane' as const),
+        }),
   };
 }
 

@@ -7,6 +7,7 @@ import {
   runtimeAssets,
 } from '@forgeax/engine-assets-runtime/internal';
 import { type EntityHandle, Time, type World } from '@forgeax/engine-ecs';
+import { createWorldReplicaSource, type WorldReplicaDelta } from '@forgeax/engine-ecs/replica';
 import { VIDEO_SOURCE_PROVIDER_KEY, videoSourceExtent } from '@forgeax/engine-graphics-extras';
 import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
 import type { RhiCaps } from '@forgeax/engine-rhi';
@@ -33,6 +34,10 @@ import { MeshFilter } from '../components/mesh-filter';
 import { Visibility, VisibilityStateValue } from '../components/visibility';
 import { EnvironmentFrameGate } from '../extract/environment-frame-gate';
 import { renderMaterialContext } from '../extract/material-context';
+import {
+  type EditorAssistanceSourceFrame,
+  extractEditorAssistance,
+} from '../features/editor-assistance/source';
 import { isRenderFeatureTextureSource } from '../features/feature-texture-source';
 import { fullscreenRenderFeatureDeclaration } from '../features/fullscreen';
 import {
@@ -112,9 +117,12 @@ import {
   renderPublicationRecordBytes,
   renderPublicationRecordColumns,
 } from './record';
+import { RENDER_WORLD_COMPONENTS } from './render-world-components';
+import { ReplicaAssetReferences } from './replica-asset-references';
 import { worldRenderResources } from './resource-scope';
 import { SkinJointReferences } from './skin-joints';
 import { publicationTargetSources, type RenderPublicationTargetOwner } from './targets';
+import { WaterPublicationDependencies } from './water-dependencies';
 
 type TextureConsumerMembers<T> = Map<number, readonly T[]>;
 export interface TextureConsumerRoster<T> {
@@ -226,17 +234,53 @@ export function projectTextureConsumers(
   return { videos, canvases };
 }
 
+function lookupWorldVideoSource(
+  world: World,
+  entity: EntityHandle,
+  clip: AssetHandle<'video'>,
+): HTMLVideoElement | VideoFrame | undefined {
+  if (world.hasResource(VIDEO_SOURCE_PROVIDER_KEY)) {
+    const direct = world.getResource(VIDEO_SOURCE_PROVIDER_KEY).getSource(entity, clip);
+    if (direct !== undefined) return direct;
+  }
+  const raw = (
+    world as unknown as {
+      readonly resources?: ReadonlyMap<
+        { readonly name?: string },
+        {
+          getSource?: (
+            e: EntityHandle,
+            c: AssetHandle<'video'>,
+          ) => HTMLVideoElement | VideoFrame | undefined;
+        }
+      >;
+    }
+  ).resources;
+  if (raw === undefined) return undefined;
+  let found: HTMLVideoElement | VideoFrame | undefined;
+  for (const [k, v] of raw) {
+    if (k?.name === 'VideoSourceProvider' && typeof v?.getSource === 'function') {
+      const candidate = v.getSource(entity, clip);
+      if (candidate !== undefined) found = candidate;
+    }
+  }
+  return found;
+}
+
 function publicationVideoFrames(
   world: World,
   consumers: TextureConsumerRoster<number>,
 ): RenderPublication['videoFrames'] {
-  if (consumers.size === 0 || !world.hasResource(VIDEO_SOURCE_PROVIDER_KEY)) return [];
-  const provider = world.getResource(VIDEO_SOURCE_PROVIDER_KEY);
+  if (consumers.size === 0) return [];
   const frames: RenderPublication['videoFrames'][number][] = [];
   try {
     consumers.forEach((clips, entity) => {
       for (const clip of clips) {
-        const source = provider.getSource(entity as EntityHandle, clip as AssetHandle<'video'>);
+        const source = lookupWorldVideoSource(
+          world,
+          entity as EntityHandle,
+          clip as AssetHandle<'video'>,
+        );
         if (source === undefined || videoSourceExtent(source) === undefined) continue;
         frames.push({ entity, clip, frame: new VideoFrame(source) });
       }
@@ -417,6 +461,8 @@ export function createRenderPublisher(
   const assetObserver = assets.observe().unwrap();
   const sourceRecords = runtimeAssets(world.assets);
   const assetClosure = new PublishedAssetClosure();
+  const replicaSource = createWorldReplicaSource(world, RENDER_WORLD_COMPONENTS);
+  const replicaAssets = new ReplicaAssetReferences(RENDER_WORLD_COMPONENTS);
   const materialIds = new WeakMap<MaterialResource, number>();
   const materialRecords = new Map<
     number,
@@ -479,6 +525,7 @@ export function createRenderPublisher(
   const flights = new Map<number, SourceFeatureFlight>();
   const skinJoints = new SkinJointReferences();
   let frameDependencies = new Set<number>();
+  const waterDependencies = new WaterPublicationDependencies(world, assets);
   let revision = 0,
     disposed = false,
     failed = false;
@@ -548,8 +595,25 @@ export function createRenderPublisher(
    * One candidate preparation: source changes observed at construction, then
    * the packet and the deferred acceptance that commits its publisher state.
    */
+  const editorAssistanceSourceFeature: RenderFeature<EditorAssistanceSourceFrame | undefined> =
+    Object.freeze({
+      identity: 'forgeax.editor-assistance',
+      inactiveSourceData: undefined,
+      extract: (context: RenderFeatureExtractContext) => ok(extractEditorAssistance(context)),
+      assetDependencies: (data: EditorAssistanceSourceFrame | undefined) =>
+        data?.meshes.map((mesh) => mesh.handle) ?? [],
+      plan: () => ok({ work: [] }),
+    });
+
   class PublicationPreparation {
-    private readonly sourceFeatures = features.map((feature) => feature.source ?? feature);
+    private readonly sourceFeatures = [
+      ...features.map((feature) => feature.source ?? feature),
+      ...(features.some(
+        (feature) => (feature.source ?? feature).identity === 'forgeax.editor-assistance',
+      )
+        ? []
+        : [editorAssistanceSourceFeature]),
+    ];
     readonly sourceChanges: RenderSourceChanges;
     get batch() {
       return this.sourceChanges.batch;
@@ -864,6 +928,7 @@ export function createRenderPublisher(
       const metadata = retainStatistics(extractedMetadata, acceptedMetadata);
       const removedConsumers = new Set([...this.removed, ...this.nextDependencies.keys()]);
       this.updateAssetClosure(removedConsumers, nextFrameDependencies);
+      const replica = this.readReplica();
       const preparedRows: PreparedAssetRow[] = [];
       const assetRows =
         this.closure?.rows((handle, revision) =>
@@ -911,6 +976,7 @@ export function createRenderPublisher(
         features: featureRows,
         ...(surfaceDynamicInputs.length ? { surfaceDynamicInputs } : {}),
         drawParameters: drawParameters?.packet,
+        replica: replica.delta,
         assetVersions: this.addedAssetVersions(),
         retiredAssetVersions: this.retiredAssetVersions(),
         programs: [...this.programs.values()],
@@ -945,6 +1011,7 @@ export function createRenderPublisher(
             this.sourceChanges.accept();
             drawParameters?.accept();
             this.assetBatch.accept();
+            replica.accept();
             assetVersions = this.nextAssetVersions;
             commitMaterialProjections(retired, materialProjections);
             this.closure?.commit();
@@ -1614,6 +1681,7 @@ export function createRenderPublisher(
           nextFrameDependencies.add(handle);
         }
       }
+      for (const handle of waterDependencies.handles()) nextFrameDependencies.add(handle);
       return nextFrameDependencies;
     }
 
@@ -1700,6 +1768,21 @@ export function createRenderPublisher(
       for (const joint of this.retiredJoints ?? EMPTY_IDENTITIES)
         columns.retiredJoints[index++] = joint;
       return columns;
+    }
+
+    /** The render World delta, with its asset references held by the publication closure. */
+    private readReplica(): { readonly delta: WorldReplicaDelta; accept(): void } {
+      const read = replicaSource.read();
+      const references = replicaAssets.stage(read.delta, ownsClosedLevelRow);
+      for (const handle of references.acquired) this.publicationClosure().acquire(handle);
+      for (const handle of references.released) this.publicationClosure().release(handle);
+      return {
+        delta: read.delta,
+        accept: () => {
+          read.accept();
+          references.accept();
+        },
+      };
     }
 
     // New holds precede old releases so a rebinding keeps shared closure members resident.
@@ -2194,6 +2277,7 @@ export function createRenderPublisher(
       dependencies.clear();
       assetObserver.dispose();
       assetClosure.clear();
+      replicaAssets.clear();
       assetVersions.clear();
       publishedMaterialProjections.clear();
       materialRecords.clear();

@@ -56,6 +56,11 @@ function resolveBundledWorkerPath(spi: NativeHostSpi, scriptUrl: string): string
   if (rel.length > 0 && typeof spi.assetExists === 'function') {
     if (spi.assetExists(`bundle/${rel}`)) return `bundle/${rel}`;
     if (spi.assetExists(rel)) return rel;
+    if (rel.startsWith('assets/') && rel.length > 'assets/'.length) {
+      const stripped = rel.slice('assets/'.length);
+      if (spi.assetExists(`bundle/${stripped}`)) return `bundle/${stripped}`;
+      if (spi.assetExists(stripped)) return stripped;
+    }
   }
   return target;
 }

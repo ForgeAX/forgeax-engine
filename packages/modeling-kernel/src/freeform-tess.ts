@@ -1,15 +1,5 @@
-import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import type { RustEditMesh } from './edit-mesh';
-import {
-  align8,
-  domainBlobResult,
-  readLastBlobBytes,
-  requireWasm,
-  reviveNumber,
-  stageBytes,
-  textDecoder,
-  textEncoder,
-} from './ffi-codec';
+import { align8, reviveNumber, textDecoder, textEncoder } from './ffi-codec';
 import type {
   RustFfDomainOutcome,
   RustFfErrorPayload,
@@ -26,8 +16,9 @@ import {
   type RustNurbsPatchSide,
   type RustNurbsSurface,
 } from './nurbs';
+import { invokeModelingRpc, prependU64 } from './protocol';
 import type { RustFxemNames } from './query-export';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { err, KernelError, type KernelResult, ok } from './result';
 
 // ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/freeform_tess.rs) ----
 
@@ -196,8 +187,8 @@ function isNonNegU32Int(v: number): boolean {
   return Number.isInteger(v) && v >= 0 && v <= 0xffff_ffff;
 }
 
-function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustFfErrorPayload {
-  return JSON.parse(textDecoder.decode(readLastBlobBytes(wasm))) as RustFfErrorPayload;
+function decodeDomainError(bytes: Uint8Array): RustFfErrorPayload {
+  return JSON.parse(textDecoder.decode(bytes)) as RustFfErrorPayload;
 }
 
 function invalidArgOutcome<T = never>(
@@ -216,16 +207,15 @@ function invalidArgOutcome<T = never>(
   });
 }
 
-function invokeBlob<T>(
+function invokeFfTessRpc<T>(
+  method: `rpc.ff_tess.${string}`,
   packet: Uint8Array,
-  call: (wasm: ModelingKernelWasmExports, ptr: number, len: number) => number,
   decode: (raw: Uint8Array) => T,
 ): KernelResult<RustFfDomainOutcome<T>> {
-  const wasm = requireWasm();
-  if (wasm instanceof KernelError) return err(wasm);
-  const ptr = stageBytes(wasm, packet);
-  const status = call(wasm, ptr, packet.byteLength);
-  return domainBlobResult(wasm, status, decode, readLastBlobDomainError);
+  const res = invokeModelingRpc(method, packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: decodeDomainError(res.value.bytes) });
+  return ok({ ok: true, value: decode(res.value.bytes) });
 }
 
 function concatPackets(parts: readonly Uint8Array[]): Uint8Array {
@@ -741,11 +731,7 @@ export function rustFfAppendSurface(
 ): KernelResult<RustFfDomainOutcome<RustFfAppendSurfaceResult>> {
   const encoded = encodeAppendSurfacePayload(inputFxem ?? new Uint8Array(0), options);
   if (!encoded.ok) return invalidArgOutcome(encoded.expected, encoded.detail);
-  return invokeBlob(
-    encoded.bytes,
-    (wasm, ptr, len) => wasm.mk_ff_tess_append_surface(ptr, len),
-    decodeAppendSurfaceOutput,
-  );
+  return invokeFfTessRpc('rpc.ff_tess.append_surface', encoded.bytes, decodeAppendSurfaceOutput);
 }
 
 /**
@@ -761,14 +747,16 @@ export function rustFreeformAppendSurfaceMesh(
   }
   const encoded = encodeAppendSurfacePayload(new Uint8Array(0), options);
   if (!encoded.ok) return invalidArgOutcome(encoded.expected, encoded.detail);
-  const wasm = mesh.wasm;
-  const ptr = stageBytes(wasm, encoded.bytes);
-  const status = wasm.mk_ff_tess_append_surface_mesh(mesh.rawHandle, ptr, encoded.bytes.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
+  const res = invokeModelingRpc(
+    'rpc.ff_tess.append_surface_mesh',
+    prependU64(mesh.rawHandle, encoded.bytes),
+    mesh.wasm,
+  );
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: decodeDomainError(res.value.bytes) });
   mesh.syncAfterExternalWrite();
   const meta = JSON.parse(
-    textDecoder.decode(readLastBlobBytes(wasm)),
+    textDecoder.decode(res.value.bytes),
     reviveNumber,
   ) as RustFfAppendSurfaceMeshResult;
   return ok({ ok: true, value: meta });
@@ -882,9 +870,5 @@ export function rustFfSplitAlong(
 ): KernelResult<RustFfDomainOutcome<RustFfSplitAlongResult>> {
   const encoded = encodeSplitAlongPayload(patch, cut, options);
   if (!encoded.ok) return invalidArgOutcome(encoded.expected, encoded.detail);
-  return invokeBlob(
-    encoded.bytes,
-    (wasm, ptr, len) => wasm.mk_ff_tess_split_along(ptr, len),
-    decodeSplitAlongOutput,
-  );
+  return invokeFfTessRpc('rpc.ff_tess.split_along', encoded.bytes, decodeSplitAlongOutput);
 }

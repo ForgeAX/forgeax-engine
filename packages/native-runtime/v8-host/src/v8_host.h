@@ -59,6 +59,8 @@ struct HostConfig {
   bool is_worker = false;
   bool jitless = false;
   uint32_t max_workers = 4;
+  // Log event-loop pumps slower than this; 0 disables the trace.
+  double pump_trace_threshold_ms = 0.0;
   std::string asset_root;
   std::string data_root;
   std::string base_dir;

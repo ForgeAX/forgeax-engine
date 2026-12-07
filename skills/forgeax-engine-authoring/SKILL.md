@@ -97,7 +97,7 @@ file already in context.
 
 For look-dev use `forgeax dev look --hide-ui true --json` after each lighting, material,
 fog or camera edit (seconds against a running `dev start --headless true`; it waits for
-your edit and flags only a renderer error or a flat frame; you judge the PNG); use `project play` only for gameplay acceptance. To look at a scene without
+your edit and returns the PNG; you judge it); use `project play` only for gameplay acceptance. To look at a scene without
 playing or a running owner, use `forgeax asset preview --kind scene --guid <guid> --json`; it renders
 the SceneAsset through its authored camera. After the first look, and
 again before delivery, open the PNG and answer each question in one sentence; fix every

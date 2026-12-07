@@ -704,12 +704,12 @@ export class WasmRenderKernel extends WasmFrameStaging<RawWasmKernel> implements
   private syncSceneLightsGpuToExecutor(): void {
     const raw = this.raw;
     if (!raw.lights_dirty()) return;
-    const lgtBytes = raw.pack_scene_lights_gpu();
-    if (lgtBytes > 0) {
-      this.executor.uploadSceneLights(
-        new Uint8Array(this.mem(), raw.scene_lights_gpu_ptr(), lgtBytes),
-      );
-    }
+    const rowBytes = raw.pack_scene_lights_gpu();
+    const mem = this.mem();
+    this.executor.uploadSceneLights(
+      new Uint8Array(mem, raw.scene_lights_gpu_ptr(), rowBytes),
+      new Uint8Array(mem, raw.scene_light_tree_gpu_ptr(), raw.scene_light_tree_gpu_len()),
+    );
   }
 
   beginFrame(
@@ -825,6 +825,18 @@ export class WasmRenderKernel extends WasmFrameStaging<RawWasmKernel> implements
 
   flushDeferredCommands(): Result<void, KernelError> {
     return this.executor.flushDeferredCommands();
+  }
+
+  beginFrameBatch(): void {
+    this.executor.beginFrameBatch();
+  }
+
+  endFrameBatch(): Result<void, KernelError> {
+    return this.executor.endFrameBatch();
+  }
+
+  abortFrameBatch(): void {
+    this.executor.abortFrameBatch();
   }
 
   dispose(): void {

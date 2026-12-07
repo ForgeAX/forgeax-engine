@@ -397,8 +397,8 @@ fn decode_curve(r: &mut BinReader<'_>) -> Option<NurbsCurve> {
 
 fn surface_encoded_bytes(s: &NurbsSurface) -> usize {
     let expected = s.nu.saturating_mul(s.nv);
-    let explicit = s.points.len() != expected
-        || s.weights.as_ref().is_some_and(|ws| ws.len() != expected);
+    let explicit =
+        s.points.len() != expected || s.weights.as_ref().is_some_and(|ws| ws.len() != expected);
     let extra_hdr = if explicit { 8 } else { 0 };
     let w_bytes = s.weights.as_ref().map_or(0, |ws| ws.len() * 8);
     32 + extra_hdr + s.points.len() * 24 + w_bytes + (s.knots_u.len() + s.knots_v.len()) * 8
@@ -406,8 +406,8 @@ fn surface_encoded_bytes(s: &NurbsSurface) -> usize {
 
 fn write_surface(w: &mut BinWriter, s: &NurbsSurface) {
     let expected = s.nu.saturating_mul(s.nv);
-    let explicit = s.points.len() != expected
-        || s.weights.as_ref().is_some_and(|ws| ws.len() != expected);
+    let explicit =
+        s.points.len() != expected || s.weights.as_ref().is_some_and(|ws| ws.len() != expected);
     let mut flags = 0u32;
     if s.weights.is_some() {
         flags |= SURFACE_FLAG_HAS_WEIGHTS;
@@ -564,10 +564,7 @@ fn curve_eval_safe(c: &NurbsCurve) -> Result<(), KernelError> {
 }
 
 fn surface_eval_safe(s: &NurbsSurface) -> Result<(), KernelError> {
-    let count = s
-        .nu
-        .checked_mul(s.nv)
-        .ok_or_else(|| malformed("surface"))?;
+    let count = s.nu.checked_mul(s.nv).ok_or_else(|| malformed("surface"))?;
     if s.degree_u < 1
         || s.degree_v < 1
         || s.nu < s.degree_u + 1
@@ -618,7 +615,9 @@ fn run_eval_batch(raw: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
                     let stride = (order + 1)
                         .checked_mul(24)
                         .ok_or_else(|| malformed("order"))?;
-                    let cap = count.checked_mul(stride).ok_or_else(|| malformed("count"))?;
+                    let cap = count
+                        .checked_mul(stride)
+                        .ok_or_else(|| malformed("count"))?;
                     let mut w = BinWriter::with_capacity(cap);
                     for t in params {
                         let ders = curve_derivatives(&curve, t, order);
@@ -722,7 +721,8 @@ fn run_eval_batch(raw: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
             for i in 0..count {
                 let b = 5 * i;
                 if let Some(sc) = surface_curvature(&surface, queries[b], queries[b + 1]) {
-                    let kn = normal_curvature(&sc, [queries[b + 2], queries[b + 3], queries[b + 4]]);
+                    let kn =
+                        normal_curvature(&sc, [queries[b + 2], queries[b + 3], queries[b + 4]]);
                     w.push_f64(1.0);
                     w.push_f64(kn);
                 } else {
@@ -771,7 +771,10 @@ fn run_eval_batch(raw: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
             }
             Ok((0, w.finish()))
         }
-        _ => Err(KernelError::invalid_value("mode", "unknown NURBS eval mode")),
+        _ => Err(KernelError::invalid_value(
+            "mode",
+            "unknown NURBS eval mode",
+        )),
     }
 }
 
@@ -1024,7 +1027,10 @@ fn run_surface_op(op_id: u32, raw: &[u8]) -> Result<(i32, Vec<u8>), KernelError>
                 Err(be) => Ok((1, serialize_bevel_err(&be))),
             }
         }
-        _ => Err(KernelError::invalid_value("opId", "unknown NURBS surface op")),
+        _ => Err(KernelError::invalid_value(
+            "opId",
+            "unknown NURBS surface op",
+        )),
     }
 }
 
@@ -1051,11 +1057,7 @@ fn run_construct_op(op_id: u32, raw: &[u8]) -> Result<(i32, Vec<u8>), KernelErro
                 } else {
                     None
                 },
-                parameters: if (flags & 4) != 0 {
-                    Some(params)
-                } else {
-                    None
-                },
+                parameters: if (flags & 4) != 0 { Some(params) } else { None },
             };
             match interpolate(&points, &opts) {
                 Ok(curve) => Ok((0, encode_curve(&curve))),
@@ -1084,11 +1086,7 @@ fn run_construct_op(op_id: u32, raw: &[u8]) -> Result<(i32, Vec<u8>), KernelErro
                 } else {
                     None
                 },
-                parameters: if (flags & 4) != 0 {
-                    Some(params)
-                } else {
-                    None
-                },
+                parameters: if (flags & 4) != 0 { Some(params) } else { None },
                 control_points,
             };
             match approximate(&points, &opts) {
@@ -1142,11 +1140,7 @@ fn run_construct_op(op_id: u32, raw: &[u8]) -> Result<(i32, Vec<u8>), KernelErro
                 } else {
                     None
                 },
-                parameters: if (flags & 4) != 0 {
-                    Some(params)
-                } else {
-                    None
-                },
+                parameters: if (flags & 4) != 0 { Some(params) } else { None },
             };
             match loft_surface(&curves, &opts) {
                 Ok(surface) => Ok((0, encode_surface(&surface))),
@@ -1263,13 +1257,8 @@ fn run_fit_surface(raw: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
     let fair_bend = r.f64().ok_or_else(|| malformed("payload"))?;
     let fair_rate = r.f64().ok_or_else(|| malformed("payload"))?;
 
-    let rows = decode_point_grid(
-        &mut r,
-        n_rows,
-        n_cols,
-        (flags & FIT_FLAG_RAGGED_GRID) != 0,
-    )
-    .ok_or_else(|| malformed("rows"))?;
+    let rows = decode_point_grid(&mut r, n_rows, n_cols, (flags & FIT_FLAG_RAGGED_GRID) != 0)
+        .ok_or_else(|| malformed("rows"))?;
 
     let parameters = if (flags & FIT_FLAG_HAS_PARAMETERS) != 0 {
         let u = r.f64_vec(n_pu).ok_or_else(|| malformed("parameters.u"))?;
@@ -1656,6 +1645,7 @@ fn finish_rpc(res: Result<(i32, Vec<u8>), KernelError>) -> Result<Vec<u8>, Kerne
     Ok(pack_rpc_reply(status, blob))
 }
 
+#[inline(never)]
 pub fn dispatch(
     rt: &mut ProtocolRuntime,
     submethod: &str,
@@ -2344,7 +2334,9 @@ mod tests {
         let (st, seblob) = run_surface_op(SURFACE_OP_ELEVATE, &sel.finish()).unwrap();
         assert_eq!(st, 0);
         assert_eq!(
-            decode_surface(&mut BinReader::new(&seblob)).unwrap().degree_u,
+            decode_surface(&mut BinReader::new(&seblob))
+                .unwrap()
+                .degree_u,
             3
         );
 

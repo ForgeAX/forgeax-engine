@@ -3,7 +3,11 @@
 // while strictly rejecting templates that hold live closure-captured JS object references or
 // tainted per-material closure factories.
 
-import type { KernelCustomMaterialLayoutEntry } from '@forgeax/engine-render-kernel';
+import {
+  buildKernel4BglCustomShadowWgsl,
+  buildKernel4BglCustomSurfaceWgsl,
+  type KernelCustomMaterialLayoutEntry,
+} from '@forgeax/engine-render-kernel';
 import type {
   DirectCustomAttrBinding,
   DirectMaterialRefBinding,
@@ -11,7 +15,7 @@ import type {
   FlatUniformValueKind,
 } from './direct-node-surface';
 
-export const TSL_TEMPLATE_DISK_CACHE_VERSION = 1;
+export const TSL_TEMPLATE_DISK_CACHE_VERSION = 10;
 const MAX_PERSISTED_TSL_TEMPLATES = 512;
 const MAX_PERSISTED_PAYLOAD_CHARS = 16 * 1024 * 1024;
 const FLUSH_DEBOUNCE_MS = 200;
@@ -108,6 +112,7 @@ export interface PersistedTslPlanTemplate {
 
 interface PersistedEnvelope {
   readonly v: number;
+  readonly kernelShaderHash: string;
   readonly entries: Record<string, PersistedTslPlanTemplate>;
 }
 
@@ -135,6 +140,40 @@ export function hashTslString64(input: string): string {
     h2 = Math.imul(h2, 0x85ebca6b);
   }
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+let cachedKernelShaderFingerprint: string | undefined;
+
+/**
+ * Deterministic fingerprint of the render-kernel custom surface and shadow WGSL templates.
+ * Persisted TSL disk caches and AOT seeds automatically invalidate whenever kernel lighting,
+ * shadow, IBL, or surface shader templates change across engine builds.
+ */
+export function getKernelCustomSurfaceShaderFingerprint(): string {
+  if (cachedKernelShaderFingerprint === undefined) {
+    const surfaceProbe = buildKernel4BglCustomSurfaceWgsl({
+      skinned: false,
+      extraVec4Count: 0,
+      fsSurfaceWgsl: '',
+    });
+    const skinnedUnlitProbe = buildKernel4BglCustomSurfaceWgsl({
+      skinned: true,
+      extraVec4Count: 0,
+      unlit: true,
+      fsSurfaceWgsl: '',
+    });
+    const shadowProbe = buildKernel4BglCustomShadowWgsl({
+      skinned: false,
+      extraVec4Count: 0,
+      alphaTest: true,
+      fsSurfaceWgsl: '',
+      fsShadowWgsl: '',
+    });
+    cachedKernelShaderFingerprint = hashTslString64(
+      `${surfaceProbe}\n---\n${skinnedUnlitProbe}\n---\n${shadowProbe}`,
+    );
+  }
+  return cachedKernelShaderFingerprint;
 }
 
 function resolveActiveStore(): DirectTslTemplateStore | null {
@@ -213,7 +252,13 @@ function hydrateIntoMap(
   if (!raw || raw.length === 0 || raw.length > MAX_PERSISTED_PAYLOAD_CHARS) return;
   try {
     const parsed = JSON.parse(raw) as Partial<PersistedEnvelope>;
-    if (parsed?.v !== TSL_TEMPLATE_DISK_CACHE_VERSION || !parsed.entries) return;
+    if (
+      parsed?.v !== TSL_TEMPLATE_DISK_CACHE_VERSION ||
+      parsed?.kernelShaderHash !== getKernelCustomSurfaceShaderFingerprint() ||
+      !parsed.entries
+    ) {
+      return;
+    }
     for (const [key, entry] of Object.entries(parsed.entries)) {
       if (target.size >= MAX_PERSISTED_TSL_TEMPLATES) break;
       if (isValidPersistedTemplate(entry)) {
@@ -260,7 +305,11 @@ export function mergePersistedTslCachePayloads(payloads: readonly string[]): {
     if (!raw || raw.length === 0) continue;
     try {
       const parsed = JSON.parse(raw) as Partial<PersistedEnvelope>;
-      if (parsed?.v !== TSL_TEMPLATE_DISK_CACHE_VERSION || !parsed.entries) {
+      if (
+        parsed?.v !== TSL_TEMPLATE_DISK_CACHE_VERSION ||
+        parsed?.kernelShaderHash !== getKernelCustomSurfaceShaderFingerprint() ||
+        !parsed.entries
+      ) {
         skippedInvalid += 1;
         continue;
       }
@@ -285,6 +334,7 @@ export function mergePersistedTslCachePayloads(payloads: readonly string[]): {
   }
   const payload = JSON.stringify({
     v: TSL_TEMPLATE_DISK_CACHE_VERSION,
+    kernelShaderHash: getKernelCustomSurfaceShaderFingerprint(),
     entries,
   } satisfies PersistedEnvelope);
   return { payload, entryCount: sortedKeys.length, skippedInvalid };
@@ -316,6 +366,7 @@ export function flushDirectTslTemplateDiskCache(): void {
     }
     const payload = JSON.stringify({
       v: TSL_TEMPLATE_DISK_CACHE_VERSION,
+      kernelShaderHash: getKernelCustomSurfaceShaderFingerprint(),
       entries,
     } satisfies PersistedEnvelope);
     if (payload.length <= MAX_PERSISTED_PAYLOAD_CHARS) {

@@ -64,6 +64,7 @@ import { type DirectReflectorBaseLike, hasAuthoredSurfaceNodes } from './direct-
 import { DirectTransformCache } from './direct-transform-cache';
 
 interface FastObject3D extends Object3D {
+  isScene?: boolean;
   isMesh?: boolean;
   isInstancedMesh?: boolean;
   isBatchedMesh?: boolean;
@@ -198,6 +199,7 @@ function readMaterialUvChannel(material: unknown): number {
 
 export interface DirectSceneSyncOutput {
   readonly hasTransparent: boolean;
+  readonly hasCustomBlend?: boolean | undefined;
   readonly transparentQueueCount?: number | undefined;
   readonly hasTransmission?: boolean | undefined;
   readonly transmissionPreEnd?: number | undefined;
@@ -214,6 +216,7 @@ export interface DirectSceneSyncOutput {
   readonly stencilRef?: number | undefined;
   readonly lights: readonly KernelStandardLightInput[];
   readonly skylight: ReturnType<typeof extractDirectLighting>['skylight'];
+  readonly primaryShadowLight?: ReturnType<typeof extractDirectLighting>['primaryShadowLight'];
   readonly fallbackDraws: readonly KernelUniformFallbackDraw[];
   readonly stats: {
     readonly objectCount: number;
@@ -691,6 +694,7 @@ export class ThreeDirectSceneSink {
   private activeClipIntersection = false;
   private frameStencilRef: number | undefined;
   private hasTransparent = false;
+  private hasCustomBlend = false;
   private skinnedObjectCount = 0;
   private nextSkinSlotOffset = 0;
   private liveObjectCount = 0;
@@ -777,6 +781,11 @@ export class ThreeDirectSceneSink {
     for (let i = 0; i < reflectors.length; i++) {
       this.activeReflectors.set(reflectors[i] as DirectReflectorBaseLike, material);
     }
+  }
+
+  private recordMaterialFlags(matEntry: DirectMaterialEntry): void {
+    if (matEntry.transparent) this.hasTransparent = true;
+    if (matEntry.blendState !== undefined) this.hasCustomBlend = true;
   }
 
   private primeReflectorsWalk(obj: Object3D): void {
@@ -919,6 +928,7 @@ export class ThreeDirectSceneSink {
     this.params.length = 0;
     this.instancedBatches.length = 0;
     this.hasTransparent = false;
+    this.hasCustomBlend = false;
     this.skinnedObjectCount = 0;
     this.nextSkinSlotOffset = 0;
     this.frameUpdatedSkeletons.clear();
@@ -1000,9 +1010,14 @@ export class ThreeDirectSceneSink {
     // Auxiliary custom-GLSL-only scenes (such as EffectComposer's FullScreenQuad) produce
     // zero 4-BGL rows; skip despawning & committing so the main scene's retained GPU rows,
     // transform cache, and shadow cache survive intact across post-processing passes.
+    // An explicitly empty `THREE.Scene` (e.g. returning to an idle lobby) must NOT preserve
+    // the previous scene; it despawns all prior rows immediately.
+    const isEmptyThreeScene =
+      (scene as FastObject3D).isScene === true && scene.children.length === 0;
     const preserveRetainedScene =
       supports4Bgl &&
       this.live4BglCount === 0 &&
+      !isEmptyThreeScene &&
       this.retainedSceneRoot !== undefined &&
       scene !== this.retainedSceneRoot;
 
@@ -1017,6 +1032,7 @@ export class ThreeDirectSceneSink {
       options.cameraMatrixWorld,
       options.skipEnvIrradianceFallback === true,
       this.activeCameraLayerMask,
+      this.assets.buildActiveLightsNodeChannelMap(),
     );
     const shadowUpdate = this.computeSyncShadowUpdate(preserveRetainedScene, options);
     const transparentSortInfo =
@@ -1080,6 +1096,7 @@ export class ThreeDirectSceneSink {
           };
     return {
       hasTransparent: this.hasTransparent,
+      ...(this.hasCustomBlend ? { hasCustomBlend: true } : {}),
       ...transparentFields,
       skinnedObjectCount: this.skinnedObjectCount,
       shadowCastersRevision: this.shadowCastersRevision,
@@ -1097,6 +1114,9 @@ export class ThreeDirectSceneSink {
       ...(this.frameStencilRef === undefined ? {} : { stencilRef: this.frameStencilRef }),
       lights: lighting.lights,
       skylight: lighting.skylight,
+      ...(lighting.primaryShadowLight === undefined
+        ? {}
+        : { primaryShadowLight: lighting.primaryShadowLight }),
       fallbackDraws: this.fallbackDraws,
       stats: {
         objectCount: this.liveObjectCount,
@@ -1141,9 +1161,15 @@ export class ThreeDirectSceneSink {
         if (row.isTransmission === true) hasTransmission = true;
         let z = 0;
         if (viewProj !== undefined) {
-          const x = row.world[row.offset + 12] as number;
-          const y = row.world[row.offset + 13] as number;
-          const pz = row.world[row.offset + 14] as number;
+          // Match Three.js RenderLists: transparent InstancedMesh sorts as a single object by
+          // its own matrixWorld origin rather than per-instance world positions.
+          const isInst =
+            (state.sourceObject as { readonly isInstancedMesh?: boolean }).isInstancedMesh === true;
+          const m = isInst ? state.sourceObject.matrixWorld.elements : row.world;
+          const base = isInst ? 0 : row.offset;
+          const x = m[base + 12] as number;
+          const y = m[base + 13] as number;
+          const pz = m[base + 14] as number;
           z =
             (viewProj[2] as number) * x +
             (viewProj[6] as number) * y +
@@ -1244,9 +1270,20 @@ export class ThreeDirectSceneSink {
     const maxBuckets = Math.min(items.length, 1000);
     let transmissionPreEnd = maxBuckets;
     let transmissionBackEnd = 0;
+    let bucketCursor = -1;
+    let prevId = -1;
+    let prevPass = -1;
+    let prevTier = -1;
     for (let i = 0; i < items.length; i++) {
-      const row = (items[i] as (typeof items)[number]).row;
-      const bucketIdx = Math.min(i, maxBuckets - 1);
+      const item = items[i] as (typeof items)[number];
+      const row = item.row;
+      if (item.id !== prevId || item.passOrder !== prevPass || item.transBackTier !== prevTier) {
+        bucketCursor += 1;
+        prevId = item.id;
+        prevPass = item.passOrder;
+        prevTier = item.transBackTier;
+      }
+      const bucketIdx = Math.min(bucketCursor, maxBuckets - 1);
       const targetQueue = 3000 + bucketIdx;
       if (row.queue !== targetQueue) {
         row.queue = targetQueue;
@@ -1259,19 +1296,20 @@ export class ThreeDirectSceneSink {
         transmissionBackEnd = bucketIdx + 1;
       }
     }
+    const usedBuckets = Math.min(bucketCursor + 1, maxBuckets);
     if (!hasTransmission) {
       return {
-        queueCount: maxBuckets,
+        queueCount: usedBuckets,
         hasTransmission: false,
         transmissionPreEnd: 0,
         transmissionBackEnd: 0,
       };
     }
     return {
-      queueCount: maxBuckets,
+      queueCount: usedBuckets,
       hasTransmission: true,
-      transmissionPreEnd,
-      transmissionBackEnd: Math.max(transmissionBackEnd, transmissionPreEnd),
+      transmissionPreEnd: Math.min(transmissionPreEnd, usedBuckets),
+      transmissionBackEnd: Math.min(Math.max(transmissionBackEnd, transmissionPreEnd), usedBuckets),
     };
   }
 
@@ -1310,8 +1348,13 @@ export class ThreeDirectSceneSink {
     lights: readonly KernelStandardLightInput[] | undefined,
     deferCommit = false,
   ): Result<DirectSceneSyncOutput, KernelError> | undefined {
+    const sceneChanged = this.retainedSceneRoot !== undefined && this.retainedSceneRoot !== scene;
     this.retainedSceneRoot = scene;
-    this.despawnUnvisitedStates();
+    if (sceneChanged) {
+      this.activeReflectors.clear();
+      this.lastReflectorScene = undefined;
+    }
+    this.despawnUnvisitedStates(sceneChanged);
     if (!supports4Bgl) {
       this.sceneSource.updateSyncMeta({
         hasTransparent: this.hasTransparent,
@@ -1396,10 +1439,11 @@ export class ThreeDirectSceneSink {
     this.liveStates.length = lastIdx;
   }
 
-  private despawnUnvisitedStates(): void {
+  private despawnUnvisitedStates(immediateDespawn = false): void {
     const live = this.liveStates;
     const epoch = this.frameEpoch;
-    const isSecondaryPass = this.activeOverrideMaterial === null && !this.activeShadowAutoUpdate;
+    const isSecondaryPass =
+      !immediateDespawn && this.activeOverrideMaterial === null && !this.activeShadowAutoUpdate;
     let hibernatedRows = 0;
     let i = live.length;
     while (i > 0) {
@@ -1423,6 +1467,7 @@ export class ThreeDirectSceneSink {
       const isBulkInstanced =
         state.instancedBatchCount !== undefined && state.instancedBatchCount > 0;
       if (
+        !immediateDespawn &&
         state.instances !== undefined &&
         (rows.length > 1 || isBulkInstanced) &&
         state.hiddenFrames < HIBERNATE_GRACE_FRAMES &&
@@ -1603,7 +1648,7 @@ export class ThreeDirectSceneSink {
     if (meshEntry === undefined) return;
     const matEntry = this.assets.ensureMaterial(rawMat, false, 'triangle-list');
     if (matEntry === undefined) return;
-    if (matEntry.transparent) this.hasTransparent = true;
+    this.recordMaterialFlags(matEntry);
     this.liveObjectCount += 1;
     this.live4BglCount += 1;
     if (!this.renderer.supportsScene4Bgl) {
@@ -1650,7 +1695,7 @@ export class ThreeDirectSceneSink {
     if (meshEntry.record.indexCount === 0 && meshEntry.record.vertexCount === 0) return;
     const matEntry = this.assets.ensureMaterial(rawMat, false, topology);
     if (matEntry === undefined) return;
-    if (matEntry.transparent) this.hasTransparent = true;
+    this.recordMaterialFlags(matEntry);
     this.liveObjectCount += 1;
     this.live4BglCount += 1;
 
@@ -1695,7 +1740,7 @@ export class ThreeDirectSceneSink {
     if (meshEntry === undefined) return;
     const matEntry = this.assets.ensureMaterial(rawMat, false, 'triangle-list');
     if (matEntry === undefined) return;
-    if (matEntry.transparent) this.hasTransparent = true;
+    this.recordMaterialFlags(matEntry);
     this.liveObjectCount += 1;
     this.live4BglCount += 1;
 
@@ -1882,7 +1927,8 @@ export class ThreeDirectSceneSink {
     );
     if (backMat === undefined || frontMat === undefined) return false;
     this.recordMaterialReflectors(threeMat, backMat);
-    if (backMat.transparent) this.hasTransparent = true;
+    this.recordMaterialFlags(backMat);
+    this.recordMaterialFlags(frontMat);
     this.liveObjectCount += 1;
     this.live4BglCount += 1;
     this.addSubmeshTriangles(meshEntry, 0);
@@ -1994,7 +2040,7 @@ export class ThreeDirectSceneSink {
     }
     if (matEntry.stencilWrite) this.frameStencilRef = matEntry.stencilRef;
     this.recordMaterialReflectors(threeMat, matEntry);
-    if (matEntry.transparent) this.hasTransparent = true;
+    this.recordMaterialFlags(matEntry);
     row.isTransmission = matEntry.transmission > 0;
     this.liveObjectCount += 1;
     this.live4BglCount += 1;
@@ -2103,7 +2149,7 @@ export class ThreeDirectSceneSink {
     );
     if (matEntry === undefined) return;
     this.recordMaterialReflectors(threeMat, matEntry);
-    if (matEntry.transparent) this.hasTransparent = true;
+    this.recordMaterialFlags(matEntry);
     this.liveObjectCount += 1;
     this.live4BglCount += 1;
     this.addSubmeshTriangles(meshEntry, 0);
@@ -2116,7 +2162,7 @@ export class ThreeDirectSceneSink {
     if (meshEntry === undefined) return;
     const matEntry = this.assets.ensureMaterial(threeMat, false, 'line-list');
     if (matEntry === undefined) return;
-    if (matEntry.transparent) this.hasTransparent = true;
+    this.recordMaterialFlags(matEntry);
     this.liveObjectCount += 1;
     this.live4BglCount += 1;
     const state = this.getOrCreateState(mesh);
@@ -2268,7 +2314,7 @@ export class ThreeDirectSceneSink {
     );
     if (matEntry === undefined) return;
     this.recordMaterialReflectors(threeMat, matEntry);
-    if (matEntry.transparent) this.hasTransparent = true;
+    this.recordMaterialFlags(matEntry);
     this.liveObjectCount += 1;
     this.live4BglCount += 1;
     this.addSubmeshTriangles(meshEntry, submeshIndex);
@@ -2348,7 +2394,7 @@ export class ThreeDirectSceneSink {
     );
     if (meshEntry === undefined || matEntry === undefined) return;
     this.recordMaterialReflectors(threeMat, matEntry);
-    if (matEntry.transparent) this.hasTransparent = true;
+    this.recordMaterialFlags(matEntry);
     this.liveObjectCount += count;
     this.live4BglCount += count;
     if (!this.renderer.supportsScene4Bgl) return;
@@ -2666,7 +2712,7 @@ export class ThreeDirectSceneSink {
     if (resolved === undefined) return;
     const { instInfo, submeshCount, meshEntry, matEntry, threeMat } = resolved;
     this.recordMaterialReflectors(threeMat, matEntry);
-    if (matEntry.transparent) this.hasTransparent = true;
+    this.recordMaterialFlags(matEntry);
 
     const state = this.getOrCreateState(mesh);
     const parentElems = mesh.matrixWorld.elements;
@@ -2718,7 +2764,7 @@ export class ThreeDirectSceneSink {
     const matEntry = this.assets.ensureMaterial(threeMat, false, 'triangle-list', geometry);
     if (matEntry === undefined) return;
     this.recordMaterialReflectors(threeMat, matEntry);
-    if (matEntry.transparent) this.hasTransparent = true;
+    this.recordMaterialFlags(matEntry);
     const state = this.getOrCreateState(mesh);
     this.clearInstancedBatchIfActive(state);
     state.lastSyncedWorldVer = 0;
@@ -2800,7 +2846,7 @@ export class ThreeDirectSceneSink {
     const matEntry = this.resolveCachedSingleMaterial(state, threeMat, assetEpoch, geometry);
     if (meshEntry === undefined || matEntry === undefined) return;
     this.recordMaterialReflectors(threeMat, matEntry);
-    if (matEntry.transparent) this.hasTransparent = true;
+    this.recordMaterialFlags(matEntry);
 
     if (!this.renderer.supportsScene4Bgl) {
       this.clearInstancedBatchIfActive(state);
@@ -3313,7 +3359,7 @@ export class ThreeDirectSceneSink {
       unlit: matEntry.unlit,
       fog: matEntry.fog,
       vertexColors: matEntry.vertexColors,
-      flipYBaseColor: matEntry.textures.mapTex?.external === true,
+      flipYBaseColor: this.assets.shouldFlipYExternalBaseColor(matEntry.textures.mapTex),
       ...(primitiveTopology === undefined ? {} : { primitiveTopology }),
       baseColor: matEntry.baseColor,
       ...(tint === undefined ? {} : { tint }),

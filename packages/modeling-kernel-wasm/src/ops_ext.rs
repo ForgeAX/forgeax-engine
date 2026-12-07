@@ -18,20 +18,15 @@ use forgeax_modeling_kernel::bake::eval::{
 use forgeax_modeling_kernel::error::KernelError;
 use forgeax_modeling_kernel::mesh::geom::Vec3;
 use forgeax_modeling_kernel::mesh::CornerChannelKind;
+use forgeax_modeling_kernel::ops::assembly::{
+    array_faces_placements, array_mesh_placements, fill_holes_report,
+};
 use forgeax_modeling_kernel::ops::cleanup::{
     cleanup_planar, cleanup_quads, cleanup_quads_report, cleanup_slivers, cleanup_slivers_report,
     dissolve_edges, dissolve_edges_report, mark_crease, mark_float, mark_part_role, orient_faces,
     orient_faces_report, resolve_t_junctions, resolve_t_junctions_report, split_edges,
     split_edges_report, triangulate_faces, triangulate_faces_report, EditIntent, PartRole,
     MAX_REPAIR_SITES,
-};
-use forgeax_modeling_kernel::ops::wave2::{offset_report, weld_report};
-use forgeax_modeling_kernel::ops::region::{extrude_report, RegionMode};
-use forgeax_modeling_kernel::ops::subdivide::{
-    subdivide_report, SubdivisionBoundary, SubdivisionScheme,
-};
-use forgeax_modeling_kernel::ops::assembly::{
-    array_faces_placements, array_mesh_placements, fill_holes_report,
 };
 use forgeax_modeling_kernel::ops::cut::{
     bridge_edges, bridge_edges_report, disconnect_faces, duplicate_faces, hole_cut, loop_cut,
@@ -45,6 +40,7 @@ use forgeax_modeling_kernel::ops::deform::{
 };
 use forgeax_modeling_kernel::ops::lowpoly::{lowpoly_faces, LowpolyOptions};
 use forgeax_modeling_kernel::ops::primitives::{revolve_surface_full, Attribution};
+use forgeax_modeling_kernel::ops::region::{extrude_report, RegionMode};
 use forgeax_modeling_kernel::ops::remesh::{
     cleanup_tiling, isotropic_remesh, qem_simplify, ConstraintLevel, PreserveConstraints,
     RemeshOptions, SimplifyOptions,
@@ -58,10 +54,14 @@ use forgeax_modeling_kernel::ops::soft::{
     soft_transform_vertices, spherize_vertices_full, transform_vertices_plain, DeformReport,
     FalloffCurve, FalloffDistance, FalloffSpec, WeightedTransform,
 };
+use forgeax_modeling_kernel::ops::subdivide::{
+    subdivide_report, SubdivisionBoundary, SubdivisionScheme,
+};
 use forgeax_modeling_kernel::ops::voxel::{
     build_voxel_field, surface_nets_full, voxel_fill_holes, voxel_offset, SdfGrid,
     VoxelFieldOptions, VoxelSign, VoxelSurfaceOptions,
 };
+use forgeax_modeling_kernel::ops::wave2::{offset_report, weld_report};
 use forgeax_modeling_kernel::query::{hausdorff_distance, mesh_quality_metrics};
 use forgeax_modeling_kernel::skin::{
     bind_skin_geodesic, bind_skin_geodesic_report, SkinBindParams, SkinBone, SKIN_MAX_LOCATIONS,
@@ -73,8 +73,8 @@ use forgeax_modeling_kernel::uv::ops::{
     lightmap_uv, plan_seams, straighten_uv, swatch_uv, trim_uv, uv_overlap_pairs,
 };
 
-use forgeax_modeling_kernel::uv::{ProjectionMode, UvProjection};
 use super::{attribution, kernel_status, with_mesh_selection, RT};
+use forgeax_modeling_kernel::uv::{ProjectionMode, UvProjection};
 
 fn constraint_from_u8(v: u8) -> ConstraintLevel {
     match v {
@@ -120,21 +120,29 @@ pub extern "C" fn mk_project_uv_loops(
         let projection = UvProjection::new(mode, axis, scale)?;
         let points = unsafe { input_slice::<Vec3>(points_ptr, corners as usize) };
         let ends = unsafe { input_slice::<u32>(ends_ptr, faces as usize) };
-        let uvs = unsafe { output_slice::<[f32;2]>(output, corners as usize) };
+        let uvs = unsafe { output_slice::<[f32; 2]>(output, corners as usize) };
         let mut start = 0;
         let mut flat = 0;
         for &end in ends {
             let end = end as usize;
             if !(start + 3..=points.len()).contains(&end) {
-                return Err(KernelError::invalid_value("faces", "each face has at least three corners"));
+                return Err(KernelError::invalid_value(
+                    "faces",
+                    "each face has at least three corners",
+                ));
             }
-            if projection.project_loop(&points[start..end], Some(tolerance), |i, uv| uvs[start+i] = uv) {
+            if projection.project_loop(&points[start..end], Some(tolerance), |i, uv| {
+                uvs[start + i] = uv
+            }) {
                 flat += 1;
             }
             start = end;
         }
         if start != points.len() {
-            return Err(KernelError::invalid_value("faces", "the face offsets consume every corner"));
+            return Err(KernelError::invalid_value(
+                "faces",
+                "the face offsets consume every corner",
+            ));
         }
         Ok(flat)
     })
@@ -159,7 +167,9 @@ pub extern "C" fn mk_mesh_uv_project_report(
         let channel = CornerChannelKind::ALL
             .get(channel as usize)
             .copied()
-            .ok_or_else(|| KernelError::invalid_value("channel", "invalid UV projection channel"))?;
+            .ok_or_else(|| {
+                KernelError::invalid_value("channel", "invalid UV projection channel")
+            })?;
         Ok(projection.project_mesh(mesh, faces, channel, Some(tolerance)) as i32)
     })
 }
@@ -191,8 +201,7 @@ pub extern "C" fn mk_atlas_dilate(
                 "requires non-empty grid and buffers",
             ));
         }
-        let rgba =
-            unsafe { output_slice::<f32>(rgba_ptr, n_bufs * texels * 4) };
+        let rgba = unsafe { output_slice::<f32>(rgba_ptr, n_bufs * texels * 4) };
         let cat = unsafe { input_slice::<u8>(categorical_ptr, buf_count as usize) };
         let covered = unsafe { output_slice::<u8>(covered_ptr, texels) };
         let owner = unsafe { output_slice::<i32>(owner_ptr, texels) };
@@ -219,9 +228,7 @@ pub extern "C" fn mk_atlas_dilate(
             Some(protect_mip as u32)
         };
         let rep = atlas_bleed_report(owner, &chart_mask, grid, pm);
-        let out = unsafe {
-            output_slice::<u32>(out_meta_ptr, 4 + rep.levels.len().min(16))
-        };
+        let out = unsafe { output_slice::<u32>(out_meta_ptr, 4 + rep.levels.len().min(16)) };
         out[0] = rep.protect_mip;
         out[1] = rep.protected_bleed;
         out[2] = if rep.pass { 1 } else { 0 };
@@ -368,13 +375,15 @@ pub extern "C" fn mk_bake_correspond(
             unsafe { input_slice::<i32>(base_tri_island_ptr, bt as u32 as usize) }.to_vec()
         };
 
-        let d_pos = unsafe { input_slice::<f64>(detail_pos_ptr, (dv * 3) as u32 as usize) }.to_vec();
+        let d_pos =
+            unsafe { input_slice::<f64>(detail_pos_ptr, (dv * 3) as u32 as usize) }.to_vec();
         let d_nrm = if detail_nrm_ptr == 0 {
             Vec::new()
         } else {
             unsafe { input_slice::<f64>(detail_nrm_ptr, (dv * 3) as u32 as usize) }.to_vec()
         };
-        let d_idx = unsafe { input_slice::<u32>(detail_idx_ptr, (dt * 3) as u32 as usize) }.to_vec();
+        let d_idx =
+            unsafe { input_slice::<u32>(detail_idx_ptr, (dt * 3) as u32 as usize) }.to_vec();
         let d_grp = if detail_tri_group_ptr == 0 {
             vec![0i32; dt]
         } else {
@@ -443,8 +452,7 @@ pub extern "C" fn mk_bake_correspond(
         match bake_correspond(input) {
             Ok(data) => {
                 if out_counters_ptr != 0 {
-                    let out =
-                        unsafe { output_slice::<u32>(out_counters_ptr, 8) };
+                    let out = unsafe { output_slice::<u32>(out_counters_ptr, 8) };
                     out[0] = data.counters.ray_hits;
                     out[1] = data.counters.primary;
                     out[2] = data.counters.rescued;
@@ -603,7 +611,8 @@ fn bake_correspond_eval(
             maps.push(kind);
         }
         let stride = if encoding_ptr == 0 { 9 } else { 12 };
-        let slots_raw = unsafe { input_slice::<f32>(slots_f32_ptr, (slot_count * stride) as usize) };
+        let slots_raw =
+            unsafe { input_slice::<f32>(slots_f32_ptr, (slot_count * stride) as usize) };
         let mut slots = Vec::with_capacity(slot_count as usize);
         for ch in slots_raw.chunks_exact(stride as usize) {
             slots.push(BakeSlotSpec {
@@ -660,9 +669,7 @@ fn bake_correspond_eval(
             )
         };
         let res = eval_res?;
-        let out_h = unsafe {
-            output_slice::<u64>(out_img_handles_ptr, res.buffers.len())
-        };
+        let out_h = unsafe { output_slice::<u64>(out_img_handles_ptr, res.buffers.len()) };
         for (i, (_, img)) in res.buffers.into_iter().enumerate() {
             out_h[i] = rt.images.insert(img).0;
         }
@@ -703,8 +710,7 @@ pub extern "C" fn mk_edit_intent(flags_ptr: u32, count: u32, kind: u32, value: f
             3 => EditIntent::crease(value)?,
             _ => return Err(KernelError::invalid_value("intent", "unknown intent edit")),
         };
-        let flags =
-            unsafe { output_slice::<u8>(flags_ptr, count as usize) };
+        let flags = unsafe { output_slice::<u8>(flags_ptr, count as usize) };
         for flag in flags {
             *flag = edit.apply(*flag);
         }
@@ -727,7 +733,7 @@ pub extern "C" fn mk_mesh_mark_part_role(
             return -1;
         };
         let faces = unsafe { input_slice::<i32>(faces_ptr, face_count as usize) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
+        let Some(m) = rt.protocol.meshes.get_mut(Handle(handle)) else {
             rt.set_error(KernelError::invalid_handle());
             return -1;
         };
@@ -745,7 +751,7 @@ pub extern "C" fn mk_mesh_mark_float(
     RT.with(|rt| {
         let mut rt = rt.borrow_mut();
         let faces = unsafe { input_slice::<i32>(faces_ptr, face_count as usize) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
+        let Some(m) = rt.protocol.meshes.get_mut(Handle(handle)) else {
             rt.set_error(KernelError::invalid_handle());
             return -1;
         };
@@ -901,9 +907,7 @@ pub extern "C" fn mk_mesh_weld_report(
         counts[1] = report.collapsed as u32;
         counts[2] = cap as u32;
         if cap > 0 {
-            let sites = unsafe {
-                output_slice::<f64>(out_sites_f64_ptr, cap * 4)
-            };
+            let sites = unsafe { output_slice::<f64>(out_sites_f64_ptr, cap * 4) };
             for (i, (at, dev)) in report.sites.iter().take(cap).enumerate() {
                 sites[i * 4] = at[0];
                 sites[i * 4 + 1] = at[1];
@@ -1009,12 +1013,8 @@ pub extern "C" fn mk_mesh_cleanup_slivers_report(
 ) -> i32 {
     with_mesh_selection(handle, faces_ptr, face_count, |m, faces| {
         let rep = cleanup_slivers_report(m, faces, width, tolerance)?;
-        let f = unsafe {
-            output_slice::<f64>(out_f64_ptr, MAX_REPAIR_SITES * 7)
-        };
-        let iv = unsafe {
-            output_slice::<i32>(out_i32_ptr, 5 + MAX_REPAIR_SITES)
-        };
+        let f = unsafe { output_slice::<f64>(out_f64_ptr, MAX_REPAIR_SITES * 7) };
+        let iv = unsafe { output_slice::<i32>(out_i32_ptr, 5 + MAX_REPAIR_SITES) };
         iv[0] = rep.found as i32;
         iv[1] = rep.changed as i32;
         iv[2] = rep.kept_count as i32;
@@ -1049,9 +1049,7 @@ pub extern "C" fn mk_mesh_resolve_t_junctions_report(
     kernel_status(|rt| {
         let m = rt.mesh_mut(handle)?;
         let rep = resolve_t_junctions_report(m, distance)?;
-        let f = unsafe {
-            output_slice::<f64>(out_f64_ptr, MAX_REPAIR_SITES * 4)
-        };
+        let f = unsafe { output_slice::<f64>(out_f64_ptr, MAX_REPAIR_SITES * 4) };
         let iv = unsafe { output_slice::<i32>(out_i32_ptr, 3) };
         iv[0] = rep.changed as i32;
         iv[1] = rep.boundary_edges as i32;
@@ -1087,12 +1085,13 @@ pub extern "C" fn mk_mesh_simplify(
     RT.with(|rt| {
         let mut rt = rt.borrow_mut();
         let faces = unsafe { input_slice::<i32>(faces_ptr, face_count as usize) }.to_vec();
-        let eyes_raw = unsafe { input_slice::<f64>(silhouette_eyes_ptr, (silhouette_eye_count * 3) as usize) };
+        let eyes_raw =
+            unsafe { input_slice::<f64>(silhouette_eyes_ptr, (silhouette_eye_count * 3) as usize) };
         let eyes: Vec<Vec3> = eyes_raw
             .chunks_exact(3)
             .map(|c| [c[0], c[1], c[2]])
             .collect();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
+        let Some(m) = rt.protocol.meshes.get_mut(Handle(handle)) else {
             rt.set_error(KernelError::invalid_handle());
             return -1;
         };
@@ -1244,7 +1243,7 @@ pub extern "C" fn mk_mesh_voxel_remesh(
     RT.with(|rt| {
         let mut rt = rt.borrow_mut();
         let faces = unsafe { input_slice::<i32>(faces_ptr, face_count as usize) }.to_vec();
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
+        let Some(m) = rt.protocol.meshes.get_mut(Handle(handle)) else {
             rt.set_error(KernelError::invalid_handle());
             return -1;
         };
@@ -1301,7 +1300,7 @@ pub extern "C" fn mk_voxel_build_field(
             work_budget,
         };
         let rep = {
-            let Some(m) = rt.meshes.get(Handle(handle)) else {
+            let Some(m) = rt.protocol.meshes.get(Handle(handle)) else {
                 return Err(KernelError::invalid_handle());
             };
             build_voxel_field(m, &faces, &opts)?
@@ -1352,7 +1351,7 @@ pub extern "C" fn mk_voxel_surface_nets(
         };
         let rep = {
             let hermite = if source_handle != 0 && !src_faces.is_empty() {
-                let Some(sm) = rt.meshes.get(Handle(source_handle)) else {
+                let Some(sm) = rt.protocol.meshes.get(Handle(source_handle)) else {
                     return Err(KernelError::invalid_handle());
                 };
                 Some((sm, src_faces.as_slice()))
@@ -1361,7 +1360,7 @@ pub extern "C" fn mk_voxel_surface_nets(
             };
             surface_nets_full(&grid, hermite, &opts, attribution(0, 0, -1))?
         };
-        let Some(dst) = rt.meshes.get_mut(Handle(out_mesh_handle)) else {
+        let Some(dst) = rt.protocol.meshes.get_mut(Handle(out_mesh_handle)) else {
             return Err(KernelError::invalid_handle());
         };
         *dst = rep.mesh;
@@ -1807,19 +1806,27 @@ pub extern "C" fn mk_mesh_build_tube(
         let closed = closed != 0;
         let capped = capped != 0;
         if rows < (if closed { 3 } else { 2 }) || columns < 3 || (closed && capped) {
-            return Err(KernelError::invalid_value("tube", "invalid tube dimensions"));
+            return Err(KernelError::invalid_value(
+                "tube",
+                "invalid tube dimensions",
+            ));
         }
         let spans = if closed { rows } else { rows - 1 };
         let caps_len = if capped { columns * 4 } else { 0 };
         let positions_len = rows * columns * 3;
         let coord_count = columns + 1 + spans + 1;
-        let data = unsafe { input_slice::<f64>(data_ptr, (positions_len + coord_count + caps_len) as usize) };
+        let data = unsafe {
+            input_slice::<f64>(data_ptr, (positions_len + coord_count + caps_len) as usize)
+        };
         let flags = unsafe { input_slice::<u8>(flags_ptr, (spans * columns + rows) as usize) };
         let (positions, rest) = data.split_at(positions_len as usize);
         let (u, rest) = rest.split_at(columns as usize + 1);
         let (v, rest) = rest.split_at(spans as usize + 1);
         let positions = unsafe {
-            std::slice::from_raw_parts(positions.as_ptr().cast::<[f64; 3]>(), (positions_len / 3) as usize)
+            std::slice::from_raw_parts(
+                positions.as_ptr().cast::<[f64; 3]>(),
+                (positions_len / 3) as usize,
+            )
         };
         let caps = capped.then(|| unsafe {
             std::slice::from_raw_parts(rest.as_ptr().cast::<[f64; 2]>(), (caps_len / 2) as usize)
@@ -1835,7 +1842,12 @@ pub extern "C" fn mk_mesh_build_tube(
             caps,
             closed,
         };
-        Ok(append_tube(rt.mesh_mut(handle)?, plan, tolerance, attribution(label, material, tag))? as i32)
+        Ok(append_tube(
+            rt.mesh_mut(handle)?,
+            plan,
+            tolerance,
+            attribution(label, material, tag),
+        )? as i32)
     })
 }
 
@@ -2167,7 +2179,8 @@ pub extern "C" fn mk_mesh_arap(
     kernel_status(|rt| {
         let verts = unsafe { input_slice::<i32>(verts_ptr, vert_count as usize) }.to_vec();
         let ids = unsafe { input_slice::<i32>(constraint_ids_ptr, constraint_count as usize) };
-        let pos = unsafe { input_slice::<f64>(constraint_pos_ptr, (constraint_count * 3) as usize) };
+        let pos =
+            unsafe { input_slice::<f64>(constraint_pos_ptr, (constraint_count * 3) as usize) };
         let mut constraints: HashMap<i32, Vec3> = HashMap::with_capacity(constraint_count as usize);
         for i in 0..constraint_count as usize {
             constraints.insert(ids[i], [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]]);
@@ -2196,8 +2209,10 @@ pub extern "C" fn mk_mesh_shrinkwrap(
 ) -> i32 {
     kernel_status(|rt| {
         let verts = unsafe { input_slice::<i32>(verts_ptr, vert_count as usize) }.to_vec();
-        let t_pos = unsafe { input_slice::<f64>(target_pos_ptr, (target_vert_count * 3) as usize) }.to_vec();
-        let t_idx = unsafe { input_slice::<u32>(target_idx_ptr, (target_tri_count * 3) as usize) }.to_vec();
+        let t_pos = unsafe { input_slice::<f64>(target_pos_ptr, (target_vert_count * 3) as usize) }
+            .to_vec();
+        let t_idx =
+            unsafe { input_slice::<u32>(target_idx_ptr, (target_tri_count * 3) as usize) }.to_vec();
         let m = rt.mesh_mut(handle)?;
         Ok(shrinkwrap_vertices(
             m,
@@ -2378,17 +2393,14 @@ pub extern "C" fn mk_mesh_skin_bind(
             t_off += tc;
         }
         let res = {
-            let Some(m) = rt.meshes.get(Handle(handle)) else {
+            let Some(m) = rt.protocol.meshes.get(Handle(handle)) else {
                 return Err(KernelError::invalid_handle());
             };
             bind_skin_geodesic(m, &bones, falloff, grid_res as usize)
         };
         let sw = res?;
-        let oj =
-            unsafe { output_slice::<u16>(out_joints_ptr, sw.joints.len()) };
-        let ow = unsafe {
-            output_slice::<f32>(out_weights_ptr, sw.weights.len())
-        };
+        let oj = unsafe { output_slice::<u16>(out_joints_ptr, sw.joints.len()) };
+        let ow = unsafe { output_slice::<f32>(out_weights_ptr, sw.weights.len()) };
         oj.copy_from_slice(&sw.joints);
         ow.copy_from_slice(&sw.weights);
         Ok(0)
@@ -2461,27 +2473,25 @@ pub extern "C" fn mk_mesh_skin_bind_report(
             work_budget,
         };
         let rep = {
-            let Some(m) = rt.meshes.get(Handle(handle)) else {
+            let Some(m) = rt.protocol.meshes.get(Handle(handle)) else {
                 return Err(KernelError::invalid_handle());
             };
             bind_skin_geodesic_report(m, &bones, &pins, &params)?
         };
-        let oj =
-            unsafe { output_slice::<u16>(out_joints_ptr, rep.joints.len()) };
-        let ow = unsafe {
-            output_slice::<f32>(out_weights_ptr, rep.weights.len())
-        };
+        let oj = unsafe { output_slice::<u16>(out_joints_ptr, rep.joints.len()) };
+        let ow = unsafe { output_slice::<f32>(out_weights_ptr, rep.weights.len()) };
         oj.copy_from_slice(&rep.joints);
         ow.copy_from_slice(&rep.weights);
-        let f = unsafe {
-            output_slice::<f64>(out_f64_ptr, 2 + SKIN_MAX_LOCATIONS * 3)
-        };
-        let iv = unsafe {
-            output_slice::<i32>(out_i32_ptr, 7 + SKIN_MAX_LOCATIONS)
-        };
+        let f = unsafe { output_slice::<f64>(out_f64_ptr, 2 + SKIN_MAX_LOCATIONS * 3) };
+        let iv = unsafe { output_slice::<i32>(out_i32_ptr, 7 + SKIN_MAX_LOCATIONS) };
         f[0] = rep.cell_size;
         f[1] = rep.mean_influences;
-        for (i, p) in rep.unreached_pos.iter().enumerate().take(SKIN_MAX_LOCATIONS) {
+        for (i, p) in rep
+            .unreached_pos
+            .iter()
+            .enumerate()
+            .take(SKIN_MAX_LOCATIONS)
+        {
             f[2 + i * 3] = p[0];
             f[2 + i * 3 + 1] = p[1];
             f[2 + i * 3 + 2] = p[2];
@@ -2493,7 +2503,12 @@ pub extern "C" fn mk_mesh_skin_bind_report(
         iv[4] = rep.max_influences as i32;
         iv[5] = rep.pruned as i32;
         iv[6] = rep.unreached_verts.len() as i32;
-        for (i, &v) in rep.unreached_verts.iter().enumerate().take(SKIN_MAX_LOCATIONS) {
+        for (i, &v) in rep
+            .unreached_verts
+            .iter()
+            .enumerate()
+            .take(SKIN_MAX_LOCATIONS)
+        {
             iv[7 + i] = v;
         }
         Ok(0)
@@ -2513,10 +2528,10 @@ pub extern "C" fn mk_mesh_hausdorff(
     kernel_status(|rt| {
         let fa = unsafe { input_slice::<i32>(faces_a_ptr, face_count_a as usize) };
         let fb = unsafe { input_slice::<i32>(faces_b_ptr, face_count_b as usize) };
-        let Some(ma) = rt.meshes.get(Handle(handle_a)) else {
+        let Some(ma) = rt.protocol.meshes.get(Handle(handle_a)) else {
             return Err(KernelError::invalid_handle());
         };
-        let Some(mb) = rt.meshes.get(Handle(handle_b)) else {
+        let Some(mb) = rt.protocol.meshes.get(Handle(handle_b)) else {
             return Err(KernelError::invalid_handle());
         };
         let rep = hausdorff_distance(ma, fa, mb, fb);
@@ -2605,11 +2620,7 @@ fn decode_weighted_transform(
     }
 }
 
-unsafe fn write_deform_report(
-    report: &DeformReport,
-    out_f64_ptr: u32,
-    out_i32_ptr: u32,
-) {
+unsafe fn write_deform_report(report: &DeformReport, out_f64_ptr: u32, out_i32_ptr: u32) {
     let f64s = output_slice::<f64>(out_f64_ptr, 204);
     let i32s = output_slice::<i32>(out_i32_ptr, 139);
     f64s[0] = report.max_displacement;
@@ -2686,14 +2697,8 @@ pub extern "C" fn mk_mesh_soft_transform(
     with_mesh_selection(handle, verts_ptr, vert_count, |m, verts| {
         let transform = decode_weighted_transform(kind, p0, p1, p2, px, py, pz)?;
         let falloff = decode_falloff(has_falloff, radius, curve, distance)?;
-        let report = soft_transform_vertices(
-            m,
-            verts,
-            transform,
-            falloff,
-            symmetry_x != 0,
-            tolerance,
-        )?;
+        let report =
+            soft_transform_vertices(m, verts, transform, falloff, symmetry_x != 0, tolerance)?;
         unsafe {
             write_deform_report(&report.deform, out_f64_ptr, out_i32_ptr);
             let f64s = output_slice::<f64>(out_f64_ptr, 204);
@@ -2797,8 +2802,7 @@ pub extern "C" fn mk_mesh_fill_holes_report(
         counts[2] = report.nonplanar as u32;
         counts[3] = cap as u32;
         if cap > 0 {
-            let sites =
-                unsafe { output_slice::<f64>(out_sites_f64_ptr, cap * 4) };
+            let sites = unsafe { output_slice::<f64>(out_sites_f64_ptr, cap * 4) };
             for (i, (at, dev)) in report.sites.iter().take(cap).enumerate() {
                 sites[i * 4] = at[0];
                 sites[i * 4 + 1] = at[1];
@@ -2915,11 +2919,15 @@ pub extern "C" fn mk_mesh_lift_asset(
         let mut kinds = Vec::with_capacity(raw_kinds.len());
         for &kid in raw_kinds {
             let Some(ch) = CornerChannelKind::from_id(kid) else {
-                return Err(KernelError::invalid_value("channel", "unknown corner channel id"));
+                return Err(KernelError::invalid_value(
+                    "channel",
+                    "unknown corner channel id",
+                ));
             };
             kinds.push(ch);
         }
-        let chan_data = unsafe { input_slice::<f32>(chan_data_ptr, chan_data_len as usize) }.to_vec();
+        let chan_data =
+            unsafe { input_slice::<f32>(chan_data_ptr, chan_data_len as usize) }.to_vec();
         let m = rt.mesh_mut(handle)?;
         let report = lift_mesh_asset(
             m,
@@ -2958,19 +2966,15 @@ pub extern "C" fn mk_mesh_array_faces_placements(
 ) -> i32 {
     kernel_status(|rt| {
         let faces = unsafe { input_slice::<i32>(faces_ptr, face_count as usize) }.to_vec();
-        let placements = unsafe { input_slice::<f64>(placements_ptr, (placement_count * 12) as usize) }.to_vec();
+        let placements =
+            unsafe { input_slice::<f64>(placements_ptr, (placement_count * 12) as usize) }.to_vec();
         let prefix_bytes = unsafe { input_slice::<u8>(prefix_ptr, prefix_len as usize) };
         let prefix = std::str::from_utf8(prefix_bytes)
             .map_err(|_| KernelError::invalid_value("prefix", "invalid utf-8 prefix"))?
             .to_string();
         let m = rt.mesh_mut(handle)?;
-        let report = array_faces_placements(
-            m,
-            &faces,
-            &placements,
-            &prefix,
-            attribution(label, 0, tag),
-        )?;
+        let report =
+            array_faces_placements(m, &faces, &placements, &prefix, attribution(label, 0, tag))?;
         let out = unsafe { output_slice::<u32>(out_counts_ptr, 2) };
         out[0] = report.moved as u32;
         out[1] = report.copy as u32;
@@ -2998,15 +3002,16 @@ pub extern "C" fn mk_mesh_array_mesh_placements(
                 "the operand is another session",
             ));
         }
-        let placements = unsafe { input_slice::<f64>(placements_ptr, (placement_count * 12) as usize) }.to_vec();
+        let placements =
+            unsafe { input_slice::<f64>(placements_ptr, (placement_count * 12) as usize) }.to_vec();
         let prefix_bytes = unsafe { input_slice::<u8>(prefix_ptr, prefix_len as usize) };
         let prefix = std::str::from_utf8(prefix_bytes)
             .map_err(|_| KernelError::invalid_value("prefix", "invalid utf-8 prefix"))?
             .to_string();
-        let Some(src_clone) = rt.meshes.get(Handle(src_handle)).cloned() else {
+        let Some(src_clone) = rt.protocol.meshes.get(Handle(src_handle)).cloned() else {
             return Err(KernelError::invalid_handle());
         };
-        let Some(dst) = rt.meshes.get_mut(Handle(dst_handle)) else {
+        let Some(dst) = rt.protocol.meshes.get_mut(Handle(dst_handle)) else {
             return Err(KernelError::invalid_handle());
         };
         let report = array_mesh_placements(
@@ -3042,18 +3047,19 @@ pub extern "C" fn mk_mesh_extrude_report(
         };
         let report = extrude_report(m, faces, distance, mode, label, tolerance)?;
         const MAX_DISPLACED: usize = 32;
-        let out_u = unsafe {
-            output_slice::<u32>(out_u32_ptr, 4 + MAX_DISPLACED)
-        };
-        let out_f = unsafe {
-            output_slice::<f64>(out_f64_ptr, 1 + MAX_DISPLACED)
-        };
+        let out_u = unsafe { output_slice::<u32>(out_u32_ptr, 4 + MAX_DISPLACED) };
+        let out_f = unsafe { output_slice::<f64>(out_f64_ptr, 1 + MAX_DISPLACED) };
         out_u[0] = report.top as u32;
         out_u[1] = report.side as u32;
         out_u[2] = report.displaced_groups.len() as u32;
         out_u[3] = if report.volume_warn { 1 } else { 0 };
         out_f[0] = report.volume_change;
-        for (i, &(group_faces, moved)) in report.displaced_groups.iter().take(MAX_DISPLACED).enumerate() {
+        for (i, &(group_faces, moved)) in report
+            .displaced_groups
+            .iter()
+            .take(MAX_DISPLACED)
+            .enumerate()
+        {
             out_u[4 + i] = group_faces as u32;
             out_f[1 + i] = moved;
         }
@@ -3110,7 +3116,10 @@ pub extern "C" fn mk_mesh_subdivide_report(
 ) -> i32 {
     with_mesh_selection(handle, faces_ptr, face_count, |m, faces| {
         let Some(scheme) = SubdivisionScheme::from_u8(scheme_id as u8) else {
-            return Err(KernelError::invalid_value("scheme", "invalid subdivision scheme"));
+            return Err(KernelError::invalid_value(
+                "scheme",
+                "invalid subdivision scheme",
+            ));
         };
         let Some(boundary) = SubdivisionBoundary::from_u8(boundary_id as u8) else {
             return Err(KernelError::invalid_value(
@@ -3151,9 +3160,7 @@ pub extern "C" fn mk_mesh_subdivide_report(
             out_f[2 + i * 3 + 2] = site[2];
         }
         if out_origin_ptr != 0 && (out_origin_cap as usize) >= report.origin.len() {
-            let dst = unsafe {
-                output_slice::<i32>(out_origin_ptr, report.origin.len())
-            };
+            let dst = unsafe { output_slice::<i32>(out_origin_ptr, report.origin.len()) };
             dst.copy_from_slice(&report.origin);
         }
         Ok(0)
@@ -3182,7 +3189,11 @@ pub extern "C" fn mk_mesh_bend_report(
 ) -> i32 {
     with_mesh_selection(handle, verts_ptr, vert_count, |m, verts| {
         let range = if has_range != 0 { Some([r0, r1]) } else { None };
-        let origin = if has_origin != 0 { Some([ox, oy, oz]) } else { None };
+        let origin = if has_origin != 0 {
+            Some([ox, oy, oz])
+        } else {
+            None
+        };
         let (report, radius) = bend_report(
             m,
             verts,
@@ -3222,7 +3233,11 @@ pub extern "C" fn mk_mesh_twist_report(
 ) -> i32 {
     with_mesh_selection(handle, verts_ptr, vert_count, |m, verts| {
         let range = if has_range != 0 { Some([r0, r1]) } else { None };
-        let origin = if has_origin != 0 { Some([ox, oy, oz]) } else { None };
+        let origin = if has_origin != 0 {
+            Some([ox, oy, oz])
+        } else {
+            None
+        };
         let report = twist_report(m, verts, axis as usize, angle_deg, range, origin, tolerance)?;
         unsafe { write_deform_report(&report, out_f64_ptr, out_i32_ptr) };
         Ok(0)
@@ -3251,7 +3266,11 @@ pub extern "C" fn mk_mesh_taper_report(
 ) -> i32 {
     with_mesh_selection(handle, verts_ptr, vert_count, |m, verts| {
         let range = if has_range != 0 { Some([r0, r1]) } else { None };
-        let origin = if has_origin != 0 { Some([ox, oy, oz]) } else { None };
+        let origin = if has_origin != 0 {
+            Some([ox, oy, oz])
+        } else {
+            None
+        };
         let report = taper_report(
             m,
             verts,
@@ -3340,8 +3359,13 @@ pub extern "C" fn mk_mesh_curve_deform_report(
     out_i32_ptr: u32,
 ) -> i32 {
     with_mesh_selection(handle, verts_ptr, vert_count, |m, verts| {
-        let stations = unsafe { input_slice::<f64>(stations_ptr, (station_count * 13) as usize) }.to_vec();
-        let origin = if has_origin != 0 { Some([ox, oy, oz]) } else { None };
+        let stations =
+            unsafe { input_slice::<f64>(stations_ptr, (station_count * 13) as usize) }.to_vec();
+        let origin = if has_origin != 0 {
+            Some([ox, oy, oz])
+        } else {
+            None
+        };
         let (report, total, stretch_val) = curve_deform_report(
             m,
             verts,
@@ -3446,8 +3470,10 @@ pub extern "C" fn mk_mesh_shrinkwrap_report(
 ) -> i32 {
     kernel_status(|rt| {
         let verts = unsafe { input_slice::<i32>(verts_ptr, vert_count as usize) }.to_vec();
-        let target_pos = unsafe { input_slice::<f64>(target_pos_ptr, target_pos_len as usize) }.to_vec();
-        let target_idx = unsafe { input_slice::<u32>(target_idx_ptr, target_idx_len as usize) }.to_vec();
+        let target_pos =
+            unsafe { input_slice::<f64>(target_pos_ptr, target_pos_len as usize) }.to_vec();
+        let target_idx =
+            unsafe { input_slice::<u32>(target_idx_ptr, target_idx_len as usize) }.to_vec();
         let same_faces = if same_faces_ptr == 0 {
             None
         } else {
@@ -3657,12 +3683,10 @@ pub extern "C" fn mk_mesh_arap_report(
             i32s[108] = report.solver_iterations as i32;
             i32s[109] = report.clamped_weights as i32;
             if out_energies_ptr != 0 {
-                let dst = output_slice::<f64>(out_energies_ptr, report.energies.len(),
-                );
+                let dst = output_slice::<f64>(out_energies_ptr, report.energies.len());
                 dst.copy_from_slice(&report.energies);
             }
         }
         Ok(0)
     })
 }
-

@@ -127,7 +127,7 @@ describe('Module 1 Wave M1-A: rhiInstrumentation, custom rhi, state-changed, lin
       current: 'device-lost',
     });
 
-    // recover() transitions device-lost -> alive and increments deviceGeneration.
+    // recover() transitions device-lost -> recovering -> alive and increments deviceGeneration.
     const rec = await renderer.recover();
     expect(rec.ok).toBe(true);
     expect(renderer.state()).toBe('alive');
@@ -135,6 +135,11 @@ describe('Module 1 Wave M1-A: rhiInstrumentation, custom rhi, state-changed, lin
     expect(events).toContainEqual({
       kind: 'state-changed',
       previous: 'device-lost',
+      current: 'recovering',
+    });
+    expect(events).toContainEqual({
+      kind: 'state-changed',
+      previous: 'recovering',
       current: 'alive',
     });
 

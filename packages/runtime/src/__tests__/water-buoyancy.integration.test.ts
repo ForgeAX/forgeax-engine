@@ -696,4 +696,63 @@ describe('Water buoyancy fixed Runtime assembly', () => {
       await context.fiber.dispose();
     }
   });
+  it('binds the gravity-wave ocean patch to the solver clock so it issues frames', async () => {
+    const world = new World();
+    const context = await createWorldContext(world, [scenePlugin(), physics3d]);
+    const physics = world.getResource<PhysicsWorld>(PhysicsWorldResource);
+    const water = new WaterSystem(() => undefined);
+    const release = installWaterBuoyancy(world, water, () => undefined);
+    try {
+      const patch = water
+        .requestOceanPatch({
+          guid: '019ffa97-7000-7000-8000-000000000031',
+          contentVersion: 'sha256:native-clock-binding',
+          asset: {
+            kind: 'water-simulation-recipe',
+            system: 'water-advanced',
+            configurationVersion: 1,
+            enabledFeatures: ['oceanPatch'],
+            materialGuids: [],
+            textureGuids: [],
+            oceanPatchConfig: {
+              algorithm: 'mode-projected-gravity/1',
+              fftResolution: 32,
+              domainLengthM: 16,
+              centerXZ: [0, 0],
+              baseHeightM: 0,
+              referenceDepthM: 4,
+              gravityMPerSec2: 9.81,
+              sourceSlabBoundariesM: [-4, -3, -2, -1, 0],
+              collisions: {
+                kind: 'simple',
+                collisionGroups: 0xffffffff,
+                maxElements: 10,
+                fieldStepM: 0.1,
+                maximumFieldSamplesPerColumn: 128,
+              },
+              maximumIntervalSeconds: 0.2,
+              boundary: { kind: 'periodic' },
+              foam: { slopeThreshold: 0.1, emissionPerSecond: 1, decayPerSecond: 0.1 },
+              normalRtFormat: 'rgba32float',
+              gridMesh: null,
+            },
+          },
+        })
+        .unwrap();
+      patch.update(1 / 60).unwrap();
+      // Without a native clock the patch has no frame to give a renderer.
+      expect(patch.frame()).toBeUndefined();
+      advance(world, 3);
+      const clock = requiredFixtureValue(physics.getSolverClock).call(physics);
+      expect(clock.completedStep).toBeGreaterThan(0);
+      // The binding runs before the fixed step's simulation, so it names the step completed
+      // when buoyancy read the water: one behind the clock after the update.
+      const frame = patch.frame();
+      expect(frame?.nativeSourceStep).toBe(clock.completedStep - 1);
+      expect(frame?.nativeSourceTimeSeconds).toBeCloseTo(clock.simulationTimeSeconds - 1 / 60, 10);
+    } finally {
+      release();
+      await context.fiber.dispose();
+    }
+  });
 });

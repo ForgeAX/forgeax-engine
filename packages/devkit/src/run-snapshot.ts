@@ -25,8 +25,8 @@ import {
   packageTargetPaths,
   readEngineBinding,
 } from './engine-binding.js';
+import { parsePnpmLockDocuments } from './engine-bootstrap.js';
 import { filesystemPathRelative, hashFile, isFilesystemPathWithin } from './filesystem-path.js';
-import { parsePnpmLockDocuments } from './sdk-bootstrap.js';
 import { type CommandError, escapeRegExp, isRecord } from './types.js';
 
 const omitted = new Set([

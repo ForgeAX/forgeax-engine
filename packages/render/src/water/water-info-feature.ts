@@ -779,9 +779,8 @@ function waterInfoCaptureWasSubmitted(
       `water-info-dilation-raster-${index}`,
       capture.dilationVertices,
     ) &&
-    waterInfoHasOneDispatch(passes, `water-info-merge-${index}`) &&
-    waterInfoHasOneDispatch(passes, `water-info-flow-blur-${index}`) &&
-    waterInfoHasOneDispatch(passes, `water-info-finalize-${index}`)
+    // The merge dispatch also averages the flow and writes the published texture.
+    waterInfoHasOneDispatch(passes, `water-info-merge-${index}`)
   );
 }
 
@@ -813,9 +812,6 @@ function waterInfoViewSubmissionIsComplete(
   for (const target of targets) {
     const bit = target.targetFormat === 'rgba16float' ? 1 : 2;
     formats |= bit;
-    const operation = target.write ? 'clear-array' : 'retain';
-    if (!waterInfoHasOneDispatch(passes, `water-info-${operation}-${target.targetName}`))
-      return false;
     if (target.write) writable |= bit;
   }
   let submitted = 0;
@@ -1342,11 +1338,13 @@ function acceptedBodySources(
   return { sources, bodyVersions, waterMin, waterMax, hasWaterInfoParticipants };
 }
 
+const STANDARD_WATER_INFO_PROGRAM = 'forgeax_material::water_info_raster_water';
+
 function resolveWaterInfoMaterial(
   context: RenderFeatureExtractContext,
   worldId: number,
   guid: string,
-): Result<NonNullable<WaterInfoWaterDraw['material']>, RenderError> {
+): Result<WaterInfoWaterDraw['material'], RenderError> {
   const assets = context.world?.assets;
   if (assets === undefined)
     return err(
@@ -1376,6 +1374,18 @@ function resolveWaterInfoMaterial(
     return err(
       featureFailure('explicit WaterInfo material pass', { worldId, guid, reason: 'pass-missing' }),
     );
+  // A receiver without cooked material programs draws the standard WaterInfo program itself.
+  if (context.materialContext === undefined) {
+    const program = (pass as { readonly program?: { readonly module?: unknown } }).program;
+    if (program?.module === STANDARD_WATER_INFO_PROGRAM) return ok(undefined);
+    return err(
+      featureFailure('standard WaterInfo program on a receiver without cooked material programs', {
+        worldId,
+        guid,
+        reason: 'program-unsupported',
+      }),
+    );
+  }
   try {
     const program = materialProgramSelectionsForMaterial(
       material,

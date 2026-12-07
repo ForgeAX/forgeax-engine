@@ -39,6 +39,7 @@ import {
   DEFAULT_CAMERA_ID,
   FIXTURE_MOUNTS,
   getCameraPreset,
+  LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
   ZONE_A,
   ZONE_B,
   ZONE_C,
@@ -258,7 +259,7 @@ function buildCourtyardScene(): SceneAsset {
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.corridorFlickerMic),
           scale: [0.85, 0.85, 1.0],
-          fadeDistance: 45,
+          fadeDistance: LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
           disabledBrightness: 0.3,
           uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
           rollDeg: 0,
@@ -390,7 +391,7 @@ function buildCourtyardScene(): SceneAsset {
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.radialFan),
           scale: [0.76, 0.76, 1.0],
-          fadeDistance: 45,
+          fadeDistance: LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
           disabledBrightness: 0.25,
           uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
           rollDeg: 0,
@@ -417,7 +418,7 @@ function buildCourtyardScene(): SceneAsset {
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.videoWall),
           scale: [0.55, 0.55, 1.0],
-          fadeDistance: 45,
+          fadeDistance: LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
           disabledBrightness: 0.25,
           uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
           rollDeg: 0,
@@ -444,7 +445,7 @@ function buildCourtyardScene(): SceneAsset {
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.sanhuLogo),
           scale: [0.58, 0.58, 1.0],
-          fadeDistance: 45,
+          fadeDistance: LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
           disabledBrightness: 0.25,
           uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
           rollDeg: 0,
@@ -471,7 +472,7 @@ function buildCourtyardScene(): SceneAsset {
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.cubeLantern),
           scale: [1.0, 1.0, 1.0],
-          fadeDistance: 45,
+          fadeDistance: LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
           disabledBrightness: 0.25,
           uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.repeat,
           rollDeg: 0,
@@ -497,7 +498,7 @@ function buildCourtyardScene(): SceneAsset {
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.rectBlinds),
           scale: [3.2, 2.2, 1.0],
-          fadeDistance: 45,
+          fadeDistance: LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
           disabledBrightness: 0.25,
           uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
           rollDeg: 0,
@@ -521,7 +522,7 @@ function buildCourtyardScene(): SceneAsset {
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.rt2dRipple),
           scale: [0.62, 0.62, 1.0],
-          fadeDistance: 45,
+          fadeDistance: LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
           disabledBrightness: 0.25,
           uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
           rollDeg: 0,
@@ -542,7 +543,7 @@ function buildCourtyardScene(): SceneAsset {
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.volumeNoise3d),
           scale: [1.0, 1.0, 1.0],
-          fadeDistance: 40,
+          fadeDistance: LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
           disabledBrightness: 0.25,
           uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.repeat,
           rollDeg: 0,
@@ -573,7 +574,7 @@ function buildCourtyardScene(): SceneAsset {
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.orthogonalGrid),
           scale: [0.68, 0.68, 1.0],
-          fadeDistance: 40,
+          fadeDistance: LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
           disabledBrightness: 0.3,
           uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
           rollDeg: 0,

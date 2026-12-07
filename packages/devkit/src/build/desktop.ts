@@ -24,13 +24,32 @@ import {
   nativeWasmPackages,
   releaseNativePlayerSource,
 } from './native-game-source.js';
+import { DESKTOP_AUDIO_PACKAGE, desktopAudioAddonFile } from './native-layout.js';
 import { nativeGamePhysicsDimensions, type PluginSourceInventory } from './plugin-assets.js';
 import { staticPackProgramsSource } from './static-pack-programs.js';
 
-const audioPackage = 'node-web-audio-api';
-
-async function resolveAudioPackage(name: string, importer: string) {
-  let root = dirname(createRequire(importer).resolve(name));
+async function resolveAudioPackage(name: string, importer: string, fallbackImporter?: string) {
+  let entry: string;
+  try {
+    entry = createRequire(importer).resolve(name);
+  } catch (cause) {
+    if (fallbackImporter !== undefined) {
+      try {
+        entry = createRequire(fallbackImporter).resolve(name);
+      } catch {
+        throw new Error(
+          `Missing optional desktop audio dependency "${name}". Install it in the project (pnpm add -D ${name}) and retry.`,
+          { cause },
+        );
+      }
+    } else {
+      throw new Error(
+        `Missing optional desktop audio dependency "${name}". Install it in the project (pnpm add -D ${name}) and retry.`,
+        { cause },
+      );
+    }
+  }
+  let root = dirname(entry);
   for (;;) {
     const manifestPath = join(root, 'package.json');
     const source = await readFile(manifestPath, 'utf8').catch((error: NodeJS.ErrnoException) => {
@@ -102,10 +121,16 @@ export async function emitDesktopAudioPayload(
   platform: NodeJS.Platform,
   arch: string,
   emit: AudioEmit,
+  projectRoot?: string,
 ): Promise<void> {
-  const suffix = platform === 'win32' ? '-msvc' : platform === 'linux' ? '-gnu' : '';
-  const { root, manifestPath, manifest } = await resolveAudioPackage(audioPackage, import.meta.url);
-  const nativeFile = `${audioPackage}.${platform}-${arch}${suffix}.node`;
+  const primaryImporter =
+    projectRoot === undefined ? import.meta.url : resolve(projectRoot, 'package.json');
+  const { root, manifestPath, manifest } = await resolveAudioPackage(
+    DESKTOP_AUDIO_PACKAGE,
+    primaryImporter,
+    projectRoot === undefined ? undefined : import.meta.url,
+  );
+  const nativeFile = desktopAudioAddonFile(platform, arch);
   await readFile(join(root, nativeFile));
   await emitAudioRuntimeFiles(root, 'audio', nativeFile, emit);
   await emitAudioDependencies(
@@ -184,9 +209,14 @@ serveTaskWorker(parentPort, runtimePackTaskKinds);
           fileName: `native/${addon.fileName}`,
           source: await addon.read(),
         });
-        await emitDesktopAudioPayload(platform, arch, (fileName, source) => {
-          this.emitFile({ type: 'asset', fileName, source });
-        });
+        await emitDesktopAudioPayload(
+          platform,
+          arch,
+          (fileName, source) => {
+            this.emitFile({ type: 'asset', fileName, source });
+          },
+          facts.root,
+        );
         const engine = await this.resolve(
           '@forgeax/engine/package.json',
           resolve(facts.root, 'package.json'),

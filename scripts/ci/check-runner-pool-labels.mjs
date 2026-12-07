@@ -105,6 +105,30 @@ function isNightlyWorkflow(file) {
   return /nightly/i.test(file);
 }
 
+function isManualEngineReleaseWorkflow(file, lines) {
+  return (
+    /^engine-(?:development|rc)-release\.yml$/i.test(file) &&
+    !workflowHasPullRequestTrigger(lines) &&
+    !workflowHasMainPushTrigger(lines) &&
+    !workflowHasWorkflowRunTrigger(lines)
+  );
+}
+
+function hostedRunnerPolicyError(file, lineNumber, currentJob, hostedLabels, lines) {
+  if (hostedLabels.length === 0 || isNightlyWorkflow(file)) return null;
+  const allNativeHosted = hostedLabels.every((label) => /^(?:macos|windows)-/i.test(label));
+  if (isManualEngineReleaseWorkflow(file, lines) && allNativeHosted) return null;
+  const hasNativeHosted = hostedLabels.some((label) => /^(?:macos|windows)-/i.test(label));
+  return selectorError(
+    file,
+    lineNumber,
+    currentJob,
+    hasNativeHosted
+      ? `direct GitHub-hosted macOS/Windows is disabled; do not use it for daily development. Disable this job with if: \${{ false }} or move it to the approved nightly lane`
+      : 'GitHub-hosted Linux is disabled; use self-hosted Linux X64 with exactly one standard or heavy capacity label',
+  );
+}
+
 function selectorError(file, line, job, message) {
   return `${file}:${line}: job ${job}: ${message}`;
 }
@@ -498,20 +522,14 @@ export function checkWorkflowText(text, file = '<workflow>') {
       continue;
     }
 
-    const hostedLabels = hostedLabelsForClassification(classification);
-    if (hostedLabels.length > 0 && !isNightlyWorkflow(file)) {
-      const hasNativeHosted = hostedLabels.some((label) => /^(?:macos|windows)-/i.test(label));
-      errors.push(
-        selectorError(
-          file,
-          lineNumber,
-          currentJob,
-          hasNativeHosted
-            ? `direct GitHub-hosted macOS/Windows is disabled; do not use it for daily development. Disable this job with if: \${{ false }} or move it to the approved nightly lane`
-            : 'GitHub-hosted Linux is disabled; use self-hosted Linux X64 with exactly one standard or heavy capacity label',
-        ),
-      );
-    }
+    const hostedError = hostedRunnerPolicyError(
+      file,
+      lineNumber,
+      currentJob,
+      hostedLabelsForClassification(classification),
+      lines,
+    );
+    if (hostedError) errors.push(hostedError);
   }
 
   for (const [job, definition] of jobs) {

@@ -44,6 +44,82 @@ export function kernelMat4Ortho(
   return out;
 }
 
+/**
+ * Precomputes UE-style `InvDeviceZToWorldZTransform` + `ScreenToViewSpace` coefficients from a
+ * column-major 4x4 projection matrix in float64 precision, writing 8 floats (2 `vec4<f32>`) into
+ * `out[offset..offset+7]`:
+ *
+ * - `out[offset + 0..3]` (`invDeviceZToViewZ`):
+ *   - Perspective: `(0, 0, c0, c1)` where `1 / z_view = c0 * (1 - d) + c1 * d`
+ *     (`c0 = -P22 / P32`, `c1 = (P23 - P22) / P32`). Both terms share the same sign on both
+ *     Forward-Z and Reverse-Z `[0, 1]` depth buffers, avoiding `O(1/near)` cancellation.
+ *   - Orthographic: `(P33 / P22, -P32 / P22, 0, 0)` where `z_view = V0 * d + V1`.
+ * - `out[offset + 4..7]` (`screenToViewSpace`):
+ *   `(scaleX, scaleY, biasX, biasY)` mapping top-left UV `(u, v) in [0, 1]^2` to:
+ *   - Perspective: `viewPos.xy = (uv * scale + bias) * z_view` (supports asymmetric/TAA frustums).
+ *   - Orthographic: `viewPos.xy = uv * scale + bias`.
+ */
+export function packViewUnprojectParams(
+  proj: Float32Array | undefined,
+  out: Float32Array,
+  offset = 0,
+): Float32Array {
+  if (proj === undefined || proj.length < 16) {
+    // Default ~55 deg RH WebGPU [0, 1] perspective fallback (near = 0.1, far = 1000).
+    const invF = 0.52;
+    out[offset] = 0;
+    out[offset + 1] = 0;
+    out[offset + 2] = -10.0;
+    out[offset + 3] = -0.001;
+    out[offset + 4] = -2 * invF;
+    out[offset + 5] = 2 * invF;
+    out[offset + 6] = invF;
+    out[offset + 7] = -invF;
+    return out;
+  }
+
+  const p00 = proj[0] ?? 1;
+  const p11 = proj[5] ?? 1;
+  const p20 = proj[8] ?? 0;
+  const p21 = proj[9] ?? 0;
+  const p22 = proj[10] ?? -1;
+  const p23 = proj[11] ?? -1;
+  const p30 = proj[12] ?? 0;
+  const p31 = proj[13] ?? 0;
+  const p32 = proj[14] ?? -0.1;
+  const p33 = proj[15] ?? 0;
+
+  const invP00 = Math.abs(p00) > 1e-6 ? 1 / p00 : 1;
+  const invP11 = Math.abs(p11) > 1e-6 ? 1 / p11 : 1;
+
+  if (Math.abs(p23) > 1e-6 && Math.abs(p33) < 1e-6) {
+    // Perspective projection: w_clip = p23 * z_view.
+    const invP32 = Math.abs(p32) > 1e-12 ? 1 / p32 : -10;
+    out[offset] = 0;
+    out[offset + 1] = 0;
+    out[offset + 2] = -p22 * invP32;
+    out[offset + 3] = (p23 - p22) * invP32;
+    out[offset + 4] = 2 * p23 * invP00;
+    out[offset + 5] = -2 * p23 * invP11;
+    out[offset + 6] = (-p23 - p20) * invP00;
+    out[offset + 7] = (p23 - p21) * invP11;
+    return out;
+  }
+
+  // Orthographic projection: w_clip = p33.
+  const wClip = Math.abs(p33) > 1e-6 ? p33 : 1;
+  const invP22 = Math.abs(p22) > 1e-6 ? 1 / p22 : -1;
+  out[offset] = wClip * invP22;
+  out[offset + 1] = -p32 * invP22;
+  out[offset + 2] = 0;
+  out[offset + 3] = 0;
+  out[offset + 4] = 2 * wClip * invP00;
+  out[offset + 5] = -2 * wClip * invP11;
+  out[offset + 6] = (-wClip - p30) * invP00;
+  out[offset + 7] = (wClip - p31) * invP11;
+  return out;
+}
+
 /** Column-major right-handed look-at view matrix. */
 export function kernelMat4LookAt(
   eye: readonly [number, number, number],

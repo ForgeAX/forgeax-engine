@@ -11,6 +11,7 @@ import type { KernelDispatchResult } from '@forgeax/engine-ecs/shared';
 import {
   createVideoFrameEndpoint,
   installWorkerVideoSourceProvider,
+  VIDEO_SOURCE_PROVIDER_KEY,
   type VideoFrameEndpoint,
 } from '@forgeax/engine-graphics-extras';
 import {
@@ -977,6 +978,7 @@ function videoFrameBridgePlugin(port: MessagePort): Plugin {
     inject: ['world'],
     apply(ctx) {
       ctx.effect(() => {
+        if (ctx.world.hasResource(VIDEO_SOURCE_PROVIDER_KEY)) return () => {};
         videoEndpoint ??= createVideoFrameEndpoint(port);
         const installed = installWorkerVideoSourceProvider(ctx.world, videoEndpoint);
         if (!installed.ok) {

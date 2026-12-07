@@ -176,6 +176,37 @@ bool EsmLoader::ReadSourceBytes(const std::string& resolved_specifier,
     return true;
   }
 
+  // 3b. Web root-relative specifiers (e.g. "/assets/worker.js") against base_dir and VFS
+  //     (including bundle/ and leading "assets/" strip fallbacks, matching script loading).
+  if (!resolved_specifier.empty() && resolved_specifier[0] == '/') {
+    size_t pos = 0;
+    while (pos < resolved_specifier.size() && resolved_specifier[pos] == '/') ++pos;
+    size_t end = resolved_specifier.find_first_of("?#", pos);
+    std::string raw_rel = end == std::string::npos ? resolved_specifier.substr(pos)
+                                                   : resolved_specifier.substr(pos, end - pos);
+    std::string rel = fs::path(raw_rel).lexically_normal().generic_string();
+    if (!rel.empty() && rel != "." && rel.rfind("..", 0) != 0) {
+      auto try_rel = [&](const std::string& candidate) -> bool {
+        if (!host_->config().base_dir.empty()) {
+          fs::path joined = (fs::path(host_->config().base_dir) / candidate).lexically_normal();
+          if (TryReadLocalFile(joined.generic_string(), out_source)) return true;
+        }
+        if (TryReadVfsAsset(candidate, out_source)) return true;
+        if (TryReadVfsAsset("bundle/" + candidate, out_source)) return true;
+        return false;
+      };
+      if (try_rel(rel)) {
+        return true;
+      }
+      constexpr const char kAssetsPrefix[] = "assets/";
+      if (rel.rfind(kAssetsPrefix, 0) == 0 && rel.size() > sizeof(kAssetsPrefix) - 1) {
+        if (try_rel(rel.substr(sizeof(kAssetsPrefix) - 1))) {
+          return true;
+        }
+      }
+    }
+  }
+
   // 4. If resolved_specifier lies inside asset_root, try relative VFS path.
   if (!host_->config().asset_root.empty()) {
     std::error_code ec;
@@ -468,6 +499,8 @@ void EsmLoader::HostInitializeImportMeta(v8::Local<v8::Context> context,
   std::string url = spec;
   if (!url.empty() && url[0] == '/') {
     url = "file://" + url;
+  } else if (!url.empty() && url.find("://") == std::string::npos) {
+    url = "file:///" + url;
   }
   meta->CreateDataProperty(
           context,

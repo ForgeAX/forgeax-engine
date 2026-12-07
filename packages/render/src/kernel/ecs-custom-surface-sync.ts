@@ -8,6 +8,7 @@ import {
   type KernelResourceKey,
   type KernelSceneSource,
   type KernelStandardCustomShaderOptions,
+  kernelLightWalkOpen,
 } from '@forgeax/engine-render-kernel';
 import type {
   MaterialAsset,
@@ -437,10 +438,8 @@ export function readCustomSurfaceModuleName(asset: MaterialAsset): string | unde
 const SPRITE_LIT_SHADER_KEY = 'ecs:sprite-lit';
 
 const SPRITE_LIT_FS_WGSL = /* wgsl */ `
-  let _sl_count = min(u_view.light_meta.x, 64u);
   var _sl_lit = vec3<f32>(0.0);
-  for (var _sl_i: u32 = 0u; _sl_i < _sl_count; _sl_i = _sl_i + 1u) {
-    let _sl_light = s_lights[_sl_i];
+${kernelLightWalkOpen('_sl_i', '_sl_light', 'in.world_pos')}
     if ((in.light_channels & _sl_light.flags_meta.w) == 0u) {
       continue;
     }
@@ -451,7 +450,7 @@ const SPRITE_LIT_FS_WGSL = /* wgsl */ `
       let _sl_d2 = max(dot(_sl_to, _sl_to), 0.0025);
       let _sl_d = sqrt(_sl_d2);
       let _sl_l = _sl_to / _sl_d;
-      let _sl_decay = u_view.light_extra[_sl_i].y;
+      let _sl_decay = _sl_light.extra.y;
       _sl_atten = select(1.0 / pow(_sl_d, _sl_decay), 1.0 / _sl_d2, abs(_sl_decay - 2.0) < 1e-4);
       let _sl_rng = _sl_light.position_range.w;
       if (_sl_rng > 0.0 && _sl_rng < 1e8) {
@@ -463,7 +462,7 @@ const SPRITE_LIT_FS_WGSL = /* wgsl */ `
         let _sl_sdir = normalize(_sl_light.direction_intensity.xyz);
         let _sl_cos = dot(-_sl_l, _sl_sdir);
         let _sl_outer = _sl_light.color_outer_cos.w;
-        let _sl_inner = max(_sl_outer + 0.001, u_view.light_extra[_sl_i].x);
+        let _sl_inner = max(_sl_outer + 0.001, _sl_light.extra.x);
         let _sl_t = clamp((_sl_cos - _sl_outer) / max(_sl_inner - _sl_outer, 1e-4), 0.0, 1.0);
         _sl_atten = _sl_atten * _sl_t * _sl_t * (3.0 - 2.0 * _sl_t);
       }
@@ -666,11 +665,11 @@ function rewriteLegacyFragmentBody(
     )
     .replace(
       /\bview(?:X_naga_oil_mod_[A-Za-z0-9_]+)?\.viewportWidth\b/g,
-      'f32(u_view.light_source_meta.w & 0xffffu)',
+      'f32(u_view.view_flags.y & 0xffffu)',
     )
     .replace(
       /\bview(?:X_naga_oil_mod_[A-Za-z0-9_]+)?\.viewportHeight\b/g,
-      'f32((u_view.light_source_meta.w >> 16u) & 0xffffu)',
+      'f32((u_view.view_flags.y >> 16u) & 0xffffu)',
     )
     .replace(new RegExp(`\\b${p}\\.baseColorUv\\b`, 'g'), '_fx_bc_uv')
     .replace(new RegExp(`\\b${p}\\.normalUv\\b`, 'g'), '_fx_n_uv')

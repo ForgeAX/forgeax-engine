@@ -73,31 +73,7 @@ pub struct JsWindowFacts {
     pub safe_area_left: Option<f64>,
 }
 
-#[cfg_attr(feature = "napi-binding", napi_derive::napi(object))]
-#[derive(Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JsWindowEvent {
-    pub kind: String,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub scale_factor: Option<f64>,
-    pub focused: Option<bool>,
-    pub visible: Option<bool>,
-    pub code: Option<String>,
-    pub key: Option<String>,
-    pub text: Option<String>,
-    pub repeat: Option<bool>,
-    pub shift_key: Option<bool>,
-    pub ctrl_key: Option<bool>,
-    pub alt_key: Option<bool>,
-    pub meta_key: Option<bool>,
-    pub x: Option<f64>,
-    pub y: Option<f64>,
-    pub dx: Option<f64>,
-    pub dy: Option<f64>,
-    pub button: Option<String>,
-    pub generation: Option<u32>,
-}
+pub use crate::events::JsWindowEvent;
 
 impl JsWindowEvent {
     fn simple(kind: &str) -> Self {

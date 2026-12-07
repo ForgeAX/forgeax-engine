@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x495b29960caa1f3b
+// ABI_HASH: 0x109ca7a77bd3d621
 
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 
@@ -8,8 +8,8 @@ use crate::abi_impl;
 use crate::abi_types::{clear_last_error, set_last_error, ForgeaxByteSlice, ForgeaxOwnedBytes, FORGEAX_ERR, FORGEAX_OK};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-pub const FORGEAX_NATIVE_ABI_VERSION: u32 = 1;
-pub const FORGEAX_NATIVE_ABI_HASH: u64 = 0x495b29960caa1f3b;
+pub const FORGEAX_NATIVE_ABI_VERSION: u32 = 2;
+pub const FORGEAX_NATIVE_ABI_HASH: u64 = 0x109ca7a77bd3d621;
 
 pub const HANDLE_TAG_KERNEL: u8 = 1;
 pub const HANDLE_TAG_UIDOC: u8 = 2;
@@ -96,6 +96,72 @@ pub const UI_OP_SET_CANVAS_LAYER_PROMOTED: u8 = 23;
 pub const UI_OP_SET_CANVAS_TEXTURE: u8 = 24;
 pub const UI_OP_SYNC_CANVAS_NODE: u8 = 25;
 
+pub const EVENT_BATCH_MAGIC: [u8; 4] = *b"FXE1";
+pub const EVENT_BATCH_VERSION: u8 = 1;
+pub const EVENT_KIND_OTHER: u8 = 0;
+pub const EVENT_KIND_CLOSE_REQUESTED: u8 = 1;
+pub const EVENT_KIND_RESIZED: u8 = 2;
+pub const EVENT_KIND_SCALE_CHANGED: u8 = 3;
+pub const EVENT_KIND_REDRAW: u8 = 4;
+pub const EVENT_KIND_FOCUS: u8 = 5;
+pub const EVENT_KIND_VISIBILITY: u8 = 6;
+pub const EVENT_KIND_KEY_DOWN: u8 = 7;
+pub const EVENT_KIND_KEY_UP: u8 = 8;
+pub const EVENT_KIND_POINTER_MOVE: u8 = 9;
+pub const EVENT_KIND_POINTER_DOWN: u8 = 10;
+pub const EVENT_KIND_POINTER_UP: u8 = 11;
+pub const EVENT_KIND_POINTER_WHEEL: u8 = 12;
+pub const EVENT_KIND_POINTER_PINCH: u8 = 13;
+pub const EVENT_KIND_POINTER_LEAVE: u8 = 14;
+pub const EVENT_KIND_POINTER_RELATIVE: u8 = 15;
+pub const EVENT_KIND_IME_PREEDIT: u8 = 16;
+pub const EVENT_KIND_IME_COMMIT: u8 = 17;
+pub const EVENT_KIND_IME_CANCEL: u8 = 18;
+pub const EVENT_FIELD_WIDTH: u32 = 1 << 0;
+pub const EVENT_FIELD_HEIGHT: u32 = 1 << 1;
+pub const EVENT_FIELD_SCALE_FACTOR: u32 = 1 << 2;
+pub const EVENT_FIELD_FOCUSED: u32 = 1 << 3;
+pub const EVENT_FIELD_VISIBLE: u32 = 1 << 4;
+pub const EVENT_FIELD_CODE: u32 = 1 << 5;
+pub const EVENT_FIELD_KEY: u32 = 1 << 6;
+pub const EVENT_FIELD_TEXT: u32 = 1 << 7;
+pub const EVENT_FIELD_REPEAT: u32 = 1 << 8;
+pub const EVENT_FIELD_SHIFT_KEY: u32 = 1 << 9;
+pub const EVENT_FIELD_CTRL_KEY: u32 = 1 << 10;
+pub const EVENT_FIELD_ALT_KEY: u32 = 1 << 11;
+pub const EVENT_FIELD_META_KEY: u32 = 1 << 12;
+pub const EVENT_FIELD_X: u32 = 1 << 13;
+pub const EVENT_FIELD_Y: u32 = 1 << 14;
+pub const EVENT_FIELD_DX: u32 = 1 << 15;
+pub const EVENT_FIELD_DY: u32 = 1 << 16;
+pub const EVENT_FIELD_BUTTON: u32 = 1 << 17;
+pub const EVENT_FIELD_GENERATION: u32 = 1 << 18;
+
+/// Wire opcode of a window event kind; unknown kinds travel as `EVENT_KIND_OTHER` with their name.
+pub fn event_kind_opcode(kind: &str) -> u8 {
+    match kind {
+        "close-requested" => 1,
+        "resized" => 2,
+        "scale-changed" => 3,
+        "redraw" => 4,
+        "focus" => 5,
+        "visibility" => 6,
+        "key-down" => 7,
+        "key-up" => 8,
+        "pointer-move" => 9,
+        "pointer-down" => 10,
+        "pointer-up" => 11,
+        "pointer-wheel" => 12,
+        "pointer-pinch" => 13,
+        "pointer-leave" => 14,
+        "pointer-relative" => 15,
+        "ime-preedit" => 16,
+        "ime-commit" => 17,
+        "ime-cancel" => 18,
+        _ => EVENT_KIND_OTHER,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn forgeax_native_abi_version() -> u32 {
     FORGEAX_NATIVE_ABI_VERSION
@@ -133,6 +199,20 @@ pub unsafe extern "C" fn forgeax_runtime_features_json(out_value: *mut ForgeaxOw
         }
         let value = abi_impl::runtime_features_json()?;
         unsafe { *out_value = ForgeaxOwnedBytes::from_string(value); }
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => FORGEAX_OK,
+        Ok(Err(msg)) => { set_last_error(msg); FORGEAX_ERR }
+        Err(_) => { set_last_error("Rust panic across C-ABI boundary".to_owned()); FORGEAX_ERR }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgeax_runtime_configure(config_json: ForgeaxByteSlice) -> i32 {
+    clear_last_error();
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        abi_impl::runtime_configure(unsafe { config_json.as_str()? })?;
         Ok(())
     }));
     match result {
@@ -211,14 +291,14 @@ pub unsafe extern "C" fn forgeax_kernel_dispose(kernel: u64) -> i32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn forgeax_kernel_poll_window_events_json(kernel: u64, out_value: *mut ForgeaxOwnedBytes) -> i32 {
+pub unsafe extern "C" fn forgeax_kernel_poll_window_events(kernel: u64, out_value: *mut ForgeaxOwnedBytes) -> i32 {
     clear_last_error();
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
         if out_value.is_null() {
             return Err("out_value pointer must not be null".to_owned());
         }
-        let value = abi_impl::kernel_poll_window_events_json(kernel)?;
-        unsafe { *out_value = ForgeaxOwnedBytes::from_string(value); }
+        let value = abi_impl::kernel_poll_window_events(kernel)?;
+        unsafe { *out_value = ForgeaxOwnedBytes::from_vec(value); }
         Ok(())
     }));
     match result {

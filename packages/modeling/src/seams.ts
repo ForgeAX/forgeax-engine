@@ -6,14 +6,18 @@ import {
   rustUvPlanMesh,
 } from '@forgeax/modeling-kernel';
 import { DEFAULT_WORK_BUDGET } from './compute/job';
-import { invalidArgument, ModelingError } from './errors';
+import { invalidArgument, type ModelingError } from './errors';
 import { isRespectSharp, type NormalMode } from './finish';
 import { length, sub } from './geom';
 import { EDGE_SEAM, type EditMesh, FACE_MIRRORED, NONE } from './mesh';
-import { type RustEditMeshStore, syncTsToRust } from './mesh-store-rust';
+import {
+  kernelErrorToModelingError,
+  type RustEditMeshStore,
+  syncTsToRust,
+} from './mesh-store-rust';
 import {
   liveFaceIds,
-  readRustJob,
+  mapRustFullOpError,
   resolveStoreSelector,
   storeFaceHalves,
   storePosition,
@@ -309,8 +313,9 @@ function executePlanOnRustStore(
     budget,
   };
   const raw = rustUvPlanMesh(store.rustMesh, params);
-  const res = readRustJob(raw, budget);
-  if (res instanceof ModelingError) return err(res);
+  if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
+  if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
+  const res = raw.value.value;
   emitPlanDiagnostics(res, v, diagnostics);
   return ok({ planned: res.planned, seams: res.seams });
 }

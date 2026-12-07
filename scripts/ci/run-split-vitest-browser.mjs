@@ -183,7 +183,7 @@ const browserProcessIsolatedFiles = new Set([
   'packages/app/__tests__/render-worker.browser.test.ts',
   'packages/runtime/src/__tests__/multi-camera.browser.test.ts',
 ]);
-const renderingGroupSize = 6;
+const renderingGroupSize = 10;
 function isRenderingBrowserFile(file) {
   return (
     file.startsWith('packages/runtime/src/__tests__/') ||
@@ -413,7 +413,7 @@ export function browserGroupRunOrder(
 }
 
 // Reserve the serial discovery and CSM work on their physical runners.
-export const ciBrowserShardTailSeconds = Object.freeze([90, 90, 0, 0]);
+export const ciBrowserShardTailSeconds = Object.freeze([0, 0, 0, 0]);
 
 export function assignBrowserGroupsToShards(
   groups,
@@ -499,8 +499,8 @@ function chunk(values, size, fileWeight) {
   for (const file of values) {
     const cost = fileWeight(file);
     // File count alone can fill a five-minute process with several heavy
-    // owners. Cap planned batch weight at 130s to leave ample headroom under the 300s timeout.
-    if (group.length && (group.length >= size || seconds + cost > 130)) {
+    // owners. Cap planned batch weight at 180s to amortize cold Vite/Chromium boot while keeping 120s headroom under 300s.
+    if (group.length && (group.length >= size || seconds + cost > 180)) {
       groups.push(group);
       group = [];
       seconds = 0;
@@ -513,7 +513,7 @@ function chunk(values, size, fileWeight) {
   const last = groups.at(-1);
   if (previous?.length > 2 && last?.length === 1) {
     const neighbor = previous.at(-1);
-    if (fileWeight(neighbor) + fileWeight(last[0]) <= 130) {
+    if (fileWeight(neighbor) + fileWeight(last[0]) <= 180) {
       previous.pop();
       last.unshift(neighbor);
     }

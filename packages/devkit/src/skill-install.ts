@@ -11,9 +11,9 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
+import type { EngineAuthoringContext, EngineSkill } from './engine-authoring.js';
 import { isFilesystemPathWithin, isMissingPathError, sortedFilePaths } from './filesystem-path.js';
 import { commandError, readProjectFacts } from './project.js';
-import type { SdkContext, SdkSkill } from './sdk.js';
 import type { CommandResult, ProjectCommandOptions } from './types.js';
 
 export const PROJECT_SKILL_MOUNT_ROOTS = Object.freeze([
@@ -33,9 +33,9 @@ const GITIGNORE_END = '# END FORGEAX MANAGED SKILLS';
 interface SkillInstallManifest {
   readonly schemaVersion: '1.0.0';
   readonly sourceRoot: 'skills';
-  readonly sdkVersion?: string;
+  readonly engineVersion?: string;
   readonly engineCommit?: string;
-  readonly skills: readonly SdkSkill[];
+  readonly skills: readonly EngineSkill[];
   readonly mounts: readonly {
     readonly root: string;
     readonly skills: readonly string[];
@@ -72,7 +72,7 @@ function skillSourceFiles(root: string): Promise<string[]> {
   });
 }
 
-async function skillRow(sourceRoot: string, id: string): Promise<SdkSkill> {
+async function skillRow(sourceRoot: string, id: string): Promise<EngineSkill> {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) throw new Error(`skill-id-invalid: ${id}`);
   const root = resolve(sourceRoot, id);
   if ((await pathKind(root)) !== 'directory') throw new Error(`skill-source-invalid: ${id}`);
@@ -89,7 +89,7 @@ async function skillRow(sourceRoot: string, id: string): Promise<SdkSkill> {
   };
 }
 
-async function discoverProjectSkills(root: string): Promise<readonly SdkSkill[]> {
+async function discoverProjectSkills(root: string): Promise<readonly EngineSkill[]> {
   const sourceRoot = resolve(root, 'skills');
   if ((await pathKind(sourceRoot)) !== 'directory') throw new Error('project-skills-missing');
   const entries = await readdir(sourceRoot, { withFileTypes: true });
@@ -101,40 +101,73 @@ async function discoverProjectSkills(root: string): Promise<readonly SdkSkill[]>
   return Promise.all(ids.map((id) => skillRow(sourceRoot, id)));
 }
 
-async function sameFiles(leftRoot: string, rightRoot: string): Promise<boolean> {
-  const left = await skillSourceFiles(leftRoot);
-  const right = await skillSourceFiles(rightRoot);
-  if (left.length !== right.length || left.some((name, index) => name !== right[index]))
+/**
+ * Inside the installed Engine package a skill reaches a member through the package's own
+ * `node_modules`, one directory above `authoring`. In a project the same member is under
+ * the installed Engine. The package build's `packageSkillLinks` is the inverse.
+ */
+export function projectSkillLinks(source: string): string {
+  return source.replace(
+    /\]\(((?:\.\.\/)*)\.\.\/node_modules\/(@forgeax\/engine-[^)\s]*)\)/g,
+    (_link, ups: string, target: string) =>
+      `](${ups}node_modules/@forgeax/engine/node_modules/${target})`,
+  );
+}
+
+/** The bytes a project holds for one file of an Engine skill. */
+async function projectSkillFile(path: string, retarget: boolean): Promise<Buffer> {
+  const bytes = await readFile(path);
+  return retarget && path.endsWith('.md')
+    ? Buffer.from(projectSkillLinks(bytes.toString('utf8')))
+    : bytes;
+}
+
+async function sameFiles(
+  sourceRoot: string,
+  projectRoot: string,
+  retarget: boolean,
+): Promise<boolean> {
+  const source = await skillSourceFiles(sourceRoot);
+  const project = await skillSourceFiles(projectRoot);
+  if (source.length !== project.length || source.some((name, index) => name !== project[index]))
     return false;
-  for (const name of left) {
-    if (!(await readFile(resolve(leftRoot, name))).equals(await readFile(resolve(rightRoot, name))))
+  for (const name of source) {
+    if (
+      !(await projectSkillFile(resolve(sourceRoot, name), retarget)).equals(
+        await readFile(resolve(projectRoot, name)),
+      )
+    )
       return false;
   }
   return true;
 }
 
-export async function copySdkSkills(sdk: SdkContext, projectRoot: string): Promise<void> {
+export async function copyEngineSkills(
+  engine: EngineAuthoringContext,
+  projectRoot: string,
+): Promise<void> {
   const targetSourceRoot = resolve(projectRoot, 'skills');
   const copies: { source: string; destination: string }[] = [];
-  for (const skill of sdk.manifest.skills) {
-    const source = resolve(sdk.root, skill.root);
+  const retarget = true;
+  for (const skill of engine.manifest.skills) {
+    const source = resolve(engine.root, skill.root);
     const destination = resolve(projectRoot, skill.root);
     if (
-      !isFilesystemPathWithin(sdk.root, source, false) ||
+      !isFilesystemPathWithin(engine.root, source, false) ||
       !isFilesystemPathWithin(projectRoot, destination, false)
     )
-      throw new Error(`sdk-skill-path-invalid: ${skill.id}`);
-    const actual = await skillRow(resolve(sdk.root, 'skills'), skill.id);
+      throw new Error(`engine-skill-path-invalid: ${skill.id}`);
+    const actual = await skillRow(resolve(engine.root, 'skills'), skill.id);
     if (
       actual.root !== skill.root ||
       actual.fileCount !== skill.fileCount ||
       actual.byteCount !== skill.byteCount
     )
-      throw new Error(`sdk-skill-manifest-drift: ${skill.id}`);
+      throw new Error(`engine-skill-manifest-drift: ${skill.id}`);
     const kind = await pathKind(destination);
     if (kind === 'missing') {
       copies.push({ source, destination });
-    } else if (kind !== 'directory' || !(await sameFiles(source, destination)))
+    } else if (kind !== 'directory' || !(await sameFiles(source, destination, retarget)))
       throw new Error(`project-skill-source-conflict: ${skill.id}`);
   }
   const created: string[] = [];
@@ -143,6 +176,14 @@ export async function copySdkSkills(sdk: SdkContext, projectRoot: string): Promi
     for (const { source, destination } of copies) {
       await cp(source, destination, { recursive: true, errorOnExist: true, force: false });
       created.push(destination);
+      if (!retarget) continue;
+      for (const name of await skillSourceFiles(destination)) {
+        if (!name.endsWith('.md')) continue;
+        const path = resolve(destination, name);
+        const text = await readFile(path, 'utf8');
+        const linked = projectSkillLinks(text);
+        if (linked !== text) await writeFile(path, linked);
+      }
     }
   } catch (cause) {
     await Promise.all(created.map((path) => rm(path, { recursive: true, force: true })));
@@ -266,7 +307,7 @@ function installedSkillsReport(root: string, skills: readonly string[]): SkillIn
 
 export async function installProjectSkills(
   root: string,
-  provenance?: Pick<SdkContext['manifest'], 'sdkVersion' | 'engineCommit'>,
+  provenance?: Pick<EngineAuthoringContext['manifest'], 'engineVersion' | 'engineCommit'>,
 ): Promise<SkillInstallReport> {
   const projectRoot = resolve(root);
   const skills = await discoverProjectSkills(projectRoot);
@@ -332,12 +373,12 @@ export async function installProjectSkills(
         }
       }
     }
-    const sdkVersion = provenance?.sdkVersion ?? priorManifest?.sdkVersion;
+    const engineVersion = provenance?.engineVersion ?? priorManifest?.engineVersion;
     const engineCommit = provenance?.engineCommit ?? priorManifest?.engineCommit;
     const manifest: SkillInstallManifest = {
       schemaVersion: '1.0.0',
       sourceRoot: 'skills',
-      ...(sdkVersion === undefined ? {} : { sdkVersion }),
+      ...(engineVersion === undefined ? {} : { engineVersion }),
       ...(engineCommit === undefined ? {} : { engineCommit }),
       skills,
       mounts: mounts.map(({ root }) => ({ root, skills: ids })),

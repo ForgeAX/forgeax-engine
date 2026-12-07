@@ -12,6 +12,7 @@ import type {
   Texture,
   TextureView,
 } from '@forgeax/engine-rhi';
+import type { BufferRange } from './buffer-range-pool.js';
 import type {
   KernelBlendMode,
   KernelMaterialDesc,
@@ -27,10 +28,11 @@ import {
 } from './pso-key.js';
 
 export interface RhiMeshRecord {
-  vb: Buffer;
-  vbCapacityBytes: number;
-  ib?: Buffer;
-  ibCapacityBytes: number;
+  /** Vertex range: a shared geometry pool page sub-range or a dedicated buffer. */
+  vb: BufferRange;
+  /** Bytes per vertex inferred at creation; aligns pooled offsets to whole vertices. */
+  readonly vertexStrideBytes: number;
+  ib?: BufferRange;
   readonly isUint32Index: boolean;
   readonly desc: KernelMeshDesc;
 }
@@ -63,13 +65,20 @@ export interface RhiShaderRecord {
 
 export interface RhiMaterialRecord {
   readonly desc: KernelMaterialDesc;
-  readonly uniformBuffer: Buffer;
+  /** Parameter block: a shared uniform page sub-range bound through a dynamic offset. */
+  uniform: BufferRange;
+  /** Standard-layout group, shared by every material with the same page and textures. */
   bindGroup?: BindGroup | undefined;
   customBindGroup?: BindGroup | undefined;
 }
 
 export interface RhiPsoCacheEntry {
   readonly pipeline: RenderPipeline;
+  /**
+   * Slot-0 vertex stride when pooled meshes may be addressed by base vertex under this
+   * pipeline, or 0 when its shader reads `vertex_index` and needs an exact buffer offset.
+   */
+  readonly poolVertexStride: number;
   readonly is4Bgl: boolean;
   readonly hasCustomMatLayout: boolean;
   readonly colorFormatKey: string;
@@ -540,6 +549,21 @@ export function toGpuBlendState(mode?: KernelBlendMode): GPUBlendState | undefin
   return undefined;
 }
 
+function fragmentWritesLocation(code: string, entryPoint: string, location: number): boolean {
+  if (location <= 0) return true;
+  const locToken = `@location(${location})`;
+  if (!code.includes(locToken)) return false;
+  const escaped = entryPoint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const fnRe = new RegExp(`fn\\s+${escaped}\\s*\\([\\s\\S]*?\\)\\s*->\\s*([^\\{\\s]+)`);
+  const fnMatch = fnRe.exec(code);
+  if (fnMatch === null) return false;
+  const ret = (fnMatch[1] ?? '').trim();
+  if (ret.startsWith('@location')) return ret.startsWith(locToken);
+  const structRe = new RegExp(`struct\\s+${ret}\\s*\\{([^}]*)\\}`);
+  const structMatch = structRe.exec(code);
+  return structMatch !== null && (structMatch[1] ?? '').includes(locToken);
+}
+
 export function buildRhiColorTargets(
   desc: KernelShaderProgramDesc,
   colorFormatsOverride?: readonly GPUTextureFormat[],
@@ -565,12 +589,11 @@ export function buildRhiColorTargets(
     colorFormatsOverride !== undefined && colorFormatsOverride.length > 0
       ? colorFormatsOverride
       : (desc.colorFormats ?? ['rgba8unorm']);
-  const fragIdx = desc.code.indexOf('@fragment');
-  const hasFragLocation1 = fragIdx >= 0 && desc.code.slice(fragIdx).includes('@location(1)');
+  const fragEntry = desc.fragmentEntryPoint ?? 'fs_main';
   return formats.map((format, index) => ({
     format,
     ...(defaultBlend === undefined ? {} : { blend: defaultBlend }),
-    ...(index > 0 && !hasFragLocation1 ? { writeMask: 0 } : {}),
+    ...(index > 0 && !fragmentWritesLocation(desc.code, fragEntry, index) ? { writeMask: 0 } : {}),
   }));
 }
 
@@ -670,6 +693,17 @@ export function buildRhiMultisampleState(
   };
 }
 
+/** Slot-0 stride usable for base-vertex addressing of pooled meshes; 0 disables it. */
+export function poolVertexStrideOf(shader: RhiShaderRecord): number {
+  const layout = shader.desc.vertexBufferLayouts?.[0];
+  if (layout === undefined || layout.stepMode === 'instance') return 0;
+  // A base vertex advances every per-vertex slot, but only slot 0 stays bound at the page start.
+  const layouts = shader.desc.vertexBufferLayouts ?? [];
+  if (layouts.some((other, slot) => slot > 0 && other.stepMode !== 'instance')) return 0;
+  if (shader.desc.code.includes('vertex_index')) return 0;
+  return layout.arrayStride > 0 ? layout.arrayStride : 0;
+}
+
 export function buildRhiRenderPipelineDesc(
   shader: { desc: KernelShaderProgramDesc; module: ShaderModule },
   slotId: number,
@@ -685,7 +719,8 @@ export function buildRhiRenderPipelineDesc(
     passTag === PASS_TAG_SHADOW_DEPTH ||
     passTag === PASS_TAG_DEPTH_PREPASS ||
     isDepthOnlyShaderDesc(desc);
-  const depthWrite = renderStateBits === 0 || (renderStateBits & 1) !== 0;
+  const depthWrite =
+    passTag === PASS_TAG_SHADOW_DEPTH || renderStateBits === 0 || (renderStateBits & 1) !== 0;
   const depthCompare = decodeRenderStateDepthCompare(renderStateBits);
   const rawDepthStencil = buildRhiDepthStencil(desc, depthWrite, depthCompare, depthFormatOverride);
   const depthStencil =

@@ -38,6 +38,7 @@ import {
   createNativeXmlHttpRequestClass,
   NativeImageBitmap,
   normalizeBundledFileUrl,
+  readVfsAssetWithFallback,
 } from './media.js';
 import { installFastTextDecoder } from './text-decoder.js';
 import { parseNativeCliArg, sanitizeCssForBlitz } from './utils.js';
@@ -147,15 +148,92 @@ export interface NativeWebHost {
   dispose(error?: unknown): Promise<void>;
 }
 
-function readAssetWithFallback(
-  spi: Pick<NativeHostSpi, 'assetExists' | 'readAsset'>,
-  relPath: string,
-): Uint8Array | null {
-  const normalized = relPath.replace(/^\/+/, '');
-  if (spi.assetExists(normalized)) return spi.readAsset(normalized);
-  const bundlePath = `bundle/${normalized}`;
-  if (spi.assetExists(bundlePath)) return spi.readAsset(bundlePath);
-  return null;
+/**
+ * Extracts a normalized, traversal-free relative VFS path for a same-origin URL
+ * (stripping query strings and hash fragments). Returns `null` for cross-origin URLs,
+ * malformed paths, or any path containing `..`, backslashes, or NUL bytes.
+ */
+export function resolveSameOriginVfsAssetPath(resolvedUrl: string, origin: string): string | null {
+  let baseOrigin: string;
+  let parsed: URL;
+  try {
+    baseOrigin = new URL(origin).origin;
+    parsed = new URL(resolvedUrl, baseOrigin);
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== baseOrigin) return null;
+
+  // Reject traversal attempts before URL dot-segment collapsing as well as after percent-decoding.
+  const rawPath = (
+    resolvedUrl.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/u, '').split(/[?#]/)[0] ?? ''
+  ).trim();
+  for (const candidate of [rawPath, parsed.pathname]) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(candidate);
+    } catch {
+      return null;
+    }
+    if (decoded.includes('\0') || decoded.includes('\\')) return null;
+    for (const seg of decoded.split('/')) {
+      if (seg === '..') return null;
+    }
+  }
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(parsed.pathname);
+  } catch {
+    return null;
+  }
+  const segments: string[] = [];
+  for (const seg of decodedPath.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') return null;
+    segments.push(seg);
+  }
+  return segments.length > 0 ? segments.join('/') : null;
+}
+
+export interface BlitzUiResourceReaderParams {
+  readonly origin: string;
+  readonly stylesheetUrl: string;
+  readonly bundlePathMarkers?: readonly string[] | undefined;
+  readonly rewriteFileUrl?: ((strippedPath: string, origin: string) => string | null) | undefined;
+  readonly uiBundle: { readonly read: (url: string) => Promise<Uint8Array> };
+  readonly tryReadVfsAsset: (rel: string) => Uint8Array | null;
+  readonly decoder: { readonly decode: (bytes: Uint8Array) => string };
+  readonly encoder?: TextEncoder | undefined;
+}
+
+/**
+ * Creates the Blitz UI `resources.read(url)` callback: checks the `native-ui.json` bundle first
+ * and falls back to same-origin static VFS assets (e.g. `maps/map_flat.png?h=...`) on miss.
+ */
+export function createBlitzUiResourceReader(
+  params: BlitzUiResourceReaderParams,
+): (url: string) => Promise<Uint8Array> {
+  const encoder = params.encoder ?? new TextEncoder();
+  return async (url: string): Promise<Uint8Array> => {
+    const resolvedUrl = normalizeBundledFileUrl(url, {
+      origin: params.origin,
+      ...(params.bundlePathMarkers ? { bundlePathMarkers: params.bundlePathMarkers } : {}),
+      ...(params.rewriteFileUrl ? { rewriteFileUrl: params.rewriteFileUrl } : {}),
+    });
+    let bytes: Uint8Array;
+    try {
+      bytes = await params.uiBundle.read(resolvedUrl);
+    } catch (bundleError) {
+      const vfsPath = resolveSameOriginVfsAssetPath(resolvedUrl, params.origin);
+      const vfsBytes = vfsPath !== null ? params.tryReadVfsAsset(vfsPath) : null;
+      if (vfsBytes === null) throw bundleError;
+      bytes = vfsBytes;
+    }
+    return resolvedUrl === params.stylesheetUrl || /\.css(?:[?#]|$)/i.test(resolvedUrl)
+      ? encoder.encode(sanitizeCssForBlitz(params.decoder.decode(bytes)))
+      : bytes;
+  };
 }
 
 function mountNativeExtensions(
@@ -717,17 +795,16 @@ async function initBlitzUiRuntime(params: {
     fontFamily: options.primaryFontFamily ?? 'Inter',
     resources: {
       baseUrl: cfg.origin,
-      async read(url: string) {
-        const resolvedUrl = normalizeBundledFileUrl(url, {
-          origin: cfg.origin,
-          ...(options.bundlePathMarkers ? { bundlePathMarkers: options.bundlePathMarkers } : {}),
-          ...(options.rewriteFileUrl ? { rewriteFileUrl: options.rewriteFileUrl } : {}),
-        });
-        const bytes = await uiBundle.read(resolvedUrl);
-        return resolvedUrl === stylesheetUrl || /\.css(?:[?#]|$)/i.test(resolvedUrl)
-          ? encoder.encode(sanitizeCssForBlitz(decoder.decode(bytes)))
-          : bytes;
-      },
+      read: createBlitzUiResourceReader({
+        origin: cfg.origin,
+        stylesheetUrl,
+        bundlePathMarkers: options.bundlePathMarkers,
+        rewriteFileUrl: options.rewriteFileUrl,
+        uiBundle,
+        tryReadVfsAsset,
+        decoder,
+        encoder,
+      }),
     },
     onError(err) {
       console.error('[blitz-ui]', err);
@@ -1062,7 +1139,7 @@ export async function createNativeWebHost(
   const bootPump = startBootWindowEventPump(cfg, kernel, hostSetInterval, hostClearInterval);
 
   const tryReadVfsAsset = (relPath: string): Uint8Array | null =>
-    readAssetWithFallback(spi, relPath);
+    readVfsAssetWithFallback(spi, relPath);
   const readVfsAsset = (relPath: string): Uint8Array => {
     const bytes = tryReadVfsAsset(relPath);
     if (!bytes) throw new Error(`Asset not found in VFS: ${relPath.replace(/^\/+/, '')}`);

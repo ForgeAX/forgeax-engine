@@ -56,6 +56,7 @@ import {
   type DirectPlanarCaptureSpec,
   ThreeDirectKernelHost,
 } from './direct/direct-renderer-host';
+import type { DirectTslPostGraphPlan } from './direct/direct-tsl-post-compiler';
 import { filteredEnvironmentTexture } from './environment-source';
 import { invalid, ThreeCompatibilityError, unsupported } from './errors';
 import type { ThreeGpuAdapterInfo } from './host/contract';
@@ -66,6 +67,7 @@ import {
   type ThreeOutputEffectsOptions,
 } from './output-effects';
 import {
+  disposeThreePostProcessing,
   getDirectCompatibilityLedger,
   renderThreePostProcessing,
   type ThreePostProcessing,
@@ -537,7 +539,13 @@ export class WebGPURenderer {
     calls: 0,
     render: { frame: 0, calls: 0, frameCalls: 0, drawCalls: 0, triangles: 0, points: 0, lines: 0 },
     compute: { calls: 0, frameCalls: 0 },
-    memory: { geometries: 0, textures: 0, programs: 0, renderTargets: 0, total: 0 },
+    memory: {
+      geometries: 0,
+      textures: 0,
+      programs: 0,
+      renderTargets: 0,
+      total: 0,
+    },
     programs: [] as unknown[],
     reset(): void {
       this.calls = 0;
@@ -597,6 +605,28 @@ export class WebGPURenderer {
       parameters.forgeax?.renderer?.androidBackendPolicy ??
       'permissive';
     const owner = this;
+    Object.defineProperties(this.info.memory, {
+      geometries: {
+        enumerable: true,
+        get: () => owner.directHost?.memoryStats().geometries ?? 0,
+      },
+      textures: {
+        enumerable: true,
+        get: () => owner.directHost?.memoryStats().textures ?? 0,
+      },
+      programs: {
+        enumerable: true,
+        get: () => owner.directHost?.memoryStats().programs ?? 0,
+      },
+      renderTargets: {
+        enumerable: true,
+        get: () => owner.directHost?.memoryStats().renderTargets ?? 0,
+      },
+      total: {
+        enumerable: true,
+        get: () => owner.directHost?.memoryStats().total ?? 0,
+      },
+    });
     this.backend = {
       get isWebGPUBackend(): boolean {
         return owner.backendIsWebGPU;
@@ -708,6 +738,7 @@ export class WebGPURenderer {
         createCanvasTarget: options?.createCanvasTarget,
         alpha: this.alpha,
         headless: options?.headless ?? explicitCanvas === undefined,
+        flipYRenderTargetBaseColor: this.coordinateSystem !== WebGPUCoordinateSystem,
         outputFormat: options?.outputFormat ?? (format === 'rgba16float' ? 'rgba8unorm' : format),
         shadowMapSize: options?.shadowMapSize,
         features: options?.kernelFeatures,
@@ -1078,6 +1109,10 @@ export class WebGPURenderer {
     this.directHost?.clearCompatibilityDiagnostics();
   }
 
+  [disposeThreePostProcessing](plan: DirectTslPostGraphPlan): void {
+    this.directHost?.evictTslPostPlan(plan);
+  }
+
   [renderThreePostProcessing](scene: Object3D, camera: Camera, post: ThreePostProcessing): void {
     if (this.environmentFailure !== undefined) throw this.environmentFailure;
     if (this.pendingEnvironmentOps > 0) return;
@@ -1351,7 +1386,7 @@ export class WebGPURenderer {
       }
     }
     const planarCaptures = this.updateDirectReflectors(host, scene, camera);
-    host.render(
+    const submitted = host.render(
       scene,
       camera,
       this.buildDirectRenderOptions(host, scene, camera, post, planarCaptures),
@@ -1368,7 +1403,8 @@ export class WebGPURenderer {
     this.directReceipt = {
       frameId,
       deviceGeneration: 1,
-      presentation: 'ready',
+      // Producer-derived: a submission still waiting on pipelines has not drawn the scene.
+      presentation: submitted.receipt.status === 'ready' ? 'ready' : 'pending',
       get completed() {
         completedPromise ??= host.waitForGPU().then(
           () => ({ ok: true as const, value: undefined }),

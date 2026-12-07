@@ -232,6 +232,140 @@ describe('KernelRenderHost Wave M2B-3 Advanced Subsystems [dawn-metal-gpu]', () 
     }
   });
 
+  it('resolves an ocean and a raised lake in one scene, each at its own level', async () => {
+    const kernel = await createDawnKernel();
+    const host = KernelRenderHost.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+
+    try {
+      const box = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+      const sandMat = assets
+        .create(Materials.standard({ baseColor: [0.85, 0.78, 0.62, 1], roughness: 0.8 }))
+        .unwrap();
+      const ocean = assets.create(makeOceanAsset(0)).unwrap();
+      // A 20 m lake whose surface is 10 m above the sea, 100 m east of the ocean's centre.
+      const lake = assets
+        .create({
+          ...makeOceanAsset(10),
+          type: 'lake',
+          oceanExtentM: undefined,
+          oceanCenterM: undefined,
+          queryFootprint: [
+            [-10, -10],
+            [10, -10],
+            [10, 10],
+            [-10, 10],
+          ],
+        } as WaterBodyAsset)
+        .unwrap();
+      world
+        .spawn({
+          component: DirectionalLight,
+          data: {
+            direction: new Float32Array([-0.3, -0.85, -0.4]),
+            color: new Float32Array([1, 0.98, 0.92]),
+            intensity: 2.5,
+          },
+        })
+        .unwrap();
+      world
+        .spawn({
+          component: Skylight,
+          data: { color: new Float32Array([0.7, 0.8, 0.95]), intensity: 0.9 },
+        })
+        .unwrap();
+      for (const [x, y] of [
+        [0, -3.2],
+        [100, 6.8],
+      ] as const) {
+        world
+          .spawn(
+            {
+              component: Transform,
+              data: { pos: new Float32Array([x, y, 0]), scale: new Float32Array([30, 0.4, 30]) },
+            },
+            { component: MeshFilter, data: { assetHandle: box } },
+            { component: MeshRenderer, data: { materials: [sandMat] } },
+          )
+          .unwrap();
+      }
+      let camera: EntityHandle | undefined;
+      let ticket = 4350;
+      // Each view looks slightly down the -Z axis from the given eye.
+      const blueOverRed = async (eye: [number, number, number]) => {
+        const target: [number, number, number] = [eye[0], eye[1] - 0.9, eye[2] - 5];
+        // One camera entity per view, so no view inherits another's pose.
+        if (camera !== undefined) world.despawn(camera).unwrap();
+        camera = world
+          .spawn(
+            {
+              component: Transform,
+              data: {
+                pos: new Float32Array(eye),
+                quat: quat.fromLookAt(quat.create(), eye, target, [0, 1, 0]),
+              },
+            },
+            {
+              component: Camera,
+              data: {
+                ...perspective({ fov: Math.PI / 3, aspect: 1, near: 0.1, far: 100 }),
+                clearColor: new Float32Array([0.6, 0.5, 0.4, 1]),
+              },
+            },
+          )
+          .unwrap();
+        ticket++;
+        host
+          .renderWorld(world, {
+            width: 64,
+            height: 64,
+            elapsedSeconds: 1,
+            readbackTicketId: ticket,
+          })
+          .unwrap();
+        const [r, , b] = meanRgb((await host.readbackTicket(ticket)).unwrap().pixels);
+        return b / Math.max(r, 1);
+      };
+      const seaEye: [number, number, number] = [0, -1.6, 5];
+      const lakeEye: [number, number, number] = [100, 8.4, 5];
+      const drySea = await blueOverRed(seaEye);
+      const dryLake = await blueOverRed(lakeEye);
+
+      for (const [body, x] of [
+        [ocean, 0],
+        [lake, 100],
+      ] as const) {
+        world
+          .spawn(
+            { component: Transform, data: { pos: new Float32Array([x, 0, 0]) } },
+            { component: WaterBodyInstance, data: { body } },
+          )
+          .unwrap();
+      }
+      const wetSea = await blueOverRed(seaEye);
+      const status = host.getSubsystemsStatus();
+      expect(status.waterBodies).toBe(2);
+      expect(status.waterBodiesDropped).toBe(0);
+      // Overlap order puts the higher surface first.
+      expect(status.waterLevel).toBeCloseTo(10, 4);
+      expect(wetSea).toBeGreaterThan(drySea * 1.4);
+      // 8.4 m is above the sea and below the lake surface: only the lake can submerge this eye.
+      expect(await blueOverRed(lakeEye)).toBeGreaterThan(dryLake * 1.4);
+      // The same height over the ocean is above its surface, outside the lake.
+      const aboveSea = await blueOverRed([0, 8.4, 5]);
+      expect(aboveSea).toBeLessThan(wetSea);
+      // Between the bodies there is no water at any height.
+      expect(await blueOverRed([60, -1.6, 5])).toBeLessThan(drySea * 1.2);
+    } finally {
+      host.dispose();
+      kernel.dispose();
+    }
+  });
+
   it('renders VolumetricCloudLayer and PCSS contact shadows on Metal GPU', async () => {
     const kernel = await createDawnKernel();
     const host = KernelRenderHost.create(kernel, {

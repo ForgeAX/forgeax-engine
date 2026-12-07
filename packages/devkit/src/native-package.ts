@@ -15,10 +15,11 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { sha256 } from '@forgeax/engine-types';
+import { desktopGameAddons, NATIVE_GAME_ENTRY, PLAYER_CONFIG_FILE } from './build/native-layout.js';
 import { defaultForgeaxWindowsIcon } from './default-icon.js';
 import { DIST_MANIFEST_FILE, type DistManifest, verifyDist, writeDistManifest } from './dist.js';
 import { hashFile, isFilesystemPathWithin } from './filesystem-path.js';
-import type { CommandResult, PackageOptions, ProjectFacts } from './types.js';
+import type { BuildOptions, CommandResult, PackageOptions, ProjectFacts } from './types.js';
 import { completeCommand, failCommand, hasForbiddenPackageOption, xmlEscape } from './types.js';
 
 export function nativeInstallerSource(options: {
@@ -77,7 +78,7 @@ internal static class ForgeaXLauncher {
             string logs = Path.Combine(local, "ForgeaX", "${installKey}", "logs");
             Directory.CreateDirectory(logs);
             logPath = Path.Combine(logs, DateTime.UtcNow.ToString("yyyyMMddTHHmmssfff", CultureInfo.InvariantCulture) + "-" + Process.GetCurrentProcess().Id + ".log");
-            var argList = new StringBuilder("game.mjs");
+            var argList = new StringBuilder("${NATIVE_GAME_ENTRY}");
             if (args != null) { foreach (string a in args) { argList.Append(' '); argList.Append(QuoteArg(a)); } }
             var game = new ProcessStartInfo { FileName = Path.Combine(Path.Combine(root, "runtime"), "node.exe"), WorkingDirectory = Path.Combine(root, "game"), Arguments = argList.ToString(), UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
             using (var writer = new StreamWriter(new FileStream(logPath, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite)))
@@ -103,6 +104,12 @@ internal static class ForgeaXLauncher {
 const run = promisify(execFile);
 
 export { run as runNativePackageTool };
+
+export const windowsNativeTarget = {
+  platform: 'windows',
+  arch: 'x64',
+  addons: desktopGameAddons('win32', 'x64'),
+} as const;
 
 const vcLibraries = ['msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'] as const;
 
@@ -531,22 +538,41 @@ export async function sealNativePackageGame(
   return sha256(await readFile(join(game, DIST_MANIFEST_FILE)));
 }
 
+/** The Node route needs its addons for one OS; a Player game directory serves every OS. */
+export type NativePackageGameTarget =
+  | { platform: 'windows' | 'macos'; arch: 'x64' | 'arm64'; addons: readonly string[] }
+  | { readonly player: true };
+
+/** The build a packager runs and the files that build must have sealed. */
+export function nativePackageGameRequest(
+  facts: ProjectFacts,
+  game: string,
+  target: NativePackageGameTarget,
+  json: PackageOptions['json'],
+): { readonly build: BuildOptions; readonly required: readonly string[] } {
+  const player = 'player' in target;
+  return {
+    build: {
+      root: facts.root,
+      target: 'native',
+      ...(player ? { player: true } : { platform: target.platform, arch: target.arch }),
+      outDir: game,
+      base: './',
+      ...(json === undefined ? {} : { json }),
+    },
+    required: [NATIVE_GAME_ENTRY, ...(player ? [PLAYER_CONFIG_FILE] : target.addons)],
+  };
+}
+
 export async function buildNativePackageGame(
   facts: ProjectFacts,
   game: string,
-  target: { platform: 'windows' | 'macos'; arch: 'x64' | 'arm64'; addons: readonly string[] },
+  target: NativePackageGameTarget,
   json: PackageOptions['json'],
 ) {
   const { buildProject } = await import('./host.js');
-  const built = await buildProject({
-    root: facts.root,
-    target: 'native',
-    platform: target.platform,
-    arch: target.arch,
-    outDir: game,
-    base: './',
-    ...(json === undefined ? {} : { json }),
-  });
+  const request = nativePackageGameRequest(facts, game, target, json);
+  const built = await buildProject(request.build);
   if (!built.ok) return built;
   const verified = await verifyDist(game);
   if (!verified.ok) return verified;
@@ -554,13 +580,16 @@ export async function buildNativePackageGame(
   if (
     verified.value.target !== 'native' ||
     verified.value.project.id !== facts.id ||
-    !files.has('game.mjs') ||
-    !target.addons.every((relative) => files.has(relative))
+    !request.required.every((relative) => files.has(relative))
   )
     return failCommand(
       'native-package-game-invalid',
-      `a sealed ${target.platform} ${target.arch} game distribution`,
-      'Rebuild the project with the matching native addon.',
+      'player' in target
+        ? 'a sealed Player game directory'
+        : `a sealed ${target.platform} ${target.arch} game distribution`,
+      'player' in target
+        ? 'Rebuild the project with --target native --player.'
+        : 'Rebuild the project with the matching native addon.',
     );
   return verified;
 }
@@ -606,16 +635,7 @@ export async function packageNativeProject(
       const runtime = await verifyPackagedNode(join(bundledRuntime, 'node.exe'), 'win32');
       if (!runtime.ok) return runtime;
       progress.phase = 'game-build';
-      const verified = await buildNativePackageGame(
-        facts,
-        game,
-        {
-          platform: 'windows',
-          arch: 'x64',
-          addons: ['native/forgeax-native.win32-x64.node'],
-        },
-        options.json,
-      );
+      const verified = await buildNativePackageGame(facts, game, windowsNativeTarget, options.json);
       if (!verified.ok) return verified;
       progress.phase = 'native-runtime';
       // Node loads the addon with altered-search-path semantics. Its dependent

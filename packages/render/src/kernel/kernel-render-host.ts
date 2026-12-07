@@ -1,9 +1,15 @@
+import { VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-graphics-extras';
+import { MorphWeights } from '@forgeax/engine-scene';
+import { Skin } from '@forgeax/engine-skinning';
+import { Instances } from '../components/instances';
+import { Tilemap } from '../components/tilemap';
 // Unified `@forgeax/engine-render` ECS + RenderFeature host executing directly on RenderKernel.
 // Drives an ECS World through `KernelStandardSceneRenderer` + `KernelRenderGraph`, supporting
 // both native `KernelRenderFeature`s and standard `@forgeax/engine-render` `RenderFeature`s
 // identically across Desktop Native (Metal/DX12/Vulkan), WebGPU/Dawn, and Browser WebGL2 WASM.
 
-import type { World } from '@forgeax/engine-ecs';
+import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import {
   type AtmosphereSkyKernelFeatureHandle,
   type AtmosphereSkyKernelFeatureOptions,
@@ -32,7 +38,6 @@ import {
   createTaaKernelFeature,
   createTsrKernelFeature,
   createVfxKernelFeature,
-  createVolumetricCloudKernelFeature,
   createVolumetricFogKernelFeature,
   createWaterAdvancedKernelFeature,
   type DebugDrawBatchSource,
@@ -111,8 +116,6 @@ import {
   type TsrKernelFeatureOptions,
   type VfxKernelFeatureHandle,
   type VfxKernelFeatureOptions,
-  type VolumetricCloudKernelFeatureHandle,
-  type VolumetricCloudKernelFeatureOptions,
   type VolumetricFogKernelFeatureHandle,
   type VolumetricFogKernelFeatureOptions,
   type WasmWgpuKernelModule,
@@ -126,13 +129,36 @@ import {
 } from '@forgeax/engine-shader';
 import type { AssetHandle, RenderTextureSourceToken } from '@forgeax/engine-types';
 import { createBarrelDistortionMapping } from '../barrel-distortion';
+import {
+  CLOUD_KERNEL_FEATURE,
+  type CloudKernelFeatureHandle,
+  createCloudKernelFeature,
+} from '../cloud/kernel-feature';
 import { BarrelDistortion } from '../components/barrel-distortion';
 import { CAMERA_PROJECTION_ORTHOGRAPHIC, Camera } from '../components/camera';
 import type { SubmittedEditorAssistanceFrame } from '../features/editor-assistance/picking';
-import type { RenderFeature } from '../features/types';
+import type { RenderFeature, RenderFeatureDiagnostics } from '../features/types';
 import type { FrameReceipt } from '../render-contract';
 import { createTerrainReceiptOwner } from '../terrain/submitted';
 import type { ViewportOutputInspection, ViewportOutputMode } from '../viewport-output-contract';
+import {
+  createWaterFluidKernelFeature,
+  WATER_FLUID_FEATURE_IDENTITY,
+  type WaterFluidField,
+  type WaterFluidKernelFeatureHandle,
+} from '../water/fluid-kernel-feature';
+import {
+  createWaterOceanFftKernelFeature,
+  WATER_OCEAN_FEATURE_IDENTITY,
+  type WaterOceanFftKernelFeatureHandle,
+  type WaterOceanFftOutput,
+} from '../water/ocean-fft-kernel-feature';
+import {
+  createWaterInfoKernelFeature,
+  type WaterInfoKernelFeatureHandle,
+  type WaterInfoPublished,
+} from '../water/water-info-kernel-feature';
+import { WATER_INFO_FEATURE_IDENTITY } from '../water/water-info-publication-work';
 import { type KernelDisplayCameraView, KernelDisplayCameraViews } from './display-camera-views';
 import {
   type EcsAutowireHostAdapter,
@@ -166,7 +192,23 @@ import {
   type SubsystemsSyncStatus,
 } from './ecs-subsystems-sync';
 import { collectSubmittedTerrainSectionsWithLod } from './ecs-terrain-lod-sync';
+import {
+  EcsWaterFluidSync,
+  type WaterFluidSyncHostAdapter,
+  type WaterFluidSyncStatus,
+} from './ecs-water-fluid-sync';
+import {
+  EcsWaterInfoSync,
+  type WaterInfoSyncHostAdapter,
+  type WaterInfoSyncStatus,
+} from './ecs-water-info-sync';
+import {
+  EcsWaterOceanSync,
+  type WaterOceanSyncHostAdapter,
+  type WaterOceanSyncStatus,
+} from './ecs-water-ocean-sync';
 import { type AdaptedRenderFeatureRuntime, adaptRenderFeatureToKernel } from './feature-bridge';
+import { resolveShaderFromRegistry } from './feature-bridge-predicates';
 import { KernelLightFunctionAtlas } from './light-function-atlas';
 import { KernelLightModifiers } from './light-modifiers';
 import { FEATURE_VIEWPORT_OUTPUT, KernelViewportOutputController } from './viewport-output-feature';
@@ -247,8 +289,11 @@ export interface KernelRenderWorldOptions {
     | import('@forgeax/engine-render-kernel').KernelStandardFrameInput['extraReadbacks']
     | undefined;
   readonly userData?: unknown;
+  readonly deviceGeneration?: number | undefined;
   readonly deltaSeconds?: number | undefined;
   readonly elapsedSeconds?: number | undefined;
+  /** Name of the display view, as the water system names views. Defaults to `main`. */
+  readonly viewIdentity?: string | undefined;
   /** Shared by the display and offscreen views submitted for one renderer frame. */
   readonly frameId?: number | undefined;
   readonly lightFunctionCameraPositions?:
@@ -272,6 +317,105 @@ export interface KernelRenderWorldOptions {
     | undefined;
 }
 
+const FRUSTUM_PLANE_SIGNS: readonly (readonly [number, number])[] = [
+  [0, 1],
+  [0, -1],
+  [1, 1],
+  [1, -1],
+  [2, 1],
+  [2, -1],
+];
+
+function extractNormalizedFrustumPlanes(
+  vp: ArrayLike<number> | undefined,
+  out: Float64Array,
+): boolean {
+  if (vp === undefined || vp.length < 16) return false;
+  for (let p = 0; p < 6; p++) {
+    const [row, sign] = FRUSTUM_PLANE_SIGNS[p] as readonly [number, number];
+    const a = (vp[3] as number) + sign * (vp[row] as number);
+    const b = (vp[7] as number) + sign * (vp[4 + row] as number);
+    const c = (vp[11] as number) + sign * (vp[8 + row] as number);
+    const d = (vp[15] as number) + sign * (vp[12 + row] as number);
+    const len = Math.hypot(a, b, c);
+    if (!Number.isFinite(len) || len < 1e-8) return false;
+    const inv = 1 / len;
+    const base = p * 4;
+    out[base] = a * inv;
+    out[base + 1] = b * inv;
+    out[base + 2] = c * inv;
+    out[base + 3] = d * inv;
+  }
+  return true;
+}
+
+function sphereIntersectsPlanes(
+  planes: Float64Array,
+  cx: number,
+  cy: number,
+  cz: number,
+  radius: number,
+): boolean {
+  for (let p = 0; p < 24; p += 4) {
+    const dist =
+      (planes[p] as number) * cx +
+      (planes[p + 1] as number) * cy +
+      (planes[p + 2] as number) * cz +
+      (planes[p + 3] as number);
+    if (dist < -radius) return false;
+  }
+  return true;
+}
+
+function punctualLightIntersectsFrustum(
+  l: import('@forgeax/engine-render-kernel').KernelStandardLightInput,
+  planes: Float64Array,
+): boolean {
+  if (l.castShadow === true || (l.kind !== 'point' && l.kind !== 'spot')) return true;
+  const pos = l.position;
+  const range = l.range;
+  if (pos === undefined || range === undefined || !(range > 0 && range < 1e7)) return true;
+  let cx = pos[0];
+  let cy = pos[1];
+  let cz = pos[2];
+  const ha = l.sourceHalfAxis;
+  const ext = (l.sourceRadius ?? 0) + (ha === undefined ? 0 : Math.hypot(ha[0], ha[1], ha[2]));
+  let radius = range + ext;
+  if (l.kind === 'spot' && ext === 0 && l.direction !== undefined && (l.outerConeCos ?? 0) > 0.71) {
+    const [dx, dy, dz] = l.direction;
+    const dLen = Math.hypot(dx, dy, dz);
+    if (dLen > 1e-6) {
+      const s = range / (2 * Math.min(1, l.outerConeCos as number));
+      cx += (dx / dLen) * s;
+      cy += (dy / dLen) * s;
+      cz += (dz / dLen) * s;
+      radius = s;
+    }
+  }
+  return sphereIntersectsPlanes(planes, cx, cy, cz, radius);
+}
+
+function cullFinitePunctualLightsByFrustum(
+  lights: readonly import('@forgeax/engine-render-kernel').KernelStandardLightInput[],
+  viewProj: ArrayLike<number> | undefined,
+  planesScratch: Float64Array,
+): readonly import('@forgeax/engine-render-kernel').KernelStandardLightInput[] {
+  if (lights.length <= 8 || !extractNormalizedFrustumPlanes(viewProj, planesScratch)) {
+    return lights;
+  }
+  let culled: import('@forgeax/engine-render-kernel').KernelStandardLightInput[] | undefined;
+  for (let i = 0; i < lights.length; i++) {
+    const l = lights[i] as import('@forgeax/engine-render-kernel').KernelStandardLightInput;
+    const keep = punctualLightIntersectsFrustum(l, planesScratch);
+    if (!keep && culled === undefined) {
+      culled = lights.slice(0, i);
+    } else if (keep && culled !== undefined) {
+      culled.push(l);
+    }
+  }
+  return culled ?? lights;
+}
+
 function mergeExcludedEntities(
   a: ReadonlySet<import('@forgeax/engine-ecs').EntityHandle> | undefined,
   b: ReadonlySet<import('@forgeax/engine-ecs').EntityHandle> | undefined,
@@ -282,6 +426,9 @@ function mergeExcludedEntities(
   for (const e of b) combined.add(e);
   return combined;
 }
+
+/** How the water Scene plugin names a water body entity in fluid plans. */
+const SCENE_BODY_PREFIX = 'scene-entity:';
 
 export class KernelRenderHost {
   readonly renderer: KernelStandardSceneRenderer;
@@ -310,10 +457,44 @@ export class KernelRenderHost {
   private canvasBinding: KernelRenderCanvasBinding | undefined;
   private canvasSurfaceId: SurfaceId | undefined;
   private readonly adaptedFeatures = new Map<string, AdaptedRenderFeatureRuntime>();
+  private fallbackShaderRegistry: unknown;
+  private featureErrorListener: ((error: unknown) => void) | undefined;
   private readonly ownedFeatureDisposers = new Map<string, () => void>();
   private historyPool: TemporalHistoryPool | undefined;
   private debugDrawHandle: DebugDrawKernelFeatureHandle | undefined;
   private tsrHandle: TsrKernelFeatureHandle | undefined;
+  private readonly waterOceanSync = new EcsWaterOceanSync();
+  private readonly waterOceanAdapter: WaterOceanSyncHostAdapter = {
+    enableWaterOceanFft: (name) => this.enableWaterOceanFft(name),
+    setFeatureEnabled: (name, enabled) => this.setFeatureEnabled(name, enabled),
+    waterOceanNoise: (world, guid) => {
+      const owner = (world as { readonly assets?: Parameters<typeof runtimeAssetReference>[0] })
+        .assets;
+      const handle = owner === undefined ? undefined : runtimeAssetReference(owner, guid);
+      return handle === undefined
+        ? undefined
+        : this.ecsSource.resolveTextureAssetId(world, this.renderer, handle);
+    },
+    readbackTicket: (ticketId) => this.readbackTicket(ticketId),
+  };
+  private readonly waterInfoSync = new EcsWaterInfoSync();
+  private readonly waterInfoAdapter: WaterInfoSyncHostAdapter = {
+    enableWaterInfo: () => this.enableWaterInfo(),
+    setFeatureEnabled: (name, enabled) => this.setFeatureEnabled(name, enabled),
+  };
+  private readonly waterFluidSync = new EcsWaterFluidSync();
+  private readonly waterFluidAdapter: WaterFluidSyncHostAdapter = {
+    enableWaterFluid: () => this.enableWaterFluid(),
+    waterFluidBed: (bodyGuid) =>
+      bodyGuid.startsWith(SCENE_BODY_PREFIX)
+        ? this.ecsSource.waterFluidBed(
+            this.renderer,
+            Number(bodyGuid.slice(SCENE_BODY_PREFIX.length)),
+          )
+        : undefined,
+    readbackTicket: (ticketId) => this.readbackTicket(ticketId),
+    setFeatureEnabled: (name, enabled) => this.setFeatureEnabled(name, enabled),
+  };
   private autoExposureHandle: AutoExposureKernelFeatureHandle | undefined;
   private terrainReceiptOwner: ReturnType<typeof createTerrainReceiptOwner> | undefined;
   private cachedColorLut:
@@ -327,6 +508,9 @@ export class KernelRenderHost {
   private lastCameraPosition: readonly [number, number, number] = [0, 0, 0];
   private requiresGBuffer = false;
   private frameNumber = 0;
+  private frameBatchDepth = 0;
+  private lumenActive = false;
+  private readonly frustumPlanesScratch = new Float64Array(24);
 
   private constructor(
     renderer: KernelStandardSceneRenderer,
@@ -342,6 +526,10 @@ export class KernelRenderHost {
     this.renderer = renderer;
     this.displayCameraViews = new KernelDisplayCameraViews(renderer);
     this.ecsSource = ecsSource;
+    // Water bodies are named by the fluid plans as `scene-entity:<entity>`.
+    ecsSource.setWaterFluidFields((body) => this.waterFluidField(body));
+    ecsSource.setWaterOceanField((name) => this.waterOceanSync.published(name));
+    ecsSource.setWaterZoneBed((zoneGuid) => this.waterInfoSync.bed(zoneGuid));
     this.assets = assets;
     this.lightFunctionAtlas = new KernelLightFunctionAtlas(assets, renderer);
     this.lightModifiers =
@@ -365,6 +553,13 @@ export class KernelRenderHost {
       enableSmaa: (opts) => this.enableSmaa(opts),
       enableVolumetricFog: (opts) => this.enableVolumetricFog(opts),
       enableBoundedVolumetricMedia: (opts) => this.enableBoundedVolumetricMedia(opts),
+      resolveVolumeTextureId: (world, handle) =>
+        this.ecsSource.resolveMaterialTextureId(
+          world,
+          this.renderer,
+          { texture: handle as AssetHandle<'texture'> },
+          handle,
+        ),
       enableLumenHwrt: (opts) => this.enableLumenHwrt(opts),
       setFeatureEnabled: (name, enabled) => this.setFeatureEnabled(name, enabled),
     };
@@ -378,7 +573,14 @@ export class KernelRenderHost {
           width: cap.width,
           height: cap.height,
           camera: cap.camera,
-          lights: cap.lights,
+          lights:
+            this.frameBatchDepth > 0
+              ? cap.lights
+              : cullFinitePunctualLightsByFrustum(
+                  cap.lights,
+                  cap.camera.viewProj,
+                  this.frustumPlanesScratch,
+                ),
           ...(cap.skylight === undefined ? {} : { skylight: cap.skylight }),
           ...(cap.fog === undefined ? {} : { fog: cap.fog }),
           ...(cap.skybox === undefined ? {} : { skybox: cap.skybox }),
@@ -402,7 +604,9 @@ export class KernelRenderHost {
         return hostSelf.canvasBinding?.outputFormat ?? hostSelf.outputFormat;
       },
       enableWaterAdvanced: (opts) => this.enableWaterAdvanced(opts),
-      enableVolumetricCloud: (opts) => this.enableVolumetricCloud(opts),
+      waterBodyWaves: (entity) => this.ecsSource.waterBodyWaves(entity),
+      enableCloudLayer: () => this.enableCloudLayer(),
+      resolveCloudTexture: (world, handle) => this.resolveCloudTexture(world, handle),
       enableSubsurfaceScatter: (opts) => this.enableSubsurfaceScatter(opts),
       enableOit: (opts) => this.enableOit(opts),
       enableStereoComposite: (opts) => this.enableStereoComposite(opts),
@@ -617,8 +821,121 @@ export class KernelRenderHost {
     this.ecsSource.setRenderTargetTextureResolver(resolver);
   }
 
+  private readonly publishedVideoFrames = new Map<number, unknown>();
+  private readonly publishedVideoWorldRegistered = new WeakSet<object>();
+
+  syncPublishedVideoFrames(
+    world: World,
+    frames: readonly { readonly clip: number; readonly frame: unknown }[],
+  ): void {
+    if (!this.publishedVideoWorldRegistered.has(world)) {
+      this.publishedVideoWorldRegistered.add(world);
+      world.insertResource(VIDEO_SOURCE_PROVIDER_KEY, {
+        getSource: (_entity, clip) => this.publishedVideoFrames.get(Number(clip)) as never,
+      });
+    }
+    for (const row of frames) {
+      const prev = this.publishedVideoFrames.get(row.clip);
+      if (prev !== undefined && prev !== row.frame) {
+        (prev as { close?: () => void }).close?.();
+      }
+      this.publishedVideoFrames.set(row.clip, row.frame);
+    }
+  }
+
+  clearPublishedVideoFrames(): void {
+    for (const prev of this.publishedVideoFrames.values()) {
+      (prev as { close?: () => void }).close?.();
+    }
+    this.publishedVideoFrames.clear();
+  }
+
+  syncPublishedEntityExtras(
+    world: World,
+    entity: EntityHandle,
+    extras: {
+      readonly tilemap?: Record<string, unknown> | undefined;
+      readonly instances?: { readonly transforms: Float32Array } | undefined;
+      readonly morph?: { readonly weights: Float32Array } | undefined;
+      readonly skin?: { readonly skeleton: unknown; readonly joints: Uint32Array } | undefined;
+    },
+  ): void {
+    if (extras.tilemap !== undefined) {
+      if (world.hasComponent(entity, Tilemap)) world.set(entity, Tilemap, extras.tilemap as never);
+      else world.addComponent(entity, { component: Tilemap, data: extras.tilemap as never });
+    }
+    if (extras.instances !== undefined) {
+      const data = { transforms: extras.instances.transforms };
+      if (world.hasComponent(entity, Instances)) world.set(entity, Instances, data as never);
+      else world.addComponent(entity, { component: Instances, data: data as never });
+    }
+    if (extras.morph !== undefined) {
+      const data = { weights: extras.morph.weights };
+      if (world.hasComponent(entity, MorphWeights)) world.set(entity, MorphWeights, data as never);
+      else world.addComponent(entity, { component: MorphWeights, data: data as never });
+    }
+    if (extras.skin !== undefined) {
+      const data = { skeleton: extras.skin.skeleton, joints: extras.skin.joints };
+      if (world.hasComponent(entity, Skin)) world.set(entity, Skin, data as never);
+      else world.addComponent(entity, { component: Skin, data: data as never });
+    }
+  }
+
   setFallbackShaderRegistry(registry: ShaderSourceProviderLike | undefined): void {
+    this.fallbackShaderRegistry = registry;
     this.ecsSource.setFallbackShaderRegistry(registry);
+  }
+
+  setFeatureErrorListener(listener: ((error: unknown) => void) | undefined): void {
+    this.featureErrorListener = listener;
+  }
+
+  /** The built-in water and cloud features first, then the features adapted onto the host. */
+  getFeatureDiagnostics(): readonly RenderFeatureDiagnostics[] {
+    const fluid = this.inspectWaterFluid();
+    const ocean = this.inspectWaterOcean();
+    const info = this.inspectWaterInfo();
+    const cloud = this.getSubsystemsStatus().volumetricCloud;
+    const out: RenderFeatureDiagnostics[] = [
+      {
+        identity: WATER_FLUID_FEATURE_IDENTITY,
+        order: 0,
+        status: fluid.active ? 'active' : fluid.issues.length > 0 ? 'failed' : 'disabled',
+        latestError: undefined,
+        inspection: fluid,
+      },
+      {
+        identity: WATER_OCEAN_FEATURE_IDENTITY,
+        order: 1,
+        status: ocean.active ? 'active' : ocean.issues.length > 0 ? 'failed' : 'disabled',
+        latestError: undefined,
+        inspection: ocean,
+      },
+      {
+        identity: WATER_INFO_FEATURE_IDENTITY,
+        order: 2,
+        status: info.active
+          ? 'active'
+          : info.issues.some((issue) => issue.kind !== 'source-retry')
+            ? 'failed'
+            : 'disabled',
+        latestError: undefined,
+        inspection: info,
+      },
+      {
+        // The layer's medium, trace facts and, when it cannot render, the reason.
+        identity: CLOUD_KERNEL_FEATURE,
+        order: 3,
+        status: cloud.active ? 'active' : cloud.issue !== undefined ? 'failed' : 'disabled',
+        latestError: undefined,
+        inspection: cloud,
+      },
+    ];
+    let order = out.length;
+    for (const adapted of this.adaptedFeatures.values()) {
+      out.push(adapted.getDiagnostics(order++));
+    }
+    return Object.freeze(out);
   }
 
   createOwnedTexture(
@@ -772,12 +1089,74 @@ export class KernelRenderHost {
     );
   }
 
-  enableVolumetricCloud(
-    options?: VolumetricCloudKernelFeatureOptions,
-  ): Result<VolumetricCloudKernelFeatureHandle, KernelError> {
-    return this.registerOwnedFeature(
-      createVolumetricCloudKernelFeature(this.assets, { hdrFormat: this.hdrFormat, ...options }),
-    );
+  /** Registers the WaterInfo capture passes; they start disabled. */
+  enableWaterInfo(): Result<WaterInfoKernelFeatureHandle, KernelError> {
+    return this.registerOwnedFeature(createWaterInfoKernelFeature(this.assets));
+  }
+
+  /** Registers the spectral ocean field passes; they start disabled. */
+  enableWaterOceanFft(name?: string): Result<WaterOceanFftKernelFeatureHandle, KernelError> {
+    return this.registerOwnedFeature(createWaterOceanFftKernelFeature(this.assets, name));
+  }
+
+  /** Registers the water fluid simulation passes; they start disabled. */
+  enableWaterFluid(): Result<WaterFluidKernelFeatureHandle, KernelError> {
+    return this.registerOwnedFeature(createWaterFluidKernelFeature(this.assets));
+  }
+
+  /** The fluid simulation field a water body entity samples, when one is running. */
+  waterFluidField(bodyEntity: number): WaterFluidField | undefined {
+    return this.waterFluidSync.field(`${SCENE_BODY_PREFIX}${bodyEntity}`);
+  }
+
+  /** Water fluid simulations running for this host's World, and why any is not. */
+  /** The World ocean patch's spectral field, once the device holds a transform of it. */
+  waterOceanField(): WaterOceanFftOutput | undefined {
+    return this.waterOceanSync.output();
+  }
+
+  /** The WaterInfo picture of a Zone in the rendered view, once it has been rasterised. */
+  waterInfo(zoneGuid: string): WaterInfoPublished | undefined {
+    return this.waterInfoSync.published(zoneGuid);
+  }
+
+  inspectWaterInfo(): WaterInfoSyncStatus {
+    return this.waterInfoSync.status();
+  }
+
+  inspectWaterOcean(): WaterOceanSyncStatus {
+    return this.waterOceanSync.status();
+  }
+
+  inspectWaterFluid(): WaterFluidSyncStatus {
+    return this.waterFluidSync.status();
+  }
+
+  /** Registers the cloud layer passes and its Beer shadow map passes; both start disabled. */
+  enableCloudLayer(): Result<CloudKernelFeatureHandle, KernelError> {
+    const created = createCloudKernelFeature(this.assets, {
+      hdrFormat: this.hdrFormat,
+      historyPool: this.ensureHistoryPool(),
+    });
+    if (!created.ok) return created;
+    const handle = created.value;
+    const shadow = this.renderer.registerFeature(handle.shadowFeature);
+    if (!shadow.ok) {
+      handle.dispose();
+      return shadow;
+    }
+    const main = this.renderer.registerFeature(handle.feature);
+    if (!main.ok) {
+      this.renderer.unregisterFeature(handle.shadowFeature.name);
+      handle.dispose();
+      return main;
+    }
+    this.ownedFeatureDisposers.set(handle.feature.name, () => handle.dispose());
+    return created;
+  }
+
+  resolveCloudTexture(world: World, handle: AssetHandle<'texture'>): TextureId | undefined {
+    return this.ecsSource.resolveTextureAssetId(world, this.renderer, handle);
   }
 
   enableSubsurfaceScatter(
@@ -839,6 +1218,16 @@ export class KernelRenderHost {
     return this.editorAssistanceSync.getLastSubmitted();
   }
 
+  setPublishedEditorAssistance(
+    source: unknown,
+    resolveAsset?: (
+      handle: number,
+      revision?: number,
+    ) => import('@forgeax/engine-types').MeshAsset | undefined,
+  ): void {
+    this.editorAssistanceSync.setPublishedSource(source as never, resolveAsset);
+  }
+
   getSubsystemsStatus(): SubsystemsSyncStatus {
     return this.subsystemsSync.getStatus();
   }
@@ -886,6 +1275,7 @@ export class KernelRenderHost {
       true,
     );
     if (res.ok) {
+      this.lumenActive = true;
       this.autowireSync.attachLumenHandle(res.value);
     }
     return res;
@@ -918,7 +1308,13 @@ export class KernelRenderHost {
         ...options,
       }),
     );
-    if (res.ok) this.tsrHandle = res.value;
+    if (!res.ok) return res;
+    const opaque = this.renderer.registerFeature(res.value.opaqueFeature);
+    if (!opaque.ok) {
+      this.uninstallFeature(res.value.feature.name);
+      return opaque;
+    }
+    this.tsrHandle = res.value;
     return res;
   }
 
@@ -957,6 +1353,9 @@ export class KernelRenderHost {
     }
     const adapted = adaptRenderFeatureToKernel(feature, this.assets, this.hdrFormat, {
       outputFormat: this.outputFormat,
+      resolveShaderSource: (id) =>
+        resolveShaderFromRegistry(this.fallbackShaderRegistry as never, id),
+      onError: (errObj: unknown) => this.featureErrorListener?.(errObj),
     });
     const reg = this.renderer.registerFeature(adapted.kernelFeature);
     if (!reg.ok) {
@@ -981,6 +1380,7 @@ export class KernelRenderHost {
         this.debugDrawHandle = undefined;
       }
       if (this.tsrHandle?.feature.name === name) {
+        this.renderer.unregisterFeature(this.tsrHandle.opaqueFeature.name);
         this.tsrHandle = undefined;
       }
       if (this.autoExposureHandle?.feature.name === name) {
@@ -1015,9 +1415,8 @@ export class KernelRenderHost {
       }
     }
     if (topologyChanged) {
-      // Force graph recompile when a RenderFeature changed its program roster or stage.
       for (const adapted of this.adaptedFeatures.values()) {
-        this.renderer.setFeatureEnabled(adapted.identity, true);
+        this.renderer.setFeatureEnabled(adapted.identity, !adapted.isFailed());
       }
     }
   }
@@ -1126,6 +1525,108 @@ export class KernelRenderHost {
     };
   }
 
+  private syncHostEcsSubsystems(
+    world: World,
+    view: ExtractedKernelWorldView,
+    lights: ReturnType<typeof resolveDirectionalShadowTargets>,
+    envBinding: ReturnType<EcsEnvSync['sync']>,
+    oitExcluded: ReadonlySet<EntityHandle> | undefined,
+    options: KernelRenderWorldOptions,
+  ): {
+    readonly finalEnvBinding: ReturnType<EcsEnvSync['sync']>;
+    readonly baseCamera: ExtractedKernelWorldView['camera'];
+  } {
+    if (!this.autoSyncEcsFeatures) {
+      return { finalEnvBinding: envBinding, baseCamera: view.camera };
+    }
+    if (this.ecsSource.lastSyncStats.upserts > 0 || this.ecsSource.lastSyncStats.removed > 0) {
+      this.autowireSync.notifyTopologyChanged();
+    }
+    const probeEnvBinding = this.reflectionSync.sync(world, this.assets, this.reflectionAdapter, {
+      width: options.width,
+      height: options.height,
+      camera: view.camera,
+      lights,
+      skylight: view.skylight,
+      fog: view.fog,
+      skybox: view.skybox,
+      envBinding,
+      frameNumber: this.frameNumber,
+      deltaSeconds: options.deltaSeconds,
+      elapsedSeconds: options.elapsedSeconds,
+    });
+    const finalEnvBinding =
+      probeEnvBinding.envCubeTextureId !== undefined ? probeEnvBinding : envBinding;
+    const baseCamera = this.subsystemsSync.sync(world, this.assets, this.subsystemsAdapter, {
+      width: options.width,
+      height: options.height,
+      camera: view.camera,
+      lights,
+      skylight: view.skylight,
+      fog: view.fog,
+      skybox: view.skybox,
+      envBinding: finalEnvBinding,
+      materialUse: this.ecsSource.materialUse,
+      oitClaimedEntities: oitExcluded,
+      renderPath: options.renderPath === 'auto' ? undefined : options.renderPath,
+      deltaSeconds: options.deltaSeconds,
+      elapsedSeconds: options.elapsedSeconds,
+    });
+    this.editorAssistanceSync.sync(world, this.editorAssistanceAdapter, {
+      width: options.width,
+      height: options.height,
+      camera: baseCamera,
+      frameId: this.frameNumber,
+      deviceGeneration: options.deviceGeneration,
+    });
+    this.cameraPostEffectsSync.sync(world, this.assets, this.cameraPostEffectsAdapter);
+    return { finalEnvBinding, baseCamera };
+  }
+
+  /** WaterInfo, then the fluid solver and the ocean patch that read the beds it holds. */
+  private syncWaterFeatures(
+    world: World,
+    options: KernelRenderWorldOptions,
+    cameraPosition: readonly [number, number, number],
+  ): void {
+    if (!this.autoSyncEcsFeatures) return;
+    // WaterInfo follows the display view; a render into a texture leaves it alone. It runs
+    // first: the fluid solver and the water surfaces read the beds it holds this frame.
+    if (options.outputTextureId === undefined)
+      this.waterInfoSync.sync(
+        world,
+        this.waterInfoAdapter,
+        this.frameNumber,
+        options.viewIdentity ?? 'main',
+        cameraPosition,
+      );
+    this.waterFluidSync.sync(
+      world,
+      this.waterFluidAdapter,
+      this.frameNumber,
+      options.elapsedSeconds,
+      options.deltaSeconds,
+    );
+    this.waterOceanSync.sync(world, this.waterOceanAdapter, this.frameNumber);
+  }
+
+  /** Finite punctual lights outside the view are dropped when one view owns the frame. */
+  private cullViewLights<L extends Parameters<typeof cullFinitePunctualLightsByFrustum>[0]>(
+    lights: L,
+    options: KernelRenderWorldOptions,
+    isCompositeOnly: boolean,
+    viewProj: Float32Array,
+  ) {
+    const canCullViewLights =
+      this.frameBatchDepth === 0 &&
+      !isCompositeOnly &&
+      (options.displayCameraViews === undefined || options.displayCameraViews.length === 0) &&
+      !this.lumenActive;
+    return canCullViewLights
+      ? cullFinitePunctualLightsByFrustum(lights, viewProj, this.frustumPlanesScratch)
+      : lights;
+  }
+
   /**
    * Extracts the ECS `World`, refreshes any adapted `RenderFeature` plans, executes the compiled
    * `KernelRenderGraph` in one `submitFrame`, and notifies submitted features.
@@ -1150,65 +1651,42 @@ export class KernelRenderHost {
         ? [...view.lights, ...options.extraLights]
         : view.lights;
     const lights = resolveDirectionalShadowTargets(rawLights, view.camera.position);
+    const isCompositeOnly =
+      options.displayCameraViews !== undefined &&
+      options.displayCameraViews.length > 0 &&
+      options.cameraEntity === undefined;
     if (this.autoSyncEcsFeatures) {
-      this.autowireSync.sync(world, this.autowireAdapter);
+      this.autowireSync.sync(
+        world,
+        this.autowireAdapter,
+        isCompositeOnly ? 'composite-only' : options.cameraEntity,
+      );
     }
     const envBinding = this.envSync.sync(world, this.assets, this);
     const oitExcluded = this.autoSyncEcsFeatures ? collectOitClaimedEntities(world) : undefined;
+    this.syncWaterFeatures(world, options, view.camera.position);
     const syncRes = this.ecsSource.sync(world, {
       deltaSeconds: options.deltaSeconds,
       elapsedSeconds: options.elapsedSeconds,
       excludedEntities: mergeExcludedEntities(oitExcluded, options.excludedEntities),
     });
     if (!syncRes.ok) return syncRes;
-    const probeEnvBinding = this.autoSyncEcsFeatures
-      ? this.reflectionSync.sync(world, this.assets, this.reflectionAdapter, {
-          width: options.width,
-          height: options.height,
-          camera: view.camera,
-          lights,
-          skylight: view.skylight,
-          fog: view.fog,
-          skybox: view.skybox,
-          envBinding,
-          frameNumber: this.frameNumber,
-          deltaSeconds: options.deltaSeconds,
-          elapsedSeconds: options.elapsedSeconds,
-        })
-      : {};
-    const finalEnvBinding =
-      probeEnvBinding.envCubeTextureId !== undefined ? probeEnvBinding : envBinding;
     this.lastCameraPosition = view.camera.position;
-    const baseCamera = this.autoSyncEcsFeatures
-      ? this.subsystemsSync.sync(world, this.assets, this.subsystemsAdapter, {
-          width: options.width,
-          height: options.height,
-          camera: view.camera,
-          lights,
-          skylight: view.skylight,
-          fog: view.fog,
-          skybox: view.skybox,
-          envBinding: finalEnvBinding,
-          deltaSeconds: options.deltaSeconds,
-          elapsedSeconds: options.elapsedSeconds,
-        })
-      : view.camera;
-    if (this.autoSyncEcsFeatures) {
-      this.editorAssistanceSync.sync(world, this.editorAssistanceAdapter, {
-        width: options.width,
-        height: options.height,
-        camera: baseCamera,
-        frameId: this.frameNumber,
-      });
-      this.cameraPostEffectsSync.sync(world, this.assets, this.cameraPostEffectsAdapter);
-    }
+    const { finalEnvBinding, baseCamera } = this.syncHostEcsSubsystems(
+      world,
+      view,
+      lights,
+      envBinding,
+      oitExcluded,
+      options,
+    );
     const outputTextureId = this.resolveOutputTextureId(options);
     const visActive = this.viewportOutput.isActive();
-    const deferredLightFunctions =
-      options.renderPath === 'deferred' && view.lightFunctionCandidates !== undefined;
-    const mrtGBuffer =
-      visActive || (options.mrtGBuffer ?? (this.requiresGBuffer || deferredLightFunctions));
-    const gbufferNormalMode = visActive ? 'world' : options.gbufferNormalMode;
+    const { mrtGBuffer, gbufferNormalMode } = this.resolveHostGbufferConfig(
+      options,
+      view,
+      visActive,
+    );
     const { camera: mergedCamera, renderScale } = this.resolveHostCameraAndRenderScale(
       world,
       baseCamera,
@@ -1216,14 +1694,16 @@ export class KernelRenderHost {
       visActive,
     );
     const stencilRef = this.ecsSource.activeStencilRef;
-    const atlas = this.prepareSceneLights(world, view, lights, mergedCamera.position, options);
+    const viewLights = this.cullViewLights(lights, options, isCompositeOnly, mergedCamera.viewProj);
+    const atlas = this.prepareSceneLights(world, view, viewLights, mergedCamera.position, options);
     if (!atlas.ok) return atlas;
     const display = this.displayCameraViews.configure(options.displayCameraViews);
     if (!display.ok) return display;
     this.ecsSource.prepareTextureBakes();
+    const effectiveCamera = isCompositeOnly ? { ...mergedCamera, cullMask: 0 } : mergedCamera;
     const receipt = this.renderer.renderCompositeFrame({
       ...view,
-      camera: mergedCamera,
+      camera: effectiveCamera,
       ...finalEnvBinding,
       lights: atlas.value,
       outputTextureId,
@@ -1232,7 +1712,14 @@ export class KernelRenderHost {
       hdrReadbackTicketId: options.hdrReadbackTicketId,
       ldrReadbackTicketId: options.ldrReadbackTicketId,
       snapshotCopies: options.snapshotCopies,
-      extraReadbacks: options.extraReadbacks,
+      extraReadbacks:
+        this.waterFluidSync.readbacks().length + this.waterOceanSync.readbacks().length === 0
+          ? options.extraReadbacks
+          : [
+              ...(options.extraReadbacks ?? []),
+              ...this.waterFluidSync.readbacks(),
+              ...this.waterOceanSync.readbacks(),
+            ],
       mrtGBuffer,
       gbufferNormalMode,
       ...(renderScale < 0.999 ? { renderScale } : {}),
@@ -1241,14 +1728,39 @@ export class KernelRenderHost {
       elapsedSeconds: options.elapsedSeconds,
     });
     if (receipt.ok) {
-      this.lightFunctionAtlas.submitted();
-      this.ecsSource.notifyFrameReceipt(receipt.value.status);
-      this.historyPool?.advanceFrame();
-      for (const adapted of this.adaptedFeatures.values()) {
-        adapted.notifySubmitted();
-      }
+      this.waterFluidSync.submitted();
+      this.waterOceanSync.submitted();
+      if (options.outputTextureId === undefined) this.waterInfoSync.submitted(this.frameNumber);
+      this.notifyWorldSubmitted(receipt.value.status);
     }
     return receipt;
+  }
+
+  private resolveHostGbufferConfig(
+    options: KernelRenderWorldOptions,
+    view: ExtractedKernelWorldView,
+    visActive: boolean,
+  ): {
+    readonly mrtGBuffer: boolean;
+    readonly gbufferNormalMode: KernelRenderWorldOptions['gbufferNormalMode'];
+  } {
+    const deferredLightFunctions =
+      options.renderPath === 'deferred' && view.lightFunctionCandidates !== undefined;
+    const mrtGBuffer =
+      visActive ||
+      options.renderPath === 'deferred' ||
+      (options.mrtGBuffer ?? (this.requiresGBuffer || deferredLightFunctions));
+    const gbufferNormalMode = visActive ? 'world' : options.gbufferNormalMode;
+    return { mrtGBuffer, gbufferNormalMode };
+  }
+
+  private notifyWorldSubmitted(status: FrameSubmitReceipt['status']): void {
+    this.lightFunctionAtlas.submitted();
+    this.ecsSource.notifyFrameReceipt(status);
+    this.historyPool?.advanceFrame();
+    for (const adapted of this.adaptedFeatures.values()) {
+      adapted.notifySubmitted();
+    }
   }
 
   private prepareSceneLights(
@@ -1499,6 +2011,25 @@ export class KernelRenderHost {
     return this.renderer.readbackTicket(ticketId);
   }
 
+  get extendedLightingResourceCount(): number {
+    return 2 + (this.lightModifiers?.resourceCount ?? 0);
+  }
+
+  beginFrameBatch(): void {
+    this.frameBatchDepth += 1;
+    this.renderer.beginFrameBatch();
+  }
+
+  endFrameBatch(): Result<void, KernelError> {
+    this.frameBatchDepth = Math.max(0, this.frameBatchDepth - 1);
+    return this.renderer.endFrameBatch();
+  }
+
+  abortFrameBatch(): void {
+    this.frameBatchDepth = 0;
+    this.renderer.abortFrameBatch();
+  }
+
   inspectGraph(): CompiledKernelGraphInfo | undefined {
     return this.renderer.inspectGraph();
   }
@@ -1551,6 +2082,7 @@ export class KernelRenderHost {
       this.assets.destroyTexture(this.cachedColorLut.textureId);
       this.cachedColorLut = undefined;
     }
+    this.clearPublishedVideoFrames();
     this.terrainReceiptOwner?.clear();
     this.terrainReceiptOwner = undefined;
     this.canvasBinding = undefined;

@@ -11,64 +11,7 @@ use std::ops::{Deref, DerefMut};
 mod ffi;
 mod ops_ext;
 pub use ops_ext::*;
-mod ops_ext_jobs;
-pub use ops_ext_jobs::*;
-mod mesh_ops;
-pub use mesh_ops::*;
-mod uv_jobs;
-pub use uv_jobs::*;
-#[cfg(feature = "bake")]
-mod bake_jobs;
-#[cfg(feature = "bake")]
-pub use bake_jobs::*;
-mod query_export;
-pub use query_export::*;
-#[cfg(feature = "quad")]
-mod quad;
-#[cfg(feature = "quad")]
-pub use quad::*;
-mod compute_jobs;
-pub use compute_jobs::*;
-mod analysis;
-pub use analysis::*;
-#[cfg(feature = "brep")]
-mod brep;
-#[cfg(feature = "brep")]
-pub use brep::*;
-#[cfg(feature = "brep")]
-mod brep_query;
-#[cfg(feature = "brep")]
-pub use brep_query::*;
-#[cfg(feature = "brep")]
-mod brep_ops;
-#[cfg(feature = "brep")]
-pub use brep_ops::*;
-#[cfg(all(feature = "brep", feature = "quad"))]
-mod brep_quad;
-#[cfg(all(feature = "brep", feature = "quad"))]
-pub use brep_quad::*;
-mod mesh_intersect;
-pub use mesh_intersect::*;
-#[cfg(feature = "freeform")]
-mod freeform_tess;
-#[cfg(feature = "freeform")]
-pub use freeform_tess::*;
-mod texture_ops;
-pub use texture_ops::*;
-mod sweep_drawing_ops;
-pub use sweep_drawing_ops::*;
-mod boolean_full_ops;
-pub use boolean_full_ops::*;
-mod interference_motion_ops;
-pub use interference_motion_ops::*;
-mod drawing_bvh_ops;
-pub use drawing_bvh_ops::*;
-mod uv_trim_ops;
-pub use uv_trim_ops::*;
 
-use forgeax_modeling_kernel_protocol::{
-    dispatch as dispatch_protocol, ProtocolRuntime,
-};
 use forgeax_modeling_kernel::arena::{Arena, Handle};
 #[cfg(feature = "bake")]
 use forgeax_modeling_kernel::bake::correspond::BakeCorrespondenceData;
@@ -105,10 +48,10 @@ use forgeax_modeling_kernel::surface::{
 use forgeax_modeling_kernel::uv::{
     auto_uv, pack_uv_skyline, project_uv, unwrap_uv_lscm, ProjectionMode, SeamSource,
 };
+use forgeax_modeling_kernel_protocol::{dispatch as dispatch_protocol, ProtocolRuntime};
 
 struct KernelRuntime {
     builders: Arena<MeshBuilderState>,
-    meshes: Arena<EditMesh>,
     images: Arena<ImageBuffer>,
     surfaces: Arena<PbrSurfaceStack>,
     #[cfg(feature = "bake")]
@@ -160,17 +103,6 @@ fn kernel_status(operation: impl FnOnce(&mut KernelRuntime) -> Result<i32, Kerne
     })
 }
 
-/// Publish a successful ABI packet or domain diagnostic; transport errors use the error channel.
-#[cfg(feature = "brep")]
-fn publish_blob(result: Result<(i32, Vec<u8>), KernelError>) -> i32 {
-    kernel_status(|runtime| {
-        runtime.clear_error();
-        let (status, bytes) = result?;
-        runtime.last_blob = bytes;
-        Ok(status)
-    })
-}
-
 // Every image producer commits its new arena handle only after construction succeeds.
 fn create_image(build: impl FnOnce(&KernelRuntime) -> Result<ImageBuffer, KernelError>) -> u64 {
     RT.with(|rt| {
@@ -204,13 +136,15 @@ impl KernelRuntime {
     }
 
     fn mesh(&self, handle: u64) -> Result<&EditMesh, KernelError> {
-        self.meshes
+        self.protocol
+            .meshes
             .get(Handle(handle))
             .ok_or_else(KernelError::invalid_handle)
     }
 
     fn mesh_mut(&mut self, handle: u64) -> Result<&mut EditMesh, KernelError> {
-        self.meshes
+        self.protocol
+            .meshes
             .get_mut(Handle(handle))
             .ok_or_else(KernelError::invalid_handle)
     }
@@ -245,7 +179,6 @@ impl KernelRuntime {
     fn new() -> Self {
         Self {
             builders: Arena::new(),
-            meshes: Arena::new(),
             images: Arena::new(),
             surfaces: Arena::new(),
             #[cfg(feature = "bake")]
@@ -394,9 +327,7 @@ pub extern "C" fn mk_builder_create(
     RT.with(|rt| {
         let mut rt = rt.borrow_mut();
         rt.clear_error();
-        let bytes = unsafe {
-            input_slice::<u8>(layout_ptr, (pair_count as usize) * 2)
-        };
+        let bytes = unsafe { input_slice::<u8>(layout_ptr, (pair_count as usize) * 2) };
         let mut declared = Vec::with_capacity(pair_count as usize);
         for i in 0..(pair_count as usize) {
             let Some(kind) = AttributeKind::from_u8(bytes[i * 2]) else {
@@ -449,9 +380,7 @@ pub extern "C" fn mk_builder_alloc_verts(handle: u64, count: u32, out_ptrs_ptr: 
                 return -1;
             }
         };
-        let out_ptrs = unsafe {
-            output_slice::<u32>(out_ptrs_ptr, builder.channels.len())
-        };
+        let out_ptrs = unsafe { output_slice::<u32>(out_ptrs_ptr, builder.channels.len()) };
         for (i, ch) in builder.channels.iter_mut().enumerate() {
             let byte_offset = (base as usize) * ch.format.byte_len();
             out_ptrs[i] = unsafe { ch.bytes.as_mut_ptr().add(byte_offset) } as u32;
@@ -669,6 +598,7 @@ impl BuiltMeshOwner {
                     KernelError::precondition("build", "builder has not been built yet")
                 }),
             Self::Mesh => rt
+                .protocol
                 .meshes
                 .get(handle)
                 .ok_or_else(KernelError::invalid_handle)?
@@ -692,7 +622,11 @@ impl BuiltMeshOwner {
             let handle = Handle(handle);
             let built = match self {
                 Self::Builder => rt.builders.get(handle).and_then(|b| b.last_built.as_ref()),
-                Self::Mesh => rt.meshes.get(handle).and_then(|m| m.last_built.as_ref()),
+                Self::Mesh => rt
+                    .protocol
+                    .meshes
+                    .get(handle)
+                    .and_then(|m| m.last_built.as_ref()),
             };
             built.and_then(read).unwrap_or(-1)
         })
@@ -771,18 +705,24 @@ unsafe fn read_utf8(ptr: u32, len: u32) -> Result<String, KernelError> {
 
 #[no_mangle]
 pub extern "C" fn mk_live_meshes() -> u32 {
-    RT.with(|rt| rt.borrow().meshes.live_count() as u32)
+    RT.with(|rt| rt.borrow().protocol.meshes.live_count() as u32)
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_create() -> u64 {
-    RT.with(|rt| rt.borrow_mut().meshes.insert(EditMesh::new()).0)
+    RT.with(|rt| rt.borrow_mut().protocol.meshes.insert(EditMesh::new()).0)
 }
 
 #[no_mangle]
 pub extern "C" fn mk_mesh_dispose(handle: u64) -> i32 {
     RT.with(|rt| {
-        if rt.borrow_mut().meshes.remove(Handle(handle)).is_some() {
+        if rt
+            .borrow_mut()
+            .protocol
+            .meshes
+            .remove(Handle(handle))
+            .is_some()
+        {
             0
         } else {
             -1
@@ -795,11 +735,11 @@ pub extern "C" fn mk_mesh_clone(handle: u64) -> u64 {
     RT.with(|rt| {
         let mut rt = rt.borrow_mut();
         rt.clear_error();
-        let Some(cloned) = rt.meshes.get(Handle(handle)).cloned() else {
+        let Some(cloned) = rt.protocol.meshes.get(Handle(handle)).cloned() else {
             rt.set_error(KernelError::invalid_handle());
             return 0;
         };
-        rt.meshes.insert(cloned).0
+        rt.protocol.meshes.insert(cloned).0
     })
 }
 
@@ -807,10 +747,10 @@ pub extern "C" fn mk_mesh_clone(handle: u64) -> u64 {
 pub extern "C" fn mk_mesh_assign(dst_handle: u64, src_handle: u64) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let Some(src_clone) = rt.meshes.get(Handle(src_handle)).cloned() else {
+        let Some(src_clone) = rt.protocol.meshes.get(Handle(src_handle)).cloned() else {
             return Err(KernelError::invalid_handle());
         };
-        let Some(dst) = rt.meshes.get_mut(Handle(dst_handle)) else {
+        let Some(dst) = rt.protocol.meshes.get_mut(Handle(dst_handle)) else {
             return Err(KernelError::invalid_handle());
         };
         *dst = src_clone;
@@ -896,7 +836,8 @@ pub extern "C" fn mk_mesh_set_position(handle: u64, v: i32, x: f64, y: f64, z: f
 pub extern "C" fn mk_mesh_reserve_edges(handle: u64, pairs_ptr: u32, edge_count: u32) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let pairs = unsafe { input_slice::<i32>(pairs_ptr, edge_count.saturating_mul(2) as usize) }.to_vec();
+        let pairs = unsafe { input_slice::<i32>(pairs_ptr, edge_count.saturating_mul(2) as usize) }
+            .to_vec();
         let m = rt.mesh_mut(handle)?;
         m.reserve_edges(&pairs)
     })
@@ -929,6 +870,7 @@ pub extern "C" fn mk_mesh_remove_face(handle: u64, f: i32) -> i32 {
 pub extern "C" fn mk_mesh_find_half(handle: u64, a: i32, b: i32) -> i32 {
     RT.with(|rt| {
         rt.borrow()
+            .protocol
             .meshes
             .get(Handle(handle))
             .map(|m| m.find_half(a, b))
@@ -948,7 +890,7 @@ pub extern "C" fn mk_mesh_intern_tag(handle: u64, ptr: u32, len: u32, create: u3
                 return -2;
             }
         };
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
+        let Some(m) = rt.protocol.meshes.get_mut(Handle(handle)) else {
             rt.set_error(KernelError::invalid_handle());
             return -2;
         };
@@ -963,7 +905,7 @@ pub extern "C" fn mk_mesh_intern_label(handle: u64, ptr: u32, len: u32) -> i32 {
         let Ok(name) = (unsafe { read_utf8(ptr, len) }) else {
             return -1;
         };
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
+        let Some(m) = rt.protocol.meshes.get_mut(Handle(handle)) else {
             return -1;
         };
         m.name_index_label(&name)
@@ -977,7 +919,7 @@ pub extern "C" fn mk_mesh_intern_role(handle: u64, ptr: u32, len: u32) -> i32 {
         let Ok(name) = (unsafe { read_utf8(ptr, len) }) else {
             return -1;
         };
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
+        let Some(m) = rt.protocol.meshes.get_mut(Handle(handle)) else {
             return -1;
         };
         m.name_index_role(&name)
@@ -991,7 +933,7 @@ pub extern "C" fn mk_mesh_intern_material(handle: u64, ptr: u32, len: u32) -> i3
         let Ok(name) = (unsafe { read_utf8(ptr, len) }) else {
             return -1;
         };
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
+        let Some(m) = rt.protocol.meshes.get_mut(Handle(handle)) else {
             return -1;
         };
         m.name_index_material(&name)
@@ -1012,7 +954,7 @@ pub extern "C" fn mk_mesh_set_corner(
             return -1;
         };
         let vals = unsafe { input_slice::<f32>(vals_ptr, dim as usize) };
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
+        let Some(m) = rt.protocol.meshes.get_mut(Handle(handle)) else {
             return -1;
         };
         if vals.len() < kind.dim() {
@@ -1031,7 +973,7 @@ pub extern "C" fn mk_mesh_channel_ptrs(handle: u64, channel_id: u8, out_u32_ptr:
         let Some(kind) = CornerChannelKind::from_id(channel_id) else {
             return -1;
         };
-        let Some(m) = rt.meshes.get(Handle(handle)) else {
+        let Some(m) = rt.protocol.meshes.get(Handle(handle)) else {
             return -1;
         };
         let Some(ch) = m.channels[kind as usize].as_ref() else {
@@ -1054,7 +996,7 @@ pub extern "C" fn mk_mesh_delete_channel(handle: u64, channel_id: u8) -> i32 {
         let Some(kind) = CornerChannelKind::from_id(channel_id) else {
             return -1;
         };
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
+        let Some(m) = rt.protocol.meshes.get_mut(Handle(handle)) else {
             return -1;
         };
         if m.channels[kind as usize].take().is_some() {
@@ -1135,9 +1077,7 @@ pub extern "C" fn mk_mesh_eval_fxsl(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let bytes =
-            unsafe { input_slice::<u8>(bytes_ptr, byte_len as usize) }
-                .to_vec();
+        let bytes = unsafe { input_slice::<u8>(bytes_ptr, byte_len as usize) }.to_vec();
         let m = rt.mesh_mut(handle)?;
         let res = if check_cardinality != 0 {
             resolve_fxsl(m, &bytes)
@@ -2101,9 +2041,7 @@ pub extern "C" fn mk_mesh_revolve(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let raw = unsafe {
-            input_slice::<f64>(pts_f64_ptr, (pt_count as usize) * 2)
-        };
+        let raw = unsafe { input_slice::<f64>(pts_f64_ptr, (pt_count as usize) * 2) };
         let pts: Vec<[f64; 2]> = raw.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
         let m = rt.mesh_mut(handle)?;
         Ok(append_revolve(
@@ -2136,6 +2074,7 @@ pub extern "C" fn mk_mesh_append(
             ));
         }
         let (dst, source) = rt
+            .protocol
             .meshes
             .get_mut_and_ref(Handle(dst_handle), Handle(src_handle))
             .ok_or_else(KernelError::invalid_handle)?;
@@ -2196,7 +2135,7 @@ pub extern "C" fn mk_mesh_array(
                 center: [cx, cy, cz],
             }
         };
-        let Some(m) = rt.meshes.get_mut(Handle(handle)) else {
+        let Some(m) = rt.protocol.meshes.get_mut(Handle(handle)) else {
             rt.set_error(KernelError::invalid_handle());
             return -1;
         };
@@ -2295,12 +2234,8 @@ pub extern "C" fn mk_mesh_sweep_polyline(
 ) -> i32 {
     kernel_status(|rt| {
         rt.clear_error();
-        let prof_raw = unsafe {
-            input_slice::<f64>(profile_f64_ptr, (profile_count as usize) * 2)
-        };
-        let path_raw = unsafe {
-            input_slice::<f64>(path_f64_ptr, (path_count as usize) * 3)
-        };
+        let prof_raw = unsafe { input_slice::<f64>(profile_f64_ptr, (profile_count as usize) * 2) };
+        let path_raw = unsafe { input_slice::<f64>(path_f64_ptr, (path_count as usize) * 3) };
         let profile: Vec<[f64; 2]> = prof_raw.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
         let path: Vec<[f64; 3]> = path_raw
             .chunks_exact(3)
@@ -2501,24 +2436,15 @@ pub extern "C" fn mk_bake_build_bvh_groups(
     RT.with(|rt| {
         let mut rt = rt.borrow_mut();
         rt.clear_error();
-        let positions =
-            unsafe { input_slice::<f32>(pos_ptr, pos_len as usize) };
-        let normals =
-            unsafe { input_slice::<f32>(norm_ptr, norm_len as usize) };
-        let indices =
-            unsafe { input_slice::<u32>(idx_ptr, idx_len as usize) };
-        let slots =
-            unsafe { input_slice::<i32>(slots_ptr, slots_len as usize) };
-        let floater =
-            unsafe { input_slice::<u8>(floater_ptr, floater_len as usize) };
-        let stray =
-            unsafe { input_slice::<u8>(stray_ptr, stray_len as usize) };
-        let group_tris = unsafe {
-            input_slice::<u32>(group_tris_ptr, group_tris_len as usize)
-        };
-        let group_ranges = unsafe {
-            input_slice::<u32>(group_ranges_ptr, group_ranges_len as usize)
-        };
+        let positions = unsafe { input_slice::<f32>(pos_ptr, pos_len as usize) };
+        let normals = unsafe { input_slice::<f32>(norm_ptr, norm_len as usize) };
+        let indices = unsafe { input_slice::<u32>(idx_ptr, idx_len as usize) };
+        let slots = unsafe { input_slice::<i32>(slots_ptr, slots_len as usize) };
+        let floater = unsafe { input_slice::<u8>(floater_ptr, floater_len as usize) };
+        let stray = unsafe { input_slice::<u8>(stray_ptr, stray_len as usize) };
+        let group_tris = unsafe { input_slice::<u32>(group_tris_ptr, group_tris_len as usize) };
+        let group_ranges =
+            unsafe { input_slice::<u32>(group_ranges_ptr, group_ranges_len as usize) };
         let pack = build_gpu_bake_bvh_groups(
             positions,
             normals,

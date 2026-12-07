@@ -15,6 +15,7 @@ import type {
   KernelRenderGraphBuilderLike,
 } from '../../graph/types.js';
 import type { BindingSetId, ShaderProgramId } from '../../handles.js';
+import { packViewUnprojectParams } from '../math.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
 
 const GTAO_FULLSCREEN_VS = /* wgsl */ `
@@ -51,10 +52,17 @@ export function buildGtaoHorizonWgsl(msaaDepth: boolean): string {
   return /* wgsl */ `
 ${GTAO_FULLSCREEN_VS}
 struct GtaoUniforms {
-  inv_proj: mat4x4<f32>,
+  // UE-style InvDeviceZToWorldZTransform:
+  //   ortho:       (linearScale, linearBias, 0, 0)
+  //   perspective: (0, 0, c0, c1) where 1 / z_view = c0 * (1 - d) + c1 * d
+  inv_device_z_to_view_z: vec4<f32>,
+  // UE-style ScreenToViewSpace: (scaleX, scaleY, biasX, biasY)
+  screen_to_view: vec4<f32>,
+  // x: fadeDistance (<= 0 disables fade), y: fadeRadius, z: 0, w: 0
+  fade_params: vec4<f32>,
   // x: radius, y: thickness, z: intensity, w: frameIndex
   params: vec4<f32>,
-  // x: width, y: height, z: near, w: far
+  // x: width, y: height, z: invWidth, w: invHeight
   screen: vec4<f32>,
   // x: useGBufferNormal (0 or 1), y: sliceCount, z: stepsPerSide, w: normalEncoding (0=view, 1=view-packed, 2=world)
   flags: vec4<f32>,
@@ -69,9 +77,14 @@ fn load_depth_px(coord: vec2<i32>, dims: vec2<i32>) -> f32 {
 }
 
 fn reconstruct_view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-  let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
-  let view_h = u_gtao.inv_proj * ndc;
-  return view_h.xyz / max(abs(view_h.w), 1e-6) * select(-1.0, 1.0, view_h.w >= 0.0);
+  let zp = u_gtao.inv_device_z_to_view_z;
+  let is_persp = (abs(zp.z) + abs(zp.w)) > 0.0;
+  let denom = zp.z * (1.0 - depth) + zp.w * depth;
+  let persp_z = select(0.0, 1.0 / denom, abs(denom) > 1e-7);
+  let z_v = select(zp.x * depth + zp.y, persp_z, is_persp);
+  let xy_scale = select(1.0, z_v, is_persp);
+  let xy = (uv * u_gtao.screen_to_view.xy + u_gtao.screen_to_view.zw) * xy_scale;
+  return vec3<f32>(xy, z_v);
 }
 
 fn reconstruct_view_normal(coord: vec2<i32>, dims: vec2<i32>, p0: vec3<f32>) -> vec3<f32> {
@@ -104,6 +117,40 @@ fn gtao_integrate_arc(h1: f32, h2: f32, n: f32) -> f32 {
   return 0.25 * (a1 + a2);
 }
 
+fn sample_horizon_cos(
+  coord: vec2<i32>,
+  sample_uv_raw: vec2<f32>,
+  dims: vec2<i32>,
+  dims_f: vec2<f32>,
+  inv_dims: vec2<f32>,
+  p0: vec3<f32>,
+  view_dir: vec3<f32>,
+  radius: f32,
+  thickness: f32,
+) -> f32 {
+  if (any(sample_uv_raw < vec2<f32>(0.0)) || any(sample_uv_raw >= vec2<f32>(1.0))) {
+    return -1.0;
+  }
+  let sample_coord = clamp(vec2<i32>(sample_uv_raw * dims_f), vec2<i32>(0), dims - vec2<i32>(1));
+  if (all(sample_coord == coord)) {
+    return -1.0;
+  }
+  let d = load_depth_px(sample_coord, dims);
+  if (d >= 0.9999) {
+    return -1.0;
+  }
+  let uv_c = (vec2<f32>(sample_coord) + 0.5) * inv_dims;
+  let v = reconstruct_view_pos(uv_c, d) - p0;
+  let len = length(v);
+  if (len <= 1e-4 || abs(v.z) >= thickness) {
+    return -1.0;
+  }
+  let h_cos = dot(v / len, view_dir);
+  let dist_ratio = min(len / radius, 1.0);
+  let falloff = 1.0 - dist_ratio * dist_ratio;
+  return mix(-1.0, h_cos, falloff);
+}
+
 @fragment
 fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
   let dims = ${depthDims};
@@ -116,9 +163,24 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
   }
 
   let uv0 = (vec2<f32>(coord) + 0.5) * inv_dims;
+  let is_persp = (abs(u_gtao.inv_device_z_to_view_z.z) + abs(u_gtao.inv_device_z_to_view_z.w)) > 0.0;
   let p0 = reconstruct_view_pos(uv0, depth0);
   let view_z = max(-p0.z, 0.01);
-  let view_dir = normalize(-p0);
+  let fade_dist = u_gtao.fade_params.x;
+  if (fade_dist > 0.0 && view_z >= fade_dist) {
+    return vec4<f32>(1.0, view_z, 0.0, 1.0);
+  }
+
+  let radius = max(u_gtao.params.x, 0.05);
+  let thickness = max(u_gtao.params.y, 0.1);
+  let intensity = max(u_gtao.params.z, 0.0);
+  let world_height = max(abs(u_gtao.screen_to_view.y) * select(1.0, view_z, is_persp), 1e-4);
+  let raw_screen_radius = (radius * dims_f.y) / world_height;
+  if (raw_screen_radius < 1.0) {
+    return vec4<f32>(1.0, view_z, 0.0, 1.0);
+  }
+  let screen_radius = min(raw_screen_radius, 48.0);
+  let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(-p0), is_persp);
 
   var normal_v = reconstruct_view_normal(coord, dims, p0);
   if (u_gtao.flags.x > 0.5) {
@@ -148,12 +210,6 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
     normal_v = -normal_v;
   }
 
-  let radius = max(u_gtao.params.x, 0.05);
-  let thickness = max(u_gtao.params.y, 0.1);
-  let intensity = max(u_gtao.params.z, 0.0);
-  let proj_scale = 0.5 * dims_f.y / max(abs(u_gtao.inv_proj[1][1]), 0.1);
-  let screen_radius = clamp((radius * proj_scale) / view_z, 3.0, 48.0);
-
   let noise_rot = ign(in.pos.xy, u_gtao.params.w);
   let noise_step = ign(in.pos.xy + vec2<f32>(17.0, 31.0), u_gtao.params.w);
   let slice_count = clamp(u32(u_gtao.flags.y + 0.5), 2u, 4u);
@@ -178,37 +234,16 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
     var max_c2 = -1.0;
     for (var st = 1u; st <= steps; st = st + 1u) {
       let frac = (f32(st) - 0.5 + 0.4 * noise_step) / f32(steps);
-      let step_uv = omega * (frac * frac * screen_radius) * inv_dims;
-
-      let uv1 = clamp(uv0 + step_uv, vec2<f32>(0.001), vec2<f32>(0.999));
-      let c1 = clamp(vec2<i32>(uv1 * dims_f), vec2<i32>(0), dims - vec2<i32>(1));
-      let d1 = load_depth_px(c1, dims);
-      if (d1 < 0.9999) {
-        let uv1_c = (vec2<f32>(c1) + 0.5) * inv_dims;
-        let v1 = reconstruct_view_pos(uv1_c, d1) - p0;
-        let len1 = length(v1);
-        if (len1 > 1e-4 && abs(v1.z) < thickness) {
-          let h_cos = dot(v1 / len1, view_dir);
-          let dist_ratio1 = min(len1 / radius, 1.0);
-          let falloff = 1.0 - dist_ratio1 * dist_ratio1;
-          max_c1 = max(max_c1, mix(-1.0, h_cos, falloff));
-        }
-      }
-
-      let uv2 = clamp(uv0 - step_uv, vec2<f32>(0.001), vec2<f32>(0.999));
-      let c2 = clamp(vec2<i32>(uv2 * dims_f), vec2<i32>(0), dims - vec2<i32>(1));
-      let d2 = load_depth_px(c2, dims);
-      if (d2 < 0.9999) {
-        let uv2_c = (vec2<f32>(c2) + 0.5) * inv_dims;
-        let v2 = reconstruct_view_pos(uv2_c, d2) - p0;
-        let len2 = length(v2);
-        if (len2 > 1e-4 && abs(v2.z) < thickness) {
-          let h_cos = dot(v2 / len2, view_dir);
-          let dist_ratio2 = min(len2 / radius, 1.0);
-          let falloff = 1.0 - dist_ratio2 * dist_ratio2;
-          max_c2 = max(max_c2, mix(-1.0, h_cos, falloff));
-        }
-      }
+      let step_px = 1.0 + (screen_radius - 1.0) * (frac * frac);
+      let step_uv = omega * step_px * inv_dims;
+      max_c1 = max(
+        max_c1,
+        sample_horizon_cos(coord, uv0 + step_uv, dims, dims_f, inv_dims, p0, view_dir, radius, thickness),
+      );
+      max_c2 = max(
+        max_c2,
+        sample_horizon_cos(coord, uv0 - step_uv, dims, dims_f, inv_dims, p0, view_dir, radius, thickness),
+      );
     }
 
     let h1 = n_angle + clamp(acos(clamp(max_c1, -1.0, 1.0)) - n_angle, -half_pi, half_pi);
@@ -217,7 +252,12 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
   }
 
   let raw_ao = clamp(visibility / f32(slice_count), 0.0, 1.0);
-  let shaped = clamp(pow(raw_ao, max(intensity, 0.01)), 0.0, 1.0);
+  var shaped = clamp(pow(raw_ao, max(intensity, 0.01)), 0.0, 1.0);
+  if (fade_dist > 0.0) {
+    let fade_radius = max(u_gtao.fade_params.y, 1e-4);
+    let fade_t = clamp((view_z - (fade_dist - fade_radius)) / fade_radius, 0.0, 1.0);
+    shaped = mix(shaped, 1.0, fade_t);
+  }
   return vec4<f32>(shaped, view_z, 0.0, 1.0);
 }
 `;
@@ -410,12 +450,68 @@ export interface GtaoPassConfig {
   readonly radius?: number | undefined;
   readonly thickness?: number | undefined;
   readonly intensity?: number | undefined;
+  readonly fadeDistance?: number | undefined;
+  readonly fadeRadius?: number | undefined;
   readonly sliceCount?: number | undefined;
   readonly stepsPerSide?: number | undefined;
   readonly temporalBlend?: number | undefined;
   readonly depthSensitivity?: number | undefined;
   readonly scale?: number | undefined;
   readonly normalEncoding?: GtaoNormalEncoding | undefined;
+}
+
+export const GTAO_HORIZON_UNIFORM_FLOATS = 40;
+
+export interface PackGtaoHorizonUniformsInput {
+  readonly proj?: Float32Array | undefined;
+  readonly view?: Float32Array | undefined;
+  readonly width: number;
+  readonly height: number;
+  readonly radius?: number | undefined;
+  readonly thickness?: number | undefined;
+  readonly intensity?: number | undefined;
+  readonly fadeDistance?: number | undefined;
+  readonly fadeRadius?: number | undefined;
+  readonly frameIndex?: number | undefined;
+  readonly useGBufferNormal: boolean;
+  readonly sliceCount?: number | undefined;
+  readonly stepsPerSide?: number | undefined;
+  readonly normalEncodingCode?: number | undefined;
+}
+
+/** Single-authority packer for `GtaoUniforms` (40 floats = 160 bytes). */
+export function packGtaoHorizonUniforms(
+  input: PackGtaoHorizonUniformsInput,
+  out: Float32Array,
+): Float32Array {
+  packViewUnprojectParams(input.proj, out, 0);
+  out[8] = input.fadeDistance !== undefined && input.fadeDistance > 0 ? input.fadeDistance : 0;
+  out[9] =
+    input.fadeRadius !== undefined && input.fadeRadius > 0
+      ? input.fadeRadius
+      : Math.max((input.fadeDistance ?? 0) * 0.25, 1e-4);
+  out[10] = 0;
+  out[11] = 0;
+  out[12] = input.radius ?? 0.65;
+  out[13] = input.thickness ?? 1.5;
+  out[14] = input.intensity ?? 1.25;
+  out[15] = input.frameIndex ?? 0;
+  const w = Math.max(1, input.width);
+  const h = Math.max(1, input.height);
+  out[16] = w;
+  out[17] = h;
+  out[18] = 1 / w;
+  out[19] = 1 / h;
+  out[20] = input.useGBufferNormal ? 1 : 0;
+  out[21] = input.sliceCount ?? 3;
+  out[22] = input.stepsPerSide ?? 4;
+  out[23] = input.normalEncodingCode ?? 0;
+  if (input.view !== undefined && input.view.length >= 16) {
+    out.set(input.view.subarray(0, 16), 24);
+  } else {
+    out.set(IDENTITY_MAT4, 24);
+  }
+  return out;
 }
 
 export interface InstallGtaoPassesOptions<TFrame> {
@@ -560,7 +656,7 @@ export function installGtaoPasses<TFrame>(
   if (!rawAoRes.ok) return rawAoRes;
   const rawAo = rawAoRes.value;
 
-  const horizonUboF32 = new Float32Array(44); // inv_proj(16) + 3 vec4(12) + view_mat(16) = 176 bytes
+  const horizonUboF32 = new Float32Array(GTAO_HORIZON_UNIFORM_FLOATS);
   const horizonUboBytes = new Uint8Array(horizonUboF32.buffer);
   let frameCounter = 0;
 
@@ -578,26 +674,26 @@ export function installGtaoPasses<TFrame>(
     ],
     prepare: (frame, res) => {
       const [w, h] = getScreenSize(frame);
-      invertProjectionMat4(getProjection?.(frame), horizonUboF32);
-      horizonUboF32[16] = config?.radius ?? 0.65;
-      horizonUboF32[17] = config?.thickness ?? 1.5;
-      horizonUboF32[18] = config?.intensity ?? 1.25;
-      horizonUboF32[19] = frameCounter;
-      horizonUboF32[20] = Math.max(1, Math.round(w * scale));
-      horizonUboF32[21] = Math.max(1, Math.round(h * scale));
-      horizonUboF32[22] = 0.1;
-      horizonUboF32[23] = 1000.0;
-      horizonUboF32[24] = normalTexture !== undefined ? 1 : 0;
-      horizonUboF32[25] = config?.sliceCount ?? 3;
-      horizonUboF32[26] = config?.stepsPerSide ?? 4;
-      horizonUboF32[27] = normalEncodingCode;
-      const viewMat = getView?.(frame);
-      if (viewMat !== undefined && viewMat.length >= 16) {
-        horizonUboF32.set(viewMat.subarray(0, 16), 28);
-      } else {
-        horizonUboF32.set(IDENTITY_MAT4, 28);
-      }
-      frameCounter = (frameCounter + 1) & 0x3fff;
+      packGtaoHorizonUniforms(
+        {
+          proj: getProjection?.(frame),
+          view: getView?.(frame),
+          width: Math.max(1, Math.round(w * scale)),
+          height: Math.max(1, Math.round(h * scale)),
+          radius: config?.radius,
+          thickness: config?.thickness,
+          intensity: config?.intensity,
+          fadeDistance: config?.fadeDistance,
+          fadeRadius: config?.fadeRadius,
+          frameIndex: options.historyPool !== undefined ? frameCounter : 0,
+          useGBufferNormal: normalTexture !== undefined,
+          sliceCount: config?.sliceCount,
+          stepsPerSide: config?.stepsPerSide,
+          normalEncodingCode,
+        },
+        horizonUboF32,
+      );
+      if (options.historyPool !== undefined) frameCounter = (frameCounter + 1) & 3;
 
       const uboSlice = res.writeUniform(horizonUboBytes);
       const b = res.beginBindingSet();

@@ -3,7 +3,10 @@ import { spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
-import { SDK_SOURCE_GIT_DEPENDENCIES, SDK_SOURCE_WASM } from '../forgeax/sdk-lib.mjs';
+import {
+  ENGINE_SOURCE_GIT_DEPENDENCIES,
+  ENGINE_SOURCE_WASM,
+} from '../forgeax/engine-package-lib.mjs';
 import { prepareEngineWithoutViewContent } from './engine-without-view-source.mjs';
 import { runViewSourceCommand } from './view-source-command.mjs';
 
@@ -52,7 +55,7 @@ try {
   }
   // Native prebuilds verify source identity even when their WASM is already prepared.
   const archive = resolve(scratch, '.native-source.tar');
-  for (const dependency of SDK_SOURCE_GIT_DEPENDENCIES) {
+  for (const dependency of ENGINE_SOURCE_GIT_DEPENDENCIES) {
     if (dependency === 'tools/view') continue;
     const entry = entries.find(
       (value) => value.startsWith('160000 ') && value.slice(value.indexOf('\t') + 1) === dependency,
@@ -72,7 +75,7 @@ try {
   await rm(archive);
   // Contributor builds carry these checked substrate inputs independently of View.
   // Source-built WASM packages restored from core-build may carry payloads in dist/ before pkg/ or wasm/ is mirrored.
-  for (const { root: owner, files } of SDK_SOURCE_WASM)
+  for (const { root: owner, files } of ENGINE_SOURCE_WASM)
     for (const file of files) {
       const destination = resolve(scratch, owner, file);
       await mkdir(dirname(destination), { recursive: true });

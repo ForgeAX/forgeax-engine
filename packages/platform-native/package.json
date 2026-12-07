@@ -21,6 +21,10 @@
       "types": "./dist/vite.d.ts",
       "import": "./dist/vite.mjs"
     },
+    "./web-compat": {
+      "types": "./dist/web-compat.d.ts",
+      "import": "./dist/web-compat.mjs"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -36,6 +40,7 @@
   },
   "dependencies": {
     "@forgeax/engine-codec": "workspace:*",
+    "@forgeax/engine-input": "workspace:*",
     "@forgeax/engine-native-runtime": "workspace:*",
     "@forgeax/engine-platform": "workspace:*",
     "@forgeax/engine-render-kernel": "workspace:*",

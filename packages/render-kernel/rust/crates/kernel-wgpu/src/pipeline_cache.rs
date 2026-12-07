@@ -20,19 +20,12 @@ pub fn set_pipeline_cache_dir(dir: Option<PathBuf>) {
     *guard = dir.filter(|p| !p.as_os_str().is_empty());
 }
 
-/// Resolves the active pipeline cache directory from the host-configured directory or
-/// the `FORGEAX_PIPELINE_CACHE_DIR` environment variable fallback.
+/// The pipeline cache directory the host configured, if any.
 pub fn resolve_pipeline_cache_dir() -> Option<PathBuf> {
-    if let Some(dir) = PIPELINE_CACHE_DIR
+    PIPELINE_CACHE_DIR
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-    {
-        return Some(dir);
-    }
-    std::env::var_os("FORGEAX_PIPELINE_CACHE_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
 }
 
 fn write_cache_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

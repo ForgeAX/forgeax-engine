@@ -5917,7 +5917,6 @@
       "name": "@forgeax/engine-codec",
       "version": "0.0.0",
       "dependencies": {
-        "@bokuweb/zstd-wasm": "0.0.27",
         "@forgeax/engine-types": "workspace:*",
         "@hpcc-js/wasm-zstd": "1.17.0",
         "@noble/hashes": "^2.2.0",
@@ -6047,12 +6046,10 @@
         "import-meta-resolve": "4.2.0",
         "jiti": "1.21.7",
         "magic-string": "0.30.21",
-        "node-web-audio-api": "2.2.0",
         "parse5": "7.3.0",
         "playwright": "1.63.0",
         "typescript": "6.0.3",
         "vite": "8.3.5",
-        "vitest": "4.1.12",
         "ws": "^8.23.1",
         "yaml": "^2.9.0",
       },
@@ -6065,7 +6062,17 @@
         "@forgeax/engine-vfx-render": "workspace:*",
         "@types/node": "^20.14.0",
         "@types/ws": "^8.18.1",
+        "node-web-audio-api": "2.2.0",
+        "vitest": "4.1.12",
       },
+      "peerDependencies": {
+        "node-web-audio-api": "2.2.0",
+        "vitest": "4.1.12",
+      },
+      "optionalPeers": [
+        "node-web-audio-api",
+        "vitest",
+      ],
     },
     "packages/ecs": {
       "name": "@forgeax/engine-ecs",
@@ -6579,6 +6586,7 @@
       "version": "0.0.0",
       "dependencies": {
         "@forgeax/engine-codec": "workspace:*",
+        "@forgeax/engine-input": "workspace:*",
         "@forgeax/engine-native-runtime": "workspace:*",
         "@forgeax/engine-platform": "workspace:*",
         "@forgeax/engine-render-kernel": "workspace:*",
@@ -7674,8 +7682,6 @@
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@2.4.14", "", { "os": "win32", "cpu": "x64" }, "sha512-WL0EG5qE+EAKomGXbf2g6VnSKJhTL3tXC0QRzWRwA5VpjxNYa6H4P7ZWfymbGE4IhZZQi1KXQ2R0YjwInmz2fA=="],
 
     "@blazediff/core": ["@blazediff/core@1.9.1", "", {}, "sha512-ehg3jIkYKulZh+8om/O25vkvSsXXwC+skXmyA87FFx6A/45eqOkZsBltMw/TVteb0mloiGT8oGRTcjRAz66zaA=="],
-
-    "@bokuweb/zstd-wasm": ["@bokuweb/zstd-wasm@0.0.27", "", {}, "sha512-GDm2uOTK3ESjnYmSeLQifJnBsRCWajKLvN32D2ZcQaaCIJI/Hse9s74f7APXjHit95S10UImsRGkTsbwHmrtmg=="],
 
     "@cfworker/json-schema": ["@cfworker/json-schema@4.1.1", "", {}, "sha512-gAmrUZSGtKc3AiBL71iNWxDsyUC5uMaKKGdvzYsBoTW/xi42JQHl7eKV2OYzCUqvc+D2RCcf7EXY2iCyFIk6og=="],
 

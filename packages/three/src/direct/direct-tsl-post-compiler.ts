@@ -8,7 +8,6 @@ import { getCurrentStack, setCurrentStack } from 'three/src/nodes/tsl/TSLCore.js
 import {
   type Camera,
   type Mesh,
-  NoColorSpace,
   NoToneMapping,
   type Object3D,
   SRGBColorSpace,
@@ -19,6 +18,7 @@ import {
 } from 'three/src/Three.Core.js';
 import { renderOutput, vec4 } from 'three/src/Three.TSL.js';
 import { type DirectCompatibilityLedger, describeThreeOwner } from './direct-compat-ledger';
+import type { TslBloomNodeLike } from './direct-tsl-bloom';
 import {
   type CompiledWgslSceneDraw,
   compileSceneMeshWithWgslBuilder,
@@ -37,7 +37,11 @@ export type TslPostTextureSource =
   | { readonly kind: 'gbuf-metalrough' }
   | { readonly kind: 'gbuf-roughness' }
   | { readonly kind: 'rtt'; readonly passIndex: number }
-  | { readonly kind: 'external-texture'; readonly texture: Texture }
+  | {
+      readonly kind: 'external-texture';
+      readonly texture: Texture;
+      readonly textureNode?: { readonly value?: Texture } | undefined;
+    }
   | { readonly kind: 'zero' };
 
 export interface TslPostTextureBinding {
@@ -119,6 +123,16 @@ export type TslPostPassPlan =
       readonly intensity?: number | undefined;
       readonly inputs: readonly TslPostTextureSource[];
       readonly usesDepth: true;
+    }
+  | {
+      readonly kind: 'builtin-bloom';
+      readonly name: string;
+      readonly scale: number;
+      readonly format: 'hdr' | 'output';
+      readonly input: TslPostTextureSource;
+      readonly bloomNode: TslBloomNodeLike;
+      readonly inputs: readonly TslPostTextureSource[];
+      readonly usesDepth: false;
     };
 
 export interface DirectTslPostGraphPlan {
@@ -139,6 +153,7 @@ interface PostNodeLike {
   readonly isGTAONode?: boolean;
   readonly isSMAANode?: boolean;
   readonly isFXAANode?: boolean;
+  readonly isBloomNode?: boolean;
   readonly isShaderCallNodeInternal?: boolean;
   readonly constructor?: { readonly type?: string; readonly name?: string };
   readonly textureName?: string;
@@ -160,6 +175,8 @@ interface PostNodeLike {
   readonly _denoiseRenderTarget?: { readonly texture?: Texture };
   /** @internal */
   readonly _renderTarget?: { readonly texture?: Texture };
+  /** @internal */
+  readonly _renderTargetsHorizontal?: readonly { readonly texture?: Texture }[];
   readonly value?: unknown;
   readonly node?: unknown;
   readonly colorNode?: unknown;
@@ -274,6 +291,10 @@ function isDenoiseNode(node: PostNodeLike): boolean {
   return nodeTypeName(node) === 'DenoiseNode';
 }
 
+function isBloomNode(node: PostNodeLike): boolean {
+  return node.isBloomNode === true || nodeTypeName(node) === 'BloomNode';
+}
+
 interface PassCompilerState {
   primaryPass: PostNodeLike | undefined;
   primaryScale: number;
@@ -285,6 +306,7 @@ interface PassCompilerState {
   readonly rttByTexture: Map<Texture, PostNodeLike>;
   readonly aoByTexture: Map<Texture, PostNodeLike>;
   readonly smaaByTexture: Map<Texture, PostNodeLike>;
+  readonly bloomByTexture: Map<Texture, PostNodeLike>;
   readonly passByTexture: Map<
     Texture,
     {
@@ -360,6 +382,14 @@ function registerPassNodeTextures(state: PassCompilerState, node: PostNodeLike):
   if (isSmaaOrFxaaNode(node)) {
     const tex = node._renderTarget?.texture ?? node.renderTarget?.texture;
     if (tex != null) state.smaaByTexture.set(tex, node);
+    return;
+  }
+  if (isBloomNode(node)) {
+    const tex =
+      node._renderTargetsHorizontal?.[0]?.texture ??
+      node._renderTarget?.texture ??
+      node.renderTarget?.texture;
+    if (tex != null) state.bloomByTexture.set(tex, node);
   }
 }
 
@@ -991,10 +1021,15 @@ function resolveOwnerPassSource(
   if (ownerPass.isRTTNode === true) return ensureRttPass(ownerPass, state);
   if (isAoNode(ownerPass) || isDenoiseNode(ownerPass)) return ensureAoPass(ownerPass, state);
   if (isSmaaOrFxaaNode(ownerPass)) return ensureSmaaUpstream(ownerPass, state);
+  if (isBloomNode(ownerPass)) return ensureBloomPass(ownerPass, state);
   return undefined;
 }
 
-function resolveTextureRefSource(tex: Texture, state: PassCompilerState): TslPostTextureSource {
+function resolveTextureRefSource(
+  tex: Texture,
+  state: PassCompilerState,
+  texNode?: PostNodeLike | null,
+): TslPostTextureSource {
   const passHit = state.passByTexture.get(tex);
   if (passHit !== undefined) {
     if (passHit.pass === state.primaryPass) {
@@ -1013,7 +1048,13 @@ function resolveTextureRefSource(tex: Texture, state: PassCompilerState): TslPos
   if (aoHit !== undefined) return ensureAoPass(aoHit, state);
   const smaaHit = state.smaaByTexture.get(tex);
   if (smaaHit !== undefined) return ensureSmaaUpstream(smaaHit, state);
-  return { kind: 'external-texture', texture: tex };
+  const bloomHit = state.bloomByTexture.get(tex);
+  if (bloomHit !== undefined) return ensureBloomPass(bloomHit, state);
+  return {
+    kind: 'external-texture',
+    texture: tex,
+    ...(texNode != null ? { textureNode: texNode as { readonly value?: Texture } } : {}),
+  };
 }
 
 function resolveBindingTextureSource(
@@ -1032,8 +1073,57 @@ function resolveBindingTextureSource(
   if (texNode != null && (isAoNode(texNode) || isDenoiseNode(texNode))) {
     return ensureAoPass(texNode, state);
   }
-  if (tex !== undefined) return resolveTextureRefSource(tex, state);
+  if (texNode != null && isBloomNode(texNode)) return ensureBloomPass(texNode, state);
+  if (tex !== undefined) return resolveTextureRefSource(tex, state, texNode);
   return { kind: 'zero' };
+}
+
+function resolveBloomInputSource(
+  bloomNode: PostNodeLike,
+  state: PassCompilerState,
+): TslPostTextureSource {
+  const rawInput = bloomNode.inputNode as PostNodeLike | null | undefined;
+  if (rawInput == null || typeof rawInput !== 'object') return { kind: 'scene-color' };
+  if (rawInput.isRTTNode === true) return ensureRttPass(rawInput, state);
+  if (rawInput.isPassTextureNode === true) {
+    const owner = rawInput.passNode as PostNodeLike | null | undefined;
+    if (owner != null && typeof owner === 'object') {
+      const owned = resolveOwnerPassSource(owner, rawInput, undefined, state);
+      if (owned !== undefined) return owned;
+    }
+  }
+  if (rawInput.isPassNode === true && rawInput === state.primaryPass) {
+    return { kind: 'scene-color' };
+  }
+  const srcIdx = compilePassNode(
+    rawInput,
+    `tsl-post-bloom-src-${state.passes.length}`,
+    1,
+    'hdr',
+    false,
+    state,
+  );
+  return { kind: 'rtt', passIndex: srcIdx };
+}
+
+function ensureBloomPass(bloomNode: PostNodeLike, state: PassCompilerState): TslPostTextureSource {
+  const existing = state.compiledPassIndex.get(bloomNode);
+  if (existing !== undefined) return { kind: 'rtt', passIndex: existing };
+  const input = resolveBloomInputSource(bloomNode, state);
+  const scale = readNodeScale(bloomNode);
+  const idx = state.passes.length;
+  state.passes.push({
+    kind: 'builtin-bloom',
+    name: `tsl-post-bloom-${idx}`,
+    scale,
+    format: 'hdr',
+    input,
+    bloomNode: bloomNode as unknown as TslBloomNodeLike,
+    inputs: [input],
+    usesDepth: false,
+  });
+  state.compiledPassIndex.set(bloomNode, idx);
+  return { kind: 'rtt', passIndex: idx };
 }
 
 function ensureSmaaUpstream(
@@ -1162,7 +1252,10 @@ function compilePassNode(
     throw new Error('Missing primary PassNode scene/camera in RenderPipeline');
   }
 
-  const targetColorSpace = applyOutputTransform ? SRGBColorSpace : NoColorSpace;
+  // Mirror Three.js RenderPipeline._updateContext(): outputColorTransform=false only skips the
+  // outer automatic renderOutput() wrap; context outputColorSpace stays SRGBColorSpace so any
+  // explicit .renderOutput() node inside the graph still performs Linear->sRGB encoding.
+  const targetColorSpace = SRGBColorSpace;
   const wrappedRoot = applyOutputTransform
     ? renderOutput(rootNode as never, state.toneMapping ?? NoToneMapping, SRGBColorSpace)
     : vec4(rootNode as never);
@@ -1242,6 +1335,7 @@ export function compileDirectTslPostGraph(
     rttByTexture: new Map(),
     aoByTexture: new Map(),
     smaaByTexture: new Map(),
+    bloomByTexture: new Map(),
     passByTexture: new Map(),
     toneMapping,
     ledger,
@@ -1273,7 +1367,7 @@ export function compileDirectTslPostGraph(
         ? `${p.name}:${p.kind}:${p.scale}:${p.format}:${p.draws.length}`
         : p.kind === 'builtin-mrt-remap'
           ? `${p.name}:${p.kind}:${p.channelKey}`
-          : p.kind === 'builtin-smaa' || p.kind === 'builtin-gtao'
+          : p.kind === 'builtin-smaa' || p.kind === 'builtin-gtao' || p.kind === 'builtin-bloom'
             ? `${p.name}:${p.kind}:${p.scale}:${p.format}`
             : `${p.name}:${p.kind}:${p.scale}:${p.format}:${p.wgsl.length}`,
     )

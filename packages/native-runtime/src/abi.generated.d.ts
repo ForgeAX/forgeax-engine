@@ -1,12 +1,13 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x495b29960caa1f3b
+// ABI_HASH: 0x109ca7a77bd3d621
 
 export interface ForgeaxNativeCAbiHost {
   readonly abiVersion: number;
   readonly abiHash: bigint;
   readonly runtimeVersion: () => string;
   readonly runtimeFeaturesJson: () => string;
+  readonly runtimeConfigure?: (configJson: string) => void;
   readonly kernelCreate?: (maxInFlight: number, windowOptionsJson: string) => bigint;
   readonly kernelCreateOffscreen?: (kernel: bigint) => bigint;
   readonly kernelImportOffscreenTexture?: (
@@ -15,7 +16,7 @@ export interface ForgeaxNativeCAbiHost {
     texture: number,
   ) => number;
   readonly kernelDispose?: (kernel: bigint) => void;
-  readonly kernelPollWindowEventsJson?: (kernel: bigint) => string;
+  readonly kernelPollWindowEvents?: (kernel: bigint) => Uint8Array;
   readonly kernelResizeWindow?: (kernel: bigint, width: number, height: number) => void;
   readonly kernelWindowFactsJson?: (kernel: bigint) => string;
   readonly kernelSetWindowFullscreen?: (kernel: bigint, enabled: boolean) => boolean;

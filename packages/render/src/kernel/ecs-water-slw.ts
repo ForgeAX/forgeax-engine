@@ -23,7 +23,21 @@ import { type CookedGerstnerWave, cookGerstnerWaveSet } from '@forgeax/engine-wa
 import { writePoseMatrixAt } from './ecs-extract';
 
 export const MAX_KERNEL_GERSTNER_WAVES = 16;
-export const WATER_SLW_EXTRA_VEC4_COUNT = 10 + MAX_KERNEL_GERSTNER_WAVES * 2;
+/** First of the two fluid-field vectors: grid (centre x, z, 1 / extent x, z), then x = active. */
+export const WATER_SLW_FLUID_VEC4 = 10 + MAX_KERNEL_GERSTNER_WAVES * 2;
+/** Ocean patch field: (1 / tile length m, normal strength, active, 0). */
+export const WATER_SLW_OCEAN_VEC4 = WATER_SLW_FLUID_VEC4 + 2;
+/** Bed: x = the body's level minus the level the bed's depths are measured from, m. */
+export const WATER_SLW_BED_VEC4 = WATER_SLW_OCEAN_VEC4 + 1;
+/**
+ * Ocean patch anchor: xy = where the field's first texel corner lies, in tile lengths; z = 1
+ * when the field's height also moves the surface; w = 1 for a field with a place in the world,
+ * which is not there outside its domain, and 2 when that field's foam is bound too.
+ */
+export const WATER_SLW_OCEAN_ORIGIN_VEC4 = WATER_SLW_BED_VEC4 + 1;
+/** Tiled normal detail field: (1 / tile length m, normal strength, active, 0). */
+export const WATER_SLW_OCEAN_DETAIL_VEC4 = WATER_SLW_OCEAN_ORIGIN_VEC4 + 1;
+export const WATER_SLW_EXTRA_VEC4_COUNT = WATER_SLW_OCEAN_DETAIL_VEC4 + 1;
 export const WATER_DEFAULT_FOAM_TEX_KEY = 'ecs.water:default-porous-foam';
 export const WATER_DEFAULT_NORMAL_TEX_KEY = 'ecs.water:default-ripple-normal';
 export const WATER_DEFAULT_BATHY_TEX_KEY = 'ecs.water:default-bathymetry';
@@ -36,6 +50,14 @@ export const WATER_BATHYMETRY_LAYOUT: readonly KernelCustomMaterialLayoutEntry[]
   { binding: 5, visibility: 'fragment', kind: 'texture-2d' },
   { binding: 6, visibility: 'fragment', kind: 'texture-2d' },
   { binding: 7, visibility: 'vertex-fragment', kind: 'texture-2d' },
+  // Fluid simulation field: R height in meters, G foam, BA surface slope.
+  { binding: 8, visibility: 'vertex-fragment', kind: 'texture-2d' },
+  // World ocean patch field: RGB +Y-up normal, A height in meters.
+  { binding: 9, visibility: 'vertex-fragment', kind: 'texture-2d' },
+  // Foam of a World ocean patch field that has a place in the world: R in [0, 1].
+  { binding: 10, visibility: 'fragment', kind: 'texture-2d' },
+  // Tiled normal detail field of a World ocean patch: RGB +Y-up normal.
+  { binding: 11, visibility: 'fragment', kind: 'texture-2d' },
 ];
 
 export interface WaterRegistryLike {
@@ -504,11 +526,72 @@ export function packWaterSlwUniforms(
     readonly waves: readonly CookedGerstnerWave[];
     readonly depthMaskM: number;
     readonly matAsset: MaterialAsset | undefined;
-    readonly bathy: BakedWaterBathymetry | undefined;
+    /** Where the bed texture lies in the world. */
+    readonly bathy:
+      | Pick<BakedWaterBathymetry, 'minX' | 'minZ' | 'invSpanX' | 'invSpanZ'>
+      | undefined;
+    /** The body's level minus the level the bed's depths are measured from, m. */
+    readonly bedLevelOffsetM?: number | undefined;
     readonly farBounds: readonly [number, number, number, number];
+    /** The body's fluid simulation field, when one is running. */
+    readonly fluid?:
+      | {
+          readonly centerXZ: readonly [number, number];
+          readonly extentXZ: readonly [number, number];
+        }
+      | undefined;
+    /** The World ocean patch field, when the body's material reads it. */
+    readonly ocean?:
+      | {
+          readonly tileLengthM: number;
+          readonly normalStrength: number;
+          /** World position of the corner of the field's first texel. Omitted: the world origin. */
+          readonly originXZ?: readonly [number, number] | undefined;
+          /** The field's height raises the surface. Omitted: only a field with an origin does. */
+          readonly displaces?: boolean | undefined;
+          /** The patch's foam texture is bound. */
+          readonly foam?: boolean | undefined;
+        }
+      | undefined;
+    /** A tiled normal detail field beside it, when the material's `NormalDetailTex` names one. */
+    readonly oceanDetail?:
+      | { readonly tileLengthM: number; readonly normalStrength: number }
+      | undefined;
   },
 ): void {
   out.fill(0);
+  out[WATER_SLW_BED_VEC4 * 4] = input.bedLevelOffsetM ?? 0;
+  if (input.ocean !== undefined) {
+    const at = WATER_SLW_OCEAN_VEC4 * 4;
+    out[at] = 1 / Math.max(input.ocean.tileLengthM, 1e-6);
+    out[at + 1] = input.ocean.normalStrength;
+    out[at + 2] = 1;
+    const origin = input.ocean.originXZ;
+    if (origin !== undefined) {
+      // Not wrapped: the shader also tells from it where the field ends.
+      out[WATER_SLW_OCEAN_ORIGIN_VEC4 * 4] = origin[0] * (out[at] as number);
+      out[WATER_SLW_OCEAN_ORIGIN_VEC4 * 4 + 1] = origin[1] * (out[at] as number);
+    }
+    if (input.ocean.displaces ?? origin !== undefined) {
+      out[WATER_SLW_OCEAN_ORIGIN_VEC4 * 4 + 2] = 1;
+    }
+    if (origin !== undefined)
+      out[WATER_SLW_OCEAN_ORIGIN_VEC4 * 4 + 3] = input.ocean.foam === true ? 2 : 1;
+  }
+  if (input.oceanDetail !== undefined) {
+    const at = WATER_SLW_OCEAN_DETAIL_VEC4 * 4;
+    out[at] = 1 / Math.max(input.oceanDetail.tileLengthM, 1e-6);
+    out[at + 1] = input.oceanDetail.normalStrength;
+    out[at + 2] = 1;
+  }
+  if (input.fluid !== undefined) {
+    const at = WATER_SLW_FLUID_VEC4 * 4;
+    out[at] = input.fluid.centerXZ[0];
+    out[at + 1] = input.fluid.centerXZ[1];
+    out[at + 2] = 1 / Math.max(input.fluid.extentXZ[0], 1e-6);
+    out[at + 3] = 1 / Math.max(input.fluid.extentXZ[1], 1e-6);
+    out[at + 4] = 1;
+  }
   const v = input.matAsset?.values ?? {};
   const abs = readVec3(v, 'absorptionPerM', [0.38, 0.085, 0.032]);
   const scat = readVec3(v, 'scatteringPerM', [0.025, 0.055, 0.068]);
@@ -589,6 +672,117 @@ export function packWaterSlwUniforms(
 
 export function buildWaterSlw4BglShader(): string {
   const helperWgsl = /* wgsl */ `
+// Height (m), foam and slope (x, z) of the body's fluid simulation at a world position, faded to
+// nothing at the edge of its grid. Zero when the body has no simulation.
+fn _slw_fluid(world_xz: vec2<f32>) -> vec4<f32> {
+  let grid = u_mat.extra[${WATER_SLW_FLUID_VEC4}u];
+  if (u_mat.extra[${WATER_SLW_FLUID_VEC4 + 1}u].x < 0.5) {
+    return vec4<f32>(0.0);
+  }
+  let uv = (world_xz - grid.xy) * grid.zw + vec2<f32>(0.5);
+  if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0) {
+    return vec4<f32>(0.0);
+  }
+  let dims = vec2<i32>(textureDimensions(t_water_fluid, 0));
+  let last = dims - vec2<i32>(1);
+  let pos = uv * vec2<f32>(dims) - vec2<f32>(0.5);
+  let base = vec2<i32>(floor(pos));
+  let fr = pos - floor(pos);
+  let a = textureLoad(t_water_fluid, clamp(base, vec2<i32>(0), last), 0);
+  let b = textureLoad(t_water_fluid, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last), 0);
+  let c = textureLoad(t_water_fluid, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last), 0);
+  let d = textureLoad(t_water_fluid, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last), 0);
+  let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+  return mix(mix(a, b, fr.x), mix(c, d, fr.x), fr.y) * smoothstep(0.0, 0.05, edge);
+}
+
+// Slope contribution (x, z) of the World ocean patch at a world position: the field tiles, so
+// its texels wrap. Zero when the body's material does not read the patch.
+// A field with a place in the world is not there outside its domain.
+fn _slw_ocean_outside(world_xz: vec2<f32>) -> bool {
+  let origin = u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u];
+  let at = world_xz * u_mat.extra[${WATER_SLW_OCEAN_VEC4}u].x - origin.xy;
+  return origin.w > 0.5 && (any(at < vec2<f32>(0.0)) || any(at > vec2<f32>(1.0)));
+}
+
+fn _slw_ocean(world_xz: vec2<f32>) -> vec2<f32> {
+  let field = u_mat.extra[${WATER_SLW_OCEAN_VEC4}u];
+  if (field.z < 0.5 || _slw_ocean_outside(world_xz)) {
+    return vec2<f32>(0.0);
+  }
+  let dims = vec2<i32>(textureDimensions(t_water_ocean, 0));
+  let origin = u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u].xy;
+  let pos = fract(world_xz * field.x - origin) * vec2<f32>(dims) - vec2<f32>(0.5);
+  let fr = pos - floor(pos);
+  let a = ((vec2<i32>(floor(pos)) % dims) + dims) % dims;
+  let b = (a + vec2<i32>(1)) % dims;
+  let n = normalize(mix(
+    mix(textureLoad(t_water_ocean, a, 0).xyz, textureLoad(t_water_ocean, vec2<i32>(b.x, a.y), 0).xyz, fr.x),
+    mix(textureLoad(t_water_ocean, vec2<i32>(a.x, b.y), 0).xyz, textureLoad(t_water_ocean, b, 0).xyz, fr.x),
+    fr.y,
+  ));
+  return n.xz / max(n.y, 0.05) * field.y;
+}
+
+// What the tiled normal detail field adds to the normal at a world position, as the authored
+// water surface composes it (base + detail - up); zero when none is bound.
+fn _slw_ocean_detail(world_xz: vec2<f32>) -> vec2<f32> {
+  let field = u_mat.extra[${WATER_SLW_OCEAN_DETAIL_VEC4}u];
+  if (field.z < 0.5) {
+    return vec2<f32>(0.0);
+  }
+  let dims = vec2<i32>(textureDimensions(t_water_ocean_detail, 0));
+  let pos = fract(world_xz * field.x) * vec2<f32>(dims) - vec2<f32>(0.5);
+  let fr = pos - floor(pos);
+  let a = ((vec2<i32>(floor(pos)) % dims) + dims) % dims;
+  let b = (a + vec2<i32>(1)) % dims;
+  let n = normalize(mix(
+    mix(textureLoad(t_water_ocean_detail, a, 0).xyz, textureLoad(t_water_ocean_detail, vec2<i32>(b.x, a.y), 0).xyz, fr.x),
+    mix(textureLoad(t_water_ocean_detail, vec2<i32>(a.x, b.y), 0).xyz, textureLoad(t_water_ocean_detail, b, 0).xyz, fr.x),
+    fr.y,
+  ));
+  return n.xz * field.y;
+}
+
+// Foam in [0, 1] of a World ocean patch at a world position; zero when none is bound.
+fn _slw_ocean_foam(world_xz: vec2<f32>) -> f32 {
+  let field = u_mat.extra[${WATER_SLW_OCEAN_VEC4}u];
+  let origin = u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u];
+  if (field.z < 0.5 || origin.w < 1.5 || _slw_ocean_outside(world_xz)) {
+    return 0.0;
+  }
+  let dims = vec2<i32>(textureDimensions(t_water_ocean_foam, 0));
+  let pos = fract(world_xz * field.x - origin.xy) * vec2<f32>(dims) - vec2<f32>(0.5);
+  let fr = pos - floor(pos);
+  let a = ((vec2<i32>(floor(pos)) % dims) + dims) % dims;
+  let b = (a + vec2<i32>(1)) % dims;
+  return mix(
+    mix(textureLoad(t_water_ocean_foam, a, 0).x, textureLoad(t_water_ocean_foam, vec2<i32>(b.x, a.y), 0).x, fr.x),
+    mix(textureLoad(t_water_ocean_foam, vec2<i32>(a.x, b.y), 0).x, textureLoad(t_water_ocean_foam, b, 0).x, fr.x),
+    fr.y,
+  );
+}
+
+// Height in meters of a World ocean patch field that raises the surface: a field with a place
+// in the world, or a tiled one whose material asks for displacement. Zero otherwise.
+fn _slw_ocean_height(world_xz: vec2<f32>) -> f32 {
+  let field = u_mat.extra[${WATER_SLW_OCEAN_VEC4}u];
+  let origin = u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u];
+  if (field.z < 0.5 || origin.z < 0.5 || _slw_ocean_outside(world_xz)) {
+    return 0.0;
+  }
+  let dims = vec2<i32>(textureDimensions(t_water_ocean, 0));
+  let pos = fract(world_xz * field.x - origin.xy) * vec2<f32>(dims) - vec2<f32>(0.5);
+  let fr = pos - floor(pos);
+  let a = ((vec2<i32>(floor(pos)) % dims) + dims) % dims;
+  let b = (a + vec2<i32>(1)) % dims;
+  return mix(
+    mix(textureLoad(t_water_ocean, a, 0).w, textureLoad(t_water_ocean, vec2<i32>(b.x, a.y), 0).w, fr.x),
+    mix(textureLoad(t_water_ocean, vec2<i32>(a.x, b.y), 0).w, textureLoad(t_water_ocean, b, 0).w, fr.x),
+    fr.y,
+  );
+}
+
 fn _slw_decode_bathy(s: vec4<f32>, fallback_depth: f32) -> f32 {
   if (s.b < 0.5) {
     return fallback_depth;
@@ -596,7 +790,7 @@ fn _slw_decode_bathy(s: vec4<f32>, fallback_depth: f32) -> f32 {
   let macro_d = s.r * 64.0 - 4.0;
   let shore_d = s.g * 6.0 - 1.0;
   let use_shore = smoothstep(4.5, 3.0, macro_d);
-  return mix(macro_d, shore_d, use_shore);
+  return mix(macro_d, shore_d, use_shore) + u_mat.extra[${WATER_SLW_BED_VEC4}u].x;
 }
 
 fn _slw_sample_signed_depth_vs(world_xz: vec2<f32>, fallback_depth: f32) -> f32 {
@@ -698,6 +892,7 @@ fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
     0.5 * (_w_hgrad.x + _w_hgrad.z + length(vec2<f32>(_w_hgrad.x - _w_hgrad.z, 2.0 * _w_hgrad.y))),
   );
   local_pos = local_pos + _w_disp;
+  local_pos.y = local_pos.y + _slw_fluid(_w_world_base.xz).x + _slw_ocean_height(_w_world_base.xz);
   local_n = normalize(vec3<f32>(_w_wn.x, max(1.0 - _w_wn.y, 0.15), _w_wn.z));
 `;
 
@@ -730,7 +925,13 @@ fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
   let _slw_n_str = mix(u_mat.extra[5].z, u_mat.extra[5].w, _slw_far_blend) * smoothstep(0.0, 0.35, _slw_depth + 0.05);
   let _slw_rip_xy = mix((_slw_n1.xy + _slw_n2.xy) * 0.5, _slw_nf.xy, _slw_far_blend) * _slw_n_str;
   let _slw_macro_n = select(-raw_n, raw_n, is_front);
-  n = normalize(vec3<f32>(_slw_macro_n.x + _slw_rip_xy.x, _slw_macro_n.y, _slw_macro_n.z + _slw_rip_xy.y));
+  let _slw_fluid_s = _slw_fluid(in.world_pos.xz);
+  let _slw_ocean_s = _slw_ocean(in.world_pos.xz) + _slw_ocean_detail(in.world_pos.xz);
+  n = normalize(vec3<f32>(
+    _slw_macro_n.x + _slw_rip_xy.x - _slw_fluid_s.z + _slw_ocean_s.x,
+    _slw_macro_n.y,
+    _slw_macro_n.z + _slw_rip_xy.y - _slw_fluid_s.w + _slw_ocean_s.y,
+  ));
 
   let _slw_ndotv = clamp(dot(n, _slw_v), 0.02, 1.0);
   let _slw_ior = max(u_mat.extra[2].w, 1.01);
@@ -765,7 +966,11 @@ fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
   let _slw_crest_min = u_mat.extra[7].y;
   let _slw_crest_rng = max(u_mat.extra[7].z, 0.05);
   let _slw_crest_mask = smoothstep(_slw_crest_min, _slw_crest_min + _slw_crest_rng, in.water_meta.x) * u_mat.extra[7].x;
-  let _slw_foam_drive = clamp(max(_slw_shore_mask, _slw_crest_mask), 0.0, 1.0);
+  let _slw_foam_drive = clamp(
+    max(max(max(_slw_shore_mask, _slw_crest_mask), _slw_fluid_s.y), _slw_ocean_foam(in.world_pos.xz)),
+    0.0,
+    1.0,
+  );
   let _slw_foam_cov = clamp(smoothstep(1.0 - _slw_foam_drive * 0.92, 1.0, _slw_porous + _slw_foam_drive * 0.38) * _slw_foam_drive, 0.0, 0.92) * _slw_meniscus;
 
   let _slw_fn_raw = textureSampleLevel(t_emissive, s_albedo, _slw_fuv1 * 1.5, 0.0).xyz * 2.0 - vec3<f32>(1.0);
@@ -830,7 +1035,8 @@ fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
   return buildKernel4BglCustomSurfaceWgsl({
     skinned: false,
     extraVec4Count: WATER_SLW_EXTRA_VEC4_COUNT,
-    extraGroup1BindingsWgsl: '@group(1) @binding(7) var t_water_bathy: texture_2d<f32>;',
+    extraGroup1BindingsWgsl:
+      '@group(1) @binding(7) var t_water_bathy: texture_2d<f32>;\n@group(1) @binding(8) var t_water_fluid: texture_2d<f32>;\n@group(1) @binding(9) var t_water_ocean: texture_2d<f32>;\n@group(1) @binding(10) var t_water_ocean_foam: texture_2d<f32>;\n@group(1) @binding(11) var t_water_ocean_detail: texture_2d<f32>;',
     helperWgsl,
     vsDeformWgsl,
     extraVaryings: [{ name: 'water_meta', type: 'vec4<f32>' }],

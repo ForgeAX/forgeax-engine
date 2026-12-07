@@ -84,7 +84,7 @@ export const hud: Plugin.Object<{}> = {
 
 ## 视觉自查
 
-每次 light/material/fog/camera 编辑后，用 `forgeax dev look --hide-ui true --json` 做 look-dev：对正在运行的 `dev start --headless true` 耗时数秒，等待编辑，仅标记 renderer error 或 flat frame，PNG 由你判断。`project play` 只用于玩法验收。无运行 owner、仅看场景时用 `forgeax asset preview --kind scene --guid <guid> --json`，通过创作相机渲染 SceneAsset。首次查看及交付前打开 PNG，对每项用一句话作答，任何“否”均修复再看：
+每次 light/material/fog/camera 编辑后，用 `forgeax dev look --hide-ui true --json` 做 look-dev：对正在运行的 `dev start --headless true` 耗时数秒，等待编辑并返回 PNG，画面由你判断。`project play` 只用于玩法验收。无运行 owner、仅看场景时用 `forgeax asset preview --kind scene --guid <guid> --json`，通过创作相机渲染 SceneAsset。首次查看及交付前打开 PNG，对每项用一句话作答，任何“否”均修复再看：
 
 1. 亮度：是否符合目标时段，白天明亮、夜晚暗而有受光区域，没有爆白或死黑？使用 `--hide-ui true` 判断，菜单遮罩会压暗并掩盖问题。
 2. 饱和度：是否达到目标鲜艳程度？发灰发白常来自主体前的雾、冷色 `Skylight` fill 或 AgX。

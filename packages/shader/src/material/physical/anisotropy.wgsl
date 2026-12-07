@@ -21,8 +21,9 @@ fn prepareAnisotropicLobe(
   }
   let t = projected * inverseSqrt(lengthSquared);
   let b = cross(normal, t) * select(-1.0, 1.0, tangent.w >= 0.0);
-  let c = cos(rotation);
-  let s = sin(rotation);
+  let rotationPeriodic = rotation - floor(rotation * (1.0 / 3.14159265) + 0.25) * 3.14159265;
+  let c = cos(rotationPeriodic);
+  let s = sin(rotationPeriodic);
   let rotated = vec2<f32>(c * direction.x - s * direction.y, s * direction.x + c * direction.y);
   let axis = normalize(t * rotated.x + b * rotated.y);
   let otherAxis = cross(normal, axis);

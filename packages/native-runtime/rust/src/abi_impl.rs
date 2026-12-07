@@ -50,6 +50,10 @@ pub fn runtime_version() -> Result<String, String> {
     Ok("forgeax-native-runtime/1.0.0 (wgpu/30.0.1)".to_owned())
 }
 
+pub fn runtime_configure(config_json: &str) -> Result<(), String> {
+    crate::config::configure(config_json)
+}
+
 pub fn runtime_features_json() -> Result<String, String> {
     let features = json!({
         "render": cfg!(feature = "render"),
@@ -231,11 +235,11 @@ pub fn kernel_dispose(_kernel: u64) -> Result<(), String> {
 }
 
 #[cfg(all(feature = "render", feature = "window"))]
-pub fn kernel_poll_window_events_json(kernel: u64) -> Result<String, String> {
+pub fn kernel_poll_window_events(kernel: u64) -> Result<Vec<u8>, String> {
     let arc = registry().kernels.get(kernel)?;
     let guard = arc.lock();
     let Some(win_checked) = guard.window.as_ref() else {
-        return Ok("[]".to_owned());
+        return Ok(crate::events::encode_window_events(&[]));
     };
     let win = win_checked.get()?;
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -252,12 +256,12 @@ pub fn kernel_poll_window_events_json(kernel: u64) -> Result<String, String> {
             }
         }
     }
-    serde_json::to_string(&events).map_err(|e| e.to_string())
+    Ok(crate::events::encode_window_events(&events))
 }
 
 #[cfg(not(all(feature = "render", feature = "window")))]
-pub fn kernel_poll_window_events_json(_kernel: u64) -> Result<String, String> {
-    Ok("[]".to_owned())
+pub fn kernel_poll_window_events(_kernel: u64) -> Result<Vec<u8>, String> {
+    Ok(crate::events::encode_window_events(&[]))
 }
 
 #[cfg(feature = "render")]

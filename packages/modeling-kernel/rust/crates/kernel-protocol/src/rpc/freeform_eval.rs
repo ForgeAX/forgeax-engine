@@ -468,8 +468,8 @@ fn decode_curve(r: &mut BinReader<'_>) -> Option<NurbsCurve> {
 
 fn surface_encoded_bytes(s: &NurbsSurface) -> usize {
     let expected = s.nu.saturating_mul(s.nv);
-    let explicit = s.points.len() != expected
-        || s.weights.as_ref().is_some_and(|ws| ws.len() != expected);
+    let explicit =
+        s.points.len() != expected || s.weights.as_ref().is_some_and(|ws| ws.len() != expected);
     let extra_hdr = if explicit { 8 } else { 0 };
     let w_bytes = s.weights.as_ref().map_or(0, |ws| ws.len() * 8);
     32 + extra_hdr + s.points.len() * 24 + w_bytes + (s.knots_u.len() + s.knots_v.len()) * 8
@@ -477,8 +477,8 @@ fn surface_encoded_bytes(s: &NurbsSurface) -> usize {
 
 fn write_surface(w: &mut BinWriter, s: &NurbsSurface) {
     let expected = s.nu.saturating_mul(s.nv);
-    let explicit = s.points.len() != expected
-        || s.weights.as_ref().is_some_and(|ws| ws.len() != expected);
+    let explicit =
+        s.points.len() != expected || s.weights.as_ref().is_some_and(|ws| ws.len() != expected);
     let mut flags = 0u32;
     if s.weights.is_some() {
         flags |= SURFACE_FLAG_HAS_WEIGHTS;
@@ -552,10 +552,7 @@ fn decode_surfaces(r: &mut BinReader<'_>, count: usize) -> Option<Vec<NurbsSurfa
 }
 
 fn surface_eval_safe(s: &NurbsSurface) -> Result<(), KernelError> {
-    let count = s
-        .nu
-        .checked_mul(s.nv)
-        .ok_or_else(|| malformed("surface"))?;
+    let count = s.nu.checked_mul(s.nv).ok_or_else(|| malformed("surface"))?;
     if s.degree_u < 1
         || s.degree_v < 1
         || s.nu < s.degree_u + 1
@@ -1315,7 +1312,11 @@ fn fmt_quality_thresholds(t: &SurfaceQualityThresholds) -> String {
     if let Some(mcr) = t.max_curvature_rate {
         let _ = write!(out, ",\"maxCurvatureRate\":{}", fmt_json_f64(mcr));
     }
-    let _ = write!(out, ",\"maxRateRatio\":{}}}", fmt_json_f64(t.max_rate_ratio));
+    let _ = write!(
+        out,
+        ",\"maxRateRatio\":{}}}",
+        fmt_json_f64(t.max_rate_ratio)
+    );
     out
 }
 
@@ -2000,6 +2001,7 @@ fn run_fill(op_id: u32, raw: &[u8]) -> Result<(i32, Vec<u8>), KernelError> {
 
 // ---- Protocol RPC Dispatch (`rpc.ff.*`) ---------------------------------------------------
 
+#[inline(never)]
 pub fn dispatch(submethod: &str, payload: &[u8]) -> Result<Vec<u8>, KernelError> {
     match submethod {
         "surface_field" => finish_rpc(run_surface_field(payload)),
@@ -2095,7 +2097,11 @@ mod tests {
                 let v = v0 + (v1 - v0) * sv;
                 let c = surface_curvature(s, u, v).unwrap();
                 pos.extend_from_slice(&[c.point[0] as f32, c.point[1] as f32, c.point[2] as f32]);
-                nrm.extend_from_slice(&[c.normal[0] as f32, c.normal[1] as f32, c.normal[2] as f32]);
+                nrm.extend_from_slice(&[
+                    c.normal[0] as f32,
+                    c.normal[1] as f32,
+                    c.normal[2] as f32,
+                ]);
                 uv1.extend_from_slice(&[su as f32, sv as f32]);
             }
         }
@@ -2204,7 +2210,8 @@ mod tests {
             orientation: None,
             refine: Some(2),
         };
-        let mut zw = BinWriter::with_capacity(256 + field_blob.len() + surface_encoded_bytes(&surf));
+        let mut zw =
+            BinWriter::with_capacity(256 + field_blob.len() + surface_encoded_bytes(&surf));
         zw.push_u32(1);
         zw.push_u32(0);
         write_zebra_opts(&mut zw, &zebra);
@@ -2516,7 +2523,10 @@ mod tests {
 
         for (op_id, flags) in [
             (FILL_OP_FILL_N, FILL_FLAG_HAS_CONTINUITY),
-            (FILL_OP_FILL_QUADS, FILL_FLAG_HAS_CONTINUITY | FILL_FLAG_SPOKES),
+            (
+                FILL_OP_FILL_QUADS,
+                FILL_FLAG_HAS_CONTINUITY | FILL_FLAG_SPOKES,
+            ),
         ] {
             let mut w = BinWriter::with_capacity(4096);
             w.push_u32(4); // side_count

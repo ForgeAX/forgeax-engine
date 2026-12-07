@@ -32,8 +32,10 @@ export interface DirectMaterialEntry extends ExtractedMaterialProps {
   queue: number;
   samplerId?: SamplerId | undefined;
   textures: MaterialTextures;
+  flipYMap?: boolean | undefined;
   lastExternalTexVer: number;
   tslPlan?: DirectNodeSurfacePlan | undefined;
+  tslShaderKey?: string | undefined;
   tslExtraParams?: Float32Array | undefined;
   tslExtraParamsRev?: number | undefined;
   tslTexRefs?: readonly (Texture | undefined)[] | undefined;
@@ -56,6 +58,14 @@ export interface DirectMaterialEntry extends ExtractedMaterialProps {
   alphaMapVer?: number | undefined;
   matcapMap?: Texture | null | undefined;
   matcapMapVer?: number | undefined;
+  lightMap?: Texture | null | undefined;
+  lightMapVer?: number | undefined;
+  lightMapIntensity?: number | undefined;
+  bumpMap?: Texture | null | undefined;
+  bumpMapVer?: number | undefined;
+  bumpScale?: number | undefined;
+  clearcoatMap?: Texture | null | undefined;
+  clearcoatMapVer?: number | undefined;
   lastCheckedEpoch: number;
 }
 
@@ -74,6 +84,7 @@ export interface ExtractedMaterialProps {
   alphaToCoverage: boolean;
   premultipliedAlpha: boolean;
   noBlending: boolean;
+  mirroredFrontFace: boolean;
   blendKey: string;
   blendState?: GPUBlendState | undefined;
   isNormalMaterial: boolean;
@@ -256,6 +267,7 @@ function extractMaterialStateFlags(
     noBlending:
       material.blending === NoBlending ||
       (transmission > 0 && material.transparent !== true && !blend.usesBlending),
+    mirroredFrontFace: mirrored,
     blendKey: blend.blendKey,
     ...(blend.blendState === undefined ? {} : { blendState: blend.blendState }),
     isNormalMaterial,
@@ -295,17 +307,60 @@ function extractPhysicalSurfaceProps(m: ThreeMaterialLike, isLambert: boolean) {
   };
 }
 
+const BUILTIN_ENV_NODE_MAT_CTORS = new Set([
+  'NodeMaterial',
+  'MeshStandardNodeMaterial',
+  'MeshPhysicalNodeMaterial',
+  'MeshLambertNodeMaterial',
+  'MeshPhongNodeMaterial',
+  'MeshBasicNodeMaterial',
+  'MeshToonNodeMaterial',
+]);
+
+function materialDisablesSceneEnvironment(m: ThreeMaterialLike): boolean {
+  // Three.js r187 MeshLambertNodeMaterial.setupEnvironment() inherits NodeMaterial.setupEnvironment(),
+  // which reads only material.envNode / material.envMap and never falls back to scene.environment.
+  // Likewise, MeshLambertMaterial has no diffuse IBL irradiance term in meshlambert.glsl.js.
+  if (isLambertMaterial(m)) return true;
+  // Honor custom NodeMaterial subclasses or instances (e.g. foliage/grass materials) that explicitly
+  // override `setupEnvironment() { return null; }` to disable scene.environment IBL.
+  let owner: object | null = m;
+  while (owner !== null && owner !== Object.prototype) {
+    if (Object.hasOwn(owner, 'setupEnvironment')) {
+      const ctorName =
+        owner === m
+          ? undefined
+          : (owner as { readonly constructor?: { readonly name?: string } }).constructor?.name;
+      if (ctorName !== undefined && BUILTIN_ENV_NODE_MAT_CTORS.has(ctorName)) {
+        return false;
+      }
+      const fn = (owner as { readonly setupEnvironment?: unknown }).setupEnvironment;
+      if (typeof fn === 'function') {
+        try {
+          return (fn as (b: unknown) => unknown).call(m, { environmentNode: true }) === null;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+    owner = Object.getPrototypeOf(owner) as object | null;
+  }
+  return false;
+}
+
 /**
  * Resolve the effective IBL multiplier matching Three.js `MaterialProperties.materialEnvIntensity`
  * (`material.envMap ? material.envMapIntensity : scene.environmentIntensity`):
  * - When `material.envMap != null`, `u_mat.extra[0].x` is `1.0` and `normal_extra.z` carries
  *   `material.envMapIntensity` directly.
- * - When `material.envMap == null`, scene environment IBL is already scaled by
- *   `u_view.env_meta.x = scene.environmentIntensity`, so `material.envMapIntensity` must not
- *   multiply on top (`1.0`).
+ * - When `material.envMap == null`, Lambert materials and subclasses that return `null` from
+ *   `setupEnvironment()` do not consume `scene.environment` IBL (`0.0`); standard/physical
+ *   materials are already scaled by `u_view.env_meta.x = scene.environmentIntensity` (`1.0`).
  */
 export function resolveEffectiveEnvMapIntensity(m: ThreeMaterialLike): number {
-  return m.envMap != null ? (m.envMapIntensity ?? 1.0) : 1.0;
+  if (m.envMap != null) return m.envMapIntensity ?? 1.0;
+  return materialDisablesSceneEnvironment(m) ? 0.0 : 1.0;
 }
 
 export function extractMaterialProps(
@@ -346,6 +401,9 @@ export type ThreeMaterialLike = Material & {
   metalness?: number;
   clearcoat?: number;
   clearcoatRoughness?: number;
+  clearcoatMap?: Texture | null;
+  bumpMap?: Texture | null;
+  bumpScale?: number;
   sheen?: number;
   sheenColor?: Color;
   sheenRoughness?: number;
@@ -359,6 +417,8 @@ export type ThreeMaterialLike = Material & {
   matcap?: Texture | null;
   normalScale?: { x?: number; y?: number };
   aoMapIntensity?: number;
+  lightMap?: Texture | null;
+  lightMapIntensity?: number;
   envMapIntensity?: number;
   envMap?: Texture | null;
   fog?: boolean;
@@ -392,6 +452,37 @@ function optionalTextureVersionMatches(
   return next === undefined || prevVer === next.version;
 }
 
+function existingSecondaryMapsMatch(existing: DirectMaterialEntry, m: ThreeMaterialLike): boolean {
+  if (!optionalTextureVersionMatches(existing.lightMap, existing.lightMapVer, m.lightMap)) {
+    return false;
+  }
+  const lmIntensity = m.lightMapIntensity ?? 1.0;
+  if (existing.lightMap !== undefined && existing.lightMapIntensity !== lmIntensity) {
+    return false;
+  }
+  const activeBumpMap = m.normalMap == null ? m.bumpMap : null;
+  if (!optionalTextureVersionMatches(existing.bumpMap, existing.bumpMapVer, activeBumpMap)) {
+    return false;
+  }
+  const rawBumpScale = m.bumpScale ?? 1.0;
+  const bumpScale = Number.isFinite(rawBumpScale) ? rawBumpScale : 1.0;
+  if (existing.bumpMap !== undefined && existing.bumpScale !== bumpScale) {
+    return false;
+  }
+  const activeClearcoatMap = (m.clearcoat ?? 0) > 0 ? m.clearcoatMap : null;
+  if (
+    !optionalTextureVersionMatches(
+      existing.clearcoatMap,
+      existing.clearcoatMapVer,
+      activeClearcoatMap,
+    )
+  ) {
+    return false;
+  }
+  const specScalar = isLambertMaterial(m) ? 0.0 : (m.specularIntensity ?? 1.0);
+  return existing.specIntensityMap === undefined || existing.specIntensityScalar === specScalar;
+}
+
 function existingMaterialTexturesMatch(
   existing: DirectMaterialEntry,
   m: ThreeMaterialLike,
@@ -416,10 +507,7 @@ function existingMaterialTexturesMatch(
     if (!optionalTextureVersionMatches(existing.matcapMap, existing.matcapMapVer, m.matcap)) {
       return false;
     }
-    const specScalar = isLambertMaterial(m) ? 0.0 : (m.specularIntensity ?? 1.0);
-    if (existing.specIntensityMap !== undefined && existing.specIntensityScalar !== specScalar) {
-      return false;
-    }
+    if (!existingSecondaryMapsMatch(existing, m)) return false;
   }
   if (textures === undefined) return true;
   return (
@@ -483,6 +571,40 @@ function materialStencilStructureMatches(
   );
 }
 
+function isMaterialDoubleSided(m: ThreeMaterialLike, cullOverride?: 'back' | 'front'): boolean {
+  return (
+    cullOverride === undefined &&
+    (m.side === DoubleSide ||
+      m.isSpriteMaterial === true ||
+      m.isLineBasicMaterial === true ||
+      m.isLineDashedMaterial === true ||
+      m.isPointsMaterial === true)
+  );
+}
+
+function materialRenderStateMatches(
+  existing: DirectMaterialEntry,
+  m: ThreeMaterialLike,
+  mirrored: boolean,
+  cullOverride?: 'back' | 'front',
+): boolean {
+  if (
+    existing.depthWrite !== m.depthWrite ||
+    existing.depthTest !== m.depthTest ||
+    existing.alphaToCoverage !== (m.alphaToCoverage === true) ||
+    existing.colorWrite !== (m.colorWrite !== false)
+  ) {
+    return false;
+  }
+  const doubleSided = isMaterialDoubleSided(m, cullOverride);
+  return (
+    existing.doubleSided === doubleSided &&
+    existing.mirroredFrontFace === mirrored &&
+    existing.cullMode === resolveMaterialCullMode(m, doubleSided, mirrored, cullOverride) &&
+    existing.shadowCullMode === resolveMaterialShadowCullMode(m, mirrored)
+  );
+}
+
 export function existingMaterialStructureMatches(
   existing: DirectMaterialEntry,
   m: ThreeMaterialLike,
@@ -492,32 +614,11 @@ export function existingMaterialStructureMatches(
   cullOverride?: 'back' | 'front',
 ): boolean {
   if (existing.skinned !== skinned) return false;
-  if (
-    existing.depthWrite !== m.depthWrite ||
-    existing.depthTest !== m.depthTest ||
-    existing.alphaToCoverage !== (m.alphaToCoverage === true) ||
-    existing.colorWrite !== (m.colorWrite !== false)
-  ) {
-    return false;
-  }
+  if (!materialRenderStateMatches(existing, m, mirrored, cullOverride)) return false;
   const isNormalMaterial = m.isMeshNormalMaterial === true || m.isMeshNormalNodeMaterial === true;
   if (
     existing.isNormalMaterial !== isNormalMaterial ||
     existing.unlit !== (isMaterialUnlit(m) || isNormalMaterial)
-  ) {
-    return false;
-  }
-  const doubleSided =
-    cullOverride === undefined &&
-    (m.side === DoubleSide ||
-      m.isSpriteMaterial === true ||
-      m.isLineBasicMaterial === true ||
-      m.isLineDashedMaterial === true ||
-      m.isPointsMaterial === true);
-  if (
-    existing.doubleSided !== doubleSided ||
-    existing.cullMode !== resolveMaterialCullMode(m, doubleSided, mirrored, cullOverride) ||
-    existing.shadowCullMode !== resolveMaterialShadowCullMode(m, mirrored)
   ) {
     return false;
   }
@@ -565,6 +666,7 @@ export function materialTextureRefsClean(
   const bound = existing.textures;
   return (
     externalTexVersion === existing.lastExternalTexVer &&
+    (m.map?.flipY === true) === (existing.flipYMap === true) &&
     bindingMatches(m.map, bound.mapTex) &&
     bindingMatches(m.normalMap, bound.normTex) &&
     bindingMatches(m.roughnessMap ?? m.metalnessMap, bound.mrTex) &&
@@ -613,7 +715,8 @@ function existingMaterialFlagsMatch(existing: DirectMaterialEntry, m: ThreeMater
     existing.vertexColors === (m.vertexColors === true) &&
     existing.flatShading === (m.flatShading === true) &&
     existing.alphaHash === (m.alphaHash === true) &&
-    existing.premultipliedAlpha === (m.premultipliedAlpha === true)
+    existing.premultipliedAlpha === (m.premultipliedAlpha === true) &&
+    (m.map?.flipY === true) === (existing.flipYMap === true)
   );
 }
 

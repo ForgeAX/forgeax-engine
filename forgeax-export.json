@@ -3,14 +3,14 @@
   "policy": "engine-public-source/1",
   "producerSha256": "343b9e124a218d7fd221b343c59295100a9b4a413d4adb5561f3e32e1022be75",
   "release": {
-    "version": "0.8.0-dev.5.caf285ade815",
+    "version": "0.8.0-dev.6.0a074a214e67",
     "channel": "next",
-    "candidateSha256": "487dc26091132d954bd5e451b9b8d43626028c255980dc58821da4a5d9ffd2fc"
+    "candidateSha256": "3bc45988a07e50ed30c9f8583c05fc9214302d2bb65c436b16daf22df8c7f807"
   },
   "sources": [
     {
       "root": ".",
-      "commit": "caf285ade81584c347e86e61cf5e3bbf4409c7b0"
+      "commit": "0a074a214e671eab2208d287f702647b062d8dd5"
     },
     {
       "root": "forgeax-engine-assets",
@@ -34536,9 +34536,9 @@
     },
     {
       "path": "packages/app/src/execution/worker-published-kernel-bridge.ts",
-      "bytes": 44698,
+      "bytes": 45007,
       "executable": false,
-      "sha256": "9029004d58a09b69156185b57e5d5a3ff3fe281cde2168082fef978ea57b6dd4"
+      "sha256": "5a177274f712e8df2afcb2d6329d45896c3dedd7a7830948f1cc9e6132069371"
     },
     {
       "path": "packages/app/src/execution/worker-renderer-host.ts",
@@ -41322,9 +41322,9 @@
     },
     {
       "path": "packages/engine/src/__tests__/cloud-tiers.browser.test.ts",
-      "bytes": 4081,
+      "bytes": 4399,
       "executable": false,
-      "sha256": "1374a6ce5b3387b3b94d087ff28933ed6659317ad21fd9bb68f061f75b67d80a"
+      "sha256": "528ef7152a779eb5565564a5cad250e4c079fbb5548cb3b4f8420400f2643bea"
     },
     {
       "path": "packages/engine/src/__tests__/cloud-tiers.fixture.ts",
@@ -41352,15 +41352,15 @@
     },
     {
       "path": "packages/engine/src/__tests__/water-tiers.browser.test.ts",
-      "bytes": 4822,
+      "bytes": 5357,
       "executable": false,
-      "sha256": "9c5b99b3b9b91d533951d4b3be8277c42a58ccf172366324f3d240ff6265b782"
+      "sha256": "add907ef1ae66781e849e8eba250a6b3de12870d930166c29c43697580288abc"
     },
     {
       "path": "packages/engine/src/__tests__/water-tiers.fixture.ts",
-      "bytes": 2684,
+      "bytes": 3144,
       "executable": false,
-      "sha256": "b54f5ae17cdd8d49a36d1b3b42446c72b78d405a3762589ed4470c017645acc7"
+      "sha256": "0e835113c14b8c96dafe009a1aae1e42240cf2a7d70b38ab4d2c387c6d4450c1"
     },
     {
       "path": "packages/engine/src/__tests__/water-tiers.identity.ts",
@@ -44064,9 +44064,9 @@
     },
     {
       "path": "packages/import/src/__tests__/scriptable-pack-product-cache.integration.test.ts",
-      "bytes": 32422,
+      "bytes": 36456,
       "executable": false,
-      "sha256": "32d77fd83d74efdfd5e12ee443eb37e4ba80e79a423f9640e1684f4ca7ba66e0"
+      "sha256": "00cae8aeeb272a86dc7e61a70d20c638c13e86b7251bfe7ded9f35d32b41fee3"
     },
     {
       "path": "packages/import/src/__tests__/scriptable-pack-production-generation.test.ts",
@@ -44316,9 +44316,9 @@
     },
     {
       "path": "packages/import/src/scriptable-pack-product-cache.ts",
-      "bytes": 36836,
+      "bytes": 38574,
       "executable": false,
-      "sha256": "eb5f755b312569f1d8c38b553a31499b75a873c74c0ac183111577150f5fd862"
+      "sha256": "0761f39ac575b4cc82ed571dc485e58d64b064e3a8ab9d683e263d0fc8c881a1"
     },
     {
       "path": "packages/import/src/scriptable-pack-staged-snapshot.ts",
@@ -45474,15 +45474,15 @@
     },
     {
       "path": "packages/modeling-kernel-wasm/dist/modeling_kernel.wasm",
-      "bytes": 9293719,
+      "bytes": 9293726,
       "executable": false,
-      "sha256": "c9d76f414cc031d1752a2e21a419923293852819170804af9894830bcc7e7760"
+      "sha256": "3f2a30ae95d9c26d451ca3f97ee02ec69591035161027a12091b3ad6971d6a40"
     },
     {
       "path": "packages/modeling-kernel-wasm/dist/provenance.json",
       "bytes": 215,
       "executable": false,
-      "sha256": "cbdbc2b866e05fca02eee5a923e551702f4d26522513523f36e58910bc294295"
+      "sha256": "b4b1849be13f04ffed86444ffda779faeb31b445ecd88dda1ef1957da7561f07"
     },
     {
       "path": "packages/modeling-kernel-wasm/node.mjs",
@@ -71124,9 +71124,9 @@
     },
     {
       "path": "packages/render/src/water/fluid-kernel-feature.ts",
-      "bytes": 57058,
+      "bytes": 57247,
       "executable": false,
-      "sha256": "65f329241fc43bb2943eda41f0139ae5a1b211fb2d848436445c402ff601dd1f"
+      "sha256": "3cea176ed980ec47cf25ed476e008049a749ddc600b3cff242fcdc932257c9d8"
     },
     {
       "path": "packages/render/src/water/foam-inspection.ts",

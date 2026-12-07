@@ -63,7 +63,7 @@ export const waterTiersPlugin: Plugin = {
       const body = world
         .spawn(origin(), { component: WaterBodyInstance, data: { body: bodyAsset.unwrap() } })
         .unwrap();
-      world
+      const simulation = world
         .spawn(origin(), {
           component: WaterFluidSimulation,
           data: {
@@ -73,6 +73,19 @@ export const waterTiersPlugin: Plugin = {
           },
         })
         .unwrap();
+      // Gameplay asks for a restart every two seconds; the timer ends with the World.
+      let resetRevision = 0;
+      const timer = setInterval(() => {
+        let written = false;
+        try {
+          written = world.set(simulation, WaterFluidSimulation, {
+            resetRevision: ++resetRevision,
+          }).ok;
+        } catch {
+          written = false;
+        }
+        if (!written) clearInterval(timer);
+      }, 2000);
     });
   },
 };

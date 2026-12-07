@@ -518,6 +518,8 @@ export interface WaterFluidKernelInspection {
   readonly bytes: number;
   readonly stepsExecuted: number;
   readonly impulsesDropped: number;
+  /** Times an instance started again from rest: its first frame and every reset after it. */
+  readonly restarts: number;
 }
 
 export interface WaterFluidKernelFeatureHandle {
@@ -824,6 +826,7 @@ export function createWaterFluidKernelFeature(
   const bySlot: (Instance | undefined)[] = new Array(MAX_WATER_FLUID_INSTANCES).fill(undefined);
   let stepsExecuted = 0;
   let impulsesDropped = 0;
+  let restarts = 0;
 
   const releaseBake = (instance: Instance): void => {
     if (instance.bake === undefined) return;
@@ -936,6 +939,7 @@ export function createWaterFluidKernelFeature(
     const parameters = recipe.parameters;
     if (instance.generation !== frame.simulationGeneration || frame.initialize) {
       instance.generation = frame.simulationGeneration;
+      restarts++;
       instance.written.fill(false);
       instance.forceCount = 0;
     }
@@ -1014,6 +1018,7 @@ export function createWaterFluidKernelFeature(
   const planGrid = (instance: Instance, grid: WaterFluidGrid, bed: WaterFluidBed | undefined) => {
     if (instance.generation !== grid.generation || grid.reset) {
       instance.generation = grid.generation;
+      restarts++;
       instance.written.fill(false);
     }
     instance.grid = true;
@@ -1392,7 +1397,7 @@ export function createWaterFluidKernelFeature(
           (8 +
             (instance.bake === undefined ? 0 : 16) +
             instance.states.length * (instance.format === 'rgba32float' ? 16 : 8));
-      return { instances: instances.size, bytes, stepsExecuted, impulsesDropped };
+      return { instances: instances.size, bytes, stepsExecuted, impulsesDropped, restarts };
     },
     dispose() {
       for (const instance of instances.values()) release(instance);

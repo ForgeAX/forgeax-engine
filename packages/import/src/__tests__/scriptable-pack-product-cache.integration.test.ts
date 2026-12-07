@@ -20,6 +20,7 @@ import { temporaryDirectories } from '../../../../scripts/test/temporary-directo
 import type { ScriptablePackBuildProduct } from '../scriptable-pack-build-core.js';
 import { produceScriptablePackProducts } from '../scriptable-pack-host.js';
 import {
+  createPackCacheCodec,
   createScriptablePackProductCache,
   shareImmutableProductData,
 } from '../scriptable-pack-product-cache.js';
@@ -798,4 +799,106 @@ it('reuses prebuilt products across project roots and writes misses only to each
   expect(cooks).toBe(2);
   expect(await products(cacheA).listKeys()).toHaveLength(1);
   expect(await products(seed).listKeys()).toEqual(seedKeys);
+});
+
+it('relocates cached paths across POSIX and Windows root separators and aligns aliased source paths', async () => {
+  const posixRoot = '/tmp/engine-seed/templates/empty';
+  const winCanonical = 'D:\\workspace\\temp\\smoke-empty';
+  const winShort = 'D:\\WORKSP~1\\temp\\smoke-empty';
+
+  const posixCodec = createPackCacheCodec([posixRoot, posixRoot]);
+  const winCodec = createPackCacheCodec([winCanonical, winShort]);
+
+  const linuxEncoded = await posixCodec.encode({
+    sourceKey: `${posixRoot}/assets/scene-owner.pack.ts`,
+    sourceDependencies: [`${posixRoot}/assets/helper.ts`, `${posixRoot}/assets/nested/mesh.ts`],
+    rootOnly: posixRoot,
+    embedded: `ref:${posixRoot}/assets/scene-owner.pack.ts`,
+  });
+  expect(linuxEncoded).toBeDefined();
+  if (linuxEncoded === undefined) return;
+  const decodedOnWindows = await winCodec.decode<{
+    sourceKey: string;
+    sourceDependencies: string[];
+    rootOnly: string;
+    embedded: string;
+  }>(linuxEncoded.compressed);
+  expect(decodedOnWindows).toEqual({
+    sourceKey: `${winCanonical}\\assets\\scene-owner.pack.ts`,
+    sourceDependencies: [
+      `${winCanonical}\\assets\\helper.ts`,
+      `${winCanonical}\\assets\\nested\\mesh.ts`,
+    ],
+    rootOnly: winCanonical,
+    embedded: `ref:${winCanonical}/assets/scene-owner.pack.ts`,
+  });
+
+  const winEncoded = await winCodec.encode({
+    sourceKey: `${winCanonical}\\assets\\scene-owner.pack.ts`,
+    sourceDependencies: [`${winShort}\\assets\\helper.ts`],
+  });
+  expect(winEncoded).toBeDefined();
+  if (winEncoded === undefined) return;
+  const decodedOnPosix = await posixCodec.decode<{
+    sourceKey: string;
+    sourceDependencies: string[];
+  }>(winEncoded.compressed);
+  expect(decodedOnPosix).toEqual({
+    sourceKey: `${posixRoot}/assets/scene-owner.pack.ts`,
+    sourceDependencies: [`${posixRoot}/assets/helper.ts`],
+  });
+
+  // A seed cache written with identical canonical/configured roots (like Linux)
+  // must align product.sourceKey when a consumer reads via a symlinked/aliased root.
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'forgeax-pack-cache-alias-')));
+  onTestFinished(() => rm(base, { recursive: true, force: true }));
+  const producerRoot = join(base, 'producer');
+  const consumerReal = join(base, 'consumer-real');
+  const consumerLink = join(base, 'consumer-link');
+  const cacheRoot = join(base, 'cache');
+  const setupProject = async (root: string) => {
+    await mkdir(join(root, 'assets'), { recursive: true });
+    const sourcePath = join(root, 'assets', 'scene-owner.pack.ts');
+    await writeFile(sourcePath, 'source');
+    return {
+      sourcePath,
+      sourceClosure: [{ path: sourcePath, digest: revision('source') }],
+      definition: packDefinition('01900000-0000-7000-8000-0000000000e9', () => ok({})),
+    };
+  };
+  const [producerSubject] = await Promise.all([
+    setupProject(producerRoot),
+    setupProject(consumerReal),
+  ]);
+  await symlink(consumerReal, consumerLink, process.platform === 'win32' ? 'junction' : 'dir');
+  const aliasedSourcePath = join(consumerLink, 'assets', 'scene-owner.pack.ts');
+  const aliasedSubject = {
+    sourcePath: aliasedSourcePath,
+    sourceClosure: [{ path: aliasedSourcePath, digest: revision('source') }],
+    definition: packDefinition('01900000-0000-7000-8000-0000000000e9', () => ok({})),
+  };
+
+  const writerCache = await createScriptablePackProductCache({
+    root: cacheRoot,
+    identityRoot: producerRoot,
+    outputVersions: {},
+    cookers: [],
+  });
+  await writerCache.write(
+    producerSubject,
+    fixtureProduct({
+      assets: [{ kind: 'scene', payload: { entities: {} } }],
+      sourceKey: producerSubject.sourcePath,
+      sourceDependencies: [producerSubject.sourcePath],
+    }),
+  );
+
+  const readerCache = await createScriptablePackProductCache({
+    root: cacheRoot,
+    identityRoot: consumerLink,
+    outputVersions: {},
+    cookers: [],
+  });
+  const hit = await readerCache.read(aliasedSubject);
+  expect(hit?.product.sourceKey).toBe(aliasedSourcePath);
 });

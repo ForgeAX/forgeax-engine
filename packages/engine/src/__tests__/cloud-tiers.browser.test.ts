@@ -7,7 +7,11 @@ import { cloudTiersPlugin } from './cloud-tiers.fixture';
 interface FeatureDiagnostic {
   readonly identity: string;
   readonly status: string;
-  readonly inspection?: { readonly active?: boolean; readonly issue?: unknown };
+  readonly inspection?: {
+    readonly active?: boolean;
+    readonly issue?: unknown;
+    readonly feature?: { readonly medium?: string };
+  };
 }
 
 type Tier = 'local' | 'Engine Worker' | 'split Worker';
@@ -77,6 +81,9 @@ async function rendersCloudLayer(tier: Tier): Promise<void> {
       diagnostics = await read();
     }
     expect(cloudOf()?.status, JSON.stringify(cloudOf()).slice(0, 800)).toBe('active');
+    // A layer whose material did not arrive falls back to the built-in procedural medium and
+    // still reports active; the authored uniform material renders as the analytic medium.
+    expect(cloudOf()?.inspection?.feature?.medium).toBe('analytic');
     expect(errors).toEqual([]);
   } finally {
     removeErrors();

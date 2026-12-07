@@ -8,7 +8,7 @@ interface FluidDiagnostic {
   readonly identity: string;
   readonly status: string;
   readonly inspection?: {
-    readonly feature?: { instances: number; stepsExecuted: number };
+    readonly feature?: { instances: number; stepsExecuted: number; restarts: number };
     readonly captures?: readonly { readonly waterTriangles: number }[];
   };
 }
@@ -89,6 +89,15 @@ async function stepsRipplingWater(tier: Tier): Promise<void> {
     const info = diagnostics?.find((entry) => entry.identity === 'water-info-producer');
     expect(info?.status, JSON.stringify(info).slice(0, 600)).toBe('active');
     expect(info?.inspection?.captures?.[0]?.waterTriangles).toBeGreaterThan(0);
+    // The fixture bumps the reset revision every two seconds from the thread that owns gameplay;
+    // each one has to restart the simulation wherever the renderer runs.
+    const restarts = fluid?.inspection?.feature?.restarts ?? 0;
+    const restartsNow = async () =>
+      (await read())?.find((entry) => entry.identity === 'water-fluid-simulation')?.inspection
+        ?.feature?.restarts ?? 0;
+    await expect
+      .poll(restartsNow, { timeout: 30_000, interval: 500 })
+      .toBeGreaterThan(restarts + 1);
     expect(errors).toEqual([]);
   } finally {
     removeErrors();

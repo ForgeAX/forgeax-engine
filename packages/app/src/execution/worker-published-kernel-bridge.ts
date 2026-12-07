@@ -2,7 +2,7 @@
 // and closed-level row preparation onto unified `KernelRenderHost` via a
 // worker-local replica `World` of the render components, bound to the renderer's assets.
 
-import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { type AssetRegistry, defineAssetKind } from '@forgeax/engine-assets-runtime';
 import { Disabled, type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createWorldReplica } from '@forgeax/engine-ecs/replica';
 import { meshAttributeWindow } from '@forgeax/engine-geometry';
@@ -52,6 +52,7 @@ import {
   type Asset,
   type AssetHandle,
   err,
+  isBuiltinAssetKind,
   type MeshAsset,
   ok,
   type Result,
@@ -454,7 +455,12 @@ export function createKernelPublishedRendererAdapter(
       else releaseSourceAsset(sourceHandle);
     }
     if (local === undefined) {
-      const created = assets.create(value as never);
+      // A kind contributed by a decoder is created through its kind token.
+      const kind = (value as { readonly kind?: unknown }).kind;
+      const created =
+        typeof kind === 'string' && !isBuiltinAssetKind(kind)
+          ? assets.create(defineAssetKind(kind), value)
+          : assets.create(value as never);
       local = created.ok ? created.value : undefined;
       if (local !== undefined) {
         sourceAssetHandles.set(sourceHandle, local);

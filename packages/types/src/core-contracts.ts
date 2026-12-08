@@ -84,8 +84,20 @@ export interface DeformableCommonPhysics {
   readonly selfContacts?: boolean;
 }
 
-/** Constitutive physics properties authored on a cloth asset. */
+/** Named fabrics. Each supplies every cloth value that is not authored explicitly. */
+export type ClothPreset = 'silk' | 'cotton' | 'denim' | 'leather' | 'rubber';
+
+/**
+ * Physics properties authored on a cloth asset. An empty block, or none, is `cotton`: it hangs
+ * at its authored size and settles, at any control-mesh resolution. `preset` and `arealDensity`
+ * are the ordinary controls; the per-node fields override what they derive.
+ */
 export interface ClothPhysics extends DeformableCommonPhysics {
+  /** Named fabric. Default `cotton`. */
+  readonly preset?: ClothPreset;
+  /** Mass per unit area in kg/m². Node mass is derived from the mesh area. */
+  readonly arealDensity?: number;
+  /** Per-node stretch spring. Overrides the preset's resolution-independent stiffness. */
   readonly stretch?: DeformableSpringParams;
   readonly bend?: DeformableSpringParams;
   /** Optional anisotropic warp/weft/shear weave; replaces uniform stretch when set. */
@@ -94,7 +106,11 @@ export interface ClothPhysics extends DeformableCommonPhysics {
     readonly weft: DeformableSpringParams;
     readonly shear: DeformableSpringParams;
   };
-  /** Resist stretching only so fabrics pleat and bunch freely under compression. */
+  /**
+   * Resist stretching only: the sheet folds, drapes and streams freely, like a flag or a net,
+   * but may keep moving after it has been disturbed. The default is threads that resist both
+   * ways with softer diagonal (shear) springs: stiffer in its own plane, and it comes to rest.
+   */
   readonly tensionOnly?: boolean;
 }
 

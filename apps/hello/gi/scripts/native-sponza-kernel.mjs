@@ -557,8 +557,8 @@ function observeStartupFrameReadiness(startup, debugUi, kernel, state, frameInde
     {
       presentationReady: frameIndex >= 1,
       qualified: giReady,
-      diffuseGi: {
-        fieldState: blasReady ? 'ready' : 'preparing',
+      gi: {
+        active: giReady,
         state: giReady ? 'ready' : 'preparing',
       },
     },

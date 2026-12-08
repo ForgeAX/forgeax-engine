@@ -29,7 +29,7 @@ const DAWN_LIGHTWEIGHT = (
   }
 ).process?.env?.FORGEAX_DAWN_LIGHTWEIGHT === '1';
 
-export type RequiredExtendedLightingCaseId = 'rect-area' | 'spot-modifiers' | 'probe' | 'recovery';
+export type RequiredExtendedLightingCaseId = 'rect-area' | 'spot-modifiers' | 'recovery';
 
 export interface ExtendedLightingCarrierSurface {
   readonly canvas: HTMLCanvasElement;
@@ -91,12 +91,6 @@ export interface ExtendedLightingCarrierReceipt {
   readonly unavailable?: {
     readonly topology: 'extendedLighting';
     readonly reason: string;
-  };
-  readonly probeComparison?: {
-    readonly recordCount: number;
-    readonly expectedCoverage: readonly number[];
-    readonly observedCoverage: readonly number[];
-    readonly maxDelta: number;
   };
   readonly recovery?: ExtendedLightingRecoveryReceipt;
 }
@@ -172,17 +166,15 @@ function runtimeMode(caseId: RequiredExtendedLightingCaseId): ExtendedLightingRu
   switch (caseId) {
     case 'rect-area': return 'rect';
     case 'spot-modifiers': return 'spot-combined';
-    case 'probe': return 'probe';
     case 'recovery': return 'recovery';
   }
 }
 
-function sceneManifestMode(caseId: RequiredExtendedLightingCaseId): 'rect' | 'ies' | 'probe' {
+function sceneManifestMode(caseId: RequiredExtendedLightingCaseId): 'rect' | 'ies' {
   switch (caseId) {
     case 'rect-area': return 'rect';
     case 'spot-modifiers':
     case 'recovery': return 'ies';
-    case 'probe': return 'probe';
   }
 }
 
@@ -190,7 +182,6 @@ function referenceEvidence(caseId: RequiredExtendedLightingCaseId) {
   switch (caseId) {
     case 'rect-area': return [buildLightingReferenceEvidence('rect', true)];
     case 'spot-modifiers': return [buildSpotCombinedLightingReferenceEvidence(true)];
-    case 'probe': return [buildLightingReferenceEvidence('probe', true)];
     case 'recovery': return [buildRecoveryLightingReferenceEvidence(true)];
   }
 }
@@ -394,28 +385,6 @@ async function recoverThreeTimes(
   return { cycles: 3, generations, resourceCounts, terminalState: 'alive' };
 }
 
-function probeComparison(
-  caseId: RequiredExtendedLightingCaseId,
-  inspection: RenderInspection,
-) {
-  if (caseId !== 'probe') return undefined;
-  const reference = buildLightingReferenceEvidence('probe', true).probe?.objects ?? [];
-  const records = inspection.renderScene.probeBlend?.records ?? [];
-  const expectedCoverage = reference.map((object) => Math.fround(object.C)).sort((left, right) => left - right);
-  const observedCoverage = records.map((record) => record.localBlendFraction).sort((left, right) => left - right);
-  if (expectedCoverage.length !== observedCoverage.length || expectedCoverage.length === 0) {
-    throw new Error(`probe record count mismatch expected=${expectedCoverage.length} observed=${observedCoverage.length}`);
-  }
-  const maxDelta = expectedCoverage.reduce(
-    (maximum, expected, index) => Math.max(maximum, Math.abs(expected - (observedCoverage[index] ?? Number.NaN))),
-    0,
-  );
-  if (!Number.isFinite(maxDelta) || maxDelta > 1e-5) {
-    throw new Error(`probe coverage mismatch maxDelta=${maxDelta}`);
-  }
-  return { recordCount: records.length, expectedCoverage, observedCoverage, maxDelta };
-}
-
 function extendedLightingCapability(session: Awaited<ReturnType<typeof createExtendedLightingRuntime>>) {
   const inspection = session.inspect();
   const result = deriveExtendedLightingCapability(session.device);
@@ -472,7 +441,7 @@ export async function runExtendedLightingCarrier(input: {
   readonly recoveryObservationSignal?: AbortSignal;
 }): Promise<ExtendedLightingCarrierReceipt> {
   const caseId = input.fixture.caseId as RequiredExtendedLightingCaseId;
-  if (!['rect-area', 'spot-modifiers', 'probe', 'recovery'].includes(caseId)) {
+  if (!['rect-area', 'spot-modifiers', 'recovery'].includes(caseId)) {
     throw new Error(`unsupported extended-lighting carrier ${input.fixture.caseId}`);
   }
   const mode = runtimeMode(caseId);
@@ -553,7 +522,6 @@ export async function runExtendedLightingCarrier(input: {
       throw new Error(`${caseId} extendedLighting failed: ${inspection.extendedLighting.failure}`);
     }
     const references = referenceEvidence(caseId);
-    const probe = probeComparison(caseId, inspection);
     return {
       schemaVersion: 1,
       caseId,
@@ -592,7 +560,6 @@ export async function runExtendedLightingCarrier(input: {
             },
           }
         : {}),
-      ...(probe === undefined ? {} : { probeComparison: probe }),
       ...(recovery === undefined ? {} : { recovery }),
     };
   } finally {

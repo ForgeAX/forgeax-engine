@@ -28,7 +28,6 @@ const FORWARD_STORAGE_ROW = {
   FORWARD_INLINE_SSR: false,
   GPU_DRIVEN_SCENE_INDEX_AVAILABLE: true,
   LOD_DITHER: false,
-  PROBE_BLEND_AVAILABLE: false,
   PROJECTOR_AVAILABLE: true,
   REFLECTION_FALLBACK_AVAILABLE: false,
   STANDARD_LEAN_INPUTS: false,
@@ -53,14 +52,13 @@ describe('directional PCSS receiver variant', () => {
   }, 120_000);
 
   it.each([
-    { simple: false, lean: false, probe: false },
-    { simple: false, lean: true, probe: false },
-    { simple: true, lean: true, probe: false },
-    { simple: true, lean: false, probe: false },
-    { simple: true, lean: false, probe: true },
-  ])('publishes receiver $simple with lean $lean and ProbeBlend $probe', {
+    { simple: false, lean: false },
+    { simple: false, lean: true },
+    { simple: true, lean: true },
+    { simple: true, lean: false },
+  ])('publishes receiver $simple with lean $lean', {
     timeout: 60_000,
-  }, async ({ simple, lean, probe }) => {
+  }, async ({ simple, lean }) => {
     const manifest = await engineManifest();
     const standard = manifest.materialShaders.find(
       (entry) => entry.identifier === 'forgeax::default-standard-pbr',
@@ -70,7 +68,6 @@ describe('directional PCSS receiver variant', () => {
       ...FORWARD_STORAGE_ROW,
       DIRECTIONAL_SHADOW_SIMPLE: simple,
       LEAN_LIGHTING: lean,
-      PROBE_BLEND_AVAILABLE: probe,
     });
     const row = standard?.variants.find((variant) => variant.definesKey === key);
     expect(row, key).toBeDefined();
@@ -86,7 +83,7 @@ describe('directional PCSS receiver variant', () => {
       /(?:textureSampleLevel|sampleSpotCookieTexture\w*)\(\s*cookieTexture\w*,/.test(code),
     ).toBe(!lean);
     expect(/sampleIesTexture\w*\(\s*iesProfileTexture\w*,/.test(code)).toBe(true);
-    expect(code.includes('probeBlendRecords')).toBe(probe);
+    expect(code.includes('probeBlendRecords')).toBe(false);
   });
 
   // wgpu-webgl2 resolves PCSS on (`directionalPcssCapable`), so the storage-free

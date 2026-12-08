@@ -29,6 +29,24 @@ const namePath = `/${encodeURIComponent(name)}`;
 const sha = (algorithm, bytes, encoding = 'hex') =>
   createHash(algorithm).update(bytes).digest(encoding);
 
+function assertPackageProducerIdentity(manifest, authoring, receipt, expected) {
+  const { version, source, byteLength, sha256 } = expected;
+  if (
+    manifest.name !== name ||
+    manifest.version !== version ||
+    authoring.engineCommit !== source ||
+    (authoring.engineVersion ?? authoring.sdkVersion) !== version ||
+    (authoring.sdkVersion !== undefined && authoring.sdkVersion !== version) ||
+    receipt.ok !== true ||
+    receipt.package !== name ||
+    receipt.version !== version ||
+    receipt.engineCommit !== source ||
+    receipt.bytes !== byteLength ||
+    receipt.sha256 !== sha256
+  )
+    throw new Error('engine-release-producer-identity-mismatch');
+}
+
 async function packageArchive(directory, version, source) {
   const { channel } = releasePolicy(version);
   if (
@@ -48,19 +66,12 @@ async function packageArchive(directory, version, source) {
   const manifest = JSON.parse(await readMember('package/package.json'));
   const authoring = JSON.parse(await readMember('package/authoring/engine-authoring.json'));
   const receipt = JSON.parse(await readFile(resolve(directory, 'engine-package.json'), 'utf8'));
-  if (
-    manifest.name !== name ||
-    manifest.version !== version ||
-    authoring.engineCommit !== source ||
-    authoring.engineVersion !== version ||
-    receipt.ok !== true ||
-    receipt.package !== name ||
-    receipt.version !== version ||
-    receipt.engineCommit !== source ||
-    receipt.bytes !== bytes.length ||
-    receipt.sha256 !== sha256
-  )
-    throw new Error('engine-release-producer-identity-mismatch');
+  assertPackageProducerIdentity(manifest, authoring, receipt, {
+    version,
+    source,
+    byteLength: bytes.length,
+    sha256,
+  });
   if (
     authoring.skills.some(({ id }) => id === 'forgeax-engine-sdk') ||
     (await execFile('tar', ['-tzf', archive], { maxBuffer: 16 * 1024 * 1024 })).stdout.includes(
@@ -285,9 +296,11 @@ export async function readEngineCandidate(directory, version, source) {
     proof.version !== version ||
     proof.engineCommit !== source ||
     proof.archive !== basename(item.archive) ||
+    proof.bytes !== item.bytes ||
     proof.sha256 !== item.sha256 ||
     proof.integrity !== item.integrity ||
-    proof.consumer?.ok !== true
+    proof.consumer?.ok !== true ||
+    proof.consumer.registry !== 'isolated'
   )
     throw new Error('engine-release-sealed-candidate-mismatch');
   return item;
@@ -402,6 +415,7 @@ async function mirror(stage, directory, item, extra) {
       root,
       output,
       runtimeRoot,
+      runtimeArchive: item.archive,
       ref: source,
       version,
       init: true,

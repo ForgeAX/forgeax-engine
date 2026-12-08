@@ -199,12 +199,40 @@ export interface PhysicsWorld {
   /** All enabled native collider hits, sorted by TOI then stable collider id.
    * Packed groups use the same bilateral membership/filter rule as raycast.
    * A backend without this capability cannot qualify a multi-hit consumer. */
+  /** Every surface along a ray, nearest first. See {@link PhysicsSceneQueries}. */
+  raycastAll?: import('./scene-query.js').PhysicsSceneQueries['raycastAll'];
+  /** First surface met by a moving box, sphere or capsule. */
+  castShape?: import('./scene-query.js').PhysicsSceneQueries['castShape'];
+  /** Entities whose colliders intersect a resting box, sphere or capsule. */
+  overlapShape?: import('./scene-query.js').PhysicsSceneQueries['overlapShape'];
+  /** Nearest collider surface to a point. */
+  closestPoint?: import('./scene-query.js').PhysicsSceneQueries['closestPoint'];
+  /**
+   * Current physics state as line segments, interleaved [x, y, z, r, g, b, a] per vertex. The
+   * array is retained by the backend and rewritten by the next call.
+   */
+  writeDebugLines?: () => { readonly vertices: Float32Array; readonly floatCount: number };
   sweepSphereAll?: (
     startM: Vec3,
     endM: Vec3,
     radiusM: number,
     filterMask?: number,
   ) => Result<readonly SphereSweepHit[], PhysicsSweepError>;
+  /**
+   * Move a deformable with its entity instead of dragging it by its pins. Call it together with
+   * the `Transform` write; it takes effect at the next physics sync. `keep` carries the current
+   * shape and velocities to the new pose (a portal, a respawn in motion); `reset` returns to
+   * the rest shape at the new pose with no velocity (a cut, a fresh spawn). A jump of more
+   * than 3 m or a turn of more than 60 degrees in one step is treated as `keep` automatically.
+   */
+  teleportDeformable?: (
+    entity: number,
+    mode: 'keep' | 'reset',
+  ) => import('./soft-body.js').SoftBodyVoidResult;
+  /** Outcome of the last sync for an entity's enabled `Joint`; undefined when it has none. */
+  getJointStatus?: (entity: number) => import('./joint.js').JointStatus | undefined;
+  /** Every enabled `Joint` that failed in the last sync. */
+  getJointErrors?: () => readonly import('./joint.js').JointError[];
   /** Transactionally create ordinary body joints; all endpoints must already be synchronized. */
   createManagedJoints?: (
     inputs: readonly ManagedJointInput[],
@@ -296,6 +324,12 @@ export interface PhysicsWorld {
   // ── ECS-managed Deformable entity API (entity-keyed, no leaked native handles) ──
   /** True when the entity carries a live synchronized native deformable body. */
   hasDeformable?: (entity: number) => boolean;
+  /** Outcome of the last sync for an enabled `Deformable` entity; undefined when it has none. */
+  getDeformableStatus?: (
+    entity: number,
+  ) => import('./deformable-status.js').DeformableStatus | undefined;
+  /** Every enabled `Deformable` entity that failed to start in the last sync. */
+  getDeformableErrors?: () => readonly import('./deformable-status.js').DeformableError[];
   /** Read detached world-space particle positions and velocities for an ECS deformable entity. */
   getDeformableParticles?: (entity: number) => SoftBodyParticlesResult;
   /** Pick particles near a world point or along a ray on an ECS deformable entity. */

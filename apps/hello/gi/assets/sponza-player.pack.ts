@@ -11,9 +11,8 @@ import {
   DirectionalLight,
   DirectionalShadowFilterValue,
   DynamicResolution,
+  type GiDiagnostics,
   perspective,
-  resolveDiffuseGiTier,
-  skyEnvironmentFromSun,
   TONEMAP_UE_FILMIC,
 } from '@forgeax/engine/render';
 import { Transform, worldDespawnScene } from '@forgeax/engine/scene';
@@ -26,32 +25,15 @@ import {
   spawnSponzaSky,
 } from '../src/build-scene.ts';
 import {
-  diffuseGiFor,
   type GiCamera,
+  giProfileFor,
   SPONZA,
-  tierSceneFor,
   type Vec3,
 } from '../src/scenes.ts';
 
 const packageId = definePackageId('019fb37a-b02b-7a12-8b74-3c439f3a1e70');
 
 type SponzaGiMode = 'off' | 'irradiance-field' | 'screen-probe';
-
-interface DynamicGiFieldInspection {
-  readonly traversal?: string;
-  readonly traversalFallback?: unknown;
-  readonly acceleration?: unknown;
-}
-
-interface DynamicGiInspection {
-  readonly gather?: string;
-  readonly state?: string;
-  readonly submittedFrames?: number;
-  readonly field?: DynamicGiFieldInspection;
-  readonly traversal?: string;
-  readonly traversalFallback?: unknown;
-  readonly acceleration?: unknown;
-}
 
 interface SponzaGiInfo {
   readonly gather: string;
@@ -62,47 +44,24 @@ interface SponzaGiInfo {
   readonly submittedFrames: number;
 }
 
-function readGiInfoFromInspection(raw: unknown): SponzaGiInfo {
-  if (typeof raw !== 'object' || raw === null || !('gather' in raw)) {
+function readGiInfoFromInspection(raw: GiDiagnostics | undefined): SponzaGiInfo {
+  if (raw === undefined || raw.requestedMode === 'off') {
     return {
       gather: 'off',
       state: 'off',
       traversal: 'off',
-      fallback: undefined,
+      fallback: raw?.fallbackReason ?? 'disabled-by-config',
       acceleration: undefined,
       submittedFrames: 0,
     };
   }
-  const gi = raw as DynamicGiInspection;
-  const submittedFrames = typeof gi.submittedFrames === 'number' ? gi.submittedFrames : 0;
-  const state = typeof gi.state === 'string' ? gi.state : 'off';
-  if (gi.gather === 'screen-probe') {
-    return {
-      gather: gi.gather,
-      state,
-      traversal: gi.field?.traversal ?? 'preparing',
-      fallback: gi.field?.traversalFallback,
-      acceleration: gi.field?.acceleration,
-      submittedFrames,
-    };
-  }
-  if (gi.gather === 'irradiance-field') {
-    return {
-      gather: gi.gather,
-      state,
-      traversal: gi.traversal ?? 'preparing',
-      fallback: gi.traversalFallback,
-      acceleration: gi.acceleration,
-      submittedFrames,
-    };
-  }
   return {
-    gather: gi.gather ?? 'off',
-    state,
-    traversal: 'baked',
-    fallback: undefined,
-    acceleration: undefined,
-    submittedFrames,
+    gather: raw.gather ?? 'screen-probe',
+    state: raw.active ? 'ready' : raw.fallbackReason === 'feature-init-failed' ? 'failed' : 'off',
+    traversal: raw.active ? 'ray-query' : 'off',
+    fallback: raw.fallbackReason ?? undefined,
+    acceleration: raw.active ? { activePasses: raw.activePasses } : undefined,
+    submittedFrames: raw.active ? 1 : 0,
   };
 }
 
@@ -171,7 +130,7 @@ export const sponzaBuild: Plugin = {
             renderPath: 'deferred',
             ibl: false,
             ambientOcclusion: { enabled: false },
-            diffuseGi: diffuseGiFor('irradiance-field', SPONZA)!,
+            gi: giProfileFor('irradiance-field', SPONZA),
           },
         },
       },
@@ -281,57 +240,23 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
       };
       applyExposure();
 
-      const sponzaEnvironment = skyEnvironmentFromSun(
-        SPONZA.light.direction,
-        SPONZA.light.color,
-        SPONZA.light.intensity,
-      );
       const baseProfile = (() => {
         if (renderer === undefined) return undefined;
-        const { diffuseGi: _gi, ...rest } = renderer.inspect().profile;
+        const { gi: _gi, ...rest } = renderer.inspect().profile;
         return rest;
       })();
 
       const applyProfile = () => {
         if (renderer === undefined || baseProfile === undefined) return;
-        if (mode === 'off') {
-          renderer.setProfile(baseProfile);
-          return;
-        }
-        const tier = mode === 'screen-probe' ? 'epic' : 'medium';
-        const tierScene = {
-          ...tierSceneFor(SPONZA),
-          environment: sponzaEnvironment,
-          ...(reflections ? { reflections: true } : {}),
-        };
-        const resolved = resolveDiffuseGiTier(
-          tier,
-          tierScene,
-          renderer.inspect().capabilities,
-        );
-        if (!resolved.ok) return;
-        const diffuseGi = resolved.value.profile.diffuseGi;
-        const profile = { ...baseProfile, ...resolved.value.profile };
-        if (diffuseGi === undefined || !('field' in diffuseGi)) {
-          renderer.setProfile(profile);
-          return;
-        }
-        renderer.setProfile({
-          ...profile,
-          diffuseGi: {
-            ...diffuseGi,
-            field: {
-              ...diffuseGi.field,
-              hardwareRayTracing,
-              hardwareRayTracedShadows: hwrtShadows,
-            },
-          },
-        });
+        const gi =
+          mode === 'off' || !hardwareRayTracing
+            ? ({ mode: 'off' } as const)
+            : giProfileFor(mode, SPONZA, { reflections });
+        renderer.setProfile({ ...baseProfile, gi });
       };
       applyProfile();
 
-      const readGiInfo = () =>
-        readGiInfoFromInspection(renderer?.inspect({ fields: ['diffuseGi'] }).diffuseGi);
+      const readGiInfo = () => readGiInfoFromInspection(renderer?.inspect().gi);
 
       // Mount interactive HUD and control panel into the host-owned UI root.
       let syncUi = () => {};

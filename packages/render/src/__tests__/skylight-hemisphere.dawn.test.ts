@@ -27,7 +27,6 @@ const imports = Object.fromEntries(
     'lighting-directional',
     'lighting-ies-profile',
     'lighting-light-function',
-    'lighting-probe',
     'lighting-punctual',
     'lighting-rect-area',
     'lighting-spot-modifiers',

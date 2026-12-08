@@ -122,6 +122,15 @@ export interface KernelSceneSourceHost {
   ): Result<ShaderProgramId, KernelError>;
   setSkinPalette(skinKey: KernelResourceKey, matrices: Float32Array, jointCount?: number): number;
   removeMesh(key: KernelResourceKey): void;
+  /** Rewrite an existing mesh's vertex bytes in place; `ok(false)` when the mesh or backend path is absent. */
+  updateMeshVertices(
+    key: KernelResourceKey,
+    vertices: Float32Array,
+    bounds?: {
+      readonly boundsMin: readonly [number, number, number];
+      readonly boundsMax: readonly [number, number, number];
+    },
+  ): Result<boolean, KernelError>;
   removeMaterial(key: KernelResourceKey): void;
   removeTexture(key: KernelResourceKey): void;
   removeSampler(key: KernelResourceKey): void;
@@ -281,6 +290,24 @@ export class KernelSceneSource {
   setSkinPalette(skinKey: KernelResourceKey, matrices: Float32Array, jointCount?: number): number {
     if (this.isDisposed) return 0;
     return this.host.setSkinPalette(this.scopeKey(skinKey), matrices, jointCount);
+  }
+
+  /**
+   * Rewrite the vertices of a mesh this source owns without replacing its GPU identity.
+   * The byte length must match the mesh created by `ensureMesh`.
+   */
+  updateMeshVertices(
+    key: KernelResourceKey,
+    vertices: Float32Array,
+    bounds?: {
+      readonly boundsMin: readonly [number, number, number];
+      readonly boundsMax: readonly [number, number, number];
+    },
+  ): Result<boolean, KernelError> {
+    if (this.isDisposed) return this.disposedError('updateMeshVertices');
+    const scoped = this.scopeKey(key);
+    if (!this.ownedMeshKeys.has(scoped)) return ok(false);
+    return this.host.updateMeshVertices(scoped, vertices, bounds);
   }
 
   removeMesh(key: KernelResourceKey): void {

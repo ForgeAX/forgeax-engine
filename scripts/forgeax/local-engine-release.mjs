@@ -1218,6 +1218,35 @@ async function sourceMirrorEnabled() {
   }
 }
 
+async function restoreSealedCandidate(run, directory) {
+  const { readEngineCandidate } = await import('./engine-package-release.mjs');
+  const item = await readEngineCandidate(directory, run.version, run.sourceCommit);
+  const verifyRestored = async () => {
+    if (!(await exists(run.candidateRoot))) return false;
+    const restored = await readEngineCandidate(run.candidateRoot, run.version, run.sourceCommit);
+    if (restored.sha256 !== item.sha256)
+      throw new Error('engine-release-resume-candidate-conflict');
+    return true;
+  };
+  await step(
+    run,
+    'engine-candidate',
+    async () => {
+      if (await verifyRestored()) return;
+      const staging = await mkdtemp(resolve(run.root, 'sealed-candidate-'));
+      try {
+        for (const file of [basename(item.archive), 'engine-package.json', 'engine-candidate.json'])
+          await cp(resolve(directory, file), resolve(staging, file));
+        await readEngineCandidate(staging, run.version, run.sourceCommit);
+        await rename(staging, run.candidateRoot);
+      } finally {
+        await rm(staging, { recursive: true, force: true });
+      }
+    },
+    verifyRestored,
+  );
+}
+
 async function runEngineRelease(run, stage) {
   const policy = releasePolicy(run.version);
   const script = resolve(root, 'scripts/forgeax/engine-package-release.mjs');
@@ -1233,7 +1262,12 @@ async function runEngineRelease(run, stage) {
     );
     return;
   }
-  if (
+  const sealedCandidate = option('sealed-candidate');
+  if (sealedCandidate) {
+    if (stage !== 'candidate' || policy.channel !== 'stable')
+      throw new Error('engine-release-resume-stable-candidate-required');
+    await restoreSealedCandidate(run, resolve(sealedCandidate));
+  } else if (
     (stage === 'all' || stage === 'candidate') &&
     (candidateStep?.status !== 'passed' || !(await exists(candidateFile)))
   ) {
@@ -1247,14 +1281,7 @@ async function runEngineRelease(run, stage) {
           run,
           'engine-pack',
           'pnpm',
-          [
-            'engine:pack',
-            '--version',
-            run.version,
-            '--output',
-            run.candidateRoot,
-            ...(args.includes('--offline-zip') ? ['--offline-zip'] : []),
-          ],
+          ['engine:pack', '--version', run.version, '--output', run.candidateRoot],
           { cwd: lanePath(run, 'build'), env: releaseEnvironment(), githubAuth: true },
         );
       },
@@ -1308,8 +1335,6 @@ async function runEngineRelease(run, stage) {
         run,
         'engine-source-preflight',
         async () => {
-          if (!(await exists(resolve(lanePath(run, 'build'), 'packages/codec/pkg'))))
-            await prepareLanes(run, ['native', 'build']);
           const mirror = await prepareWorktree(run, 'mirror');
           await rm(projection, { recursive: true, force: true });
           await rm(preflight, { force: true });
@@ -1357,35 +1382,10 @@ async function runEngineRelease(run, stage) {
       run,
       'engine-github-release',
       async () => {
-        const packageReceipt = JSON.parse(
-          await readFile(resolve(run.candidateRoot, 'engine-package.json'), 'utf8'),
-        );
-        const offlineZip = packageReceipt.offlineZip;
-        const hasOfflineZip =
-          offlineZip !== undefined &&
-          typeof offlineZip.path === 'string' &&
-          (await exists(offlineZip.path));
         const notes = resolve(run.root, 'release-notes.md');
-        await writeFile(
-          notes,
-          engineReleaseNotes(
-            run.version,
-            hasOfflineZip ? { offlineZipName: basename(offlineZip.path) } : {},
-          ),
-        );
+        await writeFile(notes, engineReleaseNotes(run.version));
         const hashes = resolve(run.candidateRoot, 'SHA256SUMS');
-        const hashLines = [`${item.sha256}  ${basename(packFile)}`];
-        if (hasOfflineZip) hashLines.push(`${offlineZip.sha256}  ${basename(offlineZip.path)}`);
-        await writeFile(hashes, `${hashLines.join('\n')}\n`);
-        const releaseAssets = [
-          '--asset',
-          packFile,
-          ...(hasOfflineZip ? ['--asset', offlineZip.path] : []),
-          '--asset',
-          candidateFile,
-          '--asset',
-          hashes,
-        ];
+        await writeFile(hashes, `${item.sha256}  ${basename(packFile)}\n`);
         const result = await runCommand(
           run,
           'engine-github-release',
@@ -1400,7 +1400,12 @@ async function runEngineRelease(run, stage) {
             `ForgeAX Engine ${run.version}`,
             '--notes-file',
             notes,
-            ...releaseAssets,
+            '--asset',
+            packFile,
+            '--asset',
+            candidateFile,
+            '--asset',
+            hashes,
           ],
           {
             env: { GH_TOKEN: githubToken, GITHUB_REPOSITORY: githubRepository() },
@@ -1497,7 +1502,7 @@ async function main() {
   if (nodeBootstrap === 'reexecuted') return;
   if (has('help')) {
     process.stdout.write(
-      'Usage: pnpm engine:release:local -- [--version <release-version>] [--source-sha <full-sha>] [--stage candidate|preflight|promote|all] [--npm-token-file <path>] [--output <path>] [--worktrees <path>]\n',
+      'Usage: pnpm engine:release:local -- [--version <release-version>] [--source-sha <full-sha>] [--stage candidate|preflight|promote|all] [--sealed-candidate <path>] [--npm-token-file <path>] [--output <path>] [--worktrees <path>]\n',
     );
     return;
   }

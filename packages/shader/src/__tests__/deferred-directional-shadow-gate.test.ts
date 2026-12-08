@@ -40,9 +40,6 @@ const variants: Record<string, boolean>[] = [
   {},
   { ENV_BRDF_LUT: true },
   { STORAGE_BUFFER_AVAILABLE: true, CLUSTER_FORWARD_AVAILABLE: true },
-  { DEFERRED_LIGHT_PROBE_AVAILABLE: true },
-  { DEFERRED_DIFFUSE_GI_AVAILABLE: true },
-  { DEFERRED_LIGHT_PROBE_AVAILABLE: true, DEFERRED_DIFFUSE_GI_AVAILABLE: true },
   {
     STORAGE_BUFFER_AVAILABLE: true,
     CLUSTER_FORWARD_AVAILABLE: true,
@@ -79,8 +76,6 @@ it.each(
   expect(reflection.boundGlobals.some(({ group, binding }) => group === 1 && binding === 8)).toBe(
     false,
   );
-  const local = defines.DEFERRED_LIGHT_PROBE_AVAILABLE === true ? [0] : [];
-  const gi = defines.DEFERRED_DIFFUSE_GI_AVAILABLE === true ? [4] : [];
   for (const suffix of ['', '_reflections', '_subsurface']) {
     const bindings = (arraySuffix: string) =>
       reflection?.entryPoints?.find(
@@ -90,17 +85,17 @@ it.each(
       bindings('')
         ?.filter(({ group }) => group === 3)
         .map(({ binding }) => binding),
-    ).toEqual([...local, ...gi]);
+    ).toEqual([]);
     expect(
       bindings('_array_single')
         ?.filter(({ group }) => group === 3)
         .map(({ binding }) => binding),
-    ).toEqual([...local, 1, 3, ...gi]);
+    ).toEqual([1, 3]);
     expect(
       bindings('_array_dual')
         ?.filter(({ group }) => group === 3)
         .map(({ binding }) => binding),
-    ).toEqual([...local, 1, 2, 3, ...gi]);
+    ).toEqual([1, 2, 3]);
     // Both array lanes retain the shared sky fallback for surfaces without a local probe.
     for (const arraySuffix of ['_array_single', '_array_dual']) {
       expect(

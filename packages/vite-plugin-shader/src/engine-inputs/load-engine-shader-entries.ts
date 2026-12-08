@@ -4,10 +4,6 @@ import { readdir, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import {
-  FIELD_VISIBILITY_BOUNDS_WGSL,
-  SCREEN_PROBE_RECONSTRUCTION_WGSL,
-} from '@forgeax/engine-shader';
-import {
   type EngineShaderSource,
   SURFACE_SLOT_MODULE,
   stockShaderVariants,
@@ -101,8 +97,6 @@ const ENGINE_IMPORT_FILES = {
   'forgeax_material::terrain_surface': 'terrain-surface.wgsl',
   'forgeax_material::terrain_detail_surface': 'terrain-detail-surface.wgsl',
   'forgeax_material::terrain_id_surface': 'terrain-id-surface.wgsl',
-  'forgeax_ray::screen_probe': 'ray-screen-probe.wgsl',
-  'forgeax_ray::irradiance_field_sample': 'ray-irradiance-field-sample.wgsl',
   'forgeax_ray::screen_candidate': 'ray-screen-candidate.wgsl',
   'forgeax_ray::traversal': 'ray-traversal.wgsl',
   'forgeax_lighting::light_texture_resample_kernel': 'light-texture-resample-kernel.wgsl',
@@ -145,7 +139,6 @@ const ENGINE_IMPORT_FILES = {
   'forgeax_material::light_function_v1': 'light-function_v1.wgsl',
   'forgeax_pbr::lighting_ies_profile': 'lighting-ies-profile.wgsl',
   'forgeax_pbr::lighting_rect_area': 'lighting-rect-area.wgsl',
-  'forgeax_pbr::lighting_probe': 'lighting-probe.wgsl',
   'forgeax_pbr::lighting_attenuation': 'lighting-attenuation.wgsl',
   'forgeax_pbr::lighting_spot_projector': 'lighting-spot-projector.wgsl',
   'forgeax_view::fxaa': 'fxaa.wgsl',
@@ -499,28 +492,6 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
     rayQuery: readEntry('ray-query.wgsl'),
     rayPathTracer: readEntry('ray-path-tracer.wgsl', 'forgeax::engine-ray-path-tracer'),
     rayRasterSource: readGBufferEntry('ray-raster-source.wgsl'),
-    rayProbePlacement: readGBufferEntry('ray-probe-placement.wgsl'),
-    rayDiffuseComposite: readGBufferEntry('ray-diffuse-composite.wgsl'),
-    rayDiffuseReconstruct: readGBufferEntry('ray-diffuse-reconstruct.wgsl'),
-    rayIrradianceField: readGBufferEntry('ray-irradiance-field.wgsl', undefined, {
-      IRRADIANCE_FIELD_VISIBILITY: true,
-    }),
-    rayBakedField: readGBufferEntry('ray-irradiance-field.wgsl', undefined, {
-      IRRADIANCE_FIELD_VISIBILITY: false,
-    }).then((file) => ({ ...file, id: `${file.id}?baked` })),
-    rayScreenProbe: readGBufferEntry('ray-screen-probe.wgsl', undefined, {
-      IRRADIANCE_FIELD_VISIBILITY: true,
-      IRRADIANCE_FIELD_PROBE_VISIBILITY_CACHE: false,
-    }),
-    rayScreenProbeGenerate: readEntry('ray-screen-probe.wgsl', undefined, {
-      IRRADIANCE_FIELD_VISIBILITY: true,
-      IRRADIANCE_FIELD_PROBE_VISIBILITY_CACHE: true,
-    }).then((file) => ({ ...file, id: `${file.id}?generate-visibility-cache` })),
-    rayScreenProbeAtlas: readEntry('ray-screen-probe-atlas.wgsl', undefined, {
-      IRRADIANCE_FIELD_VISIBILITY: true,
-      IRRADIANCE_FIELD_RADIANCE_ATLAS: true,
-    }),
-    rayReflectionComposite: readGBufferEntry('ray-reflection-composite.wgsl'),
     // Two-Sided Foliage pixels carry diffuse transmission; other pixels pass zero.
     standardDeferred: readCompactGBufferEntry(
       'standard-deferred-lighting.wgsl',
@@ -551,8 +522,6 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
     ...(Object.fromEntries(
       Object.entries(ENGINE_IMPORT_FILES).map(([mod, file]) => [mod, readSource(file)]),
     ) as { [K in keyof typeof ENGINE_IMPORT_FILES]: Promise<string> }),
-    'forgeax_ray::screen_reconstruction': SCREEN_PROBE_RECONSTRUCTION_WGSL,
-    'forgeax_ray::field_visibility': FIELD_VISIBILITY_BOUNDS_WGSL,
     'forgeax_cloud::layer': entries.cloudLayer.then((file) => file.source),
     'forgeax_cloud::coordinates': density.then(
       ({ imports }) => imports['forgeax_cloud::coordinates'],

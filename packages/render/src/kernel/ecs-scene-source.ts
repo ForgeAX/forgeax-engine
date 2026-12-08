@@ -41,6 +41,7 @@ import { resolveVisibility, type VisibilitySnapshot } from '../extract/visibilit
 import type { WaterFluidBed } from '../water/fluid-kernel-feature';
 import { EcsAssetSync } from './ecs-asset-sync';
 import type { ShaderSourceProviderLike } from './ecs-custom-surface-sync';
+import { EcsDeformationSync } from './ecs-deformation-sync';
 import { EcsDerivedGeometrySync } from './ecs-derived-geometry-sync';
 import {
   EcsExternalTextureSync,
@@ -232,6 +233,12 @@ export class EcsSceneSource {
   private readonly lodSync = new EcsLodSync(this.objectIds);
   private readonly skinSync = new EcsSkinSync();
   private readonly morphSync = new EcsMorphSync();
+  private readonly deformationSync = new EcsDeformationSync();
+
+  /** Cloth and flesh pose sync state, for inspection and diagnostics. */
+  get deformation(): EcsDeformationSync {
+    return this.deformationSync;
+  }
   private compiled: CompiledWorldQueries | undefined;
   private lastStructureEpoch = -1;
   private readonly trackedSubmeshCounts = new Map<EntityHandle, number>();
@@ -470,22 +477,16 @@ export class EcsSceneSource {
     const morphChanged = this.autoSyncAssets
       ? this.morphSync.sync(world, this.assetSync)
       : undefined;
+    const deformChanged = this.autoSyncAssets
+      ? this.deformationSync.sync(world, this.assetSync)
+      : undefined;
     if (fullScan) {
       this.syncFullInitial(world, queries);
     } else {
       this.syncIncrementalDelta(world, queries);
       this.syncVisibilityInheritanceChanges(world, queries);
     }
-    if (
-      (newlySkinned !== undefined && newlySkinned.size > 0) ||
-      (morphChanged !== undefined && morphChanged.size > 0)
-    ) {
-      queries.all.forEach((row) => {
-        if (newlySkinned?.has(row.entity) === true || morphChanged?.has(row.entity) === true) {
-          this.visitUpsertRow(world, row);
-        }
-      });
-    }
+    this.upsertChangedGeometry(world, queries, newlySkinned, morphChanged, deformChanged);
     if (this.autoSyncAssets) {
       this.republishReplacedAssets(world, queries);
       this.syncDerivedGeometry(world, options?.elapsedSeconds ?? 0);
@@ -538,6 +539,26 @@ export class EcsSceneSource {
         replacedMatKeys !== undefined &&
         row.get(MeshRenderer).materials.some((m) => replacedMatKeys.has(Number(m)));
       if (meshMatch || matMatch) this.visitUpsertRow(world, row);
+    });
+  }
+
+  /** Upserts again every row whose skin, morph or deformed mesh changed this frame. */
+  private upsertChangedGeometry(
+    world: World,
+    queries: CompiledWorldQueries,
+    newlySkinned: ReadonlySet<EntityHandle> | undefined,
+    morphChanged: ReadonlySet<EntityHandle> | undefined,
+    deformChanged: ReadonlySet<EntityHandle> | undefined,
+  ): void {
+    if (!newlySkinned?.size && !morphChanged?.size && !deformChanged?.size) return;
+    queries.all.forEach((row) => {
+      if (
+        newlySkinned?.has(row.entity) ||
+        morphChanged?.has(row.entity) ||
+        deformChanged?.has(row.entity)
+      ) {
+        this.visitUpsertRow(world, row);
+      }
     });
   }
 
@@ -615,6 +636,7 @@ export class EcsSceneSource {
     this.assetSync.clear();
     this.skinSync.clear();
     this.morphSync.clear();
+    this.deformationSync.clear();
     this.defaultMaterialRegistered = false;
     this.source.dispose();
   }
@@ -1083,7 +1105,10 @@ export class EcsSceneSource {
       this.slots.mark(entity);
       return;
     }
-    const effectiveMeshKey = this.morphSync.getMorphedMeshKey(entity) ?? meshKey;
+    const effectiveMeshKey =
+      this.deformationSync.getDeformedMeshKey(entity) ??
+      this.morphSync.getMorphedMeshKey(entity) ??
+      meshKey;
     if (
       this.tryEmitLodOrInstanced(
         world,

@@ -179,7 +179,6 @@ Three direct entry points:
 
 1. `RectAreaLight` declares `color`, `intensity`, `width`, `height` and `range` through `@forgeax/engine-render`.
 2. `SpotLight` binds `IesProfileAsset` through `iesProfile`, an existing `TextureAsset` through `cookie`, and orientation through `rollDeg`.
-3. `LightProbe` declares only `irradiance` and `radius`; runtime reads verified assets from the same GUID Catalog.
 
 These fields are authored POD. Pack/producers emit published records, Catalog supplies locations, and runtime accepts only admitted/accepted read-only projections. `current`, `stale`, `lastKnownGood` and `verified` represent distinct evidence levels and are not interchangeable.
 

@@ -184,7 +184,6 @@ export {
   setLightFunctionAtlasSettings,
 } from './components/light-function.js';
 export * from './components/light-helpers.js';
-export { LightProbe } from './components/light-probe.js';
 export {
   LIGHT_SHAFTS_BOUNDS,
   LightShafts,
@@ -221,7 +220,6 @@ export { SpotLight } from './components/spot-light.js';
 export * from './components/visibility.js';
 export { ProjectedDecal, ProjectedDecalInvalidError } from './decals/component';
 export { clothPoseWriter, fleshPoseWriter } from './deformation/component';
-export { createClothFeature, createFleshFeature } from './deformation/feature';
 export {
   installRenderAblationDevtools,
   parseRenderAblation,
@@ -421,45 +419,50 @@ export type {
   RenderFeatureViewContext,
 } from './features/types.js';
 export { glyphTextGeometry } from './glyph-geometry';
-export type {
-  BarrelDistortionInspection,
-  BloomInspection,
-  DepthOfFieldInspection,
-  DepthOfFieldInspectionStatus,
-  FrameCacheCounters,
-  GpuDrivenLane,
-  GpuDrivenLaneReason,
-  GpuDrivenLaneSummary,
-  GpuDrivenProductionInspection,
-  GpuDrivenStructureMetrics,
-  LightInspection,
-  LodOcclusionInspection,
-  MaterialTextureSourceInspection,
-  MotionBlurExecutionPass,
-  MotionBlurExecutionReceipt,
-  MotionBlurInspection,
-  MotionBlurInspectionLane,
-  MotionBlurInspectionStatus,
-  ReflectionFallbackFailureStage,
-  ReflectionFallbackInspection,
-  ReflectionFallbackReadbackReceipt,
-  ReflectionFallbackReceipt,
-  ReflectionFallbackRecoveryAction,
-  ReflectionProbeInspection,
-  ReflectionProbeSelectionInspection,
-  RenderFeatureGraphInspection,
-  RenderFeatureHostInspection,
-  RenderFrameCacheInspection,
-  ShadowCacheStatistics,
-  ShadowRasterInspection,
-  ShadowRasterViewInspection,
-  ShadowViewIdentity,
-  ShadowViewInvalidationReason,
-  ShadowViewKind,
-  ShadowWorkloadCommands,
-  ShadowWorkloadObservation,
-  ShadowWorkloadPass,
-  TransmissionInspection,
+export {
+  type BarrelDistortionInspection,
+  type BloomInspection,
+  type DepthOfFieldInspection,
+  type DepthOfFieldInspectionStatus,
+  type FrameCacheCounters,
+  type GiDiagnostics,
+  type GiEffectiveMode,
+  type GiFallbackReason,
+  type GiRequestedMode,
+  type GpuDrivenLane,
+  type GpuDrivenLaneReason,
+  type GpuDrivenLaneSummary,
+  type GpuDrivenProductionInspection,
+  type GpuDrivenStructureMetrics,
+  type LightInspection,
+  type LodOcclusionInspection,
+  LUMEN_HWRT_FEATURE_IDENTITY,
+  type MaterialTextureSourceInspection,
+  type MotionBlurExecutionPass,
+  type MotionBlurExecutionReceipt,
+  type MotionBlurInspection,
+  type MotionBlurInspectionLane,
+  type MotionBlurInspectionStatus,
+  type ReflectionFallbackFailureStage,
+  type ReflectionFallbackInspection,
+  type ReflectionFallbackReadbackReceipt,
+  type ReflectionFallbackReceipt,
+  type ReflectionFallbackRecoveryAction,
+  type ReflectionProbeInspection,
+  type ReflectionProbeSelectionInspection,
+  type RenderFeatureGraphInspection,
+  type RenderFeatureHostInspection,
+  type RenderFrameCacheInspection,
+  type ShadowCacheStatistics,
+  type ShadowRasterInspection,
+  type ShadowRasterViewInspection,
+  type ShadowViewIdentity,
+  type ShadowViewInvalidationReason,
+  type ShadowViewKind,
+  type ShadowWorkloadCommands,
+  type ShadowWorkloadObservation,
+  type ShadowWorkloadPass,
+  type TransmissionInspection,
 } from './inspection-types.js';
 export {
   type InstanceBackendKind,
@@ -557,19 +560,9 @@ export type {
 // pipeline helpers remain behind the package boundary.
 export {
   DEFAULT_STANDARD_PROFILE,
-  type StandardBakedDiffuseGi,
-  type StandardCardCapture,
-  type StandardDiffuseGi,
-  type StandardExactDiffuseGi,
-  type StandardGlobalSdfRegion,
-  type StandardIrradianceField,
-  type StandardIrradianceFieldGi,
-  type StandardProbeClipmap,
-  type StandardProbeGlobal,
-  type StandardProbePlacement,
-  type StandardProbePlacementSeed,
-  type StandardScreenProbeGi,
-  type StandardScreenProbes,
+  type StandardGiLumenMode,
+  type StandardGiProfile,
+  type StandardLumenHwrtGi,
   type StandardVolumetricFogProfile,
   type StandardVolumetricFogQuality,
 } from './pipeline/standard-profile.js';
@@ -615,17 +608,6 @@ export {
   textureMipSkipForQuality,
   validateRenderQualityLimits,
 } from './quality.js';
-export * from './raytracing/diffuse-gi-tier.js';
-export {
-  IRRADIANCE_VOLUME_KIND,
-  type IrradianceVolume,
-  type IrradianceVolumeError,
-  type IrradianceVolumeErrorCode,
-  irradianceVolumeContribution,
-  irradianceVolumeKind,
-  validateIrradianceVolume,
-} from './raytracing/irradiance-volume.js';
-export type { BakedFieldInspection } from './raytracing/renderer-baked-field.js';
 /**
  * Public bounded GPU pass facts. Use the single `gpuPassTiming` opt-in,
  * `draw()` receipt, and `observe(receipt, { include: ['timings'] })` route.

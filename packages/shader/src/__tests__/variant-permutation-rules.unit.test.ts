@@ -59,10 +59,10 @@ describe('variant permutation rules', () => {
     expect(
       violatedVariantPermutationRules({
         STORAGE_BUFFER_AVAILABLE: false,
-        PROBE_BLEND_AVAILABLE: true,
+        EXTENDED_LIGHTING_AVAILABLE: true,
         GPU_DRIVEN_SCENE_INDEX_AVAILABLE: true,
       }).map((rule) => rule.axis),
-    ).toEqual(['PROBE_BLEND_AVAILABLE', 'GPU_DRIVEN_SCENE_INDEX_AVAILABLE']);
+    ).toEqual(['EXTENDED_LIGHTING_AVAILABLE', 'GPU_DRIVEN_SCENE_INDEX_AVAILABLE']);
   });
 
   it('publishes no directional PCSS axis (it is always on at compile time)', () => {
@@ -120,15 +120,12 @@ describe('variant permutation rules', () => {
       isSupportedVariantDefines({
         STORAGE_BUFFER_AVAILABLE: true,
         TRANSMISSION_AVAILABLE: false,
-        PROBE_BLEND_AVAILABLE: false,
         CLUSTER_FORWARD_AVAILABLE: true,
         DIRECTIONAL_SHADOW_SIMPLE: true,
         ...over,
       });
     expect(simple({})).toBe(true);
     expect(simple({ TRANSMISSION_AVAILABLE: true })).toBe(false);
-    expect(simple({ PROBE_BLEND_AVAILABLE: true, LEAN_LIGHTING: false })).toBe(true);
-    expect(simple({ PROBE_BLEND_AVAILABLE: true, LEAN_LIGHTING: true })).toBe(false);
     expect(simple({ STORAGE_BUFFER_AVAILABLE: false })).toBe(false);
     // Discarding draws (view clipping, LOD cross-fade + clipping) stay general.
     expect(simple({ CLIPPING_PLANES: false, LOD_DITHER: false })).toBe(true);
@@ -140,7 +137,6 @@ describe('variant permutation rules', () => {
       simple({
         DIRECTIONAL_SHADOW_SIMPLE: false,
         TRANSMISSION_AVAILABLE: true,
-        PROBE_BLEND_AVAILABLE: true,
       }),
     ).toBe(true);
   });
@@ -169,7 +165,6 @@ describe('variant permutation rules', () => {
     { ALPHA_MASK: true },
     { VISIBLE_SURFACE_AVAILABLE: true },
     { TRANSMISSION_AVAILABLE: true },
-    { PROBE_BLEND_AVAILABLE: true },
     { STORAGE_BUFFER_AVAILABLE: false },
     { CLIPPING_PLANES: true },
   ])('keeps the lean publication boundary with either receiver: %o', (boundary) => {

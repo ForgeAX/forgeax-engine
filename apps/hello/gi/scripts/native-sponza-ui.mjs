@@ -52,9 +52,24 @@ ${startup ? renderStartupCover('Sponza', undefined, 'Preparing graphics').replac
 <p>WASD move · Q/E down/up · Shift faster<br>Hold right mouse + drag to look · arrows also look<br>Left click buttons · Escape closes</p>
 </div></div></body></html>`;
 
+async function loadSystemUiFont() {
+  const candidates = [
+    join(process.env.SystemRoot ?? 'C:/Windows', 'Fonts', 'segoeui.ttf'),
+    '/System/Library/Fonts/Supplemental/Arial.ttf',
+    '/System/Library/Fonts/Helvetica.ttc',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+  ];
+  for (const path of candidates) {
+    try {
+      return await readFile(path);
+    } catch {}
+  }
+  throw new Error(`No system UI font found in: ${candidates.join(', ')}`);
+}
+
 /** Native host supplies WASM bytes and its installed system font; no global DOM. */
 export async function createNativeSponzaUi(facts, enqueue, onError, startup = false) {
-  const font = await readFile(join(process.env.SystemRoot ?? 'C:/Windows', 'Fonts', 'segoeui.ttf'));
+  const font = await loadSystemUiFont();
   const ui = await createBlitzUi({
     wasm,
     html: html(startup), font, fontFamily: 'Preview', width: facts.width, height: facts.height,
@@ -127,7 +142,7 @@ export async function createNativeSponzaUi(facts, enqueue, onError, startup = fa
     },
     ui,
     rendererUi: { kind: /** @type {const} */ ('sparse-strips'), shaders: gpuShaders, paint: (time) => ui.paintGpu(time) },
-    update({ mode, automatic, ev, giState, fieldState, exposureState, hardwareRayTracing = true, traversal = 'preparing', traversalFallback }) {
+    update({ mode, automatic, ev, giState, fieldState = undefined, exposureState, hardwareRayTracing = true, traversal = 'preparing', traversalFallback = undefined }) {
       const key = `${mode}|${automatic}|${ev}|${giState}|${fieldState}|${exposureState}|${hardwareRayTracing}|${traversal}|${traversalFallback}`;
       if (previous === key) return;
       previous = key;

@@ -41,7 +41,6 @@ import {
   type ExternalTextureStateInvalidReason,
   freezeBarrelDistortionMapping,
   isExternalTextureSource,
-  LightProbe,
   MeshFilter,
   MeshRenderer,
   type MeshResidencyError,
@@ -1887,7 +1886,7 @@ export function evaluatePublishedFeatures(params: {
 
 export function worldHasIndirectAmbientSource(world: World | undefined): boolean {
   if (world === undefined) return true;
-  for (const comp of [Skylight, LightProbe, AmbientOcclusion, ReflectionProbe] as const) {
+  for (const comp of [Skylight, AmbientOcclusion, ReflectionProbe] as const) {
     const q = world.query({ with: [comp] });
     if (!q.ok) continue;
     let found = false;

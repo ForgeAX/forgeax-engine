@@ -410,19 +410,14 @@ if (device.caps.rayQuery.supported) {
 ```
 
 Shaders starting with `enable wgpu_ray_query;` are a capability-gated variant and
-are refused (`feature-not-enabled`) on devices without Ray Query. Keep a compute/SDF
-traversal for every other device. Contract: `packages/rhi/README.md` §Hardware Ray Query.
-GI world traces select that pair through one WGSL seam, `worldTraversalWgsl('global-sdf' |
-'ray-query')` (`packages/render/README.md` §World traversal seam). The renderer selects the
-lane itself (`ray-query` iff supported and within limits, else `global-sdf` plus a closed
-`traversalFallback` in `inspect().diffuseGi`); there is no user knob. Browser/Dawn always
-report `backend-has-no-ray-query`. In Node, the opt-in `@forgeax/engine-rhi-wgpu-native`
-addon is a W3C-shaped `GPU` over native wgpu 30 with the Ray Query extension, consumed
-through the rhi-webgpu shim. To run any `*.dawn.test.ts` or the hello-gi scripts on it:
-
-- set `FORGEAX_WEBGPU_NODE=wgpu-native`;
-- `caps.rayQuery` is then derived from the real adapter (Lavapipe 25.2 and Metal included);
-- `FORGEAX_WGPU_NATIVE_RAY_QUERY=off` gives the Global SDF lane on the same device.
+are refused (`feature-not-enabled`) on devices without Ray Query. Contract:
+`packages/rhi/README.md` §Hardware Ray Query. Hardware-ray-traced Global Illumination
+(`LumenHwrt` via `StandardProfile.gi: { mode: 'lumen-hwrt' }`) checks `device.caps.rayQuery` and
+native scene-TLAS support before mounting shaders, falling back honestly to `effectiveMode: 'off'`
+with a closed `fallbackReason` in `renderer.inspect().gi` and `host.getFeatureDiagnostics().gi`.
+Browser/Dawn always report `backend-has-no-ray-query`. In Node, the opt-in
+`@forgeax/engine-rhi-wgpu-native` addon is a W3C-shaped `GPU` over native wgpu 30 with the Ray Query
+extension, consumed through the rhi-webgpu shim.
 
 For probe-direction or scheduling changes, run the production direction-integral
 audit plus in-place add and two-CameraView fairness on both native wgpu and Dawn;

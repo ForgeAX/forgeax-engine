@@ -315,7 +315,7 @@ if (device.caps.rayQuery.supported) {
 }
 ```
 
-以 enable wgpu_ray_query; 开头的 shader 为 capability variant，无 Ray Query 时 feature-not-enabled。其他设备保留 compute/SDF traversal。见 RHI README Hardware Ray Query。GI world trace 经单一 worldTraversalWgsl('global-sdf'|'ray-query') 接口选择；renderer 自选 supported 且 limits 内的 ray-query，否则 global-sdf，并在 inspect().diffuseGi 给封闭 traversalFallback，无用户开关。Browser/Dawn 始终 backend-has-no-ray-query。Node opt-in @forgeax/engine-rhi-wgpu-native 是 native wgpu30 + Ray Query extension 上的 W3C GPU，经 rhi-webgpu shim 消费。
+以 enable wgpu_ray_query; 开头的 shader 为 capability variant，无 Ray Query 时 feature-not-enabled。见 RHI README Hardware Ray Query。硬件光追全局光照（`LumenHwrt`，经 `StandardProfile.gi: { mode: 'lumen-hwrt' }` 配置）会在挂载 shader 前显式校验 `device.caps.rayQuery` 与原生场景 TLAS 支持，不满足时诚实回退 `effectiveMode: 'off'` 并在 `renderer.inspect().gi` / `host.getFeatureDiagnostics().gi` 上报封闭 `fallbackReason`。Browser/Dawn 始终 backend-has-no-ray-query。Node opt-in @forgeax/engine-rhi-wgpu-native 是 native wgpu30 + Ray Query extension 上的 W3C GPU，经 rhi-webgpu shim 消费。
 
 运行任意 *.dawn.test.ts/hello-gi scripts：设 FORGEAX_WEBGPU_NODE=wgpu-native；caps 来自真实 adapter（含 Lavapipe25.2/Metal）；FORGEAX_WGPU_NATIVE_RAY_QUERY=off 在同设备给 Global SDF 对照。
 

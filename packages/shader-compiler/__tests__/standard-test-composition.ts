@@ -46,7 +46,6 @@ const ENGINE_SOURCES = [
   'tangent-frame32.wgsl',
   'lighting-directional.wgsl',
   'lighting-punctual.wgsl',
-  'lighting-probe.wgsl',
   'standard-lighting.wgsl',
   'standard-gbuffer.wgsl',
   'standard-gbuffer-output.wgsl',

@@ -9,8 +9,6 @@ import {
   ANTIALIAS_TSR,
   DEFAULT_STANDARD_PROFILE,
   type FrameReceipt,
-  parseDiffuseGiTier,
-  resolveDiffuseGiTier,
 } from '@forgeax/engine-render';
 import { uploadTape } from '@forgeax/engine-rhi-debug/browser';
 import { Transform } from '@forgeax/engine-scene';
@@ -33,26 +31,21 @@ import {
 } from './build-scene.ts';
 import { giMaterialGuid } from './material-guids.ts';
 import {
-  diffuseGiFor,
   GI_MATERIAL_NAMES,
   GI_MODES,
   GI_SCENE_IDS,
   type GiMaterialName,
   type GiMode,
+  giProfileFor,
   PROCEDURAL_SCENES,
   parseGiMode,
   parseGiScene,
   SPONZA,
-  tierSceneFor,
 } from './scenes.ts';
 
 const query = new URLSearchParams(location.search);
 const sceneId = parseGiScene(query.get('scene'));
 const size = Number(query.get('size') ?? 512);
-const bounces = Number(query.get('bounces') ?? 1);
-const reconstruction = query.get('reconstruction');
-/** `tier=low|medium|high|epic` replaces `gi=` with the engine quality preset. */
-const tier = parseDiffuseGiTier(query.get('tier'));
 const state = {
   gi: parseGiMode(query.get('gi')),
   light: query.get('light') !== 'off',
@@ -135,50 +128,15 @@ function fail(message: string): never {
 }
 
 const baseProfile = renderer.inspect().profile;
-function applyTier(selected: NonNullable<typeof tier>) {
-  const { diffuseGi: _previous, ...profile } = baseProfile;
-  const resolved = resolveDiffuseGiTier(
-    selected,
-    tierSceneFor(sceneData),
-    renderer.inspect().capabilities,
-  );
-  const result = resolved.ok
-    ? renderer.setProfile({ ...profile, ...resolved.value.profile })
-    : resolved;
-  if (!result.ok) {
-    errors.push(result.error);
-    status.textContent = `tier ${selected}: ${result.error.code} (${result.error.hint})`;
-    return result;
-  }
-  controls.setLight(state.light, state.moved);
-  controls.setEmissive(state.emissive);
-  if (!state.path) controls.setCamera(sceneData.camera);
-  const lane = resolved.ok ? resolved.value : undefined;
-  status.textContent = `${sceneId} | tier ${selected} -> ${lane?.lane}${lane?.fallback ? ` (fallback: ${lane.fallback.reason})` : ''}`;
-  return result;
-}
-
 function applyState() {
-  if (tier !== undefined) return applyTier(tier);
-  if (sceneId === 'sponza' && state.gi === 'screen-probe') return applyTier('high');
-  const { diffuseGi: _previous, ...profile } = baseProfile;
-  const diffuseGi = diffuseGiFor(state.gi, sceneData, { maxBounces: bounces });
+  const { gi: _previous, ...profile } = baseProfile;
+  const gi = giProfileFor(state.gi, sceneData);
   const result = renderer.setProfile({
     ...profile,
     renderPath: 'deferred',
     ibl: false,
     ambientOcclusion: { enabled: false },
-    ...(diffuseGi === undefined
-      ? {}
-      : {
-          diffuseGi:
-            diffuseGi.gather === 'exact' &&
-            (reconstruction === 'spatial' ||
-              reconstruction === 'temporal' ||
-              reconstruction === 'combined')
-              ? { ...diffuseGi, reconstruction }
-              : diffuseGi,
-        }),
+    gi,
   });
   if (!result.ok) {
     errors.push(result.error);
@@ -188,7 +146,9 @@ function applyState() {
   controls.setLight(state.light, state.moved);
   controls.setEmissive(state.emissive);
   if (!state.path) controls.setCamera(sceneData.camera);
-  status.textContent = `${sceneId} | GI ${state.gi} | light ${state.light ? 'on' : 'off'}${state.moved ? ' (moved)' : ''} | emissive ${state.emissive ? 'on' : 'off'}`;
+  const diag = renderer.inspect().gi;
+  const fallbackNote = diag.fallbackReason ? ` (${diag.fallbackReason})` : '';
+  status.textContent = `${sceneId} | GI ${diag.effectiveMode}${fallbackNote} | light ${state.light ? 'on' : 'off'}${state.moved ? ' (moved)' : ''} | emissive ${state.emissive ? 'on' : 'off'}`;
   return result;
 }
 
@@ -282,7 +242,7 @@ declare global {
 }
 const api = {
   sceneId,
-  state: () => ({ ...state, tier, errors: errors.length, gi: renderer.inspect().diffuseGi }),
+  state: () => ({ ...state, errors: errors.length, gi: renderer.inspect().gi }),
   async set(next: Partial<Omit<typeof state, 'gi'>> & { gi?: GiMode }) {
     app.pause().unwrap();
     await settle();
@@ -290,20 +250,11 @@ const api = {
     const result = applyState();
     return result.ok ? { ok: true } : { ok: false, error: result.error.code };
   },
-  /** Settle the GI lane, then mean `frames` linear-HDR frames (one raw sample each). */
+  /** Warm up and mean `frames` linear-HDR frames (one raw sample each). */
   async observe(frames = 1, warm = 8) {
     app.pause().unwrap();
     await settle();
     for (let i = 0; i < warm; i++) await step();
-    const started = performance.now();
-    while (renderer.inspect().profile.diffuseGi !== undefined) {
-      const gi = renderer.inspect().diffuseGi;
-      if (gi?.state === 'failed') return { ok: false, error: gi };
-      if (gi?.state === 'ready' && typeof gi.submittedFrames === 'number' && gi.submittedFrames > 0)
-        break;
-      if (performance.now() - started > 120000) return { ok: false, error: gi };
-      await step();
-    }
     const sum = new Float32Array(size * size * 3);
     let timings: unknown;
     for (let k = 0; k < frames; k++) {
@@ -331,7 +282,7 @@ const api = {
       height: size,
       rgb: encodeBase64(new Uint8Array(sum.buffer)),
       timings,
-      inspect: renderer.inspect().diffuseGi,
+      inspect: renderer.inspect().gi,
     };
   },
   /** One RHI Debug tape of the next frame, uploaded through the dev-server tape endpoint. */

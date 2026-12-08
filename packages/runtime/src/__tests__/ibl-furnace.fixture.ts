@@ -3,7 +3,6 @@ import { createSphereGeometry } from '@forgeax/engine-geometry';
 import { halfFloat } from '@forgeax/engine-math';
 import {
   Camera,
-  LightProbe,
   Materials,
   MeshFilter,
   MeshRenderer,
@@ -293,13 +292,6 @@ export async function renderFurnace(
   const width = LAYOUTS[layout].width;
   const base = surface === 'sweep-gray' || surface === 'dielectric-gray' ? 0.5 : 1;
   buildFurnaceScene(world, layout, base);
-  if (options.blackProbe === true)
-    world
-      .spawn(
-        { component: Transform, data: { pos: [0, 0, -DEPTH] } },
-        { component: LightProbe, data: { irradiance: new Float32Array(27), radius: 20 } },
-      )
-      .unwrap();
   const lease = unwrap(renderer.attach(world));
   const original = renderer.inspect().profile;
   try {

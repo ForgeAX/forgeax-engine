@@ -608,6 +608,74 @@ describe('createKernelPublishedRendererAdapter', () => {
     assets.dispose();
   });
 
+  it('creates a static-switch material with the program contract its row carries', async () => {
+    const assets = new AssetRegistry();
+    const base = createBaseRenderer(1);
+    const identity = { source: 'worker-test', epoch: 1 };
+    const { renderer } = createKernelPublishedRendererAdapter({
+      baseRenderer: base.renderer,
+      assets,
+      identity,
+    });
+    const source = createSource(identity);
+    const mesh = source.assets.create(createPrimitiveMesh('cube').unwrap()).unwrap() as number;
+    // A static switch selects a cooked program, so the registry refuses the material without
+    // the projection that names it. The source registry of this fixture holds no cooked
+    // material, so plain materials hold the handles and the rows below stand for cooked ones.
+    const value = (red: number) =>
+      Materials.standard({
+        baseColor: [red, 0, 0, 1],
+        staticSwitches: { clearcoat: true },
+      }) as never;
+    const projection = {
+      materialGuid: '019a50a5-0000-7000-8000-000000000725',
+      publicationGeneration: 1,
+      specializationKey: 'clearcoat',
+      artifactHash: 'clearcoat',
+      passes: [],
+      runtimeValues: {},
+      staticSelection: ['static-switch:clearcoat=true'],
+    };
+    const [coated, shared, cleared] = [0, 1, 2].map(
+      () =>
+        source.assets.create(Materials.standard({ baseColor: [1, 0, 0, 1] })).unwrap() as number,
+    ) as [number, number, number];
+    spawnBox(source, mesh, coated);
+    spawnBox(source, mesh, shared);
+    spawnBox(source, mesh, cleared);
+    const published = source.publish([mesh]);
+    const packet: RenderPublication = {
+      ...published,
+      assets: [
+        ...published.assets,
+        { handle: coated, revision: 1, value: value(1), materialProjection: projection },
+        // A second material adopts the projection its holder was accepted with.
+        { handle: shared, revision: 1, value: value(0.5), materialProjectionSource: coated },
+        // Null clears the contract: this side refuses the switch and holds no material.
+        { handle: cleared, revision: 1, value: value(0.25), materialProjection: null },
+      ],
+    };
+    expect(
+      renderer.draw({ publication: encodeRenderPublication(packet), displayFrameId: 1 }).ok,
+    ).toBe(true);
+
+    const replicaWorld = base.state.attachedWorld as World;
+    // A query row is a view the iteration reuses, so each handle is read while it is current.
+    const materials: number[] = [];
+    for (const row of replicaWorld.query({ read: [MeshRenderer] }).unwrap())
+      materials.push(row.get(MeshRenderer).materials[0] as number);
+    const held = materials.filter((handle) => handle > 0 && assets.read(handle as never).ok);
+    expect(held).toHaveLength(2);
+    for (const handle of held)
+      expect(assets.getMaterialProjection(handle as never).unwrap()?.staticSelection).toEqual(
+        projection.staticSelection,
+      );
+
+    await renderer.dispose();
+    source.assets.dispose();
+    assets.dispose();
+  });
+
   it('applies a published material value patch to the held material', async () => {
     const assets = new AssetRegistry();
     const base = createBaseRenderer(1);

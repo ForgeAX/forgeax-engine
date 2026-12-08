@@ -1618,9 +1618,18 @@ declare class RawSoftBodySet {
     removeCluster(handle: number, cluster: number, islands: RawIslandManager, bodies: RawRigidBodySet, colliders: RawColliderSet, joints: RawImpulseJointSet, articulations: RawMultibodyJointSet): boolean;
     sbAddForce(handle: number, force: RawVector, wake_up: boolean): void;
     sbAddParticleForce(handle: number, i: number, force: RawVector, wake_up: boolean): void;
+    /**
+     * Applies the aerodynamic impulses of one step to a cloth; `flow` is the 20 floats of
+     * `SoftAirFlow` in declaration order. False, doing nothing, if `flow` has another length.
+     */
+    sbApplyAirImpulses(handle: number, triangles: Uint32Array, flow: Float32Array): boolean;
     sbApplyImpulse(handle: number, impulse: RawVector, wake_up: boolean): void;
     sbApplyImpulseAtPoint(handle: number, impulse: RawVector, point: RawVector, falloff_radius: number, wake_up: boolean): void;
     sbApplyParticleImpulse(handle: number, i: number, impulse: RawVector, wake_up: boolean): void;
+    /**
+     * Applies one impulse per particle from a flat xyz array; zero rows are skipped.
+     */
+    sbApplyParticleImpulses(handle: number, impulses: Float32Array, wake_up: boolean): void;
     sbApplyRadialImpulse(handle: number, center: RawVector, magnitude: number, falloff_radius: number, wake_up: boolean): void;
     sbAttachParticle(handle: number, i: number, body: number, bodies: RawRigidBodySet): void;
     sbAttachmentBody(handle: number, i: number): number;
@@ -1643,6 +1652,14 @@ declare class RawSoftBodySet {
     sbClusterParticles(handle: number, i: number): Uint32Array;
     sbClusterProxy(handle: number, i: number): number | undefined;
     sbClusterShapeMatchingEnabled(handle: number, i: number): boolean;
+    /**
+     * Writes every particle position into `out`; false, writing nothing, if its length differs.
+     */
+    sbCopyParticlePositions(handle: number, out: Float32Array): boolean;
+    /**
+     * Writes every particle velocity into `out`; false, writing nothing, if its length differs.
+     */
+    sbCopyParticleVelocities(handle: number, out: Float32Array): boolean;
     sbDetachParticle(handle: number, i: number): boolean;
     sbDihedralRestAngle(handle: number, i: number): number;
     /**
@@ -7636,6 +7653,17 @@ declare class SoftBody {
      */
     particlePositions(): Float32Array;
     /**
+     * Writes the world-space positions of every particle into `out` (flattened, as
+     * `particlePositions` returns them) without allocating. Returns `false`, leaving `out`
+     * untouched, when its length is not the particle count times the dimension.
+     */
+    copyParticlePositions(out: Float32Array): boolean;
+    /**
+     * Writes the velocities of every particle into `out` without allocating; see
+     * `copyParticlePositions`.
+     */
+    copyParticleVelocities(out: Float32Array): boolean;
+    /**
      * The velocity of the `i`-th particle.
      */
     particleVelocity(i: number, target?: Vector): Vector;
@@ -7898,6 +7926,17 @@ declare class SoftBody {
      * Applies an impulse to the `i`-th particle of this soft body.
      */
     applyParticleImpulse(i: number, impulse: Vector, wakeUp: boolean): void;
+    /**
+     * Applies one step of aerodynamic drag and lift to a cloth: `triangles` holds three particle
+     * indices per triangle and `flow` the 20 floats of the solver's `SoftAirFlow` (wind,
+     * downwind direction, side direction, turbulence, flutter, four wave phases, pressure factor,
+     * drag, lift, force cap, duration). Returns `false`, doing nothing, for another length.
+     */
+    applyAirImpulses(triangles: Uint32Array, flow: Float32Array): boolean;
+    /**
+     * Applies one impulse per particle from a flat xyz array; zero rows are skipped.
+     */
+    applyParticleImpulses(impulses: Float32Array, wakeUp: boolean): void;
     /**
      * Applies an impulse to the particles within `falloffRadius` of `point`, scaled down
      * linearly with their distance to it (`falloffRadius <= 0` applies it to every particle).

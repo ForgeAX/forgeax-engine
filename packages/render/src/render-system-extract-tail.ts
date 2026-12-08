@@ -77,13 +77,7 @@ import { validateChannelMask } from './components/lighting-channels';
 import { type StereoEye, stereoEyeCameras, stereoEyeViewport } from './components/stereo-camera';
 import { ProjectedDecalInvalidError } from './decals/component';
 import { extractProjectedDecals } from './decals/extract';
-import {
-  CLOTH_FEATURE,
-  Cloth,
-  deformationResource,
-  FLESH_FEATURE,
-  Flesh,
-} from './deformation/component';
+import { Cloth, Flesh } from './deformation/component';
 import { meshSlotBindingDeps } from './entity-materials';
 import {
   SpriteInstancesCountMismatchError,
@@ -301,7 +295,6 @@ const SOURCE_ENV_OPTIONAL_KEYS = [
   'reflectionProbes',
   'volumetricFog',
   'cloudLayer',
-  'lightProbes',
   'fogFailure',
 ] as const;
 /** Retain each unchanged environment entry even when another entry changes. */
@@ -350,7 +343,6 @@ function emptyExtractedFrame(): ExtractedFrame {
     dispatch: [],
     skylight: undefined,
     skylightCount: 0,
-    lightProbes: [],
     skybox: undefined,
     skyboxCount: 0,
     fog: undefined,
@@ -573,7 +565,6 @@ export function extractFrame(world: World, context: PreparedExtractContext): Ext
     dispatch: scope === undefined ? EMPTY_FRAME_ROWS : sortDispatchByQueue(scope.dispatch),
     skylight: environment.skylight,
     skylightCount: environment.skylightCount,
-    lightProbes: environment.lightProbes,
     skybox: environment.skybox,
     skyboxCount: environment.skyboxCount,
     fog,
@@ -3094,14 +3085,6 @@ function composeRenderable(
     ? scope.world.get(read.entity, GpuMeshVertexSource)
     : undefined;
   return {
-    ...(read.layout?.cloth || read.layout?.flesh
-      ? {
-          gpuVertexSource: {
-            feature: read.layout.cloth ? CLOTH_FEATURE : FLESH_FEATURE,
-            resource: deformationResource(scope.world.identity, read.entity),
-          },
-        }
-      : {}),
     ...(gpuVertex?.ok
       ? {
           gpuVertexSource: { feature: gpuVertex.value.feature, resource: gpuVertex.value.resource },

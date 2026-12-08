@@ -2,7 +2,6 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
-import probe from '../probe.json' with { type: 'json' };
 import recovery from '../recovery.json' with { type: 'json' };
 import rectArea from '../rect-area.json' with { type: 'json' };
 import spotModifiers from '../spot-modifiers.json' with { type: 'json' };
@@ -15,7 +14,6 @@ describe('M6 extended-lighting carriers', () => {
   it.each([
     ['rect-area', rectArea],
     ['spot-modifiers', spotModifiers],
-    ['probe', probe],
     ['recovery', recovery],
   ])('validates the %s carrier through the shared SceneCase contract', (carrier, fixture) => {
     const result = validateSceneCase(fixture);

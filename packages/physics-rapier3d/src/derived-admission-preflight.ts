@@ -2,6 +2,7 @@ import type {
   DerivedPhysicsMotion,
   DerivedPhysicsPublication,
   DerivedShapeInput,
+  JointDrive,
   ManagedJointInput,
   PhysicsVector,
 } from '@forgeax/engine-physics';
@@ -207,17 +208,44 @@ export function createManagedJointData(
   rapier: Rapier3DModule,
   input: ManagedJointInput,
 ): JointData {
-  return input.kind === 'hinge'
-    ? rapier.JointData.revoluteWithAxes(
-        toRapierVec3(input.anchorA),
-        toRapierVec3(input.anchorB),
+  const a = toRapierVec3(input.anchorA);
+  const b = toRapierVec3(input.anchorB);
+  switch (input.kind) {
+    case 'hinge':
+      return rapier.JointData.revoluteWithAxes(
+        a,
+        b,
         toRapierVec3(input.axisA),
         toRapierVec3(input.axisB),
-      )
-    : rapier.JointData.fixed(
-        toRapierVec3(input.anchorA),
-        toRapierQuat(input.frameA),
-        toRapierVec3(input.anchorB),
-        toRapierQuat(input.frameB),
       );
+    case 'fixed':
+      return rapier.JointData.fixed(a, toRapierQuat(input.frameA), b, toRapierQuat(input.frameB));
+    case 'slider':
+      return rapier.JointData.prismatic(a, b, toRapierVec3(input.axis));
+    case 'ball':
+      return rapier.JointData.spherical(a, b);
+    case 'distance':
+      return rapier.JointData.rope(input.maxLength, a, b);
+    case 'spring':
+      return rapier.JointData.spring(input.restLength, input.stiffness, input.damping, a, b);
+  }
+}
+
+/** Apply or remove the motor of a hinge or slider. */
+export function applyJointDrive(
+  joint: {
+    configureMotorPosition(target: number, stiffness: number, damping: number): void;
+    configureMotorVelocity(target: number, factor: number): void;
+    setMotorMaxForce?(maxForce: number): void;
+  },
+  drive: JointDrive | undefined,
+): void {
+  if (drive === undefined) {
+    joint.configureMotorVelocity(0, 0);
+    return;
+  }
+  joint.setMotorMaxForce?.(drive.maxForce ?? Number.MAX_VALUE);
+  if (drive.mode === 'position')
+    joint.configureMotorPosition(drive.target, drive.stiffness, drive.damping);
+  else joint.configureMotorVelocity(drive.target, drive.damping);
 }

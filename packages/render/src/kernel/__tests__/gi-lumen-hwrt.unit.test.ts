@@ -1,0 +1,491 @@
+import { World } from '@forgeax/engine-ecs';
+import {
+  FrameRecorder,
+  type KernelAssetApi,
+  type KernelCullSummary,
+  type KernelOwnedAssetApi,
+  kernelErr,
+  ok,
+  type RenderKernelExecutionTarget,
+  type ShaderProgramId,
+  type TextureId,
+} from '@forgeax/engine-render-kernel';
+import { RAY_QUERY_BACKEND_UNSUPPORTED, type RhiCaps } from '@forgeax/engine-rhi';
+import { describe, expect, it } from 'vitest';
+import { freezeRenderProfile, validateRenderProfile } from '../../assembly/renderer-profile';
+import { Camera, perspective } from '../../components/camera';
+import { DirectionalLight } from '../../components/directional-light';
+import { Skylight } from '../../components/skylight';
+import { LUMEN_HWRT_FEATURE_IDENTITY } from '../../inspection-types';
+import { DEFAULT_STANDARD_PROFILE, type StandardGiProfile } from '../../pipeline/standard-profile';
+import { renderProfileForQuality, renderProfileForRequirements } from '../../quality';
+import { EcsAutowireSync } from '../ecs-autowire-sync';
+import { resolveKernelHwrtCapability } from '../gi-controller';
+import { createKernelRenderHost } from '../kernel-render-host';
+
+interface MockKernelTracker {
+  readonly registeredShaders: string[];
+  failLumenShader: boolean;
+}
+
+function createMockKernel(options: {
+  readonly backendKind: RenderKernelExecutionTarget['backendKind'];
+  readonly supportsSceneAccel?: boolean | undefined;
+  readonly caps?: Readonly<RhiCaps> | undefined;
+}): { readonly kernel: RenderKernelExecutionTarget; readonly tracker: MockKernelTracker } {
+  const tracker: MockKernelTracker = {
+    registeredShaders: [],
+    failLumenShader: false,
+  };
+  let nextId = 1;
+  const assets: KernelAssetApi & KernelOwnedAssetApi = {
+    createMesh: () => ok(nextId++ as never),
+    destroyMesh: () => ok(undefined),
+    createTexture: () => ok(nextId++ as TextureId),
+    destroyTexture: () => ok(undefined),
+    createDynamicTexture: () => ok(nextId++ as never),
+    uploadDynamicTexture: () => ok(undefined),
+    destroyDynamicTexture: () => ok(undefined),
+    createBuffer: () => ok(nextId++ as never),
+    writeBuffer: () => ok(undefined),
+    destroyBuffer: () => ok(undefined),
+    createSampler: () => ok(nextId++ as never),
+    destroySampler: () => ok(undefined),
+    registerShaderProgram(desc) {
+      tracker.registeredShaders.push(desc.label ?? '');
+      if (
+        tracker.failLumenShader &&
+        (desc.label?.includes('lumen-hwrt') || desc.code.includes('wgpu_ray_query'))
+      ) {
+        return kernelErr(
+          'kernel-shader-compile-failed',
+          'registerShaderProgram',
+          'valid WGSL shader',
+          'simulated shader compile failure',
+        );
+      }
+      return ok(nextId++ as ShaderProgramId);
+    },
+    destroyShaderProgram: () => ok(undefined),
+    createMaterial: () => ok(nextId++ as never),
+    destroyMaterial: () => ok(undefined),
+  };
+
+  const recorder = new FrameRecorder();
+  const kernel: RenderKernelExecutionTarget = {
+    backendKind: options.backendKind,
+    supportsScene4Bgl: true,
+    ...(options.supportsSceneAccel === undefined
+      ? {}
+      : { supportsSceneAccel: options.supportsSceneAccel }),
+    ...(options.caps === undefined ? {} : { caps: options.caps }),
+    assets,
+    beginFrame: (_frameId, _w, _h) => {
+      recorder.reset();
+      return ok(recorder);
+    },
+    cull: () =>
+      ok({
+        visibleCount: 0,
+        culledCount: 0,
+        drawCalls: 0,
+        visibleBoundsMin: [0, 0, 0],
+        visibleBoundsMax: [0, 0, 0],
+        visibleLights: [],
+      } as KernelCullSummary),
+    submitFrame: () => ok({ frameId: 1, status: 'submitted' as const, submittedCommands: 0 }),
+  };
+
+  return { kernel, tracker };
+}
+
+function makeCaps(
+  rayQuery: RhiCaps['rayQuery'],
+  backendKind: RhiCaps['backendKind'] = 'webgpu',
+): RhiCaps {
+  return {
+    backendKind,
+    compute: true,
+    storageBuffer: true,
+    indirectDraw: true,
+    timestampQuery: false,
+    rgba16floatRenderable: true,
+    rayQuery,
+  } as unknown as RhiCaps;
+}
+
+function createBasicWorld(): World {
+  const world = new World();
+  world
+    .spawn({
+      component: Camera,
+      data: perspective({ fov: Math.PI / 3, aspect: 1, near: 0.1, far: 100 }),
+    })
+    .unwrap();
+  world
+    .spawn({
+      component: DirectionalLight,
+      data: {
+        direction: new Float32Array([0, -1, 0]),
+        color: new Float32Array([1, 1, 1]),
+        intensity: 2,
+      },
+    })
+    .unwrap();
+  world
+    .spawn({
+      component: Skylight,
+      data: { color: new Float32Array([0.5, 0.65, 0.85]), intensity: 1 },
+    })
+    .unwrap();
+  return world;
+}
+
+describe('StandardProfile.gi validation, freezing, and quality scaling', () => {
+  it('accepts valid off and lumen-hwrt profiles and rejects malformed GI fields', () => {
+    expect(
+      validateRenderProfile({ ...DEFAULT_STANDARD_PROFILE, gi: { mode: 'off' } }),
+    ).toBeUndefined();
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        gi: {
+          mode: 'lumen-hwrt',
+          gather: 'screen-probe',
+          reflectionsEnabled: true,
+          giIntensity: 1.5,
+          raysPerProbe: 2,
+          maxDistance: 48,
+          skyColor: [0.4, 0.6, 0.9],
+        },
+      }),
+    ).toBeUndefined();
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        gi: { mode: 'lumen-hwrt', gather: 'irradiance-field' },
+      }),
+    ).toBeUndefined();
+
+    // Rejects unknown mode, extra fields on off, invalid tuning ranges, and legacy diffuseGi
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        gi: { mode: 'screen-probe' as never },
+      }),
+    ).toContain("RenderProfile.gi.mode must be 'off' or 'lumen-hwrt'");
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        gi: { mode: 'off', gather: 'screen-probe' } as unknown as StandardGiProfile,
+      }),
+    ).toContain("mode 'off' does not accept");
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        gi: { mode: 'lumen-hwrt', raysPerProbe: 8 as never },
+      }),
+    ).toContain('RenderProfile.gi.raysPerProbe is invalid');
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        diffuseGi: { gather: 'screen-probe' },
+      } as never),
+    ).toContain("unsupported field 'diffuseGi'");
+  });
+
+  it('freezes StandardProfile.gi and scales raysPerProbe with globalIllumination quality', () => {
+    const profile = renderProfileForRequirements({
+      gi: {
+        mode: 'lumen-hwrt',
+        gather: 'screen-probe',
+        raysPerProbe: 4,
+        skyColor: [0.3, 0.5, 0.8],
+      },
+    });
+    const frozen = freezeRenderProfile(profile);
+    expect(Object.isFrozen(frozen.gi)).toBe(true);
+    if (frozen.gi?.mode === 'lumen-hwrt') {
+      expect(Object.isFrozen(frozen.gi.skyColor)).toBe(true);
+    }
+
+    const low = renderProfileForQuality(profile, {
+      resolution: 'high',
+      shadows: 'high',
+      ambientOcclusion: 'high',
+      reflections: 'high',
+      globalIllumination: 'low',
+      volumetrics: 'high',
+      textures: 'high',
+      shading: 'high',
+    });
+    expect(low.gi).toMatchObject({ mode: 'lumen-hwrt', raysPerProbe: 1 });
+  });
+});
+
+describe('resolveKernelHwrtCapability', () => {
+  it('reports exact closed fallback reasons across WebGPU, WebGL2, native no-feature, no-TLAS, and HWRT-capable kernels', () => {
+    const webgpu = createMockKernel({
+      backendKind: 'rust-wasm-rhi',
+      supportsSceneAccel: false,
+      caps: makeCaps(RAY_QUERY_BACKEND_UNSUPPORTED, 'webgpu'),
+    });
+    expect(resolveKernelHwrtCapability(webgpu.kernel)).toEqual({
+      supported: false,
+      reason: 'backend-has-no-ray-query',
+    });
+
+    const webgl2 = createMockKernel({
+      backendKind: 'rust-wgpu-wasm',
+      supportsSceneAccel: false,
+      caps: makeCaps(RAY_QUERY_BACKEND_UNSUPPORTED, 'wgpu-webgl2'),
+    });
+    expect(resolveKernelHwrtCapability(webgl2.kernel)).toEqual({
+      supported: false,
+      reason: 'backend-has-no-ray-query',
+    });
+
+    const adapterNoRq = createMockKernel({
+      backendKind: 'rust-wasm-rhi',
+      supportsSceneAccel: false,
+      caps: makeCaps({ supported: false, reason: 'adapter-lacks-feature' }, 'webgpu'),
+    });
+    expect(resolveKernelHwrtCapability(adapterNoRq.kernel)).toEqual({
+      supported: false,
+      reason: 'adapter-lacks-feature',
+    });
+
+    const rqNoTlas = createMockKernel({
+      backendKind: 'rust-wasm-rhi',
+      supportsSceneAccel: false,
+      caps: makeCaps(
+        {
+          supported: true,
+          maxBlasGeometryCount: 16,
+          maxBlasPrimitiveCount: 100_000,
+          maxTlasInstanceCount: 1024,
+          maxAccelerationStructuresPerShaderStage: 1,
+        },
+        'webgpu',
+      ),
+    });
+    expect(resolveKernelHwrtCapability(rqNoTlas.kernel)).toEqual({
+      supported: false,
+      reason: 'native-tlas-unavailable',
+    });
+
+    const nativeNoFeature = createMockKernel({
+      backendKind: 'rust-wgpu-native',
+      supportsSceneAccel: false,
+    });
+    expect(resolveKernelHwrtCapability(nativeNoFeature.kernel)).toEqual({
+      supported: false,
+      reason: 'adapter-lacks-feature',
+    });
+
+    const nativeHwrt = createMockKernel({
+      backendKind: 'rust-wgpu-native',
+      supportsSceneAccel: true,
+    });
+    expect(resolveKernelHwrtCapability(nativeHwrt.kernel)).toEqual({ supported: true });
+  });
+});
+
+describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
+  it('falls back honestly to off on no-HWRT backends without compiling ray-query shaders', () => {
+    const { kernel, tracker } = createMockKernel({
+      backendKind: 'rust-wasm-rhi',
+      supportsSceneAccel: false,
+      caps: makeCaps(RAY_QUERY_BACKEND_UNSUPPORTED, 'webgpu'),
+    });
+    const host = createKernelRenderHost(kernel, {
+      headless: true,
+      gi: { mode: 'lumen-hwrt', gather: 'screen-probe' },
+    }).unwrap();
+    const world = createBasicWorld();
+
+    try {
+      // Zero Lumen shaders were registered before or during fallback.
+      expect(tracker.registeredShaders.some((label) => label.includes('lumen-hwrt'))).toBe(false);
+
+      const expectedFallback = {
+        requestedMode: 'lumen-hwrt',
+        effectiveMode: 'off',
+        gather: 'screen-probe',
+        fallbackReason: 'backend-has-no-ray-query',
+        active: false,
+        activePasses: [],
+      };
+      expect(host.getGiDiagnostics()).toEqual(expectedFallback);
+      expect(host.getFeatureDiagnostics().gi).toEqual(expectedFallback);
+      const entry = host
+        .getFeatureDiagnostics()
+        .find((d) => d.identity === LUMEN_HWRT_FEATURE_IDENTITY);
+      expect(entry?.status).toBe('disabled');
+      expect(entry?.inspection).toEqual(expectedFallback);
+
+      // Same scene renders frames cleanly under fallback.
+      expect(host.renderWorld(world, { width: 64, height: 64 }).ok).toBe(true);
+
+      // Toggling to off on the same scene updates diagnostics cleanly.
+      expect(host.setGiConfig({ mode: 'off' }).ok).toBe(true);
+      expect(host.getGiDiagnostics()).toEqual({
+        requestedMode: 'off',
+        effectiveMode: 'off',
+        gather: null,
+        fallbackReason: 'disabled-by-config',
+        active: false,
+        activePasses: [],
+      });
+      expect(host.getFeatureDiagnostics().gi).toEqual(host.getGiDiagnostics());
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it('toggles lumen-hwrt -> off -> lumen-hwrt cleanly on the same scene when HWRT is supported', () => {
+    const { kernel, tracker } = createMockKernel({
+      backendKind: 'rust-wgpu-native',
+      supportsSceneAccel: true,
+    });
+    const host = createKernelRenderHost(kernel, {
+      headless: true,
+      gi: { mode: 'lumen-hwrt', gather: 'screen-probe' },
+    }).unwrap();
+    const world = createBasicWorld();
+
+    try {
+      expect(tracker.registeredShaders.some((label) => label.includes('lumen-hwrt'))).toBe(true);
+      expect(host.getGiDiagnostics()).toMatchObject({
+        requestedMode: 'lumen-hwrt',
+        effectiveMode: 'lumen-hwrt',
+        gather: 'screen-probe',
+        fallbackReason: null,
+        active: true,
+      });
+
+      expect(host.renderWorld(world, { width: 64, height: 64 }).ok).toBe(true);
+      const activeDiag = host.getGiDiagnostics();
+      expect(activeDiag.active).toBe(true);
+      expect(activeDiag.activePasses.length).toBeGreaterThan(0);
+      expect(activeDiag.activePasses.every((p) => p.startsWith('kernel.lumen-hwrt.'))).toBe(true);
+      expect(host.getFeatureDiagnostics().gi).toEqual(activeDiag);
+
+      // Turn OFF on the same scene
+      expect(host.setGiConfig({ mode: 'off' }).ok).toBe(true);
+      const offDiag = host.getGiDiagnostics();
+      expect(offDiag).toEqual({
+        requestedMode: 'off',
+        effectiveMode: 'off',
+        gather: null,
+        fallbackReason: 'disabled-by-config',
+        active: false,
+        activePasses: [],
+      });
+      expect(host.renderWorld(world, { width: 64, height: 64 }).ok).toBe(true);
+
+      // Turn ON again with irradiance-field gather without re-registering shaders
+      const shaderCountBefore = tracker.registeredShaders.length;
+      expect(host.setGiConfig({ mode: 'lumen-hwrt', gather: 'irradiance-field' }).ok).toBe(true);
+      expect(tracker.registeredShaders.length).toBe(shaderCountBefore);
+      expect(host.getGiDiagnostics()).toMatchObject({
+        requestedMode: 'lumen-hwrt',
+        effectiveMode: 'lumen-hwrt',
+        gather: 'irradiance-field',
+        fallbackReason: null,
+        active: true,
+      });
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it('records feature-init-failed instead of swallowing Lumen shader init errors', () => {
+    const { kernel, tracker } = createMockKernel({
+      backendKind: 'rust-wgpu-native',
+      supportsSceneAccel: true,
+    });
+    tracker.failLumenShader = true;
+    const host = createKernelRenderHost(kernel, { headless: true }).unwrap();
+
+    try {
+      const res = host.setGiConfig({ mode: 'lumen-hwrt', gather: 'screen-probe' });
+      expect(res.ok).toBe(false);
+      const diag = host.getGiDiagnostics();
+      expect(diag.requestedMode).toBe('lumen-hwrt');
+      expect(diag.effectiveMode).toBe('off');
+      expect(diag.fallbackReason).toBe('feature-init-failed');
+      expect(diag.active).toBe(false);
+      expect(diag.activePasses).toEqual([]);
+      expect(diag.error).toContain('simulated shader compile failure');
+      const entry = host
+        .getFeatureDiagnostics()
+        .find((d) => d.identity === LUMEN_HWRT_FEATURE_IDENTITY);
+      expect(entry?.status).toBe('failed');
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it('records structured fallback diagnostics in EcsAutowireSync without swallowing errors', () => {
+    const world = createBasicWorld();
+    const sync = new EcsAutowireSync({ mode: 'screen-probe' });
+    sync.sync(world, {
+      outputFormat: 'rgba8unorm',
+      enableAtmosphereSky: () =>
+        ok({
+          feature: { name: 'a', stage: 'pre-opaque', install: () => ok(undefined) },
+          setSunDirection: () => {},
+          dispose: () => {},
+        }),
+      enableGtao: () =>
+        ok({
+          feature: { name: 'g', stage: 'post-opaque', install: () => ok(undefined) },
+          dispose: () => {},
+        }),
+      enableSsr: () =>
+        ok({
+          feature: { name: 's', stage: 'post-opaque', install: () => ok(undefined) },
+          dispose: () => {},
+        }),
+      enableTaa: () =>
+        ok({
+          feature: { name: 't', stage: 'post-process', install: () => ok(undefined) },
+          resetHistory: () => {},
+          setBlendFactor: () => {},
+          dispose: () => {},
+        }),
+      enableSmaa: () =>
+        ok({
+          feature: { name: 'm', stage: 'post-process', install: () => ok(undefined) },
+          dispose: () => {},
+        }),
+      enableVolumetricFog: () =>
+        ok({
+          feature: { name: 'v', stage: 'post-opaque', install: () => ok(undefined) },
+          dispose: () => {},
+        }),
+      enableBoundedVolumetricMedia: () =>
+        ok({
+          feature: { name: 'b', stage: 'post-opaque', install: () => ok(undefined) },
+          featureName: 'b',
+          setMedia: () => false,
+          dispose: () => {},
+        }),
+      enableLumenHwrt: () =>
+        kernelErr(
+          'kernel-capability-unsupported',
+          'enableLumenHwrt',
+          'native Rust wgpu backend',
+          'native-tlas-unavailable',
+        ),
+      setFeatureEnabled: () => true,
+    });
+    const diag = sync.getLumenDiagnostics();
+    expect(diag.requestedMode).toBe('lumen-hwrt');
+    expect(diag.effectiveMode).toBe('off');
+    expect(diag.fallbackReason).toBe('native-tlas-unavailable');
+    expect(diag.active).toBe(false);
+    expect(diag.error).toContain('native-tlas-unavailable');
+  });
+});

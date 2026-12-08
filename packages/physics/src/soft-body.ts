@@ -108,6 +108,13 @@ export interface SoftBodyTrimeshDesc {
   readonly vertices: Float32Array;
   readonly indices: Uint32Array;
   readonly bendEdges?: Uint32Array;
+  /**
+   * Every stretch edge as flattened node pairs, replacing the edges derived from the triangles.
+   * The last `softEdgeCount` of them use `softEdgeSoftness` instead of the body's spring.
+   */
+  readonly edges?: Uint32Array;
+  readonly softEdgeCount?: number;
+  readonly softEdgeSoftness?: SoftBodySpringCoefficients;
   readonly naturalFrequency?: number;
   readonly dampingRatio?: number;
   readonly particleMass?: number;

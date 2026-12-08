@@ -8,7 +8,7 @@ import {
   PhysicsWorldResource,
 } from '@forgeax/engine-physics';
 import rapier3dPlugin from '@forgeax/engine-physics-rapier3d';
-import { createFleshFeature, fleshPoseWriter } from '@forgeax/engine/render';
+import { fleshPoseWriter } from '@forgeax/engine/render';
 import { Flesh } from '@forgeax/engine/scene';
 import {
   configureRuntimeAssetCatalog,
@@ -24,27 +24,10 @@ async function start() {
   const canvas = document.querySelector<HTMLCanvasElement>('#jelly')!,
     pause = document.querySelector<HTMLButtonElement>('#pause')!;
   const inspect = new URLSearchParams(location.search).has('inspect');
-  let requested = false,
-    observation: number[] = [];
-  const feature = createFleshFeature(
-    inspect
-      ? {
-          observeVertex: {
-            index: 12 * 25 + 12,
-            requested: () => requested,
-            accept: (_, position) => {
-              requested = false;
-              observation = Array.from(position);
-            },
-          },
-        }
-      : undefined,
-  );
   const app = (
     await createApp(
       canvas,
       { plugins: [rapier3dPlugin],
-        features: [feature],
         pointerLockAllowed: () => false,
         ...(runtimeBinding ? { assetRuntimeBinding: runtimeBinding } : {}),
       },
@@ -169,12 +152,7 @@ async function start() {
     Object.assign(window, {
       jellyInspection: {
         freeze,
-        witness: (amount: number) => {
-          observation = [];
-          requested = true;
-          freeze(amount);
-        },
-        position: () => observation,
+        deformation: () => app.renderer.inspect().deformation,
         completed: () => app.execution.report().frame.completed,
       },
     });

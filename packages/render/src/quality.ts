@@ -22,8 +22,7 @@ export const RENDERING_REQUIREMENT_KEYS = [
   'ambientOcclusion',
   'lightCount',
   'visibleSurface',
-  'diffuseGi',
-  'probePlacement',
+  'gi',
   'gpuOcclusion',
   'forwardPrepass',
   'directOutput',
@@ -59,9 +58,7 @@ export function renderProfileForRequirements(requirements: RenderingRequirements
     ...selected,
     ambientOcclusion:
       ambientOcclusion === undefined
-        ? selected.diffuseGi === undefined
-          ? DEFAULT_STANDARD_PROFILE.ambientOcclusion
-          : { enabled: false }
+        ? DEFAULT_STANDARD_PROFILE.ambientOcclusion
         : {
             ...ambientOcclusion,
             enabled: ambientOcclusion.enabled === undefined ? true : ambientOcclusion.enabled,
@@ -197,7 +194,7 @@ export function renderProfileForQuality(
   const source = authored ?? DEFAULT_STANDARD_PROFILE;
   const quality = resolveRenderQualityBudgets(groups, limits);
   const fog = resolveVolumetricFogProfile(source);
-  const gi = source.diffuseGi;
+  const gi = source.gi;
   return {
     ...source,
     quality,
@@ -214,32 +211,18 @@ export function renderProfileForQuality(
       depth: groups.volumetrics === 'high' ? fog.depth : 48,
       tileSize: fog.tileSize === 16 || groups.volumetrics === 'low' ? 16 : 4,
     },
-    ...(gi === undefined ? {} : { diffuseGi: resolveGiQuality(gi, groups.globalIllumination) }),
+    ...(gi === undefined ? {} : { gi: resolveGiQuality(gi, groups.globalIllumination) }),
   };
 }
 
 function resolveGiQuality(
-  gi: NonNullable<RenderProfile['diffuseGi']>,
+  gi: NonNullable<RenderProfile['gi']>,
   level: RenderQualityLevel,
 ): typeof gi {
-  if (level === 'high' || gi.gather === 'exact') return gi;
-  if (gi.gather === 'baked') return { ...gi, resolution: 'half' };
-  const field = {
-    ...gi.field,
-    resolution: 'half' as const,
-    raysPerProbe: Math.min(gi.field.raysPerProbe, level === 'low' ? 16 : 32),
-    probeBudget: Math.min(gi.field.probeBudget, level === 'low' ? 4 : 16),
-  };
-  return gi.gather === 'screen-probe'
-    ? {
-        ...gi,
-        field,
-        probes: {
-          ...gi.probes,
-          downsample: Math.max(gi.probes.downsample, level === 'low' ? 32 : 16) as 16 | 32,
-        },
-      }
-    : { ...gi, field };
+  if (level === 'high' || gi.mode === 'off') return gi;
+  const maxRays = level === 'low' ? 1 : 2;
+  const raysPerProbe = Math.min(gi.raysPerProbe ?? 2, maxRays) as 1 | 2 | 3 | 4;
+  return { ...gi, raysPerProbe };
 }
 
 export function textureMipSkipForQuality(

@@ -18,6 +18,7 @@ import { TransformInterpolation } from '@forgeax/engine-scene';
 import type { RigidBodyType } from '@forgeax/engine-types';
 import { PhysicsError } from '@forgeax/engine-types';
 import type { PhysicsVector } from './derived-physics.js';
+import { Joint } from './joint.js';
 
 export type { RigidBodyType };
 
@@ -260,6 +261,8 @@ export const Deformable = defineComponent('Deformable', {
   volumeFactor: { type: 'f32', default: 1 },
   stiffnessScale: { type: 'f32', default: 1 },
   dampingScale: { type: 'f32', default: 1 },
+  /** How strongly the `Wind` resource acts on this cloth; 0 shelters it. */
+  windScale: { type: 'f32', default: 1 },
   collisionGroups: { type: 'u32', default: 0x0001_ffff },
   solverGroups: { type: 'u32', default: 0xffff_ffff },
 });
@@ -273,6 +276,7 @@ const PHYSICS_COMPONENTS: readonly Component[] = [
   Collider,
   CollidingEntities,
   Deformable,
+  Joint,
   RigidBody,
 ];
 

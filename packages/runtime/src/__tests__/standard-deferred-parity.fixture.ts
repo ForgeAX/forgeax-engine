@@ -5,7 +5,6 @@ import {
   ClippingPlanes,
   clippingPlanesData,
   DirectionalLight,
-  LightProbe,
   Materials,
   MeshFilter,
   MeshRenderer,
@@ -159,12 +158,6 @@ export async function verifyStandardDeferredParity(
   world.spawn({ component: Skylight, data: { color: [0.3, 0.4, 0.5], intensity: 0.4 } }).unwrap();
   const sh = new Float32Array(27);
   sh.set([4, 8, 12]);
-  const probe = world
-    .spawn(
-      { component: Transform, data: {} },
-      { component: LightProbe, data: { irradiance: sh, radius: 10 } },
-    )
-    .unwrap();
   const lease = unwrap(renderer.attach(world));
   const errors: unknown[] = [];
   const unsubscribe = renderer.subscribe((event) => {
@@ -333,13 +326,6 @@ export async function verifyStandardDeferredParity(
     world.set(sun, DirectionalLight, { intensity: 1 }).unwrap();
     world.set(point, PointLight, { intensity: 5 }).unwrap();
     world.despawn(caster).unwrap();
-    // Probe removal falsifies the SH row carried through the G-buffer.
-    const withProbe = await sample('deferred', false);
-    world.set(probe, LightProbe, { irradiance: new Float32Array(27) }).unwrap();
-    const withoutProbe = await sample('deferred', false);
-    expect(
-      Math.max(...withProbe.map((value, index) => value - (withoutProbe[index] ?? Number.NaN))),
-    ).toBeGreaterThan(0.01);
     world.set(sun, DirectionalLight, { intensity: 0 }).unwrap();
     world.set(point, PointLight, { intensity: 0 }).unwrap();
     const dark = await sample('deferred', true);

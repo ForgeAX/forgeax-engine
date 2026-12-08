@@ -24,7 +24,6 @@ const imports = Object.fromEntries(
     'lighting-directional',
     'lighting-ies-profile',
     'lighting-light-function',
-    'lighting-probe',
     'lighting-punctual',
     'lighting-rect-area',
     'lighting-spot-modifiers',
@@ -102,7 +101,6 @@ async function compose(source: string, atmosphere = false): Promise<string> {
     defines: {
       STORAGE_BUFFER_AVAILABLE: true,
       CLUSTER_FORWARD_AVAILABLE: false,
-      PROBE_BLEND_AVAILABLE: false,
       WATER_USE_REFLECTIONS: true,
       ...(atmosphere ? { ATMOSPHERE_AVAILABLE: true } : {}),
     },

@@ -3037,9 +3037,10 @@ Keep cube-face completion, recovery windows and every pixel/replay falsifier.
 Lens samples override the default to six frames and retain their composition
 window to preserve the 60-frame fixture lifetime. Keep convergence, asynchronous
 readiness and canonical 60-frame smoke budgets.
-Remove report-only GPU benchmarks without a cost bound. GI pass-presence checks
-reuse `renderer-irradiance-field.fixture.ts`'s consecutive-frame observation;
-keep per-frame absence checks, numerical thresholds, replay and falsifiers.
+Remove report-only GPU benchmarks without a cost bound. GI diagnostics and
+pass-presence checks inspect `renderer.inspect().gi` and
+`host.getFeatureDiagnostics().gi`; keep per-frame absence checks, numerical
+thresholds, replay and falsifiers.
 Direct-light regression and HDRP producer scopes are disjoint: `pnpm test:dawn`
 owns regressions, required color-lighting metrics owns the four native captures
 joined with Browser URP. For a producer failure, run

@@ -329,10 +329,17 @@ class V8Host {
   uint64_t next_codec_call_id_ = 1;
   std::unordered_map<uint64_t, v8::Global<v8::Promise::Resolver>> pending_codec_calls_;
 
+  struct PendingTask {
+    std::function<void(V8Host&)> fn;
+    int64_t coalesced_touch_move_pointer_id = -1;
+  };
+
+  void PostCoalescedTouchMove(int64_t pointer_id, std::function<void(V8Host&)> task);
+
   // Cross-thread task queue & lock-free VSync wakeup.
   mutable std::mutex queue_mutex_;
   std::condition_variable queue_cv_;
-  std::deque<std::function<void(V8Host&)>> pending_tasks_;
+  std::deque<PendingTask> pending_tasks_;
   std::atomic<bool> vsync_pending_{false};
   std::atomic<int64_t> last_vsync_nanos_{0};
   std::atomic<bool> stop_requested_{false};

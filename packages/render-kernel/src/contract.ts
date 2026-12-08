@@ -501,6 +501,8 @@ export interface RenderKernelExecutionTarget {
   recoverDevice?(): Result<number, KernelError>;
   flush?(): Result<void, KernelError>;
   trimPoolTextures?(): Result<number, KernelError>;
+  /** Registers a listener invoked before `trimPoolTextures()` reclaims kernel pool resources. */
+  registerTrimListener?(listener: () => void): () => void;
   /** Fast batched single-draw custom GLSL pass bypassing FrameRecorder & RenderGraph. */
   executeDirectCustomDraw?(desc: KernelDirectCustomDrawDesc): Result<void, KernelError>;
   /** Fast batched render-target clear pass bypassing FrameRecorder & RenderGraph. */

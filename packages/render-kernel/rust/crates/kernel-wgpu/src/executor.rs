@@ -20,13 +20,14 @@ use forgeax_render_kernel_core::planner::{
 #[cfg(feature = "vello-gpu")]
 use forgeax_render_kernel_core::planner::PHYS_RASTER_NATIVE_UI;
 use forgeax_render_kernel_core::pso::{
-    BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, LAYOUT_FAMILY_SCENE_4BGL, PASS_TAG_FORWARD_OPAQUE,
-    PASS_TAG_FORWARD_TRANSPARENT, SURFACE_SWAPCHAIN_HANDLE,
+    BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, LAYOUT_FAMILY_SCENE_4BGL, SURFACE_SWAPCHAIN_HANDLE,
 };
 use forgeax_render_kernel_core::scene::{RetainedRenderScene, BATCH_INSTANCE_BIT};
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU64;
 
+#[path = "executor_memory.rs"]
+mod executor_memory;
 #[path = "executor_pipelines.rs"]
 mod executor_pipelines;
 #[path = "executor_readback.rs"]
@@ -87,21 +88,6 @@ pub(crate) fn purge_native_allocator() {
         }
     }
 }
-
-/// Cap accumulated `wgpu::Queue::write_*` staging buffers during bulk first-frame uploads
-/// (e.g. hundreds of scene textures/meshes before the first render submit) so unified-memory
-/// mobile devices stay well below Jetsam limits while steady-state frames never flush early.
-const UPLOAD_STAGING_FLUSH_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Once destroyed GPU textures/meshes/buffers reach this threshold, trigger a non-blocking
-/// `wgpu::Device::poll(Poll)` so Vulkan/Metal/DX12 backing memory returns promptly without
-/// stalling steady frames.
-const DESTROY_RECLAIM_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Cumulative destroyed GPU bytes required before invoking a native allocator purge outside
-/// explicit scene-switch `trim_pool_textures()` calls. Prevents Android Scudo `M_PURGE_ALL`
-/// global shard locks from causing p95 frame spikes during small steady-state churn.
-const DESTROY_PURGE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum number of submitted frames allowed in flight on the GPU simultaneously.
 /// Keeps CPU/GPU pipelined (2 frames overlapped) while preventing unthrottled multi-view warm-up,
@@ -212,7 +198,7 @@ pub struct WgpuKernelExecutor {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) pipeline_cache: Option<crate::pipeline_cache::PersistentPipelineCache>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) spirv_cache: Option<crate::spirv_cache::PersistentSpirvCache>,
+    pub(super) shader_compiler: std::sync::Arc<SharedShaderCompiler>,
     #[cfg(feature = "vello-gpu")]
     vello_gpu_host: Option<VelloGpuHost>,
     #[cfg(feature = "vello-gpu")]
@@ -236,59 +222,182 @@ pub struct WgpuKernelExecutor {
     pub(super) pso_prewarm_resource_gen: u64,
     pub(super) last_prewarmed_resource_gen: u64,
     pub(super) last_prewarmed_object_count: usize,
+    pub(super) compiled_psos_this_frame: u32,
+    pub(super) mobile_post_trim_sync_frames: u8,
+}
+
+/// Thread-safe WGSL/SPIR-V shader module compiler shared between `WgpuKernelExecutor` and
+/// `DedicatedNativeRenderThread`. Allows `register_shader_program` on the caller thread to parse
+/// and validate WGSL directly against the cloned `wgpu::Device` (and AOT `.spvpack` cache)
+/// without stalling behind queued frames/uploads in the render-thread FIFO, while serializing
+/// `wgpu::Device` error-scope usage cleanly across threads.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct SharedShaderCompiler {
+    device: std::sync::Mutex<wgpu::Device>,
+    spirv_cache: std::sync::Mutex<Option<crate::spirv_cache::PersistentSpirvCache>>,
+    error_scope_lock: std::sync::Mutex<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SharedShaderCompiler {
+    pub(crate) fn new(
+        device: wgpu::Device,
+        spirv_cache: Option<crate::spirv_cache::PersistentSpirvCache>,
+    ) -> Self {
+        Self {
+            device: std::sync::Mutex::new(device),
+            spirv_cache: std::sync::Mutex::new(spirv_cache),
+            error_scope_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn replace_device(
+        &self,
+        device: wgpu::Device,
+        spirv_cache: Option<crate::spirv_cache::PersistentSpirvCache>,
+    ) {
+        if let Ok(mut guard) = self.device.lock() {
+            *guard = device;
+        }
+        if let Ok(mut guard) = self.spirv_cache.lock() {
+            *guard = spirv_cache;
+        }
+    }
+
+    pub(crate) fn lock_error_scope(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.error_scope_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn compile_shader_modules(
+        &self,
+        raw_label: &str,
+        module_label: &str,
+        desc: &NativeShaderProgramDesc,
+        validate_wgsl: bool,
+    ) -> Result<(wgpu::ShaderModule, Option<wgpu::ShaderModule>), NativeKernelError> {
+        // Wrap the entire compilation path in an autoreleasepool because caller-thread
+        // `register_shader_program` calls on iOS/macOS run outside the render thread's per-message
+        // pool; Metal compiler temporaries and error-scope wrappers would otherwise accumulate
+        // across 100+ scene shader registrations.
+        apple_autoreleasepool(|| {
+            self.compile_shader_modules_inner(raw_label, module_label, desc, validate_wgsl)
+        })
+    }
+
+    fn compile_shader_modules_inner(
+        &self,
+        raw_label: &str,
+        module_label: &str,
+        desc: &NativeShaderProgramDesc,
+        validate_wgsl: bool,
+    ) -> Result<(wgpu::ShaderModule, Option<wgpu::ShaderModule>), NativeKernelError> {
+        let device = self
+            .device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if desc.layout_family_id == LAYOUT_FAMILY_SCENE_4BGL as u32
+            && desc.compute_entry_point.is_none()
+        {
+            let vs_ep = desc.vertex_entry_point.as_deref().unwrap_or("vs_main");
+            let fs_ep = desc.fragment_entry_point.as_deref().or_else(|| {
+                if desc.code.contains("@fragment") {
+                    Some("fs_main")
+                } else {
+                    None
+                }
+            });
+            let spv_result = {
+                let mut spv_guard = self
+                    .spirv_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                spv_guard
+                    .as_mut()
+                    .map(|spv_cache| spv_cache.get_or_compile(&desc.code, vs_ep, fs_ep))
+            };
+            if let Some(res) = spv_result {
+                match res {
+                    Ok(Some(pair)) => {
+                        let vs_label = format!("{module_label}.vs");
+                        let vs_entry = [wgpu::PassthroughShaderEntryPoint {
+                            name: std::borrow::Cow::Borrowed(vs_ep),
+                            workgroup_size: (0, 0, 0),
+                        }];
+                        // SAFETY: SPIR-V words were produced by Naga after full WGSL validation
+                        // and verified by FSPV magic + key hash + FNV-1a checksum before load.
+                        let vs_module = unsafe {
+                            device.create_shader_module_passthrough(
+                                wgpu::ShaderModuleDescriptorPassthrough {
+                                    label: Some(vs_label.as_str()),
+                                    entry_points: std::borrow::Cow::Borrowed(&vs_entry),
+                                    spirv: Some(std::borrow::Cow::Borrowed(&pair.vs_words)),
+                                    ..Default::default()
+                                },
+                            )
+                        };
+                        let fs_module = match (fs_ep, pair.fs_words.as_deref()) {
+                            (Some(ep), Some(words)) => {
+                                let fs_label = format!("{module_label}.fs");
+                                let fs_entry = [wgpu::PassthroughShaderEntryPoint {
+                                    name: std::borrow::Cow::Borrowed(ep),
+                                    workgroup_size: (0, 0, 0),
+                                }];
+                                Some(unsafe {
+                                    device.create_shader_module_passthrough(
+                                        wgpu::ShaderModuleDescriptorPassthrough {
+                                            label: Some(fs_label.as_str()),
+                                            entry_points: std::borrow::Cow::Borrowed(&fs_entry),
+                                            spirv: Some(std::borrow::Cow::Borrowed(words)),
+                                            ..Default::default()
+                                        },
+                                    )
+                                })
+                            }
+                            _ => None,
+                        };
+                        return Ok((vs_module, fs_module));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        return Err(NativeKernelError::CoreError(format!(
+                            "create_shader_module '{raw_label}' failed: {err}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let module = if validate_wgsl {
+            let _scope_guard = self.lock_error_scope();
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = apple_autoreleasepool(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(module_label),
+                    source: wgpu::ShaderSource::Wgsl(desc.code.as_str().into()),
+                })
+            });
+            if let Some(err) = pollster::block_on(val_scope.pop()) {
+                return Err(NativeKernelError::CoreError(format!(
+                    "create_shader_module '{raw_label}' failed: {err}"
+                )));
+            }
+            module
+        } else {
+            apple_autoreleasepool(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(module_label),
+                    source: wgpu::ShaderSource::Wgsl(desc.code.as_str().into()),
+                })
+            })
+        };
+        Ok((module, None))
+    }
 }
 
 impl WgpuKernelExecutor {
-    #[inline]
-    fn poll_device_on(device: &wgpu::Device) {
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        #[cfg(target_arch = "wasm32")]
-        let _ = device.poll(wgpu::PollType::Poll);
-    }
-
-    #[inline]
-    fn poll_device_sync(&self) {
-        Self::poll_device_on(&self.device);
-    }
-
-    #[inline]
-    pub(super) fn note_staging_write(&mut self, bytes: u64) {
-        self.pending_staging_bytes = self.pending_staging_bytes.saturating_add(bytes);
-        if self.pending_staging_bytes >= UPLOAD_STAGING_FLUSH_BUDGET_BYTES {
-            self.flush_pending_staging();
-        }
-    }
-
-    #[inline]
-    pub(super) fn note_destroyed_gpu_bytes(&mut self, bytes: u64) {
-        self.pending_destroy_bytes = self.pending_destroy_bytes.saturating_add(bytes);
-        self.pending_purge_bytes = self.pending_purge_bytes.saturating_add(bytes);
-        if self.pending_destroy_bytes >= DESTROY_RECLAIM_BUDGET_BYTES {
-            self.pending_destroy_bytes = 0;
-            apple_autoreleasepool(|| {
-                let _ = self.device.poll(wgpu::PollType::Poll);
-            });
-        }
-        if self.pending_purge_bytes >= DESTROY_PURGE_BUDGET_BYTES {
-            self.pending_purge_bytes = 0;
-            purge_native_allocator();
-        }
-    }
-
-    pub(super) fn flush_pending_staging(&mut self) {
-        if self.pending_staging_bytes == 0 {
-            return;
-        }
-        self.pending_staging_bytes = 0;
-        apple_autoreleasepool(|| {
-            self.queue.submit(std::iter::empty());
-            self.poll_device_sync();
-        });
-        #[cfg(not(target_arch = "wasm32"))]
-        self.in_flight_submissions.clear();
-    }
-
     fn init_scene_4bgl(
         adapter: Option<&wgpu::Adapter>,
         device: &wgpu::Device,
@@ -315,6 +424,8 @@ impl WgpuKernelExecutor {
         backend_name: String,
     ) -> Self {
         let scene_4bgl = Self::init_scene_4bgl(None, &device, &queue);
+        #[cfg(not(target_arch = "wasm32"))]
+        let shader_compiler = std::sync::Arc::new(SharedShaderCompiler::new(device.clone(), None));
         Self {
             adapter: None,
             device,
@@ -367,7 +478,7 @@ impl WgpuKernelExecutor {
             #[cfg(not(target_arch = "wasm32"))]
             pipeline_cache: None,
             #[cfg(not(target_arch = "wasm32"))]
-            spirv_cache: None,
+            shader_compiler,
             #[cfg(feature = "vello-gpu")]
             vello_gpu_host: None,
             #[cfg(feature = "vello-gpu")]
@@ -391,6 +502,8 @@ impl WgpuKernelExecutor {
             pso_prewarm_resource_gen: 0,
             last_prewarmed_resource_gen: 0,
             last_prewarmed_object_count: 0,
+            compiled_psos_this_frame: 0,
+            mobile_post_trim_sync_frames: 0,
         }
     }
 
@@ -544,6 +657,9 @@ impl WgpuKernelExecutor {
         let pipeline_cache = crate::pipeline_cache::PersistentPipelineCache::load(&adapter, &device);
         #[cfg(not(target_arch = "wasm32"))]
         let spirv_cache = crate::spirv_cache::PersistentSpirvCache::new_for_adapter(&adapter, &device);
+        #[cfg(not(target_arch = "wasm32"))]
+        let shader_compiler =
+            std::sync::Arc::new(SharedShaderCompiler::new(device.clone(), spirv_cache));
 
         Ok(Self {
             adapter: Some(adapter),
@@ -597,7 +713,7 @@ impl WgpuKernelExecutor {
             #[cfg(not(target_arch = "wasm32"))]
             pipeline_cache,
             #[cfg(not(target_arch = "wasm32"))]
-            spirv_cache,
+            shader_compiler,
             #[cfg(feature = "vello-gpu")]
             vello_gpu_host: None,
             #[cfg(feature = "vello-gpu")]
@@ -621,6 +737,8 @@ impl WgpuKernelExecutor {
             pso_prewarm_resource_gen: 0,
             last_prewarmed_resource_gen: 0,
             last_prewarmed_object_count: 0,
+            compiled_psos_this_frame: 0,
+            mobile_post_trim_sync_frames: 0,
         })
     }
 
@@ -661,10 +779,17 @@ impl WgpuKernelExecutor {
                 s.config.height = 0;
                 return Ok(());
             }
+            if s.config.width == width && s.config.height == height {
+                // Ignore redundant identical-size OS resize/DPI/focus notifications so we never
+                // stall the GPU or reconfigure/clear an already-sized swapchain.
+                return Ok(());
+            }
             // Drain GPU work before reconfiguring swapchain (required on Windows DX12/DXGI).
             Self::poll_device_on(&self.device);
             s.config.width = width;
             s.config.height = height;
+            #[cfg(not(target_arch = "wasm32"))]
+            let _scope_guard = self.shader_compiler.lock_error_scope();
             if let Err(err) = Self::configure_surface_checked(&self.device, &s.surface, &s.config) {
                 config_err = Some(err);
             }
@@ -704,7 +829,10 @@ impl WgpuKernelExecutor {
         })?;
         let config = Self::build_surface_configuration(adapter, &surface, width, height)?;
         let format = config.format;
-        Self::configure_surface_checked(&self.device, &surface, &config)?;
+        {
+            let _scope_guard = self.shader_compiler.lock_error_scope();
+            Self::configure_surface_checked(&self.device, &surface, &config)?;
+        }
         self.surface = Some(NativeSurfaceState {
             surface,
             config,
@@ -732,93 +860,6 @@ impl WgpuKernelExecutor {
 
     pub fn supports_scene_4bgl(&self) -> bool {
         self.scene_4bgl.is_some()
-    }
-
-    fn tex_bytes(t: &NativeTex) -> u64 {
-        (t.width as u64)
-            .saturating_mul(t.height as u64)
-            .saturating_mul(bytes_per_pixel(t.format) as u64)
-            .saturating_mul(t.samples.max(1) as u64)
-            .saturating_mul(t.array_layer_count.max(1) as u64)
-    }
-
-    pub fn pool_memory_bytes(&self) -> u64 {
-        self.pool_textures.values().map(Self::tex_bytes).sum()
-    }
-
-    pub fn last_exec_breakdown(&self) -> FrameExecBreakdown {
-        self.last_exec_breakdown
-    }
-
-    pub fn gpu_resource_counts(&self) -> GpuResourceCounts {
-        GpuResourceCounts {
-            meshes: self.meshes.values().count() as u32,
-            textures: (self.textures.len() + self.dynamic_textures.len()) as u32,
-            materials: self.materials.values().count() as u32,
-            pool_textures: self.pool_textures.len() as u32,
-            frame_bg_cache_len: self.frame_bg_cache.len() as u32,
-            #[cfg(feature = "vello-gpu")]
-            vello_ui_raster_count: self.vello_ui_raster_count,
-            #[cfg(not(feature = "vello-gpu"))]
-            vello_ui_raster_count: 0,
-        }
-    }
-
-    pub fn gpu_memory_bytes(&self) -> u64 {
-        let mesh_bytes: u64 = self
-            .meshes
-            .values()
-            .map(|m| m.vb.size() + m.ib.as_ref().map_or(0, |b| b.size()))
-            .sum();
-        let tex_bytes: u64 = self.textures.values().map(Self::tex_bytes).sum();
-        let dyn_tex_bytes: u64 = self.dynamic_textures.values().map(Self::tex_bytes).sum();
-        let buf_bytes: u64 = self.buffers.values().map(|b| b.size()).sum();
-        let mat_bytes: u64 = self.materials.values().map(|m| m.uniform_size).sum();
-        let accel_stats = self.scene_accel.stats();
-        let accel_bytes = accel_stats.instance_buffer_bytes + accel_stats.triangle_buffer_bytes;
-        mesh_bytes
-            + tex_bytes
-            + dyn_tex_bytes
-            + buf_bytes
-            + mat_bytes
-            + accel_bytes
-            + self.pool_memory_bytes()
-    }
-
-    /// Drops all cached transient render-target pool textures, idle parsed WGSL shader
-    /// modules (rebuilt lazily on future PSO misses), and unused CPU ray-tracing tables,
-    /// returning the pool texture bytes freed.
-    pub fn trim_pool_textures(&mut self) -> u64 {
-        self.poll_device_sync();
-        let freed = self.pool_memory_bytes();
-        for tex in self.pool_textures.values() {
-            tex.texture.destroy();
-        }
-        self.pool_textures.clear();
-        self.frame_uploads.clear_and_destroy();
-        #[cfg(feature = "vello-gpu")]
-        self.ui_backdrop_blur.clear_and_destroy();
-        for shader in self.shaders.values_mut() {
-            shader.module = None;
-            shader.fragment_module = None;
-        }
-        self.mipgen_shader = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        if !self.scene_accel_ever_used && self.scene_accel.stats().blas_count == 0 {
-            for mesh in self.meshes.values_mut() {
-                mesh.rt_indices = None;
-                mesh.rt_face_normals = None;
-            }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(ref mut pc) = self.pipeline_cache {
-            pc.flush_to_disk(false);
-        }
-        self.poll_device_sync();
-        self.pending_destroy_bytes = 0;
-        self.pending_purge_bytes = 0;
-        purge_native_allocator();
-        freed
     }
 
     /// Recreates `wgpu::Device`, `wgpu::Queue`, `Scene4BglState`, and reconfigures any attached
@@ -880,6 +921,7 @@ impl WgpuKernelExecutor {
         self.observed_transparent_pass = None;
         self.last_prewarmed_resource_gen = 0;
         self.last_prewarmed_object_count = 0;
+        self.compiled_psos_this_frame = 0;
         self.mipgen_shader = None;
         self.mipgen_sampler = None;
         self.mipgen_pipelines.clear();
@@ -912,10 +954,11 @@ impl WgpuKernelExecutor {
                 .adapter
                 .as_ref()
                 .and_then(|adp| crate::pipeline_cache::PersistentPipelineCache::load(adp, &device));
-            self.spirv_cache = self
+            let spirv_cache = self
                 .adapter
                 .as_ref()
                 .and_then(|adp| crate::spirv_cache::PersistentSpirvCache::new_for_adapter(adp, &device));
+            self.shader_compiler.replace_device(device.clone(), spirv_cache);
         }
         if let Some(ref mut s) = self.surface {
             if s.config.width > 0 && s.config.height > 0 {
@@ -999,7 +1042,7 @@ impl WgpuKernelExecutor {
                         )
                     });
                     let custom_layout = shaders
-                        .get(&native_mat.shader_program_id)
+                        .get(&Self::shader_map_key(native_mat.shader_program_id))
                         .and_then(|s| s.desc.custom_material_layout.as_deref());
                     native_mat.custom_bind_group = match (scene_4bgl.as_mut(), custom_layout) {
                         (Some(s4), Some(layout_entries)) => {
@@ -1061,6 +1104,11 @@ impl WgpuKernelExecutor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn shader_compiler(&self) -> std::sync::Arc<SharedShaderCompiler> {
+        std::sync::Arc::clone(&self.shader_compiler)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn offscreen(&self) -> Self {
         let mut target = Self::from_device_and_queue(
             self.device.clone(),
@@ -1069,6 +1117,7 @@ impl WgpuKernelExecutor {
             self.backend_name.clone(),
         );
         target.device_generation = self.device_generation;
+        target.shader_compiler = std::sync::Arc::clone(&self.shader_compiler);
         target
     }
 
@@ -1107,6 +1156,26 @@ impl WgpuKernelExecutor {
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC;
+        // Destroy any superseded texture sharing `tex_id` before allocating its replacement so
+        // unified-memory GPUs do not hold both old and new surfaces simultaneously.
+        if let Some(old) = self.textures.remove(&tex_id) {
+            let old_bytes = Self::tex_bytes(&old);
+            old.texture.destroy();
+            drop(old);
+            self.invalidate_frame_bg_cache();
+            if let Some(ref mut s4) = self.scene_4bgl {
+                s4.invalidate_shadow_bgs();
+            }
+            self.note_destroyed_gpu_bytes(old_bytes);
+        }
+        // On unified-memory mobile targets, render-target resizes (e.g. dynamic resolution changes)
+        // destroy old color/depth targets and immediately allocate new ones. Drain completed GPU
+        // work once before the first new RENDER_ATTACHMENT allocation so Metal/Vulkan reclaims the
+        // old backing store before allocating the replacement instead of spiking 2x peak memory.
+        let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
+        if Self::should_sync_drain_before_rt_alloc(self.pending_destroy_bytes, usage, is_mobile) {
+            self.drain_pending_destroys_for_rt_alloc();
+        }
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: desc.label.as_deref().or(Some("kernel.tex")),
             size: wgpu::Extent3d {
@@ -1212,7 +1281,7 @@ impl WgpuKernelExecutor {
         let avg_linear_rgb = initial_bytes
             .map(|b| estimate_texture_avg_linear_rgb(format, raw_w, raw_h, b))
             .unwrap_or([1.0, 1.0, 1.0]);
-        if let Some(old) = self.textures.insert(
+        self.textures.insert(
             tex_id,
             NativeTex {
                 texture,
@@ -1226,14 +1295,10 @@ impl WgpuKernelExecutor {
                 mip_level_count: mips,
                 array_layer_count: layers,
                 is_3d,
+                label: desc.label.as_deref().map(Box::from),
                 avg_linear_rgb,
             },
-        ) {
-            let old_bytes = Self::tex_bytes(&old);
-            old.texture.destroy();
-            drop(old);
-            self.note_destroyed_gpu_bytes(old_bytes);
-        }
+        );
     }
 
     pub fn destroy_texture(&mut self, tex_id: u32) {
@@ -1319,6 +1384,16 @@ impl WgpuKernelExecutor {
         ) {
             usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
         }
+        if let Some(old) = self.dynamic_textures.remove(&tex_id) {
+            let old_bytes = Self::tex_bytes(&old);
+            old.texture.destroy();
+            drop(old);
+            self.note_destroyed_gpu_bytes(old_bytes);
+        }
+        let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
+        if Self::should_sync_drain_before_rt_alloc(self.pending_destroy_bytes, usage, is_mobile) {
+            self.drain_pending_destroys_for_rt_alloc();
+        }
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -1337,7 +1412,7 @@ impl WgpuKernelExecutor {
         if format.has_depth_aspect() && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
             self.clear_depth_texture_to_one(&view, format);
         }
-        if let Some(old) = self.dynamic_textures.insert(
+        self.dynamic_textures.insert(
             tex_id,
             NativeTex {
                 texture,
@@ -1351,14 +1426,10 @@ impl WgpuKernelExecutor {
                 mip_level_count: 1,
                 array_layer_count: 1,
                 is_3d: false,
+                label: Some(Box::from(label)),
                 avg_linear_rgb: [1.0, 1.0, 1.0],
             },
-        ) {
-            let old_bytes = Self::tex_bytes(&old);
-            old.texture.destroy();
-            drop(old);
-            self.note_destroyed_gpu_bytes(old_bytes);
-        }
+        );
     }
 
     pub fn upload_dynamic_texture(
@@ -1417,6 +1488,13 @@ impl WgpuKernelExecutor {
             if stage_bytes > 0 {
                 self.note_staging_write(stage_bytes);
             }
+            #[cfg(feature = "vello-gpu")]
+            if self.retained_vello_ui.as_ref().is_some_and(|ui| {
+                ui.canvas_textures
+                    .contains(&(tex_id | executor_vello_ui::VELLO_DYNAMIC_TEXTURE_BIT))
+            }) {
+                self.retained_vello_ui_rasterized = false;
+            }
         }
         Ok(())
     }
@@ -1465,6 +1543,13 @@ impl WgpuKernelExecutor {
     ) {
         let size = ((desc.size as usize + 3) & !3).max(4) as u64;
         let usage = wgpu::BufferUsages::from_bits_truncate(desc.usage) | wgpu::BufferUsages::COPY_DST;
+        if let Some(old) = self.buffers.remove(&buf_id) {
+            let old_bytes = old.size();
+            old.destroy();
+            drop(old);
+            self.invalidate_frame_bg_cache();
+            self.note_destroyed_gpu_bytes(old_bytes);
+        }
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: desc.label.as_deref().or(Some("kernel.buffer")),
             size,
@@ -1486,12 +1571,16 @@ impl WgpuKernelExecutor {
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), NativeKernelError> {
-        let buf = self
-            .buffers
-            .get(&buf_id)
-            .ok_or_else(|| NativeKernelError::ResourceNotFound(format!("buffer {buf_id}")))?;
+        let Some(buf) = self.buffers.get(&buf_id) else {
+            return Err(NativeKernelError::ResourceNotFound(format!(
+                "buffer {buf_id}"
+            )));
+        };
         if !bytes.is_empty() {
-            self.queue.write_buffer(buf, offset, &align4_bytes(bytes));
+            let aligned = align4_bytes(bytes);
+            let write_len = aligned.len() as u64;
+            self.queue.write_buffer(buf, offset, &aligned);
+            self.note_staging_write(write_len);
         }
         Ok(())
     }
@@ -1545,101 +1634,19 @@ impl WgpuKernelExecutor {
         validate_wgsl: bool,
     ) -> Result<(wgpu::ShaderModule, Option<wgpu::ShaderModule>), NativeKernelError> {
         #[cfg(not(target_arch = "wasm32"))]
-        if desc.layout_family_id == LAYOUT_FAMILY_SCENE_4BGL as u32
-            && desc.compute_entry_point.is_none()
         {
-            let vs_ep = desc.vertex_entry_point.as_deref().unwrap_or("vs_main");
-            let fs_ep = desc.fragment_entry_point.as_deref().or_else(|| {
-                if desc.code.contains("@fragment") {
-                    Some("fs_main")
-                } else {
-                    None
-                }
-            });
-            if let Some(ref mut spv_cache) = self.spirv_cache {
-                match spv_cache.get_or_compile(&desc.code, vs_ep, fs_ep) {
-                    Ok(Some(pair)) => {
-                        let vs_label = format!("{module_label}.vs");
-                        let vs_entry = [wgpu::PassthroughShaderEntryPoint {
-                            name: std::borrow::Cow::Borrowed(vs_ep),
-                            workgroup_size: (0, 0, 0),
-                        }];
-                        // SAFETY: SPIR-V words were produced by Naga after full WGSL validation
-                        // and verified by FSPV magic + key hash + FNV-1a checksum before load.
-                        let vs_module = unsafe {
-                            self.device.create_shader_module_passthrough(
-                                wgpu::ShaderModuleDescriptorPassthrough {
-                                    label: Some(vs_label.as_str()),
-                                    entry_points: std::borrow::Cow::Borrowed(&vs_entry),
-                                    spirv: Some(std::borrow::Cow::Borrowed(&pair.vs_words)),
-                                    ..Default::default()
-                                },
-                            )
-                        };
-                        let fs_module = match (fs_ep, pair.fs_words.as_deref()) {
-                            (Some(ep), Some(words)) => {
-                                let fs_label = format!("{module_label}.fs");
-                                let fs_entry = [wgpu::PassthroughShaderEntryPoint {
-                                    name: std::borrow::Cow::Borrowed(ep),
-                                    workgroup_size: (0, 0, 0),
-                                }];
-                                Some(unsafe {
-                                    self.device.create_shader_module_passthrough(
-                                        wgpu::ShaderModuleDescriptorPassthrough {
-                                            label: Some(fs_label.as_str()),
-                                            entry_points: std::borrow::Cow::Borrowed(&fs_entry),
-                                            spirv: Some(std::borrow::Cow::Borrowed(words)),
-                                            ..Default::default()
-                                        },
-                                    )
-                                })
-                            }
-                            _ => None,
-                        };
-                        return Ok((vs_module, fs_module));
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        return Err(NativeKernelError::CoreError(format!(
-                            "create_shader_module '{raw_label}' failed: {err}"
-                        )));
-                    }
-                }
-            }
+            self.shader_compiler
+                .compile_shader_modules(raw_label, module_label, desc, validate_wgsl)
         }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let module = if validate_wgsl {
-            let val_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let module = apple_autoreleasepool(|| {
-                self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(module_label),
-                    source: wgpu::ShaderSource::Wgsl(desc.code.as_str().into()),
-                })
-            });
-            if let Some(err) = pollster::block_on(val_scope.pop()) {
-                return Err(NativeKernelError::CoreError(format!(
-                    "create_shader_module '{raw_label}' failed: {err}"
-                )));
-            }
-            module
-        } else {
-            apple_autoreleasepool(|| {
-                self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(module_label),
-                    source: wgpu::ShaderSource::Wgsl(desc.code.as_str().into()),
-                })
-            })
-        };
         #[cfg(target_arch = "wasm32")]
-        let module = {
+        {
             let _ = (raw_label, validate_wgsl);
-            self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(module_label),
                 source: wgpu::ShaderSource::Wgsl(desc.code.as_str().into()),
-            })
-        };
-        Ok((module, None))
+            });
+            Ok((module, None))
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1666,7 +1673,7 @@ impl WgpuKernelExecutor {
 /// Records every unique 4-BGL scene shader (built-in PBR, shadow, post-process, and TSL)
 /// with its exact runtime entry points for offline AOT `.spvpack` baking.
     #[cfg(not(target_arch = "wasm32"))]
-    fn harvest_wgsl_if_enabled(raw_label: &str, desc: &NativeShaderProgramDesc) {
+    pub(crate) fn harvest_wgsl_if_enabled(raw_label: &str, desc: &NativeShaderProgramDesc) {
     let dir = WGSL_HARVEST_DIR
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1731,8 +1738,22 @@ impl WgpuKernelExecutor {
         let module_label = crate::shader_label::sanitize_shader_module_label(&raw_label);
         let (module, fragment_module) =
             self.create_shader_modules_for_desc(&raw_label, module_label.as_ref(), &desc, true)?;
+        self.install_compiled_shader_program(shader_id, desc, module, fragment_module);
+        Ok(())
+    }
+
+    /// Installs an already-compiled `wgpu::ShaderModule` pair produced off the render thread
+    /// without re-running WGSL parsing or validation on the render loop.
+    pub fn install_compiled_shader_program(
+        &mut self,
+        shader_id: u32,
+        desc: NativeShaderProgramDesc,
+        module: wgpu::ShaderModule,
+        fragment_module: Option<wgpu::ShaderModule>,
+    ) {
+        let key = Self::shader_map_key(shader_id);
         self.shaders.insert(
-            shader_id,
+            key,
             NativeShader {
                 module: Some(module),
                 fragment_module,
@@ -1745,79 +1766,26 @@ impl WgpuKernelExecutor {
             },
         );
         self.pso_prewarm_resource_gen = self.pso_prewarm_resource_gen.wrapping_add(1);
-        Ok(())
-    }
-
-    pub(super) fn ensure_shader_module(&mut self, shader_id: u32) -> bool {
-        let (needs_rebuild, raw_label, desc_clone) = {
-            let Some(shader) = self.shaders.get_mut(&shader_id) else {
-                return false;
-            };
-            shader.last_module_use_frame = self.executed_frame_count;
-            if shader.module.is_some() {
-                return true;
-            }
-            let raw_label = shader
-                .desc
-                .label
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("kernel.shader.{shader_id}"));
-            (true, raw_label, shader.desc.clone())
-        };
-        if !needs_rebuild {
-            return true;
-        }
-        let module_label = crate::shader_label::sanitize_shader_module_label(&raw_label);
-        let Ok((module, fragment_module)) =
-            self.create_shader_modules_for_desc(&raw_label, module_label.as_ref(), &desc_clone, false)
-        else {
-            return false;
-        };
-        if let Some(shader) = self.shaders.get_mut(&shader_id) {
-            shader.module = Some(module);
-            shader.fragment_module = fragment_module;
-        }
-        true
-    }
-
-    /// Reclaims `wgpu::ShaderModule` (and its retained `naga::Module` + validator IR) for
-    /// shaders that have already compiled at least one PSO and have been idle for
-    /// `POST_PSO_IDLE_SHADER_MODULE_FRAMES` frames (~1s). Shaders registered for off-frustum
-    /// materials whose first PSO has not yet been built stay hot until `trim_pool_textures` to
-    /// avoid mid-pan WGSL recompilation stalls.
-    fn reclaim_idle_shader_modules(&mut self) {
-        const POST_PSO_IDLE_SHADER_MODULE_FRAMES: u64 = 60;
-        let now = self.executed_frame_count;
-        let mut reclaimed = 0usize;
-        for shader in self.shaders.values_mut() {
-            if shader.has_compiled_pso
-                && shader.module.is_some()
-                && now.saturating_sub(shader.last_module_use_frame)
-                    >= POST_PSO_IDLE_SHADER_MODULE_FRAMES
-            {
-                shader.module = None;
-                shader.fragment_module = None;
-                reclaimed += 1;
-            }
-        }
-        // Amortized OS heap release after reclaiming a batch of Naga IR modules (~1-2 MiB of
-        // small allocations per shader) so macOS/iOS/Android reclaimable pages drop promptly.
-        if reclaimed >= 8 {
-            self.pending_purge_bytes = 0;
-            purge_native_allocator();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            const MAX_MOBILE_LIVE_SHADER_MODULES: usize = 4;
+            let _ = self.enforce_live_shader_module_budget(
+                MAX_MOBILE_LIVE_SHADER_MODULES,
+                Some(key),
+            );
         }
     }
 
+    /// Matches `PsoKey::pack`'s 24-bit shader ID encoding (`slot:20 | low_gen:4`).
     pub fn destroy_shader_program(&mut self, shader_id: u32) {
-        self.shaders.remove(&shader_id);
+        let key = Self::shader_map_key(shader_id);
+        self.shaders.remove(&key);
         self.pso_by_key
-            .retain(|key, _| ((key[1] >> 8) & 0x00FF_FFFF) != shader_id);
+            .retain(|k, _| ((k[1] >> 8) & 0x00FF_FFFF) != key);
         self.pso_by_key_msaa
-            .retain(|key, _| ((key[1] >> 8) & 0x00FF_FFFF) != shader_id);
+            .retain(|k, _| ((k[1] >> 8) & 0x00FF_FFFF) != key);
         self.pso_by_key_fmt
-            .retain(|(key, _, _), _| ((key[1] >> 8) & 0x00FF_FFFF) != shader_id);
+            .retain(|(k, _, _), _| ((k[1] >> 8) & 0x00FF_FFFF) != key);
         self.pso_by_slot.clear();
         self.pso_by_slot_overflow.clear();
         self.pso_by_slot_msaa.clear();
@@ -1879,7 +1847,7 @@ impl WgpuKernelExecutor {
         });
         let custom_layout = self
             .shaders
-            .get(&desc.shader_program_id)
+            .get(&Self::shader_map_key(desc.shader_program_id))
             .and_then(|s| s.desc.custom_material_layout.clone());
         let custom_bind_group = match (self.scene_4bgl.as_mut(), custom_layout.as_deref()) {
             (Some(s4), Some(layout_entries)) => {
@@ -1963,7 +1931,7 @@ impl WgpuKernelExecutor {
                 Some(mat) => (
                     mat.shader_program_id,
                     self.shaders
-                        .get(&mat.shader_program_id)
+                        .get(&Self::shader_map_key(mat.shader_program_id))
                         .and_then(|s| s.desc.custom_material_layout.clone()),
                 ),
                 None => continue,
@@ -2398,7 +2366,7 @@ impl WgpuKernelExecutor {
                 if binding_set_id != 0 {
                     if let Some(layout) = self
                         .shaders
-                        .get(&shader_id)
+                        .get(&Self::shader_map_key(shader_id))
                         .and_then(|s| {
                             if pass_sample_count > 1 {
                                 s.fullscreen_pipeline_msaa.as_ref()
@@ -2441,7 +2409,7 @@ impl WgpuKernelExecutor {
                 if binding_set_id != 0 {
                     if let Some(layout) = self
                         .shaders
-                        .get(&shader_id)
+                        .get(&Self::shader_map_key(shader_id))
                         .and_then(|s| s.compute_pipeline.as_ref())
                         .map(|pso| pso.get_bind_group_layout(0))
                     {
@@ -2459,148 +2427,6 @@ impl WgpuKernelExecutor {
             }
             scan += slen;
         }
-    }
-
-    /// Pre-warms every pipeline referenced inside a physical command stream so the
-    /// render/compute pass recording borrows `self` immutably with zero borrow conflicts.
-    fn prewarm_stream_pipelines(&mut self, phys_cmds: &[u32]) -> Result<(), NativeKernelError> {
-        let mut cursor = 0usize;
-        let mut active_sample_count: u32 = 1;
-        let mut active_color_formats: Vec<wgpu::TextureFormat> = Vec::new();
-        let mut pool_samples: HashMap<u32, u32> = HashMap::new();
-        let mut pool_formats: HashMap<u32, wgpu::TextureFormat> = HashMap::new();
-        while cursor < phys_cmds.len() {
-            let hdr = phys_cmds[cursor];
-            let opcode = (hdr & 0xFFFF) as u16;
-            let word_len = (hdr >> 16) as usize;
-            if word_len == 0 || cursor + word_len > phys_cmds.len() {
-                return Err(NativeKernelError::MalformedPhysicalStream(
-                    "invalid word length during pipeline prewarm".to_owned(),
-                ));
-            }
-            match opcode {
-                PHYS_ENSURE_POOL_TEX if word_len >= 3 => {
-                    let slot_id = phys_cmds[cursor + 1];
-                    let fsd = phys_cmds[cursor + 2];
-                    let format = decode_format_code((fsd & 0xFF) as u8);
-                    let samples = ((fsd >> 8) & 0xFF).max(1);
-                    pool_samples.insert(slot_id, samples);
-                    pool_formats.insert(slot_id, format);
-                }
-                PHYS_BEGIN_RENDER_PASS if word_len >= 3 => {
-                    let color_count = (phys_cmds[cursor + 2] & 0xFF) as usize;
-                    let has_depth = ((phys_cmds[cursor + 2] >> 8) & 1) != 0;
-                    let probe_handle = if color_count > 0 && cursor + 3 < phys_cmds.len() {
-                        Some(phys_cmds[cursor + 3])
-                    } else if has_depth && cursor + 3 + color_count * 8 < phys_cmds.len() {
-                        Some(phys_cmds[cursor + 3 + color_count * 8])
-                    } else {
-                        None
-                    };
-                    let samples = probe_handle
-                        .and_then(|h| {
-                            if h == SURFACE_SWAPCHAIN_HANDLE {
-                                Some(1)
-                            } else if (h & TEMP_TEXTURE_TAG_BIT) != 0 {
-                                let slot = h & !TEMP_TEXTURE_TAG_BIT;
-                                pool_samples
-                                    .get(&slot)
-                                    .copied()
-                                    .or_else(|| self.pool_textures.get(&slot).map(|t| t.samples))
-                            } else {
-                                self.resolve_tex(h).map(|t| t.samples)
-                            }
-                        })
-                        .unwrap_or(1);
-                    active_sample_count = if samples > 1 { 4 } else { 1 };
-                    active_color_formats.clear();
-                    let mut all_resolved = color_count > 0;
-                    for c in 0..color_count {
-                        let base = cursor + 3 + c * 8;
-                        if base >= phys_cmds.len() {
-                            all_resolved = false;
-                            break;
-                        }
-                        let h = phys_cmds[base];
-                        let fmt = if h == SURFACE_SWAPCHAIN_HANDLE {
-                            Some(
-                                self.surface
-                                    .as_ref()
-                                    .map(|s| s.format)
-                                    .unwrap_or(wgpu::TextureFormat::Rgba8Unorm),
-                            )
-                        } else if (h & TEMP_TEXTURE_TAG_BIT) != 0 {
-                            let slot = h & !TEMP_TEXTURE_TAG_BIT;
-                            pool_formats
-                                .get(&slot)
-                                .copied()
-                                .or_else(|| self.pool_textures.get(&slot).map(|t| t.format))
-                        } else {
-                            self.resolve_tex(h).map(|t| t.format)
-                        };
-                        if let Some(f) = fmt {
-                            active_color_formats.push(f);
-                        } else {
-                            all_resolved = false;
-                        }
-                    }
-                    if !all_resolved {
-                        active_color_formats.clear();
-                    }
-                }
-                PHYS_END_RENDER_PASS => {
-                    active_sample_count = 1;
-                    active_color_formats.clear();
-                }
-                PHYS_SET_PSO if word_len >= 6 => {
-                    if !active_color_formats.is_empty() {
-                        let pass_tag = (phys_cmds[cursor + 1] & 0xFF) as u8;
-                        let pass_att_id = ((phys_cmds[cursor + 1] >> 8) & 0xFFFF) as u16;
-                        let target_samples = if active_sample_count > 1 { 4 } else { 1 };
-                        let slot_opt = match pass_tag {
-                            PASS_TAG_FORWARD_OPAQUE => Some(&mut self.observed_opaque_pass),
-                            PASS_TAG_FORWARD_TRANSPARENT => {
-                                Some(&mut self.observed_transparent_pass)
-                            }
-                            _ => None,
-                        };
-                        if let Some(slot) = slot_opt {
-                            let changed = match slot.as_ref() {
-                                Some((id, s, fmts)) => {
-                                    *id != pass_att_id
-                                        || *s != target_samples
-                                        || fmts.as_slice() != active_color_formats.as_slice()
-                                }
-                                None => true,
-                            };
-                            if changed {
-                                *slot =
-                                    Some((pass_att_id, target_samples, active_color_formats.clone()));
-                                self.last_prewarmed_resource_gen = 0;
-                            }
-                        }
-                    }
-                    self.ensure_render_pipeline(
-                        phys_cmds[cursor + 1],
-                        phys_cmds[cursor + 2],
-                        phys_cmds[cursor + 3],
-                        phys_cmds[cursor + 4],
-                        phys_cmds[cursor + 5],
-                        active_sample_count,
-                        &active_color_formats,
-                    );
-                }
-                PHYS_DRAW_FULLSCREEN if word_len >= 3 => {
-                    self.ensure_fullscreen_pipeline(phys_cmds[cursor + 1], active_sample_count);
-                }
-                PHYS_DISPATCH | PHYS_DISPATCH_INDIRECT if word_len >= 3 => {
-                    self.ensure_compute_pipeline(phys_cmds[cursor + 1]);
-                }
-                _ => {}
-            }
-            cursor += word_len;
-        }
-        Ok(())
     }
 
     /// Executes one resolved physical command stream and submits a single `wgpu::CommandBuffer`.
@@ -2636,6 +2462,7 @@ impl WgpuKernelExecutor {
         if self.frame_bg_cache.len() >= 4096 {
             self.invalidate_frame_bg_cache();
         }
+        self.compiled_psos_this_frame = 0;
         self.prewarm_stream_pipelines(phys_cmds)?;
 
         let mut swapchain_unavailable = false;
@@ -2673,13 +2500,16 @@ impl WgpuKernelExecutor {
                             wgpu::CurrentSurfaceTexture::Lost
                             | wgpu::CurrentSurfaceTexture::Outdated => {
                                 self.poll_device_sync();
-                                if Self::configure_surface_checked(
-                                    &self.device,
-                                    &s.surface,
-                                    &s.config,
-                                )
-                                .is_err()
-                                {
+                                let reconfig_res = {
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    let _scope_guard = self.shader_compiler.lock_error_scope();
+                                    Self::configure_surface_checked(
+                                        &self.device,
+                                        &s.surface,
+                                        &s.config,
+                                    )
+                                };
+                                if reconfig_res.is_err() {
                                     // Mobile OS destroyed the surface in flight before detach completed;
                                     // suspend presentation cleanly until the host re-attaches on resume.
                                     self.surface_suspended = true;
@@ -2735,6 +2565,8 @@ impl WgpuKernelExecutor {
         }
         let swapchain_view = external_swapchain_view
             .or_else(|| swapchain_frame.as_ref().map(|(_, v)| v));
+
+        let _ = self.pre_reclaim_resizing_pool_textures(phys_cmds);
 
         // Metal's MTLCommandQueue caps uncommitted command buffers (4096 in wgpu-hal),
         // and wgpu-core allocates 1-2 Metal command buffers per render/compute/copy pass
@@ -2874,6 +2706,7 @@ impl WgpuKernelExecutor {
                                 mip_level_count: mips,
                                 array_layer_count: layers,
                                 is_3d,
+                                label: None,
                                 avg_linear_rgb: [1.0, 1.0, 1.0],
                             },
                         ) {
@@ -3498,7 +3331,7 @@ impl WgpuKernelExecutor {
                                 }
                                 PHYS_DRAW_FULLSCREEN => {
                                     let shader_id = phys_cmds[cursor + 1];
-                                    if let Some(pso) = self.shaders.get(&shader_id).and_then(|s| {
+                                    if let Some(pso) = self.shaders.get(&Self::shader_map_key(shader_id)).and_then(|s| {
                                         if pass_sample_count > 1 {
                                             s.fullscreen_pipeline_msaa.as_ref()
                                         } else {
@@ -3565,7 +3398,7 @@ impl WgpuKernelExecutor {
                                     let shader_id = phys_cmds[cursor + 1];
                                     if let Some(pso) = self
                                         .shaders
-                                        .get(&shader_id)
+                                        .get(&Self::shader_map_key(shader_id))
                                         .and_then(|s| s.compute_pipeline.as_ref())
                                     {
                                         cpass.set_pipeline(pso);
@@ -3594,7 +3427,7 @@ impl WgpuKernelExecutor {
                                     let off = phys_cmds[cursor + 4] as u64;
                                     if let (Some(pso), Some(buf)) = (
                                         self.shaders
-                                            .get(&shader_id)
+                                            .get(&Self::shader_map_key(shader_id))
                                             .and_then(|s| s.compute_pipeline.as_ref()),
                                         self.buffers.get(&buf_id),
                                     ) {
@@ -3914,11 +3747,16 @@ impl WgpuKernelExecutor {
         self.scene_accel.mark_frame_submitted();
         self.scene_accel_requested_this_frame = false;
         self.executed_frame_count = self.executed_frame_count.wrapping_add(1);
-        if self.executed_frame_count % 30 == 0 {
-            if !self.shaders.is_empty() {
+        let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
+        let mobile_pso_burst = is_mobile && self.compiled_psos_this_frame >= 4;
+        if !mobile_pso_burst {
+            let reclaim_cadence = if is_mobile { 4 } else { 30 };
+            if self.executed_frame_count % reclaim_cadence == 0 && !self.shaders.is_empty() {
                 self.reclaim_idle_shader_modules();
             }
-            #[cfg(not(target_arch = "wasm32"))]
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.executed_frame_count % 30 == 0 {
             if let Some(ref mut pc) = self.pipeline_cache {
                 pc.maybe_flush_async();
             }
@@ -3933,7 +3771,29 @@ impl WgpuKernelExecutor {
         #[cfg(not(target_arch = "wasm32"))]
         let mut gpu_wait_ns = 0u64;
         #[cfg(not(target_arch = "wasm32"))]
-        if did_present || self.surface.is_none() || swapchain_unavailable {
+        let post_trim_sync = self.should_sync_drain_post_trim_frame(cfg!(any(
+            target_os = "ios",
+            target_os = "android"
+        )));
+        #[cfg(not(target_arch = "wasm32"))]
+        if mobile_pso_burst || post_trim_sync {
+            // Heavy mobile PSO-compilation burst (e.g. scene first-frame GPU) OR the first 2
+            // mobile frames immediately after `trim_pool_textures()` (e.g. settle frames right
+            // before scene reveal): drain synchronously so unified-memory GPUs do not overlap
+            // 2 full TBDR frames while transient pool/Vello/shadow targets are freshly reallocated.
+            let t_wait = std::time::Instant::now();
+            apple_autoreleasepool(|| {
+                self.poll_device_sync();
+            });
+            self.in_flight_submissions.clear();
+            gpu_wait_ns = t_wait.elapsed().as_nanos() as u64;
+            if mobile_pso_burst {
+                let _ = self.reclaim_compiled_shader_modules_now();
+                self.pending_destroy_bytes = 0;
+                self.pending_purge_bytes = 0;
+                purge_native_allocator();
+            }
+        } else if did_present || self.surface.is_none() || swapchain_unavailable {
             self.in_flight_submissions.push_back(submission_index);
             while self.in_flight_submissions.len() > MAX_GPU_SUBMISSIONS_IN_FLIGHT {
                 if let Some(oldest) = self.in_flight_submissions.pop_front() {

@@ -42,6 +42,7 @@ import {
 } from './media.js';
 import { installFastTextDecoder } from './text-decoder.js';
 import { parseNativeCliArg, sanitizeCssForBlitz } from './utils.js';
+import { createNativeVideoMediaHost } from './video-media.js';
 import {
   attachGpuCapsProbe,
   createGpuCapsProbe,
@@ -105,8 +106,10 @@ export interface CreateNativeWebHostOptions {
   readonly onCloseRequested?: () => void;
   readonly onBeforeDispose?: (error: unknown) => Promise<void> | void;
   /**
-   * Milliseconds without a 3D frame presentation before windowed mode falls back to
-   * presenting Blitz UI directly to the swapchain (e.g., menu / loading screens). Default: 250.
+   * Deprecated: previously controlled idle fallback to `presentUiOnly` after 3D frames had
+   * already presented. Active 3D sessions now retain the last presented 3D swapchain frame
+   * across hitches instead of clearing to black; use `host.setUiOnlyMode(true)` or
+   * `host.presentUiOnlyFrame()` when intentionally presenting a pure-UI screen after 3D.
    */
   readonly uiOnlyIdleThresholdMs?: number;
   readonly target?: Record<string, unknown>;
@@ -130,6 +133,8 @@ export interface NativeWebHost {
   readonly uiBackdropSupported: boolean;
   /** Becomes `true` when the OS window emits `close-requested` (e.g., clicking the close button). */
   readonly closeRequested: boolean;
+  /** Whether windowed fallback presentation is explicitly in UI-only mode after 3D has started. */
+  readonly uiOnlyMode: boolean;
   readonly initialThreadStats: {
     readonly backendName: string;
     readonly adapterName: string;
@@ -144,6 +149,11 @@ export interface NativeWebHost {
   pollWindowEvents(): boolean;
   /** Presents Blitz UI directly onto the swapchain for menu/loading screens without a 3D scene. */
   presentUiOnlyFrame(nowMs?: number, force?: boolean): boolean;
+  /**
+   * Explicitly enables or disables UI-only swapchain presentation after 3D frames have started.
+   * Automatically resets to `false` as soon as a 3D frame presents.
+   */
+  setUiOnlyMode(enabled: boolean): void;
   tickFrame(nowMs?: number): number;
   dispose(error?: unknown): Promise<void>;
 }
@@ -269,7 +279,7 @@ export function parseBridgeEventPayload(ev: NativeBridgeEvent): unknown {
 }
 
 export interface BridgeRoutingContext {
-  readonly blitzUi: Pick<BlitzUi, 'input' | 'setSafeAreaInsets'>;
+  readonly blitzUi: Pick<BlitzUi, 'input' | 'setSafeAreaInsets'> & Partial<Pick<BlitzUi, 'resize'>>;
   readonly kernel: Pick<NativeRenderKernelLike, 'trimPoolTextures'>;
   readonly window: EventTarget;
   readonly viewport: NativeViewportState;
@@ -316,10 +326,21 @@ function applySafeArea(sa: Record<string, unknown> | undefined, ctx: BridgeRouti
   ctx.blitzUi.setSafeAreaInsets({ top, right, bottom, left });
 }
 
+function dispatchViewportResize(win: EventTarget): void {
+  const vv = (win as { visualViewport?: EventTarget }).visualViewport;
+  vv?.dispatchEvent(new Event('resize'));
+  win.dispatchEvent(new Event('resize'));
+}
+
 function handleDisplayBridgeEvent(
   parsed: Record<string, unknown>,
   ctx: BridgeRoutingContext,
 ): void {
+  const prevLogicalW = ctx.viewport.logicalWidth;
+  const prevLogicalH = ctx.viewport.logicalHeight;
+  const prevPixelRatio = ctx.viewport.pixelRatio;
+  const prevPixelW = ctx.viewport.pixelWidth;
+  const prevPixelH = ctx.viewport.pixelHeight;
   if (typeof parsed.width === 'number' && parsed.width > 0)
     ctx.viewport.logicalWidth = parsed.width;
   if (typeof parsed.height === 'number' && parsed.height > 0)
@@ -330,9 +351,19 @@ function handleDisplayBridgeEvent(
     ctx.viewport.pixelWidth = parsed.drawingWidth;
   if (typeof parsed.drawingHeight === 'number' && parsed.drawingHeight > 0)
     ctx.viewport.pixelHeight = parsed.drawingHeight;
+  const sizeChanged =
+    ctx.viewport.logicalWidth !== prevLogicalW ||
+    ctx.viewport.logicalHeight !== prevLogicalH ||
+    ctx.viewport.pixelRatio !== prevPixelRatio ||
+    ctx.viewport.pixelWidth !== prevPixelW ||
+    ctx.viewport.pixelHeight !== prevPixelH;
+  if (sizeChanged && ctx.enableUi && typeof ctx.blitzUi.resize === 'function') {
+    const uiRaster = resolveBlitzUiRasterSize(ctx.viewport, ctx.mobile);
+    ctx.blitzUi.resize(uiRaster.width, uiRaster.height, uiRaster.pixelRatio);
+  }
   ctx.onMainCanvasResize?.(ctx.viewport.pixelWidth, ctx.viewport.pixelHeight);
   applySafeArea(parsed.safeArea as Record<string, unknown> | undefined, ctx);
-  ctx.window.dispatchEvent(new Event('resize'));
+  dispatchViewportResize(ctx.window);
 }
 
 function handleInputBridgeEvent(
@@ -532,7 +563,7 @@ function syncWindowViewportFromFacts(ctx: WindowEventRoutingContext): void {
   if (insetChanged && ctx.mobile) {
     ctx.blitzUi.setSafeAreaInsets(nextSafeArea);
   }
-  ctx.window.dispatchEvent(new Event('resize'));
+  dispatchViewportResize(ctx.window);
 }
 
 function dispatchSingleNativeWindowEvent(
@@ -617,7 +648,7 @@ function buildInitialDocumentHtml(options: {
 <style>
 html, body { background: transparent !important; width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; }
 [hidden] { display: none !important; }
-#${options.mainCanvasId} { display: none !important; }
+#${options.mainCanvasId} { background: transparent !important; }
 #ui { position: fixed; inset: 0; pointer-events: none; }
 ${options.extraHeadStyle}
 </style>
@@ -891,18 +922,26 @@ function startBootWindowEventPump(
 function setupDesktopWindowControls(params: {
   readonly cfg: ResolvedHostConfig;
   readonly kernel: NativeRenderKernelLike;
+  readonly blitzUi: BlitzUi;
   readonly blitzDoc: BlitzUi['document'];
   readonly mainCanvasTag: NonNullable<ReturnType<BlitzUi['document']['getElementById']>>;
   readonly viewport: NativeViewportState;
 }) {
-  const { cfg, kernel, blitzDoc, mainCanvasTag, viewport } = params;
+  const { cfg, kernel, blitzUi, blitzDoc, mainCanvasTag, viewport } = params;
   const pointerLock =
     cfg.mobile || cfg.headless
       ? null
       : createNativeWindowPointerLock({
           setCursorGrab(locked) {
             const result = kernel.setPointerLock(locked);
-            return result.ok && result.value;
+            const ok = result.ok && result.value;
+            if (locked && ok) {
+              // Entering OS pointer lock transfers pointer ownership away from Blitz UI;
+              // clear any active mouse contact silently so subsequent clicks after unlock
+              // are not dropped by stale contact state, without firing a spurious pointercancel.
+              blitzUi.input.cancel({ preserveFocus: true, silent: true });
+            }
+            return ok;
           },
           lockChanged() {
             const documentNode = blitzDoc as unknown as UiNode;
@@ -981,7 +1020,7 @@ function setupDesktopWindowControls(params: {
   };
 }
 
-function createNativeWindowLoop(params: {
+export function createNativeWindowLoop(params: {
   readonly cfg: ResolvedHostConfig;
   readonly options: CreateNativeWebHostOptions;
   readonly kernel: NativeRenderKernelLike;
@@ -1015,11 +1054,11 @@ function createNativeWindowLoop(params: {
     hostSetInterval,
     hostClearInterval,
   } = params;
-  const uiOnlyIdleThresholdMs = Math.max(50, options.uiOnlyIdleThresholdMs ?? 250);
   let closeRequested = bootCloseRequested;
   let windowMinimized = false;
   let lastWindowPollMs = -1000;
   let last3dPresentMs = -1000;
+  let uiOnlyMode = false;
   let hostDisposed = false;
 
   const canPresentUiOnly = (): boolean =>
@@ -1030,9 +1069,12 @@ function createNativeWindowLoop(params: {
     !isDocHidden() &&
     !windowMinimized;
 
-  const shouldPresentUiOnly = (nowMs: number): boolean =>
-    canPresentUiOnly() &&
-    (overlay.presentedFrames === 0 || nowMs - last3dPresentMs >= uiOnlyIdleThresholdMs);
+  // Never clear an active 3D swapchain to black just because a 3D frame hitched past an idle
+  // threshold. Before the first 3D frame (`presentedFrames === 0`), present UI-only so boot
+  // and initial menu/loading screens paint normally. Once 3D has presented, only enter UI-only
+  // presentation when explicitly requested via `setUiOnlyMode(true)` or `presentUiOnlyFrame()`.
+  const shouldPresentUiOnly = (): boolean =>
+    canPresentUiOnly() && (overlay.presentedFrames === 0 || uiOnlyMode);
 
   const pumpWindowEvents = (nowMs = performance.now()): boolean => {
     if (cfg.headless || hostDisposed) return closeRequested;
@@ -1079,7 +1121,7 @@ function createNativeWindowLoop(params: {
       const nowMs = performance.now();
       if (nowMs - lastWindowPollMs >= 40) {
         pumpWindowEvents(nowMs);
-        if (shouldPresentUiOnly(nowMs)) {
+        if (shouldPresentUiOnly()) {
           overlay.presentUiOnly(nowMs);
         }
       }
@@ -1090,6 +1132,15 @@ function createNativeWindowLoop(params: {
     get closeRequested() {
       return closeRequested;
     },
+    get uiOnlyMode() {
+      return uiOnlyMode;
+    },
+    get last3dPresentMs() {
+      return last3dPresentMs;
+    },
+    setUiOnlyMode(enabled: boolean): void {
+      uiOnlyMode = Boolean(enabled);
+    },
     pumpWindowEvents,
     presentUiOnlyFrame(nowMs = performance.now(), force = false): boolean {
       if (!canPresentUiOnly()) return false;
@@ -1099,13 +1150,16 @@ function createNativeWindowLoop(params: {
       if (!cfg.headless) pumpWindowEvents(nowMs);
       if (cfg.enableUi) overlay.beginTick(nowMs);
       const presentedBefore = overlay.presentedFrames;
+      const drainStartRealMs = performance.now();
       const ran = winShim.drainRaf(nowMs);
+      const postDrainNowMs = nowMs + Math.max(0, performance.now() - drainStartRealMs);
       if (overlay.presentedFrames > presentedBefore) {
-        last3dPresentMs = nowMs;
+        last3dPresentMs = postDrainNowMs;
+        uiOnlyMode = false;
       } else if (cfg.enableUi && cfg.headless && overlay.presentedFrames === 0) {
         overlay.tick(nowMs);
-      } else if (shouldPresentUiOnly(nowMs)) {
-        overlay.presentUiOnly(nowMs);
+      } else if (shouldPresentUiOnly()) {
+        overlay.presentUiOnly(postDrainNowMs);
       }
       return ran;
     },
@@ -1118,6 +1172,51 @@ function createNativeWindowLoop(params: {
       controls.pointerLock?.exit();
     },
   };
+}
+
+function pickAssetUrlOptions(
+  options: CreateNativeWebHostOptions,
+): Pick<CreateNativeWebHostOptions, 'assetPrefixes' | 'bundlePathMarkers' | 'rewriteFileUrl'> {
+  return {
+    ...(options.assetPrefixes ? { assetPrefixes: options.assetPrefixes } : {}),
+    ...(options.bundlePathMarkers ? { bundlePathMarkers: options.bundlePathMarkers } : {}),
+    ...(options.rewriteFileUrl ? { rewriteFileUrl: options.rewriteFileUrl } : {}),
+  };
+}
+
+// Re-sync live drawable facts after async UI boot: `bootPump` drains OS events (including
+// initial Windows DPI scale / monitor-clamp resizes) so DWM never marks the window hung.
+function syncPostBootDrawableFacts(params: {
+  readonly cfg: ResolvedHostConfig;
+  readonly kernel: NativeRenderKernelLike;
+  readonly blitzUi: BlitzUi;
+  readonly viewport: NativeViewportState;
+  readonly safeArea: { top: number; right: number; bottom: number; left: number };
+}): void {
+  const { cfg, kernel, blitzUi, viewport, safeArea } = params;
+  if (cfg.headless) return;
+  const postBootFacts = kernel.getWindowFacts();
+  const liveDrawable = postBootFacts.ok ? postBootFacts.value : undefined;
+  if (!liveDrawable || liveDrawable.width <= 0 || liveDrawable.height <= 0) return;
+  const next = resolveNativeViewport(liveDrawable, {
+    width: cfg.requestedWidth,
+    height: cfg.requestedHeight,
+    scaleFactor: 1,
+  });
+  const nextSafeArea = resolveSafeAreaInsets(liveDrawable, next.pixelRatio);
+  const sizeChanged =
+    next.pixelWidth !== viewport.pixelWidth ||
+    next.pixelHeight !== viewport.pixelHeight ||
+    next.pixelRatio !== viewport.pixelRatio;
+  if (sizeChanged) {
+    Object.assign(viewport, next);
+    const nextRaster = resolveBlitzUiRasterSize(viewport, cfg.mobile);
+    blitzUi.resize(nextRaster.width, nextRaster.height, nextRaster.pixelRatio);
+  }
+  if (safeAreaChanged(safeArea, nextSafeArea)) {
+    Object.assign(safeArea, nextSafeArea);
+    if (cfg.mobile) blitzUi.setSafeAreaInsets(nextSafeArea);
+  }
 }
 
 export async function createNativeWebHost(
@@ -1164,8 +1263,20 @@ export async function createNativeWebHost(
     bootCloseRequested = bootPump.stop();
   }
 
+  syncPostBootDrawableFacts({ cfg, kernel, blitzUi, viewport, safeArea });
+
+  let docHidden = false;
   const uiRaster = resolveBlitzUiRasterSize(viewport, cfg.mobile);
   const surfaceFormat = (kStats0.surfaceFormat as GPUTextureFormat | undefined) ?? 'rgba8unorm';
+  const assetUrlOptions = pickAssetUrlOptions(options);
+  const videoMedia = createNativeVideoMediaHost({
+    kernel,
+    blitzUi,
+    spi,
+    origin: cfg.origin,
+    isDocumentHidden: () => docHidden,
+    ...assetUrlOptions,
+  });
   const overlay = createBlitzUiOverlayController({
     kernel,
     blitzUi,
@@ -1175,6 +1286,7 @@ export async function createNativeWebHost(
     surfaceHeight: viewport.pixelHeight,
     backdropSupported: uiBackdropSupported,
     surfaceFormat,
+    onBeforeSync: (nowMs) => videoMedia.tick(nowMs),
     ...(options.passPrefix ? { passPrefix: options.passPrefix } : {}),
   });
 
@@ -1184,6 +1296,7 @@ export async function createNativeWebHost(
   const controls = setupDesktopWindowControls({
     cfg,
     kernel,
+    blitzUi,
     blitzDoc,
     mainCanvasTag,
     viewport,
@@ -1192,7 +1305,6 @@ export async function createNativeWebHost(
   const gpuCapsProbe = createGpuCapsProbe(kStats0);
   attachGpuCapsProbe(mainCanvasTag as unknown as Record<string, unknown>, gpuCapsProbe);
 
-  let docHidden = false;
   let nativeImageCtor: (new (width?: number, height?: number) => unknown) | null = null;
   const docProxy = createNativeDocumentProxy({
     blitzUi,
@@ -1207,6 +1319,7 @@ export async function createNativeWebHost(
     fullscreenEnabled: controls.isFullscreenEnabled(),
     exitFullscreen: () => controls.exitFullscreen(),
     getHidden: () => docHidden,
+    onVideoElement: (el) => videoMedia.attach(el),
     ...(options.onIframeSrc ? { onIframeSrc: options.onIframeSrc } : {}),
   });
 
@@ -1223,9 +1336,7 @@ export async function createNativeWebHost(
   const nativeFetch = createNativeVfsFetch({
     spi,
     origin: cfg.origin,
-    ...(options.bundlePathMarkers ? { bundlePathMarkers: options.bundlePathMarkers } : {}),
-    ...(options.assetPrefixes ? { assetPrefixes: options.assetPrefixes } : {}),
-    ...(options.rewriteFileUrl ? { rewriteFileUrl: options.rewriteFileUrl } : {}),
+    ...assetUrlOptions,
     resolveUiBundlePath: (url) => uiBundle.resolve(url) ?? null,
   });
   target.fetch = nativeFetch;
@@ -1375,6 +1486,7 @@ export async function createNativeWebHost(
       },
       { label: 'clearAllTimers', run: () => winShim.clearAllTimers() },
       { label: 'installed.dispose', run: () => installed.dispose() },
+      { label: 'videoMedia.dispose', run: () => videoMedia.dispose() },
       { label: 'overlay.dispose', run: () => overlay.dispose() },
       { label: 'blitzUi.dispose', run: () => blitzUi.dispose() },
       { label: 'kernel.trimPoolTextures', run: () => kernel.trimPoolTextures?.() },
@@ -1403,6 +1515,9 @@ export async function createNativeWebHost(
     get closeRequested() {
       return windowLoop.closeRequested;
     },
+    get uiOnlyMode() {
+      return windowLoop.uiOnlyMode;
+    },
     initialThreadStats: kStats0,
     readVfsAsset,
     tryReadVfsAsset,
@@ -1411,6 +1526,9 @@ export async function createNativeWebHost(
     },
     presentUiOnlyFrame(nowMs = performance.now(), force = false): boolean {
       return windowLoop.presentUiOnlyFrame(nowMs, force);
+    },
+    setUiOnlyMode(enabled: boolean): void {
+      windowLoop.setUiOnlyMode(enabled);
     },
     tickFrame(nowMs = performance.now()): number {
       return windowLoop.tickFrame(nowMs);

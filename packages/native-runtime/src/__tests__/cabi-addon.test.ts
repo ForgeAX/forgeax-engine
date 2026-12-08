@@ -327,6 +327,32 @@ describe('createCabiNativeAddon', () => {
     canvas.dispose();
   });
 
+  it('sends UiDocument resource_response over binary uiResourceResponse C-ABI after flushing mutations', () => {
+    const { host, calls } = createMockCAbiHost();
+    const binaryCalls: Array<{ doc: bigint; id: number; bytes: number[] }> = [];
+    const addon = createCabiNativeAddon({
+      ...host,
+      uiResourceResponse: (doc, id, bytes) => {
+        binaryCalls.push({ doc, id, bytes: Array.from(bytes) });
+      },
+    });
+    const doc = addon.NativeUiDocument.with_resources('<div></div>', 800, 600, 1, new Uint8Array());
+    doc.set_text_content(2n, 'pending');
+    const payload = new Uint8Array([0x4f, 0x54, 0x54, 0x4f, 0x00, 0x01]);
+    doc.resource_response(7, payload);
+
+    expect(calls.filter((c) => c.name === 'uiApplyMutations')).toHaveLength(1);
+    expect(calls.filter((c) => c.name === 'uiQueryJson')).toHaveLength(0);
+    expect(binaryCalls).toEqual([
+      {
+        doc: doc[FORGEAX_NATIVE_HANDLE],
+        id: 7,
+        bytes: [0x4f, 0x54, 0x54, 0x4f, 0x00, 0x01],
+      },
+    ]);
+    doc.free();
+  });
+
   it('rejects ABI hash mismatch cleanly', () => {
     const { host } = createMockCAbiHost();
     expect(() =>

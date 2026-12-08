@@ -52,7 +52,7 @@ import {
   SCENE_DELTA_HEADER_BYTES,
   type SceneDeltaWriter,
 } from '../scene-delta.js';
-import { KernelSceneObjects, quantizeDistSqU16, sceneObjectFlags } from '../scene-objects.js';
+import { KernelSceneObjects, sceneObjectFlags } from '../scene-objects.js';
 import {
   type BloomBlurUboBank,
   createBloomBlurUboBank,
@@ -115,21 +115,23 @@ import { createKernelStandardPipeline } from './standard-graph.js';
 import { KernelStandardRecoveryStore } from './standard-recovery.js';
 import {
   BACKGROUND_CUBE_UBO_FLOATS,
-  buildSnappedCascadeOrthoVp,
   buildStandardTopologyKey,
   computeCascadeSplitBounds,
+  computePointShadowFaces,
+  computeSingleCascadeMatrix,
   extractCameraFrustumRays,
-  fitFrustumSliceBoundingSphere,
   floatArraysEqual,
   MATERIAL_UBO_FLOATS,
   packBackgroundCubeUniform,
   packMaterialParams,
   packStandardCascadeSplits,
   packStandardViewTailUniforms,
+  resolveDirectOutputConfig,
   resolveStandardSampleCount,
   resolveStandardShadowBiases,
   resolveTextureUploadConfig,
   runStandardFrameCulls,
+  selectVisibleFallbackDraws,
   shadowMatricesEqual,
 } from './standard-renderer-helpers.js';
 import {
@@ -146,7 +148,6 @@ import {
   isCameraClipCapsActive,
   isClipCapCandidate,
   MAX_SHADOW_SLOTS,
-  POINT_CUBE_FACES,
   resolveEffectiveShadowTileDim,
   resolveNewMaterialSetup,
   resolveSupportsScene4Bgl,
@@ -230,6 +231,8 @@ export class KernelStandardSceneRenderer {
   private readonly features: KernelRenderFeature<KernelStandardPipelineFrame>[] = [];
   private readonly graphCache = new KernelGraphCache<KernelStandardPipelineFrame>();
   private trimHook: (() => void) | undefined;
+  private unregisterKernelTrimListener: (() => void) | undefined;
+  private releasingTransientResources = false;
 
   private readonly shadowAtlasDepth = new CachedDepthTextureSlot();
   private readonly primaryShadowDepth = new CachedDepthTextureSlot();
@@ -305,7 +308,7 @@ export class KernelStandardSceneRenderer {
   private readonly backgroundUboBytes: Uint8Array;
   private readonly backgroundCubeUboF32 = new Float32Array(BACKGROUND_CUBE_UBO_FLOATS);
   private readonly backgroundCubeUboBytes: Uint8Array;
-  private readonly aoUboF32 = new Float32Array(16);
+  private readonly aoUboF32 = new Float32Array(20);
   private readonly aoUboBytes: Uint8Array;
   private readonly bloomUboF32 = new Float32Array(4);
   private readonly bloomUboBytes: Uint8Array;
@@ -354,6 +357,9 @@ export class KernelStandardSceneRenderer {
     this.motionBlur = new MotionBlurResources(assets, hdrFormat);
 
     this.resources = resources;
+    this.unregisterKernelTrimListener = kernel.registerTrimListener?.(() => {
+      this.releaseTransientResources();
+    });
 
     this.cascadeViewUboBytes = this.cascadeViewUboF32.map(
       (f) => new Uint8Array(f.buffer, f.byteOffset, f.byteLength),
@@ -847,6 +853,17 @@ export class KernelStandardSceneRenderer {
       options.colorWrite === false && !isDepthOnly
         ? colorFormats.map((format) => ({ format, writeMask: 0 }))
         : undefined;
+    const defaultDepthStencil =
+      isDepthOnly && options.depthStencil === undefined
+        ? {
+            format: 'depth32float' as const,
+            depthWriteEnabled: true,
+            depthCompare: 'less' as const,
+            depthBias: 0,
+            depthBiasSlopeScale: 0,
+            depthBiasClamp: 0,
+          }
+        : undefined;
     return this.assets.registerShaderProgram({
       code,
       vertexEntryPoint: options.vertexEntryPoint ?? (isDepthOnly ? 'vs_shadow' : 'vs_main'),
@@ -855,6 +872,7 @@ export class KernelStandardSceneRenderer {
       vertexBufferLayouts: skinned ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD,
       ...(colorTargets !== undefined ? { colorTargets } : { colorFormats }),
       depthFormat: options.depthStencil?.format ?? 'depth32float',
+      ...(defaultDepthStencil === undefined ? {} : { depthStencil: defaultDepthStencil }),
       ...this.buildCustomShaderPipelineOptions(options),
       label: options.label ?? `standard.custom.${String(key)}`,
     });
@@ -863,10 +881,12 @@ export class KernelStandardSceneRenderer {
   private assignCustomShadowQueue(
     customShadowShaderKey: KernelResourceKey | undefined,
     transparent = false,
+    skinned = false,
   ): number | undefined {
     if (customShadowShaderKey === undefined) return undefined;
     const rec = this.customShaders.get(customShadowShaderKey);
     if (rec === undefined) return undefined;
+    const isSkinned = skinned || rec.skinned;
     const mapKey = transparent ? -(rec.shaderId + 1) : rec.shaderId;
     const existing = this.customShadowQueueByShader.get(mapKey);
     if (existing !== undefined) return existing;
@@ -875,10 +895,9 @@ export class KernelStandardSceneRenderer {
       const entry = this.customShadowQueueList[i];
       if (entry !== undefined) used.add(entry.queue);
     }
-    // First 10 slots preserve the canonical 2491..2500 / 3990..3999 ranges; overflow slots
-    // expand into 2350..2449 (100 extra opaque slots) and 3900..3989 (90 extra transparent slots)
-    // so scenes with >10 wind/alpha/cull shadow shaders never drop custom shadows.
-    const nextQueue = this.findFreeCustomShadowQueue(used, transparent);
+    // Skinned opaque custom shadows occupy 2471..2490 (inside the 2451..2490 skinned depth-prepass band).
+    // Non-skinned opaque slots use 2491..2500 with overflow 2350..2449; transparent slots use 3990..3999 / 3900..3989.
+    const nextQueue = this.findFreeCustomShadowQueue(used, transparent, isSkinned);
     if (nextQueue === undefined) return undefined;
     this.customShadowQueueByShader.set(mapKey, nextQueue);
     this.customShadowQueueList = [
@@ -888,7 +907,17 @@ export class KernelStandardSceneRenderer {
     return nextQueue;
   }
 
-  private findFreeCustomShadowQueue(used: Set<number>, transparent: boolean): number | undefined {
+  private findFreeCustomShadowQueue(
+    used: Set<number>,
+    transparent: boolean,
+    skinned = false,
+  ): number | undefined {
+    if (skinned && !transparent) {
+      for (let q = 2471; q <= 2490; q++) {
+        if (!used.has(q)) return q;
+      }
+      return undefined;
+    }
     const firstStart = transparent ? 3990 : 2491;
     for (let i = 0; i < 10; i++) {
       if (!used.has(firstStart + i)) return firstStart + i;
@@ -988,7 +1017,11 @@ export class KernelStandardSceneRenderer {
   ): Result<MaterialId, KernelError> {
     const isTrans =
       input.transparent === true || input.alphaMode === 'blend' || input.additive === true;
-    const customShadowQueue = this.assignCustomShadowQueue(input.customShadowShaderKey, isTrans);
+    const customShadowQueue = this.assignCustomShadowQueue(
+      input.customShadowShaderKey,
+      isTrans,
+      input.skinned === true,
+    );
     const effectiveInput =
       customShadowQueue !== undefined && input.queue === undefined
         ? { ...input, queue: customShadowQueue }
@@ -1173,7 +1206,11 @@ export class KernelStandardSceneRenderer {
 
     const isTrans =
       input.transparent === true || input.alphaMode === 'blend' || input.additive === true;
-    const customShadowQueue = this.assignCustomShadowQueue(input.customShadowShaderKey, isTrans);
+    const customShadowQueue = this.assignCustomShadowQueue(
+      input.customShadowShaderKey,
+      isTrans,
+      input.skinned === true,
+    );
     const effectiveInput =
       customShadowQueue !== undefined && input.queue === undefined
         ? { ...input, queue: customShadowQueue }
@@ -1444,71 +1481,6 @@ export class KernelStandardSceneRenderer {
     }
   }
 
-  private computeSingleCascadeMatrix(
-    c: number,
-    cascadeCount: number,
-    light: KernelStandardLightInput,
-    dir: readonly [number, number, number],
-    up: readonly [number, number, number],
-    target: readonly [number, number, number],
-    baseDist: number,
-    frustumRays: ReturnType<typeof extractCameraFrustumRays>,
-    splits: readonly number[],
-  ): Float32Array {
-    const vpOut = this.cascadeVps[c] as Float32Array;
-    const explicitVp = light.shadowCascadeVps?.[c] ?? (c === 0 ? light.shadowViewProj : undefined);
-    const camPosOut = this.cascadeCamPositions[c] as [number, number, number];
-    if (explicitVp !== undefined) {
-      vpOut.set(explicitVp.subarray(0, 16), 0);
-      const eye = light.shadowCascadePositions?.[c] ??
-        light.position ?? [
-          target[0] - dir[0] * baseDist,
-          target[1] - dir[1] * baseDist,
-          target[2] - dir[2] * baseDist,
-        ];
-      camPosOut[0] = eye[0];
-      camPosOut[1] = eye[1];
-      camPosOut[2] = eye[2];
-      return vpOut;
-    }
-    if (frustumRays !== undefined) {
-      const sliceNear = c === 0 ? 0.1 : (splits[c - 1] ?? 0.1);
-      const sliceFar = splits[c] ?? baseDist;
-      const sphere = fitFrustumSliceBoundingSphere(frustumRays, sliceNear, sliceFar);
-      const pullback = Math.max(sphere.radius * 2.5, baseDist * 0.75);
-      buildSnappedCascadeOrthoVp(
-        [sphere.cx, sphere.cy, sphere.cz],
-        sphere.radius,
-        dir,
-        up,
-        pullback,
-        this.shadowMapSize,
-        this.shadowViewScratch,
-        this.shadowOrthoScratch,
-        vpOut,
-        camPosOut,
-      );
-      return vpOut;
-    }
-    const scale = cascadeCount === 1 ? 1 : (c + 1) / cascadeCount;
-    const halfExtent = baseDist * 0.5 * scale;
-    camPosOut[0] = target[0] - dir[0] * baseDist;
-    camPosOut[1] = target[1] - dir[1] * baseDist;
-    camPosOut[2] = target[2] - dir[2] * baseDist;
-    kernelMat4Ortho(
-      -halfExtent,
-      halfExtent,
-      -halfExtent,
-      halfExtent,
-      0.5,
-      baseDist * 2.5,
-      this.shadowOrthoScratch,
-    );
-    kernelMat4LookAt(camPosOut, target, up, this.shadowViewScratch);
-    kernelMat4Multiply(this.shadowOrthoScratch, this.shadowViewScratch, vpOut);
-    return vpOut;
-  }
-
   private computeCascadeShadowMatrices(
     camera: KernelStandardCameraInput,
     light: KernelStandardLightInput,
@@ -1556,7 +1528,7 @@ export class KernelStandardSceneRenderer {
     for (let c = 0; c < cascadeCount; c++) {
       this.cascadeLayerMasks[c] =
         (light.shadowCascadeLayerMasks?.[c] ?? light.shadowLayerMask ?? 0xffff_ffff) >>> 0;
-      const vpOut = this.computeSingleCascadeMatrix(
+      const vpOut = computeSingleCascadeMatrix(
         c,
         cascadeCount,
         light,
@@ -1564,8 +1536,13 @@ export class KernelStandardSceneRenderer {
         up,
         target,
         baseDist,
+        this.shadowMapSize,
         frustumRays,
         splits,
+        this.shadowViewScratch,
+        this.shadowOrthoScratch,
+        this.cascadeVps[c] as Float32Array,
+        this.cascadeCamPositions[c] as [number, number, number],
       );
       const cUbo = this.cascadeViewUboF32[c] as Float32Array;
       cUbo.set(camera.viewProj, 0);
@@ -1638,45 +1615,6 @@ export class KernelStandardSceneRenderer {
     cUbo.set(vpOut, 16);
   }
 
-  private computePointShadowFaces(
-    baseSlot: number,
-    camera: KernelStandardCameraInput,
-    light: KernelStandardLightInput,
-  ): {
-    readonly near: number;
-    readonly far: number;
-    readonly pos: readonly [number, number, number];
-  } {
-    const pos = light.position ?? [0, 2, 0];
-    const far = Math.max(
-      1,
-      light.shadowDistance ?? (light.range !== undefined && light.range < 1e7 ? light.range : 30),
-    );
-    const near = Math.max(0.05, Math.min(far * 0.5, light.shadowNear ?? 0.1));
-    kernelMat4Perspective(Math.PI * 0.5, 1.0, near, far, this.shadowOrthoScratch);
-    for (let f = 0; f < 6; f++) {
-      const slot = baseSlot + f;
-      this.cascadeLayerMasks[slot] = (light.shadowLayerMask ?? 0xffff_ffff) >>> 0;
-      const face = POINT_CUBE_FACES[f] as (typeof POINT_CUBE_FACES)[number];
-      const vpOut = this.cascadeVps[slot] as Float32Array;
-      const camPos = this.cascadeCamPositions[slot] as [number, number, number];
-      camPos[0] = pos[0];
-      camPos[1] = pos[1];
-      camPos[2] = pos[2];
-      const target: readonly [number, number, number] = [
-        pos[0] + face.dir[0],
-        pos[1] + face.dir[1],
-        pos[2] + face.dir[2],
-      ];
-      kernelMat4LookAt(pos, target, face.up, this.shadowViewScratch);
-      kernelMat4Multiply(this.shadowOrthoScratch, this.shadowViewScratch, vpOut);
-      const cUbo = this.cascadeViewUboF32[slot] as Float32Array;
-      cUbo.set(camera.viewProj, 0);
-      cUbo.set(vpOut, 16);
-    }
-    return { near, far, pos };
-  }
-
   private computeSpotShadowSlots(
     camera: KernelStandardCameraInput,
     lights: readonly KernelStandardLightInput[],
@@ -1716,7 +1654,17 @@ export class KernelStandardSceneRenderer {
       const l = lights[i] as KernelStandardLightInput;
       if (l.castShadow !== true || l.kind !== 'point' || l.intensity <= 0) continue;
       const baseSlot = totalSlots;
-      const { near, far, pos } = this.computePointShadowFaces(baseSlot, camera, l);
+      const { near, far, pos } = computePointShadowFaces(
+        baseSlot,
+        camera,
+        l,
+        this.cascadeLayerMasks,
+        this.cascadeVps,
+        this.cascadeCamPositions,
+        this.cascadeViewUboF32,
+        this.shadowViewScratch,
+        this.shadowOrthoScratch,
+      );
       pointShadows.push({ lightIndex: i, baseSlot, position: pos, near, far });
       totalSlots += 6;
     }
@@ -1916,6 +1864,10 @@ export class KernelStandardSceneRenderer {
       this.aoUboF32[13] = 0.02;
       this.aoUboF32[14] = width;
       this.aoUboF32[15] = height;
+      this.aoUboF32[16] = input.camera.ao.thickness ?? 1.5;
+      this.aoUboF32[17] = 0;
+      this.aoUboF32[18] = 0;
+      this.aoUboF32[19] = 0;
     }
     this.bloomUboF32[0] = input.camera.bloom?.threshold ?? 1.0;
     this.bloomUboF32[1] = input.camera.bloom?.intensity ?? 0.65;
@@ -2355,56 +2307,6 @@ export class KernelStandardSceneRenderer {
     return 0;
   }
 
-  private resolveOutputTextureIds(
-    input: Omit<KernelStandardFrameInput, 'objects'>,
-  ): readonly TextureOrTempId[] {
-    if (input.outputTextureIds !== undefined && input.outputTextureIds.length > 0) {
-      return input.outputTextureIds;
-    }
-    return input.outputTextureId !== undefined ? [input.outputTextureId] : [];
-  }
-
-  private hasPostProcessingEnabled(input: Omit<KernelStandardFrameInput, 'objects'>): boolean {
-    return (
-      input.camera.ao?.enabled === true ||
-      input.camera.sampleCount === 4 ||
-      input.camera.bloom?.enabled === true ||
-      input.camera.fxaa === true ||
-      input.camera.outputEffects !== undefined ||
-      input.skybox !== undefined
-    );
-  }
-
-  private resolveDirectOutputConfig(input: Omit<KernelStandardFrameInput, 'objects'>): {
-    readonly outputTextureIds: readonly TextureOrTempId[];
-    readonly hasExternalOutputTarget: boolean;
-    readonly directTargetOutput: boolean;
-    readonly outputColorFormats: readonly GPUTextureFormat[];
-  } {
-    const outputTextureIds = this.resolveOutputTextureIds(input);
-    const hasExternalOutputTarget = outputTextureIds.length > 0;
-    const isSwapchainPreserve =
-      !hasExternalOutputTarget &&
-      !this.headless &&
-      !this.hasPostProcessingEnabled(input) &&
-      input.camera.clearColorOp === 'load';
-    const isMultiOrDirectExternal =
-      hasExternalOutputTarget &&
-      (outputTextureIds.length > 1 ||
-        input.outputDepthTextureId !== undefined ||
-        input.outputTextureFormats !== undefined ||
-        input.camera.clearColorOp === 'load' ||
-        input.camera.clearDepthOp === 'load');
-    const directTargetOutput = isMultiOrDirectExternal || isSwapchainPreserve;
-    const outputColorFormats: readonly GPUTextureFormat[] =
-      input.outputTextureFormats !== undefined && input.outputTextureFormats.length > 0
-        ? input.outputTextureFormats
-        : directTargetOutput && !hasExternalOutputTarget
-          ? [this.outputFormat]
-          : outputTextureIds.map(() => this.outputFormat);
-    return { outputTextureIds, hasExternalOutputTarget, directTargetOutput, outputColorFormats };
-  }
-
   renderFrame(input: KernelStandardFrameInput): Result<FrameSubmitReceipt, KernelError> {
     if (this.disposed) {
       return kernelErr(
@@ -2784,24 +2686,12 @@ export class KernelStandardSceneRenderer {
     draws: readonly KernelUniformFallbackDraw[],
     camera: KernelStandardCameraInput,
   ): void {
-    const visible = this.visibleFallbackDraws;
-    const transparent = this.transparentFallbackDraws;
-    visible.length = 0;
-    transparent.length = 0;
-    const mask = camera.cullMask ?? 0xffff_ffff;
-    for (const draw of draws) {
-      if (((draw.layerMask ?? 0xffff_ffff) & mask) === 0) continue;
-      (draw.transparent ? transparent : visible).push(draw);
-    }
-    const [x, y, z] = camera.position;
-    const depth = (draw: KernelUniformFallbackDraw) =>
-      quantizeDistSqU16(
-        (draw.worldMatrix[12] as number) - x,
-        (draw.worldMatrix[13] as number) - y,
-        (draw.worldMatrix[14] as number) - z,
-      );
-    transparent.sort((a, b) => depth(b) - depth(a) || (a.entityOrder ?? 0) - (b.entityOrder ?? 0));
-    for (const draw of transparent) visible.push(draw);
+    selectVisibleFallbackDraws(
+      draws,
+      camera,
+      this.visibleFallbackDraws,
+      this.transparentFallbackDraws,
+    );
   }
 
   private resolveFrameShaders(
@@ -2860,7 +2750,7 @@ export class KernelStandardSceneRenderer {
     if (!shadowSetupRes.ok) return shadowSetupRes;
     const sh = shadowSetupRes.value;
 
-    const directCfg = this.resolveDirectOutputConfig(input);
+    const directCfg = resolveDirectOutputConfig(input, this.headless, this.outputFormat);
     const customOpaqueDraws = input.customOpaqueDraws ?? [];
     const customTransparentDraws = input.customTransparentDraws ?? [];
     const effectiveHasTransparent = hasTransparent || customTransparentDraws.length > 0;
@@ -3914,8 +3804,7 @@ export class KernelStandardSceneRenderer {
     this.trimHook = hook;
   }
 
-  trimPoolTextures(): Result<number, KernelError> {
-    if (this.disposed) return ok(0);
+  private releaseTransientResourcesUnchecked(): void {
     this.historyPool.releaseAll();
     this.shadowAtlasDepth.destroy(this.assets);
     this.shadowCacheValid = false;
@@ -3924,7 +3813,27 @@ export class KernelStandardSceneRenderer {
     this.opaqueDepthSnapshot.destroy(this.assets);
     this.opaqueColorSnapshot.destroy(this.assets);
     this.trimHook?.();
-    return this.kernel.trimPoolTextures ? this.kernel.trimPoolTextures() : ok(0);
+  }
+
+  private releaseTransientResources(): void {
+    if (this.disposed || this.releasingTransientResources) return;
+    this.releasingTransientResources = true;
+    try {
+      this.releaseTransientResourcesUnchecked();
+    } finally {
+      this.releasingTransientResources = false;
+    }
+  }
+
+  trimPoolTextures(): Result<number, KernelError> {
+    if (this.disposed || this.releasingTransientResources) return ok(0);
+    this.releasingTransientResources = true;
+    try {
+      this.releaseTransientResourcesUnchecked();
+      return this.kernel.trimPoolTextures ? this.kernel.trimPoolTextures() : ok(0);
+    } finally {
+      this.releasingTransientResources = false;
+    }
   }
 
   readbackTicket(ticketId: number): Promise<Result<KernelReadbackResult, KernelError>> {
@@ -3993,6 +3902,8 @@ export class KernelStandardSceneRenderer {
     this.sceneSources.clear();
     this.historyPool.dispose();
     this.disposed = true;
+    this.unregisterKernelTrimListener?.();
+    this.unregisterKernelTrimListener = undefined;
     this.trimHook = undefined;
     for (const m of this.meshes.values()) this.assets.destroyMesh(m.meshId);
     for (const [key, t] of this.textures) {

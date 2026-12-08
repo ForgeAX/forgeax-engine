@@ -264,6 +264,38 @@ const DEFAULT_VFS_ASSET_PREFIXES = ['', 'bundle', 'assets'] as const;
 const ASSETS_DIR_PREFIX = 'assets/';
 
 /**
+ * Resolves a relative VFS asset path across configured prefixes (`''`, `'bundle'`, `'assets'`),
+ * falling back from `'assets/...'` to unprefixed paths when matching staged native bundles.
+ */
+export function resolveVfsAssetPath(
+  spi: Pick<NativeHostSpi, 'assetExists'>,
+  relPath: string,
+  prefixes: readonly string[] = DEFAULT_VFS_ASSET_PREFIXES,
+): string | null {
+  const normalized = relPath.replace(/^(?:\.\/|\/)+/, '');
+  if (!normalized || normalized.includes('\0') || normalized.includes('\\')) return null;
+  for (const seg of normalized.split('/')) {
+    if (seg === '..') return null;
+  }
+  for (const prefix of prefixes) {
+    const cleanPrefix = prefix.replace(/\/+$/, '');
+    const candidate = cleanPrefix ? `${cleanPrefix}/${normalized}` : normalized;
+    if (spi.assetExists(candidate)) return candidate;
+  }
+  if (normalized.startsWith(ASSETS_DIR_PREFIX) && normalized.length > ASSETS_DIR_PREFIX.length) {
+    const stripped = normalized.slice(ASSETS_DIR_PREFIX.length);
+    const hasEmptyPrefix = prefixes.some((p) => p.replace(/\/+$/, '') === '');
+    for (const prefix of prefixes) {
+      const cleanPrefix = prefix.replace(/\/+$/, '');
+      if (hasEmptyPrefix && cleanPrefix === 'assets') continue;
+      const candidate = cleanPrefix ? `${cleanPrefix}/${stripped}` : stripped;
+      if (spi.assetExists(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/**
  * Reads a relative VFS asset trying each configured prefix (`''`, `'bundle'`, `'assets'`)
  * and, when the requested path starts with `'assets/'` (e.g. Vite/SW `/assets/...` URLs
  * against native root/bundle staging), falls back to the unprefixed path across the same prefixes.
@@ -273,27 +305,8 @@ export function readVfsAssetWithFallback(
   relPath: string,
   prefixes: readonly string[] = DEFAULT_VFS_ASSET_PREFIXES,
 ): Uint8Array | null {
-  const normalized = relPath.replace(/^(?:\.\/|\/)+/, '');
-  if (!normalized || normalized.includes('\0') || normalized.includes('\\')) return null;
-  for (const seg of normalized.split('/')) {
-    if (seg === '..') return null;
-  }
-  for (const prefix of prefixes) {
-    const cleanPrefix = prefix.replace(/\/+$/, '');
-    const candidate = cleanPrefix ? `${cleanPrefix}/${normalized}` : normalized;
-    if (spi.assetExists(candidate)) return spi.readAsset(candidate);
-  }
-  if (normalized.startsWith(ASSETS_DIR_PREFIX) && normalized.length > ASSETS_DIR_PREFIX.length) {
-    const stripped = normalized.slice(ASSETS_DIR_PREFIX.length);
-    const hasEmptyPrefix = prefixes.some((p) => p.replace(/\/+$/, '') === '');
-    for (const prefix of prefixes) {
-      const cleanPrefix = prefix.replace(/\/+$/, '');
-      if (hasEmptyPrefix && cleanPrefix === 'assets') continue;
-      const candidate = cleanPrefix ? `${cleanPrefix}/${stripped}` : stripped;
-      if (spi.assetExists(candidate)) return spi.readAsset(candidate);
-    }
-  }
-  return null;
+  const resolved = resolveVfsAssetPath(spi, relPath, prefixes);
+  return resolved ? spi.readAsset(resolved) : null;
 }
 
 function parseDataUrl(urlStr: string, encoder: TextEncoder): Response {

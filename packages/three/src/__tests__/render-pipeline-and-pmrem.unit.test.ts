@@ -1073,4 +1073,43 @@ describe('Direct-kernel IBL flipY, planar ReflectorNode, and compiled TSL Render
 
     void renderer.dispose();
   });
+
+  it('plumbs GTAO thickness from RenderPipeline outputNode into ThreePostProcessing.ao.thickness', () => {
+    const scene = new Scene();
+    const camera = new PerspectiveCamera(50, 16 / 9, 0.1, 100);
+    const scenePass = pass(scene, camera);
+    const fakeGtaoNode = {
+      type: 'GTAONode',
+      isGTAONode: true,
+      radius: { value: 0.95 },
+      thickness: { value: 0.45 },
+      scale: { value: 1.65 },
+      samples: { value: 12 },
+      resolutionScale: 0.5,
+      textureNode: scenePass,
+    };
+    const captured: { post?: ThreePostProcessing } = {};
+    const fakeRenderer = {
+      toneMapping: ACESFilmicToneMapping,
+      toneMappingExposure: 1.0,
+      [renderThreePostProcessing](
+        _scene: Scene,
+        _camera: PerspectiveCamera,
+        post: ThreePostProcessing,
+      ) {
+        captured.post = post;
+      },
+    } as unknown as WebGPURenderer;
+    const pipe = new RenderPipeline(fakeRenderer, {
+      inputNode: scenePass,
+      textureNode: fakeGtaoNode,
+    });
+    pipe.render();
+    expect(captured.post?.ao).toBeDefined();
+    expect(captured.post?.ao?.radius).toBeCloseTo(0.95, 5);
+    expect(captured.post?.ao?.thickness).toBeCloseTo(0.45, 5);
+    expect(captured.post?.ao?.intensity).toBeCloseTo(1.65, 5);
+    expect(captured.post?.ao?.samples).toBe(12);
+    expect(captured.post?.ao?.downsample).toBe(true);
+  });
 });

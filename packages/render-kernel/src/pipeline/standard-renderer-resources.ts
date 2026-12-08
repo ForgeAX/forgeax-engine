@@ -328,6 +328,14 @@ export function standardPrograms(
     KERNEL_VERTEX_LAYOUT_STANDARD,
     true,
   );
+  const unbiasedDepth = {
+    format: 'depth32float' as const,
+    depthWriteEnabled: true,
+    depthCompare: 'less' as const,
+    depthBias: 0,
+    depthBiasSlopeScale: 0,
+    depthBiasClamp: 0,
+  };
   const shadowMasked = supported
     ? builtin.shader({
         code: WGSL_KERNEL_SHADOW_MASKED,
@@ -336,7 +344,7 @@ export function standardPrograms(
         layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
         vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
         colorFormats: [],
-        depthFormat: 'depth32float',
+        depthStencil: unbiasedDepth,
         label: 'standard.shadow-masked',
       })
     : (0 as ShaderProgramId);
@@ -348,20 +356,15 @@ export function standardPrograms(
         layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
         vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_SKINNED,
         colorFormats: [],
-        depthFormat: 'depth32float',
+        depthStencil: unbiasedDepth,
         label: 'standard.shadow-skinned',
       })
     : (0 as ShaderProgramId);
-  const unbiasedDepth = {
-    format: 'depth32float' as const,
-    depthWriteEnabled: true,
-    depthCompare: 'less' as const,
-  };
   const fbDepth = (
     code: string,
     layout: typeof KERNEL_VERTEX_LAYOUT_STANDARD,
     label: string,
-    unbiased = false,
+    unbiased = true,
   ) =>
     builtin.shader({
       code,

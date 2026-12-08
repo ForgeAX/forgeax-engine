@@ -171,6 +171,44 @@ pub fn asset_exists(rel_path: &str) -> Result<bool, String> {
     Ok(root.join(&clean).is_file())
 }
 
+/// Resolves a VFS asset path to a readable local filesystem path (for streaming decoders such as
+/// native video). On Android `AAssetManager`, materializes the asset once into a cache file under
+/// `data_root` when not already backed by a direct `asset_root` file.
+pub fn resolve_asset_file(rel_path: &str) -> Result<Option<PathBuf>, String> {
+    let clean = sanitize_rel_path(rel_path)?;
+    if let Some(root) = VFS_ROOTS.read().asset_root.clone() {
+        let full = root.join(&clean);
+        if full.is_file() {
+            return Ok(Some(full));
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let clean_str = clean.to_string_lossy();
+        let mgr = ANDROID_ASSET_MANAGER.load(Ordering::Acquire) as *mut c_void;
+        if let Some(bytes) = android_assets::try_read(mgr, &clean_str)? {
+            let cache_rel = PathBuf::from(".vfs_media_cache").join(&clean);
+            let cache_path = resolve_data_path(&cache_rel.to_string_lossy())?;
+            let needs_write = match fs::metadata(&cache_path) {
+                Ok(meta) => meta.len() != bytes.len() as u64,
+                Err(_) => true,
+            };
+            if needs_write {
+                if let Some(parent) = cache_path.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("create_dir_all for media cache failed: {e}"))?;
+                }
+                fs::write(&cache_path, &bytes)
+                    .map_err(|e| format!("write media cache for {clean_str} failed: {e}"))?;
+            }
+            return Ok(Some(cache_path));
+        }
+    }
+
+    Ok(None)
+}
+
 fn resolve_data_path(rel_path: &str) -> Result<PathBuf, String> {
     let clean = sanitize_rel_path(rel_path)?;
     let root = VFS_ROOTS

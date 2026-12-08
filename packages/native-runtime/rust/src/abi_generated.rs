@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x109ca7a77bd3d621
+// ABI_HASH: 0x715a2ef0f2885d66
 
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 
@@ -9,7 +9,7 @@ use crate::abi_types::{clear_last_error, set_last_error, ForgeaxByteSlice, Forge
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub const FORGEAX_NATIVE_ABI_VERSION: u32 = 2;
-pub const FORGEAX_NATIVE_ABI_HASH: u64 = 0x109ca7a77bd3d621;
+pub const FORGEAX_NATIVE_ABI_HASH: u64 = 0x715a2ef0f2885d66;
 
 pub const HANDLE_TAG_KERNEL: u8 = 1;
 pub const HANDLE_TAG_UIDOC: u8 = 2;
@@ -136,6 +136,8 @@ pub const EVENT_FIELD_DX: u32 = 1 << 15;
 pub const EVENT_FIELD_DY: u32 = 1 << 16;
 pub const EVENT_FIELD_BUTTON: u32 = 1 << 17;
 pub const EVENT_FIELD_GENERATION: u32 = 1 << 18;
+pub const EVENT_FIELD_WHEEL_LINES: u32 = 1 << 19;
+pub const EVENT_FIELD_MAGNIFICATION: u32 = 1 << 20;
 
 /// Wire opcode of a window event kind; unknown kinds travel as `EVENT_KIND_OTHER` with their name.
 pub fn event_kind_opcode(kind: &str) -> u8 {
@@ -1143,6 +1145,20 @@ pub unsafe extern "C" fn forgeax_ui_add_font(doc: u64, font_bytes: ForgeaxByteSl
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn forgeax_ui_resource_response(doc: u64, id: u32, bytes: ForgeaxByteSlice) -> i32 {
+    clear_last_error();
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        abi_impl::ui_resource_response(doc, id, unsafe { bytes.as_slice() })?;
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => FORGEAX_OK,
+        Ok(Err(msg)) => { set_last_error(msg); FORGEAX_ERR }
+        Err(_) => { set_last_error("Rust panic across C-ABI boundary".to_owned()); FORGEAX_ERR }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn forgeax_ui_apply_mutations(doc: u64, mutation_bytes: ForgeaxByteSlice, out_value: *mut u32) -> i32 {
     clear_last_error();
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
@@ -1380,6 +1396,24 @@ pub unsafe extern "C" fn forgeax_video_poll(video: u64, time_ms: f64, out_value:
             return Err("out_value pointer must not be null".to_owned());
         }
         let value = abi_impl::video_poll(video, time_ms)?;
+        unsafe { *out_value = ForgeaxOwnedBytes::from_vec(value); }
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => FORGEAX_OK,
+        Ok(Err(msg)) => { set_last_error(msg); FORGEAX_ERR }
+        Err(_) => { set_last_error("Rust panic across C-ABI boundary".to_owned()); FORGEAX_ERR }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgeax_video_poll_into_texture(video: u64, time_ms: f64, kernel: u64, tex_id: u32, revision: u32, out_value: *mut ForgeaxOwnedBytes) -> i32 {
+    clear_last_error();
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if out_value.is_null() {
+            return Err("out_value pointer must not be null".to_owned());
+        }
+        let value = abi_impl::video_poll_into_texture(video, time_ms, kernel, tex_id, revision)?;
         unsafe { *out_value = ForgeaxOwnedBytes::from_vec(value); }
         Ok(())
     }));

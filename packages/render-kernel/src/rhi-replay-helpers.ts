@@ -723,10 +723,7 @@ export function buildRhiRenderPipelineDesc(
     passTag === PASS_TAG_SHADOW_DEPTH || renderStateBits === 0 || (renderStateBits & 1) !== 0;
   const depthCompare = decodeRenderStateDepthCompare(renderStateBits);
   const rawDepthStencil = buildRhiDepthStencil(desc, depthWrite, depthCompare, depthFormatOverride);
-  const depthStencil =
-    rawDepthStencil !== undefined && depthOnly && desc.depthStencil === undefined
-      ? { ...rawDepthStencil, depthBias: 2, depthBiasSlopeScale: 2.0, depthBiasClamp: 0.0 }
-      : rawDepthStencil;
+  const depthStencil = rawDepthStencil;
   const alphaBlendDesc = resolveAlphaBlendDesc(desc, renderStateBits);
   const label = desc.label ? `${desc.label}.pso.${slotId}` : `kernel.pso.${slotId}`;
   return {

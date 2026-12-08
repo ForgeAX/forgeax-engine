@@ -2,17 +2,32 @@
 // Keeps FinalizationRegistry heldValues free of references to Three.js objects, BufferAttributes,
 // or Float32Arrays so attribute callbacks (e.g. onUploadCallback) cannot form uncollectable cycles.
 
-import type {
-  BufferId,
-  KernelStandardMaterialCustomBinding,
-  TextureId,
+import {
+  type BufferId,
+  buildKernel4BglCustomSurfaceWgsl,
+  type KernelCustomMaterialLayoutEntry,
+  type KernelPrimitiveTopology,
+  type KernelStandardMaterialCustomBinding,
+  type KernelStandardMaterialInput,
+  type TextureId,
 } from '@forgeax/engine-render-kernel';
 import type { BufferGeometry, Material, Texture } from 'three/src/Three.Core.js';
 import { ThreeCompatibilityError } from '../compatibility-error';
 import { extractDirectLightsNodeSkylight } from './direct-camera-env';
 import { type DirectCompatibilityLedger, describeThreeOwner } from './direct-compat-ledger';
 import type { ThreeAttribute } from './direct-geometry-packing';
-import type { DirectMaterialEntry, MaterialTextures } from './direct-material-packing';
+import type {
+  DirectMaterialEntry,
+  ExtractedMaterialProps,
+  MaterialTextures,
+} from './direct-material-packing';
+import {
+  ALPHA_MAP_SURFACE_WGSL,
+  MAT_ALPHA_CUSTOM_LAYOUT,
+  MAT_MATCAP_ALPHA_CUSTOM_LAYOUT,
+  MATCAP_DEFAULT_SURFACE_WGSL,
+  MATCAP_TEX_SURFACE_WGSL,
+} from './direct-multi-uv-maps';
 import type { DirectNodeSurfacePlan } from './direct-node-surface';
 import type { DirectTextureEntry } from './direct-texture-packing';
 
@@ -20,6 +35,7 @@ export interface CachedGeometryAttrSig {
   readonly keys: readonly string[];
   readonly values: readonly unknown[];
   readonly sig: string;
+  lastCheckedEpoch: number;
 }
 
 export function geoAttrsMatchCache(
@@ -405,7 +421,9 @@ export function recordDirectTextureUploadFailure(
 
 export function validateDirectSampledTextureContract(
   texture: Texture,
-  existing: DirectTextureEntry | undefined,
+  existing:
+    | { readonly external?: boolean | undefined; readonly mipLevelCount?: number | undefined }
+    | undefined,
 ): void {
   if (
     (texture as { readonly isFramebufferTexture?: boolean }).isFramebufferTexture === true &&
@@ -511,4 +529,253 @@ export class DirectViewportSnapshotTracker {
       (isDepth ? this.depthProxies : this.colorProxies).add(liveTex);
     }
   }
+}
+
+export interface DirectMatEnvSetupLike {
+  readonly shaderKey: string;
+  readonly extraParams: Float32Array;
+  readonly customBindings?: readonly KernelStandardMaterialCustomBinding[] | undefined;
+  readonly envMap?: Texture | undefined;
+  readonly envMapVer?: number | undefined;
+  readonly specIntensityMap?: Texture | undefined;
+  readonly specIntensityMapVer?: number | undefined;
+  readonly specIntensityScalar?: number | undefined;
+  readonly alphaMap?: Texture | undefined;
+  readonly alphaMapVer?: number | undefined;
+  readonly matcapMap?: Texture | undefined;
+  readonly matcapMapVer?: number | undefined;
+  readonly lightMap?: Texture | undefined;
+  readonly lightMapVer?: number | undefined;
+  readonly lightMapIntensity?: number | undefined;
+  readonly bumpMap?: Texture | undefined;
+  readonly bumpMapVer?: number | undefined;
+  readonly bumpScale?: number | undefined;
+  readonly clearcoatMap?: Texture | undefined;
+  readonly clearcoatMapVer?: number | undefined;
+}
+
+export function buildMatcapOrAlphaWgsl(
+  skinned: boolean,
+  isMatcap: boolean,
+  hasMatcapTex: boolean,
+  hasAlpha: boolean,
+): {
+  readonly wgsl: string;
+  readonly layout: readonly KernelCustomMaterialLayoutEntry[] | undefined;
+} {
+  const bindings: string[] = [];
+  if (hasAlpha) {
+    bindings.push(
+      '@group(1) @binding(7) var t_alpha_map: texture_2d<f32>;',
+      '@group(1) @binding(8) var s_alpha_map: sampler;',
+    );
+  }
+  if (hasMatcapTex) {
+    const bTex = hasAlpha ? 9 : 7;
+    const bSmp = hasAlpha ? 10 : 8;
+    bindings.push(
+      `@group(1) @binding(${bTex}) var t_matcap: texture_2d<f32>;`,
+      `@group(1) @binding(${bSmp}) var s_matcap: sampler;`,
+    );
+  }
+  const parts: string[] = [];
+  if (isMatcap) {
+    parts.push(hasMatcapTex ? MATCAP_TEX_SURFACE_WGSL : MATCAP_DEFAULT_SURFACE_WGSL);
+  }
+  if (hasAlpha) parts.push(ALPHA_MAP_SURFACE_WGSL);
+  const layout =
+    hasAlpha && hasMatcapTex
+      ? MAT_MATCAP_ALPHA_CUSTOM_LAYOUT
+      : hasAlpha || hasMatcapTex
+        ? MAT_ALPHA_CUSTOM_LAYOUT
+        : undefined;
+  const wgsl = buildKernel4BglCustomSurfaceWgsl({
+    skinned,
+    extraVec4Count: 2,
+    ...(bindings.length > 0 ? { extraGroup1BindingsWgsl: bindings.join('\n') } : {}),
+    fsSurfaceWgsl: parts.join('\n'),
+    ...(isMatcap ? { unlit: true } : {}),
+  });
+  return { wgsl, layout };
+}
+
+export function buildMatEnvEntryFields(
+  matEnv: DirectMatEnvSetupLike | undefined,
+): Partial<DirectMaterialEntry> {
+  if (matEnv === undefined) return {};
+  return {
+    matEnvCubeShaderKey: matEnv.shaderKey,
+    matEnvCubeExtraParams: matEnv.extraParams,
+    ...(matEnv.customBindings === undefined ? {} : { matEnvCubeBindings: matEnv.customBindings }),
+    ...(matEnv.envMap === undefined
+      ? {}
+      : { matEnvMap: matEnv.envMap, matEnvMapVer: matEnv.envMapVer }),
+    ...(matEnv.specIntensityMap === undefined
+      ? {}
+      : {
+          specIntensityMap: matEnv.specIntensityMap,
+          specIntensityMapVer: matEnv.specIntensityMapVer,
+          specIntensityScalar: matEnv.specIntensityScalar,
+        }),
+    ...(matEnv.alphaMap === undefined
+      ? {}
+      : { alphaMap: matEnv.alphaMap, alphaMapVer: matEnv.alphaMapVer }),
+    ...(matEnv.matcapMap === undefined
+      ? {}
+      : { matcapMap: matEnv.matcapMap, matcapMapVer: matEnv.matcapMapVer }),
+    ...(matEnv.lightMap === undefined
+      ? {}
+      : {
+          lightMap: matEnv.lightMap,
+          lightMapVer: matEnv.lightMapVer,
+          lightMapIntensity: matEnv.lightMapIntensity,
+        }),
+    ...(matEnv.bumpMap === undefined
+      ? {}
+      : { bumpMap: matEnv.bumpMap, bumpMapVer: matEnv.bumpMapVer, bumpScale: matEnv.bumpScale }),
+    ...(matEnv.clearcoatMap === undefined
+      ? {}
+      : { clearcoatMap: matEnv.clearcoatMap, clearcoatMapVer: matEnv.clearcoatMapVer }),
+  };
+}
+
+export function syncExtraParamsFromSnapshot(
+  existing: DirectMaterialEntry,
+  out: Float32Array,
+  cached: { readonly rev: number; readonly params: Float32Array },
+): boolean {
+  if (existing.tslExtraParamsRev === cached.rev) return false;
+  const src = cached.params;
+  if (existing.tslExtraParamsRev === undefined) {
+    let changed = false;
+    for (let i = 0; i < out.length; i++) {
+      const v = src[i] as number;
+      if (out[i] !== v) {
+        out[i] = v;
+        changed = true;
+      }
+    }
+    existing.tslExtraParamsRev = cached.rev;
+    return changed;
+  }
+  out.set(src);
+  existing.tslExtraParamsRev = cached.rev;
+  return true;
+}
+
+export function applyExtractedMaterialPropsToEntry(
+  existing: DirectMaterialEntry,
+  props: ExtractedMaterialProps,
+  flipYMap: boolean,
+): void {
+  existing.baseColor[0] = props.baseColor[0];
+  existing.baseColor[1] = props.baseColor[1];
+  existing.baseColor[2] = props.baseColor[2];
+  existing.baseColor[3] = props.baseColor[3];
+  existing.emissive[0] = props.emissive[0];
+  existing.emissive[1] = props.emissive[1];
+  existing.emissive[2] = props.emissive[2];
+  existing.roughness = props.roughness;
+  existing.metallic = props.metallic;
+  existing.clearcoat = props.clearcoat;
+  existing.clearcoatRoughness = props.clearcoatRoughness;
+  existing.sheen = props.sheen;
+  existing.sheenColor[0] = props.sheenColor[0];
+  existing.sheenColor[1] = props.sheenColor[1];
+  existing.sheenColor[2] = props.sheenColor[2];
+  existing.sheenRoughness = props.sheenRoughness;
+  existing.ior = props.ior;
+  existing.transmission = props.transmission;
+  existing.anisotropy = props.anisotropy;
+  existing.anisotropyRotation = props.anisotropyRotation;
+  existing.specularIntensity = props.specularIntensity;
+  existing.alphaCutoff = props.alphaCutoff;
+  existing.normalScale = props.normalScale;
+  existing.normalScaleY = props.normalScaleY;
+  existing.occlusionStrength = props.occlusionStrength;
+  existing.envMapIntensity = props.envMapIntensity;
+  existing.fog = props.fog;
+  existing.vertexColors = props.vertexColors;
+  existing.flatShading = props.flatShading;
+  existing.alphaHash = props.alphaHash;
+  existing.alphaToCoverage = props.alphaToCoverage;
+  existing.premultipliedAlpha = props.premultipliedAlpha;
+  existing.noBlending = props.noBlending;
+  existing.uvTransform[0] = props.uvTransform[0];
+  existing.uvTransform[1] = props.uvTransform[1];
+  existing.uvTransform[2] = props.uvTransform[2];
+  existing.uvTransform[3] = props.uvTransform[3];
+  existing.uvTransform[4] = props.uvTransform[4];
+  existing.uvTransform[5] = props.uvTransform[5];
+  existing.flipYMap = flipYMap;
+}
+
+export function buildKernelMaterialInput(
+  key: string,
+  material: Material,
+  props: ExtractedMaterialProps,
+  skinned: boolean,
+  primitiveTopology: KernelPrimitiveTopology,
+  samplerKey: string | undefined,
+  tex: MaterialTextures,
+  flipYBaseColor: boolean,
+  customShaderKey?: string,
+  extraParams?: Float32Array,
+  customBindings?: readonly KernelStandardMaterialCustomBinding[],
+  customShadowShaderKey?: string,
+): KernelStandardMaterialInput {
+  return {
+    key,
+    baseColor: props.baseColor,
+    emissive: props.emissive,
+    roughness: props.roughness,
+    metallic: props.metallic,
+    clearcoat: props.clearcoat,
+    clearcoatRoughness: props.clearcoatRoughness,
+    sheen: props.sheen,
+    sheenColor: props.sheenColor,
+    sheenRoughness: props.sheenRoughness,
+    ior: props.ior,
+    transmission: props.transmission,
+    anisotropy: props.anisotropy,
+    anisotropyRotation: props.anisotropyRotation,
+    specularIntensity: props.specularIntensity,
+    normalScale: props.normalScale,
+    normalScaleY: props.normalScaleY,
+    occlusionStrength: props.occlusionStrength,
+    envMapIntensity: props.envMapIntensity,
+    alphaMode: props.transparent ? 'blend' : props.masked ? 'mask' : 'opaque',
+    alphaCutoff: props.alphaCutoff,
+    ...(!props.transparent && props.stencilWrite && !props.colorWrite ? { queue: 1900 } : {}),
+    transparent: props.transparent,
+    additive: props.additive,
+    unlit: props.unlit,
+    fog: props.fog,
+    vertexColors: props.vertexColors,
+    flatShading: props.flatShading,
+    alphaHash: props.alphaHash,
+    alphaToCoverage: props.alphaToCoverage,
+    premultipliedAlpha: props.premultipliedAlpha,
+    noBlending: props.noBlending,
+    mirroredFrontFace: props.mirroredFrontFace,
+    depthWrite: props.depthWrite,
+    depthTest: props.depthTest,
+    doubleSided: props.doubleSided,
+    cullMode: props.cullMode,
+    uvTransform: props.uvTransform,
+    skinned,
+    ...(customShaderKey === undefined ? {} : { customShaderKey }),
+    ...(customShadowShaderKey === undefined ? {} : { customShadowShaderKey }),
+    ...(extraParams === undefined ? {} : { extraParams }),
+    ...(customBindings === undefined ? {} : { customBindings }),
+    ...(primitiveTopology === 'triangle-list' ? {} : { primitiveTopology }),
+    ...(samplerKey === undefined ? {} : { samplerKey }),
+    ...(flipYBaseColor ? { flipYBaseColor: true } : {}),
+    baseColorTextureKey: tex.mapTex?.key,
+    normalTextureKey: tex.normTex?.key,
+    metallicRoughnessTextureKey: tex.mrTex?.key,
+    emissiveTextureKey: tex.emTex?.key,
+    occlusionTextureKey: tex.aoTex?.key,
+    label: material.name || `three.mat.${material.id}`,
+  };
 }

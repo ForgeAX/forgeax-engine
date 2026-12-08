@@ -77,6 +77,8 @@ export interface Kernel4BglCustomSurfaceOptions {
   readonly fsSurfaceWgsl: string;
   /** Optional WGSL snippet overriding `f0_dielectric`, `spec_f90`, `f0`, `anisotropy`, `aniso_t`, `aniso_b` right before direct/IBL lighting. */
   readonly fsSpecularOverrideWgsl?: string;
+  /** Optional WGSL snippet evaluated once right before the direct lighting loop (e.g. hoisted screen-space derivatives of loop-invariant inputs so gradient ops stay outside dynamic loops). */
+  readonly fsDirectLightingPreLoopWgsl?: string;
   /** Optional WGSL snippet evaluated inside each active light iteration (`if (atten > 0.0)`) to add custom direct lighting contributions. */
   readonly fsDirectLightingDeltaWgsl?: string;
   /** Optional WGSL snippet modulating `indirect_diffuse` and `indirect_specular` after skylight + IBL accumulation. */
@@ -126,6 +128,175 @@ function applyCustomGroup1Wgsl(
   return bindingsWgsl;
 }
 
+interface ParsedVaryingLane {
+  readonly scalar: 'f32' | 'u32' | 'i32';
+  readonly width: 1 | 2 | 3 | 4;
+}
+
+interface PackedVaryingBin {
+  readonly name: string;
+  readonly scalar: 'f32' | 'u32' | 'i32';
+  readonly interpolate?: string;
+  used: number;
+  readonly items: { readonly varying: Kernel4BglCustomVarying; readonly swizzle: string }[];
+}
+
+function parseVaryingLane(type: string): ParsedVaryingLane | undefined {
+  const t = type.trim();
+  if (t === 'f32' || t === 'u32' || t === 'i32') return { scalar: t, width: 1 };
+  const m = /^vec([234])<(f32|u32|i32)>$/.exec(t);
+  if (m === null) return undefined;
+  return {
+    scalar: m[2] as 'f32' | 'u32' | 'i32',
+    width: Number(m[1]) as 2 | 3 | 4,
+  };
+}
+
+function formatPackedVaryingType(scalar: 'f32' | 'u32' | 'i32', width: number): string {
+  return width <= 1 ? scalar : `vec${width}<${scalar}>`;
+}
+
+function rewriteVaryingFieldRefs(
+  wgsl: string | undefined,
+  prefix: 'in' | 'out',
+  replacements: ReadonlyMap<string, string>,
+): string | undefined {
+  if (wgsl === undefined || replacements.size === 0) return wgsl;
+  let result = wgsl;
+  for (const [name, replacement] of replacements) {
+    result = result.replace(new RegExp(`\\b${prefix}\\.${name}\\b`, 'g'), replacement);
+  }
+  return result;
+}
+
+function buildPackedVaryingBins(
+  packable: { readonly varying: Kernel4BglCustomVarying; readonly lane: ParsedVaryingLane }[],
+): PackedVaryingBin[] {
+  const sorted = [...packable].sort((a, b) => b.lane.width - a.lane.width);
+  const bins: PackedVaryingBin[] = [];
+  const swizzleChars = 'xyzw';
+  for (const item of sorted) {
+    const interp = item.varying.interpolate ?? '';
+    let target = bins.find(
+      (b) =>
+        b.scalar === item.lane.scalar &&
+        (b.interpolate ?? '') === interp &&
+        b.used + item.lane.width <= 4,
+    );
+    if (target === undefined) {
+      target = {
+        name: `_pk_v${bins.length}`,
+        scalar: item.lane.scalar,
+        ...(item.varying.interpolate !== undefined
+          ? { interpolate: item.varying.interpolate }
+          : {}),
+        used: 0,
+        items: [],
+      };
+      bins.push(target);
+    }
+    const swizzle = swizzleChars.slice(target.used, target.used + item.lane.width);
+    target.used += item.lane.width;
+    target.items.push({ varying: item.varying, swizzle });
+  }
+  return bins;
+}
+
+function collectPackedVaryingPlan(
+  passthrough: readonly Kernel4BglCustomVarying[],
+  bins: readonly PackedVaryingBin[],
+) {
+  const packedVaryings: Kernel4BglCustomVarying[] = [...passthrough];
+  const vsDecls: string[] = [];
+  const vsAssigns: string[] = [];
+  const outRewrites = new Map<string, string>();
+  const inRewrites = new Map<string, string>();
+  for (const bin of bins) {
+    if (bin.items.length === 1) {
+      packedVaryings.push((bin.items[0] as { readonly varying: Kernel4BglCustomVarying }).varying);
+      continue;
+    }
+    const binType = formatPackedVaryingType(bin.scalar, bin.used);
+    packedVaryings.push({
+      name: bin.name,
+      type: binType,
+      ...(bin.interpolate !== undefined ? { interpolate: bin.interpolate } : {}),
+    });
+    const args: string[] = [];
+    for (const entry of bin.items) {
+      const localName = `_ev_${entry.varying.name}`;
+      vsDecls.push(`  var ${localName}: ${entry.varying.type};`);
+      outRewrites.set(entry.varying.name, localName);
+      inRewrites.set(entry.varying.name, `in.${bin.name}.${entry.swizzle}`);
+      args.push(localName);
+    }
+    vsAssigns.push(`  out.${bin.name} = ${binType}(${args.join(', ')});`);
+  }
+  return { packedVaryings, vsDecls, vsAssigns, outRewrites, inRewrites };
+}
+
+/**
+ * Packs compatible custom inter-stage varyings into `vec4` slots grouped by scalar type and
+ * interpolation mode so complex TSL surface shaders stay within the WebGPU Core
+ * `maxInterStageShaderVariables = 16` (`@location(0..15)`) budget.
+ */
+function packCustomSurfaceOptions<T extends Kernel4BglCustomSurfaceOptions>(
+  custom: T | undefined,
+): T | undefined {
+  const varyings = custom?.extraVaryings;
+  if (custom === undefined || varyings === undefined || varyings.length <= 1) return custom;
+  const packable: {
+    readonly varying: Kernel4BglCustomVarying;
+    readonly lane: ParsedVaryingLane;
+  }[] = [];
+  const passthrough: Kernel4BglCustomVarying[] = [];
+  for (const v of varyings) {
+    const lane = parseVaryingLane(v.type);
+    if (lane !== undefined && lane.width < 4) packable.push({ varying: v, lane });
+    else passthrough.push(v);
+  }
+  if (packable.length <= 1) return custom;
+
+  const bins = buildPackedVaryingBins(packable);
+  if (bins.length >= packable.length) return custom;
+
+  const { packedVaryings, vsDecls, vsAssigns, outRewrites, inRewrites } = collectPackedVaryingPlan(
+    passthrough,
+    bins,
+  );
+  if (outRewrites.size === 0) return custom;
+
+  const rewrittenVs = rewriteVaryingFieldRefs(custom.vsExtraVaryingsWgsl, 'out', outRewrites);
+  const vsExtraVaryingsWgsl =
+    rewrittenVs !== undefined
+      ? `${vsDecls.join('\n')}\n${rewrittenVs}\n${vsAssigns.join('\n')}`
+      : undefined;
+  const fsShadow = (custom as T & { readonly fsShadowWgsl?: string }).fsShadowWgsl;
+  const rewriteIn = (src: string | undefined) => rewriteVaryingFieldRefs(src, 'in', inRewrites);
+  return {
+    ...custom,
+    extraVaryings: packedVaryings,
+    ...(vsExtraVaryingsWgsl !== undefined ? { vsExtraVaryingsWgsl } : {}),
+    fsSurfaceWgsl: rewriteIn(custom.fsSurfaceWgsl) ?? '',
+    ...(custom.fsSpecularOverrideWgsl !== undefined
+      ? { fsSpecularOverrideWgsl: rewriteIn(custom.fsSpecularOverrideWgsl) }
+      : {}),
+    ...(custom.fsDirectLightingPreLoopWgsl !== undefined
+      ? { fsDirectLightingPreLoopWgsl: rewriteIn(custom.fsDirectLightingPreLoopWgsl) }
+      : {}),
+    ...(custom.fsDirectLightingDeltaWgsl !== undefined
+      ? { fsDirectLightingDeltaWgsl: rewriteIn(custom.fsDirectLightingDeltaWgsl) }
+      : {}),
+    ...(custom.fsIndirectLightingWgsl !== undefined
+      ? { fsIndirectLightingWgsl: rewriteIn(custom.fsIndirectLightingWgsl) }
+      : {}),
+    ...(custom.fsFinishLightingWgsl !== undefined
+      ? { fsFinishLightingWgsl: rewriteIn(custom.fsFinishLightingWgsl) }
+      : {}),
+    ...(fsShadow !== undefined ? { fsShadowWgsl: rewriteIn(fsShadow) } : {}),
+  };
+}
+
 function buildStandardVertexWgsl(
   skinned: boolean,
   custom?: Kernel4BglCustomSurfaceOptions,
@@ -145,22 +316,20 @@ function buildStandardVertexWgsl(
   }
   const localExpr =
     custom?.vsDeformWgsl !== undefined && custom.vsDeformWgsl.length > 0 ? 'local_pos' : 'pos';
+  // Pack per-object flat flags (recv_shadow, light_channels, lod_fade) into one vec3<u32> slot
+  // so built-in VsOut uses 8 locations (0..7), leaving 8 full locations (8..15) under WebGPU's 16 limit.
   const extraOutFields: string[] = [
     '  @location(6) local_pos: vec3<f32>,',
-    '  @location(7) @interpolate(flat) recv_shadow: f32,',
-    '  @location(8) @interpolate(flat) light_channels: u32,',
-    '  @location(9) @interpolate(flat) lod_fade: f32,',
+    '  @location(7) @interpolate(flat) obj_meta: vec3<u32>,',
   ];
   const customXY = custom?.customObjectParamsXY === true;
+  const lightChannelsExpr = customXY ? '0xffffffffu' : '~bitcast<u32>(obj.params1.y)';
+  const lodFadeBitsExpr = customXY ? '0u' : 'bitcast<u32>(obj.params1.x)';
   const extraOutAssigns: string[] = [
     `  out.local_pos = ${localExpr};`,
-    '  out.recv_shadow = select(0.0, 1.0, obj.params1.z > -0.5 && obj.params1.z < 1.5);',
-    customXY
-      ? '  out.light_channels = 0xffffffffu;'
-      : '  out.light_channels = ~bitcast<u32>(obj.params1.y);',
-    customXY ? '  out.lod_fade = 0.0;' : '  out.lod_fade = obj.params1.x;',
+    `  out.obj_meta = vec3<u32>(select(0u, 1u, obj.params1.z > -0.5 && obj.params1.z < 1.5), ${lightChannelsExpr}, ${lodFadeBitsExpr});`,
   ];
-  let nextLoc = 10;
+  let nextLoc = 8;
   if (custom?.extraVaryings !== undefined && custom.extraVaryings.length > 0) {
     for (let i = 0; i < custom.extraVaryings.length; i++) {
       const v = custom.extraVaryings[i] as Kernel4BglCustomVarying;
@@ -241,6 +410,15 @@ function composeDirectLightingWgsl(custom?: Kernel4BglCustomSurfaceOptions): str
       );
   }
   if (
+    custom?.fsDirectLightingPreLoopWgsl !== undefined &&
+    custom.fsDirectLightingPreLoopWgsl.length > 0
+  ) {
+    directLightingWgsl = directLightingWgsl.replace(
+      '  var i_next: u32 = 0u;',
+      `${custom.fsDirectLightingPreLoopWgsl}\n  var i_next: u32 = 0u;`,
+    );
+  }
+  if (
     custom?.fsDirectLightingDeltaWgsl !== undefined &&
     custom.fsDirectLightingDeltaWgsl.length > 0
   ) {
@@ -254,14 +432,15 @@ function composeDirectLightingWgsl(custom?: Kernel4BglCustomSurfaceOptions): str
   }
   if (custom?.lightsOverrideExtraSlot !== undefined) {
     directLightingWgsl = directLightingWgsl.replace(
-      'in.light_channels',
+      'in.obj_meta.y',
       `(bitcast<u32>(u_mat.extra[${custom.lightsOverrideExtraSlot + 1}].w) & 0x007fffffu)`,
     );
   }
   return directLightingWgsl;
 }
 
-function standardPbrShader(skinned: boolean, custom?: Kernel4BglCustomSurfaceOptions): string {
+function standardPbrShader(skinned: boolean, rawCustom?: Kernel4BglCustomSurfaceOptions): string {
+  const custom = packCustomSurfaceOptions(rawCustom);
   const bindings = applyCustomGroup1Wgsl(
     kernelPbrBindings(skinned, custom?.extraVec4Count),
     custom,
@@ -357,10 +536,11 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
   var emissive = u_mat.emissive_occ.rgb * emissive_tex;${surfaceHook}
   let alpha_fw = fwidth(alpha);
   let alpha_hash_t = kernel_alpha_hash_threshold(in.local_pos);
-  if (in.lod_fade != 0.0) {
+  let _lod_fade = bitcast<f32>(in.obj_meta.z);
+  if (_lod_fade != 0.0) {
     let lod_noise = fract(52.9829189 * fract(dot(floor(in.pos.xy), vec2<f32>(0.06711056, 0.00583715))));
-    if (in.lod_fade > 0.0 && lod_noise < in.lod_fade) { discard; }
-    if (in.lod_fade < 0.0 && lod_noise >= -in.lod_fade) { discard; }
+    if (_lod_fade > 0.0 && lod_noise < _lod_fade) { discard; }
+    if (_lod_fade < 0.0 && lod_noise >= -_lod_fade) { discard; }
   }
   let has_cp0 = dot(u_view.clip_plane.xyz, u_view.clip_plane.xyz) > 0.0;
   let has_cp1 = dot(u_view.clip_plane1.xyz, u_view.clip_plane1.xyz) > 0.0;
@@ -442,13 +622,12 @@ ${directLightingWgsl}
     let ibl_scale = ${envMetaExpr}.x * max(u_mat.normal_extra.z, 0.0);
     let r2 = roughness * roughness;
     var ibl_n = n;
-    // Filament / glTF KHR_materials_anisotropy & Three.js r187 bentNormalView:
-    // Bend the IBL reflection normal around the geometric anisotropic bitangent (matching Three.js
-    // TBNViewMatrix before normalMap) with the fourth-power roughness falloff
-    // (1 - anisotropy * (1 - roughness))^4.
+    // UE 5.8.1 ModifyGGXAnisotropicNormalRoughness / Filament KHR_materials_anisotropy:
+    // Bend the IBL reflection normal around the unit geometric anisotropic bitangent (aniso_geom_b)
+    // with the fourth-power roughness falloff (1 - anisotropy * (1 - roughness))^4.
     if (anisotropy > 0.001) {
-      let aniso_tangent = cross(aniso_b, v);
-      let bent_n_raw = cross(aniso_tangent, aniso_b);
+      let aniso_tangent = cross(aniso_geom_b, v);
+      let bent_n_raw = cross(aniso_tangent, aniso_geom_b);
       let bent_n_len2 = dot(bent_n_raw, bent_n_raw);
       let bent_n = select(n, bent_n_raw * inverseSqrt(bent_n_len2), bent_n_len2 > 1e-8);
       let aniso_keep = clamp(1.0 - anisotropy * (1.0 - roughness), 0.0, 1.0);
@@ -457,8 +636,7 @@ ${directLightingWgsl}
       let ibl_n_len2 = dot(ibl_n_raw, ibl_n_raw);
       ibl_n = select(n, ibl_n_raw * inverseSqrt(ibl_n_len2), ibl_n_len2 > 1e-8);
     }
-    // Three.js EnvironmentNode createRadianceContext: mix(reflect(-v, ibl_n), ibl_n, roughness^4)
-    // keeps anisotropic/rough specular reflections aligned with PMREM without over-pulling toward N.
+    // Off-specular peak direction for GGX IBL.
     let off_lerp = select(
       clamp(1.0 - r2, 0.0, 1.0) * (sqrt(clamp(1.0 - r2, 0.0, 1.0)) + r2),
       clamp(1.0 - r2 * r2, 0.0, 1.0),
@@ -467,8 +645,10 @@ ${directLightingWgsl}
     let r_dir = normalize(mix(ibl_n, reflect(-v, ibl_n), off_lerp));
     let is_pmrem = ${envMetaExpr}.z > 0.5;
     let spec_max_mip = select(${envMetaExpr}.y, max(${envMetaExpr}.y - 1.0, 0.0), is_pmrem);
-    // UE ComputeReflectionCaptureMipFromRoughness quadratic curve (inverse of env-pmrem.ts mipToRoughness)
-    let spec_mip = clamp(roughness * (1.7 - 0.7 * roughness) * spec_max_mip, 0.0, spec_max_mip);
+    // UE 5.8.1 ComputeReflectionCaptureMipFromRoughness quadratic curve t = r * (1.7 - 0.7 * r)
+    // (exact inverse of env-pmrem.ts r = (1.7 - sqrt(2.89 - 2.8 * t)) / 1.4).
+    let r_clamped = clamp(roughness, 0.0, 1.0);
+    let spec_mip = clamp(r_clamped * (1.7 - 0.7 * r_clamped) * spec_max_mip, 0.0, spec_max_mip);
     let env_rad = textureSampleLevel(${envTexIdent}, s_env_cube, r_dir, spec_mip).rgb * ibl_scale;
     let env_irr = textureSampleLevel(${envTexIdent}, s_env_cube, n, ${envMetaExpr}.y).rgb * ibl_scale;
     env_irr_out = env_irr;
@@ -503,7 +683,8 @@ ${custom.fsIndirectLightingWgsl}
       let cc_off_s = clamp(1.0 - cc_r2, 0.0, 1.0);
       let cc_off_l = cc_off_s * (sqrt(cc_off_s) + cc_r2);
       let cc_r_dir = normalize(mix(n, reflect(-v, n), cc_off_l));
-      let cc_mip = clamp(cc_r * (1.7 - 0.7 * cc_r) * spec_max_mip, 0.0, spec_max_mip);
+      let cc_r_c = clamp(cc_r, 0.0, 1.0);
+      let cc_mip = clamp(cc_r_c * (1.7 - 0.7 * cc_r_c) * spec_max_mip, 0.0, spec_max_mip);
       let env_cc = textureSampleLevel(${envTexIdent}, s_env_cube, cc_r_dir, cc_mip).rgb * ibl_scale;
       let cc_spec_ao = clamp(pow(max(ndotv + ao, 0.0), cc_r2) - 1.0 + ao, 0.0, 1.0);
       ambient = ambient * (1.0 - clearcoat * f_cc_v) + env_cc * (clearcoat * f_cc_v) * cc_spec_ao;
@@ -653,10 +834,11 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
       discard;
     }
   }
-  if (in.lod_fade != 0.0 && abs(in.lod_fade) < 1.0) {
+  let _lod_fade = bitcast<f32>(in.obj_meta.z);
+  if (_lod_fade != 0.0 && abs(_lod_fade) < 1.0) {
     let lod_noise = fract(52.9829189 * fract(dot(floor(in.pos.xy), vec2<f32>(0.06711056, 0.00583715))));
-    if (in.lod_fade > 0.0 && lod_noise < in.lod_fade) { discard; }
-    if (in.lod_fade < 0.0 && lod_noise >= -in.lod_fade) { discard; }
+    if (_lod_fade > 0.0 && lod_noise < _lod_fade) { discard; }
+    if (_lod_fade < 0.0 && lod_noise >= -_lod_fade) { discard; }
   }
   if ((mat_flags & 2u) != 0u && alpha < u_mat.pbr_params.z) {
     discard;
@@ -707,11 +889,12 @@ export function buildKernel4BglCustomSurfaceWgsl(options: Kernel4BglCustomSurfac
  * alpha-test (`alphaTestNode` / `alphaTest`) of a custom 4-BGL surface shader.
  */
 export function buildKernel4BglCustomShadowWgsl(
-  options: Kernel4BglCustomSurfaceOptions & {
+  rawOptions: Kernel4BglCustomSurfaceOptions & {
     readonly alphaTest?: boolean;
     readonly fsShadowWgsl?: string;
   },
 ): string {
+  const options = packCustomSurfaceOptions(rawOptions) ?? rawOptions;
   const bindings = applyCustomGroup1Wgsl(
     kernelPbrBindings(options.skinned, options.extraVec4Count),
     options,
@@ -763,7 +946,7 @@ fn fs_shadow(in: VsOut, @builtin(front_facing) is_front: bool) {
   let _unused_shadow_refs = vec4<f32>(n.x + roughness + metallic + specular_intensity + ao + emissive.x + n_sample_raw.x + dpos_dx.x + dpos_dy.x + duv_dx.x + duv_dy.x, 0.0, 0.0, 0.0);
   if (_unused_shadow_refs.w > 1e30) { discard; }
 ${shadowBody}
-  if (alpha < alpha_cutoff) {
+  if (alpha <= alpha_cutoff) {
     discard;
   }
 }`
@@ -928,24 +1111,62 @@ ${KERNEL_WGSL_IBL_ENERGY_COMP}
 
 ${KERNEL_WGSL_PBR_BRDF}
 
+fn fb_calc_receiver_plane_gradient(n: vec3<f32>) -> vec2<f32> {
+  let m = u_scene.shadow_vp;
+  let r0 = vec3<f32>(m[0].x, m[1].x, m[2].x);
+  let r1 = vec3<f32>(m[0].y, m[1].y, m[2].y);
+  let r2 = vec3<f32>(m[0].z, m[1].z, m[2].z);
+  let c0 = cross(r1, r2);
+  let c1 = cross(r2, r0);
+  let c2 = cross(r0, r1);
+  let nx = dot(c0, n);
+  let ny = dot(c1, n);
+  let nz = dot(c2, n);
+  let num = vec2<f32>(-2.0 * nx, 2.0 * ny);
+  let denom = max(abs(nz), length(vec3<f32>(num, nz)) * 0.0872665);
+  if (!(denom > 1e-6)) {
+    return vec2<f32>(0.0);
+  }
+  return num * select(-1.0, 1.0, nz >= 0.0) / denom;
+}
+
 fn fb_sample_dir_shadow(world_pos: vec3<f32>, geom_n: vec3<f32>) -> f32 {
-  let sh_clip = u_scene.shadow_vp * vec4<f32>(world_pos + geom_n * u_scene.shadow_meta.w, 1.0);
+  let normal_bias = u_scene.shadow_meta.w;
+  let sh_clip = u_scene.shadow_vp * vec4<f32>(world_pos + geom_n * normal_bias, 1.0);
   let sh_ndc = sh_clip.xyz / max(sh_clip.w, 1e-5);
   let uv = vec2<f32>(sh_ndc.x * 0.5 + 0.5, 0.5 - sh_ndc.y * 0.5);
   let in_bounds = uv.x >= 0.002 && uv.x <= 0.998 && uv.y >= 0.002 && uv.y <= 0.998 && sh_ndc.z >= 0.0 && sh_ndc.z <= 1.0;
   let texel = u_scene.shadow_meta.xy;
   let suv = clamp(uv, texel, vec2<f32>(1.0) - texel);
-  let ref_d = clamp(sh_ndc.z - u_scene.shadow_meta.z, 0.0, 1.0);
-  let filter_profile = u32(max(u_scene.shadow_params.z, 0.0) + 0.5);
+  let filter_flags = u32(max(u_scene.shadow_params.z, 0.0) + 0.5);
+  let filter_profile = filter_flags & 0xfu;
+  let use_plane_grad = (filter_flags & 16u) == 0u;
+  let grad = select(vec2<f32>(0.0), fb_calc_receiver_plane_gradient(geom_n), use_plane_grad);
+  let m_sh = u_scene.shadow_vp;
+  let r2_sh = vec3<f32>(m_sh[0].z, m_sh[1].z, m_sh[2].z);
+  let sz_sh = length(r2_sh);
+  let abs_nz_sh = abs(dot(r2_sh, geom_n)) / max(sz_sh, 1e-6);
+  let slope_sep = 2.0 * max(abs(grad.x) * texel.x, abs(grad.y) * texel.y);
+  let normal_sep = select(
+    0.0,
+    normal_bias * sz_sh / max(abs_nz_sh, 1e-4),
+    abs_nz_sh > 1e-4 && normal_bias > 0.0,
+  );
+  let receiver_slope_bias = select(0.0, max(slope_sep - normal_sep, 0.0), use_plane_grad);
+  let ref_d = clamp(sh_ndc.z - u_scene.shadow_meta.z - receiver_slope_bias, 0.0, 1.0);
   var lit = textureSampleCompareLevel(t_shadow, s_shadow, suv, ref_d);
   if (filter_profile != 1u) {
     let ox = vec2<f32>(texel.x, 0.0);
     let oy = vec2<f32>(0.0, texel.y);
+    let u1 = clamp(suv + ox, texel, vec2<f32>(1.0) - texel);
+    let u2 = clamp(suv - ox, texel, vec2<f32>(1.0) - texel);
+    let u3 = clamp(suv + oy, texel, vec2<f32>(1.0) - texel);
+    let u4 = clamp(suv - oy, texel, vec2<f32>(1.0) - texel);
     lit = (lit +
-      textureSampleCompareLevel(t_shadow, s_shadow, clamp(suv + ox, texel, vec2<f32>(1.0) - texel), ref_d) +
-      textureSampleCompareLevel(t_shadow, s_shadow, clamp(suv - ox, texel, vec2<f32>(1.0) - texel), ref_d) +
-      textureSampleCompareLevel(t_shadow, s_shadow, clamp(suv + oy, texel, vec2<f32>(1.0) - texel), ref_d) +
-      textureSampleCompareLevel(t_shadow, s_shadow, clamp(suv - oy, texel, vec2<f32>(1.0) - texel), ref_d)) * 0.2;
+      textureSampleCompareLevel(t_shadow, s_shadow, u1, clamp(ref_d + min(0.0, dot(grad, u1 - suv)), 0.0, 1.0)) +
+      textureSampleCompareLevel(t_shadow, s_shadow, u2, clamp(ref_d + min(0.0, dot(grad, u2 - suv)), 0.0, 1.0)) +
+      textureSampleCompareLevel(t_shadow, s_shadow, u3, clamp(ref_d + min(0.0, dot(grad, u3 - suv)), 0.0, 1.0)) +
+      textureSampleCompareLevel(t_shadow, s_shadow, u4, clamp(ref_d + min(0.0, dot(grad, u4 - suv)), 0.0, 1.0))) * 0.2;
   }
   return select(1.0, lit, in_bounds);
 }
@@ -1576,7 +1797,7 @@ ${KERNEL_FULLSCREEN_TRIANGLE}
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let c = textureSample(t_ui, s_ui, in.uv);
-  let rgb = select(vec3<f32>(0.0), c.rgb / c.a, c.a > 0.0001);
+  let rgb = select(vec3<f32>(0.0), clamp(c.rgb / max(c.a, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0)), c.a > 0.0001);
   return vec4<f32>(rgb, c.a);
 }
 `;
@@ -1882,6 +2103,7 @@ struct AoUniform {
   screen_to_view: vec4<f32>,
   params: vec4<f32>, // [radius, intensity, inv_w, inv_h]
   extra: vec4<f32>,  // [samples, bias, width, height]
+  extra2: vec4<f32>, // [thickness, 0, 0, 0]
 };
 @group(0) @binding(0) var t_hdr: texture_2d<f32>;
 @group(0) @binding(1) var s_post: sampler;
@@ -1945,6 +2167,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   }
   let n = raw_n / n_len;
 
+  let thickness = max(0.05, select(1.5, u_ao.extra2.x, u_ao.extra2.x > 0.0));
   let intensity = clamp(u_ao.params.y, 0.0, 2.0);
   let bias = max(0.005, u_ao.extra.y);
   let sample_count = clamp(i32(u_ao.extra.x + 0.5), 4, 16);
@@ -1971,7 +2194,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sp = view_pos_from_depth((vec2<f32>(spx) + 0.5) * inv_dims, sd);
     let diff = sp - p0;
     let dist = length(diff);
-    if (dist > 1e-4 && dist < radius) {
+    if (dist > 1e-4 && dist < radius && abs(diff.z) < thickness) {
       let dir = diff / dist;
       let ndotd = max(dot(n, dir) - bias, 0.0);
       let falloff = 1.0 - (dist / radius);

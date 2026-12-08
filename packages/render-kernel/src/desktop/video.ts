@@ -11,6 +11,17 @@ export interface NativeVideoDecoder {
     readonly height: number;
     readonly rgba: Uint8Array;
   } | null;
+  pollIntoTexture?(
+    timeMs: number,
+    kernel: unknown,
+    texId: number,
+    revision: number,
+  ): {
+    readonly timeMs: number;
+    readonly width: number;
+    readonly height: number;
+    readonly texId: number;
+  } | null;
   close(): void;
 }
 

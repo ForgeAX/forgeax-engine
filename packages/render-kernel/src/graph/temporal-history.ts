@@ -124,6 +124,15 @@ export class TemporalHistoryPool {
       return ok(this.toSlot(existing));
     }
 
+    // Release old-resolution history textures BEFORE allocating the replacement pair so
+    // dynamic renderScale / viewport resizes never retain 2x history RT memory simultaneously.
+    const nextGen = (existing?.generation ?? 0) + 1;
+    if (existing !== undefined) {
+      this.assets.destroyTexture(existing.texA);
+      this.assets.destroyTexture(existing.texB);
+      this.entries.delete(key);
+    }
+
     const pairRes = this.createPair(
       key,
       width,
@@ -135,12 +144,6 @@ export class TemporalHistoryPool {
       usage,
     );
     if (!pairRes.ok) return pairRes;
-
-    const nextGen = (existing?.generation ?? 0) + 1;
-    if (existing !== undefined) {
-      this.assets.destroyTexture(existing.texA);
-      this.assets.destroyTexture(existing.texB);
-    }
 
     const entry: InternalHistoryEntry = {
       key,

@@ -137,7 +137,9 @@
         { "name": "dx", "type": "f64" },
         { "name": "dy", "type": "f64" },
         { "name": "button", "type": "str" },
-        { "name": "generation", "type": "u32" }
+        { "name": "generation", "type": "u32" },
+        { "name": "wheel_lines", "type": "bool" },
+        { "name": "magnification", "type": "f64" }
       ]
     }
   },
@@ -204,6 +206,7 @@
     { "name": "ui_create", "workerSafe": false, "params": [{ "name": "html", "type": "str" }, { "name": "width", "type": "u32" }, { "name": "height", "type": "u32" }, { "name": "scale", "type": "f64" }, { "name": "font_bytes", "type": "bytes" }, { "name": "font_family", "type": "str" }, { "name": "base_url", "type": "str" }], "returns": "u64" },
     { "name": "ui_dispose", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }], "returns": "void" },
     { "name": "ui_add_font", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "font_bytes", "type": "bytes" }, { "name": "family_name", "type": "str" }], "returns": "void" },
+    { "name": "ui_resource_response", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "id", "type": "u32" }, { "name": "bytes", "type": "bytes" }], "returns": "void" },
     { "name": "ui_apply_mutations", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "mutation_bytes", "type": "bytes" }], "returns": "u32" },
     { "name": "ui_query_json", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "op", "type": "str" }, { "name": "args_json", "type": "str" }], "returns": "str" },
     { "name": "ui_paint_rgba", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }], "returns": "bytes" },
@@ -219,6 +222,7 @@
     { "name": "codec_decode_draco_sync", "workerSafe": true, "params": [{ "name": "bytes", "type": "bytes" }, { "name": "config_json", "type": "str" }], "returns": "bytes" },
     { "name": "video_open", "workerSafe": false, "params": [{ "name": "path", "type": "str" }, { "name": "looping", "type": "bool" }], "returns": "u64" },
     { "name": "video_poll", "workerSafe": false, "params": [{ "name": "video", "type": "u64" }, { "name": "time_ms", "type": "f64" }], "returns": "bytes" },
+    { "name": "video_poll_into_texture", "workerSafe": false, "params": [{ "name": "video", "type": "u64" }, { "name": "time_ms", "type": "f64" }, { "name": "kernel", "type": "u64" }, { "name": "tex_id", "type": "u32" }, { "name": "revision", "type": "u32" }], "returns": "bytes" },
     { "name": "video_close", "workerSafe": false, "params": [{ "name": "video", "type": "u64" }], "returns": "void" },
 
     { "name": "io_mount_asset_root", "workerSafe": false, "params": [{ "name": "path", "type": "str" }], "returns": "void" },

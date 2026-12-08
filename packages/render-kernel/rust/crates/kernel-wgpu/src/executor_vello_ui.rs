@@ -2,7 +2,33 @@
 
 use super::*;
 
+/// High-bit tag in `PendingVelloGpuUi::canvas_textures` distinguishing a `DynamicTextureId`
+/// (`self.dynamic_textures`) from a static/render-target `TextureId` (`self.textures`), whose
+/// numeric ID namespaces both start at 1.
+#[cfg(feature = "vello-gpu")]
+pub(super) const VELLO_DYNAMIC_TEXTURE_BIT: u32 = 1 << 31;
+
 impl WgpuKernelExecutor {
+    #[cfg(feature = "vello-gpu")]
+    pub(super) fn vello_gpu_render_settings_for_mobile(is_mobile: bool) -> vello_gpu::RenderSettings {
+        let mut settings = vello_gpu::RenderSettings::default();
+        if is_mobile {
+            // `ui-blitz` binds external images/canvases through `ext_textures`, leaving
+            // `vello_gpu`'s internal `image_atlas` primarily for glyph caches. The upstream
+            // default (4096x4096 = 64 MiB per page) consumes 64-192 MiB of unified Metal/Vulkan
+            // RAM on first HUD reveal; 1024x1024 (4 MiB/page, up to 8 pages) cuts atlas footprint
+            // by 16x per page while preserving auto-grow capacity for CJK + Latin UI text.
+            settings.memory_settings.image_atlas_config = vello_common::multi_atlas::AtlasConfig {
+                initial_atlas_count: 0,
+                max_atlases: 8,
+                atlas_size: (1024, 1024),
+                auto_grow: true,
+                ..Default::default()
+            };
+        }
+        settings
+    }
+
     #[cfg(feature = "vello-gpu")]
     pub fn init_vello_gpu_pool(
         &mut self,
@@ -17,7 +43,10 @@ impl WgpuKernelExecutor {
             width: w16,
             height: h16,
         };
-        let (renderer, resources) = vello_gpu::Renderer::new(&self.device, &target_cfg);
+        let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
+        let settings = Self::vello_gpu_render_settings_for_mobile(is_mobile);
+        let (renderer, resources) =
+            vello_gpu::Renderer::new_with(&self.device, &target_cfg, settings);
         let depth_view = vello_gpu::Renderer::create_depth_texture_view(
             &self.device,
             &vello_gpu::RenderSize {
@@ -72,7 +101,9 @@ impl WgpuKernelExecutor {
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<(), NativeKernelError> {
         if self.pending_vello_ui.as_ref().is_some_and(|ui| {
-            ui.scene.has_backdrop_filter() || !ui.backdrop_blur_rects.is_empty()
+            ui.scene.has_backdrop_filter()
+                || !ui.backdrop_blur_rects.is_empty()
+                || !ui.canvas_textures.is_empty()
         }) {
             return Ok(());
         }
@@ -201,8 +232,16 @@ impl WgpuKernelExecutor {
         pending: &mut PendingVelloGpuUi,
         backdrop: Option<&wgpu::Texture>,
     ) -> Result<bool, NativeKernelError> {
-        // A resize or disposal may retire a preview texture before this queued UI scene is encoded.
-        if pending.canvas_textures.iter().any(|id| !self.textures.contains_key(id)) {
+        // A resize or disposal may retire a preview or dynamic media texture before this queued UI scene is encoded.
+        if pending.canvas_textures.iter().any(|&tagged| {
+            if (tagged & VELLO_DYNAMIC_TEXTURE_BIT) != 0 {
+                !self
+                    .dynamic_textures
+                    .contains_key(&(tagged & !VELLO_DYNAMIC_TEXTURE_BIT))
+            } else {
+                !self.textures.contains_key(&tagged)
+            }
+        }) {
             return Ok(false);
         }
         let width = pending.width.clamp(1, 4096);
@@ -300,9 +339,18 @@ impl WgpuKernelExecutor {
             bindings.insert(vello_gpu::FRAME_BACKDROP_TEXTURE, scratch_view.clone());
             bindings.set_backdrop_empty(host.backdrop_is_empty);
         }
-        for &id in &pending.canvas_textures {
-            if let Some(texture) = self.textures.get(&id) {
-                bindings.insert(vello_common::TextureId((1u64 << 32) | u64::from(id)), texture.view.clone());
+        for &tagged in &pending.canvas_textures {
+            let tex_opt = if (tagged & VELLO_DYNAMIC_TEXTURE_BIT) != 0 {
+                self.dynamic_textures
+                    .get(&(tagged & !VELLO_DYNAMIC_TEXTURE_BIT))
+            } else {
+                self.textures.get(&tagged)
+            };
+            if let Some(texture) = tex_opt {
+                bindings.insert(
+                    vello_common::TextureId((1u64 << 32) | u64::from(tagged)),
+                    texture.view.clone(),
+                );
             }
         }
         for (img_id, blob_id, iw, ih, rgba) in &pending.ext_images {
@@ -398,7 +446,9 @@ impl WgpuKernelExecutor {
                 vello_gpu::TargetInit::Clear(vello_gpu::ClearSettings::default()),
             )
             .map_err(|e| NativeKernelError::CoreError(format!("vello_gpu render error: {e:?}")));
-        if res.is_ok() && pending.scene.has_backdrop_filter() {
+        if res.is_ok() {
+            // Release CPU RGBA upload scratch immediately after encoding into `host.ext_textures`
+            // so `retained_vello_ui` does not pin multi-megabyte decoded UI bitmaps across frames.
             for (_, _, _, _, bytes) in &mut pending.ext_images {
                 *bytes = Vec::new();
             }

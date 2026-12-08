@@ -15,10 +15,10 @@ import type {
   FlatUniformValueKind,
 } from './direct-node-surface';
 
-export const TSL_TEMPLATE_DISK_CACHE_VERSION = 10;
+export const TSL_TEMPLATE_DISK_CACHE_VERSION = 16;
 const MAX_PERSISTED_TSL_TEMPLATES = 512;
 const MAX_PERSISTED_PAYLOAD_CHARS = 16 * 1024 * 1024;
-const FLUSH_DEBOUNCE_MS = 200;
+const FLUSH_DEBOUNCE_MS = 2000;
 
 export interface DirectTslTemplateStore {
   /** Optional build-time read-only AOT seed payload (e.g. `shaders/tsl-plan-templates-v1.json`). */
@@ -58,8 +58,25 @@ export interface PersistedStorageBindingSpec {
   };
 }
 
+export type PersistedBuiltinUpdateNodeKind =
+  | 'screen-size'
+  | 'screen-viewport'
+  | 'screen-dpr'
+  | 'model-normal-matrix'
+  | 'model-world-matrix-inverse';
+
+export type PersistedBuiltinUniformKind =
+  | PersistedBuiltinUpdateNodeKind
+  | 'screen-size-uniform'
+  | 'screen-viewport-uniform';
+
+export type PersistedUpdateNodeSpec =
+  | { readonly kind: 'builtin'; readonly builtin: PersistedBuiltinUpdateNodeKind }
+  | { readonly kind: 'uniform-leaf'; readonly leafIndex: number };
+
 export type PersistedFlatSourceSpec =
   | { readonly kind: 'uniform-leaf'; readonly leafIndex: number }
+  | { readonly kind: 'builtin-uniform'; readonly builtin: PersistedBuiltinUniformKind }
   | { readonly kind: 'texture-matrix'; readonly tbIndex: number }
   | { readonly kind: 'texture-flipy'; readonly tbIndex: number }
   | {
@@ -107,6 +124,7 @@ export interface PersistedTslPlanTemplate {
   readonly textureSpecs: readonly PersistedTextureBindingSpec[];
   readonly storageSpecs: readonly PersistedStorageBindingSpec[];
   readonly readerSpecs: readonly PersistedFlatReaderSpec[];
+  readonly updateNodeSpecs?: readonly PersistedUpdateNodeSpec[] | undefined;
   readonly fnHashes?: readonly string[] | undefined;
 }
 
@@ -460,6 +478,7 @@ export function serializePersistableTslTemplate(
       readonly valueKind: FlatUniformValueKind;
       readonly source:
         | { readonly kind: 'uniform-leaf'; readonly leafIndex: number }
+        | { readonly kind: 'builtin-uniform'; readonly builtin: PersistedBuiltinUniformKind }
         | { readonly kind: 'texture-matrix'; readonly tbIndex: number }
         | { readonly kind: 'texture-flipy'; readonly tbIndex: number }
         | {
@@ -467,6 +486,12 @@ export function serializePersistableTslTemplate(
             readonly source: { readonly kind: string; readonly explicitMaterial?: unknown };
           };
     }[];
+    readonly updateNodeSpecs?:
+      | readonly (
+          | PersistedUpdateNodeSpec
+          | { readonly kind: 'shared-update-node'; readonly node: object }
+        )[]
+      | undefined;
   },
   fnHashes: readonly string[],
 ): PersistedTslPlanTemplate | undefined {
@@ -474,6 +499,15 @@ export function serializePersistableTslTemplate(
   if (textureSpecs === undefined) return undefined;
   const readerSpecs = mapPersistableReaderSpecs(tmpl.readerSpecs);
   if (readerSpecs === undefined) return undefined;
+  let updateNodeSpecs: PersistedUpdateNodeSpec[] | undefined;
+  if (tmpl.updateNodeSpecs !== undefined && tmpl.updateNodeSpecs.length > 0) {
+    updateNodeSpecs = [];
+    for (let i = 0; i < tmpl.updateNodeSpecs.length; i++) {
+      const spec = tmpl.updateNodeSpecs[i];
+      if (!spec || spec.kind === 'shared-update-node') return undefined;
+      updateNodeSpecs.push(spec);
+    }
+  }
   const storageSpecs: PersistedStorageBindingSpec[] = tmpl.storageSpecs.map((s) => ({
     leafIndex: s.leafIndex,
     base: {
@@ -511,6 +545,9 @@ export function serializePersistableTslTemplate(
   for (let i = 0; i < optionalFields.length; i++) {
     const field = optionalFields[i] as keyof typeof tmpl;
     if (tmpl[field] !== undefined) out[field] = tmpl[field];
+  }
+  if (updateNodeSpecs !== undefined && updateNodeSpecs.length > 0) {
+    out.updateNodeSpecs = updateNodeSpecs;
   }
   if (fnHashes.length > 0) out.fnHashes = fnHashes;
   return out as unknown as PersistedTslPlanTemplate;
@@ -557,6 +594,7 @@ function mapPersistableReaderSpecs(
     readonly valueKind: FlatUniformValueKind;
     readonly source:
       | { readonly kind: 'uniform-leaf'; readonly leafIndex: number }
+      | { readonly kind: 'builtin-uniform'; readonly builtin: PersistedBuiltinUniformKind }
       | { readonly kind: 'texture-matrix'; readonly tbIndex: number }
       | { readonly kind: 'texture-flipy'; readonly tbIndex: number }
       | {

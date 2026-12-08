@@ -42,6 +42,7 @@ interface UnknownNodeLike {
   readonly shaderNode?: { readonly jsFunc?: (...args: unknown[]) => unknown };
   readonly rawInputs?: unknown;
   readonly radius?: { readonly value?: number } | number;
+  readonly thickness?: { readonly value?: number } | number;
   readonly scale?: { readonly value?: number } | number;
   readonly samples?: { readonly value?: number } | number;
   readonly strength?: { readonly value?: number } | number;
@@ -348,10 +349,12 @@ function buildOutputEffectsOptions(
 function buildNativePostOptions(g: DiscoveredGraph, frameCounter: number): ThreePostProcessing {
   const aoMultiplier = readNumeric(g.aoMultiplierSource) ?? 1.0;
   const bloomMultiplier = readNumeric(g.bloomMultiplierSource) ?? 1.0;
+  const aoThickness = g.gtao !== undefined ? readNumeric(g.gtao.thickness) : undefined;
   const ao =
     g.gtao !== undefined
       ? {
           radius: readNumeric(g.gtao.radius) ?? 0.5,
+          ...(aoThickness === undefined ? {} : { thickness: aoThickness }),
           intensity: (readNumeric(g.gtao.scale) ?? 1.0) * aoMultiplier,
           samples: readNumeric(g.gtao.samples) ?? 8,
           downsample: (g.gtao.resolutionScale ?? 1) < 1,

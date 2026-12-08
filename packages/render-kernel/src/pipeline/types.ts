@@ -258,6 +258,7 @@ export interface KernelStandardBloomInput {
 export interface KernelStandardAoInput {
   readonly enabled: boolean;
   readonly radius?: number | undefined;
+  readonly thickness?: number | undefined;
   readonly intensity?: number | undefined;
   readonly samples?: number | undefined;
 }

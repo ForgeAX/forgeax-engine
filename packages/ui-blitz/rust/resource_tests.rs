@@ -727,3 +727,88 @@ fn paint_vello_gpu_skips_paint_scene_during_keyframe_plateau() {
     assert!(doc.paint_vello_gpu(&mut scene, &mut resources, true).unwrap().is_none());
     assert_eq!(doc.last_paint_profile().paint_attempts, 3);
 }
+
+#[test]
+fn resource_transport_caches_loaded_urls_coalesces_inflight_and_skips_caching_errors() {
+    let font = include_bytes!(
+        "../../../third_party/blitz/packages/blitz-dom/tests/fonts/dejavu-sans-ascii.ttf"
+    )
+    .to_vec();
+    // 1. Two simultaneous @font-face rules referencing the same URL coalesce into one host request.
+    let mut doc = resource_document(
+        "<div id='h1'></div><div id='h2'></div>\
+         <style>@font-face{font-family:SharedA;src:url(shared.ttf)}</style>\
+         <style>@font-face{font-family:SharedB;src:url(shared.ttf)}</style>",
+    );
+    let initial = doc.resource_requests();
+    assert_eq!(
+        initial.len(),
+        1,
+        "concurrent in-flight requests for the same URL must coalesce"
+    );
+    assert_eq!(
+        doc.resource_url(initial[0]).unwrap(),
+        "https://ui.test/guide/shared.ttf"
+    );
+    doc.resource_response(initial[0], font).unwrap();
+    assert!(doc.resource_errors().is_empty());
+
+    // 2. Mounting a new ShadowRoot referencing the same already-loaded font URL hits cache with zero host requests.
+    let h1 = doc.query(doc.root(), "#h1").unwrap()[0];
+    let shadow1 = doc.attach_shadow(h1).unwrap();
+    let style1 = doc.create_element("style").unwrap();
+    doc.set_text_content(
+        style1,
+        "@font-face{font-family:SharedC;src:url(shared.ttf)} span{font:20px SharedC}",
+    )
+    .unwrap();
+    doc.insert(shadow1, style1, 0).unwrap();
+    assert!(
+        doc.resource_requests().is_empty(),
+        "re-requesting a cached URL must not emit a new host fetch"
+    );
+    assert!(doc.resource_errors().is_empty());
+
+    // 3. Transport failures must NOT be cached so a subsequent retry still issues a host request.
+    let h2 = doc.query(doc.root(), "#h2").unwrap()[0];
+    let link_fail = doc.create_element("link").unwrap();
+    doc.set_attribute(link_fail, "rel", Some("stylesheet".into()))
+        .unwrap();
+    doc.set_attribute(link_fail, "href", Some("retry.css".into()))
+        .unwrap();
+    doc.insert(h2, link_fail, 0).unwrap();
+    let failed_reqs = doc.resource_requests();
+    assert_eq!(failed_reqs.len(), 1);
+    doc.resource_failed(failed_reqs[0], "transient failure".into())
+        .unwrap();
+    let _ = doc.resource_errors();
+
+    let link_retry = doc.create_element("link").unwrap();
+    doc.set_attribute(link_retry, "rel", Some("stylesheet".into()))
+        .unwrap();
+    doc.set_attribute(link_retry, "href", Some("retry.css".into()))
+        .unwrap();
+    doc.insert(h2, link_retry, 0).unwrap();
+    let retry_reqs = doc.resource_requests();
+    assert_eq!(
+        retry_reqs.len(),
+        1,
+        "failed URLs must not be cached and must be retried"
+    );
+    doc.resource_response(retry_reqs[0], b"#h2 { width: 48px; height: 12px }".to_vec())
+        .unwrap();
+    assert!(doc.resource_errors().is_empty());
+    assert_eq!(doc.rect(h2).unwrap()[2], 48.0);
+
+    // 4. Clearing transient caches on scene switch / memory pressure drops cached bytes and forces re-fetch.
+    let freed = doc.clear_transient_caches();
+    assert!(
+        freed > 0,
+        "clear_transient_caches must release cached URL resource bytes"
+    );
+    assert_eq!(
+        doc.clear_transient_caches(),
+        0,
+        "second clear_transient_caches must report 0 freed bytes"
+    );
+}

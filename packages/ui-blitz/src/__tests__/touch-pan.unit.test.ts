@@ -157,3 +157,81 @@ it('lets a canvas receive wheel and release capture during the pointerup callbac
   ui.input.pointer({ phase: 'up', pointerId: 1, pointerType: 'mouse', x: 95, y: 20 });
   expect(trace).toEqual([30, 'lostpointercapture']);
 });
+
+it('clicks buttons on touch taps with realistic fingertip drift and rejects long swipes', async () => {
+  const ui = await createBlitzUi({
+    wasm,
+    html: '<style>body{margin:0}#btn{display:block;width:160px;height:60px;touch-action:none}#lbl{display:inline-block;width:60px;height:30px}</style><button id="btn"><span id="lbl">Tap</span></button>',
+    width: 240,
+    height: 120,
+    onError: (error) => {
+      throw error;
+    },
+  });
+  live.push(ui);
+  const button = required(ui.document.getElementById('btn'));
+  let clicks = 0;
+  let dblclicks = 0;
+  button.addEventListener('click', () => {
+    clicks++;
+  });
+  button.addEventListener('dblclick', () => {
+    dblclicks++;
+  });
+
+  // 10 CSS px fingertip drift starting on child span and releasing on button padding.
+  ui.input.pointer({ phase: 'down', pointerId: 1, pointerType: 'touch', x: 55, y: 15 });
+  ui.input.pointer({ phase: 'move', pointerId: 1, pointerType: 'touch', x: 65, y: 18 });
+  ui.input.pointer({ phase: 'up', pointerId: 1, pointerType: 'touch', x: 65, y: 18 });
+  expect(clicks).toBe(1);
+
+  // Second tap 20 CSS px away within double-tap window fires dblclick on touch.
+  ui.paint(120);
+  ui.input.pointer({ phase: 'down', pointerId: 2, pointerType: 'touch', x: 85, y: 18 });
+  ui.input.pointer({ phase: 'up', pointerId: 2, pointerType: 'touch', x: 85, y: 18 });
+  expect(clicks).toBe(2);
+  expect(dblclicks).toBe(1);
+
+  // Long swipe across touch-action: none target (> 20 CSS px) does not fire a spurious click.
+  ui.paint(800);
+  ui.input.pointer({ phase: 'down', pointerId: 3, pointerType: 'touch', x: 10, y: 20 });
+  ui.input.pointer({ phase: 'move', pointerId: 3, pointerType: 'touch', x: 110, y: 20 });
+  ui.input.pointer({ phase: 'up', pointerId: 3, pointerType: 'touch', x: 110, y: 20 });
+  expect(clicks).toBe(2);
+});
+
+it('limits compatibility mouse/click events to the primary touch and preserves active state across multi-touch', async () => {
+  const ui = await createBlitzUi({
+    wasm,
+    html: '<style>body{margin:0;display:flex}button{width:80px;height:60px;touch-action:none}</style><button id="a">A</button><button id="b">B</button>',
+    width: 200,
+    height: 100,
+    onError: (error) => {
+      throw error;
+    },
+  });
+  live.push(ui);
+  const a = required(ui.document.getElementById('a'));
+  const b = required(ui.document.getElementById('b'));
+  const eventsB: string[] = [];
+  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+    b.addEventListener(type, (ev) => {
+      eventsB.push(`${type}:${(ev as PointerEvent).isPrimary ?? 'na'}`);
+    });
+  }
+
+  // Primary finger holds button A while secondary finger taps button B.
+  ui.input.pointer({ phase: 'down', pointerId: 1, pointerType: 'touch', x: 40, y: 30 });
+  ui.input.pointer({ phase: 'down', pointerId: 2, pointerType: 'touch', x: 120, y: 30 });
+  ui.input.pointer({ phase: 'up', pointerId: 2, pointerType: 'touch', x: 120, y: 30 });
+  expect(eventsB).toEqual(['pointerdown:false', 'pointerup:false']);
+  expect(a.matches(':active')).toBe(true);
+
+  let clicksA = 0;
+  a.addEventListener('click', () => {
+    clicksA++;
+  });
+  ui.input.pointer({ phase: 'up', pointerId: 1, pointerType: 'touch', x: 42, y: 30 });
+  expect(clicksA).toBe(1);
+  expect(a.matches(':active')).toBe(false);
+});

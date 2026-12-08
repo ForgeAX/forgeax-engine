@@ -1,3 +1,4 @@
+import { buildKernel4BglCustomSurfaceWgsl } from '@forgeax/engine-render-kernel';
 import { MeshStandardNodeMaterial } from 'three/src/materials/nodes/NodeMaterials.js';
 import {
   BoxGeometry,
@@ -98,6 +99,14 @@ describe('direct TSL parity & texture packing regressions', () => {
     expect(arrPayload.data[0]).toBe(60);
     expect(arrPayload.data[w * h * 4]).toBe(120);
     expect(arrPayload.data[2 * w * h * 4]).toBe(180);
+    expect(arrPayload.generateMips).toBe(false);
+
+    // Explicit generateMipmaps = true enables per-layer GPU mip generation for DataArrayTexture.
+    arrTex.generateMipmaps = true;
+    const arrMippedPayload = extractTexturePayload(arrTex);
+    expect(arrMippedPayload).toBeDefined();
+    expect(arrMippedPayload?.arrayLayerCount).toBe(depth);
+    expect(arrMippedPayload?.generateMips).toBe(true);
 
     // UnsignedShort4444 with SRGBColorSpace: matches WebGL2 RGBA4 linear UNORM (format code 1).
     const tex4444 = new DataTexture(
@@ -147,9 +156,46 @@ describe('direct TSL parity & texture packing regressions', () => {
 
     // DirectSceneSink writes 0-based instanceIndex into obj.params1.x and TSL reference() scalar
     // into obj.params1.y. Custom TSL surfaces must not feed those slots into lod_fade or light_channels.
-    expect(plan.wgsl).toContain('out.lod_fade = 0.0;');
-    expect(plan.wgsl).not.toContain('out.lod_fade = obj.params1.x;');
-    expect(plan.wgsl).toContain('out.light_channels = 0xffffffffu;');
-    expect(plan.wgsl).not.toContain('out.light_channels = ~bitcast<u32>(obj.params1.y);');
+    expect(plan.wgsl).toContain('0xffffffffu, 0u');
+    expect(plan.wgsl).not.toContain('~bitcast<u32>(obj.params1.y)');
+    expect(plan.wgsl).not.toContain('bitcast<u32>(obj.params1.x)');
+  });
+
+  it('packs many custom vertex varyings within WebGPU maxInterStageShaderVariables (<= 16)', () => {
+    const extraVaryings = [
+      { name: 'nodeVarying0', type: 'vec3<f32>' },
+      { name: 'nodeVarying1', type: 'f32' },
+      { name: 'nodeVarying2', type: 'vec2<f32>' },
+      { name: 'nodeVarying3', type: 'vec2<f32>' },
+      { name: 'nodeVarying4', type: 'vec3<f32>' },
+      { name: 'nodeVarying5', type: 'f32' },
+      { name: 'nodeVarying6', type: 'f32' },
+      { name: 'nodeVarying7', type: 'f32' },
+      { name: 'nodeVarying8', type: 'vec2<f32>' },
+      { name: 'nodeVarying9', type: 'u32', interpolate: 'flat' },
+      { name: 'nodeVarying10', type: 'u32', interpolate: 'flat' },
+      { name: 'nodeVarying11', type: 'vec4<f32>' },
+    ];
+    const wgsl = buildKernel4BglCustomSurfaceWgsl({
+      skinned: false,
+      extraVec4Count: 0,
+      extraVaryings,
+      vsExtraVaryingsWgsl: extraVaryings
+        .map((v) =>
+          v.type === 'u32' ? `  out.${v.name} = 1u;` : `  out.${v.name} = ${v.type}(0.5);`,
+        )
+        .join('\n'),
+      fsSurfaceWgsl: `  base = in.nodeVarying0 + vec3<f32>(in.nodeVarying1 + in.nodeVarying2.x + in.nodeVarying3.y + in.nodeVarying4.z + in.nodeVarying5 + in.nodeVarying6 + in.nodeVarying7 + in.nodeVarying8.x + f32(in.nodeVarying9 + in.nodeVarying10) + in.nodeVarying11.w);`,
+      customObjectParamsXY: true,
+    });
+    const vsOutMatch = /struct\s+VsOut\s*\{([\s\S]*?)\};/.exec(wgsl);
+    expect(vsOutMatch).not.toBeNull();
+    const locations = [...(vsOutMatch?.[1] ?? '').matchAll(/@location\((\d+)\)/g)].map((m) =>
+      Number(m[1]),
+    );
+    expect(locations.length).toBeLessThanOrEqual(16);
+    expect(Math.max(...locations)).toBeLessThan(16);
+    expect(wgsl).toContain('in._pk_v0.');
+    expect(wgsl).not.toContain('in.nodeVarying0');
   });
 });

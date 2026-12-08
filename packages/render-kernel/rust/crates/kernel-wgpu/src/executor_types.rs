@@ -95,6 +95,7 @@ pub(crate) struct NativeTex {
     pub(super) mip_level_count: u32,
     pub(super) array_layer_count: u32,
     pub(super) is_3d: bool,
+    pub(super) label: Option<Box<str>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) avg_linear_rgb: [f32; 3],
 }
@@ -138,6 +139,21 @@ pub(super) struct PsoEntry {
     pub(super) is_4bgl: bool,
     pub(super) has_custom_mat_layout: bool,
     pub(super) color_formats: Vec<wgpu::TextureFormat>,
+    pub(super) last_used_frame: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl PsoEntry {
+    #[inline]
+    pub(super) fn touch(&self, frame: u64) {
+        self.last_used_frame
+            .store(frame, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn last_used_frame(&self) -> u64 {
+        self.last_used_frame
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 pub(super) fn parse_blend_operation(op: Option<&str>) -> wgpu::BlendOperation {

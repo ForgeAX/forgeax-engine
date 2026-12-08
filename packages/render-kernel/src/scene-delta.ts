@@ -491,9 +491,29 @@ export class SceneDeltaWriter {
     this.dv.setFloat32(p + 40, hasPointBias ? 1.0 : direction[2], true);
   }
 
+  private writeSpotOrDirShadowExtra(p: number, std: KernelStandardLightInput | undefined): void {
+    const shInt = Math.max(0, Math.min(1, std?.shadowIntensity ?? 1.0));
+    const isSpotOrDir = std !== undefined && std.kind !== 'point';
+    const hasBias = isSpotOrDir && std.shadowBias !== undefined && Number.isFinite(std.shadowBias);
+    const hasNormalBias =
+      isSpotOrDir && std.shadowNormalBias !== undefined && Number.isFinite(std.shadowNormalBias);
+    if (hasBias || hasNormalBias) {
+      const shQ = Math.round(shInt * 511);
+      const nbias = hasNormalBias
+        ? Math.max(0, Math.min(1.6383, std.shadowNormalBias as number))
+        : 0;
+      const nbQ = Math.round(nbias * 10000);
+      this.dv.setFloat32(p + 72, -(1 + nbQ * 512 + shQ), true);
+      this.dv.setFloat32(p + 76, hasBias ? (std.shadowBias as number) : 0, true);
+    } else {
+      this.dv.setFloat32(p + 72, shInt, true);
+      this.dv.setFloat32(p + 76, 0, true);
+    }
+  }
+
   /** Words 16..23 of a light record: cone or rect shape, then the emitting source. */
   private writeLightShape(p: number, l: SceneLight): void {
-    // Words 16..19: rect half-height axis and length, or [innerConeCos, decay, shadowIntensity, 0].
+    // Words 16..19: rect half-height axis and length, or [innerConeCos, decay, shadowIntensity/packedBias, shadowBias].
     const outerCos = l.outerConeCos ?? 0.5;
     const std = 'lightId' in l ? undefined : l;
     const rectHalfHeight = std?.kind === 'rect' ? std.rectHalfHeight : undefined;
@@ -509,8 +529,7 @@ export class SceneDeltaWriter {
           : Math.min(1.0, outerCos + (1.0 - outerCos) * 0.35);
       this.dv.setFloat32(p + 64, innerCos, true);
       this.dv.setFloat32(p + 68, std?.decay ?? 2.0, true);
-      this.dv.setFloat32(p + 72, Math.max(0, Math.min(1, std?.shadowIntensity ?? 1.0)), true);
-      this.dv.setFloat32(p + 76, 0, true);
+      this.writeSpotOrDirShadowExtra(p, std);
     }
     // Words 20..23: emitting source half axis and radius.
     const axis = std?.sourceHalfAxis;

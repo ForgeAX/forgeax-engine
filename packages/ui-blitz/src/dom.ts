@@ -2253,6 +2253,70 @@ export class UiElement extends UiNode {
   get clientTop(): number {
     return Math.round(this.scrollMetrics()[7] ?? 0);
   }
+  private safeBoundingRect(): DOMRect | null {
+    if (!this.isConnected) return null;
+    try {
+      return this.getBoundingClientRect();
+    } catch {
+      return null;
+    }
+  }
+  get offsetParent(): UiElement | null {
+    if (!this.isConnected || this.localName === 'body' || this.localName === 'html') return null;
+    const display = this.read('offsetParent.display', (core) =>
+      core.computed_style(this.coreId, 'display'),
+    );
+    if (display === 'none') return null;
+    const pos = this.read('offsetParent.position', (core) =>
+      core.computed_style(this.coreId, 'position'),
+    );
+    if (pos === 'fixed') return null;
+    let current = this.parentElement;
+    while (current && current.localName !== 'body' && current.localName !== 'html') {
+      const node = current;
+      const currentPos = node.read('offsetParent.ancestor', (core) =>
+        core.computed_style(node.coreId, 'position'),
+      );
+      if (
+        (currentPos !== '' && currentPos !== 'static') ||
+        node.localName === 'td' ||
+        node.localName === 'th' ||
+        node.localName === 'table'
+      ) {
+        return node;
+      }
+      current = node.parentElement;
+    }
+    return this.realm.root.body;
+  }
+  get offsetWidth(): number {
+    const rect = this.safeBoundingRect();
+    return rect ? Math.round(rect.width) : 0;
+  }
+  get offsetHeight(): number {
+    const rect = this.safeBoundingRect();
+    return rect ? Math.round(rect.height) : 0;
+  }
+  get offsetLeft(): number {
+    if (this.localName === 'body' || this.localName === 'html') return 0;
+    const rect = this.safeBoundingRect();
+    if (!rect) return 0;
+    const parent = this.offsetParent;
+    if (!parent) return Math.round(rect.left);
+    const parentRect = parent.safeBoundingRect();
+    if (!parentRect) return Math.round(rect.left);
+    return Math.round(rect.left - parentRect.left - parent.clientLeft + parent.scrollLeft);
+  }
+  get offsetTop(): number {
+    if (this.localName === 'body' || this.localName === 'html') return 0;
+    const rect = this.safeBoundingRect();
+    if (!rect) return 0;
+    const parent = this.offsetParent;
+    if (!parent) return Math.round(rect.top);
+    const parentRect = parent.safeBoundingRect();
+    if (!parentRect) return Math.round(rect.top);
+    return Math.round(rect.top - parentRect.top - parent.clientTop + parent.scrollTop);
+  }
   scrollTo(x: number | ScrollToOptions = {}, y?: number): void {
     const left = typeof x === 'number' ? x : (x.left ?? this.scrollLeft);
     const top = typeof x === 'number' ? (y ?? 0) : (x.top ?? this.scrollTop);

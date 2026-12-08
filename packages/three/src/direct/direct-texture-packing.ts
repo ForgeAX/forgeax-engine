@@ -588,6 +588,7 @@ function packDataArrayTextureLayers(
   arrayLayers: number,
   flipY: boolean,
   format: TextureFormatCode,
+  generateMips: boolean,
 ): ExtractedTexturePayload | undefined {
   const elemPerLayer = w * h * channels;
   const bpe = raw instanceof Float32Array ? 4 : raw instanceof Uint16Array ? 2 : 1;
@@ -608,7 +609,7 @@ function packDataArrayTextureLayers(
     data: combined,
     format,
     arrayLayerCount: arrayLayers,
-    generateMips: false,
+    generateMips,
   };
 }
 
@@ -621,7 +622,7 @@ function extractTypedDataTexture(
 ): ExtractedTexturePayload | undefined {
   const srgb = texture.colorSpace === SRGBColorSpace;
   const arrayLayers = Math.max(1, Math.floor(depth));
-  const wantMips = arrayLayers === 1 && texture.generateMipmaps !== false && w > 1 && h > 1;
+  const wantMips = texture.generateMipmaps !== false && (w > 1 || h > 1);
   if (
     arrayLayers === 1 &&
     raw instanceof Uint16Array &&
@@ -642,8 +643,19 @@ function extractTypedDataTexture(
   const channels = channelsForThreeFormat(Number(texture.format));
   const format = resolveTypedDataTextureFormat(raw, channels, srgb);
   if (format === undefined) return undefined;
+  const generateMips =
+    raw instanceof Float32Array ? wantMips && texture.type !== HalfFloatType : wantMips;
   if (arrayLayers > 1) {
-    return packDataArrayTextureLayers(raw, w, h, channels, arrayLayers, texture.flipY, format);
+    return packDataArrayTextureLayers(
+      raw,
+      w,
+      h,
+      channels,
+      arrayLayers,
+      texture.flipY,
+      format,
+      generateMips,
+    );
   }
   const authoredMips = packAuthoredDataMipmaps(texture, channels, format);
   if (authoredMips !== undefined) return authoredMips;
@@ -655,8 +667,7 @@ function extractTypedDataTexture(
     data,
     format,
     arrayLayerCount: 1,
-    generateMips:
-      raw instanceof Float32Array ? wantMips && texture.type !== HalfFloatType : wantMips,
+    generateMips,
   };
 }
 

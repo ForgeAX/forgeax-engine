@@ -2,8 +2,17 @@
 // for DirectNodeSurface compilation.
 
 import type { KernelCustomMaterialLayoutEntry } from '@forgeax/engine-render-kernel';
+import {
+  modelNormalMatrix as tslModelNormalMatrix,
+  modelWorldMatrixInverse as tslModelWorldMatrixInverse,
+} from 'three/src/nodes/accessors/ModelNode.js';
 import NodeFrame from 'three/src/nodes/core/NodeFrame.js';
-import type { Material, Texture } from 'three/src/Three.Core.js';
+import {
+  screenDPR as tslScreenDPR,
+  screenSize as tslScreenSize,
+  viewport as tslViewport,
+} from 'three/src/nodes/display/ScreenNode.js';
+import { type Material, Mesh, type Texture } from 'three/src/Three.Core.js';
 import type {
   DirectCustomAttrBinding,
   DirectNodeSurfacePlan,
@@ -25,7 +34,10 @@ import {
   getDirectTslDiskCacheStats,
   hashTslString64,
   lookupPersistedTslTemplate,
+  type PersistedBuiltinUniformKind,
+  type PersistedBuiltinUpdateNodeKind,
   type PersistedTslPlanTemplate,
+  type PersistedUpdateNodeSpec,
   serializePersistableTslTemplate,
   storePersistedTslTemplate,
 } from './direct-tsl-disk-cache';
@@ -35,9 +47,10 @@ import {
   type ThreeWgslBuilderHost,
 } from './direct-tsl-wgsl-host';
 
-const MAX_TSL_PLAN_TEMPLATES = 512;
-const MAX_TSL_TEMPLATE_DEPTH = 64;
-const MAX_TSL_TEMPLATE_NODES = 2048;
+const MAX_TSL_PLAN_TEMPLATES = 1024;
+const MAX_TSL_TEMPLATE_DEPTH = 256;
+const MAX_TSL_TEMPLATE_NODES = 8192;
+const DIRECT_SURFACE_ROOT_SET = new Set<string>(DIRECT_SURFACE_ROOTS);
 
 const TSL_SKIP_NODE_KEYS = new Set<string>([
   'id',
@@ -69,12 +82,194 @@ interface TslTemplateLeaves {
 interface TslTemplateWalkCtx {
   readonly material: Material;
   readonly visited: Map<object, number>;
-  readonly parts: string[];
-  readonly fnTokenMap: Map<string, string>;
   readonly fnHashes: string[];
   diskEligible: boolean;
   readonly leaves: TslTemplateLeaves;
+  // Unified 128-bit streaming AST hash shared by both in-memory and disk keys.
+  h0: number;
+  h1: number;
+  h2: number;
+  h3: number;
+  // Position-bound 64-bit sidebands updated only at function nodes (0-3 per material):
+  // in-memory uses process-local function identity IDs; disk uses source hashes.
+  fnM0: number;
+  fnM1: number;
+  fnD0: number;
+  fnD1: number;
 }
+
+const HASH_F64_BUF = new Float64Array(1);
+const HASH_U32_VIEW = new Uint32Array(HASH_F64_BUF.buffer);
+
+interface CachedCtorKeyOrder {
+  readonly raw: readonly string[];
+  readonly sortedFiltered: readonly string[];
+  readonly keyH0: readonly number[];
+  readonly keyH1: readonly number[];
+}
+
+const nodeCtorKeyOrderCache = new WeakMap<object, CachedCtorKeyOrder>();
+
+function hashStringPair(str: string): readonly [number, number] {
+  const len = str.length;
+  let s0 = (0x811c9dc5 ^ len) | 0;
+  let s1 = (0x9e3779b9 + len) | 0;
+  let i = 0;
+  for (; i + 1 < len; i += 2) {
+    const w = str.charCodeAt(i) | (str.charCodeAt(i + 1) << 16);
+    s0 = Math.imul(s0 ^ w, 0x01000193);
+    s1 = ((s1 + s0) ^ (w >>> 7)) | 0;
+  }
+  if (i < len) {
+    const w = str.charCodeAt(i);
+    s0 = Math.imul(s0 ^ w, 0x01000193);
+    s1 = ((s1 + s0) ^ (w >>> 7)) | 0;
+  }
+  return [s0, s1];
+}
+
+function buildKeyOrderEntry(
+  raw: readonly string[],
+  sortedFiltered: readonly string[],
+): CachedCtorKeyOrder {
+  const keyH0: number[] = new Array(sortedFiltered.length);
+  const keyH1: number[] = new Array(sortedFiltered.length);
+  for (let i = 0; i < sortedFiltered.length; i++) {
+    const [h0, h1] = hashStringPair(sortedFiltered[i] as string);
+    keyH0[i] = h0;
+    keyH1[i] = h1;
+  }
+  return { raw, sortedFiltered, keyH0, keyH1 };
+}
+
+function getSortedFilteredNodeKeys(node: Record<string, unknown>): CachedCtorKeyOrder {
+  const raw = Object.keys(node);
+  const ctor = node.constructor;
+  if (typeof ctor === 'function') {
+    const cached = nodeCtorKeyOrderCache.get(ctor);
+    if (cached !== undefined && cached.raw.length === raw.length) {
+      let match = true;
+      for (let i = 0; i < raw.length; i++) {
+        if (raw[i] !== cached.raw[i]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return cached;
+    }
+    const filtered: string[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const k = raw[i] as string;
+      if (!TSL_SKIP_NODE_KEYS.has(k)) filtered.push(k);
+    }
+    filtered.sort();
+    const entry = buildKeyOrderEntry(raw, filtered);
+    if (cached === undefined) {
+      nodeCtorKeyOrderCache.set(ctor, entry);
+    }
+    return entry;
+  }
+  const filtered: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const k = raw[i] as string;
+    if (!TSL_SKIP_NODE_KEYS.has(k)) filtered.push(k);
+  }
+  filtered.sort();
+  return buildKeyOrderEntry(raw, filtered);
+}
+
+function hashFeedU32Both(ctx: TslTemplateWalkCtx, v: number): void {
+  const u = v | 0;
+  const h0 = Math.imul(ctx.h0 ^ u, 0x01000193);
+  const h1 = Math.imul(ctx.h1 ^ (u + h0), 0x85ebca6b);
+  ctx.h0 = h0;
+  ctx.h1 = h1;
+  const h2 = ((ctx.h2 + h0) ^ (h1 >>> 11)) | 0;
+  ctx.h2 = h2;
+  ctx.h3 = ((ctx.h3 ^ h1) + (h2 >>> 13)) | 0;
+}
+
+function hashFeedStrBoth(ctx: TslTemplateWalkCtx, str: string): void {
+  const len = str.length;
+  let s0 = (0x811c9dc5 ^ len) | 0;
+  let s1 = (0x9e3779b9 + len) | 0;
+  let i = 0;
+  for (; i + 1 < len; i += 2) {
+    const w = str.charCodeAt(i) | (str.charCodeAt(i + 1) << 16);
+    s0 = Math.imul(s0 ^ w, 0x01000193);
+    s1 = ((s1 + s0) ^ (w >>> 7)) | 0;
+  }
+  if (i < len) {
+    const w = str.charCodeAt(i);
+    s0 = Math.imul(s0 ^ w, 0x01000193);
+    s1 = ((s1 + s0) ^ (w >>> 7)) | 0;
+  }
+  hashFeedU32Both(ctx, s0);
+  hashFeedU32Both(ctx, s1);
+}
+
+function hashFeedF64Both(ctx: TslTemplateWalkCtx, v: number): void {
+  // Canonicalize NaN bit patterns while preserving -0 vs +0 via IEEE-754 sign bit.
+  HASH_F64_BUF[0] = Number.isNaN(v) ? Number.NaN : v;
+  hashFeedU32Both(ctx, HASH_U32_VIEW[0] as number);
+  hashFeedU32Both(ctx, HASH_U32_VIEW[1] as number);
+}
+
+function fmix32(h: number): number {
+  let x = h | 0;
+  x ^= x >>> 16;
+  x = Math.imul(x, 0x85ebca6b);
+  x ^= x >>> 13;
+  x = Math.imul(x, 0xc2b2ae35);
+  return (x ^ (x >>> 16)) >>> 0;
+}
+
+function formatHex128(
+  h0: number,
+  h1: number,
+  h2: number,
+  h3: number,
+  s0: number,
+  s1: number,
+): string {
+  const a0 = fmix32(h0 ^ s0 ^ (h3 >>> 11));
+  const a1 = fmix32(h1 ^ s1 ^ (a0 >>> 7));
+  const a2 = fmix32(h2 ^ (s0 + a1));
+  const a3 = fmix32(h3 ^ (s1 + a2));
+  return `${a0.toString(16).padStart(8, '0')}${a1.toString(16).padStart(8, '0')}${a2.toString(16).padStart(8, '0')}${a3.toString(16).padStart(8, '0')}`;
+}
+
+const TAG_NULL = 0x01;
+const TAG_UNDEF = 0x02;
+const TAG_NUM = 0x03;
+const TAG_STR = 0x04;
+const TAG_BOOL = 0x05;
+const TAG_FN = 0x06;
+const TAG_SELF_MAT = 0x07;
+const TAG_ARR_START = 0x08;
+const TAG_ARR_END = 0x09;
+const TAG_OBJ_START = 0x0a;
+const TAG_OBJ_END = 0x0b;
+const TAG_NODE_REF = 0x0c;
+const TAG_NODE_START = 0x0d;
+const TAG_NODE_END = 0x0e;
+const TAG_V2 = 0x0f;
+const TAG_V3 = 0x10;
+const TAG_V4 = 0x11;
+const TAG_COLOR = 0x12;
+const TAG_MAT = 0x13;
+const TAG_BA = 0x14;
+const TAG_BM = 0x15;
+const TAG_MR_TEX = 0x16;
+const TAG_MR_VAL = 0x17;
+const TAG_TEX_NODE = 0x18;
+const TAG_STORAGE_NODE = 0x19;
+const TAG_UNIFORM_NODE = 0x1a;
+const TAG_PROP = 0x1b;
+const TAG_ROOT = 0x1c;
+const TAG_HOOKS = 0x1d;
+const TAG_TEX_SIG = 0x1e;
+const TAG_VAL_KIND = 0x1f;
 
 interface TslTemplateWalkResult {
   readonly key: string;
@@ -99,8 +294,13 @@ type TslTemplateTextureBindingSpec =
       readonly base: DirectNodeSurfaceTextureBinding;
     };
 
+type TslTemplateUpdateNodeSpec =
+  | PersistedUpdateNodeSpec
+  | { readonly kind: 'shared-update-node'; readonly node: object };
+
 type TslTemplateFlatSourceSpec =
   | { readonly kind: 'uniform-leaf'; readonly leafIndex: number }
+  | { readonly kind: 'builtin-uniform'; readonly builtin: PersistedBuiltinUniformKind }
   | { readonly kind: 'texture-matrix'; readonly tbIndex: number }
   | { readonly kind: 'texture-flipy'; readonly tbIndex: number }
   | { readonly kind: 'static'; readonly source: FlatUniformSource };
@@ -140,6 +340,7 @@ interface TslPlanTemplate {
   readonly textureSpecs: readonly TslTemplateTextureBindingSpec[];
   readonly storageSpecs: readonly TslTemplateStorageBindingSpec[];
   readonly readerSpecs: readonly TslTemplateFlatReaderSpec[];
+  readonly updateNodeSpecs?: readonly TslTemplateUpdateNodeSpec[] | undefined;
 }
 
 const tslFnIds = new WeakMap<object, number>();
@@ -222,6 +423,7 @@ function getSharedTemplateRuntime(): {
     frame.renderer = host.renderer as never;
     frame.scene = scene as never;
     frame.camera = camera as never;
+    frame.object = new Mesh() as never;
     sharedTemplateHost = host;
     sharedTemplateFrame = frame;
   }
@@ -236,61 +438,116 @@ function getTslFunctionId(fn: object): number {
   return id;
 }
 
-function describeTslTextureSignature(val: unknown): string {
-  if (val === null || val === undefined || typeof val !== 'object') return 'none';
+function hashFeedTextureSignature(val: unknown, ctx: TslTemplateWalkCtx): void {
+  hashFeedU32Both(ctx, TAG_TEX_SIG);
+  if (val === null || val === undefined || typeof val !== 'object') {
+    hashFeedU32Both(ctx, 0);
+    return;
+  }
   const t = val as Record<string, unknown>;
-  if (t.isTexture !== true) return 'other';
-  const kind =
+  if (t.isTexture !== true) {
+    hashFeedU32Both(ctx, 1);
+    return;
+  }
+  const kindCode =
     t.isCubeTexture === true
-      ? 'cube'
+      ? 2
       : t.isDataArrayTexture === true || t.isCompressedArrayTexture === true
-        ? 'arr'
+        ? 3
         : t.isDepthTexture === true
-          ? 'depth'
+          ? 4
           : t.isVideoTexture === true || t.isExternalTexture === true
-            ? 'ext'
-            : '2d';
+            ? 5
+            : 6;
   const rt = t.isRenderTargetTexture === true || t.isFramebufferTexture === true ? 1 : 0;
-  const cs = typeof t.colorSpace === 'string' ? t.colorSpace : '';
   const fy = t.flipY === false ? 0 : 1;
-  const ch = typeof t.channel === 'number' ? t.channel : 0;
-  return `${kind}:${rt}:${cs}:${fy}:${ch}`;
+  const ch = typeof t.channel === 'number' ? t.channel | 0 : 0;
+  hashFeedU32Both(ctx, (kindCode << 8) | (rt << 2) | fy);
+  hashFeedU32Both(ctx, ch);
+  hashFeedStrBoth(ctx, typeof t.colorSpace === 'string' ? t.colorSpace : '');
 }
 
-function describeUniformValueKind(val: unknown): string {
-  if (val === null) return 'null';
+function hashFeedUniformValueKind(val: unknown, ctx: TslTemplateWalkCtx): void {
+  hashFeedU32Both(ctx, TAG_VAL_KIND);
+  if (val === null) {
+    hashFeedU32Both(ctx, 0);
+    return;
+  }
   const t = typeof val;
-  if (t !== 'object') return t;
+  if (t !== 'object') {
+    hashFeedStrBoth(ctx, t);
+    return;
+  }
   const r = val as Record<string, unknown>;
-  if (r.isColor === true) return 'color';
-  if (r.isVector2 === true) return 'vec2';
-  if (r.isVector3 === true) return 'vec3';
-  if (r.isVector4 === true) return 'vec4';
-  if (r.isMatrix3 === true) return 'mat3';
-  if (r.isMatrix4 === true) return 'mat4';
-  if (r.isTexture === true) return `tex(${describeTslTextureSignature(val)})`;
-  return (r.constructor as { readonly name?: string } | undefined)?.name ?? 'obj';
+  if (r.isColor === true) {
+    hashFeedU32Both(ctx, 1);
+    return;
+  }
+  if (r.isVector2 === true) {
+    hashFeedU32Both(ctx, 2);
+    return;
+  }
+  if (r.isVector3 === true) {
+    hashFeedU32Both(ctx, 3);
+    return;
+  }
+  if (r.isVector4 === true) {
+    hashFeedU32Both(ctx, 4);
+    return;
+  }
+  if (r.isMatrix3 === true) {
+    hashFeedU32Both(ctx, 5);
+    return;
+  }
+  if (r.isMatrix4 === true) {
+    hashFeedU32Both(ctx, 6);
+    return;
+  }
+  if (r.isTexture === true) {
+    hashFeedU32Both(ctx, 7);
+    hashFeedTextureSignature(val, ctx);
+    return;
+  }
+  hashFeedU32Both(ctx, 8);
+  hashFeedStrBoth(ctx, (r.constructor as { readonly name?: string } | undefined)?.name ?? 'obj');
 }
 
-function appendMathValueSignature(r: Record<string, unknown>, parts: string[]): boolean {
+function appendMathValueSignature(r: Record<string, unknown>, ctx: TslTemplateWalkCtx): boolean {
   if (r.isVector2 === true) {
-    parts.push(`v2(${String(r.x)},${String(r.y)})`);
+    hashFeedU32Both(ctx, TAG_V2);
+    hashFeedF64Both(ctx, Number(r.x));
+    hashFeedF64Both(ctx, Number(r.y));
     return true;
   }
   if (r.isVector3 === true) {
-    parts.push(`v3(${String(r.x)},${String(r.y)},${String(r.z)})`);
+    hashFeedU32Both(ctx, TAG_V3);
+    hashFeedF64Both(ctx, Number(r.x));
+    hashFeedF64Both(ctx, Number(r.y));
+    hashFeedF64Both(ctx, Number(r.z));
     return true;
   }
   if (r.isVector4 === true) {
-    parts.push(`v4(${String(r.x)},${String(r.y)},${String(r.z)},${String(r.w)})`);
+    hashFeedU32Both(ctx, TAG_V4);
+    hashFeedF64Both(ctx, Number(r.x));
+    hashFeedF64Both(ctx, Number(r.y));
+    hashFeedF64Both(ctx, Number(r.z));
+    hashFeedF64Both(ctx, Number(r.w));
     return true;
   }
   if (r.isColor === true) {
-    parts.push(`c(${String(r.r)},${String(r.g)},${String(r.b)})`);
+    hashFeedU32Both(ctx, TAG_COLOR);
+    hashFeedF64Both(ctx, Number(r.r));
+    hashFeedF64Both(ctx, Number(r.g));
+    hashFeedF64Both(ctx, Number(r.b));
     return true;
   }
   if ((r.isMatrix3 === true || r.isMatrix4 === true) && Array.isArray(r.elements)) {
-    parts.push(`m(${(r.elements as readonly number[]).join(',')})`);
+    const elems = r.elements as readonly number[];
+    hashFeedU32Both(ctx, TAG_MAT);
+    hashFeedU32Both(ctx, elems.length);
+    for (let i = 0; i < elems.length; i++) {
+      hashFeedF64Both(ctx, elems[i] as number);
+    }
     return true;
   }
   return false;
@@ -301,63 +558,154 @@ function appendPlainObjectSignature(
   ctx: TslTemplateWalkCtx,
   depth: number,
 ): boolean {
-  const keys = Object.keys(obj).sort();
-  ctx.parts.push('{');
+  const keys = Object.keys(obj);
+  if (keys.length > 1) {
+    let sorted = true;
+    for (let i = 1; i < keys.length; i++) {
+      if ((keys[i - 1] as string) > (keys[i] as string)) {
+        sorted = false;
+        break;
+      }
+    }
+    if (!sorted) keys.sort();
+  }
+  hashFeedU32Both(ctx, TAG_OBJ_START);
+  hashFeedU32Both(ctx, keys.length);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i] as string;
-    ctx.parts.push(`${k}=`);
+    hashFeedStrBoth(ctx, k);
     if (!appendTslValueSignature(obj[k], ctx, depth + 1)) return false;
-    ctx.parts.push(',');
   }
-  ctx.parts.push('}');
+  hashFeedU32Both(ctx, TAG_OBJ_END);
+  return true;
+}
+
+function appendExtraValueObjectSignature(
+  r: Record<string, unknown>,
+  ctx: TslTemplateWalkCtx,
+): boolean {
+  if (r.isBufferAttribute === true) {
+    const arrName = (r.array as { readonly constructor?: { readonly name?: string } } | undefined)
+      ?.constructor?.name;
+    const meshPerAttr = typeof r.meshPerAttribute === 'number' ? r.meshPerAttribute : 0;
+    hashFeedU32Both(ctx, TAG_BA);
+    hashFeedU32Both(ctx, Number(r.itemSize ?? 0) | 0);
+    hashFeedU32Both(ctx, r.normalized === true ? 1 : 0);
+    hashFeedU32Both(ctx, meshPerAttr | 0);
+    hashFeedStrBoth(ctx, arrName ?? '');
+    return true;
+  }
+  if (
+    typeof r.blending === 'number' &&
+    typeof r.blendSrc === 'number' &&
+    typeof r.blendDst === 'number' &&
+    typeof r.blendEquation === 'number'
+  ) {
+    hashFeedU32Both(ctx, TAG_BM);
+    hashFeedU32Both(ctx, r.blending | 0);
+    hashFeedU32Both(ctx, r.blendSrc | 0);
+    hashFeedU32Both(ctx, r.blendDst | 0);
+    hashFeedU32Both(ctx, r.blendEquation | 0);
+    hashFeedU32Both(ctx, typeof r.blendSrcAlpha === 'number' ? r.blendSrcAlpha | 0 : -1);
+    hashFeedU32Both(ctx, typeof r.blendDstAlpha === 'number' ? r.blendDstAlpha | 0 : -1);
+    hashFeedU32Both(ctx, typeof r.blendEquationAlpha === 'number' ? r.blendEquationAlpha | 0 : -1);
+    hashFeedU32Both(ctx, r.premultiplyAlpha === true ? 1 : 0);
+    return true;
+  }
+  return false;
+}
+
+function resolveMaterialRefPropertyValue(
+  material: Material,
+  node: Record<string, unknown>,
+): unknown {
+  const props =
+    Array.isArray(node.properties) && node.properties.length > 0
+      ? (node.properties as readonly string[])
+      : typeof node.property === 'string' && node.property.length > 0
+        ? node.property.split('.')
+        : undefined;
+  if (props === undefined) return undefined;
+  let cur: unknown = material;
+  for (let i = 0; i < props.length; i++) {
+    if (cur === null || cur === undefined || typeof cur !== 'object') return undefined;
+    cur = (cur as Record<string, unknown>)[props[i] as string];
+  }
+  return cur;
+}
+
+function appendTslFunctionSignature(fnObj: object, ctx: TslTemplateWalkCtx): void {
+  hashFeedU32Both(ctx, TAG_FN);
+  const fnId = getTslFunctionId(fnObj);
+  ctx.fnM0 = Math.imul(ctx.fnM0 ^ (fnId + ctx.h0), 0x01000193);
+  ctx.fnM1 = Math.imul(ctx.fnM1 ^ (fnId ^ ctx.h1), 0x85ebca6b);
+  const fnHash = getTslFunctionDiskHash(fnObj);
+  if (fnHash === undefined) {
+    ctx.diskEligible = false;
+    return;
+  }
+  if (ctx.diskEligible) {
+    const [fh0, fh1] = hashStringPair(fnHash);
+    ctx.fnD0 = Math.imul(ctx.fnD0 ^ (fh0 + ctx.h0), 0x01000193);
+    ctx.fnD1 = Math.imul(ctx.fnD1 ^ (fh1 ^ ctx.h1), 0x85ebca6b);
+  }
+  if (!ctx.fnHashes.includes(fnHash)) ctx.fnHashes.push(fnHash);
+}
+
+function appendTslArraySignature(
+  arr: readonly unknown[],
+  ctx: TslTemplateWalkCtx,
+  depth: number,
+): boolean {
+  hashFeedU32Both(ctx, TAG_ARR_START);
+  hashFeedU32Both(ctx, arr.length);
+  for (let i = 0; i < arr.length; i++) {
+    if (!appendTslValueSignature(arr[i], ctx, depth + 1)) return false;
+  }
+  hashFeedU32Both(ctx, TAG_ARR_END);
   return true;
 }
 
 function appendTslValueSignature(val: unknown, ctx: TslTemplateWalkCtx, depth: number): boolean {
   if (depth > MAX_TSL_TEMPLATE_DEPTH) return false;
   if (val === null) {
-    ctx.parts.push('null');
+    hashFeedU32Both(ctx, TAG_NULL);
     return true;
   }
   const t = typeof val;
   if (t === 'undefined') {
-    ctx.parts.push('undef');
+    hashFeedU32Both(ctx, TAG_UNDEF);
     return true;
   }
   if (t === 'number') {
-    ctx.parts.push(Object.is(val, -0) ? '-0' : String(val));
+    hashFeedU32Both(ctx, TAG_NUM);
+    hashFeedF64Both(ctx, val as number);
     return true;
   }
-  if (t === 'string' || t === 'boolean') {
-    ctx.parts.push(`${t[0]}:${String(val)}`);
+  if (t === 'string') {
+    hashFeedU32Both(ctx, TAG_STR);
+    hashFeedStrBoth(ctx, val as string);
+    return true;
+  }
+  if (t === 'boolean') {
+    hashFeedU32Both(ctx, TAG_BOOL);
+    hashFeedU32Both(ctx, val ? 1 : 0);
     return true;
   }
   if (t === 'function') {
-    const fnObj = val as object;
-    const fnToken = `fn#${getTslFunctionId(fnObj)}`;
-    ctx.parts.push(fnToken);
-    const fnHash = getTslFunctionDiskHash(fnObj);
-    if (fnHash === undefined) {
-      ctx.diskEligible = false;
-    } else {
-      ctx.fnTokenMap.set(fnToken, `fnSrc#${fnHash}`);
-      if (!ctx.fnHashes.includes(fnHash)) ctx.fnHashes.push(fnHash);
-    }
+    appendTslFunctionSignature(val as object, ctx);
     return true;
   }
   if (t !== 'object') return false;
-  if (Array.isArray(val)) {
-    ctx.parts.push('[');
-    for (let i = 0; i < val.length; i++) {
-      if (!appendTslValueSignature(val[i], ctx, depth + 1)) return false;
-      ctx.parts.push(',');
-    }
-    ctx.parts.push(']');
+  if (val === ctx.material) {
+    hashFeedU32Both(ctx, TAG_SELF_MAT);
     return true;
   }
+  if (Array.isArray(val)) return appendTslArraySignature(val, ctx, depth);
   const r = val as Record<string, unknown>;
-  if (r.isNode === true) return appendTslNodeSignature(r, ctx, depth + 1);
-  if (appendMathValueSignature(r, ctx.parts)) return true;
+  if (r.isNode === true) return appendTslNodeSignature(r, ctx, depth);
+  if (appendMathValueSignature(r, ctx)) return true;
+  if (appendExtraValueObjectSignature(r, ctx)) return true;
   const proto = Object.getPrototypeOf(val);
   if (proto === Object.prototype || proto === null) {
     return appendPlainObjectSignature(r, ctx, depth);
@@ -371,28 +719,71 @@ function appendNodePropertiesSignature(
   ctx: TslTemplateWalkCtx,
   depth: number,
 ): boolean {
-  const keys = Object.keys(node).sort();
-  ctx.parts.push('(');
+  const keyOrder = getSortedFilteredNodeKeys(node);
+  const keys = keyOrder.sortedFiltered;
+  const keyH0 = keyOrder.keyH0;
+  const keyH1 = keyOrder.keyH1;
+  const isMatRef = node.isMaterialReferenceNode === true;
+  hashFeedU32Both(ctx, TAG_PROP);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i] as string;
-    if (TSL_SKIP_NODE_KEYS.has(k)) continue;
     if (skipValue && (k === 'value' || k === '_value')) continue;
-    if (k === 'material' && node.isMaterialReferenceNode === true) continue;
-    ctx.parts.push(`${k}:`);
+    if (isMatRef && (k === 'material' || k === 'reference' || k === 'object' || k === 'node')) {
+      continue;
+    }
+    hashFeedU32Both(ctx, keyH0[i] as number);
+    hashFeedU32Both(ctx, keyH1[i] as number);
     if (!appendTslValueSignature(node[k], ctx, depth + 1)) return false;
-    ctx.parts.push(';');
   }
-  ctx.parts.push(')');
+  hashFeedU32Both(ctx, TAG_NODE_END);
   return true;
 }
 
 function isDisallowedTemplateNode(node: Record<string, unknown>, material: Material): boolean {
-  if (Object.hasOwn(node, 'update')) return true;
+  if (Object.hasOwn(node, 'update') && matchBuiltinUpdateNode(node) === undefined) return true;
   if (node.target != null && typeof node.updateBefore === 'function') return true;
   if (node.isMaterialReferenceNode === true) {
     return node.material != null && node.material !== material;
   }
   return node.isReferenceNode === true || node.isReferenceBaseNode === true;
+}
+
+function appendMaterialRefNodeSignature(
+  node: Record<string, unknown>,
+  ctx: TslTemplateWalkCtx,
+  depth: number,
+): boolean {
+  const resolved = resolveMaterialRefPropertyValue(ctx.material, node);
+  const isTex =
+    node.uniformType === 'texture' ||
+    (resolved !== null &&
+      resolved !== undefined &&
+      typeof resolved === 'object' &&
+      (resolved as { readonly isTexture?: boolean }).isTexture === true);
+  if (isTex) {
+    hashFeedU32Both(ctx, TAG_MR_TEX);
+    hashFeedTextureSignature(resolved, ctx);
+  } else {
+    hashFeedU32Both(ctx, TAG_MR_VAL);
+    hashFeedUniformValueKind(resolved, ctx);
+  }
+  return appendNodePropertiesSignature(node, true, ctx, depth);
+}
+
+function appendStorageBufferNodeSignature(
+  node: Record<string, unknown>,
+  ctx: TslTemplateWalkCtx,
+  depth: number,
+): boolean {
+  const attr = node.value as ThreeStorageAttributeLike | undefined;
+  if (attr == null || typeof attr !== 'object') return false;
+  ctx.leaves.storageAttrs.push(attr);
+  const arrName = (attr.array as { readonly constructor?: { readonly name?: string } } | undefined)
+    ?.constructor?.name;
+  hashFeedU32Both(ctx, TAG_STORAGE_NODE);
+  hashFeedU32Both(ctx, Number(attr.itemSize ?? 0) | 0);
+  hashFeedStrBoth(ctx, arrName ?? '');
+  return appendNodePropertiesSignature(node, true, ctx, depth);
 }
 
 function appendTslNodeSignature(
@@ -403,39 +794,41 @@ function appendTslNodeSignature(
   if (depth > MAX_TSL_TEMPLATE_DEPTH || ctx.visited.size >= MAX_TSL_TEMPLATE_NODES) return false;
   const prevId = ctx.visited.get(node);
   if (prevId !== undefined) {
-    ctx.parts.push(`#${prevId}`);
+    hashFeedU32Both(ctx, TAG_NODE_REF);
+    hashFeedU32Both(ctx, prevId);
     return true;
   }
   if (isDisallowedTemplateNode(node, ctx.material)) return false;
   const id = ctx.visited.size;
   ctx.visited.set(node, id);
   const ctor = node.constructor as { readonly type?: string; readonly name?: string } | undefined;
-  ctx.parts.push(`N${id}<${ctor?.type ?? ctor?.name ?? ''}|${String(node.nodeType ?? '')}>`);
+  hashFeedU32Both(ctx, TAG_NODE_START);
+  hashFeedU32Both(ctx, id);
+  hashFeedStrBoth(ctx, ctor?.type ?? ctor?.name ?? '');
+  hashFeedStrBoth(ctx, typeof node.nodeType === 'string' ? node.nodeType : '');
 
+  if (node.isMaterialReferenceNode === true) {
+    return appendMaterialRefNodeSignature(node, ctx, depth);
+  }
   if (node.isTextureNode === true) {
     ctx.leaves.textureNodes.push(node);
-    ctx.parts.push(`T[${describeTslTextureSignature(node.value)}]`);
+    hashFeedU32Both(ctx, TAG_TEX_NODE);
+    hashFeedTextureSignature(node.value, ctx);
     return appendNodePropertiesSignature(node, true, ctx, depth);
   }
   if (node.isStorageBufferNode === true) {
-    const attr = node.value as ThreeStorageAttributeLike | undefined;
-    if (attr == null || typeof attr !== 'object') return false;
-    ctx.leaves.storageAttrs.push(attr);
-    const arrName = (
-      attr.array as { readonly constructor?: { readonly name?: string } } | undefined
-    )?.constructor?.name;
-    ctx.parts.push(`S[${String(attr.itemSize ?? 0)}:${arrName ?? ''}]`);
-    return appendNodePropertiesSignature(node, true, ctx, depth);
+    return appendStorageBufferNodeSignature(node, ctx, depth);
   }
   if (node.isUniformNode === true && node.isConstNode !== true) {
     ctx.leaves.uniformNodes.push(node);
-    ctx.parts.push(`U[${describeUniformValueKind(node.value)}]`);
+    hashFeedU32Both(ctx, TAG_UNIFORM_NODE);
+    hashFeedUniformValueKind(node.value, ctx);
     return appendNodePropertiesSignature(node, true, ctx, depth);
   }
   return appendNodePropertiesSignature(node, false, ctx, depth);
 }
 
-function computeWalkDiskKey(ctx: TslTemplateWalkCtx, material: Material): string | undefined {
+function finalizeWalkDiskKey(ctx: TslTemplateWalkCtx, material: Material): string | undefined {
   if (!ctx.diskEligible) return undefined;
   // Only include an explicit per-material override of customProgramCacheKey;
   // NodeMaterial.prototype.customProgramCacheKey() hashes per-instance Node IDs.
@@ -444,9 +837,102 @@ function computeWalkDiskKey(ctx: TslTemplateWalkCtx, material: Material): string
     typeof material.customProgramCacheKey === 'function'
       ? String(material.customProgramCacheKey() ?? '')
       : '';
-  const diskParts =
-    ctx.fnTokenMap.size === 0 ? ctx.parts : ctx.parts.map((seg) => ctx.fnTokenMap.get(seg) ?? seg);
-  return hashTslString64(`${customCacheKey}|${diskParts.join('')}`);
+  const [ck0, ck1] = hashStringPair(customCacheKey);
+  const s0 = Math.imul(ctx.fnD0 ^ ck0, 0x01000193);
+  const s1 = Math.imul(ctx.fnD1 ^ ck1, 0x85ebca6b);
+  return formatHex128(ctx.h0, ctx.h1, ctx.h2, ctx.h3, s0, s1);
+}
+
+function appendCustomLightingModelSignature(
+  material: Material,
+  m: Record<string, unknown>,
+  ctx: TslTemplateWalkCtx,
+): boolean {
+  hashFeedU32Both(ctx, 3);
+  if (!appendTslValueSignature(m.setupLightingModel, ctx, 0)) return false;
+  let lm: unknown;
+  try {
+    lm = (m.setupLightingModel as () => unknown).call(material);
+  } catch {
+    return false;
+  }
+  if (lm === null || lm === undefined || typeof lm !== 'object') return true;
+  const lr = lm as Record<string, unknown>;
+  const lmCtor = (lr.constructor as { readonly name?: string } | undefined)?.name ?? '';
+  hashFeedStrBoth(ctx, lmCtor);
+  for (const methodName of ['start', 'direct', 'indirect', 'finish'] as const) {
+    if (typeof lr[methodName] === 'function') {
+      hashFeedStrBoth(ctx, methodName);
+      if (!appendTslValueSignature(lr[methodName], ctx, 0)) return false;
+    }
+  }
+  const lmKeys = Object.keys(lr).sort();
+  for (let i = 0; i < lmKeys.length; i++) {
+    const k = lmKeys[i] as string;
+    const v = lr[k];
+    if (typeof v === 'boolean' || typeof v === 'number' || typeof v === 'string') {
+      hashFeedStrBoth(ctx, k);
+      if (!appendTslValueSignature(v, ctx, 0)) return false;
+    }
+  }
+  return true;
+}
+
+function appendCustomMaterialExtraPropsSignature(
+  m: Record<string, unknown>,
+  ctx: TslTemplateWalkCtx,
+): boolean {
+  // Walk any custom subclass `*Node` properties and `use*` feature flags on the material.
+  const matKeys = Object.keys(m).sort();
+  for (let i = 0; i < matKeys.length; i++) {
+    const k = matKeys[i] as string;
+    if (DIRECT_SURFACE_ROOT_SET.has(k)) continue;
+    const v = m[k];
+    if (k.startsWith('use') && typeof v === 'boolean') {
+      hashFeedU32Both(ctx, 4);
+      hashFeedStrBoth(ctx, k);
+      hashFeedU32Both(ctx, v ? 1 : 0);
+    } else if (
+      k.endsWith('Node') &&
+      v !== null &&
+      v !== undefined &&
+      typeof v === 'object' &&
+      (v as { readonly isNode?: boolean }).isNode === true
+    ) {
+      hashFeedU32Both(ctx, 5);
+      hashFeedStrBoth(ctx, k);
+      if (!appendTslValueSignature(v, ctx, 0)) return false;
+    }
+  }
+  return true;
+}
+
+function appendCustomHooksSignature(
+  material: Material,
+  m: Record<string, unknown>,
+  customHooks: ReturnType<typeof detectCustomMaterialHooks>,
+  ctx: TslTemplateWalkCtx,
+): boolean {
+  if (
+    !customHooks.hasCustomSpecular &&
+    !customHooks.hasCustomVariants &&
+    !customHooks.hasCustomLightingModel
+  ) {
+    return true;
+  }
+  hashFeedU32Both(ctx, TAG_HOOKS);
+  if (customHooks.hasCustomSpecular) {
+    hashFeedU32Both(ctx, 1);
+    if (!appendTslValueSignature(m.setupSpecular, ctx, 0)) return false;
+  }
+  if (customHooks.hasCustomVariants) {
+    hashFeedU32Both(ctx, 2);
+    if (!appendTslValueSignature(m.setupVariants, ctx, 0)) return false;
+  }
+  if (customHooks.hasCustomLightingModel && !appendCustomLightingModelSignature(material, m, ctx)) {
+    return false;
+  }
+  return appendCustomMaterialExtraPropsSignature(m, ctx);
 }
 
 export function buildTslTemplateWalk(
@@ -455,53 +941,57 @@ export function buildTslTemplateWalk(
   attrSignature: string,
 ): TslTemplateWalkResult | undefined {
   const customHooks = detectCustomMaterialHooks(material);
-  if (
-    customHooks.hasCustomSpecular ||
-    customHooks.hasCustomVariants ||
-    customHooks.hasCustomLightingModel
-  ) {
-    return undefined;
-  }
   const m = material as unknown as Record<string, unknown>;
   const isBasic = m.isMeshBasicMaterial === true || m.isMeshBasicNodeMaterial === true;
   const alphaTestPos = Number(m.alphaTest ?? 0) > 0;
-  const header = [
-    skinned ? 's' : 'r',
-    attrSignature,
-    String(m.type ?? ''),
-    isBasic ? '1' : '0',
-    alphaTestPos ? '1' : '0',
-    m.vertexColors === true ? '1' : '0',
-    m.transparent === true ? '1' : '0',
-    m.fog === false ? '0' : '1',
-    String(m.side ?? 0),
-    describeTslTextureSignature(m.map),
-    describeTslTextureSignature(m.normalMap),
-    describeTslTextureSignature(m.roughnessMap),
-    describeTslTextureSignature(m.metalnessMap),
-    describeTslTextureSignature(m.emissiveMap),
-    describeTslTextureSignature(m.aoMap),
-  ].join('|');
   const ctx: TslTemplateWalkCtx = {
     material,
     visited: new Map(),
-    parts: [header, '||'],
-    fnTokenMap: new Map(),
     fnHashes: [],
     diskEligible: true,
     leaves: { uniformNodes: [], textureNodes: [], storageAttrs: [] },
+    h0: 0x811c9dc5 | 0,
+    h1: 0x9e3779b9 | 0,
+    h2: 0x85ebca6b | 0,
+    h3: 0xc2b2ae35 | 0,
+    fnM0: 0x27d4eb2d | 0,
+    fnM1: 0x165667b1 | 0,
+    fnD0: 0x27d4eb2d | 0,
+    fnD1: 0x165667b1 | 0,
   };
+  const headerFlags =
+    (skinned ? 1 : 0) |
+    (isBasic ? 2 : 0) |
+    (alphaTestPos ? 4 : 0) |
+    (m.vertexColors === true ? 8 : 0) |
+    (m.transparent === true ? 16 : 0) |
+    (m.fog === false ? 0 : 32) |
+    ((Number(m.side ?? 0) & 3) << 6);
+  hashFeedU32Both(ctx, headerFlags);
+  hashFeedStrBoth(ctx, attrSignature);
+  hashFeedStrBoth(ctx, typeof m.type === 'string' ? m.type : '');
+  hashFeedTextureSignature(m.map, ctx);
+  hashFeedTextureSignature(m.normalMap, ctx);
+  hashFeedTextureSignature(m.roughnessMap, ctx);
+  hashFeedTextureSignature(m.metalnessMap, ctx);
+  hashFeedTextureSignature(m.emissiveMap, ctx);
+  hashFeedTextureSignature(m.aoMap, ctx);
+
+  if (!appendCustomHooksSignature(material, m, customHooks, ctx)) return undefined;
   for (let i = 0; i < DIRECT_SURFACE_ROOTS.length; i++) {
     const key = DIRECT_SURFACE_ROOTS[i] as string;
     const root = m[key];
     if (root == null) continue;
-    ctx.parts.push(`${key}=`);
+    hashFeedU32Both(ctx, TAG_ROOT);
+    hashFeedU32Both(ctx, i);
     if (!appendTslValueSignature(root, ctx, 0)) return undefined;
-    ctx.parts.push('|');
   }
+  hashFeedU32Both(ctx, ctx.visited.size);
+  hashFeedU32Both(ctx, ctx.leaves.uniformNodes.length);
+  hashFeedU32Both(ctx, ctx.leaves.textureNodes.length);
   return {
-    key: ctx.parts.join(''),
-    diskKey: computeWalkDiskKey(ctx, material),
+    key: formatHex128(ctx.h0, ctx.h1, ctx.h2, ctx.h3, ctx.fnM0, ctx.fnM1),
+    diskKey: finalizeWalkDiskKey(ctx, material),
     fnHashes: ctx.fnHashes,
     leaves: ctx.leaves,
   };
@@ -567,6 +1057,157 @@ function mapTemplateTextureSpecs(
   return specs;
 }
 
+function unwrapTslSingleton(nodeObj: unknown): object {
+  if (nodeObj !== null && typeof nodeObj === 'object') {
+    const inner = (nodeObj as { readonly node?: unknown }).node;
+    if (inner !== null && inner !== undefined && typeof inner === 'object') return inner;
+    return nodeObj;
+  }
+  return {};
+}
+
+const BUILTIN_SINGLETON_SCREEN_SIZE = unwrapTslSingleton(tslScreenSize);
+const BUILTIN_SINGLETON_VIEWPORT = unwrapTslSingleton(tslViewport);
+const BUILTIN_SINGLETON_SCREEN_DPR = unwrapTslSingleton(tslScreenDPR);
+const BUILTIN_SINGLETON_MODEL_NORMAL_MATRIX = unwrapTslSingleton(tslModelNormalMatrix);
+const BUILTIN_SINGLETON_MODEL_WORLD_INVERSE = unwrapTslSingleton(tslModelWorldMatrixInverse);
+let cachedScreenSizeUniform: { readonly value?: unknown } | undefined;
+let cachedViewportUniform: { readonly value?: unknown } | undefined;
+
+function getBuiltinScreenSizeUniform(): { readonly value?: unknown } | undefined {
+  if (cachedScreenSizeUniform === undefined) {
+    const setupFn = (BUILTIN_SINGLETON_SCREEN_SIZE as { setup?: () => unknown }).setup;
+    if (typeof setupFn === 'function') {
+      const out = setupFn.call(BUILTIN_SINGLETON_SCREEN_SIZE);
+      if (out !== null && out !== undefined && typeof out === 'object') {
+        cachedScreenSizeUniform = out as { readonly value?: unknown };
+      }
+    }
+  }
+  return cachedScreenSizeUniform;
+}
+
+function getBuiltinViewportUniform(): { readonly value?: unknown } | undefined {
+  if (cachedViewportUniform === undefined) {
+    const setupFn = (BUILTIN_SINGLETON_VIEWPORT as { setup?: () => unknown }).setup;
+    if (typeof setupFn === 'function') {
+      const out = setupFn.call(BUILTIN_SINGLETON_VIEWPORT);
+      if (out !== null && out !== undefined && typeof out === 'object') {
+        cachedViewportUniform = out as { readonly value?: unknown };
+      }
+    }
+  }
+  return cachedViewportUniform;
+}
+
+function matchBuiltinUniformNode(n: object): PersistedBuiltinUniformKind | undefined {
+  const direct = matchBuiltinUpdateNode(n);
+  if (direct !== undefined) return direct;
+  const val = (n as { readonly value?: unknown }).value;
+  if (val !== null && val !== undefined && typeof val === 'object') {
+    const ssU = getBuiltinScreenSizeUniform();
+    if (ssU !== undefined && val === ssU.value) return 'screen-size-uniform';
+    const vpU = getBuiltinViewportUniform();
+    if (vpU !== undefined && val === vpU.value) return 'screen-viewport-uniform';
+  }
+  return undefined;
+}
+
+function resolveBuiltinUniformNode(kind: PersistedBuiltinUniformKind): {
+  readonly value?: unknown;
+} {
+  if (kind === 'screen-size-uniform') {
+    return getBuiltinScreenSizeUniform() ?? {};
+  }
+  if (kind === 'screen-viewport-uniform') {
+    return getBuiltinViewportUniform() ?? {};
+  }
+  return resolveBuiltinUpdateNode(kind) as { readonly value?: unknown };
+}
+
+function matchBuiltinUpdateNode(n: object): PersistedBuiltinUpdateNodeKind | undefined {
+  if (n === BUILTIN_SINGLETON_MODEL_NORMAL_MATRIX || n === (tslModelNormalMatrix as unknown)) {
+    return 'model-normal-matrix';
+  }
+  if (
+    n === BUILTIN_SINGLETON_MODEL_WORLD_INVERSE ||
+    n === (tslModelWorldMatrixInverse as unknown)
+  ) {
+    return 'model-world-matrix-inverse';
+  }
+  if (n === BUILTIN_SINGLETON_SCREEN_DPR || n === (tslScreenDPR as unknown)) {
+    return 'screen-dpr';
+  }
+  if (n === BUILTIN_SINGLETON_SCREEN_SIZE || n === (tslScreenSize as unknown)) {
+    return 'screen-size';
+  }
+  if (n === BUILTIN_SINGLETON_VIEWPORT || n === (tslViewport as unknown)) {
+    return 'screen-viewport';
+  }
+  const rec = n as {
+    readonly constructor?: { readonly type?: string };
+    readonly scope?: string;
+  };
+  if (rec.constructor?.type === 'ScreenNode') {
+    if (rec.scope === 'size') return 'screen-size';
+    if (rec.scope === 'viewport') return 'screen-viewport';
+  }
+  return undefined;
+}
+
+function resolveBuiltinUpdateNode(kind: PersistedBuiltinUpdateNodeKind): object {
+  switch (kind) {
+    case 'screen-size':
+      return BUILTIN_SINGLETON_SCREEN_SIZE;
+    case 'screen-viewport':
+      return BUILTIN_SINGLETON_VIEWPORT;
+    case 'screen-dpr':
+      return BUILTIN_SINGLETON_SCREEN_DPR;
+    case 'model-normal-matrix':
+      return BUILTIN_SINGLETON_MODEL_NORMAL_MATRIX;
+    case 'model-world-matrix-inverse':
+      return BUILTIN_SINGLETON_MODEL_WORLD_INVERSE;
+  }
+}
+
+function mapTemplateUpdateNodeSpecs(
+  updateNodes: readonly unknown[],
+  leaves: TslTemplateLeaves,
+): readonly TslTemplateUpdateNodeSpec[] | undefined {
+  if (updateNodes.length === 0) return [];
+  const specs: TslTemplateUpdateNodeSpec[] = [];
+  for (let i = 0; i < updateNodes.length; i++) {
+    const n = updateNodes[i];
+    if (n === null || typeof n !== 'object') return undefined;
+    const builtin = matchBuiltinUpdateNode(n);
+    if (builtin !== undefined) {
+      specs.push({ kind: 'builtin', builtin });
+      continue;
+    }
+    const leafIndex = leaves.uniformNodes.indexOf(n);
+    if (leafIndex >= 0) {
+      specs.push({ kind: 'uniform-leaf', leafIndex });
+      continue;
+    }
+    const u = n as {
+      readonly isUniformNode?: boolean;
+      readonly isReferenceNode?: boolean;
+      readonly isMaterialReferenceNode?: boolean;
+    };
+    if (
+      u.isUniformNode === true &&
+      u.isReferenceNode !== true &&
+      u.isMaterialReferenceNode !== true
+    ) {
+      // Shared module-level UniformNode (e.g. highpModelViewMatrix or shared Fn uniform().onObjectUpdate).
+      specs.push({ kind: 'shared-update-node', node: n });
+      continue;
+    }
+    return undefined;
+  }
+  return specs;
+}
+
 function mapTemplateFlatSource(
   source: FlatUniformSource,
   leaves: TslTemplateLeaves,
@@ -574,8 +1215,11 @@ function mapTemplateFlatSource(
 ): TslTemplateFlatSourceSpec | undefined {
   if (source.kind === 'uniform-node') {
     const leafIndex = leaves.uniformNodes.indexOf(source.node);
+    if (leafIndex >= 0) return { kind: 'uniform-leaf', leafIndex };
+    const builtin = matchBuiltinUniformNode(source.node);
+    if (builtin !== undefined) return { kind: 'builtin-uniform', builtin };
     // Unmatched UniformNode inside a shared-identity Fn closure is shared across all callers of that Fn.
-    return leafIndex >= 0 ? { kind: 'uniform-leaf', leafIndex } : { kind: 'static', source };
+    return { kind: 'static', source };
   }
   if (source.kind === 'frame-time' || source.kind === 'camera-matrix') {
     return { kind: 'static', source };
@@ -605,7 +1249,6 @@ function compileTemplateFromPlan(
   const flatPlan = plan.flatUniformPlan;
   if (
     flatPlan === undefined ||
-    flatPlan.updateNodes.length > 0 ||
     plan.reflectors.length > 0 ||
     plan.usesViewportDepth === true ||
     plan.usesViewportColor === true ||
@@ -613,6 +1256,8 @@ function compileTemplateFromPlan(
   ) {
     return undefined;
   }
+  const updateNodeSpecs = mapTemplateUpdateNodeSpecs(flatPlan.updateNodes, leaves);
+  if (updateNodeSpecs === undefined) return undefined;
   if (
     hasInlineCustomAttrs(plan.customInstAttrBinding) ||
     hasInlineCustomAttrs(plan.customVertAttrBinding)
@@ -663,6 +1308,7 @@ function compileTemplateFromPlan(
     textureSpecs,
     storageSpecs,
     readerSpecs,
+    ...(updateNodeSpecs.length > 0 ? { updateNodeSpecs } : {}),
   };
 }
 
@@ -709,6 +1355,11 @@ function rebindTemplateFlatReaders(
         kind: 'uniform-node',
         node: uniformNodes[src.leafIndex] as { readonly value?: unknown },
       };
+    } else if (src.kind === 'builtin-uniform') {
+      boundSource = {
+        kind: 'uniform-node',
+        node: resolveBuiltinUniformNode(src.builtin),
+      };
     } else if (src.kind === 'texture-matrix') {
       boundSource = {
         kind: 'texture-matrix',
@@ -752,6 +1403,19 @@ function instantiatePlanFromTemplate(
     attribute: leaves.storageAttrs[spec.leafIndex] as ThreeStorageAttributeLike,
   }));
   const readers = rebindTemplateFlatReaders(tmpl.readerSpecs, leaves.uniformNodes, textureBindings);
+  const reboundUpdateNodes: unknown[] = [];
+  if (tmpl.updateNodeSpecs !== undefined && tmpl.updateNodeSpecs.length > 0) {
+    for (let i = 0; i < tmpl.updateNodeSpecs.length; i++) {
+      const spec = tmpl.updateNodeSpecs[i] as TslTemplateUpdateNodeSpec;
+      if (spec.kind === 'builtin') {
+        reboundUpdateNodes.push(resolveBuiltinUpdateNode(spec.builtin));
+      } else if (spec.kind === 'uniform-leaf') {
+        reboundUpdateNodes.push(leaves.uniformNodes[spec.leafIndex]);
+      } else {
+        reboundUpdateNodes.push(spec.node);
+      }
+    }
+  }
   const { host, frame } = getSharedTemplateRuntime();
   return {
     shaderKey: tmpl.shaderKey,
@@ -787,9 +1451,9 @@ function instantiatePlanFromTemplate(
     rootsSnapshot: snapshotSurfaceRoots(material),
     host,
     frame,
-    updateNodes: [],
+    updateNodes: reboundUpdateNodes,
     uniformSources: [],
-    flatUniformPlan: { updateNodes: [], readers },
+    flatUniformPlan: { updateNodes: reboundUpdateNodes, readers },
   };
 }
 

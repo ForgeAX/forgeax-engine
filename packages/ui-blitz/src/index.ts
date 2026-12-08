@@ -105,7 +105,7 @@ export interface BlitzUi {
   loadResources(): Promise<void>;
   setCanvasTexture(
     element: Element,
-    texture: { id: number; width: number; height: number } | null,
+    texture: { id: number; width: number; height: number; dynamic?: boolean } | null,
   ): void;
   addFont(bytes: Uint8Array, familyName?: string): void;
   paint(timeMs: number): Uint8Array | null;
@@ -399,18 +399,23 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
       if (
         !(element instanceof UiElement) ||
         element.realm !== dom ||
-        element.localName !== 'canvas'
+        (element.localName !== 'canvas' && element.localName !== 'video')
       )
-        throw new TypeError('Expected a canvas owned by this Blitz document');
+        throw new TypeError('Expected a canvas or video owned by this Blitz document');
       dom.read('canvasTexture', (core) => {
         const native = core as typeof core & {
           set_canvas_texture?: (id: bigint, texture: number, width: number, height: number) => void;
         };
         if (native.set_canvas_texture === undefined)
           throw new Error('Canvas textures require the native GPU painter');
+        const encodedId = texture
+          ? texture.dynamic
+            ? (texture.id | 0x80000000) >>> 0
+            : texture.id >>> 0
+          : 0;
         native.set_canvas_texture(
           element.coreId,
-          texture?.id ?? 0,
+          encodedId,
           texture?.width ?? 0,
           texture?.height ?? 0,
         );

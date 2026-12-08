@@ -973,7 +973,7 @@ describe('Wave 2 & Wave 3 rendering parity fixes (UE 5.8.1 aligned)', () => {
       extraVec4Count: 0,
       fsSurfaceWgsl: '',
     });
-    expect(wgsl).toContain('let cc_dfg = env_approximate_dfg(cc_rough, ndotv);');
+    expect(wgsl).toContain('let cc_dfg = env_approximate_dfg(cc_r, ndotv);');
     expect(wgsl).toContain('let f_cc_v = 0.04 * cc_dfg.x + cc_dfg.y;');
 
     if (!isNativeRenderKernelAvailable()) return;
@@ -1179,7 +1179,7 @@ describe('Wave 2 & Wave 3 rendering parity fixes (UE 5.8.1 aligned)', () => {
       fsSurfaceWgsl: '',
     });
     expect(wgsl).toContain('let q1perp = cross(dpos_dy, geom_n) * frame_sign;');
-    expect(wgsl).toContain('let aniso_tangent = cross(aniso_b, v);');
+    expect(wgsl).toContain('let aniso_tangent = cross(aniso_geom_b, v);');
 
     if (!isNativeRenderKernelAvailable()) return;
     const w = 128;

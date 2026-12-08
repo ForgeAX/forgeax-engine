@@ -1117,6 +1117,13 @@ pub fn kernel_flush(_: u64) -> Result<(), String> {
 
 #[cfg(feature = "render")]
 pub fn kernel_trim_pool_textures(kernel: u64) -> Result<u64, String> {
+    #[cfg(feature = "ui")]
+    for ui_arc in registry().ui_docs.snapshot_values() {
+        let mut guard = ui_arc.lock();
+        if let Ok(doc) = guard.doc_mut() {
+            let _ = doc.clear_transient_caches();
+        }
+    }
     registry()
         .kernels
         .get(kernel)?
@@ -1383,6 +1390,35 @@ pub fn ui_add_font(doc: u64, font_bytes: &[u8], family_name: &str) -> Result<(),
 
 #[cfg(not(feature = "ui"))]
 pub fn ui_add_font(_: u64, _: &[u8], _: &str) -> Result<(), String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+fn deliver_ui_resource_response(
+    guard: &mut UiEntry,
+    id: u32,
+    mut bytes: Vec<u8>,
+) -> Result<(), String> {
+    #[cfg(any(feature = "canvas2d", feature = "codec"))]
+    {
+        let max_dim = guard
+            .doc()
+            .map(|d| d.viewport_width().max(d.viewport_height()).max(2048))
+            .unwrap_or(2048);
+        bytes = cap_oversized_ui_raster_image(bytes, max_dim);
+    }
+    guard.doc_mut()?.resource_response(id, bytes)
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_resource_response(doc: u64, id: u32, bytes: &[u8]) -> Result<(), String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let mut guard = arc.lock();
+    deliver_ui_resource_response(&mut guard, id, bytes.to_vec())
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_resource_response(_: u64, _: u32, _: &[u8]) -> Result<(), String> {
     Err("ui feature disabled".to_owned())
 }
 
@@ -1678,15 +1714,7 @@ pub fn ui_query_json(doc: u64, op: &str, args_json: &str) -> Result<String, Stri
                 .decode(b64)
                 .map_err(|e| format!("invalid resource_response base64: {e}"))?;
             bytes.shrink_to_fit();
-            #[cfg(any(feature = "canvas2d", feature = "codec"))]
-            {
-                let max_dim = guard
-                    .doc()
-                    .map(|d| d.viewport_width().max(d.viewport_height()).max(2048))
-                    .unwrap_or(2048);
-                bytes = cap_oversized_ui_raster_image(bytes, max_dim);
-            }
-            guard.doc_mut()?.resource_response(id, bytes)?;
+            deliver_ui_resource_response(&mut guard, id, bytes)?;
             json!(null)
         }
         "resource_failed" => {
@@ -2000,7 +2028,15 @@ pub fn codec_decode_draco_sync(_: &[u8], _: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(feature = "video")]
 pub fn video_open(path: &str, looping: bool) -> Result<u64, String> {
-    let stream = VideoStream::open(Path::new(path), looping).map_err(|e| e.to_string())?;
+    let direct = Path::new(path);
+    let resolved = if direct.is_file() {
+        direct.to_path_buf()
+    } else if let Some(vfs_file) = io_vfs::resolve_asset_file(path)? {
+        vfs_file
+    } else {
+        return Err(format!("video asset not found: {path}"));
+    };
+    let stream = VideoStream::open(&resolved, looping).map_err(|e| e.to_string())?;
     Ok(registry().videos.insert(VideoEntry {
         stream: Some(stream),
     }))
@@ -2035,6 +2071,65 @@ pub fn video_poll(video: u64, time_ms: f64) -> Result<Vec<u8>, String> {
 #[cfg(not(feature = "video"))]
 pub fn video_poll(_: u64, _: f64) -> Result<Vec<u8>, String> {
     Err("video feature disabled".to_owned())
+}
+
+/// Zero-JS-copy video frame poll: moves the decoded RGBA buffer directly from the Layer 1
+/// video decoder thread into the Layer 1 RenderKernel dynamic texture upload queue without
+/// allocating or copying an 8+ MB JS ArrayBuffer on every frame.
+/// When `tex_id == 0`, allocates an RGBA8Unorm dynamic texture on the kernel first.
+/// Returns empty bytes if no frame is due, or 20 bytes: `[time_ms: f64, width: u32, height: u32, tex_id: u32]`.
+#[cfg(all(feature = "video", feature = "render"))]
+pub fn video_poll_into_texture(
+    video: u64,
+    time_ms: f64,
+    kernel: u64,
+    tex_id: u32,
+    revision: u32,
+) -> Result<Vec<u8>, String> {
+    let frame = {
+        let arc = registry().videos.get(video)?;
+        let mut guard = arc.lock();
+        let stream = guard
+            .stream
+            .as_mut()
+            .ok_or_else(|| "Native video decoder is closed".to_owned())?;
+        stream.poll(time_ms).map_err(|e| e.to_string())?
+    };
+    let Some(frame) = frame else {
+        return Ok(Vec::new());
+    };
+    let k_arc = registry().kernels.get(kernel)?;
+    let k_guard = k_arc.lock();
+    let rt = k_guard.rt()?;
+    let resolved_tex_id = if tex_id == 0 {
+        // TEXTURE_FORMAT_RGBA8_UNORM = 1
+        rt.create_dynamic_texture(frame.width, frame.height, 1)
+            .map_err(|e| e.to_string())?
+    } else {
+        tex_id
+    };
+    let frame_time_ms = frame.time_ms;
+    let width = frame.width;
+    let height = frame.height;
+    rt.upload_dynamic_texture_async(resolved_tex_id, revision, width, height, frame.rgba)
+        .map_err(|e| e.to_string())?;
+    let mut meta = Vec::with_capacity(20);
+    meta.extend_from_slice(&frame_time_ms.to_le_bytes());
+    meta.extend_from_slice(&width.to_le_bytes());
+    meta.extend_from_slice(&height.to_le_bytes());
+    meta.extend_from_slice(&resolved_tex_id.to_le_bytes());
+    Ok(meta)
+}
+
+#[cfg(not(all(feature = "video", feature = "render")))]
+pub fn video_poll_into_texture(
+    _: u64,
+    _: f64,
+    _: u64,
+    _: u32,
+    _: u32,
+) -> Result<Vec<u8>, String> {
+    Err("video or render feature disabled".to_owned())
 }
 
 #[cfg(feature = "video")]

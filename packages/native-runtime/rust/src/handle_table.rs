@@ -128,6 +128,12 @@ impl<T> HandleTable<T> {
         let inner = self.inner.lock();
         inner.slots.iter().filter(|s| s.value.is_some()).count()
     }
+
+    /// Snapshots all live entries without holding the table lock during caller invocation.
+    pub fn snapshot_values(&self) -> Vec<Arc<Mutex<T>>> {
+        let inner = self.inner.lock();
+        inner.slots.iter().filter_map(|s| s.value.clone()).collect()
+    }
 }
 
 #[cfg(test)]

@@ -958,6 +958,7 @@ export class ThreeDirectSceneSink {
     options: {
       readonly shadowMapEnabled: boolean;
       readonly shadowMapAutoUpdate?: boolean | undefined;
+      readonly shadowMapType?: import('three/src/Three.Core.js').ShadowMapType | undefined;
       readonly updateMatrices: boolean;
       readonly cameraMatrixWorld?: ArrayLike<number> | undefined;
       readonly cameraProjectionMatrix?: ArrayLike<number> | undefined;
@@ -1033,6 +1034,7 @@ export class ThreeDirectSceneSink {
       options.skipEnvIrradianceFallback === true,
       this.activeCameraLayerMask,
       this.assets.buildActiveLightsNodeChannelMap(),
+      options.shadowMapType,
     );
     const shadowUpdate = this.computeSyncShadowUpdate(preserveRetainedScene, options);
     const transparentSortInfo =
@@ -1318,6 +1320,7 @@ export class ThreeDirectSceneSink {
     options: {
       readonly shadowMapEnabled: boolean;
       readonly shadowMapAutoUpdate?: boolean | undefined;
+      readonly shadowMapType?: import('three/src/Three.Core.js').ShadowMapType | undefined;
       readonly preserveReflectors?: boolean | undefined;
     },
   ): { readonly skipShadowRender: boolean; readonly forceRevisionBump: boolean } {
@@ -1826,14 +1829,16 @@ export class ThreeDirectSceneSink {
     uvChannel = 0,
   ): DirectMeshEntry | undefined {
     const cached = state.lastMeshEntry;
-    if (
+    const sameInputs =
+      cached !== undefined &&
       state.lastGeometry === geometry &&
-      (state.lastUvChannel ?? 0) === uvChannel &&
-      cached?.lastCheckedEpoch === assetEpoch
-    ) {
+      (state.lastUvChannel ?? 0) === uvChannel;
+    if (sameInputs && cached.lastCheckedEpoch === assetEpoch) {
       return cached;
     }
-    const entry = this.assets.ensureMesh(geometry, false, false, 'triangle-list', false, uvChannel);
+    const entry = sameInputs
+      ? this.assets.validateCachedSingleMeshEntry(cached, geometry, uvChannel)
+      : this.assets.ensureMesh(geometry, false, false, 'triangle-list', false, uvChannel);
     if (entry !== undefined) {
       state.lastGeometry = geometry;
       state.lastUvChannel = uvChannel;
@@ -2005,6 +2010,57 @@ export class ThreeDirectSceneSink {
     );
   }
 
+  private isSteadySingleMeshCandidate(
+    state: TrackedMeshState,
+    mesh: Mesh,
+    geometry: BufferGeometry,
+    threeMat: Material,
+    uvChannel: number,
+  ): boolean {
+    return !(
+      this.meshHasMorphTargets(mesh, geometry) ||
+      (state.lastUvChannel ?? 0) !== uvChannel ||
+      isTwoPassDoubleSideTransparentMaterial(threeMat)
+    );
+  }
+
+  private validateSteadySingleMeshAssets(
+    state: TrackedMeshState,
+    geometry: BufferGeometry,
+    threeMat: Material,
+    uvChannel: number,
+    assetEpoch: number,
+  ): boolean {
+    const meshEntry = state.lastMeshEntry;
+    const matEntry = state.lastMatEntry;
+    if (meshEntry === undefined || matEntry === undefined) return false;
+    if (meshEntry.lastCheckedEpoch !== assetEpoch) {
+      const validatedMesh = this.assets.validateCachedSingleMeshEntry(
+        meshEntry,
+        geometry,
+        uvChannel,
+      );
+      if (validatedMesh === undefined) return false;
+      state.lastMeshEntry = validatedMesh;
+    }
+    if (
+      matEntry.lastCheckedEpoch !== assetEpoch ||
+      matEntry.lastExternalTexVer !== this.assets.externalTextureVersion
+    ) {
+      const validatedMat = this.assets.validateCachedMaterialEntry(
+        matEntry,
+        threeMat,
+        false,
+        'triangle-list',
+        geometry,
+        Boolean(state.lastMirrored),
+      );
+      if (validatedMat === undefined) return false;
+      state.lastMatEntry = validatedMat;
+    }
+    return true;
+  }
+
   private trySyncSteadySingleMesh(
     state: TrackedMeshState,
     mesh: Mesh,
@@ -2015,25 +2071,28 @@ export class ThreeDirectSceneSink {
   ): boolean {
     if (!matrixUnchanged || state.rows.length !== 1) return false;
     const row = state.rows[0];
-    const meshEntry = state.lastMeshEntry;
-    const matEntry = state.lastMatEntry;
     if (
       row === undefined ||
       (row.doubleSidePass ?? 0) !== 0 ||
       state.lastGeometry !== geometry ||
       state.lastMaterial !== threeMat ||
-      meshEntry === undefined ||
-      meshEntry.lastCheckedEpoch !== assetEpoch ||
-      matEntry === undefined ||
-      matEntry.lastCheckedEpoch !== assetEpoch ||
-      matEntry.lastExternalTexVer !== this.assets.externalTextureVersion
+      state.lastMeshEntry === undefined ||
+      state.lastMatEntry === undefined
     ) {
       return false;
     }
+    const uvChannel = readMaterialUvChannel(threeMat);
+    if (!this.isSteadySingleMeshCandidate(state, mesh, geometry, threeMat, uvChannel)) {
+      return false;
+    }
+    if (!this.validateSteadySingleMeshAssets(state, geometry, threeMat, uvChannel, assetEpoch)) {
+      return false;
+    }
+    const meshEntry = state.lastMeshEntry;
+    const matEntry = state.lastMatEntry;
     if (
-      this.meshHasMorphTargets(mesh, geometry) ||
-      (state.lastUvChannel ?? 0) !== readMaterialUvChannel(threeMat) ||
-      isTwoPassDoubleSideTransparentMaterial(threeMat) ||
+      meshEntry === undefined ||
+      matEntry === undefined ||
       !this.steadySingleRowMatches(row, mesh, meshEntry, matEntry, state)
     ) {
       return false;
@@ -3383,6 +3442,66 @@ export class ThreeDirectSceneSink {
     });
   }
 
+  /**
+   * Releases all retained scene-graph references and despawns tracked GPU scene rows so
+   * scene switches (e.g. `locLeave -> trimPoolTextures -> GC`) do not keep the previous
+   * scene's `Object3D` / `Mesh` / `BufferGeometry` / `Material` / `Texture` tree pinned
+   * in JS heap or Rust `RetainedRenderScene` while the next scene loads.
+   * Safe if called mid-session: the next `syncScene()` transparently re-upserts live objects.
+   */
+  clearRetainedScene(): void {
+    this.upserts.length = 0;
+    this.removed.length = 0;
+    this.params.length = 0;
+    this.instancedBatches.length = 0;
+    this.fallbackDraws.length = 0;
+    this.fallbackMatCursor = 0;
+    this.resetTransforms(0);
+    this.hasTransparent = false;
+    this.hasCustomBlend = false;
+    this.skinnedObjectCount = 0;
+    this.nextSkinSlotOffset = 0;
+
+    for (let i = this.liveStates.length - 1; i >= 0; i--) {
+      this.removeTrackedStateAt(i, this.liveStates[i] as TrackedMeshState);
+    }
+    this.stateById.length = 0;
+    this.overflowStates.clear();
+    this.liveStates.length = 0;
+    this.liveObjectCount = 0;
+    this.liveTriangleCount = 0;
+    this.live4BglCount = 0;
+
+    if (this.removed.length > 0) {
+      if (this.renderer.supportsScene4Bgl) {
+        this.commitDeltaIfNeeded([], false);
+      } else {
+        this.sceneSource.updateSyncMeta({
+          hasTransparent: false,
+          skinnedObjectCount: 0,
+          fallbackDraws: this.fallbackDraws,
+        });
+      }
+      this.removed.length = 0;
+    }
+
+    this.transformCache.dispose();
+    this.matrices.clear();
+    this.retainedSceneRoot = undefined;
+    this.lastReflectorScene = undefined;
+    this.activeReflectors.clear();
+    resetCollectedThreeLights(this.collectedLights);
+    this.pendingShadowLights.length = 0;
+    this.deferredSkinnedMeshes.length = 0;
+    this.frameUpdatedSkeletons.clear();
+    this.frameSkinSlots.clear();
+    this.transparentSortPool.length = 0;
+    this.transparentSortScratch.length = 0;
+    this.activeCameraMatrixWorld = undefined;
+    this.activeCameraProjMatrix = undefined;
+    this.activeOverrideMaterial = null;
+  }
+
   dispose(): void {
     this.transformCache.dispose();
     this.params.length = 0;
@@ -3396,6 +3515,11 @@ export class ThreeDirectSceneSink {
     this.deferredSkinnedMeshes.length = 0;
     this.frameUpdatedSkeletons.clear();
     this.frameSkinSlots.clear();
+    this.retainedSceneRoot = undefined;
+    this.lastReflectorScene = undefined;
+    this.activeReflectors.clear();
+    resetCollectedThreeLights(this.collectedLights);
+    this.pendingShadowLights.length = 0;
     this.matrices.clear();
     this.resetTransforms(0);
     this.upserts.length = 0;
@@ -3407,6 +3531,7 @@ export class ThreeDirectSceneSink {
     this.transparentSortScratch.length = 0;
     this.batchedColorScratch = new Float32Array(0);
     this.activeCameraMatrixWorld = undefined;
+    this.activeCameraProjMatrix = undefined;
     this.activeOverrideMaterial = null;
   }
 }

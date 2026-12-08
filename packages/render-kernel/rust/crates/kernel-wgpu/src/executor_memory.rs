@@ -1,0 +1,1043 @@
+//! GPU memory reclamation, transient target trimming, VRAM accounting, shader module budget
+//! enforcement, staging flush drainage, and pipeline prewarm helpers for `WgpuKernelExecutor`.
+
+use super::executor_types::{NativeTex, PsoEntry};
+use super::{
+    apple_autoreleasepool, purge_native_allocator, FrameExecBreakdown, GpuResourceCounts,
+    WgpuKernelExecutor,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use super::MAX_GPU_SUBMISSIONS_IN_FLIGHT;
+use crate::types::{bytes_per_pixel, decode_format_code, NativeKernelError};
+use forgeax_render_kernel_core::planner::{
+    PHYS_BEGIN_RENDER_PASS, PHYS_DISPATCH, PHYS_DISPATCH_INDIRECT, PHYS_DRAW_FULLSCREEN,
+    PHYS_END_RENDER_PASS, PHYS_ENSURE_POOL_TEX, PHYS_RETIRE_POOL_TEX, PHYS_SET_PSO,
+    TEMP_TEXTURE_TAG_BIT,
+};
+use forgeax_render_kernel_core::pso::{
+    PASS_TAG_FORWARD_OPAQUE, PASS_TAG_FORWARD_TRANSPARENT, SURFACE_SWAPCHAIN_HANDLE,
+};
+use std::collections::HashMap;
+
+/// Cap accumulated `wgpu::Queue::write_*` staging buffers during bulk first-frame uploads
+/// (e.g. hundreds of scene textures/meshes before the first render submit) so unified-memory
+/// mobile devices stay well below Jetsam limits while steady-state frames never flush early.
+const UPLOAD_STAGING_FLUSH_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const ACTIVE_UPLOAD_STAGING_FLUSH_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const ACTIVE_UPLOAD_STAGING_FLUSH_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Once destroyed GPU textures/meshes/buffers reach this threshold, trigger a non-blocking
+/// `device.poll(Poll)` so wgpu frees completed deferred-destruction resources promptly instead
+/// of letting scene-leave teardown accumulate until the next frame submit.
+const DESTROY_RECLAIM_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Once cumulative destroyed GPU/upload bytes reach this threshold, ask the OS allocator to
+/// release unused heap pages back to the system (critical on iOS/Android unified memory).
+const DESTROY_PURGE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
+impl WgpuKernelExecutor {
+    #[inline]
+    pub(super) fn poll_device_on(device: &wgpu::Device) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        #[cfg(target_arch = "wasm32")]
+        let _ = device.poll(wgpu::PollType::Poll);
+    }
+
+    #[inline]
+    pub(super) fn poll_device_sync(&self) {
+        Self::poll_device_on(&self.device);
+    }
+
+    #[inline]
+    pub(crate) fn note_staging_write(&mut self, bytes: u64) {
+        self.pending_staging_bytes = self.pending_staging_bytes.saturating_add(bytes);
+        let budget = if self.executed_frame_count == 0 {
+            UPLOAD_STAGING_FLUSH_BUDGET_BYTES
+        } else {
+            ACTIVE_UPLOAD_STAGING_FLUSH_BUDGET_BYTES
+        };
+        if self.pending_staging_bytes >= budget {
+            self.flush_pending_staging();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_destroyed_gpu_bytes(&mut self, bytes: u64) {
+        self.pending_destroy_bytes = self.pending_destroy_bytes.saturating_add(bytes);
+        self.pending_purge_bytes = self.pending_purge_bytes.saturating_add(bytes);
+        if self.pending_destroy_bytes >= DESTROY_RECLAIM_BUDGET_BYTES {
+            self.pending_destroy_bytes = 0;
+            apple_autoreleasepool(|| {
+                let _ = self.device.poll(wgpu::PollType::Poll);
+            });
+        }
+        if self.pending_purge_bytes >= DESTROY_PURGE_BUDGET_BYTES {
+            self.pending_purge_bytes = 0;
+            purge_native_allocator();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn should_sync_drain_before_rt_alloc(
+        pending_destroy_bytes: u64,
+        usage: wgpu::TextureUsages,
+        is_mobile: bool,
+    ) -> bool {
+        is_mobile
+            && pending_destroy_bytes > 0
+            && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+    }
+
+    pub(super) fn drain_pending_destroys_for_rt_alloc(&mut self) {
+        apple_autoreleasepool(|| {
+            self.poll_device_sync();
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        self.in_flight_submissions.clear();
+        self.pending_destroy_bytes = 0;
+        self.pending_purge_bytes = 0;
+        purge_native_allocator();
+    }
+
+    #[inline]
+    pub(crate) fn should_sync_drain_staging(executed_frame_count: u64, is_mobile: bool) -> bool {
+        executed_frame_count == 0 || is_mobile
+    }
+
+    pub(crate) fn flush_pending_staging(&mut self) {
+        if self.pending_staging_bytes == 0 {
+            return;
+        }
+        self.pending_staging_bytes = 0;
+        let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
+        if Self::should_sync_drain_staging(self.executed_frame_count, is_mobile) {
+            // Bulk pre-first-frame upload AND mobile (>=16 MiB) bulk-upload flushes (including
+            // mid-session scene switches such as prison -> miami where executed_frame_count > 0):
+            // drain synchronously and purge allocator caches so unified-memory mobile devices
+            // stay well below Jetsam limits. Steady mobile gameplay uploads << 16 MiB per frame
+            // (reset at each execute_frame), so normal frames stay pipelined.
+            apple_autoreleasepool(|| {
+                self.queue.submit(std::iter::empty());
+                self.poll_device_sync();
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            self.in_flight_submissions.clear();
+            purge_native_allocator();
+            return;
+        }
+        // During active rendering, flush staged copies to the GPU without a full wait_indefinitely
+        // pipeline drain; bound in-flight submissions using the same pipelined fence as frames.
+        let sub_idx = apple_autoreleasepool(|| self.queue.submit(std::iter::empty()));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.in_flight_submissions.push_back(sub_idx);
+            while self.in_flight_submissions.len() > MAX_GPU_SUBMISSIONS_IN_FLIGHT {
+                if let Some(oldest) = self.in_flight_submissions.pop_front() {
+                    apple_autoreleasepool(|| {
+                        let _ = self.device.poll(wgpu::PollType::Wait {
+                            submission_index: Some(oldest),
+                            timeout: None,
+                        });
+                    });
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = sub_idx;
+    }
+
+    pub(crate) fn estimate_texture_vram_bytes(
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        mip_level_count: u32,
+        array_layer_count: u32,
+        is_3d: bool,
+    ) -> u64 {
+        let (bw, bh) = format.block_dimensions();
+        let bw = bw.max(1) as u64;
+        let bh = bh.max(1) as u64;
+        let block_bytes = format
+            .block_copy_size(None)
+            .unwrap_or_else(|| bytes_per_pixel(format)) as u64;
+        let samples = samples.max(1) as u64;
+        let mips = mip_level_count.max(1);
+        let layers = array_layer_count.max(1);
+        let mut total = 0u64;
+        for mip in 0..mips {
+            let mw = (width >> mip).max(1) as u64;
+            let mh = (height >> mip).max(1) as u64;
+            let depth_or_layers = if is_3d {
+                (layers >> mip).max(1) as u64
+            } else {
+                layers as u64
+            };
+            let blocks_x = mw.div_ceil(bw);
+            let blocks_y = mh.div_ceil(bh);
+            let mip_bytes = blocks_x
+                .saturating_mul(blocks_y)
+                .saturating_mul(block_bytes)
+                .saturating_mul(samples)
+                .saturating_mul(depth_or_layers);
+            total = total.saturating_add(mip_bytes);
+        }
+        total
+    }
+
+    pub(super) fn tex_bytes(t: &NativeTex) -> u64 {
+        Self::estimate_texture_vram_bytes(
+            t.width,
+            t.height,
+            t.format,
+            t.samples,
+            t.mip_level_count,
+            t.array_layer_count,
+            t.is_3d,
+        )
+    }
+
+    /// Counts unique live render/compute pipelines without double-counting `pso_by_slot` lookup
+    /// mirrors or empty `None` entries in the sparse slot vector.
+    pub(crate) fn live_pso_count(&self) -> usize {
+        let shader_psos: usize = self
+            .shaders
+            .values()
+            .map(|s| {
+                usize::from(s.fullscreen_pipeline.is_some())
+                    + usize::from(s.fullscreen_pipeline_msaa.is_some())
+                    + usize::from(s.compute_pipeline.is_some())
+            })
+            .sum();
+        self.pso_by_key.len()
+            + self.pso_by_key_msaa.len()
+            + self.pso_by_key_fmt.len()
+            + shader_psos
+    }
+
+    /// Clears secondary `pso_by_slot` lookup mirrors (rebuilt in O(1) from `pso_by_key` without
+    /// GPU recompilation), removes orphaned PSOs, and on mobile evicts stale scene PSOs that are
+    /// no longer referenced by live materials (e.g. previous-scene PSOs after scene leave) while
+    /// keeping active-scene PSOs hot.
+    pub(crate) fn evict_stale_psos_for_trim(&mut self, is_mobile: bool) -> usize {
+        self.pso_by_slot.clear();
+        self.pso_by_slot.shrink_to_fit();
+        self.pso_by_slot_overflow.clear();
+        self.pso_by_slot_overflow.shrink_to_fit();
+        self.pso_by_slot_msaa.clear();
+        self.pso_by_slot_msaa.shrink_to_fit();
+        self.pso_by_slot_msaa_overflow.clear();
+        self.pso_by_slot_msaa_overflow.shrink_to_fit();
+
+        let before = self.pso_by_key.len()
+            + self.pso_by_key_msaa.len()
+            + self.pso_by_key_fmt.len();
+        let shaders = &self.shaders;
+        if !is_mobile {
+            self.pso_by_key
+                .retain(|k, _| shaders.contains_key(&((k[1] >> 8) & 0x00FF_FFFF)));
+            self.pso_by_key_msaa
+                .retain(|k, _| shaders.contains_key(&((k[1] >> 8) & 0x00FF_FFFF)));
+            self.pso_by_key_fmt
+                .retain(|(k, _, _), _| shaders.contains_key(&((k[1] >> 8) & 0x00FF_FFFF)));
+        } else {
+            const MOBILE_PSO_IDLE_EVICT_FRAMES: u64 = 60;
+            let live_mat_shaders: std::collections::HashSet<u32> = self
+                .materials
+                .values()
+                .map(|m| Self::shader_map_key(m.shader_program_id))
+                .collect();
+            let scene_empty = live_mat_shaders.is_empty();
+            let now = self.executed_frame_count;
+            let keep = |k: &[u32; 4], entry: &PsoEntry| -> bool {
+                let shader_key = (k[1] >> 8) & 0x00FF_FFFF;
+                if !shaders.contains_key(&shader_key) {
+                    return false;
+                }
+                if scene_empty {
+                    return false;
+                }
+                live_mat_shaders.contains(&shader_key)
+                    || now.saturating_sub(entry.last_used_frame()) < MOBILE_PSO_IDLE_EVICT_FRAMES
+            };
+            self.pso_by_key.retain(|k, e| keep(k, e));
+            self.pso_by_key_msaa.retain(|k, e| keep(k, e));
+            self.pso_by_key_fmt.retain(|(k, _, _), e| keep(k, e));
+            if scene_empty {
+                self.pso_by_key.shrink_to_fit();
+                self.pso_by_key_msaa.shrink_to_fit();
+                self.pso_by_key_fmt.shrink_to_fit();
+            }
+        }
+        let after = self.pso_by_key.len()
+            + self.pso_by_key_msaa.len()
+            + self.pso_by_key_fmt.len();
+        before.saturating_sub(after)
+    }
+
+    #[inline]
+    pub(crate) fn should_sync_drain_post_trim_frame(&mut self, is_mobile: bool) -> bool {
+        if is_mobile && self.mobile_post_trim_sync_frames > 0 {
+            self.mobile_post_trim_sync_frames -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn pool_memory_bytes(&self) -> u64 {
+        self.pool_textures.values().map(Self::tex_bytes).sum()
+    }
+
+    pub fn last_exec_breakdown(&self) -> FrameExecBreakdown {
+        self.last_exec_breakdown
+    }
+
+    pub fn gpu_resource_counts(&self) -> GpuResourceCounts {
+        GpuResourceCounts {
+            meshes: self.meshes.values().count() as u32,
+            textures: (self.textures.len() + self.dynamic_textures.len()) as u32,
+            materials: self.materials.values().count() as u32,
+            pool_textures: self.pool_textures.len() as u32,
+            frame_bg_cache_len: self.frame_bg_cache.len() as u32,
+            #[cfg(feature = "vello-gpu")]
+            vello_ui_raster_count: self.vello_ui_raster_count,
+            #[cfg(not(feature = "vello-gpu"))]
+            vello_ui_raster_count: 0,
+        }
+    }
+
+    #[cfg(feature = "vello-gpu")]
+    pub(crate) fn vello_gpu_memory_bytes(&self) -> u64 {
+        let Some(host) = self.vello_gpu_host.as_ref() else {
+            return 0;
+        };
+        let mut total = host.renderer.gpu_memory_bytes();
+        total = total.saturating_add(
+            u64::from(host.width)
+                .saturating_mul(u64::from(host.height))
+                .saturating_mul(4),
+        );
+        if let Some(ref backdrop) = host.backdrop {
+            let ext = backdrop.size();
+            total = total.saturating_add(
+                u64::from(ext.width)
+                    .saturating_mul(u64::from(ext.height))
+                    .saturating_mul(4),
+            );
+        }
+        for (_, _, iw, ih, _) in host.ext_textures.values() {
+            total = total.saturating_add(
+                u64::from(*iw)
+                    .saturating_mul(u64::from(*ih))
+                    .saturating_mul(4),
+            );
+        }
+        total
+    }
+
+    #[cfg(not(feature = "vello-gpu"))]
+    #[inline]
+    pub(crate) fn vello_gpu_memory_bytes(&self) -> u64 {
+        0
+    }
+
+    pub fn gpu_memory_bytes(&self) -> u64 {
+        let mesh_bytes: u64 = self
+            .meshes
+            .values()
+            .map(|m| m.vb.size() + m.ib.as_ref().map_or(0, |b| b.size()))
+            .sum();
+        let tex_bytes: u64 = self.textures.values().map(Self::tex_bytes).sum();
+        let dyn_tex_bytes: u64 = self.dynamic_textures.values().map(Self::tex_bytes).sum();
+        let buf_bytes: u64 = self.buffers.values().map(|b| b.size()).sum();
+        let mat_bytes: u64 = self.materials.values().map(|m| m.uniform_size).sum();
+        let accel_stats = self.scene_accel.stats();
+        let accel_bytes = accel_stats.instance_buffer_bytes + accel_stats.triangle_buffer_bytes;
+        mesh_bytes
+            + tex_bytes
+            + dyn_tex_bytes
+            + buf_bytes
+            + mat_bytes
+            + accel_bytes
+            + self.pool_memory_bytes()
+            + self.vello_gpu_memory_bytes()
+    }
+
+    /// Drops all cached transient render-target pool textures, cached bind groups, idle parsed
+    /// WGSL shader modules (rebuilt lazily on future PSO misses), Vello backdrop/layer/scratch/image
+    /// caches, and unused CPU ray-tracing tables, returning the pool texture bytes freed.
+    pub fn trim_pool_textures(&mut self) -> u64 {
+        apple_autoreleasepool(|| {
+            self.poll_device_sync();
+            let freed = self.pool_memory_bytes();
+            let vello_before = self.vello_gpu_memory_bytes();
+            self.invalidate_frame_bg_cache();
+            if let Some(ref mut s4) = self.scene_4bgl {
+                s4.trim_transient_caches();
+            }
+            for tex in self.pool_textures.values() {
+                tex.texture.destroy();
+            }
+            self.pool_textures.clear();
+            self.frame_uploads.clear_and_destroy();
+            self.frame_binding_sets.clear();
+            self.frame_binding_sets.shrink_to_fit();
+            self.pass_fullscreen_bgs.clear();
+            self.pass_fullscreen_bgs.shrink_to_fit();
+            self.pass_shadow_bgs.clear();
+            self.pass_shadow_bgs.shrink_to_fit();
+            self.pass_custom_bgs.clear();
+            self.pass_custom_bgs.shrink_to_fit();
+            self.pass_compute_bgs.clear();
+            self.pass_compute_bgs.shrink_to_fit();
+            #[cfg(feature = "vello-gpu")]
+            let mut freed_vello_transient = 0u64;
+            #[cfg(not(feature = "vello-gpu"))]
+            let freed_vello_transient = 0u64;
+            #[cfg(feature = "vello-gpu")]
+            {
+                self.ui_backdrop_blur.clear_and_destroy();
+                if let Some(host) = self.vello_gpu_host.as_mut() {
+                    if let Some(old_backdrop) = host.backdrop.take() {
+                        old_backdrop.destroy();
+                    }
+                    host.backdrop_view = None;
+                    host.backdrop_is_empty = false;
+                    for (_, (tex, ..)) in host.ext_textures.drain() {
+                        tex.destroy();
+                    }
+                    freed_vello_transient = host.renderer.trim_transient_textures(&self.device);
+                }
+                if let Some(retained) = self.retained_vello_ui.as_mut() {
+                    for (_, _, _, _, bytes) in &mut retained.ext_images {
+                        *bytes = Vec::new();
+                    }
+                }
+                // If the retained UI frame has not been rasterized yet or relies on live Vello
+                // backdrop re-rasterization against now-cleared ext_textures, recycle it so the
+                // next paint_into_kernel uploads fresh textures cleanly.
+                if self
+                    .retained_vello_ui
+                    .as_ref()
+                    .is_some_and(|ui| {
+                        !self.retained_vello_ui_rasterized
+                            || self.retained_vello_ui_had_live_backdrop
+                            || ui.scene.has_backdrop_filter()
+                    })
+                {
+                    if let Some(old) = self.retained_vello_ui.take() {
+                        let _ = old.recycle_tx.send((old.scene, old.resources));
+                    }
+                    self.retained_vello_ui_rasterized = false;
+                    self.retained_vello_ui_had_live_backdrop = false;
+                }
+            }
+            let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
+            let evicted_psos = self.evict_stale_psos_for_trim(is_mobile);
+            if is_mobile {
+                // Synchronously drain the first 2 frames after trim (e.g. settle frames right
+                // before scene reveal) so unified-memory mobile GPUs do not overlap 2 full TBDR
+                // frames while transient pool/Vello/shadow targets are freshly reallocated.
+                self.mobile_post_trim_sync_frames = 2;
+            }
+            for shader in self.shaders.values_mut() {
+                shader.module = None;
+                shader.fragment_module = None;
+            }
+            self.mipgen_shader = None;
+            self.mipgen_pipelines.clear();
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.scene_accel_ever_used && self.scene_accel.stats().blas_count == 0 {
+                for mesh in self.meshes.values_mut() {
+                    mesh.rt_indices = None;
+                    mesh.rt_face_normals = None;
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(ref mut pc) = self.pipeline_cache {
+                pc.flush_to_disk(false);
+            }
+            self.poll_device_sync();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.in_flight_submissions.clear();
+            self.pending_destroy_bytes = 0;
+            self.pending_purge_bytes = 0;
+            purge_native_allocator();
+            let vello_after = self.vello_gpu_memory_bytes();
+            let freed_vello = vello_before
+                .saturating_sub(vello_after)
+                .max(freed_vello_transient);
+            let mesh_bytes: u64 = self
+                .meshes
+                .values()
+                .map(|m| m.vb.size() + m.ib.as_ref().map_or(0, |b| b.size()))
+                .sum();
+            let tex_bytes: u64 = self.textures.values().map(Self::tex_bytes).sum();
+            let dyn_tex_bytes: u64 = self.dynamic_textures.values().map(Self::tex_bytes).sum();
+            let buf_bytes: u64 = self.buffers.values().map(|b| b.size()).sum();
+            let mat_bytes: u64 = self.materials.values().map(|m| m.uniform_size).sum();
+            let pso_count = self.live_pso_count();
+            let to_mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+            let live_gpu = mesh_bytes
+                .saturating_add(tex_bytes)
+                .saturating_add(dyn_tex_bytes)
+                .saturating_add(buf_bytes)
+                .saturating_add(mat_bytes)
+                .saturating_add(vello_after);
+            let mut top_tex: Vec<(u64, &str, u32, u32, u32)> = self
+                .textures
+                .values()
+                .map(|t| {
+                    (
+                        Self::tex_bytes(t),
+                        t.label.as_deref().unwrap_or("tex"),
+                        t.width,
+                        t.height,
+                        t.array_layer_count,
+                    )
+                })
+                .collect();
+            top_tex.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            top_tex.truncate(3);
+            let top_tex_str = if top_tex.is_empty() {
+                String::new()
+            } else {
+                let parts: Vec<String> = top_tex
+                    .into_iter()
+                    .map(|(b, lbl, w, h, l)| {
+                        if l > 1 {
+                            format!("{lbl}({w}x{h}x{l}):{:.1}M", to_mib(b))
+                        } else {
+                            format!("{lbl}({w}x{h}):{:.1}M", to_mib(b))
+                        }
+                    })
+                    .collect();
+                format!(" top_tex=[{}]", parts.join(", "))
+            };
+            eprintln!(
+                "[kernel-wgpu] trim_pool_textures freed_pool={:.1}MiB freed_vello={:.1}MiB live_gpu={:.1}MiB (mesh={:.1}/{} tex={:.1}/{} dyn={:.1} buf={:.1} mat={:.1} vello={:.1} shaders={} psos={} evicted_psos={}){}",
+                to_mib(freed),
+                to_mib(freed_vello),
+                to_mib(live_gpu),
+                to_mib(mesh_bytes),
+                self.meshes.values().count(),
+                to_mib(tex_bytes),
+                self.textures.len(),
+                to_mib(dyn_tex_bytes),
+                to_mib(buf_bytes),
+                to_mib(mat_bytes),
+                to_mib(vello_after),
+                self.shaders.len(),
+                pso_count,
+                evicted_psos,
+                top_tex_str,
+            );
+            freed
+        })
+    }
+
+    /// Live shader handles occupy distinct 20-bit slots, so masking to 24 bits is collision-free
+    /// across live shaders and prevents silent draw drops when a slot reaches generation >= 16.
+    #[inline]
+    pub(crate) const fn shader_map_key(shader_id: u32) -> u32 {
+        shader_id & 0x00FF_FFFF
+    }
+
+    /// Bounds the number of shaders simultaneously retaining parsed `wgpu::ShaderModule`
+    /// (Naga IR + Metal `MTLLibrary` ~1.5–3 MiB each) so bulk scene shader registrations
+    /// on unified-memory mobile devices never accumulate 100+ modules in RAM before PSOs compile.
+    #[cfg_attr(
+        not(any(target_os = "ios", target_os = "android", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn enforce_live_shader_module_budget(
+        &mut self,
+        max_live: usize,
+        preserve_key: Option<u32>,
+    ) -> usize {
+        let live_count = self.shaders.values().filter(|s| s.module.is_some()).count();
+        if live_count <= max_live {
+            return 0;
+        }
+        let mut to_evict = live_count - max_live;
+        let mut evicted = 0usize;
+        // Phase 1: prefer evicting shaders that have already compiled at least one PSO.
+        for (&k, shader) in self.shaders.iter_mut() {
+            if to_evict == 0 {
+                break;
+            }
+            if preserve_key == Some(k) || !shader.has_compiled_pso || shader.module.is_none() {
+                continue;
+            }
+            shader.module = None;
+            shader.fragment_module = None;
+            to_evict -= 1;
+            evicted += 1;
+        }
+        // Phase 2: if bulk registrations still exceed the budget before PSO compilation,
+        // drop the oldest uncompiled modules (rebuilt lazily on demand from `desc.code`).
+        if to_evict > 0 {
+            let mut candidates: Vec<(u64, u32)> = self
+                .shaders
+                .iter()
+                .filter_map(|(&k, s)| {
+                    if preserve_key == Some(k) || s.module.is_none() {
+                        None
+                    } else {
+                        Some((s.last_module_use_frame, k))
+                    }
+                })
+                .collect();
+            candidates.sort_unstable_by_key(|&(frame, k)| (frame, k));
+            for (_, k) in candidates.into_iter().take(to_evict) {
+                if let Some(shader) = self.shaders.get_mut(&k) {
+                    shader.module = None;
+                    shader.fragment_module = None;
+                    evicted += 1;
+                }
+            }
+        }
+        if evicted > 0 {
+            // Track estimated ~1.5 MiB per reclaimed Naga/MTLLibrary module toward allocator purge.
+            let est_bytes = (evicted as u64).saturating_mul(1_536 * 1024);
+            self.pending_purge_bytes = self.pending_purge_bytes.saturating_add(est_bytes);
+            if evicted >= 4 || self.pending_purge_bytes >= 12 * 1024 * 1024 {
+                self.pending_purge_bytes = 0;
+                apple_autoreleasepool(purge_native_allocator);
+            }
+        }
+        evicted
+    }
+
+    /// Immediately drops the parsed `wgpu::ShaderModule` + Naga/MTLLibrary IR for one shader.
+    #[inline]
+    pub(crate) fn reclaim_shader_module_now(&mut self, shader_id: u32) -> bool {
+        let key = Self::shader_map_key(shader_id);
+        if let Some(shader) = self.shaders.get_mut(&key) {
+            if shader.module.is_some() || shader.fragment_module.is_some() {
+                shader.module = None;
+                shader.fragment_module = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn ensure_shader_module(&mut self, shader_id: u32) -> bool {
+        let key = Self::shader_map_key(shader_id);
+        let (needs_rebuild, raw_label, desc_clone) = {
+            let Some(shader) = self.shaders.get_mut(&key) else {
+                return false;
+            };
+            shader.last_module_use_frame = self.executed_frame_count;
+            if shader.module.is_some() {
+                return true;
+            }
+            let raw_label = shader
+                .desc
+                .label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("kernel.shader.{shader_id}"));
+            (true, raw_label, shader.desc.clone())
+        };
+        if !needs_rebuild {
+            return true;
+        }
+        let module_label = crate::shader_label::sanitize_shader_module_label(&raw_label);
+        let Ok((module, fragment_module)) =
+            self.create_shader_modules_for_desc(&raw_label, module_label.as_ref(), &desc_clone, false)
+        else {
+            return false;
+        };
+        if let Some(shader) = self.shaders.get_mut(&key) {
+            shader.module = Some(module);
+            shader.fragment_module = fragment_module;
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            const MAX_MOBILE_LIVE_SHADER_MODULES: usize = 4;
+            let _ = self.enforce_live_shader_module_budget(
+                MAX_MOBILE_LIVE_SHADER_MODULES,
+                Some(key),
+            );
+        }
+        true
+    }
+
+    /// Reclaims `wgpu::ShaderModule` (and its retained `naga::Module` + validator IR) for
+    /// shaders that have already compiled at least one PSO and have been idle for at least
+    /// `idle_frames`. Shaders registered for off-frustum materials whose first PSO has not yet
+    /// been built stay hot until `trim_pool_textures` to avoid mid-pan WGSL recompilation stalls.
+    pub(crate) fn reclaim_idle_shader_modules_with_window(
+        &mut self,
+        idle_frames: u64,
+        purge_threshold: usize,
+    ) -> usize {
+        let now = self.executed_frame_count;
+        let mut reclaimed = 0usize;
+        for shader in self.shaders.values_mut() {
+            if shader.has_compiled_pso
+                && shader.module.is_some()
+                && now.saturating_sub(shader.last_module_use_frame) >= idle_frames
+            {
+                shader.module = None;
+                shader.fragment_module = None;
+                reclaimed += 1;
+            }
+        }
+        // Amortized OS heap release after reclaiming a batch of Naga IR modules (~1-2 MiB of
+        // small allocations per shader) so macOS/iOS/Android reclaimable pages drop promptly.
+        if reclaimed >= purge_threshold {
+            self.pending_purge_bytes = 0;
+            purge_native_allocator();
+        }
+        reclaimed
+    }
+
+    /// Immediately drops `wgpu::ShaderModule` + Naga/MTLLibrary IR for every shader that already
+    /// compiled at least one PSO (used on mobile after heavy first-frame / scene-load PSO bursts
+    /// so ~100+ shader modules do not coexist with newly built PSOs and RTs under Jetsam).
+    pub(crate) fn reclaim_compiled_shader_modules_now(&mut self) -> usize {
+        self.reclaim_idle_shader_modules_with_window(0, 1)
+    }
+
+    pub(super) fn reclaim_idle_shader_modules(&mut self) {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        const POST_PSO_IDLE_SHADER_MODULE_FRAMES: u64 = 2;
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        const POST_PSO_IDLE_SHADER_MODULE_FRAMES: u64 = 60;
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        const PURGE_THRESHOLD: usize = 2;
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        const PURGE_THRESHOLD: usize = 8;
+        let _ = self.reclaim_idle_shader_modules_with_window(
+            POST_PSO_IDLE_SHADER_MODULE_FRAMES,
+            PURGE_THRESHOLD,
+        );
+    }
+
+    /// Pre-scans `PHYS_ENSURE_POOL_TEX` and `PHYS_RETIRE_POOL_TEX` before frame encoding so
+    /// resolution / format transitions (e.g. dynamic renderScale 0.90 -> 0.80 or window resize)
+    /// destroy all replaced/retired old pool textures, clear referencing bind groups, and drain
+    /// in-flight GPU work BEFORE allocating the new-resolution render targets (eliminating the
+    /// transient 2x RT memory peak). Steady frames with unchanged pool specs do zero allocations
+    /// and zero GPU synchronization.
+    pub(crate) fn pre_reclaim_resizing_pool_textures(&mut self, phys_cmds: &[u32]) -> (usize, u64) {
+        if self.pool_textures.is_empty() || phys_cmds.is_empty() {
+            return (0, 0);
+        }
+        let mut stale_slots: Vec<u32> = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < phys_cmds.len() {
+            let hdr = phys_cmds[cursor];
+            let opcode = (hdr & 0xFFFF) as u16;
+            let word_len = (hdr >> 16) as usize;
+            if word_len == 0 || cursor + word_len > phys_cmds.len() {
+                break;
+            }
+            if opcode == PHYS_ENSURE_POOL_TEX && word_len >= 7 {
+                let slot_id = phys_cmds[cursor + 1];
+                if let Some(existing) = self.pool_textures.get(&slot_id) {
+                    let fsd = phys_cmds[cursor + 2];
+                    let format = decode_format_code((fsd & 0xFF) as u8);
+                    let is_3d = ((fsd >> 24) & 1) != 0;
+                    let samples = if is_3d { 1 } else { ((fsd >> 8) & 0xFF).max(1) };
+                    let width = phys_cmds[cursor + 3].max(1);
+                    let height = phys_cmds[cursor + 4].max(1);
+                    let layers = (phys_cmds[cursor + 5] & 0xFFFF).max(1);
+                    let mips = ((phys_cmds[cursor + 5] >> 16) & 0xFFFF).max(1);
+                    if existing.width != width
+                        || existing.height != height
+                        || existing.format != format
+                        || existing.samples != samples
+                        || existing.mip_level_count != mips
+                        || existing.array_layer_count != layers
+                        || existing.is_3d != is_3d
+                    {
+                        stale_slots.push(slot_id);
+                    }
+                }
+            } else if opcode == PHYS_RETIRE_POOL_TEX && word_len >= 2 {
+                let slot_id = phys_cmds[cursor + 1];
+                if self.pool_textures.contains_key(&slot_id) {
+                    stale_slots.push(slot_id);
+                }
+            }
+            cursor += word_len;
+        }
+        if stale_slots.is_empty() {
+            return (0, 0);
+        }
+        self.invalidate_frame_bg_cache();
+        if let Some(ref mut s4) = self.scene_4bgl {
+            s4.invalidate_shadow_bgs();
+        }
+        let mut reclaimed_count = 0usize;
+        let mut freed_bytes = 0u64;
+        for slot_id in stale_slots {
+            if let Some(old) = self.pool_textures.remove(&slot_id) {
+                let bytes = Self::tex_bytes(&old);
+                old.texture.destroy();
+                drop(old);
+                reclaimed_count += 1;
+                freed_bytes = freed_bytes.saturating_add(bytes);
+            }
+        }
+        const SYNC_DRAIN_RESIZE_BYTES: u64 = 4 * 1024 * 1024;
+        let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
+        if freed_bytes >= SYNC_DRAIN_RESIZE_BYTES || (is_mobile && reclaimed_count > 0) {
+            apple_autoreleasepool(|| {
+                self.poll_device_sync();
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            self.in_flight_submissions.clear();
+            self.pending_destroy_bytes = 0;
+            self.pending_purge_bytes = 0;
+            purge_native_allocator();
+        } else if freed_bytes > 0 {
+            self.note_destroyed_gpu_bytes(freed_bytes);
+        }
+        (reclaimed_count, freed_bytes)
+    }
+
+    /// Pre-warms every pipeline referenced inside a physical command stream so the
+    /// render/compute pass recording borrows `self` immutably with zero borrow conflicts.
+    pub(super) fn prewarm_stream_pipelines(
+        &mut self,
+        phys_cmds: &[u32],
+    ) -> Result<(), NativeKernelError> {
+        let eager_reclaim = cfg!(any(target_os = "ios", target_os = "android"));
+        self.prewarm_stream_pipelines_with_reclaim(phys_cmds, eager_reclaim)
+    }
+
+    /// Scans `phys_cmds[start..]` and counts how many pipeline-using commands reference each
+    /// 24-bit `shader_key`. Invoked lazily ONLY on cold/first frames when a mobile PSO burst
+    /// actually compiles a new pipeline so steady frames do zero allocations.
+    fn count_remaining_stream_shader_uses(phys_cmds: &[u32], start: usize) -> HashMap<u32, u32> {
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        let mut c = start;
+        while c < phys_cmds.len() {
+            let hdr = phys_cmds[c];
+            let op = (hdr & 0xFFFF) as u16;
+            let wl = (hdr >> 16) as usize;
+            if wl == 0 || c + wl > phys_cmds.len() {
+                break;
+            }
+            let shader_key = match op {
+                PHYS_SET_PSO if wl >= 6 => Some((phys_cmds[c + 2] >> 8) & 0x00FF_FFFF),
+                PHYS_DRAW_FULLSCREEN if wl >= 3 => Some(Self::shader_map_key(phys_cmds[c + 1])),
+                PHYS_DISPATCH | PHYS_DISPATCH_INDIRECT if wl >= 3 => {
+                    Some(Self::shader_map_key(phys_cmds[c + 1]))
+                }
+                _ => None,
+            };
+            if let Some(sk) = shader_key {
+                *counts.entry(sk).or_insert(0) += 1;
+            }
+            c += wl;
+        }
+        counts
+    }
+
+    pub(crate) fn prewarm_stream_pipelines_with_reclaim(
+        &mut self,
+        phys_cmds: &[u32],
+        eager_reclaim: bool,
+    ) -> Result<(), NativeKernelError> {
+        let mut cursor = 0usize;
+        let mut active_sample_count: u32 = 1;
+        let mut active_color_formats: Vec<wgpu::TextureFormat> = Vec::new();
+        let mut pool_samples: HashMap<u32, u32> = HashMap::new();
+        let mut pool_formats: HashMap<u32, wgpu::TextureFormat> = HashMap::new();
+        let mut remaining_shader_uses: Option<HashMap<u32, u32>> = None;
+        let mut compiled_in_stream: u32 = 0;
+        while cursor < phys_cmds.len() {
+            let hdr = phys_cmds[cursor];
+            let opcode = (hdr & 0xFFFF) as u16;
+            let word_len = (hdr >> 16) as usize;
+            if word_len == 0 || cursor + word_len > phys_cmds.len() {
+                return Err(NativeKernelError::MalformedPhysicalStream(
+                    "invalid word length during pipeline prewarm".to_owned(),
+                ));
+            }
+            let mut compiled_shader_key: Option<u32> = None;
+            let mut visited_shader_key: Option<u32> = None;
+            match opcode {
+                PHYS_ENSURE_POOL_TEX if word_len >= 3 => {
+                    let slot_id = phys_cmds[cursor + 1];
+                    let fsd = phys_cmds[cursor + 2];
+                    let format = decode_format_code((fsd & 0xFF) as u8);
+                    let samples = ((fsd >> 8) & 0xFF).max(1);
+                    pool_samples.insert(slot_id, samples);
+                    pool_formats.insert(slot_id, format);
+                }
+                PHYS_BEGIN_RENDER_PASS if word_len >= 3 => {
+                    let color_count = (phys_cmds[cursor + 2] & 0xFF) as usize;
+                    let has_depth = ((phys_cmds[cursor + 2] >> 8) & 1) != 0;
+                    let probe_handle = if color_count > 0 && cursor + 3 < phys_cmds.len() {
+                        Some(phys_cmds[cursor + 3])
+                    } else if has_depth && cursor + 3 + color_count * 8 < phys_cmds.len() {
+                        Some(phys_cmds[cursor + 3 + color_count * 8])
+                    } else {
+                        None
+                    };
+                    let samples = probe_handle
+                        .and_then(|h| {
+                            if h == SURFACE_SWAPCHAIN_HANDLE {
+                                Some(1)
+                            } else if (h & TEMP_TEXTURE_TAG_BIT) != 0 {
+                                let slot = h & !TEMP_TEXTURE_TAG_BIT;
+                                pool_samples
+                                    .get(&slot)
+                                    .copied()
+                                    .or_else(|| self.pool_textures.get(&slot).map(|t| t.samples))
+                            } else {
+                                self.resolve_tex(h).map(|t| t.samples)
+                            }
+                        })
+                        .unwrap_or(1);
+                    active_sample_count = if samples > 1 { 4 } else { 1 };
+                    active_color_formats.clear();
+                    let mut all_resolved = color_count > 0;
+                    for c in 0..color_count {
+                        let base = cursor + 3 + c * 8;
+                        if base >= phys_cmds.len() {
+                            all_resolved = false;
+                            break;
+                        }
+                        let h = phys_cmds[base];
+                        let fmt = if h == SURFACE_SWAPCHAIN_HANDLE {
+                            Some(
+                                self.surface
+                                    .as_ref()
+                                    .map(|s| s.format)
+                                    .unwrap_or(wgpu::TextureFormat::Rgba8Unorm),
+                            )
+                        } else if (h & TEMP_TEXTURE_TAG_BIT) != 0 {
+                            let slot = h & !TEMP_TEXTURE_TAG_BIT;
+                            pool_formats
+                                .get(&slot)
+                                .copied()
+                                .or_else(|| self.pool_textures.get(&slot).map(|t| t.format))
+                        } else {
+                            self.resolve_tex(h).map(|t| t.format)
+                        };
+                        if let Some(f) = fmt {
+                            active_color_formats.push(f);
+                        } else {
+                            all_resolved = false;
+                        }
+                    }
+                    if !all_resolved {
+                        active_color_formats.clear();
+                    }
+                }
+                PHYS_END_RENDER_PASS => {
+                    active_sample_count = 1;
+                    active_color_formats.clear();
+                }
+                PHYS_SET_PSO if word_len >= 6 => {
+                    if !active_color_formats.is_empty() {
+                        let pass_tag = (phys_cmds[cursor + 1] & 0xFF) as u8;
+                        let pass_att_id = ((phys_cmds[cursor + 1] >> 8) & 0xFFFF) as u16;
+                        let target_samples = if active_sample_count > 1 { 4 } else { 1 };
+                        let slot_opt = match pass_tag {
+                            PASS_TAG_FORWARD_OPAQUE => Some(&mut self.observed_opaque_pass),
+                            PASS_TAG_FORWARD_TRANSPARENT => {
+                                Some(&mut self.observed_transparent_pass)
+                            }
+                            _ => None,
+                        };
+                        if let Some(slot) = slot_opt {
+                            let changed = match slot.as_ref() {
+                                Some((id, s, fmts)) => {
+                                    *id != pass_att_id
+                                        || *s != target_samples
+                                        || fmts.as_slice() != active_color_formats.as_slice()
+                                }
+                                None => true,
+                            };
+                            if changed {
+                                *slot =
+                                    Some((pass_att_id, target_samples, active_color_formats.clone()));
+                                self.last_prewarmed_resource_gen = 0;
+                            }
+                        }
+                    }
+                    let sk = (phys_cmds[cursor + 2] >> 8) & 0x00FF_FFFF;
+                    visited_shader_key = Some(sk);
+                    let before = self.compiled_psos_this_frame;
+                    self.ensure_render_pipeline(
+                        phys_cmds[cursor + 1],
+                        phys_cmds[cursor + 2],
+                        phys_cmds[cursor + 3],
+                        phys_cmds[cursor + 4],
+                        phys_cmds[cursor + 5],
+                        active_sample_count,
+                        &active_color_formats,
+                    );
+                    if self.compiled_psos_this_frame > before {
+                        compiled_shader_key = Some(sk);
+                    }
+                }
+                PHYS_DRAW_FULLSCREEN if word_len >= 3 => {
+                    let sk = Self::shader_map_key(phys_cmds[cursor + 1]);
+                    visited_shader_key = Some(sk);
+                    let before = self.compiled_psos_this_frame;
+                    self.ensure_fullscreen_pipeline(phys_cmds[cursor + 1], active_sample_count);
+                    if self.compiled_psos_this_frame > before {
+                        compiled_shader_key = Some(sk);
+                    }
+                }
+                PHYS_DISPATCH | PHYS_DISPATCH_INDIRECT if word_len >= 3 => {
+                    let sk = Self::shader_map_key(phys_cmds[cursor + 1]);
+                    visited_shader_key = Some(sk);
+                    let before = self.compiled_psos_this_frame;
+                    self.ensure_compute_pipeline(phys_cmds[cursor + 1]);
+                    if self.compiled_psos_this_frame > before {
+                        compiled_shader_key = Some(sk);
+                    }
+                }
+                _ => {}
+            }
+            if eager_reclaim {
+                if let Some(ref mut counts) = remaining_shader_uses {
+                    if let Some(sk) = visited_shader_key {
+                        if let Some(rem) = counts.get_mut(&sk) {
+                            *rem = rem.saturating_sub(1);
+                            if *rem == 0 {
+                                let _ = self.reclaim_shader_module_now(sk);
+                            }
+                        }
+                    }
+                }
+                if let Some(sk) = compiled_shader_key {
+                    compiled_in_stream = compiled_in_stream.saturating_add(1);
+                    if remaining_shader_uses.is_none() {
+                        let counts =
+                            Self::count_remaining_stream_shader_uses(phys_cmds, cursor + word_len);
+                        if counts.get(&sk).copied().unwrap_or(0) == 0 {
+                            let _ = self.reclaim_shader_module_now(sk);
+                        }
+                        remaining_shader_uses = Some(counts);
+                    }
+                    if compiled_in_stream % 4 == 0 {
+                        self.pending_purge_bytes = 0;
+                        apple_autoreleasepool(purge_native_allocator);
+                    }
+                }
+            }
+            cursor += word_len;
+        }
+        if eager_reclaim && compiled_in_stream > 0 {
+            let _ = self.reclaim_compiled_shader_modules_now();
+        }
+        Ok(())
+    }
+}

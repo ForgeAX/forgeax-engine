@@ -252,7 +252,10 @@ export function packFallbackSceneUniform(
     out[63] = shadow.shadowLight?.shadowNormalBias ?? 0.04;
     out[64] = 1.0;
     out[65] = shadow.shadowLight?.shadowIntensity ?? 1.0;
-    out[66] = shadow.shadowLight?.shadowFilter ?? 0;
+    const filterFlags =
+      ((shadow.shadowLight?.shadowFilter ?? 0) & 0xf) |
+      (shadow.shadowLight?.shadowBiasMode === 'constant' ? 16 : 0);
+    out[66] = filterFlags;
   } else {
     out[44] = 1;
     out[49] = 1;

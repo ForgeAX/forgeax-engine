@@ -97,16 +97,6 @@ function writeCubemapFaceDir(face: number, u: number, v: number, out: Float64Arr
   }
 }
 
-function radicalInverseVdC(bits: number): number {
-  let b = bits >>> 0;
-  b = ((b << 16) | (b >>> 16)) >>> 0;
-  b = (((b & 0x55555555) << 1) | ((b & 0xaaaaaaaa) >>> 1)) >>> 0;
-  b = (((b & 0x33333333) << 2) | ((b & 0xcccccccc) >>> 2)) >>> 0;
-  b = (((b & 0x0f0f0f0f) << 4) | ((b & 0xf0f0f0f0) >>> 4)) >>> 0;
-  b = (((b & 0x00ff00ff) << 8) | ((b & 0xff00ff00) >>> 8)) >>> 0;
-  return b * 2.3283064365386963e-10;
-}
-
 interface CubeMipLevel {
   readonly size: number;
   readonly rgb: Float32Array;
@@ -308,52 +298,68 @@ function accumulateLevelBilinear(
     (rgb[i11 + 2] as number) * w11;
 }
 
-function buildGgxSampleTable(
+function buildGgxPolarTable(
   roughness: number,
-  sampleCount: number,
+  nRings: number,
+  nPhi: number,
   baseSize: number,
   maxLod: number,
 ): GgxSampleTable {
+  // Cauchy-angle polar GGX quadrature (tan(theta_h) = a * tan(psi), psi in (0, atan(1/a))):
+  // spans the full [0, 90 deg] upper hemisphere without Hammersley heavy-tail truncation
+  // while placing 50% of radial rings inside the core lobe (theta_h <= atan(a)).
+  // Analytical GGX Jacobian: D(H) * (N.L) * sin(theta_L) dtheta_L = (2/pi) * sin(2*psi) * (N.L) dpsi.
   const saTexel = (4 * PI) / (6 * baseSize * baseSize);
-  const a = roughness * roughness;
-  const a2 = a * a;
-  const lxLocal = new Float32Array(sampleCount);
-  const lyLocal = new Float32Array(sampleCount);
-  const lzLocal = new Float32Array(sampleCount);
-  const l0Arr = new Int32Array(sampleCount);
-  const l1Arr = new Int32Array(sampleCount);
-  const w0Arr = new Float32Array(sampleCount);
-  const w1Arr = new Float32Array(sampleCount);
+  const a = Math.max(roughness * roughness, 1e-4);
+  const psiMax = Math.atan(1 / a);
+  const dPsi = psiMax / nRings;
+  const dPhi = TWO_PI / nPhi;
+  const totalSamples = nRings * nPhi;
+  const lxLocal = new Float32Array(totalSamples);
+  const lyLocal = new Float32Array(totalSamples);
+  const lzLocal = new Float32Array(totalSamples);
+  const l0Arr = new Int32Array(totalSamples);
+  const l1Arr = new Int32Array(totalSamples);
+  const w0Arr = new Float32Array(totalSamples);
+  const w1Arr = new Float32Array(totalSamples);
   let count = 0;
   let wSum = 0;
-  for (let i = 0; i < sampleCount; i++) {
-    // Heitz VNDF direct reflection sampling (V = N) matching Three.js r187 PMREMGenerator.
-    const xi0 = i / sampleCount;
-    const xi1 = radicalInverseVdC(i);
-    const invQ = 1 / Math.max(1 - xi0 + a2 * xi0, 1e-6);
-    const nDotL = (1 - xi0 - a2 * xi0) * invQ;
-    if (nDotL <= 0) continue;
-    const phi = TWO_PI * xi1;
-    const sinTheta = 2 * a * Math.sqrt(Math.max(xi0 * (1 - xi0), 0)) * invQ;
-    lxLocal[count] = Math.cos(phi) * sinTheta;
-    lyLocal[count] = Math.sin(phi) * sinTheta;
-    lzLocal[count] = nDotL;
-    const dGgx = 1 / Math.max(PI * a2 * invQ * invQ, 1e-7);
-    const pdf = dGgx * 0.25 + 1e-6;
-    const saSample = 1 / (sampleCount * pdf);
+  for (let r = 0; r < nRings; r++) {
+    const psi = (r + 0.5) * dPsi;
+    const tanPsi = Math.tan(psi);
+    const sec2Psi = 1 + tanPsi * tanPsi;
+    const tanH = a * tanPsi;
+    const t2 = tanH * tanH;
+    const inv = 1 / (1 + t2);
+    const nDotL = (1 - t2) * inv;
+    if (nDotL <= 1e-6) continue;
+    const sinL = 2 * tanH * inv;
+    const ringWeight = Math.sin(2 * psi) * nDotL;
+    const saSample = Math.max(dPhi * dPsi * (4 * a * a * tanPsi * sec2Psi) * inv * inv, 1e-9);
     const lod = Math.max(0, 0.5 * Math.log2(saSample / saTexel));
     const cLod = lod <= 0 ? 0 : lod >= maxLod ? maxLod : lod;
     const l0 = cLod | 0;
     const l1 = l0 < maxLod ? l0 + 1 : maxLod;
     const frac = cLod - l0;
-    const blend = l1 !== l0 && frac > 0.12 && frac < 0.88;
-    const pickL = !blend && frac >= 0.88 ? l1 : l0;
-    l0Arr[count] = blend ? l0 : pickL;
-    l1Arr[count] = blend ? l1 : -1;
-    w0Arr[count] = blend ? nDotL * (1 - frac) : nDotL;
-    w1Arr[count] = blend ? nDotL * frac : 0;
-    wSum += nDotL;
-    count++;
+    const blend = l1 !== l0 && frac > 0.05 && frac < 0.95;
+    const pickL = !blend && frac >= 0.95 ? l1 : l0;
+    const rl0 = blend ? l0 : pickL;
+    const rl1 = blend ? l1 : -1;
+    const rw0 = blend ? ringWeight * (1 - frac) : ringWeight;
+    const rw1 = blend ? ringWeight * frac : 0;
+    const phiOff = (r & 1) !== 0 ? 0.5 * dPhi : 0;
+    for (let p = 0; p < nPhi; p++) {
+      const phi = p * dPhi + phiOff;
+      lxLocal[count] = Math.cos(phi) * sinL;
+      lyLocal[count] = Math.sin(phi) * sinL;
+      lzLocal[count] = nDotL;
+      l0Arr[count] = rl0;
+      l1Arr[count] = rl1;
+      w0Arr[count] = rw0;
+      w1Arr[count] = rw1;
+      wSum += ringWeight;
+      count++;
+    }
   }
   return {
     count,
@@ -428,12 +434,13 @@ function convolveGgxMip(
   pyramid: readonly CubeMipLevel[],
   dstSize: number,
   roughness: number,
-  sampleCount: number,
+  nRings: number,
+  nPhi: number,
   dstHalf: Uint16Array,
   dstHalfOffset: number,
 ): void {
   const baseSize = (pyramid[0] as CubeMipLevel).size;
-  const table = buildGgxSampleTable(roughness, sampleCount, baseSize, pyramid.length - 1);
+  const table = buildGgxPolarTable(roughness, nRings, nPhi, baseSize, pyramid.length - 1);
   const invSize = 2 / dstSize;
   const faceHalfStride = dstSize * dstSize * 4;
   const scratch = new Float64Array(6);
@@ -673,21 +680,26 @@ function prefilterSanitizedCubemapRgb(
   const pairedSource = buildPairedCubeSource(pairedSrcMip);
 
   // Specular GGX mips 1 .. specMaxMip:
-  // Exact inverse of UE quadratic mip mapping t = r * (1.7 - 0.7 * r) used in shaders.ts:
-  //   r(t) = (1.7 - sqrt(2.89 - 2.8 * t)) / 1.4
-  // - Sharp mips (r < 0.30): filtered VNDF importance sampling (48-64 samples) with smooth ONB.
-  // - Mid/rough mips (r >= 0.30): deterministic paired solid-angle GGX integration over 16x16 source
-  //   (eliminates Hammersley undersampling clouds/blotches at r=0.34..0.43, tangent-frame seams,
-  //   and face-edge clamping).
+  // Exact inverse of cubic mip mapping t = 1 - (1 - r)^3 used in shaders.ts:
+  //   r(t) = 1 - cbrt(1 - t)
+  // Compresses low-roughness mip 0->1 span (r_mip1 = 0.091 at dim=128, 0.072 at dim=256)
+  // without extra cubemap VRAM.
+  // - Sharp mips (r < 0.30): Cauchy-angle polar GGX quadrature covering full [0, 90 deg] tail.
+  // - Mid/rough mips (r >= 0.30): deterministic paired solid-angle GGX integration over 16x16 source.
   for (let m = 1; m <= specMaxMip; m++) {
     const mSize = mipSizes[m] as number;
     const t = specMaxMip > 0 ? m / specMaxMip : 1;
+    // Exact inverse of UE 5.8.1 ComputeReflectionCaptureMipFromRoughness t = r * (1.7 - 0.7 * r):
+    //   r(t) = (1.7 - sqrt(2.89 - 2.8 * t)) / 1.4
+    // At dim=128 (specMaxMip=4): r_mip = [0.000, 0.157, 0.343, 0.579, 1.000].
+    // At dim=256 (specMaxMip=5): r_mip = [0.000, 0.124, 0.264, 0.427, 0.635, 1.000].
     const roughness = t >= 1 ? 1 : (1.7 - Math.sqrt(Math.max(2.89 - 2.8 * t, 0))) / 1.4;
     if (roughness >= 0.3) {
       convolveGgxSolidAngleMip(pairedSource, mSize, roughness, outU16, mipOffsets[m] as number);
     } else {
-      const samples = mSize >= 64 ? 48 : 64;
-      convolveGgxMip(pyramid, mSize, roughness, samples, outU16, mipOffsets[m] as number);
+      const nRings = roughness < 0.15 ? 10 : 12;
+      const nPhi = 12;
+      convolveGgxMip(pyramid, mSize, roughness, nRings, nPhi, outU16, mipOffsets[m] as number);
     }
   }
 

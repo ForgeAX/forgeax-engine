@@ -478,6 +478,15 @@ fn yuv_coeffs(color: YuvColor) -> YuvCoeffs {
     }
 }
 
+#[inline(always)]
+fn write_yuv_pixel(y: u8, r_off: i32, g_off: i32, b_off: i32, c: &YuvCoeffs, dst: &mut [u8]) {
+    let y_val = (i32::from(y) - c.y_offset) * c.cy + 32768;
+    dst[0] = ((y_val + r_off) >> 16).clamp(0, 255) as u8;
+    dst[1] = ((y_val + g_off) >> 16).clamp(0, 255) as u8;
+    dst[2] = ((y_val + b_off) >> 16).clamp(0, 255) as u8;
+    dst[3] = 255;
+}
+
 fn write_yuv420_planes_to_rgba8(
     y_plane: &[u8],
     u_plane: &[u8],
@@ -489,23 +498,65 @@ fn write_yuv420_planes_to_rgba8(
 ) {
     let (width, height) = dim;
     let c = yuv_coeffs(color);
-    for row in 0..height {
+    let pairs_w = width / 2;
+    let pairs_h = height / 2;
+    let row_bytes = width * 4;
+
+    // Process 2x2 luma blocks sharing a single chroma sample to cut chroma loads and multiplies 4x.
+    for row_pair in 0..pairs_h {
+        let row0 = row_pair * 2;
+        let row1 = row0 + 1;
+        let y_row0 = &y_plane[row0 * strides.0..row0 * strides.0 + width];
+        let y_row1 = &y_plane[row1 * strides.0..row1 * strides.0 + width];
+        let u_row = &u_plane[row_pair * strides.1..row_pair * strides.1 + (width + 1) / 2];
+        let v_row = &v_plane[row_pair * strides.2..row_pair * strides.2 + (width + 1) / 2];
+        let (dst_row0, dst_row1) = target[row0 * row_bytes..(row1 + 1) * row_bytes].split_at_mut(row_bytes);
+
+        for (col_pair, ((dst0, dst1), (y0, y1))) in dst_row0[..pairs_w * 8]
+            .chunks_exact_mut(8)
+            .zip(dst_row1[..pairs_w * 8].chunks_exact_mut(8))
+            .zip(y_row0[..pairs_w * 2].chunks_exact(2).zip(y_row1[..pairs_w * 2].chunks_exact(2)))
+            .enumerate()
+        {
+            let u_val = i32::from(u_row[col_pair]) - 128;
+            let v_val = i32::from(v_row[col_pair]) - 128;
+            let r_off = c.crv * v_val;
+            let g_off = c.cgu * u_val + c.cgv * v_val;
+            let b_off = c.cbu * u_val;
+
+            write_yuv_pixel(y0[0], r_off, g_off, b_off, &c, &mut dst0[0..4]);
+            write_yuv_pixel(y0[1], r_off, g_off, b_off, &c, &mut dst0[4..8]);
+            write_yuv_pixel(y1[0], r_off, g_off, b_off, &c, &mut dst1[0..4]);
+            write_yuv_pixel(y1[1], r_off, g_off, b_off, &c, &mut dst1[4..8]);
+        }
+
+        if width & 1 == 1 {
+            let col = width - 1;
+            let u_val = i32::from(u_row[pairs_w]) - 128;
+            let v_val = i32::from(v_row[pairs_w]) - 128;
+            let r_off = c.crv * v_val;
+            let g_off = c.cgu * u_val + c.cgv * v_val;
+            let b_off = c.cbu * u_val;
+            let px = col * 4;
+            write_yuv_pixel(y_row0[col], r_off, g_off, b_off, &c, &mut dst_row0[px..px + 4]);
+            write_yuv_pixel(y_row1[col], r_off, g_off, b_off, &c, &mut dst_row1[px..px + 4]);
+        }
+    }
+
+    if height & 1 == 1 {
+        let row = height - 1;
         let y_row = &y_plane[row * strides.0..row * strides.0 + width];
         let u_row = &u_plane[(row >> 1) * strides.1..];
         let v_row = &v_plane[(row >> 1) * strides.2..];
-        let dst_row = &mut target[row * width * 4..(row + 1) * width * 4];
+        let dst_row = &mut target[row * row_bytes..(row + 1) * row_bytes];
         for col in 0..width {
-            let y_val = (i32::from(y_row[col]) - c.y_offset) * c.cy + 32768;
             let u_val = i32::from(u_row[col >> 1]) - 128;
             let v_val = i32::from(v_row[col >> 1]) - 128;
-            let r = ((y_val + c.crv * v_val) >> 16).clamp(0, 255) as u8;
-            let g = ((y_val + c.cgu * u_val + c.cgv * v_val) >> 16).clamp(0, 255) as u8;
-            let b = ((y_val + c.cbu * u_val) >> 16).clamp(0, 255) as u8;
+            let r_off = c.crv * v_val;
+            let g_off = c.cgu * u_val + c.cgv * v_val;
+            let b_off = c.cbu * u_val;
             let px = col * 4;
-            dst_row[px] = r;
-            dst_row[px + 1] = g;
-            dst_row[px + 2] = b;
-            dst_row[px + 3] = 255;
+            write_yuv_pixel(y_row[col], r_off, g_off, b_off, &c, &mut dst_row[px..px + 4]);
         }
     }
 }
@@ -768,5 +819,14 @@ mod tests {
         assert_eq!(out, [0, 0, 0, 255]);
         write_yuv420_planes_to_rgba8(&[255], &[128], &[128], (1, 1), (1, 1, 1), bt709_full, &mut out);
         assert_eq!(out, [255, 255, 255, 255]);
+
+        // 3x3 odd dimensions exercise 2x2 fast path + odd column + odd row tails.
+        let y3 = [0u8, 255, 0, 255, 0, 255, 0, 255, 0];
+        let uv3 = [128u8, 128, 128, 128];
+        let mut out3 = [0u8; 3 * 3 * 4];
+        write_yuv420_planes_to_rgba8(&y3, &uv3, &uv3, (3, 3), (3, 2, 2), bt709_full, &mut out3);
+        for (i, &luma) in y3.iter().enumerate() {
+            assert_eq!(&out3[i * 4..i * 4 + 4], &[luma, luma, luma, 255]);
+        }
     }
 }

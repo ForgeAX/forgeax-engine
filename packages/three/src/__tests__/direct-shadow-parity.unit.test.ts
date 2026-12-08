@@ -214,6 +214,52 @@ describe('direct shadow parity (layer mask, asymmetric frustum, bias, alphaTest 
     );
     expect(untouchedOut.lights[0]?.shadowBias).toBeUndefined();
     expect(untouchedOut.lights[0]?.shadowNormalBias).toBeUndefined();
+    expect(untouchedOut.lights[0]?.shadowBiasMode).toBe('constant');
+  });
+
+  it('forwards per-light SpotLight shadowBias and shadowNormalBias without borrowing DirectionalLight defaults', () => {
+    const spAuthored = new SpotLight(0xffe8c2, 65, 16, 0.28, 0.05, 2.0);
+    spAuthored.position.set(-5.8, 5.4, 2.6);
+    spAuthored.target.position.set(-3.9, 0, 0.2);
+    spAuthored.castShadow = true;
+    spAuthored.shadow.bias = -0.0005;
+    spAuthored.shadow.normalBias = 0;
+    spAuthored.updateMatrixWorld(true);
+    spAuthored.target.updateMatrixWorld(true);
+
+    const spWithNormal = new SpotLight(0xc8e4ff, 40, 16, 0.44, 0.72, 2.0);
+    spWithNormal.position.set(5.8, 5.4, 2.6);
+    spWithNormal.target.position.set(3.9, 0, 0.2);
+    spWithNormal.castShadow = true;
+    spWithNormal.shadow.bias = -0.0002;
+    spWithNormal.shadow.normalBias = 0.015;
+    spWithNormal.updateMatrixWorld(true);
+    spWithNormal.target.updateMatrixWorld(true);
+
+    const spUntouched = new SpotLight(0xffffff, 20, 12, 0.5, 0.2, 2.0);
+    spUntouched.position.set(0, 6, 0);
+    spUntouched.castShadow = true;
+    spUntouched.updateMatrixWorld(true);
+    spUntouched.target.updateMatrixWorld(true);
+
+    const extracted = extractDirectLighting(
+      {
+        directional: [],
+        point: [],
+        spot: [spAuthored, spWithNormal, spUntouched],
+        hemisphere: [],
+        ambient: [],
+        rect: [],
+      },
+      true,
+    );
+    expect(extracted.lights).toHaveLength(3);
+    expect(extracted.lights[0]?.shadowBias).toBeCloseTo(0.0005, 7);
+    expect(extracted.lights[0]?.shadowNormalBias).toBeCloseTo(0, 7);
+    expect(extracted.lights[1]?.shadowBias).toBeCloseTo(0.0002, 7);
+    expect(extracted.lights[1]?.shadowNormalBias).toBeCloseTo(0.015, 7);
+    expect(extracted.lights[2]?.shadowBias).toBeUndefined();
+    expect(extracted.lights[2]?.shadowNormalBias).toBeUndefined();
   });
 
   it('emits fs_shadow alpha-cutout discard for positionNode materials with material.alphaTest > 0', () => {

@@ -274,4 +274,48 @@ describe('direct-geometry-packing typed fast path parity', () => {
     expect(data[20]).toBeCloseTo(0.5, 3);
     expect(data[21]).toBeCloseTo(3.0, 3);
   });
+
+  it('packs dense Float32 tangent4/tangent3 and Float16BufferAttribute vertices bit-for-bit identically to getters', () => {
+    const count = 64;
+    const pos = new Float32Array(count * 3);
+    const norm = new Float32Array(count * 3);
+    const uv = new Float32Array(count * 2);
+    const tan4 = new Float32Array(count * 4);
+    const uvF16 = new Uint16Array(count * 2);
+    for (let i = 0; i < count; i++) {
+      pos[i * 3] = i * 0.25 - 4;
+      pos[i * 3 + 1] = Math.sin(i * 0.3);
+      pos[i * 3 + 2] = Math.cos(i * 0.2);
+      norm[i * 3] = 0;
+      norm[i * 3 + 1] = 1;
+      norm[i * 3 + 2] = 0;
+      uv[i * 2] = i / count;
+      uv[i * 2 + 1] = 1 - i / count;
+      tan4[i * 4] = 1;
+      tan4[i * 4 + 1] = 0;
+      tan4[i * 4 + 2] = 0;
+      tan4[i * 4 + 3] = i % 2 === 0 ? 1 : -1;
+      uvF16[i * 2] = DataUtils.toHalfFloat(i * 0.05 - 1.5);
+      uvF16[i * 2 + 1] = DataUtils.toHalfFloat(i * 0.025);
+    }
+
+    const denseTanGeo = new BufferGeometry();
+    denseTanGeo.setAttribute('position', new BufferAttribute(pos, 3));
+    denseTanGeo.setAttribute('normal', new BufferAttribute(norm, 3));
+    denseTanGeo.setAttribute('uv', new BufferAttribute(uv, 2));
+    denseTanGeo.setAttribute('tangent', new BufferAttribute(tan4, 4));
+    const densePacked = packGeometryVertices(denseTanGeo, false, 'triangle-list');
+    const denseRef = packReferenceVertices(denseTanGeo, false, 'triangle-list');
+    expect(densePacked.vertices).toEqual(denseRef.vertices);
+    expect(densePacked.boundsMin).toEqual(denseRef.boundsMin);
+    expect(densePacked.boundsMax).toEqual(denseRef.boundsMax);
+
+    const f16Geo = new BufferGeometry();
+    f16Geo.setAttribute('position', new BufferAttribute(pos, 3));
+    f16Geo.setAttribute('normal', new BufferAttribute(norm, 3));
+    f16Geo.setAttribute('uv', new Float16BufferAttribute(uvF16, 2));
+    const f16Packed = packGeometryVertices(f16Geo, false, 'triangle-list');
+    const f16Ref = packReferenceVertices(f16Geo, false, 'triangle-list');
+    expect(f16Packed.vertices).toEqual(f16Ref.vertices);
+  });
 });

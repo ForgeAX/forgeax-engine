@@ -313,7 +313,37 @@ export const UNBIASED_SHADOW_DEPTH_STENCIL = {
   depthBiasClamp: 0,
 };
 
-export function buildStandardShadowCullWgsl(): string {
+export function buildStandardShadowCullWgsl(skinned = false): string {
+  const skinBinding = skinned
+    ? '\n@group(2) @binding(4) var<storage, read> s_skin_joints: array<mat4x4<f32>>;'
+    : '';
+  const skinInputs = skinned
+    ? '\n  @location(4) joints: vec4<f32>,\n  @location(5) weights: vec4<f32>,'
+    : '';
+  const skinMatrix = skinned
+    ? `
+  let slot_raw = u32(max(obj.params1.w, 0.0) + 0.5);
+  var skin_mat = obj.world;
+  if (slot_raw > 0u) {
+    let base_j = slot_raw - 1u;
+    let blended =
+      s_skin_joints[base_j + u32(joints.x + 0.5)] * weights.x +
+      s_skin_joints[base_j + u32(joints.y + 0.5)] * weights.y +
+      s_skin_joints[base_j + u32(joints.z + 0.5)] * weights.z +
+      s_skin_joints[base_j + u32(joints.w + 0.5)] * weights.w;
+    if (obj.params1.z > 0.5) {
+      var blended_aff = blended;
+      blended_aff[0].w = 0.0;
+      blended_aff[1].w = 0.0;
+      blended_aff[2].w = 0.0;
+      blended_aff[3].w = 1.0;
+      skin_mat = obj.world * blended_aff;
+    } else {
+      skin_mat = blended;
+    }
+  }`
+    : '';
+  const worldExpr = skinned ? 'skin_mat' : 'obj.world';
   return /* wgsl */ `
 struct ShadowViewUniform {
   view_proj: mat4x4<f32>,
@@ -339,17 +369,21 @@ struct SceneObjectGpu {
 @group(1) @binding(0) var<uniform> u_mat: MaterialUniform;
 @group(1) @binding(1) var t_albedo: texture_2d<f32>;
 @group(1) @binding(2) var s_albedo: sampler;
-@group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
+@group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;${skinBinding}
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
 };
 @vertex
-fn vs_shadow(@location(0) pos: vec3<f32>, @location(2) uv: vec2<f32>, @builtin(instance_index) inst: u32) -> VsOut {
-  let obj = s_objects[s_instance_rows[inst]];
+fn vs_shadow(
+  @location(0) pos: vec3<f32>,
+  @location(2) uv: vec2<f32>,${skinInputs}
+  @builtin(instance_index) inst: u32,
+) -> VsOut {
+  let obj = s_objects[s_instance_rows[inst]];${skinMatrix}
   var o: VsOut;
-  o.pos = u_view.light_vp * (obj.world * vec4<f32>(pos, 1.0));
+  o.pos = u_view.light_vp * (${worldExpr} * vec4<f32>(pos, 1.0));
   o.uv = uv;
   return o;
 }

@@ -594,6 +594,17 @@ export interface CabiVideoDecoderHandle {
     readonly height: number;
     readonly rgba: Uint8Array;
   } | null;
+  pollIntoTexture?(
+    timeMs: number,
+    kernel: unknown,
+    texId: number,
+    revision: number,
+  ): {
+    readonly timeMs: number;
+    readonly width: number;
+    readonly height: number;
+    readonly texId: number;
+  } | null;
   close(): void;
 }
 
@@ -1428,6 +1439,11 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     }
 
     resource_response(id: number, bytes: Uint8Array): void {
+      this.flushMutations();
+      if (typeof host.uiResourceResponse === 'function') {
+        host.uiResourceResponse(this[FORGEAX_NATIVE_HANDLE], id, viewAsBytes(bytes));
+        return;
+      }
       this.queryJson<null>('resource_response', {
         id,
         bytesBase64: encodeBase64(viewAsBytes(bytes)),
@@ -1856,6 +1872,39 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
         width: dv.getUint32(8, true),
         height: dv.getUint32(12, true),
         rgba: raw.subarray(16),
+      };
+    }
+
+    pollIntoTexture(
+      timeMs: number,
+      kernel: unknown,
+      texId: number,
+      revision: number,
+    ): {
+      readonly timeMs: number;
+      readonly width: number;
+      readonly height: number;
+      readonly texId: number;
+    } | null {
+      const fn = host.videoPollIntoTexture;
+      if (typeof fn !== 'function') return null;
+      const raw = fn(
+        this[FORGEAX_NATIVE_HANDLE],
+        timeMs,
+        extractHandle(kernel, 'render kernel'),
+        texId >>> 0,
+        revision >>> 0,
+      );
+      if (raw.byteLength === 0) return null;
+      if (raw.byteLength < 20) {
+        throw new Error(`Invalid videoPollIntoTexture payload (${raw.byteLength} bytes)`);
+      }
+      const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      return {
+        timeMs: dv.getFloat64(0, true),
+        width: dv.getUint32(8, true),
+        height: dv.getUint32(12, true),
+        texId: dv.getUint32(16, true),
       };
     }
 

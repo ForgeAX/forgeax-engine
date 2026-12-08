@@ -1,5 +1,5 @@
 import { sha256 } from '@noble/hashes/sha2.js';
-const artifact = {"bytes":17269389,"sha256":"3926dd20e93eba05c571f902c2455c64397d317fda8679c5f9e50fe8f5bef9e4"};
+const artifact = {"bytes":17285788,"sha256":"32d40fbeaf122676c77da04be6c7aba127b703eda060ce385a6e7f078c4c8798"};
 /* @ts-self-types="./ui_blitz.d.ts" */
 
 export class UiDocument {

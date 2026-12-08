@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x109ca7a77bd3d621
+// ABI_HASH: 0x715a2ef0f2885d66
 
 #include "binding_v8_generated.h"
 #include "forgeax_native.h"
@@ -1060,6 +1060,20 @@ void V8_ui_add_font(const v8::FunctionCallbackInfo<v8::Value>& args) {
   if (rc != 0) { ThrowLastNativeError(isolate, "ui_add_font"); return; }
 }
 
+void V8_ui_resource_response(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
+  ForgeaxByteSlice a_bytes{nullptr, 0};
+  if (!ExtractByteSlice(isolate, args[2], &a_bytes)) return;
+  int32_t rc = forgeax_ui_resource_response(a_doc, a_id, a_bytes);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_resource_response"); return; }
+}
+
 void V8_ui_apply_mutations(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* isolate = args.GetIsolate();
   v8::HandleScope scope(isolate);
@@ -1298,6 +1312,24 @@ void V8_video_poll(const v8::FunctionCallbackInfo<v8::Value>& args) {
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
   int32_t rc = forgeax_video_poll(a_video, a_time_ms, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "video_poll"); return; }
+  args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
+}
+
+void V8_video_poll_into_texture(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_video = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_video)) return;
+  double a_time_ms = args[1]->NumberValue(ctx).FromMaybe(0.0);
+  uint64_t a_kernel = 0;
+  if (!ExtractU64(isolate, ctx, args[2], &a_kernel)) return;
+  uint32_t a_tex_id = args[3]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_revision = args[4]->Uint32Value(ctx).FromMaybe(0);
+  ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
+  int32_t rc = forgeax_video_poll_into_texture(a_video, a_time_ms, a_kernel, a_tex_id, a_revision, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "video_poll_into_texture"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
 
@@ -1646,6 +1678,7 @@ bool InstallGeneratedBindings(v8::Isolate* isolate, v8::Local<v8::Context> conte
   if (!is_worker && !bind("uiCreate", V8_ui_create)) return false;
   if (!is_worker && !bind("uiDispose", V8_ui_dispose)) return false;
   if (!is_worker && !bind("uiAddFont", V8_ui_add_font)) return false;
+  if (!is_worker && !bind("uiResourceResponse", V8_ui_resource_response)) return false;
   if (!is_worker && !bind("uiApplyMutations", V8_ui_apply_mutations)) return false;
   if (!is_worker && !bind("uiQueryJson", V8_ui_query_json)) return false;
   if (!is_worker && !bind("uiPaintRgba", V8_ui_paint_rgba)) return false;
@@ -1660,6 +1693,7 @@ bool InstallGeneratedBindings(v8::Isolate* isolate, v8::Local<v8::Context> conte
   if (!bind("codecDecodeDracoSync", V8_codec_decode_draco_sync)) return false;
   if (!is_worker && !bind("videoOpen", V8_video_open)) return false;
   if (!is_worker && !bind("videoPoll", V8_video_poll)) return false;
+  if (!is_worker && !bind("videoPollIntoTexture", V8_video_poll_into_texture)) return false;
   if (!is_worker && !bind("videoClose", V8_video_close)) return false;
   if (!is_worker && !bind("ioMountAssetRoot", V8_io_mount_asset_root)) return false;
   if (!is_worker && !bind("ioMountDataRoot", V8_io_mount_data_root)) return false;

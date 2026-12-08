@@ -10,6 +10,7 @@ export const getDirectCompatibilityLedger = Symbol('getDirectCompatibilityLedger
 export interface ThreePostProcessing {
   readonly tslPostGraph?: DirectTslPostGraphPlan | undefined;
   readonly ao?: Omit<Partial<AmbientOcclusionData>, 'quality'> & {
+    readonly thickness?: number | undefined;
     readonly samples: number | undefined;
     readonly downsample?: boolean;
   };

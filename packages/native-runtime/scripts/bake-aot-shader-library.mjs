@@ -26,7 +26,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const TSL_TEMPLATE_DISK_CACHE_VERSION = 10;
+const TSL_TEMPLATE_DISK_CACHE_VERSION = 14;
 const MAX_PERSISTED_TSL_TEMPLATES = 512;
 const FSPM_MAGIC = Buffer.from('FSPM', 'ascii');
 const FSPM_VERSION = 1;

@@ -96,8 +96,11 @@ describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', ()
     // Verify smooth grazing peak is bounded below IEEE-754 f16 max (65504)
     expect(evalDGgx(1.0, 0.002025)).toBe(F16_SAFE_MAX);
     expect(evalDGgxAniso(1.0, 0.0, 0.0, 0.002025, 0.002025)).toBe(F16_SAFE_MAX);
-    // Degenerate zero projections must stay finite and bounded
-    expect(evalDGgxAniso(0.0, 0.0, 0.0, 0.5, 0.25)).toBe(F16_SAFE_MAX);
+    // Degenerate zero projections must stay finite and bounded below the f16 cap
+    const degen = evalDGgxAniso(0.0, 0.0, 0.0, 0.5, 0.25);
+    expect(Number.isFinite(degen)).toBe(true);
+    expect(degen).toBeGreaterThan(0);
+    expect(degen).toBeLessThanOrEqual(F16_SAFE_MAX);
   });
 
   it('sanitizes HDR outputs against negative, NaN, and f16-overflow values in all PBR/unlit shaders', () => {
@@ -212,5 +215,26 @@ describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', ()
     expect(WGSL_KERNEL_4BGL_PBR).toContain('let radial_dist = length(delta);');
     expect(WGSL_KERNEL_4BGL_PBR).toContain('apply_view_fog(lit_raw, in.world_pos, is_additive)');
     expect(WGSL_KERNEL_UNIFORM_PBR).toContain('fb_apply_fog(lit_raw, in.world_pos, is_additive)');
+  });
+
+  it('omits crude horizon_occ darkening, uses UE 5.8.1 mip curve and orthonormal aniso TBN, and preserves alpha <= cutoff parity', () => {
+    // 1. No crude horizon_occ darkening (which broke negative-det mirrored instances and steep
+    //    grazing metallic normal maps); UE 5.8.1 ComputeReflectionCaptureMipFromRoughness curve.
+    expect(WGSL_KERNEL_4BGL_PBR).not.toContain('horizon_occ');
+    expect(WGSL_KERNEL_4BGL_PBR).not.toContain('cc_horizon');
+    expect(WGSL_KERNEL_UNIFORM_PBR).not.toContain('fb_horizon');
+    expect(WGSL_KERNEL_4BGL_PBR).toContain('r_clamped * (1.7 - 0.7 * r_clamped) * spec_max_mip');
+    expect(WGSL_KERNEL_4BGL_PBR).toContain('cc_r_c * (1.7 - 0.7 * cc_r_c) * spec_max_mip');
+
+    // 2. UE 5.8.1 unit-orthonormal (T, B, n) Gram-Schmidt paired with unclamped d_ggx_aniso
+    //    and geometric aniso_geom_b for IBL bent_n.
+    expect(KERNEL_WGSL_PBR_BRDF).toContain('let denom = x * x + y * y + ndoth * ndoth;');
+    expect(WGSL_KERNEL_4BGL_PBR).toContain('let proj_b = geom_b - n * dot(geom_b, n);');
+    expect(WGSL_KERNEL_4BGL_PBR).toContain('let aniso_tangent = cross(aniso_geom_b, v);');
+    expect(WGSL_KERNEL_4BGL_PBR).not.toContain('q1perp_n');
+    expect(WGSL_KERNEL_4BGL_PBR).not.toContain('max(x * x + y * y + ndoth * ndoth, 1.0)');
+
+    // 3. Inclusive alpha <= alpha_cutoff matching alphaTest discard semantics
+    expect(WGSL_KERNEL_4BGL_PBR).toContain('} else if (alpha <= alpha_cutoff) {');
   });
 });

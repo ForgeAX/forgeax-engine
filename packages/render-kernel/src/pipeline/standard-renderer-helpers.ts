@@ -11,12 +11,20 @@ import {
 } from '../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../errors.js';
 import type { KernelRenderFeature } from '../graph/types.js';
-import type { CullId } from '../handles.js';
+import type { CullId, TextureOrTempId } from '../handles.js';
+import { quantizeDistSqU16 } from '../scene-objects.js';
 import type { LensFlareConsumerKind } from './lens-post.js';
-import { kernelMat4Invert, kernelMat4LookAt, kernelMat4Multiply, kernelMat4Ortho } from './math.js';
+import {
+  kernelMat4Invert,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Ortho,
+  kernelMat4Perspective,
+} from './math.js';
 import type { KernelViewUniform } from './shared-shaders.js';
 import { writeKernelMaterialUniform } from './shared-shaders.js';
 import type { KernelStandardGraphTopology } from './standard-graph.js';
+import { POINT_CUBE_FACES } from './standard-renderer-resources.js';
 import type {
   KernelStandardCameraInput,
   KernelStandardFrameInput,
@@ -26,6 +34,7 @@ import type {
   KernelStandardPlanarCaptureInput,
   KernelStandardPointShadowState,
   KernelStandardTextureInput,
+  KernelUniformFallbackDraw,
 } from './types.js';
 
 export const MATERIAL_UBO_FLOATS = 36;
@@ -94,7 +103,6 @@ export function resolveTextureUploadConfig(input: KernelStandardTextureInput): {
   const canMipGen =
     input.generateMips === true &&
     input.dimension !== '3d' &&
-    (arrayLayerCount === 1 || arrayLayerCount === 6) &&
     !isFloat32FormatCode(format) &&
     !isCompressedTextureFormat(format) &&
     format !== TEXTURE_FORMAT_DEPTH32_FLOAT &&
@@ -377,8 +385,13 @@ export function packBackgroundCubeUniform(
   const mipCount = Math.max(1, input.backgroundCubeMipCount ?? 1);
   const prefiltered = input.backgroundCubePrefiltered === true;
   const maxSpecMip = prefiltered ? Math.max(0, mipCount - 2) : Math.max(0, mipCount - 1);
+  const clampedBlur = Math.min(1, Math.max(0, blur));
   const blurLod =
-    blur <= 0 ? 0 : prefiltered ? blur * (1.7 - 0.7 * blur) * maxSpecMip : blur * maxSpecMip;
+    clampedBlur <= 0
+      ? 0
+      : prefiltered
+        ? clampedBlur * (1.7 - 0.7 * clampedBlur) * maxSpecMip
+        : clampedBlur * maxSpecMip;
   out[28] = intensity;
   out[29] = blurLod;
   out[30] = 0;
@@ -901,4 +914,195 @@ export function resolveStandardShadowBiases(
       ? Math.max(0, shadowLight.shadowNormalBias)
       : 0.04;
   return { shadowBias, shadowNormalBias };
+}
+
+function resolveOutputTextureIds(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+): readonly TextureOrTempId[] {
+  if (input.outputTextureIds !== undefined && input.outputTextureIds.length > 0) {
+    return input.outputTextureIds;
+  }
+  return input.outputTextureId !== undefined ? [input.outputTextureId] : [];
+}
+
+function hasPostProcessingEnabled(input: Omit<KernelStandardFrameInput, 'objects'>): boolean {
+  return (
+    input.camera.ao?.enabled === true ||
+    input.camera.sampleCount === 4 ||
+    input.camera.bloom?.enabled === true ||
+    input.camera.fxaa === true ||
+    input.camera.outputEffects !== undefined ||
+    input.skybox !== undefined
+  );
+}
+
+export function resolveDirectOutputConfig(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  headless: boolean,
+  outputFormat: GPUTextureFormat,
+): {
+  readonly outputTextureIds: readonly TextureOrTempId[];
+  readonly hasExternalOutputTarget: boolean;
+  readonly directTargetOutput: boolean;
+  readonly outputColorFormats: readonly GPUTextureFormat[];
+} {
+  const outputTextureIds = resolveOutputTextureIds(input);
+  const hasExternalOutputTarget = outputTextureIds.length > 0;
+  const isSwapchainPreserve =
+    !hasExternalOutputTarget &&
+    !headless &&
+    !hasPostProcessingEnabled(input) &&
+    input.camera.clearColorOp === 'load';
+  const isMultiOrDirectExternal =
+    hasExternalOutputTarget &&
+    (outputTextureIds.length > 1 ||
+      input.outputDepthTextureId !== undefined ||
+      input.outputTextureFormats !== undefined ||
+      input.camera.clearColorOp === 'load' ||
+      input.camera.clearDepthOp === 'load');
+  const directTargetOutput = isMultiOrDirectExternal || isSwapchainPreserve;
+  const outputColorFormats: readonly GPUTextureFormat[] =
+    input.outputTextureFormats !== undefined && input.outputTextureFormats.length > 0
+      ? input.outputTextureFormats
+      : directTargetOutput && !hasExternalOutputTarget
+        ? [outputFormat]
+        : outputTextureIds.map(() => outputFormat);
+  return { outputTextureIds, hasExternalOutputTarget, directTargetOutput, outputColorFormats };
+}
+
+export function computeSingleCascadeMatrix(
+  c: number,
+  cascadeCount: number,
+  light: KernelStandardLightInput,
+  dir: readonly [number, number, number],
+  up: readonly [number, number, number],
+  target: readonly [number, number, number],
+  baseDist: number,
+  shadowMapSize: number,
+  frustumRays: CameraFrustumRays | undefined,
+  splits: readonly number[],
+  shadowViewScratch: Float32Array,
+  shadowOrthoScratch: Float32Array,
+  vpOut: Float32Array,
+  camPosOut: [number, number, number],
+): Float32Array {
+  const explicitVp = light.shadowCascadeVps?.[c] ?? (c === 0 ? light.shadowViewProj : undefined);
+  if (explicitVp !== undefined) {
+    vpOut.set(explicitVp.subarray(0, 16), 0);
+    const eye = light.shadowCascadePositions?.[c] ??
+      light.position ?? [
+        target[0] - dir[0] * baseDist,
+        target[1] - dir[1] * baseDist,
+        target[2] - dir[2] * baseDist,
+      ];
+    camPosOut[0] = eye[0];
+    camPosOut[1] = eye[1];
+    camPosOut[2] = eye[2];
+    return vpOut;
+  }
+  if (frustumRays !== undefined) {
+    const sliceNear = c === 0 ? 0.1 : (splits[c - 1] ?? 0.1);
+    const sliceFar = splits[c] ?? baseDist;
+    const sphere = fitFrustumSliceBoundingSphere(frustumRays, sliceNear, sliceFar);
+    const pullback = Math.max(sphere.radius * 2.5, baseDist * 0.75);
+    buildSnappedCascadeOrthoVp(
+      [sphere.cx, sphere.cy, sphere.cz],
+      sphere.radius,
+      dir,
+      up,
+      pullback,
+      shadowMapSize,
+      shadowViewScratch,
+      shadowOrthoScratch,
+      vpOut,
+      camPosOut,
+    );
+    return vpOut;
+  }
+  const scale = cascadeCount === 1 ? 1 : (c + 1) / cascadeCount;
+  const halfExtent = baseDist * 0.5 * scale;
+  camPosOut[0] = target[0] - dir[0] * baseDist;
+  camPosOut[1] = target[1] - dir[1] * baseDist;
+  camPosOut[2] = target[2] - dir[2] * baseDist;
+  kernelMat4Ortho(
+    -halfExtent,
+    halfExtent,
+    -halfExtent,
+    halfExtent,
+    0.5,
+    baseDist * 2.5,
+    shadowOrthoScratch,
+  );
+  kernelMat4LookAt(camPosOut, target, up, shadowViewScratch);
+  kernelMat4Multiply(shadowOrthoScratch, shadowViewScratch, vpOut);
+  return vpOut;
+}
+
+export function computePointShadowFaces(
+  baseSlot: number,
+  camera: KernelStandardCameraInput,
+  light: KernelStandardLightInput,
+  cascadeLayerMasks: Uint32Array,
+  cascadeVps: readonly Float32Array[],
+  cascadeCamPositions: readonly [number, number, number][],
+  cascadeViewUboF32: readonly Float32Array[],
+  shadowViewScratch: Float32Array,
+  shadowOrthoScratch: Float32Array,
+): {
+  readonly near: number;
+  readonly far: number;
+  readonly pos: readonly [number, number, number];
+} {
+  const pos = light.position ?? [0, 2, 0];
+  const far = Math.max(
+    1,
+    light.shadowDistance ?? (light.range !== undefined && light.range < 1e7 ? light.range : 30),
+  );
+  const near = Math.max(0.05, Math.min(far * 0.5, light.shadowNear ?? 0.1));
+  kernelMat4Perspective(Math.PI * 0.5, 1.0, near, far, shadowOrthoScratch);
+  for (let f = 0; f < 6; f++) {
+    const slot = baseSlot + f;
+    cascadeLayerMasks[slot] = (light.shadowLayerMask ?? 0xffff_ffff) >>> 0;
+    const face = POINT_CUBE_FACES[f] as (typeof POINT_CUBE_FACES)[number];
+    const vpOut = cascadeVps[slot] as Float32Array;
+    const camPos = cascadeCamPositions[slot] as [number, number, number];
+    camPos[0] = pos[0];
+    camPos[1] = pos[1];
+    camPos[2] = pos[2];
+    const target: readonly [number, number, number] = [
+      pos[0] + face.dir[0],
+      pos[1] + face.dir[1],
+      pos[2] + face.dir[2],
+    ];
+    kernelMat4LookAt(pos, target, face.up, shadowViewScratch);
+    kernelMat4Multiply(shadowOrthoScratch, shadowViewScratch, vpOut);
+    const cUbo = cascadeViewUboF32[slot] as Float32Array;
+    cUbo.set(camera.viewProj, 0);
+    cUbo.set(vpOut, 16);
+  }
+  return { near, far, pos };
+}
+
+export function selectVisibleFallbackDraws(
+  draws: readonly KernelUniformFallbackDraw[],
+  camera: KernelStandardCameraInput,
+  visible: KernelUniformFallbackDraw[],
+  transparent: KernelUniformFallbackDraw[],
+): void {
+  visible.length = 0;
+  transparent.length = 0;
+  const mask = camera.cullMask ?? 0xffff_ffff;
+  for (const draw of draws) {
+    if (((draw.layerMask ?? 0xffff_ffff) & mask) === 0) continue;
+    (draw.transparent ? transparent : visible).push(draw);
+  }
+  const [x, y, z] = camera.position;
+  const depth = (draw: KernelUniformFallbackDraw) =>
+    quantizeDistSqU16(
+      (draw.worldMatrix[12] as number) - x,
+      (draw.worldMatrix[13] as number) - y,
+      (draw.worldMatrix[14] as number) - z,
+    );
+  transparent.sort((a, b) => depth(b) - depth(a) || (a.entityOrder ?? 0) - (b.entityOrder ?? 0));
+  for (const draw of transparent) visible.push(draw);
 }

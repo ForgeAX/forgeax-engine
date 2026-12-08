@@ -440,7 +440,7 @@ const SPRITE_LIT_SHADER_KEY = 'ecs:sprite-lit';
 const SPRITE_LIT_FS_WGSL = /* wgsl */ `
   var _sl_lit = vec3<f32>(0.0);
 ${kernelLightWalkOpen('_sl_i', '_sl_light', 'in.world_pos')}
-    if ((in.light_channels & _sl_light.flags_meta.w) == 0u) {
+    if ((in.obj_meta.y & _sl_light.flags_meta.w) == 0u) {
       continue;
     }
     let _sl_kind = _sl_light.flags_meta.x;

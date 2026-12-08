@@ -482,3 +482,113 @@ fn decoupled_backdrop_blur_skips_vello_re_raster_and_blurs_rounded_rect() {
     readback.unmap();
     readback.destroy();
 }
+
+#[test]
+fn vello_gpu_mobile_render_settings_shrinks_image_atlas_pages() {
+    let desktop = WgpuKernelExecutor::vello_gpu_render_settings_for_mobile(false);
+    let mobile = WgpuKernelExecutor::vello_gpu_render_settings_for_mobile(true);
+    assert_eq!(desktop.memory_settings.image_atlas_config.atlas_size, (4096, 4096));
+    assert_eq!(mobile.memory_settings.image_atlas_config.atlas_size, (1024, 1024));
+    assert_eq!(mobile.memory_settings.image_atlas_config.initial_atlas_count, 0);
+    assert_eq!(mobile.memory_settings.image_atlas_config.max_atlases, 8);
+    assert!(mobile.memory_settings.image_atlas_config.auto_grow);
+}
+
+#[test]
+fn trim_pool_textures_reclaims_vello_transient_layers_and_rerenders_cleanly() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let tex_id = 7;
+    let w = 1024u32;
+    let h = 1024u32;
+    exec.create_dynamic_texture(tex_id, w, h, 0);
+
+    // Allocate two scene/resources slots from ONE `vello_gpu_host` so the post-trim render
+    // exercises the exact same trimmed `vello_gpu::Renderer` instance (not a newly initialized one).
+    let mut pool = exec.init_vello_gpu_pool(w, h, 2);
+    let build_ui = |mut scene: vello_gpu::Scene, resources: vello_gpu::Resources| {
+        let clip_rect = Rect::new(0.0, 0.0, w as f64, h as f64);
+        let clip_path: BezPath = clip_rect.to_path(0.1);
+        let backdrop_filter = Filter::from_primitive(FilterPrimitive::GaussianBlur {
+            std_deviation: 2.0,
+            edge_mode: EdgeMode::Duplicate,
+        });
+        scene.push_backdrop_layer(
+            &clip_path,
+            BlendMode::default(),
+            1.0,
+            None,
+            backdrop_filter,
+        );
+        let grad = vello_common::peniko::Gradient::new_linear((0.0, 0.0), (w as f32, h as f32))
+            .with_stops([
+                AlphaColor::<Srgb>::from_rgba8(255, 64, 32, 200),
+                AlphaColor::<Srgb>::from_rgba8(32, 128, 255, 200),
+            ]);
+        scene.set_paint(grad);
+        scene.fill_rect(&clip_rect);
+        scene.pop_layer();
+        scene.prepend_backdrop_image(vello_gpu::FRAME_BACKDROP_TEXTURE);
+        let (recycle_tx, _recycle_rx) = std::sync::mpsc::channel();
+        PendingVelloGpuUi {
+            tex_id,
+            width: w,
+            height: h,
+            reallocated: false,
+            scene,
+            resources,
+            ext_images: Vec::new(),
+            canvas_textures: Vec::new(),
+            backdrop_blur_rects: Vec::new(),
+            recycle_tx,
+        }
+    };
+
+    // Render a gradient + filtered UI scene larger than min_texture_size (512x512) so vello_gpu
+    // populates encoded_paints_data, filter_data, 1024x1024 layer/scratch textures, and arenas.
+    let (scene1, res1) = pool.pop().expect("pool slot 1");
+    exec.queue_vello_gpu_ui(build_ui(scene1, res1));
+    let live = make_source_tex(
+        &exec.device,
+        w,
+        h,
+        wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    assert!(run_pass(&mut exec, tex_id, Some(live.clone())));
+    let before_vello_bytes = exec.vello_gpu_memory_bytes();
+    let before_renderer_bytes = exec
+        .vello_gpu_host
+        .as_ref()
+        .unwrap()
+        .renderer
+        .gpu_memory_bytes();
+    assert!(
+        before_renderer_bytes >= 4 * 1024 * 1024,
+        "expected >=4 MiB transient vello_gpu layers/scratch before trim, got {before_renderer_bytes}"
+    );
+
+    let _ = exec.trim_pool_textures();
+    let after_vello_bytes = exec.vello_gpu_memory_bytes();
+    let after_renderer_bytes = exec
+        .vello_gpu_host
+        .as_ref()
+        .unwrap()
+        .renderer
+        .gpu_memory_bytes();
+    assert!(
+        after_renderer_bytes < before_renderer_bytes,
+        "trim_pool_textures must release vello_gpu layer/scratch textures & arenas: before={before_renderer_bytes} after={after_renderer_bytes}"
+    );
+    assert!(
+        after_vello_bytes < before_vello_bytes,
+        "vello_gpu_memory_bytes must decrease after trim: before={before_vello_bytes} after={after_vello_bytes}"
+    );
+
+    // Subsequent UI render on the SAME trimmed `vello_gpu::Renderer` with encoded paints (gradient
+    // + backdrop image) AND filter data (GaussianBlur) must resize staging buffers and succeed.
+    let (scene2, res2) = pool.pop().expect("pool slot 2");
+    exec.queue_vello_gpu_ui(build_ui(scene2, res2));
+    assert!(run_pass(&mut exec, tex_id, Some(live)));
+    exec.poll_device_sync();
+}

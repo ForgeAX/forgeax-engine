@@ -1132,14 +1132,26 @@ fn calc_receiver_plane_gradient(cascade_idx: u32, n: vec3<f32>) -> vec2<f32> {
   return num * select(-1.0, 1.0, nz >= 0.0) / denom;
 }
 
+fn decode_light_shadow_params(extra: vec4<f32>) -> vec3<f32> {
+  if (extra.z < -0.5) {
+    let packed = u32(round(-extra.z) - 1.0);
+    let sh_int = f32(packed & 511u) * (1.0 / 511.0);
+    let nbias = f32(packed >> 9u) * 0.0001;
+    return vec3<f32>(sh_int, extra.w, nbias);
+  }
+  return vec3<f32>(clamp(extra.z, 0.0, 1.0), u_view.ground_color_bias.w, u_view.clip_meta.y);
+}
+
 fn sample_cascade_pcf(
   cascade_idx: u32,
   world_pos: vec3<f32>,
   n: vec3<f32>,
   pixel_xy: vec2<f32>,
   is_directional: bool,
+  depth_bias: f32,
+  normal_bias: f32,
 ) -> vec2<f32> {
-  let shadow_clip = u_view.cascade_vp[cascade_idx] * vec4<f32>(world_pos + n * u_view.clip_meta.y, 1.0);
+  let shadow_clip = u_view.cascade_vp[cascade_idx] * vec4<f32>(world_pos + n * normal_bias, 1.0);
   let shadow_ndc = shadow_clip.xyz / max(shadow_clip.w, 1e-5);
   let tile_uv = vec2<f32>(shadow_ndc.x * 0.5 + 0.5, 0.5 - shadow_ndc.y * 0.5);
   let in_bounds = tile_uv.x >= 0.002 && tile_uv.x <= 0.998 &&
@@ -1150,27 +1162,29 @@ fn sample_cascade_pcf(
   let min_uv = rect.xy + texel * 1.5;
   let max_uv = rect.xy + rect.zw - texel * 1.5;
   let atlas_uv = clamp(rect.xy + tile_uv * rect.zw, min_uv, max_uv);
-  let cmp_depth = shadow_ndc.z - u_view.ground_color_bias.w;
+  let cmp_depth = shadow_ndc.z - depth_bias;
   let render_flags = u_view.view_flags.x;
   let filter_profile = select(0u, render_flags & 0xfu, is_directional);
   let use_plane_grad = is_directional && (render_flags & 16u) == 0u;
   let grad = select(vec2<f32>(0.0), calc_receiver_plane_gradient(cascade_idx, n), use_plane_grad);
   let inv_rect = vec2<f32>(1.0) / max(rect.zw, vec2<f32>(1e-5));
   let tile_texel = texel * inv_rect;
-  // Shadow raster pass applies depthBiasSlopeScale = 2.0 on casters.
-  // Share that separation budget with authored normalBias (no double-stacking).
+  // Shadow raster pipelines run with zero hardware depthBiasSlopeScale so Three.js constant-bias
+  // mode stays unbiased without duplicating shadow PSOs. In receiverPlane mode, supply the
+  // equivalent 2-texel receiver-plane slope separation directly and share that budget with any
+  // authored normalBias so they never double-stack.
   let m_sh = u_view.cascade_vp[cascade_idx];
   let r2_sh = vec3<f32>(m_sh[0].z, m_sh[1].z, m_sh[2].z);
   let sz_sh = length(r2_sh);
   let abs_nz_sh = abs(dot(r2_sh, n)) / max(sz_sh, 1e-6);
-  let caster_bias = 2.0 * max(abs(grad.x) * tile_texel.x, abs(grad.y) * tile_texel.y);
+  let slope_sep = 2.0 * max(abs(grad.x) * tile_texel.x, abs(grad.y) * tile_texel.y);
   let normal_sep = select(
     0.0,
-    u_view.clip_meta.y * sz_sh / max(abs_nz_sh, 1e-4),
-    abs_nz_sh > 1e-4 && u_view.clip_meta.y > 0.0,
+    normal_bias * sz_sh / max(abs_nz_sh, 1e-4),
+    abs_nz_sh > 1e-4 && normal_bias > 0.0,
   );
-  let shared_overlap = select(0.0, min(caster_bias, normal_sep), use_plane_grad);
-  let base_depth = clamp(cmp_depth + shared_overlap, 0.0, 1.0);
+  let receiver_slope_bias = select(0.0, max(slope_sep - normal_sep, 0.0), use_plane_grad);
+  let base_depth = clamp(cmp_depth - receiver_slope_bias, 0.0, 1.0);
 
   if (filter_profile == 1u) {
     let lit = ${compare}(t_shadow, s_shadow, atlas_uv, base_depth);
@@ -1315,7 +1329,15 @@ fn eval_shadow(world_pos: vec3<f32>, n: vec3<f32>, cam_dist: f32, pixel_xy: vec2
       chosen = 2u;
     }
   }
-  let s0 = sample_cascade_pcf(chosen, world_pos, n, pixel_xy, true);
+  let s0 = sample_cascade_pcf(
+    chosen,
+    world_pos,
+    n,
+    pixel_xy,
+    true,
+    u_view.ground_color_bias.w,
+    u_view.clip_meta.y,
+  );
   if (s0.y > 0.5) {
     let blend_frac = clamp(u_view.cascade_splits.w, 0.0, 0.5);
     if (blend_frac > 0.001 && chosen + 1u < cascade_count) {
@@ -1331,7 +1353,15 @@ fn eval_shadow(world_pos: vec3<f32>, n: vec3<f32>, cam_dist: f32, pixel_xy: vec2
       let span = max(split_dist - prev_dist, 1e-4);
       let blend_start = split_dist - span * blend_frac;
       if (cam_dist > blend_start && cam_dist <= split_dist) {
-        let s1 = sample_cascade_pcf(chosen + 1u, world_pos, n, pixel_xy, true);
+        let s1 = sample_cascade_pcf(
+          chosen + 1u,
+          world_pos,
+          n,
+          pixel_xy,
+          true,
+          u_view.ground_color_bias.w,
+          u_view.clip_meta.y,
+        );
         if (s1.y > 0.5) {
           let t = smoothstep(blend_start, split_dist, cam_dist);
           return mix(s0.x, s1.x, t);
@@ -1341,7 +1371,15 @@ fn eval_shadow(world_pos: vec3<f32>, n: vec3<f32>, cam_dist: f32, pixel_xy: vec2
     return s0.x;
   }
   if (chosen + 1u < cascade_count) {
-    let s1 = sample_cascade_pcf(chosen + 1u, world_pos, n, pixel_xy, true);
+    let s1 = sample_cascade_pcf(
+      chosen + 1u,
+      world_pos,
+      n,
+      pixel_xy,
+      true,
+      u_view.ground_color_bias.w,
+      u_view.clip_meta.y,
+    );
     return select(1.0, s1.x, s1.y > 0.5);
   }
   return 1.0;
@@ -1362,7 +1400,7 @@ ${KERNEL_WGSL_PBR_BRDF}`;
 }
 
 const KERNEL_PUNCTUAL_SHADOW = /* wgsl */ `
-      if (atten > 0.0 && in.recv_shadow > 0.5 && light.flags_meta.y != 0u && u_view.light_meta.y != 0u) {
+      if (atten > 0.0 && in.obj_meta.x != 0u && light.flags_meta.y != 0u && u_view.light_meta.y != 0u) {
         if (kind == 1u) {
           let p_cast = point_shadow_for(i);
           if (p_cast.x >= 0.0) {
@@ -1378,9 +1416,10 @@ const KERNEL_PUNCTUAL_SHADOW = /* wgsl */ `
           }
         } else if (light.flags_meta.z > 0u) {
           let slot = min(light.flags_meta.z - 1u, 3u);
-          let sp = sample_cascade_pcf(slot, in.world_pos, geom_n, in.pos.xy, false);
+          let sp_sh = decode_light_shadow_params(extra);
+          let sp = sample_cascade_pcf(slot, in.world_pos, geom_n, in.pos.xy, false, sp_sh.y, sp_sh.z);
           if (sp.y > 0.5) {
-            atten = atten * mix(1.0, sp.x, clamp(extra.z, 0.0, 1.0));
+            atten = atten * mix(1.0, sp.x, sp_sh.x);
           }
         }
       }`;
@@ -1447,53 +1486,106 @@ export function kernelPbrDirectLighting(
   let aniso_rot = u_mat.physical2.y;
   var aniso_t = vec3<f32>(1.0, 0.0, 0.0);
   var aniso_b = vec3<f32>(0.0, 1.0, 0.0);
+  var aniso_geom_b = vec3<f32>(0.0, 1.0, 0.0);
   if (anisotropy > 0.001) {
+    // UE 5.8.1 ShadingCommon.ush / BRDF.ush:
+    // 1. Construct a strict unit-orthonormal geometric basis (geom_t, geom_b, geom_n) for IBL
+    //    bent-normal fiber direction (aniso_geom_b), unaffected by high-frequency normal-map ripples.
+    //    Without explicit vertex tangents, derive from uv_b first (latitude/meridian bitangent) so
+    //    trapezoidal UV-sphere quads avoid diagonal du/dy sawtooth faceting.
+    // 2. Orthonormalize against shading normal n via Gram-Schmidt for direct BRDF
+    //    (aniso_t, aniso_b, n) so D_GGXaniso / Vis_SmithJointAniso satisfy
+    //    (T.H)^2 + (B.H)^2 + (N.H)^2 == 1 with zero plateau clamp and zero grazing fireflies.
     let has_wt = abs(in.world_t.w) > 1e-4 && dot(in.world_t.xyz, in.world_t.xyz) > 1e-6;
-    var base_t = vec3<f32>(1.0, 0.0, 0.0);
-    var base_b = vec3<f32>(0.0, 1.0, 0.0);
+    var geom_t = vec3<f32>(1.0, 0.0, 0.0);
+    var geom_b = vec3<f32>(0.0, 1.0, 0.0);
+    var t_hand = 1.0;
     if (has_wt) {
-      let wt_hand = select(-1.0, 1.0, in.world_t.w >= 0.0);
-      let raw_t = in.world_t.xyz - geom_n * dot(in.world_t.xyz, geom_n);
-      let raw_t_len = length(raw_t);
-      base_t = select(vec3<f32>(1.0, 0.0, 0.0), raw_t / raw_t_len, raw_t_len > 1e-6);
-      let raw_b = cross(geom_n, base_t) * wt_hand;
-      let raw_b_len = length(raw_b);
-      base_b = select(vec3<f32>(0.0, 1.0, 0.0), raw_b / raw_b_len, raw_b_len > 1e-6);
+      t_hand = select(-1.0, 1.0, in.world_t.w >= 0.0);
+      let g_proj_t = in.world_t.xyz - geom_n * dot(in.world_t.xyz, geom_n);
+      let g_proj_t_len2 = dot(g_proj_t, g_proj_t);
+      if (g_proj_t_len2 > 1e-8) {
+        geom_t = g_proj_t * inverseSqrt(g_proj_t_len2);
+        let g_raw_b = cross(geom_n, geom_t) * t_hand;
+        let g_raw_b_len2 = dot(g_raw_b, g_raw_b);
+        geom_b = select(vec3<f32>(0.0, 1.0, 0.0), g_raw_b * inverseSqrt(g_raw_b_len2), g_raw_b_len2 > 1e-12);
+      } else {
+        let g_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(geom_n.y) > 0.99);
+        geom_t = normalize(cross(g_up, geom_n));
+        geom_b = normalize(cross(geom_n, geom_t));
+      }
     } else {
-      // Three.js TangentUtils / Schuler cotangent frame on the geometric normal so direct
-      // anisotropic GGX and IBL bent normals share the same geometric TBN basis.
       let frame_sign = select(-1.0, 1.0, dot(cross(dpos_dx, dpos_dy), geom_n) >= 0.0);
       let q1perp = cross(dpos_dy, geom_n) * frame_sign;
       let q0perp = cross(geom_n, dpos_dx) * frame_sign;
       let uv_t = q1perp * duv_dx.x + q0perp * duv_dy.x;
       let uv_b = q1perp * duv_dx.y + q0perp * duv_dy.y;
-      let uv_det = max(dot(uv_t, uv_t), dot(uv_b, uv_b));
-      if (uv_det > 1e-12) {
-        let inv_max = inverseSqrt(uv_det);
-        base_t = uv_t * inv_max;
-        base_b = uv_b * inv_max;
+      let uv_b_len2 = dot(uv_b, uv_b);
+      let uv_t_len2 = dot(uv_t, uv_t);
+      if (uv_b_len2 > 1e-20) {
+        let raw_b = uv_b * inverseSqrt(uv_b_len2);
+        let g_proj_b = raw_b - geom_n * dot(raw_b, geom_n);
+        let g_proj_b_len2 = dot(g_proj_b, g_proj_b);
+        if (g_proj_b_len2 > 1e-8) {
+          geom_b = g_proj_b * inverseSqrt(g_proj_b_len2);
+          t_hand = select(-1.0, 1.0, dot(cross(geom_b, geom_n), uv_t) >= 0.0);
+          let g_raw_t = cross(geom_b, geom_n) * t_hand;
+          let g_raw_t_len2 = dot(g_raw_t, g_raw_t);
+          geom_t = select(vec3<f32>(1.0, 0.0, 0.0), g_raw_t * inverseSqrt(g_raw_t_len2), g_raw_t_len2 > 1e-12);
+        } else {
+          let g_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(geom_n.y) > 0.99);
+          geom_t = normalize(cross(g_up, geom_n));
+          geom_b = normalize(cross(geom_n, geom_t));
+        }
+      } else if (uv_t_len2 > 1e-20) {
+        let raw_t = uv_t * inverseSqrt(uv_t_len2);
+        let g_proj_t = raw_t - geom_n * dot(raw_t, geom_n);
+        let g_proj_t_len2 = dot(g_proj_t, g_proj_t);
+        if (g_proj_t_len2 > 1e-8) {
+          geom_t = g_proj_t * inverseSqrt(g_proj_t_len2);
+          geom_b = normalize(cross(geom_n, geom_t));
+        } else {
+          let g_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(geom_n.y) > 0.99);
+          geom_t = normalize(cross(g_up, geom_n));
+          geom_b = normalize(cross(geom_n, geom_t));
+        }
       } else {
-        let fallback_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(geom_n.y) > 0.99);
-        let raw_t = cross(fallback_up, geom_n);
-        let raw_t_len = length(raw_t);
-        base_t = select(vec3<f32>(1.0, 0.0, 0.0), raw_t / raw_t_len, raw_t_len > 1e-6);
-        let raw_b = cross(geom_n, base_t);
-        let raw_b_len = length(raw_b);
-        base_b = select(vec3<f32>(0.0, 1.0, 0.0), raw_b / raw_b_len, raw_b_len > 1e-6);
+        let g_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(geom_n.y) > 0.99);
+        geom_t = normalize(cross(g_up, geom_n));
+        geom_b = normalize(cross(geom_n, geom_t));
       }
+    }
+    var base_t = geom_t;
+    var base_b = geom_b;
+    let proj_b = geom_b - n * dot(geom_b, n);
+    let proj_b_len2 = dot(proj_b, proj_b);
+    if (proj_b_len2 > 1e-8) {
+      base_b = proj_b * inverseSqrt(proj_b_len2);
+      let raw_t = cross(base_b, n) * t_hand;
+      let raw_t_len2 = dot(raw_t, raw_t);
+      base_t = select(geom_t, raw_t * inverseSqrt(raw_t_len2), raw_t_len2 > 1e-12);
+    } else {
+      let fallback_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.99);
+      let fb_t = cross(fallback_up, n);
+      let fb_t_len2 = dot(fb_t, fb_t);
+      base_t = select(vec3<f32>(1.0, 0.0, 0.0), fb_t * inverseSqrt(fb_t_len2), fb_t_len2 > 1e-12);
+      let fb_b = cross(n, base_t);
+      let fb_b_len2 = dot(fb_b, fb_b);
+      base_b = select(vec3<f32>(0.0, 1.0, 0.0), fb_b * inverseSqrt(fb_b_len2), fb_b_len2 > 1e-12);
     }
     let aniso_rot_p = aniso_rot - floor(aniso_rot * (1.0 / 3.14159265) + 0.25) * 3.14159265;
     let ca = cos(aniso_rot_p);
     let sa = sin(aniso_rot_p);
     aniso_t = base_t * ca + base_b * sa;
     aniso_b = base_b * ca - base_t * sa;
+    aniso_geom_b = geom_b * ca - geom_t * sa;
   }`
     : `  let f0 = mix(vec3<f32>(0.04), base, metallic);`;
   const brdfCall = physical
     ? `eval_physical_brdf(n, v, l, spec_l, spec_energy, base, f0, roughness, metallic, ndotv, clearcoat, cc_rough, sheen, sheen_color, sheen_rough, transmission, anisotropy, aniso_t, aniso_b)`
     : `eval_pbr_brdf(n, v, l, base, f0, roughness, metallic, ndotv)`;
   const channelFilter = extendedLights
-    ? `    if ((in.light_channels & light.flags_meta.w) == 0u) {
+    ? `    if ((in.obj_meta.y & light.flags_meta.w) == 0u) {
       continue;
     }
 `
@@ -1517,7 +1609,7 @@ export function kernelPbrDirectLighting(
   let ndotv = max(dot(n, v), 0.001);
 ${physicalSetup}
 
-  let dir_shadow = select(1.0, eval_shadow(in.world_pos, geom_n, cam_dist, in.pos.xy), in.recv_shadow > 0.5);
+  let dir_shadow = select(1.0, eval_shadow(in.world_pos, geom_n, cam_dist, in.pos.xy), in.obj_meta.x != 0u);
   let shadow_idx = u_view.light_meta.z;
 
   var direct = vec3<f32>(0.0);${
@@ -1552,26 +1644,26 @@ ${channelFilter}    let kind = light.flags_meta.x;${
       l = select(vec3<f32>(0.0, 1.0, 0.0), -light.direction_intensity.xyz / d_len, d_len > 1e-6);
       spec_l = l;
       if (i == shadow_idx && light.flags_meta.y != 0u) {
-        let dir_sh_int = clamp(light.extra.z, 0.0, 1.0);
+        let dir_sh_int = decode_light_shadow_params(light.extra).x;
         atten = mix(1.0, dir_shadow, dir_sh_int);
       } else if (
-        in.recv_shadow > 0.5 &&
+        in.obj_meta.x != 0u &&
         light.flags_meta.y != 0u &&
         light.flags_meta.z > 0u &&
         u_view.light_meta.y != 0u
       ) {
         let dir_slot = min(light.flags_meta.z - 1u, 3u);
-        let dir_sp = sample_cascade_pcf(dir_slot, in.world_pos, geom_n, in.pos.xy, true);
+        let dir_sh = decode_light_shadow_params(light.extra);
+        let dir_sp = sample_cascade_pcf(dir_slot, in.world_pos, geom_n, in.pos.xy, true, dir_sh.y, dir_sh.z);
         if (dir_sp.y > 0.5) {
-          let dir_sh_int = clamp(light.extra.z, 0.0, 1.0);
-          atten = mix(1.0, dir_sp.x, dir_sh_int);
+          atten = mix(1.0, dir_sp.x, dir_sh.x);
         }
       }${
         physical && extendedLights
           ? `
       if (!contact_applied) {
         contact_applied = true;
-        if ((u_view.view_flags.x & 64u) != 0u && !is_transparent && in.recv_shadow > 0.5) {
+        if ((u_view.view_flags.x & 64u) != 0u && !is_transparent && in.obj_meta.x != 0u) {
           let c_dims = vec2<i32>(textureDimensions(t_scene_backdrop, 0));
           let c_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
           atten = atten * textureLoad(t_scene_backdrop, c_px, 0).r;

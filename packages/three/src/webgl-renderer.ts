@@ -122,6 +122,15 @@ export class WebGLRenderer extends WebGPURenderer {
       forgeax: resolvedForgeax,
       alpha,
     });
+    // Per Three.js WebGLInfo.reset(), WebGLRenderer.info.reset() clears per-frame `render.calls`
+    // in addition to primitive counts (unlike WebGPURenderer where `render.calls` is monotonic).
+    const baseReset = this.info.reset.bind(this.info);
+    this.info.reset = () => {
+      baseReset();
+      this.info.calls = 0;
+      this.info.render.calls = 0;
+      this.info.compute.calls = 0;
+    };
     // Shadow refresh is native; WebGL's manual cadence flags are accepted as written.
     Object.assign(this.shadowMap, { autoUpdate: true, needsUpdate: false });
     this.operations = this.init().then(

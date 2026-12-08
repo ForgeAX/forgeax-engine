@@ -22,6 +22,7 @@ import {
   RedFormat,
   type RenderTarget,
   RGFormat,
+  type ShadowMapType,
   SRGBColorSpace,
   type Texture,
   type ToneMapping,
@@ -65,6 +66,7 @@ export interface DirectKernelRenderOptions {
   readonly toneMappingExposure: number;
   readonly shadowMapEnabled: boolean;
   readonly shadowMapAutoUpdate?: boolean | undefined;
+  readonly shadowMapType?: ShadowMapType | undefined;
   readonly updateMatrices: boolean;
   readonly renderTarget: RenderTarget | null;
   readonly activeCubeFace?: number | undefined;
@@ -114,6 +116,7 @@ export interface DirectRenderPassContext {
   readonly activeMipmapLevel: number;
   readonly shadowEnabled: boolean;
   readonly shadowAutoUpdate: boolean | undefined;
+  readonly shadowMapType: ShadowMapType | undefined;
 }
 
 export function resolveDirectTextureFormat(texture: Texture): GPUTextureFormat {
@@ -323,6 +326,7 @@ export function resolveDirectPassContext(
     activeMipmapLevel,
     shadowEnabled: options.shadowMapEnabled,
     shadowAutoUpdate: kind === 'reflector' ? false : options.shadowMapAutoUpdate,
+    shadowMapType: options.shadowMapType,
   };
 }
 

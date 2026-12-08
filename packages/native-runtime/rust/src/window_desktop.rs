@@ -433,9 +433,9 @@ impl ApplicationHandler for WindowEvents {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x as f64 * 40.0, y as f64 * 40.0),
-                    MouseScrollDelta::PixelDelta(pos) => (pos.x, pos.y),
+                let ((dx, dy), wheel_lines) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => ((x as f64, y as f64), true),
+                    MouseScrollDelta::PixelDelta(pos) => ((pos.x, pos.y), false),
                 };
                 let x = state.cursor_x;
                 let y = state.cursor_y;
@@ -446,8 +446,24 @@ impl ApplicationHandler for WindowEvents {
                     y: Some(y),
                     dx: Some(dx),
                     dy: Some(dy),
+                    wheel_lines: Some(wheel_lines),
                     shift_key: Some(mods.shift_key()),
                     ctrl_key: Some(mods.control_key()),
+                    alt_key: Some(mods.alt_key()),
+                    meta_key: Some(mods.super_key()),
+                    ..Default::default()
+                });
+            }
+            WindowEvent::PinchGesture { delta, .. } if delta.is_finite() && delta != 0.0 => {
+                let x = state.cursor_x;
+                let y = state.cursor_y;
+                let mods = state.modifiers;
+                state.events.push(JsWindowEvent {
+                    kind: "pointer-pinch".to_owned(),
+                    x: Some(x),
+                    y: Some(y),
+                    magnification: Some(delta),
+                    shift_key: Some(mods.shift_key()),
                     alt_key: Some(mods.alt_key()),
                     meta_key: Some(mods.super_key()),
                     ..Default::default()
@@ -599,7 +615,9 @@ impl KernelNativeWindow {
         {
             desc.backends = wgpu::Backends::DX12;
             desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromHwnd;
-            desc.backend_options.dx12 = desc.backend_options.dx12.with_env();
+            forgeax_render_kernel_wgpu::WgpuKernelExecutor::configure_windows_dx12_options(
+                &mut desc.backend_options.dx12,
+            );
         }
         #[cfg(target_os = "linux")]
         {

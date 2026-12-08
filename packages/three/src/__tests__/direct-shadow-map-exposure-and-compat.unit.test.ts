@@ -279,8 +279,10 @@ describe('Direct-kernel primary directional shadow map exposure & TSL compat', (
     const bladePlan = prepareDirectNodeSurface(bladeMat as never, false, bladeLedger, geo);
     expect(bladePlan).toBeDefined();
     expect(bladeLedger.snapshot().issues).toEqual([]);
-    expect(bladePlan?.wgsl).toContain('in.bladeT');
-    expect(bladePlan?.wgsl).toContain('forgeax_tsl_lm_direct');
+    // bladeCol (vec3) + bladeT (f32) pack into a single vec4 varying (_pk_v0) and feed BladeLightingModel.
+    expect(bladePlan?.wgsl).toContain('_ev_bladeT = _tsl_vs_out.bladeT;');
+    expect(bladePlan?.wgsl).toContain('out._pk_v0 = vec4<f32>(_ev_bladeCol, _ev_bladeT);');
+    expect(bladePlan?.wgsl).toContain('forgeax_tsl_lm_direct(in._pk_v0.w,');
 
     class LeafLightingModel extends PhysicalLightingModel {
       override direct(

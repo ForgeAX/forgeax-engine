@@ -330,6 +330,25 @@ else()
       target_link_options(forgeax-v8-host PRIVATE "-Wl,-undefined,dynamic_lookup")
       target_link_options(forgeax-v8-host-pump-budget-test PRIVATE "-Wl,-undefined,dynamic_lookup")
     endif()
+  elseif(WIN32)
+    # Stage Windows SDK dxcompiler.dll + dxil.dll next to forgeax-v8-host.exe so DX12
+    # uses DXC (SM 6.x) even on end-user machines without the Windows SDK installed.
+    file(GLOB _FORGEAX_WIN_DXC_CANDIDATES "C:/Program Files (x86)/Windows Kits/10/bin/*/x64/dxcompiler.dll")
+    if(_FORGEAX_WIN_DXC_CANDIDATES)
+      list(SORT _FORGEAX_WIN_DXC_CANDIDATES ORDER DESCENDING)
+      list(GET _FORGEAX_WIN_DXC_CANDIDATES 0 _FORGEAX_WIN_DXC_DLL)
+      get_filename_component(_FORGEAX_WIN_DXC_DIR "${_FORGEAX_WIN_DXC_DLL}" DIRECTORY)
+      add_custom_command(TARGET forgeax-v8-host POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_FORGEAX_WIN_DXC_DLL}" "$<TARGET_FILE_DIR:forgeax-v8-host>/dxcompiler.dll"
+        COMMENT "Staging dxcompiler.dll beside forgeax-v8-host.exe for DX12 DXC"
+      )
+      if(EXISTS "${_FORGEAX_WIN_DXC_DIR}/dxil.dll")
+        add_custom_command(TARGET forgeax-v8-host POST_BUILD
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_FORGEAX_WIN_DXC_DIR}/dxil.dll" "$<TARGET_FILE_DIR:forgeax-v8-host>/dxil.dll"
+          COMMENT "Staging dxil.dll beside forgeax-v8-host.exe for DX12 DXC"
+        )
+      endif()
+    endif()
   elseif(UNIX)
     target_link_options(forgeax-v8-host PRIVATE "-Wl,--gc-sections")
     target_link_options(forgeax-v8-host-pump-budget-test PRIVATE "-Wl,--gc-sections")

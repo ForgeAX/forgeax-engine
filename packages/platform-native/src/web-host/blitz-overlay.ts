@@ -34,6 +34,7 @@ export interface BlitzUiOverlayOptions {
   readonly uiOverlayStraight?: boolean;
   readonly clearColor?: readonly [number, number, number, number];
   readonly passPrefix?: string;
+  readonly onBeforeSync?: (nowMs: number) => void;
 }
 
 export interface BlitzUiOverlayController {
@@ -167,6 +168,7 @@ export function createBlitzUiOverlayController(
 
   const runOverlaySync = (nowMs: number): void => {
     pendingTickSynced = true;
+    options.onBeforeSync?.(nowMs);
     if (typeof blitzUi.syncPromotedCanvases === 'function') {
       activeCanvasLayers = blitzUi.syncPromotedCanvases(
         kernel.rawNativeHandle,

@@ -12,6 +12,7 @@ import {
   ACESFilmicToneMapping,
   AgXToneMapping,
   type AmbientLight,
+  BasicShadowMap,
   type Camera,
   Color,
   CubeReflectionMapping,
@@ -30,9 +31,11 @@ import {
   NeutralToneMapping,
   NoToneMapping,
   type Object3D,
+  PCFShadowMap,
   type PointLight,
   ReinhardToneMapping,
   Scene,
+  type ShadowMapType,
   type SpotLight,
   type Texture,
   type ToneMapping,
@@ -1136,6 +1139,54 @@ function syncDirectionalLightShadowMatrix(
   dir.shadow.matrix.multiplyMatrices(tempShadowBiasMat4, tempShadowVpMat4);
 }
 
+function resolveDirectionalShadowFilter(
+  shadowMapType: ShadowMapType | undefined,
+): number | undefined {
+  if (shadowMapType === BasicShadowMap) return 1;
+  if (shadowMapType === PCFShadowMap) return 6;
+  return undefined;
+}
+
+function buildDirectionalLightInput(
+  id: number,
+  dir: DirectionalLight,
+  eye: [number, number, number],
+  direction: [number, number, number],
+  target: [number, number, number],
+  shadowDist: number,
+  castShadow: boolean,
+  secondarySlot: number,
+  shadowFilter: number | undefined,
+  shadowMapSize: number,
+  shadowViewProj: Float32Array | undefined,
+  shadowLayerMask: number | undefined,
+  packedCascades: ReturnType<typeof preparePrimaryDirectionalCascadeState>['primaryPackedCascades'],
+  biasFields: ReturnType<typeof resolveShadowBiasFields>,
+  lightingChannels: number | undefined,
+): KernelStandardLightInput {
+  return {
+    id,
+    kind: 'directional',
+    position: eye,
+    direction,
+    color: [dir.color.r, dir.color.g, dir.color.b],
+    intensity: dir.intensity,
+    castShadow,
+    ...(secondarySlot >= 0 ? { cascadeCount: secondarySlot + 1 } : {}),
+    shadowDistance: shadowDist,
+    shadowTarget: target,
+    shadowIntensity: dir.shadow?.intensity ?? 1.0,
+    shadowBiasMode: 'constant',
+    ...(shadowFilter !== undefined ? { shadowFilter } : {}),
+    ...(shadowMapSize > 0 ? { shadowMapSize } : {}),
+    ...(shadowViewProj !== undefined ? { shadowViewProj } : {}),
+    ...(shadowLayerMask !== undefined ? { shadowLayerMask } : {}),
+    ...(packedCascades !== undefined ? packedCascades : {}),
+    ...(biasFields ?? {}),
+    ...(lightingChannels === undefined ? {} : { lightingChannels }),
+  };
+}
+
 function appendDirectionalLights(
   directional: readonly DirectionalLight[],
   shadowMapEnabled: boolean,
@@ -1143,7 +1194,9 @@ function appendDirectionalLights(
   state: { nextId: number; nextShadowSlot: number },
   cameraLayerMask?: number,
   lightChannelMap?: ReadonlyMap<object, number>,
+  shadowMapType?: ShadowMapType,
 ): DirectionalLight | undefined {
+  const shadowFilter = resolveDirectionalShadowFilter(shadowMapType);
   const cascadePlan =
     shadowMapEnabled && state.nextShadowSlot === 0
       ? collectDirectionalCascadePlan(directional)
@@ -1184,25 +1237,25 @@ function appendDirectionalLights(
     const packedCascades = isPrimaryCaster ? primaryState?.primaryPackedCascades : undefined;
     const biasFields = resolveShadowBiasFields(dir);
     const lightingChannels = resolveLightChannelsForOverride(dir, lightChannelMap);
-    lights.push({
-      id: state.nextId++,
-      kind: 'directional',
-      position: eye,
-      direction: axis.direction,
-      color: [dir.color.r, dir.color.g, dir.color.b],
-      intensity: dir.intensity,
-      castShadow,
-      ...(secondarySlot >= 0 ? { cascadeCount: secondarySlot + 1 } : {}),
-      shadowDistance: shadowDist,
-      shadowTarget: target,
-      shadowIntensity: dir.shadow?.intensity ?? 1.0,
-      ...(shadowMapSize > 0 ? { shadowMapSize } : {}),
-      ...(shadowViewProj !== undefined ? { shadowViewProj } : {}),
-      ...(shadowLayerMask !== undefined ? { shadowLayerMask } : {}),
-      ...(packedCascades !== undefined ? packedCascades : {}),
-      ...(biasFields ?? {}),
-      ...(lightingChannels === undefined ? {} : { lightingChannels }),
-    });
+    lights.push(
+      buildDirectionalLightInput(
+        state.nextId++,
+        dir,
+        eye,
+        axis.direction,
+        target,
+        shadowDist,
+        castShadow,
+        secondarySlot,
+        shadowFilter,
+        shadowMapSize,
+        shadowViewProj,
+        shadowLayerMask,
+        packedCascades,
+        biasFields,
+        lightingChannels,
+      ),
+    );
   }
   return primaryShadowLight;
 }
@@ -1302,6 +1355,7 @@ function pushSpotLightInput(
   const outerCos = Math.cos(sp.angle);
   const innerCos = Math.cos(sp.angle * (1 - sp.penumbra));
   const shadowLayerMask = resolveShadowLayerMask(sp.shadow?.camera, cameraLayerMask);
+  const biasFields = resolveShadowBiasFields(sp);
   const lightingChannels = resolveLightChannelsForOverride(sp, lightChannelMap);
   lights.push({
     id: state.nextId++,
@@ -1321,6 +1375,7 @@ function pushSpotLightInput(
     shadowDistance: sp.shadow?.camera?.far ?? (sp.distance > 0 ? sp.distance : 40),
     shadowIntensity: sp.shadow?.intensity ?? 1.0,
     ...(shadowLayerMask !== undefined ? { shadowLayerMask } : {}),
+    ...(biasFields ?? {}),
     ...(lightingChannels === undefined ? {} : { lightingChannels }),
   });
 }
@@ -1539,6 +1594,7 @@ export function extractDirectLighting(
   skipEnvIrradianceFallback = false,
   cameraLayerMask?: number,
   lightChannelMap?: ReadonlyMap<object, number>,
+  shadowMapType?: ShadowMapType,
 ): {
   readonly lights: readonly KernelStandardLightInput[];
   readonly skylight: KernelStandardSkylightInput;
@@ -1553,6 +1609,7 @@ export function extractDirectLighting(
     state,
     cameraLayerMask,
     lightChannelMap,
+    shadowMapType,
   );
   appendLocalLights(
     collected.point,

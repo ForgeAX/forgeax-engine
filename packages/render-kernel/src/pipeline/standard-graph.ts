@@ -591,7 +591,7 @@ function addShadowPass(
             sortMode: SORT_MATERIAL_PSO,
             drawFlags: DRAW_FLAG_INSTANCING | DRAW_FLAG_SHADOW_CASTER_ONLY,
             queueMin: 2451,
-            queueMax: 2490,
+            queueMax: 2470,
             viewUniformOffset: uOff,
             viewUniformLength: uLen,
             overrideShader: frame.shaders.skinnedShadow,

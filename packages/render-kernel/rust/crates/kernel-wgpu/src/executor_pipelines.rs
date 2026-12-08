@@ -66,16 +66,22 @@ impl WgpuKernelExecutor {
                 || pass_color_formats.is_empty()
                 || entry.color_formats.as_slice() == pass_color_formats
             {
+                entry.touch(self.executed_frame_count);
                 return Some(entry);
             }
         }
         if !pass_color_formats.is_empty() {
             let fmt_key = ([w0, w1, w2, w3], target_samples, pass_color_formats.to_vec());
             if let Some(entry) = self.pso_by_key_fmt.get(&fmt_key) {
+                entry.touch(self.executed_frame_count);
                 return Some(entry);
             }
         }
-        self.get_pso_slot(slot_id, target_samples)
+        let found = self.get_pso_slot(slot_id, target_samples);
+        if let Some(entry) = found {
+            entry.touch(self.executed_frame_count);
+        }
+        found
     }
 
     #[inline]
@@ -85,6 +91,7 @@ impl WgpuKernelExecutor {
     }
 
     pub fn register_pipeline(&mut self, slot_id: u32, pso: wgpu::RenderPipeline) {
+        let frame = self.executed_frame_count;
         self.set_pso_slot(
             slot_id,
             1,
@@ -93,6 +100,7 @@ impl WgpuKernelExecutor {
                 is_4bgl: false,
                 has_custom_mat_layout: false,
                 color_formats: Vec::new(),
+                last_used_frame: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(frame)),
             },
         );
         self.invalidate_frame_bg_cache();
@@ -499,6 +507,7 @@ impl WgpuKernelExecutor {
         if let Some(ref mut pc) = self.pipeline_cache {
             pc.note_pipeline_compiled();
         }
+        self.compiled_psos_this_frame = self.compiled_psos_this_frame.saturating_add(1);
         if let Some(s) = self.shaders.get_mut(&shader_id) {
             s.has_compiled_pso = true;
         }
@@ -513,6 +522,9 @@ impl WgpuKernelExecutor {
             } else {
                 shader_default_formats
             },
+            last_used_frame: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                self.executed_frame_count,
+            )),
         };
         if use_fmt_override {
             self.pso_by_key_fmt
@@ -574,6 +586,16 @@ impl WgpuKernelExecutor {
         scene: &RetainedRenderScene,
         pso_table: &mut PsoTable,
     ) -> u32 {
+        let eager_reclaim = cfg!(any(target_os = "ios", target_os = "android"));
+        self.prewarm_uncompiled_scene_psos_with_reclaim(scene, pso_table, eager_reclaim)
+    }
+
+    pub(super) fn prewarm_uncompiled_scene_psos_with_reclaim(
+        &mut self,
+        scene: &RetainedRenderScene,
+        pso_table: &mut PsoTable,
+        eager_reclaim: bool,
+    ) -> u32 {
         let obj_count = scene.object_count();
         if obj_count == 0 {
             return 0;
@@ -590,7 +612,10 @@ impl WgpuKernelExecutor {
         let opaque_sig = self.observed_opaque_pass.clone();
         let transp_sig = self.observed_transparent_pass.clone();
         let mut seen: std::collections::HashSet<[u32; 4]> = std::collections::HashSet::new();
-        let mut compiled = 0u32;
+        // Collect uncompiled PSOs and group by `shader_key` so each shader compiles all its
+        // variants contiguously and (when `eager_reclaim` is active on mobile) releases its
+        // `wgpu::ShaderModule` (Naga IR + Metal MTLLibrary) immediately after its group finishes.
+        let mut pending: Vec<(u32, [u32; 4], u32, bool)> = Vec::new();
 
         for row in 0..obj_count {
             let mesh_id = scene.mesh_ids[row];
@@ -599,7 +624,8 @@ impl WgpuKernelExecutor {
             else {
                 continue;
             };
-            let Some(shader) = self.shaders.get(&mat.shader_program_id) else {
+            let shader_key = Self::shader_map_key(mat.shader_program_id);
+            let Some(shader) = self.shaders.get(&shader_key) else {
                 continue;
             };
             if shader.desc.compute_entry_point.is_some() && shader.desc.vertex_entry_point.is_none()
@@ -641,16 +667,43 @@ impl WgpuKernelExecutor {
             }
             let pso = pso_table.get_or_admit(key, PsoStatus::Ready);
             if !self.has_compiled_render_pipeline(w, pso.slot_id, *sample_count, color_formats) {
-                self.ensure_render_pipeline(
-                    w[0],
-                    w[1],
-                    w[2],
-                    w[3],
-                    pso.slot_id,
-                    *sample_count,
-                    color_formats,
-                );
-                compiled = compiled.saturating_add(1);
+                pending.push((shader_key, w, pso.slot_id, is_transparent));
+            }
+        }
+        pending.sort_unstable_by_key(|&(shader_key, _, slot_id, _)| (shader_key, slot_id));
+
+        let mut compiled = 0u32;
+        for idx in 0..pending.len() {
+            let (shader_key, w, slot_id, is_transparent) = pending[idx];
+            let sig_opt = if is_transparent {
+                transp_sig.as_ref().or(opaque_sig.as_ref())
+            } else {
+                opaque_sig.as_ref().or(transp_sig.as_ref())
+            };
+            let Some((_, sample_count, color_formats)) = sig_opt else {
+                continue;
+            };
+            self.ensure_render_pipeline(
+                w[0],
+                w[1],
+                w[2],
+                w[3],
+                slot_id,
+                *sample_count,
+                color_formats,
+            );
+            compiled = compiled.saturating_add(1);
+            if eager_reclaim {
+                let next_diff_shader = pending
+                    .get(idx + 1)
+                    .is_none_or(|&(next_sk, ..)| next_sk != shader_key);
+                if next_diff_shader {
+                    let _ = self.reclaim_shader_module_now(shader_key);
+                }
+                if compiled % 4 == 0 {
+                    self.pending_purge_bytes = 0;
+                    super::apple_autoreleasepool(super::purge_native_allocator);
+                }
             }
         }
         self.last_prewarmed_resource_gen = self.pso_prewarm_resource_gen;
@@ -660,15 +713,20 @@ impl WgpuKernelExecutor {
             if let Some(ref mut pc) = self.pipeline_cache {
                 pc.maybe_flush_async();
             }
+            if eager_reclaim {
+                let _ = self.reclaim_compiled_shader_modules_now();
+                super::apple_autoreleasepool(super::purge_native_allocator);
+            }
         }
         compiled
     }
 
     pub(super) fn ensure_fullscreen_pipeline(&mut self, shader_id: u32, pass_sample_count: u32) {
+        let key = Self::shader_map_key(shader_id);
         let target_samples = if pass_sample_count > 1 { 4 } else { 1 };
         let needs = self
             .shaders
-            .get(&shader_id)
+            .get(&key)
             .map(|s| {
                 if target_samples > 1 {
                     s.fullscreen_pipeline_msaa.is_none()
@@ -680,10 +738,10 @@ impl WgpuKernelExecutor {
         if !needs {
             return;
         }
-        if !self.ensure_shader_module(shader_id) {
+        if !self.ensure_shader_module(key) {
             return;
         }
-        let Some(shader) = self.shaders.get(&shader_id) else {
+        let Some(shader) = self.shaders.get(&key) else {
             return;
         };
         let default_color_fmt = self
@@ -787,54 +845,56 @@ impl WgpuKernelExecutor {
         let pso_cache = self.pipeline_cache.as_ref().map(|c| c.cache());
         #[cfg(target_arch = "wasm32")]
         let pso_cache: Option<&wgpu::PipelineCache> = None;
-        let pso = self
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(&label),
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module: shader_module,
-                    entry_point: Some(
-                        shader
-                            .desc
-                            .vertex_entry_point
-                            .as_deref()
-                            .unwrap_or("vs_main"),
-                    ),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: shader_module,
-                    entry_point: Some(
-                        shader
-                            .desc
-                            .fragment_entry_point
-                            .as_deref()
-                            .unwrap_or("fs_main"),
-                    ),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &color_targets,
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil,
-                multisample: wgpu::MultisampleState {
-                    count: if target_samples > 1 {
-                        target_samples
-                    } else {
-                        shader.desc.sample_count.max(1)
+        let pso = super::apple_autoreleasepool(|| {
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(&label),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: shader_module,
+                        entry_point: Some(
+                            shader
+                                .desc
+                                .vertex_entry_point
+                                .as_deref()
+                                .unwrap_or("vs_main"),
+                        ),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[],
                     },
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview_mask: None,
-                cache: pso_cache,
-            });
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader_module,
+                        entry_point: Some(
+                            shader
+                                .desc
+                                .fragment_entry_point
+                                .as_deref()
+                                .unwrap_or("fs_main"),
+                        ),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &color_targets,
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil,
+                    multisample: wgpu::MultisampleState {
+                        count: if target_samples > 1 {
+                            target_samples
+                        } else {
+                            shader.desc.sample_count.max(1)
+                        },
+                        mask: !0,
+                        alpha_to_coverage_enabled: false,
+                    },
+                    multiview_mask: None,
+                    cache: pso_cache,
+                })
+        });
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mut pc) = self.pipeline_cache {
             pc.note_pipeline_compiled();
         }
-        if let Some(s) = self.shaders.get_mut(&shader_id) {
+        self.compiled_psos_this_frame = self.compiled_psos_this_frame.saturating_add(1);
+        if let Some(s) = self.shaders.get_mut(&key) {
             s.has_compiled_pso = true;
             if target_samples > 1 {
                 s.fullscreen_pipeline_msaa = Some(pso);
@@ -845,18 +905,19 @@ impl WgpuKernelExecutor {
     }
 
     pub(super) fn ensure_compute_pipeline(&mut self, shader_id: u32) {
+        let key = Self::shader_map_key(shader_id);
         let needs = self
             .shaders
-            .get(&shader_id)
+            .get(&key)
             .map(|s| s.compute_pipeline.is_none())
             .unwrap_or(false);
         if !needs {
             return;
         }
-        if !self.ensure_shader_module(shader_id) {
+        if !self.ensure_shader_module(key) {
             return;
         }
-        let Some(shader) = self.shaders.get(&shader_id) else {
+        let Some(shader) = self.shaders.get(&key) else {
             return;
         };
         let Some(shader_module) = shader.module.as_ref() else {
@@ -872,27 +933,29 @@ impl WgpuKernelExecutor {
             .as_deref()
             .map(|l| format!("{l}.compute"))
             .unwrap_or_else(|| format!("kernel.cs.{shader_id}"));
-        let pso = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(&label),
-                layout: None,
-                module: shader_module,
-                entry_point: Some(
-                    shader
-                        .desc
-                        .compute_entry_point
-                        .as_deref()
-                        .unwrap_or("cs_main"),
-                ),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: pso_cache,
-            });
+        let pso = super::apple_autoreleasepool(|| {
+            self.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(&label),
+                    layout: None,
+                    module: shader_module,
+                    entry_point: Some(
+                        shader
+                            .desc
+                            .compute_entry_point
+                            .as_deref()
+                            .unwrap_or("cs_main"),
+                    ),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: pso_cache,
+                })
+        });
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mut pc) = self.pipeline_cache {
             pc.note_pipeline_compiled();
         }
-        if let Some(s) = self.shaders.get_mut(&shader_id) {
+        self.compiled_psos_this_frame = self.compiled_psos_this_frame.saturating_add(1);
+        if let Some(s) = self.shaders.get_mut(&key) {
             s.has_compiled_pso = true;
             s.compute_pipeline = Some(pso);
         }
@@ -953,33 +1016,34 @@ impl WgpuKernelExecutor {
         let pso_cache = self.pipeline_cache.as_ref().map(|c| c.cache());
         #[cfg(target_arch = "wasm32")]
         let pso_cache: Option<&wgpu::PipelineCache> = None;
-        let pso = self
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("kernel.mipgen.pso"),
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: pso_cache,
-            });
+        let pso = super::apple_autoreleasepool(|| {
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("kernel.mipgen.pso"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some("vs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some("fs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: pso_cache,
+                })
+        });
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mut pc) = self.pipeline_cache {
             pc.note_pipeline_compiled();

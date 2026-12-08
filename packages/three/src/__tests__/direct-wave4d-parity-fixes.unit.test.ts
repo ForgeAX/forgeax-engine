@@ -5,6 +5,7 @@ import {
 import {
   ACESFilmicToneMapping,
   AdditiveBlending,
+  BasicShadowMap,
   ClampToEdgeWrapping,
   Color,
   DataTexture,
@@ -24,6 +25,7 @@ import {
   NormalBlending,
   Object3D,
   PCFShadowMap,
+  PCFSoftShadowMap,
   PerspectiveCamera,
   PlaneGeometry,
   RepeatWrapping,
@@ -36,6 +38,7 @@ import {
 } from 'three/src/Three.Core.js';
 import { vec4 } from 'three/src/Three.TSL.js';
 import { describe, expect, it } from 'vitest';
+import { extractDirectLighting } from '../direct/direct-camera-env';
 import { bakeEquirectCubemapPayload } from '../direct/direct-texture-packing';
 import { MeshStandardNodeMaterial, WebGPURenderer } from '../index';
 
@@ -289,14 +292,15 @@ describe('Wave 4d rendering parity fixes (#34, #33, #18, castShadowNode)', () =>
       );
 
       // Upper rim peak (near top grazing edge) should be bright, falling off cleanly below it,
-      // while the equatorial horizontal anisotropic band remains brightly lit by key + IBL.
+      // while the equatorial horizontal anisotropic band remains brightly lit by key + IBL under
+      // UE 5.8.1's unit-orthonormal (T, B, n) tangent frame.
       const topRimLuma = avgRegionLuma(pixels, w, 72, 24, 88, 32);
       const midUpperLuma = avgRegionLuma(pixels, w, 72, 38, 88, 46);
-      const equatorBandLuma = avgRegionLuma(pixels, w, 70, 56, 90, 68);
+      const equatorBandLuma = avgRegionLuma(pixels, w, 70, 50, 90, 68);
       const lowerDarkLuma = avgRegionLuma(pixels, w, 70, 92, 90, 108);
       expect(topRimLuma).toBeGreaterThan(midUpperLuma + 25);
-      expect(equatorBandLuma).toBeGreaterThan(lowerDarkLuma + 30);
-      expect(equatorBandLuma).toBeGreaterThan(60);
+      expect(equatorBandLuma).toBeGreaterThan(lowerDarkLuma + 25);
+      expect(equatorBandLuma).toBeGreaterThan(42);
     } finally {
       renderer.dispose();
       kernel.dispose();
@@ -427,4 +431,58 @@ describe('Wave 4d rendering parity fixes (#34, #33, #18, castShadowNode)', () =>
       kernel.dispose();
     }
   }, 30000);
+
+  it('wires renderer.shadowMap.type into directional light shadowFilter (PCF=6 Vogel disk, Basic=1, others default)', () => {
+    const sun = new DirectionalLight(0xffffff, 2.0);
+    sun.position.set(10, 20, 10);
+    sun.castShadow = true;
+    sun.updateMatrixWorld();
+    sun.target.updateMatrixWorld();
+    const collected = {
+      directional: [sun],
+      point: [],
+      spot: [],
+      rect: [],
+      ambient: [],
+      hemisphere: [],
+    };
+    const pcf = extractDirectLighting(
+      collected,
+      true,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      PCFShadowMap,
+    );
+    expect(pcf.lights[0]?.shadowFilter).toBe(6);
+
+    const basic = extractDirectLighting(
+      collected,
+      true,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      BasicShadowMap,
+    );
+    expect(basic.lights[0]?.shadowFilter).toBe(1);
+
+    const soft = extractDirectLighting(
+      collected,
+      true,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      PCFSoftShadowMap,
+    );
+    expect(soft.lights[0]?.shadowFilter).toBeUndefined();
+
+    const unspecified = extractDirectLighting(collected, true);
+    expect(unspecified.lights[0]?.shadowFilter).toBeUndefined();
+  });
 });

@@ -289,6 +289,14 @@ impl UiDocument {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.dirty |= self.document.resolve_with_repaint(self.time_ms / 1000.0);
+        for _ in 0..8 {
+            if !self.resources.take_cached_delivery() {
+                break;
+            }
+            self.document.handle_messages();
+            self.dirty |= self.document.resolve_with_repaint(self.time_ms / 1000.0);
+            self.dirty = true;
+        }
         if self
             .document
             .get_focussed_node_id()
@@ -304,6 +312,20 @@ impl UiDocument {
             self.dirty = true;
         }
         self.layout_resolved = true;
+    }
+
+    /// Releases cached URL fetch payloads and resets the persistent GPU UI image cache so
+    /// hidden screens (e.g. main menu / loading / previous scene art) do not remain pinned
+    /// in RAM or GPU VRAM across scene switches or OS memory-pressure trims.
+    pub fn clear_transient_caches(&mut self) -> usize {
+        let freed = self.resources.clear_cache();
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            self.gpu_image_cache.clear();
+            self.last_vello_fingerprint = None;
+        }
+        self.dirty = true;
+        freed
     }
 }
 
@@ -378,6 +400,10 @@ impl UiDocument {
     }
 
     pub fn resource_requests(&mut self) -> Vec<u32> {
+        if self.resources.take_cached_delivery() {
+            self.document.handle_messages();
+            self.mark_dirty();
+        }
         if !self.layout_resolved {
             self.resolve();
         }
@@ -1750,8 +1776,11 @@ impl UiDocument {
         let node_id = NodeId::from_u64(id);
         let node = self.document.get_node_mut(node_id)
             .ok_or("ui-stale-node: node identity is no longer live")?;
-        if !node.element_data().is_some_and(|element| element.name.local == blitz_dom::local_name!("canvas")) {
-            return Err("ui-invalid-node: expected a canvas element".into());
+        if !node.element_data().is_some_and(|element| {
+            element.name.local == blitz_dom::local_name!("canvas")
+                || element.name.local == blitz_dom::local_name!("video")
+        }) {
+            return Err("ui-invalid-node: expected a canvas or video element".into());
         }
         if texture != 0 && (width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32) {
             return Err("ui-invalid-canvas-image: invalid texture dimensions".into());

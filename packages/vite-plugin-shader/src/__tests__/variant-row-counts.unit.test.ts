@@ -33,7 +33,7 @@ it('pins the published variant row count per engine material and program', async
     if (key === 'forgeax::default-standard-pbr' || key === 'forgeax::default-shadow-caster') {
       const rowsPerWaterLane: Readonly<Record<`${boolean}/${boolean}`, number>> =
         key === 'forgeax::default-standard-pbr'
-          ? { 'false/false': 3640, 'false/true': 640, 'true/false': 3504, 'true/true': 3488 }
+          ? { 'false/false': 1992, 'false/true': 352, 'true/false': 1856, 'true/true': 1840 }
           : { 'false/false': 224, 'false/true': 32, 'true/false': 160, 'true/true': 160 };
       // Independent full-receiver lean lighting adds 96 rows per active lane;
       // its 32 lean-input rows also retain the dormant Water format.
@@ -60,11 +60,7 @@ it('pins the published variant row count per engine material and program', async
     if (key === 'forgeax::engine-standard-deferred-lighting') {
       expect(
         variants.filter(
-          (row) =>
-            !row.DEFERRED_DIFFUSE_GI_AVAILABLE &&
-            !row.DEFERRED_LIGHT_PROBE_AVAILABLE &&
-            !row.DEFERRED_SCREEN_AO_AVAILABLE &&
-            !row.DEFERRED_CAPSULE_SHADOW_AVAILABLE,
+          (row) => !row.DEFERRED_SCREEN_AO_AVAILABLE && !row.DEFERRED_CAPSULE_SHADOW_AVAILABLE,
         ),
       ).toHaveLength(16);
     }
@@ -85,7 +81,7 @@ it('pins the published variant row count per engine material and program', async
       const withoutSsr = variants.filter((row) => !row.FORWARD_INLINE_SSR);
       const added = withoutSsr.filter((row) => !row.DIRECTIONAL_SHADOW_SIMPLE && row.LEAN_LIGHTING);
       expect(added).toHaveLength(16);
-      expect(withoutSsr.filter((row) => !added.includes(row))).toHaveLength(128);
+      expect(withoutSsr.filter((row) => !added.includes(row))).toHaveLength(80);
     }
   }
   const total = Object.values(rows).reduce((sum, count) => sum + count, 0);
@@ -94,18 +90,18 @@ it('pins the published variant row count per engine material and program', async
     {
       "rows": {
         "forgeax::default-shadow-caster": 576,
-        "forgeax::default-standard-pbr": 13064,
+        "forgeax::default-standard-pbr": 7048,
         "forgeax::default-unlit": 416,
         "forgeax::engine-ray-path-tracer": 2,
-        "forgeax::engine-standard-deferred-lighting": 256,
+        "forgeax::engine-standard-deferred-lighting": 64,
         "forgeax::msdf-text": 6,
-        "forgeax::pbr-skin": 1484,
+        "forgeax::pbr-skin": 844,
         "forgeax::sprite": 12,
         "forgeax::sprite-lit": 12,
-        "forgeax::standard-terrain": 184,
-        "forgeax::standard-terrain-detail": 184,
+        "forgeax::standard-terrain": 124,
+        "forgeax::standard-terrain-detail": 124,
         "forgeax::standard-terrain-detail-shadow": 16,
-        "forgeax::standard-terrain-ids": 184,
+        "forgeax::standard-terrain-ids": 124,
         "forgeax::standard-terrain-ids-shadow": 16,
         "forgeax::standard-terrain-shadow": 16,
         "forgeax::vfx-render.particles.beam": 3,
@@ -123,7 +119,7 @@ it('pins the published variant row count per engine material and program', async
         "forgeax::vfx-render.particles.trail": 3,
         "forgeax::vfx-render.particles.trail-inputs": 3,
       },
-      "total": 16503,
+      "total": 9475,
     }
   `);
 });

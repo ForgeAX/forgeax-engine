@@ -12,7 +12,6 @@ import { parseAllDocuments, parse as parseYaml, stringify as stringifyYaml } fro
 import { writeApiReference } from './engine-api-index.mjs';
 import { packEngineAuthoring } from './engine-authoring-package.mjs';
 import { bundleEngineArchive } from './engine-bundle.mjs';
-import { packOfflineEngineZip } from './engine-offline-bundle.mjs';
 import {
   assertNoRetiredPackageFiles,
   consumerSkillLinks,
@@ -366,7 +365,6 @@ try {
   engineTarball.integrity = `sha512-${createHash('sha512').update(engineBytes).digest('base64')}`;
   engineTarball.shasum = createHash('sha1').update(engineBytes).digest('hex');
 
-  const templateManifests = [];
   const registry = createServer(async (request, response) => {
     const url = request.url ?? '/';
     if (decodeURIComponent(url.split('?', 1)[0]).startsWith('/@forgeax/view')) {
@@ -492,11 +490,6 @@ try {
         resolve(template, 'package.json'),
         `${JSON.stringify(templateManifest, null, 2)}\n`,
       );
-      templateManifests.push({
-        id: engineTemplate.id,
-        manifest: templateManifest,
-        workspaceYaml: await readFile(resolve(template, 'pnpm-workspace.yaml'), 'utf8'),
-      });
       await run(
         'corepack',
         [
@@ -651,20 +644,6 @@ try {
   await mkdir(outputRoot, { recursive: true });
   const archivePath = resolve(outputRoot, filename);
   await cp(stagedArchive, archivePath, { errorOnExist: true, force: false });
-  let offlineZip;
-  if (args.includes('--offline-zip')) {
-    const zipName = `forgeax-engine-${version}-${process.platform}-${process.arch}.zip`;
-    offlineZip = await engineStage('pack portable offline Engine zip', () =>
-      packOfflineEngineZip({
-        engineArchive: archivePath,
-        templateManifests,
-        pnpmStoreDir: resolve(stagingRoot, 'store', 'pnpm'),
-        destination: resolve(outputRoot, zipName),
-        version,
-        pnpmVersion,
-      }),
-    );
-  }
   const result = {
     ok: true,
     package: '@forgeax/engine',
@@ -674,7 +653,6 @@ try {
     archive: archivePath,
     bytes,
     sha256: sha,
-    ...(offlineZip === undefined ? {} : { offlineZip }),
   };
   await writeFile(
     resolve(outputRoot, 'engine-package.json'),

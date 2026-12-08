@@ -740,6 +740,7 @@ export class NativeRenderKernel {
   readonly backendKind: KernelBackendKind = 'rust-wgpu-native';
   readonly mode = 'native' as const;
   readonly supportsScene4Bgl: boolean;
+  private sceneAccelSupported: boolean;
   readonly version: string;
   readonly assets: NativeKernelAssetApi;
 
@@ -767,6 +768,7 @@ export class NativeRenderKernel {
         window !== undefined ? JSON.stringify(window) : null,
       );
     this.supportsScene4Bgl = this.handle.supportsScene4Bgl?.() ?? true;
+    this.sceneAccelSupported = this.readNativeSceneAccelSupport();
     const updateMeshVertices = this.handle.updateMeshVertices?.bind(this.handle);
     const updateMeshIndices = this.handle.updateMeshIndices?.bind(this.handle);
     const updateMeshSubmeshes = this.handle.updateMeshSubmeshes?.bind(this.handle);
@@ -1121,8 +1123,24 @@ export class NativeRenderKernel {
     return this.wrap('trimPoolTextures', () => this.handle.trimPoolTextures());
   }
 
+  get supportsSceneAccel(): boolean {
+    return this.sceneAccelSupported;
+  }
+
+  private readNativeSceneAccelSupport(): boolean {
+    try {
+      return this.handle.stats?.()?.rayQuery === true;
+    } catch {
+      return false;
+    }
+  }
+
   recoverDevice(): Result<number, KernelError> {
-    return this.wrap('recoverDevice', () => this.handle.recoverDevice());
+    const res = this.wrap('recoverDevice', () => this.handle.recoverDevice());
+    if (res.ok) {
+      this.sceneAccelSupported = this.readNativeSceneAccelSupport();
+    }
+    return res;
   }
 
   getThreadStats(): Result<NativeThreadStats, KernelError> {

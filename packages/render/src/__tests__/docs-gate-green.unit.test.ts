@@ -30,7 +30,7 @@ const instancesSource = read('../components/instances.ts');
 const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 
 function readWaterConsumerCodeBlock(): string {
-  const marker = renderReadme.indexOf('export async function drawProbeLitWater(');
+  const marker = renderReadme.indexOf('export async function drawLitWater(');
   const blockStart = renderReadme.lastIndexOf('```ts', marker);
   const blockEnd = renderReadme.indexOf('```', marker);
   expect(marker).toBeGreaterThanOrEqual(0);

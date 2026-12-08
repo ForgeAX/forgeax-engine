@@ -10,9 +10,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "test:materials": "node --test scripts/__tests__/gi-materials.test.mjs",
-    "smoke": "node scripts/smoke-dawn.mjs",
-    "reference": "node scripts/reference.mjs",
-    "coverage": "node scripts/coverage.mjs"
+    "smoke": "node scripts/smoke-dawn.mjs"
   },
   "forgeax": {
     "smokeInvocation": "pnpm --filter @forgeax/hello-gi smoke",

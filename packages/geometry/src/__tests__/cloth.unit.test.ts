@@ -101,4 +101,44 @@ describe('cloth surface binding', () => {
       }).ok,
     ).toBe(false);
   });
+
+  it('binds a fine 32-bit display mesh whose vertices lie on control edges', () => {
+    const nu = 65;
+    const nv = 33;
+    const fine: number[] = [];
+    const triangles: number[] = [];
+    for (let j = 0; j < nv; j++)
+      for (let i = 0; i < nu; i++) {
+        fine.push((i / (nu - 1)) * 2, -(j / (nv - 1)) * 1.2, 0);
+        if (i < nu - 1 && j < nv - 1) {
+          const a = j * nu + i;
+          triangles.push(a, a + 1, a + nu + 1, a, a + nu + 1, a + nu);
+        }
+      }
+    const count = nu * nv;
+    const display = createMeshBuilder({
+      attributes: {
+        position: Float32Array.from(fine),
+        normal: Float32Array.from({ length: count * 3 }, (_, k) => (k % 3 === 2 ? 1 : 0)),
+        tangent: Float32Array.from({ length: count * 4 }, (_, k) =>
+          k % 4 === 0 || k % 4 === 3 ? 1 : 0,
+        ),
+        uv: new Float32Array(count * 2),
+      },
+      indices: Uint32Array.from(triangles),
+    })
+      .build()
+      .unwrap();
+    const baked = bakeClothSurface(guid, display, fine, triangles, {
+      physics: { preset: 'denim', arealDensity: 0.4 },
+    });
+    expect(baked.ok).toBe(true);
+    expect(baked.unwrap().physics).toEqual({ preset: 'denim', arealDensity: 0.4 });
+    expect(
+      bakeClothSurface(guid, display, fine, triangles, { physics: { preset: 'wool' as never } }).ok,
+    ).toBe(false);
+    expect(
+      bakeClothSurface(guid, display, fine, triangles, { physics: { arealDensity: 0 } }).ok,
+    ).toBe(false);
+  });
 });

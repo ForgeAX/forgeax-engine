@@ -13,9 +13,6 @@
 #import forgeax_pbr::ibl_shared::{standardSpecularOcclusion}
 #import forgeax_pbr::specular_aa::{geometricNormalSpread, shadingNormalSpread, specularAntiAliasedRoughness}
 #import forgeax_pbr::standard_lighting::{SkylightUniforms, evaluateStandardClearcoatReflection, sampleStandardDiffuseIrradiance, evaluateStandardEnvironment}
-#ifdef PROBE_BLEND_AVAILABLE
-#import forgeax_pbr::lighting_probe::{applyStandardProbeIrradiance}
-#endif
 #import forgeax_pbr::tbn::{decodeTangentSpaceNormalRg, scaleTangentSpaceNormal, applyTBN}
 #import forgeax_pbr::lighting_directional::{evalDirectionalNoShadow, evalDirectionalShadowFactorAtPixel}
 #import forgeax_view::atmosphere::{view_apply_direct_solar}
@@ -163,12 +160,6 @@ fn materialTextureFilteringWitness() {
 @group(1) @binding(22) var<uniform> skylight    : SkylightUniforms;
 // Global specular remains resident when the per-draw prefilter slot holds a probe.
 
-#ifdef PROBE_BLEND_AVAILABLE
-// Optional consumer lane. The host must provide the retained 160B record
-// buffer and matching BGL before enabling this capability.
-@group(3) @binding(1) var<storage, read> probeBlendRecords : array<vec4<f32>>;
-#endif
-
 // feat-20260612-hdrp-ssao M7 (round 2) D-B + D-C, scope-amend-webgl2-ubo:
 // SSAO sampling lives on the HDRP unified BGL @group(2) alongside the
 // cluster bindings (binding 7 = ssao texture, binding 8 = sampler). The
@@ -293,11 +284,6 @@ fn alphaTest(alpha : f32) {
     discard;
   }
 }
-
-// The renderer supplies the retained ProbeBlendRecord at the per-object
-// consumer boundary. This helper deliberately accepts only diffuse inputs;
-// Skylight/ReflectionProbe continue to own specular.
-
 
 struct StandardPbrOutput {
   @location(0) color : vec4<f32>,
@@ -486,19 +472,7 @@ fn evaluateStandardSurfaceWithNormalMode(
   // per-cascade light-space matrix in the fragment stage for shadow-map PCF
   // lookup (CSM, feat-20260613). Cluster owns punctual BRDF evaluation in the
   // clustered variant above.
-  let skyIrradiance = sampleStandardDiffuseIrradiance(skylight, n, vec3<f32>(0.0), skySh);
-#ifdef PROBE_BLEND_AVAILABLE
-  var probeShPreblend : array<vec4<f32>, 9>;
-  var probeLocalBlendFraction = 0.0;
-  probeShPreblend = array<vec4<f32>, 9>(
-    probeBlendRecords[1], probeBlendRecords[2], probeBlendRecords[3],
-    probeBlendRecords[4], probeBlendRecords[5], probeBlendRecords[6],
-    probeBlendRecords[7], probeBlendRecords[8], probeBlendRecords[9]);
-  probeLocalBlendFraction = probeBlendRecords[0].z;
-  let irradiance = applyStandardProbeIrradiance(skyIrradiance, n, vec3<f32>(0.0), probeShPreblend, probeLocalBlendFraction);
-#else
-  let irradiance = skyIrradiance;
-#endif
+  let irradiance = sampleStandardDiffuseIrradiance(skylight, n, vec3<f32>(0.0), skySh);
   let environment = evaluateStandardEnvironment(in.worldPos, n, v, n,
     diffuseAlbedo, vec3<f32>(0.0), metallic, iblRoughness, f0,
     vec4<f32>(vec3<f32>(dielectricF0) * specularTint, 1.0), albedo,

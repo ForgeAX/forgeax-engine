@@ -4,11 +4,6 @@ import { Cloth, Flesh } from '@forgeax/engine-scene';
 import { AssetError, type ClothAsset, err, type FleshAsset, ok } from '@forgeax/engine-types';
 
 export { Cloth, Flesh };
-export const FLESH_FEATURE = 'flesh-volume';
-export const CLOTH_FEATURE = 'cloth-surface';
-export function deformationResource(world: string, entity: number) {
-  return `cloth-${world}-${entity}`;
-}
 
 /** Capture a publication target before a game or simulation step begins. */
 export function clothPoseWriter(world: World, entity: EntityHandle) {

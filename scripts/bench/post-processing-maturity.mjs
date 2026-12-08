@@ -22,12 +22,12 @@ import {
   DepthOfFieldQualityValue,
   DirectionalLight,
   Fog,
-  LightProbe,
   Materials,
   MeshFilter,
   MeshRenderer,
   PointLight,
   ScreenSpaceReflection,
+  Skylight,
   TONEMAP_ACES_FILMIC,
   VolumetricCloudLayer,
   VolumetricFog,
@@ -262,16 +262,13 @@ async function fixture(width, height, capture = false) {
     ),
   );
   value(
-    world.spawn(
-      { component: Transform, data: { pos: [0, 0, -2] } },
-      {
-        component: LightProbe,
-        data: {
-          radius: 50,
-          irradiance: new Float32Array([1, 1, 1, ...new Array(24).fill(0)]),
-        },
+    world.spawn({
+      component: Skylight,
+      data: {
+        color: [1, 1, 1],
+        intensity: 1,
       },
-    ),
+    }),
   );
   const point = value(
     world.spawn(

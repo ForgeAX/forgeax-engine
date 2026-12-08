@@ -312,8 +312,7 @@ export function summarizeTimings(frames) {
       byPass.set(pass.passName, list);
     }
   const passes = [...byPass].map(([name, ms]) => ({ name, ms: median(ms), frames: ms.length }));
-  const isGi = (name) =>
-    /ray|diffuse-gi|diffuse_gi|irradiance|probe|reconstruct|baked-field/i.test(name);
+  const isGi = (name) => /lumen|ray|gi/i.test(name);
   const intervals = complete.map(({ frame }) => {
     const summary = (passes) => {
       const result = summarizeGpuPassTimingIntervals(passes, frame.timestampPeriodNanoseconds);
@@ -399,7 +398,7 @@ export async function publishMaterials(world, assets, cooked) {
 }
 
 export function directProfile(original) {
-  const { diffuseGi: _previous, ...profile } = original;
+  const { gi: _previous, ...profile } = original;
   return {
     ...profile,
     renderPath: 'deferred',
@@ -407,6 +406,7 @@ export function directProfile(original) {
     ambientOcclusion: { enabled: false },
     pbr: true,
     visibleSurface: true,
+    gi: { mode: 'off' },
   };
 }
 
@@ -425,17 +425,8 @@ export async function createFrameDriver({ renderer, world, lease }) {
     if (!observed.ok) throw new Error(`observe failed: ${JSON.stringify(observed.error)}`);
     return { receipt, observed: observed.value };
   };
-  const settle = async (timeoutMs = 180000) => {
-    const started = performance.now();
-    while (performance.now() - started < timeoutMs) {
-      await draw();
-      const state = renderer.inspect().diffuseGi;
-      if (state === undefined) return;
-      if (state.state === 'failed') throw new Error(`diffuse GI failed: ${JSON.stringify(state)}`);
-      if (state.state === 'ready' && state.submittedFrames > 0) return;
-      await new Promise((r) => setTimeout(r, 0));
-    }
-    throw new Error(`diffuse GI did not settle: ${JSON.stringify(renderer.inspect().diffuseGi)}`);
+  const settle = async () => {
+    await draw();
   };
   return { draw, observe, settle };
 }

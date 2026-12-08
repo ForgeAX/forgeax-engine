@@ -325,6 +325,7 @@ export abstract class WasmFrameStaging<Raw extends FrameAbi> {
 export class WasmRenderKernel extends WasmFrameStaging<RawWasmKernel> implements RenderKernel {
   readonly backendKind = 'rust-wasm-rhi' as const;
   readonly mode = 'wasm' as const;
+  readonly supportsSceneAccel = false;
   readonly caps: Readonly<RhiCaps>;
   readonly device: RhiDevice;
   readonly assets: KernelAssetApi;

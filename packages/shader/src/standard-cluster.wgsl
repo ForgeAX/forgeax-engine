@@ -3,8 +3,6 @@
 //
 // The cluster module owns membership and raw payload decoding only. Punctual
 // BRDF, range, cone, PCF, and fail-open behavior live in lighting-punctual.
-// ProbeBlendRecord is intentionally absent: probes are not DirectLightSlot
-// members and this cluster owner never performs an all-probe loop.
 
 #define_import_path forgeax_standard::cluster
 #ifdef SHEEN_AVAILABLE

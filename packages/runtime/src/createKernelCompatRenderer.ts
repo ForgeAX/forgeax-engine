@@ -63,6 +63,7 @@ import {
   VisibilityStateValue,
   VolumetricFog,
   validateDynamicGeometryMeshBudget,
+  validateRenderProfile,
 } from '@forgeax/engine-render';
 import type { BundlerOptions } from '@forgeax/engine-render/internal/host-contract';
 import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
@@ -72,7 +73,7 @@ import type {
   RhiCaps,
   RhiDevice,
 } from '@forgeax/engine-rhi';
-import { Transform } from '@forgeax/engine-scene';
+import { type DebugLineLayers, DebugLines, Transform } from '@forgeax/engine-scene';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { installDefaultAssetDecoders } from './asset-contributions';
 import { stagePublicationAssets } from './asset-publication';
@@ -89,7 +90,7 @@ import {
   buildCompatPointShadowInspection,
   type CompatSceneExtrasSnapshot,
   countWorldShadowLaneSplit,
-  createCompatInstanceAndProbeTracker,
+  createCompatInstanceTracker,
   createCompatPublishedMeshResidencyStore,
 } from './kernel-compat-extras';
 import { KernelCompatPublicationReceiver } from './kernel-compat-publication';
@@ -1093,7 +1094,6 @@ function buildRenderSceneInspection(
         instance: Object.freeze({ capacity: sceneExtras.instanceCapacity }),
       }),
     }),
-    ...(sceneExtras.probeBlend === undefined ? {} : { probeBlend: sceneExtras.probeBlend }),
     gpuDriven: {
       submitted,
       indirectDrawCount,
@@ -1706,6 +1706,36 @@ async function resolveObservedTargetAndSnapshotExtras(
   });
 }
 
+/** Draws the World's `DebugLines` layers; uploads only when a layer changed. */
+function createDebugLineSync() {
+  let source: DebugLineLayers | undefined;
+  let revision = -1;
+  let scratch = new Float32Array(0);
+  return {
+    /** Returns the device failure, if any; the same layers are then retried next frame. */
+    sync(world: World | undefined, host: KernelRenderHost): RenderError | undefined {
+      // A frame drawn from a publication has no local World and so no debug layers.
+      const layers = world?.hasResource(DebugLines)
+        ? world.getResource<DebugLineLayers>(DebugLines)
+        : undefined;
+      if (layers === source && (layers === undefined || layers.revision === revision))
+        return undefined;
+      source = layers;
+      revision = layers?.revision ?? -1;
+      const floats = layers?.floatCount ?? 0;
+      if (layers === undefined || floats === 0) {
+        host.clearDebugLines();
+        return undefined;
+      }
+      if (scratch.length < floats) scratch = new Float32Array(floats * 2);
+      const drawn = host.setDebugLines(scratch.subarray(0, layers.compose(scratch)));
+      if (drawn.ok) return undefined;
+      revision = -1;
+      return makeKernelCompatError(drawn.error.message, drawn.error.code);
+    },
+  };
+}
+
 function syncUiPaintSource(
   uiSource: RendererOptions['ui'] | undefined,
   host: KernelRenderHost,
@@ -2009,6 +2039,7 @@ function createCompatInspection(params: {
     instanceCollections: params.sceneExtras.instanceCollections,
     ablation: renderAblation(),
     profile: params.profile,
+    gi: params.host.getGiDiagnostics(),
     viewportOutput: params.viewportOutput,
     perFramePassNames,
     transparency: Object.freeze({
@@ -2088,6 +2119,7 @@ function createCompatInspection(params: {
       visibleCount: hostStats.objectCount,
     }),
     dynamicGeometry: params.dynamicGeometryInspection,
+    deformation: params.host.ecsSource.deformation.inspect(),
     textureGeneration: params.textureGeneration.inspect(params.world),
     ssrDependencies,
     ssr: buildSsrCompatInspection({
@@ -2480,6 +2512,7 @@ export async function createKernelCompatRenderer(
   const installedFeatures: RenderFeature<unknown>[] = [];
   if (options.standardProfile !== undefined) {
     applyStandardProfileGtao(host, currentProfile, gtaoState);
+    host.setGiConfig(currentProfile.gi);
   }
   if (options.features !== undefined) {
     for (const feature of options.features) {
@@ -2499,6 +2532,18 @@ export async function createKernelCompatRenderer(
   };
   const renderTargetOwner = new RenderPublicationTargetOwner();
   const targetRegistry = new KernelCompatTargetRegistry(renderTargetOwner, host);
+  const debugLineSync = createDebugLineSync();
+  /** Per-frame overlay sources drawn over the scene: the UI paint source, then debug lines. */
+  const syncOverlays = (
+    world: Parameters<typeof debugLineSync.sync>[0],
+    sampleTime: number,
+    width: number,
+    height: number,
+  ): RenderError | undefined => {
+    const uiErr = syncUiPaintSource(options.ui, host, sampleTime * 1000, width, height, emit);
+    if (uiErr !== undefined) return uiErr;
+    return debugLineSync.sync(world, host);
+  };
   let publicationReceiver: KernelCompatPublicationReceiver | undefined;
   const pipelineCollectionHolder: { handle: { dispose(): void } | undefined } = {
     handle: undefined,
@@ -2588,7 +2633,7 @@ export async function createKernelCompatRenderer(
   const frameRetention = createKernelFrameRetentionTracker();
   const volumetricTracker = createKernelCompatVolumetricTracker();
   const temporalTracker = createCompatTemporalTracker();
-  const sceneExtrasTracker = createCompatInstanceAndProbeTracker();
+  const sceneExtrasTracker = createCompatInstanceTracker();
   const publishedMeshes = createCompatPublishedMeshResidencyStore({
     budgetBytes: options.dynamicGeometryMeshBudgetBytes,
     getGeneration: () => deviceGeneration,
@@ -2634,6 +2679,7 @@ export async function createKernelCompatRenderer(
       kernelRenderer.outputColorSpaceReport ?? appliedOutputColorSpace('srgb');
     gtaoState.installed = false;
     applyStandardProfileGtao(host, currentProfile, gtaoState);
+    host.setGiConfig(currentProfile.gi);
     for (const feature of installedFeatures) {
       host.installRenderFeature(feature);
     }
@@ -3312,8 +3358,8 @@ export async function createKernelCompatRenderer(
         .publication;
       const publishedFeatures = preparePublishedFeaturesForDraw(input, width, height);
       externalTextures.beginFrame();
-      const uiErr = syncUiPaintSource(options.ui, host, sampleTime * 1000, width, height, emit);
-      if (uiErr !== undefined) return err(uiErr);
+      const overlayErr = syncOverlays(world, sampleTime, width, height);
+      if (overlayErr !== undefined) return err(overlayErr);
       const domains = armedObservationDomains;
       armedObservationDomains = undefined;
       lastObservationDomains = domains ?? [];
@@ -3491,8 +3537,14 @@ export async function createKernelCompatRenderer(
     },
     setProfile(profile?: RenderProfile) {
       if (profile !== undefined) {
-        currentProfile = { ...DEFAULT_STANDARD_PROFILE, ...profile };
+        const nextProfile: RenderProfile = { ...DEFAULT_STANDARD_PROFILE, ...profile };
+        const failure = validateRenderProfile(nextProfile);
+        if (failure !== undefined) {
+          return err(makeKernelCompatError(failure, 'render-profile-invalid'));
+        }
+        currentProfile = nextProfile;
         applyStandardProfileGtao(host, currentProfile, gtaoState);
+        host.setGiConfig(currentProfile.gi);
       }
       return ok(undefined);
     },

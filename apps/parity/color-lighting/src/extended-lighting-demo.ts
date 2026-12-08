@@ -7,7 +7,6 @@ import {
   createLightingSceneManifest,
   renderThreeCookieReference,
   renderThreeIesReference,
-  renderThreeProbeReference,
   renderThreeRectReference,
   renderThreeRecoveryReference,
   renderThreeSpotCombinedReference,
@@ -18,14 +17,13 @@ import {
 import { createLightingEvidenceHooks, type LightingEvidenceHooks } from './compare/evidence-hooks';
 import { createExtendedLightingRuntime, type ExtendedLightingRuntimeMode } from './compare/extended-lighting-runtime';
 
-const MODES = ['rect', 'ies', 'cookie', 'probe'] as const;
+const MODES = ['rect', 'ies', 'cookie'] as const;
 type DemoMode = (typeof MODES)[number];
 
 const COPY: Record<DemoMode, { title: string; subtitle: string }> = {
   rect: { title: 'RECT AREA LIGHT', subtitle: 'finite rectangle · LTC diffuse + GGX response' },
   ies: { title: 'IES PROFILE', subtitle: 'cooked LM-63 Type C profile · azimuthal lobes' },
   cookie: { title: 'LIGHT COOKIE', subtitle: 'non-square RGBA source · linear 256×256 slice · spot cone composition' },
-  probe: { title: 'LOCAL DIFFUSE PROBES', subtitle: 'continuous finite-support blend · residual Sky irradiance' },
 };
 
 declare global {
@@ -95,9 +93,7 @@ if (compare) {
       ? diagnosticPlainSpot
         ? 'THREE.JS r184 · WEBGL2 · plain SpotLight baseline'
         : 'THREE.JS r184 · WEBGL2 · SpotLight.map + alpha-folded product semantics + aspect'
-      : mode === 'probe'
-        ? 'THREE.JS r184 · WEBGL2 · LightProbe SH9 + analytic local volume (not native local volume)'
-        : 'THREE.JS r184 · WEBGL2 · native RectAreaLight';
+      : 'THREE.JS r184 · WEBGL2 · native RectAreaLight';
 } else {
   title.textContent = COPY[mode].title;
   subtitle.textContent = COPY[mode].subtitle;
@@ -134,9 +130,7 @@ try {
       ? await renderThreeIesReference(threeReferenceCanvas, sceneData.ies, sceneData.manifest, diagnosticPlainSpot)
       : mode === 'cookie'
         ? renderThreeCookieReference(threeReferenceCanvas, sceneData.cookie, sceneData.manifest, diagnosticPlainSpot)
-        : mode === 'probe'
-          ? renderThreeProbeReference(threeReferenceCanvas, evidence.probe?.objects ?? (() => { throw new Error('probe reference evidence is incomplete'); })(), sceneData.manifest)
-          : renderThreeRectReference(threeReferenceCanvas, sceneData.manifest);
+        : renderThreeRectReference(threeReferenceCanvas, sceneData.manifest);
   }
   const runtime = await createExtendedLightingRuntime({
     canvas: demoCanvas,

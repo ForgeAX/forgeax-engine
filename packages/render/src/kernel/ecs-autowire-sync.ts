@@ -37,6 +37,11 @@ import { PointLight } from '../components/point-light';
 import { ScreenSpaceReflection } from '../components/screen-space-reflection';
 import { Skylight } from '../components/skylight';
 import { SpotLight } from '../components/spot-light';
+import {
+  type GiDiagnostics,
+  type GiFallbackReason,
+  LUMEN_HWRT_FEATURE_IDENTITY,
+} from '../inspection-types';
 import { VolumetricFog, VolumetricFogSamplingValue } from '../volume/component';
 import { writePoseMatrixAt } from './ecs-extract';
 
@@ -46,7 +51,16 @@ const FEATURE_SSR = 'kernel.ssr';
 const FEATURE_TAA = 'kernel.taa';
 const FEATURE_SMAA = 'kernel.smaa';
 const FEATURE_VOLUMETRIC_FOG = 'kernel.volumetric-fog';
-const FEATURE_LUMEN_HWRT = 'kernel.lumen-hwrt';
+const FEATURE_LUMEN_HWRT = LUMEN_HWRT_FEATURE_IDENTITY;
+
+function classifyLumenFailureReason(error: KernelError): GiFallbackReason {
+  const detail = `${error.hint} ${error.message}`;
+  if (detail.includes('backend-has-no-ray-query')) return 'backend-has-no-ray-query';
+  if (detail.includes('adapter-lacks-feature')) return 'adapter-lacks-feature';
+  if (detail.includes('native-tlas-unavailable')) return 'native-tlas-unavailable';
+  if (error.code === 'kernel-capability-unsupported') return 'backend-has-no-ray-query';
+  return 'feature-init-failed';
+}
 
 const TAA_DEFAULT_BLEND = 0.85;
 const TSR_DEFAULT_BLEND = 0.9;
@@ -419,6 +433,8 @@ export class EcsAutowireSync {
   private lumenEnabled = false;
   private lumenAttempted = false;
   private lumenConfig: EcsLumenAutowireConfig | undefined;
+  private lumenFallbackReason: GiFallbackReason | null = 'disabled-by-config';
+  private lumenLastError: string | undefined;
 
   private readonly matScratch = new Float32Array(16);
   private readonly state: AutowireDesiredState = {
@@ -472,10 +488,18 @@ export class EcsAutowireSync {
   }
 
   /** Attaches an externally created `LumenHwrtKernelFeatureHandle` for dynamic ECS Skylight sync. */
-  attachLumenHandle(handle: LumenHwrtKernelFeatureHandle): void {
+  attachLumenHandle(handle: LumenHwrtKernelFeatureHandle, enabled = true): void {
     this.lumenHandle = handle;
-    this.lumenEnabled = true;
+    this.lumenEnabled = enabled;
     this.lumenAttempted = true;
+    this.lumenFallbackReason = enabled ? null : 'disabled-by-config';
+    this.lumenLastError = undefined;
+  }
+
+  /** Detaches any externally attached Lumen handle (e.g. after feature uninstall). */
+  detachLumenHandle(): void {
+    this.lumenHandle = undefined;
+    this.lumenEnabled = false;
   }
 
   /** Updates declarative Lumen HWRT auto-wire configuration. */
@@ -483,7 +507,35 @@ export class EcsAutowireSync {
     this.lumenConfig = config;
     if (config !== undefined && config !== false) {
       this.lumenAttempted = false;
+      this.lumenLastError = undefined;
+    } else {
+      this.lumenFallbackReason = 'disabled-by-config';
+      this.lumenLastError = undefined;
     }
+  }
+
+  /** Returns structured GI autowire diagnostics without swallowing `enableLumenHwrt` failures. */
+  getLumenDiagnostics(): GiDiagnostics {
+    const cfg = this.lumenConfig;
+    const wantConfigured =
+      cfg === true || (typeof cfg === 'object' && cfg !== null && cfg.enabled !== false);
+    const requestedMode = wantConfigured || this.lumenEnabled ? 'lumen-hwrt' : 'off';
+    const gather =
+      requestedMode === 'off'
+        ? null
+        : typeof cfg === 'object' && cfg !== null && cfg.mode === 'irradiance-field'
+          ? 'irradiance-field'
+          : 'screen-probe';
+    const active = this.lumenHandle !== undefined && this.lumenEnabled;
+    return Object.freeze({
+      requestedMode,
+      effectiveMode: active ? 'lumen-hwrt' : 'off',
+      gather,
+      fallbackReason: active ? null : (this.lumenFallbackReason ?? 'disabled-by-config'),
+      active,
+      activePasses: Object.freeze([]),
+      ...(this.lumenLastError === undefined ? {} : { error: this.lumenLastError }),
+    });
   }
 
   sync(
@@ -860,35 +912,52 @@ export class EcsAutowireSync {
     }
   }
 
+  private installLumenHwrt(host: EcsAutowireHostAdapter, cfg: EcsLumenAutowireConfig): void {
+    this.lumenAttempted = true;
+    const opts = typeof cfg === 'object' && cfg !== null ? cfg : {};
+    const sky = this.state.sky;
+    const res = host.enableLumenHwrt({
+      ...opts,
+      ...(sky.found && opts.skyColor === undefined
+        ? {
+            skyColor: [sky.color[0], sky.color[1], sky.color[2]],
+            skyIntensity: opts.skyIntensity ?? sky.intensity,
+          }
+        : {}),
+    });
+    if (res.ok) {
+      this.lumenHandle = res.value;
+      this.lumenEnabled = true;
+      this.lumenFallbackReason = null;
+      this.lumenLastError = undefined;
+      return;
+    }
+    this.lumenEnabled = false;
+    this.lumenFallbackReason = classifyLumenFailureReason(res.error);
+    this.lumenLastError = res.error.message;
+  }
+
   private applyLumenHwrt(host: EcsAutowireHostAdapter): void {
     const cfg = this.lumenConfig;
     const wantConfigured =
       cfg === true || (typeof cfg === 'object' && cfg !== null && cfg.enabled !== false);
-    if (wantConfigured && this.lumenHandle === undefined && !this.lumenAttempted) {
-      this.lumenAttempted = true;
-      const opts = typeof cfg === 'object' && cfg !== null ? cfg : {};
-      const sky = this.state.sky;
-      const res = host.enableLumenHwrt({
-        ...opts,
-        ...(sky.found && opts.skyColor === undefined
-          ? {
-              skyColor: [sky.color[0], sky.color[1], sky.color[2]],
-              skyIntensity: opts.skyIntensity ?? sky.intensity,
-            }
-          : {}),
-      });
-      if (res.ok) {
-        this.lumenHandle = res.value;
-        this.lumenEnabled = true;
-      }
+    if (!wantConfigured && cfg !== undefined && this.lumenHandle === undefined) {
+      this.lumenFallbackReason = 'disabled-by-config';
+      this.lumenLastError = undefined;
+    }
+    if (
+      wantConfigured &&
+      cfg !== undefined &&
+      this.lumenHandle === undefined &&
+      !this.lumenAttempted
+    ) {
+      this.installLumenHwrt(host, cfg);
     }
     if (this.lumenHandle === undefined) return;
-    if (cfg !== undefined) {
-      const shouldEnable = wantConfigured;
-      if (this.lumenEnabled !== shouldEnable) {
-        host.setFeatureEnabled(FEATURE_LUMEN_HWRT, shouldEnable);
-        this.lumenEnabled = shouldEnable;
-      }
+    if (cfg !== undefined && this.lumenEnabled !== wantConfigured) {
+      host.setFeatureEnabled(FEATURE_LUMEN_HWRT, wantConfigured);
+      this.lumenEnabled = wantConfigured;
+      this.lumenFallbackReason = wantConfigured ? null : 'disabled-by-config';
     }
     if (this.lumenEnabled && this.state.sky.found) {
       const params: LumenHwrtRuntimeParams = {
@@ -922,5 +991,7 @@ export class EcsAutowireSync {
     this.lumenHandle = undefined;
     this.lumenEnabled = false;
     this.lumenAttempted = false;
+    this.lumenFallbackReason = 'disabled-by-config';
+    this.lumenLastError = undefined;
   }
 }

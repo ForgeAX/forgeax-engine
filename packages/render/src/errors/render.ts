@@ -150,7 +150,7 @@ export type LightResourceFailureReason = 'asset' | 'format' | 'capability' | 'ca
 
 export interface LightResourceUnavailableDetail {
   readonly entity: number;
-  readonly feature: 'ies' | 'cookie' | 'probe';
+  readonly feature: 'ies' | 'cookie';
   readonly generation: number;
   readonly sourceKey: string;
   readonly reason: LightResourceFailureReason;

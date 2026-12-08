@@ -4,7 +4,7 @@ import { externalizeSceneAsset, sceneAssetContribution, Transform } from '@forge
 import type { AssetHandle, IesProfileAsset, SceneAsset, TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
-import { LightProbe, RectAreaLight, SpotLight } from '../components';
+import { RectAreaLight, SpotLight } from '../components';
 import { testAssets } from './helpers/runtime-assets';
 
 const IES_GUID = '019ffa97-4000-7000-8000-000000000001';
@@ -22,7 +22,6 @@ function schemaOf(component: { readonly fields: Record<string, unknown> }) {
 const schemas = new Map<string, Record<string, string>>([
   [RectAreaLight.name, schemaOf(RectAreaLight)],
   [SpotLight.name, schemaOf(SpotLight)],
-  [LightProbe.name, schemaOf(LightProbe)],
 ]);
 
 describe('lighting scene payload roundtrip', () => {
@@ -39,7 +38,6 @@ describe('lighting scene payload roundtrip', () => {
               height: 3,
               range: 8,
             },
-            LightProbe: { irradiance: new Float32Array(27).fill(0.25), radius: 4 },
             SpotLight: {
               castShadow: true,
               direction: [0, -1, 0],
@@ -71,7 +69,6 @@ describe('lighting scene payload roundtrip', () => {
       'entity-7': {
         components: {
           RectAreaLight: { color: [1, 0.5, 0.25], intensity: 12, width: 2, height: 3, range: 8 },
-          LightProbe: { irradiance: Array(27).fill(0.25), radius: 4 },
           SpotLight: {
             castShadow: true,
             direction: [0, -1, 0],
@@ -84,7 +81,7 @@ describe('lighting scene payload roundtrip', () => {
       },
     });
     const world = new World();
-    for (const component of [RectAreaLight, SpotLight, LightProbe, Transform])
+    for (const component of [RectAreaLight, SpotLight, Transform])
       world.components.register(component).unwrap();
     const registry = testAssets(world);
     registry.installDecoder(iesProfileContribution.kind, iesProfileContribution.decoder);

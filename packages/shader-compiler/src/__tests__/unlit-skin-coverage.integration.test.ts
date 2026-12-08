@@ -72,7 +72,6 @@ async function compile(
       STORAGE_BUFFER_AVAILABLE: true,
       GPU_DRIVEN_SCENE_INDEX_AVAILABLE: scene,
       CLUSTER_FORWARD_AVAILABLE: false,
-      PROBE_BLEND_AVAILABLE: false,
       ALPHA_MASK: mask,
       CLIPPING_PLANES: clipping,
       LOD_DITHER: false,

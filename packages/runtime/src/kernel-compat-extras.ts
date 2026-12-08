@@ -1,5 +1,5 @@
 // Focused helper controllers for `createKernelCompatRenderer` inspection, shadow lane
-// attribution, instance/probe residency, and published mesh residency leases.
+// attribution, instance residency, and published mesh residency leases.
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { World } from '@forgeax/engine-ecs';
@@ -8,7 +8,6 @@ import {
   type FrameReceipt,
   Instances,
   inspectPointShadow,
-  LightProbe,
   MeshFilter,
   MeshRenderer,
   type PointShadowInspection,
@@ -17,11 +16,9 @@ import {
   type PublishedMeshPreparationOptions,
   type PublishedMeshTransferReservation,
   SHADOW_ATLAS_DEFAULT_LAYERS,
-  Skylight,
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine-render';
-import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import {
   type AssetHandle,
   err,
@@ -30,7 +27,6 @@ import {
   ok,
   type Result,
 } from '@forgeax/engine-types';
-import { CompatProbeBlendSceneProjection } from './kernel-compat-probe-blend';
 
 const DEFAULT_PUBLISHED_MESH_BUDGET_BYTES = 256 * 1024 * 1024;
 
@@ -148,25 +144,6 @@ function hashFloat32Sample(arr: Float32Array): number {
   return (h ^ arr.length) >>> 0;
 }
 
-function readEntityWorldPosition(
-  world: World,
-  entity: import('@forgeax/engine-ecs').EntityHandle,
-): readonly [number, number, number] {
-  if (world.hasComponent(entity, GlobalTransform)) {
-    const gt = world.get(entity, GlobalTransform);
-    if (gt.ok && gt.value.world.length >= 15) {
-      return [gt.value.world[12] ?? 0, gt.value.world[13] ?? 0, gt.value.world[14] ?? 0];
-    }
-  }
-  if (world.hasComponent(entity, Transform)) {
-    const tr = world.get(entity, Transform);
-    if (tr.ok) {
-      return [tr.value.pos[0] ?? 0, tr.value.pos[1] ?? 0, tr.value.pos[2] ?? 0];
-    }
-  }
-  return [0, 0, 0];
-}
-
 export interface CompatInstanceCollectionInspection {
   readonly count: number;
   readonly uploadedBytes: number;
@@ -176,17 +153,14 @@ export interface CompatSceneExtrasSnapshot {
   readonly instanceCollections: readonly CompatInstanceCollectionInspection[];
   readonly instanceUploadBytes: number;
   readonly instanceCapacity: number;
-  readonly probeBlend: ReturnType<CompatProbeBlendSceneProjection['inspect']> | undefined;
 }
 
-export function createCompatInstanceAndProbeTracker() {
+export function createCompatInstanceTracker() {
   const instanceHashes = new Map<number, number>();
-  const probeProjection = new CompatProbeBlendSceneProjection();
   let lastSnapshot: CompatSceneExtrasSnapshot = {
     instanceCollections: Object.freeze([]),
     instanceUploadBytes: 0,
     instanceCapacity: 64,
-    probeBlend: undefined,
   };
 
   return {
@@ -196,7 +170,6 @@ export function createCompatInstanceAndProbeTracker() {
           instanceCollections: Object.freeze([]),
           instanceUploadBytes: 0,
           instanceCapacity: Math.max(64, objectCount),
-          probeBlend: undefined,
         };
         return;
       }
@@ -224,90 +197,10 @@ export function createCompatInstanceAndProbeTracker() {
         if (!seenInstanceEntities.has(k)) instanceHashes.delete(k);
       }
 
-      const probes: Array<{
-        readonly identity: string;
-        readonly position: readonly [number, number, number];
-        readonly radius: number;
-        readonly irradiance: ArrayLike<number>;
-        readonly admitted: boolean;
-      }> = [];
-      const pq = world.query({ read: [LightProbe] });
-      if (pq.ok) {
-        pq.value.forEach((row) => {
-          const lp = row.get(LightProbe);
-          probes.push({
-            identity: `probe:${Number(row.entity)}`,
-            position: readEntityWorldPosition(world, row.entity),
-            radius: lp.radius,
-            irradiance: lp.irradiance,
-            admitted: true,
-          });
-        });
-      }
-
-      let probeBlend: ReturnType<CompatProbeBlendSceneProjection['inspect']> | undefined;
-      if (probes.length > 0 || probeProjection.hasLocalInputs()) {
-        const objects: Array<{
-          readonly objectKey: number;
-          readonly generation: number;
-          readonly position: readonly [number, number, number];
-        }> = [];
-        const mq = world.query({ with: [MeshFilter, MeshRenderer] });
-        if (mq.ok) {
-          let slot = 0;
-          mq.value.forEach((row) => {
-            slot += 1;
-            objects.push({
-              objectKey: slot,
-              generation: 1,
-              position: readEntityWorldPosition(world, row.entity),
-            });
-          });
-        }
-        let sky:
-          | {
-              readonly available: boolean;
-              readonly identity?: string;
-              readonly sourceKey?: string;
-              readonly irradiance: readonly [number, number, number];
-              readonly fallbackReason?: string;
-            }
-          | undefined;
-        const sq = world.query({ read: [Skylight] });
-        if (sq.ok) {
-          sq.value.forEach((row) => {
-            if (sky !== undefined) return;
-            const s = row.get(Skylight);
-            const intensity = Number.isFinite(s.intensity) ? s.intensity : 1;
-            sky = {
-              available: true,
-              identity: `skylight:${Number(row.entity)}`,
-              sourceKey: `skylight:${Number(row.entity)}`,
-              irradiance: [
-                (s.color[0] ?? 1) * intensity,
-                (s.color[1] ?? 1) * intensity,
-                (s.color[2] ?? 1) * intensity,
-              ],
-            };
-          });
-        }
-        probeProjection.apply({
-          objects,
-          probes,
-          sky: sky ?? {
-            available: false,
-            irradiance: [0, 0, 0],
-            fallbackReason: 'no-skylight',
-          },
-        });
-        probeBlend = probes.length > 0 ? probeProjection.inspect() : undefined;
-      }
-
       lastSnapshot = {
         instanceCollections: Object.freeze(collections),
         instanceUploadBytes: uploadBytes,
         instanceCapacity: Math.max(64, objectCount, totalInstances),
-        probeBlend,
       };
     },
     snapshot(): CompatSceneExtrasSnapshot {
@@ -315,12 +208,10 @@ export function createCompatInstanceAndProbeTracker() {
     },
     reset(): void {
       instanceHashes.clear();
-      probeProjection.reset();
       lastSnapshot = {
         instanceCollections: Object.freeze([]),
         instanceUploadBytes: 0,
         instanceCapacity: 64,
-        probeBlend: undefined,
       };
     },
   };

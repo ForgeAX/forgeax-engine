@@ -200,7 +200,7 @@ For baking and comparing the four texture inputs of a sampled program, use
 
 Use these entry points:
 
-1. Author `RectAreaLight` and `LightProbe` through the existing render ECS schemas.
+1. Author `RectAreaLight` through the existing render ECS schema.
 2. Bind `SpotLight.iesProfile` to a build-time cooked `IesProfileAsset` and `SpotLight.cookie` / `RectAreaLight.sourceTexture` to a regular `TextureAsset` (one shared light-texture slice per handle; uncompressed sources are projected on the CPU, BC/ETC2/ASTC KTX2 sources are resampled on the GPU from level 0 when the device enables the matching compression feature); `rollDeg` expresses orientation only.
 3. Use `inspect` to read `subject`, `execution`, `lifecycle`, `lastKnownGood`, and `sourceKey`, then invoke the owner's `rebuild`/`cold-cook`.
 

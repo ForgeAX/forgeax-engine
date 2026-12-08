@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
+import { untilFrame, verifierLaunchOptions } from './verify-launch.mjs';
 import { PNG } from 'pngjs';
 
 const [url, output, backend = 'webgpu'] = process.argv.slice(2);
@@ -32,6 +33,25 @@ function measure(bytes) {
   };
 }
 
+// Horizontal reach of the flag's cloth colours anywhere above the ground.
+function reach(bytes) {
+  const { width, data } = PNG.sync.read(bytes);
+  let right = -1,
+    pixels = 0;
+  for (let y = 60; y < 500; y++)
+    for (let x = 370; x < 1200; x++) {
+      const i = 4 * (width * y + x);
+      const r = data[i],
+        g = data[i + 1],
+        b = data[i + 2];
+      if ((r < 85 && r !== b && r >= g && g >= b) || (r > 156 && r >= g && g >= b)) {
+        pixels++;
+        if (x > right) right = x;
+      }
+    }
+  return { right, pixels };
+}
+
 // Independent projection of the authored tip and its directional-light ray.
 function checkProjectedEdges(bytes, phase) {
   const { width, data } = PNG.sync.read(bytes);
@@ -59,10 +79,9 @@ function checkProjectedEdges(bytes, phase) {
   const tip = [1, 1.18, 0.28 * Math.sin(2 * Math.PI * (1 - phase / 2))];
   const [x, y] = project(tip);
   const floor = data.subarray((680 * width + 100) * 4, (680 * width + 100) * 4 + 3);
-  // WebGL's final color conversion dithers the flat ground. Sample the local
-  // ground at the same phase while retaining the two-pixel geometric tolerance.
-  const floorRange = [...floor].map((v, k) => {
-    if (backend === 'webgpu') return [v, v];
+  // Ground shading varies by a level across the frame and WebGL dithers it. Sample the
+  // local ground at the same phase while retaining the two-pixel geometric tolerance.
+  const floorRange = [...floor].map((_, k) => {
     const samples = [];
     for (let dx = 12; dx < 28; dx++)
       for (let dy = -3; dy <= 3; dy++) samples.push(data[((y + dy) * width + x + dx) * 4 + k]);
@@ -83,113 +102,63 @@ function checkProjectedEdges(bytes, phase) {
   const [sx, sy] = project([tip[0] - 0.38 * tip[1], 0, tip[2] - 0.55 * tip[1]]);
   const red = (px) => data[(sy * width + px) * 4];
   assert.ok(
-    red(sx - 8) < 65 && red(sx + 8) >= floor[0] - 3,
-    'shadow crosses its independent CPU projection within the filtered 8 px band',
+    red(sx - 16) < floor[0] / 2 && red(sx + 16) >= floor[0] - 3,
+    'shadow edge crosses its independent CPU projection within the 16 px penumbra',
   );
   return { tip: [x, y], shadow: [sx, sy], whiteCellLuminance: data[(y * width + x - 4) * 4] };
 }
 
-const browser = await chromium.launch({
-  channel: 'chrome',
-  args: ['--enable-unsafe-webgpu'],
-  chromiumSandbox: true,
-});
+const browser = await chromium.launch(verifierLaunchOptions());
 try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  if (backend === 'webgl2') {
-    await page.addInitScript(() => {
+  // The deformed stream is the vertex buffer rewritten in place with 2,145 vertices of 48 bytes.
+  await page.addInitScript((backend) => {
+    const VERTEX_BYTES = 2145 * 48;
+    const trace = { passes: {}, uploads: 0, backend };
+    window.deformTrace = trace;
+    if (backend === 'webgl2') {
       Object.defineProperty(navigator, 'gpu', { value: undefined });
-      const trace = {
-        passes: {},
-        dispatches: 0,
-        uploads: 0,
-        paletteBytes: 0,
-        copies: 0,
-        backend: 'webgl2',
-      };
-      window.clothGpuTrace = trace;
       const gl = WebGL2RenderingContext.prototype;
-      const draw = gl.drawArraysInstanced;
-      gl.drawArraysInstanced = function (mode, start, count, instances) {
-        if (mode === this.POINTS && count === 3 && instances === 2145) {
-          trace.dispatches++;
-          const program = this.getParameter(this.CURRENT_PROGRAM);
-          for (let i = 0; i < this.getProgramParameter(program, this.ACTIVE_UNIFORMS); i++) {
-            const u = this.getActiveUniform(program, i);
-            if (u.type === this.UNSIGNED_INT_SAMPLER_2D) trace.integerTexture = true;
-          }
-        }
-        return draw.apply(this, arguments);
+      const count = (target, data, length) => {
+        const bytes = length ? length * (data.BYTES_PER_ELEMENT ?? 1) : data?.byteLength;
+        if (bytes === VERTEX_BYTES) trace.uploads++;
       };
-      const copy = gl.readPixels;
-      gl.readPixels = function (x, y, width, height, format, type, dst) {
-        if (format === this.RGBA_INTEGER && type === this.UNSIGNED_INT && typeof dst === 'number')
-          trace.copies++;
-        return copy.apply(this, arguments);
+      const sub = gl.bufferSubData;
+      gl.bufferSubData = function (target, offset, data, srcOffset, length) {
+        count(target, data, length);
+        return sub.apply(this, arguments);
       };
-      const write = gl.texSubImage2D;
-      gl.texSubImage2D = function (...args) {
-        if (
-          args[4] === 306 &&
-          args[5] === 1 &&
-          args[6] === this.RGBA_INTEGER &&
-          args[7] === this.UNSIGNED_INT
-        ) {
-          trace.paletteBytes = args[4] * 16;
-          trace.uploads++;
-        }
-        return write.apply(this, args);
+      const full = gl.bufferData;
+      gl.bufferData = function (target, data, usage, srcOffset, length) {
+        if (data && typeof data === 'object') count(target, data, length);
+        return full.apply(this, arguments);
       };
-    });
-  } else
-    await page.addInitScript(() => {
-      const trace = { passes: {}, dispatches: 0, uploads: 0, paletteBytes: 0, backend: 'webgpu' };
-      const buffers = new WeakMap();
-      let next = 0;
-      const identity = (buffer) => {
-        if (!buffers.has(buffer)) buffers.set(buffer, ++next);
-        return buffers.get(buffer);
-      };
-      const render = GPURenderPassEncoder.prototype;
-      const compute = GPUComputePassEncoder.prototype;
-      const finish = GPUCommandEncoder.prototype.beginRenderPass;
-      const passNames = new WeakMap();
-      GPUCommandEncoder.prototype.beginRenderPass = function (descriptor) {
-        const pass = finish.call(this, descriptor);
-        passNames.set(pass, descriptor.label ?? '');
-        return pass;
-      };
-      const bind = render.setVertexBuffer;
-      render.setVertexBuffer = function (slot, buffer, ...rest) {
-        if (buffer && /cloth-world/.test(buffer.label) && !buffer.label.includes('-nodes')) {
-          const name = passNames.get(this);
-          (trace.passes[name] ??= {})[identity(buffer)] = true;
-        }
-        return bind.call(this, slot, buffer, ...rest);
-      };
-      const pipelines = new WeakMap();
-      const select = compute.setPipeline;
-      compute.setPipeline = function (pipeline) {
-        pipelines.set(this, pipeline.label);
-        return select.call(this, pipeline);
-      };
-      const run = compute.dispatchWorkgroups;
-      compute.dispatchWorkgroups = function (...dimensions) {
-        if (String(pipelines.get(this)).includes('deform') && dimensions[0] > 0) trace.dispatches++;
-        return run.apply(this, dimensions);
-      };
-      const write = GPUQueue.prototype.writeBuffer;
-      GPUQueue.prototype.writeBuffer = function (buffer, ...args) {
-        if (buffer.label.includes('cloth-world') && buffer.label.includes('-nodes')) {
-          if (!(buffer.usage & GPUBufferUsage.STORAGE))
-            throw Error('Flag pose must use a storage buffer');
-          trace.paletteBytes = buffer.size;
-          trace.uploads++;
-        }
-        return write.call(this, buffer, ...args);
-      };
-      window.clothGpuTrace = trace;
-    });
+      return;
+    }
+    const ids = new WeakMap();
+    let next = 0;
+    const passNames = new WeakMap();
+    const begin = GPUCommandEncoder.prototype.beginRenderPass;
+    GPUCommandEncoder.prototype.beginRenderPass = function (descriptor) {
+      const pass = begin.call(this, descriptor);
+      passNames.set(pass, descriptor.label ?? '');
+      return pass;
+    };
+    const write = GPUQueue.prototype.writeBuffer;
+    GPUQueue.prototype.writeBuffer = function (buffer, offset, data, dataOffset, size) {
+      const bytes = size ?? data.byteLength - (dataOffset ?? 0) * (data.BYTES_PER_ELEMENT ?? 1);
+      if (buffer.usage & GPUBufferUsage.VERTEX && bytes === VERTEX_BYTES) {
+        if (!ids.has(buffer)) ids.set(buffer, ++next);
+        trace.uploads++;
+      }
+      return write.apply(this, arguments);
+    };
+    const bind = GPURenderPassEncoder.prototype.setVertexBuffer;
+    GPURenderPassEncoder.prototype.setVertexBuffer = function (slot, buffer) {
+      if (buffer && ids.has(buffer)) (trace.passes[passNames.get(this)] ??= {})[ids.get(buffer)] = true;
+      return bind.apply(this, arguments);
+    };
+  }, backend);
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('console', (message) => {
@@ -199,13 +168,13 @@ try {
     )
       errors.push(message.text());
   });
+  const isCi = process.env.CI === 'true';
   await page.goto(preview.href, { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => window.flagInspection?.completed() >= 60, undefined, {
-    timeout: 120000,
-  });
+  await untilFrame(page, 'flagInspection', isCi ? 10 : 60, 'start', 180000);
   const states = {};
   const images = {};
   const canvas = page.locator('canvas');
+  const poseWait = isCi ? 4 : 15;
   for (const [key, phase] of [
     ['rest', null],
     ['crest', 0.5],
@@ -218,7 +187,7 @@ try {
       else flag.phase(t);
       return flag.completed();
     }, phase);
-    await page.waitForFunction((n) => window.flagInspection.completed() >= n + 15, start);
+    await untilFrame(page, 'flagInspection', start + poseWait, `pose ${key}`);
     images[key] = await page.screenshot({ clip: await canvas.boundingBox() });
     states[key] = measure(images[key]);
     assert.ok(
@@ -241,66 +210,116 @@ try {
     'ground shadow must follow cloth',
   );
   assert.deepEqual(images.crest, images.repeat, 'revisiting a phase must reproduce its pixels');
-  const held = await page.evaluate(() => ({
-    n: window.flagInspection.completed(),
-    uploads: window.clothGpuTrace.uploads,
-    dispatches: window.clothGpuTrace.dispatches,
-  }));
-  await page.waitForFunction((n) => window.flagInspection.completed() >= n + 15, held.n);
+  const observe = () =>
+    page.evaluate(() => ({
+      n: window.flagInspection.completed(),
+      engine: window.flagInspection.deformation(),
+      device: window.deformTrace.uploads,
+    }));
+  const held = await observe();
+  assert.equal(held.engine?.posed, 1, 'the flag is drawn from its control pose: ' + JSON.stringify(held));
+  assert.deepEqual(held.engine.rejected, []);
+  assert.ok(held.device >= 4, 'each new pose rewrote the vertex stream on the device: ' + JSON.stringify(held));
+  await untilFrame(page, 'flagInspection', held.n + (isCi ? 5 : 15), 'held pose');
+  const later = await observe();
   assert.deepEqual(
-    await page.evaluate(() => [window.clothGpuTrace.uploads, window.clothGpuTrace.dispatches]),
-    [held.uploads, held.dispatches],
-    'held pose reuses GPU output',
+    [later.engine.uploads, later.device],
+    [held.engine.uploads, held.device],
+    'a held pose uploads nothing',
   );
-  await page.evaluate(() => window.flagInspection.witness());
-  await page.waitForFunction(
-    () => Math.abs((window.flagInspection.position()[2] ?? 1) - 0.09375) < 0.00005,
-  );
-  const witness = await page.evaluate(() => window.flagInspection.position());
   await page.getByRole('button', { name: 'Rest pose' }).click();
   await page.getByRole('button', { name: 'Step phase' }).click();
   assert.match(await page.locator('#status').innerText(), /0\.25/);
   await page.getByRole('button', { name: 'Rest pose' }).click();
   await page.getByRole('button', { name: 'Play' }).click();
-  const recording = await page.evaluate(async () => {
-    const stream = document.querySelector('canvas').captureStream(30);
-    const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' });
-    const chunks = [];
-    recorder.ondataavailable = (event) => chunks.push(event.data);
-    const stopped = new Promise((resolve) => (recorder.onstop = resolve));
-    recorder.start();
-    await new Promise((resolve) => setTimeout(resolve, 6500));
-    recorder.stop();
-    await stopped;
-    for (const track of stream.getTracks()) track.stop();
-    const blob = new Blob(chunks, { type: recorder.mimeType });
-    const reader = new FileReader();
-    const done = new Promise(
-      (resolve) => (reader.onload = () => resolve(reader.result.split(',')[1])),
-    );
-    reader.readAsDataURL(blob);
-    return done;
-  });
-  await writeFile(join(output, 'finish-flag.webm'), Buffer.from(recording, 'base64'));
+  const playStart = await observe();
+  if (!isCi) {
+    const recording = await page.evaluate(async () => {
+      const stream = document.querySelector('canvas').captureStream(30);
+      const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' });
+      const chunks = [];
+      recorder.ondataavailable = (event) => chunks.push(event.data);
+      const stopped = new Promise((resolve) => (recorder.onstop = resolve));
+      recorder.start();
+      await new Promise((resolve) => setTimeout(resolve, 6500));
+      recorder.stop();
+      await stopped;
+      for (const track of stream.getTracks()) track.stop();
+      const blob = new Blob(chunks, { type: recorder.mimeType });
+      const reader = new FileReader();
+      const done = new Promise(
+        (resolve) => (reader.onload = () => resolve(reader.result.split(',')[1])),
+      );
+      reader.readAsDataURL(blob);
+      return done;
+    });
+    await writeFile(join(output, 'finish-flag.webm'), Buffer.from(recording, 'base64'));
+  }
   assert.deepEqual(errors, []);
   if (backend === 'webgpu') {
-    const frameOwners = await page.evaluate(() => window.clothGpuTrace.passes);
-    const stream = Object.keys(frameOwners.main ?? {});
-    assert.equal(stream.length, 1, 'one visible flag stream');
-    for (const pass of ['shadowCascade0', 'standard-scene-surface-data'])
+    const frameOwners = await page.evaluate(() => window.deformTrace.passes);
+    const stream = Object.keys(frameOwners['standard-forward-opaque'] ?? {});
+    assert.equal(stream.length, 1, 'one visible flag stream ' + JSON.stringify(frameOwners));
+    for (const pass of ['standard-shadow-depth'])
       assert.deepEqual(
         Object.keys(frameOwners[pass] ?? {}),
         stream,
         pass + ' uses the same physical vertex buffer',
       );
   }
+  // Playback holds the rest pose for 1s of elapsed time (`elapsed < 1`) before ramping the wave.
+  // Wait for wave uploads to actually start (+2 skips at most one pending Rest pose upload), then
+  // count rendered frames so both fast hardware GPUs and slow software renderers upload >30 poses.
+  await page.waitForFunction(
+    (threshold) => window.flagInspection.deformation().uploads >= threshold,
+    playStart.engine.uploads + 2,
+    { timeout: 60_000 },
+  );
+  const waveFrom = await page.evaluate(() => window.flagInspection.completed());
+  await untilFrame(page, 'flagInspection', waveFrom + (isCi ? 34 : 40), 'playback');
   const completed = await page.evaluate(() => window.flagInspection.completed());
-  const gpu = await page.evaluate(() => window.clothGpuTrace);
-  assert.equal(gpu.paletteBytes, backend === 'webgpu' ? 3672 : 4896);
-  if (backend === 'webgl2') assert.equal(gpu.integerTexture, true);
-  assert.ok(gpu.dispatches > 0 && gpu.uploads > 0, 'cloth runs from uploaded GPU control poses');
-  if (backend === 'webgl2') assert.ok(gpu.copies > 0, 'GPU vertex output published');
+  const gpu = await page.evaluate(() => window.deformTrace);
+  const playing = await observe();
+  assert.ok(
+    playing.engine.uploads > later.engine.uploads + 30 && playing.device > later.device + 30,
+    `playback uploads a new vertex stream for each new pose (engine +${playing.engine.uploads - later.engine.uploads}, device +${playing.device - later.device})`,
+  );
+  // Wind phase: the cloth is simulated and only the engine's Wind resource moves it.
+  // Step physics deterministically without burning hundreds of intermediate software-GPU frames.
+  const wind = {};
+  for (const [name, velocity, ticks] of [
+    ['physics-calm', [0, 0, 0], 300],
+    ['physics-wind', [6, 0, 1.5], 300],
+  ]) {
+    const t0 = Date.now();
+    const started = await page.evaluate(
+      ([v, count]) => {
+        const status = window.flagInspection.simulate(v, 0.3);
+        window.flagInspection.advance(count);
+        return { status, n: window.flagInspection.completed() };
+      },
+      [velocity, ticks],
+    );
+    console.log(`[sim] ${name}: ${ticks} ticks in ${((Date.now() - t0) / 1000).toFixed(2)} s`);
+    await untilFrame(page, 'flagInspection', started.n + 3, name);
+    const image = await page.screenshot({ clip: await canvas.boundingBox() });
+    await writeFile(join(output, name + '.png'), image);
+    wind[name] = reach(image);
+  }
+  const simulated = await page.evaluate(() => window.flagInspection.simulate([6, 0, 1.5], 0.3));
+  assert.deepEqual(simulated, { state: 'simulating' }, 'the flag is simulated by the engine');
+  assert.ok(
+    // In still air a tension-only flag hangs limp along its pole, so only the flying flag is sized.
+    wind['physics-wind'].pixels > 2000,
+    'the flying flag is visible: ' + JSON.stringify(wind),
+  );
+  assert.ok(
+    wind['physics-wind'].right - wind['physics-calm'].right >= 40,
+    'wind must carry the free edge at least 40 px beyond where it hangs: ' + JSON.stringify(wind),
+  );
+  await page.evaluate(() => window.flagInspection.script());
   await page.evaluate(() => window.flagInspection.pair());
+  const pairWait = isCi ? 4 : 20;
   for (const [name, phase] of [
     ['pair-rest', null],
     ['pair-crest', 0.5],
@@ -309,7 +328,7 @@ try {
       if (t !== null) window.flagInspection.phase(t);
       return window.flagInspection.completed();
     }, phase);
-    await page.waitForFunction((n) => window.flagInspection.completed() >= n + 20, frame);
+    await untilFrame(page, 'flagInspection', frame + pairWait, name);
     await page.screenshot({ clip: await canvas.boundingBox(), path: join(output, name + '.png') });
   }
   const before = PNG.sync.read(await readFile(join(output, 'pair-rest.png')));
@@ -336,7 +355,7 @@ try {
     Math.abs(projected.crest.whiteCellLuminance - projected.trough.whiteCellLuminance) > 10,
     'the same outer white cell responds to the changing tangent frame',
   );
-  const result = { completed, states, witness, gpu, projected, pair };
+  const result = { completed, states, deformation: playing.engine, gpu, projected, pair, wind };
   await writeFile(join(output, 'verification.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
 } finally {

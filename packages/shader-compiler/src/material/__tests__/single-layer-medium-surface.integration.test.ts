@@ -222,7 +222,6 @@ fn evaluate_surface(input : SingleLayerMediumSurfaceInput) -> SingleLayerMediumS
       imports: mediumComposed.value.imports,
       defines: {
         STORAGE_BUFFER_AVAILABLE: true,
-        PROBE_BLEND_AVAILABLE: true,
       },
     });
     expect(probeCompiled.ok, probeCompiled.ok ? '' : probeCompiled.error.message).toBe(true);
@@ -247,9 +246,9 @@ fn evaluate_surface(input : SingleLayerMediumSurfaceInput) -> SingleLayerMediumS
     if (!cooked.ok) return;
     const pass = cooked.value.passes[0];
     expect(pass?.sceneCompile).toBeDefined();
-    expect(pass?.compile.wgsl).toContain('probeBlendRecords');
+    expect(pass?.compile.wgsl).not.toContain('probeBlendRecords');
     expect(pass?.compile.wgsl).toContain('sampleMediumDiffuse');
-    expect(pass?.sceneCompile?.wgsl).toContain('probeBlendRecords');
+    expect(pass?.sceneCompile?.wgsl).not.toContain('probeBlendRecords');
     expect(pass?.sceneCompile?.wgsl).toContain('sampleMediumDiffuse');
     expect(pass?.sceneCompile?.wgsl).toContain('material.coverage =');
     expect(pass?.sceneCompile?.wgsl).toMatch(

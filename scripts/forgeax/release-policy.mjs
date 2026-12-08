@@ -57,38 +57,24 @@ export function releaseTagCandidates(version) {
   return [releaseTag(version), `sdk-v${version}`];
 }
 
-export function engineReleaseNotes(version, options = {}) {
-  const notes = [
+export function engineReleaseNotes(version) {
+  return [
     `Install \`@forgeax/engine\` (includes the CLI, View, two game templates, and authoring guides):`,
     '',
     '```bash',
     `npm install -g @forgeax/engine@${version}`,
     '```',
     '',
-    'Or install from the release tarball:',
+    'Or install offline from the release tarball:',
     '',
     '```bash',
     `npm install -g ./forgeax-engine-${version}.tgz`,
     '```',
-  ];
-  if (typeof options.offlineZipName === 'string' && options.offlineZipName.length > 0) {
-    notes.push(
-      '',
-      'Or extract the self-contained portable offline zip (no internet required):',
-      '',
-      '```bash',
-      `unzip ${options.offlineZipName}`,
-      `./forgeax-engine-${version}/bin/forgeax project new ../my-game --template game-3d`,
-      '```',
-    );
-  }
-  notes.push(
     '',
     '> [!NOTE]',
     "> Do not download GitHub's auto-generated **Source code (zip)** or **Source code (tar.gz)** archives from this release to run the engine—they exclude git submodules and prebuilt outputs. For full source builds, use the public source repository (`ForgeAX/forgeax-engine`) or clone with submodules (`git clone --recurse-submodules`).",
     '',
-  );
-  return notes.join('\n');
+  ].join('\n');
 }
 
 /** Continue the published development line, at least one minor beyond stable. */

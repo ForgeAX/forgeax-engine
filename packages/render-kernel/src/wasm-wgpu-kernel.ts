@@ -194,6 +194,7 @@ export class WasmWgpuRenderKernel
 {
   readonly backendKind = 'rust-wgpu-wasm' as const;
   readonly mode = 'wasm' as const;
+  readonly supportsSceneAccel = false;
   readonly caps: Readonly<RhiCaps>;
   readonly device: RhiDevice;
   readonly assets: KernelAssetApi;

@@ -2,30 +2,36 @@
 import { World } from '@forgeax/engine-ecs';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 
-/** @typedef {NonNullable<ReturnType<import('@forgeax/engine-render').Renderer['inspect']>['diffuseGi']>} NativeGiInspection */
-/** @typedef {Extract<NativeGiInspection, {gather: 'irradiance-field'}>} NativeGiFieldInspection */
-/** @typedef {Extract<NativeGiInspection, {gather: 'screen-probe'}>} NativeGiScreenInspection */
+/** @typedef {ReturnType<import('@forgeax/engine-render').Renderer['inspect']>['gi']} NativeGiInspection */
 /**
  * @param {NativeGiInspection | undefined} state
- * @returns {{state: NativeGiInspection['state'] | 'off', submittedFrames: number, failed: boolean, generation: number | null, fieldGeneration: number | null, fieldAcceleration: NonNullable<NativeGiFieldInspection['acceleration']> | null, fieldState?: NativeGiFieldInspection['state'] | undefined, traversal?: NativeGiFieldInspection['traversal'], traversalFallback?: NativeGiFieldInspection['traversalFallback'], softwareWorld?: NativeGiScreenInspection['softwareWorld']}}
+ * @returns {{state: 'off' | 'ready' | 'failed', requestedMode: 'off' | 'lumen-hwrt', effectiveMode: 'off' | 'lumen-hwrt', gather: 'screen-probe' | 'irradiance-field' | null, active: boolean, activePasses: readonly string[], failed: boolean, traversal: 'ray-query' | 'off', traversalFallback: NativeGiInspection['fallbackReason']}}
  */
 export function inspectNativeSponzaGi(state) {
-  if (state === undefined) return { state: 'off', submittedFrames: 0, failed: false,
-    generation: null, fieldGeneration: null, fieldAcceleration: null };
-  const field = 'gather' in state ?
-    state.gather === 'screen-probe' ? state.field :
-      state.gather === 'irradiance-field' ? state : undefined : undefined;
+  if (state === undefined || state.requestedMode === 'off') {
+    return {
+      state: 'off',
+      requestedMode: 'off',
+      effectiveMode: 'off',
+      gather: null,
+      active: false,
+      activePasses: [],
+      failed: false,
+      traversal: 'off',
+      traversalFallback: state?.fallbackReason ?? 'disabled-by-config',
+    };
+  }
+  const failed = state.fallbackReason === 'feature-init-failed';
   return {
-    state: state.state,
-    submittedFrames: state.submittedFrames,
-    failed: state.state === 'failed',
-    generation: state.generation ?? null,
-    fieldGeneration: field?.generation ?? null,
-    fieldAcceleration: field?.acceleration ?? null,
-    fieldState: field?.state,
-    traversal: field?.traversal,
-    traversalFallback: field?.traversalFallback,
-    softwareWorld: 'gather' in state && state.gather === 'screen-probe' ? state.softwareWorld : undefined,
+    state: state.active ? 'ready' : failed ? 'failed' : 'off',
+    requestedMode: state.requestedMode,
+    effectiveMode: state.effectiveMode,
+    gather: state.gather,
+    active: state.active,
+    activePasses: state.activePasses,
+    failed,
+    traversal: state.active ? 'ray-query' : 'off',
+    traversalFallback: state.fallbackReason,
   };
 }
 

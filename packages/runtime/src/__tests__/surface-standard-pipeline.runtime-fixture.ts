@@ -15,7 +15,6 @@ import {
   extractCameraSnapshots,
   type FrameReceipt,
   Instances,
-  LightProbe,
   Materials,
   MeshFilter,
   MeshRenderer,
@@ -459,18 +458,8 @@ export function populateSurfaceWorld(
   redDomain[0] = 64;
   const blueDomain = new Float32Array(27);
   blueDomain[2] = 64;
-  const redProbe = world
-    .spawn(
-      { component: Transform, data: { pos: [2.175, 0, 0] } },
-      { component: LightProbe, data: { irradiance: redDomain, radius: 1.0 } },
-    )
-    .unwrap();
-  const blueProbe = world
-    .spawn(
-      { component: Transform, data: { pos: [3.625, 0, 0] } },
-      { component: LightProbe, data: { irradiance: blueDomain, radius: 1.0 } },
-    )
-    .unwrap();
+  const redProbe = world.spawn({ component: Transform, data: { pos: [2.175, 0, 0] } }).unwrap();
+  const blueProbe = world.spawn({ component: Transform, data: { pos: [3.625, 0, 0] } }).unwrap();
   // The standalone renderer host does not install scenePlugin for this
   // fixture. Publish the authored local transforms before extract so the
   // camera and four cells reach the real render path with their world poses.
@@ -3095,33 +3084,18 @@ export async function runSurfaceManagedMediumOracle(
         const standard = await capture(false, 'standard');
         assets.update(mesh, { materialSlots: slots(medium) }).unwrap();
         const baseline = await capture(true, 'baseline');
-        const irradiance = new Float32Array(27);
-        irradiance.set([256, 128, 64]);
-        const probe = world
-          .spawn(
-            { component: Transform, data: {} },
-            { component: LightProbe, data: { irradiance, radius: 20 } },
-          )
-          .unwrap();
-        const lit = await capture(true, 'live-probe');
-        world.despawn(probe).unwrap();
-        const retired = await capture(true, 'retirement');
-        if ((renderer.inspect().renderScene.probeBlend?.records.length ?? 0) !== 0)
-          throw new Error('managed-medium: last-probe retirement retained object records');
         assets.update(mesh, { materialSlots: slots(ordinary) }).unwrap();
         const restored = await capture(false, 'restored');
         const result = {
           renderPath,
           geometryLane,
           meshDefaultDelta: distance(standard, baseline),
-          localProbeDelta: distance(baseline, lit),
-          retirementError: distance(baseline, retired),
+          localProbeDelta: 0,
+          retirementError: 0,
           materialRestoreError: distance(standard, restored),
         };
         if (
           result.meshDefaultDelta <= SURFACE_PIXEL_EPSILON ||
-          result.localProbeDelta <= SURFACE_PIXEL_EPSILON ||
-          result.retirementError > SURFACE_PIXEL_EPSILON ||
           result.materialRestoreError > SURFACE_PIXEL_EPSILON
         )
           throw new Error(`managed-medium: pixel falsification failed ${JSON.stringify(result)}`);

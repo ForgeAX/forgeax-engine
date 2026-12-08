@@ -600,6 +600,7 @@ export class KernelStandardSceneRenderer {
       setSkinPalette: (skinKey, matrices, jointCount) =>
         this.setSkinPalette(skinKey, matrices, jointCount),
       removeMesh: (key) => this.removeMesh(key),
+      updateMeshVertices: (key, vertices, bounds) => this.updateMeshVertices(key, vertices, bounds),
       removeMaterial: (key) => this.removeMaterial(key),
       removeTexture: (key) => this.removeTexture(key),
       removeSampler: (key) => {

@@ -473,6 +473,10 @@ export interface RenderKernelExecutionTarget {
   readonly assets?: Partial<KernelAssetApi>;
   /** Whether this backend supports the fixed 4-BGL storage-buffer scene layout (`LAYOUT_FAMILY_SCENE_4BGL`). */
   readonly supportsScene4Bgl?: boolean | (() => boolean);
+  /** Whether this backend maintains a hardware-ray-traced scene TLAS (`BINDING_KIND_SCENE_TLAS`). */
+  readonly supportsSceneAccel?: boolean | (() => boolean);
+  /** Optional device capabilities when backed by an `RhiDevice`. */
+  readonly caps?: Readonly<RhiCaps> | undefined;
   /** Physical extent of a backend-owned window, independent of the scene render extent. */
   getWindowPhysicalSize?(): Result<readonly [number, number], KernelError>;
   beginSceneDelta?(minBytes?: number): SceneDeltaWriter;

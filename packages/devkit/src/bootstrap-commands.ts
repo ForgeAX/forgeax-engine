@@ -6,16 +6,12 @@ import {
   checkEngineUpdate,
   configureEngineBuildCache,
   type EngineAuthoringContext,
-  type EngineOfflineBundle,
   findEngineAuthoringContext,
-  findEngineOfflineBundle,
 } from './engine-authoring.js';
 import { engineDoctorCommand, readEngineBinding } from './engine-binding.js';
 import {
   agentOnboarding,
-  configureOfflineStore,
   MINIMUM_SUPPORTED_PNPM,
-  offlineProjectInstallArgs,
   pnpmRequirement,
   pnpmVersionAtLeast,
   projectInstallArgs,
@@ -189,47 +185,8 @@ const runPnpmInstall = (cwd: string, args: readonly string[]) =>
     maxBuffer: 16 * 1024 * 1024,
   });
 
-async function hasReadableFile(path: string): Promise<boolean> {
-  try {
-    await readFile(path);
-    return true;
-  } catch (cause) {
-    if (isMissingPathError(cause)) return false;
-    throw cause;
-  }
-}
-
-async function applyOfflineBundleTemplate(
-  staging: string,
-  templateId: string,
-  offlineBundle: EngineOfflineBundle | undefined,
-): Promise<void> {
-  if (offlineBundle === undefined) return;
-  const templateLock = resolve(offlineBundle.templateLocksDir, `${templateId}.pnpm-lock.yaml`);
-  if (await hasReadableFile(templateLock)) {
-    await copyFile(templateLock, resolve(staging, 'pnpm-lock.yaml'));
-  }
-  await configureOfflineStore(staging, offlineBundle.storeDir);
-}
-
-/** An installed Engine supplies itself locally or installs fully offline from its portable bundle store. */
-async function installProjectPackages(
-  engine: EngineAuthoringContext,
-  root: string,
-  offlineBundle?: EngineOfflineBundle,
-): Promise<void> {
-  if (offlineBundle !== undefined) {
-    const hasLockfile = await hasReadableFile(resolve(root, 'pnpm-lock.yaml'));
-    if (hasLockfile) {
-      await runPnpmInstall(root, offlineProjectInstallArgs(offlineBundle.storeDir, true));
-      return;
-    }
-    const args = offlineProjectInstallArgs(offlineBundle.storeDir, false);
-    await withLocalEngineSource(dirname(engine.root), (source) =>
-      runPnpmInstall(root, [...args, ...source]),
-    );
-    return;
-  }
+/** An installed Engine that no registry has supplies itself to the project's install. */
+async function installProjectPackages(engine: EngineAuthoringContext, root: string): Promise<void> {
   const args = projectInstallArgs();
   // The authoring directory sits directly inside the installed package.
   await withLocalEngineSource(dirname(engine.root), (source) =>
@@ -278,15 +235,11 @@ export async function initCommand(options: InitOptions = {}): Promise<CommandRes
     const applied = await applyInitPlan(facts.value, plan.value, options);
     if (!applied.ok || options.dryRun === true) return applied;
     if (engine !== undefined) await prepareInitializedProject(engine, facts.value.root);
-    const offlineBundle =
-      engine === undefined ? undefined : await findEngineOfflineBundle(engine.root);
-    if (offlineBundle !== undefined)
-      await configureOfflineStore(facts.value.root, offlineBundle.storeDir);
     if (options.install === false)
       return await registerInitializedProject(facts.value.root, applied);
     if (engine === undefined)
       await runPnpmInstall(facts.value.root, ['install', '--no-frozen-lockfile']);
-    else await installProjectPackages(engine, facts.value.root, offlineBundle);
+    else await installProjectPackages(engine, facts.value.root);
     return await registerInitializedProject(facts.value.root, applied);
   } catch (cause) {
     return { ok: false, error: commandError(cause, 'project-init-failed') };
@@ -387,8 +340,6 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
           force: false,
         });
       await writeProjectIdentity(staging, identity.value);
-      const offlineBundle = await findEngineOfflineBundle(engine.root);
-      await applyOfflineBundleTemplate(staging, templateId, offlineBundle);
       await copyEngineSkills(engine, staging);
       await configureEngineBuildCache(engine.root, staging);
       return await publishPreparedDirectory(
@@ -398,7 +349,7 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
         async () => {
           // Create junctions and install packages only at the final project path.
           await installProjectSkills(root, engine.manifest);
-          await installProjectPackages(engine, root, offlineBundle);
+          await installProjectPackages(engine, root);
           const update = await checkEngineUpdate(engine.manifest.engineVersion);
           return registerInitializedProject(
             root,

@@ -391,66 +391,34 @@ export function projectBarrelDistortionInspection(
   });
 }
 
+/** Canonical feature identity for Lumen Hardware Ray-Traced GI in `featureDiagnostics`. */
+export const LUMEN_HWRT_FEATURE_IDENTITY = 'kernel.lumen-hwrt' as const;
+
+export type GiRequestedMode = 'off' | 'lumen-hwrt';
+export type GiEffectiveMode = 'off' | 'lumen-hwrt';
+
+export type GiFallbackReason =
+  | 'disabled-by-config'
+  | 'backend-has-no-ray-query'
+  | 'adapter-lacks-feature'
+  | 'native-tlas-unavailable'
+  | 'feature-init-failed';
+
+/** Detached, structured GI status reported by both `KernelRenderHost` and `Renderer.inspect().gi`. */
+export interface GiDiagnostics {
+  readonly requestedMode: GiRequestedMode;
+  readonly effectiveMode: GiEffectiveMode;
+  readonly gather: import('./pipeline/standard-profile').StandardGiLumenMode | null;
+  readonly fallbackReason: GiFallbackReason | null;
+  readonly active: boolean;
+  readonly activePasses: readonly string[];
+  readonly error?: string | undefined;
+}
+
 /** Detached material texture-source probe accounting for the last extract. */
 export interface MaterialTextureSourceInspection {
   readonly sourceFieldsVisited: number;
   readonly producerRoutes: Readonly<Record<string, number>>;
-}
-
-export interface ProbeBlendRecordInspection {
-  readonly objectKey: number;
-  readonly generation: number;
-  readonly localBlendFraction: number;
-  readonly shPreblend: readonly number[];
-  readonly byteLength: number;
-  readonly candidate: boolean;
-  readonly accepted: boolean;
-  readonly lastKnownGood: boolean;
-  readonly sentinel: string | undefined;
-  readonly probeBlendIndex: number;
-  readonly contributors: readonly {
-    readonly identity: string;
-    readonly distance: number;
-    readonly radius: number;
-    readonly coverage: number;
-    readonly q: number;
-    readonly qHat: number;
-    readonly alpha: number;
-  }[];
-  readonly qHatSum: number;
-  readonly rStar: number;
-  readonly fallbackReason: string | undefined;
-}
-
-export interface ProbeSkyInspection {
-  readonly available: boolean;
-  readonly identity: string | undefined;
-  readonly sourceKey: string | undefined;
-  readonly irradiance: readonly [number, number, number];
-  readonly fallbackReason: string | undefined;
-}
-
-export interface ProbeBlendInspection {
-  readonly activeContributorCount: number;
-  readonly admittedProbeCount: number;
-  readonly coverage: number;
-  readonly skyResidualFraction: number;
-  readonly finite: boolean;
-  readonly errorCode: 'capacity-exceeded' | 'invalid-admitted-prefix' | undefined;
-  readonly records: readonly ProbeBlendRecordInspection[];
-  readonly sky: ProbeSkyInspection;
-  readonly dirtyVisitCount: number;
-  readonly dirtyReasons: readonly string[];
-  readonly receipt: {
-    readonly activeIdentities: readonly string[];
-    readonly admittedIdentities: readonly string[];
-    readonly rejectedIdentities: readonly string[];
-    readonly stableOrder: readonly string[];
-    readonly capacity: number;
-    readonly scaleRadius: number;
-    readonly finite: boolean;
-    readonly overflowReason: 'active-count-exceeds-capacity' | undefined;
-  };
 }
 
 export interface GpuSceneTableInspection {
@@ -1150,8 +1118,6 @@ export interface PersistentRenderSceneInspection {
     readonly derives: number;
     readonly invalidations: number;
   };
-  /** Numeric probe ownership facts; no GPU handles or object graph references. */
-  readonly probeBlend?: ProbeBlendInspection;
   readonly topology: BatchTopologyInspection;
   readonly gpu:
     | { readonly status: 'inactive' }
@@ -1279,6 +1245,23 @@ export interface CameraViewInspection {
   readonly temporal: import('./temporal/inspection').TemporalInspection;
   readonly frustum: { readonly total: number; readonly culled: number };
   readonly visibility: { readonly explicitlyHidden: number };
-  /** This view's diffuse GI lane; field budgets are split across views (`share`). */
-  readonly diffuseGi?: import('./render-contract').RenderInspection['diffuseGi'];
+}
+
+/** Why a `Cloth` / `Flesh` entity is drawn in its rest mesh instead of its pose. */
+export type DeformationRejection =
+  | 'binding-asset-unavailable'
+  | 'display-mesh-unavailable'
+  | 'display-mesh-mismatch'
+  | 'display-mesh-layout-unsupported'
+  | 'mesh-upload-failed'
+  | 'cloth-and-flesh-on-one-entity';
+
+/** Renderer-owned facts about `Cloth` / `Flesh` pose drawing. */
+export interface DeformationInspection {
+  /** Entities drawn from their control pose. */
+  readonly posed: number;
+  /** In-place vertex uploads since the renderer was created. */
+  readonly uploads: number;
+  /** Entities drawn in their rest mesh, with the reason. */
+  readonly rejected: readonly { readonly entity: number; readonly reason: DeformationRejection }[];
 }

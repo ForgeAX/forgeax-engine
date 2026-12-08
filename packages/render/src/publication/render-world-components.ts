@@ -36,7 +36,6 @@ import { Layer } from '../components/layer';
 import { LensEffects } from '../components/lens-effects';
 import { LensFlare } from '../components/lens-flare';
 import { LightFunction } from '../components/light-function';
-import { LightProbe } from '../components/light-probe';
 import { LightShafts } from '../components/light-shafts';
 import { Lines } from '../components/lines';
 import { MeshDrawParameters } from '../components/mesh-draw-parameters';
@@ -98,7 +97,6 @@ export const RENDER_WORLD_COMPONENTS: readonly Component[] = Object.freeze([
   LensEffects,
   LensFlare,
   LightFunction,
-  LightProbe,
   LightShafts,
   Lines,
   MeshDrawParameters,

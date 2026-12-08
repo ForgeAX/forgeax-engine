@@ -16,16 +16,16 @@ the complete cooked output before runtime adoption.
 
 Three direct entry points:
 
-1. Author `RectAreaLight`, `SpotLight` and `LightProbe` through render's ECS schemas; the scene producer externalizes only `shared<T>` GUIDs.
+1. Author `RectAreaLight` and `SpotLight` through render's ECS schemas; the scene producer externalizes only `shared<T>` GUIDs.
 2. At build time, `iesImporter` accepts LM-63 Type C `TILT=NONE` and emits a fixed cooked `IesProfileAsset`; runtime never parses `.ies` text.
 3. `SpotLight.cookie` uses the existing `TextureAsset`/image producer. Do not introduce a Cookie registry or a second sampling path.
 
 The producer owns authored/source authority, Pack emits published records, and Catalog projects admitted/current state. Failures return structured `import-failed` errors and preserve the original GUID; repair the producer and retry with that GUID. `lastKnownGood` supports preview only and cannot stand in for verified/current evidence.
 
 Extended-lighting imports keep the same source key across Rect, Spot modifier,
-Probe, and recovery carriers. IES is a build-time Type C `TILT=NONE` producer;
-Cookie uses the existing texture producer; Probe and Sky are not new asset
-registries. A failed publish is a structured producer result, and runtime must
+and recovery carriers. IES is a build-time Type C `TILT=NONE` producer;
+Cookie uses the existing texture producer; Sky is not a new asset
+registry. A failed publish is a structured producer result, and runtime must
 not parse source text, invent a cooked payload, or promote LKG to current.
 
 Development Meta publication stores a single verified Pack payload, receipt

@@ -138,6 +138,8 @@ import { BarrelDistortion } from '../components/barrel-distortion';
 import { CAMERA_PROJECTION_ORTHOGRAPHIC, Camera } from '../components/camera';
 import type { SubmittedEditorAssistanceFrame } from '../features/editor-assistance/picking';
 import type { RenderFeature, RenderFeatureDiagnostics } from '../features/types';
+import { type GiDiagnostics, LUMEN_HWRT_FEATURE_IDENTITY } from '../inspection-types';
+import type { StandardGiProfile } from '../pipeline/standard-profile';
 import type { FrameReceipt } from '../render-contract';
 import { createTerrainReceiptOwner } from '../terrain/submitted';
 import type { ViewportOutputInspection, ViewportOutputMode } from '../viewport-output-contract';
@@ -209,6 +211,11 @@ import {
 } from './ecs-water-ocean-sync';
 import { type AdaptedRenderFeatureRuntime, adaptRenderFeatureToKernel } from './feature-bridge';
 import { resolveShaderFromRegistry } from './feature-bridge-predicates';
+import {
+  KernelGiController,
+  type KernelGiHostAdapter,
+  standardGiFromLumenConfig,
+} from './gi-controller';
 import { KernelLightFunctionAtlas } from './light-function-atlas';
 import { KernelLightModifiers } from './light-modifiers';
 import { FEATURE_VIEWPORT_OUTPUT, KernelViewportOutputController } from './viewport-output-feature';
@@ -255,6 +262,8 @@ export interface KernelRenderHostOptions extends KernelStandardRendererOptions {
   readonly autoSyncEcsFeatures?: boolean | undefined;
   /** Optional declarative auto-wiring for native Hardware Ray-Traced Lumen GI & Reflections. */
   readonly lumenHwrt?: EcsLumenAutowireConfig | undefined;
+  /** Unified Global Illumination configuration (`StandardProfile.gi`). Takes precedence over `lumenHwrt`. */
+  readonly gi?: StandardGiProfile | undefined;
   /** Optional canvas swapchain binding for direct presentation on `renderWorld()`. */
   readonly canvasBinding?: KernelRenderCanvasBinding | undefined;
 }
@@ -267,6 +276,7 @@ export interface KernelRenderHostAttachOptions {
   readonly autoSyncAssets?: boolean | undefined;
   readonly autoSyncEcsFeatures?: boolean | undefined;
   readonly lumenHwrt?: EcsLumenAutowireConfig | undefined;
+  readonly gi?: StandardGiProfile | undefined;
   readonly canvasBinding?: KernelRenderCanvasBinding | undefined;
 }
 
@@ -510,6 +520,8 @@ export class KernelRenderHost {
   private frameNumber = 0;
   private frameBatchDepth = 0;
   private lumenActive = false;
+  private readonly giController = new KernelGiController();
+  private readonly giAdapter: KernelGiHostAdapter;
   private readonly frustumPlanesScratch = new Float64Array(24);
 
   private constructor(
@@ -521,6 +533,7 @@ export class KernelRenderHost {
     ownsRenderer: boolean,
     autoSyncEcsFeatures: boolean,
     lumenHwrt: EcsLumenAutowireConfig | undefined,
+    gi: StandardGiProfile | undefined,
     canvasBinding: KernelRenderCanvasBinding | undefined,
   ) {
     this.renderer = renderer;
@@ -540,7 +553,7 @@ export class KernelRenderHost {
     this.outputFormat = outputFormat;
     this.ownsRenderer = ownsRenderer;
     this.autoSyncEcsFeatures = autoSyncEcsFeatures;
-    this.autowireSync = new EcsAutowireSync(lumenHwrt);
+    this.autowireSync = new EcsAutowireSync();
     const hostSelf = this;
     this.autowireAdapter = {
       get outputFormat() {
@@ -640,6 +653,24 @@ export class KernelRenderHost {
     };
     this.viewportOutput = new KernelViewportOutputController(hdrFormat);
     this.canvasBinding = canvasBinding;
+    this.giAdapter = {
+      kernel: renderer.kernel,
+      installLumenFeature: (opts) =>
+        this.registerOwnedFeature(
+          createLumenHwrtKernelFeature(this.assets, {
+            hdrFormat: this.hdrFormat,
+            historyPool: this.ensureHistoryPool(),
+            ...opts,
+          }),
+          true,
+        ),
+      setFeatureEnabled: (name, enabled) => this.renderer.setFeatureEnabled(name, enabled),
+      inspectGraph: () => this.renderer.inspectGraph(),
+    };
+    const initialGi = gi ?? standardGiFromLumenConfig(lumenHwrt);
+    if (initialGi !== undefined) {
+      this.setGiConfig(initialGi);
+    }
   }
 
   static create(
@@ -687,6 +718,7 @@ export class KernelRenderHost {
         true,
         options.autoSyncEcsFeatures !== false,
         options.lumenHwrt,
+        options.gi,
         options.canvasBinding,
       ),
     );
@@ -730,6 +762,7 @@ export class KernelRenderHost {
         false,
         options.autoSyncEcsFeatures !== false,
         options.lumenHwrt,
+        options.gi,
         options.canvasBinding,
       ),
     );
@@ -890,12 +923,36 @@ export class KernelRenderHost {
     this.featureErrorListener = listener;
   }
 
-  /** The built-in water and cloud features first, then the features adapted onto the host. */
-  getFeatureDiagnostics(): readonly RenderFeatureDiagnostics[] {
+  /** Structured Global Illumination status (`LumenHwrt` or `'off'`). */
+  getGiDiagnostics(): GiDiagnostics {
+    return this.giController.getDiagnostics(this.giAdapter);
+  }
+
+  /**
+   * Configures or toggles Global Illumination (`LumenHwrt` vs `'off'`) on the same scene.
+   * Performs an explicit HWRT + scene-TLAS capability check before mounting shaders;
+   * unsupported backends fall back honestly to `effectiveMode: 'off'`.
+   */
+  setGiConfig(
+    gi: StandardGiProfile | undefined,
+  ): Result<LumenHwrtKernelFeatureHandle | undefined, KernelError> {
+    const res = this.giController.applyConfig(gi, this.giAdapter);
+    this.lumenActive = this.giController.isActive;
+    if (this.giController.currentHandle !== undefined) {
+      this.autowireSync.attachLumenHandle(this.giController.currentHandle, this.lumenActive);
+    } else if (gi === undefined || gi.mode === 'off') {
+      this.autowireSync.setLumenConfig(false);
+    }
+    return res;
+  }
+
+  /** Built-in water, cloud, and GI features first, then features adapted onto the host. */
+  getFeatureDiagnostics(): readonly RenderFeatureDiagnostics[] & { readonly gi: GiDiagnostics } {
     const fluid = this.inspectWaterFluid();
     const ocean = this.inspectWaterOcean();
     const info = this.inspectWaterInfo();
     const cloud = this.getSubsystemsStatus().volumetricCloud;
+    const gi = this.getGiDiagnostics();
     const out: RenderFeatureDiagnostics[] = [
       {
         identity: WATER_FLUID_FEATURE_IDENTITY,
@@ -930,12 +987,31 @@ export class KernelRenderHost {
         latestError: undefined,
         inspection: cloud,
       },
+      {
+        identity: LUMEN_HWRT_FEATURE_IDENTITY,
+        order: 4,
+        status: gi.active
+          ? 'active'
+          : gi.fallbackReason === 'feature-init-failed'
+            ? 'failed'
+            : 'disabled',
+        latestError: undefined,
+        inspection: gi,
+      },
     ];
     let order = out.length;
     for (const adapted of this.adaptedFeatures.values()) {
       out.push(adapted.getDiagnostics(order++));
     }
-    return Object.freeze(out);
+    Object.defineProperty(out, 'gi', {
+      value: gi,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    return Object.freeze(out) as readonly RenderFeatureDiagnostics[] & {
+      readonly gi: GiDiagnostics;
+    };
   }
 
   createOwnedTexture(
@@ -1266,17 +1342,26 @@ export class KernelRenderHost {
       readonly historyPool?: TemporalHistoryPool;
     },
   ): Result<LumenHwrtKernelFeatureHandle, KernelError> {
-    const res = this.registerOwnedFeature(
-      createLumenHwrtKernelFeature(this.assets, {
-        hdrFormat: this.hdrFormat,
-        historyPool: options?.historyPool ?? this.ensureHistoryPool(),
-        ...options,
-      }),
-      true,
-    );
+    const adapter: KernelGiHostAdapter =
+      options?.historyPool === undefined
+        ? this.giAdapter
+        : {
+            ...this.giAdapter,
+            installLumenFeature: (opts) =>
+              this.registerOwnedFeature(
+                createLumenHwrtKernelFeature(this.assets, {
+                  hdrFormat: this.hdrFormat,
+                  historyPool: options.historyPool as TemporalHistoryPool,
+                  ...opts,
+                }),
+                true,
+              ),
+          };
+    const { historyPool: _pool, ...featureOpts } = options ?? {};
+    const res = this.giController.enableDirect(featureOpts, adapter);
+    this.lumenActive = this.giController.isActive;
     if (res.ok) {
-      this.lumenActive = true;
-      this.autowireSync.attachLumenHandle(res.value);
+      this.autowireSync.attachLumenHandle(res.value, this.lumenActive);
     }
     return res;
   }
@@ -1388,11 +1473,19 @@ export class KernelRenderHost {
         this.tsrHandle?.setEyeAdaptationSource(undefined);
       }
     }
+    this.giController.onFeatureUninstalled(name);
+    if (name === LUMEN_HWRT_FEATURE_IDENTITY) {
+      this.lumenActive = false;
+      this.autowireSync.detachLumenHandle();
+    }
     return this.renderer.unregisterFeature(name);
   }
 
   setFeatureEnabled(name: string, enabled: boolean): boolean {
-    return this.renderer.setFeatureEnabled(name, enabled);
+    const changed = this.renderer.setFeatureEnabled(name, enabled);
+    this.giController.onFeatureEnabledChanged(name, enabled);
+    this.lumenActive = this.giController.isActive;
+    return changed;
   }
 
   getViewportOutputMode(): ViewportOutputMode {
@@ -2087,6 +2180,8 @@ export class KernelRenderHost {
     this.terrainReceiptOwner = undefined;
     this.canvasBinding = undefined;
     this.canvasSurfaceId = undefined;
+    this.giController.reset();
+    this.lumenActive = false;
     this.autowireSync.reset();
     this.reflectionSync.dispose(this.assets);
     this.subsystemsSync.dispose(this.assets);

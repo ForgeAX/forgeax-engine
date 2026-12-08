@@ -117,59 +117,6 @@ export async function findEngineAuthoringContext(): Promise<EngineAuthoringConte
   }
 }
 
-export interface EngineOfflineBundle {
-  readonly root: string;
-  readonly storeDir: string;
-  readonly templateLocksDir: string;
-}
-
-interface EngineBundleMetadata {
-  readonly offlineStore?: unknown;
-  readonly templateLocks?: unknown;
-}
-
-async function readOfflineBundleAt(bundleRoot: string): Promise<EngineOfflineBundle | undefined> {
-  const metadataPath = resolve(bundleRoot, 'engine-bundle.json');
-  if (!(await readable(metadataPath))) return undefined;
-  let parsed: EngineBundleMetadata;
-  try {
-    parsed = JSON.parse(await readFile(metadataPath, 'utf8')) as EngineBundleMetadata;
-  } catch {
-    return undefined;
-  }
-  const storeRel = typeof parsed.offlineStore === 'string' ? parsed.offlineStore : 'store/pnpm';
-  const locksRel = typeof parsed.templateLocks === 'string' ? parsed.templateLocks : 'store/locks';
-  const storeDir = resolve(bundleRoot, storeRel);
-  if (!(await readable(storeDir))) return undefined;
-  return {
-    root: bundleRoot,
-    storeDir,
-    templateLocksDir: resolve(bundleRoot, locksRel),
-  };
-}
-
-/**
- * Locate an adjacent portable offline bundle (containing `engine-bundle.json` and `store/pnpm`)
- * either via `FORGEAX_ENGINE_OFFLINE_BUNDLE` or by walking up from the installed authoring root.
- */
-export async function findEngineOfflineBundle(
-  authoringRoot: string,
-): Promise<EngineOfflineBundle | undefined> {
-  const configured = process.env.FORGEAX_ENGINE_OFFLINE_BUNDLE;
-  if (configured !== undefined && configured.length > 0) {
-    return readOfflineBundleAt(resolve(configured));
-  }
-  let cursor = resolve(authoringRoot);
-  for (let depth = 0; depth < 6; depth++) {
-    const found = await readOfflineBundleAt(cursor);
-    if (found !== undefined) return found;
-    const parent = dirname(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
-  }
-  return undefined;
-}
-
 export async function findBundledViewHost(): Promise<string | undefined> {
   const context = await findEngineAuthoringContext();
   if (context === undefined) return undefined;

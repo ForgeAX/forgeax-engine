@@ -105,19 +105,8 @@ function isNightlyWorkflow(file) {
   return /nightly/i.test(file);
 }
 
-function isManualEngineReleaseWorkflow(file, lines) {
-  return (
-    /^engine-(?:development|rc)-release\.yml$/i.test(file) &&
-    !workflowHasPullRequestTrigger(lines) &&
-    !workflowHasMainPushTrigger(lines) &&
-    !workflowHasWorkflowRunTrigger(lines)
-  );
-}
-
-function hostedRunnerPolicyError(file, lineNumber, currentJob, hostedLabels, lines) {
+function hostedRunnerPolicyError(file, lineNumber, currentJob, hostedLabels) {
   if (hostedLabels.length === 0 || isNightlyWorkflow(file)) return null;
-  const allNativeHosted = hostedLabels.every((label) => /^(?:macos|windows)-/i.test(label));
-  if (isManualEngineReleaseWorkflow(file, lines) && allNativeHosted) return null;
   const hasNativeHosted = hostedLabels.some((label) => /^(?:macos|windows)-/i.test(label));
   return selectorError(
     file,
@@ -527,7 +516,6 @@ export function checkWorkflowText(text, file = '<workflow>') {
       lineNumber,
       currentJob,
       hostedLabelsForClassification(classification),
-      lines,
     );
     if (hostedError) errors.push(hostedError);
   }

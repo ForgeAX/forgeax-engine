@@ -51,6 +51,58 @@ index d4ea70a..2383fa5 100644
 +rapier3d = {path = "../../crates/rapier3d"}
 +rapier2d = {path = "../../crates/rapier2d"}
 +parry3d = {path = "../../../parry/crates/parry3d"}
+diff --git a/bindings/typescript/src.ts/dynamics/soft_body.ts b/bindings/typescript/src.ts/dynamics/soft_body.ts
+index 258b26a..05a6778 100644
+--- a/bindings/typescript/src.ts/dynamics/soft_body.ts
++++ b/bindings/typescript/src.ts/dynamics/soft_body.ts
+@@ -658,6 +658,23 @@ export class SoftBody {
+         return this.rawSet.sbParticlePositions(this.handle);
+     }
+ 
++    /**
++     * Writes the world-space positions of every particle into `out` (flattened, as
++     * `particlePositions` returns them) without allocating. Returns `false`, leaving `out`
++     * untouched, when its length is not the particle count times the dimension.
++     */
++    public copyParticlePositions(out: Float32Array): boolean {
++        return this.rawSet.sbCopyParticlePositions(this.handle, out);
++    }
++
++    /**
++     * Writes the velocities of every particle into `out` without allocating; see
++     * `copyParticlePositions`.
++     */
++    public copyParticleVelocities(out: Float32Array): boolean {
++        return this.rawSet.sbCopyParticleVelocities(this.handle, out);
++    }
++
+     /**
+      * The velocity of the `i`-th particle.
+      */
+@@ -1161,6 +1178,23 @@ export class SoftBody {
+         rawImpulse.free();
+     }
+ 
++    /**
++     * Applies one step of aerodynamic drag and lift to a cloth: `triangles` holds three particle
++     * indices per triangle and `flow` the 20 floats of the solver's `SoftAirFlow` (wind,
++     * downwind direction, side direction, turbulence, flutter, four wave phases, pressure factor,
++     * drag, lift, force cap, duration). Returns `false`, doing nothing, for another length.
++     */
++    public applyAirImpulses(triangles: Uint32Array, flow: Float32Array): boolean {
++        return this.rawSet.sbApplyAirImpulses(this.handle, triangles, flow);
++    }
++
++    /**
++     * Applies one impulse per particle from a flat xyz array; zero rows are skipped.
++     */
++    public applyParticleImpulses(impulses: Float32Array, wakeUp: boolean) {
++        this.rawSet.sbApplyParticleImpulses(this.handle, impulses, wakeUp);
++    }
++
+     /**
+      * Applies an impulse to the particles within `falloffRadius` of `point`, scaled down
+      * linearly with their distance to it (`falloffRadius <= 0` applies it to every particle).
 diff --git a/bindings/typescript/src.ts/geometry/collider.ts b/bindings/typescript/src.ts/geometry/collider.ts
 index c56a8e5..09d8f2f 100644
 --- a/bindings/typescript/src.ts/geometry/collider.ts
@@ -507,6 +559,90 @@ index f7d93dc..7c0cc81 100644
              let collider_parent = collider.parent();
  
              crate::utils::with_filter(filter_predicate, |predicate| {
+diff --git a/bindings/typescript/src/dynamics/soft_body.rs b/bindings/typescript/src/dynamics/soft_body.rs
+index 0e6f26f..c25e301 100644
+--- a/bindings/typescript/src/dynamics/soft_body.rs
++++ b/bindings/typescript/src/dynamics/soft_body.rs
+@@ -1321,6 +1321,57 @@ impl RawSoftBodySet {
+         })
+     }
+ 
++    /// Writes every particle position into `out`; false, writing nothing, if its length differs.
++    pub fn sbCopyParticlePositions(&self, handle: FlatHandle, out: &mut [f32]) -> bool {
++        self.map(handle, |sb| {
++            if out.len() != sb.num_particles() * DIM {
++                return false;
++            }
++            for (dst, p) in out.chunks_exact_mut(DIM).zip(sb.particle_positions()) {
++                dst.copy_from_slice(&p.to_array());
++            }
++            true
++        })
++    }
++
++    /// Writes every particle velocity into `out`; false, writing nothing, if its length differs.
++    pub fn sbCopyParticleVelocities(&self, handle: FlatHandle, out: &mut [f32]) -> bool {
++        self.map(handle, |sb| {
++            if out.len() != sb.num_particles() * DIM {
++                return false;
++            }
++            for (dst, v) in out.chunks_exact_mut(DIM).zip(sb.particle_velocities()) {
++                dst.copy_from_slice(&v.to_array());
++            }
++            true
++        })
++    }
++
++    /// Applies the aerodynamic impulses of one step to a cloth; `flow` is the 20 floats of
++    /// `SoftAirFlow` in declaration order. False, doing nothing, if `flow` has another length.
++    #[cfg(feature = "dim3")]
++    pub fn sbApplyAirImpulses(&mut self, handle: FlatHandle, triangles: &[u32], flow: &[f32]) -> bool {
++        let &[wx, wy, wz, dx, dy, dz, sx, sy, sz, turbulence, flutter, p0, p1, p2, p3, pressure, drag, lift, force_cap, dt] = flow else {
++            return false;
++        };
++        let air = rapier::dynamics::SoftAirFlow {
++            wind: Vector::new(wx, wy, wz),
++            downwind: Vector::new(dx, dy, dz),
++            side: Vector::new(sx, sy, sz),
++            turbulence,
++            flutter,
++            phase: [p0, p1, p2, p3],
++            pressure,
++            drag,
++            lift,
++            force_cap,
++            dt,
++        };
++        let mut forces = Vec::new();
++        self.map_mut(handle, |sb| sb.apply_air_impulses(triangles, &air, &mut forces));
++        true
++    }
++
+     pub fn sbParticleVelocity(
+         &self,
+         handle: FlatHandle,
+@@ -1671,6 +1722,21 @@ impl RawSoftBodySet {
+         })
+     }
+ 
++    /// Applies one impulse per particle from a flat xyz array; zero rows are skipped.
++    pub fn sbApplyParticleImpulses(&mut self, handle: FlatHandle, impulses: &[f32], wake_up: bool) {
++        self.map_mut(handle, |sb| {
++            for (i, c) in impulses.chunks_exact(3).enumerate() {
++                if c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0 {
++                    continue;
++                }
++                sb.apply_particle_impulse(i, [c[0], c[1], c[2]].into(), false);
++            }
++            if wake_up {
++                sb.wake_up();
++            }
++        })
++    }
++
+     pub fn sbApplyImpulseAtPoint(
+         &mut self,
+         handle: FlatHandle,
 diff --git a/bindings/typescript/src/geometry/broad_phase.rs b/bindings/typescript/src/geometry/broad_phase.rs
 index f85a776..1f7cff1 100644
 --- a/bindings/typescript/src/geometry/broad_phase.rs
@@ -4089,6 +4225,168 @@ index 478d314..12eb69b 100644
              trimesh
                  .flags()
                  .contains(parry::shape::TriMeshFlags::ORIENTED)
+diff --git a/src/dynamics/soft_body/mod.rs b/src/dynamics/soft_body/mod.rs
+index eb6058e..b6a3f5b 100644
+--- a/src/dynamics/soft_body/mod.rs
++++ b/src/dynamics/soft_body/mod.rs
+@@ -19,6 +19,8 @@ pub use self::soft_body_elements::{
+ };
+ pub use self::soft_body_handle::SoftBodyHandle;
+ pub use self::soft_body_material::SoftBodyMaterial;
++#[cfg(feature = "dim3")]
++pub use self::soft_body_motion::SoftAirFlow;
+ pub use self::soft_body_motion::SoftParticleAttachment;
+ pub use self::soft_body_plasticity::SoftEdgePlasticFlow;
+ pub use self::soft_body_set::SoftBodySet;
+diff --git a/src/dynamics/soft_body/soft_body_builder/soft_body_builder_mesh_helpers.rs b/src/dynamics/soft_body/soft_body_builder/soft_body_builder_mesh_helpers.rs
+index 0ce9c2f..1bf39c2 100644
+--- a/src/dynamics/soft_body/soft_body_builder/soft_body_builder_mesh_helpers.rs
++++ b/src/dynamics/soft_body/soft_body_builder/soft_body_builder_mesh_helpers.rs
+@@ -1,6 +1,8 @@
+ //! Free mesh helpers of the soft-body builder: stray-piece dropping, surface tables, cell boundaries and the icosphere.
+ 
+ use crate::alloc_prelude::*;
++#[cfg(feature = "dim3")]
++use crate::dynamics::solver::dihedral_acos;
+ use crate::math::{DIM, Real, Vector};
+ use parry::utils::hashmap::HashMap;
+ #[cfg(not(feature = "std"))]
+@@ -290,7 +292,7 @@ pub(crate) fn dihedral_angle(p0: Vector, p1: Vector, p2: Vector, p3: Vector) ->
+     if l1 == 0.0 || l2 == 0.0 {
+         return 0.0;
+     }
+-    (n1.dot(n2) / (l1 * l2)).clamp(-1.0, 1.0).acos()
++    dihedral_acos((n1.dot(n2) / (l1 * l2)).clamp(-1.0, 1.0))
+ }
+ 
+ /// An icosphere: vertices on the sphere of the given center and radius, outward-oriented
+diff --git a/src/dynamics/soft_body/soft_body_motion.rs b/src/dynamics/soft_body/soft_body_motion.rs
+index 3e1773d..45c3341 100644
+--- a/src/dynamics/soft_body/soft_body_motion.rs
++++ b/src/dynamics/soft_body/soft_body_motion.rs
+@@ -1,6 +1,7 @@
+ //! Moving a soft body's particles from outside: pinning, attachments to rigid bodies, user forces and impulses.
+ use super::SoftBody;
+ use crate::dynamics::{RigidBodyHandle, RigidBodySet};
++use crate::alloc_prelude::*;
+ use crate::math::{Real, Vector};
+ #[cfg(not(feature = "std"))]
+ #[allow(unused_imports)]
+@@ -198,3 +199,114 @@ impl SoftBody {
+         }
+     }
+ }
++
++/// Air moving past a cloth for one step: a steady wind, a gust field travelling downwind and the
++/// aerodynamic coefficients (see [`SoftBody::apply_air_impulses`]).
++#[cfg(feature = "dim3")]
++#[derive(Copy, Clone, Debug)]
++pub struct SoftAirFlow {
++    /// The wind velocity seen by this body (already scaled by its exposure).
++    pub wind: Vector,
++    /// The wind's direction, or zero in still air.
++    pub downwind: Vector,
++    /// A direction across the wind along which side gusts push, scaled like `wind`.
++    pub side: Vector,
++    /// Strength of the gusts relative to the wind, in `[0, 1]`.
++    pub turbulence: Real,
++    /// Strength of the alternating side gusts.
++    pub flutter: Real,
++    /// The time part of the four gust waves' phases, each wrapped to one period by the caller.
++    pub phase: [Real; 4],
++    /// Half the air density times a third: the factor of area times facing speed in a node's share.
++    pub pressure: Real,
++    /// Drag minus lift coefficient, and lift coefficient.
++    pub drag: Real,
++    /// Lift coefficient.
++    pub lift: Real,
++    /// The most force per unit of relative speed one triangle may put on a node.
++    pub force_cap: Real,
++    /// Duration the forces act for.
++    pub dt: Real,
++}
++
++/// A unit wave of period 2π: within 0.0011 of the sine, at a fraction of its cost. Turbulence
++/// needs a smooth periodic shape, not that precision.
++#[cfg(feature = "dim3")]
++#[inline]
++fn gust_wave(x: Real) -> Real {
++    let mut turns = x * 0.159_154_94;
++    turns -= (turns + 0.5).floor();
++    let arch = turns * (8.0 - 16.0 * turns.abs());
++    arch * (0.775 + 0.225 * arch.abs())
++}
++
++#[cfg(feature = "dim3")]
++impl SoftBody {
++    /// Aerodynamic drag and lift of `air` on every triangle of `triangles` (particle indices,
++    /// three per triangle), applied as one impulse per free particle:
++    /// `F = 1/2 rho A (v.n) [(Cd - Cl) v + Cl |v| n]`, shared equally by the triangle's nodes.
++    /// Triangles naming a missing particle are skipped. `forces` is scratch.
++    pub fn apply_air_impulses(&mut self, triangles: &[u32], air: &SoftAirFlow, forces: &mut Vec<Vector>) {
++        let n = self.particles.len();
++        forces.clear();
++        forces.resize(n, Vector::ZERO);
++        let gusty = air.downwind != Vector::ZERO;
++        let third = 1.0 / 3.0;
++        for tri in triangles.chunks_exact(3) {
++            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
++            if a >= n || b >= n || c >= n {
++                continue;
++            }
++            let (pa, pb, pc) = (&self.particles[a], &self.particles[b], &self.particles[c]);
++            let (e1, e2) = (pb.position - pa.position, pc.position - pa.position);
++            // Cross product: direction is the normal, length is twice the area.
++            let cross = e1.cross(e2);
++            let double_area = cross.length();
++            if !(double_area > 1.0e-12) {
++                continue;
++            }
++            let mut normal = cross / double_area;
++            let (mut gust, mut gust2) = (1.0, 0.0);
++            if gusty {
++                let centre = pa.position + (e1 + e2) * third;
++                // Gusts travel downwind: phase advances with time and with distance along the wind.
++                let along = centre.dot(air.downwind);
++                let across = centre.x * 0.7 + centre.y * 1.3 - centre.z * 0.9;
++                gust += air.turbulence
++                    * (0.6 * gust_wave(air.phase[0] - 1.3 * along + 0.8 * across)
++                        + 0.4 * gust_wave(air.phase[1] - 3.1 * along - 1.9 * across));
++                gust2 = gust_wave(air.phase[2] - 4.7 * along)
++                    + 0.5 * gust_wave(air.phase[3] - 8.3 * along + across);
++            }
++            // Vortex shedding: a sheet edge-on to steady flow still feels alternating side gusts,
++            // which is what starts a hanging flag streaming.
++            let rel_v = air.wind * gust + air.side * (air.flutter * gust2)
++                - (pa.velocity + pb.velocity + pc.velocity) * third;
++            let rel = rel_v.length();
++            if !(rel > 1.0e-6) {
++                continue;
++            }
++            let mut facing = rel_v.dot(normal);
++            if facing < 0.0 {
++                facing = -facing;
++                normal = -normal;
++            }
++            let k0 = air.pressure * (double_area * 0.5) * facing;
++            let mut force = rel_v * (k0 * air.drag) + normal * (k0 * air.lift * rel);
++            // Explicit drag must not reverse the motion it opposes: a node is shared by about six
++            // triangles, so each may remove at most a twelfth of the relative speed per step.
++            let square = force.length_squared();
++            let cap = air.force_cap * rel;
++            if square > cap * cap {
++                force *= cap / square.sqrt();
++            }
++            forces[a] += force;
++            forces[b] += force;
++            forces[c] += force;
++        }
++        // Pinned particles are driven by their anchors, not by air: their inverse mass is zero.
++        for (p, force) in self.particles.iter_mut().zip(forces.iter()) {
++            p.velocity += *force * (air.dt * p.inv_mass);
++        }
++    }
++}
 diff --git a/src/dynamics/soft_body/soft_body_set/soft_body_set_proxies.rs b/src/dynamics/soft_body/soft_body_set/soft_body_set_proxies.rs
 index 2a0f5e0..fcf55c2 100644
 --- a/src/dynamics/soft_body/soft_body_set/soft_body_set_proxies.rs
@@ -4231,6 +4529,656 @@ index 924f52c..f3bc916 100644
      pub fn generate(
          joint: [&ImpulseJoint; SIMD_WIDTH],
          bodies: &RigidBodySet,
+diff --git a/src/dynamics/solver/mod.rs b/src/dynamics/solver/mod.rs
+index a14ec28..a8e925f 100644
+--- a/src/dynamics/solver/mod.rs
++++ b/src/dynamics/solver/mod.rs
+@@ -12,6 +12,8 @@ mod interaction_groups;
+ mod joint_constraint;
+ pub(crate) mod manifold_store;
+ mod soft_constraint;
++#[cfg(feature = "dim3")]
++pub(crate) use soft_constraint::soft_element_constraint::dihedral_acos;
+ pub(crate) use soft_constraint::soft_element_constraint::symmetric_eigen;
+ #[cfg(feature = "fem")]
+ pub(crate) mod soft_fem;
+diff --git a/src/dynamics/solver/soft_constraint/soft_constraints_set/mod.rs b/src/dynamics/solver/soft_constraint/soft_constraints_set/mod.rs
+index c05c663..c3bd9d9 100644
+--- a/src/dynamics/solver/soft_constraint/soft_constraints_set/mod.rs
++++ b/src/dynamics/solver/soft_constraint/soft_constraints_set/mod.rs
+@@ -4,6 +4,8 @@
+ 
+ mod soft_constraint_plasticity;
+ mod soft_constraint_prepare;
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++mod soft_constraint_quads;
+ mod soft_constraint_rigid_coupling;
+ mod soft_constraint_solve;
+ mod soft_constraint_writeback;
+@@ -15,6 +17,8 @@ use super::{
+ };
+ 
+ pub(crate) use self::soft_constraint_plasticity::*;
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++pub(crate) use self::soft_constraint_quads::*;
+ #[cfg(feature = "fem")]
+ pub(crate) use self::soft_constraint_prepare::soft_fem_amplification_cap;
+ pub(crate) use self::soft_constraint_rigid_coupling::*;
+diff --git a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_quads.rs b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_quads.rs
+new file mode 100644
+index 0000000..59f343c
+--- /dev/null
++++ b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_quads.rs
+@@ -0,0 +1,538 @@
++//! Distance and dihedral constraints of one color solved four at a time (SIMD WebAssembly, one
++//! worker). Same arithmetic, in the same order, as `SoftScalarConstraint`, so the result is
++//! bit-identical to the one-by-one path. The scalar array stays the record that assembly fills
++//! and write-back reads: impulses and last values are copied back once before the write-back.
++
++use core::arch::wasm32::*;
++use core::ops::Range;
++
++use super::super::soft_element_constraint::{DIHEDRAL_ACOS, SoftScalarConstraint, SoftScalarConstraintKind};
++use super::*;
++use crate::alloc_prelude::*;
++use crate::dynamics::solver::solver_body::SolverBodies;
++use crate::math::Real;
++
++#[derive(Copy, Clone)]
++struct V3 {
++    x: v128,
++    y: v128,
++    z: v128,
++}
++
++#[inline(always)]
++fn s(x: f32) -> v128 {
++    f32x4_splat(x)
++}
++#[inline(always)]
++fn add(a: V3, b: V3) -> V3 {
++    V3 { x: f32x4_add(a.x, b.x), y: f32x4_add(a.y, b.y), z: f32x4_add(a.z, b.z) }
++}
++#[inline(always)]
++fn sub(a: V3, b: V3) -> V3 {
++    V3 { x: f32x4_sub(a.x, b.x), y: f32x4_sub(a.y, b.y), z: f32x4_sub(a.z, b.z) }
++}
++#[inline(always)]
++fn neg(a: V3) -> V3 {
++    V3 { x: f32x4_neg(a.x), y: f32x4_neg(a.y), z: f32x4_neg(a.z) }
++}
++#[inline(always)]
++fn scale(a: V3, k: v128) -> V3 {
++    V3 { x: f32x4_mul(a.x, k), y: f32x4_mul(a.y, k), z: f32x4_mul(a.z, k) }
++}
++#[inline(always)]
++fn div(a: V3, k: v128) -> V3 {
++    V3 { x: f32x4_div(a.x, k), y: f32x4_div(a.y, k), z: f32x4_div(a.z, k) }
++}
++#[inline(always)]
++fn dot(a: V3, b: V3) -> v128 {
++    f32x4_add(f32x4_add(f32x4_mul(a.x, b.x), f32x4_mul(a.y, b.y)), f32x4_mul(a.z, b.z))
++}
++#[inline(always)]
++fn cross(a: V3, b: V3) -> V3 {
++    V3 {
++        x: f32x4_sub(f32x4_mul(a.y, b.z), f32x4_mul(b.y, a.z)),
++        y: f32x4_sub(f32x4_mul(a.z, b.x), f32x4_mul(b.z, a.x)),
++        z: f32x4_sub(f32x4_mul(a.x, b.y), f32x4_mul(b.x, a.y)),
++    }
++}
++#[inline(always)]
++fn len(a: V3) -> v128 {
++    f32x4_sqrt(dot(a, a))
++}
++/// `a` where the mask is set, else `b`.
++#[inline(always)]
++fn sel(m: v128, a: V3, b: V3) -> V3 {
++    V3 { x: v128_bitselect(a.x, b.x, m), y: v128_bitselect(a.y, b.y, m), z: v128_bitselect(a.z, b.z, m) }
++}
++#[inline(always)]
++fn zero() -> V3 {
++    V3 { x: s(0.0), y: s(0.0), z: s(0.0) }
++}
++
++#[inline(always)]
++fn transpose(r0: v128, r1: v128, r2: v128, r3: v128) -> (v128, v128, v128, v128) {
++    let t0 = i32x4_shuffle::<0, 4, 1, 5>(r0, r1);
++    let t1 = i32x4_shuffle::<2, 6, 3, 7>(r0, r1);
++    let t2 = i32x4_shuffle::<0, 4, 1, 5>(r2, r3);
++    let t3 = i32x4_shuffle::<2, 6, 3, 7>(r2, r3);
++    (
++        i32x4_shuffle::<0, 1, 4, 5>(t0, t2),
++        i32x4_shuffle::<2, 3, 6, 7>(t0, t2),
++        i32x4_shuffle::<0, 1, 4, 5>(t1, t3),
++        i32x4_shuffle::<2, 3, 6, 7>(t1, t3),
++    )
++}
++
++/// Four constraints of one kind and one color, all of their particles holding a solver slot.
++pub(crate) struct SoftScalarQuad {
++    dihedral: bool,
++    /// Indices of the four constraints in `scalar_constraints`.
++    index: [u32; 4],
++    /// Their elements in the soft body's element array.
++    element: [u32; 4],
++    /// Solver slots, particle-major.
++    ids: [[u32; 4]; 4],
++    im: [v128; 4],
++    grad: [V3; 4],
++    rest: v128,
++    erp_inv_dt: v128,
++    cfm_coeff: v128,
++    inv_lhs: v128,
++    cfm_gain: v128,
++    rhs: v128,
++    value: v128,
++    /// Edge lengths at the last update (distance quads).
++    length: v128,
++    impulse: v128,
++    peak_impulse: v128,
++    lo: v128,
++    hi: v128,
++}
++
++impl SoftScalarQuad {
++    fn new(c: [&SoftScalarConstraint; 4], index: [u32; 4]) -> Self {
++        let f = |g: &dyn Fn(&SoftScalarConstraint) -> Real| f32x4(g(c[0]), g(c[1]), g(c[2]), g(c[3]));
++        Self {
++            dihedral: c[0].kind != SoftScalarConstraintKind::Distance,
++            index,
++            element: core::array::from_fn(|l| c[l].element),
++            ids: core::array::from_fn(|k| core::array::from_fn(|l| c[l].solver_ids[k])),
++            im: core::array::from_fn(|k| f(&|c| c.im[k])),
++            grad: [zero(); 4],
++            rest: f(&|c| c.rest),
++            erp_inv_dt: f(&|c| c.erp_inv_dt),
++            cfm_coeff: f(&|c| c.cfm_coeff),
++            inv_lhs: f(&|c| c.inv_lhs),
++            cfm_gain: f(&|c| c.cfm_gain),
++            rhs: f(&|c| c.rhs),
++            value: f(&|c| c.value),
++            length: f(&|c| c.length),
++            impulse: f(&|c| c.impulse),
++            peak_impulse: f(&|c| c.peak_impulse),
++            lo: f(&|c| c.impulse_bounds[0]),
++            hi: f(&|c| c.impulse_bounds[1]),
++        }
++    }
++
++    #[inline(always)]
++    fn n(&self) -> usize {
++        if self.dihedral { 4 } else { 2 }
++    }
++
++    #[inline(always)]
++    unsafe fn positions(&self, bodies: &SolverBodies, k: usize) -> V3 {
++        let l = |i: usize| unsafe {
++            let p = &bodies.poses.get_unchecked(self.ids[k][i] as usize).translation as *const _ as *const v128;
++            v128_load(p)
++        };
++        let (x, y, z, _) = transpose(l(0), l(1), l(2), l(3));
++        V3 { x, y, z }
++    }
++
++    #[inline(always)]
++    unsafe fn velocities(&self, bodies: &SolverBodies, k: usize) -> V3 {
++        let l = |i: usize| unsafe {
++            let p = &bodies.vels.get_unchecked(self.ids[k][i] as usize).linear as *const _ as *const v128;
++            v128_load(p)
++        };
++        let (x, y, z, _) = transpose(l(0), l(1), l(2), l(3));
++        V3 { x, y, z }
++    }
++
++    #[inline(always)]
++    unsafe fn apply(&self, bodies: &mut SolverBodies, impulse: v128) {
++        for k in 0..self.n() {
++            let dv = scale(scale(self.grad[k], self.im[k]), impulse);
++            let (r0, r1, r2, r3) = transpose(dv.x, dv.y, dv.z, s(0.0));
++            for (i, r) in [r0, r1, r2, r3].into_iter().enumerate() {
++                unsafe {
++                    let v = bodies.vels.get_unchecked_mut(self.ids[k][i] as usize);
++                    // The fourth float (the first angular component) has zero subtracted: unchanged.
++                    let p = &mut v.linear as *mut _ as *mut v128;
++                    v128_store(p, f32x4_sub(v128_load(p), r));
++                }
++            }
++        }
++    }
++
++    /// Returns the four lanes' strained flags as a bit mask.
++    #[inline(always)]
++    unsafe fn update(&mut self, bodies: &SolverBodies, min_strain: Real) -> u8 {
++        self.peak_impulse = f32x4_pmax(self.peak_impulse, self.impulse);
++        let c = if self.dihedral {
++            let (x0, x1, x2, x3) = unsafe {
++                (self.positions(bodies, 0), self.positions(bodies, 1), self.positions(bodies, 2), self.positions(bodies, 3))
++            };
++            let p1 = sub(x1, x0);
++            let p2 = sub(x2, x0);
++            let p3 = sub(x3, x0);
++            let n1_raw = cross(p1, p2);
++            let n2_raw = cross(p1, p3);
++            let (l1, l2) = (len(n1_raw), len(n2_raw));
++            let tiny = v128_or(f32x4_lt(l1, s(1.0e-9)), f32x4_lt(l2, s(1.0e-9)));
++            let n1 = div(n1_raw, l1);
++            let n2 = div(n2_raw, l2);
++            let d = f32x4_pmin(f32x4_pmax(dot(n1, n2), s(-1.0)), s(1.0));
++            // `dihedral_acos`, four lanes at once and in its order of operations.
++            let a = f32x4_abs(d);
++            let mut p = s(DIHEDRAL_ACOS[7]);
++            for k in (0..7).rev() {
++                p = f32x4_add(f32x4_mul(p, a), s(DIHEDRAL_ACOS[k]));
++            }
++            let r = f32x4_mul(f32x4_sqrt(f32x4_sub(s(1.0), a)), p);
++            let angle = v128_bitselect(f32x4_sub(s(core::f32::consts::PI), r), r, f32x4_lt(d, s(0.0)));
++            let sin = f32x4_sqrt(f32x4_sub(s(1.0), f32x4_mul(d, d)));
++            let flat = f32x4_lt(sin, s(1.0e-6));
++            let q3 = div(add(cross(p1, n2), scale(cross(n1, p1), d)), l1);
++            let q4 = div(add(cross(p1, n1), scale(cross(n2, p1), d)), l2);
++            let q2 = sub(
++                neg(div(add(cross(p2, n2), scale(cross(n1, p2), d)), l1)),
++                div(add(cross(p3, n1), scale(cross(n2, p3), d)), l2),
++            );
++            let q1 = sub(sub(neg(q2), q3), q4);
++            let k = f32x4_div(s(1.0), sin);
++            let none = v128_or(tiny, flat);
++            self.grad[0] = sel(none, zero(), scale(q1, k));
++            self.grad[1] = sel(none, zero(), scale(q2, k));
++            self.grad[2] = sel(none, zero(), scale(q3, k));
++            self.grad[3] = sel(none, zero(), scale(q4, k));
++            v128_bitselect(s(0.0), f32x4_sub(angle, self.rest), tiny)
++        } else {
++            let (x0, x1) = unsafe { (self.positions(bodies, 0), self.positions(bodies, 1)) };
++            let d = sub(x1, x0);
++            let l = len(d);
++            let unit = V3 { x: s(1.0), y: s(0.0), z: s(0.0) };
++            let dir = sel(f32x4_gt(l, s(1.0e-9)), div(d, l), unit);
++            self.grad[0] = neg(dir);
++            self.grad[1] = dir;
++            self.length = l;
++            f32x4_sub(l, self.rest)
++        };
++        let mut w = s(0.0);
++        for k in 0..self.n() {
++            w = f32x4_add(w, dot(self.grad[k], scale(self.grad[k], self.im[k])));
++        }
++        self.cfm_gain = f32x4_mul(w, self.cfm_coeff);
++        let lhs = f32x4_add(w, self.cfm_gain);
++        self.inv_lhs = v128_bitselect(s(0.0), f32x4_div(s(1.0), lhs), f32x4_eq(lhs, s(0.0)));
++        self.rhs = f32x4_mul(c, self.erp_inv_dt);
++        self.value = c;
++        if self.dihedral {
++            return 0;
++        }
++        let strained = v128_and(
++            v128_and(f32x4_gt(self.erp_inv_dt, s(0.0)), f32x4_gt(self.rest, s(0.0))),
++            f32x4_gt(f32x4_abs(f32x4_div(self.rhs, self.erp_inv_dt)), f32x4_mul(s(min_strain), self.rest)),
++        );
++        i32x4_bitmask(strained)
++    }
++
++    #[inline(always)]
++    unsafe fn solve(&mut self, bodies: &mut SolverBodies) {
++        let mut dc = s(0.0);
++        for k in 0..self.n() {
++            dc = f32x4_add(dc, dot(self.grad[k], unsafe { self.velocities(bodies, k) }));
++        }
++        let rhs = f32x4_add(dc, self.rhs);
++        let raw = f32x4_add(self.impulse, f32x4_mul(self.inv_lhs, f32x4_sub(rhs, f32x4_mul(self.cfm_gain, self.impulse))));
++        let total = f32x4_pmin(f32x4_pmax(raw, self.lo), self.hi);
++        let delta = f32x4_sub(total, self.impulse);
++        self.impulse = total;
++        unsafe { self.apply(bodies, delta) };
++    }
++}
++
++/// One lane of a quad kept from the previous step, taking the element's current state.
++#[derive(Copy, Clone)]
++pub(crate) struct SoftQuadLane {
++    quad: *mut SoftScalarQuad,
++    lane: usize,
++}
++
++impl SoftQuadLane {
++    /// Writes what assembly would have written for this constraint. Returns `false`, leaving the
++    /// lane unusable, when the element is not the one the lane was built for (another element,
++    /// kind or solver slots): the caller then assembles everything afresh.
++    ///
++    /// SAFETY: the lane belongs to the calling fill job (the layout partitions the constraints).
++    #[inline(always)]
++    #[allow(clippy::too_many_arguments)]
++    pub unsafe fn refresh(
++        self,
++        dihedral: bool,
++        element: u32,
++        ids: &[u32],
++        im: &[Real],
++        rest: Real,
++        erp_inv_dt: Real,
++        cfm_coeff: Real,
++        impulse: Real,
++        bounds: [Real; 2],
++    ) -> bool {
++        #[inline(always)]
++        unsafe fn set(v: &mut v128, lane: usize, x: Real) {
++            unsafe { (v as *mut v128 as *mut Real).add(lane).write(x) }
++        }
++        let (q, l) = (unsafe { &mut *self.quad }, self.lane);
++        if q.dihedral != dihedral || q.element[l] != element {
++            return false;
++        }
++        for k in 0..ids.len() {
++            if q.ids[k][l] != ids[k] {
++                return false;
++            }
++        }
++        unsafe {
++            for k in 0..ids.len() {
++                set(&mut q.im[k], l, im[k]);
++            }
++            set(&mut q.rest, l, rest);
++            set(&mut q.erp_inv_dt, l, erp_inv_dt);
++            set(&mut q.cfm_coeff, l, cfm_coeff);
++            set(&mut q.impulse, l, impulse);
++            set(&mut q.peak_impulse, l, 0.0);
++            set(&mut q.lo, l, bounds[0]);
++            set(&mut q.hi, l, bounds[1]);
++        }
++        true
++    }
++}
++
++/// What the quads were built for. While the next step lays its constraints out the same way, the
++/// quads are kept and each lane only takes its element's current state: building the scalar
++/// records and regrouping them every step costs more than a fifth of a cloth's solve.
++#[derive(Default)]
++pub(crate) struct SoftQuadLayout {
++    /// The quads describe the scalar constraints of the last assembly.
++    built: bool,
++    /// The solve runs on one worker, so every color goes through its quads.
++    pub single_worker: bool,
++    /// This step kept the quads: `build_quads` has nothing to do.
++    pub kept: bool,
++    slot_base: usize,
++    /// Per awake body: the soft body, its first slot, particle count, frozen flag and group.
++    awake: Vec<(usize, usize, usize, bool, u16)>,
++    /// Per (awake body, color): first scalar constraint.
++    offsets: Vec<usize>,
++}
++
++impl SoftConstraintsSet {
++    fn quad_layout_awake(&self) -> impl Iterator<Item = (usize, usize, usize, bool, u16)> + '_ {
++        self.awake
++            .iter()
++            .map(|a| (a.ptr as usize, a.slot_start, a.num_particles, a.frozen, a.group))
++    }
++
++    /// Whether this step's layout (`offsets`: every body's first scalar constraint per color) is
++    /// the one the quads were built for.
++    pub fn quads_fit(&self, slot_base: usize, offsets: &[usize], num_scalar: usize) -> bool {
++        let layout = &self.quad_layout;
++        layout.built
++            && layout.single_worker
++            && layout.slot_base == slot_base
++            && self.quad_of.len() == num_scalar
++            && self.scalar_constraints.capacity() >= num_scalar
++            && layout.offsets == offsets
++            && layout.awake.len() == self.awake.len()
++            && layout.awake.iter().copied().eq(self.quad_layout_awake())
++    }
++
++    /// Remembers the layout of this assembly; `kept`: its quads are last step's.
++    pub fn set_quad_layout(&mut self, slot_base: usize, offsets: &[usize], kept: bool) {
++        let awake: Vec<_> = self.quad_layout_awake().collect();
++        let layout = &mut self.quad_layout;
++        layout.built &= kept;
++        layout.kept = kept;
++        layout.slot_base = slot_base;
++        layout.awake.clear();
++        layout.awake.extend(awake);
++        layout.offsets.clear();
++        layout.offsets.extend_from_slice(offsets);
++    }
++
++    /// The lane of scalar constraint `i`, if it is solved through a quad.
++    ///
++    /// SAFETY: `quads` and `quad_of` point to this set's buffers.
++    #[inline(always)]
++    pub unsafe fn quad_lane(quads: *mut SoftScalarQuad, quad_of: *const u32, i: usize) -> Option<SoftQuadLane> {
++        let at = unsafe { *quad_of.add(i) };
++        (at != u32::MAX).then(|| SoftQuadLane { quad: unsafe { quads.add(at as usize / 4) }, lane: at as usize % 4 })
++    }
++}
++
++/// The quads of one color and the scalar constraints of that color left to the one-by-one path.
++#[derive(Clone, Default)]
++pub(crate) struct SoftQuadRange {
++    pub quads: Range<usize>,
++    pub rest: Range<usize>,
++}
++
++impl SoftConstraintsSet {
++    /// Drops the quads of the previous step (an island without soft slots this step).
++    pub fn clear_quads(&mut self) {
++        self.quad_layout.built = false;
++        self.quad_layout.kept = false;
++        self.quads.clear();
++        self.quad_rest.clear();
++        self.quad_ranges.clear();
++        self.quad_of.clear();
++    }
++
++    /// Groups every color's distance and dihedral constraints by four (after the assembly).
++    pub fn build_quads(&mut self, num_bodies: usize) {
++        if self.quad_layout.kept {
++            return;
++        }
++        self.quad_layout.built = true;
++        self.quads.clear();
++        self.quad_rest.clear();
++        self.quad_ranges.clear();
++        self.quad_of.clear();
++        self.quad_of.resize(self.scalar_constraints.len(), u32::MAX);
++        for range in &self.color_ranges {
++            let (q0, r0) = (self.quads.len(), self.quad_rest.len());
++            let mut pending: [(usize, [u32; 4]); 2] = [(0, [0; 4]); 2];
++            for i in range.scalar_constraints.clone() {
++                let c = &self.scalar_constraints[i];
++                let n = c.num_particles as usize;
++                let live = c.solver_ids[..n].iter().all(|&id| (id as usize) < num_bodies);
++                let slot = match c.kind {
++                    SoftScalarConstraintKind::Distance if live => 0,
++                    #[cfg(feature = "dim3")]
++                    SoftScalarConstraintKind::Dihedral if live => 1,
++                    _ => {
++                        self.quad_rest.push(i as u32);
++                        continue;
++                    }
++                };
++                let (count, index) = &mut pending[slot];
++                index[*count] = i as u32;
++                *count += 1;
++                if *count == 4 {
++                    let cs = core::array::from_fn(|l| &self.scalar_constraints[index[l] as usize]);
++                    for l in 0..4 {
++                        self.quad_of[index[l] as usize] = (self.quads.len() * 4 + l) as u32;
++                    }
++                    self.quads.push(SoftScalarQuad::new(cs, *index));
++                    *count = 0;
++                }
++            }
++            for (count, index) in pending {
++                self.quad_rest.extend_from_slice(&index[..count]);
++            }
++            self.quad_ranges.push(SoftQuadRange {
++                quads: q0..self.quads.len(),
++                rest: r0..self.quad_rest.len(),
++            });
++        }
++    }
++
++    /// Copies the quads' impulses to the scalar constraints, which the write-back reads.
++    pub fn flush_quads(&mut self) {
++        for q in &self.quads {
++            let (imp, peak): ([f32; 4], [f32; 4]) = unsafe { (core::mem::transmute(q.impulse), core::mem::transmute(q.peak_impulse)) };
++            let value: [f32; 4] = unsafe { core::mem::transmute(q.value) };
++            let length: [f32; 4] = unsafe { core::mem::transmute(q.length) };
++            for l in 0..4 {
++                let c = &mut self.scalar_constraints[q.index[l] as usize];
++                c.impulse = imp[l];
++                c.peak_impulse = peak[l];
++                c.value = value[l];
++                c.length = length[l];
++            }
++        }
++    }
++
++    /// One more solve of scalar constraint `i` for the re-sweep: through its quad lane when it has one.
++    pub fn resweep_scalar(&mut self, i: usize, bodies: &mut SolverBodies) {
++        let at = self.quad_of.get(i).copied().unwrap_or(u32::MAX);
++        if at == u32::MAX {
++            self.scalar_constraints[i].solve(bodies);
++            return;
++        }
++        let (q, l) = (&mut self.quads[at as usize / 4], at as usize % 4);
++        let lane = |v: v128| -> f32 { unsafe { core::mem::transmute::<v128, [f32; 4]>(v)[l] } };
++        let c = &mut self.scalar_constraints[i];
++        for k in 0..q.n() {
++            c.grad[k] = crate::math::Vector::new(lane(q.grad[k].x), lane(q.grad[k].y), lane(q.grad[k].z));
++        }
++        // A kept quad holds the current masses and bounds; the record may predate them.
++        for k in 0..q.n() {
++            c.im[k] = lane(q.im[k]);
++        }
++        c.impulse_bounds = [lane(q.lo), lane(q.hi)];
++        c.inv_lhs = lane(q.inv_lhs);
++        c.cfm_gain = lane(q.cfm_gain);
++        c.rhs = lane(q.rhs);
++        c.impulse = lane(q.impulse);
++        c.solve(bodies);
++        let mut imp: [f32; 4] = unsafe { core::mem::transmute(q.impulse) };
++        imp[l] = c.impulse;
++        q.impulse = unsafe { core::mem::transmute(imp) };
++    }
++
++    /// Updates, optionally warm-starts and solves every scalar constraint of the color.
++    pub fn solve_color_quads(
++        &mut self,
++        color: usize,
++        range: &SoftColorRange,
++        bodies: &mut SolverBodies,
++        update: bool,
++        warmstart: Option<Real>,
++        min_strain: Real,
++    ) {
++        let qr = self.quad_ranges[color].clone();
++        for qi in qr.quads {
++            let q = &mut self.quads[qi];
++            // SAFETY: every slot of a quad was checked against the solver bodies when it was built,
++            // and the four constraints of a color touch disjoint particles.
++            unsafe {
++                if update {
++                    let mask = q.update(bodies, min_strain);
++                    for l in 0..4 {
++                        self.strained[q.index[l] as usize] = mask & (1 << l) != 0;
++                    }
++                }
++                if let Some(coeff) = warmstart {
++                    q.impulse = f32x4_mul(q.impulse, s(coeff));
++                    q.apply(bodies, q.impulse);
++                }
++                q.solve(bodies);
++            }
++        }
++        for ri in qr.rest {
++            let i = self.quad_rest[ri] as usize;
++            self.solve_color_constraint(
++                range,
++                i - range.scalar_constraints.start,
++                bodies,
++                update,
++                warmstart,
++                min_strain,
++            );
++        }
++        for idx in range.scalar_constraints.len()..range.len() {
++            self.solve_color_constraint(range, idx, bodies, update, warmstart, min_strain);
++        }
++    }
++}
+diff --git a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_solve.rs b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_solve.rs
+index a01ba9d..23da4aa 100644
+--- a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_solve.rs
++++ b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_solve.rs
+@@ -338,6 +338,9 @@ impl SoftConstraintsSet {
+             };
+             for i in constraints {
+                 if self.strained[i] {
++                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                    self.resweep_scalar(i, bodies);
++                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                     self.scalar_constraints[i].solve(bodies);
+                 }
+             }
+diff --git a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_writeback.rs b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_writeback.rs
+index c3730e3..e402a2c 100644
+--- a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_writeback.rs
++++ b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_writeback.rs
+@@ -10,8 +10,6 @@ use crate::dynamics::solver::solver_body::SolverBodies;
+ use crate::math::{DIM, Real, Vector};
+ 
+ use super::super::soft_element_constraint::SoftScalarConstraintWriteback;
+-#[cfg(feature = "dim3")]
+-use super::super::soft_element_constraint::dihedral_gradients;
+ use super::*;
+ 
+ impl SoftConstraintsSet {
+@@ -39,7 +37,7 @@ impl SoftConstraintsSet {
+                         let edge = &mut sb.edges[constraint.element as usize];
+                         edge.impulse = impulse;
+                         // Length as seen at the last substep's update.
+-                        let len = (constraint.pos[1] - constraint.pos[0]).length();
++                        let len = constraint.length;
+                         if edge.plastic_flow(len, &material, dt) {
+                             awake.plastic_flow.store(true, Ordering::Relaxed);
+                         }
+@@ -64,9 +62,7 @@ impl SoftConstraintsSet {
+                         let dihedral = &mut sb.dihedrals[constraint.element as usize];
+                         dihedral.impulse = impulse;
+                         // Angle as seen at the last substep's update.
+-                        let mut grad = [Vector::ZERO; 4];
+-                        let angle = dihedral.rest_angle
+-                            + dihedral_gradients(&constraint.pos, dihedral.rest_angle, &mut grad);
++                        let angle = dihedral.rest_angle + constraint.value;
+                         if dihedral.plastic_flow(angle, &material, dt) {
+                             awake.plastic_flow.store(true, Ordering::Relaxed);
+                         }
+diff --git a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraints_set.rs b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraints_set.rs
+index d3b5681..7e25598 100644
+--- a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraints_set.rs
++++ b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraints_set.rs
+@@ -163,6 +163,19 @@ pub(crate) struct SoftConstraintsSet {
+     pub strained: Vec<bool>,
+     /// Constraint ranges of the parallel colors, group-major then color ascending.
+     pub color_ranges: Vec<SoftColorRange>,
++    /// The distance and dihedral constraints of each color grouped by four (SIMD WebAssembly only;
++    /// see `soft_constraint_quads`), the constraints left to the one-by-one path, each scalar
++    /// constraint's quad lane (`u32::MAX`: none) and the per-color ranges.
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    pub quads: Vec<SoftScalarQuad>,
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    pub quad_rest: Vec<u32>,
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    pub quad_of: Vec<u32>,
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    pub quad_ranges: Vec<SoftQuadRange>,
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    pub quad_layout: SoftQuadLayout,
+     pub shape_constraints: Vec<SoftShapeConstraint>,
+     pub volume_constraints: Vec<SoftVolumeConstraint>,
+     pub volume_grads: Vec<Vector>,
 diff --git a/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly_body_contacts.rs b/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly_body_contacts.rs
 index 55d0c4a..456a888 100644
 --- a/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly_body_contacts.rs
@@ -4248,6 +5196,313 @@ index 55d0c4a..456a888 100644
                              {
                                  let size = (positions[1] - positions[0]).length();
                                  if ball.radius < size {
+diff --git a/src/dynamics/solver/soft_constraint/soft_element_constraint/soft_scalar_constraint.rs b/src/dynamics/solver/soft_constraint/soft_element_constraint/soft_scalar_constraint.rs
+index 8501ceb..c31041c 100644
+--- a/src/dynamics/solver/soft_constraint/soft_element_constraint/soft_scalar_constraint.rs
++++ b/src/dynamics/solver/soft_constraint/soft_element_constraint/soft_scalar_constraint.rs
+@@ -61,6 +61,10 @@ pub(crate) struct SoftScalarConstraint {
+     pub inv_lhs: Real,
+     pub cfm_gain: Real,
+     pub rhs: Real,
++    /// The constraint value (length, angle or volume minus rest) at the last update.
++    pub value: Real,
++    /// The edge length at the last update (distance constraints), read by the write-back.
++    pub length: Real,
+     pub impulse: Real,
+     /// The largest impulse the constraint had accumulated at the end of a substep of this step (the
+     /// force tear criterion reads the step's peak, not its last substep).
+@@ -68,6 +72,42 @@ pub(crate) struct SoftScalarConstraint {
+     pub impulse_bounds: [Real; 2],
+ }
+ 
++/// Coefficients of `dihedral_acos`, lowest degree first (Abramowitz & Stegun 4.4.46).
++#[cfg(all(feature = "dim3", feature = "f32"))]
++pub(crate) const DIHEDRAL_ACOS: [Real; 8] = [
++    1.570_796_3,
++    -0.214_598_8,
++    0.088_978_99,
++    -0.050_174_305,
++    0.030_891_88,
++    -0.017_088_126,
++    0.006_670_09,
++    -0.001_262_491_1,
++];
++
++/// The arc cosine every dihedral angle is measured with: `sqrt(1 - |x|)` times a degree-seven
++/// polynomial, within 2e-8 of the exact value before rounding. Only additions, products, a square
++/// root and a selection, in one fixed order, so the four-wide path (`soft_constraint_quads`)
++/// returns the same bits lane by lane; a bending cloth spent a twentieth of its solve in `acosf`.
++#[cfg(all(feature = "dim3", feature = "f32"))]
++#[inline]
++pub(crate) fn dihedral_acos(x: Real) -> Real {
++    let a = x.abs();
++    let mut p = DIHEDRAL_ACOS[7];
++    for k in (0..7).rev() {
++        p = p * a + DIHEDRAL_ACOS[k];
++    }
++    let r = (1.0 - a).sqrt() * p;
++    if x < 0.0 { core::f32::consts::PI - r } else { r }
++}
++
++/// The arc cosine every dihedral angle is measured with.
++#[cfg(all(feature = "dim3", not(feature = "f32")))]
++#[inline]
++pub(crate) fn dihedral_acos(x: Real) -> Real {
++    x.acos()
++}
++
+ /// Gradients of the dihedral angle between the triangles `(p0, p1, p2)` and `(p0, p1, p3)`
+ /// (Müller et al., 2007); returns the angle minus `rest`.
+ #[cfg(feature = "dim3")]
+@@ -85,7 +125,7 @@ pub(crate) fn dihedral_gradients(pos: &[Vector; 4], rest: Real, grad: &mut [Vect
+     let n1 = n1_raw / l1;
+     let n2 = n2_raw / l2;
+     let d = n1.dot(n2).clamp(-1.0, 1.0);
+-    let angle = d.acos();
++    let angle = dihedral_acos(d);
+     let sin = (1.0 - d * d).sqrt();
+     if sin < 1.0e-6 {
+         // Flat configuration: the angle is stationary, no useful gradient.
+@@ -143,6 +183,7 @@ impl SoftScalarConstraint {
+         // No corrective-velocity cap: the bias is the spring force itself, and capping it would
+         // make the material's response depend on the substep count.
+         self.rhs = c * self.erp_inv_dt;
++        self.value = c;
+     }
+ 
+     /// Recomputes the gradients from `self.pos`; returns the constraint value.
+@@ -155,6 +196,7 @@ impl SoftScalarConstraint {
+                 let n = if len > 1.0e-9 { d / len } else { Vector::X };
+                 self.grad[0] = -n;
+                 self.grad[1] = n;
++                self.length = len;
+                 len - self.rest
+             }
+             #[cfg(feature = "dim3")]
+diff --git a/src/dynamics/solver/soft_constraint/soft_element_constraint/test.rs b/src/dynamics/solver/soft_constraint/soft_element_constraint/test.rs
+index 488544b..2d8859f 100644
+--- a/src/dynamics/solver/soft_constraint/soft_element_constraint/test.rs
++++ b/src/dynamics/solver/soft_constraint/soft_element_constraint/test.rs
+@@ -46,6 +46,8 @@ fn gradients_match_finite_differences() {
+         inv_lhs: 0.0,
+         cfm_gain: 0.0,
+         rhs: 0.0,
++        value: 0.0,
++        length: 0.0,
+         impulse: 0.0,
+         peak_impulse: 0.0,
+         impulse_bounds: [-Real::MAX, Real::MAX],
+diff --git a/src/dynamics/solver/soft_constraint/soft_element_constraint_assembly.rs b/src/dynamics/solver/soft_constraint/soft_element_constraint_assembly.rs
+index 5b7896d..17cfacf 100644
+--- a/src/dynamics/solver/soft_constraint/soft_element_constraint_assembly.rs
++++ b/src/dynamics/solver/soft_constraint/soft_element_constraint_assembly.rs
+@@ -11,6 +11,8 @@ use core::ops::Range;
+ use core::sync::atomic::AtomicBool;
+ 
+ use super::soft_constraints_set::AwakeCluster;
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++use super::soft_constraints_set::{SoftQuadLane, SoftScalarQuad};
+ use super::soft_constraints_set::{
+     AwakeSoftBody, SoftColorRange, SoftConstraintsSet, SoftGroupLayout, SoftShapeConstraint,
+     SoftVolumeConstraint,
+@@ -55,6 +57,15 @@ struct ConstraintSlots {
+     scalar_constraints: *mut SoftScalarConstraint,
+     elastic_constraints: *mut SoftElasticConstraint,
+     shape_constraints: *mut SoftShapeConstraint,
++    /// The quads kept from the previous step and each scalar constraint's lane in them; null when
++    /// every constraint is assembled afresh.
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    quads: *mut SoftScalarQuad,
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    quad_of: *const u32,
++    /// Set when a kept lane or record turns out to belong to another element.
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    stale: *const core::cell::Cell<bool>,
+ }
+ 
+ // SAFETY: see the struct-level contract.
+@@ -74,10 +85,54 @@ impl BodyCursors {
+     fn push_constraint(&mut self, color: u8, constraint: SoftScalarConstraint) {
+         let slot = &mut self.scalar_constraints[color as usize];
+         // SAFETY: the body's own slot (see `ConstraintSlots`).
+-        unsafe { self.slots.scalar_constraints.add(*slot).write(constraint) };
++        unsafe {
++            let at = self.slots.scalar_constraints.add(*slot);
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            if !self.slots.quad_of.is_null() {
++                // Quads are kept: this record must be the one the layout was built with.
++                let old = &*at;
++                if *self.slots.quad_of.add(*slot) != u32::MAX
++                    || old.kind != constraint.kind
++                    || old.element != constraint.element
++                    || old.soft_body != constraint.soft_body
++                    || old.solver_ids != constraint.solver_ids
++                {
++                    (*self.slots.stale).set(true);
++                }
++            }
++            at.write(constraint)
++        };
+         *slot += 1;
+     }
+ 
++    /// The kept quad lane of the next constraint of `color`, if it has one.
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[inline]
++    fn kept_lane(&self, color: u8) -> Option<SoftQuadLane> {
++        if self.slots.quad_of.is_null() {
++            return None;
++        }
++        // SAFETY: the pointers are the set's buffers, sized for this layout.
++        unsafe {
++            SoftConstraintsSet::quad_lane(
++                self.slots.quads,
++                self.slots.quad_of,
++                self.scalar_constraints[color as usize],
++            )
++        }
++    }
++
++    /// Passes over the next constraint of `color`, whose kept lane was refreshed (`ok`) or not.
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[inline]
++    fn keep_constraint(&mut self, color: u8, ok: bool) {
++        if !ok {
++            // SAFETY: set only while the quads are kept, on the one thread assembling.
++            unsafe { (*self.slots.stale).set(true) };
++        }
++        self.scalar_constraints[color as usize] += 1;
++    }
++
+     #[inline]
+     fn push_elastic_constraint(&mut self, color: u8, constraint: SoftElasticConstraint) {
+         let slot = &mut self.elastic_constraints[color as usize];
+@@ -118,6 +173,10 @@ impl SoftConstraintsSet {
+     ) {
+         self.awake.clear();
+         self.slots.clear();
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        {
++            self.quad_layout.kept = false;
++        }
+         self.scalar_constraints.clear();
+         self.elastic_constraints.clear();
+         self.color_ranges.clear();
+@@ -275,7 +334,23 @@ impl SoftConstraintsSet {
+         // Pass 3: every body builds its constraints straight into its slots.
+         // SAFETY: plain-old-data constraints; every slot below the new lengths is written by the fill
+         // before being read (the counts of pass 1 are exact).
++        // While the layout is the one the quads were built for, they are kept: the constraints
++        // solved through them take their elements' state lane by lane and their records are left
++        // alone. A lane that turns out to belong to another element makes the fill start over.
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        let mut keep_quads = self.quads_fit(slot_base, &workspace.offsets, cursor);
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        let stale = core::cell::Cell::new(false);
++        loop {
+         unsafe {
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            if keep_quads {
++                // The records of last step (plain old data, within the capacity checked above).
++                self.scalar_constraints.set_len(cursor);
++            } else {
++                reset_buffer_reusing(&mut self.scalar_constraints, cursor);
++            }
++            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+             reset_buffer_reusing(&mut self.scalar_constraints, cursor);
+             reset_buffer_reusing(&mut self.elastic_constraints, elastic_cursor);
+             self.strained.clear();
+@@ -287,6 +362,12 @@ impl SoftConstraintsSet {
+                 scalar_constraints: self.scalar_constraints.as_mut_ptr(),
+                 elastic_constraints: self.elastic_constraints.as_mut_ptr(),
+                 shape_constraints: self.shape_constraints.as_mut_ptr(),
++                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                quads: self.quads.as_mut_ptr(),
++                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                quad_of: if keep_quads { self.quad_of.as_ptr() } else { core::ptr::null() },
++                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                stale: &stale,
+             };
+             let this = &*self;
+             let workspace = &workspace;
+@@ -385,6 +466,16 @@ impl SoftConstraintsSet {
+             #[cfg(not(feature = "parallel"))]
+             (0..num_awake).for_each(fill);
+         }
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        if keep_quads && stale.get() {
++            keep_quads = false;
++            self.scalar_constraints.clear();
++            continue;
++        }
++        break;
++        }
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        self.set_quad_layout(slot_base, &workspace.offsets, keep_quads);
+         self.element_constraint_workspace = workspace;
+ 
+         // Every parallel color must be particle-disjoint: two constraints of a color sharing a solver
+@@ -653,6 +744,9 @@ impl SoftConstraintsSet {
+                 inv_lhs: 0.0,
+                 cfm_gain: 0.0,
+                 rhs: 0.0,
++                value: 0.0,
++                // Until the first update: at rest.
++                length: rest,
+                 impulse,
+                 peak_impulse: 0.0,
+                 impulse_bounds: [-Real::MAX, Real::MAX],
+@@ -673,6 +767,22 @@ impl SoftConstraintsSet {
+                 (None, SoftBodyEdgeKind::Structural) => (edge_erp, edge_cfm),
+                 (None, SoftBodyEdgeKind::Bend) => (bend_erp, bend_cfm),
+             };
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            if let Some(lane) = out.kept_lane(e.color) {
++                let ids = [slots[e.vertices[0] as usize], slots[e.vertices[1] as usize]];
++                let im = [im_of(e.vertices[0]), im_of(e.vertices[1])];
++                let (impulse, bounds) = if e.tension_only {
++                    (e.impulse.max(0.0), [0.0, Real::MAX])
++                } else {
++                    (e.impulse, [-Real::MAX, Real::MAX])
++                };
++                // SAFETY: the body's own constraint (see `ConstraintSlots`).
++                let ok = unsafe {
++                    lane.refresh(false, ei as u32, &ids, &im, e.rest_length, erp, cfm, impulse, bounds)
++                };
++                out.keep_constraint(e.color, ok);
++                continue;
++            }
+             let mut constraint = base_constraint(
+                 SoftScalarConstraintKind::Distance,
+                 SoftScalarConstraintWriteback::Edge,
+@@ -699,6 +809,27 @@ impl SoftConstraintsSet {
+             .skip(dihedrals.start)
+             .filter(|_| element_constraints)
+         {
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            if let Some(lane) = out.kept_lane(d.color) {
++                let ids: [u32; 4] = core::array::from_fn(|k| slots[d.vertices[k] as usize]);
++                let im: [Real; 4] = core::array::from_fn(|k| im_of(d.vertices[k]));
++                // SAFETY: the body's own constraint (see `ConstraintSlots`).
++                let ok = unsafe {
++                    lane.refresh(
++                        true,
++                        di as u32,
++                        &ids,
++                        &im,
++                        d.rest_angle,
++                        bend_erp,
++                        bend_cfm,
++                        d.impulse,
++                        [-Real::MAX, Real::MAX],
++                    )
++                };
++                out.keep_constraint(d.color, ok);
++                continue;
++            }
+             let constraint = base_constraint(
+                 SoftScalarConstraintKind::Dihedral,
+                 SoftScalarConstraintWriteback::Dihedral,
 diff --git a/src/dynamics/solver/solver_contact_graph.rs b/src/dynamics/solver/solver_contact_graph.rs
 index 0ea603c..520943f 100644
 --- a/src/dynamics/solver/solver_contact_graph.rs
@@ -4276,6 +5531,36 @@ index 0ea603c..520943f 100644
      pub(crate) fn insert_generic(&mut self, contact: ContactRef) -> GraphPos {
          let arr = &mut self.buckets[GENERIC_BUCKET as usize];
          let local = arr.len() as u32;
+diff --git a/src/dynamics/solver/staged_island_solver/init.rs b/src/dynamics/solver/staged_island_solver/init.rs
+index 710c186..695ff52 100644
+--- a/src/dynamics/solver/staged_island_solver/init.rs
++++ b/src/dynamics/solver/staged_island_solver/init.rs
+@@ -126,6 +126,10 @@ impl StagedIslandSolver {
+         // Soft-body constraints: assembled every step from the awake soft bodies' elements (the warm
+         // start impulses persist on the elements themselves). Their particles take the solver
+         // slots after the island's rigid bodies, group-major.
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        {
++            self.soft_constraints.quad_layout.single_worker = num_workers == 1;
++        }
+         {
+             let groups = &self.groups;
+             let group_of_slot = |slot: u32| -> usize {
+@@ -172,6 +176,14 @@ impl StagedIslandSolver {
+                 base_params.dt,
+                 |gi| groups[gi].dt,
+             );
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            {
++                let num_bodies = vs.solver_bodies.len();
++                self.soft_constraints.build_quads(num_bodies);
++            }
++        } else {
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            self.soft_constraints.clear_quads();
+         }
+ 
+         // FEM soft bodies: their systems are updated once the particle slots exist (the
 diff --git a/src/dynamics/solver/staged_island_solver/joints.rs b/src/dynamics/solver/staged_island_solver/joints.rs
 index 2ff3fc6..0cd5fad 100644
 --- a/src/dynamics/solver/staged_island_solver/joints.rs
@@ -4351,6 +5636,90 @@ index 2ff3fc6..0cd5fad 100644
                          builder.update_warmstart_seeds(impulse_joints);
                      }
                  }
+diff --git a/src/dynamics/solver/staged_island_solver/solve.rs b/src/dynamics/solver/staged_island_solver/solve.rs
+index 955f79b..390e6cd 100644
+--- a/src/dynamics/solver/staged_island_solver/solve.rs
++++ b/src/dynamics/solver/staged_island_solver/solve.rs
+@@ -403,28 +403,53 @@ unsafe fn solve_soft_constraints(
+     let soft_ref = unsafe { &*ctx.soft_constraints };
+     let sg = soft_ref.groups[group_index].clone();
+     let min_strain = ctx.base_params.soft_bodies.resweep_strain;
+-    for color_range in &soft_ref.color_ranges[sg.colors.clone()] {
++    for color_index in sg.colors.clone() {
++        let color_range = &soft_ref.color_ranges[color_index];
+         let virt = 0..color_range.len();
+         let mut done = 0;
+-        while let Some(claimed) = sync.claim(
+-            stage,
+-            &virt,
+-            stage_batch(virt.end, sync.num_workers),
+-            worker_id,
+-        ) {
++        // One worker: the whole color in one claim, so it can be solved four constraints at a time.
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        let batch = if sync.num_workers == 1 {
++            virt.end.max(1)
++        } else {
++            stage_batch(virt.end, sync.num_workers)
++        };
++        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++        let batch = stage_batch(virt.end, sync.num_workers);
++        while let Some(claimed) = sync.claim(stage, &virt, batch, worker_id) {
+             // SAFETY: rows of a same color touch pairwise-disjoint particles.
+             let soft = unsafe { &mut *ctx.soft_constraints };
+             let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+             let claimed_len = claimed.len();
+-            for idx in claimed {
+-                soft.solve_color_constraint(
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            let quads = sync.num_workers == 1
++                && claimed == virt
++                && soft.quad_ranges.len() == soft.color_ranges.len();
++            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++            let quads = false;
++            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++            let _ = color_index;
++            if quads {
++                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                soft.solve_color_quads(
++                    color_index,
+                     color_range,
+-                    idx,
+                     solver_bodies,
+                     soft_update,
+                     soft_warmstart,
+                     min_strain,
+                 );
++            } else {
++                for idx in claimed {
++                    soft.solve_color_constraint(
++                        color_range,
++                        idx,
++                        solver_bodies,
++                        soft_update,
++                        soft_warmstart,
++                        min_strain,
++                    );
++                }
+             }
+             done += claimed_len;
+         }
+diff --git a/src/dynamics/solver/staged_island_solver/worker.rs b/src/dynamics/solver/staged_island_solver/worker.rs
+index f38c2e5..05615d5 100644
+--- a/src/dynamics/solver/staged_island_solver/worker.rs
++++ b/src/dynamics/solver/staged_island_solver/worker.rs
+@@ -886,6 +886,11 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
+      * range covers the constraints then the bodies); worker 0 also writes back the per-body state.
+      */
+     if has_soft {
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        if sync.num_workers == 1 {
++            // SAFETY: the only worker, between stages.
++            unsafe { &mut *ctx.soft_constraints }.flush_quads();
++        }
+         let soft = unsafe { &*ctx.soft_constraints };
+         let num_constraints = soft.num_element_constraints();
+         let all_units = 0..num_constraints + soft.awake.len();
 diff --git a/src/geometry/broad_phase_bvh/mod.rs b/src/geometry/broad_phase_bvh/mod.rs
 index 85c2f09..75b4d02 100644
 --- a/src/geometry/broad_phase_bvh/mod.rs

@@ -1546,6 +1546,46 @@ export class EcsAssetSync {
     }
   }
 
+  /**
+   * Pack a mesh asset into the kernel's 12-float layout without uploading it.
+   * Returns undefined for skinned or vertex-colored meshes, whose layout differs.
+   */
+  packStaticMeshVertices(asset: MeshAsset): Float32Array | undefined {
+    const built = buildKernelVerticesFromMeshAsset(asset);
+    return built.skinned || built.hasVertexColors ? undefined : built.vertices;
+  }
+
+  /** Create or replace a per-entity mesh that shares `asset`'s indices and submeshes but owns `vertices`. */
+  replaceDynamicMesh(
+    key: KernelResourceKey,
+    asset: MeshAsset,
+    vertices: Float32Array,
+    bounds: ArrayLike<number>,
+  ): boolean {
+    this.source.removeMesh(key);
+    const input = buildMeshInput(key, asset);
+    return this.source.ensureMesh({
+      ...input,
+      vertices,
+      skinned: undefined,
+      boundsMin: [bounds[0] ?? -1, bounds[1] ?? -1, bounds[2] ?? -1],
+      boundsMax: [bounds[3] ?? 1, bounds[4] ?? 1, bounds[5] ?? 1],
+    }).ok;
+  }
+
+  /** Rewrite a dynamic mesh's vertices in place. False when the mesh is missing or the backend rejects it. */
+  updateDynamicMeshVertices(
+    key: KernelResourceKey,
+    vertices: Float32Array,
+    bounds: ArrayLike<number>,
+  ): boolean {
+    const res = this.source.updateMeshVertices(key, vertices, {
+      boundsMin: [bounds[0] ?? -1, bounds[1] ?? -1, bounds[2] ?? -1],
+      boundsMax: [bounds[3] ?? 1, bounds[4] ?? 1, bounds[5] ?? 1],
+    });
+    return res.ok && res.value;
+  }
+
   ensureTextureHandle(world: World, handle: AssetHandle): KernelResourceKey | undefined {
     this.currentWorld = world;
     const registry = getWorldAssetRegistry(world);

@@ -91,6 +91,12 @@ function isValidClothAnisotropic(value: unknown): boolean {
 export function isValidClothPhysics(value: unknown): value is ClothPhysics {
   if (!isPlainRecord(value)) return false;
   if (!isValidCommonPhysics(value)) return false;
+  if (
+    value.preset !== undefined &&
+    !(['silk', 'cotton', 'denim', 'leather', 'rubber'] as unknown[]).includes(value.preset)
+  )
+    return false;
+  if (value.arealDensity !== undefined && !isPositiveFinite(value.arealDensity)) return false;
   if (value.stretch !== undefined && !isValidSpring(value.stretch)) return false;
   if (value.bend !== undefined && !isValidSpring(value.bend)) return false;
   if (value.anisotropic !== undefined && !isValidClothAnisotropic(value.anisotropic)) return false;
@@ -167,6 +173,8 @@ function cloneCommonPhysics(src: DeformableCommonPhysics): DeformableCommonPhysi
 export function cloneClothPhysics(src: ClothPhysics): ClothPhysics {
   return {
     ...cloneCommonPhysics(src),
+    ...(src.preset !== undefined ? { preset: src.preset } : {}),
+    ...(src.arealDensity !== undefined ? { arealDensity: src.arealDensity } : {}),
     ...(src.stretch ? { stretch: { ...src.stretch } } : {}),
     ...(src.bend ? { bend: { ...src.bend } } : {}),
     ...(src.anisotropic

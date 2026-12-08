@@ -1,5 +1,5 @@
 {
-  "contentKey": "a227ddec4e21887857438cacb1de94f9f336f0fea0e589d8cab93fff3b0b5cfa",
+  "contentKey": "2d6936286165c43183c2eeebbb4c79f886ed3bbb4d137ddf823414147d55a503",
   "inputHashes": {
     "package.json": "0679c83cfa573475e56f85a3bd07b71b7cbadc3247d5f05894a39e2c997605c6",
     "scripts/source.json": "128ccf7fd6c51b59cf8337955ea86fc4cb2d8d2a556a8ffc004966c08b35efff",
@@ -15,7 +15,7 @@
     "../../scripts/lib/rust-build-paths.mjs": "59fc4ccebbfb37947a44a6617073eebd411f3cd80e2aaf736f57d9552de3eb3a",
     "../../scripts/lib/git-http-environment.mjs": "4d0ab9df35c176c16a8aa669c027026f17414ca27f1ff503994eeb5166cea768",
     "patches/parry.patch": "187488033cd865fc770a666826b6ae173c7979ad7121cda29cf700ceebd53372",
-    "patches/rapier.patch": "eeb8686015657fd7eb676e9ee7be721ba911e7afaaa8d76487da41db147fb417"
+    "patches/rapier.patch": "a4583e3067868c17cd4a74f75d1fc8d7ff829e9f49a303dcd9616a3fc24860d0"
   },
   "source": {
     "rapier": {
@@ -38,11 +38,11 @@
   "artifacts": {
     "LICENSE": "4c05555705e3efde601fb1252ae48f1d63992af8a8fb8947745b7fa834e8f519",
     "rapier-native.d.mts": "24af2f779a154d792bb1f0a7fb90d4f495b3e63b046d9a476f068e398806c3de",
-    "rapier-native.mjs": "939608125f0ebdd1d5e28aa1a181ab5f11855b81f1c6602e86959f9211d70ea4",
+    "rapier-native.mjs": "3fca44cb22b56736c12abb7e3a44f49cb60de970496ab9c65b2d764d99f1ed16",
     "rapier-simd.d.mts": "39c971b29a1204ea466e1d0f27de2ef26f2e12f25ffc4e09db8ab2428d817348",
-    "rapier-simd.mjs": "163871b5913a2b8f01cfbbfd865d02c76821930a23e15ec09c7312f34e501a64",
-    "rapier.d.mts": "9959cd4b9e2617266006a6f0b258574559086ee046f940496a6d34a92cdf7486",
-    "rapier.mjs": "7ff4cc1f33276d3115fa74fee374d47d815de70349d2eda32103c2440a7a920a",
-    "rapier.wasm": "bd3758b6909f9dfc76df75d92cdb2efbb59d03c8393e593ae90807113a105cf4"
+    "rapier-simd.mjs": "f980f1697e16533698bcb08ea9905016183ba6f89549114a34e509000676e158",
+    "rapier.d.mts": "0d7a9a475395a957b059163f0cdeb0d704d427465670fa19f9b85c66da2d78c9",
+    "rapier.mjs": "ac13366d981e04d294ce938cbd2fc8d5f0e07e7caf339d05deeed04327289513",
+    "rapier.wasm": "d196c86b04acb3645124274406b9e113817594068a6491c6ed935ed6eaa95001"
   }
 }

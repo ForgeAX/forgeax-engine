@@ -53,7 +53,6 @@ stock Water 每 fragment 重算完整 Gerstner normal；source Body 拥有 heigh
 
 1. RectAreaLight 是单面矩形光，width/height 定尺寸。sourceTexture 接任意尺寸2D TextureAsset：rgba8/bgra8 sRGB/linear、r8、裁到[0,1]的rgba16float/rgba32float 走 CPU projection；KTX2 BC/ETC2/ASTC 从 level0 GPU 重采样，需 compute/匹配 compression feature，否则一次 feature-not-enabled 并 white slice。像 Unreal SourceTexture 影响 diffuse/specular。u 沿 local +X，无 handle 为 uniform emission。发光 quad 图像需自行显示，light 不画自身。
 2. Point/Spot/Rect 都可绑 iesProfile。Point/Rect 取 Transform orientation（+Z polar、+X向+Y azimuth），Rect 按 center-to-receiver 调制 LTC。Spot 保留 direction/rollDeg/可选 cookie TextureAsset。IES 形状独立于遮挡阴影，可让 pedestal lamp 向下 emission 为零。格式/capacity/limits 见 [IES](../../packages/render/README.md#ies-directional-emission)。
-3. LightProbe 声明27个 irradiance 值和 radius，GPU slots/LTC/probe registry 非 public API。
 
 author/publish/admit/accept/verify 是证据阶段。IES build-time cook IesProfileAsset，runtime GUID load。按 code/detail/hint 回 producer rebuild，fallback 不算 verification。
 

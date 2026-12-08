@@ -13,6 +13,7 @@ import {
   type OutputColorSpaceFallbackObservation,
   type OutputColorSpaceReport,
   type RendererOptions,
+  type StandardGiProfile,
 } from '@forgeax/engine-render';
 import { EngineEnvironmentError } from '@forgeax/engine-render/internal/backend-contract';
 import {
@@ -20,6 +21,7 @@ import {
   createKernelRenderHostFromDevice,
   type KernelRenderCanvasBinding,
   type KernelRenderHost,
+  type KernelRenderHostOptions,
   type KernelRenderWorldOptions,
   type OwnedKernelRenderHost,
 } from '@forgeax/engine-render/kernel';
@@ -181,6 +183,10 @@ export interface CreateKernelRendererOptions {
   readonly outputFormat?: GPUTextureFormat | undefined;
   readonly autoSyncAssets?: boolean | undefined;
   readonly autoSyncEcsFeatures?: boolean | undefined;
+  /** Unified Global Illumination configuration (`StandardProfile.gi`). */
+  readonly gi?: StandardGiProfile | undefined;
+  /** Optional declarative Lumen HWRT auto-wire configuration. */
+  readonly lumenHwrt?: KernelRenderHostOptions['lumenHwrt'];
 }
 
 export interface KernelRuntimeRenderer {
@@ -568,6 +574,8 @@ function createExplicitKernelRenderer(
     shadowMapSize: options.shadowMapSize,
     autoSyncAssets: options.autoSyncAssets,
     autoSyncEcsFeatures: options.autoSyncEcsFeatures,
+    ...(options.gi === undefined ? {} : { gi: options.gi }),
+    ...(options.lumenHwrt === undefined ? {} : { lumenHwrt: options.lumenHwrt }),
   });
   if (!hostRes.ok) {
     return err(new EngineEnvironmentError(hostRes.error.message));
@@ -902,6 +910,8 @@ export async function createKernelRenderer(
     shadowMapSize: options.shadowMapSize,
     autoSyncAssets: options.autoSyncAssets,
     autoSyncEcsFeatures: options.autoSyncEcsFeatures,
+    ...(options.gi === undefined ? {} : { gi: options.gi }),
+    ...(options.lumenHwrt === undefined ? {} : { lumenHwrt: options.lumenHwrt }),
     createShaderModuleImmediate: backend.value.createShaderModuleImmediate,
     ...(wgpuWasmModule === undefined ? {} : { wgpuWasmModule }),
   };

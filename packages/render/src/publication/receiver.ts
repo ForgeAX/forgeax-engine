@@ -255,7 +255,6 @@ const STATIC_LEVEL_FORBIDDEN_KEYS = [
   'pointsLines',
   'residencyGroup',
   'temporal',
-  'probeBlendRecord',
 ] as const;
 
 function isClosedLevelTemplate(snapshot: TemplateSnapshot): boolean {

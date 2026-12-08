@@ -220,11 +220,11 @@ const scenePreviewLightingImports = `
 import { Disabled } from '@forgeax/engine/ecs';
 import { box3, quat } from '@forgeax/engine/math';
 import { collectSubtree, Name, Transform, propagateTransforms, readPresentationWorldMatrix, worldGetSceneInstanceState } from '@forgeax/engine/scene';
-import { ANTIALIAS_SMAA, Atmosphere, Camera, DirectionalLight, LightProbe, MeshFilter, MeshRenderer, PointLight, RectAreaLight, resolveVisibility, Skylight, SkyboxBackground, SpotLight } from '@forgeax/engine/render';
+import { ANTIALIAS_SMAA, Atmosphere, Camera, DirectionalLight, MeshFilter, MeshRenderer, PointLight, RectAreaLight, resolveVisibility, Skylight, SkyboxBackground, SpotLight } from '@forgeax/engine/render';
 `;
 const scenePreviewLightingSource = `
 const scenePreviewLightingDefaults = { environment: 'builtin', intensity: 1, color: [1, 1, 1], rotation: [0, 0, 0], groundColor: [0, 0, 0], ambientIrradiance: [0, 0, 0], keyIntensity: ${previewKeyLight.intensity}, keyColor: ${JSON.stringify(previewKeyLight.color)}, keyAzimuth: ${Math.atan2(-keyX, -keyZ) * toDegrees}, keyElevation: ${Math.atan2(-keyY, Math.hypot(keyX, keyZ)) * toDegrees} };
-const authoredLightingComponents = [DirectionalLight, PointLight, SpotLight, RectAreaLight, Skylight, SkyboxBackground, Atmosphere, LightProbe];
+const authoredLightingComponents = [DirectionalLight, PointLight, SpotLight, RectAreaLight, Skylight, SkyboxBackground, Atmosphere];
 function sceneDeclaresLighting(world, root) {
   const instance = worldGetSceneInstanceState(world, root).unwrap();
   for (const entity of instance.entityToLocalId.keys()) if (authoredLightingComponents.some((c) => world.hasComponent(entity, c))) return true;

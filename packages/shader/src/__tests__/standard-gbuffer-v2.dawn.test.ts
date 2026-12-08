@@ -65,7 +65,7 @@ it('keeps depth-only and masked pixels invalid through the full six-target Defer
   let profile = select(subsurface, vec4f(0,0,0,0.5), x == 6u);
   return encodeStandardGBuffer(vec3f(0,0,1), vec3f(0,1,0), 0.25,
     vec3f(0.16,0.36,0.64), metallic, vec4f(0.01,0.04,0.16,0.35), 0.6,
-    vec3f(2,3,4), 1.0, 2u, 17u, x != 7u, 0x80000001u, profile, x == 6u,
+    vec3f(2,3,4), 1.0, 2u, x != 7u, 0x80000001u, profile, x == 6u,
     select(vec4f(0), vec4f(0.25, 1.0, 0.0, 0.5), x == 4u));
 }
 @group(0) @binding(0) var color: texture_2d<f32>;
@@ -268,7 +268,7 @@ struct Result { normal: vec4f, mixed: vec4f, dielectric: vec4f, facts: vec4f, ra
         ).toBeLessThan(1 / 255 + 1e-6);
       }
       expect(Array.from(f.slice(at + 12, at + 16))).toEqual([2, 0.5, 1, x === 6 ? 1 : 0]);
-      expect(u[at + 16]).toBe(((2 << 24) | (x === 7 ? 1 << 23 : 0) | 17) >>> 0);
+      expect(u[at + 16]).toBe(((2 << 24) | (x === 7 ? 1 << 23 : 0)) >>> 0);
       expect(u[at + 18]).toBe(0x80000001);
       // Classification bits, then the decal-preserved diffuse-transmission factor byte.
       expect((u[at + 19] ?? 0) >>> 16).toBe(x === 4 ? 0x8003 : x === 5 ? 3 : 1);

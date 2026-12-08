@@ -60,7 +60,6 @@
     "skills:check": "node scripts/forgeax/check-engine-skills.mjs",
     "skills:api-index": "node scripts/forgeax/engine-api-index.mjs",
     "engine:pack": "node scripts/forgeax/pack-engine.mjs",
-    "engine:pack:offline": "node scripts/forgeax/pack-engine.mjs --offline-zip",
     "engine:release:local": "node scripts/forgeax/local-engine-release.mjs",
     "typecheck": "node node_modules/typescript/bin/tsc -b && node node_modules/typescript/bin/tsc -p scripts/tsconfig.json && node scripts/typecheck-apps.mjs",
     "fx": "bun scripts/fx.ts",

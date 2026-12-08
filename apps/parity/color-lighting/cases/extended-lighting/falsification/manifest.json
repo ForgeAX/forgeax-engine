@@ -18,12 +18,6 @@
       "expected": "the lit ROI changes and the falsifier is not a pass"
     },
     {
-      "caseId": "probe-sky-contributor",
-      "sourceCaseId": "probe",
-      "mutation": "add-sky-as-probe-contributor",
-      "expected": "Sky remains an explicit diffuse residual and does not enter probe A/Q/alpha"
-    },
-    {
       "caseId": "recovery-stale-generation",
       "sourceCaseId": "recovery",
       "mutation": "reuse-stale-generation-after-recovery",

@@ -1,20 +1,18 @@
 import { createApp } from '@forgeax/engine-app/browser';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
-import { defineSystem, FixedTime, FixedUpdate, Time, Update } from '@forgeax/engine/ecs';
+import { defineSystem, Time, Update } from '@forgeax/engine/ecs';
 import {
   Deformable,
   inspectPhysicsCapabilities,
-  PhysicsSimulation,
   PhysicsSimulationControl,
-  PhysicsSync,
   PhysicsWorldResource,
+  Wind,
 } from '@forgeax/engine-physics';
 import rapier3dPlugin from '@forgeax/engine-physics-rapier3d';
 import {
   MeshFilter,
   MeshRenderer,
   clothPoseWriter,
-  createClothFeature,
 } from '@forgeax/engine/render';
 import {
   configureRuntimeAssetCatalog,
@@ -31,27 +29,10 @@ async function start() {
   const canvas = document.querySelector<HTMLCanvasElement>('#flag')!,
     pause = document.querySelector<HTMLButtonElement>('#pause')!;
   const inspect = new URLSearchParams(location.search).has('inspect');
-  let requested = false;
-  let observation: readonly number[] = [];
-  const feature = createClothFeature(
-    inspect
-      ? {
-          observeVertex: {
-            requested: () => requested,
-            index: 17 * 65 + 33,
-            accept: (_name, p) => {
-              requested = false;
-              observation = Array.from(p);
-            },
-          },
-        }
-      : undefined,
-  );
   const app = (
     await createApp(
       canvas,
       { plugins: [rapier3dPlugin],
-        features: [feature],
         pointerLockAllowed: () => false,
         ...(runtimeBinding ? { assetRuntimeBinding: runtimeBinding } : {}),
       },
@@ -109,93 +90,9 @@ async function start() {
   const pw = world.getResource(PhysicsWorldResource);
   const physicsButton = document.querySelector<HTMLButtonElement>('#physics')!;
   let mode: 'script' | 'physics' = 'script';
-  let windTime = 0;
-  const windImpulses = new Float32Array(cloth.rest.length);
-  const pinnedSet = new Set(cloth.pinnedNodes ?? []);
-  const triangles = cloth.triangles;
-  world
-    .addSystem(
-      FixedUpdate,
-      defineSystem({
-        name: 'finish-flag-wind',
-        after: [PhysicsSync],
-        before: [PhysicsSimulation],
-        queries: [],
-        fn: () => {
-          if (mode !== 'physics' || sim.paused || !pw.hasDeformable?.(entity)) return;
-          const snap = pw.getDeformableParticles?.(entity);
-          if (!snap?.ok) return;
-          const dt = world.getResource(FixedTime).delta;
-          windTime += dt;
-          windImpulses.fill(0);
-          const pos = snap.value.positions;
-          for (let t = 0; t + 2 < triangles.length; t += 3) {
-            const ia = triangles[t]!;
-            const ib = triangles[t + 1]!;
-            const ic = triangles[t + 2]!;
-            const ax = pos[ia * 3]!;
-            const ay = pos[ia * 3 + 1]!;
-            const az = pos[ia * 3 + 2]!;
-            const bx = pos[ib * 3]!;
-            const by = pos[ib * 3 + 1]!;
-            const bz = pos[ib * 3 + 2]!;
-            const cx = pos[ic * 3]!;
-            const cy = pos[ic * 3 + 1]!;
-            const cz = pos[ic * 3 + 2]!;
-            const e1x = bx - ax;
-            const e1y = by - ay;
-            const e1z = bz - az;
-            const e2x = cx - ax;
-            const e2y = cy - ay;
-            const e2z = cz - az;
-            const nx = e1y * e2z - e1z * e2y;
-            const ny = e1z * e2x - e1x * e2z;
-            const nz = e1x * e2y - e1y * e2x;
-            const dblArea = Math.hypot(nx, ny, nz);
-            if (!(dblArea > 1e-7)) continue;
-            const area = 0.5 * dblArea;
-            const mx = (ax + bx + cx) / 3;
-            const my = (ay + by + cy) / 3;
-            const wave1 = Math.sin(6.0 * windTime - 2.8 * mx + 0.9 * my);
-            const wave2 = Math.cos(9.2 * windTime - 4.4 * mx - 1.3 * my);
-            const wx = 18.5 + 3.2 * wave1;
-            const wy = 7.5 + 1.2 * wave2;
-            const wz = 4.6 * wave1 + 2.4 * wave2;
-            const invLen = 1 / dblArea;
-            const nhx = nx * invLen;
-            const nhy = ny * invLen;
-            const nhz = nz * invLen;
-            const wDotN = wx * nhx + wy * nhy + wz * nhz;
-            // Combine normal aerodynamic pressure and tangential skin drag.
-            const pressure = 1.8 * area * wDotN;
-            const drag = 2.1 * area;
-            const jx = (pressure * nhx + drag * wx) * (dt / 3);
-            const jy = (pressure * nhy + drag * wy) * (dt / 3);
-            const jz = (pressure * nhz + drag * wz) * (dt / 3);
-            if (!pinnedSet.has(ia)) {
-              const base = ia * 3;
-              windImpulses[base]! += jx;
-              windImpulses[base + 1]! += jy;
-              windImpulses[base + 2]! += jz;
-            }
-            if (!pinnedSet.has(ib)) {
-              const base = ib * 3;
-              windImpulses[base]! += jx;
-              windImpulses[base + 1]! += jy;
-              windImpulses[base + 2]! += jz;
-            }
-            if (!pinnedSet.has(ic)) {
-              const base = ic * 3;
-              windImpulses[base]! += jx;
-              windImpulses[base + 1]! += jy;
-              windImpulses[base + 2]! += jz;
-            }
-          }
-          pw.applyDeformableParticleImpulses?.(entity, { impulses: windImpulses });
-        },
-      }),
-    )
-    .unwrap();
+  // Wind is engine-owned: this resource alone flies the flag while it is simulated.
+  const wind: Wind = { velocity: [6, 0, 1.5], turbulence: 0.35 };
+  world.insertResource(Wind, wind);
   const drag = mountDeformableDrag({
     world,
     pw,
@@ -270,8 +167,29 @@ async function start() {
       flagInspection: {
         phase,
         rest,
-        position: () => observation,
+        deformation: () => app.renderer.inspect().deformation,
+        /** Leave physics mode and return to the scripted rest pose. */
+        script: () => {
+          leavePhysics();
+          rest();
+        },
+        /** Enter physics mode with the given wind; returns whether the cloth is simulated. */
+        simulate: (velocity: [number, number, number], turbulence = 0) => {
+          wind.velocity = velocity;
+          wind.turbulence = turbulence;
+          if (mode === 'script') physicsButton.click();
+          return pw.getDeformableStatus?.(entity);
+        },
         completed: () => app.execution.report().frame.completed,
+        /** Step simulation deterministically by `ticks` fixed 1/60s updates without intermediate GPU renders. */
+        advance: (ticks: number) => {
+          app.pause().unwrap();
+          try {
+            for (let i = 0; i < ticks; i++) app.stepFrame(1 / 60, { render: false }).unwrap();
+          } finally {
+            app.resume().unwrap();
+          }
+        },
         pair: () => {
           rest();
           const scale: [number, number, number] = [0.55, 0.55, 0.55];
@@ -285,13 +203,6 @@ async function start() {
             )
             .unwrap();
           return twin;
-        },
-        witness: () => {
-          rest();
-          observation = [];
-          requested = true;
-          positions[(4 * 17 + 8) * 3 + 2] = 0.125;
-          publish(++sequence, positions).unwrap();
         },
       },
     });

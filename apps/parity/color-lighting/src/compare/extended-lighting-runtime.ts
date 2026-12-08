@@ -7,7 +7,6 @@ import {
   Camera,
   ANTIALIAS_NONE,
   DEFAULT_STANDARD_PROFILE,
-  LightProbe,
   Materials,
   MeshFilter,
   MeshRenderer,
@@ -35,7 +34,6 @@ import { Transform } from '@forgeax/engine-scene';
 import type { IesProfileAsset, MaterialAsset, MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import type { LightingSceneManifest } from './lighting-reference';
 import { createRecoveryFrameObserver, type RecoveryFrameObservation } from './extended-recovery-frame-observer';
-import { constantProbeSh } from './probe-reference';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
@@ -45,11 +43,7 @@ export const EXTENDED_LIGHTING_RUNTIME_MODES = [
   'rect',
   'ies',
   'cookie',
-  'probe',
   'spot-combined',
-  'probe-boundary',
-  'probe-radius',
-  'probe-no-sky',
   'recovery',
   'rect-backface',
 ] as const;
@@ -213,80 +207,6 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
   return sceneAssets.create(mesh).unwrap();
 }
 
-function spawnProbe(
-  world: World,
-  identity: readonly [number, number, number],
-  position: readonly [number, number, number],
-  radius: number,
-): void {
-  world
-    .spawn(
-      { component: Transform, data: { pos: position } },
-      {
-        component: LightProbe,
-        data: { irradiance: new Float32Array(constantProbeSh(identity)), radius },
-      },
-    )
-    .unwrap();
-}
-
-function spawnProbeReceivers(
-  world: World,
-  positions: readonly number[],
-  manifest: LightingSceneManifest,
-  radius = 0.58,
-): void {
-const sceneAssets = world.assets;
-if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its runtime asset owner');
-
-const primitiveSphere = sceneAssets.create(createPrimitiveMesh('sphere').unwrap()).unwrap();
-
-  const probeMaterial = manifest.materials.probe;
-  const sphereMaterial = allocateMaterial(
-    world,
-    Materials.standard({
-      baseColor: linearMaterialColor(probeMaterial.baseColor, manifest.materials.colorSpace),
-      metallic: probeMaterial.metallic,
-      roughness: probeMaterial.roughness,
-    }),
-  );
-  for (const x of positions) {
-    spawnMesh(world, primitiveSphere, sphereMaterial, [x, -0.05, 0], [radius, radius, radius]);
-  }
-}
-
-function populateProbeWorld(
-  world: World,
-  mode: ExtendedLightingRuntimeMode,
-  manifest: LightingSceneManifest,
-): void {
-  const probeRow = manifest.geometry.probeRow;
-  const rowPositions = Array.from(
-    { length: probeRow.count },
-    (_, index) => probeRow.startX + index * probeRow.step,
-  );
-  const skylight = manifest.lighting.skylight;
-  if (mode === 'probe-boundary') {
-    spawnProbeReceivers(world, [-4.2, -3.5, -2.1, 0, 2.1, 3.5, 4.2], manifest, 0.48);
-    world.spawn({ component: Skylight, data: { color: skylight.probe.color, intensity: skylight.probe.intensity } }).unwrap();
-    spawnProbe(world, [18, 0.12, 0.04], [0, 0, 0], 4.2);
-    return;
-  }
-  if (mode === 'probe-radius') {
-    spawnProbeReceivers(world, rowPositions, manifest, probeRow.radius);
-    world.spawn({ component: Skylight, data: { color: [0.18, 0.24, 0.4], intensity: 0.7 } }).unwrap();
-    spawnProbe(world, [18, 0.12, 0.04], [-1.8, 0, 0], 2.6);
-    spawnProbe(world, [0.04, 0.2, 18], [1.8, 0, 0], 5.2);
-    return;
-  }
-  spawnProbeReceivers(world, rowPositions, manifest, probeRow.radius);
-  if (mode !== 'probe-no-sky') {
-    world.spawn({ component: Skylight, data: { color: skylight.probe.color, intensity: skylight.probe.intensity } }).unwrap();
-  }
-  spawnProbe(world, [18, 0.12, 0.04], [-2.7, 0, 0], 4.2);
-  spawnProbe(world, [0.04, 0.2, 18], [2.7, 0, 0], 4.2);
-}
-
 function spawnRect(
   world: World,
   reversed: boolean,
@@ -388,11 +308,6 @@ const primitiveSphere = sceneAssets.create(createPrimitiveMesh('sphere').unwrap(
     )
     .unwrap();
 
-  if (mode === 'probe' || mode === 'probe-boundary' || mode === 'probe-radius' || mode === 'probe-no-sky') {
-    populateProbeWorld(world, mode, manifest);
-    return;
-  }
-
   const [planeWidth, planeHeight, planeWidthSegments, planeHeightSegments] = manifest.geometry.receiverPlane;
   const plane = createPlaneGeometry(planeWidth, planeHeight, planeWidthSegments, planeHeightSegments).unwrap();
   const planeHandle = allocateMesh(world, plane);
@@ -425,8 +340,6 @@ const primitiveSphere = sceneAssets.create(createPrimitiveMesh('sphere').unwrap(
   }
   if (mode === 'recovery') {
     spawnRect(world, false, manifest);
-    spawnProbe(world, [4, 0.1, 0.04], [-2.5, 0, 0], 3.8);
-    spawnProbe(world, [0.04, 0.1, 4], [2.5, 0, 0], 3.8);
     world.spawn({ component: Skylight, data: { color: manifest.lighting.skylight.recovery.color, intensity: manifest.lighting.skylight.recovery.intensity } }).unwrap();
   }
   spawnSpot(world, mode, assets, manifest, plainSpot);

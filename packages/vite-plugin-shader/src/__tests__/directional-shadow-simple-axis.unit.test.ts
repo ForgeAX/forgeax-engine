@@ -20,14 +20,12 @@ describe('DIRECTIONAL_SHADOW_SIMPLE variant axis', () => {
     ).toBe(true);
   });
 
-  it('keeps ProbeBlend on the full-lighting receiver only', () => {
+  it('rejects incompatible features on the simple directional receiver', () => {
     const row = {
       DIRECTIONAL_SHADOW_SIMPLE: true,
-      PROBE_BLEND_AVAILABLE: true,
       LEAN_LIGHTING: false,
     };
     expect(isSupportedVariantDefines(row)).toBe(true);
-    expect(isSupportedVariantDefines({ ...row, LEAN_LIGHTING: true })).toBe(false);
     expect(isSupportedVariantDefines({ ...row, TRANSMISSION_AVAILABLE: true })).toBe(false);
     expect(isSupportedVariantDefines({ ...row, CLIPPING_PLANES: true })).toBe(false);
     expect(isSupportedVariantDefines({ ...row, VISIBLE_SURFACE_AVAILABLE: true })).toBe(false);

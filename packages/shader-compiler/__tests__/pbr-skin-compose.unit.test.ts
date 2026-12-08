@@ -76,7 +76,6 @@ function loadEngineImports(): Record<string, string> {
     'forgeax_pbr::tbn': read('tbn.wgsl'),
     'forgeax_pbr::lighting_directional': read('lighting-directional.wgsl'),
     'forgeax_pbr::lighting_punctual': read('lighting-punctual.wgsl'),
-    'forgeax_pbr::lighting_probe': read('lighting-probe.wgsl'),
     'forgeax_pbr::sky_sh_polynomial': read('sky-sh-polynomial.wgsl'),
     'forgeax_pbr::standard_lighting': read('standard-lighting.wgsl'),
     'forgeax_pbr::gbuffer': read('standard-gbuffer.wgsl'),

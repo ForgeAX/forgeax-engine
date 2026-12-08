@@ -41,7 +41,7 @@ export function sourceMaterialProgramDemand(
   if (profile === undefined) return undefined;
   return {
     deferred: profile.renderPath !== 'forward',
-    ray: profile.diffuseGi !== undefined || profile.probePlacement !== undefined,
+    ray: profile.gi?.mode === 'lumen-hwrt',
     sceneIndex: profile.renderPath !== 'forward',
   };
 }

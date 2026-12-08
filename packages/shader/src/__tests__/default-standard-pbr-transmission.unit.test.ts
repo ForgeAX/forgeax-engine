@@ -44,7 +44,6 @@ const STANDARD_AXES = [
   'GPU_DRIVEN_SCENE_INDEX_AVAILABLE',
   'LEAN_LIGHTING',
   'LOD_DITHER',
-  'PROBE_BLEND_AVAILABLE',
   'PROJECTOR_AVAILABLE',
   'REFLECTION_FALLBACK_AVAILABLE',
   'STANDARD_LEAN_INPUTS',
@@ -61,7 +60,6 @@ const STANDARD_AXES = [
 function violatesCapabilityTopology(defines: Record<string, boolean>): boolean {
   const storageOnly =
     defines.ATMOSPHERE_AVAILABLE ||
-    defines.PROBE_BLEND_AVAILABLE ||
     defines.EXTENDED_LIGHTING_AVAILABLE ||
     defines.GPU_DRIVEN_SCENE_INDEX_AVAILABLE;
   return Boolean(
@@ -200,31 +198,30 @@ describe('default Standard PBR transmission manifest contract', () => {
     const directVisibleRows = [...ordinary.values()].filter(
       (defines) => defines.VISIBLE_SURFACE_AVAILABLE && !defines.GPU_DRIVEN_SCENE_INDEX_AVAILABLE,
     );
-    expect(directVisibleRows).toHaveLength(4 * 2 * 2 * 2);
+    expect(directVisibleRows).toHaveLength(4 * 2 * 2);
     // Count the contract independently of the producer and permutation helper:
     // no-storage, storage/direct, direct G-buffer, and storage/scene-index rows.
     // The direct G-buffer slice has four (projector, extended, atmosphere)
-    // topologies, two probe choices, two alpha-mask choices and two independent
-    // clipping choices. Direct color rows have alpha(2)*clipping(2)=4
-    // states. Scene-index color rows also have visible(2)*LOD(2), so 16 states.
-    const generalRows = 32 * 4 + 128 * 4 + 4 * 2 * 2 * 2 + 128 * 16;
+    // topologies, two alpha-mask choices and two independent clipping choices.
+    // Direct color rows have alpha(2)*clipping(2)=4 states. Scene-index color
+    // rows also have visible(2)*LOD(2), so 16 states.
+    const generalRows = 32 * 4 + 64 * 4 + 4 * 2 * 2 + 64 * 16;
     // Lean fixes the receiver/discard axes. Four lighting topologies combine
     // with GPU scene-index, cluster, vertex colour and reflection choices.
     const leanRows = 4 * 2 ** 4;
     // Storage-lane lean lighting still samples the cloud map selected by
     // PROJECTOR_AVAILABLE, even when the material projector read is absent.
-    // Full-lighting receivers also keep both ProbeBlend choices.
-    const fullSimpleRows = 4 * 2 ** 5;
+    const fullSimpleRows = 4 * 2 ** 4;
     // STANDARD_LEAN_INPUTS adds a row for each storage scene-index row without
     // transmission, coverage-only or LOD dither. Its rules never read
     // LEAN_LIGHTING or DIRECTIONAL_SHADOW_SIMPLE, so the scene-index half of
-    // the lean (32) and full-lighting simple (64) rows qualify too. The general
-    // slice is four topologies times probe, cluster, color, reflection,
-    // visible, alpha and clipping (all independent binary choices).
+    // the lean (32) and full-lighting simple (32) rows qualify too. The general
+    // slice is four topologies times cluster, color, reflection, visible,
+    // alpha and clipping (all independent binary choices).
     // Sixteen of the lean-lighting rows lack extended lighting and alias in
     // projector pairs; full-lighting rows keep distinct code.
     const fullSimpleLeanInputRows = fullSimpleRows / 2;
-    const leanInputRows = 4 * 2 ** 7 + leanRows / 2 + fullSimpleLeanInputRows;
+    const leanInputRows = 4 * 2 ** 6 + leanRows / 2 + fullSimpleLeanInputRows;
     const leanInputProjectorPairs = 8;
     expect(legacyOrdinary.size).toBe(generalRows + leanRows + fullSimpleRows + leanInputRows);
     // No-storage/non-Cluster/non-transmission color has four receiver/discard
@@ -245,7 +242,7 @@ describe('default Standard PBR transmission manifest contract', () => {
     const fullSimple = [...ordinary.values()].filter(
       (defines) => defines.DIRECTIONAL_SHADOW_SIMPLE && !defines.LEAN_LIGHTING,
     );
-    expect(fullSimple).toHaveLength(128 + fullSimpleLeanInputRows);
+    expect(fullSimple).toHaveLength(64 + fullSimpleLeanInputRows);
     // The new full-lighting receiver rows preserve all previously published choices.
     expect(legacyOrdinary.size - fullSimple.length - leanChoices.length).toBe(
       generalRows +
@@ -264,7 +261,7 @@ describe('default Standard PBR transmission manifest contract', () => {
     );
     const leanOrdinary = [...ordinary.values()].filter((row) => row.STANDARD_LEAN_INPUTS);
     const inlineSsrRows = [...expected.values()].filter((row) => row.FORWARD_INLINE_SSR);
-    expect(inlineSsrRows).toHaveLength(1792);
+    expect(inlineSsrRows).toHaveLength(1008);
     expect(expected.size).toBe(
       ordinary.size +
         2 * storageOrdinary.length +
@@ -324,7 +321,6 @@ describe('default Standard PBR transmission manifest contract', () => {
         variant.defines.CLUSTER_FORWARD_AVAILABLE === false &&
         variant.defines.STORAGE_BUFFER_AVAILABLE === true &&
         variant.defines.EXTENDED_LIGHTING_AVAILABLE === false &&
-        variant.defines.PROBE_BLEND_AVAILABLE === false &&
         variant.defines.TRANSMISSION_AVAILABLE === false &&
         variant.defines.VERTEX_COLOR_AVAILABLE === false,
     );

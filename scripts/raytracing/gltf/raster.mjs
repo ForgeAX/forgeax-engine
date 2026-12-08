@@ -142,7 +142,7 @@ try {
       height: canvas.height,
       errors,
       profile: state.profile,
-      diffuseGi: state.diffuseGi,
+      gi: state.gi,
       passes: state.perFramePassNames,
       shadows: state.directionalShadow,
       light: world.get(light, DirectionalLight).unwrap(),
@@ -373,37 +373,25 @@ try {
     })
       .then(() => app.resume().unwrap())
       .catch(console.error);
-  const setDiffuseGi = async (settings) => {
+  const setGi = async (settings) => {
     app.pause().unwrap();
     await settle();
-    const { diffuseGi: _previous, ...profile } = renderer.inspect().profile;
-    renderer
-      .setProfile({
-        ...profile,
-        ...(settings === undefined ? {} : { diffuseGi: settings }),
-      })
-      .unwrap();
-    const deadline = performance.now() + 180000;
-    do {
-      app.stepFrame(1 / 60).unwrap();
-      await settle();
-      const gi = renderer.inspect().diffuseGi;
-      if (gi?.state === 'failed') throw new Error(JSON.stringify(gi.error));
-      if (settings === undefined || (gi?.state === 'ready' && gi.submittedFrames > 0)) {
-        document.querySelector('#mode').textContent =
-          `Original Standard materials · ${canvas.width}×${canvas.height} internal pixels · ` +
-          (settings === undefined
-            ? 'GI disabled'
-            : `1 raw sample per frame · ${settings.reconstruction ?? 'raw'} diffuse`);
-        status.textContent =
-          settings === undefined
-            ? 'Raster direct lighting. Diffuse GI disabled.'
-            : `Raster direct lighting + diffuse GI (${settings.reconstruction ?? 'raw'}).`;
-        return inspect();
-      }
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    } while (performance.now() < deadline);
-    throw new Error('Ordinary Renderer diffuse GI preparation did not settle');
+    const { gi: _previous, ...profile } = renderer.inspect().profile;
+    const gi = settings === undefined ? { mode: 'off' } : { mode: 'lumen-hwrt', ...settings };
+    renderer.setProfile({ ...profile, gi }).unwrap();
+    app.stepFrame(1 / 60).unwrap();
+    await settle();
+    const diagnostics = renderer.inspect().gi;
+    document.querySelector('#mode').textContent =
+      `Original Standard materials · ${canvas.width}×${canvas.height} internal pixels · ` +
+      (diagnostics.effectiveMode === 'lumen-hwrt'
+        ? 'Lumen HWRT GI active'
+        : `GI off (${diagnostics.fallbackReason ?? 'disabled'})`);
+    status.textContent =
+      diagnostics.effectiveMode === 'lumen-hwrt'
+        ? 'Raster direct lighting + Lumen HWRT GI.'
+        : `Raster direct lighting. GI inactive (${diagnostics.fallbackReason ?? 'disabled'}).`;
+    return inspect();
   };
   for (const id of ['light', 'shadows', 'camera'])
     document.querySelector(`#${id}`).onchange = update;
@@ -422,7 +410,7 @@ try {
     set,
     warm,
     benchmark,
-    setDiffuseGi,
+    setGi,
     errors,
     dispose: () => app.dispose(),
   };

@@ -1216,7 +1216,6 @@ beforeAll(async () => {
     'forgeax_pbr::tbn': TBN,
     'forgeax_pbr::lighting_directional': LIGHTING_DIRECTIONAL,
     'forgeax_pbr::lighting_punctual': LIGHTING_PUNCTUAL,
-    'forgeax_pbr::lighting_probe': readSrc('lighting-probe.wgsl'),
     'forgeax_pbr::sky_sh_polynomial': readSrc('sky-sh-polynomial.wgsl'),
     'forgeax_pbr::standard_lighting': readSrc('standard-lighting.wgsl'),
     'forgeax_pbr::gbuffer': readSrc('standard-gbuffer.wgsl'),

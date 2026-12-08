@@ -22,6 +22,7 @@ export {
   WaterTerrainProvider,
   WaterZoneInstance,
 } from './components/water';
+export { DEBUG_LINE_VERTEX_FLOATS, DebugLineLayers, DebugLines, debugLines } from './debug-lines';
 export {
   ComponentNotDefinedError,
   type MobilityDiagnostic,

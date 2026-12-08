@@ -18,7 +18,6 @@ import { tilesetContribution, videoContribution } from '@forgeax/engine-graphics
 import { equirectContribution, textureContribution } from '@forgeax/engine-image';
 import { navigationMeshContribution } from '@forgeax/engine-navigation';
 import {
-  irradianceVolumeContribution,
   materialContribution,
   renderPipelineContribution,
   samplerContribution,
@@ -47,7 +46,6 @@ const typedDefaultAssetDecoderContributions = [
   materialContribution,
   cloudMaterialDecoder,
   cloudMaterialInstanceDecoder,
-  irradianceVolumeContribution,
   sceneAssetContribution,
   textureContribution,
   textureGeneratorContribution,

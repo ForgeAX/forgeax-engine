@@ -90,7 +90,7 @@ VolumetricCloudLayer 使用加载的 cloud-material、可选 cloud-material-inst
 
 ## 光照资产路线
 
-1. 通过已有 render ECS schema 创作 RectAreaLight/LightProbe。
+1. 通过已有 render ECS schema 创作 RectAreaLight。
 2. SpotLight.iesProfile 绑 build-time cooked IesProfileAsset；SpotLight.cookie/RectAreaLight.sourceTexture 绑普通 TextureAsset。每 handle 一个共享 light-texture slice；未压缩 source CPU 投影，BC/ETC2/ASTC KTX2 在启用匹配压缩 feature 时从 level0 GPU 重采样；rollDeg 仅方向。
 3. inspect 读 subject/execution/lifecycle/lastKnownGood/sourceKey，再 owner rebuild/cold-cook。
 

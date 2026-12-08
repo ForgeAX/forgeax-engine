@@ -169,7 +169,6 @@ const METADATA_KEYS = [
   'cloudLayer',
   'skylight',
   'skylightCount',
-  'lightProbes',
   'skybox',
   'skyboxCount',
   'fog',

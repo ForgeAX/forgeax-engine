@@ -10,22 +10,17 @@
 #pragma variant_axis EXTENDED_LIGHTING_AVAILABLE
 #pragma variant_axis PROJECTOR_AVAILABLE
 #pragma variant_axis DIRECT_DFG_LUT_AVAILABLE
-#pragma variant_axis DEFERRED_DIFFUSE_GI_AVAILABLE
-#pragma variant_axis DEFERRED_LIGHT_PROBE_AVAILABLE
 #pragma variant_axis DEFERRED_SCREEN_AO_AVAILABLE
 #pragma variant_axis DEFERRED_CAPSULE_SHADOW_AVAILABLE
 
 #import forgeax_view::common::{viewDirectionToCamera, view, FullscreenOutput, fullscreen_triangle}
 #import forgeax_scene_temporal::{sceneFragmentViewZ}
-#import forgeax_pbr::gbuffer::{decodeStandardGBufferNormal, standardGBufferValid, decodeStandardReceiverNormal, decodeStandardReflectance, decodeStandardGBufferReflectance, standardSubsurfaceActive, compactGBufferLit, compactGBufferSubsurfaceProfile, compactGBufferTwoSidedFoliage, decodeCompactBaseColor, decodeStandardDiffuseTransmission, decodeCompactDiffuseTransmission, STANDARD_GBUFFER_NO_RECEIVE_BIT, STANDARD_GBUFFER_PROBE_ROW_MASK, STANDARD_GBUFFER_V2_DIRECT_DFG_BIT}
+#import forgeax_pbr::gbuffer::{decodeStandardGBufferNormal, standardGBufferValid, decodeStandardReceiverNormal, decodeStandardReflectance, decodeStandardGBufferReflectance, standardSubsurfaceActive, compactGBufferLit, compactGBufferSubsurfaceProfile, compactGBufferTwoSidedFoliage, decodeCompactBaseColor, decodeStandardDiffuseTransmission, decodeCompactDiffuseTransmission, STANDARD_GBUFFER_NO_RECEIVE_BIT, STANDARD_GBUFFER_V2_DIRECT_DFG_BIT}
 #import forgeax_pbr::lighting_directional::{evalDirectionalShadowFactorAtPixel}
 #ifdef DIRECTIONAL_PCSS_AVAILABLE
 #import forgeax_pbr::lighting_directional::{canUseProjectedDirectionalPcf, evalProjectedDirectionalShadow}
 #endif
 #import forgeax_pbr::standard_lighting::{SkylightUniforms, StandardEnvironment, sampleStandardDiffuseIrradiance, evaluateStandardEnvironmentFromRadiance, sampleStandardReflectionRadiance, evaluateStandardDirectSplit, prepareSubsurfaceSolar}
-#ifdef DEFERRED_LIGHT_PROBE_AVAILABLE
-#import forgeax_pbr::lighting_probe::{applyStandardProbeIrradiance}
-#endif
 #import forgeax_pbr::pmrem::{samplePmremArrayLayer}
 #import forgeax_pbr::ibl_sampling::{box_project, environmentDfg, environmentSingleScatteringFromDfg, environmentReflectionDirection}
 #import forgeax_pbr::ibl_shared::{standardSpecularOcclusion}
@@ -68,12 +63,6 @@ fn directDfgTextureFilteringWitness() {
   let sample = textureSample(directDfgLut, linearSampler, vec2<f32>(0.0));
   let prefilter = textureSample(prefilterMap, linearSampler, vec2<f32>(0.5));
 }
-#endif
-#ifdef DEFERRED_LIGHT_PROBE_AVAILABLE
-@group(3) @binding(0) var<storage, read> probeBlendRecords : array<vec4<f32>>;
-#endif
-#ifdef DEFERRED_DIFFUSE_GI_AVAILABLE
-@group(3) @binding(4) var<storage, read_write> diffuseGiBaseline : array<u32>;
 #endif
 
 struct DeferredReflectionProbe {
@@ -235,23 +224,7 @@ fn deferredDiffuseAlbedo(surface : DeferredSurface) -> vec3f {
 
 fn deferredEnvironment(surface : DeferredSurface, radiance : vec3<f32>) -> StandardEnvironment {
   let transmission = deferredTransmissionAlbedo(surface);
-  let skyIrradiance = sampleStandardDiffuseIrradiance(viewSkylight, surface.normal, transmission, skySh);
-#ifdef DEFERRED_LIGHT_PROBE_AVAILABLE
-  var sh : array<vec4<f32>, 9>;
-  var localBlend = 0.0;
-  let probeRow = surface.context.x & STANDARD_GBUFFER_PROBE_ROW_MASK;
-  let base = probeRow * 16u;
-  if (probeRow > 0u && base + 9u < arrayLength(&probeBlendRecords)) {
-    let header = probeBlendRecords[base];
-    if (u32(header.x) + 1u == probeRow) {
-      localBlend = header.z;
-      for (var band = 0u; band < 9u; band += 1u) { sh[band] = probeBlendRecords[base + 1u + band]; }
-    }
-  }
-  let irradiance = applyStandardProbeIrradiance(skyIrradiance, surface.normal, transmission, sh, localBlend);
-#else
-  let irradiance = skyIrradiance;
-#endif
+  let irradiance = sampleStandardDiffuseIrradiance(viewSkylight, surface.normal, transmission, skySh);
   return evaluateStandardEnvironmentFromRadiance(surface.normal, surface.direction,
     deferredDiffuseAlbedo(surface), transmission, surface.albedo.a, surface.roughness, surface.response.rgb,
     surface.dielectricSpecular, surface.albedo.rgb, viewSkylight.ambientIrradiance.xyz, irradiance, radiance,
@@ -298,12 +271,6 @@ fn shadeDeferredSurface(in : FullscreenOutput, surface : DeferredSurface, enviro
   let nDotL = dot(normal, normalize(-view.lightDir));
   let transmits = surface.transmission.a > 0.0;
   if (receiveShadows && (nDotL > 0.0 || transmits || subsurfaceMaterial.preintegrated)) {
-#ifdef DEFERRED_DIFFUSE_GI_AVAILABLE
-    if (params.occlusion.w > 0.5) {
-      let shadowIndex = (u32(pixel.y) * textureDimensions(sceneDepth).x + u32(pixel.x)) * 3u;
-      shadow = clamp(bitcast<f32>(diffuseGiBaseline[shadowIndex]), 0.0, 1.0);
-    } else
-#endif
     {
       let directionalLayerBase = receiver.x >> 24u;
 #ifdef DIRECTIONAL_PCSS_AVAILABLE
@@ -351,15 +318,6 @@ fn shadeDeferredSurface(in : FullscreenOutput, surface : DeferredSurface, enviro
   );
   // Add radiance to geometry-owned SceneColor; attachment blending preserves
   // its emissive and opacity without sampling the active color attachment.
-#ifdef DEFERRED_DIFFUSE_GI_AVAILABLE
-  // Match the exact occluded diffuse that this pass routes to SceneColor or SSS.
-  let baseline = clamp(environment.diffuse * ao, vec3f(0.0), vec3f(65504.0));
-  let weight = environment.diffuseWeight * ao;
-  let index = (u32(pixel.y) * textureDimensions(sceneDepth).x + u32(pixel.x)) * 3u;
-  diffuseGiBaseline[index] = pack2x16float(vec2f(baseline.x, weight.x)) | (u32(diffuseToSubsurface) << 31u);
-  diffuseGiBaseline[index + 1u] = pack2x16float(vec2f(baseline.y, weight.y));
-  diffuseGiBaseline[index + 2u] = pack2x16float(vec2f(baseline.z, weight.z));
-#endif
   let diffuse = environment.diffuse * ao;
   let sceneDiffuse = select(diffuse, vec3<f32>(0.0), diffuseToSubsurface);
   let subsurface = select(vec3<f32>(0.0), diffuse + direct.diffuse, diffuseToSubsurface);

@@ -90,7 +90,7 @@ RenderFeature plan 明确用 ok({pendingSource:{resource,reason},work:[]}) 等 i
 
 sRGB hex 用 math.color.linearRgb(0xRRGGBB)，同 THREE.Color；definePack 参数默认必须字面线性 [r,g,b]，裸 tuple 已线性。Skylight 是辐亮度非辐照度，同 Unreal SkyLight；Three Hemisphere/Ambient 强度 I 对应 I/π。Atmosphere 下 ambient 随太阳的天空 radiance；无 Atmosphere 且无 equirect 时，纯色 Skylight 会向全方向辐射常量 `color * intensity`（默认 `color` 为纯白 `[1,1,1]`），同 intensity 下比物理天空亮 5–10 倍——移除 Atmosphere 时须同步下调独立 `Skylight.intensity`（约 0.2–0.4 并带天空色温）与 `DirectionalLight.intensity`（约 2–4）避免场景泛白。Three ambient 固定。
 
-光先 castShadow:true，再 DirectionalShadowFilterValue.<label>，实体用 ShadowParticipation 排除。Standard renderPath 默认 forward；auto 按设备 storage、6 MRT、基础 Deferred attachment byte budget 选 Deferred，否则 Forward；相机/效果不改变此默认，recover 按新设备重选，inspect.profile.renderPath 报具体路径。显式 forward/deferred 保准入。Diffuse GI（`irradiance-field` / `screen-probe`，目前属实验性特性）需 Deferred；CapsuleShadow 在 WebGL2 Forward 可用 cooked screen-data。Deferred 保后续 Forward-only opaque pass，stock AO 用其之前 GBuffer；全场景 SceneData consumer 仍要完整 producer 覆盖。雾/大气/体积/自定义 pass 按需读；解释不清黑帧先 RHI Debug。
+光先 castShadow:true，再 DirectionalShadowFilterValue.<label>，实体用 ShadowParticipation 排除。Standard renderPath 默认 forward；auto 按设备 storage、6 MRT、基础 Deferred attachment byte budget 选 Deferred，否则 Forward；相机/效果不改变此默认，recover 按新设备重选，inspect.profile.renderPath 报具体路径。显式 forward/deferred 保准入。全局光照唯一权威入口为 RenderKernel `LumenHwrt`（`StandardProfile.gi: { mode: 'lumen-hwrt', gather?: 'screen-probe' | 'irradiance-field', ... }` 或 `{ mode: 'off' }`），需原生 Rust wgpu + `EXPERIMENTAL_RAY_QUERY` + 场景 TLAS；在浏览器 WebGPU / WebGL2 / Dawn 等无硬件光追环境会显式回退到 `effectiveMode: 'off'`（不编译光追 shader、不冒充 HWRT），通过 `renderer.inspect().gi` 与 `host.getFeatureDiagnostics().gi` 上报 `requestedMode`/`effectiveMode`/`fallbackReason`/`active`/`activePasses`，直接光与环境光正常出帧。CapsuleShadow 在 WebGL2 Forward 可用 cooked screen-data。Deferred 保后续 Forward-only opaque pass，stock AO 用其之前 GBuffer；全场景 SceneData consumer 仍要完整 producer 覆盖。雾/大气/体积/自定义 pass 按需读；解释不清黑帧先 RHI Debug。
 
 > [!IMPORTANT]
 > RenderPipeline.build 只声明 typed topology。Renderer 独占 compile、LKG 替换、execute、retire、finish() 和每帧一次 queue.submit()。
@@ -150,23 +150,15 @@ Camera.transparency:TRANSPARENCY_WEIGHTED_BLENDED 对符合 draw 用 oit-accumul
 | 太阳光束（穿过树叶、地形、云边） | LightShafts，HDR、TAA/TSR 前 |
 | Skybox | SkyboxBackground |
 | 立体三布局 | 透视 Camera+StereoCamera |
-| ray GI 屏外 rough/glossy 反射 | Deferred diffuseGi:{gather,reflections:{}} 默认0.4/0.1、ibl:false；任意 gather。exact 追两 lobe；irradiance-field/screen-probe 高于 trace threshold 读 cache，低于 Global SDF→Card 追踪并去噪（hit-distance reprojection、同 reflector rejection、3x3 variance clamp、8-frame cap、edge-stop，irradiance-field.reflection-temporal/.reflection-denoise）。SSR 优先、world 补 miss；[Lite](../../packages/render/README.md#lite-reflections-world-traced-specular-indirect) |
+| 全局光照与硬件光追反射（`LumenHwrt`） | `StandardProfile.gi: { mode: 'lumen-hwrt', gather?: 'screen-probe' \| 'irradiance-field', reflectionsEnabled?, giIntensity?, reflectionsIntensity?, raysPerProbe?, maxDistance?, ... }` 或 `{ mode: 'off' }`；贯通 `EngineConfiguration.settings.rendering.gi`、`createRenderer({ standardProfile })`、`renderer.setProfile(...)` 与 `createKernelRenderer({ gi })`，同场景可直接切换开关。需原生 Rust wgpu + `EXPERIMENTAL_RAY_QUERY` + TLAS；无 HWRT 环境诚实回退 `effectiveMode: 'off'` 并经 `renderer.inspect().gi` / `host.getFeatureDiagnostics().gi` 输出结构化诊断。[全局光照（Lumen HWRT）](../../packages/render/README.md#global-illumination-lumen-hwrt) |
 | CubeCamera/ReflectionProbe | 同组件+单 Renderer receipt |
 | target source/readback | createRenderTargetTextureSource+receipt-bound observe |
 | 冻结本帧区域供后材质 | requestFramebufferSnapshot(target,{region,camera?})，2D rgba16float、tonemap 前 HDR；observe(receipt,{framebufferSnapshots})；[契约](../../packages/render/README.md#framebuffer-region-snapshot) |
 | 3D/array target | shape:'3d'或'2d-array'+depthOrArrayLayers，每 layer 一 Camera.target writer/targetLayer，requestTargetReadback(target,{layer})；[分层](../../packages/render/README.md#layered-targets-3d-and-2d-array) |
 | Standard 线性阶段/相机效果 | companion+Standard output plan+普通 Feature |
 | 编码输出尾效果 | createFullscreenRenderFeature+createRenderer({features})，仅保持空间位置 |
-| Diffuse GI | diffuseGi.gather exact/irradiance-field，Deferred、IBL off；exact MASK coverage 在 shared candidate pool 跑3 GPU-driven indirect round，coverage header overflow 非零代表 pool 耗尽/无效样本，不是场景耗尽；[契约](../../packages/render/README.md#irradiance-field-diffuse-gi-lumen-lite) |
 | 改 pass topology | RenderPipeline.build |
 | Feature 写 scene color/depth | createRenderFeatureTarget+staging.addGraphicsPass |
-| GI world traversal | 自动；inspect.diffuseGi.traversal/traversalFallback/acceleration，screen-probe 看 field.*；irradiance-field.world-acceleration pass。两路原地编辑；Ray Query blasBuilt/tlasBuilt/bytesBuilt 记成本：move 仅 TLAS、add 每新 mesh 一 BLAS、material 无；[契约](../../packages/render/README.md#world-traversal-seam-global-sdf-or-hardware-ray-query) |
-| 静态光烘焙、无逐帧追踪 | createIrradianceVolumeCooker()（render/internal NativeCooker、exact integrator，rebake 保留 GUID）cook irradiance-volume、发 Catalog，再 diffuseGi:{gather:'baked',volume:<guid>,resolution}，Deferred/IBL off；inspect.volume，仅 baked-field.*，动态只接收不贡献；[契约](../../packages/render/README.md#baked-irradiance-volume-build-time-light-bake) |
-| Lumen-Lite Screen Probe | gather:'screen-probe'、probes、shared field，Deferred/IBL off/compute；inspect.diffuseGi、screen-probe.* timing；[契约](../../packages/render/README.md#screen-probe-diffuse-gi) |
-| 大世界随相机 probe | field.clipmap:{levels,dimensions} 或 DiffuseGiTierScene.clipmapDimensions，probeBudget 分层，滚动仅重追暴露 slab；inspect.probes.clipmap；[契约](../../packages/render/README.md#camera-following-probe-clipmap) |
-| GI 质量 low/medium/high/epic | resolveDiffuseGiTier(tier,scene,inspect.capabilities)，展开 .profile，fallback.reason 为数据；[档位](../../packages/render/README.md#quality-tiers) |
-| irradiance field 移/删/加/改材质 | 无需调用；容量内原地改 Cards/Global SDF box/近 probe，overflow 或 handedness flip 重建；非 field 变化跳重投影，skin/morph 排除；field/exact global.cards 渐进按 cards.budget tile/frame；inspect.edits；[动态](../../packages/render/README.md#dynamic-content) |
-| 超 cards.maxCaptureBytes/多 GI view | 两 traversal 按距离/屏尺寸流式 residency，inspect.residency resident/pending/evicted；views[i].diffuseGi.share 平分 probe/capture/relight，各 field memory；[驻留](../../packages/render/README.md#card-residency) |
 | compute 产 vertex/index/indirect | staging.addComputePass/addGraphicsPass，共 prepared refs |
 | RHI 后端/能力 | [RHI](../forgeax-engine-rhi/SKILL.zh-CN.md) |
 | 帧捕获/重放 | [RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |

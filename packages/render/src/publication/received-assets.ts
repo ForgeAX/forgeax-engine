@@ -13,6 +13,7 @@ import {
   type MeshAsset,
   ok,
   type Result,
+  type TerrainAsset,
 } from '@forgeax/engine-types';
 import {
   ACTIVE_CAMERA_KEY,
@@ -47,10 +48,12 @@ function targetSourceKey(value: Record<string, unknown>): string | undefined {
 /**
  * Registration order of received rows, dependencies first: textures and texture generators,
  * then other leaves (a generated texture names its generator), then materials and tilesets
- * (they name textures), then meshes (they name default materials).
+ * (they name textures), then meshes (they name default materials), then terrains (they name
+ * grid meshes, layer and section materials and textures).
  */
 export function receivedAssetRank(value: Asset): number {
   const kind = (value as { readonly kind?: string }).kind;
+  if (kind === 'terrain') return 4;
   if (kind === 'mesh') return 3;
   if (kind === 'material' || kind === 'tileset') return 2;
   return kind === 'texture' || kind === 'texture-generator' ? 0 : 1;
@@ -205,6 +208,34 @@ export function samplesReceivedTarget(value: Asset): boolean {
   );
 }
 
+/**
+ * A terrain names its whole closure by handle. A reference this side does not hold becomes the
+ * null handle, so the registry refuses the terrain instead of binding another asset.
+ */
+function remapTerrain(terrain: TerrainAsset, local: LocalHandles): Asset {
+  const mapped = <T>(value: T): T =>
+    typeof value === 'number' ? ((local.get(value) ?? 0) as T) : value;
+  const detail = terrain.weightDetail;
+  return {
+    ...terrain,
+    ...(detail === undefined
+      ? {}
+      : { weightDetail: { ...detail, texture: mapped(detail.texture) } }),
+    grids: terrain.grids.map(mapped),
+    layers: terrain.layers.map((layer) =>
+      layer.blend === 'height'
+        ? { ...layer, material: mapped(layer.material), height: mapped(layer.height) }
+        : { ...layer, material: mapped(layer.material) },
+    ),
+    sections: terrain.sections.map((section) => ({
+      ...section,
+      heightTexture: mapped(section.heightTexture),
+      weightTexture: mapped(section.weightTexture),
+      material: mapped(section.material),
+    })),
+  } as unknown as Asset;
+}
+
 /** The received value with its dependencies expressed in this registry's handles. */
 export function remapReceivedAsset(
   assets: AssetRegistry,
@@ -218,6 +249,7 @@ export function remapReceivedAsset(
   }
   if (kind === 'mesh') return remapMesh(value as unknown as MeshAsset, local);
   if (kind === 'tileset') return remapTileset(value, local);
+  if (kind === 'terrain') return remapTerrain(value as unknown as TerrainAsset, local);
   return value;
 }
 

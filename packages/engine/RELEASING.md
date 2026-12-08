@@ -12,7 +12,6 @@ CLI, View, templates and authoring skills. Its compressed size must be at most
 | GitHub Actions, RC | `gh workflow run engine-rc-release.yml --ref main -f version=<rc-version> -f source_sha=<full-rc-sha>` |
 | GitHub Actions, stable | `gh workflow run engine-rc-release.yml --ref main -f version=<published-rc-version> -f source_sha=<exact-rc-tip-sha> -F promote_stable=true` |
 | Package a build for local inspection | `pnpm engine:pack --output <directory>` |
-| Package a portable offline `.zip` bundle | `pnpm engine:pack:offline --output <directory>` |
 
 Both release entry points use the same producer and consumer checks. Provide
 `--source-sha <full-sha>` locally or `-f source_sha=<full-sha>` with GitHub to
@@ -49,6 +48,13 @@ Local stable publication takes an explicit stable version and full RC tip SHA.
 > Resume the same Candidate after a registry or transport failure. Keep the
 > version, source and sealed tarball together. The publisher checks existing npm
 > bytes before retrying. A digest mismatch stops the release.
+
+When a controller fix requires a new stable dispatch, pass `resume_candidate`
+with the failed run ID and attempt (`<run-id>/<attempt>`). The workflow verifies
+the previous sealed artifact against the selected stable version and RC source,
+then reruns the promotion checks with the same tarball. The public source export
+can recover missing runtime payloads from that tarball and still runs every
+owner's WASM validation.
 
 Local `--stage candidate`, `--stage preflight` and `--stage promote` can run
 separately. The default output is `artifacts/engine-release/<version>/`.

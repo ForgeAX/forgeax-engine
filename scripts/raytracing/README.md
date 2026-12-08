@@ -317,37 +317,6 @@ values, tangent handedness, explicit scale, minification and transformed UVs.
 BSDF quadrature checks tilted/grazing frames and keeps rejected hemisphere samples
 as null probability; these are opaque radiance-mode checks, not adjoint transport.
 
-## Runnable GI scene
-
-After `pnpm build:engine`, prepare once and open the interactive scene:
-
-```bash
-bun scripts/raytracing/scene/prepare.mjs artifacts/ray-gi-scene
-node scripts/raytracing/scene/serve.mjs artifacts/ray-gi-scene
-# Open http://127.0.0.1:5196/ in a WebGPU browser.
-```
-
-The controls rebuild one complete snapshot. Direct-only, GI and independent PT
-share all scene inputs and the Engine output transform. The GI image uses a
-raster primary view and SDF visibility; it is not a path-traced beauty. PT uses
-exact triangles, two bounces and the same authored Standard materials. Both
-include one indirect surface reflection in this fixture. Indirect-only and
-coverage stay separate. Pink coverage means incomplete; a plausible beauty
-pixel is not evidence that its representation is complete.
-
-| Evidence | Command / output |
-|:--|:--|
-| Dawn images, raw HDR and fresh-device byte equality | `node scripts/ci/local-graphics.mjs --probe dawn -- node scripts/raytracing/scene/run.mjs artifacts/ray-gi-scene '{"resolution":256,"samples":128}'` |
-| Browser controls and fresh replay, with the server above running | `node scripts/ci/local-graphics.mjs --probe browser -- node scripts/raytracing/scene/check-browser.mjs artifacts/ray-gi-scene-browser` |
-| Capture | Browser download button or `scene.rhitape`; `report.json` records digest and actual work count |
-| Reproduction | `prepared.json`, raw `.bin` files, `report.json` and `replay.json`; PNGs contain GPU display readback |
-
-This is a seven-instance room to expose lighting behavior. It does not close
-full Sponza integration, MASK, screen traces, reflection, incremental scene
-updates or production Renderer/RenderGraph ownership. SDF bias, contact errors,
-remaining unmapped samples and probe/local fallback seams remain visible and
-measurable. Local software GPU results establish correctness, not hardware FPS.
-
 ## Complete imported Sponza reference
 
 The reference now records its transport stages through `addSampleToGraph` by
@@ -633,106 +602,15 @@ linear diagnostic clipped to `[0,1]`, not a scene image. Driver allocation and
 retirement scheduling are not inferred from tape events. Browser/Dawn fresh-device
 replay and live completion assertions provide the complementary runtime proof.
 
-## Ordinary Renderer diffuse GI
+## Ordinary Renderer GI
 
-The Standard `diffuseGi` profile installs the shared raw-D transport in the ordinary
-frame graph. Direct lighting remains rasterized; no scene-specific material or
-application render pass is involved. See the Render package contract for admission
-limits and preparation/error behavior.
-
-```bash
-pnpm build:engine
-pnpm ci:graphics --probe dawn -- pnpm exec vitest run --project=dawn \
-  packages/runtime/src/__tests__/renderer-diffuse.dawn.test.ts --maxWorkers=1
-```
-
-The Browser fixture explicitly skips without `primitive-index`; that outcome is
-not GPU acceptance. The fixture saves real direct/indirect/source-off HDR, raw D,
-a canonical tape and fresh-device replay inspection. It exercises offscreen
-emission, removal, black receiver, failed submit, accepted content changing before
-submission, resize, delayed retirement and host-injected device replacement.
-
-For Sponza use the existing `gltf/serve-raster.mjs` host and a dedicated qualified
-browser. Set `FORGEAX_RASTER_CDP` and optionally `FORGEAX_RASTER_URL`, then run
-`node scripts/raytracing/gltf/check-diffuse.mjs <output> [--capture-tape]`.
-It records paired controls and 2 warmup + 10 serial App-step-to-GPU-completion
-samples per mode. This latency is not isolated GPU timing or steady-state FPS.
-The default 64² image is a staged diagnostic, not a production quality target.
-
-### Diffuse reconstruction diagnostics
-
-`diffuseGi.reconstruction` selects `spatial`, `temporal` or `combined`; omission
-retains raw D. The raw ray budget and sample/error rows remain unchanged. The
-ordinary Renderer fixture covers both raw and combined modes; the independent
-`diffuse-reconstruction` Browser/Dawn fixture exercises hard tap rejection,
-valid zeros, moments, bounded weights and a missing-history replay falsifier.
-
-`gltf/check-reconstruction.mjs <output>` uses the same Sponza App and records
-Renderer-owned raw, temporal/display and diagnostic buffers after completed
-submissions. `--quick` records 24 combined frames for transport diagnosis; it is
-not quality acceptance. The full run fixes four 64-frame trial seeds and two
-disjoint 512-sample raw references. Use the report's predeclared MSE/bias criteria;
-readback timing is excluded from performance measurements.
-
-Use `scene=room` in `FORGEAX_RASTER_URL` for the independent authored room;
-it uses the same glTF importer, Standard materials and Renderer as Sponza.
-`--motion` records a 64-frame translation/rotation, large movement and return
-sequence, including poses and selected canvas images. It is separate from the
-static quality measurement. Run `gltf/compare-reconstruction.mjs <output>` on a
-full static run to enforce equal raw inputs and the predeclared MSE/bias limits.
-When changing only reconstruction, `--reuse-raw <prior-output>` reuses measured
-reference/control streams after matching camera, light, scene and extent;
-the comparator still requires every new reconstructed raw frame to match its
-original control byte for byte. Retain both source snapshots and the reuse receipt.
-
-After capturing a reconstructed ordinary frame, `gltf/inspect-diffuse.mjs` reads
-the production raw/temporal/display signal, moments, history weights and rejection
-bits at the captured work bindings. A portable Dawn route is:
-
-```bash
-pnpm ci:graphics --probe dawn -- node scripts/raytracing/gltf/inspect-reconstruction.mjs \
-  <capture.rhitape> <output>
-```
-
-It emits raw buffers, per-view PNGs and an inspection JSON with resource/work IDs.
-Views include previous history, raw, temporal, display, weight, support, rejection
-and luminance deviation. Stage energy and valid-pixel counts expose dark bias even
-when support and history weights look healthy.
-D views use `D/(1+D)` and gamma 2.2 for inspection, not the scene's beauty transform.
-Weight white means 16 effective history frames; support white means 25 admitted
-spatial taps. Rejection colors are green for historical support, red for a valid
-current sample without historical support, blue for invalid current input; bit
-counts retain all causes. Read initialization lineage and live/replay equality
-alongside these images before judging them.
-
-For hardware cost use the same raster host with `timings=1`: its explicit
-2048-pass budget covers the exact-query reference graph. Only `complete` timing
-may be summed; App-step completion latency and GPU pass cost remain distinct.
-Start the host with `FORGEAX_RASTER_RHI_DEBUG=0` and run
-`gltf/check-reconstruction-cost.mjs <output>` against `resolution=384&surfaces=1&timings=1`.
-It requires the recorder to be absent, measures raw/combined in ABBA order with
-2 warmup plus 20 samples per batch, retains every pass and checks the declared
-5 ms reconstruction / 15% median App-step / 256 bytes-per-texel bounds. These are
-acceptance targets; a completed script without a passing report is not acceptance.
-
-### Lite reflections
-
-`diffuseGi.reflections` adds a dedicated world-traced specular ray per texel and
-composes it before SSR. The ordinary-frame Dawn fixture covers raw and combined
-modes:
-
-```bash
-pnpm ci:graphics --probe dawn -- pnpm exec vitest run --project=dawn \
-  packages/runtime/src/__tests__/renderer-reflections.dawn.test.ts --maxWorkers=1
-```
-
-It checks that a mirror sees an emitter behind the camera at the path-tracer radiance
-times a quadrature GGX albedo, that glossy and rough receivers spread the band, that a
-matte occluder removes it (leak falsifier), that SSR misses keep the same value, and
-that the composite equals the SSR fallback (single count). It also records
-`ray-*` GPU pass timings, the tape, and replay equality with a missing-composite
-falsifier. Evidence goes to `FORGEAX_RAY_EVIDENCE` (default
-`artifacts/raytracing/lite-reflections/dawn`).
+Global illumination on the ordinary Standard renderer is configured through the
+closed-union `StandardProfile.gi` setting (`{ mode: 'lumen-hwrt', ... }` or
+`{ mode: 'off' }`), backed by the single `LumenHwrt` feature authority. When the
+active backend or adapter lacks hardware ray query / native TLAS support, the
+renderer falls back to `effectiveMode: 'off'` and reports the exact
+`fallbackReason` through `renderer.inspect().gi` and
+`host.getFeatureDiagnostics().gi`.
 
 ### Distance-field admission audit
 

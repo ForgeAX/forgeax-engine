@@ -21,7 +21,6 @@ import {
   Atmosphere,
   DirectionalLight,
   LightFunction,
-  LightProbe,
   PointLight,
   PointLightShadow,
   RectAreaLight,
@@ -35,7 +34,6 @@ import {
   type LightValidationError,
   resolvePunctualShadowFarPlane,
   validateDirectionalLightData,
-  validateLightProbeData,
   validateRectAreaLightData,
 } from '../components/light-helpers';
 import { validateChannelMask } from '../components/lighting-channels';
@@ -65,7 +63,6 @@ import type {
   DirectionalLightSnapshot,
   ExtractedFrame,
   IesProfileSnapshot,
-  LightProbeSnapshot,
   LightRoster,
   PointLightSnapshot,
   PointShadowSnapshot,
@@ -110,7 +107,6 @@ const extractSkylightQuery = createEnvironmentQuery({
   read: [Skylight],
   optional: [GlobalTransform],
 });
-const extractLightProbesQuery = createEnvironmentQuery({ read: [LightProbe, GlobalTransform] });
 const extractSkyboxQuery = createEnvironmentQuery({ read: [SkyboxBackground] });
 const environmentCandidatesOfQuery = createEnvironmentQuery({
   read: [Atmosphere],
@@ -190,7 +186,6 @@ export function extractWorldEnvironment(
   // camera culling so the direct extraction path and persistent composition
   // retain the same shadow-only rule.
   const { skylight, skylightCount } = extractSkylight(world);
-  const lightProbes = extractLightProbes(world, worldInternal);
   const { skybox, skyboxCount } = extractSkybox(world);
   const environment = selectWorldEnvironment(world, skylight, skybox, directional, fog);
 
@@ -224,7 +219,6 @@ export function extractWorldEnvironment(
           },
     skylight,
     skylightCount,
-    lightProbes,
     skybox,
     skyboxCount,
   };
@@ -1577,44 +1571,6 @@ function extractSkylight(world: World) {
     if (skylight === undefined) skylight = skylightSnapshotOf(world, row.entity, row.get(Skylight));
   });
   return { skylight, skylightCount };
-}
-
-const NO_LIGHT_PROBES: readonly LightProbeSnapshot[] = Object.freeze([]);
-
-function extractLightProbes(
-  world: World,
-  worldInternal: WorldInternalView,
-): readonly LightProbeSnapshot[] {
-  const lightProbeQuery = extractLightProbesQuery(world).unwrap();
-  let lightProbes: LightProbeSnapshot[] | undefined;
-  lightProbeQuery.forEach((row) => {
-    const probeIrradiance = readRenderArrayView(
-      world,
-      row.entity,
-      LightProbe,
-      'irradiance',
-    ) as Float32Array;
-    const probeRadius = world[worldRead].getFieldValue(row.entity, LightProbe, 'radius') as number;
-    const validation = validateLightProbeData({
-      irradiance: probeIrradiance,
-      radius: probeRadius,
-    });
-    if (!validation.ok) {
-      routeExtractError(worldInternal, validation.error, 'RenderSystem.extract (light-probe)');
-      return;
-    }
-    const transform = readEnvironmentPose(world, row.entity);
-    if (transform === undefined) return;
-    lightProbes ??= [];
-    lightProbes.push({
-      identity: String(row.entity),
-      position: [transform[12] ?? 0, transform[13] ?? 0, transform[14] ?? 0],
-      radius: probeRadius,
-      irradiance: new Float32Array(probeIrradiance),
-      admitted: true,
-    });
-  });
-  return lightProbes ?? NO_LIGHT_PROBES;
 }
 
 /**

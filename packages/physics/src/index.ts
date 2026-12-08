@@ -37,8 +37,14 @@ export {
   validateAdditionalSolverIterations,
 } from './components.js';
 export type * from './contact-query.js';
+export type {
+  DeformableError,
+  DeformableErrorCode,
+  DeformableStatus,
+} from './deformable-status.js';
 export * from './derived-physics.js';
 export * from './fixed-dynamics.js';
+export * from './joint.js';
 export * from './managed-joints.js';
 export { PhysicsWorld2DResource, PhysicsWorldResource } from './physics-world';
 export type {
@@ -54,6 +60,17 @@ export type {
   SphereSweepHit,
 } from './physics-world.js';
 export * from './plugin-factory.js';
+export {
+  type ClosestPointHit,
+  collisionLayers,
+  type PhysicsQueryError,
+  type PhysicsQueryResult,
+  type PhysicsSceneQueries,
+  type QueryFilter,
+  type QueryHit,
+  type QueryPose,
+  type QueryShape,
+} from './scene-query.js';
 export * from './simulation-control.js';
 export type {
   SoftBodyAnisotropicWeave,

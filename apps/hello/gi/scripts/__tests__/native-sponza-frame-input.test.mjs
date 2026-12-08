@@ -22,6 +22,6 @@ test('Native Sponza initializes the existing hardware control from its closed CL
   const source = readFileSync(new URL('../native-sponza.mjs', import.meta.url), 'utf8');
   assert.match(source, /initialHardwareRayTracing\(option\("hardware-ray-tracing", "on"\)\)/);
   assert.match(source, /let hardwareRayTracing = requestedHardwareRayTracing;/);
-  assert.match(source, /field: \{ \.\.\.diffuseGi.field, hardwareRayTracing \}/);
+  assert.match(source, /gi: giProfileFor\(next, SPONZA,/);
   assert.match(source, /hardwareRayTracing = !hardwareRayTracing;/);
 });

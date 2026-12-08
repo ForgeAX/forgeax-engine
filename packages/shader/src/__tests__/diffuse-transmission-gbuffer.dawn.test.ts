@@ -31,7 +31,7 @@ it('round-trips diffuse transmission through both Standard G-buffer layouts', as
 fn full(transmission : vec4f, subsurface : vec4f) -> vec4f {
   let n = vec3f(0.0, 0.0, 1.0);
   let g = encodeStandardGBuffer(n, n, 0.8, vec3f(0.1, 0.2, 0.05), 0.0, vec4f(0.04, 0.04, 0.04, 1.0),
-    1.0, vec3f(0.0), 1.0, 0u, 0u, true, 1u, subsurface, false, transmission);
+    1.0, vec3f(0.0), 1.0, 0u, true, 1u, subsurface, false, transmission);
   return decodeStandardDiffuseTransmission(g.normal_roughness.y, g.lighting_context.y);
 }
 fn compact(transmission : vec4f, customData : u32) -> vec4f {
@@ -54,7 +54,7 @@ fn compact(transmission : vec4f, customData : u32) -> vec4f {
   // The full tint word never reads as a subsurface profile.
   let n = vec3f(0.0, 0.0, 1.0);
   let g = encodeStandardGBuffer(n, n, 0.8, vec3f(0.1), 0.0, vec4f(0.04, 0.04, 0.04, 1.0),
-    1.0, vec3f(0.0), 1.0, 0u, 0u, true, 1u, vec4f(0.0), false, leaf);
+    1.0, vec3f(0.0), 1.0, 0u, true, 1u, vec4f(0.0), false, leaf);
   result[5] = vec4f(select(0.0, 1.0, standardSubsurfaceActive(g.lighting_context.y)),
     f32(g.normal_roughness.y >> 24u), f32((g.normal_roughness.y >> 16u) & 3u), 0.0);
 }`,

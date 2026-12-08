@@ -3,6 +3,7 @@ import { Disabled, defineSystem } from '@forgeax/engine-ecs';
 import { type DerivedRangeWriter, getDerivedWriter } from '@forgeax/engine-ecs/internal';
 import {
   CollidingEntities,
+  PhysicsDebugLines,
   PhysicsSet,
   PhysicsSimulation,
   PhysicsSync,
@@ -15,7 +16,7 @@ import {
   definePhysicsStepSystem,
   registerRapierSystems,
 } from '@forgeax/engine-physics/rapier';
-import { PropagateTransformsFixed, type Transform } from '@forgeax/engine-scene';
+import { debugLines, PropagateTransformsFixed, type Transform } from '@forgeax/engine-scene';
 import { getRapierPhysicsWorld3D, type RapierPhysicsWorld3D } from './rapier-physics-world-3d.js';
 
 // ── System name constants ──
@@ -167,12 +168,41 @@ export const PhysicsCollisionSync: System<readonly []> = definePhysicsCollisionS
   getRapierPhysicsWorld3D,
 );
 
+const PHYSICS_DEBUG_LAYER = 'physics';
+const debugDrawPublished = new WeakSet<World>();
+
+/** Publishes the physics debug layer while `PhysicsDebugLines.enabled`, and retires it once after. */
+export const PhysicsDebugLinesSync: System<readonly []> = defineSystem({
+  name: 'physics-debug-draw',
+  queries: [],
+  after: [PhysicsCollisionSync],
+  fn: (world) => {
+    const enabled =
+      world.hasResource(PhysicsDebugLines) &&
+      world.getResource<PhysicsDebugLines>(PhysicsDebugLines).enabled === true;
+    const pw = enabled ? getRapierPhysicsWorld3D(world) : undefined;
+    if (pw === undefined) {
+      if (debugDrawPublished.delete(world)) debugLines(world).clear(PHYSICS_DEBUG_LAYER);
+      return;
+    }
+    const lines = pw.writeDebugLines();
+    debugLines(world).replace(PHYSICS_DEBUG_LAYER, lines.vertices, lines.floatCount);
+    debugDrawPublished.add(world);
+  },
+});
+
 export function registerPhysicsSystems(world: World): () => void {
   return registerRapierSystems(
     world,
     PhysicsSet,
     registerPhysicsComponents,
-    [PhysicsSyncBackend, PhysicsStepSimulation, PhysicsWriteback, PhysicsCollisionSync],
+    [
+      PhysicsSyncBackend,
+      PhysicsStepSimulation,
+      PhysicsWriteback,
+      PhysicsCollisionSync,
+      PhysicsDebugLinesSync,
+    ],
     getRapierPhysicsWorld3D,
     (w) => poseWriters.delete(w),
   );

@@ -363,9 +363,8 @@ try {
       configuration?.observe('completed', detail);
       startup.enter(detail);
       if (ready && detail.presentation === 'ready' && completedFrames < 60 && ++completedFrames === 60) {
-        const { capabilities, deviceInfo, diffuseGi } = graphics.renderer.inspect({ fields: ['capabilities', 'deviceInfo', 'diffuseGi'] });
-        const gi = diffuseGi === undefined ? null : { gather: diffuseGi.gather, state: diffuseGi.state, traversal: diffuseGi.traversal, fallback: diffuseGi.traversalFallback };
-        void manifestDigest.then(gameManifestSha256 => console.info('[forgeax.desktop.completed]', JSON.stringify({ schemaVersion: 1, launch, platform: deviceFacts.platform, arch: process.arch, nodeVersion: process.versions.node, projectId: ${JSON.stringify(facts.id)}, profile: plan.profileId, gameManifestSha256, completedFrames: 60, frame: detail, backend: capabilities.backendKind, adapter: deviceInfo?.adapterInfo ?? null, rayQuery: capabilities.rayQuery, diffuseGi: gi })));
+        const { capabilities, deviceInfo, gi } = graphics.renderer.inspect({ fields: ['capabilities', 'deviceInfo', 'gi'] });
+        void manifestDigest.then(gameManifestSha256 => console.info('[forgeax.desktop.completed]', JSON.stringify({ schemaVersion: 1, launch, platform: deviceFacts.platform, arch: process.arch, nodeVersion: process.versions.node, projectId: ${JSON.stringify(facts.id)}, profile: plan.profileId, gameManifestSha256, completedFrames: 60, frame: detail, backend: capabilities.backendKind, adapter: deviceInfo?.adapterInfo ?? null, rayQuery: capabilities.rayQuery, gi })));
       }
     },
   }));

@@ -1657,7 +1657,6 @@ export {
 export const OPT_IN_VARIANT_AXES: ReadonlySet<string> = new Set([
   'WATER_WAVES_AVAILABLE',
   'WATER_INFO_RGBA16',
-  'PROBE_BLEND_AVAILABLE',
   'COVERAGE_ONLY',
   'DIRECT_DFG_LUT_AVAILABLE',
   'VISIBLE_SURFACE_AVAILABLE',
@@ -1714,12 +1713,11 @@ function buildVariantKey(defines: Record<string, boolean>): string {
  * lacks those entries, while keeping transmission opt-in for adapters with
  * the larger sampled-texture limit.
  *
- * ProbeBlend and scene-index are mutually exclusive slot-3 layouts. The
- * primary material artifact keeps scene-index enabled (so its receipt's
- * `sceneIndexEntry` is present) while disabling ProbeBlend; the renderer
- * substitutes the direct variant for boot PSOs and binds the dedicated
- * scene-index layout only in StandardPbrRasterAdapter. Explicit callers can
- * still request the canonical all-true key from the manifest.
+ * The primary material artifact keeps scene-index enabled (so its receipt's
+ * `sceneIndexEntry` is present); the renderer substitutes the direct variant
+ * for boot PSOs and binds the dedicated scene-index layout only in
+ * StandardPbrRasterAdapter. Explicit callers can still request the canonical
+ * all-true key from the manifest.
  */
 /**
  * A scene-index receipt that only GPU variants publish is an opt-in lane: the
@@ -1739,8 +1737,7 @@ function directEntryVariantKey(
 
 function buildEntryVariantKey(axes: readonly string[]): string {
   // Without a cluster axis, keep the scene-index entry in the published
-  // artifact receipt while leaving ProbeBlend off: both consume slot-3 but
-  // have distinct BGLs.
+  // artifact receipt.
   const hasClusterAxis = axes.includes('CLUSTER_FORWARD_AVAILABLE');
   const defines: Record<string, boolean> = {};
   for (const axis of axes) {

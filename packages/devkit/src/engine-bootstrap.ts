@@ -1,6 +1,5 @@
-import { readFile, realpath, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { parseAllDocuments, parseDocument } from 'yaml';
+import { parseAllDocuments } from 'yaml';
 import { execFileCommand } from './child-process.js';
 import type { EngineAuthoringContext } from './engine-authoring.js';
 
@@ -48,33 +47,6 @@ export function projectInstallArgs(): string[] {
     '--side-effects-cache=true',
     '--child-concurrency=1',
   ];
-}
-
-export function offlineProjectInstallArgs(storeDir: string, frozenLockfile: boolean): string[] {
-  return [
-    'install',
-    frozenLockfile ? '--frozen-lockfile' : '--no-frozen-lockfile',
-    frozenLockfile ? '--offline' : '--prefer-offline',
-    '--ignore-scripts',
-    '--side-effects-cache=true',
-    '--child-concurrency=1',
-    '--config.minimum-release-age=0',
-    '--store-dir',
-    storeDir,
-  ];
-}
-
-/** Persist the offline bundle storeDir in pnpm-workspace.yaml so later pnpm commands stay offline. */
-export async function configureOfflineStore(
-  root: string,
-  store: string | undefined,
-): Promise<void> {
-  if (store === undefined) return;
-  const path = resolve(root, 'pnpm-workspace.yaml');
-  const settings = parseDocument(await readFile(path, 'utf8'));
-  if (settings.errors.length > 0) throw settings.errors[0];
-  settings.set('storeDir', await realpath(store));
-  await writeFile(path, settings.toString());
 }
 
 /** pnpm writes the project graph last, after any separate environment graph. */

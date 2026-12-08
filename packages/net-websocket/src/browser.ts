@@ -1,12 +1,12 @@
 import type { EndpointError, NetEndpoint, NetEndpointConnector } from '@forgeax/engine-net';
 import type { Result } from '@forgeax/engine-types';
-import type { WebSocketConstructor } from './websocket-client-core';
 import {
   type ConnectWebSocketClientEndpointOptions,
   createWebSocketConnectorAdapter,
-} from './websocket-connector';
+  type WebSocketConstructor,
+} from './websocket-client-core';
 
-export type { ConnectWebSocketClientEndpointOptions } from './websocket-connector';
+export type { ConnectWebSocketClientEndpointOptions } from './websocket-client-core';
 
 /**
  * Creates the browser WebSocket adapter for the public NetEndpointConnector.

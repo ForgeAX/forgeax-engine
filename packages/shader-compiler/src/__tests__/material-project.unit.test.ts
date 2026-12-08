@@ -99,6 +99,7 @@ describe('MaterialAsset runtime and module projection', () => {
       VISIBLE_SURFACE_AVAILABLE: false,
       CLIPPING_PLANES: false,
       LOD_DITHER: false,
+      FORWARD_INLINE_SSR: false,
     });
     expect(lowerMaterialVariantContext({ ...context, viewClipping: true })).toMatchObject({
       CLIPPING_PLANES: true,

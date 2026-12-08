@@ -37,6 +37,7 @@ it('verifies lens effect pixels, live/replay equality and missing-draw falsifier
       canvas,
       {
         rhi: recorder.backend.rhi,
+        surfaceAlphaMode: 'premultiplied',
         // The fixture verifies the V1 FilmShader law and standalone pass bindings.
         standardProfile: { ...DEFAULT_STANDARD_PROFILE, outputContract: 'standard-output-v1' },
       },

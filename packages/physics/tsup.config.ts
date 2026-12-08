@@ -3,7 +3,7 @@ import { baseTsupConfig } from '../../config/tsup.base';
 
 export default defineConfig({
   ...baseTsupConfig,
-  entry: ['src/index.ts'],
+  entry: ['src/index.ts', 'src/rapier.ts'],
   external: [
     '@forgeax/engine-ecs',
     '@forgeax/engine-math',

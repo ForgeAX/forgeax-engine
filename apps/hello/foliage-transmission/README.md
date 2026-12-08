@@ -44,13 +44,14 @@ reads RGB (sRGB).
 
 ## Authoring requirement
 
-`forgeax::default-standard-pbr` is layer-free. The layer is selected by a cooked
-root contract: `src/leaf-diffuse-transmission.pack.json` declares a Standard alias
+The scalar layer (`diffuseTransmission`, `diffuseTransmissionColor`) works on the
+engine-owned `forgeax::default-standard-pbr` root on Forward and Deferred. The factor and colour
+textures need a cooked root contract: `src/leaf-diffuse-transmission.pack.json` declares a Standard alias
 whose module id contains `::standard-`, the five canonical user-region textures,
 and the diffuse-transmission names including the optional factor texture. An
 unbound factor texture falls back to white, so the uniform and masked leaves share
 one program. `src/material-contract.ts` binds `Materials.standard(...)` values to
-that root. Physical layers are Forward-only.
+that root. Textured physical roots are Forward-only.
 
 ## Gates
 

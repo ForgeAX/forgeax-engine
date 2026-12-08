@@ -49,6 +49,9 @@ export class StagedMeshSourceError extends Error {
     super(`Staged mesh source: ${detail.reason}`, cause === undefined ? undefined : { cause });
   }
 }
+const stageError = (reason: StagedMeshSourceFailure, cause?: unknown) =>
+  new StagedMeshSourceError({ reason }, cause);
+
 export interface StagedMeshSourceStatus {
   readonly phase:
     | 'extracting'
@@ -155,14 +158,12 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
     this.memberCount = this.members.size;
     for (const handle of host.content.handles) {
       const version = host.content.version(handle).unwrap();
-      if (host.entry.source.assetRevision(handle) !== version)
-        throw new StagedMeshSourceError({ reason: 'source' });
+      if (host.entry.source.assetRevision(handle) !== version) throw stageError('source');
       this.versions.set(handle, version);
     }
     this.validate();
     for (const entity of this.members)
-      if (host.entry.projection.has(entity))
-        throw new StagedMeshSourceError({ reason: 'collision' });
+      if (host.entry.projection.has(entity)) throw stageError('collision');
     this.group = host.entry.topology.createResidencyGroup();
     this.work = this.prepare();
   }
@@ -186,8 +187,7 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
 
   private session(): MeshSourceStageHost {
     const host = this.host;
-    if (host === undefined || !host.current())
-      throw new StagedMeshSourceError({ reason: 'session' });
+    if (host === undefined || !host.current()) throw stageError('session');
     host.validateSession();
     return host;
   }
@@ -209,12 +209,12 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
     const host = this.session();
     const input = this.input;
     const phase = this.phase;
-    if (input === undefined) throw new StagedMeshSourceError({ reason: 'closed' });
+    if (input === undefined) throw stageError('closed');
     const version = input.version;
     input.assertCurrent();
-    if (!this.inputsCurrent(host)) throw new StagedMeshSourceError({ reason: 'source' });
+    if (!this.inputsCurrent(host)) throw stageError('source');
     if (this.preparationCurrent !== undefined && !this.preparationCurrent())
-      throw new StagedMeshSourceError({ reason: 'source' });
+      throw stageError('source');
     if (
       this.host !== host ||
       this.input !== input ||
@@ -222,23 +222,21 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
       this.phase !== phase ||
       !host.current()
     )
-      throw new StagedMeshSourceError({ reason: 'session' });
+      throw stageError('session');
     for (const [cache, expected] of this.canonical)
       for (const [handle, receipt] of expected) {
         const current = cache.get(handle);
         if (!receipt.published) {
-          if (current !== receipt.previous) throw new StagedMeshSourceError({ reason: 'material' });
+          if (current !== receipt.previous) throw stageError('material');
         } else if (
           current === undefined ||
           current.assetRevision !== receipt.value.assetRevision ||
           materialResource(current.snapshot) !== receipt.resource
         )
-          throw new StagedMeshSourceError({ reason: 'material' });
+          throw stageError('material');
       }
-    if (this.pendingRows[this.rowCursor]?.isCurrent() === false)
-      throw new StagedMeshSourceError({ reason: 'session' });
-    if (this.resources !== undefined && !this.resources.current())
-      throw new StagedMeshSourceError({ reason: 'source' });
+    if (this.pendingRows[this.rowCursor]?.isCurrent() === false) throw stageError('session');
+    if (this.resources !== undefined && !this.resources.current()) throw stageError('source');
     this.validateRows(host);
     return host;
   }
@@ -253,7 +251,7 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
         actual.version !== row.version ||
         actual.snapshot.residencyGroup !== this.group
       )
-        throw new StagedMeshSourceError({ reason: 'session' });
+        throw stageError('session');
     };
     const incremental =
       this.rowsFrame !== undefined &&
@@ -270,18 +268,27 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
       topology.setResidencyGroupActive(this.group, false);
   }
   private failure(cause: unknown): StagedMeshSourceError {
-    const failure =
-      cause instanceof StagedMeshSourceError
-        ? cause
-        : new StagedMeshSourceError({ reason: 'source' }, cause);
+    const failure = cause instanceof StagedMeshSourceError ? cause : stageError('source', cause);
     this.fault ??= failure;
     this.phase = 'failed';
     this.closeGate();
     return failure;
   }
+  private runLocked<T>(run: () => T, preserveBusy = true): Result<T, StagedMeshSourceError> {
+    if (this.busy) return err(stageError('busy'));
+    this.busy = true;
+    try {
+      return ok(run());
+    } catch (cause) {
+      if (preserveBusy && cause instanceof StagedMeshSourceError && cause.detail.reason === 'busy')
+        return err(cause);
+      return err(this.failure(cause));
+    } finally {
+      this.busy = false;
+    }
+  }
   isCurrent(): boolean {
-    if (this.busy || this.phase !== 'resident-input') return false;
-    return this.currentObservation();
+    return !this.busy && this.phase === 'resident-input' && this.currentObservation();
   }
   private currentObservation(): boolean {
     this.busy = true;
@@ -297,8 +304,11 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
   }
   /** Ordinary source observation may reuse only a fully settled, current task. */
   reuseCurrent(): boolean {
-    if (this.busy || (this.phase !== 'resident-input' && this.phase !== 'admitting')) return false;
-    return this.currentObservation();
+    return (
+      !this.busy &&
+      (this.phase === 'resident-input' || this.phase === 'admitting') &&
+      this.currentObservation()
+    );
   }
   fulfills(entity: number): boolean {
     const slot = this.host?.entry.projection.slot(entity)?.slot;
@@ -309,16 +319,13 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
   }
 
   step(): Result<StagedMeshSourceStatus, StagedMeshSourceError> {
-    if (this.busy) return err(new StagedMeshSourceError({ reason: 'busy' }));
+    if (this.busy) return err(stageError('busy'));
     if (this.fault !== undefined) return err(this.fault);
-    if (this.phase === 'retiring' || this.phase === 'retired')
-      return err(new StagedMeshSourceError({ reason: 'closed' }));
+    if (this.phase === 'retiring' || this.phase === 'retired') return err(stageError('closed'));
     if (this.phase === 'resident-input') return ok(this.inspect());
-    this.busy = true;
-    try {
-      const host = this.host;
-      if (host === undefined) throw new StagedMeshSourceError({ reason: 'closed' });
-      host.edit(() => {
+    return this.runLocked(() => {
+      if (this.host === undefined) throw stageError('closed');
+      this.host.edit(() => {
         this.validate();
         const next = this.work?.next();
         this.validate();
@@ -328,14 +335,8 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
           this.preparationCurrent = undefined;
         }
       });
-      return ok(this.inspect());
-    } catch (cause) {
-      if (cause instanceof StagedMeshSourceError && cause.detail.reason === 'busy')
-        return err(cause);
-      return err(this.failure(cause));
-    } finally {
-      this.busy = false;
-    }
+      return this.inspect();
+    });
   }
 
   private resourceSourceCurrent(
@@ -356,7 +357,7 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
   private *prepare(): Generator<void> {
     const host = this.validate();
     const input = this.input;
-    if (input === undefined) throw new StagedMeshSourceError({ reason: 'closed' });
+    if (input === undefined) throw stageError('closed');
     // Source snapshots remain private until the device admits them.
     const current = () => this.inputsCurrent(host);
     const prepared = yield* input.extract(current);
@@ -368,7 +369,7 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
       for (const [handle, value] of cache) {
         const expected = canonical.get(handle);
         if (expected !== undefined && expected.assetRevision !== value.assetRevision)
-          throw new StagedMeshSourceError({ reason: 'material' });
+          throw stageError('material');
         const accepted = expected ?? value;
         const resource = MaterialResource.from(accepted.snapshot);
         resources.set(MaterialResource.from(value.snapshot), resource);
@@ -386,10 +387,8 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
       this.validate();
       const row = this.normalize(source, resources);
       for (const handle of renderableAssetRoots(row))
-        if (handle !== 0 && !this.versions.has(handle))
-          throw new StagedMeshSourceError({ reason: 'source' });
-      const snapshot = this.projectInstances(host, row);
-      this.pendingRows.push(host.entry.projection.prepareRow(snapshot));
+        if (handle !== 0 && !this.versions.has(handle)) throw stageError('source');
+      this.pendingRows.push(host.entry.projection.prepareRow(this.projectInstances(host, row)));
       this.validate();
       yield;
     }
@@ -414,7 +413,7 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
     for (; this.rowCursor < this.pendingRows.length; ) {
       this.validate();
       const task = this.pendingRows[this.rowCursor];
-      if (task === undefined) throw new StagedMeshSourceError({ reason: 'session' });
+      if (task === undefined) throw stageError('session');
       this.publishRow(host, task, this.rowCursor);
       this.validate();
       yield;
@@ -433,7 +432,7 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
       slot.slot !== identity.slot ||
       slot.generation !== identity.generation
     )
-      throw new StagedMeshSourceError({ reason: 'session' });
+      throw stageError('session');
     this.rows.set(slot.slot, slot);
     this.admitted++;
     this.resources?.acceptRow(index, slot);
@@ -461,12 +460,11 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
   private projectInstances(host: MeshSourceStageHost, row: RenderableSnapshot): RenderableSnapshot {
     if (row.instances === undefined) return row;
     const store = host.instances;
-    if (store === undefined) throw new StagedMeshSourceError({ reason: 'instances' });
+    if (store === undefined) throw stageError('instances');
     const input = this.input;
-    if (input === undefined) throw new StagedMeshSourceError({ reason: 'closed' });
+    if (input === undefined) throw stageError('closed');
     const projected = store.project(input.namespace, row.entityKey, row.instances.transforms);
-    if (!('collectionId' in projected))
-      throw new StagedMeshSourceError({ reason: 'instances' }, projected);
+    if (!('collectionId' in projected)) throw stageError('instances', projected);
     const instances = { ...row.instances, ...projected };
     this.collections.set(row.entityKey, instances);
     store.accept(input.namespace, row.entityKey, projected);
@@ -482,45 +480,27 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
   }
 
   setActive(active: boolean): Result<void, StagedMeshSourceError> {
-    if (this.busy) return err(new StagedMeshSourceError({ reason: 'busy' }));
-    this.busy = true;
-    try {
+    return this.runLocked(() => {
       this.session().edit(() => {
         if (active) this.validate();
-        const topology = this.session().entry.topology;
-        topology.setResidencyGroupActive(this.group, active);
+        this.session().entry.topology.setResidencyGroupActive(this.group, active);
       });
-      return ok(undefined);
-    } catch (cause) {
-      return err(this.failure(cause));
-    } finally {
-      this.busy = false;
-    }
+    }, false);
   }
 
   protected transitionSource(advance: (input: Input) => void): Result<void, StagedMeshSourceError> {
-    if (this.busy) return err(new StagedMeshSourceError({ reason: 'busy' }));
+    if (this.busy) return err(stageError('busy'));
     const input = this.input;
-    if (this.phase !== 'resident-input' || input === undefined)
-      return err(new StagedMeshSourceError({ reason: 'closed' }));
-    this.busy = true;
-    try {
+    if (this.phase !== 'resident-input' || input === undefined) return err(stageError('closed'));
+    return this.runLocked(() => {
       this.session().edit(() => {
         this.closeGate();
         const host = this.session();
         advance(input);
-        if (!this.inputsCurrent(host) || this.input !== input)
-          throw new StagedMeshSourceError({ reason: 'source' });
+        if (!this.inputsCurrent(host) || this.input !== input) throw stageError('source');
         this.validate();
       });
-      return ok(undefined);
-    } catch (cause) {
-      if (cause instanceof StagedMeshSourceError && cause.detail.reason === 'busy')
-        return err(cause);
-      return err(this.failure(cause));
-    } finally {
-      this.busy = false;
-    }
+    });
   }
 
   /** Qualified closed rows share one notification to each ordinary Scene consumer. */
@@ -534,7 +514,7 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
       if (current === undefined) missing.push(row);
       else {
         if (current.slot !== row.slot || current.generation !== row.generation)
-          throw new StagedMeshSourceError({ reason: 'session' });
+          throw stageError('session');
         operations.push({ kind: 'remove', entityKey: row.entityKey });
       }
       rows.push(row);
@@ -555,12 +535,11 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
   }
 
   retireStep(): Result<StagedMeshSourceStatus, StagedMeshSourceError> {
-    if (this.busy) return err(new StagedMeshSourceError({ reason: 'busy' }));
+    if (this.busy) return err(stageError('busy'));
     if (this.phase === 'retired') return ok(this.inspect());
-    this.busy = true;
-    try {
+    return this.runLocked(() => {
       const host = this.host;
-      if (host === undefined) throw new StagedMeshSourceError({ reason: 'closed' });
+      if (host === undefined) throw stageError('closed');
       host.edit(() => {
         this.closeGate();
         this.phase = 'retiring';
@@ -601,20 +580,14 @@ export class MeshSourceStage<Input extends MeshSourceStageInput = MeshSourceStag
         this.canonical.clear();
         this.contentCurrent = undefined;
       });
-      return ok(this.inspect());
-    } catch (cause) {
-      if (cause instanceof StagedMeshSourceError && cause.detail.reason === 'busy')
-        return err(cause);
-      return err(this.failure(cause));
-    } finally {
-      this.busy = false;
-    }
+      return this.inspect();
+    });
   }
   private releaseCollection(host: MeshSourceStageHost, entity: number): void {
     const expected = this.collections.get(entity);
     if (expected !== undefined) {
       const input = this.input;
-      if (input === undefined) throw new StagedMeshSourceError({ reason: 'closed' });
+      if (input === undefined) throw stageError('closed');
       host.instances?.discardProjection(input.namespace, entity, expected);
       host.instances?.release(input.namespace, entity, expected);
     }

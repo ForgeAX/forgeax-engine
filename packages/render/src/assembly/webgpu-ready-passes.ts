@@ -1,27 +1,21 @@
-import { SSAO_SCREEN_PROGRAMS } from '../ssao-screen-program';
-import {
-  STANDARD_GBUFFER_COMPACT_PIPELINE_CONSTANTS,
-  STANDARD_GBUFFER_V2_PIPELINE_CONSTANTS,
-} from '../standard-attachments';
-// Boot pipeline construction for one ready device generation: the shared PSO
-// device provider, SPEC_CONST material prewarm, and the FXAA / skybox / SSAO
-// fullscreen pipelines that stay outside the SPEC_CONST table.
-
 import type {
   BindGroupLayout,
   BindGroupLayoutEntry,
   ComputePipeline,
   PipelineLayout,
   RenderPipeline,
+  Result,
   RhiDevice,
+  RhiError,
   Sampler,
+  ShaderModule,
 } from '@forgeax/engine-rhi';
 import {
   findVariantByKey,
   type PipelineGroup2Contract,
   type ShaderCatalog,
 } from '@forgeax/engine-shader';
-import { GPU_SHADER_STAGE_COMPUTE, GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
+import { postProcessShaderModuleLabel } from '../fullscreen-post-process-pass';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from '../gpu-usage';
 import {
   cacheKeyOf,
@@ -32,15 +26,38 @@ import {
   type PipelineSpec,
   PipelineSpecError,
 } from '../pipeline-spec';
-import type { PerPassResources } from '../record/render-context';
+import type {
+  FxaaPassResources,
+  LegacyGtaoResources,
+  LegacySsaoResources,
+  PerPassResources,
+  SkyboxPassResources,
+  SsaoRasterPrograms,
+} from '../record/render-context';
 import type { DeferredAoNormalLayout } from '../ssao-config';
+import { SSAO_SCREEN_PROGRAMS, screenAoInputLayout } from '../ssao-screen-program';
+import {
+  STANDARD_GBUFFER_COMPACT_PIPELINE_CONSTANTS,
+  STANDARD_GBUFFER_V2_PIPELINE_CONSTANTS,
+} from '../standard-attachments';
+import {
+  bglBuf,
+  bglSamp,
+  bglStorageTex,
+  bglTex,
+  createBglOrThrow,
+  createLayoutOrThrow,
+  getOrInit,
+  STAGE_C,
+  STAGE_F,
+} from './bgl-helpers';
+import type { SeedShaderModule } from './material-shader-policy';
 import { runShimSyncStep } from './renderer-helpers';
 import { HDR_COLOR_ATTACHMENT_FORMAT } from './webgpu-ready-contract';
 import type { EngineShaderModules } from './webgpu-ready-shaders';
 
 export type PipelineModules = NonNullable<Parameters<typeof getOrBuildPipeline>[3]>;
 
-/** Fullscreen triangle spec: no vertex buffers, no depth, no culling. */
 export function fullscreenPipelineSpec(
   id: string,
   passKind: PipelineSpec['shader']['passKind'],
@@ -55,7 +72,6 @@ export function fullscreenPipelineSpec(
   };
 }
 
-/** Background color shares the scene depth lifetime without testing or writing it. */
 export function skyboxScenePipelineSpec(
   sampleCount: 1 | 4,
   depthFormat: GPUTextureFormat,
@@ -69,7 +85,6 @@ export function skyboxScenePipelineSpec(
   };
 }
 
-/** Build through the shared cache; foreign failures become a structured PipelineSpecError. */
 export function buildPipelineOrThrow(
   spec: PipelineSpec,
   provider: PipelineDeviceProvider,
@@ -85,52 +100,39 @@ export function buildPipelineOrThrow(
   }
 }
 
-function isSpriteModule(modules: EngineShaderModules, fragmentModule: unknown): boolean {
-  return fragmentModule === modules.sprite || fragmentModule === modules.spriteLit;
-}
-
-/**
- * Debug/test label derived from the fragment module and colour format; the
- * spec stays business-agnostic, so module identity names the PSO variant.
- */
 function fragmentPipelineLabel(
   modules: EngineShaderModules,
   fragmentModule: unknown,
   isHdr: boolean,
   multisampled: boolean,
 ): string {
-  if (fragmentModule === modules.sprite) return isHdr ? 'sprite-pipeline-hdr' : 'sprite-pipeline';
-  if (fragmentModule === modules.spriteLit)
-    return isHdr ? 'sprite-lit-pipeline-hdr' : 'sprite-lit-pipeline';
-  if (fragmentModule === modules.unlit)
-    return isHdr ? 'pbr-pipeline-unlit-hdr' : 'pbr-pipeline-unlit';
-  if (fragmentModule === modules.pbr)
-    return isHdr ? 'pbr-pipeline-standard-hdr' : 'pbr-pipeline-standard';
-  if (fragmentModule === modules.fxaa) return 'fxaa-pipeline';
-  if (fragmentModule === modules.skybox)
-    return multisampled ? 'skybox-pipeline-msaa' : 'skybox-pipeline';
-  if (fragmentModule === modules.bloomHorizontal) return 'bloom-horizontal-pipeline';
-  if (fragmentModule === modules.bloomVertical) return 'bloom-vertical-pipeline';
-  if (fragmentModule === modules.bloomComposite) return 'bloom-composite-pipeline';
-  if (fragmentModule === modules.ssao) return 'ssao-calc-pipeline';
-  return 'pbr-pipeline';
+  const suffix = isHdr ? '-hdr' : '';
+  const labels: readonly [unknown, string][] = [
+    [modules.sprite, `sprite-pipeline${suffix}`],
+    [modules.spriteLit, `sprite-lit-pipeline${suffix}`],
+    [modules.unlit, `pbr-pipeline-unlit${suffix}`],
+    [modules.pbr, `pbr-pipeline-standard${suffix}`],
+    [modules.fxaa, 'fxaa-pipeline'],
+    [modules.skybox, multisampled ? 'skybox-pipeline-msaa' : 'skybox-pipeline'],
+    [modules.bloomHorizontal, 'bloom-horizontal-pipeline'],
+    [modules.bloomVertical, 'bloom-vertical-pipeline'],
+    [modules.bloomComposite, 'bloom-composite-pipeline'],
+    [modules.ssao, 'ssao-calc-pipeline'],
+  ];
+  return labels.find(([mod]) => fragmentModule === mod)?.[1] ?? 'pbr-pipeline';
 }
 
-/**
- * Fills the pipeline layout when the spec descriptor carries none, swaps the
- * sprite HDR pass-through entry point, and labels each PSO. Vertex buffers stay
- * derived from the spec's vertex layout.
- */
 export function createReadyPipelineDeviceProvider(
   device: RhiDevice,
   modules: EngineShaderModules,
-  unlitPipelineLayout: PipelineLayout,
+  unlitPipelineLayout: PipelineLayout | null,
   pbrPipelineLayout: PipelineLayout,
 ): PipelineDeviceProvider {
   const normalizeDescriptor = (descriptor: Record<string, unknown>) => {
     const d = { ...descriptor } as Record<string, unknown>;
     if (d.layout === undefined) {
       d.layout =
+        unlitPipelineLayout !== null &&
         (d.fragment as { module?: unknown } | undefined)?.module === modules.unlit
           ? unlitPipelineLayout
           : pbrPipelineLayout;
@@ -141,7 +143,8 @@ export function createReadyPipelineDeviceProvider(
       const targets = f.targets as Array<Record<string, unknown>> | undefined;
       const isHdr = targets?.[0]?.format === HDR_COLOR_ATTACHMENT_FORMAT;
       label = fragmentPipelineLabel(modules, f.module, isHdr, d.multisample !== undefined);
-      if (isHdr && isSpriteModule(modules, f.module)) f.entryPoint = 'fs_main_hdr';
+      if (isHdr && (f.module === modules.sprite || f.module === modules.spriteLit))
+        f.entryPoint = 'fs_main_hdr';
       d.fragment = f;
     }
     d.label = (d.label as string | undefined) ?? label;
@@ -160,30 +163,20 @@ export function createReadyPipelineDeviceProvider(
   };
 }
 
-/**
- * Material shader modules by canonical id for SPEC_CONST prewarm. Sprite and
- * sprite-lit register under their single canonical ids, which the generic
- * per-MaterialShader cache reads for transparent passes.
- */
 export function materialModulesById(
   modules: EngineShaderModules,
 ): ReadonlyMap<string, PipelineModules> {
   const byId = new Map<string, PipelineModules>();
-  if (modules.unlit !== null)
-    byId.set('forgeax::default-unlit', { vertex: modules.unlit, fragment: modules.unlit });
-  if (modules.pbr !== null)
-    byId.set('forgeax::default-standard-pbr', { vertex: modules.pbr, fragment: modules.pbr });
-  if (modules.sprite !== null)
-    byId.set('forgeax::sprite', { vertex: modules.sprite, fragment: modules.sprite });
-  if (modules.spriteLit !== null)
-    byId.set('forgeax::sprite-lit', { vertex: modules.spriteLit, fragment: modules.spriteLit });
+  const pairs: readonly [string, ShaderModule | null][] = [
+    ['forgeax::default-unlit', modules.unlit],
+    ['forgeax::default-standard-pbr', modules.pbr],
+    ['forgeax::sprite', modules.sprite],
+    ['forgeax::sprite-lit', modules.spriteLit],
+  ];
+  for (const [id, mod] of pairs) if (mod !== null) byId.set(id, { vertex: mod, fragment: mod });
   return byId;
 }
 
-/**
- * A prewarmed SPEC_CONST PSO by (shaderId, HDR, sampleCount), or null when its
- * module was not compiled (empty manifest) or the cache is cold.
- */
 export function cachedSpecPipeline(
   specs: readonly PipelineSpec[],
   cache: PipelineCache,
@@ -197,11 +190,11 @@ export function cachedSpecPipeline(
       entry.attachments.sampleCount === sampleCount &&
       (entry.attachments.colorFormats[0] === HDR_COLOR_ATTACHMENT_FORMAT) === isHdr,
   );
-  if (spec === undefined) return null;
-  return (cache.get(cacheKeyOf(spec)) ?? null) as RenderPipeline | null;
+  return spec === undefined
+    ? null
+    : ((cache.get(cacheKeyOf(spec)) ?? null) as RenderPipeline | null);
 }
 
-/** Boot pipelines consume the same reflected UV requirement as lazy material pipelines. */
 export function withMaterialVertexInputs(
   registry: ShaderCatalog,
   spec: Readonly<PipelineSpec>,
@@ -225,15 +218,11 @@ function group2ContractForSpec(
     material === undefined
       ? undefined
       : spec.shader.variantSet === undefined
-        ? material?.variants[0]?.composedWgsl
+        ? material.variants[0]?.composedWgsl
         : findVariantByKey(material, spec.shader.variantSet)?.composedWgsl;
   return registry.materialProgram(source ?? '').group2;
 }
 
-/**
- * Build every SPEC_CONST entry whose shader module compiled; absent modules
- * (empty manifest) are skipped, and a failed build blocks the first frame.
- */
 export async function prewarmMaterialSpecPipelines(
   specs: readonly PipelineSpec[],
   modulesById: ReadonlyMap<string, PipelineModules>,
@@ -263,11 +252,6 @@ export async function prewarmMaterialSpecPipelines(
   for (const result of results) if (result.status === 'rejected') throw result.reason;
 }
 
-/**
- * The linear-LDR geometry target is separate from the swap-chain view target.
- * Seed every built material entry, including no-variant unlit, because
- * tonemap=none reaches the material cache directly on frame one.
- */
 export function seedLinearLdrMaterialPipelines(
   specs: readonly PipelineSpec[],
   modulesById: ReadonlyMap<string, PipelineModules>,
@@ -292,72 +276,39 @@ export function seedLinearLdrMaterialPipelines(
   }
 }
 
-export type FullscreenPassResources = Pick<
-  PerPassResources,
-  | 'fxaaPipeline'
-  | 'fxaaBindGroupLayout'
-  | 'fxaaSampler'
-  | 'skyboxPipeline'
-  | 'skyboxPipelineMsaa'
-  | 'skyboxScenePipeline'
-  | 'skyboxBindGroupLayout'
-  | 'skyboxSampler'
-  | 'skyboxRotationBuffer'
-  | 'ssaoCalcPipeline'
-  | 'ssaoBlurPipeline'
-  | 'ssaoBgl'
-> & {
-  readonly gtaoComputePipeline: ComputePipeline | null;
-  readonly gtaoComputeBgl: BindGroupLayout | null;
-  readonly ssaoDepthCalcPipeline: RenderPipeline | null;
-  readonly ssaoDepthBlurPipeline: RenderPipeline | null;
-  readonly ssaoDepthBgl: BindGroupLayout | null;
-  readonly gtaoScreenComputePipeline?: PerPassResources['gtaoScreenComputePipeline'];
-  readonly ssaoScreenPipeline?: PerPassResources['ssaoScreenPipeline'];
-  readonly ssaoGBufferPipelines?: PerPassResources['ssaoGBufferPipelines'];
-  readonly gtaoGBufferComputePipeline?: PerPassResources['gtaoGBufferComputePipeline'];
-};
-
-export function emptyFullscreenPassResources(): FullscreenPassResources {
-  return {
-    fxaaPipeline: null,
-    fxaaBindGroupLayout: null,
-    fxaaSampler: null,
-    skyboxPipeline: null,
-    skyboxPipelineMsaa: null,
-    skyboxBindGroupLayout: null,
-    skyboxSampler: null,
-    skyboxRotationBuffer: null,
-    ssaoCalcPipeline: null,
-    ssaoBlurPipeline: null,
-    ssaoBgl: null,
-    gtaoComputePipeline: null,
-    gtaoComputeBgl: null,
-    ssaoDepthCalcPipeline: null,
-    ssaoDepthBlurPipeline: null,
-    ssaoDepthBgl: null,
-  };
+function shimUnwrap<T>(fn: () => Result<T, RhiError>, expected: string, hint: string): T {
+  const result = runShimSyncStep(fn, 'webgpu-runtime-error', expected, hint);
+  if (!result.ok) throw result.error;
+  return result.value;
 }
 
-function createSinglePipelineLayout(
+const createShimBgl = (
+  device: RhiDevice,
+  label: string,
+  entries: readonly BindGroupLayoutEntry[],
+  name: string,
+): BindGroupLayout =>
+  shimUnwrap(
+    () => device.createBindGroupLayout({ label, entries }),
+    `createBindGroupLayout(${name}) succeeded`,
+    'check device.limits.maxBindGroupsPerPipelineLayout',
+  );
+
+const createSinglePipelineLayout = (
   device: RhiDevice,
   label: string,
   bindGroupLayout: BindGroupLayout,
   expected: string,
   hint: string,
-): PipelineLayout {
-  const result = runShimSyncStep(
+): PipelineLayout =>
+  shimUnwrap(
     () => device.createPipelineLayout({ label, bindGroupLayouts: [bindGroupLayout] }),
-    'webgpu-runtime-error',
     expected,
     hint,
   );
-  if (!result.ok) throw result.error;
-  return result.value;
-}
 
-function createClampSampler(device: RhiDevice, label: string, expected: string): Sampler {
-  const result = runShimSyncStep(
+const createClampSampler = (device: RhiDevice, label: string, expected: string): Sampler =>
+  shimUnwrap(
     () =>
       device.createSampler({
         label,
@@ -367,56 +318,27 @@ function createClampSampler(device: RhiDevice, label: string, expected: string):
         addressModeU: 'clamp-to-edge',
         addressModeV: 'clamp-to-edge',
       }),
-    'webgpu-runtime-error',
     expected,
     'check device.limits.maxSamplersPerShaderStage',
   );
-  if (!result.ok) throw result.error;
-  return result.value;
-}
 
-/**
- * FXAA reads one texture through a linear clamp sampler (no edge bleed) plus
- * its output-policy UBO, and writes the non-sRGB final target.
- */
-function createFxaaPassResources(
+export function createFxaaPassResources(
   device: RhiDevice,
   provider: PipelineDeviceProvider,
   cache: PipelineCache,
   fxaaModule: NonNullable<EngineShaderModules['fxaa']>,
   colorFormat: PipelineSpec['attachments']['colorFormats'][number],
-): Pick<FullscreenPassResources, 'fxaaPipeline' | 'fxaaBindGroupLayout' | 'fxaaSampler'> {
-  const bindGroupLayout = runShimSyncStep(
-    () =>
-      device.createBindGroupLayout({
-        label: 'fxaa-bgl',
-        entries: [
-          {
-            binding: 0,
-            visibility: GPU_SHADER_STAGE_FRAGMENT,
-            texture: { sampleType: 'float', viewDimension: '2d' },
-          },
-          {
-            binding: 1,
-            visibility: GPU_SHADER_STAGE_FRAGMENT,
-            sampler: { type: 'filtering' },
-          },
-          {
-            binding: 2,
-            visibility: GPU_SHADER_STAGE_FRAGMENT,
-            buffer: { type: 'uniform' },
-          },
-        ],
-      }),
-    'webgpu-runtime-error',
-    'createBindGroupLayout(fxaa) succeeded',
-    'check device.limits.maxBindGroupsPerPipelineLayout',
+): FxaaPassResources {
+  const bindGroupLayout = createShimBgl(
+    device,
+    'fxaa-bgl',
+    [bglTex(0, STAGE_F, 'float', '2d'), bglSamp(1, STAGE_F, 'filtering'), bglBuf(2, STAGE_F)],
+    'fxaa',
   );
-  if (!bindGroupLayout.ok) throw bindGroupLayout.error;
   const layout = createSinglePipelineLayout(
     device,
     'fxaa-pl',
-    bindGroupLayout.value,
+    bindGroupLayout,
     'createPipelineLayout(fxaa) succeeded',
     'verify fxaa BindGroupLayout matches shader @group(0) bindings',
   );
@@ -429,12 +351,11 @@ function createFxaaPassResources(
   );
   return {
     fxaaPipeline: pipeline,
-    fxaaBindGroupLayout: bindGroupLayout.value,
+    fxaaBindGroupLayout: bindGroupLayout,
     fxaaSampler: createClampSampler(device, 'fxaa-sampler', 'createSampler (fxaa) succeeded'),
   };
 }
 
-/** The MSAA skybox variant degrades gracefully; the single-sample skybox is unaffected. */
 function buildSkyboxMsaaPipeline(
   provider: PipelineDeviceProvider,
   cache: PipelineCache,
@@ -449,64 +370,30 @@ function buildSkyboxMsaaPipeline(
     ) as RenderPipeline;
   } catch (msaaErr) {
     console.warn(
-      `[forgeax] skybox MSAA pipeline variant build failed at renderer init; ` +
-        `non-MSAA skybox unaffected. (cause: ${String(msaaErr)})`,
+      `[forgeax] skybox MSAA pipeline variant preparation failed; non-MSAA skybox unaffected. (cause: ${String(msaaErr)})`,
     );
     return null;
   }
 }
 
-/**
- * Skybox samples a cubemap (clamp avoids face seams) with the View and rotation
- * UBOs, writing HDR colour for the later tonemap pass.
- */
-function createSkyboxPassResources(
+export function createSkyboxPassResources(
   device: RhiDevice,
   provider: PipelineDeviceProvider,
   cache: PipelineCache,
   skyboxModule: NonNullable<EngineShaderModules['skybox']>,
   createPersistentBuffer: RhiDevice['createBuffer'],
-): Pick<
-  FullscreenPassResources,
-  | 'skyboxPipeline'
-  | 'skyboxPipelineMsaa'
-  | 'skyboxScenePipeline'
-  | 'skyboxBindGroupLayout'
-  | 'skyboxSampler'
-  | 'skyboxRotationBuffer'
-> {
-  const bindGroupLayout = runShimSyncStep(
-    () =>
-      device.createBindGroupLayout({
-        label: 'skybox-bgl',
-        entries: [
-          {
-            binding: 0,
-            visibility: GPU_SHADER_STAGE_FRAGMENT,
-            texture: { sampleType: 'float', viewDimension: 'cube' },
-          },
-          {
-            binding: 1,
-            visibility: GPU_SHADER_STAGE_FRAGMENT,
-            sampler: { type: 'filtering' },
-          },
-          {
-            binding: 2,
-            visibility: GPU_SHADER_STAGE_FRAGMENT,
-            buffer: { type: 'uniform' },
-          },
-          {
-            binding: 3,
-            visibility: GPU_SHADER_STAGE_FRAGMENT,
-            buffer: { type: 'uniform' },
-          },
-        ],
-      }),
-    'webgpu-runtime-error',
-    'createBindGroupLayout(skybox) succeeded',
-    'check device.limits.maxBindGroupsPerPipelineLayout',
+): SkyboxPassResources {
+  const bindGroupLayout = createShimBgl(
+    device,
+    'skybox-bgl',
+    [
+      bglTex(0, STAGE_F, 'float', 'cube'),
+      bglSamp(1, STAGE_F, 'filtering'),
+      bglBuf(2, STAGE_F),
+      bglBuf(3, STAGE_F),
+    ],
+    'skybox',
   );
-  if (!bindGroupLayout.ok) throw bindGroupLayout.error;
   const modules: PipelineModules = {
     vertex: skyboxModule,
     fragment: skyboxModule,
@@ -514,7 +401,7 @@ function createSkyboxPassResources(
     layout: createSinglePipelineLayout(
       device,
       'skybox-pl',
-      bindGroupLayout.value,
+      bindGroupLayout,
       'createPipelineLayout(skybox) succeeded',
       'verify skybox BindGroupLayout matches shader @group(0) bindings',
     ),
@@ -525,9 +412,7 @@ function createSkyboxPassResources(
     cache,
     modules,
   ) as RenderPipeline;
-  const pipelineMsaa = buildSkyboxMsaaPipeline(provider, cache, modules);
-  const sampler = createClampSampler(device, 'skybox-sampler', 'createSampler (skybox) succeeded');
-  const rotationBuffer = runShimSyncStep(
+  const rotationBuffer = shimUnwrap(
     () =>
       createPersistentBuffer({
         label: 'skybox-rotation-ubo',
@@ -535,169 +420,131 @@ function createSkyboxPassResources(
         usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
         mappedAtCreation: false,
       }),
-    'webgpu-runtime-error',
     'createBuffer (skybox rotation) succeeded',
     'check device.limits.maxUniformBufferBindingSize',
   );
-  if (!rotationBuffer.ok) throw rotationBuffer.error;
   return {
     skyboxPipeline: pipeline,
-    skyboxPipelineMsaa: pipelineMsaa,
-    skyboxScenePipeline(sampleCount, depthFormat, colorFormat) {
-      return getOrBuildPipeline(
+    skyboxPipelineMsaa: buildSkyboxMsaaPipeline(provider, cache, modules),
+    skyboxScenePipeline: (sampleCount, depthFormat, colorFormat) =>
+      getOrBuildPipeline(
         skyboxScenePipelineSpec(sampleCount, depthFormat, colorFormat),
         provider,
         cache,
         modules,
-      ) as RenderPipeline;
-    },
-    skyboxBindGroupLayout: bindGroupLayout.value,
-    skyboxSampler: sampler,
-    skyboxRotationBuffer: rotationBuffer.value,
+      ) as RenderPipeline,
+    skyboxBindGroupLayout: bindGroupLayout,
+    skyboxSampler: createClampSampler(device, 'skybox-sampler', 'createSampler (skybox) succeeded'),
+    skyboxRotationBuffer: rotationBuffer,
   };
 }
 
-/** hdrp-ssao.wgsl @group(0); binding 4 is the prepass normal. */
 const SSAO_BGL_ENTRIES: readonly BindGroupLayoutEntry[] = [
-  { binding: 0, visibility: GPU_SHADER_STAGE_FRAGMENT, buffer: { type: 'uniform' } },
-  { binding: 1, visibility: GPU_SHADER_STAGE_FRAGMENT, buffer: { type: 'uniform' } },
-  {
-    binding: 2,
-    visibility: GPU_SHADER_STAGE_FRAGMENT,
-    texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-  },
-  {
-    binding: 3,
-    visibility: GPU_SHADER_STAGE_FRAGMENT,
-    sampler: { type: 'non-filtering' },
-  },
-  {
-    binding: 4,
-    visibility: GPU_SHADER_STAGE_FRAGMENT,
-    texture: { sampleType: 'uint', viewDimension: '2d' },
-  },
-  {
-    binding: 5,
-    visibility: GPU_SHADER_STAGE_FRAGMENT,
-    texture: { sampleType: 'depth', viewDimension: '2d' },
-  },
-  {
-    binding: 6,
-    visibility: GPU_SHADER_STAGE_FRAGMENT,
-    sampler: { type: 'non-filtering' },
-  },
-  {
-    binding: 7,
-    visibility: GPU_SHADER_STAGE_FRAGMENT,
-    texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-  },
-  {
-    binding: 8,
-    visibility: GPU_SHADER_STAGE_FRAGMENT,
-    // Shared with binding 3 (one sampler resource); both entries must
-    // declare the same sampler-type kind.
-    sampler: { type: 'non-filtering' },
-  },
+  bglBuf(0, STAGE_F),
+  { binding: 1, visibility: STAGE_F, buffer: { type: 'uniform' } },
+  bglTex(2, STAGE_F, 'unfilterable-float', '2d'),
+  bglSamp(3, STAGE_F, 'non-filtering'),
+  bglTex(4, STAGE_F, 'uint', '2d'),
+  bglTex(5, STAGE_F, 'depth', '2d'),
+  bglSamp(6, STAGE_F, 'non-filtering'),
+  bglTex(7, STAGE_F, 'unfilterable-float', '2d'),
+  bglSamp(8, STAGE_F, 'non-filtering'),
 ];
 
-/**
- * SSAO calculation and bilateral blur share the hdrp-ssao.wgsl layout and
- * module; distinct synthetic shader IDs keep their entry points in separate
- * cache keys. Packed normals use textureLoad; float noise and depth use
- * nearest sampling, so RGBA32F noise needs no float32-filterable feature.
- */
-function createSsaoPassResources(
+const aoNormalConstants = (layout: DeferredAoNormalLayout | undefined) =>
+  layout === 'standard-gbuffer/4'
+    ? STANDARD_GBUFFER_COMPACT_PIPELINE_CONSTANTS
+    : layout === 'standard-gbuffer/2'
+      ? STANDARD_GBUFFER_V2_PIPELINE_CONSTANTS
+      : undefined;
+
+export function createLegacySsaoResources(
   device: RhiDevice,
   provider: PipelineDeviceProvider,
   cache: PipelineCache,
   ssaoModule: NonNullable<EngineShaderModules['ssao']>,
   gbufferV2: boolean,
   compactGBuffer: boolean,
-): Pick<
-  FullscreenPassResources,
-  | 'ssaoCalcPipeline'
-  | 'ssaoBlurPipeline'
-  | 'ssaoBgl'
-  | 'ssaoDepthCalcPipeline'
-  | 'ssaoDepthBlurPipeline'
-  | 'ssaoDepthBgl'
-  | 'ssaoScreenPipeline'
-  | 'gtaoScreenComputePipeline'
-  | 'ssaoGBufferPipelines'
-> {
-  const bindGroupLayout = runShimSyncStep(
-    () => device.createBindGroupLayout({ label: 'ssao-bgl', entries: SSAO_BGL_ENTRIES }),
-    'webgpu-runtime-error',
-    'createBindGroupLayout(ssao) succeeded',
-    'check device.limits.maxBindGroupsPerPipelineLayout',
+): LegacySsaoResources {
+  const normalGroup = createShimBgl(device, 'ssao-bgl', SSAO_BGL_ENTRIES, 'ssao');
+  const normalLayout = createSinglePipelineLayout(
+    device,
+    'ssao-pl',
+    normalGroup,
+    'createPipelineLayout(ssao) succeeded',
+    'verify SSAO BindGroupLayout matches shader @group(2) bindings',
   );
-  if (!bindGroupLayout.ok) throw bindGroupLayout.error;
-  const baseModules = {
-    vertex: ssaoModule,
-    fragment: ssaoModule,
-    vertexEntryPoint: 'vs_ssao',
-    layout: createSinglePipelineLayout(
-      device,
-      'ssao-pl',
-      bindGroupLayout.value,
-      'createPipelineLayout(ssao) succeeded',
-      'verify SSAO BindGroupLayout matches shader @group(2) bindings',
-    ),
-  };
-  const calc = buildPipelineOrThrow(
-    fullscreenPipelineSpec('forgeax::post::ssao-calc', 'post-process', 'rgba8unorm', 1),
-    provider,
-    cache,
-    { ...baseModules, fragmentEntryPoint: 'fs_ssao_calc' },
-    'createRenderPipeline (ssao-calc fullscreen) failed; inspect gpuMessage',
-  );
-  const blur = buildPipelineOrThrow(
-    fullscreenPipelineSpec('forgeax::post::ssao-blur', 'post-process', 'r8unorm', 1),
-    provider,
-    cache,
-    { ...baseModules, fragmentEntryPoint: 'fs_ssao_blur' },
-    'createRenderPipeline (ssao-blur fullscreen) failed; inspect gpuMessage',
-  );
-  const gbufferPipelines = new Map<
-    DeferredAoNormalLayout,
-    { readonly calc: RenderPipeline; readonly blur: RenderPipeline }
-  >();
-  const ssaoGBufferPipelines = (layout: DeferredAoNormalLayout) => {
-    const compact = layout === 'standard-gbuffer/4';
-    if (compact ? !compactGBuffer : !gbufferV2) return undefined;
-    const existing = gbufferPipelines.get(layout);
-    if (existing !== undefined) return existing;
-    const build = (entry: string, format: 'rgba8unorm' | 'r8unorm') => {
+  const programs = (
+    layout: PipelineLayout,
+    group: BindGroupLayout,
+    depth: boolean,
+    deferred?: DeferredAoNormalLayout,
+  ): SsaoRasterPrograms => {
+    const build = (stage: 'calc' | 'blur') => {
+      const name = `ssao-${stage}${depth ? '-depth' : ''}`;
+      const entry = `fs_ssao_${stage}${depth ? '_depth' : ''}`;
+      const id =
+        deferred === undefined
+          ? name
+          : `${entry}-${deferred === 'standard-gbuffer/4' ? 'gbuffer-default' : 'gbuffer-v2'}`;
       const spec = fullscreenPipelineSpec(
-        `forgeax::post::${entry}-${compact ? 'gbuffer-default' : 'gbuffer-v2'}`,
+        `forgeax::post::${id}`,
         'post-process',
-        format,
+        stage === 'calc' ? 'rgba8unorm' : 'r8unorm',
         1,
       );
+      const constants = aoNormalConstants(deferred);
       return buildPipelineOrThrow(
-        {
-          ...spec,
-          shader: {
-            ...spec.shader,
-            constants: compact
-              ? STANDARD_GBUFFER_COMPACT_PIPELINE_CONSTANTS
-              : STANDARD_GBUFFER_V2_PIPELINE_CONSTANTS,
-          },
-        },
+        constants === undefined ? spec : { ...spec, shader: { ...spec.shader, constants } },
         provider,
         cache,
-        { ...baseModules, fragmentEntryPoint: entry },
-        `createRenderPipeline (${entry} ${layout}) failed`,
+        {
+          vertex: ssaoModule,
+          fragment: ssaoModule,
+          vertexEntryPoint: 'vs_ssao',
+          fragmentEntryPoint: entry,
+          layout,
+        },
+        deferred === undefined
+          ? `createRenderPipeline (${name} fullscreen) failed; inspect gpuMessage`
+          : `createRenderPipeline (${entry} ${deferred}) failed`,
       );
     };
-    const gbuffer = {
-      calc: build('fs_ssao_calc', 'rgba8unorm'),
-      blur: build('fs_ssao_blur', 'r8unorm'),
-    };
-    gbufferPipelines.set(layout, gbuffer);
-    return gbuffer;
+    return { layout: group, calc: build('calc'), blur: build('blur') };
   };
-  const depth = createSsaoDepthPipelines(device, provider, cache, ssaoModule);
+  const depthGroup = createBglOrThrow(device, {
+    label: 'ssao-depth-bgl',
+    entries: SSAO_BGL_ENTRIES.filter((entry) => entry.binding !== 4),
+  });
+  const depthLayout = createSinglePipelineLayout(
+    device,
+    'ssao-depth-pl',
+    depthGroup,
+    'createPipelineLayout(ssao-depth) succeeded',
+    'verify the depth-only SSAO layout matches the *_depth entries',
+  );
+  let compact: SsaoRasterPrograms | undefined;
+  let v2: SsaoRasterPrograms | undefined;
+  return {
+    normal: programs(normalLayout, normalGroup, false),
+    depth: programs(depthLayout, depthGroup, true),
+    gbuffer(layout) {
+      if (layout === 'standard-gbuffer/4') {
+        if (compactGBuffer) compact ??= programs(normalLayout, normalGroup, false, layout);
+        return compact;
+      }
+      if (gbufferV2) v2 ??= programs(normalLayout, normalGroup, false, layout);
+      return v2;
+    },
+  };
+}
+
+export function createSsaoScreenPrograms(
+  device: RhiDevice,
+  provider: PipelineDeviceProvider,
+  cache: PipelineCache,
+  readModule: () => NonNullable<EngineShaderModules['ssao']>,
+): Required<Pick<PerPassResources, 'ssaoScreenPipeline' | 'gtaoScreenComputePipeline'>> {
   const screenPrograms = new Map<
     string,
     ReturnType<NonNullable<PerPassResources['ssaoScreenPipeline']>>
@@ -706,66 +553,46 @@ function createSsaoPassResources(
     stage,
     normalLayout,
   ) => {
-    const spec = SSAO_SCREEN_PROGRAMS[stage];
     const key = `${stage}:${normalLayout ?? 'depth'}`;
-    const prior = screenPrograms.get(key);
-    if (prior !== undefined) return prior;
-    const layout = device
-      .createBindGroupLayout({
-        label: `ssao-${stage}-bgl`,
-        entries: spec.bindings.map((binding) => ({
-          binding,
-          visibility: GPU_SHADER_STAGE_FRAGMENT,
-          ...(binding === 14
-            ? { buffer: { type: 'uniform' as const } }
-            : {
-                texture: {
-                  sampleType:
-                    binding === 5
-                      ? ('depth' as const)
-                      : binding === 4 || binding === 20
-                        ? ('uint' as const)
-                        : ('unfilterable-float' as const),
-                  viewDimension: '2d' as const,
-                },
-              }),
-        })),
-      })
-      .unwrap();
-    const descriptor = fullscreenPipelineSpec(
-      `forgeax::post::ssao-${key}`,
-      'post-process',
-      spec.format,
-      1,
-    );
-    const constants =
-      normalLayout === 'standard-gbuffer/4'
-        ? STANDARD_GBUFFER_COMPACT_PIPELINE_CONSTANTS
-        : normalLayout === 'standard-gbuffer/2'
-          ? STANDARD_GBUFFER_V2_PIPELINE_CONSTANTS
-          : undefined;
-    const pipeline = buildPipelineOrThrow(
-      constants === undefined
-        ? descriptor
-        : { ...descriptor, shader: { ...descriptor.shader, constants } },
-      provider,
-      cache,
-      {
-        ...baseModules,
-        layout: createSinglePipelineLayout(
-          device,
-          `ssao-${stage}-pl`,
-          layout,
-          'SSAO Screen Pass',
-          'verify the SSAO input contract',
-        ),
-        fragmentEntryPoint: spec.entry,
-      },
-      `createRenderPipeline(ssao-${stage}) failed`,
-    );
-    const prepared = { layout, pipeline };
-    screenPrograms.set(key, prepared);
-    return prepared;
+    return getOrInit(screenPrograms, key, () => {
+      const spec = SSAO_SCREEN_PROGRAMS[stage];
+      const layout = device
+        .createBindGroupLayout({
+          label: `ssao-${stage}-bgl`,
+          entries: screenAoInputLayout(stage, STAGE_F),
+        })
+        .unwrap();
+      const descriptor = fullscreenPipelineSpec(
+        `forgeax::post::ssao-${key}`,
+        'post-process',
+        spec.format,
+        1,
+      );
+      const constants = aoNormalConstants(normalLayout);
+      const module = readModule();
+      const pipeline = buildPipelineOrThrow(
+        constants === undefined
+          ? descriptor
+          : { ...descriptor, shader: { ...descriptor.shader, constants } },
+        provider,
+        cache,
+        {
+          vertex: module,
+          fragment: module,
+          vertexEntryPoint: 'vs_ssao',
+          layout: createSinglePipelineLayout(
+            device,
+            `ssao-${stage}-pl`,
+            layout,
+            'SSAO Screen Pass',
+            'verify the SSAO input contract',
+          ),
+          fragmentEntryPoint: spec.entry,
+        },
+        `createRenderPipeline(ssao-${stage}) failed`,
+      );
+      return { layout, pipeline };
+    });
   };
   const gtaoComputePrograms = new Map<
     string,
@@ -775,191 +602,99 @@ function createSsaoPassResources(
     normalLayout,
   ) => {
     const key = normalLayout ?? 'depth';
-    const existing = gtaoComputePrograms.get(key);
-    if (existing !== undefined) return existing;
-    const normal = normalLayout !== undefined;
-    const bindings = SSAO_SCREEN_PROGRAMS[normal ? 'gtao-normal' : 'gtao-depth'].bindings;
-    const layout = device
-      .createBindGroupLayout({
-        label: `gtao-compute-${key}-bgl`,
-        entries: [
-          ...bindings.map((binding) => ({
-            binding,
-            visibility: GPU_SHADER_STAGE_COMPUTE,
-            ...(binding === 14
-              ? { buffer: { type: 'uniform' as const } }
-              : {
-                  texture: {
-                    sampleType:
-                      binding === 4
-                        ? ('uint' as const)
-                        : binding === 5
-                          ? ('depth' as const)
-                          : ('unfilterable-float' as const),
-                    viewDimension: '2d' as const,
-                  },
-                }),
-          })),
-          {
-            binding: 22,
-            visibility: GPU_SHADER_STAGE_COMPUTE,
-            storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+    return getOrInit(gtaoComputePrograms, key, () => {
+      const normal = normalLayout !== undefined;
+      const layout = device
+        .createBindGroupLayout({
+          label: `gtao-compute-${key}-bgl`,
+          entries: [
+            ...screenAoInputLayout(normal ? 'gtao-normal' : 'gtao-depth', STAGE_C),
+            bglStorageTex(22, STAGE_C, 'rgba8unorm', '2d', 'write-only'),
+          ],
+        })
+        .unwrap();
+      const constants = aoNormalConstants(normalLayout);
+      const pipeline = device
+        .createComputePipeline({
+          label: `standard-gtao-${key}`,
+          layout: createLayoutOrThrow(device, `gtao-compute-${key}-pl`, [layout]),
+          compute: {
+            module: readModule(),
+            entryPoint: normal ? 'cs_gtao_normal' : 'cs_gtao_depth',
+            ...(constants === undefined ? {} : { constants }),
           },
-        ],
-      })
-      .unwrap();
-    const pipelineLayout = device
-      .createPipelineLayout({
-        label: `gtao-compute-${key}-pl`,
-        bindGroupLayouts: [layout],
-      })
-      .unwrap();
-    const constants =
-      normalLayout === 'standard-gbuffer/4'
-        ? STANDARD_GBUFFER_COMPACT_PIPELINE_CONSTANTS
-        : normalLayout === 'standard-gbuffer/2'
-          ? STANDARD_GBUFFER_V2_PIPELINE_CONSTANTS
-          : undefined;
-    const pipeline = device
-      .createComputePipeline({
-        label: `standard-gtao-${key}`,
-        layout: pipelineLayout,
-        compute: {
-          module: ssaoModule,
-          entryPoint: normal ? 'cs_gtao_normal' : 'cs_gtao_depth',
-          ...(constants === undefined ? {} : { constants }),
-        },
-      })
-      .unwrap();
-    const prepared = { layout, pipeline };
-    gtaoComputePrograms.set(key, prepared);
-    return prepared;
+        })
+        .unwrap();
+      return { layout, pipeline };
+    });
   };
-  return {
-    ssaoGBufferPipelines: gbufferV2 || compactGBuffer ? ssaoGBufferPipelines : undefined,
-    ssaoCalcPipeline: calc,
-    ssaoBlurPipeline: blur,
-    ssaoBgl: bindGroupLayout.value,
-    ...depth,
-    ssaoScreenPipeline,
-    gtaoScreenComputePipeline,
-  };
+  return { ssaoScreenPipeline, gtaoScreenComputePipeline };
 }
 
-/**
- * Depth-only prepass AO: the *_depth entries reconstruct normals from depth and
- * never declare gbuffer_normal, so their layout omits binding 4.
- */
-function createSsaoDepthPipelines(
+export function createLegacyGtaoResources(
   device: RhiDevice,
-  provider: PipelineDeviceProvider,
-  cache: PipelineCache,
-  ssaoModule: NonNullable<EngineShaderModules['ssao']>,
-): Pick<
-  FullscreenPassResources,
-  'ssaoDepthCalcPipeline' | 'ssaoDepthBlurPipeline' | 'ssaoDepthBgl'
-> {
-  const bindGroupLayout = device.createBindGroupLayout({
-    label: 'ssao-depth-bgl',
-    entries: SSAO_BGL_ENTRIES.filter((entry) => entry.binding !== 4),
-  });
-  if (!bindGroupLayout.ok) throw bindGroupLayout.error;
-  const modules = {
-    vertex: ssaoModule,
-    fragment: ssaoModule,
-    vertexEntryPoint: 'vs_ssao',
-    layout: createSinglePipelineLayout(
-      device,
-      'ssao-depth-pl',
-      bindGroupLayout.value,
-      'createPipelineLayout(ssao-depth) succeeded',
-      'verify the depth-only SSAO layout matches the *_depth entries',
-    ),
-  };
-  return {
-    ssaoDepthCalcPipeline: buildPipelineOrThrow(
-      fullscreenPipelineSpec('forgeax::post::ssao-calc-depth', 'post-process', 'rgba8unorm', 1),
-      provider,
-      cache,
-      { ...modules, fragmentEntryPoint: 'fs_ssao_calc_depth' },
-      'createRenderPipeline (ssao-calc-depth fullscreen) failed; inspect gpuMessage',
-    ),
-    ssaoDepthBlurPipeline: buildPipelineOrThrow(
-      fullscreenPipelineSpec('forgeax::post::ssao-blur-depth', 'post-process', 'r8unorm', 1),
-      provider,
-      cache,
-      { ...modules, fragmentEntryPoint: 'fs_ssao_blur_depth' },
-      'createRenderPipeline (ssao-blur-depth fullscreen) failed; inspect gpuMessage',
-    ),
-    ssaoDepthBgl: bindGroupLayout.value,
-  };
-}
-
-function createGtaoComputeResources(
-  device: RhiDevice,
-  module: NonNullable<EngineShaderModules['gtaoCompute']>,
+  module: ShaderModule,
   gbufferV2: boolean,
-): Pick<
-  FullscreenPassResources,
-  'gtaoComputePipeline' | 'gtaoComputeBgl' | 'gtaoGBufferComputePipeline'
-> {
-  const layout = device.createBindGroupLayout({
+): LegacyGtaoResources {
+  const layout = createBglOrThrow(device, {
     label: 'gtao-compute-bgl',
     entries: [
-      { binding: 0, visibility: GPU_SHADER_STAGE_COMPUTE, buffer: { type: 'uniform' } },
-      {
-        binding: 4,
-        visibility: GPU_SHADER_STAGE_COMPUTE,
-        texture: { sampleType: 'uint', viewDimension: '2d' },
-      },
-      {
-        binding: 5,
-        visibility: GPU_SHADER_STAGE_COMPUTE,
-        texture: { sampleType: 'depth', viewDimension: '2d' },
-      },
-      {
-        binding: 9,
-        visibility: GPU_SHADER_STAGE_COMPUTE,
-        storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
-      },
+      bglBuf(0, STAGE_C),
+      bglTex(4, STAGE_C, 'uint', '2d'),
+      bglTex(5, STAGE_C, 'depth', '2d'),
+      bglStorageTex(9, STAGE_C, 'rgba8unorm', '2d', 'write-only'),
     ],
   });
-  if (!layout.ok) throw layout.error;
-  const pipelineLayout = device.createPipelineLayout({
-    label: 'gtao-compute-pipeline-layout',
-    bindGroupLayouts: [layout.value],
-  });
-  if (!pipelineLayout.ok) throw pipelineLayout.error;
-  const pipeline = device.createComputePipeline({
-    label: 'gtao-raw-compute',
-    layout: pipelineLayout.value,
-    compute: { module, entryPoint: 'cs_gtao_calc' },
-  });
-  if (!pipeline.ok) throw pipeline.error;
+  const pipelineLayout = createLayoutOrThrow(device, 'gtao-compute-pipeline-layout', [layout]);
+  const pipeline = device
+    .createComputePipeline({
+      label: 'gtao-raw-compute',
+      layout: pipelineLayout,
+      compute: { module, entryPoint: 'cs_gtao_calc' },
+    })
+    .unwrap();
   let gbuffer: ComputePipeline | undefined;
   return {
-    gtaoComputePipeline: pipeline.value,
-    gtaoComputeBgl: layout.value,
-    gtaoGBufferComputePipeline: gbufferV2
+    pipeline,
+    layout,
+    gbuffer: gbufferV2
       ? () => {
-          gbuffer ??= device
-            .createComputePipeline({
-              label: 'gtao-raw-compute-gbuffer-v2',
-              layout: pipelineLayout.value,
-              compute: {
-                module,
-                entryPoint: 'cs_gtao_calc',
-                constants: STANDARD_GBUFFER_V2_PIPELINE_CONSTANTS,
-              },
-            })
-            .unwrap();
+          if (gbuffer === undefined) {
+            gbuffer = device
+              .createComputePipeline({
+                label: 'gtao-raw-compute-gbuffer-v2',
+                layout: pipelineLayout,
+                compute: {
+                  module,
+                  entryPoint: 'cs_gtao_calc',
+                  constants: STANDARD_GBUFFER_V2_PIPELINE_CONSTANTS,
+                },
+              })
+              .unwrap();
+          }
           return gbuffer;
         }
       : undefined,
   };
 }
 
-/** FXAA, skybox and SSAO pipelines for each compiled module, in that order. */
+function passResource<T>(
+  read: (() => ShaderModule) | undefined,
+  build: (module: ShaderModule) => T,
+  eager: boolean,
+) {
+  if (read === undefined) return undefined;
+  if (eager) {
+    const resources = build(read());
+    return () => resources;
+  }
+  let resources: T | undefined;
+  return () => {
+    if (resources === undefined) resources = build(read());
+    return resources;
+  };
+}
+
 export function createFullscreenPassResources(
   device: RhiDevice,
   provider: PipelineDeviceProvider,
@@ -967,52 +702,54 @@ export function createFullscreenPassResources(
   modules: EngineShaderModules,
   fxaaColorFormat: PipelineSpec['attachments']['colorFormats'][number],
   createPersistentBuffer: RhiDevice['createBuffer'],
-): FullscreenPassResources {
-  const empty = emptyFullscreenPassResources();
-  const fxaa =
-    modules.fxaa === null
-      ? empty
-      : createFxaaPassResources(device, provider, cache, modules.fxaa, fxaaColorFormat);
-  const skybox =
-    modules.skybox === null
-      ? empty
-      : createSkyboxPassResources(device, provider, cache, modules.skybox, createPersistentBuffer);
-  const ssao =
-    modules.ssao === null
-      ? empty
-      : createSsaoPassResources(
-          device,
-          provider,
-          cache,
-          modules.ssao,
-          modules.ssaoGBufferV2 === true,
-          modules.ssaoCompactGBuffer === true,
-        );
-  const gtaoCompute =
-    modules.gtaoCompute === null
-      ? empty
-      : createGtaoComputeResources(device, modules.gtaoCompute, modules.gtaoGBufferV2 === true);
+  compile?: (source: string, label: string) => ShaderModule,
+  seed?: SeedShaderModule,
+) {
+  const entries = modules.fullscreenOnDemand;
+  function moduleReader(key: keyof NonNullable<typeof entries>, label: string) {
+    const compiled = modules[key];
+    if (compiled !== null) return () => compiled;
+    const entry = entries?.[key];
+    if (entry === undefined || compile === undefined) return undefined;
+    return () => {
+      if (modules[key] === null) modules[key] = compile(entry.wgsl, label);
+      const module = modules[key];
+      if (key === 'fxaa') seed?.(postProcessShaderModuleLabel(entry.wgsl), module, entry.wgsl);
+      return module;
+    };
+  }
+  const ssao = moduleReader('ssao', 'hdrp-ssao');
+  const prepareBloomModules =
+    entries === undefined || compile === undefined
+      ? undefined
+      : () => {
+          const bloomPairs: readonly [
+            'bloomHorizontal' | 'bloomVertical' | 'bloomComposite',
+            string,
+          ][] = [
+            ['bloomHorizontal', 'bloom-horizontal'],
+            ['bloomVertical', 'bloom-vertical'],
+            ['bloomComposite', 'bloom-composite'],
+          ];
+          for (const [key, label] of bloomPairs) {
+            const entry = entries[key];
+            if (entry !== undefined && modules[key] === null)
+              modules[key] = compile(entry.wgsl, label);
+          }
+        };
   return {
-    fxaaPipeline: fxaa.fxaaPipeline,
-    fxaaBindGroupLayout: fxaa.fxaaBindGroupLayout,
-    fxaaSampler: fxaa.fxaaSampler,
-    skyboxPipeline: skybox.skyboxPipeline,
-    skyboxPipelineMsaa: skybox.skyboxPipelineMsaa,
-    skyboxScenePipeline: skybox.skyboxScenePipeline,
-    skyboxBindGroupLayout: skybox.skyboxBindGroupLayout,
-    skyboxSampler: skybox.skyboxSampler,
-    skyboxRotationBuffer: skybox.skyboxRotationBuffer,
-    ssaoGBufferPipelines: ssao.ssaoGBufferPipelines,
-    gtaoGBufferComputePipeline: gtaoCompute.gtaoGBufferComputePipeline,
-    ssaoCalcPipeline: ssao.ssaoCalcPipeline,
-    ssaoBlurPipeline: ssao.ssaoBlurPipeline,
-    ssaoBgl: ssao.ssaoBgl,
-    gtaoComputePipeline: gtaoCompute.gtaoComputePipeline,
-    gtaoComputeBgl: gtaoCompute.gtaoComputeBgl,
-    ssaoDepthCalcPipeline: ssao.ssaoDepthCalcPipeline,
-    ssaoDepthBlurPipeline: ssao.ssaoDepthBlurPipeline,
-    ssaoDepthBgl: ssao.ssaoDepthBgl,
-    ssaoScreenPipeline: ssao.ssaoScreenPipeline,
-    gtaoScreenComputePipeline: ssao.gtaoScreenComputePipeline,
+    getFxaaResources: passResource(
+      moduleReader('fxaa', 'fxaa'),
+      (module) => createFxaaPassResources(device, provider, cache, module, fxaaColorFormat),
+      modules.fxaa !== null,
+    ),
+    getSkyboxResources: passResource(
+      moduleReader('skybox', 'skybox'),
+      (module) =>
+        createSkyboxPassResources(device, provider, cache, module, createPersistentBuffer),
+      modules.skybox !== null,
+    ),
+    prepareBloomModules,
+    ...(ssao === undefined ? {} : createSsaoScreenPrograms(device, provider, cache, ssao)),
   };
 }

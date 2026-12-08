@@ -12,6 +12,7 @@ import {
 } from '@forgeax/engine-rhi';
 import { AUTO_EXPOSURE_METER_WGSL } from '@forgeax/engine-shader';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { bgBuf, bglBuf, bglTex, bgView, STAGE_C, STAGE_F } from '../../../assembly/bgl-helpers';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
   GPU_BUFFER_USAGE_COPY_SRC,
@@ -19,7 +20,11 @@ import {
   GPU_BUFFER_USAGE_UNIFORM,
 } from '../../../gpu-usage';
 import type { _InternalRenderPipelineContext } from '../../../record/render-context';
-import type { RenderPipelineFrame, RenderPipelineTarget } from '../../../render-pipeline';
+import type {
+  RenderPipelineBuildContext,
+  RenderPipelineFrame,
+  RenderPipelineTarget,
+} from '../../../render-pipeline';
 import { addStandardColorStagePass } from '../color-transform';
 import {
   AUTO_EXPOSURE_FUSED_GRAPH_PASS,
@@ -76,20 +81,13 @@ export interface AutoExposureGraphProjection {
   readonly height: number;
 }
 
-const COMPUTE_VISIBILITY = 4;
-
 function createBuffer(
   device: RhiDevice,
   label: string,
   size: number,
   usage = GPU_BUFFER_USAGE_STORAGE,
 ): Result<Buffer, unknown> {
-  return device.createBuffer({
-    label,
-    size,
-    usage,
-    mappedAtCreation: false,
-  });
+  return device.createBuffer({ label, size, usage, mappedAtCreation: false });
 }
 
 /** Allocate the one device-scoped auto-exposure resource set. */
@@ -101,69 +99,47 @@ export function createAutoExposureGpuResources(
     : 'fragment',
 ): Result<AutoExposureGpuResources, unknown> {
   const unavailable = autoExposureCapabilityFailure(device.caps, generation);
-  const bufferUsage = execution === 'compute' ? GPU_BUFFER_USAGE_STORAGE : GPU_BUFFER_USAGE_UNIFORM;
   if (unavailable !== undefined) return err(unavailable);
-  const histogram = createBuffer(
-    device,
-    'standard-auto-exposure-histogram',
-    AUTO_EXPOSURE_HISTOGRAM_BYTES,
-    bufferUsage | GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST,
-  );
+  const bufferUsage = execution === 'compute' ? GPU_BUFFER_USAGE_STORAGE : GPU_BUFFER_USAGE_UNIFORM;
+  const copy = GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST;
+  const allocated: Buffer[] = [];
+  const cleanup = () => {
+    for (const buf of allocated) device.destroyBuffer(buf);
+  };
+  const alloc = (label: string, size: number, extra = 0) => {
+    const res = createBuffer(device, label, size, bufferUsage | copy | extra);
+    if (res.ok) allocated.push(res.value);
+    else cleanup();
+    return res;
+  };
+  const histogram = alloc('standard-auto-exposure-histogram', AUTO_EXPOSURE_HISTOGRAM_BYTES);
   if (!histogram.ok) return histogram;
-  const state = createBuffer(
-    device,
+  const state = alloc(
     'standard-auto-exposure-state',
     AUTO_EXPOSURE_STATE_BYTES,
-    bufferUsage | GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST,
+    GPU_BUFFER_USAGE_UNIFORM,
   );
-  if (!state.ok) {
-    device.destroyBuffer(histogram.value);
-    return state;
-  }
-  // The first adapt dispatch reads the previous accepted GPU state.  Seed it
-  // once at allocation time so an uninitialized storage buffer can never be
-  // mistaken for a valid prior generation.  This is initialization metadata,
-  // not a per-frame exposure readback or result upload.
+  if (!state.ok) return state;
   const initialized = device.queue.writeBuffer(
     state.value,
     0,
     new Uint8Array(AUTO_EXPOSURE_STATE_BYTES),
   );
   if (!initialized.ok) {
-    device.destroyBuffer(histogram.value);
-    device.destroyBuffer(state.value);
+    cleanup();
     return initialized;
   }
-  const candidate = createBuffer(
-    device,
+  const candidate = alloc(
     'standard-auto-exposure-candidate',
     AUTO_EXPOSURE_CANDIDATE_BYTES,
-    bufferUsage | GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST,
+    GPU_BUFFER_USAGE_UNIFORM,
   );
-  if (!candidate.ok) {
-    device.destroyBuffer(histogram.value);
-    device.destroyBuffer(state.value);
-    return candidate;
-  }
-  const parameters = createBuffer(
-    device,
-    'standard-auto-exposure-parameters',
-    AUTO_EXPOSURE_PARAMETERS_BYTES,
-    bufferUsage | GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST,
-  );
-  if (!parameters.ok) {
-    device.destroyBuffer(histogram.value);
-    device.destroyBuffer(state.value);
-    device.destroyBuffer(candidate.value);
-    return parameters;
-  }
+  if (!candidate.ok) return candidate;
+  const parameters = alloc('standard-auto-exposure-parameters', AUTO_EXPOSURE_PARAMETERS_BYTES);
+  if (!parameters.ok) return parameters;
   return ok({
     execution,
-    history: {
-      submittedSerial: 0,
-      completedSerial: 0,
-      retired: false,
-    },
+    history: { submittedSerial: 0, completedSerial: 0, retired: false },
     histogram: histogram.value,
     state: state.value,
     candidate: candidate.value,
@@ -198,11 +174,10 @@ export function writeAutoExposureParameters(
   const { history } = resources;
   if (history.retired)
     return err(
-      new RhiError({
-        code: 'rhi-not-available',
-        expected: 'an active auto-exposure device generation',
-        hint: 'recover the renderer before submitting another frame',
-      }),
+      RhiError.unavailable(
+        'an active auto-exposure device generation',
+        'recover the renderer before submitting another frame',
+      ),
     );
 
   const previous = history.submitted;
@@ -244,6 +219,16 @@ export function writeAutoExposureParameters(
 
 export function abortAutoExposureGpuFrame(resources: AutoExposureGpuResources): void {
   resources.history.pending = undefined;
+}
+
+/** Whether `state.x` holds an adapted linear exposure for the current history revision. */
+export function hasValidAutoExposureState(
+  resources: AutoExposureGpuResources | undefined,
+): boolean {
+  if (resources === undefined || resources.history.retired) return false;
+  const { submitted, pending } = resources.history;
+  if (submitted === undefined) return false;
+  return pending === undefined || pending.revision === submitted.revision;
 }
 
 /** Chain GPU history in queue submission order and publish the receipt on completion. */
@@ -288,10 +273,13 @@ export function retireAutoExposureGpuResources(resources: AutoExposureGpuResourc
   history.retired = true;
   history.retiring = true;
   const release = () => {
-    resources.device.destroyBuffer(resources.histogram);
-    resources.device.destroyBuffer(resources.state);
-    resources.device.destroyBuffer(resources.candidate);
-    resources.device.destroyBuffer(resources.parameters);
+    for (const buf of [
+      resources.histogram,
+      resources.state,
+      resources.candidate,
+      resources.parameters,
+    ])
+      resources.device.destroyBuffer(buf);
   };
   void resources.device.queue.onSubmittedWorkDone().then(release, release);
 }
@@ -311,41 +299,23 @@ export function importAutoExposureGraphResources(
     if (resources === undefined) throw new Error('auto-exposure GPU resources were not prepared');
     return resources;
   };
-  const histogram = graph.importBuffer(
-    'standard-auto-exposure-histogram',
-    {
-      size: AUTO_EXPOSURE_HISTOGRAM_BYTES,
-      usage,
-    },
-    (frame) => resolve(frame).histogram,
-  );
+  const imp = (
+    suffix: 'histogram' | 'state' | 'candidate' | 'parameters',
+    size: number,
+    extra = 0,
+  ) =>
+    graph.importBuffer(
+      `standard-auto-exposure-${suffix}`,
+      { size, usage: usage | extra },
+      (frame) => resolve(frame)[suffix],
+    );
+  const histogram = imp('histogram', AUTO_EXPOSURE_HISTOGRAM_BYTES);
   if (!histogram.ok) return histogram;
-  const state = graph.importBuffer(
-    'standard-auto-exposure-state',
-    {
-      size: AUTO_EXPOSURE_STATE_BYTES,
-      usage: usage | GPU_BUFFER_USAGE_UNIFORM,
-    },
-    (frame) => resolve(frame).state,
-  );
+  const state = imp('state', AUTO_EXPOSURE_STATE_BYTES, GPU_BUFFER_USAGE_UNIFORM);
   if (!state.ok) return state;
-  const candidate = graph.importBuffer(
-    'standard-auto-exposure-candidate',
-    {
-      size: AUTO_EXPOSURE_CANDIDATE_BYTES,
-      usage: usage | GPU_BUFFER_USAGE_UNIFORM,
-    },
-    (frame) => resolve(frame).candidate,
-  );
+  const candidate = imp('candidate', AUTO_EXPOSURE_CANDIDATE_BYTES, GPU_BUFFER_USAGE_UNIFORM);
   if (!candidate.ok) return candidate;
-  const parameters = graph.importBuffer(
-    'standard-auto-exposure-parameters',
-    {
-      size: AUTO_EXPOSURE_PARAMETERS_BYTES,
-      usage,
-    },
-    (frame) => resolve(frame).parameters,
-  );
+  const parameters = imp('parameters', AUTO_EXPOSURE_PARAMETERS_BYTES);
   if (!parameters.ok) return parameters;
   return ok({
     execution,
@@ -369,58 +339,39 @@ function createAutoExposureMeterState(
 ): AutoExposureMeterState {
   const factory = resolveAutoExposureShaderModuleFactory(frame.runtime);
   if (factory === undefined) throw new Error('auto-exposure meter shader factory unavailable');
-  const module = factory.createShaderModule({
-    code: AUTO_EXPOSURE_METER_WGSL,
-    label: 'auto_exposure_meter',
-  });
-  if (!module.ok) throw module.error;
-  const layout = frame.runtime.device.createBindGroupLayout({
-    entries: [
-      {
-        binding: 0,
-        visibility: COMPUTE_VISIBILITY,
-        texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-      },
-      { binding: 1, visibility: COMPUTE_VISIBILITY, buffer: { type: 'storage' } },
-      { binding: 2, visibility: COMPUTE_VISIBILITY, buffer: { type: 'storage' } },
-      { binding: 3, visibility: COMPUTE_VISIBILITY, buffer: { type: 'storage' } },
-      { binding: 4, visibility: COMPUTE_VISIBILITY, buffer: { type: 'read-only-storage' } },
-    ],
-  });
-  if (!layout.ok) throw layout.error;
-  const pipelineLayout = frame.runtime.device.createPipelineLayout({
-    label: 'auto_exposure_meter.layout',
-    bindGroupLayouts: [layout.value],
-  });
-  if (!pipelineLayout.ok) throw pipelineLayout.error;
-  const createPipeline = (label: string, entryPoint: string): ComputePipeline => {
-    const pipeline = frame.runtime.device.createComputePipeline({
-      label,
-      layout: pipelineLayout.value,
-      compute: { module: module.value, entryPoint },
-    });
-    if (!pipeline.ok) throw pipeline.error;
-    return pipeline.value;
-  };
+  const module = factory
+    .createShaderModule({ code: AUTO_EXPOSURE_METER_WGSL, label: 'auto_exposure_meter' })
+    .unwrap();
+  const layout = frame.runtime.device
+    .createBindGroupLayout({
+      entries: [
+        bglTex(0, STAGE_C, 'unfilterable-float'),
+        bglBuf(1, STAGE_C, 'storage'),
+        bglBuf(2, STAGE_C, 'storage'),
+        bglBuf(3, STAGE_C, 'storage'),
+        bglBuf(4, STAGE_C, 'read-only-storage'),
+      ],
+    })
+    .unwrap();
+  const pipelineLayout = frame.runtime.device
+    .createPipelineLayout({ label: 'auto_exposure_meter.layout', bindGroupLayouts: [layout] })
+    .unwrap();
+  const createPipeline = (label: string, entryPoint: string): ComputePipeline =>
+    frame.runtime.device
+      .createComputePipeline({ label, layout: pipelineLayout, compute: { module, entryPoint } })
+      .unwrap();
   const histogram = halfResolution ? 'auto_exposure_histogram_half' : 'auto_exposure_histogram';
   return {
-    layout: layout.value,
+    layout,
     clearPipeline: createPipeline('auto_exposure_clear', 'auto_exposure_clear'),
     histogramPipeline: createPipeline(histogram, histogram),
     adaptPipeline: createPipeline('auto_exposure_adapt', 'auto_exposure_adapt'),
   };
 }
 
-/**
- * Add the real same-frame clear -> histogram -> adapt producer chain.
- *
- * The three logical stages are three ordered dispatches in one real compute
- * pass. Clear and adapt use one workgroup each; histogram uses the fixed
- * 32-workgroup cohort. The pass remains the timing interval, so no marker,
- * native copy boundary, or CPU histogram transfer is introduced.
- */
+/** Add the same-frame clear -> histogram -> adapt compute pass chain. */
 export function addAutoExposureGraphPasses(
-  context: import('../../../render-pipeline').RenderPipelineBuildContext<RenderPipelineFrame>,
+  context: RenderPipelineBuildContext<RenderPipelineFrame>,
   projection: AutoExposureGraphProjection,
 ): Result<void, RenderGraphError> {
   if (projection.resources.execution === 'fragment')
@@ -429,9 +380,6 @@ export function addAutoExposureGraphPasses(
   const meter = context.graph.addComputePass(AUTO_EXPOSURE_FUSED_GRAPH_PASS, {
     accesses: [
       { resource: projection.source.view, usage: 'sampled-read' },
-      // The clear dispatch initializes the histogram before the histogram
-      // dispatch reads/writes it. `storage-write` keeps graph validation from
-      // requiring an external initializer while the binding remains read/write.
       { resource: projection.resources.histogram, usage: 'storage-write' },
       { resource: projection.resources.state, usage: 'storage-read' },
       { resource: projection.resources.candidate, usage: 'storage-write' },
@@ -439,40 +387,19 @@ export function addAutoExposureGraphPasses(
     ],
     encodeDirect: (pass, frame, resources) => {
       meterState ??= createAutoExposureMeterState(frame, projection.halfResolution === true);
-      const source = resources.textureView(projection.source.view);
-      const histogramBuffer = resources.buffer(projection.resources.histogram);
-      const state = resources.buffer(projection.resources.state);
-      const candidate = resources.buffer(projection.resources.candidate);
-      const parameters = resources.buffer(projection.resources.parameters);
-      if (!source.ok) throw source.error;
-      if (!histogramBuffer.ok) throw histogramBuffer.error;
-      if (!state.ok) throw state.error;
-      if (!candidate.ok) throw candidate.error;
-      if (!parameters.ok) throw parameters.error;
-      const bindings = frame.runtime.device.createBindGroup({
-        layout: meterState.layout,
-        entries: [
-          { binding: 0, resource: { kind: 'textureView', value: source.value } },
-          {
-            binding: 1,
-            resource: { kind: 'buffer', value: { buffer: histogramBuffer.value } },
-          },
-          {
-            binding: 2,
-            resource: { kind: 'buffer', value: { buffer: state.value } },
-          },
-          {
-            binding: 3,
-            resource: { kind: 'buffer', value: { buffer: candidate.value } },
-          },
-          {
-            binding: 4,
-            resource: { kind: 'buffer', value: { buffer: parameters.value } },
-          },
-        ],
-      });
-      if (!bindings.ok) throw bindings.error;
-      pass.setBindGroup(0, bindings.value);
+      const bindings = frame.runtime.device
+        .createBindGroup({
+          layout: meterState.layout,
+          entries: [
+            bgView(0, resources.textureView(projection.source.view).unwrap()),
+            bgBuf(1, resources.buffer(projection.resources.histogram).unwrap()),
+            bgBuf(2, resources.buffer(projection.resources.state).unwrap()),
+            bgBuf(3, resources.buffer(projection.resources.candidate).unwrap()),
+            bgBuf(4, resources.buffer(projection.resources.parameters).unwrap()),
+          ],
+        })
+        .unwrap();
+      pass.setBindGroup(0, bindings);
       pass.setPipeline(meterState.clearPipeline);
       pass.dispatchWorkgroups(1, 1, 1);
       pass.setPipeline(meterState.histogramPipeline);
@@ -529,7 +456,7 @@ ${hasGlare ? '@group(0) @binding(3) var glare: texture_2d<f32>;' : ''}
 
 /** Consume the same-frame adaptation candidate in the linear HDR domain. */
 export function addAutoExposureExposurePass(
-  context: import('../../../render-pipeline').RenderPipelineBuildContext<RenderPipelineFrame>,
+  context: RenderPipelineBuildContext<RenderPipelineFrame>,
   input: RenderPipelineTarget,
   output: RenderPipelineTarget,
   resources: AutoExposureGraphResources | undefined,
@@ -559,32 +486,25 @@ export function addAutoExposureExposurePass(
             },
           ],
           bind: (device, graphResources) => {
-            if (candidateLayout === undefined) {
-              const created = device.createBindGroupLayout({
+            candidateLayout ??= device
+              .createBindGroupLayout({
                 label: 'standard-exposure-white-balance.candidate.bgl',
                 entries: [
-                  {
-                    binding: 0,
-                    visibility: 2,
-                    buffer: {
-                      type: resources.execution === 'fragment' ? 'uniform' : 'read-only-storage',
-                    },
-                  },
+                  bglBuf(
+                    0,
+                    STAGE_F,
+                    resources.execution === 'fragment' ? 'uniform' : 'read-only-storage',
+                  ),
                 ],
-              });
-              if (!created.ok) throw created.error;
-              candidateLayout = created.value;
-            }
-            const candidate = graphResources.buffer(resources.candidate);
-            if (!candidate.ok) throw candidate.error;
-            const bindGroup = device.createBindGroup({
-              layout: candidateLayout,
-              entries: [
-                { binding: 0, resource: { kind: 'buffer', value: { buffer: candidate.value } } },
-              ],
-            });
-            if (!bindGroup.ok) throw bindGroup.error;
-            return { layout: candidateLayout, bindGroup: bindGroup.value };
+              })
+              .unwrap();
+            const bindGroup = device
+              .createBindGroup({
+                layout: candidateLayout,
+                entries: [bgBuf(0, graphResources.buffer(resources.candidate).unwrap())],
+              })
+              .unwrap();
+            return { layout: candidateLayout, bindGroup };
           },
         },
     glare,

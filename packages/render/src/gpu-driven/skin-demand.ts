@@ -39,11 +39,10 @@ export function skinDemandLayout(
 ): SkinDemandLayout {
   for (const value of [candidateCapacity, jointCapacity, visiblePrefixBytes])
     if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff)
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'finite u32 Skin demand capacities',
-        hint: 'derive capacity from the fixed input root and actual task extent',
-      });
+      throw RhiError.invalidDescriptor(
+        'finite u32 Skin demand capacities',
+        'derive capacity from the fixed input root and actual task extent',
+      );
   const candidates = powerOfTwo(candidateCapacity);
   const rosterCapacity = powerOfTwo(Math.min(candidateCapacity, jointCapacity));
   const hashCapacity = rosterCapacity * 2;
@@ -91,11 +90,10 @@ export function writeSkinDemandConstants(
     candidateCount < 0 ||
     candidateCount > layout.candidateCapacity
   )
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'Skin candidates fit the admitted task roster',
-      hint: 'derive constants and buffers from the same fixed task',
-    });
+    throw RhiError.invalidDescriptor(
+      'Skin candidates fit the admitted task roster',
+      'derive constants and buffers from the same fixed task',
+    );
   if (
     !u32(currentRoot) ||
     !u32(previousRoot) ||
@@ -108,23 +106,20 @@ export function writeSkinDemandConstants(
     maxWorkgroups > 65535 ||
     layout.rosterCapacity > maxWorkgroups * maxWorkgroups
   )
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected:
-        'u32 Skin task roots, offsets and a device-qualified two-dimensional dispatch extent',
-      hint: 'keep the owning source root and physical task buffers retained',
-    });
+    throw RhiError.invalidDescriptor(
+      'u32 Skin task roots, offsets and a device-qualified two-dimensional dispatch extent',
+      'keep the owning source root and physical task buffers retained',
+    );
   if (
     !Number.isSafeInteger(offset) ||
     offset < 0 ||
     offset % 4 !== 0 ||
     offset + 48 > out.byteLength
   )
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'one aligned 48-byte Skin demand constant window',
-      hint: 'reserve constants with the existing view uniform owner',
-    });
+    throw RhiError.invalidDescriptor(
+      'one aligned 48-byte Skin demand constant window',
+      'reserve constants with the existing view uniform owner',
+    );
   out.setUint32(offset, currentRoot, true);
   out.setUint32(offset + 4, previousRoot, true);
   out.setUint32(offset + 8, candidateCount, true);

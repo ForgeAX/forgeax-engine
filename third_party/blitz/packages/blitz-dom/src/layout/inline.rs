@@ -616,6 +616,10 @@ impl LayoutPassState<'_> {
             return LayoutOutput::from_outer_size(clamped_size);
         }
 
+        if inputs.run_mode == RunMode::ComputeSize {
+            self.invalidate_retained_layout(node_id);
+        }
+
         #[cfg(not(feature = "floats"))]
         {
             inline_layout.layout.break_all_lines(Some(width));

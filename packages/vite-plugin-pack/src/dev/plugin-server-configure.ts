@@ -13,9 +13,12 @@ import {
 } from '@forgeax/engine-pack/build';
 import type { CatalogDelta, CatalogDiagnostic, RuntimeAssetBinding } from '@forgeax/engine-types';
 import { resolvePackBuildInputs } from '../build-inputs.js';
-import { createPluginPackFailure, projectFailureCause } from '../errors.js';
+import {
+  createPluginPackFailure,
+  projectFailureCause,
+  type projectRuntimeDiagnostics,
+} from '../errors.js';
 import { CATALOG_DELTA_EVENT } from '../plugin-contract.js';
-import type { projectRuntimeDiagnostics } from '../runtime-diagnostics.js';
 import { structuredPluginError } from '../structured-plugin-error.js';
 import { createDevSession, type DevSession } from './dev-session.js';
 import type { MiddlewareDispatcher } from './dispatcher.js';

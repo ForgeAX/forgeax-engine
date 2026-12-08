@@ -81,7 +81,7 @@ it('counts an override subsurface profile and follows its later accepted version
     material(9, {
       surfaceModel: 'standard',
       deferredPass: true,
-      paramSnapshot: { subsurfaceRadius: [1, 0.5, 0.25], subsurfaceWeight: 1 },
+      paramSnapshot: { profileShapeMm: [1, 0.5, 0.25], scatterMask: 1 },
     }),
   );
   const meshes = new MeshFrame().with(
@@ -103,7 +103,7 @@ it('counts an override subsurface profile and follows its later accepted version
   expect(selection.demand).toHaveLength(1);
   skin.adopt({
     ...skin.snapshot,
-    paramSnapshot: { subsurfaceRadius: [0, 0, 0], subsurfaceWeight: 0 },
+    paramSnapshot: { profileShapeMm: [0, 0, 0], scatterMask: 0 },
   });
   selection.adopt(frame.with(skin));
   expect(selection.demand).toBe(0);

@@ -163,12 +163,37 @@ describe('standard ScriptablePack output producers', () => {
       },
     });
   });
+  it.each([
+    'cloth',
+    'soft-body',
+  ] as const)('publishes the display mesh dependency of %s', async (kind) => {
+    const meshGuid = AssetGuid.format(MESH_GUID);
+    const common = {
+      version: 1 as const,
+      meshGuid,
+      meshSignature: '0'.repeat(64),
+      bindings: [0, 0, 0, 0, 1, 0, 0, 0, 1, 0],
+    };
+    const asset =
+      kind === 'cloth'
+        ? { ...common, kind, rest: [0, 0, 0, 1, 0, 0, 0, 1, 0], triangles: [0, 1, 2] }
+        : { ...common, kind, rest: [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1], tetrahedra: [0, 1, 2, 3] };
+    const producer = createStandardAssetOutputProducerRegistry().get(kind);
+    if (!producer) throw new Error(`Missing ${kind} producer`);
+    const product = (
+      await producer.produce({ guid: AssetGuid.format(OUTPUT_GUID), sourceKey: kind, asset })
+    ).unwrap();
+    expect(product.payload).toEqual(asset);
+    expect(product.refs.map((entry) => entry.guid)).toEqual([meshGuid]);
+  });
+
   it('registers the production producer versions for all ordinary Asset kinds', () => {
     const registry = createStandardAssetOutputProducerRegistry();
     expect(registry.versions()).toEqual({
       'animation-clip': 'animation-clip/3',
       'animation-graph': 'ordinary-pod/1',
       audio: 'ordinary-pod/1',
+      cloth: 'ordinary-pod/1',
       equirect: 'ordinary-pod/1',
       font: 'ordinary-pod/1',
       'ies-profile': 'ordinary-pod/1',
@@ -181,6 +206,8 @@ describe('standard ScriptablePack output producers', () => {
       scene: 'scene-pack/4',
       skeleton: 'ordinary-pod/1',
       skin: 'ordinary-pod/1',
+      'soft-body': 'ordinary-pod/1',
+      'subsurface-profile': 'ordinary-pod/1',
       texture: 'texture-pack/3',
       'gpu-texture': 'gpu-texture/1',
       'texture-generator': 'texture-generator/1',

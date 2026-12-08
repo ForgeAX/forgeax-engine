@@ -288,6 +288,15 @@ it('plans a separate signed-Y visual FFT output and requires every child transfo
       },
     });
     if (output?.kind !== 'graph-texture') throw new Error('visual normal target missing');
+    const noiseInitialization = resources.find(
+      (resource) => resource.name.endsWith('-noise') && resource.name.includes('-visual-fft-'),
+    );
+    if (noiseInitialization?.kind !== 'buffer' || !noiseInitialization.initialization)
+      throw new Error('visual FFT noise initialization missing');
+    const firstNoise = noiseInitialization.initialization;
+    const normalized = new Float32Array(16);
+    expect(firstNoise.copyInto(new Uint8Array(normalized.buffer))).toBe(true);
+    expect(normalized).toEqual(new Float32Array(16).fill(127 / 255));
     const visualPasses = passes
       .map((pass) => pass.name)
       .filter((name) => name.includes('-visual-fft-'));
@@ -439,7 +448,9 @@ it('plans a separate signed-Y visual FFT output and requires every child transfo
     if (noiseHandle === undefined) throw new Error('noise handle was not captured');
     const currentNoise = fixture.assets.read(noiseHandle).unwrap();
     if (currentNoise.kind !== 'texture') throw new Error('noise texture required');
-    fixture.assets.update(noiseHandle, { data: new Uint8Array(currentNoise.data) }).unwrap();
+    const replacementNoise = new Uint8Array(currentNoise.data);
+    replacementNoise[0] = 255;
+    fixture.assets.update(noiseHandle, { data: replacementNoise }).unwrap();
     fixture.ocean.update(1 / 60).unwrap();
     const changedData = sourceFeature.extract({ ...extractContext, frameNumber: 6 }).unwrap();
     expect(fixture.ocean.inspect().visualNormalDetailFft).toMatchObject({
@@ -452,6 +463,16 @@ it('plans a separate signed-Y visual FFT output and requires every child transfo
       .unwrap();
     const changedResources = changedPlan.work.flatMap((work) => work.resources);
     const changedPasses = changedPlan.work.flatMap((work) => work.passes);
+    const replacement = changedResources.find(
+      (resource) => resource.name.endsWith('-noise') && resource.name.includes('-visual-fft-'),
+    );
+    if (replacement?.kind !== 'buffer' || !replacement.initialization)
+      throw new Error('replacement noise initialization missing');
+    expect(replacement.initialization.version).not.toBe(firstNoise.version);
+    expect(replacement.initialization.copyInto(new Uint8Array(normalized.buffer))).toBe(true);
+    expect(normalized[0]).toBe(1);
+    expect(firstNoise.copyInto(new Uint8Array(normalized.buffer))).toBe(true);
+    expect(normalized[0]).toBe(Math.fround(127 / 255));
     const changedOutput = changedResources.find(
       (resource) => resource.kind === 'graph-texture' && resource.name === names.visualNormal,
     );
@@ -1139,8 +1160,16 @@ describe('advanced water owner replacement', () => {
             ),
         ).toBe(false);
         const retained = held.value.work.flatMap((work) => work.resources);
+        // Solver state has no pass while paused. Its storage identity and descriptor
+        // stay identical, with explicit retention until the next admitted step.
+        const solverState = allocations.filter(({ name }) => name.endsWith('-state'));
+        expect(solverState).toHaveLength(fixture.kind === 'shallow' ? 4 : 2);
         for (const allocation of allocations) {
-          expect(retained).toContainEqual(allocation);
+          expect(retained).toContainEqual(
+            solverState.includes(allocation)
+              ? { ...allocation, retainWhileUnused: true }
+              : allocation,
+          );
         }
         submit(held);
         expect(owner.inspect().submittedSequence).toBe(submittedSequence);

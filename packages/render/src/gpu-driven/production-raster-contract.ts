@@ -161,6 +161,8 @@ export interface GpuDrivenPrepareInput {
   readonly gbufferBatchOrderDiagnostic?: GBufferOrderDiagnosticConfig | undefined;
   readonly visibleSurface?: import('../raytracing/visible-surface').VisibleSurfaceProjection;
   readonly camera: CameraSnapshot;
+  /** True when the frame has armed explicit observation that consumes GPU selection readback. */
+  readonly selectionReadbackDemanded?: boolean;
   /** Shared mesh residency, independent of the number of bound scene members. */
   readonly meshByBinding: ReadonlyMap<GpuDrivenBatchBinding, MeshGpuHandles>;
   readonly viewBindGroupLayout: BindGroupLayout;

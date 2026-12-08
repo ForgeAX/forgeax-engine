@@ -21,61 +21,31 @@ export {
 export {
   type AcousticEnvironment,
   type AcousticParameter,
+  AcousticRegion,
   type AcousticRoutes,
+  AcousticShapeValue,
   acousticFailure,
+  createAcousticRegionSystem,
   validateAcousticEnvironment,
   validateAcousticRoutes,
-} from './acoustic-controls';
-export { AcousticRegion, AcousticShapeValue, createAcousticRegionSystem } from './acoustic-regions';
-export { audioContribution } from './assets/audio-decoder';
-export type {
-  AudioListenerPose,
-  AudioPlayOptions,
-  AudioPreparationReceipt,
-  AudioSourcePose,
-  AudioState,
-} from './audio-backend';
+} from './acoustic-regions';
 export {
-  AUDIO_ENGINE_RESOURCE_KEY,
-  type AudioBackend,
-  type BusName,
-} from './audio-backend';
+  type AudioClipIdentity,
+  admitAudioStream,
+  audioContribution,
+  validAudioStream,
+} from './assets/audio-decoder';
+export * from './audio-backend';
+export * from './audio-buses';
+export * from './audio-intent';
+export * from './music';
 export {
-  type AudioBus,
-  type AudioBusSend,
-  DEFAULT_AUDIO_BUSES,
-  prepareAudioBuses,
-} from './audio-buses';
-export {
-  type AudioIntent,
-  type AudioIntentBackend,
-  type AudioIntentBackendOptions,
-  createAudioIntentBackend,
-} from './audio-intent';
-export { admitAudioStream, validAudioStream } from './audio-stream';
-export {
+  type AudioPlaybackRateLease,
+  AudioTickOrder,
+  acquireAudioPlaybackRate,
+  audioBackendPlugin,
+  audioPlugin,
   audioTickSystem,
   listenerPoseFromWorldMatrix,
   sourcePoseFromWorldMatrix,
-} from './audio-tick-system';
-export type { AudioClipIdentity } from './clip-publication';
-export { AudioListener, AudioSource } from './components';
-export {
-  isMusicState,
-  loadMusicScore,
-  MUSIC_LIMITS,
-  type MusicCommand,
-  type MusicFailure,
-  type MusicFailureCode,
-  type MusicPreparation,
-  type MusicReceipt,
-  type MusicScore,
-  type MusicState,
-  musicFailure,
-  validMusicBpm,
-  validMusicScore,
-} from './music';
-export { type AudioPlaybackRateLease, acquireAudioPlaybackRate } from './playback-rate';
-export { audioPlugin } from './plugin-factory';
-export { audioBackendPlugin } from './plugin-service';
-export { AudioTickOrder } from './system-order';
+} from './plugin-factory';

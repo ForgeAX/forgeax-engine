@@ -1,5 +1,6 @@
 import {
   AssetError,
+  type AssetErrorDetail,
   isMaterialTextureParameterType,
   type MaterialAsset,
   type MaterialParameter,
@@ -7,59 +8,49 @@ import {
 } from '@forgeax/engine-types';
 import type { AssetRegistry } from '../asset-registry';
 
+function invalidMaterialValue(
+  expected: string,
+  hint: string,
+  detail?: AssetErrorDetail,
+): AssetError {
+  return new AssetError({
+    code: 'asset-invalid-value',
+    expected,
+    hint,
+    ...(detail === undefined ? {} : { detail }),
+  });
+}
+
 /** Validate the asset-owned parameter schema and pass module identifiers. */
 export function validateMaterialPasses(asset: MaterialAsset): AssetError | null {
   const passes = asset.passes;
-  // undefined passes is valid (material inherits from parent at resolve time);
-  // only explicit empty passes[] is an error.
-  if (passes === undefined || passes.length === 0) {
-    if (passes !== undefined && passes.length === 0) {
-      return new AssetError({
-        code: 'asset-invalid-value',
-        expected: 'MaterialAsset with at least one pass',
-        hint: 'add at least one pass descriptor to passes[] before register',
-        detail: { passCount: 0 },
-      });
-    }
-    // passes undefined: skip validation (inherits from parent later)
-    return null;
-  }
-
-  for (let passIndex = 0; passIndex < passes.length; passIndex++) {
-    const pass = passes[passIndex];
-    if (pass === undefined) continue;
-    if (pass.program.module.length === 0) {
-      return new AssetError({
-        code: 'asset-invalid-value',
-        expected: 'pass.program.module to be a non-empty module identifier',
-        hint: `pass[${passIndex}] has an empty program.module`,
-      });
-    }
-  }
-
+  if (passes === undefined) return null;
+  if (passes.length === 0)
+    return invalidMaterialValue(
+      'MaterialAsset with at least one pass',
+      'add at least one pass descriptor to passes[] before register',
+      { passCount: 0 },
+    );
+  for (let i = 0; i < passes.length; i++)
+    if (passes[i]?.program.module.length === 0)
+      return invalidMaterialValue(
+        'pass.program.module to be a non-empty module identifier',
+        `pass[${i}] has an empty program.module`,
+      );
   const values: Record<string, unknown> = (asset.values as Record<string, unknown>) ?? {};
-
-  // The first declaration of each asset parameter owns its value contract.
   const missingParams: string[] = [];
   const declarations = new Map<string, MaterialParameter>();
   for (const entry of asset.parameters ?? []) {
     if (declarations.has(entry.name)) continue;
     declarations.set(entry.name, entry);
-    const value = values[entry.name];
-    if (value === undefined) {
-      if (
-        entry.default !== undefined ||
-        entry.optional ||
-        isMaterialTextureParameterType(entry.type)
-      ) {
-        continue;
-      }
+    if (
+      values[entry.name] === undefined &&
+      entry.default === undefined &&
+      !entry.optional &&
+      !isMaterialTextureParameterType(entry.type)
+    )
       missingParams.push(entry.name);
-      continue;
-    }
-    if (value === null && entry.optional) continue;
   }
-
   const supplied = validateMaterialValues(
     '<material>',
     asset.values ?? {},
@@ -67,169 +58,94 @@ export function validateMaterialPasses(asset: MaterialAsset): AssetError | null 
   );
   if (!supplied.ok) {
     const error = supplied.error;
-    return new AssetError({
-      code: 'asset-invalid-value',
-      expected: supplied.error.expected,
-      hint: supplied.error.hint,
-      ...(error.code === 'material-value-type-mismatch'
+    return invalidMaterialValue(
+      error.expected,
+      error.hint,
+      error.code === 'material-value-type-mismatch'
         ? {
-            detail: {
-              paramName: error.detail.parameter,
-              expectedType: error.detail.expectedType,
-              got: typeof values[error.detail.parameter],
-            },
+            paramName: error.detail.parameter,
+            expectedType: error.detail.expectedType,
+            got: typeof values[error.detail.parameter],
           }
-        : {}),
-    });
+        : undefined,
+    );
   }
+  return missingParams.length > 0
+    ? invalidMaterialValue(
+        `values to contain keys: ${missingParams.join(', ')}`,
+        `missing required params: ${missingParams.join(', ')}`,
+        { missingParams },
+      )
+    : null;
+}
 
-  if (missingParams.length > 0) {
-    return new AssetError({
-      code: 'asset-invalid-value',
-      expected: `values to contain keys: ${missingParams.join(', ')}`,
-      hint: `missing required params: ${missingParams.join(', ')}`,
-      detail: { missingParams },
-    });
-  }
+const SLICE_EXPECTED =
+  'values.slices: [number, number, number, number] with 0 ≤ left + right < region.zw[0] and 0 ≤ top + bottom < region.zw[1]';
 
+function sliceValueError(slices: readonly unknown[]): AssetError | null {
+  const fail = (hint: string, got: unknown) =>
+    invalidMaterialValue(SLICE_EXPECTED, hint, { paramName: 'slices', got });
+  for (let i = 0; i < 4; i++)
+    if (typeof slices[i] !== 'number')
+      return fail(
+        `values.slices[${i}] is not a number (got ${typeof slices[i]})`,
+        typeof slices[i],
+      );
+  for (let i = 0; i < 4; i++)
+    if (Number.isNaN(slices[i] as number))
+      return fail(
+        `values.slices[${i}] is NaN; all four components must be finite non-negative numbers`,
+        'NaN',
+      );
+  for (let i = 0; i < 4; i++)
+    if (!Number.isFinite(slices[i] as number))
+      return fail(
+        `values.slices[${i}] is Infinity; all four components must be finite non-negative numbers`,
+        'Infinity',
+      );
+  for (let i = 0; i < 4; i++)
+    if ((slices[i] as number) < 0)
+      return fail(
+        `values.slices[${i}] = ${slices[i]}; all four components must be non-negative`,
+        slices[i] as number,
+      );
   return null;
 }
 
-/**
- * Sprite 9-slice values fail-fast validation
- * (feat-20260527-sprite-nineslice M2 / w8, plan-strategy §D-1 + AC-08).
- *
- * Fires when:
- *  - asset.kind === 'material'
- *  - first pass shader === 'forgeax::sprite'
- *  - values.slices is present
- *
- * Six fail-fast branches (1:1 with w4 test):
- *   (1) any component is negative
- *   (2) slices.x + slices.z >= region.zw[0]   (X-axis overlap)
- *   (3) slices.y + slices.w >= region.zw[1]   (Y-axis overlap)
- *   (4) any component is NaN
- *   (5) any component is Infinity
- *   (6) length !== 4
- *
- * Reuses the existing 'asset-invalid-value' member of the closed
- * `AssetErrorCode` 13-member union (no new code added per
- * AGENTS.md §Error model). The `.expected` literal mirrors the AI-User
- * Charter §3 string; `.hint` inlines the offending sum + the relevant
- * `region.zw` numeral so AI users can copy-paste the prompt straight
- * back into the IDE for self-recovery (plan-strategy §R-4).
- *
- * @returns AssetError on failure, null on success.
- */
+/** Sprite 9-slice values fail-fast validation. */
 export function validateSpriteSlices(asset: MaterialAsset): AssetError | null {
-  const passes = asset.passes;
-  if (passes === undefined || passes.length === 0) return null;
-  const firstPass = passes[0];
-  if (firstPass === undefined || firstPass.program.module !== 'forgeax_material::sprite')
-    return null;
+  if (asset.passes?.[0]?.program.module !== 'forgeax_material::sprite') return null;
   const pv = (asset.values ?? {}) as Record<string, unknown>;
   const slicesRaw = pv.slices;
-  // Field absent — caller relies on paramSchema default [0, 0, 0, 0]; nothing to check.
   if (slicesRaw === undefined) return null;
-  const expected =
-    'values.slices: [number, number, number, number] with 0 ≤ left + right < region.zw[0] and 0 ≤ top + bottom < region.zw[1]';
-  if (!Array.isArray(slicesRaw)) {
-    return new AssetError({
-      code: 'asset-invalid-value',
-      expected,
-      hint: `values.slices is not an array (got ${typeof slicesRaw}); must be a 4-tuple [left, top, right, bottom]`,
-      detail: { paramName: 'slices', got: typeof slicesRaw },
-    });
-  }
-  // (6) length check
-  if (slicesRaw.length !== 4) {
-    return new AssetError({
-      code: 'asset-invalid-value',
-      expected,
-      hint: `values.slices length is ${slicesRaw.length}; must be 4 ([left, top, right, bottom])`,
-      detail: { paramName: 'slices', got: slicesRaw.length },
-    });
-  }
-  const slices = slicesRaw as readonly unknown[];
-  // Type check each component first.
-  for (let i = 0; i < 4; i++) {
-    if (typeof slices[i] !== 'number') {
-      return new AssetError({
-        code: 'asset-invalid-value',
-        expected,
-        hint: `values.slices[${i}] is not a number (got ${typeof slices[i]})`,
-        detail: { paramName: 'slices', got: typeof slices[i] },
-      });
-    }
-  }
-  const left = slices[0] as number;
-  const top = slices[1] as number;
-  const right = slices[2] as number;
-  const bottom = slices[3] as number;
-  // (4) NaN
-  for (let i = 0; i < 4; i++) {
-    if (Number.isNaN(slices[i] as number)) {
-      return new AssetError({
-        code: 'asset-invalid-value',
-        expected,
-        hint: `values.slices[${i}] is NaN; all four components must be finite non-negative numbers`,
-        detail: { paramName: 'slices', got: 'NaN' },
-      });
-    }
-  }
-  // (5) Infinity
-  for (let i = 0; i < 4; i++) {
-    if (!Number.isFinite(slices[i] as number)) {
-      return new AssetError({
-        code: 'asset-invalid-value',
-        expected,
-        hint: `values.slices[${i}] is Infinity; all four components must be finite non-negative numbers`,
-        detail: { paramName: 'slices', got: 'Infinity' },
-      });
-    }
-  }
-  // (1) negative — D-3 sentinel uses negative .w for tile mode but only
-  // after extract; at register-time the user-supplied tuple must be all
-  // non-negative (the engine encodes the sign downstream).
-  for (let i = 0; i < 4; i++) {
-    if ((slices[i] as number) < 0) {
-      return new AssetError({
-        code: 'asset-invalid-value',
-        expected,
-        hint: `values.slices[${i}] = ${slices[i]}; all four components must be non-negative`,
-        detail: { paramName: 'slices', got: slices[i] as number },
-      });
-    }
-  }
-  // (2)/(3) overlap with region. region default is [0, 0, 1, 1];
-  // user override comes via values.region (vec4).
-  const regionRaw = pv.region;
-  let regionZ = 1;
-  let regionW = 1;
-  if (Array.isArray(regionRaw) && regionRaw.length >= 4) {
-    const rz = regionRaw[2];
-    const rw = regionRaw[3];
-    if (typeof rz === 'number') regionZ = rz;
-    if (typeof rw === 'number') regionW = rw;
-  }
-  const sumX = left + right;
-  if (sumX >= regionZ) {
-    return new AssetError({
-      code: 'asset-invalid-value',
-      expected,
-      hint: `received slices=[${left}, ${top}, ${right}, ${bottom}]; left + right = ${sumX} ≥ ${regionZ} (region.z)`,
-      detail: { paramName: 'slices', got: sumX },
-    });
-  }
-  const sumY = top + bottom;
-  if (sumY >= regionW) {
-    return new AssetError({
-      code: 'asset-invalid-value',
-      expected,
-      hint: `received slices=[${left}, ${top}, ${right}, ${bottom}]; top + bottom = ${sumY} ≥ ${regionW} (region.w)`,
-      detail: { paramName: 'slices', got: sumY },
-    });
-  }
+  const fail = (hint: string, got: unknown) =>
+    invalidMaterialValue(SLICE_EXPECTED, hint, { paramName: 'slices', got });
+  if (!Array.isArray(slicesRaw))
+    return fail(
+      `values.slices is not an array (got ${typeof slicesRaw}); must be a 4-tuple [left, top, right, bottom]`,
+      typeof slicesRaw,
+    );
+  if (slicesRaw.length !== 4)
+    return fail(
+      `values.slices length is ${slicesRaw.length}; must be 4 ([left, top, right, bottom])`,
+      slicesRaw.length,
+    );
+  const compErr = sliceValueError(slicesRaw);
+  if (compErr !== null) return compErr;
+  const [left, top, right, bottom] = slicesRaw as [number, number, number, number];
+  const reg = Array.isArray(pv.region) && pv.region.length >= 4 ? pv.region : undefined;
+  const regionZ = typeof reg?.[2] === 'number' ? reg[2] : 1;
+  const regionW = typeof reg?.[3] === 'number' ? reg[3] : 1;
+  if (left + right >= regionZ)
+    return fail(
+      `received slices=[${left}, ${top}, ${right}, ${bottom}]; left + right = ${left + right} ≥ ${regionZ} (region.z)`,
+      left + right,
+    );
+  if (top + bottom >= regionW)
+    return fail(
+      `received slices=[${left}, ${top}, ${right}, ${bottom}]; top + bottom = ${top + bottom} ≥ ${regionW} (region.w)`,
+      top + bottom,
+    );
   return null;
 }
 

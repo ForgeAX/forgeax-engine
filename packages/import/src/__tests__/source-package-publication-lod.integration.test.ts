@@ -14,7 +14,7 @@ describe('LOD publication boundary', () => {
       root,
       guid,
       desiredKey: 'a'.repeat(64),
-      pack: { lods: [{ meshGuid: 'lod-1', screenCoverage: 0.5 }] },
+      pack: { lods: [{ meshGuid: 'lod-1', screenSize: 0.5 }] },
       previousCatalog: [],
       nextCatalog: [],
       publishedGuids: [guid, 'lod-1'],

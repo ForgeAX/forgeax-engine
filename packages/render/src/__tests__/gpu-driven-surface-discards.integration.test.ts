@@ -53,13 +53,16 @@ describe('GPU-driven Standard surface discard specialization', () => {
 
   it('keeps LOD coverage only where the cull can write a nonzero fade', () => {
     expect(lodCoverageMayFade(rigid())).toBe(false);
-    expect(lodCoverageMayFade(rigid({ coverages: [1] }))).toBe(false);
-    expect(lodCoverageMayFade(rigid({ coverages: [1, 0.5] }))).toBe(true);
+    expect(lodCoverageMayFade(rigid({ screenSizes: [1] }))).toBe(false);
+    expect(lodCoverageMayFade(rigid({ screenSizes: [1, 0.5] }))).toBe(true);
+    // lodHysteresis 0 is a hard switch: no pair, so no dither discard and its cost.
+    expect(lodCoverageMayFade(rigid({ screenSizes: [1, 0.5], hysteresis: 0 }))).toBe(false);
+    expect(lodCoverageMayFade(rigid({ screenSizes: [1, 0.5], hysteresis: 0.08 }))).toBe(true);
     // An explicit crossfade flag stays conservative for any material.
     expect(
-      lodCoverageMayFade(rigid({ coverages: [1, 0.5], crossfade: true }, 'game::custom')),
+      lodCoverageMayFade(rigid({ screenSizes: [1, 0.5], crossfade: true }, 'game::custom')),
     ).toBe(true);
-    expect(lodCoverageMayFade(rigid({ coverages: [1, 0.5] }, 'game::custom'))).toBe(false);
+    expect(lodCoverageMayFade(rigid({ screenSizes: [1, 0.5] }, 'game::custom'))).toBe(false);
   });
 
   it('passes the constant only to modules that declare it', async () => {
@@ -123,10 +126,9 @@ describe('GPU-driven Standard surface discard specialization', () => {
       materialPipelineState: {
         ...state,
         gpuDrivenPbrPrograms: new Map(
-          [...(state.gpuDrivenPbrPrograms ?? [])].map(([key, program]) => [
-            key,
-            { ...program, artifact },
-          ]),
+          [...(state.gpuDrivenPbrPrograms instanceof Map ? state.gpuDrivenPbrPrograms : [])].map(
+            ([key, program]) => [key, { ...program, artifact }],
+          ),
         ),
       } as PipelineState,
     };
@@ -171,7 +173,7 @@ describe('GPU-driven Standard surface discard specialization', () => {
     try {
       const lodRow = {
         ...preparedPbrSnapshot(snapshot(1, 3)),
-        lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.5 }],
+        lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.5 }],
       };
       availability.scene
         .sync(

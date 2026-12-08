@@ -1,3 +1,5 @@
+import { defineDetailError, defineRenderError } from './factory';
+
 /** Closed errors produced by the CloudLayer authoring and resource route. */
 
 export interface CloudLayerInvalidParameterDetail {
@@ -6,73 +8,58 @@ export interface CloudLayerInvalidParameterDetail {
   readonly expected: string;
 }
 
-export class CloudLayerInvalidParameterError extends Error {
-  readonly code = 'cloud-layer-invalid-parameter' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: CloudLayerInvalidParameterDetail;
-
-  constructor(field: string, value: unknown, expected: string) {
-    super(`CloudLayer.${field} is invalid`);
-    this.name = 'CloudLayerInvalidParameterError';
-    this.expected = `CloudLayer.${field} must be ${expected}`;
-    this.hint = `set CloudLayer.${field} to ${expected}`;
-    this.detail = { field, value, expected };
-  }
-}
+export class CloudLayerInvalidParameterError extends defineRenderError(
+  'cloud-layer-invalid-parameter',
+  (field: string, value: unknown, expected: string) => ({
+    message: `CloudLayer.${field} is invalid`,
+    expected: `CloudLayer.${field} must be ${expected}`,
+    hint: `set CloudLayer.${field} to ${expected}`,
+    detail: { field, value, expected } as CloudLayerInvalidParameterDetail,
+  }),
+) {}
 
 export interface CloudLayerOwnerConflictDetail {
   readonly count: number;
 }
 
-export class CloudLayerOwnerConflictError extends Error {
-  readonly code = 'cloud-layer-owner-conflict' as const;
-  readonly expected = 'at most one CloudLayer owns a World frame';
-  readonly hint = 'remove additional CloudLayer owners before extraction';
-  readonly detail: CloudLayerOwnerConflictDetail;
-
-  constructor(count: number) {
-    super(`CloudLayer owner cardinality is ${count}`);
-    this.name = 'CloudLayerOwnerConflictError';
-    this.detail = { count };
-  }
-}
+export class CloudLayerOwnerConflictError extends defineRenderError(
+  'cloud-layer-owner-conflict',
+  'at most one CloudLayer owns a World frame',
+  'remove additional CloudLayer owners before extraction',
+  (count: number): readonly [string, CloudLayerOwnerConflictDetail] => [
+    `CloudLayer owner cardinality is ${count}`,
+    { count },
+  ],
+) {}
 
 export interface CloudLayerCacheInvalidDetail {
   readonly sourceKey: string;
   readonly reason: string;
 }
 
-export class CloudLayerCacheInvalidError extends Error {
-  readonly code = 'cloud-layer-cache-invalid' as const;
-  readonly expected = 'the density cache payload matches its reconstructible source';
-  readonly hint = 'discard the derived cache and rebuild it from CloudLayer source facts';
-  readonly detail: CloudLayerCacheInvalidDetail;
-
-  constructor(sourceKey: string, reason: string) {
-    super(`CloudLayer cache is invalid: ${reason}`);
-    this.name = 'CloudLayerCacheInvalidError';
-    this.detail = { sourceKey, reason };
-  }
-}
+export class CloudLayerCacheInvalidError extends defineRenderError(
+  'cloud-layer-cache-invalid',
+  'the density cache payload matches its reconstructible source',
+  'discard the derived cache and rebuild it from CloudLayer source facts',
+  (sourceKey: string, reason: string): readonly [string, CloudLayerCacheInvalidDetail] => [
+    `CloudLayer cache is invalid: ${reason}`,
+    { sourceKey, reason },
+  ],
+) {}
 
 export interface CloudLayerCapabilityMissingDetail {
   readonly capability: string;
 }
 
-export class CloudLayerCapabilityMissingError extends Error {
-  readonly code = 'cloud-layer-capability-missing' as const;
-  readonly expected = 'the selected backend exposes the capability required by the cloud lane';
-  readonly hint =
-    'inspect the capability report, disable the cloud lane on this backend, or retry on a backend with the required capability';
-  readonly detail: CloudLayerCapabilityMissingDetail;
-
-  constructor(capability: string) {
-    super(`CloudLayer capability is unavailable: ${capability}`);
-    this.name = 'CloudLayerCapabilityMissingError';
-    this.detail = { capability };
-  }
-}
+export class CloudLayerCapabilityMissingError extends defineRenderError(
+  'cloud-layer-capability-missing',
+  'the selected backend exposes the capability required by the cloud lane',
+  'inspect the capability report, disable the cloud lane on this backend, or retry on a backend with the required capability',
+  (capability: string): readonly [string, CloudLayerCapabilityMissingDetail] => [
+    `CloudLayer capability is unavailable: ${capability}`,
+    { capability },
+  ],
+) {}
 
 export interface CloudLayerResourceFailureDetail {
   readonly stage: 'cache' | 'shadow' | 'view' | 'history' | 'retire';
@@ -80,18 +67,13 @@ export interface CloudLayerResourceFailureDetail {
   readonly cause?: unknown;
 }
 
-export class CloudLayerResourceFailureError extends Error {
-  readonly code = 'cloud-layer-resource-failed' as const;
-  readonly expected = 'cloud resources are created, submitted and retired as one generation';
-  readonly hint = 'keep the last-known-good cloud generation and retry after recovery';
-  readonly detail: CloudLayerResourceFailureDetail;
-
-  constructor(detail: CloudLayerResourceFailureDetail) {
-    super(`CloudLayer ${detail.stage} resource failed at generation ${detail.generation}`);
-    this.name = 'CloudLayerResourceFailureError';
-    this.detail = detail;
-  }
-}
+export class CloudLayerResourceFailureError extends defineDetailError(
+  'cloud-layer-resource-failed',
+  (detail: CloudLayerResourceFailureDetail) =>
+    `CloudLayer ${detail.stage} resource failed at generation ${detail.generation}`,
+  'cloud resources are created, submitted and retired as one generation',
+  'keep the last-known-good cloud generation and retry after recovery',
+) {}
 
 export type CloudLayerError =
   | CloudLayerInvalidParameterError

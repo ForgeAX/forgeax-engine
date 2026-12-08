@@ -4,50 +4,52 @@ import {
   MaterialPipelineRequestCache,
   materialPipelineRequestFacts,
 } from '../assembly/material/pipeline-request-cache';
-import { runGetMaterialShaderPipelineFor } from '../assembly/material-pipeline-requests';
+import { createMaterialPipelineLookup } from '../assembly/material-pipeline-requests';
 import { materialPipelineAttachments } from '../assembly/material-shader-policy';
 import type { RendererPipelineCacheState } from '../assembly/recovery/renderer-recover';
 
 describe('material pipeline requests', () => {
   it('keeps an outer device request intact when an attachment getter issues a second one', () => {
-    type Inputs = Parameters<typeof runGetMaterialShaderPipelineFor>;
-    const owner = {} as ReturnType<Inputs[4]>;
-    const device = { caps: { backendKind: 'webgpu' } } as ReturnType<Inputs[9]>;
+    type Inputs = Parameters<typeof createMaterialPipelineLookup>;
+    type Owner = Inputs[0];
+    type Request = Parameters<ReturnType<typeof createMaterialPipelineLookup>>[0];
+    const owner = {} as ReturnType<Owner['currentPipelineCacheState']>;
+    const device = { caps: { backendKind: 'webgpu' } } as ReturnType<Owner['currentBuildDevice']>;
     const artifact = { ok: true, value: {} };
     const registry = {
       isSourceBackedMaterialArtifact: () => false,
       findMaterialArtifact: () => artifact,
       materialShaderManifestEntry: () => undefined,
-    } as unknown as ReturnType<Inputs[1]>;
-    const assets = { getMaterialArtifact: () => undefined } as unknown as Inputs[2];
-    const requests: Inputs[5] = new WeakMap();
-    const scratch: Inputs[6] = { idle: [] };
+    } as unknown as ReturnType<Owner['getShader']>;
+    const assets = { getMaterialArtifact: () => undefined } as unknown as Owner['assets'];
+    const requests: Owner['pipelineRequests'] = new WeakMap();
+    const scratch: NonNullable<Inputs[4]> = { idle: [] };
     const counts = new Map<string, number>();
-    const prepared: Inputs[10] = new WeakMap();
+    const prepared: Owner['preparedPipelineOwners'] = new WeakMap();
     const builds: string[] = [];
-    const build: Inputs[0] = (shader) => {
+    const build: Inputs[1] = (shader) => {
       builds.push(shader);
-      return {} as NonNullable<ReturnType<Inputs[0]>>;
+      return {} as NonNullable<ReturnType<Inputs[1]>>;
     };
-    const request = (args: Inputs[11]) =>
-      runGetMaterialShaderPipelineFor(
-        build,
-        () => registry,
+    const request = createMaterialPipelineLookup(
+      {
+        getShader: () => registry,
         assets,
-        { device } as Inputs[3],
-        () => owner,
-        requests,
-        scratch,
-        () => counts,
-        () => null,
-        () => device,
-        prepared,
-        args,
-        false,
-        () => undefined,
-      );
-    const inner: Inputs[11] = ['inner', false];
-    const outer: Inputs[11] = ['outer', true];
+        internals: { device } as Owner['internals'],
+        currentPipelineCacheState: () => owner,
+        pipelineRequests: requests,
+        currentMaterialShaderUvSetCounts: () => counts,
+        currentPipelineState: () => null,
+        currentBuildDevice: () => device,
+        preparedPipelineOwners: prepared,
+      },
+      build,
+      () => undefined,
+      () => false,
+      scratch,
+    );
+    const inner: Request = ['inner', false];
+    const outer: Request = ['outer', true];
     const attachments: GPUTextureFormat[] = ['rgba16float'];
     let nested = false;
     Object.defineProperty(attachments, 0, {
@@ -100,6 +102,61 @@ describe('material pipeline requests', () => {
     requests.set([undefined, undefined], 5);
     expect(rows.map((row) => requests.get(row))).toEqual(Array(5).fill(undefined));
     expect(requests.get([undefined, undefined])).toBe(5);
+  });
+  it('reuses scoped request rows without retaining a prior pass or overwriting an issued key', () => {
+    const cache = new MaterialPipelineRequestCache<number>(Infinity, 2);
+    const first = {};
+    const second = {};
+    const facts = [first, second];
+    const issued = cache.captureFacts(facts);
+    facts[1] = first;
+    const nested = cache.captureFacts(facts);
+    const overflow = cache.captureFacts([first, null]);
+    cache.set(nested, 1);
+    cache.set(issued, 2);
+    cache.set(overflow, 3);
+    expect(cache.get([first, first])).toBe(1);
+    expect(cache.get([first, second])).toBe(2);
+    expect(cache.get([first, null])).toBe(3);
+
+    cache.clear();
+    expect(issued).toEqual([undefined, undefined]);
+    expect(nested).toEqual([undefined, undefined]);
+    expect(cache.get([first, second])).toBeUndefined();
+    expect(cache.get([first, null])).toBeUndefined();
+    const next = cache.captureFacts([second, NaN, -0, undefined]);
+    expect(next).toBe(issued);
+    cache.set(next, 4);
+    expect(cache.get([second, NaN, 0, undefined])).toBeUndefined();
+    expect(cache.get([second, NaN, -0, undefined])).toBe(4);
+  });
+  it('reissues small branch storage across passes and releases wide branch keys', () => {
+    const cache = new MaterialPipelineRequestCache<object>(Infinity, 8);
+    let branch: object | undefined;
+    let cells: unknown[] | undefined;
+    for (let pass = 0; pass < 60; pass++) {
+      const owner = {};
+      const answer = {};
+      const extra = {};
+      cache.set(cache.captureFacts([owner, NaN]), answer);
+      cache.set(cache.captureFacts([extra, NaN]), {});
+      branch ??= Reflect.get(cache, 'root');
+      expect(Reflect.get(cache, 'root')).toBe(branch);
+      cells ??= Reflect.get(branch as object, 'inline');
+      expect(Reflect.get(branch as object, 'inline')).toBe(cells);
+      expect(cache.get([owner, NaN])).toBe(answer);
+      expect(cache.get([{}, NaN])).toBeUndefined();
+      if (pass % 2 === 0) {
+        for (let n = 0; n < 10; n++) cache.set([n, NaN], answer);
+        expect(cache.get([9, NaN])).toBe(answer);
+        expect(cache.get([owner, NaN])).toBe(answer);
+        expect(Reflect.get(branch as object, 'wide')).toBeInstanceOf(Map);
+      }
+      cache.clear();
+      expect(Reflect.get(branch as object, 'wide')).toBeUndefined();
+      expect(cells?.every((value) => value === undefined)).toBe(true);
+      expect(cache.get([owner, NaN])).toBeUndefined();
+    }
   });
   it('retains high-variant rotation and bounds one-off requests', () => {
     const cache = new MaterialPipelineRequestCache<number>(64);

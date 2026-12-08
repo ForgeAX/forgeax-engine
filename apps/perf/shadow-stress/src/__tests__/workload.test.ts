@@ -6,7 +6,7 @@ import {
   debrisChunks,
   GROUND_HALF_EXTENT,
   LOD_GRID_SIDE,
-  LOD_SCREEN_COVERAGE,
+  LOD_SCREEN_SIZE,
   LOD_SPHERE_RADIUS,
   lodGridPositions,
   OCCASIONAL_PERIOD_FRAMES,
@@ -183,7 +183,7 @@ describe('shadow stress workload', () => {
     expect(lodGridPositions()).toHaveLength(LOD_GRID_SIDE * LOD_GRID_SIDE * 3);
     const baseDistance = Math.hypot(34, 18);
     const radius = Math.sqrt(3) * LOD_SPHERE_RADIUS;
-    const height = (scale: number) => (2 * radius) / (baseDistance * scale * Math.tan(Math.PI / 6));
+    const height = (scale: number) => radius / (baseDistance * scale * Math.tan(Math.PI / 6));
     let near = Number.POSITIVE_INFINITY;
     let far = 0;
     for (let frame = 0; frame < 120; frame++) {
@@ -191,8 +191,8 @@ describe('shadow stress workload', () => {
       near = Math.min(near, scale);
       far = Math.max(far, scale);
     }
-    expect(height(near)).toBeGreaterThan(LOD_SCREEN_COVERAGE[0]);
-    expect(height(far)).toBeLessThan(LOD_SCREEN_COVERAGE[1]);
+    expect(height(near)).toBeGreaterThan(LOD_SCREEN_SIZE[0]);
+    expect(height(far)).toBeLessThan(LOD_SCREEN_SIZE[1]);
     expect(cameraPose('static', 0.5, true).pos).not.toEqual(cameraPose('static', 0, true).pos);
   });
 

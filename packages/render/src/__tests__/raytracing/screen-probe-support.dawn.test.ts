@@ -1375,23 +1375,38 @@ function writeSupportArtifact(
 ): void {
   const directory = 'artifacts/screen-probe/dawn';
   mkdirSync(directory, { recursive: true });
+  const device = {
+    vendor: adapter.info.vendor,
+    architecture: adapter.info.architecture,
+    device: adapter.info.device,
+    description: adapter.info.description,
+  };
   writeFileSync(
     `${directory}/support-result.json`,
     JSON.stringify(
-      {
-        ...evidence,
-        backend: process.env.FORGEAX_WEBGPU_NODE ?? 'dawn',
-        adapter: {
-          vendor: adapter.info.vendor,
-          architecture: adapter.info.architecture,
-          device: adapter.info.device,
-          description: adapter.info.description,
-        },
-      },
+      { ...evidence, backend: process.env.FORGEAX_WEBGPU_NODE ?? 'dawn', adapter: device },
       null,
       2,
     ),
   );
+  if (evidence.status === 'fail') {
+    const cases = Object.entries(evidence.result).map(([name, values]) => {
+      const stage = SUPPORT_RESOLVE_BYTES / 4;
+      const pixels = [0, 7, 24, 31];
+      return {
+        name,
+        resolved: values.slice(0, 8),
+        filtered: values.slice(stage, stage + 8),
+        integrated: pixels.map((pixel) =>
+          values.slice(2 * stage + pixel * 4, 2 * stage + pixel * 4 + 4),
+        ),
+        historySupport: pixels.map((pixel) => evidence.historyMeta[name]?.[pixel * 4 + 3]),
+      };
+    });
+    process.stderr.write(
+      `[screen-probe-support] ${JSON.stringify({ adapter: device, errors: evidence.errors, cases })}\n`,
+    );
+  }
 }
 
 it('keeps unresolved directions absent through Screen Probe filtering, integration and history', async () => {
@@ -1857,8 +1872,10 @@ fn handoffObserveCardRadiance(index:u32,hit:Hit,margin:f32,point:bool,ray:Ray)->
         );
         command.copyBufferToBuffer(rays, 0, readback, rayBytes.byteLength, rayBytes.byteLength);
         command.copyBufferToBuffer(rays, 64 * 32 + 16, readback, rayBytes.byteLength * 2, 16);
+        mark(`${side}:${mode}:before-finish`);
+        const commands = command.finish();
         mark(`${side}:${mode}:before-submit`);
-        device.queue.submit([command.finish()]);
+        device.queue.submit([commands]);
         mark(`${side}:${mode}:submitted`);
         await readback.mapAsync(1);
         mark(`${side}:${mode}:world-readback`);

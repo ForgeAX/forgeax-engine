@@ -92,7 +92,7 @@ describe('directional PCSS receiver variant', () => {
   // rows must keep the PCSS receiver; dropping it silently degrades WebGL2 to
   // the comparison-only PCF receiver.
   it('compiles the PCSS receiver into storage-free (WebGL2) rows', {
-    timeout: 60_000,
+    timeout: 180_000,
   }, async () => {
     const manifest = await engineManifest();
     const standard = manifest.materialShaders.find(

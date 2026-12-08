@@ -1,9 +1,8 @@
 import { type AssetDecoderInput, ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { defineAssetKind } from '../asset-kind';
-import { adoptAssetData, copyAssetData } from '../internal/asset-data';
+import { adoptAssetData, copyAssetData, freezeRuntimePayload } from '../internal/asset-data';
 import { DecoderRegistry } from '../internal/decoder-registry';
-import { freezeRuntimePayload } from '../internal/immutable-payload';
 
 const kind = defineAssetKind<Record<string, unknown>>('frozen-capture');
 

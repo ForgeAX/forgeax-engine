@@ -193,6 +193,9 @@ normal build validation. Start with the [copyable cloud Pack and WGSL](../forgea
 The [cloud authoring contract](../../packages/render/README.md#volumetric-cloud-authoring-and-transport)
 covers uniform samples, program parameters, instances and runtime bounds.
 
+For baking and comparing the four texture inputs of a sampled program, use
+[Cloud texture authoring](../forgeax-engine-cloud-authoring/SKILL.md).
+
 ## Lighting asset route
 
 Use these entry points:

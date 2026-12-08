@@ -9,8 +9,25 @@ import {
   type WaterAdvancedSimulationSource,
 } from '@forgeax/engine-types';
 import { type Vec2, type Vec3, type WaterError, WaterQueryFlags } from './contracts';
+import {
+  AdvancedSimLifecycle,
+  copy2,
+  copy3,
+  immutableClone,
+  isValidCompletion,
+} from './gpu-sim-lifecycle.js';
 import type { WaterSystem } from './system';
 import { validateWaterAsset, waterRiverBakeGeometryProjectionHash } from './validate';
+import {
+  bool,
+  enumOf,
+  finite,
+  finiteVec,
+  nonnegative,
+  positive,
+  safeInt,
+  vec,
+} from './validation-schema.js';
 
 export type WaterAdvancedError = Readonly<{
   code:
@@ -224,26 +241,25 @@ const CORE_STAGES = [
   'Update Velocity',
   'Update Depth',
 ] as const;
-const finiteVector = (value: readonly number[], length: number) =>
-  value.length === length && value.every(Number.isFinite);
-const copy2 = (value: Vec2): Vec2 => Object.freeze([value[0], value[1]]);
-const copy3 = (value: Vec3): Vec3 => Object.freeze([value[0], value[1], value[2]]);
+const BLOCKED_STATUSES = new Set<WaterAdvancedLifecycle>([
+  'waiting-water-info',
+  'waiting-water-surface',
+  'retired',
+  'failed',
+  'unsupported',
+]);
+const nonnegInt = safeInt();
+const posVec3 = vec(3, positive);
+const sourceSinkKind = enumOf('source', 'sink');
 const freezeTransform = (value: WaterAdvancedGridTransform): WaterAdvancedGridTransform =>
   Object.freeze({ ...value, centerXZ: copy2(value.centerXZ), extentM: copy2(value.extentM) });
-function freezeRecipe<T>(value: T): T {
-  if (value && typeof value === 'object') {
-    for (const child of Object.values(value)) freezeRecipe(child);
-    Object.freeze(value);
-  }
-  return value;
-}
+
 export function waterAdvancedOutputNames(
   recipeGuid: string,
   bodyGuid: string,
   worldIdentity: string,
 ) {
-  const identity = sha256(canonicalJson([recipeGuid, bodyGuid, worldIdentity]));
-  const prefix = `water-advanced-${identity}`;
+  const prefix = `water-advanced-${sha256(canonicalJson([recipeGuid, bodyGuid, worldIdentity]))}`;
   return Object.freeze({
     prefix,
     grid: `${prefix}-source-grid-local16`,
@@ -288,6 +304,23 @@ function appendSimulationStages(
   add('Compute Normals', 0, dt);
 }
 
+function appendPresentationStages(
+  recipe: WaterAdvancedSimulationSource,
+  config: NonNullable<WaterAdvancedSimulationSource['shallowStageConfig']>,
+  river: boolean,
+  reset: boolean,
+  frameDeltaSeconds: number,
+  dt: number,
+  add: AppendStage,
+): void {
+  if (!reset && config.debug.enabled && config.debug.writers.length > 0) add('Prep Debug', 0, dt);
+  if (!reset && config.beautyEnabled && !river) add('Prep Debug Beauty', 0, dt);
+  if ((river && config.runLiveSimulation) || recipe.enabledFeatures.includes('shallowFoam')) {
+    add('Foam', 0, frameDeltaSeconds);
+    if (river) add('Live Sim - Blur Normals', 0, dt);
+  }
+}
+
 /** The profile owns order and loop boundaries; authored recipes cannot reorder the solver. */
 function waterAdvancedStageTasks(
   recipe: WaterAdvancedSimulationSource,
@@ -303,7 +336,7 @@ function waterAdvancedStageTasks(
   const rows: WaterAdvancedStageTask[] = [];
   const dt =
     Math.min(frameDeltaSeconds / substeps.numSteps, maximumDeltaSeconds) * substeps.simSpeed;
-  const add = (stage: WaterAdvancedShallowStage, substep: number, deltaSeconds: number) => {
+  const add: AppendStage = (stage, substep, deltaSeconds) => {
     const ordinal = rows.length;
     rows.push(
       Object.freeze({
@@ -317,52 +350,44 @@ function waterAdvancedStageTasks(
       }),
     );
   };
-  const appendCoreStages = (): void => {
-    if (reset) {
-      for (const stage of RESET_STAGES)
-        if (stage === 'Init' || river || config.beautyEnabled) add(stage, 0, 0);
-      if (river) add('Init Foam', 0, 0);
-    } else if (!river || config.runLiveSimulation)
-      appendSimulationStages(config, substeps.numSteps, dt, add);
-  };
-  const appendPresentationStages = (): void => {
-    if (!reset && config.debug.enabled && config.debug.writers.length > 0) add('Prep Debug', 0, dt);
-    if (!reset && config.beautyEnabled && !river) add('Prep Debug Beauty', 0, dt);
-    if ((river && config.runLiveSimulation) || recipe.enabledFeatures.includes('shallowFoam')) {
-      add('Foam', 0, frameDeltaSeconds);
-      if (river) add('Live Sim - Blur Normals', 0, dt);
-    }
-  };
-  appendCoreStages();
-  appendPresentationStages();
+  if (reset) {
+    for (const stage of RESET_STAGES)
+      if (stage === 'Init' || river || config.beautyEnabled) add(stage, 0, 0);
+    if (river) add('Init Foam', 0, 0);
+  } else if (!river || config.runLiveSimulation)
+    appendSimulationStages(config, substeps.numSteps, dt, add);
+  appendPresentationStages(recipe, config, river, reset, frameDeltaSeconds, dt, add);
   return Object.freeze(rows);
 }
 
-function validFrameInput(input: WaterAdvancedFrameInput): boolean {
-  return !(
-    !Number.isFinite(input.deltaSeconds) ||
-    input.deltaSeconds < 0 ||
-    !Number.isFinite(input.timeSeconds) ||
-    input.timeSeconds < 0 ||
-    !finiteVector(input.centerXZ, 2) ||
-    input.yawRadians !== 0 ||
-    (input.pawn &&
-      (!finiteVector(input.pawn.positionM, 3) ||
-        !finiteVector(input.pawn.velocityMPerSec, 3) ||
-        typeof input.pawn.touchingWater !== 'boolean'))
-  );
-}
+const validFrameInput = (input: WaterAdvancedFrameInput): boolean =>
+  nonnegative(input.deltaSeconds) &&
+  nonnegative(input.timeSeconds) &&
+  finiteVec(input.centerXZ, 2) &&
+  input.yawRadians === 0 &&
+  (!input.pawn ||
+    (finiteVec(input.pawn.positionM, 3) &&
+      finiteVec(input.pawn.velocityMPerSec, 3) &&
+      bool(input.pawn.touchingWater)));
+
+const validSourceSink = (value: WaterAdvancedSourceSink): boolean =>
+  nonnegInt(value.id) &&
+  bool(value.enabled) &&
+  sourceSinkKind(value.kind) &&
+  finiteVec(value.positionM, 3) &&
+  finiteVec(value.velocityMPerSec, 3) &&
+  posVec3(value.extentM) &&
+  finite(value.yawRadians) &&
+  bool(value.additiveVelocity) &&
+  nonnegative(value.sinkDissipationPerSecond);
 
 /** Scene-owned intent/state only. No GPU handle or mutable simulation grid crosses this boundary. */
 export class WaterAdvancedSimulation {
   readonly recipe: ShallowRecipe;
   readonly body: WaterAdvancedBody;
-  #generation = 1;
-  #sequence = 0;
+  readonly #sim: AdvancedSimLifecycle<WaterAdvancedFrame>;
   #step = 0;
   #status: WaterAdvancedLifecycle = 'initializing';
-  #enabled = true;
-  #reset = true;
   #impacts: WaterAdvancedImpact[] = [];
   #sourceSinks: readonly WaterAdvancedSourceSink[] = [];
   #lastWaterOverlap: number | undefined;
@@ -372,18 +397,12 @@ export class WaterAdvancedSimulation {
   #collisionSurface: WaterAdvancedCollisionSurface = { status: 'disabled' };
   #transform: WaterAdvancedGridTransform;
   #previousTransform: WaterAdvancedGridTransform;
-  #pending: WaterAdvancedFrame | undefined;
-  #submittedSequence = 0;
-  #completedSequence = 0;
   #previousStage: WaterAdvancedShallowStage | null = null;
-  #completion: WaterAdvancedCompletion | undefined;
   #captureCompletions = new Map<number, WaterAdvancedCompletion>();
   #error: WaterAdvancedError | undefined;
   #bake: WaterAdvancedInspection['bake'] = { status: 'idle', request: 0 };
   #captureStages = false;
-  #readbacks: readonly WaterAdvancedTextureReadback[] = [];
   #bakeReadback: WaterAdvancedBakeReadback | undefined;
-  #readbackError: WaterAdvancedError | undefined;
 
   private constructor(
     recipe: ShallowRecipe,
@@ -391,8 +410,12 @@ export class WaterAdvancedSimulation {
     private readonly maximumDeltaSeconds: number,
     private readonly waterSystem: WaterSystem | undefined,
   ) {
-    this.recipe = freezeRecipe(structuredClone(recipe));
+    this.recipe = immutableClone(recipe);
     this.body = Object.freeze({ ...body });
+    this.#sim = new AdvancedSimLifecycle(
+      recipe.guid,
+      'inspect the exact recipe, stage and device generation before retrying or resetting',
+    );
     this.#waterInfo = { status: 'pending', bodyGeneration: body.generation };
     this.#transform = freezeTransform({
       centerXZ: [0, 0],
@@ -415,8 +438,7 @@ export class WaterAdvancedSimulation {
       !recipe.contentVersion ||
       !body.guid ||
       !AssetGuid.parse(body.sourceAssetGuid).ok ||
-      !Number.isSafeInteger(body.generation) ||
-      body.generation <= 0 ||
+      !safeInt(1)(body.generation) ||
       (recipe.asset.riverBakeConfig &&
         recipe.asset.riverBakeConfig.sourceBodyGuid !== body.sourceAssetGuid)
     )
@@ -463,13 +485,12 @@ export class WaterAdvancedSimulation {
     if (system === undefined)
       return Object.freeze({ status: 'pending', reason: 'owner-unavailable' });
     const snapshot = system.snapshot(this.body.guid);
+    const heightOriginM = snapshot?.worldMatrixM[13];
     if (
       snapshot?.sceneGeneration !== this.body.generation ||
-      snapshot.sourceAssetGuid !== this.body.sourceAssetGuid
+      snapshot.sourceAssetGuid !== this.body.sourceAssetGuid ||
+      heightOriginM === undefined
     )
-      return Object.freeze({ status: 'pending', reason: 'body-unavailable' });
-    const heightOriginM = snapshot.worldMatrixM[13];
-    if (heightOriginM === undefined)
       return Object.freeze({ status: 'pending', reason: 'body-unavailable' });
     const positionM: Vec3 = input.pawn?.positionM ?? [
       input.centerXZ[0],
@@ -501,16 +522,7 @@ export class WaterAdvancedSimulation {
   }
 
   failure(code: WaterAdvancedError['code'], expected: string, cause?: unknown): WaterAdvancedError {
-    return Object.freeze({
-      code,
-      expected,
-      hint: 'inspect the exact recipe, stage and device generation before retrying or resetting',
-      detail: Object.freeze({
-        recipeGuid: this.recipe.guid,
-        generation: this.#generation,
-        ...(cause === undefined ? {} : { cause }),
-      }),
-    });
+    return this.#sim.failure(code, expected, cause);
   }
 
   update(input: WaterAdvancedFrameInput): Result<void, WaterAdvancedError> {
@@ -540,17 +552,17 @@ export class WaterAdvancedSimulation {
       centerXZ: center,
       yawRadians: input.yawRadians,
     });
-    if (!this.#enabled) this.#status = 'disabled';
+    if (!this.#sim.enabled) this.#status = 'disabled';
     else if (config?.followPawn && this.#secondsUntilDestroyed === 0) this.retire();
     else if (this.#error)
       this.#status = this.#error.code === 'water-advanced-unsupported' ? 'unsupported' : 'failed';
     else if (this.#collisionSurface.status === 'pending') {
       this.#status = 'waiting-water-surface';
-      this.#pending = undefined;
+      this.#sim.pending = undefined;
     } else if (config?.waterInfoRequired && this.#waterInfo.status !== 'ready')
       this.#status = 'waiting-water-info';
-    else if (!this.#error)
-      this.#status = this.#reset
+    else
+      this.#status = this.#sim.resetFlag
         ? 'initializing'
         : config?.followPawn && this.#secondsUntilDestroyed < 15
           ? 'fading'
@@ -561,41 +573,38 @@ export class WaterAdvancedSimulation {
   bindWaterInfo(waterInfo: WaterAdvancedWaterInfo): void {
     if (waterInfo.bodyGeneration !== this.body.generation) return;
     this.#waterInfo = structuredClone(waterInfo);
-    if (!this.#enabled || this.#status === 'retired' || this.#error) return;
+    if (!this.#sim.enabled || this.#status === 'retired' || this.#error) return;
     if (this.recipe.asset.shallowStageConfig?.waterInfoRequired && waterInfo.status !== 'ready') {
       this.#status = 'waiting-water-info';
-      this.#pending = undefined;
+      this.#sim.pending = undefined;
     } else if (this.#status === 'waiting-water-info')
       this.#status =
         this.#collisionSurface.status === 'pending'
           ? 'waiting-water-surface'
-          : this.#reset
+          : this.#sim.resetFlag
             ? 'initializing'
             : 'active';
   }
 
   requestStageCapture(): void {
     this.#captureStages = true;
-    this.#readbacks = [];
-    this.#readbackError = undefined;
-    this.#pending = undefined;
+    this.#sim.clearReadbacks();
   }
+
   unavailableReadbacks(
     frame: WaterAdvancedFrame,
     cause?: unknown,
   ): Result<void, WaterAdvancedError> {
     if (
-      frame.generation !== this.#generation ||
+      frame.generation !== this.#sim.generation ||
       (!frame.captureStages && frame.bakeRequest === null)
     )
       return ok(undefined);
     this.#captureCompletions.delete(frame.sequence);
-    const error = this.failure(
-      'water-advanced-readback-unavailable',
+    const error = this.#sim.markReadbacksUnavailable(
       'completed feature-texture observations delivered to the source owner',
       cause,
     );
-    this.#readbackError = error;
     if (frame.bakeRequest !== null)
       this.finishBake(
         frame.bakeRequest,
@@ -607,40 +616,28 @@ export class WaterAdvancedSimulation {
       );
     return err(error);
   }
+
   textureReadbacks(): readonly WaterAdvancedTextureReadback[] {
-    return structuredClone(this.#readbacks);
+    return this.#sim.textureReadbacks();
   }
+
   bakeReadback(): WaterAdvancedBakeReadback | undefined {
     return this.#bakeReadback === undefined ? undefined : structuredClone(this.#bakeReadback);
   }
+
   acceptReadbacks(
     frame: WaterAdvancedFrame,
     readbacks: readonly WaterAdvancedTextureReadback[],
   ): Result<void, WaterAdvancedError> {
     if (!frame.captureStages && frame.bakeRequest === null) return ok(undefined);
-    const completion = this.#captureCompletions.get(frame.sequence);
-    if (
-      frame.generation !== this.#generation ||
-      !completion ||
-      readbacks.some(
-        (readback) =>
-          readback.completion.frameId !== completion.frameId ||
-          readback.completion.deviceGeneration !== completion.deviceGeneration ||
-          readback.completion.graphGeneration !== completion.graphGeneration,
-      )
-    )
-      return err(
-        this.failure(
-          'water-advanced-stale-generation',
-          'readbacks from their exact completed simulation frame and current device generation',
-        ),
-      );
-    this.#captureCompletions.delete(frame.sequence);
-    if (readbacks.length === 0)
-      return this.unavailableReadbacks(frame, { reason: 'no-feature-texture-observations' });
-    this.#readbackError = undefined;
-    const capturedReadbacks = structuredClone(
-      readbacks.map((row) => ({
+    const completion =
+      frame.generation === this.#sim.generation
+        ? this.#captureCompletions.get(frame.sequence)
+        : undefined;
+    const accepted = this.#sim.acceptStageReadbacks(
+      readbacks,
+      completion,
+      (row) => ({
         ...row,
         sourceFrame: {
           generation: frame.generation,
@@ -648,14 +645,27 @@ export class WaterAdvancedSimulation {
           step: frame.step,
           timeSeconds: frame.timeSeconds,
         },
-      })),
+      }),
+      'readbacks from their exact completed simulation frame and current device generation',
+      'completed feature-texture observations delivered to the source owner',
+      () => this.#captureCompletions.delete(frame.sequence),
     );
-    this.#readbacks = capturedReadbacks;
+    if (!accepted.ok) {
+      if (
+        accepted.error.code === 'water-advanced-readback-unavailable' &&
+        frame.bakeRequest !== null
+      )
+        this.finishBake(
+          frame.bakeRequest,
+          this.failure('water-advanced-bake-unavailable', 'the completed River Bake texture copy', {
+            reason: 'no-feature-texture-observations',
+          }),
+        );
+      return accepted;
+    }
     if (frame.bakeRequest !== null && this.#bake.request === frame.bakeRequest) {
-      const gridPixels = capturedReadbacks.find((readback) =>
-        readback.name.endsWith('-river-bake'),
-      );
-      const normalPixels = capturedReadbacks.find((readback) =>
+      const gridPixels = accepted.value.find((readback) => readback.name.endsWith('-river-bake'));
+      const normalPixels = accepted.value.find((readback) =>
         readback.name.endsWith('-river-bake-normal'),
       );
       if (gridPixels === undefined || normalPixels === undefined) {
@@ -680,19 +690,16 @@ export class WaterAdvancedSimulation {
   }
 
   enqueueImpact(impact: WaterAdvancedImpact): Result<void, WaterAdvancedError> {
-    if (!this.#enabled || this.#status === 'retired')
+    if (!this.#sim.enabled || this.#status === 'retired')
       return err(
         this.failure('water-advanced-disabled', 'a live enabled simulation for collision input'),
       );
     if (
-      !Number.isSafeInteger(impact.id) ||
-      impact.id < 0 ||
-      !finiteVector(impact.positionM, 3) ||
-      !finiteVector(impact.velocityMPerSec, 3) ||
-      !Number.isFinite(impact.radiusM) ||
-      impact.radiusM <= 0 ||
-      !Number.isFinite(impact.timeSeconds) ||
-      impact.timeSeconds < 0 ||
+      !nonnegInt(impact.id) ||
+      !finiteVec(impact.positionM, 3) ||
+      !finiteVec(impact.velocityMPerSec, 3) ||
+      !positive(impact.radiusM) ||
+      !nonnegative(impact.timeSeconds) ||
       this.#impacts.length >= 128
     )
       return err(
@@ -720,21 +727,7 @@ export class WaterAdvancedSimulation {
     if (
       values.length > 64 ||
       new Set(values.map((value) => value.id)).size !== values.length ||
-      values.some(
-        (value) =>
-          !Number.isSafeInteger(value.id) ||
-          value.id < 0 ||
-          typeof value.enabled !== 'boolean' ||
-          !['source', 'sink'].includes(value.kind) ||
-          !finiteVector(value.positionM, 3) ||
-          !finiteVector(value.velocityMPerSec, 3) ||
-          !finiteVector(value.extentM, 3) ||
-          value.extentM.some((component) => component <= 0) ||
-          !Number.isFinite(value.yawRadians) ||
-          typeof value.additiveVelocity !== 'boolean' ||
-          !Number.isFinite(value.sinkDissipationPerSecond) ||
-          value.sinkDissipationPerSecond < 0,
-      )
+      !values.every(validSourceSink)
     )
       return err(
         this.failure(
@@ -755,53 +748,42 @@ export class WaterAdvancedSimulation {
     return ok(undefined);
   }
 
+  #clearCycle(clearCaptureStages: boolean): void {
+    this.#sim.bumpGeneration();
+    this.#impacts = [];
+    this.#captureCompletions.clear();
+    this.#bakeReadback = undefined;
+    if (clearCaptureStages) this.#captureStages = false;
+    this.#bake = { status: 'idle', request: this.#bake.request };
+  }
+
   setEnabled(enabled: boolean): void {
-    if (this.#status === 'retired') return;
-    if (this.#enabled === enabled) return;
-    this.#enabled = enabled;
+    if (this.#status === 'retired' || this.#sim.enabled === enabled) return;
+    this.#sim.enabled = enabled;
     if (enabled) this.reset();
     else {
-      this.#generation++;
+      this.#clearCycle(true);
       this.#status = 'disabled';
-      this.#pending = undefined;
-      this.#impacts = [];
-      this.#captureCompletions.clear();
-      this.#readbacks = [];
-      this.#bakeReadback = undefined;
-      this.#captureStages = false;
-      this.#bake = { status: 'idle', request: this.#bake.request };
-      this.#completion = undefined;
-      this.#readbackError = undefined;
     }
   }
 
   reset(): void {
     if (this.#status === 'retired') return;
-    this.#generation++;
-    this.#reset = true;
-    this.#pending = undefined;
+    this.#clearCycle(false);
+    this.#sim.resetFlag = true;
     this.#step = 0;
     this.#error = undefined;
-    this.#completion = undefined;
-    this.#captureCompletions.clear();
-    this.#impacts = [];
     this.#previousStage = null;
-    this.#bakeReadback = undefined;
-    this.#readbacks = [];
-    this.#readbackError = undefined;
-    this.#bake = { status: 'idle', request: this.#bake.request };
     this.#previousTransform = this.#transform;
-    this.#status = this.#enabled ? 'initializing' : 'disabled';
+    this.#status = this.#sim.enabled ? 'initializing' : 'disabled';
   }
 
   requestBake(): Result<number, WaterAdvancedError> {
     if (
-      !this.#enabled ||
+      !this.#sim.enabled ||
       !this.recipe.asset.enabledFeatures.includes('riverBake') ||
-      this.#reset ||
-      ['waiting-water-info', 'waiting-water-surface', 'retired', 'failed', 'unsupported'].includes(
-        this.#status,
-      )
+      this.#sim.resetFlag ||
+      BLOCKED_STATUSES.has(this.#status)
     )
       return err(
         this.failure(
@@ -816,47 +798,45 @@ export class WaterAdvancedSimulation {
     )
       return ok(this.#bake.request);
     this.#bake = { status: 'requested', request: this.#bake.request + 1 };
-    this.#pending = undefined;
+    this.#sim.pending = undefined;
     return ok(this.#bake.request);
   }
 
   frame(): WaterAdvancedFrame | undefined {
     if (
-      !this.#enabled ||
+      !this.#sim.enabled ||
       !this.#input ||
       this.#collisionSurface.status === 'pending' ||
-      ['waiting-water-info', 'waiting-water-surface', 'retired', 'failed', 'unsupported'].includes(
-        this.#status,
-      )
+      BLOCKED_STATUSES.has(this.#status) ||
+      !this.recipe.asset.enabledFeatures.includes('shallow')
     )
       return undefined;
-    if (!this.recipe.asset.enabledFeatures.includes('shallow')) return undefined;
-    if (this.#pending) return this.#pending;
+    if (this.#sim.pending) return this.#sim.pending;
     const input = this.#input;
-    const sequence = this.#sequence + 1;
+    const sequence = this.#sim.nextSequence();
     const step = this.#step + 1;
     const bakeRequest = this.#bake.status === 'requested' ? this.#bake.request : null;
     const bakeCapture =
-      bakeRequest === null ? undefined : this.captureBakeSource(input, sequence, step);
-    this.#pending = Object.freeze({
+      bakeRequest === null ? undefined : this.#captureBakeSource(input, sequence, step);
+    this.#sim.pending = Object.freeze({
       recipe: this.recipe,
       body: this.body,
-      generation: this.#generation,
-      sequence: ++this.#sequence,
+      generation: this.#sim.generation,
+      sequence,
       step,
-      reset: this.#reset,
+      reset: this.#sim.resetFlag,
       timeSeconds: input.timeSeconds,
       deltaSeconds: input.deltaSeconds,
       transform: this.#transform,
       previousTransform: this.#previousTransform,
       waterInfo: structuredClone(this.#waterInfo),
       collisionSurface: this.#collisionSurface,
-      impacts: Object.freeze(this.#reset ? [] : [...this.#impacts]),
+      impacts: Object.freeze(this.#sim.resetFlag ? [] : [...this.#impacts]),
       sourceSinks: this.#sourceSinks,
       stages: waterAdvancedStageTasks(
         this.recipe.asset,
-        this.#reset,
-        this.#step + 1,
+        this.#sim.resetFlag,
+        step,
         input.deltaSeconds,
         this.maximumDeltaSeconds,
       ),
@@ -865,10 +845,10 @@ export class WaterAdvancedSimulation {
       ...(bakeCapture === undefined ? {} : { bakeCapture }),
       captureStages: this.#captureStages,
     });
-    return this.#pending;
+    return this.#sim.pending;
   }
 
-  private captureBakeSource(
+  #captureBakeSource(
     input: WaterAdvancedFrameInput,
     sequence: number,
     step: number,
@@ -885,14 +865,12 @@ export class WaterAdvancedSimulation {
       snapshot.sourceAssetGuid.toLowerCase() !== this.body.sourceAssetGuid.toLowerCase() ||
       config.sourceBodyGuid.toLowerCase() !== snapshot.sourceAssetGuid.toLowerCase() ||
       !geometryHash ||
-      snapshot.worldMatrixM.length !== 16 ||
-      !snapshot.worldMatrixM.every(Number.isFinite) ||
+      !finiteVec(snapshot.worldMatrixM, 16) ||
       this.#transform.yawRadians !== 0 ||
       this.#transform.extentM.some((value, index) => value !== config.bakeExtentM[index])
     )
       return undefined;
-    const width = shallow.gridResolution[0];
-    const height = shallow.gridResolution[1];
+    const [width, height] = shallow.gridResolution;
     const spacingXZ: Vec2 = [config.bakeExtentM[0] / width, config.bakeExtentM[1] / height];
     return Object.freeze({
       sourceBodyGuid: snapshot.sourceAssetGuid,
@@ -900,7 +878,7 @@ export class WaterAdvancedSimulation {
       sourceWorldMatrixM: Object.freeze([...snapshot.worldMatrixM]),
       sourceGeometryProjectionHash: geometryHash,
       sourceFrame: Object.freeze({
-        generation: this.#generation,
+        generation: this.#sim.generation,
         sequence,
         step,
         timeSeconds: input.timeSeconds,
@@ -922,7 +900,7 @@ export class WaterAdvancedSimulation {
     frame: WaterAdvancedFrame,
     executedStageCount: number,
   ): Result<void, WaterAdvancedError> {
-    if (frame.generation !== this.#generation || frame.sequence !== this.#pending?.sequence)
+    if (frame.generation !== this.#sim.generation || frame.sequence !== this.#sim.pending?.sequence)
       return err(
         this.failure('water-advanced-stale-generation', 'the pending complete simulation step'),
       );
@@ -934,18 +912,18 @@ export class WaterAdvancedSimulation {
           { expected: frame.stages.length, actual: executedStageCount },
         ),
       );
-    this.#submittedSequence = frame.sequence;
+    this.#sim.submittedSequence = frame.sequence;
     this.#step = frame.step;
     this.#previousStage = frame.stages.at(-1)?.stage ?? null;
     this.#previousTransform = frame.transform;
-    this.#reset = false;
+    this.#sim.resetFlag = false;
     if (!frame.reset) {
       const consumed = new Set(frame.impacts.map((value) => value.id));
       this.#impacts = this.#impacts.filter((value) => !consumed.has(value.id));
     }
     if (frame.captureStages) this.#captureStages = false;
     if (frame.bakeRequest !== null) this.#bake = { status: 'reading', request: frame.bakeRequest };
-    this.#pending = undefined;
+    this.#sim.pending = undefined;
     return ok(undefined);
   }
 
@@ -954,11 +932,9 @@ export class WaterAdvancedSimulation {
     completion: WaterAdvancedCompletion,
   ): Result<void, WaterAdvancedError> {
     if (
-      frame.generation !== this.#generation ||
-      frame.sequence > this.#submittedSequence ||
-      ![completion.frameId, completion.deviceGeneration, completion.graphGeneration].every(
-        (value) => Number.isSafeInteger(value) && value >= 0,
-      )
+      frame.generation !== this.#sim.generation ||
+      frame.sequence > this.#sim.submittedSequence ||
+      !isValidCompletion(completion)
     )
       return err(
         this.failure(
@@ -968,9 +944,7 @@ export class WaterAdvancedSimulation {
       );
     if (frame.captureStages || frame.bakeRequest !== null)
       this.#captureCompletions.set(frame.sequence, Object.freeze({ ...completion }));
-    if (frame.sequence <= this.#completedSequence) return ok(undefined);
-    this.#completedSequence = frame.sequence;
-    this.#completion = Object.freeze({ ...completion });
+    this.#sim.recordCompletion(frame.sequence, completion);
     return ok(undefined);
   }
 
@@ -986,39 +960,31 @@ export class WaterAdvancedSimulation {
   fail(error: WaterAdvancedError): void {
     this.#error = error;
     this.#status = error.code === 'water-advanced-unsupported' ? 'unsupported' : 'failed';
-    this.#pending = undefined;
+    this.#sim.pending = undefined;
   }
 
   deviceLost(): void {
     if (this.#status !== 'retired') this.reset();
   }
+
   retire(): void {
     if (this.#status === 'retired') return;
-    this.#generation++;
+    this.#clearCycle(true);
     this.#status = 'retired';
-    this.#enabled = false;
-    this.#pending = undefined;
+    this.#sim.enabled = false;
     this.#input = undefined;
-    this.#impacts = [];
     this.#sourceSinks = [];
-    this.#captureCompletions.clear();
-    this.#readbacks = [];
-    this.#bakeReadback = undefined;
-    this.#captureStages = false;
-    this.#bake = { status: 'idle', request: this.#bake.request };
-    this.#completion = undefined;
-    this.#readbackError = undefined;
   }
 
   inspect(): WaterAdvancedInspection {
     return Object.freeze({
       recipeGuid: this.recipe.guid,
       body: this.body,
-      generation: this.#generation,
+      generation: this.#sim.generation,
       status: this.#status,
       step: this.#step,
-      submittedSequence: this.#submittedSequence,
-      completedSequence: this.#completedSequence,
+      submittedSequence: this.#sim.submittedSequence,
+      completedSequence: this.#sim.completedSequence,
       previousStage: this.#previousStage,
       queuedImpacts: this.#impacts.length,
       sourceSinkCount: this.#sourceSinks.length,
@@ -1028,8 +994,8 @@ export class WaterAdvancedSimulation {
       collisionSurface: this.#collisionSurface,
       secondsUntilDestroyed: this.#secondsUntilDestroyed,
       bake: this.#bake,
-      ...(this.#completion ? { completion: this.#completion } : {}),
-      ...(this.#readbackError ? { readbackError: this.#readbackError } : {}),
+      ...(this.#sim.completion ? { completion: this.#sim.completion } : {}),
+      ...(this.#sim.readbackError ? { readbackError: this.#sim.readbackError } : {}),
       ...(this.#error ? { error: this.#error } : {}),
     });
   }

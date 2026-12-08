@@ -643,6 +643,7 @@ it('minifies a Canvas checker in linear light and falsifies a base-level-only vi
         world.update(1 / 60).unwrap();
         const receipt = renderValue(renderer.draw({ source: lease, geometryLane: 'direct' }));
         renderValue(await receipt.completed);
+        return receipt;
       };
       const read = async () => {
         const shot = await page.elementLocator(display).screenshot({ base64: true });
@@ -657,11 +658,23 @@ it('minifies a Canvas checker in linear light and falsifies a base-level-only vi
         const data = readback.getImageData(56, 56, 16, 16).data;
         return { bytes, values: Array.from({ length: 16 * 16 }, (_, i) => data[i * 4] ?? 0) };
       };
+      let receipt = await drawFrame();
+      for (let frame = 0; frame < 60 && receipt.presentation !== 'ready'; frame++) {
+        if (receipt.preparationCompleted !== undefined) {
+          renderValue(await receipt.preparationCompleted);
+        }
+        receipt = await drawFrame();
+      }
       for (let i = 0; i < 3; i++) await drawFrame();
-      // A new material is drawn once its pipelines finish compiling; until then the
-      // transparent canvas shows the white page behind it.
+      // A new material is drawn once its pipelines finish compiling; until then
+      // the cleared canvas shows only the unrendered background (black for opaque,
+      // white page for premultiplied).
       let shot = await read();
-      for (let frame = 0; frame < 60 && shot.values.every((value) => value === 255); frame++) {
+      for (
+        let frame = 0;
+        frame < 60 && shot.values.every((value) => value === 255 || value === 0);
+        frame++
+      ) {
         await drawFrame();
         shot = await read();
       }

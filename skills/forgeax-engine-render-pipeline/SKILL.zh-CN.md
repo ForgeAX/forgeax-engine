@@ -11,6 +11,9 @@
 <a id="volumetric-clouds"></a>
 ## 体积云
 
+本节用于接入或调整现有云层。需要按参考图制作一套新的四张云纹理时，转到
+[云纹理制作](../forgeax-engine-cloud-authoring/SKILL.zh-CN.md)。
+
 Standard HDR、单采样 Camera、Atmosphere、DirectionalLight、每 World 一个 VolumetricCloudLayer。将 [Render 示例](../../packages/render/examples/volumetric-clouds) 复制到项目资产根；安装后可在 `@forgeax/engine` 内置的 Render 包中找到 `examples/volumetric-clouds`。
 
 从 @forgeax/engine/render/authoring 用 cloudMaterialKind 加载 cloudGuids.material，两个实例 GUID 用 cloudMaterialInstanceKind。从 @forgeax/engine/render spawn VolumetricCloudLayer，传 material handle、米制 altitude/thickness；base 选项保留初始实例。键盘 press edge 在同一 layer 设置 materialInstance，每次选择增加 requestRevision。World 代码/检查字段见[云创作契约](../../packages/render/README.md#volumetric-cloud-authoring-and-transport)。
@@ -19,6 +22,8 @@ Standard HDR、单采样 Camera、Atmosphere、DirectionalLight、每 World 一�
 
 <a id="water"></a>
 ## 水
+
+湖、河、海多水体场景、Single-Layer Water 光学/泡沫/水下、浮力、流体、焦散及 GPU/CPU WaterMesh 切换的完整创作见 [ForgeAX 水体指南](../forgeax-engine-water/SKILL.zh-CN.md)。
 
 湖泊波浪、表面查询、浮力从 Water [Lake Starter](../../packages/water/README.md#start-with-a-lake) 开始，匹配 SDK/npm 均附带。test-experimental Water 工作明确选择它，先验证可见浏览器帧再加交互。单独水观感 mesh 用 stock single-layer-medium 材质。
 
@@ -81,11 +86,11 @@ RenderFeature plan 明确用 ok({pendingSource:{resource,reason},work:[]}) 等 i
 | 天空 | Pack 生成线性 HDR EquirectAsset，绑 SkyboxBackground/Skylight | 同资产供背景/IBL，物理空气用 Atmosphere |
 | Mesh | Transform+MeshFilter{assetHandle}+MeshRenderer{materials:[handle]} | assets.load(guid,'mesh'|'material') 获取 handle |
 
-材质在 Pack 用 Materials.standard({baseColor,roughness,metallic,emissive,emissiveIntensity}) 或 unlit；CSS/hex 是 sRGB，数字 tuple 线性，见[材质](../forgeax-engine-material/SKILL.zh-CN.md)。Camera tonemap 默认 TONEMAP_NONE；ACES_FILMIC 电影曲线，AGX 是去饱和基础曲线、用于低饱和调色（SDK effects/lighting.md 预设）。exposure 所有曲线下是 Three toneMappingExposure；Three WebGPU 忽略 material.toneMapped。antialias 可 FXAA/MSAA/TAA/SMAA、默认 none，bloom:BLOOM_ENABLED。
+材质在 Pack 用 Materials.standard({baseColor,roughness,metallic,emissive,emissiveIntensity}) 或 unlit；CSS/hex 是 sRGB，数字 tuple 线性，见[材质](../forgeax-engine-material/SKILL.zh-CN.md)。Camera tonemap 默认 TONEMAP_NONE；ACES_FILMIC 电影曲线，AGX 是去饱和基础曲线、用于低饱和调色（SDK effects/lighting.md 预设）。exposure 所有曲线下是 Three toneMappingExposure；Three WebGPU 忽略 material.toneMapped。antialias 可 FXAA/SMAA/MSAA/MSAA_FXAA/TAA/TSR、默认 none，bloom:BLOOM_ENABLED。跨端轻量默认选 `FXAA`/`SMAA`；Forward 追求几何边缘且目标端支持 HDR MSAA 时选 `MSAA`/`MSAA_FXAA`；Deferred 或远距高密微几何闪烁选 `TAA`/`TSR`（并在资产侧用带 mipmap 贴图替代亚像素纯顶点色微面）。
 
-sRGB hex 用 math.color.linearRgb(0xRRGGBB)，同 THREE.Color；definePack 参数默认必须字面线性 [r,g,b]，裸 tuple 已线性。Skylight 是辐亮度非辐照度，同 Unreal SkyLight；Three Hemisphere/Ambient 强度 I 对应 I/π。Atmosphere 下 ambient 随太阳的天空 radiance；Three ambient 固定。
+sRGB hex 用 math.color.linearRgb(0xRRGGBB)，同 THREE.Color；definePack 参数默认必须字面线性 [r,g,b]，裸 tuple 已线性。Skylight 是辐亮度非辐照度，同 Unreal SkyLight；Three Hemisphere/Ambient 强度 I 对应 I/π。Atmosphere 下 ambient 随太阳的天空 radiance；无 Atmosphere 且无 equirect 时，纯色 Skylight 会向全方向辐射常量 `color * intensity`（默认 `color` 为纯白 `[1,1,1]`），同 intensity 下比物理天空亮 5–10 倍——移除 Atmosphere 时须同步下调独立 `Skylight.intensity`（约 0.2–0.4 并带天空色温）与 `DirectionalLight.intensity`（约 2–4）避免场景泛白。Three ambient 固定。
 
-光先 castShadow:true，再 DirectionalShadowFilterValue.<label>，实体用 ShadowParticipation 排除。Standard renderPath 默认 forward；auto 按设备 storage、6 MRT、基础 Deferred attachment byte budget 选 Deferred，否则 Forward；相机/效果不改变此默认，recover 按新设备重选，inspect.profile.renderPath 报具体路径。显式 forward/deferred 保准入。Diffuse GI 需 Deferred；CapsuleShadow 在 WebGL2 Forward 可用 cooked screen-data。Deferred 保后续 Forward-only opaque pass，stock AO 用其之前 GBuffer；全场景 SceneData consumer 仍要完整 producer 覆盖。雾/大气/体积/自定义 pass 按需读；解释不清黑帧先 RHI Debug。
+光先 castShadow:true，再 DirectionalShadowFilterValue.<label>，实体用 ShadowParticipation 排除。Standard renderPath 默认 forward；auto 按设备 storage、6 MRT、基础 Deferred attachment byte budget 选 Deferred，否则 Forward；相机/效果不改变此默认，recover 按新设备重选，inspect.profile.renderPath 报具体路径。显式 forward/deferred 保准入。Diffuse GI（`irradiance-field` / `screen-probe`，目前属实验性特性）需 Deferred；CapsuleShadow 在 WebGL2 Forward 可用 cooked screen-data。Deferred 保后续 Forward-only opaque pass，stock AO 用其之前 GBuffer；全场景 SceneData consumer 仍要完整 producer 覆盖。雾/大气/体积/自定义 pass 按需读；解释不清黑帧先 RHI Debug。
 
 > [!IMPORTANT]
 > RenderPipeline.build 只声明 typed topology。Renderer 独占 compile、LKG 替换、execute、retire、finish() 和每帧一次 queue.submit()。
@@ -142,6 +147,7 @@ Camera.transparency:TRANSPARENCY_WEIGHTED_BLENDED 对符合 draw 用 oit-accumul
 |:--|:--|
 | tone/bloom/FXAA/MSAA | Camera 字段 |
 | 图像 lens ghost | LensFlare，HDR、Bloom 后 |
+| 太阳光束（穿过树叶、地形、云边） | LightShafts，HDR、TAA/TSR 前 |
 | Skybox | SkyboxBackground |
 | 立体三布局 | 透视 Camera+StereoCamera |
 | ray GI 屏外 rough/glossy 反射 | Deferred diffuseGi:{gather,reflections:{}} 默认0.4/0.1、ibl:false；任意 gather。exact 追两 lobe；irradiance-field/screen-probe 高于 trace threshold 读 cache，低于 Global SDF→Card 追踪并去噪（hit-distance reprojection、同 reflector rejection、3x3 variance clamp、8-frame cap、edge-stop，irradiance-field.reflection-temporal/.reflection-denoise）。SSR 优先、world 补 miss；[Lite](../../packages/render/README.md#lite-reflections-world-traced-specular-indirect) |
@@ -283,6 +289,10 @@ near/far/both 共 signed thin-lens CoC，quality 仅 tap density 不改半径。
 ### 内置镜头光晕
 
 LensFlare 是 HDR companion，Unreal 模型：线性 HDR 超 threshold（r+g+b）的像素 disc blur（bokehSize），屏偏移 X 的源重映为8个 ghostScales[i]*X，以 ghostTints/tint 染色。Bloom 后、exposure/tone 前。0 intensity/0 tint/无 live ghost 精确零工作。无需光实体，被遮挡源非亮像素自然消失。非法 lens-flare-invalid-parameter。见[契约](../../packages/render/README.md#camera-lens-flare)。
+
+### 内置光束
+
+LightShafts 是 HDR 相机 companion，按 Unreal light shaft bloom 与 GPU Gems 3 实现屏幕空间太阳光束：投影太阳附近未遮挡、亮度超 threshold 且以 maxBrightness 封顶（场景线性亮度）的像素朝太阳径向模糊，在 TAA/TSR、Bloom 与曝光前叠加；结果在距太阳 falloffRadius 个屏幕高度处衰减为零（默认 0.6），晴空不会给全画面蒙纱。按视角与屏外距离淡出；0 intensity/0 上限/0 tint 精确零工作。非法 light-shafts-invalid-parameter。见[契约](../../packages/render/README.md#camera-light-shafts)。
 
 ### 内置桶形畸变
 

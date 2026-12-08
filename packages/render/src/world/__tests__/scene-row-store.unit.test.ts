@@ -11,10 +11,10 @@ import {
   endRenderFrame,
   RenderPrepare,
 } from '../render-world';
-import { RenderSceneRowStore } from '../scene-row-store';
 import {
   type RenderSceneAdoption,
   RenderSceneDelta,
+  RenderSceneRowStore,
   RenderSceneRows,
   registerSceneSystem,
   sceneRowStep,

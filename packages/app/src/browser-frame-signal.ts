@@ -10,7 +10,7 @@
 import {
   freezeBarrelDistortionMapping,
   freezeSubmittedEditorAssistanceFrame,
-} from '@forgeax/engine-render';
+} from '@forgeax/engine-render/internal/host-data';
 import { loadTimelineNow, recordLoadTimeline } from '@forgeax/engine-types';
 
 export const FORGEAX_FRAME_SUBMITTED_EVENT = 'forgeax:frame-submitted';
@@ -41,15 +41,16 @@ export function retainBrowserFrameSubmitted(
   return release;
 }
 
-export interface BrowserFrameSubmitted {
+export type FrameReceiptEvidence = Pick<
+  import('@forgeax/engine-render').FrameReceipt,
+  'shadowWorkload' | 'configurationRevision' | 'graphGeneration' | 'barrelDistortion'
+>;
+
+export interface BrowserFrameSubmitted extends FrameReceiptEvidence {
   readonly presentation?: import('@forgeax/engine-render').FramePresentation;
-  readonly configurationRevision?: number;
   readonly editorAssistance?: import('@forgeax/engine-render').SubmittedEditorAssistanceFrame;
-  readonly shadowWorkload?: import('@forgeax/engine-render').ShadowWorkloadObservation;
   readonly frameId: number;
   readonly deviceGeneration: number;
-  /** Compiled graph identity paired with this submitted picture. */
-  readonly graphGeneration?: number;
   /**
    * Render Worker cadence: milliseconds between the start of the previous
    * draw and this one on the Render Worker clock. Absent for the first draw
@@ -100,12 +101,6 @@ export interface BrowserFrameSubmitted {
   /** World/session identity owned by the active App execution. */
   readonly worldIdentity?: string;
   /**
-   * Effective output mapping published with the accepted frame. `undefined`
-   * means no accepted submitted display context is available; it is not an
-   * identity mapping and display consumers must reject the query.
-   */
-  readonly barrelDistortion?: import('@forgeax/engine-render').BarrelDistortionMapping;
-  /**
    * The in-process App loop forwards the exact receipt. Worker execution
    * transports the serializable mapping POD alongside frame identity because
    * a receipt's completion promise is not transferable; consumers must gate
@@ -114,15 +109,11 @@ export interface BrowserFrameSubmitted {
   readonly receipt?: import('@forgeax/engine-render').FrameReceipt;
 }
 
-export interface BrowserFrameCompleted {
-  readonly configurationRevision?: number;
-  readonly shadowWorkload?: import('@forgeax/engine-render').ShadowWorkloadObservation;
+export interface BrowserFrameCompleted extends Omit<FrameReceiptEvidence, 'graphGeneration'> {
   readonly frameId: number;
   readonly deviceGeneration: number;
   /** World/session identity owned by the active App execution. */
   readonly worldIdentity?: string;
-  /** Output mapping of this completed receipt, independent of later canvas resizes. */
-  readonly barrelDistortion?: import('@forgeax/engine-render').BarrelDistortionMapping;
   readonly presentation: import('@forgeax/engine-render').FramePresentation;
   readonly presentationPendingReason?: import('@forgeax/engine-render').FramePresentationPendingReason;
   /**
@@ -220,14 +211,13 @@ export function publishBrowserFrameSubmitted(
   milestones.firstSubmitted ??= loadTimelineNow();
   // Dawn-node smoke canvases expose only the drawing-buffer surface; browser
   // event dispatch is optional there, while the internal snapshot remains.
-  if (typeof CustomEvent === 'function' && typeof canvas.dispatchEvent === 'function') {
+  if (typeof CustomEvent === 'function' && typeof canvas.dispatchEvent === 'function')
     canvas.dispatchEvent(
       new CustomEvent(FORGEAX_FRAME_SUBMITTED_EVENT, {
         detail: published,
         composed: true,
       }),
     );
-  }
 }
 
 /** Subscribe to immutable submitted-frame facts on a browser canvas. */
@@ -256,12 +246,11 @@ export function publishBrowserFrameCompleted(
     completed: published,
   });
   recordFrameMilestone(canvas, event);
-  if (typeof CustomEvent === 'function' && typeof canvas.dispatchEvent === 'function') {
+  if (typeof CustomEvent === 'function' && typeof canvas.dispatchEvent === 'function')
     canvas.dispatchEvent(
       new CustomEvent(FORGEAX_FRAME_COMPLETED_EVENT, {
         detail: published,
         composed: true,
       }),
     );
-  }
 }

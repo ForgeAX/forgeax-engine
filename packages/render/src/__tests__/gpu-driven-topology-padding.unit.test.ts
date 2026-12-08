@@ -48,7 +48,7 @@ it('preserves exact physical bytes across authored LOD prefixes and zero-capacit
         batches: f.original.batches.map((batch) => ({
           ...batch,
           lod: {
-            coverages: Array.from({ length: levels }, (_, level) => 1 / (level + 1)),
+            screenSizes: Array.from({ length: levels }, (_, level) => 1 / (level + 1)),
             ranges: Array.from({ length: levels - 1 }, (_, level) => ({
               first: level + 1,
               count: level + 2,

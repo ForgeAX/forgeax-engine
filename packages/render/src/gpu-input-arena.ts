@@ -1,3 +1,4 @@
+import { mat4 } from '@forgeax/engine-math';
 import {
   type Buffer,
   err,
@@ -7,17 +8,250 @@ import {
   RhiError,
   type RhiQueue,
 } from '@forgeax/engine-rhi';
-import { type GpuInputPreparation, InputPreparation } from './gpu-input-preparation';
+import { shouldShrinkCapacity } from './dynamic-capacity';
 import { StableRangeAllocator } from './stable-range-allocator';
 
-export type { GpuInputPreparation, GpuInputPreparationStatus } from './gpu-input-preparation';
+export interface GpuInputPreparationStatus {
+  readonly phase: 'copying' | 'current' | 'committed' | 'released' | 'failed';
+  readonly copiedBytes: number;
+  readonly extentBytes: number;
+  readonly uploadBytes: number;
+}
+
+/** Numeric upload only. The Inputs owner must separately prepare every native consumer. */
+export interface GpuInputPreparation {
+  step(maxBytes: number): Result<GpuInputPreparationStatus, RhiError>;
+  isCurrent(): boolean;
+  commitPrepared(): Result<void, RhiError>;
+  inspect(): GpuInputPreparationStatus;
+  release(): void;
+}
+
+interface InputPreparationHost {
+  snapshot(): { readonly words: Uint32Array<ArrayBuffer>; readonly revision: number };
+  current(): boolean;
+  write(
+    queue: RhiQueue,
+    buffer: Buffer,
+    words: Uint32Array<ArrayBuffer>,
+    start: number,
+    count: number,
+  ): Result<void, RhiError>;
+  publish(task: InputPreparation, revision: number, extent: number): Result<void, RhiError>;
+  detach(task: InputPreparation): void;
+}
+
+const MAX_PATCH_WRITES = 8;
+
+function invalidPrep(expected: string): RhiError {
+  return RhiError.invalidDescriptor(
+    expected,
+    'finish or release the private upload; native buffers and consumers remain owned by Inputs',
+  );
+}
+
+/** One private observer of the Arena's actual bytes; it owns no numeric allocation. */
+class InputPreparation {
+  readonly api: GpuInputPreparation;
+  private host: InputPreparationHost | undefined;
+  private queue: RhiQueue | undefined;
+  private buffer: Buffer | undefined;
+  private readonly dirty = new Map<number, DirtyRange>();
+  private copiedWords = 0;
+  private readRevision = -1;
+  private extentBytes: number;
+  private uploadedBytes = 0;
+  private busy = false;
+  private closed: 'committed' | 'released' | undefined;
+  private failure: RhiError | undefined;
+
+  constructor(host: InputPreparationHost, queue: RhiQueue, buffer: Buffer) {
+    this.host = host;
+    this.queue = queue;
+    this.buffer = buffer;
+    this.extentBytes = host.snapshot().words.byteLength;
+    this.api = Object.freeze({
+      step: (bytes: number) => this.step(bytes),
+      isCurrent: () => !this.busy && this.current(),
+      commitPrepared: () => this.commitPrepared(),
+      inspect: () => this.inspect(),
+      release: () => this.close('released'),
+    });
+  }
+
+  changed(address: number, count: number, index: number): void {
+    if (this.closed !== undefined || this.failure !== undefined) return;
+    try {
+      const previous = this.dirty.get(address);
+      this.dirty.set(address, {
+        start: Math.min(previous?.start ?? Infinity, address + index),
+        end: Math.max(previous?.end ?? 0, address + count),
+      });
+    } catch (cause) {
+      this.fault(cause);
+    }
+  }
+
+  private current(): boolean {
+    const host = this.host;
+    if (this.closed !== undefined || this.failure !== undefined || host?.current() !== true)
+      return false;
+    const source = host.snapshot();
+    return (
+      this.copiedWords === source.words.length &&
+      this.dirty.size === 0 &&
+      this.readRevision === source.revision &&
+      host.current()
+    );
+  }
+
+  private inspect(): GpuInputPreparationStatus {
+    return {
+      phase:
+        this.closed ??
+        (this.failure !== undefined ? 'failed' : this.current() ? 'current' : 'copying'),
+      copiedBytes: this.copiedWords * 4,
+      extentBytes: this.host?.snapshot().words.byteLength ?? this.extentBytes,
+      uploadBytes: this.uploadedBytes,
+    };
+  }
+
+  private step(maxBytes: number): Result<GpuInputPreparationStatus, RhiError> {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 4 || maxBytes % 4 !== 0)
+      return err(invalidPrep('an aligned upload quantum of at least four bytes'));
+    if (this.busy) return err(invalidPrep('a preparation outside its current write'));
+    if (this.failure !== undefined) return err(this.failure);
+    const host = this.host;
+    if (host === undefined || !host.current())
+      return err(invalidPrep('the original live upload session'));
+    this.busy = true;
+    try {
+      const source = host.snapshot();
+      this.extentBytes = source.words.byteLength;
+      const result = this.copyStep(host, source, maxBytes / 4);
+      if (!result.ok) return result;
+      if (this.failure !== undefined) return err(this.failure);
+      if (this.host !== host || !host.current())
+        return err(invalidPrep('unchanged upload ownership after writing'));
+      const after = host.snapshot();
+      this.extentBytes = after.words.byteLength;
+      if (this.copiedWords === after.words.length && this.dirty.size === 0)
+        this.readRevision = after.revision;
+      return ok(this.inspect());
+    } catch (cause) {
+      return err(this.fault(cause));
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private write(
+    host: InputPreparationHost,
+    words: Uint32Array<ArrayBuffer>,
+    start: number,
+    count: number,
+  ): Result<void, RhiError> {
+    const queue = this.queue;
+    const buffer = this.buffer;
+    if (queue === undefined || buffer === undefined || this.host !== host)
+      return err(invalidPrep('a live private target'));
+    const result = host.write(queue, buffer, words, start, count);
+    if (result.ok) this.uploadedBytes += count * 4;
+    return result;
+  }
+
+  private copyStep(
+    host: InputPreparationHost,
+    { words, revision }: ReturnType<InputPreparationHost['snapshot']>,
+    budget: number,
+  ): Result<void, RhiError> {
+    if (this.dirty.size > 1 && words.length <= budget) {
+      const result = this.write(host, words, 0, words.length);
+      if (
+        result.ok &&
+        this.host === host &&
+        host.current() &&
+        host.snapshot().revision === revision
+      ) {
+        this.copiedWords = words.length;
+        this.dirty.clear();
+      }
+      return result;
+    }
+    if (this.copiedWords < words.length) {
+      const count = Math.min(budget, words.length - this.copiedWords);
+      const result = this.write(host, words, this.copiedWords, count);
+      if (result.ok && this.host === host && host.current()) this.copiedWords += count;
+      return result;
+    }
+    return this.copyDirty(host, words, budget);
+  }
+
+  private copyDirty(
+    host: InputPreparationHost,
+    words: Uint32Array<ArrayBuffer>,
+    budget: number,
+  ): Result<void, RhiError> {
+    const patches = Math.min(this.dirty.size, MAX_PATCH_WRITES);
+    let remaining = budget;
+    for (let i = 0; i < patches && remaining > 0; i++) {
+      const next = this.dirty.entries().next();
+      if (next.done) break;
+      const [address, ticket] = next.value;
+      const end = Math.min(ticket.end, ticket.start + remaining);
+      const count = end - ticket.start;
+      const result = this.write(host, words, ticket.start, count);
+      if (!result.ok || this.host !== host || !host.current() || host.snapshot().words !== words)
+        return result;
+      const current = this.dirty.get(address);
+      this.dirty.delete(address);
+      if (current !== ticket) {
+        if (current !== undefined) this.dirty.set(address, current);
+      } else if (end < ticket.end) this.dirty.set(address, { start: end, end: ticket.end });
+      remaining -= count;
+    }
+    return ok(undefined);
+  }
+
+  private commitPrepared(): Result<void, RhiError> {
+    if (this.busy || !this.current()) return err(invalidPrep('a complete current private upload'));
+    const host = this.host;
+    if (host === undefined) return err(invalidPrep('the issuing upload owner'));
+    const source = host.snapshot();
+    const result = host.publish(this, source.revision, source.words.byteLength);
+    if (result.ok) this.close('committed');
+    return result;
+  }
+
+  private fault(cause: unknown): RhiError {
+    this.failure ??= Object.assign(
+      new RhiError({
+        code: 'internal-error',
+        expected: 'a confirmed private numeric upload',
+        hint: 'retire this candidate buffer in its Inputs owner; the active upload is unchanged',
+      }),
+      { cause },
+    );
+    return this.failure;
+  }
+
+  private close(phase: 'committed' | 'released'): void {
+    if (this.closed !== undefined) return;
+    this.closed = phase;
+    const host = this.host;
+    this.host = undefined;
+    this.queue = undefined;
+    this.buffer = undefined;
+    this.dirty.clear();
+    host?.detach(this);
+  }
+}
 
 function invalid(expected: string): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
+  return RhiError.invalidDescriptor(
     expected,
-    hint: 'retain each numeric owner until its final task, and retire device uploads independently',
-  });
+    'retain each numeric owner until its final task, and retire device uploads independently',
+  );
 }
 function u32(value: number): void {
   if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff)
@@ -49,6 +283,7 @@ export interface GpuInputUpload {
     queue: RhiQueue,
     buffer: Buffer,
     descriptors?: readonly GpuInputDescriptorReservation[],
+    capacityBytes?: number,
   ): Result<GpuInputPreparation, RhiError>;
   release(): void;
 }
@@ -64,6 +299,7 @@ export interface GpuInputDescriptorReservation {
 }
 
 const COALESCE_GAP_WORDS = 64;
+const INITIAL_WORDS = 256;
 type DirtyRange = { start: number; end: number };
 interface UploadConnection {
   released: boolean;
@@ -88,7 +324,7 @@ interface PreparingUpload {
 export class GpuInputArena {
   // Pose frames retire and re-create rows of a few recurring sizes.
   private readonly ranges = new StableRangeAllocator(1 << 19);
-  private words = new Uint32Array(256);
+  private words = new Uint32Array(INITIAL_WORDS);
   private floats = new Float32Array(this.words.buffer);
   private readonly pending = new Map<number, DirtyRange>();
   private pendingOrder = new Uint32Array(0);
@@ -98,6 +334,8 @@ export class GpuInputArena {
   private readonly usedTargets = new WeakSet<Buffer>();
   private writing = 0;
   private revision = 0;
+  private liveWords = 1;
+  private reviewTail = false;
   private failed = false;
   private disposed = false;
   private readonly privateDescriptors = new WeakMap<
@@ -117,6 +355,39 @@ export class GpuInputArena {
   }
   assertLive(): void {
     if (!this.live) throw invalid('a live CPU numeric arena');
+  }
+
+  /** At frame acceptance, return only a proven unused tail. Native readers
+   * keep their buffers, and private preparation keeps its original extent. */
+  reclaimTail(): void {
+    const capacity = this.words.length;
+    if (
+      !this.reviewTail ||
+      this.writing !== 0 ||
+      this.preparing !== undefined ||
+      !this.live ||
+      !shouldShrinkCapacity(this.liveWords, capacity)
+    )
+      return;
+    this.reviewTail = false;
+    const extent = this.ranges.releaseTail();
+    if (!shouldShrinkCapacity(extent, capacity)) return;
+    let words = INITIAL_WORDS;
+    while (words < extent) words *= 2;
+    const next = this.words.slice(0, words);
+    const floats = new Float32Array(next.buffer);
+    this.words = next;
+    this.floats = floats;
+    if (this.pendingOrder.length > words) this.pendingOrder = new Uint32Array(0);
+  }
+
+  private releaseRange(address: number, words: number): void {
+    // A non-tail release cannot expose a new upper bound. Keep an existing
+    // review pending until the population becomes small enough to consider it.
+    const wasTail = address + words === this.ranges.reservedCapacity();
+    this.ranges.release(address, words);
+    this.liveWords -= words;
+    this.reviewTail ||= wasTail;
   }
   /** Reusable address-ordered view of the pending population. */
   private sortedPending(): Uint32Array {
@@ -161,10 +432,12 @@ export class GpuInputArena {
       }
       this.words.fill(0, address, end);
       this.changed(address, wordCount);
+      this.liveWords += wordCount;
       return address;
     } catch (cause) {
       this.pending.delete(address);
       try {
+        this.reviewTail ||= address + wordCount === this.ranges.reservedCapacity();
         this.ranges.release(address, wordCount);
       } catch (cleanup) {
         this.failed = true;
@@ -184,6 +457,7 @@ export class GpuInputArena {
     if (wordCount === 0 || wordCount > Math.floor(this.byteLimit / 4))
       throw invalid('a nonempty private descriptor within the arena budget');
     const range = this.ranges.reserve(wordCount);
+    this.liveWords += wordCount;
     let owner: GpuInputArena | undefined = this;
     let words: Uint32Array | undefined;
     let failure: { cause: unknown } | undefined;
@@ -220,7 +494,10 @@ export class GpuInputArena {
         if (held === undefined) return;
         owner = undefined;
         try {
+          const wasTail = range.start + wordCount === held.ranges.reservedCapacity();
           range.release();
+          held.liveWords -= wordCount;
+          held.reviewTail ||= wasTail;
           words = undefined;
           held.privateDescriptors.delete(api);
         } catch (cause) {
@@ -283,21 +560,25 @@ export class GpuInputArena {
       throw invalid('private numeric backing within the arena budget');
     return words * 4;
   }
+  private assertRange(
+    address: number,
+    count: number,
+    expected: string,
+    allowZeroCount = false,
+  ): void {
+    this.assertLive();
+    u32(address);
+    u32(count);
+    if (address === 0 || (!allowZeroCount && count === 0) || address + count > this.words.length)
+      throw invalid(expected);
+  }
   /** Write a descriptor suffix while dirty tracking retains the complete
    * allocation identity and extent. index=0 writes the ordinary whole row.
    */
   writeDescriptor(address: number, source: DataView, wordCount: number, index = 0): void {
-    this.assertLive();
-    u32(address);
-    u32(wordCount);
+    this.assertRange(address, wordCount, 'a complete numeric descriptor within owned storage');
     u32(index);
-    if (
-      address === 0 ||
-      wordCount === 0 ||
-      index >= wordCount ||
-      address + wordCount > this.words.length ||
-      (wordCount - index) * 4 > source.byteLength
-    )
+    if (index >= wordCount || (wordCount - index) * 4 > source.byteLength)
       throw invalid('a complete numeric descriptor within owned storage');
     let changed = false;
     for (let i = index; i < wordCount; i++) {
@@ -309,13 +590,10 @@ export class GpuInputArena {
     if (changed) this.changed(address, wordCount, index);
   }
   writeDescriptorWord(address: number, wordCount: number, index: number, value: number): void {
-    this.assertLive();
-    u32(address);
-    u32(wordCount);
+    this.assertRange(address, wordCount, 'one word within a complete owned numeric descriptor');
     u32(index);
     u32(value);
-    if (address === 0 || index >= wordCount || address + wordCount > this.words.length)
-      throw invalid('one word within a complete owned numeric descriptor');
+    if (index >= wordCount) throw invalid('one word within a complete owned numeric descriptor');
     if (this.words[address + index] === value) return;
     this.words[address + index] = value;
     this.changed(address, index + 1, index);
@@ -326,6 +604,12 @@ export class GpuInputArena {
     if (address >= this.words.length) throw invalid('a retained numeric word');
     return this.words[address] as number;
   }
+  /** Copy accepted descriptor words without lending a view of the live backing. */
+  readWords(address: number, out: Uint32Array): void {
+    this.assertRange(address, out.length, 'a complete retained numeric descriptor', true);
+    out.set(this.words.subarray(address, address + out.length));
+  }
+
   /** Copy from the current backing; never lend a view that growth could invalidate. */
   readFloatWord(address: number): number {
     this.assertLive();
@@ -335,35 +619,44 @@ export class GpuInputArena {
   }
 
   readFloatWords(address: number, out: Float32Array): void {
-    this.assertLive();
-    u32(address);
-    if (address === 0 || out.length === 0 || address + out.length > this.words.length)
-      throw invalid('a complete retained numeric float range');
+    this.assertRange(address, out.length, 'a complete retained numeric float range');
     for (let lane = 0; lane < out.length; lane++) out[lane] = this.floats[address + lane] as number;
   }
-  fillDescriptor(address: number, count: number, value: number): void {
-    this.assertLive();
-    u32(address);
+
+  /** Write paired retained matrices to a task-owned packed range and check the rounded products. */
+  readMatrixProducts(
+    out: Float32Array,
+    offset: number,
+    left: number,
+    right: number,
+    count: number,
+  ): boolean {
+    const expected = 'two complete retained matrix ranges and a complete packed output';
+    u32(offset);
     u32(count);
+    const lanes = count * 16;
+    this.assertRange(left, lanes, expected);
+    this.assertRange(right, lanes, expected);
+    if (offset + lanes > out.length) throw invalid(expected);
+    const floats = this.floats;
+    for (let lane = 0; lane < lanes; lane += 16)
+      mat4.multiply(out, floats, floats, right + lane, left + lane, offset + lane);
+    for (let lane = offset, end = offset + lanes; lane < end; lane++) {
+      const value = out[lane] as number;
+      // A rounded Float32 lands strictly between the infinities exactly when finite.
+      if (!(value > -Infinity && value < Infinity)) return false;
+    }
+    return true;
+  }
+  fillDescriptor(address: number, count: number, value: number): void {
+    this.assertRange(address, count, 'a complete owned numeric fill range');
     u32(value);
-    if (address === 0 || count === 0 || address + count > this.words.length)
-      throw invalid('a complete owned numeric fill range');
     this.words.fill(value, address, address + count);
     this.changed(address, count);
   }
   copyDescriptor(address: number, source: number, count: number): void {
-    this.assertLive();
-    u32(address);
-    u32(source);
-    u32(count);
-    if (
-      address === 0 ||
-      source === 0 ||
-      count === 0 ||
-      address + count > this.words.length ||
-      source + count > this.words.length
-    )
-      throw invalid('complete retained numeric copy ranges');
+    this.assertRange(address, count, 'complete retained numeric copy ranges');
+    this.assertRange(source, count, 'complete retained numeric copy ranges');
     this.words.copyWithin(address, source, source + count);
     this.changed(address, count);
   }
@@ -375,7 +668,7 @@ export class GpuInputArena {
       throw invalid('a numeric descriptor range within owned storage');
     this.pending.delete(address);
     try {
-      this.ranges.release(address, wordCount);
+      this.releaseRange(address, wordCount);
     } catch (cause) {
       this.failed = true;
       throw cause;
@@ -404,8 +697,8 @@ export class GpuInputArena {
         connection.target.queue === queue,
       activate: () => this.activateConnection(connection),
       flush: (queue, buffer, initial) => this.flushConnection(connection, queue, buffer, initial),
-      prepare: (queue, buffer, descriptors) =>
-        this.prepareConnection(connection, queue, buffer, descriptors),
+      prepare: (queue, buffer, descriptors, capacityBytes) =>
+        this.prepareConnection(connection, queue, buffer, descriptors, capacityBytes),
       release: () => this.releaseConnection(connection),
     };
   }
@@ -602,6 +895,7 @@ export class GpuInputArena {
     queue: RhiQueue,
     buffer: Buffer,
     descriptors: readonly GpuInputDescriptorReservation[] = [],
+    capacityBytes?: number,
   ): Result<GpuInputPreparation, RhiError> {
     if (
       !this.live ||
@@ -614,8 +908,16 @@ export class GpuInputArena {
     )
       return err(invalid('one detached upload incarnation with a fresh private native target'));
     const owned = [...new Set(descriptors)].sort((a, b) => a.address - b.address);
-    const privateWords =
-      owned.length === 0 ? undefined : new Uint32Array(this.preparationByteLength(owned) / 4);
+    const required = owned.length === 0 ? this.byteLength : this.preparationByteLength(owned);
+    const allocated = capacityBytes ?? required;
+    if (
+      !Number.isSafeInteger(allocated) ||
+      allocated % 4 !== 0 ||
+      allocated < required ||
+      (owned.length !== 0 && allocated > this.byteLimit)
+    )
+      return err(invalid('one prepared numeric backing within the granted native capacity'));
+    const privateWords = owned.length === 0 ? undefined : new Uint32Array(allocated / 4);
     const task: InputPreparation = new InputPreparation(
       {
         snapshot: () => ({ words: privateWords ?? this.words, revision: this.revision }),

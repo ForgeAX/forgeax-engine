@@ -15,9 +15,15 @@ export interface Issue<C extends string> {
  * Why a gate did not evaluate an invariant on a subject. `not-requested`: the caller left out the
  * option that turns the check on. `missing-input`: the option was given but the subject lacks what
  * the check needs. `unsupported`: the gate cannot evaluate this kind of subject. `budget`: a
- * sample, voxel or size limit stopped it.
+ * sample, voxel or size limit stopped it. `session-poisoned`: an earlier operation failed, so the
+ * session's mesh is partial and no check ran on it.
  */
-export type UncheckedReason = 'missing-input' | 'not-requested' | 'unsupported' | 'budget';
+export type UncheckedReason =
+  | 'missing-input'
+  | 'not-requested'
+  | 'unsupported'
+  | 'budget'
+  | 'session-poisoned';
 
 /**
  * What a gate looked at, by the gate's own issue codes: subjects evaluated per code, and subjects
@@ -43,7 +49,7 @@ const SAMPLE = 8;
  * the checking loop forgot shows up instead of vanishing from the count.
  */
 export function coverageOf<C extends string>(
-  enumerated: Readonly<Partial<Record<C, readonly string[]>>>,
+  enumerated: Readonly<Partial<Record<C, readonly string[] | ReadonlySet<string>>>>,
   evaluated: Readonly<Partial<Record<C, ReadonlySet<string>>>>,
   skipped: readonly {
     readonly code: C;
@@ -54,24 +60,36 @@ export function coverageOf<C extends string>(
   const checked: { code: C; subjects: number }[] = [];
   const unchecked: { code: C; reason: UncheckedReason; subjects: number; sample: string[] }[] = [];
   for (const code of Object.keys(enumerated) as C[]) {
+    const input = enumerated[code];
+    const subjects = input instanceof Set ? input : new Set(input);
     const done = evaluated[code];
+    if (subjects === done) {
+      if (subjects.size > 0) checked.push({ code, subjects: subjects.size });
+      continue;
+    }
     const why = new Map<string, UncheckedReason>();
     for (const s of skipped) if (s.code === code) why.set(s.subject, s.reason);
-    const left = new Map<UncheckedReason, string[]>();
+    const left = new Map<
+      UncheckedReason,
+      { code: C; reason: UncheckedReason; subjects: number; sample: string[] }
+    >();
     let count = 0;
-    for (const subject of new Set(enumerated[code] ?? [])) {
+    for (const subject of subjects) {
       if (done?.has(subject) === true) {
         count++;
         continue;
       }
       const reason = why.get(subject) ?? 'unsupported';
-      const names = left.get(reason);
-      if (names === undefined) left.set(reason, [subject]);
-      else names.push(subject);
+      let entry = left.get(reason);
+      if (entry === undefined) {
+        entry = { code, reason, subjects: 0, sample: [] };
+        left.set(reason, entry);
+        unchecked.push(entry);
+      }
+      entry.subjects++;
+      if (entry.sample.length < SAMPLE) entry.sample.push(subject);
     }
     if (count > 0) checked.push({ code, subjects: count });
-    for (const [reason, names] of left)
-      unchecked.push({ code, reason, subjects: names.length, sample: names.slice(0, SAMPLE) });
   }
   return { checked, unchecked };
 }

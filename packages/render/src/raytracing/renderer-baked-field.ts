@@ -1,6 +1,6 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
-import { type Buffer, RhiError } from '@forgeax/engine-rhi';
+import type { Buffer, RhiError } from '@forgeax/engine-rhi';
 import type { AssetHandle } from '@forgeax/engine-types';
 import type { RendererGenerationFence } from '../assembly/renderer-frame-transaction';
 import { ResidencyLifetime } from '../device/residency-lifetime';
@@ -23,6 +23,7 @@ import {
   irradianceVolumeProbeMeta,
   validateIrradianceVolume,
 } from './irradiance-volume';
+import { createOwnedBuffers, inspectRhiError, rayPreparationError } from './prepare-pipeline';
 import { requirePublishedKernel } from './published-kernel';
 
 export interface BakedFieldFrameInput {
@@ -106,15 +107,7 @@ function createViewGrid(
     previous.width === width &&
     previous.height === height;
   const output = sameOutput ? previous.output : allocateViewOutput(device, width * height * 16);
-  const created: Buffer[] = [];
-  const make = (label: string, size: number, usage = storage) => {
-    const buffer = device.createBuffer({ label: `baked-field.${label}`, size, usage }).unwrap();
-    created.push(buffer);
-    return buffer;
-  };
-  const destroy = () => {
-    for (const buffer of created) device.destroyBuffer(buffer);
-  };
+  const { make, destroy } = createOwnedBuffers(device, 'baked-field', storage);
   try {
     const frame = { buffer: make('frame', IRRADIANCE_FIELD_FRAME_BYTES, 64 | 8) };
     const dimensions = new Uint32Array([gatherWidth, gatherHeight, width, height]);
@@ -219,16 +212,7 @@ export class RendererBakedField {
               bytes: ready.source.bytes,
             },
           }),
-      ...(this.#error === undefined
-        ? {}
-        : {
-            error: {
-              code: this.#error.code,
-              expected: this.#error.expected,
-              hint: this.#error.hint,
-              detail: this.#error.detail,
-            },
-          }),
+      ...(this.#error === undefined ? {} : { error: inspectRhiError(this.#error) }),
     };
   }
 
@@ -393,22 +377,13 @@ export class RendererBakedField {
   #fail(runtime: RenderSystemInternals, cause: unknown): void {
     this.#ready = undefined;
     this.#replaceGrid(undefined);
-    this.#error =
-      cause instanceof RhiError
-        ? cause
-        : new RhiError({
-            code: 'rhi-not-available',
-            expected:
-              'a published irradiance-volume Catalog asset whose probes fit the storage binding limit for baked GI',
-            hint: 'inspect the volume GUID in the Catalog; rebake it through the irradiance-volume NativeCooker',
-            detail: {
-              error: {
-                code: 'baked-field-preparation',
-                message: cause instanceof Error ? cause.message : JSON.stringify(cause),
-                ...(typeof cause === 'object' && cause !== null ? { detail: cause } : {}),
-              },
-            },
-          });
+    this.#error = rayPreparationError(
+      'a published irradiance-volume Catalog asset whose probes fit the storage binding limit for baked GI',
+      'inspect the volume GUID in the Catalog; rebake it through the irradiance-volume NativeCooker',
+      'baked-field-preparation',
+      cause,
+      true,
+    );
     runtime.errorRegistry.fire(this.#error);
   }
 
@@ -473,24 +448,18 @@ export class RendererBakedField {
       if (fence.currentGeneration() !== fence.capturedGeneration)
         throw new Error('baked field selection changed during program preparation');
       const { sampleLayout, view, composite } = kernels;
-      const owned: Buffer[] = [];
+      const { make, destroy } = createOwnedBuffers(device, 'baked-field', storage);
       const limit = device.limits.maxStorageBufferBindingSize;
       const upload = (label: string, bytes: ArrayBufferView, usage = storage) => {
         if ((usage & 64) === 0 && bytes.byteLength > limit)
           throw new Error(
             `baked ${label} of ${bytes.byteLength} bytes exceeds the storage binding limit`,
           );
-        const buffer = device
-          .createBuffer({ label: `baked-field.${label}`, size: bytes.byteLength, usage })
-          .unwrap();
-        owned.push(buffer);
+        const buffer = make(label, bytes.byteLength, usage);
         device.queue
           .writeBuffer(buffer, 0, new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength))
           .unwrap();
         return { buffer, size: bytes.byteLength };
-      };
-      const destroy = () => {
-        for (const buffer of owned) device.destroyBuffer(buffer);
       };
       try {
         const [dx, dy, dz] = volume.dimensions;

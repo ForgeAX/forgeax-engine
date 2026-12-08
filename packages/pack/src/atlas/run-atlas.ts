@@ -129,9 +129,7 @@ async function decodePngs(paths: readonly string[], upng: UpngModule): Promise<A
     const decoded = upng.decode(bytes);
     const rgbaFrames = upng.toRGBA8(decoded);
     const first = rgbaFrames[0];
-    if (first === undefined) {
-      throw new Error(`upng-js produced no RGBA frame for ${p}`);
-    }
+    if (first === undefined) throw new Error(`upng-js produced no RGBA frame for ${p}`);
     out.push({
       name: nameFromPath(p),
       width: decoded.width,
@@ -223,7 +221,7 @@ async function writeAtlasArtifacts(
 /** Execute the atlas producer for callers that already own command output. */
 export async function runAtlasCommand(rest: string[] | AtlasRequest, cwd: string) {
   const argsOutcome = parseAtlasArgs(rest, cwd);
-  if (!argsOutcome.ok) {
+  if (!argsOutcome.ok)
     return {
       ok: false as const,
       error: {
@@ -234,7 +232,6 @@ export async function runAtlasCommand(rest: string[] | AtlasRequest, cwd: string
         detail: { receivedCount: 0 },
       },
     };
-  }
   const args = argsOutcome.value;
 
   const { glob } = await import('glob');

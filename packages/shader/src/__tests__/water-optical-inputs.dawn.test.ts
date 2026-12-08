@@ -4,6 +4,7 @@ import { expect, it } from 'vitest';
 const root = new URL('../', import.meta.url);
 const water = readFileSync(new URL('single-layer-water.wgsl', root), 'utf8');
 const standard = readFileSync(new URL('standard-lighting.wgsl', root), 'utf8');
+const underwater = readFileSync(new URL('water-underwater.wgsl', root), 'utf8');
 const color = water.slice(water.indexOf('fn waterColor('));
 const imports = Object.fromEntries(
   [
@@ -53,6 +54,42 @@ function functionSource(source: string, name: string): string {
   if (start < 0 || depth !== 0) throw new Error(`Missing production function ${name}`);
   return source.slice(start, end);
 }
+
+it('keeps authored waterline opacity while bounding its projected coverage', async () => {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error('Waterline coverage requires a Dawn adapter');
+  const device = await adapter.requestDevice();
+  try {
+    const samples = await dispatch(
+      device,
+      `
+${functionSource(underwater, 'waterlineRampIntegral')}
+${functionSource(underwater, 'waterlineBandCoverage')}
+@group(0) @binding(100) var<storage, read_write> output: array<vec4f>;
+@compute @workgroup_size(1) fn main() {
+  output[0] = vec4f(
+    waterlineBandCoverage(0.003, 0.01, 0.25, 0.0001),
+    waterlineBandCoverage(0.0, 0.01, 0.25, 0.0001),
+    waterlineBandCoverage(0.0, 0.0, 0.25, 0.0001),
+    waterlineBandCoverage(0.0, 0.001, 0.0, 0.004));
+}`,
+      [],
+      1,
+      1,
+    );
+    expect(samples[0]).toBe(0);
+    expect(samples[1]).toBeGreaterThan(0.95);
+    expect(samples[2]).toBe(0);
+    expect(samples[3]).toBeCloseTo(0.25, 6);
+  } finally {
+    device.destroy();
+  }
+});
+
+it('keeps Deferred waterColor free of inline forwardSsrWater and confines it to waterForwardColor', () => {
+  expect(functionSource(water, 'waterColor')).not.toContain('forwardSsrWater');
+  expect(functionSource(water, 'waterForwardColor')).toContain('forwardSsrWater');
+});
 
 async function compose(source: string, atmosphere = false): Promise<string> {
   const compiler = await import(
@@ -538,7 +575,7 @@ fn capture(sky: SkylightUniforms, normal: vec3<f32>, toCamera: vec3<f32>, roughn
 ${capture}
   return vec4<f32>(captureSky, reflectionWeight);
 }
-fn standardCapture(sky: SkylightUniforms, normal: vec3<f32>, direction: vec3<f32>, roughness: f32, worldPosition: vec3<f32>, prefilterMap: texture_2d<f32>, prefilterSampler: sampler) -> vec3<f32> {
+fn standardCapture(sky: SkylightUniforms, reflectionNormal: vec3<f32>, direction: vec3<f32>, roughness: f32, worldPosition: vec3<f32>, prefilterMap: texture_2d<f32>, prefilterSampler: sampler) -> vec3<f32> {
 ${standardLookup}
   return specular;
 }
@@ -583,7 +620,7 @@ ${standardLookup}
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('Water optical regression requires Dawn');
   const device = await adapter.requestDevice();
-  const view = device.createBuffer({ size: 1392, usage: GPUBufferUsage.UNIFORM });
+  const view = device.createBuffer({ size: 1408, usage: GPUBufferUsage.UNIFORM });
   const local = directionAtlas(device, 0);
   try {
     const actual = await dispatch(
@@ -654,7 +691,7 @@ struct Input { positionWS: vec3<f32> }
 ${solar}
   let ground = atmosphere_solar_transmittance(view.atmosphere, vec3<f32>(0.0, 6360.5, 0.0), vec3<f32>(0.8, 0.6, 0.0), atmosphereTransmittance, viewLinearSampler);
   let expectedAtmosphere = select(vec3<f32>(1.0), ground, atmosphereEnabled);
-  let expectedCloud = cloud_direct_solar_factor(input.positionWS, view.cloudShadowOrigin.xyz, view.cloudShadowRight.xyz, view.cloudShadowUp.xyz, view.cloudShadowProjection);
+  let expectedCloud = cloud_direct_solar_factor(input.positionWS, view.cloudShadowOrigin, view.cloudShadowRight.xyz, view.cloudShadowUp.xyz, view.cloudShadowProjection);
   result[id.x * 2u] = vec4<f32>(scattered, 1.0);
   result[id.x * 2u + 1u] = vec4<f32>(integral * (ambient + view.lightColor * shadow * phase * expectedAtmosphere * expectedCloud), 1.0);
 }`,

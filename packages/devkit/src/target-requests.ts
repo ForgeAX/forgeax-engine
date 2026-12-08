@@ -63,9 +63,8 @@ export class TargetRequests<Id, Details extends object> {
       },
     });
     this.#pending.set(id, request);
-    if (timeout !== undefined) {
+    if (timeout !== undefined)
       timer = setTimeout(() => cancelWith(() => timeout.error()), timeout.ms);
-    }
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) onAbort();
     return promise as Promise<T>;

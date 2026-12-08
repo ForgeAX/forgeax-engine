@@ -6,113 +6,23 @@ export function ssrColorExtent(scene: ColorExtent): ColorExtent {
   return { width: mipDimension(scene.width, 1), height: mipDimension(scene.height, 1) };
 }
 
-/** Metadata belongs to the selected scene-color producer, independently of SSR history. */
-export interface SsrColorViewport {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-  readonly referenceWidth: number;
-  readonly referenceHeight: number;
-}
-
-export interface SsrSceneColorHistoryInput<T> {
-  readonly source: T;
-  readonly viewport: SsrColorViewport;
-  readonly preExposure: number;
-  readonly deviceGeneration: number;
-  readonly valid: boolean;
-}
-
-export type SsrSceneColorSelection<T> =
-  | { readonly kind: 'current'; readonly preExposureCorrection: 1 }
-  | {
-      readonly kind: 'custom' | 'half-taa' | 'taa';
-      readonly input: SsrSceneColorHistoryInput<T>;
-      readonly preExposureCorrection: number;
-    };
-
-export function fullSsrColorViewport(width: number, height: number): SsrColorViewport {
-  return { x: 0, y: 0, width, height, referenceWidth: width, referenceHeight: height };
-}
-
-export function isSsrColorViewport(viewport: SsrColorViewport): boolean {
-  return (
-    Object.values(viewport).every(Number.isSafeInteger) &&
-    viewport.x >= 0 &&
-    viewport.y >= 0 &&
-    viewport.width > 0 &&
-    viewport.height > 0 &&
-    viewport.referenceWidth > 0 &&
-    viewport.referenceHeight > 0 &&
-    viewport.x + viewport.width <= viewport.referenceWidth &&
-    viewport.y + viewport.height <= viewport.referenceHeight
-  );
-}
-
-function usable<T>(
-  input: SsrSceneColorHistoryInput<T> | undefined,
-  deviceGeneration: number,
-): input is SsrSceneColorHistoryInput<T> {
-  if (
-    input === undefined ||
-    !input.valid ||
-    input.deviceGeneration !== deviceGeneration ||
-    !Number.isFinite(input.preExposure) ||
-    input.preExposure <= 0
-  )
-    return false;
-  return isSsrColorViewport(input.viewport);
-}
-
-/** Only actual published producers participate; absence never creates a history capability. */
-export function selectSsrSceneColorInput<T>(input: {
-  readonly deviceGeneration: number;
-  readonly currentPreExposure: number;
-  readonly custom?: SsrSceneColorHistoryInput<T>;
-  readonly halfTaaEnabled?: boolean;
-  readonly halfTaa?: SsrSceneColorHistoryInput<T>;
-  readonly taa?: SsrSceneColorHistoryInput<T>;
-}): SsrSceneColorSelection<T> {
-  if (!Number.isFinite(input.currentPreExposure) || input.currentPreExposure <= 0)
-    return { kind: 'current', preExposureCorrection: 1 };
-  const candidates = [
-    ['custom', input.custom],
-    ['half-taa', input.halfTaaEnabled === true ? input.halfTaa : undefined],
-    ['taa', input.taa],
-  ] as const;
-  for (const [kind, candidate] of candidates) {
-    if (usable(candidate, input.deviceGeneration))
-      return {
-        kind,
-        input: candidate,
-        preExposureCorrection: input.currentPreExposure / candidate.preExposure,
-      };
-  }
-  return { kind: 'current', preExposureCorrection: 1 };
-}
-
-/** Screen UV to the producer's saved viewport within its reference allocation. */
-export function writeSsrColorViewport(
+/** Both color producers fill their target. Clamp screen samples to the centers of its edge texels. */
+export function writeFullSsrColorViewport(
   output: DataView,
   byteOffset: number,
-  viewport: SsrColorViewport,
+  width: number,
+  height: number,
 ): void {
-  const scaleBias = [
-    viewport.width / viewport.referenceWidth,
-    viewport.height / viewport.referenceHeight,
-    viewport.x / viewport.referenceWidth,
-    viewport.y / viewport.referenceHeight,
-  ];
-  const bounds = [
-    (viewport.x + 0.5) / viewport.referenceWidth,
-    (viewport.y + 0.5) / viewport.referenceHeight,
-    (viewport.x + viewport.width - 0.5) / viewport.referenceWidth,
-    (viewport.y + viewport.height - 0.5) / viewport.referenceHeight,
-  ];
-  for (const [index, value] of [...scaleBias, ...bounds].entries())
-    output.setFloat32(byteOffset + index * 4, value, true);
+  output.setFloat32(byteOffset, 1, true);
+  output.setFloat32(byteOffset + 4, 1, true);
+  output.setFloat32(byteOffset + 8, 0, true);
+  output.setFloat32(byteOffset + 12, 0, true);
+  output.setFloat32(byteOffset + 16, 0.5 / width, true);
+  output.setFloat32(byteOffset + 20, 0.5 / height, true);
+  output.setFloat32(byteOffset + 24, (width - 0.5) / width, true);
+  output.setFloat32(byteOffset + 28, (height - 0.5) / height, true);
 }
+
 export const SSR_SCENE_COLOR_HISTORY_PROGRAM = {
   name: 'forgeax.ssr-scene-color-history',
   kind: 'fullscreen' as const,

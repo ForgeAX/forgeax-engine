@@ -1,51 +1,36 @@
 import type { AssetVersion, runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
-
-import type { World } from '@forgeax/engine-ecs';
-
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { textureReadbackLayout } from '@forgeax/engine-rhi';
-
 import { type Asset, err, ok, type Result, textureFormatBlock } from '@forgeax/engine-types';
-
 import { type RenderError, RenderFeatureStageFailedError } from '../errors/render';
-
 import type { PostProcessShaderEntry } from '../fullscreen-post-process-pass';
-
 import type { RenderFeatureHostInspection } from '../inspection-types';
-
 import type {
   PreparedGraphicsReference,
   PreparedGraphicsResolvedSnapshot,
   PreparedGraphicsResolver,
 } from '../prepare/prepared-graphics-resolver';
-
 import type {
   FeatureTextureReadbackDeclaration,
   FramePresentationPendingReason,
 } from '../render-contract';
-
 import { featureScopeKey, type NativeFeatureWorkRouting } from './frame-plan';
-
 import type { PreparedPlanResources } from './native-resource-admission';
-
 import type {
   RenderFeaturePassDeclaration,
   RenderFeaturePlannedFrame,
   RenderFeaturePlanSignatureSnapshot,
 } from './plan';
-
 import type {
   RenderFeatureGpuBufferRef,
   RenderFeatureGpuComputePassDescriptor,
 } from './prepared-gpu-work';
-
 import type {
   RenderFeatureGraphicsPassDescriptor,
   RenderFeaturePreparedGraphicsState,
   RenderFeaturePreparedRef,
 } from './prepared-graphics';
-
 import type { PreparedGraphicsStore, PreparedGraphicsTransaction } from './prepared-graphics-store';
-
 import type {
   RenderFeature,
   RenderFeatureErrorDescriptor,
@@ -54,12 +39,46 @@ import type {
   RenderFeatureTargetHandle,
 } from './types';
 
+export const PLAN_CLOUD = 1;
+export const PLAN_WATER = 2;
+export const PLAN_NATIVE = 4;
+export const PLAN_SUBMISSION_SENSITIVE = 8;
+export const PLAN_PREPARED_RESOURCE_KEY = 16;
+type StandardFeatureStage = typeof PLAN_CLOUD | typeof PLAN_WATER;
+
+/** Selected by the built-in roster using the actual producer object. */
+export const standardFeatureStages = new WeakMap<RenderFeature<unknown>, StandardFeatureStage>();
+
 export const planExecutionProjections = new WeakMap<
   RenderFeaturePlannedFrame,
-  { readonly execution: RenderFeaturePlanExecution; readonly nativeSignature?: string }
+  {
+    readonly execution: RenderFeaturePlanExecution;
+    readonly flags: number;
+  }
 >();
 
+/** Submission work consumed by an encoder and acknowledged only by its accepted frame/view. */
+export type RenderFeatureGraphReceipt<Graph extends object = object> = {
+  readonly frame: number;
+  readonly generation: number;
+  readonly view: EntityHandle | undefined;
+  readonly plans: readonly RenderFeaturePlannedFrame[];
+} & (
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'commands'; readonly executions: readonly RenderFeaturePlanExecution[] }
+  | { readonly kind: 'compiled'; readonly graph: Graph }
+);
+
 export interface RenderFeaturePlanExecutionPass {
+  readonly deformationTexture?: {
+    readonly bindings: import('./prepared-gpu-work').RenderFeatureResolvedGpuBuffer;
+    readonly width: number;
+    readonly height: number;
+    readonly volume: boolean;
+    readonly pose: Float32Array | undefined;
+    readonly destination: import('./prepared-gpu-work').RenderFeatureResolvedGpuBuffer;
+    readonly vertexCount: number;
+  };
   readonly temporal?: import('./temporal-stage').RenderFeatureTemporalStage | undefined;
   readonly enabled?: boolean | undefined;
   readonly shadowCaster?: true;
@@ -93,7 +112,7 @@ export interface RenderFeaturePlanExecution {
   readonly featureIdentity: string;
   readonly order: number;
   readonly placement?: import('./types').RenderFeaturePlacement;
-  readonly materialTextureTargets?: readonly RenderFeatureTargetHandle[];
+  readonly retainedTextureTargets?: readonly RenderFeatureTargetHandle[];
   readonly passes: readonly RenderFeaturePlanExecutionPass[];
 }
 
@@ -176,6 +195,21 @@ export type FeatureAssetVersionOwner = Readonly<{
   contentRevision?: number;
 }>;
 
+function conflictingReadback(
+  previous: FeatureTextureReadbackDeclaration,
+  row: FeatureTextureReadbackDeclaration,
+): boolean {
+  return (
+    previous.targetName !== row.targetName ||
+    previous.viewIdentity !== row.viewIdentity ||
+    previous.format !== row.format ||
+    previous.width !== row.width ||
+    previous.height !== row.height ||
+    previous.bytesPerRow !== row.bytesPerRow ||
+    previous.byteLength !== row.byteLength
+  );
+}
+
 export function frameFeatureTextureReadbacks(
   results: readonly RenderFeatureFrameResult[],
 ): readonly FeatureTextureReadbackDeclaration[] {
@@ -218,29 +252,17 @@ export function frameFeatureTextureReadbacks(
             bytesPerRow: layout.bytesPerRow,
             byteLength: layout.byteLength,
           });
-          const retainFeatureReadbackLayout = () => {
-            const key = `${row.featureIdentity}\u0000${row.viewIdentity}\u0000${row.name}`;
-            const previous = byIdentity.get(key);
-            if (
-              previous !== undefined &&
-              (previous.targetName !== row.targetName ||
-                previous.viewIdentity !== row.viewIdentity ||
-                previous.format !== row.format ||
-                previous.width !== row.width ||
-                previous.height !== row.height ||
-                previous.bytesPerRow !== row.bytesPerRow ||
-                previous.byteLength !== row.byteLength)
-            )
-              throw new RenderFeatureStageFailedError(
-                execution.featureIdentity,
-                execution.order,
-                'plan',
-                'next-frame',
-                new Error(`feature texture readback '${row.name}' has conflicting view layouts`),
-              );
-            byIdentity.set(key, previous ?? row);
-          };
-          retainFeatureReadbackLayout();
+          const key = `${row.featureIdentity}\u0000${row.viewIdentity}\u0000${row.name}`;
+          const previous = byIdentity.get(key);
+          if (previous !== undefined && conflictingReadback(previous, row))
+            throw new RenderFeatureStageFailedError(
+              execution.featureIdentity,
+              execution.order,
+              'plan',
+              'next-frame',
+              new Error(`feature texture readback '${row.name}' has conflicting view layouts`),
+            );
+          byIdentity.set(key, previous ?? row);
         }
       }
     }
@@ -248,20 +270,58 @@ export function frameFeatureTextureReadbacks(
   return Object.freeze([...byIdentity.values()]);
 }
 
+type ResolvedGpuBuffer = import('./prepared-gpu-work').RenderFeatureResolvedGpuBuffer;
+type ResolvedGraphicsResource =
+  import('../prepare/prepared-graphics-resolver').PreparedGraphicsResolvedResource;
+
+function captureIndirectBuffers(
+  descriptor: RenderFeatureGraphicsPassDescriptor,
+  resolver: PreparedGraphicsResolver,
+  gpuBuffers: Map<RenderFeatureGpuBufferRef, ResolvedGpuBuffer>,
+): void {
+  for (const draw of descriptor.draws) {
+    if (draw.kind === 'draw-indirect' || draw.kind === 'draw-indexed-indirect') {
+      const ref = draw.command.buffer;
+      if (!gpuBuffers.has(ref)) {
+        const buffer = resolver.resolveGpuBuffer?.(ref);
+        if (buffer !== undefined) gpuBuffers.set(ref, buffer);
+      }
+    }
+  }
+}
+
+function captureBoundBuffers(
+  resources: Iterable<ResolvedGraphicsResource>,
+  resolveGpuResource: ((name: string) => ResolvedGpuBuffer | undefined) | undefined,
+  gpuResources: Map<string, ResolvedGpuBuffer>,
+): void {
+  for (const resource of resources) {
+    if (resource.kind !== 'bindings') continue;
+    for (const binding of resource.descriptor?.values.bufferBindings ?? []) {
+      const buffer = resolveGpuResource?.(binding.resource);
+      if (buffer !== undefined) gpuResources.set(binding.resource, buffer);
+    }
+    for (const field of ['storageBuffers', 'uniformBuffers'] as const) {
+      const names = resource.descriptor?.values[field];
+      if (!Array.isArray(names)) continue;
+      for (const name of names)
+        if (typeof name === 'string' && !gpuResources.has(name)) {
+          const buffer = resolveGpuResource?.(name);
+          if (buffer !== undefined) gpuResources.set(name, buffer);
+        }
+    }
+  }
+}
+
 export function resolveGraphicsSnapshot(
   resolver: PreparedGraphicsResolver,
-  descriptor: import('./prepared-graphics').RenderFeatureGraphicsPassDescriptor,
+  descriptor: RenderFeatureGraphicsPassDescriptor,
   generation: number,
-  resolveGpuResource?: (
-    name: string,
-  ) => import('./prepared-gpu-work').RenderFeatureResolvedGpuBuffer | undefined,
+  resolveGpuResource?: (name: string) => ResolvedGpuBuffer | undefined,
   captureGpuResources = false,
   onResolutionFailure?: (reference: PreparedGraphicsReference, error: RenderError) => void,
 ): Result<PreparedGraphicsResolvedSnapshot, RenderError> {
-  const resources = new Map<
-    object,
-    import('../prepare/prepared-graphics-resolver').PreparedGraphicsResolvedResource
-  >();
+  const resources = new Map<object, ResolvedGraphicsResource>();
   // Draw order: pipeline, bindings, vertex data, then index data.
   const resolveReference = (reference: PreparedGraphicsReference): RenderError | undefined => {
     if (resources.has(reference)) return undefined;
@@ -292,42 +352,10 @@ export function resolveGraphicsSnapshot(
   let readGpuBuffer = resolver.resolveGpuBuffer;
   let readGpuResource = resolveGpuResource;
   if (captureGpuResources) {
-    const gpuBuffers = new Map<
-      RenderFeatureGpuBufferRef,
-      import('./prepared-gpu-work').RenderFeatureResolvedGpuBuffer
-    >();
-    const gpuResources = new Map<
-      string,
-      import('./prepared-gpu-work').RenderFeatureResolvedGpuBuffer
-    >();
-    const captureGraphicsGpuDependencies = () => {
-      for (const draw of descriptor.draws) {
-        if (draw.kind === 'draw-indirect' || draw.kind === 'draw-indexed-indirect') {
-          const ref = draw.command.buffer;
-          if (!gpuBuffers.has(ref)) {
-            const buffer = resolver.resolveGpuBuffer?.(ref);
-            if (buffer !== undefined) gpuBuffers.set(ref, buffer);
-          }
-        }
-      }
-      for (const resource of resources.values()) {
-        if (resource.kind !== 'bindings') continue;
-        for (const binding of resource.descriptor?.values.bufferBindings ?? []) {
-          const buffer = resolveGpuResource?.(binding.resource);
-          if (buffer !== undefined) gpuResources.set(binding.resource, buffer);
-        }
-        for (const field of ['storageBuffers', 'uniformBuffers'] as const) {
-          const names = resource.descriptor?.values[field];
-          if (!Array.isArray(names)) continue;
-          for (const name of names)
-            if (typeof name === 'string' && !gpuResources.has(name)) {
-              const buffer = resolveGpuResource?.(name);
-              if (buffer !== undefined) gpuResources.set(name, buffer);
-            }
-        }
-      }
-    };
-    captureGraphicsGpuDependencies();
+    const gpuBuffers = new Map<RenderFeatureGpuBufferRef, ResolvedGpuBuffer>();
+    const gpuResources = new Map<string, ResolvedGpuBuffer>();
+    captureIndirectBuffers(descriptor, resolver, gpuBuffers);
+    captureBoundBuffers(resources.values(), resolveGpuResource, gpuResources);
     if (readGpuBuffer !== undefined) readGpuBuffer = (reference) => gpuBuffers.get(reference);
     if (readGpuResource !== undefined) readGpuResource = (name) => gpuResources.get(name);
   }
@@ -428,19 +456,20 @@ export function projectDraw(
     }[],
     ...(draw.vertexLayout === undefined ? {} : { vertexLayout: draw.vertexLayout }),
   };
+  const resolvedIndexData =
+    indexData === undefined
+      ? undefined
+      : {
+          resource: indexData.resource as RenderFeaturePreparedRef<'index-data'>,
+          format: indexData.format,
+        };
+  const optionalIndex = resolvedIndexData === undefined ? {} : { indexData: resolvedIndexData };
   switch (draw.draw.kind) {
     case 'draw':
       return ok({
         kind: 'draw',
         ...common,
-        ...(indexData === undefined
-          ? {}
-          : {
-              indexData: {
-                resource: indexData.resource as RenderFeaturePreparedRef<'index-data'>,
-                format: indexData.format,
-              },
-            }),
+        ...optionalIndex,
         command: {
           vertexCount: draw.draw.vertexCount,
           instanceCount: draw.draw.instanceCount,
@@ -454,13 +483,7 @@ export function projectDraw(
       return ok({
         kind: 'draw-indexed',
         ...common,
-        indexData:
-          indexData === undefined
-            ? undefined
-            : {
-                resource: indexData.resource as RenderFeaturePreparedRef<'index-data'>,
-                format: indexData.format,
-              },
+        indexData: resolvedIndexData,
         command: {
           indexCount: draw.draw.indexCount,
           instanceCount: draw.draw.instanceCount,
@@ -479,33 +502,9 @@ export function projectDraw(
         buffer,
         ...(draw.draw.offset === undefined ? {} : { offset: draw.draw.offset }),
       };
-      if (draw.draw.kind === 'draw-indexed-indirect') {
-        return ok({
-          kind: 'draw-indexed-indirect',
-          ...common,
-          indexData:
-            indexData === undefined
-              ? undefined
-              : {
-                  resource: indexData.resource as RenderFeaturePreparedRef<'index-data'>,
-                  format: indexData.format,
-                },
-          command,
-        });
-      }
-      return ok({
-        kind: 'draw-indirect',
-        ...common,
-        ...(indexData === undefined
-          ? {}
-          : {
-              indexData: {
-                resource: indexData.resource as RenderFeaturePreparedRef<'index-data'>,
-                format: indexData.format,
-              },
-            }),
-        command,
-      });
+      return draw.draw.kind === 'draw-indexed-indirect'
+        ? ok({ kind: 'draw-indexed-indirect', ...common, indexData: resolvedIndexData, command })
+        : ok({ kind: 'draw-indirect', ...common, ...optionalIndex, command });
     }
   }
 }

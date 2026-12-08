@@ -328,8 +328,9 @@ The portable Khronos form stores coverage on the root LOD node:
 ```
 
 The array describes the root and lower ranges and includes a terminal discard
-threshold. The adapter keeps `[0.5, 0.2]` as the two lower-level absolute
-`MeshAsset.lods[].screenCoverage` values and drops only that terminal discard
+threshold. Each value is read as a screen size (bounding-sphere diameter over
+view height, Unreal `ScreenSize`). The adapter keeps `[0.5, 0.2]` as the two lower-level absolute
+`MeshAsset.lods[].screenSize` values and drops only that terminal discard
 entry, which has no `MeshAsset` representation. The historical document-level
 `extensions.MSFT_screencoverage.scales` form remains an internal fixture
 adapter; node `extras` takes precedence when both forms are present.

@@ -10,6 +10,7 @@
 //   - architecture-principles #1 SSOT (the code literals + class + hints table live here once;
 //     engine-physics package re-exports from here)
 
+import { DomainError } from './domain-error.js';
 /**
  * Closed `PhysicsErrorCode` union -- 8 members (plan-strategy D-5;
  * requirements AC-11). Exhaustive `switch (err.code)` needs no default
@@ -142,26 +143,19 @@ export type PhysicsErrorDetail =
  * }
  * ```
  */
-export class PhysicsError extends Error {
-  readonly code: PhysicsErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail?: PhysicsErrorDetail;
+export class PhysicsError extends DomainError<PhysicsErrorCode, PhysicsErrorDetail> {
+  static fromDetail(expected: string, detail: PhysicsErrorDetail, hint?: string): PhysicsError {
+    return new PhysicsError({ code: detail.code, expected, detail, hint });
+  }
 
   constructor(args: {
     code: PhysicsErrorCode;
     expected: string;
-    hint: string;
+    hint?: string | undefined;
     detail?: PhysicsErrorDetail;
   }) {
-    super(`[PhysicsError ${args.code}] expected: ${args.expected}; hint: ${args.hint}`);
-    this.name = 'PhysicsError';
-    this.code = args.code;
-    this.expected = args.expected;
-    this.hint = args.hint;
-    if (args.detail !== undefined) {
-      this.detail = args.detail;
-    }
+    const hint = args.hint ?? PHYSICS_ERROR_HINTS[args.code];
+    super('PhysicsError', args.code, args.expected, hint, args.detail);
   }
 }
 

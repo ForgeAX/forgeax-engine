@@ -4,13 +4,15 @@ import { decodeSnapshot, encodeSnapshot } from './fxem';
 import {
   cross,
   dot,
-  faceArea,
   faceCentroid,
   faceNormal,
+  facePoints,
+  facesArea,
   length,
   sub,
   type Tuple3,
   triangulateLoop,
+  vertexBounds,
 } from './geom';
 import { type EditMesh, NONE } from './mesh';
 
@@ -133,7 +135,7 @@ function delta(a: number, b: number): Delta {
 }
 
 function tagNames(mesh: EditMesh, f: number): string[] {
-  return mesh.tagNames.filter((_, t) => mesh.hasTag(f, t));
+  return mesh.tagNames.filter((_, t) => mesh.hasTag(f, t)).sort();
 }
 
 function provenanceOf(mesh: EditMesh, f: number): { label: string; role: string; tags: string[] } {
@@ -257,22 +259,15 @@ function match(a: readonly FaceInfo[], b: readonly FaceInfo[]): Matching {
 }
 
 function boundsOf(mesh: EditMesh): number[] {
-  const lo = [Infinity, Infinity, Infinity];
-  const hi = [-Infinity, -Infinity, -Infinity];
-  for (const v of mesh.vertices()) {
-    const p = mesh.position(v);
-    for (let k = 0; k < 3; k++) {
-      lo[k] = Math.min(lo[k] as number, p[k] as number);
-      hi[k] = Math.max(hi[k] as number, p[k] as number);
-    }
-  }
-  return mesh.vertexCount === 0 ? [0, 0, 0, 0, 0, 0] : [...lo, ...hi];
+  if (mesh.vertexCount === 0) return [0, 0, 0, 0, 0, 0];
+  const { min, max } = vertexBounds(mesh);
+  return [...min, ...max];
 }
 
 function triangles(mesh: EditMesh): Tuple3[][] {
   const out: Tuple3[][] = [];
   for (const f of mesh.faces()) {
-    const points = mesh.faceVertices(f).map((v) => mesh.position(v));
+    const points = facePoints(mesh, f);
     const indices = triangulateLoop(points);
     if (indices === undefined) continue;
     for (let i = 0; i < indices.length; i += 3) {
@@ -346,7 +341,7 @@ function directed(
 function signedVolume(mesh: EditMesh): number {
   let volume = 0;
   for (const f of mesh.faces()) {
-    const p = mesh.faceVertices(f).map((v) => mesh.position(v));
+    const p = facePoints(mesh, f);
     for (let i = 1; i + 1 < p.length; i++) {
       volume += dot(p[0] as Tuple3, cross(p[i] as Tuple3, p[i + 1] as Tuple3)) / 6;
     }
@@ -434,10 +429,7 @@ export function diffMeshes(
   };
   if (closed.a !== closed.b) differences.push({ reason: 'closed', detail: closed });
   const volume = delta(signedVolume(a), signedVolume(b));
-  const area = delta(
-    a.faces().reduce((s, f) => s + faceArea(a, f), 0),
-    b.faces().reduce((s, f) => s + faceArea(b, f), 0),
-  );
+  const area = delta(facesArea(a, a.faces()), facesArea(b, b.faces()));
   if (Math.abs(volume.delta) > tolerance * Math.max(area.a, area.b, 1e-300)) {
     differences.push({ reason: 'volume', detail: { ...volume, area } });
   }

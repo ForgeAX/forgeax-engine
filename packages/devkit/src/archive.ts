@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
-import { deflateRawSync } from 'node:zlib';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { sha256 as contentSha256 } from '@forgeax/engine-types';
 import type { CommandResult } from './types.js';
 import { failCommand } from './types.js';
@@ -16,28 +16,14 @@ const UTF8_FLAG = 0x0800;
 const DEFLATE_METHOD = 8;
 const DOS_EPOCH_DATE = 0x0021;
 
-const CRC_TABLE = new Uint32Array(256);
-for (let index = 0; index < CRC_TABLE.length; index += 1) {
-  let value = index;
-  for (let bit = 0; bit < 8; bit += 1) value = (value >>> 1) ^ (0xedb8_8320 & -(value & 1));
-  CRC_TABLE[index] = value >>> 0;
-}
-
-function crc32(bytes: Uint8Array): number {
-  let value = 0xffff_ffff;
-  for (const byte of bytes) value = (value >>> 8) ^ (CRC_TABLE[(value ^ byte) & 0xff] ?? 0);
-  return (value ^ 0xffff_ffff) >>> 0;
-}
-
 function assertArchivePath(path: string): void {
   if (
     path.length === 0 ||
     path.startsWith('/') ||
     path.includes('\\') ||
     path.split('/').some((segment) => segment.length === 0 || segment === '.' || segment === '..')
-  ) {
+  )
     throw new TypeError(`invalid ZIP entry path: ${path}`);
-  }
 }
 
 export function createZip(entriesInput: readonly ZipEntry[]): Buffer {
@@ -55,9 +41,8 @@ export function createZip(entriesInput: readonly ZipEntry[]): Buffer {
     const name = Buffer.from(entry.path, 'utf8');
     const source = Buffer.from(entry.bytes);
     const compressed = deflateRawSync(source, { level: 9 });
-    if (source.byteLength > ZIP32_LIMIT || compressed.byteLength > ZIP32_LIMIT) {
+    if (source.byteLength > ZIP32_LIMIT || compressed.byteLength > ZIP32_LIMIT)
       throw new RangeError(`ZIP32 file limit exceeded: ${entry.path}`);
-    }
     const checksum = crc32(source);
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x0403_4b50, 0);

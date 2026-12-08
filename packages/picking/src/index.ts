@@ -6,32 +6,22 @@
 // (camera validation -> view=invert -> projection -> screenToRay -> GlobalTransform.world)
 // lives once in pick-core.ts (AC-201).
 
-export type { DisplayVertexPickOptions } from './display-picking';
+export * from './display-picking';
 export {
-  computeDisplayScreenRay,
-  displayToScenePixel,
-  pickDisplay,
-  pickTriangleDisplay,
-  pickVertexDisplay,
-  pickVertexOnEntityDisplay,
-} from './display-picking';
-
-// --- screen-to-entity ray-AABB pick (nearest pickable mesh) ---
-export type { PickHit } from './pick';
-export { pick } from './pick';
-
-// --- pick error model (closed single-member PickErrorCode union) ---
-export type { PickErrorCode } from './pick-errors';
-export { PickError } from './pick-errors';
-// --- tile-cell pick (Tilemap query) ---
-export { type PickTileError, type PickTileHit, pickTile } from './pick-tile';
+  PickError,
+  type PickErrorCode,
+  type PickHit,
+  type PickTileError,
+  type PickTileHit,
+  pick,
+  pickTile,
+  viewportToWorld,
+} from './pick-core';
 export {
   pickTriangle,
   type TriangleHit,
   type TrianglePickResult,
   type TrianglePickUnavailableReason,
 } from './pick-triangle';
-// --- vertex-level pick (per-entity + full-scene) ---
 export type { VertexHit } from './pick-vertex';
 export { pickVertex, pickVertexOnEntity } from './pick-vertex';
-export { viewportToWorld } from './viewport-to-world';

@@ -57,7 +57,7 @@ export function projectDdcRecoveryActionsForBrowser(
   return actions.map(({ exactTarget: _exactTarget, ...action }) => action);
 }
 
-const defaultHints: Record<DdcErrorCode, string> = {
+const HINTS: Record<DdcErrorCode, string> = {
   'ddc-project-root-required': 'inject the canonical projectDdcRoot before serving or publishing',
   'ddc-object-conflict': 'keep the verified object and reject the competing publication',
   'ddc-head-conflict': 'inspect the current head and retry with a fresh revision',
@@ -69,42 +69,29 @@ const defaultHints: Record<DdcErrorCode, string> = {
   'ddc-entry-conflict': 'keep the verified entry and reject the competing publication',
 };
 
-function defaultExpected(code: DdcErrorCode): unknown {
-  if (code === 'ddc-project-root-required') return 'projectDdcRoot';
-  if (code === 'ddc-entry-incomplete' || code === 'ddc-entry-invalid') {
-    return 'a complete DDC entry whose receipt and integrity digests validate';
-  }
-  return 'a valid DDC owner, scope, generation, revision, and lease';
-}
+const ACTIONS: Partial<Record<DdcErrorCode, readonly DdcRecoveryAction['kind'][]>> = {
+  'ddc-generation-conflict': ['allocate-generation'],
+  'ddc-lease-expired': ['release-lease', 'retry'],
+  'ddc-entry-incomplete': ['cold-rebuild'],
+  'ddc-entry-invalid': ['cold-rebuild'],
+  'ddc-entry-conflict': ['inspect'],
+};
 
-function defaultActions(code: DdcErrorCode): readonly DdcRecoveryAction[] {
-  switch (code) {
-    case 'ddc-project-root-required':
-    case 'ddc-scope-mismatch':
-      return [
-        { kind: 'inspect', executable: true },
-        { kind: 'retry', executable: true },
-      ];
-    case 'ddc-generation-conflict':
-      return [{ kind: 'allocate-generation', executable: true }];
-    case 'ddc-lease-expired':
-      return [
-        { kind: 'release-lease', executable: true },
-        { kind: 'retry', executable: true },
-      ];
-    case 'ddc-object-conflict':
-    case 'ddc-head-conflict':
-      return [
-        { kind: 'inspect', executable: true },
-        { kind: 'retry', executable: true },
-      ];
-    case 'ddc-entry-incomplete':
-    case 'ddc-entry-invalid':
-      return [{ kind: 'cold-rebuild', executable: true }];
-    case 'ddc-entry-conflict':
-      return [{ kind: 'inspect', executable: true }];
-  }
-}
+const EXPECTED: Partial<Record<DdcErrorCode, string>> = {
+  'ddc-project-root-required': 'projectDdcRoot',
+  'ddc-entry-incomplete': 'a complete DDC entry whose receipt and integrity digests validate',
+  'ddc-entry-invalid': 'a complete DDC entry whose receipt and integrity digests validate',
+};
+
+const BROWSER_KEYS = [
+  'actual',
+  'owner',
+  'rootKind',
+  'scope',
+  'generation',
+  'lease',
+  'revision',
+] as const;
 
 export class DdcStoreError extends Error {
   public readonly code: DdcErrorCode;
@@ -126,8 +113,11 @@ export class DdcStoreError extends Error {
     this.name = 'DdcStoreError';
     this.code = input.code;
     this.detail = input.detail;
-    this.hint = input.hint ?? defaultHints[input.code];
-    this.expected = input.expected ?? defaultExpected(input.code);
+    this.hint = input.hint ?? HINTS[input.code];
+    this.expected =
+      input.expected ??
+      EXPECTED[input.code] ??
+      'a valid DDC owner, scope, generation, revision, and lease';
     this.actual = input.actual;
     this.owner = input.owner;
     this.rootKind = input.rootKind;
@@ -135,22 +125,20 @@ export class DdcStoreError extends Error {
     this.generation = input.generation;
     this.lease = input.lease;
     this.revision = input.revision;
-    this.recoveryActions = input.recoveryActions ?? defaultActions(input.code);
+    this.recoveryActions =
+      input.recoveryActions ??
+      (ACTIONS[input.code] ?? ['inspect', 'retry']).map((kind) => ({ kind, executable: true }));
     this.hostPath = input.hostPath;
   }
 
   public toBrowserProjection(): DdcBrowserError {
+    const optional: Record<string, unknown> = {};
+    for (const key of BROWSER_KEYS) if (this[key] !== undefined) optional[key] = this[key];
     return {
       code: this.code,
       hint: this.hint,
       expected: this.expected,
-      ...(this.actual === undefined ? {} : { actual: this.actual }),
-      ...(this.owner === undefined ? {} : { owner: this.owner }),
-      ...(this.rootKind === undefined ? {} : { rootKind: this.rootKind }),
-      ...(this.scope === undefined ? {} : { scope: this.scope }),
-      ...(this.generation === undefined ? {} : { generation: this.generation }),
-      ...(this.lease === undefined ? {} : { lease: this.lease }),
-      ...(this.revision === undefined ? {} : { revision: this.revision }),
+      ...optional,
       recoveryActions: projectDdcRecoveryActionsForBrowser(this.recoveryActions),
     };
   }

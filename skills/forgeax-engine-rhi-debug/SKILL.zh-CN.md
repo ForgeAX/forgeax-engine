@@ -6,7 +6,7 @@
 # forgeax-engine-rhi-debug
 
 > [!IMPORTANT]
-> 复杂或不明渲染问题先从这里开始，在猜测性 shader/material 编辑或广泛埋点之前，捕获真实失败帧，用 GPU work/resource 证据选择修复 owner。明确 startup/asset/schema 错误可直接交给指名 owner。
+> 渲染排查可结合读代码、对照参考实现、截图与截帧；RHI Debug 是引擎内置的轻量、AI 友好 GPU 截帧与读回工具。只要出现视觉异常（反射/折射断裂、噪点白点、黑屏/缺物体、光照或后处理错误、深度/分辨率失配）或需要多 pass 归因，在修改着色器之前先捕获真实失败帧并核对逐 pass 绑定和中间输出，不要因“看代码觉得已经猜出原因”就跳过抓帧。明确 startup/asset/schema 错误可直接交给指名 owner。
 >
 > 用于已观察到的渲染失败，或优化 GPU-bound 帧，见[从捕获分析 GPU 性能](#gpu-performance-from-a-capture)。它不是交付验收步骤：截图和 dev verify 通过时无需录 tape。
 >
@@ -37,7 +37,7 @@ pending multi-view receipt 要检查 tape 是否含 sibling scene/compositor dra
 
    慢帧用 forgeax rhi timing 或 session.benchmarkPasses() 按 replay-device GPU time 排序，见[逐 pass timing](../../packages/rhi-debug/README.md#per-pass-gpu-timing)。沿 lineage 查第一个错误 producer/consumer。预期 draw/dispatch 缺失时向上查 extraction、culling、asset readiness；不存在 work 也是证据。
 4. 将失败路径写为最小有用 regression gate，先确认红，再按事实修 owning subsystem。按证据加载 material/shader/render-pipeline/assets/RHI 技能。通用 RHI Debug 不混入 workload 专用 lighting/shadow/post 策略；只有 capture/replay 契约被证明有错才改它。mipmap 后跨 texture 调色板/alpha 损坏，运行 WebGL2 fallback roster 的 mipmap-upload-isolation.browser-no-webgpu.test.ts；保留连续 upload，readback/queue drain 可能掩盖问题。
-5. 跑 regression、再次捕获，验证同 scene/backend 和原始可见症状。before/after artifact 明确区分；replay 只补充必要 browser/Dawn/smoke。直接保存 recorder 已有 compressed container，fixture transport 不可为存证解码重压 raw/gzip 混合 blobs。texture snapshot mapping 在 device buffer limit 内跨 mip/layer 共享 staging，保留所有 subresource copy，用 WebGL2 roster 的 texture-readback-staging.browser-no-webgpu.test.ts 验证全 face/mip bytes。Three oracle 可借 file-owned upstream GPUDevice，但每图保留 fresh Renderer/node state，Engine capture/fresh-device replay 独立。Three 完整进程与其他 GPU group 并行超时，保留 process spans/replay milestones，调整 admission 前先单独验证完整 owner，cases/frames/deadlines 不变。完整 Three case timeout 先查 three-render-phase、three-render-replay receipts，再选 performance owner。无可用 WebGPU adapter 的 recorder fallback 走 [Browser without WebGPU](../../scripts/ci/README.md#browser-without-webgpu)，Worker、60 帧、decoded-tape 检查保留在 Browser owner。
+5. 跑 regression、再次捕获，验证同 scene/backend 和原始可见症状。before/after artifact 明确区分；replay 只补充必要 browser/Dawn/smoke。直接保存 recorder 已有 compressed container，fixture transport 不可为存证解码重压 raw/gzip 混合 blobs。texture snapshot mapping 在 device buffer limit 内跨 mip/layer 共享 staging，保留所有 subresource copy，用 WebGL2 roster 的 texture-readback-staging.browser-no-webgpu.test.ts 验证全 face/mip bytes。Three oracle 可借 file-owned upstream GPUDevice，但每图保留 fresh Renderer/node state，Engine capture/fresh-device replay 独立。Three 完整进程与其他 GPU group 并行超时，保留 process spans/replay milestones，调整 admission 前先单独验证完整 owner，cases/frames/deadlines 不变。完整 Three case timeout 先查 three-render-phase、three-render-replay receipts，再选 performance owner。无可用 WebGPU adapter 的 recorder fallback 走 [Browser without WebGPU](../../scripts/ci/README.md)，Worker、60 帧、decoded-tape 检查保留在 Browser owner。
 
 capture/replay/readback 受阻时保留命令、结构化失败、capability result，按下表恢复，继续已有结构证据和定向 browser/live 检查。报告未验证项，不能拿 mock 成功替代 GPU 证据，也不能在游戏/演示隐藏 Engine 缺口。
 
@@ -65,6 +65,10 @@ pnpm exec forgeax rhi inspect --artifact <path> --work-index <workIndex> --json
 pnpm exec forgeax rhi read --artifact <path> --reads '[{"binding":{"group":0,"binding":2},"workIndex":<workIndex>,"image":{"format":"rgba16float","width":256,"height":256,"tile":{"tileWidth":8,"tileHeight":8,"index":0,"border":1},"png":"probe0.png"}}]' --json
 pnpm exec forgeax rhi timing <path>
 ```
+
+### 引擎仓 Vite dev 演示直抓
+
+`vite.config.ts` 已挂载 `vitePluginRhiDebug` 的仓内演示（如 `apps/water/*`）在 `vite dev` 下会自动附着 recorder。用 `FORGEAX_RHI_CAPTURE_ROOT=<dir>`（位于源码树之外）启动演示，在页面或 Playwright 中调用 `await globalThis.__forgeax.captureFrame()`，将原始 `captured.value.bytes` 以 `content-type: application/x-forgeax-rhitape` `POST` 到 `/__forgeax-debug/tape?runId=<label>`，即可直接用上面的 `pnpm exec forgeax rhi summary|inspect|read|timing` 检查生成的 `.rhitape`。
 
 rhi timing 默认 warmup 3 次（丢弃）再 repeat 20 次，连续 replay 并以 GPU copy 恢复状态。表格包含 whole-frame union p50/95% interval、drift、top passes、无 timestamp passes、preflight；--json 单位 ns。tile GPU pass interval 可能重叠，应报告 union。--ci-ms X 延长 repeat 直至 interval <= X ms。--skip '<regex>'、--skip-passes '[i]'、--skip-works '[w]' 增加交错 variant、paired delta、significant verdict；跳过 pass 留下旧 target，后续仍读取，因此只是成本估计，不是正确图像。--isolate 在每 pass 前后 submit/wait，isolated sum >= real frame。INVALID（GPU busy/量化 timestamp）不是有效测量；在 host perf slot 内运行。见 [replay GPU benchmark](../../packages/rhi-debug/README.md#replay-gpu-benchmark)。
 
@@ -195,7 +199,7 @@ Core 不得导入 DOM、Node filesystem、PNG encoder、Viewer state。Vite brid
 | `handoff-raw-<side>-<mode>.bin` | 已完成 side/mode 控制项的原始 Screen/World ray 和 receiver readback |
 | `motion-captures.json` 与 `*.rhitape` | 已生成的 Renderer motion 与 inspection capture |
 
-读取 `handoff-result.json` 中的时间和状态字段。`jq '.controls | keys' handoff-result.json` 列出已完成的控制项。依据 `screen-probe-support.dawn.test.ts` 的 readback 布局检查对应 raw 文件；JSON 也保留后续 production-support 结果。保留 180 秒 case deadline 和全部原始控制项。见 [CI artifact 契约](../../scripts/ci/README.md#screen-probe-dawn-failure-evidence)。
+读取 `handoff-result.json` 中的时间和状态字段。`jq '.controls | keys' handoff-result.json` 列出已完成的控制项。依据 `screen-probe-support.dawn.test.ts` 的 readback 布局检查对应 raw 文件；JSON 也保留后续 production-support 结果。保留 180 秒 case deadline 和全部原始控制项。见 [CI artifact 契约](../../scripts/ci/README.md)。
 
 ## 验证
 

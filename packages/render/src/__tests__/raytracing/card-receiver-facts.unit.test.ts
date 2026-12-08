@@ -1,4 +1,8 @@
-import { buildMeshCardLayout, buildVisibilityDistanceField } from '@forgeax/engine-geometry';
+import {
+  buildMeshCardLayout,
+  buildVisibilityDistanceField,
+  createBoxGeometry,
+} from '@forgeax/engine-geometry';
 import { createShaderModule } from '@forgeax/engine-rhi-null';
 import { assert, expect, it, vi } from 'vitest';
 import { compileShader } from '../../../../shader-compiler/src/index';
@@ -53,6 +57,44 @@ async function fixture() {
   };
   return { device, source, field, geometry, positions, indices };
 }
+
+it('certifies only an outward box with the exact captured topology for a charged root exit', async () => {
+  const mesh = createBoxGeometry(4, 0.25, 2).unwrap();
+  const positions = mesh.attributes.position as Float32Array;
+  const indices = mesh.indices;
+  assert(indices);
+  const duplicate = Uint32Array.from(indices);
+  duplicate.copyWithin(0, 3, 6);
+  const reversed = Uint32Array.from(indices);
+  [reversed[0], reversed[1]] = [indices[1] as number, indices[0] as number];
+  const inset = Float32Array.from(positions);
+  inset[0] = 1;
+  for (const [vertices, triangles, expected] of [
+    [positions, indices, 2],
+    [positions, duplicate, 1],
+    [positions, reversed, 1],
+    [inset, indices, 1],
+  ] as const) {
+    const field = (
+      await buildVisibilityDistanceField(vertices, triangles, {
+        voxelSize: 0.5,
+        triangleSidedness: new Uint8Array(triangles.length / 3),
+      })
+    ).unwrap();
+    const geometry = CardReceiverGeometry.from(field, vertices, triangles);
+    assert(geometry);
+    const facts = packCardReceiverFacts(0, new Uint8Array(144), forward, geometry);
+    expect(new Uint32Array(facts.buffer)[6]).toBe(expected);
+    if (expected === 2) {
+      const surface = field.surface;
+      assert(surface);
+      const aliased = CardReceiverGeometry.from(field, surface.positions, surface.indices);
+      assert(aliased);
+      surface.indices.copyWithin(0, 3, 6);
+      expect(aliased.matches(surface.positions, surface.indices)).toBe(false);
+    }
+  }
+});
 
 function raster(
   capture: SurfaceCapture,

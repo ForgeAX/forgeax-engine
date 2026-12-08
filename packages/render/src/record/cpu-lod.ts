@@ -1,4 +1,5 @@
 import { type Mat4, mat4 } from '@forgeax/engine-math';
+import { getOrInit } from '../assembly/bgl-helpers';
 import type { MeshGpuHandles, MeshGpuRange } from '../device/gpu-residency';
 import {
   type LodHeightCamera,
@@ -9,6 +10,7 @@ import { selectGpuLodLane } from '../gpu-driven/view-gpu';
 import type { DrawRows } from '../record/frame-snapshot';
 import type { RenderableSnapshot } from '../render-system-extract';
 import { CapturedSceneTransform } from '../scene/captured-transform';
+import { drawPoseStorage } from '../scene/mesh-draw';
 import { targetLodLevel } from '../scene/visibility/lod-selector';
 import type { ValidatedRenderable } from './frame-snapshot';
 
@@ -100,7 +102,7 @@ export function cpuInstanceLodRuns(
       : [{ first: 0, count: instances.instanceCount, level: 0 }];
   }
   const world = matrix ?? mat4.create();
-  const pose = CapturedSceneTransform.storage(source.transform);
+  const pose = drawPoseStorage(source);
   const root = CapturedSceneTransform.column(pose);
   const rootOffset = CapturedSceneTransform.offset(pose);
   const hysteresis = source.lodHysteresis ?? DEFAULT_LOD_HYSTERESIS;
@@ -186,11 +188,7 @@ export function cpuInstanceLodDraws<T extends InstanceDrawWindow>(
       const range = row.mesh.lodRanges?.[run.level]?.[submesh];
       if (stop <= start || range === undefined) continue;
       if (buckets !== undefined) {
-        let ordinals = buckets.get(run.level);
-        if (ordinals === undefined) {
-          ordinals = [];
-          buckets.set(run.level, ordinals);
-        }
+        const ordinals = getOrInit(buckets, run.level, () => []);
         for (let ordinal = start; ordinal < stop; ordinal++) ordinals.push(ordinal);
         continue;
       }
@@ -235,11 +233,7 @@ const levelViews = new WeakMap<MeshGpuHandles, (MeshGpuHandles | undefined)[]>()
 function levelMesh(mesh: MeshGpuHandles, level: number): MeshGpuHandles {
   const ranges = mesh.lodRanges?.[level];
   if (ranges === undefined || ranges.length !== mesh.submeshes.length) return mesh;
-  let views = levelViews.get(mesh);
-  if (views === undefined) {
-    views = [];
-    levelViews.set(mesh, views);
-  }
+  const views = getOrInit(levelViews, mesh, () => []);
   const cached = views[level];
   if (cached !== undefined && cached.contentEpoch === mesh.contentEpoch) return cached;
   const view: MeshGpuHandles = {

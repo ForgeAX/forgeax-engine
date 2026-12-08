@@ -13,6 +13,7 @@ import {
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
 import { AssetGuid, isScriptablePackAssetKind, PackageId } from '@forgeax/engine-pack/source';
 import { engineProducerVersion } from './engine-version.js';
+import { defined } from './pack-value.js';
 import type {
   PackBuildCacheSubject,
   ScriptablePackBuildProduct,
@@ -28,18 +29,7 @@ import type {
 async function contentDependencyFailure(
   product: ScriptablePackBuildProduct,
   resolve: ScriptablePackDependencyResolver | undefined,
-): Promise<
-  | {
-      reason: 'dependency-unavailable' | 'dependency-changed';
-      dependency: {
-        guid: string;
-        expected: string | undefined;
-        actual?: string;
-        unavailable: boolean;
-      };
-    }
-  | undefined
-> {
+) {
   for (const row of product.externalEvidence) {
     // Reference-only rows carry identity, not observed content. The completed
     // worklist validates their current GUID closure before publication.
@@ -47,16 +37,60 @@ async function contentDependencyFailure(
     const actual = await resolve?.(row.guid);
     if (actual !== row.digest)
       return {
-        reason: actual === undefined ? 'dependency-unavailable' : 'dependency-changed',
+        reason:
+          actual === undefined
+            ? ('dependency-unavailable' as const)
+            : ('dependency-changed' as const),
         dependency: {
           guid: row.guid,
           expected: row.digest,
-          ...(actual === undefined ? {} : { actual }),
+          ...defined({ actual }),
           unavailable: actual === undefined,
         },
       };
   }
   return undefined;
+}
+
+export const sha256Hex = (data: string | Uint8Array) =>
+  createHash('sha256').update(data).digest('hex');
+
+export const sha256Digest = (data: string | Uint8Array) => `sha256:${sha256Hex(data)}`;
+
+export function memoizedSha256Hex(digests: WeakMap<Uint8Array, string>, bytes: Uint8Array): string {
+  const digest = digests.get(bytes) ?? sha256Hex(bytes);
+  digests.set(bytes, digest);
+  return digest;
+}
+
+export function logPackCacheTiming(
+  tag: string,
+  state: string,
+  sourcePath: string,
+  startedAt: number,
+  detail: Record<string, unknown> = {},
+): void {
+  if (process.env.FORGEAX_WORKSPACE_TIMING !== '1') return;
+  console.error(
+    tag,
+    JSON.stringify({
+      state,
+      sourcePath,
+      elapsedMs: Math.round(performance.now() - startedAt),
+      ...detail,
+    }),
+  );
+}
+
+function setRecordField(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === '__proto__')
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  else target[key] = value;
 }
 
 const CACHE_SCHEMA = 'scriptable-pack-product/11';
@@ -69,17 +103,16 @@ const PACK_CACHE_CODEC = `node-v8/${serializationHeader.releaseBuffer().toString
 const compress = promisify(brotliCompress);
 const decompress = promisify(brotliDecompress);
 
-interface CachePayload {
-  readonly schemaVersion: typeof CACHE_SCHEMA;
-  readonly sourcePath: string;
-}
-
 interface CookerDependencies {
   readonly kinds: readonly string[];
   readonly nativeFree: boolean;
   readonly outputs?: readonly string[];
   readonly reads?: readonly string[];
   readonly sourceFiles?: readonly string[];
+}
+
+function stringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === 'string');
 }
 
 function nativeFreeProduct(product: ScriptablePackBuildProduct): boolean {
@@ -108,11 +141,6 @@ interface ProductBufferGroup {
   buffer?: ArrayBuffer;
 }
 
-interface ProductBufferLayout {
-  readonly groupsByView: WeakMap<object, ProductBufferGroup>;
-  readonly groupsByBuffer: WeakMap<ArrayBufferLike, ProductBufferGroup>;
-}
-
 function isArrayBufferLike(value: object): value is ArrayBufferLike {
   return (
     value instanceof ArrayBuffer ||
@@ -120,13 +148,8 @@ function isArrayBufferLike(value: object): value is ArrayBufferLike {
   );
 }
 
-function viewAlignment(value: ArrayBufferView): number {
-  if (value instanceof DataView) return 1;
-  return (value.constructor as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1;
-}
-
 /** Keep overlapping aliases while removing incidental Node Buffer-pool grouping. */
-function productBufferLayout(product: unknown): ProductBufferLayout {
+function productBufferLayout(product: unknown) {
   const viewsByBuffer = new Map<ArrayBufferLike, ArrayBufferView[]>();
   const explicitBuffers = new Set<ArrayBufferLike>();
   const visited = new WeakSet<object>();
@@ -135,25 +158,22 @@ function productBufferLayout(product: unknown): ProductBufferLayout {
     visited.add(value);
     if (ArrayBuffer.isView(value)) {
       const views = viewsByBuffer.get(value.buffer);
-      if (views === undefined) viewsByBuffer.set(value.buffer, [value]);
-      else views.push(value);
-    } else if (isArrayBufferLike(value)) {
-      explicitBuffers.add(value);
-    } else if (Array.isArray(value) || Object.getPrototypeOf(value) === Object.prototype) {
+      if (views) views.push(value);
+      else viewsByBuffer.set(value.buffer, [value]);
+    } else if (isArrayBufferLike(value)) explicitBuffers.add(value);
+    else if (Array.isArray(value) || Object.getPrototypeOf(value) === Object.prototype)
       for (const child of Object.values(value)) visit(child);
-    }
   };
   visit(product);
 
   const groupsByView = new WeakMap<object, ProductBufferGroup>();
   const groupsByBuffer = new WeakMap<ArrayBufferLike, ProductBufferGroup>();
-  const makeGroup = (start: number, end: number): ProductBufferGroup => ({ start, end });
   for (const [buffer, views] of viewsByBuffer) {
     if (explicitBuffers.has(buffer) || buffer.byteLength !== Buffer.poolSize) {
       const end = explicitBuffers.has(buffer)
         ? buffer.byteLength
-        : views.reduce((maximum, view) => Math.max(maximum, view.byteOffset + view.byteLength), 0);
-      const whole = makeGroup(0, end);
+        : views.reduce((max, view) => Math.max(max, view.byteOffset + view.byteLength), 0);
+      const whole: ProductBufferGroup = { start: 0, end };
       groupsByBuffer.set(buffer, whole);
       for (const view of views) groupsByView.set(view, whole);
       continue;
@@ -163,22 +183,25 @@ function productBufferLayout(product: unknown): ProductBufferLayout {
     // have no shared visible bytes, so retain only actual overlaps and rebase
     // each group to an element-aligned zero offset.
     const sorted = [...views].sort(
-      (left, right) => left.byteOffset - right.byteOffset || left.byteLength - right.byteLength,
+      (a, b) => a.byteOffset - b.byteOffset || a.byteLength - b.byteLength,
     );
     let current: ArrayBufferView[] = [];
     let currentEnd = -1;
     const publish = (): void => {
-      if (current.length === 0) return;
       const first = current[0];
-      if (first === undefined) return;
-      const minimum = first.byteOffset;
-      const alignment = Math.max(...current.map(viewAlignment));
-      const start = Math.floor(minimum / alignment) * alignment;
-      const end = current.reduce(
-        (maximum, view) => Math.max(maximum, view.byteOffset + view.byteLength),
-        start,
+      if (!first) return;
+      const align = Math.max(
+        ...current.map((v) =>
+          v instanceof DataView
+            ? 1
+            : ((v.constructor as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1),
+        ),
       );
-      const overlap = makeGroup(start, end);
+      const start = Math.floor(first.byteOffset / align) * align;
+      const overlap: ProductBufferGroup = {
+        start,
+        end: current.reduce((max, v) => Math.max(max, v.byteOffset + v.byteLength), start),
+      };
       for (const view of current) groupsByView.set(view, overlap);
       current = [];
       currentEnd = -1;
@@ -190,9 +213,9 @@ function productBufferLayout(product: unknown): ProductBufferLayout {
     }
     publish();
   }
-  for (const buffer of explicitBuffers) {
-    if (!groupsByBuffer.has(buffer)) groupsByBuffer.set(buffer, makeGroup(0, buffer.byteLength));
-  }
+  for (const buffer of explicitBuffers)
+    if (!groupsByBuffer.has(buffer))
+      groupsByBuffer.set(buffer, { start: 0, end: buffer.byteLength });
   return { groupsByView, groupsByBuffer };
 }
 
@@ -201,65 +224,53 @@ function productBinaryCopier(
 ): (value: ArrayBufferView | ArrayBuffer) => { value: object; digest?: string } {
   const bytesByDigest = new Map<string, Uint8Array[]>();
   const layout = productBufferLayout(product);
-  const outputBuffer = (group: ProductBufferGroup): ArrayBuffer => {
-    if (group.buffer === undefined) group.buffer = new ArrayBuffer(group.end - group.start);
-    return group.buffer;
-  };
+  const outputBuffer = (g: ProductBufferGroup) => (g.buffer ??= new ArrayBuffer(g.end - g.start));
   return (value) => {
-    if (ArrayBuffer.isView(value)) {
-      const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-      const digest =
-        value instanceof Uint8Array
-          ? `${value.constructor.name}:${createHash('sha256').update(bytes).digest('hex')}`
-          : undefined;
-      const group = layout.groupsByView.get(value);
-      if (group === undefined) throw new Error('product-buffer-layout-view-missing');
-      let buffer = group.buffer;
-      const offset = value.byteOffset - group.start;
-      // Intern complete byte bodies only. Ordinary ArrayBuffers retain their
-      // aliases; Buffer-pool views retain only overlapping byte aliases.
-      const complete = value.byteOffset === 0 && value.byteLength === value.buffer.byteLength;
-      const matches = digest === undefined ? undefined : bytesByDigest.get(digest);
-      const existing =
-        buffer === undefined && complete
-          ? matches?.find((candidate) => Buffer.compare(candidate, bytes) === 0)
-          : undefined;
-      if (existing !== undefined) {
-        group.buffer = existing.buffer as ArrayBuffer;
-        const shared = { value: existing, digest: `bytes:${digest}` };
-        return shared;
-      }
-      buffer ??= outputBuffer(group);
-      new Uint8Array(buffer, offset, value.byteLength).set(bytes);
-      const View = value.constructor as new (
-        buffer: ArrayBuffer,
-        offset: number,
-        length: number,
-      ) => ArrayBufferView;
-      const canonical = Buffer.isBuffer(value)
-        ? Buffer.from(buffer, offset, value.byteLength)
-        : new View(
-            buffer,
-            offset,
-            value instanceof DataView
-              ? value.byteLength
-              : (value as Exclude<ArrayBufferView, DataView> & { length: number }).length,
-          );
-      if (digest !== undefined && complete) {
-        if (matches === undefined) bytesByDigest.set(digest, [canonical as Uint8Array]);
-        else matches.push(canonical as Uint8Array);
-      }
-      const shared = {
-        value: canonical,
-        ...(digest === undefined ? {} : { digest: `bytes:${digest}` }),
-      };
-      return shared;
+    if (!ArrayBuffer.isView(value)) {
+      const group = layout.groupsByBuffer.get(value);
+      if (!group) throw new Error('product-buffer-layout-buffer-missing');
+      const buffer = outputBuffer(group);
+      new Uint8Array(buffer).set(new Uint8Array(value, group.start, group.end - group.start));
+      return { value: buffer };
     }
-    const group = layout.groupsByBuffer.get(value);
-    if (group === undefined) throw new Error('product-buffer-layout-buffer-missing');
+    const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    const digest =
+      value instanceof Uint8Array ? `${value.constructor.name}:${sha256Hex(bytes)}` : undefined;
+    const group = layout.groupsByView.get(value);
+    if (!group) throw new Error('product-buffer-layout-view-missing');
+    const offset = value.byteOffset - group.start;
+    // Intern complete byte bodies only. Ordinary ArrayBuffers retain their
+    // aliases; Buffer-pool views retain only overlapping byte aliases.
+    const complete = value.byteOffset === 0 && value.byteLength === value.buffer.byteLength;
+    const matches = digest === undefined ? undefined : bytesByDigest.get(digest);
+    const existing =
+      group.buffer === undefined && complete
+        ? matches?.find((candidate) => Buffer.compare(candidate, bytes) === 0)
+        : undefined;
+    if (existing !== undefined) {
+      group.buffer = existing.buffer as ArrayBuffer;
+      return { value: existing, digest: `bytes:${digest}` };
+    }
     const buffer = outputBuffer(group);
-    new Uint8Array(buffer).set(new Uint8Array(value, group.start, group.end - group.start));
-    return { value: buffer };
+    new Uint8Array(buffer, offset, value.byteLength).set(bytes);
+    const View = value.constructor as new (b: ArrayBuffer, o: number, l: number) => ArrayBufferView;
+    const canonical = Buffer.isBuffer(value)
+      ? Buffer.from(buffer, offset, value.byteLength)
+      : new View(
+          buffer,
+          offset,
+          value instanceof DataView
+            ? value.byteLength
+            : (value as Exclude<ArrayBufferView, DataView> & { length: number }).length,
+        );
+    if (digest !== undefined && complete) {
+      if (matches) matches.push(canonical as Uint8Array);
+      else bytesByDigest.set(digest, [canonical as Uint8Array]);
+    }
+    return {
+      value: canonical,
+      ...(digest === undefined ? {} : { digest: `bytes:${digest}` }),
+    };
   };
 }
 
@@ -289,7 +300,7 @@ export function shareImmutableProductData<T>(
         const bytes = Buffer.from(value, 'utf16le');
         shared = {
           value: bytes.toString('utf16le'),
-          digest: `string:${createHash('sha256').update(bytes).digest('hex')}`,
+          digest: `string:${sha256Hex(bytes)}`,
         };
         strings.set(value, shared);
       }
@@ -326,14 +337,7 @@ export function shareImmutableProductData<T>(
     let immutable = true;
     for (const [key, child] of Object.entries(value)) {
       const result = share(child);
-      if (key === '__proto__')
-        Object.defineProperty(copy, key, {
-          value: result.value,
-          enumerable: true,
-          configurable: true,
-          writable: true,
-        });
-      else (copy as Record<string, unknown>)[key] = result.value;
+      setRecordField(copy as Record<string, unknown>, key, result.value);
       if (result.digest === undefined) immutable = false;
       else
         hash
@@ -358,12 +362,9 @@ async function sourceClosureCurrent(subject: PackBuildCacheSubject): Promise<boo
   if (subject.sourceClosure === undefined || subject.sourceClosure.length === 0) return false;
   try {
     const checks = await Promise.all(
-      subject.sourceClosure.map(async ({ path, digest }) => {
-        const actual = `sha256:${createHash('sha256')
-          .update(await readFile(path))
-          .digest('hex')}`;
-        return actual === digest;
-      }),
+      subject.sourceClosure.map(
+        async ({ path, digest }) => sha256Digest(await readFile(path)) === digest,
+      ),
     );
     return checks.every(Boolean);
   } catch {
@@ -392,54 +393,35 @@ function identityPath(roots: readonly string[], path: string): string {
 
 const ROOT_TOKEN_PREFIX = '\u0000forgeax-project-root/';
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/**
- * Products name source files by absolute path (Pack source keys, source
- * dependencies, material closures). Entries store each project-root spelling
- * as a token and a hit restores the reading checkout's root, so a hit publishes
- * the bytes a fresh cook at that location would. Anything still naming a root
- * after tokenization is location-bound and stays out of the cache.
- */
 export function createProductRelocation(roots: readonly string[]) {
   const tokens = roots.map((root, index) => ({
     root,
     token: `${ROOT_TOKEN_PREFIX}${index}\u0000`,
-    pattern: new RegExp(`${escapeRegExp(root)}(?=[\\\\/]|$)`, 'g'),
+    pattern: new RegExp(`${root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[\\\\/]|$)`, 'g'),
   }));
-  const longestFirst = [...tokens].sort((left, right) => right.root.length - left.root.length);
+  const longestFirst = [...tokens].sort((a, b) => b.root.length - a.root.length);
   const markers = [
     Buffer.from(ROOT_TOKEN_PREFIX, 'latin1'),
     Buffer.from(ROOT_TOKEN_PREFIX, 'utf16le'),
   ];
-  const restoreString = (value: string): string => {
-    if (!value.includes(ROOT_TOKEN_PREFIX)) return value;
-    let restored = value;
-    for (const { token, root } of tokens) restored = restored.split(token).join(root);
-    return restored;
-  };
+  const toView = (bytes: Uint8Array) =>
+    Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const restore = (value: unknown, seen: Set<object>): unknown => {
-    if (typeof value === 'string') return restoreString(value);
-    if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value)) return value;
-    if (seen.has(value)) return value;
+    if (typeof value === 'string') {
+      if (!value.includes(ROOT_TOKEN_PREFIX)) return value;
+      let restored = value;
+      for (const { token, root } of tokens) restored = restored.split(token).join(root);
+      return restored;
+    }
+    if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value) || seen.has(value))
+      return value;
     seen.add(value);
     if (Array.isArray(value)) {
-      for (let index = 0; index < value.length; index++) value[index] = restore(value[index], seen);
+      for (let i = 0; i < value.length; i++) value[i] = restore(value[i], seen);
     } else if (Object.getPrototypeOf(value) === Object.prototype) {
       const record = value as Record<string, unknown>;
-      for (const key of Object.keys(record)) {
-        const next = restore(record[key], seen);
-        if (key === '__proto__')
-          Object.defineProperty(record, key, {
-            value: next,
-            enumerable: true,
-            configurable: true,
-            writable: true,
-          });
-        else record[key] = next;
-      }
+      for (const key of Object.keys(record))
+        setRecordField(record, key, restore(record[key], seen));
     }
     return value;
   };
@@ -449,19 +431,15 @@ export function createProductRelocation(roots: readonly string[]) {
       for (const { pattern, token } of longestFirst) stored = stored.replace(pattern, token);
       return stored;
     },
-    /**
-     * V8 writes one-byte strings as Latin-1 and others as UTF-16LE. A false
-     * positive only keeps one product out of the advisory cache.
-     */
     locationBound(bytes: Uint8Array): boolean {
-      const view = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const view = toView(bytes);
       return roots.some(
         (root) =>
           view.includes(Buffer.from(root, 'utf16le')) || view.includes(Buffer.from(root, 'latin1')),
       );
     },
     restore<T>(decoded: Uint8Array, product: T): T {
-      const view = Buffer.from(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+      const view = toView(decoded);
       return markers.some((marker) => view.includes(marker))
         ? (restore(product, new Set()) as T)
         : product;
@@ -531,24 +509,18 @@ export function bindScriptablePackMaterialGeneration(
     generation: number,
   ) => ReturnType<typeof withMaterialPublicationGeneration> = withMaterialPublicationGeneration,
 ): ScriptablePackBuildProduct | undefined {
-  const assets = [];
-  let changed = false;
-  for (const asset of product.product.assets) {
-    if (asset.kind !== 'material') {
-      assets.push(asset);
-      continue;
-    }
-    const payload = asset.payload;
-    if (payload === null || typeof payload !== 'object' || !('cooked' in payload)) {
-      assets.push(asset);
-      continue;
-    }
-    const rebound = rebind(payload.cooked, generation);
-    if (!rebound.ok) return undefined;
-    assets.push({ ...asset, payload: { ...payload, cooked: rebound.value } });
-    changed = true;
+  const source = product.product.assets;
+  let assets: (typeof source)[number][] | undefined;
+  for (const [index, asset] of source.entries()) {
+    const payload = asset.kind === 'material' ? asset.payload : undefined;
+    if (payload !== null && typeof payload === 'object' && 'cooked' in payload) {
+      assets ??= source.slice(0, index);
+      const rebound = rebind(payload.cooked, generation);
+      if (!rebound.ok) return undefined;
+      assets.push({ ...asset, payload: { ...payload, cooked: rebound.value } });
+    } else assets?.push(asset);
   }
-  return changed ? { ...product, product: { ...product.product, assets } } : product;
+  return assets === undefined ? product : { ...product, product: { ...product.product, assets } };
 }
 
 /** Immutable Pack products are optional DDC evidence, never author authority. */
@@ -585,32 +557,23 @@ export async function createScriptablePackProductCache(options: {
       ? [local]
       : [local, storesAt(options.seedRoot)];
   const timing = (
-    state: 'hit' | 'miss' | 'write' | 'skip' | 'write-failed',
+    state: string,
     sourcePath: string,
     startedAt: number,
-    detail: Record<string, unknown> = {},
-  ): void => {
-    if (process.env.FORGEAX_WORKSPACE_TIMING !== '1') return;
-    console.error(
-      '[forgeax.pack-ddc.timing]',
-      JSON.stringify({
-        state,
-        sourcePath,
-        elapsedMs: Math.round(performance.now() - startedAt),
-        ...detail,
-      }),
-    );
-  };
-  const cookerIdentities = new Map<string, string | undefined>();
-  for (const cooker of options.cookers) {
-    try {
-      cookerIdentities.set(cooker.key, await cooker.cacheIdentity?.());
-    } catch {
-      cookerIdentities.set(cooker.key, undefined);
-    }
-  }
-  const cookerIdentity = [...cookerIdentities].sort(([left], [right]) => left.localeCompare(right));
-  const productKinds = (product: ScriptablePackBuildProduct): readonly string[] =>
+    detail?: Record<string, unknown>,
+  ) => logPackCacheTiming('[forgeax.pack-ddc.timing]', state, sourcePath, startedAt, detail);
+  const cookerIdentities = new Map(
+    await Promise.all(
+      options.cookers.map(
+        async (cooker): Promise<[string, string | undefined]> => [
+          cooker.key,
+          await Promise.resolve(cooker.cacheIdentity?.()).catch(() => undefined),
+        ],
+      ),
+    ),
+  );
+  const cookerIdentity = [...cookerIdentities].sort(([a], [b]) => a.localeCompare(b));
+  const productKinds = (product: ScriptablePackBuildProduct) =>
     [...new Set(product.product.assets.map((asset) => asset.kind))].sort();
   // Reference identity is validated by the completed worklist. Only actual
   // content reads require an observed digest before product reuse.
@@ -628,7 +591,7 @@ export async function createScriptablePackProductCache(options: {
     subject: PackBuildCacheSubject,
     schema: typeof CACHE_SCHEMA | typeof KINDS_SCHEMA,
     dependencies?: CookerDependencies,
-  ): { key: string; guid: string } => {
+  ) => {
     const guid = PackageId.format(subject.subjectPackageId ?? subject.definition.packageId);
     return {
       guid,
@@ -652,8 +615,6 @@ export async function createScriptablePackProductCache(options: {
                     : dependencies.kinds.map((kind) => [kind, cookerIdentities.get(kind) ?? null]),
               }),
         },
-        // Closure order follows absolute paths; sort the relative rows so the
-        // key does not depend on where the checkout sits beside its externals.
         sourceBytes: (
           (schema === KINDS_SCHEMA ? subject.discoverySourceClosure : undefined) ??
           subject.sourceClosure ??
@@ -668,102 +629,86 @@ export async function createScriptablePackProductCache(options: {
       }),
     };
   };
+  const matchesHeader = (
+    entry: DdcEntry | null,
+    guid: string,
+    schema: typeof CACHE_SCHEMA | typeof KINDS_SCHEMA,
+    sourcePath: string,
+  ): entry is DdcEntry => {
+    const payload = entry?.payload as { schemaVersion?: string; sourcePath?: string } | undefined;
+    return (
+      entry?.guid === guid &&
+      payload?.schemaVersion === schema &&
+      payload.sourcePath === sourceIdentity(sourcePath)
+    );
+  };
   const readEntry = async (
     store: DdcEntryStore,
     subject: PackBuildCacheSubject,
     resolve: ScriptablePackDependencyResolver | undefined,
     dependencies: CookerDependencies,
-  ): Promise<{
-    product?: ScriptablePackBuildProduct;
-    reason: string;
-    key: string;
-    dependency?: NonNullable<Awaited<ReturnType<typeof contentDependencyFailure>>>['dependency'];
-  }> => {
+  ) => {
     const { key, guid } = identity(subject, CACHE_SCHEMA, dependencies);
     try {
       const entry = await store.read(key);
       if (entry === null) return { reason: 'entry-not-found', key };
-      const payload = entry.payload as CachePayload | undefined;
       const body = entry.artifacts[PRODUCT_ARTIFACT]?.bytes;
+      if (!matchesHeader(entry, guid, CACHE_SCHEMA, subject.sourcePath) || body === undefined)
+        return { reason: 'entry-identity-invalid', key };
+      const product = await codec.decode<ScriptablePackBuildProduct>(body);
       if (
-        entry.guid === guid &&
-        payload?.schemaVersion === CACHE_SCHEMA &&
-        payload.sourcePath === sourceIdentity(subject.sourcePath) &&
-        body !== undefined
-      ) {
-        const product = await codec.decode<ScriptablePackBuildProduct>(body);
-        if (
-          product !== null &&
-          typeof product === 'object' &&
-          typeof product.inputFingerprint === 'string' &&
-          Array.isArray(product.externalEvidence) &&
-          Array.isArray(product.product?.assets) &&
-          cacheable(product) &&
-          JSON.stringify(productKinds(product)) === JSON.stringify(dependencies.kinds) &&
-          nativeFreeProduct(product) === dependencies.nativeFree
-        ) {
-          const failure = await contentDependencyFailure(product, resolve);
-          if (failure !== undefined) return { key, ...failure };
-          // Only this producer's format was validated before it was stored.
-          const rebound = bindScriptablePackMaterialGeneration(
-            product,
-            subject.publicationGeneration ?? 1,
-            (cooked, at) => rebindMaterialPublicationGeneration(cooked as CookedMaterialRecord, at),
-          );
-          return rebound === undefined
-            ? { reason: 'generation-invalid', key }
-            : { product: rebound, reason: 'hit', key };
-        }
+        !product ||
+        typeof product !== 'object' ||
+        typeof product.inputFingerprint !== 'string' ||
+        !Array.isArray(product.externalEvidence) ||
+        !Array.isArray(product.product?.assets) ||
+        !cacheable(product) ||
+        JSON.stringify(productKinds(product)) !== JSON.stringify(dependencies.kinds) ||
+        nativeFreeProduct(product) !== dependencies.nativeFree
+      )
         return { reason: 'product-invalid', key };
-      }
-      return { reason: 'entry-identity-invalid', key };
+      const failure = await contentDependencyFailure(product, resolve);
+      if (failure !== undefined) return { key, ...failure };
+      const rebound = bindScriptablePackMaterialGeneration(
+        product,
+        subject.publicationGeneration ?? 1,
+        (cooked, at) => rebindMaterialPublicationGeneration(cooked as CookedMaterialRecord, at),
+      );
+      return rebound === undefined
+        ? { reason: 'generation-invalid', key }
+        : { product: rebound, reason: 'hit', key };
     } catch {
-      // A damaged optional entry is disposable; cook the current source again.
       return { reason: 'entry-read-invalid', key };
     }
   };
   // A source generation determines its output kinds before native cooking.
   // This immutable discovery row selects a fully semantic product key; it is
   // never a substitute for checking current source bytes or cooker versions.
-  const readDependencies = async (store: DdcEntryStore, subject: PackBuildCacheSubject) => {
-    const { key, guid } = identity(subject, KINDS_SCHEMA);
-    const entry = await store.read(key).catch(() => null);
-    const payload = entry?.payload as
-      | {
-          schemaVersion?: unknown;
-          sourcePath?: unknown;
-          kinds?: unknown;
-          nativeFree?: unknown;
-          outputs?: unknown;
-          reads?: unknown;
-          sourceFiles?: unknown;
-        }
-      | undefined;
-    const kinds = payload?.kinds;
-    return entry?.guid === guid &&
-      payload?.schemaVersion === KINDS_SCHEMA &&
-      payload.sourcePath === sourceIdentity(subject.sourcePath) &&
-      typeof payload.nativeFree === 'boolean' &&
-      Array.isArray(kinds) &&
-      kinds.every((kind) => typeof kind === 'string') &&
-      JSON.stringify(kinds) === JSON.stringify([...new Set(kinds)].sort())
-      ? {
-          kinds: kinds as readonly string[],
-          nativeFree: payload.nativeFree,
-          ...(Array.isArray(payload.outputs) &&
-          payload.outputs.every((guid) => typeof guid === 'string')
-            ? { outputs: payload.outputs as string[] }
-            : {}),
-          ...(Array.isArray(payload.reads) &&
-          payload.reads.every((guid) => typeof guid === 'string')
-            ? { reads: payload.reads as string[] }
-            : {}),
-          ...(Array.isArray(payload.sourceFiles) &&
-          payload.sourceFiles.every((path) => typeof path === 'string')
-            ? { sourceFiles: payload.sourceFiles as string[] }
-            : {}),
-        }
-      : undefined;
+  const readDependencies = async (
+    store: DdcEntryStore,
+    subject: PackBuildCacheSubject,
+    id = identity(subject, KINDS_SCHEMA),
+  ) => {
+    const entry = await store.read(id.key).catch(() => null);
+    if (!matchesHeader(entry, id.guid, KINDS_SCHEMA, subject.sourcePath)) return undefined;
+    const { kinds, nativeFree, outputs, reads, sourceFiles } = entry.payload as Partial<
+      Record<keyof CookerDependencies, unknown>
+    >;
+    if (
+      typeof nativeFree !== 'boolean' ||
+      !stringList(kinds) ||
+      JSON.stringify(kinds) !== JSON.stringify([...new Set(kinds)].sort())
+    )
+      return undefined;
+    return {
+      kinds,
+      nativeFree,
+      ...defined({
+        outputs: stringList(outputs) ? outputs : undefined,
+        reads: stringList(reads) ? reads : undefined,
+        sourceFiles: stringList(sourceFiles) ? sourceFiles : undefined,
+      }),
+    };
   };
   const withDiscoveredSources = async (
     subject: PackBuildCacheSubject,
@@ -778,12 +723,7 @@ export async function createScriptablePackProductCache(options: {
       for (const file of dependencies.sourceFiles) {
         const path = resolve(identityRoots[0] ?? '.', file);
         if (!closure.has(file))
-          closure.set(file, {
-            path,
-            digest: `sha256:${createHash('sha256')
-              .update(await readFile(path))
-              .digest('hex')}`,
-          });
+          closure.set(file, { path, digest: sha256Digest(await readFile(path)) });
       }
       return { ...subject, sourceClosure: [...closure.values()] };
     } catch {
@@ -854,9 +794,9 @@ export async function createScriptablePackProductCache(options: {
   };
   return {
     canReuse: cacheable,
-    producerIdentity: `sha256:${createHash('sha256')
-      .update(JSON.stringify([engineProducerVersion(), options.outputVersions, cookerIdentity]))
-      .digest('hex')}`,
+    producerIdentity: sha256Digest(
+      JSON.stringify([engineProducerVersion(), options.outputVersions, cookerIdentity]),
+    ),
     async dependencies(subject) {
       for (const { kinds } of layers) {
         const metadata = await readDependencies(kinds, subject);
@@ -871,33 +811,30 @@ export async function createScriptablePackProductCache(options: {
         timing('miss', subject.sourcePath, startedAt, { reason: 'source-changed' });
         return undefined;
       }
-      let miss: Record<string, unknown> = {
-        reason: 'entry-not-found',
-        key: identity(subject, KINDS_SCHEMA).key,
-      };
+      let miss: Record<string, unknown> | undefined;
       for (const { kinds, products } of layers) {
-        const dependencies = await readDependencies(kinds, subject);
+        const id = identity(subject, KINDS_SCHEMA);
+        miss ??= { reason: 'entry-not-found', key: id.key };
+        const dependencies = await readDependencies(kinds, subject, id);
         if (dependencies === undefined) continue;
         const lookup = await withDiscoveredSources(subject, dependencies);
         if (lookup === undefined || (lookup !== subject && !(await sourceClosureCurrent(lookup)))) {
           miss = { reason: 'dependency-source-unavailable' };
           continue;
         }
-        const { product, key, reason, dependency } = await readEntry(
-          products,
-          lookup,
-          resolve,
-          dependencies,
-        );
-        if (product !== undefined && (await sourceClosureCurrent(lookup))) {
-          timing('hit', subject.sourcePath, startedAt, { key });
-          return product;
+        const entry = await readEntry(products, lookup, resolve, dependencies);
+        if (entry.product !== undefined && (await sourceClosureCurrent(lookup))) {
+          timing('hit', subject.sourcePath, startedAt, { key: entry.key });
+          return entry.product;
         }
-        miss = {
-          key,
-          reason: product === undefined ? reason : 'source-changed',
-          ...(dependency === undefined ? {} : { dependency }),
-        };
+        miss =
+          entry.product === undefined
+            ? {
+                key: entry.key,
+                reason: entry.reason,
+                ...('dependency' in entry ? { dependency: entry.dependency } : {}),
+              }
+            : { key: entry.key, reason: 'source-changed' };
       }
       timing('miss', subject.sourcePath, startedAt, miss);
       return undefined;

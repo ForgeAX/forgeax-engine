@@ -1,11 +1,28 @@
-import type { GraphTextureView } from '@forgeax/engine-render-graph';
+import type {
+  GraphBuffer,
+  GraphResourceResolver,
+  GraphTextureView,
+} from '@forgeax/engine-render-graph';
 import type {
   BindGroup,
   BindGroupLayout,
   Buffer,
+  RhiComputePassEncoder,
   RhiDevice,
+  RhiRenderPassEncoder,
   TextureView,
 } from '@forgeax/engine-rhi';
+import {
+  bgBuf,
+  bglBuf,
+  bglSamp,
+  bglTex,
+  bgSamp,
+  bgView,
+  getOrInit,
+  STAGE_C,
+  STAGE_F,
+} from '../assembly/bgl-helpers';
 import type { PipelineState } from '../record/render-context';
 import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import type { RenderPipelineFrame } from '../render-pipeline';
@@ -15,37 +32,23 @@ export interface AtmosphereVisibility {
   readonly cloud?: GraphTextureView | undefined;
 }
 const layouts = new WeakMap<RhiDevice, BindGroupLayout>();
+const STAGE_FC = STAGE_F | STAGE_C;
 /** Utility programs share the same visibility inputs as the material View. */
 export function atmosphereVisibilityLayout(device: RhiDevice): BindGroupLayout {
-  let layout = layouts.get(device);
-  if (layout === undefined) {
-    layout = device
+  return getOrInit(layouts, device, () =>
+    device
       .createBindGroupLayout({
         entries: [
-          {
-            binding: 0,
-            visibility: 6,
-            texture: { sampleType: 'depth', viewDimension: '2d-array' },
-          },
-          { binding: 1, visibility: 6, sampler: { type: 'comparison' } },
+          bglTex(0, STAGE_FC, 'depth', '2d-array'),
+          bglSamp(1, STAGE_FC, 'comparison'),
           // The Beer map is RGBA32F; the shader uses textureLoad and manual interpolation.
-          {
-            binding: 2,
-            visibility: 6,
-            texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-          },
-          { binding: 3, visibility: 6, sampler: { type: 'filtering' } },
-          {
-            binding: 4,
-            visibility: 6,
-            buffer: { type: 'uniform', minBindingSize: VIEW_UNIFORM_BYTES },
-          },
+          bglTex(2, STAGE_FC, 'unfilterable-float'),
+          bglSamp(3, STAGE_FC),
+          bglBuf(4, STAGE_FC, 'uniform', undefined, VIEW_UNIFORM_BYTES),
         ],
       })
-      .unwrap();
-    layouts.set(device, layout);
-  }
-  return layout;
+      .unwrap(),
+  );
 }
 export function atmosphereVisibilityGroup(
   frame: RenderPipelineFrame,
@@ -61,30 +64,36 @@ export function atmosphereVisibilityGroup(
     .createBindGroup({
       layout: atmosphereVisibilityLayout(frame.runtime.device),
       entries: [
-        {
-          binding: 0,
-          resource: {
-            kind: 'textureView',
-            value: directional ?? state.shadowArrayFallbackTextureView,
-          },
-        },
-        { binding: 1, resource: { kind: 'sampler', value: comparison } },
-        {
-          binding: 2,
-          resource: { kind: 'textureView', value: cloud ?? state.defaultWhiteTextureView },
-        },
-        {
-          binding: 3,
-          resource: { kind: 'sampler', value: state.viewLinearSampler ?? state.defaultSampler },
-        },
-        {
-          binding: 4,
-          resource: { kind: 'buffer', value: { buffer, offset, size: VIEW_UNIFORM_BYTES } },
-        },
+        bgView(0, directional ?? state.shadowArrayFallbackTextureView),
+        bgSamp(1, comparison),
+        bgView(2, cloud ?? state.defaultWhiteTextureView),
+        bgSamp(3, state.viewLinearSampler ?? state.defaultSampler),
+        bgBuf(4, buffer, offset, VIEW_UNIFORM_BYTES),
       ],
     })
     .unwrap();
 }
+export function bindAtmosphereVisibility(
+  pass: Pick<RhiRenderPassEncoder | RhiComputePassEncoder, 'setBindGroup'>,
+  frame: RenderPipelineFrame,
+  resources: GraphResourceResolver,
+  parameters: GraphBuffer,
+  visibility: AtmosphereVisibility,
+): void {
+  pass.setBindGroup(
+    1,
+    atmosphereVisibilityGroup(
+      frame,
+      resources.buffer(parameters).unwrap(),
+      0,
+      visibility.directional === undefined
+        ? undefined
+        : resources.textureView(visibility.directional).unwrap(),
+      visibility.cloud === undefined ? undefined : resources.textureView(visibility.cloud).unwrap(),
+    ),
+  );
+}
+
 export function atmosphereVisibilityAccesses(visibility: AtmosphereVisibility) {
   return [visibility.directional, visibility.cloud]
     .filter((v): v is GraphTextureView => v !== undefined)

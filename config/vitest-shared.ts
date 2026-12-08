@@ -75,3 +75,5 @@ export const sharedVitestConfig = defineConfig({
     },
   },
 });
+
+export default sharedVitestConfig;

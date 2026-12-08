@@ -56,10 +56,10 @@ import type { ShadowViewIdentity } from '../inspection-types';
 import { MaterialResource } from '../material-resource';
 import {
   buildGpuDrivenPbrInstancesBindGroupLayout,
-  buildGpuDrivenPbrPipelineLayout,
   buildGpuDrivenPrimitiveBindGroupLayout,
   buildPbrPipelineLayouts,
   buildPbrViewBglEntries,
+  buildSceneTablePipelineLayout,
   omittedStandardMaterialBindings,
 } from '../pbr-pipeline';
 import { makeZeroCameraFallbackSnapshot } from '../record/frame-snapshot';
@@ -916,7 +916,7 @@ function expectPreparedAlphaMask(
 
 function createAlphaMaskShadowPipeline(
   device: RhiDevice,
-  layout: ReturnType<typeof buildGpuDrivenPbrPipelineLayout>,
+  layout: ReturnType<typeof buildSceneTablePipelineLayout>,
   module: ShaderModule,
   gpuMesh: ReturnType<typeof mesh>,
 ): RenderPipeline | undefined {
@@ -1502,15 +1502,19 @@ describe('GPU-driven production PBR Dawn regression', () => {
       storageBuffer: true,
     });
     const primitive = buildGpuDrivenPrimitiveBindGroupLayout(device, false);
-    const pipelineLayout = buildGpuDrivenPbrPipelineLayout(
+    const pipelineLayout = buildSceneTablePipelineLayout(
       device,
-      { ...pbrLayouts, meshArrayBgl: primitive },
+      'pbr-gpu-driven-pl',
+      pbrLayouts,
+      primitive,
       instancesLayout,
     );
     const projectionLayout = projectPrimitiveReflectionLayout(device, primitive, [], 7);
-    const forwardLayout = buildGpuDrivenPbrPipelineLayout(
+    const forwardLayout = buildSceneTablePipelineLayout(
       device,
-      { ...pbrLayouts, meshArrayBgl: projectionLayout.layout },
+      'pbr-gpu-driven-pl',
+      pbrLayouts,
+      projectionLayout.layout,
       instancesLayout,
     );
     const createPipeline = device.createRenderPipeline.bind(device);

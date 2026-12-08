@@ -362,22 +362,13 @@ export function attachBrowserInputBackend(
   }
 
   function onKeyDown(ev: KeyboardEvent): void {
-    if (!inputAllowed) return;
-    if (isUiEvent(ev)) {
-      clear();
-      return;
-    }
+    if (!admitEvent(ev, true)) return;
     keys.press(ev.key);
     if (ev.code) codes.press(ev.code);
-    // w8 (D-1): ESC releases provider lock (W3C path handles ESC via browser
-    // pointerlockchange). Only acts when providerLocked is true.
-    if (ev.key === 'Escape' && providerLocked) {
-      releaseProviderLock();
-    }
+    if (ev.key === 'Escape' && providerLocked) releaseProviderLock();
   }
   function onKeyUp(ev: KeyboardEvent): void {
-    if (!inputAllowed) return;
-    if (isUiEvent(ev)) return;
+    if (!admitEvent(ev, false)) return;
     if (isFocused()) {
       keys.release(ev.key);
       if (ev.code) codes.release(ev.code);
@@ -386,37 +377,74 @@ export function attachBrowserInputBackend(
       if (ev.code) heldCodes.delete(ev.code);
     }
   }
-  function updateMouseButton(button: 0 | 1 | 2, held: boolean): void {
-    mouseButtons.set(button, held);
+  function admitEvent(ev: Event, clearOnUi: boolean): boolean {
+    if (!inputAllowed) return false;
+    if (!isUiEvent(ev)) return true;
+    if (clearOnUi) clear();
+    return false;
+  }
+  function setMouseButton(ev: PointerEvent, down: boolean): void {
+    if (ev.pointerType === 'mouse' && (ev.button === 0 || ev.button === 1 || ev.button === 2))
+      mouseButtons.set(ev.button, down);
+  }
+  function pushPhase(
+    ev: PointerEvent,
+    phase: PointerPhaseEvent['phase'],
+    x: number,
+    y: number,
+  ): void {
+    phaseQueue.push({
+      pointerId: ev.pointerId,
+      phase,
+      x,
+      y,
+      pressure: ev.pressure,
+      pointerType: coercePointerType(ev.pointerType),
+    });
+  }
+  function finishPointer(ev: PointerEvent, phase: 'up' | 'cancel'): void {
+    const entry = pointerMap.get(ev.pointerId);
+    if (entry) {
+      pushPhase(ev, phase, entry.x, entry.y);
+      pointerMap.delete(ev.pointerId);
+    }
+    if (vjBindState.size > 0) handleVirtualJoystickUnbind(vjBindState, ev.pointerId);
+  }
+  function exitW3cLock(): void {
+    if (typeof doc?.exitPointerLock === 'function' && doc.pointerLockElement === canvas)
+      doc.exitPointerLock();
+    w3cLocked = false;
+  }
+  function resetCommonState(): void {
+    keys.clear();
+    codes.clear();
+    mouseButtons.clear();
+    pointerMap.clear();
+    prevGamepadFrame.clear();
+    vjBindState.clear();
+    mvx = 0;
+    mvy = 0;
+    wheelAccum = 0;
+    exitW3cLock();
+    releaseProviderLock();
+  }
+  function runLockRequest(invoke: () => unknown, onFail: (cause: unknown) => void): void {
+    try {
+      const r = invoke();
+      if (r && typeof (r as Promise<void>).catch === 'function') (r as Promise<void>).catch(onFail);
+    } catch (cause: unknown) {
+      onFail(cause);
+    }
   }
 
   function onPointerDown(ev: PointerEvent): void {
-    if (!inputAllowed) return;
-    if (isUiEvent(ev)) {
-      clear();
-      return;
-    }
-    // Only mouse-type pointers affect the mouse button cluster (D-3).
-    if (ev.pointerType === 'mouse') {
-      if (ev.button === 0 || ev.button === 1 || ev.button === 2) {
-        updateMouseButton(ev.button, true);
-      }
-    }
-    // D-5: setPointerCapture for coherent pointer event dispatching — but NOT
-    // while pointer lock is active. Pointer capture and pointer lock are mutually
-    // exclusive (W3C): setPointerCapture throws InvalidStateError when the element
-    // already holds the lock. Under lock the cursor is confined and every pointer
-    // event already targets the locked element, so capture is redundant anyway.
-    // The try/catch is belt-and-suspenders for the race where lock/capture state
-    // flips between the pointerlockchange event and this handler.
+    if (!admitEvent(ev, true)) return;
+    setMouseButton(ev, true);
     if (!w3cLocked && !providerLocked && typeof canvas.setPointerCapture === 'function') {
       try {
         canvas.setPointerCapture(ev.pointerId);
-      } catch {
-        /* capture illegal in the current pointer state (e.g. just-acquired lock) — safe to skip */
-      }
+      } catch {}
     }
-    // Track pointer in map for multi-pointer + delta (w15).
     const coords = computePointerCoords(ev);
     if (ev.pointerType === 'mouse') {
       mouseX = coords.x;
@@ -430,87 +458,41 @@ export function attachBrowserInputBackend(
       prevX: coords.x,
       prevY: coords.y,
     });
-    phaseQueue.push({
-      pointerId: ev.pointerId,
-      phase: 'down',
-      x: coords.x,
-      y: coords.y,
-      pressure: ev.pressure,
-      pointerType: coercePointerType(ev.pointerType),
-    });
-    // w21: virtual joystick auto-bind -- first config whose region contains
-    // the pointerdown position, if not already bound to another pointer.
-    if (vjConfigs.length > 0) {
-      for (const cfg of vjConfigs) {
-        const { region } = cfg;
-        if (
-          coords.x >= region.x &&
-          coords.x <= region.x + region.width &&
-          coords.y >= region.y &&
-          coords.y <= region.y + region.height
-        ) {
-          const existing = vjBindState.get(cfg.name);
-          if (!existing?.pointerId) {
-            const originX =
-              cfg.mode === 'fixed' ? (cfg.anchor?.x ?? region.x + region.width / 2) : coords.x;
-            const originY =
-              cfg.mode === 'fixed' ? (cfg.anchor?.y ?? region.y + region.height / 2) : coords.y;
-            if (existing) {
-              existing.pointerId = ev.pointerId;
-              existing.originX = originX;
-              existing.originY = originY;
-            } else {
-              vjBindState.set(cfg.name, { pointerId: ev.pointerId, originX, originY });
-            }
-            // Only bind the first matching config per pointerdown.
-            break;
-          }
+    pushPhase(ev, 'down', coords.x, coords.y);
+    for (const cfg of vjConfigs) {
+      const { region } = cfg;
+      if (
+        coords.x >= region.x &&
+        coords.x <= region.x + region.width &&
+        coords.y >= region.y &&
+        coords.y <= region.y + region.height
+      ) {
+        const existing = vjBindState.get(cfg.name);
+        if (!existing?.pointerId) {
+          const originX =
+            cfg.mode === 'fixed' ? (cfg.anchor?.x ?? region.x + region.width / 2) : coords.x;
+          const originY =
+            cfg.mode === 'fixed' ? (cfg.anchor?.y ?? region.y + region.height / 2) : coords.y;
+          vjBindState.set(cfg.name, { pointerId: ev.pointerId, originX, originY });
+          break;
         }
       }
     }
   }
   function onPointerUp(ev: PointerEvent): void {
-    if (!inputAllowed) return;
-    if (isUiEvent(ev)) return;
-    if (ev.pointerType === 'mouse') {
-      if (ev.button === 0 || ev.button === 1 || ev.button === 2) {
-        updateMouseButton(ev.button, false);
-      }
-    }
-    const entry = pointerMap.get(ev.pointerId);
-    if (entry) {
-      phaseQueue.push({
-        pointerId: ev.pointerId,
-        phase: 'up',
-        x: entry.x,
-        y: entry.y,
-        pressure: ev.pressure,
-        pointerType: coercePointerType(ev.pointerType),
-      });
-      pointerMap.delete(ev.pointerId);
-    }
-    // w21: unbind virtual joystick bound to this pointer.
-    if (vjBindState.size > 0) {
-      handleVirtualJoystickUnbind(vjBindState, ev.pointerId);
-    }
+    if (!admitEvent(ev, false)) return;
+    setMouseButton(ev, false);
+    finishPointer(ev, 'up');
   }
   function onPointerMove(ev: PointerEvent): void {
-    if (!inputAllowed) return;
-    if (isUiEvent(ev)) return;
-    // D-3: movementDelta from pointermove (PointerEvent extends MouseEvent).
-    if (ev.pointerType === 'mouse') {
-      // Intermediate chord presses/releases are pointermove events. DOM masks
-      // order right before middle; the normalized tuple orders middle first.
-      updateMouseButton(0, (ev.buttons & 1) !== 0);
-      updateMouseButton(1, (ev.buttons & 4) !== 0);
-      updateMouseButton(2, (ev.buttons & 2) !== 0);
-      mvx += ev.movementX;
-      mvy += ev.movementY;
-    }
-    // Update live position; prevX/prevY NOT updated here (AC-09: prev only
-    // snapshots at sample() time, preventing Bevy #12442 zero-delta bug).
+    if (!admitEvent(ev, false)) return;
     const coords = computePointerCoords(ev);
     if (ev.pointerType === 'mouse') {
+      mouseButtons.set(0, (ev.buttons & 1) !== 0);
+      mouseButtons.set(1, (ev.buttons & 4) !== 0);
+      mouseButtons.set(2, (ev.buttons & 2) !== 0);
+      mvx += ev.movementX;
+      mvy += ev.movementY;
       mouseX = coords.x;
       mouseY = coords.y;
     }
@@ -519,153 +501,49 @@ export function attachBrowserInputBackend(
       entry.x = coords.x;
       entry.y = coords.y;
       entry.pressure = ev.pressure;
-      phaseQueue.push({
-        pointerId: ev.pointerId,
-        phase: 'move',
-        x: coords.x,
-        y: coords.y,
-        pressure: ev.pressure,
-        pointerType: coercePointerType(ev.pointerType),
-      });
+      pushPhase(ev, 'move', coords.x, coords.y);
     }
   }
   function onPointerCancel(ev: PointerEvent): void {
-    if (!inputAllowed) return;
-    if (isUiEvent(ev)) return;
-    const entry = pointerMap.get(ev.pointerId);
-    if (entry) {
+    if (admitEvent(ev, false)) finishPointer(ev, 'cancel');
+  }
+  function onVisibilityChange(): void {
+    if (doc.visibilityState === 'hidden') onBlur();
+  }
+  function onWheel(ev: WheelEvent): void {
+    if (!admitEvent(ev, true)) return;
+    if (typeof ev.deltaY === 'number' && ev.deltaY !== 0) wheelAccum += ev.deltaY > 0 ? 1 : -1;
+  }
+  function onBlur(): void {
+    for (const [id, entry] of pointerMap) {
       phaseQueue.push({
-        pointerId: ev.pointerId,
+        pointerId: id,
         phase: 'cancel',
         x: entry.x,
         y: entry.y,
-        pressure: ev.pressure,
-        pointerType: coercePointerType(ev.pointerType),
+        pressure: entry.pressure,
+        pointerType: entry.pointerType,
       });
-      pointerMap.delete(ev.pointerId);
     }
-    // w21: unbind virtual joystick on pointer cancel.
-    if (vjBindState.size > 0) {
-      handleVirtualJoystickUnbind(vjBindState, ev.pointerId);
-    }
-  }
-  function onVisibilityChange(): void {
-    if (doc.visibilityState === 'hidden') {
-      onBlur();
-    }
-  }
-  function onWheel(ev: WheelEvent): void {
-    if (!inputAllowed) return;
-    if (isUiEvent(ev)) {
-      clear();
-      return;
-    }
-    // plan-strategy D-5 sign-discrete normalization: collapse `WheelEvent`
-    // across the three `deltaMode` units (PIXEL / LINE / PAGE) by taking
-    // `Math.sign(deltaY)` per event. Trade-off documented at the
-    // InputSnapshot.mouse.wheelDelta JSDoc + plan-strategy R-7.
-    const dy = ev.deltaY;
-    if (typeof dy === 'number' && dy !== 0) {
-      wheelAccum += dy > 0 ? 1 : -1;
-    }
-  }
-  function onBlur(): void {
-    // A standalone backend preserves its current-frame cancellation semantics.
-    // A host control boundary calls clear() separately on the same blur event so
-    // no state crosses a lease; the source itself still emits cancellation to its
-    // sole consumer as it did before ownership routing existed.
-    keys.clear();
-    codes.clear();
-    mouseButtons.clear();
-    mvx = 0;
-    mvy = 0;
-    wheelAccum = 0;
-    // Pointer lock is not allowed to survive a focus boundary. Publish the
-    // unlocked state synchronously; pointerlockchange may arrive later (or
-    // be suppressed by the browser while the document is hidden).
-    if (typeof doc.exitPointerLock === 'function' && doc.pointerLockElement === canvas) {
-      doc.exitPointerLock();
-    }
-    w3cLocked = false;
-    releaseProviderLock();
-    if (pointerMap.size > 0) {
-      for (const [id, entry] of pointerMap) {
-        phaseQueue.push({
-          pointerId: id,
-          phase: 'cancel',
-          x: entry.x,
-          y: entry.y,
-          pressure: entry.pressure,
-          pointerType: entry.pointerType,
-        });
-      }
-      pointerMap.clear();
-    }
-    prevGamepadFrame.clear();
+    resetCommonState();
     gamepadBaselinePending = true;
     focusResetPending = true;
-    vjBindState.clear();
   }
 
-  // Use try-blocks: jsdom / fake canvases passed by tests may lack
-  // `addEventListener`. We probe and skip silently to keep the unit-test
-  // surface workable (charter P3: detach must always succeed even if
-  // attach was a partial wiring).
-  const safeAdd = <K extends string>(
-    target: { addEventListener?: (k: K, h: EventListener) => void } | undefined,
-    kind: K,
-    handler: EventListener,
-  ): void => {
-    target?.addEventListener?.(kind, handler);
-  };
-  const safeRemove = <K extends string>(
-    target: { removeEventListener?: (k: K, h: EventListener) => void } | undefined,
-    kind: K,
-    handler: EventListener,
-  ): void => {
-    target?.removeEventListener?.(kind, handler);
-  };
-
-  safeAdd(win, 'keydown', onKeyDown as EventListener);
-  safeAdd(win, 'keyup', onKeyUp as EventListener);
-  safeAdd(win, 'blur', onBlur as EventListener);
-  safeAdd(canvas, 'pointerdown', onPointerDown as EventListener);
-  safeAdd(canvas, 'pointerup', onPointerUp as EventListener);
-  safeAdd(canvas, 'pointermove', onPointerMove as EventListener);
-  safeAdd(canvas, 'pointercancel', onPointerCancel as EventListener);
-  safeAdd(canvas, 'wheel', onWheel as EventListener);
-  safeAdd(doc, 'visibilitychange', onVisibilityChange as EventListener);
-
-  // w6 (D-1): track W3C pointer-lock state via document-level pointerlockchange.
-  // Per-instance isolation: only update w3cLocked when pointerLockElement matches
-  // this backend's canvas. A native unlock is also a lifecycle boundary: browsers
-  // do not all pair an OS focus transition with a DOM blur event, so clear the
-  // physical frame when an owned lock exits after being acquired.
   function onPointerLockChange(): void {
     const wasLocked = w3cLocked;
     w3cLocked = doc.pointerLockElement === canvas;
-    // A delayed scan must not publish pre-lock movement as locked look input.
     if (!wasLocked && w3cLocked && !providerLocked) {
       mvx = 0;
       mvy = 0;
     }
     if (wasLocked && !w3cLocked && !providerLocked) onBlur();
   }
-  safeAdd(doc, 'pointerlockchange', onPointerLockChange as EventListener);
 
   function onPointerLockError(event: Event): void {
     emitLockError('w3c', event);
   }
-  safeAdd(doc, 'pointerlockerror', onPointerLockError as EventListener);
 
-  // PointerLock entry must be triggered by user activation (W3C requires
-  // a click / keydown handler to call `requestPointerLock()`). The MVP
-  // wires a click listener on the canvas as the activation surface;
-  // OOS-1 keeps any explicit "request lock" / "exit lock" surface out
-  // of the snapshot itself.
-  // D-5: touch-action:none on the canvas so the browser does not interpret
-  // touch gestures (scroll/pinch/zoom) and deprioritizes pointer events.
-  // Presence-detect .style (fake canvas in unit tests may lack it).
   let _prevTouchAction: string | undefined;
   if (canvas.style) {
     _prevTouchAction = canvas.style.touchAction;
@@ -673,63 +551,64 @@ export function attachBrowserInputBackend(
   }
 
   function onCanvasClick(event: MouseEvent): void {
-    // A touch compatibility click is activation for touch controls, not mouse
-    // lock. Keyboard/assistive clicks have no pointer type (or an empty one).
     if ('pointerType' in event && event.pointerType !== '' && event.pointerType !== 'mouse') return;
     if (
       'sourceCapabilities' in event &&
       (event.sourceCapabilities as { firesTouchEvents?: boolean } | null)?.firesTouchEvents
     )
       return;
-    if (!inputAllowed) return;
-    // D-3: dual gate synthesis -- gameGate (command-set by template) AND
-    // hostPredicate (per-click evaluated by host). Both must pass to proceed.
-    if (!gameGate) return;
-    // Host gate: when the host says "not now" (e.g. an editor viewport that owns
-    // the cursor outside the play-game quadrant) skip the lock entirely. Default
-    // is always-allow, so the standalone game runtime is unchanged.
+    if (!inputAllowed || !gameGate) return;
     if (options.pointerLockAllowed && !options.pointerLockAllowed()) return;
-    // D-2 / D-7: lockProvider path takes priority over W3C.
     if (options.lockProvider) {
       if (!providerLocked && !w3cLocked) {
         mvx = 0;
         mvy = 0;
       }
-      providerLocked = true; // D-7 optimistic placement
-      try {
-        const result = options.lockProvider.requestLock();
-        if (result && typeof (result as Promise<void>).catch === 'function') {
-          (result as Promise<void>).catch((cause: unknown) => {
-            providerLocked = false;
-            emitLockError('provider', cause);
-          });
-        }
-      } catch (cause: unknown) {
-        // Synchronous throw from requestLock.
-        providerLocked = false;
-        emitLockError('provider', cause);
-      }
+      providerLocked = true;
+      const provider = options.lockProvider;
+      runLockRequest(
+        () => provider.requestLock(),
+        (cause) => {
+          providerLocked = false;
+          emitLockError('provider', cause);
+        },
+      );
       return;
     }
-
-    // W3C path: standard requestPointerLock. A click while this canvas already
-    // holds the lock (every locked fire click) must not re-request it: browsers
-    // may re-enter or refuse the lock, and a refusal would surface as a failure.
-    if (doc.pointerLockElement === canvas) return;
-    const fn = canvas.requestPointerLock;
-    if (typeof fn !== 'function') return;
-    try {
-      const r = fn.call(canvas) as unknown;
-      if (r && typeof (r as Promise<void>).catch === 'function') {
-        (r as Promise<void>).catch((cause: unknown) => {
-          emitLockError('w3c', cause);
-        });
-      }
-    } catch (cause: unknown) {
-      emitLockError('w3c', cause);
-    }
+    if (doc.pointerLockElement === canvas || typeof canvas.requestPointerLock !== 'function')
+      return;
+    runLockRequest(
+      () => canvas.requestPointerLock(),
+      (cause) => emitLockError('w3c', cause),
+    );
   }
-  safeAdd(canvas, 'click', onCanvasClick as EventListener);
+  const listeners: ReadonlyArray<
+    readonly [
+      (
+        | {
+            addEventListener?: (k: string, h: EventListener) => void;
+            removeEventListener?: (k: string, h: EventListener) => void;
+          }
+        | undefined
+      ),
+      string,
+      EventListener,
+    ]
+  > = [
+    [win, 'keydown', onKeyDown as EventListener],
+    [win, 'keyup', onKeyUp as EventListener],
+    [win, 'blur', onBlur as EventListener],
+    [canvas, 'pointerdown', onPointerDown as EventListener],
+    [canvas, 'pointerup', onPointerUp as EventListener],
+    [canvas, 'pointermove', onPointerMove as EventListener],
+    [canvas, 'pointercancel', onPointerCancel as EventListener],
+    [canvas, 'wheel', onWheel as EventListener],
+    [doc, 'visibilitychange', onVisibilityChange as EventListener],
+    [doc, 'pointerlockchange', onPointerLockChange as EventListener],
+    [doc, 'pointerlockerror', onPointerLockError as EventListener],
+    [canvas, 'click', onCanvasClick as EventListener],
+  ];
+  for (const [target, kind, handler] of listeners) target?.addEventListener?.(kind, handler);
 
   function sample(): InputBackendSample {
     if (!inputAllowed) {
@@ -758,22 +637,15 @@ export function attachBrowserInputBackend(
           const target = haptics.target(slot.index);
           return {
             ...slot,
+            ...(gamepadBaselinePending
+              ? { justPressed: new Set<number>(), justReleased: new Set<number>() }
+              : {}),
             ...(target ? { feedbackTarget: target } : {}),
             dualRumble: haptics.supported(slot.index),
           };
         });
-        if (gamepadBaselinePending) {
-          gamepads = gamepads.map((slot) => ({
-            ...slot,
-            justPressed: new Set<number>(),
-            justReleased: new Set<number>(),
-          }));
-          gamepadBaselinePending = false;
-        }
-        // Store this frame's state for next frame's diff.
-        const nextFrame = new Map<number, GamepadSlotSample>();
-        for (const slot of gamepads) nextFrame.set(slot.index, slot);
-        prevGamepadFrame = nextFrame;
+        gamepadBaselinePending = false;
+        prevGamepadFrame = new Map(gamepads.map((slot) => [slot.index, slot]));
       } catch {
         haptics.release();
         // getGamepads() threw — treat as if no gamepad API.
@@ -841,17 +713,9 @@ export function attachBrowserInputBackend(
       upCodes: new Set(upCodeEdges),
       pressedKeys: new Set(pressedKeys),
       pressedCodes: new Set(pressedCodes),
-      buttons: [buttons[0], buttons[1], buttons[2]] as readonly [boolean, boolean, boolean],
-      pressedButtons: [pressedButtons[0], pressedButtons[1], pressedButtons[2]] as readonly [
-        boolean,
-        boolean,
-        boolean,
-      ],
-      releasedButtons: [releasedButtons[0], releasedButtons[1], releasedButtons[2]] as readonly [
-        boolean,
-        boolean,
-        boolean,
-      ],
+      buttons: [...buttons] as readonly [boolean, boolean, boolean],
+      pressedButtons: [...pressedButtons] as readonly [boolean, boolean, boolean],
+      releasedButtons: [...releasedButtons] as readonly [boolean, boolean, boolean],
       movementX: mvx,
       movementY: mvy,
       ...(mouseX !== undefined && mouseY !== undefined ? { mouseX, mouseY } : {}),
@@ -885,62 +749,29 @@ export function attachBrowserInputBackend(
   function setPointerLockAllowed(allowed: boolean): void {
     gameGate = allowed;
     if (!allowed) {
-      // W3C path: exit pointer-lock if currently locked on this canvas.
-      if (typeof doc.exitPointerLock === 'function' && doc.pointerLockElement === canvas) {
-        doc.exitPointerLock();
-      }
-      // Provider path: call exitLock and clear providerLocked.
+      exitW3cLock();
       releaseProviderLock();
     }
   }
 
   function setInputAllowed(allowed: boolean): void {
     inputAllowed = allowed;
-    // Both closing and reopening are lease boundaries. Clearing on reopen
-    // fences any event that raced the closed gate before the next scan.
     clear();
   }
 
   function clear(): void {
     haptics.release();
-    keys.clear();
-    codes.clear();
-    mouseButtons.clear();
-    pointerMap.clear();
+    resetCommonState();
     phaseQueue.length = 0;
-    prevGamepadFrame.clear();
-    vjBindState.clear();
     recognizerState = createRecognizerState();
-    mvx = 0;
-    mvy = 0;
-    wheelAccum = 0;
-    if (typeof doc?.exitPointerLock === 'function' && doc.pointerLockElement === canvas) {
-      doc.exitPointerLock();
-    }
-    // `pointerlockchange` is asynchronous. The boundary must nevertheless
-    // publish an unlocked frame immediately after revocation.
-    w3cLocked = false;
-    releaseProviderLock();
   }
 
   function detach(): void {
     if (detached) return;
     detached = true;
     haptics.detach();
-    safeRemove(win, 'keydown', onKeyDown as EventListener);
-    safeRemove(win, 'keyup', onKeyUp as EventListener);
-    safeRemove(win, 'blur', onBlur as EventListener);
-    safeRemove(canvas, 'pointerdown', onPointerDown as EventListener);
-    safeRemove(canvas, 'pointerup', onPointerUp as EventListener);
-    safeRemove(canvas, 'pointermove', onPointerMove as EventListener);
-    safeRemove(canvas, 'pointercancel', onPointerCancel as EventListener);
-    safeRemove(canvas, 'wheel', onWheel as EventListener);
-    safeRemove(doc, 'visibilitychange', onVisibilityChange as EventListener);
-    safeRemove(doc, 'pointerlockchange', onPointerLockChange as EventListener);
-    safeRemove(doc, 'pointerlockerror', onPointerLockError as EventListener);
-    safeRemove(canvas, 'click', onCanvasClick as EventListener);
+    for (const [target, kind, handler] of listeners) target?.removeEventListener?.(kind, handler);
     clear();
-    // D-5: restore original touch-action value.
     if (canvas.style && _prevTouchAction !== undefined) {
       canvas.style.touchAction = _prevTouchAction;
     }

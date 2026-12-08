@@ -81,7 +81,7 @@ export function createRhiCapture(attachment: RecorderAttachment): RhiCapture {
     captureFrame(options) {
       const driver = captureDrivers.get(capture);
       if (driver === undefined) return captureAttachment(attachment, options);
-      if (activeCapture !== undefined) {
+      if (activeCapture !== undefined)
         return Promise.resolve(
           err(
             createRhiDebugError('capture-busy', {
@@ -90,7 +90,6 @@ export function createRhiCapture(attachment: RecorderAttachment): RhiCapture {
             }),
           ),
         );
-      }
       const request = captureWithAppFrame(attachment, driver, options);
       activeCapture = request;
       void request.then(
@@ -138,28 +137,26 @@ async function captureWithAppFrame(
   options: CaptureFrameOptions | undefined,
 ): Promise<Result<RhiTapeArtifactRef, RhiDebugError>> {
   const state = driver.getState();
-  if (state !== 'running' && state !== 'paused') {
+  if (state !== 'running' && state !== 'paused')
     return err(
       createRhiDebugError('capture-unavailable', {
         stage: 'capture',
         cause: `App capture requires a running or paused frame loop, received '${state}'`,
       }),
     );
-  }
   if (options?.signal?.aborted) return captureAttachment(attachment, options);
 
   const resumeAfter = state === 'running';
   let resumeScheduling: (() => ReturnType<FrameLoopHandle['resume']>) | undefined;
   if (resumeAfter) {
     const suspended = driver.suspendScheduling();
-    if (!suspended.ok) {
+    if (!suspended.ok)
       return err(
         createRhiDebugError('capture-unavailable', {
           stage: 'capture',
           cause: `App capture could not suspend frame scheduling: ${describeFailure(suspended.error)}`,
         }),
       );
-    }
     resumeScheduling = suspended.value;
   }
 
@@ -252,12 +249,11 @@ async function captureWithAppFrame(
     options?.signal?.removeEventListener('abort', abortFromUser);
     if (resumeScheduling !== undefined) {
       const resumed = resumeScheduling();
-      if (!resumed.ok && transactionError === undefined) {
+      if (!resumed.ok && transactionError === undefined)
         transactionError = createRhiDebugError('capture-unavailable', {
           stage: 'capture',
           cause: `App capture could not restore frame scheduling: ${describeFailure(resumed.error)}`,
         });
-      }
     }
   }
 

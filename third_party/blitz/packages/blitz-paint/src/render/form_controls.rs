@@ -2,13 +2,54 @@ use super::ElementCx;
 use crate::color::{Color, ToColorColor as _, contrast_ratio};
 use anyrender::PaintScene;
 use blitz_dom::local_name;
-use kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, Stroke, Vec2};
+use kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, Size, Stroke, Vec2};
 use peniko::{Fill, Mix};
 use style::computed_value_flags::ComputedValueFlags;
 use style::dom::TElement as _;
+use style::properties::ComputedValues;
+use style::selector_parser::PseudoElement;
+use style::servo_arc::Arc;
 use style::values::computed::ColorOrAuto;
 
 impl ElementCx<'_, '_> {
+    fn draw_range_part(
+        &self,
+        scene: &mut impl PaintScene,
+        style: Arc<ComputedValues>,
+        center: Point,
+        size: Size,
+        containing_width: f64,
+    ) {
+        if style.clone_display().is_none() || size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        let origin = center - (size * (self.scale / 2.0)).to_vec2();
+        let (border, padding) = blitz_dom::Node::range_part_insets(&style, containing_width);
+        let layout = taffy::Layout {
+            size: taffy::Size {
+                width: size.width as f32,
+                height: size.height as f32,
+            },
+            border,
+            padding,
+            ..taffy::Layout::new()
+        };
+        let part = ElementCx {
+            frame: super::create_css_rect(&style, &layout, self.scale),
+            style,
+            transform: self.transform.pre_translate(origin.to_vec2()),
+            ..*self
+        };
+        part.draw_outset_box_shadow(scene);
+        part.draw_background_with_images(scene, &[]);
+        part.draw_inset_box_shadow(scene);
+        part.draw_border(scene);
+    }
+
+    fn control_has_dark_scheme(&self) -> bool {
+        self.context.dom.style_uses_dark_color_scheme(&self.style)
+    }
+
     fn control_accent(&self) -> Color {
         match self.style.clone_accent_color() {
             ColorOrAuto::Auto => Color::from_rgba8(0, 117, 255, 255),
@@ -114,37 +155,51 @@ impl ElementCx<'_, '_> {
         if self.node.local_name() != "input" {
             return;
         }
-        if let Some(rect) = self.node.number_stepper_rect() {
+        if let Some(rect) = self
+            .node
+            .number_stepper_rect()
+            .filter(|_| self.context.dom.number_stepper_visible(self.node))
+        {
             let rect = kurbo::Rect::new(
                 rect.x0 * self.scale,
                 rect.y0 * self.scale,
                 rect.x1 * self.scale,
                 rect.y1 * self.scale,
             );
-            scene.fill(
-                Fill::NonZero,
-                self.transform,
-                Color::from_rgb8(239, 239, 239),
-                None,
-                &rect,
-            );
-            for (direction, y) in [
-                (-1.0, rect.y0 + rect.height() / 4.0),
-                (1.0, rect.y1 - rect.height() / 4.0),
+            let (face, hover, pressed, arrow_color) = if self.control_has_dark_scheme() {
+                (
+                    Color::from_rgb8(59, 59, 59),
+                    Color::from_rgb8(78, 78, 78),
+                    Color::from_rgb8(102, 102, 102),
+                    Color::from_rgb8(224, 224, 224),
+                )
+            } else {
+                (
+                    Color::from_rgb8(239, 239, 239),
+                    Color::from_rgb8(220, 220, 220),
+                    Color::from_rgb8(190, 190, 190),
+                    Color::from_rgb8(128, 128, 128),
+                )
+            };
+            scene.fill(Fill::NonZero, self.transform, face, None, &rect);
+            let feedback = self.context.dom.number_stepper_feedback(self.node.id);
+            let middle = rect.center().y;
+            for (step, part) in [
+                (1, Rect::new(rect.x0, rect.y0, rect.x1, middle)),
+                (-1, Rect::new(rect.x0, middle, rect.x1, rect.y1)),
             ] {
-                let x = rect.center().x;
+                if let Some((_, held)) = feedback.filter(|&(hovered, _)| hovered == step) {
+                    let color = if held { pressed } else { hover };
+                    scene.fill(Fill::NonZero, self.transform, color, None, &part);
+                }
+                let direction = -f64::from(step);
+                let Point { x, y } = part.center();
                 let mut arrow = BezPath::new();
                 arrow.move_to((x - 4.0 * self.scale, y - direction * 1.5 * self.scale));
                 arrow.line_to((x + 4.0 * self.scale, y - direction * 1.5 * self.scale));
                 arrow.line_to((x, y + direction * 2.5 * self.scale));
                 arrow.close_path();
-                scene.fill(
-                    Fill::NonZero,
-                    self.transform,
-                    Color::from_rgb8(128, 128, 128),
-                    None,
-                    &arrow,
-                );
+                scene.fill(Fill::NonZero, self.transform, arrow_color, None, &arrow);
             }
             return;
         }
@@ -158,22 +213,15 @@ impl ElementCx<'_, '_> {
             };
             let ratio = if reversed { 1.0 - ratio } else { ratio };
             let frame = self.frame.border_box;
-            let thumb = (blitz_dom::node::RANGE_THUMB_SIZE * self.scale)
-                .min(frame.width())
-                .min(frame.height());
-            let radius = thumb / 2.0;
-            let (start, end) = if vertical {
-                (
-                    Point::new(frame.center().x, frame.y0 + radius),
-                    Point::new(frame.center().x, frame.y1 - radius),
-                )
+            let box_size = frame.size() / self.scale;
+            let thumb_size = self.node.range_thumb_size(box_size);
+            let (start, end) = self.node.range_travel(box_size, thumb_size);
+            let position = (start + (end - start) * ratio) * self.scale;
+            let center = if vertical {
+                Point::new(frame.center().x, frame.y0 + position)
             } else {
-                (
-                    Point::new(frame.x0 + radius, frame.center().y),
-                    Point::new(frame.x1 - radius, frame.center().y),
-                )
+                Point::new(frame.x0 + position, frame.center().y)
             };
-            let center = start.lerp(end, ratio);
             let accent = if self.node.attr(local_name!("disabled")).is_some() {
                 Color::from_rgba8(170, 170, 170, 255)
             } else {
@@ -208,50 +256,68 @@ impl ElementCx<'_, '_> {
                     frame.center().y + track_height / 2.0,
                 )
             };
-            let rounding = track_height / 2.0;
-            scene.fill(
-                Fill::NonZero,
-                self.transform,
-                if self.control_uses_dark_contrast() {
-                    Color::from_rgb8(59, 59, 59)
-                } else {
-                    Color::from_rgb8(239, 239, 239)
-                },
-                None,
-                &track.to_rounded_rect(rounding),
-            );
-            let value_track = if vertical {
-                if reversed {
-                    Rect::new(track.x0, center.y, track.x1, track.y1)
-                } else {
-                    Rect::new(track.x0, track.y0, track.x1, center.y)
-                }
-            } else if reversed {
-                Rect::new(center.x, track.y0, track.x1, track.y1)
+            if let Some(style) = self.node.range_part_style(&PseudoElement::SliderTrack) {
+                let track_size = self.node.range_part_size(
+                    &PseudoElement::SliderTrack,
+                    box_size,
+                    if vertical {
+                        Size::new(track.width() / self.scale, box_size.height)
+                    } else {
+                        Size::new(box_size.width, track.height() / self.scale)
+                    },
+                );
+                self.draw_range_part(scene, style, frame.center(), track_size, box_size.width);
             } else {
-                Rect::new(track.x0, track.y0, center.x, track.y1)
-            };
-            scene.fill(
-                Fill::NonZero,
-                self.transform,
-                accent,
-                None,
-                &value_track.to_rounded_rect(rounding),
-            );
-            scene.stroke(
-                &Stroke::new(self.scale),
-                self.transform,
-                Color::new([118.0 / 255.0, 118.0 / 255.0, 118.0 / 255.0, 0.5]),
-                None,
-                &track.inset(-self.scale / 2.0).to_rounded_rect(rounding),
-            );
-            scene.fill(
-                Fill::NonZero,
-                self.transform,
-                accent,
-                None,
-                &Circle::new(center, (radius - self.scale / 2.0).max(0.0)),
-            );
+                let rounding = track_height / 2.0;
+                scene.fill(
+                    Fill::NonZero,
+                    self.transform,
+                    if self.control_uses_dark_contrast() {
+                        Color::from_rgb8(59, 59, 59)
+                    } else {
+                        Color::from_rgb8(239, 239, 239)
+                    },
+                    None,
+                    &track.to_rounded_rect(rounding),
+                );
+                let value_track = if vertical {
+                    if reversed {
+                        Rect::new(track.x0, center.y, track.x1, track.y1)
+                    } else {
+                        Rect::new(track.x0, track.y0, track.x1, center.y)
+                    }
+                } else if reversed {
+                    Rect::new(center.x, track.y0, track.x1, track.y1)
+                } else {
+                    Rect::new(track.x0, track.y0, center.x, track.y1)
+                };
+                scene.fill(
+                    Fill::NonZero,
+                    self.transform,
+                    accent,
+                    None,
+                    &value_track.to_rounded_rect(rounding),
+                );
+                scene.stroke(
+                    &Stroke::new(self.scale),
+                    self.transform,
+                    Color::new([118.0 / 255.0, 118.0 / 255.0, 118.0 / 255.0, 0.5]),
+                    None,
+                    &track.inset(-self.scale / 2.0).to_rounded_rect(rounding),
+                );
+            }
+            if let Some(style) = self.node.range_part_style(&PseudoElement::SliderThumb) {
+                self.draw_range_part(scene, style, center, thumb_size, box_size.width);
+            } else {
+                let radius = thumb_size.width * self.scale / 2.0;
+                scene.fill(
+                    Fill::NonZero,
+                    self.transform,
+                    accent,
+                    None,
+                    &Circle::new(center, (radius - self.scale / 2.0).max(0.0)),
+                );
+            }
             return;
         }
         let Some(checked) = self.element.checkbox_input_checked() else {
@@ -283,13 +349,25 @@ impl ElementCx<'_, '_> {
         } else {
             Color::WHITE
         };
+        let dark = self.control_has_dark_scheme();
+        let face = if dark {
+            Color::from_rgb8(59, 59, 59)
+        } else {
+            Color::WHITE
+        };
         let background = frame.inset(-0.2 * self.scale).to_rounded_rect(radius);
-        scene.fill(Fill::NonZero, self.transform, contrast, None, &background);
+        scene.fill(Fill::NonZero, self.transform, face, None, &background);
         if radio || !checked {
             let border = if checked {
                 accent_color
             } else if disabled {
-                Color::from_rgb8(170, 170, 170)
+                if dark {
+                    Color::from_rgb8(103, 103, 103)
+                } else {
+                    Color::from_rgb8(170, 170, 170)
+                }
+            } else if dark {
+                Color::from_rgb8(155, 155, 155)
             } else {
                 Color::from_rgb8(118, 118, 118)
             };
@@ -435,14 +513,24 @@ impl super::BlitzDomPainter<'_, '_> {
                 self.initial_y + rect[1] * self.scale,
             ));
             let bounds = kurbo::Rect::new(0.0, 0.0, rect[2] * self.scale, rect[3] * self.scale);
-            scene.fill(Fill::NonZero, transform, Color::WHITE, None, &bounds);
-            scene.stroke(
-                &Stroke::new(self.scale),
-                transform,
-                Color::from_rgba8(100, 100, 100, 255),
-                None,
-                &bounds,
-            );
+            let dark = node
+                .primary_styles()
+                .is_some_and(|style| self.dom.style_uses_dark_color_scheme(&style));
+            let (face, border, selection) = if dark {
+                (
+                    Color::from_rgb8(45, 45, 45),
+                    Color::from_rgb8(100, 100, 100),
+                    Color::from_rgb8(38, 79, 120),
+                )
+            } else {
+                (
+                    Color::WHITE,
+                    Color::from_rgb8(100, 100, 100),
+                    Color::from_rgb8(180, 213, 255),
+                )
+            };
+            scene.fill(Fill::NonZero, transform, face, None, &bounds);
+            scene.stroke(&Stroke::new(self.scale), transform, border, None, &bounds);
             for (index, (option, layout)) in select.choices.iter().enumerate() {
                 let top = index as f64 * select.row_height() * self.scale;
                 if top + select.row_height() * self.scale > bounds.height() {
@@ -452,7 +540,7 @@ impl super::BlitzDomPainter<'_, '_> {
                     scene.fill(
                         Fill::NonZero,
                         transform,
-                        Color::from_rgba8(180, 213, 255, 255),
+                        selection,
                         None,
                         &kurbo::Rect::new(
                             0.0,

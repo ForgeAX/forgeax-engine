@@ -4,7 +4,13 @@ import {
   type AcousticRoutes,
   validateAcousticEnvironment,
   validateAcousticRoutes,
-} from './acoustic-controls';
+} from './acoustic-regions';
+import {
+  type AudioClipIdentity,
+  audioClipKey,
+  borrowAudioClip,
+  validAudioStream,
+} from './assets/audio-decoder';
 import type {
   AudioBackend,
   AudioListenerPose,
@@ -15,8 +21,6 @@ import type {
   BusName,
 } from './audio-backend';
 import { type AudioBus, prepareAudioBuses } from './audio-buses';
-import { validAudioStream } from './audio-stream';
-import { type AudioClipIdentity, audioClipKey, borrowAudioClip } from './clip-publication';
 import { type MusicCommand, musicFailure } from './music';
 
 export type AudioIntent =
@@ -94,6 +98,27 @@ const DISCONNECTED_AUDIO_STATE: AudioState = {
   lastError: null,
 };
 
+const EMPTY_MUSIC_STATE = {
+  epoch: 0,
+  phase: 'empty' as const,
+  bpm: 0,
+  beat: 0,
+  sampleRate: 0,
+  pending: 0,
+  nodes: 0,
+  pendingHighWater: 0,
+  nodeHighWater: 0,
+};
+
+function serializeAudioError(error: AudioError) {
+  return {
+    code: error.code,
+    expected: error.expected,
+    hint: error.hint,
+    ...(error.detail ? { detail: error.detail } : {}),
+  };
+}
+
 export interface AudioIntentBackend extends AudioBackend {
   rejectPublication(asset: AudioClipIdentity): void;
 }
@@ -132,12 +157,7 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
             requestId: intent.requestId,
             status: 'rejected',
             sourceCount: 0,
-            failure: {
-              code: cause.code,
-              expected: cause.expected,
-              hint: cause.hint,
-              ...(cause.detail ? { detail: cause.detail } : {}),
-            },
+            failure: serializeAudioError(cause),
           };
         // A rejected edge is not delivered. Let the caller retain its previous
         // state and retry; preparations already expose an explicit receipt.
@@ -147,15 +167,7 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
   };
   const fail = (error: AudioError): void => {
     lastError = error;
-    emit({
-      kind: 'failure',
-      error: {
-        code: error.code,
-        expected: error.expected,
-        hint: error.hint,
-        ...(error.detail ? { detail: error.detail } : {}),
-      },
-    });
+    emit({ kind: 'failure', error: serializeAudioError(error) });
   };
   const backend: AudioIntentBackend = {
     rejectPublication,
@@ -187,23 +199,17 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
         ) ||
         buffered.reduce((size, clip) => size + clip.bytes.byteLength, 0) > maxBytes
       ) {
-        const error = new AudioError({
-          code: 'control-failed',
-          expected: 'fresh request ID and bounded distinct buffered clips',
-          hint: 'prepare ordinary buffered clips within the configured source and byte budgets',
-          detail: { code: 'control-failed', reason: 'invalid audio preparation' },
-        });
+        const error = AudioError.fromDetail(
+          'fresh request ID and bounded distinct buffered clips',
+          { code: 'control-failed', reason: 'invalid audio preparation' },
+          'prepare ordinary buffered clips within the configured source and byte budgets',
+        );
         fail(error);
         rejectedPreparation = {
           requestId,
           status: 'rejected',
           sourceCount: 0,
-          failure: {
-            code: error.code,
-            expected: error.expected,
-            hint: error.hint,
-            ...(error.detail ? { detail: error.detail } : {}),
-          },
+          failure: serializeAudioError(error),
         };
         return noop;
       }
@@ -279,16 +285,15 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
       if (!same) {
         if (clip.stream && !validAudioStream(clip.stream)) {
           fail(
-            new AudioError({
-              code: 'stream-failed',
-              expected: 'a bounded PCM16 stream manifest',
-              hint: 'load the verified stream through the audio asset owner',
-              detail: {
+            AudioError.fromDetail(
+              'a bounded PCM16 stream manifest',
+              {
                 code: 'stream-failed',
                 reason: 'unsupported-format',
                 message: 'invalid stream publication',
               },
-            }),
+              'load the verified stream through the audio asset owner',
+            ),
           );
           return;
         }
@@ -298,15 +303,14 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
           publishedBytes - (previous?.size ?? 0) + size > maxBytes
         ) {
           fail(
-            new AudioError({
-              code: 'control-failed',
-              expected: 'a bounded audio publication set',
-              hint: 'reuse asset handles or reduce source bytes; streaming assets publish only their bounded index',
-              detail: {
+            AudioError.fromDetail(
+              'a bounded audio publication set',
+              {
                 code: 'control-failed',
                 reason: 'audio Worker publication budget exceeded',
               },
-            }),
+              'reuse asset handles or reduce source bytes; streaming assets publish only their bounded index',
+            ),
           );
           return;
         }
@@ -339,19 +343,10 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
     setPlaybackRate: (entityId, playbackRate) =>
       emit({ kind: 'set-playback-rate', entityId, playbackRate }),
     setPaused: (entityId, paused) => emit({ kind: 'set-paused', entityId, paused }),
-    setBusVolume: (bus, volume) => {
-      const intent = { kind: 'set-bus-volume', bus, volume } as const;
-      emit(intent);
-    },
-    setBusMute: (bus, muted) => {
-      const intent = { kind: 'set-bus-mute', bus, muted } as const;
-      emit(intent);
-    },
+    setBusVolume: (bus, volume) => emit({ kind: 'set-bus-volume', bus, volume }),
+    setBusMute: (bus, muted) => emit({ kind: 'set-bus-mute', bus, muted }),
     setSourcePose: (entityId, pose) => emit({ kind: 'set-source-pose', entityId, pose }),
-    setListenerPose: (pose) => {
-      const intent = { kind: 'set-listener-pose', pose } as const;
-      emit(intent);
-    },
+    setListenerPose: (pose) => emit({ kind: 'set-listener-pose', pose }),
     getState: () => {
       const state = options.state?.() ?? DISCONNECTED_AUDIO_STATE;
       return {
@@ -361,15 +356,8 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
         ...(rejectedMusic
           ? {
               music: {
-                epoch: state.music?.epoch ?? 0,
-                phase: state.music?.phase ?? 'empty',
-                bpm: state.music?.bpm ?? 0,
-                beat: state.music?.beat ?? 0,
-                sampleRate: state.music?.sampleRate ?? 0,
-                pending: state.music?.pending ?? 0,
-                nodes: state.music?.nodes ?? 0,
-                pendingHighWater: state.music?.pendingHighWater ?? 0,
-                nodeHighWater: state.music?.nodeHighWater ?? 0,
+                ...EMPTY_MUSIC_STATE,
+                ...state.music,
                 receipts: [
                   ...(state.music?.receipts ?? [])
                     .filter((item) => item.requestId !== rejectedMusic?.requestId)
@@ -384,8 +372,7 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
     getActiveSourceCount: () => (options.state?.() ?? DISCONNECTED_AUDIO_STATE).activeSourceCount,
     destroy(): void {
       if (destroyed) return;
-      const intent = { kind: 'destroy' } as const;
-      emit(intent);
+      emit({ kind: 'destroy' });
       destroyed = true;
       publishedSources.clear();
     },

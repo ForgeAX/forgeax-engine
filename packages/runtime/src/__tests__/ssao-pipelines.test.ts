@@ -12,7 +12,10 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { rhi } from '@forgeax/engine-rhi-null';
+import { describe, expect, it, vi } from 'vitest';
+import { createFullscreenPassResources } from '../../../render/src/assembly/webgpu-ready-passes';
+import { emptyEngineShaderModules } from '../../../render/src/assembly/webgpu-ready-shaders';
 
 // ── static WGSL parse: extract declared @group(2) bindings ───────────────────
 
@@ -291,4 +294,39 @@ describe('SSAO dedicated BGL shape assertions (w42 — RED)', () => {
       { binding: 22, type: 'texture_storage_2d' },
     ]);
   });
+});
+
+it('builds only the screen-space AO programs requested by the renderer', async () => {
+  const adapter = (await rhi.requestAdapter()).unwrap();
+  const device = (await adapter.requestDevice()).unwrap();
+  const module = (await rhi.createShaderModule(device, { code: 'screen-space-ao' })).unwrap();
+  const layouts = vi.spyOn(device, 'createBindGroupLayout');
+  const raster = vi.spyOn(device, 'createRenderPipeline');
+  const compute = vi.spyOn(device, 'createComputePipeline');
+  try {
+    const programs = createFullscreenPassResources(
+      device,
+      { createRenderPipeline: (descriptor) => device.createRenderPipeline(descriptor as never) },
+      new Map(),
+      { ...emptyEngineShaderModules(), ssao: module },
+      'rgba8unorm',
+      (descriptor) => device.createBuffer(descriptor),
+    );
+    expect(layouts).toHaveBeenCalledTimes(0);
+    expect(raster).toHaveBeenCalledTimes(0);
+    expect(compute).toHaveBeenCalledTimes(0);
+    const screen = programs.ssaoScreenPipeline?.('gtao-depth');
+    const groundTruth = programs.gtaoScreenComputePipeline?.();
+    expect(screen).toBeDefined();
+    expect(groundTruth).toBeDefined();
+    expect(programs.ssaoScreenPipeline?.('gtao-depth')).toBe(screen);
+    expect(programs.gtaoScreenComputePipeline?.()).toBe(groundTruth);
+    expect(layouts).toHaveBeenCalledTimes(2);
+    expect(raster).toHaveBeenCalledTimes(1);
+    expect(compute).toHaveBeenCalledTimes(1);
+  } finally {
+    layouts.mockRestore();
+    raster.mockRestore();
+    compute.mockRestore();
+  }
 });

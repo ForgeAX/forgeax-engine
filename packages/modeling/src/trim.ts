@@ -1,4 +1,15 @@
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
+import {
+  type RustTrimCopyMapKind,
+  type RustTrimHeightfieldMaps,
+  type RustTrimPadRect,
+  type RustTrimPaletteEntry,
+  rustTrimCopyBaked,
+  rustTrimHeightfieldMaps,
+  rustTrimNormalizeCurvature,
+  rustTrimPadRegionFloat64,
+  rustTrimRasterizeUv,
+} from '@forgeax/modeling-kernel';
 import { maxOf, minOf, pushAll } from './arrays';
 import { type BakeResult, bakeMaps, DEFAULT_DETAIL_NORMALS } from './bake';
 import {
@@ -16,17 +27,18 @@ import {
   computeCacheKey,
 } from './compute/job';
 import { sha256 } from './compute/sha256';
-import { cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { failedPrecondition, type ModelingError, modelingError, modelingFailure } from './errors';
 import type { NormalMode } from './finish';
 import { decodeSnapshot } from './fxem';
 import { triangulateLoop } from './geom';
 import type { TextureReference, TextureSink } from './materials';
+import { kernelErrorToModelingError } from './mesh-store-rust';
+import { edgeConnectedFaces, joinedCornerEdge } from './mesh-topology';
 import { type Model, model } from './model';
 import type { OpDiagnostic } from './ops';
 import type { Issue } from './report';
 import { sel } from './selectors';
-import { decodeSrgb, idTexture, normalTexture, textureFrom } from './texture';
+import { idTexture, normalTexture, textureFrom } from './texture';
 import { defaultProtectMip, paddingTexels, type UvPadding } from './uv';
 
 /**
@@ -685,13 +697,10 @@ export function trimSheet(options: TrimSheetOptions): Result<TrimSheet, Modeling
   const scales = d.map(() => 1);
   const base = layout(d, size, padding, block, scales, inset);
   if (base === undefined) {
-    return err(
-      modelingError(
-        'model-precondition',
-        `the ${d.length} region(s) fit a ${size} texel sheet at their densities with ${padding} texel padding`,
-        { size, padding, regions: d.length },
-        'lower the density, raise the size or split the sheet',
-      ),
+    return failedPrecondition(
+      `the ${d.length} region(s) fit a ${size} texel sheet at their densities with ${padding} texel padding`,
+      { size, padding, regions: d.length },
+      'lower the density, raise the size or split the sheet',
     );
   }
   if (!base.ok) return base;
@@ -929,20 +938,16 @@ export interface TrimBakeResult {
 }
 
 const BACKING_SLOT = 'trim-base';
-const HORIZON_DIRECTIONS = 8;
-const HORIZON_STEPS = 8;
 
 function snapshotBytes(detail: Model | Uint8Array, id: string): Result<Uint8Array, ModelingError> {
   if (detail instanceof Uint8Array) return ok(detail);
   const failure = detail.poisoned;
   if (failure !== undefined) {
-    return err(
-      modelingError(
-        failure.code,
-        failure.expected,
-        { ...failure.detail, module: id },
-        failure.hint,
-      ),
+    return modelingFailure(
+      failure.code,
+      failure.expected,
+      { ...failure.detail, module: id },
+      failure.hint,
     );
   }
   return ok(detail.snapshot());
@@ -1021,17 +1026,23 @@ function background(map: TrimMapKind): readonly number[] {
 }
 
 /** Preserve each baked ID's authored linear value when copying its quantized sRGB texels. */
-function paletteBytes(materials: readonly { readonly color: readonly number[] }[]) {
+function paletteBytes(
+  materials: readonly { readonly color: readonly number[] }[],
+): RustTrimPaletteEntry[] {
   return materials.map(({ color }) => {
-    const c = color;
-    const probe = textureFrom(1, 1, () => [c[0] as number, c[1] as number, c[2] as number, 1], {
+    const c: readonly [number, number, number] = [
+      color[0] as number,
+      color[1] as number,
+      color[2] as number,
+    ];
+    const probe = textureFrom(1, 1, () => [c[0], c[1], c[2], 1], {
       colorSpace: 'srgb',
       mips: false,
     });
-    return {
-      color,
-      bytes: probe.ok ? Array.from((probe.value.data as Uint8Array).subarray(0, 3)) : [0, 0, 0],
-    };
+    const d = probe.ok ? (probe.value.data as Uint8Array) : undefined;
+    const bytes: readonly [number, number, number] =
+      d !== undefined ? [d[0] as number, d[1] as number, d[2] as number] : [0, 0, 0];
+    return { color: c, bytes };
   });
 }
 
@@ -1059,15 +1070,148 @@ function fieldOf(source: TrimSource, region: TrimRegion): Field {
   return { height: () => 0, material: () => slot };
 }
 
+const MAX_HEIGHTFIELD_SIDE = 8192;
+const MAX_HEIGHTFIELD_APRON = 256;
+
+function heightfieldApron(span: number, step: number, aoDistance: number): number {
+  const maxBySize = Math.floor((MAX_HEIGHTFIELD_SIDE - span) / 2);
+  if (maxBySize <= 0) return 0;
+  const needed = Math.max(1, Math.ceil(aoDistance / step) + 1);
+  return Math.min(needed, MAX_HEIGHTFIELD_APRON, maxBySize);
+}
+
+function writeHeightfieldMaps(
+  hf: RustTrimHeightfieldMaps,
+  gridWidth: number,
+  padU: number,
+  padV: number,
+  region: TrimRegion,
+  planes: ReadonlyMap<TrimMapKind, Plane>,
+  curvature: Float64Array,
+  skipNormal: boolean,
+): void {
+  const [x0, y0, w, h] = region.rect as [number, number, number, number];
+  const size = region.resolution;
+  const normalPlane = skipNormal ? undefined : planes.get('normal');
+  const heightPlane = planes.get('height');
+  const aoPlane = planes.get('ao');
+  const hasCurvature = planes.has('curvature');
+  for (let j = 0; j < h; j++) {
+    const srcRow = (j + padV) * gridWidth + padU;
+    const dstRow = (y0 + j) * size + x0;
+    for (let i = 0; i < w; i++) {
+      const idx = srcRow + i;
+      const dst = dstRow + i;
+      const o = dst * 4;
+      if (normalPlane !== undefined) {
+        const nOff = idx * 3;
+        normalPlane[o] = hf.normalsRgb[nOff] as number;
+        normalPlane[o + 1] = hf.normalsRgb[nOff + 1] as number;
+        normalPlane[o + 2] = hf.normalsRgb[nOff + 2] as number;
+        normalPlane[o + 3] = 1;
+      }
+      if (heightPlane !== undefined) {
+        const v = hf.heightNorm[idx] as number;
+        heightPlane[o] = v;
+        heightPlane[o + 1] = v;
+        heightPlane[o + 2] = v;
+        heightPlane[o + 3] = 1;
+      }
+      if (aoPlane !== undefined) {
+        const v = hf.ao[idx] as number;
+        aoPlane[o] = v;
+        aoPlane[o + 1] = v;
+        aoPlane[o + 2] = v;
+        aoPlane[o + 3] = 1;
+      }
+      if (hasCurvature) curvature[dst] = hf.curvatureRaw[idx] as number;
+    }
+  }
+}
+
+function rasterizeCustomNormals(
+  normalFn: (s: number, t: number) => readonly [number, number, number],
+  region: TrimRegion,
+  ds: number,
+  dt: number,
+  iu: number,
+  iv: number,
+  k: number,
+  plane: Plane,
+): void {
+  const [x0, y0, w, h] = region.rect as [number, number, number, number];
+  const size = region.resolution;
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      let nx = 0;
+      let ny = 0;
+      let nz = 0;
+      for (let b = 0; b < k; b++) {
+        for (let a = 0; a < k; a++) {
+          const n = normalFn((i + (a + 0.5) / k - iu) * ds, (j + (b + 0.5) / k - iv) * dt);
+          const len = Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+          nx += n[0] / len;
+          ny += n[1] / len;
+          nz += n[2] / len;
+        }
+      }
+      const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+      const o = ((y0 + j) * size + x0 + i) * 4;
+      plane[o] = (nx / len) * 0.5 + 0.5;
+      plane[o + 1] = (ny / len) * 0.5 + 0.5;
+      plane[o + 2] = (nz / len) * 0.5 + 0.5;
+      plane[o + 3] = 1;
+    }
+  }
+}
+
+function rasterizeFieldMaterials(
+  materialFn: (s: number, t: number) => string,
+  region: TrimRegion,
+  ds: number,
+  dt: number,
+  iu: number,
+  iv: number,
+  planes: ReadonlyMap<TrimMapKind, Plane>,
+  materialId: (slot: string) => readonly number[],
+  slotLookup: (name: string) => ReturnType<typeof resolveSlot>,
+): void {
+  const [x0, y0, w, h] = region.rect as [number, number, number, number];
+  const size = region.resolution;
+  const idPlane = planes.get('materialId');
+  const basePlane = planes.get('baseColor');
+  const emitPlane = planes.get('emissive');
+  for (let j = 0; j < h; j++) {
+    const t = (j + 0.5 - iv) * dt;
+    for (let i = 0; i < w; i++) {
+      const slot = materialFn((i + 0.5 - iu) * ds, t);
+      const o = ((y0 + j) * size + x0 + i) * 4;
+      if (idPlane !== undefined) {
+        const c = materialId(slot);
+        idPlane[o] = c[0] as number;
+        idPlane[o + 1] = c[1] as number;
+        idPlane[o + 2] = c[2] as number;
+        idPlane[o + 3] = 1;
+      }
+      if (basePlane !== undefined) basePlane.set(slotLookup(slot).baseColor, o);
+      if (emitPlane !== undefined) {
+        const e = slotLookup(slot).emissive;
+        emitPlane[o] = e[0] as number;
+        emitPlane[o + 1] = e[1] as number;
+        emitPlane[o + 2] = e[2] as number;
+        emitPlane[o + 3] = 1;
+      }
+    }
+  }
+}
+
 /**
- * Rasterize an analytic or flat region: tangent normals from the height gradient
- * (+x along u, +y along v, so they match quads mapped by uv.trim), cosine-weighted
- * horizon occlusion, signed height and mean curvature.
+ * Rasterize an analytic or flat region: sample user JS closures on the region grid and delegate
+ * tangent normals, cosine-weighted horizon occlusion, signed height and mean curvature to Rust.
  */
 function rasterizeField(
   field: Field,
   region: TrimRegion,
-  maps: readonly TrimMapKind[],
   planes: ReadonlyMap<TrimMapKind, Plane>,
   materialId: (slot: string) => readonly number[],
   settings: {
@@ -1078,114 +1222,66 @@ function rasterizeField(
     slot: (name: string) => ReturnType<typeof resolveSlot>;
   },
   curvature: Float64Array,
-): void {
-  const [x0, y0, w, h] = region.rect as [number, number, number, number];
+): Result<void, ModelingError> {
+  const [, , w, h] = region.rect as [number, number, number, number];
   const [S, T] = region.size as [number, number];
-  const size = region.resolution;
   const iu = region.tiling === 'u' ? 0 : region.inset;
   const iv = region.inset;
   const ds = S / (w - 2 * iu);
   const dt = T / (h - 2 * iv);
-  const k = Math.round(Math.sqrt(settings.samples));
-  const sinBias = sin((settings.bias * Math.PI) / 180);
-  const floor = sinBias * sinBias;
-  const dirs: [number, number][] = [];
-  for (let d = 0; d < HORIZON_DIRECTIONS; d++) {
-    const a = (2 * Math.PI * d) / HORIZON_DIRECTIONS;
-    dirs.push([cos(a), sin(a)]);
-  }
-  for (let j = 0; j < h; j++) {
-    for (let i = 0; i < w; i++) {
-      const o = ((y0 + j) * size + x0 + i) * 4;
-      let nx = 0;
-      let ny = 0;
-      let nz = 0;
-      let height = 0;
-      for (let b = 0; b < k; b++) {
-        for (let a = 0; a < k; a++) {
-          const s = (i + (a + 0.5) / k - iu) * ds;
-          const t = (j + (b + 0.5) / k - iv) * dt;
-          if (field.normal !== undefined) {
-            const n = field.normal(s, t);
-            const len = Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-            nx += n[0] / len;
-            ny += n[1] / len;
-            nz += n[2] / len;
-          } else {
-            const gx = (field.height(s + ds / 2, t) - field.height(s - ds / 2, t)) / ds;
-            const gy = (field.height(s, t + dt / 2) - field.height(s, t - dt / 2)) / dt;
-            const len = Math.sqrt(gx * gx + gy * gy + 1);
-            nx += -gx / len;
-            ny += -gy / len;
-            nz += 1 / len;
-          }
-          height += field.height(s, t);
-        }
-      }
-      height /= k * k;
-      const s = (i + 0.5 - iu) * ds;
-      const t = (j + 0.5 - iv) * dt;
-      for (const map of maps) {
-        const plane = planes.get(map) as Plane;
-        switch (map) {
-          case 'normal': {
-            const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
-            plane.set(
-              [(nx / len) * 0.5 + 0.5, (ny / len) * 0.5 + 0.5, (nz / len) * 0.5 + 0.5, 1],
-              o,
-            );
-            break;
-          }
-          case 'height': {
-            const v = Math.max(0, Math.min(1, 0.5 + height / (2 * settings.heightRange)));
-            plane.set([v, v, v, 1], o);
-            break;
-          }
-          case 'ao': {
-            const here = field.height(s, t);
-            let occluded = 0;
-            for (const [cx, cy] of dirs) {
-              let best = 0;
-              for (let step = 1; step <= HORIZON_STEPS; step++) {
-                const r = (settings.aoDistance * step) / HORIZON_STEPS;
-                const rise = (field.height(s + cx * r, t + cy * r) - here) / r;
-                if (rise > best) best = rise;
-              }
-              const sin2 = (best * best) / (1 + best * best);
-              occluded += Math.max(0, sin2 - floor);
-            }
-            const v = 1 - occluded / dirs.length / (1 - floor);
-            plane.set([v, v, v, 1], o);
-            break;
-          }
-          case 'curvature': {
-            const c =
-              -(
-                (field.height(s + ds, t) - 2 * field.height(s, t) + field.height(s - ds, t)) /
-                  (ds * ds) +
-                (field.height(s, t + dt) - 2 * field.height(s, t) + field.height(s, t - dt)) /
-                  (dt * dt)
-              ) / 2;
-            curvature[o / 4] = c;
-            break;
-          }
-          case 'materialId': {
-            const c = materialId(field.material(s, t));
-            plane.set([c[0] as number, c[1] as number, c[2] as number, 1], o);
-            break;
-          }
-          case 'baseColor':
-            plane.set(settings.slot(field.material(s, t)).baseColor, o);
-            break;
-          case 'emissive': {
-            const e = settings.slot(field.material(s, t)).emissive;
-            plane.set([e[0] as number, e[1] as number, e[2] as number, 1], o);
-            break;
-          }
-        }
+  const hasNormal = planes.has('normal');
+  const hasCustomNormal = field.normal !== undefined;
+  const needHeightMaps =
+    (hasNormal && !hasCustomNormal) ||
+    planes.has('height') ||
+    planes.has('ao') ||
+    planes.has('curvature');
+
+  if (needHeightMaps) {
+    const tileU = region.tiling === 'u';
+    const padU = tileU ? 0 : heightfieldApron(w, ds, settings.aoDistance);
+    const padV = heightfieldApron(h, dt, settings.aoDistance);
+    const gw = w + 2 * padU;
+    const gh = h + 2 * padV;
+    const heightGrid = new Float32Array(gw * gh);
+    for (let gj = 0; gj < gh; gj++) {
+      const t = (gj - padV + 0.5 - iv) * dt;
+      const row = gj * gw;
+      for (let gi = 0; gi < gw; gi++) {
+        heightGrid[row + gi] = field.height((gi - padU + 0.5 - iu) * ds, t);
       }
     }
+    const hf = rustTrimHeightfieldMaps(gw, gh, heightGrid, {
+      ds,
+      dt,
+      heightRange: settings.heightRange,
+      aoDistance: settings.aoDistance,
+      aoBiasDeg: settings.bias,
+      tileU,
+    });
+    if (!hf.ok) return err(kernelErrorToModelingError(hf.error));
+    writeHeightfieldMaps(hf.value, gw, padU, padV, region, planes, curvature, hasCustomNormal);
   }
+
+  if (hasNormal && field.normal !== undefined) {
+    const k = Math.round(Math.sqrt(settings.samples));
+    rasterizeCustomNormals(field.normal, region, ds, dt, iu, iv, k, planes.get('normal') as Plane);
+  }
+
+  if (planes.has('materialId') || planes.has('baseColor') || planes.has('emissive')) {
+    rasterizeFieldMaterials(
+      field.material,
+      region,
+      ds,
+      dt,
+      iu,
+      iv,
+      planes,
+      materialId,
+      settings.slot,
+    );
+  }
+  return ok(undefined);
 }
 
 /** Copy one region's content texels out of a baked (level 0, rgba8) texture into the plane. */
@@ -1194,62 +1290,70 @@ function copyBaked(
   texture: TextureAsset,
   region: TrimRegion,
   plane: Plane,
-  palette: readonly { readonly color: readonly number[]; readonly bytes: readonly number[] }[],
-): void {
+  palette: readonly RustTrimPaletteEntry[],
+): Result<void, ModelingError> {
   const data = texture.data as Uint8Array;
   const size = region.resolution;
-  const [x0, y0, w, h] = region.rect as [number, number, number, number];
-  for (let j = y0; j < y0 + h; j++) {
-    for (let i = x0; i < x0 + w; i++) {
-      const o = (j * size + i) * 4;
-      if (map === 'materialId') {
-        const gap = (bytes: readonly number[]) => {
-          let d = 0;
-          for (let c = 0; c < 3; c++) {
-            const e = (data[o + c] as number) - (bytes[c] as number);
-            d += e * e;
-          }
-          return d;
-        };
-        let color: readonly number[] = [0, 0, 0];
-        let bestDistance = gap([0, 0, 0]);
-        for (const candidate of palette) {
-          const { bytes } = candidate;
-          const d = gap(bytes);
-          if (d < bestDistance) {
-            bestDistance = d;
-            color = candidate.color;
-          }
-        }
-        plane.set([color[0] as number, color[1] as number, color[2] as number, 1], o);
-        continue;
-      }
-      for (let c = 0; c < 4; c++) {
-        const v = (data[o + c] as number) / 255;
-        plane[o + c] = map === 'baseColor' && c < 3 ? decodeSrgb(v) : v;
-      }
-    }
+  const rect = region.rect as readonly [number, number, number, number];
+  const mapKind: RustTrimCopyMapKind =
+    map === 'baseColor' ? 'baseColor' : map === 'materialId' ? 'materialId' : 'linear';
+  const copied = rustTrimCopyBaked(size, mapKind, data, rect, map === 'materialId' ? palette : []);
+  if (!copied.ok) return err(kernelErrorToModelingError(copied.error));
+  const [x0, y0, w, h] = rect;
+  const rectData = copied.value;
+  const rowLen = w * 4;
+  for (let dj = 0; dj < h; dj++) {
+    const srcStart = dj * rowLen;
+    plane.set(rectData.subarray(srcStart, srcStart + rowLen), ((y0 + dj) * size + x0) * 4);
   }
+  return ok(undefined);
 }
 
-/** Edge padding: every texel within padding / 2 outside a region repeats its nearest content texel. */
-function padRegion(region: TrimRegion, padding: number, plane: Plane): void {
-  const size = region.resolution;
-  const [x0, y0, w, h] = region.rect as [number, number, number, number];
-  const half = padding / 2;
-  const xa = region.tiling === 'u' ? 0 : Math.max(0, x0 - half);
-  const xb = region.tiling === 'u' ? size : Math.min(size, x0 + w + half);
-  const ya = Math.max(0, y0 - half);
-  const yb = Math.min(size, y0 + h + half);
-  for (let j = ya; j < yb; j++) {
-    for (let i = xa; i < xb; i++) {
-      if (i >= x0 && i < x0 + w && j >= y0 && j < y0 + h) continue;
-      const si = Math.min(x0 + w - 1, Math.max(x0, i));
-      const sj = Math.min(y0 + h - 1, Math.max(y0, j));
-      const from = (sj * size + si) * 4;
-      plane.copyWithin((j * size + i) * 4, from, from + 4);
+function applyAnalyticCurvature(
+  size: number,
+  curvature: Float64Array,
+  analytic: readonly TrimRegion[],
+  plane: Plane,
+  externalRange: number,
+): Result<void, ModelingError> {
+  const normalized = rustTrimNormalizeCurvature(curvature, externalRange);
+  if (!normalized.ok) return err(kernelErrorToModelingError(normalized.error));
+  const vals = normalized.value.values;
+  for (const region of analytic) {
+    const [x0, y0, w, h] = region.rect as [number, number, number, number];
+    for (let j = y0; j < y0 + h; j++) {
+      for (let i = x0; i < x0 + w; i++) {
+        const idx = j * size + i;
+        const c = vals[idx] as number;
+        const o = idx * 4;
+        plane[o] = c;
+        plane[o + 1] = c;
+        plane[o + 2] = c;
+        plane[o + 3] = 1;
+      }
     }
   }
+  return ok(undefined);
+}
+
+/** Edge padding: every texel within padding / 2 outside each region repeats its nearest content texel. */
+function padAllPlanes(
+  size: number,
+  padding: number,
+  regions: readonly TrimRegion[],
+  planes: Map<TrimMapKind, Plane>,
+): Result<void, ModelingError> {
+  if (padding <= 0 || regions.length === 0) return ok(undefined);
+  const rects: RustTrimPadRect[] = regions.map((region) => {
+    const [x0, y0, w, h] = region.rect as [number, number, number, number];
+    return { x0, y0, w, h, padding, tileU: region.tiling === 'u' };
+  });
+  for (const [map, plane] of planes) {
+    const padded = rustTrimPadRegionFloat64(size, plane, rects);
+    if (!padded.ok) return err(kernelErrorToModelingError(padded.error));
+    planes.set(map, padded.value);
+  }
+  return ok(undefined);
 }
 
 /**
@@ -1397,21 +1501,21 @@ export function bakeTrimSheet(
     if (member.alias !== undefined) continue;
     if (kind === 'mesh') {
       for (const map of maps) {
-        copyBaked(
+        const copied = copyBaked(
           map,
           (baked as BakeResult).textures[map] as TextureAsset,
           region,
           planes.get(map) as Plane,
           palette,
         );
+        if (!copied.ok) return copied;
       }
       continue;
     }
     analytic.push(region);
-    rasterizeField(
+    const rastered = rasterizeField(
       fieldOf(member.source, region),
       region,
-      maps,
       planes,
       materialId,
       {
@@ -1430,37 +1534,25 @@ export function bakeTrimSheet(
       },
       curvature,
     );
+    if (!rastered.ok) return rastered;
   }
   if (maps.includes('curvature') && analytic.length > 0) {
-    let range = baked?.provenance.curvatureRange ?? 0;
-    if (!(range > 0)) {
-      const mags = Array.from(
-        curvature.filter((c) => !Number.isNaN(c)),
-        (c) => Math.abs(c),
-      ).sort((a, b) => a - b);
-      range = mags.length > 0 ? (mags[Math.floor((mags.length - 1) * 0.95)] as number) : 0;
-      if (!(range > 0)) range = 1;
-    }
-    const plane = planes.get('curvature') as Plane;
-    for (const region of analytic) {
-      const [x0, y0, w, h] = region.rect as [number, number, number, number];
-      for (let j = y0; j < y0 + h; j++) {
-        for (let i = x0; i < x0 + w; i++) {
-          const c = Math.max(
-            0,
-            Math.min(1, 0.5 + (0.5 * (curvature[j * size + i] as number)) / range),
-          );
-          plane.set([c, c, c, 1], (j * size + i) * 4);
-        }
-      }
-    }
+    const applied = applyAnalyticCurvature(
+      size,
+      curvature,
+      analytic,
+      planes.get('curvature') as Plane,
+      baked?.provenance.curvatureRange ?? 0,
+    );
+    if (!applied.ok) return applied;
   }
-  let covered = 0;
-  for (const member of own) {
-    const region = sheet.regions[member.region] as TrimRegion;
-    covered += (region.rect[2] as number) * (region.rect[3] as number);
-    for (const plane of planes.values()) padRegion(region, sheet.padding, plane);
-  }
+  const ownRegions = own.map((member) => sheet.regions[member.region] as TrimRegion);
+  const covered = ownRegions.reduce(
+    (sum, region) => sum + (region.rect[2] as number) * (region.rect[3] as number),
+    0,
+  );
+  const padded = padAllPlanes(size, sheet.padding, ownRegions, planes);
+  if (!padded.ok) return padded;
   const mips = settings.mips ?? true;
   const cacheKey = trimBakeKey(sheet, settings);
   const textures: Partial<Record<TrimMapKind, TextureAsset>> = {};
@@ -1623,42 +1715,11 @@ function uvIslands(bytes: Uint8Array, channel: 'uv0' | 'uv1'): Result<Island[], 
   const decoded = decodeSnapshot(bytes);
   if (!decoded.ok) return decoded;
   const mesh = decoded.value;
-  const faces = mesh
-    .faces()
-    .filter((f) => mesh.faceHalves(f).every((h) => mesh.corner(channel, h) !== undefined));
-  const local = new Map<number, number>();
-  for (const f of faces) local.set(f, local.size);
-  const same = (a: number, b: number) => {
-    const x = mesh.corner(channel, a) as Float32Array;
-    const y = mesh.corner(channel, b) as Float32Array;
-    return x[0] === y[0] && x[1] === y[1];
-  };
-  const parent = faces.map((_, i) => i);
-  const find = (i: number): number => {
-    while (parent[i] !== i) {
-      parent[i] = parent[parent[i] as number] as number;
-      i = parent[i] as number;
-    }
-    return i;
-  };
-  for (const f of faces) {
-    for (const h of mesh.faceHalves(f)) {
-      const g = local.get(mesh.hFace[h ^ 1] as number);
-      if (g === undefined) continue;
-      if (same(h, mesh.hNext[h ^ 1] as number) && same(mesh.hNext[h] as number, h ^ 1)) {
-        parent[find(local.get(f) as number)] = find(g);
-      }
-    }
-  }
-  const groups = new Map<number, number[]>();
-  for (const f of faces) {
-    const root = find(local.get(f) as number);
-    const list = groups.get(root);
-    if (list === undefined) groups.set(root, [f]);
-    else list.push(f);
-  }
+  const data = mesh.channels.get(channel);
+  const faces = mesh.faces().filter((f) => mesh.faceHalves(f).every((h) => data?.set[h]));
+  const groups = edgeConnectedFaces(mesh, faces, joinedCornerEdge(mesh, channel));
   const out: Island[] = [];
-  for (const group of groups.values()) {
+  for (const group of groups) {
     const triangles: [number, number][][] = [];
     let area3d = 0;
     let areaUv = 0;
@@ -1703,7 +1764,7 @@ function uvIslands(bytes: Uint8Array, channel: 'uv0' | 'uv1'): Result<Island[], 
           2
       );
     }, 0);
-    const first = mesh.faceHalves(group[0] as number)[0] as number;
+    const first = mesh.fHalf[group[0] as number] as number;
     out.push({
       faces: group.length,
       triangles,
@@ -1716,45 +1777,35 @@ function uvIslands(bytes: Uint8Array, channel: 'uv0' | 'uv1'): Result<Island[], 
   return ok(out);
 }
 
-/** Texels of `region` whose centers some triangle covers (strips wrap along u). */
-function rasterize(
+/** Count texels of `region` whose centers some island triangle covers (strips wrap along u). */
+function countCoveredTexels(
   region: TrimRegion,
-  triangles: readonly (readonly (readonly [number, number])[])[],
-  mask: Uint8Array,
-): void {
-  const size = region.resolution;
-  const [x0, y0, w, h] = region.rect as [number, number, number, number];
-  for (const tri of triangles) {
-    const [a, b, c] = tri.map(([u, v]) => [u * size, v * size]) as [number[], number[], number[]];
-    const area =
-      ((b[0] as number) - (a[0] as number)) * ((c[1] as number) - (a[1] as number)) -
-      ((c[0] as number) - (a[0] as number)) * ((b[1] as number) - (a[1] as number));
-    if (area === 0) continue;
-    const xs = [a[0], b[0], c[0]] as number[];
-    const ys = [a[1], b[1], c[1]] as number[];
-    const i0 = Math.floor(minOf(xs) - 0.5);
-    const i1 = Math.ceil(maxOf(xs) - 0.5);
-    const j0 = Math.max(y0, Math.floor(minOf(ys) - 0.5));
-    const j1 = Math.min(y0 + h - 1, Math.ceil(maxOf(ys) - 0.5));
-    if (region.tiling === 'u' && i1 - i0 > 4 * size) continue;
-    const edge = (p: number[], q: number[], x: number, y: number) =>
-      ((q[0] as number) - (p[0] as number)) * (y - (p[1] as number)) -
-      ((q[1] as number) - (p[1] as number)) * (x - (p[0] as number));
-    for (let j = j0; j <= j1; j++) {
-      for (let i = i0; i <= i1; i++) {
-        const x = i + 0.5;
-        const y = j + 0.5;
-        const e0 = edge(a, b, x, y);
-        const e1 = edge(b, c, x, y);
-        const e2 = edge(c, a, x, y);
-        const inside = area > 0 ? e0 >= 0 && e1 >= 0 && e2 >= 0 : e0 <= 0 && e1 <= 0 && e2 <= 0;
-        if (!inside) continue;
-        const col = region.tiling === 'u' ? (((i - x0) % w) + w) % w : i - x0;
-        if (col < 0 || col >= w) continue;
-        mask[(j - y0) * w + col] = 1;
-      }
+  islands: readonly Island[],
+): Result<number, ModelingError> {
+  let triCount = 0;
+  for (const island of islands) triCount += island.triangles.length;
+  if (triCount === 0) return ok(0);
+  const uvTris = new Float64Array(triCount * 6);
+  let off = 0;
+  for (const island of islands) {
+    for (const tri of island.triangles) {
+      const a = tri[0] as [number, number];
+      const b = tri[1] as [number, number];
+      const c = tri[2] as [number, number];
+      uvTris[off++] = a[0];
+      uvTris[off++] = a[1];
+      uvTris[off++] = b[0];
+      uvTris[off++] = b[1];
+      uvTris[off++] = c[0];
+      uvTris[off++] = c[1];
     }
   }
+  const raster = rustTrimRasterizeUv(region.resolution, region.rect, region.tiling === 'u', uvTris);
+  if (!raster.ok) return err(kernelErrorToModelingError(raster.error));
+  const mask = raster.value;
+  let covered = 0;
+  for (let k = 0; k < mask.length; k++) covered += mask[k] as number;
+  return ok(covered);
 }
 
 /**
@@ -1818,9 +1869,9 @@ export function trimReport(
   for (const region of own) {
     const islands = found.get(region.id) as Island[];
     const [, , w, h] = region.rect as [number, number, number, number];
-    const mask = new Uint8Array(w * h);
-    for (const island of islands) rasterize(region, island.triangles, mask);
-    const covered = mask.reduce((n, x) => n + x, 0);
+    const coveredRes = countCoveredTexels(region, islands);
+    if (!coveredRes.ok) return coveredRes;
+    const covered = coveredRes.value;
     usedTexels += covered;
     const nominal = (region.density[0] + region.density[1]) / 2;
     const densities = islands.map((x) =>

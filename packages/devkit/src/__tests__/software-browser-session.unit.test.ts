@@ -52,7 +52,7 @@ const browserMocks = vi.hoisted(() => {
             captureReady,
             fatalError: null,
             rendererError,
-            userAgent: 'Chrome Beta fixture',
+            userAgent: 'Chrome fixture',
           }
         : String(callback).includes('innerWidth')
           ? { width: 1280, height: 720 }
@@ -168,7 +168,7 @@ vi.mock('@forgeax/engine-image/parse-image', () => ({
   },
 }));
 
-import { createBrowserCapture } from '../browser-capture.js';
+import { browserLaunchArgs, createBrowserCapture } from '../browser-capture.js';
 import { captureRenderFailure } from '../capture-render-failure.js';
 import { launchChromiumBrowser, launchChromiumBrowserServer } from '../chromium-sandbox.js';
 import { createViteConfig } from '../host.js';
@@ -247,6 +247,11 @@ describe('Chromium sandbox recovery', () => {
 });
 
 describe('software browser session', () => {
+  it('gives Linux software rendering the whole readiness window during a release capture', () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
+    expect(browserLaunchArgs('software', 'release', false)).toContain('--disable-gpu-watchdog');
+    expect(browserLaunchArgs('hardware', 'release', false)).not.toContain('--disable-gpu-watchdog');
+  });
   it.skipIf(process.geteuid === undefined).each([true, false])(
     'attempts a sandboxed browser child under Linux root (available=%s)',
     async (available) => {
@@ -345,7 +350,7 @@ describe('software browser session', () => {
       vi.stubEnv('WAYLAND_DISPLAY', undefined);
       vi.stubEnv('FORGEAX_TEST_BROWSER_SECRET', 'fixture');
       linux.accessSetpriv.mockResolvedValue(undefined);
-      linux.passwd.mockResolvedValue('pwuser:x:1000:1000::/home/you:/bin/sh');
+      linux.passwd.mockResolvedValue('pwuser:x:1000:1000::/browser-fixture/pwuser:/bin/sh');
       linux.chown.mockRejectedValueOnce(
         Object.assign(new Error('unmapped identity'), { code: 'EINVAL' }),
       );
@@ -423,7 +428,7 @@ describe('software browser session', () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
     vi.stubEnv('DISPLAY', ':fixture');
     const root = await mkdtemp(resolve(tmpdir(), 'forgeax-no-adapter-'));
-    const executable = resolve(root, 'chrome-beta');
+    const executable = resolve(root, 'chrome');
     await Promise.all([
       writeFile(executable, ''),
       writeFile(
@@ -554,7 +559,7 @@ describe('software browser session', () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
     vi.stubEnv('DISPLAY', ':fixture');
     const root = await mkdtemp(resolve(tmpdir(), 'forgeax-single-html-browser-'));
-    const executable = resolve(root, 'chrome-beta');
+    const executable = resolve(root, 'chrome');
     const candidate = resolve(root, 'release', 'game-offline.html');
     await mkdir(resolve(root, 'release'), { recursive: true });
     await Promise.all([
@@ -619,7 +624,7 @@ describe('software browser session', () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
     vi.stubEnv('DISPLAY', ':fixture');
     const root = await mkdtemp(resolve(tmpdir(), 'forgeax-renderer-error-'));
-    const executable = resolve(root, 'chrome-beta');
+    const executable = resolve(root, 'chrome');
     await Promise.all([
       writeFile(executable, ''),
       writeFile(
@@ -683,7 +688,7 @@ describe('software browser session', () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
     vi.stubEnv('DISPLAY', ':fixture');
     const root = await mkdtemp(resolve(tmpdir(), 'forgeax-software-session-'));
-    const executable = resolve(root, 'chrome-beta');
+    const executable = resolve(root, 'chrome');
     await Promise.all([
       writeFile(executable, ''),
       writeFile(
@@ -823,7 +828,7 @@ describe('software browser session', () => {
     vi.stubEnv('DISPLAY', ':fixture');
     browserMocks.setUiWitness(0, 15);
     const root = await mkdtemp(resolve(tmpdir(), 'forgeax-software-ui-witness-'));
-    const executable = resolve(root, 'chrome-beta');
+    const executable = resolve(root, 'chrome');
     await Promise.all([
       writeFile(executable, ''),
       writeFile(
@@ -886,7 +891,7 @@ describe('software browser session', () => {
       browserMocks.setCanvasRendered(true);
     });
     const root = await mkdtemp(resolve(tmpdir(), 'forgeax-settled-composition-'));
-    const executable = resolve(root, 'chrome-beta');
+    const executable = resolve(root, 'chrome');
     await Promise.all([
       writeFile(executable, ''),
       writeFile(
@@ -929,7 +934,7 @@ describe('software browser session', () => {
     vi.stubEnv('DISPLAY', ':fixture');
     browserMocks.setCanvasRendered(false);
     const root = await mkdtemp(resolve(tmpdir(), 'forgeax-software-canvas-witness-'));
-    const executable = resolve(root, 'chrome-beta');
+    const executable = resolve(root, 'chrome');
     await Promise.all([
       writeFile(executable, ''),
       writeFile(

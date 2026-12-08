@@ -15,11 +15,11 @@ fn surfaceTriplanarNormal(samples : SurfaceTriplanarSamples, projection : Surfac
   let x = scaleTangentSpaceNormal(decodeTangentSpaceNormalRg(samples.x.rg), scale);
   let y = scaleTangentSpaceNormal(decodeTangentSpaceNormalRg(samples.y.rg), scale);
   let z = scaleTangentSpaceNormal(decodeTangentSpaceNormalRg(samples.z.rg), scale);
-  let tx = vec3<f32>(x.xy + n.yz, abs(x.z) * n.x);
+  let tx = vec3<f32>(x.xy + n.zy, abs(x.z) * n.x);
   let ty = vec3<f32>(y.xy + n.zx, abs(y.z) * n.y);
   let tz = vec3<f32>(z.xy + n.xy, abs(z.z) * n.z);
   let w = projection.weights;
-  return normalize(tx.zxy * w.x + ty.yzx * w.y + tz * w.z);
+  return normalize(tx.zyx * w.x + ty.yzx * w.y + tz * w.z);
 }
 
 // Object-to-world normal transform: cofactor(M) = det(M) * inverse(M)^T.
@@ -46,7 +46,37 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
 #else
   let projection = SurfaceProjection();
 #endif
+#ifdef EYE_SHADING_MODEL
+  let region = materialValue.irisRegion;
+  let radius = max(region.z, 1e-5);
+  let radial = (input.uv0 - region.xy) / radius;
+  let plane = surfaceObjectNormalToWorld(input, vec3f(0.0, 0.0, 1.0));
+  let normalWS = normalize(input.vertexNormalWS);
+  let mask = (1.0 - smoothstep(0.94, 1.0, length(radial))) * step(0.0, dot(plane, normalWS));
+  var irisInput = input;
+#ifndef RAY_SURFACE_CONTEXT
+  // Convert displacement in the iris plane into the signed UV0 chart,
+  // including mirrored charts and the model's world scale.
+  let dx = dpdx(input.positionWS);
+  let dy = dpdy(input.positionWS);
+  let ux = dpdx(input.uv0);
+  let uy = dpdy(input.uv0);
+  let area = dot(cross(dx, dy), plane);
+  let uvArea = ux.x * uy.y - ux.y * uy.x;
+  let ray = refract(-normalize(input.viewDirectionWS), normalWS, 1.0 / max(1.0, materialValue.ior));
+  if abs(area) > 1e-15 && abs(uvArea) > 1e-16 && mask > 0.0 {
+    let scale = sqrt(abs(area / uvArea));
+    let depth = clamp(materialValue.irisDepth, 0.0, 1.0) * radius * scale * max(0.0, 1.0 - dot(radial, radial));
+    let shift = ray * depth / max(0.15, -dot(ray, plane));
+    let offset = (ux * dot(cross(shift, dy), plane)
+               + uy * dot(cross(dx, shift), plane)) / area;
+    irisInput.uv0 += offset * min(1.0, radius / max(length(offset), 1e-6)) * mask;
+  }
+#endif
+  let baseSample = sampleStandardBaseColor(irisInput, materialValue, triplanar, projection);
+#else
   let baseSample = sampleStandardBaseColor(input, materialValue, triplanar, projection);
+#endif
   var metallicRoughnessSample = vec4<f32>(1.0);
 #ifdef METALLIC_ROUGHNESS_TEXTURE_AVAILABLE
   if (standardUsesMetallicRoughnessTexture()) {
@@ -97,7 +127,7 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
       surfaceTriplanarObjectSpace(materialValue)) * faceDirection;
   } else {
     let normalSample = sampleSurfaceTexture(normalTexture, normalTexture_sampler,
-      surfaceUv(input, transform, metadata, rotation) * metadata.zw, surfaceTextureFootprint(input, transform, metadata));
+      surfaceUv(input, transform, metadata, rotation) * metadata.zw, surfaceTextureFootprint(input, transform, metadata), input.materialTextureMipBias);
 #ifdef OBJECT_SPACE_NORMAL_AVAILABLE
     let objectSpaceNormal = standardUsesObjectSpaceNormal();
 #else
@@ -123,9 +153,11 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
     let uv = surfaceUv(input, materialValue.bumpTextureCoordinatesTransform, materialValue.bumpTextureCoordinatesMetadata, materialValue.bumpTextureCoordinatesRotation) * materialValue.bumpTextureCoordinatesMetadata.zw;
     let dx = dpdx(uv);
     let dy = dpdy(uv);
-    let height = textureSampleGrad(bumpTexture, bumpTexture_sampler, uv, dx, dy).r;
-    let heightX = textureSampleGrad(bumpTexture, bumpTexture_sampler, uv + dx, dx, dy).r;
-    let heightY = textureSampleGrad(bumpTexture, bumpTexture_sampler, uv + dy, dx, dy).r;
+    let gradX = dx * exp2(input.materialTextureMipBias);
+    let gradY = dy * exp2(input.materialTextureMipBias);
+    let height = textureSampleGrad(bumpTexture, bumpTexture_sampler, uv, gradX, gradY).r;
+    let heightX = textureSampleGrad(bumpTexture, bumpTexture_sampler, uv + dx, gradX, gradY).r;
+    let heightY = textureSampleGrad(bumpTexture, bumpTexture_sampler, uv + dy, gradX, gradY).r;
     normal = perturbBumpNormal(input.positionWS, normal,
       materialValue.bumpScale * vec2<f32>(heightX - height, heightY - height), faceDirection);
   }
@@ -202,6 +234,18 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
     coverage.opacity,
     coverage.clipThreshold,
     0.0,
+#ifdef EYE_SHADING_MODEL
+  vec4f(plane, mask),
+#endif
+#ifdef HAIR_SHADING_MODEL
+  vec3f(0.0),
+#endif
+#ifdef THIN_TRANSLUCENT
+    vec4f(1.0),
+#endif
+#ifdef SUBSURFACE_SHADING_MODEL
+    vec4f(1.0),
+#endif
   );
 }
 

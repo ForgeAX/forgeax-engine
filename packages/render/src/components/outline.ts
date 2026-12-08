@@ -40,27 +40,31 @@ export const Outline = defineComponent('Outline', {
 });
 export const OutlineOcclusionValue = Object.freeze({ visible: 0, hidden: 1, all: 2 } as const);
 export type OutlineData = ShapeOf<SchemaOf<typeof Outline>>;
-export interface OutlineDistanceStyle {
+const DISTANCE_STYLE_KEYS = [
+  'coreIntensity',
+  'coreOpacity',
+  'glowRadius',
+  'glowStrength',
+  'accentIntensity',
+  'accentOpacity',
+  'accentWidth',
+  'accentGlowRadius',
+  'accentGlowStrength',
+  'accentBreathe',
+  'focusScale',
+  'focusBrightness',
+  'focusOpacity',
+  'largeScale',
+  'distanceNear',
+  'distanceFar',
+  'distanceMinScale',
+  'occlusionBias',
+] as const;
+export type OutlineDistanceStyle = Readonly<
+  Record<(typeof DISTANCE_STYLE_KEYS)[number], number>
+> & {
   readonly accentColor: readonly number[];
-  readonly coreIntensity: number;
-  readonly coreOpacity: number;
-  readonly glowRadius: number;
-  readonly glowStrength: number;
-  readonly accentIntensity: number;
-  readonly accentOpacity: number;
-  readonly accentWidth: number;
-  readonly accentGlowRadius: number;
-  readonly accentGlowStrength: number;
-  readonly accentBreathe: number;
-  readonly focusScale: number;
-  readonly focusBrightness: number;
-  readonly focusOpacity: number;
-  readonly largeScale: number;
-  readonly distanceNear: number;
-  readonly distanceFar: number;
-  readonly distanceMinScale: number;
-  readonly occlusionBias: number;
-}
+};
 export interface OutlineSnapshot {
   readonly distanceStyle?: OutlineDistanceStyle;
   readonly distanceField?: boolean;
@@ -77,6 +81,10 @@ export interface OutlineSnapshot {
   readonly width: number;
   readonly occlusion: number;
 }
+
+const outlineErr = (field: string, value: number, expected: string) =>
+  new OutlineInvalidParameterError(field, value, expected);
+
 export function resolveOutline(
   input: OutlineData | undefined,
 ): Result<OutlineSnapshot | undefined, OutlineInvalidParameterError> {
@@ -87,52 +95,33 @@ export function resolveOutline(
     input.width < 0 ||
     input.width > 8
   )
-    return err(
-      new OutlineInvalidParameterError('width', input.width, 'integer physical pixels in [0, 8]'),
-    );
+    return err(outlineErr('width', input.width, 'integer physical pixels in [0, 8]'));
   if (![0, 1, 2].includes(input.occlusion))
     return err(
-      new OutlineInvalidParameterError(
-        'occlusion',
-        input.occlusion,
-        'OutlineOcclusionValue.visible, hidden or all',
-      ),
+      outlineErr('occlusion', input.occlusion, 'OutlineOcclusionValue.visible, hidden or all'),
     );
   for (const field of ['visibleColor', 'hiddenColor'] as const) {
     for (const value of input[field])
       if (!Number.isFinite(value) || value < 0 || value > 1)
-        return err(new OutlineInvalidParameterError(field, value, 'linear RGB channels in [0, 1]'));
+        return err(outlineErr(field, value, 'linear RGB channels in [0, 1]'));
   }
   const styleError = validateDistanceStyle(input);
   if (styleError !== undefined) return err(styleError);
   if (input.width === 0 || input.entities.length === 0) return ok(undefined);
   const boundsError = validateDistanceBounds(input);
   if (boundsError !== undefined) return err(boundsError);
+  let distanceStyle: OutlineDistanceStyle | undefined;
+  if (input.distanceField) {
+    const style: Record<string, unknown> = { accentColor: Array.from(input.accentColor) };
+    for (const key of DISTANCE_STYLE_KEYS) style[key] = input[key];
+    distanceStyle = style as unknown as OutlineDistanceStyle;
+  }
   return ok({
-    ...(input.distanceField
-      ? {
+    ...(distanceStyle === undefined
+      ? {}
+      : {
           distanceField: true,
-          distanceStyle: {
-            accentColor: Array.from(input.accentColor),
-            coreIntensity: input.coreIntensity,
-            coreOpacity: input.coreOpacity,
-            glowRadius: input.glowRadius,
-            glowStrength: input.glowStrength,
-            accentIntensity: input.accentIntensity,
-            accentOpacity: input.accentOpacity,
-            accentWidth: input.accentWidth,
-            accentGlowRadius: input.accentGlowRadius,
-            accentGlowStrength: input.accentGlowStrength,
-            accentBreathe: input.accentBreathe,
-            focusScale: input.focusScale,
-            focusBrightness: input.focusBrightness,
-            focusOpacity: input.focusOpacity,
-            largeScale: input.largeScale,
-            distanceNear: input.distanceNear,
-            distanceFar: input.distanceFar,
-            distanceMinScale: input.distanceMinScale,
-            occlusionBias: input.occlusionBias,
-          },
+          distanceStyle,
           focusedEntities: Array.from(input.focusedEntities),
           accentEntities: Array.from(input.accentEntities),
           largeEntities: Array.from(input.largeEntities),
@@ -140,8 +129,7 @@ export function resolveOutline(
           fadeBounds: Array.from(input.fadeBounds),
           fadeValues: Array.from(input.fadeValues),
           time: input.time,
-        }
-      : {}),
+        }),
     entities: Array.from(new Set(input.entities)),
     visibleColor: Array.from(input.visibleColor),
     hiddenColor: Array.from(input.hiddenColor),
@@ -152,32 +140,9 @@ export function resolveOutline(
 
 function validateDistanceStyle(input: OutlineData): OutlineInvalidParameterError | undefined {
   if (!input.distanceField) return undefined;
-  for (const key of [
-    'coreIntensity',
-    'coreOpacity',
-    'glowRadius',
-    'glowStrength',
-    'accentIntensity',
-    'accentOpacity',
-    'accentWidth',
-    'accentGlowRadius',
-    'accentGlowStrength',
-    'accentBreathe',
-    'focusScale',
-    'focusBrightness',
-    'focusOpacity',
-    'largeScale',
-    'distanceNear',
-    'distanceFar',
-    'distanceMinScale',
-    'occlusionBias',
-  ] as const)
+  for (const key of DISTANCE_STYLE_KEYS)
     if (!Number.isFinite(input[key]) || input[key] < 0)
-      return new OutlineInvalidParameterError(
-        key,
-        input[key],
-        'finite nonnegative distance-field settings',
-      );
+      return outlineErr(key, input[key], 'finite nonnegative distance-field settings');
   if (
     input.distanceFar <= input.distanceNear ||
     input.distanceMinScale > 1 ||
@@ -189,12 +154,7 @@ function validateDistanceStyle(input: OutlineData): OutlineInvalidParameterError
       (value) => Number.isFinite(value) && value >= 0 && value <= 1,
     )
   )
-    return new OutlineInvalidParameterError(
-      'distanceField',
-      1,
-      'ordered distance range and normalized colors/opacities',
-    );
-
+    return outlineErr('distanceField', 1, 'ordered distance range and normalized colors/opacities');
   return undefined;
 }
 

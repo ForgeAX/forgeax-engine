@@ -39,6 +39,43 @@ const release = (session: RenderFeatureGpuPrepareSession) => {
 };
 
 describe('feature GPU frame transactions', () => {
+  it('replaces edited texture and sampler descriptors and restores their admitted values on abort', async () => {
+    const { session, owner } = await fixture();
+    try {
+      const usage: ('sampled' | 'copy-src')[] = ['sampled', 'copy-src'];
+      const texture = {
+        width: 4,
+        height: 4,
+        format: 'rgba8unorm' as const,
+        usage,
+      };
+      const sampler: { magFilter: 'nearest' | 'linear' } = { magFilter: 'nearest' };
+      const initialTexture = session.prepareOwnedTexture('output', texture).unwrap();
+      const initialSampler = session.prepareOwnedSampler('filter', sampler).unwrap();
+      release(session);
+      session.beginFrame();
+      usage.reverse();
+      expect(session.prepareOwnedTexture('output', texture).unwrap()).toBe(initialTexture);
+      usage.shift();
+      expect(session.prepareOwnedTexture('output', texture).unwrap()).not.toBe(initialTexture);
+      session.abortFrame().unwrap();
+      session.beginFrame();
+      usage.push('copy-src');
+      texture.width = 8;
+      sampler.magFilter = 'linear';
+      expect(session.prepareOwnedSampler('filter', sampler).unwrap()).not.toBe(initialSampler);
+      expect(session.prepareOwnedTexture('output', texture).unwrap()).not.toBe(initialTexture);
+      session.abortFrame().unwrap();
+      session.beginFrame();
+      texture.width = 4;
+      sampler.magFilter = 'nearest';
+      expect(session.prepareOwnedTexture('output', texture).unwrap()).toBe(initialTexture);
+      expect(session.prepareOwnedSampler('filter', sampler).unwrap()).toBe(initialSampler);
+    } finally {
+      owner.dispose().unwrap();
+    }
+  });
+
   it('replaces same-size content allocations transactionally and restores the previous identity on abort', async () => {
     const { session, owner, destroyed } = await fixture();
     const accepted = session

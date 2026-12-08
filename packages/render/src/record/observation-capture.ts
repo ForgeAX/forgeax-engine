@@ -8,6 +8,7 @@ import {
 import { textureFormatBlock } from '@forgeax/engine-types';
 import type { FrameObservationDomain } from '../render-contract';
 import { recordContext } from '../world/view-record-context';
+import { unwrapRhi } from './helpers';
 import type { RenderSystemRuntime } from './render-context';
 
 /** Record a demanded color copy into the same frame encoder and receipt owner. */
@@ -50,20 +51,18 @@ export function encodeFrameObservationCapture(
     return;
   const validateCaptureContract = (): number => {
     if (input.graphGeneration === undefined)
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'the current compiled graph identity for a demanded frame observation',
-        hint: 'set the execution graph fence before recording its capture passes',
-      });
+      throw RhiError.invalidDescriptor(
+        'the current compiled graph identity for a demanded frame observation',
+        'set the execution graph fence before recording its capture passes',
+      );
     if (
       input.domain === 'visible-surface' &&
       (input.format !== 'rgba32uint' || input.surfaceRecords === undefined)
     ) {
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'visible-surface pixels and their same-frame row projection',
-        hint: 'retain the actual raster projection with its graph copy',
-      });
+      throw RhiError.invalidDescriptor(
+        'visible-surface pixels and their same-frame row projection',
+        'retain the actual raster projection with its graph copy',
+      );
     }
     return input.graphGeneration;
   };
@@ -83,19 +82,20 @@ export function encodeFrameObservationCapture(
       bytesPerRow,
       byteLength,
     });
-    if (claimed !== undefined && !claimed.ok) throw claimed.error;
+    if (claimed !== undefined) unwrapRhi(claimed);
   }
-  const created = runtime.device.createBuffer({
-    label: `${input.domain}-observation-readback`,
-    size: byteLength,
-    usage: 0x08 | 0x01,
-    mappedAtCreation: false,
-  });
-  if (!created.ok) throw created.error;
+  const buffer = unwrapRhi(
+    runtime.device.createBuffer({
+      label: `${input.domain}-observation-readback`,
+      size: byteLength,
+      usage: 0x08 | 0x01,
+      mappedAtCreation: false,
+    }),
+  );
   try {
     encoder.copyTextureToBuffer(
       { texture: input.texture, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
-      { buffer: created.value, bytesPerRow, rowsPerImage: input.height },
+      { buffer, bytesPerRow, rowsPerImage: input.height },
       { width: input.width, height: input.height, depthOrArrayLayers: 1 },
     );
     const { surfaceRecords: _records, ...captureInput } = input;
@@ -109,15 +109,14 @@ export function encodeFrameObservationCapture(
         ? { colorSpace: recordContext(runtime).outputColorSpace?.report.effective ?? 'srgb' }
         : {}),
       device: runtime.device,
-      buffer: created.value,
+      buffer,
       frameNumber,
       deviceGeneration: recordContext(runtime).deviceGeneration ?? 0,
       backendId: runtime.device.caps.backendKind,
       bytesPerRow,
     });
   } catch (cause) {
-    const destroyed = runtime.device.destroyBuffer(created.value);
-    if (!destroyed.ok) throw destroyed.error;
+    unwrapRhi(runtime.device.destroyBuffer(buffer));
     throw cause;
   }
 }

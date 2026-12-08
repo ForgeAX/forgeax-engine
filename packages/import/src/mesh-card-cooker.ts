@@ -1,5 +1,6 @@
 import { buildMeshCardLayout, encodeMeshCardLayout } from '@forgeax/engine-geometry';
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
+import { defined } from './pack-value.js';
 
 export interface MeshCardCookInput {
   readonly meshGuid: string;
@@ -26,9 +27,7 @@ export function createMeshCardCooker(): NativeCooker<MeshCardCookPayload, MeshCa
       const built = await buildMeshCardLayout(input.positions, input.indices, {
         resolution,
         maxCards,
-        ...(input.triangleSidedness === undefined
-          ? {}
-          : { triangleSidedness: input.triangleSidedness }),
+        ...defined({ triangleSidedness: input.triangleSidedness }),
       });
       if (!built.ok) throw built.error;
       const encoded = encodeMeshCardLayout(built.value);

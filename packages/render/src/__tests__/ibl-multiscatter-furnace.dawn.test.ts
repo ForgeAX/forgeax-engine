@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
+import { brdfShaderImports } from '../../../shader/src/__tests__/shader-library.fixture';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
   GPU_BUFFER_USAGE_COPY_SRC,
@@ -27,7 +28,7 @@ it('conserves rough-metal specular energy in a white furnace', async () => {
   const imports = {
     'forgeax_pbr::ibl_shared': shared,
     'forgeax_pbr::pmrem': readFileSync(resolve('packages/shader/src/ibl-pmrem.wgsl'), 'utf8'),
-    'forgeax_pbr::brdf': readFileSync(resolve('packages/shader/src/brdf.wgsl'), 'utf8'),
+    ...brdfShaderImports,
   };
   const bake = await compiler.compileShader(
     readFileSync(resolve('packages/shader/src/ibl-brdf-lut.wgsl'), 'utf8'),

@@ -124,7 +124,7 @@ describe('GPU-driven seeded raster class', () => {
   it('draws a seeded masked row with the discard-free program under equal / no write', () => {
     for (const entry of [undefined, 'fs_opaque', 'fs_forward_screen']) {
       const { pipelines, calls } = shapeFor(MASKED);
-      expect(pipelines.seededPipelineFor(entry)(['rgba16float']).ok).toBe(true);
+      expect(pipelines(entry, false, true)(['rgba16float']).ok).toBe(true);
       const [call] = calls();
       // The discard-free key takes the simple receiver like any opaque row.
       expect(call?.variantSet).toBe(OPAQUE_SIMPLE);
@@ -135,11 +135,11 @@ describe('GPU-driven seeded raster class', () => {
 
   it('keeps the alpha discard outside the seeded pass and for alpha-to-coverage', () => {
     const plain = shapeFor(MASKED);
-    expect(plain.pipelines.pipelineFor(['rgba16float']).ok).toBe(true);
-    expect(plain.pipelines.opaquePipelineFor(['rgba16float']).ok).toBe(true);
+    expect(plain.pipelines()(['rgba16float']).ok).toBe(true);
+    expect(plain.pipelines('fs_opaque')(['rgba16float']).ok).toBe(true);
     expect(plain.calls().map((call) => call.variantSet)).toEqual([MASKED, MASKED]);
     const a2c = shapeFor(MASKED, { alphaToCoverageEnabled: true });
-    expect(a2c.pipelines.seededPipelineFor(undefined)(['rgba16float']).ok).toBe(true);
+    expect(a2c.pipelines(undefined, false, true)(['rgba16float']).ok).toBe(true);
     expect(a2c.calls()[0]?.variantSet).toBe(MASKED);
     expect(a2c.calls()[0]?.state?.depthCompare).toBeUndefined();
     expect(a2c.calls()[0]?.state?.depthWriteEnabled).toBeUndefined();
@@ -147,13 +147,13 @@ describe('GPU-driven seeded raster class', () => {
 
   it('selects the colorless coverage entry for the primary depth pass', () => {
     const { pipelines, calls } = shapeFor(OPAQUE, undefined, true);
-    expect(pipelines.predepthPipelineFor([]).ok).toBe(true);
+    expect(pipelines('fs_depth_masked')([]).ok).toBe(true);
     expect(calls().map((call) => call.fragmentEntry)).toEqual(['fs_depth_masked']);
   });
 
   it('keeps an opaque seeded row on less-equal with its simple receiver', () => {
     const { pipelines, calls } = shapeFor(OPAQUE);
-    expect(pipelines.seededPipelineFor(undefined)(['rgba16float']).ok).toBe(true);
+    expect(pipelines(undefined, false, true)(['rgba16float']).ok).toBe(true);
     const [call] = calls();
     expect(call?.state?.depthCompare).toBe('less-equal');
     expect(call?.variantSet).toBe(OPAQUE_SIMPLE);

@@ -5,11 +5,7 @@ import {
   srgbChannelToLinear,
   type TextureAsset,
 } from '@forgeax/engine-types';
-import {
-  COOKIE_MIP_LEVEL_COUNT,
-  COOKIE_SLICE_MIP_CHAIN_BYTES,
-  COOKIE_SLICE_SIZE,
-} from './resources';
+import { COOKIE_SLICE_MIP_CHAIN_BYTES, COOKIE_SLICE_SIZE } from './resources';
 
 /**
  * The fixed GPU representation consumed by the extended-lighting Cookie
@@ -96,119 +92,94 @@ const R8_DECODER: SourceDecoder = {
   },
 };
 
-function sourceDecoder(format: GPUTextureFormat): SourceDecoder | undefined {
-  switch (format) {
-    case 'rgba8unorm':
-      return unorm8Decoder(false, false);
-    case 'rgba8unorm-srgb':
-      return unorm8Decoder(true, false);
-    case 'bgra8unorm':
-      return unorm8Decoder(false, true);
-    case 'bgra8unorm-srgb':
-      return unorm8Decoder(true, true);
-    case 'r8unorm':
-      return R8_DECODER;
-    case 'rgba16float':
-      return floatDecoder(2);
-    case 'rgba32float':
-      return floatDecoder(4);
-    default:
-      return undefined;
-  }
-}
+const SOURCE_DECODERS: Partial<Record<GPUTextureFormat, SourceDecoder>> = {
+  rgba8unorm: unorm8Decoder(false, false),
+  'rgba8unorm-srgb': unorm8Decoder(true, false),
+  bgra8unorm: unorm8Decoder(false, true),
+  'bgra8unorm-srgb': unorm8Decoder(true, true),
+  r8unorm: R8_DECODER,
+  rgba16float: floatDecoder(2),
+  rgba32float: floatDecoder(4),
+};
 
-/** Decode mip level 0 (the first bytes of a packed chain) to linear RGBA. */
-function decodeSource(asset: TextureAsset, decoder: SourceDecoder): Float32Array {
-  const { width, height } = asset.shape.extent;
-  const linear = new Float32Array(width * height * 4);
-  const view = new DataView(asset.data.buffer, asset.data.byteOffset, asset.data.byteLength);
-  for (let index = 0; index < width * height; index += 1) {
-    decoder.read(asset.data, view, index, linear, index * 4);
-  }
-  return linear;
-}
-
-/**
- * Resample one axis of an RGBA float image to COOKIE_SLICE_SIZE. Upsampling
- * keeps the corner-aligned bilinear lookup; downsampling integrates the
- * covered source span so large RectAreaLight images do not alias into the
- * fixed slice.
- */
-function resampleAxis(
+/** Corner-aligned linear interpolation on expansion, covered-texel mean on reduction. */
+function resampleLine(
   source: Float32Array,
-  sourceLength: number,
-  lineCount: number,
-  horizontal: boolean,
-): Float32Array {
-  const target = new Float32Array(COOKIE_SLICE_SIZE * lineCount * 4);
-  const read = (line: number, index: number, channel: number): number =>
-    source[(horizontal ? line * sourceLength + index : index * lineCount + line) * 4 + channel] ??
-    0;
-  const write = (line: number, index: number, channel: number, value: number): void => {
-    target[
-      (horizontal ? line * COOKIE_SLICE_SIZE + index : index * lineCount + line) * 4 + channel
-    ] = value;
-  };
-  const scale = sourceLength / COOKIE_SLICE_SIZE;
-  for (let line = 0; line < lineCount; line += 1) {
-    for (let index = 0; index < COOKIE_SLICE_SIZE; index += 1) {
-      for (let channel = 0; channel < 4; channel += 1) {
-        if (scale < 1) {
-          const position = clamp01((index + 0.5) / COOKIE_SLICE_SIZE) * (sourceLength - 1);
-          const i0 = Math.floor(position);
-          const i1 = Math.min(sourceLength - 1, i0 + 1);
-          const t = position - i0;
-          write(
-            line,
-            index,
-            channel,
-            read(line, i0, channel) * (1 - t) + read(line, i1, channel) * t,
-          );
-          continue;
-        }
-        const begin = index * scale;
-        const end = begin + scale;
+  target: Float32Array,
+  length: number,
+  start: number,
+  step: number,
+  targetStart: number,
+): void {
+  const scale = length / COOKIE_SLICE_SIZE;
+  for (let i = 0; i < COOKIE_SLICE_SIZE; i++) {
+    const out = targetStart + i * step;
+    if (scale < 1) {
+      const x = ((i + 0.5) / COOKIE_SLICE_SIZE) * (length - 1);
+      const left = Math.floor(x);
+      const a = start + left * step;
+      const b = start + Math.min(left + 1, length - 1) * step;
+      const t = x - left;
+      for (let c = 0; c < 4; c++)
+        target[out + c] = (source[a + c] as number) * (1 - t) + (source[b + c] as number) * t;
+    } else {
+      const begin = i * scale;
+      const end = begin + scale;
+      for (let c = 0; c < 4; c++) {
         let sum = 0;
-        for (let texel = Math.floor(begin); texel < Math.ceil(end); texel += 1) {
-          const coverage = Math.min(end, texel + 1) - Math.max(begin, texel);
-          sum += read(line, texel, channel) * coverage;
+        for (let x = Math.floor(begin); x < Math.ceil(end); x++) {
+          const coverage = Math.min(end, x + 1) - Math.max(begin, x);
+          sum += (source[start + x * step + c] as number) * coverage;
         }
-        write(line, index, channel, sum / scale);
+        target[out + c] = sum / scale;
       }
     }
   }
-  return target;
 }
 
-function buildMipChain(level0: Float32Array): Uint8Array {
+/** Decode source rows straight into the horizontal filter, retaining only the f32 intermediates. */
+function resampleCookie(asset: TextureAsset, decoder: SourceDecoder): Float32Array {
+  const { width, height } = asset.shape.extent;
+  const stride = COOKIE_SLICE_SIZE * 4;
+  const horizontal = new Float32Array(height * stride);
+  const row = width === COOKIE_SLICE_SIZE ? horizontal : new Float32Array(width * 4);
+  const view = new DataView(asset.data.buffer, asset.data.byteOffset, asset.data.byteLength);
+  for (let y = 0; y < height; y++) {
+    const offset = row === horizontal ? y * stride : 0;
+    for (let x = 0; x < width; x++)
+      decoder.read(asset.data, view, y * width + x, row, offset + x * 4);
+    if (row !== horizontal) resampleLine(row, horizontal, width, 0, 4, y * stride);
+  }
+  if (height === COOKIE_SLICE_SIZE) return horizontal;
+  const level = new Float32Array(COOKIE_SLICE_SIZE * stride);
+  for (let column = 0; column < stride; column += 4)
+    resampleLine(horizontal, level, height, column, stride, column);
+  return level;
+}
+
+function buildMipChain(level: Float32Array): Uint8Array {
   const data = new Uint8Array(COOKIE_SLICE_MIP_CHAIN_BYTES);
-  let current = level0;
-  let size = COOKIE_SLICE_SIZE;
   let offset = 0;
-  for (let level = 0; level < COOKIE_MIP_LEVEL_COUNT; level += 1) {
-    for (let index = 0; index < size * size * 4; index += 1) {
-      data[offset + index] = Math.round(clamp01(current[index] ?? 0) * 255);
-    }
-    offset += size * size * 4;
-    if (size === 1) break;
-    const next = size >> 1;
-    const reduced = new Float32Array(next * next * 4);
-    for (let y = 0; y < next; y += 1) {
-      for (let x = 0; x < next; x += 1) {
-        for (let channel = 0; channel < 4; channel += 1) {
-          const at = (sx: number, sy: number): number =>
-            current[(sy * size + sx) * 4 + channel] ?? 0;
-          reduced[(y * next + x) * 4 + channel] =
-            (at(2 * x, 2 * y) +
-              at(2 * x + 1, 2 * y) +
-              at(2 * x, 2 * y + 1) +
-              at(2 * x + 1, 2 * y + 1)) *
+  for (let size = COOKIE_SLICE_SIZE; size > 0; size >>= 1) {
+    const row = size * 4;
+    for (let i = 0; i < size * row; i++)
+      data[offset++] = Math.round(clamp01(level[i] as number) * 255);
+    // A reduced texel overwrites only values already consumed in this level.
+    let destination = 0;
+    for (let y = 0; y + 1 < size; y += 2) {
+      for (let x = 0; x < size; x += 2) {
+        const top = y * row + x * 4;
+        for (let c = 0; c < 4; c++) {
+          const i = top + c;
+          level[destination++] =
+            ((level[i] as number) +
+              (level[i + 4] as number) +
+              (level[i + row] as number) +
+              (level[i + row + 4] as number)) *
             0.25;
         }
       }
     }
-    current = reduced;
-    size = next;
   }
   return data;
 }
@@ -227,7 +198,7 @@ export function prepareCookieProjection(asset: TextureAsset): CookieProjection |
   if (COOKIE_PROJECTION_CACHE.has(asset)) {
     return COOKIE_PROJECTION_CACHE.get(asset) ?? undefined;
   }
-  const decoder = sourceDecoder(asset.format);
+  const decoder = SOURCE_DECODERS[asset.format];
   const { width, height } = asset.shape.extent;
   const valid =
     decoder !== undefined &&
@@ -263,14 +234,7 @@ export function prepareCookieProjection(asset: TextureAsset): CookieProjection |
       ? { kind: 'gpu-resample', asset }
       : {
           kind: 'mip-chain',
-          data: buildMipChain(
-            resampleAxis(
-              resampleAxis(decodeSource(asset, decoder), width, height, true),
-              height,
-              COOKIE_SLICE_SIZE,
-              false,
-            ),
-          ),
+          data: buildMipChain(resampleCookie(asset, decoder)),
         };
 
   // Column-major mat4. The shader multiplies the unprojected local

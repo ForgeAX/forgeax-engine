@@ -25,9 +25,9 @@ import type { BindGroupLayoutDescriptor } from '@forgeax/engine-types';
 import { checkBindGroupOverflow } from '../src/compare-param-schema.js';
 import { compileShader, generateParameterModule } from '../src/index.js';
 import { DEFAULT_STANDARD_PBR_PARAM_SCHEMA } from '../../shader/src/material-schemas.js';
-import { detectCycle } from '../src/cycle-detect.js';
-import { scanDefineConflicts } from '../src/define-scan.js';
-import { mapWasmError } from '../src/error-mapper.js';
+import { detectCycle } from '../src/module-path.js';
+import { scanDefineConflicts } from '../src/conditionals.js';
+import { mapWasmError } from '../src/compile.js';
 import * as compilerModule from '../src/index.js';
 import { REFLECTION_FIXTURES } from '../src/__tests__/reflection.fixtures.js';
 import {
@@ -1232,17 +1232,20 @@ beforeAll(async () => {
     'forgeax_pbr::lighting_spot_projector': readSrc('lighting-spot-projector.wgsl'),
     'forgeax_standard::cluster_texture_data': readSrc('cluster-texture-data.wgsl'),
     'forgeax_standard::cluster': STANDARD_CLUSTER,
+    'forgeax_standard::cluster_layout': readSrc('standard-cluster-layout.wgsl'),
     'forgeax_pbr::shadow_pcf': SHADOW_PCF,
     'forgeax_skin::task': readSrc('skin-task.wgsl'),
     'forgeax_pbr::clearcoat': readSrc('material/physical/clearcoat.wgsl'),
     'forgeax_pbr::anisotropy': readSrc('material/physical/anisotropy.wgsl'),
     'forgeax_pbr::sheen': readSrc('material/physical/sheen.wgsl'),
+    'forgeax_material::thin_translucent': readSrc('thin-translucent.wgsl'),
     'forgeax_pbr::iridescence': readSrc('material/physical/iridescence.wgsl'),
     'forgeax_material::surface_v1': readSrc('surface_v1.wgsl'),
     'forgeax_material::water_waves': readSrc('water-waves.wgsl'),
     'forgeax_material::surface_sampling': readSrc('surface-sampling.wgsl'),
     'forgeax_material::default_standard_surface': readSrc('default_standard_surface.wgsl'),
     'forgeax_material::standard_physical_inputs': readSrc('material/standard-physical-inputs.wgsl'),
+    'forgeax_material::standard_raster_surface': readSrc('material/standard-raster-surface.wgsl'),
     'forgeax_material::standard_surface_maps': readSrc('material/standard-surface-maps.wgsl'),
     'forgeax_material::slot::surface': readSrc('default_standard_surface.wgsl').replace(
       /^\s*#define_import_path\s+[^\n]+/m,
@@ -1260,6 +1263,7 @@ beforeAll(async () => {
     'forgeax_material::alpha_hash': readSrc('alpha-hash.wgsl'),
     'forgeax_material::oit': readSrc('oit.wgsl'),
     'forgeax_shadow::surface': readSrc('shadow-surface.wgsl'),
+    'forgeax_depth_pyramid::sample': readSrc('depth-pyramid-sample.wgsl'),
     'forgeax_skin::task': readSrc('skin-task.wgsl'),
     'forgeax_view::common': COMMON,
     forgeax_scene_temporal: SCENE_TEMPORAL,
@@ -1360,7 +1364,12 @@ describe('w4 AC-08 -- three entry shaders uniform variant (STORAGE_BUFFER_AVAILA
   });
 
   it('forgeax::pbr-skin uniform variant compose succeeds', async () => {
-    const entry = stripPragmas(readSrc('default-standard-pbr-skin.wgsl'));
+    const { stockShaderVariants } = await import('../src/stock-shader-families.js');
+    const skinSource = stockShaderVariants('default-standard-pbr.wgsl', readSrc('default-standard-pbr.wgsl'))?.find(
+      (variant) => variant.fileName === 'default-standard-pbr-skin.wgsl',
+    )?.source;
+    if (skinSource === undefined) throw new Error('Missing stock default-standard-pbr-skin.wgsl variant');
+    const entry = stripPragmas(skinSource);
     const r = await compileShader(entry, {
       id: 'forgeax::pbr-skin',
       imports: PBR_ENTRY_IMPORTS,
@@ -1411,7 +1420,7 @@ describe('standard clustered projector composition', () => {
         ).toBe(true);
         if (result.ok) {
           const clusterUniform = result.value.manifestEntry.reflection?.boundGlobals.find(
-            (global) => global.name === 'cluster_uniform',
+            (global) => global.group === 0 && global.binding === 33,
           );
           expect(clusterUniform?.span).toBe(96);
           expect(clusterUniform?.members?.map(({ name, offset }) => [name, offset])).toEqual([
@@ -1442,7 +1451,7 @@ describe('standard clustered projector composition', () => {
     ).toBe(true);
     if (textureVariant.ok) {
       const clusterUniform = textureVariant.value.manifestEntry.reflection?.boundGlobals.find(
-        (global) => global.name === 'cluster_uniform',
+        (global) => global.group === 0 && global.binding === 33,
       );
       expect(clusterUniform?.span).toBe(96);
       expect(clusterUniform?.members?.find(({ name }) => name === 'texture')).toMatchObject({

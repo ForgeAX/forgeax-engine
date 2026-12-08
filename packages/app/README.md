@@ -65,6 +65,10 @@ work. Definitions, constructor plans and realm copies are immutable.
 > Texture mip residency is constructor-only: a request that changes it returns
 > `configuration-recreate-required`, applies no hot fields, exposes `pendingRestart`
 > and saves the next-start choice. Restoring device defaults cancels that request.
+> `settings.rendering.renderPath` (`'forward' | 'deferred' | 'auto'`) is likewise
+> startup/project-configuration owned rather than a runtime `app.configuration`
+> toggle: to switch render paths on a managed `App`, dispose and recreate the `App`
+> with the new configuration instead of calling `renderer.setProfile`.
 
 For native assembly, call `prepareEngineStartup` and `projectEngineStartup`
 before constructing owned domains; generated WeChat code already does this.

@@ -7,9 +7,9 @@ import type {
   ShaderCatalog,
   ShaderRegistry,
 } from '@forgeax/engine-shader';
-import type { PassKind } from '@forgeax/engine-types';
+import type { ManifestEntry, PassKind } from '@forgeax/engine-types';
 import { directionalPcssCapable } from '../../environment/capability';
-import { type GpuDrivenPbrProgram, resolveStandardPbrProgram } from '../../gpu-driven/pbr-program';
+import { type GpuDrivenPbrPrograms, resolveStandardPbrProgram } from '../../gpu-driven/pbr-program';
 import { isCanonicalStandardPbrMaterialShader, SHADOW_CASTER_SHADER_ID } from '../../pbr-pipeline';
 import { deriveExtendedLightingCapability } from '../../prepare/extended-lighting/resources';
 import { type LayoutKind, selectNoColorPbrVariant } from '../material-shader-policy';
@@ -27,7 +27,7 @@ type MaterialArtifactRegistry = Pick<
 export function resolveRendererMaterialShaderArtifact(
   materialShaderId: string,
   shader: MaterialArtifactRegistry,
-  programs: ReadonlyMap<string, GpuDrivenPbrProgram> | undefined,
+  programs: GpuDrivenPbrPrograms | undefined,
   options: MaterialShaderArtifactRequest | boolean = {},
   prepare?: (identifier: string) => boolean,
 ): MaterialShaderArtifact | undefined {
@@ -43,6 +43,42 @@ export function resolveRendererMaterialShaderArtifact(
     : undefined;
 }
 
+const SCENE_INDEX_LAYOUTS = new Set<LayoutKind>([
+  'gpu-driven-pbr',
+  'gpu-driven-skin',
+  'gpu-driven-cluster-pbr',
+  'gpu-driven-cluster-skin',
+]);
+const SKIN_LAYOUTS = new Set<LayoutKind>([
+  'pbr-skin',
+  'gpu-driven-skin',
+  'gpu-driven-cluster-skin',
+]);
+const GROUP2_CONTRACT_BY_LAYOUT: Record<LayoutKind, PipelineGroup2Contract> = {
+  'hdrp-pbr': 'cluster',
+  'gpu-driven-cluster-pbr': 'cluster',
+  'surface-direct-cluster-pbr': 'cluster',
+  'scene-direct-cluster-unlit': 'cluster',
+  'hdrp-skin': 'skin-cluster',
+  'gpu-driven-cluster-skin': 'skin-cluster',
+  'pbr-skin': 'skin',
+  'gpu-driven-skin': 'skin',
+  pbr: 'mesh',
+  'gpu-driven-pbr': 'mesh',
+  'surface-direct-pbr': 'mesh',
+  'sprite-urp': 'mesh',
+  'unlit-urp': 'mesh',
+  'scene-direct-unlit': 'mesh',
+};
+const ENGINE_OWNED_MATERIAL_SHADERS = new Set([
+  'forgeax::default-unlit',
+  SHADOW_CASTER_SHADER_ID,
+  'forgeax::sprite',
+  'forgeax::sprite-lit',
+  'forgeax::default-sprite',
+  'forgeax::msdf-text',
+]);
+
 /** One cooked-program selection for pipeline receipts and stage constants. */
 export function materialPipelineArtifactRequest(
   variantSet: string | undefined,
@@ -50,25 +86,16 @@ export function materialPipelineArtifactRequest(
   vertexLayoutProjection: VertexLayoutProjection | undefined,
   layoutKind: LayoutKind | undefined,
 ): MaterialShaderArtifactRequest {
-  const sceneIndexAddress =
-    layoutKind === 'gpu-driven-pbr' ||
-    layoutKind === 'gpu-driven-skin' ||
-    layoutKind === 'gpu-driven-cluster-pbr' ||
-    layoutKind === 'gpu-driven-cluster-skin';
   const options: {
     -readonly [K in keyof MaterialShaderArtifactRequest]: MaterialShaderArtifactRequest[K];
   } = {
-    address: sceneIndexAddress ? 'scene-index' : 'direct',
+    address:
+      layoutKind !== undefined && SCENE_INDEX_LAYOUTS.has(layoutKind) ? 'scene-index' : 'direct',
     pass: passKind === 'shadow-caster' ? 'shadow' : 'forward',
   };
   if (vertexLayoutProjection !== undefined)
     options.vertexColorAvailable = vertexLayoutHasColor(vertexLayoutProjection);
-  if (
-    layoutKind === 'pbr-skin' ||
-    layoutKind === 'gpu-driven-skin' ||
-    layoutKind === 'gpu-driven-cluster-skin'
-  )
-    options.deformation = 'skin';
+  if (layoutKind !== undefined && SKIN_LAYOUTS.has(layoutKind)) options.deformation = 'skin';
   if (variantSet !== undefined) options.variantSet = variantSet;
   return options;
 }
@@ -93,14 +120,9 @@ export function resolveMaterialPipelineVertexEntry(
     layoutKind === 'gpu-driven-skin' ||
     layoutKind === 'gpu-driven-cluster-pbr' ||
     layoutKind === 'gpu-driven-cluster-skin';
-  // Scene-index is a renderer submission ABI. An authored/direct entry may
-  // accompany the artifact for diagnostics, but it must not replace the
-  // receipt entry when the GPU-driven layout is selected.
   const entry = sceneIndex
     ? (vertexEntryPoint ?? authoredVertexEntry)
     : (authoredVertexEntry ?? vertexEntryPoint);
-  // An omitted entry belongs to the pipeline builder's pass-specific default
-  // (for example vs_temporal), including its packed-layout adaptation.
   return tangentFrame32 && entry !== undefined && !entry.endsWith('_packed')
     ? `${entry}_packed`
     : entry;
@@ -127,28 +149,7 @@ export function resolveMaterialPipelineGroup2Contract(
   declared: PipelineGroup2Contract,
   layoutKind: LayoutKind | undefined,
 ): PipelineGroup2Contract {
-  switch (layoutKind) {
-    case 'hdrp-pbr':
-    case 'gpu-driven-cluster-pbr':
-    case 'surface-direct-cluster-pbr':
-    case 'scene-direct-cluster-unlit':
-      return 'cluster';
-    case 'hdrp-skin':
-    case 'gpu-driven-cluster-skin':
-      return 'skin-cluster';
-    case 'pbr-skin':
-    case 'gpu-driven-skin':
-      return 'skin';
-    case 'pbr':
-    case 'gpu-driven-pbr':
-    case 'surface-direct-pbr':
-    case 'sprite-urp':
-    case 'unlit-urp':
-    case 'scene-direct-unlit':
-      return 'mesh';
-    case undefined:
-      return declared;
-  }
+  return layoutKind === undefined ? declared : GROUP2_CONTRACT_BY_LAYOUT[layoutKind];
 }
 
 export function resolveCompiledMaterialGroup2Contract(
@@ -210,30 +211,23 @@ export function resolveMaterialPipelineBindGroups(
       ? state.gpuDrivenPrimitiveBindGroupLayout
       : layoutKind === 'gpu-driven-skin' || layoutKind === 'gpu-driven-cluster-skin'
         ? state.gpuDrivenSkinPrimitiveBindGroupLayout
-        : layoutKind === 'surface-direct-cluster-pbr' || layoutKind === 'scene-direct-cluster-unlit'
+        : layoutKind === 'surface-direct-cluster-pbr' ||
+            layoutKind === 'scene-direct-cluster-unlit' ||
+            layoutKind === 'hdrp-pbr'
           ? state.hdrpMeshBindGroupLayout
-          : layoutKind === 'hdrp-pbr'
-            ? state.hdrpMeshBindGroupLayout
-            : layoutKind === 'hdrp-skin'
-              ? state.hdrpSkinMeshBindGroupLayout
-              : layoutKind === 'pbr-skin'
-                ? state.pbrSkinMeshBindGroupLayout
-                : state.meshBindGroupLayout;
+          : layoutKind === 'hdrp-skin'
+            ? state.hdrpSkinMeshBindGroupLayout
+            : layoutKind === 'pbr-skin'
+              ? state.pbrSkinMeshBindGroupLayout
+              : state.meshBindGroupLayout;
   if (meshLayout == null) return null;
   const instancesLayout = materialPipelineInstancesLayout(layoutKind, state, probeBlend);
-  return instancesLayout === null || instancesLayout === undefined
-    ? null
-    : { meshLayout, instancesLayout };
+  return instancesLayout == null ? null : { meshLayout, instancesLayout };
 }
 
 export function isEngineOwnedMaterialShader(materialShaderId: string): boolean {
   return (
-    materialShaderId === 'forgeax::default-unlit' ||
-    materialShaderId === SHADOW_CASTER_SHADER_ID ||
-    materialShaderId === 'forgeax::sprite' ||
-    materialShaderId === 'forgeax::sprite-lit' ||
-    materialShaderId === 'forgeax::default-sprite' ||
-    materialShaderId === 'forgeax::msdf-text' ||
+    ENGINE_OWNED_MATERIAL_SHADERS.has(materialShaderId) ||
     isCanonicalStandardPbrMaterialShader(materialShaderId)
   );
 }
@@ -245,19 +239,12 @@ export function isSharedLayoutMaterialShader(materialShaderId: string): boolean 
   );
 }
 
-/**
- * bug-20260527-renderstate-pipeline-dispatch-gap D-3:
- * finds the engine-shipped PBR manifest entry from the shader registry
- * by content marker (f_schlick BRDF helper call, same marker
- * buildReadyWebGPU uses). Returns undefined when the manifest is
- * empty (Camera-only path) or the pbr entry is not found.
- */
 export function findStandardPbrEntry(
   shader: ShaderCatalog,
   device: RhiDevice,
   variantSet?: string,
-): import('@forgeax/engine-types').ManifestEntry | undefined {
-  let standardEntry: import('@forgeax/engine-types').ManifestEntry | undefined;
+): ManifestEntry | undefined {
+  let standardEntry: ManifestEntry | undefined;
   for (const entry of shader.entries()) {
     if (entry.wgsl.includes('f_schlick')) {
       standardEntry = entry;

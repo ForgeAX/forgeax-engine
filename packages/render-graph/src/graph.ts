@@ -14,6 +14,7 @@ import type {
   TextureFormat,
   TextureView,
 } from '@forgeax/engine-rhi';
+import { textureFormatNames } from '@forgeax/engine-types';
 import {
   type AliasSourceDetail,
   type CapMissingDetail,
@@ -28,8 +29,6 @@ import {
   type CurrentFrameObservationLease,
   createCurrentFrameObservationLease,
 } from './observation.js';
-import type { PassEntry } from './pass-registry.js';
-import { PassRegistry } from './pass-registry.js';
 import {
   type ColorDomainConnection,
   type ColorValueDomain,
@@ -144,10 +143,19 @@ export type PassExecuteRunner = (passName: string, action: () => void) => void;
 
 // ── Query types (D-5) ────────────────────────────────────────────
 
+interface PassEntry<Ctx = unknown> {
+  readonly name: string;
+  readonly descriptor: PassDescriptor<Ctx>;
+}
+
 export interface PassInfo {
   readonly name: string;
   readonly reads: readonly string[];
   readonly writes: readonly string[];
+}
+
+function passInfo<Ctx>({ name, descriptor }: PassEntry<Ctx>): PassInfo {
+  return { name, reads: descriptor.reads, writes: descriptor.writes };
 }
 
 export interface ResourceInfo {
@@ -234,6 +242,29 @@ interface StagedColorTargetAllocation {
 /** A subset of RhiDevice surface needed by drain() and reclaim to release pooled textures. */
 type DrainDevice = Pick<RhiDevice, 'destroyTexture' | 'queue'>;
 
+function safeDestroyTextures(device: DrainDevice, items: Iterable<PooledTexture>): void {
+  for (const pooled of items) {
+    try {
+      device.destroyTexture(pooled.texture);
+    } catch {
+      // swallow-and-continue: per-handle destroy failures do not interrupt cleanup
+    }
+  }
+}
+
+function allocFailed(
+  op: 'createTexture' | 'createTextureView',
+  resourceKey: string,
+  rhiCode: string,
+): Result<never, RenderGraphError> {
+  return RenderGraphError.failure({
+    code: 'resource-alloc-failed',
+    expected: `device.${op} must succeed for color target '${resourceKey}'`,
+    hint: `retry after recovering the RHI ${op === 'createTextureView' ? 'view ' : ''}allocation failure for '${resourceKey}'`,
+    detail: { resourceKey, rhiCode },
+  });
+}
+
 function poolKey(meta: {
   format: TextureFormat;
   width: number;
@@ -245,123 +276,12 @@ function poolKey(meta: {
   return `${meta.format}:${meta.width}x${meta.height}:${meta.usage}:${meta.sample}:${JSON.stringify(meta.viewFormats)}`;
 }
 
-/**
- * Runtime projection of the type-only WebGPU GPUTextureFormat union.
- *
- * `TextureFormat` is erased at runtime, but RenderGraph must reject malformed
- * declarations before it calls an RHI device. Keep this ordered vocabulary as
- * the single runtime validation authority; backend capability or usage refusal
- * remains a `resource-alloc-failed` result after this syntax gate.
- */
-const VALID_GPU_TEXTURE_FORMATS = [
-  'r8unorm',
-  'r8snorm',
-  'r8uint',
-  'r8sint',
-  'r16unorm',
-  'r16snorm',
-  'r16uint',
-  'r16sint',
-  'r16float',
-  'rg8unorm',
-  'rg8snorm',
-  'rg8uint',
-  'rg8sint',
-  'r32uint',
-  'r32sint',
-  'r32float',
-  'rg16unorm',
-  'rg16snorm',
-  'rg16uint',
-  'rg16sint',
-  'rg16float',
-  'rgba8unorm',
-  'rgba8unorm-srgb',
-  'rgba8snorm',
-  'rgba8uint',
-  'rgba8sint',
-  'bgra8unorm',
-  'bgra8unorm-srgb',
-  'rgb9e5ufloat',
-  'rgb10a2uint',
-  'rgb10a2unorm',
-  'rg11b10ufloat',
-  'rg32uint',
-  'rg32sint',
-  'rg32float',
-  'rgba16unorm',
-  'rgba16snorm',
-  'rgba16uint',
-  'rgba16sint',
-  'rgba16float',
-  'rgba32uint',
-  'rgba32sint',
-  'rgba32float',
-  'stencil8',
-  'depth16unorm',
-  'depth24plus',
-  'depth24plus-stencil8',
-  'depth32float',
-  'depth32float-stencil8',
-  'bc1-rgba-unorm',
-  'bc1-rgba-unorm-srgb',
-  'bc2-rgba-unorm',
-  'bc2-rgba-unorm-srgb',
-  'bc3-rgba-unorm',
-  'bc3-rgba-unorm-srgb',
-  'bc4-r-unorm',
-  'bc4-r-snorm',
-  'bc5-rg-unorm',
-  'bc5-rg-snorm',
-  'bc6h-rgb-ufloat',
-  'bc6h-rgb-float',
-  'bc7-rgba-unorm',
-  'bc7-rgba-unorm-srgb',
-  'etc2-rgb8unorm',
-  'etc2-rgb8unorm-srgb',
-  'etc2-rgb8a1unorm',
-  'etc2-rgb8a1unorm-srgb',
-  'etc2-rgba8unorm',
-  'etc2-rgba8unorm-srgb',
-  'eac-r11unorm',
-  'eac-r11snorm',
-  'eac-rg11unorm',
-  'eac-rg11snorm',
-  'astc-4x4-unorm',
-  'astc-4x4-unorm-srgb',
-  'astc-5x4-unorm',
-  'astc-5x4-unorm-srgb',
-  'astc-5x5-unorm',
-  'astc-5x5-unorm-srgb',
-  'astc-6x5-unorm',
-  'astc-6x5-unorm-srgb',
-  'astc-6x6-unorm',
-  'astc-6x6-unorm-srgb',
-  'astc-8x5-unorm',
-  'astc-8x5-unorm-srgb',
-  'astc-8x6-unorm',
-  'astc-8x6-unorm-srgb',
-  'astc-8x8-unorm',
-  'astc-8x8-unorm-srgb',
-  'astc-10x5-unorm',
-  'astc-10x5-unorm-srgb',
-  'astc-10x6-unorm',
-  'astc-10x6-unorm-srgb',
-  'astc-10x8-unorm',
-  'astc-10x8-unorm-srgb',
-  'astc-10x10-unorm',
-  'astc-10x10-unorm-srgb',
-  'astc-12x10-unorm',
-  'astc-12x10-unorm-srgb',
-  'astc-12x12-unorm',
-  'astc-12x12-unorm-srgb',
-] as const satisfies readonly TextureFormat[];
-
+const VALID_GPU_TEXTURE_FORMATS = textureFormatNames();
 const VALID_GPU_TEXTURE_FORMAT_SET: ReadonlySet<string> = new Set(VALID_GPU_TEXTURE_FORMATS);
 
 export class RenderGraph<Ctx = unknown> {
   private readonly resources = new ResourceRegistry();
-  private readonly passes = new PassRegistry<Ctx>();
+  private readonly passes: PassEntry<Ctx>[] = [];
   private compiled: InternalizedGraph | null = null;
 
   /** Transient texture pool: keyed by descriptor, reused across compiles (D-2). */
@@ -400,10 +320,7 @@ export class RenderGraph<Ctx = unknown> {
   setSwapChainSize(width: number, height: number): boolean {
     this.swapChainWidth = width;
     this.swapChainHeight = height;
-    if (width !== this.compiledWidth || height !== this.compiledHeight) {
-      return true;
-    }
-    return false;
+    return width !== this.compiledWidth || height !== this.compiledHeight;
   }
 
   /**
@@ -479,13 +396,59 @@ export class RenderGraph<Ctx = unknown> {
     return ok(name);
   }
 
+  private declarePass(
+    name: string,
+    descriptor: PassDescriptor<Ctx>,
+    before?: string,
+  ): PassEntry<Ctx> {
+    if (this.passes.some((pass) => pass.name === name)) {
+      throw new RenderGraphError({
+        code: 'duplicate-pass-name',
+        expected: `pass name '${name}' is unique within one graph`,
+        hint: `rename the second '${name}' pass; labels are diagnostics, not identity`,
+        detail: { passName: name },
+      });
+    }
+    const { reads, writes, execute, compute, storageBuffer, colorConnections } = descriptor;
+    const entry: PassEntry<Ctx> = Object.freeze({
+      name,
+      descriptor: Object.freeze({
+        reads: Object.freeze([...reads]),
+        writes: Object.freeze([...writes]),
+        ...(execute === undefined ? {} : { execute }),
+        ...(compute === undefined ? {} : { compute }),
+        ...(storageBuffer === undefined ? {} : { storageBuffer }),
+        ...(colorConnections === undefined
+          ? {}
+          : {
+              colorConnections: Object.freeze(
+                colorConnections.map(({ source, destination, conversion }) =>
+                  Object.freeze({
+                    source,
+                    destination,
+                    ...(conversion === undefined
+                      ? {}
+                      : { conversion: Object.freeze({ kind: conversion.kind }) }),
+                  }),
+                ),
+              ),
+            }),
+      }),
+    });
+    const beforeIndex =
+      before === undefined ? -1 : this.passes.findIndex((pass) => pass.name === before);
+    if (beforeIndex < 0) this.passes.push(entry);
+    else this.passes.splice(beforeIndex, 0, entry);
+    return entry;
+  }
+
   addPass(name: string, descriptor: PassDescriptor<Ctx>): PassEntry<Ctx> {
-    return this.passes.add(name, descriptor);
+    return this.declarePass(name, descriptor);
   }
 
   /** @internal Renderer composition seam for declaring feature work at its semantic target. */
   _addPassBefore(name: string, before: string, descriptor: PassDescriptor<Ctx>): PassEntry<Ctx> {
-    return this.passes.add(name, descriptor, before);
+    return this.declarePass(name, descriptor, before);
   }
 
   addComputePass(name: string, descriptor: ComputePassDescriptor<Ctx>): PassEntry<Ctx> {
@@ -507,7 +470,7 @@ export class RenderGraph<Ctx = unknown> {
     before?: string,
   ): PassEntry<Ctx> {
     const { begin, onBeginError, encode, after } = descriptor;
-    return this.passes.add(
+    return this.declarePass(
       name,
       {
         reads: descriptor.reads,
@@ -569,7 +532,7 @@ export class RenderGraph<Ctx = unknown> {
    *    'resource-alloc-failed' or 'invalid-format'.
    */
   compile(opts: CompileOptions): Result<InternalizedGraph, RenderGraphError> {
-    const passList = this.passes.list();
+    const passList = this.passes;
     const { caps, device } = opts;
 
     const capErr = this.validateCaps(passList, caps);
@@ -587,14 +550,7 @@ export class RenderGraph<Ctx = unknown> {
     const formatErr = this.validateColorTargetFormats();
     if (!formatErr.ok) return formatErr;
 
-    const internalizedPasses: PassInfo[] = passList.map((pass) => {
-      return {
-        name: pass.name,
-        reads: pass.descriptor.reads,
-        writes: pass.descriptor.writes,
-      };
-    });
-
+    const internalizedPasses = passList.map(passInfo);
     const resolvedBuffers = this.resolveBuffers(caps);
 
     // Phase 7: GPU allocation for color targets (D-1).
@@ -610,12 +566,10 @@ export class RenderGraph<Ctx = unknown> {
       this.drainTransient();
     }
 
-    for (const [key, pooled] of allocatedTextures.value.transient) {
+    for (const [key, pooled] of allocatedTextures.value.transient)
       this.setTransientEntry(key, pooled);
-    }
-    for (const [key, pooled] of allocatedTextures.value.persistent) {
-      this.setPersistentEntry(key, pooled);
-    }
+    for (const [key, pooled] of allocatedTextures.value.persistent)
+      this.setPoolEntry(this.persistentTextures, key, pooled);
 
     this.compiled = {
       passes: internalizedPasses,
@@ -654,160 +608,42 @@ export class RenderGraph<Ctx = unknown> {
    */
   drain(): void {
     const device = this.lastDevice;
-    if (device === null) {
-      this.transientPool.clear();
-      this.persistentTextures.clear();
-      this.pendingDestroy.length = 0;
-      return;
-    }
-    for (const pooled of this.transientPool.values()) {
-      try {
-        device.destroyTexture(pooled.texture);
-      } catch {
-        // swallow-and-continue: per-handle destroy failures do not
-        // interrupt the drain chain (docstring tolerance contract).
-      }
+    if (device !== null) {
+      safeDestroyTextures(device, this.transientPool.values());
+      safeDestroyTextures(device, this.pendingDestroy);
+      safeDestroyTextures(device, this.persistentTextures.values());
     }
     this.transientPool.clear();
-    // bug-20260622 D-6: drain teardown path — destroy any pendingDestroy
-    // items left over (Renderer.dispose() has no in-flight frames).
-    for (const pooled of this.pendingDestroy) {
-      try {
-        device.destroyTexture(pooled.texture);
-      } catch {
-        // swallow-and-continue: per-handle destroy failures do not
-        // interrupt the drain chain (docstring tolerance contract).
-      }
-    }
     this.pendingDestroy.length = 0;
-    for (const pooled of this.persistentTextures.values()) {
-      try {
-        device.destroyTexture(pooled.texture);
-      } catch {
-        // swallow-and-continue: per-handle destroy failures do not
-        // interrupt the drain chain (docstring tolerance contract).
-      }
-    }
     this.persistentTextures.clear();
   }
 
-  /**
-   * Relinquish every texture owned by this graph after its last frame has
-   * been submitted. Unlike {@link drain}, this does not synchronously destroy
-   * GPU resources: they join `pendingDestroy` and are released by
-   * `reclaimRetiredTransients()` only after `onSubmittedWorkDone` resolves.
-   *
-   * A retired graph is no longer executable. Runtime replaces a memoized
-   * per-frame graph through this entry when topology changes (rather than
-   * dropping the graph and its pools), while `drain()` remains the teardown
-   * path where immediate destruction is safe.
-   */
   retire(): void {
-    const device = this.lastDevice;
-    if (device === null) {
-      this.transientPool.clear();
-      this.persistentTextures.clear();
+    if (this.lastDevice === null) {
       this.pendingDestroy.length = 0;
-      this.compiled = null;
-      return;
-    }
-    for (const pooled of this.transientPool.values()) {
-      this.pendingDestroy.push(pooled);
+    } else {
+      this.pendingDestroy.push(...this.transientPool.values(), ...this.persistentTextures.values());
     }
     this.transientPool.clear();
-    for (const pooled of this.persistentTextures.values()) {
-      this.pendingDestroy.push(pooled);
-    }
     this.persistentTextures.clear();
     this.compiled = null;
   }
 
-  /**
-   * Release every transient-pool texture while keeping persistentTextures
-   * intact (AC-09: resize drain, plan-strategy D-4).
-   *
-   * Walks `transientPool` values and forwards each `PooledTexture.texture`
-   * opaque handle to `device.destroyTexture(...)`, then clears the transient
-   * pool. Mirror of `drain()` but scoped to the transient pool only.
-   *
-   * Persistent textures survive `drainTransient` — they are only released by
-   * the full `drain()` on teardown. `drainTransient` is an internal helper
-   * called by `compile()` when swap-chain size changes; it is NOT a public API
-   * (callers should use `drain()` for teardown).
-   *
-   * Idempotent (architecture-principles §6): a second drainTransient on an
-   * already-cleared transient pool is a no-op.
-   */
   private drainTransient(): void {
-    const device = this.lastDevice;
-    if (device === null) {
-      this.transientPool.clear();
-      return;
-    }
-    // bug-20260622 D-1: push old transient textures into pendingDestroy
-    // queue instead of destroying immediately. The GPU may still hold
-    // references from a prior in-flight command buffer.
-    for (const pooled of this.transientPool.values()) {
-      this.pendingDestroy.push(pooled);
-    }
+    if (this.lastDevice !== null) this.pendingDestroy.push(...this.transientPool.values());
     this.transientPool.clear();
   }
 
-  /**
-   * Guarded transient pool insert (AC-08, plan-strategy D-4).
-   *
-   * Before overwriting a key in the transient pool, destroys the old pooled
-   * texture via `device.destroyTexture(...)` to prevent stranded GPU textures.
-   * The guard is defensive: in current production code flow this code path is
-   * unreachable (set() only follows a get() miss inside allocateColorTargets),
-   * but the single-line guard costs almost nothing and closes the symmetry gap
-   * (every GPU resource allocation has a paired destroy).
-   *
-   * When `lastDevice` is null (no device ever stashed), the old entry is
-   * silently dropped without destroy (mirrors drainTransient's null-device
-   * fast path).
-   */
   private setTransientEntry(key: string, pooled: PooledTexture): void {
-    const old = this.transientPool.get(key);
-    if (old) {
-      // bug-20260622 D-1: push into pendingDestroy queue instead of
-      // destroying immediately — the old texture may still be referenced
-      // by an in-flight command buffer.
-      this.pendingDestroy.push(old);
-    }
-    this.transientPool.set(key, pooled);
+    this.setPoolEntry(this.transientPool, key, pooled);
   }
 
-  /**
-   * Publish a persistent replacement only after a complete allocation succeeds.
-   * The old handle remains fenced until the GPU retires work that may still
-   * reference it, just like a transient replacement.
-   */
-  private setPersistentEntry(key: string, pooled: PooledTexture): void {
-    const old = this.persistentTextures.get(key);
-    if (old && old.texture !== pooled.texture) {
-      this.pendingDestroy.push(old);
-    }
-    this.persistentTextures.set(key, pooled);
+  private setPoolEntry(pool: Map<string, PooledTexture>, key: string, pooled: PooledTexture): void {
+    const old = pool.get(key);
+    if (old && old.texture !== pooled.texture) this.pendingDestroy.push(old);
+    pool.set(key, pooled);
   }
 
-  /**
-   * bug-20260622 D-2: reclaim pool textures queued in pendingDestroy after
-   * the GPU has retired all prior command buffers.
-   *
-   * Takes a snapshot of pendingDestroy, then calls
-   * `lastDevice.queue.onSubmittedWorkDone()`. When the promise resolves,
-   * the snapshot items are actually destroyed via
-   * `device.destroyTexture(...)` and removed from the queue.
-   *
-   * Idempotent (architecture-principles D-4): a second reclaim on an
-   * already-drained pendingDestroy is a no-op. When lastDevice is null
-   * (no device ever stashed), pendingDestroy is cleared directly.
-   *
-   * Per-handle destroy errors are tolerated (swallow-and-continue,
-   * plan-strategy D-5) — a stale-handle destroy-after-destroy does not
-   * interrupt the reclaim chain.
-   */
   async reclaimRetiredTransients(): Promise<void> {
     const device = this.lastDevice;
     if (device === null) {
@@ -815,25 +651,9 @@ export class RenderGraph<Ctx = unknown> {
       return;
     }
     if (this.pendingDestroy.length === 0) return;
-
-    // Snapshot the queue; items added after this point are handled by the
-    // next reclaim call (D-4: no race with concurrent push from same-frame
-    // drainTransient).
     const snapshot = this.pendingDestroy.splice(0);
-
-    // Wait for all prior GPU work to complete.
     await device.queue.onSubmittedWorkDone();
-
-    // Destroy snapshot items.
-    for (const pooled of snapshot) {
-      try {
-        device.destroyTexture(pooled.texture);
-      } catch {
-        // swallow-and-continue: per-handle destroy errors are tolerated
-        // (docstring contract) — a stale handle does not interrupt the
-        // reclaim chain for subsequent items.
-      }
-    }
+    safeDestroyTextures(device, snapshot);
   }
 
   /**
@@ -872,29 +692,24 @@ export class RenderGraph<Ctx = unknown> {
           ? compiled.colorTargets.get(name.slice(0, -5))?.texture
           : compiled.colorTargets.get(name)?.view,
     };
-    const passList = this.passes.list();
-    const passByName = new Map<string, PassEntry<Ctx>>(passList.map((p) => [p.name, p]));
+    // New declarations can be inserted between compiled passes. Existing names stay unique
+    // and keep their relative order, including when a callback adds a pass during execution.
+    let index = 0;
     for (const internalPass of compiled.passes) {
-      const entry = passByName.get(internalPass.name);
-      const execute = entry?.descriptor.execute;
+      while (index < this.passes.length && this.passes[index]?.name !== internalPass.name) index++;
+      const execute = this.passes[index++]?.descriptor.execute;
       if (execute) {
         if (runPass === undefined) {
-          (execute as (ctx: Ctx, resolve: ResolveContext) => void)(ctx, resolveCtx);
+          execute(ctx, resolveCtx);
         } else {
-          runPass(internalPass.name, () =>
-            (execute as (ctx: Ctx, resolve: ResolveContext) => void)(ctx, resolveCtx),
-          );
+          runPass(internalPass.name, () => execute(ctx, resolveCtx));
         }
       }
     }
   }
 
   listPasses(): readonly PassInfo[] {
-    return this.passes.list().map((p) => ({
-      name: p.name,
-      reads: p.descriptor.reads,
-      writes: p.descriptor.writes,
-    }));
+    return this.passes.map(passInfo);
   }
 
   listResources(): readonly ResourceInfo[] {
@@ -919,28 +734,24 @@ export class RenderGraph<Ctx = unknown> {
       const { name, descriptor } = pass;
 
       if (descriptor.compute && !caps.compute) {
-        return err(
-          new RenderGraphError({
-            code: 'cap-missing',
-            expected: `pass '${name}' is a compute pass but caps.compute is false`,
-            hint: 'use a render pass path or enable compute on the backend',
-            detail: { cap: 'compute', passName: name } satisfies CapMissingDetail,
-          }),
-        );
+        return RenderGraphError.failure({
+          code: 'cap-missing',
+          expected: `pass '${name}' is a compute pass but caps.compute is false`,
+          hint: 'use a render pass path or enable compute on the backend',
+          detail: { cap: 'compute', passName: name } satisfies CapMissingDetail,
+        });
       }
 
       if (descriptor.storageBuffer && !caps.storageBuffer) {
-        return err(
-          new RenderGraphError({
-            code: 'cap-missing',
-            expected: `pass '${name}' requires storage buffer but caps.storageBuffer is false`,
-            hint: 'switch to uniform buffer or enable storageBuffer on the backend',
-            detail: {
-              cap: 'storageBuffer',
-              passName: name,
-            } satisfies CapMissingDetail,
-          }),
-        );
+        return RenderGraphError.failure({
+          code: 'cap-missing',
+          expected: `pass '${name}' requires storage buffer but caps.storageBuffer is false`,
+          hint: 'switch to uniform buffer or enable storageBuffer on the backend',
+          detail: {
+            cap: 'storageBuffer',
+            passName: name,
+          } satisfies CapMissingDetail,
+        });
       }
     }
     return null;
@@ -981,17 +792,15 @@ export class RenderGraph<Ctx = unknown> {
         // ordering/contract token.
         if (key === 'swapchain') continue;
         if (!this.resources.has(key)) {
-          return err(
-            new RenderGraphError({
-              code: 'unknown-resource',
-              expected: `pass '${pass.name}' references resource key '${key}' but it is not registered`,
-              hint: `call addResource('${key}', ...) before compile, or remove '${key}' from pass '${pass.name}'`,
-              detail: {
-                resourceKey: key,
-                passName: pass.name,
-              } satisfies DanglingReadDetail,
-            }),
-          );
+          return RenderGraphError.failure({
+            code: 'unknown-resource',
+            expected: `pass '${pass.name}' references resource key '${key}' but it is not registered`,
+            hint: `call addResource('${key}', ...) before compile, or remove '${key}' from pass '${pass.name}'`,
+            detail: {
+              resourceKey: key,
+              passName: pass.name,
+            } satisfies DanglingReadDetail,
+          });
         }
       }
     }
@@ -1024,18 +833,16 @@ export class RenderGraph<Ctx = unknown> {
       const meta = entry.colorTarget;
       if (!meta || VALID_GPU_TEXTURE_FORMAT_SET.has(meta.format)) continue;
 
-      return err(
-        new RenderGraphError({
-          code: 'invalid-format',
-          expected: `addColorTarget format must be a valid GPU texture format; received '${meta.format}'`,
-          hint: `replace '${meta.format}' with one of detail.expected before recompiling`,
-          detail: {
-            resourceKey: entry.key,
-            format: meta.format,
-            expected: VALID_GPU_TEXTURE_FORMATS,
-          },
-        }),
-      );
+      return RenderGraphError.failure({
+        code: 'invalid-format',
+        expected: `addColorTarget format must be a valid GPU texture format; received '${meta.format}'`,
+        hint: `replace '${meta.format}' with one of detail.expected before recompiling`,
+        detail: {
+          resourceKey: entry.key,
+          format: meta.format,
+          expected: VALID_GPU_TEXTURE_FORMATS,
+        },
+      });
     }
     return ok(undefined);
   }
@@ -1070,15 +877,7 @@ export class RenderGraph<Ctx = unknown> {
     const stagedTransient = new Map<string, PooledTexture>();
     const stagedPersistent = new Map<string, PooledTexture>();
     const stagedAllocations: PooledTexture[] = [];
-    const discardStaged = (): void => {
-      for (const pooled of stagedAllocations) {
-        try {
-          device.destroyTexture(pooled.texture);
-        } catch {
-          // A cleanup failure must not hide the allocation error.
-        }
-      }
-    };
+    const discardStaged = (): void => safeDestroyTextures(device, stagedAllocations);
 
     for (const entry of this.resources.entries()) {
       const meta = entry.colorTarget;
@@ -1089,17 +888,15 @@ export class RenderGraph<Ctx = unknown> {
         const source = result.get(entry.aliasedFrom);
         if (source === undefined) {
           discardStaged();
-          return err(
-            new RenderGraphError({
-              code: 'alias-source-missing',
-              expected: `alias '${entry.key}' source '${entry.aliasedFrom}' must resolve to a compiled color target`,
-              hint: `register color target '${entry.aliasedFrom}' before compiling alias '${entry.key}'`,
-              detail: {
-                aliasKey: entry.key,
-                sourceKey: entry.aliasedFrom,
-              } satisfies AliasSourceDetail,
-            }),
-          );
+          return RenderGraphError.failure({
+            code: 'alias-source-missing',
+            expected: `alias '${entry.key}' source '${entry.aliasedFrom}' must resolve to a compiled color target`,
+            hint: `register color target '${entry.aliasedFrom}' before compiling alias '${entry.key}'`,
+            detail: {
+              aliasKey: entry.key,
+              sourceKey: entry.aliasedFrom,
+            } satisfies AliasSourceDetail,
+          });
         }
         result.set(entry.key, source);
         continue;
@@ -1153,17 +950,7 @@ export class RenderGraph<Ctx = unknown> {
 
       if (!texResult.ok) {
         discardStaged();
-        return err(
-          new RenderGraphError({
-            code: 'resource-alloc-failed',
-            expected: `device.createTexture must succeed for color target '${entry.key}'`,
-            hint: `retry after recovering the RHI allocation failure for '${entry.key}'`,
-            detail: {
-              resourceKey: entry.key,
-              rhiCode: texResult.error.code,
-            },
-          }),
-        );
+        return allocFailed('createTexture', entry.key, texResult.error.code);
       }
 
       const viewResult = device.createTextureView(texResult.value, {});
@@ -1174,17 +961,7 @@ export class RenderGraph<Ctx = unknown> {
           // A cleanup failure must not hide the allocation error.
         }
         discardStaged();
-        return err(
-          new RenderGraphError({
-            code: 'resource-alloc-failed',
-            expected: `device.createTextureView must succeed for color target '${entry.key}'`,
-            hint: `retry after recovering the RHI view allocation failure for '${entry.key}'`,
-            detail: {
-              resourceKey: entry.key,
-              rhiCode: viewResult.error.code,
-            },
-          }),
-        );
+        return allocFailed('createTextureView', entry.key, viewResult.error.code);
       }
 
       const pooled: PooledTexture = {
@@ -1232,17 +1009,15 @@ export class RenderGraph<Ctx = unknown> {
       for (const key of pass.descriptor.reads) {
         const imported = this.resources.get(key)?.descriptor.lifetime === 'persistent';
         if (key !== 'swapchain' && !imported && !writers.has(key)) {
-          return err(
-            new RenderGraphError({
-              code: 'dangling-read',
-              expected: `pass '${pass.name}' reads key '${key}' but no pass writes it`,
-              hint: `add a pass that writes '${key}', or remove '${key}' from pass '${pass.name}' reads`,
-              detail: {
-                resourceKey: key,
-                passName: pass.name,
-              } satisfies DanglingReadDetail,
-            }),
-          );
+          return RenderGraphError.failure({
+            code: 'dangling-read',
+            expected: `pass '${pass.name}' reads key '${key}' but no pass writes it`,
+            hint: `add a pass that writes '${key}', or remove '${key}' from pass '${pass.name}' reads`,
+            detail: {
+              resourceKey: key,
+              passName: pass.name,
+            } satisfies DanglingReadDetail,
+          });
         }
       }
       for (const key of pass.descriptor.writes) writers.add(key);

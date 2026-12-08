@@ -21,6 +21,9 @@ export interface Ray2Intersection {
   t: number;
 }
 
+const DEFAULT_ORIGIN2 = [0, 0] as const;
+const DEFAULT_DIRECTION2 = [0, 1] as const;
+
 /** Create a normalized finite 2D ray. `maxDistance` defaults to infinity. */
 export function create(
   out: Float32Array,
@@ -28,22 +31,10 @@ export function create(
   direction?: Vec2Like,
   maxDistance = Number.POSITIVE_INFINITY,
 ): Ray2 {
-  const ray = out;
-  ray[0] = origin ? (origin[0] as number) : 0;
-  ray[1] = origin ? (origin[1] as number) : 0;
-  const dx = direction ? (direction[0] as number) : 0;
-  const dy = direction ? (direction[1] as number) : 1;
-  const lengthSq = dx * dx + dy * dy;
-  if (lengthSq < 1e-12) {
-    ray[2] = 0;
-    ray[3] = 0;
-  } else {
-    const invLength = 1 / Math.sqrt(lengthSq);
-    ray[2] = dx * invLength;
-    ray[3] = dy * invLength;
-  }
-  ray[4] = maxDistance < 0 ? 0 : maxDistance;
-  return ray as Ray2;
+  const ray = out as Ray2;
+  setOrigin(ray, origin ?? DEFAULT_ORIGIN2);
+  setDirection(ray, direction ?? DEFAULT_DIRECTION2);
+  return setMaxDistance(ray, maxDistance);
 }
 
 /** Copy the ray origin to out. */

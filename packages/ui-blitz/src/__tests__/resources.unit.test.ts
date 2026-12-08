@@ -87,6 +87,30 @@ it('retains bundled disclosure and list glyphs alongside native controls with a 
   }
 });
 
+it('reflects a dynamic image src into the real resource graph', async () => {
+  const requested: string[] = [];
+  const ui = await createBlitzUi({
+    ...defaults,
+    html: '<style>body{margin:0}img{width:20px;height:20px}</style>',
+    resources: {
+      baseUrl: 'https://ui.test/settings/',
+      async read(url) {
+        requested.push(url);
+        return red;
+      },
+    },
+  });
+  live.push(ui);
+  const img = ui.document.createElement('img');
+  ui.document.body.append(img);
+  img.src = 'coin.png';
+  expect(img.getAttribute('src')).toBe('coin.png');
+  expect(img.src).toBe('https://ui.test/settings/coin.png');
+  await ui.loadResources();
+  expect(requested).toEqual([img.src]);
+  expect(Array.from(required(ui.paint(0)).slice(0, 4))).toEqual([255, 0, 0, 255]);
+});
+
 it('loads nested stylesheets and companion image pixels through the core resource graph', async () => {
   const urls: string[] = [];
   const files = new Map([

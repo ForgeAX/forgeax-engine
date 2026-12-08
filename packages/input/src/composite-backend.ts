@@ -43,6 +43,25 @@ function mergeKeyState(
   return merged;
 }
 
+const mergeOptKeys = (
+  base: ReadonlySet<string> | undefined,
+  injected: ReadonlySet<string>,
+  owns: (k: string) => boolean,
+): Set<string> | undefined =>
+  base === undefined && injected.size === 0 ? undefined : mergeKeyState(base, injected, owns);
+
+const mergeOptButtons = (
+  base: readonly [boolean, boolean, boolean] | undefined,
+  injected: readonly [boolean, boolean, boolean],
+): readonly [boolean, boolean, boolean] | undefined =>
+  base === undefined && !injected.some(Boolean)
+    ? undefined
+    : [
+        (base?.[0] ?? false) || injected[0],
+        (base?.[1] ?? false) || injected[1],
+        (base?.[2] ?? false) || injected[2],
+      ];
+
 /** Options controlling the composite merge policy. */
 export interface CompositeBackendOptions {
   /**
@@ -131,31 +150,22 @@ const CODE_TO_KEY: Readonly<Record<string, string>> = {
   Backquote: '`',
 };
 
+const SELF_KEY_RE =
+  /^(?:F(?:[1-9]|1[0-2])|Arrow(?:Up|Down|Left|Right)|Escape|Enter|Tab|Backspace|Delete|Home|End|PageUp|PageDown|Insert)$/;
+
 function keyForCode(code: string): string | undefined {
   if (CODE_TO_KEY[code] !== undefined) return CODE_TO_KEY[code];
   if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
   if (/^Digit[0-9]$/.test(code)) return code.slice(5);
   if (/^Numpad[0-9]$/.test(code)) return code.slice(6);
-  if (/^F(?:[1-9]|1[0-2])$/.test(code)) return code;
-  if (/^Arrow(?:Up|Down|Left|Right)$/.test(code)) return code;
-  if (/^(?:Escape|Enter|Tab|Backspace|Delete|Home|End|PageUp|PageDown|Insert)$/.test(code))
-    return code;
-  return undefined;
+  return SELF_KEY_RE.test(code) ? code : undefined;
 }
 
 function codeForKey(key: string): string | undefined {
   if (/^[a-zA-Z]$/.test(key)) return `Key${key.toUpperCase()}`;
   if (/^[0-9]$/.test(key)) return `Digit${key}`;
-  if (key === ' ') return 'Space';
-  if (
-    /^(?:Arrow(?:Up|Down|Left|Right)|Escape|Enter|Tab|Backspace|Delete|Home|End|PageUp|PageDown|Insert)$/.test(
-      key,
-    )
-  )
-    return key;
-  if (/^F(?:[1-9]|1[0-2])$/.test(key)) return key;
-  const entry = Object.entries(CODE_TO_KEY).find(([, value]) => value === key);
-  return entry?.[0];
+  if (SELF_KEY_RE.test(key)) return key;
+  return Object.entries(CODE_TO_KEY).find(([, value]) => value === key)?.[0];
 }
 
 function normalizeKey(value: string): { readonly key: string; readonly code: string | undefined } {
@@ -208,23 +218,12 @@ export function makeCompositeBackend(
     );
   }
 
-  function humanOwnsKey(base: InputBackendSample, key: string, code: string | undefined): boolean {
-    return (
-      yieldToHuman &&
-      (base.downKeys.has(key) || (code !== undefined && base.downCodes?.has(code) === true))
-    );
-  }
-
-  function humanOwnsCode(base: InputBackendSample, code: string): boolean {
-    const key = keyForCode(code);
-    return (
-      yieldToHuman &&
-      (base.downCodes?.has(code) === true || (key !== undefined && base.downKeys.has(key)))
-    );
-  }
+  const humanOwns = (base: InputBackendSample, key: string | undefined, code: string | undefined) =>
+    yieldToHuman &&
+    ((key !== undefined && base.downKeys.has(key)) ||
+      (code !== undefined && base.downCodes?.has(code) === true));
 
   function sample(): InputBackendSample {
-    // Call inner EXACTLY once -- it drains its own accumulators here.
     const base = inner.sample();
     if (!inputAllowed) {
       clearInjected();
@@ -245,91 +244,39 @@ export function makeCompositeBackend(
         pointerLocked: false,
       };
     }
-
-    // yield-to-human is PER-KEY: an injected key is suppressed only when the human
-    // is holding the SAME key this frame. This is the minimal realization of
-    // charter §8 (the human always wins a key they touch) WITHOUT the collateral of
-    // a global gate — a human strafing D does not silence an AI holding W, so the
-    // two genuinely coexist (that is the whole point of a composite; a caller who
-    // wants "human takes over everything" can clearInjected() at the policy layer).
-    // downKeys: union of human-held and injected-held, minus injected keys the human
-    // is also pressing. A yielded injected release is likewise a no-op: emitting its
-    // up-edge would incorrectly release the human-held key in the scan system.
-    const ownsKey = (key: string) => humanOwnsKey(base, key, codeForKey(key));
-    const ownsCode = (code: string) => humanOwnsCode(base, code);
-    const downKeys = mergeKeyState(base.downKeys, heldKeys, ownsKey);
-    const downCodes =
-      base.downCodes === undefined && heldCodes.size === 0
-        ? undefined
-        : mergeKeyState(base.downCodes, heldCodes, ownsCode);
-    const mergedUp = mergeKeyState(base.upKeys, upEdges, ownsKey);
-    const mergedUpCodes =
-      base.upCodes === undefined && upCodeEdges.size === 0
-        ? undefined
-        : mergeKeyState(base.upCodes, upCodeEdges, ownsCode);
-    const mergedPressed =
-      base.pressedKeys === undefined && pressedKeys.size === 0
-        ? undefined
-        : mergeKeyState(base.pressedKeys, pressedKeys, ownsKey);
-    const mergedPressedCodes =
-      base.pressedCodes === undefined && pressedCodes.size === 0
-        ? undefined
-        : mergeKeyState(base.pressedCodes, pressedCodes, ownsCode);
-
-    // buttons: OR per slot.
-    const mergedButtons: readonly [boolean, boolean, boolean] = [
-      base.buttons[0] || buttons[0],
-      base.buttons[1] || buttons[1],
-      base.buttons[2] || buttons[2],
-    ];
-    const mergedPressedButtons =
-      base.pressedButtons === undefined && !pressedButtons.some(Boolean)
-        ? undefined
-        : ([
-            (base.pressedButtons?.[0] ?? false) || pressedButtons[0],
-            (base.pressedButtons?.[1] ?? false) || pressedButtons[1],
-            (base.pressedButtons?.[2] ?? false) || pressedButtons[2],
-          ] as const);
-    const mergedReleasedButtons =
-      base.releasedButtons === undefined && !releasedButtons.some(Boolean)
-        ? undefined
-        : ([
-            (base.releasedButtons?.[0] ?? false) || releasedButtons[0],
-            (base.releasedButtons?.[1] ?? false) || releasedButtons[1],
-            (base.releasedButtons?.[2] ?? false) || releasedButtons[2],
-          ] as const);
-
-    // focused: keep true while WE are injecting, so the scan system does not
-    // treat a headless/backgrounded tab (inner.focused === false) as a reason
-    // to suppress our up-edges. Otherwise mirror inner.
-    const focused = base.focused || injectionActive();
-
+    const ownsKey = (key: string) => humanOwns(base, key, codeForKey(key));
+    const ownsCode = (code: string) => humanOwns(base, keyForCode(code), code);
+    const downCodes = mergeOptKeys(base.downCodes, heldCodes, ownsCode);
+    const upCodes = mergeOptKeys(base.upCodes, upCodeEdges, ownsCode);
+    const pressedKeysOut = mergeOptKeys(base.pressedKeys, pressedKeys, ownsKey);
+    const pressedCodesOut = mergeOptKeys(base.pressedCodes, pressedCodes, ownsCode);
+    const pressedButtonsOut = mergeOptButtons(base.pressedButtons, pressedButtons);
+    const releasedButtonsOut = mergeOptButtons(base.releasedButtons, releasedButtons);
     const out: InputBackendSample = {
-      ...base, // carry inner optional fields (pointers/gamepads/gestures/...) untouched
-      downKeys,
-      upKeys: mergedUp,
-      ...(downCodes === undefined ? {} : { downCodes }),
-      ...(mergedUpCodes === undefined ? {} : { upCodes: mergedUpCodes }),
-      ...(mergedPressed === undefined ? {} : { pressedKeys: mergedPressed }),
-      ...(mergedPressedCodes === undefined ? {} : { pressedCodes: mergedPressedCodes }),
-      buttons: mergedButtons,
-      ...(mergedPressedButtons === undefined ? {} : { pressedButtons: mergedPressedButtons }),
-      ...(mergedReleasedButtons === undefined ? {} : { releasedButtons: mergedReleasedButtons }),
+      ...base,
+      downKeys: mergeKeyState(base.downKeys, heldKeys, ownsKey),
+      upKeys: mergeKeyState(base.upKeys, upEdges, ownsKey),
+      ...(downCodes ? { downCodes } : {}),
+      ...(upCodes ? { upCodes } : {}),
+      ...(pressedKeysOut ? { pressedKeys: pressedKeysOut } : {}),
+      ...(pressedCodesOut ? { pressedCodes: pressedCodesOut } : {}),
+      buttons: [
+        base.buttons[0] || buttons[0],
+        base.buttons[1] || buttons[1],
+        base.buttons[2] || buttons[2],
+      ],
+      ...(pressedButtonsOut ? { pressedButtons: pressedButtonsOut } : {}),
+      ...(releasedButtonsOut ? { releasedButtons: releasedButtonsOut } : {}),
       movementX: base.movementX + mvx,
       movementY: base.movementY + mvy,
       wheelDelta: base.wheelDelta + wheel,
-      focused,
-      pointerLocked: base.pointerLocked, // AI never fabricates a lock
+      focused: base.focused || injectionActive(),
+      pointerLocked: base.pointerLocked,
     };
-
     drainInjectedFrame();
-
     return out;
   }
 
-  // Only surface setPointerLockAllowed when the inner backend supports it, so
-  // the optional method is truly absent (not `undefined`) under
-  // exactOptionalPropertyTypes -- and forwards to the human backend when present.
   const lockGate: Pick<InputBackend, 'setPointerLockAllowed'> = inner.setPointerLockAllowed
     ? { setPointerLockAllowed: (allowed: boolean) => inner.setPointerLockAllowed?.(allowed) }
     : {};
@@ -337,35 +284,22 @@ export function makeCompositeBackend(
     setInputAllowed: (allowed: boolean) => {
       inputAllowed = allowed;
       inner.setInputAllowed?.(allowed);
-      // Closing and reopening are both lease boundaries. Clear after either
-      // transition so synthetic edges cannot cross a startup/input fence.
       clearInjected();
     },
   };
-
   const clearInjected = (): void => {
-    // Clearing is a lease boundary: discard every pending frame edge first,
-    // then emit only the releases required to close state that was held
-    // across the boundary. This prevents a press/release queued before a
-    // revoke from becoming a ghost edge for the next consumer.
     drainInjectedFrame();
     keys.releaseAll();
     codes.releaseAll();
     mouseButtons.releaseAll();
   };
-
-  const beginInjectedLease = (): void => {
-    // A new boundary must invalidate old references. Merely flipping a global
-    // boolean would let an async script keep writing after a later job opens.
+  const resetLease = (revoked: boolean): void => {
     leaseGeneration += 1;
-    leaseRevoked = false;
+    leaseRevoked = revoked;
     clearInjected();
   };
-  const revokeInjectedLease = (): void => {
-    leaseGeneration += 1;
-    leaseRevoked = true;
-    clearInjected();
-  };
+  const beginInjectedLease = () => resetLease(false);
+  const revokeInjectedLease = () => resetLease(true);
 
   // Both owner and execution views write the same injected state. Only the
   // admission predicate differs: execution views also capture a generation.

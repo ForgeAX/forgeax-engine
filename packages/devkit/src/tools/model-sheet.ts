@@ -220,7 +220,7 @@ export class SheetCanvas {
     const l = Math.hypot(dx, dy) || 1;
     const ux = dx / l;
     const uy = dy / l;
-    for (const side of [-1, 1]) {
+    for (const side of [-1, 1])
       this.line(
         x,
         y,
@@ -228,7 +228,6 @@ export class SheetCanvas {
         y - uy * size + ux * side * size * 0.4,
         color,
       );
-    }
   }
 
   /** Dimension line between two pixels with arrows and a centered label, offset along its normal. */

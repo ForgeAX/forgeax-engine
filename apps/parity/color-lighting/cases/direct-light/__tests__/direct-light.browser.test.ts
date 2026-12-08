@@ -173,7 +173,7 @@ describe('direct-light URP browser producer evidence', () => {
     expect(capture.config.readback?.namedAttachment).toBe(true);
   });
 
-  it('keeps the 96B DirectLightSlot raw channel/kind/tile bits through the browser pack transport', () => {
+  it('keeps the 112B DirectLightSlot raw channel/kind/tile bits through the browser pack transport', () => {
     const layout = STANDARD_CLUSTER_TEST_ABI.directLightSlot;
     const packed = packDirectLightSlot(browserSpotSnapshot, layout);
     const transported = structuredClone(packed);
@@ -182,7 +182,7 @@ describe('direct-light URP browser producer evidence', () => {
     const rawU32 = new Uint32Array(transported.buffer);
 
     expect(transported).toBeInstanceOf(Float32Array);
-    expect(transported.byteLength).toBe(96);
+    expect(transported.byteLength).toBe(112);
     expect(storageBytes).toEqual(uniformBytes);
     const kindWord = rawU32[16] ?? 0;
     expect(kindWord & DIRECT_LIGHT_SLOT_KIND_MASK).toBe(DirectLightSlotKind.SPOT);

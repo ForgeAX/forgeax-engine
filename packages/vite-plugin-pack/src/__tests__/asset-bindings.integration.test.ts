@@ -3,7 +3,7 @@ import {
   type AssetBindingCatalog,
   assetBindingDeclarationSource,
   assetBindingModuleSource,
-} from '../build/asset-bindings.js';
+} from '../plugin-pack.js';
 
 describe('asset binding projections', () => {
   it('projects one literal virtual module from the author inventory', () => {

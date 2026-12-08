@@ -1,7 +1,7 @@
 // reflection.ts — strict shader-reflection/3 reader and derived-interface check.
 
 import {
-  parseReflectionWire,
+  parseReflectionWithBindings,
   type ShaderReflection,
   type ShaderReflectionBoundGlobal,
   type ShaderReflectionMember,
@@ -35,11 +35,7 @@ export interface ParsedReflection {
 }
 
 export function parseReflection(json: string): ParsedReflection {
-  const wire = parseReflectionWire(json);
-  const parsed = JSON.parse(json) as { bindings?: unknown };
-  const bindings = Array.isArray(parsed.bindings)
-    ? (parsed.bindings as readonly BindGroupLayoutDescriptor[])
-    : [];
+  const { wire, bindings } = parseReflectionWithBindings(json);
   return {
     bindings,
     uvSetCount: wire.uvSetCount,

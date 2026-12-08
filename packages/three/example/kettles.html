@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Kettle reflections · ForgeaX</title>
+<style>
+  :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #181715; color: #f1ede6; }
+  body { max-width: 1200px; margin: 32px auto; padding: 0 24px 32px; }
+  a { color: #e4bd8d; text-underline-offset: .22em; }
+  h1 { margin: 16px 0 20px; font-size: clamp(28px, 5vw, 48px); letter-spacing: -.045em; }
+  .toolbar, .measurements { display: flex; align-items: end; gap: 14px 22px; flex-wrap: wrap; }
+  label { display: grid; gap: 6px; }
+  select, button { font: inherit; color: inherit; background: #28241f; border: 1px solid #564738; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
+  button[aria-pressed=true] { color: #241b13; background: #dcb58a; border-color: #dcb58a; }
+  .views { display: flex; gap: 6px; }
+  .measures { color: #d3c5b8; font-variant-numeric: tabular-nums; }
+  .help, #status { color: #c1b4a8; font-size: 14px; }
+  .samples { display: grid; grid-template-columns: 1fr 1fr; text-align: center; font-size: 14px; margin: 10px 0; color: #e9dbc9; }
+  .viewport { background: #23201e; border: 1px solid #453a31; border-radius: 12px; overflow: hidden; }
+  canvas { width: 100%; height: auto; display: block; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .measurements { justify-content: space-between; margin: 16px 0; }
+  .help { margin-top: 24px; }
+  #status { min-height: 1.5em; margin-top: 12px; }
+  @media (max-width: 600px) { body { padding: 0 12px 24px; margin-top: 16px; } .toolbar { gap: 12px; } select, button { padding: 7px; } }
+</style>
+<nav><a href="./index.html">ForgeaX examples</a></nav>
+<h1>Kettle reflections</h1>
+<div class="toolbar">
+  <label>Kettle<select id="kettle"><option value="stovetop">Round stovetop</option><option value="electric">Electric</option><option value="gooseneck">Gooseneck</option></select></label>
+  <label>Body finish<select id="finish"><option value="vertical">Vertical brushing</option><option value="circular">Circular brushing</option><option value="mirror">Mirror polish</option></select></label>
+  <label>Lighting<select id="lighting"><option value="grid">Window grid</option><option value="strip">Strip lights</option><option value="direct">Directional light</option><option value="inspection">Base inspection</option></select></label>
+  <div class="views" aria-label="Viewing angle">
+    <button type="button" data-angle="side" aria-pressed="true">Side</button>
+    <button type="button" data-angle="top" aria-pressed="false">Top</button>
+    <button type="button" data-angle="base" aria-pressed="false">Base</button>
+  </div>
+</div>
+<div class="samples"><span>Isotropic control</span><span id="sample-label">Vertical brushing</span></div>
+<div class="viewport"><canvas id="scene" width="1200" height="530" aria-label="Two identical kettles with different finishes. Drag to rotate."></canvas></div>
+<div class="measurements">
+  <span id="dimensions" class="measures"></span>
+  <button id="download" type="button">Download kettle GLB</button>
+</div>
+<p id="help" class="help">Drag to rotate both kettles. Geometry and roughness match. Use Mirror polish to see the shell warp the grid and Base to see radial highlights across the circular brushing.</p>
+<p id="status" role="status">Preparing the model and WebGPU…</p>
+<script type="module" src="./kettles.ts"></script>
+</html>

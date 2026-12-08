@@ -6,6 +6,7 @@ import { TreeFrame } from '../scene/frame-tree-list';
 import type { MaterialFrame } from '../scene/material-dispatch';
 import type { MeshFrame, MeshGeometry } from '../scene/mesh-frame';
 import { defaultMeshMaterial, effectiveMeshMaterials } from '../scene/mesh-materials';
+import { GPU_LOD_ROOT_SCREEN_SIZE } from '../scene/visibility/gpu-lod';
 import { StableRangeAllocator } from '../stable-range-allocator';
 import { type BatchGeometry, batchVertexLayout, captureBatchGeometry } from './batch-execution';
 import { captureMeshBatch } from './batch-key';
@@ -135,7 +136,10 @@ function meshDraws(source: MeshBatchSource, mesh: MeshGeometry): readonly Eligib
     mesh.lods === undefined || morph !== undefined
       ? undefined
       : Object.freeze({
-          coverages: Object.freeze([1, ...mesh.lods.map((level) => level.screenCoverage)]),
+          screenSizes: Object.freeze([
+            GPU_LOD_ROOT_SCREEN_SIZE,
+            ...mesh.lods.map((level) => level.screenSize),
+          ]),
           ...(mesh.lodHysteresis === undefined ? {} : { hysteresis: mesh.lodHysteresis }),
         });
   const draws = meshGeometryDraws(

@@ -1,7 +1,31 @@
 // @ts-nocheck — remaining legacy assertions are migrated separately.
 // biome-ignore-all lint/complexity/noUselessLoneBlockStatements: source test block isolation
+
+import { RhiNullCommandEncoder, RhiNullDevice, RhiNullQueue, rhi } from '@forgeax/engine-rhi-null';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createFullscreenPassResources } from '../../../render/src/assembly/webgpu-ready-passes';
+import { emptyEngineShaderModules } from '../../../render/src/assembly/webgpu-ready-shaders';
 import { selectSwapChainFormat } from '../../../render/src/render-system';
+
+function fxaaDevice() {
+  const device = new RhiNullDevice(
+    new RhiNullQueue(),
+    (bookkeeper, owner) => new RhiNullCommandEncoder(bookkeeper, owner),
+  );
+  const build = (modules, compile?) =>
+    createFullscreenPassResources(
+      device,
+      {
+        createRenderPipeline: (descriptor) => device.createRenderPipeline(descriptor),
+      },
+      new Map(),
+      modules,
+      'rgba8unorm',
+      (descriptor) => device.createBuffer(descriptor),
+      compile,
+    );
+  return { device, build };
+}
 
 afterEach(() => vi.restoreAllMocks());
 {
@@ -93,21 +117,17 @@ afterEach(() => vi.restoreAllMocks());
       expect(usage & 0x01).toBe(0x01); // COPY_SRC
     });
 
-    it('PipelineState contract: fxaaPipeline + fxaaBindGroupLayout + fxaaSampler exist as nullable RenderPipeline | BindGroupLayout | Sampler', () => {
-      // w7 already added these fields to PipelineState. This test asserts
-      // the field names and null-default contract.
-      const state: Record<string, unknown> = {
-        fxaaPipeline: null,
-        fxaaBindGroupLayout: null,
-        fxaaSampler: null,
-      };
-      expect('fxaaPipeline' in state).toBe(true);
-      expect('fxaaBindGroupLayout' in state).toBe(true);
-      expect('fxaaSampler' in state).toBe(true);
-      // All defaults are null or 0.
-      expect(state.fxaaPipeline).toBeNull();
-      expect(state.fxaaBindGroupLayout).toBeNull();
-      expect(state.fxaaSampler).toBeNull();
+    it('publishes the eager FXAA pipeline, layout and sampler as one stable resource', async () => {
+      const { device, build } = fxaaDevice();
+      const shader = (await rhi.createShaderModule(device, { code: 'fxaa-test' })).unwrap();
+      const createPipeline = vi.spyOn(device, 'createRenderPipeline');
+      const state = build({ ...emptyEngineShaderModules(), fxaa: shader });
+      expect(createPipeline).toHaveBeenCalledTimes(1);
+      const pass = state.getFxaaResources();
+      expect(pass.fxaaPipeline).toBe(createPipeline.mock.results[0].value.value);
+      expect(pass.fxaaBindGroupLayout).toBeDefined();
+      expect(pass.fxaaSampler).toBeDefined();
+      expect(state.getFxaaResources()).toBe(pass);
     });
 
     it('D-3: graph-owned LDR target format derives from swap-chain storage truth', () => {
@@ -164,29 +184,36 @@ afterEach(() => vi.restoreAllMocks());
       expect(expected).toContain('rgb2luma');
     });
 
-    it('when fxaaEntry not found in manifest, fxaa fields remain null (no crash, no error)', () => {
-      // D-5: when the manifest has no rgb2luma marker, buildReadyWebGPU
-      // does NOT throw. Instead all fxaa fields stay null, and the record
-      // stage skips the FXAA pass (gate on fxaaPipeline === null).
-      const state: Record<string, unknown> = {
-        fxaaPipeline: null,
-        fxaaBindGroupLayout: null,
-        fxaaSampler: null,
-      };
-      expect(state.fxaaPipeline).toBeNull();
-      expect(state.fxaaBindGroupLayout).toBeNull();
-      expect(state.fxaaSampler).toBeNull();
+    it('keeps an absent FXAA program unallocated and unavailable to recording', () => {
+      const { device, build } = fxaaDevice();
+      const pipeline = vi.spyOn(device, 'createRenderPipeline');
+      const layout = vi.spyOn(device, 'createBindGroupLayout');
+      const sampler = vi.spyOn(device, 'createSampler');
+      const state = build(emptyEngineShaderModules());
+      expect(state.getFxaaResources).toBeUndefined();
+      expect(pipeline).not.toHaveBeenCalled();
+      expect(layout).not.toHaveBeenCalled();
+      expect(sampler).not.toHaveBeenCalled();
     });
 
-    it('when pipeline construction fails, PipelineState fxaaPipeline stays null', () => {
-      // After a failed createRenderPipeline call, the fxaaPipeline field
-      // must remain null so the record stage skips the FXAA pass gracefully
-      // (charter P9 graceful degradation).
-      const state: Record<string, unknown> = {
-        fxaaPipeline: null,
-      };
-      expect(state.fxaaPipeline).toBeNull();
-      // The null state is the safe default — no partial pipeline is leaked.
+    it('retries a failed FXAA resource build without publishing a partial resource', async () => {
+      const { device, build } = fxaaDevice();
+      const shader = (await rhi.createShaderModule(device, { code: 'fxaa-test' })).unwrap();
+      const compile = vi.fn(() => shader);
+      const state = build(
+        { ...emptyEngineShaderModules(), fullscreenOnDemand: { fxaa: { wgsl: 'fxaa-test' } } },
+        compile,
+      );
+      vi.spyOn(device, 'createPipelineLayout').mockImplementationOnce(() => {
+        throw Error('FXAA layout refused');
+      });
+      expect(() => state.getFxaaResources()).toThrow();
+      const pass = state.getFxaaResources();
+      expect(pass.fxaaPipeline).toBeDefined();
+      expect(pass.fxaaBindGroupLayout).toBeDefined();
+      expect(pass.fxaaSampler).toBeDefined();
+      expect(compile).toHaveBeenCalledTimes(1);
+      expect(state.getFxaaResources()).toBe(pass);
     });
 
     it('error surfacing follows the same pattern as tonemap pipeline failure', () => {

@@ -1583,7 +1583,7 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
       const diffusion = manifest.materialShaders.find(
         (entry) => entry.identifier === 'forgeax::engine-subsurface-diffusion',
       );
-      expect(diffusion?.composedWgsl).toContain('cs_subsurface');
+      expect(diffusion?.composedWgsl).toContain('fs_subsurface');
 
       const standardPbr = manifest.materialShaders.find(
         (entry) => entry.identifier === 'forgeax::default-standard-pbr',
@@ -2470,7 +2470,14 @@ ${MINIMAL_WGSL.trim()}
     const url = (await import(/* @vite-ignore */ 'node:url')) as NodeUrl;
     const here = url.fileURLToPath(import.meta.url);
     const srcDir = path.resolve(path.dirname(here), '..', '..', '..', 'shader', 'src');
-    readSrc = (file: string) => fs.readFileSync(`${srcDir}/${file}`, 'utf8');
+    readSrc = (file: string) => {
+      if (file === 'default-standard-pbr-skin.wgsl') {
+        const base = fs.readFileSync(`${srcDir}/default-standard-pbr.wgsl`, 'utf8');
+        const variant = entries.defaultStandardPbrSkin.source;
+        return variant ?? base;
+      }
+      return fs.readFileSync(`${srcDir}/${file}`, 'utf8');
+    };
     const mod = (await import(/* @vite-ignore */ '@forgeax/engine-shader-compiler')) as {
       compileShader: CompileFn;
     };
@@ -2595,8 +2602,8 @@ ${MINIMAL_WGSL.trim()}
       expect(lightData).toMatchObject({
         resourceKind: 'storage-buffer',
         addressSpace: 'storage',
-        elementStride: 96,
-        span: 96,
+        elementStride: 112,
+        span: 112,
       });
       expect(lightData?.members?.map(({ name, offset, type }) => ({ name, offset, type }))).toEqual(
         [
@@ -2606,6 +2613,7 @@ ${MINIMAL_WGSL.trim()}
           { name: 'auxiliary', offset: 48, type: 'vec4<f32>' },
           { name: 'metadata', offset: 64, type: 'vec4<u32>' },
           { name: 'channels', offset: 80, type: 'vec4<u32>' },
+          { name: 'source', offset: 96, type: 'vec4<f32>' },
         ],
       );
       const clusterUniform = r.value.reflection.boundGlobals.find(

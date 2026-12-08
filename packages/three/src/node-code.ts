@@ -1,5 +1,3 @@
-// Actual r187 data fields and optional CPU inspection parameters; no runtime wrappers.
-
 import UpstreamMaterialReferenceNode from 'three/src/nodes/accessors/MaterialReferenceNode.js';
 import UpstreamCodeNode, { type CodeNodeInclude } from 'three/src/nodes/code/CodeNode.js';
 import UpstreamFunctionNode, {
@@ -9,23 +7,28 @@ import UpstreamAssignNode from 'three/src/nodes/core/AssignNode.js';
 import UpstreamAttributeNode from 'three/src/nodes/core/AttributeNode.js';
 import type Node from 'three/src/nodes/core/Node.js';
 import type NodeBuilder from 'three/src/nodes/core/NodeBuilder.js';
+import UpstreamInput from 'three/src/nodes/core/NodeFunctionInput.js';
+import UpstreamStackTrace from 'three/src/nodes/core/StackTrace.js';
 import UpstreamStructNode from 'three/src/nodes/core/StructNode.js';
 import type StructTypeNode from 'three/src/nodes/core/StructTypeNode.js';
 import type UniformGroupNode from 'three/src/nodes/core/UniformGroupNode.js';
+import type OriginalFunction from 'three/src/nodes/parsers/GLSLNodeFunction.js';
+import OriginalParser from 'three/src/nodes/parsers/GLSLNodeParser.js';
 import UpstreamOverloadingNode from 'three/src/nodes/utils/FunctionOverloadingNode.js';
 import type { Material } from 'three/src/Three.Core.js';
+import type { NodeConstructor } from './node-authoring';
+
+// Actual r187 data fields and optional CPU inspection parameters; no runtime wrappers.
 
 export interface StructNode extends Omit<UpstreamStructNode, 'values'> {
   structTypeNode: StructTypeNode;
   values: Node[] | Record<string, Node>;
 }
-export const StructNode = UpstreamStructNode as unknown as Omit<
+export const StructNode = UpstreamStructNode as unknown as NodeConstructor<
   typeof UpstreamStructNode,
-  'prototype'
-> & {
-  new (structTypeNode: StructTypeNode, values: Node[] | Record<string, Node>): StructNode;
-  readonly prototype: StructNode;
-};
+  StructNode,
+  [structTypeNode: StructTypeNode, values: Node[] | Record<string, Node>]
+>;
 export type AttributeNode = UpstreamAttributeNode & {
   getAttributeName(builder?: NodeBuilder): string;
 };
@@ -59,13 +62,11 @@ export interface FunctionOverloadingNode
   functionNodes: unknown[];
   parametersNodes: Node[];
 }
-export const FunctionOverloadingNode = UpstreamOverloadingNode as unknown as Omit<
+export const FunctionOverloadingNode = UpstreamOverloadingNode as unknown as NodeConstructor<
   typeof UpstreamOverloadingNode,
-  'prototype'
-> & {
-  new (functionNodes?: unknown[], ...parametersNodes: Node[]): FunctionOverloadingNode;
-  readonly prototype: FunctionOverloadingNode;
-};
+  FunctionOverloadingNode,
+  [functionNodes?: unknown[], ...parametersNodes: Node[]]
+>;
 
 export interface AssignNode extends UpstreamAssignNode {
   targetNode: Node;
@@ -98,3 +99,38 @@ export const MaterialReferenceNode = UpstreamMaterialReferenceNode as unknown as
   new (property: string, inputType: string, material?: Material | null): MaterialReferenceNode;
   readonly prototype: MaterialReferenceNode;
 };
+
+/** Actual r187 fields and nullable array count omitted by the pinned declarations. */
+export interface NodeFunctionInput extends Omit<UpstreamInput, 'isNodeFunctionInput'> {
+  type: string;
+  name: string;
+}
+export const NodeFunctionInput = UpstreamInput as unknown as {
+  readonly isNodeFunctionInput: true;
+  new (
+    type: string,
+    name: string,
+    count?: number | null,
+    qualifier?: string,
+    isConst?: boolean,
+  ): NodeFunctionInput;
+};
+
+export interface StackTrace extends UpstreamStackTrace {
+  getLocation(): string;
+  getError(message: string): string;
+}
+/** r187 calls split() on this input; its declared Error overload does not work. */
+export const StackTrace = UpstreamStackTrace as {
+  new (message?: string | null): StackTrace;
+};
+
+/** Parsed inputs have the same real fields as the public CPU input descriptor. */
+export interface GLSLNodeParser extends Omit<OriginalParser, 'parseFunction'> {
+  parseFunction(source: string): Omit<OriginalFunction, 'inputs'> & { inputs: NodeFunctionInput[] };
+}
+export const GLSLNodeParser = OriginalParser as unknown as NodeConstructor<
+  typeof OriginalParser,
+  GLSLNodeParser,
+  []
+>;

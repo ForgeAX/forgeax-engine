@@ -1,3 +1,4 @@
+import { brdfShaderImports } from '../../../../shader/src/__tests__/shader-library.fixture';
 // ibl-modules-compose.dawn.test.ts -- feat-20260520-skylight-ibl-cubemap M3 / t41.
 //
 // Cross-file composition test for the 6-module ibl-* family. Each module
@@ -70,7 +71,7 @@ describe('t41 (b) -- 6-module ibl-* family naga_oil composition', () => {
       ].join('\n');
       const composed = await composeShader(
         entry,
-        { 'forgeax_pbr::ibl_shared': shared, 'forgeax_pbr::brdf': readSourceSync('brdf.wgsl') },
+        { 'forgeax_pbr::ibl_shared': shared, ...brdfShaderImports },
         {},
       );
       expect(composed).toContain('hammersley');
@@ -101,7 +102,7 @@ describe('t41 (b) -- 6-module ibl-* family naga_oil composition', () => {
         entry,
         {
           'forgeax_pbr::ibl_shared': shared,
-          'forgeax_pbr::brdf': readSourceSync('brdf.wgsl'),
+          ...brdfShaderImports,
           'forgeax_pbr::ibl_irradiance': irradiance,
           'forgeax_pbr::pmrem': readSourceSync('ibl-pmrem.wgsl'),
         },
@@ -131,7 +132,7 @@ describe('t41 (b) -- 6-module ibl-* family naga_oil composition', () => {
         entry,
         {
           'forgeax_pbr::ibl_shared': shared,
-          'forgeax_pbr::brdf': readSourceSync('brdf.wgsl'),
+          ...brdfShaderImports,
           'forgeax_pbr::ibl_prefilter': prefilter,
           'forgeax_pbr::pmrem': readSourceSync('ibl-pmrem.wgsl'),
         },
@@ -165,7 +166,7 @@ describe('t41 (b) -- 6-module ibl-* family naga_oil composition', () => {
         entry,
         {
           'forgeax_pbr::ibl_shared': shared,
-          'forgeax_pbr::brdf': readSourceSync('brdf.wgsl'),
+          ...brdfShaderImports,
           'forgeax_pbr::ibl_sampling': sampling,
           'forgeax_pbr::pmrem': readSourceSync('ibl-pmrem.wgsl'),
         },
@@ -195,7 +196,7 @@ describe('t41 (b) -- 6-module ibl-* family naga_oil composition', () => {
         entry,
         {
           'forgeax_pbr::ibl_shared': shared,
-          'forgeax_pbr::brdf': readSourceSync('brdf.wgsl'),
+          ...brdfShaderImports,
           'forgeax_pbr::ibl_brdf_lut': brdfLut,
         },
         {},
@@ -223,7 +224,7 @@ describe('t41 (b) -- 6-module ibl-* family naga_oil composition', () => {
         entry,
         {
           'forgeax_pbr::ibl_shared': shared,
-          'forgeax_pbr::brdf': readSourceSync('brdf.wgsl'),
+          ...brdfShaderImports,
           'forgeax_pbr::ibl_equirect_to_cube': equirect,
         },
         {},

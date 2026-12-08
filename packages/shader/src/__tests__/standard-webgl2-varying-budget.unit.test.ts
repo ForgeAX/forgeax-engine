@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals.js';
 
-const shaderFiles = ['default-standard-pbr.wgsl', 'default-standard-pbr-skin.wgsl'] as const;
+const shaderFiles = ['default-standard-pbr.wgsl'] as const;
 
 describe('Standard WebGL2 inter-stage varying budget', () => {
   it.each(

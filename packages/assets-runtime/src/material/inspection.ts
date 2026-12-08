@@ -44,6 +44,7 @@ export interface MaterialRuntimeInfo {
   /** Present for the built-in Standard module; absent for custom materials. */
   readonly standard?: MaterialRuntimeStandardInfo;
   /** Root-published Surface model, when the material declares one. */
+  readonly domain?: import('@forgeax/engine-types').MaterialRootDomain;
   readonly surface?: MaterialSurfaceDeclaration;
   readonly status: 'Ready';
 }
@@ -145,6 +146,7 @@ export function inspectReady(ready: MaterialReady): MaterialRuntimeInfo {
     sourceClosure: ready.record.sourceClosure,
     parameterContract: ready.record.parameterContract,
     refs: ready.record.refs,
+    ...(ready.record.resolved.domain === undefined ? {} : { domain: ready.record.resolved.domain }),
     ...(ready.record.resolved.surface === undefined
       ? {}
       : { surface: ready.record.resolved.surface }),
@@ -163,7 +165,7 @@ export function inspectMaterialRuntime(ready: MaterialReady): MaterialRuntimeInf
 export function inspectMaterialRuntime(input: MaterialRuntimeInput): MaterialRuntimeInspection;
 export function inspectMaterialRuntime(input: MaterialRuntimeInput): MaterialRuntimeInspection {
   if (input.status === 'Ready') return inspectReady(input);
-  if (input.status === 'Error') {
+  if (input.status === 'Error')
     return {
       materialGuid: input.error.detail.guid,
       readiness: 'failed',
@@ -172,8 +174,7 @@ export function inspectMaterialRuntime(input: MaterialRuntimeInput): MaterialRun
       preparationFailure: { ...input.error },
       status: 'Error',
     };
-  }
-  if (input.status === 'Pending') {
+  if (input.status === 'Pending')
     return {
       materialGuid: input.guid,
       readiness: 'pending',
@@ -181,7 +182,6 @@ export function inspectMaterialRuntime(input: MaterialRuntimeInput): MaterialRun
       reason: input.reason,
       status: 'Pending',
     };
-  }
   const lastKnownGood = inspectReady(input.ready);
   return {
     materialGuid: input.ready.record.materialGuid,

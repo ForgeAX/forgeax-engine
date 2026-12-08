@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GuidString } from '../schema.js';
+import { GuidString } from '../loader.js';
 
 describe('GuidString', () => {
   it('accepts UUID values used by scene assets', () => {

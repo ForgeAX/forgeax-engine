@@ -164,20 +164,22 @@ export function admitDirectResources(
 ): Result<boolean, GpuDrivenPreparationError> {
   let missing: GpuDrivenPreparationError | undefined;
   let usesSceneTable = false;
-  for (const batch of scene.plan.batches) {
+  scene.plan.batches.forEach((batch) => {
     const binding = batch.binding;
     if (binding === undefined) throw missingBatchExecution();
     const execution = executions.get(binding)?.forward;
     if (execution === undefined) throw missingBatchExecution();
-    if (execution.route === 'none') continue;
+    if (execution.route === 'none') return;
     missing ??= missingArtifactFor(execution, batch);
     materialAddressFor(materials, binding, execution);
-    if (execution.route !== 'gpu') continue;
+    if (execution.route !== 'gpu') return;
     geometryAddressFor(materials, binding, execution, scene.meshes?.get(binding.assetHandle));
+    // Every admitted task still joins its captured resource versions. The
+    // direct plan only needs to know whether any task consumes the scene table.
+    if (usesSceneTable || execution.artifact === undefined) return;
     const mesh = meshes.get(binding);
-    if (mesh !== undefined && execution.artifact !== undefined && meshSupportsBatch(mesh, batch))
-      usesSceneTable = true;
-  }
+    usesSceneTable = mesh !== undefined && meshSupportsBatch(mesh, batch);
+  });
   return missing === undefined ? ok(usesSceneTable) : err(missing);
 }
 
@@ -203,9 +205,7 @@ function sameRetainedRow(
     retained.execution === execution &&
     retained.renderState === renderState &&
     capturedGpuDrivenBatchKey(sourceBatch) !== undefined &&
-    retained.value.mesh === mesh &&
-    retained.value.meshContentEpoch === mesh?.contentEpoch &&
-    samePreparedBatchLod(retained.value.lod, sourceBatch, mesh)
+    sameCachedMesh(retained, sourceBatch, mesh)
   );
 }
 
@@ -812,9 +812,8 @@ function staleContribution(): GpuDrivenPreparationError {
 }
 
 function invalidContribution(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'one owned native resident contribution at its current index',
-    hint: 'prepare producer-owned resident tasks using the actual source-owner guard',
-  });
+  return RhiError.invalidDescriptor(
+    'one owned native resident contribution at its current index',
+    'prepare producer-owned resident tasks using the actual source-owner guard',
+  );
 }

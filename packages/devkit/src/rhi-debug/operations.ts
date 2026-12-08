@@ -6,12 +6,14 @@ import {
   type BufferRecords,
   bindingReadRequest,
   buildFrameModel,
+  createRhiDebugError,
   type DepthProjection,
   type DisplayOptions,
   decodeBufferRecords,
   decodeTape,
   depthImage,
   extractTile,
+  type FrameModel,
   type FrameSummary,
   type ImageLayout,
   type ImageStats,
@@ -19,12 +21,17 @@ import {
   imageStats,
   inspectBufferRecords,
   openReplay,
+  type PassSummary,
+  passLine,
   type ReadbackSubresource,
   type ReplayBackend,
   type ReplayReadbackResult,
   type ReplaySession,
+  type ResourceSummary,
   type RhiDebugError,
   readbackImage,
+  summarizeFrame,
+  summarizeResources,
   tapeDigest,
   toRgba8,
   type V7Tape,
@@ -37,12 +44,6 @@ import { ok, type Result } from '@forgeax/engine-types';
 import type { CommandError, CommandResult } from '../types.js';
 import { completeCommand, failCommand, rejectCommand } from '../types.js';
 import {
-  inspectStructure,
-  isStructuralInspect,
-  projectSummary,
-  type RhiPassesSummary,
-} from './offline-views.js';
-import {
   RHI_TIMING_OPTION_PROPERTIES,
   type RhiTimingInput,
   type RhiTimingOutput,
@@ -54,6 +55,18 @@ import type {
   TimestampQuantization,
 } from './timing-environment.js';
 import { runTimingOperation } from './timing-run.js';
+
+/** `rhi summary --passes`: one row per pass, without the per-work inventory. */
+export interface RhiPassesSummary {
+  readonly commandCount: number;
+  readonly passCount: number;
+  readonly resourceCount: number;
+  readonly unseededResources: FrameSummary['unseededResources'];
+  readonly passes: readonly PassSummary[];
+  readonly passLines: readonly string[];
+  readonly resources?: readonly ResourceSummary[];
+  readonly works?: undefined;
+}
 
 export const RHI_TAPE_ARTIFACT_KIND = 'rhi-tape' as const;
 
@@ -236,37 +249,29 @@ export interface RhiDebugOperationContext extends RhiTimingHostHooks {
   readonly writeFile?: (path: string, bytes: Uint8Array) => Promise<CommandResult<string>>;
 }
 
-export interface RhiDebugOperationHost extends RhiTimingHostHooks {
+export interface RhiDebugOperationHost extends Omit<RhiDebugOperationContext, 'captureFrame'> {
   readonly captureFrame: (
     input?: RhiCaptureInput,
   ) => Promise<Result<RhiCaptureFrameValue, RhiDebugError>>;
-  readonly readArtifact: (artifact: ArtifactRef) => Promise<CommandResult<Uint8Array>>;
-  readonly createReplayBackend?: (tape: V7Tape) => Promise<CommandResult<ReplayBackendLease>>;
-  readonly writeFile?: (path: string, bytes: Uint8Array) => Promise<CommandResult<string>>;
 }
 
 export function createRhiDebugOperationContext(
   host: RhiDebugOperationHost,
 ): RhiDebugOperationContext {
   return {
+    ...host,
     async captureFrame(input) {
       const captured = await host.captureFrame(input);
       if (!captured.ok) return captured;
+      const { digest, source, path, bytes } = captured.value;
       return ok({
         kind: RHI_TAPE_ARTIFACT_KIND,
-        digest: captured.value.digest,
-        source: captured.value.source ?? 'rhi.capture',
-        ...(captured.value.path === undefined ? {} : { path: captured.value.path }),
-        bytes: captured.value.bytes,
+        digest,
+        source: source ?? 'rhi.capture',
+        ...(path === undefined ? {} : { path }),
+        bytes,
       });
     },
-    readArtifact: host.readArtifact,
-    ...(host.createReplayBackend === undefined
-      ? {}
-      : { createReplayBackend: host.createReplayBackend }),
-    ...(host.writeFile === undefined ? {} : { writeFile: host.writeFile }),
-    ...(host.sampleHostLoad === undefined ? {} : { sampleHostLoad: host.sampleHostLoad }),
-    ...(host.buildIdentity === undefined ? {} : { buildIdentity: host.buildIdentity }),
   };
 }
 
@@ -284,17 +289,27 @@ export interface RhiDebugOperationManifest {
   readonly operations: readonly RhiDebugOperationDescriptor[];
 }
 
-const artifactRefSchema: ToolJsonSchema = {
-  type: 'object',
-  properties: {
-    kind: { type: 'string', enum: [RHI_TAPE_ARTIFACT_KIND] },
-    digest: { type: 'string' },
-    source: { type: 'string' },
-    path: { type: 'string' },
-  },
-  required: ['kind', 'digest', 'source'],
-  additionalProperties: false,
-};
+const STR = { type: 'string' } as const;
+const NUM = { type: 'number' } as const;
+const BOOL = { type: 'boolean' } as const;
+const OPEN_OBJ = { type: 'object', additionalProperties: true } as const;
+const intProp = (minimum: number, maximum?: number) =>
+  ({ type: 'integer', minimum, ...(maximum === undefined ? {} : { maximum }) }) as const;
+const strictObj = <const P extends Readonly<Record<string, ToolJsonSchema>>>(
+  properties: P,
+  required?: readonly (keyof P & string)[],
+) =>
+  ({
+    type: 'object',
+    properties,
+    ...(required === undefined ? {} : { required }),
+    additionalProperties: false,
+  }) as const;
+
+const artifactRefSchema: ToolJsonSchema = strictObj(
+  { kind: { type: 'string', enum: [RHI_TAPE_ARTIFACT_KIND] }, digest: STR, source: STR, path: STR },
+  ['kind', 'digest', 'source'],
+);
 
 function artifactSchema<
   const Fields extends Readonly<Record<string, ToolJsonSchema>>,
@@ -308,67 +323,40 @@ function artifactSchema<
   } as const;
 }
 
-const summaryOutputSchema = artifactSchema(
-  { summary: { type: 'object', additionalProperties: true } },
-  ['summary'],
-);
-
-const inspectOutputSchema = artifactSchema(
+const recordLayoutSchema: ToolJsonSchema = strictObj(
   {
-    inspection: { type: 'object', additionalProperties: true },
-    bufferRecords: { type: 'object', additionalProperties: true },
-  },
-  ['inspection'],
-);
-
-const recordLayoutSchema: ToolJsonSchema = {
-  type: 'object',
-  properties: {
-    stride: { type: 'integer', minimum: 4, maximum: 65536 },
+    stride: intProp(4, 65536),
     fields: {
       type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          name: { type: 'string' },
-          offset: { type: 'integer', minimum: 0 },
+      items: strictObj(
+        {
+          name: STR,
+          offset: intProp(0),
           type: { type: 'string', enum: ['f32', 'u32', 'i32', 'f16'] },
-          components: { type: 'integer', minimum: 1, maximum: 4 },
+          components: intProp(1, 4),
         },
-        required: ['name', 'offset', 'type', 'components'],
-        additionalProperties: false,
-      },
+        ['name', 'offset', 'type', 'components'],
+      ),
     },
   },
-  required: ['stride', 'fields'],
-  additionalProperties: false,
-};
+  ['stride', 'fields'],
+);
 
-const recordsSchema: ToolJsonSchema = {
-  type: 'object',
-  properties: {
-    layout: recordLayoutSchema,
-    first: { type: 'integer', minimum: 0 },
-    count: { type: 'integer', minimum: 1, maximum: 4096 },
-  },
-  required: ['layout', 'first', 'count'],
-  additionalProperties: false,
-};
+const recordSliceProps = {
+  layout: recordLayoutSchema,
+  first: intProp(0),
+  count: intProp(1, 4096),
+} as const;
 
 export const RHI_INSPECT_INPUT_SCHEMA = artifactSchema(
   {
-    workIndex: { type: 'integer', minimum: 0 },
-    buffer: {
-      type: 'object',
-      properties: {
-        resourceId: { type: 'string' },
-        first: { type: 'integer', minimum: 0 },
-        count: { type: 'integer', minimum: 1, maximum: 4096 },
-        layout: recordLayoutSchema,
-      },
-      required: ['resourceId', 'layout', 'first', 'count'],
-      additionalProperties: false,
-    },
+    workIndex: intProp(0),
+    buffer: strictObj({ resourceId: STR, ...recordSliceProps }, [
+      'resourceId',
+      'layout',
+      'first',
+      'count',
+    ]),
     fields: {
       type: 'array',
       items: { type: 'string', enum: ['bindings', 'pipeline', 'pixels', 'outputs'] },
@@ -377,51 +365,39 @@ export const RHI_INSPECT_INPUT_SCHEMA = artifactSchema(
   ['workIndex'],
 );
 
-const readImageSchema: ToolJsonSchema = {
-  type: 'object',
-  properties: {
-    format: { type: 'string' },
-    width: { type: 'integer', minimum: 1 },
-    height: { type: 'integer', minimum: 1 },
-    offset: { type: 'integer', minimum: 0 },
-    bytesPerRow: { type: 'integer', minimum: 1 },
-    tile: {
-      type: 'object',
-      properties: {
-        tileWidth: { type: 'integer', minimum: 1 },
-        tileHeight: { type: 'integer', minimum: 1 },
-        index: { type: 'integer', minimum: 0 },
-        border: { type: 'integer', minimum: 0 },
-        columns: { type: 'integer', minimum: 1 },
-      },
-      required: ['tileWidth', 'tileHeight', 'index'],
-      additionalProperties: false,
+const readImageSchema: ToolJsonSchema = strictObj({
+  format: STR,
+  width: intProp(1),
+  height: intProp(1),
+  offset: intProp(0),
+  bytesPerRow: intProp(1),
+  tile: strictObj(
+    {
+      tileWidth: intProp(1),
+      tileHeight: intProp(1),
+      index: intProp(0),
+      border: intProp(0),
+      columns: intProp(1),
     },
-    exposure: { type: 'number' },
-    range: {
-      type: ['array', 'string'],
-      items: { type: 'number' },
-      minItems: 2,
-      maxItems: 2,
-      description: "[min, max] or 'auto' for the finite RGB range",
-    },
-    depth: {
-      type: ['boolean', 'object'],
-      properties: {
-        near: { type: 'number' },
-        far: { type: 'number' },
-        reverseZ: { type: 'boolean' },
-        orthographic: { type: 'boolean' },
-      },
-      additionalProperties: false,
-      description:
-        'true for raw grey depth, or {near,far,reverseZ?,orthographic?} for view distance',
-    },
-    tonemap: { type: 'string', enum: ['clamp', 'reinhard'] },
-    png: { type: 'string' },
+    ['tileWidth', 'tileHeight', 'index'],
+  ),
+  exposure: NUM,
+  range: {
+    type: ['array', 'string'],
+    items: NUM,
+    minItems: 2,
+    maxItems: 2,
+    description: "[min, max] or 'auto' for the finite RGB range",
   },
-  additionalProperties: false,
-};
+  depth: {
+    type: ['boolean', 'object'],
+    properties: { near: NUM, far: NUM, reverseZ: BOOL, orthographic: BOOL },
+    additionalProperties: false,
+    description: 'true for raw grey depth, or {near,far,reverseZ?,orthographic?} for view distance',
+  },
+  tonemap: { type: 'string', enum: ['clamp', 'reinhard'] },
+  png: STR,
+});
 
 export const RHI_READ_INPUT_SCHEMA = artifactSchema(
   {
@@ -429,27 +405,15 @@ export const RHI_READ_INPUT_SCHEMA = artifactSchema(
       type: 'array',
       minItems: 1,
       maxItems: RHI_READ_LIMIT,
-      items: {
-        type: 'object',
-        properties: {
-          resourceId: { type: 'string' },
-          binding: {
-            type: 'object',
-            properties: {
-              group: { type: 'integer', minimum: 0 },
-              binding: { type: 'integer', minimum: 0 },
-            },
-            required: ['group', 'binding'],
-            additionalProperties: false,
-          },
-          output: { type: 'string' },
-          workIndex: { type: 'integer', minimum: 0 },
-          subresource: { type: 'object', additionalProperties: true },
-          records: recordsSchema,
-          image: readImageSchema,
-        },
-        additionalProperties: false,
-      },
+      items: strictObj({
+        resourceId: STR,
+        binding: strictObj({ group: intProp(0), binding: intProp(0) }, ['group', 'binding']),
+        output: STR,
+        workIndex: intProp(0),
+        subresource: OPEN_OBJ,
+        records: strictObj(recordSliceProps, ['layout', 'first', 'count']),
+        image: readImageSchema,
+      }),
     },
   },
   ['reads'],
@@ -471,11 +435,7 @@ export const RHI_DEBUG_OPERATION_MANIFEST: RhiDebugOperationManifest = {
     {
       name: 'rhi.capture',
       summary: 'Capture the next frame and return one rhi-tape ArtifactRef.',
-      inputSchema: {
-        type: 'object',
-        properties: {},
-        additionalProperties: false,
-      },
+      inputSchema: strictObj({}),
       outputSchema: artifactRefSchema,
       recoveryCodes: [
         'capture-unavailable',
@@ -488,8 +448,8 @@ export const RHI_DEBUG_OPERATION_MANIFEST: RhiDebugOperationManifest = {
       name: 'rhi.summary',
       summary:
         'List passes (labels, targets, work and pipeline counts), work indices, pipeline entry points, and missing initial contents from one tape. No GPU or replay needed.',
-      inputSchema: artifactSchema({ passes: { type: 'boolean' }, label: { type: 'string' } }, []),
-      outputSchema: summaryOutputSchema,
+      inputSchema: artifactSchema({ passes: BOOL, label: STR }, []),
+      outputSchema: artifactSchema({ summary: OPEN_OBJ }, ['summary']),
       recoveryCodes: tapeRecovery,
     },
     {
@@ -497,7 +457,9 @@ export const RHI_DEBUG_OPERATION_MANIFEST: RhiDebugOperationManifest = {
       summary:
         'Inspect a workIndex: pipeline and bindings with access read from the tape alone; pixels, every color/depth/storage output it wrote and buffer records replay the ArtifactRef first.',
       inputSchema: RHI_INSPECT_INPUT_SCHEMA,
-      outputSchema: inspectOutputSchema,
+      outputSchema: artifactSchema({ inspection: OPEN_OBJ, bufferRecords: OPEN_OBJ }, [
+        'inspection',
+      ]),
       recoveryCodes: [...replayRecovery, 'readback-unsupported'],
     },
     {
@@ -505,10 +467,7 @@ export const RHI_DEBUG_OPERATION_MANIFEST: RhiDebugOperationManifest = {
       summary:
         'Replay one ArtifactRef once and read up to 64 resources, bindings or named work outputs at work indices as bytes, typed records, image stats, linearized depth, atlas tiles and PNGs.',
       inputSchema: RHI_READ_INPUT_SCHEMA,
-      outputSchema: artifactSchema(
-        { reads: { type: 'array', items: { type: 'object', additionalProperties: true } } },
-        ['reads'],
-      ),
+      outputSchema: artifactSchema({ reads: { type: 'array', items: OPEN_OBJ } }, ['reads']),
       recoveryCodes: [
         ...replayRecovery,
         'readback-unsupported',
@@ -526,14 +485,14 @@ export const RHI_DEBUG_OPERATION_MANIFEST: RhiDebugOperationManifest = {
       ),
       outputSchema: artifactSchema(
         {
-          valid: { type: 'boolean' },
-          invalidReasons: { type: 'array', items: { type: 'string' } },
-          preflight: { type: 'object', additionalProperties: true },
-          environment: { type: 'object', additionalProperties: true },
-          timing: { type: 'object', additionalProperties: true },
-          benchmark: { type: 'object', additionalProperties: true },
+          valid: BOOL,
+          invalidReasons: { type: 'array', items: STR },
+          preflight: OPEN_OBJ,
+          environment: OPEN_OBJ,
+          timing: OPEN_OBJ,
+          benchmark: OPEN_OBJ,
           baseline: artifactRefSchema,
-          comparison: { type: 'object', additionalProperties: true },
+          comparison: OPEN_OBJ,
         },
         ['valid', 'invalidReasons', 'preflight', 'environment'],
       ),
@@ -576,28 +535,20 @@ export function renderRhiDebugHelp(): string {
   ].join('\n');
 }
 
+const RHI_ERROR_RECOVERY: Record<string, (d: Record<string, unknown> | undefined) => string> = {
+  'tape-version-unsupported': (d) => `found ${d?.foundVersion}, expected ${d?.expectedVersion}`,
+  'replay-event-failed': (d) => `event ${d?.eventIndex} ${d?.kind} at ${d?.stage}`,
+  'replay-position-invalid': (d) => `requested ${d?.requested}, available ${d?.available}`,
+  'readback-unsupported': (d) => String(d?.reason ?? 'readback is unsupported'),
+  'tape-invalid': (d) => String(d?.cause ?? 'tape validation failed'),
+  'replay-capability-mismatch': (d) => String(d?.cause ?? 'capability mismatch'),
+  'readback-failed': (d) => String(d?.cause ?? 'readback failed'),
+};
+
 export function recoverRhiDebugError(error: RhiDebugError): string {
-  switch (error.code) {
-    case 'capture-unavailable':
-    case 'capture-busy':
-    case 'capture-snapshot-failed':
-    case 'capture-timeout':
-      return `${error.hint}: ${error.detail?.cause ?? 'capture failed'}`;
-    case 'tape-invalid':
-      return `${error.hint}: ${error.detail?.cause ?? 'tape validation failed'}`;
-    case 'tape-version-unsupported':
-      return `${error.hint}: found ${error.detail?.foundVersion}, expected ${error.detail?.expectedVersion}`;
-    case 'replay-capability-mismatch':
-      return `${error.hint}: ${error.detail?.cause ?? 'capability mismatch'}`;
-    case 'replay-event-failed':
-      return `${error.hint}: event ${error.detail?.eventIndex} ${error.detail?.kind} at ${error.detail?.stage}`;
-    case 'replay-position-invalid':
-      return `${error.hint}: requested ${error.detail?.requested}, available ${error.detail?.available}`;
-    case 'readback-failed':
-      return `${error.hint}: ${error.detail?.cause ?? 'readback failed'}`;
-    case 'readback-unsupported':
-      return `${error.hint}: ${error.detail?.reason ?? 'readback is unsupported'}`;
-  }
+  const raw = error.detail as unknown as Record<string, unknown> | undefined;
+  const detail = RHI_ERROR_RECOVERY[error.code]?.(raw) ?? String(raw?.cause ?? 'capture failed');
+  return `${error.hint}: ${detail}`;
 }
 
 function coreError(error: RhiDebugError): CommandError {
@@ -609,46 +560,116 @@ function coreError(error: RhiDebugError): CommandError {
   };
 }
 
-function validateArtifactRef(
-  value: unknown,
-):
-  | { readonly ok: true; readonly value: ArtifactRef }
-  | { readonly ok: false; readonly error: CommandError } {
-  if (value === null || typeof value !== 'object') {
+function validateArtifactRef(value: unknown): CommandResult<ArtifactRef> {
+  if (value === null || typeof value !== 'object')
     return failCommand(
       'artifact-ref-invalid',
       'an ArtifactRef object',
       'Pass the ArtifactRef returned by rhi.capture unchanged.',
     );
-  }
   const candidate = value as Record<string, unknown>;
-  if (candidate.kind !== RHI_TAPE_ARTIFACT_KIND) {
+  if (candidate.kind !== RHI_TAPE_ARTIFACT_KIND)
     return failCommand(
       'artifact-kind-invalid',
       `ArtifactRef.kind to equal ${RHI_TAPE_ARTIFACT_KIND}`,
       'Capture a new RHI tape and pass its ArtifactRef unchanged.',
       { kind: candidate.kind ?? null },
     );
-  }
-  if (typeof candidate.digest !== 'string' || candidate.digest.length === 0) {
+  if (typeof candidate.digest !== 'string' || candidate.digest.length === 0)
     return failCommand(
       'artifact-digest-invalid',
       'ArtifactRef.digest to be a non-empty digest',
       'Use the digest returned with the captured tape.',
     );
-  }
-  if (typeof candidate.source !== 'string' || candidate.source.length === 0) {
+  if (typeof candidate.source !== 'string' || candidate.source.length === 0)
     return failCommand(
       'artifact-source-invalid',
       'ArtifactRef.source to identify the producing operation',
       'Use the complete ArtifactRef returned by rhi.capture.',
     );
-  }
   return completeCommand({
     kind: RHI_TAPE_ARTIFACT_KIND,
     digest: candidate.digest,
     source: candidate.source,
     ...(typeof candidate.path === 'string' ? { path: candidate.path } : {}),
+  });
+}
+
+function passMatches(pass: PassSummary, pattern: RegExp): boolean {
+  const targets =
+    pass.depthTarget === null ? pass.colorTargets : [...pass.colorTargets, pass.depthTarget];
+  return [
+    pass.label,
+    ...pass.pipelines.map(({ label }) => label),
+    ...targets.map((target) => target.label),
+  ].some((label) => label !== null && pattern.test(label));
+}
+
+function projectSummary(
+  model: FrameModel,
+  options: { readonly passes?: boolean; readonly label?: string },
+): CommandResult<FrameSummary | RhiPassesSummary> {
+  const summary = summarizeFrame(model);
+  if (options.passes !== true && options.label === undefined) return { ok: true, value: summary };
+  let pattern: RegExp | undefined;
+  if (options.label !== undefined) {
+    try {
+      pattern = new RegExp(options.label);
+    } catch {
+      return failCommand(
+        'label-invalid',
+        'label to be a valid regular expression',
+        'Pass a JavaScript regular expression source such as "planar|reflection".',
+        { label: options.label },
+      );
+    }
+  }
+  const passes =
+    pattern === undefined ? summary.passes : summary.passes.filter((p) => passMatches(p, pattern));
+  const { works: _works, passes: _passes, ...counts } = summary;
+  return completeCommand({
+    ...counts,
+    passes,
+    passLines: passes.map(passLine),
+    ...(pattern === undefined ? {} : { resources: summarizeResources(model, pattern) }),
+  });
+}
+
+function isStructuralInspect(fields: readonly InspectField[] | undefined): boolean {
+  return (fields ?? ['pipeline', 'bindings']).every((f) => f === 'pipeline' || f === 'bindings');
+}
+
+function inspectStructure(
+  model: FrameModel,
+  workIndex: number,
+  fields: readonly InspectField[] | undefined,
+): CommandResult<WorkInspection> {
+  const work = model.works[workIndex];
+  if (work === undefined) {
+    const error = createRhiDebugError('replay-position-invalid', {
+      requested: workIndex,
+      available: model.works.length,
+    });
+    return rejectCommand(coreError(error));
+  }
+  const wanted = fields ?? ['pipeline', 'bindings'];
+  return completeCommand({
+    workIndex: work.workIndex,
+    eventIndex: work.eventIndex,
+    passIndex: work.passIndex,
+    attachment: undefined,
+    ...(wanted.includes('pipeline') ? { pipeline: work.pipeline } : {}),
+    ...(wanted.includes('bindings')
+      ? {
+          bindings: work.bindings,
+          vertexBuffers: work.vertexBuffers,
+          indexBuffer: work.indexBuffer,
+          shaders: work.pipeline.shaders,
+          resourceIds: work.bindings
+            .map((binding) => binding.resourceId)
+            .filter((resourceId): resourceId is string => resourceId !== null),
+        }
+      : {}),
   });
 }
 
@@ -662,14 +683,13 @@ async function readTape(
   const bytes = await context.readArtifact(artifact);
   if (!bytes.ok) return bytes;
   const actual = tapeDigest(bytes.value);
-  if (actual !== artifact.digest) {
+  if (actual !== artifact.digest)
     return failCommand(
       'artifact-digest-mismatch',
       'the file bytes to match ArtifactRef.digest',
       'Use the original captured file or open this file by path to obtain its current digest.',
       { expected: artifact.digest, actual, path: artifact.path ?? null },
     );
-  }
   const decoded = decodeTape(bytes.value);
   return decoded.ok
     ? completeCommand({ artifact, tape: decoded.value, byteLength: bytes.value.byteLength })
@@ -740,14 +760,13 @@ async function runInspect(
   context: RhiDebugOperationContext,
   name: RhiDebugOperationName,
 ): Promise<CommandResult<RhiInspectOutput>> {
-  if (!Number.isInteger(inspectInput.workIndex) || inspectInput.workIndex < 0) {
+  if (!Number.isInteger(inspectInput.workIndex) || inspectInput.workIndex < 0)
     return failCommand(
       'work-index-invalid',
       'workIndex to be a non-negative integer',
       'Choose workIndex from the work inventory returned by rhi.summary.',
       { workIndex: inspectInput.workIndex },
     );
-  }
   if (inspectInput.buffer === undefined && isStructuralInspect(inspectInput.fields))
     return inspectOffline(inspectInput, context);
   const opened = await openTapeReplay(inspectInput.artifact, context, name);
@@ -807,13 +826,12 @@ async function openTapeReplay(
   const read = await readTape(artifact, context);
   if (!read.ok) return read;
   const { tape } = read.value;
-  if (context.createReplayBackend === undefined) {
+  if (context.createReplayBackend === undefined)
     return failCommand(
       'replay-backend-unavailable',
       'a fresh ReplayBackend factory',
       `Provide a fresh device and shader factory before running ${operation}.`,
     );
-  }
   const backend = await context.createReplayBackend(tape);
   if (!backend.ok) return backend;
   const lease = backend.value;
@@ -900,41 +918,39 @@ function readRequest(
   read: RhiReadRequest,
   works: ReturnType<typeof buildFrameModel>['works'],
 ): CommandResult<BatchReadRequest> {
-  const selectors = [read.resourceId, read.binding, read.output].filter((v) => v !== undefined);
-  if (selectors.length !== 1)
+  if ([read.resourceId, read.binding, read.output].filter((v) => v !== undefined).length !== 1)
     return { ok: false, error: readInvalid('name exactly one of resourceId, binding or output') };
-  if (read.output !== undefined) {
+  if (read.output !== undefined || read.binding !== undefined) {
     const work = read.workIndex === undefined ? undefined : works[read.workIndex];
     if (work === undefined)
       return {
         ok: false,
-        error: readInvalid('an output read needs a workIndex from rhi.summary.works'),
-      };
-    const outputs = workOutputs(work);
-    const output = outputs.find((candidate) => candidate.name === read.output);
-    if (output === undefined)
-      return rejectCommand(
-        readInvalid(
-          `work ${work.workIndex} has no output ${read.output}; it wrote ${
-            outputs.map((candidate) => candidate.name).join(', ') || 'nothing'
-          }`,
+        error: readInvalid(
+          `a${read.output !== undefined ? 'n output' : ' binding'} read needs a workIndex from rhi.summary.works`,
         ),
-      );
-    return recordWindow(read, output.request);
-  }
-  if (read.binding !== undefined) {
-    const work = read.workIndex === undefined ? undefined : works[read.workIndex];
-    if (work === undefined)
-      return {
-        ok: false,
-        error: readInvalid('a binding read needs a workIndex from rhi.summary.works'),
       };
-    const request = bindingReadRequest(work, read.binding.group, read.binding.binding);
-    if (!request.ok) return { ok: false, error: coreError(request.error) };
-    return recordWindow(read, request.value);
+    if (read.output !== undefined) {
+      const outputs = workOutputs(work);
+      const output = outputs.find((candidate) => candidate.name === read.output);
+      if (output === undefined)
+        return rejectCommand(
+          readInvalid(
+            `work ${work.workIndex} has no output ${read.output}; it wrote ${
+              outputs.map((candidate) => candidate.name).join(', ') || 'nothing'
+            }`,
+          ),
+        );
+      return recordWindow(read, output.request);
+    }
+    if (read.binding !== undefined) {
+      const request = bindingReadRequest(work, read.binding.group, read.binding.binding);
+      return request.ok
+        ? recordWindow(read, request.value)
+        : { ok: false, error: coreError(request.error) };
+    }
   }
   return recordWindow(read, {
-    resourceId: read.resourceId as string,
+    resourceId: read.resourceId ?? '',
     ...(read.workIndex === undefined ? {} : { workIndex: read.workIndex }),
   });
 }

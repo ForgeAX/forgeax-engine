@@ -4,7 +4,7 @@ import { RendererOperationError } from '../errors/render';
 import { pointsLinesRowKey, StandardPointsLinesOwner } from '../points-lines/standard-owner';
 import type { PointsLinesPreparedRows, RenderSystemInternals } from '../record/render-context';
 import { renderSubmission, renderWorldFor } from './render-world';
-import { readViewState } from './view-field';
+import { attachViewState, readViewState } from './view-field';
 
 /** The view's Points/Lines preparation cache; it lives and dies with the view entity. */
 export const ViewPointsLines = defineComponent('ViewPointsLines', {
@@ -20,8 +20,9 @@ export function adoptViewPointsLines(
   const existing = viewPointsLines(world, entity);
   if (existing !== undefined) return existing;
   const owner = new StandardPointsLinesOwner(internals);
-  const state = world.allocUniqueRef('StandardPointsLinesOwner', owner, () => owner.dispose());
-  world.addComponent(entity, { component: ViewPointsLines, data: { state } }).unwrap();
+  attachViewState(world, entity, ViewPointsLines, owner, 'StandardPointsLinesOwner', () =>
+    owner.dispose(),
+  );
   return owner;
 }
 

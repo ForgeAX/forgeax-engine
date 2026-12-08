@@ -17,8 +17,18 @@ import type {
 } from '@forgeax/engine-rhi';
 import { SKY_SH_WGSL } from '@forgeax/engine-shader';
 import { shaderSourceDescriptor } from '@forgeax/engine-types';
+import {
+  bgBuf,
+  bglBuf,
+  bglSamp,
+  bglTex,
+  bgSamp,
+  bgView,
+  createFullscreenRenderPipeline,
+  STAGE_C,
+  STAGE_F,
+} from '../assembly/bgl-helpers';
 import type { DeviceScope } from '../device/device-scope';
-import { GPU_SHADER_STAGE_COMPUTE, GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
 import {
   GPU_TEXTURE_USAGE_COPY_SRC,
   GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING,
@@ -76,9 +86,9 @@ const rasterByScope = new WeakMap<DeviceScope, RasterKernels>();
 
 function projectionBindings(visibility: number): BindGroupLayoutEntry[] {
   return [
-    { binding: 0, visibility, texture: { sampleType: 'float', viewDimension: 'cube' } },
-    { binding: 1, visibility, sampler: { type: 'filtering' } },
-    { binding: 2, visibility, buffer: { type: 'uniform', minBindingSize: 16 } },
+    bglTex(0, visibility, 'float', 'cube'),
+    bglSamp(1, visibility),
+    bglBuf(2, visibility, 'uniform', undefined, 16),
   ];
 }
 
@@ -114,58 +124,43 @@ function createLayout(device: RhiDevice, label: string, entries: BindGroupLayout
 }
 
 function createComputeKernels(device: RhiDevice, module: ShaderModule): ComputeKernels {
-  const visibility = GPU_SHADER_STAGE_COMPUTE;
-  const scratch: BindGroupLayoutEntry = {
-    binding: 4,
-    visibility,
-    buffer: { type: 'storage', minBindingSize: SKY_SH_BYTES * TILE_COUNT },
-  };
+  const scratch = bglBuf(4, STAGE_C, 'storage', undefined, SKY_SH_BYTES * TILE_COUNT);
   const make = (label: string, entryPoint: string, entries: BindGroupLayoutEntry[]) => {
     const { bindings, layout } = createLayout(device, label, entries);
     const pipeline = device
-      .createComputePipeline({
-        label,
-        layout,
-        compute: { module, entryPoint },
-      })
+      .createComputePipeline({ label, layout, compute: { module, entryPoint } })
       .unwrap();
     return { pipeline, bindings };
   };
   return {
     kind: 'compute',
     project: make('sky-sh-project', 'sky_sh_compute_project', [
-      ...projectionBindings(visibility),
+      ...projectionBindings(STAGE_C),
       scratch,
     ]),
     reduce: make('sky-sh-reduce', 'sky_sh_compute_reduce', [
       scratch,
-      { binding: 5, visibility, buffer: { type: 'storage', minBindingSize: SKY_SH_BYTES } },
+      bglBuf(5, STAGE_C, 'storage', undefined, SKY_SH_BYTES),
     ]),
   };
 }
 
 function createRasterKernels(device: RhiDevice, module: ShaderModule): RasterKernels {
-  const visibility = GPU_SHADER_STAGE_FRAGMENT;
-  const projection = createLayout(device, 'sky-sh-project', projectionBindings(visibility));
+  const projection = createLayout(device, 'sky-sh-project', projectionBindings(STAGE_F));
   const reduction = createLayout(device, 'sky-sh-reduce', [
-    {
-      binding: 3,
-      visibility,
-      texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-    },
+    bglTex(3, STAGE_F, 'unfilterable-float'),
   ]);
-  const make = (label: string, entryPoint: string, { bindings, layout }: typeof projection) => {
-    const pipeline = device
-      .createRenderPipeline({
-        label,
-        layout,
-        vertex: { module, entryPoint: 'sky_sh_fullscreen', buffers: [] },
-        fragment: { module, entryPoint, targets: [{ format: 'rgba32float' }] },
-        primitive: { topology: 'triangle-list' },
-      })
-      .unwrap();
-    return { pipeline, bindings };
-  };
+  const make = (label: string, entryPoint: string, { bindings, layout }: typeof projection) => ({
+    pipeline: createFullscreenRenderPipeline(device, {
+      label,
+      layout,
+      module,
+      vertexEntry: 'sky_sh_fullscreen',
+      fragmentEntry: entryPoint,
+      targets: [{ format: 'rgba32float' }],
+    }).unwrap(),
+    bindings,
+  });
   return {
     kind: 'raster',
     project: make('sky-sh-project', 'sky_sh_project', projection),
@@ -183,7 +178,7 @@ function buffer(device: RhiDevice, scope: DeviceScope, label: string, size: numb
 }
 
 export function bufferEntry(binding: number, buffer: Buffer): BindGroupEntry {
-  return { binding, resource: { kind: 'buffer', value: { buffer } } };
+  return bgBuf(binding, buffer);
 }
 
 export function group(
@@ -215,11 +210,7 @@ export function prepareSkyShProjection(
     GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
   );
   device.queue.writeBuffer(parameters, 0, new Uint32Array([Number(cameraCube), 0, 0, 0])).unwrap();
-  const inputs: BindGroupEntry[] = [
-    { binding: 0, resource: { kind: 'textureView', value: source } },
-    { binding: 1, resource: { kind: 'sampler', value: sampler } },
-    bufferEntry(2, parameters),
-  ];
+  const inputs: BindGroupEntry[] = [bgView(0, source), bgSamp(1, sampler), bgBuf(2, parameters)];
   const coefficients = buffer(
     device,
     scope,
@@ -304,13 +295,13 @@ function prepareRasterProjection(
       label: 'sky-sh-reduce-0',
       pipeline: kernels.reduce,
       target: reduced.view,
-      entries: [{ binding: 3, resource: { kind: 'textureView' as const, value: projected.view } }],
+      entries: [bgView(3, projected.view)],
     },
     {
       label: 'sky-sh-reduce-1',
       pipeline: kernels.finish,
       target: packed.view,
-      entries: [{ binding: 3, resource: { kind: 'textureView' as const, value: reduced.view } }],
+      entries: [bgView(3, reduced.view)],
     },
   ].map(({ entries, ...step }) => ({
     ...step,

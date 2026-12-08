@@ -1,9 +1,8 @@
-import type { World } from '@forgeax/engine-ecs';
-import { defineResource, defineSystem } from '@forgeax/engine-ecs';
+import { defineResource, type World } from '@forgeax/engine-ecs';
 import {
-  graphFacts,
   type LodObservationCapture,
   type LodObservationViewCapture,
+  viewBindingGeneration,
 } from '../assembly/lod-observation';
 import type { RenderSystemInternals } from '../record/render-context';
 import type { CameraSnapshot } from '../render-contract';
@@ -18,6 +17,7 @@ import {
   viewAccepted,
 } from './render-views';
 import { RenderCommit, renderSubmission } from './render-world';
+import { addSimpleSystem } from './view-field';
 import { ViewFrame, viewFrameOf } from './view-frame-systems';
 import { type ViewRecorderState, viewComposition } from './view-output-systems';
 import { recordContext } from './view-record-context';
@@ -74,15 +74,13 @@ function viewObservation(
 ): LodObservationViewCapture {
   const rendered = view.rendered;
   const inspection = rendered ? view.owner.lod.cell : undefined;
-  const graph = graphFacts(view.owner);
   return Object.freeze({
     viewKey: view.key,
     entityKey: view.camera,
     eye: view.eye,
     attachmentId: inspection?.view.attachmentId ?? (facts.attachment || 'none'),
     viewGeneration: facts.viewGeneration,
-    graphGeneration: graph.generation,
-    graphIncarnation: graph.incarnation,
+    graphGeneration: viewBindingGeneration(view.owner) ?? 0,
     state: rendered ? ('rendered' as const) : ('held' as const),
     owner: view.owner,
     viewRef: view,
@@ -98,7 +96,6 @@ function primaryObservationViews(
   world: World | undefined,
 ): readonly LodObservationViewCapture[] {
   const primaryInspection = owner.lod.cell;
-  const graph = graphFacts(owner);
   const camera =
     cameras.find((candidate) => candidate.entityKey === primaryInspection?.view.cameraEntity) ??
     cameras[0];
@@ -112,8 +109,7 @@ function primaryObservationViews(
       eye: undefined,
       attachmentId,
       viewGeneration: camera?.historyVersion ?? primaryInspection?.view.viewGeneration ?? 0,
-      graphGeneration: graph.generation,
-      graphIncarnation: graph.incarnation,
+      graphGeneration: viewBindingGeneration(owner) ?? 0,
       state: 'rendered',
       owner,
       viewRef: undefined,
@@ -186,36 +182,30 @@ export function registerLodObservationSystem(
 ): void {
   const state: LodObservationState = { capture: undefined, failure: undefined };
   world.insertResource<LodObservationState>(LodObservationKey, state);
-  world
-    .addSystem(
-      RenderCommit,
-      defineSystem({
-        commands: 'none',
-        name: RENDER_LOD_OBSERVATION_SYSTEM,
-        queries: [{ read: [RenderView, ViewRecorder, ViewSubmission], optional: [ViewFrame] }],
-        fn: (world) => {
-          const { accepted, frame } = renderSubmission(world);
-          if (!accepted || !world.hasResource(RenderViewInput)) return;
-          const source = world.getResource(RenderViewInput);
-          let observed: ReturnType<typeof observedViews>;
-          try {
-            observed = observedViews(world, views, host, source);
-          } catch {
-            observed = 'view-state-unavailable';
-          }
-          if (typeof observed === 'string') {
-            state.failure = { code: observed, frame };
-            return;
-          }
-          state.failure = undefined;
-          state.capture = Object.freeze({
-            frameId: host.internals.observationFrameId ?? 0,
-            deviceGeneration: recordContext(host.internals).deviceScope.generation,
-            views: Object.freeze(observed),
-            source: captureSource(source),
-          });
-        },
-      }),
-    )
-    .unwrap();
+  addSimpleSystem(world, RenderCommit, {
+    name: RENDER_LOD_OBSERVATION_SYSTEM,
+    queries: [{ read: [RenderView, ViewRecorder, ViewSubmission], optional: [ViewFrame] }],
+    fn: (world) => {
+      const { accepted, frame } = renderSubmission(world);
+      if (!accepted || !world.hasResource(RenderViewInput)) return;
+      const source = world.getResource(RenderViewInput);
+      let observed: ReturnType<typeof observedViews>;
+      try {
+        observed = observedViews(world, views, host, source);
+      } catch {
+        observed = 'view-state-unavailable';
+      }
+      if (typeof observed === 'string') {
+        state.failure = { code: observed, frame };
+        return;
+      }
+      state.failure = undefined;
+      state.capture = Object.freeze({
+        frameId: host.internals.observationFrameId ?? 0,
+        deviceGeneration: recordContext(host.internals).deviceScope.generation,
+        views: Object.freeze(observed),
+        source: captureSource(source),
+      });
+    },
+  });
 }

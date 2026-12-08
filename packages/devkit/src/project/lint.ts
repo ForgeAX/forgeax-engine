@@ -115,7 +115,7 @@ function readerDiagnostic(error: {
             ].includes(key),
         )
       : undefined;
-  if (legacyField !== undefined) {
+  if (legacyField !== undefined)
     return {
       ruleId: 'project-legacy-field',
       ownerPath: `forge.json#${legacyField}`,
@@ -123,8 +123,7 @@ function readerDiagnostic(error: {
       hint: error.hint,
       detail: { field: legacyField, source: 'forge.json' },
     };
-  }
-  if (error.code === 'project-manifest-invalid') {
+  if (error.code === 'project-manifest-invalid')
     return {
       ruleId: 'project-schema-invalid',
       ownerPath: 'forge.json',
@@ -135,7 +134,6 @@ function readerDiagnostic(error: {
         ...(Array.isArray(error.detail.issues) ? { issues: error.detail.issues } : {}),
       },
     };
-  }
   const readerReason = typeof error.detail.reason === 'string' ? error.detail.reason : undefined;
   const readerOwner = readerReason?.includes('package.json') ? 'package.json' : 'forge.json';
   return {
@@ -185,13 +183,12 @@ export async function projectLintCommand(
   }
   const graph = await buildProjectOwnershipGraph(facts.value);
   const diagnostics = [...packageDiagnostics(facts.value.packageJson), ...graph.diagnostics];
-  if (diagnostics.length > 0) {
+  if (diagnostics.length > 0)
     return rejectCommand({
       code: 'project-lint-failed',
       expected: 'the project to have one explicit ownership path per executable capability',
       hint: 'Repair the reported owning Plugin path, realm, provider, or legacy field and rerun forgeax project lint.',
       detail: { root: facts.value.root, diagnostics },
     });
-  }
   return { ok: true, value: { root: facts.value.root, ...graph, diagnostics } };
 }

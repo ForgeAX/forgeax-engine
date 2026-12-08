@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { inspectMeshSubject } from '../domains/mesh.js';
-import { meshFixture } from '../kit/receipt.test-fixtures.js';
+import { meshFixture } from './receipt.test-fixtures.js';
 
 describe('mesh preview subject contract', () => {
   it('accepts a finite AABB, declared slot, and complete submesh coverage', () => {

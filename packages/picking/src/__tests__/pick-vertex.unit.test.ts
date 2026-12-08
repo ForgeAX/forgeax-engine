@@ -28,7 +28,7 @@ import { GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine
 
 import type { AssetHandle, VertexAttributeMap } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { PickError } from '../pick-errors';
+import { PickError } from '../pick-core';
 import { pickVertex, pickVertexOnEntity, type VertexHit } from '../pick-vertex';
 import { makeMockShaderRegistry } from './helpers/mock-shader-registry';
 

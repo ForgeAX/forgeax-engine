@@ -1,5 +1,5 @@
 import { projectPackageCatalog, sourceOverridesForOutput } from '@forgeax/engine-pack/build';
-import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
+import { PackageId } from '@forgeax/engine-pack/guid';
 import type {
   AssetPublicationEnvelope,
   ImportProduct,
@@ -7,7 +7,7 @@ import type {
 } from '@forgeax/engine-types';
 import { projectImportedAssetPayload } from './import-product.js';
 import type { DdcPack, RunImportMeta } from './import-runner.js';
-import { projectImportPack } from './pack-value.js';
+import { defined, guidKey, projectImportPack } from './pack-value.js';
 import type { PackBuildProduct } from './scriptable-pack.js';
 
 export function projectImportProductForBuild(
@@ -25,23 +25,20 @@ export function projectPackBuildCatalog(
 ): PackIndexEntry[] {
   const packageId = PackageId.format(packageIdentity);
   const stagedByGuid = new Map(
-    product.stagedOutputs.map((output) => [AssetGuid.format(output.guid).toLowerCase(), output]),
+    product.stagedOutputs.map((output) => [guidKey(output.guid), output]),
   );
   return projectPackageCatalog(
-    product.product.assets.map((asset, sourceIndex) => {
-      const staged = stagedByGuid.get(asset.guid.toLowerCase());
-      return {
-        guid: asset.guid,
-        kind: asset.kind,
-        sourcePath,
-        sourceIndex,
-        ...(staged?.sourceKey === undefined ? {} : { sourceKey: staged.sourceKey }),
-        refs: asset.refs.map((reference) => reference.guid),
-        execution: 'cooked' as const,
-        packageId,
-        provenance: { provider: 'pack-ts', version: '2.0.0' },
-      };
-    }),
+    product.product.assets.map((asset, sourceIndex) => ({
+      guid: asset.guid,
+      kind: asset.kind,
+      sourcePath,
+      sourceIndex,
+      ...defined({ sourceKey: stagedByGuid.get(asset.guid.toLowerCase())?.sourceKey }),
+      refs: asset.refs.map((reference) => reference.guid),
+      execution: 'cooked' as const,
+      packageId,
+      provenance: { provider: 'pack-ts', version: '2.0.0' },
+    })),
     packageUrl,
   );
 }
@@ -81,16 +78,11 @@ export function publishImportedCatalogRows(
   const published = meta && new Map<string, PackIndexEntry>();
   const fields = {
     ...publication.projection,
-    ...(packageUrl === undefined ? {} : { packageUrl }),
-    ...(sourcePath === undefined ? {} : { sourcePath }),
-    ...(publication.publication === undefined ? {} : { publication: publication.publication }),
-    ...(revision === undefined ? {} : { revision }),
+    ...defined({ packageUrl, sourcePath, publication: publication.publication, revision }),
   };
   for (const [index, entry] of entries.entries()) {
     const guid = entry.guid.toLowerCase();
     if (!selected.has(guid) || published?.has(guid)) continue;
-    const refs = outputRefs.get(guid);
-    const cookReceiptUrl = receiptUrls?.get(guid);
     let declared = entry;
     if (meta !== undefined) {
       const { sourceOverrides: _stale, ...rest } = entry;
@@ -102,15 +94,15 @@ export function publishImportedCatalogRows(
     const row: PackIndexEntry = {
       ...declared,
       ...fields,
-      ...(refs === undefined ? {} : { refs }),
-      ...(cookReceiptUrl === undefined ? {} : { cookReceiptUrl }),
+      ...defined({ refs: outputRefs.get(guid), cookReceiptUrl: receiptUrls?.get(guid) }),
     };
     entries[index] = row;
     published?.set(guid, row);
   }
-  if (!published) return [];
-  return guids.flatMap((guid) => {
-    const row = published.get(guid);
-    return row === undefined ? [] : [row];
-  });
+  return published
+    ? guids.flatMap((guid) => {
+        const row = published.get(guid);
+        return row ? [row] : [];
+      })
+    : [];
 }

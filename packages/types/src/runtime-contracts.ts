@@ -2,6 +2,15 @@
 // catalog/loader bridges, and the EngineMetrics protocol.  Kept as one leaf so
 // the public index remains a small, explicit barrel without duplicate values.
 
+import {
+  allUndefined,
+  isNonEmptyString,
+  isNonNegInt as isNonNegativeLayoutInteger,
+  isPosInt as isPositiveLayoutInteger,
+  isRecord as isReflectionRecord,
+  isUniqueValues,
+  alignUp as roundUpLayout,
+} from './_guards.js';
 import { isDeepFrozenJson } from './frozen-json.js';
 
 // === String literal enum re-exports (already exported by @webgpu/types; we only alias) ===
@@ -19,11 +28,7 @@ export type FilterMode = GPUFilterMode;
 export type AddressMode = GPUAddressMode;
 
 /** GPU primitive topology ('point-list' / 'line-list' / 'line-strip' / 'triangle-list' / 'triangle-strip'). */
-export {
-  isStripTopology,
-  isTriangleTopology,
-  type PrimitiveTopology,
-} from './primitive-topology.js';
+export * from './primitive-topology.js';
 
 // === Shader pipeline trio SSOT (feat-20260508-shader-pipeline-mvp) =================
 //
@@ -104,21 +109,20 @@ export type ShaderReflectionArraySize =
   | { readonly kind: 'pending'; readonly overrideId: number }
   | { readonly kind: 'dynamic' };
 
-export type ShaderReflectionTypeDescriptor =
+export type ShaderReflectionTypeDescriptor = {
+  readonly byteSize: number;
+  readonly alignment: number;
+} & (
   | {
       readonly kind: 'scalar' | 'atomic';
       readonly scalarKind: string;
       readonly width: number;
-      readonly byteSize: number;
-      readonly alignment: number;
     }
   | {
       readonly kind: 'vector';
       readonly scalarKind: string;
       readonly width: number;
       readonly components: number;
-      readonly byteSize: number;
-      readonly alignment: number;
     }
   | {
       readonly kind: 'matrix';
@@ -127,25 +131,20 @@ export type ShaderReflectionTypeDescriptor =
       readonly columns: number;
       readonly rows: number;
       readonly columnStride: number;
-      readonly byteSize: number;
-      readonly alignment: number;
     }
   | {
       readonly kind: 'array';
       readonly size: ShaderReflectionArraySize;
       readonly stride: number;
-      readonly byteSize: number;
-      readonly alignment: number;
       readonly element: ShaderReflectionTypeDescriptor;
     }
   | {
       readonly kind: 'struct';
       readonly name?: string;
       readonly span: number;
-      readonly byteSize: number;
-      readonly alignment: number;
       readonly members: readonly ShaderReflectionMember[];
-    };
+    }
+);
 
 export type ShaderResourceAccess = 'read-only' | 'write-only' | 'read-write';
 export type ShaderTextureClass = 'sampled' | 'storage' | 'external';
@@ -188,50 +187,30 @@ export interface ShaderReflection {
   readonly entryPoints?: readonly ShaderEntryPointReads[];
 }
 
+const REFLECTION_RESOURCE_ENUMS: Readonly<Record<string, readonly string[]>> = {
+  resourceAccess: ['read-only', 'write-only', 'read-write'],
+  textureClass: ['sampled', 'storage', 'external'],
+  sampleType: ['float', 'unfilterable-float', 'depth', 'sint', 'uint'],
+  viewDimension: ['1d', '2d', '2d-array', '3d', 'cube', 'cube-array'],
+  samplerType: ['filtering', 'non-filtering', 'comparison'],
+};
+const IMAGE_FACT_KEYS = [
+  'textureClass',
+  'sampleType',
+  'viewDimension',
+  'multisampled',
+  'storageFormat',
+] as const;
+const RESOURCE_FACT_KEYS = ['resourceAccess', ...IMAGE_FACT_KEYS, 'samplerType'] as const;
+
 function isReflectionResourceMetadataValid(global: Record<string, unknown>): boolean {
-  if (
-    (global.resourceAccess !== undefined &&
-      !['read-only', 'write-only', 'read-write'].includes(String(global.resourceAccess))) ||
-    (global.textureClass !== undefined &&
-      !['sampled', 'storage', 'external'].includes(String(global.textureClass))) ||
-    (global.sampleType !== undefined &&
-      !['float', 'unfilterable-float', 'depth', 'sint', 'uint'].includes(
-        String(global.sampleType),
-      )) ||
-    (global.viewDimension !== undefined &&
-      !['1d', '2d', '2d-array', '3d', 'cube', 'cube-array'].includes(
-        String(global.viewDimension),
-      )) ||
-    (global.multisampled !== undefined && typeof global.multisampled !== 'boolean') ||
-    (global.storageFormat !== undefined &&
-      (typeof global.storageFormat !== 'string' || global.storageFormat.length === 0)) ||
-    (global.samplerType !== undefined &&
-      !['filtering', 'non-filtering', 'comparison'].includes(String(global.samplerType)))
-  )
-    return false;
-  return true;
-}
-
-function hasNoImageFacts(global: Record<string, unknown>): boolean {
+  for (const [key, allowed] of Object.entries(REFLECTION_RESOURCE_ENUMS)) {
+    if (global[key] !== undefined && !allowed.includes(String(global[key]))) return false;
+  }
   return (
-    global.textureClass === undefined &&
-    global.sampleType === undefined &&
-    global.viewDimension === undefined &&
-    global.multisampled === undefined &&
-    global.storageFormat === undefined
+    (global.multisampled === undefined || typeof global.multisampled === 'boolean') &&
+    (global.storageFormat === undefined || isNonEmptyString(global.storageFormat))
   );
-}
-
-function hasNoResourceFacts(global: Record<string, unknown>): boolean {
-  return [
-    global.resourceAccess,
-    global.textureClass,
-    global.sampleType,
-    global.viewDimension,
-    global.multisampled,
-    global.storageFormat,
-    global.samplerType,
-  ].every((value) => value === undefined);
 }
 
 function isReflectionTextureResource(global: Record<string, unknown>): boolean {
@@ -261,9 +240,7 @@ function isReflectionTextureResource(global: Record<string, unknown>): boolean {
       return (
         global.resourceAccess === 'read-only' &&
         global.viewDimension !== undefined &&
-        global.sampleType === undefined &&
-        global.multisampled === undefined &&
-        global.storageFormat === undefined
+        allUndefined(global, ['sampleType', 'multisampled', 'storageFormat'])
       );
     default:
       return false;
@@ -271,9 +248,9 @@ function isReflectionTextureResource(global: Record<string, unknown>): boolean {
 }
 
 function isShaderReflectionResourceFacts(global: Record<string, unknown>): boolean {
-  if (hasNoResourceFacts(global)) return true;
+  if (allUndefined(global, RESOURCE_FACT_KEYS)) return true;
   if (!isReflectionResourceMetadataValid(global)) return false;
-  const imageFactsAbsent = hasNoImageFacts(global);
+  const imageFactsAbsent = allUndefined(global, IMAGE_FACT_KEYS);
   switch (global.resourceKind) {
     case 'buffer':
       return (
@@ -312,24 +289,8 @@ const REFLECTION_SCALAR_KINDS: ReadonlySet<string> = new Set([
   'abstract-float',
 ]);
 
-function isReflectionRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isPositiveLayoutInteger(value: unknown): value is number {
-  return Number.isSafeInteger(value) && Number(value) > 0;
-}
-
-function isNonNegativeLayoutInteger(value: unknown): value is number {
-  return Number.isSafeInteger(value) && Number(value) >= 0;
-}
-
 function isPowerOfTwo(value: number): boolean {
   return Number.isInteger(Math.log2(value));
-}
-
-function roundUpLayout(value: number, alignment: number): number {
-  return Math.ceil(value / alignment) * alignment;
 }
 
 function isSafeLayoutProduct(left: number, right: number): boolean {
@@ -577,20 +538,6 @@ function sameReflectionValue(left: unknown, right: unknown): boolean {
   );
 }
 
-function sameReflectionMember(
-  left: ShaderReflectionMember,
-  right: ShaderReflectionMember,
-): boolean {
-  return (
-    left.name === right.name &&
-    left.type === right.type &&
-    left.offset === right.offset &&
-    left.size === right.size &&
-    left.alignment === right.alignment &&
-    sameReflectionValue(left.typeDescriptor, right.typeDescriptor)
-  );
-}
-
 function reflectedStructForBuffer(
   descriptor: ShaderReflectionTypeDescriptor,
 ): Extract<ShaderReflectionTypeDescriptor, { kind: 'struct' }> | undefined {
@@ -642,26 +589,24 @@ function isReflectionBufferMembersMatch(
   expected: readonly ShaderReflectionMember[],
   span: number,
 ): boolean {
-  if (!isReflectionMembers(actual, span, 0) || actual.length !== expected.length) return false;
-  return actual.every((candidate, index) => {
-    const member = expected[index];
-    return (
-      isReflectionMember(candidate, 0) &&
-      member !== undefined &&
-      sameReflectionMember(candidate, member)
-    );
-  });
+  return (
+    isReflectionMembers(actual, span, 0) &&
+    actual.length === expected.length &&
+    actual.every((candidate, index) => sameReflectionValue(candidate, expected[index]))
+  );
 }
 
+const BUFFER_LAYOUT_KEYS = [
+  'typeDescriptor',
+  'members',
+  'span',
+  'elementStride',
+  'elementType',
+  'arrayLength',
+] as const;
+
 function hasNoReflectionBufferLayout(global: Record<string, unknown>): boolean {
-  return (
-    global.typeDescriptor === undefined &&
-    global.members === undefined &&
-    global.span === undefined &&
-    global.elementStride === undefined &&
-    global.elementType === undefined &&
-    global.arrayLength === undefined
-  );
+  return allUndefined(global, BUFFER_LAYOUT_KEYS);
 }
 
 function isShaderReflectionBufferLayout(global: Record<string, unknown>): boolean {
@@ -723,24 +668,20 @@ export interface ShaderProgramContract {
 }
 
 function isShaderColorTarget(value: unknown): value is ShaderColorTargetContract {
-  if (!isReflectionRecord(value)) return false;
   return (
-    Number.isSafeInteger(value.location) &&
-    Number(value.location) >= 0 &&
-    typeof value.format === 'string' &&
-    value.format.length > 0 &&
+    isReflectionRecord(value) &&
+    isNonNegativeLayoutInteger(value.location) &&
+    isNonEmptyString(value.format) &&
     (value.numericType === 'float' || value.numericType === 'sint' || value.numericType === 'uint')
   );
 }
 
 function isShaderColorTargets(value: unknown): value is readonly ShaderColorTargetContract[] {
-  if (!Array.isArray(value)) return false;
-  const locations = new Set<number>();
-  for (const candidate of value) {
-    if (!isShaderColorTarget(candidate) || locations.has(candidate.location)) return false;
-    locations.add(candidate.location);
-  }
-  return true;
+  return (
+    Array.isArray(value) &&
+    value.every(isShaderColorTarget) &&
+    isUniqueValues(value.map((candidate) => candidate.location))
+  );
 }
 
 function isShaderOutputRange(value: unknown): boolean {
@@ -757,83 +698,63 @@ function isShaderOutputRange(value: unknown): boolean {
 
 function isShaderNumericalContract(value: unknown): boolean {
   if (!isReflectionRecord(value)) return false;
-  const numerical = value;
   return !(
-    (numerical.intermediatePrecision !== undefined &&
-      numerical.intermediatePrecision !== 'f16' &&
-      numerical.intermediatePrecision !== 'f32') ||
-    (numerical.outputRange !== undefined && !isShaderOutputRange(numerical.outputRange)) ||
-    (numerical.reduction !== undefined &&
-      (typeof numerical.reduction !== 'string' || numerical.reduction.length === 0)) ||
-    (numerical.mipLevelCount !== undefined &&
-      (!Number.isSafeInteger(numerical.mipLevelCount) || Number(numerical.mipLevelCount) <= 0)) ||
-    (numerical.quantization !== undefined &&
-      (typeof numerical.quantization !== 'string' || numerical.quantization.length === 0))
+    (value.intermediatePrecision !== undefined &&
+      value.intermediatePrecision !== 'f16' &&
+      value.intermediatePrecision !== 'f32') ||
+    (value.outputRange !== undefined && !isShaderOutputRange(value.outputRange)) ||
+    (value.reduction !== undefined && !isNonEmptyString(value.reduction)) ||
+    (value.mipLevelCount !== undefined && !isPositiveLayoutInteger(value.mipLevelCount)) ||
+    (value.quantization !== undefined && !isNonEmptyString(value.quantization))
   );
 }
 
 export function isShaderProgramContract(value: unknown): value is ShaderProgramContract {
-  if (!isReflectionRecord(value) || value.schemaVersion !== 'shader-program-contract/1')
-    return false;
-  if (
-    value.publicationFormat !== undefined &&
-    (typeof value.publicationFormat !== 'string' || value.publicationFormat.length === 0)
-  )
-    return false;
-  if (value.gbuffer !== undefined && value.gbuffer !== 'standard-gbuffer/2') return false;
-  if (value.compactGbuffer !== undefined && value.compactGbuffer !== 'standard-gbuffer/4')
-    return false;
-  if (value.colorTargets !== undefined && !isShaderColorTargets(value.colorTargets)) return false;
-  if (value.numerical !== undefined && !isShaderNumericalContract(value.numerical)) return false;
-  return true;
+  return (
+    isReflectionRecord(value) &&
+    value.schemaVersion === 'shader-program-contract/1' &&
+    (value.publicationFormat === undefined || isNonEmptyString(value.publicationFormat)) &&
+    (value.gbuffer === undefined || value.gbuffer === 'standard-gbuffer/2') &&
+    (value.compactGbuffer === undefined || value.compactGbuffer === 'standard-gbuffer/4') &&
+    (value.colorTargets === undefined || isShaderColorTargets(value.colorTargets)) &&
+    (value.numerical === undefined || isShaderNumericalContract(value.numerical))
+  );
 }
 
+const COMPILER_PROFILE_STRING_KEYS = [
+  'id',
+  'profileVersion',
+  'adapterVersion',
+  'compilerVersion',
+  'nagaVersion',
+] as const;
+
 export function isShaderCompilerProfile(value: unknown): value is ShaderCompilerProfile {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const profile = value as Record<string, unknown>;
   return (
-    typeof profile.id === 'string' &&
-    profile.id.length > 0 &&
-    profile.language === 'wgsl' &&
-    typeof profile.profileVersion === 'string' &&
-    profile.profileVersion.length > 0 &&
-    typeof profile.adapterVersion === 'string' &&
-    profile.adapterVersion.length > 0 &&
-    typeof profile.compilerVersion === 'string' &&
-    profile.compilerVersion.length > 0 &&
-    typeof profile.nagaVersion === 'string' &&
-    profile.nagaVersion.length > 0
+    isReflectionRecord(value) &&
+    value.language === 'wgsl' &&
+    COMPILER_PROFILE_STRING_KEYS.every((key) => isNonEmptyString(value[key]))
   );
 }
 
 function hasValidReflectionBindingCoordinates(global: Record<string, unknown>): boolean {
-  if (
-    !Number.isSafeInteger(global.group) ||
-    Number(global.group) < 0 ||
-    !Number.isSafeInteger(global.binding) ||
-    Number(global.binding) < 0 ||
-    !Number.isSafeInteger(global.visibility) ||
-    Number(global.visibility) < 0
-  )
-    return false;
-  return true;
+  return (
+    isNonNegativeLayoutInteger(global.group) &&
+    isNonNegativeLayoutInteger(global.binding) &&
+    isNonNegativeLayoutInteger(global.visibility)
+  );
 }
 
 function hasValidReflectionOptionalLayoutFields(global: Record<string, unknown>): boolean {
   return !(
     (global.name !== undefined && typeof global.name !== 'string') ||
-    (global.span !== undefined &&
-      (!Number.isSafeInteger(global.span) || Number(global.span) < 0)) ||
-    (global.elementStride !== undefined &&
-      (!Number.isSafeInteger(global.elementStride) || Number(global.elementStride) <= 0)) ||
-    (global.elementType !== undefined &&
-      (typeof global.elementType !== 'string' || global.elementType.length === 0)) ||
+    (global.span !== undefined && !isNonNegativeLayoutInteger(global.span)) ||
+    (global.elementStride !== undefined && !isPositiveLayoutInteger(global.elementStride)) ||
+    (global.elementType !== undefined && !isNonEmptyString(global.elementType)) ||
     (global.arrayLength !== undefined &&
-      (!Number.isSafeInteger(global.arrayLength) || Number(global.arrayLength) <= 0)) ||
-    (global.arrayLength !== undefined &&
-      global.resourceKind !== 'buffer' &&
-      global.resourceKind !== 'storage-buffer') ||
-    (global.arrayLength !== undefined && global.elementStride === undefined)
+      (!isPositiveLayoutInteger(global.arrayLength) ||
+        (global.resourceKind !== 'buffer' && global.resourceKind !== 'storage-buffer') ||
+        global.elementStride === undefined))
   );
 }
 
@@ -905,22 +826,11 @@ function isShaderConsumerGlobals(value: unknown): value is readonly ShaderConsum
     if (!isReflectionRecord(global)) return false;
     let identity: string;
     if (global.kind === 'bound') {
-      if (
-        !Number.isSafeInteger(global.group) ||
-        Number(global.group) < 0 ||
-        !Number.isSafeInteger(global.binding) ||
-        Number(global.binding) < 0
-      )
+      if (!isNonNegativeLayoutInteger(global.group) || !isNonNegativeLayoutInteger(global.binding))
         return false;
       identity = `bound:${global.group}:${global.binding}`;
     } else if (global.kind === 'unbound') {
-      if (
-        typeof global.name !== 'string' ||
-        global.name.length === 0 ||
-        typeof global.addressSpace !== 'string' ||
-        global.addressSpace.length === 0
-      )
-        return false;
+      if (!isNonEmptyString(global.name) || !isNonEmptyString(global.addressSpace)) return false;
       identity = `unbound:${global.addressSpace}:${global.name}`;
     } else return false;
     if (identities.has(identity)) return false;
@@ -1716,19 +1626,11 @@ export type MetricErrorDetail = NonNullable<MetricError['detail']>;
  */
 export type MetricError =
   | (MetricErrorBase & {
-      readonly code: 'metric-not-declared';
-      readonly detail?: MetricLegacyDetail | undefined;
-    })
-  | (MetricErrorBase & {
-      readonly code: 'metric-kind-unknown';
-      readonly detail?: MetricLegacyDetail | undefined;
-    })
-  | (MetricErrorBase & {
-      readonly code: 'metric-status-not-ok';
-      readonly detail?: MetricLegacyDetail | undefined;
-    })
-  | (MetricErrorBase & {
-      readonly code: 'metric-schema-malformed';
+      readonly code:
+        | 'metric-not-declared'
+        | 'metric-kind-unknown'
+        | 'metric-status-not-ok'
+        | 'metric-schema-malformed';
       readonly detail?: MetricLegacyDetail | undefined;
     })
   | (MetricErrorBase & {
@@ -1996,37 +1898,12 @@ export interface TranscodeCaps {
   readonly astc: boolean;
 }
 
-export type {
-  ImportContext,
-  ImportDiagnostic,
-  ImportDiagnosticLocation,
-  ImportErrorCode,
-  ImportErrorDetail,
-  ImportedArtifactBody,
-  ImportedAsset,
-  Importer,
-  ImporterCapabilities,
-  ImportProduct,
-  ImportProductFinalizeArtifact,
-  ImportProductFinalizeOptions,
-  ImportProductFinalizeResult,
-  ImportResult,
-  ImportSourceRange,
-  ImportSubAsset,
-  ImportTransport,
-  SourceDependency,
-} from './import.js';
-export {
-  IMPORT_ERROR_HINTS,
-  ImportError,
-  parseConservativeAnimatedBounds,
-  readConservativeAnimatedBounds,
-} from './import.js';
+export * from './import.js';
 export {
   MAX_SHADOW_CAPSULES_PER_SKELETON,
   parseShadowCapsuleSet,
   SHADOW_CAPSULE_STRIDE,
-} from './shadow-capsules.js';
+} from './media-contracts.js';
 // === EngineMetrics contract SSOT (feat-20260705-runtime-tier2-decomposition M1 / w2, D-3) ===
 //
 // Decision anchors:

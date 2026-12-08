@@ -57,11 +57,10 @@ import type { GpuDrivenView, ViewStorageTarget } from './view-gpu';
 function requireViewSkinTask(view: GpuDrivenView) {
   const task = view.skinTaskBinding();
   if (task === undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'actual GPU view Skin task output',
-      hint: 'prepare the fixed Skin frame before recording this selected view',
-    });
+    throw RhiError.unavailable(
+      'actual GPU view Skin task output',
+      'prepare the fixed Skin frame before recording this selected view',
+    );
   return task;
 }
 
@@ -661,11 +660,10 @@ export function bindMaterialSlot(
     program,
   );
   if (prepared === undefined) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: `material bind group for global slot ${globalMaterialSlot}`,
-      hint: 'keep GPU-driven material selection on the main-pass producer contract',
-    });
+    throw RhiError.unavailable(
+      `material bind group for global slot ${globalMaterialSlot}`,
+      'keep GPU-driven material selection on the main-pass producer contract',
+    );
   }
   const uniformRequired = batch.artifact.program.materialUniformRequired;
   const offset = rasterMaterialOffset(
@@ -724,17 +722,15 @@ export function remapRetainedRasterStorage(
   const next = [...values];
   next[2] = storage.after.indirect;
   if (values[3] !== 0 && values[3] !== storage.previousLateIndirectBase)
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'the original early or late indirect region',
-      hint: 'retain the actual graph pass storage recipe',
-    });
+    throw RhiError.invalidDescriptor(
+      'the original early or late indirect region',
+      'retain the actual graph pass storage recipe',
+    );
   if (values[4] !== 0 && values[4] !== storage.previousLateVisibleBase)
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'the original early or late visible region',
-      hint: 'retain the actual graph pass storage recipe',
-    });
+    throw RhiError.invalidDescriptor(
+      'the original early or late visible region',
+      'retain the actual graph pass storage recipe',
+    );
   if (values[3] !== 0) next[3] = storage.lateIndirectBase;
   if (values[4] !== 0) next[4] = storage.lateVisibleBase;
   const skin = storage.skin;

@@ -17,7 +17,8 @@
 // WebGL2 minimum fragment UBO size, so SSAO does not need a storage-buffer
 // capability gate.
 
-import type { Buffer, Sampler, Texture, TextureView } from '@forgeax/engine-rhi';
+import type { Buffer, Result, RhiError, Sampler, Texture, TextureView } from '@forgeax/engine-rhi';
+import { samplerDescriptor, textureView2dDescriptor } from './gpu-resource';
 import { GPU_TEXTURE_USAGE_COPY_DST, GPU_TEXTURE_USAGE_TEXTURE_BINDING } from './gpu-texture-usage';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from './gpu-usage';
 import { texelFallbackDescriptor, writeTexelFallback } from './ibl/skylight-bind-group';
@@ -39,49 +40,35 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-function lerp(a: number, b: number, t: number): number {
-  return a + t * (b - a);
-}
-
-export function generateSsaoKernel(seed: number = 0): readonly Float32Array[] {
+/** 64 vec3 hemisphere samples, padded to the WGSL uniform array stride. */
+export function generateSsaoKernel(seed = 0): Float32Array<ArrayBuffer> {
   const rand = mulberry32(seed);
-  const kernel: Float32Array[] = [];
+  const kernel = new Float32Array(SSAO_KERNEL_SAMPLE_COUNT * 4);
   for (let i = 0; i < SSAO_KERNEL_SAMPLE_COUNT; i++) {
-    let x = rand() * 2 - 1;
-    let y = rand() * 2 - 1;
-    let z = rand();
+    const x = rand() * 2 - 1;
+    const y = rand() * 2 - 1;
+    const z = rand();
     const len = Math.sqrt(x * x + y * y + z * z);
-    x /= len;
-    y /= len;
-    z /= len;
-    const r = rand();
-    x *= r;
-    y *= r;
-    z *= r;
-    const scale = lerp(0.1, 1.0, (i / SSAO_KERNEL_SAMPLE_COUNT) ** 2);
-    const sample = new Float32Array(3);
-    sample[0] = x * scale;
-    sample[1] = y * scale;
-    sample[2] = z * scale;
-    kernel.push(sample);
+    const radius = rand();
+    const scale = 0.1 + 0.9 * (i / SSAO_KERNEL_SAMPLE_COUNT) ** 2;
+    kernel[i * 4] = (x / len) * radius * scale;
+    kernel[i * 4 + 1] = (y / len) * radius * scale;
+    kernel[i * 4 + 2] = (z / len) * radius * scale;
   }
   return kernel;
 }
 
-export function generateSsaoNoise(seed: number = 0): Float32Array {
+/** 4x4 tangent-plane rotations in their uploaded rgba32float format. */
+export function generateSsaoNoise(seed = 0): Float32Array<ArrayBuffer> {
   const rand = mulberry32(seed);
-  const noise = new Float32Array(NOISE_SIZE * 3);
-  for (let i = 0; i < NOISE_SIZE; i++) {
-    noise[i * 3 + 0] = rand() * 2 - 1;
-    noise[i * 3 + 1] = rand() * 2 - 1;
-    noise[i * 3 + 2] = 0;
+  const noise = new Float32Array(NOISE_SIZE * 4);
+  for (let i = 0; i < noise.length; i += 4) {
+    noise[i] = rand() * 2 - 1;
+    noise[i + 1] = rand() * 2 - 1;
+    noise[i + 3] = 1;
   }
   return noise;
 }
-
-// Each vec3<f32> in a WGSL array is 16B (12B payload + 4B padding).
-// 64 samples * 16 B/sample = 1024 B.
-const BYTES_PER_KERNEL_ELEMENT = 16;
 
 // ── 1x1 white fallback texture (plan-strategy §D-B) ───────────────────────
 //
@@ -152,75 +139,90 @@ function destroySsaoFallbackResources(
  * `createSampler` / `queue.writeTexture` fails; the caller (createBindGroup)
  * propagates the structured RhiError that landed on `runtime.errorRegistry`.
  */
+function tryBuildSsao<T>(
+  runtime: RenderSystemRuntime,
+  device: RenderSystemRuntime['device'],
+  build: (
+    check: <V>(result: Result<V, RhiError>) => V,
+    trackBuffer: (buffer: Buffer) => Buffer,
+    trackTexture: (texture: Texture) => Texture,
+  ) => T,
+): T | null {
+  const buffers: Buffer[] = [];
+  const textures: Texture[] = [];
+  let failedError: RhiError | undefined;
+  try {
+    return build(
+      (result) => {
+        if (!result.ok) {
+          failedError = result.error;
+          throw result.error;
+        }
+        return result.value;
+      },
+      (buffer) => {
+        buffers.push(buffer);
+        return buffer;
+      },
+      (texture) => {
+        textures.push(texture);
+        return texture;
+      },
+    );
+  } catch (error) {
+    if (failedError === undefined) throw error;
+    runtime.errorRegistry.fire(failedError);
+    for (const buffer of buffers) destroyBuffer(runtime, device, buffer);
+    for (const texture of textures) destroyTexture(runtime, device, texture);
+    return null;
+  }
+}
+
+function retireCached<T extends { readonly device: RenderSystemRuntime['device'] }>(
+  store: WeakMap<RenderSystemRuntime, T>,
+  runtime: RenderSystemRuntime,
+  destroy: (runtime: RenderSystemRuntime, entry: T) => void,
+): T | undefined {
+  const cached = store.get(runtime);
+  if (cached === undefined) return undefined;
+  if (cached.device === runtime.device) return cached;
+  store.delete(runtime);
+  retireSsaoResources(cached.device, () => destroy(runtime, cached));
+  return undefined;
+}
+
+function resetCached<T extends { readonly device: RenderSystemRuntime['device'] }>(
+  store: WeakMap<RenderSystemRuntime, T>,
+  runtime: RenderSystemRuntime,
+  destroy: (runtime: RenderSystemRuntime, entry: T) => void,
+): void {
+  const cached = store.get(runtime);
+  if (cached === undefined) return;
+  store.delete(runtime);
+  retireSsaoResources(cached.device, () => destroy(runtime, cached));
+}
+
 export function getOrCreateSsaoFallbackTexture(
   runtime: RenderSystemRuntime,
 ): SsaoFallbackResources | null {
-  const cached = fallbackCache.get(runtime);
-  if (cached !== undefined && cached.device === runtime.device) return cached;
-  if (cached !== undefined) {
-    fallbackCache.delete(runtime);
-    retireSsaoResources(cached.device, () => destroySsaoFallbackResources(runtime, cached));
-  }
+  const cached = retireCached(fallbackCache, runtime, destroySsaoFallbackResources);
+  if (cached !== undefined) return cached;
 
   const device = runtime.device;
-  const descriptor = texelFallbackDescriptor('hdrp-ssao-fallback-white', 'r8unorm');
-  const texRes = device.createTexture(descriptor);
-  if (!texRes.ok) {
-    runtime.errorRegistry.fire(texRes.error);
-    return null;
-  }
-
-  // r8unorm: a single byte 0xFF normalizes to 1.0 (white => AO = 1.0).
-  const writeRes = writeTexelFallback(
-    device.queue,
-    texRes.value,
-    descriptor,
-    new Uint8Array([255]),
-  );
-  if (!writeRes.ok) {
-    runtime.errorRegistry.fire(writeRes.error);
-    destroyTexture(runtime, device, texRes.value);
-    return null;
-  }
-
-  const viewRes = device.createTextureView(texRes.value, {
-    label: 'hdrp-ssao-fallback-white-view',
-    format: 'r8unorm',
-    dimension: '2d',
-    aspect: 'all',
-    baseMipLevel: 0,
-    mipLevelCount: 1,
-    baseArrayLayer: 0,
-    arrayLayerCount: 1,
+  const resources = tryBuildSsao(runtime, device, (check, _trackBuf, trackTex) => {
+    const descriptor = texelFallbackDescriptor('hdrp-ssao-fallback-white', 'r8unorm');
+    const texture = trackTex(check(device.createTexture(descriptor)));
+    check(writeTexelFallback(device.queue, texture, descriptor, new Uint8Array([255])));
+    const view = check(
+      device.createTextureView(
+        texture,
+        textureView2dDescriptor('hdrp-ssao-fallback-white-view', 'r8unorm'),
+      ),
+    );
+    const sampler = check(device.createSampler(samplerDescriptor('hdrp-ssao-fallback-sampler')));
+    return { device, texture, view, sampler };
   });
-  if (!viewRes.ok) {
-    runtime.errorRegistry.fire(viewRes.error);
-    destroyTexture(runtime, device, texRes.value);
-    return null;
-  }
-
-  const samplerRes = device.createSampler({
-    label: 'hdrp-ssao-fallback-sampler',
-    magFilter: 'linear',
-    minFilter: 'linear',
-    mipmapFilter: 'linear',
-    addressModeU: 'clamp-to-edge',
-    addressModeV: 'clamp-to-edge',
-    addressModeW: 'clamp-to-edge',
-  });
-  if (!samplerRes.ok) {
-    runtime.errorRegistry.fire(samplerRes.error);
-    destroyTexture(runtime, device, texRes.value);
-    return null;
-  }
-
-  const resources: SsaoFallbackResources = {
-    device,
-    texture: texRes.value,
-    view: viewRes.value,
-    sampler: samplerRes.value,
-  };
-  fallbackCache.set(runtime, resources);
+  if (resources !== null) fallbackCache.set(runtime, resources);
   return resources;
 }
 
@@ -253,16 +255,6 @@ function destroySsaoBufferResources(runtime: RenderSystemRuntime, buffers: SsaoB
   destroyTexture(runtime, buffers.device, buffers.noiseTexture);
 }
 
-function destroyCreatedSsaoResources(
-  runtime: RenderSystemRuntime,
-  device: RenderSystemRuntime['device'],
-  buffers: readonly Buffer[],
-  textures: readonly Texture[],
-): void {
-  for (const buffer of buffers) destroyBuffer(runtime, device, buffer);
-  for (const texture of textures) destroyTexture(runtime, device, texture);
-}
-
 /**
  * Release every persistent SSAO resource owned by one renderer runtime.
  *
@@ -272,16 +264,8 @@ function destroyCreatedSsaoResources(
  * handles live until the device itself is collected.
  */
 export function resetSsaoResources(runtime: RenderSystemRuntime): void {
-  const buffers = cache.get(runtime);
-  if (buffers !== undefined) {
-    cache.delete(runtime);
-    retireSsaoResources(buffers.device, () => destroySsaoBufferResources(runtime, buffers));
-  }
-  const fallback = fallbackCache.get(runtime);
-  if (fallback !== undefined) {
-    fallbackCache.delete(runtime);
-    retireSsaoResources(fallback.device, () => destroySsaoFallbackResources(runtime, fallback));
-  }
+  resetCached(cache, runtime, destroySsaoBufferResources);
+  resetCached(fallbackCache, runtime, destroySsaoFallbackResources);
 }
 
 /**
@@ -295,134 +279,63 @@ export function resetSsaoResources(runtime: RenderSystemRuntime): void {
  * @returns SsaoBuffers on success, null if an allocation fails.
  */
 export function getOrCreateSsaoBuffers(runtime: RenderSystemRuntime): SsaoBuffers | null {
-  const cached = cache.get(runtime);
-  if (cached !== undefined && cached.device === runtime.device) return cached;
-  if (cached !== undefined) {
-    cache.delete(runtime);
-    retireSsaoResources(cached.device, () => destroySsaoBufferResources(runtime, cached));
-  }
+  const cached = retireCached(cache, runtime, destroySsaoBufferResources);
+  if (cached !== undefined) return cached;
 
   const device = runtime.device;
-
-  // (1) Kernel UBO — 64 padded vec4 samples (1024 B).
-  const kernelSamples = generateSsaoKernel();
-  const kernelData = new Float32Array(SSAO_KERNEL_SAMPLE_COUNT * 4); // 4 floats per padded vec3
-  for (let i = 0; i < SSAO_KERNEL_SAMPLE_COUNT; i++) {
-    const s = kernelSamples[i];
-    if (s === undefined) continue;
-    kernelData[i * 4 + 0] = s[0] ?? 0;
-    kernelData[i * 4 + 1] = s[1] ?? 0;
-    kernelData[i * 4 + 2] = s[2] ?? 0;
-    // kernelData[i * 4 + 3] = 0 (padding for std140 vec3 alignment)
-  }
-
-  const kernelBufferRes = device.createBuffer({
-    label: 'hdrp-ssao-kernel',
-    size: SSAO_KERNEL_SAMPLE_COUNT * BYTES_PER_KERNEL_ELEMENT,
-    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false,
+  const buffers = tryBuildSsao(runtime, device, (check, trackBuf, trackTex) => {
+    const ubo = (label: string, size: number) => ({
+      label,
+      size,
+      usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+    });
+    const kernelData = generateSsaoKernel();
+    const kernelBuffer = trackBuf(
+      check(device.createBuffer(ubo('hdrp-ssao-kernel', kernelData.byteLength))),
+    );
+    check(device.queue.writeBuffer(kernelBuffer, 0, kernelData));
+    const noiseTexture = trackTex(
+      check(
+        device.createTexture({
+          label: 'hdrp-ssao-noise',
+          size: { width: 4, height: 4, depthOrArrayLayers: 1 },
+          mipLevelCount: 1,
+          sampleCount: 1,
+          dimension: '2d',
+          format: 'rgba32float',
+          usage: GPU_TEXTURE_USAGE_COPY_DST | GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+          textureBindingViewDimension: undefined,
+        }),
+      ),
+    );
+    check(
+      device.queue.writeTexture(
+        { texture: noiseTexture, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+        generateSsaoNoise(),
+        { offset: 0, bytesPerRow: 4 * 4 * 4, rowsPerImage: 4 },
+        { width: 4, height: 4, depthOrArrayLayers: 1 },
+      ),
+    );
+    const noiseView = check(
+      device.createTextureView(
+        noiseTexture,
+        textureView2dDescriptor('hdrp-ssao-noise-view', 'rgba32float'),
+      ),
+    );
+    const uniformBuffer = trackBuf(
+      check(device.createBuffer(ubo('hdrp-ssao-uniform', SSAO_UNIFORM_BYTES))),
+    );
+    return {
+      device,
+      kernelBuffer,
+      kernelBytes: kernelData.byteLength,
+      noiseTexture,
+      noiseView,
+      uniformBuffer,
+      uniformBytes: SSAO_UNIFORM_BYTES,
+      uniformPage: new SsaoUniformPage(),
+    };
   });
-  if (!kernelBufferRes.ok) {
-    runtime.errorRegistry.fire(kernelBufferRes.error);
-    return null;
-  }
-
-  // Upload kernel data to the buffer.
-  const kernelWriteRes = device.queue.writeBuffer(kernelBufferRes.value, 0, kernelData);
-  if (!kernelWriteRes.ok) {
-    runtime.errorRegistry.fire(kernelWriteRes.error);
-    destroyBuffer(runtime, device, kernelBufferRes.value);
-    return null;
-  }
-
-  // (2) Noise texture — 4x4 rgba32float, NEAREST/REPEAT.
-  const noiseData = generateSsaoNoise();
-  // Pad to rgba32float: 16 texels * 4 floats = 64 floats.
-  const noiseRgba = new Float32Array(16 * 4);
-  for (let i = 0; i < 16; i++) {
-    noiseRgba[i * 4 + 0] = noiseData[i * 3 + 0] ?? 0;
-    noiseRgba[i * 4 + 1] = noiseData[i * 3 + 1] ?? 0;
-    noiseRgba[i * 4 + 2] = 0;
-    noiseRgba[i * 4 + 3] = 1; // alpha = 1 for rgba32float
-  }
-
-  const noiseTexRes = device.createTexture({
-    label: 'hdrp-ssao-noise',
-    size: { width: 4, height: 4, depthOrArrayLayers: 1 },
-    mipLevelCount: 1,
-    sampleCount: 1,
-    dimension: '2d',
-    format: 'rgba32float',
-    usage: GPU_TEXTURE_USAGE_COPY_DST | GPU_TEXTURE_USAGE_TEXTURE_BINDING,
-    textureBindingViewDimension: undefined,
-  });
-  if (!noiseTexRes.ok) {
-    runtime.errorRegistry.fire(noiseTexRes.error);
-    destroyBuffer(runtime, device, kernelBufferRes.value);
-    return null;
-  }
-
-  // Direct CPU-to-GPU upload via writeTexture (no alignment requirement
-  // unlike copyBufferToTexture; WebGPU spec §19.2). 4x4 rgba32float texture
-  // = 16 texels * 4 floats * 4 bytes/float = 256 bytes.
-  // The forgeax Texture brand wraps a raw GPUTexture; cast through unknown
-  // follows the createRenderer.ts fallback-pixel pattern (line 4330).
-  const noiseCopyRes = device.queue.writeTexture(
-    {
-      texture: noiseTexRes.value,
-      mipLevel: 0,
-      origin: { x: 0, y: 0, z: 0 },
-    },
-    noiseRgba,
-    { offset: 0, bytesPerRow: 4 * 4 * 4, rowsPerImage: 4 },
-    { width: 4, height: 4, depthOrArrayLayers: 1 },
-  );
-  if (!noiseCopyRes.ok) {
-    runtime.errorRegistry.fire(noiseCopyRes.error);
-    destroyCreatedSsaoResources(runtime, device, [kernelBufferRes.value], [noiseTexRes.value]);
-    return null;
-  }
-
-  const noiseViewRes = device.createTextureView(noiseTexRes.value, {
-    label: 'hdrp-ssao-noise-view',
-    format: 'rgba32float',
-    dimension: '2d',
-    aspect: 'all',
-    baseMipLevel: 0,
-    mipLevelCount: 1,
-    baseArrayLayer: 0,
-    arrayLayerCount: 1,
-  });
-  if (!noiseViewRes.ok) {
-    runtime.errorRegistry.fire(noiseViewRes.error);
-    destroyCreatedSsaoResources(runtime, device, [kernelBufferRes.value], [noiseTexRes.value]);
-    return null;
-  }
-
-  // (3) SSAO uniform UBO — 3 mat4 (192 B).
-  const uniformBufRes = device.createBuffer({
-    label: 'hdrp-ssao-uniform',
-    size: SSAO_UNIFORM_BYTES,
-    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false,
-  });
-  if (!uniformBufRes.ok) {
-    runtime.errorRegistry.fire(uniformBufRes.error);
-    destroyCreatedSsaoResources(runtime, device, [kernelBufferRes.value], [noiseTexRes.value]);
-    return null;
-  }
-
-  const buffers: SsaoBuffers = {
-    device,
-    kernelBuffer: kernelBufferRes.value,
-    kernelBytes: SSAO_KERNEL_SAMPLE_COUNT * BYTES_PER_KERNEL_ELEMENT,
-    noiseTexture: noiseTexRes.value,
-    noiseView: noiseViewRes.value,
-    uniformBuffer: uniformBufRes.value,
-    uniformBytes: SSAO_UNIFORM_BYTES,
-    uniformPage: new SsaoUniformPage(),
-  };
-
-  cache.set(runtime, buffers);
+  if (buffers !== null) cache.set(runtime, buffers);
   return buffers;
 }

@@ -1,6 +1,8 @@
-import type { GraphTextureDescriptor } from '@forgeax/engine-render-graph';
-import { ok } from '@forgeax/engine-types';
+import type { GraphTextureDescriptor, RenderGraphError } from '@forgeax/engine-render-graph';
+import { ok, type Result } from '@forgeax/engine-types';
 import { standardBloomAdmitted } from '../bloom-admission';
+import { isFxaaAntialias } from '../components/camera';
+import { addOutlinePasses } from '../features/outline/graph';
 import type {
   RenderPipeline,
   RenderPipelineBuildContext,
@@ -13,10 +15,17 @@ import {
   addObservationCapturePass,
   addTypedOutputTransformPass,
 } from '../typed-render-graph-primitives';
-import { addHdrOutputEffects } from './hdr-output-effects';
+import { renderInternalSize } from './render-extent';
 import type { StandardPipelineBuildContext } from './standard-build-context';
+import { premultipliedOutlineActive } from './standard-output/layout';
+import { addNativeOutputParameters, addNativeOutputPass } from './standard-output/native-gpu';
 import { buildStandard, standardPipeline } from './standard-pipeline';
-import { addStandardBloom } from './standard-post';
+import {
+  addEncodedOutputEffects,
+  addHdrOutputEffects,
+  addStandardBloom,
+  encodedPostEffects,
+} from './standard-post';
 
 /** Replace only Forward's color target and finishing graph; all scene work stays shared. */
 export interface StandardForwardOutput {
@@ -33,11 +42,54 @@ export interface StandardForwardOutput {
   ): ReturnType<RenderPipeline['build']>;
 }
 
+const PREMULTIPLIED_FORWARD_DESCRIPTOR = Symbol.for(
+  'forgeax.render.premultiplied-forward-pipeline',
+);
+
+interface PremultipliedForwardDescriptor {
+  readonly format: 'rgba16float' | 'rgba8unorm';
+  readonly targetName: string;
+}
+
 const standardForwardBuilders = new WeakSet<RenderPipeline['build']>();
+const hydratedPremultipliedPipelines = new WeakMap<RenderPipeline, typeof standardPipeline>();
+
+function readPremultipliedDescriptor(
+  pipeline: RenderPipeline | undefined,
+): PremultipliedForwardDescriptor | undefined {
+  if (pipeline === undefined || pipeline === null || typeof pipeline !== 'object') {
+    return undefined;
+  }
+  const record = pipeline as unknown as Record<symbol, unknown>;
+  const desc = record[PREMULTIPLIED_FORWARD_DESCRIPTOR];
+  if (
+    typeof desc === 'object' &&
+    desc !== null &&
+    ((desc as { format?: unknown }).format === 'rgba16float' ||
+      (desc as { format?: unknown }).format === 'rgba8unorm') &&
+    typeof (desc as { targetName?: unknown }).targetName === 'string'
+  ) {
+    return desc as PremultipliedForwardDescriptor;
+  }
+  return undefined;
+}
+
+/** Hydrate a lightweight premultiplied forward descriptor into a concrete RenderPipeline. */
+export function resolvePremultipliedForwardPipeline(pipeline: RenderPipeline): RenderPipeline {
+  const desc = readPremultipliedDescriptor(pipeline);
+  if (desc === undefined) return pipeline;
+  let resolved = hydratedPremultipliedPipelines.get(pipeline);
+  if (resolved === undefined) {
+    resolved = createPremultipliedForwardPipeline(desc.format, desc.targetName);
+    hydratedPremultipliedPipelines.set(pipeline, resolved);
+  }
+  return resolved;
+}
 
 /** The registered builder owns scene raster work even when presentation is replaced. */
 export function ownsStandardForwardRaster(pipeline: RenderPipeline): boolean {
-  return standardForwardBuilders.has(pipeline.build);
+  const resolved = resolvePremultipliedForwardPipeline(pipeline);
+  return resolved !== undefined && resolved !== null && standardForwardBuilders.has(resolved.build);
 }
 
 export function createStandardForwardPipeline(
@@ -66,15 +118,16 @@ const premultipliedOutputs = new WeakMap<RenderPipeline, PremultipliedForwardOut
 export function premultipliedForwardOutput(
   pipeline: RenderPipeline,
 ): PremultipliedForwardOutput | undefined {
-  return premultipliedOutputs.get(pipeline);
+  return premultipliedOutputs.get(resolvePremultipliedForwardPipeline(pipeline));
 }
 
 export function standardForwardTargetKey(pipeline: RenderPipeline): string | undefined {
-  return premultipliedOutputs.get(pipeline)?.targetKey;
+  return premultipliedForwardOutput(pipeline)?.targetKey;
 }
 
 export function standardViewRecording(pipeline: RenderPipeline): boolean {
-  return pipeline === standardPipeline || premultipliedOutputs.has(pipeline);
+  const resolved = resolvePremultipliedForwardPipeline(pipeline);
+  return resolved === standardPipeline || premultipliedOutputs.has(resolved);
 }
 
 export function buildStandardViewRecording(
@@ -82,7 +135,7 @@ export function buildStandardViewRecording(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
 ): ReturnType<RenderPipeline['build']> {
-  const output = premultipliedOutputs.get(pipeline);
+  const output = premultipliedForwardOutput(pipeline);
   if (output === undefined) return buildStandard(context, topology, true);
   return buildStandard(
     { ...context, forwardOutput: output },
@@ -103,27 +156,142 @@ export function createPremultipliedForwardPipeline(
     samplesClearColor: true,
     format,
     domain: 'linear-hdr',
-    build(context, topology, color, _depth, surface) {
-      const hdr = addForwardOutputBloom(context, topology, color);
+    build(context, topology, color, depth, surface) {
+      const outlined = premultipliedOutlineActive(topology.camera)
+        ? addOutlinePasses(context.graph, color, depth, renderInternalSize(topology), {
+            premultipliedScene: true,
+          })
+        : ok(color);
+      if (!outlined.ok) return outlined;
+      const hdr = addForwardOutputBloom(context, topology, outlined.value);
       if (!hdr.ok) return hdr;
       const effected =
         topology.camera.postProcessing && topology.clearOnly !== true
           ? addHdrOutputEffects(context, topology, hdr.value)
           : hdr;
       if (!effected.ok) return effected;
+      const encodedEffects =
+        topology.camera.postProcessing &&
+        topology.clearOnly !== true &&
+        encodedPostEffects(topology, topology.preTemporalEffects ?? []).length > 0;
+      const applyEncodedEffects = encodedEffects
+        ? (display: RenderPipelineTarget) => addEncodedOutputEffects(context, topology, display)
+        : undefined;
+      const capture = context.observationCaptureDomains?.includes('final-display') === true;
+      const fxaa = isFxaaAntialias(topology.camera.antialias);
+      if (
+        topology.clearOnly !== true &&
+        topology.camera.postProcessing !== false &&
+        (fxaa || topology.camera.lensEffects === true || topology.output?.whiteBalance === true)
+      )
+        return finishPremultipliedGrade(
+          context,
+          effected.value,
+          surface.storage,
+          targetName,
+          capture,
+          fxaa,
+          applyEncodedEffects,
+        );
       return finishPremultipliedForwardOutput(
         context.graph,
         effected.value,
         surface.storage,
         targetName,
         (context as StandardPipelineBuildContext).directFinalColor === true,
-        context.observationCaptureDomains?.includes('final-display') === true,
+        capture,
+        applyEncodedEffects,
       );
     },
   };
   const pipeline = Object.freeze(createStandardForwardPipeline(output));
   premultipliedOutputs.set(pipeline, output);
   return pipeline;
+}
+
+function presentEncodedDisplay(
+  graph: RenderPipelineBuildContext<RenderPipelineFrame>['graph'],
+  display: RenderPipelineTarget,
+  storage: RenderPipelineTarget,
+  capture: boolean,
+  encodedEffects?: (
+    display: RenderPipelineTarget,
+  ) => Result<RenderPipelineTarget, RenderGraphError>,
+) {
+  const finished = encodedEffects === undefined ? ok(display) : encodedEffects(display);
+  if (!finished.ok) return finished;
+  if (capture) {
+    const observed = addObservationCapturePass(graph, finished.value, 'final-display');
+    if (!observed.ok) return observed;
+  }
+  return addTypedOutputTransformPass(graph, finished.value, storage, {
+    outputOnly: true,
+    fragmentEntryPoint: 'fs_present',
+    dither: false,
+  });
+}
+
+/** Reuse Standard Grade and Final for explicit camera controls on premultiplied color. */
+function finishPremultipliedGrade(
+  context: RenderPipelineBuildContext<RenderPipelineFrame>,
+  color: RenderPipelineTarget,
+  storage: RenderPipelineTarget,
+  targetName: string,
+  capture: boolean,
+  fxaa: boolean,
+  encodedEffects?: (
+    display: RenderPipelineTarget,
+  ) => Result<RenderPipelineTarget, RenderGraphError>,
+) {
+  const { graph } = context;
+  const needsIntermediate = capture || encodedEffects !== undefined;
+  const display = needsIntermediate
+    ? createRenderPipelineTarget(graph, targetName, {
+        format: 'rgba8unorm',
+        size: 'surface',
+        domain: 'display-encoded',
+      })
+    : ok(storage);
+  if (!display.ok) return display;
+  const parameters = addNativeOutputParameters(graph, {
+    bloomIntensity: 0,
+    sharpen: 0,
+    dither: false,
+    finishInGrade: !fxaa,
+    premultiplied: true,
+  });
+  if (!parameters.ok) return parameters;
+  const grade = fxaa
+    ? createRenderPipelineTarget(graph, 'standard-grade-output', {
+        format: 'rgba16float',
+        size: 'surface',
+        domain: 'display-encoded',
+      })
+    : display;
+  if (!grade.ok) return grade;
+  const graded = addNativeOutputPass(
+    graph,
+    'standard-grade',
+    color,
+    grade.value,
+    parameters.value,
+    { kind: 'grade' },
+  );
+  if (!graded.ok) return graded;
+  if (fxaa) {
+    const final = addNativeOutputPass(
+      graph,
+      'standard-final',
+      grade.value,
+      display.value,
+      parameters.value,
+      { kind: 'final', fxaa },
+    );
+    if (!final.ok) return final;
+  }
+  return needsIntermediate
+    ? presentEncodedDisplay(graph, display.value, storage, capture, encodedEffects)
+    : ok(undefined);
 }
 
 /** A requested capture owns a readable encoded image through the observation and present. */
@@ -134,20 +302,21 @@ export function finishPremultipliedForwardOutput(
   targetName: string,
   direct: boolean,
   capture: boolean,
+  encodedEffects?: (
+    display: RenderPipelineTarget,
+  ) => Result<RenderPipelineTarget, RenderGraphError>,
 ) {
   if (
     direct &&
     !capture &&
+    encodedEffects === undefined &&
     color.texture !== storage.texture &&
     (storage.format === 'rgba8unorm' || storage.format === 'bgra8unorm')
-  ) {
-    // The old final sample was a same-size texel copy of an RGBA8 target.
-    // The surface performs the identical UNORM conversion on this write.
+  )
     return addTypedOutputTransformPass(graph, color, storage, {
       dither: false,
       fragmentEntryPoint: 'fs_premultiplied',
     });
-  }
   const display = createRenderPipelineTarget(graph, targetName, {
     format: 'rgba8unorm',
     size: 'surface',
@@ -159,15 +328,7 @@ export function finishPremultipliedForwardOutput(
     fragmentEntryPoint: 'fs_premultiplied',
   });
   if (!transformed.ok) return transformed;
-  if (capture) {
-    const capture = addObservationCapturePass(graph, display.value, 'final-display');
-    if (!capture.ok) return capture;
-  }
-  return addTypedOutputTransformPass(graph, display.value, storage, {
-    outputOnly: true,
-    fragmentEntryPoint: 'fs_present',
-    dither: false,
-  });
+  return presentEncodedDisplay(graph, display.value, storage, capture, encodedEffects);
 }
 
 /** Give custom Forward outputs the Standard HDR Bloom stage before output encoding. */

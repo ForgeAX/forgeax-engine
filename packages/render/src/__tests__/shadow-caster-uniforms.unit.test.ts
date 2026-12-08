@@ -4,10 +4,16 @@ import { rhi } from '@forgeax/engine-rhi-null';
 import { err } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
 import { createViewPipelineState } from '../assembly/view-pipeline-state';
+import { createFullscreenPassResources } from '../assembly/webgpu-ready-passes';
 import { createShadowCasterCascadeBuffer } from '../assembly/webgpu-ready-resources';
+import { emptyEngineShaderModules } from '../assembly/webgpu-ready-shaders';
 import { DeviceScope } from '../device/device-scope';
 import { RhiErrorListenerRegistry } from '../lifecycle';
-import type { PipelineState, RenderSystemInternals } from '../record/render-context';
+import {
+  INITIAL_VIEW_PASS_RESOURCES,
+  type PipelineState,
+  type RenderSystemInternals,
+} from '../record/render-context';
 import { writeShadowCasterUniforms } from '../record/shadow-caster-uniforms';
 import type { ViewLights } from '../world/render-lights';
 
@@ -60,7 +66,25 @@ it('prepares every directional and spot header when the boot buffer is created',
 
 it('prepares independent headers for each writable view and replacement generation', async () => {
   const f = await deviceFixture();
-  const base = { perPassResources: { skyboxRotationBuffer: null } } as PipelineState;
+  const module = (await rhi.createShaderModule(f.device, { code: 'skybox' })).unwrap();
+  const base: Pick<PipelineState, 'perPassResources'> = {
+    perPassResources: {
+      ...INITIAL_VIEW_PASS_RESOURCES,
+      shadowSampler: null,
+      ...createFullscreenPassResources(
+        f.device,
+        {
+          createRenderPipeline: (descriptor) => f.device.createRenderPipeline(descriptor as never),
+        },
+        new Map(),
+        { ...emptyEngineShaderModules(), skybox: module },
+        'rgba8unorm',
+        (descriptor) => f.device.createBuffer(descriptor),
+      ),
+    },
+  };
+  const shared = base.perPassResources.getSkyboxResources?.();
+  const allocate = vi.spyOn(f.device, 'createBuffer');
   const internals = {
     device: f.device,
     errorRegistry: new RhiErrorListenerRegistry(),
@@ -71,12 +95,27 @@ it('prepares independent headers for each writable view and replacement generati
     DeviceScope.create(2, 'recovered'),
   ];
   try {
-    const buffers = scopes.map(
-      (scope) => createViewPipelineState(base, internals, scope).state.shadowCasterCascadeBuffer,
+    const views = scopes.map(
+      (scope) => createViewPipelineState(base as PipelineState, internals, scope).state,
     );
+    const buffers = views.map((view) => view.shadowCasterCascadeBuffer);
     expect(new Set(buffers).size).toBe(3);
     for (const buffer of buffers) expectHeaders(f.uploads.get(buffer));
+    const viewRotations = () =>
+      allocate.mock.calls.filter(([descriptor]) => descriptor.label?.endsWith(':skybox-rotation'));
+    expect(viewRotations()).toHaveLength(0);
+    const rotations = views.map((view) => {
+      const skybox = view.perPassResources.getSkyboxResources?.();
+      expect(skybox?.skyboxPipeline).toBe(shared?.skyboxPipeline);
+      expect(view.perPassResources.getSkyboxResources?.()).toBe(skybox);
+      return skybox?.skyboxRotationBuffer;
+    });
+    expect(viewRotations()).toHaveLength(3);
+    expect(new Set(rotations).size).toBe(3);
+    expect(rotations).not.toContain(shared?.skyboxRotationBuffer);
   } finally {
+    allocate.mockRestore();
+    if (shared?.skyboxRotationBuffer) f.device.destroyBuffer(shared.skyboxRotationBuffer);
     for (const scope of scopes) scope.retire();
     f.write.mockRestore();
   }

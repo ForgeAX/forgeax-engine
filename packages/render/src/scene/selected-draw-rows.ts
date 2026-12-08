@@ -2,11 +2,16 @@ import type { RenderableSnapshot } from '../render-system-extract';
 import {
   EMPTY_FRAME_ROWS,
   FrameListBase,
+  hasNativeMember,
   ProjectionIterator,
   type SparseRowKind,
 } from './frame-list';
 import type { FrameSet } from './frame-set';
-import type { SurfaceColumnReader, sceneDrawContentOf } from './render-scene-view';
+import type {
+  DrawContentAdmission,
+  SurfaceColumnReader,
+  sceneDrawContentOf,
+} from './render-scene-view';
 import type { RowContent } from './row-contents';
 import type { SceneSlotFrame } from './scene-slots';
 
@@ -54,6 +59,11 @@ export class SelectedSceneDrawRows extends FrameListBase<RenderableSnapshot> {
     return slot !== undefined && this.members.has(slot) ? this.source.slotAt(slot) : undefined;
   }
 
+  row(entity: number): RenderableSnapshot | undefined {
+    const record = this.lookupMember(entity);
+    return record === undefined ? undefined : this.columns.project(record);
+  }
+
   /** OIT skin membership in a verified view interval, without observing rigid poses. */
   countSkins(draws: { rankAt(index: number): number }, start: number, end: number): number {
     const skins = this.columns.permitsSlotCull(undefined)
@@ -90,12 +100,7 @@ export class SelectedSceneDrawRows extends FrameListBase<RenderableSnapshot> {
   /** Both sets address the same captured slots. Walk the smaller one in source
    * order and project only actual members of the view carrying this fact. */
   override sparseRows(kind: SparseRowKind): Iterable<RenderableSnapshot> {
-    if (
-      Object.getPrototypeOf(this) !== SelectedSceneDrawRows.prototype ||
-      Object.hasOwn(this, Symbol.iterator) ||
-      Object.getOwnPropertyDescriptor(SelectedSceneDrawRows.prototype, Symbol.iterator)?.value !==
-        selectedIterator
-    )
+    if (!hasNativeMember(this, SelectedSceneDrawRows.prototype, Symbol.iterator, selectedIterator))
       return this;
     const indexed = this.source.indexedSlots(kind);
     if (indexed === undefined) return this;
@@ -137,8 +142,9 @@ export class SelectedSceneDrawRows extends FrameListBase<RenderableSnapshot> {
   findDrawContent<T>(
     requireMaterials: boolean,
     read: (entity: number, content: RowContent) => T | undefined,
+    admit?: DrawContentAdmission,
   ): T | undefined {
-    return this.columns.findDrawContent(requireMaterials, read, this.members);
+    return this.columns.findDrawContent(requireMaterials, read, admit, this.members);
   }
 }
 

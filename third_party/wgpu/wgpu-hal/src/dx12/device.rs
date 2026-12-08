@@ -227,6 +227,7 @@ impl super::Device {
             mem_allocator,
             compiler_container,
             shader_cache: Default::default(),
+            disk_shader_cache: super::disk_cache::DiskShaderCache::from_env(),
             counters: Default::default(),
             limits: limits.clone(),
         })
@@ -417,21 +418,56 @@ impl super::Device {
         }
 
         let source_name = stage.module.raw_name.as_deref();
+        let stage_str = naga::back::hlsl::shader_stage_to_hlsl_str(naga_stage);
+        let shader_model_str = key.shader_model.to_str();
+        let full_stage = format!("{stage_str}_{shader_model_str}");
 
-        let full_stage = format!(
-            "{}_{}",
-            naga::back::hlsl::shader_stage_to_hlsl_str(naga_stage),
-            key.shader_model.to_str()
-        );
+        let disk_key = if self.disk_shader_cache.is_enabled() {
+            let (compiler_kind, compiler_version) = self.compiler_container.cache_identity();
+            let owned_args = self
+                .compiler_container
+                .cache_compile_args(self, source_name);
+            let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+            let key_input = super::disk_cache::DiskCacheKeyInput {
+                format_version: super::disk_cache::CACHE_FORMAT_VERSION,
+                compiler_kind,
+                compiler_version,
+                shader_model: shader_model_str,
+                stage: stage_str,
+                entry_point: &key.entry_point,
+                compile_args: &arg_refs,
+                hlsl_source: &key.source,
+            };
+            Some(key_input.compute_hash())
+        } else {
+            None
+        };
 
-        let compiled_shader = self.compiler_container.compile(
-            self,
-            &key.source,
-            source_name,
-            &key.entry_point,
-            stage_bit,
-            &full_stage,
-        )?;
+        let compiled_shader = if let Some(ref hash) = disk_key {
+            if let Some(cached_bytes) = self.disk_shader_cache.get(hash) {
+                super::CompiledShader::Precompiled(cached_bytes)
+            } else {
+                let compiled = self.compiler_container.compile(
+                    self,
+                    &key.source,
+                    source_name,
+                    &key.entry_point,
+                    stage_bit,
+                    &full_stage,
+                )?;
+                self.disk_shader_cache.put(hash, compiled.as_bytes());
+                compiled
+            }
+        } else {
+            self.compiler_container.compile(
+                self,
+                &key.source,
+                source_name,
+                &key.entry_point,
+                stage_bit,
+                &full_stage,
+            )?
+        };
 
         {
             let mut shader_cache = self.shader_cache.lock();

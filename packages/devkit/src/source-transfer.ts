@@ -132,14 +132,8 @@ function parseProjectLockfile(text: string, root: string) {
   }
   const document = documents.at(-1);
   const value = document?.toJSON();
-  if (
-    document === undefined ||
-    value === null ||
-    typeof value !== 'object' ||
-    Array.isArray(value)
-  ) {
+  if (document === undefined || value === null || typeof value !== 'object' || Array.isArray(value))
     conflict(root, 'project pnpm lockfile document is missing or invalid');
-  }
   return { documents, value: value as Lockfile };
 }
 

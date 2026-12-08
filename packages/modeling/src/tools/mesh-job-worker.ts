@@ -10,6 +10,11 @@ import {
 // Self-reference keeps one modeling module instance shared with the job's own imports.
 import { buildMeshJobSet, type MeshJobRequest } from '@forgeax/engine-modeling';
 import type { ByteCache } from '@forgeax/engine-types';
+import { initModelingKernel } from './kernel';
+
+// With no payload the session policy 'auto' builds on the TypeScript operators, and a job
+// that needs the kernel (composeSurface) reports model-capability-unavailable itself.
+initModelingKernel();
 
 /** One Worker serves builds one at a time; job modules stay loaded between them. */
 export interface MeshJobWorkerData {

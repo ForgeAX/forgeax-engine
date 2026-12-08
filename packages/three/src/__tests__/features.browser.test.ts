@@ -142,13 +142,7 @@ it.each([THREE.SRGBColorSpace])('updates paused video frames in %s through sourc
         reference = await renderReference(scene, camera);
       await saveBrowserEvidence(`video-${colorSpace || 'raw'}-${phase}`, capture, reference);
       comparePixels(displayPixels(capture), reference);
-      await expect(verifyReplay(capture)).rejects.toMatchObject({
-        code: 'replay-event-failed',
-        detail: {
-          kind: 'copyExternalImageToTexture',
-          cause: 'external image sources are not self-contained',
-        },
-      });
+      await verifyReplay(capture);
     }
     texture.dispose();
   } finally {

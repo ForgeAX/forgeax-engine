@@ -1,3 +1,4 @@
+import { RhiError } from '@forgeax/engine-rhi';
 import { MATERIAL_SCENE_ADDRESS_UNIT_BYTES, type MeshAsset } from '@forgeax/engine-types';
 import type { GpuInputDescriptorReservation } from './gpu-input-arena';
 import type { MaterialAllocation, MeshAllocation } from './gpu-scene';
@@ -11,6 +12,7 @@ import {
 import { GPU_SCENE_LAYOUTS } from './gpu-scene-schema';
 import type { MaterialResource } from './material-resource';
 import type { MaterialSnapshot, RenderableSnapshot } from './render-system-extract';
+import { CapturedSceneTransform } from './scene/captured-transform';
 import { projectMeshDrawSnapshot } from './scene/mesh-draw';
 import type { MeshGeometry } from './scene/mesh-frame';
 import {
@@ -184,6 +186,23 @@ export class GpuSceneSourceRows {
     return range.start;
   }
 
+  /** Capture before construction can fail so retirement always sees the exact private descriptor. */
+  private captureResource<K, Claim extends GpuSceneSourceResource>(
+    owners: Map<K, Claim>,
+    key: K,
+    prepare: (key: K, capture: (claim: Claim) => void) => Claim,
+  ): Claim {
+    let claim: Claim;
+    try {
+      claim = prepare.call(this.resources, key, (held) => owners.set(key, held));
+    } finally {
+      this.descriptorBytes += (owners.get(key)?.privateDescriptor?.wordCount ?? 0) * 4;
+    }
+    if (owners.get(key) !== claim)
+      throw new Error('Source resource construction has no custody receipt');
+    return claim;
+  }
+
   *reserve(current: () => boolean, available: (slot: number) => boolean): Generator<void> {
     for (const [index, source] of this.sources.entries()) {
       if (!current()) throw new Error('Source row reservation is not current');
@@ -194,17 +213,7 @@ export class GpuSceneSourceRows {
         throw new Error('Source bindings were not captured');
       for (const resource of this.materialsFor(index)) {
         if (!this.materials.has(resource)) {
-          let claim: GpuSceneSourceMaterial;
-          try {
-            claim = this.resources.material(resource, (captured) => {
-              this.materials.set(resource, captured);
-            });
-          } finally {
-            this.descriptorBytes +=
-              (this.materials.get(resource)?.privateDescriptor?.wordCount ?? 0) * 4;
-          }
-          if (this.materials.get(resource) !== claim)
-            throw new Error('Source material construction has no custody receipt');
+          const claim = this.captureResource(this.materials, resource, this.resources.material);
           if (claim.payload !== undefined)
             this.extent.material = Math.max(
               this.extent.material,
@@ -216,15 +225,7 @@ export class GpuSceneSourceRows {
       }
       let mesh = this.meshes.get(geometry);
       if (mesh === undefined) {
-        try {
-          mesh = this.resources.mesh(geometry, (captured) => {
-            this.meshes.set(geometry, captured);
-          });
-        } finally {
-          this.descriptorBytes +=
-            (this.meshes.get(geometry)?.privateDescriptor?.wordCount ?? 0) * 4;
-        }
-        if (mesh === undefined) throw new Error('Source Mesh construction has no custody receipt');
+        mesh = this.captureResource(this.meshes, geometry, this.resources.mesh);
         yield;
       }
       const material = this.materials.get(snapshot.material);
@@ -264,8 +265,15 @@ export class GpuSceneSourceRows {
     const instanceView = new DataView(instance.buffer);
     const primitive = new Uint8Array(GPU_SCENE_LAYOUTS.primitive.stride);
     const primitiveView = new DataView(primitive.buffer);
+    const writeTransform = (slot: number, matrix: Float32Array, offset: number) => {
+      encodeResetSceneTransform(transformView, 0, slot, matrix, offset, stamp());
+      task.writeRows('transform', slot * TRANSFORM, transform).unwrap();
+    };
+    const ensure = (label: string) => {
+      if (!current()) throw new Error(`Source ${label} encoding is not current`);
+    };
     for (const material of this.materials.values()) {
-      if (!current()) throw new Error('Source material encoding is not current');
+      ensure('material');
       if (material.payload !== undefined) {
         const data = material.payload.bytes;
         for (let offset = 0; offset < data.byteLength; offset += 64 * 1024) {
@@ -277,21 +285,18 @@ export class GpuSceneSourceRows {
             )
             .unwrap();
           yield;
-          if (!current()) throw new Error('Source material encoding is not current');
+          ensure('material');
         }
       }
     }
     for (const row of this.rows) {
-      if (!current()) throw new Error('Source numeric encoding is not current');
-      encodeResetSceneTransform(
-        transformView,
-        0,
+      ensure('numeric');
+      const pose = CapturedSceneTransform.storage(row.snapshot.transform);
+      writeTransform(
         row.transformStart,
-        row.snapshot.transform.world,
-        0,
-        stamp(),
+        CapturedSceneTransform.column(pose),
+        CapturedSceneTransform.offset(pose),
       );
-      task.writeRows('transform', row.transformStart * TRANSFORM, transform).unwrap();
       encodeScenePrimitive(
         primitiveView,
         row.source,
@@ -302,7 +307,7 @@ export class GpuSceneSourceRows {
       task.writeRows('primitive', row.recordIndex * primitive.byteLength, primitive).unwrap();
       yield;
       for (let ordinal = 0; ordinal < row.instanceCount; ordinal++) {
-        if (!current()) throw new Error('Source numeric encoding is not current');
+        ensure('numeric');
         const local = row.snapshot.instances?.transforms;
         const transformIndex =
           row.snapshot.instances === undefined ? 0 : row.instanceTransformStart + ordinal;
@@ -310,15 +315,7 @@ export class GpuSceneSourceRows {
         task.writeRows('instance', (row.instanceStart + ordinal) * INSTANCE, instance).unwrap();
         if (transformIndex !== 0) {
           const hasLocal = local !== undefined && local.length >= (ordinal + 1) * 16;
-          encodeResetSceneTransform(
-            transformView,
-            0,
-            transformIndex,
-            hasLocal ? local : IDENTITY,
-            hasLocal ? ordinal * 16 : 0,
-            stamp(),
-          );
-          task.writeRows('transform', transformIndex * TRANSFORM, transform).unwrap();
+          writeTransform(transformIndex, hasLocal ? local : IDENTITY, hasLocal ? ordinal * 16 : 0);
         }
         yield;
       }
@@ -326,21 +323,18 @@ export class GpuSceneSourceRows {
   }
 
   /** One exact address claim per grant, after native writes have been fenced by Source. */
+  private retireResource<K>(owners: Map<K, GpuSceneSourceResource>): boolean {
+    const next = owners.entries().next().value;
+    if (next === undefined) return false;
+    const [key, claim] = next;
+    claim.release();
+    this.descriptorBytes -= (claim.privateDescriptor?.wordCount ?? 0) * 4;
+    owners.delete(key);
+    return true;
+  }
+
   retireStep(): boolean {
-    const material = this.materials.entries().next().value;
-    if (material !== undefined) {
-      material[1].release();
-      this.descriptorBytes -= (material[1].privateDescriptor?.wordCount ?? 0) * 4;
-      this.materials.delete(material[0]);
-      return false;
-    }
-    const mesh = this.meshes.entries().next().value;
-    if (mesh !== undefined) {
-      mesh[1].release();
-      this.descriptorBytes -= (mesh[1].privateDescriptor?.wordCount ?? 0) * 4;
-      this.meshes.delete(mesh[0]);
-      return false;
-    }
+    if (this.retireResource(this.materials) || this.retireResource(this.meshes)) return false;
     const range = this.held.at(-1);
     if (range !== undefined) {
       range.release();
@@ -354,4 +348,55 @@ export class GpuSceneSourceRows {
     this.sources = [];
     return true;
   }
+}
+
+const releasedSource = () => false;
+
+/** A Source owns callbacks only until exact release; a failed release is never retried blindly. */
+export function sourceResource<
+  T extends Omit<GpuSceneSourceResource, 'isCurrent' | 'release' | 'adopt'>,
+>(
+  facts: T,
+  current: () => boolean,
+  release: () => void,
+  adopt: () => void,
+): T & GpuSceneSourceResource {
+  let active = true;
+  let failure: { cause: unknown } | undefined;
+  const run = (fn: () => void) => {
+    try {
+      fn();
+    } catch (cause) {
+      failure = { cause };
+      throw cause;
+    }
+  };
+  return Object.freeze(
+    Object.assign(facts, {
+      adopt: () => {
+        if (failure !== undefined) throw failure.cause;
+        if (!active) throw resourceHoldInvalid();
+        run(adopt);
+      },
+      isCurrent: () =>
+        failure === undefined && active && current() && active && failure === undefined,
+      release: () => {
+        if (failure !== undefined) throw failure.cause;
+        if (!active) return;
+        active = false;
+        run(() => {
+          release();
+          // Keep a released receipt inspectable without retaining its Scene callbacks.
+          current = release = adopt = releasedSource;
+        });
+      },
+    }),
+  );
+}
+
+export function resourceHoldInvalid(): RhiError {
+  return RhiError.invalidDescriptor(
+    'one live sealed resource frame issued by this GPU Scene, transferred once',
+    'seal a fresh source/read-domain probe before transferring its hold-only references',
+  );
 }

@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildRiverPhysicsCandidateInput,
   buildWaterBodyGeometry,
+  createWaterSplineDistanceSampler,
   flattenSplineSegments,
   riverSplineCollisionConvexes,
   sampleSplineSegments,
@@ -185,6 +186,19 @@ const areaXZ = (mesh: MeshAsset | undefined) => {
 };
 
 describe('water R1 body geometry', () => {
+  it('samples the final open spline point after summing inexact segment lengths', () => {
+    const linear = { interpolationMode: 'linear' } as const;
+    const spline = body('river', [
+      point(0, 0, 0, linear),
+      point(1, 1, 1, linear),
+      point(2, 2, 4, linear),
+    ]).spline;
+    const sampler = createWaterSplineDistanceSampler(spline);
+    for (const distance of [sampler.lengthM, sampler.lengthM + 1]) {
+      expect(sampler.sampleAtDistanceM(distance).positionM).toEqual([2, 2, 4]);
+    }
+  });
+
   it('keeps every default River spline mesh triangle front-facing', () => {
     const river = body('river', [point(0, 0, 0), point(1, 8, 0)], false);
     const geometry = buildWaterBodyGeometry(river);
@@ -1768,6 +1782,20 @@ describe('water R1 body geometry', () => {
     const cooked = packed.value['ocean/main'];
     expect(cooked.oceanCenterM).toEqual([-1, 1]);
     expect(cooked.geometryAuthoringWorldMatrixM).toEqual(matrix);
+    const inputMatrix = [...matrix];
+    const inputLocation = [1, 1];
+    const admitted = new WaterSystem(() => undefined)
+      .mountBody('ocean-instance', 'v1', {
+        ...cooked,
+        geometryAuthoringWorldMatrixM: inputMatrix,
+        savedZoneLocationWorldXZ: inputLocation,
+      })
+      .unwrap().asset;
+    inputMatrix[13] = 0;
+    inputLocation[0] = 2;
+    expect(admitted.geometryAuthoringWorldMatrixM).toEqual(matrix);
+    expect(admitted.savedZoneLocationWorldXZ).toEqual([1, 1]);
+
     expect(cooked.geometrySnapshot?.queryFootprint.outer).toEqual(
       expect.arrayContaining([
         [-21, -11],

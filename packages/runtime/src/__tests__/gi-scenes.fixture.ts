@@ -406,7 +406,8 @@ export async function sceneHarness(
       await image('acceptance-after-measurement');
       (await recorder.frameBoundary()).unwrap();
       const tape = (await capture).unwrap();
-      const model = buildFrameModel(decodeTape(tape.bytes).unwrap());
+      const recorded = decodeTape(tape.bytes).unwrap();
+      const model = buildFrameModel(recorded);
       const resolve = model.works.find((work) =>
         work.pipeline?.shaders.some((shader) => shader.entryPoint === 'resolveProbeRays'),
       );
@@ -417,9 +418,13 @@ export async function sceneHarness(
           ),
           'The actual selected resolve shader must carry the expected sampling contract',
         );
-      const generate = model.works.find((work) =>
-        work.pipeline?.shaders.some((shader) => shader.entryPoint === 'generateProbeRays'),
-      );
+      const generationPass = model.passes.find((pass) => {
+        const event = recorded.events[pass.beginEventIndex];
+        return (
+          event?.kind === 'beginComputePass' && event.desc?.label === 'screen-probe.generate-rays'
+        );
+      });
+      const generate = model.works.find((work) => work.passIndex === generationPass?.passIndex);
       const expectedAngular = process.env.FORGEAX_GI_EXPECT_ANGULAR_SAMPLE;
       if (expectedResolveMarker && expectedAngular)
         assert(

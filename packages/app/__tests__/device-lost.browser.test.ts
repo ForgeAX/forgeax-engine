@@ -1,7 +1,7 @@
 import { testPlatform } from '../src/__tests__/platform-fixture';
 // device-lost.browser.test.ts -- M4 (w12) acceptanceCheck: 4-path coverage
 // for the device-lost internal subscription and App lifecycle in
-// packages/app/src/create-app.ts.
+// packages/app/src/app-assembly.ts.
 //
 // Anchors:
 //   - plan-strategy D-2: device loss is a recoverable renderer-owned interval.

@@ -1,5 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from './errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { failedPrecondition, type ModelingError } from './errors';
 import type { Model } from './model';
 import type { Rig } from './rig';
 
@@ -62,7 +62,7 @@ export async function captureModels<T>(
   >
 > {
   if (realm[SLOT] !== undefined) {
-    return err(modelingError('model-precondition', 'one capture runs at a time', {}));
+    return failedPrecondition('one capture runs at a time', {});
   }
   const sessions: Model[] = [];
   const rigs: Rig[] = [];

@@ -21,7 +21,6 @@ import {
   type PackBuildReadContext,
   type PackOutputMap,
   type PluginAssetSource,
-  projectDirectPackJson,
   resolvePackParameterValues,
   validatePluginAssetSource,
 } from '@forgeax/engine-pack/source';
@@ -333,15 +332,6 @@ export async function discoverPluginAssets(
   ): Promise<void> {
     for (const [sourceKey, output] of Object.entries(outputs)) {
       if (output.kind !== 'plugin') continue;
-      const declaration = sourceDeclarations.get(sourcePath);
-      await capturePluginSourceInput(
-        capturedSources,
-        sourcePath,
-        declaration?.sourceRevision ?? revision,
-      );
-      if (declaration?.format === 'pack.ts')
-        for (const input of declaration.sourceClosure)
-          await capturePluginSourceInput(capturedSources, input.path, input.digest);
       const source = validatePluginAssetSource(output);
       if (!source.ok) failure(sourcePath, source.error);
       const guid = AssetGuid.format(AssetGuid.derive(packageId, sourceKey));
@@ -478,12 +468,11 @@ export async function discoverPluginAssets(
         } else if (declaration.format === 'pack.json') {
           const parsed = declaration.value;
           if (parsed.format !== 'direct') continue;
-          const projected = projectDirectPackJson(parsed);
           const outputs = Object.fromEntries(
-            projected.assets.map((asset) => [
-              asset.sourceKey,
-              { ...asset.payload, kind: asset.kind },
-            ]),
+            Object.entries(parsed.assets)
+              .filter(([, asset]) => asset.kind === 'plugin')
+              .sort(([left], [right]) => left.localeCompare(right))
+              .map(([key, asset]) => [key, { ...asset.payload, kind: asset.kind }]),
           ) as PackOutputMap;
           await add(declaration.sourcePath, declaration.sourceRevision, parsed.packageId, outputs);
         }
@@ -553,12 +542,11 @@ export async function publishedPluginInventory(
   const published = await pack.readPluginDefinitions();
   for (const item of published) {
     const previous = bootstrap.assets.get(item.definition.guid);
-    if (previous && digest(previous.definition.asset) !== digest(item.definition.asset)) {
+    if (previous && digest(previous.definition.asset) !== digest(item.definition.asset))
       failure(
         previous.sourcePath,
         'plugin definition changed between bootstrap and ordinary cooking',
       );
-    }
     const program = item.definition.asset.program;
     const split = program.lastIndexOf('#');
     const locator = program.slice(0, split);

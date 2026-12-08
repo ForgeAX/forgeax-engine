@@ -1,7 +1,8 @@
 import { RAY_QUERY_FEATURE } from '@forgeax/engine-rhi';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { NativeBinding, NativeDevice } from '../binding';
+import type { NativeBinding, NativeDevice, NativeWindowBinding } from '../binding';
 import { NativeGPU, NativeGPUDevice } from '../gpu';
+import { bindNativeWindow } from '../index';
 import { NativeGPUTexture } from '../objects';
 
 const ADDON_ENV = 'FORGEAX_RHI_WGPU_NATIVE_ADDON';
@@ -129,4 +130,122 @@ it('retires native views with their presented texture even while JavaScript reta
   texture.expire();
   expect(release.mock.calls).toEqual([...views.map((view) => [view.nativeId]), [texture.nativeId]]);
   expect(() => texture.createView()).toThrow(/expired/);
+});
+
+describe('NativeGPUDevice async waiter dispatch', () => {
+  it('resolves work-done and map waiters through setPollWake and aborts on unmap or destroy', async () => {
+    let wake: (() => void) | undefined;
+    let nextWaiterId = 1;
+    let drained: Array<{ id: number; error: string | null }> = [];
+    const bufferUnmap = vi.fn();
+    const native = {
+      features: () => [],
+      limits: () => '{}',
+      drainErrors: () => '[]',
+      lostInfo: () => null,
+      release: vi.fn(),
+      destroy: vi.fn(),
+      createBuffer: () => 7,
+      bufferUnmap,
+      setPollWake: (cb: () => void) => {
+        wake = cb;
+      },
+      queueWorkDoneAsync: () => nextWaiterId++,
+      bufferMapAsync: () => nextWaiterId++,
+      drainCompletedWaiters: () => {
+        const out = drained;
+        drained = [];
+        return out;
+      },
+    } as unknown as NativeDevice;
+
+    const device = new NativeGPUDevice(native, {} as GPUAdapterInfo, undefined);
+    const triggerWake = wake as (() => void) | undefined;
+    expect(triggerWake).toBeDefined();
+
+    const w1 = device.queue.onSubmittedWorkDone();
+    const buf = device.createBuffer({ size: 16, usage: 0x0001 | 0x0008 });
+    const m1 = buf.mapAsync(0x0001);
+    const w2 = device.queue.onSubmittedWorkDone();
+
+    drained = [
+      { id: 1, error: null },
+      { id: 2, error: null },
+    ];
+    triggerWake?.();
+    await expect(w1).resolves.toBeUndefined();
+    await expect(m1).resolves.toBeUndefined();
+    expect(buf.mapState).toBe('mapped');
+    buf.unmap();
+    expect(bufferUnmap).toHaveBeenCalledWith(7);
+
+    // Unmapping while a mapAsync is still pending rejects the waiter immediately.
+    const m2 = buf.mapAsync(0x0001);
+    buf.unmap();
+    await expect(m2).rejects.toThrow(/unmapped/i);
+
+    // Destroying the device resolves remaining work-done waiters cleanly.
+    device.destroy();
+    await expect(w2).resolves.toBeUndefined();
+  });
+});
+
+describe('NativeWindow fullscreen control', () => {
+  it('toggles fullscreen through the native binding and reflects fullscreen facts', () => {
+    let fullscreen = false;
+    const binding = {
+      requestAdapter: () => null,
+      preferredFormat: () => 'bgra8unorm',
+      supportedAlphaModes: () => ['opaque'],
+      configure: vi.fn(),
+      acquireTexture: vi.fn(),
+      present: vi.fn(),
+      unconfigure: vi.fn(),
+      facts: () =>
+        JSON.stringify({ width: 1920, height: 1080, scaleFactor: 1, visible: true, fullscreen }),
+      resize: vi.fn(),
+      requestRedraw: vi.fn(),
+      setPointerLock: () => false,
+      setFullscreen: (next: boolean) => {
+        fullscreen = next;
+        return fullscreen;
+      },
+      gamepads: () => 'null',
+      setImeArea: () => 0,
+      pollEvents: () => '[]',
+      close: vi.fn(),
+    } as unknown as NativeWindowBinding;
+
+    const win = bindNativeWindow(binding);
+    expect(win.facts().unwrap().fullscreen).toBe(false);
+    expect(win.setFullscreen(true).unwrap()).toBe(true);
+    expect(win.facts().unwrap().fullscreen).toBe(true);
+    expect(win.setFullscreen(false).unwrap()).toBe(false);
+    expect(win.facts().unwrap().fullscreen).toBe(false);
+  });
+
+  it('returns an explicit unavailable Result when an older addon lacks setFullscreen', () => {
+    const binding = {
+      requestAdapter: () => null,
+      preferredFormat: () => 'bgra8unorm',
+      supportedAlphaModes: () => ['opaque'],
+      configure: vi.fn(),
+      acquireTexture: vi.fn(),
+      present: vi.fn(),
+      unconfigure: vi.fn(),
+      facts: () => JSON.stringify({ width: 1280, height: 720, scaleFactor: 1, visible: true }),
+      resize: vi.fn(),
+      requestRedraw: vi.fn(),
+      setPointerLock: () => false,
+      gamepads: () => 'null',
+      setImeArea: () => 0,
+      pollEvents: () => '[]',
+      close: vi.fn(),
+    } as unknown as NativeWindowBinding;
+
+    const win = bindNativeWindow(binding);
+    const result = win.setFullscreen(true);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe('rhi-not-available');
+  });
 });

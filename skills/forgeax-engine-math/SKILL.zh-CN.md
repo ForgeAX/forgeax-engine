@@ -112,6 +112,9 @@ if (hit) {
 const candidates = pickVertex(world, cameraEntity, sx, sy, w, h, { limit: 5 });
 ```
 
+> [!NOTE]
+> `pickTriangle` 与 `pickVertex*` 依赖 CPU 网格几何。若场景以 `{ usage: 'render' }` 加载（`game-3d` 模板默认），上传后会剥离 CPU 顶点/索引缓冲并导致 `pickTriangle` 永久返回 `{ status: 'unavailable', reason: 'cpu-geometry-unavailable' }`；需要精确拾取时去掉 `{ usage: 'render' }` 或以默认 usage 加载目标网格。
+
 ## worldToScreen：世界坐标转屏幕像素
 
 `ray.worldToScreen` 与 `screenToRay` 对偶，将世界空间 3D 点投影回屏幕像素。内部计算 `mat4 * vec4` 保留透视除法前的 w；`projectPoint` 丢弃 w，因此不能复用。

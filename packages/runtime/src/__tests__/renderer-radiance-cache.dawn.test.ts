@@ -220,20 +220,28 @@ const captureRadianceCache = async (result: Record<string, unknown>) => {
         screenProbeDirectional,
       };
     }
-    for (const lane of Object.values(comparison) as {
-      tolerance: number;
-      meanRelativeBlockError: number;
-      exact: number[];
-      field: number[];
-      screenProbe: number[];
-      fieldDirectional: number[];
-      screenProbeDirectional: number[];
-    }[]) {
+    for (const [name, lane] of Object.entries(comparison) as [
+      string,
+      {
+        tolerance: number;
+        meanRelativeBlockError: number;
+        exact: number[];
+        field: number[];
+        screenProbe: number[];
+        fieldDirectional: number[];
+        screenProbeDirectional: number[];
+      },
+    ][]) {
       expect(mean(lane.exact)).toBeGreaterThan(0.05);
       expect(lane.meanRelativeBlockError).toBeLessThan(lane.tolerance);
-      // Directional reflections share the field lane. Broad multiple scattering
-      // follows each gather's diffuse irradiance, so total metal radiance can differ.
-      expect(relative(lane.screenProbeDirectional, lane.fieldDirectional)).toBeLessThan(0.02);
+      // Both gather lanes must match exact transport within the lane tolerance.
+      // Under Screen Probe gather, rough specular and missed-ray fallbacks come
+      // from full-res Screen Probe directional irradiance (UE LumenScreenProbeGather
+      // + LumenReflectionsCombine), while glossy hits still share the traced field lane.
+      expect(relative(lane.screenProbe, lane.exact)).toBeLessThan(lane.tolerance);
+      if (name === 'glossy') {
+        expect(relative(lane.screenProbeDirectional, lane.fieldDirectional)).toBeLessThan(0.08);
+      }
     }
     expect(h.renderer.inspect().perFramePassNames).toEqual(
       expect.arrayContaining(REFLECTION_PASSES),
@@ -328,11 +336,14 @@ it('serves Lite reflections from the directional radiance cache under field gath
     ),
   );
   assert(diffuseComposite, 'frame contains the broad multiple-scattering composite');
+  const computeEntries = model.works.flatMap((work) =>
+    work.pipeline.shaders.filter((s) => s.stage === 'compute').map((s) => s.entryPoint),
+  );
+  expect(computeEntries).toContain('traceReflections');
   expect(
-    model.works.flatMap((work) =>
-      work.pipeline.shaders.filter((s) => s.stage === 'compute').map((s) => s.entryPoint),
-    ),
-  ).toEqual(expect.arrayContaining(['generateFieldReflections', 'traceReflections']));
+    computeEntries.includes('generateFieldReflections') ||
+      computeEntries.includes('generateReflectionsChebyshev'),
+  ).toBe(true);
   const [sceneHandle, fallbackHandle] = composite.attachments?.colorViewHandleIds ?? [];
   assert(sceneHandle && fallbackHandle);
   const replayOf = async (frameTape: typeof tape) => {

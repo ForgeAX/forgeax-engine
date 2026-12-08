@@ -35,12 +35,16 @@ function expectError(
 }
 
 describe('current-frame observation lease', () => {
-  it('accepts an opaque texture descriptor with a fresh frame lifetime', () => {
-    const result = createCurrentFrameObservationLease(descriptor(), 7);
+  it.each([
+    'rgba16float',
+    'rg11b10ufloat',
+  ] as const)('leases the current %s texture with its physical format', (format) => {
+    const target = descriptor({ format });
+    const result = createCurrentFrameObservationLease(target, 7);
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.descriptor).toEqual(descriptor());
+    expect(result.value.descriptor).toEqual(target);
     expect(result.value.state).toBe('active');
     expect(result.value.beginReadback().ok).toBe(true);
   });

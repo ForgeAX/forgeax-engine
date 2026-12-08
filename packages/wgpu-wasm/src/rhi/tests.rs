@@ -739,7 +739,7 @@ fn test_wasm_instance_survives_parse_error_then_success() {
     );
     let vbs = res2.unwrap();
     assert_eq!(vbs.len(), 1);
-    let layout = vbs[0].as_ref().expect("valid vertex buffer layout");
+    let layout = &vbs[0];
     assert_eq!(layout.array_stride, 32);
     assert_eq!(layout.attributes.len(), 1);
     assert_eq!(layout.attributes[0].shader_location, 0);

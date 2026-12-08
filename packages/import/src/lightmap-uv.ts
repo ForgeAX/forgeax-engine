@@ -67,8 +67,25 @@ function lightmapUvError<K extends LightmapUvErrorCode>(
   code: K,
   detail: LightmapUvErrorDetailByCode[K],
 ): LightmapUvErrorOf<K> {
-  const { expected, hint } = LIGHTMAP_UV_ERROR_POLICY[code];
-  return { code, expected, hint, detail };
+  return { code, ...LIGHTMAP_UV_ERROR_POLICY[code], detail };
+}
+
+const lightmapUvErr = <K extends LightmapUvErrorCode>(
+  code: K,
+  detail: LightmapUvErrorDetailByCode[K],
+): Result<never, LightmapUvError> => err(lightmapUvError(code, detail) as LightmapUvError);
+
+function overlapError(levels: readonly UvTriangles[], startIndex: number, uvSet: LightmapUvSet) {
+  for (const [offset, level] of levels.entries()) {
+    const triangles = findOverlap(level);
+    if (triangles !== undefined)
+      return lightmapUvErr('lightmap-uv-overlap', {
+        lodIndex: startIndex + offset,
+        uvSet,
+        triangles,
+      });
+  }
+  return undefined;
 }
 
 /**
@@ -109,34 +126,22 @@ export function validateLightmapUvs(
     triangles.push(read.value);
   }
   const [lod0, ...lower] = triangles as [UvTriangles, ...UvTriangles[]];
-  const lod0Overlap = findOverlap(lod0);
-  if (lod0Overlap !== undefined) {
-    return err(
-      lightmapUvError('lightmap-uv-overlap', { lodIndex: 0, uvSet, triangles: lod0Overlap }),
-    );
-  }
+  const lod0Overlap = overlapError([lod0], 0, uvSet);
+  if (lod0Overlap !== undefined) return lod0Overlap;
   const lod0Grid = buildGrid(lod0);
   for (const [offset, level] of lower.entries()) {
     const triangle = findUncovered(level, lod0, lod0Grid);
     if (triangle === undefined) continue;
-    const diagnostic = lightmapUvError('lod-lightmap-uv-mismatch', {
-      lodIndex: offset + 1,
-      uvSet,
-      triangle,
+    const lowerOverlap = overlapError(lower, 1, uvSet);
+    if (lowerOverlap !== undefined) return lowerOverlap;
+    return ok({
+      storage: 'per-lod',
+      diagnostic: lightmapUvError('lod-lightmap-uv-mismatch', {
+        lodIndex: offset + 1,
+        uvSet,
+        triangle,
+      }),
     });
-    for (const [lowerOffset, perLodLevel] of lower.entries()) {
-      const overlap = findOverlap(perLodLevel);
-      if (overlap !== undefined) {
-        return err(
-          lightmapUvError('lightmap-uv-overlap', {
-            lodIndex: lowerOffset + 1,
-            uvSet,
-            triangles: overlap,
-          }),
-        );
-      }
-    }
-    return ok({ storage: 'per-lod', diagnostic });
   }
   return ok({ storage: 'shared' });
 }
@@ -148,9 +153,7 @@ function readUvTriangles(
 ): Result<UvTriangles, LightmapUvError> {
   const projection = deriveVertexLayoutProjection(mesh.attributes);
   const entry = projection.attributes.find((attribute) => attribute.key === uvSet);
-  if (entry === undefined) {
-    return err(lightmapUvError('lightmap-uv-missing', { lodIndex, uvSet }));
-  }
+  if (entry === undefined) return lightmapUvErr('lightmap-uv-missing', { lodIndex, uvSet });
   const floats = mesh.vertices;
   const vertexCount = deriveVertexCount(mesh.vertices, projection) ?? 0;
   const strideFloats = projection.arrayStride / 4;
@@ -159,16 +162,13 @@ function readUvTriangles(
   for (let vertex = 0; vertex < vertexCount; vertex += 1) {
     const u = floats[vertex * strideFloats + offsetFloats] ?? Number.NaN;
     const v = floats[vertex * strideFloats + offsetFloats + 1] ?? Number.NaN;
-    if (!(u >= 0 && u <= 1 && v >= 0 && v <= 1)) {
-      return err(
-        lightmapUvError('lightmap-uv-out-of-range', {
-          lodIndex,
-          uvSet,
-          vertexIndex: vertex,
-          uv: [u, v],
-        }),
-      );
-    }
+    if (!(u >= 0 && u <= 1 && v >= 0 && v <= 1))
+      return lightmapUvErr('lightmap-uv-out-of-range', {
+        lodIndex,
+        uvSet,
+        vertexIndex: vertex,
+        uv: [u, v],
+      });
     uvs[vertex * 2] = u;
     uvs[vertex * 2 + 1] = v;
   }
@@ -179,9 +179,7 @@ function readUvTriangles(
     const at = (i: number): number =>
       mesh.indices === undefined ? i : (mesh.indices[submesh.indexOffset + i] ?? -1);
     const step = submesh.topology === 'triangle-list' ? 3 : 1;
-    for (let i = 0; i + 2 < count; i += step) {
-      corners.push(at(i), at(i + 1), at(i + 2));
-    }
+    for (let i = 0; i + 2 < count; i += step) corners.push(at(i), at(i + 1), at(i + 2));
   }
   const coords = new Float64Array(corners.length * 2);
   for (const [slot, vertex] of corners.entries()) {
@@ -197,15 +195,10 @@ interface Grid {
   readonly cells: readonly number[][];
 }
 
-function cellOf(value: number, size: number): number {
-  return Math.min(size - 1, Math.max(0, Math.floor(value * size)));
-}
+const cellOf = (value: number, size: number) =>
+  Math.min(size - 1, Math.max(0, Math.floor(value * size)));
 
-function triangleCells(
-  tris: UvTriangles,
-  t: number,
-  size: number,
-): readonly [number, number, number, number] {
+function triangleCells(tris: UvTriangles, t: number, size: number) {
   const c = tris.coords;
   const o = t * 6;
   const us = [c[o] ?? 0, c[o + 2] ?? 0, c[o + 4] ?? 0];
@@ -215,7 +208,7 @@ function triangleCells(
     cellOf(Math.min(...vs) - EPSILON, size),
     cellOf(Math.max(...us) + EPSILON, size),
     cellOf(Math.max(...vs) + EPSILON, size),
-  ];
+  ] as const;
 }
 
 function buildGrid(tris: UvTriangles): Grid {
@@ -223,23 +216,30 @@ function buildGrid(tris: UvTriangles): Grid {
   const cells: number[][] = Array.from({ length: size * size }, () => []);
   for (let t = 0; t < tris.count; t += 1) {
     const [x0, y0, x1, y1] = triangleCells(tris, t, size);
-    for (let y = y0; y <= y1; y += 1) {
+    for (let y = y0; y <= y1; y += 1)
       for (let x = x0; x <= x1; x += 1) cells[y * size + x]?.push(t);
-    }
   }
   return { size, cells };
 }
 
 function signedArea(c: Float64Array, o: number): number {
-  const [ax, ay, bx, by, cx, cy] = [c[o], c[o + 1], c[o + 2], c[o + 3], c[o + 4], c[o + 5]] as [
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-  ];
-  return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+  const ax = c[o] as number;
+  const ay = c[o + 1] as number;
+  return (
+    ((c[o + 2] as number) - ax) * ((c[o + 5] as number) - ay) -
+    ((c[o + 3] as number) - ay) * ((c[o + 4] as number) - ax)
+  );
+}
+
+function projectTri(c: Float64Array, tri: number, nx: number, ny: number, length: number) {
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (let k = 0; k < 3; k += 1) {
+    const d = ((c[tri * 6 + k * 2] ?? 0) * nx + (c[tri * 6 + k * 2 + 1] ?? 0) * ny) / length;
+    if (d < min) min = d;
+    if (d > max) max = d;
+  }
+  return [min, max] as const;
 }
 
 /** Separating-axis test that ignores contact along shared edges or vertices. */
@@ -255,20 +255,8 @@ function trianglesOverlap(c: Float64Array, a: number, b: number): boolean {
       const ny = (c[p] ?? 0) - (c[q] ?? 0);
       const length = Math.hypot(nx, ny);
       if (length === 0) continue;
-      let minA = Number.POSITIVE_INFINITY;
-      let maxA = Number.NEGATIVE_INFINITY;
-      let minB = Number.POSITIVE_INFINITY;
-      let maxB = Number.NEGATIVE_INFINITY;
-      for (let k = 0; k < 3; k += 1) {
-        const da =
-          ((c[owner * 6 + k * 2] ?? 0) * nx + (c[owner * 6 + k * 2 + 1] ?? 0) * ny) / length;
-        const db =
-          ((c[other * 6 + k * 2] ?? 0) * nx + (c[other * 6 + k * 2 + 1] ?? 0) * ny) / length;
-        minA = Math.min(minA, da);
-        maxA = Math.max(maxA, da);
-        minB = Math.min(minB, db);
-        maxB = Math.max(maxB, db);
-      }
+      const [minA, maxA] = projectTri(c, owner, nx, ny, length);
+      const [minB, maxB] = projectTri(c, other, nx, ny, length);
       if (Math.min(maxA, maxB) - Math.max(minA, minB) <= EPSILON) return false;
     }
   }
@@ -278,21 +266,27 @@ function trianglesOverlap(c: Float64Array, a: number, b: number): boolean {
 function findOverlap(tris: UvTriangles): readonly [number, number] | undefined {
   const grid = buildGrid(tris);
   const bounds = Array.from({ length: tris.count }, (_, t) => triangleCells(tris, t, grid.size));
+  const areaEps = EPSILON * EPSILON;
   for (let cell = 0; cell < grid.cells.length; cell += 1) {
     const members = grid.cells[cell] ?? [];
     const x = cell % grid.size;
     const y = Math.floor(cell / grid.size);
     for (let i = 0; i < members.length; i += 1) {
       const a = members[i] ?? 0;
-      if (Math.abs(signedArea(tris.coords, a * 6)) <= EPSILON * EPSILON) continue;
+      if (Math.abs(signedArea(tris.coords, a * 6)) <= areaEps) continue;
       for (let j = i + 1; j < members.length; j += 1) {
         const b = members[j] ?? 0;
-        if (Math.abs(signedArea(tris.coords, b * 6)) <= EPSILON * EPSILON) continue;
         const ba = bounds[a];
         const bb = bounds[b];
         // Test each pair only in the first cell both triangles share.
-        if (ba === undefined || bb === undefined) continue;
-        if (x !== Math.max(ba[0], bb[0]) || y !== Math.max(ba[1], bb[1])) continue;
+        if (
+          ba === undefined ||
+          bb === undefined ||
+          x !== Math.max(ba[0], bb[0]) ||
+          y !== Math.max(ba[1], bb[1]) ||
+          Math.abs(signedArea(tris.coords, b * 6)) <= areaEps
+        )
+          continue;
         if (trianglesOverlap(tris.coords, a, b)) return [a, b];
       }
     }
@@ -309,9 +303,10 @@ function covers(c: Float64Array, t: number, u: number, v: number): boolean {
     const q = o + ((edge + 1) % 3) * 2;
     const px = c[p] ?? 0;
     const py = c[p + 1] ?? 0;
-    const cross = ((c[q] ?? 0) - px) * (v - py) - ((c[q + 1] ?? 0) - py) * (u - px);
-    const edgeLength = Math.hypot((c[q] ?? 0) - px, (c[q + 1] ?? 0) - py);
-    if ((area > 0 ? cross : -cross) < -EPSILON * edgeLength) return false;
+    const dx = (c[q] ?? 0) - px;
+    const dy = (c[q + 1] ?? 0) - py;
+    const cross = dx * (v - py) - dy * (u - px);
+    if ((area > 0 ? cross : -cross) < -EPSILON * Math.hypot(dx, dy)) return false;
   }
   return true;
 }
@@ -321,15 +316,15 @@ function findUncovered(level: UvTriangles, lod0: UvTriangles, grid: Grid): numbe
   const c = level.coords;
   for (let t = 0; t < level.count; t += 1) {
     const o = t * 6;
-    const [ax, ay, bx, by, cx, cy] = [c[o], c[o + 1], c[o + 2], c[o + 3], c[o + 4], c[o + 5]] as [
-      number,
-      number,
-      number,
-      number,
-      number,
-      number,
+    const [ax, ay, bx, by, cx, cy] = [
+      c[o] as number,
+      c[o + 1] as number,
+      c[o + 2] as number,
+      c[o + 3] as number,
+      c[o + 4] as number,
+      c[o + 5] as number,
     ];
-    const samples: readonly (readonly [number, number])[] = [
+    for (const [u, v] of [
       [ax, ay],
       [bx, by],
       [cx, cy],
@@ -337,8 +332,7 @@ function findUncovered(level: UvTriangles, lod0: UvTriangles, grid: Grid): numbe
       [(bx + cx) / 2, (by + cy) / 2],
       [(cx + ax) / 2, (cy + ay) / 2],
       [(ax + bx + cx) / 3, (ay + by + cy) / 3],
-    ];
-    for (const [u, v] of samples) {
+    ] as const) {
       const cell = grid.cells[cellOf(v, grid.size) * grid.size + cellOf(u, grid.size)] ?? [];
       if (!cell.some((candidate) => covers(lod0.coords, candidate, u, v))) return t;
     }

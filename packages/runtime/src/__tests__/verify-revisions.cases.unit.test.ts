@@ -1,9 +1,10 @@
 // @ts-nocheck — remaining legacy assertions are migrated separately.
 // biome-ignore-all lint/complexity/noUselessLoneBlockStatements: source test block isolation
+
+import { EngineEnvironmentError } from '@forgeax/engine-render/internal/backend-contract';
 import { rhi } from '@forgeax/engine-rhi-null';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRenderer as createRuntimeRenderer } from '../createRenderer';
-import { EngineEnvironmentError } from '../errors/environment';
 import { requireRenderer } from './renderer-test-utils';
 
 vi.mock('@forgeax/engine-rhi-webgpu', async () => {

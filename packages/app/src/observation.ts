@@ -55,9 +55,8 @@ function finiteVector(value: unknown, length: number): number[] | undefined {
 }
 
 function jsonValue(value: unknown, seen = new WeakSet<object>()): unknown {
-  if (value === null || typeof value !== 'object') {
+  if (value === null || typeof value !== 'object')
     return typeof value === 'bigint' ? String(value) : value;
-  }
   if (ArrayBuffer.isView(value)) return Array.from(value as unknown as ArrayLike<number>);
   if (seen.has(value)) return null;
   seen.add(value);
@@ -68,6 +67,134 @@ function jsonValue(value: unknown, seen = new WeakSet<object>()): unknown {
       return next === undefined || typeof next === 'function' ? [] : [[key, next]];
     }),
   );
+}
+
+const CAMERA_LENS_FIELDS = [
+  'fov',
+  'aspect',
+  'near',
+  'far',
+  'left',
+  'right',
+  'bottom',
+  'top',
+] as const;
+const POSITIVE_LENS_FIELDS = ['aspect', 'near', 'far'] as const;
+
+function parseCameraLensPatch(
+  lensInput: unknown,
+  exposure: unknown,
+): { projection: number | undefined; patch: Record<string, unknown> } {
+  const lens =
+    lensInput !== null && typeof lensInput === 'object'
+      ? (lensInput as Record<string, unknown>)
+      : undefined;
+  const projectionValue = lens?.projection;
+  const projection =
+    projectionValue === 'perspective' || projectionValue === CAMERA_PROJECTION_PERSPECTIVE
+      ? CAMERA_PROJECTION_PERSPECTIVE
+      : projectionValue === 'orthographic' || projectionValue === CAMERA_PROJECTION_ORTHOGRAPHIC
+        ? CAMERA_PROJECTION_ORTHOGRAPHIC
+        : undefined;
+  if (projectionValue !== undefined && projection === undefined)
+    throw new TypeError("camera.set lens.projection expects 'perspective' or 'orthographic'");
+  const patch: Record<string, unknown> = {};
+  for (const field of CAMERA_LENS_FIELDS) {
+    const entry = lens?.[field];
+    if (entry === undefined) continue;
+    if (typeof entry !== 'number' || !Number.isFinite(entry))
+      throw new TypeError(`camera.set lens.${field} expects a finite number`);
+    patch[field] = entry;
+  }
+  for (const field of POSITIVE_LENS_FIELDS) {
+    if (patch[field] !== undefined && (patch[field] as number) <= 0)
+      throw new TypeError(`camera.set lens.${field} expects a positive number`);
+  }
+  if (exposure !== undefined)
+    Object.assign(patch, cameraExposureColumns(exposure as CameraExposure));
+  return { projection, patch };
+}
+
+function findFocusEntity(
+  world: World,
+  candidate: { readonly name?: string; readonly entity?: unknown },
+): EntityHandle {
+  let entity = candidate.entity as EntityHandle | undefined;
+  if (candidate.name !== undefined) {
+    if (entity !== undefined) throw new TypeError('focus expects either name or entity');
+    for (const row of world.query({ read: [Name], with: [Transform] }).unwrap()) {
+      if (world.get(row.entity, Name).unwrap().value !== candidate.name) continue;
+      if (entity !== undefined)
+        throw new Error(
+          'live-target-ambiguous: multiple entities have this name; use find and an exact reference',
+        );
+      entity = row.entity;
+    }
+    if (entity === undefined)
+      throw new Error('live-target-not-found: no entity has this exact name; use find');
+  }
+  if (!Number.isSafeInteger(entity)) throw new TypeError('focus expects an exact name or entity');
+  return entity as EntityHandle;
+}
+
+async function collectSubtreeBounds(
+  world: World,
+  renderer: {
+    bounds(
+      world: World,
+      entity: number,
+    ): RenderSceneBounds | undefined | Promise<RenderSceneBounds | undefined>;
+  },
+  root: EntityHandle,
+): Promise<{ hasBounds: boolean; min: number[]; max: number[] }> {
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  const pending = [root];
+  const visited = new Set<EntityHandle>();
+  let hasBounds = false;
+  while (pending.length > 0) {
+    const child = pending.pop();
+    if (child === undefined || visited.has(child)) continue;
+    visited.add(child);
+    const bounds = await renderer.bounds(world, child);
+    if (bounds !== undefined) {
+      for (let axis = 0; axis < 3; axis++) {
+        min[axis] = Math.min(min[axis] as number, bounds.min[axis as 0 | 1 | 2]);
+        max[axis] = Math.max(max[axis] as number, bounds.max[axis as 0 | 1 | 2]);
+      }
+      hasBounds = true;
+    } else if (world.get(child, MeshFilter).ok)
+      throw new Error(
+        'live-focus-bounds-unavailable: wait for the selected mesh to be extracted by the renderer',
+      );
+    const children = world.get(child, Children);
+    if (children.ok) for (const next of children.value.entities) pending.push(next as EntityHandle);
+  }
+  return { hasBounds, min, max };
+}
+
+function fittedFocusDistance(
+  camera: {
+    readonly projection: number;
+    readonly aspect: number;
+    readonly fov: number;
+    readonly near: number;
+  },
+  radius: number,
+): number {
+  const orthographic = camera.projection === CAMERA_PROJECTION_ORTHOGRAPHIC;
+  if (
+    !(camera.aspect > 0) ||
+    !Number.isFinite(camera.aspect) ||
+    (!orthographic && !(camera.fov > 0 && camera.fov < Math.PI))
+  )
+    throw new Error(
+      'live-camera-invalid-projection: bounds framing requires a valid aspect and projection',
+    );
+  const halfFov = Math.min(camera.fov / 2, Math.atan(Math.tan(camera.fov / 2) * camera.aspect));
+  return orthographic
+    ? radius * 2 + Math.max(0.01, camera.near)
+    : Math.max(0.01, (radius * 1.1) / Math.sin(halfFov), radius + camera.near);
 }
 
 export function createAppObservation(
@@ -96,9 +223,8 @@ export function createAppObservation(
   };
   const resolveGameCameraEntity = (): EntityHandle | undefined => {
     const active = getActiveCamera(world)?.entity as EntityHandle | undefined;
-    if (active !== undefined && world.get(active, Camera).ok && world.get(active, Transform).ok) {
+    if (active !== undefined && world.get(active, Camera).ok && world.get(active, Transform).ok)
       return active;
-    }
     // Rendering already falls back to the first camera when ActiveCamera is
     // absent. Observation must use the same rule so authored scene cameras
     // remain inspectable without a separate runtime selection resource.
@@ -143,9 +269,8 @@ export function createAppObservation(
    * restored when the observation lease is released.
    */
   const acquire = (source: EntityHandle): EntityHandle => {
-    if (!world.get(source, Camera).ok || !world.get(source, Transform).ok) {
+    if (!world.get(source, Camera).ok || !world.get(source, Transform).ok)
       throw new Error('live-camera-invalid-entity: entity does not carry Camera and Transform');
-    }
     installOwnershipSystem();
     if (observationEntity === undefined) gameCameraEntity = source;
     if (observationEntity !== undefined) {
@@ -260,17 +385,7 @@ export function createAppObservation(
   const setCamera = (value: unknown): unknown => {
     if (value === null || typeof value !== 'object')
       throw new TypeError('camera.set expects an object');
-    const candidate = value as {
-      readonly entity?: unknown;
-      readonly position?: unknown;
-      readonly target?: unknown;
-      readonly up?: unknown;
-      readonly rotation?: unknown;
-      readonly quat?: unknown;
-      readonly transform?: unknown;
-      readonly lens?: unknown;
-      readonly exposure?: unknown;
-    };
+    const candidate = value as Record<string, unknown>;
     const entity =
       candidate.entity === undefined
         ? (observationEntity ?? resolveGameCameraEntity())
@@ -278,80 +393,32 @@ export function createAppObservation(
     if (entity === undefined)
       throw new Error('live-camera-unavailable: no active camera is selected');
     if (!Number.isSafeInteger(entity)) throw new TypeError('camera.set expects an integer entity');
-    if (!world.get(entity, Camera).ok || !world.get(entity, Transform).ok) {
+    if (!world.get(entity, Camera).ok || !world.get(entity, Transform).ok)
       throw new Error('live-camera-invalid-entity: entity does not carry Camera and Transform');
-    }
     const transform =
       candidate.transform !== null && typeof candidate.transform === 'object'
-        ? (candidate.transform as {
-            readonly pos?: unknown;
-            readonly quat?: unknown;
-            readonly scale?: unknown;
-          })
+        ? (candidate.transform as Record<string, unknown>)
         : undefined;
-    const lens =
-      candidate.lens !== null && typeof candidate.lens === 'object'
-        ? (candidate.lens as Record<string, unknown>)
-        : undefined;
-    const projectionValue = lens?.projection;
-    const projection =
-      projectionValue === 'perspective' || projectionValue === CAMERA_PROJECTION_PERSPECTIVE
-        ? CAMERA_PROJECTION_PERSPECTIVE
-        : projectionValue === 'orthographic' || projectionValue === CAMERA_PROJECTION_ORTHOGRAPHIC
-          ? CAMERA_PROJECTION_ORTHOGRAPHIC
-          : undefined;
-    if (projectionValue !== undefined && projection === undefined)
-      throw new TypeError("camera.set lens.projection expects 'perspective' or 'orthographic'");
-    const cameraFields = [
-      'fov',
-      'aspect',
-      'near',
-      'far',
-      'left',
-      'right',
-      'bottom',
-      'top',
-    ] as const;
-    const cameraPatch: Record<string, unknown> = {};
-    for (const field of cameraFields) {
-      const value = lens?.[field];
-      if (value !== undefined) {
-        if (typeof value !== 'number' || !Number.isFinite(value))
-          throw new TypeError(`camera.set lens.${field} expects a finite number`);
-        cameraPatch[field] = value;
-      }
-    }
-    if (cameraPatch.aspect !== undefined && (cameraPatch.aspect as number) <= 0)
-      throw new TypeError('camera.set lens.aspect expects a positive number');
-    if (cameraPatch.near !== undefined && (cameraPatch.near as number) <= 0)
-      throw new TypeError('camera.set lens.near expects a positive number');
-    if (cameraPatch.far !== undefined && (cameraPatch.far as number) <= 0)
-      throw new TypeError('camera.set lens.far expects a positive number');
-    if (candidate.exposure !== undefined) {
-      Object.assign(cameraPatch, cameraExposureColumns(candidate.exposure as CameraExposure));
-    }
+    const { projection, patch } = parseCameraLensPatch(candidate.lens, candidate.exposure);
     const observed = acquire(entity);
-    if (projection !== undefined || Object.keys(cameraPatch).length > 0) {
+    if (projection !== undefined || Object.keys(patch).length > 0)
       world
         .set(observed, Camera, {
           ...(projection === undefined ? {} : { projection }),
-          ...cameraPatch,
+          ...patch,
         } as never)
         .unwrap();
-    }
     const position =
       finiteVector(candidate.position, 3) ??
       finiteVector(transform?.pos, 3) ??
       Array.from(world.get(observed, Transform).unwrap().pos);
     const target = finiteVector(candidate.target, 3);
     const up = finiteVector(candidate.up, 3);
-    const directRotation =
+    const orientation =
       finiteVector(transform?.quat, 4) ??
       finiteVector(candidate.rotation, 4) ??
-      finiteVector(candidate.quat, 4);
-    const orientation =
-      directRotation ??
-      (position !== undefined && target !== undefined
+      finiteVector(candidate.quat, 4) ??
+      (target !== undefined
         ? quat.fromLookAt(
             quat.create(),
             position as [number, number, number],
@@ -360,15 +427,13 @@ export function createAppObservation(
           )
         : undefined);
     const scale = finiteVector(transform?.scale, 3);
-    if (position !== undefined || orientation !== undefined || scale !== undefined) {
-      world
-        .set(observed, Transform, {
-          ...(position === undefined ? {} : { pos: position as [number, number, number] }),
-          ...(orientation === undefined ? {} : { quat: orientation }),
-          ...(scale === undefined ? {} : { scale: scale as [number, number, number] }),
-        })
-        .unwrap();
-    }
+    world
+      .set(observed, Transform, {
+        pos: position as [number, number, number],
+        ...(orientation === undefined ? {} : { quat: orientation }),
+        ...(scale === undefined ? {} : { scale: scale as [number, number, number] }),
+      })
+      .unwrap();
     return cameraState();
   };
   const pixels = {
@@ -418,32 +483,9 @@ export function createAppObservation(
     async focus(value) {
       if (value === null || typeof value !== 'object')
         throw new TypeError('focus expects an object');
-      const candidate = value as {
-        readonly name?: string;
-        readonly entity?: unknown;
-        readonly camera?: unknown;
-        readonly distance?: unknown;
-        readonly target?: unknown;
-        readonly up?: unknown;
-        readonly position?: unknown;
-      };
-      let entity = candidate.entity as EntityHandle | undefined;
-      if (candidate.name !== undefined) {
-        if (entity !== undefined) throw new TypeError('focus expects either name or entity');
-        for (const row of world.query({ read: [Name], with: [Transform] }).unwrap()) {
-          if (world.get(row.entity, Name).unwrap().value !== candidate.name) continue;
-          if (entity !== undefined)
-            throw new Error(
-              'live-target-ambiguous: multiple entities have this name; use find and an exact reference',
-            );
-          entity = row.entity;
-        }
-        if (entity === undefined)
-          throw new Error('live-target-not-found: no entity has this exact name; use find');
-      }
-      if (!Number.isSafeInteger(entity))
-        throw new TypeError('focus expects an exact name or entity');
-      const target = world.get(entity as EntityHandle, GlobalTransform);
+      const candidate = value as Record<string, unknown>;
+      const entity = findFocusEntity(world, candidate as { name?: string; entity?: unknown });
+      const target = world.get(entity, GlobalTransform);
       if (!target.ok) throw new Error('live-focus-invalid-entity: target has no Transform');
       const cameraEntity = Number.isSafeInteger(candidate.camera)
         ? (candidate.camera as EntityHandle)
@@ -452,61 +494,18 @@ export function createAppObservation(
         throw new Error('live-camera-unavailable: no active camera is selected');
       if (!world.get(cameraEntity, Camera).ok || !world.get(cameraEntity, Transform).ok)
         throw new Error('live-camera-invalid-entity: selected entity has no Camera');
-      const min = [Infinity, Infinity, Infinity],
-        max = [-Infinity, -Infinity, -Infinity];
-      const pending = [entity as EntityHandle],
-        visited = new Set<EntityHandle>();
-      let hasBounds = false;
-      while (pending.length > 0) {
-        const child = pending.pop();
-        if (child === undefined) break;
-        if (visited.has(child)) continue;
-        visited.add(child);
-        const bounds = await renderer.bounds(world, child);
-        if (bounds !== undefined) {
-          for (const axis of [0, 1, 2] as const) {
-            min[axis] = Math.min(min[axis] ?? Infinity, bounds.min[axis]);
-            max[axis] = Math.max(max[axis] ?? -Infinity, bounds.max[axis]);
-          }
-          hasBounds = true;
-        } else if (world.get(child, MeshFilter).ok) {
-          throw new Error(
-            'live-focus-bounds-unavailable: wait for the selected mesh to be extracted by the renderer',
-          );
-        }
-        const children = world.get(child, Children);
-        if (children.ok)
-          for (const next of children.value.entities) pending.push(next as EntityHandle);
-      }
+      const { hasBounds, min, max } = await collectSubtreeBounds(world, renderer, entity);
       const center = hasBounds
-        ? min.map((lo, axis) => (lo + (max[axis] ?? -Infinity)) / 2)
+        ? min.map((lo, axis) => (lo + (max[axis] as number)) / 2)
         : Array.from(target.value.world).slice(12, 15);
       const targetPosition = finiteVector(candidate.target, 3) ?? center;
       const radius = hasBounds
-        ? Math.hypot(...min.map((lo, axis) => ((max[axis] ?? -Infinity) - lo) / 2)) +
+        ? Math.hypot(...min.map((lo, axis) => ((max[axis] as number) - lo) / 2)) +
           Math.hypot(...center.map((v, axis) => v - (targetPosition[axis] ?? 0)))
         : 0;
       const camera = world.get(cameraEntity, Camera).unwrap();
       const orthographic = camera.projection === CAMERA_PROJECTION_ORTHOGRAPHIC;
-      let fittedDistance = 5;
-      if (hasBounds) {
-        if (
-          !(camera.aspect > 0) ||
-          !Number.isFinite(camera.aspect) ||
-          (!orthographic && !(camera.fov > 0 && camera.fov < Math.PI))
-        ) {
-          throw new Error(
-            'live-camera-invalid-projection: bounds framing requires a valid aspect and projection',
-          );
-        }
-        const halfFov = Math.min(
-          camera.fov / 2,
-          Math.atan(Math.tan(camera.fov / 2) * camera.aspect),
-        );
-        fittedDistance = orthographic
-          ? radius * 2 + Math.max(0.01, camera.near)
-          : Math.max(0.01, (radius * 1.1) / Math.sin(halfFov), radius + camera.near);
-      }
+      const fittedDistance = hasBounds ? fittedFocusDistance(camera, radius) : 5;
       const distance =
         typeof candidate.distance === 'number' && Number.isFinite(candidate.distance)
           ? Math.max(0.01, candidate.distance)
@@ -529,19 +528,17 @@ export function createAppObservation(
           })
           .unwrap();
       }
-      const position =
-        finiteVector(candidate.position, 3) ??
-        ([targetPosition[0] ?? 0, targetPosition[1] ?? 0, (targetPosition[2] ?? 0) + distance] as [
-          number,
-          number,
-          number,
-        ]);
-      const up = finiteVector(candidate.up, 3) ?? [0, 1, 0];
+      const position = (finiteVector(candidate.position, 3) ?? [
+        targetPosition[0] ?? 0,
+        targetPosition[1] ?? 0,
+        (targetPosition[2] ?? 0) + distance,
+      ]) as [number, number, number];
+      const up = (finiteVector(candidate.up, 3) ?? [0, 1, 0]) as [number, number, number];
       const orientation = quat.fromLookAt(
         quat.create(),
         position,
         targetPosition as [number, number, number],
-        up as [number, number, number],
+        up,
       );
       world.set(observed, Transform, { pos: position, quat: orientation }).unwrap();
       return { ...cameraState(), pivot: [...targetPosition] };

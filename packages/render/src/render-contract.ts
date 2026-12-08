@@ -43,6 +43,7 @@ import type {
 import type { DynamicResolutionData } from './components/dynamic-resolution.js';
 import type { LensEffectsSnapshot } from './components/lens-effects.js';
 import type { LensFlareSnapshot } from './components/lens-flare.js';
+import type { LightShaftsSnapshot } from './components/light-shafts.js';
 import type { ScreenSpaceReflectionData } from './components/screen-space-reflection.js';
 import type { EnvironmentInspection } from './environment/inspection.js';
 import type { GpuDrivenPreparationError } from './errors/gpu-driven.js';
@@ -74,7 +75,11 @@ import type {
   TransmissionInspection,
 } from './inspection-types.js';
 import type { InstanceCollectionInspection } from './instances.js';
-import type { OutputColorSpace, OutputColorSpaceReport } from './output-color-space.js';
+import type {
+  OutputColorSpace,
+  OutputColorSpaceReport,
+  SurfaceAlphaMode,
+} from './output-color-space.js';
 import type { RenderExtent } from './pipeline/render-extent.js';
 import type {
   PreparedPublishedMeshResidency,
@@ -86,7 +91,7 @@ import type {
   RenderPublicationIdentity,
 } from './publication/contract';
 import type { RenderSceneBounds } from './scene/render-scene-types.js';
-import type { SsrAdmissionIdentity } from './ssr/identity.js';
+import type { SsrAdmissionIdentity } from './ssr/admission.js';
 import type {
   FramebufferSnapshotData,
   FramebufferSnapshotRequest,
@@ -277,6 +282,8 @@ export interface CameraSnapshot {
   readonly barrelDistortion?: BarrelDistortionData;
   readonly lensEffects?: LensEffectsSnapshot;
   readonly lensFlare?: LensFlareSnapshot;
+  /** Screen-space sun shafts of the view's directional light, present only when admitted. */
+  readonly lightShafts?: LightShaftsSnapshot;
 }
 
 /** Stable identity owned by the Standard feature host for output transform. */
@@ -317,14 +324,41 @@ interface RenderPipelineStateView {
  * RenderSystemRuntime structurally satisfies this contract, but the public
  * frame surface does not depend on that assembly owner.
  */
+export interface FeatureTextureKey {
+  readonly featureIdentity: string;
+  readonly name: string;
+  readonly targetName: string;
+  /** Physical graph allocation scope (frame or exact view) for same-named outputs. */
+  readonly viewIdentity?: string;
+}
+
+export type ShaderSourceLike = string | import('@forgeax/engine-types').ShaderSource;
+
+export interface StructuredErrorReceipt {
+  readonly code: string;
+  readonly expected: string;
+  readonly hint: string;
+  readonly detail?: unknown;
+}
+
+export interface FrameDrawCommonOptions {
+  /** Monotonic host render-sample time in seconds, before the ECS delta clamp. */
+  readonly sampleTimeSeconds?: number;
+  /** Write linear HDR to this target instead of acquiring the canvas. */
+  readonly targetWrite?: RenderTargetWrite;
+  /** Compose the frame's views over the display; see {@link DisplayComposition}. */
+  readonly displayComposition?: DisplayComposition;
+  /** Explicit pause/resume or replay lifecycle boundary for temporal owners. */
+  readonly temporalReset?: boolean;
+  /** Optional profiler correlation token owned by App and consumed by Render. */
+  readonly profileFrame?: ProfileFrameToken;
+  readonly geometryObservation?: true;
+  readonly geometryLane?: 'automatic' | 'direct';
+}
+
 export interface RenderPipelineObservationCapture {
   readonly domain: FrameObservationDomain;
-  readonly featureTexture?: Readonly<{
-    featureIdentity: string;
-    name: string;
-    targetName: string;
-    viewIdentity?: string;
-  }>;
+  readonly featureTexture?: FeatureTextureKey;
   /** The exact per-frame row projection used by the raster producer. */
   readonly surfaceRecords?: Uint32Array;
   /** Display encoding captured with a `final-display` copy. */
@@ -343,12 +377,7 @@ export interface RenderPipelineObservationCapture {
 }
 
 /** One declared feature-texture readback in the current source frame. */
-export interface FeatureTextureReadbackDeclaration {
-  readonly featureIdentity: string;
-  /** Physical graph allocation scope (frame or exact view) for same-named outputs. */
-  readonly viewIdentity?: string;
-  readonly name: string;
-  readonly targetName: string;
+export interface FeatureTextureReadbackDeclaration extends FeatureTextureKey {
   readonly format: TextureFormat;
   readonly width: number;
   readonly height: number;
@@ -427,6 +456,7 @@ interface RenderPipelineRuntime {
     colorFormats: readonly GPUTextureFormat[],
     entry?: PostProcessShaderEntry,
     fragmentEntryPoint?: string,
+    colorState?: import('@forgeax/engine-types').MaterialRenderState,
   ) => RhiRenderPipeline | null;
 }
 
@@ -533,38 +563,38 @@ export interface RenderPipelineContext {
 
 /** Stable utility entry-point sources emitted by the shader manifest. */
 export interface VolumetricFogShaderSources {
-  readonly inject: string | import('@forgeax/engine-types').ShaderSource;
-  readonly temporal: string | import('@forgeax/engine-types').ShaderSource;
-  readonly integrate: string | import('@forgeax/engine-types').ShaderSource;
-  readonly composite: string | import('@forgeax/engine-types').ShaderSource;
+  readonly inject: ShaderSourceLike;
+  readonly temporal: ShaderSourceLike;
+  readonly integrate: ShaderSourceLike;
+  readonly composite: ShaderSourceLike;
 }
 
 /** Stable utility entry-point sources emitted by the shader manifest. */
 export interface DepthPyramidShaderSources {
-  readonly seedFragment?: string | import('@forgeax/engine-types').ShaderSource;
-  readonly reduceFragment?: string | import('@forgeax/engine-types').ShaderSource;
-  readonly seed: string | import('@forgeax/engine-types').ShaderSource;
-  readonly reduce: string | import('@forgeax/engine-types').ShaderSource;
+  readonly seedFragment?: ShaderSourceLike;
+  readonly reduceFragment?: ShaderSourceLike;
+  readonly seed: ShaderSourceLike;
+  readonly reduce: ShaderSourceLike;
 }
 
 /** Stable utility entry-point sources emitted by the shader manifest. */
 export interface SsrShaderSources {
   readonly gbuffer?: import('@forgeax/engine-types').MaterialGBufferLayout;
   readonly compactGbuffer?: import('@forgeax/engine-types').CompactGBufferLayout;
-  readonly composeFragment?: string | import('@forgeax/engine-types').ShaderSource;
-  readonly traceFragment?: string | import('@forgeax/engine-types').ShaderSource;
-  readonly trace: string | import('@forgeax/engine-types').ShaderSource;
-  readonly compose: string | import('@forgeax/engine-types').ShaderSource;
+  readonly composeFragment?: ShaderSourceLike;
+  readonly traceFragment?: ShaderSourceLike;
+  readonly trace: ShaderSourceLike;
+  readonly compose: ShaderSourceLike;
 }
 
 /** Stable analytic-atmosphere entry-point sources emitted by the shader manifest. */
 export interface AtmosphereShaderSources {
-  readonly lutsFragment: string | import('@forgeax/engine-types').ShaderSource;
-  readonly luts: string | import('@forgeax/engine-types').ShaderSource;
-  readonly compose: string | import('@forgeax/engine-types').ShaderSource;
-  readonly prefilter: string | import('@forgeax/engine-types').ShaderSource;
-  readonly cube: string | import('@forgeax/engine-types').ShaderSource;
-  readonly background: string | import('@forgeax/engine-types').ShaderSource;
+  readonly lutsFragment: ShaderSourceLike;
+  readonly luts: ShaderSourceLike;
+  readonly compose: ShaderSourceLike;
+  readonly prefilter: ShaderSourceLike;
+  readonly cube: ShaderSourceLike;
+  readonly background: ShaderSourceLike;
 }
 
 /**
@@ -787,6 +817,12 @@ export interface Renderer {
    * fallback after that draw.
    */
   setOutputColorSpace(colorSpace: OutputColorSpace): RenderResult<void, RenderError>;
+  /** Switch viewport debug output mode when the optional debug-view extension is installed. */
+  setViewportOutput?: (
+    mode: import('./viewport-output-contract').ViewportOutputMode,
+  ) => RenderResult<import('./viewport-output-contract').ViewportOutputInspection, RenderError>;
+  /** Detached snapshot of the active viewport output mode and availability. */
+  getViewportOutput?: () => import('./viewport-output-contract').ViewportOutputInspection;
   state(): RendererState;
   /** Current physical device generation without materializing a diagnostic snapshot.
    * Concrete Engine renderers implement this; older injected renderers may omit it.
@@ -868,21 +904,20 @@ export interface FrameCamera {
  * only with the matching FrameReceipt after `receipt.completed` and returns a
  * structured Result error when the generation or frame identity is stale.
  */
-export type FrameObservationDomain =
-  | 'linear-hdr'
-  | 'linear-ldr'
-  | 'final-display'
-  | 'visible-surface'
-  | 'feature-texture';
+const FRAME_OBSERVATION_DOMAINS = [
+  'linear-hdr',
+  'linear-ldr',
+  'final-display',
+  'visible-surface',
+  'feature-texture',
+] as const;
+
+export type FrameObservationDomain = (typeof FRAME_OBSERVATION_DOMAINS)[number];
+
+const FRAME_OBSERVATION_DOMAIN_SET: ReadonlySet<string> = new Set(FRAME_OBSERVATION_DOMAINS);
 
 export function isFrameObservationDomain(value: string): value is FrameObservationDomain {
-  return (
-    value === 'linear-hdr' ||
-    value === 'linear-ldr' ||
-    value === 'final-display' ||
-    value === 'visible-surface' ||
-    value === 'feature-texture'
-  );
+  return FRAME_OBSERVATION_DOMAIN_SET.has(value);
 }
 
 export type FrameObservationInclude =
@@ -1039,34 +1074,11 @@ export type RenderFrameInput = (
       readonly source: null;
       readonly camera?: never;
     }
-) & {
-  /**
-   * Monotonic host render-sample time in seconds. This is captured before ECS
-   * applies its simulation delta clamp, then accepted with frame submission.
-   * Omitting it keeps direct renderer callers on the ECS-clock fallback.
-   */
-  readonly sampleTimeSeconds?: number;
-  /** Write linear HDR to this target instead of acquiring the canvas. */
-  readonly targetWrite?: RenderTargetWrite;
-  /**
-   * Mark the next submitted frame as a fresh temporal baseline. App sets this
-   * on resume so a short wall-clock pause cannot be mistaken for a valid
-   * motion pair; direct replay callers may use the same explicit lifecycle
-   * boundary.
-   */
-  readonly temporalReset?: boolean;
-  /** Fixed-step publication consumed by dynamic geometry candidates. */
-  readonly fixedStep?: number;
-  /** Optional profiler correlation token owned by App and consumed by Render. */
-  readonly profileFrame?: ProfileFrameToken;
-  /**
-   * Select the geometry submission command lane while retaining the same
-   * extracted scene and material inputs. This is an acceptance/debug seam;
-   * both lanes remain subject to the ordinary resource and generation gates.
-   */
-  readonly geometryObservation?: true;
-  readonly geometryLane?: 'automatic' | 'direct';
-};
+) &
+  FrameDrawCommonOptions & {
+    /** Fixed-step publication consumed by dynamic geometry candidates. */
+    readonly fixedStep?: number;
+  };
 
 /** Recorder-owned identity of an actual pipeline used during one capture. */
 export interface RecordedPipelineReference {
@@ -1143,13 +1155,7 @@ export type FrameDomainObservation = FrameAttachmentObservation &
         readonly colorSpace: OutputColorSpace;
       }
     | { readonly domain: 'visible-surface'; readonly records: Uint32Array }
-    | {
-        readonly domain: 'feature-texture';
-        readonly featureIdentity: string;
-        readonly name: string;
-        readonly targetName: string;
-        readonly viewIdentity?: string;
-      }
+    | ({ readonly domain: 'feature-texture' } & FeatureTextureKey)
   );
 
 export type FeatureTextureObservation = Extract<
@@ -1160,15 +1166,7 @@ export type FeatureTextureObservation = Extract<
 /** Detached completion delivered back to the source owner after receipt readback. */
 export type FeatureTextureReadbackResult =
   | { readonly ok: true; readonly value: readonly FeatureTextureObservation[] }
-  | {
-      readonly ok: false;
-      readonly error: Readonly<{
-        code: string;
-        expected: string;
-        hint: string;
-        detail?: unknown;
-      }>;
-    };
+  | { readonly ok: false; readonly error: StructuredErrorReceipt };
 
 interface FrameAttachmentObservation {
   readonly bytes: Uint8Array;
@@ -1213,14 +1211,7 @@ export interface RenderOutputInspection {
   readonly endpoint: 'surface.storage.raw';
   readonly capability: 'rgba16float-renderable' | 'surface-raw-endpoint' | 'unavailable';
   readonly presentationProof?: RhiCanvasSurfacePresentationProof;
-  readonly error:
-    | {
-        readonly code: string;
-        readonly expected: string;
-        readonly hint: string;
-        readonly detail?: unknown;
-      }
-    | undefined;
+  readonly error: StructuredErrorReceipt | undefined;
 }
 
 /** Detached descriptor for the graph-owned display-encoded intermediate. */
@@ -1279,6 +1270,8 @@ export interface RenderInspection {
   };
   /** The latest debug overlay outcome; absent when no overlay source was ever installed. */
   readonly debugOverlay?: DebugOverlayInspection;
+  /** Detached viewport debug output inspection; present when requested or when the debug-view extension is installed. */
+  readonly viewportOutput?: import('./viewport-output-contract').ViewportOutputInspection;
   readonly pipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryInspection;
   /** Complete optional Renderer preparation, including native work and CPU source analysis. */
   readonly backgroundPipelineLibraryState?: 'running' | 'done' | 'failed';
@@ -1427,29 +1420,8 @@ export interface RenderInspection {
    * Recovery evidence projected from production owners. Graph, residency,
    * submit, and receipt fields are observations, not recovery test fixtures.
    */
-  readonly recoveryEvidence: {
-    readonly producerRoots: readonly {
-      readonly kind: string;
-      readonly owner: string;
-      readonly candidateScope: 'device-scope';
-      readonly visibility: 'visible-workset' | 'non-visible-lazy';
-      readonly disabledWork: 'zero' | 'lazy';
-    }[];
-    readonly graph: {
-      readonly ready: boolean;
-      readonly generation: number;
-      readonly passCount: number;
-      readonly resourceCount: number;
-    };
-    readonly residency: { readonly meshResidencyEpoch: number };
-    readonly submissions: {
-      readonly count: number;
-      readonly lastGeneration: number | undefined;
-    };
-    readonly receipts: {
-      readonly count: number;
-      readonly lastGeneration: number | undefined;
-    };
+  readonly recoveryEvidence: import('./view-inspection').RecoveryProductionEvidence & {
+    readonly receipts: import('./view-inspection').RecoveryProductionEvidence['submissions'];
   };
   /**
    * Output-transform facts from the same committed graph and physical surface.
@@ -1510,6 +1482,17 @@ export interface RenderTargetWrite {
   readonly clearStencil: boolean;
   /** Clear attachments without recording scene draws. */
   readonly clearOnly?: boolean;
+  /**
+   * Draw the scene into this rectangle of the written level: pixels from its
+   * top-left corner. A clear still clears the whole level; `scissor` clips draws.
+   */
+  readonly viewport?: readonly [number, number, number, number];
+  readonly scissor?: readonly [number, number, number, number];
+  /**
+   * After a level-0 write of a 2D target, fill its remaining mip chain from
+   * the written level in the same submission, before any receiver samples it.
+   */
+  readonly generateMipmaps?: boolean;
 }
 
 export interface RenderTargetEnvironmentCapture {
@@ -1519,6 +1502,8 @@ export interface RenderTargetEnvironmentCapture {
   ) => RenderTargetEnvironmentFace | Promise<RenderTargetEnvironmentFace>;
   /** Invoked after each ready submission. GPU completion is covered by the capture result. */
   readonly onFaceSubmitted?: (layer: number, receipt: FrameReceipt) => void;
+  /** Optional angular Gaussian pre-blur sigma in radians for PMREM mip 0 (0 = fast path, no blur). */
+  readonly blurSigma?: number | undefined;
 }
 
 export type RenderTargetEnvironmentFace = Omit<
@@ -1527,20 +1512,26 @@ export type RenderTargetEnvironmentFace = Omit<
 > &
   Pick<RenderTargetWrite, 'clearColor' | 'clearDepth' | 'clearStencil'>;
 
+/**
+ * How a frame's composed views meet the display. Without it, composition
+ * replaces the whole display. With it, the display keeps its pixels outside
+ * the views, as WebGL keeps a framebuffer between draws within a frame.
+ */
+export interface DisplayComposition {
+  /** Fill the whole display first, display-referred and unencoded, as a WebGL clear does. */
+  readonly clearColor?: readonly [number, number, number, number];
+  /** Clip every view to this rectangle: pixels, from the top-left corner. */
+  readonly scissor?: readonly [number, number, number, number];
+}
+
 /** Frame options shared by all views of the Renderer's current source. */
-export type DrawOptions = {
-  readonly targetWrite?: RenderTargetWrite;
+export type DrawOptions = FrameDrawCommonOptions & {
   /** Optional FrameCamera entity selection; absent preserves ActiveCamera semantics. */
   readonly cameraEntityKey?: number;
-  /** Monotonic host render-sample time in seconds, before the ECS delta clamp. */
-  readonly sampleTimeSeconds?: number;
-  /** Explicit pause/resume or replay lifecycle boundary for temporal owners. */
-  readonly temporalReset?: boolean;
-  readonly profileFrame?: ProfileFrameToken;
-  readonly geometryObservation?: true;
   /** Published-input diagnostic source World, captured by its transport owner. */
   readonly geometryObservationSourceWorldIdentity?: string;
-  readonly geometryLane?: 'automatic' | 'direct';
+  /** Publication adapter for an admitted view's missing source program family. */
+  readonly onSourceSceneIndexDemand?: () => void;
 };
 
 /** Information attached to a device-loss notification. */
@@ -1773,7 +1764,11 @@ export type RenderPhaseSkipReason =
   | 'camera-unavailable';
 
 /** First-version options bag (intentionally empty; reserved for v0.1). */
+export type AndroidBackendPolicy = 'conservative' | 'permissive';
+
 export interface RendererOptions {
+  /** Android native backend selection policy; defaults to 'permissive'. */
+  readonly androidBackendPolicy?: AndroidBackendPolicy;
   /** Fixed display-scene short-axis cap in pixels; default 0 (uncapped). Canvas, UI and explicit RenderTargets retain their sizes. */
   readonly maxRenderShortSide?: number;
   /** Default-off receipt-owned CPU shadow workload; no additional GPU operations. */
@@ -1798,6 +1793,10 @@ export interface RendererOptions {
   readonly backgroundPipelineLibraryConcurrency?: number;
   /** Prepare the first visible viewport's Hit Proxy pipelines after its color submission. Default off. */
   readonly viewportHitWarmup?: boolean;
+  /** Optional tree-shakeable viewport debug-visualization extension from `@forgeax/engine-render/debug-view`. */
+  readonly viewportOutput?:
+    | import('./viewport-output-contract').ViewportOutputExtension
+    | undefined;
   /** Retained dynamic mesh bytes: positive safe integer up to 512 MiB; default 64 MiB. */
   readonly dynamicGeometryMeshBudgetBytes?: number;
   /** Optional static shadow depth ceiling (default 64 MiB). Admission counts all views on the device, including retiring textures. A view may hold up to half this ceiling per generation. Zero draws combined shadows. */
@@ -1839,12 +1838,24 @@ export interface RendererOptions {
    */
   readonly outputColorSpace?: OutputColorSpace | undefined;
   /**
+   * Canvas composition (default `'opaque'`). `'opaque'` ignores canvas alpha
+   * over the page and admits packed `rg11b10ufloat` HDR when supported;
+   * `'premultiplied'` blends the canvas over the page with the alpha the frame
+   * wrote. A surface that cannot present the requested mode fails configure.
+   */
+  readonly surfaceAlphaMode?: SurfaceAlphaMode | undefined;
+  /**
    * Serializable backend preference for hosts that cannot pass an `rhi` object
    * across realms. `'auto'` (default) assembles native WebGPU and makes one
    * wgpu/WebGL2 attempt after an environment failure; `'webgpu'` never falls
    * back; `'webgl2'` assembles wgpu/WebGL2 directly. An injected `rhi` wins.
    */
   readonly renderBackend?: 'auto' | 'webgpu' | 'webgl2' | undefined;
+  /**
+   * RenderKernel Rust WASM hot-path acceleration mode (`@forgeax/engine-render-kernel`):
+   * `'auto'` (default) lazily initializes Rust WASM on first batch cull; `'wasm'` eagerly starts initialization.
+   */
+  readonly renderKernel?: 'auto' | 'wasm' | undefined;
   /** Explicit profiler capability shared by App and Render. */
   readonly profiler?: Profiler | undefined;
   /** Explicitly request timestamp-query for receipt-bound GPU profiling. */

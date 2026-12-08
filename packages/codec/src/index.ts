@@ -8,8 +8,11 @@
 export type {
   BasisSourceInspection,
   BasisSourceMeta,
+  NativeBasisTranscoderBackend,
+  NativeKtx2TranscodeResult,
   PackedTextureLevel,
   PackedTranscodedTexture,
+  TextureTranscodeRequest,
   TranscodeCheckpoint,
   TranscodedMip,
   TranscodedTexture,
@@ -17,21 +20,19 @@ export type {
 export {
   compileBasisTranscoderWasm,
   compiledBasisHost,
+  getNativeBasisTranscoder,
+  hasNativeBasisTranscoder,
   initBasisTranscoder,
   inspectBasisSource,
   packTranscodedTexture,
+  registerNativeBasisTranscoder,
+  textureTranscodeTask,
   transcodeBasis,
   transcodeKtx2,
   transcodeKtx2Packed,
+  transcodeTexturePacked,
 } from './basis-transcoder.js';
-export type {
-  CodecError,
-  CodecErrorCode,
-  CodecOk,
-  CodecResult,
-  Ktx2NativeRejection,
-} from './errors.js';
-export { codecError } from './errors.js';
+export * from './errors.js';
 export type {
   Ktx2NativeFormat,
   Ktx2NativeInspection,
@@ -50,8 +51,6 @@ export {
   ktx2NativeTexture,
   parseKtx2,
 } from './ktx2.js';
-export type { TextureTranscodeRequest } from './texture-transcode-task.js';
-export { textureTranscodeTask, transcodeTexturePacked } from './texture-transcode-task.js';
 export type {
   TranscodeCaps,
   TranscodeChannels,

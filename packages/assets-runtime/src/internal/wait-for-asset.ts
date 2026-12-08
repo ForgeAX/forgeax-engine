@@ -23,10 +23,16 @@ export function waitForAsset<T, E = AssetLoadError>(
   });
 }
 
-export function assetLoadCancelled(guid: string): AssetLoadError {
+export function assetLoadCancelled(
+  guid: string,
+  stage: 'load' | 'decode' = 'load',
+): AssetLoadError {
   return {
     code: 'asset-load-cancelled',
-    expected: 'the request AbortSignal to remain live until the load completes',
+    expected:
+      stage === 'load'
+        ? 'the request AbortSignal to remain live until the load completes'
+        : 'the request AbortSignal to remain live until decode completes',
     hint: 'retry with a live AbortSignal when the request is still needed',
     detail: { guid },
   };

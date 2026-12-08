@@ -1,5 +1,4 @@
 import type { World } from '@forgeax/engine-ecs';
-import { defineSystem } from '@forgeax/engine-ecs';
 import type { RhiCommandEncoder } from '@forgeax/engine-rhi';
 import { RendererContractFailureError } from '../errors/render';
 import { encodeFrameObservationCapture } from '../record/observation-capture';
@@ -8,6 +7,7 @@ import { RenderEncoderOpenOrder, RenderViewOutputsOrder } from '../system-order'
 import { RenderRecordInput } from './record-systems';
 import { RenderPrepare, RenderRecord, renderSubmission } from './render-world';
 import { RenderSurfaceUiInput, surfaceUi } from './surface-ui';
+import { addSimpleSystem } from './view-field';
 
 export const RENDER_SURFACE_UI_ENCODE_SYSTEM = 'render-surface-ui-encode';
 
@@ -51,28 +51,23 @@ export function requirePreparedSurfaceUi(world: World, frame: number): void {
 }
 
 export function registerSurfaceUiSystems(world: World): void {
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderPrepare, {
     name: RENDER_SURFACE_UI_PREPARE_SYSTEM,
     before: [RenderViewOutputsOrder],
-    queries: [],
-    fn: (world) => prepareSurfaceUi(world),
+    fn: prepareSurfaceUi,
   });
-  world.addSystem(RenderPrepare, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderRecord, {
     name: RENDER_SURFACE_UI_PRESENT_PREPARE_SYSTEM,
     before: [RenderEncoderOpenOrder],
-    queries: [],
-    fn: (world) => {
-      // Scene frames require their Prepare product; this is solely the scene-free UI route.
-      if (renderSubmission(world).open || !world.hasResource(RenderRecordInput)) return;
-      const input = world.getResource(RenderRecordInput);
-      if (surfaceUi(world) !== undefined && input.rendererInternals !== undefined)
-        prepareSurfaceUi(world);
+    fn: (w) => {
+      if (renderSubmission(w).open || !w.hasResource(RenderRecordInput)) return;
+      if (
+        surfaceUi(w) !== undefined &&
+        w.getResource(RenderRecordInput).rendererInternals !== undefined
+      )
+        prepareSurfaceUi(w);
     },
   });
-  world.addSystem(RenderRecord, systemToken2).unwrap();
 }
 
 /** Encode the World-owned screen UI and final-display observation in the shared encoder. */

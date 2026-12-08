@@ -46,8 +46,8 @@ function fixture(worker: boolean) {
         .create(
           Materials.standard({
             baseColor: [1, 1, 1, 1],
-            subsurfaceRadius: [radius, 2, 1],
-            subsurfaceWeight: 1,
+            profileShapeMm: [radius, 2, 1],
+            scatterMask: 1,
           }),
         )
         .unwrap();
@@ -128,7 +128,7 @@ it.each([
     try {
       const edited = materials[16];
       assert(edited);
-      f.assets.update(edited, { values: { subsurfaceRadius: [12, 2, 1] } }).unwrap();
+      f.assets.update(edited, { values: { profileShapeMm: [12, 2, 1] } }).unwrap();
       const after = f.draw();
       expect(after.renderables).toBe(before.renderables);
       expect(after.dispatch).toBe(before.dispatch);
@@ -138,7 +138,7 @@ it.each([
       assert(demand !== undefined);
       expect(() => subsurfaceDemand(demand)).toThrow('at most 16');
       expect(content.subsurface.admitted).toHaveLength(16);
-      f.assets.update(edited, { values: { subsurfaceRadius: [1, 2, 1] } }).unwrap();
+      f.assets.update(edited, { values: { profileShapeMm: [1, 2, 1] } }).unwrap();
       f.draw();
       expect(f.scene.shadowCasterProjection()?.content.subsurface.admitted).toHaveLength(16);
       expect(membership).not.toHaveBeenCalled();
@@ -192,7 +192,7 @@ it('keeps hidden unsupported materials out of display and author-visible capture
       .create({
         kind: 'material',
         passes: [{ name: 'Forward', program: { module: 'game::unsupported-subsurface' } }],
-        values: { subsurfaceRadius: [3, 2, 1], subsurfaceWeight: 1 },
+        values: { profileShapeMm: [3, 2, 1], scatterMask: 1 },
       })
       .unwrap();
     f.bind(invalid, 0, true);

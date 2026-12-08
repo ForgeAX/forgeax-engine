@@ -10,16 +10,12 @@ import {
   IES_PROFILE_BYTE_LENGTH,
   IES_PROFILE_HEIGHT,
   IES_PROFILE_WIDTH,
-  IMPORT_ERROR_HINTS,
   ImportError,
   ok,
 } from '@forgeax/engine-types';
+import { isRecord } from '../pack-value.js';
 import { parseLm63TypeC } from './parse-lm63.js';
 import { readFloat16LE, resampleTypeC } from './resample-type-c.js';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 export function validateIesProfilePayload(value: unknown): Result<IesProfileAsset, Error> {
   if (!isRecord(value) || value.kind !== 'ies-profile') {
@@ -45,7 +41,6 @@ function sourceValidationError(ctx: ImportContext, reason: string): ImportError 
   return new ImportError({
     code: 'source-validation-failed',
     expected: 'LM-63 Type C source with TILT=NONE',
-    hint: IMPORT_ERROR_HINTS['source-validation-failed'],
     detail: {
       diagnostics: [
         {
@@ -68,12 +63,11 @@ async function importIes(ctx: ImportContext): Promise<ImportResult> {
   if (!source.ok) {
     return {
       ok: false,
-      error: new ImportError({
-        code: 'source-read-failed',
-        expected: `readable IES source at ${ctx.source}`,
-        hint: IMPORT_ERROR_HINTS['source-read-failed'],
-        detail: { source: ctx.source, reason: String(source.error) },
-      }),
+      error: ImportError.readFailed(
+        `readable IES source at ${ctx.source}`,
+        ctx.source,
+        String(source.error),
+      ),
     };
   }
   const parsed = parseLm63TypeC(new TextDecoder().decode(source.value));

@@ -34,12 +34,10 @@ export function terrainShadowTopology(
   const lastBase = layers - directional.cascadeCount;
   if (lastBase > 255 || !Number.isInteger(maxArrayLayers) || layers > maxArrayLayers) {
     return err(
-      new RhiError({
-        code: 'rhi-not-available',
-        expected:
-          'complete Terrain shadow families within the eight-bit base and device array limit',
-        hint: `requestedLayers=${layers}, lastBase=${lastBase}, maxTextureArrayLayers=${maxArrayLayers}; reduce shadow receivers or cascades`,
-      }),
+      RhiError.unavailable(
+        'complete Terrain shadow families within the eight-bit base and device array limit',
+        `requestedLayers=${layers}, lastBase=${lastBase}, maxTextureArrayLayers=${maxArrayLayers}; reduce shadow receivers or cascades`,
+      ),
     );
   }
   return ok({ ...directional, terrainReceivers: receivers });

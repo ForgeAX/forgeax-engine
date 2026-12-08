@@ -83,6 +83,10 @@ export interface RenderFeatureWaterMaterialInput {
   readonly bodyGeneration: number;
   readonly zoneGeneration: number;
   readonly programInputs: import('../material-program-inputs').MaterialProgramInputs;
+  readonly surfaceSource?: Pick<
+    import('@forgeax/engine-water').WaterGerstnerSurfaceSource,
+    'model' | 'waveSetDigest'
+  >;
 }
 
 export interface RenderFeatureBindingsDescriptor {
@@ -103,69 +107,36 @@ export interface RenderFeatureGraphicsStorageBinding {
   readonly access: 'read' | 'read-write';
 }
 
-/** CPU-owned vertex data and its canonical layout identity. */
-export type RenderFeatureVertexDataDescriptor =
+type GeometryDataSource<Data, BufferRef> =
+  | { readonly data: Data; readonly buffer?: never }
   | {
-      readonly layout: string;
-      readonly data: ArrayBufferView | readonly number[];
-      readonly buffer?: never;
-    }
-  | {
-      readonly layout: string;
-      readonly buffer: RenderFeatureGpuBufferRef;
+      readonly buffer: BufferRef;
       readonly offset?: number;
       readonly size?: number;
       readonly data?: never;
     };
 
-/** CPU-owned or persistent GPU-owned index data and its scalar format. */
-export type RenderFeatureIndexDataDescriptor =
-  | {
-      readonly format: 'uint16' | 'uint32';
-      readonly data: Uint16Array | Uint32Array;
-      readonly buffer?: never;
-    }
-  | {
-      readonly format: 'uint16' | 'uint32';
-      readonly buffer: RenderFeatureGpuBufferRef;
-      readonly offset?: number;
-      readonly size?: number;
-      readonly data?: never;
-    };
+/** Vertex data with its canonical layout, before or after resolving buffer references. */
+export type RenderFeatureVertexDataDescriptor<BufferRef = RenderFeatureGpuBufferRef> = {
+  readonly layout: string;
+} & GeometryDataSource<ArrayBufferView | readonly number[], BufferRef>;
 
-/**
- * Feature-facing preparation facade. Call these methods during `prepare`, then
- * pass the returned references to `addGraphicsPass` during `contribute`; the
- * render owner retains resource, graph, recording, and submission ownership.
- */
-export interface RenderFeatureGraphicsPrepare {
-  /** Prepare a registered graphics pipeline without exposing backend state. */
-  preparePipeline(
-    name: string,
-    descriptor: RenderFeaturePipelineDescriptor,
-  ): Result<RenderFeaturePreparedRef<'pipeline'>, RenderError>;
-  /** Prepare bindings compatible with a prepared pipeline. */
-  prepareBindings(
-    name: string,
-    descriptor: RenderFeatureBindingsDescriptor,
-  ): Result<RenderFeaturePreparedRef<'bindings'>, RenderError>;
-  /** Prepare vertex data using a canonical layout identity. */
-  prepareVertexData(
-    name: string,
-    descriptor: RenderFeatureVertexDataDescriptor,
-  ): Result<RenderFeaturePreparedRef<'vertex-data'>, RenderError>;
-  /** Prepare index data for an indexed draw record. */
-  prepareIndexData(
-    name: string,
-    descriptor: RenderFeatureIndexDataDescriptor,
-  ): Result<RenderFeaturePreparedRef<'index-data'>, RenderError>;
-}
+/** Index data with its scalar format, before or after resolving buffer references. */
+export type RenderFeatureIndexDataDescriptor<BufferRef = RenderFeatureGpuBufferRef> = {
+  readonly format: 'uint16' | 'uint32';
+} & GeometryDataSource<Uint16Array | Uint32Array, BufferRef>;
 
 /** A color target declared by a graphics pass. */
 export interface RenderFeatureColorAttachment {
   readonly resource: string | RenderFeatureTargetHandle;
   readonly format: TextureFormat;
   readonly loadOp: 'load' | 'clear';
+  readonly clearValue?: {
+    readonly r: number;
+    readonly g: number;
+    readonly b: number;
+    readonly a: number;
+  };
   readonly storeOp: 'store' | 'discard';
 }
 
@@ -218,46 +189,34 @@ export interface RenderFeatureIndexDataBinding {
   readonly format: 'uint16' | 'uint32';
 }
 
-/** The two supported graphics draw record shapes: vertex-only and indexed. */
+/** Prepared draw state shared by direct and indirect commands. */
 export type RenderFeatureDrawRecord = (
   | {
       readonly kind: 'draw';
-      readonly pipeline: RenderFeaturePreparedRef<'pipeline'>;
-      readonly bindings: readonly RenderFeaturePreparedRef<'bindings'>[];
-      readonly vertexData: readonly RenderFeatureVertexDataBinding[];
-      /** Explicit fullscreen contract: the vertex shader owns vertex_index. */
-      readonly vertexLayout?: 'none';
       readonly indexData?: RenderFeatureIndexDataBinding;
       readonly command: RenderFeatureDrawCommand;
     }
   | {
       readonly kind: 'draw-indirect';
-      readonly pipeline: RenderFeaturePreparedRef<'pipeline'>;
-      readonly bindings: readonly RenderFeaturePreparedRef<'bindings'>[];
-      readonly vertexData: readonly RenderFeatureVertexDataBinding[];
-      readonly vertexLayout?: 'none';
       readonly indexData?: RenderFeatureIndexDataBinding;
       readonly command: RenderFeatureIndirectDrawCommand;
     }
   | {
       readonly kind: 'draw-indexed';
-      readonly pipeline: RenderFeaturePreparedRef<'pipeline'>;
-      readonly bindings: readonly RenderFeaturePreparedRef<'bindings'>[];
-      readonly vertexData: readonly RenderFeatureVertexDataBinding[];
-      readonly vertexLayout?: 'none';
       readonly indexData: RenderFeatureIndexDataBinding | undefined;
       readonly command: RenderFeatureIndexedDrawCommand;
     }
   | {
       readonly kind: 'draw-indexed-indirect';
-      readonly pipeline: RenderFeaturePreparedRef<'pipeline'>;
-      readonly bindings: readonly RenderFeaturePreparedRef<'bindings'>[];
-      readonly vertexData: readonly RenderFeatureVertexDataBinding[];
-      readonly vertexLayout?: 'none';
       readonly indexData: RenderFeatureIndexDataBinding | undefined;
       readonly command: RenderFeatureIndirectDrawCommand;
     }
 ) & {
+  readonly pipeline: RenderFeaturePreparedRef<'pipeline'>;
+  readonly bindings: readonly RenderFeaturePreparedRef<'bindings'>[];
+  readonly vertexData: readonly RenderFeatureVertexDataBinding[];
+  /** Explicit fullscreen contract: the vertex shader owns vertex_index. */
+  readonly vertexLayout?: 'none';
   /** Current-frame execution state; resources remain part of the graph. */
   readonly enabled?: boolean | undefined;
 };
@@ -476,6 +435,42 @@ export function validateOwnedRenderFeatureGraphicsPass(
   return validateGraphicsPass(featureIdentity, descriptor, state, projection);
 }
 
+function validPreparedDraw(
+  draw: RenderFeatureDrawRecord,
+  state: RenderFeaturePreparedGraphicsState,
+  pipelines: readonly RenderFeaturePreparedRef[],
+  owned: PreparedGraphicsValidationProjection | undefined,
+): boolean {
+  if (
+    (draw.enabled !== undefined && typeof draw.enabled !== 'boolean') ||
+    !validRef(draw.pipeline, 'pipeline', state.generation) ||
+    !hasPreparedRef(pipelines, draw.pipeline, owned) ||
+    !hasValidBindings(draw, state, owned) ||
+    !hasValidVertexContract(draw, state, owned)
+  ) {
+    return false;
+  }
+  if (
+    (draw.kind === 'draw-indirect' || draw.kind === 'draw-indexed-indirect') &&
+    draw.command.buffer.generation !== state.generation
+  ) {
+    return false;
+  }
+  if (draw.kind === 'draw-indexed' || draw.kind === 'draw-indexed-indirect') {
+    if (
+      draw.indexData === undefined ||
+      !validRef(draw.indexData.resource, 'index-data', state.generation) ||
+      !hasPreparedRef(state.indexData, draw.indexData.resource, owned) ||
+      state.indexData.length === 0
+    ) {
+      return false;
+    }
+  } else if (draw.indexData !== undefined) {
+    return false;
+  }
+  return true;
+}
+
 function validateGraphicsPass(
   featureIdentity: string,
   descriptor: RenderFeatureGraphicsPassDescriptor,
@@ -498,23 +493,18 @@ function validateGraphicsPass(
     projection !== undefined && matchesOwnedProjection(state, pipelines, projection)
       ? projection
       : undefined;
-  const validatePreparedGraphicsReferences = () => {
-    if (
-      owned !== undefined
-        ? !owned.validReferences
-        : pipelines.some((reference) => !validRef(reference, 'pipeline', state.generation)) ||
-          state.bindings.some((reference) => !validRef(reference, 'bindings', state.generation)) ||
-          state.vertexData.some(
-            (reference) => !validRef(reference, 'vertex-data', state.generation),
-          ) ||
-          state.indexData.some((reference) => !validRef(reference, 'index-data', state.generation))
-    ) {
-      return invalid(featureIdentity, 'contribute');
-    }
-    return undefined;
-  };
-  const referenceFailure = validatePreparedGraphicsReferences();
-  if (referenceFailure !== undefined) return referenceFailure;
+  if (
+    owned !== undefined
+      ? !owned.validReferences
+      : pipelines.some((reference) => !validRef(reference, 'pipeline', state.generation)) ||
+        state.bindings.some((reference) => !validRef(reference, 'bindings', state.generation)) ||
+        state.vertexData.some(
+          (reference) => !validRef(reference, 'vertex-data', state.generation),
+        ) ||
+        state.indexData.some((reference) => !validRef(reference, 'index-data', state.generation))
+  ) {
+    return invalid(featureIdentity, 'contribute');
+  }
   if (
     descriptor.attachments.colors.some(
       (attachment) => !hasAttachment(state.attachments, attachment),
@@ -525,39 +515,8 @@ function validateGraphicsPass(
     return invalid(featureIdentity, 'contribute');
   }
 
-  for (const draw of descriptor.draws) {
-    if (
-      (draw.enabled !== undefined && typeof draw.enabled !== 'boolean') ||
-      !validRef(draw.pipeline, 'pipeline', state.generation) ||
-      !hasPreparedRef(pipelines, draw.pipeline, owned) ||
-      !hasValidBindings(draw, state, owned) ||
-      !hasValidVertexContract(draw, state, owned)
-    ) {
+  for (const draw of descriptor.draws)
+    if (!validPreparedDraw(draw, state, pipelines, owned))
       return invalid(featureIdentity, 'contribute');
-    }
-    if (
-      (draw.kind === 'draw-indirect' || draw.kind === 'draw-indexed-indirect') &&
-      draw.command.buffer.generation !== state.generation
-    ) {
-      return invalid(featureIdentity, 'contribute');
-    }
-    const validatePreparedIndexData = () => {
-      if (draw.kind === 'draw-indexed' || draw.kind === 'draw-indexed-indirect') {
-        if (
-          draw.indexData === undefined ||
-          !validRef(draw.indexData.resource, 'index-data', state.generation) ||
-          !hasPreparedRef(state.indexData, draw.indexData.resource, owned) ||
-          state.indexData.length === 0
-        ) {
-          return invalid(featureIdentity, 'contribute');
-        }
-      } else if (draw.indexData !== undefined) {
-        return invalid(featureIdentity, 'contribute');
-      }
-      return undefined;
-    };
-    const indexFailure = validatePreparedIndexData();
-    if (indexFailure !== undefined) return indexFailure;
-  }
   return ok({ acceptedDrawCount: descriptor.draws.length });
 }

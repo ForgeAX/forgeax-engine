@@ -25,6 +25,68 @@ function uShape() {
 }
 
 describe('loopCut', () => {
+  const hexagon = (): ReturnType<typeof model> => {
+    const m = model({ backend: 'rust' });
+    m.polygon({
+      points: [
+        [-2, 0, 0],
+        [-1, -1, 0],
+        [1, -1, 0],
+        [2, 0, 0],
+        [1, 1, 0],
+        [-1, 1, 0],
+      ],
+      label: 'panel',
+      material: 'metal',
+      tag: 'skin',
+    });
+    return m;
+  };
+
+  it('crosses a native six-sided ring and retains the face attribution', () => {
+    const m = hexagon();
+    try {
+      const horizontal = sel.edges.parallel('x', 0.1);
+      expect(m.count(horizontal.ring())).toBe(2);
+      const op = m.loopCut(horizontal.ring(), { cuts: 2 });
+      expect(op.status).toBe('ok');
+      expect(op.roles).toEqual({ rings: 1, crossed: 1 });
+      expect(m.store.backend).toBe('rust');
+      expect(faceSizes(m.editMesh)).toEqual({ 4: 1, 5: 2 });
+      expect(
+        m.count(sel.createdBy('panel', 'face').and(sel.tag('skin')).and(sel.material('metal'))),
+      ).toBe(3);
+    } finally {
+      m.dispose();
+    }
+  });
+
+  it('rejects intersecting native rings before changing a face', () => {
+    const m = hexagon();
+    try {
+      const before = m.snapshot();
+      const report = m.loopCut(sel.edges.all(), { cuts: 1 });
+      expect(report.error?.code).toBe('model-precondition');
+      expect(report.error?.detail?.face).toBe(0);
+      expect(m.snapshot()).toEqual(before);
+    } finally {
+      m.dispose();
+    }
+  });
+
+  it('refuses a cut whose new vertices exceed capacity without changing the mesh', () => {
+    const m = hexagon();
+    try {
+      const before = m.snapshot();
+      expect(m.loopCut(sel.edges.parallel('x', 0.1), { cuts: 0xffffffff }).error?.code).toBe(
+        'model-work-budget',
+      );
+      expect(m.snapshot()).toEqual(before);
+    } finally {
+      m.dispose();
+    }
+  });
+
   it('cuts one ring around a box, keeping split-edge intent and corner values', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
@@ -200,6 +262,7 @@ describe('bisect and planeCut', () => {
     });
     const op = m.loopCut(sel.edges.parallel('x'), { cuts: 1 });
     expect(op.error?.code).toBe('model-op-no-effect');
+    expect(op.error?.detail).toMatchObject({ rings: 1, seeds: 1 });
     expect(m.validate().faces).toBe(1);
   });
 

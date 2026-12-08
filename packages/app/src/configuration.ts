@@ -2,7 +2,7 @@ import {
   renderProfileForQuality,
   renderProfileForRequirements,
   textureMipSkipForQuality,
-} from '@forgeax/engine-render';
+} from '@forgeax/engine-render/internal/host-data';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   freezeConfiguration,
@@ -86,13 +86,12 @@ function collectProfiles(
   );
   const added = new Set<string>();
   for (const profile of definitions) {
-    if (added.has(profile.id) || (profiles.has(profile.id) && !profile.override)) {
+    if (added.has(profile.id) || (profiles.has(profile.id) && !profile.override))
       failure(
         'configuration-invalid',
         profile.id,
         'duplicate profile; replacing an engine definition requires override: true',
       );
-    }
     added.add(profile.id);
     profiles.set(profile.id, profile);
   }

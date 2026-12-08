@@ -9,13 +9,26 @@ import {
   ok,
   type Result,
 } from '@forgeax/engine-types';
+import { BREP_KERNEL_DIGEST } from './brep/kernel-digest';
 import { captureActive } from './capture';
 import { TS_BACKEND_IDENTITY } from './compute/boolean-ts';
 import { sha256 } from './compute/sha256';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError, modelingError } from './errors';
 import type { ExportOptions } from './finish';
 import type { Model } from './model';
 import type { Rig, RigFinishOptions } from './rig';
+
+/** A JSON value: the form a job declares its non-textual inputs in. */
+export type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | readonly JsonValue[]
+  | { readonly [key: string]: JsonValue };
+
+/** The exact stage's identity in every cook key; a Shape-using job changes with `src/brep/` while `TS_BACKEND_IDENTITY` stays. */
+const BREP_BACKEND_IDENTITY = `forgeax-modeling-brep@${BREP_KERNEL_DIGEST}`;
 
 /**
  * A rig program as a deferred job: the rig and its finish options (key and packageId
@@ -28,6 +41,8 @@ export interface RigJob<P extends object = Record<string, unknown>> {
   readonly name: string;
   /** Module exporting this job, for a cooker executor that runs it elsewhere (see `MeshJobExecutor`). */
   readonly module?: string;
+  /** See `MeshJob.fingerprint`. */
+  readonly fingerprint?: JsonValue;
   readonly build: (params: P) => {
     readonly rig: Rig;
     readonly finish: Omit<RigFinishOptions, 'key' | 'packageId'>;
@@ -46,6 +61,8 @@ export interface AssetsJob<P extends object = Record<string, unknown>> {
   readonly name: string;
   /** Module exporting this job, for a cooker executor that runs it elsewhere (see `MeshJobExecutor`). */
   readonly module?: string;
+  /** See `MeshJob.fingerprint`. */
+  readonly fingerprint?: JsonValue;
   readonly build: (
     params: P,
     /** `cache`: the cook host's compute-job store, for the job's compute options. */
@@ -78,6 +95,12 @@ type SetJob<P extends object> = RigJob<P> | AssetsJob<P>;
 export interface MeshJob<P extends object = Record<string, unknown>> {
   /** Registry name: letters, digits, `_`, `.` or `-`. */
   readonly name: string;
+  /**
+   * Everything the build reads beyond its own text, as JSON: values it closes over and
+   * the digest of helper modules it imports (`moduleDigest` in `@forgeax/engine-modeling/tools`).
+   * It joins the cooker identity and every input fingerprint, so editing it misses the DDC.
+   */
+  readonly fingerprint?: JsonValue;
   /** Build the session from the job parameters (JSON numbers, strings, booleans). */
   readonly build: (params: P) => Model;
   /** Export options of the published mesh. */
@@ -135,6 +158,24 @@ function runJob<P extends object>(
   return job.build(params).finish({ key, ...job.export });
 }
 
+function checkJobParams(
+  name: string,
+  key: string,
+  rawParams: object,
+): Result<Record<string, number | string | boolean>, ModelingError> {
+  const checked = checkJob(name, key);
+  if (!checked.ok) return checked;
+  const params = jsonParams(rawParams);
+  if (params === undefined) {
+    return invalidArgument(
+      'job parameters are a plain object of finite numbers, strings and booleans',
+      { job: name },
+      'pass the Pack values the job needs, not sessions or selectors',
+    );
+  }
+  return ok(params);
+}
+
 /**
  * Pack output `mesh/<key>` of `job` as a `modeling-mesh-job` PackCookSource: the build
  * returns at once and the cooker runs the job outside the build timeout. Under a
@@ -145,37 +186,14 @@ export function meshJobSources<P extends object>(
   job: MeshJob<P>,
   options: { readonly key: string; readonly params: P },
 ): Result<Readonly<Record<string, MeshAsset | PackCookSource>>, ModelingError> {
-  if (!NAME.test(job.name)) {
-    return err(
-      modelingError('model-invalid-argument', 'the job name is letters, digits, _, . or -', {
-        name: job.name,
-      }),
-    );
-  }
-  if (!KEY.test(options.key)) {
-    return err(
-      modelingError('model-invalid-argument', 'key is a lowercase source key segment', {
-        key: options.key,
-      }),
-    );
-  }
-  const params = jsonParams(options.params);
-  if (params === undefined) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'job parameters are a plain object of finite numbers, strings and booleans',
-        { job: job.name },
-        'pass the Pack values the job needs, not sessions or selectors',
-      ),
-    );
-  }
+  const params = checkJobParams(job.name, options.key, options.params);
+  if (!params.ok) return params;
   if (captureActive()) return runJob(job, options.key, options.params);
   const source: MeshJobCookSource = {
     version: SOURCE_VERSION,
     job: job.name,
     key: options.key,
-    params,
+    params: params.value,
   };
   return ok({ [`mesh/${options.key}`]: { kind: MESH_JOB_COOK_KIND, execution: 'cooked', source } });
 }
@@ -186,16 +204,14 @@ function outputsDigest(outputs: readonly string[]): string {
 
 function checkJob(name: string, key: string): Result<void, ModelingError> {
   if (!NAME.test(name)) {
-    return err(
-      modelingError('model-invalid-argument', 'the job name is letters, digits, _, . or -', {
-        name,
-      }),
-    );
+    return invalidArgument('the job name is letters, digits, _, . or -', {
+      name,
+    });
   }
   if (!KEY.test(key)) {
-    return err(
-      modelingError('model-invalid-argument', 'key is a lowercase source key segment', { key }),
-    );
+    return invalidArgument('key is a lowercase source key segment', {
+      key,
+    });
   }
   return ok(undefined);
 }
@@ -208,11 +224,9 @@ function runRigJob<P extends object>(
 ): Result<RigOutputs extends Result<infer T, unknown> ? T : never, ModelingError> {
   const id = PackageId.parse(packageId);
   if (!id.ok) {
-    return err(
-      modelingError('model-invalid-argument', 'packageId is a dash-form package UUID', {
-        packageId,
-      }),
-    );
+    return invalidArgument('packageId is a dash-form package UUID', {
+      packageId,
+    });
   }
   const built = job.build(params);
   return built.rig.finish({ ...built.finish, key, packageId: id.value });
@@ -241,11 +255,9 @@ export async function buildMeshJobSet(
   if (job.kind === 'rig') return runRigJob(job as RigJob<object>, key, packageId, params);
   const id = PackageId.parse(packageId);
   if (!id.ok) {
-    return err(
-      modelingError('model-invalid-argument', 'packageId is a dash-form package UUID', {
-        packageId,
-      }),
-    );
+    return invalidArgument('packageId is a dash-form package UUID', {
+      packageId,
+    });
   }
   return (job as AssetsJob<object>).build(params, {
     packageId: id.value,
@@ -357,19 +369,8 @@ function setSources<P extends object>(
   job: SetJob<P>,
   options: SetSourceOptions<P>,
 ): Result<Readonly<Record<string, PackCookSource>>, ModelingError> {
-  const checked = checkJob(job.name, options.key);
-  if (!checked.ok) return checked;
-  const params = jsonParams(options.params);
-  if (params === undefined) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'job parameters are a plain object of finite numbers, strings and booleans',
-        { job: job.name },
-        'pass the Pack values the job needs, not sessions or selectors',
-      ),
-    );
-  }
+  const params = checkJobParams(job.name, options.key, options.params);
+  if (!params.ok) return params;
   const outputs = options.outputs;
   if (
     !Array.isArray(outputs) ||
@@ -377,12 +378,9 @@ function setSources<P extends object>(
     new Set(outputs).size !== outputs.length ||
     !outputs.every((o) => typeof o === 'string' && OUTPUT_KEY.test(o))
   ) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'outputs lists the job output keys once each (rigJobOutputs / assetsJobOutputs)',
-        { outputs },
-      ),
+    return invalidArgument(
+      'outputs lists the job output keys once each (rigJobOutputs / assetsJobOutputs)',
+      { outputs },
     );
   }
   const digest = outputsDigest(outputs);
@@ -397,7 +395,7 @@ function setSources<P extends object>(
             version: SOURCE_VERSION,
             job: job.name,
             key: options.key,
-            params,
+            params: params.value,
             set: { packageId: PackageId.format(options.packageId), output, outputs: digest },
           } satisfies MeshJobCookSource,
         },
@@ -499,6 +497,7 @@ export function createMeshJobCooker(
       const text = [
         String(job.build),
         JSON.stringify('export' in job ? (job.export ?? null) : null),
+        JSON.stringify(job.fingerprint ?? null),
       ];
       digest = sha256(new TextEncoder().encode(JSON.stringify(text)));
       sourceDigests.set(job.name, digest);
@@ -573,7 +572,7 @@ export function createMeshJobCooker(
     concurrency: 'parallel',
     timeoutMs,
     cacheIdentity: () =>
-      `${TS_BACKEND_IDENTITY};jobs=${[...registry.values()]
+      `${TS_BACKEND_IDENTITY};${BREP_BACKEND_IDENTITY};jobs=${[...registry.values()]
         .map((job) => `${job.name}:${sourceOf(job)}`)
         .sort()
         .join(',')}`,
@@ -593,6 +592,7 @@ export function createMeshJobCooker(
           new TextEncoder().encode(
             JSON.stringify([
               TS_BACKEND_IDENTITY,
+              BREP_BACKEND_IDENTITY,
               source.job,
               sourceOf(job),
               source.key,

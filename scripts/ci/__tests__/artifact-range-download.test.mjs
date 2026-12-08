@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import test from 'node:test';
 import {
   ArtifactRangesUnavailable,
@@ -172,57 +170,83 @@ for (const behavior of ['headers-stall', 'body-stall']) {
   });
 }
 
-test('the public downloader falls back once when a large immutable server ignores Range', async (t) => {
-  const total = 128 * 1024 * 1024;
-  const chunk = Buffer.alloc(64 * 1024);
-  const hash = createHash('sha256');
-  for (let offset = 0; offset < total; offset += chunk.length) hash.update(chunk);
-  const metadata = {
-    size_in_bytes: total,
-    digest: `sha256:${hash.digest('hex')}`,
-    expired: false,
-    workflow_run: { head_sha: process.env.FORGEAX_ARTIFACT_EXPECTED_SHA ?? 'fixture' },
-  };
-  let fullRequests = 0;
-  let rangeRequests = 0;
-  const server = createServer((request, response) => {
-    if (request.url === '/metadata') {
-      response.end(JSON.stringify(metadata));
-      return;
-    }
-    if (request.headers.range) rangeRequests++;
-    else fullRequests++;
-    response.writeHead(200, { 'Content-Length': total, ETag: etag, 'Accept-Ranges': 'bytes' });
-    const source = Readable.from(
-      (function* () {
-        for (let offset = 0; offset < total; offset += chunk.length) yield chunk;
-      })(),
-    );
-    void pipeline(source, response).catch(() => {});
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const directory = await mkdtemp(join(tmpdir(), 'artifact-range-fallback-'));
-  const token = process.env.GITHUB_TOKEN;
-  process.env.GITHUB_TOKEN = 'local-fixture-token';
-  t.after(async () => {
-    if (token === undefined) delete process.env.GITHUB_TOKEN;
-    else process.env.GITHUB_TOKEN = token;
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
-    await rm(directory, { recursive: true, force: true });
-  });
-  const nativeFetch = globalThis.fetch;
-  t.mock.method(globalThis, 'fetch', (url, options) => {
+for (const failure of ['ignored', 'headers-stall', 'body-stall', 'wrong-etag']) {
+  test(`public downloader handles a range server with ${failure}`, async (t) => {
+    const metadata = {
+      size_in_bytes: bytes.length,
+      digest,
+      expired: false,
+      workflow_run: { head_sha: process.env.FORGEAX_ARTIFACT_EXPECTED_SHA ?? 'fixture' },
+    };
+    let fullRequests = 0;
+    const server = createServer((request, response) => {
+      if (request.url === '/metadata') {
+        response.end(JSON.stringify(metadata));
+        return;
+      }
+      if (!request.headers.range) {
+        fullRequests++;
+        response.writeHead(200, {
+          'Content-Length': bytes.length,
+          ETag: etag,
+          'Accept-Ranges': 'bytes',
+        });
+        response.end(bytes);
+        return;
+      }
+      if (failure === 'headers-stall') return;
+      if (failure === 'ignored') {
+        response.end(bytes);
+        return;
+      }
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(request.headers.range).map(Number);
+      response.writeHead(206, {
+        'Content-Length': end - start + 1,
+        'Content-Range': `bytes ${start}-${end}/${bytes.length}`,
+        ETag: failure === 'wrong-etag' ? '"different-object"' : etag,
+      });
+      if (failure === 'body-stall') response.write(bytes.subarray(start, start + 8));
+      else response.end(bytes.subarray(start, end + 1));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const directory = await mkdtemp(join(tmpdir(), 'artifact-range-fallback-'));
+    const token = process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = 'local-fixture-token';
+    t.after(async () => {
+      if (token === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = token;
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+      await rm(directory, { recursive: true, force: true });
+    });
+    const nativeFetch = globalThis.fetch;
     const prefix = 'https://api.github.com/repos/fixture/repo/actions/artifacts/1';
-    const target = String(url).startsWith(prefix)
-      ? `http://127.0.0.1:${server.address().port}/${String(url).endsWith('/zip') ? 'zip' : 'metadata'}`
-      : url;
-    return nativeFetch(target, options);
+    t.mock.method(globalThis, 'fetch', (url, options) => {
+      const target = String(url).startsWith(prefix)
+        ? `http://127.0.0.1:${server.address().port}/${String(url).endsWith('/zip') ? 'zip' : 'metadata'}`
+        : url;
+      return nativeFetch(target, options);
+    });
+    const destination = join(directory, 'archive.zip');
+    const download = () =>
+      downloadArtifact('fixture/repo', '1', destination, {
+        minimumRangeBytes: 1,
+        requestTimeoutMs: 750,
+        idleTimeoutMs: 750,
+      });
+    if (failure === 'wrong-etag') {
+      await assert.rejects(download, /identity mismatch/);
+      assert.equal(
+        fullRequests,
+        1,
+        'a range identity failure must not take the transport fallback',
+      );
+    } else {
+      assert.equal(await download(), bytes.length);
+      assert.deepEqual(await readFile(destination), bytes);
+      assert.equal(fullRequests, 2);
+    }
+    await writeFile(destination, 'no live partial writers');
+    assert.equal(await readFile(destination, 'utf8'), 'no live partial writers');
   });
-  const destination = join(directory, 'archive.zip');
-  assert.equal(await downloadArtifact('fixture/repo', '1', destination), total);
-  assert.equal((await stat(destination)).size, total);
-  assert.equal(fullRequests, 2);
-  assert.ok(rangeRequests >= 1 && rangeRequests <= 4);
-  await writeFile(destination, 'no live partial writers');
-});
+}

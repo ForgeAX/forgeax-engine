@@ -154,11 +154,16 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
   depthM = max(depthM + localFluid.b, 0.0);
 #endif
 #if WATER_SHALLOW_SIMULATION == true
+#if WATER_SHALLOW_ADDITIVE == true
   let advancedUv = shallowUv(input.positionWS.xz);
+#else
+  let advancedUv = shallowUv(input.originalPositionWS.xz);
+#endif
+  let shallowWeight = shallowCompositionWeight(advancedUv);
   if (shallowInside(advancedUv) && shallowDepthFlowAvailable()) {
-    let grid=shallowGrid(advancedUv); let weight=shallowCompositionWeight(advancedUv);
-    depthM=mix(depthM,grid.y,weight);
-    flowMPerSec=mix(flowMPerSec,shallowRotate(grid.zw,textureLoad(waterShallowMappingTexture,vec2<i32>(1,0),0).x),weight);
+    let grid=shallowGrid(advancedUv);
+    depthM=mix(depthM,grid.y,shallowWeight);
+    flowMPerSec=mix(flowMPerSec,shallowRotate(grid.zw,textureLoad(waterShallowMappingTexture,vec2<i32>(1,0),0).x),shallowWeight);
   }
 #endif
   let toCamera = normalize(input.viewDirectionWS);
@@ -190,11 +195,20 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
 #endif
  #if WATER_SHALLOW_SIMULATION == true
   if(shallowInside(advancedUv)){
-    #if WATER_SHALLOW_ADDITIVE == true
-    geometricNormal=shallowComposeNormal(advancedUv,0,shallowResidualHeight(shallowGrid(advancedUv).x,0,waterBodyData[bodyIndex].tileMeta.z),geometricNormal);
-    #else
-    geometricNormal=shallowSurfaceNormal(advancedUv);
+    var shallowBaseNormal = geometricNormal;
+    #if WATER_ENABLE_WAVES == false
+    #if WATER_TRANSITION_AVAILABLE == false
+    #if WATER_OCEAN_PATCH == false
+    shallowBaseNormal = originalNormal;
     #endif
+    #endif
+    #endif
+    #if WATER_SHALLOW_ADDITIVE == true
+    let shallowResidual = shallowResidualHeight(shallowGrid(advancedUv).x, 0, waterBodyData[bodyIndex].tileMeta.z);
+    #else
+    let shallowResidual = shallowGrid(advancedUv).x - heightDepth.x;
+    #endif
+    geometricNormal = shallowComposeNormal(advancedUv, 0, shallowResidual, shallowBaseNormal);
   }
  #endif
   var tangentNormal = transpose(tangentToWorld) * geometricNormal;

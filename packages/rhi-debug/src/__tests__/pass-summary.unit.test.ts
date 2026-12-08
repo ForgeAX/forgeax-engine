@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildFrameModel } from '../frame-model';
-import { summarizeFrame } from '../frame-summary';
-import { passLine, summarizePasses, summarizeResources } from '../pass-summary';
+import { passLine, summarizeFrame, summarizePasses, summarizeResources } from '../pass-summary';
 import type { Tape } from '../protocol/types';
 
 function makeTape(texture: Record<string, unknown> = {}, view: Record<string, unknown> = {}): Tape {

@@ -1,0 +1,26 @@
+{
+  "tests": [
+    "src/__tests__/bake-analytic.unit.test.ts",
+    "src/__tests__/bake-analytic-audit.unit.test.ts"
+  ],
+  "mutations": [
+    {
+      "id": "g2-default-verify",
+      "file": "src/bake.ts",
+      "old": "verify: options.verify ?? 'all'",
+      "new": "verify: options.verify ?? 'sample'"
+    },
+    {
+      "id": "n7-guard-base-channel",
+      "file": "src/compute/bake-ts.ts",
+      "old": "    const aRes = rustBakeAnalyticAttachMesh(session.handle, effDetail.rustMesh, {\n      domain: req.domain,\n      detailDomain: req.detailDomain,",
+      "new": "    const aRes = rustBakeAnalyticAttachMesh(session.handle, effDetail.rustMesh, {\n      domain: req.domain,\n      detailDomain: req.domain,"
+    },
+    {
+      "id": "m14-verify-off",
+      "file": "src/compute/bake-ts.ts",
+      "old": "      heightBits: params.height.bits,\n      verify: req.verify,",
+      "new": "      heightBits: params.height.bits,\n      verify: 'off',"
+    }
+  ]
+}

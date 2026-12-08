@@ -8,6 +8,7 @@ export async function runGroups({
   runGroupImpl,
   order,
   isExclusive = () => false,
+  canOverlap = () => true,
 }) {
   const results = Array(groups.length);
   const schedule = order ?? groups.map((_group, index) => index);
@@ -21,15 +22,24 @@ export async function runGroups({
   async function runBatch(batch) {
     let nextIndex = 0;
     let firstError = null;
+    const active = new Set();
+    async function execute(index, slot) {
+      try {
+        results[index] = await runGroupImpl(groups[index], index, slot);
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
     async function worker(slot) {
-      while (firstError === null) {
-        const index = batch[nextIndex++];
-        if (index === undefined) return;
-        try {
-          results[index] = await runGroupImpl(groups[index], index, slot);
-        } catch (error) {
-          firstError ??= error;
+      while (firstError === null && nextIndex < batch.length) {
+        if (active.size > 0 && !canOverlap(groups[batch[nextIndex]])) {
+          await Promise.race(active);
+          continue;
         }
+        const work = execute(batch[nextIndex++], slot);
+        active.add(work);
+        await work;
+        active.delete(work);
       }
     }
     await Promise.all(

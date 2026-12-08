@@ -22,38 +22,29 @@ export const DEFAULT_GPU_PASS_TIMING_OPTIONS: NormalizedGpuPassTimingOptions = O
   retentionFrames: 8,
 });
 
-function optionError(field: string, value: number, min: number, max: number): GpuPassTimingError {
-  return {
-    code: 'invalid-timing-options',
-    expected: `${field} is an integer in [${min}, ${max}]`,
-    hint: `set ${field} to an integer in [${min}, ${max}]`,
-    detail: { field, value, min, max },
-  };
-}
-
-function validInteger(value: number, min: number, max: number): boolean {
-  return Number.isInteger(value) && value >= min && value <= max;
-}
+const OPTION_LIMITS: readonly (readonly [keyof NormalizedGpuPassTimingOptions, number])[] = [
+  ['maxPassesPerFrame', 2048],
+  ['maxFramesInFlight', 8],
+  ['retentionFrames', 8],
+];
 
 export function normalizeGpuPassTimingOptions(
   options: GpuPassTimingOptions = {},
 ): Result<NormalizedGpuPassTimingOptions, GpuPassTimingError> {
-  const maxPassesPerFrame =
-    options.maxPassesPerFrame ?? DEFAULT_GPU_PASS_TIMING_OPTIONS.maxPassesPerFrame;
-  if (!validInteger(maxPassesPerFrame, 1, 2048)) {
-    return err(optionError('maxPassesPerFrame', maxPassesPerFrame, 1, 2048));
+  const normalized = { ...DEFAULT_GPU_PASS_TIMING_OPTIONS };
+  for (const [field, max] of OPTION_LIMITS) {
+    const value = options[field] ?? DEFAULT_GPU_PASS_TIMING_OPTIONS[field];
+    if (!Number.isInteger(value) || value < 1 || value > max) {
+      return err({
+        code: 'invalid-timing-options',
+        expected: `${field} is an integer in [1, ${max}]`,
+        hint: `set ${field} to an integer in [1, ${max}]`,
+        detail: { field, value, min: 1, max },
+      });
+    }
+    normalized[field] = value;
   }
-  const maxFramesInFlight =
-    options.maxFramesInFlight ?? DEFAULT_GPU_PASS_TIMING_OPTIONS.maxFramesInFlight;
-  if (!validInteger(maxFramesInFlight, 1, 8)) {
-    return err(optionError('maxFramesInFlight', maxFramesInFlight, 1, 8));
-  }
-  const retentionFrames =
-    options.retentionFrames ?? DEFAULT_GPU_PASS_TIMING_OPTIONS.retentionFrames;
-  if (!validInteger(retentionFrames, 1, 8)) {
-    return err(optionError('retentionFrames', retentionFrames, 1, 8));
-  }
-  return ok(Object.freeze({ maxPassesPerFrame, maxFramesInFlight, retentionFrames }));
+  return ok(Object.freeze(normalized));
 }
 
 export interface GpuPassTimingPassIdentity {

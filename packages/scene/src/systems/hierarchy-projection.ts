@@ -6,7 +6,7 @@ import {
   type World,
 } from '@forgeax/engine-ecs';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
-import { ChildOf } from '../components/child-of';
+import { ChildOf } from '../components/children';
 import type { SceneErrorCode, SceneErrorDetail } from '../errors';
 
 export interface SceneHierarchyDiagnostic {

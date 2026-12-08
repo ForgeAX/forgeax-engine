@@ -54,6 +54,8 @@ export type ForwardShadowAdmission =
         | 'capability'
         | 'coverage'
         | 'shadow-family'
+        | 'forward-direct-output'
+        | 'forward-prepass-disabled'
         | 'screen-inputs'
         | 'channel-overflow'
         | 'no-shadow-lights';
@@ -129,6 +131,16 @@ export function withForwardShadowAdmission(
   directionalConfig: ViewLights['directionalCsmConfig'],
 ): RenderPipelineTopology {
   if (topology.standardProfile?.renderPath !== 'forward') return topology;
+  if (topology.standardProfile.directOutput === true)
+    return {
+      ...topology,
+      forwardDirectionalShadow: { mode: 'raw', reason: 'forward-direct-output' },
+    };
+  if (topology.standardProfile.forwardPrepass === false)
+    return {
+      ...topology,
+      forwardDirectionalShadow: { mode: 'raw', reason: 'forward-prepass-disabled' },
+    };
   const { directional, pointCount, spotCount } = topology.shadow;
   // An unshadowed view has the same graph during target observation.
   // View fade may still need a neutral projection for previously shadowed lights.

@@ -9,24 +9,17 @@ import { ATMOSPHERE_REQUIRED_SAMPLED_TEXTURES } from '../environment/capability'
 import { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES } from '../prepare/extended-lighting/resources';
 import type { RenderInspection } from '../render-contract';
 import type { MaterialSnapshot } from '../render-system-extract';
-import { DEFERRED_ATTACHMENT_BYTES, SUBSURFACE_ATTACHMENT_BYTES } from '../standard-attachments';
+import { CUSTOM_DATA_ATTACHMENT_BYTES, DEFERRED_ATTACHMENT_BYTES } from '../standard-attachments';
 import { standardTransmissionValue } from '../transmission/projection';
 import { STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES } from './shader-prewarm-policy';
-
-const COMPRESSION_FEATURES: GPUFeatureName[] = [
-  'texture-compression-bc',
-  'texture-compression-etc2',
-  'texture-compression-astc',
-];
 
 /** Stock Renderer programs require depth loads; RHI-only compatibility work does not. */
 export function rendererDeviceAdmission(device: Pick<RhiDevice, 'caps'>): RhiError | undefined {
   if (device.caps.depthTextureLoad) return undefined;
-  return new RhiError({
-    code: 'feature-not-enabled',
-    expected: 'stock Renderer shaders require caps.depthTextureLoad on the admitted device',
-    hint: 'use a core WebGPU device or allow Runtime to select the WebGL2 fallback; RHI Compatibility Mode alone does not qualify stock Renderer shaders',
-  });
+  return RhiError.featureNotEnabled(
+    'stock Renderer shaders require caps.depthTextureLoad on the admitted device',
+    'use a core WebGPU device or allow Runtime to select the WebGL2 fallback; RHI Compatibility Mode alone does not qualify stock Renderer shaders',
+  );
 }
 
 // The Standard transmission fragment ABI needs 21 sampled textures across its
@@ -127,132 +120,66 @@ function raisedLimit(value: number | undefined, defaultValue: number): number | 
     : undefined;
 }
 
+const OPTIONAL_ADAPTER_FEATURES: readonly GPUFeatureName[] = [
+  'texture-compression-bc',
+  'texture-compression-etc2',
+  'texture-compression-astc',
+  'indirect-first-instance',
+  'timestamp-query',
+  'float32-filterable',
+  'float32-blendable',
+  'rg11b10ufloat-renderable',
+  RAY_QUERY_FEATURE as GPUFeatureName,
+];
+
+const SAMPLED_TEXTURE_TIERS: readonly number[] = [
+  ATMOSPHERE_REQUIRED_SAMPLED_TEXTURES,
+  STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES,
+  EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES,
+  STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES,
+];
+
 type AdapterFeatureProbe = Pick<RhiAdapter, 'features'> & Partial<Pick<RhiAdapter, 'limits'>>;
 
 export function deriveDeviceFeatureAdmission(adapter: AdapterFeatureProbe): DeviceFeatureAdmission {
   const requiredFeatures: GPUFeatureName[] = [
     'depth32float-stencil8',
-    ...COMPRESSION_FEATURES.filter((feature) => adapter.features.has(feature)),
+    ...OPTIONAL_ADAPTER_FEATURES.filter((feature) => adapter.features.has(feature)),
   ];
-  // GPU-driven draws can address one shared visible stream instead of
-  // binding an individual storage window for every batch and LOD level.
-  if (adapter.features.has('indirect-first-instance')) {
-    requiredFeatures.push('indirect-first-instance');
-  }
-  // Camera companions may enable DRS after device creation. Admitting the
-  // feature allocates no queries; the timing owner still follows frame demand.
-  if (adapter.features.has('timestamp-query')) {
-    requiredFeatures.push('timestamp-query');
-  }
-  // HDR effects can activate after construction, including packed Bloom.
-  for (const feature of [
-    'float32-filterable',
-    'float32-blendable',
-    'rg11b10ufloat-renderable',
-  ] as const) {
-    if (adapter.features.has(feature)) requiredFeatures.push(feature);
-  }
-  // Native wgpu exposes hardware Ray Query as an extension feature; admitting it
-  // lets the GI lanes select `traversal: 'ray-query'` from `caps.rayQuery`.
-  const rayQuery = RAY_QUERY_FEATURE as GPUFeatureName;
-  if (adapter.features.has(rayQuery)) requiredFeatures.push(rayQuery);
-  const adapterSampledTextureLimit = adapter.limits?.maxSampledTexturesPerShaderStage ?? 0;
+  const limits = adapter.limits;
+  const colorAttachmentBytes = limits?.maxColorAttachmentBytesPerSample ?? 0;
   const visibleSurface =
     adapter.features.has('primitive-index') &&
-    (adapter.limits?.maxColorAttachments ?? 0) >= 7 &&
-    (adapter.limits?.maxColorAttachmentBytesPerSample ?? 0) >=
-      DEFERRED_ATTACHMENT_BYTES.visibleSurface;
+    (limits?.maxColorAttachments ?? 0) >= 7 &&
+    colorAttachmentBytes >= DEFERRED_ATTACHMENT_BYTES.visibleSurface;
   if (visibleSurface) requiredFeatures.push('primitive-index');
-  // Request the real Standard attachment footprint, including receiver channels
-  // and temporal/visible-surface metadata, only when the adapter
-  // supports it; graph admission keeps the independent raster otherwise.
-  const colorAttachmentBytes = adapter.limits?.maxColorAttachmentBytesPerSample ?? 0;
-  // GPU Scene tables and GPU-driven view streams scale with resident objects
-  // and are each bound whole; admit the adapter's real buffer ceilings so the
-  // capacity owners derive their bounds from it rather than the spec default.
-  const maxBufferSize = raisedLimit(adapter.limits?.maxBufferSize, DEFAULT_MAX_BUFFER_SIZE);
+  const maxBufferSize = raisedLimit(limits?.maxBufferSize, DEFAULT_MAX_BUFFER_SIZE);
   const maxStorageBufferBindingSize = raisedLimit(
-    Math.min(
-      adapter.limits?.maxStorageBufferBindingSize ?? 0,
-      maxBufferSize ?? DEFAULT_MAX_BUFFER_SIZE,
-    ),
+    Math.min(limits?.maxStorageBufferBindingSize ?? 0, maxBufferSize ?? DEFAULT_MAX_BUFFER_SIZE),
     DEFAULT_MAX_STORAGE_BUFFER_BINDING_SIZE,
   );
-  // Material roots can be published after device creation. Preserve the actual
-  // adapter capacity; every concrete layout still admits its complete budget.
   const maxStorageBuffersPerShaderStage = raisedLimit(
-    adapter.limits?.maxStorageBuffersPerShaderStage,
+    limits?.maxStorageBuffersPerShaderStage,
     DEFAULT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE,
   );
-  const selectRequestedLimits = (
-    visibleSurface: boolean,
-    colorAttachmentBytes: number,
-    adapterSampledTextureLimit: number,
-  ) => {
-    const requiredColorAttachmentBytes = visibleSurface
-      ? Math.min(colorAttachmentBytes, SUBSURFACE_ATTACHMENT_BYTES.visibleSurfaceTemporal)
-      : colorAttachmentBytes >= DEFERRED_ATTACHMENT_BYTES.surface
-        ? Math.min(colorAttachmentBytes, SUBSURFACE_ATTACHMENT_BYTES.temporal)
-        : undefined;
-    const requiredSampledTextureLimit =
-      adapterSampledTextureLimit >= ATMOSPHERE_REQUIRED_SAMPLED_TEXTURES
-        ? ATMOSPHERE_REQUIRED_SAMPLED_TEXTURES
-        : adapterSampledTextureLimit >= STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES
-          ? STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES
-          : adapterSampledTextureLimit >= EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES
-            ? EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES
-            : adapterSampledTextureLimit >= STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES
-              ? STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES
-              : undefined;
-
-    return { requiredColorAttachmentBytes, requiredSampledTextureLimit };
-  };
-  const { requiredColorAttachmentBytes, requiredSampledTextureLimit } = selectRequestedLimits(
-    visibleSurface,
-    colorAttachmentBytes,
-    adapterSampledTextureLimit,
+  const maxSampledTexturesPerShaderStage = SAMPLED_TEXTURE_TIERS.find(
+    (tier) => (limits?.maxSampledTexturesPerShaderStage ?? 0) >= tier,
   );
-  const publishRequestedLimits = (
-    requiredFeatures: GPUFeatureName[],
-    requiredSampledTextureLimit: number | undefined,
-    requiredColorAttachmentBytes: number | undefined,
-    maxBufferSize: number | undefined,
-    maxStorageBufferBindingSize: number | undefined,
-    maxStorageBuffersPerShaderStage: number | undefined,
-  ): DeviceFeatureAdmission => {
-    return {
-      requiredFeatures,
-      ...(requiredSampledTextureLimit === undefined &&
-      requiredColorAttachmentBytes === undefined &&
-      maxBufferSize === undefined &&
-      maxStorageBufferBindingSize === undefined &&
-      maxStorageBuffersPerShaderStage === undefined
-        ? {}
-        : {
-            requiredLimits: {
-              ...(requiredSampledTextureLimit === undefined
-                ? {}
-                : { maxSampledTexturesPerShaderStage: requiredSampledTextureLimit }),
-              ...(requiredColorAttachmentBytes === undefined
-                ? {}
-                : { maxColorAttachmentBytesPerSample: requiredColorAttachmentBytes }),
-              ...(maxBufferSize === undefined ? {} : { maxBufferSize }),
-              ...(maxStorageBufferBindingSize === undefined ? {} : { maxStorageBufferBindingSize }),
-              ...(maxStorageBuffersPerShaderStage === undefined
-                ? {}
-                : { maxStorageBuffersPerShaderStage }),
-            },
-          }),
-    };
-  };
-  return publishRequestedLimits(
-    requiredFeatures,
-    requiredSampledTextureLimit,
-    requiredColorAttachmentBytes,
+  const maxColorAttachmentBytesPerSample = visibleSurface
+    ? Math.min(colorAttachmentBytes, CUSTOM_DATA_ATTACHMENT_BYTES.visibleSurfaceTemporal)
+    : colorAttachmentBytes >= DEFERRED_ATTACHMENT_BYTES.surface
+      ? Math.min(colorAttachmentBytes, CUSTOM_DATA_ATTACHMENT_BYTES.temporal)
+      : undefined;
+  const limitEntries = Object.entries({
+    maxSampledTexturesPerShaderStage,
+    maxColorAttachmentBytesPerSample,
     maxBufferSize,
     maxStorageBufferBindingSize,
     maxStorageBuffersPerShaderStage,
-  );
+  }).filter(([, value]) => value !== undefined);
+  return limitEntries.length === 0
+    ? { requiredFeatures }
+    : { requiredFeatures, requiredLimits: Object.fromEntries(limitEntries) };
 }
 
 export function deviceOptionsForAdapter(

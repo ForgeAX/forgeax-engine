@@ -15,6 +15,9 @@ const standard = collected.engine.find(
   (entry) => entry.moduleId === 'forgeax_material::default_standard_surface',
 );
 if (standard === undefined) throw new Error('missing Standard Surface source');
+const surfaceEntry = 'fn evaluate_surface(input : SurfaceInput) -> SurfaceData {';
+if (!standard.source.includes(surfaceEntry))
+  throw new Error('missing authored Surface fixture entry');
 const sources = buildMaterialSourceCatalog({
   engine: collected.engine,
   project: [
@@ -22,7 +25,7 @@ const sources = buildMaterialSourceCatalog({
       path: 'static-shadow-custom.wgsl',
       source: standard.source
         .replace('forgeax_material::default_standard_surface', 'static_shadow_test::custom')
-        .replace('let baseSample =', 'if (input.uv0.x < 0.5) { discard; }\n  let baseSample ='),
+        .replace(surfaceEntry, `${surfaceEntry}\n  if (input.uv0.x < 0.5) { discard; }`),
     },
   ],
 }).unwrap();

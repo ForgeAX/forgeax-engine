@@ -4,6 +4,7 @@ import type { ParamSchemaEntry } from '@forgeax/engine-types';
 import { deriveStandardLayerPlan } from '@forgeax/engine-types';
 import { prepareStandardSource } from '../src/material/compose.js';
 import { buildMaterialSourceCatalog } from '../src/material/source-catalog.js';
+import { stockShaderVariants } from '../src/stock-shader-families.js';
 
 /**
  * The Standard WGSL template is a compiler input, not a standalone product.
@@ -55,14 +56,16 @@ const ENGINE_SOURCES = [
   'lighting-attenuation.wgsl',
   'shadow-pcf.wgsl',
   'standard-cluster.wgsl',
+  'standard-cluster-layout.wgsl',
   'surface_v1.wgsl',
   'surface-sampling.wgsl',
   'default_standard_surface.wgsl',
   'material/standard-physical-inputs.wgsl',
+  'material/standard-raster-surface.wgsl',
+  'thin-translucent.wgsl',
   'material/standard-surface-maps.wgsl',
   'material/standard-physical-layer.wgsl',
   'default-standard-pbr.wgsl',
-  'default-standard-pbr-skin.wgsl',
 ] as const;
 
 function shaderRoot(): string {
@@ -72,13 +75,19 @@ function shaderRoot(): string {
 /** Prepare one real rigid/skinned Standard template through compiler lowering. */
 export function prepareBuiltInStandard(file: 'default-standard-pbr.wgsl' | 'default-standard-pbr-skin.wgsl') {
   const root = shaderRoot();
+  const engineSources = ENGINE_SOURCES.flatMap((relativePath) => {
+    const path = join(root, relativePath);
+    const source = readFileSync(path, 'utf8');
+    const variants = stockShaderVariants(relativePath, source);
+    return variants !== undefined
+      ? variants.map((variant) => ({ path: join(root, variant.fileName), source: variant.source }))
+      : [{ path, source }];
+  });
   const templatePath = join(root, file);
-  const templateSource = readFileSync(templatePath, 'utf8');
+  const templateSource = engineSources.find((entry) => entry.path === templatePath)?.source;
+  if (templateSource === undefined) throw new Error(`Missing stock template ${file}`);
   const catalog = buildMaterialSourceCatalog({
-    engine: ENGINE_SOURCES.map((relativePath) => ({
-      path: join(root, relativePath),
-      source: readFileSync(join(root, relativePath), 'utf8'),
-    })),
+    engine: engineSources,
     project: [],
   });
   if (!catalog.ok) throw new Error(catalog.error.message);

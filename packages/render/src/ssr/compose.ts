@@ -3,12 +3,12 @@ import type {
   GraphTextureView,
   RenderGraphBuilder,
 } from '@forgeax/engine-render-graph';
-import type { BindGroup, BindGroupLayout, RenderPipeline, Sampler } from '@forgeax/engine-rhi';
+import type { BindGroupLayout, RenderPipeline, Sampler } from '@forgeax/engine-rhi';
 import { RhiError } from '@forgeax/engine-rhi';
 import { shaderSourceDescriptor } from '@forgeax/engine-types';
+import { type GraphPassBinding, GraphPassBindings } from '../compute-graph-state';
+import { samplerDescriptor } from '../gpu-resource';
 import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
-import { getOrCreateFromChain } from '../record/mesh-ssbo';
-import type { _InternalRenderPipelineContext } from '../record/render-context';
 import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import type { RenderPipelineFrame, RenderPipelineTarget } from '../render-pipeline';
 import {
@@ -23,6 +23,9 @@ export function addSsrCompositionPass(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   input: SsrGBufferInput & {
     readonly scene: RenderPipelineTarget;
+    readonly resolve?: GraphTextureView | undefined;
+    /** Add the entire blended reflection when lighting has deferred its environment term.
+     * Forward already shaded that term, so its additive pass supplies only the signed difference. */
     readonly composeEnvironment?: boolean;
     readonly radiance: GraphTextureView;
     readonly fallback: GraphTextureView;
@@ -59,27 +62,39 @@ export function addSsrCompositionPass(
         pipeline: RenderPipeline;
         layout: BindGroupLayout;
         sampler: Sampler;
-        groups: WeakMap<object, unknown>;
+        label: string;
+        bindGroups: WeakMap<object, unknown>;
       }
     | undefined;
-  const sampled = [
+  const slots: GraphPassBinding[] = [
     { binding: 0, view: input.radiance, sampleType: 'float' },
     { binding: 1, view: input.fallback, sampleType: 'unfilterable-float' },
     { binding: 2, view: input.response, sampleType: 'unfilterable-float' },
     { binding: 3, view: input.normal, sampleType: 'uint' },
-    ...(input.compactMaterial === undefined
-      ? []
-      : [{ binding: 7, view: input.compactMaterial, sampleType: 'uint' as const }]),
-  ] as const;
+    { binding: 4, sampler: true },
+    { binding: 5, buffer: input.view, size: VIEW_UNIFORM_BYTES },
+  ];
+  if (input.compactMaterial !== undefined)
+    slots.push({ binding: 7, view: input.compactMaterial, sampleType: 'uint' });
+  if (mipBuffer !== undefined) slots.push({ binding: 6, buffer: mipBuffer });
+  const bindings = new GraphPassBindings(slots);
   const entry = fragment ? 'fs_ssr_compose_fragment' : 'fs_ssr_compose';
   return graph.addRasterPass('ssr-compose', {
     accesses: [
-      ...sampled.map(({ view }) => ({ resource: view, usage: 'sampled-read' as const })),
-      { resource: input.view, usage: 'uniform-read' },
-      ...(mipBuffer === undefined ? [] : [{ resource: mipBuffer, usage: 'uniform-read' as const }]),
+      ...bindings.accesses(),
       { resource: input.scene.view, usage: 'color-attachment' },
+      ...(input.resolve === undefined
+        ? []
+        : [{ resource: input.resolve, usage: 'color-attachment' as const }]),
     ],
-    colorAttachments: [{ view: input.scene.view, loadOp: 'load', storeOp: 'store' }],
+    colorAttachments: [
+      {
+        view: input.scene.view,
+        ...(input.resolve === undefined ? {} : { resolveTarget: input.resolve }),
+        loadOp: 'load',
+        storeOp: input.resolve === undefined ? 'store' : 'auto',
+      },
+    ],
     encodeDirect: (pass, frame, resources) => {
       const mismatch = ssrShaderGBufferMismatch(frame.ssrShaders, input);
       if (mismatch !== undefined)
@@ -92,13 +107,15 @@ export function addSsrCompositionPass(
       if (source === undefined) return;
       const device = frame.runtime.device;
       if (state === undefined) {
-        const factory = frame.runtime.shaderModuleFactory;
+        const factory =
+          device.caps.backendKind === 'webgpu'
+            ? (frame.runtime.immediateShaderModuleFactory ?? frame.runtime.shaderModuleFactory)
+            : frame.runtime.shaderModuleFactory;
         if (factory === undefined)
-          throw new RhiError({
-            code: 'rhi-not-available',
-            expected: 'SSR composition shader module factory',
-            hint: 'construct the renderer through a backend pack with shader module support',
-          });
+          throw RhiError.unavailable(
+            'SSR composition shader module factory',
+            'construct the renderer through a backend pack with shader module support',
+          );
         const module = factory
           .createShaderModule(
             shaderSourceDescriptor(source, fragment ? 'ssr_compose_fragment' : 'ssr_compose'),
@@ -106,32 +123,7 @@ export function addSsrCompositionPass(
           .unwrap();
         const layout = device
           .createBindGroupLayout({
-            entries: [
-              ...(fragment
-                ? [
-                    {
-                      binding: 6,
-                      visibility: GPU_SHADER_STAGE_FRAGMENT,
-                      buffer: { type: 'uniform' as const },
-                    },
-                  ]
-                : []),
-              ...sampled.map(({ binding, sampleType }) => ({
-                binding,
-                visibility: GPU_SHADER_STAGE_FRAGMENT,
-                texture: { sampleType, viewDimension: '2d' as const },
-              })),
-              {
-                binding: 4,
-                visibility: GPU_SHADER_STAGE_FRAGMENT,
-                sampler: { type: 'filtering' as const },
-              },
-              {
-                binding: 5,
-                visibility: GPU_SHADER_STAGE_FRAGMENT,
-                buffer: { type: 'uniform' as const },
-              },
-            ],
+            entries: bindings.layout(GPU_SHADER_STAGE_FRAGMENT),
           })
           .unwrap();
         const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap();
@@ -162,64 +154,13 @@ export function addSsrCompositionPass(
               ],
             },
             primitive: { topology: 'triangle-list' },
+            multisample: { count: input.scene.sampleCount },
           })
           .unwrap();
-        const sampler = device
-          .createSampler({
-            addressModeU: 'clamp-to-edge',
-            addressModeV: 'clamp-to-edge',
-            minFilter: 'linear',
-            magFilter: 'linear',
-            mipmapFilter: 'linear',
-          })
-          .unwrap();
-        state = { pipeline, layout, sampler, groups: new WeakMap() };
+        const sampler = device.createSampler(samplerDescriptor(undefined)).unwrap();
+        state = { pipeline, layout, sampler, label: 'ssr-compose', bindGroups: new WeakMap() };
       }
-      const textures = sampled.map(({ view, binding }) => ({
-        binding,
-        resource: { kind: 'textureView' as const, value: resources.textureView(view).unwrap() },
-      }));
-      const viewBuffer = resources.buffer(input.view).unwrap();
-      const countBuffer =
-        mipBuffer === undefined ? undefined : resources.buffer(mipBuffer).unwrap();
-      const layout = state.layout;
-      const sampler = state.sampler;
-      const group = getOrCreateFromChain(
-        state.groups,
-        [
-          ...textures.map(({ resource }) => resource.value),
-          sampler,
-          viewBuffer,
-          ...(countBuffer === undefined ? [] : [countBuffer]),
-        ],
-        'ssr-compose',
-        () =>
-          device
-            .createBindGroup({
-              layout,
-              entries: [
-                ...(countBuffer === undefined
-                  ? []
-                  : [
-                      {
-                        binding: 6,
-                        resource: { kind: 'buffer' as const, value: { buffer: countBuffer } },
-                      },
-                    ]),
-                ...textures,
-                { binding: 4, resource: { kind: 'sampler' as const, value: sampler } },
-                {
-                  binding: 5,
-                  resource: {
-                    kind: 'buffer' as const,
-                    value: { buffer: viewBuffer, size: VIEW_UNIFORM_BYTES },
-                  },
-                },
-              ],
-            })
-            .unwrap(),
-        (frame as _InternalRenderPipelineContext).bindGroupCounts,
-      ) as BindGroup;
+      const group = bindings.bind(frame, resources, state, state.sampler);
       pass.setPipeline(state.pipeline);
       pass.setBindGroup(0, group);
       pass.draw(3);

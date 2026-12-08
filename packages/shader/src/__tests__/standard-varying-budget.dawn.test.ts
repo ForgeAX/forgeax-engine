@@ -10,7 +10,7 @@ it('validates full Standard and Water vertex-color interfaces at default device 
   device.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
   try {
     expect(device.limits.maxInterStageShaderVariables).toBe(16);
-    for (const file of ['default-standard-pbr.wgsl', 'default-standard-pbr-skin.wgsl']) {
+    for (const file of ['default-standard-pbr.wgsl']) {
       const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
       const output = /struct VsOut \{[\s\S]*?\n\};/u.exec(source)?.[0];
       if (output === undefined) throw new Error(`Missing Standard vertex interface: ${file}`);

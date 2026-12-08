@@ -1,5 +1,4 @@
 import type {
-  BindGroupDescriptor,
   BlasBuildEntry,
   Buffer,
   CommandBuffer,
@@ -20,6 +19,7 @@ import type { RhiCallEvent, Tape } from '../protocol/types';
 import type { RecordedBlasBuild, RecordedTlasBuild } from '../types';
 import {
   blob,
+  checkResult,
   clearBuffer,
   commandEncoderCall,
   endPass,
@@ -28,9 +28,9 @@ import {
   finish,
   missingResource,
   passCall,
-  requireResource,
   seedInitialData,
   unsupportedEvent,
+  voidPassCall,
 } from './execute-support';
 import {
   destroyReplayResource,
@@ -51,6 +51,37 @@ export interface ReplayExecutionContext {
     device: RhiDevice,
     desc: { readonly code: string; readonly label?: string | undefined },
   ) => Promise<Result<import('@forgeax/engine-rhi').ShaderModule, RhiError>>;
+}
+
+const DESTROY_KINDS = {
+  destroyBuffer: 'buffer',
+  destroyTexture: 'texture',
+  destroyQuerySet: 'query-set',
+  destroyBlas: 'blas',
+  destroyTlas: 'tlas',
+} as const;
+
+function passResourceCall<
+  P extends 'render-pass' | 'compute-pass' | 'pass',
+  R extends ReplayResource['kind'],
+>(
+  context: ReplayExecutionContext,
+  event: RhiCallEvent,
+  eventIndex: number,
+  passKind: P,
+  resourceId: string,
+  resourceKind: R,
+  call: (
+    pass: ReplayResourceValues[P extends 'pass' ? 'render-pass' | 'compute-pass' : P],
+    resource: ReplayResourceValues[R],
+  ) => void,
+): Result<void, RhiDebugError> {
+  return passCall(context, event, eventIndex, passKind, (pass) => {
+    const resource = context.table.require(resourceId, resourceKind, eventIndex, event.kind);
+    if (!resource.ok) return resource;
+    call(pass, resource.value);
+    return ok(undefined);
+  });
 }
 
 export async function executeEvent(
@@ -102,19 +133,6 @@ export async function executeEvent(
           context.device.createTlas(event.desc),
           'tlas',
         );
-      case 'destroyBlas':
-      case 'destroyTlas':
-        return destroyAccelerationStructure(context, event, eventIndex);
-      case 'buildAccelerationStructures':
-        return buildAccelerationStructures(context, event, eventIndex);
-      case 'destroyBuffer':
-        return destroyResource(context, eventIndex, event, 'buffer');
-      case 'destroyTexture':
-        return destroyResource(context, eventIndex, event, 'texture');
-      case 'destroyQuerySet':
-        return destroyResource(context, eventIndex, event, 'query-set');
-      case 'createTextureView':
-        return createTextureView(context, event, eventIndex);
       case 'createSampler':
         return createResource(
           context,
@@ -131,6 +149,25 @@ export async function executeEvent(
           context.device.createBindGroupLayout(event.desc as never),
           'bind-group-layout',
         );
+      case 'createCommandEncoder':
+        return createResource(
+          context,
+          eventIndex,
+          event,
+          context.device.createCommandEncoder(event.desc),
+          'command',
+          event.cmdHandleId,
+        );
+      case 'destroyBlas':
+      case 'destroyTlas':
+      case 'destroyBuffer':
+      case 'destroyTexture':
+      case 'destroyQuerySet':
+        return destroyResource(context, eventIndex, event, DESTROY_KINDS[event.kind]);
+      case 'buildAccelerationStructures':
+        return buildAccelerationStructures(context, event, eventIndex);
+      case 'createTextureView':
+        return createTextureView(context, event, eventIndex);
       case 'getBindGroupLayout':
         return getBindGroupLayout(context, event, eventIndex);
       case 'createBindGroup':
@@ -143,15 +180,6 @@ export async function executeEvent(
         return createComputePipeline(context, event, eventIndex);
       case 'createShaderModule':
         return createShaderModule(context, event, eventIndex);
-      case 'createCommandEncoder':
-        return createResource(
-          context,
-          eventIndex,
-          event,
-          context.device.createCommandEncoder(event.desc),
-          'command',
-          event.cmdHandleId,
-        );
       case 'writeBuffer':
         return writeBuffer(context, event, eventIndex);
       case 'writeTexture':
@@ -167,210 +195,154 @@ export async function executeEvent(
       case 'resolveQuerySet':
         return resolveQuerySet(context, event, eventIndex);
       case 'beginOcclusionQuery':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const result = pass.beginOcclusionQuery(event.queryIndex);
-          return result.ok
-            ? ok(undefined)
-            : eventFailure(eventIndex, event, 'encode', result.error);
-        });
       case 'endOcclusionQuery':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const result = pass.endOcclusionQuery();
-          return result.ok
-            ? ok(undefined)
-            : eventFailure(eventIndex, event, 'encode', result.error);
-        });
+        return passCall(context, event, eventIndex, 'render-pass', (pass) =>
+          checkResult(
+            event.kind === 'beginOcclusionQuery'
+              ? pass.beginOcclusionQuery(event.queryIndex)
+              : pass.endOcclusionQuery(),
+            eventIndex,
+            event,
+            'encode',
+          ),
+        );
       case 'copyBufferToBuffer':
-        return copyBufferToBuffer(context, event, eventIndex);
       case 'copyBufferToTexture':
-        return copyBufferToTexture(context, event, eventIndex);
       case 'copyTextureToBuffer':
-        return copyTextureToBuffer(context, event, eventIndex);
       case 'copyTextureToTexture':
-        return copyTextureToTexture(context, event, eventIndex);
+        return replayCopy(context, event, eventIndex);
       case 'clearBuffer':
         return clearBuffer(context, event, eventIndex);
       case 'pushDebugGroup':
-        return commandEncoderCall(context, event, eventIndex, (encoder) =>
-          encoder.pushDebugGroup(event.groupLabel),
+        return commandEncoderCall(context, event, eventIndex, (e) =>
+          e.pushDebugGroup(event.groupLabel),
         );
       case 'popDebugGroup':
-        return commandEncoderCall(context, event, eventIndex, (encoder) => encoder.popDebugGroup());
+        return commandEncoderCall(context, event, eventIndex, (e) => e.popDebugGroup());
       case 'insertDebugMarker':
-        return commandEncoderCall(context, event, eventIndex, (encoder) =>
-          encoder.insertDebugMarker(event.markerLabel),
+        return commandEncoderCall(context, event, eventIndex, (e) =>
+          e.insertDebugMarker(event.markerLabel),
         );
       case 'finish':
         return finish(context, event, eventIndex);
       case 'setPipeline':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const pipeline = requireResource(
-            context,
-            event.pipelineHandleId,
-            'render-pipeline',
-            eventIndex,
-            event.kind,
-          );
-          if (!pipeline.ok) return pipeline;
-          pass.setPipeline(pipeline.value);
-          return ok(undefined);
-        });
+        return passResourceCall(
+          context,
+          event,
+          eventIndex,
+          'render-pass',
+          event.pipelineHandleId,
+          'render-pipeline',
+          (pass, pipeline) => pass.setPipeline(pipeline),
+        );
       case 'setVertexBuffer':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const buffer = requireResource(
-            context,
-            event.bufferHandleId,
-            'buffer',
-            eventIndex,
-            event.kind,
-          );
-          if (!buffer.ok) return buffer;
-          pass.setVertexBuffer(event.slot, buffer.value, event.offset, event.size);
-          return ok(undefined);
-        });
       case 'setIndexBuffer':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const buffer = requireResource(
-            context,
-            event.bufferHandleId,
-            'buffer',
-            eventIndex,
-            event.kind,
-          );
-          if (!buffer.ok) return buffer;
-          pass.setIndexBuffer(buffer.value, event.format, event.offset, event.size);
-          return ok(undefined);
-        });
+        return passResourceCall(
+          context,
+          event,
+          eventIndex,
+          'render-pass',
+          event.bufferHandleId,
+          'buffer',
+          (pass, buffer) =>
+            event.kind === 'setVertexBuffer'
+              ? pass.setVertexBuffer(event.slot, buffer, event.offset, event.size)
+              : pass.setIndexBuffer(buffer, event.format, event.offset, event.size),
+        );
       case 'setBindGroup':
-        return passCall(context, event, eventIndex, 'pass', (pass) => {
-          const bindGroup = requireResource(
-            context,
-            event.bindGroupHandleId,
-            'bind-group',
-            eventIndex,
-            event.kind,
-          );
-          if (!bindGroup.ok) return bindGroup;
-          pass.setBindGroup(event.index, bindGroup.value, event.dynamicOffsets);
-          return ok(undefined);
-        });
+        return passResourceCall(
+          context,
+          event,
+          eventIndex,
+          'pass',
+          event.bindGroupHandleId,
+          'bind-group',
+          (pass, bg) => pass.setBindGroup(event.index, bg, event.dynamicOffsets),
+        );
       case 'draw':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          pass.draw(event.vertexCount, event.instanceCount, event.firstVertex, event.firstInstance);
-          return ok(undefined);
-        });
+        return voidPassCall(context, event, eventIndex, 'render-pass', (p) =>
+          p.draw(event.vertexCount, event.instanceCount, event.firstVertex, event.firstInstance),
+        );
       case 'drawIndexed':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          pass.drawIndexed(
+        return voidPassCall(context, event, eventIndex, 'render-pass', (p) =>
+          p.drawIndexed(
             event.indexCount,
             event.instanceCount,
             event.firstIndex,
             event.baseVertex,
             event.firstInstance,
-          );
-          return ok(undefined);
-        });
+          ),
+        );
       case 'setViewport':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          pass.setViewport(event.x, event.y, event.w, event.h, event.minDepth, event.maxDepth);
-          return ok(undefined);
-        });
+        return voidPassCall(context, event, eventIndex, 'render-pass', (p) =>
+          p.setViewport(event.x, event.y, event.w, event.h, event.minDepth, event.maxDepth),
+        );
       case 'setScissorRect':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          pass.setScissorRect(event.x, event.y, event.w, event.h);
-          return ok(undefined);
-        });
+        return voidPassCall(context, event, eventIndex, 'render-pass', (p) =>
+          p.setScissorRect(event.x, event.y, event.w, event.h),
+        );
       case 'setStencilReference':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          pass.setStencilReference(event.reference);
-          return ok(undefined);
-        });
+        return voidPassCall(context, event, eventIndex, 'render-pass', (p) =>
+          p.setStencilReference(event.reference),
+        );
       case 'resetRenderState':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const result = pass.executeBundles([]);
-          return result.ok
-            ? ok(undefined)
-            : eventFailure(eventIndex, event, 'encode', result.error);
-        });
+        return passCall(context, event, eventIndex, 'render-pass', (p) =>
+          checkResult(p.executeBundles([]), eventIndex, event, 'encode'),
+        );
       case 'endRenderPass':
         return endPass(context, event, eventIndex, 'render-pass');
       case 'setBlendConstant':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          pass.setBlendConstant(event.color);
-          return ok(undefined);
-        });
+        return voidPassCall(context, event, eventIndex, 'render-pass', (p) =>
+          p.setBlendConstant(event.color),
+        );
       case 'drawIndirect':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const buffer = requireResource(
-            context,
-            event.indirectBufferHandleId,
-            'buffer',
-            eventIndex,
-            event.kind,
-          );
-          if (!buffer.ok) return buffer;
-          pass.drawIndirect(buffer.value, event.indirectOffset);
-          return ok(undefined);
-        });
       case 'drawIndexedIndirect':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          const buffer = requireResource(
-            context,
-            event.indirectBufferHandleId,
-            'buffer',
-            eventIndex,
-            event.kind,
-          );
-          if (!buffer.ok) return buffer;
-          pass.drawIndexedIndirect(buffer.value, event.indirectOffset);
-          return ok(undefined);
-        });
+        return passResourceCall(
+          context,
+          event,
+          eventIndex,
+          'render-pass',
+          event.indirectBufferHandleId,
+          'buffer',
+          (pass, buffer) =>
+            event.kind === 'drawIndirect'
+              ? pass.drawIndirect(buffer, event.indirectOffset)
+              : pass.drawIndexedIndirect(buffer, event.indirectOffset),
+        );
       case 'passPushDebugGroup':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          pass.pushDebugGroup(event.groupLabel);
-          return ok(undefined);
-        });
+        return voidPassCall(context, event, eventIndex, 'render-pass', (p) =>
+          p.pushDebugGroup(event.groupLabel),
+        );
       case 'passPopDebugGroup':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          pass.popDebugGroup();
-          return ok(undefined);
-        });
+        return voidPassCall(context, event, eventIndex, 'render-pass', (p) => p.popDebugGroup());
       case 'passInsertDebugMarker':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) => {
-          pass.insertDebugMarker(event.markerLabel);
-          return ok(undefined);
-        });
+        return voidPassCall(context, event, eventIndex, 'render-pass', (p) =>
+          p.insertDebugMarker(event.markerLabel),
+        );
       case 'setComputePipeline':
-        return passCall(context, event, eventIndex, 'compute-pass', (pass) => {
-          const pipeline = requireResource(
-            context,
-            event.pipelineHandleId,
-            'compute-pipeline',
-            eventIndex,
-            event.kind,
-          );
-          if (!pipeline.ok) return pipeline;
-          pass.setPipeline(pipeline.value);
-          return ok(undefined);
-        });
+        return passResourceCall(
+          context,
+          event,
+          eventIndex,
+          'compute-pass',
+          event.pipelineHandleId,
+          'compute-pipeline',
+          (pass, pipeline) => pass.setPipeline(pipeline),
+        );
       case 'dispatchWorkgroups':
-        return passCall(context, event, eventIndex, 'compute-pass', (pass) => {
-          pass.dispatchWorkgroups(event.x, event.y, event.z);
-          return ok(undefined);
-        });
+        return voidPassCall(context, event, eventIndex, 'compute-pass', (p) =>
+          p.dispatchWorkgroups(event.x, event.y, event.z),
+        );
       case 'dispatchWorkgroupsIndirect':
-        return passCall(context, event, eventIndex, 'compute-pass', (pass) => {
-          const buffer = requireResource(
-            context,
-            event.indirectBufferHandleId,
-            'buffer',
-            eventIndex,
-            event.kind,
-          );
-          if (!buffer.ok) return buffer;
-          pass.dispatchWorkgroupsIndirect(buffer.value, event.indirectOffset);
-          return ok(undefined);
-        });
+        return passResourceCall(
+          context,
+          event,
+          eventIndex,
+          'compute-pass',
+          event.indirectBufferHandleId,
+          'buffer',
+          (pass, buffer) => pass.dispatchWorkgroupsIndirect(buffer, event.indirectOffset),
+        );
       case 'endComputePass':
         return endPass(context, event, eventIndex, 'compute-pass');
       case 'initialData':
@@ -387,12 +359,9 @@ function replayTextureDescriptor(
   descriptor: Extract<RhiCallEvent, { kind: 'createTexture' }>['desc'],
 ): Extract<RhiCallEvent, { kind: 'createTexture' }>['desc'] {
   if (!isDepthTextureFormat(descriptor.format)) return descriptor;
-  return {
-    ...descriptor,
-    // Depth readback uses a package-owned depth-to-color blit and thus
-    // needs the source texture to be bindable on a fresh replay device.
-    usage: (descriptor.usage ?? 0) | 0x04,
-  };
+  // Depth readback uses a package-owned depth-to-color blit and thus
+  // needs the source texture to be bindable on a fresh replay device.
+  return { ...descriptor, usage: (descriptor.usage ?? 0) | 0x04 };
 }
 
 function createResource<K extends ReplayResource['kind']>(
@@ -407,19 +376,17 @@ function createResource<K extends ReplayResource['kind']>(
   const id = resourceId ?? ('handleId' in event ? event.handleId : undefined);
   if (id === undefined)
     return eventFailure(eventIndex, event, 'lookup', 'created resource has no handle id');
-  const stored = context.table.set(
-    id,
-    { kind, value: result.value } as ReplayResource,
-    eventRecord(event),
-  );
-  return stored.ok ? ok(undefined) : stored;
+  return context.table.set(id, { kind, value: result.value } as ReplayResource, eventRecord(event));
 }
 
 function destroyResource(
   context: ReplayExecutionContext,
   eventIndex: number,
-  event: Extract<RhiCallEvent, { kind: 'destroyBuffer' | 'destroyTexture' | 'destroyQuerySet' }>,
-  kind: 'buffer' | 'texture' | 'query-set',
+  event: Extract<
+    RhiCallEvent,
+    { kind: 'destroyBuffer' | 'destroyTexture' | 'destroyQuerySet' | 'destroyBlas' | 'destroyTlas' }
+  >,
+  kind: 'buffer' | 'texture' | 'query-set' | 'blas' | 'tlas',
 ): Result<void, RhiDebugError> {
   const entry = context.table.get(event.handleId);
   if (entry === undefined || entry.resource.kind !== kind)
@@ -436,16 +403,14 @@ function resolveQuerySet(
   event: Extract<RhiCallEvent, { kind: 'resolveQuerySet' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
-  const querySet = requireResource(
-    context,
+  const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
+  const querySet = context.table.require(
     event.querySetHandleId,
     'query-set',
     eventIndex,
     event.kind,
   );
-  const destination = requireResource(
-    context,
+  const destination = context.table.require(
     event.destinationHandleId,
     'buffer',
     eventIndex,
@@ -454,32 +419,18 @@ function resolveQuerySet(
   if (!encoder.ok) return encoder;
   if (!querySet.ok) return querySet;
   if (!destination.ok) return destination;
-  const result = encoder.value.resolveQuerySet(
-    querySet.value,
-    event.firstQuery,
-    event.queryCount,
-    destination.value,
-    event.destinationOffset,
+  return checkResult(
+    encoder.value.resolveQuerySet(
+      querySet.value,
+      event.firstQuery,
+      event.queryCount,
+      destination.value,
+      event.destinationOffset,
+    ),
+    eventIndex,
+    event,
+    'encode',
   );
-  return result.ok ? ok(undefined) : eventFailure(eventIndex, event, 'encode', result.error);
-}
-
-function destroyAccelerationStructure(
-  context: ReplayExecutionContext,
-  event: Extract<RhiCallEvent, { kind: 'destroyBlas' | 'destroyTlas' }>,
-  eventIndex: number,
-): Result<void, RhiDebugError> {
-  const kind = event.kind === 'destroyBlas' ? 'blas' : 'tlas';
-  const resource = context.table.get(event.handleId)?.resource;
-  if (resource === undefined || resource.kind !== kind)
-    return missingResource(eventIndex, event, event.handleId, kind);
-  const result =
-    resource.kind === 'blas'
-      ? context.device.destroyBlas(resource.value)
-      : context.device.destroyTlas(resource.value);
-  if (!result.ok) return eventFailure(eventIndex, event, 'create', result.error);
-  context.table.delete(event.handleId);
-  return ok(undefined);
 }
 
 function buildAccelerationStructures(
@@ -487,7 +438,7 @@ function buildAccelerationStructures(
   event: Extract<RhiCallEvent, { kind: 'buildAccelerationStructures' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
+  const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
   return encodeAccelerationStructureBuild(
     context,
@@ -512,7 +463,7 @@ export function encodeAccelerationStructureBuild(
   eventIndex: number,
 ): Result<void, RhiDebugError> {
   const lookup = <K extends ReplayResource['kind']>(id: string, kind: K) =>
-    requireResource(context, id, kind, eventIndex, event.kind);
+    context.table.require(id, kind, eventIndex, event.kind);
   const blas: BlasBuildEntry[] = [];
   for (const build of blasBuilds) {
     const target = lookup(build.blasHandleId, 'blas');
@@ -560,8 +511,7 @@ export function encodeAccelerationStructureBuild(
     }
     tlas.push({ tlas: target.value, instances });
   }
-  const result = encoder.buildAccelerationStructures(blas, tlas);
-  return result.ok ? ok(undefined) : eventFailure(eventIndex, event, 'encode', result.error);
+  return checkResult(encoder.buildAccelerationStructures(blas, tlas), eventIndex, event, 'encode');
 }
 
 async function createShaderModule(
@@ -569,8 +519,13 @@ async function createShaderModule(
   event: Extract<RhiCallEvent, { kind: 'createShaderModule' }>,
   eventIndex: number,
 ): Promise<Result<void, RhiDebugError>> {
-  const result = await context.createShaderModule(context.device, { code: event.wgslCode });
-  return createResource(context, eventIndex, event, result, 'shader-module');
+  return createResource(
+    context,
+    eventIndex,
+    event,
+    await context.createShaderModule(context.device, { code: event.wgslCode }),
+    'shader-module',
+  );
 }
 
 function createTextureView(
@@ -578,7 +533,7 @@ function createTextureView(
   event: Extract<RhiCallEvent, { kind: 'createTextureView' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const texture = requireResource(context, event.sourceHandleId, 'texture', eventIndex, event.kind);
+  const texture = context.table.require(event.sourceHandleId, 'texture', eventIndex, event.kind);
   if (!texture.ok) return texture;
   return createResource(
     context,
@@ -611,61 +566,59 @@ function getBindGroupLayout(
   );
 }
 
+const DIRECT_BIND_KINDS = {
+  sampler: 'sampler',
+  textureView: 'texture-view',
+  accelerationStructure: 'tlas',
+} as const;
+
 function createBindGroup(
   context: ReplayExecutionContext,
   event: Extract<RhiCallEvent, { kind: 'createBindGroup' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const layout = requireResource(
-    context,
+  const layout = context.table.require(
     event.layoutHandleId,
     'bind-group-layout',
     eventIndex,
     event.kind,
   );
   if (!layout.ok) return layout;
-  const resources: RhiBindingResource[] = [];
+  const entries: Array<{ binding: number; resource: RhiBindingResource }> = [];
   for (const [index, entry] of event.entries.entries()) {
     const resourceId = event.resourceHandleIds[index];
     if (resourceId === undefined)
       return eventFailure(eventIndex, event, 'lookup', 'bind group resource handle is missing');
-    const resolved = context.table.get(resourceId);
-    if (resolved === undefined)
-      return missingResource(eventIndex, event, resourceId, entry.resourceKind);
-    if (entry.resourceKind === 'buffer' && resolved.resource.kind === 'buffer') {
-      resources.push({
-        kind: 'buffer',
-        value: {
-          buffer: resolved.resource.value,
-          ...(entry.bufferOffset === undefined ? {} : { offset: entry.bufferOffset }),
-          ...(entry.bufferSize === undefined ? {} : { size: entry.bufferSize }),
+    const resolved = context.table.get(resourceId)?.resource;
+    if (entry.resourceKind === 'buffer' && resolved?.kind === 'buffer') {
+      entries.push({
+        binding: entry.binding,
+        resource: {
+          kind: 'buffer',
+          value: {
+            buffer: resolved.value,
+            ...(entry.bufferOffset === undefined ? {} : { offset: entry.bufferOffset }),
+            ...(entry.bufferSize === undefined ? {} : { size: entry.bufferSize }),
+          },
         },
       });
-    } else if (entry.resourceKind === 'sampler' && resolved.resource.kind === 'sampler') {
-      resources.push({ kind: 'sampler', value: resolved.resource.value });
-    } else if (entry.resourceKind === 'textureView' && resolved.resource.kind === 'texture-view') {
-      resources.push({ kind: 'textureView', value: resolved.resource.value });
     } else if (
-      entry.resourceKind === 'accelerationStructure' &&
-      resolved.resource.kind === 'tlas'
+      entry.resourceKind in DIRECT_BIND_KINDS &&
+      resolved?.kind === DIRECT_BIND_KINDS[entry.resourceKind as keyof typeof DIRECT_BIND_KINDS]
     ) {
-      resources.push({ kind: 'accelerationStructure', value: resolved.resource.value });
+      entries.push({
+        binding: entry.binding,
+        resource: { kind: entry.resourceKind, value: resolved.value } as RhiBindingResource,
+      });
     } else {
       return missingResource(eventIndex, event, resourceId, entry.resourceKind);
     }
   }
-  const descriptor: BindGroupDescriptor = {
-    layout: layout.value,
-    entries: event.entries.map((entry, index) => ({
-      binding: entry.binding,
-      resource: resources[index] as RhiBindingResource,
-    })),
-  };
   return createResource(
     context,
     eventIndex,
     event,
-    context.device.createBindGroup(descriptor),
+    context.device.createBindGroup({ layout: layout.value, entries }),
     'bind-group',
   );
 }
@@ -677,7 +630,7 @@ function createPipelineLayout(
 ): Result<void, RhiDebugError> {
   const layouts: import('@forgeax/engine-rhi').BindGroupLayout[] = [];
   for (const id of event.bglHandleIds) {
-    const layout = requireResource(context, id, 'bind-group-layout', eventIndex, event.kind);
+    const layout = context.table.require(id, 'bind-group-layout', eventIndex, event.kind);
     if (!layout.ok) return layout;
     layouts.push(layout.value);
   }
@@ -697,29 +650,10 @@ function createRenderPipeline(
 ): Result<void, RhiDebugError> {
   const layout = replayPipelineLayout(context, event, eventIndex);
   if (!layout.ok) return layout;
-  const vertex = event.desc.vertex;
-  const fragment = event.desc.fragment;
-  const vertexShader =
-    vertex === undefined ? undefined : shaderValue(context, event.vertexShaderModuleHandleId);
-  const fragmentShader =
-    fragment === undefined ? undefined : shaderValue(context, event.fragmentShaderModuleHandleId);
-  const descriptor = {
-    ...event.desc,
-    layout: layout.value,
-    ...(vertex === undefined ? {} : { vertex: { ...vertex, module: vertexShader } }),
-    ...(fragment === undefined
-      ? {}
-      : {
-          fragment: {
-            ...fragment,
-            module: fragmentShader,
-          },
-        }),
-  };
-  if (
-    (vertex !== undefined && vertexShader === undefined) ||
-    (fragment !== undefined && fragmentShader === undefined)
-  ) {
+  const { vertex, fragment } = event.desc;
+  const vertexShader = vertex && shaderValue(context, event.vertexShaderModuleHandleId);
+  const fragmentShader = fragment && shaderValue(context, event.fragmentShaderModuleHandleId);
+  if ((vertex !== undefined && !vertexShader) || (fragment !== undefined && !fragmentShader)) {
     return eventFailure(
       eventIndex,
       event,
@@ -731,7 +665,12 @@ function createRenderPipeline(
     context,
     eventIndex,
     event,
-    context.device.createRenderPipeline(descriptor as never),
+    context.device.createRenderPipeline({
+      ...event.desc,
+      layout: layout.value,
+      ...(vertex === undefined ? {} : { vertex: { ...vertex, module: vertexShader } }),
+      ...(fragment === undefined ? {} : { fragment: { ...fragment, module: fragmentShader } }),
+    } as never),
     'render-pipeline',
   );
 }
@@ -769,26 +708,17 @@ function replayPipelineLayout(
   event: Extract<RhiCallEvent, { kind: 'createRenderPipeline' | 'createComputePipeline' }>,
   eventIndex: number,
 ): Result<PipelineLayout | 'auto', RhiDebugError> {
-  if (event.layoutHandleId === 'layout:auto') return ok('auto');
-  const layout = requireResource(
-    context,
-    event.layoutHandleId,
-    'pipeline-layout',
-    eventIndex,
-    event.kind,
-  );
-  if (!layout.ok) return layout;
-  return ok(layout.value);
+  return event.layoutHandleId === 'layout:auto'
+    ? ok('auto')
+    : context.table.require(event.layoutHandleId, 'pipeline-layout', eventIndex, event.kind);
 }
 
 function shaderValue(
   context: ReplayExecutionContext,
   id: string | undefined,
 ): import('@forgeax/engine-rhi').ShaderModule | undefined {
-  if (id === undefined) return undefined;
-  const entry = context.table.get(id);
-  if (entry?.resource.kind !== 'shader-module') return undefined;
-  return entry.resource.value;
+  const resource = id === undefined ? undefined : context.table.get(id)?.resource;
+  return resource?.kind === 'shader-module' ? resource.value : undefined;
 }
 
 function writeBuffer(
@@ -796,18 +726,16 @@ function writeBuffer(
   event: Extract<RhiCallEvent, { kind: 'writeBuffer' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const buffer = requireResource(context, event.handleId, 'buffer', eventIndex, event.kind);
+  const buffer = context.table.require(event.handleId, 'buffer', eventIndex, event.kind);
   if (!buffer.ok) return buffer;
   const bytes = blob(context.tape, event.dataHash, event, eventIndex);
   if (!bytes.ok) return bytes;
-  const result = context.queue.writeBuffer(
-    buffer.value,
-    event.bufferOffset,
-    bytes.value,
-    0,
-    event.size,
+  return checkResult(
+    context.queue.writeBuffer(buffer.value, event.bufferOffset, bytes.value, 0, event.size),
+    eventIndex,
+    event,
+    'write',
   );
-  return result.ok ? ok(undefined) : eventFailure(eventIndex, event, 'write', result.error);
 }
 
 function writeTexture(
@@ -815,8 +743,7 @@ function writeTexture(
   event: Extract<RhiCallEvent, { kind: 'writeTexture' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const texture = requireResource(
-    context,
+  const texture = context.table.require(
     event.destination.textureHandleId,
     'texture',
     eventIndex,
@@ -825,26 +752,27 @@ function writeTexture(
   if (!texture.ok) return texture;
   const bytes = blob(context.tape, event.dataHash, event, eventIndex);
   if (!bytes.ok) return bytes;
-  const result = context.queue.writeTexture(
-    {
-      texture: texture.value,
-      mipLevel: event.destination.mipLevel ?? 0,
-      origin: event.destination.origin,
-      aspect: event.destination.aspect,
-    } as never,
-    bytes.value,
-    {
-      offset: event.dataLayout.offset ?? 0,
-      ...(event.dataLayout.bytesPerRow === undefined
-        ? {}
-        : { bytesPerRow: event.dataLayout.bytesPerRow }),
-      ...(event.dataLayout.rowsPerImage === undefined
-        ? {}
-        : { rowsPerImage: event.dataLayout.rowsPerImage }),
-    },
-    event.size,
+  const { destination: dst, dataLayout: layout } = event;
+  return checkResult(
+    context.queue.writeTexture(
+      {
+        texture: texture.value,
+        mipLevel: dst.mipLevel ?? 0,
+        origin: dst.origin,
+        aspect: dst.aspect,
+      } as never,
+      bytes.value,
+      {
+        offset: layout.offset ?? 0,
+        ...(layout.bytesPerRow === undefined ? {} : { bytesPerRow: layout.bytesPerRow }),
+        ...(layout.rowsPerImage === undefined ? {} : { rowsPerImage: layout.rowsPerImage }),
+      },
+      event.size,
+    ),
+    eventIndex,
+    event,
+    'write',
   );
-  return result.ok ? ok(undefined) : eventFailure(eventIndex, event, 'write', result.error);
 }
 
 function submit(
@@ -854,12 +782,11 @@ function submit(
 ): Result<void, RhiDebugError> {
   const commandBuffers: CommandBuffer[] = [];
   for (const id of event.cmdHandleIds) {
-    const commandBuffer = requireResource(context, id, 'command-buffer', eventIndex, event.kind);
+    const commandBuffer = context.table.require(id, 'command-buffer', eventIndex, event.kind);
     if (!commandBuffer.ok) return commandBuffer;
     commandBuffers.push(commandBuffer.value);
   }
-  const result = context.queue.submit(commandBuffers);
-  return result.ok ? ok(undefined) : eventFailure(eventIndex, event, 'submit', result.error);
+  return checkResult(context.queue.submit(commandBuffers), eventIndex, event, 'submit');
 }
 
 function beginRenderPass(
@@ -867,7 +794,7 @@ function beginRenderPass(
   event: Extract<RhiCallEvent, { kind: 'beginRenderPass' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
+  const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
   const colors = Array.from(event.desc.colorAttachments).map((attachment, index) => {
     if (attachment === null || attachment === undefined) return attachment;
@@ -926,7 +853,7 @@ function replayTimestampWrites(
   const handle = event.timestampQuerySetHandleId;
   if (handle === undefined)
     return missingResource(eventIndex, event, 'timestamp-query-set', 'query-set');
-  const query = requireResource(context, handle, 'query-set', eventIndex, event.kind);
+  const query = context.table.require(handle, 'query-set', eventIndex, event.kind);
   if (!query.ok) return query;
   return ok({
     ...event.desc.timestampWrites,
@@ -939,7 +866,7 @@ function beginComputePass(
   event: Extract<RhiCallEvent, { kind: 'beginComputePass' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
+  const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
   const timestamp = replayTimestampWrites(context, event, eventIndex);
   if (!timestamp.ok) return timestamp;
@@ -954,122 +881,66 @@ function beginComputePass(
   );
 }
 
-function copyBufferToBuffer(
+function replayCopy(
   context: ReplayExecutionContext,
-  event: Extract<RhiCallEvent, { kind: 'copyBufferToBuffer' }>,
+  event: Extract<
+    RhiCallEvent,
+    {
+      kind:
+        | 'copyBufferToBuffer'
+        | 'copyBufferToTexture'
+        | 'copyTextureToBuffer'
+        | 'copyTextureToTexture';
+    }
+  >,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
-  const source = requireResource(context, event.sourceHandleId, 'buffer', eventIndex, event.kind);
-  const destination = requireResource(
-    context,
-    event.destinationHandleId,
-    'buffer',
-    eventIndex,
-    event.kind,
-  );
+  const req = <K extends ReplayResource['kind']>(id: string, kind: K) =>
+    context.table.require(id, kind, eventIndex, event.kind);
+  const encoder = req(event.cmdHandleId, 'command');
   if (!encoder.ok) return encoder;
-  if (!source.ok) return source;
-  if (!destination.ok) return destination;
-  encoder.value.copyBufferToBuffer(
-    source.value,
-    event.sourceOffset,
-    destination.value,
-    event.destinationOffset,
-    event.size,
-  );
-  return ok(undefined);
-}
-
-function copyBufferToTexture(
-  context: ReplayExecutionContext,
-  event: Extract<RhiCallEvent, { kind: 'copyBufferToTexture' }>,
-  eventIndex: number,
-): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
-  const buffer = requireResource(
-    context,
-    event.source.bufferHandleId,
-    'buffer',
-    eventIndex,
-    event.kind,
-  );
-  const texture = requireResource(
-    context,
-    event.destination.textureHandleId,
-    'texture',
-    eventIndex,
-    event.kind,
-  );
-  if (!encoder.ok) return encoder;
-  if (!buffer.ok) return buffer;
-  if (!texture.ok) return texture;
-  encoder.value.copyBufferToTexture(
-    { ...event.source, buffer: buffer.value },
-    { ...event.destination, texture: texture.value },
-    event.copySize,
-  );
-  return ok(undefined);
-}
-
-function copyTextureToBuffer(
-  context: ReplayExecutionContext,
-  event: Extract<RhiCallEvent, { kind: 'copyTextureToBuffer' }>,
-  eventIndex: number,
-): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
-  const texture = requireResource(
-    context,
-    event.source.textureHandleId,
-    'texture',
-    eventIndex,
-    event.kind,
-  );
-  const buffer = requireResource(
-    context,
-    event.destination.bufferHandleId,
-    'buffer',
-    eventIndex,
-    event.kind,
-  );
-  if (!encoder.ok) return encoder;
-  if (!texture.ok) return texture;
-  if (!buffer.ok) return buffer;
-  encoder.value.copyTextureToBuffer(
-    { ...event.source, texture: texture.value },
-    { ...event.destination, buffer: buffer.value },
-    event.copySize,
-  );
-  return ok(undefined);
-}
-
-function copyTextureToTexture(
-  context: ReplayExecutionContext,
-  event: Extract<RhiCallEvent, { kind: 'copyTextureToTexture' }>,
-  eventIndex: number,
-): Result<void, RhiDebugError> {
-  const encoder = requireResource(context, event.cmdHandleId, 'command', eventIndex, event.kind);
-  const source = requireResource(
-    context,
-    event.source.textureHandleId,
-    'texture',
-    eventIndex,
-    event.kind,
-  );
-  const destination = requireResource(
-    context,
-    event.destination.textureHandleId,
-    'texture',
-    eventIndex,
-    event.kind,
-  );
-  if (!encoder.ok) return encoder;
-  if (!source.ok) return source;
-  if (!destination.ok) return destination;
-  encoder.value.copyTextureToTexture(
-    { ...event.source, texture: source.value },
-    { ...event.destination, texture: destination.value },
-    event.copySize,
-  );
+  if (event.kind === 'copyBufferToBuffer') {
+    const src = req(event.sourceHandleId, 'buffer');
+    const dst = req(event.destinationHandleId, 'buffer');
+    if (!src.ok) return src;
+    if (!dst.ok) return dst;
+    encoder.value.copyBufferToBuffer(
+      src.value,
+      event.sourceOffset,
+      dst.value,
+      event.destinationOffset,
+      event.size,
+    );
+  } else if (event.kind === 'copyBufferToTexture') {
+    const src = req(event.source.bufferHandleId, 'buffer');
+    const dst = req(event.destination.textureHandleId, 'texture');
+    if (!src.ok) return src;
+    if (!dst.ok) return dst;
+    encoder.value.copyBufferToTexture(
+      { ...event.source, buffer: src.value },
+      { ...event.destination, texture: dst.value },
+      event.copySize,
+    );
+  } else if (event.kind === 'copyTextureToBuffer') {
+    const src = req(event.source.textureHandleId, 'texture');
+    const dst = req(event.destination.bufferHandleId, 'buffer');
+    if (!src.ok) return src;
+    if (!dst.ok) return dst;
+    encoder.value.copyTextureToBuffer(
+      { ...event.source, texture: src.value },
+      { ...event.destination, buffer: dst.value },
+      event.copySize,
+    );
+  } else {
+    const src = req(event.source.textureHandleId, 'texture');
+    const dst = req(event.destination.textureHandleId, 'texture');
+    if (!src.ok) return src;
+    if (!dst.ok) return dst;
+    encoder.value.copyTextureToTexture(
+      { ...event.source, texture: src.value },
+      { ...event.destination, texture: dst.value },
+      event.copySize,
+    );
+  }
   return ok(undefined);
 }

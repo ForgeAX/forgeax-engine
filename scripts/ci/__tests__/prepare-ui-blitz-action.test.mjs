@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
+import { nativeActionSteps } from './native-action.fixture.mjs';
 
-const action = readFileSync('.github/actions/prepare-ui-blitz/action.yml', 'utf8');
+const steps = nativeActionSteps('ui-blitz');
 
 for (const [owner, command] of [
   ['build-sdk', 'pnpm sdk:build'],
@@ -98,17 +99,9 @@ test('WebGPU portable scene producers verify the UI input before their package c
 });
 
 function shellStep(name) {
-  const step = action.split(`    - name: ${name}\n`)[1]?.split('\n    - name: ')[0];
-  assert.ok(step, name);
-  const source = step.split('      run: ')[1];
-  assert.ok(source);
-  return source.startsWith('|\n')
-    ? source
-        .slice(2)
-        .split('\n')
-        .map((line) => line.slice(8))
-        .join('\n')
-    : source.split('\n')[0];
+  const step = steps.find((entry) => entry.name === name);
+  assert.ok(step?.run, name);
+  return step.run;
 }
 
 for (const state of ['absent', 'stale-source', 'corrupt-bytes', 'current']) {
@@ -201,12 +194,11 @@ for (const state of ['absent', 'stale-source', 'corrupt-bytes', 'current']) {
 }
 
 test('verified UI bytes bypass optional cache before Rust admission', () => {
-  const steps = parse(action).runs.steps;
   const current = steps.findIndex((step) => step.id === 'current');
   const cache = steps.findIndex((step) => step.name === 'Cache matched UI bundle');
   const hydrate = steps.findIndex((step) => step.id === 'hydrate');
   assert.ok(current >= 0 && current < cache && cache < hydrate);
-  assert.equal(steps[cache].if, "steps.current.outputs.ready != 'true'");
+  assert.ok(steps.findIndex((step) => step.id === 'fallback') < cache);
   assert.match(steps[current].run, /ensure-wasm\.mjs/);
   assert.match(steps[current].run, /verify-current\.mjs/);
   assert.doesNotMatch(steps[hydrate].run, /ensure-wasm\.mjs/);

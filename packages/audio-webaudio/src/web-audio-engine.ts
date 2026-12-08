@@ -3,7 +3,6 @@
 import {
   type AcousticEnvironment,
   type AcousticRoutes,
-  AUDIO_ERROR_HINTS,
   type AudioBus,
   AudioError,
   type AudioListenerPose,
@@ -16,6 +15,7 @@ import {
   validAudioStream,
   validateAcousticRoutes,
 } from '@forgeax/engine-audio';
+import { mat4, vec3 } from '@forgeax/engine-math';
 import { type AudioClipAsset, err, ok, type Result } from '@forgeax/engine-types';
 import { BusGraph } from './bus-graph';
 import type { MusicOutput } from './music-transport';
@@ -25,7 +25,120 @@ import {
   PcmStreamPlayer,
   StreamBudget,
 } from './pcm-stream-player';
-import { SourceBusRoutes } from './source-bus-routes';
+
+const GESTURE_EVENTS = ['click', 'keydown', 'touchstart'] as const;
+const GAIN_TRANSITION_SECONDS = 0.01;
+const LISTENER_KEYS = [
+  'positionX',
+  'positionY',
+  'positionZ',
+  'forwardX',
+  'forwardY',
+  'forwardZ',
+  'upX',
+  'upY',
+  'upZ',
+] as const;
+
+const isPos = (v: number) => Number.isFinite(v) && v > 0;
+const isNonNeg = (v: number) => Number.isFinite(v) && v >= 0;
+const inRange = (v: number, max: number) => Number.isFinite(v) && v >= 0 && v <= max;
+
+function rampParam(
+  param: AudioParam,
+  now: number,
+  from: number,
+  to: number,
+  immediate = false,
+): void {
+  param.cancelScheduledValues(now);
+  param.setValueAtTime(from, now);
+  if (!immediate) param.linearRampToValueAtTime(to, now + GAIN_TRANSITION_SECONDS);
+}
+
+interface RouteNode {
+  readonly node: GainNode;
+  from: number;
+  to: number;
+  start: number;
+}
+
+class SourceBusRoutes {
+  private readonly nodes = new Map<string, RouteNode>();
+  private automatic: AcousticRoutes = { fallback: 1, buses: [] };
+  constructor(
+    private readonly context: BaseAudioContext,
+    private readonly output: AudioNode,
+    private base: string,
+    private readonly input: (bus: string) => GainNode | undefined,
+  ) {}
+  get busIds(): string[] {
+    return [...this.nodes.keys()];
+  }
+  private ramp(route: RouteNode, value: number, initial: boolean): void {
+    const now = this.context.currentTime;
+    const t = Math.max(0, Math.min(1, (now - route.start) / GAIN_TRANSITION_SECONDS));
+    const from = initial ? value : route.from + (route.to - route.from) * t;
+    rampParam(route.node.gain, now, from, value, initial);
+    route.from = from;
+    route.to = value;
+    route.start = now;
+  }
+  update(automatic: AcousticRoutes, base = this.base, initial = false): Result<void, AudioError> {
+    const checked = validateAcousticRoutes(automatic);
+    if (!checked.ok) return checked;
+    const targets = new Map<string, number>([[base, automatic.fallback]]);
+    for (const r of automatic.buses) targets.set(r.bus, (targets.get(r.bus) ?? 0) + r.gain);
+    for (const id of targets.keys())
+      if (!this.input(id)) return acousticFailure('source region references an unconfigured bus');
+    const added: string[] = [];
+    try {
+      for (const id of targets.keys()) {
+        if (this.nodes.has(id)) continue;
+        const node = this.context.createGain();
+        node.gain.value = 0;
+        this.nodes.set(id, { node, from: 0, to: 0, start: this.context.currentTime });
+        added.push(id);
+        this.output.connect(node);
+        const target = this.input(id);
+        if (!target) throw new Error('configured acoustic bus disappeared');
+        node.connect(target);
+      }
+    } catch (cause) {
+      for (const id of added) {
+        const route = this.nodes.get(id);
+        if (route) {
+          this.output.disconnect(route.node);
+          route.node.disconnect();
+          this.nodes.delete(id);
+        }
+      }
+      return acousticFailure(`source route connection failed: ${String(cause)}`);
+    }
+    for (const [id, route] of this.nodes) this.ramp(route, targets.get(id) ?? 0, initial);
+    this.base = base;
+    this.automatic = structuredClone(automatic);
+    return ok(undefined);
+  }
+  setBase(bus: string): Result<void, AudioError> {
+    return this.update(this.automatic, bus);
+  }
+  reconnect(input: (id: string) => GainNode | undefined): void {
+    for (const [id, route] of this.nodes) {
+      const next = input(id);
+      if (!next) throw new Error('retained acoustic bus missing from candidate');
+      route.node.disconnect();
+      route.node.connect(next);
+    }
+  }
+  dispose(): void {
+    for (const route of this.nodes.values()) {
+      this.output.disconnect(route.node);
+      route.node.disconnect();
+    }
+    this.nodes.clear();
+  }
+}
 
 interface ActiveSource {
   routes?: SourceBusRoutes;
@@ -45,8 +158,8 @@ interface ActiveSource {
   panner: PannerNode | undefined;
 }
 
-const GESTURE_EVENTS = ['click', 'keydown', 'touchstart'] as const;
-const GAIN_TRANSITION_SECONDS = 0.01;
+const isCoreSourceNode = (s: ActiveSource, node: AudioNode): boolean =>
+  node === s.sourceGain || node === s.panner || node === s.node || node === s.analyser;
 
 export interface AudioOutputDevice {
   readonly id: string;
@@ -58,15 +171,20 @@ interface OutputContext extends BaseAudioContext {
   setSinkId(id: string): Promise<void>;
 }
 
+const errMsg = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
+
 function outputError(reason: string) {
   return err(
-    new AudioError({
-      code: 'control-failed',
-      expected: 'an available Host audio output device',
-      hint: 'refresh the device list and select an available output',
-      detail: { code: 'control-failed', reason },
-    }),
+    AudioError.fromDetail(
+      'an available Host audio output device',
+      { code: 'control-failed', reason },
+      'refresh the device list and select an available output',
+    ),
   );
+}
+
+function busNotFoundError(attemptedBus: string, hint: string): AudioError {
+  return AudioError.fromDetail('an accepted bus ID', { code: 'bus-not-found', attemptedBus }, hint);
 }
 
 async function outputClockResumed(context: BaseAudioContext): Promise<boolean> {
@@ -146,7 +264,7 @@ export class WebAudioEngine {
       const outputs = await this.enumerateOutputs();
       return this.closed ? outputError('audio context is closed') : ok(outputs);
     } catch (cause) {
-      return outputError(cause instanceof Error ? cause.message : String(cause));
+      return outputError(errMsg(cause));
     }
   }
 
@@ -176,7 +294,7 @@ export class WebAudioEngine {
       }
       return this.closed ? outputError('audio context is closed') : ok(undefined);
     } catch (cause) {
-      return outputError(cause instanceof Error ? cause.message : String(cause));
+      return outputError(errMsg(cause));
     } finally {
       this.switchingOutput = false;
     }
@@ -196,20 +314,8 @@ export class WebAudioEngine {
     if (this.retireClosedContext()) return;
     const listener = this.ensureContext()?.listener;
     if (!listener) return;
-    listener.positionX.value = pose.positionX;
-    listener.positionY.value = pose.positionY;
-    listener.positionZ.value = pose.positionZ;
-    listener.forwardX.value = pose.forwardX;
-    listener.forwardY.value = pose.forwardY;
-    listener.forwardZ.value = pose.forwardZ;
-    listener.upX.value = pose.upX;
-    listener.upY.value = pose.upY;
-    listener.upZ.value = pose.upZ;
+    for (const key of LISTENER_KEYS) listener[key].value = pose[key];
   }
-
-  // -----------------------------------------------------------------------
-  // ensureContext -- lazy AudioContext + bus topology creation
-  // -----------------------------------------------------------------------
 
   private ensureContext(): BaseAudioContext | undefined {
     if (this.contextFailure) return undefined;
@@ -221,64 +327,43 @@ export class WebAudioEngine {
     const ctx = 'ok' in opened ? opened.value : opened;
     this.graph.attach(ctx);
     this.ctx = ctx;
-
-    // Register the bounded gesture listener set if ctx is suspended (autoplay gate).
     this.registerGestureListener(ctx);
-
     return ctx;
   }
-
-  // -----------------------------------------------------------------------
-  // Gesture listener -- D-3 bounded resume retry on user gesture
-  // -----------------------------------------------------------------------
 
   private registerGestureListener(ctx = this.ctx): void {
     if (
       !this.ownsContext ||
       this.closed ||
+      this.gestureListening ||
       typeof document === 'undefined' ||
       (ctx !== undefined && ctx.state !== 'suspended')
-    ) {
+    )
       return;
-    }
-    if (this.gestureListening) {
-      return;
-    }
-
     this.gestureListening = true;
-    for (const event of GESTURE_EVENTS) {
+    for (const event of GESTURE_EVENTS)
       document.addEventListener(event, this.gestureResumeHandler, { once: true });
-    }
   }
 
   private removeGestureListener(): void {
-    if (!this.gestureListening) {
-      return;
-    }
+    if (!this.gestureListening) return;
     this.gestureListening = false;
-    for (const event of GESTURE_EVENTS) {
+    for (const event of GESTURE_EVENTS)
       document.removeEventListener(event, this.gestureResumeHandler);
-    }
   }
 
   private async tryResume(): Promise<void> {
     if (!this.ownsContext || this.closed) return;
     let ctx: BaseAudioContext | undefined;
     try {
-      // Create synchronously inside the trusted gesture, before any decode or Worker reply.
       ctx = this.ensureContext();
     } catch (cause) {
-      this.lastError = new AudioError({
-        code: 'control-failed',
-        expected: 'Host AudioContext creation during a gesture',
-        hint: 'Inspect native audio availability and retry a user gesture.',
-        detail: {
-          code: 'control-failed',
-          reason: cause instanceof Error ? cause.message : String(cause),
-        },
-      });
-      this.removeGestureListener();
-      this.registerGestureListener();
+      this.lastError = AudioError.fromDetail(
+        'Host AudioContext creation during a gesture',
+        { code: 'control-failed', reason: errMsg(cause) },
+        'Inspect native audio availability and retry a user gesture.',
+      );
+      this.rearmGestureListener();
       return;
     }
     if (!ctx || ctx.state !== 'suspended') {
@@ -286,7 +371,6 @@ export class WebAudioEngine {
       return;
     }
     if (this.resumeInFlight !== undefined) return this.resumeInFlight;
-
     const attempt = (async () => {
       try {
         await (ctx as AudioContext).resume();
@@ -294,13 +378,14 @@ export class WebAudioEngine {
         // Inspect the real context state below so refusal remains recoverable.
       } finally {
         if (!this.closed && this.ctx === ctx) {
-          if (ctx.state === 'running') {
-            this.lastError = null;
-            this.removeGestureListener();
-          } else if (ctx.state === 'suspended') {
-            this.recordResumeFailure();
+          if (ctx.state === 'suspended') {
+            this.lastError = AudioError.fromDetail(
+              'AudioContext.resume() to make the existing context running',
+              { code: 'context-suspended' },
+            );
             this.rearmGestureListener(ctx);
           } else {
+            if (ctx.state === 'running') this.lastError = null;
             this.removeGestureListener();
           }
         }
@@ -314,29 +399,7 @@ export class WebAudioEngine {
     }
   }
 
-  private recordResumeFailure(): void {
-    this.lastError = new AudioError({
-      code: 'context-suspended',
-      expected: 'AudioContext.resume() to make the existing context running',
-      hint: AUDIO_ERROR_HINTS['context-suspended'],
-      detail: { code: 'context-suspended' },
-    });
-  }
-
-  private recordDecodeFailure(sourceKey: string, cause: unknown): void {
-    this.decodeErrorKey = sourceKey;
-    this.lastError = new AudioError({
-      code: 'decode-failed',
-      expected: `browser-decodable audio bytes for sourceKey ${sourceKey}`,
-      hint: AUDIO_ERROR_HINTS['decode-failed'],
-      detail: {
-        code: 'decode-failed',
-        reason: cause instanceof Error ? cause.message : String(cause),
-      },
-    });
-  }
-
-  private rearmGestureListener(ctx: BaseAudioContext): void {
+  private rearmGestureListener(ctx?: BaseAudioContext): void {
     this.removeGestureListener();
     this.registerGestureListener(ctx);
   }
@@ -362,12 +425,11 @@ export class WebAudioEngine {
   decode(bytes: Uint8Array): Promise<AudioBuffer> {
     if (this.retireClosedContext())
       return Promise.reject(
-        new AudioError({
-          code: 'decode-failed',
-          expected: 'a live existing AudioContext',
-          hint: 'create a fresh Host consumer after closing its Context',
-          detail: { code: 'decode-failed', reason: 'audio context is closed' },
-        }),
+        AudioError.fromDetail(
+          'a live existing AudioContext',
+          { code: 'decode-failed', reason: 'audio context is closed' },
+          'create a fresh Host consumer after closing its Context',
+        ),
       );
     const context = this.ensureContext();
     return context
@@ -377,21 +439,18 @@ export class WebAudioEngine {
 
   play(entityId: number, clip: AudioBuffer | AudioClipAsset, opts: AudioPlayOptions): void {
     if (this.retireClosedContext()) return;
-    if (opts.acousticRoutes) {
-      const checked = this.checkAcousticRoutes(opts.acousticRoutes);
-      if (!checked.ok) {
-        this.lastError = checked.error;
-        return;
-      }
-    }
+    if (
+      opts.acousticRoutes &&
+      !this.recordGraphResult(this.checkAcousticRoutes(opts.acousticRoutes)).ok
+    )
+      return;
     if (opts.spatialBlend > 0 && !this.validSpatialOptions(opts)) {
       this.recordSpatialFailure();
       return;
     }
     const playbackRate = opts.playbackRate ?? 1;
-    if (!Number.isFinite(playbackRate) || playbackRate <= 0) return;
     const fromPosition = opts.fromPosition ?? 0;
-    if (!Number.isFinite(fromPosition) || fromPosition < 0) return;
+    if (!isPos(playbackRate) || !isNonNeg(fromPosition)) return;
     if ('kind' in clip && clip.bytes !== undefined) {
       this.playEncodedClip(entityId, clip.sourceKey, clip.bytes, opts);
       return;
@@ -401,32 +460,28 @@ export class WebAudioEngine {
       streamClip &&
       (!validAudioStream(streamClip.stream) || !/^https?:\/\//.test(streamClip.stream.url))
     ) {
-      this.lastError = new AudioError({
-        code: 'stream-failed',
-        expected: 'a bounded PCM16 manifest with an HTTP locator',
-        hint: 'recook the source through the audio importer',
-        detail: {
+      this.lastError = AudioError.fromDetail(
+        'a bounded PCM16 manifest with an HTTP locator',
+        {
           code: 'stream-failed',
           reason: 'unsupported-format',
           message: 'invalid audio stream declaration',
         },
-      });
+        'recook the source through the audio importer',
+      );
       return;
     }
     const clipBuffer = 'kind' in clip ? undefined : clip;
-    // If this entity is already playing, stop it first (replace).
-    if (this.sources.has(entityId)) {
-      this.stop(entityId);
-    }
-
+    if (this.sources.has(entityId)) this.stop(entityId);
     const ctx = this.ensureContext();
     if (!ctx) return;
-
-    // Per-source GainNode for volume control
+    const busGain = this.graph.input(opts.bus);
+    if (!busGain) {
+      this.lastError = busNotFoundError(opts.bus, 'configure the bus before playback');
+      return;
+    }
     const sourceGain = ctx.createGain();
     sourceGain.gain.value = opts.paused ? 0 : opts.volume;
-
-    // PannerNode for 3D spatialization (D-2 equalpower default)
     let panner: PannerNode | undefined;
     if (opts.spatialBlend > 0) {
       panner = ctx.createPanner();
@@ -437,27 +492,16 @@ export class WebAudioEngine {
       panner.coneOuterAngle = opts.coneOuterAngle ?? 360;
       panner.coneOuterGain = opts.coneOuterGain ?? 0;
       if (opts.sourcePose !== undefined) this.writeSourcePose(panner, opts.sourcePose);
-    }
-
-    // Route to the appropriate bus (gain nodes guaranteed by ensureContext above)
-    const busGain = this.graph.input(opts.bus);
-    if (!busGain) {
-      this.lastError = new AudioError({
-        code: 'bus-not-found',
-        expected: 'an accepted bus ID',
-        hint: 'configure the bus before playback',
-        detail: { code: 'bus-not-found', attemptedBus: opts.bus },
-      });
-      return;
-    }
-
-    if (panner) {
       sourceGain.connect(panner);
       panner.connect(busGain);
-    } else {
-      sourceGain.connect(busGain);
-    }
+    } else sourceGain.connect(busGain);
 
+    const duration =
+      clipBuffer !== undefined
+        ? (clipBuffer.duration ?? 0)
+        : streamClip?.stream
+          ? streamClip.stream.frames / streamClip.stream.sampleRate
+          : 0;
     const source: ActiveSource = {
       sourceKey: streamClip?.sourceKey,
       bus: opts.bus,
@@ -467,15 +511,7 @@ export class WebAudioEngine {
       loop: opts.loop,
       playbackRate,
       volume: opts.volume,
-      offset: clipPosition(
-        fromPosition,
-        opts.loop,
-        clipBuffer !== undefined
-          ? (clipBuffer.duration ?? 0)
-          : streamClip?.stream
-            ? streamClip.stream.frames / streamClip.stream.sampleRate
-            : 0,
-      ),
+      offset: clipPosition(fromPosition, opts.loop, duration),
       startedAt: ctx.currentTime,
       filters: [],
       analyser: undefined,
@@ -505,15 +541,11 @@ export class WebAudioEngine {
   }
 
   private validSpatialOptions(opts: AudioPlayOptions): boolean {
-    const gain = opts.coneOuterGain ?? 0;
     return (
       (opts.sourcePose === undefined || this.validSourcePose(opts.sourcePose)) &&
-      [opts.coneInnerAngle ?? 360, opts.coneOuterAngle ?? 360].every(
-        (angle) => Number.isFinite(angle) && angle >= 0 && angle <= 360,
-      ) &&
-      Number.isFinite(gain) &&
-      gain >= 0 &&
-      gain <= 1
+      inRange(opts.coneInnerAngle ?? 360, 360) &&
+      inRange(opts.coneOuterAngle ?? 360, 360) &&
+      inRange(opts.coneOuterGain ?? 0, 1)
     );
   }
 
@@ -540,7 +572,11 @@ export class WebAudioEngine {
       (cause) => {
         if (!this.closed && this.pendingClips.get(entityId) === pending) {
           this.pendingClips.delete(entityId);
-          this.recordDecodeFailure(sourceKey, cause);
+          this.decodeErrorKey = sourceKey;
+          this.lastError = AudioError.fromDetail(
+            `browser-decodable audio bytes for sourceKey ${sourceKey}`,
+            { code: 'decode-failed', reason: errMsg(cause) },
+          );
         }
       },
     );
@@ -607,8 +643,7 @@ export class WebAudioEngine {
   }
 
   setGlobalPlaybackRate(scale: number): void {
-    if (!Number.isFinite(scale) || scale <= 0 || this.closed || scale === this.globalPlaybackRate)
-      return;
+    if (!isPos(scale) || this.closed || scale === this.globalPlaybackRate) return;
     // Commit elapsed clip position using the previous multiplier before changing it.
     for (const source of this.sources.values()) this.advance(source);
     this.globalPlaybackRate = scale;
@@ -620,18 +655,15 @@ export class WebAudioEngine {
   }
 
   setPlaybackRate(entityId: number, playbackRate: number): void {
-    if (!Number.isFinite(playbackRate) || playbackRate <= 0) return;
+    if (!isPos(playbackRate)) return;
     this.patchPending(entityId, { playbackRate });
     const source = this.sources.get(entityId);
     if (!source) return;
-    source.stream?.setRate(playbackRate * this.globalPlaybackRate);
+    const rate = playbackRate * this.globalPlaybackRate;
+    source.stream?.setRate(rate);
     this.advance(source);
     source.playbackRate = playbackRate;
-    if (source.node)
-      source.node.playbackRate.setValueAtTime(
-        playbackRate * this.globalPlaybackRate,
-        this.ctx?.currentTime ?? 0,
-      );
+    source.node?.playbackRate.setValueAtTime(rate, this.ctx?.currentTime ?? 0);
   }
 
   setPaused(entityId: number, paused: boolean): void {
@@ -681,6 +713,19 @@ export class WebAudioEngine {
     else if (playing) this.startSource(entityId, source);
   }
 
+  private ownsSourceNode(node: AudioNode, skip?: ActiveSource): boolean {
+    for (const other of this.sources.values()) {
+      if (other === skip) continue;
+      if (
+        isCoreSourceNode(other, node) ||
+        other.filters.includes(node) ||
+        other.stream?.nodes.includes(node as AudioBufferSourceNode)
+      )
+        return true;
+    }
+    return false;
+  }
+
   /** Host-only: transfers exclusive outgoing graph ownership of the returned nodes. */
   setFilters(
     entityId: number,
@@ -700,20 +745,9 @@ export class WebAudioEngine {
             node.context !== this.ctx ||
             node.numberOfInputs < 1 ||
             node.numberOfOutputs < 1 ||
-            node === source.sourceGain ||
-            node === source.panner ||
-            node === source.node ||
-            node === source.analyser ||
+            isCoreSourceNode(source, node) ||
             this.graph.owns(node) ||
-            [...this.sources.values()].some(
-              (other) =>
-                other !== source &&
-                (other.filters.includes(node) ||
-                  node === other.node ||
-                  node === other.sourceGain ||
-                  node === other.panner ||
-                  node === other.analyser),
-            ),
+            this.ownsSourceNode(node, source),
         )
       )
         return this.controlFailure(
@@ -790,11 +824,9 @@ export class WebAudioEngine {
 
   private controlFailure<T>(reason: string): Result<T, AudioError> {
     return err(
-      new AudioError({
+      AudioError.fromDetail('a retained source and valid Host audio graph controls', {
         code: 'control-failed',
-        expected: 'a retained source and valid Host audio graph controls',
-        hint: AUDIO_ERROR_HINTS['control-failed'],
-        detail: { code: 'control-failed', reason },
+        reason,
       }),
     );
   }
@@ -811,41 +843,35 @@ export class WebAudioEngine {
     this.writeSourcePose(panner, pose);
   }
 
-  private validSourcePose(pose: AudioSourcePose): boolean {
+  private validSourcePose(p: AudioSourcePose): boolean {
     return (
-      Number.isFinite(pose.positionX) &&
-      Number.isFinite(pose.positionY) &&
-      Number.isFinite(pose.positionZ) &&
-      Number.isFinite(pose.forwardX) &&
-      Number.isFinite(pose.forwardY) &&
-      Number.isFinite(pose.forwardZ) &&
-      Math.hypot(pose.forwardX, pose.forwardY, pose.forwardZ) > 0
+      [p.positionX, p.positionY, p.positionZ, p.forwardX, p.forwardY, p.forwardZ].every(
+        Number.isFinite,
+      ) && Math.hypot(p.forwardX, p.forwardY, p.forwardZ) > 0
     );
   }
 
   private recordSpatialFailure(): void {
-    this.lastError = new AudioError({
-      code: 'control-failed',
-      expected:
-        'finite source position, nonzero forward, cone angles in 0..360 and outer gain in 0..1',
-      hint: AUDIO_ERROR_HINTS['control-failed'],
-      detail: { code: 'control-failed', reason: 'invalid spatial source pose or cone' },
-    });
+    this.lastError = AudioError.fromDetail(
+      'finite source position, nonzero forward, cone angles in 0..360 and outer gain in 0..1',
+      { code: 'control-failed', reason: 'invalid spatial source pose or cone' },
+    );
   }
 
-  private writeSourcePose(panner: PannerNode, pose: AudioSourcePose): void {
-    panner.positionX.value = pose.positionX;
-    panner.positionY.value = pose.positionY;
-    panner.positionZ.value = pose.positionZ;
-    panner.orientationX.value = pose.forwardX;
-    panner.orientationY.value = pose.forwardY;
-    panner.orientationZ.value = pose.forwardZ;
+  private writeSourcePose(panner: PannerNode, p: AudioSourcePose): void {
+    panner.positionX.value = p.positionX;
+    panner.positionY.value = p.positionY;
+    panner.positionZ.value = p.positionZ;
+    panner.orientationX.value = p.forwardX;
+    panner.orientationY.value = p.forwardY;
+    panner.orientationZ.value = p.forwardZ;
   }
 
   setVolume(entityId: number, volume: number): void {
-    if (Number.isFinite(volume) && volume >= 0) this.patchPending(entityId, { volume });
+    if (!isNonNeg(volume)) return;
+    this.patchPending(entityId, { volume });
     const source = this.sources.get(entityId);
-    if (!source || !Number.isFinite(volume) || volume < 0) return;
+    if (!source) return;
     source.volume = volume;
     if (source.node || (source.stream && source.stream.state().status !== 'paused'))
       this.scheduleGainTransition(source.sourceGain, volume);
@@ -873,10 +899,19 @@ export class WebAudioEngine {
     }
   };
 
-  configureBuses(buses: readonly AudioBus[]): Result<void, AudioError> {
-    const result = this.graph.replace(buses, this.retainedBusIds(), this.reconnectBuses);
+  private recordGraphResult(result: Result<void, AudioError>): Result<void, AudioError> {
     if (!result.ok) this.lastError = result.error;
     return result;
+  }
+
+  private runGraph(op: () => Result<void, AudioError>): void {
+    if (!this.retireClosedContext()) this.recordGraphResult(op());
+  }
+
+  configureBuses(buses: readonly AudioBus[]): Result<void, AudioError> {
+    return this.recordGraphResult(
+      this.graph.replace(buses, this.retainedBusIds(), this.reconnectBuses),
+    );
   }
 
   setBusEffects(
@@ -884,61 +919,40 @@ export class WebAudioEngine {
     build: (ctx: BaseAudioContext) => readonly AudioNode[],
     wet = 1,
   ): Result<void, AudioError> {
-    const result = this.graph.effects(
-      bus,
-      (ctx) => {
-        const nodes = build(ctx);
-        if (
-          nodes.some((node) =>
-            [...this.sources.values()].some(
-              (source) =>
-                node === source.sourceGain ||
-                node === source.panner ||
-                node === source.node ||
-                node === source.analyser ||
-                source.filters.includes(node) ||
-                source.stream?.nodes.includes(node as AudioBufferSourceNode),
-            ),
-          )
-        )
-          throw new Error('bus effects cannot borrow retained source nodes');
-        return nodes;
-      },
-      wet,
-      this.retainedBusIds(),
-      this.reconnectBuses,
+    return this.recordGraphResult(
+      this.graph.effects(
+        bus,
+        (ctx) => {
+          const nodes = build(ctx);
+          if (nodes.some((node) => this.ownsSourceNode(node)))
+            throw new Error('bus effects cannot borrow retained source nodes');
+          return nodes;
+        },
+        wet,
+        this.retainedBusIds(),
+        this.reconnectBuses,
+      ),
     );
-    if (!result.ok) this.lastError = result.error;
-    return result;
   }
 
   setBus(entityId: number, bus: string): void {
+    const missingBus = () => {
+      this.lastError = busNotFoundError(bus, 'configure the target bus before rerouting');
+    };
     if (!this.graph.has(bus)) {
-      this.lastError = new AudioError({
-        code: 'bus-not-found',
-        expected: 'an accepted bus ID',
-        hint: 'configure the target bus before rerouting',
-        detail: { code: 'bus-not-found', attemptedBus: bus },
-      });
+      missingBus();
       return;
     }
     this.patchPending(entityId, { bus });
     const source = this.sources.get(entityId);
     if (!source || bus === source.bus) return;
     if (source.routes) {
-      const result = source.routes.setBase(bus);
-      if (!result.ok) this.lastError = result.error;
-      else source.bus = bus;
+      if (this.recordGraphResult(source.routes.setBase(bus)).ok) source.bus = bus;
       return;
     }
     const next = this.graph.input(bus);
     if (!next) {
-      this.lastError = new AudioError({
-        code: 'bus-not-found',
-        expected: 'an accepted bus ID',
-        hint: 'configure the target bus before rerouting',
-        detail: { code: 'bus-not-found', attemptedBus: bus },
-      });
+      missingBus();
       return;
     }
     const output = source.panner ?? source.sourceGain;
@@ -969,27 +983,23 @@ export class WebAudioEngine {
     const output = source.panner ?? source.sourceGain;
     if (!source.routes) {
       const mixer = new SourceBusRoutes(this.ctx, output, source.bus, (id) => this.graph.input(id));
-      const result = mixer.update(initial ? routes : { fallback: 1, buses: [] }, source.bus, true);
+      const result = this.recordGraphResult(
+        mixer.update(initial ? routes : { fallback: 1, buses: [] }, source.bus, true),
+      );
       if (!result.ok) {
         mixer.dispose();
-        this.lastError = result.error;
         return result;
       }
       const base = this.graph.input(source.bus);
       if (base) output.disconnect(base);
       source.routes = mixer;
     }
-    const result = source.routes.update(routes, source.bus, initial);
-    if (!result.ok) this.lastError = result.error;
-    return result;
+    return this.recordGraphResult(source.routes.update(routes, source.bus, initial));
   }
   setAcousticRoutes(entityId: number, routes: AcousticRoutes): Result<void, AudioError> {
     if (this.retireClosedContext()) return acousticFailure('audio context is closed');
-    const result = this.checkAcousticRoutes(routes);
-    if (!result.ok) {
-      this.lastError = result.error;
-      return result;
-    }
+    const result = this.recordGraphResult(this.checkAcousticRoutes(routes));
+    if (!result.ok) return result;
     const source = this.sources.get(entityId);
     if (source) {
       const applied = this.applyAcousticRoutes(source, routes, false);
@@ -999,73 +1009,57 @@ export class WebAudioEngine {
     return ok(undefined);
   }
   setAcousticEnvironment(environment: readonly AcousticEnvironment[]): void {
-    if (this.retireClosedContext()) return;
-    const result = this.graph.setEnvironment(environment);
-    if (!result.ok) this.lastError = result.error;
+    this.runGraph(() => this.graph.setEnvironment(environment));
   }
   setBusWet(bus: string, wet: number): void {
-    if (this.retireClosedContext()) return;
-    const result = this.graph.setWet(bus, wet);
-    if (!result.ok) this.lastError = result.error;
+    this.runGraph(() => this.graph.setWet(bus, wet));
   }
   setBusLowPass(
     bus: string,
     owner: string,
     filter: { readonly cutoffHz: number; readonly q: number } | null,
   ): void {
-    if (this.retireClosedContext()) return;
-    const result = this.graph.setLowPass(bus, owner, filter);
-    if (!result.ok) this.lastError = result.error;
+    this.runGraph(() => this.graph.setLowPass(bus, owner, filter));
   }
   setBusSendGain(bus: string, target: string, gain: number): void {
-    if (this.retireClosedContext()) return;
-    const result = this.graph.setSend(bus, target, gain);
-    if (!result.ok) this.lastError = result.error;
+    this.runGraph(() => this.graph.setSend(bus, target, gain));
   }
-
   setBusVolume(busName: BusName, volume: number): void {
-    if (this.retireClosedContext()) return;
-    const result = this.graph.volume(busName, volume);
-    if (!result.ok) this.lastError = result.error;
+    this.runGraph(() => this.graph.volume(busName, volume));
   }
-
   setBusMute(busName: BusName, muted: boolean): void {
-    if (this.retireClosedContext()) return;
-    const result = this.graph.mute(busName, muted);
-    if (!result.ok) this.lastError = result.error;
+    this.runGraph(() => this.graph.mute(busName, muted));
   }
 
   getState(): AudioState & {
     readonly contextState: 'running' | 'suspended' | 'closed';
     readonly activeSourceCount: number;
   } {
-    if (this.retireClosedContext()) {
+    if (this.retireClosedContext())
       return { contextState: 'closed', activeSourceCount: 0, lastError: null };
+    const state = this.ctx?.state;
+    const contextState = state === 'closed' || state === 'running' ? state : 'suspended';
+    let activeSourceCount = 0;
+    let streamError: AudioError | null = null;
+    let underruns = 0;
+    for (const source of this.sources.values()) {
+      if (source.node || source.stream?.active) activeSourceCount++;
+      const s = source.stream?.state();
+      if (s) {
+        if (!streamError && s.error) streamError = s.error;
+        underruns += s.underruns;
+      }
     }
-    const contextState: 'running' | 'suspended' | 'closed' =
-      this.ctx?.state === 'closed'
-        ? 'closed'
-        : this.ctx?.state === 'running'
-          ? 'running'
-          : 'suspended';
     return {
       contextState,
-      activeSourceCount: this.getActiveSourceCount(),
-      lastError:
-        this.contextFailure ??
-        this.lastError ??
-        [...this.sources.values()].find((source) => source.stream?.state().error)?.stream?.state()
-          .error ??
-        null,
+      activeSourceCount,
+      lastError: this.contextFailure ?? this.lastError ?? streamError,
       streaming: {
         encodedBytes: this.streamBudget.encodedBytes,
         pcmBytes: this.streamBudget.pcmBytes,
         pendingBytes: this.streamBudget.pendingBytes,
         pendingReads: this.streamBudget.pendingReads,
-        underruns: [...this.sources.values()].reduce(
-          (sum, source) => sum + (source.stream?.state().underruns ?? 0),
-          0,
-        ),
+        underruns,
       },
     };
   }
@@ -1107,38 +1101,45 @@ export class WebAudioEngine {
     if (this.closed) return;
     this.closed = true;
     this.pendingClips.clear();
-
-    // Stop all active sources
-    for (const entityId of this.sources.keys()) {
-      this.stop(entityId);
-    }
-
+    for (const entityId of this.sources.keys()) this.stop(entityId);
     this.musicTap?.disconnect();
     this.musicTap = undefined;
     this.graph.dispose();
-
-    // Remove gesture listener
     this.removeGestureListener();
-
-    // Close AudioContext (irreversible per R-4)
     if (this.ctx) {
       if (this.ownsContext && this.ctx.state !== 'closed') void (this.ctx as AudioContext).close();
       this.ctx = undefined;
     }
   }
 
-  // -----------------------------------------------------------------------
-  // Private helpers
-  // -----------------------------------------------------------------------
-
   private scheduleGainTransition(gain: GainNode, target: number): boolean {
-    if (!this.ctx || !Number.isFinite(target) || target < 0) return false;
-
-    const now = this.ctx.currentTime;
-    const param = gain.gain;
-    param.cancelScheduledValues(now);
-    param.setValueAtTime(param.value, now);
-    param.linearRampToValueAtTime(target, now + GAIN_TRANSITION_SECONDS);
+    if (!this.ctx || !isNonNeg(target)) return false;
+    rampParam(gain.gain, this.ctx.currentTime, gain.gain.value, target);
     return true;
   }
+}
+
+const _listenerScratch = vec3.create();
+
+function writeScratch(x: AudioParam, y: AudioParam, z: AudioParam): void {
+  x.value = _listenerScratch[0] as number;
+  y.value = _listenerScratch[1] as number;
+  z.value = _listenerScratch[2] as number;
+}
+
+export function syncListenerFromWorldMatrix(
+  listener: AudioListener,
+  worldMatrix: Float32Array,
+): void {
+  const m = worldMatrix as unknown as mat4.Mat4Like;
+  mat4.getTranslation(_listenerScratch, m);
+  writeScratch(listener.positionX, listener.positionY, listener.positionZ);
+  mat4.getForward(_listenerScratch, m);
+  writeScratch(listener.forwardX, listener.forwardY, listener.forwardZ);
+  mat4.getUp(_listenerScratch, m);
+  writeScratch(listener.upX, listener.upY, listener.upZ);
+}
+
+export function audioListenerSyncSystem(ctx: AudioContext, worldMatrix: Float32Array): void {
+  syncListenerFromWorldMatrix(ctx.listener, worldMatrix);
 }

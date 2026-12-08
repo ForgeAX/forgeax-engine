@@ -63,6 +63,9 @@ export class MeshSourceResourceError extends Error {
     this.name = 'MeshSourceResourceError';
   }
 }
+const resourceError = (reason: MeshSourceResourceError['detail']['reason'], cause?: unknown) =>
+  new MeshSourceResourceError({ reason }, cause);
+
 interface Wait {
   done: boolean;
   failure: { readonly cause: unknown } | undefined;
@@ -193,10 +196,8 @@ export class MeshSourceResources {
     );
   }
   private assertCurrent(): MeshSourceResourceInputs {
-    if (!this.native.current() || !this.native.scope.isAlive())
-      throw new MeshSourceResourceError({ reason: 'device' });
-    if (!this.current() || this.inputs === undefined)
-      throw new MeshSourceResourceError({ reason: 'source' });
+    if (!this.native.current() || !this.native.scope.isAlive()) throw resourceError('device');
+    if (!this.current() || this.inputs === undefined) throw resourceError('source');
     return this.inputs;
   }
   private *awaitWork(wait: Wait): Generator<void> {
@@ -218,6 +219,26 @@ export class MeshSourceResources {
     item.fence = fence;
     return fence;
   }
+  private trackHold(
+    captured: Pick<Held, 'lease' | 'current' | 'commit'>,
+    resources: readonly (GpuBuffer | GpuTexture)[],
+    mesh?: Held['mesh'],
+  ): Held {
+    const item: Held = {
+      lease: captured.lease,
+      ...(mesh === undefined ? {} : { mesh }),
+      current: captured.current,
+      commit: captured.commit,
+      resources,
+      fence: undefined,
+      mips: undefined,
+      released: undefined,
+    };
+    this.held.push(item);
+    if (mesh !== undefined) this.meshes++;
+    else this.textures++;
+    return item;
+  }
   *prepare(): Generator<void> {
     const needed = new Set<number>();
     const input = this.assertCurrent();
@@ -232,8 +253,7 @@ export class MeshSourceResources {
       const handle = value as AssetHandle;
       const version = input.content.version(handle).unwrap();
       const asset = input.content.read<Asset>(handle).unwrap();
-      if (input.source.assetRevision(handle) !== version)
-        throw new MeshSourceResourceError({ reason: 'version' });
+      if (input.source.assetRevision(handle) !== version) throw resourceError('version');
       if (asset.kind === 'mesh') {
         let item: Held | undefined;
         const previous = this.native.store.getMeshGpuHandles(
@@ -248,29 +268,21 @@ export class MeshSourceResources {
             input.source,
             undefined,
             (captured) => {
-              item = {
-                lease: captured.lease,
-                mesh: { handle, asset, entry: captured.entry },
-                current: captured.current,
-                commit: captured.commit,
-                resources: [
+              item = this.trackHold(
+                captured,
+                [
                   captured.entry.vertexBuffer,
                   ...(captured.entry.indexBuffer === null ? [] : [captured.entry.indexBuffer]),
                 ],
-                fence: undefined,
-                mips: undefined,
-                released: undefined,
-              };
-              this.held.push(item);
-              this.meshes++;
+                { handle, asset, entry: captured.entry },
+              );
             },
             () => !input.referenced(handle),
           )
           .unwrap();
-        if (item === undefined) throw new MeshSourceResourceError({ reason: 'source' });
+        if (item === undefined) throw resourceError('source');
         this.fence(item);
-        if (previous !== undefined && prepared.entry !== previous)
-          throw new MeshSourceResourceError({ reason: 'version' });
+        if (previous !== undefined && prepared.entry !== previous) throw resourceError('version');
         yield* this.awaitWork(item.fence as Wait);
       } else if (asset.kind === 'texture' || asset.kind === 'gpu-texture') {
         yield* this.prepareTexture(input, handle, asset, version);
@@ -300,17 +312,7 @@ export class MeshSourceResources {
         asset,
         input.source,
         (captured) => {
-          item = {
-            lease: captured.lease,
-            current: captured.current,
-            commit: captured.commit,
-            resources: [captured.entry.texture],
-            fence: undefined,
-            mips: undefined,
-            released: undefined,
-          };
-          this.held.push(item);
-          this.textures++;
+          item = this.trackHold(captured, [captured.entry.texture]);
         },
         version,
         () => !input.referenced(handle),
@@ -331,19 +333,18 @@ export class MeshSourceResources {
       release();
     }
     const prepared = texture.unwrap();
-    if (item === undefined) throw new MeshSourceResourceError({ reason: 'source' });
+    if (item === undefined) throw resourceError('source');
     if (prepared.accepted !== undefined) {
       yield* this.awaitWork(
         observe(
           prepared.accepted.then((accepted) => {
-            if (!accepted) throw new MeshSourceResourceError({ reason: 'source' });
+            if (!accepted) throw resourceError('source');
           }),
         ),
       );
     }
     this.fence(item);
-    if (prepared.entry.receipt.sourceRevision !== version)
-      throw new MeshSourceResourceError({ reason: 'version' });
+    if (prepared.entry.receipt.sourceRevision !== version) throw resourceError('version');
     if (prepared.needsMipmaps) {
       yield* this.awaitWork(
         observe(
@@ -400,7 +401,7 @@ export class MeshSourceResources {
       for (const item of this.held) {
         if (item.mesh === undefined) continue;
         const revision = input.source.assetRevision(item.mesh.handle);
-        if (revision === undefined) throw new MeshSourceResourceError({ reason: 'version' });
+        if (revision === undefined) throw resourceError('version');
         meshes.push({
           handle: item.mesh.handle,
           asset: item.mesh.asset,
@@ -429,12 +430,12 @@ export class MeshSourceResources {
     capacity: GpuSceneCapacityPreparation,
   ): Generator<void> {
     const prepare = this.native.prepareBindings;
-    if (prepare === undefined) throw new MeshSourceResourceError({ reason: 'source' });
+    if (prepare === undefined) throw resourceError('source');
     this.phase = 'preparing-bindings';
     yield* scene.prepareSourceData(capacity);
     const extent = scene.preparedAddressExtent(capacity);
     if (extent === undefined || this.native.prepareAddressCapacity === undefined)
-      throw new MeshSourceResourceError({ reason: 'source' });
+      throw resourceError('source');
     yield* this.native.prepareAddressCapacity(
       scene,
       extent,
@@ -447,7 +448,7 @@ export class MeshSourceResources {
     yield* this.awaitWork(observe(this.native.device.queue.onSubmittedWorkDone()));
     for (const item of this.held) {
       this.assertCurrent();
-      if (!item.commit()) throw new MeshSourceResourceError({ reason: 'version' });
+      if (!item.commit()) throw resourceError('version');
       yield;
     }
     for (;;) {
@@ -463,8 +464,7 @@ export class MeshSourceResources {
     // quantum. The Source execution gate stays closed for later C1 work.
     try {
       this.bindingPreparation = prepare(scene, input, target).unwrap();
-      if (!this.bindingPreparation.isCurrent())
-        throw new MeshSourceResourceError({ reason: 'source' });
+      if (!this.bindingPreparation.isCurrent()) throw resourceError('source');
       this.bindingPreparation.publish().unwrap();
     } finally {
       this.bindingPreparation?.release();
@@ -518,91 +518,88 @@ export class MeshSourceResources {
   row(index: number): GpuSceneSourceRow {
     const value =
       this.capacity === undefined ? undefined : this.scene?.sourceRowAt(this.capacity, index);
-    if (this.phase !== 'data' || value === undefined)
-      throw new MeshSourceResourceError({ reason: 'source' });
+    if (this.phase !== 'data' || value === undefined) throw resourceError('source');
     return value;
   }
 
   acceptRow(index: number, row: RenderSceneSlot): void {
     if (this.phase !== 'data' || this.scene === undefined || this.capacity === undefined)
-      throw new MeshSourceResourceError({ reason: 'source' });
+      throw resourceError('source');
     this.scene.acceptSourceRow(this.capacity, index, row).unwrap();
   }
-  private discardMips(item: Held): void {
+  private captureRetirement<T>(run: () => T): T {
     try {
-      item.mips?.discard();
-      item.mips = undefined;
+      return run();
     } catch (cause) {
       this.retirementFailure = { cause };
       throw cause;
     }
+  }
+  private pollWait(wait: Wait | undefined): boolean {
+    if (wait === undefined) return true;
+    if (!wait.done) {
+      this.wait = wait;
+      return false;
+    }
+    if (wait.failure !== undefined) throw wait.failure.cause;
+    return true;
+  }
+  private discardMips(item: Held): void {
+    this.captureRetirement(() => {
+      item.mips?.discard();
+      item.mips = undefined;
+    });
   }
   /** Stop preparation immediately; exact rows still own resource custody until they detach. */
   beginRetirement(): void {
     if (this.retirementFailure !== undefined) throw this.retirementFailure.cause;
     if (this.phase === 'retiring' || this.phase === 'retired') return;
     this.phase = 'retiring';
-    try {
+    this.captureRetirement(() => {
       if (this.capacity !== undefined) {
         this.capacity.invalidate();
         this.capacityFence ??= observe(this.native.device.queue.onSubmittedWorkDone());
         if (!this.capacityFence.done) this.wait = this.capacityFence;
       }
-    } catch (cause) {
-      this.retirementFailure = { cause };
-      throw cause;
-    }
+    });
   }
   private retireCapacity(): boolean {
-    if (this.capacity !== undefined) {
-      this.capacity.invalidate();
-      try {
-        if (!this.dataDetached && this.capacity.inspect().transferredTables > 0) {
-          if (this.scene === undefined) throw new MeshSourceResourceError({ reason: 'retirement' });
-          if (!this.scene.detachSourceData(this.capacity).unwrap().done) return false;
-          this.dataDetached = true;
-          // The earlier preparation/stop fence does not cover these clears.
-          this.capacityFence = undefined;
-          return false;
-        }
-        this.capacityFence ??= observe(this.native.device.queue.onSubmittedWorkDone());
-        if (!this.capacityFence.done) {
-          this.wait = this.capacityFence;
-          return false;
-        }
-        if (this.capacityFence.failure !== undefined) throw this.capacityFence.failure.cause;
-        if (!this.capacity.retireStep()) return false;
-        this.capacity = undefined;
-        this.scene = undefined;
+    const capacity = this.capacity;
+    if (capacity === undefined) return true;
+    capacity.invalidate();
+    return this.captureRetirement(() => {
+      if (!this.dataDetached && capacity.inspect().transferredTables > 0) {
+        if (this.scene === undefined) throw resourceError('retirement');
+        if (!this.scene.detachSourceData(capacity).unwrap().done) return false;
+        this.dataDetached = true;
+        // The earlier preparation/stop fence does not cover these clears.
         this.capacityFence = undefined;
-      } catch (cause) {
-        this.retirementFailure = { cause };
-        throw cause;
+        return false;
       }
-    }
-    return true;
+      this.capacityFence ??= observe(this.native.device.queue.onSubmittedWorkDone());
+      if (!this.pollWait(this.capacityFence)) return false;
+      if (!capacity.retireStep()) return false;
+      this.capacity = undefined;
+      this.scene = undefined;
+      this.capacityFence = undefined;
+      return true;
+    });
   }
   private retireViews(): boolean {
     if (this.settleViews === undefined) return true;
-    try {
-      this.viewRetirement ??= observe(this.settleViews().then((result) => result.unwrap()));
-      if (!this.viewRetirement.done) {
-        this.wait = this.viewRetirement;
-        return false;
-      }
-      if (this.viewRetirement.failure !== undefined) throw this.viewRetirement.failure.cause;
+    const settle = this.settleViews;
+    return this.captureRetirement(() => {
+      this.viewRetirement ??= observe(settle().then((result) => result.unwrap()));
+      if (!this.pollWait(this.viewRetirement)) return false;
       this.viewRetirement = undefined;
       this.settleViews = undefined;
       return true;
-    } catch (cause) {
-      this.retirementFailure = { cause };
-      throw cause;
-    }
+    });
   }
   private retireInputs(): boolean {
     const input = this.bindingInput;
     if (input === undefined) return true;
-    try {
+    return this.captureRetirement(() => {
       input.release();
       const retired = input.retirement().unwrap();
       if (!retired.done) {
@@ -611,37 +608,7 @@ export class MeshSourceResources {
       }
       this.bindingInput = undefined;
       return true;
-    } catch (cause) {
-      this.retirementFailure = { cause };
-      throw cause;
-    }
-  }
-
-  private releaseHold(item: Held): void {
-    const fence = item.fence ?? this.fence(item);
-    if (!fence.done) {
-      this.wait = fence;
-      return;
-    }
-    if (fence.failure !== undefined) throw fence.failure.cause;
-    this.discardMips(item);
-    const completion = item.lease.release(true);
-    if (completion !== undefined) item.released = observe(completion);
-    this.held.shift();
-    this.retiringHolds.push(item);
-  }
-
-  private confirmReleasedHold(item: Held): void {
-    if (item.released?.done === false) {
-      this.wait = item.released;
-      return;
-    }
-    if (item.released?.failure !== undefined) throw item.released.failure.cause;
-    for (const resource of item.resources)
-      if (resource.destructionFailure !== undefined)
-        throw new MeshSourceResourceError({ reason: 'retirement' }, resource.destructionFailure);
-    this.retiringHolds.shift();
-    this.released++;
+    });
   }
 
   retireStep(): boolean {
@@ -651,27 +618,35 @@ export class MeshSourceResources {
     if (!this.retireViews()) return false;
     this.bindingPreparation?.release();
     this.bindingPreparation = undefined;
-    if (!this.retireInputs()) return false;
-    if (!this.retireCapacity()) return false;
-    try {
+    if (!this.retireInputs() || !this.retireCapacity()) return false;
+    return this.captureRetirement(() => {
       const held = this.held[0];
       if (held !== undefined) {
         // Each allocation's lifetime retains its exact submitted work. Issue
         // one release per step while other allocations settle independently.
-        this.releaseHold(held);
+        if (this.pollWait(held.fence ?? this.fence(held))) {
+          this.discardMips(held);
+          const completion = held.lease.release(true);
+          if (completion !== undefined) held.released = observe(completion);
+          this.held.shift();
+          this.retiringHolds.push(held);
+        }
         return false;
       }
       const retiring = this.retiringHolds[0];
       if (retiring !== undefined) {
-        this.confirmReleasedHold(retiring);
+        if (this.pollWait(retiring.released)) {
+          for (const resource of retiring.resources)
+            if (resource.destructionFailure !== undefined)
+              throw resourceError('retirement', resource.destructionFailure);
+          this.retiringHolds.shift();
+          this.released++;
+        }
         return false;
       }
       this.inputs = undefined;
       this.phase = 'retired';
       return true;
-    } catch (cause) {
-      this.retirementFailure = { cause };
-      throw cause;
-    }
+    });
   }
 }

@@ -3,7 +3,7 @@ import { RhiNullAdapter, rhi } from '@forgeax/engine-rhi-null';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { createRenderer } from '../assembly/factory';
-import type { SsrAdmissionIdentity } from '../ssr/identity';
+import type { SsrAdmissionIdentity } from '../ssr/admission';
 
 const identity: SsrAdmissionIdentity = {
   sourceHead: 'head',

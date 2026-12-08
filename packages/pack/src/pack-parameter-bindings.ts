@@ -26,13 +26,13 @@ export function packGenerationValues(
   );
 }
 
-function bindingError(parameter: PackParameterDefinition, reason: string): PackAuthoringError {
-  return {
+function bindingError(parameter: PackParameterDefinition, reason: string) {
+  return err<PackAuthoringError>({
     code: 'pack-parameter-invalid',
     expected: 'one live parameter supplying an unassigned field in a generated asset',
     hint: 'keep the containing objects in build output and remove the independent leaf assignment',
     detail: { parameter: parameter.name, binding: parameter.apply, reason },
-  };
+  });
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -53,26 +53,21 @@ export function applyPackParameterBindings(
     let cursor: unknown = result;
     const parents: Array<[Record<string, unknown>, string]> = [];
     for (const [index, part] of path.entries()) {
-      if (!object(cursor) || ['__proto__', 'prototype', 'constructor'].includes(part)) {
-        return err(
-          bindingError(
-            parameter,
-            `missing or unsupported container at ${path.slice(0, index).join('.')}`,
-          ),
+      if (!object(cursor) || ['__proto__', 'prototype', 'constructor'].includes(part))
+        return bindingError(
+          parameter,
+          `missing or unsupported container at ${path.slice(0, index).join('.')}`,
         );
-      }
       parents.push([cursor, part]);
       const present = Object.hasOwn(cursor, part);
       if (index === path.length - 1) {
-        if (present)
-          return err(bindingError(parameter, 'the target field already has an author value'));
-      } else if (!present) {
-        return err(bindingError(parameter, `missing target ${path.slice(0, index + 1).join('.')}`));
-      }
+        if (present) return bindingError(parameter, 'the target field already has an author value');
+      } else if (!present)
+        return bindingError(parameter, `missing target ${path.slice(0, index + 1).join('.')}`);
       cursor = cursor[part];
     }
     if (!Object.hasOwn(values, parameter.name))
-      return err(bindingError(parameter, 'missing effective parameter value'));
+      return bindingError(parameter, 'missing effective parameter value');
     let updated: unknown = structuredClone(values[parameter.name]);
     for (const [parent, part] of parents.reverse()) {
       const copy = Array.isArray(parent) ? [...parent] : { ...parent };
@@ -89,14 +84,13 @@ export function validatePhaseOutputs(
   declared: ScriptablePackRuntimeOutputs,
   phase: 'build' | 'runtime',
 ): Result<PackOutputMap, PackAuthoringError> {
-  if (!object(generated) || Array.isArray(generated)) {
+  if (!object(generated) || Array.isArray(generated))
     return err({
       code: 'pack-parameter-invalid',
       expected: 'an asset output record',
       hint: 'return the generated assets in the successful Result value',
       detail: { phase },
     });
-  }
   const mismatch =
     Object.keys(generated).find((key) => Object.hasOwn(declared, key) === (phase === 'build')) ??
     (phase === 'runtime'

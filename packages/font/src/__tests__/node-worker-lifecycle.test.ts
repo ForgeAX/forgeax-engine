@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { NodeWorkerAdapter } from '../node-worker-adapter.js';
+import { NodeWorkerAdapter } from '../atlas-generator.js';
 
 it('owns one native message subscription per browser listener identity', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'font-worker-'));

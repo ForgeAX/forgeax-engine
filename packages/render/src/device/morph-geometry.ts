@@ -8,6 +8,7 @@ import type {
   RhiError,
 } from '@forgeax/engine-rhi';
 import type { MeshAsset } from '@forgeax/engine-types';
+import { bgBuf, bglBuf, STAGE_C } from '../assembly/bgl-helpers';
 import { GpuBuffer } from '../gpu-resource';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
@@ -21,7 +22,6 @@ import { recordContext } from '../world/view-record-context';
 import type { DeviceScope } from './device-scope';
 import type { MeshGpuHandles } from './gpu-residency';
 
-const COMPUTE_STAGE = 0x4;
 const WORKGROUP = 64;
 const HEADER_WORDS = 4;
 /** Entries absent from this many consecutive submissions release their buffers. */
@@ -406,9 +406,9 @@ export class MorphGeometry {
       label: 'morph-geometry',
       layout: pipeline.layout,
       entries: [
-        { binding: 0, resource: { kind: 'buffer', value: { buffer: entry.params.handle } } },
-        { binding: 1, resource: { kind: 'buffer', value: { buffer: source.buffer.handle } } },
-        { binding: 2, resource: { kind: 'buffer', value: { buffer: entry.output.handle } } },
+        bgBuf(0, entry.params.handle),
+        bgBuf(1, source.buffer.handle),
+        bgBuf(2, entry.output.handle),
       ],
     });
     if (!group.ok) {
@@ -438,9 +438,9 @@ export class MorphGeometry {
     const layout = device.createBindGroupLayout({
       label: 'morph-geometry',
       entries: [
-        { binding: 0, visibility: COMPUTE_STAGE, buffer: { type: 'read-only-storage' } },
-        { binding: 1, visibility: COMPUTE_STAGE, buffer: { type: 'read-only-storage' } },
-        { binding: 2, visibility: COMPUTE_STAGE, buffer: { type: 'storage' } },
+        bglBuf(0, STAGE_C, 'read-only-storage'),
+        bglBuf(1, STAGE_C, 'read-only-storage'),
+        bglBuf(2, STAGE_C, 'storage'),
       ],
     });
     if (!layout.ok) return this.unavailable(input, layout.error);

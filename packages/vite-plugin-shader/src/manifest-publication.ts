@@ -44,16 +44,17 @@ function createFactTable() {
   };
 }
 
+function readFact<T>(table: readonly T[], index: unknown, message: string): T {
+  if (!Number.isSafeInteger(index) || Number(index) < 0 || Number(index) >= table.length)
+    throw new Error(message);
+  return table[Number(index)] as T;
+}
+
 /** Reflection identity is separate from the shared resource ABI and entry-read facts. */
 function createReflectionTable(entryPoints: ReturnType<typeof createFactTable>) {
   const rows = createFactTable();
   const bindings = createFactTable();
   const selected = new WeakMap<object, number>();
-  const read = (table: readonly unknown[], index: unknown): unknown => {
-    if (!Number.isSafeInteger(index) || Number(index) < 0 || Number(index) >= table.length)
-      throw new Error('Invalid shader reflection fact reference');
-    return table[Number(index)];
-  };
   return {
     values: rows.values,
     bindings: bindings.values,
@@ -79,11 +80,23 @@ function createReflectionTable(entryPoints: ReturnType<typeof createFactTable>) 
           ? reads
           : entryPointsIndex === undefined
             ? undefined
-            : read(owner.entryPoints, entryPointsIndex);
+            : readFact(
+                owner.entryPoints,
+                entryPointsIndex,
+                'Invalid shader reflection fact reference',
+              );
       const index = rows.index({
         ...metadata,
         bindingIndices: globals.map((binding) =>
-          bindings.index(owner === undefined ? binding : read(owner.reflectionBindings, binding)),
+          bindings.index(
+            owner === undefined
+              ? binding
+              : readFact(
+                  owner.reflectionBindings,
+                  binding,
+                  'Invalid shader reflection fact reference',
+                ),
+          ),
         ),
         ...(selectedReads === undefined
           ? {}
@@ -95,11 +108,7 @@ function createReflectionTable(entryPoints: ReturnType<typeof createFactTable>) 
   };
 }
 
-/** One build publication owns source fragments and ABI facts across admitted results. */
-export function createShaderManifestPublisher(
-  sourceFragments?: ReadonlyMap<string, readonly string[]>,
-) {
-  const digests = new Map<string, string>();
+function createPublicationTables() {
   const fragments: string[] = [];
   const fragmentIndex = new Map<string, number>();
   const fragmentDigests: Buffer[] = [];
@@ -107,6 +116,46 @@ export function createShaderManifestPublisher(
   const receipts = createFactTable();
   const entryPoints = createFactTable();
   const reflections = createReflectionTable(entryPoints);
+  return {
+    sources,
+    receipts,
+    entryPoints,
+    reflections,
+    fragmentDigests,
+    internFragment(fragment: string, ownAndHash = false): number {
+      let index = fragmentIndex.get(fragment);
+      if (index === undefined) {
+        index = fragments.length;
+        // Split slices must not retain an otherwise released complete module.
+        const stored = ownAndHash ? Buffer.from(fragment, 'utf16le').toString('utf16le') : fragment;
+        fragments.push(stored);
+        fragmentIndex.set(stored, index);
+        if (ownAndHash) fragmentDigests.push(createHash('sha256').update(fragment).digest());
+      }
+      return index;
+    },
+    finish<E, M>(entries: E[], materialShaders: M[]) {
+      return {
+        schemaVersion: SHADER_MANIFEST_PUBLICATION_VERSION,
+        receipts: receipts.values,
+        entryPoints: entryPoints.values,
+        reflections: reflections.values,
+        reflectionBindings: reflections.bindings,
+        fragments,
+        sources,
+        entries,
+        materialShaders,
+      };
+    },
+  };
+}
+
+/** One build publication owns source fragments and ABI facts across admitted results. */
+export function createShaderManifestPublisher(
+  sourceFragments?: ReadonlyMap<string, readonly string[]>,
+) {
+  const digests = new Map<string, string>();
+  const tables = createPublicationTables();
   const sourceDigest = (source: string, owner: string): string => {
     if (!source || /^\.?\/[^\n]+\.composed\.wgsl$/i.test(source)) {
       throw new Error(`Shader manifest requires composed WGSL bytes: ${owner}=${source}`);
@@ -125,60 +174,40 @@ export function createShaderManifestPublisher(
         .map((part, index) => part + (index + 1 < parts.length ? '\n\n' : ''))
         .filter(Boolean);
     }
-    const indices = blocks.map((fragment) => {
-      let index = fragmentIndex.get(fragment);
-      if (index === undefined) {
-        index = fragments.length;
-        // Split slices must not retain an otherwise released complete module.
-        const owned = Buffer.from(fragment, 'utf16le').toString('utf16le');
-        fragments.push(owned);
-        fragmentIndex.set(owned, index);
-        fragmentDigests.push(createHash('sha256').update(fragment).digest());
-      }
-      return index;
-    });
+    const indices = blocks.map((fragment) => tables.internFragment(fragment, true));
     const digest = createHash('sha256')
-      .update(shaderSourceDigestInput(indices.map((index) => fragmentDigests[index] as Buffer)))
+      .update(
+        shaderSourceDigestInput(indices.map((index) => tables.fragmentDigests[index] as Buffer)),
+      )
       .digest('hex');
     digests.set(contentKey, digest);
-    sources[digest] = indices;
+    tables.sources[digest] = indices;
     return digest;
   };
-  const entry = <E extends ShaderEntry>(
-    { wgsl, entryPoints: reads, reflection, ...metadata }: E,
+  const projectRow = <T extends Record<string, unknown>>(
+    metadata: T,
+    source: string,
     owner: string,
+    reads: unknown,
+    reflection: unknown,
+    receipt?: unknown,
   ) => ({
     ...metadata,
-    ...(reads === undefined ? {} : { entryPointsIndex: entryPoints.index(reads) }),
-    ...(reflection === undefined ? {} : { reflectionIndex: reflections.index(reflection) }),
-    sourceDigest: sourceDigest(wgsl, owner),
-  });
-  const variant = <M extends MaterialVariant>(
-    { composedWgsl, receipt, entryPoints: reads, reflection, ...entry }: M,
-    owner: string,
-  ) => ({
-    ...entry,
-    ...(receipt === undefined ? {} : { receiptIndex: receipts.index(receipt) }),
-    ...(reads === undefined ? {} : { entryPointsIndex: entryPoints.index(reads) }),
-    ...(reflection === undefined ? {} : { reflectionIndex: reflections.index(reflection) }),
-    sourceDigest: sourceDigest(composedWgsl, owner),
+    ...(receipt === undefined ? {} : { receiptIndex: tables.receipts.index(receipt) }),
+    ...(reads === undefined ? {} : { entryPointsIndex: tables.entryPoints.index(reads) }),
+    ...(reflection === undefined ? {} : { reflectionIndex: tables.reflections.index(reflection) }),
+    sourceDigest: sourceDigest(source, owner),
   });
   return {
-    entry,
-    variant,
-    finish<E, M>(entries: E[], materialShaders: M[]) {
-      return {
-        schemaVersion: SHADER_MANIFEST_PUBLICATION_VERSION,
-        receipts: receipts.values,
-        entryPoints: entryPoints.values,
-        reflections: reflections.values,
-        reflectionBindings: reflections.bindings,
-        fragments,
-        sources,
-        entries,
-        materialShaders,
-      };
-    },
+    entry: <E extends ShaderEntry>(
+      { wgsl, entryPoints, reflection, ...metadata }: E,
+      owner: string,
+    ) => projectRow(metadata, wgsl, owner, entryPoints, reflection),
+    variant: <M extends MaterialVariant>(
+      { composedWgsl, receipt, entryPoints, reflection, ...metadata }: M,
+      owner: string,
+    ) => projectRow(metadata, composedWgsl, owner, entryPoints, reflection, receipt),
+    finish: tables.finish,
   };
 }
 
@@ -219,60 +248,49 @@ export function mergeShaderManifestPublications(
     authored.schemaVersion !== SHADER_MANIFEST_PUBLICATION_VERSION
   )
     throw new Error('Shader publication versions must match');
-  const fragments: string[] = [];
-  const fragmentIndices = new Map<string, number>();
-  const sources: Record<string, number[]> = {};
-  const receipts = createFactTable();
-  const entryPoints = createFactTable();
-  const reflections = createReflectionTable(entryPoints);
+  const tables = createPublicationTables();
   const project = <T extends Record<string, unknown>>(row: T, owner: Published): T => {
     const digest = row.sourceDigest;
     if (typeof digest !== 'string') throw new Error('Shader row has no source digest');
-    if (!Object.hasOwn(sources, digest)) {
+    if (!Object.hasOwn(tables.sources, digest)) {
       const indices = Object.hasOwn(owner.sources, digest) ? owner.sources[digest] : undefined;
       if (indices === undefined) throw new Error(`Shader source is missing: ${digest}`);
-      sources[digest] = indices.map((index) => {
+      tables.sources[digest] = indices.map((index) => {
         const fragment = owner.fragments[index];
         if (fragment === undefined) throw new Error(`Shader fragment is missing: ${digest}`);
-        let outputIndex = fragmentIndices.get(fragment);
-        if (outputIndex === undefined) {
-          outputIndex = fragments.length;
-          fragments.push(fragment);
-          fragmentIndices.set(fragment, outputIndex);
-        }
-        return outputIndex;
+        return tables.internFragment(fragment);
       });
     }
     const remap = (
-      key: 'receiptIndex' | 'entryPointsIndex' | 'reflectionIndex',
+      key: 'receiptIndex' | 'entryPointsIndex',
       table: unknown[],
       output: ReturnType<typeof createFactTable>,
     ) => {
       if (!Object.hasOwn(row, key)) return {};
-      const index = row[key];
-      if (!Number.isSafeInteger(index) || Number(index) < 0 || table[Number(index)] === undefined)
-        throw new Error(`Shader ${key} reference is missing`);
-      return { [key]: output.index(table[Number(index)]) };
+      const value = readFact(table, row[key], `Shader ${key} reference is missing`);
+      if (value === undefined) throw new Error(`Shader ${key} reference is missing`);
+      return { [key]: output.index(value) };
     };
-    if (
-      Object.hasOwn(row, 'reflectionIndex') &&
-      (!Number.isSafeInteger(row.reflectionIndex) ||
-        Number(row.reflectionIndex) < 0 ||
-        Number(row.reflectionIndex) >= owner.reflections.length)
-    )
-      throw new Error('Shader reflectionIndex reference is missing');
     return {
       ...row,
-      ...remap('receiptIndex', owner.receipts, receipts),
-      ...remap('entryPointsIndex', owner.entryPoints, entryPoints),
-      ...(row.reflectionIndex === undefined
-        ? {}
-        : {
-            reflectionIndex: reflections.index(
-              owner.reflections[Number(row.reflectionIndex)],
+      ...remap('receiptIndex', owner.receipts, tables.receipts),
+      ...remap('entryPointsIndex', owner.entryPoints, tables.entryPoints),
+      ...(Object.hasOwn(row, 'reflectionIndex') && row.reflectionIndex !== undefined
+        ? {
+            reflectionIndex: tables.reflections.index(
+              readFact(
+                owner.reflections,
+                row.reflectionIndex,
+                'Shader reflectionIndex reference is missing',
+              ),
               owner,
             ),
-          }),
+          }
+        : Object.hasOwn(row, 'reflectionIndex')
+          ? (() => {
+              throw new Error('Shader reflectionIndex reference is missing');
+            })()
+          : {}),
     };
   };
   const material = (row: Published['materialShaders'][number], owner: Published) => ({
@@ -304,15 +322,5 @@ export function mergeShaderManifestPublications(
   ];
   // Same field order as publishShaderManifest: a build that merges packaged
   // engine inputs publishes the bytes a full source compile would.
-  return {
-    schemaVersion: SHADER_MANIFEST_PUBLICATION_VERSION,
-    receipts: receipts.values,
-    entryPoints: entryPoints.values,
-    reflections: reflections.values,
-    reflectionBindings: reflections.bindings,
-    fragments,
-    sources,
-    entries,
-    materialShaders,
-  };
+  return tables.finish(entries, materialShaders);
 }

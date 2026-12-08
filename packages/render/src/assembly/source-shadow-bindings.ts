@@ -38,11 +38,10 @@ import { recordContext } from '../world/view-record-context';
 import type { ViewSettlementOwner } from '../world/view-settlement';
 
 function invalid(expected: string): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
+  return RhiError.invalidDescriptor(
     expected,
-    hint: 'prepare the actual Source shadow consumers before accepting',
-  });
+    'prepare the actual Source shadow consumers before accepting',
+  );
 }
 
 /** Reuses actual shadow factories and View command owners; no shadow update, compute or raster. */

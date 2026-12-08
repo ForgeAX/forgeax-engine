@@ -6,7 +6,7 @@ import {
 } from '../../../../render/src/assets/asset-decoders';
 import { defineAssetKind } from '../../asset-kind';
 import type { AssetRegistry } from '../../asset-registry';
-import { pluginAssetDecoder } from '../../loaders/plugin';
+import { pluginAssetDecoder } from '../../loaders/contributions';
 
 export const runtimePackDecoders = [
   meshAssetContribution,

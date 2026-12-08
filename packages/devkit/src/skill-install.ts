@@ -11,7 +11,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
-import { isFilesystemPathWithin, isMissingPathError } from './filesystem-path.js';
+import { isFilesystemPathWithin, isMissingPathError, sortedFilePaths } from './filesystem-path.js';
 import { commandError, readProjectFacts } from './project.js';
 import type { SdkContext, SdkSkill } from './sdk.js';
 import type { CommandResult, ProjectCommandOptions } from './types.js';
@@ -66,32 +66,25 @@ async function pathKind(path: string): Promise<'missing' | 'directory' | 'file' 
   }
 }
 
-async function filesUnder(directory: string): Promise<readonly string[]> {
-  const files: string[] = [];
-  for (const name of (await readdir(directory)).sort()) {
-    const path = resolve(directory, name);
-    const info = await lstat(path);
-    if (info.isSymbolicLink()) throw new Error(`skill-source-symlink: ${path}`);
-    if (info.isDirectory()) files.push(...(await filesUnder(path)));
-    else if (info.isFile()) files.push(path);
-  }
-  return files;
+function skillSourceFiles(root: string): Promise<string[]> {
+  return sortedFilePaths(root, {
+    rejectSymlink: (path) => new Error(`skill-source-symlink: ${path}`),
+  });
 }
 
 async function skillRow(sourceRoot: string, id: string): Promise<SdkSkill> {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) throw new Error(`skill-id-invalid: ${id}`);
   const root = resolve(sourceRoot, id);
   if ((await pathKind(root)) !== 'directory') throw new Error(`skill-source-invalid: ${id}`);
-  if ((await pathKind(resolve(root, 'SKILL.md'))) !== 'file') {
+  if ((await pathKind(resolve(root, 'SKILL.md'))) !== 'file')
     throw new Error(`skill-entry-missing: ${id}/SKILL.md`);
-  }
-  const files = await filesUnder(root);
+  const files = await skillSourceFiles(root);
   return {
     id,
     root: `skills/${id}`,
     fileCount: files.length,
     byteCount: (
-      await Promise.all(files.map(async (path) => (await readFile(path)).byteLength))
+      await Promise.all(files.map(async (path) => (await readFile(resolve(root, path))).byteLength))
     ).reduce((sum, bytes) => sum + bytes, 0),
   };
 }
@@ -109,16 +102,13 @@ async function discoverProjectSkills(root: string): Promise<readonly SdkSkill[]>
 }
 
 async function sameFiles(leftRoot: string, rightRoot: string): Promise<boolean> {
-  const left = await filesUnder(leftRoot);
-  const right = await filesUnder(rightRoot);
-  const leftNames = left.map((path) => slash(relative(leftRoot, path)));
-  const rightNames = right.map((path) => slash(relative(rightRoot, path)));
-  if (JSON.stringify(leftNames) !== JSON.stringify(rightNames)) return false;
-  for (let index = 0; index < left.length; index += 1) {
-    const leftPath = left[index];
-    const rightPath = right[index];
-    if (leftPath === undefined || rightPath === undefined) return false;
-    if (!(await readFile(leftPath)).equals(await readFile(rightPath))) return false;
+  const left = await skillSourceFiles(leftRoot);
+  const right = await skillSourceFiles(rightRoot);
+  if (left.length !== right.length || left.some((name, index) => name !== right[index]))
+    return false;
+  for (const name of left) {
+    if (!(await readFile(resolve(leftRoot, name))).equals(await readFile(resolve(rightRoot, name))))
+      return false;
   }
   return true;
 }
@@ -132,23 +122,20 @@ export async function copySdkSkills(sdk: SdkContext, projectRoot: string): Promi
     if (
       !isFilesystemPathWithin(sdk.root, source, false) ||
       !isFilesystemPathWithin(projectRoot, destination, false)
-    ) {
+    )
       throw new Error(`sdk-skill-path-invalid: ${skill.id}`);
-    }
     const actual = await skillRow(resolve(sdk.root, 'skills'), skill.id);
     if (
       actual.root !== skill.root ||
       actual.fileCount !== skill.fileCount ||
       actual.byteCount !== skill.byteCount
-    ) {
+    )
       throw new Error(`sdk-skill-manifest-drift: ${skill.id}`);
-    }
     const kind = await pathKind(destination);
     if (kind === 'missing') {
       copies.push({ source, destination });
-    } else if (kind !== 'directory' || !(await sameFiles(source, destination))) {
+    } else if (kind !== 'directory' || !(await sameFiles(source, destination)))
       throw new Error(`project-skill-source-conflict: ${skill.id}`);
-    }
   }
   const created: string[] = [];
   try {
@@ -224,9 +211,8 @@ async function removeEmptyDirectory(path: string): Promise<void> {
       typeof cause === 'object' &&
       'code' in cause &&
       (cause.code === 'ENOENT' || cause.code === 'ENOTEMPTY' || cause.code === 'EEXIST')
-    ) {
+    )
       return;
-    }
     throw cause;
   }
 }
@@ -252,14 +238,12 @@ export async function installedProjectSkillDirectories(root: string): Promise<re
     manifest.schemaVersion !== '1.0.0' ||
     manifest.sourceRoot !== 'skills' ||
     !Array.isArray(manifest.skills)
-  ) {
+  )
     throw new Error('skill-install-manifest-drift');
-  }
   const directories: string[] = [];
   for (const skill of manifest.skills) {
-    if (!/^[a-z0-9][a-z0-9-]*$/.test(skill.id) || skill.root !== `skills/${skill.id}`) {
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(skill.id) || skill.root !== `skills/${skill.id}`)
       throw new Error('skill-install-manifest-drift');
-    }
     if ((await pathKind(resolve(root, skill.root))) !== 'directory') continue;
     directories.push(skill.root);
     for (const mountRoot of PROJECT_SKILL_MOUNT_ROOTS) {
@@ -396,9 +380,8 @@ export async function verifyProjectSkills(root: string): Promise<SkillInstallRep
     JSON.stringify(manifest.skills) !== JSON.stringify(skills) ||
     JSON.stringify(manifest.mounts.map((mount) => mount.root)) !==
       JSON.stringify(PROJECT_SKILL_MOUNT_ROOTS)
-  ) {
+  )
     throw new Error('skill-install-manifest-drift');
-  }
   for (const [index, mount] of skillMounts(projectRoot, ids).entries()) {
     const declared = manifest.mounts[index];
     if (declared === undefined || JSON.stringify(declared.skills) !== JSON.stringify(ids))

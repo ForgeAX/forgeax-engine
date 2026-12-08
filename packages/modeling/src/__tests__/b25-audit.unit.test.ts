@@ -1,16 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import {
-  CREASE_INFINITE,
-  flagSharpness,
-  markCrease,
-  mergeFlags,
-  setFlag,
-  withCrease,
-} from '../crease';
+import { CREASE_INFINITE, flagSharpness, mergeFlags, setFlag, withCrease } from '../crease';
 import { smoothAcross } from '../finish';
 import { EDGE_SEAM, EDGE_SHARP, EditMesh } from '../mesh';
 import { model } from '../model';
-import type { OpDiagnostic } from '../ops';
 import { sel } from '../selectors';
 import { subdivisionLimit } from '../subd-limit';
 import { subdivide } from '../subdivide';
@@ -264,19 +256,16 @@ describe('B25 audit A5: finite sharpness on an open boundary is reported', () =>
     const mesh = m.editMesh;
     mesh.removeFace(mesh.faces()[0] as number);
     const open = mesh.edges().filter((e) => mesh.isBoundaryEdge(e));
-    const diagnostics: OpDiagnostic[] = [];
-    const r = markCrease(mesh, mesh.edges(), 0.5, diagnostics);
-    expect(r.ok).toBe(true);
-    const warn = diagnostics.filter((d) => d.message.includes('open-boundary'));
+    const r = m.markCrease(sel.edges.all(), 0.5);
+    expect(r.status).toBe('ok');
+    const warn = r.diagnostics?.filter((d) => d.message.includes('open-boundary')) ?? [];
     expect(warn.length).toBe(1);
-    expect((warn[0] as OpDiagnostic).detail).toEqual({
+    expect(warn[0]?.detail).toEqual({
       sharpness: 0.5,
       boundaryEdges: open.length,
     });
-    const quiet: OpDiagnostic[] = [];
-    markCrease(mesh, mesh.edges(), Infinity, quiet);
-    markCrease(mesh, mesh.edges(), CREASE_INFINITE, quiet);
-    expect(quiet).toEqual([]);
+    expect(m.markCrease(sel.edges.all(), Infinity).diagnostics ?? []).toEqual([]);
+    expect(m.markCrease(sel.edges.all(), CREASE_INFINITE).diagnostics ?? []).toEqual([]);
   });
 });
 

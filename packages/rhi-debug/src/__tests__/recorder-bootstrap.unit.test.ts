@@ -18,6 +18,7 @@ import { decodeTape } from '../protocol/codec';
 import { type DebugRhiInstance, wrap } from '../recorder';
 import { assembleTape } from '../recorder/assemble';
 import { RecorderBootstrap } from '../recorder/bootstrap';
+import { recordedFrame } from './recorded-frame.fixture';
 
 // ---------------------------------------------------------------
 // Minimal Result helpers
@@ -163,9 +164,9 @@ describe('B1: _realDevice RAW_DEVICE_MAP contract (M4 fix-up)', () => {
     proxyDevice.queue.writeBuffer(buf, 0, new Uint8Array([1, 2, 3, 4]));
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     expect(tape).toBeDefined();
-    expect(tape).toHaveProperty('formatVersion');
+    expect(assembleTape(debugInst).unwrap().tape.header.formatVersion).toBe(7);
     // Self-contained: no dangling handleIds.
     expect(tape).not.toHaveProperty('code');
 
@@ -248,7 +249,7 @@ describe('B1: getTape inFrameHandleIds backward-refs (fix 2)', () => {
     proxyDevice.queue.writeBuffer(buf, 0, new Uint8Array([1]));
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     expect(tape).toBeDefined();
     expect(tape).not.toHaveProperty('code');
 
@@ -295,7 +296,7 @@ describe('B1: getTape inFrameHandleIds backward-refs (fix 2)', () => {
     expect(bgRes.ok).toBe(true);
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     expect(tape).toBeDefined();
     // Must NOT be an unstructured error (tape-invalid before the fix).
     expect(tape).not.toHaveProperty('code');
@@ -390,7 +391,7 @@ describe('recorder bootstrap lifetime', () => {
     proxyDevice.destroyBuffer(buffer);
     debugInst.onFrameEnd();
     expect(debugInst.bootstrapCreatesSize()).toBe(1);
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     expect(tape).not.toHaveProperty('code');
     expect(tape.events.map((event: any) => event.kind)).toEqual([
       'createBuffer',
@@ -417,7 +418,7 @@ describe('recorder bootstrap lifetime', () => {
     collect(layout);
     collect(pipelineLayout);
     debugInst.onFrameEnd();
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     expect(tape).not.toHaveProperty('code');
     expect(tape.events.map((event: any) => event.kind)).toEqual([
       'createBindGroupLayout',
@@ -426,6 +427,28 @@ describe('recorder bootstrap lifetime', () => {
     ]);
     debugInst.releaseTape();
     expect(debugInst.bootstrapCreatesSize()).toBe(0);
+  });
+
+  it('keeps diagnostic labels without retaining a resource just because its handle is mentioned', async () => {
+    const { debugInst, proxyDevice } = await bootstrapWithRealDevice();
+    proxyDevice.createBuffer({ size: 32, usage: 0x28 });
+    const resource = debugInst.bootstrapEvents()[0];
+    if (resource?.kind !== 'createBuffer') throw Error('missing bootstrap buffer');
+    debugInst.arm(1);
+    debugInst.pushExternalEvent(resource);
+    debugInst.pushExternalEvent({
+      kind: 'createCommandEncoder',
+      cmdHandleId: 'encoder:label-test',
+    });
+    debugInst.pushExternalEvent({
+      kind: 'insertDebugMarker',
+      cmdHandleId: 'encoder:label-test',
+      markerLabel: resource.handleId,
+    });
+    debugInst.onFrameEnd();
+    const tape = assembleTape(debugInst).unwrap().tape;
+    expect(tape.events).toContainEqual(expect.objectContaining({ markerLabel: resource.handleId }));
+    expect(tape.bootstrap.map((entry) => entry.handleId)).not.toContain(resource.handleId);
   });
 
   it('does not inspect unrelated recipes when an unreferenced buffer is destroyed', async () => {
@@ -446,6 +469,28 @@ describe('recorder bootstrap lifetime', () => {
     proxyDevice.destroyBuffer(buffer);
     expect(reads).toBe(0);
     expect(debugInst.bootstrapCreatesSize()).toBe(128);
+  });
+
+  it('assembles a capture without revisiting unrelated live recipes', async () => {
+    const { debugInst, proxyDevice } = await bootstrapWithRealDevice();
+    let reads = 0;
+    const unrelated = {};
+    debugInst.pushExternalCreateEvent(unrelated, 'sampler', {
+      get kind() {
+        reads++;
+        return 'createSampler' as const;
+      },
+      handleId: '',
+      desc: {},
+    });
+    const buffer = proxyDevice.createBuffer({ size: 64, usage: 16 }).value;
+    debugInst.arm(1);
+    proxyDevice.queue.writeBuffer(buffer, 0, new Uint8Array([1, 2, 3, 4]));
+    debugInst.onFrameEnd();
+    reads = 0;
+    const captured = assembleTape(debugInst).unwrap();
+    expect(captured.tape.bootstrap.map((entry) => entry.kind)).toEqual(['buffer']);
+    expect(reads).toBe(0);
   });
 
   it('isolates finalization from the lost device generation', async () => {
@@ -503,7 +548,7 @@ describe('recorder bootstrap lifetime', () => {
     debugInst.arm(1);
     debugInst.pushExternalCreateEvent({}, 'sampler', event);
     debugInst.onFrameEnd();
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     event.desc.label = 'later';
     expect(tape.events[0].desc.label).toBe('first');
   });
@@ -543,7 +588,7 @@ describe('recorder bootstrap lifetime', () => {
     encoder.beginRenderPass(descriptor).end();
     encoder.finish();
     debugInst.onFrameEnd();
-    const tape = debugInst.getTape() as any;
+    const tape = recordedFrame(debugInst) as any;
     expect(tape).not.toHaveProperty('code');
     const event = tape.events.find((entry: any) => entry.kind === 'beginRenderPass');
     expect(event.desc.colorAttachments).toEqual([
@@ -562,10 +607,14 @@ describe('recorder bootstrap lifetime', () => {
     expect(event.colorAttachmentResolveTargetHandleIds).toEqual([viewIds[1]]);
     expect(event.depthStencilViewHandleId).toBe(viewIds[2]);
     expect(beginRenderPass).toHaveBeenCalledWith(descriptor);
+    const captured = assembleTape(debugInst).unwrap();
     clearValue.r = 0.9;
     expect(event.desc.colorAttachments[0].clearValue.r).toBe(0.1);
-    const encoded = assembleTape(debugInst);
-    expect(encoded.ok).toBe(true);
-    if (encoded.ok) expect(decodeTape(encoded.value.bytes).ok).toBe(true);
+    const capturedPass = decodeTape(captured.bytes)
+      .unwrap()
+      .events.find((entry) => entry.kind === 'beginRenderPass');
+    expect(capturedPass?.desc.colorAttachments).toEqual([
+      { clearValue: { ...clearValue, r: 0.1 }, loadOp: 'clear', storeOp: 'store' },
+    ]);
   });
 });

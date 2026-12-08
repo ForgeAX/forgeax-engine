@@ -22,7 +22,9 @@ it('queries sparse face tag words without materializing every live face', () => 
   mesh.removeFace(expected[0] as number);
   expect(selected.resolve(mesh).unwrap()).toEqual(expected.slice(1));
   m.box({ size: [1, 1, 1], center: [100, 0, 0], tag: 'other' });
-  expect(selected.resolve(mesh).unwrap()).toEqual(expected.slice(1));
+  const afterBox = selected.resolve(mesh).unwrap();
+  expect(afterBox).toEqual(mesh.faces().filter((face) => mesh.hasTag(face, 35)));
+  expect(afterBox).toHaveLength(expected.length - 1);
   m.tag(sel.tag('other'), 'part-35');
   expect(selected.resolve(mesh).unwrap()).toEqual(
     mesh.faces().filter((face) => mesh.hasTag(face, 35)),

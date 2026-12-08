@@ -2,9 +2,10 @@ import type { RendererOptions } from '@forgeax/engine-render';
 import {
   loadRhiPack as loadRenderRhiPack,
   type RhiBackendPack,
-} from '@forgeax/engine-render/internal/construct-renderer';
+} from '@forgeax/engine-render/internal/backend-contract';
 import { RhiError } from '@forgeax/engine-rhi';
 import * as rhiWebgpu from '@forgeax/engine-rhi-webgpu';
+import { isAndroidBrowserHost, resolveAndroidBrowserBackend } from './android-backend-policy';
 
 /** Runtime preserves module instrumentation fallback over the Render helper. */
 export function loadRhiPack(
@@ -47,14 +48,23 @@ export async function loadBackendPack(
     preference !== 'webgl2' &&
     (nativeAvailable || preference === 'webgpu')
   ) {
-    return {
-      ok: true,
-      kind: 'webgpu',
-      value: loadRhiPack(
-        rhiWebgpu as unknown as Record<string, unknown>,
-        options?.rhiInstrumentation,
-      ),
-    };
+    let allowWebGpu = true;
+    if (preference === 'auto' && nativeAvailable && isAndroidBrowserHost()) {
+      const resolution = await resolveAndroidBrowserBackend({
+        policy: options?.androidBackendPolicy ?? 'permissive',
+      });
+      allowWebGpu = resolution.backend === 'webgpu';
+    }
+    if (allowWebGpu) {
+      return {
+        ok: true,
+        kind: 'webgpu',
+        value: loadRhiPack(
+          rhiWebgpu as unknown as Record<string, unknown>,
+          options?.rhiInstrumentation,
+        ),
+      };
+    }
   }
   try {
     const mod = (await import('@forgeax/engine-rhi-wgpu')) as Record<string, unknown>;
@@ -64,11 +74,10 @@ export async function loadBackendPack(
     return {
       ok: false,
       kind: 'wgpu-webgl2',
-      error: new RhiError({
-        code: 'rhi-not-available',
-        expected: 'a usable wgpu/WebGL2 backend is available',
-        hint: `failed to load wgpu backend: ${String(cause)}`,
-      }),
+      error: RhiError.unavailable(
+        'a usable wgpu/WebGL2 backend is available',
+        `failed to load wgpu backend: ${String(cause)}`,
+      ),
     };
   }
 }

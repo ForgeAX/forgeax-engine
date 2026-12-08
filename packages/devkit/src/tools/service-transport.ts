@@ -36,9 +36,8 @@ function parseRequest(value: unknown): ServiceWireRequest {
     typeof request.descriptorDigest !== 'string' ||
     typeof request.recipeDigest !== 'string' ||
     request.args === undefined
-  ) {
+  )
     throw new Error('request is missing descriptorDigest, recipeDigest, or args');
-  }
   return {
     descriptorDigest: request.descriptorDigest,
     recipeDigest: request.recipeDigest,

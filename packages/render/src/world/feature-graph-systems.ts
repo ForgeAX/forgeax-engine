@@ -1,4 +1,4 @@
-import { defineResource, defineSystem, type World } from '@forgeax/engine-ecs';
+import { defineResource, type World } from '@forgeax/engine-ecs';
 import {
   type CompiledRenderGraph,
   type CompiledRenderGraphInfo,
@@ -10,7 +10,7 @@ import {
   sharedFeatureHoistedPlans,
 } from '../assembly/feature-frame-graph';
 import { RenderFeatureStageFailedError } from '../errors/render';
-import type { RenderFeatureGraphReceipt } from '../features/graph-receipt';
+import type { RenderFeatureGraphReceipt } from '../features/graphics-projection';
 import {
   encodeSharedFrameCommands,
   type SharedFeatureCommandFrame,
@@ -29,7 +29,6 @@ import {
   RenderEncoderOpenOrder,
   RenderFeatureGraphCompileOrder,
   RenderFeatureGraphRetireOrder,
-  RenderGraphCompileOrder,
   RenderSubmissionRetireOrder,
 } from '../system-order';
 import type { WaterFluidGraphFrame } from '../water/fluid-graph';
@@ -39,6 +38,7 @@ import { renderFrameEncoder } from './record-systems';
 
 import { RenderCleanup, RenderRecord, renderSubmission } from './render-world';
 import { retireAfterSubmission } from './submission-systems';
+import { addSimpleSystem } from './view-field';
 import { recordContext } from './view-record-context';
 
 export const RENDER_FEATURE_GRAPH_COMPILE_SYSTEM = 'render-feature-graph-compile';
@@ -381,77 +381,61 @@ export function encodeSharedFeatureGraph(
 
 export function registerFeatureGraphSystems(world: World): void {
   sharedOwner(world);
-  world
-    .addSystem(
-      RenderRecord,
-      defineSystem({
-        sets: [RenderFeatureGraphCompileOrder],
-        commands: 'none',
-        name: RENDER_FEATURE_GRAPH_COMPILE_SYSTEM,
-        after: [RenderEncoderOpenOrder],
-        before: [RenderGraphCompileOrder],
-        queries: [],
-        fn: (world) => {
-          const state = sharedGraphOf(world);
-          if (state === undefined || renderFrameEncoder(world).kind !== 'open') return;
-          state.outcome = compileSharedGraph(world, state);
+  addSimpleSystem(world, RenderRecord, {
+    set: RenderFeatureGraphCompileOrder,
+    name: RENDER_FEATURE_GRAPH_COMPILE_SYSTEM,
+    after: [RenderEncoderOpenOrder],
+    fn: (world) => {
+      const state = sharedGraphOf(world);
+      if (state === undefined || renderFrameEncoder(world).kind !== 'open') return;
+      state.outcome = compileSharedGraph(world, state);
+    },
+  });
+  addSimpleSystem(world, RenderCleanup, {
+    set: RenderFeatureGraphRetireOrder,
+    name: RENDER_FEATURE_GRAPH_RETIRE_SYSTEM,
+    before: [RenderSubmissionRetireOrder],
+    fn: (world) => {
+      const state = sharedGraphOf(world);
+      world.removeResource(SharedFeatureGraph);
+      const outcome = state?.outcome;
+      if (state === undefined || outcome?.ok !== true) return;
+      if (outcome.receipt.kind !== 'compiled') {
+        const history = sharedOwner(world);
+        if (
+          renderSubmission(world).accepted &&
+          (outcome.receipt.kind === 'empty' || state.encoding.kind === 'encoded')
+        )
+          retireHistory(world, history);
+        return;
+      }
+      const graph = outcome.receipt.graph;
+      if (state.encoding.kind !== 'encoded') {
+        void graph.retire();
+        return;
+      }
+      const history = sharedOwner(world);
+      const previous = history.current;
+      const accepted = renderSubmission(world).accepted;
+      if (accepted) {
+        graph.commitExecution();
+        history.current = {
+          graph,
+          generation: state.generation,
+          queue: state.queue,
+          owner: state.internals.featureHost,
+          frame: state.frame,
+        };
+      } else graph.discardExecution();
+      const retired = accepted ? previous?.graph : graph;
+      if (retired === undefined) return;
+      retireAfterSubmission(world, {
+        generation: accepted && previous !== undefined ? previous.generation : state.generation,
+        queue: accepted && previous !== undefined ? previous.queue : state.queue,
+        release: () => {
+          void retired.retire();
         },
-      }),
-    )
-    .unwrap();
-  world
-    .addSystem(
-      RenderCleanup,
-      defineSystem({
-        sets: [RenderFeatureGraphRetireOrder],
-        commands: 'none',
-        name: RENDER_FEATURE_GRAPH_RETIRE_SYSTEM,
-        before: [RenderSubmissionRetireOrder],
-        queries: [],
-        fn: (world) => {
-          const state = sharedGraphOf(world);
-          world.removeResource(SharedFeatureGraph);
-          const outcome = state?.outcome;
-          if (state === undefined || outcome?.ok !== true) return;
-          if (outcome.receipt.kind !== 'compiled') {
-            const history = sharedOwner(world);
-            if (
-              renderSubmission(world).accepted &&
-              (outcome.receipt.kind === 'empty' || state.encoding.kind === 'encoded')
-            )
-              retireHistory(world, history);
-            return;
-          }
-          const graph = outcome.receipt.graph;
-          if (state.encoding.kind !== 'encoded') {
-            void graph.retire();
-            return;
-          }
-          const history = sharedOwner(world);
-          const previous = history.current;
-          const submission = renderSubmission(world);
-          const accepted = submission.accepted;
-          if (accepted) graph.commitExecution();
-          else graph.discardExecution();
-          if (accepted)
-            history.current = {
-              graph,
-              generation: state.generation,
-              queue: state.queue,
-              owner: state.internals.featureHost,
-              frame: state.frame,
-            };
-          const retired = accepted ? previous?.graph : graph;
-          if (retired === undefined) return;
-          retireAfterSubmission(world, {
-            generation: accepted && previous !== undefined ? previous.generation : state.generation,
-            queue: accepted && previous !== undefined ? previous.queue : state.queue,
-            release: () => {
-              void retired.retire();
-            },
-          });
-        },
-      }),
-    )
-    .unwrap();
+      });
+    },
+  });
 }

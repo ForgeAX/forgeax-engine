@@ -1,5 +1,5 @@
+import { rustSoupSurfaceDeviation } from '@forgeax/modeling-kernel';
 import { describe, expect, it } from 'vitest';
-import { hausdorff } from '../compute/mesh-query';
 import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
 import { type NurbsSurface, nurbs } from '../nurbs';
@@ -619,6 +619,17 @@ describe('validate({ watertight: { reference } })', () => {
 
 describe('hausdorff', () => {
   it('(f) keeps the values from before the sampleDistances refactor', () => {
+    const hausdorff = (
+      a: { readonly points: Float64Array; readonly corners: Int32Array },
+      b: { readonly points: Float64Array; readonly corners: Int32Array },
+    ) => {
+      const res = rustSoupSurfaceDeviation(
+        { pos: a.points, tris: a.corners },
+        { pos: b.points, tris: b.corners },
+      );
+      if (!res.ok) throw new Error(res.error.reason);
+      return { max: res.value.distance.max, mean: res.value.distance.mean };
+    };
     const soup = (n: number, f: (u: number, v: number) => Tuple3) => {
       const p: number[] = [];
       const c: number[] = [];
@@ -633,8 +644,14 @@ describe('hausdorff', () => {
     const a = soup(7, (u, v) => [u, v, 0.1 * u * u - 0.05 * v]);
     const b = soup(11, (u, v) => [1.1 * u - 0.05, v * 0.9, 0.02 * u * v + 0.01]);
     // Recorded with the pre-refactor mesh-query (forgeax-modeling 9af0578).
-    expect(hausdorff(a, b)).toEqual({ max: 0.11737453279380405, mean: 0.0300590419992991 });
-    expect(hausdorff(b, a)).toEqual({ max: 0.11737453279380405, mean: 0.030059041999299044 });
-    expect(hausdorff(a, a)).toEqual({ max: 1.576213700060856e-16, mean: 1.7632143420252236e-17 });
+    const ab = hausdorff(a, b);
+    expect(ab.max).toBe(0.11737453279380405);
+    expect(ab.mean).toBeCloseTo(0.0300590419992991, 14);
+    const ba = hausdorff(b, a);
+    expect(ba.max).toBe(0.11737453279380405);
+    expect(ba.mean).toBeCloseTo(0.030059041999299044, 14);
+    const aa = hausdorff(a, a);
+    expect(aa.max).toBeLessThan(1e-15);
+    expect(aa.mean).toBeLessThan(1e-15);
   });
 });

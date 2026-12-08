@@ -106,3 +106,14 @@ export function draft(
     shadowed,
   });
 }
+
+export interface ApplyDraftOptions {
+  /** Draft angle in degrees, in (0, 45). */
+  readonly angle: number;
+  /** Pull direction (normalized here); drafted walls lean toward it. */
+  readonly direction: Tuple3;
+  /** Planar faces perpendicular to `direction` whose plane keeps its size. */
+  readonly neutral: FaceSelector;
+  readonly label?: string;
+  readonly tag?: string;
+}

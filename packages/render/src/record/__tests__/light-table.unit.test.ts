@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { STANDARD_CLUSTER_TEST_ABI } from '../../__tests__/cluster-test-abi';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_STORAGE } from '../../gpu-usage';
 import type { DirectLightSnapshot } from '../../light-buffer-layout';
-import { LightTable } from '../light-table';
+import { LightTable } from '../frame-lighting';
 
 function point(x: number): DirectLightSnapshot {
   return {

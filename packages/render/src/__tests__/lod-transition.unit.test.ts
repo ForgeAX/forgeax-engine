@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { lodDraws } from '../scene/visibility/lod-selector';
 
 describe('adjacent LOD coverage', () => {
-  const levels = [{ screenCoverage: 0.5 }, { screenCoverage: 0.2 }];
+  const levels = [{ screenSize: 0.5 }, { screenSize: 0.2 }];
   const select = (height: number, ready = [true, true, true], width = 0.1) =>
     lodDraws({
       levels,
@@ -43,7 +43,7 @@ describe('adjacent LOD coverage', () => {
   it('bounds wide, tightly spaced transition bands to prevent triple coverage', () => {
     for (let height = 0.01; height < 1; height += 0.001) {
       const result = lodDraws({
-        levels: [{ screenCoverage: 0.5 }, { screenCoverage: 0.49 }, { screenCoverage: 0.48 }],
+        levels: [{ screenSize: 0.5 }, { screenSize: 0.49 }, { screenSize: 0.48 }],
         projectedHeight: height,
 
         hysteresis: 0.9,

@@ -419,3 +419,241 @@ ${surface}
     for (const buffer of buffers) buffer.destroy();
   }
 }, 120_000);
+
+it.each([
+  false,
+  true,
+])('applies shallow normals once from originalNormalWS without waves (additive=%s)', async (additive) => {
+  const compiler = await import(
+    /* @vite-ignore */ new URL('../../../shader-compiler/dist/index.mjs', import.meta.url).href
+  );
+  const imports = Object.fromEntries(
+    [
+      'water-waves',
+      'water-fluid',
+      'water-advanced-sampling',
+      'water-transition-continuity',
+      'tbn',
+    ].map((name) => {
+      const source = readFileSync(new URL(`../${name}.wgsl`, import.meta.url), 'utf8');
+      const path = /^#define_import_path\s+(\S+)/m.exec(source)?.[1];
+      if (path === undefined) throw new Error(`Missing production module identity: ${name}`);
+      return [path, source];
+    }),
+  );
+  imports['forgeax_material::water_deformation_v1'] = compiler.waterDeformationAbiSource();
+  const parameters = projectMaterialParameterSchema(
+    WATER_SURFACE_PARAMETERS,
+    'shallow-normal',
+    'cook',
+  ).unwrap();
+  imports['forgeax_material::parameters'] =
+    compiler.generateParameterModule(
+      parameters.filter((field) => !field.type.startsWith('texture')),
+      { sceneMaterialPrivate: true },
+    ) +
+    `
+@group(0) @binding(9) var waterShallowGridTexture:texture_2d<f32>;
+@group(0) @binding(10) var waterShallowNormalTexture:texture_2d<f32>;
+@group(0) @binding(11) var waterShallowFoamTexture:texture_2d<f32>;
+@group(0) @binding(12) var waterShallowMappingTexture:texture_2d<f32>;`;
+  imports['forgeax_view::common'] = `
+#define_import_path forgeax_view::common
+struct View { temporalProjection:vec4<f32> }
+var<private> view:View;`;
+  imports['forgeax_view::atmosphere'] = `
+#define_import_path forgeax_view::atmosphere
+#import forgeax_view::common::{View}
+fn view_distant_sky_light(view:View)->f32{return 1.0;}`;
+  const surfaceInterface = readFileSync(
+    new URL('../single-layer-water-surface_v1.wgsl', import.meta.url),
+    'utf8',
+  ).replace(/^#define_import_path[^\n]*\n/m, '');
+  const surface = readFileSync(new URL('../water-surface.wgsl', import.meta.url), 'utf8')
+    .replace(/^#define_import_path[^\n]*\n/m, '')
+    .replace(/^#import forgeax_material::single_layer_water_surface_v1[^\n]*\n/m, '');
+  const compiled = (
+    await compiler.compileShader(
+      `
+#import forgeax_material::parameters::{material}
+#import forgeax_view::common::{view}
+${surfaceInterface}
+${surface}
+@vertex fn vs(@builtin(vertex_index) index:u32)->@builtin(position) vec4<f32>{
+  let p=array<vec2<f32>,3>(vec2<f32>(-1.0,-1.0),vec2<f32>(3.0,-1.0),vec2<f32>(-1.0,3.0));
+  return vec4<f32>(p[index],0.0,1.0);
+}
+@fragment fn fs(@builtin(position) pixel:vec4<f32>)->@location(0) vec4<f32>{
+  material.roughness=0.2;material.fresnelRoughness=0.2;
+  material.criticalAngleWidth=1.0;material.criticalAngleBendWidth=1.0;
+  material.refractionDistanceM=100.0;material.coefficientMask=1.0;material.simulationWaterDepthM=1.0;
+  material.causticsMaxIntensity=1.0;
+  var input:SingleLayerWaterSurfaceInput;
+  // pixel.x=0.5 -> x=0.0 (patch center, weight=1); pixel.x=1.5 -> x=-24.0 (border cell 2, weight=0.5).
+  let worldX=select(-24.0,0.0,pixel.x<1.0);
+  input.positionWS=vec3<f32>(worldX,0.0,0.0);
+  input.originalPositionWS=input.positionWS;
+  // Pass an already vertex-deformed normal to confirm the fragment pass starts from originalNormalWS.
+  input.geometricNormalWS=vec3<f32>(0.6,0.8,0.0);
+  input.originalNormalWS=vec3<f32>(0.0,1.0,0.0);
+  input.tangentWS=vec4<f32>(1.0,0.0,0.0,1.0);
+  input.viewDirectionWS=vec3<f32>(0.0,1.0,0.0);
+  input.frontFacing=true;input.pixelDepthM=10.0;input.sceneDepthWithoutWaterM=100.0;
+  let result=evaluate_surface(input);
+  return vec4<f32>(result.normalWS,1.0);
+}`,
+      {
+        imports,
+        defines: {
+          WATER_SHALLOW_SIMULATION: true,
+          WATER_SHALLOW_ADDITIVE: additive,
+          WATER_OCEAN_FOAM: false,
+          WATER_USE_FOAM: false,
+          WATER_SHADOW_PASS: false,
+          WATER_DEFAULT_DEFORMATION_AVAILABLE: false,
+          WATER_ENABLE_WAVES: false,
+          WATER_TRANSITION_AVAILABLE: false,
+          WATER_OCEAN_PATCH: false,
+          WATER_FLUID_SIMULATION: false,
+          WATER_USE_NORMAL_TEXTURE: false,
+          WATER_RIVER: false,
+          WATER_USE_FIXED_HEIGHT: true,
+          WATER_USE_FIXED_DEPTH: true,
+          WATER_USE_INFO: false,
+          WATER_USE_BAKED_SIMULATION: false,
+        },
+      },
+    )
+  ).unwrap();
+  const module = device.createShaderModule({ code: compiled.wgsl });
+  expect(
+    (await module.getCompilationInfo()).messages.filter((row) => row.type === 'error'),
+  ).toEqual([]);
+  const pipeline = await device.createRenderPipelineAsync({
+    layout: 'auto',
+    vertex: { module, entryPoint: 'vs' },
+    fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba32float' }] },
+  });
+  const reads = compiled.reflection.entryPoints?.flatMap((point) => point.bindings) ?? [];
+  const textures: GPUTexture[] = [];
+  const buffers: GPUBuffer[] = [];
+  try {
+    const tex = (width: number, height: number, values: Float32Array) => {
+      const result = device.createTexture({
+        size: [width, height],
+        format: 'rgba32float',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      textures.push(result);
+      device.queue.writeTexture(
+        { texture: result },
+        values,
+        { bytesPerRow: width * 16, rowsPerImage: height },
+        [width, height],
+      );
+      return result.createView();
+    };
+    const gridValues = new Float32Array(16 * 32 * 4);
+    const normalValues = new Float32Array(16 * 32 * 4);
+    for (let i = 0; i < 16 * 32; i++) {
+      gridValues[i * 4] = 0.2;
+      gridValues[i * 4 + 1] = 2.5;
+      normalValues[i * 4] = 0.6;
+      normalValues[i * 4 + 2] = 0.8;
+    }
+    const mappingValues = new Float32Array([0, 0, 64, 64, 0, 1, 0, 0, 0, 0, 64, 64, 0, 1, 0, 0]);
+    const resources = new Map<number, GPUBindingResource>([
+      [9, tex(16, 32, gridValues)],
+      [10, tex(16, 32, normalValues)],
+      [11, tex(16, 16, new Float32Array(16 * 16 * 4))],
+      [12, tex(2, 2, mappingValues)],
+    ]);
+    const buf = (data: Uint8Array, uniform = false) => {
+      const result = device.createBuffer({
+        size: data.byteLength,
+        usage:
+          (uniform ? GPUBufferUsage.UNIFORM : GPUBufferUsage.STORAGE) | GPUBufferUsage.COPY_DST,
+      });
+      buffers.push(result);
+      device.queue.writeBuffer(result, 0, data);
+      return result;
+    };
+    const body = new Uint8Array(128);
+    new Float32Array(body.buffer, 80, 4).set([0, 2.5, 0, 0]);
+    const bodyBuffer = buf(body);
+    const draw = buf(new Uint8Array(16), true);
+    const target = device.createTexture({
+      size: [2, 1],
+      format: 'rgba32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    textures.push(target);
+    const readback = device.createBuffer({
+      size: 256,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    buffers.push(readback);
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [
+        {
+          view: target.createView(),
+          clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(
+      0,
+      device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [...new Set(reads.filter((r) => r.group === 0).map((r) => r.binding))].map(
+          (binding) => {
+            const resource = resources.get(binding);
+            if (resource === undefined)
+              throw new Error(`Missing shallow normal binding ${binding}`);
+            return { binding, resource };
+          },
+        ),
+      }),
+    );
+    if (reads.some((r) => r.group === 2)) {
+      pass.setBindGroup(
+        2,
+        device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(2),
+          entries: [...new Set(reads.filter((r) => r.group === 2).map((r) => r.binding))].map(
+            (binding) => ({
+              binding,
+              resource: { buffer: binding === 16 ? bodyBuffer : draw },
+            }),
+          ),
+        }),
+      );
+    }
+    pass.draw(3);
+    pass.end();
+    encoder.copyTextureToBuffer(
+      { texture: target },
+      { buffer: readback, bytesPerRow: 256 },
+      [2, 1],
+    );
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    const values = new Float32Array(readback.getMappedRange());
+    // Center pixel: exact single shallow normal (0.6, 0.8, 0), not double-applied (~0.832).
+    expect(values[0]).toBeCloseTo(0.6, 3);
+    expect(values[1]).toBeCloseTo(0.8, 3);
+    // Border cell 2 (weight=0.5, dW/dx = 1.5*0.25*(16/64) = 0.09375, residual=0.2):
+    // slope.x = 0.75 * 0.5 - 0.2 * 0.09375 = 0.35625 -> nx = 0.35625 / sqrt(1 + 0.35625^2) ≈ 0.3356.
+    const expectedSlope = 0.75 * 0.5 - 0.2 * (1.5 * 0.25 * (16 / 64));
+    expect(values[4]).toBeCloseTo(expectedSlope / Math.hypot(expectedSlope, 1), 3);
+    readback.unmap();
+    expect(errors).toEqual([]);
+  } finally {
+    for (const texture of textures) texture.destroy();
+    for (const buffer of buffers) buffer.destroy();
+  }
+}, 120_000);

@@ -349,15 +349,9 @@ function writeSurfaceInputs(
   payload.set([1, 0.5, algorithm === 'gtao' ? 0 : 0.025, sampleCount], 48);
   payload.set([algorithm === 'gtao' ? 1 : 0, 1, 1, 1], 52);
   device.queue.writeBuffer(resources.uniform, 0, payload);
-  device.queue.writeBuffer(
-    resources.kernel,
-    0,
-    new Float32Array(generateSsaoKernel().flatMap((value) => [...value, 0])),
-  );
-  const noiseRgb = generateSsaoNoise();
-  const noiseRgba = new Float32Array(64);
-  for (let index = 0; index < 16; index++)
-    noiseRgba.set(noiseRgb.subarray(index * 3, index * 3 + 3), index * 4);
+  device.queue.writeBuffer(resources.kernel, 0, generateSsaoKernel());
+  const noiseRgba = generateSsaoNoise();
+  for (let alpha = 3; alpha < noiseRgba.length; alpha += 4) noiseRgba[alpha] = 0;
   device.queue.writeTexture({ texture: resources.noise }, noiseRgba, { bytesPerRow: 64 }, [4, 4]);
 }
 

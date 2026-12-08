@@ -8,8 +8,218 @@ import {
   type ProbeBlendRecord,
   type ProbeBlendRecordSentinel,
 } from './probe-blend-record';
-import { ProbeInfluences } from './probe-influences';
-import { captureProbeObjects, type ProbeObjects, probeObjectChanges } from './probe-object-changes';
+import { SceneSlotFrame } from './scene-slots';
+
+type ProbeObjects = SceneSlotFrame | readonly ProbeSceneObjectInput[];
+
+interface ProbeInfluence extends ProbeBlendContributor {
+  readonly position: ProbeSceneProbeInput['position'];
+  distance: number;
+  rank: number;
+  lower: number;
+  prefixUpper: number;
+}
+
+const byAdmissionOrder = (a: ProbeInfluence, b: ProbeInfluence): number => a.rank - b.rank;
+
+class ProbeInfluences {
+  private readonly ordered: ProbeInfluence[] = [];
+  private readonly intervals: ProbeInfluence[];
+  private readonly active: ProbeInfluence[] = [];
+  private readonly axis: 0 | 1 | 2;
+
+  constructor(probes: readonly ProbeSceneProbeInput[]) {
+    const min = [Infinity, Infinity, Infinity],
+      max = [-Infinity, -Infinity, -Infinity];
+    for (const probe of probes) {
+      if (
+        !probe.admitted ||
+        !Number.isFinite(probe.radius) ||
+        probe.radius < R_MIN ||
+        !finiteVector(probe.position, 3) ||
+        !finiteVector(probe.irradiance, 27)
+      )
+        continue;
+      for (let i = 0; i < 3; i++) {
+        min[i] = Math.min(min[i] as number, probe.position[i] as number);
+        max[i] = Math.max(max[i] as number, probe.position[i] as number);
+      }
+      this.ordered.push({ ...probe, distance: 0, rank: 0, lower: 0, prefixUpper: 0 });
+    }
+    const xy =
+      (max[1] as number) - (min[1] as number) > (max[0] as number) - (min[0] as number) ? 1 : 0;
+    this.axis =
+      (max[2] as number) - (min[2] as number) > (max[xy] as number) - (min[xy] as number) ? 2 : xy;
+    this.ordered.sort((a, b) => a.identity.localeCompare(b.identity));
+    for (let i = 0; i < this.ordered.length; i++) {
+      const probe = this.ordered[i] as ProbeInfluence;
+      probe.rank = i;
+      probe.lower = probe.position[this.axis] - probe.radius;
+    }
+    this.intervals = this.ordered.slice().sort((a, b) => a.lower - b.lower);
+    let upper = -Infinity;
+    for (const probe of this.intervals) {
+      upper = Math.max(upper, probe.position[this.axis] + probe.radius);
+      probe.prefixUpper = upper;
+    }
+  }
+
+  at(position: readonly [number, number, number]): readonly ProbeBlendContributor[] {
+    const active = this.active;
+    active.length = 0;
+    const coordinate = position[this.axis];
+    let lo = 0,
+      hi = this.intervals.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if ((this.intervals[mid] as ProbeInfluence).lower <= coordinate) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo - 1; i >= 0; i--) {
+      const probe = this.intervals[i] as ProbeInfluence;
+      if (probe.prefixUpper < coordinate) break;
+      const x = position[0] - probe.position[0],
+        y = position[1] - probe.position[1],
+        z = position[2] - probe.position[2],
+        radius = probe.radius;
+      if (Math.abs(x) >= radius || Math.abs(y) >= radius || Math.abs(z) >= radius) continue;
+      const distance = Math.hypot(x, y, z);
+      if (!(distance < radius)) continue;
+      probe.distance = distance;
+      active.push(probe);
+    }
+    return active.length === this.ordered.length ? this.ordered : active.sort(byAdmissionOrder);
+  }
+}
+
+function captureProbeObjects(
+  current: ProbeObjects,
+  previous: ProbeObjects | undefined,
+): ProbeObjects {
+  if (current instanceof SceneSlotFrame) return current;
+  const before = previous instanceof SceneSlotFrame ? undefined : previous;
+  let next: ProbeSceneObjectInput[] | undefined;
+  for (let i = 0; i < current.length; i++) {
+    const object = current[i] as ProbeSceneObjectInput;
+    const old = before?.[i];
+    if (
+      old !== undefined &&
+      old.objectKey === object.objectKey &&
+      old.generation === object.generation &&
+      sameVector3(old.position, object.position)
+    ) {
+      next?.push(old);
+    } else {
+      next ??= before?.slice(0, i) ?? [];
+      next.push({
+        objectKey: object.objectKey,
+        generation: object.generation,
+        position: [...object.position],
+      });
+    }
+  }
+  return (
+    next ?? (before?.length === current.length ? before : (before?.slice(0, current.length) ?? []))
+  );
+}
+
+function forEachProbeObject(
+  objects: ProbeObjects,
+  visit: (object: ProbeSceneObjectInput) => void,
+): void {
+  if (objects instanceof SceneSlotFrame) {
+    objects.visitPoses((objectKey, _v, _c, col, off, _r, _e, generation) => {
+      visit({
+        objectKey,
+        generation,
+        position: [col[off + 12] as number, col[off + 13] as number, col[off + 14] as number],
+      });
+    });
+  } else for (const object of objects) visit(object);
+}
+
+function probeObjectChanges(
+  current: ProbeObjects,
+  previous: ProbeObjects | undefined,
+  global: boolean,
+  reasons: Set<ProbeSceneDirtyReason>,
+  translations: Float32Array,
+) {
+  const affected = new Map<number, ProbeSceneObjectInput>();
+  const removed = new Set<number>();
+  const addAll = (objects: ProbeObjects) =>
+    forEachProbeObject(objects, (object) => affected.set(object.objectKey, object));
+  const recordDiff = (
+    key: number,
+    beforeGen: number | undefined,
+    afterGen: number | undefined,
+    differentPose: boolean,
+    make: () => ProbeSceneObjectInput,
+  ): void => {
+    if (afterGen === undefined) {
+      if (beforeGen !== undefined) {
+        removed.add(key);
+        reasons.add('object-boundary');
+      }
+      return;
+    }
+    if (beforeGen === undefined) reasons.add('object-boundary');
+    else {
+      if (differentPose) reasons.add('object-position');
+      if (beforeGen !== afterGen) reasons.add('generation');
+      if (!global && !differentPose && beforeGen === afterGen) return;
+    }
+    if (!affected.has(key)) affected.set(key, make());
+  };
+  if (previous === undefined) {
+    reasons.add('object-boundary');
+    addAll(current);
+  } else if (current === previous) {
+    if (global) addAll(current);
+  } else if (current instanceof SceneSlotFrame && previous instanceof SceneSlotFrame) {
+    const compareSlot = (key: number): void => {
+      const before = previous.writeTranslation(key, translations);
+      const after = current.writeTranslation(key, translations, 3);
+      const differentPose =
+        before !== undefined &&
+        after !== undefined &&
+        (translations[0] !== translations[3] ||
+          translations[1] !== translations[4] ||
+          translations[2] !== translations[5]);
+      recordDiff(key, before, after, differentPose, () => ({
+        objectKey: key,
+        generation: after as number,
+        position: [translations[3] as number, translations[4] as number, translations[5] as number],
+      }));
+    };
+    if (!current.changesSince(previous, compareSlot)) {
+      current.visitPoses(compareSlot);
+      previous.visitPoses((key) => {
+        if (current.generationAt(key) !== undefined) return;
+        removed.add(key);
+        reasons.add('object-boundary');
+      });
+    }
+    if (global) addAll(current);
+  } else {
+    const old = new Map<number, ProbeSceneObjectInput>();
+    forEachProbeObject(previous, (object) => old.set(object.objectKey, object));
+    forEachProbeObject(current, (after) => {
+      const before = old.get(after.objectKey);
+      old.delete(after.objectKey);
+      recordDiff(
+        after.objectKey,
+        before?.generation,
+        after.generation,
+        before !== undefined && !sameVector3(before.position, after.position),
+        () => after,
+      );
+    });
+    for (const before of old.values())
+      recordDiff(before.objectKey, before.generation, undefined, false, () => before);
+  }
+  return { affected, removed };
+}
 
 export interface ProbeBlendContributor {
   readonly identity: string;
@@ -185,15 +395,25 @@ function contributorIsActive(probe: ProbeBlendContributor, radiusMinimum: number
   );
 }
 
-function emptyReceipt(radiusMinimum: number): ProbeAdmissionReceipt {
+function makeReceipt(
+  identities: readonly string[],
+  scaleRadius: number,
+  finite = true,
+): ProbeAdmissionReceipt {
+  const overflowed = identities.length > PROBE_BLEND_RECORD_CAPACITY;
+  const activeIdentities = Object.freeze(identities);
+  const admittedIdentities = overflowed
+    ? Object.freeze(activeIdentities.slice(0, PROBE_BLEND_RECORD_CAPACITY))
+    : activeIdentities;
   return {
-    activeIdentities: [],
-    admittedIdentities: [],
-    rejectedIdentities: [],
-    stableOrder: [],
+    activeIdentities,
+    admittedIdentities,
+    rejectedIdentities: overflowed ? activeIdentities.slice(PROBE_BLEND_RECORD_CAPACITY) : [],
+    stableOrder: admittedIdentities,
     capacity: PROBE_BLEND_RECORD_CAPACITY,
-    scaleRadius: radiusMinimum,
-    finite: true,
+    ...(overflowed ? { overflowReason: 'active-count-exceeds-capacity' as const } : {}),
+    scaleRadius,
+    finite,
   };
 }
 
@@ -212,30 +432,18 @@ function describeActiveProbes(
   radiusMinimum: number,
 ): ProbeAdmissionResult {
   const overflowed = stableActive.length > PROBE_BLEND_RECORD_CAPACITY;
-  const admitted = overflowed ? stableActive.slice(0, PROBE_BLEND_RECORD_CAPACITY) : stableActive;
-  const rejected = overflowed ? stableActive.slice(PROBE_BLEND_RECORD_CAPACITY) : [];
   const scaleRadius = stableActive.reduce(
     (minimum, candidate) => Math.min(minimum, candidate.radius),
     stableActive[0]?.radius ?? radiusMinimum,
   );
-  const activeIdentities = Object.freeze(stableActive.map((candidate) => candidate.identity));
-  const admittedIdentities = overflowed
-    ? Object.freeze(activeIdentities.slice(0, PROBE_BLEND_RECORD_CAPACITY))
-    : activeIdentities;
-  const receipt: ProbeAdmissionReceipt = {
-    activeIdentities,
-    admittedIdentities,
-    rejectedIdentities: overflowed ? activeIdentities.slice(PROBE_BLEND_RECORD_CAPACITY) : [],
-    stableOrder: admittedIdentities,
-    capacity: PROBE_BLEND_RECORD_CAPACITY,
-    ...(overflowed ? { overflowReason: 'active-count-exceeds-capacity' as const } : {}),
+  const receipt = makeReceipt(
+    stableActive.map((candidate) => candidate.identity),
     scaleRadius,
-    finite: true,
-  };
+  );
   return {
     active: stableActive,
-    admitted,
-    rejected,
+    admitted: overflowed ? stableActive.slice(0, PROBE_BLEND_RECORD_CAPACITY) : stableActive,
+    rejected: overflowed ? stableActive.slice(PROBE_BLEND_RECORD_CAPACITY) : [],
     receipt,
     ...(overflowed
       ? {
@@ -254,7 +462,7 @@ function invalidInputResult(
   radiusMinimum: number,
   code: ProbeAdmissionError['code'],
 ): ProbeBlendResult {
-  const receipt = emptyReceipt(radiusMinimum);
+  const receipt = makeReceipt([], radiusMinimum);
   return {
     terms: [],
     rStar: radiusMinimum,
@@ -399,32 +607,13 @@ function blendProbeCoefficients(
   return { terms, rStar, Q, C, S, SHPreblend, finite, scaledQLogOffset: 0 };
 }
 
-/** With no overflow the active, admitted and stable orders are the same immutable sequence. */
-function blendedReceipt(
-  terms: readonly ProbeBlendTerm[],
-  scaleRadius: number,
-  finite: boolean,
-): ProbeAdmissionReceipt {
-  const identities = Object.freeze(terms.map((term) => term.identity));
-  return {
-    activeIdentities: identities,
-    admittedIdentities: identities,
-    rejectedIdentities: [],
-    stableOrder: identities,
-    capacity: PROBE_BLEND_RECORD_CAPACITY,
-    scaleRadius,
-    finite,
-  };
-}
-
 /**
  * Evaluate the CPU analytic oracle. Sky is deliberately an explicit residual
  * input and never becomes a contributor or a q/Q term.
  */
 export function blendLightProbes(input: ProbeBlendInput): ProbeBlendResult {
   const radiusMinimum = input.radiusMinimum ?? R_MIN;
-  const normal = input.normal;
-  const sky = input.skyIrradiance;
+  const { normal, skyIrradiance: sky } = input;
   if (
     !finiteVector(normal, 3) ||
     !finiteVector(sky, 3) ||
@@ -442,7 +631,11 @@ export function blendLightProbes(input: ProbeBlendInput): ProbeBlendResult {
   ) as [number, number, number];
   return {
     ...coefficients,
-    receipt: blendedReceipt(coefficients.terms, coefficients.rStar, coefficients.finite),
+    receipt: makeReceipt(
+      coefficients.terms.map((term) => term.identity),
+      coefficients.rStar,
+      coefficients.finite,
+    ),
     skyIrradiance: [sky[0], sky[1], sky[2]],
     diffuse,
     finite: coefficients.finite && diffuse.every(Number.isFinite),
@@ -454,7 +647,6 @@ function encodeProbeRecord(
   generation: number,
   localBlendFraction: number,
   shPreblend: readonly number[],
-  candidate: boolean,
   accepted: boolean,
   lastKnownGood: boolean,
   sentinel: ProbeBlendRecordSentinel | undefined,
@@ -463,19 +655,16 @@ function encodeProbeRecord(
   values[0] = objectKey;
   values[1] = generation;
   values[2] = roundProbeToF32(localBlendFraction) ?? 0;
-  values[3] = (candidate ? 1 : 0) | (accepted ? 2 : 0) | (lastKnownGood ? 4 : 0);
-  for (let band = 0; band < 9; band += 1) {
-    const lane = 4 + band * 4;
-    values[lane] = roundProbeToF32(shPreblend[band * 3] ?? 0) ?? 0;
-    values[lane + 1] = roundProbeToF32(shPreblend[band * 3 + 1] ?? 0) ?? 0;
-    values[lane + 2] = roundProbeToF32(shPreblend[band * 3 + 2] ?? 0) ?? 0;
-    values[lane + 3] = 0;
-  }
+  values[3] = 1 | (accepted ? 2 : 0) | (lastKnownGood ? 4 : 0);
   const packedSh = new Array<number>(27);
   for (let band = 0; band < 9; band += 1) {
-    packedSh[band * 3] = values[4 + band * 4] ?? 0;
-    packedSh[band * 3 + 1] = values[5 + band * 4] ?? 0;
-    packedSh[band * 3 + 2] = values[6 + band * 4] ?? 0;
+    const lane = 4 + band * 4;
+    for (let c = 0; c < 3; c++) {
+      const packed = roundProbeToF32(shPreblend[band * 3 + c] ?? 0) ?? 0;
+      values[lane + c] = packed;
+      packedSh[band * 3 + c] = packed;
+    }
+    values[lane + 3] = 0;
   }
   return {
     objectKey,
@@ -484,7 +673,7 @@ function encodeProbeRecord(
     shPreblend: packedSh,
     bytes: new Uint8Array(values.buffer),
     byteLength: values.byteLength,
-    candidate,
+    candidate: true,
     accepted,
     lastKnownGood,
     ...(sentinel === undefined ? {} : { sentinel }),
@@ -522,24 +711,22 @@ function sameProbeFacts(
 }
 
 function sameSkyFacts(left: ProbeSceneProjectionInput, right: ProbeSceneProjectionInput): boolean {
-  const leftSky = left.sky;
-  const rightSky = right.sky;
-  if ((leftSky === undefined) !== (rightSky === undefined)) return false;
+  const a = left.sky,
+    b = right.sky;
   if (
-    leftSky !== undefined &&
-    rightSky !== undefined &&
-    (leftSky.available !== rightSky.available ||
-      leftSky.identity !== rightSky.identity ||
-      leftSky.sourceKey !== rightSky.sourceKey ||
-      leftSky.fallbackReason !== rightSky.fallbackReason ||
-      !sameVector3(leftSky.irradiance, rightSky.irradiance))
+    a !== b &&
+    (!a ||
+      !b ||
+      a.available !== b.available ||
+      a.identity !== b.identity ||
+      a.sourceKey !== b.sourceKey ||
+      a.fallbackReason !== b.fallbackReason ||
+      !sameVector3(a.irradiance, b.irradiance))
   )
     return false;
-  if ((left.skyIrradiance === undefined) !== (right.skyIrradiance === undefined)) return false;
-  return (
-    left.skyIrradiance === undefined ||
-    (right.skyIrradiance !== undefined && sameVector3(left.skyIrradiance, right.skyIrradiance))
-  );
+  const li = left.skyIrradiance,
+    ri = right.skyIrradiance;
+  return li === ri || (li !== undefined && ri !== undefined && sameVector3(li, ri));
 }
 
 type ProbeUploadRow = ProbeBlendBufferProjection['records'][number];
@@ -556,6 +743,11 @@ interface ProbeReceiver {
 
 const noTerms: readonly ProbeBlendTerm[] = Object.freeze([]);
 const zeroSh: readonly number[] = Object.freeze(new Array<number>(27).fill(0));
+const NO_SKY: NonNullable<ProbeSceneProjectionInput['sky']> = Object.freeze({
+  available: false,
+  irradiance: [0, 0, 0] as const,
+  fallbackReason: 'no-skylight',
+});
 
 /** Slot order chooses the representative receiver; tree weight locates the first current error.
  * Each issued frame owns both its GPU rows and the facts that explain them. */
@@ -569,7 +761,10 @@ class ProbeRecordFrame extends TreeFrame<ProbeReceiver> {
     const first = this.at(0);
     this.observedReceipt =
       first?.error?.receipt ??
-      blendedReceipt(first?.contributors ?? noTerms, first?.rStar ?? R_MIN, true);
+      makeReceipt(
+        (first?.contributors ?? noTerms).map((term) => term.identity),
+        first?.rStar ?? R_MIN,
+      );
     return this.observedReceipt;
   }
 
@@ -597,13 +792,10 @@ export function projectedProbeCount(projection: ProbeBlendBufferProjection | und
 /** Renderer-owned bounded projection; admission is explicit and fail-closed. */
 export class ProbeBlendSceneProjection {
   private previous?: ProbeSceneProjectionInput;
+  private readonly receiverTranslations = new Float32Array(6);
   private records = new ProbeRecordFrame();
   private influences?: ProbeInfluences | undefined;
-  private lastSky: ProbeSceneProjectionInput['sky'] = {
-    available: false,
-    irradiance: [0, 0, 0],
-    fallbackReason: 'no-skylight',
-  };
+  private lastSky: ProbeSceneProjectionInput['sky'] = NO_SKY;
   private lastDirtyVisitCount = 0;
   private lastDirtyReasons: readonly ProbeSceneDirtyReason[] = [];
   private readonly bufferProjectionSource = Object.freeze({});
@@ -642,6 +834,7 @@ export class ProbeBlendSceneProjection {
     const frame = this.records;
     const receipt = frame.receipt;
     const coverage = frame.at(0)?.coverage ?? 0;
+    const sky = this.lastSky ?? NO_SKY;
     return {
       activeContributorCount: receipt.activeIdentities.length,
       admittedProbeCount: receipt.admittedIdentities.length,
@@ -650,50 +843,34 @@ export class ProbeBlendSceneProjection {
       finite: frame.records.every((record) => record.bytes.length === PROBE_BLEND_RECORD_BYTE_SIZE),
       errorCode: frame.error?.code,
       records: Array.from(nodes(frame.root), ({ value: facts }) => {
-        const record = facts.upload.record;
+        const { bytes: _bytes, ...record } = facts.upload.record;
         return {
-          objectKey: record.objectKey,
-          generation: record.generation,
-          localBlendFraction: record.localBlendFraction,
-          shPreblend: [...record.shPreblend],
-          byteLength: record.byteLength,
-          candidate: record.candidate,
-          accepted: record.accepted,
-          lastKnownGood: record.lastKnownGood,
+          ...record,
           sentinel: record.sentinel,
+          shPreblend: [...record.shPreblend],
           probeBlendIndex: record.objectKey,
-          contributors: facts.contributors.map((term) => ({
-            identity: term.identity,
-            distance: term.distance,
-            radius: term.radius,
-            coverage: term.coverage,
-            q: term.q,
-            qHat: term.qHat,
-            alpha: term.alpha,
-          })),
+          contributors: facts.contributors.map(({ scaledQ: _scaledQ, ...term }) => term),
           qHatSum: facts.qHatSum,
           rStar: facts.rStar,
           fallbackReason: facts.fallbackReason,
         };
       }),
       sky: {
-        available: this.lastSky?.available ?? false,
-        identity: this.lastSky?.identity,
-        sourceKey: this.lastSky?.sourceKey,
-        irradiance: [...(this.lastSky?.irradiance ?? [0, 0, 0])] as [number, number, number],
-        fallbackReason: this.lastSky?.fallbackReason,
+        available: sky.available,
+        identity: sky.identity,
+        sourceKey: sky.sourceKey,
+        fallbackReason: sky.fallbackReason,
+        irradiance: [...sky.irradiance] as [number, number, number],
       },
       dirtyVisitCount: this.lastDirtyVisitCount,
       dirtyReasons: [...this.lastDirtyReasons],
       receipt: {
+        ...receipt,
+        overflowReason: receipt.overflowReason,
         activeIdentities: [...receipt.activeIdentities],
         admittedIdentities: [...receipt.admittedIdentities],
         rejectedIdentities: [...receipt.rejectedIdentities],
         stableOrder: [...receipt.stableOrder],
-        capacity: receipt.capacity,
-        scaleRadius: receipt.scaleRadius,
-        finite: receipt.finite,
-        overflowReason: receipt.overflowReason,
       },
     };
   }
@@ -744,6 +921,7 @@ export class ProbeBlendSceneProjection {
       previous?.objects,
       reasons.size !== 0,
       reasons,
+      this.receiverTranslations,
     );
     const uniqueDirtyReasons = [...reasons];
     if (probeFactsChanged)
@@ -781,7 +959,6 @@ export class ProbeBlendSceneProjection {
         object.generation,
         blend?.C ?? 0,
         blend?.SHPreblend ?? zeroSh,
-        true,
         blend !== undefined,
         blend !== undefined || lastKnownGood,
         sentinel,
@@ -844,7 +1021,7 @@ export class ProbeBlendSceneProjection {
     this.lastSky =
       accepted.sky ??
       (accepted.skyIrradiance === undefined
-        ? { available: false, irradiance: [0, 0, 0] as const, fallbackReason: 'no-skylight' }
+        ? NO_SKY
         : { available: true, irradiance: accepted.skyIrradiance });
     this.lastDirtyVisitCount = affected.size;
     this.lastDirtyReasons = uniqueDirtyReasons;

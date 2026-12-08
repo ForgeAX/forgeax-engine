@@ -12,10 +12,22 @@ import {
   CONTENT_WHOLE,
   type RowChangeLog,
 } from './scene/row-change-log';
+import type { RowContent } from './scene/row-contents';
+import { PublishedPoseRows } from './scene/scene-slots';
 
 /** The scene writes its six coordinates directly. Borrowed sources may supply an owned box. */
 export type GpuSceneSlotBounds =
-  | { writeCullingWorldBoundsAt(slot: RenderSceneSlot, out: box3.Box3): boolean }
+  | {
+      writeCullingWorldBoundsAt(slot: RenderSceneSlot, out: box3.Box3): boolean;
+      writeCullingPoseBounds?(
+        slot: number,
+        version: number,
+        content: RowContent,
+        column: Float32Array,
+        offset: number,
+        out: box3.Box3,
+      ): boolean;
+    }
   | ((slot: RenderSceneSlot) => RenderSceneBounds | undefined);
 
 /** Changed world bounds since a cursor, or `'unbounded'` when a change has no proven box. */
@@ -49,12 +61,22 @@ interface BoundsPage {
 }
 
 function writeBox(out: Float32Array, at: number, bounds: RenderSceneBounds): void {
-  out[at] = bounds.min[0] as number;
-  out[at + 1] = bounds.min[1] as number;
-  out[at + 2] = bounds.min[2] as number;
-  out[at + 3] = bounds.max[0] as number;
-  out[at + 4] = bounds.max[1] as number;
-  out[at + 5] = bounds.max[2] as number;
+  for (let i = 0; i < 3; i += 1) {
+    out[at + i] = bounds.min[i] as number;
+    out[at + 3 + i] = bounds.max[i] as number;
+  }
+}
+
+function visitCursorRange(
+  since: SceneContentCursor,
+  current: SceneContentCursor,
+  visitor: Parameters<RowChangeLog['visitContent']>[2],
+): boolean {
+  if (since === current) return true;
+  return (
+    since.journal === current.journal &&
+    current.journal.visitContent(since.position, current.position, visitor) === 'done'
+  );
 }
 
 /** A slot whose change has no proven box, or a box that touches the filtered caller. */
@@ -134,56 +156,90 @@ export class GpuSceneContentBoxes {
     }
     const visit = ++this.visit;
     let absent: Set<number> | undefined;
-    for (const records of [
-      delta.createdSlots,
-      delta.recreatedSlots,
-      delta.updatedSlots,
-      delta.contentUpdatedSlots,
-      delta.instanceUpdatedSlots,
-    ]) {
-      for (const record of records) {
-        const slot = record.slot;
-        const before = this.pages.get(Math.floor(slot / PAGE_ROWS));
-        const high = (slot & 32) !== 0;
-        const bit = 1 << (slot & 31);
-        if (
-          (before?.visit === visit && ((high ? before.high : before.low) & bit) !== 0) ||
-          absent?.has(slot)
-        )
-          continue;
-        const page = this.recordSlot(journal, record, boundsOf, scratch, before);
-        if (page === undefined) {
-          // A zero-instance row owns no bounds storage to carry the duplicate mark.
-          absent ??= new Set();
-          absent.add(slot);
-          continue;
-        }
-        if (page.visit !== visit) {
-          page.visit = visit;
-          page.low = page.high = 0;
-        }
-        if (high) page.high |= bit;
-        else page.low |= bit;
+    const recordPose = (
+      slot: number,
+      content: RowContent,
+      record: RenderSceneSlot | undefined,
+      version: number,
+      column?: Float32Array,
+      offset = 0,
+    ) => {
+      const before = this.pages.get(Math.floor(slot / PAGE_ROWS));
+      const high = (slot & 32) !== 0;
+      const bit = 1 << (slot & 31);
+      if (
+        (before?.visit === visit && ((high ? before.high : before.low) & bit) !== 0) ||
+        absent?.has(slot)
+      )
+        return;
+      const page = this.recordSlot(
+        journal,
+        slot,
+        content,
+        boundsOf,
+        scratch,
+        before,
+        record,
+        version,
+        column,
+        offset,
+      );
+      if (page === undefined) {
+        // A zero-instance row owns no bounds storage to carry the duplicate mark.
+        absent ??= new Set();
+        absent.add(slot);
+        return;
       }
-    }
+      if (page.visit !== visit) {
+        page.visit = visit;
+        page.low = page.high = 0;
+      }
+      if (high) page.high |= bit;
+      else page.low |= bit;
+    };
+    const recordChange = (record: RenderSceneSlot) => {
+      recordPose(record.slot, slotContent(record), record, record.version);
+    };
+    delta.createdSlots.forEach(recordChange);
+    delta.recreatedSlots.forEach(recordChange);
+    const updated = delta.updatedSlots;
+    if (
+      updated instanceof PublishedPoseRows &&
+      (boundsOf === undefined ||
+        (typeof boundsOf !== 'function' && boundsOf.writeCullingPoseBounds !== undefined))
+    )
+      updated.visitWrites(recordChange, (slot, version, content, column, offset) => {
+        recordPose(slot, content, undefined, version, column, offset);
+      });
+    else updated.forEach(recordChange);
+    delta.contentUpdatedSlots.forEach(recordChange);
+    delta.instanceUpdatedSlots.forEach(recordChange);
   }
 
   private recordSlot(
     journal: RowChangeLog,
-    record: RenderSceneSlot,
+    slot: number,
+    snapshot: RowContent,
     boundsOf: GpuSceneSlotBounds | undefined,
     scratch: box3.Box3,
     before: BoundsPage | undefined,
+    record: RenderSceneSlot | undefined,
+    version: number,
+    column: Float32Array | undefined,
+    offset: number,
   ): BoundsPage | undefined {
-    const slot = record.slot;
-    const snapshot = slotContent(record);
     const changed = this.appendOld(journal, slot, CONTENT_CHANGED, before);
     // Skinned and sprite casters deform beyond their bind-pose box.
     let borrowed: RenderSceneBounds | undefined;
     let written = false;
     if (snapshot.skinBinding === undefined && snapshot.spriteInstances === undefined) {
-      if (typeof boundsOf === 'function') borrowed = boundsOf(record);
-      else written = boundsOf?.writeCullingWorldBoundsAt(record, scratch) === true;
+      if (record !== undefined) {
+        if (typeof boundsOf === 'function') borrowed = boundsOf(record);
+        else written = boundsOf?.writeCullingWorldBoundsAt(record, scratch) === true;
+      } else if (column !== undefined && typeof boundsOf !== 'function')
+        written =
+          boundsOf?.writeCullingPoseBounds?.(slot, version, snapshot, column, offset, scratch) ===
+          true;
     }
     if (written || borrowed !== undefined) {
       const page = this.setState(slot, BOXED) as BoundsPage;
@@ -237,21 +293,13 @@ export class GpuSceneContentBoxes {
     if (since === current) return EMPTY;
     const merged: number[] = [];
     const maxWords = maxBoxes * 6;
-    let unbounded = since.journal !== current.journal;
-    if (!unbounded) {
-      const visited = current.journal.visitContent(
-        since.position,
-        current.position,
-        (slot, flags, boxes, offset) => {
-          if ((flags & CONTENT_WHOLE) !== 0) return false;
-          if (!counts(slot, ignored, observed)) return true;
-          if ((flags & CONTENT_UNBOUNDED) !== 0) return false;
-          return (flags & CONTENT_BOX) === 0 || pushBox(merged, boxes, offset, maxWords);
-        },
-      );
-      unbounded = visited !== 'done';
-    }
-    return unbounded ? 'unbounded' : merged.length === 0 ? EMPTY : new Float32Array(merged);
+    const done = visitCursorRange(since, current, (slot, flags, boxes, offset) => {
+      if ((flags & CONTENT_WHOLE) !== 0) return false;
+      if (!counts(slot, ignored, observed)) return true;
+      if ((flags & CONTENT_UNBOUNDED) !== 0) return false;
+      return (flags & CONTENT_BOX) === 0 || pushBox(merged, boxes, offset, maxWords);
+    });
+    return !done ? 'unbounded' : merged.length === 0 ? EMPTY : new Float32Array(merged);
   }
 
   /**
@@ -269,20 +317,13 @@ export class GpuSceneContentBoxes {
     ignored?: ReadonlySet<number>,
     observed?: Membership,
   ): boolean {
-    if (since === current) return true;
-    if (since.journal !== current.journal) return false;
-    const visited = current.journal.visitContent(
-      since.position,
-      current.position,
-      (slot, flags, boxes, offset) => {
-        if ((flags & CONTENT_WHOLE) !== 0) return false;
-        if ((flags & CONTENT_UNBOUNDED) !== 0) return !counts(slot, ignored, observed);
-        if ((flags & CONTENT_BOX) === 0) return true;
-        if (ignored?.has(slot) === true || misses(boxes, offset)) return true;
-        return observed !== undefined && !observed.has(slot);
-      },
-    );
-    return visited === 'done';
+    return visitCursorRange(since, current, (slot, flags, boxes, offset) => {
+      if ((flags & CONTENT_WHOLE) !== 0) return false;
+      if ((flags & CONTENT_UNBOUNDED) !== 0) return !counts(slot, ignored, observed);
+      if ((flags & CONTENT_BOX) === 0) return true;
+      if (ignored?.has(slot) === true || misses(boxes, offset)) return true;
+      return observed !== undefined && !observed.has(slot);
+    });
   }
 
   /**
@@ -293,19 +334,13 @@ export class GpuSceneContentBoxes {
     since: SceneContentCursor,
     current: SceneContentCursor,
   ): readonly number[] | undefined {
-    if (since === current) return [];
-    if (since.journal !== current.journal) return undefined;
     const changed: number[] = [];
-    const visited = current.journal.visitContent(
-      since.position,
-      current.position,
-      (slot, flags) => {
-        if ((flags & CONTENT_WHOLE) !== 0) return false;
-        if ((flags & CONTENT_CHANGED) !== 0) changed.push(slot);
-        return true;
-      },
-    );
-    return visited === 'done' ? changed : undefined;
+    const done = visitCursorRange(since, current, (slot, flags) => {
+      if ((flags & CONTENT_WHOLE) !== 0) return false;
+      if ((flags & CONTENT_CHANGED) !== 0) changed.push(slot);
+      return true;
+    });
+    return done ? changed : undefined;
   }
 
   /**
@@ -313,14 +348,11 @@ export class GpuSceneContentBoxes {
    * emptiness of {@link changedSlotsSince} without collecting the slots.
    */
   hasChangedSlotsSince(since: SceneContentCursor, current: SceneContentCursor): boolean {
-    if (since === current) return false;
-    if (since.journal !== current.journal) return true;
-    const visited = current.journal.visitContent(
-      since.position,
-      current.position,
+    return !visitCursorRange(
+      since,
+      current,
       (_slot, flags) => (flags & (CONTENT_WHOLE | CONTENT_CHANGED)) === 0,
     );
-    return visited !== 'done';
   }
 
   /**
@@ -344,22 +376,15 @@ export class GpuSceneContentBoxes {
     const maxWords = maxBoxes * 6;
     const merged: number[] = [];
     const found = new Set<number>();
-    const visited =
-      since === current
-        ? 'done'
-        : current.journal.visitContent(
-            since.position,
-            current.position,
-            (slot, flags, boxes, offset) => {
-              if ((flags & CONTENT_WHOLE) !== 0) return false;
-              if (!wanted.has(slot)) return true;
-              if ((flags & CONTENT_UNBOUNDED) !== 0) return false;
-              if ((flags & CONTENT_BOX) === 0) return true;
-              found.add(slot);
-              return pushBox(merged, boxes, offset, maxWords);
-            },
-          );
-    if (visited !== 'done') return 'unbounded';
+    const done = visitCursorRange(since, current, (slot, flags, boxes, offset) => {
+      if ((flags & CONTENT_WHOLE) !== 0) return false;
+      if (!wanted.has(slot)) return true;
+      if ((flags & CONTENT_UNBOUNDED) !== 0) return false;
+      if ((flags & CONTENT_BOX) === 0) return true;
+      found.add(slot);
+      return pushBox(merged, boxes, offset, maxWords);
+    });
+    if (!done) return 'unbounded';
     for (const slot of wanted) {
       const page = this.pages.get(Math.floor(slot / PAGE_ROWS));
       const state = page?.state[slot & (PAGE_ROWS - 1)];

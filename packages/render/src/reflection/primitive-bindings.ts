@@ -7,6 +7,7 @@ import type {
   RhiDevice,
 } from '@forgeax/engine-rhi';
 import type { ShaderEntryPointReads } from '@forgeax/engine-types';
+import { bgBuf, bglBuf, bglSamp, bglTex, bgSamp, bgView, STAGE_F } from '../assembly/bgl-helpers';
 import type { SkylightBindGroupResources } from '../ibl/skylight-bind-group';
 import { bindGroupChainNode } from '../record/mesh-ssbo';
 
@@ -14,13 +15,9 @@ const REFLECTION_TEXTURE = 32;
 const REFLECTION_SAMPLER = 33;
 const REFLECTION_PARAMS = 34;
 const reflectionEntries: readonly GPUBindGroupLayoutEntry[] = [
-  {
-    binding: REFLECTION_TEXTURE,
-    visibility: 2,
-    texture: { sampleType: 'float', viewDimension: '2d' },
-  },
-  { binding: REFLECTION_SAMPLER, visibility: 2, sampler: { type: 'filtering' } },
-  { binding: REFLECTION_PARAMS, visibility: 2, buffer: { type: 'uniform' } },
+  bglTex(REFLECTION_TEXTURE, STAGE_F),
+  bglSamp(REFLECTION_SAMPLER, STAGE_F),
+  bglBuf(REFLECTION_PARAMS, STAGE_F, 'uniform'),
 ];
 export type PrimitiveReflection = Pick<
   SkylightBindGroupResources,
@@ -66,21 +63,9 @@ export class ReflectionLayout {
     const descriptor = primitiveGroups.get(base);
     if (descriptor === undefined) throw new Error('The primitive binding has no geometry receipt');
     const entries: BindGroupEntry[] = [...descriptor.entries];
-    if (this.mask & 1)
-      entries.push({
-        binding: REFLECTION_TEXTURE,
-        resource: { kind: 'textureView', value: reflection.prefilterView },
-      });
-    if (this.mask & 2)
-      entries.push({
-        binding: REFLECTION_SAMPLER,
-        resource: { kind: 'sampler', value: reflection.prefilterSampler },
-      });
-    if (this.mask & 4)
-      entries.push({
-        binding: REFLECTION_PARAMS,
-        resource: { kind: 'buffer', value: { buffer: reflection.intensityBuffer } },
-      });
+    if (this.mask & 1) entries.push(bgView(REFLECTION_TEXTURE, reflection.prefilterView));
+    if (this.mask & 2) entries.push(bgSamp(REFLECTION_SAMPLER, reflection.prefilterSampler));
+    if (this.mask & 4) entries.push(bgBuf(REFLECTION_PARAMS, reflection.intensityBuffer));
     const group = device
       .createBindGroup({ label: 'pbr-primitive-reflection-bg', layout: this.layout, entries })
       .unwrap();

@@ -232,7 +232,7 @@ fn compose_with_imports(
         reject_imported_padding(preprocessor, composer, entry_source, shader_defs)
     })?;
 
-    let module = composer
+    let mut module = composer
         .make_naga_module(NagaModuleDescriptor {
             source: entry_source,
             file_path: "<entry>",
@@ -240,6 +240,10 @@ fn compose_with_imports(
             ..Default::default()
         })
         .map_err(js_error_from_composer_err)?;
+    apply_module_diagnostics(
+        &mut module,
+        std::iter::once(entry_source).chain(imports.values().map(String::as_str)),
+    )?;
 
     // naga::back::wgsl::write_string wants a validated ModuleInfo.
     let info = naga::valid::Validator::new(
@@ -255,6 +259,69 @@ fn compose_with_imports(
 
     write_checked_wgsl_with_transform(&module, &info, normalize)
         .map_err(|error| JsError::new(&format!("shader-compile-failed: {error}")))
+}
+
+/// Naga Oil drops the global `diagnostic` directives of the modules it
+/// composes. A composed shader is one module, so each directive a source
+/// declared becomes a filter of that module, chained beneath every function as
+/// the WGSL front end chains a module's filters; the writer emits them again.
+fn apply_module_diagnostics<'a>(
+    module: &mut naga::Module,
+    sources: impl Iterator<Item = &'a str>,
+) -> Result<(), JsError> {
+    use naga::diagnostic_filter::{
+        DiagnosticFilter, DiagnosticFilterNode, FilterableTriggeringRule, Severity,
+        StandardFilterableTriggeringRule,
+    };
+    let mut leaf = module.diagnostic_filter_leaf;
+    let mut seen: Vec<String> = Vec::new();
+    for source in sources {
+        let (_, directives) = IMPORT_PREFLIGHT
+            .with(|preprocessor| preprocessor.extract_wgsl_directives(source))
+            .map_err(|error| JsError::new(&format!("shader-compile-failed: {error:?}")))?;
+        for directive in directives.diagnostics {
+            if seen.contains(&directive.rule) {
+                continue;
+            }
+            let new_severity = match directive.severity.as_str() {
+                "off" => Severity::Off,
+                "info" => Severity::Info,
+                "warn" | "warning" => Severity::Warning,
+                _ => Severity::Error,
+            };
+            let triggering_rule =
+                match StandardFilterableTriggeringRule::from_wgsl_ident(&directive.rule) {
+                    Some(rule) => FilterableTriggeringRule::Standard(rule),
+                    None => FilterableTriggeringRule::Unknown(directive.rule.as_str().into()),
+                };
+            leaf = Some(module.diagnostic_filters.append(
+                DiagnosticFilterNode {
+                    inner: DiagnosticFilter {
+                        new_severity,
+                        triggering_rule,
+                    },
+                    parent: leaf,
+                },
+                naga::Span::UNDEFINED,
+            ));
+            seen.push(directive.rule);
+        }
+    }
+    if leaf == module.diagnostic_filter_leaf {
+        return Ok(());
+    }
+    module.diagnostic_filter_leaf = leaf;
+    let functions = module.functions.iter_mut().map(|(_, function)| function);
+    let entries = module
+        .entry_points
+        .iter_mut()
+        .map(|entry| &mut entry.function);
+    for function in functions.chain(entries) {
+        if function.diagnostic_filter_leaf.is_none() {
+            function.diagnostic_filter_leaf = leaf;
+        }
+    }
+    Ok(())
 }
 
 /// Naga Oil's imported-module writer currently drops explicit member padding

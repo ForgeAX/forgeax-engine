@@ -32,6 +32,44 @@ export type CaptureSubsurfaceFrame = (
   inspect: () => ReturnType<Renderer['inspect']>,
 ) => Promise<void>;
 
+function diffusionTestTextures(world: World) {
+  const data = new Uint8Array(128 * 128 * 4);
+  for (let y = 0; y < 128; y++)
+    for (let x = 0; x < 128; x++) data.set([x >= 64 ? 255 : 0, 0, 0, 255], (y * 128 + x) * 4);
+  const texture: TextureAsset = {
+    kind: 'texture',
+    shape: { viewDimension: '2d', extent: { width: 128, height: 128 } },
+    format: 'rgba8unorm',
+    colorSpace: 'linear',
+    mips: { kind: 'none' },
+    data,
+  };
+  const textureHandle = testAssets(world).create(texture).unwrap();
+  const lightingNormals = data.slice();
+  for (let pixel = 0; pixel < 128 * 128; pixel++) {
+    lightingNormals.set([pixel % 128 >= 64 ? 158 : 98, 128, 251, 255], pixel * 4);
+  }
+  const normalHandle = testAssets(world)
+    .create({ ...texture, data: lightingNormals })
+    .unwrap();
+  const transmissionMask = data.slice();
+  for (let pixel = 0; pixel < 128 * 128; pixel++)
+    transmissionMask[pixel * 4 + 3] = data[pixel * 4] ?? 0;
+  const transmissionTexture = testAssets(world)
+    .create({
+      ...texture,
+      data: transmissionMask,
+    })
+    .unwrap();
+  const emissionData = new Uint8Array(128 * 128 * 4);
+  for (let pixel = 0; pixel < 128 * 128; pixel++)
+    emissionData.set([255, pixel === 64 * 128 + 64 ? 255 : 0, 255, 255], pixel * 4);
+  const emission = testAssets(world)
+    .create({ ...texture, data: emissionData })
+    .unwrap();
+  return { textureHandle, normalHandle, transmissionTexture, emission };
+}
+
 /** Same public material and production graph on Browser WebGPU and Dawn. */
 export async function verifySubsurface(
   renderer: Renderer,
@@ -82,41 +120,21 @@ export async function verifySubsurface(
       vertices: packInterleavedVertexAttributes(attributes, count).unwrap().vertices,
     };
   }
-  const data = new Uint8Array(128 * 128 * 4);
-  for (let y = 0; y < 128; y++)
-    for (let x = 0; x < 128; x++) data.set([x >= 64 ? 255 : 0, 0, 0, 255], (y * 128 + x) * 4);
-  const texture: TextureAsset = {
-    kind: 'texture',
-    shape: { viewDimension: '2d', extent: { width: 128, height: 128 } },
-    format: 'rgba8unorm',
-    colorSpace: 'linear',
-    mips: { kind: 'none' },
-    data,
-  };
-  const textureHandle = testAssets(world).create(texture).unwrap();
-  const transmissionMask = data.slice();
-  for (let pixel = 0; pixel < 128 * 128; pixel++)
-    transmissionMask[pixel * 4 + 3] = data[pixel * 4] ?? 0;
-  const transmissionTexture = testAssets(world)
-    .create({
-      ...texture,
-      data: transmissionMask,
-    })
-    .unwrap();
-  const emissionData = new Uint8Array(128 * 128 * 4);
-  for (let pixel = 0; pixel < 128 * 128; pixel++)
-    emissionData.set([255, pixel === 64 * 128 + 64 ? 255 : 0, 255, 255], pixel * 4);
-  const emission = testAssets(world)
-    .create({ ...texture, data: emissionData })
-    .unwrap();
+  const { textureHandle, normalHandle, transmissionTexture, emission } =
+    diffusionTestTextures(world);
   let specularOnly = false;
   let transmissionOnly = false;
   const makeMaterial = (radius: number, weight: number): MaterialAsset => {
     const material = Materials.standard({
-      baseColor: [1, 1, 1, 1],
+      baseColor: specularOnly ? [1, 1, 1, 1] : [1, 0, 0, 1],
       ...(specularOnly
         ? {}
-        : { baseColorTexture: { texture: textureHandle }, emissiveTexture: { texture: emission } }),
+        : {
+            ...(transmissionOnly
+              ? { baseColorTexture: { texture: textureHandle } }
+              : { normalTexture: { texture: normalHandle } }),
+            emissiveTexture: { texture: emission },
+          }),
       metallic: specularOnly ? 1 : 0,
       specular: specularOnly ? 1 : 0,
       roughness: specularOnly ? 0.15 : 1,
@@ -124,8 +142,8 @@ export async function verifySubsurface(
       // The cooked foliage alias owns a separate authored schema. Keep the
       // emission signal identical when comparing it with the Standard surface.
       emissiveIntensity: 1,
-      subsurfaceRadius: [radius, radius, radius],
-      subsurfaceWeight: weight,
+      profileShapeMm: [radius, radius, radius],
+      scatterMask: weight,
       ...(transmissionOnly
         ? {
             diffuseTransmission: 0.5,
@@ -217,7 +235,7 @@ export async function verifySubsurface(
   const light = world
     .spawn({
       component: DirectionalLight,
-      data: { direction: [0, 0, -1], intensity: 3, castShadow: false },
+      data: { direction: [-1, 0, 0], intensity: 3, castShadow: false },
     })
     .unwrap();
   const sample = async (radius: number, weight: number) => {
@@ -252,7 +270,8 @@ export async function verifySubsurface(
     const observed = renderValue(await renderer.observe(receipt, { include: ['linear-hdr'] }));
     const hdr = observed.observations?.find((attachment) => attachment.domain === 'linear-hdr');
     if (!hdr) throw new Error('Missing real HDR observation');
-    const passes = renderer.inspect().perFramePassNames;
+    const inspection = renderer.inspect({ fields: ['featureGraph', 'perFramePassNames'] });
+    const passes = inspection.perFramePassNames;
     expect(hdr.metadata.format).toBe('rgba16float');
     expect(errors).toEqual([]);
     return {
@@ -262,6 +281,7 @@ export async function verifySubsurface(
         halfFloat.f16ToF32,
       ),
       passes,
+      topology: inspection.featureGraph?.last.topologyKey,
     };
   };
   try {
@@ -270,8 +290,9 @@ export async function verifySubsurface(
       disabled = await sample(6, 0),
       active = await sample(6, 1);
     expect(equalBytes(disabled.bytes, baseline.bytes)).toBe(true);
-    expect(baseline.passes).not.toContain('subsurface-vertical');
-    expect(active.passes).toContain('subsurface-vertical');
+    expect(baseline.passes).not.toContain('subsurface-compose');
+    expect(active.passes).toContain('subsurface-compose');
+    expect(active.topology).toContain('"deferredDisplay"');
     let spread = 0;
     let emissionError = 0;
     for (let index = 0; index < active.pixels.length; index += 4) {
@@ -291,10 +312,9 @@ export async function verifySubsurface(
       Math.max(...baseline.pixels.filter((_value, index) => index % 4 === 2)),
       'the emission-preservation control must carry a nonzero signal',
     ).toBeCloseTo(0.125, 3);
-    expect(
-      spread,
-      'ordinary material must diffuse the step, not merely add transmission',
-    ).toBeGreaterThan(0.01);
+    expect(spread, 'diffusion must transport irradiance across the lighting edge').toBeGreaterThan(
+      0.01,
+    );
     expect(equalBytes((await sample(0, 1)).bytes, baseline.bytes)).toBe(true);
     if (kind === 'rigid') {
       transmissionOnly = true;
@@ -303,7 +323,7 @@ export async function verifySubsurface(
         .set(light, DirectionalLight, { direction: [0, 0, 1], intensity: 3, castShadow: false })
         .unwrap();
       const transmitted = await sample(0, 1);
-      expect(transmitted.passes).not.toContain('subsurface-vertical');
+      expect(transmitted.passes).not.toContain('subsurface-compose');
       expect(
         Math.max(...transmitted.pixels.filter((_value, index) => index % 4 === 0)),
         'cooked thin-transmission contract produces a real backlit red lobe',
@@ -352,8 +372,8 @@ export async function verifySubsurface(
         metallic: 0,
         specular: 0,
         roughness: 1,
-        subsurfaceRadius: [6, 6, 6],
-        subsurfaceWeight: 1,
+        profileShapeMm: [6, 6, 6],
+        scatterMask: 1,
       });
       const sentinelEntity = world
         .spawn(
@@ -432,7 +452,7 @@ export async function verifySubsurface(
     });
     world.despawn(probe).unwrap();
     errors.length = 0;
-    expect((await sample(0, 1)).passes).not.toContain('subsurface-vertical');
+    expect((await sample(0, 1)).passes).not.toContain('subsurface-compose');
     if (kind === 'rigid') {
       const profileMesh = testAssets(world).create(geometry).unwrap();
       const roster = Array.from({ length: 17 }, (_, index) =>
@@ -451,8 +471,8 @@ export async function verifySubsurface(
                     .create(
                       Materials.standard({
                         baseColor: [1, 1, 1, 1],
-                        subsurfaceRadius: [0.5 + index * 0.6, 2, 1],
-                        subsurfaceWeight: 1,
+                        profileShapeMm: [0.5 + index * 0.6, 2, 1],
+                        scatterMask: 1,
                       }),
                     )
                     .unwrap(),
@@ -478,7 +498,7 @@ export async function verifySubsurface(
       });
       for (const item of roster) world.despawn(item).unwrap();
       errors.length = 0;
-      expect((await sample(0, 1)).passes).not.toContain('subsurface-vertical');
+      expect((await sample(0, 1)).passes).not.toContain('subsurface-compose');
     }
   } finally {
     unsubscribe();

@@ -1,6 +1,6 @@
 import { executable, rootVector } from '../../../../shader/src/__tests__/sdf-surface-root.fixture';
 import { sdfSurfaceCandidatesWgsl } from '../../../../shader/src/sdf-surface-candidates-wgsl';
-import { SCREEN_PROBE_DF_RECEIVER_WGSL } from '../../raytracing/screen-probe-df-receiver';
+import { SCREEN_PROBE_DF_RECEIVER_WGSL } from '../../raytracing/screen-probe-receiver';
 
 /** Executes actual integer/branch control. Slab/geometry are explicit callbacks,
  * not a CPU emulation of WGSL interval arithmetic or a GPU qualification. */

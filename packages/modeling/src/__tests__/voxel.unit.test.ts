@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { computeCacheKey, runComputeJob, WorkMeter } from '../compute/job';
 import { tsProcessBackend } from '../compute/process-backend';
-import { decodeSdf, encodeSdf, surfaceNets } from '../compute/voxel-ts';
+import { decodeSdf, encodeSdf, runVoxelJob } from '../compute/voxel-ts';
+import { decodeSnapshot } from '../fxem';
 import { meshVolume, type Tuple3 } from '../geom';
 import { debugValidate } from '../invariants';
 import { type Model, model } from '../model';
@@ -57,6 +58,33 @@ function metrics(m: Model): Record<string, number> {
   const info = m.journal.at(-1)?.diagnostics?.find((d) => d.severity === 'info');
   return (info?.detail as { metrics: Record<string, number> }).metrics;
 }
+
+it('bounds a selected live face by its own vertices after an earlier face was removed', () => {
+  const m = model();
+  const mesh = m.editMesh;
+  for (const [i, x] of [0, 10, 20].entries()) {
+    const vertices = [
+      mesh.addVertex(x, 0, 0),
+      mesh.addVertex(x + 1, 0, 0),
+      mesh.addVertex(x, 1, 0),
+    ];
+    const added = mesh.addFace(vertices);
+    expect(added.ok).toBe(true);
+    if (added.ok) mesh.addTag(added.value, mesh.tagIndex(`f${i}`, true));
+  }
+  const options = { voxelSize: 0.25, band: 2, sign: 'winding' } as const;
+  const original = m.voxel.fromMesh(sel.tag('f1'), options);
+  expect(m.poisoned).toBeUndefined();
+  expect(original.isEmpty).toBe(false);
+  m.delete(sel.tag('f0'));
+  const after = m.voxel.fromMesh(sel.tag('f1'), options);
+  expect(m.poisoned).toBeUndefined();
+  expect(after.origin).toEqual(original.origin);
+  expect(after.dims).toEqual(original.dims);
+  expect(after.voxelSize).toBe(original.voxelSize);
+  expect(after.band).toBe(original.band);
+  expect(after.values).toEqual(original.values);
+});
 
 describe('voxel job: narrow-band SDF and Surface Nets', () => {
   it('a sphere SDF matches the analytic distance and meshes within voxel tolerance', {
@@ -513,11 +541,29 @@ describe('voxel job: narrow-band SDF and Surface Nets', () => {
         nearest: new Int32Array(n * n * n).fill(-1),
       };
       for (const sharp of [false, true]) {
-        const surface = surfaceNets(grid, { iso: 0, smooth: 0, sharp }, new WorkMeter(1e9));
+        const surface = runVoxelJob(
+          {
+            kind: 'voxel',
+            inputs: [encodeSdf(grid)],
+            params: {
+              operation: 'mesh',
+              faces: 'all',
+              voxelSize: 1,
+              band: 4,
+              sign: 'winding',
+              iso: 0,
+              smooth: 0,
+              sharp,
+            },
+          },
+          new WorkMeter(1e9),
+        );
         if (!surface.ok) throw new Error(`trial ${trial}: ${surface.error.expected}`);
-        expect(isClosed(surface.value.mesh)).toBe(true);
-        expect(debugValidate(surface.value.mesh)).toEqual([]);
-        faces += surface.value.mesh.faceCount;
+        const decoded = decodeSnapshot(surface.value.outputs[0] as Uint8Array);
+        if (!decoded.ok) throw decoded.error;
+        expect(isClosed(decoded.value)).toBe(true);
+        expect(debugValidate(decoded.value)).toEqual([]);
+        faces += decoded.value.faceCount;
       }
     }
     expect(faces).toBeGreaterThan(0);

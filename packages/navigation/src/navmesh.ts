@@ -1,7 +1,108 @@
-import { err, type NavigationMeshAsset, ok, type Result } from '@forgeax/engine-types';
+import {
+  type AssetDecoderContribution,
+  AssetError,
+  type AssetKind,
+  err,
+  type NavigationMeshAsset,
+  ok,
+  type Result,
+} from '@forgeax/engine-types';
 import { invalidInput, type NavigationError } from './errors';
 import { createNavigationGraph, type NavigationEdge, type NavigationGraph } from './graph';
-import { MAX_POLYGONS, validateNavigationMesh } from './validate-navmesh';
+
+export const MAX_POLYGONS = 131072;
+
+function validNavMeshHeader(input: NavigationMeshAsset): boolean {
+  return (
+    !!input &&
+    input.kind === 'navigation-mesh' &&
+    input.version === 'recast-poly/1' &&
+    typeof input.sourceDigest === 'string' &&
+    input.sourceDigest.length > 0 &&
+    Array.isArray(input.vertices) &&
+    input.vertices.length >= 9 &&
+    input.vertices.length % 3 === 0 &&
+    input.vertices.length <= 786432 &&
+    Array.isArray(input.polygons) &&
+    input.polygons.length >= 1 &&
+    input.polygons.length <= MAX_POLYGONS
+  );
+}
+
+function validNavSettings(s: NavigationMeshAsset['settings']): boolean {
+  return (
+    !!s &&
+    [s.radius, s.height, s.maxSlopeDeg, s.maxStep, s.cellSize, s.cellHeight].every(
+      Number.isFinite,
+    ) &&
+    s.radius >= 0 &&
+    s.height > 0 &&
+    s.maxSlopeDeg >= 0 &&
+    s.maxSlopeDeg < 90 &&
+    s.maxStep >= 0 &&
+    s.cellSize > 0 &&
+    s.cellHeight > 0
+  );
+}
+
+function validateNavPolygon(
+  polygon: readonly number[],
+  vertices: readonly number[],
+  shared: Map<string, number>,
+): NavigationError | undefined {
+  if (
+    !Array.isArray(polygon) ||
+    polygon.length < 3 ||
+    polygon.length > 6 ||
+    new Set(polygon).size !== polygon.length ||
+    polygon.some((index) => !Number.isInteger(index) || index < 0 || index >= vertices.length / 3)
+  )
+    return invalidInput('polygon', polygon, '3..6 distinct in-range indices');
+  let sign = 0;
+  for (let i = 0; i < polygon.length; i++) {
+    const a = polygon[i] as number,
+      b = polygon[(i + 1) % polygon.length] as number;
+    const ax = vertices[a * 3] as number,
+      az = vertices[a * 3 + 2] as number;
+    const bx = vertices[b * 3] as number,
+      bz = vertices[b * 3 + 2] as number;
+    if (ax === bx && az === bz)
+      return invalidInput('polygon', polygon, 'Convex nondegenerate XZ polygon');
+    for (const index of polygon) {
+      const cross =
+        (bx - ax) * ((vertices[index * 3 + 2] as number) - az) -
+        (bz - az) * ((vertices[index * 3] as number) - ax);
+      if (Math.abs(cross) <= 1e-10) continue;
+      if (sign && sign * cross < 0)
+        return invalidInput('polygon', polygon, 'Convex nondegenerate XZ polygon');
+      sign = Math.sign(cross);
+    }
+    const key = `${Math.min(a, b)}:${Math.max(a, b)}`;
+    const count = (shared.get(key) ?? 0) + 1;
+    if (count > 2) return invalidInput('polygon', polygon, 'Manifold shared edges');
+    shared.set(key, count);
+  }
+  return sign ? undefined : invalidInput('polygon', polygon, 'Nonzero XZ area');
+}
+
+/** Validate bounded POD topology without copying source data or constructing a query/BVH. */
+export function validateNavigationMesh(
+  input: NavigationMeshAsset,
+): Result<NavigationMeshAsset, NavigationError> {
+  if (!validNavMeshHeader(input))
+    return err(invalidInput('navigation-mesh', input, 'Versioned bounded polygon data'));
+  for (const value of input.vertices)
+    if (!Number.isFinite(value))
+      return err(invalidInput('vertices', value, 'Finite vertex channels'));
+  if (!validNavSettings(input.settings))
+    return err(invalidInput('settings', input.settings, 'Finite ground-agent bake settings'));
+  const shared = new Map<string, number>();
+  for (const polygon of input.polygons) {
+    const problem = validateNavPolygon(polygon, input.vertices, shared);
+    if (problem) return err(problem);
+  }
+  return ok(input);
+}
 
 export type NavigationPoint = readonly [number, number, number];
 export interface NavigationProjection {
@@ -67,6 +168,12 @@ function closest(
   ci: number,
   out: [number, number, number],
 ): void {
+  const set = (x: number, y: number, z: number): true => {
+    out[0] = x;
+    out[1] = y;
+    out[2] = z;
+    return true;
+  };
   const ax = vertices[ai * 3] as number,
     ay = vertices[ai * 3 + 1] as number,
     az = vertices[ai * 3 + 2] as number,
@@ -87,29 +194,17 @@ function closest(
     apz = p[2] - az,
     d1 = abx * apx + aby * apy + abz * apz,
     d2 = acx * apx + acy * apy + acz * apz;
-  if (d1 <= 0 && d2 <= 0) {
-    out[0] = ax;
-    out[1] = ay;
-    out[2] = az;
-    return;
-  }
+  if (d1 <= 0 && d2 <= 0 && set(ax, ay, az)) return;
   const bpx = p[0] - bx,
     bpy = p[1] - by,
     bpz = p[2] - bz,
     d3 = abx * bpx + aby * bpy + abz * bpz,
     d4 = acx * bpx + acy * bpy + acz * bpz;
-  if (d3 >= 0 && d4 <= d3) {
-    out[0] = bx;
-    out[1] = by;
-    out[2] = bz;
-    return;
-  }
+  if (d3 >= 0 && d4 <= d3 && set(bx, by, bz)) return;
   const vc = d1 * d4 - d3 * d2;
   if (vc <= 0 && d1 >= 0 && d3 <= 0) {
     const t = d1 / (d1 - d3);
-    out[0] = ax + t * (bx - ax);
-    out[1] = ay + t * (by - ay);
-    out[2] = az + t * (bz - az);
+    set(ax + t * abx, ay + t * aby, az + t * abz);
     return;
   }
   const cpx = p[0] - cx,
@@ -117,34 +212,23 @@ function closest(
     cpz = p[2] - cz,
     d5 = abx * cpx + aby * cpy + abz * cpz,
     d6 = acx * cpx + acy * cpy + acz * cpz;
-  if (d6 >= 0 && d5 <= d6) {
-    out[0] = cx;
-    out[1] = cy;
-    out[2] = cz;
-    return;
-  }
+  if (d6 >= 0 && d5 <= d6 && set(cx, cy, cz)) return;
   const vb = d5 * d2 - d1 * d6;
   if (vb <= 0 && d2 >= 0 && d6 <= 0) {
     const t = d2 / (d2 - d6);
-    out[0] = ax + t * (cx - ax);
-    out[1] = ay + t * (cy - ay);
-    out[2] = az + t * (cz - az);
+    set(ax + t * acx, ay + t * acy, az + t * acz);
     return;
   }
   const va = d3 * d6 - d5 * d4;
   if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
     const t = (d4 - d3) / (d4 - d3 + (d5 - d6));
-    out[0] = bx + t * (cx - bx);
-    out[1] = by + t * (cy - by);
-    out[2] = bz + t * (cz - bz);
+    set(bx + t * (cx - bx), by + t * (cy - by), bz + t * (cz - bz));
     return;
   }
   const inv = 1 / (va + vb + vc),
     v = vb * inv,
     w = vc * inv;
-  out[0] = ax + abx * v + acx * w;
-  out[1] = ay + aby * v + acy * w;
-  out[2] = az + abz * v + acz * w;
+  set(ax + abx * v + acx * w, ay + aby * v + acy * w, az + abz * v + acz * w);
 }
 function verticalPoint(
   p: NavigationPoint,
@@ -181,8 +265,7 @@ function pullCorridor(
   let apex = (portals[0] as readonly [NavigationPoint, NavigationPoint])[0],
     left = apex,
     right = apex;
-  let apexIndex = 0,
-    leftIndex = 0,
+  let leftIndex = 0,
     rightIndex = 0,
     work = 0;
   const points: number[] = [...apex];
@@ -190,6 +273,12 @@ function pullCorridor(
     (c[0] - a[0]) * (b[2] - a[2]) - (b[0] - a[0]) * (c[2] - a[2]);
   const same = (a: NavigationPoint, b: NavigationPoint) =>
     Math.abs(a[0] - b[0]) + Math.abs(a[2] - b[2]) < 1e-8;
+  const resetApex = (nextApex: NavigationPoint, nextIndex: number) => {
+    points.push(...nextApex);
+    apex = left = right = nextApex;
+    leftIndex = rightIndex = nextIndex;
+    return nextIndex;
+  };
   for (let i = 1; i < portals.length; i++) {
     if (++work > MAX_POLYGONS * 8)
       return err(
@@ -201,14 +290,7 @@ function pullCorridor(
         right = nextRight;
         rightIndex = i;
       } else {
-        points.push(...left);
-        apex = left;
-        apexIndex = leftIndex;
-        left = apex;
-        right = apex;
-        leftIndex = apexIndex;
-        rightIndex = apexIndex;
-        i = apexIndex;
+        i = resetApex(left, leftIndex);
         continue;
       }
     }
@@ -217,14 +299,7 @@ function pullCorridor(
         left = nextLeft;
         leftIndex = i;
       } else {
-        points.push(...right);
-        apex = right;
-        apexIndex = rightIndex;
-        left = apex;
-        right = apex;
-        leftIndex = apexIndex;
-        rightIndex = apexIndex;
-        i = apexIndex;
+        i = resetApex(right, rightIndex);
       }
     }
   }
@@ -466,5 +541,38 @@ export function createNavigationMesh(
     ),
   );
 }
+
+export const navigationMeshContribution: AssetDecoderContribution<
+  NavigationMeshAsset,
+  'navigation-mesh'
+> = {
+  kind: { kind: 'navigation-mesh' } as AssetKind<NavigationMeshAsset, 'navigation-mesh'>,
+  consumer: 'Navigation',
+  decoder: {
+    prepare(input) {
+      const valid = validateNavigationMesh(input);
+      return valid.ok
+        ? ok(valid.value)
+        : err(
+            new AssetError({
+              code: 'asset-invalid-value',
+              expected: valid.error.expected,
+              hint: valid.error.hint,
+            }),
+          );
+    },
+    async decode({ envelope }) {
+      const valid = validateNavigationMesh(envelope.payload);
+      return valid.ok
+        ? ok(valid.value)
+        : err({
+            code: 'asset-package-invalid',
+            expected: valid.error.expected,
+            hint: valid.error.hint,
+            detail: { guid: envelope.guid, reason: 'invalid navigation mesh topology' },
+          });
+    },
+  },
+};
 
 export type { NavigationMesh };

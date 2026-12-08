@@ -20,6 +20,15 @@ pub struct GlobalLookup {
     pub kind: GlobalLookupKind,
     pub entry_arg: Option<usize>,
     pub mutable: bool,
+    /// The sampler a WebGL combined sampler reads its texture through.
+    pub sampler: Option<Handle<GlobalVariable>>,
+    /// A WebGL `bool` uniform: stored as `uint`, which a uniform block can hold,
+    /// and read back as `bool`.
+    pub as_bool: bool,
+    /// A WebGL uniform array of scalars or `vec2`s: each element is stored in a
+    /// `vec4`, which a uniform array can hold, and read back as its leading
+    /// components. The value is the element's component count.
+    pub padded: Option<u8>,
 }
 
 #[derive(Debug, Clone)]

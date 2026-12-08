@@ -47,9 +47,7 @@ it.each([
     scene.add(ground, cube, sun);
     return { scene, camera, material, cube, sun };
   };
-  const stopTracking = THREE.enableThreeSourceTracking();
   const native = make(false);
-  stopTracking();
   const reference = make(true);
   const renderer = rendererFor();
   const original = new OriginalRenderer();
@@ -83,7 +81,7 @@ it.each([
         const works = buildFrameModel(decodeTape(capture.tape.bytes).unwrap()).works;
         expect(
           works.filter((work) =>
-            JSON.stringify(work.pipeline?.descriptor).includes('default-shadow-caster'),
+            JSON.stringify(work.pipeline?.descriptor).includes('standard.shadow'),
           ),
         ).toHaveLength(0);
       }

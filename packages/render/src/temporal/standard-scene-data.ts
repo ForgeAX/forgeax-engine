@@ -335,14 +335,12 @@ export function addStandardSceneSurfaceDataPass(
   depth: RenderPipelineTarget,
   gpuDriven?: RenderPipelineGpuDrivenProjection,
   name = 'standard-scene-surface-data',
-  forwardDisplayDepth?: 'prepass',
 ): Result<void, RenderGraphError> {
   return addTypedScenePass(graph, {
     name,
     ...(gpuDriven === undefined ? {} : { gpuDriven }),
     gpuDrivenFilter: 'opaque',
     standardOpaqueRows: true,
-    ...(forwardDisplayDepth === undefined ? {} : { forwardDisplayDepth }),
     colorTargets: [],
     depth,
     selector: FORWARD_PASS_SELECTOR,

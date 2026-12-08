@@ -31,24 +31,24 @@ function invalid(expected: string): Result<never, AssetError> {
   );
 }
 
-export function prepareRuntimeTextureRange(
+function validateTextureRegionTarget(
   current: unknown,
   region: TextureRegion,
-  limits: Required<AssetLimits>,
-): Result<PreparedAssetRanges, AssetError> {
-  if (
-    current === null ||
-    typeof current !== 'object' ||
-    !('kind' in current) ||
-    current.kind !== 'texture'
-  )
+): Result<
+  {
+    texture: TextureAsset;
+    level: Extract<ReturnType<typeof deriveTextureLayout>, { ok: true }>['value']['levels'][number];
+  },
+  AssetError
+> {
+  if (!current || typeof current !== 'object' || !('kind' in current) || current.kind !== 'texture')
     return invalid('a managed Texture reference');
   if (
-    region === null ||
+    !region ||
     typeof region !== 'object' ||
-    region.origin === null ||
+    !region.origin ||
     typeof region.origin !== 'object' ||
-    region.size === null ||
+    !region.size ||
     typeof region.size !== 'object' ||
     !(region.data instanceof Uint8Array)
   )
@@ -66,6 +66,17 @@ export function prepareRuntimeTextureRange(
     (texture.mips.kind === 'generate' && levelIndex !== 0)
   )
     return invalid('an authored mip level; generated mip levels are derived');
+  return ok({ texture, level });
+}
+
+export function prepareRuntimeTextureRange(
+  current: unknown,
+  region: TextureRegion,
+  limits: Required<AssetLimits>,
+): Result<PreparedAssetRanges, AssetError> {
+  const target = validateTextureRegionTarget(current, region);
+  if (!target.ok) return target;
+  const { texture, level } = target.value;
   const { x, y, z = 0 } = region.origin;
   const { width, height, depthOrArrayLayers: depth = 1 } = region.size;
   if (
@@ -98,11 +109,9 @@ export function prepareRuntimeTextureRange(
   )
     return invalid('whole compressed blocks, including partial blocks at the image edge');
   const rowBytes = Math.ceil(width / block.blockWidth) * block.bytesPerBlock;
-  const rows = Math.ceil(height / block.blockHeight);
-  const imageBytes = rowBytes * rows;
+  const imageBytes = rowBytes * Math.ceil(height / block.blockHeight);
   if (region.data.byteLength !== imageBytes * depth)
     return invalid('exactly the tightly packed bytes for this region');
-  // Source regions are private captures. Each write visits only its own rows.
   const writes = [];
   for (let image = 0; image < depth; image++)
     writes.push({

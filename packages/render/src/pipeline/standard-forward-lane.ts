@@ -8,11 +8,12 @@ import {
 } from '@forgeax/engine-render-graph';
 import type { TextureFormat } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { CLOUD_LAYER_FEATURE_IDENTITY } from '../cloud/contracts';
 import { isMultisampleAntialias, isTemporalAntialias } from '../components/camera';
+import { addTypedDebugOverlayPass } from '../debug-draw-glue';
 import { addProjectedDecalChannels, type ProjectedDecalChannels } from '../decals/graph';
-import { addAtmosphereBackground } from '../environment/background';
+import { addStandardAtmosphere } from '../environment/background';
 import type { GraphEnvironment } from '../environment/ibl';
+import type { GraphAtmosphere } from '../environment/luts';
 import { MOTION_BLUR_FEATURE_IDENTITY } from '../features/motion-blur/motion-blur-feature';
 import {
   GPU_TEXTURE_USAGE_COPY_SRC,
@@ -22,10 +23,8 @@ import {
 import type {
   RenderPipeline,
   RenderPipelineBuildError,
-  RenderPipelineFeatureTarget,
   RenderPipelineFrame,
   RenderPipelineGpuDrivenProjection,
-  RenderPipelineSurfaceMediumPair,
   RenderPipelineTopology,
 } from '../render-pipeline';
 import {
@@ -34,7 +33,7 @@ import {
   type RenderPipelineTarget,
 } from '../render-pipeline';
 import { ssaoUsesLighting } from '../ssao-config';
-import { FORWARD_PASS_SELECTOR, TRANSMISSION_BACK_PASS_SELECTOR } from '../systems/pass-selector';
+import { FORWARD_PASS_SELECTOR } from '../systems/pass-selector';
 import {
   addDefaultDepthPrepass,
   addDefaultDepthVelocity,
@@ -55,25 +54,18 @@ import {
   createStandardSceneSurfaceDepthTarget,
   requireStandardTemporalLane,
 } from '../temporal/standard-scene-data';
-import { addTargetCoveragePass } from '../temporal/target-coverage-attachment';
-import {
-  addTransmissionBackdropPasses,
-  addTransmissionBackdropTemporalPass,
-  standardTransmissionRoute,
-} from '../transmission/backdrop';
-import type { TransmissionDemand } from '../transmission/projection';
 import { addTsrOpaqueGuide } from '../tsr/opaque';
 import type { TemporalSecondaryReactivity } from '../typed-render-graph-primitives';
 import {
-  addReflectionFallbackObservationPass,
+  addObservationCapturePass,
+  addTypedOutputTransformPass,
   addTypedScenePass,
   addTypedSkyboxPass,
   type TypedScenePassOptions,
 } from '../typed-render-graph-primitives';
-import { addTypedShadowPasses, type TypedShadowTargets } from '../typed-shadow-passes';
-import { addWaterFluidGraph } from '../water/fluid-graph';
+import type { TypedShadowTargets } from '../typed-shadow-passes';
 import { addWaterSlwPasses } from '../water/slw-graph';
-import { addOpaqueFogPasses, addTranslucencyVolumetricFogPasses } from './analytic-fog-pass';
+import { addOpaqueFogPasses, forwardOpaqueFogSplit } from './analytic-fog-pass';
 import { addForwardDirectionalShadow, type ForwardInlineSsao } from './forward-directional-shadow';
 import { addForwardScreenData } from './forward-screen-data';
 import { FORWARD_SHADOW_COLOR_ENTRY, isForwardShadowColorEntry } from './forward-shadow-admission';
@@ -83,32 +75,34 @@ import { renderInternalCopySize, renderInternalSize } from './render-extent';
 import {
   addSingleLayerMediumMsaaPairProducer,
   addSingleLayerMediumMsaaSurfaceProducer,
-  addSingleLayerMediumPasses,
-  addSingleLayerMediumRawDepthProducer,
-  requireSingleLayerMediumInputs,
+  declareSingleLayerMediumTargets,
   type SingleLayerMediumMsaaPair,
   type SingleLayerMediumNearestTargets,
 } from './single-layer-medium-passes';
 import {
+  addStandardSceneObservations,
+  addStandardShadows,
+  addStandardTargetCoverage,
+  addStandardTranslucency,
+  addStandardVolumetricFog,
   contributeStandardAfterDepthFeatures,
+  contributeStandardEnvironmentFeatures,
+  contributeStandardWaterInfoFeatures,
   type StandardPipelineBuildContext,
-  standardWaterInfoGraphTargets,
+  viewWaterInfoTargets,
 } from './standard-build-context';
 import {
   contributeStandardCloudComposite,
-  contributeStandardCloudPreOpaque,
-  createStandardCloudSceneTarget,
-  createStandardCloudShadowTarget,
+  declareStandardCloudPhase,
+  type StandardCloudPhase,
 } from './standard-cloud-stage';
 import {
   type StandardForwardReceiverInputs,
   standardForwardReceiverFeatureAccesses,
   standardForwardReceiverInputs,
 } from './standard-forward-receiver';
-import { addForwardSsr } from './standard-forward-ssr';
 import {
-  addStandardClusterMembershipPass,
-  importStandardClusterBuffers,
+  addStandardClusters,
   type StandardClusterGraphBuffers,
   standardClusterReadAccesses,
 } from './standard-lighting/graph';
@@ -119,19 +113,21 @@ import {
   contributeStandardSceneFeatures,
   type StandardPostSurface,
 } from './standard-post';
+import { forwardDirectOutputActive, forwardPrepassDisabled } from './standard-profile';
 import { addScreenSsaoParameters, addStandardScreenSsao } from './standard-screen-ssao';
-import {
-  addCurrentStandardTranslucency,
-  addStandardTransparentPasses,
-} from './standard-transparency';
+import { addStandardTransparentPasses, type StandardMediumInputs } from './standard-transparency';
 import { type ReadViewHzb, viewHzb } from './standard-view-hzb';
 
-function target(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
-  label: string,
-  descriptor: GraphTextureDescriptor,
-): Result<RenderPipelineTarget, RenderGraphError> {
-  return createRenderPipelineTarget(graph, label, descriptor);
+const target = createRenderPipelineTarget;
+
+function stripDirectOpaqueOptions(options: TypedScenePassOptions): TypedScenePassOptions {
+  const {
+    gpuDriven: _gpu,
+    gpuDrivenFilter: _filter,
+    forwardDisplayColor: _display,
+    ...direct
+  } = options;
+  return direct;
 }
 
 /** The lane's scene attachments, fixed once declared. */
@@ -142,7 +138,10 @@ export interface ForwardSceneTargets {
   readonly resolved: RenderPipelineTarget;
   readonly depth: RenderPipelineTarget;
   readonly msaa: boolean;
+  /** True when Standard Forward writes display-encoded color directly to the surface (or 4x MSAA resolving into it). */
+  readonly directOutput?: true;
   readonly waterFoamSimulation?: GraphTextureView;
+  readonly waterTransmissionReactivity?: TemporalSecondaryReactivity;
 }
 
 /** Color/depth/resolve attachments every forward scene pass shares. */
@@ -171,20 +170,58 @@ function sceneColorViewFormats(topology: RenderPipelineTopology, format: Texture
  * frame writes the encoded surface directly.
  */
 export function declareForwardSceneTargets(
-  context: Pick<StandardPipelineBuildContext, 'graph' | 'forwardOutput' | 'currentMaterialDepth'>,
+  context: Pick<
+    StandardPipelineBuildContext,
+    'graph' | 'forwardOutput' | 'currentMaterialDepth' | 'observationCaptureDomains'
+  >,
   topology: RenderPipelineTopology,
   surface: StandardPostSurface,
   msaa: boolean,
   internalSize: GraphTextureDescriptor['size'],
+  sceneFormat = context.forwardOutput?.format ?? 'rgba16float',
 ): Result<ForwardSceneTargets, RenderGraphError> {
   const graph = context.graph;
+  const directOutput =
+    topology.clearOnly !== true &&
+    context.forwardOutput === undefined &&
+    forwardDirectOutputActive(topology.standardProfile);
   const depth = target(graph, 'scene-depth', {
     format: 'depth32float-stencil8',
-    size: internalSize,
+    size: directOutput ? 'surface' : internalSize,
     sampleCount: msaa ? 4 : 1,
   });
   if (!depth.ok) return depth;
-  const sceneFormat = context.forwardOutput?.format ?? 'rgba16float';
+  if (directOutput) {
+    const rawOnly = topology.surface.profile?.kind === 'raw-only';
+    const observeFinal = context.observationCaptureDomains?.includes('final-display') === true;
+    const resolved =
+      rawOnly && observeFinal
+        ? target(graph, 'standard-direct-observed', {
+            format: topology.surface.storageFormat,
+            size: 'surface',
+            sampleCount: 1,
+            usage: GPU_TEXTURE_USAGE_COPY_SRC,
+            domain: 'display-encoded',
+          })
+        : ok(surface.storage);
+    if (!resolved.ok) return resolved;
+    const color = msaa
+      ? target(graph, 'scene-color-msaa', {
+          format: topology.surface.storageFormat,
+          size: 'surface',
+          sampleCount: 4,
+          domain: 'display-encoded',
+        })
+      : resolved;
+    if (!color.ok) return color;
+    return ok({
+      color: color.value,
+      resolved: resolved.value,
+      depth: depth.value,
+      msaa,
+      directOutput: true,
+    });
+  }
   const domain = context.forwardOutput?.domain ?? 'linear-ldr';
   const resolved =
     topology.clearOnly === true && context.forwardOutput?.samplesClearColor !== true
@@ -232,30 +269,6 @@ function encodedSceneColor(
   });
 }
 
-function declareSingleLayerMediumTargets(
-  context: StandardPipelineBuildContext,
-  topology: RenderPipelineTopology,
-  scene: ForwardSceneTargets,
-  internalSize: GraphTextureDescriptor['size'],
-): Result<SingleLayerMediumNearestTargets | undefined, RenderGraphError> {
-  if (topology.singleLayerMedium !== true) return ok(undefined);
-  const sampleCount = scene.msaa ? 4 : 1;
-  const nearestLayer = target(context.graph, 'single-layer-medium-nearest-layer', {
-    format: scene.color.format,
-    size: internalSize,
-    sampleCount,
-    domain: context.forwardOutput?.domain ?? 'linear-ldr',
-  });
-  if (!nearestLayer.ok) return nearestLayer;
-  const nearestDepth = target(context.graph, 'single-layer-medium-nearest-depth', {
-    format: 'depth32float-stencil8',
-    size: internalSize,
-    sampleCount,
-  });
-  if (!nearestDepth.ok) return nearestDepth;
-  return ok({ nearestLayer: nearestLayer.value, nearestDepth: nearestDepth.value });
-}
-
 interface ForwardReflectionTarget {
   readonly attachment: RenderPipelineTarget;
   readonly sampled: RenderPipelineTarget;
@@ -264,7 +277,7 @@ interface ForwardReflectionTarget {
 /** All Forward reflection MRTs resolve through the existing per-target graph contract. */
 function declareForwardReflectionTarget(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
-  name: 'reflection-fallback' | 'reflection-response' | 'reflection-surface',
+  name: 'reflection-fallback',
   enabled: boolean,
   scene: ForwardSceneTargets,
   internalSize: GraphTextureDescriptor['size'],
@@ -293,47 +306,7 @@ function declareForwardReflectionTarget(
   const attachment = scene.msaa
     ? { ...color.value, resolveTarget: sampled.value.view }
     : color.value;
-  const initialized = graph.addRasterPass(`${name}-clear`, {
-    accesses: [
-      { resource: attachment.view, usage: 'color-attachment' },
-      ...(scene.msaa ? [{ resource: sampled.value.view, usage: 'color-attachment' as const }] : []),
-    ],
-    colorAttachments: [
-      {
-        view: attachment.view,
-        ...(attachment.resolveTarget === undefined
-          ? {}
-          : { resolveTarget: attachment.resolveTarget }),
-        loadOp: 'clear',
-        storeOp: 'store',
-        clearValue: { r: 0, g: 0, b: 0, a: 0 },
-      },
-    ],
-    encodeDirect: () => {},
-  });
-  return initialized.ok ? ok({ attachment, sampled: sampled.value }) : initialized;
-}
-
-function addForwardShadows(
-  context: StandardPipelineBuildContext,
-  topology: RenderPipelineTopology,
-  reuseAdjacentShadow: boolean,
-): Result<TypedShadowTargets, RenderPipelineBuildError> {
-  const featureShadows = context.contributeShadowFeatures?.();
-  if (featureShadows !== undefined && !featureShadows.ok) return featureShadows;
-  const fluid = topology.water === true ? addWaterFluidGraph(context) : undefined;
-  if (fluid !== undefined && !fluid.ok) return fluid;
-  return addTypedShadowPasses(context.graph, topology, {
-    currentViews: context.currentShadowViews,
-    currentReceiverDepth: context.currentShadowReceiverDepth,
-    waterInfoTargets: standardWaterInfoGraphTargets(context, context.viewIdentity ?? 'camera:0'),
-    ...(fluid?.ok === true ? { surfaceFluidSimulation: fluid.value } : {}),
-    projectGpuDrivenShadow: context.projectGpuDrivenShadow,
-    shadowFeatures: featureShadows?.value,
-    staticLayers: context.gpuDrivenShadowDepthLayers,
-    depthLayers: context.shadowDepthLayers,
-    reuseAdjacentShadow: reuseAdjacentShadow,
-  });
+  return ok({ attachment, sampled: sampled.value });
 }
 
 /** Clustered lighting imports its buffers and builds light membership; other inputs need none. */
@@ -345,27 +318,32 @@ function addForwardClusters(
 ): Result<StandardClusterGraphBuffers | null, RenderGraphError> {
   if (clearOnly && !(topology.atmosphere === true && topology.atmosphereBackgroundOnly !== true))
     return ok(null);
-  const buffers = importStandardClusterBuffers(
-    graph,
-    lighting,
-    forwardClusterTextureExtent(topology, lighting),
-  );
-  if (!buffers.ok || buffers.value === null) return buffers;
-  const membership = addStandardClusterMembershipPass(graph, lighting, buffers.value);
-  if (!membership.ok) return membership;
-  return buffers;
+  return addStandardClusters(graph, lighting, forwardClusterTextureExtent(topology, lighting));
 }
 
 export function forwardClusterTextureExtent(
   topology: RenderPipelineTopology,
   lighting: StandardTopologyInputValue,
 ): StandardClusterTextureExtent | undefined {
-  if (lighting.kind !== 'clustered' || lighting.transport.kind !== 'cpu-texture') return undefined;
-  const atmosphere = topology.atmosphere === true && topology.atmosphereBackgroundOnly !== true;
-  return atmosphere ? { atmosphere: true } : undefined;
+  // Both transports address the atlas in the Cluster uniform. These are the
+  // dimensions of one tile, as used by the producer and sampled by the shader.
+  const screen =
+    forwardScreenDemand(topology) && topology.forwardDirectionalShadow?.mode !== 'screen'
+      ? renderInternalCopySize(topology)
+      : undefined;
+  const atmosphere =
+    lighting.kind === 'clustered' &&
+    lighting.transport.kind === 'cpu-texture' &&
+    topology.atmosphere === true &&
+    topology.atmosphereBackgroundOnly !== true;
+  if (screen === undefined && !atmosphere) return undefined;
+  return {
+    ...(screen === undefined ? {} : { screen }),
+    ...(atmosphere ? { atmosphere: true } : {}),
+  };
 }
 
-interface ForwardSsaoProjection {
+interface ForwardPrepassProjection {
   /** Exact scene attachment rasterized by the primary depth producer. */
   readonly predepth?: RenderPipelineTarget;
   /** Single-sample screen depth, produced only when a consumer actually reads it. */
@@ -445,8 +423,6 @@ function addForwardSurfaceData(
   context: StandardPipelineBuildContext,
   gpuDriven: RenderPipelineGpuDrivenProjection | undefined,
   sceneDepth: RenderPipelineTarget,
-  aoEnabled: boolean,
-  displayDepth: 'prepass' | undefined,
   velocity: RenderPipelineTarget | undefined,
   msaaTemporal: RenderPipelineTarget | undefined,
   multisampled: boolean,
@@ -470,7 +446,6 @@ function addForwardSurfaceData(
       sceneDepth,
       gpuDriven,
       'standard-scene-surface-data',
-      aoEnabled ? undefined : displayDepth,
     );
     return produced.ok ? ok(undefined) : produced;
   }
@@ -484,14 +459,9 @@ function addForwardResolvedScreenDepth(
   gpuDriven: RenderPipelineGpuDrivenProjection | undefined,
   sceneDepth: RenderPipelineTarget,
   dimensions: { readonly width: number; readonly height: number },
-  temporalDepthRequired: boolean,
-  screenDepthRequired: boolean,
-  aoEnabled: boolean,
-  nativeHzb: boolean,
+  inputs: ReturnType<typeof forwardEarlyDepthInputs>,
   multisampled: boolean,
   velocity: RenderPipelineTarget | undefined,
-  resolveTemporal: RenderPipelineTarget | undefined,
-  needsSceneDataDepth: boolean,
 ): Result<
   {
     readonly screenDepth: RenderPipelineTarget | undefined;
@@ -499,15 +469,20 @@ function addForwardResolvedScreenDepth(
   },
   RenderGraphError
 > {
-  const canResolveDepth = topology.lane.storageBuffer;
+  const {
+    centerDepthRequired,
+    screenDepthRequired,
+    aoEnabled,
+    nativeHzb,
+    resolveTemporal,
+    needsSceneDataDepth,
+  } = inputs;
   const centered = addForwardCenterDepth(
     context,
     gpuDriven,
     sceneDepth,
     dimensions,
-    temporalDepthRequired ||
-      (!canResolveDepth &&
-        (screenDepthRequired || (aoEnabled && !nativeHzb) || topology.inlineSsr === true)),
+    centerDepthRequired,
     multisampled ? velocity : undefined,
   );
   if (!centered.ok) return centered;
@@ -534,45 +509,11 @@ function addForwardResolvedScreenDepth(
   });
 }
 
-function forwardNeedsEarlyDepth(
+function forwardEarlyDepthInputs(
   topology: RenderPipelineTopology,
-  aoEnabled: boolean,
-  screenDepthRequired: boolean,
-  inputs: {
-    readonly temporalDepthRequired: boolean;
-    readonly velocity: RenderPipelineTarget | undefined;
-    readonly msaaTemporal: RenderPipelineTarget | undefined;
-    readonly displayDepth: 'prepass' | undefined;
-  },
-): boolean {
-  return (
-    aoEnabled ||
-    screenDepthRequired ||
-    topology.forwardDirectionalShadow?.mode === 'screen' ||
-    topology.inlineSsr === true ||
-    topology.materialSceneDepth === true ||
-    topology.water === true ||
-    inputs.temporalDepthRequired ||
-    inputs.velocity !== undefined ||
-    inputs.msaaTemporal !== undefined ||
-    // The display lane has its own per-frame depth-write admission.
-    inputs.displayDepth !== undefined
-  );
-}
-
-/** Primary depth is the scene attachment; semantic consumers get only their required outputs. */
-export function addForwardSsao(
-  context: StandardPipelineBuildContext,
-  topology: RenderPipelineTopology,
-  gpuDriven: RenderPipelineGpuDrivenProjection | undefined,
-  clearOnly: boolean,
-  sceneDepth: RenderPipelineTarget,
+  msaaTemporal: RenderPipelineTarget | undefined,
   temporalDepthRequired: boolean,
-  displayDepth?: 'prepass',
-  velocity?: RenderPipelineTarget,
-  msaaTemporal?: RenderPipelineTarget,
-): Result<ForwardSsaoProjection, RenderGraphError> {
-  if (clearOnly) return ok({ ao: undefined });
+) {
   const aoEnabled = ssaoUsesLighting(topology.config?.ambientOcclusion);
   const needsSceneDataDepth =
     topology.sceneDataBindings?.some(
@@ -584,45 +525,65 @@ export function addForwardSsao(
     resolveTemporal !== undefined ||
     needsSceneDataDepth ||
     forwardScreenDemand(topology) ||
-    (topology.inlineSsr !== true && topology.ssr?.status === 'admitted') ||
     (aoEnabled && !(receiver?.mode === 'screen' && receiver.ambientOcclusion === true));
-  if (
-    !forwardNeedsEarlyDepth(topology, aoEnabled, screenDepthRequired, {
-      temporalDepthRequired,
-      velocity,
-      msaaTemporal,
-      displayDepth,
-    })
-  )
-    return ok({ ao: undefined });
   const nativeHzb = topology.lane.compute && topology.lane.storageTexture !== false;
+  const centerDepthRequired =
+    temporalDepthRequired ||
+    (!topology.lane.storageBuffer &&
+      (screenDepthRequired || (aoEnabled && !nativeHzb) || topology.inlineSsr === true));
+  return {
+    aoEnabled,
+    needsSceneDataDepth,
+    resolveTemporal,
+    screenDepthRequired,
+    nativeHzb,
+    centerDepthRequired,
+  };
+}
+
+/** Primary depth is the scene attachment; semantic consumers get only their required outputs. */
+export function addForwardPrepass(
+  context: StandardPipelineBuildContext,
+  topology: RenderPipelineTopology,
+  gpuDriven: RenderPipelineGpuDrivenProjection | undefined,
+  clearOnly: boolean,
+  sceneDepth: RenderPipelineTarget,
+  temporalDepthRequired: boolean,
+  velocity?: RenderPipelineTarget,
+  msaaTemporal?: RenderPipelineTarget,
+): Result<ForwardPrepassProjection, RenderGraphError> {
+  if (clearOnly || forwardPrepassDisabled(topology.standardProfile)) return ok({ ao: undefined });
+  const inputs = forwardEarlyDepthInputs(topology, msaaTemporal, temporalDepthRequired);
   const dimensions = renderInternalCopySize(topology);
   const multisampled = sceneDepth.sampleCount > 1;
-  const surfaceData = addForwardSurfaceData(
-    context,
-    gpuDriven,
-    sceneDepth,
-    aoEnabled,
-    displayDepth,
-    velocity,
-    msaaTemporal,
-    multisampled,
-  );
-  if (!surfaceData.ok) return surfaceData;
+  // A portable MSAA depth attachment cannot be sampled. When early screen-space
+  // consumers need a texture, their shared prepass writes the 1x depth directly.
+  // The opaque color pass then owns the separate 4x depth attachment.
+  const centerOnly =
+    multisampled &&
+    !topology.lane.storageBuffer &&
+    msaaTemporal === undefined &&
+    inputs.centerDepthRequired;
+  if (!centerOnly) {
+    const surfaceData = addForwardSurfaceData(
+      context,
+      gpuDriven,
+      sceneDepth,
+      velocity,
+      msaaTemporal,
+      multisampled,
+    );
+    if (!surfaceData.ok) return surfaceData;
+  }
   const resolved = addForwardResolvedScreenDepth(
     context,
     topology,
     gpuDriven,
     sceneDepth,
     dimensions,
-    temporalDepthRequired,
-    screenDepthRequired,
-    aoEnabled,
-    nativeHzb,
+    inputs,
     multisampled,
     velocity,
-    resolveTemporal,
-    needsSceneDataDepth,
   );
   if (!resolved.ok) return resolved;
   const { screenDepth } = resolved.value;
@@ -632,7 +593,7 @@ export function addForwardSsao(
   if (!lighting.ok) return lighting;
   return ok({
     ...lighting.value,
-    predepth: sceneDepth,
+    ...(centerOnly ? {} : { predepth: sceneDepth }),
     screenDepth,
     temporal: resolved.value.temporal,
     ...(decals.value === undefined ? {} : { decals: decals.value }),
@@ -645,10 +606,13 @@ function addForwardAoAndHzb(
   sceneDepth: RenderPipelineTarget,
   screenDepth: RenderPipelineTarget | undefined,
   size: { readonly width: number; readonly height: number },
-): Result<Pick<ForwardSsaoProjection, 'ao' | 'inlineAo' | 'hzb' | 'hzbDepth'>, RenderGraphError> {
+): Result<
+  Pick<ForwardPrepassProjection, 'ao' | 'inlineAo' | 'hzb' | 'hzbDepth'>,
+  RenderGraphError
+> {
   const aoEnabled = ssaoUsesLighting(topology.config?.ambientOcclusion);
-  const ssr = topology.inlineSsr === true || topology.ssr?.status === 'admitted';
-  if (!aoEnabled && !ssr) return ok({ ao: undefined });
+  const inlineSsr = topology.inlineSsr === true;
+  if (!aoEnabled && !inlineSsr) return ok({ ao: undefined });
   const hzbDepth = screenDepth ?? sceneDepth;
   const depth = context.graph.view(hzbDepth.texture, { dimension: '2d', aspect: 'depth-only' });
   if (!depth.ok) return depth;
@@ -657,7 +621,9 @@ function addForwardAoAndHzb(
     topology,
     depth.value,
     size,
-    ssr ? undefined : 1,
+    // traceSsrRay selects round(1 + floor(i/2) * 8 * roughness / steps).
+    // With i < steps and roughness <= 1, mip five is the highest possible read.
+    inlineSsr ? 6 : 1,
     undefined,
     hzbDepth.sampleCount > 1,
   );
@@ -679,61 +645,22 @@ function addForwardAoAndHzb(
   return ao.ok ? ok({ ao: ao.value, hzb, hzbDepth }) : ao;
 }
 
-/** Atmosphere production precedes the captures and receivers that consume its environment. */
-function addForwardAtmosphere(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
-  topology: RenderPipelineTopology,
-  color: RenderPipelineTarget,
-  shadows: TypedShadowTargets,
-  clusters: StandardClusterGraphBuffers | null,
-  cloudShadow: RenderPipelineTarget | undefined,
-): Result<GraphEnvironment | undefined, RenderGraphError> {
-  if (topology.atmosphereBackgroundOnly === true) {
-    return addAtmosphereBackground(
-      graph,
-      color,
-      {},
-      { mode: 'sky', computeSkySh: topology.lane.compute && topology.lane.storageBuffer },
-    );
-  }
-  return addAtmosphereBackground(
-    graph,
-    color,
-    { directional: shadows.directional?.view, cloud: cloudShadow?.view },
-    {
-      mode: 'full',
-      clusters,
-      computeSkySh: topology.lane.compute && topology.lane.storageBuffer,
-      fastAerialPerspective:
-        topology.standardProfile?.atmosphere?.aerialPerspectiveQuality === 'fast',
-    },
-  );
-}
-
 function projectForwardGpuDriven(
   context: StandardPipelineBuildContext,
   color: RenderPipelineTarget,
   reflectionFallback: RenderPipelineTarget | undefined,
-  reflectionResponse: RenderPipelineTarget | undefined,
-  reflectionSurface: RenderPipelineTarget | undefined,
 ): Result<RenderPipelineGpuDrivenProjection | undefined, RenderPipelineBuildError> {
   return context.projectGpuDriven({
     format: color.format,
     sampleCount: color.sampleCount,
     ...(reflectionFallback === undefined
       ? {}
-      : {
-          additionalColorFormats: [
-            reflectionFallback.format,
-            ...(reflectionResponse === undefined ? [] : [reflectionResponse.format]),
-            ...(reflectionSurface === undefined ? [] : [reflectionSurface.format]),
-          ],
-        }),
+      : { additionalColorFormats: [reflectionFallback.format] }),
   });
 }
 
 /** Admit the temporal lane, then produce scene data and target coverage for it. */
-function addForwardSceneData(
+export function addForwardSceneData(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
   temporalDemand: ReturnType<typeof aggregateTemporalDemand>,
@@ -743,10 +670,6 @@ function addForwardSceneData(
   directVelocity = false,
 ): Result<RenderPipelineTarget | undefined, RenderPipelineBuildError> {
   const graph = context.graph;
-  const waterInfoTargets = standardWaterInfoGraphTargets(
-    context,
-    context.viewIdentity ?? 'camera:0',
-  );
   const temporalAdmission = requireStandardTemporalLane({
     demand: temporalDemand,
     compute: topology.lane.compute,
@@ -781,7 +704,7 @@ function addForwardSceneData(
       depth,
       gpuDriven,
       'opaque',
-      waterInfoTargets,
+      viewWaterInfoTargets(context),
       context.getWaterMeshGraphAccesses?.(),
     );
     if (!producer.ok) return producer;
@@ -789,116 +712,7 @@ function addForwardSceneData(
   return ok(temporal);
 }
 
-/** Opaque/translucent scene-pass inputs every forward scene pass shares. */
-type ForwardScenePassTemplate = {
-  readonly environment: GraphEnvironment | undefined;
-} & StandardForwardReceiverInputs;
-
-/**
- * Sorted transmission draws the back faces of transmitting surfaces over
- * their own backdrop, then the translucent prefix up to the first
- * transmitting draw, after the farther sorted surfaces.
- */
-function addSortedTransmissionPrefix(
-  context: StandardPipelineBuildContext,
-  topology: RenderPipelineTopology,
-  scene: ForwardSceneTargets,
-  template: ForwardScenePassTemplate,
-  demand: TransmissionDemand,
-): Result<void, RenderGraphError> {
-  const graph = context.graph;
-  if (demand.needsBackPass === true) {
-    const backdrop = addTransmissionBackdropPasses({
-      graph,
-      name: 'transmission-backdrop-backs',
-      source: scene.resolved,
-      demand,
-      copySize: renderInternalCopySize(topology),
-      surfaceSize: topology.surface,
-      encodeRoughMip: context.encodeTransmissionMip,
-      includeConsumerPasses: false,
-    });
-    if (!backdrop.ok) return backdrop;
-    const backs = addTypedScenePass(graph, {
-      ...template,
-      name: 'transmission-backs',
-      ...forwardSceneAttachments(scene),
-      selector: TRANSMISSION_BACK_PASS_SELECTOR,
-      colorLoadOp: 'load',
-      depthLoadOp: 'load',
-      recordMode: 'transmission',
-      transparentDepthWrite: true,
-      transmissionBackdrop: backdrop.value.backdrop?.view,
-    });
-    if (!backs.ok) return backs;
-  }
-  const prefix = addTypedScenePass(graph, {
-    ...template,
-    name: 'transparent-before-transmission',
-    ...forwardSceneAttachments(scene),
-    selector: FORWARD_PASS_SELECTOR,
-    colorLoadOp: 'load',
-    depthLoadOp: 'load',
-    recordMode: 'translucent-before-transmission',
-    transparentDepthWrite: true,
-  });
-  if (!prefix.ok) return prefix;
-  return ok(undefined);
-}
-
-/** Shade the single-layer medium over the shared opaque backdrop and raw depth. */
-function addForwardSingleLayerMedium(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
-  topology: RenderPipelineTopology,
-  scene: ForwardSceneTargets,
-  medium: ForwardMediumInputs,
-  backdrop: GraphTextureView | undefined,
-  receiver: StandardForwardReceiverInputs,
-): Result<void, RenderGraphError> {
-  const inputs = requireSingleLayerMediumInputs(medium.nearestTargets, backdrop);
-  if (!inputs.ok) return inputs;
-  const internalSize = renderInternalSize(topology);
-  let rawDepthTarget: RenderPipelineTarget | undefined = medium.opaquePair?.depth;
-  if (rawDepthTarget === undefined) {
-    const rawDepth = addSingleLayerMediumRawDepthProducer({
-      graph,
-      sourceColor: scene.resolved,
-      sourceDepth: scene.depth,
-      size: internalSize,
-    });
-    if (!rawDepth.ok) return rawDepth;
-    rawDepthTarget = rawDepth.value;
-  }
-  const surfacePair: RenderPipelineSurfaceMediumPair = {
-    opaqueColor: medium.opaquePair?.color.view ?? inputs.value.backdrop,
-    rawDepth: { status: 'available', view: rawDepthTarget.view },
-  };
-  return addSingleLayerMediumPasses({
-    graph,
-    size: internalSize,
-    ...inputs.value.nearestTargets,
-    color: scene.color,
-    ...(scene.msaa ? { colorResolve: scene.resolved } : {}),
-    depth: scene.depth,
-    ...receiver,
-    surfacePair,
-    ...(medium.temporal === undefined ? {} : { temporal: medium.temporal }),
-    ...(medium.gpuDriven === undefined ? {} : { gpuDriven: medium.gpuDriven }),
-  });
-}
-
-/** Transmission routing: which backdrop copies and transmitting passes this frame admits. */
-
-/** Inputs only the single-layer medium consumes. */
-interface ForwardMediumInputs {
-  readonly temporal?: RenderPipelineTarget | undefined;
-  readonly nearestTargets: SingleLayerMediumNearestTargets | undefined;
-  readonly opaquePair: SingleLayerMediumMsaaPair | undefined;
-  readonly targetCaptures: GraphTextureView | undefined;
-  readonly gpuDriven: RenderPipelineGpuDrivenProjection | undefined;
-}
-
-function addForwardOpaqueFogStage(
+export function addForwardOpaqueFogStage(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   topology: RenderPipelineTopology,
   scene: ForwardSceneTargets,
@@ -910,15 +724,33 @@ function addForwardOpaqueFogStage(
     topology,
     color: scene.color,
     depth: scene.depth,
-    ...(scene.msaa ? { resolve: scene.resolved } : {}),
+    ...(scene.msaa && scene.directOutput !== true ? { resolve: scene.resolved } : {}),
     atmosphere,
   });
   if (!fogged.ok) return fogged;
-  if (unfoggedOpaque !== undefined) {
-    const unfogged = addTypedScenePass(graph, unfoggedOpaque);
-    if (!unfogged.ok) return unfogged;
-  }
-  return ok(undefined);
+  return unfoggedOpaque === undefined ? ok(undefined) : addTypedScenePass(graph, unfoggedOpaque);
+}
+
+function addDirectForwardTransparentPasses(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+  scene: ForwardSceneTargets,
+  environment: GraphEnvironment | undefined,
+  receiver: StandardForwardReceiverInputs,
+): Result<void, RenderPipelineBuildError> {
+  return addStandardTransparentPasses(graph, {
+    color: scene.color,
+    ...(scene.msaa ? { resolve: scene.resolved } : {}),
+    depth: scene.depth,
+    size: renderInternalSize(topology),
+    transparency: undefined,
+    template: {
+      environment,
+      ...receiver,
+      colorStoreOp: scene.msaa ? ('auto' as const) : ('store' as const),
+      depthStoreOp: 'discard' as const,
+    },
+  });
 }
 
 /**
@@ -926,105 +758,50 @@ function addForwardOpaqueFogStage(
  * and translucent draws. Every translucent writer then fogs itself at its own
  * depth, so blending composes depth-correctly.
  */
-function addForwardTranslucentStages(
+export function addForwardTranslucentStages(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
   scene: ForwardSceneTargets,
   environment: GraphEnvironment | undefined,
   receiver: StandardForwardReceiverInputs,
-  medium: ForwardMediumInputs,
+  medium: StandardMediumInputs,
   unfoggedOpaque: TypedScenePassOptions | undefined,
   opaquePrepared = false,
 ): Result<void, RenderPipelineBuildError> {
-  const graph = context.graph;
   const fogged = opaquePrepared
     ? ok(undefined)
-    : addForwardOpaqueFogStage(graph, topology, scene, unfoggedOpaque, environment?.atmosphere);
+    : addForwardOpaqueFogStage(
+        context.graph,
+        topology,
+        scene,
+        unfoggedOpaque,
+        environment?.atmosphere,
+      );
   if (!fogged.ok) return fogged;
-  const template = {
-    environment,
-    ...receiver,
-    colorStoreOp: scene.msaa ? ('auto' as const) : ('store' as const),
-  };
-  if (context.currentTransmission)
-    return addCurrentStandardTranslucency(graph, {
+  if (scene.directOutput === true) {
+    return addDirectForwardTransparentPasses(context.graph, topology, scene, environment, receiver);
+  }
+  return addStandardTranslucency(
+    context,
+    topology,
+    {
       color: scene.color,
       depth: scene.depth,
       size: renderInternalSize(topology),
       transparency: topology.transparency,
       currentTransparency: context.currentTransparency,
-      template,
-    });
-  const transmission = standardTransmissionRoute(topology, scene.color.sampleCount);
-  if (transmission.sorted) {
-    const prefix = addSortedTransmissionPrefix(
-      context,
-      topology,
-      scene,
-      template,
-      transmission.demand,
-    );
-    if (!prefix.ok) return prefix;
-  }
-  const backdrop = addTransmissionBackdropPasses({
-    graph,
-    source: scene.resolved,
-    demand: transmission.backdropDemand,
-    copySize: renderInternalCopySize(topology),
-    surfaceSize: topology.surface,
-    encodeRoughMip: context.encodeTransmissionMip,
-    includeConsumerPasses: false,
-  });
-  if (!backdrop.ok) return backdrop;
-  const backdropView = backdrop.value.backdrop?.view;
-  if (topology.singleLayerMedium === true) {
-    const mediumPasses = addForwardSingleLayerMedium(
-      graph,
-      topology,
-      scene,
-      medium,
-      backdropView,
-      receiver,
-    );
-    if (!mediumPasses.ok) return mediumPasses;
-  }
-  if (transmission.backdropActive && transmission.transmissionActive) {
-    const transmissionPass = addTypedScenePass(graph, {
-      ...template,
-      name: 'transmission-forward',
-      ...forwardSceneAttachments(scene),
-      selector: FORWARD_PASS_SELECTOR,
-      colorLoadOp: 'load',
-      depthLoadOp: 'load',
-      recordMode: transmission.sorted ? 'translucent' : 'transmission',
-      transparentDepthWrite: true,
-      // Inject the complete backdrop view so the Standard shader can select
-      // the producer's optional roughness mip level. mipViews[0] is only the
-      // copy destination view and intentionally exposes one level.
-      transmissionBackdrop: backdropView,
-    });
-    if (!transmissionPass.ok) return transmissionPass;
-  }
-  if (!transmission.sorted) {
-    const transparentPass = addStandardTransparentPasses(graph, {
-      color: scene.color,
-      ...(scene.msaa ? { resolve: scene.resolved } : {}),
-      depth: scene.depth,
-      size: renderInternalSize(topology),
-      transparency: topology.transparency,
-      currentTransparency: context.currentTransparency,
-      template,
-    });
-    if (!transparentPass.ok) return transparentPass;
-  }
-  if (transmission.backdropActive) {
-    const temporal = addTransmissionBackdropTemporalPass(graph, scene.resolved);
-    if (!temporal.ok) return temporal;
-  }
-  return ok(undefined);
+      template: {
+        environment,
+        ...receiver,
+        colorStoreOp: scene.msaa ? 'auto' : 'store',
+      },
+    },
+    medium,
+    scene.msaa ? scene.resolved : undefined,
+  );
 }
 
-function addForwardWaterMsaaSurface(
+export function addForwardWaterMsaaSurface(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
   scene: ForwardSceneTargets,
@@ -1042,7 +819,7 @@ function addForwardWaterMsaaSurface(
       scene.depth,
       gpuDriven,
       'opaque',
-      standardWaterInfoGraphTargets(context, context.viewIdentity ?? 'camera:0'),
+      viewWaterInfoTargets(context),
       context.getWaterMeshGraphAccesses?.(),
     );
     if (!written.ok) return written;
@@ -1073,14 +850,14 @@ function createForwardMsaaTemporal(
   );
 }
 
-function addForwardWaterStages(
+export function addForwardWaterStages(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
   scene: ForwardSceneTargets,
   source: Extract<ReturnType<typeof addForwardWaterMsaaSurface>, { ok: true }>['value'] | undefined,
   environment: GraphEnvironment | undefined,
   receiver: StandardForwardReceiverInputs,
-  medium: ForwardMediumInputs,
+  medium: StandardMediumInputs,
   sceneVelocity: RenderPipelineTarget | undefined,
   sharedHzb: ReadViewHzb | undefined,
 ): Result<ForwardSceneTargets, RenderPipelineBuildError> {
@@ -1137,6 +914,9 @@ function addForwardWaterStages(
     depth: slw.value.depth,
     msaa: false,
     waterFoamSimulation: slw.value.foamSimulation,
+    ...(slw.value.transmissionReactivity === undefined
+      ? {}
+      : { waterTransmissionReactivity: slw.value.transmissionReactivity }),
   };
   if (!underwater) {
     const transparent = translucent(resolved);
@@ -1146,6 +926,15 @@ function addForwardWaterStages(
 }
 
 /** Lane facts derived once from the camera and surface. */
+export function forwardTemporalDemand(topology: RenderPipelineTopology) {
+  const draws = topology.clearOnly !== true;
+  return aggregateTemporalDemand({
+    taa: draws && isTemporalAntialias(topology.camera.antialias),
+    motionBlur: draws && topology.temporal?.motionBlur === true,
+    ssr: false,
+  });
+}
+
 function forwardLaneRoute(topology: RenderPipelineTopology) {
   const clearOnly = topology.clearOnly === true;
   const camera = topology.camera;
@@ -1157,31 +946,27 @@ function forwardLaneRoute(topology: RenderPipelineTopology) {
       (camera.tonemap !== 'none' ||
         isTemporalAntialias(camera.antialias) ||
         topology.inlineSsr === true),
-    temporalDemand: aggregateTemporalDemand({
-      taa: !clearOnly && isTemporalAntialias(camera.antialias),
-      motionBlur: !clearOnly && topology.temporal?.motionBlur === true,
-      ssr: !clearOnly && !topology.inlineSsr && topology.ssr?.status === 'admitted',
-    }),
+    temporalDemand: forwardTemporalDemand(topology),
   };
 }
 
 /** The opaque passes, the MSAA medium backdrop pair and the cloud composite over them. */
-function addForwardOpaqueStage(
+export function addForwardOpaqueStage(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
   scene: ForwardSceneTargets,
   mainOptions: TypedScenePassOptions,
-  cloud: {
-    readonly scene: RenderPipelineTarget | undefined;
-    readonly shadow: RenderPipelineTarget | undefined;
-    readonly featureTargets: readonly RenderPipelineFeatureTarget[];
-    readonly atmosphere?: GraphEnvironment['atmosphere'];
-  },
+  cloud: StandardCloudPhase | undefined,
+  atmosphere: GraphEnvironment['atmosphere'] | undefined,
 ): Result<SingleLayerMediumMsaaPair | undefined, RenderPipelineBuildError> {
   const graph = context.graph;
+  // Only scene color has a previous writer. Initialize the reflection MRTs
+  // on their first opaque raster, including when it loads a sky background.
+  if (mainOptions.colorTargets !== undefined && mainOptions.colorLoadOp === 'load')
+    mainOptions = { ...mainOptions, colorLoadOp: ['load'], clearColor: [0, 0, 0, 0] };
   const waterInputs = context.getWaterMeshGraphAccesses?.() ?? [];
   if (waterInputs.length > 0) {
-    const { gpuDriven: _gpu, gpuDrivenFilter: _filter, ...direct } = mainOptions;
+    const direct = stripDirectOpaqueOptions(mainOptions);
     const prepass = addTypedScenePass(graph, {
       ...direct,
       name: 'main-depth',
@@ -1197,74 +982,68 @@ function addForwardOpaqueStage(
   }
   const opaque = addTypedScenePass(graph, mainOptions);
   if (!opaque.ok) return opaque;
-  const opaquePair =
-    topology.singleLayerMedium === true && scene.msaa
-      ? addSingleLayerMediumMsaaPairProducer({
-          graph,
-          label: 'single-layer-medium-opaque-resolve',
-          sourceColor: scene.color,
-          sourceDepth: scene.depth,
-          size: renderInternalSize(topology),
-        })
-      : ok(undefined);
+  const opaquePair = addForwardMediumOpaquePair(graph, topology, scene);
   if (!opaquePair.ok) return opaquePair;
-  if (cloud.scene !== undefined) {
-    // Clouds receive camera-to-cloud air independently; fog only the opaque background here.
-    const fogged =
-      cloud.atmosphere === undefined
-        ? ok(undefined)
-        : addOpaqueFogPasses(graph, {
-            topology,
-            atmosphere: cloud.atmosphere,
-            color: scene.resolved,
-            depth: scene.depth,
-          });
+  const composite = addForwardCloudComposite(context, topology, scene, cloud, atmosphere);
+  return composite.ok ? opaquePair : composite;
+}
+
+export function addForwardMediumOpaquePair(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+  scene: ForwardSceneTargets,
+) {
+  return topology.singleLayerMedium === true && scene.msaa
+    ? addSingleLayerMediumMsaaPairProducer({
+        graph,
+        label: 'single-layer-medium-opaque-resolve',
+        sourceColor: scene.color,
+        sourceDepth: scene.depth,
+        size: renderInternalSize(topology),
+      })
+    : ok(undefined);
+}
+
+export function addForwardCloudComposite(
+  context: StandardPipelineBuildContext,
+  topology: RenderPipelineTopology,
+  scene: ForwardSceneTargets,
+  cloud: StandardCloudPhase | undefined,
+  atmosphere: GraphEnvironment['atmosphere'] | undefined,
+): Result<void, RenderPipelineBuildError> {
+  if (cloud?.scene === undefined) return ok(undefined);
+  // Clouds receive camera-to-cloud air independently. Fog only the opaque background here.
+  if (atmosphere !== undefined) {
+    const fogged = addOpaqueFogPasses(context.graph, {
+      topology,
+      atmosphere,
+      color: scene.resolved,
+      depth: scene.depth,
+    });
     if (!fogged.ok) return fogged;
-    const compositeFeatures = contributeStandardCloudComposite(
-      context,
-      cloud.featureTargets,
-      { input: scene.resolved, output: cloud.scene, cloudShadow: cloud.shadow },
-      [],
-      renderInternalSize(topology),
-      cloud.atmosphere,
-    );
-    if (!compositeFeatures.ok) return compositeFeatures;
   }
-  return opaquePair;
+  return contributeStandardCloudComposite(
+    context,
+    cloud.featureTargets,
+    {
+      input: scene.resolved,
+      depth: scene.depth,
+      depthSize: renderInternalCopySize(topology),
+      output: cloud.scene,
+      cloudShadow: cloud.shadow,
+    },
+    [],
+    renderInternalSize(topology),
+    atmosphere,
+  );
 }
 
 /** The cloud composite replaces both scene color targets read by later stages. */
-function sceneAfterCloudComposite(
+export function sceneAfterCloudComposite(
   scene: ForwardSceneTargets,
   cloudScene: RenderPipelineTarget | undefined,
 ): ForwardSceneTargets {
   return cloudScene === undefined ? scene : { ...scene, color: cloudScene, resolved: cloudScene };
-}
-
-/** CloudLayer's resolved scene color (single-sample lanes only) and receiver shadow. */
-function declareForwardCloudTargets(
-  context: StandardPipelineBuildContext,
-  scene: ForwardSceneTargets,
-  route: ReturnType<typeof forwardLaneRoute>,
-  internalSize: GraphTextureDescriptor['size'],
-): Result<
-  {
-    readonly scene: RenderPipelineTarget | undefined;
-    readonly shadow: RenderPipelineTarget | undefined;
-  },
-  RenderGraphError
-> {
-  const featureRasterWork =
-    context.hasFeatureRasterWork?.(CLOUD_LAYER_FEATURE_IDENTITY, 'scene') === true;
-  const cloudScene = createStandardCloudSceneTarget(context, featureRasterWork && !route.msaa, {
-    format: scene.resolved.format,
-    size: internalSize,
-    domain: route.hdr ? 'linear-hdr' : 'linear-ldr',
-  });
-  if (!cloudScene.ok) return cloudScene;
-  const cloudShadow = createStandardCloudShadowTarget(context, featureRasterWork);
-  if (!cloudShadow.ok) return cloudShadow;
-  return ok({ scene: cloudScene.value, shadow: cloudShadow.value });
 }
 
 /**
@@ -1275,18 +1054,15 @@ function declareForwardCloudTargets(
  * Built only when the frame has such a material and analytic fog; a CloudLayer
  * composite (drawn before fog) keeps them in `main`, fogged.
  */
-function forwardUnfoggedOpaqueOptions(
+export function forwardUnfoggedOpaqueOptions(
   topology: RenderPipelineTopology,
   mainOptions: TypedScenePassOptions,
   cloudScene: RenderPipelineTarget | undefined,
   seeded: boolean,
 ): TypedScenePassOptions | undefined {
-  if (topology.atmosphere !== true || topology.atmosphereBackgroundOnly === true) return undefined;
-  if (topology.unfoggedOpaque !== true || topology.analyticFog !== true) return undefined;
-  if (cloudScene !== undefined) return undefined;
-  const { gpuDriven: _gpu, gpuDrivenFilter: _filter, ...direct } = mainOptions;
+  if (!forwardOpaqueFogSplit(topology) || cloudScene !== undefined) return undefined;
   return {
-    ...direct,
+    ...stripDirectOpaqueOptions(mainOptions),
     name: 'main-unfogged',
     depthLoadOp: 'load',
     recordMode: 'opaque-unfogged',
@@ -1295,7 +1071,7 @@ function forwardUnfoggedOpaqueOptions(
 }
 
 /** `main` records only fogged opaque when an unfogged split exists, and keeps a seeded depth. */
-function forwardOpaqueMainOptions(
+export function forwardOpaqueMainOptions(
   allOpaque: TypedScenePassOptions,
   split: boolean,
   seeded: boolean,
@@ -1313,8 +1089,6 @@ function forwardMainPassOptions(
   receiver: StandardForwardReceiverInputs,
   reflectionFallback: RenderPipelineTarget | undefined,
   gpuDriven: RenderPipelineGpuDrivenProjection | undefined,
-  reflectionResponse: RenderPipelineTarget | undefined,
-  reflectionSurface: RenderPipelineTarget | undefined,
   fragmentEntryPoint: string | undefined,
   perPixelSolar: boolean,
 ): TypedScenePassOptions {
@@ -1330,16 +1104,9 @@ function forwardMainPassOptions(
     color: scene.color,
     ...(reflectionFallback === undefined
       ? {}
-      : {
-          colorTargets: [
-            scene.color,
-            reflectionFallback,
-            ...(reflectionResponse === undefined ? [] : [reflectionResponse]),
-            ...(reflectionSurface === undefined ? [] : [reflectionSurface]),
-          ],
-        }),
+      : { colorTargets: [scene.color, reflectionFallback] }),
     depth: scene.depth,
-    ...(scene.msaa ? { resolve: scene.resolved } : {}),
+    ...(scene.msaa && scene.directOutput !== true ? { resolve: scene.resolved } : {}),
     ...receiver,
     selector: FORWARD_PASS_SELECTOR,
     colorLoadOp: 'load',
@@ -1352,15 +1119,16 @@ function forwardMainPassOptions(
   };
 }
 
-interface ForwardScenePreparation {
+export interface ForwardReflectionTargets {
+  readonly reflectionFallback: ForwardReflectionTarget | undefined;
+}
+
+interface ForwardScenePreparation extends ForwardReflectionTargets {
   readonly surface: StandardPostSurface;
   readonly internalSize: GraphTextureDescriptor['size'];
   readonly route: ReturnType<typeof forwardLaneRoute>;
   readonly scene: ForwardSceneTargets;
   readonly mediumTargets: SingleLayerMediumNearestTargets | undefined;
-  readonly reflectionFallback: ForwardReflectionTarget | undefined;
-  readonly reflectionResponse: ForwardReflectionTarget | undefined;
-  readonly reflectionSurface: ForwardReflectionTarget | undefined;
 }
 
 function prepareForwardScene(
@@ -1379,53 +1147,49 @@ function prepareForwardScene(
     internalSize,
   );
   if (!scene.ok) return scene;
-  const mediumTargets = declareSingleLayerMediumTargets(
-    context,
+  const mediumTargets =
+    topology.singleLayerMedium === true
+      ? declareSingleLayerMediumTargets(context.graph, internalSize, scene.value.color.sampleCount)
+      : ok(undefined);
+  if (!mediumTargets.ok) return mediumTargets;
+  const reflection = declareForwardReflectionTargets(
+    context.graph,
     topology,
     scene.value,
     internalSize,
   );
-  if (!mediumTargets.ok) return mediumTargets;
-  const reflectionFallback = declareForwardReflectionTarget(
-    context.graph,
-    'reflection-fallback',
-    topology.reflectionFallback?.enabled === true && !topology.inlineSsr,
-    scene.value,
-    internalSize,
-  );
-  if (!reflectionFallback.ok) return reflectionFallback;
-  const response = declareForwardReflectionTarget(
-    context.graph,
-    'reflection-response',
-    topology.ssr?.status === 'admitted' && !topology.inlineSsr,
-    scene.value,
-    internalSize,
-  );
-  if (!response.ok) return response;
-  const reflectionSurface = declareForwardReflectionTarget(
-    context.graph,
-    'reflection-surface',
-    response.value !== undefined,
-    scene.value,
-    internalSize,
-  );
-  if (!reflectionSurface.ok) return reflectionSurface;
+  if (!reflection.ok) return reflection;
   return ok({
     surface: surface.value,
     internalSize,
     route,
     scene: scene.value,
     mediumTargets: mediumTargets.value,
-    reflectionFallback: reflectionFallback.value,
-    reflectionResponse: response.value,
-    reflectionSurface: reflectionSurface.value,
+    ...reflection.value,
   });
 }
 
-function addForwardScreenProjection(
+export function declareForwardReflectionTargets(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+  scene: ForwardSceneTargets,
+  internalSize: GraphTextureDescriptor['size'],
+): Result<ForwardReflectionTargets, RenderGraphError> {
+  const reflectionFallback = declareForwardReflectionTarget(
+    graph,
+    'reflection-fallback',
+    topology.reflectionFallback?.enabled === true && !topology.inlineSsr,
+    scene,
+    internalSize,
+  );
+  if (!reflectionFallback.ok) return reflectionFallback;
+  return ok({ reflectionFallback: reflectionFallback.value });
+}
+
+export function addForwardScreenProjection(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
-  ssao: ForwardSsaoProjection,
+  ssao: ForwardPrepassProjection,
   clearOnly: boolean,
 ): Result<RenderPipelineTarget | undefined, RenderGraphError> {
   if (clearOnly || !forwardScreenDemand(topology)) return ok(undefined);
@@ -1458,14 +1222,13 @@ function addForwardLightingInputs(
 ) {
   const { gpuDriven, clusterBuffers, clearOnly, sceneDepth, temporalDepthRequired, shadows } =
     input;
-  const prepass = addForwardSsao(
+  const prepass = addForwardPrepass(
     context,
     topology,
     gpuDriven,
     clearOnly,
     sceneDepth,
     temporalDepthRequired,
-    undefined,
     input.velocity,
     input.msaaTemporal,
   );
@@ -1533,22 +1296,24 @@ export function prepareForwardShadowProjection(
   });
 }
 
-function addForwardTemporalInputs(
+export function addForwardTemporalInputs(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
-  inputs: Parameters<typeof addForwardSsr>[2],
+  scene: RenderPipelineTarget,
 ) {
-  const opaqueGuide = addTsrOpaqueGuide(context.graph, topology, inputs.scene);
-  if (!opaqueGuide.ok) return opaqueGuide;
-  const ssr = topology.inlineSsr ? ok(undefined) : addForwardSsr(context, topology, inputs);
-  if (!ssr.ok) return ssr;
-  return ok({ opaqueGuide: opaqueGuide.value, ssr: ssr.value });
+  const opaqueGuide = addTsrOpaqueGuide(
+    context.graph,
+    topology,
+    scene,
+    context.standardOutput?.autoExposure?.state,
+  );
+  return opaqueGuide.ok ? ok({ opaqueGuide: opaqueGuide.value }) : opaqueGuide;
 }
 
-function addForwardSsrSource(
+export function addForwardSsrSource(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
-  prepass: ForwardSsaoProjection,
+  prepass: ForwardPrepassProjection,
 ) {
   const color = context.ssrSceneColorHistory;
   if (!topology.inlineSsr || color === undefined || prepass.hzb === undefined) return ok(undefined);
@@ -1558,24 +1323,37 @@ function addForwardSsrSource(
 }
 
 /** Single-sample temporal geometry shares the existing Forward prepass depth under MSAA. */
-function forwardTemporalDepth(
+export function forwardTemporalDepth(
   scene: ForwardSceneTargets,
-  prepass: ForwardSsaoProjection,
+  prepass: ForwardPrepassProjection,
 ): RenderPipelineTarget {
   return (scene.msaa ? prepass.screenDepth : undefined) ?? scene.depth;
 }
 
-function prepareForwardMotionTargets(
+export function bindForwardSceneVelocity(
+  graph: StandardPipelineBuildContext['graph'],
+  depth: RenderPipelineTarget,
+): Result<SceneVelocityInputs, RenderGraphError> {
+  const view = sceneViewImport(graph)();
+  if (!view.ok) return view;
+  const depthView = graph.view(depth.texture, { dimension: '2d', aspect: 'depth-only' });
+  return depthView.ok ? ok({ depth: depthView.value, view: view.value }) : depthView;
+}
+
+export function prepareForwardMotionTargets(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
-  route: ReturnType<typeof forwardLaneRoute>,
+  demand: ReturnType<typeof aggregateTemporalDemand>,
   scene: ForwardSceneTargets,
   internalSize: GraphTextureDescriptor['size'],
 ) {
   const { graph } = context;
-  const needsMotion = route.temporalDemand.targetCount === 1;
+  const needsMotion = demand.targetCount === 1;
   const canSeedMotion =
-    needsMotion && topology.materialSceneDepth !== true && context.forwardOutput === undefined;
+    !forwardPrepassDisabled(topology.standardProfile) &&
+    needsMotion &&
+    topology.materialSceneDepth !== true &&
+    context.forwardOutput === undefined;
   const multisampledMotion =
     canSeedMotion && scene.msaa && (topology.water === true || topology.lane.storageBuffer);
   const prepassVelocity =
@@ -1602,72 +1380,46 @@ export function buildStandardForwardLane(
   reuseAdjacentShadow = false,
 ): ReturnType<RenderPipeline['build']> {
   const graph = context.graph;
-  const environmentFeatures = context.contributeFeatures({
-    targets: [],
-    namedTargets: {},
-    passNames: [],
-    placement: 'environment',
-  });
+  const environmentFeatures = contributeStandardEnvironmentFeatures(context);
   if (!environmentFeatures.ok) return environmentFeatures;
   const prepared = prepareForwardScene(context, topology);
   if (!prepared.ok) return prepared;
-  const {
-    surface,
-    internalSize,
-    route,
-    scene,
-    mediumTargets,
-    reflectionFallback,
-    reflectionResponse,
-    reflectionSurface,
-  } = prepared.value;
-  const shadows = addForwardShadows(context, topology, reuseAdjacentShadow);
+  const { surface, internalSize, route, scene, mediumTargets, reflectionFallback } = prepared.value;
+  const shadows = addStandardShadows(context, topology, reuseAdjacentShadow);
   if (!shadows.ok) return shadows;
   const clusterBuffers = addForwardClusters(graph, topology, lighting, route.clearOnly);
   if (!clusterBuffers.ok) return clusterBuffers;
-  const cloud = declareForwardCloudTargets(context, scene, route, internalSize);
+  const cloud = declareStandardCloudPhase(
+    context,
+    scene.resolved,
+    scene.depth,
+    { size: internalSize, domain: route.hdr ? 'linear-hdr' : 'linear-ldr' },
+    !route.msaa,
+  );
   if (!cloud.ok) return cloud;
-  // Produce the Beer shadow before Atmosphere and opaque receivers sample it.
-  // Cloud composition still follows opaque shading.
-  const featureTargets = contributeStandardCloudPreOpaque(context, {
-    color: scene.resolved,
-    depth: scene.depth,
-    cloudShadow: cloud.value.shadow,
-  });
-  if (!featureTargets.ok) return featureTargets;
-  const atmosphere =
-    topology.atmosphere !== true
-      ? ok(undefined)
-      : addForwardAtmosphere(
-          graph,
-          topology,
-          scene.color,
-          shadows.value,
-          clusterBuffers.value,
-          cloud.value.shadow,
-        );
-  if (!atmosphere.ok) return atmosphere;
-  const gpuDriven = projectForwardGpuDriven(
-    context,
+  const atmosphere = addStandardAtmosphere(
+    graph,
+    topology,
     scene.color,
-    reflectionFallback?.attachment,
-    reflectionResponse?.attachment,
-    reflectionSurface?.attachment,
+    { directional: shadows.value.directional?.view, cloud: cloud.value.shadow?.view },
+    clusterBuffers.value,
   );
+  if (!atmosphere.ok) return atmosphere;
+  const gpuDriven = projectForwardGpuDriven(context, scene.color, reflectionFallback?.attachment);
   if (!gpuDriven.ok) return gpuDriven;
-  const targetCaptures = context.contributeCubeCaptures?.(atmosphere.value, shadows.value);
-  if (targetCaptures !== undefined && !targetCaptures.ok) return targetCaptures;
-  const waterInfo = context.contributeFeatures({
-    targets: featureTargets.value,
-    placement: 'scene',
-    include: ['water-info-producer', 'water-gpu-mesh', 'water-advanced-producer'],
-  });
+  const targetCaptures =
+    context.contributeCubeCaptures?.(atmosphere.value, shadows.value) ?? ok(undefined);
+  if (!targetCaptures.ok) return targetCaptures;
+  const waterInfo = contributeStandardWaterInfoFeatures(context, cloud.value.featureTargets);
   if (!waterInfo.ok) return waterInfo;
-  const waterInfoTargets = standardWaterInfoGraphTargets(
+  const waterInfoTargets = viewWaterInfoTargets(context);
+  const motion = prepareForwardMotionTargets(
     context,
-    context.viewIdentity ?? 'camera:0',
+    topology,
+    route.temporalDemand,
+    scene,
+    internalSize,
   );
-  const motion = prepareForwardMotionTargets(context, topology, route, scene, internalSize);
   if (!motion.ok) return motion;
   const { needsMotion, prepassVelocity, msaaTemporal, temporalDepthRequired } = motion.value;
   const inputs = addForwardLightingInputs(context, topology, {
@@ -1697,13 +1449,13 @@ export function buildStandardForwardLane(
             ? sunShadow
             : (forwardScreen ?? ssao.value.ao),
         planarReflection: targetCaptures?.value,
-        clusterReads:
-          clusterBuffers.value === null ? [] : standardClusterReadAccesses(clusterBuffers.value),
+        clusterReads: [
+          ...(clusterBuffers.value === null
+            ? []
+            : standardClusterReadAccesses(clusterBuffers.value)),
+          ...(context.getWaterMeshGraphAccesses?.() ?? []),
+        ],
       }),
-      extraAccesses: [
-        ...(clusterBuffers.value === null ? [] : standardClusterReadAccesses(clusterBuffers.value)),
-        ...(context.getWaterMeshGraphAccesses?.() ?? []),
-      ],
       ...(waterInfoTargets.size === 0 ? {} : { waterInfoTargets }),
     };
     return receiver;
@@ -1715,8 +1467,6 @@ export function buildStandardForwardLane(
     sunShadow === undefined ? receiver : createForwardReceiverInputs(sunShadow),
     reflectionFallback?.attachment,
     gpuDriven.value,
-    reflectionResponse?.attachment,
-    reflectionSurface?.attachment,
     colorEntry,
     topology.perPixelAtmosphereTransmittance !== false,
   );
@@ -1750,12 +1500,14 @@ export function buildStandardForwardLane(
       if (!background.ok) return background;
       mainOptions = { ...mainOptions, depthLoadOp: 'load' };
     }
-    const opaquePair = addForwardOpaqueStage(context, topology, scene, mainOptions, {
-      scene: cloud.value.scene,
-      shadow: cloud.value.shadow,
-      featureTargets: featureTargets.value,
-      atmosphere: atmosphere.value?.atmosphere,
-    });
+    const opaquePair = addForwardOpaqueStage(
+      context,
+      topology,
+      scene,
+      mainOptions,
+      cloud.value,
+      atmosphere.value?.atmosphere,
+    );
     if (!opaquePair.ok) return opaquePair;
     const waterRequested = topology.water === true;
     const addRequestedWaterOpaqueFog = () => {
@@ -1810,7 +1562,6 @@ export function buildStandardForwardLane(
       prepassVelocity !== undefined &&
       resolveSurfaceTemporal === undefined &&
       topology.singleLayerMedium !== true &&
-      (topology.inlineSsr === true || topology.ssr?.status !== 'admitted') &&
       topology.sceneDataBindings?.some(
         (binding) =>
           binding.schema === SCENE_DATA_TEMPORAL_V1_SCHEMA &&
@@ -1829,31 +1580,18 @@ export function buildStandardForwardLane(
           )
         : ok(resolveSurfaceTemporal);
     if (!temporal.ok) return temporal;
-    if (context.targetCoverage !== undefined) {
-      const coverage = addTargetCoveragePass(
-        graph,
-        context.targetCoverage,
-        gpuDriven.value,
-        waterInfoTargets,
-      );
-      if (!coverage.ok) return coverage;
-    }
-    const temporalInputs = addForwardTemporalInputs(context, topology, {
-      scene: scene.resolved,
-      fallback: reflectionFallback?.sampled,
-      response: reflectionResponse?.sampled,
-      depth: forwardTemporalDepth(scene, ssao.value),
-      surface: reflectionSurface?.sampled,
-      hzb: ssao.value.hzb,
-      temporal: temporal.value,
-    });
+    const coverage = addStandardTargetCoverage(context, gpuDriven.value, waterInfoTargets);
+    if (!coverage.ok) return coverage;
+    const temporalInputs = addForwardTemporalInputs(context, topology, scene.resolved);
     if (!temporalInputs.ok) return temporalInputs;
     const medium = {
       nearestTargets: mediumTargets,
       opaquePair,
-      targetCaptures: targetCaptures?.value,
       gpuDriven: gpuDriven.value,
       temporal: directVelocity ? undefined : temporal.value,
+      ...(topology.inlineSsr === true && ssao.value.hzb !== undefined
+        ? { reflectionHzb: ssao.value.hzb }
+        : {}),
     };
     return ok({
       seeded,
@@ -1882,6 +1620,16 @@ export function buildStandardForwardLane(
       medium,
     } = temporalStage.value;
     let later = temporalStage.value.later;
+    const beforeMedium = addForwardBeforeMediumFeatures(
+      context,
+      topology,
+      later,
+      receiver,
+      atmosphere.value?.atmosphere,
+      temporal.value,
+      forwardTemporalDepth(scene, ssao.value),
+    );
+    if (!beforeMedium.ok) return beforeMedium;
     const water = waterRequested
       ? addForwardWaterStages(
           context,
@@ -1914,78 +1662,73 @@ export function buildStandardForwardLane(
     };
     const translucent = resolveForwardTranslucentStages();
     if (!translucent.ok) return translucent;
-    // The local froxel volume composites after every translucent writer (see
-    // addTranslucencyVolumetricFogPasses).
-    const volume = addTranslucencyVolumetricFogPasses(graph, {
+    const volume = addStandardVolumetricFog(
+      graph,
       topology,
-      color: later.resolved,
-      depth: later.depth,
-      directionalShadow: shadows.value.directional?.view,
-      spotShadow: shadows.value.spot?.view,
-      clusterBuffers: clusterBuffers.value,
-      cloudShadow: cloud.value.shadow?.view,
-    });
+      later.resolved,
+      later.depth,
+      shadows.value,
+      clusterBuffers.value,
+      cloud.value.shadow?.view,
+    );
     if (!volume.ok) return volume;
-    const observed = addForwardSceneObservations(
+    const observed = addStandardSceneObservations(
       context,
-      topology,
-      later,
+      {
+        color: later.color,
+        colorResolve: later.msaa ? later.resolved.view : undefined,
+        depth: later.depth,
+      },
       receiver,
+      undefined,
+      [
+        bindStandardSceneDataTarget(
+          forwardTemporalDepth(scene, ssao.value),
+          topology,
+          SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA,
+        ),
+      ],
       waterMsaa?.fallback ?? reflectionFallback?.sampled,
-      forwardTemporalDepth(scene, ssao.value),
     );
     if (!observed.ok) return observed;
-    const temporalView = directVelocity ? sceneViewImport(graph)() : ok(undefined);
-    if (!temporalView.ok) return temporalView;
     const temporalDepth = waterRequested ? later.depth : forwardTemporalDepth(scene, ssao.value);
-    const sampledTemporalDepth = directVelocity
-      ? graph.view(temporalDepth.texture, { dimension: '2d', aspect: 'depth-only' })
+    const sceneVelocity = directVelocity
+      ? bindForwardSceneVelocity(graph, temporalDepth)
       : ok(undefined);
-    if (!sampledTemporalDepth.ok) return sampledTemporalDepth;
-    const sceneVelocity =
-      sampledTemporalDepth.value === undefined || temporalView.value === undefined
-        ? undefined
-        : { depth: sampledTemporalDepth.value, view: temporalView.value };
+    if (!sceneVelocity.ok) return sceneVelocity;
     return presentForwardLane(
       context,
       topology,
       later,
       surface,
       temporal.value,
-      temporalInputs.value.ssr,
       temporalInputs.value.opaqueGuide,
-      sceneVelocity,
+      sceneVelocity.value,
       gpuDriven.value,
     );
   };
   return finishForwardScene();
 }
 
-/**
- * Project the remaining generic post features after every scene producer has
- * finished. The forward lane may have replaced the scene target with the
- * cloud-resolved target; keep the MSAA resolve target paired with that final
- * color target so feature attachments observe the same surface that the
- * Standard observation reads.
- */
-function addForwardSceneObservations(
+function addForwardBeforeMediumFeatures(
   context: StandardPipelineBuildContext,
   topology: RenderPipelineTopology,
   scene: ForwardSceneTargets,
   receiver: StandardForwardReceiverInputs,
-  reflectionFallback: RenderPipelineTarget | undefined,
+  atmosphere: GraphAtmosphere | undefined,
+  temporal: RenderPipelineTarget | undefined,
   sceneDataDepth: RenderPipelineTarget,
 ): Result<void, RenderPipelineBuildError> {
-  const graph = context.graph;
-  const features = contributeStandardSceneFeatures(
+  return contributeStandardSceneFeatures(
     context,
     {
       color: scene.color,
       colorResolve: scene.msaa ? scene.resolved.view : undefined,
       depth: scene.depth,
+      temporal: isTemporalAntialias(topology.camera.antialias) ? temporal : undefined,
     },
     standardForwardReceiverFeatureAccesses(receiver),
-    undefined,
+    atmosphere,
     [
       bindStandardSceneDataTarget(
         sceneDataDepth,
@@ -1993,11 +1736,32 @@ function addForwardSceneObservations(
         SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA,
       ),
     ],
+    'before-medium',
   );
-  if (!features.ok) return features;
-  if (reflectionFallback?.sampleCount === 1) {
-    const fallbackObservation = addReflectionFallbackObservationPass(graph, reflectionFallback);
-    if (!fallbackObservation.ok) return fallbackObservation;
+}
+
+/** Present a direct-output Forward frame: debug overlay, optional observation, and raw-only present. */
+export function finishDirectForwardOutput(
+  context: Pick<StandardPipelineBuildContext, 'graph' | 'observationCaptureDomains'>,
+  scene: ForwardSceneTargets,
+  surface: StandardPostSurface,
+): ReturnType<RenderPipeline['build']> {
+  const { graph } = context;
+  const overlay = addTypedDebugOverlayPass(graph, scene.resolved);
+  if (!overlay.ok) return overlay;
+  const observeFinal = context.observationCaptureDomains?.includes('final-display') === true;
+  if (observeFinal) {
+    const captured = addObservationCapturePass(graph, scene.resolved, 'final-display');
+    if (!captured.ok) return captured;
+  }
+  if (scene.resolved !== surface.storage) {
+    const presented = addTypedOutputTransformPass(graph, scene.resolved, surface.storage, {
+      outputOnly: true,
+      name: 'standard-observed-present',
+      fragmentEntryPoint: 'fs_present',
+      dither: false,
+    });
+    if (!presented.ok) return presented;
   }
   return ok(undefined);
 }
@@ -2009,24 +1773,22 @@ function presentForwardLane(
   scene: ForwardSceneTargets,
   surface: StandardPostSurface,
   temporal: RenderPipelineTarget | undefined,
-  ssr: TemporalSecondaryReactivity | undefined,
   opaqueGuide: RenderPipelineTarget | undefined,
   sceneVelocity: SceneVelocityInputs | undefined,
   gpuDriven?: RenderPipelineGpuDrivenProjection,
 ): ReturnType<RenderPipeline['build']> {
   if (context.forwardOutput !== undefined)
     return context.forwardOutput.build(context, topology, scene.resolved, scene.depth, surface);
-  const post = addStandardPost(context, topology, scene.resolved, scene.depth, surface, {
+  if (scene.directOutput === true) return finishDirectForwardOutput(context, scene, surface);
+  return addStandardPost(context, topology, scene.resolved, scene.depth, surface, {
     sceneTemporal: temporal,
     sceneVelocity,
-    secondaryReactivity: ssr,
+    secondaryReactivity: scene.waterTransmissionReactivity,
     coverage: context.targetCoverage?.coverage,
     coverageDepth: context.targetCoverage?.depth,
     opaqueGuide,
-    waterInfoTargets: standardWaterInfoGraphTargets(context, context.viewIdentity ?? 'camera:0'),
+    waterInfoTargets: viewWaterInfoTargets(context),
     gpuDriven,
     waterFoamSimulation: scene.waterFoamSimulation,
   });
-  if (!post.ok) return post;
-  return ok(undefined);
 }

@@ -4,6 +4,7 @@
 import { AssetGuid, TEXTURE_CONTENT_SOURCE_KEY_PREFIX } from '@forgeax/engine-pack/guid';
 import type { ImportSubAsset } from '@forgeax/engine-types';
 import { err, ok, type Result } from './errors.js';
+import type { GltfDiagnosticsIr } from './parse-gltf.js';
 import { deriveGltfSourceKeys, type GltfSourceKeyError } from './source-key.js';
 import { type GltfDocItem, subAssetKey } from './sub-asset-key.js';
 
@@ -28,11 +29,10 @@ export interface GltfMetaJson {
     readonly textureIdentity?: 'content';
     readonly mipmap?: unknown;
     readonly compressionMode?: unknown;
-    readonly diagnostics: {
-      readonly nodeNames: readonly string[];
-      readonly unsupportedExtensions: readonly string[];
-      readonly matrixTrsCoexistNodes: readonly number[];
-    };
+    readonly diagnostics: Pick<
+      GltfDiagnosticsIr,
+      'nodeNames' | 'unsupportedExtensions' | 'matrixTrsCoexistNodes'
+    >;
   };
 }
 

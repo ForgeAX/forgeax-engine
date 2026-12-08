@@ -2,7 +2,51 @@
 import { expect, it } from 'vitest';
 import { cookParticleCodeProgram } from '../code-program.js';
 
-it.each([3, 32, 257])('retains stable sort order at capacity %i', async (capacity) => {
+function sortModeKey(i: number, mode: number, keys: Float32Array, capacity: number): number {
+  if (mode === 3 || mode === 4) return keys[i] ?? Number.NaN;
+  if (mode === 5) return (i % 11) ** 2 + (i % 3) ** 2 + (capacity - i) ** 2;
+  return capacity - i;
+}
+
+function expectedSortOrder(
+  order: readonly number[],
+  mode: number,
+  keys: Float32Array,
+  capacity: number,
+): number[] {
+  const expected = [...order];
+  if (mode < 2) return expected;
+  const descending = mode === 4 || mode === 5;
+  if (capacity > 256) {
+    return expected
+      .map((value, rank) => ({ value, rank, k: sortModeKey(value, mode, keys, capacity) }))
+      .sort((a, b) => {
+        const nanA = Number.isNaN(a.k);
+        const nanB = Number.isNaN(b.k);
+        if (nanA !== nanB) return nanA ? 1 : -1;
+        if (!nanA && a.k !== b.k) return descending ? b.k - a.k : a.k - b.k;
+        return a.rank - b.rank;
+      })
+      .map((entry) => entry.value);
+  }
+  for (let i = 1; i < expected.length; i++) {
+    const candidate = expected[i];
+    if (candidate === undefined) throw new Error('Missing candidate');
+    const candidateKey = sortModeKey(candidate, mode, keys, capacity);
+    let cursor = i;
+    while (cursor > 0) {
+      const previous = expected[cursor - 1];
+      if (previous === undefined) throw new Error('Missing previous');
+      const previousKey = sortModeKey(previous, mode, keys, capacity);
+      if (descending ? previousKey >= candidateKey : previousKey <= candidateKey) break;
+      expected[cursor--] = previous;
+    }
+    expected[cursor] = candidate;
+  }
+  return expected;
+}
+
+it.each([3, 32, 257, 6000])('retains stable sort order at capacity %i', async (capacity) => {
   const result = await cookParticleCodeProgram(
     {
       schemaVersion: 3,
@@ -108,31 +152,7 @@ fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>, custo
       for (const mode of [0, 2, 3, 4, 5, 6]) {
         // Both tested nontrivial capacities are coprime with seven.
         const order = Array.from({ length: count }, (_, i) => (i * 7) % count);
-        const expected = [...order];
-        const key = (i: number) =>
-          mode === 3 || mode === 4
-            ? (keys[i] ?? Number.NaN)
-            : mode === 5
-              ? (i % 11) ** 2 + (i % 3) ** 2 + (capacity - i) ** 2
-              : capacity - i;
-        if (mode >= 2)
-          for (let i = 1; i < count; i++) {
-            const candidate = expected[i];
-            if (candidate === undefined) throw new Error('Missing candidate');
-            let cursor = i;
-            while (cursor > 0) {
-              const previous = expected[cursor - 1];
-              if (previous === undefined) throw new Error('Missing previous');
-              if (
-                mode === 4 || mode === 5
-                  ? key(previous) >= key(candidate)
-                  : key(previous) <= key(candidate)
-              )
-                break;
-              expected[cursor--] = previous;
-            }
-            expected[cursor] = candidate;
-          }
+        const expected = expectedSortOrder(order, mode, keys, capacity);
         words[75] = mode;
         device.queue.writeBuffer(runtimeBuffer, 0, runtime);
         device.queue.writeBuffer(counters, 0, new Uint32Array([count, 0, 0, 0, 0, 0, 0]));

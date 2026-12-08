@@ -4,8 +4,8 @@
 export const lodRegionFixture = {
   maxError: 0.015911436557276438,
   levels: [
-    { triangleRatio: 0.5, screenCoverage: 0.5 },
-    { triangleRatio: 0.25, screenCoverage: 0.2, maxError: 0.05966788708978663 },
+    { triangleRatio: 0.5, screenSize: 0.5 },
+    { triangleRatio: 0.25, screenSize: 0.2, maxError: 0.05966788708978663 },
   ],
   sections: [
     [885, 0],

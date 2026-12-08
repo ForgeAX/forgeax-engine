@@ -1,33 +1,54 @@
 import { nowMs } from '@forgeax/engine-platform';
 import {
-  compiledRenderGraphAllocation,
+  appendCompiledRenderGraphPassNames,
+  type BoundRenderGraphRecording,
+  boundRenderGraphResources,
   compiledRenderGraphGeneration,
+  compiledRenderGraphHasPass,
+  compiledRenderGraphPassCountByPrefix,
+  compiledRenderGraphResourceDeclarations,
 } from '@forgeax/engine-render-graph';
 import {
   type SharedFeatureGraphPublication,
   sharedFeatureGraphPublication,
 } from '../assembly/feature-frame-graph';
 import { isCaptureViewPipeline } from '../capture/capture-view';
+import type { CloudShadowSpatialLayout } from '../cloud/lighting/shadow-spatial-layout';
+import { cloudMode0DepthFormat } from '../cloud/reconstruction/history';
 import { isMultisampleAntialias, isTemporalAntialias } from '../components/camera';
 import { projectedDecalTopology } from '../decals/graph';
+import { hasDepthPyramidPrograms } from '../depth-pyramid/programs';
 import { atmosphereTransportOf } from '../environment/inspection';
 import { captureEditorAssistanceView } from '../features/editor-assistance/feature';
-import { scopedGraphTextureTarget } from '../features/graph-texture-targets';
+import { recordFeatureGraphConformanceEvent } from '../features/feature-graph-conformance-trace';
+import {
+  type RenderFeatureGraphTextureTargets,
+  scopedGraphTextureTarget,
+  viewGraphTextureAliases,
+} from '../features/graph-texture-targets';
 import { chromaticAberrationActive, outputLensEffectsActive } from '../features/lens-effects';
 import { distanceOutlineFirstStep } from '../features/outline/distance-graph';
 import { isOutlinePostProcess } from '../features/outline/shaders';
 import { importSharedGraphTextures } from '../features/shared-graph-textures';
 import { renderFeatureViewIdentity } from '../features/view';
-import { referencedDeferredProbes } from '../pipeline/deferred-reflection-coverage';
+import {
+  EMPTY_ADMITTED_VIEW_FEATURES,
+  EMPTY_VIEW_FEATURE_WORK,
+  type ViewFeatureWork,
+  viewFeaturesOf,
+} from '../features/view-feature-work';
 import { withForwardShadowAdmission } from '../pipeline/forward-shadow-admission';
-import { buildDeferredDisplay } from '../pipeline/standard-deferred-lane';
+import {
+  buildDeferredDisplay,
+  extendedLightingContextTopology,
+} from '../pipeline/standard-deferred-lane';
 import { forwardClusterTextureExtent } from '../pipeline/standard-forward-lane';
 import {
   addStandardClusterMembershipPass,
   importStandardClusterBuffers,
   standardClusterReadAccesses,
 } from '../pipeline/standard-lighting/graph';
-import { usesNativeGrade } from '../pipeline/standard-output/layout';
+import { standardAutoExposureMode, usesNativeGrade } from '../pipeline/standard-output/layout';
 import { addBakedFieldPasses } from '../raytracing/baked-field-graph';
 import { addRayDiffusePasses } from '../raytracing/diffuse-graph';
 import {
@@ -38,10 +59,12 @@ import { addProbeGlobalPasses, probeGlobalGraphShape } from '../raytracing/probe
 import { addProbePlacementPass } from '../raytracing/probe-placement-graph';
 import { addScreenProbePasses, screenProbeGraphShape } from '../raytracing/screen-probe-graph';
 import { ShadowDepthLayers } from '../shadow-depth-layers';
+import { hasScreenAoPrograms, ssaoUsesLighting } from '../ssao-config';
 import { isWaterSsrAdmitted } from '../ssr/water-profile';
 import { SCENE_DATA_TEMPORAL_V1_SCHEMA } from '../temporal/scene-data';
 import {
   sceneDataTopologyFields,
+  standardAoSceneDataUnavailable,
   standardSceneGBufferWriters,
 } from '../temporal/standard-scene-data-admission';
 import { type TerrainShadowReceiver, terrainShadowTopology } from '../terrain/shadow-family';
@@ -54,6 +77,7 @@ import {
   shadowPipelinePreparationDemand,
 } from '../typed-shadow-passes';
 import {
+  matchesWaterFluidMaterialTopology,
   type WaterFluidMaterialPublication,
   waterFluidBodyDescriptorReader,
   waterFluidMaterialTopology,
@@ -65,13 +89,23 @@ import type { ViewLights } from '../world/render-lights';
 import { renderWorldFor } from '../world/render-world';
 import { reflectionFallbackDemandOf } from '../world/ssr-admission-systems';
 import { recordContext } from '../world/view-record-context';
-import {
-  getRenderFeatureGraphState,
-  recordedGraphDeviceGeneration,
-} from './compiled-frame-recording';
 import { currentGpuRaster } from './current-gpu-raster';
 import { leanLightingFrame } from './directional-shadow-simple';
-import { admitsOrderedDisplay, DisplayPorts, shadowProjectionLightBytes } from './display-ports';
+import {
+  admitOrderedDisplay,
+  admitsOrderedDisplayObservation,
+  allowsPackedDisplayColor,
+  cloudDisplayPorts,
+  type DisplayOutput,
+  DisplayPorts,
+  displayCoverageExtent,
+  displaySceneColorFormat,
+  matchesCloudDisplayPorts,
+  matchesDisplayLighting,
+  orderedDisplayLightingMode,
+  shadowProjectionLightBytes,
+  type WaterDisplayPorts,
+} from './display-ports';
 import { buildForwardDisplay } from './forward-display';
 import {
   retainedFrameGraphPolicy,
@@ -79,6 +113,10 @@ import {
   serializeFrameGraphKey,
 } from './frame-graph-key';
 import { resolveSpotShadowMapSize } from './frame-targets';
+import {
+  setGraphGenerationRetirementResult,
+  setGraphGenerationRetiring,
+} from './graph-allocation-owner';
 import {
   clearStaleGtaoCandidatePreparationFault,
   consumeGtaoCandidatePreparationFault,
@@ -89,15 +127,18 @@ import {
   nativeProbeCapture,
   nativeTargetCapture,
 } from './native-target-capture';
+import { hasReferencedReadyProbe } from './reflection-probe-material';
 import { addCurrentReflectionProbeFilters } from './reflection-probe-pmrem';
 import { scenePipelinePreparations } from './scene-pipeline-preparation';
-import { admitStandardAoConfig, standardAoUnavailableForGraph } from './standard-ao-admission';
-
 import {
   standardAfterTonemapOutput,
   standardFeatureContribution,
 } from './standard-feature-contribution';
-import { addTargetCaptureGraphPasses, type CubeCaptureGraphState } from './target-capture-graph';
+import {
+  addTargetCaptureGraphPasses,
+  type CubeCaptureGraphState,
+  importPlanarCaptureView,
+} from './target-capture-graph';
 
 export type { CubeCaptureGraphState, CubeCaptureGraphWork } from './target-capture-graph';
 
@@ -110,18 +151,16 @@ import {
   type GraphTextureView,
   RenderGraphBuilder,
   type RenderGraphError,
-  type RenderGraphGenerationAllocationEntry,
-  type RenderGraphGenerationAllocationInspection,
 } from '@forgeax/engine-render-graph';
 
-import type { Texture, TextureFormat, TextureView } from '@forgeax/engine-rhi';
+import type { TextureFormat } from '@forgeax/engine-rhi';
 
 import { multisampleRenderCapability, RhiError } from '@forgeax/engine-rhi';
 
 import { err, ok, type Result } from '@forgeax/engine-types';
-
 import { standardBloomAdmitted } from '../bloom-admission';
 import { CLOUD_LAYER_FEATURE_IDENTITY } from '../cloud/contracts';
+import { selectCloudShadowFormat } from '../cloud/lighting/shadow-format';
 import type { CloudTransportFormat } from '../cloud/reconstruction/history';
 import {
   type RenderError,
@@ -132,15 +171,13 @@ import {
 import { depthOfFieldTopology } from '../features/depth-of-field/depth-of-field-feature';
 import { inspectDepthOfFieldGraph } from '../features/depth-of-field/depth-of-field-inspection';
 import { resolveDepthOfFieldFrameParams } from '../features/depth-of-field/depth-of-field-params';
-import {
-  type FeatureGraphConformanceEvent,
-  recordFeatureGraphConformanceEvent,
-} from '../features/feature-graph-conformance-trace';
 import { featureScopeKey } from '../features/frame-plan';
 import {
   getRenderFeaturePlanExecutionProjection,
   hasNativeRenderFeatureExecutionSignature,
   hasSubmissionSensitiveFeatures,
+  isStandardCloudPlan,
+  isStandardWaterPlan,
   type RenderFeaturePlanExecution,
   renderFeaturePlanRequiresPreparedResourceKey,
 } from '../features/host';
@@ -178,9 +215,12 @@ import {
   standardForwardTargetKey,
   standardViewRecording,
 } from '../pipeline/standard-forward-output';
+import { bindAmbientOcclusionViewFacts } from '../pipeline/standard-lighting/inspection';
 import {
   deriveStandardTopologyInput,
+  matchesStandardLightingDeclaration,
   type StandardTopologyInputValue,
+  standardLightingDeclaration,
   standardLightingTopologySignature,
 } from '../pipeline/standard-lighting/topology';
 import { importAutoExposureGraphResources } from '../pipeline/standard-output/auto-exposure/gpu';
@@ -188,7 +228,10 @@ import type { StandardLutGraphProjection } from '../pipeline/standard-output/lut
 import { standardPipeline } from '../pipeline/standard-pipeline';
 import { isStandardNamedPostProcess } from '../pipeline/standard-post';
 import {
+  admitForwardPrepassConsumers,
   DEFAULT_STANDARD_PROFILE,
+  forwardDirectOutputActive,
+  forwardPrepassDisabled,
   isStandardLightCount,
   resolveVolumetricFogProfile,
   STANDARD_PIPELINE_ID,
@@ -203,8 +246,9 @@ import type { ExtractedVolumetricFog } from '../render-system-extract';
 import { SHADOW_ATLAS_DEFAULT_FACE_SIZE } from '../shadow-atlas';
 import { admitsInlineSsr, type SsrSpatialAdmission } from '../ssr/admission';
 import { createTargetCoverageAttachment } from '../temporal/target-coverage-attachment';
+import { estimateTransmissionBackdropBytes } from '../transmission/inspection';
 import { usesTsrCompute } from '../tsr/capabilities';
-import { hasVolumetricFogCapability } from '../volume/capability';
+import { hasSelectedVolumeLight, hasVolumetricFogCapability } from '../volume/capability';
 import {
   bindVolumetricFogTextures,
   deriveVolumetricFogExtent,
@@ -223,6 +267,7 @@ import {
   getOpaqueResourceIdentity,
   type InstalledFrameGraph,
   type RenderFrameState,
+  viewGraphDeviceIsCurrent,
 } from './frame-snapshot';
 import type {
   FeatureGraphMetricsDelta,
@@ -231,6 +276,7 @@ import type {
   GraphRejectCode,
   ViewGraphCompileOutcome,
 } from './graph-adoption';
+import { unwrapRhi } from './helpers';
 import { activeRenderProfileSession } from './profile-session';
 import type {
   _InternalRenderPipelineContext,
@@ -238,7 +284,7 @@ import type {
   RenderSystemInternals,
 } from './render-context';
 import { resolveSurfaceProfile, runProfiledRenderPhase } from './render-context';
-import { type CaptureScenePasses, installScenePasses } from './scene-pass-work';
+import { type CaptureScenePasses, installScenePasses, scenePassRequests } from './scene-pass-work';
 import { staticShadowAdmission } from './static-shadow-budget';
 
 /** Consumers other than the main camera that may sample a frame's shadow maps. */
@@ -270,29 +316,7 @@ export function shadowCameraCullAdmitted(roster: ShadowSamplerRoster): boolean {
   );
 }
 
-export {
-  projectRenderTargetGraph,
-  type RenderTargetGraphInput,
-  type RenderTargetGraphProjection,
-  type RenderTargetGraphSubresource,
-} from '../targets/graph-projection';
-
-export interface RenderFeatureGraphRuntimeState {
-  plans: readonly RenderFeaturePlannedFrame[];
-  fullscreenEffects: ReadonlyMap<
-    string,
-    import('../fullscreen-post-process-pass').PostProcessShaderEntry
-  >;
-  postProcessIdentities: readonly string[];
-  /**
-   * The accepted state a candidate committed this frame replaced; restored by
-   * `settleFeatureGraphState` when the view's submission is not accepted.
-   */
-  rollback?: Pick<
-    RenderFeatureGraphRuntimeState,
-    'plans' | 'fullscreenEffects' | 'postProcessIdentities'
-  >;
-}
+export * from '../targets/graph-projection';
 
 /** The exact fields that define one validated feature-plan collection. */
 export interface RenderFeaturePlanRevisionEntry {
@@ -374,241 +398,16 @@ export interface RenderFeatureGraphCandidate {
   readonly onAbandoned?: () => void;
 }
 
-const graphRetirementFailures = new WeakMap<
-  RenderFrameState,
-  Set<CompiledRenderGraph<RenderPipelineFrame>>
->();
+type GraphInspectionCounters = {
+  -readonly [K in keyof RenderFeatureGraphInspection as K extends 'planRevision'
+    ? never
+    : RenderFeatureGraphInspection[K] extends number
+      ? K
+      : never]: number;
+};
 
-type GraphGenerationRole = 'active' | 'candidate' | 'retiring';
-
-type GraphGenerationStatus = 'active' | 'retiring' | 'failed' | 'retired';
-
-interface GraphGenerationAllocationRecord {
-  readonly graph: CompiledRenderGraph<RenderPipelineFrame>;
-  status: GraphGenerationStatus;
-}
-
-/**
- * One stable allocation owner for a RenderSystem lifetime. Recovery builds a
- * detached frame state, but that state intentionally shares this owner before
- * it can publish a candidate into the active RenderSystem. Graph records stay
- * here across asynchronous retirement so a successful replacement cannot
- * erase the overlap peak before the next public inspection.
- */
-interface GraphGenerationAllocationOwner {
-  readonly records: Map<CompiledRenderGraph<RenderPipelineFrame>, GraphGenerationAllocationRecord>;
-  peakBytes: number;
-}
-
-const graphGenerationAllocationOwners = new WeakMap<
-  RenderFrameState,
-  GraphGenerationAllocationOwner
->();
-
-function graphGenerationAllocationOwner(
-  frameState: RenderFrameState,
-): GraphGenerationAllocationOwner {
-  const existing = graphGenerationAllocationOwners.get(frameState);
-  if (existing !== undefined) return existing;
-  const created: GraphGenerationAllocationOwner = { records: new Map(), peakBytes: 0 };
-  graphGenerationAllocationOwners.set(frameState, created);
-  return created;
-}
-
-function graphRetirementFailureSet(
-  frameState: RenderFrameState,
-): Set<CompiledRenderGraph<RenderPipelineFrame>> {
-  const existing = graphRetirementFailures.get(frameState);
-  if (existing !== undefined) return existing;
-  const created = new Set<CompiledRenderGraph<RenderPipelineFrame>>();
-  graphRetirementFailures.set(frameState, created);
-  return created;
-}
-
-function graphGenerationAllocationTotals(records: Iterable<GraphGenerationAllocationRecord>): {
-  liveBytes: number;
-  pendingRetirementBytes: number;
-} {
-  const physical = new Map<string, { bytes: number; live: boolean }>();
-  let liveBytes = 0;
-  let pendingRetirementBytes = 0;
-  const add = (key: string | undefined, bytes: number, state: 'live' | 'pending-retirement') => {
-    const live = state === 'live';
-    if (key === undefined) {
-      if (live) liveBytes += bytes;
-      else pendingRetirementBytes += bytes;
-    } else {
-      const prior = physical.get(key);
-      if (prior === undefined) physical.set(key, { bytes, live });
-      else {
-        prior.bytes = bytes;
-        prior.live ||= live;
-      }
-    }
-  };
-  for (const record of records)
-    if (record.status !== 'retired') compiledRenderGraphAllocation(record.graph, add);
-  for (const allocation of physical.values()) {
-    if (allocation.live) liveBytes += allocation.bytes;
-    else pendingRetirementBytes += allocation.bytes;
-  }
-  return { liveBytes, pendingRetirementBytes };
-}
-
-function observeGraphGenerationAllocation(frameState: RenderFrameState): void {
-  const owner = graphGenerationAllocationOwner(frameState);
-  const allocation = graphGenerationAllocationTotals(owner.records.values());
-  owner.peakBytes = Math.max(
-    owner.peakBytes,
-    allocation.liveBytes + allocation.pendingRetirementBytes,
-  );
-}
-
-export function trackGraphGeneration(
-  frameState: RenderFrameState,
-  graph: CompiledRenderGraph<RenderPipelineFrame>,
-): void {
-  const owner = graphGenerationAllocationOwner(frameState);
-  const record = owner.records.get(graph);
-  if (record === undefined) {
-    owner.records.set(graph, { graph, status: 'active' });
-  } else if (record.status === 'retired') {
-    record.status = 'active';
-  }
-  observeGraphGenerationAllocation(frameState);
-}
-
-function setGraphGenerationRetiring(
-  frameState: RenderFrameState,
-  graph: CompiledRenderGraph<RenderPipelineFrame>,
-): void {
-  const owner = graphGenerationAllocationOwner(frameState);
-  const record = owner.records.get(graph);
-  if (record === undefined) {
-    owner.records.set(graph, { graph, status: 'retiring' });
-  } else if (record.status !== 'failed') {
-    record.status = 'retiring';
-  }
-}
-
-function setGraphGenerationRetirementResult(
-  frameState: RenderFrameState,
-  graph: CompiledRenderGraph<RenderPipelineFrame>,
-  succeeded: boolean,
-): void {
-  const owner = graphGenerationAllocationOwner(frameState);
-  const record = owner.records.get(graph);
-  if (record !== undefined) record.status = succeeded ? 'retired' : 'failed';
-  observeGraphGenerationAllocation(frameState);
-  // A successful graph no longer owns any handles. Keep the renderer-level
-  // peak scalar, but release the graph object from the generation map; failed
-  // and pending owners remain retained for recovery inspection.
-  if (succeeded) owner.records.delete(graph);
-}
-
-/**
- * Project the actual RenderSystem graph-generation owners as one detached
- * allocation receipt. The candidate and fallback graph can overlap before a
- * submit settles; failed retirement stays visible until the frame owner is
- * discarded instead of disappearing with the asynchronous Set entry.
- */
-export function inspectRenderGraphGenerationAllocation(
-  frameState: RenderFrameState,
-): RenderGraphGenerationAllocationInspection {
-  const rolesByGraph = new Map<
-    CompiledRenderGraph<RenderPipelineFrame>,
-    Set<GraphGenerationRole>
-  >();
-  const add = (
-    graph: CompiledRenderGraph<RenderPipelineFrame> | null | undefined,
-    role: GraphGenerationRole,
-  ) => {
-    if (graph === null || graph === undefined) return;
-    const roles = rolesByGraph.get(graph);
-    if (roles === undefined) rolesByGraph.set(graph, new Set([role]));
-    else roles.add(role);
-  };
-  add(frameState.compiledFrameGraph?.graph, 'active');
-  add(frameState.compiledFrameGraphCandidate?.graph, 'candidate');
-  add(frameState.compiledFrameGraphCandidate?.previous.installed?.graph, 'retiring');
-  for (const graph of frameState.retiredCompiledFrameGraphs) add(graph, 'retiring');
-  for (const graph of graphRetirementFailureSet(frameState)) add(graph, 'retiring');
-
-  const owner = graphGenerationAllocationOwner(frameState);
-  const entries: RenderGraphGenerationAllocationEntry[] = [];
-  let unavailableGenerationCount = 0;
-  for (const [graph, record] of owner.records) {
-    if (record.status === 'retired') continue;
-    const roles = rolesByGraph.get(graph) ?? new Set<GraphGenerationRole>();
-    if (record.status === 'retiring' || record.status === 'failed') roles.add('retiring');
-    if (roles.size === 0) {
-      // A candidate can be detached from the active state's role fields while
-      // it is still being prepared. Keep its owner record observable until
-      // the publication or cleanup event settles it.
-      roles.add(record.status === 'active' ? 'active' : 'retiring');
-    }
-    const allocation = compiledRenderGraphAllocation(graph);
-    if (allocation === undefined) {
-      unavailableGenerationCount += 1;
-      continue;
-    }
-    const retirement =
-      record.status === 'failed' ? 'failed' : roles.has('retiring') ? 'pending' : 'active';
-    entries.push({
-      generation: compiledRenderGraphGeneration(graph),
-      roles: Object.freeze([...roles]),
-      retirement,
-      allocation,
-    });
-  }
-  entries.sort((left, right) => left.generation - right.generation);
-  const { liveBytes, pendingRetirementBytes } = graphGenerationAllocationTotals(
-    owner.records.values(),
-  );
-  const peakBytes = Math.max(owner.peakBytes, liveBytes + pendingRetirementBytes);
-  const failedEntries = entries.filter((entry) => entry.retirement === 'failed');
-  const failedAllocation = graphGenerationAllocationTotals(
-    [...owner.records.values()].filter((record) => record.status === 'failed'),
-  );
-  return Object.freeze({
-    unit: 'engine-allocation-bytes',
-    physicalResidency: 'unknown',
-    availability:
-      entries.length === 0
-        ? unavailableGenerationCount === 0
-          ? 'complete'
-          : 'unavailable'
-        : unavailableGenerationCount === 0
-          ? 'complete'
-          : 'partial',
-    unavailableGenerationCount,
-    entries: Object.freeze(entries.map((entry) => Object.freeze(entry))),
-    liveBytes,
-    pendingRetirementBytes,
-    peakBytes,
-    failedRetirementCount: failedEntries.length,
-    failedRetirementBytes: failedAllocation.liveBytes + failedAllocation.pendingRetirementBytes,
-  });
-}
-
-export interface MutableRenderFeatureGraphInspection {
+export interface MutableRenderFeatureGraphInspection extends GraphInspectionCounters {
   planRevisionState: RenderFeaturePlanRevisionState;
-  signatureValidationCalls: number;
-  signatureValidationBytes: number;
-  signatureValidationChars: number;
-  signatureValidationCpuMs: number;
-  signatureValidationCacheHits: number;
-  signatureValidationCacheMisses: number;
-  ensureCalls: number;
-  reuseHits: number;
-  rebuildAttempts: number;
-  compileAttempts: number;
-  compileSuccesses: number;
-  compileFailures: number;
-  validationFailures: number;
-  buildFailures: number;
-  compileCpuMs: number;
-  buildCpuMs: number;
   compilePrimaryCauses: Record<string, number>;
   compileChangedDependencies: Record<string, number>;
   unsubmittedGraphReuses: number;
@@ -616,15 +415,147 @@ export interface MutableRenderFeatureGraphInspection {
     readonly frame: number;
     readonly changes: FrameGraphCompileAttribution['changes'];
   }[];
-  candidatesWithPreparedBatches: number;
-  preparedKeyChanges: number;
-  accepted: number;
-  rejected: number;
-  abandoned: number;
   lastPlanSignature: string;
   lastTopologyKey: FrameGraphIdentity | undefined;
   lastPreparedResourceKey: string | undefined;
   preparedKeyObserved: boolean;
+}
+
+const ZERO_GRAPH_METRICS = {
+  signatureValidationCalls: 0,
+  signatureValidationBytes: 0,
+  signatureValidationChars: 0,
+  signatureValidationCpuMs: 0,
+  signatureValidationCacheHits: 0,
+  signatureValidationCacheMisses: 0,
+  reuseHits: 0,
+  rebuildAttempts: 0,
+  compileAttempts: 0,
+  compileSuccesses: 0,
+  compileFailures: 0,
+  validationFailures: 0,
+  buildFailures: 0,
+  unsubmittedGraphReuses: 0,
+  compileCpuMs: 0,
+  buildCpuMs: 0,
+} as const;
+
+function runMaybeProfiled<T>(session: RecorderSession | undefined, label: string, fn: () => T): T {
+  return session === undefined ? fn() : runProfiledRenderPhase(session, label, fn);
+}
+
+function resolveViewportOutputState(frameState: RenderFrameState, camera: CameraSnapshot) {
+  const vp = frameState.viewportOutputResolution;
+  if (vp?.activePath !== 'gbuffer-visualizer')
+    return { vpBucket: undefined, effectiveCamera: camera };
+  return {
+    vpBucket: vp.topologyBucket,
+    effectiveCamera:
+      vp.suspendMsaa || vp.suspendTemporalAa ? { ...camera, antialias: 'none' as const } : camera,
+  };
+}
+
+function traceFeaturePlans(
+  internals: RenderSystemInternals,
+  recordFrameNumber: number,
+  stage: 'typed-plan-input' | 'typed-plan-validated',
+  plans: readonly RenderFeaturePlannedFrame[],
+  candidate?: RenderFeatureGraphCandidate,
+): void {
+  const trace = recordContext(internals).featureGraphConformanceTrace;
+  if (trace === undefined) return;
+  const plan = plans.find((entry) => entry.featureIdentity === trace.featureIdentity);
+  const passes =
+    (plan === undefined ? undefined : getRenderFeaturePlanExecutionProjection(plan))?.passes ?? [];
+  recordFeatureGraphConformanceEvent(trace, {
+    recordFrameNumber,
+    featureIdentity: trace.featureIdentity,
+    stage,
+    details: {
+      ...(stage === 'typed-plan-input'
+        ? {
+            source: candidate === undefined ? 'accepted-feature-host-state' : 'frame-candidate',
+            candidatePresent: candidate !== undefined,
+          }
+        : {}),
+      targetPlanPresent: plan !== undefined,
+      planCount: plans.length,
+      scope: plan === undefined ? null : featureScopeKey(plan.scope),
+      generation: plan?.generation ?? null,
+      placement: plan?.placement ?? 'post',
+      signature: plan?.signature ?? null,
+      passNames: passes.map((pass) => pass.name),
+      resolvedDispatchCount: passes.reduce(
+        (count, pass) => count + (pass.resolvedGpuCompute?.dispatches.length ?? 0),
+        0,
+      ),
+    },
+  });
+}
+
+function traceGraphDecision(
+  internals: RenderSystemInternals,
+  frameState: RenderFrameState,
+  path: string,
+  candidate: RenderFeatureGraphCandidate | undefined,
+  graph?: CompiledRenderGraph<RenderPipelineFrame> | null,
+): void {
+  const trace = recordContext(internals).featureGraphConformanceTrace;
+  if (trace === undefined) return;
+  const passNames: string[] = [];
+  if (graph) appendCompiledRenderGraphPassNames(graph, passNames);
+  const plans = candidate?.plans ?? viewFeaturesOf(frameState).work.plans;
+  recordFeatureGraphConformanceEvent(trace, {
+    recordFrameNumber: frameState.frameNumber,
+    featureIdentity: trace.featureIdentity,
+    stage: 'graph-decision',
+    details: {
+      path,
+      candidatePresent: candidate !== undefined,
+      targetPlanPresent: plans.some((plan) => plan.featureIdentity === trace.featureIdentity),
+      graphGeneration: graph ? compiledRenderGraphGeneration(graph) : null,
+      passNames,
+    },
+  });
+}
+
+function traceCompiledFeatureGraph(
+  internals: RenderSystemInternals,
+  frameState: RenderFrameState,
+  candidate: RenderFeatureGraphCandidate | undefined,
+  plans: readonly RenderFeaturePlannedFrame[],
+  graph: CompiledRenderGraph<RenderPipelineFrame>,
+): void {
+  const trace = recordContext(internals).featureGraphConformanceTrace;
+  if (trace === undefined) return;
+  const plan = candidate?.plans.find((row) => row.featureIdentity === trace.featureIdentity);
+  const exec = plan === undefined ? undefined : getRenderFeaturePlanExecutionProjection(plan);
+  recordFeatureGraphConformanceEvent(trace, {
+    recordFrameNumber: frameState.frameNumber,
+    featureIdentity: trace.featureIdentity,
+    stage: 'candidate-lifecycle',
+    details: {
+      disposition: 'compiled-pending-adoption',
+      candidatePresent: candidate !== undefined,
+      targetPlanPresent: plan !== undefined,
+      scope: plan === undefined ? null : featureScopeKey(plan.scope),
+      passNames: exec?.passes.map((pass) => pass.name) ?? [],
+    },
+  });
+  traceGraphDecision(internals, frameState, 'render-graph-compiled', candidate, graph);
+  const passNames: string[] = [];
+  appendCompiledRenderGraphPassNames(graph, passNames);
+  recordFeatureGraphConformanceEvent(trace, {
+    recordFrameNumber: frameState.frameNumber,
+    featureIdentity: trace.featureIdentity,
+    stage: 'graph-passes',
+    details: {
+      path: 'compiled',
+      passNames,
+      graphGeneration: compiledRenderGraphGeneration(graph),
+      targetFeaturePlanPresent: plans.some((p) => p.featureIdentity === trace.featureIdentity),
+    },
+  });
 }
 
 const featureGraphInspections = new WeakMap<
@@ -638,27 +569,12 @@ export function mutableFeatureGraphInspection(
   const existing = featureGraphInspections.get(internals);
   if (existing !== undefined) return existing;
   const created: MutableRenderFeatureGraphInspection = {
+    ...ZERO_GRAPH_METRICS,
     planRevisionState: { revision: 0, entries: [] },
-    signatureValidationCalls: 0,
-    signatureValidationBytes: 0,
-    signatureValidationChars: 0,
-    signatureValidationCpuMs: 0,
-    signatureValidationCacheHits: 0,
-    signatureValidationCacheMisses: 0,
     ensureCalls: 0,
-    reuseHits: 0,
-    rebuildAttempts: 0,
-    compileAttempts: 0,
-    compileSuccesses: 0,
-    compileFailures: 0,
-    validationFailures: 0,
-    buildFailures: 0,
-    compileCpuMs: 0,
-    buildCpuMs: 0,
     compilePrimaryCauses: {},
     compileChangedDependencies: {},
     recentCompileChanges: [],
-    unsubmittedGraphReuses: 0,
     candidatesWithPreparedBatches: 0,
     preparedKeyChanges: 0,
     accepted: 0,
@@ -676,42 +592,27 @@ export function mutableFeatureGraphInspection(
 export function getRenderFeatureGraphInspection(
   internals: RenderSystemInternals,
 ): RenderFeatureGraphInspection {
-  const metrics = mutableFeatureGraphInspection(internals);
-  const lastKey = metrics.lastTopologyKey;
+  const {
+    planRevisionState,
+    lastPlanSignature,
+    lastTopologyKey,
+    lastPreparedResourceKey,
+    preparedKeyObserved: _,
+    ...rest
+  } = mutableFeatureGraphInspection(internals);
   return Object.freeze({
-    planRevision: metrics.planRevisionState.revision,
-    signatureValidationCalls: metrics.signatureValidationCalls,
-    signatureValidationBytes: metrics.signatureValidationBytes,
-    signatureValidationChars: metrics.signatureValidationChars,
-    signatureValidationCpuMs: metrics.signatureValidationCpuMs,
-    signatureValidationCacheHits: metrics.signatureValidationCacheHits,
-    signatureValidationCacheMisses: metrics.signatureValidationCacheMisses,
-    ensureCalls: metrics.ensureCalls,
-    reuseHits: metrics.reuseHits,
-    rebuildAttempts: metrics.rebuildAttempts,
-    compileAttempts: metrics.compileAttempts,
-    compileSuccesses: metrics.compileSuccesses,
-    compileFailures: metrics.compileFailures,
-    validationFailures: metrics.validationFailures,
-    buildFailures: metrics.buildFailures,
-    compileCpuMs: metrics.compileCpuMs,
-    buildCpuMs: metrics.buildCpuMs,
-    compilePrimaryCauses: Object.freeze({ ...metrics.compilePrimaryCauses }),
-    compileChangedDependencies: Object.freeze({ ...metrics.compileChangedDependencies }),
-    recentCompileChanges: Object.freeze([...metrics.recentCompileChanges]),
-    unsubmittedGraphReuses: metrics.unsubmittedGraphReuses,
-    candidatesWithPreparedBatches: metrics.candidatesWithPreparedBatches,
-    preparedKeyChanges: metrics.preparedKeyChanges,
-    accepted: metrics.accepted,
-    rejected: metrics.rejected,
-    abandoned: metrics.abandoned,
+    ...rest,
+    planRevision: planRevisionState.revision,
+    compilePrimaryCauses: Object.freeze({ ...rest.compilePrimaryCauses }),
+    compileChangedDependencies: Object.freeze({ ...rest.compileChangedDependencies }),
+    recentCompileChanges: Object.freeze([...rest.recentCompileChanges]),
     transientViewGraphs: inspectTransientViewGraphs(internals),
     last: Object.freeze({
-      planSignature: metrics.lastPlanSignature,
+      planSignature: lastPlanSignature,
       get topologyKey() {
-        return lastKey === undefined ? undefined : frameGraphKeyText(lastKey);
+        return lastTopologyKey === undefined ? undefined : frameGraphKeyText(lastTopologyKey);
       },
-      preparedResourceKey: metrics.lastPreparedResourceKey,
+      preparedResourceKey: lastPreparedResourceKey,
     }),
   });
 }
@@ -724,14 +625,11 @@ export function recordRenderFeatureCandidate(
   if (
     metrics.preparedKeyObserved &&
     metrics.lastPreparedResourceKey !== candidate.preparedResourceKey
-  ) {
+  )
     metrics.preparedKeyChanges += 1;
-  }
   metrics.preparedKeyObserved = true;
   metrics.lastPreparedResourceKey = candidate.preparedResourceKey;
-  if (candidate.preparedResourceKey !== undefined) {
-    metrics.candidatesWithPreparedBatches += 1;
-  }
+  if (candidate.preparedResourceKey !== undefined) metrics.candidatesWithPreparedBatches += 1;
 }
 
 export function recordRenderFeatureCandidateEvent(
@@ -739,44 +637,10 @@ export function recordRenderFeatureCandidateEvent(
   candidate: RenderFeatureGraphCandidate,
   event: 'accepted' | 'rejected' | 'abandoned',
 ): void {
-  const metrics = mutableFeatureGraphInspection(internals);
-  metrics[event] += 1;
+  mutableFeatureGraphInspection(internals)[event] += 1;
   if (event === 'accepted') candidate.onAccepted?.();
   else if (event === 'rejected') candidate.onRejected?.();
   else candidate.onAbandoned?.();
-}
-
-type CompiledGraphTargetAccess = CompiledRenderGraph<RenderPipelineFrame> & {
-  readonly getColorTargetDescriptor: (
-    name: string,
-  ) => import('@forgeax/engine-render-graph').ResolvedColorTargetDescriptor | undefined;
-  readonly getColorTargetView: (name: string) => TextureView | undefined;
-  readonly getColorTargetTexture: (name: string) => Texture | undefined;
-};
-
-export function resetRenderFeatureGraphState(internals: RenderSystemInternals): void {
-  const state = getRenderFeatureGraphState(internals);
-  state.plans = [];
-  state.fullscreenEffects = new Map();
-  state.postProcessIdentities = [];
-  delete state.rollback;
-}
-
-/**
- * Keep the Feature state a candidate committed this frame when the view's
- * submission was accepted, otherwise restore the state it replaced. Accepted
- * post-process parameter buffers are not restored: each frame prepares a
- * fresh candidate against the restored plans.
- */
-export function settleFeatureGraphState(internals: RenderSystemInternals, accepted: boolean): void {
-  const state = getRenderFeatureGraphState(internals);
-  const previous = state.rollback;
-  if (previous === undefined) return;
-  delete state.rollback;
-  if (accepted) return;
-  state.plans = previous.plans;
-  state.fullscreenEffects = previous.fullscreenEffects;
-  state.postProcessIdentities = previous.postProcessIdentities;
 }
 
 export function reportRenderFeatureGraphError(
@@ -784,49 +648,25 @@ export function reportRenderFeatureGraphError(
   error: RenderError,
 ): void {
   const host = recordContext(internals).featureHost;
-  if (host !== undefined && 'detail' in error) {
-    const detail = error.detail;
-    if (detail !== undefined && 'featureIdentity' in detail && 'order' in detail) {
-      const owned = host.recordError(detail.featureIdentity, error);
-      internals.errorRegistry.fire(owned);
-      return;
-    }
-  }
-  internals.errorRegistry.fire(error);
-}
-
-export function renderFeatureGraphPlanSignature(
-  plans: readonly RenderFeaturePlannedFrame[],
-): string {
-  return JSON.stringify(
-    plans.map((planned) => [planned.featureIdentity, planned.generation, planned.signature]),
+  const detail = host !== undefined && 'detail' in error ? error.detail : undefined;
+  internals.errorRegistry.fire(
+    detail !== undefined && 'featureIdentity' in detail && 'order' in detail && host !== undefined
+      ? host.recordError(detail.featureIdentity, error)
+      : error,
   );
 }
 
-/**
- * Admit fullscreen post-processes as one chain, never as independent passes.
- * A pass whose shader module is still compiling cannot clear a graph target and
- * leave the remainder of the chain sampling an undefined intermediate. The
- * renderer therefore keeps the base output-transform graph until every
- * requested effect is ready, then admits the complete ordered chain together.
- */
+/** Admit fullscreen post-processes as one chain, probing all declarations together. */
 export function resolvePostProcessChainAdmission(
   effects: readonly string[],
   isReady: (identity: string) => boolean,
 ): { readonly admitted: readonly string[]; readonly pending: boolean } {
-  // Probe every declaration even after the first miss.  A single frame may
-  // introduce several effects; evaluating all of them lets the shared cache
-  // start every independent compile together instead of serialising warmup on
-  // array order.
   let ready = true;
-  for (const identity of effects) {
-    if (!isReady(identity)) ready = false;
-  }
-  return {
-    admitted: ready ? effects : [],
-    pending: !ready,
-  };
+  for (const identity of effects) if (!isReady(identity)) ready = false;
+  return { admitted: ready ? effects : [], pending: !ready };
 }
+
+const NO_FEATURE_WORK = ok(EMPTY_VIEW_FEATURE_WORK);
 
 type SignatureValidationMetrics = Pick<
   MutableRenderFeatureGraphInspection,
@@ -873,9 +713,11 @@ function measurePlanSignature(
 export function validateRenderFeaturePlans(
   plans: readonly RenderFeaturePlannedFrame[],
   metrics?: SignatureValidationMetrics,
-): Result<readonly RenderFeaturePlanExecution[], RenderError> {
+): Result<ViewFeatureWork, RenderError> {
+  if (plans.length === 0) return NO_FEATURE_WORK;
   const identities = new Set<string>();
   const projected: RenderFeaturePlanExecution[] = [];
+  let atomic: number[] | undefined;
   let previousOrder = -1;
   for (let order = 0; order < plans.length; order++) {
     const planned = plans[order] as RenderFeaturePlannedFrame;
@@ -932,27 +774,31 @@ export function validateRenderFeaturePlans(
     identities.add(planned.featureIdentity);
     previousOrder = execution.order;
     projected.push(execution);
+    if (planned.plan.submission === 'atomic' && planned.plan.passes.length !== 0) {
+      atomic ??= [];
+      atomic.push(order);
+    }
   }
-  return ok(Object.freeze(projected));
+  return ok({ plans, executions: Object.freeze(projected), atomic });
 }
 
 export function commitFeatureCandidate(
   internals: RenderSystemInternals,
+  frameState: RenderFrameState,
   candidate: RenderFeatureGraphCandidate,
+  work: ViewFeatureWork,
 ): void {
   // Publish renderer-owned declarations only after their device resources have
   // been admitted.  If the acceptance hook throws, the previously accepted
   // graph/state pair remains visible to the caller.
   recordRenderFeatureCandidateEvent(internals, candidate, 'accepted');
-  const state = getRenderFeatureGraphState(internals);
-  state.rollback ??= {
-    plans: state.plans,
-    fullscreenEffects: state.fullscreenEffects,
-    postProcessIdentities: state.postProcessIdentities,
+  frameState.previousViewFeatures ??= viewFeaturesOf(frameState);
+  frameState.viewFeatures = {
+    work,
+    fullscreenEffects: candidate.fullscreenEffects,
+    postProcessIdentities:
+      candidate.postProcessIdentities ?? EMPTY_ADMITTED_VIEW_FEATURES.postProcessIdentities,
   };
-  state.plans = candidate.plans;
-  state.fullscreenEffects = candidate.fullscreenEffects;
-  state.postProcessIdentities = candidate.postProcessIdentities ?? [];
 }
 
 function directionalTopologyOf(
@@ -981,15 +827,16 @@ function directionalTopologyOf(
 }
 
 function featureFullscreenEffects(
-  internals: RenderSystemInternals,
+  frameState: RenderFrameState,
   candidate: RenderFeatureGraphCandidate | undefined,
 ): RenderFeatureGraphCandidate['fullscreenEffects'] {
-  return candidate?.fullscreenEffects ?? getRenderFeatureGraphState(internals).fullscreenEffects;
+  return candidate?.fullscreenEffects ?? viewFeaturesOf(frameState).fullscreenEffects;
 }
 
 function surfaceProfileOf(
   internals: RenderSystemInternals,
   pipelineState: PipelineState,
+  directOutput: boolean,
 ): ReturnType<typeof resolveSurfaceProfile> {
   const storage = pipelineState.format;
   const internal = internals.device as unknown as { readonly surfaceViewFormats?: boolean };
@@ -998,55 +845,36 @@ function surfaceProfileOf(
       internal.surfaceViewFormats ?? internals.device.caps.backendKind !== 'wgpu-webgl2',
     rawAttachment: storage === 'rgba8unorm' || storage === 'bgra8unorm',
     floatRenderAttachment: internals.device.caps.rgba16floatRenderable,
+    ...(directOutput ? { directOutput: true } : {}),
   });
 }
 
 /** Installed pipeline config with the feature-declared post effects (outline excluded) appended. */
 function featurePostEffectConfig(
-  internals: RenderSystemInternals,
   frameState: RenderFrameState,
   featureGraphCandidate: RenderFeatureGraphCandidate | undefined,
 ): RenderPipelineTopology['config'] {
-  const featurePostEffects = (
+  const identities =
     featureGraphCandidate?.postProcessIdentities ??
-    getRenderFeatureGraphState(internals).postProcessIdentities
-  ).filter((identity) => !isOutlinePostProcess(identity));
+    viewFeaturesOf(frameState).postProcessIdentities;
   const installed = frameState.installedPipelineConfig;
-  if (featurePostEffects.length === 0) return installed;
-  return {
-    ...(installed ?? {}),
-    postEffects: [...new Set([...(installed?.postEffects ?? []), ...featurePostEffects])],
-  };
+  let effects: Set<string> | undefined;
+  for (const identity of identities) {
+    if (isOutlinePostProcess(identity)) continue;
+    effects ??= new Set(installed?.postEffects);
+    effects.add(identity);
+  }
+  return effects === undefined ? installed : { ...installed, postEffects: [...effects] };
 }
 
-function preTemporalEffectsOf(
+function effectsForStage(
   config: RenderPipelineTopology['config'],
   fullscreenEffects: RenderFeatureGraphCandidate['fullscreenEffects'],
+  stage: 'before-temporal' | 'before-output',
 ): readonly string[] {
   return (config?.postEffects ?? []).filter(
-    (identity) => fullscreenEffects.get(identity)?.stage === 'before-temporal',
+    (identity) => fullscreenEffects.get(identity)?.stage === stage,
   );
-}
-
-/** Whether the light the volumetric fog selected is still present in this frame. */
-function hasSelectedVolumeLight(
-  lights: ViewLights,
-  volumetricFog: ExtractedVolumetricFog | undefined,
-): boolean {
-  switch (volumetricFog?.lightKind) {
-    case undefined:
-      return lights.directional !== undefined;
-    case 'spot':
-      return lights.spot.some((light) => light.entity === volumetricFog.lightEntity);
-    case 'point':
-      return lights.point.some((light) => light.entity === volumetricFog.lightEntity);
-    case 'directional':
-      return (
-        lights.directional !== undefined && lights.directional.entity === volumetricFog.lightEntity
-      );
-    default:
-      return false;
-  }
 }
 
 function cameraTopologyOf(
@@ -1087,6 +915,7 @@ function cameraTopologyOf(
     lensEffects: !clearOnly && outputLensEffectsActive(camera.lensEffects),
     chromaticAberration: !clearOnly && chromaticAberrationActive(camera.lensEffects),
     lensFlare: !clearOnly && camera.lensFlare !== undefined,
+    lightShafts: !clearOnly && camera.lightShafts !== undefined,
     barrelDistortion: !clearOnly && (camera.barrelDistortion?.strength ?? 0) > 0,
     ...(depthOfField === undefined ? {} : { depthOfField }),
   };
@@ -1123,33 +952,11 @@ function outputTopologyOf(
   };
 }
 
-function layerSpan<T>(lights: readonly T[], layerOf: (light: T) => number): number {
+const layerSpan = <T>(lights: readonly T[], layerOf: (light: T) => number): number => {
   let span = 0;
   for (const light of lights) span = Math.max(span, layerOf(light) + 1);
   return span;
-}
-
-function shadowTopologyOf(
-  spotMapSize: number,
-  lights: ViewLights,
-  directional: RenderPipelineTopology['shadow']['directional'],
-  layers: ReturnType<typeof staticShadowAdmission>,
-): RenderPipelineTopology['shadow'] {
-  const { pointMask: pointStaticMask, spotMask: spotStaticMask } = layers;
-  return {
-    directional,
-    ...(pointStaticMask === 0 ? {} : { pointStaticMask }),
-    ...(spotStaticMask === 0 ? {} : { spotStaticMask }),
-    spotMapSize,
-    // Layers are stable per light, so the graph spans the highest held layer;
-    // a free layer below it records an empty pass.
-    pointCount: layerSpan(lights.pointShadow, (light) => light.shadowAtlasLayer),
-    pointFaceSize: lights.pointShadow[0]?.mapSize ?? SHADOW_ATLAS_DEFAULT_FACE_SIZE,
-    spotCount: layerSpan(lights.spot, (light) =>
-      light.lightViewProj === undefined ? -1 : light.shadowAtlasTile,
-    ),
-  };
-}
+};
 
 /** Display and capture writers consume the shadow layout of their own fitted lights. */
 function fittedShadowTopology(
@@ -1177,28 +984,28 @@ function fittedShadowTopology(
     layers.directional,
   );
   if (!directional.ok) return directional;
-  return ok(shadowTopologyOf(spotMapSize, lights, directional.value, layers));
+  const { pointMask: pointStaticMask, spotMask: spotStaticMask } = layers;
+  return ok({
+    directional: directional.value,
+    ...(pointStaticMask === 0 ? {} : { pointStaticMask }),
+    ...(spotStaticMask === 0 ? {} : { spotStaticMask }),
+    spotMapSize,
+    pointCount: layerSpan(lights.pointShadow, (light) => light.shadowAtlasLayer),
+    pointFaceSize: lights.pointShadow[0]?.mapSize ?? SHADOW_ATLAS_DEFAULT_FACE_SIZE,
+    spotCount: layerSpan(lights.spot, (light) =>
+      light.lightViewProj === undefined ? -1 : light.shadowAtlasTile,
+    ),
+  });
 }
 
 /** Graph import shape of a fog owner's density: its 3D asset, or the unit volume for `uniform`. */
-function volumeDensityShapeOf(fog: ExtractedVolumetricFog):
-  | {
-      readonly format: GPUTextureFormat;
-      readonly extent: { readonly width: number; readonly height: number; readonly depth: number };
-    }
-  | undefined {
+function volumeDensityShapeOf(fog: ExtractedVolumetricFog) {
   if (fog.fog?.sampling === 'uniform')
-    return { format: 'rgba8unorm', extent: { width: 1, height: 1, depth: 1 } };
+    return { format: 'rgba8unorm' as const, extent: { width: 1, height: 1, depth: 1 } };
   const asset = fog.densityAsset;
   if (asset?.shape.viewDimension !== '3d') return undefined;
-  return {
-    format: asset.format,
-    extent: {
-      width: asset.shape.extent.width,
-      height: asset.shape.extent.height,
-      depth: asset.shape.extent.depth,
-    },
-  };
+  const { width, height, depth } = asset.shape.extent;
+  return { format: asset.format, extent: { width, height, depth } };
 }
 
 function volumetricFogTopologyOf(
@@ -1249,9 +1056,9 @@ function volumetricFogTopologyOf(
 }
 
 function featureTopologySignatureOf(
-  frameState: RenderFrameState,
   featureGraphCandidate: RenderFeatureGraphCandidate | undefined,
   featurePlanRevision: number | string,
+  preparedResourceKey: string | undefined,
   fullscreenEffects: RenderFeatureGraphCandidate['fullscreenEffects'],
   cubeCaptureState: CubeCaptureGraphState | undefined,
   stockRecording: boolean,
@@ -1268,10 +1075,7 @@ function featureTopologySignatureOf(
       fullscreenEffects,
       ([id, entry]) => [id, postProcessShaderEntrySignature(entry)] as const,
     ),
-    preparedResourceKey:
-      featureGraphCandidate?.preparedResourceKey ??
-      frameState.compiledFrameGraph?.preparedResourceKey ??
-      '',
+    preparedResourceKey: preparedResourceKey ?? '',
     cubeCaptureSlots: stockRecording ? undefined : (cubeCaptureState?.work.length ?? 0),
     sceneDataAdmission: sceneData?.sceneDataAdmission?.identity,
     sceneDataBindings: sceneData?.sceneDataBindings,
@@ -1288,28 +1092,25 @@ function gpuDrivenTopologySignatureOf(
     : gpuDriven.topologySignature();
 }
 
-function forwardContactDemand(
-  clearOnly: boolean,
-  lighting: StandardTopologyInputValue | undefined,
-): boolean {
-  return !clearOnly && (lighting?.prepared.directional?.contactShadowLength ?? 0) > 0;
-}
-
 /** Fail closed before a requested MSAA graph can retain single-sample attachments. */
 function admitMultisampleTopology(
   internals: RenderSystemInternals,
   camera: CameraSnapshot,
+  directOutput: boolean,
 ): Result<boolean, RhiError> {
   if (internals.device.caps.backendKind !== 'wgpu-webgl2') return ok(true);
   const multisample = multisampleRenderCapability(internals.device);
-  if (!isMultisampleAntialias(camera.antialias) || multisample?.ok === true)
-    return ok(multisample?.ok === true);
+  const formatAdmitted =
+    multisample?.ok === true && (directOutput || multisample.value.colorFormat === 'rgba16float');
+  if (!isMultisampleAntialias(camera.antialias) || formatAdmitted) return ok(formatAdmitted);
   return err(
     multisample?.ok === false
       ? multisample.error
       : new RhiError({
           code: 'rhi-texture-format-capability-unavailable',
-          expected: 'a completed Standard MSAA4 HDR/depth resolve probe',
+          expected: directOutput
+            ? 'a completed Standard MSAA4 LDR/depth resolve probe'
+            : 'a completed Standard MSAA4 HDR/depth resolve probe',
           hint: 'Wait for renderer readiness or recover the device before requesting MSAA.',
         }),
   );
@@ -1329,22 +1130,6 @@ function atmosphereTopologyOf(
     perPixelAtmosphereTransmittance:
       !clearOnly && atmosphere && !source.atmosphere.backgroundOnly && perPixel !== false,
   };
-}
-
-function editorAssistanceTopology(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-  camera: CameraSnapshot,
-  clearOnly: boolean,
-) {
-  return clearOnly
-    ? undefined
-    : captureEditorAssistanceView(
-        recordContext(internals).featureHost,
-        internals.rendererFrameNumber ?? frameState.frameNumber,
-        renderFeatureViewIdentity(camera),
-        camera.outline,
-      );
 }
 
 function compactGbufferRejection(
@@ -1428,18 +1213,58 @@ function compactGbufferTopology(
   return ok({ compactGbuffer });
 }
 
-function canUseDeferredPcf(
+const canUseDeferredPcf = (
   internals: RenderSystemInternals,
   profile: RenderPipelineTopology['standardProfile'],
   lights: ViewLights,
-): boolean {
-  return (
-    profile?.renderPath === 'deferred' &&
-    internals.standardSceneShaders?.specializedDeferredLighting !== undefined &&
-    leanLightingFrame(lights, undefined, undefined)
-  );
-}
+): boolean =>
+  profile?.renderPath === 'deferred' &&
+  internals.standardSceneShaders?.specializedDeferredLighting !== undefined &&
+  leanLightingFrame(lights, undefined, undefined);
 
+function passPlanTopologyFields(
+  passPlan: ViewPassPlan,
+  standardProfile: RenderPipelineTopology['standardProfile'],
+  config: RenderPipelineTopology['config'],
+  clearOnly: boolean,
+  analyticFog: boolean,
+  unfoggedOpaque: boolean,
+  waterView: RenderFeaturePlannedFrame['plan']['waterView'],
+): Pick<
+  RenderPipelineTopology,
+  | 'transmissionDemand'
+  | 'singleLayerMedium'
+  | 'water'
+  | 'waterView'
+  | 'transparency'
+  | 'opaque'
+  | 'unfoggedOpaque'
+> {
+  return {
+    transmissionDemand: passPlan.transmission.demand,
+    ...(passPlan.transmission.singleLayerMedium ? { singleLayerMedium: true } : {}),
+    ...(passPlan.transmission.water ? { water: true } : {}),
+    ...(waterView === undefined
+      ? {}
+      : {
+          waterView:
+            waterView.kind === 'available'
+              ? { kind: 'available' as const, underwater: waterView.state.immersionDepthM > 0 }
+              : { kind: 'unavailable' as const },
+        }),
+    ...(passPlan.transparent.topology === undefined
+      ? {}
+      : { transparency: passPlan.transparent.topology }),
+    opaque:
+      passPlan.opaque ??
+      planOpaque({
+        renderPath: (standardProfile ?? DEFAULT_STANDARD_PROFILE).renderPath,
+        gpuOcclusion: config?.gpuOcclusion,
+        clearOnly,
+      }),
+    ...(!clearOnly && analyticFog && unfoggedOpaque ? { unfoggedOpaque: true } : {}),
+  };
+}
 function topologyOf(
   internals: RenderSystemInternals,
   frameState: RenderFrameState,
@@ -1451,12 +1276,9 @@ function topologyOf(
   height: number,
   shadowMapSize: number | undefined,
   featureGraphCandidate: RenderFeatureGraphCandidate | undefined,
-  featurePlanRevision: number | string,
-  cubeCaptureState: CubeCaptureGraphState | undefined,
   passPlan: ViewPassPlan,
   volumetricFog: ExtractedVolumetricFog | undefined,
   standardLighting: StandardTopologyInputValue | undefined,
-  lightingSignature: string,
   ssr: SsrSpatialAdmission | undefined,
   renderExtent: RenderExtent | undefined,
   analyticFog: boolean,
@@ -1464,8 +1286,8 @@ function topologyOf(
   subsurface?: RenderPipelineTopology['subsurface'],
   unfoggedOpaque = false,
   capsuleShadows = false,
-  stockRecording = false,
   layersOwner?: ShadowDepthLayers,
+  deferredDiffuseTransmission = false,
 ): Result<RenderPipelineTopology, RhiError> {
   const shadow = fittedShadowTopology(
     internals,
@@ -1475,19 +1297,22 @@ function topologyOf(
     layersOwner,
   );
   if (!shadow.ok) return shadow;
-  const surfaceProfile = surfaceProfileOf(internals, pipelineState);
+  const fullscreenEffects =
+    featureGraphCandidate?.fullscreenEffects ?? viewFeaturesOf(frameState).fullscreenEffects;
+  const standardProfile = frameState.cameraStandardProfile ?? internals.standardProfile;
+  const directOutput = forwardDirectOutputActive(standardProfile);
+  const surfaceProfile = surfaceProfileOf(internals, pipelineState, directOutput);
   if (!surfaceProfile.ok) return surfaceProfile;
-  const fullscreenEffects = featureFullscreenEffects(internals, featureGraphCandidate);
+  const noEarlyDepth = forwardPrepassDisabled(standardProfile);
   const config = admitStandardAoConfig(
     internals,
     pipelineState,
-    featurePostEffectConfig(internals, frameState, featureGraphCandidate),
+    featurePostEffectConfig(frameState, featureGraphCandidate),
   );
-  const standardProfile = frameState.cameraStandardProfile ?? internals.standardProfile;
-  const editor = editorAssistanceTopology(internals, frameState, camera, clearOnly);
-  const multisample = admitMultisampleTopology(internals, camera);
+  const { vpBucket, effectiveCamera } = resolveViewportOutputState(frameState, camera);
+  const multisample = admitMultisampleTopology(internals, effectiveCamera, directOutput);
   if (!multisample.ok) return multisample;
-  const waterView = featurePlansOf(internals, featureGraphCandidate).find(
+  const waterView = featurePlansOf(frameState, featureGraphCandidate).find(
     (plan) =>
       plan.scope !== 'frame' &&
       plan.scope.view === renderFeatureViewIdentity(camera) &&
@@ -1495,15 +1320,14 @@ function topologyOf(
   )?.plan.waterView;
   const surfaceAdmission =
     frameState.standardSceneSurfaceAdmission ?? featureGraphCandidate?.sceneDataAdmission;
-  const inlineSsr = admitsInlineSsr(internals.device, pipelineState.extendedLightingAvailable, ssr);
+  const inlineSsr = admitsInlineSsr(ssr);
   const reflectionFallback = reflectionFallbackDemandOf(internals);
   const probes = viewReflectionProbesOf(renderWorldFor(internals), internals.viewEntity);
   const hasLocalProbes =
     standardProfile?.renderPath === 'deferred' &&
     probes?.ok === true &&
-    referencedDeferredProbes(probes.value.probes).length > 0;
+    hasReferencedReadyProbe(probes.value.probes);
   const deferredLightProbes = !clearOnly && frameState.deferredLightProbes === true;
-  const probeTopology = deferredLightProbes ? { deferredLightProbes: true as const } : {};
   const compact = compactGbufferTopology(
     internals,
     standardProfile?.gbufferFormat,
@@ -1517,7 +1341,9 @@ function topologyOf(
     ssr,
   );
   if (!compact.ok) return compact;
-  const projectedDecals = projectedDecalTopology(clearOnly ? [] : (camera.projectedDecals ?? []));
+  const projectedDecals = projectedDecalTopology(
+    clearOnly || noEarlyDepth ? [] : (camera.projectedDecals ?? []),
+  );
   const deferredPcf = canUseDeferredPcf(internals, standardProfile, lights)
     ? { deferredPcfLighting: true as const }
     : {};
@@ -1525,30 +1351,38 @@ function topologyOf(
     standardProfile?.renderPath === 'deferred'
       ? { deferredCapsuleShadows: !clearOnly && capsuleShadows }
       : { forwardCapsuleShadows: !clearOnly && capsuleShadows };
-  const publishViewTopology = (
-    checkedShadow: Extract<typeof shadow, { ok: true }>,
-    checkedSurfaceProfile: Extract<typeof surfaceProfile, { ok: true }>,
-    checkedMultisample: Extract<typeof multisample, { ok: true }>,
-  ): Result<RenderPipelineTopology, RhiError> => {
-    const shadow = checkedShadow;
-    const surfaceProfile = checkedSurfaceProfile;
-    const multisample = checkedMultisample;
+  const publishViewTopology = (): Result<RenderPipelineTopology, RhiError> => {
+    const editor = clearOnly
+      ? undefined
+      : captureEditorAssistanceView(
+          recordContext(internals).featureHost,
+          internals.rendererFrameNumber ?? frameState.frameNumber,
+          renderFeatureViewIdentity(effectiveCamera),
+          effectiveCamera.outline,
+        );
     const topology: RenderPipelineTopology = {
       pipelineId: STANDARD_PIPELINE_ID,
+      ...(vpBucket === undefined ? {} : { viewportOutput: vpBucket }),
       ...sceneDataTopologyFields(surfaceAdmission, featureGraphCandidate?.sceneDataBindings),
       ...(subsurface === undefined ? {} : { subsurface: { quality: subsurface.quality } }),
       ...compact.value,
-      forwardContactShadows: forwardContactDemand(clearOnly, standardLighting),
+      ...extendedLightingContextTopology(
+        clearOnly,
+        standardProfile?.renderPath,
+        compact.value.compactGbuffer,
+        passPlan.coloredSubsurface,
+        deferredDiffuseTransmission,
+      ),
+      forwardContactShadows:
+        !clearOnly && (standardLighting?.prepared.directional?.contactShadowLength ?? 0) > 0,
       ...capsuleTopology,
       projectedDecals,
       standardProfile,
       config,
-      preTemporalEffects: preTemporalEffectsOf(config, fullscreenEffects),
-      hdrOutputEffects: (config?.postEffects ?? []).filter(
-        (identity) => fullscreenEffects.get(identity)?.stage === 'before-output',
-      ),
+      preTemporalEffects: effectsForStage(config, fullscreenEffects, 'before-temporal'),
+      hdrOutputEffects: effectsForStage(config, fullscreenEffects, 'before-output'),
       clearOnly,
-      ...probeTopology,
+      ...(deferredLightProbes ? { deferredLightProbes: true as const } : {}),
       reflectionFallback: {
         enabled: reflectionFallback,
         ...(hasLocalProbes ? { localProbes: true } : {}),
@@ -1566,9 +1400,9 @@ function topologyOf(
       },
       camera: {
         ...cameraTopologyOf(
-          camera,
+          effectiveCamera,
           clearOnly,
-          editor === undefined ? camera.outline : editor.authoredOutline,
+          editor === undefined ? effectiveCamera.outline : editor.authoredOutline,
           height,
         ),
         ...(editor === undefined
@@ -1583,10 +1417,10 @@ function topologyOf(
         clearOnly,
         lights.directional?.perPixelAtmosphereTransmittance,
       ),
-      output: outputTopologyOf(camera, frameState, clearOnly),
+      output: outputTopologyOf(effectiveCamera, frameState, clearOnly),
       temporal: {
-        taa: isTemporalAntialias(camera.antialias),
-        motionBlur: isMotionBlurTemporalDemand(camera.motionBlur),
+        taa: isTemporalAntialias(effectiveCamera.antialias),
+        motionBlur: isMotionBlurTemporalDemand(effectiveCamera.motionBlur),
       },
       shadow: shadow.value,
       volumetricFog: volumetricFogTopologyOf(
@@ -1604,46 +1438,24 @@ function topologyOf(
         primitiveIndex: internals.device.features.has('primitive-index'),
         maxColorAttachmentBytesPerSample: internals.device.limits.maxColorAttachmentBytesPerSample,
       },
-      featureTopologySignature: featureTopologySignatureOf(
-        frameState,
-        featureGraphCandidate,
-        featurePlanRevision,
-        fullscreenEffects,
-        cubeCaptureState,
-        stockRecording,
-      ),
+      // Only the generic graph route compares Feature topology.
+      featureTopologySignature: '',
       // Borrowed graph imports resolve their signature only after recording ownership is known.
       gpuDrivenTopologySignature: '',
-      standardLightingTopologySignature: lightingSignature,
       ...deferredPcf,
-      // The view's RenderQueue pass plan is the only transmission, medium and
-      // transparent-composition authority of the graph.
-      transmissionDemand: passPlan.transmission.demand,
-      ...(passPlan.transmission.singleLayerMedium ? { singleLayerMedium: true } : {}),
-      ...(passPlan.transmission.water ? { water: true } : {}),
-      ...(waterView === undefined
-        ? {}
-        : {
-            waterView:
-              waterView.kind === 'available'
-                ? { kind: 'available' as const, underwater: waterView.state.immersionDepthM > 0 }
-                : { kind: 'unavailable' as const },
-          }),
-      ...(passPlan.transparent.topology === undefined
-        ? {}
-        : { transparency: passPlan.transparent.topology }),
-      opaque:
-        passPlan.opaque ??
-        planOpaque({
-          renderPath: (standardProfile ?? DEFAULT_STANDARD_PROFILE).renderPath,
-          gpuOcclusion: config?.gpuOcclusion,
-          clearOnly,
-        }),
-      ...(!clearOnly && analyticFog && unfoggedOpaque ? { unfoggedOpaque: true } : {}),
+      ...passPlanTopologyFields(
+        passPlan,
+        standardProfile,
+        config,
+        clearOnly,
+        analyticFog,
+        unfoggedOpaque,
+        waterView,
+      ),
     };
     return ok(
       withForwardShadowAdmission(
-        topology,
+        admitForwardPrepassConsumers(topology),
         internals,
         frameState,
         passPlan,
@@ -1653,7 +1465,7 @@ function topologyOf(
       ),
     );
   };
-  return publishViewTopology(shadow, surfaceProfile, multisample);
+  return publishViewTopology();
 }
 
 export function retire(
@@ -1662,30 +1474,16 @@ export function retire(
 ): void {
   if (frameState.retiredCompiledFrameGraphs.has(graph)) return;
   frameState.retiredCompiledFrameGraphs.add(graph);
-  frameState.materialBgAssemblyCache.retireGraph(graph);
+  frameState.materialBgAssemblyCache.retirePassResources(boundRenderGraphResources(graph));
   setGraphGenerationRetiring(frameState, graph);
-  const failures = graphRetirementFailureSet(frameState);
-  const retirement = graph.retire();
-  // retire() synchronously moves graph-owned resources to pending before its
-  // queue-fence await. Capture that overlap at the lifecycle event, rather
-  // than waiting for a later inspection call.
-  observeGraphGenerationAllocation(frameState);
-  retirement
-    .then((result) => {
-      if (result.ok) {
-        failures?.delete(graph);
-        setGraphGenerationRetirementResult(frameState, graph, true);
-      } else {
-        failures?.add(graph);
-        setGraphGenerationRetirementResult(frameState, graph, false);
-      }
-      frameState.retiredCompiledFrameGraphs.delete(graph);
-    })
-    .catch(() => {
-      failures?.add(graph);
-      setGraphGenerationRetirementResult(frameState, graph, false);
-      frameState.retiredCompiledFrameGraphs.delete(graph);
-    });
+  const settle = (succeeded: boolean): void => {
+    setGraphGenerationRetirementResult(frameState, graph, succeeded);
+    frameState.retiredCompiledFrameGraphs.delete(graph);
+  };
+  void graph.retire().then(
+    (result) => settle(result.ok),
+    () => settle(false),
+  );
 }
 
 /** What settling a view's adopted graph candidate did; `none` when it adopted no new graph. */
@@ -1700,15 +1498,15 @@ export function promoteGraphCandidate(frameState: RenderFrameState): GraphCandid
   if (candidate === undefined) return 'none';
   frameState.compiledFrameGraphCandidate = undefined;
   const previousGraph = candidate.previous.installed?.graph;
-  if (previousGraph !== undefined && previousGraph !== candidate.graph)
+  if (previousGraph !== undefined && previousGraph !== candidate.installed.graph)
     retire(frameState, previousGraph);
   // A stashed graph may alias resources of the graph it was compiled
   // against; once another graph is accepted it can never be promoted.
   const stashed = frameState.unsubmittedCompiledFrameGraph;
   frameState.unsubmittedCompiledFrameGraph = undefined;
-  if (stashed !== undefined && stashed.installed.graph !== candidate.graph)
-    retire(frameState, stashed.installed.graph);
-  frameState.shadowDepthLayers?.acceptSubmittedTextures(candidate.graph);
+  if (stashed !== undefined && stashed.graph !== candidate.installed.graph)
+    retire(frameState, stashed.graph);
+  frameState.shadowDepthLayers?.acceptSubmittedTextures(candidate.installed.graph);
   return 'promoted';
 }
 
@@ -1727,29 +1525,23 @@ export function rollbackGraphCandidate(
   frameState.compiledFrameGraphCandidate = undefined;
   const candidateInstalled = frameState.compiledFrameGraph;
   let settlement: GraphCandidateSettlement = 'rolled-back';
-  if (candidate.graph !== previous.installed?.graph) {
+  if (candidate.installed.graph !== previous.installed?.graph) {
     // Keep one compiled-but-unsubmitted graph for its topology key. A frame
     // that only waited for pipeline preparation must not recompile the same
     // graph on every following frame.
     const stashed = frameState.unsubmittedCompiledFrameGraph;
-    if (stashed !== undefined && stashed.installed.graph !== candidate.graph)
-      retire(frameState, stashed.installed.graph);
+    if (stashed !== undefined && stashed.graph !== candidate.installed.graph)
+      retire(frameState, stashed.graph);
     frameState.unsubmittedCompiledFrameGraph =
-      awaitingPreparation &&
-      candidateInstalled !== null &&
-      candidateInstalled.graph === candidate.graph
-        ? {
-            installed: candidateInstalled,
-            deviceGeneration: recordedGraphDeviceGeneration(candidate.graph),
-          }
+      awaitingPreparation && candidateInstalled === candidate.installed
+        ? candidateInstalled
         : undefined;
-    if (frameState.unsubmittedCompiledFrameGraph === undefined) retire(frameState, candidate.graph);
+    if (frameState.unsubmittedCompiledFrameGraph === undefined)
+      retire(frameState, candidate.installed.graph);
     else settlement = 'stashed';
   }
   frameState.compiledFrameGraph = previous.installed;
   frameState.graphGeneration = previous.graphGeneration;
-  frameState.compiledFrameGraphGeneration = previous.compiledGeneration;
-  frameState.standardLightingGraphSignature = previous.lightingSignature;
   frameState.barrelDistortionGraphResolution =
     previous.installed === null ? 'accepted' : 'retained';
   return settlement;
@@ -1764,7 +1556,7 @@ export function discardCompiledFrameGraphs(frameState: RenderFrameState): void {
   rollbackGraphCandidate(frameState, false);
   const stashed = frameState.unsubmittedCompiledFrameGraph;
   frameState.unsubmittedCompiledFrameGraph = undefined;
-  if (stashed !== undefined) retire(frameState, stashed.installed.graph);
+  if (stashed !== undefined) retire(frameState, stashed.graph);
   const installed = frameState.compiledFrameGraph;
   frameState.compiledFrameGraph = null;
   if (installed !== null) retire(frameState, installed.graph);
@@ -1772,24 +1564,32 @@ export function discardCompiledFrameGraphs(frameState: RenderFrameState): void {
 }
 
 function featurePlansOf(
-  internals: RenderSystemInternals,
+  frameState: RenderFrameState,
   candidate: RenderFeatureGraphCandidate | undefined,
 ): readonly RenderFeaturePlannedFrame[] {
-  return candidate?.plans ?? getRenderFeatureGraphState(internals).plans;
+  return candidate?.plans ?? viewFeaturesOf(frameState).work.plans;
 }
 
 // A rejected authoring request remains visible on the source camera, while
 // an accepted graph continues to receive its own params until a valid
 // replacement or explicit component removal is submitted.
 function graphCameraOf(camera: CameraSnapshot, frameState: RenderFrameState): CameraSnapshot {
-  const frameDepthOfField = resolveDepthOfFieldFrameParams(
+  const dof = resolveDepthOfFieldFrameParams(
     camera.depthOfField,
     camera.depthOfFieldError,
     frameState.depthOfFieldAccepted?.params,
   );
-  return frameDepthOfField === undefined || frameDepthOfField === camera.depthOfField
-    ? camera
-    : { ...camera, depthOfField: frameDepthOfField };
+  const vp = frameState.viewportOutputResolution;
+  const suspendAa =
+    vp?.activePath === 'gbuffer-visualizer' &&
+    (vp.suspendMsaa || vp.suspendTemporalAa) &&
+    camera.antialias !== 'none';
+  if ((dof === undefined || dof === camera.depthOfField) && !suspendAa) return camera;
+  return {
+    ...camera,
+    ...(dof === undefined || dof === camera.depthOfField ? {} : { depthOfField: dof }),
+    ...(suspendAa ? { antialias: 'none' as const } : {}),
+  };
 }
 
 function ownsDeclaredViewWork(entry: RenderFeaturePlannedFrame): boolean {
@@ -1799,26 +1599,25 @@ function ownsDeclaredViewWork(entry: RenderFeaturePlannedFrame): boolean {
 
 /** A shared graph owns whole plans. Borrow the validated roster unless it needs partitioning. */
 function viewFeaturePlans(
-  plans: readonly RenderFeaturePlannedFrame[],
-  executions: readonly RenderFeaturePlanExecution[],
+  work: ViewFeatureWork,
   shared: SharedFeatureGraphPublication | undefined,
 ) {
-  let selectedPlans: RenderFeaturePlannedFrame[] | undefined;
-  let selectedExecutions: RenderFeaturePlanExecution[] | undefined;
-  if (shared !== undefined) {
-    for (let i = 0; i < executions.length; i++) {
-      const execution = executions[i] as RenderFeaturePlanExecution;
-      const passes = execution.passes;
-      if (passes.length !== 0 && passes.every((pass) => shared.passes.has(pass))) {
-        selectedPlans ??= plans.slice(0, i);
-        selectedExecutions ??= executions.slice(0, i);
-      } else if (selectedPlans !== undefined) {
-        selectedPlans.push(plans[i] as RenderFeaturePlannedFrame);
-        selectedExecutions?.push(execution);
-      }
+  if (shared === undefined) return work;
+  const { plans, executions } = work;
+  let selected:
+    | { plans: RenderFeaturePlannedFrame[]; executions: RenderFeaturePlanExecution[] }
+    | undefined;
+  for (let i = 0; i < executions.length; i++) {
+    const execution = executions[i] as RenderFeaturePlanExecution;
+    const passes = execution.passes;
+    if (passes.length !== 0 && passes.every((pass) => shared.passes.has(pass))) {
+      selected ??= { plans: plans.slice(0, i), executions: executions.slice(0, i) };
+    } else if (selected !== undefined) {
+      selected.plans.push(plans[i] as RenderFeaturePlannedFrame);
+      selected.executions.push(execution);
     }
   }
-  return { plans: selectedPlans ?? plans, executions: selectedExecutions ?? executions };
+  return selected ?? work;
 }
 
 function cloudHistoryFormatOf(
@@ -1836,19 +1635,281 @@ function cloudHistoryFormatOf(
   return undefined;
 }
 
-/** Transient views that own physical changes publish no prepared-resource lease of their own. */
-function topologyCandidateOf(
-  internals: RenderSystemInternals,
-  featureGraphCandidate: RenderFeatureGraphCandidate | undefined,
-  featurePlans: readonly RenderFeaturePlannedFrame[],
-  ownsPhysicalChanges: boolean,
-): RenderFeatureGraphCandidate | undefined {
-  if (!ownsPhysicalChanges) return featureGraphCandidate;
+/** Ordered Standard views admit renderer-owned Water and Cloud plans. */
+function orderedCloudHistoryFormat(
+  plans: readonly RenderFeaturePlannedFrame[],
+  executions: readonly RenderFeaturePlanExecution[],
+  output: DisplayOutput | undefined,
+  topology: RenderPipelineTopology,
+  shared: SharedFeatureGraphPublication | undefined,
+): CloudTransportFormat | undefined | false {
+  if (shared !== undefined && (topology.water !== true || shared.hasAdditionalFrameWork))
+    return false;
+  let active = false;
+  for (const entry of plans) {
+    if (!ownsDeclaredViewWork(entry) || (topology.water === true && isStandardWaterPlan(entry)))
+      continue;
+    if (!isStandardCloudPlan(entry)) return false;
+    active = true;
+  }
+  if (!active) return undefined;
+  if (
+    (output !== 'standard' && output !== 'deferred') ||
+    (topology.lane.multisample && isMultisampleAntialias(topology.camera.antialias))
+  )
+    return false;
+  return cloudHistoryFormatOf(executions) ?? false;
+}
+
+function viewFeatureResourceBindings(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  featureProjection: ReturnType<typeof createRenderFeatureProjectionState>,
+  featureExecutions: readonly RenderFeaturePlanExecution[],
+  currentView: string,
+): Pick<
+  RenderPipelineBuildContext<RenderPipelineFrame>,
+  | 'getFeatureGraphTextureView'
+  | 'getFeatureGraphTextureFormat'
+  | 'getFeatureGraphTextureBinding'
+  | 'getFeatureGraphTextureBindings'
+  | 'getWaterMeshGraphAccesses'
+> {
+  let waterMeshAccesses: ReturnType<typeof collectWaterMeshAccesses> | undefined;
+  function collectWaterMeshAccesses() {
+    const scope = featureScopeKey({ view: currentView });
+    const accesses: import('@forgeax/engine-render-graph').GraphAccess[] = [];
+    const visited = new Set<import('@forgeax/engine-rhi').Buffer>();
+    for (const execution of featureExecutions) {
+      if (execution.featureIdentity !== WATER_GPU_MESH_FEATURE || execution.scope !== scope)
+        continue;
+      for (const pass of execution.passes)
+        for (const buffer of pass.gpuCompute?.dispatches.some(
+          (dispatch) => dispatch.entryPoint === 'scatter',
+        )
+          ? (pass.resolvedGpuCompute?.buffers ?? [])
+          : []) {
+          if (
+            visited.has(buffer.buffer) ||
+            (buffer.access !== 'storage-write' && buffer.access !== 'storage-read-write')
+          )
+            continue;
+          visited.add(buffer.buffer);
+          const imported = importRenderFeatureGraphBuffer(
+            builder,
+            featureProjection.buffers,
+            buffer.name,
+            buffer,
+          );
+          if (!imported.ok) throw imported.error;
+          accesses.push({
+            resource: imported.value,
+            usage:
+              (buffer.physicalUsage & GPU_BUFFER_USAGE_INDIRECT) !== 0
+                ? 'indirect-read'
+                : 'storage-read',
+          });
+        }
+    }
+    return accesses;
+  }
+  const resolveTexture = (name: string, viewIdentity: string) =>
+    scopedGraphTextureTarget(featureProjection.graphTextures, name, viewIdentity);
   return {
-    ...featureGraphCandidate,
-    plans: featurePlans,
-    fullscreenEffects: featureFullscreenEffects(internals, featureGraphCandidate),
-    preparedResourceKey: '',
+    getFeatureGraphTextureView: (name, viewIdentity) =>
+      resolveTexture(name, viewIdentity)?.[1].view,
+    getFeatureGraphTextureFormat: (name, viewIdentity) => {
+      const target = resolveTexture(name, viewIdentity)?.[0];
+      return target?.view?.format ?? target?.format;
+    },
+    getFeatureGraphTextureBinding: (name, viewIdentity) => {
+      const match = resolveTexture(name, viewIdentity);
+      const format = match?.[0].view?.format ?? match?.[0].format;
+      return match === undefined || format === undefined
+        ? undefined
+        : { view: match[1].view, format };
+    },
+    getFeatureGraphTextureBindings: (prefix, viewIdentity, materialSourcesOnly = false) => {
+      const scope = featureScopeKey({ view: viewIdentity });
+      const result = new Map<
+        string,
+        Readonly<{
+          view: GraphTextureView;
+          format: import('@forgeax/engine-rhi').TextureFormat;
+        }>
+      >();
+      for (const [target, resolved] of featureProjection.graphTextures.targets) {
+        const name = target.name;
+        if (
+          resolved.scope !== scope ||
+          !name?.startsWith(prefix) ||
+          (materialSourcesOnly && target.materialSource !== true)
+        )
+          continue;
+        const format = target.view?.format ?? target.format;
+        if (format !== undefined) result.set(name, { view: resolved.view, format });
+      }
+      return result;
+    },
+    getWaterMeshGraphAccesses: () => (waterMeshAccesses ??= collectWaterMeshAccesses()),
+  };
+}
+
+function waterImmersion(topology: RenderPipelineTopology): WaterDisplayPorts['immersion'] {
+  const water = topology.waterView;
+  return water?.kind !== 'available' ? 'unavailable' : water.underwater ? 'underwater' : 'surface';
+}
+
+function waterDisplayPorts(
+  topology: RenderPipelineTopology,
+  viewIdentity: string,
+  planRevision: number,
+  preparedResourceKey: string | undefined,
+  shared: SharedFeatureGraphPublication | undefined,
+): WaterDisplayPorts | undefined {
+  if (topology.water !== true) return undefined;
+  return {
+    viewIdentity,
+    immersion: waterImmersion(topology),
+    planRevision,
+    preparedResourceKey,
+    sharedTextures: shared?.topologyKey,
+    fluid: waterFluidMaterialTopology(shared?.waterFluid.get(viewIdentity)),
+  };
+}
+
+function matchesWaterDisplayPorts(
+  current: WaterDisplayPorts | undefined,
+  topology: RenderPipelineTopology,
+  viewIdentity: string,
+  planRevision: number,
+  preparedResourceKey: string | undefined,
+  shared: SharedFeatureGraphPublication | undefined,
+) {
+  if (topology.water !== true) return current === undefined && shared === undefined;
+  return (
+    current !== undefined &&
+    current.viewIdentity === viewIdentity &&
+    current.immersion === waterImmersion(topology) &&
+    current.planRevision === planRevision &&
+    current.preparedResourceKey === preparedResourceKey &&
+    current.sharedTextures === shared?.topologyKey &&
+    matchesWaterFluidMaterialTopology(current.fluid, shared?.waterFluid.get(viewIdentity))
+  );
+}
+
+function featureWorkPredicates(
+  executions: readonly RenderFeaturePlanExecution[],
+  defaultPlacement: boolean,
+): Pick<
+  RenderPipelineBuildContext<RenderPipelineFrame>,
+  'hasFeatureWork' | 'hasFeatureRasterWork'
+> {
+  return {
+    hasFeatureWork: (identity, placement) =>
+      executions.some(
+        (execution) =>
+          (identity === undefined || execution.featureIdentity === identity) &&
+          execution.passes.length > 0 &&
+          (placement === undefined || (execution.placement ?? 'post') === placement),
+      ),
+    hasFeatureRasterWork: (identity, placement, passName, sampledTarget) =>
+      executions.some(
+        (execution) =>
+          execution.featureIdentity === identity &&
+          (placement === undefined ||
+            (defaultPlacement ? (execution.placement ?? 'post') : execution.placement) ===
+              placement) &&
+          execution.passes.some(
+            (pass) =>
+              pass.graphics !== undefined &&
+              (passName === undefined || pass.name === passName) &&
+              (sampledTarget === undefined ||
+                pass.graphics.sampledTargets?.some(
+                  (target) =>
+                    typeof target === 'object' && 'name' in target && target.name === sampledTarget,
+                ) === true),
+          ),
+      ),
+  };
+}
+
+function createSharedFeatureProjection(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  sharedPublication: SharedFeatureGraphPublication | undefined,
+) {
+  const featureProjection = createRenderFeatureProjectionState();
+  const sharedTextures = importSharedGraphTextures(
+    builder,
+    sharedPublication,
+    featureProjection.graphTextures,
+    (frame) => (frame as _InternalRenderPipelineContext).sharedFeatureGraph,
+  );
+  // These executions are issued by the frame owner before the first view.
+  for (const pass of sharedPublication?.passes ?? []) featureProjection.projected.add(pass);
+  return { featureProjection, sharedTextures };
+}
+
+function orderedFeatureContribution(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  internals: RenderSystemInternals,
+  frameState: RenderFrameState,
+  topology: RenderPipelineTopology,
+  ports: DisplayPorts,
+  executions: readonly RenderFeaturePlanExecution[],
+  sharedPublication: SharedFeatureGraphPublication | undefined,
+): Omit<Partial<RenderPipelineBuildContext<RenderPipelineFrame>>, 'graph'> {
+  if (ports.cloud === undefined && ports.water === undefined)
+    return { hasFeatureWork: () => false };
+  const { featureProjection, sharedTextures } = createSharedFeatureProjection(
+    builder,
+    sharedPublication,
+  );
+  const viewIdentity = ports.water?.viewIdentity;
+  const fluid =
+    viewIdentity === undefined ? undefined : sharedPublication?.waterFluid.get(viewIdentity);
+  const fullscreenFeatureIds = new Set<string>();
+  const contribute = standardFeatureContribution({
+    internals,
+    frameState,
+    builder,
+    projectedFeaturePlans: executions,
+    featurePostProcessEntries: new Map(),
+    fullscreenFeatureIds,
+    featureProjection,
+    sceneDataDepthViews: new Map(),
+    transientViews: new Set(),
+    transientSlots: new Map(),
+    sceneInputs: undefined,
+    surfaceSize: topology.surface,
+    reportError: (error) => reportRenderFeatureGraphError(internals, error),
+  });
+  const cloud = ports.cloud;
+  return {
+    ...(cloud === undefined
+      ? {}
+      : {
+          cloudHistory: importCloudHistoryTargets(builder, cloud.format, cloud.depthFormat),
+          cloudShadowFormat: cloud.shadowFormat,
+          ...(cloud.shadowLayout === undefined ? {} : { cloudShadowLayout: cloud.shadowLayout }),
+          capabilities: internals.device.caps,
+        }),
+    ...(viewIdentity === undefined
+      ? {}
+      : {
+          viewIdentity,
+          ...viewFeatureResourceBindings(builder, featureProjection, executions, viewIdentity),
+          getSharedGraphTextureBinding: (name) => sharedTextures.get(`frame:${name}`),
+          ...(fluid === undefined
+            ? {}
+            : { waterFluid: { publication: fluid, read: waterFluidForRecording(viewIdentity) } }),
+          afterTonemapOutput: standardAfterTonemapOutput(
+            executions,
+            fullscreenFeatureIds,
+            topology.surface.storageFormat,
+          ),
+        }),
+    contributeFeatures: contribute,
+    ...featureWorkPredicates(executions, false),
   };
 }
 
@@ -1889,43 +1950,42 @@ function admitFeaturePostProcessChain(
   });
 }
 
-function withoutPostEffects(topology: RenderPipelineTopology): RenderPipelineTopology {
-  return {
-    ...topology,
-    preTemporalEffects: [],
-    hdrOutputEffects: [],
-    config: {
-      ...(topology.config ?? {}),
-      postEffects: [],
-    },
-  };
+function pendingPostChainOutcome(
+  frame: number,
+  installed: InstalledFrameGraph | null,
+  recover: () => CompiledRenderGraph<RenderPipelineFrame> | null,
+  effects: () => GraphEffects,
+): ViewGraphCompileOutcome | undefined {
+  if (installed?.displayPorts !== undefined)
+    return { frame, kind: 'rejected', code: 'post-chain-pending', effects: effects() };
+  const graph = recover();
+  return graph === null
+    ? undefined
+    : { frame, kind: 'retained', graph, reason: 'post-chain-pending', effects: effects() };
 }
 
 function topologyForPostProcessAdmission(
   topology: RenderPipelineTopology,
   pending: boolean,
 ): RenderPipelineTopology {
-  return pending ? withoutPostEffects(topology) : topology;
+  if (!pending) return topology;
+  return {
+    ...topology,
+    preTemporalEffects: [],
+    hdrOutputEffects: [],
+    config: { ...(topology.config ?? {}), postEffects: [] },
+  };
 }
 
-function irradianceFieldInput(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-): NonNullable<RenderFrameState['irradianceField']>['ready'] | undefined {
-  // Screen Probes consume the shared field; only the field lane gathers it per pixel.
+function irradianceFieldInput(internals: RenderSystemInternals, frameState: RenderFrameState) {
   return internals.standardProfile?.diffuseGi?.gather === 'irradiance-field'
     ? frameState.irradianceField?.ready
     : undefined;
 }
 
-function bakedFieldInput(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-): NonNullable<RenderFrameState['bakedField']>['ready'] | undefined {
-  return internals.standardProfile?.diffuseGi?.gather === 'baked'
-    ? frameState.bakedField?.ready
-    : undefined;
-}
+const hasBakedField = (internals: RenderSystemInternals, frameState: RenderFrameState) =>
+  internals.standardProfile?.diffuseGi?.gather === 'baked' &&
+  frameState.bakedField?.ready !== undefined;
 
 function shadowCameraCullOf(
   internals: RenderSystemInternals,
@@ -1966,7 +2026,7 @@ function frameGraphCacheKey(
   topologyIdentity: ReturnType<typeof frameGraphTopologyIdentity>,
   captureLayout: GraphCaptureLayout | undefined,
   gpuDrivenProjectionActive: boolean,
-  cloudShadowResolution: number | undefined,
+  cloudShadowLayout: CloudShadowSpatialLayout | undefined,
   cloudHistoryFormat: CloudTransportFormat | undefined,
   cubeCaptureState: CubeCaptureGraphState | undefined,
   sharedPublication: SharedFeatureGraphPublication | undefined,
@@ -2009,9 +2069,7 @@ function frameGraphCacheKey(
     screenProbe: screenProbe === undefined ? undefined : screenProbeGraphShape(screenProbe),
     // Authored builders may admit the contribution only once the source is available.
     bakedField:
-      (!display &&
-        captureLayout === undefined &&
-        bakedFieldInput(internals, frameState) !== undefined) ||
+      (!display && captureLayout === undefined && hasBakedField(internals, frameState)) ||
       undefined,
     probePlacement:
       probePlacement === undefined
@@ -2023,12 +2081,10 @@ function frameGraphCacheKey(
     // Cloud shadow targets are quality-derived graph resources. Include the
     // resolved texel grid in the cache key so a quality/resize change cannot
     // reuse a graph compiled for the previous allocation.
-    cloudShadowResolution: cloudShadowResolution ?? 0,
+    cloudShadowLayout,
+    cloudShadowFormat:
+      cloudShadowLayout === undefined ? undefined : selectCloudShadowFormat(internals.device.caps),
     cloudHistory: cloudHistoryFormat,
-    ssrSceneColorReference:
-      frameState.activeTemporalGpuState === undefined
-        ? undefined
-        : [frameState.activeTemporalGpuState.width, frameState.activeTemporalGpuState.height],
     // Each capture view declares its own faces and attachment shape. The stock display
     // only consumes the resulting receiver-culling policy and retained planar input.
     cullShadowReceivers,
@@ -2135,10 +2191,7 @@ function importStandardOutputInputs(
 ): Result<Pick<StandardGraphInputs, 'standardOutput'>, RenderGraphError> {
   const autoExposure =
     topology.output?.autoExposure === true
-      ? importAutoExposureGraphResources(
-          builder,
-          topology.lane.compute && topology.lane.storageBuffer ? 'compute' : 'fragment',
-        )
+      ? importAutoExposureGraphResources(builder, standardAutoExposureMode(topology.lane))
       : undefined;
   if (autoExposure !== undefined && !autoExposure.ok) return autoExposure;
   const colorLut =
@@ -2153,70 +2206,171 @@ function importStandardOutputInputs(
   });
 }
 
+function declareStandardCoverage(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+): Result<Pick<StandardGraphInputs, 'targetCoverage'>, RenderGraphError> {
+  const extent = displayCoverageExtent(topology);
+  if (extent === undefined) return ok({});
+  const coverage = createTargetCoverageAttachment(builder, extent);
+  return coverage.ok ? ok({ targetCoverage: coverage.value }) : coverage;
+}
+
+function encodeStandardTransmissionMip(
+  internals: RenderSystemInternals,
+): NonNullable<RenderPipelineBuildContext<RenderPipelineFrame>['encodeTransmissionMip']> {
+  return ({ pass, resources, source, format }) => {
+    const view = unwrapRhi(resources.textureView(source));
+    unwrapRhi(encodeMipmapLevel(internals.device, pass, view, format));
+  };
+}
+
+function buildOrderedDisplay(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+  output: DisplayOutput,
+  lighting: StandardTopologyInputValue,
+  ports: DisplayPorts,
+  frameState: RenderFrameState,
+  shadowDepthLayers: ShadowDepthLayers,
+  internals: RenderSystemInternals,
+  outputStages: number,
+  pipelineState: Parameters<typeof captureNativeGraphInputs>[1],
+  executions: readonly RenderFeaturePlanExecution[],
+  sharedPublication: SharedFeatureGraphPublication | undefined,
+): ReturnType<typeof buildForwardDisplay> {
+  const inputs = importStandardOutputInputs(builder, frameState, topology);
+  if (!inputs.ok) return inputs;
+  const coverage = declareStandardCoverage(builder, topology);
+  if (!coverage.ok) return coverage;
+  const waterSsr = ports.water !== undefined && isWaterSsrAdmitted(topology.ssr);
+  const history = importStandardViewHistories(builder, topology, waterSsr);
+  if (!history.ok) return history;
+  const planar =
+    ports.planar === undefined
+      ? ok(undefined)
+      : importPlanarCaptureView(builder, ports.planar, (frame) => {
+          const physical = (frame as _InternalRenderPipelineContext).planarReflectionPhysical;
+          if (physical === undefined) throw new Error('The selected planar capture is unavailable');
+          return physical;
+        });
+  if (!planar.ok) return planar;
+  const post = {
+    ...(ports.medium === 0 && ports.water === undefined
+      ? {}
+      : { encodeTransmissionMip: encodeStandardTransmissionMip(internals) }),
+    ...inputs.value,
+    ...(planar.value === undefined ? {} : { planarReflection: planar.value }),
+    ...history.value,
+    ...coverage.value,
+    ...(ports.water === undefined
+      ? {}
+      : { nativeInputs: captureNativeGraphInputs(internals, pipelineState) }),
+    ...orderedFeatureContribution(
+      builder,
+      internals,
+      frameState,
+      topology,
+      ports,
+      executions,
+      sharedPublication,
+    ),
+    ...(waterSsr ? { waterSsr: { inputParams: importWaterSsrInputParams(builder) } } : {}),
+    outputStages,
+  };
+  const retainBundles = internals.options?.retainIndirectBundles === true;
+  const { caps } = internals.device;
+  return output === 'deferred'
+    ? buildDeferredDisplay(
+        builder,
+        topology,
+        lighting,
+        ports,
+        frameState,
+        shadowDepthLayers,
+        retainBundles,
+        caps,
+        post,
+      )
+    : buildForwardDisplay(
+        builder,
+        topology,
+        output,
+        lighting,
+        ports,
+        frameState,
+        shadowDepthLayers,
+        retainBundles,
+        caps,
+        post,
+      );
+}
+
 /** Renderer-owned output resources and histories imported into a new graph, in import order. */
 function importStandardGraphInputs(
   builder: RenderGraphBuilder<RenderPipelineFrame>,
   frameState: RenderFrameState,
-  camera: CameraSnapshot,
   topology: RenderPipelineTopology,
   cloudHistoryFormat: CloudTransportFormat | undefined,
   ssr: SsrSpatialAdmission | undefined,
 ): Result<StandardGraphInputs, RenderGraphError> {
   const standardOutput = importStandardOutputInputs(builder, frameState, topology);
   if (!standardOutput.ok) return standardOutput;
-  const taaHistory = isTemporalAntialias(camera.antialias)
-    ? importTemporalHistoryTargets(
-        builder,
-        camera.antialias === 'tsr' ? 'tsr' : 'taa',
-        usesTsrCompute(topology.lane),
-      )
-    : undefined;
   const cloudHistory =
     cloudHistoryFormat === undefined
       ? undefined
-      : importCloudHistoryTargets(builder, cloudHistoryFormat);
-  const targetCoverage =
-    camera.dynamicResolution === undefined || topology.extent === undefined
-      ? undefined
-      : createTargetCoverageAttachment(builder, topology.extent);
-  if (targetCoverage !== undefined && !targetCoverage.ok) return targetCoverage;
-  const waterSsr = topology.water === true && isWaterSsrAdmitted(ssr) ? ssr : undefined;
-  const temporalAA = isTemporalAntialias(camera.antialias);
-  const hitColorHistory =
-    topology.inlineSsr ||
-    (temporalAA &&
-      (waterSsr !== undefined || (ssr?.status === 'admitted' && ssr.lane === 'deferred')))
-      ? importSsrSceneColorHistoryTarget(
+      : importCloudHistoryTargets(
           builder,
-          frameState,
-          topology.surface.width,
-          topology.surface.height,
-          !temporalAA,
-        )
-      : undefined;
-  if (hitColorHistory !== undefined && !hitColorHistory.ok) return hitColorHistory;
-  const collectStandardGraphInputs = () => {
+          cloudHistoryFormat,
+          cloudMode0DepthFormat(topology.standardProfile),
+        );
+  const coverage = declareStandardCoverage(builder, topology);
+  if (!coverage.ok) return coverage;
+  const waterSsr = topology.water === true && isWaterSsrAdmitted(ssr);
+  const history = importStandardViewHistories(builder, topology, waterSsr);
+  if (!history.ok) return history;
+  return ok({
+    ...standardOutput.value,
+    ...history.value,
+    ...(cloudHistory === undefined ? {} : { cloudHistory }),
+    ...coverage.value,
+    ...(waterSsr ? { waterSsr: { inputParams: importWaterSsrInputParams(builder) } } : {}),
+  });
+}
+
+/** SSR and temporal AA share a graph port when they sample the same accepted color. */
+function importStandardViewHistories(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+  waterNeedsHistory: boolean,
+): Result<
+  Pick<StandardGraphInputs, 'taaHistory' | 'ssrSceneColorHistory' | 'ssrSceneColorOutput'>,
+  RenderGraphError
+> {
+  const { antialias } = topology.camera;
+  const taaHistory = isTemporalAntialias(antialias)
+    ? importTemporalHistoryTargets(
+        builder,
+        antialias === 'tsr' ? 'tsr' : 'taa',
+        antialias === 'tsr' && usesTsrCompute(topology.lane),
+      )
+    : undefined;
+  const forwardHistory =
+    topology.inlineSsr === true ||
+    (!topology.lane.compute &&
+      topology.ssr?.status === 'admitted' &&
+      (topology.ssr.lane === 'forward' || topology.ssr.lane === 'cpu-webgl2'));
+  if (taaHistory !== undefined) {
+    const deferred = topology.ssr?.status === 'admitted' && topology.ssr.lane === 'deferred';
     return ok({
-      ...standardOutput.value,
-      ...(taaHistory === undefined ? {} : { taaHistory }),
-      ...(cloudHistory === undefined ? {} : { cloudHistory }),
-      ...(targetCoverage === undefined ? {} : { targetCoverage: targetCoverage.value }),
-      ...(waterSsr === undefined
-        ? {}
-        : { waterSsr: { inputParams: importWaterSsrInputParams(builder) } }),
-      ...(hitColorHistory === undefined ? {} : { ssrSceneColorHistory: hitColorHistory.value }),
-      ...(!topology.inlineSsr || temporalAA
-        ? {}
-        : {
-            ssrSceneColorOutput: importSsrSceneColorOutput(
-              builder,
-              topology.surface.width,
-              topology.surface.height,
-            ),
-          }),
+      taaHistory,
+      ...(forwardHistory || deferred || waterNeedsHistory
+        ? { ssrSceneColorHistory: taaHistory.previousColor }
+        : {}),
     });
-  };
-  return collectStandardGraphInputs();
+  }
+  const { width, height } = topology.surface;
+  return forwardHistory ? importSsrSceneColorTargets(builder, width, height) : ok({});
 }
 
 function probePlacementContribution(
@@ -2243,41 +2397,164 @@ function diffuseGiContribution(
   baked: boolean,
 ): Pick<RenderPipelineBuildContext<RenderPipelineFrame>, 'contributeDiffuseGi'> {
   const rayDiffuse = frameState.rayDiffuse?.ready;
-  if (rayDiffuse !== undefined) {
-    return {
-      contributeDiffuseGi: (targets) => addRayDiffusePasses(builder, rayDiffuse, targets),
-    };
-  }
+  if (rayDiffuse !== undefined)
+    return { contributeDiffuseGi: (t) => addRayDiffusePasses(builder, rayDiffuse, t) };
   const irradianceField = irradianceFieldInput(internals, frameState);
-  if (irradianceField !== undefined) {
-    return {
-      contributeDiffuseGi: (targets) => addIrradianceFieldPasses(builder, irradianceField, targets),
-    };
-  }
+  if (irradianceField !== undefined)
+    return { contributeDiffuseGi: (t) => addIrradianceFieldPasses(builder, irradianceField, t) };
   const screenProbe = frameState.screenProbe?.ready;
-  if (screenProbe !== undefined) {
-    return {
-      contributeDiffuseGi: (targets) => addScreenProbePasses(builder, screenProbe, targets),
-    };
-  }
-  if (baked) {
-    return { contributeDiffuseGi: (targets) => addBakedFieldPasses(builder, targets) };
-  }
-  return {};
+  if (screenProbe !== undefined)
+    return { contributeDiffuseGi: (t) => addScreenProbePasses(builder, screenProbe, t) };
+  return baked ? { contributeDiffuseGi: (t) => addBakedFieldPasses(builder, t) } : {};
 }
 
-/** Retained import readers must not capture a view compilation's previous graph. */
-function readSharedFeatureGraph(frame: RenderPipelineFrame) {
-  return (frame as _InternalRenderPipelineContext).sharedFeatureGraph;
+function installedCommonFields(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  graph: BoundRenderGraphRecording<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+  preparesStockShadows: boolean,
+  hasVolume: boolean,
+  preparedResourceKey: string | undefined,
+  prepareGpuDrivenPipelines: InstalledFrameGraph['prepareGpuDrivenPipelines'],
+  prepareGpuDrivenSource: InstalledFrameGraph['prepareGpuDrivenSource'],
+  waterFluidBodyDescriptor: InstalledFrameGraph['waterFluidBodyDescriptor'],
+) {
+  const prepareShadow = preparesStockShadows ? shadowPipelinePreparationDemand(builder) : undefined;
+  return {
+    ...(waterFluidBodyDescriptor === undefined ? {} : { waterFluidBodyDescriptor }),
+    ...(prepareGpuDrivenPipelines === undefined ? {} : { prepareGpuDrivenPipelines }),
+    ...(prepareGpuDrivenSource === undefined ? {} : { prepareGpuDrivenSource }),
+    hasBarrelDistortionPass: compiledRenderGraphHasPass(graph, 'barrel-distortion'),
+    scenePasses: scenePassRequests(builder),
+    scenePipelinePreparations: scenePipelinePreparations(builder),
+    ...(prepareShadow === undefined ? {} : { requiresShadowPipelinePreparation: prepareShadow }),
+    ...boundViewInspection(graph, topology),
+    ...(hasVolume ? { volumetricFogTextures: bindVolumetricFogTextures(graph) } : {}),
+    graph,
+    nativeResources: graph.nativeResources,
+    ...(preparedResourceKey === undefined ? {} : { preparedResourceKey }),
+  };
+}
+
+/** The ordered procedure yields the native target owner without a generated lookup layer. */
+function orderedDisplayBinding(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  graph: BoundRenderGraphRecording<RenderPipelineFrame>,
+  input: Pick<
+    InstalledFrameGraph,
+    | 'deviceScope'
+    | 'topologyKey'
+    | 'standardLighting'
+    | 'configurationRevision'
+    | 'forwardDirectionalShadow'
+    | 'forwardShadowCoverage'
+    | 'atmosphereTransport'
+  > & { readonly displayPorts: DisplayPorts },
+  shadowDepthLayers: ShadowDepthLayers,
+  topology: RenderPipelineTopology,
+  preparedResourceKey: string | undefined,
+  gpu: import('../render-pipeline').RenderPipelineGpuDrivenProjection | undefined,
+): InstalledFrameGraph {
+  return {
+    ...installedCommonFields(
+      builder,
+      graph,
+      topology,
+      true,
+      input.displayPorts.volume !== undefined,
+      preparedResourceKey,
+      gpu?.preparePipelines,
+      gpu?.prepareSource,
+      input.displayPorts.water === undefined ? undefined : waterFluidBodyDescriptorReader(builder),
+    ),
+    ...input,
+    targets: graph,
+    ...(input.displayPorts.directional || input.displayPorts.spotMapSize > 0
+      ? { displayShadowDepthLayers: shadowDepthLayers }
+      : {}),
+    directionalShadowViewCount: input.displayPorts.directional ? 'current' : 0,
+  };
+}
+
+const TRANSMISSION_BACKDROP_DECLARATION = ['transmission-backdrop'] as const;
+
+function boundViewInspection(
+  graph: BoundRenderGraphRecording<RenderPipelineFrame>,
+  topology: RenderPipelineTopology,
+): Pick<InstalledFrameGraph, 'depthOfField' | 'ambientOcclusion' | 'transmissionBackdrop'> {
+  const shape = topology.camera.depthOfField;
+  const backdrop =
+    (topology.transmissionDemand?.activeCount ?? 0) > 0
+      ? compiledRenderGraphResourceDeclarations(graph, TRANSMISSION_BACKDROP_DECLARATION)[0]
+      : undefined;
+  const descriptor = backdrop?.descriptor;
+  return {
+    ...(shape === undefined ? {} : { depthOfField: inspectDepthOfFieldGraph(graph, shape) }),
+    ...(topology.config?.ambientOcclusion?.enabled === true
+      ? { ambientOcclusion: bindAmbientOcclusionViewFacts(graph) }
+      : {}),
+    ...(descriptor?.kind === 'texture'
+      ? {
+          transmissionBackdrop: {
+            extent: { width: descriptor.width, height: descriptor.height },
+            format: descriptor.format,
+            mipCount: descriptor.mipLevelCount,
+            bytes:
+              backdrop?.byteSize ??
+              estimateTransmissionBackdropBytes(
+                descriptor,
+                descriptor.mipLevelCount,
+                descriptor.format,
+              ),
+          },
+        }
+      : {}),
+  };
+}
+
+function bindViewGraphTargets(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  state: RenderFeatureGraphTextureTargets,
+  viewIdentity: string,
+  layout: GraphCaptureLayout | undefined,
+) {
+  const name = typeof layout === 'string' ? layout : undefined;
+  const { aliases, captureTarget } = viewGraphTextureAliases(state, viewIdentity, name);
+  if (captureTarget !== undefined) {
+    const retained = builder.addCopyPass(
+      `graph-target-capture-retain:${name}`,
+      { accesses: [{ resource: captureTarget, usage: 'copy-src' }], encodeDirect: () => {} },
+      'transfer',
+    );
+    if (!retained.ok) return err(retained.error);
+  }
+  return ok(aliases);
+}
+
+function featureTargetAccess(
+  graph: BoundRenderGraphRecording<RenderPipelineFrame>,
+  aliases: ReadonlyMap<string, string>,
+): InstalledFrameGraph['targets'] {
+  if (aliases.size === 0) return graph;
+  const resolve = (name: string): string => {
+    const alias = aliases.get(name);
+    return alias !== undefined && graph.getColorTargetTexture(name) === undefined ? alias : name;
+  };
+  return {
+    getColorTargetDescriptor: (name) => graph.getColorTargetDescriptor(resolve(name)),
+    getColorTargetView: (name) => graph.getColorTargetView(resolve(name)),
+    getColorTargetTexture: (name) => graph.getColorTargetTexture(resolve(name)),
+    graphGeneration: graph.graphGeneration,
+  };
 }
 
 function installedFrameGraphOf(
+  deviceScope: InstalledFrameGraph['deviceScope'],
   builder: RenderGraphBuilder<RenderPipelineFrame>,
-  graph: CompiledRenderGraph<RenderPipelineFrame>,
+  graph: BoundRenderGraphRecording<RenderPipelineFrame>,
   topologyKey: FrameGraphIdentity,
   topology: RenderPipelineTopology,
   captureLayout: GraphCaptureLayout | undefined,
-  graphGeneration: number,
   preparedResourceKey: string | undefined,
   stockRecording: boolean,
   prepareGpuDrivenPipelines: InstalledFrameGraph['prepareGpuDrivenPipelines'],
@@ -2289,48 +2566,30 @@ function installedFrameGraphOf(
     InstalledFrameGraph,
     'atmosphereTransport' | 'forwardDirectionalShadow' | 'forwardShadowCoverage'
   >,
+  standardLighting: InstalledFrameGraph['standardLighting'],
 ): InstalledFrameGraph {
-  const requiresShadowPipelinePreparation = stockRecording
-    ? shadowPipelinePreparationDemand(builder)
-    : undefined;
-  const compiledTargets = graph as CompiledGraphTargetAccess;
-  const waterFluidBodyDescriptor = waterFluidBodyDescriptorReader(builder);
-  const resolveTargetName = (name: string): string => {
-    const alias = featureTextureAliases.get(name);
-    return alias !== undefined && compiledTargets.getColorTargetTexture(name) === undefined
-      ? alias
-      : name;
-  };
   return {
+    ...installedCommonFields(
+      builder,
+      graph,
+      topology,
+      stockRecording,
+      topology.volumetricFog?.enabled === true,
+      preparedResourceKey,
+      prepareGpuDrivenPipelines,
+      prepareGpuDrivenSource,
+      waterFluidBodyDescriptorReader(builder),
+    ),
     ...(captureLayout === undefined ? {} : { captureLayout }),
-    ...(waterFluidBodyDescriptor === undefined ? {} : { waterFluidBodyDescriptor }),
-    ...(requiresShadowPipelinePreparation === undefined
-      ? {}
-      : { requiresShadowPipelinePreparation }),
-    ...(prepareGpuDrivenPipelines === undefined ? {} : { prepareGpuDrivenPipelines }),
-    ...(prepareGpuDrivenSource === undefined ? {} : { prepareGpuDrivenSource }),
-    scenePipelinePreparations: scenePipelinePreparations(builder),
-    ...(topology.camera.depthOfField === undefined
-      ? {}
-      : { depthOfField: inspectDepthOfFieldGraph(graph, topology.camera.depthOfField) }),
-    ...(topology.volumetricFog?.enabled === true
-      ? { volumetricFogTextures: bindVolumetricFogTextures(graph) }
-      : {}),
     ...(directionalShadowViewCount === undefined ? {} : { directionalShadowViewCount }),
-    graph,
+    directionalShadowWriterPasses: compiledRenderGraphPassCountByPrefix(graph, 'shadowCascade'),
+    deviceScope,
+    standardLighting,
     configurationRevision,
     ...receiverTransport,
     topologyKey,
     retainedPolicy: retainedFrameGraphPolicy(topology),
-    ...(preparedResourceKey === undefined ? {} : { preparedResourceKey }),
-    targets: {
-      getColorTargetDescriptor: (name) =>
-        compiledTargets.getColorTargetDescriptor(resolveTargetName(name)),
-      getColorTargetView: (name) => compiledTargets.getColorTargetView(resolveTargetName(name)),
-      getColorTargetTexture: (name) =>
-        compiledTargets.getColorTargetTexture(resolveTargetName(name)),
-      graphGeneration,
-    },
+    targets: featureTargetAccess(graph, featureTextureAliases),
   };
 }
 
@@ -2339,6 +2598,7 @@ export function pipelineBuildOf(
   activePipeline: RenderFrameState['activePipeline'],
   stockRecording: boolean,
   gtaoExecutionOverride?: RenderFrameState['gtaoExecutionOverride'],
+  viewportOutput?: import('../viewport-output-contract').ViewportOutputExtension,
 ): RenderFrameState['activePipeline']['build'] {
   // Direct and custom graph builds cannot admit callback or accessor elision.
   return stockRecording
@@ -2348,6 +2608,7 @@ export function pipelineBuildOf(
           {
             ...context,
             ...(gtaoExecutionOverride === undefined ? {} : { gtaoExecutionOverride }),
+            ...(viewportOutput === undefined ? {} : { viewportOutput }),
           },
           topology,
         )
@@ -2389,45 +2650,43 @@ export interface GraphCompileInput {
   readonly ssr?: SsrSpatialAdmission | undefined;
   readonly renderExtent?: RenderExtent | undefined;
   readonly analyticFog?: boolean | undefined;
-  readonly cloudShadowResolution?: number | undefined;
+  readonly cloudShadowLayout?: CloudShadowSpatialLayout | undefined;
   readonly terrainReceivers?: readonly TerrainShadowReceiver[] | undefined;
   readonly subsurface?: RenderPipelineTopology['subsurface'] | undefined;
   readonly rendererRecording?: boolean | undefined;
   readonly unfoggedOpaque?: boolean | undefined;
+  readonly deferredDiffuseTransmission?: boolean | undefined;
   readonly capsuleShadows?: boolean | undefined;
   /** Renderer-owned shadow layers; the caller ensures them before compile. */
   readonly shadowDepthLayers: ShadowDepthLayers;
 }
 
-/**
- * The graph this view already owns for `key`. A candidate flag only describes
- * a possible topology replacement: an unchanged key reuses the accepted graph
- * so dynamic volume history/imported views can advance and a queue-submit
- * failure can still publish the LKG diagnostic. Otherwise a stashed
- * compiled-but-unsubmitted graph is promoted when its key and device
- * generation match; any other stash is retired by the rebuild.
- */
+function currentDeviceViewGraph(
+  installed: InstalledFrameGraph | null | undefined,
+  deviceScope: InstalledFrameGraph['deviceScope'],
+): InstalledFrameGraph | undefined {
+  if (installed == null || !viewGraphDeviceIsCurrent(installed, deviceScope)) return undefined;
+  return installed;
+}
+
+/** The view keeps its current binding or promotes a compatible unsubmitted one. */
 function existingFrameGraphFor(
-  internals: RenderSystemInternals,
+  deviceScope: InstalledFrameGraph['deviceScope'],
   frameState: RenderFrameState,
   key: string,
 ): ExistingFrameGraph {
-  const installed = frameState.compiledFrameGraph;
-  if (installed !== null && installed.topologyKey === key)
-    return { kind: 'reused', graph: installed };
+  const installed = currentDeviceViewGraph(frameState.compiledFrameGraph, deviceScope);
+  if (installed?.topologyKey === key) return { kind: 'reused', graph: installed };
   const stashed = frameState.unsubmittedCompiledFrameGraph;
   if (stashed === undefined) return REBUILD_WITHOUT_STASH;
-  return stashed.installed.topologyKey === key &&
-    stashed.deviceGeneration === recordContext(internals).deviceScope?.generation
-    ? { kind: 'promoted', graph: stashed.installed }
-    : { kind: 'rebuild', retireStash: stashed.installed };
+  return stashed.topologyKey === key && viewGraphDeviceIsCurrent(stashed, deviceScope)
+    ? { kind: 'promoted', graph: stashed }
+    : { kind: 'rebuild', retireStash: stashed };
 }
 
 type ExistingFrameGraph =
   | { readonly kind: 'reused' | 'promoted'; readonly graph: InstalledFrameGraph }
   | { readonly kind: 'rebuild'; readonly retireStash: InstalledFrameGraph | undefined };
-
-const EMPTY_FEATURE_ALIASES: ReadonlyMap<string, string> = new Map();
 
 const REBUILD_WITHOUT_STASH: ExistingFrameGraph = Object.freeze({
   kind: 'rebuild',
@@ -2441,10 +2700,7 @@ function existingFrameGraphOutcome(
   key: FrameGraphIdentity,
   metrics: FeatureGraphMetricsDelta,
   effects: (overrides: Partial<GraphEffects>) => GraphEffects,
-  accepted: Pick<
-    GraphEffects,
-    'postPending' | 'cloudHistoryActive' | 'cloudHistoryFormat' | 'gpuReplacement'
-  >,
+  accepted: Pick<GraphEffects, 'postPending' | 'cloudHistoryFormat' | 'gpuReplacement'>,
 ): ViewGraphCompileOutcome {
   metrics.lastTopologyKey = key;
   if (existing.kind === 'reused') {
@@ -2467,57 +2723,38 @@ function existingFrameGraphOutcome(
   };
 }
 
-function emptyFeatureGraphMetricsDelta(): FeatureGraphMetricsDelta {
-  return {
-    signatureValidationCalls: 0,
-    signatureValidationBytes: 0,
-    signatureValidationChars: 0,
-    signatureValidationCpuMs: 0,
-    signatureValidationCacheHits: 0,
-    signatureValidationCacheMisses: 0,
-    reuseHits: 0,
-    rebuildAttempts: 0,
-    compileAttempts: 0,
-    compileSuccesses: 0,
-    compileFailures: 0,
-    validationFailures: 0,
-    buildFailures: 0,
-    unsubmittedGraphReuses: 0,
-    compileCpuMs: 0,
-    buildCpuMs: 0,
-    planRevision: undefined,
-    lastTopologyKey: undefined,
-    compileCause: undefined,
-  };
-}
+const runCompileViewGraph = (
+  input: ViewGraphCompileInput,
+  gpuReplacement: PreparedGpuDrivenFrame | undefined,
+): ViewGraphCompileOutcome => {
+  const frame = input.frameState.frameNumber;
+  try {
+    return compileViewGraphStagesOwned(
+      input,
+      frame,
+      activeRenderProfileSession(input.internals),
+      gpuReplacement,
+    );
+  } catch (cause) {
+    return { frame, kind: 'failed', cause };
+  }
+};
 
 /**
  * Compile one view graph without writing `frameState` or any owner: every
  * side effect is returned as data on the outcome, and `adoptViewGraph`
  * applies it. A throw becomes the `failed` kind.
  */
-export function compileViewGraph(input: GraphCompileInput): ViewGraphCompileOutcome {
-  const frame = input.frameState.frameNumber;
-  try {
-    return compileViewGraphStages(input, frame, input.gpuDriven);
-  } catch (cause) {
-    return { frame, kind: 'failed', cause };
-  }
-}
+export const compileViewGraph = (input: GraphCompileInput): ViewGraphCompileOutcome =>
+  runCompileViewGraph(input, input.gpuDriven);
 
 export type SourceGraphCompileInput = Omit<GraphCompileInput, 'gpuDriven'> & {
   readonly gpuDriven: GpuDrivenGraphProjection;
 };
 
 /** Same builder and native graph owner, without issuing a recording or frame replacement. */
-export function compileSourceViewGraph(input: SourceGraphCompileInput): ViewGraphCompileOutcome {
-  const frame = input.frameState.frameNumber;
-  try {
-    return compileViewGraphStages(input, frame, undefined);
-  } catch (cause) {
-    return { frame, kind: 'failed', cause };
-  }
-}
+export const compileSourceViewGraph = (input: SourceGraphCompileInput): ViewGraphCompileOutcome =>
+  runCompileViewGraph(input, undefined);
 
 /** Count actual stock shadow projection calls while building this graph. */
 function shadowGraphProjection(input: {
@@ -2554,29 +2791,22 @@ function shadowGraphProjection(input: {
   };
 }
 
-function acceptedGraphFeatures(
-  postPending: boolean,
-  cloudHistoryFormat: ReturnType<typeof cloudHistoryFormatOf>,
-) {
-  return {
-    postPending: postPending,
-    cloudHistoryActive: cloudHistoryFormat !== undefined,
-    ...(cloudHistoryFormat === undefined ? {} : { cloudHistoryFormat }),
-  };
-}
-
-function compileViewGraphStages(
-  input: ViewGraphCompileInput,
-  frame: number,
-  gpuReplacement: PreparedGpuDrivenFrame | undefined,
-): ViewGraphCompileOutcome {
-  const profileSession = activeRenderProfileSession(input.internals);
-  return compileViewGraphStagesOwned(input, frame, profileSession, gpuReplacement);
-}
-
 type ViewGraphCompileInput = Omit<GraphCompileInput, 'gpuDriven'> & {
   readonly gpuDriven?: GpuDrivenGraphProjection | undefined;
 };
+
+/** Named lighting products outside the ordered display's local attachments. */
+function needsLightingGraph(internals: RenderSystemInternals, frame: RenderFrameState): boolean {
+  return (
+    frame.probePlacementFrame !== undefined ||
+    frame.rayDiffuse?.ready !== undefined ||
+    frame.screenProbe?.ready !== undefined ||
+    internals.standardProfile?.diffuseGi?.gather === 'baked' ||
+    irradianceFieldInput(internals, frame) !== undefined ||
+    frame.gtaoExecutionOverride !== undefined ||
+    frame.gtaoCandidatePreparationFailureGeneration !== undefined
+  );
+}
 
 function compileViewGraphStagesOwned(
   input: ViewGraphCompileInput,
@@ -2602,31 +2832,40 @@ function compileViewGraphStagesOwned(
     ssr,
     renderExtent,
     analyticFog = false,
-    cloudShadowResolution,
+    cloudShadowLayout,
     terrainReceivers = [],
     subsurface,
     rendererRecording = false,
     unfoggedOpaque = false,
+    deferredDiffuseTransmission = false,
     capsuleShadows = false,
     shadowDepthLayers,
   } = input;
+  const cloudShadowResolution = cloudShadowLayout?.filteredResolution;
   // `render-feature-plan` planned the Feature candidate compile reads (fullscreen
   // effects, post identities, plans, prepared-resource key) in RenderQueue.
   const featureGraphCandidate = featurePlan.candidate;
-  clearStaleGtaoCandidatePreparationFault(
-    frameState,
-    recordContext(internals).deviceScope.generation,
-  );
-  const metrics = emptyFeatureGraphMetricsDelta();
-  const requestedStandardLightingSignature = standardLightingTopologySignature(
-    standardLighting,
-    frameState.standardClusterMembership?.graphLayout,
-  );
+  const { deviceScope } = recordContext(internals);
+  clearStaleGtaoCandidatePreparationFault(frameState, deviceScope.generation);
+  let metricDelta: FeatureGraphMetricsDelta | undefined;
+  const graphMetrics = () =>
+    (metricDelta ??= {
+      ...ZERO_GRAPH_METRICS,
+      planRevision: undefined,
+      lastTopologyKey: undefined,
+      compileCause: undefined,
+    });
   const graphCamera = graphCameraOf(camera, frameState);
   const compactProfile =
     (frameState.cameraStandardProfile ?? internals.standardProfile)?.gbufferFormat === 'default';
   const lastKnownGood = (): CompiledRenderGraph<RenderPipelineFrame> | null => {
     const installed = frameState.compiledFrameGraph;
+    if (
+      installed === null ||
+      installed.displayPorts !== undefined ||
+      !viewGraphDeviceIsCurrent(installed, deviceScope)
+    )
+      return null;
     const layers =
       gpuDriven?.shadowViewPool?.staticLayers.staticPlan?.layout ??
       staticShadowAdmission(
@@ -2642,8 +2881,7 @@ function compileViewGraphStagesOwned(
       terrainReceivers,
       layers.directional,
     );
-    return installed !== null &&
-      directional.ok &&
+    return directional.ok &&
       retainedFrameGraphPolicyMatches(
         installed.retainedPolicy,
         directional.value,
@@ -2656,29 +2894,29 @@ function compileViewGraphStagesOwned(
         ),
         layers,
       ) &&
-      !hasSubmissionSensitiveFeatures(getRenderFeatureGraphState(internals).plans) &&
+      !hasSubmissionSensitiveFeatures(viewFeaturesOf(frameState).work.plans) &&
       cubeCaptureState?.planar?.current() === undefined &&
-      !installed.graph
-        .inspect()
-        .resources.some((resource) => resource.label.startsWith('planar-reflection.')) &&
-      frameState.standardLightingGraphSignature === requestedStandardLightingSignature
+      compiledRenderGraphResourceDeclarations(installed.graph, 'planar-reflection.').length === 0 &&
+      installed.standardLighting !== 'current' &&
+      matchesStandardLightingDeclaration(installed.standardLighting, standardLighting)
       ? installed.graph
       : null;
   };
   let retireStash: InstalledFrameGraph | undefined;
+  let featureWork = EMPTY_VIEW_FEATURE_WORK;
   const effects = (overrides: Partial<GraphEffects> = {}): GraphEffects => ({
-    metrics,
+    metrics: graphMetrics(),
     configurationRevision: internals.standardProfile?.configurationRevision,
-    lightingSignature: requestedStandardLightingSignature,
-    cloudHistoryActive: false,
     featureCandidate: featureGraphCandidate,
+    featureWork,
     postPending: false,
     retireStash,
     gpuReplacement: undefined,
     error: undefined,
     ...overrides,
   });
-  // A rejected volume-topology candidate has no fallback; any other keeps the accepted graph.
+  // Authored graphs can retain a compatible previous topology. Ordered display
+  // failure leaves the last submitted picture in place and retries current inputs.
   const reject = (
     code: GraphRejectCode,
     error: GraphEffectError | undefined,
@@ -2696,17 +2934,22 @@ function compileViewGraphStagesOwned(
   };
   const surfaceWidth = Math.max(1, input.surface.width);
   const surfaceHeight = Math.max(1, input.surface.height);
-  const featurePlans = featurePlansOf(internals, featureGraphCandidate);
-  traceFeaturePlanInput(internals, frameState, featureGraphCandidate, featurePlans);
-  const projectedFeaturePlans = validateRenderFeaturePlans(featurePlans, metrics);
+  const featurePlans = featurePlansOf(frameState, featureGraphCandidate);
+  traceFeaturePlans(internals, frame, 'typed-plan-input', featurePlans, featureGraphCandidate);
+  const projectedFeaturePlans = validateRenderFeaturePlans(
+    featurePlans,
+    featurePlans.length === 0 ? undefined : graphMetrics(),
+  );
   if (!projectedFeaturePlans.ok) {
-    metrics.validationFailures += 1;
+    graphMetrics().validationFailures += 1;
     return reject(
       'feature-validation-failed',
       { route: 'feature', error: projectedFeaturePlans.error },
       'topology',
     );
   }
+  featureWork = projectedFeaturePlans.value;
+  const featureExecutions = featureWork.executions;
   const preflightFeatureTextureReadbacks = () => {
     if (
       internals.options?.featureTextureReadbackBudgetBytes !== undefined ||
@@ -2718,7 +2961,7 @@ function compileViewGraphStagesOwned(
         featureGraphCandidate?.featureTextureReadbacks ?? [],
       );
       if (preflight === undefined || !preflight.ok) {
-        metrics.validationFailures += 1;
+        graphMetrics().validationFailures += 1;
         const error =
           preflight === undefined
             ? new RendererContractFailureError(
@@ -2733,17 +2976,10 @@ function compileViewGraphStagesOwned(
   };
   const readbackPreflightFailure = preflightFeatureTextureReadbacks();
   if (readbackPreflightFailure !== undefined) return readbackPreflightFailure;
-  traceFeatureGraphEvent(
-    internals,
-    frameState.frameNumber,
-    'typed-plan-validated',
-    featurePlanTraceDetails(internals, featurePlans),
-  );
-  const cloudHistoryFormat = cloudHistoryFormatOf(projectedFeaturePlans.value);
+  traceFeaturePlans(internals, frameState.frameNumber, 'typed-plan-validated', featurePlans);
   const sharedPublication = sharedFeatureGraphPublication(internals.featureHost);
   const { plans: viewPlans, executions: viewExecutions } = viewFeaturePlans(
-    featurePlans,
-    projectedFeaturePlans.value,
+    featureWork,
     sharedPublication,
   );
   const planRevisionState = mutableFeatureGraphInspection(internals).planRevisionState;
@@ -2752,7 +2988,7 @@ function compileViewGraphStagesOwned(
     viewPlans,
     viewExecutions,
   );
-  if (nextPlanRevision !== planRevisionState) metrics.planRevision = nextPlanRevision;
+  if (nextPlanRevision !== planRevisionState) graphMetrics().planRevision = nextPlanRevision;
   const stockRecording = rendererRecording && standardViewRecording(frameState.activePipeline);
   const ownedGpuRaster =
     stockRecording || (rendererRecording && ownsStandardForwardRaster(frameState.activePipeline));
@@ -2764,14 +3000,14 @@ function compileViewGraphStagesOwned(
     stockRecording && captureLayout === undefined,
     frameState,
   );
-  const topologyCandidate = topologyCandidateOf(
-    internals,
-    featureGraphCandidate,
-    featurePlans,
+  // Transient views and shared work own their own imports.
+  const preparedResourceKey =
     transientViews.ownsPhysicalChanges ||
-      (sharedPublication !== undefined &&
-        !viewPlans.some(renderFeaturePlanRequiresPreparedResourceKey)),
-  );
+    (sharedPublication !== undefined &&
+      !viewPlans.some(renderFeaturePlanRequiresPreparedResourceKey))
+      ? ''
+      : (featureGraphCandidate?.preparedResourceKey ??
+        frameState.compiledFrameGraph?.preparedResourceKey);
   const topologyResult = topologyOf(
     internals,
     frameState,
@@ -2782,13 +3018,10 @@ function compileViewGraphStagesOwned(
     surfaceWidth,
     surfaceHeight,
     shadowMapSize,
-    topologyCandidate,
-    transientViews.topologySignature ?? nextPlanRevision.revision,
-    cubeCaptureState,
+    featureGraphCandidate,
     passPlan,
     volumetricFog,
     standardLighting,
-    requestedStandardLightingSignature,
     ssr,
     renderExtent,
     analyticFog,
@@ -2796,8 +3029,8 @@ function compileViewGraphStagesOwned(
     subsurface,
     unfoggedOpaque,
     capsuleShadows,
-    stockRecording,
     gpuDriven?.shadowViewPool?.staticLayers,
+    deferredDiffuseTransmission,
   );
   const completeViewGraphCompileCandidate = (): ViewGraphCompileOutcome => {
     const topologyAdmission = admitStandardGraphTopology(
@@ -2805,30 +3038,21 @@ function compileViewGraphStagesOwned(
       topologyResult,
     );
     if (!topologyAdmission.ok) {
-      metrics.buildFailures += 1;
+      graphMetrics().buildFailures += 1;
       const failure = topologyAdmission.error;
       return reject(failure.code, { route: 'registry', error: failure.error }, failure.fallback);
     }
-    const featurePostProcessEntries = featureFullscreenEffects(internals, featureGraphCandidate);
+    const featurePostProcessEntries = featureFullscreenEffects(frameState, featureGraphCandidate);
     const postProcessAdmission = admitFeaturePostProcessChain(
       internals,
       topologyAdmission.value,
       featurePostProcessEntries,
-      isMultisampleAntialias(camera.antialias) && topologyAdmission.value.lane.multisample,
+      isMultisampleAntialias(graphCamera.antialias) && topologyAdmission.value.lane.multisample,
     );
-    const acceptedLkg = postProcessAdmission.pending ? lastKnownGood() : null;
-    if (acceptedLkg !== null) {
-      // Do not publish a candidate whose fullscreen chain is only partially
-      // ready. Keep the accepted graph (including its prior post-effect chain)
-      // and retry the same feature candidate on the next frame.
-      return {
-        frame,
-        kind: 'retained',
-        graph: acceptedLkg,
-        reason: 'post-chain-pending',
-        effects: effects(),
-      };
-    }
+    const pending = postProcessAdmission.pending
+      ? pendingPostChainOutcome(frame, frameState.compiledFrameGraph, lastKnownGood, effects)
+      : undefined;
+    if (pending !== undefined) return pending;
     const topology: RenderPipelineTopology = {
       ...topologyForPostProcessAdmission(topologyAdmission.value, postProcessAdmission.pending),
       materialSceneDepth: passPlan.materialSceneDepth === true,
@@ -2846,9 +3070,7 @@ function compileViewGraphStagesOwned(
       captureLayout === undefined &&
       !topology.clearOnly &&
       supportsCameraSelection &&
-      (!currentCameraLateOcclusion ||
-        (internals.depthPyramidShaders?.seed !== undefined &&
-          internals.depthPyramidShaders.reduce !== undefined));
+      (!currentCameraLateOcclusion || hasDepthPyramidPrograms(internals.depthPyramidShaders));
     const directSource =
       input.currentGpuCamera === false &&
       gpuReplacement === undefined &&
@@ -2858,41 +3080,59 @@ function compileViewGraphStagesOwned(
       stockRecording &&
       captureLayout === undefined &&
       (currentGpuCamera || gpuDriven === undefined || directSource)
-        ? frameState.activePipeline === standardPipeline
-          ? topology.opaque.lane === 'deferred'
+        ? frameState.activePipeline !== standardPipeline
+          ? premultipliedForwardOutput(frameState.activePipeline)
+          : topology.opaque.lane === 'deferred'
             ? 'deferred'
             : 'standard'
-          : premultipliedForwardOutput(frameState.activePipeline)
         : undefined;
     const observations = recordContext(internals).observationCaptureDomains;
+    const postStages = admitOrderedDisplay(
+      topology,
+      displayOutput,
+      internals.device.caps.rgba16floatRenderable,
+    );
+    const orderedCloud = orderedCloudHistoryFormat(
+      featurePlans,
+      viewExecutions,
+      displayOutput,
+      topology,
+      sharedPublication,
+    );
     if (
       displayOutput !== undefined &&
       !postProcessAdmission.pending &&
-      admitsOrderedDisplay(topology, displayOutput, internals.device.caps.rgba16floatRenderable) &&
+      topology.viewportOutput === undefined &&
+      postStages !== undefined &&
       isStandardLightCount((topology.standardProfile ?? DEFAULT_STANDARD_PROFILE).lightCount) &&
       standardLighting !== undefined &&
       deriveStandardTopologyInput(standardLighting).ok &&
-      !viewPlans.some(ownsDeclaredViewWork) &&
-      sharedPublication === undefined &&
+      orderedCloud !== false &&
       (featureGraphCandidate?.featureTextureReadbacks?.length ?? 0) === 0 &&
-      !observations?.some(
-        (domain) =>
-          domain !== 'final-display' &&
-          !(
-            typeof displayOutput === 'string' &&
-            (domain === 'linear-hdr' || (domain === 'linear-ldr' && usesNativeGrade(topology)))
-          ),
-      ) &&
+      admitsOrderedDisplayObservation(topology, displayOutput, observations) &&
       !recordContext(internals).featureSceneInputs?.work.length &&
-      cubeCaptureState?.planar?.current() === undefined &&
-      frameState.probePlacementFrame === undefined &&
-      frameState.rayDiffuse?.ready === undefined &&
-      frameState.screenProbe?.ready === undefined &&
-      internals.standardProfile?.diffuseGi?.gather !== 'baked' &&
-      irradianceFieldInput(internals, frameState) === undefined &&
-      frameState.gtaoExecutionOverride === undefined &&
-      frameState.gtaoCandidatePreparationFailureGeneration === undefined
+      !needsLightingGraph(internals, frameState)
     ) {
+      const orderedViewIdentity =
+        topology.water === true ? renderFeatureViewIdentity(graphCamera) : '';
+      const matchesFeatures = (ports: DisplayPorts) =>
+        matchesCloudDisplayPorts(
+          ports,
+          orderedCloud,
+          cloudShadowLayout,
+          nextPlanRevision.revision,
+          preparedResourceKey,
+          cloudMode0DepthFormat(topology.standardProfile),
+          selectCloudShadowFormat(internals.device.caps),
+        ) &&
+        matchesWaterDisplayPorts(
+          ports.water,
+          topology,
+          orderedViewIdentity,
+          nextPlanRevision.revision,
+          preparedResourceKey,
+          sharedPublication,
+        );
       const observeDisplay = observations?.includes('final-display') === true;
       const observeLinear = observations?.includes('linear-ldr') === true;
       // Only an occlusion pyramid needs different backing. Selection issues work from
@@ -2908,74 +3148,69 @@ function compileViewGraphStagesOwned(
         geometry === 'occlusion' &&
         (topology.shadow.directional !== 'disabled' || topology.shadow.spotCount > 0) &&
         shadowCameraCullOf(internals, frameState, topology, cubeCaptureState);
-      const textureLighting =
-        displayOutput !== 'deferred' &&
-        standardLighting.kind === 'clustered' &&
-        standardLighting.transport.kind === 'cpu-texture'
-          ? requestedStandardLightingSignature
-          : undefined;
+      const lightingMode = orderedDisplayLightingMode(displayOutput, standardLighting, topology);
+      const textureLighting = lightingMode === 'texture';
+      const fixedLighting = lightingMode !== 'current';
       const shadowLightBytes = shadowProjectionLightBytes(topology, standardLighting);
       const weighted = passPlan.transparent.inspection.resolved === 'weighted-blended';
       const revision = internals.standardProfile?.configurationRevision;
-      const installed = frameState.compiledFrameGraph;
-      const stashed = frameState.unsubmittedCompiledFrameGraph;
-      const accepted = {
-        ...acceptedGraphFeatures(false, undefined),
+      const planar = cubeCaptureState?.planar?.current()?.physical.descriptor;
+      const installed = currentDeviceViewGraph(frameState.compiledFrameGraph, deviceScope);
+      const stashed = currentDeviceViewGraph(frameState.unsubmittedCompiledFrameGraph, deviceScope);
+      const sceneColor = displaySceneColorFormat(
+        topology,
+        displayOutput,
+        allowsPackedDisplayColor(
+          internals,
+          recordContext(internals).outputColorSpace,
+          observeLinear,
+          observations,
+          passPlan.transparent.requiresWideSceneColor,
+          installed,
+        ),
+      );
+      const ordered = {
+        frame,
+        kind: 'ordered-display',
+        configurationRevision: revision,
         forwardDisplayReceiver: topology.forwardDirectionalShadow,
-      };
-      if (
-        installed?.displayPorts?.accepts(
+        featureCandidate: featureGraphCandidate,
+        featureWork,
+        metrics: metricDelta,
+      } as const;
+      const acceptsOrdered = (candidate: InstalledFrameGraph): boolean =>
+        candidate.displayPorts !== undefined &&
+        matchesFeatures(candidate.displayPorts) &&
+        matchesDisplayLighting(candidate, standardLighting, fixedLighting, shadowDepthLayers) &&
+        candidate.displayPorts.accepts(
           topology,
           displayOutput,
+          sceneColor,
           weighted,
           geometry,
           cullShadowReceivers,
-          shadowDepthLayers,
           observeDisplay,
           observeLinear,
           textureLighting,
           shadowLightBytes,
-        )
-      )
-        return existingFrameGraphOutcome(
-          { kind: 'reused', graph: installed },
-          frame,
-          installed.topologyKey,
-          metrics,
-          effects,
-          { ...accepted, gpuReplacement },
+          postStages,
+          planar,
         );
-      if (
-        stashed?.installed.displayPorts?.accepts(
-          topology,
-          displayOutput,
-          weighted,
-          geometry,
-          cullShadowReceivers,
-          shadowDepthLayers,
-          observeDisplay,
-          observeLinear,
-          textureLighting,
-          shadowLightBytes,
-        ) &&
-        stashed.deviceGeneration === recordContext(internals).deviceScope.generation
-      )
-        return existingFrameGraphOutcome(
-          { kind: 'promoted', graph: stashed.installed },
-          frame,
-          stashed.installed.topologyKey,
-          metrics,
-          effects,
-          { ...accepted, gpuReplacement },
-        );
-      retireStash = stashed?.installed;
+      if (installed !== undefined && acceptsOrdered(installed))
+        return { ...ordered, operation: 'reuse', installed };
+      if (stashed !== undefined && acceptsOrdered(stashed))
+        return { ...ordered, operation: 'promote', installed: stashed, gpuReplacement };
+      retireStash = frameState.unsubmittedCompiledFrameGraph;
+      const displayLighting = fixedLighting
+        ? standardLightingDeclaration(standardLighting)
+        : undefined;
       const ports = new DisplayPorts(
         topology,
         displayOutput,
+        sceneColor,
         weighted,
         geometry,
         cullShadowReceivers,
-        shadowDepthLayers,
         observeDisplay,
         observeLinear,
         textureLighting,
@@ -2983,65 +3218,73 @@ function compileViewGraphStagesOwned(
           ? undefined
           : forwardClusterTextureExtent(topology, standardLighting),
         shadowLightBytes,
+        displayLighting,
+        postStages,
+        cloudDisplayPorts(
+          orderedCloud,
+          cloudShadowLayout,
+          nextPlanRevision.revision,
+          preparedResourceKey,
+          cloudMode0DepthFormat(topology.standardProfile),
+          selectCloudShadowFormat(internals.device.caps),
+        ),
+        planar,
+        waterDisplayPorts(
+          topology,
+          orderedViewIdentity,
+          nextPlanRevision.revision,
+          preparedResourceKey,
+          sharedPublication,
+        ),
       );
       const key = displayGraphIdentity(ports, topology);
-      metrics.lastTopologyKey = key;
-      metrics.rebuildAttempts++;
       const started = nowMs();
-      const procedure = RenderGraphBuilder.procedure<RenderPipelineFrame>({
+      const procedure = RenderGraphBuilder.orderedView<RenderPipelineFrame>({
         device: internals.device,
         surfaceSize: { width: surfaceWidth, height: surfaceHeight },
         reuseResourcesFrom: installed?.graph,
       });
       const builder = procedure.passes;
-      const retainBundles = internals.options?.retainIndirectBundles === true;
-      const built =
-        displayOutput === 'deferred'
-          ? buildDeferredDisplay(
-              builder,
-              topology,
-              standardLighting,
-              ports,
-              frameState,
-              shadowDepthLayers,
-              retainBundles,
-              internals.device.caps,
-            )
-          : buildForwardDisplay(
-              builder,
-              topology,
-              displayOutput,
-              standardLighting,
-              ports,
-              frameState,
-              shadowDepthLayers,
-              retainBundles,
-              internals.device.caps,
-            );
-      metrics.buildCpuMs += nowMs() - started;
+      const built = buildOrderedDisplay(
+        builder,
+        topology,
+        displayOutput,
+        standardLighting,
+        ports,
+        frameState,
+        shadowDepthLayers,
+        internals,
+        postStages,
+        pipelineState,
+        viewExecutions,
+        sharedPublication,
+      );
+      const buildCpuMs = nowMs() - started;
+      const recordOrderedFailure = () => {
+        const metrics = graphMetrics();
+        metrics.lastTopologyKey = key;
+        metrics.rebuildAttempts++;
+        metrics.buildCpuMs += buildCpuMs;
+        return metrics;
+      };
       if (!built.ok) {
-        metrics.buildFailures++;
-        return reject('graph-build-failed', { route: 'registry', error: built.error }, 'topology');
+        recordOrderedFailure().buildFailures++;
+        return reject('graph-build-failed', { route: 'registry', error: built.error }, 'none');
       }
-      metrics.compileAttempts++;
-      metrics.compileCause = { installedTopologyKey: installed?.topologyKey, key };
       const physicalStarted = nowMs();
-      const physical =
-        profileSession === undefined
-          ? procedure.bindResources()
-          : runProfiledRenderPhase(
-              profileSession,
-              'graph/bind-ordered-resources',
-              procedure.bindResources,
-            );
-      metrics.compileCpuMs += nowMs() - physicalStarted;
+      const physical = runMaybeProfiled(
+        profileSession,
+        'graph/bind-ordered-resources',
+        procedure.bindResources,
+      );
+      const bindingCpuMs = nowMs() - physicalStarted;
       if (!physical.ok) {
+        const metrics = recordOrderedFailure();
+        metrics.compileAttempts++;
+        metrics.compileCause = { installedTopologyKey: installed?.topologyKey, key };
+        metrics.compileCpuMs += bindingCpuMs;
         metrics.compileFailures++;
-        return reject(
-          'graph-compile-failed',
-          { route: 'registry', error: physical.error },
-          'last-known-good',
-        );
+        return reject('graph-compile-failed', { route: 'registry', error: physical.error }, 'none');
       }
       traceCompiledFeatureGraph(
         internals,
@@ -3050,36 +3293,35 @@ function compileViewGraphStagesOwned(
         featurePlans,
         physical.value,
       );
-      installScenePasses(builder, physical.value);
-      metrics.compileSuccesses++;
-      const binding = installedFrameGraphOf(
+      const binding = orderedDisplayBinding(
         builder,
         physical.value,
-        key,
-        topology,
-        undefined,
-        frameState.graphGeneration + 1,
-        topologyCandidate?.preparedResourceKey ?? installed?.preparedResourceKey,
-        true,
-        built.value?.preparePipelines,
-        built.value?.prepareSource,
-        ports.directional ? 'current' : 0,
-        EMPTY_FEATURE_ALIASES,
-        revision,
         {
-          atmosphereTransport: atmosphereTransportOf(topology),
+          deviceScope,
+          topologyKey: key,
+          displayPorts: ports,
+          configurationRevision: revision,
+          standardLighting: displayLighting ?? 'current',
           forwardDirectionalShadow: topology.forwardDirectionalShadow,
           forwardShadowCoverage: passPlan.forwardShadowCoverage,
+          atmosphereTransport: atmosphereTransportOf(topology),
         },
+        shadowDepthLayers,
+        topology,
+        preparedResourceKey,
+        built.value,
       );
       return {
-        frame,
-        kind: 'compiled',
-        graph: physical.value,
-        installed: { ...binding, displayPorts: ports },
-        effects: effects({ ...accepted, gpuReplacement }),
+        ...ordered,
+        operation: 'bind',
+        installed: binding,
+        retireStash,
+        gpuReplacement,
+        buildCpuMs,
+        bindingCpuMs,
       };
     }
+    const metrics = graphMetrics();
     const shadow = topology.shadow;
     const nativeStaticLayers =
       currentGpuCamera &&
@@ -3097,8 +3339,18 @@ function compileViewGraphStagesOwned(
       : stockRecording && gpuDriven?.projectShadow !== undefined
         ? shadowCameraCull
         : undefined;
+    const cloudHistoryFormat = cloudHistoryFormatOf(featureExecutions);
     const graphTopology: RenderPipelineTopology = {
       ...topology,
+      featureTopologySignature: featureTopologySignatureOf(
+        featureGraphCandidate,
+        transientViews.topologySignature ?? nextPlanRevision.revision,
+        preparedResourceKey,
+        featurePostProcessEntries,
+        cubeCaptureState,
+        stockRecording,
+      ),
+      standardLightingTopologySignature: standardLightingTopologySignature(standardLighting),
       gpuDrivenTopologySignature: currentGpuCamera
         ? nativeStaticLayers === undefined
           ? 'current-camera'
@@ -3148,53 +3400,30 @@ function compileViewGraphStagesOwned(
     const fluid = sharedPublication?.waterFluid.get(viewIdentity);
     // The prior graph is a transient resource-reuse input. Retained build
     // callbacks share this lexical scope, so never store that graph here.
-    const matchViewFrameGraph = () => {
-      let key: string;
-      let existing: ExistingFrameGraph;
-      if (profileSession === undefined) {
-        key = frameGraphCacheKey(
-          internals,
-          frameState,
-          topologyIdentity,
-          captureLayout,
-          currentGpuCamera || gpuDriven !== undefined,
-          cloudShadowResolution,
-          cloudHistoryFormat,
-          cubeCaptureState,
-          sharedPublication,
-          fluid,
-          stockRecording,
-          receiverPolicy,
-        );
-        existing = existingFrameGraphFor(internals, frameState, key);
-      } else {
-        const match = runProfiledRenderPhase(profileSession, 'graph/key-match', () => {
-          const candidateKey = frameGraphCacheKey(
-            internals,
-            frameState,
-            topologyIdentity,
-            captureLayout,
-            currentGpuCamera || gpuDriven !== undefined,
-            cloudShadowResolution,
-            cloudHistoryFormat,
-            cubeCaptureState,
-            sharedPublication,
-            fluid,
-            stockRecording,
-            receiverPolicy,
-          );
-          return {
-            key: candidateKey,
-            existing: existingFrameGraphFor(internals, frameState, candidateKey),
-          };
-        });
-        key = match.key;
-        existing = match.existing;
-      }
-      return { key, existing };
+    const { key, existing } = runMaybeProfiled(profileSession, 'graph/key-match', () => {
+      const candidateKey = frameGraphCacheKey(
+        internals,
+        frameState,
+        topologyIdentity,
+        captureLayout,
+        currentGpuCamera || gpuDriven !== undefined,
+        cloudShadowLayout,
+        cloudHistoryFormat,
+        cubeCaptureState,
+        sharedPublication,
+        fluid,
+        stockRecording,
+        receiverPolicy,
+      );
+      return {
+        key: candidateKey,
+        existing: existingFrameGraphFor(deviceScope, frameState, candidateKey),
+      };
+    });
+    const accepted = {
+      postPending: postProcessAdmission.pending,
+      ...(cloudHistoryFormat === undefined ? {} : { cloudHistoryFormat }),
     };
-    const { key, existing } = matchViewFrameGraph();
-    const accepted = acceptedGraphFeatures(postProcessAdmission.pending, cloudHistoryFormat);
     if (existing.kind !== 'rebuild') {
       return existingFrameGraphOutcome(existing, frame, key, metrics, effects, {
         ...accepted,
@@ -3209,7 +3438,7 @@ function compileViewGraphStagesOwned(
     // and Standard's named post stages defer ordinary scene contribution.
     const fullscreenFeatureIds = new Set([
       ...(featureGraphCandidate?.postProcessIdentities ??
-        getRenderFeatureGraphState(internals).postProcessIdentities),
+        viewFeaturesOf(frameState).postProcessIdentities),
       ...[...featurePostProcessEntries.keys()].filter(isStandardNamedPostProcess),
       MOTION_BLUR_FEATURE_IDENTITY,
     ]);
@@ -3217,7 +3446,8 @@ function compileViewGraphStagesOwned(
       {
         device: internals.device,
         surfaceSize: { width: surfaceWidth, height: surfaceHeight },
-        reuseResourcesFrom: frameState.compiledFrameGraph?.graph,
+        reuseResourcesFrom: currentDeviceViewGraph(frameState.compiledFrameGraph, deviceScope)
+          ?.graph,
         retainPassLocalTargets: captureLayout !== undefined,
       },
       stockRecording ? 'ordered' : 'deferred',
@@ -3227,7 +3457,6 @@ function compileViewGraphStagesOwned(
     const graphInputs = importStandardGraphInputs(
       builder,
       frameState,
-      camera,
       topology,
       cloudHistoryFormat,
       ssr,
@@ -3239,14 +3468,10 @@ function compileViewGraphStagesOwned(
         'last-known-good',
       );
     }
-    const featureProjection = createRenderFeatureProjectionState();
-    const sharedTextures = importSharedGraphTextures(
+    const { featureProjection, sharedTextures } = createSharedFeatureProjection(
       builder,
       sharedPublication,
-      featureProjection.graphTextures,
-      readSharedFeatureGraph,
     );
-    for (const pass of sharedPublication?.passes ?? []) featureProjection.projected.add(pass);
     const transientSlots = new Map<string, { complete: boolean; names: Set<string> }>();
     let featureShadows:
       | ReturnType<typeof projectRenderFeatureShadows<RenderPipelineFrame>>
@@ -3262,9 +3487,15 @@ function compileViewGraphStagesOwned(
       activePipeline,
       shadowCameraCull,
     });
-    const build = pipelineBuildOf(activePipeline, stockRecording, frameState.gtaoExecutionOverride);
-    const prepareViewGraphBuildArguments = () => {
-      const buildArgs = [
+    const build = pipelineBuildOf(
+      activePipeline,
+      stockRecording,
+      frameState.gtaoExecutionOverride,
+      internals.viewportOutput,
+    );
+    const built = runMaybeProfiled(profileSession, 'graph/build', () =>
+      build.call(
+        activePipeline,
         {
           graph: builder,
           nativeInputs: captureNativeGraphInputs(internals, pipelineState),
@@ -3281,20 +3512,21 @@ function compileViewGraphStagesOwned(
             captureLayout === undefined &&
               (stockRecording
                 ? internals.standardProfile?.diffuseGi?.gather === 'baked'
-                : bakedFieldInput(internals, frameState) !== undefined),
+                : hasBakedField(internals, frameState)),
           ),
           camera: { depthOfField: graphCamera.depthOfField },
           observationCaptureDomains: recordContext(internals).observationCaptureDomains,
           ...graphInputs.value,
           ...(standardLighting === undefined ? {} : { standardLighting }),
           capabilities: internals.device.caps,
+          ...(cloudShadowLayout === undefined
+            ? {}
+            : {
+                cloudShadowLayout,
+                cloudShadowFormat: selectCloudShadowFormat(internals.device.caps),
+              }),
           ...(cloudShadowResolution === undefined ? {} : { cloudShadowResolution }),
-          encodeTransmissionMip: ({ pass, resources, source, format }) => {
-            const sourceView = resources.textureView(source);
-            if (!sourceView.ok) throw sourceView.error;
-            const encoded = encodeMipmapLevel(internals.device, pass, sourceView.value, format);
-            if (!encoded.ok) throw encoded.error;
-          },
+          encodeTransmissionMip: encodeStandardTransmissionMip(internals),
           shadowDepthLayers,
           ...(localShadows === undefined ? {} : { currentShadowViews: localShadows }),
           ...(stockRecording && captureLayout === undefined
@@ -3310,10 +3542,7 @@ function compileViewGraphStagesOwned(
             const projected = currentGpuCamera
               ? currentGpuRaster(
                   builder,
-                  {
-                    ...target,
-                    lateOcclusion: currentCameraLateOcclusion,
-                  },
+                  { ...target, lateOcclusion: currentCameraLateOcclusion },
                   frameState,
                   internals.options?.retainIndirectBundles === true,
                 )
@@ -3371,92 +3600,13 @@ function compileViewGraphStagesOwned(
             surfaceSize: { width: surfaceWidth, height: surfaceHeight },
             reportError: (error) => reportRenderFeatureGraphError(internals, error),
           }),
-          getFeatureGraphTextureView: (name, viewIdentity) =>
-            scopedGraphTextureTarget(featureProjection.graphTextures, name, viewIdentity)?.[1].view,
-          getFeatureGraphTextureFormat: (name, viewIdentity) => {
-            const match = scopedGraphTextureTarget(
-              featureProjection.graphTextures,
-              name,
-              viewIdentity,
-            );
-            return match === undefined ? undefined : (match[0].view?.format ?? match[0].format);
-          },
-          getFeatureGraphTextureBinding: (name, viewIdentity) => {
-            const match = scopedGraphTextureTarget(
-              featureProjection.graphTextures,
-              name,
-              viewIdentity,
-            );
-            if (match === undefined) return undefined;
-            const [target, resolved] = match;
-            const format = target.view?.format ?? target.format;
-            return format === undefined ? undefined : { view: resolved.view, format };
-          },
-          getFeatureGraphTextureBindings: (prefix, viewIdentity, materialSourcesOnly = false) => {
-            const scope = featureScopeKey({ view: viewIdentity });
-            const result = new Map<
-              string,
-              Readonly<{
-                view: GraphTextureView;
-                format: import('@forgeax/engine-rhi').TextureFormat;
-              }>
-            >();
-            for (const [target, resolved] of featureProjection.graphTextures.targets) {
-              const name = target.name;
-              if (
-                resolved.scope !== scope ||
-                !name?.startsWith(prefix) ||
-                (materialSourcesOnly && target.materialSource !== true)
-              )
-                continue;
-              const format = target.view?.format ?? target.format;
-              if (format !== undefined) result.set(name, { view: resolved.view, format });
-            }
-            return result;
-          },
-          getWaterMeshGraphAccesses: () => {
-            const accesses: import('@forgeax/engine-render-graph').GraphAccess[] = [];
-            const visited = new Set<import('@forgeax/engine-rhi').Buffer>();
-            for (const execution of projectedFeaturePlans.value) {
-              if (
-                execution.featureIdentity !== WATER_GPU_MESH_FEATURE ||
-                execution.scope !==
-                  featureScopeKey({ view: renderFeatureViewIdentity(graphCamera) })
-              )
-                continue;
-              for (const pass of execution.passes)
-                for (const buffer of pass.gpuCompute?.dispatches.some(
-                  (dispatch) => dispatch.entryPoint === 'scatter',
-                )
-                  ? (pass.resolvedGpuCompute?.buffers ?? [])
-                  : []) {
-                  if (
-                    visited.has(buffer.buffer) ||
-                    (buffer.access !== 'storage-write' && buffer.access !== 'storage-read-write')
-                  )
-                    continue;
-                  visited.add(buffer.buffer);
-                  const imported = importRenderFeatureGraphBuffer(
-                    builder,
-                    featureProjection.buffers,
-                    buffer.name,
-                    buffer,
-                  );
-                  if (!imported.ok) throw imported.error;
-                  accesses.push({
-                    resource: imported.value,
-                    usage:
-                      (buffer.physicalUsage & GPU_BUFFER_USAGE_INDIRECT) !== 0
-                        ? 'indirect-read'
-                        : 'storage-read',
-                  });
-                }
-            }
-            return accesses;
-          },
+          ...viewFeatureResourceBindings(
+            builder,
+            featureProjection,
+            featureExecutions,
+            viewIdentity,
+          ),
           contributeCubeCaptures: (environmentCube, shadows) => {
-            // Target capture and explicit graph inspection keep their declared resources.
-            // Both stock display lanes borrow the current producer's physical batch.
             const reflectionProbes =
               stockRecording && captureLayout === undefined
                 ? addCurrentReflectionProbeFilters(builder)
@@ -3482,81 +3632,31 @@ function compileViewGraphStagesOwned(
             return recorded.ok ? planarView : recorded;
           },
           hasFeature: (identity) =>
-            projectedFeaturePlans.value.some((execution) => execution.featureIdentity === identity),
+            featureExecutions.some((execution) => execution.featureIdentity === identity),
           afterTonemapOutput: standardAfterTonemapOutput(
             viewExecutions,
             fullscreenFeatureIds,
             graphTopology.surface.storageFormat,
           ),
-          hasFeatureWork: (identity, placement) =>
-            projectedFeaturePlans.value.some(
-              (execution) =>
-                (identity === undefined || execution.featureIdentity === identity) &&
-                execution.passes.length > 0 &&
-                (placement === undefined || (execution.placement ?? 'post') === placement),
-            ),
-          hasFeatureRasterWork: (identity, placement, passName) =>
-            projectedFeaturePlans.value.some(
-              (execution) =>
-                execution.featureIdentity === identity &&
-                execution.passes.some(
-                  (pass) =>
-                    pass.graphics !== undefined &&
-                    (passName === undefined || pass.name === passName),
-                ) &&
-                (placement === undefined || (execution.placement ?? 'post') === placement),
-            ),
-        } satisfies RenderPipelineBuildContext<RenderPipelineFrame>,
+          ...featureWorkPredicates(featureExecutions, true),
+        },
         graphTopology,
-      ] as const;
-      return buildArgs;
-    };
-    const buildArgs = prepareViewGraphBuildArguments();
-    const built =
-      profileSession === undefined
-        ? Reflect.apply(build, activePipeline, buildArgs)
-        : runProfiledRenderPhase(profileSession, 'graph/build', () =>
-            Reflect.apply(build, activePipeline, buildArgs),
-          );
+      ),
+    );
     if (!built.ok) {
       metrics.buildFailures += 1;
       return reject('graph-build-failed', { route: 'registry', error: built.error }, 'topology');
     }
-    const retainViewGraphCaptureTarget = () => {
-      if (typeof captureLayout === 'string') {
-        const captureScope = featureScopeKey({ view: renderFeatureViewIdentity(camera) });
-        const captureTargets = [...featureProjection.graphTextures.targets].filter(
-          ([target, resolved]) => target.name === captureLayout && resolved.scope === captureScope,
-        );
-        const uniqueCaptureTargets = new Map(
-          captureTargets.map(([, resolved]) => [resolved.label, resolved] as const),
-        );
-        if (uniqueCaptureTargets.size === 1) {
-          const captureTarget = uniqueCaptureTargets.values().next().value;
-          if (captureTarget !== undefined) {
-            const retained = builder.addCopyPass(
-              `graph-target-capture-retain:${captureLayout}`,
-              {
-                accesses: [{ resource: captureTarget.view, usage: 'copy-src' }],
-                encodeDirect: () => {},
-              },
-              'transfer',
-            );
-            if (!retained.ok) {
-              metrics.buildFailures += 1;
-              return reject(
-                'graph-build-failed',
-                { route: 'registry', error: retained.error },
-                'topology',
-              );
-            }
-          }
-        }
-      }
-      return undefined;
-    };
-    const captureTargetFailure = retainViewGraphCaptureTarget();
-    if (captureTargetFailure !== undefined) return captureTargetFailure;
+    const targets = bindViewGraphTargets(
+      builder,
+      featureProjection.graphTextures,
+      renderFeatureViewIdentity(camera),
+      captureLayout,
+    );
+    if (!targets.ok) {
+      metrics.buildFailures += 1;
+      return reject('graph-build-failed', { route: 'registry', error: targets.error }, 'topology');
+    }
     metrics.compileAttempts += 1;
     metrics.buildCpuMs += nowMs() - buildStarted;
     metrics.compileCause = {
@@ -3564,23 +3664,16 @@ function compileViewGraphStagesOwned(
       key,
     };
     const compileStarted = nowMs();
-    const compileViewGraphCandidate = () => {
-      let compiled: ReturnType<typeof builder.compile>;
-      try {
-        compiled =
-          profileSession === undefined
-            ? procedure.bindResources()
-            : runProfiledRenderPhase(
-                profileSession,
-                stockRecording ? 'graph/bind-ordered-resources' : 'graph/compile',
-                procedure.bindResources,
-              );
-      } finally {
-        metrics.compileCpuMs += nowMs() - compileStarted;
-      }
-      return compiled;
-    };
-    const compiled = compileViewGraphCandidate();
+    let compiled: ReturnType<typeof procedure.bindResources>;
+    try {
+      compiled = runMaybeProfiled(
+        profileSession,
+        stockRecording ? 'graph/bind-ordered-resources' : 'graph/compile',
+        procedure.bindResources,
+      );
+    } finally {
+      metrics.compileCpuMs += nowMs() - compileStarted;
+    }
     if (!compiled.ok) {
       metrics.compileFailures += 1;
       return reject(
@@ -3592,11 +3685,12 @@ function compileViewGraphStagesOwned(
     const rejectViewGraphPreparationFault = () => {
       if (frameState.gtaoCandidatePreparationFailureGeneration === undefined) return undefined;
       const candidateInfo = compiled.value.inspect();
+      const passNames = candidateInfo.passes.map((pass) => pass.name);
       if (
         consumeGtaoCandidatePreparationFault(
           frameState,
           recordContext(internals).deviceScope.generation,
-          candidateInfo.passes.map((pass) => pass.name),
+          passNames,
         )
       ) {
         const error = new RendererOperationError('graph-build-failed', {
@@ -3609,7 +3703,7 @@ function compileViewGraphStagesOwned(
               phase: 'post-allocation-before-promotion',
               deviceGeneration: recordContext(internals).deviceScope.generation,
               candidateGeneration: candidateInfo.generation,
-              passNames: Object.freeze(candidateInfo.passes.map((pass) => pass.name)),
+              passNames: Object.freeze(passNames),
               resourceAllocation: candidateInfo.resourceAllocation,
             },
           },
@@ -3632,8 +3726,6 @@ function compileViewGraphStagesOwned(
       featurePlans,
       compiled.value,
     );
-    // Decorate the new graph object; adoption publishes it.
-    installScenePasses(builder, compiled.value);
     metrics.compileSuccesses += 1;
     // No new lease means the installed imports remain current, not a second
     // resource transition back to an empty key on the following frame.
@@ -3642,14 +3734,13 @@ function compileViewGraphStagesOwned(
       kind: 'compiled',
       graph: compiled.value,
       installed: installedFrameGraphOf(
+        deviceScope,
         builder,
         compiled.value,
         key,
         topology,
         captureLayout,
-        frameState.graphGeneration + 1,
-        topologyCandidate?.preparedResourceKey ??
-          frameState.compiledFrameGraph?.preparedResourceKey,
+        preparedResourceKey,
         stockRecording,
         prepareGpuDrivenPipelines,
         prepareGpuDrivenSource,
@@ -3660,21 +3751,14 @@ function compileViewGraphStagesOwned(
               ? 0
               : shadow.directional.cascadeCount
             : shadowProjection.count,
-        new Map(
-          [...featureProjection.graphTextures.targets].flatMap(([target, resolved]) => {
-            const name = target.name;
-            return name !== undefined &&
-              resolved.scope === featureScopeKey({ view: renderFeatureViewIdentity(camera) })
-              ? [[name, resolved.label] as const]
-              : [];
-          }),
-        ),
+        targets.value,
         internals.standardProfile?.configurationRevision,
         {
           atmosphereTransport: stockRecording ? atmosphereTransportOf(topology) : undefined,
           forwardDirectionalShadow: stockRecording ? topology.forwardDirectionalShadow : undefined,
           forwardShadowCoverage: stockRecording ? passPlan.forwardShadowCoverage : undefined,
         },
+        standardLightingDeclaration(standardLighting),
       ),
       effects: effects({ ...accepted, gpuReplacement }),
     };
@@ -3697,22 +3781,7 @@ export function prepareTargetCaptureRecording(
   scenePasses?: CaptureScenePasses,
 ): CaptureRecording {
   const profileSession = activeRenderProfileSession(internals);
-  if (profileSession === undefined)
-    return prepareTargetCaptureRecordingOwned(
-      internals,
-      frameState,
-      viewport,
-      lights,
-      shadowMapSize,
-      state,
-      lighting,
-      probe,
-      terrainReceivers,
-      sharedShadows,
-      undefined,
-      scenePasses,
-    );
-  return runProfiledRenderPhase(profileSession, 'capture/prepare', () =>
+  return runMaybeProfiled(profileSession, 'capture/prepare', () =>
     prepareTargetCaptureRecordingOwned(
       internals,
       frameState,
@@ -3777,220 +3846,76 @@ function prepareTargetCaptureRecordingOwned(
     false,
     lights.directional?.perPixelAtmosphereTransmittance,
   );
-  const buffers = importStandardClusterBuffers(
-    graph,
-    lighting,
-    !internals.device.caps.storageBuffer &&
-      atmosphere.atmosphere === true &&
-      atmosphere.atmosphereBackgroundOnly !== true
-      ? { atmosphere: true }
-      : undefined,
+  const buffers = unwrapRhi(
+    importStandardClusterBuffers(
+      graph,
+      lighting,
+      !internals.device.caps.storageBuffer &&
+        atmosphere.atmosphere === true &&
+        atmosphere.atmosphereBackgroundOnly !== true
+        ? { atmosphere: true }
+        : undefined,
+    ),
   );
-  if (!buffers.ok) throw buffers.error;
-  if (buffers.value !== null) {
-    const membership = addStandardClusterMembershipPass(graph, lighting, buffers.value);
-    if (!membership.ok) throw membership.error;
-  }
+  if (buffers !== null) unwrapRhi(addStandardClusterMembershipPass(graph, lighting, buffers));
   // A planar mirror records with the display view's lights and samples the
   // shadows that view rastered this frame.
-  const shadows =
+  const shadows = unwrapRhi(
     sharedShadows === undefined
       ? addTypedShadowPasses(graph, { shadow: shadow.value })
-      : importSharedShadowTargets(graph, { shadow: shadow.value }, sharedShadows);
-  if (!shadows.ok) throw shadows.error;
+      : importSharedShadowTargets(graph, { shadow: shadow.value }, sharedShadows),
+  );
   const targets =
     probe === undefined
       ? addTargetCaptureGraphPasses(
           graph,
           state,
           {
-            shadows: shadows.value,
-            clusters: buffers.value,
-            accesses: buffers.value === null ? [] : standardClusterReadAccesses(buffers.value),
+            shadows,
+            clusters: buffers,
+            accesses: buffers === null ? [] : standardClusterReadAccesses(buffers),
           },
           undefined,
-          ({ pass, resources, source, format }) => {
-            const sourceView = resources.textureView(source);
-            if (!sourceView.ok) throw sourceView.error;
-            const encoded = encodeMipmapLevel(internals.device, pass, sourceView.value, format);
-            if (!encoded.ok) throw encoded.error;
-          },
+          encodeStandardTransmissionMip(internals),
           scenePasses,
         )
       : addReflectionProbeGraphPasses(
           graph,
           { work: [probe] },
           undefined,
-          shadows.value,
-          buffers.value,
+          shadows,
+          buffers,
           scenePasses,
         );
   if (!targets.ok) throw targets.error;
-  const compiled =
-    profileSession === undefined
-      ? procedure.bindResources()
-      : runProfiledRenderPhase(
-          profileSession,
-          'graph/bind-ordered-resources',
-          procedure.bindResources,
-        );
-  if (!compiled.ok) throw compiled.error;
-  installScenePasses(graph, compiled.value);
-  return compiled.value;
-}
-
-function featurePlanTraceDetails(
-  internals: RenderSystemInternals,
-  plans: readonly RenderFeaturePlannedFrame[],
-): FeatureGraphConformanceEvent['details'] {
-  const trace = recordContext(internals).featureGraphConformanceTrace;
-  if (trace === undefined) return {};
-  const plan = plans.find((candidate) => candidate.featureIdentity === trace.featureIdentity);
-  const execution = plan === undefined ? undefined : getRenderFeaturePlanExecutionProjection(plan);
-  const passes = execution?.passes ?? [];
-  return {
-    targetPlanPresent: plan !== undefined,
-    planCount: plans.length,
-    scope: plan === undefined ? null : featureScopeKey(plan.scope),
-    generation: plan?.generation ?? null,
-    placement: plan?.placement ?? 'post',
-    signature: plan?.signature ?? null,
-    passNames: passes.map((pass) => pass.name),
-    resolvedDispatchCount: passes.reduce(
-      (count, pass) => count + (pass.resolvedGpuCompute?.dispatches.length ?? 0),
-      0,
-    ),
-  };
-}
-
-function traceFeatureGraphEvent(
-  internals: RenderSystemInternals,
-  recordFrameNumber: number,
-  stage: FeatureGraphConformanceEvent['stage'],
-  details: FeatureGraphConformanceEvent['details'],
-): void {
-  const trace = recordContext(internals).featureGraphConformanceTrace;
-  if (trace === undefined) return;
-  recordFeatureGraphConformanceEvent(trace, {
-    recordFrameNumber,
-    featureIdentity: trace.featureIdentity,
-    stage,
-    details,
-  });
-}
-
-function traceGraphPasses(
-  internals: RenderSystemInternals,
-  recordFrameNumber: number,
-  path: string,
-  graph: CompiledRenderGraph<RenderPipelineFrame>,
-  targetFeaturePlanPresent: boolean,
-): void {
-  const trace = recordContext(internals).featureGraphConformanceTrace;
-  if (trace === undefined) return;
-  const inspection = graph.inspect();
-  recordFeatureGraphConformanceEvent(trace, {
-    recordFrameNumber,
-    featureIdentity: trace.featureIdentity,
-    stage: 'graph-passes',
-    details: {
-      path,
-      passNames: inspection.passes.map((pass) => pass.name),
-      graphGeneration: inspection.generation,
-      targetFeaturePlanPresent,
-    },
-  });
-}
-
-function traceCandidateLifecycle(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-  candidate: RenderFeatureGraphCandidate | undefined,
-  disposition: string,
-): void {
-  const trace = recordContext(internals).featureGraphConformanceTrace;
-  if (trace === undefined) return;
-  const plan = candidate?.plans.find((row) => row.featureIdentity === trace.featureIdentity);
-  const execution = plan === undefined ? undefined : getRenderFeaturePlanExecutionProjection(plan);
-  recordFeatureGraphConformanceEvent(trace, {
-    recordFrameNumber: frameState.frameNumber,
-    featureIdentity: trace.featureIdentity,
-    stage: 'candidate-lifecycle',
-    details: {
-      disposition,
-      candidatePresent: candidate !== undefined,
-      targetPlanPresent: plan !== undefined,
-      scope: plan === undefined ? null : featureScopeKey(plan.scope),
-      passNames: execution?.passes.map((pass) => pass.name) ?? [],
-    },
-  });
-}
-
-function traceGraphDecision(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-  path: string,
-  candidate: RenderFeatureGraphCandidate | undefined,
-  graph?: CompiledRenderGraph<RenderPipelineFrame> | null,
-): void {
-  const trace = recordContext(internals).featureGraphConformanceTrace;
-  if (trace === undefined) return;
-  const plans = featurePlansOf(internals, candidate);
-  const targetPlanPresent = plans.some((plan) => plan.featureIdentity === trace.featureIdentity);
-  recordFeatureGraphConformanceEvent(trace, {
-    recordFrameNumber: frameState.frameNumber,
-    featureIdentity: trace.featureIdentity,
-    stage: 'graph-decision',
-    details: {
-      path,
-      candidatePresent: candidate !== undefined,
-      targetPlanPresent,
-      graphGeneration: graph?.inspect().generation ?? null,
-      passNames: graph?.inspect().passes.map((pass) => pass.name) ?? [],
-    },
-  });
-}
-
-function traceFeaturePlanInput(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-  candidate: RenderFeatureGraphCandidate | undefined,
-  plans: readonly RenderFeaturePlannedFrame[],
-): void {
-  traceFeatureGraphEvent(internals, frameState.frameNumber, 'typed-plan-input', {
-    source: candidate === undefined ? 'accepted-feature-host-state' : 'frame-candidate',
-    candidatePresent: candidate !== undefined,
-    ...featurePlanTraceDetails(internals, plans),
-  });
-}
-
-function traceCompiledFeatureGraph(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-  candidate: RenderFeatureGraphCandidate | undefined,
-  plans: readonly RenderFeaturePlannedFrame[],
-  graph: CompiledRenderGraph<RenderPipelineFrame>,
-): void {
-  traceCandidateLifecycle(internals, frameState, candidate, 'compiled-pending-adoption');
-  traceGraphDecision(internals, frameState, 'render-graph-compiled', candidate, graph);
-  traceGraphPasses(
-    internals,
-    frameState.frameNumber,
-    'compiled',
-    graph,
-    plans.some(
-      (plan) =>
-        plan.featureIdentity ===
-        recordContext(internals).featureGraphConformanceTrace?.featureIdentity,
-    ),
+  const compiled = unwrapRhi(
+    runMaybeProfiled(profileSession, 'graph/bind-ordered-resources', procedure.bindResources),
   );
+  installScenePasses(graph, compiled);
+  return compiled;
+}
+
+function admitStandardAoConfig(
+  internals: RenderSystemInternals,
+  pipelineState: PipelineState,
+  config: RenderPipelineTopology['config'],
+): RenderPipelineTopology['config'] {
+  const ao = config?.ambientOcclusion;
+  const available =
+    hasScreenAoPrograms(pipelineState, internals.depthPyramidShaders) &&
+    recordContext(internals).captureView === undefined;
+  return available || !ssaoUsesLighting(ao)
+    ? config
+    : { ...config, ambientOcclusion: { ...ao, enabled: false } };
 }
 
 function admitStandardGraphTopology(
-  input: Pick<
-    Parameters<typeof standardAoUnavailableForGraph>[0],
-    'internals' | 'frameState' | 'camera' | 'stockRecording'
-  >,
+  input: {
+    readonly internals: RenderSystemInternals;
+    readonly frameState: RenderFrameState;
+    readonly camera: CameraSnapshot;
+    readonly stockRecording: boolean;
+  },
   result: Result<RenderPipelineTopology, RhiError>,
 ): Result<
   RenderPipelineTopology,
@@ -4007,11 +3932,25 @@ function admitStandardGraphTopology(
       fallback:
         result.error.code === 'rhi-texture-format-capability-unavailable' ? 'none' : 'topology',
     });
-  const error = standardAoUnavailableForGraph({
-    ...input,
-    topology: result.value,
-    deviceGeneration: recordContext(input.internals).deviceScope.generation,
-  });
+  const topology = result.value;
+  const error =
+    !input.stockRecording ||
+    topology.clearOnly ||
+    topology.standardProfile?.renderPath === 'forward' ||
+    !ssaoUsesLighting(topology.config?.ambientOcclusion)
+      ? undefined
+      : standardAoSceneDataUnavailable({
+          admission: input.frameState.standardSceneSurfaceAdmission,
+          viewIdentity: renderFeatureViewIdentity(input.camera),
+          generation: recordContext(input.internals).featureHost?.preparedGeneration ?? 0,
+          deviceGeneration: recordContext(input.internals).deviceScope.generation,
+          renderPath: topology.standardProfile?.renderPath,
+          fallbackLane: topology.lane.storageBuffer
+            ? 'clustered'
+            : input.internals.device.caps.backendKind === 'wgpu-webgl2'
+              ? 'cpu-webgl2'
+              : 'direct',
+        });
   if (error !== undefined) {
     traceGraphDecision(input.internals, input.frameState, 'ao-unavailable', undefined);
     return err({ code: 'ao-unavailable', error, fallback: 'none' });
@@ -4022,23 +3961,14 @@ function admitStandardGraphTopology(
 import {
   addReflectionProbeGraphPasses,
   importCloudHistoryTargets,
-  importSsrSceneColorHistoryTarget,
-  importSsrSceneColorOutput,
+  importSsrSceneColorTargets,
   importTemporalHistoryTargets,
   importWaterSsrInputParams,
   isMotionBlurTemporalDemand,
   type ReflectionProbeGraphWork,
 } from './frame-graph-history';
 
-export {
-  type CompiledFrameHooks,
-  type EncodedFrameGraph,
-  type FrameGraphEncodeOutcome,
-  getRenderFeatureGraphState,
-  recordCompiledFrameGraph,
-  recordGraphDeviceGeneration,
-  settleEncodedFrameGraph,
-} from './compiled-frame-recording';
+export * from './compiled-frame-recording';
 export {
   addReflectionProbeGraphPasses,
   boundedReflectionProbeFilterWork,

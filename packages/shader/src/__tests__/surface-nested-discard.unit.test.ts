@@ -73,7 +73,6 @@ const ALLOWED_NESTED_DISCARD: Readonly<Record<string, string>> = {
   'alpha-hash.wgsl:applyAlphaHash': PROVEN_KEEPS_PIXELS,
   'alpha-hash.wgsl:alphaCoverage': PROVEN_KEEPS_PIXELS,
   'default-standard-pbr.wgsl:alphaTestSurface': PROVEN_KEEPS_PIXELS,
-  'default-standard-pbr-skin.wgsl:alphaTestSurface': PROVEN_KEEPS_PIXELS,
   'shadow_caster.wgsl:alphaTestShadowSurface': PROVEN_KEEPS_PIXELS,
   'standard-surface.wgsl:alphaTest': NOT_YET_PROBED,
   'clipping.wgsl:applyLocalClipping': NOT_YET_PROBED,

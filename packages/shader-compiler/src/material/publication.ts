@@ -168,6 +168,10 @@ export function rayMaterialProgram(
   };
 }
 
+function materialDomainFields(material: MaterialAsset) {
+  return material.domain === undefined ? {} : { domain: material.domain };
+}
+
 export function cookedRecord(
   input: MaterialPublicationInput,
   resolved: MaterialAsset,
@@ -177,12 +181,14 @@ export function cookedRecord(
   inputFingerprint: string,
   layerPlanIdentity: string,
 ): CookedMaterialRecord {
+  const domain = materialDomainFields(resolved);
   const artifactDigest = createMaterialProgramSetDigest(programs, resolved.passes ?? []);
   const materialSpecializationKey = artifactDigest;
   const materialContractDigest = publicationDigest(
     JSON.stringify({
       parameters: resolved.parameters ?? [],
       layerPlanIdentity,
+      ...domain,
       surface: resolved.surface ?? null,
       staticSwitches: resolved.staticSwitches ?? null,
     }),
@@ -250,6 +256,7 @@ export function cookedRecord(
       passes: resolved.passes ?? [],
       parameters: resolved.parameters ?? [],
       values: resolved.values ?? {},
+      ...domain,
       ...(resolved.surface === undefined ? {} : { surface: resolved.surface }),
       ...(resolved.staticSwitches === undefined ? {} : { staticSwitches: resolved.staticSwitches }),
     },

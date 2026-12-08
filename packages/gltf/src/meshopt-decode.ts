@@ -1,12 +1,11 @@
 import type { BufferViewJson } from './accessor/decode-accessor.js';
 import {
-  err,
   GLTF_MESHOPT_FILTERS,
   GLTF_MESHOPT_MODES,
   type GltfError,
   type GltfMeshoptFilter,
   type GltfMeshoptMode,
-  gltfErr,
+  gltfFailure,
   ok,
   type Result,
 } from './errors.js';
@@ -49,27 +48,21 @@ function viewBytes(
 ): Uint8Array | undefined {
   const buffer = buffers[view.buffer];
   const offset = view.byteOffset ?? 0;
-  if (
-    buffer === undefined ||
+  return buffer === undefined ||
     view.byteLength <= 0 ||
     offset < 0 ||
     offset + view.byteLength > buffer.length
-  ) {
-    return undefined;
-  }
-  return buffer.subarray(offset, offset + view.byteLength);
+    ? undefined
+    : buffer.subarray(offset, offset + view.byteLength);
 }
 
+const isPositiveInt = (n: number) => Number.isInteger(n) && n > 0;
 function validMode(mode: string): mode is GltfMeshoptMode {
   return GLTF_MESHOPT_MODES.some((candidate) => candidate === mode);
 }
 
 function validFilter(filter: string): filter is GltfMeshoptFilter {
   return GLTF_MESHOPT_FILTERS.some((candidate) => candidate === filter);
-}
-
-function filterAllowed(mode: GltfMeshoptMode, filter: GltfMeshoptFilter): boolean {
-  return mode === 'ATTRIBUTES' || filter === 'NONE';
 }
 
 /**
@@ -85,47 +78,44 @@ export async function projectMeshoptBufferViews(
 ): Promise<Result<MeshoptProjection, GltfError>> {
   const buffers = [...inputBuffers];
   const bufferViews = inputViews.map((view) => ({ ...view }));
+  const required = extensionsRequired.includes('EXT_meshopt_compression');
   let decodedCount = 0;
 
   for (let index = 0; index < bufferViews.length; index++) {
     const view = bufferViews[index];
-    if (view === undefined) continue;
-    const extension = view.extensions?.EXT_meshopt_compression;
-    if (extension === undefined) continue;
+    const extension = view?.extensions?.EXT_meshopt_compression;
+    if (view === undefined || extension === undefined) continue;
 
     const filter = extension.filter ?? 'NONE';
+    const safeMode: GltfMeshoptMode = validMode(extension.mode) ? extension.mode : 'ATTRIBUTES';
+    const safeFilter: GltfMeshoptFilter = validFilter(filter) ? filter : 'NONE';
+    const decodeFail = (actual: string) =>
+      gltfFailure('gltf-meshopt-decode-failed', {
+        bufferView: index,
+        actual,
+        mode: safeMode,
+        filter: safeFilter,
+      });
+
     if (
       !validMode(extension.mode) ||
       !validFilter(filter) ||
-      !filterAllowed(extension.mode, filter) ||
-      !Number.isInteger(extension.byteStride) ||
-      extension.byteStride <= 0 ||
-      !Number.isInteger(extension.count) ||
-      extension.count <= 0 ||
-      !Number.isInteger(extension.byteLength) ||
-      extension.byteLength <= 0
+      (extension.mode !== 'ATTRIBUTES' && filter !== 'NONE') ||
+      !isPositiveInt(extension.byteStride) ||
+      !isPositiveInt(extension.count) ||
+      !isPositiveInt(extension.byteLength)
     ) {
-      return err(
-        gltfErr('gltf-meshopt-decode-failed', {
-          bufferView: index,
-          actual: 'invalid mode/filter/stride/count/byteLength',
-          mode: validMode(extension.mode) ? extension.mode : 'ATTRIBUTES',
-          filter: validFilter(filter) ? filter : 'NONE',
-        }),
-      );
+      return decodeFail('invalid mode/filter/stride/count/byteLength');
     }
 
     const fallback = viewBytes(view, buffers);
-    const required = extensionsRequired.includes('EXT_meshopt_compression');
-    if (capability === undefined && !required && fallback !== undefined) continue;
     if (capability === undefined) {
-      return err(
-        gltfErr('gltf-meshopt-decoder-required', {
-          bufferView: index,
-          actual: required ? 'required' : 'compressed-only',
-          hasCoreFallback: fallback !== undefined,
-        }),
-      );
+      if (!required && fallback !== undefined) continue;
+      return gltfFailure('gltf-meshopt-decoder-required', {
+        bufferView: index,
+        actual: required ? 'required' : 'compressed-only',
+        hasCoreFallback: fallback !== undefined,
+      });
     }
 
     const compressedBuffer = buffers[extension.buffer];
@@ -136,14 +126,7 @@ export async function projectMeshoptBufferViews(
       compressedOffset < 0 ||
       compressedOffset + extension.byteLength > compressedBuffer.length
     ) {
-      return err(
-        gltfErr('gltf-meshopt-decode-failed', {
-          bufferView: index,
-          actual: 'compressed range out of bounds',
-          mode: extension.mode,
-          filter,
-        }),
-      );
+      return decodeFail('compressed range out of bounds');
     }
 
     let decoded: Uint8Array;
@@ -159,37 +142,26 @@ export async function projectMeshoptBufferViews(
         filter,
       });
     } catch (cause) {
-      return err(
-        gltfErr('gltf-meshopt-decode-failed', {
-          bufferView: index,
-          actual: `decoder rejected compressed range: ${cause instanceof Error ? cause.message : String(cause)}`,
-          mode: extension.mode,
-          filter,
-        }),
+      return decodeFail(
+        `decoder rejected compressed range: ${cause instanceof Error ? cause.message : String(cause)}`,
       );
     }
 
     const expectedLength = extension.count * extension.byteStride;
     if (!(decoded instanceof Uint8Array) || decoded.byteLength !== expectedLength) {
-      return err(
-        gltfErr('gltf-meshopt-decode-failed', {
-          bufferView: index,
-          actual: `decoded byteLength=${decoded?.byteLength ?? 'invalid'}, expected=${expectedLength}`,
-          mode: extension.mode,
-          filter,
-        }),
+      return decodeFail(
+        `decoded byteLength=${decoded?.byteLength ?? 'invalid'}, expected=${expectedLength}`,
       );
     }
 
-    const decodedBufferIndex = buffers.length;
-    buffers.push(decoded);
     const { extensions: _extensions, ...plainView } = view;
     bufferViews[index] = {
       ...plainView,
-      buffer: decodedBufferIndex,
+      buffer: buffers.length,
       byteOffset: 0,
       byteLength: expectedLength,
     };
+    buffers.push(decoded);
     decodedCount++;
   }
 

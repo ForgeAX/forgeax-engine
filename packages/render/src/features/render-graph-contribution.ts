@@ -7,6 +7,7 @@ import type {
 } from '@forgeax/engine-render-graph';
 import type { Buffer } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { addDeformationTextureGraph } from '../deformation/texture-graph';
 import { type RenderError, RenderFeatureStageFailedError } from '../errors/render';
 import {
   createRenderFeatureGraphTextureTargets,
@@ -33,6 +34,19 @@ export function createRenderFeatureProjectionState() {
     graphTextures: createRenderFeatureGraphTextureTargets(),
     projected: new Set<RenderFeaturePlanExecutionPass>(),
   };
+}
+
+function hasPreparedGraphics(
+  pass: RenderFeaturePlanExecutionPass,
+): pass is RenderFeaturePlanExecutionPass &
+  Required<
+    Pick<RenderFeaturePlanExecutionPass, 'graphics' | 'graphicsState' | 'resolvedGraphics'>
+  > {
+  return (
+    pass.graphics !== undefined &&
+    pass.graphicsState !== undefined &&
+    pass.resolvedGraphics !== undefined
+  );
 }
 
 function writesBuffer(access: GraphBufferAccess): boolean {
@@ -85,6 +99,21 @@ function collectShadowGraphicsAccesses(
   return ok(undefined);
 }
 
+function planStageError(
+  execution: Pick<RenderFeaturePlanExecution, 'featureIdentity' | 'order'>,
+  cause?: unknown,
+) {
+  return err(
+    new RenderFeatureStageFailedError(
+      execution.featureIdentity,
+      execution.order,
+      'plan',
+      'next-frame',
+      cause,
+    ),
+  );
+}
+
 function matchesFeaturePlacement(
   execution: RenderFeaturePlanExecution,
   placement: RenderFeaturePlacement | undefined,
@@ -99,23 +128,17 @@ export function projectRenderFeatureShadows<FrameCtx extends RenderGraphFrame>(
 ): Result<RenderFeatureShadowDraws<FrameCtx> | undefined, RenderGraphError | RenderError> {
   if (!executions.some((execution) => execution.passes.some((pass) => pass.shadowCaster)))
     return ok(undefined);
-  const projectShadowTemporalWork = () => {
-    if (
-      executions.some((execution) => execution.passes.some((pass) => pass.temporal !== undefined))
-    ) {
-      const temporal = projectRenderFeaturePlans(builder, executions, {
-        resolveTarget: () => undefined,
-        placement: 'scene',
-        passNames: new Set(),
-        state,
-      });
-      if (!temporal.ok) return temporal;
-    }
-
-    return undefined;
-  };
-  const temporalFailure = projectShadowTemporalWork();
-  if (temporalFailure !== undefined) return temporalFailure;
+  if (
+    executions.some((execution) => execution.passes.some((pass) => pass.temporal !== undefined))
+  ) {
+    const temporal = projectRenderFeaturePlans(builder, executions, {
+      resolveTarget: () => undefined,
+      placement: 'scene',
+      passNames: new Set(),
+      state,
+    });
+    if (!temporal.ok) return temporal;
+  }
   const compute = new RenderFeatureComputeGraphProjection(builder, state.buffers);
   const raster = new RenderFeatureRasterGraphProjection(
     builder,
@@ -135,19 +158,7 @@ export function projectRenderFeatureShadows<FrameCtx extends RenderGraphFrame>(
       const accessed = collectShadowGraphicsAccesses(execution, pass, deferredAccesses);
       if (!accessed.ok) return accessed;
       if (pass.shadowCaster) {
-        if (
-          pass.graphics === undefined ||
-          pass.graphicsState === undefined ||
-          pass.resolvedGraphics === undefined
-        )
-          return err(
-            new RenderFeatureStageFailedError(
-              execution.featureIdentity,
-              execution.order,
-              'plan',
-              'next-frame',
-            ),
-          );
+        if (!hasPreparedGraphics(pass)) return planStageError(execution);
         const prepared = raster.prepareShadowDraws(
           pass.name,
           execution.featureIdentity,
@@ -194,18 +205,7 @@ export function projectRenderFeatureShadows<FrameCtx extends RenderGraphFrame>(
         );
       };
       if (canRunEarly(pass)) {
-        let end = index + 1;
-        while (execution.submission !== 'atomic' && end < execution.passes.length) {
-          const next = execution.passes[end];
-          if (
-            next === undefined ||
-            next.shadowCaster ||
-            next.graphics !== undefined ||
-            !canRunEarly(next)
-          )
-            break;
-          end++;
-        }
+        const end = computeGroupEnd(execution, index, state.projected, undefined, canRunEarly);
         const group = execution.passes.slice(index, end);
         const added = compute.addPasses(group, execution.scope);
         if (!added.ok) return added;
@@ -225,6 +225,70 @@ export function projectRenderFeatureShadows<FrameCtx extends RenderGraphFrame>(
       for (const draw of draws) draw.encode(pass, frame, resources, view);
     },
   });
+}
+
+function computeGroupEnd(
+  execution: RenderFeaturePlanExecution,
+  index: number,
+  projected: ReadonlySet<RenderFeaturePlanExecutionPass>,
+  passNames?: ReadonlySet<string>,
+  canHoist?: (pass: RenderFeaturePlanExecutionPass) => boolean,
+): number {
+  let end = index + 1;
+  while (execution.submission !== 'atomic' && end < execution.passes.length) {
+    const next = execution.passes[end];
+    if (next === undefined || next.shadowCaster || next.graphics !== undefined) break;
+    // Shadow hoisting tests physical hazards. Ordinary projection admits remaining named native passes.
+    if (canHoist !== undefined) {
+      if (!canHoist(next)) break;
+    } else if (
+      (next.resolvedGpuCompute === undefined && next.resolvedGpuCopies === undefined) ||
+      projected.has(next) ||
+      (passNames !== undefined && !passNames.has(next.name))
+    )
+      break;
+    end++;
+  }
+  return end;
+}
+
+function projectTemporalStages<FrameCtx extends RenderGraphFrame>(
+  builder: RenderGraphBuilder<FrameCtx>,
+  executions: readonly RenderFeaturePlanExecution[],
+  state: ReturnType<typeof createRenderFeatureProjectionState>,
+  compute: RenderFeatureComputeGraphProjection<FrameCtx>,
+): Result<never, RenderGraphError | RenderError> | undefined {
+  const temporal = executions.flatMap((execution) =>
+    execution.passes.flatMap((pass) =>
+      pass.temporal === undefined || state.projected.has(pass)
+        ? []
+        : [{ execution, pass, stage: pass.temporal }],
+    ),
+  );
+  temporal.sort((a, b) => compareRenderFeatureTemporalStage(a.stage, b.stage));
+  const produced = new Set<string>();
+  for (const { execution, pass, stage } of temporal) {
+    const key = JSON.stringify([stage.timeline, stage.epoch, stage.tick]);
+    if (stage.phase === 'consumer' && !produced.has(key))
+      return planStageError(
+        execution,
+        new Error('Temporal consumer has no matching producer tick'),
+      );
+    if (stage.phase === 'producer') produced.add(key);
+    if (pass.resolvedGpuCopies !== undefined) {
+      const added = projectRenderFeatureCopies(builder, state.buffers, pass, execution.scope);
+      if (!added.ok) return added;
+    } else if (pass.resolvedGpuCompute !== undefined) {
+      const added = compute.addPasses([pass], execution.scope);
+      if (!added.ok) return added;
+    } else
+      return planStageError(
+        execution,
+        new Error('Temporal stages require native compute/copy work'),
+      );
+    state.projected.add(pass);
+  }
+  return undefined;
 }
 
 /** Project the host-owned plan execution directly into the one typed graph. */
@@ -274,71 +338,33 @@ export function projectRenderFeaturePlans<FrameCtx extends RenderGraphFrame>(
   // Temporal work from all registered features is admitted together before
   // constructing SSA versions, so a reused water texture represents tick N
   // until its consumer has executed, then advances to tick N+1.
-  const projectTemporalWork = () => {
-    if (options.placement === undefined || options.placement === 'scene') {
-      const temporal = executions.flatMap((execution) =>
-        execution.passes.flatMap((pass) =>
-          pass.temporal === undefined || state.projected.has(pass)
-            ? []
-            : [{ execution, pass, stage: pass.temporal }],
-        ),
-      );
-      temporal.sort((a, b) => compareRenderFeatureTemporalStage(a.stage, b.stage));
-      const produced = new Set<string>();
-      for (const { execution, pass, stage } of temporal) {
-        const key = JSON.stringify([stage.timeline, stage.epoch, stage.tick]);
-        if (stage.phase === 'consumer' && !produced.has(key))
-          return err(
-            new RenderFeatureStageFailedError(
-              execution.featureIdentity,
-              execution.order,
-              'plan',
-              'next-frame',
-              new Error('Temporal consumer has no matching producer tick'),
-            ),
-          );
-        if (stage.phase === 'producer') produced.add(key);
-        if (pass.resolvedGpuCopies !== undefined) {
-          const added = projectRenderFeatureCopies(builder, buffers, pass, execution.scope);
-          if (!added.ok) return added;
-        } else if (pass.resolvedGpuCompute !== undefined) {
-          const added = compute.addPasses([pass], execution.scope);
-          if (!added.ok) return added;
-        } else
-          return err(
-            new RenderFeatureStageFailedError(
-              execution.featureIdentity,
-              execution.order,
-              'plan',
-              'next-frame',
-              new Error('Temporal stages require native compute/copy work'),
-            ),
-          );
-        state.projected.add(pass);
-      }
-    }
-
-    return undefined;
-  };
-  const temporalFailure = projectTemporalWork();
-  if (temporalFailure !== undefined) return temporalFailure;
+  if (options.placement === undefined || options.placement === 'scene') {
+    const failure = projectTemporalStages(builder, executions, state, compute);
+    if (failure !== undefined) return failure;
+  }
 
   for (const execution of executions) {
     if (!matchesFeaturePlacement(execution, options.placement)) continue;
     for (let index = 0; index < execution.passes.length; index++) {
-      const pass = execution.passes[index];
+      const pass = pendingProjectionPass(
+        execution.passes[index],
+        state.projected,
+        options.passNames,
+      );
       if (pass === undefined) continue;
-      if (state.projected.has(pass)) continue;
-      if (!selectedProjectionPass(pass, options.passNames)) continue;
-      if (pass.shadowCaster)
-        return err(
-          new RenderFeatureStageFailedError(
-            execution.featureIdentity,
-            execution.order,
-            'plan',
-            'next-frame',
-          ),
+      if (pass.shadowCaster) return planStageError(execution);
+      if (pass.deformationTexture !== undefined) {
+        const added = addDeformationTextureGraph(
+          builder,
+          buffers,
+          pass,
+          pass.deformationTexture,
+          execution.scope,
         );
+        if (!added.ok) return added;
+        state.projected.add(pass);
+        continue;
+      }
       if (pass.resolvedGpuCopies !== undefined) {
         const added = projectRenderFeatureCopies(
           builder,
@@ -353,24 +379,7 @@ export function projectRenderFeaturePlans<FrameCtx extends RenderGraphFrame>(
         continue;
       }
       if (pass.resolvedGpuCompute !== undefined) {
-        const resolveComputePassGroupEnd = () => {
-          let end = index + 1;
-          while (execution.submission !== 'atomic' && end < execution.passes.length) {
-            const next = execution.passes[end];
-            if (
-              next === undefined ||
-              next.shadowCaster ||
-              next.graphics !== undefined ||
-              (next.resolvedGpuCompute === undefined && next.resolvedGpuCopies === undefined) ||
-              state.projected.has(next) ||
-              (options.passNames !== undefined && !options.passNames.has(next.name))
-            )
-              break;
-            end++;
-          }
-          return end;
-        };
-        const end = resolveComputePassGroupEnd();
+        const end = computeGroupEnd(execution, index, state.projected, options.passNames);
         const group = execution.passes.slice(index, end);
         const added = compute.addPasses(group, execution.scope);
         if (!added.ok) return added;
@@ -378,11 +387,7 @@ export function projectRenderFeaturePlans<FrameCtx extends RenderGraphFrame>(
         index = end - 1;
         continue;
       }
-      if (
-        pass.graphics !== undefined &&
-        pass.graphicsState !== undefined &&
-        pass.resolvedGraphics !== undefined
-      ) {
+      if (hasPreparedGraphics(pass)) {
         const added = raster.addPass(
           pass.name,
           execution.featureIdentity,
@@ -398,14 +403,7 @@ export function projectRenderFeaturePlans<FrameCtx extends RenderGraphFrame>(
         state.projected.add(pass);
         continue;
       }
-      return err(
-        new RenderFeatureStageFailedError(
-          execution.featureIdentity,
-          execution.order,
-          'plan',
-          'next-frame',
-        ),
-      );
+      return planStageError(execution);
     }
   }
   return ok(undefined);
@@ -421,6 +419,9 @@ function selectedProjectionPass(
 function pendingProjectionPass(
   pass: RenderFeaturePlanExecutionPass | undefined,
   projected: ReadonlySet<RenderFeaturePlanExecutionPass>,
+  names?: ReadonlySet<string>,
 ): RenderFeaturePlanExecutionPass | undefined {
-  return pass === undefined || projected.has(pass) ? undefined : pass;
+  return pass === undefined || projected.has(pass) || !selectedProjectionPass(pass, names)
+    ? undefined
+    : pass;
 }

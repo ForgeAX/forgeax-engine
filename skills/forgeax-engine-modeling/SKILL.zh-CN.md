@@ -92,7 +92,7 @@ export default definePack({
 
 **运动。** 不通过旋转网格面制作动画。将部件绑定到 `rig`，给关节设置限制并为路径打关键帧；其 `finish` 导出部件网格、场景和 clip。干涉、净空和运动能力检查由同一所属模块负责，参见 [rig](../../packages/modeling/reference/rig.md)，以及 `limb-choreography`、`door-hinge`、`transforming-limb` 示例。
 
-**外观。** 使用 `assign(faces, slot)` 分配材质槽。程序化 Standard 材质、纹理和文字见 [materials](../../packages/modeling/reference/materials.md)。UV 投影、展开、自动图表（`uv.unwrap` / `uv.auto` 可显式选择 `refine: 'slim'`）、trim sheet 及高模到低模烘焙见 [uv-bake](../../packages/modeling/reference/uv-bake.md)，示例 `armor-bake`。`cage-clip` 和 `stray-detail` 烘焙问题携带聚类结果及修复 `hint`。分类表面遮罩需显式设置 `BakeSlot.materialId` 并烘焙 `materialId`；外观颜色和循环默认调色板不能建立材质身份。
+**外观。** 使用 `assign(faces, slot)` 分配材质槽。相同表面的面共用一个槽，通过 `Materials.surface` 选择着色模型，用 `finish({ key, packageId, materials })` 把用到的材质绑定到网格。在相同几何和贴图上切换顺光、逆光，对照专用材质的效果（示例 `orchid-station`）。材质配方、纹理和文字见 [materials](../../packages/modeling/reference/materials.md)。UV 投影、展开、自动图表（`uv.unwrap` / `uv.auto` 可显式选择 `refine: 'slim'`）、trim sheet 及高模到低模烘焙见 [uv-bake](../../packages/modeling/reference/uv-bake.md)，示例 `armor-bake`。`cage-clip` 和 `stray-detail` 烘焙问题携带聚类结果及修复 `hint`。分类表面遮罩需显式设置 `BakeSlot.materialId` 并烘焙 `materialId`；外观颜色和循环默认调色板不能建立材质身份。
 
 **观察与验证。** 经常渲染并查看；数字不能独自揭示形状错误。`forgeax model render` 绘制真实 Engine 帧，包括正交图、线框、覆盖层、剖面、X 光、斑马纹和曲率。`replay` 展示每一步，`select` 尝试选择器，`history` 将面映射到源码行，`validate` 查找拓扑和自交问题；`validate({ shells })` 在只做过一次并集的实体仍有重叠 shell 时报告 `shell-overlap`。`diff` 比较变体，`pose` / `interference` 检查 rig。参见[工具](../../packages/modeling/reference/tools.md)及[验证](../../packages/modeling/reference/validation.md)。`m.checkpoint('name')` 标记可被工具渲染或选择的状态。
 

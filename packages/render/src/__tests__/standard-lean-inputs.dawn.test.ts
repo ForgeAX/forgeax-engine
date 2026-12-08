@@ -83,7 +83,37 @@ async function checkWorkerRows(
   }
 }
 
-it('validates every STANDARD_LEAN_INPUTS row and shrinks its vertex output', {
+// Keep every published selection in the catalogue comparison. For core native
+// compilation cross the water, SSR, clipping and shadow paths with each flag.
+function leanCompilationWitnesses<T extends { defines: Defines }>(rows: T[]): T[] {
+  const seen = new Set<string>();
+  return rows.filter(({ defines }) => {
+    const {
+      WATER_WAVES_AVAILABLE,
+      WATER_INFO_RGBA16,
+      FORWARD_INLINE_SSR,
+      CLIPPING_PLANES,
+      DIRECTIONAL_SHADOW_SIMPLE,
+    } = defines;
+    const path = [
+      WATER_WAVES_AVAILABLE,
+      WATER_INFO_RGBA16,
+      FORWARD_INLINE_SSR,
+      CLIPPING_PLANES,
+      DIRECTIONAL_SHADOW_SIMPLE,
+    ].join('/');
+    let selected = false;
+    for (const [flag, value] of Object.entries(defines)) {
+      const key = `${path}/${flag}=${value}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      selected = true;
+    }
+    return selected;
+  });
+}
+
+it('validates every STANDARD_LEAN_INPUTS selection and compiles its reduced vertex interface', {
   timeout: 600_000,
 }, async () => {
   const wire = await buildEngineShaderTemplateManifest();
@@ -103,14 +133,21 @@ it('validates every STANDARD_LEAN_INPUTS row and shrinks its vertex output', {
     'utf8',
   );
   const rows = validateStandardLeanRoster(standard.variants, publishedVariantDefines(source));
-  const comparisons = rows.map((row): Comparison => {
+  const witnesses =
+    process.env.FORGEAX_CI_CORE_VALIDATION === '1' ? leanCompilationWitnesses(rows) : rows;
+  if (witnesses !== rows) expect(witnesses).toHaveLength(188);
+  const selectedKeys = new Set(witnesses.map((row) => row.definesKey));
+  const comparisons = rows.flatMap((row): Comparison[] => {
     const general = generalComparison(row, byKey);
-    return {
-      lean: selectShaderProgramDefines(program, row.defines).unwrap().defines,
-      general: selectShaderProgramDefines(program, general.defines).unwrap().defines,
-      generalKey: general.definesKey,
-      key: row.definesKey,
-    };
+    if (!selectedKeys.has(row.definesKey)) return [];
+    return [
+      {
+        lean: selectShaderProgramDefines(program, row.defines).unwrap().defines,
+        general: selectShaderProgramDefines(program, general.defines).unwrap().defines,
+        generalKey: general.definesKey,
+        key: row.definesKey,
+      },
+    ];
   });
   const adapter = await navigator.gpu.requestAdapter();
   if (adapter === null) throw new Error('lean input validation requires a GPU adapter');

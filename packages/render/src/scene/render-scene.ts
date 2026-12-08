@@ -56,17 +56,24 @@ import {
   type RenderSceneSource,
   registerSceneSystem,
 } from '../world/scene-systems';
+import type { RecordingScenePose } from './captured-transform';
 import type { DrawEvidence } from './draw-evidence';
 import { type FrameList, FrameProjection, sparseRowsOf } from './frame-list';
 import { FrameIntersection } from './frame-set';
 import type { MaterialFrame } from './material-dispatch';
+import { SceneDrawSlot } from './mesh-draw';
 import type { MeshFrame } from './mesh-frame';
-import { attachProbeRecords, type ProbeAttachMemo } from './probe-attach';
 import type { ProbeBlendBufferProjection } from './probe-blend';
-import { type FrameCacheTally, writeTransformedWorldBounds } from './render-scene-snapshots';
+import {
+  type FrameCacheTally,
+  writeSnapshotWorldBounds,
+  writeTransformedWorldBounds,
+} from './render-scene-snapshots';
 import type { RenderSceneBounds, RenderSceneSlot } from './render-scene-types';
 import {
+  attachProbeRecords,
   GeneratedViewRows,
+  type ProbeAttachMemo,
   RenderScene,
   type RenderSceneSubmissionCapture,
   sceneRow,
@@ -77,6 +84,7 @@ import {
   type CompositionEntry,
   type PersistentRenderCandidateRequest,
   type RetainedComposition,
+  runAllSteps,
   type SceneAdvance,
   SceneComposition,
   type SceneCompositionOptions,
@@ -159,6 +167,13 @@ export interface PersistentShadowCasterProjection {
     out: box3.Box3,
     slot?: RenderSceneSlot,
   ) => boolean;
+  /** Built-in bounds also consume a numeric replacement of the placed slot's pose. */
+  readonly recordingWorldBoundsOf?: (
+    source: RenderableSnapshot,
+    out: box3.Box3,
+    slot: RenderSceneSlot | undefined,
+    pose: RecordingScenePose | undefined,
+  ) => boolean;
   readonly renderables: FrameList<RenderableSnapshot>;
   readonly dispatch: DispatchList;
   /** Skin membership when the original fixed scene rows own the complete source projection. */
@@ -219,10 +234,15 @@ export interface PersistentGpuDrivenState {
     /** A located row can be projected directly only with its paired fixed-frame locator. */
     readonly locate?: (slot: number) => RenderSceneSlot | undefined;
     readonly project?: (row: RenderSceneSlot) => RenderableSnapshot | undefined;
-    /** Apply this exact camera's physical slot selection before issuing a draw. */
+    /** The current non-temporal, unadorned projection can reuse a placed authored draw. */
+    readonly borrowPose?: (
+      placed: import('./mesh-draw').SceneDrawSlot,
+      into: import('./captured-transform').RecordingScenePose,
+    ) => boolean;
+    /** Apply this Pass's camera and caster selection before issuing a draw. */
     readonly projectCamera?: (
       row: RenderSceneSlot,
-      camera: Pick<CameraSnapshot, 'cullMask'>,
+      camera: Pick<CameraSnapshot, 'cullMask'> & { readonly shadow?: boolean },
       visibility: import('./persistent-cull').SlotCameraVisibility,
     ) => RenderableSnapshot | undefined;
   };
@@ -392,7 +412,10 @@ export class PersistentRenderScene {
     }
     try {
       view.skin?.discardFrame();
-      return view.skin?.prepareFrame(view.projection.slotsSnapshot());
+      return view.skin?.prepareFrame(
+        view.projection.slotsSnapshot(),
+        this.options.getDevice?.().caps.storageBuffer !== true,
+      );
     } catch (cause) {
       view.skin = undefined;
       this.retireView();
@@ -447,18 +470,19 @@ export class PersistentRenderScene {
   /** Release this view's state over a retired composition. */
   private retireView(): void {
     const view = this.view;
-    this.view = undefined;
+    this.view =
+      this.probeAttachMemo.previous =
+      this.shadowProjection =
+      this.temporalCapture =
+      this.latestRasterLane =
+      this.terrainWriting =
+      this.visibilityProjectionCache =
+        undefined;
     this.shadowSkinResidual = new ResidualRoster();
     this.shadowSkinIntersection = new FrameIntersection();
-    this.probeAttachMemo.previous = undefined;
-    this.shadowProjection = undefined;
     this.materialProgramProjection.clear();
-    this.temporalCapture = undefined;
-    this.latestRasterLane = undefined;
     this.terrainCandidate = EMPTY_VIEW_DRAWS;
     this.terrainAccepted.clear();
-    this.terrainWriting = undefined;
-    this.visibilityProjectionCache = undefined;
     this.invalidateActiveEntityRevision();
     if (view === undefined) return;
     view.projection.dispose();
@@ -482,39 +506,39 @@ export class PersistentRenderScene {
     publishedWaterMeshOwners: Iterable<RenderableSnapshot> | undefined,
     retainedWaterPresent: boolean,
   ) {
-    const entry = view.shared;
+    const { shared: entry, projection } = view;
     const shared = this.shared;
-    entry.materialDispatch.prepare(view.projection.meshFrame());
-    const terrainView = projectTerrainView(
+    const assets = shared.sourceAssets;
+    entry.materialDispatch.prepare(projection.meshFrame());
+    let projected = projectTerrainView(
       frame,
       this.terrainAccepted,
       entry.materialDispatch.materials(),
       entry.source,
       shared.terrainSources,
-      (world, handle) =>
-        shared.prepareMeshMaterial(world, handle, 'terrain', false, shared.sourceAssets),
+      (world, handle) => shared.prepareMeshMaterial(world, handle, 'terrain', false, assets),
       shared.terrainLayers,
-      view.projection.hasSource('terrain'),
+      projection.hasSource('terrain'),
     );
-    const glyphView = projectGlyphView(
-      terrainView.frame,
-      terrainView.materials,
+    projected = projectGlyphView(
+      projected.frame,
+      projected.materials,
       entry.source,
       shared.glyphSources,
-      shared.sourceAssets,
-      view.projection.hasSource('glyph'),
+      assets,
+      projection.hasSource('glyph'),
     );
-    const tilemapView = projectTilemapView(
-      glyphView.frame,
-      glyphView.materials,
+    projected = projectTilemapView(
+      projected.frame,
+      projected.materials,
       entry.source,
       shared.tilemapSources,
-      shared.sourceAssets,
-      view.projection.hasSource('tilemap'),
+      assets,
+      projection.hasSource('tilemap'),
     );
     return projectWaterMeshView(
-      tilemapView.frame,
-      tilemapView.materials,
+      projected.frame,
+      projected.materials,
       viewIdentity,
       publishedWaterMeshOwners,
       retainedWaterPresent,
@@ -563,21 +587,17 @@ export class PersistentRenderScene {
     const cached = this.visibilityProjectionCache;
     const scene = this.view?.projection;
     const sceneRevision = scene?.revisionValue() ?? 0;
-    let activeEntityKeys: ReadonlySet<number>;
-    let activeEntityRevision: number;
     const captured =
       roster === undefined
         ? this.view?.cull.activeIdentities(renderables)
         : new SlotIdentityKeys(roster);
+    let activeEntityKeys: ReadonlySet<number>;
     if (captured === undefined) {
       const keys = new Set<number>();
       for (const renderable of renderables) keys.add(renderable.entityKey);
       activeEntityKeys = keys;
-      activeEntityRevision = this.activeEntityRevision(keys);
-    } else {
-      activeEntityKeys = captured;
-      activeEntityRevision = this.rosterEntityRevision(captured);
-    }
+    } else activeEntityKeys = captured;
+    const activeEntityRevision = this.activeEntityRevision(activeEntityKeys);
     if (
       captured !== undefined &&
       cached !== undefined &&
@@ -606,40 +626,28 @@ export class PersistentRenderScene {
     return projection;
   }
 
-  /**
-   * Borrowed sequences publish their actual current membership. An earlier
-   * caller can still hold the exposed Set, so the revision owns its own keys.
-   */
   private activeEntityRevision(activeEntityKeys: ReadonlySet<number>): number {
     const previous = this.lastActiveEntityKeys;
-    let changed = previous?.size !== activeEntityKeys.size;
-    if (!changed && previous !== undefined) {
-      for (const key of previous) {
-        if (!activeEntityKeys.has(key)) {
+    let changed = false;
+    if (activeEntityKeys instanceof SlotIdentityKeys) {
+      if (
+        !(previous instanceof SlotIdentityKeys) ||
+        !activeEntityKeys.changesSince(previous, () => {
           changed = true;
-          break;
-        }
-      }
-    }
-    if (changed) {
-      this.lastActiveEntityKeys = new Set(activeEntityKeys);
-      this.visibilityProjectionRevision += 1;
-    }
-    return this.visibilityProjectionRevision;
-  }
-
-  /** The same set-stable revision for a slot roster, read from its row-change log. */
-  private rosterEntityRevision(keys: SlotIdentityKeys): number {
-    const previous = this.lastActiveEntityKeys;
-    let changed = !(previous instanceof SlotIdentityKeys);
-    if (
-      previous instanceof SlotIdentityKeys &&
-      !keys.changesSince(previous, () => {
+        })
+      )
         changed = true;
-      })
-    )
-      changed = true;
-    this.lastActiveEntityKeys = keys;
+      this.lastActiveEntityKeys = activeEntityKeys;
+    } else {
+      changed = previous?.size !== activeEntityKeys.size;
+      if (!changed && previous !== undefined)
+        for (const key of previous)
+          if (!activeEntityKeys.has(key)) {
+            changed = true;
+            break;
+          }
+      if (changed) this.lastActiveEntityKeys = new Set(activeEntityKeys);
+    }
     if (changed) this.visibilityProjectionRevision += 1;
     return this.visibilityProjectionRevision;
   }
@@ -722,12 +730,12 @@ export class PersistentRenderScene {
       return step();
     } catch (cause) {
       if (this.view !== undefined && this.view.shared !== this.shared.entry)
-        retireInOrder(
+        runAllSteps('Render Scene retirement failed', [
           () => {
             throw cause;
           },
           () => this.retireView(),
-        );
+        ]);
       throw cause;
     }
   }
@@ -740,12 +748,7 @@ export class PersistentRenderScene {
     lease: RenderReadLease,
   ): ExtractedFrame {
     const direct = this.directRenderWorld(assets);
-    const source = direct.source;
-    source.staged = true;
-    source.assets = assets;
-    source.world = world;
-    source.lease = lease;
-    source.buildCandidateFrame = buildCandidateFrame;
+    Object.assign(direct.source, { staged: true, assets, world, lease, buildCandidateFrame });
     const adoption = this.runDirectFrame(direct);
     try {
       return this.followAdoption(adoption);
@@ -757,11 +760,12 @@ export class PersistentRenderScene {
   private directRenderWorld(
     assets: AssetRegistry | undefined,
   ): NonNullable<PersistentRenderScene['direct']> {
-    if (this.direct !== undefined) return this.direct;
-    const world = createRenderWorld();
-    const source = registerSceneSystem(world, this.shared, assets);
-    registerMaterialSystems(world);
-    this.direct = { world, source, frame: 0 };
+    if (this.direct === undefined) {
+      const world = createRenderWorld();
+      const source = registerSceneSystem(world, this.shared, assets);
+      registerMaterialSystems(world);
+      this.direct = { world, source, frame: 0 };
+    }
     return this.direct;
   }
 
@@ -775,6 +779,7 @@ export class PersistentRenderScene {
     adoption: RenderSceneAdoption,
     buildCandidateFrame?: (request: PersistentRenderCandidateRequest) => ExtractedFrame,
     profileSession?: RecorderSession,
+    renderKernel?: import('../record/render-kernel-bridge').RenderKernelBridge,
   ): ExtractedFrame {
     const advance = this.sharedStep(() => adoptedAdvance(adoption));
     const resourceFrame =
@@ -783,13 +788,11 @@ export class PersistentRenderScene {
       throw new Error('A primary local view requires its adopted frame');
     if (buildCandidateFrame !== undefined) this.shared.fenceViewResourceFrame(resourceFrame);
     const identity = renderFeatureViewIdentity(resourceFrame.cameras[0]);
-    if (profileSession === undefined)
-      return this.deriveFramePlan(this.follow(advance), resourceFrame, identity);
-    const view = runProfiledRenderPhase(profileSession, 'extract/follow-adoption', () =>
-      this.follow(advance),
-    );
-    return runProfiledRenderPhase(profileSession, 'extract/derive-view', () =>
-      this.deriveFramePlan(view, resourceFrame, identity, profileSession),
+    const phase = <T>(name: string, run: () => T): T =>
+      profileSession === undefined ? run() : runProfiledRenderPhase(profileSession, name, run);
+    const view = phase('extract/follow-adoption', () => this.follow(advance));
+    return phase('extract/derive-view', () =>
+      this.deriveFramePlan(view, resourceFrame, identity, profileSession, renderKernel),
     );
   }
 
@@ -798,11 +801,14 @@ export class PersistentRenderScene {
     adoption: RenderSceneAdoption,
     frame: ExtractedFrame,
     viewIdentity: string | undefined,
+    renderKernel?: import('../record/render-kernel-bridge').RenderKernelBridge,
   ): ExtractedFrame {
     return this.deriveFramePlan(
       this.follow(this.sharedStep(() => adoptedAdvance(adoption))),
       frame,
       viewIdentity,
+      undefined,
+      renderKernel,
     );
   }
 
@@ -812,10 +818,10 @@ export class PersistentRenderScene {
   }
 
   invalidate(): void {
-    retireInOrder(
+    runAllSteps('Render Scene retirement failed', [
       () => this.retireView(),
       () => this.shared.invalidate(),
-    );
+    ]);
   }
 
   /**
@@ -875,10 +881,6 @@ export class PersistentRenderScene {
     };
   }
 
-  private gpuCullSelection(owner: object): GpuDrawSelection | undefined {
-    return this.shared.gpuResidentFor(owner) ? this.gpuRasterOwned?.selection : undefined;
-  }
-
   detach(world: World): void {
     this.shared.detach(world);
     if (this.view !== undefined && this.view.shared !== this.shared.entry) this.retireView();
@@ -888,24 +890,22 @@ export class PersistentRenderScene {
   resetGpuForRecover(): void {
     // Device-derived projections restart cold; the next frame rebuilds them
     // from the retained rows through the ordinary path.
-    this.shadowProjection = undefined;
+    this.shadowProjection = this.temporalCapture = this.visibilityProjectionCache = undefined;
     this.materialProgramProjection.clear();
-    this.temporalCapture = undefined;
-    this.visibilityProjectionCache = undefined;
-    retireInOrder(
+    runAllSteps('Render Scene retirement failed', [
       () => this.resetSkinHistory(this.view?.skin),
       () => this.shared.resetGpuForRecover(),
-    );
+    ]);
   }
 
   dispose(): void {
     this.stopAssetChanges?.();
-    retireInOrder(
+    runAllSteps('Render Scene retirement failed', [
       () => this.retireView(),
       () => {
         if (this.ownsShared) this.shared.dispose();
       },
-    );
+    ]);
   }
 
   /** Read existing culling bounds; never expose cached mutable arrays. */
@@ -954,10 +954,10 @@ export class PersistentRenderScene {
     const scene = this.shared.gpuSceneResident;
     if (view === undefined || scene === undefined || view.shared !== this.shared.entry)
       return undefined;
-    const entry = view.shared;
-    const projection = preparing === undefined ? view.projection : entry.projection;
-    const slots = projection.slotsSnapshot();
-    const meshes = projection.meshFrame();
+    const entry = view.shared,
+      projection = preparing === undefined ? view.projection : entry.projection,
+      slots = projection.slotsSnapshot(),
+      meshes = projection.meshFrame();
     const demand =
       preparing === undefined
         ? undefined
@@ -968,33 +968,23 @@ export class PersistentRenderScene {
           );
     const materials = demand?.materials ?? entry.materialDispatch.materials();
     const retained = preparing === undefined ? this.compositionRetainedScene() : undefined;
-    const unavailable = entry.unavailableSlots;
     const sourcePlan =
       preparing === undefined
         ? this.shared.batchPlan(entry)
         : entry.topology.preparationSourcePlan(preparing);
-    const draws: DrawEvidence = {
-      slots,
-      meshes,
-      unavailable,
-      probe: entry.probeProjection.recordBufferProjection(),
-      temporal: projection.temporalDrawInputs(),
-    };
+    const probeBlend = entry.probeProjection.recordBufferProjection();
     return {
-      draws,
+      draws: {
+        slots,
+        meshes,
+        unavailable: entry.unavailableSlots,
+        probe: probeBlend,
+        temporal: projection.temporalDrawInputs(),
+      },
       ...(retained === undefined ? {} : { retained }),
-      skin: view.skin?.recordingFrame(),
-      scene,
-      meshes,
-      plan: sourcePlan,
-      queryExecution: () => entry.topology.query(sourcePlan, meshes, materials),
       ...(demand === undefined
         ? {}
-        : {
-            materialPrograms: this.materialProgramProjection.project(demand.dispatch, materials),
-          }),
-      completeGeometry: entry.topology.completeGeometry,
-      unbatchedSlots: entry.topology.unbatchedSlots,
+        : { materialPrograms: this.materialProgramProjection.project(demand.dispatch, materials) }),
       ...(preparing === undefined
         ? {
             pipelinePreparationSlots: entry.topology
@@ -1002,6 +992,13 @@ export class PersistentRenderScene {
               .selectSlots(projection.pipelinePreparationSlots),
           }
         : {}),
+      skin: view.skin?.recordingFrame(),
+      scene,
+      meshes,
+      plan: sourcePlan,
+      queryExecution: () => entry.topology.query(sourcePlan, meshes, materials),
+      completeGeometry: entry.topology.completeGeometry,
+      unbatchedSlots: entry.topology.unbatchedSlots,
       slots,
       slotAt: slots.slotAt,
       allocatedSourceAddress: projection.allocatedSourceAddress,
@@ -1009,7 +1006,7 @@ export class PersistentRenderScene {
       slotForEntity: slots.lookup,
       sourceIdentity: entry.source.identity,
       structureMetrics: this.shared.structureMetrics,
-      probeBlend: entry.probeProjection.recordBufferProjection(),
+      probeBlend,
     };
   }
 
@@ -1046,12 +1043,11 @@ export class PersistentRenderScene {
    */
   commitTemporalFrame(terrainReady = true): Result<void, RhiError> {
     const temporalCapture = this.temporalCapture;
+    this.temporalCapture = undefined;
     if (temporalCapture !== undefined) {
       try {
         temporalCapture.projection.commitSubmission(temporalCapture.capture);
-      } catch (cause) {
-        void cause;
-        this.temporalCapture = undefined;
+      } catch {
         return err(
           new RhiError({
             code: 'internal-error',
@@ -1060,7 +1056,6 @@ export class PersistentRenderScene {
           }),
         );
       }
-      this.temporalCapture = undefined;
     }
     if (terrainReady) {
       if (this.terrainCandidate.length === 0) {
@@ -1068,13 +1063,12 @@ export class PersistentRenderScene {
         this.terrainWriting = undefined;
       } else {
         // Publish complete submitted sections together. A failed read leaves accepted history intact.
-        this.terrainWriting ??= new Map<string, RenderableSnapshot>();
-        const writing = this.terrainWriting;
+        const writing = this.terrainWriting ?? new Map();
+        this.terrainWriting = writing;
         writing.clear();
-        for (const source of this.terrainCandidate) {
-          const section = source.terrainSection;
-          if (section !== undefined) writing.set(terrainSectionKey(source, section.index), source);
-        }
+        for (const source of this.terrainCandidate)
+          if (source.terrainSection !== undefined)
+            writing.set(terrainSectionKey(source, source.terrainSection.index), source);
         this.terrainWriting = this.terrainAccepted;
         this.terrainAccepted = writing;
         this.terrainWriting.clear();
@@ -1087,8 +1081,7 @@ export class PersistentRenderScene {
   /** Drop the attempt's staged temporal capture and raster lane when its frame did not submit. */
   discardTemporalFrame(): void {
     this.terrainCandidate = EMPTY_VIEW_DRAWS;
-    this.rasterLaneCandidate = undefined;
-    this.temporalCapture = undefined;
+    this.rasterLaneCandidate = this.temporalCapture = undefined;
   }
 
   /** Capture current CPU scene facts; commitTemporalFrame publishes them only after submit. */
@@ -1124,6 +1117,7 @@ export class PersistentRenderScene {
     resourceFrame: ExtractedFrame,
     viewIdentity: string | undefined,
     profileSession?: RecorderSession,
+    renderKernel?: import('../record/render-kernel-bridge').RenderKernelBridge,
   ): ExtractedFrame {
     const entry = view.shared;
     const projection = view.projection;
@@ -1168,7 +1162,7 @@ export class PersistentRenderScene {
     const frameWithProbes = attachProbeRecords(
       { ...candidateFrame, renderables: drawableCandidates },
       drawableCandidates,
-      projection.slotsSnapshot(),
+      acceptedSlots.identities,
       entry.probeProjection,
       this.probeAttachMemo,
     );
@@ -1210,10 +1204,8 @@ export class PersistentRenderScene {
           };
     const meshFrame = projection.meshFrame();
     const hasGeneratedDraws =
-      projection.hasSource('terrain') ||
-      projection.hasSource('glyph') ||
-      projection.hasSource('tilemap') ||
-      ownedFrame.renderables !== frameWithProbes.renderables;
+      ownedFrame.renderables !== frameWithProbes.renderables ||
+      (['terrain', 'glyph', 'tilemap'] as const).some((kind) => projection.hasSource(kind));
     const skinFrame = this.prepareSkinFrame(view);
     const cullInput: Parameters<ViewCull['cull']>[0] = {
       shared: entry,
@@ -1223,9 +1215,12 @@ export class PersistentRenderScene {
       meshes: meshFrame,
       skin: skinFrame,
       hasGeneratedDraws,
-      gpuSelection: this.gpuCullSelection(entry.token),
+      gpuSelection: this.shared.gpuResidentFor(entry.token)
+        ? this.gpuRasterOwned?.selection
+        : undefined,
       plan: () => this.shared.batchPlan(entry),
       slotDraws: () => this.slotDraws(view),
+      renderKernel,
     };
     const { frame: result, subsurface } =
       profileSession === undefined
@@ -1233,14 +1228,11 @@ export class PersistentRenderScene {
         : runProfiledRenderPhase(profileSession, 'extract/derive-view/cull', () =>
             view.cull.cull(cullInput),
           );
-    const materialProgramProjection = this.materialProgramProjection;
+    const self = this;
     const shadowSlots = projection.slotsSnapshot();
     const skinSlots = shadowSlots.indexedSlots('skin');
     const skinDrawAt = this.slotDraws(view);
     const shadowPlan = this.shared.batchPlan(entry);
-    const shadowUnbatched = entry.topology.unbatchedSlots;
-    const shadowSkinResidual = this.shadowSkinResidual;
-    const shadowSkinIntersection = this.shadowSkinIntersection;
     const viewDraws =
       ownedFrame.renderables instanceof GeneratedViewRows
         ? ownedFrame.renderables.draws
@@ -1249,6 +1241,36 @@ export class PersistentRenderScene {
               (source) => source.terrainSection !== undefined || source.generatedMesh !== undefined,
             )
           : EMPTY_VIEW_DRAWS;
+    const worldBoundsOf = (
+      source: RenderableSnapshot,
+      out: box3.Box3,
+      row?: RenderSceneSlot,
+      pose?: RecordingScenePose,
+    ): boolean => {
+      if (!residencySelected(residencySelection, source.residencyGroup)) return false;
+      if (source.terrainSection !== undefined || source.generatedMesh !== undefined)
+        return pose === undefined
+          ? writeSnapshotWorldBounds(out, source)
+          : writeTransformedWorldBounds(out, source.localAabb, pose.poseColumn, pose.poseOffset);
+      const placed = sceneRow(row, source);
+      if (pose !== undefined && placed instanceof SceneDrawSlot)
+        return projection.writeCullingPoseBounds(
+          placed.slot,
+          pose.version,
+          placed.content,
+          pose.poseColumn,
+          pose.poseOffset,
+          out,
+          meshFrame,
+          materialFrame,
+          skinFrame,
+        );
+      const slot = placed ?? shadowSlots.lookup(source.entityKey);
+      return (
+        slot !== undefined &&
+        projection.writeCullingWorldBoundsAt(slot, out, meshFrame, materialFrame, skinFrame)
+      );
+    };
     this.shadowProjection = {
       get hasDeformingCaster() {
         const slots = sceneSkinSlotsOf(ownedFrame.renderables, shadowSlots);
@@ -1281,9 +1303,9 @@ export class PersistentRenderScene {
         const members =
           owner === undefined
             ? skinSlots
-            : shadowSkinIntersection.sync(
+            : self.shadowSkinIntersection.sync(
                 skinSlots,
-                shadowSkinResidual.sync(shadowPlan, shadowUnbatched, owner),
+                self.shadowSkinResidual.sync(shadowPlan, entry.topology.unbatchedSlots, owner),
               );
         for (const slot of members.borrowKeys()) {
           if (unavailable.has(slot)) continue;
@@ -1292,16 +1314,10 @@ export class PersistentRenderScene {
         }
       },
       get materialPrograms() {
-        return materialProgramProjection.project(ownedFrame.dispatch, materialFrame);
+        return self.materialProgramProjection.project(ownedFrame.dispatch, materialFrame);
       },
-      worldBoundsOf: (source, out, row) => {
-        if (!residencySelected(residencySelection, source.residencyGroup)) return false;
-        const slot = sceneRow(row, source) ?? shadowSlots.lookup(source.entityKey);
-        return source.terrainSection !== undefined || source.generatedMesh !== undefined
-          ? writeTransformedWorldBounds(out, source.localAabb, source.transform.world)
-          : slot !== undefined &&
-              projection.writeCullingWorldBoundsAt(slot, out, meshFrame, materialFrame, skinFrame);
-      },
+      worldBoundsOf,
+      recordingWorldBoundsOf: worldBoundsOf,
     };
 
     this.terrainCandidate = viewDraws.some((source) => source.terrainSection !== undefined)
@@ -1311,19 +1327,4 @@ export class PersistentRenderScene {
       : EMPTY_VIEW_DRAWS;
     return result;
   }
-}
-
-/** Run every retirement step; later steps still run after an earlier failure. */
-function retireInOrder(...steps: readonly (() => void)[]): void {
-  const failures: unknown[] = [];
-  for (const step of steps) {
-    try {
-      step();
-    } catch (cause) {
-      failures.push(cause);
-    }
-  }
-  if (failures.length > 1)
-    throw new AggregateError(failures, 'Render Scene retirement failed', { cause: failures[0] });
-  if (failures.length === 1) throw failures[0];
 }

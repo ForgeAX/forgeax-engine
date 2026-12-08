@@ -239,20 +239,42 @@ export function unavailableGeometry(
   };
 }
 /** Record-time command facts. The GPU supplies counts and actual visible instance rows. */
-export interface GeometryCommandCapture {
-  readonly pass: string;
-  readonly phase: 'all' | 'early' | 'late';
-  readonly level: number;
-  readonly batchId: number;
-  readonly indirectOffset: number;
+export interface GeometryCommandCapture
+  extends Pick<
+    GeometryCommandObservation,
+    | 'pass'
+    | 'phase'
+    | 'level'
+    | 'batchId'
+    | 'indirectOffset'
+    | 'kind'
+    | 'topology'
+    | 'gbufferProgram'
+  > {
   readonly visibleBase: number;
   readonly bufferIdentity: number;
-  readonly kind: 'indexed' | 'non-indexed';
-  readonly topology: string;
-  /** Absent outside the explicitly captured GBuffer encode; never inferred from the label. */
-  readonly gbufferProgram?: GeometryGBufferProgram;
   readonly sources: ReadonlyMap<number, GeometrySourceIdentity>;
 }
+
+const SOURCE_IDENTITY_KEYS = [
+  'worldIdentity',
+  'primitiveSlot',
+  'slotGeneration',
+  'meshHandle',
+  'drawItemIndex',
+  'materialSlot',
+  'materialHandle',
+  'instanceOrdinal',
+  'sourceRevision',
+] as const;
+
+const PUBLICATION_KEYS = [
+  'materialGuid',
+  'publicationGeneration',
+  'specializationKey',
+  'artifactHash',
+] as const;
+
 /** A visible GPU row may not disambiguate two source submeshes folded into one batch. */
 export function captureGeometrySource(
   sources: Map<number, GeometrySourceIdentity>,
@@ -262,21 +284,10 @@ export function captureGeometrySource(
   const previous = sources.get(row);
   if (
     previous !== undefined &&
-    (previous.worldIdentity !== source.worldIdentity ||
-      previous.primitiveSlot !== source.primitiveSlot ||
-      previous.slotGeneration !== source.slotGeneration ||
-      previous.meshHandle !== source.meshHandle ||
-      previous.drawItemIndex !== source.drawItemIndex ||
-      previous.materialSlot !== source.materialSlot ||
-      previous.materialHandle !== source.materialHandle ||
-      previous.materialPublication?.materialGuid !== source.materialPublication?.materialGuid ||
-      previous.materialPublication?.publicationGeneration !==
-        source.materialPublication?.publicationGeneration ||
-      previous.materialPublication?.specializationKey !==
-        source.materialPublication?.specializationKey ||
-      previous.materialPublication?.artifactHash !== source.materialPublication?.artifactHash ||
-      previous.instanceOrdinal !== source.instanceOrdinal ||
-      previous.sourceRevision !== source.sourceRevision)
+    (SOURCE_IDENTITY_KEYS.some((key) => previous[key] !== source[key]) ||
+      PUBLICATION_KEYS.some(
+        (key) => previous.materialPublication?.[key] !== source.materialPublication?.[key],
+      ))
   )
     throw Error('ambiguous-instance-source');
   sources.set(row, source);

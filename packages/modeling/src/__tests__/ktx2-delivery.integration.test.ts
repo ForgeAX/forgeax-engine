@@ -4,8 +4,8 @@ import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { mipChain, normalFromHeight, textureFrom } from '../index';
 import { toksvigRoughness } from '../texture';
-import { decodeBcLevel } from '../tools/block-decode';
 import { encodeKtx2 } from '../tools/ktx2';
+import { decodeBcLevel } from './block-decode-support';
 
 /**
  * U35 / U41 delivery gates (R7 BK4, BK10, BK-E1, BK-E2): baked and procedural textures

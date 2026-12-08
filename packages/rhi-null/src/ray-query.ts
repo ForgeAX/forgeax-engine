@@ -40,11 +40,10 @@ export function nullRayQueryCaps(limits: RhiRayQueryLimits | undefined): RhiRayQ
 }
 
 function staleHandle(what: string): RhiErrorType {
-  return new RhiError({
-    code: 'destroy-after-destroy',
-    expected: `a live ${what} handle`,
-    hint: `${what} was destroyed; create a new one before building or binding it`,
-  });
+  return RhiError.alreadyDestroyed(
+    `a live ${what} handle`,
+    `${what} was destroyed; create a new one before building or binding it`,
+  );
 }
 
 /** Per-device BLAS/TLAS ledger. */
@@ -122,11 +121,10 @@ export class NullAccelerationStructures {
         if (!blas.ok) return blas;
         if (this.blasStates.get(instance.blas)?.built !== true && !pending.has(instance.blas)) {
           return err(
-            new RhiError({
-              code: 'rhi-descriptor-invalid',
-              expected: 'every TLAS instance references a BLAS built before or in this call',
-              hint: `instances[${index}] references a BLAS that was never built; add it to the blas entries`,
-            }),
+            RhiError.invalidDescriptor(
+              'every TLAS instance references a BLAS built before or in this call',
+              `instances[${index}] references a BLAS that was never built; add it to the blas entries`,
+            ),
           );
         }
       }

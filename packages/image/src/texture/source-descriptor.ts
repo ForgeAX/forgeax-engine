@@ -6,7 +6,7 @@ import {
   type TextureError,
   validateTextureShape,
 } from '@forgeax/engine-types';
-import { parseTextureMipPolicy, parseTextureShape } from './parse-layout';
+import { isRecord, parseTextureMipPolicy, parseTextureShape } from './parse-layout';
 
 /** Versioned source-side declaration for one logical sampled texture. */
 export interface TextureSourceDescriptor
@@ -27,34 +27,29 @@ type TextureSourceDescriptorResult = Result<
   TextureSourceDescriptorError | TextureError
 >;
 
-function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function descriptorError(field: string, actual: unknown): TextureSourceDescriptorError {
-  return {
+function descriptorError(field: string, actual: unknown) {
+  return err<TextureSourceDescriptorError>({
     code: 'texture-source-descriptor-invalid',
     expected: 'version 1 descriptor with shape, format, colorSpace, mips, and rawSibling',
     hint: 'repair the texture descriptor and re-import the same texture GUID',
     detail: { field, actual },
-  };
+  });
 }
 
 /** Parse and validate source facts before any raw sibling bytes are consumed. */
 export function parseTextureSourceDescriptor(value: unknown): TextureSourceDescriptorResult {
-  if (!record(value)) return err(descriptorError('descriptor', value));
-  if (value.schemaVersion !== '1')
-    return err(descriptorError('schemaVersion', value.schemaVersion));
+  if (!isRecord(value)) return descriptorError('descriptor', value);
+  if (value.schemaVersion !== '1') return descriptorError('schemaVersion', value.schemaVersion);
   const shape = parseTextureShape(value.shape);
-  if (shape === undefined) return err(descriptorError('shape', value.shape));
+  if (shape === undefined) return descriptorError('shape', value.shape);
   const mips = parseTextureMipPolicy(value.mips);
-  if (mips === undefined) return err(descriptorError('mips', value.mips));
-  if (typeof value.format !== 'string') return err(descriptorError('format', value.format));
+  if (mips === undefined) return descriptorError('mips', value.mips);
+  if (typeof value.format !== 'string') return descriptorError('format', value.format);
   if (value.colorSpace !== 'srgb' && value.colorSpace !== 'linear') {
-    return err(descriptorError('colorSpace', value.colorSpace));
+    return descriptorError('colorSpace', value.colorSpace);
   }
   if (typeof value.rawSibling !== 'string' || value.rawSibling.trim().length === 0) {
-    return err(descriptorError('rawSibling', value.rawSibling));
+    return descriptorError('rawSibling', value.rawSibling);
   }
   const shapeResult = validateTextureShape(shape, mips, value.format as GPUTextureFormat);
   if (!shapeResult.ok) return shapeResult;

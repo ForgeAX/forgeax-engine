@@ -1,10 +1,49 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { type AssetHandle, err, ok, type Result } from '@forgeax/engine-types';
 import type { AppLevelCandidate, AppLevelOwner } from './app-level-owner';
 import type { LevelCandidateError, LevelCandidateStatus } from './candidate';
-import { retireUnusedSceneCache } from './scene-cache-retirement';
+
+function* retireUnusedSceneCache(assets: AssetRegistry, scene: number): Generator<void> {
+  const records = runtimeAssets(assets);
+  const visited = new Set([scene]);
+  const stack: { readonly handle: number; dependencies?: Iterator<number> }[] = [{ handle: scene }];
+  const order: number[] = [];
+  while (stack.length > 0) {
+    const visit = stack[stack.length - 1];
+    if (visit === undefined) break;
+    if (visit.dependencies === undefined) {
+      const dependencies = records.dependencies(visit.handle);
+      visit.dependencies = (dependencies.ok ? dependencies.value : [])[Symbol.iterator]();
+    }
+    const child = visit.dependencies.next();
+    if (child.done) {
+      order.push(visit.handle);
+      stack.pop();
+    } else if (!visited.has(child.value)) {
+      visited.add(child.value);
+      stack.push({ handle: child.value });
+    }
+    yield;
+  }
+  for (let i = order.length - 1; i >= 0; i--) {
+    const handle = order[i];
+    if (handle === undefined) continue;
+    const guid = assets.guidOf(handle);
+    if (guid !== undefined) {
+      for (;;) {
+        const result = assets.unload(guid);
+        if (result.ok) break;
+        if (result.error.code !== 'asset-write-conflict') throw result.error;
+        yield;
+        if (assets.guidOf(handle) !== guid) break;
+      }
+    }
+    yield;
+  }
+}
 
 export type LevelTarget = 'prepared' | 'active' | 'unloaded';
 

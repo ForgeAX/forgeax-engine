@@ -494,6 +494,7 @@ export async function createExtendedLightingRuntime(input: {
   const constructed = await constructRuntimeRendererHost(
     input.canvas,
     {
+      surfaceAlphaMode: 'premultiplied',
       standardProfile: DEFAULT_STANDARD_PROFILE,
       ...(controlledLoss === undefined ? {} : { rhi: controlledLoss.rhi }),
     },

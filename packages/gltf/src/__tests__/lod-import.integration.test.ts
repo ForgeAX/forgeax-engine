@@ -14,7 +14,7 @@ describe('glTF MSFT_lod producer contract', () => {
     const result = parseGltfLodExtension(json);
     expect(result).toMatchObject({
       ok: true,
-      value: { rootNode: 0, lodNodeIds: [1, 2], screenCoverages: [0.5, 0.2] },
+      value: { rootNode: 0, lodNodeIds: [1, 2], screenSizes: [0.5, 0.2] },
     });
   });
 
@@ -26,8 +26,8 @@ describe('glTF MSFT_lod producer contract', () => {
       value: {
         rootNode: 0,
         lodNodeIds: [1, 2],
-        screenCoverages: [0.5, 0.2],
-        groups: [{ rootNode: 0, lodNodeIds: [1, 2], screenCoverages: [0.5, 0.2] }],
+        screenSizes: [0.5, 0.2],
+        groups: [{ rootNode: 0, lodNodeIds: [1, 2], screenSizes: [0.5, 0.2] }],
       },
     });
   });

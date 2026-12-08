@@ -16,7 +16,7 @@
     "@openai/mcp-extensions": "0.1.0",
     "@forgeax/engine-host": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
-    "ws": "^8.22.0",
+    "ws": "^8.23.1",
     "vite": "8.3.5",
     "typescript": "6.0.3",
     "esbuild": "0.28.2"

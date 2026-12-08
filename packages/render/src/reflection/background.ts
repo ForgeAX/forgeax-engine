@@ -9,12 +9,25 @@ import {
   type TextureView,
 } from '@forgeax/engine-rhi';
 import type { AssetHandle } from '@forgeax/engine-types';
+import {
+  bgBuf,
+  bglBuf,
+  bglSamp,
+  bglTex,
+  bgSamp,
+  bgView,
+  createFullscreenRenderPipeline,
+  getOrInit,
+  STAGE_F,
+  STAGE_VF,
+} from '../assembly/bgl-helpers';
 import { getIblProbeBackgroundSource } from '../ibl/IblPipelineCache';
 import type {
   _InternalRenderPipelineContext,
   RenderSystemInternals,
 } from '../record/render-context';
 import type { CameraSnapshot } from '../render-contract';
+import { recordContext } from '../world/view-record-context';
 
 export interface ProbeBackgroundResources {
   readonly pipeline: RenderPipeline;
@@ -28,45 +41,40 @@ export async function createProbeBackgroundResources(
   runtime: RenderSystemInternals,
   format: TextureFormat,
 ): Promise<ProbeBackgroundResources | undefined> {
-  const code = getIblProbeBackgroundSource();
-  if (code === undefined) return undefined;
+  const scope = recordContext(runtime).deviceScope;
+  const source = getIblProbeBackgroundSource(scope);
+  if (source === undefined) return undefined;
   const device = runtime.device;
-  const descriptor = { code, label: 'reflection-probe-background' };
+  const label = 'reflection-probe-background';
+  const descriptor = source.descriptor(label);
   const module =
     runtime.createShaderModule === undefined
       ? runtime.shaderModuleFactory?.createShaderModule(descriptor)
       : await runtime.createShaderModule(device, descriptor);
-  if (module === undefined) return undefined;
+  if (module === undefined || !scope.isAlive() || runtime.device !== device) return undefined;
   const layout = device
     .createBindGroupLayout({
       entries: [
-        { binding: 0, visibility: 2, texture: { sampleType: 'float', viewDimension: 'cube' } },
-        { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
-        { binding: 2, visibility: 3, buffer: { type: 'uniform', minBindingSize: 80 } },
+        bglTex(0, STAGE_F, 'float', 'cube'),
+        bglSamp(1, STAGE_F),
+        bglBuf(2, STAGE_VF, 'uniform', undefined, 80),
       ],
     })
     .unwrap();
-  const pipeline = device
-    .createRenderPipeline({
-      label: descriptor.label,
-      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
-      vertex: { module: module.unwrap(), entryPoint: 'probe_background_vs', buffers: [] },
-      fragment: {
-        module: module.unwrap(),
-        entryPoint: 'probe_background_fs',
-        targets: [{ format }],
-      },
-      primitive: { topology: 'triangle-list' },
-      depthStencil: {
-        format: 'depth32float-stencil8',
-        depthWriteEnabled: false,
-        depthCompare: 'greater-equal',
-      },
-    })
-    .unwrap();
-  const uniform = device
-    .createBuffer({ label: descriptor.label, size: 80, usage: 0x40 | 0x08 })
-    .unwrap();
+  const pipeline = createFullscreenRenderPipeline(device, {
+    label,
+    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
+    module: module.unwrap(),
+    vertexEntry: 'probe_background_vs',
+    fragmentEntry: 'probe_background_fs',
+    targets: [{ format }],
+    depthStencil: {
+      format: 'depth32float-stencil8',
+      depthWriteEnabled: false,
+      depthCompare: 'greater-equal',
+    },
+  }).unwrap();
+  const uniform = device.createBuffer({ label, size: 80, usage: 0x40 | 0x08 }).unwrap();
   return { pipeline, layout, uniform, groups: new WeakMap() };
 }
 
@@ -145,20 +153,14 @@ export function recordProbeBackground(
       ]),
     )
     .unwrap();
-  let group = resources.groups.get(view);
-  if (group === undefined) {
-    group = context.runtime.device
+  const group = getOrInit(resources.groups, view, () =>
+    context.runtime.device
       .createBindGroup({
         layout: resources.layout,
-        entries: [
-          { binding: 0, resource: { kind: 'textureView', value: view } },
-          { binding: 1, resource: { kind: 'sampler', value: sampler } },
-          { binding: 2, resource: { kind: 'buffer', value: { buffer: resources.uniform } } },
-        ],
+        entries: [bgView(0, view), bgSamp(1, sampler), bgBuf(2, resources.uniform)],
       })
-      .unwrap();
-    resources.groups.set(view, group);
-  }
+      .unwrap(),
+  );
   pass.setPipeline(resources.pipeline);
   pass.setBindGroup(0, group);
   pass.draw(3);

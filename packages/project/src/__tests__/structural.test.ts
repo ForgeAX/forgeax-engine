@@ -104,7 +104,7 @@ describe('AC-05: zod dependency', () => {
   });
 
   it('schema.ts imports zod and uses z.infer', () => {
-    const schemaPath = path.resolve(import.meta.dirname, '..', 'schema.ts');
+    const schemaPath = path.resolve(import.meta.dirname, '..', 'loader.ts');
     const content = fs.readFileSync(schemaPath, 'utf-8');
     expect(content).toContain("from 'zod'");
     expect(content).toContain('z.infer');

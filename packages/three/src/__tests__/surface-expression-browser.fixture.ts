@@ -1,6 +1,5 @@
 import { WebGPURenderer } from '@forgeax/engine/three';
 import { it } from 'vitest';
-import { commands } from 'vitest/browser';
 import { saveBrowserEvidence } from './browser-evidence.fixture';
 import { comparePixels, displayPixels, replayChecks } from './render.fixture';
 import { verifySurfaceExpression } from './surface-expression.fixture';
@@ -22,18 +21,10 @@ export function registerSurfaceExpressionBrowserCase(kind: 'standard' | 'unlit' 
         }),
       );
     };
-    record('cook-start');
-    const publication = commands.prepareThreeSurfaceExpression(kind).then((cooked) => {
-      record('cook-complete');
-      return cooked;
-    });
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 128;
     document.body.append(canvas);
-    const renderer = new WebGPURenderer({
-      canvas,
-      forgeax: { materialPrograms: publication.then(({ publications }) => publications) },
-    });
+    const renderer = new WebGPURenderer({ canvas });
     const replays = replayChecks();
     const evidenceJobs: Promise<void>[] = [];
     const failures: unknown[] = [];
@@ -41,12 +32,9 @@ export function registerSurfaceExpressionBrowserCase(kind: 'standard' | 'unlit' 
     try {
       await verifySurfaceExpression(
         renderer,
-        await publication,
         kind,
         async (name, capture) => {
           record(`captured:${name}`);
-          // A file owns one native Three reference device. Keep its renders serial
-          // while the Engine renders the next phase on its own device.
           const evidence = referenceQueue.then(async () => {
             const reference = await surfaceExpressionReference(kind, name);
             await saveBrowserEvidence(`surface-expression-${name}`, capture, reference);

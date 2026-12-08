@@ -1,6 +1,4 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { sha256 } from '@noble/hashes/sha2.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
+import { err, ok, type Result, sha256 } from '@forgeax/engine-types';
 import { type Node, parse } from 'acorn';
 
 export interface PackProgramSource {
@@ -48,10 +46,12 @@ export type PackProgramHostFactory = (
 export function createStaticPackProgramHost(
   entries: readonly {
     readonly modules: Readonly<Record<string, string>>;
+    readonly entry?: string;
     readonly load: (entry: string) => Promise<Readonly<Record<string, unknown>>>;
     readonly taskUrl?: (entry: string) => string;
   }[],
   imports: Readonly<Record<string, PackProgramImport>>,
+  browserFallback?: Pick<PackProgramHost, 'publish'>,
 ): PackProgramHost {
   const published = new Map<string, () => Promise<Readonly<Record<string, unknown>>>>();
   const select = (program: PackProgram, bindings: Readonly<Record<string, PackProgramImport>>) => {
@@ -60,29 +60,40 @@ export function createStaticPackProgramHost(
       if (
         bindings[name]?.identity !== imports[name]?.identity ||
         bindings[name]?.url !== imports[name]?.url
-      )
+      ) {
+        if (browserFallback) return { kind: 'browser' as const, host: browserFallback };
         throw new TypeError(`Static program import differs from its published package: ${name}`);
+      }
     }
+    const names = Object.keys(program.modules);
     const entry = entries.find((candidate) => {
-      const names = Object.keys(program.modules);
       return (
+        (candidate.entry === undefined || candidate.entry === program.entry) &&
         names.length === Object.keys(candidate.modules).length &&
         names.every((name) => candidate.modules[name] === program.modules[name])
       );
     });
-    if (!entry) throw new TypeError('Program modules are not in the published code package');
-    return { identity, entry };
+    if (entry) return { kind: 'shipped' as const, identity, entry };
+    if (browserFallback) return { kind: 'browser' as const, host: browserFallback };
+    throw new TypeError('Program modules are not in the published code package');
   };
   return {
     async publish(program, bindings) {
-      const { identity, entry } = select(program, bindings);
+      const route = select(program, bindings);
+      if (route.kind === 'browser') {
+        const url = await route.host.publish(program, bindings);
+        published.set(url, () => import(/* @vite-ignore */ url));
+        return url;
+      }
+      const { identity, entry } = route;
       const url = `https://forgeax.package/programs/${identity}/${program.entry}`;
       published.set(url, () => entry.load(program.entry));
       return url;
     },
     async publishForTask(program, bindings) {
-      const { entry } = select(program, bindings);
-      const url = entry.taskUrl?.(program.entry);
+      const route = select(program, bindings);
+      if (route.kind === 'browser') return route.host.publish(program, bindings);
+      const url = route.entry.taskUrl?.(program.entry);
       if (url === undefined || !MODULE_URL.test(url))
         throw new TypeError(
           'Program module has no Task Worker locator in the published code package',
@@ -109,20 +120,14 @@ export function packProgramModuleIdentity(
   for (const [specifier, identity] of Object.entries(program.imports ?? {})) {
     const supplied = hostImports[specifier];
     if (!supplied || supplied.identity !== identity || !MODULE_URL.test(supplied.url))
-      return err(
-        failure(
-          'pack-program-dependency-unavailable',
-          specifier,
-          'host import identity or module URL is unavailable',
-        ),
+      return failure(
+        'pack-program-dependency-unavailable',
+        specifier,
+        'host import identity or module URL is unavailable',
       );
     bindings.push([specifier, identity, supplied.url]);
   }
-  return ok(
-    `sha256:${bytesToHex(
-      sha256(new TextEncoder().encode(JSON.stringify([program.modules, bindings]))),
-    )}`,
-  );
+  return ok(`sha256:${sha256(JSON.stringify([program.modules, bindings]))}`);
 }
 
 /** Link a complete closure before making any module visible; cycles retain native ESM semantics. */
@@ -145,10 +150,10 @@ export function linkPackProgram(
         local === undefined &&
         (!host || host.identity !== program.imports?.[item.specifier] || !MODULE_URL.test(host.url))
       )
-        return err(failure('pack-program-dependency-unavailable', filename, item.specifier));
+        return failure('pack-program-dependency-unavailable', filename, item.specifier);
       const url = local === undefined ? host?.url : new URL(local, baseUrl).href;
       if (url === undefined)
-        return err(failure('pack-program-dependency-unavailable', filename, item.specifier));
+        return failure('pack-program-dependency-unavailable', filename, item.specifier);
       source = source.slice(0, item.start) + JSON.stringify(url) + source.slice(item.end);
     }
     files.push({ url: new URL(filename, baseUrl).href, source });
@@ -174,13 +179,13 @@ interface ModuleImport {
   readonly specifier: string;
 }
 
-function failure(code: PackProgramError['code'], module: string, reason: string): PackProgramError {
-  return {
+function failure(code: PackProgramError['code'], module: string, reason: string) {
+  return err<PackProgramError>({
     code,
     expected: 'valid ESM bytes and their complete, identity-matched module closure',
     hint: 'repair the program or supply the recorded host imports before admitting this Pack',
     detail: { module, reason },
-  };
+  });
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -238,7 +243,7 @@ function importsOf(
     visit(root);
     return ok(imports);
   } catch (cause) {
-    return err(failure('pack-program-invalid', filename, String(cause)));
+    return failure('pack-program-invalid', filename, String(cause));
   }
 }
 
@@ -247,6 +252,18 @@ function localImport(filename: string, specifier: string): string | undefined {
   const root = 'https://pack.invalid/closure/';
   const resolved = new URL(specifier, root + filename).href;
   return resolved.startsWith(root) ? resolved.slice(root.length) : '';
+}
+
+function invalidProgramSource() {
+  return failure(
+    'pack-program-invalid',
+    '',
+    'expected entry, export, module texts and optional host import identities',
+  );
+}
+
+function programDigest(source: PackProgramSource) {
+  return `sha256:${sha256(JSON.stringify(source))}`;
 }
 
 /** Parse and seal JavaScript without evaluating, transpiling or bundling it. */
@@ -263,15 +280,8 @@ export function preparePackProgram(
     !record(input.modules) ||
     !Object.hasOwn(input.modules, input.entry) ||
     (input.imports !== undefined && !record(input.imports))
-  ) {
-    return err(
-      failure(
-        'pack-program-invalid',
-        '',
-        'expected entry, export, module texts and optional host import identities',
-      ),
-    );
-  }
+  )
+    return invalidProgramSource();
   const modules: Record<string, string> = {};
   const imports: Record<string, string> = {};
   for (const name of Object.keys(input.imports ?? {}).sort()) {
@@ -283,24 +293,20 @@ export function preparePackProgram(
       !identity ||
       typeof identity !== 'string'
     )
-      return err(
-        failure(
-          'pack-program-invalid',
-          name,
-          'host imports require a bare specifier and non-empty identity',
-        ),
+      return failure(
+        'pack-program-invalid',
+        name,
+        'host imports require a bare specifier and non-empty identity',
       );
     Object.defineProperty(imports, name, { value: identity, enumerable: true });
   }
   for (const filename of Object.keys(input.modules).sort()) {
     const source = input.modules[filename];
     if (!modulePath(filename) || typeof source !== 'string')
-      return err(
-        failure(
-          'pack-program-invalid',
-          filename,
-          'expected a relative .js/.mjs path and JavaScript text',
-        ),
+      return failure(
+        'pack-program-invalid',
+        filename,
+        'expected a relative .js/.mjs path and JavaScript text',
       );
     const parsed = importsOf(source, filename);
     if (!parsed.ok) return parsed;
@@ -311,7 +317,7 @@ export function preparePackProgram(
           ? !Object.hasOwn(imports, item.specifier)
           : !local || !Object.hasOwn(input.modules, local)
       )
-        return err(failure('pack-program-dependency-unavailable', filename, item.specifier));
+        return failure('pack-program-dependency-unavailable', filename, item.specifier);
     }
     Object.defineProperty(modules, filename, { value: source, enumerable: true });
   }
@@ -321,25 +327,53 @@ export function preparePackProgram(
     modules: Object.freeze(modules),
     ...(Object.keys(imports).length ? { imports: Object.freeze(imports) } : {}),
   };
-  const digest = `sha256:${bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(source))))}`;
-  return ok(Object.freeze({ ...source, digest }));
+  return ok(Object.freeze({ ...source, digest: programDigest(source) }));
 }
 
+/** Seal one delivery graph for several selected entries without reparsing its modules. */
+export function preparePackProgramSelections(
+  graph: Pick<PackProgramSource, 'modules' | 'imports'>,
+  selections: Iterable<readonly [key: string, entry: string]>,
+  exportName: string,
+) {
+  const programs: [string, Pick<PackProgram, 'entry' | 'export' | 'digest'>][] = [];
+  for (const [key, entry] of selections) {
+    let digest: string;
+    if (programs.length === 0) {
+      const checked = preparePackProgram({ ...graph, entry, export: exportName });
+      if (!checked.ok) return checked;
+      const { modules, imports } = checked.value;
+      graph = imports ? { modules, imports } : { modules };
+      digest = checked.value.digest;
+    } else {
+      // Every owned module name has already passed the path and ESM checks.
+      if (typeof entry !== 'string' || !Object.hasOwn(graph.modules, entry))
+        return invalidProgramSource();
+      digest = programDigest({ entry, export: exportName, ...graph });
+    }
+    programs.push([key, { entry, export: exportName, digest }]);
+  }
+  return ok({ graph, programs });
+}
+
+// Only this realm's deeply frozen verification results can cross another host boundary unchanged.
+const verifiedPrograms = new WeakSet<PackProgram>();
+
 export function verifyPackProgram(value: PackProgram): Result<PackProgram, PackProgramError> {
+  if (verifiedPrograms.has(value)) return ok(value);
   if (!record(value) || typeof value.digest !== 'string')
-    return err(failure('pack-program-invalid', '', 'missing program digest'));
+    return failure('pack-program-invalid', '', 'missing program digest');
   const { digest, ...source } = value;
   const prepared = preparePackProgram(source);
   if (!prepared.ok) return prepared;
-  return digest === prepared.value.digest
-    ? prepared
-    : err(
-        failure(
-          'pack-program-integrity-mismatch',
-          value.entry,
-          'program bytes do not match the recorded digest',
-        ),
-      );
+  if (digest !== prepared.value.digest)
+    return failure(
+      'pack-program-integrity-mismatch',
+      value.entry,
+      'program bytes do not match the recorded digest',
+    );
+  verifiedPrograms.add(prepared.value);
+  return prepared;
 }
 
 /** Explicit execution; the returned export is validated by its domain owner. */
@@ -387,6 +421,6 @@ export async function loadPackProgram(
       throw new TypeError(`missing export ${program.export}`);
     return ok(namespace[program.export]);
   } catch (cause) {
-    return err(failure('pack-program-load-failed', program.entry, String(cause)));
+    return failure('pack-program-load-failed', program.entry, String(cause));
   }
 }

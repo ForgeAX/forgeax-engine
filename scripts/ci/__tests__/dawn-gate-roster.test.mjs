@@ -4,11 +4,9 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { test } from 'node:test';
-import ts from 'typescript';
 import { BaseSequencer, createVitest } from 'vitest/node';
 import { parse } from 'yaml';
 import {
-  dawnFileOwnerCosts,
   dawnPlanningFileCosts,
   dawnPlanningOwnerCosts,
   readDawnTimings,
@@ -165,10 +163,21 @@ test('the opt-in ordinary pool is bounded and retains separate native forks', ()
       env.MALLOC_TRIM_THRESHOLD_,
       group.softwareGpuHeapRasterThreads !== undefined ? '131072' : undefined,
     );
-    assert.equal(env.FORGEAX_SHADER_COMPILE_WORKERS, bounded ? '1' : undefined);
+    const compilerWorkers = group.id === 'canonical-query' ? '4' : bounded ? '1' : undefined;
+    assert.equal(env.FORGEAX_SHADER_COMPILE_WORKERS, compilerWorkers);
+    if (group.id === 'canonical-query') {
+      assert.equal(env.LP_NUM_THREADS, '8');
+      assert.equal(env.LP_NATIVE_VECTOR_WIDTH, undefined);
+    }
     assert.equal(
       env.GALLIVM_PERF,
-      ['default-gbuffer-gi', 'screen-probe-support', 'world-card-bounds'].includes(group.id)
+      [
+        'canonical-query',
+        'default-gbuffer-gi',
+        'gi-5',
+        'screen-probe-support',
+        'world-card-bounds',
+      ].includes(group.id)
         ? 'nopt'
         : undefined,
     );
@@ -277,10 +286,18 @@ function listDawnFiles(extraEnv = {}, config = DAWN_VITEST_CONFIG) {
     .sort();
 }
 
+const dedicatedOrdinary = listDawnFiles();
+
 test('actual Vitest discovery conserves every Dawn file across execution groups', () => {
   const owners = validateDawnGateRoster();
-  const ordinary = listDawnFiles();
-  assert.deepEqual(ordinary, listDawnFiles({}, null), 'Dawn entry retains root ordinary discovery');
+  const ordinary = dedicatedOrdinary;
+  assert.deepEqual(
+    ordinary,
+    nativeSpecifications
+      .map(({ moduleId }) => relative(root, moduleId).replaceAll('\\', '/'))
+      .sort(),
+    'Dawn entry retains root ordinary discovery',
+  );
   assert.ok(ordinary.length > 0, 'the ordinary gate must execute tests');
   const all = listDawnFiles({
     FORGEAX_DAWN_ISOLATED: '1',
@@ -397,18 +414,20 @@ test('specular AA keeps a complete owner outside ordinary discovery', () => {
   const group = selectDawnGroups('specular-aa')[0];
   assert.deepEqual(group.files, ['packages/runtime/src/__tests__/specular-aa.dawn.test.ts']);
   assert.ok(DAWN_GATE_SHARDS.flat().includes(group.id));
-  assert.ok(!listDawnFiles().includes(group.files[0]));
+  assert.ok(!dedicatedOrdinary.includes(group.files[0]));
 });
 
 test('complete Modeling journeys have fresh native owners without test filters', () => {
-  for (const [id, file] of [
-    ['modeling-s6', 'packages/modeling/examples/mech-gt/__tests__/s6.case.dawn.test.ts'],
-    ['modeling-show', 'apps/modeling-show/__tests__/show.dawn.test.ts'],
+  for (const [id, files] of [
+    ['modeling-s6', ['packages/modeling/examples/mech-gt/__tests__/s6.case.dawn.test.ts']],
+    ['modeling-show', ['apps/modeling-show/__tests__/show.dawn.test.ts']],
+    ['modeling-bake', ['packages/modeling/src/__tests__/bake-atoms.dawn.test.ts']],
   ]) {
     const [group] = selectDawnGroups(id);
-    assert.deepEqual(group.files, [file]);
-    assert.ok(!listDawnFiles().includes(file));
+    assert.deepEqual(group.files, files);
+    for (const file of files) assert.ok(!dedicatedOrdinary.includes(file));
     const args = dawnVitestArgs(group);
+    assert.ok(args.includes('--maxWorkers=1'));
     assert.ok(args.includes('--isolate'));
     assert.ok(!args.some((arg) => /testNamePattern|testTimeout|hookTimeout|--shard/.test(arg)));
     assert.equal(DAWN_GATE_SHARDS.flat().filter((owner) => owner === group.id).length, 1);
@@ -435,7 +454,7 @@ test('four ordinary partitions conserve actual Vitest discovery', async () => {
   for (const group of DAWN_GATE_GROUPS.filter((candidate) => candidate.vitestShard === undefined)) {
     assert.ok(!dawnVitestArgs(group).some((arg) => arg.startsWith('--shard')));
   }
-  const ordinary = listDawnFiles();
+  const ordinary = dedicatedOrdinary;
   assert.equal(
     configuredSequencer.name,
     'DawnSequencer',
@@ -575,7 +594,7 @@ test('completed ordinary children retain their expensive measured file shares', 
 
 test('ordinary backfill honors native-owner placement reserves without losing files', () => {
   const timings = readDawnTimings();
-  const fallback = Math.max(...Object.values(timings.files));
+  const fallback = Math.max(...Object.values(timings.planningFiles));
   const fileCost = (file) =>
     familyChildren.has(file) ? 0 : (timings.planningFiles[file] ?? fallback);
   const nativeLoads = [];
@@ -1163,6 +1182,17 @@ test('core forecasts derive only from complete children in the matching executio
   assert.deepEqual(timings.coreProfile.owners, expected.owners);
   const core = { FORGEAX_CI_CORE_VALIDATION: '1', FORGEAX_DAWN_LIGHTWEIGHT: '1' };
   const full = { FORGEAX_CI_CORE_VALIDATION: '0' };
+  const nightly = { FORGEAX_CI_CORE_VALIDATION: '0', FORGEAX_DAWN_LIGHTWEIGHT: '0' };
+  assert.equal(dawnPlanningOwnerCosts(nightly).get('canonical-query'), 241.624);
+  assert.equal(dawnPlanningOwnerCosts(core).has('canonical-query'), false);
+  assert.equal(dawnPlanningOwnerCosts(nightly).get('gi-2'), 809.928);
+  assert.equal(dawnPlanningOwnerCosts(nightly).get('screen-probe'), 826.114);
+  assert.equal(
+    dawnPlanningFileCosts(nightly).get(
+      'packages/runtime/src/__tests__/renderer-radiance-cache.dawn.test.ts',
+    ),
+    402.284,
+  );
   const coreOwners = dawnPlanningOwnerCosts(core);
   const fullOwners = dawnPlanningOwnerCosts(full);
   assert.equal(coreOwners.get('vfx-depth'), expected.owners['vfx-depth']);
@@ -1267,14 +1297,13 @@ test('run 44113035424 conserves complete workers and excludes interrupted VFX ti
 test('actual core discovery uses matching costs and conserves every ordinary file', () => {
   // Provisional file forecasts include startup allowance.
   const unmeasured = [
+    'packages/modeling/src/__tests__/bake-atoms.dawn.test.ts',
     'packages/render/src/__tests__/raytracing/world-bounds-index.dawn.test.ts',
     'packages/render/src/__tests__/raytracing/world-card-bounds.dawn.test.ts',
     'packages/render/src/__tests__/target-environment.dawn.test.ts',
     'packages/render/src/__tests__/target-subresources.dawn.test.ts',
     'packages/runtime/src/__tests__/default-gbuffer-gi.dawn.test.ts',
     'packages/three/src/__tests__/procedural-addons-render.dawn.test.ts',
-    'packages/three/src/__tests__/surface-expression.dawn.test.ts',
-    'packages/three/src/__tests__/target-surface.dawn.test.ts',
   ];
   const output = execFileSync(
     process.execPath,
@@ -1288,10 +1317,10 @@ test('actual core discovery uses matching costs and conserves every ordinary fil
       import { createVitest } from 'vitest/node';
       import ledger from './scripts/ci/dawn-file-seconds.json' with { type: 'json' };
       import { DawnSequencer, planDawnShards } from './config/vitest-dawn-sequencer.ts';
-      import { DAWN_GATE_SHARDS, DAWN_GATE_GROUPS, dawnNativeLaneReserve } from './scripts/ci/dawn-gate-roster.mjs';
+      import { DAWN_GATE_SHARDS, DAWN_GATE_GROUPS, DAWN_ORDINARY_EXCLUSIVE_FILES, dawnNativeLaneReserve } from './scripts/ci/dawn-gate-roster.mjs';
       import { coreValidationFiles } from './scripts/ci/core-validation.mjs';
       import { dawnFileOwnerCosts, dawnPlanningFileCosts, dawnPlanningOwnerCosts } from './config/dawn-timings.ts';
-      const v = await createVitest('test', { project: ['dawn'], watch: false });
+      const v = await createVitest('test', { config: 'config/vitest.dawn.config.ts', project: ['dawn'], watch: false });
       try {
         const files = await v.globTestSpecifications();
         const paths = files.map(({ moduleId }) => relative(process.cwd(), moduleId).replaceAll('\\\\', '/'));
@@ -1306,7 +1335,20 @@ test('actual core discovery uses matching costs and conserves every ordinary fil
           'packages/render/src/__tests__/ssr-hit-color.dawn.test.ts',
           'packages/render/src/__tests__/ssr-texel-crossing.dawn.test.ts',
           'packages/render/src/__tests__/ssr-trace-pyramid-rescue.dawn.test.ts',
+          'packages/render/src/__tests__/water-brush-jump-flood.dawn.test.ts',
+          'packages/render/src/__tests__/water-brush-weight-composite.dawn.test.ts',
           'packages/shader/src/__tests__/ssao-cluster-pack.dawn.test.ts',
+          'packages/three/src/__tests__/bound-reference-inputs.dawn.test.ts',
+          'packages/three/src/__tests__/eager-texture.dawn.test.ts',
+          'packages/three/src/__tests__/interop.dawn.test.ts',
+          'packages/three/src/__tests__/material-reference-inputs.dawn.test.ts',
+          'packages/three/src/__tests__/node-family.dawn.test.ts',
+          'packages/three/src/__tests__/node-inputs.dawn.test.ts',
+          'packages/three/src/__tests__/node-material-instance.dawn.test.ts',
+          'packages/three/src/__tests__/node-materials.dawn.test.ts',
+          'packages/three/src/__tests__/node-optical-inputs.dawn.test.ts',
+          'packages/three/src/__tests__/node-primitive-inputs.dawn.test.ts',
+          'packages/three/src/__tests__/opaque-order.dawn.test.ts',
         ]);
         for (const file of retired) {
           assert.ok(measured.includes(file));
@@ -1329,6 +1371,10 @@ test('actual core discovery uses matching costs and conserves every ordinary fil
         assert.ok(quick && lighting);
         const context = { config: { ...v.config, shard: { index: 2, count: 4 } }, cache: v.cache };
         assert.deepEqual(await new DawnSequencer(context).sort([quick, lighting]), [lighting, quick]);
+        const uv = files.find(({ moduleId }) => moduleId.endsWith('/uv-workflows.case.dawn.test.ts'));
+        assert.ok(uv);
+        assert.deepEqual(await new DawnSequencer(context).sort([quick, uv]), [uv, quick]);
+
         const lanes = planDawnShards(files, process.cwd(), 2);
         assert.equal(lanes.length, 4);
         const serialFiles = files.map(({ moduleId, project }) => ({
@@ -1343,8 +1389,19 @@ test('actual core discovery uses matching costs and conserves every ordinary fil
           const serialContext = { ...context, config: { ...context.config, shard: { index: 4, count: 4 } } };
           const serialLane = await new DawnSequencer(serialContext).shard(serialFiles);
           assert.deepEqual(serialLane.map(({ moduleId }) => moduleId), lanes[3].map(({ moduleId }) => moduleId));
+          process.env.FORGEAX_DAWN_ORDINARY_MEMORY_PHASE = 'exclusive';
+          const exclusive = await new DawnSequencer(serialContext).shard(serialFiles);
+          delete process.env.FORGEAX_DAWN_SERIAL_ORDINARY;
+          process.env.FORGEAX_DAWN_ORDINARY_MEMORY_PHASE = 'bounded';
+          const bounded = await new DawnSequencer(serialContext).shard(files);
+          const pathOf = ({ moduleId }) => relative(process.cwd(), moduleId).replaceAll('\\\\', '/');
+          const selected = serialLane.map(pathOf);
+          assert.deepEqual(exclusive.map(pathOf), selected.filter(path => DAWN_ORDINARY_EXCLUSIVE_FILES.has(path)));
+          assert.deepEqual(bounded.map(pathOf), selected.filter(path => !DAWN_ORDINARY_EXCLUSIVE_FILES.has(path)));
+          assert.ok(exclusive.length > 0 && bounded.length > exclusive.length);
         } finally {
           delete process.env.FORGEAX_DAWN_SERIAL_ORDINARY;
+          delete process.env.FORGEAX_DAWN_ORDINARY_MEMORY_PHASE;
         }
         assert.equal(new Set(lanes.flat().map(({ moduleId }) => moduleId)).size, files.length);
         assert.deepEqual(lanes.flat().map(({ moduleId }) =>
@@ -1368,7 +1425,7 @@ test('actual core discovery uses matching costs and conserves every ordinary fil
         const loads = lanes.map((lane, index) =>
           lane.reduce((sum, { moduleId }) => {
             const path = relative(process.cwd(), moduleId).replaceAll('\\\\', '/');
-            return sum + (children.has(path) ? 0 : (costs.get(path) ?? fallback) / 2);
+            return sum + (children.has(path) ? 0 : (costs.get(path) ?? fallback) / (DAWN_ORDINARY_EXCLUSIVE_FILES.has(path) ? 1 : 2));
           }, 0) + dawnNativeLaneReserve(DAWN_GATE_GROUPS.filter(group => DAWN_GATE_SHARDS[index].includes(group.id)),
             nativeReserves, 2));
         assert.ok(Math.max(...loads) - Math.min(...loads) <= Math.max(...costs.values()) / 2 + 1e-6, 'complete core loads: ' + loads + ', allowed spread: ' + (Math.max(...costs.values()) / 2));
@@ -1418,6 +1475,71 @@ test('actual core discovery uses matching costs and conserves every ordinary fil
   assert.deepEqual(result.unmeasured, unmeasured);
   assert.equal(result.measuredFiles, 372);
   assert.equal(result.files, result.declaredFiles + result.added.length);
+});
+
+test('production Dawn profiles conserve ordinary files and reserve the observed native work', () => {
+  for (const core of ['0', '1']) {
+    execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `
+      import assert from 'node:assert/strict';
+      import { relative } from 'node:path';
+      import { createVitest } from 'vitest/node';
+      import { planDawnShards } from './config/vitest-dawn-sequencer.ts';
+      import { dawnSplitSmokeOwnerCosts } from './config/dawn-timings.ts';
+      import { DAWN_GATE_GROUPS, DAWN_ORDINARY_EXCLUSIVE_FILES } from './scripts/ci/dawn-gate-roster.mjs';
+      import ledger from './scripts/ci/dawn-file-seconds.json' with { type: 'json' };
+      const vitest = await createVitest('test', { config: 'config/vitest.dawn.config.ts', project: ['dawn'], watch: false });
+      try {
+        const specs = await vitest.globTestSpecifications();
+        const path = ({ moduleId }) => relative(process.cwd(), moduleId);
+        const lanes = planDawnShards(specs, process.cwd(), 2).map(lane => lane.map(path));
+        assert.deepEqual(lanes.flat().sort(), specs.map(path).sort());
+        for (const [index, files] of lanes.entries()) {
+          const owner = DAWN_GATE_GROUPS.find(group => group.vitestShard === (index + 1) + '/4');
+          if (files.some(file => DAWN_ORDINARY_EXCLUSIVE_FILES.has(file))) {
+            assert.equal(owner?.serialOrdinary, true);
+            assert.equal(owner?.fullMemoryPhases, true);
+          }
+        }
+        assert.equal(dawnSplitSmokeOwnerCosts({ ...process.env, FORGEAX_DAWN_SPLIT_SMOKE: '0' }).size, 0);
+        assert.equal(dawnSplitSmokeOwnerCosts({ ...process.env, FORGEAX_DAWN_OMIT_AUTHORING_CAPTURES: '0' }).size, 0);
+        if (process.env.FORGEAX_CI_CORE_VALIDATION === '1') {
+          assert.equal(dawnSplitSmokeOwnerCosts().size, 0);
+          for (const file of [
+            'packages/render/src/__tests__/advanced-shallow-history.dawn.test.ts',
+            'packages/render/src/__tests__/level-initial-view.dawn.test.ts',
+            'packages/render/src/__tests__/raytracing/screen-probe-reconstruction.dawn.test.ts',
+          ]) {
+            assert.ok(lanes.flat().includes(file) && DAWN_ORDINARY_EXCLUSIVE_FILES.has(file), file);
+          }
+        } else {
+          assert.deepEqual(Object.fromEntries(dawnSplitSmokeOwnerCosts()), ledger.fullProfile.splitSmoke.owners);
+          assert.equal(dawnSplitSmokeOwnerCosts().has('gi-2'), false);
+          const bake = 'packages/three/src/__tests__/webgl-pipeline.dawn.test.ts';
+          assert.ok(lanes.flat().includes(bake) && DAWN_ORDINARY_EXCLUSIVE_FILES.has(bake));
+          const sizes = lanes.map(lane => lane.length);
+          assert.ok(Math.max(...sizes) < Math.min(...sizes) * 1.5, sizes.join(', '));
+        }
+      } finally { await vitest.close(); }
+    `,
+      ],
+      {
+        cwd: root,
+        env: {
+          ...process.env,
+          FORGEAX_CI_CORE_VALIDATION: core,
+          FORGEAX_DAWN_LIGHTWEIGHT: core,
+          FORGEAX_DAWN_SPLIT_SMOKE: core === '1' ? '0' : '1',
+          FORGEAX_DAWN_OMIT_AUTHORING_CAPTURES: '1',
+          FORGEAX_DAWN_TRANSMISSION_IN_SMOKE: '1',
+        },
+      },
+    );
+  }
 });
 
 test('planar capture and low-limit transmission share serial Surface admission', () => {
@@ -1486,7 +1608,7 @@ test('long native capture journeys start before ordinary backfill', () => {
     lanes.length,
     'independent long capture journeys must not accumulate on one slow runner',
   );
-  const coldLanes = ['surface-pipelines', 'three-surface-expression', 'gi-4'].map((id) =>
+  const coldLanes = ['surface-pipelines', 'gi-4'].map((id) =>
     DAWN_GATE_SHARDS.findIndex((owners) => owners.includes(id)),
   );
   assert.equal(new Set(coldLanes).size, coldLanes.length);
@@ -1531,49 +1653,50 @@ test('completed cohorts distribute complete native tails before ordinary backfil
   assert.deepEqual(DAWN_GATE_SHARDS, [
     [
       'ordinary-1',
+      'modeling-bake',
       'compact-1',
       'direct-light',
-      'shadow-quality',
       'nested-discard',
-      'heavy-3',
       'modeling-s6',
       'path-tracer',
+      'heavy-4',
       'surface-pipelines',
-      'heavy-2',
-      'screen-probe-support',
     ],
     [
       'ordinary-2',
       'compact-2',
       'gi-2',
-      'alpha-hash',
+      'shadow-quality',
       'feature-depth',
-      'renderer',
-      'rect-source',
-      'three-surface-expression',
+      'heavy-3',
       'shadow-fields',
       'world-card-bounds',
       'gi-6',
+      'specular-aa',
+      'screen-probe-support',
     ],
     [
       'ordinary-3',
-      'gi-3',
       'compact-3',
       'gi-4',
       'heavy-1',
       'modeling-show',
       's6c-capture',
       'screen-probe',
+      'alpha-hash',
     ],
     [
       'ordinary-4',
       'gi-5',
-      'heavy-4',
       'gi-1',
       'transmission',
       'vfx-depth',
       'default-gbuffer-gi',
-      'specular-aa',
+      'canonical-query',
+      'gi-3',
+      'renderer',
+      'heavy-2',
+      'rect-source',
     ],
   ]);
 });
@@ -1587,11 +1710,6 @@ test('Heavy standalone Dawn files each reserve a fresh serial fork', () => {
       'screen-probe-support',
       'packages/render/src/__tests__/raytracing/screen-probe-support.dawn.test.ts',
       240,
-    ],
-    [
-      'three-surface-expression',
-      'packages/three/src/__tests__/surface-expression.dawn.test.ts',
-      420,
     ],
   ]) {
     const owner = DAWN_GATE_GROUPS.find((candidate) => candidate.id === id);
@@ -1710,212 +1828,6 @@ test('run 43819262879 retains all completed work and positive unfinished-owner f
   }
   assert.equal(snapshot.owners['direct-light'], (106221 + 179992 + 166090 + 98729) / 1000);
   assert.equal(snapshot.owners['surface-pipelines'], 421.326);
-});
-
-function nodeInputMatrix(node) {
-  if (node === undefined) return null;
-  if (ts.isAsExpression(node) || ts.isParenthesizedExpression(node))
-    return nodeInputMatrix(node.expression);
-  if (ts.isIdentifier(node)) return node.text;
-  assert.ok(ts.isArrayLiteralExpression(node));
-  return node.elements.map((element) => {
-    if (ts.isStringLiteral(element)) return element.text;
-    assert.ok(
-      element.kind === ts.SyntaxKind.TrueKeyword || element.kind === ts.SyntaxKind.FalseKeyword,
-    );
-    return element.kind === ts.SyntaxKind.TrueKeyword;
-  });
-}
-
-// Preserve the case inputs and oracle delegation, independent of Renderer allocation.
-function nodeInputContracts(file, core = false) {
-  const source = ts.createSourceFile(
-    file,
-    readFileSync(file, 'utf8'),
-    ts.ScriptTarget.Latest,
-    true,
-  );
-  const profiles = new Map();
-  for (const statement of source.statements.filter(ts.isVariableStatement)) {
-    for (const declaration of statement.declarationList.declarations) {
-      const choice = declaration.initializer;
-      if (!choice || !ts.isConditionalExpression(choice)) continue;
-      assert.equal(choice.condition.getText(source), 'core');
-      profiles.set(
-        declaration.name.getText(source),
-        nodeInputMatrix(core ? choice.whenTrue : choice.whenFalse),
-      );
-    }
-  }
-  return source.statements.filter(ts.isExpressionStatement).map(({ expression: call }) => {
-    assert.ok(ts.isCallExpression(call));
-    const [title, options, callback] = call.arguments;
-    assert.ok(ts.isStringLiteral(title));
-    assert.ok(ts.isObjectLiteralExpression(options));
-    assert.equal(options.properties.length, 1);
-    const timeout = options.properties[0];
-    assert.ok(ts.isPropertyAssignment(timeout));
-    assert.equal(timeout.name.getText(source), 'timeout');
-    assert.equal(timeout.initializer.getText(source), '120000');
-    assert.ok(ts.isArrowFunction(callback) && ts.isBlock(callback.body));
-    assert.equal(callback.body.statements.length, 2);
-    const [creation, assertion] = callback.body.statements;
-    assert.ok(ts.isVariableStatement(creation));
-    assert.equal(creation.declarationList.declarations.length, 1);
-    const renderer = creation.declarationList.declarations[0];
-    assert.equal(renderer.name.getText(source), 'renderer');
-    assert.ok(ts.isAwaitExpression(renderer.initializer));
-    const factory = renderer.initializer.expression;
-    assert.ok(ts.isCallExpression(factory));
-    assert.equal(factory.arguments.length, 0);
-    assert.ok(ts.isExpressionStatement(assertion) && ts.isAwaitExpression(assertion.expression));
-    const verify = assertion.expression.expression;
-    assert.ok(ts.isCallExpression(verify));
-    const cleanup = verify.arguments.at(-1);
-    assert.ok(ts.isArrowFunction(cleanup) && ts.isBlock(cleanup.body));
-    assert.equal(cleanup.parameters.length, 0);
-    assert.equal(cleanup.body.statements.length, 0);
-    const each = ts.isCallExpression(call.expression) ? call.expression : undefined;
-    assert.equal(
-      each?.expression.getText(source) ?? call.expression.getText(source),
-      each ? 'it.each' : 'it',
-    );
-    const matrix = nodeInputMatrix(each?.arguments[0]);
-    return [
-      profiles.get(matrix) ?? matrix,
-      title.text,
-      callback.parameters.map((parameter) => parameter.name.getText(source)),
-      factory.expression.getText(source),
-      verify.expression.getText(source),
-      verify.arguments.slice(0, -1).map((argument) => argument.getText(source)),
-    ];
-  });
-}
-
-test('split node-input files retain the full and Core contracts and one measured physical owner', () => {
-  const receipt = JSON.parse(
-    readFileSync('scripts/ci/__tests__/fixtures/dawn-node-inputs-43823116760.json', 'utf8'),
-  );
-  const family = DAWN_ORDINARY_FILE_FAMILIES[0];
-  assert.equal(family.anchor, receipt.uncompletedFile);
-  const members = [family.anchor, ...family.children];
-  assert.match(
-    readFileSync(family.anchor, 'utf8'),
-    /const core = process\.env\.FORGEAX_CI_CORE_VALIDATION === '1'/,
-  );
-  const contracts = members.flatMap((file) => nodeInputContracts(file));
-  assert.deepEqual(contracts, [
-    [
-      ['uniform', 'vec4', 'texture'],
-      'renders and replays live %s node inputs on Dawn',
-      ['mode'],
-      'preparedRenderer',
-      'verifyNodeInputs',
-      ['renderer', 'mode'],
-    ],
-    [
-      null,
-      'retains node input precedence through async override rendering on Dawn',
-      [],
-      'getRenderer',
-      'verifyNodeOverride',
-      ['renderer'],
-    ],
-    [
-      'nodeInputPrimitives',
-      'renders and replays %s node uniforms on Dawn',
-      ['kind'],
-      'getRenderer',
-      'verifyNodeInputPrimitive',
-      ['renderer', 'kind'],
-    ],
-    [
-      [false, true],
-      'renders and replays lit uniforms and loaded=%s scenes on Dawn',
-      ['loaded'],
-      'getRenderer',
-      'verifyLitNodeInputs',
-      ['renderer', 'loaded'],
-    ],
-    [
-      'opticalModes',
-      'renders and replays %s optical node uniforms on Dawn',
-      ['mode'],
-      'getRenderer',
-      'verifyOpticalNodeInputs',
-      ['renderer', 'mode'],
-    ],
-    [
-      'primitiveInputModes',
-      'renders and replays %s primitive node inputs on Dawn',
-      ['mode'],
-      'getRenderer',
-      'verifyPrimitiveNodeInputs',
-      ['renderer', 'mode'],
-    ],
-  ]);
-  const coreContracts = members.flatMap((file) => nodeInputContracts(file, true));
-  const coreMatrices = new Map([
-    ['verifyNodeInputs', ['uniform', 'texture']],
-    ['verifyNodeInputPrimitive', ['dashed', 'sprite']],
-  ]);
-  assert.deepEqual(
-    coreContracts,
-    contracts.map(([matrix, title, params, factory, verify, args]) => [
-      coreMatrices.get(verify) ?? matrix,
-      title,
-      params,
-      factory,
-      verify,
-      args,
-    ]),
-  );
-  // The historical whole-body hashes remain untouched in their original receipt.
-  // These unchanged helpers own all original frames, pixels and fresh-device replays.
-  for (const [file, digest] of [
-    ['node-inputs.fixture.ts', '66fddfee7a752255f1839f2226a12905c45d6a9f8cc8726fb9b98907019c62ae'],
-    [
-      'lit-node-inputs.fixture.ts',
-      '1e29a0f94086f04f20d82285fab20d135fc8ba57d68562479001f8487f9284a0',
-    ],
-    [
-      'optical-node-inputs.fixture.ts',
-      'cec10a3dcce1459d157c04c6a40cfa24cfad7eaacc4f5a934fbf11f86e55a7ce',
-    ],
-    [
-      'primitive-node-inputs.fixture.ts',
-      'c98f9f54be10a40ee951a8526084de51c65b6f4045a11bd62325ce8f25485399',
-    ],
-  ]) {
-    assert.equal(
-      createHash('sha256')
-        .update(readFileSync(`packages/three/src/__tests__/${file}`))
-        .digest('hex'),
-      digest,
-    );
-  }
-  assert.equal(contracts.length, receipt.originalTestGroupSha256.length);
-  assert.equal(
-    receipt.originalTestsPerGroup.reduce((sum, count) => sum + count, 0),
-    18,
-  );
-  const lanes = members.map((path) =>
-    shippingPartitions.findIndex((lane) =>
-      lane.some(({ moduleId }) => relative(root, moduleId).replaceAll('\\', '/') === path),
-    ),
-  );
-  assert.ok(lanes.every((lane) => lane >= 0));
-  assert.equal(new Set(lanes).size, 1);
-  assert.equal(receipt.oomKillCounterAfter - receipt.oomKillCounterBefore, 1);
-});
-
-test('new split-file observations remain fully charged while old receipts retain their whole cost', () => {
-  const { anchor, children } = DAWN_ORDINARY_FILE_FAMILIES[0];
-  const old = { [anchor]: 334 };
-  assert.equal(dawnFileOwnerCosts(old).get(anchor), 334);
-  const current = { [anchor]: 200, [children[0]]: 100, [children[1]]: 80 };
-  assert.deepEqual([...dawnFileOwnerCosts(current)], [[anchor, 380]]);
-  assert.deepEqual(Object.values(current), [200, 100, 80]);
 });
 
 test('708d retains all completed Dawn children and forecasts unfinished full owners', () => {

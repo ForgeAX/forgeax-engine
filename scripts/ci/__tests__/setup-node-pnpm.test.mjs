@@ -96,6 +96,67 @@ test('setup action retries the pinned pnpm download a bounded number of times', 
   assert.match(source, /- if: steps\.pnpm-2\.outcome == 'failure'\n {6}uses: pnpm\/setup@v3/);
 });
 
+test('only a complete matching Linux pnpm installation may bypass the signed bootstrap', {
+  skip: process.platform === 'win32',
+}, () => {
+  const steps = parse(readFileSync(action, 'utf8')).runs.steps;
+  const warm = steps.find((step) => step.id === 'local-pnpm');
+  assert.equal(
+    warm.if,
+    "runner.environment == 'self-hosted' && runner.os == 'Linux' && runner.arch == 'X64'",
+  );
+  assert.equal(
+    steps.find((step) => step.id === 'pnpm-1').if,
+    "steps.local-pnpm.outputs.ready != 'true'",
+  );
+  const root = mkdtempSync(join(tmpdir(), 'tool cache with spaces-'));
+  try {
+    const tool = join(root, 'pnpm', '12.0.0', 'x64');
+    mkdirSync(tool, { recursive: true });
+    writeFileSync(join(tool, 'pnpm'), '#!/bin/sh\necho 12.0.0\n', { mode: 0o755 });
+    for (const alias of ['pnpx', 'pn', 'pnx']) copyFileSync(join(tool, 'pnpm'), join(tool, alias));
+    // Exercise the Linux route on all Unix hosts that run this shell.
+    writeFileSync(join(root, 'getconf'), '#!/bin/sh\necho "glibc 2.35"\n', { mode: 0o755 });
+    writeFileSync(join(root, '.pnpm-version'), '12.0.0');
+    const manifest = join(root, 'package.json');
+    writeFileSync(manifest, JSON.stringify({ packageManager: 'pnpm@12.0.0' }));
+    const run = () => {
+      const env = {
+        ...process.env,
+        RUNNER_TOOL_CACHE: root,
+        RUNNER_TEMP: root,
+        PATH: `${root}:${process.env.PATH}`,
+      };
+      for (const key of ['GITHUB_PATH', 'GITHUB_ENV', 'GITHUB_OUTPUT']) {
+        env[key] = join(root, key);
+        writeFileSync(env[key], '');
+      }
+      const result = spawnSync('bash', [resolve('scripts/ci/use-runner-pnpm.sh')], {
+        cwd: root,
+        env,
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return readFileSync(env.GITHUB_OUTPUT, 'utf8');
+    };
+    assert.equal(run(), '');
+    writeFileSync(`${tool}.complete`, '');
+    assert.equal(run(), 'ready=true\n');
+    assert.equal(readFileSync(join(root, 'GITHUB_PATH'), 'utf8').split('\n')[0], tool);
+    assert.equal(
+      readFileSync(join(root, 'GITHUB_ENV'), 'utf8'),
+      `PNPM_HOME=${join(root, 'forgeax-pnpm-home')}\n`,
+    );
+    writeFileSync(manifest, JSON.stringify({ packageManager: 'pnpm@12.1.0' }));
+    assert.equal(run(), '');
+    writeFileSync(manifest, '{}');
+    writeFileSync(join(tool, 'pnpm'), '#!/bin/sh\necho 11.0.0\n');
+    assert.equal(run(), '');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Dawn preparation preserves an existing Bash environment across runner steps', {
   skip: process.platform !== 'linux',
 }, () => {

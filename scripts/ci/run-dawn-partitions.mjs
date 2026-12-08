@@ -84,6 +84,29 @@ export function selectDawnTestPartitions(kind, env = process.env) {
     : DAWN_TEST_PARTITIONS[kind];
 }
 
+/** Vitest accepts path substrings. Require its actual suites to equal the declared files. */
+export function validateDawnFileReport(report, files, root, allowPartitionSkips = false) {
+  const suites = report.testResults ?? [];
+  const expected = files.map((file) => resolve(root, file)).sort();
+  const actual = suites.map((suite) => suite.name).sort();
+  if (
+    !report.success ||
+    actual.length !== expected.length ||
+    actual.some((name, index) => name !== expected[index])
+  ) {
+    throw new Error(`Nightly Dawn executed a different file roster: ${JSON.stringify(actual)}`);
+  }
+  if (
+    !allowPartitionSkips &&
+    suites.some(
+      ({ assertionResults }) =>
+        !assertionResults?.length || assertionResults.some(({ status }) => status !== 'passed'),
+    )
+  ) {
+    throw new Error('Nightly Dawn requires every case in its assigned files to pass');
+  }
+}
+
 export function validateDawnPartitionReport(report, partitions, partition, covered) {
   if (report?.success !== true) throw new Error('dawn-partitions report did not declare success');
   const assertions = report.testResults?.flatMap((suite) => suite.assertionResults ?? []) ?? [];

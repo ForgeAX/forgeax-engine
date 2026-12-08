@@ -1,22 +1,27 @@
 import { lstat, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isExecutionReport } from '@forgeax/engine-app';
+import { type BrowserFrameProgress, isExecutionReport } from '@forgeax/engine-app';
 import type { ArtifactRef } from '@forgeax/engine-tool-runtime';
 import { sha256 } from '@forgeax/engine-types';
 import type { Page } from 'playwright';
 import {
   type BrowserCapture,
+  type BrowserCaptureCheckpointOptions,
   type BrowserCaptureRecord,
   type BrowserCaptureSession,
   createBrowserCapture,
   diagnosticCapturePath,
+  MAX_BROWSER_CAPTURE_TIMEOUT_MS,
 } from './browser-capture.js';
 import { type CaptureRendererError, captureRenderFailure } from './capture-render-failure.js';
 import { type DistManifest, verifyDist } from './dist.js';
-import { type ExecutionHealth, executionHealth } from './execution-health.js';
-import { failureSummary } from './failure-summary.js';
-import { observeBrowserStartup, readStartupObservation } from './host/startup-ui.js';
+import { type ExecutionHealth, executionHealth, failureSummary } from './failure-summary.js';
+import {
+  observeBrowserStartup,
+  readStartupObservation,
+  type StartupUiState,
+} from './host/startup-ui.js';
 import { liveOwnerRecorded } from './live-dev-owner.js';
 import type { PlayClockStatus } from './play-clock.js';
 import {
@@ -28,14 +33,7 @@ import {
   viewportName,
 } from './play-input-page.js';
 import { acquirePlayLock } from './play-lock.js';
-import {
-  clipUtf8,
-  groupPlayWarnings,
-  type PlayWarning,
-  SCENE_PREVIEW_HINT,
-  warningsField,
-} from './play-warnings.js';
-import { readProjectStartupTimeoutMs } from './project.js';
+import { readProjectExecutionTimeouts } from './project.js';
 import { beforeDeadline, DEV_EXECUTION_TIMEOUT_MS } from './startup-budget.js';
 import type {
   CaptureBackend,
@@ -461,13 +459,116 @@ export function clickBlockedWarning(at: PlayPoint, target: string): string {
   return `mouse.click ${JSON.stringify(at)} hit ${target}, not the game canvas, so the game did not receive it. Display-only UI is click-through by default: drop its pointer-events: auto, or make it a button or data-ui-action element if it is a control.`;
 }
 
-export {
-  PLAY_WARNING_BYTES,
-  PLAY_WARNING_KINDS,
-  type PlayWarning,
-  SCENE_PREVIEW_HINT,
-  warningsField,
-} from './play-warnings.js';
+export interface PlayWarning {
+  readonly kind: string;
+  readonly count: number;
+  readonly screenshots: readonly string[];
+  readonly message: string;
+  readonly others?: readonly string[];
+}
+
+export const PLAY_WARNING_BYTES = 2400;
+export const PLAY_WARNING_KINDS = 4;
+const PLAY_WARNING_MAX = 1600;
+const COMPACT_SCREENSHOTS = 6;
+const REPORT_OTHERS = 32;
+const SCREENSHOT_PREFIX = /^screenshot (.+?): /;
+const IRREGULAR_KINDS: readonly (readonly [RegExp, string])[] = [
+  [/^mouse\.move ran under pointer lock/, 'mouse.move under pointer lock'],
+  [/^mouse\.click .* not the game canvas/, 'mouse.click off canvas'],
+];
+
+export const SCENE_PREVIEW_HINT =
+  'To look at a scene without playing, run forgeax asset preview --kind scene --guid <scene guid> --json; it renders the scene through its authored camera.';
+
+function warningKind(finding: string): string {
+  for (const [pattern, kind] of IRREGULAR_KINDS) if (pattern.test(finding)) return kind;
+  return (
+    /^([a-z][a-z -]{0,39}): /.exec(finding)?.[1] ??
+    finding.replace(/-?\d+(\.\d+)?/g, '#').slice(0, 80)
+  );
+}
+
+function clipUtf8(text: string, max: number): string {
+  if (Buffer.byteLength(text) <= max) return text;
+  let output = '';
+  let bytes = 0;
+  for (const char of text) {
+    const size = Buffer.byteLength(char);
+    if (bytes + size > max - 3) break;
+    output += char;
+    bytes += size;
+  }
+  return `${output}…`;
+}
+
+export function groupPlayWarnings(lines: readonly string[]): PlayWarning[] {
+  const groups = new Map<
+    string,
+    { kind: string; message: string; screenshots: string[]; others: string[]; count: number }
+  >();
+  for (const line of lines) {
+    const shot = SCREENSHOT_PREFIX.exec(line)?.[1];
+    const finding = shot === undefined ? line : line.slice(`screenshot ${shot}: `.length);
+    const kind = warningKind(finding);
+    const group = groups.get(kind);
+    if (group === undefined) {
+      groups.set(kind, {
+        kind,
+        message: finding,
+        screenshots: shot === undefined ? [] : [shot],
+        others: [],
+        count: 1,
+      });
+      continue;
+    }
+    group.count++;
+    if (shot !== undefined && !group.screenshots.includes(shot)) group.screenshots.push(shot);
+    if (
+      finding !== group.message &&
+      !group.others.includes(line) &&
+      group.others.length < REPORT_OTHERS
+    )
+      group.others.push(line);
+  }
+  return [...groups.values()].map(({ kind, count, screenshots, message, others }) => ({
+    kind,
+    count,
+    screenshots,
+    message,
+    ...(others.length === 0 ? {} : { others }),
+  }));
+}
+
+export function warningsField(report: { readonly warnings?: readonly PlayWarning[] }): {
+  readonly warnings?: readonly PlayWarning[];
+  readonly moreWarningKinds?: number;
+} {
+  const all = report.warnings ?? [];
+  if (all.length === 0) return {};
+  const listed: PlayWarning[] = [];
+  let bytes = 2;
+  for (const { kind, count, screenshots, message } of all.slice(0, PLAY_WARNING_KINDS)) {
+    const compact: PlayWarning = {
+      kind,
+      count,
+      screenshots:
+        screenshots.length <= COMPACT_SCREENSHOTS
+          ? screenshots
+          : [
+              ...screenshots.slice(0, COMPACT_SCREENSHOTS - 1),
+              `+${screenshots.length - COMPACT_SCREENSHOTS + 1} more`,
+            ],
+      message: clipUtf8(message, PLAY_WARNING_MAX),
+    };
+    const size = jsonBytes(compact) + 1;
+    if (listed.length > 0 && bytes + size > PLAY_WARNING_BYTES - 60) break;
+    listed.push(compact);
+    bytes += size;
+  }
+  const rest = all.length - listed.length;
+  return { warnings: listed, ...(rest > 0 ? { moreWarningKinds: rest } : {}) };
+}
 
 /** External request URLs kept in the report, each clipped. */
 const MAX_EXTERNAL_REQUESTS = 10;
@@ -552,11 +653,10 @@ function pointXY(point: PlayPoint): { readonly x: number; readonly y: number } {
   const [x, y] = Array.isArray(point)
     ? point
     : [(point as { readonly x: number }).x, (point as { readonly y: number }).y];
-  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+  if (!Number.isFinite(x) || !Number.isFinite(y))
     throw new TypeError(
       `play point must be canvas-normalized [x, y]; got ${JSON.stringify(point)}`,
     );
-  }
   return { x, y };
 }
 
@@ -603,6 +703,24 @@ type PlayClockRequest =
   | { readonly action: 'start'; readonly scale: number; readonly stepSeconds: number }
   | { readonly action: 'status' | 'stop' };
 
+/** The generated host exposes this projection in the page realm used by Playwright. */
+interface PlayPage {
+  __forgeaxGameInspection?: {
+    list(): Promise<{ reads?: unknown }> | { reads?: unknown } | undefined;
+    read(id: string): unknown;
+    clock?(
+      input: PlayClockRequest | { action: 'step'; frames: number },
+    ): Promise<PlayClockStatus> | PlayClockStatus;
+    advance?(request: {
+      seconds: number;
+      stepSeconds: number;
+      timeoutMs: number;
+      render: boolean;
+    }): Promise<PageAdvanceResult>;
+    renderer?(): { execution?: { frame?: { completed?: unknown } } };
+  };
+}
+
 /** One call of the page clock; null when the page exposes none. */
 async function readPlayClock(
   page: Page,
@@ -610,14 +728,8 @@ async function readPlayClock(
 ): Promise<PlayClockStatus | null> {
   return evaluatePlayPage(
     page,
-    async (value: PlayClockRequest) => {
-      const inspection = (
-        globalThis as {
-          __forgeaxGameInspection?: { clock?(request: unknown): unknown };
-        }
-      ).__forgeaxGameInspection;
-      return ((await inspection?.clock?.(value)) ?? null) as PlayClockStatus | null;
-    },
+    async (value) =>
+      (await (globalThis as PlayPage).__forgeaxGameInspection?.clock?.(value)) ?? null,
     request,
     EVALUATE_MS,
   );
@@ -667,17 +779,11 @@ function advanceRangeError(seconds: number, stepSeconds: number): string | undef
 }
 
 /** The page clock of a `--time-scale` run, read when the script ended. */
-export interface PlayClockReport {
-  readonly stepSeconds: number;
-  /** Fixed frames the clock stepped (advance frames are counted in gameSeconds only). */
-  readonly frames: number;
-  readonly gameSeconds: number;
-  readonly wallSeconds: number;
-  /** Step requests: one per predicate check or wait chunk. */
-  readonly checks: number;
-  /** Wall time the speed cap held steps back; near zero means the script set the pace. */
-  readonly heldSeconds: number;
-}
+export interface PlayClockReport
+  extends Pick<
+    PlayClockStatus,
+    'stepSeconds' | 'frames' | 'gameSeconds' | 'wallSeconds' | 'checks' | 'heldSeconds'
+  > {}
 
 type PageAdvanceResult =
   | { readonly ok: true; readonly frames: number }
@@ -800,9 +906,7 @@ export function createPlayContext(
     if (defaultRead !== undefined) return defaultRead;
     const reads = await evaluate(
       async () => {
-        const inspection = (globalThis as { __forgeaxGameInspection?: { list(): unknown } })
-          .__forgeaxGameInspection;
-        const listed = (await inspection?.list()) as { readonly reads?: unknown } | undefined;
+        const listed = await (globalThis as PlayPage).__forgeaxGameInspection?.list();
         return Array.isArray(listed?.reads) ? (listed.reads as string[]) : null;
       },
       undefined,
@@ -828,12 +932,11 @@ export function createPlayContext(
     const id = await resolveRead(read, timeoutMs);
     try {
       return (await evaluate(
-        async (selected: string) =>
-          (
-            Reflect.get(globalThis, '__forgeaxGameInspection') as {
-              read(id: string): unknown;
-            }
-          ).read(selected),
+        (selected) => {
+          const inspection = (globalThis as PlayPage).__forgeaxGameInspection;
+          if (inspection === undefined) throw new Error('Game inspection is unavailable');
+          return inspection.read(selected);
+        },
         id,
         timeoutMs,
       )) as T;
@@ -858,17 +961,8 @@ export function createPlayContext(
     const wallMs = (frames * PLAY_CLOCK_STEP_SECONDS * 1000) / scale;
     const result = await evaluate(
       async (request: { frames: number; read: string | undefined }) => {
-        const inspection = (
-          globalThis as {
-            __forgeaxGameInspection?: {
-              clock?(request: unknown): unknown;
-              read(id: string): unknown;
-            };
-          }
-        ).__forgeaxGameInspection;
-        const status = (await inspection?.clock?.({ action: 'step', frames: request.frames })) as
-          | PlayClockStatus
-          | undefined;
+        const inspection = (globalThis as PlayPage).__forgeaxGameInspection;
+        const status = await inspection?.clock?.({ action: 'step', frames: request.frames });
         if (status?.running !== true || request.read === undefined) return { status };
         try {
           return { status, state: await inspection?.read(request.read) };
@@ -885,11 +979,7 @@ export function createPlayContext(
         `Stepping the play clock failed: ${clipUtf8(failureSummary(cause), 300)}`,
       );
     });
-    const { status, state, readError } = result as {
-      status?: PlayClockStatus;
-      state?: unknown;
-      readError?: string;
-    };
+    const { status, state, readError } = result;
     if (status?.running !== true)
       throw new PlayHelperError(
         'clock-failed',
@@ -956,14 +1046,8 @@ export function createPlayContext(
   const completedFrame = () =>
     evaluate(
       () => {
-        const inspection = (
-          globalThis as {
-            __forgeaxGameInspection?: {
-              renderer?(): { execution?: { frame?: { completed?: unknown } } };
-            };
-          }
-        ).__forgeaxGameInspection;
-        const completed = inspection?.renderer?.().execution?.frame?.completed;
+        const completed = (globalThis as PlayPage).__forgeaxGameInspection?.renderer?.().execution
+          ?.frame?.completed;
         return typeof completed === 'number' ? completed : null;
       },
       undefined,
@@ -1107,14 +1191,8 @@ export function createPlayContext(
         'advance steps the App through development-only inspection, which a release build omits; drive time with real input and play.wait in --release.',
       );
     const result = await evaluate(
-      async (request) => {
-        const inspection = (
-          globalThis as {
-            __forgeaxGameInspection?: { advance?(request: unknown): Promise<PageAdvanceResult> };
-          }
-        ).__forgeaxGameInspection;
-        return (await inspection?.advance?.(request)) ?? null;
-      },
+      async (request) =>
+        (await (globalThis as PlayPage).__forgeaxGameInspection?.advance?.(request)) ?? null,
       { seconds, stepSeconds, render, timeoutMs: ADVANCE_TIMEOUT_MS },
       ADVANCE_TIMEOUT_MS + EVALUATE_MS,
     ).catch((cause: unknown) => {
@@ -1286,16 +1364,16 @@ async function takeScreenshot(
   recorder: PlayRecorder,
   outputDir: string,
   name: string,
-  purpose: 'observe' | 'validate' = 'observe',
-  requireUi = false,
+  captureOptions: Pick<BrowserCaptureCheckpointOptions, 'purpose' | 'requireUi' | 'timeoutMs'> = {},
 ): Promise<PlayScreenshot> {
   const index = recorder.screenshots.length + 1;
   const output = resolve(outputDir, `${String(index).padStart(2, '0')}-${slug(name)}.png`);
   const record = await session.capture(undefined, {
-    purpose,
+    purpose: 'observe',
+    requireUi: false,
+    timeoutMs: 30_000,
+    ...captureOptions,
     output,
-    requireUi,
-    timeoutMs: purpose === 'validate' ? FINAL_FRAME_TIMEOUT_MS : 30_000,
   });
   return pushScreenshot(recorder, name, record);
 }
@@ -1648,12 +1726,9 @@ export function playFailureError(report: PlayReport): CommandError | undefined {
 
 async function readExecution(page: Page): Promise<ExecutionHealth | 'unavailable'> {
   const execution = await beforeDeadline(
-    page.evaluate(() => {
-      const inspection = (
-        globalThis as { __forgeaxGameInspection?: { renderer?(): { execution?: unknown } } }
-      ).__forgeaxGameInspection;
-      return inspection?.renderer?.().execution ?? null;
-    }),
+    page.evaluate(
+      () => (globalThis as PlayPage).__forgeaxGameInspection?.renderer?.().execution ?? null,
+    ),
     EVALUATE_MS,
     () => null,
   ).catch(() => null);
@@ -1750,7 +1825,7 @@ function captureConsole(log: string[]): (abandoned?: boolean) => void {
   const methods = ['log', 'info', 'warn', 'error', 'debug'] as const;
   // biome-ignore lint/suspicious/noConsole: the playthrough's own console is redirected, not used.
   const original = methods.map((method) => console[method]);
-  for (const method of methods) {
+  for (const method of methods)
     console[method] = (...values: unknown[]) => {
       const line = values
         .map((value) => (typeof value === 'string' ? value : JSON.stringify(jsonSafe(value))))
@@ -1758,7 +1833,6 @@ function captureConsole(log: string[]): (abandoned?: boolean) => void {
       if (log.length >= MAX_LOG_LINES) log.shift();
       log.push(clipUtf8(line, 500));
     };
-  }
   return (abandoned = false) => {
     methods.forEach((method, index) => {
       console[method] = original[index] as (typeof console)[typeof method];
@@ -1802,7 +1876,7 @@ async function checkViewports(
   recorder: PlayRecorder,
   outputDir: string,
   viewports: readonly PlayViewport[],
-  requireUi: boolean,
+  captureOptions: BrowserCaptureCheckpointOptions,
 ): Promise<PlayFailure | undefined> {
   for (const viewport of viewports.slice(1)) {
     const name = viewportName(viewport);
@@ -1810,9 +1884,16 @@ async function checkViewports(
     try {
       await session.page.setViewportSize(viewport);
       await settleFrames(session.page);
-      await takeScreenshot(session, recorder, outputDir, `viewport ${name}`, 'validate', requireUi);
+      await takeScreenshot(session, recorder, outputDir, `viewport ${name}`, captureOptions);
     } catch (error) {
-      return frameFailure(session, recorder, error, before, requireUi, name);
+      return frameFailure(
+        session,
+        recorder,
+        error,
+        before,
+        captureOptions.requireUi ?? false,
+        name,
+      );
     }
   }
   return undefined;
@@ -1850,9 +1931,13 @@ export async function playCommand(
   const admission = await admitPlayRelease(options, root);
   if (!admission.ok) return admission;
   const release = admission.value;
-  const budget = await readProjectStartupTimeoutMs(root);
+  const budget = await readProjectExecutionTimeouts(root);
   if (!budget.ok) return budget;
-  const startupTimeoutMs = budget.value ?? DEV_EXECUTION_TIMEOUT_MS;
+  const startupTimeoutMs = budget.value.startupTimeoutMs ?? DEV_EXECUTION_TIMEOUT_MS;
+  const frameTimeoutMs = Math.min(
+    MAX_BROWSER_CAPTURE_TIMEOUT_MS,
+    Math.max(FINAL_FRAME_TIMEOUT_MS, budget.value.frameTimeoutMs ?? FINAL_FRAME_TIMEOUT_MS),
+  );
   const timeoutMs = options.timeoutMs ?? SCRIPT_TIMEOUT_MS;
   const write =
     options.progress === false
@@ -1897,6 +1982,7 @@ export async function playCommand(
         scriptPath,
         loaded,
         startupTimeoutMs,
+        frameTimeoutMs,
         timeoutMs,
         viewports,
         lockMs: lock.waitedMs,
@@ -2336,6 +2422,7 @@ interface PlaySetup {
   readonly scriptPath: string;
   readonly loaded: LoadedScript;
   readonly startupTimeoutMs: number;
+  readonly frameTimeoutMs: number;
   readonly timeoutMs: number;
   readonly viewports: readonly PlayViewport[];
   readonly lockMs: number;
@@ -2490,6 +2577,35 @@ async function openPlaySession(run: PlayRun, browser: BrowserCapture | undefined
   run.timings.openMs = Date.now() - openStarted;
 }
 
+async function inputTimeoutWitness(page: Page) {
+  return beforeDeadline(
+    () =>
+      page
+        .evaluate(() => {
+          const host = Reflect.get(globalThis, '__forgeaxStartup') as
+            | { inspect?(): StartupUiState }
+            | undefined;
+          const startup = host?.inspect?.();
+          const canvas = document.querySelector('canvas') as
+            | (HTMLCanvasElement & { forgeaxFrameProgress?: BrowserFrameProgress })
+            | null;
+          const progress = canvas?.forgeaxFrameProgress;
+          return {
+            phase: startup?.phase,
+            activity: startup?.progress.activity,
+            progressDetail: startup?.progress.detail,
+            recovery: startup?.recovery,
+            submittedFrameId: progress?.submitted?.frameId,
+            completedFrameId: progress?.completed?.frameId,
+            pendingReason: progress?.completed?.presentationPendingReason,
+          };
+        })
+        .catch(() => undefined),
+    2000,
+    () => undefined,
+  );
+}
+
 /** Wait for the game to open input; false when the run must stop here. */
 async function awaitPlayInput(run: PlayRun, session: BrowserCaptureSession): Promise<boolean> {
   const { startupTimeoutMs, status } = run.setup;
@@ -2502,6 +2618,7 @@ async function awaitPlayInput(run: PlayRun, session: BrowserCaptureSession): Pro
     return false;
   }
   if (gate.state === 'open') return true;
+  const readiness = gate.state === 'closed' ? await inputTimeoutWitness(session.page) : undefined;
   await failWithScreenshot(run, {
     code: 'play-not-ready',
     reason: gate.state === 'fatal' ? 'startup-failed' : 'input-closed',
@@ -2509,6 +2626,7 @@ async function awaitPlayInput(run: PlayRun, session: BrowserCaptureSession): Pro
       gate.state === 'fatal'
         ? clipUtf8(gate.message, 400)
         : `Input stayed closed for ${startupTimeoutMs} ms after the page loaded`,
+    ...(readiness == null ? {} : { cause: { code: 'input-readiness-timeout', detail: readiness } }),
   });
   return false;
 }
@@ -2665,24 +2783,27 @@ async function verifyPlayFinal(run: PlayRun, session: BrowserCaptureSession): Pr
   status.phase = 'verifying the final frame and viewports';
   const verifyStarted = Date.now();
   const capturesBefore = session.report().captures.length;
+  const captureOptions = {
+    purpose: 'validate' as const,
+    timeoutMs: run.setup.frameTimeoutMs,
+    requireUi: run.requireUi,
+  };
   try {
-    await takeScreenshot(session, recorder, run.outputDir, 'final', 'validate', run.requireUi);
+    await takeScreenshot(session, recorder, run.outputDir, 'final', captureOptions);
   } catch (error) {
     run.failure = frameFailure(session, recorder, error, capturesBefore, run.requireUi);
   }
   // Health is read for the play viewport, before any resize. A release build omits the
   // development execution report, so release health is the final frame and errors alone.
   if (run.setup.release === undefined) run.execution = await readExecution(session.page);
-  if (run.failure === undefined && run.execution !== undefined && run.execution !== 'healthy') {
+  if (run.failure === undefined && run.execution !== undefined && run.execution !== 'healthy')
     run.failure = {
       code: 'play-runtime-failed',
       reason: run.execution === 'unavailable' ? 'execution-unavailable' : 'execution-unhealthy',
       message: `Execution report: ${run.execution}`,
     };
-  }
-  if (run.failure === undefined) {
-    run.failure = await checkViewports(session, recorder, run.outputDir, viewports, run.requireUi);
-  }
+  if (run.failure === undefined)
+    run.failure = await checkViewports(session, recorder, run.outputDir, viewports, captureOptions);
   // A blocked request also logs a console error (and may break what it loaded), so
   // external requests are the reported cause of any final runtime failure.
   const external = externalRequestFailure(run.externalRequests);
@@ -2745,9 +2866,8 @@ async function runPlayPhases(run: PlayRun, browser: BrowserCapture | undefined):
   );
   await runPlayScript(run, loaded.run, context);
   if (run.failure === undefined) await verifyPlayFinal(run, session);
-  if (run.state === undefined && !run.abort.signal.aborted) {
+  if (run.state === undefined && !run.abort.signal.aborted)
     run.state = await context.state().catch(() => undefined);
-  }
 }
 
 function rendererErrorField(captures: readonly BrowserCaptureRecord[]): {

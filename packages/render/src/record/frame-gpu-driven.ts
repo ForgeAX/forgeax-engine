@@ -6,10 +6,10 @@ import type { MaterialRelationFrame } from './material-binding-index';
 // shadow rows that remain CPU-recorded beside it.
 
 import type { Buffer } from '@forgeax/engine-rhi';
-import { requiresProbeBlendRecord } from '../assembly/material/artifact-probe-blend';
 import { DirectionalLight } from '../components/directional-light';
 import { directionalShadowFilterRadiusTexels } from '../components/directional-shadow-filter';
 import type { MeshGpuHandles } from '../device/gpu-residency';
+import type { MeshChanges } from '../device/mesh-changes';
 import type { GpuDrivenBatchBinding } from '../gpu-driven/batch-topology';
 import {
   type CollectedMaterialArtifacts,
@@ -21,10 +21,7 @@ import type {
   PreparedGpuDrivenFrame,
   ShadowViewRequest,
 } from '../gpu-driven/production-raster';
-import {
-  type ShadowCameraCullDilation,
-  shadowCameraCullDilation,
-} from '../gpu-driven/shadow-views';
+import { shadowCameraCullDilation } from '../gpu-driven/shadow-views';
 import type { MaterialResource } from '../material-resource';
 import type { StandardTopologyInputValue } from '../pipeline/standard-lighting/topology';
 import type { RenderResourceScope } from '../publication/resource-scope';
@@ -52,19 +49,16 @@ import { shadowPlanes } from '../shadow-frustum';
 import { DEFAULT_STATIC_SHADOW_BUDGET_BYTES } from '../static-shadow-memory';
 import { SHADOW_CASTER_PASS_SELECTOR } from '../systems/pass-selector';
 import { storeViewGpuDrivenOutcome } from '../world/gpu-driven-systems';
-import {
-  type ShadowViewProjection,
-  shadowViewCasterChannels,
-  shadowViewLight,
-  type ViewLights,
-} from '../world/render-lights';
+import { shadowViewCasterChannels, shadowViewLight, type ViewLights } from '../world/render-lights';
 import { renderWorldFor } from '../world/render-world';
 import { reflectionFallbackDemandOf } from '../world/ssr-admission-systems';
+import { recordContext } from '../world/view-record-context';
 import type { ViewDrawPhases } from './direct-draw-phase';
 import type { ShadowMeshInput } from './directional-shadow-cache';
 import type { CubeCaptureFrameInput, GpuDrivenRecordInput } from './frame';
 import type { RenderFrameState } from './frame-snapshot';
 import { resolveSpotShadowMapSize } from './frame-targets';
+import { pickDefined } from './helpers';
 import { materialMatchesPass } from './material-pass-selection';
 import { ensureProbeBlendRecordBuffer } from './probe-blend-buffer';
 import {
@@ -84,9 +78,8 @@ type PrepareShadowGeometry = (
 type LodRows = (rows: DrawRows) => DrawRows;
 
 /** GPU draws consume the same prepared lighting topology as direct draws. */
-export function clusteredLightingActive(standard: StandardTopologyInputValue): boolean {
-  return standard.kind === 'clustered';
-}
+export const clusteredLightingActive = (standard: StandardTopologyInputValue): boolean =>
+  standard.kind === 'clustered';
 
 /**
  * Resolve one producer artifact for every prepared draw. COLOR_0 is a
@@ -188,66 +181,10 @@ export function gpuProbeBlendBufferFor(
   deferredProbeBuffer: Buffer | undefined,
   scene: PersistentGpuDrivenState | undefined,
 ): Buffer | undefined {
-  const requested = [...materialArtifacts.values()].some((artifact) =>
-    requiresProbeBlendRecord(artifact),
-  );
   if (deferredProbeBuffer !== undefined) return deferredProbeBuffer;
-  return requested
+  return [...materialArtifacts.values()].some((a) => a.program.probeBlendRecordRequired)
     ? ensureProbeBlendRecordBuffer(internals.device, frameState, scene?.probeBlend)
     : undefined;
-}
-
-function gpuDrivenFrameFacts(frameGpuDriven: GpuDrivenRecordInput) {
-  return {
-    ...(frameGpuDriven.activeEntityKeys === undefined
-      ? {}
-      : { activeEntityKeys: frameGpuDriven.activeEntityKeys }),
-    ...(frameGpuDriven.activeEntityRevision === undefined
-      ? {}
-      : { activeEntityRevision: frameGpuDriven.activeEntityRevision }),
-    ...(frameGpuDriven.telemetryCandidateCount === undefined
-      ? {}
-      : { telemetryCandidateCount: frameGpuDriven.telemetryCandidateCount }),
-    ...(frameGpuDriven.telemetrySubmit === undefined
-      ? {}
-      : { telemetrySubmit: frameGpuDriven.telemetrySubmit }),
-    ...(frameGpuDriven.frameTime === undefined ? {} : { frameTime: frameGpuDriven.frameTime }),
-    ...(frameGpuDriven.deviceGeneration === undefined
-      ? {}
-      : { deviceGeneration: frameGpuDriven.deviceGeneration }),
-    ...(frameGpuDriven.surfaceDynamicInput === undefined
-      ? {}
-      : { surfaceDynamicInput: frameGpuDriven.surfaceDynamicInput }),
-    ...(frameGpuDriven.scene?.structureMetrics === undefined
-      ? {}
-      : { structureMetrics: frameGpuDriven.scene.structureMetrics }),
-  };
-}
-
-function gpuDrivenArtifactInputs(
-  artifacts: CollectedMaterialArtifacts,
-  probeBlendRecordBuffer: Buffer | undefined,
-) {
-  const { firstArtifact, firstSkinArtifact, materialArtifacts, shadowMaterialArtifacts } =
-    artifacts;
-  return {
-    ...(firstArtifact === undefined ? {} : { materialArtifact: firstArtifact }),
-    ...(firstSkinArtifact === undefined ? {} : { materialSkinArtifact: firstSkinArtifact }),
-    ...(materialArtifacts.size === 0 ? {} : { materialArtifacts }),
-    ...(shadowMaterialArtifacts.size === 0 ? {} : { shadowMaterialArtifacts }),
-    ...(probeBlendRecordBuffer === undefined ? {} : { probeBlendRecordBuffer }),
-  };
-}
-
-function materialPipelineFactories(internals: RenderSystemInternals) {
-  return {
-    ...(internals.getMaterialShaderPipelineEntry === undefined
-      ? {}
-      : { materialPipelineFactory: internals.getMaterialShaderPipelineEntry }),
-    ...(internals.prepareMaterialShaderPipelineEntry === undefined
-      ? {}
-      : { materialPipelinePreparationFactory: internals.prepareMaterialShaderPipelineEntry }),
-  };
 }
 
 export function gpuDrivenPrepareRequest(
@@ -270,83 +207,62 @@ export function gpuDrivenPrepareRequest(
   leanLighting = false,
   directSurface?: GpuDrivenPrepareInput['directSurface'],
 ): GpuDrivenPrepareInput {
-  const scene = frameGpuDriven.scene;
+  const { scene } = frameGpuDriven;
+  const { firstArtifact, firstSkinArtifact, materialArtifacts, shadowMaterialArtifacts } =
+    artifacts;
+  const clustered = standard.kind === 'clustered';
   return {
     scene,
     batchExecutions: artifacts.batchExecutions,
     materialShaderRegistry: internals.shaderRegistry ?? internals.assets.shaderRegistry,
-    materialArtifactResolver: (shader, request) =>
+    materialArtifactResolver: (shader, req) =>
       internals.getMaterialShaderArtifact?.(shader, {
-        ...(typeof request === 'boolean' ? { vertexColorAvailable: request } : request),
-        clustered: clusteredLightingActive(standard),
+        ...(typeof req === 'boolean' ? { vertexColorAvailable: req } : req),
+        clustered,
         probeBlend: projectedProbeCount(scene?.probeBlend) > 0,
         reflectionFallback: reflectionFallbackDemandOf(internals),
       }),
     geometryLane: frameGpuDriven.geometryLane ?? 'automatic',
+    ...(internals.lodSelectionReadbackDemanded === true ||
+    recordContext(internals).observationCaptureDomains?.length
+      ? { selectionReadbackDemanded: true }
+      : {}),
     gbufferBatchOrderDiagnostic: internals.standardProfile?.gbufferBatchOrderDiagnostic,
-    ...(visibleSurface === undefined ? {} : { visibleSurface }),
     camera,
     meshByBinding,
     viewBindGroupLayout: pipelineState.viewBindGroupLayout,
-    // `hdrp` remains a compatibility stop for callers that cannot provide
-    // the clustered topology. The production frame supplies the explicit
-    // Standard topology, so the GPU owner can select a matching published
-    // group(2) artifact and bind the existing cluster owner.
-    hdrp: clusteredLightingActive(standard),
-    clustered: standard.kind === 'clustered',
+    hdrp: clustered,
+    clustered,
     materialBindingClasses,
-    ...gpuDrivenFrameFacts(frameGpuDriven),
-    ...(directSurface === undefined ? {} : { directSurface }),
-    ...gpuDrivenArtifactInputs(artifacts, probeBlendRecordBuffer),
     materialPipelineState: pipelineState,
     shadowViews,
-    ...(shadowMaterials === undefined ? {} : { shadowMaterials }),
-    ...(shadowCasterProjection === undefined
-      ? {}
-      : { materialFrame: shadowCasterProjection.content.materials }),
-    ...materialPipelineFactories(internals),
     capsuleShadowDirectional,
-    ...(directionalShadowSimple ? { directionalShadowSimple } : {}),
-    ...(leanLighting ? { leanLighting } : {}),
-    ...(profilePhase === undefined ? {} : { profilePhase }),
+    ...pickDefined({
+      visibleSurface,
+      activeEntityKeys: frameGpuDriven.activeEntityKeys,
+      activeEntityRevision: frameGpuDriven.activeEntityRevision,
+      telemetryCandidateCount: frameGpuDriven.telemetryCandidateCount,
+      telemetrySubmit: frameGpuDriven.telemetrySubmit,
+      frameTime: frameGpuDriven.frameTime,
+      deviceGeneration: frameGpuDriven.deviceGeneration,
+      surfaceDynamicInput: frameGpuDriven.surfaceDynamicInput,
+      structureMetrics: scene?.structureMetrics,
+      directSurface,
+      materialArtifact: firstArtifact,
+      materialSkinArtifact: firstSkinArtifact,
+      materialArtifacts: materialArtifacts.size === 0 ? undefined : materialArtifacts,
+      shadowMaterialArtifacts:
+        shadowMaterialArtifacts.size === 0 ? undefined : shadowMaterialArtifacts,
+      probeBlendRecordBuffer,
+      shadowMaterials,
+      materialFrame: shadowCasterProjection?.content.materials,
+      materialPipelineFactory: internals.getMaterialShaderPipelineEntry,
+      materialPipelinePreparationFactory: internals.prepareMaterialShaderPipelineEntry,
+      directionalShadowSimple: directionalShadowSimple || undefined,
+      leanLighting: leanLighting || undefined,
+      profilePhase,
+    }),
   };
-}
-
-function pushShadowViewRequest(
-  views: ShadowViewRequest[],
-  lights: ViewLights,
-  targetSize: number | undefined,
-  graphGeneration: number,
-  view: ShadowViewProjection,
-  layers: ReturnType<typeof staticShadowAdmission>,
-  cameraCull?: ShadowCameraCullDilation,
-): void {
-  const { identity, planes, matrix } = view;
-  views.push({
-    identity,
-    casterChannels: shadowViewCasterChannels(lights, identity),
-    planes:
-      planes ??
-      shadowPlanes(
-        matrix,
-        identity.kind === 'directional' &&
-          lights.directionalCsmConfig !== undefined &&
-          lights.directionalCsmConfig.shadowViewProjection === undefined,
-      ),
-    matrix,
-    targetSize,
-    graphGeneration,
-    ...(cameraCull === undefined ? {} : { cameraCull }),
-    ...((
-      identity.kind === 'directional'
-        ? layers.directional
-        : ((identity.kind === 'point' ? layers.pointMask : layers.spotMask) &
-            (1 << identity.index)) !==
-          0
-    )
-      ? {}
-      : { staticLayer: false as const }),
-  });
 }
 
 /**
@@ -375,8 +291,10 @@ export function gpuShadowViewRequests(
           lights.normalBias ?? (DirectionalLight.fields.normalBias.default as number),
           targetSize,
         );
-  for (const view of lights.shadowViews) {
-    const identity = view.identity;
+  const csmOrtho =
+    lights.directionalCsmConfig !== undefined &&
+    lights.directionalCsmConfig.shadowViewProjection === undefined;
+  for (const { identity, planes, matrix } of lights.shadowViews) {
     if (
       identity.kind === 'directional' &&
       directionalLimit !== undefined &&
@@ -387,13 +305,7 @@ export function gpuShadowViewRequests(
       identity.kind === 'spot'
         ? (shadowViewLight(lights, identity) as SpotLightSnapshot | undefined)
         : undefined;
-    pushShadowViewRequest(
-      views,
-      lights,
-      targetSize,
-      graphGeneration,
-      view,
-      layers,
+    const cameraCull =
       identity.kind === 'directional'
         ? directionalCameraCull
         : spot === undefined
@@ -402,8 +314,23 @@ export function gpuShadowViewRequests(
               Math.min(2, Math.max(0, (Math.round(spot.pcfKernelSize ?? 3) - 1) / 2)),
               0,
               targetSize,
-            ),
-    );
+            );
+    const hasStatic =
+      identity.kind === 'directional'
+        ? layers.directional
+        : ((identity.kind === 'point' ? layers.pointMask : layers.spotMask) &
+            (1 << identity.index)) !==
+          0;
+    views.push({
+      identity,
+      casterChannels: shadowViewCasterChannels(lights, identity),
+      planes: planes ?? shadowPlanes(matrix, identity.kind === 'directional' && csmOrtho),
+      matrix,
+      targetSize,
+      graphGeneration,
+      ...(cameraCull === undefined ? {} : { cameraCull }),
+      ...(hasStatic ? {} : { staticLayer: false as const }),
+    });
   }
   return views;
 }
@@ -443,12 +370,11 @@ export function updateGpuDrivenShadowViews(
     : [];
   const updateShadowViews = prepared.updateShadowViews;
   if (updateShadowViews === undefined) return true;
-  const shadowUpdate =
-    profilePhase === undefined
-      ? updateShadowViews(requests, true)
-      : runRecordProfilePhase(profilePhase, 'record/gpu-driven-prepare/shadow-views', () =>
-          updateShadowViews(requests, true),
-        );
+  const shadowUpdate = runRecordProfilePhase(
+    profilePhase,
+    'record/gpu-driven-prepare/shadow-views',
+    () => updateShadowViews(requests, true),
+  );
   if (!shadowUpdate.ok) {
     if (internals.viewEntity !== undefined)
       storeViewGpuDrivenOutcome(renderWorldFor(internals), internals.viewEntity, {
@@ -496,7 +422,7 @@ export interface DirectShadowInputs {
   readonly prepareSources: PrepareSources;
   readonly viewDraws: FrameList<RenderableSnapshot> | undefined;
   readonly prepareGeometry: PrepareShadowGeometry;
-  readonly geometry: readonly unknown[];
+  readonly meshResidency: MeshChanges;
   /** Native CPU LOD selects ranges or instance windows within each issued physical mesh. */
   readonly lodRows: LodRows;
   readonly retainMeshDomain: boolean;
@@ -523,7 +449,7 @@ function shadowRows(
     prepareUnbatched: inputs.prepareSources,
     viewDraws: inputs.viewDraws ?? [],
     prepareGeometry: inputs.prepareGeometry,
-    geometry: inputs.geometry,
+    meshResidency: inputs.meshResidency,
   });
   const output = phase.emit();
   const rows = inputs.lodRows(output.rows);

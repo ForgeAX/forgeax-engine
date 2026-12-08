@@ -22,7 +22,7 @@ import { DirectionalLight } from './directional-light';
 import { DirectionalShadowFilterValue } from './directional-shadow-filter';
 import { PointLightShadow } from './point-light-shadow';
 import { RectAreaLight } from './rect-area-light';
-import { SpotLight } from './spot-light';
+import { SpotLight } from './spot-light.js';
 
 export type LightValidationError = SpawnLightInvalidBoundsError | ShadowInvalidConfigError;
 export type LightValidationResult = Result<void, LightValidationError>;
@@ -95,6 +95,49 @@ export function validateDirection(
   return null;
 }
 
+const shadowLowerBound = (
+  field: string,
+  value: number,
+  bound: number,
+  operator: '>=' | '>',
+  hint?: string,
+) =>
+  err(
+    new ShadowInvalidConfigError(
+      field,
+      value,
+      { kind: 'lower-bound', value: bound, operator },
+      hint,
+    ),
+  );
+
+const shadowRange = (field: string, value: number, min: number, max: number, hint?: string) =>
+  err(new ShadowInvalidConfigError(field, value, { kind: 'range', min, max }, hint));
+
+const shadowAllowed = (field: string, value: number, values: readonly number[], hint?: string) =>
+  err(new ShadowInvalidConfigError(field, value, { kind: 'allowed-values', values }, hint));
+
+const lightBounds = (
+  component: ConstructorParameters<typeof SpawnLightInvalidBoundsError>[0],
+  field: ConstructorParameters<typeof SpawnLightInvalidBoundsError>[1],
+  value: ConstructorParameters<typeof SpawnLightInvalidBoundsError>[2],
+) => err(new SpawnLightInvalidBoundsError(component, field, value));
+
+const numField = (data: Readonly<Record<string, unknown>>, key: string, fallback: number): number =>
+  (data[key] as number | undefined) ?? fallback;
+
+const F32_MAX = 3.4028234663852886e38;
+
+function validateMapSize(
+  data: Readonly<Record<string, unknown>>,
+  fallback: number,
+): LightValidationResult {
+  const mapSize = numField(data, 'mapSize', fallback);
+  return !Number.isInteger(mapSize) || mapSize < 1
+    ? shadowLowerBound('mapSize', mapSize, 1, '>=')
+    : ok(undefined);
+}
+
 function validateDirectedLightData(
   componentName: 'DirectionalLight' | 'SpotLight',
   data: Readonly<Record<string, unknown>>,
@@ -104,119 +147,48 @@ function validateDirectedLightData(
     data.direction as ArrayLike<number> | undefined,
   );
   if (directionError !== null) return err(directionError);
-  const contactShadowLength = (data.contactShadowLength as number | undefined) ?? 0;
-  if (!Number.isFinite(contactShadowLength) || contactShadowLength < 0) {
-    return err(
-      new ShadowInvalidConfigError(
-        'contactShadowLength',
-        contactShadowLength,
-        { kind: 'lower-bound', value: 0, operator: '>=' },
-        'a finite value >= 0 (0 disables contact shadows)',
-      ),
+  const contactShadowLength = numField(data, 'contactShadowLength', 0);
+  if (!Number.isFinite(contactShadowLength) || contactShadowLength < 0)
+    return shadowLowerBound(
+      'contactShadowLength',
+      contactShadowLength,
+      0,
+      '>=',
+      'a finite value >= 0 (0 disables contact shadows)',
     );
-  }
   if (componentName === 'DirectionalLight') {
-    const sourceAngle =
-      (data.sourceAngle as number | undefined) ??
-      (DirectionalLight.fields.sourceAngle.default as number);
-    if (!Number.isFinite(sourceAngle) || sourceAngle < 0) {
-      return err(
-        new ShadowInvalidConfigError(
-          'sourceAngle',
-          sourceAngle,
-          { kind: 'lower-bound', value: 0, operator: '>=' },
-          'a finite angle in degrees >= 0 (0 is a point light)',
-        ),
+    const sourceAngle = numField(
+      data,
+      'sourceAngle',
+      DirectionalLight.fields.sourceAngle.default as number,
+    );
+    if (!Number.isFinite(sourceAngle) || sourceAngle < 0)
+      return shadowLowerBound(
+        'sourceAngle',
+        sourceAngle,
+        0,
+        '>=',
+        'a finite angle in degrees >= 0 (0 is a point light)',
       );
-    }
   }
   return ok(undefined);
 }
 
-/** Projection and update controls share the same admission in all light families. */
-function validateShadowPolicy(
-  data: Readonly<Record<string, unknown>>,
-  kind: 'directional' | 'point' | 'spot',
-): LightValidationResult {
-  for (const field of ['shadowProjection', 'shadowBiasMode'] as const) {
-    const value = (data[field] as number | undefined) ?? 0;
-    if (value !== 0 && value !== 1)
-      return err(
-        new ShadowInvalidConfigError(field, value, { kind: 'allowed-values', values: [0, 1] }),
-      );
-  }
-  for (const [field, fallback, min, max] of [
-    ['shadowRadius', 1, 0, 3.4028234663852886e38],
-    ['shadowIntensity', 1, 0, 1],
-    ['shadowMapAspect', 1, Number.MIN_VALUE, 3.4028234663852886e38],
-    ['shadowRevision', 0, 0, Number.MAX_SAFE_INTEGER],
-  ] as const) {
-    const value = (data[field] as number | undefined) ?? fallback;
-    if (
-      !Number.isFinite(value) ||
-      value < min ||
-      value > max ||
-      (field === 'shadowRevision' && !Number.isSafeInteger(value))
-    )
-      return err(new ShadowInvalidConfigError(field, value, { kind: 'range', min, max }));
-  }
-  if (kind !== 'directional') {
-    const values = kind === 'point' ? [1, 6] : [1, 6, 7];
-    const filter = (data.shadowFilter as number | undefined) ?? 6;
-    if (!values.includes(filter))
-      return err(
-        new ShadowInvalidConfigError('shadowFilter', filter, { kind: 'allowed-values', values }),
-      );
-  }
-  if (data.shadowProjection !== 1) return ok(undefined);
-  if (kind === 'point') {
-    const position = data.shadowPosition as ArrayLike<number> | undefined;
-    if (
-      position?.length !== 3 ||
-      !Array.from(position).every((value) => Number.isFinite(Math.fround(value)))
-    )
-      return err(
-        new ShadowInvalidConfigError(
-          'shadowPosition',
-          0,
-          { kind: 'range', min: -3.4028234663852886e38, max: 3.4028234663852886e38 },
-          'three finite world-space coordinates',
-        ),
-      );
-    return ok(undefined);
-  }
-  const matrix = data.shadowViewProjection as ArrayLike<number> | undefined;
-  if (
-    matrix?.length !== 16 ||
-    !Array.from(matrix).every((value) => Number.isFinite(Math.fround(value)))
-  )
-    return err(
-      new ShadowInvalidConfigError(
-        'shadowViewProjection',
-        0,
-        { kind: 'lower-bound', operator: '>', value: 0 },
-        'a finite nonsingular reverse-Z world-to-clip matrix',
-      ),
-    );
+function isNonsingularMat4(matrix: ArrayLike<number>): boolean {
   // Gaussian elimination checks rank without an absolute scale cutoff: valid
   // orthographic cameras may span very small or very large world distances.
   const rows = Float64Array.from(
     { length: 16 },
     (_, i) => matrix[(i % 4) * 4 + Math.floor(i / 4)] as number,
   );
-  let valid = true;
   for (let col = 0; col < 4; col++) {
     const target = col * 4;
     let pivot = target;
     for (let row = col + 1; row < 4; row++) {
-      const candidate = row * 4;
-      if (Math.abs(rows[candidate + col] as number) > Math.abs(rows[pivot + col] as number))
-        pivot = candidate;
+      if (Math.abs(rows[row * 4 + col] as number) > Math.abs(rows[pivot + col] as number))
+        pivot = row * 4;
     }
-    if (rows[pivot + col] === 0) {
-      valid = false;
-      break;
-    }
+    if (rows[pivot + col] === 0) return false;
     for (let lane = col; lane < 4; lane++)
       [rows[pivot + lane], rows[target + lane]] = [
         rows[target + lane] as number,
@@ -230,20 +202,70 @@ function validateShadowPolicy(
           (rows[offset + lane] as number) - factor * (rows[target + lane] as number);
     }
   }
+  return true;
+}
+
+const isFiniteF32Vec = (
+  values: ArrayLike<number> | undefined,
+  len: number,
+): values is ArrayLike<number> =>
+  values?.length === len && Array.from(values).every((v) => Number.isFinite(Math.fround(v)));
+
+/** Projection and update controls share the same admission in all light families. */
+function validateShadowPolicy(
+  data: Readonly<Record<string, unknown>>,
+  kind: 'directional' | 'point' | 'spot',
+): LightValidationResult {
+  for (const field of ['shadowProjection', 'shadowBiasMode'] as const) {
+    const value = numField(data, field, 0);
+    if (value !== 0 && value !== 1) return shadowAllowed(field, value, [0, 1]);
+  }
+  for (const [field, fallback, min, max] of [
+    ['shadowRadius', 1, 0, F32_MAX],
+    ['shadowIntensity', 1, 0, 1],
+    ['shadowMapAspect', 1, Number.MIN_VALUE, F32_MAX],
+    ['shadowRevision', 0, 0, Number.MAX_SAFE_INTEGER],
+  ] as const) {
+    const value = numField(data, field, fallback);
+    if (
+      !Number.isFinite(value) ||
+      value < min ||
+      value > max ||
+      (field === 'shadowRevision' && !Number.isSafeInteger(value))
+    )
+      return shadowRange(field, value, min, max);
+  }
+  if (kind !== 'directional') {
+    const values = kind === 'point' ? [1, 6] : [1, 6, 7];
+    const filter = numField(data, 'shadowFilter', 6);
+    if (!values.includes(filter)) return shadowAllowed('shadowFilter', filter, values);
+  }
+  if (data.shadowProjection !== 1) return ok(undefined);
+  if (kind === 'point')
+    return isFiniteF32Vec(data.shadowPosition as ArrayLike<number> | undefined, 3)
+      ? ok(undefined)
+      : shadowRange('shadowPosition', 0, -F32_MAX, F32_MAX, 'three finite world-space coordinates');
+  const matrix = data.shadowViewProjection as ArrayLike<number> | undefined;
+  if (!isFiniteF32Vec(matrix, 16))
+    return shadowLowerBound(
+      'shadowViewProjection',
+      0,
+      0,
+      '>',
+      'a finite nonsingular reverse-Z world-to-clip matrix',
+    );
   if (
-    !valid ||
-    (kind === 'directional' &&
-      ([3, 7, 11].some((index) => matrix[index] !== 0) || matrix[15] !== 1))
+    !isNonsingularMat4(matrix) ||
+    (kind === 'directional' && ([3, 7, 11].some((i) => matrix[i] !== 0) || matrix[15] !== 1))
   )
-    return err(
-      new ShadowInvalidConfigError(
-        'shadowViewProjection',
-        0,
-        { kind: 'lower-bound', operator: '>', value: 0 },
-        kind === 'directional'
-          ? 'a nonsingular orthographic reverse-Z matrix'
-          : 'a nonsingular reverse-Z matrix',
-      ),
+    return shadowLowerBound(
+      'shadowViewProjection',
+      0,
+      0,
+      '>',
+      kind === 'directional'
+        ? 'a nonsingular orthographic reverse-Z matrix'
+        : 'a nonsingular reverse-Z matrix',
     );
   return ok(undefined);
 }
@@ -253,118 +275,63 @@ export function validateDirectionalLightData(
   data: Readonly<Record<string, unknown>>,
 ): LightValidationResult {
   const directed = validateDirectedLightData('DirectionalLight', data);
-  if (!directed.ok) return directed;
-  if (data.castShadow !== true) return ok(undefined);
-
-  const mapSize =
-    (data.mapSize as number | undefined) ?? (DirectionalLight.fields.mapSize.default as number);
-  if (!Number.isInteger(mapSize) || mapSize < 1) {
-    return err(
-      new ShadowInvalidConfigError('mapSize', mapSize, {
-        kind: 'lower-bound',
-        value: 1,
-        operator: '>=',
-      }),
-    );
-  }
+  if (!directed.ok || data.castShadow !== true) return directed;
+  const f = DirectionalLight.fields;
+  const mapOk = validateMapSize(data, f.mapSize.default as number);
+  if (!mapOk.ok) return mapOk;
   const policy = validateShadowPolicy(data, 'directional');
   if (!policy.ok) return policy;
-  const cascadeCount =
-    (data.cascadeCount as number | undefined) ??
-    (DirectionalLight.fields.cascadeCount.default as number);
-  if (cascadeCount < 1 || cascadeCount > 4 || !Number.isInteger(cascadeCount)) {
-    return err(
-      new ShadowInvalidConfigError('cascadeCount', cascadeCount, { kind: 'range', min: 1, max: 4 }),
-    );
+  for (const [field, fallback, min, max, integer] of [
+    ['cascadeCount', f.cascadeCount.default as number, 1, 4, true],
+    ['splitLambda', f.splitLambda.default as number, 0, 1, false],
+    ['cascadeBlend', 0.2, 0, 0.5, false],
+  ] as const) {
+    const value = numField(data, field, fallback);
+    if (value < min || value > max || (integer && !Number.isInteger(value)))
+      return shadowRange(field, value, min, max);
   }
-  const splitLambda =
-    (data.splitLambda as number | undefined) ??
-    (DirectionalLight.fields.splitLambda.default as number);
-  if (splitLambda < 0 || splitLambda > 1) {
-    return err(
-      new ShadowInvalidConfigError('splitLambda', splitLambda, { kind: 'range', min: 0, max: 1 }),
-    );
-  }
-  const cascadeBlend = (data.cascadeBlend as number | undefined) ?? 0.2;
-  if (cascadeBlend < 0 || cascadeBlend > 0.5) {
-    return err(
-      new ShadowInvalidConfigError('cascadeBlend', cascadeBlend, {
-        kind: 'range',
-        min: 0,
-        max: 0.5,
-      }),
-    );
-  }
-  const shadowDistance =
-    (data.shadowDistance as number | undefined) ??
-    (DirectionalLight.fields.shadowDistance.default as number);
-  if (shadowDistance <= 0) {
-    return err(
-      new ShadowInvalidConfigError('shadowDistance', shadowDistance, {
-        kind: 'lower-bound',
-        value: 0,
-        operator: '>',
-      }),
-    );
-  }
-  const shadowFilter =
-    (data.shadowFilter as number | undefined) ??
-    (DirectionalLight.fields.shadowFilter.default as number);
+  const shadowDistance = numField(data, 'shadowDistance', f.shadowDistance.default as number);
+  if (shadowDistance <= 0) return shadowLowerBound('shadowDistance', shadowDistance, 0, '>');
+  const shadowFilter = numField(data, 'shadowFilter', f.shadowFilter.default as number);
   const allowedFilters = Object.values(DirectionalShadowFilterValue);
-  if (!Number.isFinite(shadowFilter) || !allowedFilters.includes(shadowFilter as never)) {
-    return err(
-      new ShadowInvalidConfigError(
-        'shadowFilter',
-        shadowFilter,
-        { kind: 'allowed-values', values: allowedFilters },
-        'one of [pcf1, pcf3, pcf5, pcssMedium, pcssHigh, pcfVogel, pcfSoft, variance]',
-      ),
+  if (!Number.isFinite(shadowFilter) || !allowedFilters.includes(shadowFilter as never))
+    return shadowAllowed(
+      'shadowFilter',
+      shadowFilter,
+      allowedFilters,
+      'one of [pcf1, pcf3, pcf5, pcssMedium, pcssHigh, pcfVogel, pcfSoft, variance]',
     );
-  }
   if (
     shadowFilter === DirectionalShadowFilterValue.pcssMedium ||
     shadowFilter === DirectionalShadowFilterValue.pcssHigh
   ) {
-    const shadowAngularRadius = (data.shadowAngularRadius as number | undefined) ?? 0.00465;
-    if (!Number.isFinite(shadowAngularRadius)) {
-      return err(
-        new ShadowInvalidConfigError('shadowAngularRadius', shadowAngularRadius, {
-          kind: 'range',
-          min: PCSS_RADIUS_MIN,
-          max: PCSS_RADIUS_MAX,
-        }),
-      );
-    }
+    const shadowAngularRadius = numField(data, 'shadowAngularRadius', 0.00465);
     // ECS stores this field as f32; both authored endpoints round outward.
     // Accept their stored representations, but not the adjacent out-of-range f32.
     if (
+      !Number.isFinite(shadowAngularRadius) ||
       shadowAngularRadius < Math.fround(PCSS_RADIUS_MIN) ||
       shadowAngularRadius > Math.fround(PCSS_RADIUS_MAX)
-    ) {
-      return err(
-        new ShadowInvalidConfigError('shadowAngularRadius', shadowAngularRadius, {
-          kind: 'range',
-          min: PCSS_RADIUS_MIN,
-          max: PCSS_RADIUS_MAX,
-        }),
+    )
+      return shadowRange(
+        'shadowAngularRadius',
+        shadowAngularRadius,
+        PCSS_RADIUS_MIN,
+        PCSS_RADIUS_MAX,
       );
-    }
-    const maxPenumbraTexels = (data.maxPenumbraTexels as number | undefined) ?? 32;
+    const maxPenumbraTexels = numField(data, 'maxPenumbraTexels', 32);
     if (
-      !Number.isFinite(maxPenumbraTexels) ||
       !Number.isInteger(maxPenumbraTexels) ||
       maxPenumbraTexels < PCSS_PENUMBRA_MIN ||
       maxPenumbraTexels > PCSS_PENUMBRA_MAX
-    ) {
-      return err(
-        new ShadowInvalidConfigError(
-          'maxPenumbraTexels',
-          maxPenumbraTexels,
-          { kind: 'range', min: PCSS_PENUMBRA_MIN, max: PCSS_PENUMBRA_MAX },
-          'a finite integer in [1, 64]',
-        ),
+    )
+      return shadowRange(
+        'maxPenumbraTexels',
+        maxPenumbraTexels,
+        PCSS_PENUMBRA_MIN,
+        PCSS_PENUMBRA_MAX,
+        'a finite integer in [1, 64]',
       );
-    }
   }
   return ok(undefined);
 }
@@ -376,23 +343,15 @@ export function resolvePunctualShadowFarPlane(
   fallback: number,
 ): Result<number, ShadowInvalidConfigError> {
   if (!Number.isFinite(nearPlane) || nearPlane <= 0)
-    return err(
-      new ShadowInvalidConfigError(
-        'nearPlane',
-        nearPlane,
-        { kind: 'lower-bound', value: 0, operator: '>' },
-        'a finite value > 0',
-      ),
-    );
+    return shadowLowerBound('nearPlane', nearPlane, 0, '>', 'a finite value > 0');
   const farPlane = Number.isFinite(range) && range > 0 ? range : fallback;
   if (!Number.isFinite(farPlane) || farPlane <= nearPlane)
-    return err(
-      new ShadowInvalidConfigError(
-        'farPlane',
-        farPlane,
-        { kind: 'lower-bound', value: nearPlane, operator: '>' },
-        'a finite far plane beyond nearPlane; reduce nearPlane for short-range lights',
-      ),
+    return shadowLowerBound(
+      'farPlane',
+      farPlane,
+      nearPlane,
+      '>',
+      'a finite far plane beyond nearPlane; reduce nearPlane for short-range lights',
     );
   return ok(farPlane);
 }
@@ -404,33 +363,24 @@ function validatePunctualShadowData(
 ): LightValidationResult {
   const policy = validateShadowPolicy(data, component === PointLightShadow ? 'point' : 'spot');
   if (!policy.ok) return policy;
-  const mapSize =
-    (data.mapSize as number | undefined) ?? (component.fields.mapSize.default as number);
-  if (!Number.isInteger(mapSize) || mapSize < 1)
-    return err(
-      new ShadowInvalidConfigError('mapSize', mapSize, {
-        kind: 'lower-bound',
-        value: 1,
-        operator: '>=',
-      }),
-    );
-  const nearPlane =
-    (data.nearPlane as number | undefined) ?? (component.fields.nearPlane.default as number);
-  const farPlane =
-    (data.farPlane as number | undefined) ?? (component.fields.farPlane.default as number);
-  const projection = resolvePunctualShadowFarPlane(range, nearPlane, farPlane);
+  const f = component.fields;
+  const mapOk = validateMapSize(data, f.mapSize.default as number);
+  if (!mapOk.ok) return mapOk;
+  const projection = resolvePunctualShadowFarPlane(
+    range,
+    numField(data, 'nearPlane', f.nearPlane.default as number),
+    numField(data, 'farPlane', f.farPlane.default as number),
+  );
   if (!projection.ok) return projection;
-  const pcfKernelSize = (data.pcfKernelSize as number | undefined) ?? 3;
-  if (!Number.isFinite(pcfKernelSize) || pcfKernelSize < 1) {
-    return err(
-      new ShadowInvalidConfigError(
-        'pcfKernelSize',
-        pcfKernelSize,
-        { kind: 'lower-bound', operator: '>=', value: 1 },
-        'a finite footprint diameter >= 1',
-      ),
+  const pcfKernelSize = numField(data, 'pcfKernelSize', 3);
+  if (!Number.isFinite(pcfKernelSize) || pcfKernelSize < 1)
+    return shadowLowerBound(
+      'pcfKernelSize',
+      pcfKernelSize,
+      1,
+      '>=',
+      'a finite footprint diameter >= 1',
     );
-  }
   return ok(undefined);
 }
 
@@ -440,25 +390,19 @@ export function validateSpotLightData(
 ): LightValidationResult {
   const directed = validateDirectedLightData('SpotLight', data);
   if (!directed.ok) return directed;
-
-  const range = (data.range as number | undefined) ?? (SpotLight.fields.range.default as number);
-  if (typeof range !== 'number' || Number.isNaN(range) || range < 0) {
-    return err(new SpawnLightInvalidBoundsError('SpotLight', 'range', range));
-  }
-  const innerConeDeg =
-    (data.innerConeDeg as number | undefined) ?? (SpotLight.fields.innerConeDeg.default as number);
-  const outerConeDeg =
-    (data.outerConeDeg as number | undefined) ?? (SpotLight.fields.outerConeDeg.default as number);
-  if (!Number.isFinite(outerConeDeg) || outerConeDeg <= 0 || outerConeDeg > 90) {
-    return err(new SpawnLightInvalidBoundsError('SpotLight', 'outerNinety', outerConeDeg));
-  }
-  if (!Number.isFinite(innerConeDeg) || innerConeDeg < 0 || outerConeDeg < innerConeDeg) {
-    return err(new SpawnLightInvalidBoundsError('SpotLight', 'innerOuter', outerConeDeg));
-  }
-  if (data.castShadow !== true) return ok(undefined);
-  const shadow = validatePunctualShadowData(data, SpotLight, range);
-  if (!shadow.ok) return shadow;
-  return ok(undefined);
+  const f = SpotLight.fields;
+  const range = numField(data, 'range', f.range.default as number);
+  if (typeof range !== 'number' || Number.isNaN(range) || range < 0)
+    return lightBounds('SpotLight', 'range', range);
+  const innerConeDeg = numField(data, 'innerConeDeg', f.innerConeDeg.default as number);
+  const outerConeDeg = numField(data, 'outerConeDeg', f.outerConeDeg.default as number);
+  if (!Number.isFinite(outerConeDeg) || outerConeDeg <= 0 || outerConeDeg > 90)
+    return lightBounds('SpotLight', 'outerNinety', outerConeDeg);
+  if (!Number.isFinite(innerConeDeg) || innerConeDeg < 0 || outerConeDeg < innerConeDeg)
+    return lightBounds('SpotLight', 'innerOuter', outerConeDeg);
+  return data.castShadow === true
+    ? validatePunctualShadowData(data, SpotLight, range)
+    : ok(undefined);
 }
 
 /** Validate point-light shadow payloads at the render owner boundary. */
@@ -472,30 +416,24 @@ export function validatePointLightShadowData(
 export function validateRectAreaLightData(
   data: Readonly<Record<string, unknown>>,
 ): LightValidationResult {
-  const intensity = (data.intensity as number | undefined) ?? 1;
-  if (typeof intensity !== 'number' || !Number.isFinite(intensity) || intensity < 0) {
-    return err(new SpawnLightInvalidBoundsError('RectAreaLight', 'intensity', intensity));
-  }
+  const intensity = numField(data, 'intensity', 1);
+  if (typeof intensity !== 'number' || !Number.isFinite(intensity) || intensity < 0)
+    return lightBounds('RectAreaLight', 'intensity', intensity);
   const color = (data.color as ArrayLike<number> | undefined) ?? [1, 1, 1];
   if (
     color.length !== 3 ||
-    Array.from(color).some(
-      (value) => typeof value !== 'number' || !Number.isFinite(value) || value < 0,
-    )
-  ) {
-    return err(new SpawnLightInvalidBoundsError('RectAreaLight', 'color', Array.from(color)));
-  }
+    Array.from(color).some((v) => typeof v !== 'number' || !Number.isFinite(v) || v < 0)
+  )
+    return lightBounds('RectAreaLight', 'color', Array.from(color));
   for (const field of ['width', 'height', 'range'] as const) {
-    const value =
-      (data[field] as number | undefined) ?? (RectAreaLight.fields[field].default as number);
+    const value = numField(data, field, RectAreaLight.fields[field].default as number);
     if (
       typeof value !== 'number' ||
       Number.isNaN(value) ||
       value <= 0 ||
       (field !== 'range' && !Number.isFinite(value))
-    ) {
-      return err(new SpawnLightInvalidBoundsError('RectAreaLight', field, value));
-    }
+    )
+      return lightBounds('RectAreaLight', field, value);
   }
   return ok(undefined);
 }
@@ -506,21 +444,16 @@ export function validateLightProbeData(
 ): LightValidationResult {
   const irradiance = data.irradiance as ArrayLike<number> | undefined;
   if (
-    irradiance === undefined ||
-    irradiance.length !== 27 ||
-    Array.from(irradiance).some((value) => typeof value !== 'number' || !Number.isFinite(value))
-  ) {
-    return err(
-      new SpawnLightInvalidBoundsError(
-        'LightProbe',
-        'irradiance',
-        irradiance === undefined ? [] : Array.from(irradiance),
-      ),
+    irradiance?.length !== 27 ||
+    Array.from(irradiance).some((v) => typeof v !== 'number' || !Number.isFinite(v))
+  )
+    return lightBounds(
+      'LightProbe',
+      'irradiance',
+      irradiance === undefined ? [] : Array.from(irradiance),
     );
-  }
-  const radius = (data.radius as number | undefined) ?? R_MIN;
-  if (typeof radius !== 'number' || !Number.isFinite(radius) || radius < R_MIN) {
-    return err(new SpawnLightInvalidBoundsError('LightProbe', 'radius', radius));
-  }
+  const radius = numField(data, 'radius', R_MIN);
+  if (typeof radius !== 'number' || !Number.isFinite(radius) || radius < R_MIN)
+    return lightBounds('LightProbe', 'radius', radius);
   return ok(undefined);
 }

@@ -5,6 +5,8 @@
 // envelope and runtime constructors are derived from it so `.code` and
 // `.detail` stay correlated for consumers.
 
+import { DomainError } from './domain-error.js';
+
 /** Closed code union, derived from the detail map below. */
 interface ImageErrorDetailByCode {
   'image-decode-failed': {
@@ -148,23 +150,15 @@ export const IMAGE_ERROR_EXPECTED: Readonly<Record<ImageErrorCode, string>> = {
 
 /** Runtime implementation of the correlated `ImageErrorFor<C>` envelope. */
 export class ImageErrorImpl<C extends ImageErrorCode = ImageErrorCode>
-  extends Error
+  extends DomainError<C, ImageErrorDetailFor<C>>
   implements ImageErrorFor<C>
 {
-  readonly code: C;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: ImageErrorDetailFor<C>;
+  declare readonly detail: ImageErrorDetailFor<C>;
 
   constructor(detail: ImageErrorDetailFor<C>, expected = IMAGE_ERROR_EXPECTED[detail.code]) {
     const code = detail.code;
     const hint = IMAGE_ERROR_HINTS[code];
-    super(`[ImageError ${code}] expected: ${expected}; hint: ${hint}`);
-    this.name = 'ImageError';
-    this.code = code;
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = detail;
+    super('ImageError', code, expected, hint, detail);
   }
 }
 

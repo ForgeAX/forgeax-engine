@@ -34,16 +34,26 @@ export function dawnFileOwnerCosts(files: Readonly<Record<string, number | undef
 }
 
 /** Select matching core receipts without loading historical snapshots. */
+function measuredProfile(environment: NodeJS.ProcessEnv) {
+  const core = environment.FORGEAX_CI_CORE_VALIDATION;
+  const lightweight = environment.FORGEAX_DAWN_LIGHTWEIGHT;
+  if (core === '1' && lightweight === '1') return ledger.coreProfile;
+  if (core === '0' && lightweight === '0') return ledger.fullProfile;
+  return undefined;
+}
+
+// Split nightly moves complete files between native owners and smoke jobs.
+// Charge those native owners using their remaining work on the split profile.
+export function dawnSplitSmokeOwnerCosts(environment = process.env) {
+  return environment.FORGEAX_DAWN_SPLIT_SMOKE === '1' &&
+    environment.FORGEAX_DAWN_OMIT_AUTHORING_CAPTURES === '1' &&
+    measuredProfile(environment) === ledger.fullProfile
+    ? new Map(Object.entries(ledger.fullProfile.splitSmoke.owners))
+    : new Map<string, number>();
+}
+
 export function dawnPlanningOwnerCosts(environment = process.env) {
-  return new Map(
-    Object.entries({
-      ...ledger.owners,
-      ...(environment.FORGEAX_CI_CORE_VALIDATION === '1' &&
-      environment.FORGEAX_DAWN_LIGHTWEIGHT === '1'
-        ? ledger.coreProfile.owners
-        : {}),
-    }),
-  );
+  return new Map(Object.entries({ ...ledger.owners, ...measuredProfile(environment)?.owners }));
 }
 
 export function dawnPlanningFileCosts(environment = process.env) {
@@ -51,10 +61,7 @@ export function dawnPlanningFileCosts(environment = process.env) {
     Object.entries({
       ...ledger.fileReserves,
       ...ledger.files,
-      ...(environment.FORGEAX_CI_CORE_VALIDATION === '1' &&
-      environment.FORGEAX_DAWN_LIGHTWEIGHT === '1'
-        ? ledger.coreProfile.files
-        : {}),
+      ...measuredProfile(environment)?.files,
     }),
   );
   for (const family of DAWN_ORDINARY_FILE_FAMILIES) {

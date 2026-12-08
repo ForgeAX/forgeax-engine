@@ -14,10 +14,7 @@ it('material adoption keeps a large shared geometry source out of candidate proj
     p.residentSource,
     p.residentRows.map((row) => ({
       ...row,
-      fact:
-        row.fact === undefined
-          ? undefined
-          : { ...row.fact, material: { ...row.fact.material, standardTextureMask: 2 } },
+      fact: row.fact === undefined ? undefined : { ...row.fact, standardTextureMask: 2 },
     })),
   );
   const result = owner.update(next).active;
@@ -30,4 +27,5 @@ it('material adoption keeps a large shared geometry source out of candidate proj
   });
   expect(result.materialBatches).toHaveLength(1);
   expect(first.batches.at(0)?.standardTextureMask).not.toBe(2);
+  expect(result.batches.at(0)?.standardTextureMask).toBe(2);
 });

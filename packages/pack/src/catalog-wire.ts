@@ -1,5 +1,4 @@
 import {
-  ASSET_ERROR_HINTS,
   AssetError,
   type AssetPublicationEnvelope,
   type CatalogEntry,
@@ -10,6 +9,12 @@ import {
   RUNTIME_CATALOG_SNAPSHOT_SCHEMA,
   type RuntimeCatalogSnapshot,
 } from '@forgeax/engine-types';
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
+const hasText = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+const isStringArray = (v: unknown): v is readonly string[] =>
+  Array.isArray(v) && v.every((i) => typeof i === 'string');
 
 export interface CompactCatalogWire {
   readonly schemaVersion: 'pack-index-tables/1';
@@ -26,36 +31,25 @@ export interface RuntimeCatalogWire extends Omit<RuntimeCatalogSnapshot, 'entrie
   readonly entries: CompactCatalogWire | readonly CatalogEntry[];
 }
 
-function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function strings(value: unknown): boolean {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string');
-}
-
 /** Inline assets can lack a source path. This projection is used for identity lookup. */
 export type CatalogNavigationRow = Omit<CatalogEntry, 'sourcePath'> & {
   readonly sourcePath?: string;
 };
 
+const isStr = (v: unknown) => typeof v === 'string';
+const LIFECYCLES = ['missing', 'cooking', 'current', 'stale', 'failed'];
 const navigationFields = {
-  name: (value: unknown) => typeof value === 'string',
-  sourcePath: (value: unknown) => typeof value === 'string',
-  cookReceiptUrl: (value: unknown) => typeof value === 'string',
-  packageId: (value: unknown) => typeof value === 'string',
-  sourceKey: (value: unknown) => typeof value === 'string',
-  sourceIndex: (value: unknown) => typeof value === 'number',
+  name: isStr,
+  sourcePath: isStr,
+  cookReceiptUrl: isStr,
+  packageId: isStr,
+  sourceKey: isStr,
+  sourceIndex: (v: unknown) => typeof v === 'number',
   relations: Array.isArray,
   diagnostics: Array.isArray,
-  subject: (value: unknown) => value === 'internal-asset' || value === 'imported-output',
-  execution: (value: unknown) => value === 'direct' || value === 'cooked',
-  lifecycle: (value: unknown) =>
-    value === 'missing' ||
-    value === 'cooking' ||
-    value === 'current' ||
-    value === 'stale' ||
-    value === 'failed',
+  subject: (v: unknown) => v === 'internal-asset' || v === 'imported-output',
+  execution: (v: unknown) => v === 'direct' || v === 'cooked',
+  lifecycle: (v: unknown) => isStr(v) && LIFECYCLES.includes(v),
 } satisfies Partial<Record<keyof CatalogNavigationRow, (value: unknown) => boolean>>;
 const navigationChecks = Object.entries(navigationFields);
 const producerFields = [
@@ -85,40 +79,25 @@ function isRawSourceLocator(packageUrl: string): boolean {
   );
 }
 
-function navigationError(expected: string): Result<never, AssetError> {
-  return err(
-    new AssetError({
-      code: 'asset-parse-failed',
-      expected,
-      hint: ASSET_ERROR_HINTS['asset-parse-failed'],
-    }),
-  );
-}
+const navigationError = (expected: string): Result<never, AssetError> =>
+  err(new AssetError({ code: 'asset-parse-failed', expected }));
 
 /** Keep locator metadata in the Pack and preserve legacy inline navigation rows. */
 export function readCatalogNavigationRow(raw: unknown): Result<CatalogNavigationRow, AssetError> {
-  if (!record(raw)) return navigationError('each catalog row to be an object');
+  if (!isRecord(raw)) return navigationError('each catalog row to be an object');
   if (locatorFields.some((key) => key in raw))
     return navigationError('catalog rows to expose navigation fields only');
   const { guid, packageUrl, kind } = raw;
-  if (
-    typeof guid !== 'string' ||
-    !guid ||
-    typeof packageUrl !== 'string' ||
-    !packageUrl ||
-    typeof kind !== 'string' ||
-    !kind
-  )
+  if (!hasText(guid) || !hasText(packageUrl) || !hasText(kind))
     return navigationError('each catalog row to contain guid, packageUrl, and kind strings');
   if (isRawSourceLocator(packageUrl))
     return navigationError(`catalog packageUrl ${packageUrl} to identify a cooked package`);
-  if (raw.refs !== undefined && !strings(raw.refs))
+  if (raw.refs !== undefined && !isStringArray(raw.refs))
     return navigationError(`catalog refs for GUID ${guid} to be a string array`);
-  if (raw.sourceOverrides !== undefined && !record(raw.sourceOverrides))
+  if (raw.sourceOverrides !== undefined && !isRecord(raw.sourceOverrides))
     return navigationError(`catalog sourceOverrides for GUID ${guid} to be an object`);
   if (raw.sourceOverrideDescriptors !== undefined && !Array.isArray(raw.sourceOverrideDescriptors))
     return navigationError(`catalog sourceOverrideDescriptors for GUID ${guid} to be an array`);
-
   const row = { guid, packageUrl, kind };
   const fields: Record<string, unknown> = row;
   for (const [key, check] of navigationChecks) if (check(raw[key])) fields[key] = raw[key];
@@ -126,72 +105,70 @@ export function readCatalogNavigationRow(raw: unknown): Result<CatalogNavigation
   return ok(row);
 }
 
+const firstNonString = (obj: Record<string, unknown>, keys: readonly string[]) =>
+  keys.find((k) => !isStr(obj[k]));
+
 function publicationField(value: unknown): string | undefined {
-  if (!record(value)) return '';
+  if (!isRecord(value)) return '';
   if (value.schemaVersion !== 'asset-publication/1') return '.schemaVersion';
-  for (const key of ['sourcePath', 'sourceRevision', 'digest', 'outputSetDigest']) {
-    if (typeof value[key] !== 'string') return `.${key}`;
-  }
+  const badRoot = firstNonString(value, [
+    'sourcePath',
+    'sourceRevision',
+    'digest',
+    'outputSetDigest',
+  ]);
+  if (badRoot) return `.${badRoot}`;
   if (typeof value.generation !== 'number' || !Number.isSafeInteger(value.generation))
     return '.generation';
   if (!Array.isArray(value.outputs)) return '.outputs';
-  for (let index = 0; index < value.outputs.length; index++) {
-    const output = value.outputs[index];
-    if (!record(output)) return `.outputs[${index}]`;
-    for (const key of ['guid', 'sourceKey', 'kind', 'digest']) {
-      if (typeof output[key] !== 'string') return `.outputs[${index}].${key}`;
-    }
-    if (!strings(output.refs)) return `.outputs[${index}].refs`;
+  for (let i = 0; i < value.outputs.length; i++) {
+    const out = value.outputs[i];
+    if (!isRecord(out)) return `.outputs[${i}]`;
+    const badOut = firstNonString(out, ['guid', 'sourceKey', 'kind', 'digest']);
+    if (badOut) return `.outputs[${i}].${badOut}`;
+    if (!isStringArray(out.refs)) return `.outputs[${i}].refs`;
   }
   if (!Array.isArray(value.externalEvidence)) return '.externalEvidence';
   const receipt = value.receipt;
-  if (!record(receipt)) return '.receipt';
+  if (!isRecord(receipt)) return '.receipt';
   if (receipt.schemaVersion !== 'asset-publication-receipt/1') return '.receipt.schemaVersion';
-  for (const key of [
+  const badRec = firstNonString(receipt, [
     'sourcePath',
     'sourceRevision',
     'inputFingerprint',
     'outputDigest',
     'outputSetDigest',
-  ]) {
-    if (typeof receipt[key] !== 'string') return `.receipt.${key}`;
-  }
-  if (!Array.isArray(receipt.externalEvidence)) return '.receipt.externalEvidence';
-  return undefined;
+  ]);
+  if (badRec) return `.receipt.${badRec}`;
+  return Array.isArray(receipt.externalEvidence) ? undefined : '.receipt.externalEvidence';
 }
 
+const PROJECTION_OPS = [
+  'preview',
+  'save',
+  'rebuild',
+  'sourceOverride',
+  'instanceOverride',
+  'promote',
+];
+
 function projectionField(value: unknown): string | undefined {
-  if (!record(value)) return '';
-  if (value.subject !== 'internal-asset' && value.subject !== 'imported-output') return '.subject';
-  if (value.execution !== 'direct' && value.execution !== 'cooked') return '.execution';
-  if (
-    typeof value.lifecycle !== 'string' ||
-    !['missing', 'cooking', 'current', 'stale', 'failed'].includes(value.lifecycle)
-  )
-    return '.lifecycle';
-  if (!record(value.operations)) return '.operations';
-  for (const name of [
-    'preview',
-    'save',
-    'rebuild',
-    'sourceOverride',
-    'instanceOverride',
-    'promote',
-  ]) {
-    const operation = value.operations[name];
-    if (!record(operation)) return `.operations.${name}`;
-    if (operation.operation !== name) return `.operations.${name}.operation`;
-    if (typeof operation.enabled !== 'boolean') return `.operations.${name}.enabled`;
-    if (operation.reason !== undefined && typeof operation.reason !== 'string')
-      return `.operations.${name}.reason`;
+  if (!isRecord(value)) return '';
+  if (!navigationFields.subject(value.subject)) return '.subject';
+  if (!navigationFields.execution(value.execution)) return '.execution';
+  if (!navigationFields.lifecycle(value.lifecycle)) return '.lifecycle';
+  if (!isRecord(value.operations)) return '.operations';
+  for (const name of PROJECTION_OPS) {
+    const op = value.operations[name];
+    if (!isRecord(op)) return `.operations.${name}`;
+    if (op.operation !== name) return `.operations.${name}.operation`;
+    if (typeof op.enabled !== 'boolean') return `.operations.${name}.enabled`;
+    if (op.reason !== undefined && !isStr(op.reason)) return `.operations.${name}.reason`;
   }
   if (value.lastKnownGood !== undefined) {
-    if (!record(value.lastKnownGood)) return '.lastKnownGood';
-    if (typeof value.lastKnownGood.packageUrl !== 'string') return '.lastKnownGood.packageUrl';
-    if (
-      value.lastKnownGood.receiptUrl !== undefined &&
-      typeof value.lastKnownGood.receiptUrl !== 'string'
-    )
+    if (!isRecord(value.lastKnownGood)) return '.lastKnownGood';
+    if (!isStr(value.lastKnownGood.packageUrl)) return '.lastKnownGood.packageUrl';
+    if (value.lastKnownGood.receiptUrl !== undefined && !isStr(value.lastKnownGood.receiptUrl))
       return '.lastKnownGood.receiptUrl';
   }
   return undefined;
@@ -220,20 +197,14 @@ function catalogTable<T extends object>(invalidField: (value: unknown) => string
         index = values.length;
         indices.set(serialized, index);
         values.push(value);
-      } else {
-        repeated = true;
-      }
-      // Equal cache-restored values retain only their table index, not another
-      // complete serialized publication or projection per object.
+      } else repeated = true;
       objectIndices.set(value, index);
       return index;
     },
   };
 }
 
-/** Transport only: keep every producer field and complete publication tuple.
- * Invalid typed producer input is a programmer error and throws TypeError.
- */
+/** Transport only: keep every producer field and complete publication tuple. */
 export function encodeCatalogWire(
   catalog: RuntimeCatalogSnapshot | readonly CatalogEntry[],
 ): RuntimeCatalogWire | CompactCatalogWire | readonly CatalogEntry[] {
@@ -250,9 +221,8 @@ function encodeCatalogRows(
   const compact: CompactCatalogWire = {
     schemaVersion: 'pack-index-tables/1',
     entries: entries.map((entry) => {
-      if (Object.hasOwn(entry, 'publicationIndex') || Object.hasOwn(entry, 'projectionIndex')) {
+      if (Object.hasOwn(entry, 'publicationIndex') || Object.hasOwn(entry, 'projectionIndex'))
         throw new TypeError('catalog row already contains a wire table index');
-      }
       const { publication, projection, ...row } = entry;
       return {
         ...row,
@@ -284,74 +254,94 @@ function wireFailure(field: string, index?: number): Result<never, AssetError> {
   );
 }
 
-function wireTable(
+interface WireTable {
+  readonly name: 'publications' | 'projections';
+  readonly target: 'publication' | 'projection';
+  readonly index: string;
+  readonly values: readonly unknown[];
+  readonly field: (value: unknown) => string | undefined;
+  readonly used: Set<number>;
+}
+
+const wireTable = (
   name: 'publications' | 'projections',
   target: 'publication' | 'projection',
   values: readonly unknown[],
   field: (value: unknown) => string | undefined,
-) {
-  return { name, target, index: `${target}Index`, values, field, used: new Set<number>() };
+): WireTable => ({ name, target, index: `${target}Index`, values, field, used: new Set<number>() });
+
+function decodeCompactRows(
+  rawEntries: readonly unknown[],
+  tables: readonly WireTable[],
+): Result<readonly CatalogEntry[], AssetError> {
+  const entries: CatalogEntry[] = [];
+  for (let i = 0; i < rawEntries.length; i++) {
+    const entry = rawEntries[i];
+    if (!isRecord(entry)) return wireFailure(`entries[${i}]`, i);
+    if (Object.hasOwn(entry, 'publication')) return wireFailure(`entries[${i}].publication`, i);
+    if (Object.hasOwn(entry, 'projection')) return wireFailure(`entries[${i}].projection`, i);
+    const { publicationIndex: _pub, projectionIndex: _proj, ...row } = entry;
+    for (const table of tables) {
+      if (!Object.hasOwn(entry, table.index)) continue;
+      const ref = entry[table.index];
+      if (
+        typeof ref !== 'number' ||
+        !Number.isSafeInteger(ref) ||
+        ref < 0 ||
+        ref >= table.values.length
+      )
+        return wireFailure(`entries[${i}].${table.index}`, i);
+      table.used.add(ref);
+      row[table.target] = table.values[ref];
+    }
+    entries.push(row as unknown as CatalogEntry);
+  }
+  return ok(entries);
 }
 
 /** Restore existing readonly rows before ordinary Catalog validation. */
 export function decodeCatalogWire(raw: unknown): Result<readonly CatalogEntry[], AssetError> {
-  if (record(raw) && raw.schemaVersion === RUNTIME_CATALOG_SNAPSHOT_SCHEMA) {
-    if (typeof raw.scopeId !== 'string') return wireFailure('scopeId');
+  if (isRecord(raw) && raw.schemaVersion === RUNTIME_CATALOG_SNAPSHOT_SCHEMA) {
+    if (!isStr(raw.scopeId)) return wireFailure('scopeId');
     if (typeof raw.generation !== 'number' || !Number.isSafeInteger(raw.generation))
       return wireFailure('generation');
     if (raw.authority !== 'authoritative') return wireFailure('authority');
-    // Unwrap exactly one scope; nested scoped containers are not row transport.
     raw = raw.entries;
   }
   if (Array.isArray(raw)) return ok(raw as readonly CatalogEntry[]);
-  if (!record(raw)) return wireFailure('catalog');
+  if (!isRecord(raw)) return wireFailure('catalog');
   if (raw.schemaVersion !== 'pack-index-tables/1') return wireFailure('schemaVersion');
-  const unknownField = Object.keys(raw).find(
-    (key) => !['schemaVersion', 'entries', 'publications', 'projections'].includes(key),
+  const unknown = Object.keys(raw).find(
+    (k) => !['schemaVersion', 'entries', 'publications', 'projections'].includes(k),
   );
-  if (unknownField !== undefined) return wireFailure(unknownField);
-  if (!Array.isArray(raw.entries)) return wireFailure('entries');
-  if (!Array.isArray(raw.publications)) return wireFailure('publications');
-  if (!Array.isArray(raw.projections)) return wireFailure('projections');
-  const publications = wireTable('publications', 'publication', raw.publications, publicationField);
-  const projections = wireTable('projections', 'projection', raw.projections, projectionField);
+  if (unknown !== undefined) return wireFailure(unknown);
+  for (const field of ['entries', 'publications', 'projections'] as const)
+    if (!Array.isArray(raw[field])) return wireFailure(field);
+  const publications = wireTable(
+    'publications',
+    'publication',
+    raw.publications as unknown[],
+    publicationField,
+  );
+  const projections = wireTable(
+    'projections',
+    'projection',
+    raw.projections as unknown[],
+    projectionField,
+  );
   const tables = [publications, projections];
   for (const table of tables) {
-    for (let index = 0; index < table.values.length; index++) {
-      const field = table.field(table.values[index]);
-      if (field !== undefined) return wireFailure(`${table.name}[${index}]${field}`, index);
+    for (let i = 0; i < table.values.length; i++) {
+      const bad = table.field(table.values[i]);
+      if (bad !== undefined) return wireFailure(`${table.name}[${i}]${bad}`, i);
     }
   }
-  const entries: CatalogEntry[] = [];
-  for (let index = 0; index < raw.entries.length; index++) {
-    const entry: unknown = raw.entries[index];
-    if (!record(entry)) return wireFailure(`entries[${index}]`, index);
-    if (Object.hasOwn(entry, 'publication'))
-      return wireFailure(`entries[${index}].publication`, index);
-    if (Object.hasOwn(entry, 'projection'))
-      return wireFailure(`entries[${index}].projection`, index);
-    const { publicationIndex: _publication, projectionIndex: _projection, ...row } = entry;
-    for (const table of tables) {
-      if (!Object.hasOwn(entry, table.index)) continue;
-      const reference = entry[table.index];
-      if (
-        typeof reference !== 'number' ||
-        !Number.isSafeInteger(reference) ||
-        reference < 0 ||
-        reference >= table.values.length
-      )
-        return wireFailure(`entries[${index}].${table.index}`, index);
-      table.used.add(reference);
-      row[table.target] = table.values[reference];
-    }
-    // Producer rows already share a readonly envelope. Restore that same model;
-    // neither the input document nor any of its publication fields is mutated.
-    entries.push(row as unknown as CatalogEntry);
-  }
+  const entries = decodeCompactRows(raw.entries as unknown[], tables);
+  if (!entries.ok) return entries;
   for (const table of [projections, publications]) {
     if (table.used.size === table.values.length) continue;
-    const index = table.values.findIndex((_, index) => !table.used.has(index));
-    return wireFailure(`${table.name}[${index}]`, index);
+    const unused = table.values.findIndex((_, i) => !table.used.has(i));
+    return wireFailure(`${table.name}[${unused}]`, unused);
   }
-  return ok(entries);
+  return entries;
 }

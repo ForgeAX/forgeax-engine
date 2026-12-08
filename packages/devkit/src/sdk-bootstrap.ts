@@ -176,7 +176,7 @@ export async function requireSdkInitialization(
   sdk: SdkContext,
 ): Promise<CommandResult<SdkInitState>> {
   const state = await readSdkInitState(sdk);
-  if (state === undefined) {
+  if (state === undefined)
     return failCommand(
       'sdk-not-initialized',
       'the downloaded SDK to be initialized for this Node/pnpm/platform tuple',
@@ -190,7 +190,6 @@ export async function requireSdkInitialization(
         arch: process.arch,
       },
     );
-  }
   return { ok: true, value: state };
 }
 
@@ -203,9 +202,7 @@ async function toolInputsDigest(sdk: SdkContext): Promise<string> {
 
 async function copyBootstrapInputs(sdk: SdkContext, root: string): Promise<void> {
   const template = resolve(sdk.root, 'toolchain/cli-runtime');
-  for (const name of SDK_TOOL_INPUTS) {
-    await cp(resolve(template, name), resolve(root, name));
-  }
+  for (const name of SDK_TOOL_INPUTS) await cp(resolve(template, name), resolve(root, name));
   try {
     await cp(resolve(template, '.npmrc'), resolve(root, '.npmrc'));
   } catch (cause) {
@@ -214,9 +211,8 @@ async function copyBootstrapInputs(sdk: SdkContext, root: string): Promise<void>
       typeof cause !== 'object' ||
       !('code' in cause) ||
       cause.code !== 'ENOENT'
-    ) {
+    )
       throw cause;
-    }
   }
 }
 
@@ -236,14 +232,13 @@ export async function sdkInitCommand(
       { reason: cause instanceof Error ? cause.message : String(cause) },
     );
   }
-  if (!pnpmVersionAtLeast(pnpm, sdk.manifest.requirements.pnpm)) {
+  if (!pnpmVersionAtLeast(pnpm, sdk.manifest.requirements.pnpm))
     return failCommand(
       'pnpm-version-unsupported',
       `pnpm ${sdkPnpmRequirement(sdk.manifest.requirements.pnpm)}`,
       `Activate pnpm ${sdk.manifest.requirements.pnpm} or newer in the pnpm ${sdk.manifest.requirements.pnpm.split('.')[0]} line, then rerun forgeax project init.`,
       { actual: pnpm, expected: sdk.manifest.requirements.pnpm },
     );
-  }
   let digest: string;
   try {
     digest = await toolInputsDigest(sdk);

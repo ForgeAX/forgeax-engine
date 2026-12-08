@@ -191,6 +191,62 @@ export function projectPluginRuntimeSource(source: string, filename: string) {
   };
 }
 
+type CatalogPublication = NonNullable<
+  ReturnType<PluginPack['catalogSnapshot']>[number]['publication']
+>;
+
+/** A captured plugin body cannot claim a later publication seen in the catalog. */
+export function pluginPublicationEvidence(
+  scopeId: string,
+  definition: PluginAssetDefinition,
+  row: CatalogPublication,
+): Extract<PluginAssetDefinition['evidence'], { kind: 'publication' }> {
+  const { generation, digest, outputSetDigest } = row;
+  if (definition.evidence.kind === 'publication') {
+    const original = definition.evidence.publication;
+    if (
+      original.scopeId !== scopeId ||
+      original.generation !== generation ||
+      original.digest !== digest ||
+      original.outputSetDigest !== outputSetDigest
+    )
+      throw new TypeError(
+        `${definition.guid}: plugin publication changed during program preparation`,
+      );
+    return definition.evidence;
+  }
+  return { kind: 'publication', publication: { scopeId, generation, digest, outputSetDigest } };
+}
+
+function projectProgramPublications(
+  records: readonly PluginSourceRecord[],
+  rows: ReturnType<PluginPack['catalogSnapshot']>,
+  scopeId: string,
+) {
+  // A lone root needs one catalog lookup. Collect larger closures in one catalog walk.
+  let selected: Map<string, (typeof rows)[number] | undefined> | undefined;
+  if (records.length > 3) {
+    selected = new Map(records.map((record) => [record.definition.guid, undefined]));
+    let missing = selected.size;
+    for (const row of rows) {
+      if (!selected.has(row.guid) || selected.get(row.guid) !== undefined) continue;
+      selected.set(row.guid, row);
+      if (--missing === 0) break;
+    }
+  }
+  return records.map(({ definition }) => {
+    const row = selected
+      ? selected.get(definition.guid)
+      : rows.find((entry) => entry.guid === definition.guid);
+    const publication = row?.publication;
+    if (!publication)
+      throw new TypeError(
+        `${definition.guid}: plugin has no accepted publication for this program build`,
+      );
+    return [definition.guid, pluginPublicationEvidence(scopeId, definition, publication)] as const;
+  });
+}
+
 export function pluginRootDescriptor(definition: PluginAssetDefinition): HostRootDescriptor {
   return {
     program: definition.asset.program,
@@ -228,9 +284,8 @@ export function projectPluginPrograms(
       throw new TypeError(`conflicting delivered program ${key}`);
     programs.set(key, { module, export: name });
   };
-  for (const record of records) {
+  for (const record of records)
     add(record.definition.asset.program, pluginProgramSpecifier(record), record.export);
-  }
   const declarations = new Map<string, ToolCommandDeclaration[]>(
     records.map((record) => [record.definition.guid, []]),
   );
@@ -568,6 +623,7 @@ export function pluginProgramsBuild(
     : '.programs.json';
   let engineIdentity = '';
   let facades: ReadonlySet<string> = new Set();
+  let runtimeFacades: ReadonlySet<string> = new Set();
   let session = '';
   const sessionModules = new Set<string>();
   const hasRoots = options.roots.engine !== undefined || options.roots.frontend !== undefined;
@@ -628,7 +684,9 @@ export function pluginProgramsBuild(
     configResolved(config) {
       command = config.command;
       const workers = config.plugins.find((plugin) => plugin.name === executionWorkerEntriesName);
-      facades = (workers?.api as ExecutionWorkerEntriesApi | undefined)?.facadeModules ?? new Set();
+      const workerEntries = workers?.api as ExecutionWorkerEntriesApi | undefined;
+      facades = workerEntries?.facadeModules ?? new Set();
+      runtimeFacades = workerEntries?.runtimeFacadeModules ?? new Set();
       // A restarted standalone Vite Host can reuse its root. Its previous
       // frozen graph must retire, while all namespaces share the current Host.
       const identity = devProgramSessions.get(config) ?? randomUUID();
@@ -850,49 +908,27 @@ export function pluginProgramsBuild(
       if (command === 'serve') await options.pack.ready();
       const inventory = dev?.inventory ?? (await options.inventory());
       const records = pluginAssetClosure(inventory, options.roots[target]);
-      const rows = options.pack.catalogSnapshot();
-      const definitions = records.map((record) => {
-        const guid = record.definition.guid;
-        const row = rows.find((entry) => entry.guid === guid);
-        if (!row?.publication)
-          throw new TypeError(`${guid}: plugin has no accepted publication for this program build`);
-        const { generation, digest, outputSetDigest } = row.publication;
-        return [
-          guid,
-          {
-            kind: 'publication',
-            publication: {
-              scopeId: options.binding.scopeId,
-              generation,
-              digest,
-              outputSetDigest,
-            },
-          },
-        ] as const;
-      });
+      const definitions = projectProgramPublications(
+        records,
+        options.pack.catalogSnapshot(),
+        options.binding.scopeId,
+      );
       const tools = await discoverTools(inventory);
       const projection = projectPluginPrograms(records, target, tools, options.projectRoot);
       if (command === 'build' && options.delivery !== 'native') {
         for (const [key, value] of projection.programs)
-          archive.entries.set(key, `\0${exportModule(value.module, value.export)}`);
+          archive.select(this, key, `\0${exportModule(value.module, value.export)}`);
       }
       projections.set(target, {
         root: options.roots[target],
         definitions,
         programs: [...projection.programs.keys()],
       });
-      const rootDefinition = records.find(
-        (record) => record.definition.guid === options.roots[target],
-      )?.definition;
-      const rootEvidence = definitions.find(([guid]) => guid === rootDefinition?.guid)?.[1];
-      if (rootDefinition && !rootEvidence) throw new TypeError('root publication evidence missing');
+      // pluginAssetClosure visits its requested root first, followed by dependencies.
+      const root = records[0]?.definition;
+      const rootEvidence = definitions[0]?.[1];
       const descriptor =
-        rootDefinition && rootEvidence
-          ? pluginRootDescriptor({
-              ...rootDefinition,
-              evidence: rootEvidence,
-            })
-          : null;
+        root && rootEvidence ? pluginRootDescriptor({ ...root, evidence: rootEvidence }) : null;
       const source = projectedProgramSource(
         projection,
         target,
@@ -901,14 +937,9 @@ export function pluginProgramsBuild(
       );
       return `${command === 'serve' ? source.replace(JSON.stringify(nativeEntriesMarker), JSON.stringify(dev?.entries ?? [])) : source}\nexport const root = ${JSON.stringify(options.roots[target] ?? null)};\nexport const rootDescriptor = ${JSON.stringify(descriptor)};`;
     },
-    moduleParsed(info) {
-      if (command === 'build') archive.preserveParsedModule(this, info.id);
-    },
     async buildEnd(error) {
       if (error || command !== 'build' || options.delivery === 'native') return;
-      // Complete the incremental walk using the compiler's final module facts.
-      archive.preserveModules(this);
-      archive.prepareGroups(this, facades);
+      archive.prepareGroups(this, facades, runtimeFacades);
       if (archive.entries.size === 0) return;
       const engineManifest = await this.resolve('@forgeax/engine/package.json', undefined, {
         skipSelf: true,
@@ -1002,9 +1033,8 @@ export function pluginProgramsBuild(
               ...chunk.imports,
               ...chunk.dynamicImports,
               ...Object.keys(chunk.modules),
-            ]) {
+            ])
               assertPlayerModule(id, chunk.fileName, options.desktopAdapter);
-            }
           }
           return {
             path: chunk.fileName,

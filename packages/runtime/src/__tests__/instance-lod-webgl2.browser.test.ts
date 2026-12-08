@@ -75,7 +75,7 @@ it('batches 260 alternating instance LODs into six WebGL2 page draws without los
   };
   const lower = assets.create(geometry(true)).unwrap();
   const mesh = assets
-    .create({ ...geometry(false), lods: [{ mesh: lower, screenCoverage: 0.04 }], lodHysteresis: 0 })
+    .create({ ...geometry(false), lods: [{ mesh: lower, screenSize: 0.04 }], lodHysteresis: 0 })
     .unwrap();
   const transforms = new Float32Array(COUNT * 16);
   for (let ordinal = 0; ordinal < COUNT; ordinal++) {

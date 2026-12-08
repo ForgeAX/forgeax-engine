@@ -33,17 +33,16 @@ export {
   type RenderFeatureNativePlanBuilder,
   type RenderFeatureNativePlanToken,
 } from './features/prepared-gpu-work';
+export { sourceMaterialProgramDemand } from './material-program-selection';
 export { resolveMeshMaterialBindings } from './mesh-material-bindings';
 export {
-  deriveLtcResourcePlan,
-  type LtcResourcePlan,
-} from './prepare/extended-lighting/ltc-resources';
-export {
   deriveExtendedLightingCapability,
+  deriveLtcResourcePlan,
   EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES,
   type ExtendedLightingCapabilityResult,
   type ExtendedLightingResourceCandidate,
   extendedLightingSampledTextureCapacityAvailable,
+  type LtcResourcePlan,
 } from './prepare/extended-lighting/resources';
 export {
   createExtendedLightingState,
@@ -102,15 +101,7 @@ export {
   type SdfCardLookup,
 } from './raytracing/card-lookup';
 export { rebuildCardOwnerIndex } from './raytracing/card-owner-index';
-export {
-  createDiffuseGi,
-  type DiffuseGi,
-  type DiffuseGiSettings,
-  GI_PIXEL_STRIDE,
-  GI_PROBE_SAMPLE_STRIDE,
-  GI_SURFACE_STRIDE,
-  GiStatus,
-} from './raytracing/diffuse-gi';
+export * from './raytracing/diffuse-gi';
 export { createRayDisplay, type RayDisplayMode } from './raytracing/display';
 export {
   createGlobalSdfCardLookup,
@@ -141,16 +132,7 @@ export {
   type GlobalSdfQueryOptions,
   GlobalSdfQueryStatus,
 } from './raytracing/global-sdf-query';
-export {
-  bakeIrradianceVolume,
-  createIrradianceVolumeCooker,
-  type IrradianceBakeInput,
-  type IrradianceBakeResult,
-  type IrradianceBakeSettings,
-  type IrradianceVolumeCookInput,
-  type IrradianceVolumeCookPayload,
-  irradianceBakeFingerprint,
-} from './raytracing/irradiance-bake';
+export * from './raytracing/irradiance-bake';
 export {
   IRRADIANCE_FIELD_COVERAGE_BYTES,
   IRRADIANCE_FIELD_COVERAGE_WGSL,
@@ -191,12 +173,7 @@ export {
   createRasterProbePlacement,
   type RasterProbePlacementInputs,
 } from './raytracing/probe-placement';
-export {
-  createProbeRayRecorder,
-  PROBE_RAYS_WGSL,
-  type ProbeRayInputs,
-  ProbeRayStatus,
-} from './raytracing/probe-rays';
+export * from './raytracing/probe-rays';
 export { createRayReferenceQuery, type RayReferenceQuery } from './raytracing/query';
 export { createRasterRayGenerator, type RasterRayInputs } from './raytracing/raster-source';
 export {
@@ -236,15 +213,9 @@ export {
   prepareExtractContext,
   rectAreaFacesPoint,
 } from './render-system-extract';
+export { prepareSourceMeshPrograms } from './render-system-extract-tail';
 export { LocalMeshSource } from './scene/local-mesh-source';
-export {
-  type MeshSourcePreparation,
-  MeshSourcePreparationError,
-  type MeshSourcePreparationReason,
-  meshSourceComponents,
-  type PreparedMeshSource,
-  prepareMeshSourceSteps,
-} from './scene/prepared-mesh-source';
+export * from './scene/prepared-mesh-source';
 export {
   admitProbeContributors,
   blendLightProbes,
@@ -263,10 +234,7 @@ export { estimateSsrSpatialMemory } from './ssr/resources';
 export { type StreamingMaterialRejection, streamingMaterialRejection } from './streaming-material';
 export { setViewDrawOrder, type ViewDrawOrderSource } from './systems/view-draw-order';
 export { TemporalFrameCoordinator } from './temporal/frame-coordinator';
-export {
-  createWaterUnderwaterFeature,
-  WATER_UNDERWATER_FEATURE_IDENTITY,
-} from './water/underwater-feature';
+export * from './water/underwater-feature';
 export {
   createWaterInfoCaptureDeferralProbe,
   createWaterInfoSourceFeature,

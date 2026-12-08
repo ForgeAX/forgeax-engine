@@ -1,6 +1,7 @@
 // Native device children own table identity, resource state and retained references.
 // Recording and device factories share these objects without importing one another.
 
+import { createWebGpuFlags } from '@forgeax/engine-rhi/webgpu-dictionaries';
 import type { NativeGPUDevice } from './gpu';
 
 /** Object with a native table id. */
@@ -93,7 +94,7 @@ export class NativeGPUBuffer extends DeviceChild {
   private mapMode = 0;
   private mapOffset = 0;
   private mapSize = 0;
-  private pending: { aborted: boolean } | undefined;
+  private pending: { aborted: boolean; nativeMapped?: boolean; abort?: () => void } | undefined;
   private ranges: { offset: number; data: ArrayBuffer }[] = [];
   private destroyed = false;
 
@@ -114,7 +115,7 @@ export class NativeGPUBuffer extends DeviceChild {
     this.usage = descriptor.usage;
     this.mapState = descriptor.mappedAtCreation === true ? 'mapped' : 'unmapped';
     if (descriptor.mappedAtCreation === true) {
-      this.mapMode = GPUMapModeFlags.WRITE;
+      this.mapMode = nativeGpuFlags.GPUMapMode.WRITE;
       this.mapSize = descriptor.size;
     }
     device.touch();
@@ -128,9 +129,43 @@ export class NativeGPUBuffer extends DeviceChild {
       this.device.touch();
       return Promise.reject(domError('OperationError', message));
     }
-    const ticket = { aborted: false };
+    const ticket: { aborted: boolean; nativeMapped?: boolean; abort?: () => void } = {
+      aborted: false,
+    };
     this.pending = ticket;
     this.mapState = 'pending';
+    if (typeof this.device.native.bufferMapAsync === 'function' && this.device.hasAsyncPoller()) {
+      ticket.nativeMapped = true;
+      const waiterId = this.device.native.bufferMapAsync(this.nativeId, mode, offset, rangeSize);
+      return new Promise((resolve, reject) => {
+        const cancel = this.device.registerWaiter(waiterId, (failure) => {
+          if (this.pending === ticket) this.pending = undefined;
+          if (ticket.aborted) {
+            reject(
+              domError('AbortError', 'buffer was unmapped or destroyed before mapAsync resolved'),
+            );
+            return;
+          }
+          this.device.touch();
+          if (failure !== null) {
+            this.mapState = 'unmapped';
+            reject(domError('OperationError', failure));
+            return;
+          }
+          this.mapState = 'mapped';
+          this.mapMode = mode;
+          this.mapOffset = offset;
+          this.mapSize = rangeSize;
+          resolve(undefined);
+        });
+        ticket.abort = () => {
+          cancel();
+          reject(
+            domError('AbortError', 'buffer was unmapped or destroyed before mapAsync resolved'),
+          );
+        };
+      });
+    }
     return new Promise((resolve, reject) => {
       setImmediate(() => {
         if (this.pending === ticket) this.pending = undefined;
@@ -177,7 +212,7 @@ export class NativeGPUBuffer extends DeviceChild {
           this.device.native.bufferReadMapped(this.nativeId, offset, rangeSize),
         );
       } catch (cause) {
-        if ((this.mapMode & GPUMapModeFlags.READ) !== 0) throw cause;
+        if ((this.mapMode & nativeGpuFlags.GPUMapMode.READ) !== 0) throw cause;
       }
     }
     this.ranges.push({ offset, data });
@@ -186,13 +221,19 @@ export class NativeGPUBuffer extends DeviceChild {
 
   unmap(): void {
     if (this.pending !== undefined) {
-      this.pending.aborted = true;
+      const pending = this.pending;
+      pending.aborted = true;
       this.pending = undefined;
       this.mapState = 'unmapped';
+      if (pending.nativeMapped) {
+        this.device.native.bufferUnmap(this.nativeId);
+        this.device.touch();
+      }
+      pending.abort?.();
       return;
     }
     if (this.mapState !== 'mapped') return;
-    if ((this.mapMode & GPUMapModeFlags.WRITE) !== 0) {
+    if ((this.mapMode & nativeGpuFlags.GPUMapMode.WRITE) !== 0) {
       for (const range of this.ranges) {
         this.device.native.bufferWriteMapped(
           this.nativeId,
@@ -408,31 +449,4 @@ export class NativeAccelerationStructure extends DeviceChild {
   }
 }
 
-export const GPUBufferUsageFlags = {
-  MAP_READ: 0x0001,
-  MAP_WRITE: 0x0002,
-  COPY_SRC: 0x0004,
-  COPY_DST: 0x0008,
-  INDEX: 0x0010,
-  VERTEX: 0x0020,
-  UNIFORM: 0x0040,
-  STORAGE: 0x0080,
-  INDIRECT: 0x0100,
-  QUERY_RESOLVE: 0x0200,
-} as const;
-export const GPUTextureUsageFlags = {
-  COPY_SRC: 0x01,
-  COPY_DST: 0x02,
-  TEXTURE_BINDING: 0x04,
-  STORAGE_BINDING: 0x08,
-  RENDER_ATTACHMENT: 0x10,
-} as const;
-export const GPUMapModeFlags = { READ: 0x0001, WRITE: 0x0002 } as const;
-export const GPUShaderStageFlags = { VERTEX: 0x1, FRAGMENT: 0x2, COMPUTE: 0x4 } as const;
-export const GPUColorWriteFlags = {
-  RED: 0x1,
-  GREEN: 0x2,
-  BLUE: 0x4,
-  ALPHA: 0x8,
-  ALL: 0xf,
-} as const;
+export const nativeGpuFlags = createWebGpuFlags();

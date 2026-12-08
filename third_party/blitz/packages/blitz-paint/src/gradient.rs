@@ -74,14 +74,24 @@ pub(crate) fn to_peniko_gradient(
             flags,
             // compat_mode,
             ..
-        } => radial_gradient((shape, position, items, *flags), origin_rect, current_color),
+        } => radial_gradient(
+            (shape, position, items, *flags),
+            origin_rect,
+            scale,
+            current_color,
+        ),
         GenericGradient::Conic {
             angle,
             position,
             items,
             flags,
             ..
-        } => conic_gradient((angle, position, items, *flags), origin_rect, current_color),
+        } => conic_gradient(
+            (angle, position, items, *flags),
+            origin_rect,
+            scale,
+            current_color,
+        ),
     }
 }
 
@@ -161,6 +171,7 @@ fn linear_gradient(
 fn radial_gradient(
     gradient: RadialGradient,
     rect: Rect,
+    scale: f64,
     current_color: &AbsoluteColor,
 ) -> (peniko::Gradient, Option<Affine>) {
     let (shape, position, items, flags) = gradient;
@@ -172,10 +183,9 @@ fn radial_gradient(
         peniko::Extend::Pad
     });
 
-    let (width_px, height_px) = (
-        resolve_gradient_length(&position.horizontal, rect.width()),
-        resolve_gradient_length(&position.vertical, rect.height()),
-    );
+    let center = get_translation(position, rect, scale);
+    let width_px = center.x - rect.x0;
+    let height_px = center.y - rect.y0;
 
     let gradient_scale: Option<Vec2> = match shape {
         GenericEndingShape::Circle(circle) => {
@@ -199,7 +209,7 @@ fn radial_gradient(
                     }
                     _ => 0.0,
                 },
-                GenericCircle::Radius(radius) => radius.0.px() as f64,
+                GenericCircle::Radius(radius) => radius.0.px() as f64 * scale,
             };
             Some(Vec2::new(scale, scale))
         }
@@ -228,8 +238,8 @@ fn radial_gradient(
                 _ => None,
             },
             GenericEllipse::Radii(x, y) => Some(Vec2::new(
-                resolve_gradient_length(&x.0, rect.width()),
-                resolve_gradient_length(&y.0, rect.height()),
+                resolve_gradient_length(&x.0, rect.width() / scale) * scale,
+                resolve_gradient_length(&y.0, rect.height() / scale) * scale,
             )),
         },
     };
@@ -240,7 +250,7 @@ fn radial_gradient(
             let (first_offset, last_offset) = resolve_length_color_stops(
                 current_color,
                 items,
-                CSSPixelLength::new(gradient_scale.x as f32),
+                CSSPixelLength::new((gradient_scale.x / scale) as f32),
                 &mut gradient,
                 repeating,
             );
@@ -251,7 +261,7 @@ fn radial_gradient(
             };
             Some(
                 Affine::scale_non_uniform(gradient_scale.x * scale, gradient_scale.y * scale)
-                    .then_translate(get_translation(position, rect)),
+                    .then_translate(center),
             )
         } else {
             None
@@ -264,6 +274,7 @@ fn radial_gradient(
 fn conic_gradient(
     gradient: ConicGradient,
     rect: Rect,
+    scale: f64,
     current_color: &AbsoluteColor,
 ) -> (peniko::Gradient, Option<Affine>) {
     let (angle, position, items, flags) = gradient;
@@ -293,7 +304,7 @@ fn conic_gradient(
 
     let gradient_transform = Some(
         Affine::rotate(angle.radians() as f64 - std::f64::consts::PI / 2.0)
-            .then_translate(get_translation(position, rect)),
+            .then_translate(get_translation(position, rect, scale)),
     );
 
     (gradient, gradient_transform)
@@ -507,10 +518,13 @@ fn resolve_gradient_length(value: &LengthPercentage, basis: f64) -> f64 {
 fn get_translation(
     position: &GenericPosition<LengthPercentage, LengthPercentage>,
     rect: Rect,
+    scale: f64,
 ) -> Vec2 {
+    // Paint rectangles are in device pixels, but CSS lengths and their percentage bases
+    // are resolved in CSS pixels.
     Vec2::new(
-        rect.x0 + resolve_gradient_length(&position.horizontal, rect.width()),
-        rect.y0 + resolve_gradient_length(&position.vertical, rect.height()),
+        rect.x0 + resolve_gradient_length(&position.horizontal, rect.width() / scale) * scale,
+        rect.y0 + resolve_gradient_length(&position.vertical, rect.height() / scale) * scale,
     )
 }
 

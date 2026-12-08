@@ -123,27 +123,22 @@ export function buildParticleStagePlan(
   const parsed = parseVfxStageDeclarations(source);
   if (!parsed.ok) {
     if (parsed.error.code === 'vfx-source-stage-invalid') {
-      const resource = parsed.error.detail.resource;
+      const { resource, path, stageId } = parsed.error.detail;
+      const detail = stageId === undefined ? {} : { stageId };
       if (resource !== undefined) {
         return stageFailure(
           'vfx-stage-resource-unknown',
           'a managed particle resource',
           'declare only resources exposed by the managed VFX ABI and recook the stage',
-          {
-            ...(parsed.error.detail.stageId === undefined
-              ? {}
-              : { stageId: parsed.error.detail.stageId }),
-            resource,
-          },
+          { ...detail, resource },
         );
       }
-      const path = parsed.error.detail.path;
       if (path.endsWith('.iterationBudget')) {
         return stageFailure(
           'vfx-stage-budget-invalid',
           'an integer iteration budget from 1 through 64',
           'lower the stage iteration budget and recook the stage',
-          parsed.error.detail.stageId === undefined ? {} : { stageId: parsed.error.detail.stageId },
+          detail,
         );
       }
       if (path.endsWith('.domain')) {
@@ -151,14 +146,14 @@ export function buildParticleStagePlan(
           'vfx-stage-dispatch-out-of-bounds',
           'the particle dispatch domain',
           'use the managed particle domain and recook the stage',
-          parsed.error.detail.stageId === undefined ? {} : { stageId: parsed.error.detail.stageId },
+          detail,
         );
       }
       return stageFailure(
         'vfx-stage-entry-invalid',
         'a supported managed stage declaration',
         'repair the stage entry metadata and recook the stage',
-        parsed.error.detail.stageId === undefined ? {} : { stageId: parsed.error.detail.stageId },
+        detail,
       );
     }
     return parsed;
@@ -279,7 +274,6 @@ fn ${stage.entryPoint}(@builtin(global_invocation_id) invocation: vec3<u32>) {
     .join('');
 }
 
-/** Managed GPU event ABI appended to every cooked code-first VFX program. */
 export const PARTICLE_EVENT_MANAGED_RUNTIME = `
 struct ForgeaxVfxEvent {
   position: vec4<f32>,
@@ -289,23 +283,14 @@ struct ForgeaxVfxEvent {
   reserved: u32,
 }
 
-// Channel inputs and emitted events share one storage allocation. The
-// simulation runtime stores the input count in topology.y, so a Custom-enabled
-// emitter with channels stays within the WebGPU storage-buffer budget without
-// adding a second event transport or CPU mirror.
 @group(0) @binding(8) var<storage, read_write> forgeax_vfx_event_buffer: array<ForgeaxVfxEvent>;
 
-// Channel inputs are bounded and ordered. One GPU invocation reserves each
-// complete fan-out in that order, so drop-newest is deterministic and a failed
-// reservation never publishes counts or consumes a live physical particle slot.
 @compute @workgroup_size(1)
 fn forgeax_vfx_event_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
   if (invocation.x != 0u) { return; }
   let inputCapacity = forgeax_vfx_runtime.topology.y;
   let outputCapacity = arrayLength(&forgeax_vfx_event_buffer) - inputCapacity;
   var particleCount = atomicLoad(&forgeax_vfx_counters.aliveCount);
-  // The output allocation belongs to this tick; diagnostic counts persist
-  // across ticks and must never be used as offsets into a fresh allocation.
   var eventCount = 0u;
   var freeSlot = 0u;
   for (var inputIndex = 0u; inputIndex < inputCapacity; inputIndex += 1u) {
@@ -324,8 +309,6 @@ fn forgeax_vfx_event_main(@builtin(global_invocation_id) invocation: vec3<u32>) 
   var childIndex = 0u;
   loop {
     if (childIndex >= fanOut) { break; }
-    // Compaction provides the exact live count; this cursor visits each physical
-    // slot at most once across all accepted fan-outs in the dispatch.
     while (forgeax_vfx_scratch[freeSlot] != 0u) { freeSlot += 1u; }
     let childParticleIndex = freeSlot;
     freeSlot += 1u;
@@ -339,10 +322,6 @@ fn forgeax_vfx_event_main(@builtin(global_invocation_id) invocation: vec3<u32>) 
       0.0,
       0.0,
       vec4<f32>(0.0, 0.0, 0.0, 1.0),
-      // Event children are authored debris/embers, not a unit-sized mesh.
-      // Keep the default bounded so a generic event routed to a mesh emitter
-      // cannot turn one channel input into a screen-filling sphere. Authors
-      // can still override the child in a dedicated sub-emitter program.
       vec3<f32>(0.06 + clamp(input.strength, 0.0, 1.0) * 0.04),
       0.0,
       input.sequence + childIndex,

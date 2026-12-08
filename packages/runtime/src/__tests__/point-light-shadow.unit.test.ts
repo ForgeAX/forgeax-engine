@@ -623,8 +623,8 @@ function spawnValidatedPointShadow(
         expect(i32[17]).toBe(-1);
       });
 
-      it('AC-05: reflected DirectLightSlot keeps shadow offsets in the six-row ABI', () => {
-        expect(STANDARD_CLUSTER_TEST_ABI.directLightSlot.byteSize).toBe(96);
+      it('AC-05: reflected DirectLightSlot keeps shadow offsets in the seven-row ABI', () => {
+        expect(STANDARD_CLUSTER_TEST_ABI.directLightSlot.byteSize).toBe(112);
         expect(STANDARD_CLUSTER_TEST_ABI.directLightSlot.shadowByteOffset).toBe(68);
       });
     });

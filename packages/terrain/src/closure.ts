@@ -13,8 +13,13 @@ import {
   type TerrainSource,
 } from '@forgeax/engine-types';
 import { cookTerrain } from './cook-terrain.js';
-import { terrainDerivedGeometryValid } from './height-packing.js';
-import { createTerrainLayerPlan, terrainLayerModes } from './layer-plan.js';
+import { terrainDerivedGeometryFailure } from './height-packing.js';
+import {
+  createTerrainLayerPlan,
+  planTerrainLayers,
+  terrainLayerFrequencies,
+  terrainLayerModes,
+} from './layer-plan.js';
 import { terrainFailure } from './validation.js';
 
 const controlSampler = {
@@ -44,29 +49,17 @@ function terrainPasses(
   encoding: TerrainMaterialEncoding,
   hasDetail: boolean,
 ): NonNullable<MaterialAsset['passes']> {
-  const suffix = encoding.kind === 'ids' ? '-ids' : hasDetail ? '-detail' : '';
-  const module = `forgeax::standard-terrain${suffix}`;
+  const module = `forgeax::standard-terrain${encoding.kind === 'ids' ? '-ids' : hasDetail ? '-detail' : ''}`;
   return [
-    {
-      name: 'forward',
-      program: {
-        module,
-      },
-      renderState: { tags: { LightMode: 'Forward' } },
-    },
+    { name: 'forward', program: { module }, renderState: { tags: { LightMode: 'Forward' } } },
     {
       name: 'deferred',
-      program: {
-        module,
-        fragmentEntry: 'fs_gbuffer',
-      },
+      program: { module, fragmentEntry: 'fs_gbuffer' },
       renderState: { tags: { LightMode: 'Deferred' } },
     },
     {
       name: 'shadow-caster',
-      program: {
-        module: `${module}-shadow`,
-      },
+      program: { module: `${module}-shadow` },
       renderState: { cullMode: 'none', tags: { LightMode: 'ShadowCaster' } },
     },
   ];
@@ -125,6 +118,11 @@ export function buildTerrainAssets(
           (source.rows - 1) / (source.subsectionVertices - 1),
         ],
         terrainLayerModes: modes,
+        terrainLayerFrequencies: terrainLayerFrequencies(
+          source,
+          section.activeLayers,
+          materialEncoding.kind,
+        ),
         ...(detail === undefined
           ? {}
           : {
@@ -186,38 +184,24 @@ function sameTerrainValue(a: unknown, b: unknown): boolean {
   );
 }
 
-function weightDetailBindingValid(
-  detail: NonNullable<TerrainAsset['weightDetail']>,
-  values: NonNullable<MaterialAsset['values']>,
+function samplerBindingValid(
+  bound: unknown,
+  expectedTexture: unknown,
+  expectedSampler: typeof controlSampler | typeof detailSampler,
   closure: ReadonlyMap<string, Asset>,
+  requireScalarSampler = false,
 ): boolean {
-  const bound = values.terrainWeightDetail;
   return (
     typeof bound === 'object' &&
     bound !== null &&
     Object.keys(bound).length === 2 &&
     'texture' in bound &&
-    bound.texture === detail.texture &&
+    bound.texture === expectedTexture &&
     'sampler' in bound &&
-    sameTerrainValue(closure.get(String(bound.sampler).toLowerCase()), detailSampler) &&
-    sameTerrainValue(values.terrainWeightDetailParams, [1 / detail.period, detail.strength])
-  );
-}
-
-function weightControlBindingValid(
-  control: unknown,
-  weightTexture: TerrainAsset['sections'][number]['weightTexture'],
-  closure: ReadonlyMap<string, Asset>,
-): boolean {
-  return (
-    typeof control === 'object' &&
-    control !== null &&
-    Object.keys(control).length === 2 &&
-    'texture' in control &&
-    control.texture === weightTexture &&
-    'sampler' in control &&
-    (typeof control.sampler === 'string' || typeof control.sampler === 'number') &&
-    sameTerrainValue(closure.get(String(control.sampler).toLowerCase()), controlSampler)
+    (!requireScalarSampler ||
+      typeof bound.sampler === 'string' ||
+      typeof bound.sampler === 'number') &&
+    sameTerrainValue(closure.get(String(bound.sampler).toLowerCase()), expectedSampler)
   );
 }
 
@@ -248,8 +232,23 @@ function terrainSectionMaterialValid(
   };
   return (
     sameTerrainValue(values.terrainLayerModes, terrainLayerModes(root, section.activeLayers)) &&
-    (detail === undefined || weightDetailBindingValid(detail, values, closure)) &&
-    weightControlBindingValid(values.terrainWeightTexture, section.weightTexture, closure) &&
+    sameTerrainValue(
+      values.terrainLayerFrequencies,
+      terrainLayerFrequencies(root, section.activeLayers, root.materialEncoding.kind),
+    ) &&
+    (detail === undefined ||
+      (samplerBindingValid(values.terrainWeightDetail, detail.texture, detailSampler, closure) &&
+        sameTerrainValue(values.terrainWeightDetailParams, [
+          1 / detail.period,
+          detail.strength,
+        ]))) &&
+    samplerBindingValid(
+      values.terrainWeightTexture,
+      section.weightTexture,
+      controlSampler,
+      closure,
+      true,
+    ) &&
     sameTerrainValue(
       values.terrainLayerIndices,
       Array.from({ length: 4 }, (_, index) => section.activeLayers[index] ?? -1),
@@ -258,25 +257,35 @@ function terrainSectionMaterialValid(
 }
 
 /** Admit the same geometry and streamed Standard texels the producer cooks. */
+/** Names the first admission stage a derived closure fails, or undefined when it is valid. */
+export function terrainDerivedClosureFailure(
+  root: TerrainAsset,
+  closure: ReadonlyMap<string, Asset>,
+): string | undefined {
+  const geometry = terrainDerivedGeometryFailure(root, closure);
+  if (geometry !== undefined) return geometry;
+  const assetAt = (id: string) => closure.get(id);
+  const plan = planTerrainLayers(
+    root,
+    assetAt,
+    new Set(root.sections.flatMap((section) => [...section.activeLayers])),
+  );
+  if (!plan.ok) return `layer-plan: ${plan.error.expected}`;
+  const detail = root.weightDetail;
+  if (detail !== undefined && !validWeightDetailTexture(closure.get(String(detail.texture))))
+    return 'weight-detail-texture';
+  const section = root.sections.findIndex((candidate) => {
+    const resolved = resolveMaterialAsset(String(candidate.material), assetAt);
+    return !(
+      resolved.ok && terrainSectionMaterialValid(root, candidate, resolved.value.asset, closure)
+    );
+  });
+  return section < 0 ? undefined : `section-${section}-material`;
+}
+
 export function terrainDerivedClosureValid(
   root: TerrainAsset,
   closure: ReadonlyMap<string, Asset>,
 ): boolean {
-  if (!terrainDerivedGeometryValid(root, closure)) return false;
-  const plan = createTerrainLayerPlan(
-    root,
-    Object.fromEntries(closure),
-    new Set(root.sections.flatMap((section) => [...section.activeLayers])),
-  );
-  if (!plan.ok) return false;
-  const detail = root.weightDetail;
-  if (detail !== undefined && !validWeightDetailTexture(closure.get(String(detail.texture))))
-    return false;
-  const table = Object.fromEntries(
-    [...closure].filter((row): row is [string, MaterialAsset] => row[1].kind === 'material'),
-  );
-  return root.sections.every((section) => {
-    const resolved = resolveMaterialAsset(String(section.material), table);
-    return resolved.ok && terrainSectionMaterialValid(root, section, resolved.value.asset, closure);
-  });
+  return terrainDerivedClosureFailure(root, closure) === undefined;
 }

@@ -1,4 +1,5 @@
 import { type Buffer, err, ok, type Result, type RhiDevice, RhiError } from '@forgeax/engine-rhi';
+import { dynamicCapacity, shouldShrinkCapacity } from './dynamic-capacity';
 import {
   BatchSources,
   MEMBER_PAGE,
@@ -154,6 +155,8 @@ class ResourcePage {
 }
 type PrivateResourcePages = Map<GpuInputDescriptorReservation, ResourcePage | undefined>;
 const RESOURCE_PAGE_WORDS = 256;
+/** Leaves own descriptor words only. No leaf needs a child index. */
+const NO_RESOURCE_CHILDREN = new Map<number, ResourcePage>();
 const ABSENT_RESOURCE = 0xffffffff;
 
 interface GpuInputBuffer {
@@ -249,16 +252,24 @@ interface HeaderMemo {
 }
 
 function invalid(expected: string): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
+  return RhiError.invalidDescriptor(
     expected,
-    hint: 'prepare a current canonical member root with checked u32 addresses and weights',
-  });
+    'prepare a current canonical member root with checked u32 addresses and weights',
+  );
 }
 function u32(value: number): number {
   if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff)
     throw invalid('shared GPU input values fit u32');
   return value;
+}
+function pushFailure(
+  current: AggregateError | undefined,
+  cause: unknown,
+  message: string,
+): AggregateError {
+  if (current === undefined) return new AggregateError([cause], message, { cause });
+  current.errors.push(cause);
+  return current;
 }
 
 /** One Scene-owned encoding of the existing source/member roots, shared by views. */
@@ -291,6 +302,9 @@ export class GpuSceneInputs {
   private upload: GpuInputUpload;
   private previousUploadBytes = 0;
   private preparingBuffer: PreparingInputBuffer | undefined;
+  private reducing: GpuSceneInputPreparation | undefined;
+  private failedReductionBytes = 0;
+  private reductionLag = 0;
   private readonly ownsArena: boolean;
   readonly arena: GpuInputArena;
   private buffer: Buffer | undefined;
@@ -393,7 +407,7 @@ export class GpuSceneInputs {
   uploadedBuffer(): { readonly buffer: Buffer; readonly byteLength: number } | undefined {
     const buffer = this.buffer;
     return this.isLiveOn(this.device) &&
-      this.preparingBuffer === undefined &&
+      (this.preparingBuffer === undefined || this.preparingBuffer.api === this.reducing) &&
       buffer !== undefined &&
       this.bufferBytes >= this.arena.byteLength &&
       this.upload.isCurrent(this.device.queue, buffer)
@@ -726,7 +740,7 @@ export class GpuSceneInputs {
     }
     if (leaf !== undefined) {
       const key = slot & 255;
-      const previous = this.resourceWord(leaf, key);
+      const previous = this.arena.readWord(leaf.address + key);
       if (previous === descriptor) return;
       // Readers retain the root. Sibling roots may still share a deeper page,
       // so a live edit needs exclusive ownership along the entire path.
@@ -756,63 +770,51 @@ export class GpuSceneInputs {
     return descriptor === ABSENT_RESOURCE ? undefined : descriptor;
   }
 
-  private resourceWord(page: ResourcePage, index: number): number {
-    return page.prepared === undefined
-      ? this.arena.readWord(page.address + index)
-      : page.prepared.descriptor.readWord(index);
-  }
-
   private copyResourcePath(
     previous: ResourcePage | undefined,
     slot: number,
     descriptor: number,
     shift: number,
-    pages?: PrivateResourcePages,
   ): ResourcePage | undefined {
+    const key = (slot >>> shift) & 255;
+    if (shift === 0) {
+      const old =
+        previous === undefined ? ABSENT_RESOURCE : this.arena.readWord(previous.address + key);
+      const occupied =
+        (previous?.occupied ?? 0) +
+        Number(descriptor !== ABSENT_RESOURCE) -
+        Number(old !== ABSENT_RESOURCE);
+      return occupied === 0
+        ? undefined
+        : this.writeResourcePage(previous, NO_RESOURCE_CHILDREN, occupied, key, descriptor);
+    }
     const children = new Map<number, ResourcePage>();
     try {
       if (previous !== undefined) {
-        for (const [key, child] of previous.children) {
-          children.set(key, child);
-          child.holders++;
+        for (const [index, sibling] of previous.children) {
+          if (index === key) continue;
+          children.set(index, sibling);
+          sibling.holders++;
         }
       }
-      const key = (slot >>> shift) & 255;
-      if (shift > 0) {
-        const child = this.copyResourcePath(
-          previous?.children.get(key),
-          slot,
-          descriptor,
-          shift - 8,
-          pages,
-        );
-        const old = children.get(key);
+      const child = this.copyResourcePath(previous?.children.get(key), slot, descriptor, shift - 8);
+      if (child !== undefined) {
         try {
-          if (child === undefined) children.delete(key);
-          else children.set(key, child);
+          children.set(key, child);
         } catch (cause) {
           this.releasePage(child);
           throw cause;
         }
-        this.releasePage(old);
       }
-      let occupied = children.size;
-      if (shift === 0) {
-        const old = previous === undefined ? ABSENT_RESOURCE : this.resourceWord(previous, key);
-        occupied =
-          (previous?.occupied ?? 0) +
-          Number(descriptor !== ABSENT_RESOURCE) -
-          Number(old !== ABSENT_RESOURCE);
-      }
-      if (occupied === 0) return undefined;
-      return this.writeResourcePage(
-        previous,
-        children,
-        occupied,
-        key,
-        shift === 0 ? descriptor : (children.get(key)?.address ?? ABSENT_RESOURCE),
-        pages,
-      );
+      return children.size === 0
+        ? undefined
+        : this.writeResourcePage(
+            previous,
+            children,
+            children.size,
+            key,
+            child?.address ?? ABSENT_RESOURCE,
+          );
     } catch (cause) {
       this.rollbackResourceChildren(children, cause);
     }
@@ -837,27 +839,7 @@ export class GpuSceneInputs {
     occupied: number,
     key: number,
     value: number,
-    pages: PrivateResourcePages | undefined,
   ): ResourcePage {
-    if (pages !== undefined) {
-      const descriptor = this.arena.reserveDescriptor(
-        RESOURCE_PAGE_WORDS,
-        (_address, target) => {
-          for (let index = 0; index < RESOURCE_PAGE_WORDS; index++)
-            target.setUint32(
-              index * 4,
-              previous === undefined ? ABSENT_RESOURCE : this.resourceWord(previous, index),
-              true,
-            );
-          target.setUint32(key * 4, value, true);
-        },
-        (captured) => pages.set(captured, undefined),
-      );
-      this.resourcePagesWritten++;
-      const page = new ResourcePage(descriptor.address, children, occupied, { descriptor, pages });
-      pages.set(descriptor, page);
-      return page;
-    }
     const address = this.arena.allocateDescriptor(RESOURCE_PAGE_WORDS);
     try {
       if (previous === undefined)
@@ -878,6 +860,74 @@ export class GpuSceneInputs {
       }
       throw cause;
     }
+  }
+
+  /** Copy each touched radix page once. The descriptor map owns a lease until transfer. */
+  private *prepareResourcePages(
+    previous: ResourcePage | undefined,
+    reservations: readonly GpuSceneResourceReservation[],
+    first: number,
+    end: number,
+    shift: number,
+    pages: PrivateResourcePages,
+  ): Generator<void, ResourcePage> {
+    const children = shift === 0 ? NO_RESOURCE_CHILDREN : new Map(previous?.children);
+    if (shift > 0) {
+      for (let index = first; index < end; ) {
+        const key =
+          ((reservations[index] as GpuSceneResourceReservation).logicalSlot >>> shift) & 255;
+        let next = index + 1;
+        while (
+          next < end &&
+          (((reservations[next] as GpuSceneResourceReservation).logicalSlot >>> shift) & 255) ===
+            key
+        )
+          next++;
+        const child = yield* this.prepareResourcePages(
+          children.get(key),
+          reservations,
+          index,
+          next,
+          shift - 8,
+          pages,
+        );
+        children.set(key, child);
+        index = next;
+      }
+    }
+    for (const child of children.values()) child.holders++;
+    let page: ResourcePage;
+    try {
+      let occupied = children.size;
+      const descriptor = this.arena.reserveDescriptor(
+        RESOURCE_PAGE_WORDS,
+        (_address, target) => {
+          const words = new Uint32Array(target.buffer, target.byteOffset, RESOURCE_PAGE_WORDS);
+          if (shift > 0) {
+            words.fill(ABSENT_RESOURCE);
+            for (const [index, child] of children) words[index] = child.address;
+            return;
+          }
+          occupied = previous?.occupied ?? 0;
+          if (previous === undefined) words.fill(ABSENT_RESOURCE);
+          else this.arena.readWords(previous.address, words);
+          for (let index = first; index < end; index++) {
+            const reservation = reservations[index] as GpuSceneResourceReservation;
+            const key = reservation.logicalSlot & 255;
+            if (words[key] === ABSENT_RESOURCE) occupied++;
+            words[key] = reservation.descriptor;
+          }
+        },
+        (captured) => pages.set(captured, undefined),
+      );
+      page = new ResourcePage(descriptor.address, children, occupied, { descriptor, pages });
+      pages.set(descriptor, page);
+      this.resourcePagesWritten++;
+    } catch (cause) {
+      this.rollbackResourceChildren(children, cause);
+    }
+    yield;
+    return page;
   }
 
   private *releasePages(root: ResourcePage | undefined): Generator<void> {
@@ -1271,6 +1321,7 @@ export class GpuSceneInputs {
     capture?: (preparation: GpuSceneInputPreparation) => void,
   ): Result<GpuSceneInputPreparation, RhiError> {
     this.assertLive();
+    this.reducing?.release();
     if (
       this.preparingBuffer !== undefined ||
       !Number.isSafeInteger(capacityBytes) ||
@@ -1296,10 +1347,11 @@ export class GpuSceneInputs {
     current: () => boolean,
     capture: (preparation: GpuSceneInputPreparation) => void,
   ): Generator<void, GpuSceneInputPreparation> {
+    this.reducing?.release();
     const resources: PrivateResources = {
       root: undefined,
       revision: this.resourceRevision,
-      reservations: [...new Set(reservations)],
+      reservations: [...new Set(reservations)].sort((a, b) => a.logicalSlot - b.logicalSlot),
       pages: new Map(),
       current,
     };
@@ -1311,29 +1363,31 @@ export class GpuSceneInputs {
         throw invalid('the original private resource constructor');
       resources.root = this.resources;
       if (resources.root !== undefined) resources.root.holders++;
-      for (const reservation of resources.reservations) {
-        if (!this.bufferPreparationLive(role))
-          throw invalid('current Source resource reservations');
-        const descriptor = this.privateResources.get(reservation)?.descriptor;
-        if (
-          descriptor === undefined ||
-          !reservation.isCurrent() ||
-          !this.arena.ownsDescriptorReservation(descriptor)
-        )
-          throw invalid('exact resource reservations issued by these Inputs');
+      if (resources.reservations.length > 0) {
         const previous = resources.root;
-        resources.root = this.copyResourcePath(
+        const pages = this.prepareResourcePages(
           previous,
-          reservation.logicalSlot,
-          reservation.descriptor,
+          resources.reservations,
+          0,
+          resources.reservations.length,
           24,
           resources.pages,
         );
-        role.resourceRoot = resources.root?.address ?? ABSENT_RESOURCE;
+        for (;;) {
+          if (!this.bufferPreparationLive(role, false))
+            throw invalid('current Source resource reservations');
+          const step = pages.next();
+          if (step.done) {
+            resources.root = step.value;
+            resources.root.holders++;
+            role.resourceRoot = resources.root.address;
+            break;
+          }
+          role.busy = false;
+          yield;
+          role.busy = true;
+        }
         this.releasePage(previous);
-        role.busy = false;
-        yield;
-        role.busy = true;
       }
       const descriptors = [...resources.pages.keys()];
       for (const reservation of resources.reservations) {
@@ -1341,11 +1395,44 @@ export class GpuSceneInputs {
         if (descriptor === undefined) throw invalid('retained private descriptor custody');
         descriptors.push(descriptor);
       }
-      role.bytes = this.arena.preparationByteLength(descriptors);
+      const required = this.arena.preparationByteLength(descriptors);
+      const currentBytes = this.arena.byteLength;
+      // A private handoff that grows the arena also reserves room for the
+      // ordinary View descriptors which are admitted after the Source mappings.
+      role.bytes =
+        required > currentBytes
+          ? Math.max(
+              required,
+              4 *
+                Math.min(
+                  Math.floor(Math.min(this.byteLimit, this.arena.byteLimit) / 4),
+                  dynamicCapacity(currentBytes / 4),
+                ),
+            )
+          : required;
       return this.createPreparedBuffer(role, descriptors).unwrap();
     } finally {
       role.busy = false;
       if (role.numeric === undefined || role.state === 'released') this.releasePreparedBuffer(role);
+    }
+  }
+
+  private createInputStorageBuffer(label: string, size: number) {
+    return this.device.createBuffer({
+      label,
+      size,
+      usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
+      mappedAtCreation: false,
+    });
+  }
+
+  private withBusyRole<T>(role: PreparingInputBuffer, body: () => T): T {
+    role.busy = true;
+    try {
+      return body();
+    } finally {
+      role.busy = false;
+      if (role.state === 'released') this.releasePreparedBuffer(role);
     }
   }
 
@@ -1355,24 +1442,19 @@ export class GpuSceneInputs {
   ): Result<GpuSceneInputPreparation, RhiError> {
     if (!this.bufferPreparationLive(role) || role.api === undefined || role.bytes > this.byteLimit)
       return err(invalid('a live Inputs constructor with capacity within device limits'));
-    const created = this.device.createBuffer({
-      label: 'gpu-scene-prepared-inputs',
-      size: role.bytes,
-      usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
-      mappedAtCreation: false,
-    });
+    const created = this.createInputStorageBuffer('gpu-scene-prepared-inputs', role.bytes);
     if (!created.ok) return created;
     role.buffer = created.value;
     role.originalBuffer = created.value;
     if (!this.bufferPreparationLive(role))
       return err(invalid('the original live Inputs owner after buffer creation'));
-    const prepared = role.upload.prepare(this.device.queue, created.value, descriptors);
+    const prepared = role.upload.prepare(this.device.queue, created.value, descriptors, role.bytes);
     if (!prepared.ok) return prepared;
     role.numeric = prepared.value;
     return ok(role.api);
   }
 
-  private bufferPreparationLive(role: PreparingInputBuffer): boolean {
+  private bufferPreparationLive(role: PreparingInputBuffer, validateReservations = true): boolean {
     return (
       role.state === 'preparing' &&
       this.preparingBuffer === role &&
@@ -1381,13 +1463,16 @@ export class GpuSceneInputs {
       this.arena.live &&
       this.upload === role.parentUpload &&
       this.buffer === role.parentBuffer &&
-      this.privateResourcesLive(role.resources) &&
+      this.privateResourcesLive(role.resources, validateReservations) &&
       role.state === 'preparing' &&
       this.preparingBuffer === role
     );
   }
 
-  private privateResourcesLive(resources: PrivateResources | undefined): boolean {
+  private privateResourcesLive(
+    resources: PrivateResources | undefined,
+    validateReservations: boolean,
+  ): boolean {
     if (resources === undefined) return true;
     if (
       resources.failure !== undefined ||
@@ -1395,10 +1480,12 @@ export class GpuSceneInputs {
       resources.current?.() !== true
     )
       return false;
-    for (const reservation of resources.reservations)
-      if (!this.privateResources.has(reservation) || !reservation.isCurrent()) return false;
-    for (const descriptor of resources.pages.keys())
-      if (!this.arena.ownsDescriptorReservation(descriptor)) return false;
+    if (validateReservations) {
+      for (const reservation of resources.reservations)
+        if (!this.privateResources.has(reservation) || !reservation.isCurrent()) return false;
+      for (const descriptor of resources.pages.keys())
+        if (!this.arena.ownsDescriptorReservation(descriptor)) return false;
+    }
     return resources.revision === this.resourceRevision;
   }
 
@@ -1407,14 +1494,10 @@ export class GpuSceneInputs {
   }
 
   private observePreparedBuffer(role: PreparingInputBuffer, requireCopied: boolean): boolean {
-    if (role.busy) return false;
-    role.busy = true;
-    try {
-      return this.bufferPreparationDataCurrent(role, requireCopied);
-    } finally {
-      role.busy = false;
-      if (role.state === 'released') this.releasePreparedBuffer(role);
-    }
+    return (
+      !role.busy &&
+      this.withBusyRole(role, () => this.bufferPreparationDataCurrent(role, requireCopied))
+    );
   }
 
   private bufferPreparationDataCurrent(role: PreparingInputBuffer, requireCopied = true): boolean {
@@ -1539,19 +1622,19 @@ export class GpuSceneInputs {
   ): Result<GpuInputPreparationStatus, RhiError> {
     if (role.busy || role.numeric === undefined)
       return err(invalid('an idle current Inputs preparation with sufficient native capacity'));
-    role.busy = true;
-    try {
-      if (!this.bufferPreparationDataCurrent(role, false))
-        return err(invalid('an idle current Inputs preparation with sufficient native capacity'));
-      const result = role.numeric.step(bytes);
-      if (!result.ok) return result;
-      if (!this.bufferPreparationLive(role) || this.arena.byteLength > role.bytes)
-        return err(invalid('unchanged Inputs ownership and sufficient capacity after writing'));
-    } finally {
-      role.busy = false;
-      if (role.state === 'released') this.releasePreparedBuffer(role);
-    }
-    return ok(inspect());
+    const failed = this.withBusyRole(
+      role,
+      (): Result<GpuInputPreparationStatus, RhiError> | undefined => {
+        if (!this.bufferPreparationDataCurrent(role, false))
+          return err(invalid('an idle current Inputs preparation with sufficient native capacity'));
+        const result = role.numeric?.step(bytes);
+        if (result !== undefined && !result.ok) return result;
+        if (!this.bufferPreparationLive(role) || this.arena.byteLength > role.bytes)
+          return err(invalid('unchanged Inputs ownership and sufficient capacity after writing'));
+        return undefined;
+      },
+    );
+    return failed ?? ok(inspect());
   }
 
   private commitPreparedBuffer(role: PreparingInputBuffer): Result<void, RhiError> {
@@ -1559,15 +1642,11 @@ export class GpuSceneInputs {
       buffer = role.buffer;
     if (role.busy || numeric === undefined || buffer === undefined)
       return err(invalid('the issuing current prepared Inputs buffer'));
-    role.busy = true;
-    try {
-      if (!this.resourcePublicationCurrent(role) || !this.bufferPreparationDataCurrent(role))
-        return err(invalid('the issuing current prepared Inputs buffer'));
-      return this.transferPreparedBuffer(role, numeric, buffer);
-    } finally {
-      role.busy = false;
-      if (role.state === 'released') this.releasePreparedBuffer(role);
-    }
+    return this.withBusyRole(role, () =>
+      !this.resourcePublicationCurrent(role) || !this.bufferPreparationDataCurrent(role)
+        ? err(invalid('the issuing current prepared Inputs buffer'))
+        : this.transferPreparedBuffer(role, numeric, buffer),
+    );
   }
 
   private transferPreparedBuffer(
@@ -1587,6 +1666,7 @@ export class GpuSceneInputs {
       this.buffer = buffer;
       this.bufferBytes = role.bytes;
       this.preparingBuffer = undefined;
+      if (this.reducing === role.api) this.reducing = undefined;
       role.state = 'committed';
       if (previous !== undefined) this.deferBufferRetirement(previous);
       if (role.resources !== undefined) this.deferResourceRootRetirement(previousRoot);
@@ -1608,7 +1688,11 @@ export class GpuSceneInputs {
     for (const reservation of resources.reservations)
       if (!this.privateResources.has(reservation) || !reservation.isCurrent()) return false;
     for (const [descriptor, page] of resources.pages)
-      if (page?.prepared?.descriptor !== descriptor || page.prepared.pages !== resources.pages)
+      if (
+        page?.prepared?.descriptor !== descriptor ||
+        page.prepared.pages !== resources.pages ||
+        page.holders < 2
+      )
         return false;
     return true;
   }
@@ -1624,6 +1708,7 @@ export class GpuSceneInputs {
     for (const page of resources.pages.values()) {
       if (page === undefined) throw invalid('a fully constructed private resource page');
       delete page.prepared;
+      page.holders--;
     }
     if (this.resources !== resources.root) this.resourceRevision++;
     this.resources = resources.root;
@@ -1667,6 +1752,7 @@ export class GpuSceneInputs {
       role.numeric?.release();
       role.upload.release();
       if (this.preparingBuffer === role) this.preparingBuffer = undefined;
+      if (this.reducing === role.api) this.reducing = undefined;
     }
     if (role.busy) return;
     if (!role.accounted) {
@@ -1687,16 +1773,9 @@ export class GpuSceneInputs {
     if (role.busy) return false;
     try {
       if (resources.retirement === undefined) {
-        resources.retirement = this.releasePages(resources.root);
-        resources.root = undefined;
+        resources.retirement = this.releaseResourcePreparation(resources);
       }
       if (!resources.retirement.next().done) return false;
-      const orphan = resources.pages.keys().next().value;
-      if (orphan !== undefined) {
-        orphan.release();
-        resources.pages.delete(orphan);
-        return false;
-      }
       resources.reservations = [];
       resources.current = undefined;
       return true;
@@ -1704,6 +1783,56 @@ export class GpuSceneInputs {
       resources.failure = { cause };
       throw this.unconfirmedRetirement(0, undefined, cause);
     }
+  }
+
+  private *releaseResourcePreparation(resources: PrivateResources): Generator<void> {
+    const root = resources.root;
+    resources.root = undefined;
+    yield* this.releasePages(root);
+    for (const [descriptor, page] of resources.pages) {
+      if (page === undefined) {
+        descriptor.release();
+        resources.pages.delete(descriptor);
+      } else yield* this.releasePages(page);
+      yield;
+    }
+  }
+
+  /** The existing private upload path keeps old read domains alive through a smaller buffer handoff. */
+  reclaimSubmittedCapacity(): void {
+    if (!this.isLiveOn(this.device)) return;
+    const reducing = this.reducing;
+    if (reducing !== undefined) {
+      const step = reducing.step(64 * 1024);
+      if (!step.ok || !this.followCapacityReduction(reducing, step.value)) {
+        if (this.reducing === reducing) this.failedReductionBytes = reducing.byteLength;
+        reducing.release();
+      }
+      return;
+    }
+    if (this.preparingBuffer !== undefined || this.nativeInputWrites !== 0) return;
+    this.arena.reclaimTail();
+    const bytes = this.arena.byteLength;
+    if (!shouldShrinkCapacity(bytes, this.bufferBytes)) {
+      this.failedReductionBytes = 0;
+      return;
+    }
+    if (bytes === this.failedReductionBytes) return;
+    const prepared = this.prepareBuffer(bytes, (preparation) => {
+      this.reducing = preparation;
+      this.reductionLag = 0;
+    });
+    if (!prepared.ok) this.failedReductionBytes = bytes;
+  }
+
+  private followCapacityReduction(
+    reduction: GpuSceneInputPreparation,
+    status: GpuInputPreparationStatus,
+  ): boolean {
+    if (status.phase === 'current') return reduction.commitPrepared().ok;
+    // A dirty population that stays above the upload budget must not keep a
+    // private physical buffer resident indefinitely.
+    return status.copiedBytes < status.extentBytes || ++this.reductionLag < 32;
   }
 
   private flush(): Result<GpuInputBuffer, RhiError> {
@@ -1753,12 +1882,7 @@ export class GpuSceneInputs {
     if (this.preparingBuffer !== undefined) this.releasePreparedBuffer(this.preparingBuffer);
     if (!this.inputBufferCurrent(upload, previous))
       return err(invalid('live unchanged Inputs after cancelling the old preparation'));
-    const created = this.device.createBuffer({
-      label: 'gpu-scene-shared-inputs',
-      size: bytes,
-      usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
-      mappedAtCreation: false,
-    });
+    const created = this.createInputStorageBuffer('gpu-scene-shared-inputs', bytes);
     if (!created.ok) return created;
     let published = false;
     try {
@@ -1898,9 +2022,7 @@ export class GpuSceneInputs {
         resources = undefined;
         let failure: AggregateError | undefined;
         const failed = (cause: unknown) => {
-          if (failure === undefined)
-            failure = new AggregateError([cause], 'GPU read retirement failed', { cause });
-          else failure.errors.push(cause);
+          failure = pushFailure(failure, cause, 'GPU read retirement failed');
         };
         try {
           this.releasePage(held);
@@ -1969,9 +2091,7 @@ export class GpuSceneInputs {
       try {
         operation();
       } catch (cause) {
-        if (failure === undefined)
-          failure = new AggregateError([cause], 'GPU input retirement failed', { cause });
-        else failure.errors.push(cause);
+        failure = pushFailure(failure, cause, 'GPU input retirement failed');
       }
     };
     if (this.preparingBuffer !== undefined) {

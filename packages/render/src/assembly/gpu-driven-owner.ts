@@ -17,11 +17,10 @@ export function createGpuDrivenOwner(
     shaderModuleFactory ?? {
       createShaderModule: () =>
         err(
-          new RhiError({
-            code: 'rhi-not-available',
-            expected: 'the renderer backend exposes shader module creation',
-            hint: 'construct the renderer through the backend pack before activating GPU-driven rendering',
-          }),
+          RhiError.unavailable(
+            'the renderer backend exposes shader module creation',
+            'construct the renderer through the backend pack before activating GPU-driven rendering',
+          ),
         ),
     },
     recoveryCount,

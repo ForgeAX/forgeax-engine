@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MaterialHmrGraph } from '../hmr.js';
+import { MaterialHmrGraph } from '../../index.js';
 
 describe('MaterialHmrGraph', () => {
   it('replaces an importers dependency set instead of retaining stale edges', () => {

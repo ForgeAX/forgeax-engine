@@ -1,5 +1,4 @@
 import type { World } from '@forgeax/engine-ecs';
-import { defineSystem } from '@forgeax/engine-ecs';
 import {
   type DynamicResolutionController,
   gpuPassFrameMilliseconds,
@@ -12,13 +11,11 @@ import type { GpuTimingCapture } from '../record/gpu-timing';
 import type { RenderSystemInternals } from '../record/render-context';
 import { recordFailureError } from '../render-system-record-attempt';
 import { RenderGraphSettleOrder, RenderRecordCommitOrder } from '../system-order';
-
 import { ViewRecorder, viewAccepted } from './render-views';
 import { frameAccepted, RenderCleanup, RenderCommit, renderSubmission } from './render-world';
-
-import { requireViewField } from './view-field';
+import { addViewEachSystem } from './view-field';
 import { recordContext } from './view-record-context';
-import { ownerOf } from './view-settlement';
+import { requireViewOwner } from './view-settlement';
 
 export const RENDER_DISPLAY_COMMIT_SYSTEM = 'render-display-commit';
 export const RENDER_DISPLAY_DISCARD_SYSTEM = 'render-display-discard';
@@ -63,7 +60,6 @@ export function commitDisplaySubmission(
   submission: DisplaySubmission,
 ): void {
   const {
-    attempt,
     resolution,
     extent,
     rasterRows,
@@ -73,11 +69,6 @@ export function commitDisplaySubmission(
     barrelMapping,
   } = submission;
   frameState.frameOutputs.sceneSubmitted = true;
-  for (const capture of attempt.captureFrames)
-    internals.markRenderTargetSubmitted?.(capture.work.target, capture.work.physical);
-  const planar = attempt.planarCaptureFrame;
-  if (planar !== undefined)
-    internals.markRenderTargetSubmitted?.(planar.work.target, planar.work.physical);
   for (const work of recordContext(internals).captureView?.state.work ?? [])
     internals.markRenderTargetSubmitted?.(work.target, work.physical);
   resolution.commit(extent, () =>
@@ -103,46 +94,27 @@ export function stageDisplaySubmission(
 
 /** Promote the submitted display after graph promotion and before record history consumes it. */
 export function registerDisplaySubmissionSystems(world: World): void {
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  addViewEachSystem(world, RenderCommit, {
     name: RENDER_DISPLAY_COMMIT_SYSTEM,
     after: [RenderGraphSettleOrder],
     before: [RenderRecordCommitOrder],
-    queries: [{ read: [ViewRecorder] }],
-    fn: (world, [rows]) => {
-      const { frame } = renderSubmission(world);
-
-      rows.forEach((row) => {
-        const entity = row.entity;
-
-        const { internals, frameState } = ownerOf(
-          world,
-          requireViewField(world, entity, ViewRecorder, 'state'),
-        );
-        const submission = frameState.displaySubmission;
-        if (submission?.frame !== frame || !viewAccepted(world, entity)) return;
-        try {
-          commitDisplaySubmission(internals, frameState, submission);
-        } catch (cause) {
-          internals.errorRegistry.fire(recordFailureError(cause));
-        }
-      });
+    read: [ViewRecorder],
+    each: (w, entity) => {
+      const { internals, frameState } = requireViewOwner(w, entity);
+      const submission = frameState.displaySubmission;
+      if (submission?.frame !== renderSubmission(w).frame || !viewAccepted(w, entity)) return;
+      try {
+        commitDisplaySubmission(internals, frameState, submission);
+      } catch (cause) {
+        internals.errorRegistry.fire(recordFailureError(cause));
+      }
     },
   });
-  world.addSystem(RenderCommit, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    commands: 'none',
+  addViewEachSystem(world, RenderCleanup, {
     name: RENDER_DISPLAY_DISCARD_SYSTEM,
-    queries: [{ read: [ViewRecorder] }],
-    fn: (world, [rows]) => {
-      rows.forEach((row) => {
-        const entity = row.entity;
-        ownerOf(
-          world,
-          requireViewField(world, entity, ViewRecorder, 'state'),
-        ).frameState.displaySubmission = undefined;
-      });
+    read: [ViewRecorder],
+    each: (w, entity) => {
+      requireViewOwner(w, entity).frameState.displaySubmission = undefined;
     },
   });
-  world.addSystem(RenderCleanup, systemToken2).unwrap();
 }

@@ -1,3 +1,7 @@
+import {
+  nativeBindGroupEntry,
+  projectWebGpuDescriptor,
+} from '@forgeax/engine-rhi/webgpu-dictionaries';
 // packages/rhi-wgpu/src/device.ts — RhiDevice / RhiQueue / RhiCommandEncoder
 // / RhiRenderPassEncoder + Buffer mapping shim (w17 expands the w16 baseline).
 //
@@ -47,11 +51,11 @@ import {
   type RenderPipeline,
   type RenderPipelineDescriptor,
   type Result,
+  type RhiAdapterInfo,
   type RhiCaps,
   type RhiCommandEncoder,
   type RhiDevice,
-  type RhiError,
-  RhiError as RhiErrorClass,
+  RhiError,
   type RhiFeatures,
   type RhiLimits,
   type RhiQueue,
@@ -67,14 +71,15 @@ import {
   validateRayQueryBindGroupLayout,
   validateRayQueryBufferUsage,
 } from '@forgeax/engine-rhi';
+import {
+  probeOptionalFloatFormats,
+  probeSynchronousFloatTextureCapabilities,
+  UNVERIFIED_FLOAT_TEXTURE_CAPABILITIES,
+  type VerifiedFloatTextureCapabilities,
+} from '@forgeax/engine-rhi/float-texture-capabilities';
 import { doubleDestroy, makeRhiBuffer, type RawBufferLike, unwrapBuffer } from './buffer';
 import { makeRhiCommandEncoder, type RawCommandEncoderLike } from './command-encoder';
 import { descriptorInvalid, featureNotEnabled, webgpuRuntimeError } from './errors';
-import {
-  UNVERIFIED_FLOAT_TEXTURE_CAPABILITIES,
-  type VerifiedFloatTextureCapabilities,
-} from './internal/float-texture-capabilities';
-import { probeR32FloatCapability } from './internal/r32float-capability';
 import { makeRhiQueue, normalizeExtent, type RawQueueLike } from './queue';
 import { makeRhiRenderBundleEncoder, type RawRenderBundleLike } from './render-pass-encoder';
 
@@ -131,141 +136,21 @@ export interface RawDeviceLike {
   registerLostCallback?(cb: (reason: string, message: string) => void): void;
 }
 
-type WasmTextureExtent = {
-  width: number;
-  height: number;
-  depthOrArrayLayers: number;
-};
-
 /**
  * Project the public WebGPU descriptor into the object-only shape accepted by
  * wgpu-wasm's TextureDescriptorJs. Optional fields stay omitted when callers
  * explicitly pass undefined, so serde defaults remain effective.
  */
 function projectTextureDescriptorForWasm(desc: TextureDescriptor): Record<string, unknown> {
-  const size = desc.size as unknown;
-  const extent: WasmTextureExtent =
+  const projected = projectWebGpuDescriptor('texture', desc, false);
+  const size = projected.size;
+  projected.size =
     typeof size === 'number'
       ? { width: size, height: 1, depthOrArrayLayers: 1 }
       : normalizeExtent(size as GPUExtent3DStrict);
-  const projected: Record<string, unknown> = {
-    size: extent,
-    format: desc.format,
-    usage: desc.usage,
-  };
-  if (desc.label !== undefined) projected.label = desc.label;
-  if (desc.mipLevelCount !== undefined) projected.mipLevelCount = desc.mipLevelCount;
-  if (desc.sampleCount !== undefined) projected.sampleCount = desc.sampleCount;
-  if (desc.dimension !== undefined) projected.dimension = desc.dimension;
-  if (desc.viewFormats !== undefined) projected.viewFormats = Array.from(desc.viewFormats);
-  if (desc.textureBindingViewDimension !== undefined) {
-    projected.textureBindingViewDimension = desc.textureBindingViewDimension;
-  }
+  if (projected.viewFormats !== undefined)
+    projected.viewFormats = Array.from(projected.viewFormats as Iterable<GPUTextureFormat>);
   return projected;
-}
-
-// Caps probe — split by spec-feature gate vs mandatory-but-noncompliant
-// fallback (m1-1-b scope-amend). See rhi-webgpu/device.ts for the design
-// rationale; the wgpu-wasm shim mirrors the same shape.
-
-function probeRgba16floatRenderable(raw: RawDeviceLike): boolean {
-  let tex: unknown | undefined;
-  try {
-    if (raw.createTexture === undefined) return false;
-    tex = raw.createTexture({
-      label: 'forgeax-caps-probe-rgba16float-renderable',
-      format: 'rgba16float',
-      usage: 20, // GPUTextureUsage.TEXTURE_BINDING | RENDER_ATTACHMENT
-      // wgpu-wasm deserializes TextureDescriptor.size as Extent3dJs;
-      // preserve its named POD shape instead of relying on array coercion.
-      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
-    });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (tex !== undefined && typeof (tex as { destroy?: () => void }).destroy === 'function') {
-      (tex as { destroy: () => void }).destroy();
-    }
-  }
-}
-
-function probeRgba32floatRenderable(raw: RawDeviceLike): boolean {
-  // WebGPU permits rgba32float render attachments; float32-blendable only gates blending.
-  let tex: unknown | undefined;
-  try {
-    if (raw.createTexture === undefined) return false;
-    tex = raw.createTexture({
-      label: 'forgeax-caps-probe-rgba32float-renderable',
-      format: 'rgba32float',
-      usage: 20,
-      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
-    });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (tex !== undefined && typeof (tex as { destroy?: () => void }).destroy === 'function')
-      (tex as { destroy: () => void }).destroy();
-  }
-}
-
-function probeFloatStorage(raw: RawDeviceLike, format: 'rgba16float' | 'rgba32float'): boolean {
-  // The tested sampled + storage usage uses write-only storage access, available without tier2.
-  let tex: unknown | undefined;
-  try {
-    if (raw.createTexture === undefined) return false;
-    tex = raw.createTexture({
-      label: `forgeax-caps-probe-${format}-storage`,
-      format,
-      usage: 12,
-      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
-    });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (tex !== undefined && typeof (tex as { destroy?: () => void }).destroy === 'function')
-      (tex as { destroy: () => void }).destroy();
-  }
-}
-
-function probeRg11b10ufloatRenderable(raw: RawDeviceLike, features: ReadonlySet<string>): boolean {
-  if (!features.has('rg11b10ufloat-renderable')) return false;
-  let tex: unknown | undefined;
-  try {
-    if (raw.createTexture === undefined) return false;
-    tex = raw.createTexture({
-      label: 'forgeax-caps-probe-rg11b10ufloat-renderable',
-      format: 'rg11b10ufloat',
-      usage: 16, // GPUTextureUsage.RENDER_ATTACHMENT
-      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
-    });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (tex !== undefined && typeof (tex as { destroy?: () => void }).destroy === 'function') {
-      (tex as { destroy: () => void }).destroy();
-    }
-  }
-}
-
-function probeFloat32Filterable(raw: RawDeviceLike, features: ReadonlySet<string>): boolean {
-  if (!features.has('float32-filterable')) return false;
-  if (raw.createBindGroupLayout === undefined || raw.createSampler === undefined) return false;
-  try {
-    raw.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: 2, sampler: { type: 'filtering' } }, // GPUShaderStage.FRAGMENT=2
-        { binding: 1, visibility: 2, texture: { sampleType: 'float' } },
-      ],
-    });
-    raw.createSampler({ minFilter: 'linear', magFilter: 'linear' });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -281,6 +166,7 @@ function probeFloat32Filterable(raw: RawDeviceLike, features: ReadonlySet<string
  * brand opaqueness from the consumer side (charter proposition 5).
  */
 class RhiWgpuDeviceImpl implements RhiDevice {
+  readonly adapterInfo?: RhiAdapterInfo | undefined;
   readonly features: RhiFeatures;
   readonly limits: RhiLimits;
   readonly caps: RhiCaps;
@@ -290,9 +176,14 @@ class RhiWgpuDeviceImpl implements RhiDevice {
 
   private readonly raw: RawDeviceLike;
   private readonly deviceGeneration: number;
-  private r32FloatProbe: ReturnType<typeof probeR32FloatCapability> | undefined;
+  private r32FloatProbe: ReturnType<RhiDevice['probeTextureFormatCapability']> | undefined;
 
-  constructor(raw: RawDeviceLike, floatTextureCapabilities?: VerifiedFloatTextureCapabilities) {
+  constructor(
+    raw: RawDeviceLike,
+    floatTextureCapabilities?: VerifiedFloatTextureCapabilities,
+    adapterInfo?: RhiAdapterInfo | undefined,
+  ) {
+    if (adapterInfo !== undefined) this.adapterInfo = adapterInfo;
     this.raw = raw;
     RAW_DEVICE_MAP.set(this, raw);
     this.deviceGeneration = nextWgpuDeviceGeneration++;
@@ -331,18 +222,7 @@ class RhiWgpuDeviceImpl implements RhiDevice {
       floatTextureCapabilities ??
       (hasAnyValidationScopeMethod
         ? UNVERIFIED_FLOAT_TEXTURE_CAPABILITIES
-        : {
-            ...UNVERIFIED_FLOAT_TEXTURE_CAPABILITIES,
-            rgba16floatRenderable: probeRgba16floatRenderable(raw),
-            rgba32floatRenderable: probeRgba32floatRenderable(raw),
-            rgba16floatStorage: probeFloatStorage(raw, 'rgba16float'),
-            rgba32floatStorage: probeFloatStorage(raw, 'rgba32float'),
-          });
-    const hdrCaps = {
-      ...verifiedFloatCaps,
-      rg11b10ufloatRenderable: probeRg11b10ufloatRenderable(raw, rawFeatures),
-      float32Filterable: probeFloat32Filterable(raw, rawFeatures),
-    };
+        : probeSynchronousFloatTextureCapabilities(raw));
     this.caps = {
       // rhi-wgpu owns the wasm GL fallback path; navigator.gpu is selected by
       // rhi-webgpu before this package is reached. Reporting the concrete
@@ -379,7 +259,8 @@ class RhiWgpuDeviceImpl implements RhiDevice {
       storageTexture: (rawLimits.maxStorageTexturesPerShaderStage ?? 0) > 0,
       depthTextureLoad: true,
       // HDR / filterable caps (feat-20260608 M1):
-      ...hdrCaps,
+      ...verifiedFloatCaps,
+      ...probeOptionalFloatFormats(raw, rawFeatures),
       textureImport: false,
       externalTexture: false,
       maxColorAttachments: rawLimits.maxColorAttachments ?? 4,
@@ -471,8 +352,21 @@ class RhiWgpuDeviceImpl implements RhiDevice {
     }
   }
 
-  probeTextureFormatCapability(): ReturnType<typeof probeR32FloatCapability> {
-    this.r32FloatProbe ??= probeR32FloatCapability(this.deviceGeneration);
+  probeTextureFormatCapability(): ReturnType<RhiDevice['probeTextureFormatCapability']> {
+    this.r32FloatProbe ??= Promise.resolve(
+      err(
+        new RhiError({
+          code: 'rhi-texture-format-capability-unavailable',
+          expected: 'a real r32float profile executor for the active wgpu lane',
+          hint: 'retain fallback-only rendering; use a real WebGPU or Dawn device',
+          detail: {
+            stage: 'texture-create',
+            deviceGeneration: this.deviceGeneration,
+            reason: 'the wgpu CPU/WebGL2 lane has no real r32float profile executor',
+          },
+        }),
+      ),
+    );
     return this.r32FloatProbe;
   }
 
@@ -548,51 +442,16 @@ class RhiWgpuDeviceImpl implements RhiDevice {
         new Error('underlying device handle does not expose createBindGroup'),
       );
     }
-    // w29 (M5) — tagged-union RhiBindingResource 4-kind dispatch (mirrors
-    // rhi-webgpu w20). Each forgeax entry carries { binding, resource: { kind,
-    // value } }; the switch routes per kind, the default branch trips
-    // `assertNever` so a future fifth kind forces TS2367 at compile time
-    // (charter proposition 4 explicit failure + proposition 5 dual-backend
-    // alignment).
-    // bug-20260612: zero TS-side wrapper overhead — the wasm-bindgen wrapper
-    // (RhiWgpuSampler / RhiWgpuTextureView) flows through directly. The shim
-    // dispatches by JsCast::dyn_ref<T>() on the Rust side, which uses the
-    // wasm-bindgen-internal class id (not the JS-visible `constructor.name`)
-    // and is therefore minify-safe.
-    const mirroredEntries: unknown[] = [];
+    const mirroredEntries: GPUBindGroupEntry[] = [];
     for (const entry of desc.entries) {
-      const resource = entry.resource;
-      switch (resource.kind) {
-        case 'sampler': {
-          mirroredEntries.push({ binding: entry.binding, resource: resource.value });
-          break;
-        }
-        case 'buffer': {
-          const { buffer, offset, size } = resource.value;
-          const bufferBinding: Record<string, unknown> = { buffer: unwrapBuffer(buffer) };
-          if (offset !== undefined) bufferBinding.offset = offset;
-          if (size !== undefined) bufferBinding.size = size;
-          mirroredEntries.push({ binding: entry.binding, resource: bufferBinding });
-          break;
-        }
-        case 'textureView': {
-          mirroredEntries.push({ binding: entry.binding, resource: resource.value });
-          break;
-        }
-        case 'externalTexture': {
-          mirroredEntries.push({ binding: entry.binding, resource: resource.value });
-          break;
-        }
-        case 'accelerationStructure':
-          return rayQueryUnsupported(`bind group entry ${entry.binding}`, this.caps.rayQuery);
-        default: {
-          const _exhaustive: never = resource;
-          void _exhaustive;
-          return webgpuRuntimeError(
-            new Error('unreachable RhiBindingResource kind in rhi-wgpu createBindGroup'),
-          );
-        }
-      }
+      const native = nativeBindGroupEntry(entry, unwrapBuffer);
+      if (native !== undefined) mirroredEntries.push(native);
+      else if (entry.resource.kind === 'accelerationStructure')
+        return rayQueryUnsupported(`bind group entry ${entry.binding}`, this.caps.rayQuery);
+      else
+        return webgpuRuntimeError(
+          new Error('unreachable RhiBindingResource kind in rhi-wgpu createBindGroup'),
+        );
     }
     const mirroredDesc = { ...(desc as object), entries: mirroredEntries };
     try {
@@ -729,11 +588,10 @@ class RhiWgpuDeviceImpl implements RhiDevice {
   createQuerySet(desc: QuerySetDescriptor): Result<QuerySet, RhiError> {
     if (desc.type === 'timestamp' && this.caps.timestampQuery !== true) {
       return err(
-        new RhiErrorClass({
-          code: 'feature-not-enabled',
-          expected: 'caps.timestampQuery === true (timestamp-query feature)',
-          hint: 'check device.caps.timestampQuery before creating timestamp QuerySets on the wgpu WebGL2 backend',
-        }),
+        RhiError.featureNotEnabled(
+          'caps.timestampQuery === true (timestamp-query feature)',
+          'check device.caps.timestampQuery before creating timestamp QuerySets on the wgpu WebGL2 backend',
+        ),
       );
     }
     const result = this.wrap<QuerySet>(this.raw.createQuerySet, desc);
@@ -761,8 +619,9 @@ function isDescriptorParseError(error: unknown): boolean {
 export function makeRhiDevice(
   raw: RawDeviceLike,
   floatTextureCapabilities?: VerifiedFloatTextureCapabilities,
+  adapterInfo?: RhiAdapterInfo | undefined,
 ): { device: RhiDevice } {
-  return { device: new RhiWgpuDeviceImpl(raw, floatTextureCapabilities) };
+  return { device: new RhiWgpuDeviceImpl(raw, floatTextureCapabilities, adapterInfo) };
 }
 
 /** Release a raw browser or wasm device acquired for one Renderer generation. */

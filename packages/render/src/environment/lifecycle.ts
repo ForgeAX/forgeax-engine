@@ -49,17 +49,15 @@ export class EnvironmentLifecycle {
     this.currentScope = scope;
   }
 
+  private currentOrRecoveryFrame(): EnvironmentFrame | undefined {
+    return this.recovery?.frame ?? this.activeFrame;
+  }
+
   resetForRecover(deviceGeneration: number): void {
-    if (!Number.isSafeInteger(deviceGeneration) || deviceGeneration < 0) {
+    if (!Number.isSafeInteger(deviceGeneration) || deviceGeneration < 0)
       throw new RangeError('deviceGeneration must be a non-negative safe integer.');
-    }
-    const frame = this.active === undefined ? undefined : this.frames.get(this.active.signature);
-    if (frame !== undefined) {
-      this.recovery = Object.freeze({
-        deviceGeneration,
-        frame,
-      });
-    }
+    const frame = this.activeFrame;
+    if (frame !== undefined) this.recovery = Object.freeze({ deviceGeneration, frame });
   }
 
   /**
@@ -69,25 +67,19 @@ export class EnvironmentLifecycle {
    */
   createRecoveryCandidate(scope: DeviceScope): EnvironmentLifecycle {
     const candidate = new EnvironmentLifecycle(scope);
-    const activeFrame =
-      this.recovery?.frame ??
-      (this.active === undefined ? undefined : this.frames.get(this.active.signature));
-    if (activeFrame !== undefined) {
+    const activeFrame = this.currentOrRecoveryFrame();
+    if (activeFrame !== undefined)
       candidate.recovery = Object.freeze({
         deviceGeneration: scope.generation,
         frame: activeFrame,
       });
-    }
     candidate.lastCandidateFailure = this.lastCandidateFailure;
     return candidate;
   }
 
   /** True when a CPU environment frame is available for candidate recovery. */
   hasRecoveryFrame(): boolean {
-    return (
-      this.recovery?.frame !== undefined ||
-      (this.active !== undefined && this.frames.has(this.active.signature))
-    );
+    return this.currentOrRecoveryFrame() !== undefined;
   }
 
   createRecoveryRoot(scope: DeviceScope): LifecycleResourceSpec<unknown> {
@@ -238,13 +230,7 @@ export class EnvironmentLifecycle {
 
   /** Close the old active generation before a replacement owner is installed. */
   retireActiveForReplacement(): void {
-    const active = this.active;
-    if (active === undefined) return;
-    this.active = undefined;
-    if (this.lkg === active) this.lkg = undefined;
-    active.retired = true;
-    active.scope.retire();
-    this.recovery = undefined;
+    if (this.active !== undefined) this.retirePublishedGeneration(this.active);
   }
 
   /** Close an already-published generation when its owning scope retires. */

@@ -8,6 +8,8 @@ import type { AssetError, MeshAsset, Result } from '@forgeax/engine-types';
 import { err, ok } from '@forgeax/engine-types';
 import { FACTORY_FLOATS_PER_VERTEX, meshFromInterleaved } from './box';
 import { geometryError } from './contour';
+import { cross, dot, normalizeVec, sub } from './deformation-math';
+import { writeQuadGrid } from './grid-indices';
 import type { ProfileSweepOptions } from './profile-sweep';
 
 export interface Vec2Point {
@@ -53,17 +55,12 @@ function pushVertex(
  */
 function sweepRingNormal(t: Vec3Point, previous: Vec3Point | undefined): Vec3Point {
   if (previous !== undefined) {
-    const d = previous[0] * t[0] + previous[1] * t[1] + previous[2] * t[2];
+    const d = dot(previous, t);
     const n: Vec3Point = [previous[0] - d * t[0], previous[1] - d * t[1], previous[2] - d * t[2]];
     const length = Math.hypot(...n);
     if (length > 1e-6) return [n[0] / length, n[1] / length, n[2] / length];
   }
-  const reference: Vec3Point = Math.abs(t[1]) < 0.95 ? [0, 1, 0] : [1, 0, 0];
-  const n: Vec3Point = [
-    t[1] * reference[2] - t[2] * reference[1],
-    t[2] * reference[0] - t[0] * reference[2],
-    t[0] * reference[1] - t[1] * reference[0],
-  ];
+  const n = cross(t, Math.abs(t[1]) < 0.95 ? [0, 1, 0] : [1, 0, 0]);
   const length = Math.hypot(...n) || 1;
   return [n[0] / length, n[1] / length, n[2] / length];
 }
@@ -174,21 +171,13 @@ export function createSweepGeometry(
     const point = path[row] as Vec3Point;
     const previous = path[Math.max(0, row - 1)] as Vec3Point;
     const next = path[Math.min(path.length - 1, row + 1)] as Vec3Point;
-    let tx = next[0] - previous[0];
-    let ty = next[1] - previous[1];
-    let tz = next[2] - previous[2];
-    const tangentLength = Math.hypot(tx, ty, tz) || 1;
-    tx /= tangentLength;
-    ty /= tangentLength;
-    tz /= tangentLength;
-    const [nx, ny, nz] = sweepRingNormal([tx, ty, tz], carried);
+    const tangent = normalizeVec(sub(next, previous));
+    const [nx, ny, nz] = sweepRingNormal(tangent, carried);
     carried = [nx, ny, nz];
-    const bx = ty * nz - tz * ny;
-    const by = tz * nx - tx * nz;
-    const bz = tx * ny - ty * nx;
+    const [bx, by, bz] = cross(tangent, carried);
     frames.push({
       center: point,
-      tangent: [tx, ty, tz],
+      tangent,
       first: vertices.length / FACTORY_FLOATS_PER_VERTEX,
     });
     for (let column = 0; column <= segments; column++) {
@@ -218,19 +207,8 @@ export function createSweepGeometry(
       const c = (row + 1) * stride + column + 1;
       const d = (row + 1) * stride + column;
       const p = position(a);
-      const q = position(b);
-      const r = position(c);
-      const ab: Vec3Point = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-      const ac: Vec3Point = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
-      const normal: Vec3Point = [
-        ab[1] * ac[2] - ab[2] * ac[1],
-        ab[2] * ac[0] - ab[0] * ac[2],
-        ab[0] * ac[1] - ab[1] * ac[0],
-      ];
-      const center = path[row] as Vec3Point;
-      const outward: Vec3Point = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
-      const dot = normal[0] * outward[0] + normal[1] * outward[1] + normal[2] * outward[2];
-      if (dot > 0) indices.push(a, b, c, a, c, d);
+      const normal = cross(sub(position(b), p), sub(position(c), p));
+      if (dot(normal, sub(p, path[row] as Vec3Point)) > 0) indices.push(a, b, c, a, c, d);
       else indices.push(a, c, b, a, d, c);
     }
   }
@@ -266,7 +244,6 @@ export function createRevolutionGeometry(
     }
   }
   const vertices: number[] = [];
-  const indices: number[] = [];
   for (let row = 0; row < profile.length; row++) {
     const point = profile[row] as Vec2Point;
     const previous = profile[Math.max(0, row - 1)] as Vec2Point;
@@ -287,15 +264,7 @@ export function createRevolutionGeometry(
       );
     }
   }
-  const stride = segments + 1;
-  for (let row = 0; row < profile.length - 1; row++) {
-    for (let column = 0; column < segments; column++) {
-      const a = row * stride + column;
-      const b = a + 1;
-      const c = (row + 1) * stride + column + 1;
-      const d = (row + 1) * stride + column;
-      indices.push(a, d, b, b, d, c);
-    }
-  }
-  return meshFromInterleaved(new Float32Array(vertices), new Uint32Array(indices));
+  const indices = new Uint32Array((profile.length - 1) * segments * 6);
+  writeQuadGrid(indices, segments, profile.length - 1);
+  return meshFromInterleaved(new Float32Array(vertices), indices);
 }

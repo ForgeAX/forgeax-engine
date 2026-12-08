@@ -28,6 +28,7 @@ import {
   STANDARD_SURFACE_DISCARD_LOD_AXIS,
 } from '@forgeax/engine-shader';
 import type {
+  MaterialAsset,
   MaterialParameter,
   MaterialPass,
   MaterialProgramAbi,
@@ -86,6 +87,7 @@ export interface MaterialRenderProjection {
   readonly passes: readonly MaterialRenderPassProjection[];
   readonly runtimeValues: Readonly<Record<string, MaterialValue | null>>;
   /** Root-published Surface model; Render owns preparation and admission. */
+  readonly domain?: import('@forgeax/engine-types').MaterialRootDomain;
   readonly surface?: MaterialSurfaceDeclaration;
   readonly staticSelection: readonly string[];
   readonly sourceTemplate?: DecodedMaterialTemplate;
@@ -114,6 +116,60 @@ const materialTemplatePrograms = new WeakMap<
   MaterialArtifactRegistry,
   Map<string, ProgramSelection | null>
 >();
+
+/** The selection a template program was compiled for, carried by its artifact. */
+interface TemplateProgramSelection {
+  readonly context: MaterialCookProgramContext;
+  readonly address: MaterialProgramAddress;
+  readonly vertexColorAvailable: boolean;
+  readonly rasterCoverage?: MaterialShaderSelectionResult['rasterCoverage'];
+  readonly inlineReflection?: true;
+}
+
+/**
+ * Per realm: templates bound here by identity, and admitted programs whose
+ * template is not bound yet. A program selected in another realm arrives as
+ * bytes; its record-time siblings are rebuilt here from the carried selection.
+ */
+const materialTemplateAdoption = new WeakMap<
+  MaterialArtifactRegistry,
+  {
+    readonly bound: Map<string, (key: string) => void>;
+    readonly pending: Map<string, Set<string>>;
+  }
+>();
+
+function templateAdoption(registry: MaterialArtifactRegistry) {
+  let adoption = materialTemplateAdoption.get(registry);
+  if (adoption === undefined) {
+    adoption = { bound: new Map(), pending: new Map() };
+    materialTemplateAdoption.set(registry, adoption);
+  }
+  return adoption;
+}
+
+/** Rebuild the lazy sibling family of template programs this realm received. */
+export function adoptReceivedMaterialTemplatePrograms(
+  artifactRegistry: MaterialArtifactRegistry,
+  keys: Iterable<string>,
+): void {
+  const adoption = templateAdoption(artifactRegistry);
+  for (const key of keys) {
+    const identity = artifactRegistry.get(key)?.metadata?.templateIdentity;
+    if (typeof identity !== 'string') continue;
+    const adopt = adoption.bound.get(identity);
+    if (adopt !== undefined) {
+      adopt(key);
+      continue;
+    }
+    let waiting = adoption.pending.get(identity);
+    if (waiting === undefined) {
+      waiting = new Set();
+      adoption.pending.set(identity, waiting);
+    }
+    waiting.add(key);
+  }
+}
 
 /** Static author choices require their exact admitted publication, including children. */
 export function assertMaterialStaticSelection(
@@ -340,9 +396,8 @@ export function runtimeMaterialShaderId(
   if (
     passName === 'shadow-caster' &&
     (module === 'forgeax_material::standard' || module === 'forgeax::default-standard-pbr')
-  ) {
+  )
     return 'forgeax::default-shadow-caster';
-  }
   switch (module) {
     case 'forgeax_material::standard':
       return 'forgeax::default-standard-pbr';
@@ -395,6 +450,7 @@ export function projectMaterialRecord(
       ),
     })),
     runtimeValues: record.resolved.values,
+    ...(record.resolved.domain === undefined ? {} : { domain: record.resolved.domain }),
     ...(record.resolved.surface === undefined ? {} : { surface: record.resolved.surface }),
     staticSelection: Object.entries(record.resolved.staticSwitches ?? {})
       .sort(([a], [b]) => a.localeCompare(b))
@@ -428,6 +484,7 @@ export function projectMaterialTemplate(
     passes,
     runtimeValues: values ?? {},
     sourceTemplate,
+    ...(material.domain === undefined ? {} : { domain: material.domain }),
     ...(material.surface === undefined ? {} : { surface: material.surface }),
     staticSelection: Object.entries(material.staticSwitches ?? {})
       .sort(([left], [right]) => left.localeCompare(right))
@@ -441,27 +498,34 @@ function bindTemplateRasterCoverage(
   shaderRegistry: ShaderRegistry,
   program: ProgramSelection,
   coverage: MaterialShaderSelectionResult['rasterCoverage'],
+  reflection: boolean,
   select: (context: MaterialCookProgramContext) => ProgramSelection | undefined,
 ): void {
   const context = program.context;
   if (
-    coverage === undefined ||
+    (coverage === undefined && !reflection) ||
     context.pipeline === 'ray' ||
     context.viewClipping === true ||
-    context.lodCoverage === true
+    context.lodCoverage === true ||
+    context.inlineReflection === true
   )
     return;
   const lod = coverage === 'clipping-and-lod';
-  const masks = lod ? [0, 1, 2, 3] : [0, 2];
+  const clipping = coverage !== undefined;
+  const plainMasks = lod ? [0, 1, 2, 3] : clipping ? [0, 2] : [0];
+  // Bit 4 is the inline-reflection sibling of each coverage form.
+  const masks = reflection ? [...plainMasks, ...plainMasks.map((mask) => mask | 4)] : plainMasks;
   shaderRegistry.installMaterialTemplateVariants(
     program.specializationKey,
     masks.map((mask) => {
       const viewClipping = (mask & 2) !== 0;
       const lodCoverage = (mask & 1) !== 0;
+      const inlineReflection = (mask & 4) !== 0;
       return {
         defines: {
-          [STANDARD_SURFACE_DISCARD_CLIPPING_AXIS]: viewClipping,
+          ...(clipping ? { [STANDARD_SURFACE_DISCARD_CLIPPING_AXIS]: viewClipping } : {}),
           ...(lod ? { [STANDARD_SURFACE_DISCARD_LOD_AXIS]: lodCoverage } : {}),
+          ...(reflection ? { FORWARD_INLINE_SSR: inlineReflection } : {}),
         },
         select: () => {
           if (mask === 0) return program.specializationKey;
@@ -469,6 +533,7 @@ function bindTemplateRasterCoverage(
             ...context,
             ...(viewClipping ? { viewClipping: true } : {}),
             ...(lodCoverage ? { lodCoverage: true } : {}),
+            ...(inlineReflection ? { inlineReflection: true } : {}),
           });
           if (selected === undefined) throw new Error('Material coverage program unavailable');
           return selected.specializationKey;
@@ -506,6 +571,7 @@ export function bindMaterialTemplateProjection(
     context: MaterialCookProgramContext,
     address: MaterialProgramAddress,
     program: MaterialShaderTemplateProgram,
+    templateSelection: TemplateProgramSelection,
   ): ProgramSelection => {
     const bytes = new TextEncoder().encode(program.wgsl);
     const digest = createMaterialArtifactDigest(bytes);
@@ -526,6 +592,7 @@ export function bindMaterialTemplateProjection(
       module: pass.module,
       templateIdentity: identity,
       templatePass: pass.templatePass ?? pass.name,
+      templateSelection,
       paramSchema: schema,
       ...(program.abi === undefined ? {} : { abi: program.abi, receipt: program.abi }),
     };
@@ -576,18 +643,65 @@ export function bindMaterialTemplateProjection(
       const selected = prepared.selectAddress?.(request, address).unwrap();
       const compiled =
         selected?.program ?? (address === 'direct' ? legacy?.direct : legacy?.sceneIndex);
-      known = compiled === undefined ? null : install(pass, context, address, compiled);
+      const rasterCoverage = selected?.rasterCoverage ?? legacy?.rasterCoverage;
+      const inlineReflection = (selected?.inlineReflection ?? legacy?.inlineReflection) === true;
+      known =
+        compiled === undefined
+          ? null
+          : install(pass, context, address, compiled, {
+              context,
+              address,
+              vertexColorAvailable,
+              ...(rasterCoverage === undefined ? {} : { rasterCoverage }),
+              ...(inlineReflection ? { inlineReflection: true } : {}),
+            });
       accepted.set(selection, known);
       if (known !== null)
         bindTemplateRasterCoverage(
           shaderRegistry,
           known,
-          selected?.rasterCoverage ?? legacy?.rasterCoverage,
+          rasterCoverage,
+          inlineReflection,
           (next) => select(passName, next, address, vertexColorAvailable),
         );
     }
     return known ?? undefined;
   };
+  // A program selected in another realm has no family here until it is adopted.
+  const adopt = (key: string): void => {
+    const artifact = artifactRegistry.get(key);
+    const metadata = artifact?.metadata;
+    const carried = metadata?.templateSelection as TemplateProgramSelection | undefined;
+    const pass = passes.find(
+      ({ name, templatePass }) => (templatePass ?? name) === metadata?.templatePass,
+    );
+    if (
+      artifact === undefined ||
+      carried === undefined ||
+      pass === undefined ||
+      shaderRegistry.materialArtifactDeclaration(key) === undefined
+    )
+      return;
+    bindTemplateRasterCoverage(
+      shaderRegistry,
+      {
+        context: carried.context,
+        specializationKey: key,
+        artifactHash: artifact.digest ?? key,
+        address: carried.address,
+      },
+      carried.rasterCoverage,
+      carried.inlineReflection === true,
+      (next) => select(pass.name, next, carried.address, carried.vertexColorAvailable),
+    );
+  };
+  const adoption = templateAdoption(artifactRegistry);
+  adoption.bound.set(identity, adopt);
+  const waiting = adoption.pending.get(identity);
+  if (waiting !== undefined) {
+    adoption.pending.delete(identity);
+    for (const key of waiting) adopt(key);
+  }
   materialTemplateResolvers.set(projection, {
     select,
     owns(pass, key) {
@@ -606,7 +720,11 @@ function conflictError(error: MaterialArtifactConflictError): Error {
   return Object.assign(new Error(`${error.code}: ${error.detail.key}`), error);
 }
 
-/** Group coverage contexts with identical pass, output, address and vertex-color ABI. */
+/**
+ * Group the record-time siblings of one program: contexts identical in pass, output,
+ * address and vertex-color ABI that differ only in the opt-in axes a draw selects per
+ * frame (LOD coverage, receiving-view clipping, inline reflections).
+ */
 function materialSurfaceCoverageFamilies(
   record: CookedMaterialRecord | SourceCookedMaterialRecord,
 ): ReadonlyMap<string, readonly MaterialShaderVariantReference[]> {
@@ -614,7 +732,7 @@ function materialSurfaceCoverageFamilies(
   for (const program of record.programs)
     for (const selection of program.selections) {
       if (selection.context.pipeline === 'ray') continue;
-      const { viewClipping, lodCoverage, ...context } = selection.context;
+      const { viewClipping, lodCoverage, inlineReflection, ...context } = selection.context;
       const key = JSON.stringify([
         selection.pass,
         materialProgramContextKey(context),
@@ -627,31 +745,52 @@ function materialSurfaceCoverageFamilies(
         group = new Map();
         groups.set(key, group);
       }
-      const mask = Number(lodCoverage === true) | (Number(viewClipping === true) << 1);
+      const mask =
+        Number(lodCoverage === true) |
+        (Number(viewClipping === true) << 1) |
+        (Number(inlineReflection === true) << 2);
       const previous = group.get(mask);
       if (previous !== undefined && previous !== program.specializationKey)
         throw new Error('MaterialReady contains ambiguous surface-coverage programs');
       group.set(mask, program.specializationKey);
     }
-  const families = new Map<string, readonly MaterialShaderVariantReference[]>();
+  // One plain program can serve several groups (the same forward pass under the
+  // Forward and the Deferred pipeline). Its family is the union of their
+  // siblings; a selection mask naming two programs is a conflict.
+  const siblings = new Map<string, Map<number, string>>();
   for (const group of groups.values()) {
     const plain = group.get(0);
     if (plain === undefined || group.size < 2) continue;
+    let merged = siblings.get(plain);
+    if (merged === undefined) {
+      merged = new Map();
+      siblings.set(plain, merged);
+    }
+    for (const [mask, identifier] of group) {
+      const previous = merged.get(mask);
+      if (previous !== undefined && previous !== identifier)
+        throw new Error('MaterialReady contains conflicting surface-coverage families');
+      merged.set(mask, identifier);
+    }
+  }
+  const families = new Map<string, readonly MaterialShaderVariantReference[]>();
+  for (const [plain, group] of siblings) {
     const hasLod = [...group.keys()].some((mask) => (mask & 1) !== 0);
     const hasClipping = [...group.keys()].some((mask) => (mask & 2) !== 0);
-    const references = [...group]
-      .sort(([a], [b]) => a - b)
-      .map(([mask, identifier]) => ({
-        identifier,
-        defines: {
-          ...(hasClipping ? { CLIPPING_PLANES: (mask & 2) !== 0 } : {}),
-          ...(hasLod ? { LOD_DITHER: (mask & 1) !== 0 } : {}),
-        },
-      }));
-    const previous = families.get(plain);
-    if (previous !== undefined && JSON.stringify(previous) !== JSON.stringify(references))
-      throw new Error('MaterialReady contains conflicting surface-coverage families');
-    families.set(plain, references);
+    const hasReflection = [...group.keys()].some((mask) => (mask & 4) !== 0);
+    families.set(
+      plain,
+      [...group]
+        .sort(([a], [b]) => a - b)
+        .map(([mask, identifier]) => ({
+          identifier,
+          defines: {
+            ...(hasClipping ? { CLIPPING_PLANES: (mask & 2) !== 0 } : {}),
+            ...(hasLod ? { LOD_DITHER: (mask & 1) !== 0 } : {}),
+            ...(hasReflection ? { FORWARD_INLINE_SSR: (mask & 4) !== 0 } : {}),
+          },
+        })),
+    );
   }
   return families;
 }
@@ -756,4 +895,43 @@ export function installMaterialReadyShaders(
     }
   }
   return projectMaterialRecord(readiness.record);
+}
+
+function sameMaterialContract(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object')
+    return false;
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  const a = left as Record<string, unknown>,
+    b = right as Record<string, unknown>;
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((key) => Object.hasOwn(b, key) && sameMaterialContract(a[key], b[key]))
+  );
+}
+
+/** Only structural admission compares contracts. Numeric writes never enter this path. */
+export function runtimeMaterialProgramProjection(
+  previous: MaterialAsset,
+  next: MaterialAsset,
+  projection: MaterialRenderProjection | undefined,
+): MaterialRenderProjection | undefined {
+  if (
+    projection === undefined ||
+    !sameMaterialContract(previous.parameters, next.parameters) ||
+    !sameMaterialContract(previous.surface, next.surface)
+  )
+    return undefined;
+  const previousPasses = new Map(previous.passes?.map((pass) => [pass.name, pass]));
+  for (const pass of next.passes ?? []) {
+    const old = previousPasses.get(pass.name);
+    if (
+      old === undefined ||
+      !sameMaterialContract(old.program, pass.program) ||
+      !sameMaterialContract(old.outputs, pass.outputs)
+    )
+      return undefined;
+  }
+  return projection;
 }

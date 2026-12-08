@@ -1,4 +1,5 @@
-﻿import { err, ok, type Result } from '../result.js';
+﻿import { alignUp as alignTo, isPosInt as validPositiveInteger } from '../_guards.js';
+import { err, ok, type Result } from '../result.js';
 import { WGSL_NUMERIC_LAYOUT } from '../wgsl-numeric-layout.js';
 import {
   isMaterialDeformationDeclaration,
@@ -105,28 +106,20 @@ const FIELD_FACTS = {
   'vec4<f32>': WGSL_NUMERIC_LAYOUT['vec4<f32>'],
 };
 
-function alignTo(value: number, alignment: number): number {
-  return Math.ceil(value / alignment) * alignment;
-}
-
 function layoutError(
   code: MaterialDynamicInputLayoutErrorCode,
   expected: string,
   hint: string,
   field?: string,
   actual?: unknown,
-): MaterialDynamicInputLayoutError {
-  return {
+) {
+  return err<MaterialDynamicInputLayoutError>({
     code,
     expected,
     hint,
     ...(field === undefined ? {} : { field }),
     ...(actual === undefined ? {} : { actual }),
-  };
-}
-
-function validPositiveInteger(value: number): boolean {
-  return Number.isSafeInteger(value) && value > 0;
+  });
 }
 
 /**
@@ -137,36 +130,30 @@ export function deriveMaterialDynamicInputLayout(
   schema: MaterialDynamicInputSchema,
 ): Result<MaterialDynamicInputLayout, MaterialDynamicInputLayoutError> {
   if (schema === null || typeof schema !== 'object' || Array.isArray(schema)) {
-    return err(
-      layoutError(
-        'invalid-name',
-        'the dynamic input schema is an object with a WGSL identifier name',
-        'provide a plain dynamic input declaration before publishing the material',
-        'schema',
-        schema,
-      ),
+    return layoutError(
+      'invalid-name',
+      'the dynamic input schema is an object with a WGSL identifier name',
+      'provide a plain dynamic input declaration before publishing the material',
+      'schema',
+      schema,
     );
   }
   if (typeof schema.name !== 'string' || !IDENTIFIER_RE.test(schema.name)) {
-    return err(
-      layoutError(
-        'invalid-name',
-        'the dynamic input name is a WGSL identifier',
-        'rename the dynamic input using ASCII letters, digits, and underscores',
-        'name',
-        schema.name,
-      ),
+    return layoutError(
+      'invalid-name',
+      'the dynamic input name is a WGSL identifier',
+      'rename the dynamic input using ASCII letters, digits, and underscores',
+      'name',
+      schema.name,
     );
   }
   if (!Array.isArray(schema.fields) || schema.fields.length === 0) {
-    return err(
-      layoutError(
-        'invalid-field',
-        'a dynamic input declares at least one field',
-        'add a scalar or vector field to the dynamic input schema',
-        'fields',
-        schema.fields,
-      ),
+    return layoutError(
+      'invalid-field',
+      'a dynamic input declares at least one field',
+      'add a scalar or vector field to the dynamic input schema',
+      'fields',
+      schema.fields,
     );
   }
   const limits: readonly [string, number][] = [
@@ -178,14 +165,12 @@ export function deriveMaterialDynamicInputLayout(
   ];
   for (const [field, value] of limits) {
     if (!validPositiveInteger(value)) {
-      return err(
-        layoutError(
-          'invalid-limit',
-          `${field} is a positive safe integer`,
-          'choose an explicit finite producer budget and retry publication',
-          field,
-          value,
-        ),
+      return layoutError(
+        'invalid-limit',
+        `${field} is a positive safe integer`,
+        'choose an explicit finite producer budget and retry publication',
+        field,
+        value,
       );
     }
   }
@@ -195,48 +180,40 @@ export function deriveMaterialDynamicInputLayout(
   const fields: MaterialDynamicInputLayoutField[] = [];
   for (const [index, field] of schema.fields.entries()) {
     if (field === null || typeof field !== 'object' || Array.isArray(field)) {
-      return err(
-        layoutError(
-          'invalid-field',
-          'every dynamic field is an object with a name and supported type',
-          'repair the malformed dynamic input field before publishing the material',
-          `fields[${index}]`,
-          field,
-        ),
+      return layoutError(
+        'invalid-field',
+        'every dynamic field is an object with a name and supported type',
+        'repair the malformed dynamic input field before publishing the material',
+        `fields[${index}]`,
+        field,
       );
     }
     if (typeof field.name !== 'string' || !IDENTIFIER_RE.test(field.name)) {
-      return err(
-        layoutError(
-          'invalid-field',
-          'every dynamic field name is a WGSL identifier',
-          'rename the field using ASCII letters, digits, and underscores',
-          `fields[${index}].name`,
-          field.name,
-        ),
+      return layoutError(
+        'invalid-field',
+        'every dynamic field name is a WGSL identifier',
+        'rename the field using ASCII letters, digits, and underscores',
+        `fields[${index}].name`,
+        field.name,
       );
     }
     if (names.has(field.name)) {
-      return err(
-        layoutError(
-          'duplicate-field',
-          'dynamic field names are unique',
-          'remove the duplicate field before cooking the material',
-          field.name,
-          field.name,
-        ),
+      return layoutError(
+        'duplicate-field',
+        'dynamic field names are unique',
+        'remove the duplicate field before cooking the material',
+        field.name,
+        field.name,
       );
     }
     const fieldType: unknown = field.type;
     if (!isMaterialDynamicFieldType(fieldType)) {
-      return err(
-        layoutError(
-          'invalid-field',
-          'each dynamic field uses a supported scalar or vector type',
-          'use f32, u32, vec2<f32>, vec3<f32>, or vec4<f32>',
-          `fields[${index}].type`,
-          field.type,
-        ),
+      return layoutError(
+        'invalid-field',
+        'each dynamic field uses a supported scalar or vector type',
+        'use f32, u32, vec2<f32>, vec3<f32>, or vec4<f32>',
+        `fields[${index}].type`,
+        field.type,
       );
     }
     const facts = FIELD_FACTS[fieldType];
@@ -253,14 +230,12 @@ export function deriveMaterialDynamicInputLayout(
     stride > schema.maxPageBytes ||
     requiredBytes > schema.maxPageBytes
   ) {
-    return err(
-      layoutError(
-        'page-too-small',
-        'the declared page can hold maxRecords at the derived stride',
-        'increase maxPageBytes or reduce maxRecords before publishing the material',
-        'maxPageBytes',
-        schema.maxPageBytes,
-      ),
+    return layoutError(
+      'page-too-small',
+      'the declared page can hold maxRecords at the derived stride',
+      'increase maxPageBytes or reduce maxRecords before publishing the material',
+      'maxPageBytes',
+      schema.maxPageBytes,
     );
   }
   const identity = [

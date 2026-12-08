@@ -1,7 +1,6 @@
-import { createTerrainGrids, prepareMeshData } from '@forgeax/engine-geometry';
+import { createTerrainGrids, interleavedMesh, prepareMeshData } from '@forgeax/engine-geometry';
 import type {
   Asset,
-  MaterialAsset,
   MeshAsset,
   TerrainAsset,
   TerrainSource,
@@ -38,21 +37,26 @@ export function terrainWeightTexel(
     iz = Math.min(Math.floor(v), source.rows - 2);
   const a = u - ix,
     b = v - iz;
-  const values = activeLayers.map((l) => {
+  let largest = -1;
+  let largestValue = -Infinity;
+  let sum = 0;
+  const values = activeLayers.map((l, i) => {
     const at = (x: number, z: number) =>
       source.weights[((iz + z) * source.columns + ix + x) * source.layers.length + l] ?? 0;
-    return Math.round(
+    const value = Math.round(
       ((at(0, 0) * (1 - a) + at(1, 0) * a) * (1 - b) + (at(0, 1) * (1 - a) + at(1, 1) * a) * b) *
         255,
     );
+    if (source.layers[l]?.blend !== 'alpha') {
+      sum += value;
+      if (value > largestValue) {
+        largestValue = value;
+        largest = i;
+      }
+    }
+    return value;
   });
-  const group = activeLayers.flatMap((l, i) => (source.layers[l]?.blend === 'alpha' ? [] : [i]));
-  const sum = group.reduce((s, l) => s + (values[l] ?? 0), 0);
-  if (sum > 0 && group.length) {
-    let largest = group[0] ?? 0;
-    for (const l of group) if ((values[l] ?? 0) > (values[largest] ?? 0)) largest = l;
-    values[largest] = (values[largest] ?? 0) + 255 - sum;
-  }
+  if (sum > 0) values[largest] = largestValue + 255 - sum;
   return values;
 }
 
@@ -83,11 +87,9 @@ function sectionMaterialsBindSectionTextures(
   root: TerrainAsset,
   closure: ReadonlyMap<string, Asset>,
 ): boolean {
-  const materialTable = Object.fromEntries(
-    [...closure].filter((row): row is [string, MaterialAsset] => row[1].kind === 'material'),
-  );
+  const assetAt = (id: string) => closure.get(id);
   for (const section of root.sections) {
-    const material = resolveMaterialAsset(String(section.material), materialTable);
+    const material = resolveMaterialAsset(String(section.material), assetAt);
     if (!material.ok) return false;
     const height = material.value.asset.values?.terrainHeightTexture,
       control = material.value.asset.values?.terrainWeightTexture;
@@ -102,31 +104,33 @@ function sectionMaterialsBindSectionTextures(
   return true;
 }
 
-function gridGeometryMatches(actual: MeshAsset, expected: MeshAsset): boolean {
-  if (
-    !(actual.indices instanceof Uint16Array || actual.indices instanceof Uint32Array) ||
-    actual.indices.length !== expected.indices?.length ||
-    actual.indices.some((value, index) => value !== expected.indices?.[index]) ||
-    !equalBytes(actual.vertices, expected.vertices) ||
-    !equalBytes(actual.aabb, expected.aabb) ||
-    actual.morphTargets?.length
-  )
-    return false;
+/** Names the first grid geometry fact that differs from the canonical grid. */
+function gridGeometryDifference(delivered: MeshAsset, expected: MeshAsset): string | undefined {
+  // Cooked delivery may keep rigid grids as split streams; the canonical grid is defined in row order.
+  const actual =
+    delivered.attributeStorage === 'static-streams' ? interleavedMesh(delivered) : delivered;
+  if (!(actual.indices instanceof Uint16Array || actual.indices instanceof Uint32Array))
+    return 'index-storage';
+  if (actual.indices.length !== expected.indices?.length) return 'index-count';
+  if (actual.indices.some((value, index) => value !== expected.indices?.[index])) return 'indices';
+  if (!equalBytes(actual.vertices, expected.vertices))
+    return `vertices (${delivered.attributeStorage ?? 'channels'} storage)`;
+  if (!equalBytes(actual.aabb, expected.aabb)) return 'aabb';
+  if (actual.morphTargets?.length) return 'morph-targets';
+  const sameNames =
+    Object.keys(actual.attributes).length === Object.keys(expected.attributes).length &&
+    Object.keys(expected.attributes).every((key) => Object.hasOwn(actual.attributes, key));
   if (actual.attributeStorage === 'interleaved') {
     // Packed equality above already proves every numeric lane. Validate its
     // declaration instead of expecting a second set of authored channels.
-    return (
-      prepareMeshData(actual, '<terrain-grid>').ok &&
-      Object.keys(actual.attributes).length === Object.keys(expected.attributes).length &&
-      Object.keys(expected.attributes).every((key) => Object.hasOwn(actual.attributes, key))
-    );
+    if (!prepareMeshData(actual, '<terrain-grid>').ok) return 'interleaved-declaration';
+    return sameNames ? undefined : 'attribute-names';
   }
-  return (
-    Object.keys(actual.attributes).length === Object.keys(expected.attributes).length &&
-    Object.entries(expected.attributes).every(([key, value]) =>
-      equalBytes(actual.attributes[key as keyof MeshAsset['attributes']], value),
-    )
+  if (!sameNames) return 'attribute-names';
+  const attribute = Object.entries(expected.attributes).find(
+    ([key, value]) => !equalBytes(actual.attributes[key as keyof MeshAsset['attributes']], value),
   );
+  return attribute === undefined ? undefined : `attribute ${attribute[0]}`;
 }
 
 function gridSubmeshesMatch(actual: MeshAsset, expected: MeshAsset): boolean {
@@ -147,41 +151,38 @@ function gridSubmeshesMatch(actual: MeshAsset, expected: MeshAsset): boolean {
 }
 
 /** Shared grid meshes must equal the canonical grids derived from the subsection size. */
-function gridsMatchCanonical(root: TerrainAsset, grids: readonly (Asset | undefined)[]): boolean {
+function gridsDifference(
+  root: TerrainAsset,
+  grids: readonly (Asset | undefined)[],
+): string | undefined {
   const canonical = createTerrainGrids(root.subsectionVertices);
-  if (grids.length !== canonical.length) return false;
+  if (grids.length !== canonical.length) return 'grid-count';
   for (const [index, expected] of canonical.entries()) {
     const actual = grids[index];
-    if (actual?.kind !== 'mesh') return false;
-    if (!gridGeometryMatches(actual, expected) || !gridSubmeshesMatch(actual, expected))
-      return false;
+    if (actual?.kind !== 'mesh') return `grid-${index}-missing`;
+    const difference =
+      gridGeometryDifference(actual, expected) ??
+      (gridSubmeshesMatch(actual, expected) ? undefined : 'submeshes');
+    if (difference !== undefined) return `grid-${index}-${difference}`;
   }
-  return true;
+  return undefined;
 }
 
-function controlTextureShaped(control: TextureAsset, n: number, ids: boolean): boolean {
-  return (
-    control.format === 'rgba8unorm' &&
-    control.colorSpace === 'linear' &&
-    control.shape.viewDimension === '2d' &&
-    control.shape.extent.width === n &&
-    control.shape.extent.height === n &&
-    (ids
-      ? control.mips.kind === 'none'
-      : control.mips.kind === 'packed' &&
-        control.mips.levelCount === numMipLevels({ width: n, height: n }))
-  );
-}
-
-function heightTextureShaped(tex: TextureAsset, n: number, atlas: TerrainHeightAtlas): boolean {
+function terrainTextureShaped(
+  tex: TextureAsset,
+  width: number,
+  height: number,
+  mipCount: number | null,
+): boolean {
   return (
     tex.format === 'rgba8unorm' &&
     tex.colorSpace === 'linear' &&
     tex.shape.viewDimension === '2d' &&
-    tex.shape.extent.width === atlas.width &&
-    tex.shape.extent.height === atlas.height &&
-    tex.mips.kind === 'packed' &&
-    tex.mips.levelCount === numMipLevels({ width: n, height: n })
+    tex.shape.extent.width === width &&
+    tex.shape.extent.height === height &&
+    (mipCount === null
+      ? tex.mips.kind === 'none'
+      : tex.mips.kind === 'packed' && tex.mips.levelCount === mipCount)
   );
 }
 
@@ -273,9 +274,10 @@ function sectionTexturesMatchSource(
   const n = root.subsectionVertices;
   const section = root.sections[index];
   if (section === undefined) return false;
+  const mips = numMipLevels({ width: n, height: n });
   if (
-    !controlTextureShaped(control, n, idTexels !== undefined) ||
-    !heightTextureShaped(tex, n, atlas)
+    !terrainTextureShaped(control, n, n, idTexels !== undefined ? null : mips) ||
+    !terrainTextureShaped(tex, atlas.width, atlas.height, mips)
   )
     return false;
   const facts = sectionSampleFacts(root, index, atlas);
@@ -290,43 +292,45 @@ function sectionTexturesMatchSource(
 }
 
 /** Validate geometry against author samples before admitting a terrain closure. */
-export function terrainDerivedGeometryValid(
+/** Names the first geometry admission stage a derived closure fails, or undefined when it is valid. */
+export function terrainDerivedGeometryFailure(
   root: TerrainAsset,
   closure: ReadonlyMap<string, Asset>,
-): boolean {
-  if (!terrainDerivedLayoutValid(root)) return false;
+): string | undefined {
+  if (!terrainDerivedLayoutValid(root)) return 'layout';
   const ids =
     root.materialEncoding.kind === 'ids'
       ? cookTerrainIds(root, root.materialEncoding.maxWeightError)
       : undefined;
-  if (ids && !ids.ok) return false;
+  if (ids && !ids.ok) return 'material-ids';
   const idTexels = ids?.ok ? ids.value : undefined;
   const textures = root.sections.map((section) => closureAsset(closure, section.heightTexture));
   const controls = root.sections.map((section) => closureAsset(closure, section.weightTexture));
   const grids = root.grids.map((guid) => closureAsset(closure, guid));
-  if (
-    textures.some((asset) => asset?.kind !== 'texture') ||
-    textures.some((asset) => asset !== textures[0]) ||
-    controls.some((asset) => asset?.kind !== 'texture') ||
-    grids.some((asset) => asset?.kind !== 'mesh')
-  )
-    return false;
-  if (!sectionMaterialsBindSectionTextures(root, closure)) return false;
-  if (!gridsMatchCanonical(root, grids)) return false;
+  if (textures.some((asset) => asset?.kind !== 'texture')) return 'height-texture-missing';
+  if (textures.some((asset) => asset !== textures[0])) return 'height-texture-not-shared';
+  if (controls.some((asset) => asset?.kind !== 'texture')) return 'weight-texture-missing';
+  if (grids.some((asset) => asset?.kind !== 'mesh')) return 'grid-mesh-missing';
+  if (!sectionMaterialsBindSectionTextures(root, closure))
+    return 'section-material-texture-binding';
+  const grid = gridsDifference(root, grids);
+  if (grid !== undefined) return grid;
   const { min, max } = terrainSourceHeightRange(root.heights);
-  if (
-    root.heightRange[0] > min ||
-    root.heightRange[1] < max ||
-    textures.length !== root.sections.length ||
-    controls.length !== root.sections.length
-  )
-    return false;
+  if (root.heightRange[0] > min || root.heightRange[1] < max) return 'height-range';
   const atlas = terrainHeightAtlas(root);
   for (let index = 0; index < root.sections.length; index++) {
     const tex = textures[index],
       control = controls[index];
-    if (tex?.kind !== 'texture' || control?.kind !== 'texture') return false;
-    if (!sectionTexturesMatchSource(root, index, atlas, tex, control, idTexels)) return false;
+    if (tex?.kind !== 'texture' || control?.kind !== 'texture') return 'section-texture-missing';
+    if (!sectionTexturesMatchSource(root, index, atlas, tex, control, idTexels))
+      return `section-${index}-texels-differ-from-source`;
   }
-  return true;
+  return undefined;
+}
+
+export function terrainDerivedGeometryValid(
+  root: TerrainAsset,
+  closure: ReadonlyMap<string, Asset>,
+): boolean {
+  return terrainDerivedGeometryFailure(root, closure) === undefined;
 }

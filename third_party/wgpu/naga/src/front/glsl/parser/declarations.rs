@@ -514,6 +514,8 @@ impl ParsingContext<'_> {
                             kind: ScalarKind::Float | ScalarKind::Sint,
                             ..
                         }) => {}
+                        // GLSL ES also gives its sampler types a default precision.
+                        TypeInner::Image { .. } if frontend.webgl.is_some() => {}
                         _ => frontend.errors.push(Error {
                             kind: ErrorKind::SemanticError(
                                 "Precision statement can only work on floats and ints".into(),
@@ -589,6 +591,9 @@ impl ParsingContext<'_> {
             }
         };
 
+        if let Some(state) = frontend.webgl.as_mut() {
+            state.declaring_block = true;
+        }
         let global = frontend.add_global_var(
             ctx,
             VarDeclaration {
@@ -598,7 +603,11 @@ impl ParsingContext<'_> {
                 init: None,
                 meta,
             },
-        )?;
+        );
+        if let Some(state) = frontend.webgl.as_mut() {
+            state.declaring_block = false;
+        }
+        let global = global?;
 
         for (i, k, ty) in members.into_iter().enumerate().filter_map(|(i, m)| {
             let ty = m.ty;
@@ -612,6 +621,9 @@ impl ParsingContext<'_> {
                 },
                 entry_arg: None,
                 mutable: true,
+                sampler: None,
+                as_bool: false,
+                padded: None,
             };
             ctx.add_global(&k, lookup)?;
 

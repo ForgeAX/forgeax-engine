@@ -1,17 +1,16 @@
 import type { MaterialShaderArtifact } from '@forgeax/engine-shader';
 import { createMaterialShaderProgram } from '@forgeax/engine-shader';
 import { describe, expect, it } from 'vitest';
-import { requiresProbeBlendRecord } from '../assembly/material/artifact-probe-blend';
 import { assembleStandardPbrArtifact } from '../assembly/material/assembly';
 import type { GpuBuffer } from '../gpu-resource';
 import {
   buildBindGroupLayoutDescriptor,
   buildGpuDrivenPbrInstancesBindGroupLayout,
-  buildGpuDrivenPbrSkinPipelineLayout,
   buildGpuDrivenPrimitiveBindGroupLayout,
   buildPbrPipelineLayouts,
   buildPbrSkinLayouts,
   buildPbrViewBglEntries,
+  buildSceneTablePipelineLayout,
 } from '../pbr-pipeline';
 import type { RenderFrameState } from '../record/frame-snapshot';
 import {
@@ -37,10 +36,12 @@ describe('ProbeBlendRecord renderer lane', () => {
     );
     if (probe === undefined || ordinary === undefined) throw new Error('missing test artifacts');
     expect(
-      requiresProbeBlendRecord({ ...probe, program: createMaterialShaderProgram(ordinarySource) }),
+      { ...probe, program: createMaterialShaderProgram(ordinarySource) }.program
+        .probeBlendRecordRequired,
     ).toBe(false);
     expect(
-      requiresProbeBlendRecord({ ...ordinary, program: createMaterialShaderProgram(probeSource) }),
+      { ...ordinary, program: createMaterialShaderProgram(probeSource) }.program
+        .probeBlendRecordRequired,
     ).toBe(true);
   });
 
@@ -57,8 +58,10 @@ describe('ProbeBlendRecord renderer lane', () => {
     );
     expect(probe?.program.probeBlendRecordRequired).toBe(true);
     expect(ordinary?.program.probeBlendRecordRequired).toBe(false);
-    expect(requiresProbeBlendRecord({ ...probe } as MaterialShaderArtifact)).toBe(true);
-    expect(requiresProbeBlendRecord({ ...ordinary } as MaterialShaderArtifact)).toBe(false);
+    expect(({ ...probe } as MaterialShaderArtifact).program.probeBlendRecordRequired).toBe(true);
+    expect(({ ...ordinary } as MaterialShaderArtifact).program.probeBlendRecordRequired).toBe(
+      false,
+    );
   });
 
   it('derives the ProbeBlend page from cooked WGSL without a runtime variantSet', () => {
@@ -75,19 +78,19 @@ describe('ProbeBlendRecord renderer lane', () => {
       ),
     } as unknown as MaterialShaderArtifact;
 
-    expect(requiresProbeBlendRecord(mediumArtifact)).toBe(true);
+    expect(mediumArtifact.program.probeBlendRecordRequired).toBe(true);
     expect(
-      requiresProbeBlendRecord({
+      {
         ...mediumArtifact,
         program: createMaterialShaderProgram(
           '@group(3) @binding(1) var<storage> probes: array<vec4<f32>>;',
         ),
-      }),
+      }.program.probeBlendRecordRequired,
     ).toBe(true);
-    expect(requiresProbeBlendRecord(ordinaryArtifact)).toBe(false);
+    expect(ordinaryArtifact.program.probeBlendRecordRequired).toBe(false);
     const entries = buildBindGroupLayoutDescriptor({} as never, {
       kind: 'pbr-gpu-driven-instances',
-      caps: { storageBuffer: true, probeBlend: requiresProbeBlendRecord(mediumArtifact) },
+      caps: { storageBuffer: true, probeBlend: mediumArtifact.program.probeBlendRecordRequired },
     }).entries;
     expect(
       entries.some(
@@ -232,9 +235,11 @@ describe('ProbeBlendRecord renderer lane', () => {
     const skin = buildPbrSkinLayouts(device as never, caps, pbr);
     const instances = buildGpuDrivenPbrInstancesBindGroupLayout(device as never, caps);
     const primitive = buildGpuDrivenPrimitiveBindGroupLayout(device as never, true);
-    buildGpuDrivenPbrSkinPipelineLayout(
+    buildSceneTablePipelineLayout(
       device as never,
-      { ...skin, meshArrayBgl: primitive },
+      'pbr-skin-gpu-driven-pl',
+      skin,
+      primitive,
       instances,
     );
   });

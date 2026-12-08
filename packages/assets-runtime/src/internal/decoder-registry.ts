@@ -9,6 +9,7 @@ import type {
 } from '@forgeax/engine-types';
 import { AssetError, beginLoadTimeline, err, ok } from '@forgeax/engine-types';
 import { adoptAssetData, copyAssetData } from './asset-data';
+import { assetLoadCancelled } from './wait-for-asset.js';
 
 interface DecoderEntry {
   readonly identity: symbol;
@@ -50,9 +51,8 @@ export class DecoderRegistry {
     const normalizedDecoder = decoder as AssetDecoder<unknown>;
     const existing = this.dispatch.get(kind.kind);
     if (existing !== undefined) {
-      if (existing.decoder !== normalizedDecoder) {
+      if (existing.decoder !== normalizedDecoder)
         throw new TypeError(`duplicate decoder kind "${kind.kind}"`);
-      }
       existing.references += 1;
       return this.createLease(kind.kind, existing);
     }
@@ -76,9 +76,8 @@ export class DecoderRegistry {
         if (released) return;
         released = true;
         entry.references -= 1;
-        if (entry.references === 0 && this.dispatch.get(kind)?.identity === entry.identity) {
+        if (entry.references === 0 && this.dispatch.get(kind)?.identity === entry.identity)
           this.dispatch.delete(kind);
-        }
       },
     };
   }
@@ -138,36 +137,19 @@ export class DecoderRegistry {
     input: AssetDecoderInput<unknown>,
   ): Promise<Result<unknown, AssetLoadError>> {
     if (this.disposed) return Promise.resolve(err(disposedError(this.scopeId)));
+    if (input.signal.aborted)
+      return Promise.resolve(err(assetLoadCancelled(input.envelope.guid, 'decode')));
     const entry = this.dispatch.get(kind);
-    if (entry === undefined) {
-      return Promise.resolve(
-        err({
-          code: 'asset-decoder-missing',
-          expected: `an active decoder for kind "${kind}"`,
-          hint: 'install the owner decoder lease before loading this kind',
-          detail: { kind },
-        }),
-      );
-    }
-    return this.decodeEntry(kind, entry, input);
+    return entry === undefined
+      ? Promise.resolve(err(missingDecoderError(kind)))
+      : this.decodeEntry(kind, entry, input);
   }
 
   async decode<P, K extends string>(
     kind: AssetKind<P, K>,
     input: AssetDecoderInput<P>,
   ): Promise<Result<P, AssetLoadError>> {
-    if (this.disposed) return err(disposedError(this.scopeId));
-    if (input.signal.aborted) return err(cancelledError(input.envelope.guid));
-    const entry = this.dispatch.get(kind.kind);
-    if (entry === undefined) {
-      return err({
-        code: 'asset-decoder-missing',
-        expected: `an active decoder for kind "${kind.kind}"`,
-        hint: 'install the owner decoder lease before loading this kind',
-        detail: { kind: kind.kind },
-      });
-    }
-    return (await this.decodeEntry(kind.kind, entry, input)) as Result<P, AssetLoadError>;
+    return (await this.loadByKind(kind.kind, input)) as Result<P, AssetLoadError>;
   }
 
   private async decodeEntry(
@@ -176,17 +158,16 @@ export class DecoderRegistry {
     input: AssetDecoderInput<unknown>,
   ): Promise<Result<unknown, AssetLoadError>> {
     if (this.disposed) return err(disposedError(this.scopeId));
-    if (input.signal.aborted) return err(cancelledError(input.envelope.guid));
+    if (input.signal.aborted) return err(assetLoadCancelled(input.envelope.guid, 'decode'));
     // The owner decoder span includes the artifact reads it awaits.
     const endDecode = beginLoadTimeline('decode', input.envelope.guid, { stage: 'asset', kind });
     try {
       const result = await entry.decode(input);
       endDecode(undefined, { ok: result.ok });
       if (this.disposed) return err(disposedError(this.scopeId));
-      if (this.dispatch.get(kind)?.identity !== entry.identity) {
+      if (this.dispatch.get(kind)?.identity !== entry.identity)
         return err(supersededError(input.envelope.guid, kind));
-      }
-      if (input.signal.aborted) return err(cancelledError(input.envelope.guid));
+      if (input.signal.aborted) return err(assetLoadCancelled(input.envelope.guid, 'decode'));
       // The decoder hands its output over; it becomes a frozen owner fact in place.
       return result.ok ? ok(adoptAssetData(result.value)) : result;
     } catch {
@@ -207,12 +188,12 @@ export class DecoderRegistry {
   }
 }
 
-function cancelledError(guid: string): AssetLoadError {
+function missingDecoderError(kind: string): AssetLoadError {
   return {
-    code: 'asset-load-cancelled',
-    expected: 'the request AbortSignal to remain live until decode completes',
-    hint: 'retry with a live AbortSignal when the request is still needed',
-    detail: { guid },
+    code: 'asset-decoder-missing',
+    expected: `an active decoder for kind "${kind}"`,
+    hint: 'install the owner decoder lease before loading this kind',
+    detail: { kind },
   };
 }
 

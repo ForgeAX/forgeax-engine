@@ -24,7 +24,7 @@ import type {
   Sampler,
   TextureView,
 } from '@forgeax/engine-rhi';
-import { GPU_SHADER_STAGE_FRAGMENT } from './gpu-stage';
+import { bgBuf, bglBuf, bgSamp, bgView, STAGE_F } from './assembly/bgl-helpers';
 import type { BglKind } from './pipeline-spec';
 import { buildBindGroupLayoutDescriptor, type PipelineSpec } from './pipeline-spec';
 import { bindGroupChainLeaf, bindGroupChainLeaf6 } from './record/mesh-ssbo';
@@ -109,6 +109,8 @@ export interface PostProcessShaderEntry {
    * (texture@0 + sampler@1 + buffer@2). feat-20260621 M-A2 / D-2.
    */
   readonly params?: PostProcessParamsSchema | undefined;
+  /** @internal Only the size of a view-owned block participates in shader identity. */
+  readonly paramsSource?: 'current-view' | undefined;
   /** @internal Frame-local uniform bytes supplied by the admitted Feature. */
   readonly frameParams?: Uint8Array | undefined;
   /**
@@ -176,6 +178,7 @@ interface PostProcessSignatureCapture {
   readonly params: PostProcessParamsSchema | undefined;
   readonly byteSize: number | undefined;
   readonly defaultValue: Uint8Array | undefined;
+  readonly currentParams: boolean;
   readonly reads: PostProcessShaderEntry['reads'];
   readonly readKeys: readonly (string | undefined)[] | undefined;
   readonly readSampleTypes: readonly (PostProcessReadSampleType | undefined)[] | undefined;
@@ -217,19 +220,21 @@ function sameSignatureInputs(
     entry.params === captured.params &&
     entry.reads === captured.reads &&
     entry.storageBindings === captured.storageBindings &&
-    sameParamsBytes(entry.params, captured) &&
+    sameParamsBytes(entry, captured) &&
     sameReads(entry.reads, captured) &&
     sameNumbers(entry.storageBindings, captured.storageBindingValues)
   );
 }
 
 function sameParamsBytes(
-  params: PostProcessParamsSchema | undefined,
+  { params, paramsSource }: PostProcessShaderEntry,
   captured: PostProcessSignatureCapture,
 ): boolean {
   if (params === undefined) return true;
   if (params.byteSize !== captured.byteSize) return false;
-  return sameNumbers(params.defaultValue, captured.defaultValue);
+  return paramsSource === undefined
+    ? !captured.currentParams && sameNumbers(params.defaultValue, captured.defaultValue)
+    : captured.currentParams;
 }
 
 function sameNumbers(
@@ -301,7 +306,9 @@ export function postProcessShaderEntrySignature(entry: PostProcessShaderEntry): 
         ? undefined
         : {
             byteSize: entry.params.byteSize,
-            defaultValue: Array.from(entry.params.defaultValue),
+            ...(entry.paramsSource === undefined
+              ? { defaultValue: Array.from(entry.params.defaultValue) }
+              : {}),
           },
     reads,
     usesView: entry.usesView,
@@ -319,7 +326,8 @@ export function postProcessShaderEntrySignature(entry: PostProcessShaderEntry): 
     stencilMask: entry.stencilMask,
     params: entry.params,
     byteSize: entry.params?.byteSize,
-    defaultValue: entry.params === undefined ? undefined : entry.params.defaultValue.slice(),
+    defaultValue: entry.paramsSource === undefined ? entry.params?.defaultValue.slice() : undefined,
+    currentParams: entry.paramsSource === 'current-view',
     reads,
     readKeys: reads?.map((read) => (typeof read === 'string' ? read : read.key)),
     readSampleTypes: reads?.map((read) => (typeof read === 'string' ? undefined : read.sampleType)),
@@ -404,45 +412,46 @@ export interface FullscreenPostProcessDeviceContext {
  * Create a linear clamp-to-edge sampler — reused across all fullscreen passes
  * (identical to the recordFxaaPass sampler).
  */
-const fullscreenSamplers = new WeakMap<RhiDevice, Sampler>();
-const depthSamplers = new WeakMap<RhiDevice, Sampler>();
-const repeatFullscreenSamplers = new WeakMap<RhiDevice, Sampler>();
+const FULLSCREEN_SAMPLER_SPECS = {
+  linear: {
+    cache: new WeakMap<RhiDevice, Sampler>(),
+    desc: {
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      magFilter: 'linear',
+      minFilter: 'linear',
+    } as const,
+  },
+  repeat: {
+    cache: new WeakMap<RhiDevice, Sampler>(),
+    desc: {
+      addressModeU: 'repeat',
+      addressModeV: 'repeat',
+      addressModeW: 'repeat',
+      mipmapFilter: 'linear',
+      magFilter: 'linear',
+      minFilter: 'linear',
+    } as const,
+  },
+  depth: {
+    cache: new WeakMap<RhiDevice, Sampler>(),
+    desc: {
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      magFilter: 'nearest',
+      minFilter: 'nearest',
+    } as const,
+  },
+} as const;
 
-function createFullscreenSampler(device: RhiDevice, repeat = false): Sampler | null {
-  const cache = repeat ? repeatFullscreenSamplers : fullscreenSamplers;
-  const mode = repeat ? 'repeat' : 'clamp-to-edge';
+function cachedFullscreenSampler(device: RhiDevice, kind: 'depth' | boolean): Sampler | null {
+  const { cache, desc } =
+    FULLSCREEN_SAMPLER_SPECS[kind === 'depth' ? 'depth' : kind ? 'repeat' : 'linear'];
   const cached = cache.get(device);
   if (cached !== undefined) return cached;
-  const res = device.createSampler({
-    addressModeU: mode,
-    addressModeV: mode,
-    ...(repeat ? { addressModeW: mode, mipmapFilter: 'linear' as const } : {}),
-    magFilter: 'linear',
-    minFilter: 'linear',
-  });
+  const res = device.createSampler(desc);
   if (!res.ok) return null;
   cache.set(device, res.value);
-  return res.value;
-}
-
-/**
- * Create a non-filtering depth sampler for post-process passes that read the
- * camera scene depth (plan-strategy D-2: nearest + clamp-to-edge).
- * Aligns with the SSAO depth sampler shape (render-graph-primitives.ts:634-647)
- * — NOT a comparison sampler (D-2 rejects comparison because the post-process
- * shader reads raw depth values via `textureSampleLevel`, not PCF shadow lookup).
- */
-function createDepthSampler(device: RhiDevice): Sampler | null {
-  const cached = depthSamplers.get(device);
-  if (cached !== undefined) return cached;
-  const res = device.createSampler({
-    magFilter: 'nearest',
-    minFilter: 'nearest',
-    addressModeU: 'clamp-to-edge',
-    addressModeV: 'clamp-to-edge',
-  });
-  if (!res.ok) return null;
-  depthSamplers.set(device, res.value);
   return res.value;
 }
 
@@ -626,7 +635,7 @@ function createFullscreenPostProcessPass(
       const read = colorReads[index + 1];
       descriptor.entries.push({
         binding: firstExtraBinding + index,
-        visibility: GPU_SHADER_STAGE_FRAGMENT,
+        visibility: STAGE_F,
         texture: fullscreenReadTexture(typeof read === 'string' ? undefined : read?.sampleType),
       });
     }
@@ -634,11 +643,9 @@ function createFullscreenPostProcessPass(
   appendFullscreenColorReads();
   const firstStorageBinding = firstExtraBinding + extraColorCount;
   for (const [index, binding] of (entry.storageBindings ?? []).entries()) {
-    descriptor.entries.push({
-      binding: binding ?? firstStorageBinding + index,
-      visibility: GPU_SHADER_STAGE_FRAGMENT,
-      buffer: { type: 'read-only-storage' },
-    });
+    descriptor.entries.push(
+      bglBuf(binding ?? firstStorageBinding + index, STAGE_F, 'read-only-storage'),
+    );
   }
   const bglRes = device.createBindGroupLayout(descriptor);
   if (!bglRes.ok) {
@@ -647,15 +654,11 @@ function createFullscreenPostProcessPass(
   }
 
   // Step 2: Samplers.
-  const depthSampler = hasDepth ? createDepthSampler(device) : null;
-  const sampler = primaryDepth
-    ? depthSampler
-    : createFullscreenSampler(
-        device,
-        colorReads.some(
-          (read) => typeof read !== 'string' && read.sampleType === 'float-3d-repeat',
-        ),
-      );
+  const depthSampler = hasDepth ? cachedFullscreenSampler(device, 'depth') : null;
+  const repeat = colorReads.some(
+    (read) => typeof read !== 'string' && read.sampleType === 'float-3d-repeat',
+  );
+  const sampler = primaryDepth ? depthSampler : cachedFullscreenSampler(device, repeat);
 
   const depthRead = entry.reads?.find(
     (read) => typeof read !== 'string' && read.sampleType === 'depth',
@@ -741,28 +744,17 @@ export function createFullscreenBindGroup(
   }[] = NO_EXTRA_BINDINGS,
 ): BindGroup | null {
   const depthBound = depthTexView && depthSampler;
+  const k2 = sampler ?? ABSENT_BINDING;
+  const k3 = paramsBuffer ?? ABSENT_BINDING;
+  const k4 = depthBound ? depthTexView : ABSENT_BINDING;
+  const k5 = depthBound ? depthSampler : ABSENT_BINDING;
   let leaf: Map<string, BindGroup>;
   if (additionalViews.length === 0 && additionalBuffers.length === 0) {
-    leaf = bindGroupChainLeaf6(
-      fullscreenBindGroups,
-      bgl,
-      inputView,
-      sampler ?? ABSENT_BINDING,
-      paramsBuffer ?? ABSENT_BINDING,
-      depthBound ? depthTexView : ABSENT_BINDING,
-      depthBound ? depthSampler : ABSENT_BINDING,
-    );
+    leaf = bindGroupChainLeaf6(fullscreenBindGroups, bgl, inputView, k2, k3, k4, k5);
   } else {
     const keys = fullscreenChainKeys;
     try {
-      keys.push(
-        bgl,
-        inputView,
-        sampler ?? ABSENT_BINDING,
-        paramsBuffer ?? ABSENT_BINDING,
-        depthBound ? depthTexView : ABSENT_BINDING,
-        depthBound ? depthSampler : ABSENT_BINDING,
-      );
+      keys.push(bgl, inputView, k2, k3, k4, k5);
       for (const additional of additionalViews) keys.push(additional.view);
       keys.push(BUFFER_BINDINGS);
       for (const additional of additionalBuffers) keys.push(additional.buffer);
@@ -773,40 +765,20 @@ export function createFullscreenBindGroup(
   }
   const cached = leaf.get('fullscreen');
   if (cached !== undefined) return cached;
-  const entries: { binding: number; resource: { kind: string; value: unknown } }[] = [
-    { binding: 0, resource: { kind: 'textureView', value: inputView } },
-  ];
-  if (sampler) {
-    entries.push({ binding: 1, resource: { kind: 'sampler', value: sampler } });
-  }
-  if (paramsBuffer) {
-    // RHI buffer binding resource is `{ kind: 'buffer', value: { buffer } }` —
-    // the nested `{ buffer }` wrapper is the GPUBufferBinding shape dawn expects
-    // (mirrors createRenderer's shadow-probe UBO bindings). Passing the raw
-    // handle as `value` makes dawn reject createBindGroup ("no overload matched
-    // ... member 'resource' for array element 2").
-    entries.push({ binding: 2, resource: { kind: 'buffer', value: { buffer: paramsBuffer } } });
-  }
+  const entries = [bgView(0, inputView)];
+  if (sampler) entries.push(bgSamp(1, sampler));
+  if (paramsBuffer) entries.push(bgBuf(2, paramsBuffer));
   if (depthTexView && depthSampler) {
-    entries.push({ binding: 3, resource: { kind: 'textureView', value: depthTexView } });
-    entries.push({ binding: 4, resource: { kind: 'sampler', value: depthSampler } });
+    entries.push(bgView(3, depthTexView), bgSamp(4, depthSampler));
   }
-  for (const additional of additionalViews) {
-    entries.push({
-      binding: additional.binding,
-      resource: { kind: 'textureView', value: additional.view },
-    });
-  }
-  for (const additional of additionalBuffers) {
-    entries.push({
-      binding: additional.binding,
-      resource: { kind: 'buffer', value: { buffer: additional.buffer } },
-    });
-  }
+  for (const additional of additionalViews)
+    entries.push(bgView(additional.binding, additional.view));
+  for (const additional of additionalBuffers)
+    entries.push(bgBuf(additional.binding, additional.buffer));
   const res = device.createBindGroup({
     label: 'fullscreen-post-process-bg',
     layout: bgl,
-    entries: entries as never,
+    entries,
   });
   if (!res.ok) return null;
   leaf.set('fullscreen', res.value);

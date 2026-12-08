@@ -76,6 +76,63 @@ function canRetainEmitterResources(
   );
 }
 
+function createRetainedCollector(
+  arena: ArenaFrame,
+  instance: VfxArenaInstance,
+  scope: string,
+  batched: boolean,
+) {
+  const resources: Resource[] = [];
+  const ranges: VfxArenaRange[] = [];
+  const byName = new Map<string, VfxArenaRange>();
+  const physical = new Set<string>();
+  const buffer = (
+    name: string,
+    size: number,
+    usage: Extract<Resource, { kind: 'buffer' }>['usage'],
+    elementStride = 4,
+  ): VfxArenaRange => {
+    const range = arena.acquire(instance, name, size, usage, scope, batched ? elementStride : 4);
+    ranges.push(range);
+    byName.set(name, range);
+    if (!physical.has(range.name)) {
+      physical.add(range.name);
+      resources.push(arena.declaration(range));
+    }
+    return range;
+  };
+  return { resources, ranges, byName, buffer };
+}
+
+function reflectedBufferBindings(emitter: VfxGpuTickIntent['emitter']): Set<number> {
+  return new Set(
+    (emitter.reflection.bindings[0]?.entries ?? [])
+      .filter((entry) => entry.buffer !== undefined)
+      .map((entry) => entry.binding),
+  );
+}
+
+function resolveBindingResource(
+  source: Binding,
+  lookup: (name: string) => VfxArenaRange | undefined,
+  label: string,
+): Binding {
+  return {
+    ...source,
+    entries: source.entries.map((entry) => {
+      const range = lookup(entry.resource);
+      if (range === undefined)
+        throw new Error(`Retained ${label} buffer missing: ${entry.resource}`);
+      return {
+        binding: entry.binding,
+        resource: range.name,
+        offset: range.offset,
+        size: range.size,
+      };
+    }),
+  };
+}
+
 /** The emitter's resource owner is also its prepared admission. Only current
  * runtime bytes pass through this object after the cold declaration boundary. */
 export function retainEmitterResources(
@@ -100,38 +157,15 @@ export function retainEmitterResources(
     return undefined;
   const { instance, emitter, program } = input;
   const prefix = instance.prefix;
-  const resources: Resource[] = [];
-  const ranges: VfxArenaRange[] = [];
-  const byName = new Map<string, VfxArenaRange>();
-  const physical = new Set<string>();
+  const { resources, ranges, byName, buffer } = createRetainedCollector(
+    input.arena,
+    instance,
+    'frame',
+    input.batch !== undefined,
+  );
   const bindings: Binding[] = [];
-  const buffer = (
-    name: string,
-    size: number,
-    usage: Extract<Resource, { kind: 'buffer' }>['usage'],
-    elementStride = 4,
-  ) => {
-    const range = input.arena.acquire(
-      instance,
-      name,
-      size,
-      usage,
-      'frame',
-      input.batch === undefined ? 4 : elementStride,
-    );
-    ranges.push(range);
-    byName.set(name, range);
-    if (!physical.has(range.name)) {
-      physical.add(range.name);
-      resources.push(input.arena.declaration(range));
-    }
-  };
+  const declared = reflectedBufferBindings(emitter);
   const bind = (name: string, runtime: string, scratch: string) => {
-    const declared = new Set(
-      (emitter.reflection.bindings[0]?.entries ?? [])
-        .filter((entry) => entry.buffer !== undefined)
-        .map((entry) => entry.binding),
-    );
     const entries = [
       { binding: 0, resource: `${prefix}.particles` },
       { binding: 1, resource: runtime },
@@ -145,20 +179,7 @@ export function retainEmitterResources(
     const source: Binding = { kind: 'compute-bindings', name, program, entries };
     bindings.push(source);
     if (input.batch === undefined)
-      resources.push({
-        ...source,
-        entries: entries.map((entry) => {
-          const range = byName.get(entry.resource);
-          if (range === undefined)
-            throw new Error(`Retained emitter buffer missing: ${entry.resource}`);
-          return {
-            binding: entry.binding,
-            resource: range.name,
-            offset: range.offset,
-            size: range.size,
-          };
-        }),
-      });
+      resources.push(resolveBindingResource(source, (res) => byName.get(res), 'emitter'));
   };
   buffer(
     `${prefix}.particles`,
@@ -255,63 +276,39 @@ export function retainProjectionResources(input: {
     input.admission.retain(scope, previous.token)
   )
     return previous;
-  if (
-    !input.arena.supports(
-      Math.max(
-        input.instanceBytes,
-        input.historyBytes,
-        input.indirectBytes,
-        input.frame.emitter.capacity * 4,
-        24,
-      ),
-      ['storage'],
-    ) ||
-    !input.arena.supports(320, ['uniform'])
-  )
+  const maxStorage = Math.max(
+    input.instanceBytes,
+    input.historyBytes,
+    input.indirectBytes,
+    input.frame.emitter.capacity * 4,
+    24,
+  );
+  if (!input.arena.supports(maxStorage, ['storage']) || !input.arena.supports(320, ['uniform']))
     return undefined;
   const prefix = input.instance.prefix;
   const rendererPrefix = `${prefix}.view.renderer-${input.renderer}`;
-  const resources: Resource[] = [];
-  const ranges: VfxArenaRange[] = [];
-  const byName = new Map<string, VfxArenaRange>();
-  const physical = new Set<string>();
-  const buffer = (
+  const { resources, ranges, byName, buffer } = createRetainedCollector(
+    input.arena,
+    input.instance,
+    `view:${input.view}`,
+    input.batch !== undefined,
+  );
+  const viewBuffer = (
     suffix: string,
     size: number,
     usage: Extract<Resource, { kind: 'buffer' }>['usage'],
     elementStride = 4,
-  ) => {
-    const name = `${rendererPrefix}.${suffix}`;
-    const range = input.arena.acquire(
-      input.instance,
-      name,
-      size,
-      usage,
-      `view:${input.view}`,
-      input.batch === undefined ? 4 : elementStride,
-    );
-    ranges.push(range);
-    byName.set(name, range);
-    if (!physical.has(range.name)) {
-      physical.add(range.name);
-      resources.push(input.arena.declaration(range));
-    }
-    return range;
-  };
-  buffer('instances', input.instanceBytes, ['storage', 'vertex']);
-  buffer('history', input.historyBytes, ['storage']);
-  buffer('alive-indices', input.frame.emitter.capacity * 4, ['storage']);
-  buffer('counters', COUNTERS_BYTES, ['storage'], COUNTERS_BYTES);
-  buffer('indirect', input.indirectBytes, ['storage', 'indirect'], 20);
+  ) => buffer(`${rendererPrefix}.${suffix}`, size, usage, elementStride);
+  viewBuffer('instances', input.instanceBytes, ['storage', 'vertex']);
+  viewBuffer('history', input.historyBytes, ['storage']);
+  viewBuffer('alive-indices', input.frame.emitter.capacity * 4, ['storage']);
+  viewBuffer('counters', COUNTERS_BYTES, ['storage'], COUNTERS_BYTES);
+  viewBuffer('indirect', input.indirectBytes, ['storage', 'indirect'], 20);
   // Job-table projection has no binding for an emitter-local runtime uniform.
-  const runtime = input.batch === undefined ? buffer('runtime', 320, ['uniform']) : undefined;
+  const runtime = input.batch === undefined ? viewBuffer('runtime', 320, ['uniform']) : undefined;
   let binding: Binding | undefined;
   if (input.batch === undefined) {
-    const reflected = new Set(
-      (input.frame.emitter.reflection.bindings[0]?.entries ?? [])
-        .filter((entry) => entry.buffer !== undefined)
-        .map((entry) => entry.binding),
-    );
+    const reflected = reflectedBufferBindings(input.frame.emitter);
     const entries = [
       { binding: 0, resource: `${prefix}.particles` },
       { binding: 1, resource: `${rendererPrefix}.runtime` },
@@ -328,21 +325,13 @@ export function retainProjectionResources(input: {
       program: input.program,
       entries,
     };
-    if (input.batch === undefined)
-      resources.push({
-        ...binding,
-        entries: entries.map((entry) => {
-          const range = byName.get(entry.resource) ?? input.frame.byName.get(entry.resource);
-          if (range === undefined)
-            throw new Error(`Retained projection buffer missing: ${entry.resource}`);
-          return {
-            binding: entry.binding,
-            resource: range.name,
-            offset: range.offset,
-            size: range.size,
-          };
-        }),
-      });
+    resources.push(
+      resolveBindingResource(
+        binding,
+        (res) => byName.get(res) ?? input.frame.byName.get(res),
+        'projection',
+      ),
+    );
   }
   const result = {
     token: input.admission.admit(scope, resources),

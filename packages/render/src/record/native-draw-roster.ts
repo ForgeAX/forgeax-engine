@@ -1,3 +1,4 @@
+import { getOrInit } from '../assembly/bgl-helpers';
 import { changes, type Node, nodes, put, remove } from '../scene/frame-tree';
 import type { RenderSceneRecord } from '../scene/render-scene-types';
 
@@ -70,11 +71,7 @@ export class NativeDrawRoster implements Iterable<NativeDrawEntry> {
     const rows = new Map<number, Map<string, OwnedEntry>>();
     for (const { entry, present } of edits) {
       const slot = entry.record.slot;
-      let keys = rows.get(slot);
-      if (keys === undefined) {
-        keys = new Map(this.keys(slot));
-        rows.set(slot, keys);
-      }
+      const keys = getOrInit(rows, slot, () => new Map(this.keys(slot)));
       if (present) keys.set(entry.key, OwnedEntry.capture(entry));
       else if (keys.get(entry.key)?.record.generation === entry.record.generation)
         keys.delete(entry.key);
@@ -139,12 +136,11 @@ export class NativeDrawRosterOwner {
           let entry = this.current.entry(record, key);
           if (entry === undefined) {
             fresh ??= new Map();
-            const identity = `${record.slot}:${record.generation}:${key}`;
-            entry = fresh.get(identity);
-            if (entry === undefined) {
-              entry = new OwnedEntry(record, key);
-              fresh.set(identity, entry);
-            }
+            entry = getOrInit(
+              fresh,
+              `${record.slot}:${record.generation}:${key}`,
+              () => new OwnedEntry(record, key),
+            );
           }
           this.scratch[count] = entry;
           if (previous !== undefined) add(previous, -1);

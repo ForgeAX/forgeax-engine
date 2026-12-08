@@ -48,6 +48,7 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
               (selection) =>
                 selection.context.pipeline !== 'ray' &&
                 selection.context.lodCoverage !== true &&
+                selection.context.inlineReflection !== true &&
                 selection.context.capability === 'storage-buffer' &&
                 selection.context.visibleSurface !== true &&
                 (selection.context.viewClipping === true) === viewClipping &&

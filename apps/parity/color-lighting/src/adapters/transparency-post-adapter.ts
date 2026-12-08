@@ -125,7 +125,11 @@ export async function captureTransparencyForgeaxBrowser(
   const canvas = document.createElement('canvas');
   canvas.width = sceneCase.scene.width;
   canvas.height = sceneCase.scene.height;
-  const created = await constructRuntimeRendererHost(canvas, {}, bundler);
+  const created = await constructRuntimeRendererHost(
+    canvas,
+    { surfaceAlphaMode: 'premultiplied' },
+    bundler,
+  );
   if (!created.ok) throw created.error;
   const { renderer, debugDrawHost } = created.value;
   const legacyHost = debugDrawHost as unknown as RendererLegacyHostAdapter;

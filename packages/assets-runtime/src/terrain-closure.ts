@@ -1,4 +1,4 @@
-import { terrainDerivedClosureValid, terrainDerivedLayoutValid } from '@forgeax/engine-terrain';
+import { terrainDerivedClosureFailure, terrainDerivedLayoutValid } from '@forgeax/engine-terrain';
 import {
   type Asset,
   AssetError,
@@ -16,20 +16,26 @@ export function prepareRuntimeTerrain(
   records: Pick<AssetRecords, 'validate' | 'borrowClosure' | 'kind'>,
   resolve: (guid: string) => AssetHandle | undefined,
 ): Result<{ value: TerrainAsset; dependencies: readonly number[] }, AssetError> {
-  const invalid = () =>
+  // The reason names the first failed admission stage so the author can repair that owner.
+  const invalid = (field: string, value: unknown, reason: string) =>
     new AssetError({
       code: 'asset-invalid-value',
       expected: 'a complete terrain closure derived from the same author samples and layer values',
       hint: 'prepare and adopt matching terrain dependencies together; partial height or surface rewrites cannot be committed',
+      detail: { field, value, reason },
     });
-  if (!terrainDerivedLayoutValid(root)) return err(invalid());
+  if (!terrainDerivedLayoutValid(root))
+    return err(invalid('sections', root.sections.length, 'layout'));
   const direct = new Set<number>();
   const reference = <K extends 'mesh' | 'texture' | 'material'>(
     value: string | AssetHandle<K>,
     kind: K,
   ): AssetHandle<K> => {
     const handle = typeof value === 'number' ? value : resolve(value.toLowerCase());
-    if (handle === undefined || !records.validate(handle, kind).ok || handle === 0) throw invalid();
+    if (handle === undefined || handle === 0)
+      throw invalid(kind, value, 'dependency is absent from the admitted closure');
+    if (!records.validate(handle, kind).ok)
+      throw invalid(kind, value, `dependency is not a ready ${kind}`);
     direct.add(handle);
     return handle as AssetHandle<K>;
   };
@@ -66,9 +72,10 @@ export function prepareRuntimeTerrain(
     const borrowed = records.borrowClosure<Asset>([...direct]);
     if (!borrowed.ok) return borrowed;
     const closure = new Map([...borrowed.value].map(([handle, asset]) => [String(handle), asset]));
-    return terrainDerivedClosureValid(checked, closure)
+    const failure = terrainDerivedClosureFailure(checked, closure);
+    return failure === undefined
       ? ok({ value: checked, dependencies: [...direct] })
-      : err(invalid());
+      : err(invalid('closure', direct.size, failure));
   } catch (cause) {
     if (cause instanceof AssetError) return err(cause);
     throw cause;
@@ -80,7 +87,7 @@ export function linkTerrainWeightDetail(
   records: Pick<AssetRecords, 'kind'>,
   resolve: (guid: string) => AssetHandle | undefined,
   dependencies: Set<number>,
-  invalid: () => AssetError,
+  invalid: (field: string, value: unknown, reason: string) => AssetError,
 ): AssetHandle<'texture' | 'gpu-texture'> {
   const handle =
     typeof texture === 'number'
@@ -88,9 +95,15 @@ export function linkTerrainWeightDetail(
       : typeof texture === 'string'
         ? resolve(texture.toLowerCase())
         : undefined;
-  if (handle === undefined || handle === 0) throw invalid();
+  if (handle === undefined || handle === 0)
+    throw invalid(
+      'weightDetail.texture',
+      texture,
+      'dependency is absent from the admitted closure',
+    );
   const kind = records.kind(handle);
-  if (!kind.ok || (kind.value !== 'texture' && kind.value !== 'gpu-texture')) throw invalid();
+  if (!kind.ok || (kind.value !== 'texture' && kind.value !== 'gpu-texture'))
+    throw invalid('weightDetail.texture', texture, 'dependency is not a texture or gpu-texture');
   dependencies.add(handle);
   return handle as AssetHandle<'texture' | 'gpu-texture'>;
 }

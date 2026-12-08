@@ -34,16 +34,21 @@ const foxAssetRoot = resolve(monorepoRoot, 'forgeax-engine-assets/khronos-gltf-s
 const assetRoots = [
   ...(existsSync(foxAssetRoot) ? [foxAssetRoot] : []),
   resolve(here, 'assets/skeletal-motion.pack.ts'),
+  resolve(here, 'assets/finish-flag.pack.ts'),
+  resolve(here, 'assets/jelly-block.pack.ts'),
 ];
 const runtimeBinding = createStandaloneRuntimeAssetBinding('hello-skin');
 
-export default defineConfig(async () => {
-  const inventory = await discoverPluginAssets({ root: here, assetRoots: ['assets'] });
+export default defineConfig(async ({ mode }) => {
+  const flagOnly = mode === 'finish-flag' || mode === 'jelly-block';
+  const inventory = flagOnly
+    ? undefined
+    : await discoverPluginAssets({ root: here, assetRoots: ['assets'] });
   const pack = pluginPack({
     runtimeBinding,
     producerReadiness: 'on-demand',
     refresh: reloadAssetHost(),
-    roots: assetRoots,
+    roots: flagOnly ? [resolve(here, `assets/${mode}.pack.ts`)] : assetRoots,
     importers: [imageImporter, gltfImporter],
     cookers: [createMaterialPackCooker([resolve(here, 'assets')])],
   });
@@ -55,15 +60,19 @@ export default defineConfig(async () => {
       forgeaxShader() as never,
       executionWorkerEntries([]),
       pack,
-      pluginRuntimeProjection(here, inventory.sourceInputs),
-      pluginProgramsBuild({
-        projectRoot: here,
-        roots: { engine: motion },
-        tools: [],
-        inventory: () => discoverPluginAssets({ root: here, assetRoots: ['assets'] }),
-        binding: runtimeBinding,
-        pack,
-      }),
+      ...(inventory
+        ? [
+            pluginRuntimeProjection(here, inventory.sourceInputs),
+            pluginProgramsBuild({
+              projectRoot: here,
+              roots: { engine: motion },
+              tools: [],
+              inventory: () => discoverPluginAssets({ root: here, assetRoots: ['assets'] }),
+              binding: runtimeBinding,
+              pack,
+            }),
+          ]
+        : []),
     ],
     server: {
       fs: {
@@ -76,13 +85,17 @@ export default defineConfig(async () => {
       rollupOptions: {
         preserveEntrySignatures: 'strict',
         output: { entryFileNames: 'assets/[name].js' },
-        input: {
-          main: resolve(here, 'index.html'),
-          skeletalMotion: resolve(here, 'skeletal-motion.html'),
-          skeletalMotionWorker: resolve(here, 'skeletal-motion-worker.html'),
-          'skeletal-motion-bootstrap': resolve(here, 'src/skeletal-motion-worker-bootstrap.ts'),
-          'skeletal-motion-native': resolve(here, 'src/skeletal-motion-native-entry.ts'),
-        },
+        input: flagOnly
+          ? { [mode]: resolve(here, mode + '.html') }
+          : {
+              main: resolve(here, 'index.html'),
+              jellyBlock: resolve(here, 'jelly-block.html'),
+              finishFlag: resolve(here, 'finish-flag.html'),
+              skeletalMotion: resolve(here, 'skeletal-motion.html'),
+              skeletalMotionWorker: resolve(here, 'skeletal-motion-worker.html'),
+              'skeletal-motion-bootstrap': resolve(here, 'src/skeletal-motion-worker-bootstrap.ts'),
+              'skeletal-motion-native': resolve(here, 'src/skeletal-motion-native-entry.ts'),
+            },
       },
     },
   };

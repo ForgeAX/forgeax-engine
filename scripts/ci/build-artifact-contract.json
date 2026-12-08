@@ -7,11 +7,11 @@
       "description": "Package dist outputs and declared generated browser exports (engine runtime, types, ECS, math, all packages)",
       "fileClasses": [
         "packages/*/dist",
-        "packages/dsh/lib/client.js",
         "packages/preview/assets/canonical-kit",
         "packages/ui-blitz/pkg",
         "packages/physics-rapier2d/pkg",
-        "packages/physics-rapier3d/pkg"
+        "packages/physics-rapier3d/pkg",
+        "packages/render-kernel/dist/forgeax_render_kernel_wasm_bg.wasm"
       ],
       "producer": "core-build",
       "transferArtifact": "core-build"
@@ -101,7 +101,7 @@
       "requiredArtifactClasses": ["engine-dist", "wasm-runtime", "shared-engine-shaders"]
     },
     "coverage-perf": {
-      "description": "Uninstrumented ECS and render performance ratio gates",
+      "description": "CPU performance, allocation and app typechecks against the prepared package outputs",
       "requiredArtifactClasses": ["engine-dist", "wasm-runtime"]
     },
     "vitest-browser": {
@@ -113,23 +113,13 @@
       "requiredArtifactClasses": ["engine-dist", "wasm-runtime", "shared-engine-shaders"]
     },
     "smoke-fleet": {
-      "description": "Canonical and Bevy Dawn smokes consume verified app shader and Pack closures; only the omitted Sponza carrier builds in its owning smoke.",
-      "sourceAppRoots": [
-        "apps/hello",
-        "apps/learn-render",
-        "apps/shadertoy",
-        "apps/collectathon",
-        "apps/hello-multi-uv",
-        "apps/perf/10k-cubes-lights",
-        "apps/perf/shadow-stress",
-        "apps/bevy"
-      ],
+      "description": "Canonical and Bevy Dawn smokes consume core-build and shared-app-inputs directly without app-shard intermediates.",
       "requiredArtifactClasses": [
         "engine-dist",
         "wasm-runtime",
-        "app-dist-0",
-        "app-dist-1",
-        "app-dist-2",
+        "wasm-fbx",
+        "wasm-codec",
+        "shared-asset-pack",
         "shared-engine-shaders"
       ]
     },

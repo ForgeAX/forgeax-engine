@@ -70,7 +70,8 @@ describe('RHI command counts', () => {
     pass.setBindGroup(1, group as BindGroup, new Uint32Array([0]), 0, 1);
     pass.setVertexBuffer(0, buffer);
     pass.draw(3);
-    pass.drawIndexed(6);
+    // Two instances of six indices: twelve drawn vertices.
+    pass.drawIndexed(6, 2);
     expect(pass.executeBundles([bundle, bundle]).ok).toBe(true);
     pass.end();
     const compute = encoder.beginComputePass();
@@ -83,12 +84,14 @@ describe('RHI command counts', () => {
       renderPasses: 1,
       computePasses: 1,
       draws: 2,
+      drawVertices: 15,
       pipelineSets: 1,
       bindGroupSets: 2,
       vertexBufferSets: 1,
       dispatches: 1,
       bundlesExecuted: 2,
       bundleDraws: 2,
+      bundleDrawVertices: 6,
       bundlePipelineSets: 1,
       bundleBindGroupSets: 1,
       bundleVertexBufferSets: 1,

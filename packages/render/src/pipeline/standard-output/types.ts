@@ -13,6 +13,7 @@ const STANDARD_OUTPUT_LOGICAL_STAGES = [
   'temporal',
   'meter',
   'dof',
+  'light-shafts',
   'chromatic-aberration',
   'bloom',
   'lens-flare',
@@ -40,6 +41,8 @@ export interface StandardOutputRequest {
   readonly bloom: boolean;
   /** Built-in spatial DoF stage; false keeps the path exact-zero. */
   readonly dof?: boolean;
+  /** Radial sun shafts added to linear HDR after DoF and before temporal resolve. */
+  readonly lightShafts?: boolean;
   /** Radial scene color fringe before Bloom and tone mapping, as UE. */
   readonly chromaticAberration?: boolean;
   /** Image-based ghosts from bright HDR pixels, after Bloom. */
@@ -72,6 +75,7 @@ export interface StandardOutputPlan {
       | 'meter'
       | 'bloom'
       | 'dof'
+      | 'lightShafts'
       | 'chromaticAberration'
       | 'lensFlare'
       | 'exposure'

@@ -9,11 +9,10 @@ import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '../component
 import { Materials } from '../materials';
 import { DEFAULT_STANDARD_PROFILE } from '../pipeline/standard-profile';
 import * as drawPreparation from '../record/fold-buckets';
-import { renderLifecycleManifestUrl } from './shader-manifest-fixture';
+import { renderLifecycleManifestJson } from './shader-manifest-fixture';
 
 it('keeps shared GPU material edits free of per-entity validation and selector allocation', async () => {
-  const source = renderLifecycleManifestUrl();
-  const manifest = JSON.parse(decodeURIComponent(source.slice(source.indexOf(',') + 1)));
+  const manifest = JSON.parse(renderLifecycleManifestJson());
   for (const entry of manifest.materialShaders) {
     if (entry.identifier !== 'forgeax::default-standard-pbr') continue;
     entry.receipt = createStandardPbrArtifactReceipt(false, false);

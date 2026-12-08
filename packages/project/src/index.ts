@@ -16,18 +16,14 @@ export type {
   GameProjectErrorDetail,
 } from './errors.js';
 export { GameProjectError } from './errors.js';
-// ── Top tier: primary entry points ──────────────────────────────────────────
-export {
-  loadGameProject,
-  loadGameProjectSync,
-} from './loader.js';
-// ── Bottom tier: constants + error types ────────────────────────────────────
-export { FORGE_JSON } from './paths.js';
-export type { GameProject, GameProjectRoots } from './schema.js';
-// ── Middle tier: schema self-introspection + types ──────────────────────────
 export {
   AssetLibrarySpecifier,
+  FORGE_JSON,
+  type GameProject,
+  type GameProjectRoots,
   GameProjectRootsSchema,
   GameProjectSchema,
+  loadGameProject,
+  loadGameProjectSync,
   PluginRealmSchema,
-} from './schema.js';
+} from './loader.js';

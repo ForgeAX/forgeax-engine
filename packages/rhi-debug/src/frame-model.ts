@@ -3,7 +3,6 @@
 /// <reference types="@webgpu/types" />
 
 import { type BindingAccess, layoutEntryAccess, wgslBindingAccess } from './binding-access';
-import { type UnseededResource, unseededResources } from './initial-contents';
 import {
   categoryFor,
   createdHandles,
@@ -23,6 +22,15 @@ export type JsonValue =
   | JsonPrimitive
   | readonly JsonValue[]
   | { readonly [key: string]: JsonValue };
+
+export interface UnseededResource {
+  readonly resourceId: string;
+  readonly kind: 'buffer' | 'texture';
+  readonly format: string | null;
+  readonly sampleCount: number;
+  /** Skipped by the capture's seed scope (`CaptureFrameOptions.seed`), not unavailable. */
+  readonly omitted: boolean;
+}
 
 export interface CommandEntry {
   readonly eventIndex: number;
@@ -216,9 +224,9 @@ function eventDescriptor(event: RhiCallEvent): JsonValue {
 function dynamicOffsetsByBinding(
   layout: Extract<RhiCallEvent, { kind: 'createBindGroupLayout' }> | undefined,
   dynamicOffsets: readonly number[],
-): ReadonlyMap<number, number> {
+): ReadonlyMap<number, number> | undefined {
+  if (layout === undefined || dynamicOffsets.length === 0) return undefined;
   const result = new Map<number, number>();
-  if (layout === undefined || dynamicOffsets.length === 0) return result;
   const dynamicBindings = [...layout.desc.entries]
     .filter((entry) => entry.buffer?.hasDynamicOffset === true)
     .map((entry) => entry.binding)
@@ -235,11 +243,12 @@ function bindingAccess(
   binding: number,
   declared: () => BindingAccess | undefined,
 ): BindingAccess {
-  const entry =
-    layout === undefined
-      ? undefined
-      : [...layout.desc.entries].find((candidate) => candidate.binding === binding);
-  return entry === undefined ? (declared() ?? 'unknown') : layoutEntryAccess(entry);
+  if (layout) {
+    for (const entry of layout.desc.entries) {
+      if (entry.binding === binding) return layoutEntryAccess(entry);
+    }
+  }
+  return declared() ?? 'unknown';
 }
 
 function workPipeline(
@@ -287,59 +296,34 @@ type BindGroupEvent = Extract<RhiCallEvent, { kind: 'createBindGroup' }>;
 type BindGroupLayoutEvent = Extract<RhiCallEvent, { kind: 'createBindGroupLayout' }>;
 type TapeIndex = ReturnType<typeof buildTapeIndex>;
 
-function renderPassAttachments(
+function framePass(
   pass: TapePassEntry,
-  begin: Extract<RhiCallEvent, { kind: 'beginRenderPass' }>,
+  begin: RhiCallEvent | undefined,
+  commandIndices: readonly number[],
 ): FramePass {
   const color: string[] = [];
   const resolve: (string | null)[] = [];
   const slices: (number | null)[] = [];
-  const descriptors = Array.from(begin.desc.colorAttachments);
-  for (const [slot, id] of begin.colorAttachmentViewHandleIds.entries()) {
-    if (typeof id !== 'string') continue;
-    color.push(id);
-    resolve.push(begin.colorAttachmentResolveTargetHandleIds?.[slot] ?? null);
-    const depthSlice = descriptors[slot]?.depthSlice;
-    slices.push(typeof depthSlice === 'number' ? depthSlice : null);
+  if (begin?.kind === 'beginRenderPass') {
+    const descriptors = Array.from(begin.desc.colorAttachments);
+    for (const [slot, id] of begin.colorAttachmentViewHandleIds.entries()) {
+      if (typeof id !== 'string') continue;
+      color.push(id);
+      resolve.push(begin.colorAttachmentResolveTargetHandleIds?.[slot] ?? null);
+      const depthSlice = descriptors[slot]?.depthSlice;
+      slices.push(typeof depthSlice === 'number' ? depthSlice : null);
+    }
   }
   return {
-    ...emptyFramePass(pass),
+    ...pass,
+    endEventIndex: pass.endEventIndex ?? null,
+    commandIndices,
     colorAttachmentViewHandleIds: color,
     colorAttachmentResolveViewHandleIds: resolve,
     colorAttachmentDepthSlices: slices,
-    depthStencilViewHandleId: begin.depthStencilViewHandleId ?? null,
+    depthStencilViewHandleId:
+      begin?.kind === 'beginRenderPass' ? (begin.depthStencilViewHandleId ?? null) : null,
   };
-}
-
-function emptyFramePass(pass: TapePassEntry): FramePass {
-  return {
-    passIndex: pass.passIndex,
-    kind: pass.kind,
-    beginEventIndex: pass.beginEventIndex,
-    endEventIndex: pass.endEventIndex ?? null,
-    workIndices: pass.workIndices,
-    commandIndices: [],
-    colorAttachmentViewHandleIds: [],
-    colorAttachmentResolveViewHandleIds: [],
-    colorAttachmentDepthSlices: [],
-    depthStencilViewHandleId: null,
-  };
-}
-
-/** Attachment views per pass, keyed by pass index; only render passes bind attachments. */
-function passAttachments(
-  index: TapeIndex,
-  events: readonly RhiCallEvent[],
-): Map<number, FramePass> {
-  const byPass = new Map<number, FramePass>();
-  for (const pass of index.passes) {
-    const begin = events[pass.beginEventIndex];
-    byPass.set(
-      pass.passIndex,
-      begin?.kind === 'beginRenderPass' ? renderPassAttachments(pass, begin) : emptyFramePass(pass),
-    );
-  }
-  return byPass;
 }
 
 function frameCommands(
@@ -418,13 +402,15 @@ class TlasStates {
   }
 }
 
+type BuildingResource = Omit<ResourceEntry, 'consumers'> & { consumers: ResourceConsumer[] };
+
 function unavailableResource(
   resourceId: string,
   kind: string,
   origin: ResourceEntry['origin'],
   createEventIndex: number | null,
   descriptor: JsonValue,
-): ResourceEntry {
+): BuildingResource {
   return {
     resourceId,
     kind,
@@ -437,18 +423,27 @@ function unavailableResource(
   };
 }
 
-function frameResources(
-  tape: V7Tape,
-  handles: CreatedHandleIndex,
-  tlas: TlasStates,
-): Map<string, ResourceEntry> {
-  const resources = new Map<string, ResourceEntry>();
+function frameResources(tape: V7Tape, handles: CreatedHandleIndex, tlas: TlasStates) {
+  const resources = new Map<string, BuildingResource>();
+  const unseededResources: UnseededResource[] = [];
   for (const bootstrap of tape.bootstrap) {
     // Strict v7 decoding validates each bootstrap create record against the same
     // RhiCallEvent union before FrameModel construction.
     const create = bootstrap.create as unknown as RhiCallEvent;
     handles.add(create);
     tlas.apply(create);
+    if (
+      (create.kind === 'createBuffer' || create.kind === 'createTexture') &&
+      !bootstrap.initialData.some((slice) => slice.byteLength > 0)
+    ) {
+      unseededResources.push({
+        resourceId: bootstrap.handleId,
+        kind: create.kind === 'createBuffer' ? 'buffer' : 'texture',
+        format: create.kind === 'createTexture' ? create.desc.format : null,
+        sampleCount: create.kind === 'createTexture' ? (create.desc.sampleCount ?? 1) : 1,
+        omitted: bootstrap.seed === 'omitted',
+      });
+    }
     resources.set(
       bootstrap.handleId,
       unavailableResource(
@@ -470,11 +465,11 @@ function frameResources(
         unavailableResource(handleId, kind, 'frame', eventIndex, eventDescriptor(event)),
       );
   }
-  return resources;
+  return { resources, unseededResources };
 }
 
 function applyResourceLifecycle(
-  resources: Map<string, ResourceEntry>,
+  resources: Map<string, BuildingResource>,
   lifecycle: ResourceLifecycleSummary,
 ): void {
   for (const record of lifecycle.resources) {
@@ -485,32 +480,6 @@ function applyResourceLifecycle(
       destroyEventIndex: record.destroyedEventIndex ?? null,
       lifecycle: { state: record.state, byteEstimate: record.byteEstimate },
     });
-  }
-}
-
-function appendConsumer(
-  resources: ReadonlyMap<string, ResourceEntry>,
-  resourceId: string,
-  consumer: ResourceConsumer,
-): void {
-  const resource = resources.get(resourceId);
-  if (resource !== undefined) resource.consumers = [...resource.consumers, consumer];
-}
-
-function recordConsumers(
-  resources: ReadonlyMap<string, ResourceEntry>,
-  index: TapeIndex,
-  events: readonly RhiCallEvent[],
-): void {
-  const workByEvent = new Map<number, number>();
-  for (const work of index.works) workByEvent.set(work.eventIndex, work.workIndex);
-  for (const [eventIndex, event] of events.entries()) {
-    const workIndex = workByEvent.get(eventIndex) ?? null;
-    const access = handleAccess(event);
-    for (const resourceId of access.read)
-      appendConsumer(resources, resourceId, { eventIndex, workIndex, access: 'read' });
-    for (const resourceId of access.written)
-      appendConsumer(resources, resourceId, { eventIndex, workIndex, access: 'write' });
   }
 }
 
@@ -609,7 +578,7 @@ function workBindings(
         resourceKind: entry?.resourceKind ?? null,
         bufferOffset: entry?.bufferOffset ?? null,
         bufferSize: entry?.bufferSize ?? null,
-        dynamicOffset: dynamicOffsetByBinding.get(entry?.binding ?? entryIndex) ?? null,
+        dynamicOffset: dynamicOffsetByBinding?.get(entry?.binding ?? entryIndex) ?? null,
         access: bindingAccess(layout, entry?.binding ?? entryIndex, () => {
           declared ??= wgslBindingAccess(pipeline.shaders.map((shader) => shader.source));
           return declared.get(`${groupIndex}:${entry?.binding ?? entryIndex}`);
@@ -634,70 +603,65 @@ function workAttachments(attachment: FramePass | undefined): WorkEntry['attachme
 function frameWorks(
   index: TapeIndex,
   events: readonly RhiCallEvent[],
-  commands: readonly CommandEntry[],
+  resources: ReadonlyMap<string, BuildingResource>,
   handles: CreatedHandleIndex,
   tlas: TlasStates,
-  attachments: ReadonlyMap<number, FramePass>,
+  passes: readonly FramePass[],
 ): WorkEntry[] {
   const works: WorkEntry[] = [];
   const state = new PassBindingState();
-  const workByEventEntry = new Map(index.works.map((work) => [work.eventIndex, work]));
+  let passCursor = 0;
+
   for (const [eventIndex, event] of events.entries()) {
     if (event === undefined) continue;
     tlas.apply(event);
     const passHandleId = 'passHandleId' in event ? event.passHandleId : '';
     state.apply(event, passHandleId);
-    if (!isWorkEvent(event.kind)) continue;
-    const work = workByEventEntry.get(eventIndex);
-    if (work === undefined) continue;
+    const work = index.works[works.length];
+    const workIndex = work?.eventIndex === eventIndex ? work.workIndex : null;
+    const access = handleAccess(event);
+    for (const id of access.read)
+      resources.get(id)?.consumers.push({ eventIndex, workIndex, access: 'read' });
+    for (const id of access.written)
+      resources.get(id)?.consumers.push({ eventIndex, workIndex, access: 'write' });
+    if (work?.eventIndex !== eventIndex) continue;
+    while (
+      passCursor < passes.length &&
+      (passes[passCursor]?.passIndex ?? Infinity) < work.passIndex
+    )
+      passCursor++;
+    const pass = passes[passCursor];
     const pipeline = workPipeline(state.pipeline(passHandleId), handles.pipelines, handles.shaders);
     works.push({
       ...work,
-      commandIndex: commands.findIndex((command) => command.eventIndex === work.eventIndex),
+      // frameCommands emits exactly one command per tape event, in order.
+      commandIndex: eventIndex,
       drawCall: eventDescriptor(event),
       pipeline,
       bindings: workBindings(state.bindGroups(passHandleId), pipeline, handles, tlas.states),
       vertexBuffers: state.vertexBuffers(passHandleId),
       indexBuffer: state.indexBuffer(passHandleId),
-      attachments: workAttachments(attachments.get(work.passIndex)),
+      attachments: workAttachments(pass?.passIndex === work.passIndex ? pass : undefined),
     });
   }
   return works;
 }
 
-function framePass(
-  pass: TapePassEntry,
-  attachment: FramePass | undefined,
-  commandIndices: readonly number[] | undefined,
-): FramePass {
-  return {
-    ...pass,
-    endEventIndex: pass.endEventIndex ?? null,
-    commandIndices: commandIndices ?? [],
-    colorAttachmentViewHandleIds: attachment?.colorAttachmentViewHandleIds ?? [],
-    colorAttachmentResolveViewHandleIds: attachment?.colorAttachmentResolveViewHandleIds ?? [],
-    colorAttachmentDepthSlices: attachment?.colorAttachmentDepthSlices ?? [],
-    depthStencilViewHandleId: attachment?.depthStencilViewHandleId ?? null,
-  };
-}
-
 export function buildFrameModel(tape: V7Tape): FrameModel {
   const index = buildTapeIndex(tape);
   const events = tape.events;
-  const attachments = passAttachments(index, events);
   const { commands, passCommandIndices } = frameCommands(index, events);
   const handles = new CreatedHandleIndex();
   const tlas = new TlasStates();
-  const resources = frameResources(tape, handles, tlas);
+  const { resources, unseededResources } = frameResources(tape, handles, tlas);
   const lifecycle = buildResourceLifecycle(tape);
   applyResourceLifecycle(resources, lifecycle);
-  recordConsumers(resources, index, events);
-  const works = frameWorks(index, events, commands, handles, tlas, attachments);
   const passes = index.passes.map((pass) =>
-    framePass(pass, attachments.get(pass.passIndex), passCommandIndices[pass.passIndex]),
+    framePass(pass, events[pass.beginEventIndex], passCommandIndices[pass.passIndex] ?? []),
   );
+  const works = frameWorks(index, events, resources, handles, tlas, passes);
   return {
-    unseededResources: unseededResources(tape),
+    unseededResources,
     commands,
     passes,
     resources: [...resources.values()],
@@ -823,39 +787,39 @@ function estimateBytes(event: RhiCallEvent): ResourceByteEstimate {
   };
 }
 
+const LIFECYCLE_RESOURCE_KINDS: Partial<Record<RhiCallEvent['kind'], ResourceKind>> = {
+  createBuffer: 'buffer',
+  createTexture: 'texture',
+  createTextureView: 'texture-view',
+  createSampler: 'sampler',
+  createBindGroupLayout: 'bind-group-layout',
+  createBindGroup: 'bind-group',
+  createPipelineLayout: 'pipeline-layout',
+  createRenderPipeline: 'render-pipeline',
+  createComputePipeline: 'compute-pipeline',
+  createShaderModule: 'shader-module',
+};
+
 function resourceIdentity(
   event: RhiCallEvent,
 ): { readonly kind: ResourceKind; readonly handleId: HandleId } | undefined {
-  const kind = lifecycleResourceKind(event.kind);
+  const kind = LIFECYCLE_RESOURCE_KINDS[event.kind];
   const [handleId] = createdHandles(event);
   return kind === undefined || handleId === undefined ? undefined : { kind, handleId };
 }
 
-function lifecycleResourceKind(kind: RhiCallEvent['kind']): ResourceKind | undefined {
-  switch (kind) {
-    case 'createBuffer':
-      return 'buffer';
-    case 'createTexture':
-      return 'texture';
-    case 'createTextureView':
-      return 'texture-view';
-    case 'createSampler':
-      return 'sampler';
-    case 'createBindGroupLayout':
-      return 'bind-group-layout';
-    case 'createBindGroup':
-      return 'bind-group';
-    case 'createPipelineLayout':
-      return 'pipeline-layout';
-    case 'createRenderPipeline':
-      return 'render-pipeline';
-    case 'createComputePipeline':
-      return 'compute-pipeline';
-    case 'createShaderModule':
-      return 'shader-module';
-    default:
-      return undefined;
-  }
+function emptyOriginCounters() {
+  return {
+    created: 0,
+    destroyed: 0,
+    live: 0,
+    knownCreated: 0,
+    knownDestroyed: 0,
+    knownLive: 0,
+    unavailableCreated: 0,
+    unavailableDestroyed: 0,
+    unavailableLive: 0,
+  };
 }
 
 function addBytes(
@@ -864,6 +828,25 @@ function addBytes(
 ): void {
   if (estimate.status === 'known') bytes.known += estimate.bytes;
   else bytes.unavailable++;
+}
+
+function accumulateOrigin(
+  byOrigin: ReturnType<typeof emptyOriginCounters>,
+  destroyed: boolean,
+  estimate: ResourceByteEstimate,
+): void {
+  byOrigin.created++;
+  if (destroyed) byOrigin.destroyed++;
+  else byOrigin.live++;
+  if (estimate.status === 'known') {
+    byOrigin.knownCreated += estimate.bytes;
+    if (destroyed) byOrigin.knownDestroyed += estimate.bytes;
+    else byOrigin.knownLive += estimate.bytes;
+  } else {
+    byOrigin.unavailableCreated++;
+    if (destroyed) byOrigin.unavailableDestroyed++;
+    else byOrigin.unavailableLive++;
+  }
 }
 
 /** Join initial v7 ownership to frame events; bootstrap creation has no frame event index. */
@@ -916,10 +899,8 @@ export function buildResourceLifecycle(
     unavailablePeak = Math.max(unavailablePeak, unavailableLive);
     return true;
   };
-  for (const resource of tape.bootstrap) {
-    // The strict v7 decoder validates bootstrap creates against the RHI event union.
+  for (const resource of tape.bootstrap)
     recordCreate(resource.create as unknown as RhiCallEvent, null);
-  }
   for (let eventIndex = 0; eventIndex < events.length; eventIndex++) {
     const event = events[eventIndex];
     if (event === undefined || recordCreate(event, eventIndex)) continue;
@@ -945,63 +926,19 @@ export function buildResourceLifecycle(
   const createdBytes = { known: 0, unavailable: 0 };
   const destroyedBytes = { known: 0, unavailable: 0 };
   const liveBytes = { known: 0, unavailable: 0 };
-  const originBreakdown: Record<
-    ResourceOrigin,
-    {
-      created: number;
-      destroyed: number;
-      live: number;
-      knownCreated: number;
-      knownDestroyed: number;
-      knownLive: number;
-      unavailableCreated: number;
-      unavailableDestroyed: number;
-      unavailableLive: number;
-    }
-  > = {
-    engine: {
-      created: 0,
-      destroyed: 0,
-      live: 0,
-      knownCreated: 0,
-      knownDestroyed: 0,
-      knownLive: 0,
-      unavailableCreated: 0,
-      unavailableDestroyed: 0,
-      unavailableLive: 0,
-    },
-    swapchain: {
-      created: 0,
-      destroyed: 0,
-      live: 0,
-      knownCreated: 0,
-      knownDestroyed: 0,
-      knownLive: 0,
-      unavailableCreated: 0,
-      unavailableDestroyed: 0,
-      unavailableLive: 0,
-    },
+  const originBreakdown: Record<ResourceOrigin, ReturnType<typeof emptyOriginCounters>> = {
+    engine: emptyOriginCounters(),
+    swapchain: emptyOriginCounters(),
   };
   let destroyed = 0;
 
   for (const [handleId, record] of records) {
-    const state = record.destroyedEventIndex === undefined ? 'live' : 'destroyed';
-    if (state === 'destroyed') destroyed++;
+    const isDestroyed = record.destroyedEventIndex !== undefined;
+    const state = isDestroyed ? 'destroyed' : 'live';
+    if (isDestroyed) destroyed++;
     addBytes(createdBytes, record.byteEstimate);
-    addBytes(state === 'live' ? liveBytes : destroyedBytes, record.byteEstimate);
-    const byOrigin = originBreakdown[record.origin];
-    byOrigin.created++;
-    if (state === 'destroyed') byOrigin.destroyed++;
-    else byOrigin.live++;
-    if (record.byteEstimate.status === 'known') {
-      byOrigin.knownCreated += record.byteEstimate.bytes;
-      if (state === 'destroyed') byOrigin.knownDestroyed += record.byteEstimate.bytes;
-      else byOrigin.knownLive += record.byteEstimate.bytes;
-    } else {
-      byOrigin.unavailableCreated++;
-      if (state === 'destroyed') byOrigin.unavailableDestroyed++;
-      else byOrigin.unavailableLive++;
-    }
+    addBytes(isDestroyed ? destroyedBytes : liveBytes, record.byteEstimate);
+    accumulateOrigin(originBreakdown[record.origin], isDestroyed, record.byteEstimate);
     resources.push({
       handleId,
       kind: record.kind,

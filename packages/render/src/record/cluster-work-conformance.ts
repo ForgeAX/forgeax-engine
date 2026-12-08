@@ -65,18 +65,9 @@ export interface ClusterWorkFrameTrace {
   readonly receipt?: ClusterWorkFrameReceiptTrace;
 }
 
-interface MutableClusterWorkFrameTrace {
-  recordFrameNumber: number;
-  observationFrameId?: number;
-  recordStatus: ClusterWorkFrameStatus;
-  viewEntityKey?: number;
-  deviceGeneration?: number;
-  graphGeneration?: number;
-  clusterTransportGeneration?: number;
-  clusterWork?: ClusterWorkObservation;
-  graphTargetCopy?: ClusterWorkGraphTargetCopyTrace;
-  receipt?: ClusterWorkFrameReceiptTrace;
-}
+type MutableClusterWorkFrameTrace = {
+  -readonly [K in keyof ClusterWorkFrameTrace]: ClusterWorkFrameTrace[K];
+};
 
 export interface ClusterWorkConformanceState {
   enabled: boolean;
@@ -241,23 +232,7 @@ export function readClusterWorkFrameTrace(
   state: ClusterWorkConformanceState | undefined,
 ): ClusterWorkFrameTrace | undefined {
   if (state === undefined || !state.enabled || state.trace === undefined) return undefined;
-  const trace = state.trace;
-  return Object.freeze({
-    recordFrameNumber: trace.recordFrameNumber,
-    recordStatus: trace.recordStatus,
-    ...(trace.observationFrameId === undefined
-      ? {}
-      : { observationFrameId: trace.observationFrameId }),
-    ...(trace.viewEntityKey === undefined ? {} : { viewEntityKey: trace.viewEntityKey }),
-    ...(trace.deviceGeneration === undefined ? {} : { deviceGeneration: trace.deviceGeneration }),
-    ...(trace.graphGeneration === undefined ? {} : { graphGeneration: trace.graphGeneration }),
-    ...(trace.clusterTransportGeneration === undefined
-      ? {}
-      : { clusterTransportGeneration: trace.clusterTransportGeneration }),
-    ...(trace.clusterWork === undefined ? {} : { clusterWork: trace.clusterWork }),
-    ...(trace.graphTargetCopy === undefined ? {} : { graphTargetCopy: trace.graphTargetCopy }),
-    ...(trace.receipt === undefined ? {} : { receipt: trace.receipt }),
-  });
+  return Object.freeze({ ...state.trace });
 }
 
 export function readClusterWorkObservation(

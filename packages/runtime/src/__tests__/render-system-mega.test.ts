@@ -157,7 +157,7 @@ function drawPublished(renderer: RendererType, world: WorldType) {
     setBindGroupCount: number;
     beginRenderPassCount: number;
     setPipelineCount: number;
-    queueSubmitCount: number;
+    passesAtSubmit: number[];
     writeBufferCount: number;
     /**
      * w8-B (TDD red): sequence of stencil reference values passed to
@@ -191,7 +191,7 @@ function drawPublished(renderer: RendererType, world: WorldType) {
       limits: { maxTextureDimension2D: 8192, maxStorageBuffersPerShaderStage: 8 },
       queue: {
         submit: () => {
-          log.queueSubmitCount++;
+          log.passesAtSubmit.push(log.beginRenderPassCount);
         },
         writeBuffer: () => {
           log.writeBufferCount++;
@@ -323,7 +323,7 @@ function drawPublished(renderer: RendererType, world: WorldType) {
       setBindGroupCount: 0,
       beginRenderPassCount: 0,
       setPipelineCount: 0,
-      queueSubmitCount: 0,
+      passesAtSubmit: [],
       writeBufferCount: 0,
       setStencilReferenceValues: [],
       drawCallOffsets: [],
@@ -440,12 +440,12 @@ function drawPublished(renderer: RendererType, world: WorldType) {
       // Standard Cluster owns the shadow, G-buffer, lighting, forward, and
       // output topology stages. Keep this structural rather than freezing a
       // pass-count literal that changes when a named stage is split.
-      expect(log.beginRenderPassCount).toBeGreaterThan(log.queueSubmitCount);
+      expect(log.beginRenderPassCount).toBeGreaterThan(log.passesAtSubmit.length);
       expect(log.setPipelineCount).toBeGreaterThan(0);
       // Default Forward has no forced depth prepass: `main` draws once.
       expect(log.drawIndexedCount).toBe(1);
       expect(log.encoderFinishCount).toBe(1); // one typed graph command encoder
-      expect(log.queueSubmitCount).toBe(1); // one submission for the frame graph
+      expect(log.passesAtSubmit.length).toBe(1); // one submission for the frame graph
       // Three BindGroups recorded per entity (view / material / mesh-array).
       expect(log.setBindGroupCount).toBeGreaterThanOrEqual(3);
     });
@@ -542,7 +542,7 @@ function drawPublished(renderer: RendererType, world: WorldType) {
       drawPublished(renderer, world as WorldType);
 
       expect(errors).toEqual([]);
-      expect(log.queueSubmitCount).toBeGreaterThanOrEqual(2);
+      expect(log.passesAtSubmit.length).toBeGreaterThanOrEqual(2);
       expect(log.beginRenderPassCount).toBeGreaterThanOrEqual(2);
       expect(log.drawIndexedCount).toBe(0);
     });
@@ -595,7 +595,7 @@ function drawPublished(renderer: RendererType, world: WorldType) {
       // Nine fallback clears, merged sky/main, Grade and Final.
       // Empty geometry still paints without a forced Forward depth prepass.
       expect(log.beginRenderPassCount).toBe(12);
-      expect(log.queueSubmitCount).toBe(9); // 2D + array + 6 cube-face fallbacks + frame
+      expect(log.passesAtSubmit).toEqual([1, 3, 9, 12]); // 2D, array, all six cube faces, frame
       // No geometry submitted.
       expect(log.drawIndexedCount).toBe(0);
     });
@@ -841,7 +841,7 @@ function drawPublished(renderer: RendererType, world: WorldType) {
       // Nine fallback clears, merged sky/main, Grade and Final.
       // Empty geometry still paints without a forced Forward depth prepass.
       expect(log.beginRenderPassCount).toBe(12);
-      expect(log.queueSubmitCount).toBe(9); // 2D + array + 6 cube-face fallbacks + frame
+      expect(log.passesAtSubmit).toEqual([1, 3, 9, 12]); // 2D, array, all six cube faces, frame
     });
 
     it('encoder failure reports the closed device operation cause and skips submission', async () => {
@@ -903,7 +903,7 @@ function drawPublished(renderer: RendererType, world: WorldType) {
       renderer.subscribe((event) => {
         if (event.kind === 'error') errors.push(event.error);
       });
-      const submitsBefore = log.queueSubmitCount;
+      const submitsBefore = log.passesAtSubmit.length;
       drawPublished(renderer, world as WorldType);
 
       expect(errors).toMatchObject([
@@ -918,7 +918,7 @@ function drawPublished(renderer: RendererType, world: WorldType) {
           },
         },
       ]);
-      expect(log.queueSubmitCount).toBe(submitsBefore);
+      expect(log.passesAtSubmit.length).toBe(submitsBefore);
     });
   });
 

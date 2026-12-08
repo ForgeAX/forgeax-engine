@@ -20,8 +20,12 @@ fn evaluate_terrain_surface(input: SurfaceInput, authored: vec4<f32>) -> Surface
   var orm: array<vec4<f32>,4>;
   var emissions: array<vec4<f32>,4>;
   var heightBlend=false;
+  let metres=input.positionOS.xz;
+  let ddx=dpdx(metres);
+  let ddy=dpdy(metres);
   for(var i=0;i<4;i++) {
-    let layer=terrain_layer(i32(material.terrainLayerIndices[i]),input);
+    let frequency=material.terrainLayerFrequencies[i];
+    let layer=terrain_layer(i32(material.terrainLayerIndices[i]),metres*frequency,ddx*frequency,ddy*frequency);
     colors[i]=layer.color; normals[i]=layer.normalHeight;
     orm[i]=vec4<f32>(layer.orm,0.0); emissions[i]=vec4<f32>(layer.emission,0.0);
     if(material.terrainLayerModes[i] == 1.0) {
@@ -49,5 +53,18 @@ fn evaluate_terrain_surface(input: SurfaceInput, authored: vec4<f32>) -> Surface
     occlusion+=orm[i].x*w[i]; roughness+=orm[i].y*w[i]; metallic+=orm[i].z*w[i]; emission+=emissions[i].xyz*w[i];
   }
   normal=select(vec3<f32>(0.0,0.0,1.0),normalize(normal),dot(normal,normal)>1e-8);
-  return SurfaceData(color.rgb,applyTBN(input.vertexNormalWS,input.tangentWS,normal)*select(-1.0,1.0,input.frontFacing),clamp(metallic,0.0,1.0),clamp(roughness,0.04,1.0),emission,clamp(occlusion,0.0,1.0),clamp(color.a,0.0,1.0),0.0,0.0);
+  return SurfaceData(color.rgb,applyTBN(input.vertexNormalWS,input.tangentWS,normal)*select(-1.0,1.0,input.frontFacing),clamp(metallic,0.0,1.0),clamp(roughness,0.04,1.0),emission,clamp(occlusion,0.0,1.0),clamp(color.a,0.0,1.0),0.0,0.0,
+#ifdef EYE_SHADING_MODEL
+  vec4f(0.0),
+#endif
+#ifdef HAIR_SHADING_MODEL
+  vec3f(0.0),
+#endif
+#ifdef THIN_TRANSLUCENT
+    vec4f(1.0),
+#endif
+#ifdef SUBSURFACE_SHADING_MODEL
+    vec4f(1.0),
+#endif
+  );
 }

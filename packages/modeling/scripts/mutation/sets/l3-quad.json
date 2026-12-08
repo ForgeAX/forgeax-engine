@@ -1,0 +1,32 @@
+{
+  "tests": [
+    "src/quad/__tests__/quad-remesh.unit.test.ts"
+  ],
+  "mutations": [
+    {
+      "id": "l3-unresolved-report-empty",
+      "file": "src/quad/remesh.ts",
+      "old": "      return ok({ mesh: outMesh, provenance, report });",
+      "new": "      return ok({ mesh: outMesh, provenance, report: { ...report, unresolvedFeatures: [] } });",
+      "survives": "The report is returned only on success, and success is gated on unresolved being empty; failures return the constraint ids through model-partial detail instead. Therefore this report-only field replacement is observationally equivalent across the public result surface."
+    },
+    {
+      "id": "l3-model-partial-dropped",
+      "file": "src/quad/remesh.ts",
+      "old": "    if (!res.value.ok) {",
+      "new": "    if (false) {"
+    },
+    {
+      "id": "l3-feature-deviation-depth-dropped",
+      "file": "src/quad/features.ts",
+      "old": "      depthLimit,",
+      "new": "      depthLimit: 0,"
+    },
+    {
+      "id": "l3-constraints-dropped",
+      "file": "src/quad/remesh.ts",
+      "old": "    const res = rustQuadRemesh(store.rustMesh, rustFaces, options);",
+      "new": "    const res = rustQuadRemesh(store.rustMesh, rustFaces, { ...options, constraints: [] });"
+    }
+  ]
+}

@@ -50,7 +50,7 @@ export default defineFeature({
       sceneAssets
         .create({
           ...root,
-          lods: [{ mesh: lower, screenCoverage: 0.5 }],
+          lods: [{ mesh: lower, screenSize: 0.25 }],
           lodHysteresis: width,
         })
         .unwrap();

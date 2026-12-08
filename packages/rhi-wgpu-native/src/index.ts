@@ -19,6 +19,7 @@ import { loadNativeBinding, type NativeWindowBinding } from './binding';
 import { NativeWindow, type NativeWindowOptions } from './window';
 
 export type {
+  NativePresentMode,
   NativeWindow,
   NativeWindowCanvas,
   NativeWindowEvent,
@@ -34,13 +35,7 @@ import {
   GPUValidationError,
   NativeGPU,
 } from './gpu';
-import {
-  GPUBufferUsageFlags,
-  GPUColorWriteFlags,
-  GPUMapModeFlags,
-  GPUShaderStageFlags,
-  GPUTextureUsageFlags,
-} from './objects';
+import { nativeGpuFlags } from './objects';
 
 export { NATIVE_ADDON_PATH } from './binding';
 export type { NativeGPU, NativeGPUAdapter, NativeGPUDevice } from './gpu';
@@ -61,16 +56,17 @@ export function createNativeWindow(options: NativeWindowOptions): Result<NativeW
         title: options.title ?? 'ForgeAX',
         width: options.width,
         height: options.height,
+        ...(options.presentMode === undefined ? {} : { presentMode: options.presentMode }),
+        ...(options.fullscreen ? { fullscreen: true } : {}),
       }),
     );
     return ok(bindNativeWindow(native));
   } catch (cause) {
     return err(
-      new RhiErrorClass({
-        code: 'rhi-not-available',
-        expected: 'the native addon can create a window on its calling thread',
-        hint: cause instanceof Error ? cause.message : String(cause),
-      }),
+      RhiErrorClass.unavailable(
+        'the native addon can create a window on its calling thread',
+        cause instanceof Error ? cause.message : String(cause),
+      ),
     );
   }
 }
@@ -126,11 +122,7 @@ export function nativeWgpuVersion(): string | null {
 
 /** W3C global constants and classes a WebGPU consumer may read from `globalThis`. */
 export const globals = {
-  GPUBufferUsage: GPUBufferUsageFlags,
-  GPUTextureUsage: GPUTextureUsageFlags,
-  GPUMapMode: GPUMapModeFlags,
-  GPUShaderStage: GPUShaderStageFlags,
-  GPUColorWrite: GPUColorWriteFlags,
+  ...nativeGpuFlags,
   GPUValidationError,
   GPUOutOfMemoryError,
   GPUInternalError,

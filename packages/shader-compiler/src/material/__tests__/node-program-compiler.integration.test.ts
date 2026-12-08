@@ -80,9 +80,17 @@ describe('Node material program compilation', () => {
       getCiphers();
       const startedAt = performance.now();
       const phase = (name) => process.stderr.write(JSON.stringify({ phase: name, elapsedMs: performance.now() - startedAt }) + '\\n');
-      const encode = (value) => JSON.stringify(value, (_, entry) => ArrayBuffer.isView(entry)
-        ? { type: entry.constructor.name, bytes: Buffer.from(entry.buffer, entry.byteOffset, entry.byteLength).toString('base64') }
-        : entry);
+      // Compare the complete ordered JSON shape and copied view bytes. Avoid
+      // encoding every artifact to base64 four times per isolated route.
+      const encode = (value) => {
+        const views = [];
+        const shape = JSON.stringify(value, (_, entry) => {
+          if (!ArrayBuffer.isView(entry)) return entry;
+          views.push(Buffer.from(entry.buffer, entry.byteOffset, entry.byteLength));
+          return { type: entry.constructor.name, view: views.length - 1, byteLength: entry.byteLength };
+        });
+        return Buffer.concat([Buffer.from(shape), Buffer.from([0]), ...views]);
+      };
       const workers = new Set();
       const post = Worker.prototype.postMessage;
       Worker.prototype.postMessage = function (...args) {
@@ -148,10 +156,10 @@ describe('Node material program compilation', () => {
         stableWorkers,
         totalWorkers,
         workerFailure,
-        concurrentEqual: concurrent.every((draft) => encode(draft) === expectedBytes),
+        concurrentEqual: concurrent.every((draft) => encode(draft).equals(expectedBytes)),
         diagnostic,
         firstWorkers,
-        repeatedResult: bytes === expectedBytes,
+        repeatedResult: bytes.equals(expectedBytes),
       }));
     `;
     // The isolated routes do not share caches or workers. Run both within the

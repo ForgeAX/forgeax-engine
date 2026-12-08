@@ -1,17 +1,20 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { buildVisibilityDistanceField, createBoxGeometry } from '@forgeax/engine-geometry';
 import { encodePng } from '@forgeax/engine-image/png';
-import { vec3 } from '@forgeax/engine-math';
 import { rebuildCardOwnerIndex } from '../../raytracing/card-owner-index';
-import { GLOBAL_SDF_COMPOSE_WGSL, packGlobalSdfComposition } from '../../raytracing/global-sdf';
 import {
   irradianceFieldKernelWgsl,
   packIrradianceFieldFrame,
   packIrradianceFieldUniform,
 } from '../../raytracing/irradiance-field';
 import { screenProbeWorldWgsl } from '../../raytracing/screen-probe-kernels';
-import { packScreenProbeFrame, ScreenProbeRayStatus } from '../../raytracing/screen-probe-plan';
+import {
+  packScreenProbeFrame,
+  SCREEN_PROBE_RECORD_BYTES,
+  ScreenProbeRayStatus,
+} from '../../raytracing/screen-probe-plan';
 import { WORLD_CARD_RADIANCE_WGSL, worldTraversalWgsl } from '../../raytracing/world-traversal';
+
+import { prepareAuthoredWorld } from './card-unknown-world.fixture';
 
 const QUERY = new Uint8Array(8);
 new DataView(QUERY.buffer).setUint32(0, 256, true);
@@ -47,123 +50,6 @@ function associationFault(code: string): string {
     `${needle}
  if(settings.w!=0u){return Candidates(vec4u(1u,settings.w,hit.state.x,1u),vec4u(7u,0xffffffffu,0xffffffffu,0xffffffffu));}`,
   );
-}
-
-function triangleNear(
-  origin: readonly number[],
-  direction: readonly number[],
-  positions: Float32Array,
-  indices: Uint16Array | Uint32Array,
-  transform: readonly number[],
-): number {
-  // Independent Float64 Moller-Trumbore oracle over the complete authored cube.
-  const point = (index: number) =>
-    [0, 1, 2].map(
-      (axis) =>
-        (transform[axis] ?? 0) * (positions[index * 3] ?? 0) +
-        (transform[axis + 4] ?? 0) * (positions[index * 3 + 1] ?? 0) +
-        (transform[axis + 8] ?? 0) * (positions[index * 3 + 2] ?? 0),
-    );
-  const sub = (a: readonly number[], b: readonly number[]) => a.map((v, i) => v - (b[i] ?? 0));
-  const cross = (a: readonly number[], b: readonly number[]) => [
-    (a[1] ?? 0) * (b[2] ?? 0) - (a[2] ?? 0) * (b[1] ?? 0),
-    (a[2] ?? 0) * (b[0] ?? 0) - (a[0] ?? 0) * (b[2] ?? 0),
-    (a[0] ?? 0) * (b[1] ?? 0) - (a[1] ?? 0) * (b[0] ?? 0),
-  ];
-  const dot = (a: readonly number[], b: readonly number[]) =>
-    a.reduce((sum, v, i) => sum + v * (b[i] ?? 0), 0);
-  let nearest = Infinity;
-  for (let i = 0; i < indices.length; i += 3) {
-    const a = point(indices[i] ?? 0),
-      e1 = sub(point(indices[i + 1] ?? 0), a),
-      e2 = sub(point(indices[i + 2] ?? 0), a);
-    const h = cross(direction, e2),
-      determinant = dot(e1, h);
-    if (Math.abs(determinant) < 1e-12) continue;
-    const s = sub(origin, a),
-      u = dot(s, h) / determinant,
-      q = cross(s, e1),
-      v = dot(direction, q) / determinant,
-      t = dot(e2, q) / determinant;
-    if (u >= 0 && v >= 0 && u + v <= 1 && t >= 0) nearest = Math.min(nearest, t);
-  }
-  return nearest;
-}
-
-async function prepareAuthoredWorld(
-  direction: number[],
-  buffer: (bytes: Uint8Array, usage?: number) => GPUBuffer,
-  device: GPUDevice,
-  dispatch: (pipeline: GPUComputePipeline, group: GPUBindGroup, count?: number) => void,
-) {
-  const d = vec3.create(direction[0] ?? 0, direction[1] ?? 0, direction[2] ?? 0),
-    axis = Math.abs(d[0] ?? 0) < 0.8 ? vec3.create(1, 0, 0) : vec3.create(0, 1, 0),
-    u = vec3.normalize(vec3.create(), vec3.cross(vec3.create(), axis, d)),
-    v = vec3.normalize(vec3.create(), vec3.cross(vec3.create(), d, u)),
-    n = vec3.negate(vec3.create(), vec3.normalize(vec3.create(), d));
-  const origin = direction.map((value) => Math.fround(-3 * value));
-  const transform = [...u, 0, ...v, 0, ...d, 0, 0, 0, 0, 1];
-  const geometry = createBoxGeometry(2, 2, 2).unwrap();
-  if (!geometry.indices) throw Error('Complete authored indexed cube required');
-  const positions = geometry.attributes.position as Float32Array;
-  const nearest = triangleNear(origin, direction, positions, geometry.indices, transform);
-  const field = (
-    await buildVisibilityDistanceField(positions, geometry.indices, {
-      voxelSize: 0.05,
-      triangleSidedness: new Uint8Array(geometry.indices.length / 3),
-    })
-  ).unwrap();
-  const packed = packGlobalSdfComposition(
-    [{ instanceId: 7, geometryId: 1, mask: 255, transform, field }],
-    {
-      origin: [-4, -4, -4],
-      dimensions: [33, 33, 33],
-      spacing: 0.25,
-      maxDistance: 4,
-      coverageDistance: 0.25,
-    },
-    { sourceEpoch: 1 },
-  ).unwrap();
-  const world = [
-    buffer(packed.data.voxels),
-    buffer(packed.data.settings, 64 | 8),
-    buffer(packed.data.instances),
-    buffer(packed.data.fields),
-    buffer(packed.data.bounds),
-  ];
-  if (!packed.sourceExpected) throw Error('Accepted producer source tuple is required');
-  const compose = await device.createComputePipelineAsync({
-    layout: 'auto',
-    compute: {
-      module: device.createShaderModule({ code: GLOBAL_SDF_COMPOSE_WGSL }),
-      entryPoint: 'main',
-    },
-  });
-  dispatch(
-    compose,
-    device.createBindGroup({
-      layout: compose.getBindGroupLayout(0),
-      entries: [world[2], world[3], world[4], world[1], world[0]].map((value, binding) => ({
-        binding,
-        resource: { buffer: value as GPUBuffer },
-      })),
-    }),
-    Math.ceil(packed.voxelCount / 64),
-  );
-  return {
-    d,
-    u,
-    v,
-    n,
-    origin,
-    transform,
-    indices: geometry.indices,
-    positions,
-    nearest,
-    field,
-    world,
-    expectedSource: packed.sourceExpected,
-  };
 }
 
 function prepareCardAtlases(
@@ -206,6 +92,70 @@ function prepareCardAtlases(
 async function prepareConsumerPipelines(
   device: GPUDevice,
   codes: Record<'world' | 'screen' | 'field', string>,
+) {
+  return Promise.all(
+    (['world', 'screen', 'field'] as const).map(async (name) => {
+      const reads =
+        name === 'world'
+          ? [0, 2, 3, 4, 5, 6]
+          : name === 'screen'
+            ? [0, 2, 3, 4, 5, 6, 8]
+            : [0, 2, 3, 4, 5, 6, 16];
+      const writes = name === 'world' ? [17] : [7],
+        uniforms =
+          name === 'world' ? [1, 9, 10, 16] : name === 'screen' ? [1, 9, 10, 19] : [1, 8, 9, 10];
+      const layout = device.createBindGroupLayout({
+        entries: [
+          ...(name === 'screen'
+            ? [17, 18].map((binding) => ({
+                binding,
+                visibility: 4,
+                texture: { sampleType: 'uint' as const },
+              }))
+            : []),
+          ...reads.map((binding) => ({
+            binding,
+            visibility: 4,
+            buffer: { type: 'read-only-storage' as const },
+          })),
+          ...writes.map((binding) => ({
+            binding,
+            visibility: 4,
+            buffer: { type: 'storage' as const },
+          })),
+          ...uniforms.map((binding) => ({
+            binding,
+            visibility: 4,
+            buffer: { type: 'uniform' as const },
+          })),
+          ...[11, 12, 13, 14].map((binding) => ({
+            binding,
+            visibility: 4,
+            texture: { sampleType: 'unfilterable-float' as const },
+          })),
+          { binding: 15, visibility: 4, texture: { sampleType: 'depth' } },
+        ],
+      });
+      const pipeline = await device.createComputePipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+        compute: {
+          module: device.createShaderModule({ code: codes[name] }),
+          entryPoint:
+            name === 'world'
+              ? 'observeWorld'
+              : name === 'screen'
+                ? 'traceWorldProbes'
+                : 'traceProbes',
+        },
+      });
+      return { name, pipeline, layout, bindings: [...reads, ...writes, ...uniforms] };
+    }),
+  );
+}
+
+function bindConsumerPipelines(
+  device: GPUDevice,
+  prepared: Awaited<ReturnType<typeof prepareConsumerPipelines>>,
   world: GPUBuffer[],
   input: {
     card: GPUBuffer;
@@ -213,6 +163,8 @@ async function prepareConsumerPipelines(
     screenRays: GPUBuffer;
     fieldRays: GPUBuffer;
     screenProbes: GPUBuffer;
+    noScreenCandidate: GPUTexture;
+    view: GPUBuffer;
     fieldUniform: GPUBuffer;
     screenFrame: GPUBuffer;
     fieldFrame: GPUBuffer;
@@ -239,43 +191,10 @@ async function prepareConsumerPipelines(
   } = input;
   const [albedo, normal, emission, f0, depth] = atlases;
   const pipelines = {} as Record<
-    keyof typeof codes,
+    'world' | 'screen' | 'field',
     { pipeline: GPUComputePipeline; group: GPUBindGroup }
   >;
-  for (const name of ['world', 'screen', 'field'] as const) {
-    const reads =
-      name === 'world'
-        ? [0, 2, 3, 4, 5, 6]
-        : name === 'screen'
-          ? [0, 2, 3, 4, 5, 6, 8]
-          : [0, 2, 3, 4, 5, 6, 16];
-    const writes = name === 'world' ? [17] : [7],
-      uniforms = name === 'world' ? [1, 9, 10, 16] : name === 'screen' ? [1, 9, 10] : [1, 8, 9, 10];
-    const layout = device.createBindGroupLayout({
-      entries: [
-        ...reads.map((binding) => ({
-          binding,
-          visibility: 4,
-          buffer: { type: 'read-only-storage' as const },
-        })),
-        ...writes.map((binding) => ({
-          binding,
-          visibility: 4,
-          buffer: { type: 'storage' as const },
-        })),
-        ...uniforms.map((binding) => ({
-          binding,
-          visibility: 4,
-          buffer: { type: 'uniform' as const },
-        })),
-        ...[11, 12, 13, 14].map((binding) => ({
-          binding,
-          visibility: 4,
-          texture: { sampleType: 'unfilterable-float' as const },
-        })),
-        { binding: 15, visibility: 4, texture: { sampleType: 'depth' } },
-      ],
-    });
+  for (const { name, pipeline, layout, bindings } of prepared) {
     const resources: Record<number, GPUBuffer> = {
       0: world[0] as GPUBuffer,
       1: world[1] as GPUBuffer,
@@ -290,23 +209,18 @@ async function prepareConsumerPipelines(
       10: settings,
       16: name === 'world' ? rayInput : fieldOrigins,
       17: observed,
+      19: input.view,
     };
-    const pipeline = await device.createComputePipelineAsync({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
-      compute: {
-        module: device.createShaderModule({ code: codes[name] }),
-        entryPoint:
-          name === 'world'
-            ? 'observeWorld'
-            : name === 'screen'
-              ? 'traceWorldProbes'
-              : 'traceProbes',
-      },
-    });
     const group = device.createBindGroup({
       layout,
       entries: [
-        ...[...reads, ...writes, ...uniforms].map((binding) => ({
+        ...(name === 'screen'
+          ? [17, 18].map((binding) => ({
+              binding,
+              resource: input.noScreenCandidate.createView(),
+            }))
+          : []),
+        ...bindings.map((binding) => ({
           binding,
           resource: { buffer: resources[binding] as GPUBuffer },
         })),
@@ -467,6 +381,35 @@ export async function runCardUnknownSupport(tagControls?: readonly number[]) {
   };
   try {
     const fieldCode = irradianceFieldKernelWgsl('global-sdf').traceProbes;
+    const codes = {
+      world: associationFault(
+        worldTraversalWgsl('global-sdf') +
+          `
+struct ExpectedFrame { payload:array<vec4u,7>, expectedSource:vec4u }
+@group(0) @binding(9) var<uniform> expectedWorld:ExpectedFrame;
+fn worldSceneExpected()->vec4u{return expectedWorld.expectedSource;}
+` +
+          DIAGNOSTIC,
+      ),
+      screen: associationFault(screenProbeWorldWgsl('global-sdf')),
+      field: associationFault(fieldCode),
+    };
+    if (tagControls) {
+      // Lower-stage producer fault injection only. Geometry, ray direction,
+      // placement and both consumers remain the complete production kernels.
+      const needle =
+        'fn worldCardRadiance(hit: Hit, projectionMargin: f32, pointSample: bool, ray: Ray) -> vec4f {';
+      for (const name of ['world', 'screen', 'field'] as const) {
+        if (codes[name].split(needle).length !== 2) throw Error('Unique Card producer required');
+        codes[name] = codes[name].replace(
+          needle,
+          `${needle}\n if(settings.w>=0x10000000u){return vec4f(0,0,0,bitcast<f32>(settings.w));}`,
+        );
+      }
+    }
+    // Native compilation can overlap the authored mesh cook and direction readback.
+    const consumerPreparation = prepareConsumerPipelines(device, codes);
+    void consumerPreparation.catch(() => undefined);
     const directionCode = `${fieldCode}
 @compute @workgroup_size(1) fn observeDirection(){probeRays[0]=ProbeRay(vec4f(0),vec4f(probeDirection(0u,0u,0u,1u),0));}`;
     const directionBuffer = buffer(new Uint8Array(32));
@@ -493,6 +436,7 @@ export async function runCardUnknownSupport(tagControls?: readonly number[]) {
       v,
       n,
       origin,
+      receiverOrigin,
       transform,
       indices,
       positions,
@@ -507,8 +451,23 @@ export async function runCardUnknownSupport(tagControls?: readonly number[]) {
       observed = buffer(new Uint8Array(64));
     const rayInput = floats([...origin, 0, ...direction, 10], 64 | 8);
     const { albedo, normal, emission, f0, depth } = prepareCardAtlases(device, textures, atlas, n);
-    const screenRays = buffer(new Uint8Array(64 * 32)),
-      screenProbes = floats([...origin, 1, 0, 0, 0, 0]);
+    const screenRays = buffer(new Uint8Array(64 * 32));
+    const probe = new Float32Array(SCREEN_PROBE_RECORD_BYTES / 4);
+    const words = new Uint32Array(probe.buffer);
+    probe.set([...receiverOrigin, 1, 0, 0, 1, 0]);
+    probe.set(receiverOrigin, 8);
+    words[11] = 1;
+    probe.set(receiverOrigin, 12);
+    words.set(expectedSource, 16);
+    words.set([1, 0, 1, 1], 20);
+    const screenProbes = buffer(new Uint8Array(probe.buffer));
+    const view = floats([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 64 | 8);
+    const noScreenCandidate = device.createTexture({
+      size: [1, 1],
+      format: 'rgba32uint',
+      usage: GPUTextureUsage.TEXTURE_BINDING,
+    });
+    textures.push(noScreenCandidate);
     const screenFrame = buffer(
       packScreenProbeFrame({
         worldSource: { traversal: 'global-sdf', expected: expectedSource },
@@ -521,6 +480,7 @@ export async function runCardUnknownSupport(tagControls?: readonly number[]) {
           adaptiveCapacity: 0,
           probeCount: 1,
         },
+        receiverRevision: 1,
         downsample: 4,
         frameIndex: 0,
         importance: 'uniform',
@@ -602,40 +562,16 @@ export async function runCardUnknownSupport(tagControls?: readonly number[]) {
       }),
     );
     const placed = Array.from(new Float32Array((await read(fieldOrigins)).buffer));
-    const codes = {
-      world: associationFault(
-        worldTraversalWgsl('global-sdf') +
-          `
-struct ExpectedFrame { payload:array<vec4u,7>, expectedSource:vec4u }
-@group(0) @binding(9) var<uniform> expectedWorld:ExpectedFrame;
-fn worldSceneExpected()->vec4u{return expectedWorld.expectedSource;}
-` +
-          DIAGNOSTIC,
-      ),
-      screen: associationFault(screenProbeWorldWgsl('global-sdf')),
-      field: associationFault(fieldCode),
-    };
-    if (tagControls) {
-      // Lower-stage producer fault injection only. Geometry, ray direction,
-      // placement and both consumers remain the complete production kernels.
-      const needle =
-        'fn worldCardRadiance(hit: Hit, projectionMargin: f32, pointSample: bool, ray: Ray) -> vec4f {';
-      for (const name of ['world', 'screen', 'field'] as const) {
-        if (codes[name].split(needle).length !== 2) throw Error('Unique Card producer required');
-        codes[name] = codes[name].replace(
-          needle,
-          `${needle}\n if(settings.w>=0x10000000u){return vec4f(0,0,0,bitcast<f32>(settings.w));}`,
-        );
-      }
-    }
-    const pipelines = await prepareConsumerPipelines(
+    const pipelines = bindConsumerPipelines(
       device,
-      codes,
+      await consumerPreparation,
       world,
       {
         card,
         lit,
         screenRays,
+        noScreenCandidate,
+        view,
         fieldRays,
         screenProbes,
         fieldUniform,
@@ -648,7 +584,6 @@ fn worldSceneExpected()->vec4u{return expectedWorld.expectedSource;}
       },
       [albedo, normal, emission, f0, depth],
     );
-    const rows = [];
     const ordinaryModes = [
       'mapped-black',
       'mapped-color',
@@ -663,43 +598,49 @@ fn worldSceneExpected()->vec4u{return expectedWorld.expectedSource;}
     const cases = tagControls
       ? tagControls.map((bits) => ({ pending: 0, mode: `producer-tag-${bits.toString(16)}`, bits }))
       : [0, 1].flatMap((pending) => ordinaryModes.map((mode) => ({ pending, mode, bits: 0 })));
-    for (const { pending, mode, bits } of cases) {
-      const flag = writeCaseInputs(
-        device,
-        { card, lit, settings, screenRays },
-        mode,
-        pending,
-        bits,
-        direction,
-        d,
-        u,
-        v,
-        n,
-      );
-      for (const name of ['world', 'screen', 'field'] as const)
-        dispatch(pipelines[name].pipeline, pipelines[name].group);
-      const observedBytes = await read(observed);
-      const worldData = Array.from(new Float32Array(observedBytes.buffer)),
-        screenBytes = await read(screenRays),
-        fieldData = Array.from(new Float32Array((await read(fieldRays)).buffer));
-      rows.push({
-        mode,
-        pending,
-        associationFailureInjection: flag,
-        cardProducerTagInjection: bits,
-        worldTagBits: new DataView(observedBytes.buffer).getUint32(8, true),
-        expectedSupported: tagControls
-          ? bits === 0x40000000
-          : mode === 'mapped-black' || mode === 'mapped-color',
-        world: worldData,
-        screen: {
-          state: (new DataView(screenBytes.buffer).getUint32(12, true) >>> 12) & 7,
-          rgb: Array.from(new Float32Array(screenBytes.buffer).slice(4, 7)),
-          distance: new DataView(screenBytes.buffer).getFloat32(28, true),
-        },
-        field: fieldData,
-      });
-    }
+    // Queue every row's dispatches and copies in order. The private staging
+    // buffers preserve all three outputs before the next row changes inputs.
+    const rows = await Promise.all(
+      cases.map(async ({ pending, mode, bits }) => {
+        const flag = writeCaseInputs(
+          device,
+          { card, lit, settings, screenRays },
+          mode,
+          pending,
+          bits,
+          direction,
+          d,
+          u,
+          v,
+          n,
+        );
+        for (const name of ['world', 'screen', 'field'] as const)
+          dispatch(pipelines[name].pipeline, pipelines[name].group);
+        const [observedBytes, screenBytes, fieldBytes] = await Promise.all([
+          read(observed),
+          read(screenRays),
+          read(fieldRays),
+        ]);
+        const worldData = Array.from(new Float32Array(observedBytes.buffer));
+        return {
+          mode,
+          pending,
+          associationFailureInjection: flag,
+          cardProducerTagInjection: bits,
+          worldTagBits: new DataView(observedBytes.buffer).getUint32(8, true),
+          expectedSupported: tagControls
+            ? bits === 0x40000000
+            : mode === 'mapped-black' || mode === 'mapped-color',
+          world: worldData,
+          screen: {
+            state: (new DataView(screenBytes.buffer).getUint32(12, true) >>> 12) & 7,
+            rgb: Array.from(new Float32Array(screenBytes.buffer).slice(4, 7)),
+            distance: new DataView(screenBytes.buffer).getFloat32(28, true),
+          },
+          field: Array.from(new Float32Array(fieldBytes.buffer)),
+        };
+      }),
+    );
     await device.queue.onSubmittedWorkDone();
     const result = {
       scope: tagControls

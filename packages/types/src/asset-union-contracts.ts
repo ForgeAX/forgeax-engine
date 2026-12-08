@@ -1,5 +1,4 @@
-import type { TextureGeneratorAsset } from './texture/generator.js';
-import type { GpuTextureAsset } from './texture/gpu-asset.js';
+import type { GpuTextureAsset, TextureGeneratorAsset } from './texture/generator.js';
 // Asset union and tileset contracts.
 
 import type { AnimationClip, AnimationGraph } from './animation-contracts.js';
@@ -14,6 +13,7 @@ import type { EquirectAsset, MeshAsset, SamplerAsset } from './mesh-contracts.js
 import type { NavigationMeshAsset } from './navigation.js';
 import type { PluginAsset } from './plugin-asset.js';
 import type { SceneAsset } from './scene-contracts.js';
+import type { SubsurfaceProfileAsset } from './subsurface-profile.js';
 import type { TerrainAsset } from './terrain.js';
 import type { TextureAsset } from './texture/asset.js';
 import type { ParticleEffectAsset } from './vfx.js';
@@ -183,6 +183,8 @@ export type Asset =
   | MaterialAsset
   | SceneAsset
   | SkeletonAsset
+  | import('./core-contracts.js').ClothAsset
+  | import('./core-contracts.js').SoftBodyAsset
   | SkinAsset
   | AnimationClip
   // === 1 new variant (feat-20260713-animation-state-machine-plugin M2 / w13) ===
@@ -191,6 +193,7 @@ export type Asset =
   // fields (OOS-1..4).
   | AnimationGraph
   | AudioClipAsset
+  | SubsurfaceProfileAsset
   | IesProfileAsset
   | FontAsset
   | RenderPipelineAsset

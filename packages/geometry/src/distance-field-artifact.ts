@@ -3,7 +3,9 @@ import {
   type MeshDistanceFieldSurface,
   ok,
   type Result,
+  sha256Async,
 } from '@forgeax/engine-types';
+import { hasDistinctF32Centers } from './deformation-math';
 import {
   type DistanceFieldError,
   distanceFieldFailure,
@@ -137,23 +139,10 @@ export function validateMeshDistanceField(
       )
     )
       return distanceFieldFailure('invalid visibility bounds, band or source policy');
-    for (const axis of [0, 1, 2] as const) {
-      let previous = -Infinity;
-      for (let i = 0; i < field.dimensions[axis]; i++) {
-        const center = Math.fround(field.origin[axis] + Math.fround(i * field.spacing));
-        if (!Number.isFinite(center) || center <= previous)
-          return distanceFieldFailure('visibility samples must have distinct finite f32 centers');
-        previous = center;
-      }
-    }
+    const centerError = hasDistinctF32Centers(field.origin, field.dimensions, field.spacing);
+    if (centerError !== undefined) return distanceFieldFailure(centerError);
   }
   return ok(undefined);
-}
-async function digest(bytes: Uint8Array): Promise<string> {
-  return Array.from(
-    new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(bytes))),
-    (b) => b.toString(16).padStart(2, '0'),
-  ).join('');
 }
 /** Shared source-byte gate for codec and direct attachment publication. */
 export async function validateDistanceFieldSourceIdentity(
@@ -221,7 +210,7 @@ export async function encodeMeshDistanceField(
   new DataView(bytes.buffer).setUint32(0, header.length, true);
   bytes.set(header, 4);
   bytes.set(samples, start);
-  bytes.set(new TextEncoder().encode(await digest(bytes.subarray(0, -64))), bytes.length - 64);
+  bytes.set(new TextEncoder().encode(await sha256Async(bytes.subarray(0, -64))), bytes.length - 64);
   return ok(bytes);
 }
 
@@ -265,7 +254,9 @@ export async function decodeMeshDistanceField(
   try {
     if (bytes.byteLength < 80 || bytes.byteLength > 16 + 4096 + MAX_DISTANCE_FIELD_BYTES + 64)
       return distanceFieldFailure('invalid artifact byte length');
-    if ((await digest(bytes.subarray(0, -64))) !== new TextDecoder().decode(bytes.subarray(-64)))
+    if (
+      (await sha256Async(bytes.subarray(0, -64))) !== new TextDecoder().decode(bytes.subarray(-64))
+    )
       return distanceFieldFailure('distance-field artifact digest mismatch');
     const headerLength = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
       0,

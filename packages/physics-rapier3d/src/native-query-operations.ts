@@ -1,733 +1,399 @@
 import { Entity, type EntityHandle, FixedTime, type World } from '@forgeax/engine-ecs';
-import { type Vec3, vec3 } from '@forgeax/engine-math';
+import { quat, type Vec3, vec3 } from '@forgeax/engine-math';
 import {
-  CharacterController,
-  type CharacterSynchronization,
-  ColliderShapeValue,
-  type ColliderSnapshot,
-  colliderShapeFromF32,
-  type DerivedPhysicsCandidateInput,
   DerivedPhysicsError,
   finitePhysicsVector,
-  type NativePhysicsStepTiming,
   type PhysicsBodyDynamics,
   type PhysicsBodyObbQuery,
+  type PhysicsColliderPrimitive,
   type PhysicsColliderPrimitives,
-  type PhysicsContactObservation,
-  type PhysicsFixedError,
+  PhysicsFixedError,
+  type PhysicsQuaternion,
+  PhysicsQueryError,
+  type PhysicsQueryFailure,
   type PhysicsSensorOverlap,
   type PhysicsSensorOverlaps,
   type PhysicsSweepError,
+  type PhysicsSweepQuery,
   type PhysicsVector,
   type RaycastHit,
   type RaycastOptions,
-  RigidBody,
-  RigidBodyTypeValue,
+  type ShapeSweepContact,
+  type ShapeSweepQuery,
+  type ShapeSweepResult,
   type SphereSweepHit,
+  type SphereSweepQuery,
+  type SphereSweepResult,
+  type SweepShape,
+  unitPhysicsQuaternion,
+  validateShapeSweepQuery,
+  validateSphereSweepQuery,
 } from '@forgeax/engine-physics';
-import { err, ok, type Result, type RigidBodyType } from '@forgeax/engine-types';
-import type { ColliderDesc, Collider as RapierCollider } from '../pkg/rapier.mjs';
-import { characterSynchronizationSource } from './character-motion.js';
-import {
-  aggregateColliderCount,
-  intersectsBodyObb,
-  readColliderPrimitives,
-  validBodyObbQuery,
-} from './collider-primitives.js';
-import { retainedDerivedGeometryCurrent } from './derived-body-type.js';
-import {
-  type DerivedBodyRecord,
-  type DerivedBodySource,
-  type DerivedCandidateRecord,
-  derivedShapeHandles,
-} from './derived-candidate-records.js';
+import { err, ok, type Result } from '@forgeax/engine-types';
 import type {
-  IsolatedPair,
-  Rapier3DCollisionEvent,
-  RapierEventQueue,
-  RapierRigidBody,
-  RapierWorld,
-} from './physics-entity-records.js';
+  Ball,
+  Capsule,
+  Compound,
+  ConvexPolyhedron,
+  Cuboid,
+  Cylinder,
+  Collider as RapierCollider,
+  RigidBody,
+  RoundCuboid,
+  Shape,
+  ShapeType,
+} from '../pkg/rapier.mjs';
+import type { DerivedCandidateRecord } from './derived-candidate-records.js';
 import {
-  hasZeroColliderScale,
-  type PhysicsSyncDescriptor,
-  type PhysicsSyncState,
-  type PhysicsTransform3D,
-} from './physics-sync-descriptor.js';
-import type { SharedCollisionGeometry } from './shared-collision-geometry.js';
-import type { SourceOwnedTypeRejection } from './source-owned-shape.js';
+  castNativeRay,
+  fromRapierQuat,
+  fromRapierVec3,
+  groupsMatchMask,
+  isFiniteVec3,
+  isValidU32Mask,
+  type PhysicsEntityRecord,
+  type RapierRigidBody,
+  type RapierWorld,
+  readBodyDynamics,
+  rotateVecByQuat,
+  toRapierQuat,
+  toRapierVec3,
+} from './physics-entity-records.js';
+import type { PhysicsSyncState } from './physics-sync-descriptor.js';
 import type { Rapier3DModule } from './wasm-loader.js';
 
-export function runPublishNativeStepTiming(
-  nativeStepTimingEnabled: boolean,
-  nativeStepTimingListeners: Set<
-    (timing: import('@forgeax/engine-physics').NativePhysicsStepTiming) => void
-  >,
-  readRaw: () => RapierWorld,
-  readSyncState: () => PhysicsSyncState | undefined,
-  readFixedStep: () => number,
-  deltaSeconds: number,
-  nativeStepIndex: number,
-): void {
-  if (!nativeStepTimingEnabled || nativeStepTimingListeners.size === 0) return;
-  const raw = readRaw();
-  let timing: NativePhysicsStepTiming;
-  try {
-    timing = Object.freeze({
-      nativeStepIndex,
-      fixedStep: readSyncState()?.world.getResource(FixedTime).tick ?? readFixedStep() + 1,
-      deltaSeconds,
-      timingMs: Object.freeze({
-        step: raw.timingStep(),
-        userChanges: raw.timingUserChanges(),
-        islandConstruction: raw.timingIslandConstruction(),
-        broadPhase: raw.timingBroadPhase(),
-        narrowPhase: raw.timingNarrowPhase(),
-        collisionDetection: raw.timingCollisionDetection(),
-        solver: raw.timingSolver(),
-        velocityAssembly: raw.timingVelocityAssembly(),
-        velocityResolution: raw.timingVelocityResolution(),
-        velocityUpdate: raw.timingVelocityUpdate(),
-        velocityWriteback: raw.timingVelocityWriteback(),
-        ccd: raw.timingCcd(),
-        ccdToiComputation: raw.timingCcdToiComputation(),
-        ccdBroadPhase: raw.timingCcdBroadPhase(),
-        ccdNarrowPhase: raw.timingCcdNarrowPhase(),
-        ccdSolver: raw.timingCcdSolver(),
-      }),
-    });
-  } catch {
-    // A broken diagnostic getter cannot turn an already successful native step into failure.
-    return;
+type Geometry = Pick<
+  PhysicsColliderPrimitives['elements'][number],
+  'positionM' | 'rotation' | 'shape' | 'elementIndex'
+>;
+type ShapeBounds = Readonly<{ shape: PhysicsColliderPrimitive; center: PhysicsVector }>;
+const ZERO = Object.freeze([0, 0, 0]) as PhysicsVector;
+const IDENTITY_ROT = [0, 0, 0, 1] as const;
+const aggregateTypeSets = new WeakMap<typeof ShapeType, Set<ShapeType>>();
+
+function aggregateShape(type: ShapeType, types: typeof ShapeType): boolean {
+  let set = aggregateTypeSets.get(types);
+  if (set === undefined) {
+    set = new Set([
+      types.Ball,
+      types.Cuboid,
+      types.Capsule,
+      types.ConvexPolyhedron,
+      types.Cylinder,
+      types.Cone,
+      types.RoundCuboid,
+      types.RoundCylinder,
+      types.RoundCone,
+      types.RoundConvexPolyhedron,
+    ]);
+    aggregateTypeSets.set(types, set);
   }
-  const listeners = [...nativeStepTimingListeners];
-  for (const listener of listeners) {
-    try {
-      listener(timing);
-    } catch {
-      // Diagnostics must never fail or poison an otherwise completed solve.
-    }
-  }
+  return set.has(type);
 }
 
-export function runPreparePairIsolation(
-  readWorldIdentity: () => World | undefined,
-  isolatedPairs: Map<string, import('./physics-entity-records.js').IsolatedPair>,
-  readBackendGeneration: () => number,
-  entityMap: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
-  retireIsolatedPair: (key: string, pair: IsolatedPair) => void,
-  dirtyPairPolicies: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
-  readRaw: () => RapierWorld,
-  bodyColliders: (body: RapierRigidBody) => RapierWorld[],
-  syncIsolationCollider: (collider: RapierCollider, entity: number) => void,
-  refreshContacts: boolean,
-): void {
-  const world = readWorldIdentity();
-  for (const [key, pair] of isolatedPairs) {
-    if (
-      pair.input.worldIdentity !== world ||
-      pair.generation !== readBackendGeneration() ||
-      entityMap.get(pair.input.entityA) !== pair.bodyA ||
-      entityMap.get(pair.input.entityB) !== pair.bodyB ||
-      world === undefined ||
-      !world.hasComponent(pair.input.entityA as EntityHandle, Entity) ||
-      !world.hasComponent(pair.input.entityB as EntityHandle, Entity)
-    )
-      retireIsolatedPair(key, pair);
-  }
-  if (!refreshContacts) return;
-  for (const [entity, record] of dirtyPairPolicies) {
-    if (entityMap.get(entity) !== record) {
-      dirtyPairPolicies.delete(entity);
-      continue;
-    }
-    const body = readRaw().getRigidBody(record.bodyHandle);
-    if (body === undefined || body === null) continue;
-    for (const collider of bodyColliders(body)) {
-      syncIsolationCollider(collider, entity);
-      if (collider.isEnabled()) {
-        // Mark position dirty without changing geometry or authored groups.
-        // Rapier reruns narrow-phase filters for this collider on the next step.
-        collider.setTranslation(collider.translation());
-      }
-    }
-    body.wakeUp();
-    if (dirtyPairPolicies.get(entity) === record) dirtyPairPolicies.delete(entity);
-  }
-}
+const boxBounds = (
+  halfExtentsM: readonly [number, number, number],
+  representation: 'native' | 'bounds' = 'bounds',
+  center: PhysicsVector = ZERO,
+): ShapeBounds => ({ center, shape: { kind: 'box', halfExtentsM, representation } });
 
-export function runRaycast(
-  assertCommittedReadable: (operation: string) => void,
-  recoveryBlocked: () => boolean,
-  rapierModule: Rapier3DModule,
-  readRaw: () => RapierWorld,
-  origin: Vec3,
-  direction: Vec3,
-  maxDist: number,
-  filterMask?: number,
-  options?: RaycastOptions,
-): RaycastHit | undefined {
-  assertCommittedReadable('raycast');
-  if (recoveryBlocked()) {
-    throw new DerivedPhysicsError(
-      'derived-recovery-invalid',
-      'raycasts observe a complete healthy physics state',
-      'rebuild the PhysicsWorld before querying after an unrecoverable admission',
-      {},
-    );
-  }
-  const excluded = options?.excludeEntities ? new Set(options.excludeEntities) : undefined;
-  const RAPIER = rapierModule;
-  // biome-ignore lint/suspicious/noExplicitAny: Rapier Ray constructor comes from a namespace module
-  const RayCtor = (RAPIER as any).Ray as new (
-    origin: { x: number; y: number; z: number },
-    dir: { x: number; y: number; z: number },
-  ) => { pointAt(t: number): { x: number; y: number; z: number } };
-  const ray = new RayCtor(
-    { x: origin[0] ?? 0, y: origin[1] ?? 0, z: origin[2] ?? 0 },
-    { x: direction[0] ?? 0, y: direction[1] ?? 0, z: direction[2] ?? 0 },
-  );
-  // biome-ignore lint/suspicious/noExplicitAny: Rapier World castRayAndGetNormal
-  const hit = (readRaw() as any).castRayAndGetNormal(
-    ray,
-    maxDist,
-    true,
-    undefined,
-    filterMask,
-    undefined,
-    undefined,
-    excluded
-      ? (collider: RapierCollider) => {
-          const parent = collider.parent();
-          return parent === null || !excluded.has(parent.userData as number);
-        }
-      : undefined,
-  ) as {
-    collider: { parent(): { userData: number } | null };
-    timeOfImpact: number;
-    normal: { x: number; y: number; z: number };
-  } | null;
-
-  if (hit === null) return undefined;
-
-  const point = ray.pointAt(hit.timeOfImpact);
-  // `hit.collider.parent()` already returns the owning RigidBody OBJECT (compat
-  // build), whose userData holds the ECS entity — read it directly, mirroring
-  // `colliderHandleToEntity` (the proven CollidingEntities path). The prior code
-  // treated the object as a body HANDLE and re-resolved it via `bodies.get(...)`,
-  // which returned a DIFFERENT body → raycast reported the wrong entity.
-  const colliderParentBody = hit.collider.parent();
-  const entity = colliderParentBody !== null ? colliderParentBody.userData : 0;
-
-  return {
-    entity,
-    point: vec3.create(point.x, point.y, point.z),
-    normal: vec3.create(hit.normal.x, hit.normal.y, hit.normal.z),
-    timeOfImpact: hit.timeOfImpact,
-  };
-}
-
-export function runSweepSphereAll(
-  readDisposed: () => boolean,
-  recoveryBlocked: () => boolean,
-  readNativeExecuting: () => boolean,
-  readSolverPending: () => boolean,
-  readActiveDerivedAdmission: () => DerivedCandidateRecord | undefined,
-  rapierModule: Rapier3DModule,
-  readRaw: () => RapierWorld,
-  startM: Vec3,
-  endM: Vec3,
-  radiusM: number,
-  filterMask?: number,
-): Result<readonly SphereSweepHit[], PhysicsSweepError> {
-  const invalid = (field: string, actual?: unknown): Result<never, PhysicsSweepError> =>
-    err({
-      code: 'sweep-input-invalid',
-      expected:
-        'finite 3D sphere endpoints, positive radius in meters and an unsigned packed collision mask',
-      hint: 'repair the named sphere sweep input and retry',
-      detail: { field, actual },
-    });
-  const startX = startM[0];
-  const startY = startM[1];
-  const startZ = startM[2];
-  const endX = endM[0];
-  const endY = endM[1];
-  const endZ = endM[2];
-  if (
-    startM.length !== 3 ||
-    startX === undefined ||
-    startY === undefined ||
-    startZ === undefined ||
-    ![startX, startY, startZ].every(Number.isFinite)
-  )
-    return invalid('startM', Array.from(startM));
-  if (
-    endM.length !== 3 ||
-    endX === undefined ||
-    endY === undefined ||
-    endZ === undefined ||
-    ![endX, endY, endZ].every(Number.isFinite)
-  )
-    return invalid('endM', Array.from(endM));
-  if (!Number.isFinite(radiusM) || radiusM <= 0) return invalid('radiusM', radiusM);
-  if (
-    filterMask !== undefined &&
-    (!Number.isInteger(filterMask) || filterMask < 0 || filterMask > 0xffff_ffff)
-  )
-    return invalid('filterMask', filterMask);
-  const refuseUnavailableSweep = (): Result<never, PhysicsSweepError> | undefined => {
-    if (
-      readDisposed() ||
-      recoveryBlocked() ||
-      (readNativeExecuting() && !readSolverPending()) ||
-      readActiveDerivedAdmission() !== undefined
-    )
-      return err({
-        code: 'sweep-unavailable',
-        expected: 'a complete healthy physics state outside native execution and admission',
-        hint: 'query after physics synchronization or rebuild a recovery-blocked PhysicsWorld',
-        detail: { field: 'physicsState' },
-      });
-    return undefined;
-  };
-  const unavailableSweep = refuseUnavailableSweep();
-  if (unavailableSweep !== undefined) return unavailableSweep;
-  const sphere = new rapierModule.Ball(radiusM);
-  const velocity = { x: endX - startX, y: endY - startY, z: endZ - startZ };
-  const origin = { x: startX, y: startY, z: startZ };
-  const rotation = { x: 0, y: 0, z: 0, w: 1 };
-  const center = { x: (startX + endX) * 0.5, y: (startY + endY) * 0.5, z: (startZ + endZ) * 0.5 };
-  const halfExtents = {
-    x: Math.abs(velocity.x) * 0.5 + radiusM,
-    y: Math.abs(velocity.y) * 0.5 + radiusM,
-    z: Math.abs(velocity.z) * 0.5 + radiusM,
-  };
-  const hits: SphereSweepHit[] = [];
-  // The swept sphere AABB includes starting overlaps and every linear TOI.
-  readRaw().collidersWithAabbIntersectingAabb(center, halfExtents, (collider: RapierCollider) => {
-    if (!collider.isEnabled()) return true;
-    const groups = collider.collisionGroups() >>> 0;
-    if (
-      filterMask !== undefined &&
-      (((groups >>> 16) & filterMask & 0xffff) === 0 ||
-        ((filterMask >>> 16) & groups & 0xffff) === 0)
-    )
-      return true;
-    const parent = collider.parent();
-    if (parent === null || typeof parent.userData !== 'number') return true;
-    const hit = collider.castShape(
-      { x: 0, y: 0, z: 0 },
-      sphere,
-      origin,
-      rotation,
-      velocity,
-      0,
-      1,
-      true,
-    );
-    if (hit === null) {
-      // A stationary contained shape may have no cast TOI; native contact still
-      // provides the exact starting overlap and world-space witness.
-      const contact = collider.contactShape(sphere, origin, rotation, 0);
-      if (contact !== null && contact.distance <= 0) {
-        hits.push(
-          Object.freeze({
-            entity: parent.userData,
-            colliderId: collider.handle,
-            timeOfImpact: 0,
-            point: vec3.create(contact.point1.x, contact.point1.y, contact.point1.z),
-            normal: vec3.create(contact.normal1.x, contact.normal1.y, contact.normal1.z),
-            initialOverlap: true,
-          }),
-        );
-      }
-      return true;
-    }
-    const toi = Math.min(1, Math.max(0, hit.time_of_impact));
-    const q = collider.rotation();
-    const rotate = (value: { x: number; y: number; z: number }) => {
-      const tx = 2 * (q.y * value.z - q.z * value.y);
-      const ty = 2 * (q.z * value.x - q.x * value.z);
-      const tz = 2 * (q.x * value.y - q.y * value.x);
-      return {
-        x: value.x + q.w * tx + q.y * tz - q.z * ty,
-        y: value.y + q.w * ty + q.z * tx - q.x * tz,
-        z: value.z + q.w * tz + q.x * ty - q.y * tx,
-      };
-    };
-    const normal = rotate(hit.normal1);
-    const witness = rotate(hit.witness1);
-    const translation = collider.translation();
-    hits.push(
-      Object.freeze({
-        entity: parent.userData,
-        colliderId: collider.handle,
-        timeOfImpact: toi,
-        point: vec3.create(
-          witness.x + translation.x,
-          witness.y + translation.y,
-          witness.z + translation.z,
+function aggregateParts(collider: RapierCollider, types: typeof ShapeType) {
+  const type = collider.shapeType();
+  if (type !== types.Compound && !aggregateShape(type, types)) return [];
+  if (type === types.ConvexPolyhedron || type === types.RoundConvexPolyhedron)
+    return [
+      {
+        bounds: convexBounds(
+          collider.vertices(),
+          type === types.RoundConvexPolyhedron ? collider.roundRadius() : 0,
         ),
-        normal: vec3.create(normal.x, normal.y, normal.z),
-        initialOverlap: toi === 0,
-      }),
+        index: 0,
+        position: ZERO,
+        rotation: IDENTITY_ROT,
+      },
+    ];
+  // Dimension edits update native geometry without invalidating Rapier's JS shape cache.
+  collider.clearShapeCache();
+  const root = collider.shape;
+  if (type !== types.Compound)
+    return [
+      { bounds: primitiveBounds(root, types), index: 0, position: ZERO, rotation: IDENTITY_ROT },
+    ];
+  const compound = root as Compound;
+  return compound.shapes.flatMap((shape, index) => {
+    if (!aggregateShape(shape.type, types)) return [];
+    const position = compound.positions[index],
+      rotation = compound.rotations[index];
+    if (position === undefined || rotation === undefined)
+      throw new Error('Rapier compound child geometry requires its matching native pose');
+    return [
+      {
+        bounds: primitiveBounds(shape, types),
+        index,
+        position: fromRapierVec3(position),
+        rotation: fromRapierQuat(rotation),
+      },
+    ];
+  });
+}
+
+function aggregateColliderCount(collider: RapierCollider, types: typeof ShapeType): number {
+  const type = collider.shapeType();
+  if (type !== types.Compound) return aggregateShape(type, types) ? 1 : 0;
+  collider.clearShapeCache();
+  return (collider.shape as Compound).shapes.reduce(
+    (count, shape) => count + (aggregateShape(shape.type, types) ? 1 : 0),
+    0,
+  );
+}
+
+function validBodyObbQuery(input: PhysicsBodyObbQuery): boolean {
+  const bounds = input.emptyAggregateLocalBounds;
+  const extents = (v: PhysicsVector) => finitePhysicsVector(v, 3) && v.every((value) => value >= 0);
+  return (
+    finitePhysicsVector(input.positionM, 3) &&
+    unitPhysicsQuaternion(input.rotation) &&
+    extents(input.fullExtentsM) &&
+    (bounds === undefined ||
+      (finitePhysicsVector(bounds.centerM, 3) && extents(bounds.halfExtentsM)))
+  );
+}
+
+function intersectsBodyObb(
+  module: Rapier3DModule,
+  body: RigidBody,
+  colliders: readonly RapierCollider[],
+  scale: PhysicsVector,
+  input: PhysicsBodyObbQuery,
+): boolean {
+  if (!body.isEnabled()) return false;
+  const query = new module.Cuboid(
+    input.fullExtentsM[0] / 2,
+    input.fullExtentsM[1] / 2,
+    input.fullExtentsM[2] / 2,
+  );
+  const position = toRapierVec3(input.positionM),
+    rotation = toRapierQuat(input.rotation);
+  if (colliders.some((collider) => aggregateColliderCount(collider, module.ShapeType) > 0))
+    return colliders.some(
+      (collider) => collider.isEnabled() && collider.intersectsShape(query, position, rotation),
     );
+  const bounds = input.emptyAggregateLocalBounds;
+  if (bounds === undefined) return false;
+  const bodyRotation = body.rotation(),
+    bodyPosition = body.translation();
+  const center = quat.transformVec3(vec3.create(), fromRapierQuat(bodyRotation), [
+    bounds.centerM[0] * scale[0],
+    bounds.centerM[1] * scale[1],
+    bounds.centerM[2] * scale[2],
+  ]);
+  return new module.Cuboid(
+    bounds.halfExtentsM[0] * scale[0],
+    bounds.halfExtentsM[1] * scale[1],
+    bounds.halfExtentsM[2] * scale[2],
+  ).intersectsShape(
+    {
+      x: bodyPosition.x + (center[0] as number),
+      y: bodyPosition.y + (center[1] as number),
+      z: bodyPosition.z + (center[2] as number),
+    },
+    bodyRotation,
+    query,
+    position,
+    rotation,
+  );
+}
+
+function convexBounds(points: Float32Array, borderRadius = 0): ShapeBounds | undefined {
+  if (points.length < 3 || points.length % 3 !== 0) return undefined;
+  const low: [number, number, number] = [Infinity, Infinity, Infinity],
+    high: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < points.length; i++) {
+    const axis = (i % 3) as 0 | 1 | 2;
+    const value = points[i] as number;
+    if (value < low[axis]) low[axis] = value;
+    if (value > high[axis]) high[axis] = value;
+  }
+  return boxBounds(
+    [
+      (high[0] - low[0]) / 2 + borderRadius,
+      (high[1] - low[1]) / 2 + borderRadius,
+      (high[2] - low[2]) / 2 + borderRadius,
+    ],
+    'bounds',
+    [(low[0] + high[0]) / 2, (low[1] + high[1]) / 2, (low[2] + high[2]) / 2],
+  );
+}
+
+function primitiveBounds(source: Shape, types: typeof ShapeType): ShapeBounds | undefined {
+  const border = 'borderRadius' in source ? (source.borderRadius as number) : 0;
+  if (source.type === types.Ball)
+    return { center: ZERO, shape: { kind: 'sphere', radiusM: (source as Ball).radius } };
+  if (source.type === types.Capsule) {
+    const c = source as Capsule;
+    return {
+      center: ZERO,
+      shape: { kind: 'capsule', radiusM: c.radius, halfHeightM: c.halfHeight },
+    };
+  }
+  if (source.type === types.Cuboid || source.type === types.RoundCuboid) {
+    const h = (source as Cuboid | RoundCuboid).halfExtents;
+    return boxBounds(
+      [h.x + border, h.y + border, h.z + border],
+      source.type === types.Cuboid ? 'native' : 'bounds',
+    );
+  }
+  if (
+    source.type === types.Cylinder ||
+    source.type === types.Cone ||
+    source.type === types.RoundCylinder ||
+    source.type === types.RoundCone
+  ) {
+    const c = source as Cylinder;
+    return boxBounds([c.radius + border, c.halfHeight + border, c.radius + border]);
+  }
+  return convexBounds((source as ConvexPolyhedron).vertices, border);
+}
+
+function readColliderPrimitives(
+  collider: RapierCollider,
+  types: typeof ShapeType,
+): readonly Geometry[] | undefined {
+  const position = collider.translation(),
+    rotation = fromRapierQuat(collider.rotation());
+  const result: Geometry[] = [];
+  for (const part of aggregateParts(collider, types)) {
+    const bounds = part.bounds;
+    if (!bounds) return undefined;
+    const shape = bounds.shape;
+    const dims =
+      shape.kind === 'box'
+        ? shape.halfExtentsM
+        : shape.kind === 'sphere'
+          ? [shape.radiusM]
+          : [shape.radiusM, shape.halfHeightM];
+    if (!finitePhysicsVector(bounds.center, 3) || !dims.every((v) => Number.isFinite(v) && v >= 0))
+      return undefined;
+    const localCenter = quat.transformVec3(vec3.create(), part.rotation, bounds.center);
+    const offset = quat.transformVec3(vec3.create(), rotation, [
+      part.position[0] + (localCenter[0] as number),
+      part.position[1] + (localCenter[1] as number),
+      part.position[2] + (localCenter[2] as number),
+    ]);
+    const q = quat.multiply(quat.create(), rotation, part.rotation);
+    if (shape.kind === 'box') Object.freeze(shape.halfExtentsM);
+    result.push({
+      elementIndex: part.index,
+      positionM: Object.freeze([
+        position.x + (offset[0] as number),
+        position.y + (offset[1] as number),
+        position.z + (offset[2] as number),
+      ]),
+      rotation: Object.freeze([q[0] as number, q[1] as number, q[2] as number, q[3] as number]),
+      shape: Object.freeze(shape),
+    });
+  }
+  return result;
+}
+
+const queryFailed = (reason: string) => new PhysicsQueryError('physics-query-failed', { reason });
+
+function createQueryShape(rapier: Rapier3DModule, geometry: SweepShape) {
+  switch (geometry.kind) {
+    case 'sphere':
+      return new rapier.Ball(geometry.radius);
+    case 'cuboid':
+      return new rapier.Cuboid(...geometry.halfExtents);
+    case 'capsule':
+      return new rapier.Capsule(geometry.halfHeight, geometry.radius);
+    case 'cylinder':
+      return new rapier.Cylinder(geometry.halfHeight, geometry.radius);
+  }
+}
+
+function readContactPair(
+  p: { x: number; y: number; z: number },
+  n: { x: number; y: number; z: number },
+): readonly [PhysicsVector, PhysicsVector] | undefined {
+  const point: PhysicsVector = [p.x, p.y, p.z],
+    normal: PhysicsVector = [n.x, n.y, n.z];
+  return finitePhysicsVector(point, 3) && finitePhysicsVector(normal, 3)
+    ? [point, normal]
+    : undefined;
+}
+
+function collectImpactOverlaps(
+  shape: ReturnType<typeof createQueryShape>,
+  position: { x: number; y: number; z: number },
+  rotation: { x: number; y: number; z: number; w: number },
+  maxHits: number,
+  hits: ShapeSweepContact[],
+  visitIntersections: (cb: (collider: RapierCollider) => boolean) => void,
+  entityOf: (collider: RapierCollider) => number | undefined,
+  recordHit: (entity: number, evidence: readonly [PhysicsVector, PhysicsVector]) => void,
+): { truncated: boolean; failure?: PhysicsQueryFailure } {
+  let truncated = false;
+  let failure: PhysicsQueryFailure | undefined;
+  visitIntersections((collider) => {
+    const entity = entityOf(collider);
+    if (entity === undefined) return true;
+    if (hits.length === maxHits) {
+      truncated = true;
+      return false;
+    }
+    const contact = collider.contactShape(shape, position, rotation, 0);
+    const evidence =
+      contact === null ? undefined : readContactPair(contact.point1, contact.normal1);
+    if (evidence === undefined) {
+      failure = queryFailed(
+        contact === null
+          ? 'native overlap lacks target contact evidence'
+          : 'native overlap returned invalid contact evidence',
+      );
+      return false;
+    }
+    recordHit(entity, evidence);
     return true;
   });
-  hits.sort((a, b) => a.timeOfImpact - b.timeOfImpact || a.colliderId - b.colliderId);
-  return ok(Object.freeze(hits));
+  return failure === undefined ? { truncated } : { truncated, failure };
 }
 
-export function runSynchronizeCharacter(
-  assertActive: (operation: string) => void,
-  bodyForEntity: (entity: number) => RapierRigidBody | undefined,
-  readSyncState: () => PhysicsSyncState | undefined,
-  rapierModule: Rapier3DModule,
-  reconcilePhysicsEntity: (
-    state: PhysicsSyncState,
-    entity: EntityHandle,
-    previous: PhysicsSyncDescriptor | undefined,
-    sourceOwnedTypeRejections: SourceOwnedTypeRejection[],
-  ) => PhysicsSyncDescriptor | undefined,
-  derivedBodies: Map<number, import('./derived-candidate-records.js').DerivedBodyRecord>,
-  rememberSourceOwnedTypeRefusal: (
-    entity: number,
-    committed: DerivedBodyRecord,
-    requestedType: number,
-    normalizationFailure?: unknown,
-  ) => void,
-  teleport: (entity: number, position: Vec3) => void,
+function collectImpactTies(
+  origin: { x: number; y: number; z: number },
+  fraction: number,
+  maxHits: number,
+  hits: ShapeSweepContact[],
+  castShape: (origin: { x: number; y: number; z: number }) => {
+    collider: RapierCollider;
+    time_of_impact: number;
+    witness1: { x: number; y: number; z: number };
+    normal1: { x: number; y: number; z: number };
+  } | null,
+  entityOf: (collider: RapierCollider) => number | undefined,
+  recordHit: (entity: number, evidence: readonly [PhysicsVector, PhysicsVector]) => void,
+): { truncated: boolean; failure?: PhysicsQueryFailure } {
+  while (true) {
+    const hit = castShape(origin);
+    if (hit === null || hit.time_of_impact > fraction) return { truncated: false };
+    const entity = entityOf(hit.collider);
+    const evidence = readContactPair(hit.witness1, hit.normal1);
+    if (entity === undefined || hit.time_of_impact !== fraction || evidence === undefined)
+      return {
+        truncated: false,
+        failure: queryFailed('native impact tie returned inconsistent contact evidence'),
+      };
+    if (hits.length === maxHits) return { truncated: true };
+    recordHit(entity, evidence);
+  }
+}
+
+export function fixedFailure(
   entity: number,
-  character: CharacterSynchronization,
-): void {
-  assertActive('synchronizeCharacter');
-  const { state, handle, index, previous } = characterSynchronizationSource(
-    entity,
-    character,
-    bodyForEntity(entity),
-    readSyncState(),
-    rapierModule,
-  );
-  // Reuse the same single-entity owner as PhysicsSyncBackend. Do not accept
-  // its global projection: other pending bodies still belong to normal sync.
-  const sourceOwnedTypeRejections: SourceOwnedTypeRejection[] = [];
-  const descriptor = reconcilePhysicsEntity(state, handle, previous, sourceOwnedTypeRejections);
-  for (const rejection of sourceOwnedTypeRejections) {
-    const normalized = state.world.set(rejection.entity, RigidBody, {
-      type: RigidBodyTypeValue.static,
-    });
-    if (!normalized.ok) {
-      const committed = derivedBodies.get(rejection.entity);
-      if (committed?.candidateId === rejection.candidateId)
-        rememberSourceOwnedTypeRefusal(
-          rejection.entity,
-          committed,
-          rejection.requestedType,
-          normalized.error,
-        );
-    }
-  }
-  if (descriptor) state.accepted.set(index, descriptor);
-  teleport(entity, character.position);
-  state.world.set(handle, CharacterController, { grounded: character.grounded }).unwrap();
-}
-
-export function runGetCommittedBodyDynamics(
-  fixedOperationAvailable: (access?: 'read' | 'write') => boolean,
-  fixedFailure: (
-    entity: number,
-    code: PhysicsFixedError['code'],
-    reason: string,
-    extra?: {
-      expected?: number;
-      actual?: number;
-      recovery?: NonNullable<PhysicsFixedError['detail']['recovery']>;
-    },
-  ) => import('@forgeax/engine-types').ResultErr<
-    import('@forgeax/engine-physics').PhysicsFixedError
-  >,
-  entityMap: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
-  bodyForEntity: (entity: number) => RapierRigidBody | undefined,
-  solverRetiredEntities: Set<number>,
-  awaitingNativeBodySynchronization: (entity: number) => boolean,
-  readFixedStep: () => number,
-  readSyncState: () => PhysicsSyncState | undefined,
-  entity: number,
-): Result<PhysicsBodyDynamics, PhysicsFixedError> {
-  if (!fixedOperationAvailable('read'))
-    return fixedFailure(
-      entity,
-      'fixed-operation-unavailable',
-      'native execution or admission is in progress',
-    );
-  const record = entityMap.get(entity),
-    body = bodyForEntity(entity);
-  if (!record || !body || solverRetiredEntities.has(entity)) {
-    const pending =
-      !record &&
-      !body &&
-      !solverRetiredEntities.has(entity) &&
-      awaitingNativeBodySynchronization(entity);
-    return fixedFailure(
-      entity,
-      'fixed-body-missing',
-      pending ? 'new authored body has not synchronized' : 'body is missing or was retired',
-      pending ? { recovery: 'await-native-sync' } : {},
-    );
-  }
-  const tuple = (v: { x: number; y: number; z: number }): PhysicsVector =>
-    Object.freeze([v.x, v.y, v.z]);
-  const q = body.rotation();
-  const iq = body.principalInertiaLocalFrame();
-  return ok(
-    Object.freeze({
-      entity,
-      generation: record.generation,
-      completedStep: readFixedStep(),
-      nextFixedStep: readSyncState()?.world.getResource(FixedTime).tick ?? readFixedStep() + 1,
-      massKg: body.mass(),
-      positionM: tuple(body.translation()),
-      rotation: Object.freeze([q.x, q.y, q.z, q.w]) as readonly [number, number, number, number],
-      centerOfMassM: tuple(body.worldCom()),
-      localCenterOfMassM: tuple(body.localCom()),
-      linearVelocityMps: tuple(body.linvel()),
-      angularVelocityRadps: tuple(body.angvel()),
-      principalInertiaKgM2: tuple(body.principalInertia()),
-      principalInertiaLocalRotation: Object.freeze([iq.x, iq.y, iq.z, iq.w]) as readonly [
-        number,
-        number,
-        number,
-        number,
-      ],
-    }),
-  );
-}
-
-export function runGetCommittedColliderPrimitives(
-  getCommittedBodyDynamics: (entity: number) => Result<PhysicsBodyDynamics, PhysicsFixedError>,
-  fixedFailure: (
-    entity: number,
-    code: PhysicsFixedError['code'],
-    reason: string,
-    extra?: {
-      expected?: number;
-      actual?: number;
-      recovery?: NonNullable<PhysicsFixedError['detail']['recovery']>;
-    },
-  ) => import('@forgeax/engine-types').ResultErr<
-    import('@forgeax/engine-physics').PhysicsFixedError
-  >,
-  bodyForEntity: (entity: number) => RapierRigidBody | undefined,
-  entityMap: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
-  acceptedBodyColliders: (entity: number, body: RapierRigidBody) => RapierCollider[],
-  rapierModule: Rapier3DModule,
-  sensorIdentity: (collider: RapierWorld) => PhysicsSensorOverlap | undefined,
-  entity: number,
-  filterMask = 0xffffffff,
-): Result<PhysicsColliderPrimitives, PhysicsFixedError> {
-  const dynamics = getCommittedBodyDynamics(entity);
-  if (!dynamics.ok) return dynamics;
-  if (!Number.isInteger(filterMask) || filterMask < 0 || filterMask > 0xffffffff)
-    return fixedFailure(
-      entity,
-      'fixed-input-invalid',
-      'collider filter must be packed u32 collision groups',
-    );
-  const body = bodyForEntity(entity);
-  const record = entityMap.get(entity);
-  if (body === undefined || record === undefined)
-    return fixedFailure(
-      entity,
-      'fixed-body-missing',
-      'native body retired during collider snapshot',
-    );
-  const elements: PhysicsColliderPrimitives['elements'][number][] = [];
-  try {
-    const accepted = acceptedBodyColliders(entity, body);
-    const rawAggregateCount = accepted.reduce(
-      (count, collider) => count + aggregateColliderCount(collider, rapierModule.ShapeType),
-      0,
-    );
-    for (const collider of accepted) {
-      if (!body.isEnabled() || !collider.isEnabled()) continue;
-      const groups = collider.collisionGroups() >>> 0;
-      if (
-        ((groups >>> 16) & filterMask & 0xffff) === 0 ||
-        ((filterMask >>> 16) & groups & 0xffff) === 0
-      )
-        continue;
-      const geometry = readColliderPrimitives(collider, rapierModule.ShapeType);
-      if (geometry === undefined)
-        return fixedFailure(
-          entity,
-          'fixed-input-invalid',
-          'this accepted native shape needs finite primitive dimensions or supported local bounds',
-        );
-      const identity = sensorIdentity(collider);
-      if (!identity)
-        return fixedFailure(
-          entity,
-          'fixed-body-missing',
-          'native collider retired during snapshot',
-        );
-      for (const primitive of geometry)
-        elements.push(
-          Object.freeze({
-            colliderId: identity.colliderId,
-            generation: identity.generation,
-            collisionGroups: groups,
-            ...primitive,
-          }),
-        );
-    }
-    const scale = record.scale;
-    const d = dynamics.value;
-    return ok(
-      Object.freeze({
-        entity,
-        generation: d.generation,
-        completedStep: d.completedStep,
-        motionDiscontinuity: record.motionDiscontinuity,
-        positionM: d.positionM,
-        rotation: d.rotation,
-        scale,
-        centerOfMassM: d.centerOfMassM,
-        linearVelocityMps: d.linearVelocityMps,
-        angularVelocityRadps: d.angularVelocityRadps,
-        rawAggregateCount,
-        elements: Object.freeze(elements),
-      }),
-    );
-  } catch (cause) {
-    return fixedFailure(entity, 'fixed-backend-failed', String(cause));
-  }
-}
-
-export function runIntersectsCommittedBodyObb(
-  getCommittedBodyDynamics: (entity: number) => Result<PhysicsBodyDynamics, PhysicsFixedError>,
-  fixedFailure: (
-    entity: number,
-    code: PhysicsFixedError['code'],
-    reason: string,
-    extra?: {
-      expected?: number;
-      actual?: number;
-      recovery?: NonNullable<PhysicsFixedError['detail']['recovery']>;
-    },
-  ) => import('@forgeax/engine-types').ResultErr<
-    import('@forgeax/engine-physics').PhysicsFixedError
-  >,
-  entityMap: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
-  bodyForEntity: (entity: number) => RapierRigidBody | undefined,
-  rapierModule: Rapier3DModule,
-  acceptedBodyColliders: (entity: number, body: RapierRigidBody) => RapierCollider[],
-  input: PhysicsBodyObbQuery,
-): Result<boolean, PhysicsFixedError> {
-  const accepted = getCommittedBodyDynamics(input.entity);
-  if (!accepted.ok) return accepted;
-  if (!validBodyObbQuery(input))
-    return fixedFailure(
-      input.entity,
-      'fixed-input-invalid',
-      'OBB pose, nonnegative full extents and optional local bounds must be finite',
-    );
-  if (accepted.value.generation !== input.generation)
-    return fixedFailure(input.entity, 'fixed-generation-stale', 'OBB query body was replaced', {
-      expected: accepted.value.generation,
-      actual: input.generation,
-    });
-  if (accepted.value.completedStep !== input.completedStep)
-    return fixedFailure(
-      input.entity,
-      'fixed-step-stale',
-      'OBB query must use the exact captured completed step',
-      { expected: accepted.value.completedStep, actual: input.completedStep },
-    );
-  const record = entityMap.get(input.entity);
-  const body = bodyForEntity(input.entity);
-  if (record === undefined || body === undefined)
-    return fixedFailure(input.entity, 'fixed-body-missing', 'native body retired during OBB query');
-  const scale = record.scale;
-  if (!finitePhysicsVector(scale, 3) || scale.some((value) => value <= 0))
-    return fixedFailure(
-      input.entity,
-      'fixed-input-invalid',
-      'accepted component scale must be finite and positive',
-    );
-  try {
-    return ok(
-      intersectsBodyObb(
-        rapierModule,
-        body,
-        acceptedBodyColliders(input.entity, body),
-        scale,
-        input,
-      ),
-    );
-  } catch (cause) {
-    return fixedFailure(input.entity, 'fixed-backend-failed', String(cause));
-  }
-}
-
-export function runAdmitFixedForce(
-  fixedOperationAvailable: (access?: 'read' | 'write') => boolean,
-  fixedFailure: (
-    entity: number,
-    code: PhysicsFixedError['code'],
-    reason: string,
-    extra?: {
-      expected?: number;
-      actual?: number;
-      recovery?: NonNullable<PhysicsFixedError['detail']['recovery']>;
-    },
-  ) => import('@forgeax/engine-types').ResultErr<
-    import('@forgeax/engine-physics').PhysicsFixedError
-  >,
-  entityMap: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
-  bodyForEntity: (entity: number) => RapierRigidBody | undefined,
-  readSyncState: () => PhysicsSyncState | undefined,
-  readFixedStep: () => number,
-  input: {
-    entity: number;
-    generation: number;
-    fixedStep: number;
-  },
-): Result<RapierRigidBody, PhysicsFixedError> {
-  if (!fixedOperationAvailable())
-    return fixedFailure(
-      input.entity,
-      'fixed-operation-unavailable',
-      'native execution or admission is in progress',
-    );
-  const record = entityMap.get(input.entity),
-    body = bodyForEntity(input.entity);
-  if (!record || !body)
-    return fixedFailure(
-      input.entity,
-      'fixed-body-missing',
-      'body has not synchronized or was retired',
-    );
-  if (record.generation !== input.generation)
-    return fixedFailure(input.entity, 'fixed-generation-stale', 'body was replaced', {
-      expected: record.generation,
-      actual: input.generation,
-    });
-  const step = readSyncState()?.world.getResource(FixedTime).tick ?? readFixedStep() + 1;
-  if (input.fixedStep !== step || input.fixedStep <= readFixedStep())
-    return fixedFailure(
-      input.entity,
-      'fixed-step-stale',
-      'force does not target the next exact step',
-      { expected: step, actual: input.fixedStep },
-    );
-  if (!body.isDynamic())
-    return fixedFailure(
-      input.entity,
-      'fixed-input-invalid',
-      'force requires an ordinary dynamic body',
-    );
-  return ok(body);
+  code: PhysicsFixedError['code'],
+  reason: string,
+  extra?: Omit<PhysicsFixedError['detail'], 'entity' | 'reason'>,
+) {
+  return err(new PhysicsFixedError(code, { entity, reason, ...extra }));
 }
 
 export interface CompletedSensorStep {
@@ -735,7 +401,7 @@ export interface CompletedSensorStep {
   readonly throughGeneration: number;
 }
 
-const EMPTY_OVERLAPS: readonly PhysicsSensorOverlap[] = Object.freeze([]);
+export const EMPTY_OVERLAPS: readonly PhysicsSensorOverlap[] = Object.freeze([]);
 
 function emptySensorRoster(
   rootEntity: number,
@@ -754,8 +420,8 @@ function emptySensorRoster(
   });
 }
 
-function publishSensorExits(
-  entityMap: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
+export function publishSensorExits(
+  entityMap: Map<number, PhysicsEntityRecord>,
   rosters: Map<number, PhysicsSensorOverlaps>,
   step: number,
 ): void {
@@ -766,574 +432,647 @@ function publishSensorExits(
   }
 }
 
-export function runPublishSensorOverlaps(
-  readRaw: () => RapierWorld,
-  sensorIdentity: (collider: RapierWorld) => PhysicsSensorOverlap | undefined,
-  sensorColliderIdentities: Map<number, import('@forgeax/engine-physics').PhysicsSensorOverlap>,
-  entityMap: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
-  bodyForEntity: (entity: number) => RapierRigidBody | undefined,
-  bodyColliders: (body: RapierRigidBody) => RapierWorld[],
-  completedSensorRosters: Map<number, import('@forgeax/engine-physics').PhysicsSensorOverlaps>,
-  step: number,
-): void {
-  const raw = readRaw();
-  let hasSensors = false;
-  raw.forEachCollider((collider: RapierWorld) => {
-    hasSensors ||= collider.isSensor();
-  });
-  // Only identities already observed by a consumer need refreshing. A new
-  // identity is captured when its actual overlap or primitive is requested.
-  for (const handle of sensorColliderIdentities.keys()) {
-    const collider = raw.getCollider(handle);
-    if (collider == null || sensorIdentity(collider) === undefined)
-      sensorColliderIdentities.delete(handle);
+/** Queries read the current backend directly, including after a Worker world replacement. */
+export abstract class RapierNativeQueries {
+  protected abstract readonly rapierModule: Rapier3DModule;
+  abstract readonly raw: RapierWorld;
+  protected readonly entityMap = new Map<number, PhysicsEntityRecord>();
+  protected readonly solverRetiredEntities = new Set<number>();
+  protected readonly completedSensorRosters = new Map<number, PhysicsSensorOverlaps>();
+  protected readonly sensorColliderIdentities = new Map<number, PhysicsSensorOverlap>();
+  protected completedSensorStep: CompletedSensorStep | undefined;
+  protected disposed = false;
+  protected nativeExecuting = false;
+  protected solverPending = false;
+  protected activeDerivedPreflight = false;
+  protected activeDerivedAdmission: DerivedCandidateRecord | undefined;
+  protected fixedStep = 0;
+  protected worldIdentity: World | undefined;
+  /** Persistent ECS query + projection cursor for incremental backend sync. */
+  protected syncState: PhysicsSyncState | undefined;
+
+  protected abstract assertCommittedReadable(operation: string): void;
+  protected abstract recoveryBlocked(): boolean;
+  protected abstract fixedOperationAvailable(access?: 'read' | 'write'): boolean;
+  protected abstract bodyForEntity(entity: number): RapierRigidBody | undefined;
+  protected abstract awaitingNativeBodySynchronization(entity: number): boolean;
+  protected abstract acceptedBodyColliders(entity: number, body: RapierRigidBody): RapierCollider[];
+  protected abstract sensorIdentity(collider: RapierWorld): PhysicsSensorOverlap | undefined;
+  protected abstract colliderHandleToEntity(colliderHandle: number): number | undefined;
+
+  protected nextFixedStep(): number {
+    return this.syncState?.world.getResource(FixedTime).tick ?? this.fixedStep + 1;
   }
-  if (!hasSensors) {
-    publishSensorExits(entityMap, completedSensorRosters, step);
-    return;
+
+  raycast(
+    origin: Vec3,
+    direction: Vec3,
+    maxDist: number,
+    filterMask?: number,
+    options?: RaycastOptions,
+  ): RaycastHit | undefined {
+    this.assertCommittedReadable('raycast');
+    if (this.recoveryBlocked()) throw DerivedPhysicsError.from('derived-recovery-invalid');
+    const excluded = options?.excludeEntities ? new Set(options.excludeEntities) : undefined;
+    return castNativeRay(
+      this.rapierModule,
+      this.raw,
+      origin,
+      direction,
+      maxDist,
+      filterMask,
+      excluded
+        ? (collider) => {
+            const parent = collider.parent();
+            return parent === null || !excluded.has(parent.userData as number);
+          }
+        : undefined,
+    );
   }
-  for (const [entity, record] of entityMap) {
-    const found = new Map<string, PhysicsSensorOverlap>();
-    const body = bodyForEntity(entity);
-    if (!body) continue;
-    for (const root of bodyColliders(body))
-      raw.intersectionPairsWith(root, (other: RapierWorld) => {
-        if (!(root.isSensor() || other.isSensor()) || !raw.intersectionPair(root, other)) return;
-        const identity = sensorIdentity(other);
-        if (identity && identity.entity !== entity) found.set(identity.colliderId, identity);
+
+  sweepSphereAll(
+    startM: Vec3,
+    endM: Vec3,
+    radiusM: number,
+    filterMask?: number,
+  ): Result<readonly SphereSweepHit[], PhysicsSweepError> {
+    const invalid = (field: string, actual?: unknown): Result<never, PhysicsSweepError> =>
+      err({
+        code: 'sweep-input-invalid',
+        expected:
+          'finite 3D sphere endpoints, positive radius in meters and an unsigned packed collision mask',
+        hint: 'repair the named sphere sweep input and retry',
+        detail: { field, actual },
       });
-    const previous = completedSensorRosters.get(entity);
-    const prior =
-      previous?.rootGeneration === record.generation ? previous.current : EMPTY_OVERLAPS;
-    if (prior.length === 0 && found.size === 0) {
-      completedSensorRosters.delete(entity);
-      continue;
+    if (!isFiniteVec3(startM)) return invalid('startM', Array.from(startM));
+    if (!isFiniteVec3(endM)) return invalid('endM', Array.from(endM));
+    if (!Number.isFinite(radiusM) || radiusM <= 0) return invalid('radiusM', radiusM);
+    if (filterMask !== undefined && !isValidU32Mask(filterMask))
+      return invalid('filterMask', filterMask);
+    if (
+      this.disposed ||
+      this.recoveryBlocked() ||
+      (this.nativeExecuting && !this.solverPending) ||
+      this.activeDerivedAdmission !== undefined
+    )
+      return err({
+        code: 'sweep-unavailable',
+        expected: 'a complete healthy physics state outside native execution and admission',
+        hint: 'query after physics synchronization or rebuild a recovery-blocked PhysicsWorld',
+        detail: { field: 'physicsState' },
+      });
+    const sphere = new this.rapierModule.Ball(radiusM);
+    const origin = toRapierVec3(startM);
+    const target = toRapierVec3(endM);
+    const velocity = { x: target.x - origin.x, y: target.y - origin.y, z: target.z - origin.z };
+    const rotation = { x: 0, y: 0, z: 0, w: 1 };
+    const center = {
+      x: (origin.x + target.x) * 0.5,
+      y: (origin.y + target.y) * 0.5,
+      z: (origin.z + target.z) * 0.5,
+    };
+    const halfExtents = {
+      x: Math.abs(velocity.x) * 0.5 + radiusM,
+      y: Math.abs(velocity.y) * 0.5 + radiusM,
+      z: Math.abs(velocity.z) * 0.5 + radiusM,
+    };
+    const hits: SphereSweepHit[] = [];
+    const rotated: [number, number, number] = [0, 0, 0];
+    const pushHit = (
+      entity: number,
+      colliderId: number,
+      timeOfImpact: number,
+      point: Vec3,
+      normal: Vec3,
+    ) => {
+      hits.push(
+        Object.freeze({
+          entity,
+          colliderId,
+          timeOfImpact,
+          point,
+          normal,
+          initialOverlap: timeOfImpact === 0,
+        }),
+      );
+    };
+    // The swept sphere AABB includes starting overlaps and every linear TOI.
+    this.raw.collidersWithAabbIntersectingAabb(center, halfExtents, (collider: RapierCollider) => {
+      if (!collider.isEnabled()) return true;
+      if (
+        filterMask !== undefined &&
+        !groupsMatchMask(collider.collisionGroups() >>> 0, filterMask)
+      )
+        return true;
+      const parent = collider.parent();
+      if (parent === null || typeof parent.userData !== 'number') return true;
+      const hit = collider.castShape(
+        { x: 0, y: 0, z: 0 },
+        sphere,
+        origin,
+        rotation,
+        velocity,
+        0,
+        1,
+        true,
+      );
+      if (hit === null) {
+        // A stationary contained shape may have no cast TOI; native contact still
+        // provides the exact starting overlap and world-space witness.
+        const contact = collider.contactShape(sphere, origin, rotation, 0);
+        if (contact !== null && contact.distance <= 0)
+          pushHit(
+            parent.userData,
+            collider.handle,
+            0,
+            vec3.create(contact.point1.x, contact.point1.y, contact.point1.z),
+            vec3.create(contact.normal1.x, contact.normal1.y, contact.normal1.z),
+          );
+        return true;
+      }
+      const toi = Math.min(1, Math.max(0, hit.time_of_impact));
+      const q = collider.rotation();
+      rotateVecByQuat(rotated, q.x, q.y, q.z, q.w, hit.normal1.x, hit.normal1.y, hit.normal1.z);
+      const normal = vec3.create(rotated[0], rotated[1], rotated[2]);
+      rotateVecByQuat(rotated, q.x, q.y, q.z, q.w, hit.witness1.x, hit.witness1.y, hit.witness1.z);
+      const t = collider.translation();
+      pushHit(
+        parent.userData,
+        collider.handle,
+        toi,
+        vec3.create(rotated[0] + t.x, rotated[1] + t.y, rotated[2] + t.z),
+        normal,
+      );
+      return true;
+    });
+    hits.sort((a, b) => a.timeOfImpact - b.timeOfImpact || a.colliderId - b.colliderId);
+    return ok(Object.freeze(hits));
+  }
+
+  private liveBodyAndRecord(
+    entity: number,
+    missingReason: string,
+  ): Result<
+    { readonly record: PhysicsEntityRecord; readonly body: RapierRigidBody },
+    PhysicsFixedError
+  > {
+    const record = this.entityMap.get(entity);
+    const body = this.bodyForEntity(entity);
+    return record === undefined || body === undefined
+      ? fixedFailure(entity, 'fixed-body-missing', missingReason)
+      : ok({ record, body });
+  }
+
+  private requireFixedAccess(
+    entity: number,
+    access: 'read' | 'write' = 'write',
+  ): Result<never, PhysicsFixedError> | undefined {
+    return this.fixedOperationAvailable(access)
+      ? undefined
+      : fixedFailure(
+          entity,
+          'fixed-operation-unavailable',
+          'native execution or admission is in progress',
+        );
+  }
+
+  private requireFilterMask(
+    entity: number,
+    filterMask: number,
+    reason: string,
+  ): Result<never, PhysicsFixedError> | undefined {
+    return isValidU32Mask(filterMask)
+      ? undefined
+      : fixedFailure(entity, 'fixed-input-invalid', reason);
+  }
+
+  private checkFence(
+    entity: number,
+    code: 'fixed-generation-stale' | 'fixed-step-stale',
+    expected: number,
+    actual: number,
+    reason: string,
+    invalid = expected !== actual,
+  ): Result<never, PhysicsFixedError> | undefined {
+    return invalid ? fixedFailure(entity, code, reason, { expected, actual }) : undefined;
+  }
+
+  getCommittedBodyDynamics(entity: number): Result<PhysicsBodyDynamics, PhysicsFixedError> {
+    const unavailable = this.requireFixedAccess(entity, 'read');
+    if (unavailable) return unavailable;
+    const record = this.entityMap.get(entity),
+      body = this.bodyForEntity(entity);
+    if (!record || !body || this.solverRetiredEntities.has(entity)) {
+      const pending =
+        !record &&
+        !body &&
+        !this.solverRetiredEntities.has(entity) &&
+        this.awaitingNativeBodySynchronization(entity);
+      return fixedFailure(
+        entity,
+        'fixed-body-missing',
+        pending ? 'new authored body has not synchronized' : 'body is missing or was retired',
+        pending ? { recovery: 'await-native-sync' } : {},
+      );
     }
-    const oldIds = new Set(prior.map((value) => value.colliderId));
-    const current = Object.freeze([
-      ...prior.filter((value) => found.has(value.colliderId)),
-      ...[...found.values()].filter((value) => !oldIds.has(value.colliderId)),
-    ]);
-    completedSensorRosters.set(
+    return ok(
+      readBodyDynamics(body, entity, record.generation, this.fixedStep, this.nextFixedStep()),
+    );
+  }
+
+  getCommittedColliderPrimitives(
+    entity: number,
+    filterMask = 0xffffffff,
+  ): Result<PhysicsColliderPrimitives, PhysicsFixedError> {
+    const dynamics = this.getCommittedBodyDynamics(entity);
+    if (!dynamics.ok) return dynamics;
+    const badMask = this.requireFilterMask(
       entity,
+      filterMask,
+      'collider filter must be packed u32 collision groups',
+    );
+    if (badMask) return badMask;
+    const resolved = this.liveBodyAndRecord(entity, 'native body retired during collider snapshot');
+    if (!resolved.ok) return resolved;
+    const { body, record } = resolved.value;
+    const elements: PhysicsColliderPrimitives['elements'][number][] = [];
+    try {
+      const accepted = this.acceptedBodyColliders(entity, body);
+      const shapeTypes = this.rapierModule.ShapeType;
+      const rawAggregateCount = accepted.reduce(
+        (count, collider) => count + aggregateColliderCount(collider, shapeTypes),
+        0,
+      );
+      for (const collider of accepted) {
+        if (!body.isEnabled() || !collider.isEnabled()) continue;
+        const groups = collider.collisionGroups() >>> 0;
+        if (!groupsMatchMask(groups, filterMask)) continue;
+        const geometry = readColliderPrimitives(collider, shapeTypes);
+        if (geometry === undefined)
+          return fixedFailure(
+            entity,
+            'fixed-input-invalid',
+            'this accepted native shape needs finite primitive dimensions or supported local bounds',
+          );
+        const identity = this.sensorIdentity(collider);
+        if (!identity)
+          return fixedFailure(
+            entity,
+            'fixed-body-missing',
+            'native collider retired during snapshot',
+          );
+        for (const primitive of geometry)
+          elements.push(
+            Object.freeze({
+              colliderId: identity.colliderId,
+              generation: identity.generation,
+              collisionGroups: groups,
+              ...primitive,
+            }),
+          );
+      }
+      const d = dynamics.value;
+      return ok(
+        Object.freeze({
+          entity,
+          generation: d.generation,
+          completedStep: d.completedStep,
+          motionDiscontinuity: record.motionDiscontinuity,
+          positionM: d.positionM,
+          rotation: d.rotation,
+          scale: record.scale,
+          centerOfMassM: d.centerOfMassM,
+          linearVelocityMps: d.linearVelocityMps,
+          angularVelocityRadps: d.angularVelocityRadps,
+          rawAggregateCount,
+          elements: Object.freeze(elements),
+        }),
+      );
+    } catch (cause) {
+      return fixedFailure(entity, 'fixed-backend-failed', String(cause));
+    }
+  }
+
+  intersectsCommittedBodyObb(input: PhysicsBodyObbQuery): Result<boolean, PhysicsFixedError> {
+    const accepted = this.getCommittedBodyDynamics(input.entity);
+    if (!accepted.ok) return accepted;
+    if (!validBodyObbQuery(input))
+      return fixedFailure(
+        input.entity,
+        'fixed-input-invalid',
+        'OBB pose, nonnegative full extents and optional local bounds must be finite',
+      );
+    const stale =
+      this.checkFence(
+        input.entity,
+        'fixed-generation-stale',
+        accepted.value.generation,
+        input.generation,
+        'OBB query body was replaced',
+      ) ??
+      this.checkFence(
+        input.entity,
+        'fixed-step-stale',
+        accepted.value.completedStep,
+        input.completedStep,
+        'OBB query must use the exact captured completed step',
+      );
+    if (stale) return stale;
+    const resolved = this.liveBodyAndRecord(input.entity, 'native body retired during OBB query');
+    if (!resolved.ok) return resolved;
+    const { record, body } = resolved.value;
+    const scale = record.scale;
+    if (!finitePhysicsVector(scale, 3) || scale.some((value) => value <= 0))
+      return fixedFailure(
+        input.entity,
+        'fixed-input-invalid',
+        'accepted component scale must be finite and positive',
+      );
+    try {
+      return ok(
+        intersectsBodyObb(
+          this.rapierModule,
+          body,
+          this.acceptedBodyColliders(input.entity, body),
+          scale,
+          input,
+        ),
+      );
+    } catch (cause) {
+      return fixedFailure(input.entity, 'fixed-backend-failed', String(cause));
+    }
+  }
+
+  protected admitFixedForce(input: {
+    entity: number;
+    generation: number;
+    fixedStep: number;
+  }): Result<RapierRigidBody, PhysicsFixedError> {
+    const unavailable = this.requireFixedAccess(input.entity);
+    if (unavailable) return unavailable;
+    const resolved = this.liveBodyAndRecord(
+      input.entity,
+      'body has not synchronized or was retired',
+    );
+    if (!resolved.ok) return resolved;
+    const { record, body } = resolved.value;
+    const step = this.nextFixedStep();
+    const stale =
+      this.checkFence(
+        input.entity,
+        'fixed-generation-stale',
+        record.generation,
+        input.generation,
+        'body was replaced',
+      ) ??
+      this.checkFence(
+        input.entity,
+        'fixed-step-stale',
+        step,
+        input.fixedStep,
+        'force does not target the next exact step',
+        input.fixedStep !== step || input.fixedStep <= this.fixedStep,
+      );
+    if (stale) return stale;
+    if (!body.isDynamic())
+      return fixedFailure(
+        input.entity,
+        'fixed-input-invalid',
+        'force requires an ordinary dynamic body',
+      );
+    return ok(body);
+  }
+
+  getSensorOverlaps(
+    rootEntity: number,
+    filterMask = 0xffffffff,
+  ): Result<PhysicsSensorOverlaps, PhysicsFixedError> {
+    const unavailable = this.requireFixedAccess(rootEntity);
+    if (unavailable) return unavailable;
+    const record = this.entityMap.get(rootEntity);
+    if (!record) return fixedFailure(rootEntity, 'fixed-body-missing', 'root body was retired');
+    const badMask = this.requireFilterMask(
+      rootEntity,
+      filterMask,
+      'mask must be a packed unsigned 32-bit collision group',
+    );
+    if (badMask) return badMask;
+    const roster = this.completedSensorRosters.get(rootEntity);
+    if (!roster || roster.rootGeneration !== record.generation) {
+      if (
+        this.completedSensorStep !== undefined &&
+        record.generation <= this.completedSensorStep.throughGeneration
+      )
+        return ok(emptySensorRoster(rootEntity, record.generation, this.completedSensorStep.step));
+      return fixedFailure(
+        rootEntity,
+        'fixed-operation-unavailable',
+        'root has no completed sensor step yet',
+      );
+    }
+    const accepts = (value: PhysicsSensorOverlap) =>
+      groupsMatchMask(value.collisionGroups, filterMask);
+    const identities = new Set(this.sensorColliderIdentities.values());
+    const live = (value: PhysicsSensorOverlap) =>
+      identities.has(value) &&
+      this.entityMap.get(value.entity)?.generation === value.bodyGeneration;
+    return ok(
       Object.freeze({
-        rootEntity: entity,
-        rootGeneration: record.generation,
-        completedStep: step,
-        current,
-        entered: Object.freeze(current.filter((value) => !oldIds.has(value.colliderId))),
-        exited: Object.freeze(prior.filter((value) => !found.has(value.colliderId))),
-        stale: Object.freeze([]),
+        ...roster,
+        current: Object.freeze(roster.current.filter((value) => accepts(value) && live(value))),
+        entered: Object.freeze(roster.entered.filter((value) => accepts(value) && live(value))),
+        exited: Object.freeze(roster.exited.filter(accepts)),
+        stale: Object.freeze(roster.current.filter((value) => accepts(value) && !live(value))),
       }),
     );
   }
-  for (const entity of completedSensorRosters.keys())
-    if (!entityMap.has(entity)) completedSensorRosters.delete(entity);
-}
 
-export function runGetSensorOverlaps(
-  fixedOperationAvailable: (access?: 'read' | 'write') => boolean,
-  fixedFailure: (
-    entity: number,
-    code: PhysicsFixedError['code'],
-    reason: string,
-    extra?: {
-      expected?: number;
-      actual?: number;
-      recovery?: NonNullable<PhysicsFixedError['detail']['recovery']>;
-    },
-  ) => import('@forgeax/engine-types').ResultErr<
-    import('@forgeax/engine-physics').PhysicsFixedError
-  >,
-  entityMap: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
-  completedSensorRosters: Map<number, import('@forgeax/engine-physics').PhysicsSensorOverlaps>,
-  sensorColliderIdentities: Map<number, import('@forgeax/engine-physics').PhysicsSensorOverlap>,
-  completed: CompletedSensorStep | undefined,
-  rootEntity: number,
-  filterMask = 0xffffffff,
-): Result<PhysicsSensorOverlaps, PhysicsFixedError> {
-  if (!fixedOperationAvailable())
-    return fixedFailure(
-      rootEntity,
-      'fixed-operation-unavailable',
-      'native execution or admission is in progress',
-    );
-  const record = entityMap.get(rootEntity);
-  if (!record) return fixedFailure(rootEntity, 'fixed-body-missing', 'root body was retired');
-  if (!Number.isInteger(filterMask) || filterMask < 0 || filterMask > 0xffffffff)
-    return fixedFailure(
-      rootEntity,
-      'fixed-input-invalid',
-      'mask must be a packed unsigned 32-bit collision group',
-    );
-  const roster = completedSensorRosters.get(rootEntity);
-  if (!roster || roster.rootGeneration !== record.generation) {
-    if (completed !== undefined && record.generation <= completed.throughGeneration)
-      return ok(emptySensorRoster(rootEntity, record.generation, completed.step));
-    return fixedFailure(
-      rootEntity,
-      'fixed-operation-unavailable',
-      'root has no completed sensor step yet',
-    );
-  }
-  const accepts = (value: PhysicsSensorOverlap) =>
-    ((filterMask >>> 16) & (value.collisionGroups & 0xffff)) !== 0 &&
-    ((value.collisionGroups >>> 16) & (filterMask & 0xffff)) !== 0;
-  const identities = new Set(sensorColliderIdentities.values());
-  const live = (value: PhysicsSensorOverlap) =>
-    identities.has(value) && entityMap.get(value.entity)?.generation === value.bodyGeneration;
-  return ok(
-    Object.freeze({
-      ...roster,
-      current: Object.freeze(roster.current.filter((value) => accepts(value) && live(value))),
-      entered: Object.freeze(roster.entered.filter((value) => accepts(value) && live(value))),
-      exited: Object.freeze(roster.exited.filter(accepts)),
-      stale: Object.freeze(roster.current.filter((value) => accepts(value) && !live(value))),
-    }),
-  );
-}
-
-export function runDrainRapierCollisionEvents(
-  colliderHandleToEntity: (colliderHandle: number) => number | undefined,
-  derivedColliderToShape: Map<
-    number,
-    { entity: number; id: string; grouped?: boolean; groupIndex?: number }
-  >,
-  groupedContactEvents: import('./grouped-contact-events.js').GroupedContactEvents,
-  recordContactObservation: (
-    observation: PhysicsContactObservation,
-    handleA: number,
-    handleB: number,
-  ) => void,
-  readFixedStep: () => number,
-  addPair: (a: number, b: number) => boolean,
-  collisionPairs: Map<number, Set<number>>,
-  bodiesShareCollision: (entityA: number, entityB: number) => boolean,
-  removePair: (a: number, b: number) => boolean,
-  pushCollisionEvent: (event: Rapier3DCollisionEvent) => void,
-  readEventQueue: () => RapierEventQueue,
-  retiredColliderOwners: Map<number, number>,
-  workerEvents?: readonly (readonly [number, number, boolean])[],
-): void {
-  const consume = (handle1: number, handle2: number, started: boolean) => {
-    const a = colliderHandleToEntity(handle1);
-    const b = colliderHandleToEntity(handle2);
-    const shapeA = derivedColliderToShape.get(handle1);
-    const shapeB = derivedColliderToShape.get(handle2);
-    const grouped =
-      groupedContactEvents.active || shapeA?.grouped || shapeB?.grouped
-        ? groupedContactEvents.consume(
-            handle1,
-            handle2,
-            started,
-            a === undefined ? undefined : { entity: a, ...shapeA },
-            b === undefined ? undefined : { entity: b, ...shapeB },
-          )
-        : false;
-    if (a === undefined || b === undefined) return;
-    if (!grouped)
-      recordContactObservation(
-        {
-          phase: started ? 'started' : 'stopped',
-          fixedStep: readFixedStep(),
-          entityA: a,
-          entityB: b,
-          ...(shapeA === undefined ? {} : { shapeA: shapeA.id }),
-          ...(shapeB === undefined ? {} : { shapeB: shapeB.id }),
-        },
-        handle1,
-        handle2,
-      );
-    const changed = started
-      ? addPair(a, b)
-      : collisionPairs.get(a)?.has(b) === true && !bodiesShareCollision(a, b) && removePair(a, b);
-    if (!changed) return;
-    pushCollisionEvent({
-      type: started ? 'started' : 'stopped',
-      entityA: a,
-      entityB: b,
-      fixedStep: readFixedStep(),
-      ...(shapeA === undefined ? {} : { shapeA: shapeA.id }),
-      ...(shapeB === undefined ? {} : { shapeB: shapeB.id }),
-    });
-  };
-  if (workerEvents === undefined) readEventQueue().drainCollisionEvents(consume);
-  else for (const [a, b, started] of workerEvents) consume(a, b, started);
-  groupedContactEvents.drain(readFixedStep(), (observation, a, b) =>
-    recordContactObservation(observation, a, b),
-  );
-  retiredColliderOwners.clear();
-}
-
-export function runBodiesShareCollision(
-  bodyForEntity: (entity: number) => RapierRigidBody | undefined,
-  readRaw: () => RapierWorld,
-  bodyColliders: (body: RapierRigidBody) => RapierWorld[],
-  colliderHandleToEntity: (colliderHandle: number) => number | undefined,
-  entityA: number,
-  entityB: number,
-): boolean {
-  const bodyA = bodyForEntity(entityA);
-  const bodyB = bodyForEntity(entityB);
-  if (bodyA === undefined || bodyB === undefined) return false;
-  const raw = readRaw() as RapierWorld;
-  // Symmetric contact existence only needs the smaller collider roster.
-  const smaller = bodyA.numColliders() <= bodyB.numColliders() ? bodyA : bodyB;
-  const otherEntity = smaller === bodyA ? entityB : entityA;
-  for (const colliderA of bodyColliders(smaller)) {
-    let hasContact = false;
-    raw.intersectionPairsWith(colliderA, (other: RapierWorld) => {
-      if (
-        !hasContact &&
-        colliderHandleToEntity(other.handle) === otherEntity &&
-        raw.intersectionPair(colliderA, other)
-      )
-        hasContact = true;
-    });
-    if (hasContact) return true;
-    raw.contactPairsWith(colliderA, (other: RapierWorld) => {
-      if (hasContact || colliderHandleToEntity(other.handle) !== otherEntity) return;
-      raw.contactPair(colliderA, other, () => {
-        hasContact = true;
+  protected bodiesShareCollision(entityA: number, entityB: number): boolean {
+    const bodyA = this.bodyForEntity(entityA);
+    const bodyB = this.bodyForEntity(entityB);
+    if (bodyA === undefined || bodyB === undefined) return false;
+    const raw = this.raw;
+    // Symmetric contact existence only needs the smaller collider roster.
+    const countA = bodyA.numColliders();
+    const countB = bodyB.numColliders();
+    const smaller = countA <= countB ? bodyA : bodyB;
+    const otherEntity = smaller === bodyA ? entityB : entityA;
+    const count = Math.min(countA, countB);
+    for (let i = 0; i < count; i++) {
+      const colliderA = smaller.collider(i);
+      if (colliderA === undefined || colliderA === null) continue;
+      let hasContact = false;
+      raw.intersectionPairsWith(colliderA, (other: RapierWorld) => {
+        if (
+          !hasContact &&
+          this.colliderHandleToEntity(other.handle) === otherEntity &&
+          raw.intersectionPair(colliderA, other)
+        )
+          hasContact = true;
       });
-    });
-    if (hasContact) return true;
+      if (hasContact) return true;
+      raw.contactPairsWith(colliderA, (other: RapierWorld) => {
+        if (hasContact || this.colliderHandleToEntity(other.handle) !== otherEntity) return;
+        raw.contactPair(colliderA, other, () => {
+          hasContact = true;
+        });
+      });
+      if (hasContact) return true;
+    }
+    return false;
   }
-  return false;
-}
 
-export function runDerivedRecordRejection(
-  derivedBodies: Map<number, import('./derived-candidate-records.js').DerivedBodyRecord>,
-  readRaw: () => RapierWorld,
-  bodyForEntity: (entity: number) => RapierRigidBody | undefined,
-  derivedPoisonedEntities: Set<number>,
-  validateDerivedAdmission: (
-    input: DerivedPhysicsCandidateInput,
-    sourceOverrides?: ReadonlyMap<number, DerivedBodySource>,
-  ) => DerivedPhysicsError | undefined,
-  record: DerivedCandidateRecord,
-  sources: ReadonlyMap<number, DerivedBodySource>,
-): DerivedPhysicsError | undefined {
-  const entity = record.input.entity;
-  const projected = sources.get(entity);
-  if (projected !== undefined && record.input.revision < projected.revision)
-    return new DerivedPhysicsError(
-      'derived-candidate-stale',
-      'fixed-step admission publishes the final queued body revisions',
-      'discard the older group and prepare a complete replacement',
-      { entity },
+  private sweepUnavailable(): boolean {
+    return (
+      this.disposed ||
+      this.nativeExecuting ||
+      this.activeDerivedAdmission !== undefined ||
+      this.activeDerivedPreflight ||
+      this.recoveryBlocked()
     );
-  if (
-    (record.retainedGeometry !== undefined || record.sharedGeometry !== undefined) &&
-    !retainedDerivedGeometryCurrent(
-      record,
-      derivedBodies.get(entity),
-      readRaw(),
-      bodyForEntity(entity)?.handle,
-    )
-  )
-    return new DerivedPhysicsError(
-      'derived-candidate-stale',
-      'admission retains the exact accepted geometry owner',
-      'read its new publication and prepare again',
-      { entity },
-    );
-  if (derivedPoisonedEntities.has(entity))
-    return new DerivedPhysicsError(
-      'derived-recovery-invalid',
-      'every batch body has recoverable native state',
-      'rebuild the PhysicsWorld before retrying',
-      { entity },
-    );
-  if (bodyForEntity(entity) === undefined)
-    return new DerivedPhysicsError(
-      'derived-body-not-found',
-      'every batch body remains live through admission',
-      'reconcile entities and prepare again',
-      { entity },
-    );
-  return validateDerivedAdmission(record.input, sources);
-}
+  }
 
-export function runAuthoredColliderDesc(
-  rapierModule: Rapier3DModule,
-  colliderFailure: (reason: string) => never,
-  meshGeometry: (collider: ColliderSnapshot) => ReturnType<SharedCollisionGeometry['prepare']>,
-  transform: PhysicsTransform3D,
-  collider: ColliderSnapshot,
-  bodyType: RigidBodyType,
-): ColliderDesc | undefined {
-  const RAPIER = rapierModule;
-  const x = Math.abs(transform.scale.x),
-    y = Math.abs(transform.scale.y),
-    z = Math.abs(transform.scale.z);
-  const dimensions =
-    collider.shape === ColliderShapeValue.cuboid
-      ? collider.halfExtents
-      : collider.shape === ColliderShapeValue.sphere
-        ? [collider.radius]
-        : collider.shape <= ColliderShapeValue.cone
-          ? [collider.radius, collider.halfHeight]
-          : [];
-  if (
-    !dimensions.every((v) => Number.isFinite(v) && v > 0) ||
-    ![x, y, z].every((v) => Number.isFinite(v) && (bodyType === 'static' || v > 0))
-  )
-    return colliderFailure('collider dimensions and world scale must be finite and positive');
-  // A collapsed static shape has no collision volume. Keep its body for restoration.
-  if (hasZeroColliderScale(transform.scale)) return undefined;
-  let desc: ColliderDesc;
-  switch (colliderShapeFromF32(collider.shape)) {
-    case 'cuboid':
-      desc = RAPIER.ColliderDesc.cuboid(
-        collider.halfExtents[0] * x,
-        collider.halfExtents[1] * y,
-        collider.halfExtents[2] * z,
+  private runShapeSweep(
+    input: PhysicsSweepQuery,
+    valid: Result<void, PhysicsQueryFailure>,
+    geometry: SweepShape,
+    orientation: PhysicsQuaternion,
+  ): Result<ShapeSweepResult, PhysicsQueryFailure> {
+    if (this.sweepUnavailable())
+      return err(
+        new PhysicsQueryError('physics-query-unavailable', {
+          reason: 'queries require a live complete physics boundary',
+        }),
       );
-      break;
-    case 'sphere':
-      desc = RAPIER.ColliderDesc.ball(collider.radius * Math.max(x, y, z));
-      break;
-    case 'capsule':
-      desc = RAPIER.ColliderDesc.capsule(collider.halfHeight * y, collider.radius * Math.max(x, z));
-      break;
-    case 'cylinder':
-      desc = RAPIER.ColliderDesc.cylinder(
-        collider.halfHeight * y,
-        collider.radius * Math.max(x, z),
-      );
-      break;
-    case 'cone':
-      desc = RAPIER.ColliderDesc.cone(collider.halfHeight * y, collider.radius * Math.max(x, z));
-      break;
-    case 'convexHull':
-    case 'trimesh': {
-      if (collider.shape === ColliderShapeValue.trimesh && bodyType === 'dynamic')
-        return colliderFailure(
-          'concave trimesh is static/kinematic only; use convexHull for dynamic bodies',
+    if (!valid.ok) return valid;
+    const excluded = new Set(input.excludeEntities),
+      hits: ShapeSweepContact[] = [];
+    const entityOf = (collider: RapierCollider): number | undefined => {
+      const parent = collider.parent();
+      const entity = parent?.userData;
+      if (!parent || typeof entity !== 'number') return undefined;
+      const record = this.entityMap.get(entity);
+      return !record ||
+        record.bodyHandle !== parent.handle ||
+        excluded.has(entity) ||
+        (this.worldIdentity !== undefined &&
+          !this.worldIdentity.hasComponent(entity as EntityHandle, Entity))
+        ? undefined
+        : entity;
+    };
+    try {
+      const shape = createQueryShape(this.rapierModule, geometry);
+      const position = toRapierVec3(input.origin),
+        rotation = toRapierQuat(orientation),
+        motion = toRapierVec3(input.motion);
+      const flags =
+        input.includeSensors === false
+          ? this.rapierModule.QueryFilterFlags.EXCLUDE_SENSORS
+          : undefined;
+      const eligible = (collider: RapierCollider) => entityOf(collider) !== undefined;
+      const castShape = (origin: { x: number; y: number; z: number }) =>
+        this.raw.castShape(
+          origin,
+          rotation,
+          motion,
+          shape,
+          0,
+          1,
+          true,
+          flags,
+          input.filterMask,
+          undefined,
+          undefined,
+          eligible,
         );
-      desc = new RAPIER.ColliderDesc({
-        type: 'shared',
-        geometry: meshGeometry(collider).native,
-        scale: { x, y, z },
-      });
-      break;
-    }
-  }
-  return desc
-    .setFriction(collider.friction)
-    .setRestitution(collider.restitution)
-    .setDensity(collider.density)
-    .setCollisionGroups(collider.collisionGroups)
-    .setSolverGroups(collider.solverGroups)
-    .setSensor(Boolean(collider.isSensor))
-    .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS)
-    .setActiveCollisionTypes(RAPIER.ActiveCollisionTypes.ALL);
-}
-
-export function runRememberSourceOwnedTypeRefusal(
-  derivedFailures: Map<number, import('@forgeax/engine-physics').DerivedPhysicsFailure>,
-  readFixedStep: () => number,
-  entity: number,
-  committed: DerivedBodyRecord,
-  requestedType: number,
-  normalizationFailure?: unknown,
-): void {
-  const error = new DerivedPhysicsError(
-    'derived-candidate-invalid',
-    'an accepted source-owned body stays static until a complete replacement transfers pose ownership',
-    'keep its ECS RigidBody static, or first retire the source with an empty static candidate',
-    {
-      entity,
-      candidateId: committed.candidateId,
-      actual: requestedType,
-      ...(normalizationFailure === undefined
-        ? {}
-        : {
-            reason:
-              normalizationFailure instanceof Error
-                ? normalizationFailure.message
-                : String(normalizationFailure),
-          }),
-    },
-    normalizationFailure === undefined ? undefined : { cause: normalizationFailure },
-  );
-  derivedFailures.set(
-    entity,
-    Object.freeze({
-      candidateId: committed.candidateId,
-      entity,
-      revision: committed.revision,
-      fixedStep: readFixedStep(),
-      error,
-      recovery: 'old-state-retained',
-    }),
-  );
-}
-
-export function runRemoveEntity(
-  readSolverPending: () => boolean,
-  solverRetiredEntities: Set<number>,
-  groupedContactEvents: import('./grouped-contact-events.js').GroupedContactEvents,
-  isolatedPairs: Map<string, import('./physics-entity-records.js').IsolatedPair>,
-  retireIsolatedPair: (key: string, pair: IsolatedPair) => void,
-  entityMap: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
-  bodyForEntity: (entity: number) => RapierRigidBody | undefined,
-  bodyColliders: (body: RapierRigidBody) => RapierWorld[],
-  isolationColliderOwners: Map<number, number>,
-  derivedCandidates: Map<string, import('./derived-candidate-records.js').DerivedCandidateRecord>,
-  rejectPreparedCandidate: (record: DerivedCandidateRecord, error: DerivedPhysicsError) => void,
-  derivedBodies: Map<number, import('./derived-candidate-records.js').DerivedBodyRecord>,
-  removeNativeCollider: (handle: number) => void,
-  derivedPublications: Map<number, import('@forgeax/engine-physics').DerivedPhysicsPublication>,
-  derivedFailures: Map<number, import('@forgeax/engine-physics').DerivedPhysicsFailure>,
-  derivedPoisonedEntities: Set<number>,
-  derivedConstraints: Map<string, import('./derived-candidate-records.js').DerivedConstraintRecord>,
-  removeNativeConstraint: (handle: number) => void,
-  pendingDerivedCandidates: Set<string>,
-  releaseDerivedCandidate: (candidateId: string) => void,
-  collisionPairs: Map<number, Set<number>>,
-  removePair: (a: number, b: number) => boolean,
-  pushCollisionEvent: (event: Rapier3DCollisionEvent) => void,
-  removeKccController: (entity: number) => void,
-  readRaw: () => RapierWorld,
-  readSharedGeometry: () => SharedCollisionGeometry | undefined,
-  terrainColliders: Map<number, { asset: number; collider: number; body: number }>,
-  dirtyPairPolicies: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
-  derivedBodySources: Map<number, import('./derived-candidate-records.js').DerivedBodySource>,
-  motionReadback: import('./body-motion-readback.js').BodyMotionReadback,
-  entity: number,
-): void {
-  if (readSolverPending()) {
-    solverRetiredEntities.add(entity);
-    return;
-  }
-  groupedContactEvents.removeEntity(entity);
-  for (const [key, pair] of isolatedPairs) {
-    if (pair.input.entityA === entity || pair.input.entityB === entity)
-      retireIsolatedPair(key, pair);
-  }
-  const record = entityMap.get(entity);
-  if (!record) return;
-  const removedBody = bodyForEntity(entity);
-  const removedColliders = removedBody === undefined ? [] : bodyColliders(removedBody);
-  if (removedBody !== undefined)
-    for (const collider of removedColliders) isolationColliderOwners.delete(collider.handle);
-  const rejectRemovedBodyCandidates = () => {
-    for (const candidate of derivedCandidates.values()) {
-      if (
-        candidate.input.entity !== entity ||
-        candidate.batch === undefined ||
-        (candidate.state !== 'ready' && candidate.state !== 'queued')
-      )
-        continue;
-      rejectPreparedCandidate(
-        candidate,
-        new DerivedPhysicsError(
-          'derived-body-not-found',
-          'all grouped bodies remain live until admission',
-          'prepare a new complete group after entity reconciliation',
-          { entity },
-        ),
+      const visitIntersections = (cb: (collider: RapierCollider) => boolean) =>
+        this.raw.intersectionsWithShape(
+          position,
+          rotation,
+          shape,
+          cb,
+          flags,
+          input.filterMask,
+          undefined,
+          undefined,
+          eligible,
+        );
+      let fraction = 0;
+      const recordHit = (entity: number, evidence: readonly [PhysicsVector, PhysicsVector]) => {
+        excluded.add(entity);
+        hits.push({ entity, point: evidence[0], normal: evidence[1], fraction });
+      };
+      const moving = input.motion.some((value) => Math.fround(value) !== 0);
+      if (moving) {
+        if (input.initialOverlap === 'ignore') {
+          visitIntersections((collider) => {
+            const entity = entityOf(collider);
+            if (entity !== undefined) excluded.add(entity);
+            return true;
+          });
+        }
+        const hit = castShape(position);
+        if (hit === null) return ok({ hits, truncated: false });
+        const entity = entityOf(hit.collider);
+        fraction = hit.time_of_impact;
+        const evidence = readContactPair(hit.witness1, hit.normal1);
+        if (
+          entity === undefined ||
+          !Number.isFinite(fraction) ||
+          fraction < 0 ||
+          fraction > 1 ||
+          evidence === undefined
+        )
+          return err(queryFailed('native sweep returned invalid contact evidence'));
+        recordHit(entity, evidence);
+        position.x += input.motion[0] * fraction;
+        position.y += input.motion[1] * fraction;
+        position.z += input.motion[2] * fraction;
+        if (!finitePhysicsVector([position.x, position.y, position.z], 3))
+          return err(queryFailed('native impact pose is not finite'));
+      }
+      let { truncated, failure } = collectImpactOverlaps(
+        shape,
+        position,
+        rotation,
+        input.maxHits,
+        hits,
+        visitIntersections,
+        entityOf,
+        recordHit,
       );
+      if (failure === undefined && !truncated && moving) {
+        ({ truncated, failure } = collectImpactTies(
+          toRapierVec3(input.origin),
+          fraction,
+          input.maxHits,
+          hits,
+          castShape,
+          entityOf,
+          recordHit,
+        ));
+      }
+      return failure === undefined ? ok({ hits, truncated }) : err(failure);
+    } catch (cause) {
+      return err(queryFailed(String(cause)));
     }
-  };
-  rejectRemovedBodyCandidates();
-  retireRemovedPhysicsEntity(
-    entityMap,
-    derivedCandidates,
-    derivedBodies,
-    removeNativeCollider,
-    derivedPublications,
-    derivedFailures,
-    derivedPoisonedEntities,
-    derivedConstraints,
-    removeNativeConstraint,
-    pendingDerivedCandidates,
-    releaseDerivedCandidate,
-    collisionPairs,
-    removePair,
-    pushCollisionEvent,
-    removeKccController,
-    readRaw,
-    readSharedGeometry,
-    terrainColliders,
-    dirtyPairPolicies,
-    derivedBodySources,
-    motionReadback,
-    entity,
-    record,
-    removedColliders,
-  );
-}
+  }
 
-function retireRemovedPhysicsEntity(
-  entityMap: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
-  derivedCandidates: Map<string, import('./derived-candidate-records.js').DerivedCandidateRecord>,
-  derivedBodies: Map<number, import('./derived-candidate-records.js').DerivedBodyRecord>,
-  removeNativeCollider: (handle: number) => void,
-  derivedPublications: Map<number, import('@forgeax/engine-physics').DerivedPhysicsPublication>,
-  derivedFailures: Map<number, import('@forgeax/engine-physics').DerivedPhysicsFailure>,
-  derivedPoisonedEntities: Set<number>,
-  derivedConstraints: Map<string, import('./derived-candidate-records.js').DerivedConstraintRecord>,
-  removeNativeConstraint: (handle: number) => void,
-  pendingDerivedCandidates: Set<string>,
-  releaseDerivedCandidate: (candidateId: string) => void,
-  collisionPairs: Map<number, Set<number>>,
-  removePair: (a: number, b: number) => boolean,
-  pushCollisionEvent: (event: Rapier3DCollisionEvent) => void,
-  removeKccController: (entity: number) => void,
-  readRaw: () => RapierWorld,
-  readSharedGeometry: () => SharedCollisionGeometry | undefined,
-  terrainColliders: Map<number, { asset: number; collider: number; body: number }>,
-  dirtyPairPolicies: Map<number, import('./physics-entity-records.js').PhysicsEntityRecord>,
-  derivedBodySources: Map<number, import('./derived-candidate-records.js').DerivedBodySource>,
-  motionReadback: import('./body-motion-readback.js').BodyMotionReadback,
-  entity: number,
-  record: import('./physics-entity-records.js').PhysicsEntityRecord,
-  removedColliders: RapierWorld[],
-): void {
-  const derived = derivedBodies.get(entity);
-  if (derived !== undefined) {
-    for (const handle of derived.shapes.flatMap(derivedShapeHandles)) removeNativeCollider(handle);
-    derivedBodies.delete(entity);
-    derivedPublications.delete(entity);
+  sweepSphere(input: SphereSweepQuery): Result<SphereSweepResult, PhysicsQueryFailure> {
+    return this.runShapeSweep(
+      input,
+      validateSphereSweepQuery(input),
+      { kind: 'sphere', radius: input.radius },
+      IDENTITY_ROT,
+    );
   }
-  derivedFailures.delete(entity);
-  derivedPoisonedEntities.delete(entity);
-  for (const [id, constraint] of derivedConstraints) {
-    if (constraint.input.bodyA === entity || constraint.input.bodyB === entity) {
-      removeNativeConstraint(constraint.handle);
-      derivedConstraints.delete(id);
-    }
-  }
-  for (const [id, candidate] of derivedCandidates) {
-    if (candidate.input.entity !== entity) continue;
-    for (const collider of candidate.nativeColliders) removeNativeCollider(collider.handle);
-    pendingDerivedCandidates.delete(id);
-    releaseDerivedCandidate(id);
-  }
-  const ownPairs = [...(collisionPairs.get(entity) ?? [])];
-  for (const other of ownPairs) {
-    if (removePair(entity, other)) {
-      pushCollisionEvent({ type: 'stopped', entityA: entity, entityB: other });
-    }
-  }
-  removeKccController(entity); // D-3: clear cached KCC before body removal
-  // biome-ignore lint/suspicious/noExplicitAny: Rapier World.removeRigidBody
-  (readRaw() as any).removeRigidBody({ handle: record.bodyHandle } as RapierRigidBody);
-  for (const collider of removedColliders) readSharedGeometry()?.detach(collider.handle);
-  terrainColliders.delete(entity);
-  entityMap.delete(entity);
-  dirtyPairPolicies.delete(entity);
-  derivedBodySources.delete(entity);
-  motionReadback.notify(entity);
-  // Clear the despawned entity from every overlap set so a collected Core does
-  // not linger in the player's CollidingEntities (Rapier emits no `stopped`
-  // event when a collider is removed mid-overlap).
-  const own = collisionPairs.get(entity);
-  if (own) {
-    for (const other of own) collisionPairs.get(other)?.delete(entity);
-    collisionPairs.delete(entity);
+
+  sweepShape(input: ShapeSweepQuery): Result<ShapeSweepResult, PhysicsQueryFailure> {
+    return this.runShapeSweep(
+      input,
+      validateShapeSweepQuery(input),
+      input.shape,
+      input.rotation ?? IDENTITY_ROT,
+    );
   }
 }

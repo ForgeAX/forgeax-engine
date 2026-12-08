@@ -39,15 +39,15 @@ it('retains the exact Standard matrix and all four maintained lean Water lanes',
   const rows = [...supportedVariantDefines(axes)];
   const constrained = [...supportedVariantDefines(axes, { STORAGE_BUFFER_AVAILABLE: false })];
   expect(constrained).toEqual(rows.filter((row) => row.STORAGE_BUFFER_AVAILABLE === false));
-  expect(rows).toHaveLength(13000);
+  expect(rows).toHaveLength(13064);
   expect(rows.every(isSupportedVariantDefines)).toBe(true);
   const withoutSsr = rows.filter((row) => !row.FORWARD_INLINE_SSR);
   const withSsr = rows.filter((row) => row.FORWARD_INLINE_SSR);
   expect(withoutSsr).toHaveLength(11272);
-  expect(withSsr).toHaveLength(1728);
+  expect(withSsr).toHaveLength(1792);
   const withoutSsrKeys = new Set(withoutSsr.map((row) => JSON.stringify(row)));
   for (const row of withSsr) {
-    expect(row.EXTENDED_LIGHTING_AVAILABLE).toBe(true);
+    expect(row.EXTENDED_LIGHTING_AVAILABLE || !row.STORAGE_BUFFER_AVAILABLE).toBe(true);
     expect(row.REFLECTION_FALLBACK_AVAILABLE).toBe(false);
     expect(row.VISIBLE_SURFACE_AVAILABLE).toBe(false);
     expect(withoutSsrKeys.has(JSON.stringify({ ...row, FORWARD_INLINE_SSR: false }))).toBe(true);

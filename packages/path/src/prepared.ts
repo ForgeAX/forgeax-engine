@@ -1,6 +1,7 @@
 import {
   curve3,
   type Mat4,
+  mat3,
   mat4,
   quat,
   type Vec3,
@@ -9,8 +10,106 @@ import {
 } from '@forgeax/engine-math';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { type PathDefinition, PathParameterization } from './components';
-import { invalidPath, type PathError } from './errors';
-import { createPathSample, orientSample, type PathSample, projectNormal } from './frame';
+
+export type PathError = {
+  readonly expected: string;
+  readonly hint: string;
+} & (
+  | { readonly code: 'path-invalid-input'; readonly detail: { readonly field: string } }
+  | {
+      readonly code: 'path-binding-invalid';
+      readonly detail: { readonly entity: number; readonly path: number };
+    }
+  | { readonly code: 'path-motion-conflict'; readonly detail: { readonly entity: number } }
+  | { readonly code: 'path-parent-frame-unsupported'; readonly detail: { readonly entity: number } }
+);
+export type PathErrorCode = PathError['code'];
+export function invalidPath(field: string, expected: string): PathError {
+  return {
+    code: 'path-invalid-input',
+    detail: { field },
+    expected,
+    hint: `Correct ${field} in the authored Scene or runtime write and retry.`,
+  };
+}
+
+function writeFrameMatrix(out: Float32Array, right: Vec3, up: Vec3, forward: Vec3): void {
+  for (let i = 0; i < 3; i++) {
+    out[i] = right[i] as number;
+    out[3 + i] = up[i] as number;
+    out[6 + i] = forward[i] as number;
+  }
+}
+
+export function projectNormal(out: Vec3, normal: ArrayLike<number>, tangent: Vec3): void {
+  const dot =
+    (normal[0] as number) * (tangent[0] as number) +
+    (normal[1] as number) * (tangent[1] as number) +
+    (normal[2] as number) * (tangent[2] as number);
+  for (let i = 0; i < 3; i++) out[i] = (normal[i] as number) - dot * (tangent[i] as number);
+  if (vec3.length(out) < 1e-6) {
+    let axis = 0;
+    for (let i = 1; i < 3; i++)
+      if (Math.abs(tangent[i] as number) < Math.abs(tangent[axis] as number)) axis = i;
+    for (let i = 0; i < 3; i++)
+      out[i] = (i === axis ? 1 : 0) - (tangent[axis] as number) * (tangent[i] as number);
+  }
+  vec3.normalize(out, out);
+}
+
+export function createPathSample() {
+  return {
+    position: vec3.create(),
+    rotation: quat.create(),
+    tangent: vec3.create(),
+    normal: vec3.create(),
+    right: vec3.create(),
+    local: vec3.create(),
+    matrix: mat3.create(),
+    model: quat.create(),
+    roll: quat.create(),
+  };
+}
+export type PathSample = ReturnType<typeof createPathSample>;
+
+function orientSample(
+  out: PathSample,
+  direction: number,
+  forward: number,
+  up: number,
+  roll: number,
+): void {
+  if (!Number.isFinite(direction)) throw invalidPath('direction', 'Finite travel direction');
+  if (
+    !Number.isInteger(forward) ||
+    forward < 0 ||
+    forward > 5 ||
+    !Number.isInteger(up) ||
+    up < 0 ||
+    up > 5 ||
+    forward >> 1 === up >> 1
+  )
+    throw invalidPath('model axes', 'Distinct signed X/Y/Z forward and up axes');
+  if (!Number.isFinite(roll)) throw invalidPath('roll', 'Finite radians');
+  if (direction < 0) vec3.scale(out.tangent, out.tangent, -1);
+  projectNormal(out.normal, out.normal, out.tangent);
+  vec3.cross(out.right, out.normal, out.tangent);
+  writeFrameMatrix(out.matrix, out.right, out.normal, out.tangent);
+  quat.fromRotationMatrix(out.rotation, out.matrix);
+  out.local.fill(0);
+  out.local[forward >> 1] = forward % 2 === 0 ? 1 : -1;
+  out.normal.fill(0);
+  out.normal[up >> 1] = up % 2 === 0 ? 1 : -1;
+  vec3.cross(out.right, out.normal, out.local);
+  writeFrameMatrix(out.matrix, out.right, out.normal, out.local);
+  quat.fromRotationMatrix(out.model, out.matrix);
+  quat.invert(out.model, out.model);
+  vec3.set(out.local, 0, 0, 1);
+  quat.fromAxisAngle(out.roll, out.local, roll);
+  quat.multiply(out.rotation, out.rotation, out.roll);
+  quat.multiply(out.rotation, out.rotation, out.model);
+  quat.normalize(out.rotation, out.rotation);
+}
 
 export const PATH_MAX_POINTS = 4096;
 export const PATH_MAX_SUBDIVISIONS = 65536;

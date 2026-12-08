@@ -1,4 +1,4 @@
-import type { CatalogDiagnosticCause } from '@forgeax/engine-types';
+import type { CatalogDiagnostic, CatalogDiagnosticCause } from '@forgeax/engine-types';
 export const PLUGIN_PACK_FAILURE_STAGES = [
   'config',
   'scan',
@@ -107,4 +107,26 @@ export function projectFailureCause(value: unknown): CatalogDiagnosticCause | un
     return Object.keys(result).length > 0 ? result : undefined;
   };
   return project(value, 0);
+}
+
+type RuntimeDiagnosticInput = Omit<CatalogDiagnostic, 'severity' | 'cause'> & {
+  readonly message: string;
+  readonly cause?: unknown;
+};
+
+export function projectRuntimeDiagnostics(
+  diagnostics: readonly RuntimeDiagnosticInput[],
+): readonly CatalogDiagnostic[] {
+  return diagnostics.map(({ code, message, expected, actual, hint, cause }) => {
+    const projectedCause = projectFailureCause(cause);
+    return {
+      code,
+      ...(projectedCause === undefined ? {} : { cause: projectedCause }),
+      severity: 'blocking' as const,
+      message,
+      ...(expected === undefined ? {} : { expected }),
+      ...(actual === undefined ? {} : { actual }),
+      ...(hint === undefined ? {} : { hint }),
+    };
+  });
 }

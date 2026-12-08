@@ -11,6 +11,13 @@ import {
   type TextureView,
 } from '@forgeax/engine-rhi';
 import {
+  bglBuf,
+  bglSamp,
+  bglTex,
+  createFullscreenRenderPipeline,
+  STAGE_F,
+} from '../assembly/bgl-helpers';
+import {
   GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_COPY_SRC,
   GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING,
@@ -82,28 +89,25 @@ export function createPmremPipeline(
 ): Result<PmremPipeline, RhiError> {
   const parametersLayout = device.createBindGroupLayout({
     label: 'pmrem-parameters',
-    entries: [{ binding: 1, visibility: 2, buffer: { type: 'uniform', minBindingSize: 16 } }],
+    entries: [bglBuf(1, STAGE_F, 'uniform', undefined, 16)],
   });
   if (!parametersLayout.ok) return parametersLayout;
   const inputLayout = device.createBindGroupLayout({
     label: 'pmrem-inputs',
-    entries: [
-      { binding: 0, visibility: 2, texture: { sampleType: 'float', viewDimension: 'cube' } },
-      { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
-      { binding: 2, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
-    ],
+    entries: [bglTex(0, STAGE_F, 'float', 'cube'), bglSamp(1, STAGE_F), bglTex(2, STAGE_F)],
   });
   if (!inputLayout.ok) return inputLayout;
   const layout = device.createPipelineLayout({
     bindGroupLayouts: [parametersLayout.value, inputLayout.value],
   });
   if (!layout.ok) return layout;
-  const pipeline = device.createRenderPipeline({
+  const pipeline = createFullscreenRenderPipeline(device, {
     label: 'ibl-prefilter-pipeline',
     layout: layout.value,
-    vertex: { module, entryPoint: 'cubemap_vs', buffers: [] },
-    fragment: { module, entryPoint: 'prefilterEnv_fs', targets: [{ format }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    module,
+    vertexEntry: 'cubemap_vs',
+    fragmentEntry: 'prefilterEnv_fs',
+    targets: [{ format }],
   });
   if (!pipeline.ok) return pipeline;
   return ok({

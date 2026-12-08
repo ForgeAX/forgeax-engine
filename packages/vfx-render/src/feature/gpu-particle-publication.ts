@@ -22,46 +22,28 @@ import type {
 } from '@forgeax/engine-vfx';
 
 import { RenderFeatureStageFailedError } from '../../../render/src/errors/render';
-
 import type { VfxDataInterfaceRegistry } from '../host/data-interface-providers.js';
-
 import type { ParticleRenderCamera, ParticleRenderCameraSource } from './camera.js';
-
 import { emitterHasNoProviders } from './emitter-program.js';
-
 import type { createVfxForceFieldPreparation, PreparedVfxForceFields } from './force-fields.js';
-
 import type { VfxRenderObservation } from './inspect.js';
-
 import type { VfxIntentReference } from './intent-publication.js';
-
 import type { ParticleMaterialSource } from './material-source.js';
-
 import { resolveFields } from './provider-resolution.js';
 
 export const IDENTITY = 'forgeax.vfx-render.gpu-particles';
-
 export type ParticleRenderer = ParticleRendererSourceV3;
 
 export interface GpuParticleFeatureOptions {
   readonly dependencies?: readonly string[];
   readonly camera: ParticleRenderCameraSource;
-  /** Same-build diagnostic A/B. Opt in to validated view-local graph isolation. */
   readonly isolateViewGraph?: boolean;
-  /**
-   * Capture policy; defaults to `all` (planar, probe and cube captures show
-   * particles). Each captured face adds a particle pass; pass `display-only`
-   * to opt out.
-   */
   readonly capture?:
     | 'all'
     | 'display-only'
     | { readonly faces: readonly ('planar' | 'probe' | 'cube')[] };
-  /** Diagnostic opt-in until the complete instance-arena owner is qualified. */
   readonly instanceArenas?: boolean;
-  /** Build a Host-private primary plan instead of publishing a raw declaration tree. */
   readonly nativePlanning?: boolean;
-  /** Reuse admitted native resources; requires native planning and instance arenas. */
   readonly retainedResources?: boolean;
   readonly sceneSdf?: { read(world: World): RenderFeatureSceneSdfDescriptor | undefined };
   readonly dataInterfaces?: VfxDataInterfaceOwner;

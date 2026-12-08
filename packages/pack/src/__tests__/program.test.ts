@@ -5,6 +5,7 @@ import {
   loadPackProgram,
   packProgramModuleIdentity,
   preparePackProgram,
+  preparePackProgramSelections,
   verifyPackProgram,
 } from '../program.js';
 
@@ -102,6 +103,41 @@ describe('portable Pack programs', () => {
       error: { code: 'pack-program-load-failed' },
     });
   });
+  it('publishes shipped Worker programs directly and keeps new programs on the browser host', async () => {
+    const prepare = (value: number) =>
+      preparePackProgram({
+        entry: 'entry.js',
+        export: 'value',
+        modules: { 'entry.js': `export const value = ${value};` },
+      }).unwrap();
+    const shipped = prepare(7);
+    const imported = prepare(8);
+    const staticUrl = 'https://game.example/assets/shipped.js';
+    const importedUrl = 'data:text/javascript,export const value = 8;';
+    const published: string[] = [];
+    const host = createStaticPackProgramHost(
+      [{ modules: shipped.modules, load: async () => ({ value: 7 }), taskUrl: () => staticUrl }],
+      {},
+      {
+        async publish(program) {
+          published.push(program.digest);
+          return importedUrl;
+        },
+      },
+    );
+    expect(await host.publishForTask?.(shipped, {})).toBe(staticUrl);
+    expect((await loadPackProgram(shipped, {}, host)).unwrap()).toBe(7);
+    expect(published).toEqual([]);
+    await expect(host.importModule?.(importedUrl)).rejects.toThrow('not been admitted');
+    expect(await host.publishForTask?.(imported, {})).toBe(importedUrl);
+    expect((await loadPackProgram(imported, {}, host)).unwrap()).toBe(8);
+    expect(published).toEqual([imported.digest, imported.digest]);
+    await expect(
+      host.publishForTask?.({ ...imported, digest: shipped.digest }, {}),
+    ).rejects.toThrow();
+    expect(published).toEqual([imported.digest, imported.digest]);
+  });
+
   it('shares module state across selected exports and entries of the same closure', async () => {
     const modules = {
       'a.js': "export { state as first } from './shared.js';",
@@ -236,6 +272,21 @@ describe('portable Pack programs', () => {
     ).toMatchObject({ ok: false, error: { code } });
   });
 
+  it('rechecks mutable wire programs while a verified snapshot stays usable', async () => {
+    const modules = { 'entry.mjs': 'export const value = 1;' };
+    const wire = {
+      ...preparePackProgram({ entry: 'entry.mjs', export: 'value', modules }).unwrap(),
+      modules,
+    };
+    const snapshot = verifyPackProgram(wire).unwrap();
+    modules['entry.mjs'] = 'export const value = 2;';
+    expect(verifyPackProgram(wire)).toMatchObject({
+      ok: false,
+      error: { code: 'pack-program-integrity-mismatch' },
+    });
+    expect((await loadPackProgram(snapshot)).unwrap()).toBe(1);
+  });
+
   it('checks selected exports only at explicit load and rejects tampered artifacts before evaluation', async () => {
     const prepared = preparePackProgram({
       entry: 'main.js',
@@ -250,6 +301,48 @@ describe('portable Pack programs', () => {
     expect(await loadPackProgram(changed)).toMatchObject({
       ok: false,
       error: { code: 'pack-program-integrity-mismatch' },
+    });
+  });
+
+  it('seals one graph for several entries and revalidates edits on the next delivery', () => {
+    const modules = {
+      'first.js': "export { value } from 'host';",
+      'second.js': "export { value } from './first.js';",
+    };
+    const imports = { host: 'v1' };
+    const graph = { modules, imports };
+    const entries = [
+      ['first', 'first.js'],
+      ['second', 'second.js'],
+    ] as const;
+    const batch = preparePackProgramSelections(graph, entries, 'value').unwrap();
+    expect(batch.graph.modules).not.toBe(modules);
+    expect(Object.isFrozen(batch.graph.modules)).toBe(true);
+    for (const [key, selection] of batch.programs) {
+      expect(selection.entry).toBe(`${key}.js`);
+      const full = preparePackProgram({
+        ...graph,
+        entry: selection.entry,
+        export: 'value',
+      }).unwrap();
+      expect(selection.digest).toBe(full.digest);
+      expect(verifyPackProgram({ ...batch.graph, ...selection }).ok).toBe(true);
+    }
+    expect(preparePackProgramSelections(graph, [...entries, ['x', 'missing.js']], 'value').ok).toBe(
+      false,
+    );
+    expect(preparePackProgramSelections(graph, [], 'value').unwrap()).toEqual({
+      graph,
+      programs: [],
+    });
+    imports.host = 'v2';
+    expect(preparePackProgramSelections(graph, entries, 'value').unwrap().programs).not.toEqual(
+      batch.programs,
+    );
+    modules['first.js'] = "export { value } from 'other';";
+    expect(preparePackProgramSelections(graph, entries, 'value')).toMatchObject({
+      ok: false,
+      error: { code: 'pack-program-dependency-unavailable' },
     });
   });
 

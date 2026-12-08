@@ -1,4 +1,4 @@
-import { type BlitzDocument, isInert, UiElement, UiEvent, type UiNode } from './dom.js';
+import { type BlitzDocument, isInert, UiDomError, UiElement, UiEvent, type UiNode } from './dom.js';
 
 /** Logical viewport coordinates, independent of the display drawing-buffer scale. */
 export interface UiPointerInput {
@@ -21,6 +21,50 @@ export interface UiKeyInput {
   /** Native keyboard editing. Text is already interpreted by the platform. */
   readonly nativeText?: { readonly text?: string };
 }
+export interface UiWheelInput {
+  readonly x: number;
+  readonly y: number;
+  readonly deltaX: number;
+  readonly deltaY: number;
+  readonly shiftKey?: boolean;
+  readonly ctrlKey?: boolean;
+  readonly altKey?: boolean;
+  readonly metaKey?: boolean;
+}
+
+/** A wheel event for native DOM hosts, with deltas expressed in CSS pixels by default. */
+export class UiWheelEvent extends UiEvent {
+  static readonly DOM_DELTA_PIXEL = 0;
+  static readonly DOM_DELTA_LINE = 1;
+  static readonly DOM_DELTA_PAGE = 2;
+  readonly clientX: number;
+  readonly clientY: number;
+  readonly deltaX: number;
+  readonly deltaY: number;
+  readonly deltaZ: number;
+  readonly deltaMode: number;
+  readonly shiftKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly altKey: boolean;
+  readonly metaKey: boolean;
+
+  constructor(
+    type: string,
+    init: Omit<WheelEventInit, 'relatedTarget'> & { timeStamp?: number } = {},
+  ) {
+    super(type, init);
+    this.clientX = init.clientX ?? 0;
+    this.clientY = init.clientY ?? 0;
+    this.deltaX = init.deltaX ?? 0;
+    this.deltaY = init.deltaY ?? 0;
+    this.deltaZ = init.deltaZ ?? 0;
+    this.deltaMode = init.deltaMode ?? UiWheelEvent.DOM_DELTA_PIXEL;
+    this.shiftKey = init.shiftKey ?? false;
+    this.ctrlKey = init.ctrlKey ?? false;
+    this.altKey = init.altKey ?? false;
+    this.metaKey = init.metaKey ?? false;
+  }
+}
 export interface UiTextEditor {
   readonly value: string;
   readonly type: string;
@@ -30,12 +74,7 @@ export interface UiTextEditor {
 /** Native providers supply facts; the document owns defaults, focus, values and validation. */
 export interface BlitzUiInput {
   pointer(event: UiPointerInput): boolean;
-  wheel(event: {
-    readonly x: number;
-    readonly y: number;
-    readonly deltaX: number;
-    readonly deltaY: number;
-  }): boolean;
+  wheel(event: UiWheelInput): boolean;
   key(event: UiKeyInput): boolean;
   text(value: string): void;
   /** Commit an accepted edit without submitting a form or changing DOM focus. */
@@ -59,6 +98,7 @@ export interface BlitzDesktopInput extends BlitzUiInput {
 }
 interface Contact {
   readonly target: UiElement;
+  readonly pointerType: 'touch' | 'mouse' | 'pen';
   readonly startX: number;
   readonly startY: number;
   readonly panAxes: number;
@@ -66,6 +106,7 @@ interface Contact {
   y: number;
   scrolling: boolean;
   cancelled: boolean;
+  capturedBy: UiElement | null;
   rangeValue?: string;
   select?: boolean;
   numberStep?: boolean;
@@ -86,14 +127,15 @@ function dispatch(
   type: string,
   properties: object = {},
   cancelable = true,
+  bubbles = true,
 ): boolean {
   if (target.realm.isDisposed) return false;
   const accepted = target.dispatchEvent(
     Object.assign(
       new UiEvent(type, {
-        bubbles: true,
+        bubbles,
         cancelable,
-        composed: true,
+        composed: bubbles,
         timeStamp: target.realm.time,
       }),
       properties,
@@ -162,11 +204,71 @@ export class BlitzInput implements BlitzDesktopInput {
   private committedValue = '';
   private compositionOwner: UiElement | undefined;
   private spaceTarget: UiElement | null = null;
+  private mouseHoverTarget: UiElement | null = null;
   private disposed = false;
   constructor(private readonly dom: BlitzDocument) {
     dom.focusListeners.add(this.focusChanged);
     dom.formResetListeners.add(this.formReset);
+    dom.pointerCapture = {
+      set: (element, pointerId) => this.setPointerCapture(element, pointerId),
+      release: (element, pointerId) => this.releasePointerCapture(element, pointerId),
+      has: (element, pointerId) => this.hasPointerCapture(element, pointerId),
+    };
     this.focusChanged();
+  }
+  private captureEventProps(pointerId: number, contact: Contact) {
+    return {
+      pointerId,
+      pointerType: contact.pointerType,
+      clientX: contact.x,
+      clientY: contact.y,
+      pageX: contact.x,
+      pageY: contact.y,
+      isPrimary: this.contacts.keys().next().value === pointerId,
+    };
+  }
+  private setPointerCapture(element: UiElement, pointerId: number): void {
+    if (this.disposed) return;
+    const contact = this.contacts.get(pointerId);
+    if (!contact) throw new UiDomError('setPointerCapture', 'NotFoundError');
+    if (!element.isConnected || isInert(element))
+      throw new UiDomError('setPointerCapture', 'InvalidStateError');
+    const previous = contact.capturedBy;
+    if (previous === element) return;
+    contact.capturedBy = element;
+    const props = this.captureEventProps(pointerId, contact);
+    if (previous?.isConnected) dispatch(previous, 'lostpointercapture', props, false);
+    if (!this.disposed && contact.capturedBy === element && element.isConnected)
+      dispatch(element, 'gotpointercapture', props, false);
+  }
+  private releasePointerCapture(element: UiElement, pointerId: number): void {
+    if (this.disposed) return;
+    const contact = this.contacts.get(pointerId);
+    if (!contact) throw new UiDomError('releasePointerCapture', 'NotFoundError');
+    if (contact.capturedBy !== element) return;
+    contact.capturedBy = null;
+    if (element.isConnected)
+      dispatch(element, 'lostpointercapture', this.captureEventProps(pointerId, contact), false);
+  }
+  private hasPointerCapture(element: UiElement, pointerId: number): boolean {
+    if (this.disposed) return false;
+    const contact = this.contacts.get(pointerId);
+    return contact?.capturedBy === element && element.isConnected && !isInert(element);
+  }
+  private resolveActiveTarget(contact: Contact): UiElement {
+    const captured = contact.capturedBy;
+    if (captured) {
+      if (captured.isConnected && !isInert(captured)) return captured;
+      contact.capturedBy = null;
+    }
+    return contact.target;
+  }
+  private releaseImplicitCapture(pointerId: number, contact: Contact): void {
+    const captured = contact.capturedBy;
+    if (!captured) return;
+    contact.capturedBy = null;
+    if (!this.disposed && captured.isConnected)
+      dispatch(captured, 'lostpointercapture', this.captureEventProps(pointerId, contact), false);
   }
   private readonly formReset = (form: UiElement): void => {
     const editor = this.editor;
@@ -227,20 +329,97 @@ export class BlitzInput implements BlitzDesktopInput {
       isPrimary: this.contacts.keys().next().value === event.pointerId,
     };
   }
+  private setHover(target: UiElement | null, position?: { x: number; y: number }): void {
+    const id = target?.coreId ?? 0n;
+    this.dom.read('input.hover', (core) => {
+      const binding = core as typeof core & {
+        set_hover_at?: (id: bigint, x: number, y: number) => void;
+      };
+      if (position && target?.localName === 'input' && binding.set_hover_at)
+        binding.set_hover_at(id, position.x, position.y);
+      else core.set_hover(id);
+    });
+  }
+  private updateMouseHover(
+    target: UiElement | null,
+    properties: object,
+    position?: { x: number; y: number },
+  ): void {
+    const previous = this.mouseHoverTarget;
+    if (previous !== target || target?.localName === 'input') this.setHover(target, position);
+    if (previous === target) return;
+    this.mouseHoverTarget = target;
+    const path = (start: UiElement | null) => {
+      const nodes: UiElement[] = [];
+      for (let node = start; node; node = parentElement(node)) nodes.push(node);
+      return nodes;
+    };
+    const oldPath = path(previous);
+    const newPath = path(target);
+    while (oldPath.length && newPath.length && oldPath.at(-1) === newPath.at(-1)) {
+      oldPath.pop();
+      newPath.pop();
+    }
+    newPath.reverse();
+    const leaving = { ...properties, relatedTarget: target };
+    const entering = { ...properties, relatedTarget: previous };
+    for (const prefix of ['pointer', 'mouse']) {
+      if (previous?.isConnected) dispatch(previous, `${prefix}out`, leaving);
+      for (const node of oldPath) {
+        if (node.isConnected) dispatch(node, `${prefix}leave`, leaving, false, false);
+      }
+      if (target?.isConnected) dispatch(target, `${prefix}over`, entering);
+      for (const node of newPath) {
+        if (node.isConnected) dispatch(node, `${prefix}enter`, entering, false, false);
+      }
+    }
+  }
+  private syncMouseHover(
+    event: UiPointerInput,
+    contact: Contact | undefined,
+    hit: UiElement | null,
+  ): boolean {
+    if (event.pointerType !== 'mouse') return true;
+    if (event.phase === 'cancel') {
+      this.updateMouseHover(null, this.pointerProperties(event));
+      return !this.disposed && !this.dom.isDisposed;
+    }
+    const target = contact?.capturedBy?.isConnected ? contact.capturedBy : hit;
+    const properties = {
+      ...this.pointerProperties(event),
+      button: -1,
+      buttons: contact ? 1 : 0,
+      pressure: contact ? 0.5 : 0,
+      isPrimary: true,
+    };
+    this.updateMouseHover(target, properties, event);
+    if (this.disposed || this.dom.isDisposed) return false;
+    if (!contact && event.phase === 'move' && hit?.isConnected) {
+      dispatch(hit, 'pointermove', properties);
+      dispatch(hit, 'mousemove', properties);
+    }
+    return true;
+  }
   pointer(event: UiPointerInput): boolean {
     if (this.disposed) return false;
     if (![event.x, event.y].every(Number.isFinite) || !Number.isSafeInteger(event.pointerId))
       throw new TypeError('UI pointer coordinates and identity must be finite');
-    const hit = this.hit(event.x, event.y);
-    if (event.phase === 'down') return this.pointerDown(event, hit);
     const contact = this.contacts.get(event.pointerId);
-    if (!contact) {
-      if (event.pointerType === 'mouse' && event.phase === 'move')
-        this.dom.read('input.hover', (core) => core.set_hover(hit?.coreId ?? 0n));
-      return false;
+    if (
+      event.pointerType === 'mouse' &&
+      !contact &&
+      this.scrollbarPointer(event.phase, event.x, event.y)
+    ) {
+      this.updateMouseHover(null, this.pointerProperties(event));
+      return true;
     }
+    const hit = this.hit(event.x, event.y);
+    if (!this.syncMouseHover(event, contact, hit)) return false;
+    if (event.phase === 'down') return this.pointerDown(event, hit?.isConnected ? hit : null);
+    if (!contact) return false;
     const properties = this.pointerProperties(event);
-    if (!contact.target.isConnected || isInert(contact.target)) contact.cancelled = true;
+    const activeTarget = this.resolveActiveTarget(contact);
+    if (!activeTarget.isConnected || isInert(activeTarget)) contact.cancelled = true;
     if (event.phase === 'move') this.pointerMove(event, contact, properties);
     else this.pointerEnd(event, contact, hit, properties);
     return true;
@@ -253,6 +432,7 @@ export class BlitzInput implements BlitzDesktopInput {
     }
     const contact: Contact = {
       target: hit,
+      pointerType: event.pointerType ?? 'touch',
       startX: event.x,
       startY: event.y,
       panAxes:
@@ -263,10 +443,11 @@ export class BlitzInput implements BlitzDesktopInput {
       y: event.y,
       scrolling: false,
       cancelled: false,
+      capturedBy: null,
     };
     this.contacts.set(event.pointerId, contact);
+    if (event.pointerType !== 'mouse') this.setHover(hit, event);
     this.dom.read('input.active', (core) => core.set_active(hit.coreId));
-    this.dom.read('input.hover', (core) => core.set_hover(hit.coreId));
     const properties = this.pointerProperties(event);
     if (
       dispatch(hit, 'pointerdown', properties) &&
@@ -298,7 +479,6 @@ export class BlitzInput implements BlitzDesktopInput {
       }
     } else if (hit.localName === 'select' && !hit.disabled) {
       contact.select = true;
-      this.selectPointer(hit, event.x, event.y, false);
     }
   }
   private pointerMove(event: UiPointerInput, contact: Contact, properties: object): void {
@@ -306,15 +486,15 @@ export class BlitzInput implements BlitzDesktopInput {
       dy = contact.y - event.y;
     contact.x = event.x;
     contact.y = event.y;
-    if (!contact.cancelled && !contact.scrolling)
-      dispatch(contact.target, 'pointermove', properties);
+    const activeTarget = this.resolveActiveTarget(contact);
+    if (!contact.cancelled && !contact.scrolling) dispatch(activeTarget, 'pointermove', properties);
     if (this.disposed) return;
     if (contact.rangeValue !== undefined) {
       if (!contact.cancelled && !contact.target.disabled)
         this.rangePointer(contact.target, event.x, event.y);
       return;
     }
-    if (contact.select || contact.numberStep) return;
+    if (contact.select || contact.numberStep || contact.capturedBy !== null) return;
     const moved = Math.hypot(event.x - contact.startX, event.y - contact.startY) > 6;
     if (contact.cancelled || !moved || contact.panAxes === 0) return;
     const changed = this.scroll(
@@ -325,7 +505,7 @@ export class BlitzInput implements BlitzDesktopInput {
     if (this.disposed) return;
     if (changed && !contact.scrolling) {
       contact.scrolling = true;
-      dispatch(contact.target, 'pointercancel', properties, false);
+      dispatch(activeTarget, 'pointercancel', properties, false);
       if (this.disposed) return;
       this.dom.read('input.active', (core) => core.set_active(0n));
     }
@@ -339,12 +519,18 @@ export class BlitzInput implements BlitzDesktopInput {
     this.contacts.delete(event.pointerId);
     this.dom.read('input.active', (core) => core.set_active(0n));
     if (event.pointerType !== 'mouse') this.dom.read('input.hover', (core) => core.set_hover(0n));
-    if (contact.cancelled || contact.scrolling) return;
-    if (event.phase === 'up') {
-      this.pointerUp(event, contact, hit, properties);
+    if (contact.cancelled || contact.scrolling) {
+      this.releaseImplicitCapture(event.pointerId, contact);
       return;
     }
-    dispatch(contact.target, 'pointercancel', properties, false);
+    if (event.phase === 'up') {
+      this.pointerUp(event, contact, hit, properties);
+      this.releaseImplicitCapture(event.pointerId, contact);
+      return;
+    }
+    const activeTarget = this.resolveActiveTarget(contact);
+    dispatch(activeTarget, 'pointercancel', properties, false);
+    this.releaseImplicitCapture(event.pointerId, contact);
     if (this.disposed) return;
     if (contact.select)
       this.dom.read('input.select.close', (core) => core.select_close(contact.target.coreId));
@@ -355,29 +541,31 @@ export class BlitzInput implements BlitzDesktopInput {
     hit: UiElement | null,
     properties: object,
   ): void {
-    const pointerAccepted = dispatch(contact.target, 'pointerup', properties, true);
+    const activeTarget = this.resolveActiveTarget(contact);
+    const pointerAccepted = dispatch(activeTarget, 'pointerup', properties, true);
     if (this.disposed) return;
-    const mouseAccepted = dispatch(contact.target, 'mouseup', properties);
+    const mouseAccepted = dispatch(activeTarget, 'mouseup', properties);
     if (this.disposed) return;
     if (contact.rangeValue !== undefined && contact.target.value !== contact.rangeValue)
       dispatch(contact.target, 'change', {}, false);
     if (contact.numberStep) this.commitText();
     if (this.disposed) return;
-    let clickAccepted = true;
     if (
-      hit &&
-      (hit === contact.target || contact.target.contains(hit)) &&
-      Math.hypot(event.x - contact.startX, event.y - contact.startY) <= 6
+      !hit ||
+      (hit !== contact.target && !contact.target.contains(hit)) ||
+      Math.hypot(event.x - contact.startX, event.y - contact.startY) > 6
     )
-      clickAccepted = this.click(contact, properties, pointerAccepted && mouseAccepted);
+      return;
+    const clickAccepted = this.click(contact, properties, pointerAccepted && mouseAccepted);
     if (
       contact.select &&
+      contact.target.isConnected &&
       !contact.target.disabled &&
       pointerAccepted &&
       mouseAccepted &&
       clickAccepted
     )
-      this.selectPointer(contact.target, event.x, event.y, true);
+      this.selectPointer(contact.target, event.x, event.y);
   }
   /**
    * Click an enabled released contact and request a text edit for its accepted editor.
@@ -422,38 +610,67 @@ export class BlitzInput implements BlitzDesktopInput {
     target.dispatchEvent(new UiEvent('input', { bubbles: true, composed: true }));
     if (!this.disposed) target.dispatchEvent(new UiEvent('change', { bubbles: true }));
   }
-  private selectPointer(target: UiElement, x: number, y: number, commit: boolean): void {
+  private selectPointer(target: UiElement, x: number, y: number): void {
     if (
       this.dom.read('input.select.pointer', (core) =>
-        core.select_pointer(target.coreId, x, y, commit),
+        core.select_pointer(target.coreId, x, y, true),
       )
     )
       this.selectChanged(target);
+  }
+  private dispatchScroll(targets: BigUint64Array): void {
+    for (const id of targets) {
+      if (this.disposed) break;
+      this.dom.wrap(id).dispatchEvent(new UiEvent('scroll'));
+    }
+  }
+  private scrollbarPointer(phase: UiPointerInput['phase'], x: number, y: number): boolean {
+    const changed = this.dom.read('input.scrollbar', (core) => {
+      const native = core as typeof core & {
+        scrollbar_pointer?: (
+          phase: UiPointerInput['phase'],
+          x: number,
+          y: number,
+        ) => BigUint64Array | null;
+      };
+      return native.scrollbar_pointer?.(phase, x, y);
+    });
+    if (changed == null) return false;
+    this.dispatchScroll(changed);
+    return true;
   }
   private scroll(target: UiElement, deltaX: number, deltaY: number): boolean {
     const changed = this.dom.read('input.scroll', (core) =>
       core.scroll_by_user(target.coreId, deltaX, deltaY),
     );
-    for (const id of changed) {
-      if (this.disposed) break;
-      this.dom.wrap(id).dispatchEvent(new UiEvent('scroll'));
-    }
+    this.dispatchScroll(changed);
     return changed.length > 0;
   }
-  wheel(event: { x: number; y: number; deltaX: number; deltaY: number }): boolean {
+  wheel(event: UiWheelInput): boolean {
     if (this.disposed) return false;
     const hit = this.hit(event.x, event.y);
     if (!hit) return false;
     if (
-      dispatch(hit, 'wheel', {
-        clientX: event.x,
-        clientY: event.y,
-        deltaX: event.deltaX,
-        deltaY: event.deltaY,
-        deltaMode: 0,
-      })
-    )
+      hit.dispatchEvent(
+        new UiWheelEvent('wheel', {
+          clientX: event.x,
+          clientY: event.y,
+          deltaX: event.deltaX,
+          deltaY: event.deltaY,
+          shiftKey: event.shiftKey ?? false,
+          ctrlKey: event.ctrlKey ?? false,
+          altKey: event.altKey ?? false,
+          metaKey: event.metaKey ?? false,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          timeStamp: this.dom.time,
+        }),
+      )
+    ) {
+      if (this.disposed || this.dom.isDisposed || !hit.isConnected) return true;
       this.scroll(hit, event.deltaX, event.deltaY);
+    }
     return true;
   }
   private updateFocusModality(event: UiKeyInput): void {
@@ -784,6 +1001,7 @@ export class BlitzInput implements BlitzDesktopInput {
   }
   cancel(options: { readonly preserveFocus?: boolean } = {}): void {
     if (this.disposed) return;
+    this.scrollbarPointer('cancel', 0, 0);
     const contacts = [...this.contacts];
     this.contacts.clear();
     const failures: unknown[] = [];
@@ -791,22 +1009,36 @@ export class BlitzInput implements BlitzDesktopInput {
       if (this.disposed) break;
       if (!contact.cancelled && !contact.scrolling) {
         try {
+          const activeTarget = this.resolveActiveTarget(contact);
           dispatch(
-            contact.target,
+            activeTarget,
             'pointercancel',
-            { pointerId, pointerType: 'touch', clientX: contact.x, clientY: contact.y },
+            { pointerId, pointerType: contact.pointerType, clientX: contact.x, clientY: contact.y },
             false,
           );
         } catch (cause) {
           failures.push(cause);
         }
       }
+      try {
+        this.releaseImplicitCapture(pointerId, contact);
+      } catch (cause) {
+        failures.push(cause);
+      }
     }
     if (!this.disposed) {
       try {
         this.dom.read('input.active', (core) => core.set_active(0n));
-        this.dom.read('input.hover', (core) => core.set_hover(0n));
-        if (!options.preserveFocus) this.dom.focus(null);
+        this.updateMouseHover(null, {
+          pointerId: 1,
+          pointerType: 'mouse',
+          buttons: 0,
+          pressure: 0,
+        });
+        if (!this.disposed && !this.dom.isDisposed) {
+          this.dom.read('input.hover', (core) => core.set_hover(0n));
+          if (!options.preserveFocus) this.dom.focus(null);
+        }
       } catch (cause) {
         failures.push(cause);
       }
@@ -847,6 +1079,7 @@ export class BlitzInput implements BlitzDesktopInput {
       this.cancel();
     } finally {
       this.disposed = true;
+      this.dom.pointerCapture = null;
       this.dom.focusListeners.delete(this.focusChanged);
       this.dom.formResetListeners.delete(this.formReset);
       this.listeners.clear();

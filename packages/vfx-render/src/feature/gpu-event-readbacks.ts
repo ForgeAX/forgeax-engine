@@ -19,11 +19,27 @@ interface Stream {
   ready: VfxGpuOutputBatch[];
 }
 /** Empty receipts only advance the watermark; retain one per contiguous gap. */
-function appendReady(row: Stream, batch: VfxGpuOutputBatch): void {
-  const previous = row.ready.at(-1);
-  if (batch.events.length === 0 && previous?.events.length === 0) {
-    row.ready[row.ready.length - 1] = batch;
-  } else row.ready.push(batch);
+function completeSequence(
+  row: Stream,
+  tag: { epoch: number; generation: number; sequence: number; slot: number },
+  events: readonly VfxGpuOutputEvent[],
+): void {
+  row.busy.delete(tag.slot);
+  row.received.set(tag.sequence, {
+    epoch: tag.epoch,
+    generation: tag.generation,
+    sequence: tag.sequence,
+    events,
+  });
+  while (row.received.has(row.next)) {
+    const batch = row.received.get(row.next);
+    if (batch === undefined) break;
+    const previous = row.ready.at(-1);
+    if (batch.events.length === 0 && previous?.events.length === 0) {
+      row.ready[row.ready.length - 1] = batch;
+    } else row.ready.push(batch);
+    row.received.delete(row.next++);
+  }
 }
 
 interface Tag {
@@ -124,7 +140,6 @@ export function createVfxGpuEventReadbacks() {
       }
       const row = streams.get(tag.key);
       if (!row || row.busy.get(tag.slot) !== tag.sequence) return;
-      row.busy.delete(tag.slot);
       const events: VfxGpuOutputEvent[] = [];
       const bytes = result.bytes;
       if (bytes && bytes.byteLength === VFX_GPU_OUTPUT_HEADER_BYTES + tag.capacity * 32) {
@@ -149,18 +164,11 @@ export function createVfxGpuEventReadbacks() {
             });
           }
       }
-      row.received.set(tag.sequence, {
-        epoch: tag.epoch,
-        generation: tag.generation,
-        sequence: tag.sequence,
+      completeSequence(
+        row,
+        { epoch: tag.epoch, generation: tag.generation, sequence: tag.sequence, slot: tag.slot },
         events,
-      });
-      while (row.received.has(row.next)) {
-        const batch = row.received.get(row.next);
-        if (batch === undefined) break;
-        appendReady(row, batch);
-        row.received.delete(row.next++);
-      }
+      );
     },
     ready(runtimeId: number, epoch: number, generation: number): readonly VfxGpuOutputBatch[] {
       return streams.get(`${runtimeId}:${epoch}:${generation}`)?.ready ?? [];
@@ -174,20 +182,7 @@ export function createVfxGpuEventReadbacks() {
     abort(frame: number) {
       for (const tag of frames.get(frame) ?? []) {
         const row = streams.get(tag.key);
-        if (!row || row.busy.get(tag.slot) !== tag.sequence) continue;
-        row.busy.delete(tag.slot);
-        row.received.set(tag.sequence, {
-          epoch: tag.epoch,
-          generation: tag.generation,
-          sequence: tag.sequence,
-          events: [],
-        });
-        while (row.received.has(row.next)) {
-          const batch = row.received.get(row.next);
-          if (batch === undefined) break;
-          appendReady(row, batch);
-          row.received.delete(row.next++);
-        }
+        if (row && row.busy.get(tag.slot) === tag.sequence) completeSequence(row, tag, []);
       }
       frames.delete(frame);
     },

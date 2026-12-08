@@ -1,5 +1,5 @@
 import type { Texture, TextureFormat } from '@forgeax/engine-rhi';
-import { err, ok, RenderGraphError, type Result } from './errors.js';
+import { ok, RenderGraphError, type Result } from './errors.js';
 
 export { RenderGraphError } from './errors.js';
 
@@ -49,7 +49,7 @@ function observationError(
   expected: string,
   hint: string,
 ): Result<never, RenderGraphError> {
-  return err(new RenderGraphError({ code, expected, hint }));
+  return RenderGraphError.failure({ code, expected, hint });
 }
 
 /**
@@ -67,10 +67,10 @@ export function createCurrentFrameObservationLease(
       'provide the current frame color texture before requesting an observation',
     );
   }
-  if (descriptor.format !== 'rgba16float') {
+  if (descriptor.format !== 'rgba16float' && descriptor.format !== 'rg11b10ufloat') {
     return observationError(
       'observation-invalid-format',
-      "current-frame observation format 'rgba16float'",
+      'a linear HDR scene color attachment',
       'use the producer target format without reinterpretation',
     );
   }
@@ -116,13 +116,11 @@ export function createCurrentFrameObservationLease(
     },
     beginReadback() {
       if (state === 'retired') {
-        return err(
-          new RenderGraphError({
-            code: 'observation-retired',
-            expected: 'active current-frame observation lease',
-            hint: 'submit the eager copy before the producer retires this frame',
-          }),
-        );
+        return RenderGraphError.failure({
+          code: 'observation-retired',
+          expected: 'active current-frame observation lease',
+          hint: 'submit the eager copy before the producer retires this frame',
+        });
       }
       return ok({ texture: descriptor.texture, descriptor, lifetime });
     },

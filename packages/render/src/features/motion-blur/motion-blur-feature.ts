@@ -12,16 +12,16 @@ import type {
 } from '../plan';
 import { captureUnusedSurfaceData } from '../surface-data-usage';
 import type { RenderFeature, RenderFeatureExtractContext } from '../types';
+import { MOTION_BLUR_FEATURE_IDENTITY } from './motion-blur-execution';
 import {
-  effectiveMotionBlurSampleCount,
   MOTION_BLUR_PARAMS_BYTE_SIZE,
   type MotionBlurParams,
-  motionBlurExposureScale,
   motionBlurTemporalDemand,
+  packMotionBlurParams,
   validateMotionBlurParams,
 } from './motion-blur-params';
 
-export const MOTION_BLUR_FEATURE_IDENTITY = 'forgeax.motion-blur';
+export { MOTION_BLUR_FEATURE_IDENTITY } from './motion-blur-execution';
 
 export function addMotionBlurPass(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
@@ -105,18 +105,9 @@ struct MotionBlurTap {
 };
 
 struct MotionBlurFilter {
-  color0 : vec4<f32>,
-  color1 : vec4<f32>,
-  color2 : vec4<f32>,
-  color3 : vec4<f32>,
-  depth0 : f32,
-  depth1 : f32,
-  depth2 : f32,
-  depth3 : f32,
-  coverage0 : f32,
-  coverage1 : f32,
-  coverage2 : f32,
-  coverage3 : f32,
+  color : array<vec4<f32>, 4>,
+  depth : array<f32, 4>,
+  coverage : array<f32, 4>,
   receiver : vec2<i32>,
   motion : vec2<f32>,
   radius : f32,
@@ -136,12 +127,18 @@ struct MotionBlurSource {
   motion : vec2<f32>,
   depth : f32,
   radius : f32,
-  coverage0 : f32,
-  coverage1 : f32,
-  coverage2 : f32,
-  coverage3 : f32,
+  coverage : array<f32, 4>,
   receiverMask : u32,
   valid : bool,
+};
+
+struct MotionLanePair {
+  primary : vec2<f32>,
+  primaryLen : f32,
+  primaryAnchor : vec2<i32>,
+  secondary : vec2<f32>,
+  secondaryLen : f32,
+  secondaryAnchor : vec2<i32>,
 };
 
 @group(0) @binding(0) var currentColor : texture_2d<f32>;
@@ -287,25 +284,40 @@ fn tileIntersectsWorkgroupSupport(
   return dot(distance, distance) <= supportRadius * supportRadius + 1.0;
 }
 
-fn scanTileNeighbourhood(
-  workgroupBase : vec2<i32>,
-  dimensions : vec2<i32>,
-) {
+fn considerMotionLane(
+  pair : MotionLanePair,
+  motion : vec2<f32>,
+  len : f32,
+  anchor : vec2<i32>,
+) -> MotionLanePair {
+  var out = pair;
+  if (len > out.primaryLen) {
+    if (out.primaryLen > 1e-5 && distinctDirection(motion, out.primary) && out.primaryLen > out.secondaryLen) {
+      out.secondary = out.primary;
+      out.secondaryLen = out.primaryLen;
+      out.secondaryAnchor = out.primaryAnchor;
+    }
+    out.primary = motion;
+    out.primaryLen = len;
+    out.primaryAnchor = anchor;
+  } else if (len > out.secondaryLen && distinctDirection(out.primary, motion)) {
+    out.secondary = motion;
+    out.secondaryLen = len;
+    out.secondaryAnchor = anchor;
+  }
+  return out;
+}
+
+fn scanTileNeighbourhood(workgroupBase : vec2<i32>, dimensions : vec2<i32>) {
   let tiles = (vec2<u32>(dimensions) + vec2<u32>(15)) / vec2<u32>(16);
   let tileCoordinate = workgroupBase / vec2<i32>(16);
-  let currentIndex = u32(tileCoordinate.y) * tiles.x + u32(tileCoordinate.x);
-  let current = tileSummary[currentIndex];
-  var primary = current.maxMotionAndLength.xy * vec2<f32>(dimensions) * params.exposureScale;
-  var primaryLength = length(primary);
-  var primaryAnchor = vec2<i32>(
-    i32(current.maxMotionAndLength.z),
-    i32(current.maxMotionAndLength.w),
-  );
-  var secondary = current.secondaryMotionAndDepth.xy * vec2<f32>(dimensions) * params.exposureScale;
-  var secondaryLength = length(secondary);
-  var secondaryAnchor = vec2<i32>(
-    i32(current.secondaryMotionAndDepth.z),
-    i32(current.secondaryMotionAndDepth.w),
+  let current = tileSummary[u32(tileCoordinate.y) * tiles.x + u32(tileCoordinate.x)];
+  let scale = vec2<f32>(dimensions) * params.exposureScale;
+  let curP = current.maxMotionAndLength.xy * scale;
+  let curS = current.secondaryMotionAndDepth.xy * scale;
+  var best = MotionLanePair(
+    curP, length(curP), vec2<i32>(i32(current.maxMotionAndLength.z), i32(current.maxMotionAndLength.w)),
+    curS, length(curS), vec2<i32>(i32(current.secondaryMotionAndDepth.z), i32(current.secondaryMotionAndDepth.w)),
   );
   let supportRadius = min(max(params.maxRadiusPixels, 1.0), 64.0);
   let tileReach = min(MAX_TILE_REACH, max(1, i32(ceil(supportRadius / 16.0))));
@@ -314,69 +326,31 @@ fn scanTileNeighbourhood(
   for (var y = tileMin.y; y <= tileMax.y; y += 1) {
     for (var x = tileMin.x; x <= tileMax.x; x += 1) {
       let candidateTile = vec2<i32>(x, y);
-      if (
-        all(candidateTile == tileCoordinate) ||
-        !tileIntersectsWorkgroupSupport(workgroupBase, candidateTile, dimensions, supportRadius)
-      ) { continue; }
-      let candidate = tileSummary[u32(y) * tiles.x + u32(x)];
-      if (all(candidate.maxMotionAndLength.xy == vec2<f32>(0.0))) { continue; }
-      let candidatePrimary = candidate.maxMotionAndLength.xy * vec2<f32>(dimensions) * params.exposureScale;
-      let candidatePrimaryLength = length(candidatePrimary);
-      let candidatePrimaryAnchor = vec2<i32>(
-        i32(candidate.maxMotionAndLength.z),
-        i32(candidate.maxMotionAndLength.w),
-      );
-      if (candidatePrimaryLength > primaryLength) {
-        let previousPrimary = primary;
-        let previousLength = primaryLength;
-        let previousAnchor = primaryAnchor;
-        primary = candidatePrimary;
-        primaryLength = candidatePrimaryLength;
-        primaryAnchor = candidatePrimaryAnchor;
-        if (previousLength > 1e-5 && distinctDirection(primary, previousPrimary) && previousLength > secondaryLength) {
-          secondary = previousPrimary;
-          secondaryLength = previousLength;
-          secondaryAnchor = previousAnchor;
-        }
-      } else if (
-        candidatePrimaryLength > secondaryLength &&
-        distinctDirection(primary, candidatePrimary)
-      ) {
-        secondary = candidatePrimary;
-        secondaryLength = candidatePrimaryLength;
-        secondaryAnchor = candidatePrimaryAnchor;
-      }
-      let candidateSecondary = candidate.secondaryMotionAndDepth.xy * vec2<f32>(dimensions) * params.exposureScale;
-      let candidateSecondaryLength = length(candidateSecondary);
-      let candidateSecondaryAnchor = vec2<i32>(
-        i32(candidate.secondaryMotionAndDepth.z),
-        i32(candidate.secondaryMotionAndDepth.w),
-      );
-      if (candidateSecondaryLength > secondaryLength && distinctDirection(primary, candidateSecondary)) {
-        secondary = candidateSecondary;
-        secondaryLength = candidateSecondaryLength;
-        secondaryAnchor = candidateSecondaryAnchor;
+      if (all(candidateTile == tileCoordinate) || !tileIntersectsWorkgroupSupport(workgroupBase, candidateTile, dimensions, supportRadius)) { continue; }
+      let c = tileSummary[u32(y) * tiles.x + u32(x)];
+      if (all(c.maxMotionAndLength.xy == vec2<f32>(0.0))) { continue; }
+      let cp = c.maxMotionAndLength.xy * scale;
+      best = considerMotionLane(best, cp, length(cp), vec2<i32>(i32(c.maxMotionAndLength.z), i32(c.maxMotionAndLength.w)));
+      let cs = c.secondaryMotionAndDepth.xy * scale;
+      let csl = length(cs);
+      if (csl > best.secondaryLen && distinctDirection(best.primary, cs)) {
+        best.secondary = cs;
+        best.secondaryLen = csl;
+        best.secondaryAnchor = vec2<i32>(i32(c.secondaryMotionAndDepth.z), i32(c.secondaryMotionAndDepth.w));
       }
     }
   }
-  // The local tile is included in this maximum. A static center alone
-  // cannot rule out support from a moving source in another tile.
-  let maxLength = max(primaryLength, secondaryLength);
-  // Allow for rounding between the unscaled tile maximum and each receiver's
-  // length after exposure scaling, at both filter boundaries.
+  let maxLength = max(best.primaryLen, best.secondaryLen);
   let upperRadius = min(maxLength * clamp(params.shutterAngle / 360.0, 0.0, 1.0) * 0.5, params.maxRadiusPixels);
-  let safelyShort = params.maxRadiusPixels <= LONG_SUPPORT_PIXELS ||
-    upperRadius < LONG_SUPPORT_PIXELS * 0.9999;
+  let safelyShort = params.maxRadiusPixels <= LONG_SUPPORT_PIXELS || upperRadius < LONG_SUPPORT_PIXELS * 0.9999;
   let safelyStationary = upperRadius < MIN_SUPPORT_PIXELS * 0.9999;
-  neighbourhoodMotionClass = select(
-    select(COMPLEX_MOTION, SHORT_MOTION, safelyShort), STATIONARY_MOTION, safelyStationary,
-  );
-  neighbourhoodPrimaryMotion = primary;
-  neighbourhoodPrimaryLength = primaryLength;
-  neighbourhoodPrimaryAnchor = primaryAnchor;
-  neighbourhoodSecondaryMotion = secondary;
-  neighbourhoodSecondaryLength = secondaryLength;
-  neighbourhoodSecondaryAnchor = secondaryAnchor;
+  neighbourhoodMotionClass = select(select(COMPLEX_MOTION, SHORT_MOTION, safelyShort), STATIONARY_MOTION, safelyStationary);
+  neighbourhoodPrimaryMotion = best.primary;
+  neighbourhoodPrimaryLength = best.primaryLen;
+  neighbourhoodPrimaryAnchor = best.primaryAnchor;
+  neighbourhoodSecondaryMotion = best.secondary;
+  neighbourhoodSecondaryLength = best.secondaryLen;
+  neighbourhoodSecondaryAnchor = best.secondaryAnchor;
 }
 
 fn validMotionParameters() -> bool {
@@ -424,42 +398,34 @@ fn resolveMotionBlurSupport(
   let shutter = clamp(params.shutterAngle / 360.0, 0.0, 1.0);
   let centerMotion = sourceMotionPixels(center, dimensions);
   let centerLength = length(centerMotion);
-  var primaryMotion = centerMotion;
-  var primaryLength = centerLength;
-  var primaryAnchor = pixel;
-  var secondaryMotion = neighbourhoodSecondaryMotion;
-  var secondaryLength = neighbourhoodSecondaryLength;
-  var secondaryAnchor = neighbourhoodSecondaryAnchor;
-  if (neighbourhoodPrimaryLength > primaryLength) {
-    if (distinctDirection(primaryMotion, neighbourhoodPrimaryMotion)) {
-      secondaryMotion = primaryMotion;
-      secondaryLength = primaryLength;
-      secondaryAnchor = pixel;
+  var best = MotionLanePair(
+    centerMotion, centerLength, pixel,
+    neighbourhoodSecondaryMotion, neighbourhoodSecondaryLength, neighbourhoodSecondaryAnchor,
+  );
+  if (neighbourhoodPrimaryLength > best.primaryLen) {
+    if (distinctDirection(best.primary, neighbourhoodPrimaryMotion)) {
+      best.secondary = best.primary;
+      best.secondaryLen = best.primaryLen;
+      best.secondaryAnchor = pixel;
     }
-    primaryMotion = neighbourhoodPrimaryMotion;
-    primaryLength = neighbourhoodPrimaryLength;
-    primaryAnchor = neighbourhoodPrimaryAnchor;
-  } else if (
-    neighbourhoodPrimaryLength > secondaryLength &&
-    distinctDirection(primaryMotion, neighbourhoodPrimaryMotion)
-  ) {
-    secondaryMotion = neighbourhoodPrimaryMotion;
-    secondaryLength = neighbourhoodPrimaryLength;
-    secondaryAnchor = neighbourhoodPrimaryAnchor;
+    best.primary = neighbourhoodPrimaryMotion;
+    best.primaryLen = neighbourhoodPrimaryLength;
+    best.primaryAnchor = neighbourhoodPrimaryAnchor;
+  } else if (neighbourhoodPrimaryLength > best.secondaryLen && distinctDirection(best.primary, neighbourhoodPrimaryMotion)) {
+    best.secondary = neighbourhoodPrimaryMotion;
+    best.secondaryLen = neighbourhoodPrimaryLength;
+    best.secondaryAnchor = neighbourhoodPrimaryAnchor;
   }
-  if (
-    secondaryLength <= 1e-5 ||
-    !distinctDirection(primaryMotion, secondaryMotion)
-  ) {
-    secondaryMotion = vec2<f32>(0.0);
-    secondaryLength = 0.0;
+  if (best.secondaryLen <= 1e-5 || !distinctDirection(best.primary, best.secondary)) {
+    best.secondary = vec2<f32>(0.0);
+    best.secondaryLen = 0.0;
   }
-  empty.primaryMotion = primaryMotion;
-  empty.secondaryMotion = secondaryMotion;
-  empty.primaryAnchor = primaryAnchor;
-  empty.secondaryAnchor = secondaryAnchor;
-  empty.primaryRadius = sourceRadius(primaryMotion, shutter);
-  empty.secondaryRadius = sourceRadius(secondaryMotion, shutter);
+  empty.primaryMotion = best.primary;
+  empty.secondaryMotion = best.secondary;
+  empty.primaryAnchor = best.primaryAnchor;
+  empty.secondaryAnchor = best.secondaryAnchor;
+  empty.primaryRadius = sourceRadius(best.primary, shutter);
+  empty.secondaryRadius = sourceRadius(best.secondary, shutter);
   empty.valid = empty.primaryRadius > MIN_SUPPORT_PIXELS || empty.secondaryRadius > MIN_SUPPORT_PIXELS;
   empty.longVector = max(empty.primaryRadius, empty.secondaryRadius) > LONG_SUPPORT_PIXELS;
   return empty;
@@ -551,89 +517,38 @@ fn sourceAtFootprint(
   shutter : f32,
   dimensions : vec2<i32>,
 ) -> MotionBlurSource {
-  var selected = MotionBlurSource(
-    vec2<i32>(0),
-    vec2<f32>(0.0),
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0u,
-    false,
-  );
+  var selected = MotionBlurSource(vec2<i32>(0), vec2<f32>(0.0), 0.0, 0.0, array<f32, 4>(0.0, 0.0, 0.0, 0.0), 0u, false);
   var selectedDepth = 3.402823e+38;
-  var coverage0 = 0.0;
-  var coverage1 = 0.0;
-  var coverage2 = 0.0;
-  var coverage3 = 0.0;
+  var coverage = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
   var selectedReceiverMask = 0u;
   for (var y = 0u; y < 2u; y += 1u) {
     for (var x = 0u; x < 2u; x += 1u) {
       let candidatePixel = sourcePixel + vec2<i32>(i32(x), i32(y));
       if (!pixelInBounds(candidatePixel, dimensions)) { continue; }
       let temporal = temporalAt(candidatePixel, dimensions);
-      if (!temporal.validDepth || !temporal.motionValid || depthReject(centerDepth, temporal.depth)) {
-        continue;
-      }
+      if (!temporal.validDepth || !temporal.motionValid || depthReject(centerDepth, temporal.depth)) { continue; }
       let motionPixels = sourceMotionPixels(temporal, dimensions);
       let radius = sourceRadius(motionPixels, shutter);
-      var receiverMask = 0u;
-      // A source half-cell and a receiver half-cell share the same integer
-      // displacement. This one-to-one correspondence keeps a diagonal source
-      // from being counted for all four receiver quadrants just because its
-      // tube crosses the quadrant. The segment test still supplies the motion
-      // support and depth/validity checks remain source-owned.
+      let q = y * 2u + x;
       let receiver = receiverPixel + vec2<i32>(i32(x), i32(y));
-      if (
-        pixelInBounds(receiver, dimensions) &&
-        sourceVelocitySegmentCovers(receiver, candidatePixel, motionPixels, radius)
-      ) {
-        receiverMask = receiverMask | (1u << (y * 2u + x));
-      }
-      if (receiverMask == 0u) { continue; }
+      if (!pixelInBounds(receiver, dimensions) || !sourceVelocitySegmentCovers(receiver, candidatePixel, motionPixels, radius)) { continue; }
+      let receiverMask = 1u << q;
       if (!selected.valid || temporal.depth < selectedDepth) {
-        selected = MotionBlurSource(
-          candidatePixel,
-          motionPixels,
-          temporal.depth,
-          radius,
-          0.0,
-          0.0,
-          0.0,
-          0.0,
-          receiverMask,
-          true,
-        );
+        selected = MotionBlurSource(candidatePixel, motionPixels, temporal.depth, radius, array<f32, 4>(0.0, 0.0, 0.0, 0.0), receiverMask, true);
         selectedDepth = temporal.depth;
-        coverage0 = 0.0;
-        coverage1 = 0.0;
-        coverage2 = 0.0;
-        coverage3 = 0.0;
+        coverage = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
         selectedReceiverMask = receiverMask;
       }
       if (abs(temporal.depth - selectedDepth) <= 1e-4) {
-        // The common integer displacement above gives each source cell one
-        // receiver quadrant. The matching footprint therefore contributes its
-        // full unit overlap to that one owner.
-        if ((receiverMask & 1u) != 0u) { coverage0 += 1.0; }
-        if ((receiverMask & 2u) != 0u) { coverage1 += 1.0; }
-        if ((receiverMask & 4u) != 0u) { coverage2 += 1.0; }
-        if ((receiverMask & 8u) != 0u) { coverage3 += 1.0; }
-        selectedReceiverMask = selectedReceiverMask | receiverMask;
+        coverage[q] += 1.0;
+        selectedReceiverMask |= receiverMask;
       }
     }
   }
   if (selected.valid) {
-    // The owner samples a 2x2 source footprint but pays for one color read.
-    // Each receiving quadrant keeps the fraction of that footprint that is
-    // covered at the selected depth. This preserves energy at boundaries and
-    // carries a one-pixel odd-row feature into its real row only.
-    selected.coverage0 = min(coverage0, 1.0) * select(0.0, 1.0, (selectedReceiverMask & 1u) != 0u);
-    selected.coverage1 = min(coverage1, 1.0) * select(0.0, 1.0, (selectedReceiverMask & 2u) != 0u);
-    selected.coverage2 = min(coverage2, 1.0) * select(0.0, 1.0, (selectedReceiverMask & 4u) != 0u);
-    selected.coverage3 = min(coverage3, 1.0) * select(0.0, 1.0, (selectedReceiverMask & 8u) != 0u);
+    for (var q = 0u; q < 4u; q += 1u) {
+      selected.coverage[q] = min(coverage[q], 1.0) * select(0.0, 1.0, (selectedReceiverMask & (1u << q)) != 0u);
+    }
     selected.receiverMask = selectedReceiverMask;
   }
   return selected;
@@ -748,97 +663,44 @@ fn longSupportFilter(
   dimensions : vec2<i32>,
 ) -> MotionBlurFilter {
   var empty = MotionBlurFilter(
-    vec4<f32>(0.0),
-    vec4<f32>(0.0),
-    vec4<f32>(0.0),
-    vec4<f32>(0.0),
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    receiverPixel,
-    vec2<f32>(0.0),
-    0.0,
-    0u,
-    0u,
-    false,
+    array<vec4<f32>, 4>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0)),
+    array<f32, 4>(0.0, 0.0, 0.0, 0.0),
+    array<f32, 4>(0.0, 0.0, 0.0, 0.0),
+    receiverPixel, vec2<f32>(0.0), 0.0, 0u, 0u, false,
   );
   if (!support.valid) { return empty; }
   let count = min(params.sampleCount, 16u);
-  // The authored tier is the total source colour-read budget. Reserve one slot
-  // for the receiver/background contribution; the remaining bounded taps
-  // (at most 15) are split between the two source directions when needed.
   let supportCount = max(count - 1u, 1u);
   let useSecondDirection = support.secondaryRadius > 1e-5 && distinctDirection(support.primaryMotion, support.secondaryMotion);
   let primaryCount = select(supportCount, max(supportCount / 2u, 1u), useSecondDirection);
   let secondaryCount = max(supportCount - primaryCount, 1u);
   let shutter = clamp(params.shutterAngle / 360.0, 0.0, 1.0);
-  let center = temporalAt(receiverPixel, dimensions);
-  // Keep each receiving quadrant's own center color. Reusing the owner
-  // pixel for all four quadrants causes a one-pixel parity shift to duplicate
-  // a bright source (or erase a bright receiver) in the half-resolution cache.
-  var centerColor0 = colorAt(receiverPixel, dimensions);
-  var centerColor1 = colorAt(receiverPixel + vec2<i32>(1, 0), dimensions);
-  var centerColor2 = colorAt(receiverPixel + vec2<i32>(0, 1), dimensions);
-  var centerColor3 = colorAt(receiverPixel + vec2<i32>(1, 1), dimensions);
-  var filtered0 = vec4<f32>(0.0);
-  var filtered1 = vec4<f32>(0.0);
-  var filtered2 = vec4<f32>(0.0);
-  var filtered3 = vec4<f32>(0.0);
-  var validCount0 = 0.0;
-  var validCount1 = 0.0;
-  var validCount2 = 0.0;
-  var validCount3 = 0.0;
-  var hasAcceptedSource0 = false;
-  var hasAcceptedSource1 = false;
-  var hasAcceptedSource2 = false;
-  var hasAcceptedSource3 = false;
-  var uncovered0 = f32(supportCount);
-  var uncovered1 = f32(supportCount);
-  var uncovered2 = f32(supportCount);
-  var uncovered3 = f32(supportCount);
+  var filtered = array<vec4<f32>, 4>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+  var validCount = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+  var hasAccepted = array<bool, 4>(false, false, false, false);
+  let sf = f32(supportCount);
+  var uncovered = array<f32, 4>(sf, sf, sf, sf);
+  var nearestDepth = array<f32, 4>(3.402823e+38, 3.402823e+38, 3.402823e+38, 3.402823e+38);
   var midpointFallbackPixel = vec2<i32>(0);
   var midpointFallbackValid = false;
   var midpointFallbackRadius = 0.0;
-  var nearestDepth0 = 3.402823e+38;
-  var nearestDepth1 = 3.402823e+38;
-  var nearestDepth2 = 3.402823e+38;
-  var nearestDepth3 = 3.402823e+38;
   for (var index = 0u; index < 16u; index += 1u) {
     if (index >= supportCount) { break; }
     let secondDirection = useSecondDirection && index >= primaryCount;
-    let localIndex = select(index, index - primaryCount, secondDirection);
-    let localCount = select(primaryCount, secondaryCount, secondDirection);
-    let selectedMotion = select(support.primaryMotion, support.secondaryMotion, secondDirection);
     let selectedRadius = select(support.primaryRadius, support.secondaryRadius, secondDirection);
     let tap = supportTap(
       receiverPixel,
-      localIndex,
-      localCount,
-      selectedMotion,
+      select(index, index - primaryCount, secondDirection),
+      select(primaryCount, secondaryCount, secondDirection),
+      select(support.primaryMotion, support.secondaryMotion, secondDirection),
       selectedRadius,
       select(support.primaryAnchor, support.secondaryAnchor, secondDirection),
       dimensions,
     );
-    if (!tap.valid) {
-      if (tap.fallbackValid && selectedRadius > midpointFallbackRadius) {
-        midpointFallbackPixel = tap.fallbackPixel;
-        midpointFallbackValid = true;
-        midpointFallbackRadius = selectedRadius;
-      }
-      continue;
+    var source = MotionBlurSource(vec2<i32>(0), vec2<f32>(0.0), 0.0, 0.0, array<f32, 4>(0.0, 0.0, 0.0, 0.0), 0u, false);
+    if (tap.valid) {
+      source = sourceAtFootprint(receiverPixel, tap.pixel, centerDepth, shutter, dimensions);
     }
-    let source = sourceAtFootprint(
-      receiverPixel,
-      tap.pixel,
-      centerDepth,
-      shutter,
-      dimensions,
-    );
     if (!source.valid) {
       if (tap.fallbackValid && selectedRadius > midpointFallbackRadius) {
         midpointFallbackPixel = tap.fallbackPixel;
@@ -848,143 +710,53 @@ fn longSupportFilter(
       continue;
     }
     let sampleColor = colorAt(source.pixel, dimensions);
-    // Keep the receiver's own color as the center contribution. A source
-    // footprint may cover an adjacent receiver quadrant without being the
-    // receiver itself; substituting its color here creates odd/even-alignment
-    // brightening at thin-object boundaries.
-    if ((source.receiverMask & 1u) != 0u) {
-      filtered0 += sampleColor * source.coverage0;
-      validCount0 += source.coverage0;
-      hasAcceptedSource0 = true;
-      uncovered0 = max(uncovered0 - source.coverage0, 0.0);
-      nearestDepth0 = min(nearestDepth0, source.depth);
-    }
-    if ((source.receiverMask & 2u) != 0u) {
-      filtered1 += sampleColor * source.coverage1;
-      validCount1 += source.coverage1;
-      hasAcceptedSource1 = true;
-      uncovered1 = max(uncovered1 - source.coverage1, 0.0);
-      nearestDepth1 = min(nearestDepth1, source.depth);
-    }
-    if ((source.receiverMask & 4u) != 0u) {
-      filtered2 += sampleColor * source.coverage2;
-      validCount2 += source.coverage2;
-      hasAcceptedSource2 = true;
-      uncovered2 = max(uncovered2 - source.coverage2, 0.0);
-      nearestDepth2 = min(nearestDepth2, source.depth);
-    }
-    if ((source.receiverMask & 8u) != 0u) {
-      filtered3 += sampleColor * source.coverage3;
-      validCount3 += source.coverage3;
-      hasAcceptedSource3 = true;
-      uncovered3 = max(uncovered3 - source.coverage3, 0.0);
-      nearestDepth3 = min(nearestDepth3, source.depth);
+    for (var q = 0u; q < 4u; q += 1u) {
+      if ((source.receiverMask & (1u << q)) != 0u) {
+        let cov = source.coverage[q];
+        filtered[q] += sampleColor * cov;
+        validCount[q] += cov;
+        hasAccepted[q] = true;
+        uncovered[q] = max(uncovered[q] - cov, 0.0);
+        nearestDepth[q] = min(nearestDepth[q], source.depth);
+      }
     }
   }
-  // A tile anchor recovers a sparse source only for the widest support tier,
-  // where the fixed geometric lattice can leave a source between taps. It
-  // spends the represented midpoint ownership of the finite support segment;
-  // every accepted colour, coverage and depth contribution uses that same
-  // bounded ownership, so the fallback cannot create an opaque stripe. The
-  // shorter tiers keep their exact geometric energy and do not need recovery.
   if (midpointFallbackValid && max(support.primaryRadius, support.secondaryRadius) > 32.0) {
-    let fallbackSource = sourceAtFootprint(
-      receiverPixel,
-      midpointFallbackPixel,
-      centerDepth,
-      shutter,
-      dimensions,
-    );
+    let fallbackSource = sourceAtFootprint(receiverPixel, midpointFallbackPixel, centerDepth, shutter, dimensions);
     if (fallbackSource.valid) {
       let midpointWeight = midpointTileOwnership(receiverPixel, fallbackSource);
-      if (
-        midpointWeight > 0.0
-      ) {
+      if (midpointWeight > 0.0) {
         let fallbackColor = colorAt(fallbackSource.pixel, dimensions);
-        let fallbackWeight0 = fallbackSource.coverage0 * midpointWeight;
-        let fallbackWeight1 = fallbackSource.coverage1 * midpointWeight;
-        let fallbackWeight2 = fallbackSource.coverage2 * midpointWeight;
-        let fallbackWeight3 = fallbackSource.coverage3 * midpointWeight;
-        if (validCount0 <= 0.0 && (fallbackSource.receiverMask & 1u) != 0u) {
-          let ownedWeight0 = min(fallbackWeight0, uncovered0);
-          if (ownedWeight0 > 0.0) {
-            filtered0 += fallbackColor * ownedWeight0;
-            validCount0 += ownedWeight0;
-            hasAcceptedSource0 = true;
-            uncovered0 = max(uncovered0 - ownedWeight0, 0.0);
-            nearestDepth0 = min(nearestDepth0, fallbackSource.depth);
-          }
-        }
-        if (validCount1 <= 0.0 && (fallbackSource.receiverMask & 2u) != 0u) {
-          let ownedWeight1 = min(fallbackWeight1, uncovered1);
-          if (ownedWeight1 > 0.0) {
-            filtered1 += fallbackColor * ownedWeight1;
-            validCount1 += ownedWeight1;
-            hasAcceptedSource1 = true;
-            uncovered1 = max(uncovered1 - ownedWeight1, 0.0);
-            nearestDepth1 = min(nearestDepth1, fallbackSource.depth);
-          }
-        }
-        if (validCount2 <= 0.0 && (fallbackSource.receiverMask & 4u) != 0u) {
-          let ownedWeight2 = min(fallbackWeight2, uncovered2);
-          if (ownedWeight2 > 0.0) {
-            filtered2 += fallbackColor * ownedWeight2;
-            validCount2 += ownedWeight2;
-            hasAcceptedSource2 = true;
-            uncovered2 = max(uncovered2 - ownedWeight2, 0.0);
-            nearestDepth2 = min(nearestDepth2, fallbackSource.depth);
-          }
-        }
-        if (validCount3 <= 0.0 && (fallbackSource.receiverMask & 8u) != 0u) {
-          let ownedWeight3 = min(fallbackWeight3, uncovered3);
-          if (ownedWeight3 > 0.0) {
-            filtered3 += fallbackColor * ownedWeight3;
-            validCount3 += ownedWeight3;
-            hasAcceptedSource3 = true;
-            uncovered3 = max(uncovered3 - ownedWeight3, 0.0);
-            nearestDepth3 = min(nearestDepth3, fallbackSource.depth);
+        for (var q = 0u; q < 4u; q += 1u) {
+          if (validCount[q] <= 0.0 && (fallbackSource.receiverMask & (1u << q)) != 0u) {
+            let ownedWeight = min(fallbackSource.coverage[q] * midpointWeight, uncovered[q]);
+            if (ownedWeight > 0.0) {
+              filtered[q] += fallbackColor * ownedWeight;
+              validCount[q] += ownedWeight;
+              hasAccepted[q] = true;
+              uncovered[q] = max(uncovered[q] - ownedWeight, 0.0);
+              nearestDepth[q] = min(nearestDepth[q], fallbackSource.depth);
+            }
           }
         }
       }
     }
   }
-  let moving0 = temporalAt(receiverPixel, dimensions);
-  let moving1 = temporalAt(receiverPixel + vec2<i32>(1, 0), dimensions);
-  let moving2 = temporalAt(receiverPixel + vec2<i32>(0, 1), dimensions);
-  let moving3 = temporalAt(receiverPixel + vec2<i32>(1, 1), dimensions);
-  let motion0 = sourceMotionPixels(moving0, dimensions);
-  let motion1 = sourceMotionPixels(moving1, dimensions);
-  let motion2 = sourceMotionPixels(moving2, dimensions);
-  let motion3 = sourceMotionPixels(moving3, dimensions);
-  let centerMoving0 = moving0.validDepth && moving0.motionValid && sourceRadius(motion0, shutter) > 1e-5;
-  let centerMoving1 = moving1.validDepth && moving1.motionValid && sourceRadius(motion1, shutter) > 1e-5;
-  let centerMoving2 = moving2.validDepth && moving2.motionValid && sourceRadius(motion2, shutter) > 1e-5;
-  let centerMoving3 = moving3.validDepth && moving3.motionValid && sourceRadius(motion3, shutter) > 1e-5;
-  empty.color0 = integrateLongColor(filtered0, validCount0, hasAcceptedSource0, uncovered0, count, supportCount, centerColor0, centerMoving0);
-  empty.color1 = integrateLongColor(filtered1, validCount1, hasAcceptedSource1, uncovered1, count, supportCount, centerColor1, centerMoving1);
-  empty.color2 = integrateLongColor(filtered2, validCount2, hasAcceptedSource2, uncovered2, count, supportCount, centerColor2, centerMoving2);
-  empty.color3 = integrateLongColor(filtered3, validCount3, hasAcceptedSource3, uncovered3, count, supportCount, centerColor3, centerMoving3);
-  empty.depth0 = select(centerDepth, nearestDepth0, validCount0 > 0.0);
-  empty.depth1 = select(centerDepth, nearestDepth1, validCount1 > 0.0);
-  empty.depth2 = select(centerDepth, nearestDepth2, validCount2 > 0.0);
-  empty.depth3 = select(centerDepth, nearestDepth3, validCount3 > 0.0);
-  empty.coverage0 = validCount0 / max(f32(supportCount), 1.0);
-  empty.coverage1 = validCount1 / max(f32(supportCount), 1.0);
-  empty.coverage2 = validCount2 / max(f32(supportCount), 1.0);
-  empty.coverage3 = validCount3 / max(f32(supportCount), 1.0);
+  var mask = 0u;
+  for (var q = 0u; q < 4u; q += 1u) {
+    let qPixel = receiverPixel + vec2<i32>(i32(q & 1u), i32(q >> 1u));
+    let moving = temporalAt(qPixel, dimensions);
+    let centerMoving = moving.validDepth && moving.motionValid && sourceRadius(sourceMotionPixels(moving, dimensions), shutter) > 1e-5;
+    empty.color[q] = integrateLongColor(filtered[q], validCount[q], hasAccepted[q], uncovered[q], count, supportCount, colorAt(qPixel, dimensions), centerMoving);
+    empty.depth[q] = select(centerDepth, nearestDepth[q], validCount[q] > 0.0);
+    empty.coverage[q] = validCount[q] / max(sf, 1.0);
+    if (validCount[q] > 0.0 || centerMoving) { mask |= 1u << q; }
+  }
   empty.motion = select(support.primaryMotion, support.secondaryMotion, support.primaryRadius <= 1e-5);
   empty.radius = max(support.primaryRadius, support.secondaryRadius);
-  empty.receiverMask =
-    select(0u, 1u, validCount0 > 0.0 || centerMoving0) |
-    select(0u, 2u, validCount1 > 0.0 || centerMoving1) |
-    select(0u, 4u, validCount2 > 0.0 || centerMoving2) |
-    select(0u, 8u, validCount3 > 0.0 || centerMoving3);
-  empty.validMask =
-    select(0u, 1u, validCount0 > 0.0 || centerMoving0) |
-    select(0u, 2u, validCount1 > 0.0 || centerMoving1) |
-    select(0u, 4u, validCount2 > 0.0 || centerMoving2) |
-    select(0u, 8u, validCount3 > 0.0 || centerMoving3);
-  empty.valid = empty.validMask != 0u;
+  empty.receiverMask = mask;
+  empty.validMask = mask;
+  empty.valid = mask != 0u;
   return empty;
 }
 
@@ -1079,85 +851,38 @@ fn tile_summary(
   let tiles = (dimensions + vec2<u32>(15)) / vec2<u32>(16);
   let tile = workgroupId.xy;
   let inTile = tile.x < tiles.x && tile.y < tiles.y;
-  var maxMotion = vec2<f32>(0.0);
-  var maxLength = 0.0;
-  var maxSource = vec2<i32>(0);
-  var secondaryMotion = vec2<f32>(0.0);
-  var secondaryLength = 0.0;
-  var secondarySource = vec2<i32>(0);
+  var best = MotionLanePair(vec2<f32>(0.0), 0.0, vec2<i32>(0), vec2<f32>(0.0), 0.0, vec2<i32>(0));
   for (var localY = 0u; localY < 2u; localY += 1u) {
     for (var localX = 0u; localX < 2u; localX += 1u) {
       let pixel = tile * vec2<u32>(16) + localId.xy * vec2<u32>(2) + vec2<u32>(localX, localY);
       if (!inTile || pixel.x >= dimensions.x || pixel.y >= dimensions.y) { continue; }
       let sample = temporalAt(vec2<i32>(pixel), vec2<i32>(dimensions));
       if (!sample.validDepth || !sample.motionValid) { continue; }
-      let motionLength = length(sample.motion * vec2<f32>(dimensions));
-      if (motionLength > maxLength) {
-        if (distinctDirection(maxMotion, sample.motion)) {
-          secondaryMotion = maxMotion;
-          secondaryLength = maxLength;
-          secondarySource = maxSource;
-        }
-        maxLength = motionLength;
-        maxMotion = sample.motion;
-        maxSource = vec2<i32>(pixel);
-      } else if (
-        motionLength > secondaryLength &&
-        distinctDirection(maxMotion, sample.motion)
-      ) {
-        secondaryLength = motionLength;
-        secondaryMotion = sample.motion;
-        secondarySource = vec2<i32>(pixel);
-      }
+      best = considerMotionLane(best, sample.motion, length(sample.motion * vec2<f32>(dimensions)), vec2<i32>(pixel));
     }
   }
-  tileMotionScratch[localIndex] = maxMotion;
-  tileLengthScratch[localIndex] = maxLength;
-  tileSourceScratch[localIndex] = maxSource;
-  tileSecondaryMotionScratch[localIndex] = secondaryMotion;
-  tileSecondaryLengthScratch[localIndex] = secondaryLength;
-  tileSecondarySourceScratch[localIndex] = secondarySource;
+  tileMotionScratch[localIndex] = best.primary;
+  tileLengthScratch[localIndex] = best.primaryLen;
+  tileSourceScratch[localIndex] = best.primaryAnchor;
+  tileSecondaryMotionScratch[localIndex] = best.secondary;
+  tileSecondaryLengthScratch[localIndex] = best.secondaryLen;
+  tileSecondarySourceScratch[localIndex] = best.secondaryAnchor;
   workgroupBarrier();
   for (var stride = 32u; stride > 0u; stride = stride / 2u) {
     if (localIndex < stride) {
-      let otherIndex = localIndex + stride;
-      let otherLength = tileLengthScratch[otherIndex];
-      if (otherLength > tileLengthScratch[localIndex]) {
-        let oldMotion = tileMotionScratch[localIndex];
-        let oldLength = tileLengthScratch[localIndex];
-        let oldSource = tileSourceScratch[localIndex];
-        tileLengthScratch[localIndex] = otherLength;
-        tileMotionScratch[localIndex] = tileMotionScratch[otherIndex];
-        tileSourceScratch[localIndex] = tileSourceScratch[otherIndex];
-        if (
-          oldLength > 1e-5 &&
-          distinctDirection(tileMotionScratch[localIndex], oldMotion) &&
-          oldLength > tileSecondaryLengthScratch[localIndex]
-        ) {
-          tileSecondaryLengthScratch[localIndex] = oldLength;
-          tileSecondaryMotionScratch[localIndex] = oldMotion;
-          tileSecondarySourceScratch[localIndex] = oldSource;
-        }
-      }
-      if (
-        tileSecondaryLengthScratch[otherIndex] > tileSecondaryLengthScratch[localIndex] &&
-        distinctDirection(
-          tileMotionScratch[localIndex],
-          tileSecondaryMotionScratch[otherIndex],
-        )
-      ) {
-        tileSecondaryLengthScratch[localIndex] = tileSecondaryLengthScratch[otherIndex];
-        tileSecondaryMotionScratch[localIndex] = tileSecondaryMotionScratch[otherIndex];
-        tileSecondarySourceScratch[localIndex] = tileSecondarySourceScratch[otherIndex];
-      }
-      if (
-        tileLengthScratch[otherIndex] > tileSecondaryLengthScratch[localIndex] &&
-        distinctDirection(tileMotionScratch[localIndex], tileMotionScratch[otherIndex])
-      ) {
-        tileSecondaryLengthScratch[localIndex] = tileLengthScratch[otherIndex];
-        tileSecondaryMotionScratch[localIndex] = tileMotionScratch[otherIndex];
-        tileSecondarySourceScratch[localIndex] = tileSourceScratch[otherIndex];
-      }
+      let o = localIndex + stride;
+      var cur = MotionLanePair(
+        tileMotionScratch[localIndex], tileLengthScratch[localIndex], tileSourceScratch[localIndex],
+        tileSecondaryMotionScratch[localIndex], tileSecondaryLengthScratch[localIndex], tileSecondarySourceScratch[localIndex],
+      );
+      cur = considerMotionLane(cur, tileMotionScratch[o], tileLengthScratch[o], tileSourceScratch[o]);
+      cur = considerMotionLane(cur, tileSecondaryMotionScratch[o], tileSecondaryLengthScratch[o], tileSecondarySourceScratch[o]);
+      tileMotionScratch[localIndex] = cur.primary;
+      tileLengthScratch[localIndex] = cur.primaryLen;
+      tileSourceScratch[localIndex] = cur.primaryAnchor;
+      tileSecondaryMotionScratch[localIndex] = cur.secondary;
+      tileSecondaryLengthScratch[localIndex] = cur.secondaryLen;
+      tileSecondarySourceScratch[localIndex] = cur.secondaryAnchor;
     }
     workgroupBarrier();
   }
@@ -1198,37 +923,19 @@ fn buildLongSupportCache(
   let anyLongVector = workgroupUniformLoad(&longVectorScratch[0]) != 0u;
   let ownsHalfCell = all(localId.xy % vec2<u32>(2u) == vec2<u32>(0u));
   if (anyLongVector && ownsHalfCell) {
-    // Every designated owner evaluates the full support exactly once. The
-    // cached result includes filtered color, nearest accepted depth, and
-    // coverage; no 2x2 prefilter is substituted for the long gather.
     let sourcePixel = workgroupBase + vec2<i32>(localId.xy);
     let halfIndex = (localId.y / 2u) * 4u + (localId.x / 2u);
-    let filtered = longSupportFilter(
-      sourcePixel,
-      support,
-      centerDepth,
-      colorDimensions,
-    );
+    let filtered = longSupportFilter(sourcePixel, support, centerDepth, colorDimensions);
     halfFilteredReceiver[halfIndex] = sourcePixel;
     halfFilteredMotion[halfIndex] = filtered.motion;
     halfFilteredRadius[halfIndex] = filtered.radius;
     let cacheBase = halfIndex * 4u;
-    halfFilteredColor[cacheBase] = filtered.color0;
-    halfFilteredColor[cacheBase + 1u] = filtered.color1;
-    halfFilteredColor[cacheBase + 2u] = filtered.color2;
-    halfFilteredColor[cacheBase + 3u] = filtered.color3;
-    halfFilteredDepth[cacheBase] = filtered.depth0;
-    halfFilteredDepth[cacheBase + 1u] = filtered.depth1;
-    halfFilteredDepth[cacheBase + 2u] = filtered.depth2;
-    halfFilteredDepth[cacheBase + 3u] = filtered.depth3;
-    halfFilteredCoverage[cacheBase] = filtered.coverage0;
-    halfFilteredCoverage[cacheBase + 1u] = filtered.coverage1;
-    halfFilteredCoverage[cacheBase + 2u] = filtered.coverage2;
-    halfFilteredCoverage[cacheBase + 3u] = filtered.coverage3;
-    halfFilteredValid[cacheBase] = select(0u, 1u, (filtered.validMask & 1u) != 0u);
-    halfFilteredValid[cacheBase + 1u] = select(0u, 1u, (filtered.validMask & 2u) != 0u);
-    halfFilteredValid[cacheBase + 2u] = select(0u, 1u, (filtered.validMask & 4u) != 0u);
-    halfFilteredValid[cacheBase + 3u] = select(0u, 1u, (filtered.validMask & 8u) != 0u);
+    for (var q = 0u; q < 4u; q += 1u) {
+      halfFilteredColor[cacheBase + q] = filtered.color[q];
+      halfFilteredDepth[cacheBase + q] = filtered.depth[q];
+      halfFilteredCoverage[cacheBase + q] = filtered.coverage[q];
+      halfFilteredValid[cacheBase + q] = select(0u, 1u, (filtered.validMask & (1u << q)) != 0u);
+    }
   }
   workgroupBarrier();
 }
@@ -1323,54 +1030,22 @@ fn reconstruct(
     accum += sampleColor;
     weight += 1.0;
   }
-  let uncovered = max(f32(supportCount) - weight, 0.0);
-  let acceptedColor = select(vec3<f32>(0.0), accum.rgb / max(weight, 1.0), weight > 0.0);
-  let missingForeground = 1.0 - clamp(centerColor.a, 0.0, 1.0);
-  let edgeCoverage = select(missingForeground, 1.0, centerMoving);
-  let edgeFill = acceptedColor * edgeCoverage * EDGE_FILL_FACTOR;
-  let movingFallback = select(centerColor.rgb, edgeFill, weight > 0.0);
-  let uncoveredColor = select(vec3<f32>(0.0), movingFallback, centerMoving);
-  let acceptedAlpha = select(0.0, accum.a / max(weight, 1.0), weight > 0.0);
-  let acceptedCoverage = weight + missingForeground * uncovered;
-  let reconstructedAlpha = acceptedAlpha * acceptedCoverage / max(f32(count), 1.0);
-  let outputAlpha = clamp(max(centerColor.a, reconstructedAlpha), 0.0, 1.0);
-  let emptyReceiver =
-    !centerMoving &&
-    weight > 0.0 &&
-    max(max(abs(centerColor.r), abs(centerColor.g)), abs(centerColor.b)) < 1e-4;
-  let sourceScale = select(1.0, 1.0 - EDGE_FILL_FACTOR, emptyReceiver);
-  let sourceContribution = accum.rgb * sourceScale;
-  let trailScale = select(1.0, 1.0 - EDGE_FILL_FACTOR, emptyReceiver);
-  let trailContribution = uncoveredColor * uncovered * trailScale;
   textureStore(
     outputColor,
     pixel,
-    vec4<f32>((sourceContribution + centerColor.rgb + trailContribution) / max(f32(count), 1.0), outputAlpha),
+    integrateLongColor(
+      accum,
+      weight,
+      weight > 0.0,
+      max(f32(supportCount) - weight, 0.0),
+      count,
+      supportCount,
+      centerColor,
+      centerMoving,
+    ),
   );
 }
 `;
-
-function encodeMotionBlurComputeParams(
-  params: MotionBlurParams,
-  frameDeltaSeconds = 1 / 60,
-  reset = false,
-): Uint8Array {
-  const bytes = new Uint8Array(MOTION_BLUR_PARAMS_BYTE_SIZE);
-  const view = new DataView(bytes.buffer);
-  // Keep invalid timing out of the GPU parameter block. The reset bit carries
-  // the discontinuity; a finite zero makes the bypass deterministic and
-  // avoids propagating NaN payloads through backend validation.
-  const uniformDeltaSeconds = Number.isFinite(frameDeltaSeconds) ? frameDeltaSeconds : 0;
-  view.setFloat32(0, params.shutterAngle, true);
-  view.setFloat32(4, params.maxRadiusPixels, true);
-  view.setUint32(8, effectiveMotionBlurSampleCount(params.sampleCount), true);
-  view.setUint32(12, reset ? 1 : 0, true);
-  view.setFloat32(16, params.targetFps, true);
-  view.setFloat32(20, motionBlurExposureScale(uniformDeltaSeconds, params.targetFps), true);
-  view.setFloat32(24, uniformDeltaSeconds, true);
-  view.setUint32(28, 0, true);
-  return bytes;
-}
 
 function positiveDimension(value: number | undefined): number {
   return Number.isFinite(value) && (value as number) > 0 ? Math.ceil(value as number) : 1;
@@ -1389,16 +1064,6 @@ export function planMotionBlur(
     const sceneTemporal = context.sceneData.require(SCENE_DATA_TEMPORAL_V1_SCHEMA);
     const outputFormat =
       context.targets.find((target) => target.name === 'motion-output')?.format ?? 'rgba16float';
-    const fullscreen = {
-      kind: 'fullscreen-program' as const,
-      name: 'motion-blur',
-      source: 'forgeax::shader::motion-blur',
-      reads: ['scene-color', 'scene-temporal'] as const,
-      params: {
-        byteSize: MOTION_BLUR_PARAMS_BYTE_SIZE,
-        defaultValue: new Uint8Array(MOTION_BLUR_PARAMS_BYTE_SIZE),
-      },
-    };
     const computeCapable =
       context.caps.compute === true &&
       context.caps.storageBuffer === true &&
@@ -1458,7 +1123,12 @@ export function planMotionBlur(
             name: 'motion-blur-compute-params',
             size: MOTION_BLUR_PARAMS_BYTE_SIZE,
             usage: ['uniform'] as const,
-            data: encodeMotionBlurComputeParams(params, temporal.frameDeltaSeconds, temporal.reset),
+            data: packMotionBlurParams(
+              params,
+              params.targetFps,
+              temporal.frameDeltaSeconds,
+              temporal.reset,
+            ),
           },
           {
             kind: 'prepared-gpu-resource',
@@ -1527,6 +1197,16 @@ export function planMotionBlur(
         ],
       });
     }
+    const fullscreen = {
+      kind: 'fullscreen-program' as const,
+      name: 'motion-blur',
+      source: 'forgeax::shader::motion-blur',
+      reads: ['scene-color', 'scene-temporal'] as const,
+      params: {
+        byteSize: MOTION_BLUR_PARAMS_BYTE_SIZE,
+        defaultValue: new Uint8Array(MOTION_BLUR_PARAMS_BYTE_SIZE),
+      },
+    };
     return ok({
       resources: [
         fullscreen,

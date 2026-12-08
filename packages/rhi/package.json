@@ -11,6 +11,14 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./webgpu-dictionaries": {
+      "types": "./dist/webgpu-dictionaries.d.ts",
+      "import": "./dist/webgpu-dictionaries.mjs"
+    },
+    "./float-texture-capabilities": {
+      "types": "./dist/float-texture-capabilities.d.ts",
+      "import": "./dist/float-texture-capabilities.mjs"
+    },
     "./errors": {
       "types": "./dist/errors.d.ts",
       "import": "./dist/errors.mjs"

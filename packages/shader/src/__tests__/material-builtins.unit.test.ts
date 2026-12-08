@@ -18,7 +18,6 @@ const builtinSources = [
   'standard-displacement.wgsl',
   'unlit.wgsl',
   'sprite.wgsl',
-  'sprite-lit.wgsl',
   'msdf-text.wgsl',
 ] as const;
 
@@ -96,7 +95,6 @@ describe('built-in MaterialAsset sources', () => {
 
   it.each([
     'default-standard-pbr.wgsl',
-    'default-standard-pbr-skin.wgsl',
   ] as const)('keeps texture availability out of the Standard pass template %s', (file) => {
     const text = source(file);
     expect(text).not.toMatch(/^#if(?:n?def)?\s+\w+_TEXTURE_AVAILABLE\b/m);

@@ -10,7 +10,7 @@ import type {
   ClosedLevelRowReceipt,
 } from '../execution/closed-level-row-protocol';
 import { RenderClosedLevelRows } from '../execution/render-closed-level-rows';
-import { RenderLevelFrameSelection } from '../execution/render-level-frame-selection';
+import { RenderLevelFrameSelection } from '../execution/render-worker-runtime';
 import { SourceClosedLevelRows } from '../execution/source-closed-level-rows';
 import { closedLevelWorld } from './fixtures/closed-level-world';
 

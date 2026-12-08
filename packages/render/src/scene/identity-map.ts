@@ -66,10 +66,6 @@ function sizeOf(node: Node | undefined): number {
   return node === undefined ? 0 : node.leaf ? node.count : node.size;
 }
 
-function capacityOf(leaf: Leaf): number {
-  return leaf.table.length / STRIDE;
-}
-
 function emptyTable(capacity: number): Float64Array {
   const table = new Float64Array(capacity * STRIDE);
   for (let at = 0; at < table.length; at += STRIDE) table[at] = EMPTY;
@@ -77,11 +73,7 @@ function emptyTable(capacity: number): Float64Array {
 }
 
 /** Lane index of an identity, or -1. */
-function find(leaf: Leaf, entity: number): number {
-  return findIn(leaf.table, entity);
-}
-
-function findIn(table: Float64Array, entity: number): number {
+function find(table: Float64Array, entity: number): number {
   const capacity = table.length / STRIDE;
   let lane = probe(entity, capacity);
   for (let step = 0; step < capacity; step++) {
@@ -134,8 +126,7 @@ function rehashed(leaf: Leaf, owner: object, capacity: number): Leaf {
  * linear-probe misses (every admission of a new identity) stay short.
  */
 function editableLeaf(leaf: Leaf, owner: object, extra: number): Leaf {
-  const capacity = capacityOf(leaf);
-  if ((leaf.used + extra) * 2 <= capacity) {
+  if ((leaf.used + extra) * 2 <= leaf.table.length / STRIDE) {
     if (leaf.owner === owner) return leaf;
     return { leaf: true, owner, table: leaf.table.slice(), count: leaf.count, used: leaf.used };
   }
@@ -180,19 +171,13 @@ function lookupIn(node: Node | undefined, entity: number, depth = 0): number | u
   let h = hash(entity) >>> (depth * BITS);
   while (node !== undefined) {
     if (node.leaf) {
-      const lane = find(node, entity);
+      const lane = find(node.table, entity);
       return lane < 0 ? undefined : (node.table[lane * STRIDE + 1] as number);
     }
     node = node.children[h & MASK];
     h >>>= BITS;
   }
   return undefined;
-}
-
-function singleton(owner: object, entity: number, value: number): Leaf {
-  const table = emptyTable(LEAF_MIN_CAPACITY);
-  place(table, entity, value);
-  return { leaf: true, owner, table, count: 1, used: 1 };
 }
 
 function insert(
@@ -203,13 +188,17 @@ function insert(
   h: number,
   depth: number,
 ): Node {
-  if (node === undefined) return singleton(owner, entity, value);
+  if (node === undefined) {
+    const table = emptyTable(LEAF_MIN_CAPACITY);
+    place(table, entity, value);
+    return { leaf: true, owner, table, count: 1, used: 1 };
+  }
   if (node.leaf) {
-    const lane = find(node, entity);
+    const lane = find(node.table, entity);
     if (lane >= 0) {
       if (node.table[lane * STRIDE + 1] === value) return node;
       const edited = editableLeaf(node, owner, 0);
-      edited.table[find(edited, entity) * STRIDE + 1] = value;
+      edited.table[find(edited.table, entity) * STRIDE + 1] = value;
       return edited;
     }
     if (node.count < LEAF_SPLIT || depth >= MAX_DEPTH) {
@@ -242,10 +231,10 @@ function insert(
 function erase(node: Node | undefined, owner: object, entity: number, h: number): Node | undefined {
   if (node === undefined) return undefined;
   if (node.leaf) {
-    if (find(node, entity) < 0) return node;
+    if (find(node.table, entity) < 0) return node;
     if (node.count === 1) return undefined;
     const edited = editableLeaf(node, owner, 0);
-    edited.table[find(edited, entity) * STRIDE] = TOMBSTONE;
+    edited.table[find(edited.table, entity) * STRIDE] = TOMBSTONE;
     edited.count--;
     return edited;
   }

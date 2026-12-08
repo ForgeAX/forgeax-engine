@@ -122,6 +122,9 @@ pub use render::{
 #[cfg(feature = "wgpu")]
 pub use render::{AtlasWriter, RenderTargetConfig, Renderer, TextureBindings};
 pub use render::{ClearSettings, Config, GpuStrip, RenderSize, TargetInit};
+
+/// Reserved render-time binding for the backdrop of a native composition.
+pub const FRAME_BACKDROP_TEXTURE: TextureId = TextureId(u64::MAX);
 pub use resources::Resources;
 pub use scene::{LayersConfig, MemorySettings, RenderSettings, Scene};
 #[cfg(feature = "text")]

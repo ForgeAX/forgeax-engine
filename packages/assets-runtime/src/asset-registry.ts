@@ -12,7 +12,6 @@ import { compileKeyedSceneAsset, worldSetSceneAssetResolver } from '@forgeax/eng
 import { MaterialArtifactRegistry, ShaderError, ShaderRegistry } from '@forgeax/engine-shader';
 import type { PackageFetcher } from '@forgeax/engine-types';
 import {
-  ASSET_ERROR_HINTS,
   type Asset,
   type AssetDecoder,
   type AssetDecoderLease,
@@ -32,6 +31,7 @@ import {
   type ImportTransport,
   type InspectEntry,
   type InspectSnapshot,
+  isBuiltinAssetKind,
   isMaterialTextureParameterType,
   loadTimelineNow,
   type MaterialAsset,
@@ -51,7 +51,9 @@ import {
   validateMaterialValues,
   validateTextureGenerator,
 } from '@forgeax/engine-types';
-import { defineAssetKind, isBuiltinAssetKind } from './asset-kind';
+import { defineAssetKind } from './asset-kind';
+// Sibling helpers are re-exported where runtime-local consumers still import from ./asset-registry.
+import { type CatalogListener, type CatalogSource, createCatalogSource } from './catalog-source.js';
 import { assetDataBytes } from './internal/asset-data';
 import {
   type AssetAdoption,
@@ -70,6 +72,7 @@ import {
   type AssetSourceOptions,
   createAssetSource,
   decodeStandaloneMeshBody,
+  type MeshGeometry,
   type SourceEntry,
   standaloneMeshBody,
 } from './internal/asset-source';
@@ -77,44 +80,10 @@ import { DecoderRegistry } from './internal/decoder-registry';
 import { trimRetainedBytes } from './internal/retention-budget';
 import { installRuntimeAssets } from './internal/runtime-assets';
 import { assetLoadCancelled, waitForAsset } from './internal/wait-for-asset';
-import { pluginAssetDecoder } from './loaders/plugin';
-import { runtimeMaterialProgramProjection } from './material/runtime-program';
-import type { MeshGeometry } from './mesh-geometry.js';
-import { copyPreparedAsset, prepareAssetPayload } from './prepare-payload.js';
-import { readArtifact } from './registry/artifact-io.js';
-import { linkRuntimeMaterial, prepareRuntimeAsset } from './runtime-asset-prepare';
-import { linkRuntimeFont } from './runtime-font';
-import {
-  captureTerrainEdit,
-  prepareTerrainHeightRange,
-  prepareTerrainOutputs,
-  type TerrainHeightRange,
-  type TerrainInput,
-} from './runtime-terrain';
-import { prepareRuntimeTextureRange, type TextureRegion } from './runtime-texture';
-import { linkRuntimeTileset } from './runtime-tileset';
-import { extractSceneEntityHandleGuids } from './scene-handle-fields';
-import { prepareRuntimeTerrain } from './terrain-closure.js';
-import {
-  type PublicationPreparationServices,
-  preparePublicationPayloads,
-} from './validate-publication.js';
-
-/**
- * Strip readonly from all fields of T. Used to mutate the MeshAsset.aabb slot
- * after mesh validation passes (the interface is readonly but register-time
- * computation writes the real AABB into the caller's placeholder).
- */
-
-// feat-20260705-runtime-tier2-decomposition M1 / w4 (D-4 F1): the pre-class
-// constants, loaders, scene-payload / payload-validate / aabb helpers were
-// straight-cut into sibling modules. The thin class value-imports only what its
-// method bodies still reference; the full public consumer face (barrel + tests)
-// is preserved via the `export ... from` re-export block below (pre-w14 shim,
-// removed when consumers repoint in w14/w15).
-import { type CatalogListener, type CatalogSource, createCatalogSource } from './catalog-source.js';
+import { pluginAssetDecoder } from './loaders/contributions';
 import type { MaterialReady, SourceMaterialPayload } from './material/loader.js';
 import {
+  adoptReceivedMaterialTemplatePrograms,
   assertMaterialCookedParameters,
   assertMaterialStaticSelection,
   bindMaterialTemplateProjection,
@@ -123,7 +92,10 @@ import {
   type MaterialRenderProjection,
   type PrepareMaterialSourceProgram,
   projectMaterialTemplate,
+  runtimeMaterialProgramProjection,
 } from './material/runtime-shader.js';
+import { copyPreparedAsset, prepareAssetPayload } from './prepare-payload.js';
+import { readArtifact } from './registry/artifact-io.js';
 import type { CatalogReplicaSnapshot } from './registry/catalog-state.js';
 import {
   instantiateFlat as instantiateFlatImpl,
@@ -138,68 +110,38 @@ import {
   type SourceIngestionInputs,
 } from './registry/source-ingestion-inputs';
 import { materialShaderTextureFieldNames as materialShaderTextureFieldNamesImpl } from './registry/validate-material.js';
-import { prepareRuntimeAnimationGraph } from './runtime-animation-graph';
+import {
+  linkRuntimeAtlasContent,
+  linkRuntimeMaterial,
+  prepareRuntimeAnimationGraph,
+  prepareRuntimeAsset,
+} from './runtime-asset-prepare';
 import {
   type MeshRange,
   prepareRuntimeMeshPatch,
   prepareRuntimeMeshRange,
   prepareRuntimeMeshRanges,
 } from './runtime-mesh';
-import { prepareRuntimeScene } from './runtime-scene';
+import {
+  captureTerrainEdit,
+  prepareTerrainHeightRange,
+  prepareTerrainOutputs,
+  type TerrainHeightRange,
+  type TerrainInput,
+} from './runtime-terrain';
+import { prepareRuntimeTextureRange, type TextureRegion } from './runtime-texture';
+import { extractSceneEntityHandleGuids } from './scene-handle-fields';
+import { prepareRuntimeScene } from './scene-payload';
+import { prepareRuntimeTerrain } from './terrain-closure.js';
+import {
+  type PublicationPreparationServices,
+  preparePublicationPayloads,
+} from './validate-publication.js';
 
 export { type TilesetValidateOptions, validateTilesetPayload } from './payload-validate.js';
 
-// ─── Re-exports for engine-runtime-local consumers ──────────────────────────
-//
-// Legacy re-exports: `Asset` widens to the 4-variant engine-types union;
-// `MeshAsset` keeps the engine-types shape (with `attributes`). Consumers
-// that previously imported from `./asset-registry` keep working through
-// the type alias re-exports below.
-
 export type { Asset, TypesMeshAsset as MeshAsset };
 
-// Primitive mesh payloads are produced by Geometry.
-// process-static payload SSOT); the shared runtime vertex layout remains owned
-// by @forgeax/engine-geometry.
-// imported at the top of this file. The constructor still pre-populates the
-// handle->payload map from those imports (the map itself retires in w49).
-
-// feat-20260618-asset-and-pack-name-fields M3 (D-1 / D-3): the mutable runtime
-// package object every GUID of the same import path shares. `assetGuids` grows
-// as `registerPackage` adds GUIDs; `assetCount` (the engine-types `Package`
-// view) is derived from `assetGuids.size`, never stored (#2 Derive). The public
-// `packageOf(guid)` projects this to the readonly `Package` interface.
-
-// ─── Runtime brand helper ──────────────────────────────────────────────────
-//
-// AC-11 inspect() `.brand` is a 4-member string literal union mirroring the
-// engine-types Asset discriminated union. Map a stored Asset value to its
-// brand via the `.kind` discriminator (+ `.shadingModel` refinement for
-// `MaterialAsset`, preserved for forward compatibility though the runtime
-// brand stays at the asset-kind level per AC-11 spec).
-//
-// feat-20260514 M3 / w15: the `'InstancedBufferAsset'` brand is retired
-// alongside the deleted POD + 3 registry methods; the runtime brand union
-// shrinks 5 -> 4 to mirror the Asset closed-union shape.
-// feat-20260514 w3: re-extends to 5 with the addition of the `'SceneAsset'`
-// brand mirroring the new `'scene'` kind in the Asset discriminated union.
-// feat-20260618-asset-and-pack-name-fields M1 / w3: AssetBrand moved to
-// @forgeax/engine-types (public, single-entry discoverability per charter F1).
-// feat-20260608-tilemap-object-layer-rendering M0: AssetBrand union grows
-// 13 -> 14 with `'TilesetAsset'` in @forgeax/engine-types.
-
-// feat-20260622 D-4/D-8: the 14-arm assetBrand switch and ASSET_BRAND Record
-// table are both retired (PR #496 eliminated the brand concept entirely).
-// New Asset union members no longer need a brand mapping; the closed union
-// exhaustive switch in test-d files is the sole type-level guard.
-
-// ─── Schema-driven material parse result (feat-20260523 M4-T01) ──────────
-// ─── AssetRegistry class ────────────────────────────────────────────────────
-
-// bug-20260610 Fix B: parsed pack-file body stored in the fetchPackFile
-// in-memory cache + in-flight dedup maps (D-4). Only the raw JSON shape is
-// cached -- parseAssetPayload still runs per-call to look up the per-GUID
-// entry (CON-2 register-before-recurse cycle safety).
 export interface ParsedPackFile {
   schemaVersion?: string;
   kind?: string;
@@ -215,14 +157,16 @@ export interface ParsedPackFile {
 export type CatalogReconcileError = AssetError;
 export type CatalogReconcileResult = Result<CatalogReplicaSnapshot, CatalogReconcileError>;
 
+function assetErr(
+  code: AssetError['code'],
+  expected: string,
+  hint?: string,
+): Result<never, AssetError> {
+  return err(new AssetError(hint === undefined ? { code, expected } : { code, expected, hint }));
+}
+
 function catalogSourceUnconfigured<T>(): Result<T, AssetError> {
-  return err(
-    new AssetError({
-      code: 'catalog-source-unconfigured',
-      expected: 'a configured catalog source',
-      hint: ASSET_ERROR_HINTS['catalog-source-unconfigured'],
-    }),
-  );
+  return assetErr('catalog-source-unconfigured', 'a configured catalog source');
 }
 
 export interface AssetRegistryOptions extends Partial<Omit<AssetSourceOptions, 'decoders'>> {
@@ -235,6 +179,17 @@ export interface AssetRegistryOptions extends Partial<Omit<AssetSourceOptions, '
 }
 
 export type RuntimeAssetError = AssetError | AssetLoadError | ImageError | RhiError | MaterialError;
+
+function materialAdmissionFailure(cause: unknown): Result<never, MaterialError> {
+  if (
+    cause !== null &&
+    typeof cause === 'object' &&
+    'code' in cause &&
+    cause.code === 'material-specialization-not-cooked'
+  )
+    return err(cause as MaterialError);
+  throw cause;
+}
 
 function materialBindingKind(value: unknown): 'texture' | 'source' | undefined {
   if (value === null || typeof value !== 'object') return undefined;
@@ -323,6 +278,38 @@ interface PreparedPublicationCandidate {
   readonly decoderIdentities: ReadonlyMap<string, symbol | undefined>;
 }
 
+interface ClosureAdoptionContext<Entry> {
+  readonly staged: Map<string, AssetHandle>;
+  readonly visiting: Set<string>;
+  readonly yieldSteps: boolean;
+  readonly cycleExpected: string;
+  readonly cycleHint: string;
+  lookupNode(
+    key: string,
+  ): Result<
+    | { readonly cached: AssetHandle }
+    | { readonly entry: Entry; readonly existing: AssetHandle | undefined },
+    RuntimeAssetError
+  >;
+  checkNode?(
+    key: string,
+    entry: Entry,
+    existing: AssetHandle | undefined,
+  ): Result<void, RuntimeAssetError>;
+  collectRefs(
+    key: string,
+    entry: Entry,
+    dependencies: Set<number>,
+    adoptChild: (ref: string) => Generator<void, Result<AssetHandle, RuntimeAssetError>>,
+  ): Generator<void, Result<void, RuntimeAssetError>>;
+  adoptNode(
+    key: string,
+    entry: Entry,
+    existing: AssetHandle | undefined,
+    dependencies: Set<number>,
+  ): Result<AssetHandle, RuntimeAssetError>;
+}
+
 function includeRuntimeDependencies<T, E>(
   linked: Result<{ readonly value: T; readonly dependencies: readonly number[] }, E>,
   dependencies: readonly number[],
@@ -389,12 +376,10 @@ export class AssetRegistry implements AssetReferenceOwner {
         const handle =
           typeof source === 'number' ? source : this.#runtimeByGuid.get(source.toLowerCase());
         if (handle === undefined)
-          return err(
-            new AssetError({
-              code: 'asset-not-found',
-              expected: `loaded Scene source ${source}`,
-              hint: 'load the Scene and its dependencies before instantiating it',
-            }),
+          return assetErr(
+            'asset-not-found',
+            `loaded Scene source ${source}`,
+            'load the Scene and its dependencies before instantiating it',
           );
         const valid = this.validate(handle, 'scene');
         return valid.ok ? ok(handle as AssetHandle<'scene'>) : valid;
@@ -446,12 +431,10 @@ export class AssetRegistry implements AssetReferenceOwner {
         ? Object.getOwnPropertyDescriptor(input, 'kind')
         : undefined;
     if (kind === undefined || !Object.hasOwn(kind, 'value') || typeof kind.value !== 'string')
-      return err(
-        new AssetError({
-          code: 'asset-invalid-value',
-          expected: 'an owned kind data property',
-          hint: 'pass plain asset content or an AssetKind token',
-        }),
+      return assetErr(
+        'asset-invalid-value',
+        'an owned kind data property',
+        'pass plain asset content or an AssetKind token',
       );
     const target = kind.value;
     if (values.length === 1) {
@@ -466,12 +449,10 @@ export class AssetRegistry implements AssetReferenceOwner {
           !Object.hasOwn(valueKind, 'value') ||
           valueKind.value !== target
         )
-          return err(
-            new AssetError({
-              code: 'asset-invalid-value',
-              expected: 'content matching its asset kind',
-              hint: 'supply matching built-in asset content',
-            }),
+          return assetErr(
+            'asset-invalid-value',
+            'content matching its asset kind',
+            'supply matching built-in asset content',
           );
         return this.create(value as Asset);
       }
@@ -497,6 +478,27 @@ export class AssetRegistry implements AssetReferenceOwner {
     return this.createRuntimeContent(input, [], undefined, undefined, undefined, 'take');
   }
 
+  private resolveReferenceHandle<K extends string>(
+    value: string | number,
+    kind: K,
+    sources: ReadonlyMap<string, AssetHandle>,
+    reader: AssetAdoptionReader,
+    code: 'asset-not-found' | 'asset-reference-invalid',
+    expected: string,
+    hint: string,
+    extraSources?: ReadonlyMap<string, AssetHandle | undefined>,
+  ): Result<AssetHandle<K>, AssetError> {
+    const handle =
+      typeof value === 'number'
+        ? value
+        : (sources.get(value.toLowerCase()) ??
+          extraSources?.get(value.toLowerCase()) ??
+          this.#runtimeByGuid.get(value.toLowerCase()));
+    if (handle === undefined) return assetErr(code, expected, hint);
+    const valid = reader.validate(handle, kind);
+    return valid.ok ? ok(handle as AssetHandle<K>) : valid;
+  }
+
   private prepareWithDecoder(
     kind: string,
     input: unknown,
@@ -509,22 +511,17 @@ export class AssetRegistry implements AssetReferenceOwner {
       reference: (value, target) => {
         const current = checkSource();
         if (!current.ok) return current;
-        const handle =
-          typeof value === 'number'
-            ? value
-            : (sources.get(value.toLowerCase()) ?? this.#runtimeByGuid.get(value.toLowerCase()));
-        if (handle === undefined)
-          return err(
-            new AssetError({
-              code: 'asset-reference-invalid',
-              expected: `a loaded ${target} dependency`,
-              hint: 'load the declared dependency before preparing runtime content',
-            }),
-          );
-        const valid = reader.validate(handle, target);
-        if (!valid.ok) return valid;
-        dependencies.add(handle);
-        return ok(handle as AssetHandle<typeof target>);
+        const resolved = this.resolveReferenceHandle(
+          value,
+          target,
+          sources,
+          reader,
+          'asset-reference-invalid',
+          `a loaded ${target} dependency`,
+          'load the declared dependency before preparing runtime content',
+        );
+        if (resolved.ok) dependencies.add(resolved.value);
+        return resolved;
       },
       read: (handle) => {
         const current = checkSource();
@@ -584,12 +581,10 @@ export class AssetRegistry implements AssetReferenceOwner {
       typeof kind.value !== 'string' ||
       !isBuiltinAssetKind(kind.value)
     )
-      return err(
-        new AssetError({
-          code: 'asset-invalid-value',
-          expected: 'an asset with an owned kind data property',
-          hint: 'pass plain asset data without accessors',
-        }),
+      return assetErr(
+        'asset-invalid-value',
+        'an asset with an owned kind data property',
+        'pass plain asset data without accessors',
       );
     let projection: MaterialRenderProjection | undefined;
     let textures: ReadonlySet<string> | undefined;
@@ -611,23 +606,6 @@ export class AssetRegistry implements AssetReferenceOwner {
         return this.prepareWithDecoder(owned.kind, owned, sources, reader, checkSource);
       const prepared = prepareRuntimeAsset(owned, sourceContent);
       if (!prepared.ok) return prepared;
-      if (prepared.value.kind === 'tileset') {
-        const linked = linkRuntimeTileset(
-          prepared.value,
-          reader,
-          (guid) => sources.get(guid) ?? this.#runtimeByGuid.get(guid),
-        );
-        return includeRuntimeDependencies(linked, dependencies);
-      }
-      if (prepared.value.kind === 'font') {
-        const linked = linkRuntimeFont(
-          prepared.value,
-          reader,
-          (guid) => sources.get(guid) ?? this.#runtimeByGuid.get(guid),
-        );
-        return includeRuntimeDependencies(linked, dependencies);
-      }
-
       if (prepared.value.kind === 'terrain')
         return prepareRuntimeTerrain(
           prepared.value,
@@ -640,57 +618,42 @@ export class AssetRegistry implements AssetReferenceOwner {
           projection = this.prepareMaterialProgramProjection(input as MaterialAsset, sourceContent);
           assertMaterialCookedParameters((input as MaterialAsset).parameters, projection);
         } catch (cause) {
-          if (
-            cause !== null &&
-            typeof cause === 'object' &&
-            'code' in cause &&
-            cause.code === 'material-specialization-not-cooked'
-          )
-            return err(cause as MaterialError);
-          throw cause;
+          return materialAdmissionFailure(cause);
         }
       }
-      if (prepared.value.kind === 'mesh') {
-        const linked = this.linkMesh(prepared.value, sources, reader);
-        return includeRuntimeDependencies(linked, dependencies);
+      if (prepared.value.kind !== 'material') {
+        const linked = this.linkReferencedContent(
+          prepared.value,
+          sources,
+          reader,
+          sceneRefs,
+          component,
+        );
+        return linked === undefined
+          ? ok({ value: prepared.value })
+          : includeRuntimeDependencies<Asset, AssetError>(linked, dependencies);
       }
-      if (prepared.value.kind === 'animation-graph' || prepared.value.kind === 'scene') {
-        const linked =
-          prepared.value.kind === 'scene'
-            ? this.linkScene(prepared.value, sources, sceneRefs, reader, component)
-            : this.linkAnimationGraph(prepared.value, sources, reader);
-        return includeRuntimeDependencies<Asset, AssetError>(linked, dependencies);
-      }
-      if (prepared.value.kind !== 'material') return ok({ value: prepared.value });
       const linked = this.linkMaterial(prepared.value, sources, undefined, reader);
       if (linked.ok) textures = linked.value.textures;
       return includeRuntimeDependencies(linked, dependencies);
     };
-    const created =
-      adoption === undefined
-        ? this.#runtime.adopt<T['kind'], T, AssetError | MaterialError>(
-            kind.value as T['kind'],
-            content,
-            dependencies,
-            prepare,
-            replacing,
-            storage,
-          )
-        : adoption.adopt<T['kind'], T, AssetError | MaterialError>(
-            kind.value as T['kind'],
-            content,
-            dependencies,
-            prepare,
-            replacing,
-            storage,
-          );
+    const created = (adoption ?? this.#runtime).adopt<T['kind'], T, AssetError | MaterialError>(
+      kind.value as T['kind'],
+      content,
+      dependencies,
+      prepare,
+      replacing,
+      storage,
+    );
     if (created.ok && kind.value === 'texture-generator' && adoption === undefined)
       this.hasTextureGenerators = true;
-    if (created.ok && kind.value === 'material') {
-      const accepted = reader.borrow<MaterialAsset>(created.value).unwrap();
-      this.prepareMaterialValueContract(accepted, textures);
-      if (projection !== undefined) this.materialPayloadProjections.set(accepted, projection);
-    }
+    if (created.ok && kind.value === 'material')
+      this.commitMaterialMetadata(
+        reader.borrow<MaterialAsset>(created.value).unwrap(),
+        textures,
+        projection,
+        false,
+      );
     if (created.ok && kind.value === 'terrain')
       this.ownTerrainDerived(
         reader.borrow<import('@forgeax/engine-types').TerrainAsset>(created.value).unwrap(),
@@ -736,6 +699,33 @@ export class AssetRegistry implements AssetReferenceOwner {
       : undefined;
   }
 
+  /** Resolve asset references against the selected read scope before committing content. */
+  private linkReferencedContent(
+    asset: Asset,
+    sources?: ReadonlyMap<string, AssetHandle>,
+    reader?: AssetAdoptionReader,
+    sceneRefs?: readonly string[],
+    component?: (name: string) => Component | undefined,
+  ) {
+    switch (asset.kind) {
+      case 'mesh':
+        return this.linkMesh(asset, sources, reader);
+      case 'scene':
+        return this.linkScene(asset, sources, sceneRefs, reader, component);
+      case 'animation-graph':
+        return this.linkAnimationGraph(asset, sources, reader);
+      case 'tileset':
+      case 'font':
+        return linkRuntimeAtlasContent(
+          asset,
+          reader ?? this,
+          (guid) => sources?.get(guid) ?? this.#runtimeByGuid.get(guid),
+        );
+      default:
+        return undefined;
+    }
+  }
+
   private linkMesh(
     mesh: TypesMeshAsset,
     sources: ReadonlyMap<string, AssetHandle> = this.#runtimeByGuid,
@@ -746,24 +736,18 @@ export class AssetRegistry implements AssetReferenceOwner {
       reference: import('@forgeax/engine-types').AssetGuid | AssetHandle<K>,
       kind: K,
     ): Result<AssetHandle<K>, AssetError> => {
-      const guid =
-        typeof reference === 'number' ? undefined : AssetGuid.format(reference).toLowerCase();
-      const handle =
-        guid === undefined
-          ? (reference as AssetHandle<K>)
-          : (sources.get(guid) ?? this.#runtimeByGuid.get(guid));
-      if (handle === undefined)
-        return err(
-          new AssetError({
-            code: 'asset-not-found',
-            expected: `loaded ${kind} source ${guid}`,
-            hint: 'load the dependency or supply a runtime asset reference before creating the mesh',
-          }),
-        );
-      const checked = reader.validate(handle, kind);
-      if (!checked.ok) return checked;
-      dependencies.add(handle);
-      return ok(handle as AssetHandle<K>);
+      const value = typeof reference === 'number' ? reference : AssetGuid.format(reference);
+      const resolved = this.resolveReferenceHandle(
+        value,
+        kind,
+        sources,
+        reader,
+        'asset-not-found',
+        `loaded ${kind} source ${typeof value === 'string' ? value.toLowerCase() : value}`,
+        'load the dependency or supply a runtime asset reference before creating the mesh',
+      );
+      if (resolved.ok) dependencies.add(resolved.value);
+      return resolved;
     };
     const materialSlots: TypesMeshAsset['materialSlots'][number][] = [];
     for (const slot of mesh.materialSlots) {
@@ -825,6 +809,30 @@ export class AssetRegistry implements AssetReferenceOwner {
     this.materialValueContracts.set(material, { parameters, textures });
   }
 
+  private commitMaterialMetadata(
+    material: MaterialAsset,
+    textures: ReadonlySet<string> | undefined,
+    projection: MaterialRenderProjection | undefined,
+    clearMissingProjection = true,
+  ): void {
+    this.prepareMaterialValueContract(material, textures);
+    if (projection !== undefined) this.materialPayloadProjections.set(material, projection);
+    else if (clearMissingProjection) this.materialPayloadProjections.delete(material);
+  }
+
+  private validateMaterialProjection(
+    material: MaterialAsset,
+    projection: MaterialRenderProjection | undefined,
+  ): Result<void, AssetError | MaterialError> {
+    try {
+      assertMaterialStaticSelection(material.staticSwitches, projection, '<runtime-material>');
+      assertMaterialCookedParameters(material.parameters, projection);
+      return ok(undefined);
+    } catch (cause) {
+      return materialAdmissionFailure(cause);
+    }
+  }
+
   /** A generator and all its already-loaded output descriptors commit in one asset transaction. */
   private updateTextureGeneratorGroup(
     handle: AssetHandle,
@@ -834,12 +842,10 @@ export class AssetRegistry implements AssetReferenceOwner {
       this.#runtime.borrow<import('@forgeax/engine-types').TextureGeneratorAsset>(handle);
     if (!current.ok) return current;
     if ('kind' in patch)
-      return err(
-        new AssetError({
-          code: 'asset-invalid-value',
-          expected: 'an unchanged generator kind',
-          hint: 'update generator values, inputs or output declarations',
-        }),
+      return assetErr(
+        'asset-invalid-value',
+        'an unchanged generator kind',
+        'update generator values, inputs or output declarations',
       );
     return this.#runtime.adoptClosure(() => {
       const updated = this.#runtime.update(
@@ -1003,13 +1009,7 @@ export class AssetRegistry implements AssetReferenceOwner {
       if (content.value.kind !== 'texture-generator') continue;
       const updated = this.updateTextureGeneratorGroup(dependent as AssetHandle, {});
       if (!updated.ok)
-        return err(
-          new AssetError({
-            code: 'asset-invalid-value',
-            expected: updated.error.expected,
-            hint: updated.error.hint,
-          }),
-        );
+        return assetErr('asset-invalid-value', updated.error.expected, updated.error.hint);
     }
     return ok(undefined);
   }
@@ -1095,12 +1095,10 @@ export class AssetRegistry implements AssetReferenceOwner {
     update: Record<string, unknown>,
   ): Result<{ asset: Asset; patch: Record<string, unknown> }, AssetError | MaterialError> {
     if ('kind' in update || 'parent' in update)
-      return err(
-        new AssetError({
-          code: 'asset-invalid-value',
-          expected: 'runtime content with an unchanged kind and no source inheritance',
-          hint: 'create an independent asset from source content, then edit its runtime fields',
-        }),
+      return assetErr(
+        'asset-invalid-value',
+        'runtime content with an unchanged kind and no source inheritance',
+        'create an independent asset from source content, then edit its runtime fields',
       );
     if (current.kind === 'material' && 'values' in update) {
       if (
@@ -1108,12 +1106,10 @@ export class AssetRegistry implements AssetReferenceOwner {
         typeof update.values !== 'object' ||
         Array.isArray(update.values)
       )
-        return err(
-          new AssetError({
-            code: 'asset-invalid-value',
-            expected: 'named material values',
-            hint: 'pass a material parameter patch',
-          }),
+        return assetErr(
+          'asset-invalid-value',
+          'named material values',
+          'pass a material parameter patch',
         );
       update.values = { ...current.values, ...update.values };
     }
@@ -1126,36 +1122,6 @@ export class AssetRegistry implements AssetReferenceOwner {
       this.preparedSource(guid),
     );
     return prepared.ok ? ok({ asset: prepared.value, patch: update }) : prepared;
-  }
-
-  private prepareTilesetAssetPatch(
-    asset: import('@forgeax/engine-types').TilesetAsset,
-    update: Record<string, unknown>,
-  ): Result<{ value: Record<string, unknown>; dependencies: readonly number[] }, AssetError> {
-    const linked = linkRuntimeTileset(asset, this, (guid) => this.#runtimeByGuid.get(guid));
-    return linked.ok
-      ? ok({
-          value: { ...update, atlases: linked.value.value.atlases },
-          dependencies: linked.value.dependencies,
-        })
-      : linked;
-  }
-
-  private prepareFontAssetPatch(
-    asset: import('@forgeax/engine-types').FontAsset,
-    update: Record<string, unknown>,
-  ): Result<{ value: Record<string, unknown>; dependencies: readonly number[] }, AssetError> {
-    const linked = linkRuntimeFont(asset, this, (guid) => this.#runtimeByGuid.get(guid));
-    return linked.ok
-      ? ok({
-          value: {
-            ...update,
-            atlas: linked.value.value.atlas,
-            sampler: linked.value.value.sampler,
-          },
-          dependencies: linked.value.dependencies,
-        })
-      : linked;
   }
 
   private updateContent(
@@ -1198,13 +1164,9 @@ export class AssetRegistry implements AssetReferenceOwner {
         const admitted = this.prepareContentPatch(current, update);
         if (!admitted.ok) return admitted;
         update = admitted.value.patch;
-        const prepared = ok(admitted.value.asset);
-        if (prepared.value.kind === 'tileset')
-          return this.prepareTilesetAssetPatch(prepared.value, update);
-        if (prepared.value.kind === 'font')
-          return this.prepareFontAssetPatch(prepared.value, update);
-        if (prepared.value.kind === 'terrain') {
-          const checked = prepareRuntimeTerrain(prepared.value, this.#runtime, (guid) =>
+        const prepared = admitted.value.asset;
+        if (prepared.kind === 'terrain') {
+          const checked = prepareRuntimeTerrain(prepared, this.#runtime, (guid) =>
             this.#runtimeByGuid.get(guid),
           );
           return checked.ok
@@ -1212,62 +1174,46 @@ export class AssetRegistry implements AssetReferenceOwner {
             : checked;
         }
 
-        if (prepared.value.kind === 'animation-graph') {
-          const linked = this.linkAnimationGraph(prepared.value);
-          return linked.ok
-            ? ok({
-                value: { ...update, nodes: linked.value.value.nodes },
-                dependencies: linked.value.dependencies,
-              })
-            : linked;
+        const references = this.linkReferencedContent(prepared);
+        if (references !== undefined) {
+          if (!references.ok) return references;
+          const { value, dependencies } = references.value;
+          // The patch is the owned, detached candidate. Only linked fields join
+          // the original edits, so untouched content and its revisions stay live.
+          switch (value.kind) {
+            case 'tileset':
+              update.atlases = value.atlases;
+              break;
+            case 'font':
+              update.atlas = value.atlas;
+              update.sampler = value.sampler;
+              break;
+            case 'scene':
+              update.entities = value.entities;
+              break;
+            case 'animation-graph':
+              update.nodes = value.nodes;
+              break;
+            case 'mesh':
+              update.aabb = value.aabb;
+              update.materialSlots = value.materialSlots;
+              if (value.lods !== undefined) update.lods = value.lods;
+              break;
+            default:
+              value satisfies never;
+          }
+          return ok({ value: update, dependencies });
         }
-        if (prepared.value.kind === 'scene') {
-          const linked = this.linkScene(prepared.value);
-          return linked.ok
-            ? ok({
-                value: { ...update, entities: linked.value.value.entities },
-                dependencies: linked.value.dependencies,
-              })
-            : linked;
-        }
-        if (prepared.value.kind === 'mesh') {
-          const linked = this.linkMesh(prepared.value);
-          if (!linked.ok) return linked;
-          return ok({
-            value: {
-              ...update,
-              aabb: prepared.value.aabb,
-              materialSlots: linked.value.value.materialSlots,
-              ...(linked.value.value.lods === undefined ? {} : { lods: linked.value.value.lods }),
-            },
-            dependencies: linked.value.dependencies,
-          });
-        }
-        if (prepared.value.kind === 'material') {
+        if (prepared.kind === 'material') {
           projection = runtimeMaterialProgramProjection(
             current as MaterialAsset,
-            prepared.value,
+            prepared,
             this.materialPayloadProjections.get(raw),
           );
-          try {
-            assertMaterialStaticSelection(
-              prepared.value.staticSwitches,
-              projection,
-              '<runtime-material>',
-            );
-            assertMaterialCookedParameters(prepared.value.parameters, projection);
-          } catch (cause) {
-            if (
-              cause !== null &&
-              typeof cause === 'object' &&
-              'code' in cause &&
-              cause.code === 'material-specialization-not-cooked'
-            )
-              return err(cause as MaterialError);
-            throw cause;
-          }
+          const valid = this.validateMaterialProjection(prepared, projection);
+          if (!valid.ok) return valid;
           const linked = this.linkMaterial(
-            prepared.value,
+            prepared,
             this.#runtimeByGuid,
             this.materialValueContracts.get(raw)?.textures,
           );
@@ -1279,11 +1225,8 @@ export class AssetRegistry implements AssetReferenceOwner {
         return ok({ value: update });
       },
     });
-    if (committed.ok && current.value.kind === 'material') {
-      this.prepareMaterialValueContract(current.value, textures);
-      if (projection === undefined) this.materialPayloadProjections.delete(current.value);
-      else this.materialPayloadProjections.set(current.value, projection);
-    }
+    if (committed.ok && current.value.kind === 'material')
+      this.commitMaterialMetadata(current.value, textures, projection);
     return committed;
   }
 
@@ -1346,22 +1289,18 @@ export class AssetRegistry implements AssetReferenceOwner {
     raw: P extends ParticleEffectAsset ? ParticleEffectInput : P,
   ): Result<void, AssetError | MaterialError> {
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
-      return err(
-        new AssetError({
-          code: 'asset-invalid-value',
-          expected: 'a non-negative safe integer revision captured before candidate work',
-          hint: 'read registry.revision(handle) when freezing the source used by the candidate',
-        }),
+      return assetErr(
+        'asset-invalid-value',
+        'a non-negative safe integer revision captured before candidate work',
+        'read registry.revision(handle) when freezing the source used by the candidate',
       );
     const current = this.#runtime.version(handle);
     if (!current.ok) return current;
     if (current.value !== expectedRevision)
-      return err(
-        new AssetError({
-          code: 'asset-write-conflict',
-          expected: `asset revision ${expectedRevision} before offline candidate publication`,
-          hint: 'discard this stale candidate and retry from the currently published asset state',
-        }),
+      return assetErr(
+        'asset-write-conflict',
+        `asset revision ${expectedRevision} before offline candidate publication`,
+        'discard this stale candidate and retry from the currently published asset state',
       );
     return this.replace(handle, raw);
   }
@@ -1393,12 +1332,10 @@ export class AssetRegistry implements AssetReferenceOwner {
         !('kind' in raw) ||
         raw.kind !== 'texture-generator'
       )
-        return err(
-          new AssetError({
-            code: 'asset-invalid-value',
-            expected: 'an unchanged generator kind',
-            hint: 'replace using a complete texture-generator payload',
-          }),
+        return assetErr(
+          'asset-invalid-value',
+          'an unchanged generator kind',
+          'replace using a complete texture-generator payload',
         );
       const valid = validateTextureGenerator(raw, true);
       if (!valid.ok) return valid;
@@ -1418,12 +1355,10 @@ export class AssetRegistry implements AssetReferenceOwner {
     const input = raw as Asset;
     if (current.value.kind === 'terrain') {
       if (input.kind !== 'terrain')
-        return err(
-          new AssetError({
-            code: 'asset-invalid-value',
-            expected: 'an unchanged asset kind',
-            hint: 'create a new asset when changing its kind',
-          }),
+        return assetErr(
+          'asset-invalid-value',
+          'an unchanged asset kind',
+          'create a new asset when changing its kind',
         );
       const result = this.createTerrainContent(
         input as TerrainInput,
@@ -1437,42 +1372,32 @@ export class AssetRegistry implements AssetReferenceOwner {
       replace: true,
       prepare: (current, captured) => {
         if (captured.kind !== current.kind)
-          return err(
-            new AssetError({
-              code: 'asset-invalid-value',
-              expected: 'an unchanged asset kind',
-              hint: 'create a separate asset when changing its kind',
-            }),
+          return assetErr(
+            'asset-invalid-value',
+            'an unchanged asset kind',
+            'create a separate asset when changing its kind',
           );
         const prepared = prepareRuntimeAsset(captured as unknown as Asset, (guid) =>
           this.preparedSource(guid),
         );
         if (!prepared.ok) return prepared;
         const asset = prepared.value;
+        const material =
+          asset.kind === 'material'
+            ? this.linkMaterial(
+                asset,
+                this.#runtimeByGuid,
+                this.materialValueContracts.get(current)?.textures,
+              )
+            : undefined;
         const linked =
-          asset.kind === 'tileset'
-            ? linkRuntimeTileset(asset, this, (guid) => this.#runtimeByGuid.get(guid))
-            : asset.kind === 'font'
-              ? linkRuntimeFont(asset, this, (guid) => this.#runtimeByGuid.get(guid))
-              : asset.kind === 'scene'
-                ? this.linkScene(asset)
-                : asset.kind === 'animation-graph'
-                  ? this.linkAnimationGraph(asset)
-                  : asset.kind === 'mesh'
-                    ? this.linkMesh(asset)
-                    : asset.kind === 'material'
-                      ? this.linkMaterial(
-                          asset,
-                          this.#runtimeByGuid,
-                          this.materialValueContracts.get(current)?.textures,
-                        )
-                      : asset.kind === 'terrain'
-                        ? prepareRuntimeTerrain(asset, this.#runtime, (guid) =>
-                            this.#runtimeByGuid.get(guid),
-                          )
-                        : ok({ value: asset, dependencies: [] as readonly number[] });
+          material ??
+          (asset.kind === 'terrain'
+            ? prepareRuntimeTerrain(asset, this.#runtime, (guid) => this.#runtimeByGuid.get(guid))
+            : (this.linkReferencedContent(asset) ??
+              ok({ value: asset, dependencies: [] as readonly number[] })));
         if (!linked.ok) return linked;
-        if ('textures' in linked.value) textures = linked.value.textures;
+        if (material?.ok) textures = material.value.textures;
         if (asset.kind === 'material') {
           try {
             projection =
@@ -1482,18 +1407,11 @@ export class AssetRegistry implements AssetReferenceOwner {
                 asset,
                 this.materialPayloadProjections.get(current),
               );
-            assertMaterialStaticSelection(asset.staticSwitches, projection, '<runtime-material>');
-            assertMaterialCookedParameters(asset.parameters, projection);
           } catch (cause) {
-            if (
-              cause !== null &&
-              typeof cause === 'object' &&
-              'code' in cause &&
-              cause.code === 'material-specialization-not-cooked'
-            )
-              return err(cause as MaterialError);
-            throw cause;
+            return materialAdmissionFailure(cause);
           }
+          const valid = this.validateMaterialProjection(asset, projection);
+          if (!valid.ok) return valid;
         }
         return ok({
           value: linked.value.value as unknown as Record<string, unknown>,
@@ -1503,11 +1421,7 @@ export class AssetRegistry implements AssetReferenceOwner {
     });
     if (committed.ok) {
       const accepted = this.#runtime.borrow<Asset>(handle).unwrap();
-      if (accepted.kind === 'material') {
-        this.prepareMaterialValueContract(accepted, textures);
-        if (projection === undefined) this.materialPayloadProjections.delete(accepted);
-        else this.materialPayloadProjections.set(accepted, projection);
-      }
+      if (accepted.kind === 'material') this.commitMaterialMetadata(accepted, textures, projection);
     }
     return committed;
   }
@@ -1535,14 +1449,7 @@ export class AssetRegistry implements AssetReferenceOwner {
     const key =
       typeof guid === 'string' ? guid.toLowerCase() : AssetGuid.format(guid).toLowerCase();
     const expectedKind = typeof kind === 'string' ? kind : kind.kind;
-    if (this.#disposed)
-      return err(
-        new AssetError({
-          code: 'asset-owner-closed',
-          expected: 'a live asset owner',
-          hint: ASSET_ERROR_HINTS['asset-owner-closed'],
-        }),
-      );
+    if (this.#disposed) return assetErr('asset-owner-closed', 'a live asset owner');
     if (options.signal?.aborted) return err(assetLoadCancelled(key));
     const existing = this.#runtimeByGuid.get(key);
     if (existing !== undefined) {
@@ -1552,13 +1459,7 @@ export class AssetRegistry implements AssetReferenceOwner {
     const parsed =
       typeof guid === 'string' ? AssetGuid.parse(guid) : { ok: true as const, value: guid };
     if (!parsed.ok)
-      return err(
-        new AssetError({
-          code: 'asset-invalid-value',
-          expected: 'a valid source GUID',
-          hint: parsed.error.hint,
-        }),
-      );
+      return assetErr('asset-invalid-value', 'a valid source GUID', parsed.error.hint);
     const source = this.#source;
     if (source === undefined) return catalogSourceUnconfigured();
     // One unit of `assets` load work per new GUID load, settled on every outcome.
@@ -1964,12 +1865,10 @@ export class AssetRegistry implements AssetReferenceOwner {
     const scoped = { ...options, readScope };
     const handles: AssetHandle[] = [];
     const sourceChanged = () =>
-      err(
-        new AssetError({
-          code: 'asset-write-conflict',
-          expected: 'the same asset source until batch completion',
-          hint: 'load again from the current source',
-        }),
+      assetErr(
+        'asset-write-conflict',
+        'the same asset source until batch completion',
+        'load again from the current source',
       );
     let completed = false;
     try {
@@ -2009,12 +1908,10 @@ export class AssetRegistry implements AssetReferenceOwner {
     if (!loaded.ok) return loaded;
     if (options.signal?.aborted) return err(assetLoadCancelled(key));
     if (this.#source !== source)
-      return err(
-        new AssetError({
-          code: 'asset-write-conflict',
-          expected: 'the same asset source until load adoption',
-          hint: 'load again from the current source',
-        }),
+      return assetErr(
+        'asset-write-conflict',
+        'the same asset source until load adoption',
+        'load again from the current source',
       );
     const adopted = await this.ingestSource(source, key, options);
     if (!adopted.ok) return adopted;
@@ -2029,14 +1926,7 @@ export class AssetRegistry implements AssetReferenceOwner {
     guid: AssetGuid | string,
     options: AssetLoadOptions = {},
   ): Promise<Result<MeshGeometry, RuntimeAssetError>> {
-    if (this.#disposed)
-      return err(
-        new AssetError({
-          code: 'asset-owner-closed',
-          expected: 'a live asset owner',
-          hint: ASSET_ERROR_HINTS['asset-owner-closed'],
-        }),
-      );
+    if (this.#disposed) return assetErr('asset-owner-closed', 'a live asset owner');
     const source = this.#source;
     if (source === undefined) return catalogSourceUnconfigured();
     const key =
@@ -2048,12 +1938,10 @@ export class AssetRegistry implements AssetReferenceOwner {
         ? request
         : waitForAsset(request, options.signal, key));
       if (this.#disposed || this.#source !== source)
-        return err(
-          new AssetError({
-            code: this.#disposed ? 'asset-owner-closed' : 'asset-write-conflict',
-            expected: 'the same live source until geometry read completes',
-            hint: 'retry from the current asset owner',
-          }),
+        return assetErr(
+          this.#disposed ? 'asset-owner-closed' : 'asset-write-conflict',
+          'the same live source until geometry read completes',
+          'retry from the current asset owner',
         );
       return read;
     } finally {
@@ -2070,20 +1958,16 @@ export class AssetRegistry implements AssetReferenceOwner {
     if (!valid.ok) return valid;
     const origin = this.#runtimeGuids.get(handle);
     if (origin === undefined)
-      return err(
-        new AssetError({
-          code: 'asset-reference-invalid',
-          expected: 'a source-loaded runtime asset',
-          hint: 'replace code-created assets directly; only loaded assets have a source to reload',
-        }),
+      return assetErr(
+        'asset-reference-invalid',
+        'a source-loaded runtime asset',
+        'replace code-created assets directly; only loaded assets have a source to reload',
       );
     if (options.conflict !== 'reject' && options.conflict !== 'overwrite')
-      return err(
-        new AssetError({
-          code: 'asset-invalid-value',
-          expected: 'an explicit reject or overwrite source conflict policy',
-          hint: 'choose whether this reload may replace existing gameplay edits',
-        }),
+      return assetErr(
+        'asset-invalid-value',
+        'an explicit reject or overwrite source conflict policy',
+        'choose whether this reload may replace existing gameplay edits',
       );
     const source = this.#source;
     if (source === undefined) return catalogSourceUnconfigured();
@@ -2113,12 +1997,10 @@ export class AssetRegistry implements AssetReferenceOwner {
       sources: template.sources,
     });
     if (!prepared.ok)
-      return err(
-        new AssetError({
-          code: 'asset-invalid-value',
-          expected: prepared.error.expected,
-          hint: `${prepared.error.hint} (${prepared.error.message})`,
-        }),
+      return assetErr(
+        'asset-invalid-value',
+        prepared.error.expected,
+        `${prepared.error.hint} (${prepared.error.message})`,
       );
     return ok(
       projectMaterialTemplate(
@@ -2201,12 +2083,10 @@ export class AssetRegistry implements AssetReferenceOwner {
           );
     if (options.signal?.aborted) return err(assetLoadCancelled(root));
     if (this.#disposed || this.#source !== source)
-      return err(
-        new AssetError({
-          code: this.#disposed ? 'asset-owner-closed' : 'asset-write-conflict',
-          expected: 'the same live asset source until program admission',
-          hint: 'load from the current asset owner',
-        }),
+      return assetErr(
+        this.#disposed ? 'asset-owner-closed' : 'asset-write-conflict',
+        'the same live asset source until program admission',
+        'load from the current asset owner',
       );
     const current = this.checkPreparedSourcePrograms(source, visited, programReferences);
     if (!current.ok) return current;
@@ -2278,12 +2158,10 @@ export class AssetRegistry implements AssetReferenceOwner {
       if (this.#disposed || this.#source !== source) return this.ingestionContextFailure();
       const existing = this.#runtimeByGuid.get(key);
       if (policy !== undefined && existing !== policy.handle)
-        return err(
-          new AssetError({
-            code: 'asset-invalidated',
-            expected: 'the same loaded asset identity until reload adoption',
-            hint: 'load again after unloading the previous identity',
-          }),
+        return assetErr(
+          'asset-invalidated',
+          'the same loaded asset identity until reload adoption',
+          'load again after unloading the previous identity',
         );
       if (existing !== undefined && policy === undefined) return ok(existing);
       return this.runSourceIngestion(source, key, options, policy);
@@ -2297,12 +2175,10 @@ export class AssetRegistry implements AssetReferenceOwner {
   }
 
   private ingestionContextFailure(): Result<never, AssetError> {
-    return err(
-      new AssetError({
-        code: this.#disposed ? 'asset-owner-closed' : 'asset-write-conflict',
-        expected: 'the same live source until ingestion',
-        hint: 'load from the current asset owner',
-      }),
+    return assetErr(
+      this.#disposed ? 'asset-owner-closed' : 'asset-write-conflict',
+      'the same live source until ingestion',
+      'load from the current asset owner',
     );
   }
 
@@ -2418,6 +2294,18 @@ export class AssetRegistry implements AssetReferenceOwner {
     return after.ok ? next : { done: true, value: after };
   }
 
+  private commitStagedRuntimeMetadata(
+    staged: ReadonlyMap<string, AssetHandle>,
+    entryFor: (guid: string, handle: AssetHandle) => AdoptedAssetSource | { readonly kind: string },
+  ): void {
+    for (const [guid, handle] of staged) {
+      const entry = entryFor(guid, handle);
+      this.#runtimeByGuid.set(guid, handle);
+      if ('guid' in entry) this.#runtimeGuids.set(handle, entry);
+      if (entry.kind === 'texture-generator') this.hasTextureGenerators = true;
+    }
+  }
+
   private commitSourceIngestion(
     operation: SourceIngestionOperation,
   ): Result<void, RuntimeAssetError> {
@@ -2451,17 +2339,10 @@ export class AssetRegistry implements AssetReferenceOwner {
     if (!committed.ok) return err(operation.failure ?? committed.error);
     operation.committed = true;
     try {
-      for (const [guid, handle] of operation.staged) {
+      this.commitStagedRuntimeMetadata(operation.staged, (guid, handle) => {
         const origin = origins.get(guid) as Omit<AdoptedAssetSource, 'revision'>;
         const previous = this.#runtimeGuids.get(handle);
         const revision = this.#runtime.version(handle).unwrap();
-        this.#runtimeByGuid.set(guid, handle);
-        this.#runtimeGuids.set(handle, {
-          ...origin,
-          decoderIdentity:
-            previous?.revision === revision ? previous.decoderIdentity : origin.decoderIdentity,
-          revision,
-        });
         const ownedMesh = operation.ownedMeshes.get(guid)?.meshBody;
         if (ownedMesh !== undefined) {
           this.#ownedMeshBodies.set(
@@ -2470,8 +2351,13 @@ export class AssetRegistry implements AssetReferenceOwner {
           );
           operation.source.takeMesh(guid);
         }
-        if (origin.kind === 'texture-generator') this.hasTextureGenerators = true;
-      }
+        return {
+          ...origin,
+          decoderIdentity:
+            previous?.revision === revision ? previous.decoderIdentity : origin.decoderIdentity,
+          revision,
+        };
+      });
       if (operation.renderMeshes.size > 0) {
         const root = operation.staged.get(operation.root);
         if (root !== undefined && operation.inputs.entries.get(operation.root)?.kind === 'scene') {
@@ -2510,7 +2396,7 @@ export class AssetRegistry implements AssetReferenceOwner {
     const started = await this.prepareSourceIngestion(source, key, options, policy);
     if (!started.ok) return started;
     const operation = started.value;
-    const steps = this.adoptSourceSteps(key, operation);
+    const steps = this.adoptClosureSteps(key, this.sourceIngestionContext(operation));
     operation.steps = steps;
     let result: Result<AssetHandle, RuntimeAssetError>;
     let slice = loadTimelineNow();
@@ -2558,6 +2444,66 @@ export class AssetRegistry implements AssetReferenceOwner {
     }
   }
 
+  private *adoptClosureSteps<Entry>(
+    rawKey: string,
+    ctx: ClosureAdoptionContext<Entry>,
+  ): Generator<void, Result<AssetHandle, RuntimeAssetError>> {
+    const key = rawKey.toLowerCase();
+    const prepared = ctx.staged.get(key);
+    if (prepared !== undefined) return ok(prepared);
+    if (ctx.yieldSteps) yield;
+    const looked = ctx.lookupNode(key);
+    if (!looked.ok) return looked;
+    if ('cached' in looked.value) return ok(looked.value.cached);
+    const { entry, existing } = looked.value;
+    if (ctx.visiting.has(key))
+      return assetErr('asset-reference-invalid', ctx.cycleExpected, ctx.cycleHint);
+    if (ctx.checkNode !== undefined) {
+      const checked = ctx.checkNode(key, entry, existing);
+      if (!checked.ok) return checked;
+    }
+    ctx.visiting.add(key);
+    const dependencies = new Set<number>();
+    const linked = yield* ctx.collectRefs(key, entry, dependencies, (ref) =>
+      this.adoptClosureSteps(ref, ctx),
+    );
+    if (!linked.ok) return linked;
+    if (ctx.yieldSteps) yield;
+    const created = ctx.adoptNode(key, entry, existing, dependencies);
+    ctx.visiting.delete(key);
+    if (created.ok) ctx.staged.set(key, created.value);
+    return created;
+  }
+
+  private sourceIngestionContext(
+    operation: SourceIngestionOperation,
+  ): ClosureAdoptionContext<{ readonly reuse: boolean }> {
+    return {
+      staged: operation.staged,
+      visiting: operation.visiting,
+      yieldSteps: true,
+      cycleExpected: 'an acyclic eager runtime asset closure',
+      cycleHint: 'remove eager dependency cycles',
+      lookupNode: (key) => {
+        if (!operation.inputs.entries.has(key))
+          return assetErr(
+            'asset-not-found',
+            `captured source ${key}`,
+            'load its verified source before ingestion',
+          );
+        const selected = this.sourceIngestionSelection(key, operation);
+        if (!selected.ok) return selected;
+        return selected.value.cached
+          ? ok({ cached: selected.value.existing as AssetHandle })
+          : ok({ entry: { reuse: selected.value.reuse }, existing: selected.value.existing });
+      },
+      collectRefs: (key, _entry, dependencies, adoptChild) =>
+        this.adoptSourceReferences(key, operation, dependencies, new Set(), adoptChild),
+      adoptNode: (key, entry, existing, dependencies) =>
+        this.prepareSourceIngestionContent(key, operation, existing, entry.reuse, dependencies),
+    };
+  }
+
   private sourceIngestionContent(
     operation: SourceIngestionOperation,
     guid: string,
@@ -2582,27 +2528,32 @@ export class AssetRegistry implements AssetReferenceOwner {
     operation: SourceIngestionOperation,
     dependencies: Set<number>,
     parents: Set<string>,
+    adoptChild: (ref: string) => Generator<void, Result<AssetHandle, RuntimeAssetError>>,
   ): Generator<void, Result<void, RuntimeAssetError>> {
     const entry = operation.inputs.entries.get(guid);
     if (entry === undefined)
-      return err(
-        new AssetError({
-          code: 'asset-not-found',
-          expected: `captured source ${guid}`,
-          hint: 'load the complete declared source closure',
-        }),
+      return assetErr(
+        'asset-not-found',
+        `captured source ${guid}`,
+        'load the complete declared source closure',
       );
     if (entry.kind === 'plugin' || entry.references === 'deferred') return ok(undefined);
     const parent = entry.parent;
     for (const ref of entry.inputReferences) {
       if (ref === parent) continue;
-      const child = yield* this.adoptSourceSteps(ref, operation);
+      const child = yield* adoptChild(ref);
       if (!child.ok) return child;
       dependencies.add(child.value);
     }
     if (parent !== undefined && !parents.has(parent)) {
       parents.add(parent);
-      return yield* this.adoptSourceReferences(parent, operation, dependencies, parents);
+      return yield* this.adoptSourceReferences(
+        parent,
+        operation,
+        dependencies,
+        parents,
+        adoptChild,
+      );
     }
     return ok(undefined);
   }
@@ -2624,12 +2575,10 @@ export class AssetRegistry implements AssetReferenceOwner {
       revision.value > operation.policy.started ||
       (operation.policy.conflict === 'reject' && revision.value !== origin?.revision)
     )
-      return err(
-        new AssetError({
-          code: 'asset-write-conflict',
-          expected: `unchanged runtime content for source ${key} until adoption`,
-          hint: 'inspect gameplay edits before explicitly reloading with overwrite',
-        }),
+      return assetErr(
+        'asset-write-conflict',
+        `unchanged runtime content for source ${key} until adoption`,
+        'inspect gameplay edits before explicitly reloading with overwrite',
       );
     const reuse =
       origin !== undefined &&
@@ -2640,48 +2589,42 @@ export class AssetRegistry implements AssetReferenceOwner {
     return ok({ existing, reuse, cached: false });
   }
 
-  private *adoptSourceSteps(
-    key: string,
-    operation: SourceIngestionOperation,
-  ): Generator<void, Result<AssetHandle, RuntimeAssetError>> {
-    const { staged, visiting, inputs } = operation;
-    const prepared = staged.get(key);
-    if (prepared !== undefined) return ok(prepared);
-    yield;
-    if (!inputs.entries.has(key))
-      return err(
-        new AssetError({
-          code: 'asset-not-found',
-          expected: `captured source ${key}`,
-          hint: 'load its verified source before ingestion',
-        }),
-      );
-    const selected = this.sourceIngestionSelection(key, operation);
-    if (!selected.ok) return selected;
-    if (selected.value.cached) return ok(selected.value.existing as AssetHandle);
-    if (visiting.has(key))
-      return err(
-        new AssetError({
-          code: 'asset-reference-invalid',
-          expected: 'an acyclic eager runtime asset closure',
-          hint: 'remove eager dependency cycles',
-        }),
-      );
-    visiting.add(key);
-    const dependencies = new Set<number>();
-    const linked = yield* this.adoptSourceReferences(key, operation, dependencies, new Set());
-    if (!linked.ok) return linked;
-    yield;
-    const created = this.prepareSourceIngestionContent(
-      key,
-      operation,
-      selected.value.existing,
-      selected.value.reuse,
+  private adoptPreparedAsset(
+    kind: string,
+    asset: unknown,
+    dependencies: readonly number[],
+    staged: ReadonlyMap<string, AssetHandle>,
+    existing: AssetHandle | undefined,
+    records: AssetAdoption,
+    options: {
+      readonly sourceContent: (guid: string) => Asset | undefined;
+      readonly storage?: 'copy' | 'take';
+      readonly component?: (name: string) => Component | undefined;
+      readonly checkSource?: () => Result<void, AssetError>;
+      readonly sceneRefs?: readonly string[] | undefined;
+      readonly forceDecoderPrepare?: boolean;
+    },
+  ): Result<AssetHandle, RuntimeAssetError> {
+    if (!isBuiltinAssetKind(kind)) {
+      const prepare =
+        this.#decoders.canPrepare(kind) || options.forceDecoderPrepare
+          ? (owned: unknown) =>
+              this.prepareWithDecoder(kind, owned, staged, records.reader, options.checkSource)
+          : undefined;
+      return records.adopt(kind, asset, dependencies, prepare, existing);
+    }
+    return this.createRuntimeContent(
+      asset as Asset,
       dependencies,
+      staged,
+      existing as AssetHandle<BuiltinAssetKind> | undefined,
+      options.sourceContent,
+      options.storage ?? 'copy',
+      records,
+      options.component,
+      options.checkSource,
+      options.sceneRefs,
     );
-    visiting.delete(key);
-    if (created.ok) staged.set(key, created.value);
-    return created;
   }
 
   /** Source POD is borrowed only within this synchronous preparation call, never a generator frame. */
@@ -2697,15 +2640,19 @@ export class AssetRegistry implements AssetReferenceOwner {
     if (!decoded.ok) return decoded;
     const entry = decoded.value;
     if (!isBuiltinAssetKind(entry.kind)) {
-      const prepare = this.#decoders.canPrepare(entry.kind)
-        ? (owned: unknown) =>
-            this.prepareWithDecoder(entry.kind, owned, staged, records.reader, () =>
-              this.ingestionGuard(operation),
-            )
-        : undefined;
-      return reuse && prepare === undefined
-        ? ok(existing as AssetHandle)
-        : records.adopt(entry.kind, entry.value, [...dependencies], prepare, existing);
+      if (reuse && !this.#decoders.canPrepare(entry.kind)) return ok(existing as AssetHandle);
+      return this.adoptPreparedAsset(
+        entry.kind,
+        entry.value,
+        [...dependencies],
+        staged,
+        existing,
+        records,
+        {
+          sourceContent: (guid) => this.sourceIngestionContent(operation, guid, 'material'),
+          checkSource: () => this.ingestionGuard(operation),
+        },
+      );
     }
     let content = entry.value as Asset;
     if (content.kind === 'scene' && reuse) {
@@ -2729,17 +2676,20 @@ export class AssetRegistry implements AssetReferenceOwner {
       return ok(existing as AssetHandle);
     }
     const ownedMesh = this.takeSourceIngestionMesh(key, operation, existing, content, entry);
-    return this.createRuntimeContent(
+    return this.adoptPreparedAsset(
+      content.kind,
       content,
       [...dependencies],
       staged,
-      existing as AssetHandle<BuiltinAssetKind> | undefined,
-      (guid) => this.sourceIngestionContent(operation, guid, content.kind),
-      ownedMesh ? 'take' : 'copy',
+      existing,
       records,
-      (name) => inputs.schemas.get(name),
-      () => this.ingestionGuard(operation),
-      entry.refs,
+      {
+        sourceContent: (guid) => this.sourceIngestionContent(operation, guid, content.kind),
+        storage: ownedMesh ? 'take' : 'copy',
+        component: (name) => inputs.schemas.get(name),
+        checkSource: () => this.ingestionGuard(operation),
+        sceneRefs: entry.refs,
+      },
     );
   }
 
@@ -2769,24 +2719,17 @@ export class AssetRegistry implements AssetReferenceOwner {
     return prepareRuntimeScene(
       scene,
       (name) => operation.inputs.schemas.get(name),
-      (value, kind) => {
-        const handle =
-          typeof value === 'number'
-            ? value
-            : (operation.staged.get(value.toLowerCase()) ??
-              operation.inputs.selections.get(value.toLowerCase()) ??
-              this.#runtimeByGuid.get(value.toLowerCase()));
-        if (handle === undefined)
-          return err(
-            new AssetError({
-              code: 'asset-reference-invalid',
-              expected: 'a loaded declared Scene dependency',
-              hint: 'declare the complete Scene reference table',
-            }),
-          );
-        const valid = operation.records.reader.validate(handle, kind);
-        return valid.ok ? ok(handle) : valid;
-      },
+      (value, kind) =>
+        this.resolveReferenceHandle(
+          value,
+          kind,
+          operation.staged,
+          operation.records.reader,
+          'asset-reference-invalid',
+          'a loaded declared Scene dependency',
+          'declare the complete Scene reference table',
+          operation.inputs.selections,
+        ),
       refs,
     );
   }
@@ -2850,12 +2793,10 @@ export class AssetRegistry implements AssetReferenceOwner {
       owned.rows.map((row) => [row.kind, this.#decoders.identity(row.kind)]),
     );
     if (owned.pack !== undefined && owned.pack.scopeId !== source?.catalog.scopeId)
-      return err(
-        new AssetError({
-          code: 'asset-invalid-value',
-          expected: 'prepared publication in the configured Catalog scope',
-          hint: 'prepare the publication with the current asset owner scope',
-        }),
+      return assetErr(
+        'asset-invalid-value',
+        'prepared publication in the configured Catalog scope',
+        'prepare the publication with the current asset owner scope',
       );
     const generations = new Map(
       [...owned.rows.map((row) => row.guid), ...dependencies.keys()].map((guid) => [
@@ -2866,12 +2807,10 @@ export class AssetRegistry implements AssetReferenceOwner {
     const baseline = await this.enumerateCatalog();
     if (!baseline.ok) return baseline;
     if (source !== this.#source)
-      return err(
-        new AssetError({
-          code: 'asset-invalidated',
-          expected: 'unchanged source during preparation',
-          hint: 'retry in the current asset context',
-        }),
+      return assetErr(
+        'asset-invalidated',
+        'unchanged source during preparation',
+        'retry in the current asset context',
       );
     const result = await preparePublicationPayloads(
       owned.rows,
@@ -2897,12 +2836,10 @@ export class AssetRegistry implements AssetReferenceOwner {
     if (
       [...decoderIdentities].some(([kind, identity]) => this.#decoders.identity(kind) !== identity)
     )
-      return err(
-        new AssetError({
-          code: 'asset-write-conflict',
-          expected: 'the decoder leases captured for publication preparation',
-          hint: 'prepare with the current owner decoders',
-        }),
+      return assetErr(
+        'asset-write-conflict',
+        'the decoder leases captured for publication preparation',
+        'prepare with the current owner decoders',
       );
     const retained = this.retainPreparedOutputs(
       result.value,
@@ -3055,11 +2992,15 @@ export class AssetRegistry implements AssetReferenceOwner {
     record: SourceMaterialPayload['cooked'],
     readParent: (guid: string) => Asset | undefined,
   ) {
-    const table: Record<string, MaterialAsset> = Object.create(null);
+    const table: Record<string, MaterialTable[string]> = Object.create(null);
     let guid = record.guid;
     let authored = record.authored;
     while (authored !== undefined && !Object.hasOwn(table, guid)) {
       table[guid] = authored;
+      if (authored.subsurfaceProfile) {
+        const profile = readParent(authored.subsurfaceProfile.toLowerCase());
+        if (profile?.kind === 'subsurface-profile') table[authored.subsurfaceProfile] = profile;
+      }
       if (authored.parent === undefined) break;
       guid = materialGuidText(authored.parent);
       const parent = readParent(guid.toLowerCase());
@@ -3084,6 +3025,87 @@ export class AssetRegistry implements AssetReferenceOwner {
       this.materialPayloadProjections.set(replacement, projection);
   }
 
+  private applyPreparedFieldPatches(
+    candidate: PreparedPublicationCandidate,
+    fields: readonly {
+      readonly guid: string;
+      readonly path: readonly string[];
+      readonly value: unknown;
+    }[],
+  ): Result<Map<string, Asset>, AssetError> {
+    const replacements = new Map<string, Asset>();
+    for (const field of fields) {
+      const guid = field.guid.toLowerCase();
+      const source = replacements.get(guid) ?? candidate.assets.get(guid);
+      if (!source || this.invalidPreparedAuthorPath(field.path))
+        return assetErr(
+          'asset-invalid-value',
+          'an existing prepared author field',
+          'refresh the live binding before adoption',
+        );
+      const parents: Array<[Record<string, unknown>, string]> = [];
+      let cursor: unknown = source;
+      for (const part of field.path) {
+        if (
+          cursor === null ||
+          typeof cursor !== 'object' ||
+          ArrayBuffer.isView(cursor) ||
+          !Object.hasOwn(cursor, part)
+        )
+          return assetErr(
+            'asset-invalid-value',
+            'an existing prepared author field',
+            'repair the live binding path',
+          );
+        parents.push([cursor as Record<string, unknown>, part]);
+        cursor = (cursor as Record<string, unknown>)[part];
+      }
+      let changed: unknown = structuredClone(field.value);
+      for (const [parent, part] of parents.reverse()) {
+        const copy = Array.isArray(parent) ? [...parent] : { ...parent };
+        (copy as Record<string, unknown>)[part] = changed;
+        changed = copy;
+      }
+      const replacement = changed as Asset;
+      this.inheritPreparedMaterialTemplate(source, replacement);
+      replacements.set(guid, replacement);
+    }
+    return ok(replacements);
+  }
+
+  /** Scene compilation is pure; validate nested bindings before any replacement is visible. */
+  private validateStagedScenes(
+    staged: ReadonlyMap<string, AssetHandle>,
+    isScene: (guid: string) => boolean,
+    records: AssetAdoption,
+  ): Result<void, AssetError> {
+    if (!this.#world) return ok(undefined);
+    for (const [guid, handle] of staged) {
+      if (!isScene(guid)) continue;
+      const asset = records.reader.borrow<SceneAsset>(handle).unwrap();
+      const compiled = compileKeyedSceneAsset(this.#world, handle as AssetHandle<'scene'>, asset, {
+        resolveSource: (source) => {
+          const value =
+            typeof source === 'number'
+              ? source
+              : (staged.get(source) ?? this.#runtimeByGuid.get(source));
+          return value === undefined
+            ? err(new Error('Missing scene dependency'))
+            : ok(value as AssetHandle<'scene'>);
+        },
+        resolveAsset: (source) => records.reader.borrow<SceneAsset>(source),
+        stack: new Set([Number(handle)]),
+      });
+      if (!compiled.ok)
+        return assetErr(
+          'asset-invalid-value',
+          'a valid scene candidate',
+          `repair scene fields and instance references: ${JSON.stringify(compiled.error)}`,
+        );
+    }
+    return ok(undefined);
+  }
+
   /**
    * Adopt privately prepared content as runtime edits under existing GUID bindings.
    * Source/Catalog publication stays unchanged; sourceOf continues to report edits.
@@ -3100,56 +3122,15 @@ export class AssetRegistry implements AssetReferenceOwner {
   ): Result<void, RuntimeAssetError> {
     const candidate = this.#publicationCandidates.get(pack);
     this.#publicationCandidates.delete(pack);
-    if (!this.publicationCandidateCurrent(candidate)) {
-      return err(
-        new AssetError({
-          code: 'asset-write-conflict',
-          expected: 'current private publication preparation',
-          hint: 'prepare the candidate again in this asset owner',
-        }),
+    if (!this.publicationCandidateCurrent(candidate))
+      return assetErr(
+        'asset-write-conflict',
+        'current private publication preparation',
+        'prepare the candidate again in this asset owner',
       );
-    }
-    const replacements = new Map<string, Asset>();
-    for (const field of fields) {
-      const guid = field.guid.toLowerCase();
-      const source = replacements.get(guid) ?? candidate.assets.get(guid);
-      if (!source || this.invalidPreparedAuthorPath(field.path))
-        return err(
-          new AssetError({
-            code: 'asset-invalid-value',
-            expected: 'an existing prepared author field',
-            hint: 'refresh the live binding before adoption',
-          }),
-        );
-      const parents: Array<[Record<string, unknown>, string]> = [];
-      let cursor: unknown = source;
-      for (const part of field.path) {
-        if (
-          cursor === null ||
-          typeof cursor !== 'object' ||
-          ArrayBuffer.isView(cursor) ||
-          !Object.hasOwn(cursor, part)
-        )
-          return err(
-            new AssetError({
-              code: 'asset-invalid-value',
-              expected: 'an existing prepared author field',
-              hint: 'repair the live binding path',
-            }),
-          );
-        parents.push([cursor as Record<string, unknown>, part]);
-        cursor = (cursor as Record<string, unknown>)[part];
-      }
-      let changed: unknown = structuredClone(field.value);
-      for (const [parent, part] of parents.reverse()) {
-        const copy = Array.isArray(parent) ? [...parent] : { ...parent };
-        (copy as Record<string, unknown>)[part] = changed;
-        changed = copy;
-      }
-      const replacement = changed as Asset;
-      this.inheritPreparedMaterialTemplate(source, replacement);
-      replacements.set(guid, replacement);
-    }
+    const patched = this.applyPreparedFieldPatches(candidate, fields);
+    if (!patched.ok) return patched;
+    const replacements = patched.value;
     const rows = new Map(candidate.rows.map((row) => [row.guid.toLowerCase(), row]));
     const envelopes = new Map(
       candidate.pack.assets.map((asset) => [asset.guid.toLowerCase(), asset]),
@@ -3160,126 +3141,80 @@ export class AssetRegistry implements AssetReferenceOwner {
       replacements.get(guid.toLowerCase()) ??
       candidate.assets.get(guid.toLowerCase()) ??
       this.preparedSource(guid);
-    const adopt = (
-      guid: string,
-      records: AssetAdoption,
-    ): Result<AssetHandle, RuntimeAssetError> => {
-      const key = guid.toLowerCase();
-      const complete = staged.get(key);
-      if (complete !== undefined) return ok(complete);
-      const row = rows.get(key);
-      const existing = this.#runtimeByGuid.get(key);
-      if (!row)
-        return existing === undefined
-          ? err(
-              new AssetError({
-                code: 'asset-reference-invalid',
-                expected: `loaded fixed dependency ${key}`,
-                hint: 'load the retained dependency before adopting content',
-              }),
-            )
-          : ok(existing);
-      if (visiting.has(key))
-        return err(
-          new AssetError({
-            code: 'asset-reference-invalid',
-            expected: 'an acyclic eager content closure',
-            hint: 'remove the eager reference cycle',
-          }),
-        );
-      if (existing !== undefined && this.#runtime.version(existing).unwrap() > candidate.started)
-        return err(
-          new AssetError({
-            code: 'asset-write-conflict',
-            expected: `unchanged runtime content during preparation: ${key}`,
-            hint: 'prepare again after the concurrent write',
-          }),
-        );
-      const asset = sourceContent(key);
-      if (!asset)
-        return err(
-          new AssetError({
-            code: 'asset-not-found',
-            expected: `prepared content ${key}`,
-            hint: 'prepare every output before adoption',
-          }),
-        );
-      visiting.add(key);
-      const dependencies: number[] = [];
-      if (row.kind !== 'plugin' && this.#decoders.referencePolicy(row.kind) !== 'deferred')
-        for (const ref of row.refs ?? []) {
-          const linked = adopt(ref, records);
-          if (!linked.ok) return linked;
-          dependencies.push(linked.value);
-        }
-      if (row.kind === 'material') this.installAdoptedMaterialProjection(asset, sourceContent);
-      const created = isBuiltinAssetKind(row.kind)
-        ? this.createRuntimeContent(
-            asset,
-            dependencies,
-            staged,
-            existing as AssetHandle<BuiltinAssetKind> | undefined,
-            sourceContent,
-            'copy',
-            records,
-            undefined,
-            undefined,
-            envelopes.get(key)?.refs,
-          )
-        : records.adopt(
-            row.kind,
-            asset,
-            dependencies,
-            this.#decoders.canPrepare(row.kind) || replacements.has(key)
-              ? (owned: unknown) => this.prepareWithDecoder(row.kind, owned, staged, records.reader)
-              : undefined,
-            existing,
-          );
-      if (!created.ok) return created;
-      staged.set(key, created.value);
-      visiting.delete(key);
-      return created;
-    };
+    const decoders = this.#decoders;
     const result = this.#runtime.adoptPreparedClosure(
       (records) => {
-        for (const guid of rows.keys()) {
-          const value = adopt(guid, records);
-          if (!value.ok) return value;
-        }
-        // Scene compilation is pure. Validate nested bindings against the candidate
-        // handles before making any material, geometry or scene replacement visible.
-        if (this.#world)
-          for (const [guid, handle] of staged) {
-            if (rows.get(guid)?.kind !== 'scene') continue;
-            const asset = records.reader.borrow<SceneAsset>(handle).unwrap();
-            const compiled = compileKeyedSceneAsset(
-              this.#world,
-              handle as AssetHandle<'scene'>,
+        const ctx: ClosureAdoptionContext<{ readonly row: CatalogEntry }> = {
+          staged,
+          visiting,
+          yieldSteps: false,
+          cycleExpected: 'an acyclic eager content closure',
+          cycleHint: 'remove the eager reference cycle',
+          lookupNode: (key) => {
+            const row = rows.get(key);
+            const existing = this.#runtimeByGuid.get(key);
+            if (!row)
+              return existing === undefined
+                ? assetErr(
+                    'asset-reference-invalid',
+                    `loaded fixed dependency ${key}`,
+                    'load the retained dependency before adopting content',
+                  )
+                : ok({ cached: existing });
+            return ok({ entry: { row }, existing });
+          },
+          checkNode: (key, _entry, existing) =>
+            existing !== undefined && this.#runtime.version(existing).unwrap() > candidate.started
+              ? assetErr(
+                  'asset-write-conflict',
+                  `unchanged runtime content during preparation: ${key}`,
+                  'prepare again after the concurrent write',
+                )
+              : ok(undefined),
+          *collectRefs(_key, { row }, dependencies, adoptChild) {
+            if (row.kind !== 'plugin' && decoders.referencePolicy(row.kind) !== 'deferred')
+              for (const ref of row.refs ?? []) {
+                const linked = yield* adoptChild(ref);
+                if (!linked.ok) return linked;
+                dependencies.add(linked.value);
+              }
+            return ok(undefined);
+          },
+          adoptNode: (key, { row }, existing, dependencies) => {
+            const asset = sourceContent(key);
+            if (!asset)
+              return assetErr(
+                'asset-not-found',
+                `prepared content ${key}`,
+                'prepare every output before adoption',
+              );
+            if (row.kind === 'material')
+              this.installAdoptedMaterialProjection(asset, sourceContent);
+            return this.adoptPreparedAsset(
+              row.kind,
               asset,
+              [...dependencies],
+              staged,
+              existing,
+              records,
               {
-                resolveSource: (source) => {
-                  const value =
-                    typeof source === 'number'
-                      ? source
-                      : (staged.get(source) ?? this.#runtimeByGuid.get(source));
-                  return value === undefined
-                    ? err(new Error('Missing scene dependency'))
-                    : ok(value as AssetHandle<'scene'>);
-                },
-                resolveAsset: (source) => records.reader.borrow<SceneAsset>(source),
-                stack: new Set([Number(handle)]),
+                sourceContent,
+                sceneRefs: envelopes.get(key)?.refs,
+                forceDecoderPrepare: replacements.has(key),
               },
             );
-            if (!compiled.ok)
-              return err(
-                new AssetError({
-                  code: 'asset-invalid-value',
-                  expected: 'a valid scene candidate',
-                  hint: `repair scene fields and instance references: ${JSON.stringify(compiled.error)}`,
-                }),
-              );
-          }
-        return ok(undefined);
+          },
+        };
+        for (const guid of rows.keys()) {
+          const next = this.adoptClosureSteps(guid, ctx).next();
+          if (!next.done) throw new Error('Synchronous prepared closure yielded');
+          if (!next.value.ok) return next.value;
+        }
+        return this.validateStagedScenes(
+          staged,
+          (guid) => rows.get(guid)?.kind === 'scene',
+          records,
+        );
       },
       () => {
         beforeCommit?.(staged);
@@ -3292,22 +3227,20 @@ export class AssetRegistry implements AssetReferenceOwner {
       },
     );
     if (!result.ok) return result;
-    for (const [guid, handle] of staged) {
-      this.#runtimeByGuid.set(guid, handle);
-      if (rows.get(guid)?.kind === 'texture-generator') this.hasTextureGenerators = true;
-      if (!this.#runtimeGuids.has(handle)) {
-        const row = rows.get(guid);
-        if (row === undefined) throw new TypeError(`Missing staged catalog row ${guid}`);
-        this.#runtimeGuids.set(handle, {
-          guid,
-          kind: row.kind,
-          source: this.#source,
-          revision: -1,
-          publication: undefined,
-          contentKey: undefined,
-        });
-      }
-    }
+    this.commitStagedRuntimeMetadata(staged, (guid, handle) => {
+      const row = rows.get(guid);
+      if (row === undefined) throw new TypeError(`Missing staged catalog row ${guid}`);
+      return this.#runtimeGuids.has(handle)
+        ? { kind: row.kind }
+        : {
+            guid,
+            kind: row.kind,
+            source: this.#source,
+            revision: -1,
+            publication: undefined,
+            contentKey: undefined,
+          };
+    });
     return ok(undefined);
   }
 
@@ -3348,35 +3281,9 @@ export class AssetRegistry implements AssetReferenceOwner {
   readonly materialPayloadProjections = new WeakMap<object, MaterialRenderProjection>();
   private assetEvidenceSource?: RuntimeEvidenceSource;
 
-  // Optional owner metrics shared with the renderer at assembly. Material
-  // preparation and drawing record diagnostics when this sink is installed.
   metrics: EngineMetrics | null = null;
-
-  // feat-20260707 M5 / w33 (D-11): device texture-compression caps the Basis
-  // texture / equirect arms feed to `selectTranscodeTarget`. `createRenderer`
-  // projects `RhiCaps` -> `TranscodeCaps` and calls `setTranscodeCaps` right
-  // after construction (D-8 one-line projection). A standalone registry (test /
-  // headless) keeps the all-false default, which drives the uncompressed
-  // fallback path (section 8 P3, AC-04) rather than a hard failure.
   transcodeCaps: TranscodeCaps = { bc: false, etc2: false, astc: false };
-
-  // feat-20260603-asset-import-loader-injection M4 / w31 (AC-19 / AC-22):
-  // the optional `ImportTransport` is the *only* difference between the studio
-  // form (transport injected, dev DDC miss triggers lazy import) and the shipped
-  // form (transport absent, DDC miss fails fast with `asset-not-imported`).
-  // The load path AFTER a successful DDC fetch is identical in both forms --
-  // zero branching on transport (AC-23 key invariant). Set at construction (no
-  // setter, no illegal intermediate state), same D-7 stance as LoaderRegistry.
   readonly importTransport: ImportTransport | undefined;
-
-  // feat-20260705-runtime-tier2-decomposition M1 / w9 (D-1): optional post-spawn
-  // hook invoked by `instantiate` after the scene subtree spawns. The shipped
-  // implementation is runtime's `postSpawnResolveJoints` (auto-wire Skin.joints),
-  // injected at the sole production assembly point (createRenderer, w10). When
-  // absent (standalone / test registries), instantiate skips joint wiring
-  // silently. Public so the extracted `./registry/instantiate` free function can
-  // read it (D-internal R-internal-C ties `@internal` to a `_` prefix;
-  // genuinely-public is the lint-compliant exposure).
   readonly postSpawnHook: PostSpawnHook | undefined;
 
   readonly shaderRegistry: ShaderRegistry;
@@ -3443,13 +3350,7 @@ export class AssetRegistry implements AssetReferenceOwner {
     this.metrics = metrics;
   }
 
-  /**
-   * feat-20260707 M5 / w33 (D-11): wire the device compression caps used by the
-   * Basis texture / equirect transcode arms. `createRenderer` calls this right
-   * after construction with `RhiCaps` projected to `TranscodeCaps` (D-8). Left
-   * at the all-false default, the loaders transcode to the uncompressed
-   * `rgba8unorm` / `rgba16float` fallback (AC-04, section 8 P3).
-   */
+  /** Configure device texture-compression caps for Basis transcode paths. */
   setTranscodeCaps(caps: TranscodeCaps): void {
     this.transcodeCaps = caps;
   }
@@ -3514,6 +3415,11 @@ export class AssetRegistry implements AssetReferenceOwner {
       this.shaderRegistry,
       this.materialArtifactRegistry,
     );
+  }
+
+  /** Rebuild record-time sibling families for template programs admitted from a publication. */
+  adoptReceivedMaterialPrograms(keys: Iterable<string>): void {
+    adoptReceivedMaterialTemplatePrograms(this.materialArtifactRegistry, keys);
   }
 
   /**
@@ -3630,18 +3536,14 @@ export class AssetRegistry implements AssetReferenceOwner {
   enumerateCatalog(): Promise<Result<readonly CatalogEntry[], AssetError>> {
     if (this.catalogEnumerating !== undefined) return this.catalogEnumerating;
     const replica = this.#source?.catalog;
-    if (replica === undefined) {
-      return Promise.resolve(catalogSourceUnconfigured());
-    }
+    if (replica === undefined) return Promise.resolve(catalogSourceUnconfigured());
     const pending = replica.start();
     const promise = pending.then((result): Result<readonly CatalogEntry[], AssetError> => {
       if (replica !== this.#source?.catalog)
-        return err(
-          new AssetError({
-            code: 'asset-invalidated',
-            expected: 'the same Catalog source while enumerating assets',
-            hint: 'enumerate the current source after the host transition',
-          }),
+        return assetErr(
+          'asset-invalidated',
+          'the same Catalog source while enumerating assets',
+          'enumerate the current source after the host transition',
         );
       // start() joins the initial baseline. Later calls must observe the live replica.
       return result.ok ? ok(replica.snapshot().entries) : result;
@@ -3669,40 +3571,7 @@ export class AssetRegistry implements AssetReferenceOwner {
     };
   }
 
-  /**
-   * Materialise a `SceneAsset` into an existing `World` and return the
-   * synthetic root `Entity` (feat-20260514 w31 sugar wrapper; AC-03 +
-   * requirements §IN-3; M3: returns Entity not SceneInstanceId).
-   *
-   * Before spawning, handle-type component fields (e.g. `assetHandle`,
-   * `material`, `skeleton`) containing GUID strings are resolved to fresh
-   * user-tier `Handle` numbers via `world.allocSharedRef` (feat-20260614 M8
-   * D-19 instantiate-time GUID->handle mint; supersedes the pre-D-17
-   * `resolveGuid` map). GUIDs that fail to parse or are not catalogued return
-   * `AssetError(code='asset-not-found')` with a hint containing the GUID,
-   * node localId, and field name.
-   *
-   * Errors propagate verbatim through the closed
-   * `AssetError | PackError | EcsError` union so AI users that already
-   * narrow `loadByGuid<SceneAsset>` results reuse the same `switch
-   * (err.code)` exhaustively (charter proposition 3 machine-readable
-   * union; plan-strategy §3.3 closed-union transparency).
-   *
-   * @example
-   * ```ts
-   * const sceneRes = await engine.assets.load(roomGuid, 'scene');
-   * if (!sceneRes.ok) return;
-   * const r = engine.assets.instantiate(sceneRes.value, world);
-   * engine.assets.release(sceneRes.value);
-   * if (!r.ok) {
-   *   switch (r.error.code) {
-   *     case 'asset-not-found':
-   *     case 'pack-cyclic-reference':
-   *     // ... AssetErrorCode | PackErrorCode | EcsErrorCode exhaustive
-   *   }
-   * }
-   * ```
-   */
+  /** Materialise a `SceneAsset` into an existing `World` and return the synthetic root `Entity`. */
   instantiate(
     handle: AssetHandle<'scene'>,
     world: World,
@@ -3716,24 +3585,11 @@ export class AssetRegistry implements AssetReferenceOwner {
     world: World,
     parent: EntityHandle | undefined,
     expectedPublication: ScenePublicationFence,
-  ): Result<EntityHandle, SceneInstantiateError>;
-  instantiateWithPublicationFence(
-    handle: AssetHandle<'scene'>,
-    world: World,
-    parent: EntityHandle | undefined,
-    expectedPublication: ScenePublicationFence,
   ): Result<EntityHandle, SceneInstantiateError> {
     return instantiateImpl(this, handle, world, parent, expectedPublication);
   }
 
-  /**
-   * Materialise a `SceneAsset` FLAT into an existing `World` — the "open a scene
-   * for authoring" registry entry (#655): NO synthetic SceneInstance root, NO
-   * forced `ChildOf` on top-level members. Returns the top-level entity handles.
-   * Nested prefabs (`mounts[]`) still materialise as their own SceneInstance
-   * anchors. Use {@link instantiate} (anchor) at runtime / Play and for nested
-   * prefabs.
-   */
+  /** Materialise a `SceneAsset` flat into an existing `World` without a synthetic root anchor. */
   instantiateFlat(
     handle: AssetHandle<'scene'>,
     world: World,
@@ -3754,22 +3610,17 @@ export class AssetRegistry implements AssetReferenceOwner {
     sources: ReadonlyMap<string, AssetHandle> = this.#runtimeByGuid,
     reader: AssetAdoptionReader = this.#runtime,
   ) {
-    return prepareRuntimeAnimationGraph(graph, (value) => {
-      const handle =
-        typeof value === 'number'
-          ? value
-          : (sources.get(value.toLowerCase()) ?? this.#runtimeByGuid.get(value.toLowerCase()));
-      if (handle === undefined)
-        return err(
-          new AssetError({
-            code: 'asset-not-found',
-            expected: `a loaded animation clip ${value}`,
-            hint: 'load the clip or pass a reference created by this asset owner',
-          }),
-        );
-      const valid = reader.validate(handle, 'animation-clip');
-      return valid.ok ? ok(handle) : valid;
-    });
+    return prepareRuntimeAnimationGraph(graph, (value) =>
+      this.resolveReferenceHandle(
+        value,
+        'animation-clip',
+        sources,
+        reader,
+        'asset-not-found',
+        `a loaded animation clip ${value}`,
+        'load the clip or pass a reference created by this asset owner',
+      ),
+    );
   }
 
   private linkScene(
@@ -3783,60 +3634,32 @@ export class AssetRegistry implements AssetReferenceOwner {
     return prepareRuntimeScene(
       scene,
       component,
-      (value, kind) => {
-        const handle =
-          typeof value === 'number'
-            ? value
-            : (sources.get(value.toLowerCase()) ?? this.#runtimeByGuid.get(value.toLowerCase()));
-        if (handle === undefined)
-          return err(
-            new AssetError({
-              code: 'asset-not-found',
-              expected: `loaded ${kind} source ${value}`,
-              hint: 'load Scene dependencies before creating runtime content',
-            }),
-          );
-        const valid = reader.validate(handle, kind);
-        return valid.ok ? ok(handle) : valid;
-      },
+      (value, kind) =>
+        this.resolveReferenceHandle(
+          value,
+          kind,
+          sources,
+          reader,
+          'asset-not-found',
+          `loaded ${kind} source ${value}`,
+          'load Scene dependencies before creating runtime content',
+        ),
       refs,
     );
   }
 
-  /**
-   * Parse a dash-form GUID string into an `AssetGuid`. Thin convenience over
-   * `AssetGuid.parse` for the `loadByGuid` / `catalog` call sites; throws
-   * `AssetError` on a malformed GUID (caller-error, mirrors `parseInt`-style
-   * eager validation -- the GUID literal is author-supplied, not user data).
-   */
+  /** Parse a dash-form GUID string into an `AssetGuid`, throwing `AssetError` when malformed. */
   parseGuid(guidStr: string): AssetGuid {
     const parsed = AssetGuid.parse(guidStr);
-    if (!parsed.ok) {
+    if (!parsed.ok)
       throw new AssetError({
         code: 'asset-parse-failed',
         expected: `valid dash-form GUID, got "${guidStr}"`,
-        hint: ASSET_ERROR_HINTS['asset-parse-failed'],
       });
-    }
     return parsed.value;
   }
 
-  /**
-   * feat-20260613-material-paramschema-driven-binding M4 / w23 (D-5 graceful):
-   * Return the texture-field name set for the given material-shader id,
-   * derived from the registered shader's paramSchema via `derive(paramSchema)
-   * .textureFieldNames`. Returns `undefined` when the shader is not yet
-   * registered (cross-worktree shader-late-register, plan R-4).
-   *
-   * Used by `extractFrame` to know which values fields the shader
-   * declares as texture handles; the extract layer validates handle-vs-
-   * scalar typing and drops misclassified slots so the record stage's
-   * MISSING_TEXTURE_HANDLE fallback can take over (white default texture)
-   * rather than letting a stray handle reach `device.createBindGroup`.
-   *
-   * feat-20260705-runtime-tier2-decomposition M1 / w5 (D-4): delegates to the
-   * extracted `./registry/validate-material` free function (signature stable).
-   */
+  /** Return texture-field names declared by a registered material shader's paramSchema. */
   materialShaderTextureFieldNames(shaderId: string): ReadonlySet<string> | undefined {
     return materialShaderTextureFieldNamesImpl(this, shaderId);
   }
@@ -3856,14 +3679,13 @@ export class AssetRegistry implements AssetReferenceOwner {
   }
 
   private async inspectEvidence(guid: string): Promise<Result<AssetEvidence, AssetEvidenceError>> {
-    if (this.assetEvidenceSource === undefined) {
+    if (this.assetEvidenceSource === undefined)
       return err({
         code: 'asset-evidence-capability-missing',
         expected: 'an injected runtime evidence source',
         hint: 'configure an evidence source before calling inspect(guid)',
         detail: { capability: 'runtime evidence source', stage: `guid:${guid}` },
       });
-    }
     const input = await this.assetEvidenceSource.evidence(guid);
     if ('ok' in input) return input.ok ? projectAssetEvidence(input.value) : input;
     return projectAssetEvidence(input);

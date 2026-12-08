@@ -105,7 +105,7 @@ ${advancedStockhamButterflyWgsl()}
 `;
 }
 
-import { ADVANCED_GRID_VERTEX_WGSL } from './advanced-grid-mesh';
+import { ADVANCED_GRID_VERTEX_WGSL } from './advanced-graph';
 
 /** Forward and inverse transforms share Stockham indexing with an explicit direction. */
 export function advancedStockhamButterflyWgsl(paired = false): string {

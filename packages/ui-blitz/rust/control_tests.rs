@@ -22,12 +22,18 @@ fn authored_accent_colors_native_checkables_and_range_and_repaints() {
     for rect in [[8, 8, 32, 32], [48, 8, 72, 32], [8, 48, 168, 64]] {
         assert!(count(&first, gold, rect) > 30, "native accent at {rect:?}");
     }
-    for rect in [[8, 8, 32, 32], [48, 8, 72, 32], [8, 48, 168, 64]] {
+    // Light-scheme checked radios keep a white face; checkbox and range draw dark contrast ink.
+    for rect in [[8, 8, 32, 32], [8, 48, 168, 64]] {
         assert!(
             count(&first, [59, 59, 59], rect) > 5,
             "dark contrast at {rect:?}"
         );
     }
+    assert_eq!(
+        count(&first, [59, 59, 59], [48, 8, 72, 32]),
+        0,
+        "light-scheme radio keeps white face"
+    );
     let host = doc.query(doc.root(), "#host").unwrap()[0];
     doc.set_attribute(host, "style", Some("accent-color:rgb(255,0,0)".into()))
         .unwrap();

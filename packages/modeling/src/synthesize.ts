@@ -1,13 +1,14 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf, pushAll } from './arrays';
 import { hypot3 } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError, modelingFailure } from './errors';
 import {
   cross,
   dot,
   faceArea,
   faceCentroid,
   faceNormal,
+  facePoints,
   normalize,
   type SignedAxis,
   sub,
@@ -118,7 +119,7 @@ export function jaccard(a: Iterable<number>, b: Iterable<number>): number {
 }
 
 function triangles(mesh: EditMesh, f: number): Tuple3[][] {
-  const points = mesh.faceVertices(f).map((v) => mesh.position(v));
+  const points = facePoints(mesh, f);
   const local = triangulateLoop(points);
   if (local === undefined) return [];
   const out: Tuple3[][] = [];
@@ -174,9 +175,9 @@ export function pickFaces(mesh: EditMesh, pick: FacePick): Result<number[], Mode
   const out = new Set<number>();
   for (const f of pick.faces ?? []) {
     if (!Number.isInteger(f) || f < 0 || f >= mesh.faceHighWater || !mesh.isFaceAlive(f)) {
-      return err(
-        modelingError('model-invalid-argument', 'picked faces are live face ids', { face: f }),
-      );
+      return invalidArgument('picked faces are live face ids', {
+        face: f,
+      });
     }
     out.add(f);
   }
@@ -187,11 +188,9 @@ export function pickFaces(mesh: EditMesh, pick: FacePick): Result<number[], Mode
   };
   for (const ray of pick.rays ?? []) {
     if (!finite([...ray.origin, ...ray.direction]) || dot(ray.direction, ray.direction) === 0) {
-      return err(
-        modelingError('model-invalid-argument', 'a pick ray has a finite origin and direction', {
-          ray,
-        }),
-      );
+      return invalidArgument('a pick ray has a finite origin and direction', {
+        ray,
+      });
     }
     const hit = cast().first(ray.origin, normalize(ray.direction));
     if (hit !== undefined) out.add(hit.face);
@@ -203,13 +202,7 @@ export function pickFaces(mesh: EditMesh, pick: FacePick): Result<number[], Mode
       box.halfWidth <= 0 ||
       box.halfHeight <= 0
     ) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'a pick box has a finite frame and positive half extents',
-          { box },
-        ),
-      );
+      return invalidArgument('a pick box has a finite frame and positive half extents', { box });
     }
     const right = normalize(box.right);
     const up = normalize(box.up);
@@ -243,17 +236,15 @@ export function pickFaces(mesh: EditMesh, pick: FacePick): Result<number[], Mode
     }
   }
   if (out.size === 0) {
-    return err(
-      modelingError(
-        'model-selection-empty',
-        'the picks hit at least one face',
-        {
-          faces: pick.faces?.length ?? 0,
-          rays: pick.rays?.length ?? 0,
-          boxes: pick.boxes?.length ?? 0,
-        },
-        'aim the rays at the subject or widen the box; model.render reports each view camera and pixel mapping',
-      ),
+    return modelingFailure(
+      'model-selection-empty',
+      'the picks hit at least one face',
+      {
+        faces: pick.faces?.length ?? 0,
+        rays: pick.rays?.length ?? 0,
+        boxes: pick.boxes?.length ?? 0,
+      },
+      'aim the rays at the subject or widen the box; model.render reports each view camera and pixel mapping',
     );
   }
   return ok([...out].sort((a, b) => a - b));
@@ -434,23 +425,23 @@ export function synthesizeSelector(
   const maxAtoms = options.maxAtoms ?? 4;
   const beam = options.beam ?? 8;
   if (!Number.isInteger(maxAtoms) || maxAtoms < 1 || maxAtoms > 4) {
-    return err(
-      modelingError('model-invalid-argument', 'maxAtoms is an integer in 1..4', { maxAtoms }),
-    );
+    return invalidArgument('maxAtoms is an integer in 1..4', {
+      maxAtoms,
+    });
   }
   if (!Number.isInteger(beam) || beam < 1) {
-    return err(modelingError('model-invalid-argument', 'beam is an integer >= 1', { beam }));
+    return invalidArgument('beam is an integer >= 1', { beam });
   }
   const target = [...new Set(faces)].sort((a, b) => a - b);
   for (const f of target) {
     if (!Number.isInteger(f) || f < 0 || f >= mesh.faceHighWater || !mesh.isFaceAlive(f)) {
-      return err(
-        modelingError('model-invalid-argument', 'picked faces are live face ids', { face: f }),
-      );
+      return invalidArgument('picked faces are live face ids', {
+        face: f,
+      });
     }
   }
   if (target.length === 0) {
-    return err(modelingError('model-selection-empty', 'at least one picked face', {}));
+    return modelingFailure('model-selection-empty', 'at least one picked face', {});
   }
   const goal = bitsOf(mesh, target);
   const size = target.length;

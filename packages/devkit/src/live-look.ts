@@ -83,7 +83,7 @@ export interface LookRequest {
   readonly cameras?: readonly LookCamera[];
   /** Omit to keep the page's current viewport. */
   readonly viewports?: readonly LookViewport[];
-  /** Hide the game's DOM UI (`#game-ui`) so the image and metrics show the scene alone. */
+  /** Hide the game's DOM UI and the host status strip so the image and metrics show the scene alone. */
   readonly hideUi?: boolean;
   /**
    * `luminance` also writes a pre-tonemap HDR luminance heat map per view,
@@ -345,18 +345,29 @@ async function captureLuminance(driver: LookDriver, name: string): Promise<LookL
   };
 }
 
+/**
+ * Everything a scene-only capture hides: the game's DOM UI and the DevKit host's own
+ * status strip (versions and frame rate), which otherwise burns into every image.
+ */
+export const LOOK_HIDDEN_UI_SELECTORS = ['#game-ui', '#forgeax-status'] as const;
+
 async function withUiHidden<T>(
   realm: BrowserExecutionTarget['realm'],
   hide: boolean,
   capture: () => Promise<T>,
 ): Promise<T> {
   const toggle = (hidden: boolean) =>
-    realm.evaluate((value) => {
-      const root = document.querySelector<HTMLElement>('#game-ui');
-      if (root === null) return;
-      if (value) root.style.setProperty('visibility', 'hidden', 'important');
-      else root.style.removeProperty('visibility');
-    }, hidden);
+    realm.evaluate(
+      ({ value, selectors }) => {
+        for (const selector of selectors) {
+          const root = document.querySelector<HTMLElement>(selector);
+          if (root === null) continue;
+          if (value) root.style.setProperty('visibility', 'hidden', 'important');
+          else root.style.removeProperty('visibility');
+        }
+      },
+      { value: hidden, selectors: [...LOOK_HIDDEN_UI_SELECTORS] },
+    );
   if (!hide) return capture();
   await toggle(true);
   try {

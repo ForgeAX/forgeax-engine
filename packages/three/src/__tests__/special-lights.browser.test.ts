@@ -36,7 +36,10 @@ it('admits the IES base spotlight and rejects unsupported photometry/projector m
         true,
       );
       light.map = map;
-      expect(() => renderer.render(scene, camera)).toThrow(/SpotLight map/);
+      // A DataTexture magnifies with NearestFilter; the native projector samples linearly.
+      expect(() => renderer.render(scene, camera)).toThrow(
+        /SpotLight\.map requires LinearFilter magnification/,
+      );
       light.map = null;
       light.iesMap = map;
       expect(() => renderer.render(scene, camera)).toThrow(/iesMap/);

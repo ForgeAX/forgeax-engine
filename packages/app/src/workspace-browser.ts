@@ -7,6 +7,11 @@ import {
 import { decodePackData } from '@forgeax/engine-pack/runtime';
 import { type Context, type Fiber, joinPluginFiber, type Plugin } from '@forgeax/engine-plugin';
 import {
+  defaultViewportOutputInspection,
+  isViewportOutputMode,
+  type ViewportOutputMode,
+} from '@forgeax/engine-render';
+import {
   type BrowserFrameCompleted,
   FORGEAX_FRAME_COMPLETED_EVENT,
   subscribeBrowserFrameSubmitted,
@@ -24,19 +29,27 @@ import {
   type EngineWorkspacePreview,
   type EngineWorkspacePreviewDisplayOptions,
   type EngineWorkspaceProject,
+  type EngineWorkspaceResourcePreviewOwner,
   type EngineWorkspaceTarget,
   engineWorkspaceResultService,
   inspectEngineWorkspaceAsset,
   projectEngineWorkspaceAssets,
+  requireWorkspaceCapability,
 } from './workspace';
 import type { WorkspaceAssetFieldWrite } from './workspace-asset-authoring';
 import { bindWorkspaceCameraEvents } from './workspace-camera-events';
+import type { EngineWorkspaceAssistanceIntent } from './workspace-editor-assistance';
+import type { MaterialPreviewMesh } from './workspace-material-preview';
 import {
   disposeWorkspacePluginFiber,
   type EngineWorkspaceRuntimePackRequest,
   executeWorkspaceRuntimePack,
   releaseWorkspacePlugins,
 } from './workspace-runtime-pack';
+import type {
+  OpenWorkspaceScenePreview,
+  ScenePreviewLightingUpdate,
+} from './workspace-scene-preview';
 import {
   type EngineWorkspacePickGranularity,
   engineWorkspaceTargetToolsPlugin,
@@ -67,11 +80,12 @@ export interface EngineWorkspaceBrowserOptions {
     input: Parameters<
       NonNullable<Parameters<typeof createEngineWorkspaceAppPreview>[0]['openResourcePreview']>
     >[0] & { canvas: HTMLCanvasElement },
-  ) => Promise<import('./workspace').EngineWorkspaceResourcePreviewOwner>;
+  ) => Promise<EngineWorkspaceResourcePreviewOwner>;
+  readonly openScenePreview?: OpenWorkspaceScenePreview;
 }
 
 type CommandInput = EngineWorkspaceCameraInput & {
-  readonly intent?: import('./workspace-editor-assistance').EngineWorkspaceAssistanceIntent;
+  readonly intent?: EngineWorkspaceAssistanceIntent;
   readonly frameId?: number;
   readonly deviceGeneration?: number;
   readonly viewIdentity?: string;
@@ -82,7 +96,7 @@ type CommandInput = EngineWorkspaceCameraInput & {
   readonly guid?: string;
   readonly worldId?: string;
   readonly request?: EngineWorkspaceRuntimePackRequest;
-  readonly mode?: 'player' | 'observer';
+  readonly mode?: 'player' | 'observer' | ViewportOutputMode;
   readonly x?: number;
   readonly y?: number;
   readonly granularity?: EngineWorkspacePickGranularity;
@@ -97,8 +111,9 @@ type CommandInput = EngineWorkspaceCameraInput & {
   readonly limit?: number;
   readonly revision?: number;
   readonly display?: EngineWorkspacePreviewDisplayOptions;
+  readonly lighting?: ScenePreviewLightingUpdate;
   readonly uvChannel?: number;
-  readonly mesh?: import('./workspace-material-preview').MaterialPreviewMesh;
+  readonly mesh?: MaterialPreviewMesh;
   readonly yaw?: number;
   readonly pitch?: number;
 };
@@ -111,18 +126,33 @@ interface Command {
   readonly input: CommandInput;
 }
 
-function isReadOnlyWorkspaceOperation(operation: string): boolean {
-  return (
-    operation === 'describe' ||
-    operation === 'scene.tree.get' ||
-    operation === 'entity.inspect' ||
-    operation === 'preview.texture.get' ||
-    operation === 'preview.material.get' ||
-    operation === 'camera.get' ||
-    operation === 'preview.display.get' ||
-    operation === 'target.pick'
-  );
-}
+const ISOLATED_CHILD_SERVICES = [
+  'world',
+  'renderer',
+  'assets',
+  'levels',
+  'pluginPrograms',
+  'runtimePacks',
+  'input',
+  'renderFeatureHost',
+  'audio',
+  'physics',
+  'engineWorkspaceTargetTools',
+  'engineWorkspacePresentation',
+] as const;
+
+const READ_ONLY_OPERATIONS = new Set([
+  'describe',
+  'scene.tree.get',
+  'entity.inspect',
+  'preview.texture.get',
+  'preview.material.get',
+  'camera.get',
+  'preview.display.get',
+  'preview.lighting.get',
+  'target.pick',
+  'viewport.output.get',
+]);
 
 /** App error events may carry a structured hint at runtime; keep it readable. */
 function workspaceErrorHintText(hint: unknown, fallback: unknown): string {
@@ -140,13 +170,7 @@ function workspaceErrorHintText(hint: unknown, fallback: unknown): string {
 function workspaceCommandFailure(cause: unknown): EngineWorkspaceError {
   if (cause instanceof EngineWorkspaceError) return cause;
   if (cause !== null && typeof cause === 'object') {
-    const value = cause as Partial<{
-      code: unknown;
-      expected: unknown;
-      hint: unknown;
-      message: unknown;
-      detail: unknown;
-    }>;
+    const value = cause as Record<string, unknown>;
     const code = typeof value.code === 'string' ? value.code : 'engine-workspace-browser-failure';
     const expected =
       typeof value.expected === 'string' ? value.expected : 'The workspace command to complete';
@@ -156,20 +180,98 @@ function workspaceCommandFailure(cause: unknown): EngineWorkspaceError {
         : typeof value.message === 'string'
           ? value.message
           : `Inspect the structured ${code} failure details.`;
-    return new EngineWorkspaceError(
-      code,
-      expected,
-      hint,
+    const detail =
       value.detail !== null && typeof value.detail === 'object'
         ? (value.detail as Readonly<Record<string, unknown>>)
-        : {},
-    );
+        : {};
+    return new EngineWorkspaceError(code, expected, hint, detail);
   }
   return new EngineWorkspaceError(
     'engine-workspace-browser-failure',
     'The workspace command to complete',
     String(cause),
   );
+}
+
+function readPreviewRhiWindow(canvas: HTMLCanvasElement, targetId: string, worldIdentity: string) {
+  const encoded = canvas.dataset?.forgeaxPreviewRhiWindow;
+  if (encoded === undefined || encoded.length > 65_536) return undefined;
+  try {
+    const parsed = JSON.parse(encoded) as { targetId?: unknown; worldIdentity?: unknown } | null;
+    return parsed?.targetId === targetId && parsed.worldIdentity === worldIdentity
+      ? parsed
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function pickSummaryError(error: { code: string; expected: string; hint: string } | undefined) {
+  return error === undefined
+    ? undefined
+    : { code: error.code, expected: error.expected, hint: error.hint };
+}
+
+function captureTimeoutDetail(
+  app: App,
+  canvas: HTMLCanvasElement,
+  targetId: string,
+  state: {
+    frameFloor: number;
+    submittedFrame: number;
+    readyCompletedFrame: number;
+    presented: boolean;
+    errors: readonly unknown[];
+  },
+) {
+  const ins = app.renderer.inspect();
+  const rhiCapture = readPreviewRhiWindow(canvas, targetId, app.world.identity);
+  return {
+    ...(rhiCapture === undefined ? {} : { rhiCapture }),
+    targetId,
+    worldIdentity: app.world.identity,
+    ...state,
+    extent: { width: canvas.width, height: canvas.height },
+    renderer: {
+      state: ins.state,
+      surface: ins.surface,
+      frame: ins.frame,
+      environment: ins.environment,
+      recovery: ins.recovery,
+      iblBinding: ins.iblBinding,
+      featureGraph: ins.featureGraph,
+      meshMaterialBindings: ins.meshMaterialBindings?.map(
+        ({ worldIdentity, entityKey, bindings, diagnostics, residency }) => ({
+          worldIdentity,
+          entityKey,
+          bindings,
+          diagnostics: diagnostics.map(({ code, slotIndex, handle }) => ({
+            code,
+            slotIndex,
+            handle,
+          })),
+          residency: residency.map(({ readiness, samplers, textures, preparationFailure }) => ({
+            readiness,
+            samplers,
+            textures,
+            preparationFailure: pickSummaryError(preparationFailure),
+          })),
+        }),
+      ),
+      featureDiagnostics: ins.featureDiagnostics?.map(({ identity, status, latestError }) => ({
+        identity,
+        status,
+        latestError: pickSummaryError(latestError),
+      })),
+    },
+    execution: app.execution.report(),
+    errors: state.errors.slice(),
+  };
+}
+
+function requireEntityId(input: ExecuteInput): string {
+  if (typeof input.entityId !== 'string') throw new TypeError('An entity reference is required');
+  return input.entityId;
 }
 
 /** Owns browser command handling and tools; borrows the existing App and Host. */
@@ -182,6 +284,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
     if (app.world !== ctx.world) throw new Error('Workspace tools require the actual App World');
     const targetTools = ctx.engineWorkspaceTargetTools;
     if (!targetTools) throw new Error('Workspace target tools are unavailable');
+
     const children = new Map<
       string,
       { dispose: () => Promise<void>; surface: HTMLElement; context: Context }
@@ -189,6 +292,19 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
     let preview: EngineWorkspacePreview | undefined;
     let disposed = false;
     let workspaceClosed = false;
+    let previewOwner: string | undefined;
+    let started = false;
+    let presented = true;
+    let failure: EngineWorkspaceError | undefined;
+    let queue = Promise.resolve();
+    let unsubscribe = () => {};
+    let removeCameraEvents: (() => Promise<void>) | undefined;
+    const pending = new Map<string, { controller: AbortController; completion: Promise<void> }>();
+    const errors: unknown[] = [];
+    let submittedFrame = 0;
+    let readyCompleted: BrowserFrameCompleted | undefined;
+    let frameFloor = 0;
+
     if (options.surface)
       ctx.provide('engineWorkspacePresentation', {
         resolveTarget: (targetId) => {
@@ -204,21 +320,11 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
             ? children.get(input.target.targetId)?.surface
             : options.surface,
       });
-    let previewOwner: string | undefined;
-    let started = false;
-    let presented = true;
-    let failure: EngineWorkspaceError | undefined;
-    let queue = Promise.resolve();
-    let unsubscribe = () => {};
-    let removeCameraEvents: (() => Promise<void>) | undefined;
-    if (!options.input && app.input?.setInputAllowed) {
+    if (!options.input && app.input?.setInputAllowed)
       ctx.effect(() => {
         app.input?.setInputAllowed?.(false);
         return () => app.input?.setInputAllowed?.(true);
       });
-    }
-    // Only live requests may be cancelled; unknown IDs never grow a tombstone set.
-    const pending = new Map<string, { controller: AbortController; completion: Promise<void> }>();
     const onDisconnect = transport.onDisconnect?.bind(transport);
     if (onDisconnect)
       ctx.effect(() =>
@@ -230,9 +336,6 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
           });
         }),
       );
-    const errors: unknown[] = [];
-    let submittedFrame = 0;
-    let readyCompleted: BrowserFrameCompleted | undefined;
     if (typeof canvas.addEventListener === 'function')
       ctx.effect(() => {
         const removeSubmitted = subscribeBrowserFrameSubmitted(canvas, (frame) => {
@@ -249,7 +352,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
           canvas.removeEventListener(FORGEAX_FRAME_COMPLETED_EVENT, completed);
         };
       });
-    if (!options.input && typeof IntersectionObserver === 'function') {
+    if (!options.input && typeof IntersectionObserver === 'function')
       ctx.effect(() => {
         const observer = new IntersectionObserver(([entry]) => {
           if (!entry || disposed) return;
@@ -260,8 +363,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         observer.observe(canvas);
         return () => observer.disconnect();
       });
-    }
-    let frameFloor = submittedFrame;
+
     const assertAvailable = () => {
       if (disposed || workspaceClosed)
         throw new EngineWorkspaceError(
@@ -293,10 +395,11 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         ...('detail' in error ? { detail: error.detail } : {}),
       });
       if (failure || disposed || app.world.execution.health !== 'poisoned') return;
+      const hint = workspaceErrorHintText(error.hint, error.expected);
       failure = new EngineWorkspaceError(
         error.code,
         error.expected,
-        workspaceErrorHintText(error.hint, error.expected),
+        hint,
         'detail' in error ? { ...error.detail } : {},
       );
       app.pause();
@@ -308,11 +411,12 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         error: {
           code: error.code,
           expected: error.expected,
-          hint: workspaceErrorHintText(error.hint, error.expected),
+          hint,
           ...('detail' in error ? { detail: error.detail } : {}),
         },
       });
     });
+
     ctx.effect(() => async () => {
       disposed = true;
       unsubscribe();
@@ -330,7 +434,8 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
           canvas.ownerDocument.documentElement.removeAttribute('data-forgeax-workspace-ready');
       }
     });
-    const active = (input: CommandInput) => {
+
+    const active = (input: CommandInput): EngineWorkspacePreview => {
       assertAvailable();
       if (input?.targetId !== target.targetId || !preview || input.previewOwner !== previewOwner)
         throw new EngineWorkspaceError(
@@ -339,15 +444,23 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         );
       return preview;
     };
-    const requireTools = (input: CommandInput) => {
-      const tools = active(input).tools;
-      if (!tools)
-        throw new EngineWorkspaceError(
-          'engine-workspace-capability-unavailable',
-          'The target tools plugin must be active',
-        );
-      return tools;
+    const requireCap = <T>(
+      input: CommandInput,
+      select: (owner: EngineWorkspacePreview) => T | undefined,
+      expected: string,
+    ): T => {
+      const value = select(active(input));
+      requireWorkspaceCapability(value, expected);
+      return value;
     };
+    const requireTools = (input: CommandInput) =>
+      requireCap(input, (o) => o.tools, 'The target tools plugin must be active');
+    const afterPresentationChange = async (completion: unknown) => {
+      const result = await completion;
+      frameFloor = submittedFrame;
+      return result;
+    };
+
     const capture: NonNullable<EngineWorkspacePreview['capture']> = async (input) => {
       assertAvailable();
       const current = preview;
@@ -369,7 +482,6 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
       ) {
         assertAvailable();
         input.signal?.throwIfAborted();
-        // Hidden previews retain their tools and can render an explicitly requested frame.
         if (!options.input && !presented) {
           const step = app.stepFrame(0);
           if (
@@ -379,93 +491,13 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
             throw step.error;
         }
         if (Date.now() >= deadline) {
-          const {
-            state,
-            surface,
-            frame,
-            environment,
-            recovery,
-            iblBinding,
-            meshMaterialBindings,
-            featureGraph,
-            featureDiagnostics,
-          } = app.renderer.inspect();
-          const rhiCapture = (() => {
-            const encoded = canvas.dataset?.forgeaxPreviewRhiWindow;
-            if (encoded === undefined || encoded.length > 65_536) return undefined;
-            try {
-              const parsed = JSON.parse(encoded) as {
-                targetId?: unknown;
-                worldIdentity?: unknown;
-              } | null;
-              return parsed?.targetId === target.targetId &&
-                parsed.worldIdentity === app.world.identity
-                ? parsed
-                : undefined;
-            } catch {
-              return undefined;
-            }
-          })();
-          const detail = {
-            ...(rhiCapture === undefined ? {} : { rhiCapture }),
-            targetId: target.targetId,
-            worldIdentity: app.world.identity,
+          const detail = captureTimeoutDetail(app, canvas, target.targetId, {
             frameFloor,
             submittedFrame,
             readyCompletedFrame: readyCompleted?.frameId ?? 0,
             presented,
-            extent: { width: canvas.width, height: canvas.height },
-            renderer: {
-              state,
-              surface,
-              frame,
-              environment,
-              recovery,
-              iblBinding,
-              featureGraph,
-              meshMaterialBindings: meshMaterialBindings?.map(
-                ({ worldIdentity, entityKey, bindings, diagnostics, residency }) => ({
-                  worldIdentity,
-                  entityKey,
-                  bindings,
-                  diagnostics: diagnostics.map(({ code, slotIndex, handle }) => ({
-                    code,
-                    slotIndex,
-                    handle,
-                  })),
-                  residency: residency.map(
-                    ({ readiness, samplers, textures, preparationFailure }) => ({
-                      readiness,
-                      samplers,
-                      textures,
-                      preparationFailure:
-                        preparationFailure === undefined
-                          ? undefined
-                          : {
-                              code: preparationFailure.code,
-                              expected: preparationFailure.expected,
-                              hint: preparationFailure.hint,
-                            },
-                    }),
-                  ),
-                }),
-              ),
-              featureDiagnostics: featureDiagnostics?.map(({ identity, status, latestError }) => ({
-                identity,
-                status,
-                latestError:
-                  latestError === undefined
-                    ? undefined
-                    : {
-                        code: latestError.code,
-                        expected: latestError.expected,
-                        hint: latestError.hint,
-                      },
-              })),
-            },
-            execution: app.execution.report(),
-            errors: errors.slice(),
-          };
+            errors,
+          });
           throw new EngineWorkspaceError(
             'engine-workspace-browser-failure',
             'A new ready frame from the requested Engine preview',
@@ -489,6 +521,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         ...(errors.length ? { errors: errors.slice() } : {}),
       };
     };
+
     const resize: NonNullable<EngineWorkspaceAppTargetOptions['resize']> = ({ width, height }) => {
       const dpr = Math.max(1, canvas.ownerDocument.defaultView?.devicePixelRatio ?? 1);
       canvas.style.width = `${width / dpr}px`;
@@ -496,44 +529,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
       syncCanvasDrawingBuffer(canvas, { width, height });
       frameFloor = submittedFrame;
     };
-    const closeWorkspace = async () => {
-      workspaceClosed = true;
-      if (failure?.detail.cleanup === 'failed' || failure?.detail.cleanup === 'timeout')
-        throw failure;
-      await releaseWorkspacePlugins(ctx);
-      return { cleanup: 'completed' };
-    };
-    const runRuntimePack = async (
-      input: ExecuteInput,
-      signal: AbortSignal,
-      onInstalled?: (fiber: Fiber) => void,
-    ) => {
-      if (input.targetId !== target.targetId || input.worldId !== app.world.identity)
-        throw new EngineWorkspaceError(
-          'engine-workspace-target-stale',
-          'The actual App World and target',
-        );
-      if (!input.request) throw new TypeError('A runtime Pack request is required');
-      const result = await executeWorkspaceRuntimePack(
-        ctx,
-        app,
-        input.request,
-        signal,
-        input.connectionId,
-      );
-      if (result.installed) onInstalled?.(result.installed);
-      return result.value;
-    };
-    const listAssets = async () => {
-      if (!app.assets) throw new Error('Engine workspace requires AssetRegistry');
-      return projectEngineWorkspaceAssets((await app.assets.enumerateCatalog()).unwrap());
-    };
-    const inspectAsset = (input: ExecuteInput, signal: AbortSignal) => {
-      if (!app.assets || !input.guid)
-        throw new Error('Asset inspection requires an AssetRegistry and GUID');
-      return inspectEngineWorkspaceAsset(app.assets, input.guid, signal);
-    };
-    /** An independent inline preview owns a child App in its own isolated native scope. */
+
     const openInlinePreview = async (
       input: ExecuteInput,
       childId: string,
@@ -576,7 +572,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
           childApp = await create({
             context: childContext,
             canvas: childCanvas,
-            asset: asset,
+            asset,
             targetId: childId,
           });
           childBrowser = await childContext.plugin(engineWorkspaceBrowserPlugin, {
@@ -586,7 +582,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
             target: { ...childTarget, worldId: childApp.world.identity },
             project,
             initialAsset: asset,
-            ...(openResourcePreview ? { openResourcePreview: openResourcePreview } : {}),
+            ...(openResourcePreview ? { openResourcePreview } : {}),
             transport: {
               async request(_service: string, payload: unknown) {
                 const value = payload as Record<string, unknown>;
@@ -611,25 +607,10 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
           await childBrowser.await();
         },
       };
-      // Native Cordis scopes separate App capabilities inside the same Host realm.
-      const scope = [
-        'world',
-        'renderer',
-        'assets',
-        'levels',
-        'pluginPrograms',
-        'runtimePacks',
-        'input',
-        'renderFeatureHost',
-        'audio',
-        'physics',
-        'engineWorkspaceTargetTools',
-        'engineWorkspacePresentation',
-      ].reduce((scope, name) => scope.isolate(name), ctx);
+      const scope = ISOLATED_CHILD_SERVICES.reduce((s, name) => s.isolate(name), ctx);
       const dispose = await ctx.effect(async function* () {
         const fiber = scope.plugin(childPlugin);
         yield joinPluginFiber(fiber);
-        // Drain the App before its native renderer and service Fibers unload.
         yield async () => {
           await childBrowser?.dispose();
           await childApp?.dispose();
@@ -642,7 +623,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
       children.set(childId, { dispose, surface, context: childBrowser.ctx });
       return opened;
     };
-    /** The editing target replaces its own asset preview and resumes the App on it. */
+
     const openTargetPreview = async (
       command: Command,
       input: ExecuteInput,
@@ -672,11 +653,10 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         capture,
         resize,
         tools: targetTools,
+        ...(options.openScenePreview ? { openScenePreview: options.openScenePreview } : {}),
         ...(openResourcePreview === undefined
           ? {}
-          : {
-              openResourcePreview: (input) => openResourcePreview({ ...input, canvas }),
-            }),
+          : { openResourcePreview: (req) => openResourcePreview({ ...req, canvas }) }),
       });
       try {
         assertAvailable();
@@ -692,304 +672,240 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
           target: next.target,
           asset: next.asset,
           assetBinding: next.assetBinding,
+          ...(next.lighting ? { lighting: true } : {}),
         };
       } catch (error) {
         await next.close?.();
         throw error;
       }
     };
-    const closePreviewCommand = async (input: ExecuteInput) => {
-      const child = input.targetId ? children.get(input.targetId) : undefined;
-      if (child && input.targetId) {
-        await child.dispose();
-        if (children.get(input.targetId) === child) children.delete(input.targetId);
-        return { closed: true, targetId: input.targetId };
-      }
-      if (input.previewOwner !== previewOwner) return { closed: false, stale: true };
-      await closePreview();
-      return { closed: true, targetId: target.targetId };
-    };
-    const writeAuthoringField = async (input: ExecuteInput) => {
-      const owner = active(input);
-      if (!owner.writeAssetField || !input.fieldWrite)
-        throw new TypeError('This target has no asset authoring capability');
-      await owner.writeAssetField(input.fieldWrite);
-      return { applied: true };
-    };
-    const prepareAuthoringContent = async (input: ExecuteInput, signal: AbortSignal) => {
-      const owner = active(input);
-      if (!owner.prepareAssetContent || !input.content)
-        throw new TypeError('This target has no author generation capability');
-      return await owner.prepareAssetContent(
-        decodePackData(input.content) as RuntimePackContent,
-        signal,
-      );
-    };
-    const commitAuthoringContent = async (input: ExecuteInput) => {
-      const owner = active(input);
-      if (
-        !owner.commitAssetContent ||
-        typeof input.preparation !== 'number' ||
-        !Array.isArray(input.fields)
-      )
-        throw new TypeError('This target has no prepared author content');
-      await owner.commitAssetContent(input.preparation, input.fields as WorkspaceAssetFieldWrite[]);
-      return null;
-    };
-    const setTargetControl = (input: ExecuteInput) => {
-      if (input.mode !== 'player' && input.mode !== 'observer')
-        throw new TypeError('Invalid control mode');
-      const setControl = active(input).setControl;
-      if (!setControl)
-        throw new EngineWorkspaceError(
-          'engine-workspace-capability-unavailable',
-          'Game input control tools',
-        );
-      return setControl({ ...input, mode: input.mode });
-    };
-    const resizeTarget = async (input: ExecuteInput) => {
-      if (typeof input.width !== 'number' || typeof input.height !== 'number')
-        throw new TypeError('Workspace resize requires output dimensions');
-      return {
-        target: await active(input).resize?.({
-          ...input,
-          width: input.width,
-          height: input.height,
-        }),
-      };
-    };
-    const requireTexturePreview = (input: ExecuteInput) => {
+
+    const requireTexture = (input: ExecuteInput) => {
       const texture = active(input).texture;
       if (!texture) throw new Error('Texture preview controls are unavailable');
       return texture;
     };
-    const requireDisplay = (input: ExecuteInput) => {
-      const display = active(input).display;
-      if (!display)
-        throw new EngineWorkspaceError(
-          'engine-workspace-capability-unavailable',
-          'A resource preview display plugin',
-        );
-      return display;
-    };
-    const requireMaterialPreview = (input: ExecuteInput) => {
-      const material = active(input).material;
-      if (!material)
-        throw new EngineWorkspaceError(
-          'engine-workspace-capability-unavailable',
-          'A material preview target',
-        );
-      return material;
-    };
-    const revokeCameraConnection = (input: ExecuteInput) => {
-      if (typeof input.connectionId !== 'string')
-        throw new TypeError('A connection identity is required');
-      return active(input).revokeConnection?.({
-        targetId: input.targetId,
-        connectionId: input.connectionId,
-      });
-    };
-    const pickTarget = (input: ExecuteInput) => {
-      if (
-        typeof input.x !== 'number' ||
-        typeof input.y !== 'number' ||
-        !Number.isFinite(input.x) ||
-        !Number.isFinite(input.y)
-      )
-        throw new TypeError('Picking requires finite output pixels');
-      const pick = requireTools(input).pick;
-      if (!pick)
-        throw new EngineWorkspaceError(
-          'engine-workspace-capability-unavailable',
-          'Display picking tools',
-        );
-      return pick({
-        x: input.x,
-        y: input.y,
-        ...(input.frameId === undefined ? {} : { frameId: input.frameId }),
-        ...(input.deviceGeneration === undefined
-          ? {}
-          : { deviceGeneration: input.deviceGeneration }),
-        ...(input.viewIdentity === undefined ? {} : { viewIdentity: input.viewIdentity }),
-        ...(input.granularity === undefined ? {} : { granularity: input.granularity }),
-        ...(input.granularity === 'visible-entity' ? { signal: input.signal } : {}),
-      });
-    };
-    const requireEntityId = (input: ExecuteInput) => {
-      if (typeof input.entityId !== 'string')
-        throw new TypeError('An entity reference is required');
-      return input.entityId;
-    };
-    /** Operations served by the target tools plugin of the active preview. */
-    const executeTargetToolCommand = (operation: string, input: ExecuteInput): unknown => {
-      switch (operation) {
-        case 'target.pick':
-          return pickTarget(input);
-        case 'target.assistance': {
-          if (input.intent === undefined) throw new TypeError('An editor assistance intent');
-          const assistance = requireTools(input).assistance;
-          if (!assistance)
-            throw new EngineWorkspaceError(
-              'engine-workspace-capability-unavailable',
-              'Editor assistance tools',
-            );
-          return assistance({
-            intent: input.intent,
-            ...(input.connectionId === undefined
-              ? {}
-              : {
-                  connectionId: input.connectionId,
-                }),
-          });
-        }
-        case 'entity.highlight':
-          return (
-            requireTools(input).highlight?.(input.entityId ? { entityId: input.entityId } : {}) ?? {
-              available: false,
-            }
-          );
-        case 'scene.tree.get':
-          return requireTools(input).tree(input);
-        case 'entity.inspect': {
-          const entityId = requireEntityId(input);
-          return requireTools(input).inspect({ entityId, signal: input.signal });
-        }
-        case 'entity.focus': {
-          const entityId = requireEntityId(input);
-          return requireTools(input).focus({ entityId });
-        }
-        default:
-          throw new EngineWorkspaceError(
-            'engine-workspace-operation-unavailable',
-            'An installed workspace operation',
-          );
-      }
-    };
-    /** Resource controls share one active preview owner and frame floor. */
-    const executeResourcePreviewCommand = async (
-      operation: string,
+    const requireDisplay = (input: ExecuteInput) =>
+      requireCap(input, (o) => o.display, 'A resource preview display plugin');
+    const requireMaterial = (input: ExecuteInput) =>
+      requireCap(input, (o) => o.material, 'A material preview target');
+    const requireLighting = (input: ExecuteInput) =>
+      requireCap(input, (o) => o.lighting, 'An interactive scene preview lighting owner');
+
+    type OpHandler = (
       input: ExecuteInput,
-    ): Promise<unknown> => {
-      switch (operation) {
-        case 'preview.texture.get':
-          return requireTexturePreview(input).get();
-        case 'preview.texture.set': {
-          const result = await requireTexturePreview(input).set(input.options);
-          frameFloor = submittedFrame;
-          return result;
-        }
-        case 'preview.display.get':
-          return requireDisplay(input).get(
-            input.uvChannel === undefined ? undefined : { uvChannel: input.uvChannel },
-          );
-        case 'preview.material.get':
-          return requireMaterialPreview(input).get();
-        case 'preview.material.set': {
-          const result = await requireMaterialPreview(input).set(
-            input.mesh as import('./workspace-material-preview').MaterialPreviewMesh,
-          );
-          frameFloor = submittedFrame;
-          return result;
-        }
-        case 'preview.material.rotate': {
-          const result = await requireMaterialPreview(input).rotate({
-            yaw: input.yaw as number,
-            pitch: input.pitch as number,
-          });
-          frameFloor = submittedFrame;
-          return result;
-        }
-        case 'preview.material.reset': {
-          const result = await requireMaterialPreview(input).reset();
-          frameFloor = submittedFrame;
-          return result;
-        }
-        case 'preview.display.set': {
-          const result = await requireDisplay(input).set(input.display ?? {});
-          frameFloor = submittedFrame;
-          return result;
-        }
-        default:
+      command: Command,
+      onInstalled?: (fiber: Fiber) => void,
+    ) => unknown;
+
+    const operations: Record<string, OpHandler> = {
+      describe: () => ({ project, target }),
+      async listAssets() {
+        if (!app.assets) throw new Error('Engine workspace requires AssetRegistry');
+        return projectEngineWorkspaceAssets((await app.assets.enumerateCatalog()).unwrap());
+      },
+      inspectAsset: (input) => {
+        if (!app.assets || !input.guid)
+          throw new Error('Asset inspection requires an AssetRegistry and GUID');
+        return inspectEngineWorkspaceAsset(app.assets, input.guid, input.signal);
+      },
+      async runtimePack(input, _cmd, onInstalled) {
+        if (input.targetId !== target.targetId || input.worldId !== app.world.identity)
           throw new EngineWorkspaceError(
-            'engine-workspace-operation-unavailable',
-            'An installed workspace operation',
+            'engine-workspace-target-stale',
+            'The actual App World and target',
           );
-      }
+        if (!input.request) throw new TypeError('A runtime Pack request is required');
+        const result = await executeWorkspaceRuntimePack(
+          ctx,
+          app,
+          input.request,
+          input.signal,
+          input.connectionId,
+        );
+        if (result.installed) onInstalled?.(result.installed);
+        return result.value;
+      },
+      openPreview: (input, command) =>
+        input.previewTargetId && input.previewTargetId !== target.targetId
+          ? openInlinePreview(input, input.previewTargetId, input.signal)
+          : openTargetPreview(command, input, input.signal),
+      async closePreview(input) {
+        const child = input.targetId ? children.get(input.targetId) : undefined;
+        if (child && input.targetId) {
+          await child.dispose();
+          if (children.get(input.targetId) === child) children.delete(input.targetId);
+          return { closed: true, targetId: input.targetId };
+        }
+        if (input.previewOwner !== previewOwner) return { closed: false, stale: true };
+        await closePreview();
+        return { closed: true, targetId: target.targetId };
+      },
+      async 'authoring.write'(input) {
+        const owner = active(input);
+        if (!owner.writeAssetField || !input.fieldWrite)
+          throw new TypeError('This target has no asset authoring capability');
+        await owner.writeAssetField(input.fieldWrite);
+        return { applied: true };
+      },
+      async 'authoring.prepare'(input) {
+        const owner = active(input);
+        if (!owner.prepareAssetContent || !input.content)
+          throw new TypeError('This target has no author generation capability');
+        return owner.prepareAssetContent(
+          decodePackData(input.content) as RuntimePackContent,
+          input.signal,
+        );
+      },
+      async 'authoring.commit'(input) {
+        const owner = active(input);
+        if (
+          !owner.commitAssetContent ||
+          typeof input.preparation !== 'number' ||
+          !Array.isArray(input.fields)
+        )
+          throw new TypeError('This target has no prepared author content');
+        await owner.commitAssetContent(
+          input.preparation,
+          input.fields as WorkspaceAssetFieldWrite[],
+        );
+        return null;
+      },
+      'target.control': (input) => {
+        if (input.mode !== 'player' && input.mode !== 'observer')
+          throw new TypeError('Invalid control mode');
+        return requireCap(
+          input,
+          (o) => o.setControl,
+          'Game input control tools',
+        )({
+          ...input,
+          mode: input.mode,
+        });
+      },
+      async resize(input) {
+        if (typeof input.width !== 'number' || typeof input.height !== 'number')
+          throw new TypeError('Workspace resize requires output dimensions');
+        return {
+          target: await active(input).resize?.({
+            ...input,
+            width: input.width,
+            height: input.height,
+          }),
+        };
+      },
+      capture: (input) => active(input).capture?.(input),
+      'camera.get': (input) => active(input).getCamera(input),
+      'camera.begin': (input) => active(input).beginCameraInteraction?.(input),
+      'camera.update': (input) => afterPresentationChange(active(input).updateCameraDraft?.(input)),
+      'camera.commit': (input) => afterPresentationChange(active(input).commitCamera?.(input)),
+      'camera.abort': (input) =>
+        afterPresentationChange(active(input).abortCameraInteraction?.(input)),
+      'camera.revoke': (input) => {
+        if (typeof input.connectionId !== 'string')
+          throw new TypeError('A connection identity is required');
+        return active(input).revokeConnection?.({
+          targetId: input.targetId,
+          connectionId: input.connectionId,
+        });
+      },
+      'target.pick': (input) => {
+        if (
+          typeof input.x !== 'number' ||
+          typeof input.y !== 'number' ||
+          !Number.isFinite(input.x) ||
+          !Number.isFinite(input.y)
+        )
+          throw new TypeError('Picking requires finite output pixels');
+        const pick = requireTools(input).pick;
+        requireWorkspaceCapability(pick, 'Display picking tools');
+        return pick({
+          x: input.x,
+          y: input.y,
+          ...(input.frameId === undefined ? {} : { frameId: input.frameId }),
+          ...(input.deviceGeneration === undefined
+            ? {}
+            : { deviceGeneration: input.deviceGeneration }),
+          ...(input.viewIdentity === undefined ? {} : { viewIdentity: input.viewIdentity }),
+          ...(input.granularity === undefined ? {} : { granularity: input.granularity }),
+          ...(input.granularity === 'visible-entity' ? { signal: input.signal } : {}),
+        });
+      },
+      'target.assistance': (input) => {
+        if (input.intent === undefined) throw new TypeError('An editor assistance intent');
+        const assistance = requireTools(input).assistance;
+        requireWorkspaceCapability(assistance, 'Editor assistance tools');
+        return assistance({
+          intent: input.intent,
+          ...(input.connectionId === undefined ? {} : { connectionId: input.connectionId }),
+        });
+      },
+      'entity.highlight': (input) =>
+        requireTools(input).highlight?.(input.entityId ? { entityId: input.entityId } : {}) ?? {
+          available: false,
+        },
+      'scene.tree.get': (input) => requireTools(input).tree(input),
+      'entity.inspect': (input) =>
+        requireTools(input).inspect({ entityId: requireEntityId(input), signal: input.signal }),
+      'entity.focus': (input) => requireTools(input).focus({ entityId: requireEntityId(input) }),
+      'viewport.output.get': (input) => {
+        const vp = requireTools(input).viewportOutput;
+        return vp ? vp.get() : defaultViewportOutputInspection();
+      },
+      'viewport.output.set': (input) => {
+        if (!isViewportOutputMode(input.mode))
+          throw new TypeError(`Unsupported viewport output mode: ${String(input.mode)}`);
+        const vp = requireTools(input).viewportOutput;
+        requireWorkspaceCapability(vp, 'Viewport output visualization tools');
+        const result = vp.set({ mode: input.mode });
+        frameFloor = submittedFrame;
+        return result;
+      },
+      'preview.lighting.get': (input) => requireLighting(input).get(input.signal),
+      'preview.lighting.set': (input) =>
+        afterPresentationChange(requireLighting(input).set(input.lighting ?? {}, input.signal)),
+      'preview.texture.get': (input) => requireTexture(input).get(),
+      'preview.texture.set': (input) =>
+        afterPresentationChange(requireTexture(input).set(input.options)),
+      'preview.display.get': (input) =>
+        requireDisplay(input).get(
+          input.uvChannel === undefined ? undefined : { uvChannel: input.uvChannel },
+        ),
+      'preview.display.set': (input) =>
+        afterPresentationChange(requireDisplay(input).set(input.display ?? {})),
+      'preview.material.get': (input) => requireMaterial(input).get(),
+      'preview.material.set': (input) =>
+        afterPresentationChange(requireMaterial(input).set(input.mesh as MaterialPreviewMesh)),
+      'preview.material.rotate': (input) =>
+        afterPresentationChange(
+          requireMaterial(input).rotate({ yaw: input.yaw as number, pitch: input.pitch as number }),
+        ),
+      'preview.material.reset': (input) => afterPresentationChange(requireMaterial(input).reset()),
     };
-    /** Operations owned by the active preview: authoring, control, output and camera. */
-    const executeTargetCommand = async (
-      operation: string,
-      input: ExecuteInput,
-      signal: AbortSignal,
-    ): Promise<unknown> => {
-      if (operation.startsWith('preview.')) return executeResourcePreviewCommand(operation, input);
-      switch (operation) {
-        case 'authoring.write':
-          return writeAuthoringField(input);
-        case 'authoring.prepare':
-          return prepareAuthoringContent(input, signal);
-        case 'authoring.commit':
-          return commitAuthoringContent(input);
-        case 'target.control':
-          return setTargetControl(input);
-        case 'resize':
-          return resizeTarget(input);
-        case 'capture':
-          return active(input).capture?.(input);
-        case 'camera.get':
-          return active(input).getCamera(input);
-        case 'camera.begin':
-          return active(input).beginCameraInteraction?.(input);
-        case 'camera.update': {
-          const result = await active(input).updateCameraDraft?.(input);
-          frameFloor = submittedFrame;
-          return result;
-        }
-        case 'camera.commit': {
-          const result = await active(input).commitCamera?.(input);
-          frameFloor = submittedFrame;
-          return result;
-        }
-        case 'camera.abort': {
-          const result = await active(input).abortCameraInteraction?.(input);
-          frameFloor = submittedFrame;
-          return result;
-        }
-        case 'camera.revoke':
-          return revokeCameraConnection(input);
-        default:
-          return executeTargetToolCommand(operation, input);
-      }
-    };
-    /** Session operations; everything else addresses the active preview. */
+
     const execute = async (
       command: Command,
       signal: AbortSignal,
       onInstalled?: (fiber: Fiber) => void,
     ): Promise<unknown> => {
-      if (command.operation === 'closeWorkspace') return closeWorkspace();
+      if (command.operation === 'closeWorkspace') {
+        workspaceClosed = true;
+        if (failure?.detail.cleanup === 'failed' || failure?.detail.cleanup === 'timeout')
+          throw failure;
+        await releaseWorkspacePlugins(ctx);
+        return { cleanup: 'completed' };
+      }
       assertAvailable();
       signal.throwIfAborted();
-      const input = { ...command.input, signal };
-      switch (command.operation) {
-        case 'runtimePack':
-          return runRuntimePack(input, signal, onInstalled);
-        case 'describe':
-          return { project, target };
-        case 'listAssets':
-          return listAssets();
-        case 'inspectAsset':
-          return inspectAsset(input, signal);
-        case 'openPreview':
-          if (input.previewTargetId && input.previewTargetId !== target.targetId)
-            return openInlinePreview(input, input.previewTargetId, signal);
-          return openTargetPreview(command, input, signal);
-        case 'closePreview':
-          return closePreviewCommand(input);
-        default:
-          return executeTargetCommand(command.operation, input, signal);
-      }
+      const handler = operations[command.operation];
+      if (!handler)
+        throw new EngineWorkspaceError(
+          'engine-workspace-operation-unavailable',
+          'An installed workspace operation',
+        );
+      return handler({ ...command.input, signal }, command, onInstalled);
     };
+
     if (options.input) {
       preview = createEngineWorkspaceAppTarget({
         app,
@@ -1001,6 +917,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
       previewOwner = target.sessionId;
       removeCameraEvents = bindWorkspaceCameraEvents(canvas, options.input, preview);
     }
+
     unsubscribe = transport.subscribe(ENGINE_WORKSPACE_COMMAND_TOPIC, (value) => {
       if (!value || typeof value !== 'object') return;
       const command = value as Command;
@@ -1065,13 +982,12 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
           pending.delete(command.id);
         }
       };
-      // Reads observe their live target while an independent
-      // preview starts. Lifecycle and writes retain their original ordering.
-      const readOnly = isReadOnlyWorkspaceOperation(command.operation);
+      const readOnly = READ_ONLY_OPERATIONS.has(command.operation);
       const completion = (readOnly ? Promise.resolve() : queue).then(run, run);
       pending.set(command.id, { controller, completion });
       if (!readOnly) queue = completion;
     });
+
     let opened: unknown;
     if (options.initialAsset)
       opened = await execute(

@@ -3,9 +3,16 @@ import { box3, mat4, ray, type Vec3Like, vec2, vec3 } from '@forgeax/engine-math
 import { Instances } from '@forgeax/engine-render';
 import { ok } from '@forgeax/engine-types';
 import { currentMeshPositions } from './current-positions';
-import { transformMeshVertex, visitSubmeshTriangles } from './mesh-triangles';
-import { computeScreenRay, type ScreenRay, visitMeshBoundsCorners } from './pick-core';
-import { meshQueryEntities, queryMesh, queryMeshMatrix } from './query-mesh';
+import {
+  computeScreenRay,
+  meshQueryEntities,
+  queryMesh,
+  queryMeshMatrix,
+  type ScreenRay,
+  transformMeshVertex,
+  visitMeshBoundsCorners,
+  visitSubmeshTriangles,
+} from './pick-core';
 
 // Screen vertex queries use the same current Morph -> Skin projection as exact
 // triangle picking. Only vertices of ray-intersected triangle-list primitives
@@ -27,56 +34,38 @@ export interface VertexHit {
 
 // ── helpers ──────────────────────────────────────────────────────────────
 
-/** Scratch Vec2 for worldToScreen calls (reused across invocations). */
 const _scratchVec2 = vec2.create();
+const _viewProj = mat4.create();
+const _worldAabb = box3.create();
+const _worldA = vec3.create();
+const _worldB = vec3.create();
+const _worldC = vec3.create();
+const _identity = mat4.identity(mat4.create());
 
-/**
- * Compute the perpendicular distance from a point to a ray in 3D.
- * rayDir is assumed normalized; returns |(P - O) x D|.
- */
-function pointToRayDist(
-  px: number,
-  py: number,
-  pz: number,
-  ox: number,
-  oy: number,
-  oz: number,
-  dx: number,
-  dy: number,
-  dz: number,
-): number {
-  const ex = px - ox;
-  const ey = py - oy;
-  const ez = pz - oz;
-  const cx = ey * dz - ez * dy;
-  const cy = ez * dx - ex * dz;
-  const cz = ex * dy - ey * dx;
-  return Math.sqrt(cx * cx + cy * cy + cz * cz);
+function pointToRayDist(r: ray.Ray, px: number, py: number, pz: number): number {
+  const ex = px - (r[0] as number),
+    ey = py - (r[1] as number),
+    ez = pz - (r[2] as number);
+  const dx = r[3] as number,
+    dy = r[4] as number,
+    dz = r[5] as number;
+  return Math.hypot(ey * dz - ez * dy, ez * dx - ex * dz, ex * dy - ey * dx);
 }
 
 /** Vertex bounds preserve their comparison-based invalid-coordinate behavior. */
 function rayHitsWorldAabb(r: ray.Ray, localAabb: Float32Array, worldMat: mat4.Mat4Like): boolean {
   if ((localAabb[0] as number) > (localAabb[3] as number)) return true;
-  const worldAabb = box3.create();
-  worldAabb[0] = worldAabb[1] = worldAabb[2] = Infinity;
-  worldAabb[3] = worldAabb[4] = worldAabb[5] = -Infinity;
+  _worldAabb.set([Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity]);
   visitMeshBoundsCorners(localAabb, worldMat, (point) => {
     for (let axis = 0; axis < 3; axis++) {
-      const coordinate = point[axis] as number;
-      if (coordinate < (worldAabb[axis] as number)) worldAabb[axis] = coordinate;
-      if (coordinate > (worldAabb[axis + 3] as number)) worldAabb[axis + 3] = coordinate;
+      const v = point[axis] as number;
+      if (v < (_worldAabb[axis] as number)) _worldAabb[axis] = v;
+      if (v > (_worldAabb[axis + 3] as number)) _worldAabb[axis + 3] = v;
     }
   });
-  return ray.rayAabbIntersects(r, worldAabb).hit;
+  return ray.rayAabbIntersects(r, _worldAabb).hit;
 }
 
-// ── internal: per-entity vertex hit collection (extracted for pickVertex reuse) ──
-
-/**
- * Core per-entity vertex hit collection.
- * Returns all vertex candidates for one entity, unsorted.
- * Caller sorts and applies limit.
- */
 function collectVertexHits(
   world: World,
   screenRay: ScreenRay,
@@ -103,25 +92,11 @@ function collectVertexHits(
       )
       .unwrap();
   const { ray: r, view, proj } = screenRay;
-
-  // ── viewProj = proj * view (precompute for worldToScreen calls) ──
-  const viewProj = mat4.create();
-  mat4.multiply(viewProj, proj as unknown as mat4.Mat4Like, view as unknown as mat4.Mat4Like);
-
-  const rOx = r[0] as number;
-  const rOy = r[1] as number;
-  const rOz = r[2] as number;
-  const rDx = r[3] as number;
-  const rDy = r[4] as number;
-  const rDz = r[5] as number;
-
-  // ── resolve entity's mesh asset ──
+  mat4.multiply(_viewProj, proj as unknown as mat4.Mat4Like, view as unknown as mat4.Mat4Like);
   const value = queryMesh(world, entity);
   if (value === undefined) return [];
   if ('unavailable' in value) throw value.unavailable;
   const mesh = value.mesh;
-
-  // VertexHit has no instance ordinal; explicit instances are untestable here.
   if (world.hasComponent(entity, Instances)) return [];
   const pose = currentMeshPositions(world, entity, mesh, world.frameArena);
   if ('reason' in pose) return [];
@@ -136,88 +111,58 @@ function collectVertexHits(
   } = pose;
   const entityWorld = queryMeshMatrix(world, entity, screenRay);
   if (!entityWorld) return [];
-  const entityWMLike = worldSpace ? mat4.identity(mat4.create()) : entityWorld;
+  const entityWMLike = worldSpace ? _identity : entityWorld;
   if (bounds !== undefined && !rayHitsWorldAabb(r, bounds, entityWMLike)) return [];
 
-  // ── iterate submeshes + triangles ──
   const candidates: VertexHit[] = [];
-  const seen = new Set<number>(); // (entity, vertexIndex) dedup (review I-1)
-  const indices = mesh.indices;
-  const submeshes = mesh.submeshes;
+  const seen = new Set<number>();
   const maxVertexIndex = count - 1;
-
-  // Shared vertex-emit closure: given 3 vertex indices for a hit triangle,
-  // compute worldPos + screenDist + worldDist and push candidates.
-  // Extracted from the duplicated ~45-line indexed/non-indexed body (review I-2).
-  const worldA = vec3.create();
-  const worldB = vec3.create();
-  const worldC = vec3.create();
-  const emitTriangleVertices = (i0: number, i1: number, i2: number): void => {
-    transformMeshVertex(worldA, positions, i0, entityWMLike, offset, stride);
-    transformMeshVertex(worldB, positions, i1, entityWMLike, offset, stride);
-    transformMeshVertex(worldC, positions, i2, entityWMLike, offset, stride);
-    const triResult = ray.rayTriangleIntersects(r, worldA, worldB, worldC);
-
-    if (!triResult.hit) return;
-
-    for (const [vi, worldVec] of [
-      [i0, worldA],
-      [i1, worldB],
-      [i2, worldC],
-    ] as const) {
-      if (
-        !Number.isFinite(positions[offset + vi * stride]) ||
-        !Number.isFinite(positions[offset + vi * stride + 1]) ||
-        !Number.isFinite(positions[offset + vi * stride + 2])
-      )
-        continue;
-      const wx = worldVec[0] as number;
-      const wy = worldVec[1] as number;
-      const wz = worldVec[2] as number;
-
-      const screenRes = ray.worldToScreen(
-        _scratchVec2,
-        [wx, wy, wz] as unknown as Vec3Like,
-        viewProj as unknown as import('@forgeax/engine-math').Mat4Like,
-        viewportWidth,
-        viewportHeight,
-      );
-
-      if (screenRes.behind) continue;
-
-      // Dedup: same vertex hit by multiple triangles — keep only first
-      // (same vertexIndex = same world-space position, screenDist/worldDist identical).
-      if (seen.has(vi)) continue;
-      seen.add(vi);
-
-      const sx = _scratchVec2[0] as number;
-      const sy = _scratchVec2[1] as number;
-      const sdx = sx - screenX;
-      const sdy = sy - screenY;
-      const screenDist = Math.sqrt(sdx * sdx + sdy * sdy);
-      const worldDist = pointToRayDist(wx, wy, wz, rOx, rOy, rOz, rDx, rDy, rDz);
-
-      candidates.push({
-        entity,
-        vertexIndex: vi,
-        worldPos: [wx, wy, wz] as unknown as Vec3Like,
-        screenDist,
-        worldDist,
-        deformed,
-      });
-    }
+  const emitVertex = (vi: number, worldVec: vec3.Vec3): void => {
+    const base = offset + vi * stride;
+    if (
+      seen.has(vi) ||
+      !Number.isFinite(positions[base]) ||
+      !Number.isFinite(positions[base + 1]) ||
+      !Number.isFinite(positions[base + 2])
+    )
+      return;
+    const screenRes = ray.worldToScreen(
+      _scratchVec2,
+      worldVec,
+      _viewProj,
+      viewportWidth,
+      viewportHeight,
+    );
+    if (screenRes.behind) return;
+    seen.add(vi);
+    const wx = worldVec[0] as number,
+      wy = worldVec[1] as number,
+      wz = worldVec[2] as number;
+    candidates.push({
+      entity,
+      vertexIndex: vi,
+      worldPos: [wx, wy, wz] as unknown as Vec3Like,
+      screenDist: Math.hypot(
+        (_scratchVec2[0] as number) - screenX,
+        (_scratchVec2[1] as number) - screenY,
+      ),
+      worldDist: pointToRayDist(r, wx, wy, wz),
+      deformed,
+    });
   };
-
-  for (const submesh of submeshes) {
-    // D-5: only triangle-list participates
+  for (const submesh of mesh.submeshes) {
     if (submesh.topology !== 'triangle-list') continue;
-
-    visitSubmeshTriangles(submesh, indices, 0, (i0, i1, i2) => {
+    visitSubmeshTriangles(submesh, mesh.indices, 0, (i0, i1, i2) => {
       if (i0 > maxVertexIndex || i1 > maxVertexIndex || i2 > maxVertexIndex) return;
-      emitTriangleVertices(i0, i1, i2);
+      transformMeshVertex(_worldA, positions, i0, entityWMLike, offset, stride);
+      transformMeshVertex(_worldB, positions, i1, entityWMLike, offset, stride);
+      transformMeshVertex(_worldC, positions, i2, entityWMLike, offset, stride);
+      if (!ray.rayTriangleIntersects(r, _worldA, _worldB, _worldC).hit) return;
+      emitVertex(i0, _worldA);
+      emitVertex(i1, _worldB);
+      emitVertex(i2, _worldC);
     });
   }
-
   return candidates;
 }
 
@@ -302,17 +247,10 @@ export function pickVertexOnEntityWithScreenRay(
   options?: { limit: number },
 ): VertexHit | VertexHit[] | undefined {
   if (screenRay === undefined) return options === undefined ? undefined : [];
-  const candidates = collectVertexHits(
-    world,
-    screenRay,
-    screenX,
-    screenY,
-    viewportWidth,
-    viewportHeight,
-    entity,
+  return selectVertexHits(
+    collectVertexHits(world, screenRay, screenX, screenY, viewportWidth, viewportHeight, entity),
+    options,
   );
-
-  return selectVertexHits(candidates, options);
 }
 
 // ── overload signatures: pickVertex (full-scene, D-2: three-state static dispatch) ──
@@ -371,20 +309,9 @@ export function pickVertex(
   viewportHeight: number,
   options?: { limit: number },
 ): VertexHit | VertexHit[] | undefined {
-  // ── camera validation + view/projection + screen->world ray (pick-core skeleton) ──
-  // Throws PickError('camera-component-missing') when cameraEntity has no Camera;
-  // returns undefined when the camera has no resolvable GlobalTransform.world (degenerate miss).
-  const screenRay = computeScreenRay(
-    world,
-    cameraEntity,
-    screenX,
-    screenY,
-    viewportWidth,
-    viewportHeight,
-  );
   return pickVertexWithScreenRay(
     world,
-    screenRay,
+    computeScreenRay(world, cameraEntity, screenX, screenY, viewportWidth, viewportHeight),
     screenX,
     screenY,
     viewportWidth,
@@ -403,31 +330,20 @@ export function pickVertexWithScreenRay(
   viewportHeight: number,
   options?: { limit: number },
 ): VertexHit | VertexHit[] | undefined {
-  if (screenRay === undefined) {
-    if (options) return [];
-    return undefined;
-  }
-
-  // ── walk renderable archetypes (Transform + MeshFilter + MeshRenderer) ──
-  // Reuse pick.ts archetype walk skeleton (research Finding 1).
+  if (screenRay === undefined) return options ? [] : undefined;
   const allCandidates: VertexHit[] = [];
-
-  for (const entity of meshQueryEntities(world)) {
-    // Collect vertices for this entity
-    const entityHits = collectVertexHits(
-      world,
-      screenRay,
-      screenX,
-      screenY,
-      viewportWidth,
-      viewportHeight,
-      entity,
+  for (const entity of meshQueryEntities(world))
+    allCandidates.push(
+      ...collectVertexHits(
+        world,
+        screenRay,
+        screenX,
+        screenY,
+        viewportWidth,
+        viewportHeight,
+        entity,
+      ),
     );
-    for (const h of entityHits) {
-      allCandidates.push(h);
-    }
-  }
-
   return selectVertexHits(allCandidates, options);
 }
 

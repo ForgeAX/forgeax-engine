@@ -19,17 +19,19 @@ export function sourceRange(source: string, start: number, end = start + 1): Imp
     boundedStart + 1,
     Math.min(Math.max(end, boundedStart + 1), source.length + 1),
   );
-  const prefix = source.slice(0, boundedStart);
-  return {
-    start: boundedStart,
-    end: boundedEnd,
-    line: prefix.split('\n').length,
-    column: boundedStart - prefix.lastIndexOf('\n'),
-  };
+  let line = 1;
+  let lineStart = 0;
+  for (let i = 0; i < boundedStart; i++) {
+    if (source.charCodeAt(i) === 10) {
+      lineStart = i + 1;
+      line++;
+    }
+  }
+  return { start: boundedStart, end: boundedEnd, line, column: boundedStart - lineStart + 1 };
 }
 
 export function serializeDiagnostics(diagnostics: readonly ImportDiagnostic[]): string {
-  return JSON.stringify(diagnostics, (_key, value: unknown) => value, 2);
+  return JSON.stringify(diagnostics, null, 2);
 }
 
 export function hasBlockingDiagnostics(diagnostics: readonly ImportDiagnostic[]): boolean {

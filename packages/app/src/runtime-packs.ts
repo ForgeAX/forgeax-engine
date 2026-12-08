@@ -12,20 +12,31 @@ import {
   type RuntimePackPinnedAsset,
   RuntimePackProducer,
   type RuntimePackProducerOptions,
+  type RuntimeScriptablePackSource,
 } from '@forgeax/engine-import';
-import { loadPackProgram } from '@forgeax/engine-pack/runtime';
+import { loadPackProgram, type PackProgram } from '@forgeax/engine-pack/runtime';
+import {
+  AssetGuid,
+  definePackageId,
+  projectScriptablePackRuntimeOutputs,
+} from '@forgeax/engine-pack/source';
 import type { Context, PluginPrograms } from '@forgeax/engine-plugin';
 import {
   AssetError,
   type CatalogDelta,
+  type CatalogEntry,
   err,
   ok,
   type PluginBuildTarget,
+  type Result,
 } from '@forgeax/engine-types';
 import type { AssetRuntimeAssembly } from './assets-runtime-assembly.js';
-import { type AuthoredRuntimePack, authoredRuntimePacks } from './authored-runtime-packs.js';
 
-export type { AuthoredRuntimePack } from './authored-runtime-packs.js';
+/** Immutable ordinary Pack declarations captured by the project build. */
+export interface AuthoredRuntimePack {
+  readonly source: RuntimeScriptablePackSource;
+  readonly program: PackProgram;
+}
 
 export type RuntimePackOptions = Omit<
   RuntimePackProducerOptions,
@@ -92,12 +103,16 @@ export function assembleRuntimePacks(
           },
         ]
       : [];
+    // A scoped base and its merged projection name the same delivered
+    // publications. Use the active Registry transport so it can join the
+    // Scene loader's in-flight verification. Keep unscoped captures detached.
+    const sharesScope = base.expectedScope?.scopeId === expectedScope.scopeId;
     return retainAssetPublications(
       assembly.registry,
       requested,
       baseline.entries,
-      base,
-      baseFetcher,
+      sharesScope ? catalog : base,
+      sharesScope ? fetchContent : baseFetcher,
       { ...(signal ? { signal } : {}), executions },
     );
   };
@@ -397,6 +412,7 @@ export function assembleRuntimePacks(
   }
   const catalog: CatalogSource = {
     expectedScope,
+    ...(base.url === undefined ? {} : { url: base.url }),
     openPackage: (url) =>
       producer.catalog.openPackage(url) ?? base.openPackage?.(url) ?? baseFetcher,
     retainArtifact: (url, path) =>
@@ -473,4 +489,143 @@ export function assembleRuntimePacks(
     'runtime-pack/producer',
   );
   return { producer, catalog, fetcher: fetchContent };
+}
+
+type DemandResult = Result<readonly CatalogEntry[], AssetError>;
+interface PackDemand {
+  readonly pack: AuthoredRuntimePack;
+  readonly anchor: string;
+  pending?: Promise<DemandResult>;
+}
+
+function checkDependencyCycles(owners: ReadonlyMap<string, PackDemand>): void {
+  const checked = new Set<PackDemand>();
+  const visiting = new Set<PackDemand>();
+  const visit = (owner: PackDemand): void => {
+    if (checked.has(owner)) return;
+    if (visiting.has(owner))
+      throw new TypeError(`Cyclic Runtime Pack dependencies: ${owner.pack.source.source}`);
+    visiting.add(owner);
+    for (const guid of owner.pack.source.runtime?.dependencies ?? []) {
+      const dependency = owners.get(guid);
+      if (dependency) visit(dependency);
+    }
+    visiting.delete(owner);
+    checked.add(owner);
+  };
+  for (const owner of owners.values()) visit(owner);
+}
+
+function authoredRuntimePacks(
+  declarations: readonly AuthoredRuntimePack[],
+  base: CatalogReplica,
+  producer: RuntimePackProducer,
+) {
+  const owners = new Map<string, PackDemand>();
+  const rows = new Map<string, CatalogEntry>();
+  const lifetime = new AbortController();
+  for (const pack of declarations) {
+    const source = pack.source;
+    if (!source.runtime?.outputs || source.runtime.export !== pack.program.export)
+      throw new TypeError(`Invalid ordinary Runtime Pack declaration: ${source.source}`);
+    const packageId = definePackageId(source.packageId);
+    const owner: PackDemand = {
+      pack,
+      anchor: AssetGuid.format(AssetGuid.derive(packageId, 'runtime-generator')),
+    };
+    for (const { guid, sourceKey, kind } of projectScriptablePackRuntimeOutputs({
+      packageId,
+      runtime: source.runtime,
+    })) {
+      if (owners.has(guid)) throw new TypeError(`Duplicate Runtime Pack output: ${guid}`);
+      owners.set(guid, owner);
+      rows.set(guid, {
+        guid,
+        kind,
+        packageId: source.packageId,
+        sourceKey,
+        sourcePath: source.source,
+        packageUrl: `forgeax-runtime-pack://declared/${source.packageId}`,
+        lifecycle: 'missing',
+        subject: 'internal-asset',
+        execution: 'direct',
+      });
+    }
+  }
+  checkDependencyCycles(owners);
+
+  async function generate(owner: PackDemand): Promise<DemandResult> {
+    const { source, program } = owner.pack;
+    const signal = lifetime.signal;
+    try {
+      (await base.start()).unwrap();
+      const dependencies: Record<string, string> = {};
+      for (const guid of source.runtime?.dependencies ?? []) {
+        signal.throwIfAborted();
+        const dep = owners.get(guid);
+        const row = dep
+          ? (await get(dep)).unwrap().find((c) => c.guid === guid)
+          : (await base.require(guid)).unwrap();
+        const output = row?.publication?.outputs.find((c) => c.guid === guid);
+        if (!output) throw new TypeError(`Missing runtime dependency publication: ${guid}`);
+        dependencies[guid] = output.digest;
+      }
+      const admitted = await producer.admit(
+        {
+          source: { ...source, packageId: owner.anchor },
+          programs: { [source.program]: { artifact: program } },
+          dependencies,
+        },
+        signal,
+      );
+      if (!admitted.ok) throw admitted.error;
+      const built = await producer.generate(
+        { schemaVersion: '3.0.0', packageId: source.packageId, parent: owner.anchor, values: {} },
+        signal,
+      );
+      if (!built.ok) {
+        if (!signal.aborted) producer.withdraw(owner.anchor);
+        throw built.error;
+      }
+      return ok(built.value.rows);
+    } catch (cause) {
+      const reason =
+        cause instanceof Error
+          ? cause.message
+          : cause && typeof cause === 'object' && 'code' in cause
+            ? `${String(cause.code)} for ${source.source}`
+            : String(cause);
+      return err(
+        new AssetError({
+          code: 'asset-not-imported',
+          expected: `generated assets from ${source.source}`,
+          hint: reason,
+        }),
+      );
+    }
+  }
+
+  function get(owner: PackDemand): Promise<DemandResult> {
+    if (owner.pending) return owner.pending;
+    const published = producer.rows().filter((row) => owners.get(row.guid) === owner);
+    if (published.length) return Promise.resolve(ok(published));
+    const request = Promise.resolve().then(() => generate(owner));
+    owner.pending = request;
+    const release = () => {
+      if (owner.pending === request) delete owner.pending;
+    };
+    void request.then(release, release);
+    return request;
+  }
+
+  return {
+    rows,
+    get(guid: string): Promise<DemandResult> | undefined {
+      const owner = owners.get(guid.toLowerCase());
+      return owner === undefined ? undefined : get(owner);
+    },
+    dispose() {
+      lifetime.abort();
+    },
+  };
 }

@@ -5,14 +5,7 @@
 // browser, Node, and backend ownership at their host boundaries.
 
 export type { BindingAccess } from './binding-access';
-export {
-  type BufferFieldType,
-  type BufferRecordLayout,
-  type BufferRecords,
-  type BufferScalar,
-  decodeBufferRecords,
-  inspectBufferRecords,
-} from './buffer-records';
+export * from './buffer-records';
 export {
   createRhiDebugError,
   type RhiDebugError,
@@ -26,6 +19,7 @@ export type {
   JsonValue,
   ResourceConsumer,
   ResourceEntry,
+  UnseededResource,
   WorkAccelerationStructure,
   WorkBinding,
   WorkEntry,
@@ -39,28 +33,15 @@ export {
   type ResourceLifecycleEntry,
   type ResourceLifecycleSummary,
 } from './frame-model';
-export { type FrameSummary, summarizeFrame } from './frame-summary';
+export * from './image';
 export {
-  type AtlasTile,
-  type DepthProjection,
-  type DisplayOptions,
-  decodeImage,
-  depthImage,
-  extractTile,
-  type FloatImage,
-  type ImageLayout,
-  type ImageStats,
-  imageStats,
-  readbackImage,
-  toRgba8,
-} from './image';
-export type { UnseededResource } from './initial-contents';
-export {
+  type FrameSummary,
   type PassPipelineCount,
   type PassSummary,
   type PassTargetSummary,
   passLine,
   type ResourceSummary,
+  summarizeFrame,
   summarizePasses,
   summarizeResources,
 } from './pass-summary';
@@ -73,24 +54,8 @@ export {
   readTapePreamble,
   TAPE_PREAMBLE_BYTES,
 } from './protocol/codec';
-export type { EventCategory } from './protocol/event-semantics';
-export {
-  categoryFor,
-  createdHandles,
-  eventKinds,
-  handleAccess,
-  isWorkEvent,
-  resourceKindForEvent,
-  retiredHandles,
-  workEventKinds,
-} from './protocol/event-semantics';
-export type {
-  TapeIndex,
-  TapePassEntry,
-  TapeResourceEntry,
-  TapeWorkEntry,
-} from './protocol/tape-index';
-export { buildTapeIndex } from './protocol/tape-index';
+export * from './protocol/event-semantics';
+export * from './protocol/tape-index';
 export type {
   BootstrapResource,
   InitialDataSlice,
@@ -105,27 +70,9 @@ export {
   TAPE_FORMAT_VERSION as V7_TAPE_FORMAT_VERSION,
   TAPE_MAGIC,
 } from './protocol/types';
-export {
-  CHUNK_DIGEST_HEADER,
-  RAW_TAPE_ROUTE,
-  type RawTapeArtifactRef,
-  RHITAPE_MIME,
-  type TapeChunk,
-} from './protocol/upload';
+export * from './protocol/upload';
 export { readbackTexturePixels } from './readback';
-export {
-  attachRecorder,
-  type CaptureFrameOptions,
-  type CreateShaderModuleFn,
-  type CreateShaderModuleImmediateFn,
-  type EncodedTape,
-  type RecordableBackend,
-  type RecorderAttachment,
-  type RecorderBackend,
-  type RecorderOptions,
-  type TapeArtifact,
-  tapeArtifact,
-} from './recorder/session';
+export * from './recorder/session';
 export { replayDeviceRequest, usesAccelerationStructures } from './replay/device-request';
 export {
   type BatchReadRequest,

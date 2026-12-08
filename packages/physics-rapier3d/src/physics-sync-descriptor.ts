@@ -7,15 +7,39 @@ import {
 import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import {
   CharacterController,
+  type CharacterSynchronization,
   Collider,
   type ColliderData,
+  ColliderShapeValue,
   type ColliderSnapshot,
+  colliderShapeFromF32,
+  type MoveAndSlideOptions,
+  PhysicsError,
   RigidBody,
   RigidBodyTypeValue,
   rigidBodyTypeFromF32,
   snapshotCollider,
 } from '@forgeax/engine-physics';
+import {
+  PHYSICS_DT_MAX,
+  type PhysicsRigidBodyConfig,
+  rapierBodyTypeToString,
+  STATIC_RIGID_BODY_DEFAULTS,
+} from '@forgeax/engine-physics/rapier';
 import { ChildOf } from '@forgeax/engine-scene';
+import { type RigidBodyType, unpackSlot } from '@forgeax/engine-types';
+import type { ColliderDesc } from '../pkg/rapier.mjs';
+import type { DerivedBodyRecord } from './derived-candidate-records.js';
+import {
+  isFiniteVec3,
+  isMeshColliderShape,
+  type RapierRigidBody,
+  toRapierQuat,
+  toRapierVec3,
+} from './physics-entity-records.js';
+import type { Rapier3DModule } from './wasm-loader.js';
+
+export { PHYSICS_DT_MAX };
 
 export interface PhysicsTransform3D {
   readonly position: { readonly x: number; readonly y: number; readonly z: number };
@@ -47,22 +71,22 @@ export interface PhysicsSyncState {
   readonly accepted: Map<number, PhysicsSyncDescriptor>;
 }
 
+export function findSyncQueryRow(
+  state: PhysicsSyncState | undefined,
+  entity: EntityHandle,
+): PhysicsSyncQueryRow | undefined {
+  if (state === undefined) return undefined;
+  for (const query of state.queries) {
+    const row = query.at(entity);
+    if (row !== undefined) return row;
+  }
+  return undefined;
+}
+
 export interface PhysicsSyncDescriptor {
   readonly entity: EntityHandle;
   readonly transform: PhysicsTransform3D;
-  readonly rigidBody: {
-    readonly type: number;
-    readonly mass: number;
-    readonly linearDamping: number;
-    readonly angularDamping: number;
-    readonly gravityScale: number;
-    readonly ccdEnabled: number;
-    readonly canSleep?: boolean;
-    readonly lockRotation?: boolean;
-    readonly translationAxes?: number;
-    readonly rotationAxes?: number;
-    readonly additionalSolverIterations?: number;
-  };
+  readonly rigidBody: PhysicsRigidBodyConfig;
   readonly collider: ColliderSnapshot | undefined;
   readonly hasCharacterController: boolean;
   readonly characterControllerOffset: number | undefined;
@@ -115,8 +139,6 @@ function hasReadableWorldPose(world: ArrayLike<number> | undefined): world is Ar
   return world !== undefined && world.length >= 16;
 }
 
-/** dt upper bound (plan-strategy D-4): skip step if dt exceeds this. */
-export const PHYSICS_DT_MAX = 0.1;
 const poseScratchPosition = vec3.create();
 const poseScratchRotation = quat.create();
 const poseScratchScale = vec3.create();
@@ -152,43 +174,26 @@ function readPhysicsTransform(
   }
   if (position === undefined || rotation === undefined || scale === undefined) return undefined;
   return {
-    position: { x: position[0] ?? 0, y: position[1] ?? 0, z: position[2] ?? 0 },
-    rotation: {
-      x: rotation[0] ?? 0,
-      y: rotation[1] ?? 0,
-      z: rotation[2] ?? 0,
-      w: rotation[3] ?? 1,
-    },
+    position: toRapierVec3(position),
+    rotation: toRapierQuat(rotation),
     scale: { x: scale[0] ?? 1, y: scale[1] ?? 1, z: scale[2] ?? 1 },
   };
 }
 
 function readRigidBodyConfig(
   row: PhysicsSyncQueryRow,
-  state: PhysicsDescriptorReader,
+  unchanged: boolean,
   previous: PhysicsSyncDescriptor | undefined,
 ): PhysicsSyncDescriptor['rigidBody'] {
   // Membership is separate from surviving-value evidence: removals are structural.
-  if (row.has(RigidBody)) {
-    if (previous !== undefined && !state.projection.changed(row.entity, RigidBody))
-      return previous.rigidBody;
-    const data = row.get(RigidBody) as
-      | {
-          readonly type: number;
-          readonly mass: number;
-          readonly linearDamping: number;
-          readonly angularDamping: number;
-          readonly gravityScale: number;
-          readonly ccdEnabled: number | boolean;
-          readonly canSleep?: boolean;
-          readonly lockRotation?: boolean;
-          readonly translationAxes?: number;
-          readonly rotationAxes?: number;
-          readonly additionalSolverIterations?: number;
-        }
-      | undefined;
-    if (data !== undefined)
-      return {
+  if (!row.has(RigidBody)) return STATIC_RIGID_BODY_DEFAULTS;
+  if (unchanged && previous !== undefined) return previous.rigidBody;
+  const data = row.get(RigidBody) as
+    | (Omit<PhysicsRigidBodyConfig, 'ccdEnabled'> & { readonly ccdEnabled: number | boolean })
+    | undefined;
+  return data === undefined
+    ? STATIC_RIGID_BODY_DEFAULTS
+    : {
         type: data.type,
         mass: data.mass,
         linearDamping: data.linearDamping,
@@ -201,41 +206,6 @@ function readRigidBodyConfig(
         rotationAxes: data.rotationAxes ?? 7,
         additionalSolverIterations: data.additionalSolverIterations ?? 0,
       };
-  }
-  return {
-    type: RigidBodyTypeValue.static,
-    mass: 0,
-    linearDamping: 0,
-    angularDamping: 0,
-    gravityScale: 1,
-    ccdEnabled: 0,
-    lockRotation: false,
-  };
-}
-
-function readColliderConfig(
-  row: PhysicsSyncQueryRow,
-  state: PhysicsDescriptorReader,
-  previous: PhysicsSyncDescriptor | undefined,
-): ColliderSnapshot | undefined {
-  if (!row.has(Collider)) return undefined;
-  if (previous?.collider !== undefined && !state.projection.changed(row.entity, Collider))
-    return previous.collider;
-  const data = row.get(Collider) as ColliderData | undefined;
-  return data === undefined ? undefined : snapshotCollider(data);
-}
-
-function readCharacterControllerOffset(
-  row: PhysicsSyncQueryRow,
-  state: PhysicsDescriptorReader,
-  previous: PhysicsSyncDescriptor | undefined,
-): number | undefined {
-  if (
-    previous?.hasCharacterController === true &&
-    !state.projection.changed(row.entity, CharacterController)
-  )
-    return previous.characterControllerOffset;
-  return (row.get(CharacterController) as { readonly offset: number } | undefined)?.offset;
 }
 
 export function readPhysicsSyncDescriptor(
@@ -246,16 +216,28 @@ export function readPhysicsSyncDescriptor(
   if (!row.has(Collider) && !row.has(RigidBody)) return undefined;
   const transform = readPhysicsTransform(row, state);
   if (transform === undefined) return undefined;
+  const unchanged = (component: Component) =>
+    previous !== undefined && !state.projection.changed(row.entity, component);
+  const collider = !row.has(Collider)
+    ? undefined
+    : previous?.collider !== undefined && unchanged(Collider)
+      ? previous.collider
+      : (() => {
+          const data = row.get(Collider) as ColliderData | undefined;
+          return data === undefined ? undefined : snapshotCollider(data);
+        })();
   const hasCharacterController = row.has(CharacterController);
   return {
     entity: row.entity,
     transform,
-    rigidBody: readRigidBodyConfig(row, state, previous),
-    collider: readColliderConfig(row, state, previous),
+    rigidBody: readRigidBodyConfig(row, unchanged(RigidBody), previous),
+    collider,
     hasCharacterController,
-    characterControllerOffset: hasCharacterController
-      ? readCharacterControllerOffset(row, state, previous)
-      : undefined,
+    characterControllerOffset: !hasCharacterController
+      ? undefined
+      : previous?.hasCharacterController === true && unchanged(CharacterController)
+        ? previous.characterControllerOffset
+        : (row.get(CharacterController) as { readonly offset: number } | undefined)?.offset,
   };
 }
 
@@ -338,4 +320,191 @@ export function physicsSourcePoseKey(state: PhysicsSyncState | undefined, entity
     scale: ArrayLike<number>;
   };
   return JSON.stringify([Array.from(value.pos), Array.from(value.quat), Array.from(value.scale)]);
+}
+
+export function authoredColliderChanged(
+  previous: PhysicsSyncDescriptor | undefined,
+  descriptor: PhysicsSyncDescriptor,
+  derivedBodies: Map<number, DerivedBodyRecord>,
+): boolean {
+  const collider = descriptor.collider;
+  if (!samePhysicsValue(previous?.collider, collider)) return true;
+  if (previous === undefined || collider === undefined) return false;
+  const previousScale = previous.transform.scale;
+  const scale = descriptor.transform.scale;
+  // Scale changes mesh geometry even when Rapier owns a dynamic body's pose.
+  if (isMeshColliderShape(collider.shape)) return !sameColliderScale(previousScale, scale);
+  // Entering or leaving zero scale changes a static primitive's presence.
+  if (hasZeroColliderScale(previousScale) === hasZeroColliderScale(scale)) return false;
+  const bodyType =
+    derivedBodies.get(descriptor.entity)?.bodyType ??
+    rigidBodyTypeFromF32(descriptor.rigidBody.type);
+  return bodyType === 'static';
+}
+
+const positiveDimension = (value: number): boolean => Number.isFinite(value) && value > 0;
+
+/** Pure preflight shared by ordinary creation and static residency, before native allocation. */
+export function validAuthoredColliderDimensions(
+  transform: PhysicsTransform3D,
+  collider: ColliderSnapshot,
+  allowCollapsedScale = false,
+): boolean {
+  const scale = transform.scale;
+  if (!Number.isFinite(scale.x) || !Number.isFinite(scale.y) || !Number.isFinite(scale.z))
+    return false;
+  if (!allowCollapsedScale && hasZeroColliderScale(scale)) return false;
+  switch (collider.shape) {
+    case ColliderShapeValue.cuboid:
+      return collider.halfExtents.every(positiveDimension);
+    case ColliderShapeValue.sphere:
+      return positiveDimension(collider.radius);
+    default:
+      return collider.shape <= ColliderShapeValue.cone
+        ? positiveDimension(collider.radius) && positiveDimension(collider.halfHeight)
+        : true;
+  }
+}
+
+/** Prepare shape data before changing an existing body. Native ownership stays with the caller. */
+export function authoredColliderDescription(
+  rapier: Rapier3DModule,
+  transform: PhysicsTransform3D,
+  collider: ColliderSnapshot,
+  bodyType: RigidBodyType,
+  meshGeometry: (collider: ColliderSnapshot) => number,
+  failure: (reason: string) => never,
+): ColliderDesc | undefined {
+  const x = Math.abs(transform.scale.x),
+    y = Math.abs(transform.scale.y),
+    z = Math.abs(transform.scale.z);
+  if (!validAuthoredColliderDimensions(transform, collider, bodyType === 'static'))
+    return failure('collider dimensions and world scale must be finite and positive');
+  // Collapsed static bodies retain their native body for later scale restoration.
+  if (hasZeroColliderScale(transform.scale)) return undefined;
+  const shapeKind = colliderShapeFromF32(collider.shape);
+  let desc: ColliderDesc;
+  switch (shapeKind) {
+    case 'cuboid':
+      desc = rapier.ColliderDesc.cuboid(
+        collider.halfExtents[0] * x,
+        collider.halfExtents[1] * y,
+        collider.halfExtents[2] * z,
+      );
+      break;
+    case 'sphere':
+      desc = rapier.ColliderDesc.ball(collider.radius * Math.max(x, y, z));
+      break;
+    case 'capsule':
+    case 'cylinder':
+    case 'cone':
+      desc = rapier.ColliderDesc[shapeKind](
+        collider.halfHeight * y,
+        collider.radius * Math.max(x, z),
+      );
+      break;
+    case 'convexHull':
+    case 'trimesh':
+      if (collider.shape === ColliderShapeValue.trimesh && bodyType === 'dynamic')
+        return failure(
+          'concave trimesh is static/kinematic only; use convexHull for dynamic bodies',
+        );
+      desc = new rapier.ColliderDesc({
+        type: 'shared',
+        geometry: meshGeometry(collider),
+        scale: { x, y, z },
+      });
+      break;
+  }
+  return desc
+    .setFriction(collider.friction)
+    .setRestitution(collider.restitution)
+    .setDensity(collider.density)
+    .setCollisionGroups(collider.collisionGroups)
+    .setSolverGroups(collider.solverGroups)
+    .setSensor(Boolean(collider.isSensor))
+    .setActiveEvents(rapier.ActiveEvents.COLLISION_EVENTS)
+    .setActiveCollisionTypes(rapier.ActiveCollisionTypes.ALL);
+}
+
+function invalidOption(field: string, value: unknown, expected: string, hint?: string): never {
+  throw PhysicsError.fromDetail(expected, { code: 'invalid-body-config', field, value }, hint);
+}
+
+/** Borrow the existing per-entity sync receipt without accepting the global cursor. */
+export function characterSynchronizationSource(
+  entity: number,
+  character: CharacterSynchronization,
+  body: RapierRigidBody | undefined,
+  state: PhysicsSyncState | undefined,
+  rapier: Rapier3DModule,
+) {
+  if (!body)
+    throw PhysicsError.fromDetail('a registered character body', {
+      code: 'body-not-found',
+      entity,
+    });
+  if (!isFiniteVec3(character.position) || typeof character.grounded !== 'boolean')
+    invalidOption('character', character, 'a finite character center and boolean grounded state');
+  const handle = entity as EntityHandle;
+  const row = findSyncQueryRow(state, handle);
+  if (!state || !row?.has(state.transformComponent) || !row.has(CharacterController))
+    invalidOption(
+      'CharacterController',
+      entity,
+      'a live CharacterController registered with physics systems',
+    );
+  if (!row.has(Collider))
+    throw PhysicsError.fromDetail('an authored character Collider', {
+      code: 'collider-not-found',
+      entity,
+    });
+  const index = unpackSlot(entity),
+    accepted = state.accepted.get(index),
+    previous = accepted?.entity === handle ? accepted : undefined;
+  const current = readPhysicsSyncDescriptor(row, state, previous);
+  if (
+    body.bodyType() !== rapier.RigidBodyType.KinematicPositionBased ||
+    current?.rigidBody.type !== RigidBodyTypeValue.kinematic
+  )
+    throw PhysicsError.fromDetail('an authored kinematic character', {
+      code: 'controller-requires-kinematic',
+      entity,
+      bodyType: rapierBodyTypeToString(rapier, body.bodyType()),
+    });
+  return { state, handle, index, previous };
+}
+
+/** Validate call policy before any native preparation or character mutation. */
+export function characterMovementDeltaTime(
+  options: MoveAndSlideOptions | undefined,
+): number | undefined {
+  const mode = options?.bodyMotion,
+    impulses = options?.applyImpulsesToDynamicBodies,
+    deltaTime = options?.deltaTime;
+  if (mode !== undefined && mode !== 'live' && mode !== 'frozen')
+    invalidOption(
+      'bodyMotion',
+      mode,
+      "bodyMotion is 'live', 'frozen', or omitted",
+      'Select the live or frozen character movement policy.',
+    );
+  if (mode === 'frozen' && impulses === true)
+    invalidOption(
+      'applyImpulsesToDynamicBodies',
+      true,
+      'frozen character movement does not apply dynamic-body impulses',
+      'Omit applyImpulsesToDynamicBodies or set it to false for frozen movement.',
+    );
+  if (
+    deltaTime !== undefined &&
+    (mode === 'frozen' || !Number.isFinite(deltaTime) || deltaTime <= 0)
+  )
+    invalidOption(
+      'deltaTime',
+      deltaTime,
+      'a positive finite live movement interval, or no interval for frozen movement',
+      'Supply producer deltaTime in seconds for live movement; omit it for frozen movement.',
+    );
+  return mode === 'frozen' ? 0 : deltaTime;
 }

@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createModelRenderTool } from '../model-render.js';
+import { createModelRenderTool } from '../model-image-commands.js';
 
 /**
  * model.render on the real Renderer: a Pack session (final state or checkpoint)

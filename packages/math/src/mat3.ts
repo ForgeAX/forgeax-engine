@@ -26,7 +26,7 @@
 //   - mat3.invert(singular)        → out = identity (same convention as D-P1)
 //   - mat3.normalMatrix(singular)  → out = identity (via the internal branch in mat3.invert)
 
-import { EPS_DET } from './_internal/epsilon';
+import { EPS_DET } from './_internal/scalar';
 import type { Mat3, Mat3Like, Mat4Like, Vec3Like } from './types';
 
 export type { Mat3, Mat3Like };

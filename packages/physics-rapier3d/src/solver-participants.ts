@@ -8,32 +8,41 @@ import {
   type PhysicsSolverTask,
 } from '@forgeax/engine-physics';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import type { RapierSolverWorkerRequest, RapierSolverWorkerResponse } from './solver-worker.js';
 
-const failure = (entity: number, reason: string) =>
-  new PhysicsFixedError('fixed-input-invalid', { entity, reason });
+const fail = (code: PhysicsFixedError['code'], entity: number, reason: string) =>
+  err(new PhysicsFixedError(code, { entity, reason }));
+
+interface ParticipantRecord {
+  input: PhysicsSolverParticipantInput;
+  queued: PhysicsSolverTask[];
+  completing: PhysicsSolverOutput[];
+  outputs: PhysicsSolverOutput[];
+  reading: PhysicsSolverTask[];
+  cancelled: Set<number>;
+  disposed: boolean;
+  counters: {
+    accepted: number;
+    backpressure: number;
+    cancelled: number;
+    stale: number;
+    consumed: number;
+    released: number;
+  };
+}
+
+const dropTask = <T extends { readonly taskId: number }>(list: readonly T[], id: number): T[] =>
+  list.filter((item) => item.taskId !== id);
+
+const recordCount = (r: ParticipantRecord, includeReading = true): number =>
+  r.queued.length +
+  r.completing.length +
+  r.outputs.length +
+  (includeReading ? r.reading.length : 0);
 
 /** The native World owns input admission, solver reads and completed output lifetime. */
 export class SolverParticipants {
-  private readonly participants = new Map<
-    string,
-    {
-      input: PhysicsSolverParticipantInput;
-      queued: PhysicsSolverTask[];
-      completing: PhysicsSolverOutput[];
-      outputs: PhysicsSolverOutput[];
-      reading: PhysicsSolverTask[];
-      cancelled: Set<number>;
-      disposed: boolean;
-      counters: {
-        accepted: number;
-        backpressure: number;
-        cancelled: number;
-        stale: number;
-        consumed: number;
-        released: number;
-      };
-    }
-  >();
+  private readonly participants = new Map<string, ParticipantRecord>();
 
   constructor(private readonly canSubmit: () => boolean = () => true) {}
 
@@ -41,6 +50,11 @@ export class SolverParticipants {
     return [...this.participants.values()].some(
       (record) => !record.disposed && record.input.workerUrl !== undefined,
     );
+  }
+
+  private releaseTask(record: ParticipantRecord, task: PhysicsSolverTask): void {
+    task.payload.fill(0);
+    record.counters.released++;
   }
 
   create(
@@ -51,7 +65,11 @@ export class SolverParticipants {
         (record) => !record.disposed && record.input.workerUrl !== input.workerUrl,
       )
     )
-      return err(failure(0, 'one native World admits one solver execution mode and worker module'));
+      return fail(
+        'fixed-input-invalid',
+        0,
+        'one native World admits one solver execution mode and worker module',
+      );
     if (
       !input.id ||
       this.participants.has(input.id) ||
@@ -59,31 +77,34 @@ export class SolverParticipants {
       input.capacity < 1 ||
       input.capacity > 256
     )
-      return err(failure(0, 'solver participant requires a unique id and capacity in [1, 256]'));
-    const record = {
+      return fail(
+        'fixed-input-invalid',
+        0,
+        'solver participant requires a unique id and capacity in [1, 256]',
+      );
+    const record: ParticipantRecord = {
       input,
-      queued: [] as PhysicsSolverTask[],
-      completing: [] as PhysicsSolverOutput[],
-      outputs: [] as PhysicsSolverOutput[],
-      reading: [] as PhysicsSolverTask[],
-      cancelled: new Set<number>(),
+      queued: [],
+      completing: [],
+      outputs: [],
+      reading: [],
+      cancelled: new Set(),
       disposed: false,
       counters: { accepted: 0, backpressure: 0, cancelled: 0, stale: 0, consumed: 0, released: 0 },
     };
     this.participants.set(input.id, record);
-    let disposed = false;
     return ok({
       execution: input.workerUrl === undefined ? 'inline-solver' : 'worker-solver',
       asyncResults: input.workerUrl !== undefined,
       capacity: input.capacity,
       submit: (task) => {
-        if (disposed) return err(failure(task.entity, 'solver participant was disposed'));
+        if (record.disposed)
+          return fail('fixed-input-invalid', task.entity, 'solver participant was disposed');
         if (!this.canSubmit())
-          return err(
-            new PhysicsFixedError('fixed-operation-unavailable', {
-              entity: task.entity,
-              reason: 'submit only before integration at an admitted fixed-step source fence',
-            }),
+          return fail(
+            'fixed-operation-unavailable',
+            task.entity,
+            'submit only before integration at an admitted fixed-step source fence',
           );
         if (
           ![task.taskId, task.entity, task.entityGeneration, task.sourceStep, task.solveStep].every(
@@ -101,20 +122,17 @@ export class SolverParticipants {
             ),
           )
         )
-          return err(failure(task.entity, 'invalid, duplicate or oversized solver task'));
-        if (
-          record.queued.length +
-            record.reading.length +
-            record.completing.length +
-            record.outputs.length >=
-          input.capacity
-        ) {
+          return fail(
+            'fixed-input-invalid',
+            task.entity,
+            'invalid, duplicate or oversized solver task',
+          );
+        if (recordCount(record) >= input.capacity) {
           record.counters.backpressure++;
-          return err(
-            new PhysicsFixedError('fixed-operation-unavailable', {
-              entity: task.entity,
-              reason: 'solver input/output queue is full; drain or cancel before resubmitting',
-            }),
+          return fail(
+            'fixed-operation-unavailable',
+            task.entity,
+            'solver input/output queue is full; drain or cancel before resubmitting',
           );
         }
         record.queued.push(Object.freeze({ ...task, payload: task.payload.slice() }));
@@ -128,24 +146,16 @@ export class SolverParticipants {
           return true;
         }
         const pending = record.queued.find((task) => task.taskId === taskId);
-        if (pending) {
-          pending.payload.fill(0);
-          record.counters.released++;
-        }
-        const size = record.queued.length + record.completing.length + record.outputs.length;
-        record.queued = record.queued.filter((task) => task.taskId !== taskId);
-        record.completing = record.completing.filter((task) => task.taskId !== taskId);
-        record.outputs = record.outputs.filter((task) => task.taskId !== taskId);
-        const removed =
-          size !== record.queued.length + record.completing.length + record.outputs.length;
+        if (pending) this.releaseTask(record, pending);
+        const size = recordCount(record, false);
+        record.queued = dropTask(record.queued, taskId);
+        record.completing = dropTask(record.completing, taskId);
+        record.outputs = dropTask(record.outputs, taskId);
+        const removed = size !== recordCount(record, false);
         if (removed) record.counters.cancelled++;
         return removed;
       },
-      drain: () => {
-        const outputs = record.outputs;
-        record.outputs = [];
-        return outputs;
-      },
+      drain: () => record.outputs.splice(0),
       inspect: () =>
         Object.freeze({
           queued: record.queued.length,
@@ -154,14 +164,10 @@ export class SolverParticipants {
           ...record.counters,
         }),
       dispose: () => {
-        if (disposed) return;
-        disposed = true;
+        if (record.disposed) return;
         record.disposed = true;
         for (const task of record.reading) record.cancelled.add(task.taskId);
-        for (const task of record.queued) {
-          task.payload.fill(0);
-          record.counters.released++;
-        }
+        for (const task of record.queued) this.releaseTask(record, task);
         // In-flight payloads stay retained until the worker acknowledges its read.
         record.queued = [];
         record.completing = [];
@@ -181,7 +187,7 @@ export class SolverParticipants {
           record.queued.push(task);
           continue;
         }
-        const { payload, ...identity } = task;
+        const { payload: _payload, ...identity } = task;
         let result: PhysicsSolverOutput['result'];
         const dynamics = context.getBodyDynamics(task.entity);
         if (
@@ -204,19 +210,21 @@ export class SolverParticipants {
           try {
             const computed =
               record.input.preSimulate?.(task, context) ??
-              err(failure(task.entity, 'worker-only participant cannot execute inline'));
+              fail(
+                'fixed-input-invalid',
+                task.entity,
+                'worker-only participant cannot execute inline',
+              );
             result = computed.ok ? ok(computed.value.slice()) : computed;
           } catch (cause) {
-            result = err(
-              new PhysicsFixedError('fixed-input-invalid', {
-                entity: task.entity,
-                reason: `solver participant failed: ${String(cause)}`,
-              }),
+            result = fail(
+              'fixed-input-invalid',
+              task.entity,
+              `solver participant failed: ${String(cause)}`,
             );
           }
         }
-        payload.fill(0);
-        record.counters.released++;
+        this.releaseTask(record, task);
         record.completing.push(
           Object.freeze({
             ...identity,
@@ -253,8 +261,7 @@ export class SolverParticipants {
   acknowledgeWorker(outputs: readonly PhysicsSolverOutput[]): void {
     for (const record of this.participants.values()) {
       for (const task of record.reading) {
-        task.payload.fill(0);
-        record.counters.released++;
+        this.releaseTask(record, task);
         const output = outputs.find(
           (value) =>
             value.taskId === task.taskId &&
@@ -275,5 +282,88 @@ export class SolverParticipants {
     for (const record of this.participants.values())
       for (const task of [...record.queued, ...record.reading]) task.payload.fill(0);
     this.participants.clear();
+  }
+}
+
+export class SolverWorkerDriver {
+  private readonly worker: Worker;
+  private readonly ready: Promise<void>;
+  private resolveReady!: () => void;
+  private rejectReady!: (cause: unknown) => void;
+  private pending:
+    | {
+        sequence: number;
+        resolve(value: RapierSolverWorkerResponse): void;
+        reject(cause: unknown): void;
+      }
+    | undefined;
+  private disposed = false;
+  private readonly readyTimeout: ReturnType<typeof setTimeout>;
+
+  constructor(url: string) {
+    this.ready = new Promise((resolve, reject) => {
+      this.resolveReady = resolve;
+      this.rejectReady = reject;
+    });
+    this.worker = new Worker(new URL('./solver-worker-entry.mjs', import.meta.url), {
+      type: 'module',
+      name: 'forgeax-physics-solver',
+    });
+    this.readyTimeout = setTimeout(
+      () => this.fail(new Error('Physics solver worker initialization timed out')),
+      30_000,
+    );
+    this.worker.postMessage({ kind: 'initialize', processorModuleUrl: url });
+    void this.ready.catch(() => undefined);
+    this.worker.onmessage = ({ data }) => {
+      if (data.kind === 'ready') {
+        clearTimeout(this.readyTimeout);
+        this.resolveReady();
+        return;
+      }
+      if (data.kind === 'initialize-failed') {
+        this.fail(new Error(data.reason));
+        return;
+      }
+      const pending = this.pending;
+      if (!pending || pending.sequence !== data.sequence) return;
+      this.pending = undefined;
+      if (data.kind === 'failed') pending.reject(new Error(data.reason));
+      else pending.resolve(data as RapierSolverWorkerResponse);
+    };
+    this.worker.onerror = (event) => this.fail(new Error(event.message));
+  }
+
+  private fail(error: Error): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    clearTimeout(this.readyTimeout);
+    this.rejectReady(error);
+    this.pending?.reject(error);
+    this.pending = undefined;
+    this.worker.terminate();
+  }
+
+  async step(request: RapierSolverWorkerRequest): Promise<RapierSolverWorkerResponse> {
+    await this.ready;
+    if (this.disposed || this.pending) throw new Error('Physics solver worker is unavailable');
+    const completed = new Promise<RapierSolverWorkerResponse>((resolve, reject) => {
+      this.pending = { sequence: request.sequence, resolve, reject };
+    });
+    this.worker.postMessage(request, [request.snapshot.buffer as ArrayBuffer]);
+    const response = await completed;
+    return {
+      ...response,
+      outputs: response.outputs.map((output) => ({
+        ...output,
+        result: output.result.ok
+          ? ok(output.result.value)
+          : err(new PhysicsFixedError(output.result.error.code, output.result.error.detail)),
+      })),
+    };
+  }
+
+  dispose(): void {
+    this.fail(new Error('Physics solver worker was disposed'));
   }
 }

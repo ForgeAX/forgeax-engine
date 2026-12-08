@@ -483,6 +483,7 @@ if (!options.dryRun && buildApps.length > 0) {
       shell: false,
       env: {
         ...process.env,
+        VC_BAKE_LAVAPIPE: '1',
         ...(summaryPath === null ? {} : { FORGEAX_BUILD_SUMMARY_PATH: summaryPath }),
       },
     },

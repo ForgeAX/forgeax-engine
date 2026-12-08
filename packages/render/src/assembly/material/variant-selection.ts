@@ -18,6 +18,8 @@ const VARIANT_PREFERENCES = [
   ['TRANSMISSION_AVAILABLE', false, 1],
   ['LOD_DITHER', false, 0.5],
   ['CLIPPING_PLANES', false, 0.25],
+  // Opt-in per frame: a draw that does not ask for inline reflections keeps the plain program.
+  ['FORWARD_INLINE_SSR', false, 0.125],
 ] as const;
 
 function variantScore(defines: Readonly<Record<string, boolean>>): number {

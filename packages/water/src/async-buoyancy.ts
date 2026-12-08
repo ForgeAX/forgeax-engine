@@ -6,7 +6,7 @@ import type {
   PhysicsSolverTask,
 } from '@forgeax/engine-physics';
 import { PhysicsFixedError } from '@forgeax/engine-physics';
-import { err, ok, type Result, sha256 } from '@forgeax/engine-types';
+import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   rotateWaterVector,
   stepWaterBuoyancy,
@@ -19,7 +19,7 @@ import { queryWaterBodySnapshot, type WaterQueryBodySnapshot } from './query.js'
 import { composeWaterQueryResidual, type WaterResidualQuerySource } from './query-residual.js';
 import { decodeWaterSolverSnapshot, encodeWaterSolverResult } from './water-solver-codec.js';
 
-export { decodeWaterSolverOutput } from './water-solver-codec.js';
+export { decodeWaterSolverOutput, encodeWaterSolverSnapshot } from './water-solver-codec.js';
 
 export type WaterSolverBodySnapshot = Readonly<{
   entity: number;
@@ -38,7 +38,6 @@ export type WaterBuoyancySolverSnapshot = Readonly<{
   settings: WaterBuoyancySettings;
   bodies: readonly WaterSolverBodySnapshot[];
 }>;
-const encoder = new TextEncoder();
 
 /** Only detached Water POD enters the worker; native world bytes travel through the backend separately. */
 export function waterSolverBodySnapshot(
@@ -62,13 +61,6 @@ export function waterSolverBodySnapshot(
       dependencies: body.dependencies.filter((dependency) => dependency.field === 'waveSetGuid'),
     },
   };
-}
-
-export function encodeWaterSolverSnapshot(
-  snapshot: WaterBuoyancySolverSnapshot,
-): Readonly<{ payload: Uint8Array; snapshotHash: string }> {
-  const json = JSON.stringify(snapshot);
-  return { payload: encoder.encode(json), snapshotHash: sha256(json) };
 }
 
 /** Runs in the solver worker before native integration of this fixed step. */

@@ -8,10 +8,10 @@ import { standardPbrProgramKey } from '../gpu-driven/pbr-program';
 import { MaterialAbiRasterAdapter } from '../gpu-driven/production-raster-material';
 import { GPU_BUFFER_USAGE_STORAGE } from '../gpu-usage';
 import {
-  buildGpuDrivenPbrSkinPipelineLayout,
   buildGpuDrivenPrimitiveBindGroupLayout,
   buildPbrPipelineLayouts,
   buildPbrSkinLayouts,
+  buildSceneTablePipelineLayout,
 } from '../pbr-pipeline';
 import type { RenderSystemInternals } from '../record/render-context';
 import { standardPbrInputs } from './gpu-driven-production-fixture';
@@ -50,7 +50,9 @@ async function raster(useFactory = false, deformation: 'rigid' | 'skin' = 'rigid
         uvSetCount: 3,
       }
     : baseArtifact;
-  const programs = new Map(pipelineState.gpuDrivenPbrPrograms);
+  const fixtures = pipelineState.gpuDrivenPbrPrograms;
+  if (!(fixtures instanceof Map)) throw new Error('missing eager program fixture');
+  const programs = new Map(fixtures);
   const colorKey = standardPbrProgramKey(baseArtifact.material, true);
   if (colorKey === undefined) throw new Error('missing Standard program key');
   programs.set(colorKey, { module: colorShader, artifact: baseArtifact });
@@ -115,9 +117,11 @@ async function raster(useFactory = false, deformation: 'rigid' | 'skin' = 'rigid
               device,
               true,
             ),
-            gpuDrivenPbrSkinPipelineLayout: buildGpuDrivenPbrSkinPipelineLayout(
+            gpuDrivenPbrSkinPipelineLayout: buildSceneTablePipelineLayout(
               device,
+              'pbr-skin-gpu-driven-pl',
               skin,
+              skin.meshArrayBgl,
               instances,
             ),
           }),

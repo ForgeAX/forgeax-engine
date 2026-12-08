@@ -81,27 +81,14 @@ export async function discoverHostPackTools(
   const inventory = await discoverPluginAssets({ root, assetRoots: [pack] });
   if (inventory.deferred.length)
     throw new Error(`Host Pack command discovery is deferred: ${pack}`);
-  return readProjectToolContracts(root, inventory, {});
+  return readProjectToolContracts(root, inventory);
 }
 
-/** Build projection of known declarations; deferred sources remain explicit to the caller. */
-export async function projectToolProjection(
+/** Read known tool declarations from an already admitted source inventory. */
+export async function readProjectToolContracts(
   root: string,
   inventory: PluginSourceInventory,
-): Promise<{
-  readonly tools: readonly ProjectToolBinding[];
-  readonly deferredSources: readonly string[];
-}> {
-  return {
-    tools: await readProjectToolContracts(root, inventory, {}),
-    deferredSources: inventory.deferred,
-  };
-}
-
-async function readProjectToolContracts(
-  root: string,
-  inventory: PluginSourceInventory,
-  options: ProjectToolDiscoveryOptions,
+  options: ProjectToolDiscoveryOptions = {},
 ): Promise<readonly ProjectToolBinding[]> {
   const records = [...inventory.assets.values()].filter((record) => record.source.toolContract);
   if (!records.length) return [];

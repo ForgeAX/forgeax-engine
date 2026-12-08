@@ -60,6 +60,21 @@ describe('SSR bounded spatial inspection', () => {
     expect(inspection.failure).toMatchObject({ detail: { reason: 'lane-unsupported' } });
   });
 
+  it('rejects non-inline Forward SSR admission cleanly to fallback-only', () => {
+    const admission = admitSsrSpatial({
+      camera,
+      environment: { ...environment, lane: 'forward' },
+    });
+    expect(admission.status).toBe('fallback-only');
+    expect(admission.failure).toMatchObject({ detail: { reason: 'capability-unavailable' } });
+    const inlineAdmission = admitSsrSpatial({
+      camera,
+      environment: { ...environment, lane: 'forward', inline: true },
+    });
+    expect(inlineAdmission.status).toBe('admitted');
+    expect(inlineAdmission.inline).toBe(true);
+  });
+
   it('accepts only detached execution enrichment', () => {
     const admission = admitSsrSpatial({ camera, environment });
     const inspection = projectSsrSpatialInspection(admission, {

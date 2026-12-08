@@ -11,6 +11,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./rapier": {
+      "types": "./dist/rapier.d.ts",
+      "import": "./dist/rapier.mjs"
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.mjs",

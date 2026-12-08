@@ -48,6 +48,7 @@ export interface FrameGpuDrivenSources {
   readonly gpuDriven: GpuDrivenRecordInput;
   readonly profilePhase: RecordProfileRunner | undefined;
   readonly captureShadows?: boolean;
+  readonly onSourceSceneIndexDemand?: (() => void) | undefined;
   /** `leanLightingFrame` of this view, staged with the frame's environment and cloud layer. */
   readonly leanLighting?: boolean;
 }
@@ -125,18 +126,16 @@ export function buildFrameGpuDrivenInput(
     renderables,
     sources.hasLightProbes,
   );
+  const base = {
+    meshes,
+    visibleSurface,
+    deferredProbeBuffer,
+    materialBindingClasses: sources.materialBindingClasses,
+  };
   const hasShadows = hasShadowViewDemand(sources.lights);
   const shadowViews = hasShadows && frame?.geometryLane !== 'direct';
   if (frame === undefined)
-    return {
-      meshes,
-      visibleSurface,
-      deferredProbeBuffer,
-      artifacts: undefined,
-      shadowViews: false,
-      request: undefined,
-      materialBindingClasses: sources.materialBindingClasses,
-    };
+    return { ...base, artifacts: undefined, shadowViews: false, request: undefined };
   const artifacts = collectFrameGpuDrivenArtifacts(
     internals,
     frame.scene,
@@ -145,16 +144,7 @@ export function buildFrameGpuDrivenInput(
     shadowViews ? 'forward-and-shadow' : hasShadows ? 'forward-with-direct-shadows' : 'forward',
   );
   if (artifacts.sourcePreparationPending === true)
-    return {
-      meshes,
-      visibleSurface,
-      deferredProbeBuffer,
-      artifacts,
-      sourcePreparationPending: true,
-      shadowViews,
-      request: undefined,
-      materialBindingClasses: sources.materialBindingClasses,
-    };
+    return { ...base, artifacts, sourcePreparationPending: true, shadowViews, request: undefined };
   // Only GPU shadow views consume physical caster versions during Queue.
   // Direct passes bind their live materials while encoding. A retained directional
   // atlas admits its own reads once its mesh domain is known during Record.
@@ -201,19 +191,12 @@ export function buildFrameGpuDrivenInput(
       ? viewSsrAdmissionOf(renderWorldFor(internals), internals.viewEntity)
       : undefined;
   return {
-    meshes,
-    visibleSurface,
-    deferredProbeBuffer,
+    ...base,
     artifacts,
     shadowReads,
     shadowViews,
-    request: admitsInlineSsr(
-      internals.device,
-      pipelineState.extendedLightingAvailable,
-      ssr?.kind === 'resolved' ? ssr.admission : undefined,
-    )
+    request: admitsInlineSsr(ssr?.kind === 'resolved' ? ssr.admission : undefined)
       ? { ...request, forwardInlineSsr: true }
       : request,
-    materialBindingClasses: sources.materialBindingClasses,
   };
 }

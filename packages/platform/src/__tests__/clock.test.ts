@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createPlatformClock } from '../clock.js';
+import { createPlatformClock } from '../lifecycle.js';
 
 describe('host clock units and failure boundaries', () => {
   it('converts native microseconds to the same milliseconds consumed by App', () => {

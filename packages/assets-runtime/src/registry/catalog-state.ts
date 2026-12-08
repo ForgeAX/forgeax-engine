@@ -6,15 +6,14 @@ import type {
   CatalogDiagnostic,
   CatalogEntry,
   CatalogRevisionPoint,
-  ResourceRevision,
   RuntimeAssetBinding,
 } from '@forgeax/engine-types';
 import { AssetError, checkCatalogRevisionContinuity } from '@forgeax/engine-types';
 import type { CatalogSource } from '../catalog-source';
-import { freezeRuntimePayload } from '../internal/immutable-payload';
+import { freezeRuntimePayload } from '../internal/asset-data';
 import { type RuntimeCatalogRow, validateRuntimeRow } from '../internal/validate-runtime-row';
 import { waitForAsset } from '../internal/wait-for-asset';
-import { resolveCatalogAssetUrl } from './catalog';
+import { resolveCatalogAssetUrl, sameRevision } from './catalog';
 
 export interface CatalogReplicaSnapshot {
   readonly version: number;
@@ -46,27 +45,8 @@ function freezeEntry(entry: CatalogEntry, publications: PublicationCopies): Cata
   });
 }
 
-function freezeSnapshot(snapshot: CatalogReplicaSnapshot): CatalogReplicaSnapshot {
-  return Object.freeze({
-    ...snapshot,
-    // Rows already belong to this replica. Snapshot projection must not recopy
-    // their immutable publication graphs on every observation.
-    entries: Object.freeze(snapshot.entries.map((entry) => Object.freeze({ ...entry }))),
-    diagnostics: Object.freeze([...snapshot.diagnostics]),
-    revisions: Object.freeze(snapshot.revisions.map((point) => Object.freeze({ ...point }))),
-  });
-}
-
-function sameRevision(left: ResourceRevision, right: ResourceRevision): boolean {
-  return (
-    left.digest === right.digest &&
-    left.observedAt === right.observedAt &&
-    left.rootId === right.rootId
-  );
-}
-
 function sameValue(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  return left === right || JSON.stringify(left) === JSON.stringify(right);
 }
 
 /** An edit can age an accepted dependency without changing its delivered bytes. */
@@ -85,25 +65,38 @@ function retainsCurrentPublication(
   return sameValue(retained, accepted);
 }
 
-function diagnosticForGap(): CatalogDiagnostic {
-  return {
-    code: 'catalog-gap',
-    severity: 'blocking',
-    expected: 'a contiguous producer revision window',
-    hint: 'reconcile the catalog before consuming incremental changes',
-    authority: 'catalog',
-  };
-}
+const catalogDiag = (
+  code: CatalogDiagnostic['code'],
+  expected: string,
+  hint: string,
+  actual?: string,
+): CatalogDiagnostic => ({
+  code,
+  severity: 'blocking',
+  expected,
+  hint,
+  authority: 'catalog',
+  ...(actual === undefined ? {} : { actual }),
+});
 
-function diagnosticForDegradedRows(): CatalogDiagnostic {
-  return {
-    code: 'catalog-degraded-rows',
-    severity: 'blocking',
-    expected: 'a degraded catalog delta to contain no identity-bearing rows',
-    hint: 'keep the last verified catalog and reconcile before applying a replacement',
-    authority: 'catalog',
-  };
-}
+const diagnosticForGap = () =>
+  catalogDiag(
+    'catalog-gap',
+    'a contiguous producer revision window',
+    'reconcile the catalog before consuming incremental changes',
+  );
+const diagnosticForDegradedRows = () =>
+  catalogDiag(
+    'catalog-degraded-rows',
+    'a degraded catalog delta to contain no identity-bearing rows',
+    'keep the last verified catalog and reconcile before applying a replacement',
+  );
+const diagnosticForScopeMismatch = () =>
+  catalogDiag(
+    'catalog-scope-mismatch',
+    'catalog delta scopeId and generation to match the active runtime binding',
+    'discard the stale publication and reconcile the active runtime catalog',
+  );
 
 function hasIdentityChanges(delta: CatalogDelta): boolean {
   return delta.added.length > 0 || delta.changed.length > 0 || delta.removed.length > 0;
@@ -139,14 +132,12 @@ function rowRevisionDiagnostic(
         (incoming.generation === previous.generation &&
           (!samePublicationTuple(previous, incoming) || entry.packageUrl !== prior.packageUrl))
       )
-        return {
-          code: stale ? 'catalog-revision-stale' : 'catalog-revision-conflict',
-          severity: 'blocking',
-          expected: 'changed runtime output to advance its publication generation',
-          actual: `${previous.generation} -> ${incoming?.generation ?? 'missing'}`,
-          hint: 'retain the accepted publication and request the current producer output',
-          authority: 'catalog',
-        };
+        return catalogDiag(
+          stale ? 'catalog-revision-stale' : 'catalog-revision-conflict',
+          'changed runtime output to advance its publication generation',
+          'retain the accepted publication and request the current producer output',
+          `${previous.generation} -> ${incoming?.generation ?? 'missing'}`,
+        );
       // A dependency-only rebuild can leave the author file timestamp unchanged.
       if (
         ordered ||
@@ -163,50 +154,31 @@ function rowRevisionDiagnostic(
       sameRevision(prior.revision, entry.revision)
     )
       continue;
-    if (entry.revision === undefined) {
-      return {
-        code: 'catalog-revision-conflict',
-        severity: 'blocking',
-        expected: 'a replacement row to carry a newer producer revision',
-        actual: `${prior.revision.rootId}@${prior.revision.observedAt} -> missing`,
-        hint: 'restore the producer revision before applying the catalog change',
-        authority: 'catalog',
-      };
-    }
-    if (entry.revision.observedAt < prior.revision.observedAt) {
-      return {
-        code: 'catalog-revision-stale',
-        severity: 'blocking',
-        expected: 'a replacement row to carry a non-decreasing producer revision',
-        actual: `${prior.revision.observedAt} -> ${entry.revision.observedAt}`,
-        hint: 'discard the stale update and request a fresh catalog snapshot',
-        authority: 'catalog',
-      };
-    }
-    if (entry.revision.observedAt === prior.revision.observedAt) {
-      return {
-        code: 'catalog-revision-conflict',
-        severity: 'blocking',
-        expected: 'a changed row to advance its producer revision',
-        actual: sameRevision(prior.revision, entry.revision)
+    if (entry.revision === undefined)
+      return catalogDiag(
+        'catalog-revision-conflict',
+        'a replacement row to carry a newer producer revision',
+        'restore the producer revision before applying the catalog change',
+        `${prior.revision.rootId}@${prior.revision.observedAt} -> missing`,
+      );
+    if (entry.revision.observedAt < prior.revision.observedAt)
+      return catalogDiag(
+        'catalog-revision-stale',
+        'a replacement row to carry a non-decreasing producer revision',
+        'discard the stale update and request a fresh catalog snapshot',
+        `${prior.revision.observedAt} -> ${entry.revision.observedAt}`,
+      );
+    if (entry.revision.observedAt === prior.revision.observedAt)
+      return catalogDiag(
+        'catalog-revision-conflict',
+        'a changed row to advance its producer revision',
+        'publish a new producer revision for changed payload bytes',
+        sameRevision(prior.revision, entry.revision)
           ? `${prior.revision.observedAt} -> ${entry.revision.observedAt}`
           : `${prior.revision.digest} -> ${entry.revision.digest}`,
-        hint: 'publish a new producer revision for changed payload bytes',
-        authority: 'catalog',
-      };
-    }
+      );
   }
   return undefined;
-}
-
-function diagnosticForScopeMismatch(): CatalogDiagnostic {
-  return {
-    code: 'catalog-scope-mismatch',
-    severity: 'blocking',
-    expected: 'catalog delta scopeId and generation to match the active runtime binding',
-    hint: 'discard the stale publication and reconcile the active runtime catalog',
-    authority: 'catalog',
-  };
 }
 
 function appendDiagnostic(
@@ -269,13 +241,6 @@ export class CatalogReplica {
             scopeId: options.scopeId ?? source.expectedScope?.scopeId ?? 'asset-runtime',
             generation: options.generation ?? source.expectedScope?.generation ?? 0,
           };
-    this.currentSnapshot = freezeSnapshot({
-      version: 0,
-      entries: [],
-      stale: false,
-      diagnostics: [],
-      revisions: [],
-    });
   }
 
   subscribe(listener: CatalogDeltaListener): () => void {
@@ -493,9 +458,8 @@ export class CatalogReplica {
     // the catalog read for constrained sources that must reconcile first.
     // Disposal removes the subscription, so a deliberately restarted replica
     // still takes the normal subscribe-and-load path.
-    if (this.baselineReady && this.unsubscribe !== undefined) {
+    if (this.baselineReady && this.unsubscribe !== undefined)
       return Promise.resolve(ok(this.snapshot()));
-    }
     this.subscribeToSource();
     const promise = this.loadBaseline(false);
     this.startPromise = promise;
@@ -712,9 +676,7 @@ export class CatalogReplica {
     }
 
     this.currentSnapshot = undefined;
-    if (publish) {
-      this.publish(safeDelta);
-    }
+    if (publish) this.publish(safeDelta);
   }
 
   private safeDelta(delta: CatalogDelta): CatalogDelta {
@@ -790,12 +752,14 @@ export class CatalogReplica {
     const entries = [...this.entries.values()].sort((left, right) =>
       guidKey(left.guid).localeCompare(guidKey(right.guid)),
     );
-    this.currentSnapshot = freezeSnapshot({
+    this.currentSnapshot = Object.freeze({
       version: this.version,
-      entries,
+      entries: Object.freeze(entries),
       stale: this.stale,
-      diagnostics: this.diagnostics,
-      revisions: [...this.revisions].map(([rootId, revision]) => ({ rootId, revision })),
+      diagnostics: Object.freeze([...this.diagnostics]),
+      revisions: Object.freeze(
+        [...this.revisions].map(([rootId, revision]) => Object.freeze({ rootId, revision })),
+      ),
     });
     return this.currentSnapshot;
   }

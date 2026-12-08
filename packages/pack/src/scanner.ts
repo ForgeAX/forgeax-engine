@@ -1,15 +1,12 @@
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type {
-  CatalogDiagnostic,
-  ImportSubAsset,
-  PackErrorCode,
-  PackIndexEntry,
-  ProviderProvenance,
-  ResourceRevision,
-  SourceOverrideDescriptor,
+import type { ImportSubAsset, PackErrorCode, PackIndexEntry } from '@forgeax/engine-types';
+import {
+  findReferenceCycle,
+  isValidAssetGuidString,
+  PACK_ERROR_HINTS,
 } from '@forgeax/engine-types';
-import { isValidAssetGuidString, PACK_ERROR_HINTS } from '@forgeax/engine-types';
+import type { CatalogProducerMeta } from './catalog-projection.js';
 import { PackError } from './errors.js';
 import { isTextureContentDeclaration, PackageId } from './guid.js';
 import {
@@ -110,19 +107,12 @@ export interface ScriptablePackInventoryDeclaration {
   readonly sourceClosure: readonly ScriptablePackSourceClosureEntry[];
 }
 
-export interface MetaInventoryDocument {
-  readonly schemaVersion: string | number;
+export interface MetaInventoryDocument extends Omit<CatalogProducerMeta, 'importer' | 'provider'> {
   readonly kind: 'external-asset-package';
-  readonly packageId?: string;
   readonly name?: string;
-  readonly provenance?: ProviderProvenance;
-  readonly revision?: ResourceRevision;
-  readonly diagnostics?: readonly CatalogDiagnostic[];
   readonly importer: string;
   readonly source?: string;
   readonly importSettings: Readonly<Record<string, unknown>>;
-  readonly sourceOverrides?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
-  readonly sourceOverrideDescriptors?: readonly SourceOverrideDescriptor[];
   readonly paramSchema?: readonly Readonly<Record<string, unknown>>[];
   readonly subAssets: readonly ImportSubAsset[];
 }
@@ -219,9 +209,8 @@ async function resolvePackInstances(
         parameters: 'parameters' in declaration.definition ? declaration.definition.parameters : [],
       });
       roots.set(key, declaration);
-    } else if (declaration.format === 'pack.json') {
+    } else if (declaration.format === 'pack.json')
       subjects.set(PackageId.format(declaration.value.packageId), declaration.value);
-    }
   }
   const instances = new Map<string, PackInstanceResolution>();
   for (const declaration of declarations.values()) {
@@ -294,7 +283,7 @@ export async function readAuthorJson(
       }),
     );
   }
-  if (code === 'pack-malformed-meta' && !validateMeta(parsed)) {
+  if (code === 'pack-malformed-meta' && !validateMeta(parsed))
     return packErr(
       makePackError(code, {
         path,
@@ -307,7 +296,6 @@ export async function readAuthorJson(
         })),
       }),
     );
-  }
   return ok({ raw, parsed });
 }
 
@@ -412,9 +400,7 @@ export async function enumeratePackSourcePaths(
       if (entry.isDirectory()) {
         if (!BLACKLIST.has(entry.name) || (limit === undefined && explicitRoots.has(path)))
           await visit(path);
-      } else if (entry.isFile() && includesSource(entry.name)) {
-        paths.push(path);
-      }
+      } else if (entry.isFile() && includesSource(entry.name)) paths.push(path);
     }
   }
 
@@ -446,7 +432,7 @@ function packErrorAt(
 }
 
 function scriptableLoadError(sourcePath: string, error: PackAuthoringError): PackError {
-  if (error.code === 'pack-module-not-found') {
+  if (error.code === 'pack-module-not-found')
     return new PackError({
       code: error.code,
       expected: error.expected,
@@ -458,7 +444,6 @@ function scriptableLoadError(sourcePath: string, error: PackAuthoringError): Pac
       },
       cause: error,
     });
-  }
   const diagnostic = error.detail.diagnostic;
   return makePackError(
     'pack-malformed-meta',
@@ -511,39 +496,6 @@ async function loadScriptableSource(
   });
 }
 
-/** Follows a GUID's refs depth-first; returns the first reference cycle found. */
-function findReferenceCycle(
-  assets: ReadonlyMap<string, { readonly refs: readonly string[] }>,
-): string[] | null {
-  const visitState = new Map<string, 'visiting' | 'visited'>();
-
-  function dfs(guid: string, path: string[]): string[] | null {
-    visitState.set(guid, 'visiting');
-
-    for (const ref of assets.get(guid)?.refs ?? []) {
-      if (!visitState.has(ref)) {
-        const cycle = dfs(ref, [...path, ref]);
-        if (cycle !== null) return cycle;
-      } else if (visitState.get(ref) === 'visiting') {
-        // Found a back-edge: reconstruct cycle from the repeated node
-        const cycleStart = path.indexOf(ref);
-        return cycleStart >= 0 ? [...path.slice(cycleStart), ref] : [...path, ref];
-      }
-    }
-
-    visitState.set(guid, 'visited');
-    return null;
-  }
-
-  for (const guid of assets.keys()) {
-    if (!visitState.has(guid)) {
-      const cycle = dfs(guid, [guid]);
-      if (cycle !== null) return cycle;
-    }
-  }
-  return null;
-}
-
 /**
  * One validated scan: the normalized identity rows every declaration registers into.
  * One normalized GUID map covers pack assets and meta subAssets. The source
@@ -556,6 +508,7 @@ class PackScan {
   >();
   readonly packages = new Map<string, { path: string; kind: PackageKind }>();
   readonly failedPaths = new Set<string>();
+  readonly inventory: InventoryDeclaration[] = [];
 
   constructor(
     readonly opts: ScanOptions,
@@ -579,12 +532,11 @@ class PackScan {
     if (packageId === undefined) return undefined;
     const normalized = packageId.toLowerCase();
     const existing = this.packages.get(normalized);
-    if (existing !== undefined) {
+    if (existing !== undefined)
       return makePackError('pack-guid-collision', {
         paths: [existing.path, path],
         guid: normalized,
       });
-    }
     this.packages.set(normalized, { path, kind });
     return undefined;
   }
@@ -620,35 +572,63 @@ class PackScan {
       return this.omitFailedSource(packPath, error) ? undefined : error;
     }
     const value = authoring.value;
-    const failure = this.registerV3PackJson(packPath, value);
-    if (failure !== undefined) return failure;
+    const packageCollision = this.registerPackage(
+      PackageId.format(value.packageId),
+      packPath,
+      value.format,
+    );
+    if (packageCollision !== undefined) return packageCollision;
+    const assets = declaredPackAssets(value);
+    for (const asset of assets) {
+      const collision = this.registerAsset(asset.guid, packPath, [
+        ...asset.refs.map((ref) => ref.toLowerCase()),
+        ...extractInstanceSourceGuids(asset),
+      ]);
+      if (collision !== undefined) return collision;
+    }
+    const sourceRevision = await this.sourceSnapshot.digest(packPath);
     this.declarations.set(packPath, {
       format: 'pack.json',
       sourcePath: packPath,
-      sourceRevision: await this.sourceSnapshot.digest(packPath),
+      sourceRevision,
       sourceText: raw,
       value,
     });
+    this.recordInventory(packPath, sourceRevision, assets);
     return undefined;
   }
 
-  registerV3PackJson(packPath: string, source: ParsedPackJson): PackError | undefined {
-    const packageCollision = this.registerPackage(
-      PackageId.format(source.packageId),
-      packPath,
-      source.format,
-    );
-    if (packageCollision !== undefined) return packageCollision;
-    if (source.format === 'direct') {
-      for (const asset of projectDirectPackJson(source).assets) {
-        const collision = this.registerAsset(asset.guid, packPath, [
-          ...asset.refs.map((ref) => ref.toLowerCase()),
-          ...extractInstanceSourceGuids(asset),
-        ]);
-        if (collision !== undefined) return collision;
+  private recordInventory(
+    sourcePath: string,
+    sourceRevision: string,
+    assets: readonly (ImportSubAsset | DirectPackAssetProjection)[],
+  ): void {
+    if (this.metadataOnly) return;
+    for (const [index, asset] of assets.entries()) {
+      const { guid, kind, sourceKey } = asset;
+      const name = asset.name ?? sourceKey;
+      if ('sourceIndex' in asset) {
+        this.inventory.push({
+          guid,
+          kind,
+          sourcePath,
+          sourceIndex: asset.sourceIndex,
+          sourceRevision,
+          ...(sourceKey === undefined ? {} : { sourceKey }),
+          ...(name === undefined ? {} : { name }),
+        });
+      } else {
+        this.inventory.push({
+          guid,
+          kind,
+          sourcePath,
+          sourceRevision,
+          sourceKey: asset.sourceKey,
+          sourceIndex: index,
+          name: asset.name ?? asset.sourceKey,
+        });
       }
     }
-    return undefined;
   }
 
   /**
@@ -685,19 +665,20 @@ class PackScan {
   ): Promise<PackError | undefined> {
     const packageCollision = this.registerPackage(metaObj.packageId, metaPath, 'meta');
     if (packageCollision !== undefined) return packageCollision;
+    const sourceRevision = await this.sourceSnapshot.digest(metaPath);
+    this.recordInventory(metaPath, sourceRevision, metaObj.subAssets);
     this.declarations.set(metaPath, {
       format: 'meta.json',
       sourcePath: metaPath,
-      sourceRevision: await this.sourceSnapshot.digest(metaPath),
+      sourceRevision,
       value: metaObj,
     });
     for (const sub of metaObj.subAssets) {
-      if (!isValidAssetGuidString(sub.guid)) {
+      if (!isValidAssetGuidString(sub.guid))
         return makePackError('pack-guid-malformed', {
           raw: sub.guid,
           reason: 'expected 36-char RFC 4122 dash-form UUID in subAssets[].guid',
         });
-      }
       const collision = this.registerAsset(
         sub.guid,
         metaPath,
@@ -795,7 +776,7 @@ async function scanValidated(
   roots: readonly string[],
   opts: ScanOptions = {},
   metadataOnly = false,
-): Promise<ScanResult<Omit<ScanInventory, 'inventory'>, PackError>> {
+): Promise<ScanResult<ScanInventory, PackError>> {
   // Step 1: collect all authored package declarations. ScriptablePack runtime
   // validation belongs to its trusted module loader; scanner only inventories
   // the source path so CLI/Vite share one discovery set.
@@ -808,6 +789,7 @@ async function scanValidated(
     const failure = await scan.scanPackJson(packPath);
     if (failure !== undefined) return packErr(failure);
   }
+  const directCount = scan.inventory.length;
   for (const metaPath of rawPaths.filter((p) => p.endsWith('.meta.json'))) {
     const failure = await scan.scanMetaJson(metaPath);
     if (failure !== undefined) return packErr(failure);
@@ -820,8 +802,8 @@ async function scanValidated(
   if (!instances.ok) return instances;
   for (const failed of scan.failedPaths) declarations.delete(failed);
   // Step 6: cyclic reference detection via hand-written DFS (no graphlib dep)
-  const cycle = findReferenceCycle(scan.assets);
-  if (cycle !== null) {
+  const cycle = findReferenceCycle(scan.assets.keys(), (guid) => scan.assets.get(guid)?.refs);
+  if (cycle !== undefined)
     return packErr(
       makePackError('pack-cyclic-reference', {
         code: 'pack-cyclic-reference',
@@ -829,11 +811,16 @@ async function scanValidated(
         cycle,
       }),
     );
-  }
   const stale = await scan.sourceSnapshotError();
   if (stale !== undefined) return packErr(stale);
   const paths = rawPaths.filter((path) => !scan.failedPaths.has(path));
-  return ok({ paths, declarations, instances: instances.value });
+  const { inventory } = scan;
+  // Validation visits direct Packs before sidecars. Each run already follows path order.
+  if (directCount > 0 && directCount < inventory.length)
+    inventory.sort((a, b) =>
+      a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0,
+    );
+  return ok({ paths, inventory, declarations, instances: instances.value });
 }
 
 /** Scan one complete Pack inventory while preserving the public path-only API. */
@@ -846,42 +833,9 @@ export async function scan(
 }
 
 /** Return the validated source inventory without interpreting producer output kinds. */
-export async function scanInventory(
+export function scanInventory(
   roots: readonly string[],
   opts: ScanOptions = {},
 ): Promise<ScanResult<ScanInventory, PackError>> {
-  const scanned = await scanValidated(roots, opts);
-  if (!scanned.ok) return scanned;
-  const { paths, declarations, instances } = scanned.value;
-  const inventory: InventoryDeclaration[] = [];
-  for (const sourcePath of paths) {
-    const declaration = declarations.get(sourcePath);
-    if (declaration?.format === 'meta.json') {
-      for (const { guid, kind, sourceIndex, sourceKey, name } of declaration.value.subAssets) {
-        const displayName = name ?? sourceKey;
-        inventory.push({
-          guid,
-          kind,
-          sourcePath,
-          sourceIndex,
-          sourceRevision: declaration.sourceRevision,
-          ...(sourceKey === undefined ? {} : { sourceKey }),
-          ...(displayName === undefined ? {} : { name: displayName }),
-        });
-      }
-    } else if (declaration?.format === 'pack.json') {
-      for (const [sourceIndex, asset] of declaredPackAssets(declaration.value).entries()) {
-        inventory.push({
-          guid: asset.guid,
-          kind: asset.kind,
-          sourcePath,
-          sourceRevision: declaration.sourceRevision,
-          sourceKey: asset.sourceKey,
-          sourceIndex,
-          name: asset.name ?? asset.sourceKey,
-        });
-      }
-    }
-  }
-  return ok({ paths, inventory, declarations, instances });
+  return scanValidated(roots, opts);
 }

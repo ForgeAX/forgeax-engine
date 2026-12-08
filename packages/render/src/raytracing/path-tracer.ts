@@ -3,10 +3,16 @@ import {
   type ResolveSurfaceTexture,
   referenceSurfaceMaterialSnapshot,
 } from './material-bindings';
-import { packLights, packSettings, type RayPathSettings } from './path-input';
-import { INITIAL_PATH_RAYS_WGSL, packInitialPathRays } from './path-source';
+import {
+  packInitialPathRays,
+  packLights,
+  packSettings,
+  RAY_PATH_STRIDE,
+  type RayPathSettings,
+} from './path-input';
 
 export type { RayPathCamera, RayPathInitialRay, RayPathSettings } from './path-input';
+export { RAY_PATH_STRIDE } from './path-input';
 
 import type {
   GraphAccess,
@@ -68,21 +74,7 @@ export interface RayPathMaterial {
   readonly asset: MaterialAsset;
 }
 export interface RayPathTracer {
-  readonly buffers: Readonly<
-    Record<
-      | 'triangles'
-      | 'nodes'
-      | 'attributes'
-      | 'paths'
-      | 'inputs'
-      | 'surfaces'
-      | 'accumulation'
-      | 'lights'
-      | 'settings'
-      | 'coverage',
-      Buffer
-    >
-  >;
+  readonly buffers: Readonly<Record<RayPathBufferName, Buffer>>;
   readonly pixelCount: number;
   /** Dispatches per sample; direct and Graph recording share compatible compute batches. */
   readonly dispatchCount: number;
@@ -122,7 +114,23 @@ export const RAY_COVERAGE_QUERY_STRIDE = 80;
 export function rayCoveragePoolCapacity(pixels: number): number {
   return Math.max(1024, Math.ceil(pixels / 2));
 }
-export const RAY_PATH_STRIDE = 80;
+// Raw vec4 lanes preserve the existing PathState/Accumulation ABI without a
+// second material or traversal kernel. The common trace/material/shade follows.
+const INITIAL_PATH_RAYS_WGSL = `
+@group(0) @binding(0) var<storage, read> seeds: array<vec4u>;
+@group(0) @binding(1) var<storage, read_write> paths: array<vec4u>;
+@group(0) @binding(2) var<storage, read_write> accumulation: array<vec4u>;
+@compute @workgroup_size(64) fn generateInitialRays(@builtin(global_invocation_id) id: vec3u) {
+  let base = id.x * 5u;
+  if (base >= arrayLength(&paths)) { return; }
+  for (var i = 0u; i < 5u; i++) { paths[base + i] = seeds[base + i]; }
+  paths[base + 4u].z = ((id.x + 1u) * 2654435761u) ^ ((accumulation[base].w + 1u) * 2246822519u) ^ seeds[base + 4u].z;
+  accumulation[base + 2u] = vec4u(0u);
+  accumulation[base + 3u] = vec4u(0u, 0u, 0u, bitcast<u32>(-1.0));
+  accumulation[base + 4u] = vec4u(0xffffffffu);
+}
+`;
+
 export const RAY_ACCUMULATION_STRIDE = 80;
 type Failure = RhiError | RayReferenceError | RayMaterialError | ShaderError;
 type CompileShader = (
@@ -251,7 +259,20 @@ export async function createSubmittedRayPathTracer(
   return prepared;
 }
 
-type RayPathBufferName = keyof RayPathTracer['buffers'];
+/** Order is the published path kernel's group-0 buffer ABI. */
+const PATH_BUFFERS = [
+  ['triangles', 'read-only-storage'],
+  ['nodes', 'read-only-storage'],
+  ['attributes', 'read-only-storage'],
+  ['paths', 'storage'],
+  ['inputs', 'storage'],
+  ['surfaces', 'storage'],
+  ['accumulation', 'storage'],
+  ['lights', 'uniform'],
+  ['settings', 'uniform'],
+  ['coverage', 'storage'],
+] as const;
+type RayPathBufferName = (typeof PATH_BUFFERS)[number][0];
 type RayPathBufferUsage = 'storage-read' | 'storage-read-write' | 'uniform-read' | 'indirect-read';
 type DirectDfgLutResource = Extract<
   ReturnType<typeof getOrCreateDirectDfgLut>,
@@ -411,16 +432,22 @@ class RayPathResourceOwner {
     private readonly ownedScope: DeviceScope | undefined,
   ) {}
 
-  make(label: string, bytes: Uint8Array, uniform = false): Result<Buffer, RhiError> {
+  make(
+    label: string,
+    data: Uint8Array | number,
+    uniform = false,
+    size = typeof data === 'number' ? data : data.byteLength,
+  ): Result<Buffer, RhiError> {
     const usage = (uniform ? 0x40 : 0x80) | 0x0c;
     const buffer = this.device.createBuffer({
       label: `ray-path.${label}`,
-      size: bytes.byteLength,
+      size,
       usage,
     });
     if (!buffer.ok) return buffer;
-    this.descriptors.set(buffer.value, { label, size: bytes.byteLength, usage });
-    const wrote = this.device.queue.writeBuffer(buffer.value, 0, bytes);
+    this.descriptors.set(buffer.value, { label, size, usage });
+    if (typeof data === 'number' || data.byteLength === 0) return buffer;
+    const wrote = this.device.queue.writeBuffer(buffer.value, 0, data);
     return wrote.ok ? buffer : wrote;
   }
 
@@ -588,27 +615,25 @@ class RayPathTransportAssembly {
   ): Result<Record<RayPathBufferName, Buffer>, RhiError> {
     const { pixels, hasCoverage, poolBase, poolCapacity, request } = this;
     const materialSlots = hasCoverage ? poolBase + poolCapacity : pixels;
-    const coverageHeader = new Uint8Array(
-      RAY_COVERAGE_HEADER + (hasCoverage ? pixels : 1) * RAY_COVERAGE_QUERY_STRIDE,
-    );
-    new Uint32Array(coverageHeader.buffer, 0, 8).set([0, 0, 0, 0, 0, poolCapacity, poolBase, 0]);
-    const lightUniform = new Uint8Array(32 * 64);
-    lightUniform.set(lights);
-    const data: Record<RayPathBufferName, Uint8Array> = {
+    const coverageBytes =
+      RAY_COVERAGE_HEADER + (hasCoverage ? pixels : 1) * RAY_COVERAGE_QUERY_STRIDE;
+    const coverageHeader = Uint32Array.from([0, 0, 0, 0, 0, poolCapacity, poolBase, 0]);
+    const data: Record<RayPathBufferName, Uint8Array | number> = {
       triangles,
       nodes: request.scene.nodes,
       attributes: request.scene.attributes,
-      paths: new Uint8Array(pixels * RAY_PATH_STRIDE),
-      inputs: new Uint8Array(materialSlots * RAY_MATERIAL_INPUT_STRIDE),
-      surfaces: new Uint8Array(materialSlots * RAY_MATERIAL_SURFACE_STRIDE),
-      accumulation: new Uint8Array(pixels * RAY_ACCUMULATION_STRIDE),
-      lights: lightUniform,
+      paths: pixels * RAY_PATH_STRIDE,
+      inputs: materialSlots * RAY_MATERIAL_INPUT_STRIDE,
+      surfaces: materialSlots * RAY_MATERIAL_SURFACE_STRIDE,
+      accumulation: pixels * RAY_ACCUMULATION_STRIDE,
+      lights,
       settings,
-      coverage: coverageHeader,
+      coverage: new Uint8Array(coverageHeader.buffer),
     };
     const buffers = {} as Record<RayPathBufferName, Buffer>;
-    for (const key of Object.keys(data) as RayPathBufferName[]) {
-      const result = this.owner.make(key, data[key], key === 'settings' || key === 'lights');
+    for (const [key, type] of PATH_BUFFERS) {
+      const size = key === 'coverage' ? coverageBytes : key === 'lights' ? 32 * 64 : undefined;
+      const result = this.owner.make(key, data[key], type === 'uniform', size);
       if (!result.ok) return result;
       buffers[key] = result.value;
     }
@@ -620,10 +645,10 @@ class RayPathTransportAssembly {
     directDfgLut: DirectDfgLutResource | undefined,
   ) {
     const device = this.device;
-    const kernelEntries = Object.keys(buffers).map((_, binding) => ({
+    const kernelEntries = PATH_BUFFERS.map(([, type], binding) => ({
       binding,
       visibility: 4,
-      buffer: { type: kernelBufferType(binding) },
+      buffer: { type },
     }));
     const layout = device.createBindGroupLayout({
       entries: [
@@ -646,9 +671,9 @@ class RayPathTransportAssembly {
     const group = device.createBindGroup({
       layout: layout.value,
       entries: [
-        ...Object.values(buffers).map((buffer, binding) => ({
+        ...PATH_BUFFERS.map(([name], binding) => ({
           binding,
-          resource: { kind: 'buffer' as const, value: { buffer } },
+          resource: { kind: 'buffer' as const, value: { buffer: buffers[name] } },
         })),
         ...(directDfgLut === undefined
           ? []
@@ -661,9 +686,9 @@ class RayPathTransportAssembly {
     if (!group.ok) return group;
     // Derive conservative bound-resource accesses from the same kernel binding layout.
     // RHI Debug retains shader entry points for finer per-dispatch usage inspection.
-    const resources: RayPathWork['buffers'] = Object.values(buffers).map((buffer, binding) => ({
-      buffer,
-      usage: kernelResourceUsage(kernelEntries[binding]?.buffer.type),
+    const resources: RayPathWork['buffers'] = PATH_BUFFERS.map(([name, type]) => ({
+      buffer: buffers[name],
+      usage: kernelResourceUsage(type),
     }));
     return ok({ pipelineLayout: pipelineLayout.value, group: group.value, resources });
   }
@@ -761,15 +786,7 @@ class RayPathTransportAssembly {
       if (!seeds.ok) return seeds;
       initialRayBuffer = seeds.value;
     }
-    if (initialRayBuffer === undefined)
-      return ok({
-        pipeline: kernel.pipelines.generate,
-        bindings: [kernel.group],
-        label: 'ray-path.generate',
-        buffers: kernel.resources,
-        textures: kernel.textures,
-        workgroups: kernel.pixelGroups,
-      });
+    if (initialRayBuffer === undefined) return ok(kernelWork(kernel, 'generate'));
     return this.createInitialRayWork(initialRayBuffer, buffers);
   }
 
@@ -944,12 +961,7 @@ class RayPathTransportAssembly {
   }
 }
 
-function kernelBufferType(binding: number): 'uniform' | 'read-only-storage' | 'storage' {
-  if (binding === 8 || binding === 7) return 'uniform';
-  return [0, 1, 2].includes(binding) ? 'read-only-storage' : 'storage';
-}
-
-function kernelResourceUsage(type: string | undefined): RayPathBufferUsage {
+function kernelResourceUsage(type: (typeof PATH_BUFFERS)[number][1]): RayPathBufferUsage {
   if (type === 'uniform') return 'uniform-read';
   return type === 'read-only-storage' ? 'storage-read' : 'storage-read-write';
 }
@@ -970,11 +982,11 @@ interface RayPathKernelRecording {
 function kernelWork(
   kernel: RayPathKernelRecording,
   name: RayPathKernelName,
-  bounce: number,
+  bounce?: number,
   round = 0,
 ): RayPathWork {
   return {
-    label: `ray-path.${name}-${bounce}${round > 0 ? `-round-${round}` : ''}`,
+    label: `ray-path.${name}${bounce === undefined ? '' : `-${bounce}`}${round > 0 ? `-round-${round}` : ''}`,
     pipeline: kernel.pipelines[name],
     bindings: [kernel.group],
     buffers: kernel.resources,
@@ -1055,14 +1067,7 @@ function scheduleRayPathWorks(
     }
     works.push(kernelWork(kernel, 'shade', bounce));
   }
-  works.push({
-    label: 'ray-path.accumulate',
-    pipeline: kernel.pipelines.accumulate,
-    bindings: [kernel.group],
-    buffers: kernel.resources,
-    textures: kernel.textures,
-    workgroups: kernel.pixelGroups,
-  });
+  works.push(kernelWork(kernel, 'accumulate'));
   return works;
 }
 

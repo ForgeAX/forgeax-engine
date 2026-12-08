@@ -1,4 +1,4 @@
-import { type Buffer, RhiError, type Texture, type TextureView } from '@forgeax/engine-rhi';
+import { type Buffer, RhiError } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
 import type { RendererGenerationFence } from '../assembly/renderer-frame-transaction';
 import { ResidencyLifetime } from '../device/residency-lifetime';
@@ -11,7 +11,7 @@ import type {
   IrradianceFieldInspection,
   PreparedIrradianceField,
 } from './renderer-irradiance-field';
-import { createScreenProbeExtent } from './screen-probe-extent';
+import { createScreenProbeExtent, type ScreenProbeExtent } from './screen-probe-extent';
 import {
   createScreenProbeKernels,
   createScreenProbeReceiverKernel,
@@ -27,13 +27,11 @@ import {
   planScreenProbeLayout,
   SCREEN_PROBE_FRAME_BYTES,
   SCREEN_PROBE_TEXELS,
-  type ScreenProbeLayout,
   type ScreenProbeReprojection,
   screenProbeAllocationSizes,
 } from './screen-probe-plan';
 import { screenProbeReceiverWgsl } from './screen-probe-receiver';
 import {
-  type screenProbeReceiverDescriptor,
   screenProbeReceiverSource,
   uploadScreenProbeReceiverSource,
 } from './screen-probe-receiver-source';
@@ -102,39 +100,6 @@ export interface ScreenProbeInspection {
   readonly error?: Pick<RhiError, 'code' | 'expected' | 'hint' | 'detail'>;
 }
 
-type BufferSlot =
-  | 'probes'
-  | 'adaptiveCount'
-  | 'tileAdaptive'
-  | 'rays'
-  | 'radianceA'
-  | 'radianceB'
-  | 'integrated'
-  | 'probeHistoryA'
-  | 'probeHistoryB'
-  | 'historyA'
-  | 'historyB'
-  | 'metaA'
-  | 'metaB'
-  | 'previousScene';
-
-/** Per-extent buffers, replaced on resize and retired after their submissions. */
-export interface ScreenProbeExtent {
-  readonly receiverSource?: {
-    readonly texture: Texture;
-    readonly view: TextureView;
-    readonly bytes: number;
-    readonly descriptor: ReturnType<typeof screenProbeReceiverDescriptor>;
-  };
-  readonly rootRequests?: { readonly buffer: Buffer; readonly size: number };
-  readonly previousScreenDepth?: { readonly buffer: Buffer; readonly size: number };
-  readonly layout: ScreenProbeLayout;
-  readonly buffers: Readonly<
-    Record<BufferSlot, { readonly buffer: Buffer; readonly size: number }>
-  >;
-  readonly lifetime: ResidencyLifetime;
-}
-
 export interface PreparedScreenProbe {
   readonly pixelOwnedHistory: boolean;
   readonly receiver?: ScreenProbeKernel;
@@ -155,7 +120,7 @@ export interface PreparedScreenProbe {
   /** Set the last accepted view geometry this attempt reprojects history through. */
   reproject(previous: ScreenProbeReprojection | undefined): void;
   /** Upload this attempt's frame uniform; failed submits keep history flags. */
-  writeFrame(qualifiedLocalMotion?: boolean): void;
+  writeFrame(qualifiedLocalMotion?: boolean, exposure?: number): void;
   track(completed: Promise<unknown>): void;
   commit(): void;
   retire(): void;
@@ -181,6 +146,7 @@ interface PipelinePreparation {
   readonly compile: RenderSystemInternals['createShaderModule'];
   /** Only prepare the irradiance PSOs when the profile selects that route. */
   readonly preintegrate: boolean;
+  readonly importance: StandardScreenProbeGi['probes']['importance'];
   readonly screenSpace: boolean;
   readonly shortRangeAoMode: StandardScreenProbeGi['probes']['shortRangeAoMode'];
   readonly tracePath: ScreenProbeTracePath;
@@ -265,7 +231,6 @@ export class RendererScreenProbe {
     const traversal = field?.traversal ?? input.plannedTraversal;
     const preintegrate = profile.probes.irradiance !== undefined;
     const screenSpace = profile.probes.integration === 'screen-space';
-    const shortRangeAoMode = profile.probes.shortRangeAoMode;
     let tracePath: ScreenProbeTracePath | undefined = 'dense';
     if (screenSpace && traversal === 'ray-query') {
       const farRadiance =
@@ -281,9 +246,6 @@ export class RendererScreenProbe {
     if (
       this.#preparation !== undefined &&
       (!this.#currentPreparation(this.#preparation) ||
-        this.#preparation.preintegrate !== preintegrate ||
-        this.#preparation.screenSpace !== screenSpace ||
-        this.#preparation.shortRangeAoMode !== shortRangeAoMode ||
         (tracePath !== undefined && this.#preparation.tracePath !== tracePath))
     ) {
       this.#preparation = undefined;
@@ -318,11 +280,10 @@ export class RendererScreenProbe {
       if (this.#error === undefined)
         this.#fail(
           input.runtime,
-          new RhiError({
-            code: 'rhi-descriptor-invalid',
-            expected: 'current-support reconstruction for the approximate Mesh DF World model',
-            hint: 'select current-support explicitly; strict reference reconstruction requires strict World evidence',
-          }),
+          RhiError.invalidDescriptor(
+            'current-support reconstruction for the approximate Mesh DF World model',
+            'select current-support explicitly; strict reference reconstruction requires strict World evidence',
+          ),
         );
       return;
     }
@@ -330,11 +291,10 @@ export class RendererScreenProbe {
       if (this.#error === undefined)
         this.#fail(
           input.runtime,
-          new RhiError({
-            code: 'rhi-descriptor-invalid',
-            expected: 'current-support reconstruction for probe irradiance preintegration',
-            hint: 'select current-support to retain the observed coverage of the probe irradiance',
-          }),
+          RhiError.invalidDescriptor(
+            'current-support reconstruction for probe irradiance preintegration',
+            'select current-support to retain the observed coverage of the probe irradiance',
+          ),
         );
       return;
     }
@@ -367,11 +327,16 @@ export class RendererScreenProbe {
   }
 
   #currentPreparation(preparation: PipelinePreparation): boolean {
-    const runtime = this.#input?.runtime;
+    const input = this.#input;
+    if (input === undefined) return false;
+    const { runtime, profile } = input;
     return (
       !this.#disposed &&
       this.#preparation === preparation &&
-      runtime !== undefined &&
+      preparation.importance === profile.probes.importance &&
+      preparation.preintegrate === (profile.probes.irradiance !== undefined) &&
+      preparation.screenSpace === (profile.probes.integration === 'screen-space') &&
+      preparation.shortRangeAoMode === profile.probes.shortRangeAoMode &&
       runtime.device === preparation.device &&
       recordContext(runtime).deviceScope === preparation.scope &&
       preparation.scope.generation === preparation.generation &&
@@ -409,6 +374,7 @@ export class RendererScreenProbe {
       shaders: runtime.shaderRegistry,
       compile: runtime.createShaderModule,
       preintegrate: input.profile.probes.irradiance !== undefined,
+      importance: input.profile.probes.importance,
       screenSpace: input.profile.probes.integration === 'screen-space',
       shortRangeAoMode: input.profile.probes.shortRangeAoMode,
       tracePath,
@@ -444,6 +410,9 @@ export class RendererScreenProbe {
           atlasModule?.unwrap(),
           preparation.shortRangeAoMode,
           preparation.tracePath,
+          preparation.importance === 'uniform' && generate.includes('fn generateUniformProbeRays(')
+            ? 'generateUniformProbeRays'
+            : 'generateCachedProbeRays',
         )
       ).unwrap();
     })().then(
@@ -599,19 +568,17 @@ export class RendererScreenProbe {
     this.#error =
       cause instanceof RhiError
         ? cause
-        : new RhiError({
-            code: 'rhi-not-available',
-            expected:
-              'compute-capable WebGPU, the published screen-probe module and per-extent buffers within the storage binding limit',
-            hint: 'inspect the screen-probe preparation cause; WebGL2 has no compute and must use a non-ray diffuse lane',
-            detail: {
+        : RhiError.unavailable(
+            'compute-capable WebGPU, the published screen-probe module and per-extent buffers within the storage binding limit',
+            'inspect the screen-probe preparation cause; WebGL2 has no compute and must use a non-ray diffuse lane',
+            {
               error: {
                 code: 'screen-probe-preparation',
                 message: cause instanceof Error ? cause.message : JSON.stringify(cause),
                 ...(typeof cause === 'object' && cause !== null ? { detail: cause } : {}),
               },
             },
-          });
+          );
     runtime.errorRegistry.fire(this.#error);
   }
 
@@ -634,7 +601,6 @@ export class RendererScreenProbe {
           ? generation
           : -1,
     };
-    const owned: Buffer[] = [];
     const limit = device.limits.maxStorageBufferBindingSize;
     // The larger optional extent must be admissible before even allocating
     // this generation's frame buffer. Resize uses the same single ledger.
@@ -647,7 +613,6 @@ export class RendererScreenProbe {
     const frame = device
       .createBuffer({ label: 'screen-probe.frame', size: SCREEN_PROBE_FRAME_BYTES, usage: 64 | 8 })
       .unwrap();
-    owned.push(frame);
     let extent: ScreenProbeExtent | undefined;
     let parity: 0 | 1 = 0;
     let history = false;
@@ -677,6 +642,7 @@ export class RendererScreenProbe {
         pipelines.roots !== undefined,
         source,
         field.traversal === 'ray-query',
+        pipelines.kernels.packProbeDirectionalRadiance !== undefined,
       );
       extent?.lifetime.retire();
       extent = replacement;
@@ -690,13 +656,13 @@ export class RendererScreenProbe {
         ? createScreenProbeScatterNoise(device)
         : ok(undefined);
     if (!noise.ok) {
-      for (const buffer of owned) device.destroyBuffer(buffer);
+      device.destroyBuffer(frame);
       throw noise.error;
     }
     const lifetime = new ResidencyLifetime(() => {
       extent?.lifetime.retire();
       if (noise.value !== undefined) device.destroyTexture(noise.value.texture);
-      for (const buffer of owned) device.destroyBuffer(buffer);
+      device.destroyBuffer(frame);
     });
     try {
       resize();
@@ -736,7 +702,7 @@ export class RendererScreenProbe {
       reproject: (previous) => {
         reprojection = previous;
       },
-      writeFrame: (qualifiedLocalMotion = false) => {
+      writeFrame: (qualifiedLocalMotion = false, exposure?: number) => {
         const current = resize();
         if (current.receiverSource !== undefined) {
           const source = screenProbeReceiverSource(device, field, frameIndex);
@@ -790,6 +756,7 @@ export class RendererScreenProbe {
                   ? { traversal: field.traversal, expected: field.canonical.expected }
                   : { traversal: field.traversal },
               reprojection,
+              ...(exposure === undefined ? {} : { exposure }),
             }),
           )
           .unwrap();

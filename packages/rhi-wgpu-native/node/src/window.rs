@@ -27,6 +27,7 @@ pub struct NativeWindowFacts {
     pub height: u32,
     pub scale_factor: f64,
     pub visible: bool,
+    pub fullscreen: bool,
 }
 
 #[derive(Serialize)]
@@ -43,6 +44,9 @@ pub trait NativeWindowHost: HasWindowHandle + HasDisplayHandle {
     fn resize(&self, width: u32, height: u32) -> Result<()>;
     fn request_redraw(&self) -> Result<()>;
     fn set_pointer_lock(&self, _locked: bool) -> Result<bool> {
+        Ok(false)
+    }
+    fn set_fullscreen(&self, _fullscreen: bool) -> Result<bool> {
         Ok(false)
     }
     fn gamepads(&self) -> Option<Vec<NativeGamepad>> {
@@ -70,6 +74,46 @@ pub struct NativeWindow {
     surface: RefCell<Option<wgpu::Surface<'static>>>,
     adapter: RefCell<Option<wgpu::Adapter>>,
     host: RefCell<Option<Box<dyn NativeWindowHost>>>,
+    present_mode: Option<wgpu::PresentMode>,
+}
+
+fn parse_present_mode(raw: Option<&str>) -> Result<Option<wgpu::PresentMode>> {
+    match raw {
+        None => Ok(None),
+        Some("fifo") => Ok(Some(wgpu::PresentMode::Fifo)),
+        Some("fifo-relaxed") => Ok(Some(wgpu::PresentMode::FifoRelaxed)),
+        Some("mailbox") => Ok(Some(wgpu::PresentMode::Mailbox)),
+        Some("immediate") => Ok(Some(wgpu::PresentMode::Immediate)),
+        Some("auto-vsync") => Ok(Some(wgpu::PresentMode::AutoVsync)),
+        Some("auto-no-vsync") => Ok(Some(wgpu::PresentMode::AutoNoVsync)),
+        Some(other) => Err(failure(format!(
+            "unsupported native window presentMode '{other}'"
+        ))),
+    }
+}
+
+fn resolve_present_mode(
+    requested: wgpu::PresentMode,
+    supported: &[wgpu::PresentMode],
+    fallback: wgpu::PresentMode,
+) -> wgpu::PresentMode {
+    match requested {
+        wgpu::PresentMode::AutoNoVsync => [
+            wgpu::PresentMode::Mailbox,
+            wgpu::PresentMode::Immediate,
+            wgpu::PresentMode::FifoRelaxed,
+            wgpu::PresentMode::Fifo,
+        ]
+        .into_iter()
+        .find(|m| supported.contains(m))
+        .unwrap_or(fallback),
+        wgpu::PresentMode::AutoVsync => [wgpu::PresentMode::FifoRelaxed, wgpu::PresentMode::Fifo]
+            .into_iter()
+            .find(|m| supported.contains(m))
+            .unwrap_or(fallback),
+        exact if supported.contains(&exact) => exact,
+        _ => fallback,
+    }
 }
 
 fn failure(cause: impl std::fmt::Display) -> Error {
@@ -84,9 +128,12 @@ impl NativeWindow {
         if options.width == 0 || options.height == 0 {
             return Err(failure("native window dimensions must be nonzero"));
         }
+        let present_mode = parse_present_mode(options.present_mode.as_deref())?;
         let host = Box::new(winit_host::WinitWindow::new(options)?);
         // SAFETY: WinitWindow retains the Arc<Window> until this Surface is retired.
-        unsafe { Self::from_host(host) }
+        let mut window = unsafe { Self::from_host(host) }?;
+        window.present_mode = present_mode;
+        Ok(window)
     }
 
     #[napi(catch_unwind)]
@@ -288,6 +335,10 @@ impl NativeWindow {
             config.format = descriptor.format;
             config.usage = usage;
             config.view_formats = descriptor.view_formats;
+            if let Some(requested) = self.present_mode {
+                config.present_mode =
+                    resolve_present_mode(requested, &caps.present_modes, config.present_mode);
+            }
             self.frame.borrow_mut().take();
             device
             .configure_surface(surface, &config)
@@ -410,6 +461,11 @@ impl NativeWindow {
     }
 
     #[napi(catch_unwind)]
+    pub fn set_fullscreen(&self, fullscreen: bool) -> Result<bool> {
+        self.with_host(|host| host.set_fullscreen(fullscreen))
+    }
+
+    #[napi(catch_unwind)]
     pub fn gamepads(&self) -> Result<String> {
         serde_json::to_string(&self.with_host(|host| Ok(host.gamepads()))?).map_err(failure)
     }
@@ -457,6 +513,7 @@ impl NativeWindow {
             surface: RefCell::new(None),
             adapter: RefCell::new(None),
             host: RefCell::new(Some(host)),
+            present_mode: None,
         };
         window.ensure_surface()?;
         Ok(window)

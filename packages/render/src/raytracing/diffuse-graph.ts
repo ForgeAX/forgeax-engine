@@ -7,13 +7,12 @@ import {
 import { err, type Result } from '@forgeax/engine-types';
 import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import type { RenderPipelineFrame, RenderPipelineTarget } from '../render-pipeline';
-import { RAY_PATH_STRIDE } from './path-tracer';
 import {
   addRayDiffuseCompositePass,
-  addRayReconstructionPasses,
+  addRayExactTransportLane,
+  addRayReflectionCompositePass,
   importRayMaterialTextures,
 } from './ray-graph-shared';
-import { addRayReflectionPasses } from './reflections-graph';
 import type { PreparedRayDiffuse } from './renderer-diffuse';
 
 /** The exact lane's targets, after it admitted the visible-surface identity. */
@@ -40,6 +39,8 @@ export interface RayDiffuseTargets {
   readonly sceneHzb?: () => Result<GraphTextureView, RenderGraphError>;
   /** The closest HZB used only by hierarchical screen tracing. */
   readonly closestHzb?: () => Result<GraphTextureView, RenderGraphError>;
+  /** Optional GPU auto-exposure state buffer (f32 linear PreExposure at offset 0). */
+  readonly autoExposureState?: GraphBuffer;
   /** Deferred split-sum response and the SSR-replaceable fallback; present when any
    * reflection consumer is admitted. Lite reflections add world specular into both. */
   readonly reflection?: {
@@ -79,16 +80,6 @@ export function addRayDiffusePasses(
       () => prepared.records,
     )
     .unwrap();
-  const rays = graph
-    .importBuffer(
-      'ray-diffuse.initial-rays',
-      { size: prepared.pixelCount * RAY_PATH_STRIDE, usage: 128 | 8 },
-      () => prepared.rays,
-    )
-    .unwrap();
-  const sample = graph
-    .importBuffer('ray-diffuse.sample', { size: 16, usage: 64 | 8 }, () => prepared.sample)
-    .unwrap();
   const view = graph
     .importBuffer(
       'ray-diffuse.view',
@@ -96,83 +87,50 @@ export function addRayDiffusePasses(
       (frame) => frame.pipelineState.viewUniformBuffer,
     )
     .unwrap();
-  const generated = graph.addComputePass('ray-diffuse.generate', {
-    accesses: [
-      { resource: target.depth, usage: 'sampled-read' },
-      { resource: target.normal.view, usage: 'sampled-read' },
-      { resource: target.identity.view, usage: 'sampled-read' },
-      { resource: records, usage: 'storage-read' },
-      { resource: view, usage: 'uniform-read' },
-      { resource: sample, usage: 'uniform-read' },
-      { resource: rays, usage: 'storage-write' },
-    ],
-    encodeDirect: (pass, _graphframe, resources) => {
-      if (prepared.fence.currentGeneration() !== prepared.generation)
-        throw new Error('stale diffuse GI graph; prepare the current scene');
-      prepared.writeSample();
-      prepared.generate
-        .record(
-          pass,
-          {
-            depth: resources.textureView(target.depth).unwrap(),
-            normal: resources.textureView(target.normal.view).unwrap(),
-            identity: resources.textureView(target.identity.view).unwrap(),
-            records: { buffer: resources.buffer(records).unwrap(), size: prepared.recordBytes },
-            view: { buffer: resources.buffer(view).unwrap(), size: VIEW_UNIFORM_BYTES },
-            sample: resources.buffer(sample).unwrap(),
-            rays: resources.buffer(rays).unwrap(),
-          },
-          prepared.pixelCount,
-        )
-        .unwrap();
-    },
-  });
-  if (!generated.ok) return generated;
   const textures = importRayMaterialTextures(graph, prepared.textures);
-  const accumulation = prepared.transport
-    .addSampleToGraph(graph, {
-      label: 'ray-diffuse.transport',
-      buffers: new Map([[prepared.rays, rays]]),
-      textures,
-      // Iteration 2 produces one independent raw sample per frame. Temporal
-      // accumulation belongs to the later reconstruction owner, never this buffer.
-      reset: true,
-    })
-    .unwrap();
   const shared = {
     records,
     recordBytes: prepared.recordBytes,
     view,
     pixelCount: prepared.pixelCount,
+    textures,
+    fence: prepared.fence,
+    generation: prepared.generation,
   };
-  let irradiance = accumulation;
-  if (prepared.reconstruction !== undefined) {
-    const reconstructed = addRayReconstructionPasses(
-      graph,
-      'ray-diffuse',
-      prepared.reconstruction,
-      accumulation,
-      shared,
-      target,
-    );
-    if (!reconstructed.ok) return reconstructed;
-    irradiance = reconstructed.value;
-  }
+  const diffuse = addRayExactTransportLane(
+    graph,
+    'ray-diffuse',
+    prepared,
+    { ...shared, staleMessage: 'stale diffuse GI graph; prepare the current scene' },
+    target,
+  );
+  if (!diffuse.ok) return diffuse;
   const composited = addRayDiffuseCompositePass(
     graph,
     'ray-diffuse.composite',
     () => prepared.composite,
     target,
-    irradiance,
+    diffuse.value.reconstructed ?? diffuse.value.raw,
     prepared.pixelCount,
   );
   if (!composited.ok || prepared.reflections === undefined || target.reflection === undefined)
     return composited;
-  return addRayReflectionPasses(
+  const reflections = prepared.reflections;
+  const specular = addRayExactTransportLane(
     graph,
-    prepared.reflections,
-    { ...shared, textures, fence: prepared.fence, generation: prepared.generation },
+    'ray-reflection',
+    reflections,
+    { ...shared, staleMessage: 'stale Lite reflections graph; prepare the current scene' },
+    target,
+  );
+  if (!specular.ok) return specular;
+  return addRayReflectionCompositePass(
+    graph,
+    'ray-reflection',
+    () => reflections.composite,
     target,
     target.reflection,
+    { accumulation: specular.value.raw, reconstructed: specular.value.reconstructed },
+    prepared.pixelCount,
   );
 }

@@ -1,8 +1,6 @@
 import os from 'node:os';
+import { defineRelationship, type EntityHandle, World } from '@forgeax/engine-ecs';
 import { describe, expect, it } from 'vitest';
-import type { EntityHandle } from '../entity-handle';
-import { defineRelationship } from '../relationship-index';
-import { World } from '../world';
 
 const SAMPLE_ROUNDS = 201;
 const WARMUP_ROUNDS = 5;

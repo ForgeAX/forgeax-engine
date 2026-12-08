@@ -163,6 +163,7 @@ export async function verifyLensEffects(
     propagateTransforms(world).unwrap();
     const receipt = renderValue(renderer.draw({ source: lease, geometryLane: 'direct' }));
     renderValue(await receipt.completed);
+    if (receipt.preparationCompleted !== undefined) renderValue(await receipt.preparationCompleted);
     completedFrames++;
     return receipt;
   };

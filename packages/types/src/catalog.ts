@@ -1,3 +1,4 @@
+import { isNonEmptyString, isNonNegInt, isRecord } from './_guards.js';
 import type {
   AssetAuthoringCapability,
   AssetPublicationEnvelope,
@@ -14,6 +15,7 @@ import type {
   TopologyDiff,
 } from './asset-producer';
 import { canonicalJson } from './canonical-json.js';
+import type { ErrorFields } from './domain-error.js';
 import { err, ok, type Result } from './result';
 
 export type {
@@ -106,12 +108,10 @@ export interface CatalogDelta {
   readonly revisions?: CatalogRevisionWindow;
 }
 
-export interface CatalogDeltaValidationError {
-  readonly code: 'catalog-delta-invalid';
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: { readonly field: string };
-}
+export type CatalogDeltaValidationError = ErrorFields<
+  'catalog-delta-invalid',
+  { readonly field: string }
+>;
 
 function catalogInvalid(field: string): Result<never, CatalogDeltaValidationError> {
   return err({
@@ -122,13 +122,15 @@ function catalogInvalid(field: string): Result<never, CatalogDeltaValidationErro
   });
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
+const opt = (value: unknown, check: (v: unknown) => boolean): boolean =>
+  value === undefined || check(value);
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
-}
+const isStr = (value: unknown): boolean => typeof value === 'string';
+
+const isOneOf =
+  <T extends string>(allowed: readonly T[]) =>
+  (value: unknown): boolean =>
+    typeof value === 'string' && (allowed as readonly string[]).includes(value);
 
 function isStringArray(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every(isNonEmptyString);
@@ -137,19 +139,16 @@ function isStringArray(value: unknown): value is readonly string[] {
 function isSubjectRef(value: unknown): boolean {
   return (
     isRecord(value) &&
-    (value.type === 'asset' || value.type === 'package' || value.type === 'resource') &&
+    isOneOf(['asset', 'package', 'resource'])(value.type) &&
     isNonEmptyString(value.id)
   );
 }
 
 function isRevision(value: unknown): value is ResourceRevision {
-  if (!isRecord(value)) return false;
-  const observedAt = value.observedAt;
   return (
+    isRecord(value) &&
     isNonEmptyString(value.digest) &&
-    typeof observedAt === 'number' &&
-    Number.isSafeInteger(observedAt) &&
-    observedAt >= 0 &&
+    isNonNegInt(value.observedAt) &&
     isNonEmptyString(value.rootId)
   );
 }
@@ -158,112 +157,70 @@ function isDiagnostic(value: unknown): value is CatalogDiagnostic {
   return (
     isRecord(value) &&
     isNonEmptyString(value.code) &&
-    (value.severity === 'info' || value.severity === 'warning' || value.severity === 'blocking') &&
-    (value.message === undefined || typeof value.message === 'string') &&
-    (value.subject === undefined || isSubjectRef(value.subject)) &&
-    (value.expected === undefined || typeof value.expected === 'string') &&
-    (value.actual === undefined || typeof value.actual === 'string') &&
-    (value.hint === undefined || typeof value.hint === 'string') &&
-    (value.authority === undefined ||
-      value.authority === 'producer' ||
-      value.authority === 'pack' ||
-      value.authority === 'catalog') &&
-    (value.evidence === undefined ||
-      (Array.isArray(value.evidence) && value.evidence.every(isSubjectRef))) &&
-    (value.recoveryIntents === undefined || isStringArray(value.recoveryIntents))
+    isOneOf(['info', 'warning', 'blocking'])(value.severity) &&
+    opt(value.message, isStr) &&
+    opt(value.subject, isSubjectRef) &&
+    opt(value.expected, isStr) &&
+    opt(value.actual, isStr) &&
+    opt(value.hint, isStr) &&
+    opt(value.authority, isOneOf(['producer', 'pack', 'catalog'])) &&
+    opt(value.evidence, (v) => Array.isArray(v) && v.every(isSubjectRef)) &&
+    opt(value.recoveryIntents, isStringArray)
   );
 }
 
 function isRevisionWindow(value: unknown): value is CatalogRevisionWindow {
-  if (!isRecord(value) || !Array.isArray(value.baseline) || !Array.isArray(value.current)) {
+  if (!isRecord(value) || !Array.isArray(value.baseline) || !Array.isArray(value.current))
     return false;
-  }
   const isPoint = (point: unknown): boolean =>
-    isRecord(point) &&
-    isNonEmptyString(point.rootId) &&
-    typeof point.revision === 'number' &&
-    Number.isSafeInteger(point.revision) &&
-    point.revision >= 0;
+    isRecord(point) && isNonEmptyString(point.rootId) && isNonNegInt(point.revision);
   return value.baseline.every(isPoint) && value.current.every(isPoint);
 }
 
 function isTopologyDiff(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  return ['preserved', 'added', 'removed', 'changedKind', 'ambiguous'].every((field) =>
-    Array.isArray(value[field]),
+  return (
+    isRecord(value) &&
+    ['preserved', 'added', 'removed', 'changedKind', 'ambiguous'].every((field) =>
+      Array.isArray(value[field]),
+    )
+  );
+}
+
+function isProvenance(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isNonEmptyString(value.provider) &&
+    isNonEmptyString(value.version) &&
+    opt(value.source, isNonEmptyString)
   );
 }
 
 function isCatalogEntry(value: unknown): value is CatalogEntry {
-  if (!isRecord(value)) return false;
-  if (
-    !isNonEmptyString(value.guid) ||
-    !isNonEmptyString(value.packageUrl) ||
-    !isNonEmptyString(value.kind) ||
-    !isNonEmptyString(value.sourcePath)
-  ) {
-    return false;
-  }
-  if (value.authoring !== undefined && !isRecord(value.authoring)) return false;
-  if (value.packageId !== undefined && !isNonEmptyString(value.packageId)) return false;
-  if (value.provenance !== undefined) {
-    if (!isRecord(value.provenance)) return false;
-    if (
-      !isNonEmptyString(value.provenance.provider) ||
-      !isNonEmptyString(value.provenance.version)
-    ) {
-      return false;
-    }
-    if (value.provenance.source !== undefined && !isNonEmptyString(value.provenance.source)) {
-      return false;
-    }
-  }
-  if (value.revision !== undefined && !isRevision(value.revision)) return false;
-  if (value.sourceKey !== undefined && !isNonEmptyString(value.sourceKey)) return false;
-  const sourceIndex = value.sourceIndex;
-  if (
-    sourceIndex !== undefined &&
-    (typeof sourceIndex !== 'number' || !Number.isSafeInteger(sourceIndex) || sourceIndex < 0)
-  )
-    return false;
-  if (value.sourceOverrides !== undefined && !isRecord(value.sourceOverrides)) return false;
-  if (
-    value.sourceOverrideDescriptors !== undefined &&
-    !Array.isArray(value.sourceOverrideDescriptors)
-  ) {
-    return false;
-  }
-  if (value.relations !== undefined && !Array.isArray(value.relations)) return false;
-  if (
-    value.diagnostics !== undefined &&
-    (!Array.isArray(value.diagnostics) || !value.diagnostics.every(isDiagnostic))
-  )
-    return false;
-  if (value.name !== undefined && !isNonEmptyString(value.name)) return false;
-  if (value.cookReceiptUrl !== undefined && !isNonEmptyString(value.cookReceiptUrl)) return false;
-  if (value.refs !== undefined && !isStringArray(value.refs)) return false;
-  if (
-    value.subject !== undefined &&
-    value.subject !== 'internal-asset' &&
-    value.subject !== 'imported-output'
-  ) {
-    return false;
-  }
-  if (
-    value.execution !== undefined &&
-    value.execution !== 'direct' &&
-    value.execution !== 'cooked'
-  ) {
-    return false;
-  }
-  if (
-    value.lifecycle !== undefined &&
-    !['missing', 'cooking', 'current', 'stale', 'failed'].includes(value.lifecycle as string)
-  ) {
-    return false;
-  }
-  if (value.projection !== undefined && !isRecord(value.projection)) return false;
-  return value.publication === undefined || isRecord(value.publication);
+  return (
+    isRecord(value) &&
+    isNonEmptyString(value.guid) &&
+    isNonEmptyString(value.packageUrl) &&
+    isNonEmptyString(value.kind) &&
+    isNonEmptyString(value.sourcePath) &&
+    opt(value.authoring, isRecord) &&
+    opt(value.packageId, isNonEmptyString) &&
+    opt(value.provenance, isProvenance) &&
+    opt(value.revision, isRevision) &&
+    opt(value.sourceKey, isNonEmptyString) &&
+    opt(value.sourceIndex, isNonNegInt) &&
+    opt(value.sourceOverrides, isRecord) &&
+    opt(value.sourceOverrideDescriptors, Array.isArray) &&
+    opt(value.relations, Array.isArray) &&
+    opt(value.diagnostics, (v) => Array.isArray(v) && v.every(isDiagnostic)) &&
+    opt(value.name, isNonEmptyString) &&
+    opt(value.cookReceiptUrl, isNonEmptyString) &&
+    opt(value.refs, isStringArray) &&
+    opt(value.subject, isOneOf(['internal-asset', 'imported-output'])) &&
+    opt(value.execution, isOneOf(['direct', 'cooked'])) &&
+    opt(value.lifecycle, isOneOf(['missing', 'cooking', 'current', 'stale', 'failed'])) &&
+    opt(value.projection, isRecord) &&
+    opt(value.publication, isRecord)
+  );
 }
 
 export function validateCatalogDelta(
@@ -275,42 +232,22 @@ export function validateCatalogDelta(
   if (!Array.isArray(value.removed)) return catalogInvalid('removed');
   if (!value.added.every(isCatalogEntry)) return catalogInvalid('added.entry');
   if (!value.changed.every(isCatalogEntry)) return catalogInvalid('changed.entry');
-  if (!value.removed.every((guid): guid is string => typeof guid === 'string' && guid.length > 0)) {
-    return catalogInvalid('removed.guid');
-  }
+  if (!value.removed.every(isNonEmptyString)) return catalogInvalid('removed.guid');
   const generation = value.generation;
   if (
-    (value.scopeId !== undefined && !isNonEmptyString(value.scopeId)) ||
-    (generation !== undefined &&
-      (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1))
-  ) {
+    !opt(value.scopeId, isNonEmptyString) ||
+    !opt(generation, (g) => isNonNegInt(g) && (g as number) >= 1)
+  )
     return catalogInvalid('scope');
-  }
-  if ((value.scopeId === undefined) !== (value.generation === undefined)) {
+  if ((value.scopeId === undefined) !== (generation === undefined))
     return catalogInvalid('scope.generation');
-  }
-  if (
-    value.authority !== undefined &&
-    value.authority !== 'authoritative' &&
-    value.authority !== 'degraded'
-  ) {
+  if (!opt(value.authority, isOneOf(['authoritative', 'degraded'])))
     return catalogInvalid('authority');
-  }
-  if (
-    value.diagnostics !== undefined &&
-    (!Array.isArray(value.diagnostics) || !value.diagnostics.every(isDiagnostic))
-  ) {
+  if (!opt(value.diagnostics, (v) => Array.isArray(v) && v.every(isDiagnostic)))
     return catalogInvalid('diagnostics');
-  }
-  if (value.revisions !== undefined && !isRevisionWindow(value.revisions)) {
-    return catalogInvalid('revisions');
-  }
-  if (
-    value.topology !== undefined &&
-    (!Array.isArray(value.topology) || !value.topology.every(isTopologyDiff))
-  ) {
+  if (!opt(value.revisions, isRevisionWindow)) return catalogInvalid('revisions');
+  if (!opt(value.topology, (v) => Array.isArray(v) && v.every(isTopologyDiff)))
     return catalogInvalid('topology');
-  }
   const identityKeys = [...value.added, ...value.changed].map((entry) => entry.guid.toLowerCase());
   if (new Set(identityKeys).size !== identityKeys.length) return catalogInvalid('duplicate.guid');
   const removedKeys = value.removed.map((guid) => guid.toLowerCase());

@@ -1,21 +1,58 @@
+export { loadModelingKernel } from '@forgeax/modeling-kernel';
 export type { Affine, Angles } from './affine';
 export type { ArrayOptions } from './array';
 export {
+  ASSET_OUTPUT_PROFILES,
+  type AssetBudgetCode,
+  type AssetMaterialUv,
+  type AssetOutputProfile,
+  type AssetOutputProfileId,
+  type AssetPart,
+  type AssetStats,
+  type AssetStatsOptions,
+  assetStats,
+  checkAssetBudget,
+} from './asset-budget';
+export {
+  type AnalyticOptions,
+  type AtlasBleedReport,
+  type AtlasGrid,
+  atlasBleedReport,
   BAKE_COOK_KIND,
+  type BakeCageGroupPlan,
+  type BakeCageOptions,
+  type BakeCagePlan,
+  type BakeCageStrayPart,
   type BakeCookInput,
   type BakeCookSource,
+  type BakeCorrespondence,
+  type BakeCorrespondOptions,
+  type BakeEvalOptions,
   type BakeExecutor,
   type BakeFailure,
+  type BakeLowpolyOptions,
+  type BakeLowpolyResult,
   type BakeOptions,
   type BakeResult,
   type BakeSettings,
   type BakeSourceOptions,
   type BakeTarget,
+  bakeCorrespond,
+  bakeCorrespondWithGpu,
+  bakeLowpoly,
+  bakeLowpolyWithGpu,
   bakeMaps,
   bakeMapsParallel,
   bakeMapsWithGpu,
   bakeSources,
   createBakeCooker,
+  type DilateAtlasOptions,
+  type DilateAtlasResult,
+  dilateAtlas,
+  dilateAtlasWithGpu,
+  evaluateBakeMaps,
+  evaluateBakeMapsWithGpu,
+  resolveBakeCages,
 } from './bake';
 export { BAKE_CHECKS, type BakeCheck, type BakeValidateOptions } from './bake-checks';
 export type { BevelOptions } from './bevel';
@@ -26,6 +63,7 @@ export {
   type SurfaceBlend,
   type SurfaceCorner,
 } from './blend';
+export * from './bom';
 export type { BooleanOptions } from './boolean';
 export {
   type CaptureOptions,
@@ -55,6 +93,12 @@ export {
 export { jobTriangles, TS_BACKEND_IDENTITY, tsBackend } from './compute/boolean-ts';
 export { type NearestPoint, type RayHit, TriangleBvh } from './compute/bvh';
 export type {
+  AnalyticFallback,
+  AnalyticMap,
+  AnalyticPatch,
+  AnalyticVerify,
+  BakeAnalyticParams,
+  BakeAnalyticReport,
   BakeBounds,
   BakeCage,
   BakeClipCluster,
@@ -64,6 +108,7 @@ export type {
   BakeJobNormals,
   BakeJobParams,
   BakeMapKind,
+  BakeMissCluster,
   BakeProvenance,
   BakeSlot,
   BakeStrayCluster,
@@ -118,6 +163,10 @@ export {
   type UvPinRule,
   type UvPlacement,
   type UvRefineStatus,
+  type UvStraightenIsland,
+  type UvStraightenJobParams,
+  type UvStraightenProvenance,
+  type UvStraightenStatus,
   type UvUnwrapJobParams,
   type VoxelJobParams,
   type VoxelOperation,
@@ -136,6 +185,7 @@ export {
   TripletList,
 } from './compute/sparse';
 export { tsSubdivideBackend } from './compute/subdivide-ts';
+export { mipChainWithGpu, packTextureWithGpuMips } from './compute/texture-webgpu';
 export { tsUvBackend } from './compute/uv-backend';
 export { measureUv, type UvMeasurement } from './compute/uv-ts';
 export { decodeSdf, encodeSdf, type SdfData } from './compute/voxel-ts';
@@ -170,24 +220,25 @@ export {
   type PinRule,
 } from './deform-solve';
 export {
-  OVERLAY_KINDS,
-  type Overlay,
-  type OverlayKind,
-  type OverlayLegendEntry,
-  overlayMesh,
-  projectOverlay,
-} from './diagnostics';
+  DELIVERY_ERROR_HINTS,
+  type DeliverBake,
+  type DeliveredAsset,
+  type DeliverOptions,
+  type DeliveryAttempt,
+  type DeliveryBakeReport,
+  type DeliveryError,
+  type DeliveryErrorCode,
+  type DeliveryPart,
+  type DeliveryReport,
+  type DeliverySource,
+  type DeliveryStep,
+  type DeliveryStepReport,
+  deliverAsset,
+} from './deliver';
+export * from './diagnostics';
+export * from './diff';
 export {
-  type Delta,
-  type DiffElement,
-  type DiffOptions,
-  diffMeshes,
-  type MeshDiff,
-  type MeshDifference,
-  type MeshDiffReason,
-  type ProvenanceDiff,
-} from './diff';
-export {
+  type ApplyDraftOptions,
   type DraftClass,
   type DraftFace,
   type DraftOptions,
@@ -242,20 +293,15 @@ export {
   silhouetteIoU,
 } from './drawing-check';
 export { explodeDrawing, meshViewEdges } from './drawing-explode';
+export * from './drawing-export';
+export * from './drawing-hlr';
 export {
-  drawingDxf,
-  drawingSvg,
-  type SheetOptions,
-  type SheetSize,
-  type SheetSpec,
-  type SheetTitle,
-} from './drawing-export';
-export {
-  HLR_CREASE_ANGLE,
-  HLR_WORK_LIMIT,
-  meshViewLines,
-  type ViewLinesOptions,
-} from './drawing-hlr';
+  drawingPng,
+  drawingRaster,
+  RASTER_PIXEL_LIMIT,
+  type RasterImage,
+  type RasterOptions,
+} from './drawing-raster';
 export { drawingTable, type TableSource } from './drawing-table';
 export {
   checkEdgeFlow,
@@ -273,19 +319,23 @@ export {
   type ModelingErrorDetail,
   type ModelingSite,
 } from './errors';
-export type { ExportTopology } from './export-topology';
 export type { Falloff, FalloffCurve, FalloffDistance } from './falloff';
 export {
   type ClipReport,
+  EDGE_KIND,
   type ExportOptions,
   type ExportReport,
   type ExportResult,
+  type ExportSidecar,
+  edgeKinds,
   exportMesh,
   type NormalMode,
 } from './finish';
+export * from './font';
 export { decodeSnapshot, encodeSnapshot, FXEM_VERSION } from './fxem';
 export { type Axis, meshVolume, type SignedAxis, type Tuple3 } from './geom';
 export { type HighlightLine, type HighlightOptions, highlightLines } from './highlight-lines';
+export type { HoleCutOptions, HoleKind } from './hole';
 export type {
   ConnectivityOptions,
   ConnectivityPose,
@@ -293,6 +343,7 @@ export type {
   DesignedContact,
   FitCheck,
   FloatingPart,
+  InterferenceBasis,
   InterferenceOptions,
   InterferencePair,
   InterferenceReason,
@@ -344,6 +395,7 @@ export {
   type TextureReference,
   type TextureSink,
   type TireOptions,
+  type WovenClothOptions,
 } from './materials';
 export {
   CORNER_CHANNEL_DIMENSIONS,
@@ -352,8 +404,13 @@ export {
   EDGE_SHARP,
   EditMesh,
   FACE_EDGE_ROUND,
+  FACE_FLOAT,
   FACE_MIRRORED,
+  FACE_SURFACE_TRIM,
   NONE,
+  PART_ROLES,
+  type PartRole,
+  partRole,
 } from './mesh';
 export {
   type AssetsJob,
@@ -362,6 +419,7 @@ export {
   assetsJobSources,
   buildMeshJobSet,
   createMeshJobCooker,
+  type JsonValue as MeshJobFingerprint,
   MESH_JOB_COOK_KIND,
   type MeshJob,
   type MeshJobCookInput,
@@ -380,12 +438,22 @@ export {
   type MeshQualityReport,
   meshQuality,
 } from './mesh-quality';
+export * from './mesh-store';
+export {
+  createEditMeshStore,
+  kernelErrorToModelingError,
+  RustEditMeshStore,
+  syncRustToTs,
+  syncTsToRust,
+} from './mesh-store-rust';
+export type { ExportTopology } from './mesh-topology';
 export {
   type Checkpoint,
   type ExtrudeContourOptions,
   type FinishOptions,
   InvariantError,
   type JournalEntry,
+  type MaterialFinishOptions,
   Model,
   type ModelDiagnostics,
   type ModelInspection,
@@ -409,9 +477,16 @@ export {
   type Parametrization,
   type SurfaceCurvature,
 } from './nurbs';
-export type { FitSurfaceOptions, FitSurfaceResult } from './nurbs-fit';
+export type { FairSurfaceOptions, FitSurfaceOptions, FitSurfaceResult } from './nurbs-fit';
 export type { MatchLevel, MatchOptions, MatchResult } from './nurbs-match';
+export type { OffsetSurfaceOptions, OffsetSurfaceResult } from './nurbs-offset';
 export type { ExtendOptions, SurfaceDirection } from './nurbs-surface';
+export type {
+  BirailOptions,
+  BirailResult,
+  RailSweepOptions,
+  RailSweepResult,
+} from './nurbs-sweep';
 export type {
   OpDiagnostic,
   ProjectionMode,
@@ -421,7 +496,16 @@ export type {
   RepairSite,
   RoleCounts,
 } from './ops';
+export { REGION_MODES } from './ops';
 export type { PanelLineOptions, PanelProfile } from './panel';
+export {
+  type BakeGroupsOptions,
+  type IdMap,
+  type IdMapGroup,
+  type IdMapOptions,
+  idMap,
+  type PartGroup,
+} from './part-groups';
 export type { PathExtrudeOptions } from './path-extrude';
 export type { PipeBendOptions } from './pipe-bend';
 export type { PipeNetworkOptions } from './pipe-network';
@@ -441,24 +525,8 @@ export type {
   TorusOptions,
 } from './primitives';
 export * from './recipes';
-export {
-  type RegenFinding,
-  type RegenOptions,
-  type RegenReason,
-  type RegenReport,
-  type RegenRun,
-  regen,
-} from './regen';
-export {
-  type OffsetOptions,
-  type Region2,
-  type RegionInput,
-  type RegionOptions,
-  type RegionResult,
-  region2d,
-  type Shape2,
-  toRegion,
-} from './region2d';
+export * from './regen';
+export * from './region2d';
 export type {
   PreserveLevel,
   PreserveOptions,
@@ -521,20 +589,56 @@ export type {
   UnroutableMount,
 } from './rig-hardware';
 export type { LoopClosure, LoopSpec } from './rig-loops';
+export type {
+  RigLeader,
+  RigManifest,
+  RigManifestIssue,
+  RigManifestIssueCode,
+  RigManifestJoint,
+  RigManifestPart,
+  RigPose,
+  RigPoseClamp,
+  RigPoseError,
+  RigPoseErrorCode,
+  RigPoseOptions,
+  RigPoseValue,
+  RigQuat,
+  RigRange,
+  RigSphericalLimits,
+  RigStopEnd,
+  RigTransform,
+} from './rig-manifest';
+export {
+  poseRigManifest,
+  RIG_MANIFEST_HINT,
+  RIG_MANIFEST_SCHEMA,
+  RIG_POSE_ERROR_HINTS,
+  readRigManifest,
+  rigManifestJson,
+} from './rig-manifest';
+export * from './scene-manifest';
+export * from './seam-visibility';
 export {
   type Cardinality,
   type Domain,
+  decodeSelectorAst,
   type EdgeSelector,
   edgeSel,
+  encodeSelectorAst,
+  evaluateSelectorAst,
   type FaceSelector,
   faceSel,
   type HitRule,
   type Inclusion,
+  isPureSelectorAst,
   Selector,
+  type SelectorAst,
   type SelectorUse,
   sel,
   type VertSelector,
 } from './selectors';
+export { type SheetBend, type SheetMetalSpec, sheet } from './sheet';
+export * from './sheet-forming';
 export type { ShellDirection, ShellFlange, ShellOptions } from './shell';
 export { SHELL_WALL_ROLES } from './shell';
 export {
@@ -557,16 +661,8 @@ export {
   type ShutLineStatus,
   type ShutLineZone,
 } from './shut-lines';
-export {
-  jointTreeOfPaths,
-  reduceSkinForLod,
-  type SkinLodInput,
-  type SkinLodMerge,
-  type SkinLodOptions,
-  type SkinLodReport,
-  type SkinLodResult,
-  type SkinLodSkeleton,
-} from './skin-lod';
+export * from './sketch';
+export * from './skin-lod';
 export type { SoftOptions } from './soft';
 export type { SpherizeOptions } from './spherize';
 export {
@@ -574,6 +670,7 @@ export {
   type GrooveOptions,
   type HoleOptions,
   type KnurlOptions,
+  type OutlineStampOptions,
   type PerforationOptions,
   type RivetOptions,
   type SlotOptions,
@@ -613,7 +710,15 @@ export {
   type ZebraOptions,
   zebraStripes,
 } from './surface-analysis';
+export {
+  SURFACE_CHECKS,
+  type SurfaceChannel,
+  type SurfaceCheck,
+  type SurfaceContract,
+} from './surface-contract';
+export * from './surface-deviation';
 export type { FillBoundary, FillResidual } from './surface-fill';
+export * from './surface-kernel';
 export {
   type Continuity,
   type ContinuityEdge,
@@ -641,20 +746,7 @@ export {
   type Worst,
 } from './surface-quality';
 export type { LoftMatch, LoftOptions, SweepOptions } from './sweep';
-export {
-  type FacePick,
-  jaccard,
-  liftedFaceTriangles,
-  type PickBox,
-  type PickRay,
-  pickFaces,
-  type SelectorSynthesis,
-  type SynthesisAtom,
-  type SynthesisAtomKind,
-  type SynthesisOptions,
-  synthesizeSelector,
-  transferSelection,
-} from './synthesize';
+export * from './synthesize';
 export { TEXT_CHARACTERS, type TextOptions, textRegion, textStrokes } from './text';
 export {
   coverage,
@@ -669,6 +761,7 @@ export {
   mipChain,
   normalFromHeight,
   normalTexture,
+  packFloat32Texture,
   type Rgba,
   type StudioEnvironmentOptions,
   studioEnvironment,
@@ -678,6 +771,7 @@ export {
 } from './texture';
 export type { ThinHoleOptions, ThinHolePlan, ThinHoleReport } from './thin-hole';
 export { thinHole, thinHoleCheck } from './thin-hole';
+export { type ThreadDesignation, type ThreadFamily, type ThreadSpec, threads } from './threads';
 export {
   bakeTrimSheet,
   TRIM_MAP_KINDS,
@@ -712,6 +806,7 @@ export {
   type PackOptions,
   paddingTexels,
   type SeamSource,
+  type StraightenOptions,
   type SwatchUvOptions,
   type TrimFit,
   type TrimUvOptions,
@@ -720,6 +815,20 @@ export {
   type UvChannel,
   type UvPadding,
 } from './uv';
+export {
+  CHANNEL_OPS,
+  type ChannelOp,
+  type ChannelOptions,
+  type LightmapOptions,
+} from './uv-channel';
+export { uvOverlapPairs } from './uv-overlap';
+export { type FromPatchOptions, PATCH_UV_MODES, type PatchUvMode } from './uv-patch';
+export {
+  type UvCheckerOptions,
+  type UvHeatmapOptions,
+  uvCheckerTexture,
+  uvHeatmapTexture,
+} from './uv-textures';
 export {
   type ValidateOptions,
   type ValidationCode,
@@ -737,6 +846,14 @@ export {
   toView,
   type ViewFrame,
 } from './views';
+export {
+  type PartVisibility,
+  VISIBILITY_FINDINGS,
+  type VisibilityAudit,
+  type VisibilityFinding,
+  type VisibilityFindingCode,
+  type VisibilityOptions,
+} from './visibility-audit';
 export {
   SdfGrid,
   type VoxelFillOptions,

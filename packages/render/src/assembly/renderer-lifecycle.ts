@@ -121,8 +121,7 @@ export function createRecoveryContinuation(
       }
       return true;
     },
-    abandon: (now) => {
-      if (!deadline.isValid('cleanup', now)) valid = false;
+    abandon: (_now) => {
       valid = false;
     },
     cleanupOnce: () => {
@@ -150,14 +149,10 @@ export function createSingleFlight<T>(factory: () => Promise<T>): SingleFlight<T
         promise = Promise.reject(cause);
       }
       active = promise;
-      promise.then(
-        () => {
-          if (active === promise) active = undefined;
-        },
-        () => {
-          if (active === promise) active = undefined;
-        },
-      );
+      const clear = () => {
+        if (active === promise) active = undefined;
+      };
+      promise.then(clear, clear);
       return promise;
     },
     inFlight: () => active,

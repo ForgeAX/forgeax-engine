@@ -33,6 +33,7 @@ it.each([
   const host = renderValue(
     await constructRuntimeRendererHost(canvas, {
       rhi: recorder.backend.rhi,
+      surfaceAlphaMode: 'premultiplied',
       // Functional pixel/picking/replay checks do not consume GPU timestamps.
       ...(measurePerformance ? { gpuPassTiming: {} } : {}),
     }),

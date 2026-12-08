@@ -147,49 +147,27 @@ export interface MeshMaterialBindingSummary {
 // Qualification belongs to the detached producer factory, never to shallow freezing.
 const capturedResidencies = new WeakSet<MeshMaterialBindingResidency>();
 
-function captureSampler(
-  sampler: MeshMaterialBindingSamplerObservation,
-): MeshMaterialBindingSamplerObservation {
-  return Object.freeze({ ...sampler });
-}
-function captureTexture(
-  texture: MeshMaterialBindingTextureObservation,
-): MeshMaterialBindingTextureObservation {
-  return Object.freeze({ ...texture });
-}
+const freezeShallow = <T extends object>(value: T): T => Object.freeze({ ...value });
 
 function captureResidency(
   value: MeshMaterialBindingResidency,
   producer: boolean,
 ): MeshMaterialBindingResidency {
+  const freezeList = <T extends object>(list: readonly T[]): readonly T[] =>
+    Object.freeze(
+      producer ? (Array.prototype.map.call(list, freezeShallow) as T[]) : list.map(freezeShallow),
+    );
+  const failure = value.preparationFailure;
   return Object.freeze({
     ...value,
-    samplers: Object.freeze(
-      producer
-        ? (Array.prototype.map.call(
-            value.samplers,
-            captureSampler,
-          ) as MeshMaterialBindingSamplerObservation[])
-        : value.samplers.map(captureSampler),
-    ),
-    textures: Object.freeze(
-      producer
-        ? (Array.prototype.map.call(
-            value.textures,
-            captureTexture,
-          ) as MeshMaterialBindingTextureObservation[])
-        : value.textures.map(captureTexture),
-    ),
-    ...(value.preparationFailure === undefined
+    samplers: freezeList(value.samplers),
+    textures: freezeList(value.textures),
+    ...(failure === undefined
       ? {}
       : {
           preparationFailure: Object.freeze({
-            ...value.preparationFailure,
-            ...(value.preparationFailure.detail === undefined
-              ? {}
-              : {
-                  detail: Object.freeze({ ...value.preparationFailure.detail }),
-                }),
+            ...failure,
+            ...(failure.detail === undefined ? {} : { detail: freezeShallow(failure.detail) }),
           }),
         }),
   });
@@ -216,18 +194,11 @@ const EMPTY_RESIDENCY: MeshMaterialBindingResidency = publishMeshMaterialBinding
  * name, or authoring field. Slot cardinality is normalized so aggregation is
  * deterministic even while a preparation candidate is incomplete.
  */
-export function projectMeshMaterialBindingObservation(input: {
-  readonly waterFoamInputs?: readonly (
-    | import('./water/foam-inspection').WaterFoamDrawInspection
-    | undefined
-  )[];
-  readonly worldId: number;
-  readonly worldIdentity?: string;
-  readonly entityKey: number;
-  readonly bindings: readonly ResolvedMeshMaterialBinding[];
-  readonly diagnostics: readonly MeshMaterialBindingDiagnostic[];
-  readonly residency?: readonly MeshMaterialBindingResidency[];
-}): MeshMaterialBindingObservation {
+export function projectMeshMaterialBindingObservation(
+  input: Omit<MeshMaterialBindingObservation, 'residency'> & {
+    readonly residency?: readonly MeshMaterialBindingResidency[];
+  },
+): MeshMaterialBindingObservation {
   const residency = input.bindings.map((_, index) => {
     const value = input.residency?.[index] ?? EMPTY_RESIDENCY;
     return capturedResidencies.has(value) ? value : captureResidency(value, false);
@@ -249,32 +220,17 @@ export function projectMeshMaterialBindingObservation(input: {
 export function summarizeMeshMaterialBindings(
   observations: readonly MeshMaterialBindingObservation[],
 ): MeshMaterialBindingSummary {
-  let ready = 0;
-  let pending = 0;
-  let failed = 0;
-  let lastKnownGood = 0;
+  const counts = { ready: 0, pending: 0, failed: 0, 'last-known-good': 0 };
   let textureCount = 0;
   let samplerCount = 0;
   for (const observation of observations) {
     for (const residency of observation.residency) {
-      switch (residency.readiness) {
-        case 'ready':
-          ready += 1;
-          break;
-        case 'pending':
-          pending += 1;
-          break;
-        case 'failed':
-          failed += 1;
-          break;
-        case 'last-known-good':
-          lastKnownGood += 1;
-          break;
-      }
+      counts[residency.readiness] += 1;
       textureCount += residency.textures.length;
       samplerCount += residency.samplers.length;
     }
   }
+  const { ready, pending, failed, 'last-known-good': lastKnownGood } = counts;
   return {
     total: ready + pending + failed + lastKnownGood,
     ready,

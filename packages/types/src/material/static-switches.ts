@@ -10,6 +10,12 @@ export const MATERIAL_STATIC_SWITCH_NAMES = [
   'anisotropy',
   'iridescence',
   'diffuseTransmission',
+  'twoSidedFoliage',
+  'cloth',
+  'hair',
+  'eye',
+  'subsurface',
+  'preintegratedSkin',
   'transmission',
   'subsurfaceDiffusion',
   'alphaClipping',
@@ -51,13 +57,18 @@ export const MATERIAL_STATIC_SWITCH_NAMES = [
 export type MaterialStaticSwitchName = (typeof MATERIAL_STATIC_SWITCH_NAMES)[number];
 export type MaterialStaticSwitches = Readonly<Partial<Record<MaterialStaticSwitchName, boolean>>>;
 
-/** Optional physical layers are compiled only after an explicit author opt-in. */
+/**
+ * Optional physical layers are compiled only after an explicit author opt-in.
+ * Diffuse transmission is not optional code: every Standard root evaluates its
+ * scalar lobe behind a factor branch on Forward and Deferred (Two-Sided
+ * Foliage G-buffer data), so authored values are kept unless an author sets
+ * `diffuseTransmission: false`.
+ */
 export const STANDARD_OPTIONAL_LAYER_SWITCHES = {
   clearcoat: false,
   sheen: false,
   anisotropy: false,
   iridescence: false,
-  diffuseTransmission: false,
 } as const satisfies MaterialStaticSwitches;
 
 const STANDARD_ROOT_MODULES = new Set([
@@ -80,26 +91,19 @@ export function standardMaterialStaticSwitches(
   return { ...STANDARD_OPTIONAL_LAYER_SWITCHES, ...authored };
 }
 
-/** Authored declarations survive; the selected graph derives the compiled ABI. */
-export function standardMaterialParameterEnabled(
-  parameter: { readonly name: string; readonly type: string },
-  switches: MaterialStaticSwitches | undefined,
-): boolean {
-  if (switches === undefined) return true;
-  const { name, type } = parameter;
-  const texture = type === 'texture' || type.startsWith('texture');
-  if (texture && switches.textures === false) return false;
-  for (const feature of [
-    'clearcoat',
-    'sheen',
-    'anisotropy',
-    'iridescence',
-    'diffuseTransmission',
-  ] as const) {
-    if (switches[feature] === false && name.startsWith(feature)) return false;
-  }
-  if (
-    switches.transmission === false &&
+const DISABLE_BY_PREFIX: readonly (readonly [MaterialStaticSwitchName, string])[] = [
+  ['clearcoat', 'clearcoat'],
+  ['sheen', 'sheen'],
+  ['anisotropy', 'anisotropy'],
+  ['iridescence', 'iridescence'],
+  ['diffuseTransmission', 'diffuseTransmission'],
+  ['displacement', 'displacement'],
+  ['triplanarProjection', 'triplanar'],
+];
+
+const DISABLE_BY_NAMES: readonly (readonly [MaterialStaticSwitchName, readonly string[]])[] = [
+  [
+    'transmission',
     [
       'transmission',
       'transmissionTexture',
@@ -107,26 +111,50 @@ export function standardMaterialParameterEnabled(
       'thicknessTexture',
       'attenuationColor',
       'attenuationDistance',
-    ].includes(name)
-  )
+    ],
+  ],
+  ['normalMapping', ['normalTexture', 'bumpTexture', 'clearcoatNormalTexture']],
+  ['subsurfaceDiffusion', ['profileShapeMm', 'scatterMask']],
+  ['alphaClipping', ['alphaCutoff']],
+  ['alphaHash', ['alphaHash']],
+  ['objectSpaceNormal', ['normalMapSpace']],
+  ['directMultiscattering', ['directMultiscatteringLut']],
+  ['waterNormalTexture', ['waterNormalTexture']],
+  ['waterOceanFoam', ['waterVolumeNoiseTexture']],
+  ['waterFoam', ['waterVolumeNoiseTexture', 'waterFoamTexture', 'waterFoamNormalTexture']],
+  ['waterFlowmap', ['waterFlowTexture', 'waterFlowNormalTexture', 'waterNoiseTexture']],
+];
+
+const REQUIRE_TRUE_NAMES: readonly (readonly [MaterialStaticSwitchName, readonly string[]])[] = [
+  [
+    'waterShallowSimulation',
+    [
+      'waterShallowGridTexture',
+      'waterShallowNormalTexture',
+      'waterShallowFoamTexture',
+      'waterShallowMappingTexture',
+    ],
+  ],
+  ['waterOceanPatch', ['waterOceanPatchTexture']],
+  ['waterVisualNormalDetail', ['NormalDetailTex']],
+];
+
+/** Authored declarations survive; the selected graph derives the compiled ABI. */
+export function standardMaterialParameterEnabled(
+  parameter: { readonly name: string; readonly type: string },
+  switches: MaterialStaticSwitches | undefined,
+): boolean {
+  if (switches === undefined) return true;
+  const { name, type } = parameter;
+  if ((type === 'texture' || type.startsWith('texture')) && switches.textures === false)
     return false;
-  if (
-    switches.normalMapping === false &&
-    ['normalTexture', 'bumpTexture', 'clearcoatNormalTexture'].includes(name)
-  )
+  if (DISABLE_BY_PREFIX.some(([sw, prefix]) => switches[sw] === false && name.startsWith(prefix)))
     return false;
-  if (switches.displacement === false && name.startsWith('displacement')) return false;
-  if (
-    switches.subsurfaceDiffusion === false &&
-    ['subsurfaceRadius', 'subsurfaceWeight'].includes(name)
-  )
+  if (DISABLE_BY_NAMES.some(([sw, names]) => switches[sw] === false && names.includes(name)))
     return false;
-  if (switches.alphaClipping === false && name === 'alphaCutoff') return false;
-  if (switches.alphaHash === false && name === 'alphaHash') return false;
-  if (switches.triplanarProjection === false && name.startsWith('triplanar')) return false;
-  if (switches.objectSpaceNormal === false && name === 'normalMapSpace') return false;
-  if (switches.directMultiscattering === false && name === 'directMultiscatteringLut') return false;
-  return standardWaterParameterEnabled(name, switches);
+  if (REQUIRE_TRUE_NAMES.some(([sw, names]) => switches[sw] !== true && names.includes(name)))
+    return false;
+  return true;
 }
 
 /** Validate the closed author vocabulary at source and publication boundaries. */
@@ -209,33 +237,4 @@ export function selectMaterialStaticContract(
     if (active.has(name)) values[name] = value;
   }
   return { ...asset, staticSwitches: switches, parameters, values };
-}
-
-function standardWaterParameterEnabled(name: string, switches: MaterialStaticSwitches): boolean {
-  if (switches.waterNormalTexture === false && name === 'waterNormalTexture') return false;
-  if (
-    (switches.waterOceanFoam === false || switches.waterFoam === false) &&
-    name === 'waterVolumeNoiseTexture'
-  )
-    return false;
-  if (
-    switches.waterShallowSimulation !== true &&
-    [
-      'waterShallowGridTexture',
-      'waterShallowNormalTexture',
-      'waterShallowFoamTexture',
-      'waterShallowMappingTexture',
-    ].includes(name)
-  )
-    return false;
-  if (switches.waterOceanPatch !== true && name === 'waterOceanPatchTexture') return false;
-  if (switches.waterVisualNormalDetail !== true && name === 'NormalDetailTex') return false;
-  if (
-    switches.waterFlowmap === false &&
-    ['waterFlowTexture', 'waterFlowNormalTexture', 'waterNoiseTexture'].includes(name)
-  )
-    return false;
-  if (switches.waterFoam === false && ['waterFoamTexture', 'waterFoamNormalTexture'].includes(name))
-    return false;
-  return true;
 }

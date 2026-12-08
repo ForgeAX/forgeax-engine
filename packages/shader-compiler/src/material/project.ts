@@ -1,4 +1,3 @@
-import { isStandardRootModule } from '@forgeax/engine-pack';
 import type {
   MaterialAsset,
   MaterialError,
@@ -7,14 +6,13 @@ import type {
 } from '@forgeax/engine-types';
 import {
   createMaterialError,
-  deriveStandardLayerPlan,
   err,
-  isMaterialPhysicalContractError,
   ok,
   type Result,
   type StandardLayerPlan,
   selectMaterialStaticContract,
 } from '@forgeax/engine-types';
+import { deriveStandardLayerPlanOrError } from './lower-standard-contract.js';
 import type { MaterialVariantContext } from './variant-context.js';
 
 export interface MaterialProjectionContext {
@@ -58,21 +56,12 @@ export function projectMaterial(
   context: MaterialProjectionContext,
 ): Result<MaterialProjection, MaterialError> {
   material = selectMaterialStaticContract(material);
-  let layerPlan: StandardLayerPlan;
-  try {
-    const standard = material.passes?.some((pass) => isStandardRootModule(pass.program.module));
-    layerPlan = deriveStandardLayerPlan(
-      standard ? (material.parameters ?? []) : [],
-      standard ? material.passes : undefined,
-    );
-  } catch (error) {
-    if (isMaterialPhysicalContractError(error)) {
-      return err(
-        createMaterialError('material-physical-contract-invalid', error.detail, error.message),
-      );
-    }
-    throw error;
-  }
+  const layerPlanResult = deriveStandardLayerPlanOrError(
+    material.parameters ?? [],
+    material.passes,
+  );
+  if (!layerPlanResult.ok) return layerPlanResult;
+  const layerPlan = layerPlanResult.value;
   const values = material.values ?? {};
   const runtimeValues: Record<string, MaterialValue> = {};
   for (const [name, value] of Object.entries(values)) {

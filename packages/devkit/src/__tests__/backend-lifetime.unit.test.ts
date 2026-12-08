@@ -16,28 +16,37 @@ async function directory() {
   return root;
 }
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 function watcherTicks() {
   const nativeTimeout = globalThis.setTimeout;
-  let pending: (() => void) | undefined;
+  let nextTick = deferred<() => void>();
+  let admissionWait: ReturnType<typeof deferred<void>> | undefined;
   const scheduled = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
     callback: (...args: unknown[]) => void,
     ms?: number,
     ...args: unknown[]
   ) => {
+    if (ms === 25) admissionWait?.resolve();
     if (ms !== 20) return nativeTimeout(callback, ms, ...args);
-    pending = () => callback(...args);
+    nextTick.resolve(() => callback(...args));
     return nativeTimeout(() => {}, 0);
   }) as typeof setTimeout);
   cleanup.push(() => scheduled.mockRestore());
-  const settled = () => vi.waitFor(() => expect(pending).toBeTypeOf('function'));
   return {
-    settled,
-    waits: () => scheduled.mock.calls.filter(([, ms]) => ms === 25).length,
+    settled: () => nextTick.promise,
+    nextAdmissionWait() {
+      admissionWait = deferred<void>();
+      return admissionWait.promise;
+    },
     async run() {
-      await settled();
-      const callback = pending;
-      if (!callback) throw new Error('The watcher did not schedule its next check.');
-      pending = undefined;
+      const callback = await nextTick.promise;
+      nextTick = deferred<() => void>();
       callback();
     },
   };
@@ -52,20 +61,19 @@ it('retains siblings, releases the last owner and fences a replacement during sh
     second = await retainBackendLifetime(root);
   cleanup.push(first.close, second.close);
   let stopped = 0;
-  let complete!: () => void;
-  const disposal = new Promise<void>((done) => {
-    complete = done;
-  });
+  const disposalStarted = deferred<void>();
+  const disposal = deferred<void>();
   const watch = watchBackendLifetime(
     root,
     async () => {
       stopped++;
-      await disposal;
+      disposalStarted.resolve();
+      await disposal.promise;
     },
     { intervalMs: 20, graceMs: 80 },
   );
   cleanup.push(() => {
-    complete();
+    disposal.resolve();
     watch.close();
   });
   await ticks.settled();
@@ -80,18 +88,19 @@ it('retains siblings, releases the last owner and fences a replacement during sh
   await ticks.settled();
   now = 260;
   await ticks.run();
-  await vi.waitFor(() => expect(stopped).toBe(1));
+  await disposalStarted.promise;
+  expect(stopped).toBe(1);
   let acquired = false;
-  const waiting = ticks.waits();
+  const waiting = ticks.nextAdmissionWait();
   const next = retainBackendLifetime(root).then((value) => {
     acquired = true;
     cleanup.push(value.close);
     return value;
   });
   // The replacement must encounter the real admission lock held by disposal.
-  await vi.waitFor(() => expect(ticks.waits()).toBeGreaterThan(waiting));
+  await waiting;
   expect(acquired).toBe(false);
-  complete();
+  disposal.resolve();
   await next;
   expect(acquired).toBe(true);
 });

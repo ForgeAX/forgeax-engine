@@ -8,6 +8,44 @@ const projectSource = (moduleId: string) =>
   `#define_import_path ${moduleId}\nfn project_value() -> f32 { return 2.0; }`;
 
 describe('material WGSL source catalog', () => {
+  it('keeps the first conflicting module and all its paths when another collision appears first', () => {
+    const result = buildMaterialSourceCatalog({
+      engine: ['first', 'second', 'second', 'first', 'first'].map((name, index) => ({
+        source: engineSource(name),
+        path: String(index),
+      })),
+      project: [],
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok)
+      expect(result.error.detail).toMatchObject({ module: 'first', sources: ['0', '3', '4'] });
+  });
+
+  it('keeps generated modules scoped to the catalog that published them', () => {
+    const base = buildMaterialSourceCatalog({
+      engine: [{ path: 'base', source: engineSource('base') }],
+      project: [],
+    }).unwrap();
+    const record = base.get('base').unwrap();
+    const added = base.withGeneratedSource('generatedA', () => record);
+    if (added === undefined) throw new Error('expected first module');
+    const nested = added.withGeneratedSource('generatedB', () => record);
+    if (nested === undefined) throw new Error('expected second module');
+    const first = added.get('generatedA').unwrap();
+    const second = nested.get('generatedB').unwrap();
+    expect(base.get('generatedA').ok).toBe(false);
+    expect(added.get('generatedB').ok).toBe(false);
+    const conflict = () => {
+      throw new Error('occupied modules must skip generation');
+    };
+    expect(nested.withGeneratedSource('generatedA', conflict)).toBeUndefined();
+    expect(nested.withGeneratedSource('generatedB', conflict)).toBeUndefined();
+    Object.assign(first, { moduleId: 'renamed' });
+    expect(nested.get('generatedA').unwrap()).toBe(first);
+    expect(nested.get('renamed').ok).toBe(false);
+    expect(nested.entries()).toEqual([base.get('base').unwrap(), first, second]);
+  });
+
   it('rejects a source without a compiler-native module ID', () => {
     const result = buildMaterialSourceCatalog({
       engine: [{ source: 'fn main() {}', path: 'engine/missing.wgsl' }],

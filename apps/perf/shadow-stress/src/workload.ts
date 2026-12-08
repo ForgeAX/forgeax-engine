@@ -34,8 +34,8 @@ export const LOD_GRID_SIDE = 16 as const;
 export const LOD_GRID_SIDE_MAX = 64 as const;
 export const LOD_GRID_SPACING = 1.2 as const;
 export const LOD_SPHERE_RADIUS = 0.5 as const;
-/** Absolute projected-height thresholds for LOD1 and LOD2. */
-export const LOD_SCREEN_COVERAGE = [0.13, 0.08] as const;
+/** Screen sizes (sphere diameter over view height) introducing LOD1 and LOD2. */
+export const LOD_SCREEN_SIZE = [0.065, 0.04] as const;
 export const LOD_OSCILLATION_PERIOD_SECONDS = 2 as const;
 /** Opt-in individual alpha-blended cubes, ordered back-to-front by camera distance. */
 export const TRANSPARENT_COUNT_MAX = 1_024 as const;

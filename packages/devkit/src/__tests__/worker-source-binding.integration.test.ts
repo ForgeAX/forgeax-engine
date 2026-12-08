@@ -43,7 +43,7 @@ it('uses the selected Engine in actual nested Vite Worker bundles', async () => 
     });
     await writeFile(
       resolve(game, 'main.ts'),
-      "new Worker(new URL('./engine-worker.ts', import.meta.url), { type: 'module' });",
+      "import { source } from '@forgeax/engine/geometry'; globalThis.engineSource = source; new Worker(new URL('./engine-worker.ts', import.meta.url), { type: 'module' });",
     );
     await writeFile(
       resolve(game, 'engine-worker.ts'),
@@ -57,31 +57,47 @@ it('uses the selected Engine in actual nested Vite Worker bundles', async () => 
     const facts = await readProjectFacts(game);
     if (!facts.ok) throw facts.error;
     const config = await createViteConfig(facts.value, 'build');
-    const output = resolve(root, 'built');
-    // Retain the host's resolution and disposal owners; this fixture has no Pack assets.
-    const plugins = (config.plugins as Plugin[]).filter(
-      (plugin) =>
-        plugin.name === 'forgeax:devkit-engine-workspace-resolver' ||
-        plugin.name === 'forgeax:project-session',
-    );
-    await build({
-      ...config,
-      plugins,
-      build: {
-        ...config.build,
-        outDir: output,
-        minify: false,
-        rollupOptions: { input: resolve(game, 'main.ts') },
-      },
-    });
-    const names = await readdir(resolve(output, 'assets'));
-    const workers = names.filter((name) => /^(engine|mesh)-worker-.*\.js$/.test(name));
-    expect(workers).toHaveLength(2);
-    for (const worker of workers) {
-      const code = await readFile(resolve(output, 'assets', worker), 'utf8');
-      expect(code).toContain('selected-source-engine');
-      expect(code).not.toContain('installed-engine');
+    async function expectBundles(
+      config: Awaited<ReturnType<typeof createViteConfig>>,
+      expected: string,
+    ) {
+      const output = resolve(root, expected);
+      // Retain the host's resolution and disposal owners; this fixture has no Pack assets.
+      const plugins = (config.plugins as Plugin[]).filter(
+        (plugin) =>
+          plugin.name === 'forgeax:devkit-engine-workspace-resolver' ||
+          plugin.name === 'forgeax:project-session',
+      );
+      await build({
+        ...config,
+        plugins,
+        build: {
+          ...config.build,
+          outDir: output,
+          minify: false,
+          rollupOptions: { input: resolve(game, 'main.ts') },
+        },
+      });
+      const names = await readdir(resolve(output, 'assets'));
+      const workers = names.filter((name) => /^(engine|mesh)-worker-.*\.js$/.test(name));
+      expect(workers).toHaveLength(2);
+      expect(names.filter((name) => name.endsWith('.js'))).toHaveLength(3);
+      for (const worker of names.filter((name) => name.endsWith('.js'))) {
+        const code = await readFile(resolve(output, 'assets', worker), 'utf8');
+        expect(code).toContain(expected);
+        expect(code).not.toContain('installed-engine');
+      }
     }
+    const manifestPath = resolve(engine, 'packages/engine/package.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+    manifest.exports['./geometry'] = './dist/next.mjs';
+    await writeFile(
+      resolve(engine, 'packages/engine/dist/next.mjs'),
+      "export const source = 'next-source-engine';",
+    );
+    await json(manifestPath, manifest);
+    await expectBundles(config, 'selected-source-engine');
+    await expectBundles(await createViteConfig(facts.value, 'build'), 'next-source-engine');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

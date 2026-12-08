@@ -9,10 +9,8 @@ import { DEFERRED_COLOR_FORMATS } from '../pipeline-spec';
 import type { PostProcessError } from '../post-process-errors';
 import { applyAmbientOcclusionQuality } from '../quality';
 import type { RenderProfile } from '../render-contract';
-import { DEFERRED_ATTACHMENT_BYTES } from '../standard-attachments';
-import { supportsStandardDeferred } from './standard-deferred-capability';
-import { standardDeferredAntialiasError } from './standard-path-admission';
-import type { StandardProfile } from './standard-profile';
+import { DEFERRED_ATTACHMENT_BYTES, supportsStandardDeferred } from '../standard-attachments';
+import { type StandardProfile, standardDeferredAntialiasError } from './standard-profile';
 
 interface CameraStandardDemand {
   readonly antialias?: Antialias | undefined;

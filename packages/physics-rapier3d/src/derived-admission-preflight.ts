@@ -1,36 +1,235 @@
 import {
-  type BodyMotion,
-  type DerivedPhysicsAdmissionGuard,
-  type DerivedPhysicsAdmissionState,
-  type DerivedPhysicsCandidate,
   DerivedPhysicsError,
   type DerivedPhysicsMotion,
-  type DerivedShapeState,
+  type DerivedPhysicsPublication,
+  type DerivedShapeInput,
+  type ManagedJointInput,
   type PhysicsConstraintInput,
   type PhysicsQuaternion,
   type PhysicsVector,
 } from '@forgeax/engine-physics';
-import { err, type Result } from '@forgeax/engine-types';
-import type { RigidBody } from '../pkg/rapier.mjs';
-import type {
-  DerivedBodyRecord,
-  DerivedBodySource,
-  DerivedCandidateRecord,
-  DerivedConstraintRecord,
+import { ok, type Result } from '@forgeax/engine-types';
+import type { Collider, JointData, World as NativeWorld, RigidBody } from '../pkg/rapier.mjs';
+import { writeBodyVelocities } from './body-motion.js';
+import {
+  type DerivedBodyRecord,
+  type DerivedBodySource,
+  type DerivedCandidateRecord,
+  type DerivedConstraintRecord,
+  type DerivedShapeRecord,
+  derivedShapeHandles,
 } from './derived-candidate-records.js';
+import {
+  isFiniteVec3,
+  type RapierRigidBody,
+  type RapierWorld,
+  toRapierQuat,
+  toRapierVec3,
+} from './physics-entity-records.js';
+import type { Rapier3DModule } from './wasm-loader.js';
 
-export function readNativeBodyMotion(body: RigidBody): BodyMotion {
-  const p = body.translation(),
-    q = body.rotation(),
-    v = body.linvel(),
-    a = body.angvel();
-  return {
-    position: [p.x, p.y, p.z],
-    rotation: [q.x, q.y, q.z, q.w],
-    linearVelocity: [v.x, v.y, v.z],
-    angularVelocity: [a.x, a.y, a.z],
-    sleeping: body.isSleeping(),
+export function findPendingCandidate(
+  pending: ReadonlySet<string>,
+  candidates: ReadonlyMap<string, DerivedCandidateRecord>,
+  entity: number,
+): string | undefined {
+  for (const id of pending) if (candidates.get(id)?.input.entity === entity) return id;
+  return undefined;
+}
+
+export function inFlightPreparationCount(
+  candidates: ReadonlyMap<string, DerivedCandidateRecord>,
+  batch?: object,
+): number {
+  const preparations = new Set<object>();
+  for (const record of candidates.values()) preparations.add(record.batch ?? record);
+  return batch !== undefined && preparations.has(batch) ? 0 : preparations.size;
+}
+
+export function colliderOwnedByBody(
+  world: NativeWorld,
+  handle: number,
+  bodyHandle: number,
+): boolean {
+  if (!world.colliders.contains(handle)) return false;
+  const collider = world.getCollider(handle);
+  return collider?.handle === handle && collider.parent()?.handle === bodyHandle;
+}
+
+export function endpointMatches(actual: DerivedBodySource, expected: DerivedBodySource): boolean {
+  return actual.sourceKey === expected.sourceKey && actual.revision === expected.revision;
+}
+
+export const constraintEndpoints = (input: PhysicsConstraintInput) =>
+  [
+    [input.bodyA, input.bodyASource],
+    [input.bodyB, input.bodyBSource],
+  ] as const;
+
+/** Every group retains its original logical shape's density on an automatic
+ * policy transition; native collider ordinal is not the logical shape ordinal. */
+export function restoreDerivedDensities(
+  colliders: readonly Collider[],
+  override: number | undefined,
+  authoredDensity: number,
+  shapes: readonly DerivedShapeInput[],
+  candidateColliders: readonly { readonly handle: number }[],
+  owners: ReadonlyMap<number, { readonly id: string }>,
+): void {
+  const byId = new Map(shapes.map((shape) => [shape.id, shape.density ?? 1]));
+  const active = new Set(candidateColliders.map((collider) => collider.handle));
+  for (const collider of colliders) {
+    const own = owners.get(collider.handle);
+    const candidate = active.has(collider.handle) && own ? byId.get(own.id) : undefined;
+    collider.setDensity(
+      candidate !== undefined ? (override ?? candidate) : own ? 0 : (override ?? authoredDensity),
+    );
+  }
+}
+
+export interface DerivedAdmissionOrder {
+  readonly ordered: readonly (readonly DerivedCandidateRecord[])[];
+  /** Records reached again while their own group was still being visited. */
+  readonly cyclic: readonly { readonly record: DerivedCandidateRecord; readonly key: string }[];
+}
+
+/**
+ * A candidate that names a queued endpoint must be processed after that
+ * endpoint. This turns a queue-time source projection into a final
+ * committed-source check: if the endpoint fails natively, its dependent
+ * candidate sees the old source on the next iteration and is rejected.
+ */
+export function orderDerivedCandidateGroups(
+  records: readonly DerivedCandidateRecord[],
+): DerivedAdmissionOrder {
+  const pendingByEntity = new Map<number, DerivedCandidateRecord>();
+  for (const record of records) {
+    const current = pendingByEntity.get(record.input.entity);
+    if (current === undefined || record.input.revision > current.input.revision)
+      pendingByEntity.set(record.input.entity, record);
+  }
+  const ordered: (readonly DerivedCandidateRecord[])[] = [];
+  const cyclic: { readonly record: DerivedCandidateRecord; readonly key: string }[] = [];
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const visit = (record: DerivedCandidateRecord): void => {
+    const group = record.batch?.records ?? [record];
+    const key = group[0]?.token.candidateId ?? record.token.candidateId;
+    if (visited.has(key)) return;
+    if (visiting.has(key)) {
+      cyclic.push({ record, key });
+      return;
+    }
+    visiting.add(key);
+    for (const member of group)
+      for (const constraint of member.input.constraints ?? [])
+        for (const [entity, dep] of constraintEndpoints(constraint)) {
+          const target = pendingByEntity.get(entity);
+          if (target !== undefined && !group.includes(target) && endpointMatches(target.input, dep))
+            visit(target);
+        }
+    visiting.delete(key);
+    visited.add(key);
+    ordered.push(group);
   };
+  for (const record of records) visit(record);
+  return { ordered, cyclic };
+}
+
+interface XYZ {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+/** Native body state one derived admission must restore exactly on rollback. */
+export interface DerivedBodyState {
+  readonly bodyType: number;
+  readonly enabled: boolean;
+  readonly linearVelocity: XYZ;
+  readonly angularVelocity: XYZ;
+  readonly translation: XYZ;
+  readonly rotation: XYZ & { readonly w: number };
+  readonly worldCom: XYZ;
+  readonly mass: number;
+}
+
+/** Everything one record's admission replaces, captured before any native change. */
+export interface DerivedAdmissionUndo {
+  readonly record: DerivedCandidateRecord;
+  readonly body: RapierRigidBody;
+  readonly bodyState: DerivedBodyState;
+  readonly old: DerivedBodyRecord | undefined;
+  readonly automaticAdditionalMass: number;
+  readonly automaticRecordMass: number | undefined;
+  readonly entityScale: PhysicsVector | undefined;
+  readonly source: DerivedBodySource | undefined;
+  readonly publication: DerivedPhysicsPublication | undefined;
+  readonly colliders: readonly {
+    readonly collider: RapierWorld;
+    readonly density: number | undefined;
+    readonly enabled: boolean;
+  }[];
+  readonly constraints: ReadonlyMap<string, DerivedConstraintRecord>;
+  readonly stagedConstraints: Map<string, DerivedConstraintRecord>;
+  /** A thrown consumer geometry callback may have changed ECS state. */
+  geometryCommitUncertain: boolean;
+}
+
+export function captureDerivedBodyState(body: RapierRigidBody): DerivedBodyState {
+  return {
+    bodyType: body.bodyType(),
+    enabled: body.isEnabled(),
+    linearVelocity: body.linvel(),
+    angularVelocity: body.angvel(),
+    translation: body.translation(),
+    rotation: body.rotation(),
+    worldCom: body.worldCom(),
+    mass: body.mass(),
+  };
+}
+
+const nearXYZ = (a: XYZ, b: XYZ): boolean =>
+  Math.abs(a.x - b.x) <= 1e-6 && Math.abs(a.y - b.y) <= 1e-6 && Math.abs(a.z - b.z) <= 1e-6;
+
+/** Rollback is certified only when the native body reads back its captured state. */
+export function derivedBodyStateRestored(body: RapierRigidBody, state: DerivedBodyState): boolean {
+  const currentMass = body.mass();
+  const r = body.rotation();
+  return (
+    Number.isFinite(currentMass) &&
+    Math.abs(currentMass - state.mass) <= 1e-6 * Math.max(1, Math.abs(state.mass)) &&
+    nearXYZ(body.worldCom(), state.worldCom) &&
+    nearXYZ(body.linvel(), state.linearVelocity) &&
+    nearXYZ(body.angvel(), state.angularVelocity) &&
+    Math.abs(
+      r.x * state.rotation.x +
+        r.y * state.rotation.y +
+        r.z * state.rotation.z +
+        r.w * state.rotation.w,
+    ) >=
+      1 - 1e-6 &&
+    body.bodyType() === state.bodyType &&
+    body.isEnabled() === state.enabled
+  );
+}
+
+/** Move the body so its center of mass lands on the authored one, then adopt velocities. */
+export function applyDerivedMotion(
+  body: RapierRigidBody,
+  motion: DerivedPhysicsMotion,
+  lockRotation: boolean,
+  translationAxes = 7,
+  rotationAxes = 7,
+): void {
+  const com = body.worldCom();
+  const target = motion.centerOfMass;
+  const t = body.translation();
+  body.setTranslation(
+    { x: t.x + target[0] - com.x, y: t.y + target[1] - com.y, z: t.z + target[2] - com.z },
+    true,
+  );
+  writeBodyVelocities(body, motion, translationAxes, lockRotation ? 0 : rotationAxes);
 }
 
 export function readNativeDerivedMotion(body: RigidBody): DerivedPhysicsMotion {
@@ -46,232 +245,152 @@ export function readNativeDerivedMotion(body: RigidBody): DerivedPhysicsMotion {
   });
 }
 
-export function currentDerivedAdmission(
-  active: DerivedCandidateRecord | undefined,
-  entity: number | undefined,
-  fixedStep: () => number,
-) {
-  const record =
-    entity === undefined
-      ? active
-      : (active?.batch?.records.find((item) => item.input.entity === entity) ??
-        (active?.input.entity === entity ? active : undefined));
-  return record === undefined
-    ? undefined
-    : { entity: record.input.entity, revision: record.input.revision, fixedStep: fixedStep() };
-}
-
-interface PreflightHost {
-  readonly generation: number;
-  readonly bodies: ReadonlyMap<number, DerivedBodyRecord>;
-  readonly records: ReadonlyMap<string, DerivedCandidateRecord>;
-  readonly pending: ReadonlySet<string>;
-  body(entity: number): RigidBody | undefined;
-  execute(states: readonly DerivedPhysicsAdmissionState[]): unknown;
-  validate(record: DerivedCandidateRecord): DerivedPhysicsError | undefined;
-}
-
-export function preflightDerivedBatch(
-  group: readonly DerivedCandidateRecord[],
-  host: PreflightHost,
-): DerivedPhysicsError | undefined {
-  let reason = 'admission guard rejected';
-  try {
-    const states: readonly DerivedPhysicsAdmissionState[] = Object.freeze(
-      group.map((record) => {
-        const body = host.body(record.input.entity);
-        if (body === undefined) throw new Error('admission guard body disappeared');
-        const old = host.bodies.get(record.input.entity),
-          motion = readNativeBodyMotion(body);
-        return Object.freeze({
-          entity: record.input.entity,
-          candidateId: record.token.candidateId,
-          generation: host.generation,
-          source:
-            old === undefined
-              ? undefined
-              : Object.freeze({ sourceKey: old.sourceKey, revision: old.revision }),
-          bodyType: body.isDynamic()
-            ? ('dynamic' as const)
-            : body.isFixed()
-              ? ('static' as const)
-              : ('kinematic' as const),
-          position: Object.freeze(motion.position),
-          rotation: Object.freeze(motion.rotation),
-          linearVelocity: Object.freeze(motion.linearVelocity),
-          angularVelocity: Object.freeze(motion.angularVelocity),
-          sleeping: motion.sleeping,
-        });
-      }),
-    );
-    const accepted = host.execute(states);
-    if (accepted instanceof Promise)
-      void Promise.prototype.then.call(accepted, undefined, () => undefined);
-    if (accepted === true) {
-      for (const record of group) {
-        if (
-          host.records.get(record.token.candidateId) !== record ||
-          record.state !== 'queued' ||
-          !host.pending.has(record.token.candidateId)
-        ) {
-          reason = 'admission guard roster changed';
-          break;
-        }
-        const invalid = host.validate(record);
-        if (invalid !== undefined) return invalid;
-      }
-      if (reason === 'admission guard rejected') return;
-    }
-  } catch (cause) {
-    reason = cause instanceof Error ? cause.message : String(cause);
-  }
-  return new DerivedPhysicsError(
-    'derived-candidate-stale',
-    'the complete current Native roster passes its synchronous admission guard',
-    'retain old state and prepare again after the current Game conditions permit admission',
-    { reason },
-  );
-}
-
 export function copyDerivedShapeInputs(body: DerivedBodyRecord) {
   return Object.freeze(
-    body.shapes.map((shape) => ({
-      ...shape.input,
-      ...(shape.input.kind === 'heightfield'
-        ? {
-            heights: new Float32Array(shape.input.heights),
-            scale: [...shape.input.scale] as PhysicsVector,
-          }
-        : shape.input.kind === 'voxels'
+    body.shapes.map(({ input }) => ({
+      ...input,
+      ...(input.kind === 'heightfield'
+        ? { heights: new Float32Array(input.heights), scale: [...input.scale] as PhysicsVector }
+        : input.kind === 'voxels'
           ? {
-              regions: new Int32Array(shape.input.regions),
-              voxelSize: [...shape.input.voxelSize] as PhysicsVector,
+              regions: new Int32Array(input.regions),
+              voxelSize: [...input.voxelSize] as PhysicsVector,
             }
-          : shape.input.kind === 'trimesh'
+          : input.kind === 'trimesh'
             ? {
-                vertices: new Float32Array(shape.input.vertices),
-                indices: new Uint32Array(shape.input.indices),
+                vertices: new Float32Array(input.vertices),
+                indices: new Uint32Array(input.indices),
               }
-            : shape.input.kind === 'convex-compound'
-              ? { pieces: shape.input.pieces.map((piece) => new Float32Array(piece)) }
-              : shape.input.kind === 'cuboid'
-                ? { halfExtents: [...shape.input.halfExtents] as PhysicsVector }
+            : input.kind === 'convex-compound'
+              ? { pieces: input.pieces.map((piece) => new Float32Array(piece)) }
+              : input.kind === 'cuboid'
+                ? { halfExtents: [...input.halfExtents] as PhysicsVector }
                 : {}),
-      origin: [...shape.input.origin] as PhysicsVector,
-      rotation: [...shape.input.rotation] as PhysicsQuaternion,
+      origin: [...input.origin] as PhysicsVector,
+      rotation: [...input.rotation] as PhysicsQuaternion,
     })),
   );
 }
 
-export function queueGuardedDerivedAdmission(
-  guard: DerivedPhysicsAdmissionGuard,
-  queue: () => Result<readonly DerivedPhysicsCandidate[], DerivedPhysicsError>,
-  records: ReadonlyMap<string, DerivedCandidateRecord>,
-): Result<readonly DerivedPhysicsCandidate[], DerivedPhysicsError> {
-  if (typeof guard !== 'function')
-    return err(
-      new DerivedPhysicsError(
-        'derived-candidate-invalid',
-        'a synchronous admission guard is a function',
-        'provide a synchronous read-only predicate',
-      ),
-    );
-  const result = queue();
-  if (!result.ok || result.value.length === 0) return result;
-  const first =
-    result.value[0] === undefined ? undefined : records.get(result.value[0].candidateId);
-  if (first?.batch === undefined) throw new Error('queued derived admission group disappeared');
-  const batch = Object.freeze({ ...first.batch, preflight: guard });
-  for (const record of batch.records) record.batch = batch;
-  return result;
+/** Retained handles must still belong to the same native body at the commit fence. */
+export function retainedDerivedGeometryCurrent(
+  record: DerivedCandidateRecord,
+  active: DerivedBodyRecord | undefined,
+  world: NativeWorld,
+  bodyHandle: number | undefined,
+): boolean {
+  const retained = record.retainedGeometry ?? record.sharedGeometry?.owner;
+  return (
+    retained === undefined ||
+    (retained === active &&
+      bodyHandle !== undefined &&
+      retained.shapes.every((shape) =>
+        derivedShapeHandles(shape).every((handle) =>
+          colliderOwnedByBody(world, handle, bodyHandle),
+        ),
+      ))
+  );
 }
 
-export function describeDerivedShapes(
-  body: DerivedBodyRecord,
-  entity: number,
-): readonly DerivedShapeState[] {
-  return body.shapes.map((shape) => ({
-    id: shape.input.id,
-    revision: shape.input.revision,
-    entity,
-    kind: shape.input.kind,
-    origin: [...shape.input.origin] as PhysicsVector,
-    rotation: [...shape.input.rotation] as PhysicsQuaternion,
-    generation: body.generation,
-    ...(body.sourceTransform === undefined ? {} : { sourceTransform: body.sourceTransform }),
-  }));
+const retainedShapes = (record: DerivedCandidateRecord) =>
+  record.retainedGeometry?.shapes ?? record.sharedGeometry?.shapes;
+
+export function candidateNativeColliders(
+  record: DerivedCandidateRecord,
+): readonly { readonly handle: number }[] {
+  return (
+    retainedShapes(record)?.flatMap((shape) =>
+      derivedShapeHandles(shape).map((handle) => ({ handle })),
+    ) ?? record.nativeColliders
+  );
 }
 
-export function describeDerivedConstraints(
-  constraints: ReadonlyMap<string, DerivedConstraintRecord>,
-): readonly Pick<PhysicsConstraintInput, 'id' | 'revision' | 'bodyA' | 'bodyB'>[] {
-  return [...constraints.values()].map(({ input }) => ({
-    id: input.id,
-    revision: input.revision,
-    bodyA: input.bodyA,
-    bodyB: input.bodyB,
-  }));
+export function candidateShapeRecords(
+  record: DerivedCandidateRecord,
+): readonly DerivedShapeRecord[] {
+  return (
+    retainedShapes(record) ??
+    record.stagedShapes ??
+    record.input.shapes.map((input, index) => ({
+      input: input as DerivedShapeRecord['input'],
+      colliderHandle: record.nativeColliders[index]?.handle as number,
+    }))
+  );
 }
 
-/** Project every queued body before checking constraint endpoint dependencies. */
-export function projectPendingDerivedSources(
-  pending: Iterable<string>,
-  candidates: ReadonlyMap<string, DerivedCandidateRecord>,
-): Map<number, DerivedBodySource> {
-  const sources = new Map<number, DerivedBodySource>();
-  for (const candidateId of pending) {
-    const record = candidates.get(candidateId);
-    if (record === undefined || record.state !== 'queued') continue;
-    const current = sources.get(record.input.entity);
-    if (current === undefined || record.input.revision > current.revision) {
-      sources.set(record.input.entity, {
-        sourceKey: record.input.sourceKey,
-        revision: record.input.revision,
-      });
-    }
-  }
-  return sources;
+function validConstraintIdentity(input: PhysicsConstraintInput): boolean {
+  return !(
+    typeof input.id !== 'string' ||
+    input.id.trim().length === 0 ||
+    !Number.isInteger(input.revision) ||
+    input.revision < 0 ||
+    !Number.isInteger(input.bodyA) ||
+    !Number.isInteger(input.bodyB) ||
+    input.bodyA === input.bodyB ||
+    !isFiniteVec3(input.anchorA) ||
+    !isFiniteVec3(input.anchorB)
+  );
 }
 
-/** Recheck the final queue until rejected groups no longer change its dependencies. */
-export function revalidatePendingDerivedCandidates(
-  pending: ReadonlySet<string>,
-  candidates: ReadonlyMap<string, DerivedCandidateRecord>,
-  admitted: DerivedCandidateRecord,
-  validate: (
-    record: DerivedCandidateRecord,
-    sources: ReadonlyMap<number, DerivedBodySource>,
-  ) => DerivedPhysicsError | undefined,
-  reject: (record: DerivedCandidateRecord, error: DerivedPhysicsError) => void,
-): DerivedPhysicsError | undefined {
-  let changed = true;
-  while (changed) {
-    changed = false;
-    const sources = projectPendingDerivedSources(pending, candidates);
-    for (const queuedId of [...pending]) {
-      const record = candidates.get(queuedId);
-      if (record?.state !== 'queued') continue;
-      const projected = sources.get(record.input.entity);
-      const error =
-        projected !== undefined && record.input.revision < projected.revision
-          ? new DerivedPhysicsError(
-              'derived-candidate-stale',
-              'queued candidates publish only the final revision submitted for an entity',
-              'discard the older queued candidate and submit one complete revision',
-              {
-                entity: record.input.entity,
-                candidateId: record.token.candidateId,
-                expected: `>=${projected.revision}`,
-                actual: record.input.revision,
-              },
-            )
-          : validate(record, sources);
-      if (error === undefined) continue;
-      reject(record, error);
-      changed = true;
-      if (record === admitted || (admitted.batch !== undefined && record.batch === admitted.batch))
-        return error;
-    }
-  }
-  return undefined;
+export function validateConstraintInput(
+  input: PhysicsConstraintInput,
+): Result<PhysicsConstraintInput, DerivedPhysicsError> {
+  const fail = () =>
+    DerivedPhysicsError.fail('derived-constraint-invalid', { constraintId: input.id });
+  if (!validConstraintIdentity(input)) return fail();
+  if (input.kind === 'spring') {
+    if (
+      ![input.restLength, input.stiffness, input.damping].every((v) => Number.isFinite(v) && v >= 0)
+    )
+      return fail();
+  } else if (
+    !isFiniteVec3(input.axis) ||
+    Math.hypot(input.axis[0], input.axis[1], input.axis[2]) < 1e-6 ||
+    (input.limits !== undefined &&
+      (!Number.isFinite(input.limits[0]) ||
+        !Number.isFinite(input.limits[1]) ||
+        input.limits[0] > input.limits[1]))
+  )
+    return fail();
+  if (
+    input.kind === 'hinge' &&
+    input.motor !== undefined &&
+    (![input.motor.targetVelocity, input.motor.damping, input.motor.maxForce].every(
+      (v) => Number.isFinite(v) && Number.isFinite(Math.fround(v)),
+    ) ||
+      input.motor.damping < 0 ||
+      input.motor.maxForce < 0)
+  )
+    return fail();
+  return ok(input);
+}
+
+export function createDerivedJointData(
+  rapier: Rapier3DModule,
+  input: PhysicsConstraintInput,
+): JointData {
+  const anchorA = toRapierVec3(input.anchorA),
+    anchorB = toRapierVec3(input.anchorB);
+  return input.kind === 'spring'
+    ? rapier.JointData.spring(input.restLength, input.stiffness, input.damping, anchorA, anchorB)
+    : rapier.JointData.revolute(anchorA, anchorB, toRapierVec3(input.axis));
+}
+
+export function createManagedJointData(
+  rapier: Rapier3DModule,
+  input: ManagedJointInput,
+): JointData {
+  return input.kind === 'hinge'
+    ? rapier.JointData.revoluteWithAxes(
+        toRapierVec3(input.anchorA),
+        toRapierVec3(input.anchorB),
+        toRapierVec3(input.axisA),
+        toRapierVec3(input.axisB),
+      )
+    : rapier.JointData.fixed(
+        toRapierVec3(input.anchorA),
+        toRapierQuat(input.frameA),
+        toRapierVec3(input.anchorB),
+        toRapierQuat(input.frameB),
+      );
 }

@@ -7,7 +7,7 @@
 // live alongside the code they exercise.
 
 import { describe, expect, it } from 'vitest';
-import { PickError, type PickErrorCode } from '../pick-errors';
+import { PickError, type PickErrorCode } from '../pick-core';
 
 describe('pick-errors', () => {
   const KEBAB_REGEX = /^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$/;

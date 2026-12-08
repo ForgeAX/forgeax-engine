@@ -3,14 +3,9 @@ import {
   type MeshDistanceField,
   validateMeshDistanceField,
 } from '@forgeax/engine-geometry';
-import type {
-  Buffer,
-  RhiCommandEncoder,
-  RhiDevice,
-  RhiError,
-  ShaderModule,
-} from '@forgeax/engine-rhi';
+import type { RhiDevice, RhiError, ShaderModule } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
+import { createPackedRayQuery, type PackedRayQuery } from './query.js';
 import {
   packReferenceRays,
   type RayReferenceError,
@@ -72,18 +67,8 @@ export function sdfInstanceKey(instance: SdfMeshInstance): string {
         ],
   ]);
 }
-export interface SdfQuery {
+export interface SdfQuery extends PackedRayQuery<'sdf'> {
   readonly sources: readonly { readonly instanceId: number; readonly key: string }[];
-  readonly buffers: Readonly<{
-    instances: Buffer;
-    fields: Buffer;
-    rays: Buffer;
-    hits: Buffer;
-    settings: Buffer;
-  }>;
-  readonly rayCount: number;
-  record(encoder: RhiCommandEncoder): Result<void, RayReferenceError>;
-  dispose(): void;
 }
 export interface SdfQueryOptions {
   readonly maxSteps?: number;
@@ -236,109 +221,18 @@ export async function createSdfQuery(
     ),
   }));
   const rayCount = rays.length;
-  const owned: Buffer[] = [];
-  const dispose = () => {
-    for (const b of owned) device.destroyBuffer(b);
-    owned.length = 0;
-  };
-  const make = (label: string, bytes: Uint8Array, uniform = false) => {
-    const result = device.createBuffer({
-      label: `sdf.${label}`,
-      size: bytes.byteLength,
-      usage: (uniform ? 64 : 128) | 12,
-    });
-    if (!result.ok) return result;
-    owned.push(result.value);
-    const wrote = device.queue.writeBuffer(result.value, 0, bytes);
-    return wrote.ok ? result : wrote;
-  };
   const data = {
     instances: scene.value.instances,
     fields: scene.value.fields,
     rays: packed.value,
-    hits: new Uint8Array(rays.length * SDF_HIT_STRIDE),
+    hits: rays.length * SDF_HIT_STRIDE,
     settings: new Uint8Array(
       new Uint32Array([source.length, maxSteps, visibilityExpansion === 'ray-distance' ? 1 : 0, 0])
         .buffer,
     ),
   };
-  const buffers = {} as Record<keyof typeof data, Buffer>;
-  for (const key of Object.keys(data) as (keyof typeof data)[]) {
-    const b = make(key, data[key], key === 'settings');
-    if (!b.ok) {
-      dispose();
-      return b;
-    }
-    buffers[key] = b.value;
-  }
-  const shader = await compile(device, { code: SDF_QUERY_WGSL, label: 'sdf.trace' });
-  if (!shader.ok) {
-    dispose();
-    return shader;
-  }
-  const bgl = device.createBindGroupLayout({
-    entries: [0, 1, 2, 3, 4].map((binding) => ({
-      binding,
-      visibility: 4,
-      buffer: {
-        type:
-          binding === 4
-            ? ('uniform' as const)
-            : binding === 3
-              ? ('storage' as const)
-              : ('read-only-storage' as const),
-      },
-    })),
-  });
-  if (!bgl.ok) {
-    dispose();
-    return bgl;
-  }
-  const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl.value] });
-  if (!layout.ok) {
-    dispose();
-    return layout;
-  }
-  const group = device.createBindGroup({
-    layout: bgl.value,
-    entries: Object.values(buffers).map((buffer, binding) => ({
-      binding,
-      resource: { kind: 'buffer' as const, value: { buffer } },
-    })),
-  });
-  if (!group.ok) {
-    dispose();
-    return group;
-  }
-  const pipeline = device.createComputePipeline({
-    layout: layout.value,
-    compute: { module: shader.value, entryPoint: 'main' },
-  });
-  if (!pipeline.ok) {
-    dispose();
-    return pipeline;
-  }
-  let disposed = false;
-  return ok({
-    buffers,
-    sources,
-    rayCount,
-    record(encoder) {
-      if (disposed) return rayReferenceFailure('SDF query is disposed');
-      const p = encoder.beginComputePass({ label: 'sdf.trace' });
-      p.setPipeline(pipeline.value);
-      p.setBindGroup(0, group.value);
-      p.dispatchWorkgroups(Math.ceil(rayCount / 64));
-      p.end();
-      return ok(undefined);
-    },
-    dispose() {
-      if (!disposed) {
-        disposed = true;
-        dispose();
-      }
-    },
-  });
+  const query = await createPackedRayQuery(device, compile, 'sdf', SDF_QUERY_WGSL, data, rayCount);
+  return query.ok ? ok({ ...query.value, sources }) : query;
 }
 
 /** Shared frozen scene packing for query, composition and diffuse transport kernels. */

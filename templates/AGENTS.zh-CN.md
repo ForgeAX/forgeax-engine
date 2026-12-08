@@ -13,7 +13,7 @@
 
 每个游戏执行一次，在首次编辑 `assets/` 之前完成；阅读量约一页，花费几分钟，而不是几十分钟：
 
-1. 阅读[引擎概览](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md)，了解能力、边界和缺口；浏览[能力目录](skills/forgeax-engine-authoring/references/feature-catalog.md)及 [API 索引](skills/forgeax-engine-authoring/references/api-index.md)，这两份资料由已安装的 Engine 版本生成；然后阅读游戏涉及的每个技能的快速契约。帧循环和输入对应 `forgeax-engine-app`；相机、灯光、天空和后处理对应 `forgeax-engine-render-pipeline`；其他按物理、VFX、音频、建模选择。
+1. 阅读[引擎概览](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md)，了解能力、边界和缺口；浏览[能力目录](skills/forgeax-engine-authoring/references/feature-catalog.md)及 [API 索引](skills/forgeax-engine-authoring/references/api-index.md)，这两份资料由已安装的 Engine 版本生成；然后阅读游戏涉及的每个技能的快速契约。帧循环和输入对应 `forgeax-engine-app`；相机、灯光、天空和后处理对应 `forgeax-engine-render-pipeline`；水体对应 `forgeax-engine-water`；其他按物理、VFX、音频、建模选择。
 2. 编写 `docs/engine-plan.md`，每项游戏功能一行：需求 → 引擎能力（技能或 API）→ 入口 → 限制或缺口。
 3. 每项功能都基于该行标明的能力实现。编写辅助函数、网格构建器、着色器、相机装置、输入处理器、粒子系统、碰撞测试或 UI 控件前，先查 API 索引和能力目录。仅对已确认的缺口手写实现：在该行标记“gap”，记录检索结果，保持自定义部分最小，并记入 `docs/feedback.md`。
 

@@ -84,6 +84,7 @@ mod dcomp;
 mod descriptor;
 mod device;
 mod device_creation;
+mod disk_cache;
 mod instance;
 mod pipeline_desc;
 mod sampler;
@@ -781,6 +782,7 @@ pub struct Device {
     mem_allocator: Allocator,
     compiler_container: Arc<shader_compilation::CompilerContainer>,
     shader_cache: Mutex<ShaderCache>,
+    disk_shader_cache: disk_cache::DiskShaderCache,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
 }
@@ -1353,6 +1355,24 @@ pub(super) enum CompiledShader {
 }
 
 impl CompiledShader {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            CompiledShader::Dxc(shader) => unsafe {
+                core::slice::from_raw_parts(
+                    shader.GetBufferPointer().cast(),
+                    shader.GetBufferSize(),
+                )
+            },
+            CompiledShader::Fxc(shader) => unsafe {
+                core::slice::from_raw_parts(
+                    shader.GetBufferPointer().cast(),
+                    shader.GetBufferSize(),
+                )
+            },
+            CompiledShader::Precompiled(shader) => shader.as_slice(),
+        }
+    }
+
     fn create_native_shader(&self) -> Direct3D12::D3D12_SHADER_BYTECODE {
         match self {
             CompiledShader::Dxc(shader) => Direct3D12::D3D12_SHADER_BYTECODE {

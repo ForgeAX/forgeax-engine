@@ -30,6 +30,8 @@ export interface PreparedGpuDrivenDraw {
   readonly receiptIdentity?: string;
   readonly directEntry: string;
   readonly sceneIndexEntry: string;
+  /** See {@link certifiesStockTemporalRaster}; absent on legacy records, which is not proof. */
+  readonly stockTemporal?: StockTemporalRaster;
   readonly materialRow: MaterialProgramAbi['materialRow'];
   readonly resourceSlots: MaterialProgramAbi['resourceSlots'];
   readonly uvSets: MaterialProgramAbi['uvSets'];
@@ -40,6 +42,41 @@ export interface PreparedGpuDrivenDraw {
   readonly first: number;
   readonly count: number;
   readonly baseVertex: number;
+}
+
+/** The stock temporal raster entries one program certifies. */
+export interface StockTemporalRaster {
+  /** `vs_temporal` + `fs_scene_velocity`: the depth-and-velocity prepass. */
+  readonly depthVelocity: boolean;
+  /** `vs_temporal` + `fs_temporal` / `fs_temporal_depth`: the scene-data producers. */
+  readonly sceneData: boolean;
+}
+
+const NO_STOCK_TEMPORAL: StockTemporalRaster = Object.freeze({
+  depthVelocity: false,
+  sceneData: false,
+});
+
+/**
+ * Which stock temporal rasters a program certifies: the template position and
+ * the published `vs_temporal` entry with the pass's fragment entries. The GPU
+ * lane may then draw those passes from the same per-instance LOD and visibility
+ * selection as the colour pass. Content-addressed programs cooked from an
+ * authored Standard material carry this proof and no recognisable name.
+ */
+export function certifiesStockTemporalRaster(
+  receipt: Pick<MaterialProgramAbi, 'positionBounds' | 'entryPoints'> | undefined,
+): StockTemporalRaster {
+  if (receipt?.positionBounds !== 'standard-input') return NO_STOCK_TEMPORAL;
+  const entries = receipt.entryPoints ?? [];
+  const has = (stage: 'vertex' | 'fragment', name: string) =>
+    entries.some((entry) => entry.stage === stage && entry.name === name);
+  if (!has('vertex', 'vs_temporal')) return NO_STOCK_TEMPORAL;
+  const depthVelocity = has('fragment', 'fs_scene_velocity');
+  const sceneData = has('fragment', 'fs_temporal') && has('fragment', 'fs_temporal_depth');
+  return depthVelocity || sceneData
+    ? Object.freeze({ depthVelocity, sceneData })
+    : NO_STOCK_TEMPORAL;
 }
 
 /**
@@ -359,6 +396,7 @@ export function prepareGpuDrivenDraw(
       receiptIdentity: receipt.receiptIdentity,
       directEntry: receipt.directEntry,
       sceneIndexEntry: receipt.sceneIndexEntry,
+      stockTemporal: certifiesStockTemporalRaster(receipt),
       materialRow: receipt.materialRow,
       resourceSlots: receipt.resourceSlots,
       uvSets: receipt.uvSets,

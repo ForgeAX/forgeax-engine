@@ -5,130 +5,44 @@ use serde_json::{Map, Value};
 /// Every WebGPU limit plus the Ray Query acceleration-structure limits the RHI reads.
 macro_rules! limit_table {
     ($macro:ident) => {
-        $macro!("maxTextureDimension1D", max_texture_dimension_1d, u32);
-        $macro!("maxTextureDimension2D", max_texture_dimension_2d, u32);
-        $macro!("maxTextureDimension3D", max_texture_dimension_3d, u32);
-        $macro!("maxTextureArrayLayers", max_texture_array_layers, u32);
-        $macro!("maxBindGroups", max_bind_groups, u32);
-        $macro!(
-            "maxBindGroupsPlusVertexBuffers",
-            max_bind_groups_plus_vertex_buffers,
-            u32
-        );
-        $macro!("maxBindingsPerBindGroup", max_bindings_per_bind_group, u32);
-        $macro!(
-            "maxDynamicUniformBuffersPerPipelineLayout",
-            max_dynamic_uniform_buffers_per_pipeline_layout,
-            u32
-        );
-        $macro!(
-            "maxDynamicStorageBuffersPerPipelineLayout",
-            max_dynamic_storage_buffers_per_pipeline_layout,
-            u32
-        );
-        $macro!(
-            "maxSampledTexturesPerShaderStage",
-            max_sampled_textures_per_shader_stage,
-            u32
-        );
-        $macro!(
-            "maxSamplersPerShaderStage",
-            max_samplers_per_shader_stage,
-            u32
-        );
-        $macro!(
-            "maxStorageBuffersPerShaderStage",
-            max_storage_buffers_per_shader_stage,
-            u32
-        );
-        $macro!(
-            "maxStorageTexturesPerShaderStage",
-            max_storage_textures_per_shader_stage,
-            u32
-        );
-        $macro!(
-            "maxUniformBuffersPerShaderStage",
-            max_uniform_buffers_per_shader_stage,
-            u32
-        );
-        $macro!(
-            "maxUniformBufferBindingSize",
-            max_uniform_buffer_binding_size,
-            u64
-        );
-        $macro!(
-            "maxStorageBufferBindingSize",
-            max_storage_buffer_binding_size,
-            u64
-        );
-        $macro!(
-            "minUniformBufferOffsetAlignment",
-            min_uniform_buffer_offset_alignment,
-            u32
-        );
-        $macro!(
-            "minStorageBufferOffsetAlignment",
-            min_storage_buffer_offset_alignment,
-            u32
-        );
-        $macro!("maxVertexBuffers", max_vertex_buffers, u32);
-        $macro!("maxBufferSize", max_buffer_size, u64);
-        $macro!("maxVertexAttributes", max_vertex_attributes, u32);
-        $macro!(
-            "maxVertexBufferArrayStride",
-            max_vertex_buffer_array_stride,
-            u32
-        );
-        $macro!(
-            "maxInterStageShaderVariables",
-            max_inter_stage_shader_variables,
-            u32
-        );
-        $macro!("maxColorAttachments", max_color_attachments, u32);
-        $macro!(
-            "maxColorAttachmentBytesPerSample",
-            max_color_attachment_bytes_per_sample,
-            u32
-        );
-        $macro!(
-            "maxComputeWorkgroupStorageSize",
-            max_compute_workgroup_storage_size,
-            u32
-        );
-        $macro!(
-            "maxComputeInvocationsPerWorkgroup",
-            max_compute_invocations_per_workgroup,
-            u32
-        );
-        $macro!(
-            "maxComputeWorkgroupSizeX",
-            max_compute_workgroup_size_x,
-            u32
-        );
-        $macro!(
-            "maxComputeWorkgroupSizeY",
-            max_compute_workgroup_size_y,
-            u32
-        );
-        $macro!(
-            "maxComputeWorkgroupSizeZ",
-            max_compute_workgroup_size_z,
-            u32
-        );
-        $macro!(
-            "maxComputeWorkgroupsPerDimension",
-            max_compute_workgroups_per_dimension,
-            u32
-        );
-        $macro!("maxImmediateSize", max_immediate_size, u32);
-        $macro!("maxBlasGeometryCount", max_blas_geometry_count, u32);
-        $macro!("maxBlasPrimitiveCount", max_blas_primitive_count, u32);
-        $macro!("maxTlasInstanceCount", max_tlas_instance_count, u32);
-        $macro!(
-            "maxAccelerationStructuresPerShaderStage",
-            max_acceleration_structures_per_shader_stage,
-            u32
-        );
+        $macro! {
+            "maxTextureDimension1D" => max_texture_dimension_1d,
+            "maxTextureDimension2D" => max_texture_dimension_2d,
+            "maxTextureDimension3D" => max_texture_dimension_3d,
+            "maxTextureArrayLayers" => max_texture_array_layers,
+            "maxBindGroups" => max_bind_groups,
+            "maxBindGroupsPlusVertexBuffers" => max_bind_groups_plus_vertex_buffers,
+            "maxBindingsPerBindGroup" => max_bindings_per_bind_group,
+            "maxDynamicUniformBuffersPerPipelineLayout" => max_dynamic_uniform_buffers_per_pipeline_layout,
+            "maxDynamicStorageBuffersPerPipelineLayout" => max_dynamic_storage_buffers_per_pipeline_layout,
+            "maxSampledTexturesPerShaderStage" => max_sampled_textures_per_shader_stage,
+            "maxSamplersPerShaderStage" => max_samplers_per_shader_stage,
+            "maxStorageBuffersPerShaderStage" => max_storage_buffers_per_shader_stage,
+            "maxStorageTexturesPerShaderStage" => max_storage_textures_per_shader_stage,
+            "maxUniformBuffersPerShaderStage" => max_uniform_buffers_per_shader_stage,
+            "maxUniformBufferBindingSize" => max_uniform_buffer_binding_size,
+            "maxStorageBufferBindingSize" => max_storage_buffer_binding_size,
+            "minUniformBufferOffsetAlignment" => min_uniform_buffer_offset_alignment,
+            "minStorageBufferOffsetAlignment" => min_storage_buffer_offset_alignment,
+            "maxVertexBuffers" => max_vertex_buffers,
+            "maxBufferSize" => max_buffer_size,
+            "maxVertexAttributes" => max_vertex_attributes,
+            "maxVertexBufferArrayStride" => max_vertex_buffer_array_stride,
+            "maxInterStageShaderVariables" => max_inter_stage_shader_variables,
+            "maxColorAttachments" => max_color_attachments,
+            "maxColorAttachmentBytesPerSample" => max_color_attachment_bytes_per_sample,
+            "maxComputeWorkgroupStorageSize" => max_compute_workgroup_storage_size,
+            "maxComputeInvocationsPerWorkgroup" => max_compute_invocations_per_workgroup,
+            "maxComputeWorkgroupSizeX" => max_compute_workgroup_size_x,
+            "maxComputeWorkgroupSizeY" => max_compute_workgroup_size_y,
+            "maxComputeWorkgroupSizeZ" => max_compute_workgroup_size_z,
+            "maxComputeWorkgroupsPerDimension" => max_compute_workgroups_per_dimension,
+            "maxImmediateSize" => max_immediate_size,
+            "maxBlasGeometryCount" => max_blas_geometry_count,
+            "maxBlasPrimitiveCount" => max_blas_primitive_count,
+            "maxTlasInstanceCount" => max_tlas_instance_count,
+            "maxAccelerationStructuresPerShaderStage" => max_acceleration_structures_per_shader_stage,
+        }
     };
 }
 
@@ -138,8 +52,8 @@ pub const RAY_QUERY_FEATURE: &str = "wgpu-ray-query";
 pub fn limits_to_json(limits: &wgpu::Limits) -> String {
     let mut out = Map::new();
     macro_rules! put {
-        ($name:literal, $field:ident, $ty:ty) => {
-            out.insert($name.to_owned(), Value::from(limits.$field as f64));
+        ($($name:literal => $field:ident,)+) => {
+            $(out.insert($name.to_owned(), Value::from(limits.$field as f64));)+
         };
     }
     limit_table!(put);
@@ -157,39 +71,25 @@ pub fn apply_required_limits(
         let Some(number) = value.as_f64() else {
             continue;
         };
-        let mut known = false;
         macro_rules! set {
-            ($name:literal, $field:ident, $ty:ty) => {
-                if name == $name {
-                    known = true;
-                    let supported = adapter.$field as f64;
-                    let better_is_lower = $name.starts_with("min");
-                    let ok = if better_is_lower {
-                        number >= supported
-                    } else {
-                        number <= supported
-                    };
-                    if !ok {
-                        return Err(format!(
-                            "requiredLimits.{} = {number} exceeds the adapter limit {supported}",
-                            $name
-                        ));
-                    }
-                    let better = if better_is_lower {
-                        number < base.$field as f64
-                    } else {
-                        number > base.$field as f64
-                    };
-                    if better {
-                        base.$field = number as $ty;
-                    }
+            ($($name:literal => $field:ident,)+) => {
+                match name.as_str() {
+                    $($name => {
+                        let supported = adapter.$field as f64;
+                        let current = base.$field as f64;
+                        let lower_is_better = $name.starts_with("min");
+                        if (lower_is_better && number < supported) || (!lower_is_better && number > supported) {
+                            return Err(format!("requiredLimits.{name} = {number} exceeds the adapter limit {supported}"));
+                        }
+                        if (lower_is_better && number < current) || (!lower_is_better && number > current) {
+                            base.$field = number as _;
+                        }
+                    },)+
+                    _ => return Err(format!("requiredLimits has unknown limit '{name}'")),
                 }
             };
         }
         limit_table!(set);
-        if !known {
-            return Err(format!("requiredLimits has unknown limit '{name}'"));
-        }
     }
     Ok(())
 }

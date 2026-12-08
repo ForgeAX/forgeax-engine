@@ -39,6 +39,24 @@ export function ownsBarrelDistortionMapping(mapping: BarrelDistortionMapping): b
   return ownedMappings.has(mapping);
 }
 
+function freezeCamera(
+  camera: BarrelDistortionCameraFrame,
+  copy: (matrix: ArrayLike<number>) => readonly number[],
+): BarrelDistortionCameraFrame {
+  return Object.freeze({
+    projection: camera.projection,
+    far: camera.far,
+    viewMatrix: copy(camera.viewMatrix),
+    projectionMatrix: copy(camera.projectionMatrix),
+  });
+}
+
+function freezeComputedMatrix(matrix: ArrayLike<number>): readonly number[] {
+  const values = new Array<number>(matrix.length);
+  for (let index = 0; index < values.length; index++) values[index] = matrix[index] as number;
+  return Object.freeze(values);
+}
+
 /**
  * Detach and deep-freeze a mapping before it crosses a public or realm
  * boundary. Worker structured cloning drops the source object's frozen state,
@@ -50,19 +68,11 @@ export function freezeBarrelDistortionMapping(
   // A same-realm immutable publication is already detached. Structured clone
   // creates a different identity, so receiving realms still freeze their copy.
   if (ownedMappings.has(mapping)) return mapping;
-  const camera = mapping.camera;
   const fixed = Object.freeze({
     ...mapping,
-    ...(camera === undefined
+    ...(mapping.camera === undefined
       ? {}
-      : {
-          camera: Object.freeze({
-            projection: camera.projection,
-            far: camera.far,
-            viewMatrix: Object.freeze(Array.from(camera.viewMatrix)),
-            projectionMatrix: Object.freeze(Array.from(camera.projectionMatrix)),
-          }),
-        }),
+      : { camera: freezeCamera(mapping.camera, (m) => Object.freeze(Array.from(m))) }),
   });
   ownedMappings.add(fixed);
   return fixed;
@@ -73,22 +83,7 @@ export function attachBarrelDistortionCameraFrame(
   mapping: BarrelDistortionMapping,
   camera: BarrelDistortionCameraFrame,
 ): BarrelDistortionMapping {
-  return freezeBarrelDistortionMapping({
-    ...mapping,
-    camera: {
-      projection: camera.projection,
-      far: camera.far,
-      viewMatrix: camera.viewMatrix,
-      projectionMatrix: camera.projectionMatrix,
-    },
-  });
-}
-
-/** Detach a computed private matrix; no iterable or caller callback participates. */
-function freezeComputedMatrix(matrix: Mat4): readonly number[] {
-  const values = new Array<number>(matrix.length);
-  for (let index = 0; index < values.length; index++) values[index] = matrix[index] as number;
-  return Object.freeze(values);
+  return freezeBarrelDistortionMapping({ ...mapping, camera });
 }
 
 /** @internal Publish the record owner's private computed scratch, never borrowed camera inputs. */
@@ -101,12 +96,7 @@ export function attachComputedBarrelDistortionCameraFrame(
 ): BarrelDistortionMapping {
   const fixed = Object.freeze({
     ...mapping,
-    camera: Object.freeze({
-      projection: camera.projection,
-      far: camera.far,
-      viewMatrix: freezeComputedMatrix(camera.viewMatrix),
-      projectionMatrix: freezeComputedMatrix(camera.projectionMatrix),
-    }),
+    camera: freezeCamera(camera, freezeComputedMatrix),
   });
   ownedMappings.add(fixed);
   return fixed;
@@ -157,21 +147,10 @@ export function createBarrelDistortionMapping(
   );
 }
 
-function displayToSceneScale(mapping: BarrelDistortionMapping, ux: number, uy: number): number {
-  const px = 2 * mapping.aspect * (ux - mapping.centerX);
-  const py = 2 * (uy - mapping.centerY);
-  const t = (px * px + py * py) / mapping.radiusSquared;
-  return (1 - mapping.strength) / (1 - mapping.strength * t);
-}
-
-/**
- * Accept a computed UV only when it is inside the unit interval or within a
- * machine-precision boundary. Inputs are checked before the equation runs;
- * this helper must never turn an out-of-domain caller input into a valid UV.
- */
 function normalizeComputedUv(out: DisplayPoint, x: number, y: number): boolean {
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
   if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
     x < -COMPUTED_UV_BOUNDARY_EPSILON ||
     x > 1 + COMPUTED_UV_BOUNDARY_EPSILON ||
     y < -COMPUTED_UV_BOUNDARY_EPSILON ||
@@ -184,6 +163,45 @@ function normalizeComputedUv(out: DisplayPoint, x: number, y: number): boolean {
   return true;
 }
 
+function mapRadialUv(
+  out: DisplayPoint,
+  mapping: BarrelDistortionMapping,
+  ux: number,
+  uy: number,
+  inverse: boolean,
+): boolean {
+  if (!Number.isFinite(ux) || !Number.isFinite(uy) || ux < 0 || ux > 1 || uy < 0 || uy > 1)
+    return false;
+  if (mapping.strength === 0) {
+    out.x = ux;
+    out.y = uy;
+    return true;
+  }
+  const px = 2 * mapping.aspect * (ux - mapping.centerX);
+  const py = 2 * (uy - mapping.centerY);
+  let scale: number;
+  if (inverse) {
+    const r = Math.hypot(px, py);
+    if (r === 0) {
+      out.x = mapping.centerX;
+      out.y = mapping.centerY;
+      return true;
+    }
+    const disc =
+      (1 - mapping.strength) ** 2 + (4 * mapping.strength * r * r) / mapping.radiusSquared;
+    scale = 2 / (1 - mapping.strength + Math.sqrt(Math.max(0, disc)));
+  } else {
+    scale =
+      (1 - mapping.strength) /
+      (1 - (mapping.strength * (px * px + py * py)) / mapping.radiusSquared);
+  }
+  return normalizeComputedUv(
+    out,
+    mapping.centerX + (ux - mapping.centerX) * scale,
+    mapping.centerY + (uy - mapping.centerY) * scale,
+  );
+}
+
 /** Shared display UV -> source UV equation used by the GPU and CPU paths. */
 export function mapDisplayUvToSceneUv(
   out: DisplayPoint,
@@ -191,19 +209,7 @@ export function mapDisplayUvToSceneUv(
   ux: number,
   uy: number,
 ): boolean {
-  if (!Number.isFinite(ux) || !Number.isFinite(uy) || ux < 0 || ux > 1 || uy < 0 || uy > 1)
-    return false;
-  if (mapping.strength === 0) {
-    out.x = ux;
-    out.y = uy;
-    return ux >= 0 && ux <= 1 && uy >= 0 && uy <= 1;
-  }
-  const scale = displayToSceneScale(mapping, ux, uy);
-  return normalizeComputedUv(
-    out,
-    mapping.centerX + (ux - mapping.centerX) * scale,
-    mapping.centerY + (uy - mapping.centerY) * scale,
-  );
+  return mapRadialUv(out, mapping, ux, uy, false);
 }
 
 /** Analytic source UV -> display UV inverse of the shared barrel model. */
@@ -213,36 +219,23 @@ export function mapSceneUvToDisplayUv(
   ux: number,
   uy: number,
 ): boolean {
-  if (!Number.isFinite(ux) || !Number.isFinite(uy) || ux < 0 || ux > 1 || uy < 0 || uy > 1)
-    return false;
-  if (mapping.strength === 0) {
-    out.x = ux;
-    out.y = uy;
-    return ux >= 0 && ux <= 1 && uy >= 0 && uy <= 1;
-  }
-  const px = 2 * mapping.aspect * (ux - mapping.centerX);
-  const py = 2 * (uy - mapping.centerY);
-  const sourceRadius = Math.hypot(px, py);
-  if (sourceRadius === 0) {
-    out.x = mapping.centerX;
-    out.y = mapping.centerY;
-    return true;
-  }
-  const discriminant =
-    (1 - mapping.strength) ** 2 +
-    (4 * mapping.strength * sourceRadius * sourceRadius) / mapping.radiusSquared;
-  const displayRadius =
-    (2 * sourceRadius) / (1 - mapping.strength + Math.sqrt(Math.max(0, discriminant)));
-  const scale = displayRadius / sourceRadius;
-  return normalizeComputedUv(
-    out,
-    mapping.centerX + (ux - mapping.centerX) * scale,
-    mapping.centerY + (uy - mapping.centerY) * scale,
-  );
+  return mapRadialUv(out, mapping, ux, uy, true);
 }
 
-function validPixel(point: DisplayPoint): boolean {
-  return Number.isFinite(point.x) && Number.isFinite(point.y);
+function mapPixel(
+  out: DisplayPoint,
+  mapping: BarrelDistortionMapping,
+  x: number,
+  y: number,
+  mapUv: typeof mapDisplayUvToSceneUv,
+): boolean {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+  if (x < 0 || x > mapping.width || y < 0 || y > mapping.height) return false;
+  const uv = { x: 0, y: 0 };
+  if (!mapUv(uv, mapping, x / mapping.width, y / mapping.height)) return false;
+  out.x = uv.x * mapping.width;
+  out.y = uv.y * mapping.height;
+  return Number.isFinite(out.x) && Number.isFinite(out.y);
 }
 
 /** Map an output display pixel to the unwarped scene pixel. */
@@ -252,17 +245,7 @@ export function mapDisplayToScene(
   displayX: number,
   displayY: number,
 ): boolean {
-  if (!Number.isFinite(displayX) || !Number.isFinite(displayY)) return false;
-  if (displayX < 0 || displayX > mapping.width || displayY < 0 || displayY > mapping.height) {
-    return false;
-  }
-  const scene = { x: 0, y: 0 };
-  if (!mapDisplayUvToSceneUv(scene, mapping, displayX / mapping.width, displayY / mapping.height)) {
-    return false;
-  }
-  out.x = scene.x * mapping.width;
-  out.y = scene.y * mapping.height;
-  return validPixel(out);
+  return mapPixel(out, mapping, displayX, displayY, mapDisplayUvToSceneUv);
 }
 
 /** Map an unwarped scene pixel to its visible output display pixel. */
@@ -272,15 +255,5 @@ export function mapSceneToDisplay(
   sceneX: number,
   sceneY: number,
 ): boolean {
-  if (!Number.isFinite(sceneX) || !Number.isFinite(sceneY)) return false;
-  if (sceneX < 0 || sceneX > mapping.width || sceneY < 0 || sceneY > mapping.height) {
-    return false;
-  }
-  const display = { x: 0, y: 0 };
-  if (!mapSceneUvToDisplayUv(display, mapping, sceneX / mapping.width, sceneY / mapping.height)) {
-    return false;
-  }
-  out.x = display.x * mapping.width;
-  out.y = display.y * mapping.height;
-  return validPixel(out);
+  return mapPixel(out, mapping, sceneX, sceneY, mapSceneUvToDisplayUv);
 }

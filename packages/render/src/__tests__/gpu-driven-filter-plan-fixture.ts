@@ -55,7 +55,7 @@ export function createFilterPlanFixture(
           cacheKey: index + 1,
           archVersion: 1,
         },
-        lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.5 }],
+        lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.5 }],
         gpuDrivenDraws: [
           {
             kind: 'indexed',

@@ -94,14 +94,13 @@ export function createInitPlan(
       const unsupported = Object.keys(dependencies).filter(
         (name) => !isEnginePackage(name) && !(name in SDK_DEV_DEPENDENCIES),
       );
-      if (unsupported.length > 0) {
+      if (unsupported.length > 0)
         return failCommand(
           'sdk-external-dependency-unsupported',
           'archive-backed init dependencies to belong to the SDK closure',
           'Remove the external dependency or use a network-backed package workflow explicitly.',
           { root: facts.root, dependencies: unsupported.sort() },
         );
-      }
     }
   }
   for (const section of ['dependencies', 'devDependencies'] as const) {
@@ -114,9 +113,8 @@ export function createInitPlan(
       }
     }
   }
-  if (sdk !== undefined) {
+  if (sdk !== undefined)
     appendInstalledEngineDependencies(manifest, sdk.packages, dependencyChanges);
-  }
   const scriptsValue = manifest.scripts;
   const scripts =
     scriptsValue !== null && typeof scriptsValue === 'object'
@@ -126,28 +124,26 @@ export function createInitPlan(
   for (const [name, command] of Object.entries(STANDARD_SCRIPTS)) {
     const existing = scripts[name];
     if (existing === undefined) scriptChanges.push({ name, to: command });
-    else if (existing !== command) {
+    else if (existing !== command)
       return failCommand(
         'project-script-conflict',
         `package.json#scripts.${name} to be absent or ${JSON.stringify(command)}`,
         `Rename the existing ${name} script, then rerun forgeax project init.`,
         { root: facts.root, script: name, existing },
       );
-    }
   }
   const devDependencies = manifest.devDependencies;
   const existingDevkit =
     devDependencies !== null && typeof devDependencies === 'object'
       ? (devDependencies as Record<string, unknown>)['@forgeax/engine-devkit']
       : undefined;
-  if (existingDevkit !== devkitVersion) {
+  if (existingDevkit !== devkitVersion)
     dependencyChanges.push({
       section: 'devDependencies',
       name: '@forgeax/engine-devkit',
       ...(typeof existingDevkit === 'string' ? { from: existingDevkit } : {}),
       to: devkitVersion,
     });
-  }
   return completeCommand({
     root: facts.root,
     version: sdk?.sdkVersion ?? devkitVersion,

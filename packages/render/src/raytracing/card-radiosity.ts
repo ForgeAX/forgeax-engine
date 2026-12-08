@@ -1,4 +1,5 @@
 import type { StandardCardCapture } from '../pipeline/standard-profile';
+import type { WorldTraversal } from './world-traversal';
 
 /** Private Card-space producer layout. Surface capture resolution is never changed. */
 export interface CardRadiosityPlan {
@@ -89,6 +90,7 @@ export function packCardRadiosityFrame(
   frame: number,
   tileCount: number,
   atlasWidth: number,
+  traversal: WorldTraversal,
 ): Uint32Array {
   return Uint32Array.of(
     plan.probesPerCardAxis,
@@ -103,7 +105,7 @@ export function packCardRadiosityFrame(
     plan.probeCount,
     atlasWidth / plan.cardResolution,
     plan.cardResolution,
-    0,
+    Number(traversal === 'ray-query'),
     0,
     0,
     0,

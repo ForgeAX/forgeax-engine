@@ -36,13 +36,13 @@ does not provide a portable screen-coverage scale, so a first import with no
 explicit sidecar values uses the shared deterministic default for `n` lower
 levels:
 
-$$c_i = round6(0.5 \times 0.4^{i-1}), \qquad i = 1 \ldots n$$
+$$s_i = round6(0.25 \times 0.4^{i-1}), \qquad i = 1 \ldots n$$
 
-| Total authored LODs | Lower levels (`n`) | Generated `screenCoverage` |
+| Total authored LODs | Lower levels (`n`) | Generated `screenSize` |
 |:--:|:--:|:--|
-| 2 | 1 | `0.5` |
-| 3 | 2 | `0.5, 0.2` |
-| 4 | 3 | `0.5, 0.2, 0.08` |
+| 2 | 1 | `0.25` |
+| 3 | 2 | `0.25, 0.1` |
+| 4 | 3 | `0.25, 0.1, 0.04` |
 
 Existing legal sidecar values always win; only an appended suffix receives
 defaults. Every referenced root/lower mesh must produce a non-empty mesh

@@ -23,6 +23,14 @@
       "types": "./dist/tsl.d.ts",
       "import": "./dist/tsl.mjs"
     },
+    "./host": {
+      "types": "./dist/host/index.d.ts",
+      "import": "./dist/host/index.mjs"
+    },
+    "./host/three": {
+      "types": "./dist/host/three.d.ts",
+      "import": "./dist/host/three.mjs"
+    },
     "./addons/postprocessing/EffectComposer.js": {
       "types": "./dist/addons/postprocessing/EffectComposer.d.ts",
       "import": "./dist/addons/postprocessing/EffectComposer.mjs"
@@ -39,6 +47,10 @@
       "types": "./dist/addons/postprocessing/Pass.d.ts",
       "import": "./dist/addons/postprocessing/Pass.mjs"
     },
+    "./addons/postprocessing/ShaderPass.js": {
+      "types": "./dist/addons/postprocessing/ShaderPass.d.ts",
+      "import": "./dist/addons/postprocessing/ShaderPass.mjs"
+    },
     "./addons/postprocessing/RenderPass.js": {
       "types": "./dist/addons/postprocessing/RenderPass.d.ts",
       "import": "./dist/addons/postprocessing/RenderPass.mjs"
@@ -47,11 +59,91 @@
       "types": "./dist/addons/postprocessing/UnrealBloomPass.d.ts",
       "import": "./dist/addons/postprocessing/UnrealBloomPass.mjs"
     },
-    "./package.json": "./package.json",
-    "./build": {
-      "types": "./dist/build/materials.d.ts",
-      "import": "./dist/build/index.mjs"
+    "./addons/postprocessing/AfterimagePass.js": {
+      "types": "./dist/addons/postprocessing/AfterimagePass.d.ts",
+      "import": "./dist/addons/postprocessing/AfterimagePass.mjs"
     },
+    "./addons/postprocessing/BloomPass.js": {
+      "types": "./dist/addons/postprocessing/BloomPass.d.ts",
+      "import": "./dist/addons/postprocessing/BloomPass.mjs"
+    },
+    "./addons/postprocessing/BokehPass.js": {
+      "types": "./dist/addons/postprocessing/BokehPass.d.ts",
+      "import": "./dist/addons/postprocessing/BokehPass.mjs"
+    },
+    "./addons/postprocessing/ClearPass.js": {
+      "types": "./dist/addons/postprocessing/ClearPass.d.ts",
+      "import": "./dist/addons/postprocessing/ClearPass.mjs"
+    },
+    "./addons/postprocessing/CubeTexturePass.js": {
+      "types": "./dist/addons/postprocessing/CubeTexturePass.d.ts",
+      "import": "./dist/addons/postprocessing/CubeTexturePass.mjs"
+    },
+    "./addons/postprocessing/DotScreenPass.js": {
+      "types": "./dist/addons/postprocessing/DotScreenPass.d.ts",
+      "import": "./dist/addons/postprocessing/DotScreenPass.mjs"
+    },
+    "./addons/postprocessing/FilmPass.js": {
+      "types": "./dist/addons/postprocessing/FilmPass.d.ts",
+      "import": "./dist/addons/postprocessing/FilmPass.mjs"
+    },
+    "./addons/postprocessing/FXAAPass.js": {
+      "types": "./dist/addons/postprocessing/FXAAPass.d.ts",
+      "import": "./dist/addons/postprocessing/FXAAPass.mjs"
+    },
+    "./addons/postprocessing/GlitchPass.js": {
+      "types": "./dist/addons/postprocessing/GlitchPass.d.ts",
+      "import": "./dist/addons/postprocessing/GlitchPass.mjs"
+    },
+    "./addons/postprocessing/HalftonePass.js": {
+      "types": "./dist/addons/postprocessing/HalftonePass.d.ts",
+      "import": "./dist/addons/postprocessing/HalftonePass.mjs"
+    },
+    "./addons/postprocessing/LUTPass.js": {
+      "types": "./dist/addons/postprocessing/LUTPass.d.ts",
+      "import": "./dist/addons/postprocessing/LUTPass.mjs"
+    },
+    "./addons/postprocessing/MaskPass.js": {
+      "types": "./dist/addons/postprocessing/MaskPass.d.ts",
+      "import": "./dist/addons/postprocessing/MaskPass.mjs"
+    },
+    "./addons/postprocessing/OutlinePass.js": {
+      "types": "./dist/addons/postprocessing/OutlinePass.d.ts",
+      "import": "./dist/addons/postprocessing/OutlinePass.mjs"
+    },
+    "./addons/postprocessing/RenderPixelatedPass.js": {
+      "types": "./dist/addons/postprocessing/RenderPixelatedPass.d.ts",
+      "import": "./dist/addons/postprocessing/RenderPixelatedPass.mjs"
+    },
+    "./addons/postprocessing/RenderTransitionPass.js": {
+      "types": "./dist/addons/postprocessing/RenderTransitionPass.d.ts",
+      "import": "./dist/addons/postprocessing/RenderTransitionPass.mjs"
+    },
+    "./addons/postprocessing/SAOPass.js": {
+      "types": "./dist/addons/postprocessing/SAOPass.d.ts",
+      "import": "./dist/addons/postprocessing/SAOPass.mjs"
+    },
+    "./addons/postprocessing/SavePass.js": {
+      "types": "./dist/addons/postprocessing/SavePass.d.ts",
+      "import": "./dist/addons/postprocessing/SavePass.mjs"
+    },
+    "./addons/postprocessing/SMAAPass.js": {
+      "types": "./dist/addons/postprocessing/SMAAPass.d.ts",
+      "import": "./dist/addons/postprocessing/SMAAPass.mjs"
+    },
+    "./addons/postprocessing/SSAOPass.js": {
+      "types": "./dist/addons/postprocessing/SSAOPass.d.ts",
+      "import": "./dist/addons/postprocessing/SSAOPass.mjs"
+    },
+    "./addons/postprocessing/SSRPass.js": {
+      "types": "./dist/addons/postprocessing/SSRPass.d.ts",
+      "import": "./dist/addons/postprocessing/SSRPass.mjs"
+    },
+    "./addons/postprocessing/TexturePass.js": {
+      "types": "./dist/addons/postprocessing/TexturePass.d.ts",
+      "import": "./dist/addons/postprocessing/TexturePass.mjs"
+    },
+    "./package.json": "./package.json",
     "./addons/utils/BufferGeometryUtils.js": {
       "types": "./dist/addons/utils/BufferGeometryUtils.d.ts",
       "import": "./dist/addons/utils/BufferGeometryUtils.mjs"
@@ -247,6 +339,10 @@
     "./addons/loaders/KTXLoader.js": {
       "types": "./dist/addons/loaders/KTXLoader.d.ts",
       "import": "./dist/addons/loaders/KTXLoader.mjs"
+    },
+    "./addons/loaders/KTX2Loader.js": {
+      "types": "./dist/addons/loaders/KTX2Loader.d.ts",
+      "import": "./dist/addons/loaders/KTX2Loader.mjs"
     },
     "./addons/loaders/EXRLoader.js": {
       "types": "./dist/addons/loaders/EXRLoader.d.ts",
@@ -531,7 +627,7 @@
     "LICENSE-THREE"
   ],
   "scripts": {
-    "build": "node scripts/build-materials.mjs && tsup",
+    "build": "tsup",
     "test": "vitest run",
     "audit:api": "node scripts/audit-api.mjs",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
@@ -544,6 +640,7 @@
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
+    "@forgeax/engine-render-kernel": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",

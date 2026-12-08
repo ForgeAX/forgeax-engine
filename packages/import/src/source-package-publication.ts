@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   type DdcArtifact,
   type DdcEntry,
@@ -25,26 +24,17 @@ import {
   type Result,
   type RuntimeAssetBinding,
 } from '@forgeax/engine-types';
+import { defined, errorMessage, isRecord, lowerGuidSet } from './pack-value.js';
+import { sha256Digest } from './scriptable-pack-product-cache.js';
 import {
   type SourcePackageError,
   type SourcePackageErrorContext,
   sourcePackageError,
 } from './source-package-errors.js';
 
-interface SourcePackageDdcEntryInput {
-  readonly root: string;
-  readonly entry: DdcEntryInput;
-  readonly context: SourcePackageErrorContext;
-}
-
 interface StagedSourcePackageDdc extends DdcPublicationAttempt {
   readonly root: string;
   readonly context: SourcePackageErrorContext;
-}
-
-interface ImmutablePackSelection {
-  readonly payload: unknown;
-  readonly publicationGeneration?: number;
 }
 
 export interface ImportPublicationInput {
@@ -108,34 +98,23 @@ export type StagedImportPublicationResult =
   | { readonly ok: true; readonly candidate: StagedImportPublication }
   | { readonly ok: false; readonly error: ImportPublicationError; readonly head: DdcHead };
 
-function publicationTiming(stage: string, started: number | undefined): void {
-  if (started === undefined) return;
-  try {
-    process.stderr.write(
-      `[forgeax.meta-publication.timing] ${JSON.stringify({ stage, elapsedMs: performance.now() - started })}\n`,
-    );
-  } catch {
-    // Optional diagnostics do not change publication outcomes.
-  }
-}
+const isCurrentHead = (head: DdcHead, key: string) =>
+  head.state === 'current' && head.currentKey === key;
 
-function inspectHead(root: string, guid: string, desiredKey: string): Promise<DdcHead> {
-  return new DdcLifecycle(root).inspect(guid, desiredKey);
-}
+const inspectHead = (root: string, guid: string, desiredKey: string) =>
+  new DdcLifecycle(root).inspect(guid, desiredKey);
 
 const PUBLICATION_SETTLE_TIMEOUT_MS = 5_000;
 const PUBLICATION_SETTLE_POLL_MS = 10;
 
 async function inspectAfterSupersededCommit(candidate: StagedSourcePackageDdc): Promise<DdcHead> {
   let head = await inspectHead(candidate.root, candidate.lease.guid, candidate.lease.desiredKey);
-  if (head.state === 'current' && head.currentKey === candidate.lease.desiredKey) return head;
+  if (isCurrentHead(head, candidate.lease.desiredKey)) return head;
 
   // A newer owner may already have superseded this lease while it is still
-  // cooking.  The strict DDC CAS correctly returns `stale` to this candidate;
+  // cooking. The strict DDC CAS correctly returns `stale` to this candidate;
   // wait for that owner to publish before turning an equivalent publication
-  // into a user-visible import failure.  The wait is bounded so a crashed
-  // owner never leaves the caller hanging and a different desired key still
-  // fails closed.
+  // into a user-visible import failure.
   const deadline = Date.now() + PUBLICATION_SETTLE_TIMEOUT_MS;
   while (
     Date.now() < deadline &&
@@ -145,19 +124,22 @@ async function inspectAfterSupersededCommit(candidate: StagedSourcePackageDdc): 
   ) {
     await new Promise((resolve) => setTimeout(resolve, PUBLICATION_SETTLE_POLL_MS));
     head = await inspectHead(candidate.root, candidate.lease.guid, candidate.lease.desiredKey);
-    if (head.state === 'current' && head.currentKey === candidate.lease.desiredKey) return head;
+    if (isCurrentHead(head, candidate.lease.desiredKey)) return head;
   }
   return head;
 }
 
 async function stageSourcePackageDdc(
-  input: SourcePackageDdcEntryInput,
+  root: string,
+  entry: DdcEntryInput,
+  context: SourcePackageErrorContext,
 ): Promise<Result<StagedSourcePackageDdc, SourcePackageError>> {
   try {
-    const candidate = await new DdcLifecycle(input.root).stagePublication(input.entry);
-    return ok(Object.assign(candidate, { root: input.root, context: input.context }));
+    return ok(
+      Object.assign(await new DdcLifecycle(root).stagePublication(entry), { root, context }),
+    );
   } catch (error) {
-    return err(sourcePackageDdcFailure(input.context, error));
+    return err(sourcePackageDdcFailure(context, error));
   }
 }
 
@@ -167,7 +149,7 @@ function sourcePackageDdcFailure(
 ): SourcePackageError {
   return sourcePackageError('source-package-ddc-failed', context, {
     stage: 'ddc',
-    reason: error instanceof Error ? error.message : String(error),
+    reason: errorMessage(error),
     ...(error instanceof DdcStoreError ? { ddcError: error.toBrowserProjection() } : {}),
   });
 }
@@ -177,36 +159,22 @@ function sourcePackageDdcFailure(
  * generation in receipt metadata; an existing matching entry reuses its exact
  * body so a generation change remains an idempotent cache hit.
  */
-async function immutablePackPayload(
-  input: ImportPublicationInput,
-): Promise<ImmutablePackSelection> {
+async function immutablePackPayload(input: ImportPublicationInput) {
   const semantic = stripRuntimePackLifecycle(input.pack);
   const existing = await new DdcEntryStore(input.root).readPayloadCandidate(input.desiredKey);
   if (
     existing !== null &&
     existing.guid.toLowerCase() === input.guid.toLowerCase() &&
     canonicalDdcJson(stripRuntimePackLifecycle(existing.payload)) === canonicalDdcJson(semantic)
-  ) {
+  )
     return {
       payload: existing.payload,
-      ...(existing.receipt.publicationGeneration === undefined
-        ? {}
-        : { publicationGeneration: existing.receipt.publicationGeneration }),
+      ...defined({ publicationGeneration: existing.receipt.publicationGeneration }),
     };
-  }
-  const generation = input.pack as { readonly generation?: unknown } | null;
-  const value = generation?.generation;
+  const value = isRecord(input.pack) ? input.pack.generation : undefined;
   const publicationGeneration =
-    typeof value === 'number' &&
-    Number.isSafeInteger(value) &&
-    value > 0 &&
-    !Array.isArray(input.pack)
-      ? value
-      : undefined;
-  return {
-    payload: semantic,
-    ...(publicationGeneration === undefined ? {} : { publicationGeneration }),
-  };
+    typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  return { payload: semantic, ...defined({ publicationGeneration }) };
 }
 
 async function commitSourcePackageDdc(
@@ -216,9 +184,7 @@ async function commitSourcePackageDdc(
     const commit = await candidate.commit();
     if (commit.result !== 'current') {
       const head = await inspectAfterSupersededCommit(candidate);
-      if (head.state === 'current' && head.currentKey === candidate.lease.desiredKey) {
-        return ok(head);
-      }
+      if (isCurrentHead(head, candidate.lease.desiredKey)) return ok(head);
       return err(
         sourcePackageError('source-package-ddc-failed', candidate.context, {
           stage: 'ddc',
@@ -231,16 +197,6 @@ async function commitSourcePackageDdc(
   } catch (error) {
     return err(sourcePackageDdcFailure(candidate.context, error));
   }
-}
-
-function importPublicationFailure(error: SourcePackageError): ImportPublicationError {
-  return {
-    code: error.code,
-    expected: error.expected,
-    hint: error.hint,
-    detail: error.detail.reason ?? error.detail.stage,
-    diagnostic: error,
-  };
 }
 
 function publicationContext(input: ImportPublicationInput): SourcePackageErrorContext {
@@ -278,21 +234,14 @@ function validatePublicationArtifactClosure(
     if (Object.hasOwn(available, path)) mismatched.push(`${path}: duplicate body`);
     available[path] = { mediaType, bytes };
   }
-  if (
-    pack === null ||
-    typeof pack !== 'object' ||
-    (pack as { readonly schemaVersion?: unknown }).schemaVersion !== '2.0.0' ||
-    (pack as { readonly kind?: unknown }).kind !== 'internal-text-package'
-  ) {
+  if (!isRecord(pack) || pack.schemaVersion !== '2.0.0' || pack.kind !== 'internal-text-package')
     return ok(available);
-  }
   const manifest = importArtifactManifest(pack);
   if (!manifest.ok) return invalid(manifest.error);
   const required = manifest.value;
   const missing: string[] = [];
-  for (const path of Object.keys(available)) {
+  for (const path of Object.keys(available))
     if (!required.has(path)) mismatched.push(`${path}: unexpected body`);
-  }
   for (const [path, descriptor] of required) {
     const artifact = available[path];
     if (artifact === undefined) {
@@ -303,26 +252,18 @@ function validatePublicationArtifactClosure(
       mismatched.push(`${path}: body is not Uint8Array`);
       continue;
     }
-    if (descriptor.mediaType !== undefined && artifact.mediaType !== descriptor.mediaType) {
+    if (descriptor.mediaType !== undefined && artifact.mediaType !== descriptor.mediaType)
       mismatched.push(`${path}: media type mismatch`);
-    }
-    if (
-      descriptor.byteLength !== undefined &&
-      artifact.bytes.byteLength !== descriptor.byteLength
-    ) {
+    if (descriptor.byteLength !== undefined && artifact.bytes.byteLength !== descriptor.byteLength)
       mismatched.push(`${path}: byte length mismatch`);
-    }
-    if (descriptor.integrity !== undefined) {
-      const actualDigest = `sha256:${createHash('sha256').update(artifact.bytes).digest('hex')}`;
-      if (
-        descriptor.integrity.algorithm !== 'sha256' ||
-        descriptor.integrity.digest !== actualDigest
-      ) {
-        mismatched.push(`${path}: integrity mismatch`);
-      }
-    }
+    if (
+      descriptor.integrity !== undefined &&
+      (descriptor.integrity.algorithm !== 'sha256' ||
+        descriptor.integrity.digest !== sha256Digest(artifact.bytes))
+    )
+      mismatched.push(`${path}: integrity mismatch`);
   }
-  if (missing.length > 0 || mismatched.length > 0) {
+  if (missing.length > 0 || mismatched.length > 0)
     return err(
       sourcePackageError('source-package-publication-invalid', context, {
         stage: 'route-integrity',
@@ -331,8 +272,6 @@ function validatePublicationArtifactClosure(
         ...(mismatched.length === 0 ? {} : { unexpected: mismatched }),
       }),
     );
-  }
-
   return ok(available);
 }
 
@@ -341,9 +280,12 @@ function projectImportPublication(
   head: DdcHead,
   observedAt: number,
 ): { readonly catalog: readonly CatalogEntry[]; readonly revision: ResourceRevision } {
-  const digest = head.currentKey ?? input.desiredKey;
-  const revision: ResourceRevision = { digest, observedAt, rootId: input.root };
-  const published = new Set(input.publishedGuids.map((guid) => guid.toLowerCase()));
+  const revision: ResourceRevision = {
+    digest: head.currentKey ?? input.desiredKey,
+    observedAt,
+    rootId: input.root,
+  };
+  const published = lowerGuidSet(input.publishedGuids);
   const catalog = input.nextCatalog.map((row) => {
     if (!published.has(row.guid.toLowerCase())) return row;
     const previousLkg =
@@ -354,20 +296,15 @@ function projectImportPublication(
               candidate.guid.toLowerCase() === row.guid.toLowerCase() &&
               candidate.revision?.digest === head.lastKnownGoodKey,
           );
-    const projection =
-      row.projection === undefined
-        ? undefined
-        : (() => {
-            const { lastKnownGood: _staleLastKnownGood, ...withoutLastKnownGood } = row.projection;
-            return previousLkg?.packageUrl === undefined
-              ? withoutLastKnownGood
-              : { ...withoutLastKnownGood, lastKnownGood: { packageUrl: previousLkg.packageUrl } };
-          })();
-    return {
-      ...row,
-      revision,
-      ...(projection === undefined ? {} : { projection }),
-    };
+    let projection = row.projection;
+    if (projection !== undefined) {
+      const { lastKnownGood: _stale, ...rest } = projection;
+      projection =
+        previousLkg?.packageUrl === undefined
+          ? rest
+          : { ...rest, lastKnownGood: { packageUrl: previousLkg.packageUrl } };
+    }
+    return { ...row, revision, ...defined({ projection }) };
   });
   return { catalog, revision };
 }
@@ -514,46 +451,61 @@ async function failedImportPublication(
 ): Promise<Extract<ImportPublicationResult, { ok: false }>> {
   return {
     ok: false,
-    error: importPublicationFailure(error),
+    error: {
+      code: error.code,
+      expected: error.expected,
+      hint: error.hint,
+      detail: error.detail.reason ?? error.detail.stage,
+      diagnostic: error,
+    },
     head: await inspectHead(input.root, input.guid, input.desiredKey),
   };
+}
+
+async function timedStage<T>(enabled: boolean, stage: string, run: () => T | Promise<T>) {
+  const started = enabled ? performance.now() : undefined;
+  const result = await run();
+  if (started !== undefined) {
+    try {
+      process.stderr.write(
+        `[forgeax.meta-publication.timing] ${JSON.stringify({ stage, elapsedMs: performance.now() - started })}\n`,
+      );
+    } catch {
+      // Optional diagnostics do not change publication outcomes.
+    }
+  }
+  return result;
 }
 
 export async function stageImportPublication(
   input: ImportPublicationInput,
 ): Promise<StagedImportPublicationResult> {
   const timing = input.traceTiming === true;
-  let started = timing ? performance.now() : undefined;
-  const validatedArtifacts = validatePublicationArtifactClosure(input);
-  publicationTiming('artifact-closure', started);
+  const validatedArtifacts = await timedStage(timing, 'artifact-closure', () =>
+    validatePublicationArtifactClosure(input),
+  );
   if (!validatedArtifacts.ok) return failedImportPublication(input, validatedArtifacts.error);
-  const artifacts = validatedArtifacts.value;
-  started = timing ? performance.now() : undefined;
-  const selected = await immutablePackPayload(input);
-  publicationTiming('immutable-payload', started);
-  const { payload } = selected;
-  started = timing ? performance.now() : undefined;
-  const staged = await stageSourcePackageDdc({
-    root: input.root,
-    entry: {
-      key: input.desiredKey,
-      guid: input.guid,
-      payload,
-      refs: [],
-      artifacts,
-      receipt: {
-        guid: input.guid,
+  const selected = await timedStage(timing, 'immutable-payload', () => immutablePackPayload(input));
+  const staged = await timedStage(timing, 'ddc-stage', () =>
+    stageSourcePackageDdc(
+      input.root,
+      {
         key: input.desiredKey,
-        producer: IMPORT_PUBLICATION_PRODUCER,
-        inputFingerprint: input.desiredKey,
-        ...(selected.publicationGeneration === undefined
-          ? {}
-          : { publicationGeneration: selected.publicationGeneration }),
+        guid: input.guid,
+        payload: selected.payload,
+        refs: [],
+        artifacts: validatedArtifacts.value,
+        receipt: {
+          guid: input.guid,
+          key: input.desiredKey,
+          producer: IMPORT_PUBLICATION_PRODUCER,
+          inputFingerprint: input.desiredKey,
+          ...defined({ publicationGeneration: selected.publicationGeneration }),
+        },
       },
-    },
-    context: publicationContext(input),
-  });
-  publicationTiming('ddc-stage', started);
+      publicationContext(input),
+    ),
+  );
   if (!staged.ok) return failedImportPublication(input, staged.error);
   const lastKnownGoodKey =
     staged.value.previousHead.currentKey !== undefined &&
@@ -564,9 +516,8 @@ export async function stageImportPublication(
     ...staged.value.previousHead,
     state: 'cooking',
     currentKey: input.desiredKey,
-    ...(lastKnownGoodKey === undefined ? {} : { lastKnownGoodKey }),
+    ...defined({ lastKnownGoodKey }),
   };
-  const projected = projectImportPublication(input, projectedHead, Date.now());
   return {
     ok: true,
     candidate: {
@@ -574,8 +525,7 @@ export async function stageImportPublication(
       ddc: staged.value,
       key: input.desiredKey,
       head: projectedHead,
-      catalog: projected.catalog,
-      revision: projected.revision,
+      ...projectImportPublication(input, projectedHead, Date.now()),
     },
   };
 }
@@ -585,13 +535,11 @@ export async function commitImportPublication(
 ): Promise<ImportPublicationResult> {
   const publication = await commitSourcePackageDdc(candidate.ddc);
   if (!publication.ok) return failedImportPublication(candidate.input, publication.error);
-  const projected = projectImportPublication(candidate.input, publication.value, Date.now());
   return {
     ok: true,
     key: candidate.input.desiredKey,
     head: publication.value,
-    catalog: projected.catalog,
-    revision: projected.revision,
+    ...projectImportPublication(candidate.input, publication.value, Date.now()),
   };
 }
 

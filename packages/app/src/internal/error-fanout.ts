@@ -111,9 +111,7 @@ export class ErrorFanoutRegistry {
       return;
     }
     const snapshot = Array.from(this.listeners);
-    for (const cb of snapshot) {
-      cb(err);
-    }
+    for (const cb of snapshot) cb(err);
   }
 
   /**

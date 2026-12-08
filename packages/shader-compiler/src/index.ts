@@ -42,6 +42,7 @@ export {
 } from './errors.js';
 export {
   type ComposedMaterial,
+  composeMaterial,
   composeSurfaceSource,
   digestMaterialSourceClosure,
   type MaterialComposeCompiler,
@@ -55,7 +56,6 @@ export {
   type SurfaceCompositionStage,
   waterDeformationAbiSource,
 } from './material/compose.js';
-export { composeMaterial } from './material/compose-material.js';
 export {
   cookMaterialAsset,
   type GeneratedMaterialParameterProjection,
@@ -66,10 +66,7 @@ export {
   type MaterialCookRequest,
   materialVertexInputs,
 } from './material/cook.js';
-export {
-  generateMaterialDynamicInputAccessor,
-  materialDynamicInputModuleId,
-} from './material/dynamic-input.js';
+export * from './material/dynamic-input.js';
 export {
   type LoweredStandardContract,
   lowerStandardContract,
@@ -89,15 +86,7 @@ export {
   type MaterialNativeCookerOptions,
   materialCookPublication,
 } from './material/native-cooker.js';
-export {
-  captureMaterialSourceSnapshot,
-  collectMaterialSources,
-  createMaterialPackCooker,
-  listMaterialSourcePaths,
-  type MaterialPackCookProfile,
-  type MaterialSourceSnapshot,
-  materialShaderSourceRoots,
-} from './material/pack-cooker.js';
+export * from './material/pack-cooker.js';
 export {
   characterizeMaterialWgslProfile,
   MATERIAL_WGSL_PROFILE,
@@ -107,12 +96,7 @@ export {
   type MaterialWgslProfileFeature,
   validateMaterialWgslSource,
 } from './material/profile.js';
-export {
-  type MaterialProjection,
-  type MaterialProjectionContext,
-  type MaterialStaticSelection,
-  projectMaterial,
-} from './material/project.js';
+export * from './material/project.js';
 export {
   type CookedRayMaterial,
   cookRayMaterial,
@@ -120,20 +104,8 @@ export {
 } from './material/ray-material.js';
 export { validateMaterialProgramBindings } from './material/resource-contract.js';
 export { lowerSceneMaterialAddresses } from './material/scene-material-address.js';
-export {
-  buildMaterialSourceCatalog,
-  MaterialSourceCatalog,
-  type MaterialSourceCatalogInput,
-  type MaterialSourceInput,
-  type MaterialSourceRecord,
-} from './material/source-catalog.js';
-export {
-  createMaterialSpecializationKey,
-  type MaterialDefineValue,
-  type MaterialSpecializationKey,
-  type MaterialSpecializationKeyInput,
-  type MaterialSpecializationPassInput,
-} from './material/specialization-key.js';
+export * from './material/source-catalog.js';
+export * from './material/specialization-key.js';
 export {
   SINGLE_LAYER_MEDIUM_SURFACE_ABI,
   SINGLE_LAYER_MEDIUM_SURFACE_MODULE,
@@ -156,4 +128,5 @@ export {
   type ParsedReflection,
   parseReflection,
 } from './reflection.js';
+export { stockShaderVariants } from './stock-shader-families.js';
 export { createTextureGeneratorPackCooker } from './texture-generator-cooker.js';

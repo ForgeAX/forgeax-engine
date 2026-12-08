@@ -45,7 +45,7 @@ The output is the same Pack v2 durable payload used by ordinary importers. The
 `SCRIPTABLE_PACK_ASSET_KINDS` declares `plugin`, `mesh`, `material`, `scene`, `texture`, `texture-generator`,
 `gpu-texture`, `equirect`, `sampler`, `font`, `render-pipeline`, `tileset`,
 `video`, `skeleton`, `skin`, `animation-clip`, `animation-graph`, `audio`,
-`particle-effect`, `ies-profile`, `terrain`, `navigation-mesh`, `water-body`,
+`cloth`, `soft-body`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
 `water-zone`, `water-wave-set`, `water-brush-recipe`, and `water-simulation-recipe`.
 These Water kinds use the closed [Types contracts](../types/README.md) and the
 ordinary Pack producer bridge. All are loadable by GUID;
@@ -698,15 +698,16 @@ facts and the importer only produces validated derived output.
 |:--|:--|:--|
 | glTF `MSFT_lod` node relation | ordered root and lower mesh GUIDs | root `refs[]` contains every lower mesh |
 | FBX `FbxLODGroup` level relation | ordered root and lower mesh GUIDs | root `refs[]` contains every lower mesh |
-| sidecar `sourceOverrides.mesh.lods` | retained `screenCoverage` and source keys | every GUID resolves in the same package |
+| sidecar `sourceOverrides.mesh.lods` | retained `screenSize` and source keys | every GUID resolves in the same package |
 
-On first import the helper derives lower-level coverage with
+On first import the helper derives lower-level screen sizes (bounding-sphere
+diameter over view height, Unreal `ScreenSize`) with
 
-$$c_i = round6(0.5 \times 0.4^{i-1})$$
+$$s_i = round6(0.25 \times 0.4^{i-1})$$
 
 for `i = 1 .. n`, where `n` is the number of lower levels. This yields
-`0.5` for two total LODs, `0.5, 0.2` for three, and `0.5, 0.2, 0.08`
-for four. Existing legal sidecar values always win; only a newly appended
+`0.25` for two total LODs, `0.25, 0.1` for three, and `0.25, 0.1, 0.04`
+for four. Authored values may exceed 1. Existing legal sidecar values always win; only a newly appended
 suffix receives defaults. A changed middle source key or mesh GUID is rejected
 and the previous sidecar plus last-known-good product remains authoritative.
 
@@ -718,16 +719,16 @@ adapter; a shipped bundle must carry its build-time product and keeps
 
 ## Mesh LOD normalization and recovery
 
-`reconcileMeshLodMeta` reads the retained sidecar value directly. Both glTF and FBX use its admission policy: non-array values and entries without string source keys/GUIDs contribute no retained fact; numeric coverage still passes through the existing LOD contract validation.
+`reconcileMeshLodMeta` reads the retained sidecar value directly. Both glTF and FBX use its admission policy: non-array values and entries without string source keys/GUIDs contribute no retained fact; numeric screen sizes still pass through the existing LOD contract validation. A sidecar written before `screenSize` retains `screenCoverage` (diameter over half the view height), which is read as `screenSize = screenCoverage / 2` and keeps the perspective switch distances.
 
 The shared helper in `src/mesh-lod.ts` owns validation, default coverage, and
 prefix-stable reimport. For `n` lower levels, first-import defaults are derived
 once with:
 
-$$c_i = round6(0.5 * 0.4^{i-1}), 1 <= i <= n$$
+$$s_i = round6(0.25 * 0.4^{i-1}), 1 <= i <= n$$
 
-Thus two levels produce `0.5`, three produce `0.5, 0.2`, and four produce
-`0.5, 0.2, 0.08`. Existing legal sidecar values win; newly appended suffix
+Thus two levels produce `0.25`, three produce `0.25, 0.1`, and four produce
+`0.25, 0.1, 0.04`. Existing legal sidecar values win; newly appended suffix
 levels receive defaults. A middle sourceKey or GUID change is a structured
 topology/authority error, so the previous sidecar and LKG remain intact.
 
@@ -850,8 +851,8 @@ import { generateMeshLods } from '@forgeax/engine/import/mesh-lod-generator';
 const generated = (await generateMeshLods(sourceMesh, {
   maxError: 0.02,
   levels: [
-    { mesh: lod1Guid, triangleRatio: 0.5, screenCoverage: 0.5 },
-    { mesh: lod2Guid, triangleRatio: 0.25, screenCoverage: 0.2 },
+    { mesh: lod1Guid, triangleRatio: 0.5, screenSize: 0.25 },
+    { mesh: lod2Guid, triangleRatio: 0.25, screenSize: 0.1 },
   ],
 })).unwrap();
 // Publish generated.root under the original GUID and generated.meshes[i]
@@ -898,8 +899,8 @@ build: async ({ packageId, values }) => {
     'mesh/wheel-rim': {
       maxError: 0.005,
       levels: [
-        { triangleRatio: 0.6, screenCoverage: 0.5 },
-        { triangleRatio: 0.4, screenCoverage: 0.25, maxError: 0.02 },
+        { triangleRatio: 0.6, screenSize: 0.5 },
+        { triangleRatio: 0.4, screenSize: 0.25, maxError: 0.02 },
       ],
     },
   });

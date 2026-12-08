@@ -21,14 +21,14 @@ describe('Standard Surface lighting provenance', () => {
 
   it('keeps one selected Surface closure across lighting pass adapters', () => {
     const forward = source('default-standard-pbr.wgsl');
-    const skinned = source('default-standard-pbr-skin.wgsl');
     const shadow = source('shadow_caster.wgsl');
-    for (const shader of [forward, skinned, shadow]) {
+    for (const shader of [forward, shadow]) {
       expect(shader).toContain('#import forgeax_material::surface_v1');
       expect(shader).toContain('forgeax_material::slot::surface');
     }
+    expect(forward).toContain('#ifdef SKINNING_ENABLED');
     expect(forward).toContain('fn fs_main');
-    expect(skinned).toContain('fn fs_gbuffer');
+    expect(forward).toContain('fn fs_gbuffer');
     expect(shadow).toContain('fn fs_shadow');
     expect(provenance.closure).toBe('forgeax_material::surface_v1');
     expect(provenance.generation).toBeGreaterThan(0);
@@ -41,12 +41,16 @@ describe('Standard Surface lighting provenance', () => {
     expect(pbr).toContain('evalPoint');
     expect(pbr).toContain('evalSpot');
     expect(pbr).toContain('fs_gbuffer');
+    expect(pbr).toMatch(/#else\s+let environmentDir = n;\s+#endif/);
     expect(pbr).toContain(
-      'sampleStandardDiffuseIrradiance(viewSkylight, physicalNormal, transmissionAlbedo, skySh)',
+      'sampleStandardDiffuseIrradiance(viewSkylight, environmentDir, transmissionAlbedo, skySh)',
     );
     expect(pbr).toContain('evaluateStandardEnvironment(standardPositionWS');
     expect(pbr).toContain('evaluateStandardSurface');
-    expect(pbr).toContain('alphaClipThreshold');
+    expect(pbr).toContain(
+      'surfaceAlphaRejected(prepared.surface.opacity, prepared.surface.alphaClipThreshold)',
+    );
+    expect(source('alpha-hash.wgsl')).toContain('opacity <= threshold');
     // Volume integration is a post-lighting producer. Standard must not
     // reconstruct or apply a private analytic fog ray in any pass.
     expect(pbr).not.toContain('apply_fog');

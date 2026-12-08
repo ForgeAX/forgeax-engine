@@ -1,4 +1,5 @@
-import type { TextureBakeFilterInput } from './bake-ts';
+import { rustBakeSolidOcclusionBvhFull } from '@forgeax/modeling-kernel';
+import type { BakeRows, PreparedBake, TextureBakeFilterInput } from './bake-ts';
 
 const STORAGE = 0x80;
 const UNIFORM = 0x40;
@@ -6,19 +7,78 @@ const COPY_SRC = 0x4;
 const COPY_DST = 0x8;
 const MAP_READ = 0x1;
 const SIZE = 8;
+const AO_WIDTH = 64;
 
-// The CPU owns correspondence. Each guide here is one sampled texel, and each
-// output lane is one map at that texel. Separate passes preserve the CPU filter
-// order: denoise AO / estimate curvature, then apply crease-aware B-spline.
-const source = `
-struct Config {
-  width: u32, height: u32, texels: u32, radius: i32,
-  spline: u32, kind: vec4<u32>, rest: vec4<u32>,
+export const BAKE_GUIDE_WGSL = /* wgsl */ `struct Guide {
+  point: vec3<f32>,
+  weight: f32,
+  normal: vec3<f32>,
+  chart: i32,
+}`;
+
+export const BAKE_BVH_WGSL = /* wgsl */ `struct Node {
+  low: vec3<f32>,
+  first: i32,
+  high: vec3<f32>,
+  endAndCount: u32,
 }
-struct Guide {
-  point: vec3<f32>, weight: f32, normal: vec3<f32>, chart: i32,
+
+fn intersectBox(node: Node, o: vec3<f32>, d: vec3<f32>, limit: f32, pad: f32) -> bool {
+  var near = 0.0;
+  var far = limit + pad;
+  for (var i = 0u; i < 3u; i++) {
+    if (abs(d[i]) <= 1e-20) {
+      if (o[i] < node.low[i] || o[i] > node.high[i]) { return false; }
+    } else {
+      let lo = (node.low[i] - o[i]) / d[i];
+      let hi = (node.high[i] - o[i]) / d[i];
+      near = max(near, min(lo, hi));
+      far = min(far, max(lo, hi));
+    }
+  }
+  return near <= far;
 }
-@group(0) @binding(0) var<uniform> cfg: Config;
+
+fn turnAngle(i: u32) -> f32 {
+  var h = (i * 16u * 0x27d4eb2du) ^ 0x9c5cd5d7u;
+  h = (h ^ (h >> 15u)) * 0x85ebca6bu;
+  h = (h ^ (h >> 13u)) * 0xc2b2ae35u;
+  return f32(h ^ (h >> 16u)) * (6.283185307179586 / 4294967296.0);
+}
+
+fn helperBasisX(n: vec3<f32>) -> vec3<f32> {
+  let a = abs(n);
+  let helper = select(
+    select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), a.y <= a.z),
+    vec3<f32>(1.0, 0.0, 0.0),
+    a.x <= a.y && a.x <= a.z,
+  );
+  return normalize(cross(helper, n));
+}`;
+
+/** The fused GPU bake additionally reads back the magnitude of its first curvature map. */
+export function bakeFilterShader(curvatureReadback: boolean): string {
+  const captureCurvature = `  // Store |curvature| of the primary curvature map in scratch[curvOutOffset..+texels) for 4 MB readback
+  if (i32(id.z) == cfg.curvMap) {
+    scratch[cfg.curvOutOffset + i] = abs(finalVal.x);
+  }`;
+  return /* wgsl */ `
+struct FilterConfig {
+  width: u32,
+  height: u32,
+  texels: u32,
+  radius: i32,
+  spline: u32,
+  curvMap: i32,
+  curvOutOffset: u32,
+  pad1: u32,
+  kind: vec4<u32>,
+  rest: vec4<u32>,
+}
+
+${BAKE_GUIDE_WGSL}
+
+@group(0) @binding(0) var<uniform> cfg: FilterConfig;
 @group(0) @binding(1) var<storage, read> guides: array<Guide>;
 @group(0) @binding(2) var<storage, read> sampled: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> scratch: array<f32>;
@@ -65,7 +125,7 @@ fn denoise(p: vec2<i32>, g: Guide, base: u32, own: f32) -> f32 {
       let j = neighbor(p + vec2(x, y), g.chart);
       if (j < 0) { continue; }
       let agree = dot(g.normal, guides[j].normal);
-      let fall = 1.0 - f32(x*x + y*y) / reach;
+      let fall = 1.0 - f32(x * x + y * y) / reach;
       if (agree <= 0.0 || fall <= 0.0) { continue; }
       let a2 = agree * agree;
       let a4 = a2 * a2;
@@ -95,7 +155,7 @@ fn prefilter(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 }
 
-fn value(i: u32, base: u32, kind: u32) -> vec4<f32> {
+fn filteredValue(i: u32, base: u32, kind: u32) -> vec4<f32> {
   var channels = sampled[base + i] / guides[i].weight;
   if (kind == 1u || kind == 2u) { channels.x = scratch[base + i]; }
   return channels;
@@ -113,27 +173,57 @@ fn splineFilter(@builtin(global_invocation_id) id: vec3<u32>) {
     result[base + i] = sampled[base + i];
     return;
   }
+  var finalVal: vec4<f32>;
   if (cfg.spline == 0u) {
-    result[base + i] = value(i, base, kind);
-    return;
-  }
-  var sum = vec4<f32>(0);
-  var total = 0.0;
-  for (var y = -1; y <= 1; y++) {
-    for (var x = -1; x <= 1; x++) {
-      let j = neighbor(vec2<i32>(id.xy) + vec2(x, y), g.chart);
-      if (j < 0) { continue; }
-      let n = guides[j].normal;
-      if (u32(j) != i && dot(g.normal, g.normal) > 0.5 &&
-        dot(n, n) > 0.5 && dot(g.normal, n) < 0.9396926207859084) { continue; }
-      let w = select(1.0, 4.0, x == 0) * select(1.0, 4.0, y == 0);
-      sum += w * value(u32(j), base, kind);
-      total += w;
+    finalVal = filteredValue(i, base, kind);
+  } else {
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var y = -1; y <= 1; y++) {
+      for (var x = -1; x <= 1; x++) {
+        let j = neighbor(vec2<i32>(id.xy) + vec2(x, y), g.chart);
+        if (j < 0) { continue; }
+        let n = guides[j].normal;
+        if (u32(j) != i && dot(g.normal, g.normal) > 0.5 &&
+            dot(n, n) > 0.5 && dot(g.normal, n) < 0.9396926207859084) { continue; }
+        let w = select(1.0, 4.0, x == 0) * select(1.0, 4.0, y == 0);
+        sum += w * filteredValue(u32(j), base, kind);
+        total += w;
+      }
     }
+    finalVal = sum / total;
   }
-  result[base + i] = sum / total;
+  result[base + i] = finalVal;
+${curvatureReadback ? captureCurvature : ''}
 }
 `;
+}
+
+const source = bakeFilterShader(false);
+
+export function writeBakeFilterConfig(
+  range: ArrayBuffer,
+  width: number,
+  height: number,
+  maps: TextureBakeFilterInput['maps'],
+  denoise: number,
+  bspline: boolean,
+): Uint32Array {
+  const words = new Uint32Array(range);
+  words.set([width, height, width * height, denoise, Number(bspline)]);
+  for (let i = 0; i < maps.length; i++) {
+    const map = maps[i];
+    words[8 + i] =
+      map === 'materialId'
+        ? 3
+        : map === 'curvature' || map === 'cavity' || map === 'edgeWear'
+          ? 1
+          : denoise > 0 && (map === 'ao' || map === 'ormh')
+            ? 2
+            : 0;
+  }
+  return words;
+}
 
 export async function filterBakeTexture(device: GPUDevice, input: TextureBakeFilterInput) {
   const {
@@ -160,17 +250,7 @@ export async function filterBakeTexture(device: GPUDevice, input: TextureBakeFil
     return undefined;
   return withBakeGpuBuffers(device, async ({ make }) => {
     const config = make(64, UNIFORM, (range) => {
-      const words = new Uint32Array(range);
-      words.set([w, h, texels, denoise, Number(bspline)]);
-      for (const [index, map] of maps.entries())
-        words[4 * (2 + (index >> 2)) + (index % 4)] =
-          map === 'materialId'
-            ? 3
-            : map === 'curvature' || map === 'cavity' || map === 'edgeWear'
-              ? 1
-              : denoise > 0 && (map === 'ao' || map === 'ormh')
-                ? 2
-                : 0;
+      writeBakeFilterConfig(range, w, h, maps, denoise, bspline);
     });
     const guides = make(guideBytes, STORAGE, (range) => {
       const values = new Float32Array(range);
@@ -201,20 +281,8 @@ export async function filterBakeTexture(device: GPUDevice, input: TextureBakeFil
     const scratch = make(atlasBytes / 4, STORAGE);
     const result = make(atlasBytes, STORAGE | COPY_SRC);
     const readback = make(atlasBytes, MAP_READ | COPY_DST);
-    const layout = device.createBindGroupLayout({
-      entries: [config, guides, sampled, scratch, result].map((_, binding) => ({
-        binding,
-        visibility: 4,
-        buffer: { type: binding === 0 ? 'uniform' : binding < 3 ? 'read-only-storage' : 'storage' },
-      })),
-    });
-    const bindings = device.createBindGroup({
-      layout,
-      entries: [config, guides, sampled, scratch, result].map((buffer, binding) => ({
-        binding,
-        resource: { buffer },
-      })),
-    });
+    const layout = bakeBufferLayout(device, [1, 2], [3, 4]);
+    const bindings = bindBakeBuffers(device, layout, [config, guides, sampled, scratch, result]);
     const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
     const module = device.createShaderModule({ label: 'Modeling bake UV filters', code: source });
     const commands = device.createCommandEncoder();
@@ -223,11 +291,14 @@ export async function filterBakeTexture(device: GPUDevice, input: TextureBakeFil
         layout: pipelineLayout,
         compute: { module, entryPoint },
       });
-      const pass = commands.beginComputePass();
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, bindings);
-      pass.dispatchWorkgroups(Math.ceil(w / SIZE), Math.ceil(h / SIZE), maps.length);
-      pass.end();
+      dispatchBakePass(
+        commands,
+        pipeline,
+        bindings,
+        Math.ceil(w / SIZE),
+        Math.ceil(h / SIZE),
+        maps.length,
+      );
     }
     commands.copyBufferToBuffer(result, 0, readback, 0, atlasBytes);
     device.queue.submit([commands.finish()]);
@@ -237,6 +308,51 @@ export async function filterBakeTexture(device: GPUDevice, input: TextureBakeFil
     readback.unmap();
     return maps.map((_, i) => new Float32Array(bytes, i * mapBytes, texels * 4));
   });
+}
+
+/** Compute bind group zero has the config at binding 0 and explicitly numbered storage slots. */
+export function bakeBufferLayout(
+  device: GPUDevice,
+  read: readonly number[],
+  write: readonly number[],
+): GPUBindGroupLayout {
+  const entry = (binding: number, type: GPUBufferBindingType): GPUBindGroupLayoutEntry => ({
+    binding,
+    visibility: 4,
+    buffer: { type },
+  });
+  const entries = [entry(0, 'uniform')];
+  for (const binding of read) entries.push(entry(binding, 'read-only-storage'));
+  for (const binding of write) entries.push(entry(binding, 'storage'));
+  return device.createBindGroupLayout({ entries: entries.sort((a, b) => a.binding - b.binding) });
+}
+
+export function bindBakeBuffers(
+  device: GPUDevice,
+  layout: GPUBindGroupLayout,
+  buffers: readonly (GPUBuffer | undefined)[],
+): GPUBindGroup {
+  const entries: GPUBindGroupEntry[] = [];
+  for (let binding = 0; binding < buffers.length; binding++) {
+    const buffer = buffers[binding];
+    if (buffer !== undefined) entries.push({ binding, resource: { buffer } });
+  }
+  return device.createBindGroup({ layout, entries });
+}
+
+export function dispatchBakePass(
+  encoder: GPUCommandEncoder,
+  pipeline: GPUComputePipeline,
+  bindings: GPUBindGroup,
+  x: number,
+  y?: number,
+  z?: number,
+): void {
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bindings);
+  pass.dispatchWorkgroups(x, y, z);
+  pass.end();
 }
 
 export async function withBakeGpuBuffers<T>(
@@ -288,16 +404,9 @@ function createBakeGpuBuffers(device: GPUDevice) {
         layout: 'auto',
         compute: { module, entryPoint },
       });
-      const bindGroup = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: inputs.map((buffer, binding) => ({ binding, resource: { buffer } })),
-      });
+      const bindGroup = bindBakeBuffers(device, pipeline.getBindGroupLayout(0), inputs);
       const commands = device.createCommandEncoder();
-      const pass = commands.beginComputePass();
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, bindGroup);
-      pass.dispatchWorkgroups(width, height);
-      pass.end();
+      dispatchBakePass(commands, pipeline, bindGroup, width, height);
       const read = make(output.size, MAP_READ | COPY_DST);
       commands.copyBufferToBuffer(output, 0, read, 0, output.size);
       device.queue.submit([commands.finish()]);
@@ -308,6 +417,171 @@ function createBakeGpuBuffers(device: GPUDevice) {
     },
     close() {
       for (const buffer of buffers) buffer.destroy();
+    },
+  };
+}
+
+const AO_SHADER = /* wgsl */ `
+struct Config { width: u32, height: u32, rays: u32, epsilon: f32 }
+${BAKE_BVH_WGSL}
+struct Triangle { a: vec3<f32>, e1: vec3<f32>, e2: vec3<f32> }
+struct Group { root: i32, reach: f32 }
+struct Sample { point: vec3<f32>, group: i32, normal: vec3<f32> }
+@group(0) @binding(0) var<uniform> cfg: Config;
+@group(0) @binding(1) var<storage, read> nodes: array<Node>;
+@group(0) @binding(2) var<storage, read> triangles: array<Triangle>;
+@group(0) @binding(3) var<storage, read> groups: array<Group>;
+@group(0) @binding(4) var<storage, read> samples: array<Sample>;
+@group(0) @binding(5) var<storage, read> rays: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> out: array<f32>;
+
+fn distance(tri: Triangle, o: vec3<f32>, d: vec3<f32>, limit: f32) -> f32 {
+  let p = cross(d, tri.e2);
+  let det = dot(tri.e1, p);
+  if (det == 0.0) { return limit; }
+  let s = o - tri.a;
+  let u = dot(s, p) / det;
+  if (u < 0.0 || u > 1.0) { return limit; }
+  let q = cross(s, tri.e1);
+  let v = dot(d, q) / det;
+  if (v < 0.0 || u + v > 1.0) { return limit; }
+  let t = dot(tri.e2, q) / det;
+  return select(limit, t, t >= 0.0 && t < limit);
+}
+
+fn traceDistance(root: i32, o: vec3<f32>, d: vec3<f32>, reach: f32) -> f32 {
+  var limit = reach;
+  var i = u32(root);
+  let end = nodes[i].endAndCount >> 4;
+  while i < end {
+    let node = nodes[i];
+    if !intersectBox(node, o, d, limit, 0.0) {
+      i = node.endAndCount >> 4;
+      continue;
+    }
+    if node.first < 0 {
+      let start = u32(-1 - node.first);
+      let count = node.endAndCount & 15u;
+      for (var t = 0u; t < count; t++) { limit = distance(triangles[start + t], o, d, limit); }
+    }
+    i++;
+  }
+  return limit;
+}
+
+@compute @workgroup_size(${AO_WIDTH})
+fn occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
+  if id.x >= cfg.width || id.y >= cfg.height { return; }
+  let i = id.y * cfg.width + id.x;
+  let at = samples[i];
+  if at.group < 0 { return; }
+  let group = groups[at.group];
+  if group.root < 0 { out[i] = 1.0; return; }
+  let n = at.normal;
+  let e1 = helperBasisX(n);
+  let e2 = cross(n, e1);
+  let o = at.point + cfg.epsilon * n;
+  let ang = turnAngle(i);
+  let c = cos(ang);
+  let s = sin(ang);
+  var sum = 0.0;
+  for (var k = 0u; k < cfg.rays; k++) {
+    let r = rays[k];
+    let d = e1 * (r.x * c - r.y * s) + e2 * (r.x * s + r.y * c) + n * r.z;
+    sum += traceDistance(group.root, o, d, group.reach) / group.reach;
+  }
+  out[i] = sum / f32(cfg.rays);
+}
+`;
+
+export function prepareBakeOcclusion(
+  device: GPUDevice,
+  { params, baker, groups }: PreparedBake,
+  width: number,
+  height: number,
+) {
+  const { ao } = params;
+  const aoMaps = params.maps.flatMap((kind, index) =>
+    kind === 'ao' || kind === 'ormh' ? [index] : [],
+  );
+  if (
+    params.samples !== 1 ||
+    ao.scope !== 'group' ||
+    ao.floor !== undefined ||
+    ao.attenuation !== 'linear' ||
+    ao.rays > 64 ||
+    ao.denoise === 0 ||
+    aoMaps.length === 0 ||
+    device.limits.maxStorageBuffersPerShaderStage < 6 ||
+    width * height * 32 > device.limits.maxStorageBufferBindingSize ||
+    height > device.limits.maxComputeWorkgroupsPerDimension
+  )
+    return undefined;
+  const bvhRes = rustBakeSolidOcclusionBvhFull(baker.handle);
+  if (!bvhRes.ok || !bvhRes.value.ok) return undefined;
+  const { nodes, triangles, roots } = bvhRes.value.value;
+  if (
+    nodes.length === 0 ||
+    triangles.length === 0 ||
+    Math.max(nodes.byteLength, triangles.byteLength) > device.limits.maxStorageBufferBindingSize
+  )
+    return undefined;
+  const sampleGroups = new Int32Array(width * height).fill(-1);
+  const { offset, rays } = baker.occlusionInputs();
+  return {
+    sampleGroups,
+    async apply(rows: BakeRows) {
+      await withBakeGpuBuffers(device, async ({ input, uniform, readStorage, dispatch }) => {
+        const config = uniform(16, (data) => {
+          new Uint32Array(data).set([width, height, ao.rays]);
+          new Float32Array(data)[3] = offset;
+        });
+        const nodeData = input(nodes.byteLength, (data) => new Uint32Array(data).set(nodes));
+        const triangleData = input(triangles.byteLength, (data) =>
+          new Float32Array(data).set(triangles),
+        );
+        const groupData = input(groups.length * 8, (data) => {
+          const ints = new Int32Array(data);
+          const reals = new Float32Array(data);
+          for (const [i, group] of groups.entries()) {
+            ints[i * 2] = roots[i] as number;
+            reals[i * 2 + 1] = group.aoDistance;
+          }
+        });
+        const samples = input(sampleGroups.length * 32, (data) => {
+          const coords = new Float32Array(data);
+          const index = new Int32Array(data);
+          for (const [i, group] of sampleGroups.entries()) {
+            const at = i * 8;
+            index[at + 3] = group;
+            if (group < 0) continue;
+            for (let c = 0; c < 3; c++) {
+              coords[at + c] = rows.point[i * 3 + c] as number;
+              coords[at + 4 + c] = rows.normal[i * 3 + c] as number;
+            }
+          }
+        });
+        const rayData = input(ao.rays * 16, (data) => {
+          const coords = new Float32Array(data);
+          for (let i = 0; i < ao.rays; i++) coords.set(rays.subarray(i * 3, i * 3 + 3), i * 4);
+        });
+        const result = readStorage(sampleGroups.byteLength);
+        const read = new Float32Array(
+          await dispatch(
+            AO_SHADER,
+            'occlusion',
+            [config, nodeData, triangleData, groupData, samples, rayData, result],
+            result,
+            Math.ceil(width / AO_WIDTH),
+            height,
+          ),
+        );
+        for (const map of aoMaps) {
+          const values = rows.sums[map] as Float64Array;
+          for (let i = 0; i < sampleGroups.length; i++)
+            if ((sampleGroups[i] as number) >= 0) values[i * 4] = read[i] as number;
+        }
+      });
     },
   };
 }

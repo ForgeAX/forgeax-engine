@@ -13,13 +13,12 @@ export type GpuPassTimingTickResult = Omit<
   'passName' | 'passKind' | 'executionIndex' | 'measurementSource'
 >;
 
-function failure(
-  code: GpuPassTimingError['code'],
+function rangeFail(
   expected: string,
   hint: string,
   detail: { readonly [key: string]: null | boolean | number | string },
-): GpuPassTimingError {
-  return { code, expected, hint, detail };
+): Result<never, GpuPassTimingError> {
+  return err({ code: 'timestamp-range-invalid', expected, hint, detail });
 }
 
 function decimal(value: string): bigint | undefined {
@@ -31,46 +30,36 @@ export function parseGpuPassTimingTicks(
 ): Result<GpuPassTimingTickResult, GpuPassTimingError> {
   const period = input.timestampPeriodNanoseconds;
   if (!Number.isFinite(period) || period <= 0) {
-    return err(
-      failure(
-        'timestamp-period-unavailable',
-        'timestampPeriodNanoseconds is finite and greater than zero',
-        'use a device with a trustworthy positive timestamp period',
-        { timestampPeriodNanoseconds: period },
-      ),
-    );
+    return err({
+      code: 'timestamp-period-unavailable',
+      expected: 'timestampPeriodNanoseconds is finite and greater than zero',
+      hint: 'use a device with a trustworthy positive timestamp period',
+      detail: { timestampPeriodNanoseconds: period },
+    });
   }
+  const ticks = { beginningTick: input.beginningTick, endTick: input.endTick };
   const beginning = decimal(input.beginningTick);
   const end = decimal(input.endTick);
   if (beginning === undefined || end === undefined) {
-    return err(
-      failure(
-        'timestamp-range-invalid',
-        'raw timestamp ticks are unsigned decimal strings',
-        'retain the GPU u64 readback as a decimal string before parsing',
-        { beginningTick: input.beginningTick, endTick: input.endTick },
-      ),
+    return rangeFail(
+      'raw timestamp ticks are unsigned decimal strings',
+      'retain the GPU u64 readback as a decimal string before parsing',
+      ticks,
     );
   }
   if (end < beginning) {
-    return err(
-      failure(
-        'timestamp-range-invalid',
-        'end tick is greater than or equal to beginning tick',
-        'discard the readback and wait for a later receipt',
-        { beginningTick: input.beginningTick, endTick: input.endTick },
-      ),
+    return rangeFail(
+      'end tick is greater than or equal to beginning tick',
+      'discard the readback and wait for a later receipt',
+      ticks,
     );
   }
   const delta = end - beginning;
   if (delta > BigInt(Number.MAX_SAFE_INTEGER)) {
-    return err(
-      failure(
-        'timestamp-range-invalid',
-        'tick delta converts to a safe finite duration',
-        'use a bounded timestamp range or capture a later receipt',
-        { beginningTick: input.beginningTick, endTick: input.endTick },
-      ),
+    return rangeFail(
+      'tick delta converts to a safe finite duration',
+      'use a bounded timestamp range or capture a later receipt',
+      ticks,
     );
   }
   const durationNanoseconds = Number(delta) * period;
@@ -78,13 +67,10 @@ export function parseGpuPassTimingTicks(
     !Number.isFinite(durationNanoseconds) ||
     !Number.isSafeInteger(Math.round(durationNanoseconds))
   ) {
-    return err(
-      failure(
-        'timestamp-range-invalid',
-        'derived duration is finite and safely representable',
-        'use a smaller tick range or a trustworthy timestamp period',
-        { timestampPeriodNanoseconds: period },
-      ),
+    return rangeFail(
+      'derived duration is finite and safely representable',
+      'use a smaller tick range or a trustworthy timestamp period',
+      { timestampPeriodNanoseconds: period },
     );
   }
   return ok({

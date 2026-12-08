@@ -1,14 +1,13 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { atan2, hypot2 } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import type { Tuple3 } from '../geom';
 import { model } from '../model';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  checkRanges,
   degrees,
   finishPart,
-  inRange,
   type Range,
   type RecipeNaming,
   type RecipePart,
@@ -53,21 +52,18 @@ export function overCenterLock(options: OverCenterLockOptions): Result<RecipePar
   const { span, overCentre, width, thickness } = options;
   const stopGap = options.stopGap ?? 0.0002;
   if (!(overCentre > 0)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'an over-centre lock rests past the line A-B: overCentre > 0',
-        { overCentre },
-        'a toggle at or before its centre line is pushed open by its load; move M past the line',
-      ),
+    return invalidArgument(
+      'an over-centre lock rests past the line A-B: overCentre > 0',
+      { overCentre },
+      'a toggle at or before its centre line is pushed open by its load; move M past the line',
     );
   }
-  const checked = checkAll([
-    () => inRange('span', span, OVER_CENTER_LOCK_RANGES.span),
-    () => inRange('overCentre', overCentre, [span * 0.005, span * 0.2]),
-    () => inRange('width', width, [span * 0.03, span * 0.3]),
-    () => inRange('thickness', thickness, [span * 0.01, span * 0.15]),
-    () => inRange('stopGap', stopGap, OVER_CENTER_LOCK_RANGES.stopGap),
+  const checked = checkRanges([
+    ['span', span, OVER_CENTER_LOCK_RANGES.span],
+    ['overCentre', overCentre, [span * 0.005, span * 0.2]],
+    ['width', width, [span * 0.03, span * 0.3]],
+    ['thickness', thickness, [span * 0.01, span * 0.15]],
+    ['stopGap', stopGap, OVER_CENTER_LOCK_RANGES.stopGap],
   ]);
   if (!checked.ok) return checked;
   const half = span / 2;

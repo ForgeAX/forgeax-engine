@@ -48,11 +48,28 @@ interface SourceViewHost {
 }
 
 function invalid(expected: string): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
+  return RhiError.invalidDescriptor(
     expected,
-    hint: 'retry first View preparation for the original live Source and camera demand',
-  });
+    'retry first View preparation for the original live Source and camera demand',
+  );
+}
+
+function runSafe(action: () => void, failures: unknown[]): void {
+  try {
+    action();
+  } catch (cause) {
+    failures.push(cause);
+  }
+}
+
+async function collectSettledResults(
+  promises: readonly Promise<Result<unknown, unknown>>[],
+  failures: unknown[],
+): Promise<void> {
+  for (const result of await Promise.allSettled(promises)) {
+    if (result.status === 'rejected') failures.push(result.reason);
+    else if (!result.value.ok) failures.push(result.value.error);
+  }
 }
 
 function captureSourceViews(
@@ -77,8 +94,7 @@ function captureSourceViews(
       device: owner.internals.device,
       production: owner.gpuDriven,
       pipeline: context.getPipelineState(),
-      graph: owner.frameState.compiledFrameGraph,
-      graphGeneration: owner.frameState.compiledFrameGraphGeneration,
+      binding: owner.frameState.compiledFrameGraph?.nativeResources,
     };
   });
   const device = facts[0]?.device;
@@ -100,33 +116,22 @@ function captureSourceViews(
       )
     );
   };
-  const live = () => {
-    if (!cameraCurrent() || !current() || !cameraCurrent()) return false;
-    const actual = host.owners();
-    return (
-      !renderSubmission(host.world).open &&
-      host.composition.entry === entry &&
-      host.composition.gpuSceneResident === scene &&
-      scene.live &&
-      selected.isCurrent() &&
-      entry.topology.hasResidencyGroup(group) &&
-      entry.topology.residentSourcePlan() === resident &&
-      actual.length === captured.length &&
-      facts.every(
-        (fact, index) =>
-          fact.owner === actual[index] &&
-          recordContext(fact.owner.internals) === fact.context &&
-          fact.context.deviceScope === fact.scope &&
-          fact.owner.internals.device === fact.device &&
-          fact.context.getPipelineState() === fact.pipeline &&
-          fact.owner.gpuDriven === fact.production &&
-          fact.owner.frameState.compiledFrameGraph === fact.graph &&
-          fact.owner.frameState.compiledFrameGraphGeneration === fact.graphGeneration &&
-          (fact.graph === null || !fact.graph.graph.isRetired()) &&
-          fact.scope.isAlive(),
-      )
+  const live = () =>
+    cameraCurrent() &&
+    current() &&
+    ownersCurrent() &&
+    !renderSubmission(host.world).open &&
+    host.composition.entry === entry &&
+    host.composition.gpuSceneResident === scene &&
+    scene.live &&
+    selected.isCurrent() &&
+    entry.topology.hasResidencyGroup(group) &&
+    entry.topology.residentSourcePlan() === resident &&
+    facts.every(
+      (fact) =>
+        fact.owner.frameState.compiledFrameGraph?.nativeResources === fact.binding &&
+        fact.binding?.isRetired() !== true,
     );
-  };
   return { entry, scene, captured, device, live, ownersCurrent };
 }
 
@@ -217,16 +222,8 @@ function releaseInitialInputs(
   causes: readonly unknown[],
 ): void {
   const failures: unknown[] = [];
-  try {
-    binding?.release();
-  } catch (cause) {
-    failures.push(cause);
-  }
-  try {
-    input.release();
-  } catch (cause) {
-    failures.push(cause);
-  }
+  runSafe(() => binding?.release(), failures);
+  runSafe(() => input.release(), failures);
   if (failures.length > 0)
     throw new AggregateError([...causes, ...failures], 'Initial View Inputs cleanup failed');
 }
@@ -310,37 +307,17 @@ export function prepareInitialSourceViews(
         // but return the generator only after that synchronous resume unwinds.
         retiring = Promise.resolve().then(async () => {
           const failures: unknown[] = [];
-          for (const release of scope.releases.splice(0)) {
-            try {
-              release();
-            } catch (cause) {
-              failures.push(cause);
-            }
-          }
-          try {
-            work.return(undefined);
-          } catch (cause) {
-            failures.push(cause);
-          }
-          const graphs = await Promise.allSettled(
+          for (const release of scope.releases.splice(0)) runSafe(release, failures);
+          runSafe(() => work.return(undefined), failures);
+          await collectSettledResults(
             scope.graphs.map(async (graph) => graph.retire()),
+            failures,
           );
-          for (const result of graphs) {
-            if (result.status === 'rejected') failures.push(result.reason);
-            else if (!result.value.ok) failures.push(result.value.error);
-          }
-          try {
-            releaseInitialViews(scope.storages, scope.undo, []);
-          } catch (cause) {
-            failures.push(cause);
-          }
-          const results = await Promise.allSettled(
+          runSafe(() => releaseInitialViews(scope.storages, scope.undo, []), failures);
+          await collectSettledResults(
             scope.preparations.map(async (preparation) => preparation.settleRetirement()),
+            failures,
           );
-          for (const result of results) {
-            if (result.status === 'rejected') failures.push(result.reason);
-            else if (!result.value.ok) failures.push(result.value.error);
-          }
           if (failures.length === 0) {
             scope.preparations.length = 0;
             scope.graphs.length = 0;
@@ -410,28 +387,16 @@ function* initialSourceViews(
     }
     yield* prepareInitialInputs(host, scene, device, live);
     yield* prepareInitialMainGraphs(host, initial, scope, device, group, live);
-    if (
-      !live() ||
-      !storages.every((storage) => storage.isCurrent()) ||
-      !scope.graphs.every((graph) => graph.isCurrent()) ||
-      !scope.bindings.every((current) => current())
-    )
-      throw invalid('current first Source View demand');
+    const graphsAndBindingsCurrent = (checkStorages: boolean) =>
+      live() &&
+      (!checkStorages || storages.every((storage) => storage.isCurrent())) &&
+      scope.graphs.every((graph) => graph.isCurrent()) &&
+      scope.bindings.every((current) => current());
+    if (!graphsAndBindingsCurrent(true)) throw invalid('current first Source View demand');
     for (const storage of storages) undo.push(storage.accept().unwrap());
-    if (
-      !live() ||
-      !storages.every((storage) => storage.isCurrent()) ||
-      !scope.graphs.every((graph) => graph.isCurrent()) ||
-      !scope.bindings.every((current) => current())
-    )
-      throw invalid('current first Source View adoption');
+    if (!graphsAndBindingsCurrent(true)) throw invalid('current first Source View adoption');
     for (const native of scope.native) scope.releases.push(native.retain());
-    if (
-      !live() ||
-      !scope.bindings.every((current) => current()) ||
-      !scope.graphs.every((graph) => graph.isCurrent())
-    )
-      throw invalid('current retained Source native consumers');
+    if (!graphsAndBindingsCurrent(false)) throw invalid('current retained Source native consumers');
     accepted = true;
     scope.ready = true;
   } catch (cause) {
@@ -461,7 +426,7 @@ function* prepareInitialShadowViews(
     const requests = gpuShadowViewRequests(
       lights,
       topology.topology.shadowMapSize,
-      owner.frameState.compiledFrameGraphGeneration,
+      owner.frameState.graphGeneration,
       lights.cascades?.cascadeCount,
       topology.topology.spotShadowMapSize ?? 1024,
       owner.internals.options?.staticShadowBudgetBytes,
@@ -584,19 +549,23 @@ function* prepareInitialMainGraphs(
       gpuDriven: native.projection,
     });
     const graph = holdSourceMainGraph(owner, outcome, scope);
+    const bindingsOwner = graph.installed.nativeResources;
     scope.graphs.push({
       isCurrent: () =>
-        graph.isCurrent() && native.isCurrent() && graph.installed.graph.preparedResourcesCurrent(),
+        graph.isCurrent() && native.isCurrent() && bindingsOwner.preparedResourcesCurrent(),
       retire: () => graph.retire(),
     });
     yield;
     if (!current() || !native.isCurrent()) throw invalid('current compiled main graph');
-    (yield* native.attachGraph(graph.installed)).unwrap();
+    (yield* native.attachPassResources(
+      bindingsOwner,
+      graph.installed.prepareGpuDrivenSource,
+    )).unwrap();
     graph.accept().unwrap();
     yield;
     yield* prepareSourceMainPipelines(owner, native, graph, current);
     const currentResources = () => current() && graph.isCurrent() && native.isCurrent();
-    const resources = yield* graph.installed.graph.prepareResources(currentResources);
+    const resources = yield* bindingsOwner.prepareResources(currentResources);
     // Frame recording can supersede this View graph while its native work is suspended.
     if (!currentResources()) {
       scope.viewObsolete = true;
@@ -638,19 +607,11 @@ function releaseInitialViews(
   const failures: unknown[] = [];
   while (undo.length > 0) {
     const rollback = undo.pop();
-    try {
-      rollback?.();
-    } catch (cause) {
-      failures.push(cause);
-    }
+    if (rollback !== undefined) runSafe(rollback, failures);
   }
   while (storages.length > 0) {
     const storage = storages.pop();
-    try {
-      storage?.release();
-    } catch (cause) {
-      failures.push(cause);
-    }
+    if (storage !== undefined) runSafe(() => storage.release(), failures);
   }
   if (failures.length > 0)
     throw new AggregateError([...causes, ...failures], 'Initial Source View cleanup failed');
@@ -703,12 +664,10 @@ function holdSourceMainGraph(
   outcome: ReturnType<typeof compileSourceViewGraph>,
   scope: InitialSourceScope,
 ): PreparedViewGraph {
+  if (outcome.kind === 'ordered-display')
+    return holdPreparedViewGraph(owner.internals, owner.frameState, outcome.installed);
   if (outcome.kind !== 'failed' && outcome.effects.rejectedGraph !== undefined) {
-    const retired = retireRejectedSourceGraph(
-      owner.internals,
-      owner.frameState,
-      outcome.effects.rejectedGraph,
-    );
+    const retired = retireRejectedSourceGraph(owner.frameState, outcome.effects.rejectedGraph);
     scope.graphs.push({ isCurrent: () => false, retire: () => retired });
   }
   if (outcome.kind === 'failed') throw outcome.cause;
@@ -731,19 +690,8 @@ function releaseSourcePreparation(
   causes: readonly unknown[],
 ): void {
   const failures: unknown[] = [];
-  if (!accepted)
-    for (const release of scope.releases.splice(0)) {
-      try {
-        release();
-      } catch (cause) {
-        failures.push(cause);
-      }
-    }
-  try {
-    releaseInitialViews(scope.storages, accepted ? [] : scope.undo, []);
-  } catch (cause) {
-    failures.push(cause);
-  }
+  if (!accepted) for (const release of scope.releases.splice(0)) runSafe(release, failures);
+  runSafe(() => releaseInitialViews(scope.storages, accepted ? [] : scope.undo, []), failures);
   if (failures.length > 0)
     throw new AggregateError([...causes, ...failures], 'Source native cleanup failed');
 }

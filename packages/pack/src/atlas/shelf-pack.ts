@@ -113,17 +113,15 @@ export function shelfPack(
 ): ShelfPackOutcome {
   const { maxAtlasSize } = opts;
 
-  if (images.length === 0) {
+  if (images.length === 0)
     return {
       ok: false,
       error: { code: 'atlas-empty-input', detail: { receivedCount: 0 } },
     };
-  }
 
   for (const img of images) {
-    if (img.width > maxAtlasSize || img.height > maxAtlasSize) {
+    if (img.width > maxAtlasSize || img.height > maxAtlasSize)
       return sizeExceeded(img, maxAtlasSize);
-    }
   }
 
   const sorted = [...images].sort((a, b) => {
@@ -154,9 +152,7 @@ export function shelfPack(
       cursorX = 0;
       currentShelfHeight = img.height;
     }
-    if (cursorY + img.height > maxAtlasSize) {
-      return sizeExceeded(img, maxAtlasSize);
-    }
+    if (cursorY + img.height > maxAtlasSize) return sizeExceeded(img, maxAtlasSize);
     regions.push({ name: img.name, x: cursorX, y: cursorY, w: img.width, h: img.height });
     cursorX += img.width;
     if (cursorX > usedWidth) usedWidth = cursorX;

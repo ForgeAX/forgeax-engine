@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
+import { shaderLibraryImports } from '../../../shader/src/__tests__/shader-library.fixture';
 
 function required<T>(value: T | undefined): T {
   if (value === undefined) throw new Error('Missing probe test value');
@@ -16,40 +17,10 @@ function probePreblendSource(templateSource: string): string {
 }
 
 const shaderRoot = resolve('packages/shader/src');
-const imports = Object.fromEntries(
-  [
-    'atmosphere-coordinates',
-    'atmosphere-table-access',
-    'atmosphere-optics',
-    'atmosphere-sampling',
-    'atmosphere-visibility',
-    'cloud',
-    'cloud/geometry',
-    'cloud/shadow',
-    'brdf',
-    'ibl-sampling',
-    'ibl-pmrem',
-    'ibl-shared',
-    'sky-sh-polynomial',
-    'lighting-attenuation',
-    'lighting-directional',
-    'lighting-ies-profile',
-    'lighting-probe',
-    'lighting-punctual',
-    'lighting-rect-area',
-    'lighting-spot-modifiers',
-    'lighting-spot-projector',
-    'shadow-pcf',
-    'standard-gbuffer',
-    'standard-lighting',
-    'cluster-texture-data',
-    'standard-cluster',
-    'view-atmosphere',
-    'common',
-  ].map((name) => {
-    const source = readFileSync(resolve(shaderRoot, `${name}.wgsl`), 'utf8');
-    return [required(/^#define_import_path\s+(\S+)/m.exec(source)?.[1]), source];
-  }),
+const imports = shaderLibraryImports(
+  'forgeax_pbr::standard_lighting',
+  'forgeax_pbr::lighting_probe',
+  'forgeax_pbr::sky_sh_polynomial',
 );
 
 for (const template of ['default-standard-pbr.wgsl', 'default-standard-pbr-skin.wgsl']) {
@@ -58,7 +29,19 @@ for (const template of ['default-standard-pbr.wgsl', 'default-standard-pbr-skin.
       const compiler = await import(
         /* @vite-ignore */ new URL('../../../shader-compiler/dist/index.mjs', import.meta.url).href
       );
-      const templateSource = readFileSync(resolve(shaderRoot, template), 'utf8');
+      const templateSource =
+        template === 'default-standard-pbr-skin.wgsl'
+          ? required(
+              compiler
+                .stockShaderVariants(
+                  'default-standard-pbr.wgsl',
+                  readFileSync(resolve(shaderRoot, 'default-standard-pbr.wgsl'), 'utf8'),
+                )
+                ?.find(
+                  (variant: { fileName: string; source: string }) => variant.fileName === template,
+                )?.source,
+            )
+          : readFileSync(resolve(shaderRoot, template), 'utf8');
       const productionBlock = probePreblendSource(templateSource);
       // Count requested coefficient reads without replacing the production
       // header/identity/control flow. This is a work falsifier, not a claim
@@ -88,8 +71,8 @@ fn environment(sh: array<vec4<f32>, 9>, blend: f32) -> vec3<f32> {
   let normal = vec3<f32>(0.0, 0.0, 1.0);
   let transmission = vec3<f32>(0.4, 0.2, 0.1) * parameters.expected.y;
   let irradiance = applyStandardProbeIrradiance(sampleStandardDiffuseIrradiance(sky, normal, transmission, skySh), normal, transmission, sh, blend);
-  let result = evaluateStandardEnvironment(vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0),
-    vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.7, 0.5, 0.3),
+  let result = evaluateStandardEnvironment(vec3<f32>(0.0), normal, normal, normal,
+    vec3<f32>(0.7, 0.5, 0.3),
     transmission, 0.0, 0.6, vec3<f32>(0.04),
     vec4<f32>(0.04, 0.04, 0.04, 1.0), vec3<f32>(0.7, 0.5, 0.3), sky, sky.ambientIrradiance.xyz, irradiance, prefilter, sampleState);
   return result.diffuse + result.specular;
@@ -138,7 +121,7 @@ fn reference() -> vec4<f32> {
         size: 32,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
-      const view = device.createBuffer({ size: 1392, usage: GPUBufferUsage.UNIFORM });
+      const view = device.createBuffer({ size: 1408, usage: GPUBufferUsage.UNIFORM });
       const skySh = device.createBuffer({
         size: 112,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,

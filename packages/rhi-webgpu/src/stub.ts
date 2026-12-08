@@ -1,3 +1,4 @@
+import { createWebGpuFlags } from '@forgeax/engine-rhi/webgpu-dictionaries';
 /// <reference types="@webgpu/types" />
 // WebGPU stub — a no-op browser `GPU` that reports a captured adapter profile.
 //
@@ -554,30 +555,10 @@ export function installWebGpuStub(profile: WebGpuStubProfile): void {
     wgslLanguageFeatures: new Set(profile.wgslLanguageFeatures),
   };
   Object.defineProperty(navigatorObject, 'gpu', { get: () => gpu, configurable: true });
-  const constants: Readonly<Record<string, Readonly<Record<string, number>>>> = {
-    GPUBufferUsage: {
-      MAP_READ: 1,
-      MAP_WRITE: 2,
-      COPY_SRC: 4,
-      COPY_DST: 8,
-      INDEX: 16,
-      VERTEX: 32,
-      UNIFORM: 64,
-      STORAGE: 128,
-      INDIRECT: 256,
-      QUERY_RESOLVE: 512,
-    },
-    GPUTextureUsage: {
-      COPY_SRC: 1,
-      COPY_DST: 2,
-      TEXTURE_BINDING: 4,
-      STORAGE_BINDING: 8,
-      RENDER_ATTACHMENT: 16,
-      TRANSIENT_ATTACHMENT: 32,
-    },
-    GPUMapMode: { READ: 1, WRITE: 2 },
-    GPUShaderStage: { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 },
-    GPUColorWrite: { RED: 1, GREEN: 2, BLUE: 4, ALPHA: 8, ALL: 15 },
+  const core = createWebGpuFlags();
+  const constants = {
+    ...core,
+    GPUTextureUsage: { ...core.GPUTextureUsage, TRANSIENT_ATTACHMENT: 32 },
   };
   for (const [name, value] of Object.entries(constants)) {
     if ((realm as Record<string, unknown>)[name] === undefined) {

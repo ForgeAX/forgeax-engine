@@ -350,9 +350,9 @@
         "authority": {
           "id": "game-project-manifest-authority",
           "kind": "engine-project-manifest",
-          "sources": ["packages/project/src/schema.ts"]
+          "sources": ["packages/project/src/loader.ts"]
         },
-        "runtimeSource": ["packages/project/src/schema.ts"],
+        "runtimeSource": ["packages/project/src/loader.ts"],
         "lifecycle": "manifest-validated-not-cataloged",
         "owner": "packages/project",
         "catalog": "excluded",
@@ -437,10 +437,7 @@
           "kind": "pack-source-geometry-placement-and-agent-settings",
           "sources": ["packages/types/src/navigation.ts", "packages/import/src/navigation-bake.ts"]
         },
-        "runtimeSource": [
-          "packages/navigation/src/asset-decoder.ts",
-          "packages/navigation/src/navmesh.ts"
-        ],
+        "runtimeSource": ["packages/navigation/src/navmesh.ts"],
         "lifecycle": "source-and-settings-fingerprint-to-cooked-polygon-catalog",
         "owner": "packages/import, packages/navigation and packages/assets-runtime",
         "catalog": "included",
@@ -475,7 +472,7 @@
           "sources": ["packages/pack/src/plugin-asset.ts", "packages/types/src/plugin-asset.ts"]
         },
         "runtimeSource": [
-          "packages/assets-runtime/src/loaders/plugin.ts",
+          "packages/assets-runtime/src/loaders/contributions.ts",
           "packages/plugin/src/asset.ts"
         ],
         "lifecycle": "definition-publication-independent-of-native-fiber",
@@ -496,7 +493,7 @@
         "authority": {
           "id": "mesh-interchange-source-meta-authority",
           "kind": "external-source-and-meta",
-          "sources": ["packages/mesh-io/src/node.ts", "packages/mesh-io/src/importer.ts"]
+          "sources": ["packages/mesh-io/src/importer.ts"]
         },
         "runtimeSource": ["packages/assets-runtime/src/asset-registry.ts"],
         "lifecycle": "source-meta-to-catalog-derived",
@@ -517,7 +514,6 @@
           "packages/import/src/scriptable-pack-build-core.ts",
           "packages/import/src/runtime-pack.ts",
           "packages/import/src/runtime-pack-content.ts",
-          "packages/import/src/runtime-pack-snapshot.ts",
           "packages/pack/src/data.ts",
           "packages/assets-runtime/src/validate-publication.ts",
           "packages/assets-runtime/src/retain-publication.ts"
@@ -794,7 +790,7 @@
         "id": "engine-project-manifest",
         "owner": "packages/project",
         "sourceFiles": [
-          "packages/project/src/schema.ts",
+          "packages/project/src/loader.ts",
           "packages/project/src/__tests__/schema.test.ts"
         ],
         "categories": ["game-config"],
@@ -824,7 +820,7 @@
       {
         "id": "vite-pack-runtime-binding",
         "owner": "packages/types",
-        "sourceFiles": ["packages/types/src/runtime-scope.ts"],
+        "sourceFiles": ["packages/types/src/core-contracts.ts"],
         "categories": ["supporting-producer"],
         "outputs": [
           {
@@ -872,7 +868,7 @@
       {
         "id": "plugin-definition-producer",
         "owner": "packages/import",
-        "sourceFiles": ["packages/import/src/plugin-asset-producer.ts"],
+        "sourceFiles": ["packages/import/src/scriptable-pack-build.ts"],
         "categories": ["plugin"],
         "outputs": [
           {
@@ -920,12 +916,7 @@
       {
         "id": "mesh-io-importer",
         "owner": "packages/mesh-io",
-        "sourceFiles": [
-          "packages/mesh-io/src/node.ts",
-          "packages/mesh-io/src/importer.ts",
-          "packages/mesh-io/src/parse.ts",
-          "packages/mesh-io/src/svg.ts"
-        ],
+        "sourceFiles": ["packages/mesh-io/src/importer.ts", "packages/mesh-io/src/svg.ts"],
         "categories": ["mesh-interchange"],
         "outputs": [
           {

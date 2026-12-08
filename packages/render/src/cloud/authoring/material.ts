@@ -1,11 +1,40 @@
 import { AssetGuid } from '@forgeax/engine-pack/guid';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import type { CloudMaterialSource, CloudParameter, CloudParameterValue } from '../contracts';
-import {
-  type CloudAuthoringError,
-  type CloudAuthoringLocation,
-  cloudAuthoringError,
-} from '../errors';
+import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
+import type {
+  CloudMaterialAsset,
+  CloudMaterialInstanceAsset,
+  CloudMaterialSource,
+  CloudParameter,
+  CloudParameterValue,
+  CloudProgramVariant,
+} from '../contracts';
+import { cloudIdentity } from './identity';
+
+export type CloudAuthoringErrorCode =
+  | 'cloud-material-invalid'
+  | 'cloud-layer-invalid'
+  | 'cloud-program-invalid'
+  | 'cloud-dependency-invalid'
+  | 'cloud-publication-stale';
+
+export interface CloudAuthoringLocation {
+  readonly guid: string;
+  readonly source: string;
+}
+
+export interface CloudAuthoringError {
+  readonly code: CloudAuthoringErrorCode;
+  readonly detail: CloudAuthoringLocation & { readonly field: string; readonly reason: string };
+}
+
+export function cloudAuthoringError(
+  code: CloudAuthoringErrorCode,
+  location: CloudAuthoringLocation,
+  field: string,
+  reason: string,
+): CloudAuthoringError {
+  return { code, detail: { ...location, field, reason } };
+}
 
 export const CLOUD_PARAMETER_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const reservedParameters = new Set([
@@ -56,9 +85,10 @@ export function cloudParameterValueMatches(parameter: CloudParameter, value: unk
   }
 }
 
+const CLOUD_SCALAR_UNITS: readonly unknown[] = ['m', 'm/s', 'm^-1', 'unitless'];
+
 function validScalarDefinition(value: Record<string, unknown>): boolean {
-  if (typeof value.unit !== 'string' || !['m', 'm/s', 'm^-1', 'unitless'].includes(value.unit))
-    return false;
+  if (!CLOUD_SCALAR_UNITS.includes(value.unit)) return false;
   if (
     value.range !== undefined &&
     (!Array.isArray(value.range) ||
@@ -139,6 +169,27 @@ function invalidUniformSample(sample: unknown): [string, string] | undefined {
   return undefined;
 }
 
+/** The field and reason of one invalid public parameter, or undefined when it is valid. */
+function invalidParameter(name: string, parameter: unknown): readonly [string, string] | undefined {
+  if (!CLOUD_PARAMETER_NAME.test(name) || reservedParameters.has(name))
+    return [`parameters.${name}`, 'invalid or reserved public parameter name'];
+  if (
+    cloudRecord(parameter) &&
+    parameter.kind === 'scalar' &&
+    !CLOUD_SCALAR_UNITS.includes(parameter.unit)
+  )
+    return [
+      `parameters.${name}.unit`,
+      `expected one of ${CLOUD_SCALAR_UNITS.map((unit) => `'${unit}'`).join(', ')}`,
+    ];
+  if (!parameterDefinition(parameter))
+    return [
+      `parameters.${name}`,
+      'invalid parameter default, range, metadata or texture declaration',
+    ];
+  return undefined;
+}
+
 export function validateCloudMaterial(
   value: unknown,
   location: CloudAuthoringLocation,
@@ -162,17 +213,9 @@ export function validateCloudMaterial(
   if (!cloudRecord(value.parameters)) return fail('parameters', 'expected a parameter record');
   let staticCount = 0;
   for (const [name, parameter] of Object.entries(value.parameters)) {
-    if (
-      !CLOUD_PARAMETER_NAME.test(name) ||
-      reservedParameters.has(name) ||
-      !parameterDefinition(parameter)
-    ) {
-      return fail(
-        `parameters.${name}`,
-        'invalid public parameter name, default, range, unit, or texture declaration',
-      );
-    }
-    if (parameter.kind === 'static') staticCount++;
+    const invalid = invalidParameter(name, parameter);
+    if (invalid !== undefined) return fail(...invalid);
+    if ((parameter as CloudParameter).kind === 'static') staticCount++;
   }
   if (staticCount > 4) return fail('parameters', 'at most four static switches are allowed');
   if (model.kind === 'uniform' && Object.keys(value.parameters).length !== 0) {
@@ -211,4 +254,72 @@ export function resolveCloudParameters(
       ]),
     ),
   );
+}
+
+export interface ResolvedCloudMaterial {
+  readonly material: CloudMaterialAsset;
+  readonly values: Readonly<Record<string, CloudParameterValue>>;
+  readonly variant: CloudProgramVariant | undefined;
+}
+
+export function verifyCloudTexture(
+  parameter: Extract<CloudParameter, { readonly kind: 'texture' }>,
+  texture: TextureAsset,
+): boolean {
+  const { extent } = texture.shape;
+  const maxDimension = Math.max(extent.width, extent.height, 'depth' in extent ? extent.depth : 1);
+  const levels =
+    texture.mips.kind === 'none'
+      ? 1
+      : texture.mips.kind === 'generate'
+        ? Math.floor(Math.log2(maxDimension)) + 1
+        : texture.mips.levelCount;
+  return (
+    texture.shape.viewDimension === parameter.dimension &&
+    /^(?:rgba(?:8|16|32)|bgra8)/.test(texture.format) &&
+    texture.colorSpace === parameter.colorSpace &&
+    texture.format.endsWith('-srgb') === (parameter.colorSpace === 'srgb') &&
+    levels === parameter.mipLevels
+  );
+}
+
+export function resolveCloudMaterial(
+  material: CloudMaterialAsset,
+  instance: CloudMaterialInstanceAsset | undefined,
+  location: CloudAuthoringLocation,
+  textures: ReadonlyMap<string, TextureAsset>,
+): Result<ResolvedCloudMaterial, CloudAuthoringError> {
+  const fail = (code: CloudAuthoringErrorCode, field: string, reason: string) =>
+    err(cloudAuthoringError(code, location, field, reason));
+  if (
+    instance !== undefined &&
+    (instance.material !== location.guid ||
+      instance.parameterIdentity !== cloudIdentity(material.parameters))
+  )
+    return fail(
+      'cloud-dependency-invalid',
+      'material',
+      'the instance references a different material interface',
+    );
+  const values = resolveCloudParameters(material.parameters, instance?.overrides ?? {}, location);
+  if (!values.ok) return values;
+  const staticValues: Record<string, boolean> = {};
+  for (const [name, parameter] of Object.entries(material.parameters)) {
+    const value = values.value[name];
+    if (parameter.kind === 'static') staticValues[name] = value === true;
+    else if (parameter.kind === 'texture') {
+      const texture = textures.get(String(value));
+      if (texture === undefined || !verifyCloudTexture(parameter, texture))
+        return fail(
+          'cloud-dependency-invalid',
+          `parameters.${name}`,
+          `missing or incompatible cooked texture GUID ${String(value)}`,
+        );
+    }
+  }
+  const identity = cloudIdentity(staticValues);
+  const variant = material.variants.find((c) => cloudIdentity(c.staticValues) === identity);
+  if (material.model === 'program' && variant === undefined)
+    return fail('cloud-program-invalid', 'variants', 'the selected static variant was not cooked');
+  return ok({ material, values: values.value, variant });
 }

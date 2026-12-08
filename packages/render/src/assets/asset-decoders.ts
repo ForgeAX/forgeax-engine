@@ -17,6 +17,7 @@ import {
   AssetError,
   type AssetKind,
   type AssetLoadError,
+  assertMaterialAsset,
   type CompareFunction,
   err,
   type FilterMode,
@@ -52,6 +53,10 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function validMaterialPassSource(value: Record<string, unknown>): boolean {
+  return value.parent !== undefined || (Array.isArray(value.passes) && value.passes.length > 0);
+}
+
 function validMaterial(value: unknown): value is MaterialAsset {
   if (!record(value) || value.kind !== 'material') return false;
   if (value.staticSwitches !== undefined && !isMaterialStaticSwitches(value.staticSwitches))
@@ -63,8 +68,14 @@ function validMaterial(value: unknown): value is MaterialAsset {
     !Number.isSafeInteger(value.parent)
   )
     return false;
-  if (value.parent === undefined && (!Array.isArray(value.passes) || value.passes.length === 0))
-    return false;
+  if (value.domain !== undefined) {
+    try {
+      const { cooked: _cooked, ...declaration } = value;
+      assertMaterialAsset(declaration);
+    } catch {
+      return false;
+    }
+  } else if (!validMaterialPassSource(value)) return false;
   if (value.passes !== undefined && !Array.isArray(value.passes)) return false;
   if (value.parameters !== undefined && !Array.isArray(value.parameters)) return false;
   if (
@@ -94,34 +105,32 @@ function resolveMaterialWireRef(
   return ok(refs[value] as string);
 }
 
+const IDENTITY_TRANSFORM_KEYS = new Set(['offset', 'scale', 'rotation', 'scroll']);
+
+/** Only `set` and `transform` objects with known keys can compact away. */
+function knownTextureCoordinateShape(coordinates: Record<string, unknown>): boolean {
+  if (Object.keys(coordinates).some((key) => key !== 'set' && key !== 'transform')) return false;
+  const transform = coordinates.transform;
+  if (transform === undefined) return true;
+  if (typeof transform !== 'object' || transform === null || Array.isArray(transform)) return false;
+  return Object.keys(transform).every((key) => IDENTITY_TRANSFORM_KEYS.has(key));
+}
+
 function isIdentityTextureCoordinates(value: unknown): boolean {
   if (value === undefined) return true;
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const coordinates = value as Record<string, unknown>;
-  if (Object.keys(coordinates).some((key) => key !== 'set' && key !== 'transform')) return false;
-  const transform = coordinates.transform;
-  if (
-    transform !== undefined &&
-    (typeof transform !== 'object' || transform === null || Array.isArray(transform))
-  ) {
-    return false;
-  }
-  if (
-    transform !== undefined &&
-    Object.keys(transform as Record<string, unknown>).some(
-      (key) => key !== 'offset' && key !== 'scale' && key !== 'rotation',
-    )
-  ) {
-    return false;
-  }
-  const resolved = resolveMaterialTextureCoordinates(coordinates as MaterialTextureCoordinates);
+  if (!knownTextureCoordinateShape(value as Record<string, unknown>)) return false;
+  const { set, transform } = resolveMaterialTextureCoordinates(value as MaterialTextureCoordinates);
+  const [scrollU, scrollV] = transform.scroll ?? [0, 0];
   return (
-    resolved.set === 0 &&
-    resolved.transform.offset[0] === 0 &&
-    resolved.transform.offset[1] === 0 &&
-    resolved.transform.scale[0] === 1 &&
-    resolved.transform.scale[1] === 1 &&
-    resolved.transform.rotation === 0
+    set === 0 &&
+    transform.offset[0] === 0 &&
+    transform.offset[1] === 0 &&
+    transform.scale[0] === 1 &&
+    transform.scale[1] === 1 &&
+    transform.rotation === 0 &&
+    scrollU === 0 &&
+    scrollV === 0
   );
 }
 

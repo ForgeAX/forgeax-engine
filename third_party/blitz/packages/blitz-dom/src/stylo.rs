@@ -26,6 +26,11 @@ use style::bloom::each_relevant_element_hash;
 use style::color::AbsoluteColor;
 use style::data::{ElementDataMut, ElementDataRef};
 use style::global_style_data::STYLE_THREAD_POOL;
+use style::invalidation::element::element_wrapper::ElementSnapshot;
+use style::invalidation::element::invalidator::SiblingTraversalMap;
+use style::invalidation::element::relative_selector::{
+    DomMutationOperation, RelativeSelectorInvalidator,
+};
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
 use style::properties::{Importance, PropertyDeclaration};
@@ -60,6 +65,162 @@ use style_dom::ElementState;
 use style::values::computed::text::TextAlign as StyloTextAlign;
 
 impl crate::document::BaseDocument {
+    fn invalidate_relative_snapshots(&self) {
+        for (opaque, snapshot) in self.snapshots.iter() {
+            let id = NodeId::from_u64(opaque.id() as u64);
+            let Some(element) = self
+                .nodes
+                .get(id)
+                .filter(|node| node.flags.is_in_document())
+                .and_then(|node| node.as_element())
+            else {
+                continue;
+            };
+            if element.relative_selector_search_direction().is_empty() {
+                continue;
+            }
+            let state = snapshot.state().unwrap_or_else(|| element.state()) ^ element.state();
+            self.relative_invalidator(
+                element,
+                Some(&self.snapshots),
+                SiblingTraversalMap::default(),
+            )
+            .invalidate_relative_selectors_for_this(
+                &self.stylist,
+                |element, scope, data, quirks, collector| {
+                    let map = data.relative_selector_invalidation_map();
+                    if !state.is_empty() {
+                        map.state_affecting_selectors.lookup_with_additional(
+                            *element,
+                            quirks,
+                            None,
+                            &[],
+                            state,
+                            |dependency| {
+                                if dependency.state.intersects(state) {
+                                    collector.add_dependency(&dependency.dep, *element, scope);
+                                }
+                                true
+                            },
+                        );
+                    }
+                    if snapshot.has_attrs() {
+                        let mut add_class = |class: &AtomIdent| {
+                            if let Some(dependencies) = map.class_to_selector.get(class, quirks) {
+                                for dependency in dependencies {
+                                    collector.add_dependency(dependency, *element, scope);
+                                }
+                            }
+                        };
+                        snapshot.each_class(&mut add_class);
+                        element.each_class(add_class);
+                        for id in [snapshot.id_attr(), element.id()].into_iter().flatten() {
+                            if let Some(dependencies) =
+                                map.id_to_selector.get(AtomIdent::cast(id), quirks)
+                            {
+                                for dependency in dependencies {
+                                    collector.add_dependency(dependency, *element, scope);
+                                }
+                            }
+                        }
+                        let mut add_attribute = |name: &style::LocalName| {
+                            if let Some(dependencies) =
+                                map.other_attribute_affecting_selectors.get(name)
+                            {
+                                for dependency in dependencies {
+                                    collector.add_dependency(dependency, *element, scope);
+                                }
+                            }
+                        };
+                        snapshot.each_attr_changed(&mut add_attribute);
+                        element.each_attr_name(add_attribute);
+                    }
+                },
+            );
+        }
+    }
+
+    fn relative_invalidator<'a>(
+        &'a self,
+        element: &'a Node,
+        snapshots: Option<&'a style::selector_parser::SnapshotMap>,
+        sibling_traversal_map: SiblingTraversalMap<&'a Node>,
+    ) -> RelativeSelectorInvalidator<'a, 'a, &'a Node> {
+        RelativeSelectorInvalidator {
+            element,
+            quirks_mode: self.stylist.quirks_mode(),
+            snapshot_table: snapshots,
+            invalidated: |element, result| {
+                if result.has_invalidated_siblings() {
+                    if let Some(parent) = TElement::traversal_parent(&element) {
+                        parent.set_dirty_descendants();
+                        parent.mark_ancestors_dirty();
+                    }
+                }
+                if result.has_invalidated_descendants() || result.has_invalidated_self() {
+                    element.mark_ancestors_dirty();
+                }
+            },
+            sibling_traversal_map,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn invalidate_relative_tree_change(&self, id: NodeId, removing: bool) {
+        use ElementSelectorFlags as Flags;
+        let Some(element) = self.nodes.get(id).and_then(|node| node.as_element()) else {
+            return;
+        };
+        let prev = element.prev_sibling_element();
+        let next = element.next_sibling_element();
+        let inherited = Element::parent_element(&element).map_or(Flags::empty(), |parent| {
+            parent.relative_selector_search_direction()
+                & Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR
+        }) | prev.map_or(Flags::empty(), |previous| {
+            previous.relative_selector_search_direction()
+                & Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING
+        });
+        if inherited.is_empty() {
+            return;
+        }
+        if let (Some(prev), Some(next)) = (prev, next) {
+            self.relative_invalidator(
+                prev,
+                None,
+                SiblingTraversalMap::new(prev, prev.prev_sibling_element(), Some(next)),
+            )
+            .invalidate_relative_selectors_for_dom_mutation(
+                false,
+                &self.stylist,
+                Flags::empty(),
+                DomMutationOperation::SideEffectPrevSibling,
+            );
+            self.relative_invalidator(
+                next,
+                None,
+                SiblingTraversalMap::new(next, Some(prev), next.next_sibling_element()),
+            )
+            .invalidate_relative_selectors_for_dom_mutation(
+                false,
+                &self.stylist,
+                Flags::empty(),
+                DomMutationOperation::SideEffectNextSibling,
+            );
+        }
+        let operation = if removing {
+            DomMutationOperation::Remove
+        } else {
+            DomMutationOperation::Insert
+        };
+        self.relative_invalidator(element, None, SiblingTraversalMap::default())
+            .invalidate_relative_selectors_for_dom_mutation(
+                true,
+                &self.stylist,
+                inherited,
+                operation,
+            );
+    }
+
     pub fn resolve_stylist(&mut self, now: f64) {
         self.rebuild_shadow_styles();
         style::thread_state::enter(ThreadState::LAYOUT);
@@ -79,6 +240,8 @@ impl crate::document::BaseDocument {
         self.stylist
             .flush(&guards)
             .process_style(root, Some(&self.snapshots));
+
+        self.invalidate_relative_snapshots();
 
         // Mark actively animating nodes as dirty
         let mut sets = self.animations.sets.write();
@@ -626,8 +789,7 @@ impl selectors::Element for BlitzNode<'_> {
 
     fn is_root(&self) -> bool {
         self.parent_node()
-            .and_then(|parent| parent.parent_node())
-            .is_none()
+            .is_some_and(|parent| parent.as_document().is_some())
     }
 
     fn has_custom_state(
@@ -1248,7 +1410,7 @@ impl<'a> TElement for BlitzNode<'a> {
     where
         F: FnMut(&AtomIdent),
     {
-        todo!()
+        // Blitz does not attach ElementInternals custom states to elements.
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {

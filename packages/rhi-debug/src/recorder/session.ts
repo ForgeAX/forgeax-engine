@@ -1,10 +1,10 @@
 import type { RenderPipeline, RhiDevice } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { createRhiDebugError, debugFailure, type RhiDebugError } from '../errors';
+import type { DebugRhiInstance } from '../recorder';
 import { assembleTape, type EncodedTape } from './assemble';
+import { snapshotResourceBytes } from './core';
 import { createRecorderProxy, type RecordableBackend, type RecorderBackend } from './proxy';
-import { ResourceRegistry } from './resource-registry';
-import { snapshotFrame } from './snapshot';
 
 export interface CaptureFrameOptions {
   readonly snapshotTimeoutMs?: number;
@@ -50,7 +50,6 @@ export function attachRecorder(
   options: RecorderOptions = {},
 ): Result<RecorderAttachment, RhiDebugError> {
   const proxy = createRecorderProxy(backend);
-  const registry = new ResourceRegistry(proxy.recorder);
   let phase: Phase = 'idle';
   let generation = 0;
   let active:
@@ -60,21 +59,20 @@ export function attachRecorder(
         readonly options: CaptureFrameOptions;
         readonly resolve: (result: Result<EncodedTape, RhiDebugError>) => void;
         readonly signal?: AbortSignal;
-        abortListener?: () => void;
       }
     | undefined;
 
   const fail = <T>(
     code: 'capture-unavailable' | 'capture-busy',
     cause: string,
-  ): Result<T, RhiDebugError> => err(createRhiDebugError(code, { stage: 'capture', cause }));
+  ): Result<T, RhiDebugError> => debugFailure(code, { stage: 'capture', cause });
 
   const settle = (result: Result<EncodedTape, RhiDebugError>): void => {
     const request = active;
     if (request === undefined) return;
     active = undefined;
     if (!result.ok) generation += 1;
-    request.signal?.removeEventListener('abort', request.abortListener ?? (() => {}));
+    request.signal?.removeEventListener('abort', abort);
     if (!result.ok && proxy.recorder.getState() === 'error') proxy.recorder.disposeError();
     phase = phase === 'disposed' ? 'disposed' : 'idle';
     request.resolve(result);
@@ -104,22 +102,13 @@ export function attachRecorder(
     phase = 'armed';
     generation += 1;
     return new Promise<Result<EncodedTape, RhiDebugError>>((resolve) => {
-      const request = {
+      active = {
         generation,
         frames,
         options: captureOptions,
         resolve,
         ...(signal === undefined ? {} : { signal }),
-      } as {
-        readonly generation: number;
-        readonly frames: number;
-        readonly options: CaptureFrameOptions;
-        readonly resolve: (result: Result<EncodedTape, RhiDebugError>) => void;
-        readonly signal?: AbortSignal;
-        abortListener?: () => void;
       };
-      request.abortListener = abort;
-      active = request;
       signal?.addEventListener('abort', abort, { once: true });
     });
   };
@@ -158,7 +147,7 @@ export function attachRecorder(
           return err(error);
         }
         phase = 'snapshotting';
-        const result = await snapshotFrame(proxy.recorder, registry, {
+        const result = await snapshotFrame(proxy.recorder, {
           snapshotTimeoutMs:
             request.options.snapshotTimeoutMs ?? options.snapshotTimeoutMs ?? 30_000,
           byteBudget: request.options.byteBudget ?? options.byteBudget ?? Number.MAX_SAFE_INTEGER,
@@ -185,7 +174,8 @@ export function attachRecorder(
     },
     deviceLost() {
       generation += 1;
-      registry.clearGeneration();
+      proxy.recorder.transitionToError();
+      proxy.recorder.resetForDeviceLoss();
       if (active !== undefined) {
         phase = 'idle';
         settle(fail('capture-unavailable', 'device loss invalidated the active generation'));
@@ -206,6 +196,44 @@ export function attachRecorder(
     },
   };
   return ok(attachment);
+}
+
+export function estimateSnapshotBytes(
+  recorder: DebugRhiInstance,
+  maxResourceBytes = Infinity,
+): number {
+  let total = 0;
+  for (const descriptor of recorder.descriptorTable().values()) {
+    const bytes = snapshotResourceBytes(descriptor).payload;
+    if (bytes <= maxResourceBytes) total += bytes;
+  }
+  return total;
+}
+
+export async function snapshotFrame(
+  recorder: DebugRhiInstance,
+  options: {
+    readonly snapshotTimeoutMs: number;
+    readonly byteBudget: number;
+    readonly maxResourceBytes?: number;
+  },
+): Promise<Result<void, RhiDebugError>> {
+  const requiredBytes = Math.max(1, estimateSnapshotBytes(recorder, options.maxResourceBytes));
+  if (requiredBytes > options.byteBudget) {
+    return debugFailure('capture-snapshot-failed', {
+      stage: 'snapshot',
+      cause: `snapshot byte budget ${options.byteBudget} is smaller than the ${requiredBytes}-byte capture minimum`,
+    });
+  }
+  try {
+    const result = await recorder.snapshotAllLiveResources(
+      options.snapshotTimeoutMs,
+      options.maxResourceBytes,
+    );
+    return result.ok ? ok(undefined) : err(result.error);
+  } catch (cause) {
+    return debugFailure('capture-snapshot-failed', { stage: 'snapshot', cause: String(cause) });
+  }
 }
 
 export type { CreateShaderModuleFn, CreateShaderModuleImmediateFn } from '../recorder';

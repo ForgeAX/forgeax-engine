@@ -1,5 +1,9 @@
 import { fnv1aUtf16, stripWgslComments } from '@forgeax/engine-types';
-import { projectShaderConditionals, shaderDirectiveLines } from './conditionals.js';
+import {
+  projectShaderConditionals,
+  scanDefineConflicts,
+  shaderDirectiveLines,
+} from './conditionals.js';
 // @forgeax/engine-shader-compiler — compileShader implementation.
 //
 // Top-level surface (charter proposition 1 progressive disclosure / proposition 5 consistent abstraction):
@@ -43,9 +47,6 @@ import type {
   ManifestEntry,
   MaterialSurfaceModel,
 } from '@forgeax/engine-types';
-import { detectCycle } from './cycle-detect.js';
-import { scanDefineConflicts } from './define-scan.js';
-import { mapWasmError } from './error-mapper.js';
 import {
   compileFailed,
   err,
@@ -55,12 +56,9 @@ import {
   ShaderError,
   type ShaderError as ShaderErrorType,
 } from './errors.js';
-import {
-  composeSurfaceSource,
-  hoistWgslEnables,
-  isImportedWgslSymbol,
-} from './material/compose.js';
+import { hoistWgslEnables, isImportedWgslSymbol, lowerSurfaceSource } from './material/compose.js';
 import { buildMaterialSourceCatalog } from './material/source-catalog.js';
+import { detectCycle } from './module-path.js';
 import { parseReflection } from './reflection.js';
 import { canonicalizePortableWgsl } from './wgsl-compat.js';
 
@@ -168,8 +166,12 @@ function specializeConditionalDefines(
   // Search conservatively anywhere so comments before directives cannot hide work.
   if (!source.includes('/*') && !/#(?:if|else|endif)|#[ \t]*import[^\r\n]*::\{/.test(source))
     return source.replace(/\r\n/g, '\n');
-  const output = projectShaderConditionals(source, defines, 'all').split('\n');
-  const directiveOutput = stripWgslComments(output.join('\n')).split('\n');
+  const projected = projectShaderConditionals(source, defines, 'all');
+  if (!projected.includes('::{')) return projected;
+  const output = projected.split('\n');
+  const uncommented = stripWgslComments(projected);
+  const directiveOutput = uncommented === projected ? output : uncommented.split('\n');
+  let merged = false;
   // An inlined Surface and its template may import different symbols from
   // the same module. naga_oil treats repeated symbol lists as replacements.
   // Merge only active group imports after conditional projection; otherwise a
@@ -187,12 +189,13 @@ function specializeConditionalDefines(
     const previous = groups.get(moduleId);
     if (previous === undefined) groups.set(moduleId, { index, symbols: new Set(symbols) });
     else {
+      merged = true;
       for (const symbol of symbols) previous.symbols.add(symbol);
       output[previous.index] = `#import ${moduleId}::{${[...previous.symbols].join(', ')}}`;
       output[index] = '';
     }
   }
-  return output.join('\n');
+  return merged ? output.join('\n') : projected;
 }
 
 export function reachableShaderImportIds(
@@ -211,15 +214,14 @@ function collectReachableImports(
   readDirectives: (moduleId: string, source: string) => readonly string[],
 ): Set<string> {
   const known = new Set(Object.keys(imports));
-  const reachable = new Set<string>();
-  const pending = extractImports(entryDirectives, known);
-  while (pending.length > 0) {
-    const moduleId = pending.shift();
-    if (moduleId === undefined || reachable.has(moduleId)) continue;
-    reachable.add(moduleId);
-    const moduleSource = imports[moduleId];
-    if (moduleSource === undefined) continue;
-    pending.push(...extractImports(readDirectives(moduleId, moduleSource), known));
+  const reachable = new Set(extractImports(entryDirectives, known));
+  // Set iteration admits newly found neighbors in breadth-first declaration order.
+  for (const moduleId of reachable) {
+    const body = imports[moduleId];
+    if (body === undefined) continue;
+    for (const dependency of extractImports(readDirectives(moduleId, body), known)) {
+      reachable.add(dependency);
+    }
   }
   return reachable;
 }
@@ -228,18 +230,13 @@ export function shaderImportClosure(
   source: string,
   imports: Readonly<Record<string, string>>,
 ): Record<string, string> {
-  const known = new Set(Object.keys(imports));
   const selected: Record<string, string> = Object.create(null);
-  const pending = extractImports(shaderDirectiveLines(source), known);
-  const visited = new Set<string>();
-  for (let index = 0; index < pending.length; index++) {
-    const module = pending[index];
-    if (module === undefined || visited.has(module)) continue;
-    visited.add(module);
+  const modules = collectReachableImports(shaderDirectiveLines(source), imports, (_, body) =>
+    shaderDirectiveLines(body),
+  );
+  for (const module of modules) {
     const body = imports[module];
-    if (body === undefined) continue;
-    selected[module] = body;
-    pending.push(...extractImports(shaderDirectiveLines(body), known));
+    if (body !== undefined) selected[module] = body;
   }
   return selected;
 }
@@ -411,7 +408,7 @@ function prepareShaderComposition(
         }),
       );
     }
-    const lowered = composeSurfaceSource({
+    const lowered = lowerSurfaceSource({
       material: options.id ?? templateModule,
       pass: 'Forward',
       templateModule,
@@ -1034,6 +1031,7 @@ function makeImportNotFound(args: {
   importPath: string;
   fromModuleId: string;
   message: string;
+  offset?: number;
 }): ShaderError {
   return new ShaderError({
     code: 'shader-import-not-found',
@@ -1044,7 +1042,39 @@ function makeImportNotFound(args: {
       code: 'shader-import-not-found',
       importPath: args.importPath,
       fromModuleId: args.fromModuleId,
+      ...(typeof args.offset === 'number' ? { offset: args.offset } : {}),
     },
+  });
+}
+
+export function mapWasmError(
+  e: unknown,
+  ctx: { readonly fromModuleId: string; readonly offset?: number },
+): ShaderError {
+  const msg = e instanceof Error ? e.message : String(e);
+  if (msg.startsWith('shader-import-not-found:')) {
+    const rest = msg.slice('shader-import-not-found:'.length).trim();
+    const importPath = /'([^']+)'/.exec(rest)?.[1] ?? rest;
+    return makeImportNotFound({
+      importPath,
+      fromModuleId: ctx.fromModuleId,
+      message: `#import '${importPath}' not found from module '${ctx.fromModuleId}'`,
+      ...(ctx.offset === undefined ? {} : { offset: ctx.offset }),
+    });
+  }
+  if (msg.startsWith('shader-compile-failed:')) {
+    return new ShaderError({
+      code: 'shader-compile-failed',
+      message: msg.slice('shader-compile-failed:'.length).trim(),
+      expected: 'WGSL source parses + validates against naga IR after naga_oil composition',
+      hint: 'check WGSL syntax, #define values are boolean (not numeric), and each companion module declares #define_import_path',
+    });
+  }
+  return new ShaderError({
+    code: 'shader-compile-failed',
+    message: msg,
+    expected: 'naga_oil composition returns a composed WGSL string',
+    hint: 'ensure bash packages/wgpu-wasm/build.sh produced a fresh .wasm; rerun compileShader',
   });
 }
 

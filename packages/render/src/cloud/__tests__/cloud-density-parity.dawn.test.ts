@@ -1,13 +1,13 @@
 /// <reference types="@webgpu/types" />
 import { expect, it } from 'vitest';
+import { loadCloudKernel } from './cloud-mode0-kernels.fixture';
+import { cloudHenyeyGreenstein } from './helpers/optics';
 import {
   type CloudDensityControls,
   type CloudDensityPoint,
   evaluateReferenceConservative,
   evaluateReferenceMedium,
-} from '../density/reference-model';
-import { cloudHenyeyGreenstein } from '../lighting/optics';
-import { loadCloudKernel } from './cloud-mode0-kernels.fixture';
+} from './helpers/reference-model';
 
 it('matches the production sampled density and normalized phase to independent CPU oracles', async () => {
   const adapter = await navigator.gpu.requestAdapter();

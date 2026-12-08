@@ -80,9 +80,13 @@ View 自动发现外部声明变化。在同 preview 验 live edit，Save 前 so
 
 基础 cube/sphere/cylinder/cone/torus/capsule/plane/quad/nine-slice-quad/triangle、mip checker texture/sampler、默认 Standard material 都是 @forgeax/engine-content 普通 Pack。两 SDK 模板通过 forge.json assetLibraries:["@forgeax/engine/content"] mount，asset list 显示 @forgeax/engine/content/<file>.pack.ts。从 @forgeax/engine/content 导入 EngineContent GUID，像项目资产加载。删 mount 就没有这些资产；库 source 只读，需编辑先复制到 asset root。unresolved 用 project-asset-library-unresolved（install/bind Engine、修 specifier），invalid 表示包无 forgeax.library.assetRoot。代码 createPrimitiveMesh(kind)+assets.create 仍为未注册 runtime mesh。见 Content 契约。
 
+<a id="volumetric-cloud-assets"></a>
 ## 体积云资产
 
 VolumetricCloudLayer 使用加载的 cloud-material、可选 cloud-material-instance。ScriptablePack 各 cloud output 返回 execution:'cooked' 和 authored source，普通 DevKit dev/build 注册 producers、提供 compiler/renderer modules。program model WGSL 与 Pack 相邻，编辑触发 recook。project check dry-cook authored JSON cloud rows，ScriptablePack 保留正常 build validation。起点为[可复制 cloud Pack/WGSL](../forgeax-engine-render-pipeline/SKILL.zh-CN.md#volumetric-clouds)。uniform samples/program parameters/instances/runtime bounds 见 [cloud contract](../../packages/render/README.md#volumetric-cloud-authoring-and-transport)。
+
+采样式云的四张纹理如何烘焙与对比，见
+[云纹理制作](../forgeax-engine-cloud-authoring/SKILL.zh-CN.md)。
 
 ## 光照资产路线
 

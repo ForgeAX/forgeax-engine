@@ -3,6 +3,7 @@ import type { RhiDevice, TextureFormat } from '@forgeax/engine-rhi';
 import { rhi } from '@forgeax/engine-rhi-null';
 import { SINGLE_LAYER_MEDIUM_RAW_DEPTH_WGSL } from '@forgeax/engine-shader';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
+import type { GraphEnvironment } from '../environment/ibl';
 import {
   addSingleLayerMediumMsaaPairProducer,
   addSingleLayerMediumPasses,
@@ -184,6 +185,122 @@ describe('single-layer medium graph producer pair', () => {
     expect(compiled.value.inspect().passes).toContainEqual(
       expect.objectContaining({ name: 'single-layer-medium-nearest-depth-sampled-producer' }),
     );
+  });
+
+  it('gives the colour pass the frame atmosphere tables and prefiltered sky', () => {
+    const graph = new RenderGraphBuilder<RenderPipelineFrame>();
+    const backdrop = target(graph, 'medium-backdrop', 'rgba8unorm');
+    addColorProducer(graph, backdrop, 'medium-backdrop-producer');
+    const input = mediumInput(graph, {
+      opaqueColor: backdrop.view,
+      rawDepth: { status: 'unavailable', reason: 'depth-copy-unavailable' },
+    });
+    addColorProducer(graph, input.color, 'medium-color-producer');
+    addDepthProducer(graph, input.depth, 'scene-depth-producer');
+    const rawDepth = addSingleLayerMediumRawDepthProducer({
+      graph,
+      sourceColor: backdrop,
+      sourceDepth: input.depth,
+      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+    });
+    if (!rawDepth.ok) throw rawDepth.error;
+    const table = (label: string) => {
+      const produced = target(graph, label, 'rgba16float');
+      addColorProducer(graph, produced, `${label}-producer`);
+      return produced.view;
+    };
+    const skySh = graph.importBuffer('test-sky-sh', { size: 112, usage: 0x40 }, () => {
+      throw new Error('the graph is inspected, never executed');
+    });
+    if (!skySh.ok) throw skySh.error;
+    const environment: GraphEnvironment = {
+      sky: table('test-sky'),
+      skySh: skySh.value,
+      prefilter: table('test-prefilter'),
+      atmosphere: {
+        execution: 'compute-volume',
+        transmittance: table('test-transmittance'),
+        multipleScattering: table('test-multiple-scattering'),
+        skyView: table('test-sky-view'),
+        captureSky: table('test-capture-sky'),
+        distantSkyLight: table('test-distant-sky-light'),
+        aerialPerspective: table('test-aerial-perspective'),
+        aerialTransmittance: table('test-aerial-transmittance'),
+        visibility: {},
+      },
+    };
+    const result = addSingleLayerMediumPasses({
+      ...input,
+      environment,
+      surfacePair: {
+        opaqueColor: backdrop.view,
+        rawDepth: { status: 'available', view: rawDepth.value.view },
+      },
+    });
+    expect(result.ok).toBe(true);
+    const compiled = graph.compile({ device, surfaceSize: { width: 1, height: 1 } });
+    if (!compiled.ok) throw compiled.error;
+    const color = compiled.value
+      .inspect()
+      .passes.find((pass) => pass.name === 'single-layer-medium-color');
+    // Without these reads the pass binds 1x1 white tables, and height fog over
+    // the medium is sourced from a white sky.
+    for (const resource of [
+      'test-prefilter',
+      'test-transmittance',
+      'test-multiple-scattering',
+      'test-distant-sky-light',
+      'test-aerial-perspective',
+      'test-aerial-transmittance',
+    ])
+      expect(color?.accesses).toContainEqual({ resource, usage: 'sampled-read' });
+    expect(color?.accesses).toContainEqual({ resource: 'test-sky-sh', usage: 'uniform-read' });
+  });
+
+  it('gives only the colour pass the opaque depth pyramid of an admitted SSR view', () => {
+    const passes = (reflect: boolean) => {
+      const graph = new RenderGraphBuilder<RenderPipelineFrame>();
+      const backdrop = target(graph, 'medium-backdrop', 'rgba8unorm');
+      addColorProducer(graph, backdrop, 'medium-backdrop-producer');
+      const input = mediumInput(graph, {
+        opaqueColor: backdrop.view,
+        rawDepth: { status: 'unavailable', reason: 'depth-copy-unavailable' },
+      });
+      addColorProducer(graph, input.color, 'medium-color-producer');
+      addDepthProducer(graph, input.depth, 'scene-depth-producer');
+      const rawDepth = addSingleLayerMediumRawDepthProducer({
+        graph,
+        sourceColor: backdrop,
+        sourceDepth: input.depth,
+        size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+      });
+      if (!rawDepth.ok) throw rawDepth.error;
+      const pyramid = target(graph, 'test-hzb', 'r32float');
+      addColorProducer(graph, pyramid, 'test-hzb-producer');
+      const result = addSingleLayerMediumPasses({
+        ...input,
+        ...(reflect ? { reflectionDepthPyramid: pyramid.view } : {}),
+        surfacePair: {
+          opaqueColor: backdrop.view,
+          rawDepth: { status: 'available', view: rawDepth.value.view },
+        },
+      });
+      expect(result.ok).toBe(true);
+      const compiled = graph.compile({ device, surfaceSize: { width: 1, height: 1 } });
+      if (!compiled.ok) throw compiled.error;
+      const inspected = compiled.value.inspect().passes;
+      const reads = (name: string) =>
+        inspected
+          .find((pass) => pass.name === name)
+          ?.accesses.some((access) => access.resource === 'test-hzb');
+      return {
+        color: reads('single-layer-medium-color'),
+        nearest: reads('single-layer-medium-nearest-layer'),
+      };
+    };
+    // The lake traces the pyramid and reads its hits from the paired opaque colour.
+    expect(passes(true)).toEqual({ color: true, nearest: false });
+    expect(passes(false)).toEqual({ color: false, nearest: false });
   });
 
   it('encodes the registered raw-depth producer through the Null RHI', async () => {

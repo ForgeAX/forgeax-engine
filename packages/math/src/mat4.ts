@@ -37,8 +37,7 @@
 //   #6  mat4.decompose(m with shear)       → silent best-effort decomposition
 //   #7  mat4.perspective(near>=far) etc.   → numerically undefined but does not throw
 
-import { EPS_DET, EPS_NORMALIZE } from './_internal/epsilon';
-import { rotationToQuat } from './_internal/rotation';
+import { EPS_DET, EPS_NORMALIZE, rotationToQuat } from './_internal/scalar';
 import type { Mat4, Mat4Like, Quat, QuatLike, Vec3, Vec3Like } from './types';
 import * as vec3 from './vec3';
 
@@ -99,11 +98,32 @@ export function equals(a: Mat4Like, b: Mat4Like, epsilon = 1e-6): boolean {
 }
 
 /**
- * out = a * b (column-major matrix multiply). bOffset and aOffset address the source matrices in packed storage.
- *
- * Aliasing-safe: out may equal a or b; reads all 32 source elements into locals first.
+ * out = a * b (column-major matrix multiply). Offsets are float indices in packed storage.
+ * Aliasing-safe: reads all 32 source elements before writing any output.
  */
-export function multiply(out: Mat4, a: Mat4Like, b: Mat4Like, bOffset = 0, aOffset = 0): Mat4 {
+export function multiply<T extends Float32Array | Float64Array>(
+  out: T,
+  a: Mat4Like,
+  b: Mat4Like,
+  bOffset: number,
+  aOffset: number,
+  outOffset: number,
+): T;
+export function multiply(
+  out: Mat4,
+  a: Mat4Like,
+  b: Mat4Like,
+  bOffset?: number,
+  aOffset?: number,
+): Mat4;
+export function multiply(
+  out: Float32Array | Float64Array,
+  a: Mat4Like,
+  b: Mat4Like,
+  bOffset = 0,
+  aOffset = 0,
+  outOffset = 0,
+): Float32Array | Float64Array {
   const a00 = a[aOffset + 0] as number;
   const a01 = a[aOffset + 1] as number;
   const a02 = a[aOffset + 2] as number;
@@ -136,22 +156,22 @@ export function multiply(out: Mat4, a: Mat4Like, b: Mat4Like, bOffset = 0, aOffs
   const b31 = b[bOffset + 13] as number;
   const b32 = b[bOffset + 14] as number;
   const b33 = b[bOffset + 15] as number;
-  out[0] = a00 * b00 + a10 * b01 + a20 * b02 + a30 * b03;
-  out[1] = a01 * b00 + a11 * b01 + a21 * b02 + a31 * b03;
-  out[2] = a02 * b00 + a12 * b01 + a22 * b02 + a32 * b03;
-  out[3] = a03 * b00 + a13 * b01 + a23 * b02 + a33 * b03;
-  out[4] = a00 * b10 + a10 * b11 + a20 * b12 + a30 * b13;
-  out[5] = a01 * b10 + a11 * b11 + a21 * b12 + a31 * b13;
-  out[6] = a02 * b10 + a12 * b11 + a22 * b12 + a32 * b13;
-  out[7] = a03 * b10 + a13 * b11 + a23 * b12 + a33 * b13;
-  out[8] = a00 * b20 + a10 * b21 + a20 * b22 + a30 * b23;
-  out[9] = a01 * b20 + a11 * b21 + a21 * b22 + a31 * b23;
-  out[10] = a02 * b20 + a12 * b21 + a22 * b22 + a32 * b23;
-  out[11] = a03 * b20 + a13 * b21 + a23 * b22 + a33 * b23;
-  out[12] = a00 * b30 + a10 * b31 + a20 * b32 + a30 * b33;
-  out[13] = a01 * b30 + a11 * b31 + a21 * b32 + a31 * b33;
-  out[14] = a02 * b30 + a12 * b31 + a22 * b32 + a32 * b33;
-  out[15] = a03 * b30 + a13 * b31 + a23 * b32 + a33 * b33;
+  out[outOffset] = a00 * b00 + a10 * b01 + a20 * b02 + a30 * b03;
+  out[outOffset + 1] = a01 * b00 + a11 * b01 + a21 * b02 + a31 * b03;
+  out[outOffset + 2] = a02 * b00 + a12 * b01 + a22 * b02 + a32 * b03;
+  out[outOffset + 3] = a03 * b00 + a13 * b01 + a23 * b02 + a33 * b03;
+  out[outOffset + 4] = a00 * b10 + a10 * b11 + a20 * b12 + a30 * b13;
+  out[outOffset + 5] = a01 * b10 + a11 * b11 + a21 * b12 + a31 * b13;
+  out[outOffset + 6] = a02 * b10 + a12 * b11 + a22 * b12 + a32 * b13;
+  out[outOffset + 7] = a03 * b10 + a13 * b11 + a23 * b12 + a33 * b13;
+  out[outOffset + 8] = a00 * b20 + a10 * b21 + a20 * b22 + a30 * b23;
+  out[outOffset + 9] = a01 * b20 + a11 * b21 + a21 * b22 + a31 * b23;
+  out[outOffset + 10] = a02 * b20 + a12 * b21 + a22 * b22 + a32 * b23;
+  out[outOffset + 11] = a03 * b20 + a13 * b21 + a23 * b22 + a33 * b23;
+  out[outOffset + 12] = a00 * b30 + a10 * b31 + a20 * b32 + a30 * b33;
+  out[outOffset + 13] = a01 * b30 + a11 * b31 + a21 * b32 + a31 * b33;
+  out[outOffset + 14] = a02 * b30 + a12 * b31 + a22 * b32 + a32 * b33;
+  out[outOffset + 15] = a03 * b30 + a13 * b31 + a23 * b32 + a33 * b33;
   return out;
 }
 
@@ -296,45 +316,17 @@ export function translate(out: Mat4, a: Mat4Like, v: Vec3Like): Mat4 {
   const x = v[0] as number;
   const y = v[1] as number;
   const z = v[2] as number;
-  if (a === out) {
-    out[12] =
-      (a[0] as number) * x + (a[4] as number) * y + (a[8] as number) * z + (a[12] as number);
-    out[13] =
-      (a[1] as number) * x + (a[5] as number) * y + (a[9] as number) * z + (a[13] as number);
-    out[14] =
-      (a[2] as number) * x + (a[6] as number) * y + (a[10] as number) * z + (a[14] as number);
-    out[15] =
-      (a[3] as number) * x + (a[7] as number) * y + (a[11] as number) * z + (a[15] as number);
-    return out;
+  if (a !== out) {
+    for (let i = 0; i < 12; i++) out[i] = a[i] as number;
   }
-  const a00 = a[0] as number;
-  const a01 = a[1] as number;
-  const a02 = a[2] as number;
-  const a03 = a[3] as number;
-  const a10 = a[4] as number;
-  const a11 = a[5] as number;
-  const a12 = a[6] as number;
-  const a13 = a[7] as number;
-  const a20 = a[8] as number;
-  const a21 = a[9] as number;
-  const a22 = a[10] as number;
-  const a23 = a[11] as number;
-  out[0] = a00;
-  out[1] = a01;
-  out[2] = a02;
-  out[3] = a03;
-  out[4] = a10;
-  out[5] = a11;
-  out[6] = a12;
-  out[7] = a13;
-  out[8] = a20;
-  out[9] = a21;
-  out[10] = a22;
-  out[11] = a23;
-  out[12] = a00 * x + a10 * y + a20 * z + (a[12] as number);
-  out[13] = a01 * x + a11 * y + a21 * z + (a[13] as number);
-  out[14] = a02 * x + a12 * y + a22 * z + (a[14] as number);
-  out[15] = a03 * x + a13 * y + a23 * z + (a[15] as number);
+  out[12] =
+    (out[0] as number) * x + (out[4] as number) * y + (out[8] as number) * z + (a[12] as number);
+  out[13] =
+    (out[1] as number) * x + (out[5] as number) * y + (out[9] as number) * z + (a[13] as number);
+  out[14] =
+    (out[2] as number) * x + (out[6] as number) * y + (out[10] as number) * z + (a[14] as number);
+  out[15] =
+    (out[3] as number) * x + (out[7] as number) * y + (out[11] as number) * z + (a[15] as number);
   return out;
 }
 
@@ -679,82 +671,29 @@ export function decompose(out_t: Vec3, out_r: Quat, out_s: Vec3, m: Mat4Like): v
   rotationToQuat(out_r, r00, r01, r02, r10, r11, r12, r20, r21, r22);
 }
 
+const ZERO_V3 = [0, 0, 0] as const;
+const ONE_V3 = [1, 1, 1] as const;
+
 /** out = 4x4 rotation matrix from quaternion (no translation, no scale). Returns out. */
 export function fromQuat(out: Mat4, q: QuatLike): Mat4 {
-  const x = q[0] as number;
-  const y = q[1] as number;
-  const z = q[2] as number;
-  const w = q[3] as number;
-  const x2 = x + x;
-  const y2 = y + y;
-  const z2 = z + z;
-  const xx = x * x2;
-  const xy = x * y2;
-  const xz = x * z2;
-  const yy = y * y2;
-  const yz = y * z2;
-  const zz = z * z2;
-  const wx = w * x2;
-  const wy = w * y2;
-  const wz = w * z2;
-  out[0] = 1 - (yy + zz);
-  out[1] = xy + wz;
-  out[2] = xz - wy;
-  out[3] = 0;
-  out[4] = xy - wz;
-  out[5] = 1 - (xx + zz);
-  out[6] = yz + wx;
-  out[7] = 0;
-  out[8] = xz + wy;
-  out[9] = yz - wx;
-  out[10] = 1 - (xx + yy);
-  out[11] = 0;
-  out[12] = 0;
-  out[13] = 0;
-  out[14] = 0;
-  out[15] = 1;
-  return out;
+  return compose(out, ZERO_V3, q, ONE_V3);
 }
 
 /** out = pure translation matrix (translation added to identity). Returns out. */
 export function fromTranslation(out: Mat4, v: Vec3Like): Mat4 {
-  out[0] = 1;
-  out[1] = 0;
-  out[2] = 0;
-  out[3] = 0;
-  out[4] = 0;
-  out[5] = 1;
-  out[6] = 0;
-  out[7] = 0;
-  out[8] = 0;
-  out[9] = 0;
-  out[10] = 1;
-  out[11] = 0;
+  identity(out);
   out[12] = v[0] as number;
   out[13] = v[1] as number;
   out[14] = v[2] as number;
-  out[15] = 1;
   return out;
 }
 
 /** out = pure scaling matrix diag(v.x, v.y, v.z, 1). Returns out. */
 export function fromScaling(out: Mat4, v: Vec3Like): Mat4 {
+  identity(out);
   out[0] = v[0] as number;
-  out[1] = 0;
-  out[2] = 0;
-  out[3] = 0;
-  out[4] = 0;
   out[5] = v[1] as number;
-  out[6] = 0;
-  out[7] = 0;
-  out[8] = 0;
-  out[9] = 0;
   out[10] = v[2] as number;
-  out[11] = 0;
-  out[12] = 0;
-  out[13] = 0;
-  out[14] = 0;
-  out[15] = 1;
   return out;
 }
 
@@ -784,21 +723,16 @@ export function fromRotation(out: Mat4, axis: Vec3Like, rad: number): Mat4 {
   const s = Math.sin(rad);
   const c = Math.cos(rad);
   const t = 1 - c;
+  out.fill(0);
   out[0] = x * x * t + c;
   out[1] = y * x * t + z * s;
   out[2] = z * x * t - y * s;
-  out[3] = 0;
   out[4] = x * y * t - z * s;
   out[5] = y * y * t + c;
   out[6] = z * y * t + x * s;
-  out[7] = 0;
   out[8] = x * z * t + y * s;
   out[9] = y * z * t - x * s;
   out[10] = z * z * t + c;
-  out[11] = 0;
-  out[12] = 0;
-  out[13] = 0;
-  out[14] = 0;
   out[15] = 1;
   return out;
 }
@@ -842,20 +776,10 @@ export function perspective(
   far: number,
 ): Mat4 {
   const f = 1 / Math.tan(fovYRadians / 2);
+  out.fill(0);
   out[0] = f / aspect;
-  out[1] = 0;
-  out[2] = 0;
-  out[3] = 0;
-  out[4] = 0;
   out[5] = f;
-  out[6] = 0;
-  out[7] = 0;
-  out[8] = 0;
-  out[9] = 0;
   out[11] = -1;
-  out[12] = 0;
-  out[13] = 0;
-  out[15] = 0;
 
   if (far === Number.POSITIVE_INFINITY) {
     // infinite-far trick (aligned with wgpu-matrix): m[10]=-1, m[14]=-near
@@ -976,18 +900,10 @@ export function orthographic(
   const lr = 1 / (left - right);
   const bt = 1 / (bottom - top);
   const nf = 1 / (near - far);
+  out.fill(0);
   out[0] = -2 * lr;
-  out[1] = 0;
-  out[2] = 0;
-  out[3] = 0;
-  out[4] = 0;
   out[5] = -2 * bt;
-  out[6] = 0;
-  out[7] = 0;
-  out[8] = 0;
-  out[9] = 0;
   out[10] = nf; // [0,1] NDC: near→0, far→1 → m[10] = 1/(near-far), m[14] = near/(near-far)
-  out[11] = 0;
   out[12] = (left + right) * lr;
   out[13] = (top + bottom) * bt;
   out[14] = near * nf;
@@ -1323,6 +1239,9 @@ export function projectPoint(out: Vec3, worldPos: Vec3Like, viewProj: Mat4Like):
  * @param far Far clip distance (positive, or Infinity for infinite-far).
  * @returns `out` (same Mat4 instance).
  */
+const _vpView = create();
+const _vpProj = create();
+
 export function computeViewProj(
   out: Mat4,
   eye: Vec3Like,
@@ -1333,7 +1252,9 @@ export function computeViewProj(
   near: number,
   far: number,
 ): Mat4 {
-  const view = lookAt(create(), eye, target, up);
-  const proj = perspective(create(), fovYRadians, aspect, near, far);
-  return multiply(out, proj, view);
+  return multiply(
+    out,
+    perspective(_vpProj, fovYRadians, aspect, near, far),
+    lookAt(_vpView, eye, target, up),
+  );
 }

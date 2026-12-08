@@ -13,7 +13,7 @@ import {
   type SnapshotRef,
   type ToolTiming,
 } from '@forgeax/engine-tool-runtime';
-import { encodeBase64, err, ok, type Result } from '@forgeax/engine-types';
+import { encodeBase64, err, ok, type Result, sha256Async } from '@forgeax/engine-types';
 import { createApp } from '../browser';
 import { createBrowserRhiDebugRuntime } from '../internal/browser-rhi-debug-runtime';
 import type { App, BundlerOptions, CreateAppOptions } from '../types';
@@ -116,13 +116,15 @@ export interface ToolPreviewRunResult
 function layoutCanvas(canvas: HTMLCanvasElement, recipe: ToolPreviewRecipe): void {
   canvas.width = recipe.viewport.width;
   canvas.height = recipe.viewport.height;
-  canvas.style.position = 'fixed';
-  canvas.style.inset = '0';
-  canvas.style.width = `${recipe.viewport.width}px`;
-  canvas.style.height = `${recipe.viewport.height}px`;
-  canvas.style.opacity = '1';
-  canvas.style.visibility = 'visible';
-  canvas.style.pointerEvents = 'auto';
+  Object.assign(canvas.style, {
+    position: 'fixed',
+    inset: '0',
+    width: `${recipe.viewport.width}px`,
+    height: `${recipe.viewport.height}px`,
+    opacity: '1',
+    visibility: 'visible',
+    pointerEvents: 'auto',
+  });
 }
 
 function appendCanvas(canvas: HTMLCanvasElement, root: Document | HTMLElement | undefined): void {
@@ -134,46 +136,23 @@ function appendCanvas(canvas: HTMLCanvasElement, root: Document | HTMLElement | 
   parent?.appendChild(canvas);
 }
 
-function removeOwnedCanvas(canvas: HTMLCanvasElement, owned: boolean): void {
+const removeOwnedCanvas = (canvas: HTMLCanvasElement, owned: boolean): void => {
   if (owned && canvas.isConnected) canvas.remove();
-}
-
-function bytesToDataUri(bytes: Uint8Array, mediaType: string): string {
-  return `data:${mediaType};base64,${encodeBase64(bytes)}`;
-}
-
-async function sha256(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(bytes).buffer as ArrayBuffer);
-  return `sha256:${[...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('')}`;
-}
-
-function dataUriBytes(uri: string): Uint8Array {
-  const encoded = uri.slice(uri.indexOf(',') + 1);
-  const binary = atob(encoded);
-  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
-}
-
-function generateRunId(): string {
-  return `preview-${crypto.randomUUID()}`;
-}
-
-function countDrawCalls(tape: V7Tape): number {
-  return buildTapeIndex(tape).works.filter((work) => isRenderDraw(work.kind)).length;
-}
-
-function lastRenderDrawIndex(tape: V7Tape): number {
-  const works = buildTapeIndex(tape).works;
-  return works.reduce((last, work) => (isRenderDraw(work.kind) ? work.workIndex : last), -1);
-}
-
-function isRenderDraw(kind: ReturnType<typeof buildTapeIndex>['works'][number]['kind']): boolean {
-  return (
-    kind === 'draw' ||
-    kind === 'drawIndexed' ||
-    kind === 'drawIndirect' ||
-    kind === 'drawIndexedIndirect'
+};
+const bytesToDataUri = (bytes: Uint8Array, mediaType: string): string =>
+  `data:${mediaType};base64,${encodeBase64(bytes)}`;
+const sha256 = async (bytes: Uint8Array): Promise<string> => `sha256:${await sha256Async(bytes)}`;
+const dataUriBytes = (uri: string): Uint8Array =>
+  Uint8Array.from(atob(uri.slice(uri.indexOf(',') + 1)), (char) => char.charCodeAt(0));
+const RENDER_DRAW_KINDS = new Set(['draw', 'drawIndexed', 'drawIndirect', 'drawIndexedIndirect']);
+const isRenderDraw = (kind: string): boolean => RENDER_DRAW_KINDS.has(kind);
+const countDrawCalls = (tape: V7Tape): number =>
+  buildTapeIndex(tape).works.filter((work) => isRenderDraw(work.kind)).length;
+const lastRenderDrawIndex = (tape: V7Tape): number =>
+  buildTapeIndex(tape).works.reduce(
+    (last, work) => (isRenderDraw(work.kind) ? work.workIndex : last),
+    -1,
   );
-}
 
 function resourceSubjectDigest(resource: ToolPreviewResourceFacts | undefined): string | undefined {
   if (resource === undefined) return undefined;
@@ -239,15 +218,152 @@ export async function stepToolPreviewFrame(
   for (;;) {
     const stepped = app.stepFrame(deltaSeconds);
     if (stepped.ok) return stepped;
-    if (
-      stepped.error.code !== 'app-frame-step-invalid' ||
-      stepped.error.detail.reason !== 'credit'
-    ) {
+    if (stepped.error.code !== 'app-frame-step-invalid' || stepped.error.detail.reason !== 'credit')
       return stepped;
-    }
     if (performance.now() - startedAtMs >= TOOL_PREVIEW_FRAME_CREDIT_TIMEOUT_MS) return stepped;
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
+}
+
+function previewErr(
+  code: ToolPreviewHostError['code'],
+  phase: string,
+  expected: string,
+  hint: string,
+  cause?: unknown,
+): Result<never, ToolPreviewHostError> {
+  return err({ code, expected, hint, detail: cause === undefined ? { phase } : { phase, cause } });
+}
+
+const bootstrapFail = (phase: string, expected: string, hint: string, cause?: unknown) =>
+  previewErr('tool-preview-bootstrap-failed', phase, expected, hint, cause);
+
+const capabilityFail = (phase: string, expected: string, hint: string, cause?: unknown) =>
+  previewErr('tool-preview-capability-unavailable', phase, expected, hint, cause);
+
+function readUsedJsHeapBytes(): number | undefined {
+  const memory = (
+    performance as Performance & { readonly memory?: { readonly usedJSHeapSize?: number } }
+  ).memory?.usedJSHeapSize;
+  return typeof memory === 'number' && Number.isFinite(memory) && memory >= 0
+    ? Math.round(memory)
+    : undefined;
+}
+
+function countNonBlackPixels(ctx: CanvasRenderingContext2D, width: number, height: number): number {
+  const pixels = ctx.getImageData(0, 0, width, height).data;
+  let count = 0;
+  for (let i = 0; i < pixels.length; i += 4)
+    if ((pixels[i] ?? 0) + (pixels[i + 1] ?? 0) + (pixels[i + 2] ?? 0) > 0) count += 1;
+  return count;
+}
+
+async function replayAndEncodeFrame(
+  parsed: { readonly value: V7Tape },
+  drawCalls: number,
+  appErrors: readonly unknown[],
+): Promise<
+  Result<
+    { committedDrawIndex: number; outputCanvas: HTMLCanvasElement; nonBlackPixels: number },
+    ToolPreviewHostError
+  >
+> {
+  let runtime: Awaited<ReturnType<typeof createBrowserRhiDebugRuntime>>;
+  try {
+    runtime = await createBrowserRhiDebugRuntime();
+  } catch (cause) {
+    return capabilityFail(
+      'replay-runtime',
+      'a fresh browser WebGPU runtime for offline replay',
+      'Run replay in an isolated browser process; do not reuse the capture device.',
+      cause,
+    );
+  }
+  const replayDevice = await runtime.createReplayDevice(parsed.value);
+  if (!replayDevice.ok)
+    return capabilityFail(
+      'replay-device',
+      'a fresh WebGPU device for offline replay',
+      'the capture device cannot be reused as a substitute for fresh-device replay',
+      replayDevice.error,
+    );
+  const replayResult = await openReplay(parsed.value, {
+    device: replayDevice.value,
+    createShaderModule: runtime.createShaderModule,
+  });
+  if (!replayResult.ok)
+    return bootstrapFail(
+      'replay-create',
+      'the self-contained tape to replay on a fresh WebGPU device',
+      replayResult.error.hint,
+      replayResult.error,
+    );
+  const replay = replayResult.value;
+  let committedDrawIndex: number;
+  let outputCanvas: HTMLCanvasElement;
+  let outputContext: CanvasRenderingContext2D;
+  try {
+    if (drawCalls === 0)
+      return bootstrapFail(
+        'replay-draws',
+        'the preview recipe to submit at least one render draw',
+        'seed a visible mesh and camera before capturing the preview frame',
+        { appErrors },
+      );
+    committedDrawIndex = lastRenderDrawIndex(parsed.value);
+    if (committedDrawIndex < 0)
+      return bootstrapFail(
+        'replay-draws',
+        'the preview tape to contain a render draw after compute work',
+        'seed a visible render output after simulation dispatches before capturing the preview frame',
+        { appErrors },
+      );
+    const committed = await replay.inspectWork(committedDrawIndex, ['pixels']);
+    if (!committed.ok || committed.value.attachment === undefined)
+      return bootstrapFail(
+        'replay-inspect',
+        'the fresh replay session to expose a color attachment for the final render work',
+        committed.ok
+          ? 'the tape contains no readable color attachment for PNG evidence'
+          : committed.error.hint,
+        committed.ok ? undefined : committed.error,
+      );
+    const { width = 0, height = 0, format, bytes } = committed.value.attachment;
+    const rgba = format === undefined ? undefined : decodeToRgba8(bytes, format, width, height);
+    if (!rgba || width <= 0 || height <= 0)
+      return bootstrapFail(
+        'png-readback',
+        'the replayed color attachment to have a supported display format',
+        'move PNG encoding to the producer-owned preview shell for unsupported formats',
+        { format, width, height },
+      );
+    outputCanvas = document.createElement('canvas');
+    outputCanvas.width = width;
+    outputCanvas.height = height;
+    const ctx = outputCanvas.getContext('2d');
+    if (ctx === null)
+      return bootstrapFail(
+        'png-encode',
+        'the browser to provide a 2D canvas context for replay PNG encoding',
+        'enable the browser canvas 2D context before running the preview host',
+      );
+    outputContext = ctx;
+    outputContext.putImageData(new ImageData(rgba, width, height), 0, 0);
+  } finally {
+    await replay.dispose();
+  }
+  const nonBlackPixels = countNonBlackPixels(
+    outputContext,
+    outputCanvas.width,
+    outputCanvas.height,
+  );
+  if (nonBlackPixels === 0)
+    return bootstrapFail(
+      'png-non-black',
+      'the replayed PNG to contain non-black pixels',
+      'inspect the RHI tape and renderer draw submission before accepting the preview',
+    );
+  return ok({ committedDrawIndex, outputCanvas, nonBlackPixels });
 }
 
 export async function replayToolPreviewCapture(
@@ -256,14 +372,13 @@ export async function replayToolPreviewCapture(
   const analyzeStartedAtMs = performance.now();
   const tapeBytes = dataUriBytes(capture.tape.jsonUri);
   const parsed = decodeTape(tapeBytes);
-  if (!parsed.ok) {
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the finalized tape to deserialize for fresh-device replay',
-      hint: parsed.error.hint,
-      detail: { phase: 'tape-parse', cause: parsed.error },
-    });
-  }
+  if (!parsed.ok)
+    return bootstrapFail(
+      'tape-parse',
+      'the finalized tape to deserialize for fresh-device replay',
+      parsed.error.hint,
+      parsed.error,
+    );
   const drawCalls = countDrawCalls(parsed.value);
   const resource =
     capture.resource !== undefined &&
@@ -274,134 +389,21 @@ export async function replayToolPreviewCapture(
       ? { ...capture.resource, observation: capture.resource.ownerFacts }
       : capture.resource;
   const subjectDigest = resourceSubjectDigest(resource);
-  if (resource !== undefined && subjectDigest === undefined) {
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the resource owner to publish a subject identity before evidence publication',
-      hint: 'repair AssetRegistry owner facts or post-frame observation; recipe and trace are not subject identity',
-      detail: {
-        phase: 'resource-identity',
-        cause: {
-          kind: resource.kind,
-          drawCalls,
-          ownerFactsPublished: resource.ownerFacts !== undefined,
-          observationPublished: resource.observation !== undefined,
-        },
+  if (resource !== undefined && subjectDigest === undefined)
+    return bootstrapFail(
+      'resource-identity',
+      'the resource owner to publish a subject identity before evidence publication',
+      'repair AssetRegistry owner facts or post-frame observation; recipe and trace are not subject identity',
+      {
+        kind: resource.kind,
+        drawCalls,
+        ownerFactsPublished: resource.ownerFacts !== undefined,
+        observationPublished: resource.observation !== undefined,
       },
-    });
-  }
-  let runtime: Awaited<ReturnType<typeof createBrowserRhiDebugRuntime>>;
-  try {
-    runtime = await createBrowserRhiDebugRuntime();
-  } catch (cause) {
-    return err({
-      code: 'tool-preview-capability-unavailable',
-      expected: 'a fresh browser WebGPU runtime for offline replay',
-      hint: 'Run replay in an isolated browser process; do not reuse the capture device.',
-      detail: { phase: 'replay-runtime', cause },
-    });
-  }
-  const replayDevice = await runtime.createReplayDevice(parsed.value);
-  if (!replayDevice.ok) {
-    return err({
-      code: 'tool-preview-capability-unavailable',
-      expected: 'a fresh WebGPU device for offline replay',
-      hint: 'the capture device cannot be reused as a substitute for fresh-device replay',
-      detail: { phase: 'replay-device', cause: replayDevice.error },
-    });
-  }
-  const replayResult = await openReplay(parsed.value, {
-    device: replayDevice.value,
-    createShaderModule: runtime.createShaderModule,
-  });
-  if (!replayResult.ok) {
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the self-contained tape to replay on a fresh WebGPU device',
-      hint: replayResult.error.hint,
-      detail: { phase: 'replay-create', cause: replayResult.error },
-    });
-  }
-  const replay = replayResult.value;
-  if (drawCalls === 0) {
-    await replay.dispose();
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the preview recipe to submit at least one render draw',
-      hint: 'seed a visible mesh and camera before capturing the preview frame',
-      detail: { phase: 'replay-draws', cause: { appErrors: capture.appErrors } },
-    });
-  }
-  const committedDrawIndex = lastRenderDrawIndex(parsed.value);
-  if (committedDrawIndex < 0) {
-    await replay.dispose();
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the preview tape to contain a render draw after compute work',
-      hint: 'seed a visible render output after simulation dispatches before capturing the preview frame',
-      detail: { phase: 'replay-draws', cause: { appErrors: capture.appErrors } },
-    });
-  }
-  const committed = await replay.inspectWork(committedDrawIndex, ['pixels']);
-  if (!committed.ok || committed.value.attachment === undefined) {
-    await replay.dispose();
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the fresh replay session to expose a color attachment for the final render work',
-      hint: committed.ok
-        ? 'the tape contains no readable color attachment for PNG evidence'
-        : committed.error.hint,
-      detail: { phase: 'replay-inspect', cause: committed.ok ? undefined : committed.error },
-    });
-  }
-  const attachment = committed.value.attachment;
-  const width = attachment.width ?? 0;
-  const height = attachment.height ?? 0;
-  const rgba =
-    attachment.format === undefined
-      ? undefined
-      : decodeToRgba8(attachment.bytes, attachment.format, width, height);
-  if (rgba === null || rgba === undefined || width <= 0 || height <= 0) {
-    await replay.dispose();
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the replayed color attachment to have a supported display format',
-      hint: 'move PNG encoding to the producer-owned preview shell for unsupported formats',
-      detail: { phase: 'png-readback', cause: { format: attachment.format, width, height } },
-    });
-  }
-  const outputCanvas = document.createElement('canvas');
-  outputCanvas.width = width;
-  outputCanvas.height = height;
-  const outputContext = outputCanvas.getContext('2d');
-  if (outputContext === null) {
-    await replay.dispose();
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the browser to provide a 2D canvas context for replay PNG encoding',
-      hint: 'enable the browser canvas 2D context before running the preview host',
-      detail: { phase: 'png-encode' },
-    });
-  }
-  outputContext.putImageData(new ImageData(rgba, width, height), 0, 0);
-  await replay.dispose();
-  const pixels = outputContext.getImageData(0, 0, width, height).data;
-  let nonBlackPixels = 0;
-  if (pixels !== undefined) {
-    for (let offset = 0; offset < pixels.length; offset += 4) {
-      if ((pixels[offset] ?? 0) + (pixels[offset + 1] ?? 0) + (pixels[offset + 2] ?? 0) > 0) {
-        nonBlackPixels += 1;
-      }
-    }
-  }
-  if (nonBlackPixels === 0) {
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the replayed PNG to contain non-black pixels',
-      hint: 'inspect the RHI tape and renderer draw submission before accepting the preview',
-      detail: { phase: 'png-non-black' },
-    });
-  }
+    );
+  const replayed = await replayAndEncodeFrame(parsed, drawCalls, capture.appErrors);
+  if (!replayed.ok) return replayed;
+  const { committedDrawIndex, outputCanvas, nonBlackPixels } = replayed.value;
   const analyzeDurationMs = performance.now() - analyzeStartedAtMs;
   const finalizeStartedAtMs = performance.now();
   const pngUri = outputCanvas.toDataURL('image/png');
@@ -410,29 +412,28 @@ export async function replayToolPreviewCapture(
     !capture.capturePng.uri.startsWith('data:image/png') ||
     capture.capturePng.width <= 0 ||
     capture.capturePng.height <= 0
-  ) {
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the capture browser to provide a PNG before fresh replay',
-      hint: 'capture the rendered canvas before closing the capture carrier; do not reuse the replay PNG',
-      detail: { phase: 'capture-png' },
-    });
-  }
+  )
+    return bootstrapFail(
+      'capture-png',
+      'the capture browser to provide a PNG before fresh replay',
+      'capture the rendered canvas before closing the capture carrier; do not reuse the replay PNG',
+    );
   const capturePngBytes = dataUriBytes(capture.capturePng.uri);
-  if (capturePngBytes.byteLength === 0) {
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the capture PNG to contain encoded bytes',
-      hint: 'repair the capture carrier readback before publishing evidence',
-      detail: { phase: 'capture-png' },
-    });
-  }
+  if (capturePngBytes.byteLength === 0)
+    return bootstrapFail(
+      'capture-png',
+      'the capture PNG to contain encoded bytes',
+      'repair the capture carrier readback before publishing evidence',
+    );
   const profileBytes = dataUriBytes(capture.profile.uri);
-  const tapeDigest = await sha256(tapeBytes);
-  const capturePngDigest = await sha256(capturePngBytes);
-  const pngDigest = await sha256(pngBytes);
-  const profileDigest = await sha256(profileBytes);
-  const presentationDigest = await sha256(new TextEncoder().encode(capture.trace.presentation));
+  const [tapeDigest, capturePngDigest, pngDigest, profileDigest, presentationDigest] =
+    await Promise.all([
+      sha256(tapeBytes),
+      sha256(capturePngBytes),
+      sha256(pngBytes),
+      sha256(profileBytes),
+      sha256(new TextEncoder().encode(capture.trace.presentation)),
+    ]);
   const manifest = createPreviewArtifactManifest({
     schemaVersion: '2.0.0',
     identity: {
@@ -489,15 +490,12 @@ export async function replayToolPreviewCapture(
   const finalizeDurationMs = performance.now() - finalizeStartedAtMs;
   const durationMs =
     capture.executeDurationMs + capture.captureDurationMs + analyzeDurationMs + finalizeDurationMs;
-  const memory = (
-    performance as Performance & {
-      readonly memory?: { readonly usedJSHeapSize?: number };
-    }
-  ).memory?.usedJSHeapSize;
+  const heapNow = readUsedJsHeapBytes();
   const browserJsHeapBytes =
-    typeof memory === 'number' && Number.isFinite(memory) && memory >= 0
-      ? Math.max(Math.round(memory), capture.browserJsHeapBytes ?? 0)
+    heapNow !== undefined
+      ? Math.max(heapNow, capture.browserJsHeapBytes ?? 0)
       : capture.browserJsHeapBytes;
+  const na = { status: 'not-applicable' } as const;
   return ok({
     trace: capture.trace,
     captureId: capture.captureId,
@@ -510,31 +508,19 @@ export async function replayToolPreviewCapture(
     capturePng: capture.capturePng,
     png: { uri: pngUri, width: outputCanvas.width, height: outputCanvas.height },
     manifest,
-    artifacts: manifest.artifacts.flatMap((artifact) => {
-      if (
-        artifact.kind !== 'rhi-tape' &&
-        artifact.kind !== 'png' &&
-        artifact.kind !== 'profile-capture'
-      ) {
-        return [];
-      }
-      return [
-        {
-          kind: artifact.kind,
-          digest: artifact.digest,
-          uri: artifact.uri,
-          sizeBytes: artifact.byteLength,
-        },
-      ];
-    }),
+    artifacts: manifest.artifacts.flatMap((a) =>
+      a.kind === 'rhi-tape' || a.kind === 'png' || a.kind === 'profile-capture'
+        ? [{ kind: a.kind, digest: a.digest, uri: a.uri, sizeBytes: a.byteLength }]
+        : [],
+    ),
     operationTiming: {
       startedAtMs: 0,
       endedAtMs: durationMs,
       durationMs,
       phases: {
-        lookup: { status: 'not-applicable' },
-        lease: { status: 'not-applicable' },
-        transport: { status: 'not-applicable' },
+        lookup: na,
+        lease: na,
+        transport: na,
         execute: {
           status: 'observed',
           durationMs: capture.executeDurationMs,
@@ -546,7 +532,7 @@ export async function replayToolPreviewCapture(
       },
       unattributedMs: 0,
       resources: {
-        'node-rss': { status: 'not-applicable' },
+        'node-rss': na,
         'browser-js-heap':
           browserJsHeapBytes === undefined
             ? { status: 'unavailable', reason: 'performance.memory is not exposed' }
@@ -559,7 +545,7 @@ export async function replayToolPreviewCapture(
           status: 'observed',
           bytes:
             tapeBytes.byteLength +
-            dataUriBytes(capture.capturePng.uri).byteLength +
+            capturePngBytes.byteLength +
             pngBytes.byteLength +
             profileBytes.byteLength,
           source: 'browser-produced artifact payloads',
@@ -578,52 +564,46 @@ export async function createToolPreviewHost(
   options: ToolPreviewHostOptions,
 ): Promise<Result<ToolPreviewHost, ToolPreviewHostError>> {
   const recipe = createToolPreviewRecipe(options.recipe);
-  const runId = options.runId ?? generateRunId();
+  const runId = options.runId ?? `preview-${crypto.randomUUID()}`;
   const doc = options.root ?? (typeof document === 'undefined' ? undefined : document);
-  if (options.canvas === undefined && doc === undefined) {
-    return err({
-      code: 'tool-preview-capability-unavailable',
-      expected: 'a DOM document or caller-owned HTMLCanvasElement',
-      hint: 'run the browser host or provide an attached canvas; headless does not mean RHI-null',
-      detail: { phase: 'canvas' },
-    });
-  }
+  if (options.canvas === undefined && doc === undefined)
+    return capabilityFail(
+      'canvas',
+      'a DOM document or caller-owned HTMLCanvasElement',
+      'run the browser host or provide an attached canvas; headless does not mean RHI-null',
+    );
   const canvas =
     options.canvas ??
     (typeof Document !== 'undefined' && doc instanceof Document
       ? doc.createElement('canvas')
       : undefined);
   const ownsCanvas = options.canvas === undefined;
-  if (canvas === undefined) {
-    return err({
-      code: 'tool-preview-capability-unavailable',
-      expected: 'root document can create an HTMLCanvasElement',
-      hint: 'provide a document root or an existing canvas',
-      detail: { phase: 'canvas' },
-    });
-  }
+  if (canvas === undefined)
+    return capabilityFail(
+      'canvas',
+      'root document can create an HTMLCanvasElement',
+      'provide a document root or an existing canvas',
+    );
   layoutCanvas(canvas, recipe);
   appendCanvas(canvas, options.root);
-  if (!canvas.isConnected) {
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'preview canvas is connected before App creation',
-      hint: 'attach the canvas to the document or pass a connected caller-owned canvas',
-      detail: { phase: 'canvas' },
-    });
-  }
+  if (!canvas.isConnected)
+    return bootstrapFail(
+      'canvas',
+      'preview canvas is connected before App creation',
+      'attach the canvas to the document or pass a connected caller-owned canvas',
+    );
 
   let runtime: Awaited<ReturnType<typeof createBrowserRhiDebugRuntime>>;
   try {
     runtime = await createBrowserRhiDebugRuntime();
   } catch (cause) {
     removeOwnedCanvas(canvas, ownsCanvas);
-    return err({
-      code: 'tool-preview-capability-unavailable',
-      expected: 'a real WebGPU adapter and device',
-      hint: 'install or enable WebGPU; do not replace this route with RHI-null',
-      detail: { phase: 'rhi-debug', cause },
-    });
+    return capabilityFail(
+      'rhi-debug',
+      'a real WebGPU adapter and device',
+      'install or enable WebGPU; do not replace this route with RHI-null',
+      cause,
+    );
   }
   const profiler = createProfiler();
   const appResult = await createApp(
@@ -639,78 +619,67 @@ export async function createToolPreviewHost(
   if (!appResult.ok) {
     await runtime.attachment.dispose();
     removeOwnedCanvas(canvas, ownsCanvas);
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'createApp constructs a real WebGPU Renderer',
-      hint: 'inspect the structured App/RHI error; the preview must not fall back to RHI-null',
-      detail: { phase: 'renderer', cause: appResult.error },
-    });
+    return bootstrapFail(
+      'renderer',
+      'createApp constructs a real WebGPU Renderer',
+      'inspect the structured App/RHI error; the preview must not fall back to RHI-null',
+      appResult.error,
+    );
   }
   const app = appResult.value;
   const appErrors: unknown[] = [];
   const unsubscribeAppErrors = app.onError((error) => appErrors.push(error));
+  const rollbackStartup = async () => {
+    unsubscribeAppErrors();
+    await app.dispose();
+    await runtime.attachment.dispose();
+    removeOwnedCanvas(canvas, ownsCanvas);
+  };
   let resourceFacts: ToolPreviewResourceFacts | undefined;
   try {
     const prepared = await options.prepare?.(app);
     if (prepared !== undefined) resourceFacts = prepared;
   } catch (cause) {
-    unsubscribeAppErrors();
-    await app.dispose();
-    await runtime.attachment.dispose();
-    removeOwnedCanvas(canvas, ownsCanvas);
-    const bootstrapFailure =
-      options.resource === undefined
-        ? {
-            expected: 'the project bootstrap to prepare the preview World',
-            hint: 'Repair the project Entry, assets, or scene before retrying the same recipe.',
-            phase: 'project-bootstrap',
-          }
-        : {
-            expected: 'the resource preview bootstrap to prepare the preview World',
-            hint: 'Repair the resource owner, cooked payload, or preview environment before retrying the same recipe.',
-            phase: 'resource-bootstrap',
-          };
-    return err({
-      code: isPreviewCapabilityUnavailable(cause)
-        ? 'tool-preview-capability-unavailable'
-        : 'tool-preview-bootstrap-failed',
-      expected: isPreviewCapabilityUnavailable(cause)
-        ? (cause.expected ?? 'the preview resource capability')
-        : bootstrapFailure.expected,
-      hint: isPreviewCapabilityUnavailable(cause)
-        ? (cause.hint ??
-          'Use a supported preview representation or inspect the producer limitation.')
-        : bootstrapFailure.hint,
-      detail: {
-        phase: bootstrapFailure.phase,
-        cause: isPreviewCapabilityUnavailable(cause) ? (cause.detail ?? cause) : cause,
-      },
-    });
+    await rollbackStartup();
+    const isResource = options.resource !== undefined;
+    const phase = isResource ? 'resource-bootstrap' : 'project-bootstrap';
+    if (isPreviewCapabilityUnavailable(cause))
+      return capabilityFail(
+        phase,
+        cause.expected ?? 'the preview resource capability',
+        cause.hint ?? 'Use a supported preview representation or inspect the producer limitation.',
+        cause.detail ?? cause,
+      );
+    return bootstrapFail(
+      phase,
+      isResource
+        ? 'the resource preview bootstrap to prepare the preview World'
+        : 'the project bootstrap to prepare the preview World',
+      isResource
+        ? 'Repair the resource owner, cooked payload, or preview environment before retrying the same recipe.'
+        : 'Repair the project Entry, assets, or scene before retrying the same recipe.',
+      cause,
+    );
   }
   const attached = app.renderer.attach(app.world);
   if (!attached.ok) {
-    unsubscribeAppErrors();
-    await app.dispose();
-    await runtime.attachment.dispose();
-    removeOwnedCanvas(canvas, ownsCanvas);
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the preview World to attach to the real Renderer before stepping',
-      hint: attached.error.hint,
-      detail: { phase: 'world-attach', cause: attached.error },
-    });
+    await rollbackStartup();
+    return bootstrapFail(
+      'world-attach',
+      'the preview World to attach to the real Renderer before stepping',
+      attached.error.hint,
+      attached.error,
+    );
   }
   const profileSession = profiler.startCapture({ frameLimit: recipe.frames, eventLimit: 1024 });
   if (!profileSession.ok) {
-    await app.dispose();
-    await runtime.attachment.dispose();
-    removeOwnedCanvas(canvas, ownsCanvas);
-    return err({
-      code: 'tool-preview-bootstrap-failed',
-      expected: 'the App profiler to start a bounded capture',
-      hint: profileSession.error.hint,
-      detail: { phase: 'profiler', cause: profileSession.error },
-    });
+    await rollbackStartup();
+    return bootstrapFail(
+      'profiler',
+      'the App profiler to start a bounded capture',
+      profileSession.error.hint,
+      profileSession.error,
+    );
   }
   const detach = runtime.attachRenderer(app.renderer);
   const trace: ToolPreviewTrace = {
@@ -721,28 +690,18 @@ export async function createToolPreviewHost(
   const capturePreview = async (): Promise<
     Result<ToolPreviewCaptureResult, ToolPreviewHostError>
   > => {
-    if (disposed) {
-      return err({
-        code: 'tool-preview-bootstrap-failed',
-        expected: 'preview host remains alive until capture completes',
-        hint: 'create a new preview host after dispose',
-        detail: { phase: 'capture' },
-      });
-    }
+    if (disposed)
+      return bootstrapFail(
+        'capture',
+        'preview host remains alive until capture completes',
+        'create a new preview host after dispose',
+      );
     const started = app.start();
     if (!started.ok)
-      return err({
-        ...started.error,
-        code: 'tool-preview-bootstrap-failed',
-        detail: { phase: 'start', cause: started.error },
-      });
+      return bootstrapFail('start', started.error.expected, started.error.hint, started.error);
     const paused = app.pause();
     if (!paused.ok)
-      return err({
-        ...paused.error,
-        code: 'tool-preview-bootstrap-failed',
-        detail: { phase: 'pause', cause: paused.error },
-      });
+      return bootstrapFail('pause', paused.error.expected, paused.error.hint, paused.error);
     const executeStartedAtMs = performance.now();
     const actionTrace: ToolPreviewAction[] = [];
     let encodedCapture: ReturnType<typeof runtime.attachment.captureFrame> | undefined;
@@ -752,66 +711,57 @@ export async function createToolPreviewHost(
         try {
           accepted = (await options.executeAction?.(action, app)) === true;
         } catch (cause) {
-          return err({
-            code: 'tool-preview-bootstrap-failed',
-            expected: `project action '${action.name}' to execute at frame ${frame}`,
-            hint: 'Repair the project-owned preview action handler and rerun the same recipe.',
-            detail: { phase: 'action', cause },
-          });
+          return bootstrapFail(
+            'action',
+            `project action '${action.name}' to execute at frame ${frame}`,
+            'Repair the project-owned preview action handler and rerun the same recipe.',
+            cause,
+          );
         }
-        if (!accepted) {
-          return err({
-            code: 'tool-preview-bootstrap-failed',
-            expected: `project action '${action.name}' to have a registered handler`,
-            hint: 'Register the action in the project plugin or remove it from the recipe.',
-            detail: { phase: 'action', cause: { frame, name: action.name } },
-          });
-        }
+        if (!accepted)
+          return bootstrapFail(
+            'action',
+            `project action '${action.name}' to have a registered handler`,
+            'Register the action in the project plugin or remove it from the recipe.',
+            { frame, name: action.name },
+          );
         actionTrace.push(action);
       }
       if (frame === recipe.frames - 1) {
         encodedCapture = runtime.attachment.captureFrame();
         const snapshot = await runtime.attachment.frameBoundary();
         if (!snapshot.ok)
-          return err({
-            code: 'tool-preview-bootstrap-failed',
-            expected: 'RHI-debug snapshots live resources before the captured frame',
-            hint: snapshot.error.hint,
-            detail: { phase: 'rhi-snapshot', cause: snapshot.error },
-          });
+          return bootstrapFail(
+            'rhi-snapshot',
+            'RHI-debug snapshots live resources before the captured frame',
+            snapshot.error.hint,
+            snapshot.error,
+          );
       }
       const stepped = await stepToolPreviewFrame(app, recipe.deltaSeconds);
       if (!stepped.ok)
-        return err({
-          ...stepped.error,
-          code: 'tool-preview-bootstrap-failed',
-          detail: { phase: 'frame', cause: stepped.error },
-        });
-      // Render features may start an asynchronous shader/module bake on their
-      // first prepare pass. Yield once between bounded frames so the bake can
-      // settle before the next retry; a synchronous tight loop would capture
-      // only the feature's intentional `next-frame` pending state.
+        return bootstrapFail('frame', stepped.error.expected, stepped.error.hint, stepped.error);
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
     const finalized = await runtime.attachment.frameBoundary();
     if (!finalized.ok)
-      return err({
-        code: 'tool-preview-bootstrap-failed',
-        expected: 'RHI-debug finalizes the captured frame',
-        hint: finalized.error.hint,
-        detail: { phase: 'rhi-finalize', cause: finalized.error },
-      });
+      return bootstrapFail(
+        'rhi-finalize',
+        'RHI-debug finalizes the captured frame',
+        finalized.error.hint,
+        finalized.error,
+      );
     if (options.collectResourceFacts !== undefined) {
       try {
         const collected = await options.collectResourceFacts(app, resourceFacts);
         if (collected !== undefined) resourceFacts = collected;
       } catch (cause) {
-        return err({
-          code: 'tool-preview-bootstrap-failed',
-          expected: 'the resource owner to publish post-frame preview facts',
-          hint: 'Repair the producer-owned preview observation and retry the same recipe.',
-          detail: { phase: 'resource-observation', cause },
-        });
+        return bootstrapFail(
+          'resource-observation',
+          'the resource owner to publish post-frame preview facts',
+          'Repair the producer-owned preview observation and retry the same recipe.',
+          cause,
+        );
       }
     }
     const executeDurationMs = performance.now() - executeStartedAtMs;
@@ -821,43 +771,31 @@ export async function createToolPreviewHost(
     };
     const captureStartedAtMs = performance.now();
     const profile = profileSession.value.finish();
-    if (!profile.ok) {
-      return err({
-        code: 'tool-preview-bootstrap-failed',
-        expected: 'the bounded App profiler to finish with ProfileCapture',
-        hint: profile.error.hint,
-        detail: { phase: 'profiler-finish', cause: profile.error },
-      });
-    }
-    if (encodedCapture === undefined) {
-      return err({
-        code: 'tool-preview-bootstrap-failed',
-        expected: 'a positive-frame recipe to arm one captured frame',
-        hint: 'validate the recipe before running the preview host',
-        detail: { phase: 'rhi-capture' },
-      });
-    }
+    if (!profile.ok)
+      return bootstrapFail(
+        'profiler-finish',
+        'the bounded App profiler to finish with ProfileCapture',
+        profile.error.hint,
+        profile.error,
+      );
+    if (encodedCapture === undefined)
+      return bootstrapFail(
+        'rhi-capture',
+        'a positive-frame recipe to arm one captured frame',
+        'validate the recipe before running the preview host',
+      );
     const tape = await encodedCapture;
     if (!tape.ok)
-      return err({
-        code: 'tool-preview-bootstrap-failed',
-        expected: 'RHI-debug produces a self-contained tape',
-        hint: tape.error.hint,
-        detail: { phase: 'rhi-finalize', cause: tape.error },
-      });
+      return bootstrapFail(
+        'rhi-finalize',
+        'RHI-debug produces a self-contained tape',
+        tape.error.hint,
+        tape.error,
+      );
     const captureDurationMs = performance.now() - captureStartedAtMs;
     const tapeBytes = tape.value.bytes;
     const profileBytes = new TextEncoder().encode(JSON.stringify(profile.value));
-    const capturePng = {
-      uri: canvas.toDataURL('image/png'),
-      width: canvas.width,
-      height: canvas.height,
-    };
-    const memory = (
-      performance as Performance & {
-        readonly memory?: { readonly usedJSHeapSize?: number };
-      }
-    ).memory?.usedJSHeapSize;
+    const browserJsHeapBytes = readUsedJsHeapBytes();
     return ok({
       recipe,
       snapshot: options.snapshot,
@@ -874,12 +812,14 @@ export async function createToolPreviewHost(
         captureId: profile.value.captureId,
         uri: bytesToDataUri(profileBytes, 'application/json'),
       },
-      capturePng,
+      capturePng: {
+        uri: canvas.toDataURL('image/png'),
+        width: canvas.width,
+        height: canvas.height,
+      },
       executeDurationMs,
       captureDurationMs,
-      ...(typeof memory === 'number' && Number.isFinite(memory) && memory >= 0
-        ? { browserJsHeapBytes: Math.round(memory) }
-        : {}),
+      ...(browserJsHeapBytes === undefined ? {} : { browserJsHeapBytes }),
       appErrors,
       ...(resourceFacts === undefined ? {} : { resource: resourceFacts }),
     });
@@ -891,8 +831,7 @@ export async function createToolPreviewHost(
     capture: capturePreview,
     async run() {
       const capture = await capturePreview();
-      if (!capture.ok) return capture;
-      return replayToolPreviewCapture(capture.value);
+      return capture.ok ? replayToolPreviewCapture(capture.value) : capture;
     },
     async dispose() {
       if (disposed) return ok(undefined);
@@ -907,22 +846,16 @@ export async function createToolPreviewHost(
       }
       const result = await app.dispose();
       removeOwnedCanvas(canvas, ownsCanvas);
-      if (disposeError !== undefined) {
-        return err({
-          code: 'tool-preview-bootstrap-failed',
-          expected: 'producer-owned preview attachments to dispose before the App',
-          hint: 'Repair the preview owner lifecycle and retry the same operation.',
-          detail: { phase: 'producer-dispose', cause: disposeError },
-        });
-      }
+      if (disposeError !== undefined)
+        return bootstrapFail(
+          'producer-dispose',
+          'producer-owned preview attachments to dispose before the App',
+          'Repair the preview owner lifecycle and retry the same operation.',
+          disposeError,
+        );
       return result.ok
         ? ok(undefined)
-        : err({
-            code: 'tool-preview-bootstrap-failed',
-            expected: 'preview app disposes cleanly',
-            hint: result.error.hint,
-            detail: { phase: 'dispose', cause: result.error },
-          });
+        : bootstrapFail('dispose', 'preview app disposes cleanly', result.error.hint, result.error);
     },
   });
 }

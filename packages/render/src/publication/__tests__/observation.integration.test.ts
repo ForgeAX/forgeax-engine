@@ -5,8 +5,11 @@ import { Transform } from '@forgeax/engine-scene';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { afterEach, expect, it } from 'vitest';
 import { MeshFilter, MeshRenderer } from '../../components';
-import { SOURCE_PREPARATION_PROTOCOL, type SourcePreparationControl } from '../observation';
-import { createRenderPublisher } from '../publisher';
+import {
+  createRenderPublisher,
+  SOURCE_PREPARATION_PROTOCOL,
+  type SourcePreparationControl,
+} from '../publisher';
 import { renderPublicationTransfers } from '../record';
 
 const root = globalThis as typeof globalThis & {

@@ -131,9 +131,8 @@ function uniqueContributions(
         ) ||
         previous.argsSchema.describe !== contribution.descriptor.argsSchema.describe ||
         previous.resultSchema.describe !== contribution.descriptor.resultSchema.describe
-      ) {
+      )
         throw new TypeError(`conflicting tool contracts for ${id}`);
-      }
       return false;
     }
     seen.set(id, contribution.descriptor);
@@ -289,14 +288,12 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
     }
   }
   const api = options.toolApi ?? (ownerContext.get('toolApi', false) as ToolApi | undefined);
-  if (api === undefined) {
+  if (api === undefined)
     throw new TypeError('DevKit ToolClient requires the ToolApi service from its Cordis owner');
-  }
   if (options.toolApi !== undefined && options.context !== undefined) {
     const contextApi = ownerContext.get('toolApi', false) as ToolApi | undefined;
-    if (contextApi !== undefined && contextApi !== options.toolApi) {
+    if (contextApi !== undefined && contextApi !== options.toolApi)
       throw new TypeError('DevKit ToolClient context and toolApi must identify the same owner');
-    }
   }
   let buildSession: Promise<ProjectCookers> | undefined;
   const sourceId = `devkit-local:${crypto.randomUUID()}`;
@@ -420,11 +417,10 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
       runOptions: ToolRunOptions = {},
     ) {
       const contribution = commandRegistry.get(path);
-      if (contribution === undefined) {
+      if (contribution === undefined)
         return missingTool(
           typeof path === 'string' ? path : path.join(' '),
         ) as ToolTerminal<TResult>;
-      }
       return runTool<TResult>(contribution.descriptor.id, args, runOptions);
     },
     run: runTool,

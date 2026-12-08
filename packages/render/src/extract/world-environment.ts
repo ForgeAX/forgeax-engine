@@ -38,7 +38,7 @@ import {
   validateRectAreaLightData,
 } from '../components/light-helpers';
 import { validateChannelMask } from '../components/lighting-channels';
-import { validatePointLightDecay } from '../components/point-light';
+import { validateLightSourceExtent, validatePointLightDecay } from '../components/point-light';
 import { RenderFeatureEnvironment } from '../components/render-feature-environment';
 import {
   RenderTargetEnvironment,
@@ -48,6 +48,7 @@ import { selectEnvironment } from '../environment/frame';
 import { SpawnLightInvalidBoundsError } from '../errors/component-validation';
 import { createLightResourceUnavailable } from '../errors/render';
 import type { EnvironmentCandidate, EnvironmentFrame } from '../extract/environment';
+import { definedProps } from '../gpu-resource';
 import {
   COOKIE_SLICE_CAPACITY,
   IES_SLICE_HEIGHT,
@@ -139,9 +140,6 @@ export function extractWorldEnvironment(
   // Plan-decisions K-2 sniffing scheme B (archetype-edge sniff once via
   // `row.get(X) !== undefined`); K-3 invariant preserved (`_getArrayView`
   // calls survive untouched, only the entity source changes).
-  const volumetricFogSource = extractVolumeSnapshot(world, assets, worldInternal);
-  const cloudLayer = extractCloudLayerOrRoute(world, worldInternal);
-
   const cameraRoles = selectCameraRoles(
     world,
     context.cameraEntityKey,
@@ -149,6 +147,15 @@ export function extractWorldEnvironment(
     context.cameraSource ?? (context.environmentLightingOnly ? undefined : context.environmentGate),
   );
   const cameras = [...cameraRoles.display];
+  // The primary display camera ranks local volumes beyond the owner budget.
+  const volumetricFogSource = extractVolumeSnapshot(
+    world,
+    assets,
+    worldInternal,
+    cameras[0]?.position,
+  );
+  const cloudLayer = extractCloudLayerOrRoute(world, worldInternal);
+
   const auxiliaryCameras = cameraRoles.auxiliary;
   const cubeCameras = collectCubeCameraSnapshots(world);
   const reflectionProbes = collectReflectionProbeFacts(world);
@@ -343,6 +350,20 @@ function rgbTuple(values: ArrayLike<number>): RgbTuple {
   return [values[0] as number, values[1] as number, values[2] as number];
 }
 
+function poseTranslation(pose: ArrayLike<number> | undefined): RgbTuple {
+  return [pose?.[12] ?? 0, pose?.[13] ?? 0, pose?.[14] ?? 0];
+}
+
+function optionalComponent<C extends Component>(
+  world: World,
+  entity: EntityHandle,
+  component: C,
+): ShapeOf<SchemaOf<C>> | undefined {
+  return world.hasComponent(entity, component)
+    ? (world.get(entity, component).unwrap() as ShapeOf<SchemaOf<C>>)
+    : undefined;
+}
+
 type DirectionalColumns = ReturnType<QuerySpan<readonly [typeof DirectionalLight]>['get']>;
 
 function directionalShadowFieldsOf(columns: DirectionalColumns, row: number) {
@@ -518,6 +539,81 @@ function assignLightTextureSlice(
   return slice;
 }
 
+/**
+ * Validate one Point or Spot row's decay and extended-source extent. An
+ * invalid value routes its error and the light is dropped this frame.
+ */
+function admitPunctualRow(
+  worldInternal: WorldInternalView,
+  light: 'PointLight' | 'SpotLight',
+  decay: number,
+  sourceRadius: number,
+  sourceLength: number,
+): boolean {
+  const decayError = validatePointLightDecay(decay, light);
+  if (decayError !== null) {
+    const site = light === 'PointLight' ? 'point-light-decay' : 'spot-light-decay';
+    routeExtractError(worldInternal, decayError, `RenderSystem.extract (${site})`);
+    return false;
+  }
+  const error =
+    validateLightSourceExtent(sourceRadius, 'sourceRadius', light) ??
+    validateLightSourceExtent(sourceLength, 'sourceLength', light);
+  if (error === null) return true;
+  routeExtractError(worldInternal, error, `RenderSystem.extract (${light}-source)`);
+  return false;
+}
+
+/** Optional snapshot fields of an extended source; a point source adds none. */
+function lightSourceFields(sourceRadius: number, sourceLength: number, sourceAxis?: Vec3) {
+  return {
+    ...(sourceRadius > 0 ? { sourceRadius } : {}),
+    ...(sourceLength > 0 ? { sourceLength } : {}),
+    ...(sourceAxis === undefined ? {} : { sourceAxis }),
+  };
+}
+
+/** Whether the previous row snapshot still holds every published fact. */
+function reusablePointSnapshot(
+  snapshot: PointLightSnapshot | undefined,
+  position: Vec3,
+  color: Vec3,
+  intensity: number,
+  decay: number,
+  channels: number,
+  invRangeSquared: number,
+  sourceRadius: number,
+  sourceAxis: Vec3 | undefined,
+): snapshot is PointLightSnapshot {
+  return (
+    snapshot !== undefined &&
+    snapshot.iesProfileHandle === undefined &&
+    snapshot.position === position &&
+    snapshot.color === color &&
+    Object.is(snapshot.intensity, intensity) &&
+    Object.is(snapshot.decay, decay) &&
+    Object.is(snapshot.lightingChannels, channels) &&
+    Object.is(snapshot.invRangeSquared, invRangeSquared) &&
+    Object.is(snapshot.sourceRadius ?? 0, sourceRadius) &&
+    snapshot.sourceAxis === sourceAxis
+  );
+}
+
+/** Unit world +Y of a point light's pose: the axis its `sourceLength` tube lies on. */
+function pointSourceAxis(
+  previous: Vec3 | undefined,
+  worldMat: ArrayLike<number> | undefined,
+  offset: number,
+): Vec3 {
+  const x = worldMat?.[offset + 4] ?? 0;
+  const y = worldMat?.[offset + 5] ?? 1;
+  const z = worldMat?.[offset + 6] ?? 0;
+  const length = Math.hypot(x, y, z);
+  return length > 1e-8
+    ? projectedPointVector(previous, x / length, y / length, z / length)
+    : projectedPointVector(previous, 0, 1, 0);
+}
+
 /** IES profiles orient by the light's local X/Y axes. */
 function iesAxesOf(worldMat: ArrayLike<number> | undefined, offset: number) {
   const x = vec3.create(
@@ -584,11 +680,10 @@ function extractPointLights(
     for (let row = 0; row < entities.length; row++) {
       const entity = entities[row] as EntityHandle;
       const sourceDecay = columns.decay[row] as number;
-      const decayError = validatePointLightDecay(sourceDecay);
-      if (decayError !== null) {
-        routeExtractError(worldInternal, decayError, 'RenderSystem.extract (point-light-decay)');
+      const sourceRadius = columns.sourceRadius[row] as number;
+      const sourceLength = columns.sourceLength[row] as number;
+      if (!admitPunctualRow(worldInternal, 'PointLight', sourceDecay, sourceRadius, sourceLength))
         continue;
-      }
       const channels = columns.lightingChannels[row] as number;
       if (!admitLightChannels(worldInternal, channels)) continue;
       noteEnvironmentPose(entity);
@@ -613,16 +708,28 @@ function extractPointLights(
       if (snapshot?.entity !== entity) snapshot = reordered?.get(entity);
       const position = projectedPointVector(snapshot?.position, x, y, z);
       const color = projectedPointVector(snapshot?.color, r, g, b);
+      // The axis identity also carries the length: a new length is a new axis.
+      const sourceAxis =
+        sourceLength > 0
+          ? pointSourceAxis(
+              snapshot?.sourceLength === sourceLength ? snapshot.sourceAxis : undefined,
+              pose,
+              offset,
+            )
+          : undefined;
       if (
         profile ||
-        snapshot === undefined ||
-        snapshot.iesProfileHandle !== undefined ||
-        snapshot.position !== position ||
-        snapshot.color !== color ||
-        !Object.is(snapshot.intensity, intensity) ||
-        !Object.is(snapshot.decay, decay) ||
-        !Object.is(snapshot.lightingChannels, channels) ||
-        !Object.is(snapshot.invRangeSquared, invRangeSquared)
+        !reusablePointSnapshot(
+          snapshot,
+          position,
+          color,
+          intensity,
+          decay,
+          channels,
+          invRangeSquared,
+          sourceRadius,
+          sourceAxis,
+        )
       ) {
         const axes = profile ? iesAxesOf(pose, offset) : undefined;
         snapshot = {
@@ -634,6 +741,7 @@ function extractPointLights(
           decay,
           lightingChannels: channels,
           invRangeSquared,
+          ...lightSourceFields(sourceRadius, sourceLength, sourceAxis),
           ...(profile
             ? resolveIesProfile(world, worldInternal, iesProfiles, profile, entity)
             : undefined),
@@ -757,21 +865,15 @@ function spotLightTextureFields(
   projectorSlice: number | undefined,
   projectorProjection: ReturnType<typeof prepareCookieProjection> | undefined,
 ) {
-  const cookieSource = cookieProjection?.source;
-  const projectorSource = projectorProjection?.source;
-  return {
-    ...(cookieHandle === undefined
-      ? {}
-      : {
-          cookieHandle,
-          ...(cookieSlice === undefined ? {} : { cookieSlice }),
-        }),
-    ...(cookieSource === undefined ? {} : { cookieSource }),
-    ...(cookieProjection === undefined ? {} : { cookieMatrix: cookieProjection.matrix }),
-    ...(projectorSlice === undefined ? {} : { projectorSlice }),
-    ...(projectorSource === undefined ? {} : { projectorSource }),
-    ...(projectorProjection === undefined ? {} : { projectorMatrix: projectorProjection.matrix }),
-  };
+  return definedProps({
+    cookieHandle,
+    cookieSlice: cookieHandle === undefined ? undefined : cookieSlice,
+    cookieSource: cookieProjection?.source,
+    cookieMatrix: cookieProjection?.matrix,
+    projectorSlice,
+    projectorSource: projectorProjection?.source,
+    projectorMatrix: projectorProjection?.matrix,
+  });
 }
 
 function spotProjectorIdentityFields(projector: ReturnType<typeof resolveSpotProjector>) {
@@ -786,6 +888,65 @@ function spotProjectorIdentityFields(projector: ReturnType<typeof resolveSpotPro
       };
 }
 
+const SPOT_COLS = [
+  'lightingChannels',
+  'shadowCasterChannels',
+  'castShadow',
+  'range',
+  'decay',
+  'nearPlane',
+  'farPlane',
+  'outerConeDeg',
+  'intensity',
+  'innerConeDeg',
+  'rollDeg',
+  'mapSize',
+  'shadowIntensity',
+  'depthBias',
+  'normalBias',
+  'shadowMapAspect',
+  'shadowAutoUpdate',
+  'shadowRevision',
+  'pcfKernelSize',
+  'staticShadowCache',
+  'shadowFilter',
+  'shadowBiasMode',
+  'shadowProjection',
+  'color',
+  'direction',
+  'sourceRadius',
+  'sourceLength',
+] as const;
+
+const POINT_SHADOW_COLS = [
+  'shadowCasterChannels',
+  'shadowProjection',
+  'nearPlane',
+  'farPlane',
+  'mapSize',
+  'depthBias',
+  'normalBias',
+  'shadowAutoUpdate',
+  'shadowRevision',
+  'shadowFilter',
+  'shadowBiasMode',
+  'shadowIntensity',
+  'pcfKernelSize',
+  'staticShadowCache',
+] as const;
+
+function readBatchCols<const K extends readonly string[]>(
+  batch: { readonly read: (component: never, field: never) => ArrayLike<number> },
+  component: Component,
+  fields: K,
+): Record<K[number], ArrayLike<number>> {
+  const cols = {} as Record<K[number], ArrayLike<number>>;
+  for (const field of fields) {
+    cols[field as K[number]] = batch.read(component as never, field as never);
+  }
+  return cols;
+}
+
 function extractSpotLights(
   world: World,
   context: Pick<PreparedExtractContext, 'assets'>,
@@ -794,85 +955,46 @@ function extractSpotLights(
   lightTextureSlices: Map<number, number>,
 ): SpotLightSnapshot[] {
   const spotSnapshots: SpotLightSnapshot[] = [];
-  const spotLightQuery = extractSpotLightsQuery(world).unwrap();
-  for (const batch of spotLightQuery.batches().unwrap()) {
+  for (const batch of extractSpotLightsQuery(world).unwrap().batches().unwrap()) {
     const entities = batch.entities;
     const rows = batch.kind === 'indexed' ? batch.rows : undefined;
     const first = batch.kind === 'range' ? batch.start : 0;
     const hasWorld = batch.read(GlobalTransform, 'world') !== undefined;
-    const lightingChannelsColumn = batch.read(SpotLight, 'lightingChannels');
-    const shadowCasterChannelsColumn = batch.read(SpotLight, 'shadowCasterChannels');
-    const castShadowColumn = batch.read(SpotLight, 'castShadow');
-    const rangeColumn = batch.read(SpotLight, 'range');
-    const decayColumn = batch.read(SpotLight, 'decay');
-    const nearPlaneColumn = batch.read(SpotLight, 'nearPlane');
-    const farPlaneColumn = batch.read(SpotLight, 'farPlane');
-    const outerConeDegColumn = batch.read(SpotLight, 'outerConeDeg');
-    const intensityColumn = batch.read(SpotLight, 'intensity');
-    const innerConeDegColumn = batch.read(SpotLight, 'innerConeDeg');
-    const rollDegColumn = batch.read(SpotLight, 'rollDeg');
-    const mapSizeColumn = batch.read(SpotLight, 'mapSize');
-    const shadowIntensityColumn = batch.read(SpotLight, 'shadowIntensity');
-    const depthBiasColumn = batch.read(SpotLight, 'depthBias');
-    const normalBiasColumn = batch.read(SpotLight, 'normalBias');
-    const shadowMapAspectColumn = batch.read(SpotLight, 'shadowMapAspect');
-    const shadowAutoUpdateColumn = batch.read(SpotLight, 'shadowAutoUpdate');
-    const shadowRevisionColumn = batch.read(SpotLight, 'shadowRevision');
-    const pcfKernelSizeColumn = batch.read(SpotLight, 'pcfKernelSize');
-    const staticShadowCacheColumn = batch.read(SpotLight, 'staticShadowCache');
-    const shadowFilterColumn = batch.read(SpotLight, 'shadowFilter');
-    const shadowBiasModeColumn = batch.read(SpotLight, 'shadowBiasMode');
-    const shadowProjectionColumn = batch.read(SpotLight, 'shadowProjection');
-    const colorColumn = batch.read(SpotLight, 'color');
-    const directionColumn = batch.read(SpotLight, 'direction');
+    const c = readBatchCols(batch as never, SpotLight, SPOT_COLS);
     for (let ordinal = 0; ordinal < batch.count; ordinal++) {
-      const physicalRow = rows === undefined ? first + ordinal : (rows[ordinal] as number);
-      const entity = entities[physicalRow] as EntityHandle;
-      const vectorOffset = physicalRow * 3;
-      const sLightingChannels = lightingChannelsColumn[physicalRow] as number;
-      const sShadowCasterChannels = shadowCasterChannelsColumn[physicalRow] as number;
-      const sCastShadow = castShadowColumn[physicalRow] === 1;
-      const sRange = rangeColumn[physicalRow] as number;
-      const sDecay = decayColumn[physicalRow] as number;
-      const decayError = validatePointLightDecay(sDecay, 'SpotLight');
-      if (decayError !== null) {
-        routeExtractError(worldInternal, decayError, 'RenderSystem.extract (spot-light-decay)');
+      const r = rows === undefined ? first + ordinal : (rows[ordinal] as number);
+      const entity = entities[r] as EntityHandle;
+      const vectorOffset = r * 3;
+      const sDecay = c.decay[r] as number;
+      const sSourceRadius = c.sourceRadius[r] as number;
+      const sSourceLength = c.sourceLength[r] as number;
+      if (!admitPunctualRow(worldInternal, 'SpotLight', sDecay, sSourceRadius, sSourceLength))
         continue;
-      }
-      const sNearPlane = nearPlaneColumn[physicalRow] as number;
-      const authoredFarPlane = farPlaneColumn[physicalRow] as number;
+      const sLightingChannels = c.lightingChannels[r] as number;
+      const sShadowCasterChannels = c.shadowCasterChannels[r] as number;
+      if (!admitLightChannels(worldInternal, sLightingChannels, sShadowCasterChannels)) continue;
+      const sNearPlane = c.nearPlane[r] as number;
+      const authoredFarPlane = c.farPlane[r] as number;
+      const sOuterConeDeg = c.outerConeDeg[r] as number;
+      const sIntensity = c.intensity[r] as number;
+      const sShadowProjection = c.shadowProjection[r] as number;
+      const castShadow = c.castShadow[r] === 1;
       const sCookie = world[worldRead].getFieldValue(entity, SpotLight, 'cookie') as number;
       const sProjector = world[worldRead].getFieldValue(entity, SpotLight, 'projector') as number;
-      const sOuterConeDeg = outerConeDegColumn[physicalRow] as number;
-      const sIntensity = intensityColumn[physicalRow] as number;
-      const sInnerConeDeg = innerConeDegColumn[physicalRow] as number;
       const sIesProfile = world[worldRead].getFieldValue(entity, SpotLight, 'iesProfile') as number;
-      const sRollDeg = rollDegColumn[physicalRow] as number;
-      const sShadowProjection = shadowProjectionColumn[physicalRow] as number;
-      const sMapSize = mapSizeColumn[physicalRow] as number;
-      const sShadowIntensity = shadowIntensityColumn[physicalRow] as number;
-      const sDepthBias = depthBiasColumn[physicalRow] as number;
-      const sNormalBias = normalBiasColumn[physicalRow] as number;
-      const sShadowMapAspect = shadowMapAspectColumn[physicalRow] as number;
-      const sShadowAutoUpdate = shadowAutoUpdateColumn[physicalRow] === 1;
-      const sShadowRevision = shadowRevisionColumn[physicalRow] as number;
-      const sPcfKernelSize = pcfKernelSizeColumn[physicalRow] as number;
-      const sShadowFilter = shadowFilterColumn[physicalRow] as number;
-      const sShadowBiasMode = shadowBiasModeColumn[physicalRow] as number;
-      if (!admitLightChannels(worldInternal, sLightingChannels, sShadowCasterChannels)) continue;
       const pose = hasWorld ? readEnvironmentPose(world, entity) : undefined;
       const position =
         pose === undefined
           ? vec3.create(0, 0, 0)
           : vec3.create(pose[12] as number, pose[13] as number, pose[14] as number);
       const { direction: dirN, valid: hasValidDirection } = normalizeSpotDirection(
-        directionColumn,
+        c.direction,
         vectorOffset,
         worldInternal,
       );
 
       // ── shadow fields (feat-20260625-spot-light-shadow-mapping M1) ──
-      const castShadow = sCastShadow;
+      const sRange = c.range[r] as number;
       const shadowProjection = resolvePunctualShadowFarPlane(sRange, sNearPlane, authoredFarPlane);
       const sFarPlane = shadowProjection.ok ? shadowProjection.value : authoredFarPlane;
       const { cookieHandle, cookieProjection } = resolveSpotCookie(world, sCookie);
@@ -932,14 +1054,15 @@ function extractSpotLights(
         position,
         direction: dirN,
         color: vec3.create(
-          (colorColumn[vectorOffset] as number) * sIntensity,
-          (colorColumn[vectorOffset + 1] as number) * sIntensity,
-          (colorColumn[vectorOffset + 2] as number) * sIntensity,
+          (c.color[vectorOffset] as number) * sIntensity,
+          (c.color[vectorOffset + 1] as number) * sIntensity,
+          (c.color[vectorOffset + 2] as number) * sIntensity,
         ),
         intensity: sIntensity,
         invRangeSquared: computeInvRangeSquared(sRange),
         decay: Math.fround(sDecay),
-        cosInner: degToCos(sInnerConeDeg),
+        ...lightSourceFields(sSourceRadius, sSourceLength),
+        cosInner: degToCos(c.innerConeDeg[r] as number),
         cosOuter: degToCos(sOuterConeDeg),
         ...resolveIesProfile(world, worldInternal, iesProfiles, sIesProfile, entity),
         ...spotLightTextureFields(
@@ -949,27 +1072,27 @@ function extractSpotLights(
           projectorSlice,
           projectorProjection,
         ),
-        rollDeg: sRollDeg,
+        rollDeg: c.rollDeg[r] as number,
         // ── shadow fields ──
         castShadow,
         lightViewProj,
         ...(sShadowProjection === 1 ? { authoredShadowMatrix: true as const } : {}),
-        mapSize: sMapSize,
+        mapSize: c.mapSize[r] as number,
         nearPlane: sNearPlane,
         farPlane: sFarPlane,
         // The Render World assigns each casting spot a stable tile.
         shadowAtlasTile: -1,
-        shadowIntensity: sShadowIntensity,
-        depthBias: sDepthBias,
-        normalBias: sNormalBias,
-        shadowMapAspect: sShadowMapAspect,
+        shadowIntensity: c.shadowIntensity[r] as number,
+        depthBias: c.depthBias[r] as number,
+        normalBias: c.normalBias[r] as number,
+        shadowMapAspect: c.shadowMapAspect[r] as number,
         shadowCasterChannels: sShadowCasterChannels,
-        shadowAutoUpdate: sShadowAutoUpdate,
-        ...(staticShadowCacheColumn[physicalRow] === 1 ? { staticShadowCache: true as const } : {}),
-        shadowRevision: sShadowRevision,
-        pcfKernelSize: sPcfKernelSize,
-        shadowFilter: sShadowFilter,
-        shadowBiasMode: sShadowBiasMode,
+        shadowAutoUpdate: c.shadowAutoUpdate[r] === 1,
+        ...(c.staticShadowCache[r] === 1 ? { staticShadowCache: true as const } : {}),
+        shadowRevision: c.shadowRevision[r] as number,
+        pcfKernelSize: c.pcfKernelSize[r] as number,
+        shadowFilter: c.shadowFilter[r] as number,
+        shadowBiasMode: c.shadowBiasMode[r] as number,
         ...spotProjectorIdentityFields(projector),
       });
     }
@@ -1048,73 +1171,70 @@ function extractRectAreaLights(
   lightTextureSlices: Map<number, number>,
 ): RectAreaDirectLightSnapshot[] {
   const rectSnapshots: RectAreaDirectLightSnapshot[] = [];
-  const rectLightQuery = extractRectAreaLightsQuery(world).unwrap();
-  for (const row of rectLightQuery) {
-    const lightLightingChannels = world[worldRead].getFieldValue(
-      row.entity,
-      RectAreaLight,
-      'lightingChannels',
-    ) as number;
-    const lightIntensity = world[worldRead].getFieldValue(
-      row.entity,
-      RectAreaLight,
-      'intensity',
-    ) as number;
-    const lightWidth = world[worldRead].getFieldValue(row.entity, RectAreaLight, 'width') as number;
-    const lightHeight = world[worldRead].getFieldValue(
-      row.entity,
-      RectAreaLight,
-      'height',
-    ) as number;
-    const lightRange = world[worldRead].getFieldValue(row.entity, RectAreaLight, 'range') as number;
-    const lightSourceTexture = world[worldRead].getFieldValue(
-      row.entity,
-      RectAreaLight,
-      'sourceTexture',
-    ) as ShapeOf<SchemaOf<typeof RectAreaLight>>['sourceTexture'];
-    const lightIesProfile = world[worldRead].getFieldValue(
-      row.entity,
-      RectAreaLight,
-      'iesProfile',
-    ) as ShapeOf<SchemaOf<typeof RectAreaLight>>['iesProfile'];
-    if (!admitLightChannels(worldInternal, lightLightingChannels)) continue;
-    const validation = validateRectAreaLightData({
-      intensity: lightIntensity,
-      color: readRenderArrayView(world, row.entity, RectAreaLight, 'color') as Float32Array,
-      width: lightWidth,
-      height: lightHeight,
-      range: lightRange,
-    });
-    if (!validation.ok) {
-      routeExtractError(worldInternal, validation.error, 'RenderSystem.extract (rect-area-light)');
-      continue;
+  const read = world[worldRead];
+  for (const batch of extractRectAreaLightsQuery(world).unwrap().batches().unwrap()) {
+    const entities = batch.entities;
+    const rows = batch.kind === 'indexed' ? batch.rows : undefined;
+    const first = batch.kind === 'range' ? batch.start : 0;
+    const hasGlobalTransform = batch.read(GlobalTransform, 'world') !== undefined;
+    for (let ordinal = 0; ordinal < batch.count; ordinal++) {
+      const entity = entities[
+        rows === undefined ? first + ordinal : (rows[ordinal] as number)
+      ] as EntityHandle;
+      const field = <K extends keyof ShapeOf<SchemaOf<typeof RectAreaLight>>>(name: K) =>
+        read.getFieldValue(entity, RectAreaLight, name) as ShapeOf<
+          SchemaOf<typeof RectAreaLight>
+        >[K];
+      const lightLightingChannels = field('lightingChannels');
+      const lightIntensity = field('intensity');
+      const lightWidth = field('width');
+      const lightHeight = field('height');
+      const lightRange = field('range');
+      const lightSourceTexture = field('sourceTexture');
+      const lightIesProfile = field('iesProfile');
+      if (!admitLightChannels(worldInternal, lightLightingChannels)) continue;
+      const validation = validateRectAreaLightData({
+        intensity: lightIntensity,
+        color: readRenderArrayView(world, entity, RectAreaLight, 'color') as Float32Array,
+        width: lightWidth,
+        height: lightHeight,
+        range: lightRange,
+      });
+      if (!validation.ok) {
+        routeExtractError(
+          worldInternal,
+          validation.error,
+          'RenderSystem.extract (rect-area-light)',
+        );
+        continue;
+      }
+      const { position, frame } = rectAreaWorldFrameOf(
+        world,
+        entity,
+        hasGlobalTransform,
+        lightWidth,
+        lightHeight,
+      );
+      const sourceTexture =
+        lightSourceTexture !== undefined && Number(lightSourceTexture) > 0
+          ? resolveRectSourceTexture(world, worldInternal, lightTextureSlices, lightSourceTexture)
+          : {};
+      rectSnapshots.push({
+        kind: 'rect-area',
+        entity,
+        lightingChannels: lightLightingChannels,
+        position,
+        color: scaledLightColor(world, entity, RectAreaLight, lightIntensity),
+        intensity: lightIntensity,
+        invRangeSquared: computeInvRangeSquared(lightRange),
+        halfWidth: frame.halfWidth,
+        halfHeight: frame.halfHeight,
+        axisX: frame.axisX,
+        axisY: frame.axisY,
+        ...resolveIesProfile(world, worldInternal, iesProfiles, lightIesProfile, entity),
+        ...sourceTexture,
+      });
     }
-    const { position, frame } = rectAreaWorldFrameOf(
-      world,
-      row.entity,
-      row.has(GlobalTransform),
-      lightWidth,
-      lightHeight,
-    );
-    const sourceTexture =
-      lightSourceTexture !== undefined && Number(lightSourceTexture) > 0
-        ? resolveRectSourceTexture(world, worldInternal, lightTextureSlices, lightSourceTexture)
-        : {};
-    rectSnapshots.push({
-      kind: 'rect-area',
-      entity: row.entity,
-      lightingChannels: lightLightingChannels,
-      position,
-      color: scaledLightColor(world, row.entity, RectAreaLight, lightIntensity),
-      intensity: lightIntensity,
-      invRangeSquared: computeInvRangeSquared(lightRange),
-      halfWidth: frame.halfWidth,
-      halfHeight: frame.halfHeight,
-      axisX: frame.axisX,
-      axisY: frame.axisY,
-      ...resolveIesProfile(world, worldInternal, iesProfiles, lightIesProfile, row.entity),
-      ...sourceTexture,
-    });
   }
   return rectSnapshots;
 }
@@ -1161,28 +1281,21 @@ function attachVolumeSpotProjector(
 function directionalCsmConfigOf(
   sf: ReturnType<typeof directionalShadowFieldsOf>,
 ): DirectionalCsmConfig {
-  return {
-    ...(sf.shadowViewProjection === undefined
-      ? {}
-      : { shadowViewProjection: sf.shadowViewProjection }),
-    shadowMapAspect: sf.shadowMapAspect,
-    shadowCasterChannels: sf.shadowCasterChannels,
-    shadowAutoUpdate: sf.shadowAutoUpdate,
-    shadowRevision: sf.shadowRevision,
-    shadowBiasMode: sf.shadowBiasMode,
-    shadowRadius: sf.shadowRadius,
-    shadowIntensity: sf.shadowIntensity,
-    cascadeCount: sf.cascadeCount,
-    splitLambda: sf.splitLambda,
-    cascadeBlend: sf.cascadeBlend,
-    mapSize: sf.mapSize,
-    shadowDistance: sf.shadowDistance,
-    shadowFilter: sf.shadowFilter,
-    shadowAngularRadius: sf.shadowAngularRadius,
-    maxPenumbraTexels: sf.maxPenumbraTexels,
-    ...(sf.staggerCascades ? { staggerCascades: true } : {}),
-    ...(sf.staticShadowCache ? { staticShadowCache: true as const } : {}),
-  };
+  const {
+    depthBias: _depthBias,
+    normalBias: _normalBias,
+    shadowProjection: _shadowProjection,
+    shadowViewProjection,
+    staggerCascades,
+    staticShadowCache,
+    ...rest
+  } = sf;
+  return definedProps({
+    ...rest,
+    shadowViewProjection,
+    staggerCascades: staggerCascades ? (true as const) : undefined,
+    staticShadowCache: staticShadowCache ? (true as const) : undefined,
+  });
 }
 
 /**
@@ -1273,31 +1386,17 @@ function extractPointShadows(
 ): PointShadowSnapshot[] {
   const pointShadowSnapshots: PointShadowSnapshot[] = [];
   cache.shadowFrame++;
-  const pointShadowQuery = extractPointShadowsQuery(world).unwrap();
-  for (const batch of pointShadowQuery.batches().unwrap()) {
+  for (const batch of extractPointShadowsQuery(world).unwrap().batches().unwrap()) {
     const entities = batch.entities;
     const rows = batch.kind === 'indexed' ? batch.rows : undefined;
     const first = batch.kind === 'range' ? batch.start : 0;
     const range = batch.read(PointLight, 'range');
-    const shadowCasterChannels = batch.read(PointLightShadow, 'shadowCasterChannels');
-    const shadowProjection = batch.read(PointLightShadow, 'shadowProjection');
-    const nearPlane = batch.read(PointLightShadow, 'nearPlane');
-    const farPlane = batch.read(PointLightShadow, 'farPlane');
-    const mapSize = batch.read(PointLightShadow, 'mapSize');
-    const depthBias = batch.read(PointLightShadow, 'depthBias');
-    const normalBias = batch.read(PointLightShadow, 'normalBias');
-    const shadowAutoUpdate = batch.read(PointLightShadow, 'shadowAutoUpdate');
-    const shadowRevision = batch.read(PointLightShadow, 'shadowRevision');
-    const shadowFilter = batch.read(PointLightShadow, 'shadowFilter');
-    const shadowBiasMode = batch.read(PointLightShadow, 'shadowBiasMode');
-    const shadowIntensity = batch.read(PointLightShadow, 'shadowIntensity');
-    const pcfKernelSize = batch.read(PointLightShadow, 'pcfKernelSize');
-    const staticShadowCache = batch.read(PointLightShadow, 'staticShadowCache');
+    const c = readBatchCols(batch as never, PointLightShadow, POINT_SHADOW_COLS);
     for (let ordinal = 0; ordinal < batch.count; ordinal++) {
-      const row = rows === undefined ? first + ordinal : (rows[ordinal] as number);
-      const entity = entities[row] as EntityHandle;
-      const psShadowCasterChannels = shadowCasterChannels[row] as number;
-      const psNearPlane = nearPlane[row] as number;
+      const r = rows === undefined ? first + ordinal : (rows[ordinal] as number);
+      const entity = entities[r] as EntityHandle;
+      const psShadowCasterChannels = c.shadowCasterChannels[r] as number;
+      const psNearPlane = c.nearPlane[r] as number;
       const channelsError = validateChannelMask(psShadowCasterChannels, 'shadowCasterChannels');
       if (channelsError !== null) {
         routeExtractError(worldInternal, channelsError, 'RenderSystem.extract (shadow-channels)');
@@ -1306,7 +1405,7 @@ function extractPointShadows(
       const wRow = readEnvironmentPose(world, entity);
       if (wRow === undefined) continue;
       const lightPos =
-        shadowProjection[row] === 1
+        c.shadowProjection[r] === 1
           ? vec3.clone(
               readRenderArrayView(
                 world,
@@ -1317,9 +1416,9 @@ function extractPointShadows(
             )
           : vec3.create(wRow[12] ?? 0, wRow[13] ?? 0, wRow[14] ?? 0);
       const projection = resolvePunctualShadowFarPlane(
-        range[row] as number,
+        range[r] as number,
         psNearPlane,
-        farPlane[row] as number,
+        c.farPlane[r] as number,
       );
       if (!projection.ok) {
         routeExtractError(
@@ -1331,21 +1430,21 @@ function extractPointShadows(
       }
       const resolvedFar = projection.value;
       pointShadowSnapshots.push({
-        entity: entity,
+        entity,
         position: lightPos,
-        mapSize: mapSize[row] as number,
+        mapSize: c.mapSize[r] as number,
         nearPlane: psNearPlane,
         farPlane: resolvedFar,
-        depthBias: depthBias[row] as number,
-        normalBias: normalBias[row] as number,
+        depthBias: c.depthBias[r] as number,
+        normalBias: c.normalBias[r] as number,
         shadowCasterChannels: psShadowCasterChannels,
-        shadowAutoUpdate: shadowAutoUpdate[row] === 1,
-        ...(staticShadowCache[row] === 1 ? { staticShadowCache: true as const } : {}),
-        shadowRevision: shadowRevision[row] as number,
-        shadowFilter: shadowFilter[row] as number,
-        shadowBiasMode: shadowBiasMode[row] as number,
-        shadowIntensity: shadowIntensity[row] as number,
-        pcfKernelSize: pcfKernelSize[row] ?? 3,
+        shadowAutoUpdate: c.shadowAutoUpdate[r] === 1,
+        ...(c.staticShadowCache[r] === 1 ? { staticShadowCache: true as const } : {}),
+        shadowRevision: c.shadowRevision[r] as number,
+        shadowFilter: c.shadowFilter[r] as number,
+        shadowBiasMode: c.shadowBiasMode[r] as number,
+        shadowIntensity: c.shadowIntensity[r] as number,
+        pcfKernelSize: c.pcfKernelSize[r] ?? 3,
         // The Render World assigns each request a stable cube layer.
         shadowAtlasLayer: -1,
         shadowMatrices: packPointShadowMatrices(cache, entity, lightPos, psNearPlane, resolvedFar),
@@ -1409,32 +1508,18 @@ function skylightSnapshotOf(
   light: ShapeOf<SchemaOf<typeof Skylight>>,
 ): SkylightSnapshot {
   const captureWorld = readEnvironmentPose(world, entity);
-  const targetEnvironment = world.hasComponent(entity, RenderTargetEnvironment)
-    ? world.get(entity, RenderTargetEnvironment).unwrap()
-    : undefined;
-  const featureEnvironment = world.hasComponent(entity, RenderFeatureEnvironment)
-    ? world.get(entity, RenderFeatureEnvironment).unwrap()
-    : undefined;
-  return {
-    ...(targetEnvironment !== undefined
-      ? {
-          targetEnvironment: world.sharedRefs
-            .resolve<'RenderTargetEnvironmentSource', RenderTargetEnvironmentSource>(
-              targetEnvironment.source,
-            )
-            .unwrap(),
-        }
-      : {}),
-    ...(featureEnvironment === undefined ? {} : { featureEnvironment }),
-    ...(captureWorld === undefined
-      ? {}
-      : {
-          capturePosition: [
-            captureWorld[12] ?? 0,
-            captureWorld[13] ?? 0,
-            captureWorld[14] ?? 0,
-          ] as const,
-        }),
+  const targetEnvironment = optionalComponent(world, entity, RenderTargetEnvironment);
+  const featureEnvironment = optionalComponent(world, entity, RenderFeatureEnvironment);
+  return definedProps({
+    targetEnvironment: targetEnvironment
+      ? world.sharedRefs
+          .resolve<'RenderTargetEnvironmentSource', RenderTargetEnvironmentSource>(
+            targetEnvironment.source,
+          )
+          .unwrap()
+      : undefined,
+    featureEnvironment,
+    capturePosition: captureWorld === undefined ? undefined : poseTranslation(captureWorld),
     equirectHandle: Number(light.generatedEquirect) || Number(light.equirect) || 0,
     color: rgbTuple(light.color),
     groundColor: rgbTuple(light.groundColor),
@@ -1443,7 +1528,7 @@ function skylightSnapshotOf(
     rotation: quaternionTuple(light.rotation),
     // w19: winning entity handle for the multi-Skylight once-warn (F-8).
     entityHandle: entity,
-  };
+  });
 }
 
 /**
@@ -1513,9 +1598,7 @@ function extractSkybox(world: World) {
     skyboxCount += 1;
     if (skybox !== undefined) return;
     const source = row.get(SkyboxBackground);
-    const featureEnvironment = world.hasComponent(row.entity, RenderFeatureEnvironment)
-      ? world.get(row.entity, RenderFeatureEnvironment).unwrap()
-      : undefined;
+    const featureEnvironment = optionalComponent(world, row.entity, RenderFeatureEnvironment);
     if (
       source.generatedEquirect ||
       source.equirect !== undefined ||
@@ -1539,30 +1622,14 @@ function atmosphereParametersOf(
   atmosphereWorld: ArrayLike<number> | undefined,
   skylight: SkylightSnapshot | undefined,
 ) {
-  const groundX = atmosphereWorld?.[12] ?? 0;
-  const groundY = atmosphereWorld?.[13] ?? 0;
-  const groundZ = atmosphereWorld?.[14] ?? 0;
+  const [groundX, groundY, groundZ] = poseTranslation(atmosphereWorld);
   return {
-    backgroundOnly: atmosphere.backgroundOnly,
-    planetRadius: atmosphere.planetRadius,
-    atmosphereHeight: atmosphere.atmosphereHeight,
+    ...atmosphere,
     groundOrigin: [groundX, groundY, groundZ] as const,
     capturePosition: skylight?.capturePosition ?? ([groundX, groundY + 1, groundZ] as const),
     rayleighScattering: rgbTuple(atmosphere.rayleighScattering),
-    rayleighScaleHeight: atmosphere.rayleighScaleHeight,
-    mieScattering: atmosphere.mieScattering,
-    mieAbsorption: atmosphere.mieAbsorption,
-    mieScaleHeight: atmosphere.mieScaleHeight,
-    mieAnisotropy: atmosphere.mieAnisotropy,
     absorption: rgbTuple(atmosphere.absorption),
-    absorptionPeakHeight: atmosphere.absorptionPeakHeight,
-    absorptionHalfWidth: atmosphere.absorptionHalfWidth,
     groundAlbedo: rgbTuple(atmosphere.groundAlbedo),
-    multipleScattering: atmosphere.multipleScattering,
-    transmittanceMinLightElevationDegrees: atmosphere.transmittanceMinLightElevationDegrees,
-    sunAngularRadius: atmosphere.sunAngularRadius,
-    aerialPerspectiveStart: atmosphere.aerialPerspectiveStart,
-    aerialPerspectiveDistanceScale: atmosphere.aerialPerspectiveDistanceScale,
   } as const;
 }
 

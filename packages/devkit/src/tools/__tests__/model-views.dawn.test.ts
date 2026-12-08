@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createModelRenderTool, createModelReplayTool } from '../model-render.js';
+import { createModelRenderTool, createModelReplayTool } from '../model-image-commands.js';
 
 /**
  * Engineering views on the real Renderer: orthographic drawings on one scale with
@@ -125,26 +125,26 @@ function differing(a: Uint8Array, b: Uint8Array): number {
   return n;
 }
 
-/** Columns of one row that differ from the background (the corner pixel of an un-annotated view). */
+/** Columns of one row that differ from the background (matches freeMask's RGB sum > 6 threshold). */
 function rowSpan(rgba: Uint8Array, width: number, row: number): number {
   let n = 0;
   for (let x = 0; x < width; x++) {
     const i = (row * width + x) * 4;
     let d = 0;
     for (let k = 0; k < 3; k++) d += Math.abs((rgba[i + k] as number) - (rgba[k] as number));
-    if (d > 12) n++;
+    if (d > 6) n++;
   }
   return n;
 }
 
-/** Rows of one column that differ from the background (the corner pixel). */
+/** Rows of one column that differ from the background (matches freeMask's RGB sum > 6 threshold). */
 function columnSpan(rgba: Uint8Array, width: number, height: number, column: number): number {
   let n = 0;
   for (let y = 0; y < height; y++) {
     const i = (y * width + column) * 4;
     let d = 0;
     for (let k = 0; k < 3; k++) d += Math.abs((rgba[i + k] as number) - (rgba[k] as number));
-    if (d > 12) n++;
+    if (d > 6) n++;
   }
   return n;
 }

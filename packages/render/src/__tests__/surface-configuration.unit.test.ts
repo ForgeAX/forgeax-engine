@@ -53,6 +53,38 @@ describe('configureSurface', () => {
     expect(configure).toHaveBeenCalledWith(expect.objectContaining({ usage }));
   });
 
+  it.each([
+    [undefined, undefined, 'opaque'],
+    [undefined, 'opaque', 'opaque'],
+    [undefined, 'premultiplied', 'premultiplied'],
+    [['opaque', 'premultiplied'], 'opaque', 'opaque'],
+    [['opaque', 'premultiplied'], 'premultiplied', 'premultiplied'],
+    [['opaque', 'premultiplied'], undefined, 'opaque'],
+    [['opaque'], undefined, 'opaque'],
+    [['opaque'], 'premultiplied', 'opaque'],
+  ] as const)('configures alpha mode from surface %j and request %s as %s', (supportedAlphaModes, requested, alphaMode) => {
+    const configure = vi.fn(() => ok(undefined));
+    const context = { configure, supportedAlphaModes } as unknown as RhiCanvasContext;
+    const webGpu = device('webgpu', true);
+    expect(
+      configureSurface(context, webGpu, 'bgra8unorm', 'bgra8unorm-srgb', 'srgb', requested).ok,
+    ).toBe(true);
+    expect(configure).toHaveBeenCalledWith(expect.objectContaining({ alphaMode }));
+  });
+
+  it('fails an opaque request on a surface that can only blend', () => {
+    const configure = vi.fn(() => ok(undefined));
+    const context = {
+      configure,
+      supportedAlphaModes: ['premultiplied'],
+    } as unknown as RhiCanvasContext;
+    const webGpu = device('webgpu', true);
+    expect(
+      configureSurface(context, webGpu, 'bgra8unorm', 'bgra8unorm-srgb', 'srgb', 'opaque').ok,
+    ).toBe(false);
+    expect(configure).not.toHaveBeenCalled();
+  });
+
   it('rejects a surface without the required attachment usage before configure', () => {
     const configure = vi.fn(() => ok(undefined));
     const context = { configure, supportedTextureUsages: 0x03 } as unknown as RhiCanvasContext;
@@ -99,7 +131,7 @@ describe('configureSurface', () => {
     expect(configure).toHaveBeenCalledWith({
       device: webGpuDevice,
       format: 'bgra8unorm',
-      alphaMode: 'premultiplied',
+      alphaMode: 'opaque',
       usage: 0x10 | 0x04 | 0x01,
       viewFormats: ['bgra8unorm-srgb'],
     });
@@ -157,7 +189,7 @@ describe('configureSurface', () => {
     expect(configure).toHaveBeenCalledWith({
       device: webGpuDevice,
       format: 'bgra8unorm',
-      alphaMode: 'premultiplied',
+      alphaMode: 'opaque',
       usage: 0x10 | 0x01,
       viewFormats: ['bgra8unorm-srgb'],
     });

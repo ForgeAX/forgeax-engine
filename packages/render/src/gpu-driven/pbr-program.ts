@@ -2,17 +2,19 @@ import type { ShaderModule } from '@forgeax/engine-rhi';
 import { isSupportedVariantKey, type MaterialShaderArtifact } from '@forgeax/engine-shader';
 import {
   isCanonicalStandardPbrMaterialShader,
-  isStandardPbrMaterialShader,
   isStandardPbrSkinMaterialShader,
   SKIN_MATERIAL_SHADER_ID,
 } from '../pbr-pipeline';
-import { withInlineSsrVariant } from '../ssr/admission';
+import { mayPublishInlineReflection, withInlineSsrVariant } from '../ssr/admission';
 
-/** One producer-selected WGSL module and its matching vertex/material receipt. */
+/** Producer-selected vertex/material receipt; adapters without a raster factory use the fixed module. */
 export interface GpuDrivenPbrProgram {
-  readonly module: ShaderModule;
+  readonly module?: ShaderModule;
   readonly artifact: MaterialShaderArtifact;
 }
+
+/** Resolves only the requested stock scene-index recipe for this device. */
+export type GpuDrivenPbrPrograms = Pick<ReadonlyMap<string, GpuDrivenPbrProgram>, 'get'>;
 
 export function standardPbrProgramKey(
   materialShaderId: string,
@@ -26,7 +28,7 @@ export function standardPbrProgramKey(
 }
 
 export function resolveStandardPbrProgram(
-  programs: ReadonlyMap<string, GpuDrivenPbrProgram> | undefined,
+  programs: GpuDrivenPbrPrograms | undefined,
   materialShaderId: string,
   vertexColorAvailable = false,
 ): GpuDrivenPbrProgram | undefined {
@@ -45,8 +47,7 @@ export function withFrameLighting(
   const key = artifact.variantSet;
   const ssrKey =
     forwardInlineSsr &&
-    (isStandardPbrMaterialShader(artifact.material) ||
-      key?.includes('FORWARD_INLINE_SSR=') === true)
+    (mayPublishInlineReflection(artifact.material) || key?.includes('FORWARD_INLINE_SSR=') === true)
       ? withInlineSsrVariant(key)
       : key;
   if (ssrKey === undefined) return artifact;

@@ -124,10 +124,10 @@ export function admitRayMaterialValues(
     )
       return rayMaterialFailure(material, source, 'finite numeric values');
   }
-  const radius = values.subsurfaceRadius;
+  const radius = values.profileShapeMm;
   if (
-    typeof values.subsurfaceWeight === 'number' &&
-    values.subsurfaceWeight > 0 &&
+    typeof values.scatterMask === 'number' &&
+    values.scatterMask > 0 &&
     Array.isArray(radius) &&
     radius.some((channel) => typeof channel === 'number' && channel > 0)
   )

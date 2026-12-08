@@ -63,8 +63,20 @@ export type StandardPhysicalTextureField = (typeof STANDARD_PHYSICAL_TEXTURE_FIE
 export function standardPhysicalTextureFields(
   schema: readonly { readonly name: string }[],
 ): readonly StandardPhysicalTextureField[] {
-  const names = new Set(schema.map((entry) => entry.name));
-  return STANDARD_PHYSICAL_TEXTURE_FIELDS.filter((field) => names.has(field));
+  const fields: readonly string[] = STANDARD_PHYSICAL_TEXTURE_FIELDS;
+  let mask = 0;
+  for (let index = 0; index < schema.length; index++) {
+    const entry = schema[index];
+    if (entry === undefined) continue;
+    const fieldIndex = fields.indexOf(entry.name);
+    if (fieldIndex >= 0) mask |= 1 << fieldIndex;
+  }
+  const output: StandardPhysicalTextureField[] = [];
+  for (let index = 0; index < STANDARD_PHYSICAL_TEXTURE_FIELDS.length; index++) {
+    const field = STANDARD_PHYSICAL_TEXTURE_FIELDS[index];
+    if (field !== undefined && (mask & (1 << index)) !== 0) output.push(field);
+  }
+  return output;
 }
 
 /** Scalar + texture names whose declaration selects a physical Standard layer. */
@@ -170,10 +182,24 @@ export function deriveStandardLayerPlan(
   // the authored response.
   const hasPhysicalTexture = STANDARD_PHYSICAL_TEXTURE_FIELDS.some((field) => names.has(field));
   const mode: StandardLayerMode =
-    layers.length === 0 && !hasPhysicalTexture ? 'base-only' : 'physical';
-  const passFamily: readonly StandardPassFamily[] =
-    mode === 'base-only' ? ['forward', 'deferred', 'shadow'] : ['forward', 'shadow'];
-  if (mode === 'physical') {
+    layers.length === 0 && !hasPhysicalTexture && !staticSwitches?.hair && !staticSwitches?.eye
+      ? 'base-only'
+      : 'physical';
+  // The scalar diffuse-transmission layer has a G-buffer encoding and stays
+  // Deferred-capable with its KHR lobe; every other layer, every physical
+  // texture, Hair, Eye and the authored Two-Sided Foliage BxDF (TwoSidedBxDF
+  // backscatter, which the Deferred resolve does not evaluate) still need the
+  // Forward evaluator.
+  const deferredCapable =
+    !hasPhysicalTexture &&
+    !staticSwitches?.hair &&
+    !staticSwitches?.eye &&
+    staticSwitches?.twoSidedFoliage !== true &&
+    layers.every((layer) => layer.name === 'diffuseTransmission');
+  const passFamily: readonly StandardPassFamily[] = deferredCapable
+    ? ['forward', 'deferred', 'shadow']
+    : ['forward', 'shadow'];
+  if (!deferredCapable) {
     const deferredPass = passes?.find((pass) => {
       const tags = pass.renderState?.tags;
       return (

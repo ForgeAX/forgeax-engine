@@ -68,7 +68,7 @@ import {
 import { COLOR_PASS_SELECTOR } from '../systems/pass-selector';
 import { addTypedScenePass } from '../typed-render-graph-primitives';
 import { STANDARD_CLUSTER_TEST_REFLECTION } from './cluster-test-abi';
-import { renderLifecycleManifestUrl } from './shader-manifest-fixture';
+import { fixtureManifestUrl, renderLifecycleManifestJson } from './shader-manifest-fixture';
 
 // Load the cross-package Worker transport with the fixture, before measuring
 // the lifecycle case's unchanged runtime deadline.
@@ -116,9 +116,8 @@ const reflectedClusterAbi = {
   })),
 };
 
-function candidateShaderManifestUrl(): string {
-  const source = renderLifecycleManifestUrl();
-  const manifest = JSON.parse(decodeURIComponent(source.slice(source.indexOf(',') + 1)));
+const candidateShaderManifestUrl = fixtureManifestUrl(() => {
+  const manifest = JSON.parse(renderLifecycleManifestJson());
   for (const entry of manifest.materialShaders) {
     if (
       entry.identifier === 'forgeax::default-standard-pbr' ||
@@ -175,8 +174,8 @@ function candidateShaderManifestUrl(): string {
       );
     }
   }
-  return `data:application/json,${encodeURIComponent(JSON.stringify(manifest))}`;
-}
+  return JSON.stringify(manifest);
+});
 
 async function fixture(
   pass: HeldPass,

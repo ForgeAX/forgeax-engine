@@ -1,8 +1,12 @@
-import { normalizeMeshPayload } from '@forgeax/engine-geometry';
+import { decodeMeshBinary, normalizeMeshPayload, packMeshBin } from '@forgeax/engine-geometry';
 import type { TerrainSource } from '@forgeax/engine-types';
 import { type Asset, type MaterialAsset, standardSurfaceParameters } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { buildTerrainAssets, terrainDerivedClosureValid } from '../closure.js';
+import {
+  buildTerrainAssets,
+  terrainDerivedClosureFailure,
+  terrainDerivedClosureValid,
+} from '../closure.js';
 import { cookTerrain } from '../cook.js';
 import { terrainVertexCoordinates } from '../lod.js';
 import { terrainHeight, terrainHeightfield } from '../query.js';
@@ -255,6 +259,99 @@ it('admits identical grid topology after JSON decode narrows index storage', () 
   if (first?.kind !== 'mesh' || first.indices === undefined) throw new Error('expected a grid');
   first.indices[0] = 1;
   expect(terrainDerivedClosureValid(root, closure)).toBe(false);
+});
+
+it('admits canonical grids delivered as split static vertex streams', () => {
+  const layer: MaterialAsset = {
+    kind: 'material',
+    parameters: standardSurfaceParameters([]),
+    passes: [{ name: 'forward', program: { module: 'forgeax_material::standard' } }],
+  };
+  const outputs = buildTerrainAssets(
+    { ...source(8, 8, new Array(64).fill(0)), subsectionVertices: 8 },
+    (key) => key,
+    { material: layer },
+  ).unwrap();
+  const root = outputs.terrain;
+  if (root?.kind !== 'terrain') throw new Error('expected terrain');
+  const closure = new Map<string, Asset>(Object.entries({ material: layer, ...outputs }));
+  // Cooked Pack delivery: the mesh binary keeps rigid grids as split streams for direct GPU residency.
+  for (const [key, asset] of closure) {
+    if (asset.kind !== 'mesh') continue;
+    const bytes = packMeshBin(asset, key, [], 'static-streams').unwrap();
+    const decoded = decodeMeshBinary(bytes, [], 'native');
+    if (decoded === undefined) throw new Error('expected a decoded grid');
+    expect(decoded.attributeStorage).toBe('static-streams');
+    closure.set(key, decoded);
+  }
+  expect(terrainDerivedClosureFailure(root, closure)).toBeUndefined();
+  const first = closure.get('grid/0');
+  if (first?.kind !== 'mesh') throw new Error('expected a grid');
+  first.vertices[1] = 3;
+  expect(terrainDerivedClosureFailure(root, closure)).toMatch(/^grid-0-vertices/);
+});
+
+it('repeats layers by their authored period and defaults to one repeat per subsection', () => {
+  const layer: MaterialAsset = {
+    kind: 'material',
+    parameters: standardSurfaceParameters([]),
+    passes: [{ name: 'forward', program: { module: 'forgeax_material::standard' } }],
+  };
+  const author = (period?: number): TerrainSource => ({
+    ...source(8, 8, new Array(64).fill(0)),
+    subsectionVertices: 8,
+    spacing: 2,
+    layers: [
+      { material: 'material', blend: 'weight', ...(period === undefined ? {} : { period }) },
+    ],
+  });
+  const frequencies = (period?: number) => {
+    const outputs = buildTerrainAssets(author(period), (key) => key, { material: layer }).unwrap();
+    const material = outputs['section/0/material'];
+    if (material?.kind !== 'material') throw new Error('expected a section material');
+    const root = outputs.terrain;
+    if (root?.kind !== 'terrain') throw new Error('expected terrain');
+    return { outputs, root, value: material.values?.terrainLayerFrequencies as number[] };
+  };
+  // Seven quads of two metres: the default keeps one repeat per subsection.
+  expect(frequencies().value[0]).toBe(1 / 14);
+  const authored = frequencies(4);
+  expect(authored.value[0]).toBe(0.25);
+  const closure = new Map<string, Asset>(Object.entries({ material: layer, ...authored.outputs }));
+  expect(terrainDerivedClosureFailure(authored.root, closure)).toBeUndefined();
+  // A section material that tiles differently from its author layers is not the derived closure.
+  const tampered = closure.get('section/0/material');
+  if (tampered?.kind !== 'material') throw new Error('expected a section material');
+  closure.set('section/0/material', {
+    ...tampered,
+    values: { ...tampered.values, terrainLayerFrequencies: [1, 1, 1, 1] },
+  });
+  expect(terrainDerivedClosureFailure(authored.root, closure)).toBe('section-0-material');
+  for (const period of [0, -3, Number.NaN, Number.POSITIVE_INFINITY, 1e-60])
+    expect(validateTerrain(author(period))).toMatchObject({
+      ok: false,
+      error: { code: 'terrain-layer-invalid', detail: { field: 'period' } },
+    });
+});
+
+it('requires ID-encoded layers to share one repeat period', () => {
+  const layers = (second: number): TerrainSource => ({
+    ...source(8, 8, new Array(64).fill(0)),
+    subsectionVertices: 8,
+    weights: Float32Array.from(Array.from({ length: 64 }, () => [0.5, 0.5]).flat()),
+    layers: [
+      { material: 'material', blend: 'weight', period: 4 },
+      { material: 'material', blend: 'weight', period: second },
+    ],
+  });
+  const ids = { kind: 'ids', maxWeightError: 0.001 } as const;
+  expect(cookTerrain(layers(4), ids).ok).toBe(true);
+  expect(cookTerrain(layers(8), ids)).toMatchObject({
+    ok: false,
+    error: { code: 'terrain-layer-invalid', detail: { field: 'period' } },
+  });
+  // Weight controls keep independent periods per layer.
+  expect(cookTerrain(layers(8)).ok).toBe(true);
 });
 
 it.each([

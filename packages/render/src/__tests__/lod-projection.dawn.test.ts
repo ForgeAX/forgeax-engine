@@ -11,6 +11,7 @@ import { GPU_SCENE_LAYOUTS } from '../gpu-scene-schema';
 import {
   buildGpuLodRows,
   encodeGpuLodRows,
+  GPU_LOD_ROOT_SCREEN_SIZE,
   type GpuLodRow,
   selectGpuLod,
 } from '../scene/visibility/gpu-lod';
@@ -34,42 +35,49 @@ const f = Math.fround;
 
 interface Chain {
   readonly name: string;
-  readonly coverages: readonly number[];
+  readonly screenSizes: readonly number[];
   readonly hysteresis: number;
   readonly ready: readonly boolean[];
 }
 
 const CHAINS: readonly Chain[] = [
-  { name: 'regular', coverages: [1, 0.5, 0.25, 0.1], hysteresis: 0.08, ready: [] },
-  { name: 'dense-midpoint', coverages: [1, 0.3, 0.28, 0.05], hysteresis: 0.2, ready: [] },
+  { name: 'regular', screenSizes: [1, 0.5, 0.25, 0.1], hysteresis: 0.08, ready: [] },
+  { name: 'dense-midpoint', screenSizes: [1, 0.3, 0.28, 0.05], hysteresis: 0.2, ready: [] },
   {
     name: 'unready-level',
-    coverages: [1, 0.6, 0.2, 0.05, 0.01],
+    screenSizes: [1, 0.6, 0.2, 0.05, 0.01],
     hysteresis: 0.1,
     ready: [true, true, false, true, true],
   },
-  { name: 'no-hysteresis', coverages: [1, 0.4], hysteresis: 0, ready: [] },
-  { name: 'root-only', coverages: [1], hysteresis: 0.1, ready: [] },
+  { name: 'no-hysteresis', screenSizes: [1, 0.4], hysteresis: 0, ready: [] },
+  { name: 'root-only', screenSizes: [1], hysteresis: 0.1, ready: [] },
   {
     name: 'full-capacity',
-    coverages: [1, 0.7, 0.5, 0.35, 0.2, 0.12, 0.06, 0.02],
+    screenSizes: [1, 0.7, 0.5, 0.35, 0.2, 0.12, 0.06, 0.02],
     hysteresis: 0.5,
     ready: [],
   },
-  { name: 'clamped-hysteresis', coverages: [1, 0.5, 0.1], hysteresis: 0.995, ready: [] },
+  { name: 'clamped-hysteresis', screenSizes: [1, 0.5, 0.1], hysteresis: 0.995, ready: [] },
+  // Large meshes near the camera switch above screen size 1.
+  {
+    name: 'above-one',
+    screenSizes: [GPU_LOD_ROOT_SCREEN_SIZE, 2.5, 1.2, 0.3],
+    hysteresis: 0.1,
+    ready: [],
+  },
 ];
 
 function chainRows(chain: Chain): readonly GpuLodRow[] {
   return buildGpuLodRows({
     generation: 1,
     hysteresis: f(chain.hysteresis),
-    ranges: chain.coverages.map((_, level) => ({
+    ranges: chain.screenSizes.map((_, level) => ({
       firstIndex: level * 3,
       indexCount: 3,
       baseVertex: 0,
     })),
-    coverages: chain.coverages.map(f),
-    ready: chain.coverages.map((_, level) => chain.ready[level] ?? true),
+    screenSizes: chain.screenSizes.map(f),
+    ready: chain.screenSizes.map((_, level) => chain.ready[level] ?? true),
   });
 }
 
@@ -94,9 +102,9 @@ function sweepHeights(rows: readonly GpuLodRow[]): number[] {
   const hysteresis = rows[0]?.hysteresis ?? 0;
   const epsilons = [0, 1e-4, -1e-4, 1e-2, -1e-2];
   for (let level = 1; level < rows.length; level += 1) {
-    const threshold = rows[level]?.screenCoverage ?? 0;
-    const previous = rows[level - 1]?.screenCoverage ?? Number.POSITIVE_INFINITY;
-    const next = rows[level + 1]?.screenCoverage ?? 0;
+    const threshold = rows[level]?.screenSize ?? 0;
+    const previous = rows[level - 1]?.screenSize ?? Number.POSITIVE_INFINITY;
+    const next = rows[level + 1]?.screenSize ?? 0;
     const halfWidth = Math.min(
       threshold * Math.min(hysteresis, 0.99),
       level > 1 ? (previous - threshold) / 2 : Number.POSITIVE_INFINITY,
@@ -423,7 +431,7 @@ describe('GPU LOD projection kernels (Dawn parity)', () => {
       if (expected !== raw.level) hysteresisHeld += 1;
 
       const draws = crossfadeReference(rows, item.height);
-      const capThreshold = rows[SHADOW_LOD_COARSEST + 1]?.screenCoverage;
+      const capThreshold = rows[SHADOW_LOD_COARSEST + 1]?.screenSize;
       const floor =
         capThreshold === undefined ? 0 : capThreshold * (1 + (rows[0]?.hysteresis ?? 0));
       // Production skips the cap for NaN and negative heights (view-gpu candidateLod).

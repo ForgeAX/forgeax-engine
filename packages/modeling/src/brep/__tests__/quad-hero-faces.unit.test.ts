@@ -1,0 +1,56 @@
+import { describe, expect, it } from 'vitest';
+import { boltPlate, moduleSlot, triggerBlade } from '../../../examples/qf-m6d/cases';
+import { type QuadResult, quadrangulate } from '../quad';
+import type { Shape } from '../types';
+import { faceLoops } from './support';
+
+function mesh(shape: Shape): QuadResult {
+  const r = quadrangulate(shape, { size: 0.35, trimmed: 'quad-dominant', isoQuadric: true });
+  if (!r.ok) throw new Error(JSON.stringify(r.error));
+  return r.value;
+}
+
+function triangles(q: QuadResult, faces: readonly number[]): number {
+  let t = 0;
+  for (const f of faces) {
+    const [a, b] = q.faceRanges[f] as [number, number];
+    for (let m = a; m < b; m++)
+      if (q.mesh.isFaceAlive(m) && q.mesh.faceVertices(m).length === 3) t++;
+  }
+  return t;
+}
+
+describe('arc-cornered quadrilateral faces (tapered trigger blade)', () => {
+  const shape = triggerBlade();
+  const faces = shape.faces.map((_, f) => f).filter((f) => faceLoops(shape, f).outer.length === 8);
+
+  it('mesh as all quads and the shell stays closed', () => {
+    expect(faces.length).toBe(2);
+    const q = mesh(shape);
+    expect(triangles(q, faces)).toBe(0);
+    expect(q.report.triangles).toBe(0);
+    expect(q.report.openEdges).toBe(0);
+    expect(q.report.nonManifoldEdges).toBe(0);
+    expect(q.report.scaledJacobian.min).toBeGreaterThanOrEqual(0.15);
+  });
+});
+
+describe('notched rectilinear and hexagonal slot faces (module slot)', () => {
+  const shape = moduleSlot();
+
+  it('mesh without a triangle, notched face included, and stay closed', () => {
+    const q = mesh(shape);
+    expect(q.report.triangles).toBe(0);
+    expect(q.report.openEdges).toBe(0);
+    expect(q.report.nonManifoldEdges).toBe(0);
+    expect(q.report.scaledJacobian.min).toBeGreaterThanOrEqual(0.1);
+  });
+});
+
+describe('faces outside the new layouts keep their route', () => {
+  it('the bolt plate (holed side panel) still meshes and stays closed', () => {
+    const q = mesh(boltPlate());
+    expect(q.report.openEdges).toBe(0);
+    expect(q.report.nonManifoldEdges).toBe(0);
+  });
+});

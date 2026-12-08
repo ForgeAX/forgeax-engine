@@ -4,7 +4,6 @@ import {
   CLUSTER_LIGHT_VIEW_SLOT,
   CLUSTER_PARAMS_VIEW_SLOT,
 } from './environment/bindings';
-import type { SkinTaskBinding } from './record/skin-tasks';
 import { createPrimitiveBindGroup } from './reflection/primitive-bindings';
 // Renderer-owned clustered light resources. One immutable bundle keeps the
 // producer uploads, graph imports, draw bindings and queue-fenced retirement
@@ -19,10 +18,10 @@ import type {
   BindGroupLayoutDescriptor,
   Buffer,
   RhiCommandEncoder,
-  RhiError,
   Texture,
   TextureView,
 } from '@forgeax/engine-rhi';
+import { bgBuf, bglBuf, bgView } from './assembly/bgl-helpers';
 import { GPU_SHADER_STAGE_COMPUTE } from './gpu-stage';
 import { GPU_TEXTURE_USAGE_COPY_SRC } from './gpu-texture-usage';
 import {
@@ -31,7 +30,6 @@ import {
   GPU_BUFFER_USAGE_UNIFORM,
 } from './gpu-usage';
 import type { StandardClusterReflectedAbi } from './light-buffer-layout';
-import { createPbrSkinMeshBindGroupEntries } from './pbr-pipeline';
 import { createStandardClusterLayout } from './pipeline/standard-lighting/layout';
 import { StandardClusterStorage } from './pipeline/standard-lighting/storage';
 import {
@@ -50,26 +48,10 @@ export function createHdrpClusterMembershipBindGroupLayoutDescriptor(): BindGrou
   return {
     label: 'hdrp-cluster-membership-bgl',
     entries: [
-      {
-        binding: 0,
-        visibility: GPU_SHADER_STAGE_COMPUTE,
-        buffer: { type: 'storage', hasDynamicOffset: false },
-      },
-      {
-        binding: 1,
-        visibility: GPU_SHADER_STAGE_COMPUTE,
-        buffer: { type: 'storage', hasDynamicOffset: false },
-      },
-      {
-        binding: 2,
-        visibility: GPU_SHADER_STAGE_COMPUTE,
-        buffer: { type: 'uniform', hasDynamicOffset: false },
-      },
-      {
-        binding: 3,
-        visibility: GPU_SHADER_STAGE_COMPUTE,
-        buffer: { type: 'read-only-storage', hasDynamicOffset: false },
-      },
+      bglBuf(0, GPU_SHADER_STAGE_COMPUTE, 'storage', false),
+      bglBuf(1, GPU_SHADER_STAGE_COMPUTE, 'storage', false),
+      bglBuf(2, GPU_SHADER_STAGE_COMPUTE, 'uniform', false),
+      bglBuf(3, GPU_SHADER_STAGE_COMPUTE, 'read-only-storage', false),
     ],
   };
 }
@@ -220,86 +202,58 @@ export function getOrCreateHdrpBuffers(
   const lightIndexListBytes = LIGHT_INDEX_LIST_CAPACITY * 4;
   const lightBoundsBytes = clusterLayout.lightBoundsInt32Length * 4;
   const created: Buffer[] = [];
-  const releaseCreated = (): void => {
-    for (const buffer of created) {
-      const result = device.destroyBuffer(buffer);
-      if (!result.ok) runtime.errorRegistry.fire(result.error);
+  const alloc = (label: string, size: number, usage: number): Buffer | null => {
+    const res = device.createBuffer({ label, size, usage, mappedAtCreation: false });
+    if (!res.ok) {
+      runtime.errorRegistry.fire(res.error);
+      for (const buffer of created) {
+        const destroyed = device.destroyBuffer(buffer);
+        if (!destroyed.ok) runtime.errorRegistry.fire(destroyed.error);
+      }
+      created.length = 0;
+      return null;
     }
-    created.length = 0;
+    created.push(res.value);
+    return res.value;
   };
-  const failAllocation = (error: RhiError): null => {
-    runtime.errorRegistry.fire(error);
-    releaseCreated();
-    return null;
-  };
-
-  const lightData = device.createBuffer({
-    label: 'hdrp-light-data',
-    size: lightDataBytes,
-    usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false,
-  });
-  if (!lightData.ok) {
-    return failAllocation(lightData.error);
+  const storageUsage = GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST;
+  const uniformUsage = GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST;
+  const allocated: Buffer[] = [];
+  for (const [label, size, usage] of [
+    ['hdrp-light-data', lightDataBytes, storageUsage],
+    ['hdrp-cluster-grid', clusterGridBytes, storageUsage],
+    ['hdrp-light-index-list', lightIndexListBytes, storageUsage],
+    ['hdrp-cluster-uniform', clusterUniformBytes, uniformUsage],
+    ['hdrp-light-bounds', lightBoundsBytes, storageUsage],
+  ] as const) {
+    const buffer = alloc(label, size, usage);
+    if (!buffer) return null;
+    allocated.push(buffer);
   }
-  created.push(lightData.value);
-  const clusterGrid = device.createBuffer({
-    label: 'hdrp-cluster-grid',
-    size: clusterGridBytes,
-    usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false,
-  });
-  if (!clusterGrid.ok) {
-    return failAllocation(clusterGrid.error);
-  }
-  created.push(clusterGrid.value);
-  const lightIndexList = device.createBuffer({
-    label: 'hdrp-light-index-list',
-    size: lightIndexListBytes,
-    usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false,
-  });
-  if (!lightIndexList.ok) {
-    return failAllocation(lightIndexList.error);
-  }
-  created.push(lightIndexList.value);
-  const clusterUniform = device.createBuffer({
-    label: 'hdrp-cluster-uniform',
-    size: clusterUniformBytes,
-    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false,
-  });
-  if (!clusterUniform.ok) {
-    return failAllocation(clusterUniform.error);
-  }
-  created.push(clusterUniform.value);
-  const lightBounds = device.createBuffer({
-    label: 'hdrp-light-bounds',
-    size: lightBoundsBytes,
-    usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false,
-  });
-  if (!lightBounds.ok) {
-    return failAllocation(lightBounds.error);
-  }
-  created.push(lightBounds.value);
+  const [
+    lightDataBuffer,
+    clusterGridBuffer,
+    lightIndexListBuffer,
+    clusterUniformBuffer,
+    lightBoundsBuffer,
+  ] = allocated as [Buffer, Buffer, Buffer, Buffer, Buffer];
 
   const buffers: HdrpBuffers = {
     kind: 'storage',
     membership: new StandardClusterStorage(),
     clusterTransportGeneration: allocateClusterTransportGeneration(),
     device,
-    lightDataBuffer: lightData.value,
+    lightDataBuffer,
     lightDataBytes,
-    clusterGridBuffer: clusterGrid.value,
+    clusterGridBuffer,
     clusterGridBytes,
-    lightIndexListBuffer: lightIndexList.value,
+    lightIndexListBuffer,
     lightIndexListBytes,
-    clusterUniformBuffer: clusterUniform.value,
+    clusterUniformBuffer,
     clusterUniformBytes,
     directLightSlotBytes,
     directLightSlotCapacity: reflectedAbi.directLightSlot.capacity,
-    lightBoundsBuffer: lightBounds.value,
+    lightBoundsBuffer,
     lightBoundsBytes,
     grid: { x: grid.x, y: grid.y, z: grid.z },
   };
@@ -334,22 +288,19 @@ function createHdrpTextureBuffers(
     runtime.errorRegistry.fire(texture.error);
     return null;
   }
-  const view = device.createTextureView(texture.value, { dimension: '2d' });
-  if (!view.ok) {
-    runtime.errorRegistry.fire(view.error);
+  const failTex = (error: import('@forgeax/engine-rhi').RhiError): null => {
+    runtime.errorRegistry.fire(error);
     device.destroyTexture(texture.value);
     return null;
-  }
+  };
+  const view = device.createTextureView(texture.value, { dimension: '2d' });
+  if (!view.ok) return failTex(view.error);
   const uniform = device.createBuffer({
     label: 'hdrp-cluster-uniform',
     size: clusterUniformBytes,
     usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
   });
-  if (!uniform.ok) {
-    runtime.errorRegistry.fire(uniform.error);
-    device.destroyTexture(texture.value);
-    return null;
-  }
+  if (!uniform.ok) return failTex(uniform.error);
   return {
     kind: 'texture',
     atmosphereContent: { medium: {}, aerial: {} },
@@ -483,41 +434,45 @@ export function packClusterUniform(input: {
   const { clusterUniformBytes, clusterUniformOffsets: offsets } = reflectedAbi;
   const buf = new ArrayBuffer(clusterUniformBytes);
   const data = new DataView(buf);
-  const setU32 = (
-    row: 'grid' | 'ao' | 'texture' | 'cluster_layout',
-    component: number,
-    value: number,
-  ) => data.setUint32(offsets[row] + component * 4, value >>> 0, true);
-  const setF32 = (row: 'near_far_log' | 'direct_ao', component: number, value: number) =>
-    data.setFloat32(offsets[row] + component * 4, value, true);
-  setU32('grid', 0, grid.x);
-  setU32('grid', 1, grid.y);
-  setU32('grid', 2, grid.z);
+  const writeRow = (
+    row: keyof typeof offsets,
+    float: boolean,
+    values: readonly [number, number, number, number],
+  ) => {
+    const base = offsets[row];
+    for (let i = 0; i < 4; i += 1)
+      if (float) data.setFloat32(base + i * 4, values[i] as number, true);
+      else data.setUint32(base + i * 4, (values[i] as number) >>> 0, true);
+  };
   const slotCapacity = reflectedAbi.directLightSlot.capacity;
   const binnedLights = Math.min(Math.max(lightCount, 0), slotCapacity);
-  setU32('grid', 3, binnedLights);
-  setU32(
-    'cluster_layout',
-    3,
+  writeRow('grid', false, [grid.x, grid.y, grid.z, binnedLights]);
+  // logFarOverNear: log(far/near) used by the shader for log-z slice mapping;
+  // guard against near=0 / far<=near. f32[7] = SSAO intensity (0 = disabled-equivalent).
+  writeRow('near_far_log', true, [
+    near,
+    far,
+    near > 0 && far > near ? Math.log(far / near) : 0,
+    ssaoIntensity,
+  ]);
+  writeRow('direct_ao', true, [
+    directLightingStrength,
+    screen === undefined ? 0 : 1,
+    screen?.width ?? 0,
+    screen?.height ?? 0,
+  ]);
+  writeRow('texture', false, [
+    reflectedAbi.directLightSlot.vec4Count,
+    textureAddressing?.gridOffset ?? 0,
+    textureAddressing?.indexOffset ?? 0,
+    textureAddressing?.width ?? 0,
+  ]);
+  writeRow('cluster_layout', false, [
+    clusterGridStrideU32,
+    clusterGridCountWordOffsetU32,
+    0,
     Math.min(Math.max(directionalLightCount, 0), slotCapacity - binnedLights),
-  );
-  setF32('near_far_log', 0, near);
-  setF32('near_far_log', 1, far);
-  // logFarOverNear: log(far/near) used by the shader for log-z slice mapping.
-  // Guard against near=0 / far<=near (returns 0; downstream uses fallback).
-  setF32('near_far_log', 2, near > 0 && far > near ? Math.log(far / near) : 0);
-  // f32[7] = SSAO intensity (default 0 = disabled-equivalent: mix(1.0, x, 0) = 1).
-  setF32('near_far_log', 3, ssaoIntensity);
-  setF32('direct_ao', 0, directLightingStrength);
-  setF32('direct_ao', 1, screen === undefined ? 0 : 1);
-  setF32('direct_ao', 2, screen?.width ?? 0);
-  setF32('direct_ao', 3, screen?.height ?? 0);
-  setU32('texture', 0, reflectedAbi.directLightSlot.vec4Count);
-  setU32('texture', 1, textureAddressing?.gridOffset ?? 0);
-  setU32('texture', 2, textureAddressing?.indexOffset ?? 0);
-  setU32('texture', 3, textureAddressing?.width ?? 0);
-  setU32('cluster_layout', 0, clusterGridStrideU32);
-  setU32('cluster_layout', 1, clusterGridCountWordOffsetU32);
+  ]);
   return buf;
 }
 
@@ -538,42 +493,13 @@ export function clusterViewBindings(
 ): import('@forgeax/engine-rhi').BindGroupEntry[] {
   return [
     ...(hdrpBuffers.kind === 'texture'
-      ? [
-          {
-            binding: CLUSTER_LIGHT_VIEW_SLOT,
-            resource: { kind: 'textureView' as const, value: hdrpBuffers.view },
-          },
-        ]
+      ? [bgView(CLUSTER_LIGHT_VIEW_SLOT, hdrpBuffers.view)]
       : [
-          {
-            binding: CLUSTER_LIGHT_VIEW_SLOT,
-            resource: {
-              kind: 'buffer' as const,
-              value: { buffer: hdrpBuffers.lightDataBuffer },
-            },
-          },
-          {
-            binding: CLUSTER_GRID_VIEW_SLOT,
-            resource: {
-              kind: 'buffer' as const,
-              value: { buffer: hdrpBuffers.clusterGridBuffer },
-            },
-          },
-          {
-            binding: CLUSTER_INDICES_VIEW_SLOT,
-            resource: {
-              kind: 'buffer' as const,
-              value: { buffer: hdrpBuffers.lightIndexListBuffer },
-            },
-          },
+          bgBuf(CLUSTER_LIGHT_VIEW_SLOT, hdrpBuffers.lightDataBuffer),
+          bgBuf(CLUSTER_GRID_VIEW_SLOT, hdrpBuffers.clusterGridBuffer),
+          bgBuf(CLUSTER_INDICES_VIEW_SLOT, hdrpBuffers.lightIndexListBuffer),
         ]),
-    {
-      binding: CLUSTER_PARAMS_VIEW_SLOT,
-      resource: {
-        kind: 'buffer',
-        value: { buffer: hdrpBuffers.clusterUniformBuffer },
-      },
-    },
+    bgBuf(CLUSTER_PARAMS_VIEW_SLOT, hdrpBuffers.clusterUniformBuffer),
   ];
 }
 
@@ -589,44 +515,7 @@ export function createHdrpUnifiedBindGroup(
   const descriptor: BindGroupDescriptor = {
     label: 'scene-mesh-range',
     layout,
-    entries: [
-      {
-        binding: 0,
-        resource: {
-          kind: 'buffer',
-          value: {
-            buffer: meshStorageBuffer,
-            offset: 0,
-            size: meshBindingBytes,
-          },
-        },
-      },
-    ],
-  };
-  const result = createPrimitiveBindGroup(runtime.device, descriptor);
-  if (!result.ok) {
-    runtime.errorRegistry.fire(result.error);
-    return null;
-  }
-  capture?.(result.value, descriptor);
-  return result.value;
-}
-
-/** Bind the mesh range and the paired Skin task. */
-export function createHdrpSkinUnifiedBindGroup(
-  runtime: RenderSystemRuntime,
-  layout: BindGroupLayout,
-  meshStorageBuffer: Buffer,
-  task: SkinTaskBinding,
-  meshBindingBytes = runtime.device.caps.storageBuffer
-    ? MESH_PER_ENTITY_STRIDE
-    : MESH_UBO_FULL_ARRAY_BYTES,
-  capture?: (group: BindGroup, descriptor: BindGroupDescriptor) => void,
-): BindGroup | null {
-  const descriptor: BindGroupDescriptor = {
-    label: 'hdrp-skin-unified-bg-group2',
-    layout,
-    entries: [...createPbrSkinMeshBindGroupEntries(meshStorageBuffer, meshBindingBytes, task)],
+    entries: [bgBuf(0, meshStorageBuffer, 0, meshBindingBytes)],
   };
   const result = createPrimitiveBindGroup(runtime.device, descriptor);
   if (!result.ok) {
@@ -653,22 +542,10 @@ export function createHdrpClusterMembershipBindGroup(
     label: 'hdrp-cluster-membership-bg',
     layout,
     entries: [
-      {
-        binding: 0,
-        resource: { kind: 'buffer', value: { buffer: hdrpBuffers.clusterGridBuffer } },
-      },
-      {
-        binding: 1,
-        resource: { kind: 'buffer', value: { buffer: hdrpBuffers.lightIndexListBuffer } },
-      },
-      {
-        binding: 2,
-        resource: { kind: 'buffer', value: { buffer: hdrpBuffers.clusterUniformBuffer } },
-      },
-      {
-        binding: 3,
-        resource: { kind: 'buffer', value: { buffer: hdrpBuffers.lightBoundsBuffer } },
-      },
+      bgBuf(0, hdrpBuffers.clusterGridBuffer),
+      bgBuf(1, hdrpBuffers.lightIndexListBuffer),
+      bgBuf(2, hdrpBuffers.clusterUniformBuffer),
+      bgBuf(3, hdrpBuffers.lightBoundsBuffer),
     ],
   });
   if (!result.ok) {

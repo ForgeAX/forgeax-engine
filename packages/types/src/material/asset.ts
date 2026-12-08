@@ -1,9 +1,11 @@
+import { isNonEmptyString, isRecord } from '../_guards.js';
 import type { AssetHandle } from '../asset-handle.js';
 import type { AssetGuid } from '../index.js';
 import type { ParamSchemaEntry } from '../material-contracts.js';
 import {
   isMaterialPostProcessContract,
   isMaterialProgramBindingContract,
+  isPostProcessBinding,
 } from '../material-program-abi.js';
 import { err, ok, type Result } from '../result.js';
 import type { MaterialColorSpace } from './color-space.js';
@@ -15,8 +17,6 @@ import {
   type MaterialChildContractInvalidDetail,
   type MaterialError,
 } from './errors.js';
-import type { MaterialParticleInput } from './particle-input.js';
-import { materialPassTags } from './pass-tags.js';
 import {
   MATERIAL_STATIC_SWITCH_NAMES,
   type MaterialStaticSwitches,
@@ -47,42 +47,28 @@ export type MaterialParameterType =
  * `textureSampleBaseClampToEdge`; it binds an imported video frame (zero-copy)
  * or a 2D texture view.
  */
-export type MaterialTextureParameterType =
-  | 'texture'
-  | 'texture_2d_array'
-  | 'texture_3d'
-  | 'texture_cube'
-  | 'texture_external';
+const TEXTURE_BINDING_TYPES = {
+  texture: 'texture2d',
+  texture_2d_array: 'texture2d_array',
+  texture_3d: 'texture3d',
+  texture_cube: 'texture_cube',
+  texture_external: 'texture_external',
+} as const;
+
+export type MaterialTextureParameterType = keyof typeof TEXTURE_BINDING_TYPES;
 
 /** Narrow a parameter type to the texture family. */
 export function isMaterialTextureParameterType(
   type: unknown,
 ): type is MaterialTextureParameterType {
-  return (
-    type === 'texture' ||
-    type === 'texture_2d_array' ||
-    type === 'texture_3d' ||
-    type === 'texture_cube' ||
-    type === 'texture_external'
-  );
+  return typeof type === 'string' && Object.hasOwn(TEXTURE_BINDING_TYPES, type);
 }
 
 /** The derived binding type of one texture parameter. */
 export function materialTextureBindingType(
   type: MaterialTextureParameterType,
-): 'texture2d' | 'texture2d_array' | 'texture3d' | 'texture_cube' | 'texture_external' {
-  switch (type) {
-    case 'texture':
-      return 'texture2d';
-    case 'texture_2d_array':
-      return 'texture2d_array';
-    case 'texture_3d':
-      return 'texture3d';
-    case 'texture_cube':
-      return 'texture_cube';
-    case 'texture_external':
-      return 'texture_external';
-  }
+): (typeof TEXTURE_BINDING_TYPES)[MaterialTextureParameterType] {
+  return TEXTURE_BINDING_TYPES[type];
 }
 
 export interface MaterialParameter {
@@ -152,10 +138,18 @@ export interface MaterialTextureCoordinates {
   readonly set?: number;
   /** Producer-owned logical-to-physical texture extent correction. */
   readonly physicalUvScale?: readonly [number, number];
+  /** KHR_texture_transform: `uv' = rotate(uv * scale) + offset + scroll * time`. */
   readonly transform?: {
     readonly offset?: readonly [number, number];
     readonly scale?: readonly [number, number];
     readonly rotation?: number;
+    /**
+     * Constant offset velocity in transformed UV units per second (Unreal's
+     * Panner, Godot's animated `uv1_offset`). The GPU adds `fract(scroll * t)`
+     * for the View's render elapsed seconds `t`, so a scrolling material costs
+     * no per-frame CPU work. Use a repeating sampler.
+     */
+    readonly scroll?: readonly [number, number];
   };
 }
 
@@ -165,6 +159,8 @@ export interface ResolvedMaterialTextureCoordinates {
     readonly offset: readonly [number, number];
     readonly scale: readonly [number, number];
     readonly rotation: number;
+    /** Absent for producers that never scroll (Three.js texture matrices). */
+    readonly scroll?: readonly [number, number];
   };
 }
 
@@ -177,6 +173,7 @@ export function resolveMaterialTextureCoordinates(
       offset: coordinates?.transform?.offset ?? [0, 0],
       scale: coordinates?.transform?.scale ?? [1, 1],
       rotation: coordinates?.transform?.rotation ?? 0,
+      scroll: coordinates?.transform?.scroll ?? [0, 0],
     },
   };
 }
@@ -244,7 +241,16 @@ export type MaterialPassList = readonly [MaterialPass, ...MaterialPass[]];
  * Root-owned material contract. A root owns the pass and parameter schema;
  * descendants select it through `parent` and may only author runtime values.
  */
+export type MaterialDomain = 'surface' | 'decal' | 'volume' | 'post-process';
+export type MaterialRootDomain = Exclude<MaterialDomain, 'volume'>;
+
+export function isMaterialRootDomain(value: unknown): value is MaterialRootDomain {
+  return value === 'surface' || value === 'decal' || value === 'post-process';
+}
+
 export interface MaterialRootAsset {
+  readonly domain?: MaterialRootDomain;
+  readonly subsurfaceProfile?: string;
   readonly kind: 'material';
   /**
    * Transfer function override for all authored color parameters. Omitted
@@ -269,6 +275,8 @@ export interface MaterialRootAsset {
  * passes, and parameters during resolution; a child can only override values.
  */
 export interface MaterialChildAsset {
+  readonly domain?: never;
+  readonly subsurfaceProfile?: string;
   readonly kind: 'material';
   /** Source GUID; inheritance is resolved before runtime adoption. */
   readonly parent: AssetGuid | string;
@@ -290,6 +298,7 @@ export interface MaterialChildAsset {
 export type MaterialAsset = MaterialRootAsset | MaterialChildAsset;
 
 export const MATERIAL_CHILD_FORBIDDEN_FIELDS = [
+  'domain',
   'colorSpace',
   'passes',
   'parameters',
@@ -297,16 +306,12 @@ export const MATERIAL_CHILD_FORBIDDEN_FIELDS = [
 ] as const;
 export type MaterialChildForbiddenField = (typeof MATERIAL_CHILD_FORBIDDEN_FIELDS)[number];
 
-function hasOwn(value: object, field: PropertyKey): boolean {
-  return Object.hasOwn(value, field);
-}
-
 /** Return the root-owned fields that make a parent-bearing child invalid. */
 export function materialChildForbiddenFields(
   asset: MaterialAsset,
 ): readonly MaterialChildForbiddenField[] {
   if (asset.parent === undefined) return [];
-  return MATERIAL_CHILD_FORBIDDEN_FIELDS.filter((field) => hasOwn(asset, field));
+  return MATERIAL_CHILD_FORBIDDEN_FIELDS.filter((field) => Object.hasOwn(asset, field));
 }
 
 function materialParentText(value: unknown): string {
@@ -354,11 +359,17 @@ export class MaterialChildContractError extends Error {
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+function throwForbiddenField(
+  owner: MaterialAuthoringErrorDetail['owner'],
+  field: string,
+  actual: unknown,
+): never {
+  throw new MaterialAssetContractError({ owner, field, actual, action: 'remove-field' });
 }
 
 const MATERIAL_ASSET_FIELDS = [
+  'domain',
+  'subsurfaceProfile',
   'kind',
   'colorSpace',
   'parent',
@@ -372,38 +383,25 @@ const MATERIAL_ASSET_FIELDS = [
 
 function assertKnownMaterialFields(value: Record<string, unknown>): void {
   for (const field of Object.keys(value)) {
-    if (!MATERIAL_ASSET_FIELDS.includes(field)) {
-      throw new MaterialAssetContractError({
-        owner:
-          field === 'features' || field === 'defines' ? 'material-authoring' : 'material-runtime',
+    if (!MATERIAL_ASSET_FIELDS.includes(field))
+      throwForbiddenField(
+        field === 'features' || field === 'defines' ? 'material-authoring' : 'material-runtime',
         field,
-        actual: value[field],
-        action: 'remove-field',
-      });
-    }
+        value[field],
+      );
   }
 }
 
 function assertMaterialStaticSwitches(staticSwitches: unknown): void {
   if (staticSwitches === undefined) return;
   if (!isRecord(staticSwitches))
-    throw new MaterialAssetContractError({
-      owner: 'material-authoring',
-      field: 'staticSwitches',
-      actual: staticSwitches,
-      action: 'remove-field',
-    });
+    throwForbiddenField('material-authoring', 'staticSwitches', staticSwitches);
   for (const [name, enabled] of Object.entries(staticSwitches)) {
     if (
       !(MATERIAL_STATIC_SWITCH_NAMES as readonly string[]).includes(name) ||
       typeof enabled !== 'boolean'
     )
-      throw new MaterialAssetContractError({
-        owner: 'material-authoring',
-        field: `staticSwitches.${name}`,
-        actual: enabled,
-        action: 'remove-field',
-      });
+      throwForbiddenField('material-authoring', `staticSwitches.${name}`, enabled);
   }
 }
 
@@ -427,13 +425,13 @@ function assertMaterialProgram(
     throw new Error(`${context}: pass ${index} has an unsupported Standard GBuffer contract`);
   if (program.forwardFog !== undefined && program.forwardFog !== 'height-vertex/1')
     throw new Error(`${context}: pass ${index} has an unsupported Forward fog contract`);
-  if (typeof program.module !== 'string' || program.module.length === 0) {
+  if (!isNonEmptyString(program.module)) {
     throw new Error(`${context}: pass ${index} has no module identity`);
   }
   if (program.bindings !== undefined && !isMaterialProgramBindingContract(program.bindings))
     throw new Error(`${context}: pass ${index} has an invalid binding contract`);
   if (
-    (program.bindings === 'post-process') !== (program.postProcess !== undefined) ||
+    isPostProcessBinding(program.bindings) !== (program.postProcess !== undefined) ||
     (program.postProcess !== undefined && !isMaterialPostProcessContract(program.postProcess))
   )
     throw new Error(
@@ -493,14 +491,8 @@ function assertMaterialParameter(parameter: unknown, context: string, index: num
   ) {
     throw new Error(`${context}: parameter ${index} has invalid sampleType`);
   }
-  if ('static' in parameter) {
-    throw new MaterialAssetContractError({
-      owner: 'material-authoring',
-      field: 'parameters.static',
-      actual: parameter.static,
-      action: 'remove-field',
-    });
-  }
+  if ('static' in parameter)
+    throwForbiddenField('material-authoring', 'parameters.static', parameter.static);
 }
 
 function assertMaterialParameters(parameters: unknown, context: string): void {
@@ -551,7 +543,7 @@ function assertMaterialSurface(surface: unknown, context: string): void {
   if (!isMaterialSurfaceModel(surface.model)) {
     throw new Error(`${context}: invalid Surface model`);
   }
-  if (typeof surface.module !== 'string' || surface.module.length === 0) {
+  if (!isNonEmptyString(surface.module)) {
     throw new Error(`${context}: Surface module must be a non-empty string`);
   }
   if (surface.deformation !== undefined && !isMaterialDeformationDeclaration(surface.deformation)) {
@@ -565,6 +557,88 @@ function assertMaterialSurface(surface: unknown, context: string): void {
   const layout = deriveMaterialDynamicInputLayout(dynamic as unknown as MaterialDynamicInputSchema);
   if (!layout.ok) {
     throw new Error(`${context}: dynamicInput ${layout.error.code}: ${layout.error.expected}`);
+  }
+}
+
+const decalParameterTypes: Readonly<Record<string, MaterialParameterType>> = Object.freeze({
+  baseColor: 'color',
+  baseColorTexture: 'texture',
+  normalTexture: 'texture',
+  normalScale: 'vec2',
+  roughness: 'f32',
+  roughnessTexture: 'texture',
+  roughnessChannel: 'f32',
+  alphaCutoff: 'f32',
+});
+const decalOutputs = new Set([
+  'baseColor',
+  'baseColorTexture',
+  'normalTexture',
+  'roughness',
+  'roughnessTexture',
+]);
+
+function assertDecalValue(name: string, value: unknown, context: string): void {
+  if (value === undefined || value === null) return;
+  const invalid = () => {
+    throw new Error(`${context}: invalid decal value for ${name}`);
+  };
+  switch (name) {
+    case 'baseColor':
+    case 'normalScale':
+      if (
+        !Array.isArray(value) ||
+        value.length !== (name === 'baseColor' ? 4 : 2) ||
+        !value.every(Number.isFinite)
+      )
+        invalid();
+      break;
+    case 'roughnessChannel':
+      if (!Number.isInteger(value) || Number(value) < 0 || Number(value) > 3) invalid();
+      break;
+    case 'roughness':
+    case 'alphaCutoff':
+      if (!Number.isFinite(value) || Number(value) < 0 || Number(value) > 1) invalid();
+      break;
+  }
+}
+
+function assertDecalDomain(value: Record<string, unknown>, context: string): void {
+  const parameters = (value.parameters ?? []) as MaterialParameter[];
+  if (value.passes !== undefined || !parameters.some((p) => decalOutputs.has(p.name)))
+    throw new Error(`${context}: decal requires a projected output and no mesh passes`);
+  for (const field of ['staticSwitches', 'particleInputs', 'subsurfaceProfile'] as const)
+    if (value[field] !== undefined) throw new Error(`${context}: unsupported decal field ${field}`);
+  const declared = new Set<string>();
+  for (const p of parameters) {
+    if (
+      !Object.hasOwn(decalParameterTypes, p.name) ||
+      decalParameterTypes[p.name] !== p.type ||
+      declared.has(p.name)
+    )
+      throw new Error(`${context}: invalid decal parameter ${p.name}`);
+    declared.add(p.name);
+    assertDecalValue(p.name, p.default, context);
+  }
+  for (const [field, raw] of Object.entries(value.values ?? {})) {
+    if (!declared.has(field)) throw new Error(`${context}: undeclared decal field ${field}`);
+    assertDecalValue(field, raw, context);
+  }
+}
+
+function assertMaterialDomain(value: Record<string, unknown>, context: string): void {
+  if (value.domain === undefined) return;
+  if (!isMaterialRootDomain(value.domain)) throw new Error(`${context}: invalid material domain`);
+  if (value.surface !== undefined && value.domain !== 'surface')
+    throw new Error(`${context}: only surface materials may select a Surface shader`);
+  if (value.domain === 'decal') assertDecalDomain(value, context);
+  if (value.domain === 'post-process') {
+    const passes = value.passes as MaterialPass[] | undefined;
+    const program = passes?.[0]?.program;
+    if (passes?.length !== 1 || !isPostProcessBinding(program?.bindings) || !program?.postProcess)
+      throw new Error(
+        `${context}: post-process material requires one current-output fullscreen pass`,
+      );
   }
 }
 
@@ -594,8 +668,9 @@ export function assertMaterialAsset(
   ) {
     throw new Error(`${context}: invalid colorSpace`);
   }
-  assertMaterialPasses(value.passes, context);
   assertMaterialParameters(value.parameters, context);
+  assertMaterialPasses(value.passes, context);
+  assertMaterialDomain(value, context);
   assertMaterialParticleInputs(value.particleInputs, context);
   assertMaterialSurface(value.surface, context);
 }
@@ -646,4 +721,33 @@ export function validateMaterialOutputs(
       return fail(location, 'writeMask must contain only RGBA bits');
   }
   return ok(undefined);
+}
+
+export type MaterialParticleInputType = 'f32' | 'vec2<f32>' | 'vec3<f32>' | 'vec4<f32>';
+export type MaterialParticleInputVisibility = 'vertex' | 'fragment' | 'vertex-fragment';
+
+export interface MaterialParticleInput {
+  readonly name: string;
+  readonly type: MaterialParticleInputType;
+  readonly visibility: MaterialParticleInputVisibility;
+  /** One vec4-equivalent lane in the renderer/material bridge. */
+  readonly lane: number;
+}
+
+const EMPTY_TAGS: Readonly<Record<string, string>> = Object.freeze({});
+
+/** Pass tags are the explicit domain authority. Names never imply a domain. */
+export function materialPassTags(
+  pass: Pick<MaterialPass, 'renderState'>,
+): Readonly<Record<string, string>> {
+  const tags = pass.renderState?.tags;
+  if (tags === undefined) return EMPTY_TAGS;
+  if (!isRecord(tags) || !Object.values(tags).every((value) => typeof value === 'string')) {
+    throw new TypeError('Material pass renderState.tags must contain only string values');
+  }
+  return tags as Readonly<Record<string, string>>;
+}
+
+export function materialPassLightMode(pass: Pick<MaterialPass, 'renderState'>): string | undefined {
+  return materialPassTags(pass).LightMode;
 }

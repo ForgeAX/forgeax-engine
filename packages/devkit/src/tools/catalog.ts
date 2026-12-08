@@ -112,6 +112,12 @@ const buildArgsSchema: ToolSchema<BuildOptions> = {
       return { ok: false, error: 'htmlHead must be a non-empty project-relative file path' };
     if ('sourcemap' in value && value.sourcemap !== undefined && value.sourcemap !== 'hidden')
       return { ok: false, error: 'sourcemap must be hidden when provided' };
+    if (
+      'viewportDebugView' in value &&
+      value.viewportDebugView !== undefined &&
+      typeof value.viewportDebugView !== 'boolean'
+    )
+      return { ok: false, error: 'viewportDebugView must be a boolean when provided' };
     return { ok: true, value: value as BuildOptions };
   },
   describe: JSON.stringify({
@@ -140,6 +146,11 @@ const buildArgsSchema: ToolSchema<BuildOptions> = {
         type: 'string',
         enum: ['hidden'],
         description: 'Emit hidden source maps for the actual production bundles.',
+      },
+      viewportDebugView: {
+        type: 'boolean',
+        description:
+          'Opt in to bundling the viewport debug output visualizer into the built game (default false; tree-shaken out when omitted).',
       },
       json: { type: 'boolean' },
       animation: animationPlaybackSchema,
@@ -337,9 +348,8 @@ function projectDescriptor(descriptor: ToolDescriptor): ToolCatalogEntry {
 }
 
 function requiredAuthorityDigest(authority: ToolCatalogAuthority): string {
-  if (authority.authorityDigest === undefined) {
+  if (authority.authorityDigest === undefined)
     throw new TypeError('Catalog materialization requires an authority digest');
-  }
   return authority.authorityDigest;
 }
 
@@ -400,14 +410,13 @@ export async function loadToolCatalog(
 ): Promise<ToolCatalogLoadResult> {
   const read = authority.read;
   if (read === undefined) {
-    if (authority.authorityDigest === undefined) {
+    if (authority.authorityDigest === undefined)
       return catalogLoadFailure(
         'tool-catalog-authority-unreadable',
         'an injectable project authority reader',
         'Create a project authority from a real project root before listing tools.',
         'authority reader is missing',
       );
-    }
     return { ok: true, value: materializeToolDescriptorCatalog(descriptors, authority) };
   }
   let snapshot: ToolCatalogAuthoritySnapshot;
@@ -498,9 +507,8 @@ export function rebuildToolCatalog(
   current: ToolCatalog | undefined,
   authority: ToolCatalogAuthority,
 ): ToolCatalog {
-  if (authority.authorityDigest === undefined) {
+  if (authority.authorityDigest === undefined)
     throw new TypeError('Catalog rebuild requires an authority digest');
-  }
   const expected = materializeToolCatalog(contributions, authority);
   return projectionValid(current, expected) ? current : expected;
 }

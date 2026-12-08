@@ -342,12 +342,11 @@ export class WorldStreaming {
 
   private currentDemand(): Selection {
     const desired: Selection = new Map();
-    for (const [key, intent] of this.desired) {
+    for (const [key, intent] of this.desired)
       desired.set(
         key,
         intent.cell.replacement === undefined ? intent : { ...intent, target: 'prepared' },
       );
-    }
     this.applyGroups(desired);
     return desired;
   }

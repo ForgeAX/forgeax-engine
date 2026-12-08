@@ -15,24 +15,22 @@ import {
 
 const packageId = SURFACE_EVIDENCE_PACKAGE_NAMESPACE;
 
-const defaultPhysical: MaterialAsset = Materials.standard({
-  staticSwitches: { clearcoat: true },
+const defaultPhysical: MaterialAsset = Materials.surface({
+  shadingModel: 'clear-coat',
   baseColor: [0.28, 0.035, 0.075, 1],
   metallic: 0.12,
   roughness: 0.18,
   clearcoat: 0.82,
   clearcoatRoughness: 0.08,
 });
-const customPhysical: MaterialAsset = Materials.standard({
-  staticSwitches: { clearcoat: true },
+const customPhysical: MaterialAsset = Materials.surface({
+  shadingModel: 'clear-coat',
   surfaceModule: 'game_3d::rusted_iron_surface',
   parameters: [
     { name: 'ironColor', type: 'color' },
     { name: 'rustDark', type: 'color' },
     { name: 'rustBright', type: 'color' },
     { name: 'noiseScale', type: 'f32' },
-    { name: 'clearcoat', type: 'f32' },
-    { name: 'clearcoatRoughness', type: 'f32' },
   ],
   values: {
     ironColor: [0.07, 0.08, 0.09, 1],
@@ -226,6 +224,18 @@ export default definePack({
         roughness: 0.8,
         planarReflection: true,
       }),
+      // Glossy planar receivers by roughness (GGX-shaped capture blur evidence).
+      ...Object.fromEntries(
+        [0, 15, 25].map((percent) => [
+          `material/planar-glossy-${percent}`,
+          Materials.standard({
+            baseColor: [1, 1, 1, 1],
+            metallic: 1,
+            roughness: percent / 100,
+            planarReflection: true,
+          }),
+        ]),
+      ),
       'material/painted-evidence': defaultPhysical,
       'material/rusted-iron-custom-physical': customPhysical,
       'material/shore-sand': Materials.standard({

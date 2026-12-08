@@ -6,6 +6,7 @@ import { WORLD_CARD_RADIANCE_WGSL } from '../../raytracing/world-traversal';
 import {
   type CardLightingGpuProgram,
   cardLightingGpuPrograms,
+  cardProbeLayoutProgram,
 } from './card-light-readiness-gpu.fixture';
 
 it('keeps unavailable Card lighting distinct from supported black in point and bilinear world sampling', async () => {
@@ -259,3 +260,14 @@ for (const program of cardLightingGpuPrograms()) {
     await runLightingProducer(program);
   });
 }
+
+it('reconstructs Card interpolation from the captured texel in full and partial cells', async () => {
+  for (const traversal of ['global-sdf', 'ray-query'] as const) {
+    const exact = traversal === 'ray-query';
+    await runLightingProducer(
+      cardProbeLayoutProgram(traversal, 16, exact ? [1, 5, 10, 14] : [2, 6, 10, 14]),
+    );
+    await runLightingProducer(cardProbeLayoutProgram(traversal, 9, exact ? [1, 6, 8] : [2, 6, 8]));
+    await runLightingProducer(cardProbeLayoutProgram(traversal, 1, [0]));
+  }
+});

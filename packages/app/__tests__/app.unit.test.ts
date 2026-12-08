@@ -25,7 +25,7 @@ import { registerPropagateTransforms } from '@forgeax/engine-scene';
 import type { RenderFrameInput, Renderer } from '@forgeax/engine-render';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createApp } from '../src/create-app';
+import { createAppFromAssemble as createApp } from '../src/app-assembly';
 import {
   APP_ERROR_HINTS,
   APP_EXPECTED,

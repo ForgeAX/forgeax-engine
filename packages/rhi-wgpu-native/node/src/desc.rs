@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use wgpu::{
     AddressMode, BlendFactor, BlendOperation, CompareFunction, FilterMode, FrontFace, IndexFormat,
     MipmapFilterMode, PrimitiveTopology, StencilOperation, StorageTextureAccess, TextureAspect,
-    TextureDimension, TextureFormat, TextureViewDimension, VertexFormat, VertexStepMode,
+    TextureDimension, TextureFormat, TextureViewDimension, VertexStepMode,
 };
 
 pub type Id = u32;
@@ -232,18 +232,10 @@ pub struct ProgrammableStage {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VertexAttribute {
-    pub format: VertexFormat,
-    pub offset: u64,
-    pub shader_location: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct VertexBufferLayout {
     pub array_stride: u64,
     pub step_mode: Option<VertexStepMode>,
-    pub attributes: Vec<VertexAttribute>,
+    pub attributes: Vec<wgpu::VertexAttribute>,
 }
 
 #[derive(Deserialize)]
@@ -440,6 +432,8 @@ pub struct BlasDesc {
     pub geometries: Vec<BlasGeometrySize>,
     pub preference: Option<String>,
     pub update_mode: Option<String>,
+    #[serde(default)]
+    pub allow_compaction: bool,
 }
 
 #[derive(Deserialize)]
@@ -562,10 +556,61 @@ pub struct TlasInstance {
     pub mask: u8,
 }
 
+/// Packed little-endian TLAS instance record: u32 blasId + 12*f32 transform + u32 customIndex + u32 mask.
+pub const TLAS_BINARY_INSTANCE_BYTES: usize = 60;
+
+pub fn decode_binary_tlas_instance(chunk: &[u8]) -> (Id, [f32; 12], u32, u8) {
+    let blas = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let mut transform = [0.0f32; 12];
+    for i in 0..12 {
+        let base = 4 + i * 4;
+        transform[i] = f32::from_le_bytes([
+            chunk[base],
+            chunk[base + 1],
+            chunk[base + 2],
+            chunk[base + 3],
+        ]);
+    }
+    let custom_index = u32::from_le_bytes([chunk[52], chunk[53], chunk[54], chunk[55]]);
+    let mask = (u32::from_le_bytes([chunk[56], chunk[57], chunk[58], chunk[59]]) & 0xff) as u8;
+    (blas, transform, custom_index, mask)
+}
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TlasBuild {
     pub tlas: Id,
+    #[serde(default)]
     pub instances: Vec<TlasInstance>,
+    #[serde(default)]
+    pub binary_offset: u32,
+    #[serde(default)]
+    pub binary_count: u32,
+}
+
+#[cfg(test)]
+mod tlas_binary_tests {
+    use super::{decode_binary_tlas_instance, TLAS_BINARY_INSTANCE_BYTES};
+
+    #[test]
+    fn decodes_packed_binary_tlas_instance() {
+        let mut buf = [0u8; TLAS_BINARY_INSTANCE_BYTES];
+        buf[0..4].copy_from_slice(&42u32.to_le_bytes());
+        let expected = [
+            1.0f32, 0.0, 0.0, 3.5, 0.0, 1.0, 0.0, -2.25, 0.0, 0.0, 1.0, 9.0,
+        ];
+        for (i, v) in expected.iter().enumerate() {
+            let base = 4 + i * 4;
+            buf[base..base + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        buf[52..56].copy_from_slice(&7u32.to_le_bytes());
+        buf[56..60].copy_from_slice(&0x3fu32.to_le_bytes());
+        let (blas, transform, custom_index, mask) = decode_binary_tlas_instance(&buf);
+        assert_eq!(blas, 42);
+        assert_eq!(transform, expected);
+        assert_eq!(custom_index, 7);
+        assert_eq!(mask, 0x3f);
+    }
 }
 
 /// One recorded command. Pass-scoped commands appear between a `begin*Pass` and `end`.

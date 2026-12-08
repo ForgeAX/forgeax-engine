@@ -19,7 +19,11 @@ use taffy::AbsoluteAxis;
 use crate::{
     BaseDocument,
     node::{ScrollbarRef, SpecialElementData},
-    scrolling::{FlingState, ScrollAnimationState},
+    scrolling::{
+        FlingState, ScrollAmount, ScrollAnimationState, ScrollBehavior, ScrollOverflow,
+        ScrollRequest, ScrollSource, ScrollTarget,
+    },
+    util::Point,
 };
 
 use super::focus::generate_focus_events;
@@ -66,6 +70,68 @@ pub(crate) enum DragMode {
 impl DragMode {
     pub(crate) fn take(&mut self) -> DragMode {
         std::mem::replace(self, DragMode::None)
+    }
+}
+
+impl BaseDocument {
+    /// Capture a visible scrollbar thumb for the primary pointer.
+    pub fn begin_scrollbar_drag(&mut self, x: f32, y: f32) -> bool {
+        let Some(hit) = self.hit_with_scrollbar(x, y).1 else {
+            return false;
+        };
+        if !hit.on_thumb || self.scrollbar_opacity(hit.scrollbar.node_id) == 0.0 {
+            return false;
+        }
+        self.drag_mode = DragMode::ScrollbarDrag(ScrollbarDragState {
+            scrollbar: hit.scrollbar,
+            last_pos: match hit.scrollbar.axis {
+                AbsoluteAxis::Horizontal => x,
+                AbsoluteAxis::Vertical => y,
+            },
+        });
+        self.scroll_animation = ScrollAnimationState::None;
+        self.shell_provider.request_redraw();
+        true
+    }
+
+    pub fn drag_scrollbar(&mut self, x: f32, y: f32, dispatch: &mut dyn FnMut(DomEvent)) -> bool {
+        let DragMode::ScrollbarDrag(state) = &mut self.drag_mode else {
+            return false;
+        };
+        let ScrollbarRef { node_id, axis } = state.scrollbar;
+        let position = match axis {
+            AbsoluteAxis::Horizontal => x,
+            AbsoluteAxis::Vertical => y,
+        };
+        let delta = f64::from(position - state.last_pos);
+        state.last_pos = position;
+
+        let ratio = self.nodes[node_id].scrollbar_drag_ratio(axis);
+        let amount = match axis {
+            AbsoluteAxis::Horizontal => Point { x: delta * ratio, y: 0.0 },
+            AbsoluteAxis::Vertical => Point { x: 0.0, y: delta * ratio },
+        };
+        self.scroll(
+            ScrollRequest {
+                target: ScrollTarget::Node(node_id),
+                amount: ScrollAmount::By(amount),
+                overflow: ScrollOverflow::Clamp,
+                source: ScrollSource::User,
+                behavior: ScrollBehavior::Instant,
+                interrupt_animation: false,
+            },
+            dispatch,
+        )
+    }
+
+    pub fn end_scrollbar_drag(&mut self) -> bool {
+        let Some(scrollbar) = self.scrollbar_drag_target() else {
+            return false;
+        };
+        self.drag_mode = DragMode::None;
+        self.restart_scrollbar_fade(scrollbar.node_id, Some(scrollbar.axis));
+        self.shell_provider.request_redraw();
+        true
     }
 }
 
@@ -276,24 +342,8 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
         return has_changed;
     }
 
-    if let DragMode::ScrollbarDrag(state) = &mut doc.drag_mode {
-        let ScrollbarRef { node_id, axis } = state.scrollbar;
-        let pos = match axis {
-            AbsoluteAxis::Horizontal => x,
-            AbsoluteAxis::Vertical => y,
-        };
-        let delta_px = (pos - state.last_pos) as f64;
-        state.last_pos = pos;
-
-        // Thumb px -> content px. scroll_by uses wheel-delta semantics
-        // (positive delta decreases the offset), so negate.
-        let ratio = doc.nodes[node_id].scrollbar_drag_ratio(axis);
-        let (dx, dy) = match axis {
-            AbsoluteAxis::Horizontal => (-delta_px * ratio, 0.0),
-            AbsoluteAxis::Vertical => (0.0, -delta_px * ratio),
-        };
-        let has_changed = doc.scroll_chain_by(Some(node_id), dx, dy, &mut dispatch_event);
-        return has_changed;
+    if doc.scrollbar_drag_target().is_some() {
+        return doc.drag_scrollbar(x, y, &mut dispatch_event) || changed;
     }
 
     let Some(hit) = doc.hit(x, y) else {
@@ -416,23 +466,8 @@ pub(crate) fn handle_pointerdown(
         return;
     };
 
-    // Scrollbar thumb drags take precedence over content interactions and
-    // are not dispatched to the page (matching native scrollbars). A
-    // faded-out thumb doesn't capture: the click goes to the content.
-    if button == MouseEventButton::Main {
-        if let (_, Some(scrollbar)) = doc.hit_with_scrollbar(x, y)
-            && doc.scrollbar_opacity(scrollbar.node_id) > 0.0
-        {
-            doc.drag_mode = DragMode::ScrollbarDrag(ScrollbarDragState {
-                scrollbar,
-                last_pos: match scrollbar.axis {
-                    AbsoluteAxis::Horizontal => x,
-                    AbsoluteAxis::Vertical => y,
-                },
-            });
-            doc.shell_provider.request_redraw();
-            return;
-        }
+    if button == MouseEventButton::Main && doc.begin_scrollbar_drag(x, y) {
+        return;
     }
 
     // Use hit.node_id for determining the actual clicked element.
@@ -570,6 +605,10 @@ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
         return;
     }
 
+    if doc.end_scrollbar_drag() {
+        return;
+    }
+
     // Reset Document's drag state to DragMode::None, storing the state
     // locally for use within this function
     let drag_mode = doc.drag_mode.take();
@@ -577,13 +616,6 @@ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
     // Don't dispatch click if we were doing a text selection drag or panning
     // the document with a touch
     let do_click = drag_mode == DragMode::None;
-
-    // Repaint so a dragged scrollbar thumb drops its active styling, and
-    // restart its fade-out delay now that the drag no longer holds it shown
-    if let DragMode::ScrollbarDrag(state) = &drag_mode {
-        doc.show_scrollbars(state.scrollbar.node_id);
-        doc.shell_provider.request_redraw();
-    }
 
     let time_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

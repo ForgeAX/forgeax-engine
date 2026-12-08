@@ -7,13 +7,14 @@ import type {
 } from '@forgeax/engine-render-graph';
 import type { Texture, TextureFormat, TextureView } from '@forgeax/engine-rhi';
 import type { RenderError } from '../errors/render';
-import { RenderTargetOperationFailedError, RenderTargetStateInvalidError } from '../errors/render';
 import type { RenderResult } from '../render-contract';
 import {
+  invalidTargetState,
   type RenderTarget,
   type RenderTargetDescriptor,
   renderTargetLayerCount,
   renderTargetMipCount,
+  targetOperationFailed,
 } from './contracts';
 
 export interface RenderTargetGraphInput {
@@ -42,27 +43,22 @@ export interface RenderTargetGraphProjection {
   readonly usage: readonly ('sampled-read' | 'copy-src')[];
 }
 
-function operationFailed(generation: number, cause: unknown): RenderResult<never, RenderError> {
-  return {
-    ok: false,
-    error: new RenderTargetOperationFailedError({
-      operation: 'source',
-      stage: 'copy',
-      generation,
-      cause,
-      recovery: 'retry',
-    }),
-  };
-}
+const operationFailed = (generation: number, cause: unknown) =>
+  targetOperationFailed({
+    operation: 'source',
+    stage: 'copy',
+    generation,
+    cause,
+    recovery: 'retry',
+  });
 
 function viewDescriptor(
   descriptor: RenderTargetDescriptor,
   subresource: RenderTargetGraphSubresource,
 ): GraphTextureViewDescriptor {
-  const mipLevel = subresource.mipLevel ?? 0;
   return {
     dimension: descriptor.shape,
-    baseMipLevel: mipLevel,
+    baseMipLevel: subresource.mipLevel ?? 0,
     mipLevelCount: 1,
     ...(subresource.layer === undefined
       ? {}
@@ -75,35 +71,22 @@ function validateSubresource(
   subresource: RenderTargetGraphSubresource,
 ): RenderResult<void, RenderError> {
   const mipLevel = subresource.mipLevel ?? 0;
-  if (!Number.isInteger(mipLevel) || mipLevel < 0 || mipLevel >= renderTargetMipCount(descriptor)) {
-    return {
-      ok: false,
-      error: new RenderTargetStateInvalidError({
-        operation: 'source',
-        reason: 'uninitialized',
-        state: 'uninitialized',
-        generation: 0,
-      }),
-    };
-  }
-  if (
+  const badMip =
+    !Number.isInteger(mipLevel) || mipLevel < 0 || mipLevel >= renderTargetMipCount(descriptor);
+  const badLayer =
     subresource.layer !== undefined &&
     (descriptor.shape === '3d' ||
       !Number.isInteger(subresource.layer) ||
       subresource.layer < 0 ||
-      subresource.layer >= renderTargetLayerCount(descriptor))
-  ) {
-    return {
-      ok: false,
-      error: new RenderTargetStateInvalidError({
+      subresource.layer >= renderTargetLayerCount(descriptor));
+  return badMip || badLayer
+    ? invalidTargetState({
         operation: 'source',
         reason: 'uninitialized',
         state: 'uninitialized',
         generation: 0,
-      }),
-    };
-  }
-  return { ok: true, value: undefined };
+      })
+    : { ok: true, value: undefined };
 }
 
 export function projectRenderTargetGraph<FrameCtx extends RenderGraphFrame>(

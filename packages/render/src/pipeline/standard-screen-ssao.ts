@@ -1,14 +1,15 @@
 import {
   type GraphBuffer,
   RenderGraphError as GraphFailure,
+  type GraphResourceResolver,
   type GraphTextureView,
   type RenderGraphError,
 } from '@forgeax/engine-render-graph';
-import type { BindGroupEntry } from '@forgeax/engine-rhi';
+import type { BindGroupLayout } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
+import { type GraphPassBinding, GraphPassBindings } from '../compute-graph-state';
 import type { DepthPyramidExtent } from '../depth-pyramid/plan';
 import { GPU_TEXTURE_USAGE_COPY_SRC } from '../gpu-texture-usage';
-import { getOrCreateFromChain } from '../record/mesh-ssbo';
 import type { _InternalRenderPipelineContext } from '../record/render-context';
 import {
   createRenderPipelineTarget,
@@ -20,8 +21,9 @@ import {
   SSAO_SCREEN_PROGRAMS,
   type SsaoScreenBinding,
   type SsaoScreenStage,
+  screenAoSampleType,
 } from '../ssao-screen-program';
-import { buildScreenAoUniformPayload, SCREEN_AO_UNIFORM_BYTES } from '../ssao-uniform';
+import { SCREEN_AO_UNIFORM_BYTES, ScreenAoUniformPage } from '../ssao-uniform';
 import type { StandardPipelineBuildContext } from './standard-build-context';
 import { type ReadViewHzb, standardAoHzbLevels, viewHzb } from './standard-view-hzb';
 
@@ -34,6 +36,38 @@ interface ScreenAoInput {
 }
 
 type ScreenAoViews = Partial<Record<Exclude<SsaoScreenBinding, 14>, GraphTextureView | undefined>>;
+
+export function screenAoBindings(
+  stage: SsaoScreenStage,
+  buffer: GraphBuffer,
+  views: ScreenAoViews,
+  output?: GraphTextureView,
+) {
+  const slots = SSAO_SCREEN_PROGRAMS[stage].bindings.map((binding): GraphPassBinding => {
+    if (binding === 14) return { binding, buffer, size: SCREEN_AO_UNIFORM_BYTES };
+    const view = views[binding];
+    if (view === undefined) throw new Error(`SSAO ${stage} needs texture binding ${binding}`);
+    return { binding, view, sampleType: screenAoSampleType(binding) };
+  });
+  if (output !== undefined) slots.push({ binding: 22, view: output, storageFormat: 'rgba8unorm' });
+  return new GraphPassBindings(slots);
+}
+
+export function bindScreenAo(
+  frame: _InternalRenderPipelineContext,
+  resources: GraphResourceResolver,
+  layout: BindGroupLayout,
+  name: string,
+  bindings: GraphPassBindings,
+) {
+  return bindings.bind(
+    frame,
+    resources,
+    { layout, label: name, bindGroups: frame.frameState.postProcessBgCache },
+    undefined,
+    name,
+  );
+}
 
 export function reducedExtent(size: DepthPyramidExtent, level: number): DepthPyramidExtent {
   const scale = 2 ** level;
@@ -61,19 +95,9 @@ export function addScreenAoRaster(
         })
       : ok(target);
   if (!output.ok) return output;
-  const usesUniform = spec.bindings.some((binding) => binding === 14);
-  const bindings = spec.bindings.flatMap((binding) => {
-    if (binding === 14) return [];
-    const view = views[binding];
-    if (view === undefined) throw new Error(`SSAO ${stage} needs texture binding ${binding}`);
-    return [{ binding, view }];
-  });
+  const bindings = screenAoBindings(stage, buffer, views);
   const pass = graph.addRasterPass(name, {
-    accesses: [
-      ...(usesUniform ? [{ resource: buffer, usage: 'uniform-read' as const }] : []),
-      ...bindings.map(({ view }) => ({ resource: view, usage: 'sampled-read' as const })),
-      { resource: output.value.view, usage: 'color-attachment' },
-    ],
+    accesses: [...bindings.accesses(), { resource: output.value.view, usage: 'color-attachment' }],
     colorAttachments: [
       {
         view: output.value.view,
@@ -91,37 +115,8 @@ export function addScreenAoRaster(
           expected: `the native Standard SSAO ${stage} program`,
           hint: 'include the Engine SSAO shader in the active device generation',
         });
-      const uniform = usesUniform ? resources.buffer(buffer).unwrap() : undefined;
-      const entries: BindGroupEntry[] =
-        uniform === undefined
-          ? []
-          : [
-              {
-                binding: 14,
-                resource: {
-                  kind: 'buffer',
-                  value: { buffer: uniform, size: SCREEN_AO_UNIFORM_BYTES },
-                },
-              },
-            ];
-      const textureViews = bindings.map(({ binding, view }) => ({
-        binding,
-        value: resources.textureView(view).unwrap(),
-      }));
-      for (const { binding, value } of textureViews)
-        entries.push({ binding, resource: { kind: 'textureView', value } });
-      const bind = getOrCreateFromChain(
-        internal.frameState.postProcessBgCache,
-        [...(uniform === undefined ? [] : [uniform]), ...textureViews.map(({ value }) => value)],
-        name,
-        () =>
-          internal.runtime.device
-            .createBindGroup({ label: name, layout: program.layout, entries })
-            .unwrap(),
-        internal.bindGroupCounts,
-      );
       encoder.setPipeline(program.pipeline);
-      encoder.setBindGroup(0, bind);
+      encoder.setBindGroup(0, bindScreenAo(internal, resources, program.layout, name, bindings));
       encoder.draw(3, 1, 0, 0);
       onEncoded?.(internal);
     },
@@ -156,13 +151,15 @@ export function addScreenSsaoParameters(
   const label = `ssao-screen-parameters-${level}`;
   const buffer = graph.createBuffer(label, { size: SCREEN_AO_UNIFORM_BYTES });
   if (!buffer.ok) return buffer;
+  const uniforms = new ScreenAoUniformPage();
   const populated = graph.addCopyPass(label, {
     accesses: [{ resource: buffer.value, usage: 'copy-dst' }],
     encodeDirect: (_encoder, frame, resources) => {
       const internal = frame as _InternalRenderPipelineContext;
       const active = internal.frameState.installedPipelineConfig?.ambientOcclusion ?? config;
       const resolved = getSsaoParameters(active);
-      const values = buildScreenAoUniformPayload(internal.camera, active, size);
+      uniforms.writeCamera(internal.camera, size);
+      const values = uniforms.data;
       values.set(
         [
           resolved.intensity,

@@ -7,6 +7,7 @@ import {
   type RhiDevice,
   RhiError,
 } from '@forgeax/engine-rhi';
+import { bgBuf } from '../assembly/bgl-helpers';
 import type { GpuSceneTableBindingTarget } from '../gpu-scene';
 import type { MaterialTableBindingPreparation } from './material-bg-assembly-cache';
 import { findFromChain, publishToChain } from './mesh-ssbo';
@@ -24,11 +25,10 @@ export function captureShadowMaterialBinding(group: BindGroup, recipe: Recipe): 
   recipes.set(group, recipe);
 }
 function stale(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'the exact original shadow material cache and Scene table successor',
-    hint: 'retry the actual owner after its bindings settle',
-  });
+  return RhiError.invalidDescriptor(
+    'the exact original shadow material cache and Scene table successor',
+    'retry the actual owner after its bindings settle',
+  );
 }
 
 /** Compose the existing authored material owner with the actual opaque shadow singleton producer. */
@@ -91,13 +91,12 @@ export function prepareShadowMaterialTableBindings(
           entry.binding === 46 &&
           entry.resource.kind === 'buffer' &&
           entry.resource.value.buffer === before.sceneBuffer
-            ? {
-                ...entry,
-                resource: {
-                  kind: 'buffer' as const,
-                  value: { ...entry.resource.value, buffer: target.materialBuffer },
-                },
-              }
+            ? bgBuf(
+                entry.binding,
+                target.materialBuffer,
+                entry.resource.value.offset,
+                entry.resource.value.size,
+              )
             : entry,
         ),
       };

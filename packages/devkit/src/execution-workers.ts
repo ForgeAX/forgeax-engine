@@ -23,11 +23,10 @@ export function executionWorkers(value: unknown): ExecutionWorkersOptions {
       ([key, policy]) =>
         !Object.hasOwn(workerProperties, key) || (policy !== 'auto' && typeof policy !== 'boolean'),
     )
-  ) {
+  )
     throw new TypeError(
       'workers requires an object with engine, render and kernels policies: auto, true or false',
     );
-  }
   return value as ExecutionWorkersOptions;
 }
 

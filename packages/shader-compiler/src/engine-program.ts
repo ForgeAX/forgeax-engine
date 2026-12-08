@@ -27,13 +27,13 @@ import {
 import { type CompileResult, shaderImportClosure } from './compile.js';
 import { projectShaderConditionals } from './conditionals.js';
 import { ShaderError } from './errors.js';
-import { prepareStandardSource } from './material/compose.js';
+import { lowerStandardSource } from './material/compose.js';
 import {
   generateParameterModule,
   materialVertexInputs,
   templateResourceNames,
 } from './material/cook.js';
-import { engineMaterialGBuffer } from './material/gbuffer-contract.js';
+import { engineMaterialGBuffer } from './material/engine-material-contract.js';
 import {
   lowerStandardPhysicalBindings,
   standardMaterialDefines,
@@ -60,7 +60,7 @@ export interface PreparedEngineShaderSource {
   readonly imports: Readonly<Record<string, string>>;
 }
 
-export { engineMaterialForwardFog } from './material/forward-fog-contract.js';
+export { engineMaterialForwardFog } from './material/engine-material-contract.js';
 
 // The built-in MSDF material has a compact numeric UBO followed by three
 // sampler/texture pairs. Keep this schema beside the engine shader manifest
@@ -158,6 +158,7 @@ function engineSurfaceImports(
   imports: Readonly<Record<string, string>>,
   fallbackImports: Readonly<Record<string, string>>,
 ): Record<string, string> {
+  if (imports === fallbackImports) return imports;
   const surfaceImports = { ...imports };
   for (const moduleId of engineSurfaceImportIds(file)) {
     const source = fallbackImports[moduleId];
@@ -168,7 +169,7 @@ function engineSurfaceImports(
   // Slot lowering adds imports that the template's lexical closure cannot see.
   const surfaceSource =
     file.surfaceModule === undefined ? undefined : surfaceImports[file.surfaceModule];
-  if (surfaceSource !== undefined && imports !== fallbackImports) {
+  if (surfaceSource !== undefined) {
     for (const [moduleId, source] of Object.entries(
       shaderImportClosure(surfaceSource, fallbackImports),
     )) {
@@ -228,7 +229,7 @@ export function prepareEngineShaderSource(
     );
   }
   const surfaceImports = engineSurfaceImports(file, imports, fallbackImports);
-  const composed = prepareStandardSource({
+  const composed = lowerStandardSource({
     material: file.reservedIdentifier ?? templateModule,
     pass: 'Forward',
     templateModule,
@@ -323,21 +324,25 @@ function activeImportModuleIds(source: string, defines: Readonly<Record<string, 
   return projectedImportModuleIds(importDirectives(source), defines);
 }
 
+function prepareImportDirectives(source: string) {
+  const directives = importDirectives(source);
+  const conditions = directives.match(/#if[^\n]*/g)?.join(' ');
+  const tokens = [...new Set(conditions?.match(/\w+/g) ?? [])];
+  return { directives, tokens, projections: new Map<string, Set<string>>() };
+}
+
 // One cache per template owner. Only raw source strings already owned by
 // the template enter this cache. Transformed variant sources remain transient.
 export function prepareEngineShaderImportScanner(imports: Readonly<Record<string, string>>) {
-  const sources = new Map(
-    Object.values(imports).map((source) => {
-      const directives = importDirectives(source);
-      // Include every directive token. Conditional projection can only read
-      // defines whose names appear here, including opaque nested conditions.
-      const tokens = [...new Set(directives.match(/\w+/g) ?? [])];
-      return [source, { directives, tokens, projections: new Map<string, Set<string>>() }];
-    }),
-  );
+  const sources = new Map<string, ReturnType<typeof prepareImportDirectives> | undefined>();
+  for (const source of Object.values(imports)) sources.set(source, undefined);
   return (source: string, defines: Readonly<Record<string, boolean>>) => {
-    const entry = sources.get(source);
-    if (entry === undefined) return activeImportModuleIds(source, defines);
+    let entry = sources.get(source);
+    if (entry === undefined) {
+      if (!sources.has(source)) return activeImportModuleIds(source, defines);
+      entry = prepareImportDirectives(source);
+      sources.set(source, entry);
+    }
     const key = entry.tokens
       .map((token) => {
         const value = defines[token];
@@ -369,19 +374,13 @@ export function filterImportsByDefines(
   // ibl_sampling.wgsl, not in the entry source — skipping this BFS would
   // drop ibl_shared and cause naga_oil compose failure.
   const activeModules = new Set(activeDirectModules);
-  const queue = [...activeDirectModules];
-  while (queue.length > 0) {
-    const cur = queue.shift();
-    if (cur === undefined) break;
+  for (const cur of activeModules) {
     const modSource = allImports[cur];
     if (modSource === undefined) continue;
     const childIds = readImports(modSource, defines);
     for (const childRawId of childIds) {
       const childId = resolveImportModuleId(childRawId, allImports);
-      if (childId !== undefined && !activeModules.has(childId)) {
-        activeModules.add(childId);
-        queue.push(childId);
-      }
+      if (childId !== undefined) activeModules.add(childId);
     }
   }
   const result: Record<string, string> = {};
@@ -512,6 +511,12 @@ export function engineShaderDefines(
     ...standardMaterialDefines(schema),
     ...authored,
     ...selection,
+    ...(identifier === 'forgeax::default-standard-pbr-skin' || identifier === 'forgeax::pbr-skin'
+      ? { SKINNING_ENABLED: true }
+      : {}),
+    ...(identifier === 'forgeax::sprite-lit' || identifier === 'forgeax_material::sprite-lit'
+      ? { SPRITE_LIT: true }
+      : {}),
     STANDARD_POSITION_ONLY_AVAILABLE: identifier === 'forgeax::default-standard-pbr',
     ...(selection.STORAGE_BUFFER_AVAILABLE === false ||
     (selection.PROJECTOR_AVAILABLE === false && selection.EXTENDED_LIGHTING_AVAILABLE === false)

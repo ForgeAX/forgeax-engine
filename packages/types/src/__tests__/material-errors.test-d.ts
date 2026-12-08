@@ -34,6 +34,7 @@ const expectedCodes = [
   'material-surface-abi-mismatch',
   'material-surface-forbidden-interface',
   'material-parallax-contract-invalid',
+  'material-layer-unsupported',
 ] as const;
 
 declare const error: MaterialError;
@@ -94,6 +95,9 @@ function renderDiagnostic(error: MaterialError): string {
       return `${error.detail.material}:${error.detail.pass}:${error.detail.interface}`;
     case 'material-parallax-contract-invalid':
       return `${error.detail.material}:${error.detail.parameter}:${error.detail.field}`;
+    // The last member narrows here; a new code must still project its detail.
+    default:
+      return `${error.detail.material}:${error.detail.layer}:${error.detail.reason}`;
   }
 }
 

@@ -1,1 +1,1 @@
-export { audioClipKey, borrowAudioClip } from './clip-publication';
+export { audioClipKey, borrowAudioClip } from './assets/audio-decoder';

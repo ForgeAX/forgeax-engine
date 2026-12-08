@@ -1,12 +1,12 @@
 import { DEFAULT_STANDARD_PBR_PARAM_SCHEMA } from '@forgeax/engine-shader';
 import { type MaterialAsset, standardSurfaceParameters } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
-import { createMaterialPackCooker } from '../pack-cooker';
+import { cookForwardPass } from './standard-forward.fixture.js';
 
 it.each([
   'forgeax_material::standard',
   'forgeax::pbr-skin',
-])('cooks optional flat normals with clearcoat through every %s pass', async (module) => {
+])('cooks optional flat normals with clearcoat in the %s Forward shader', async (module) => {
   expect(DEFAULT_STANDARD_PBR_PARAM_SCHEMA.some((field) => field.name === 'flatShading')).toBe(
     false,
   );
@@ -20,8 +20,10 @@ it.each([
       { name: 'clearcoatNormalScale', type: 'f32', default: 1 },
     ]),
     passes: [{ name: 'forward', program: { module } }],
+    staticSwitches: { clearcoat: true },
     values: { flatShading: 1 },
   };
-  const cooked = await createMaterialPackCooker().cook({ guid: 'standard-flat', source });
-  expect(Object.keys(cooked.artifacts).length).toBeGreaterThan(0);
+  const pass = await cookForwardPass(source, module === 'forgeax::pbr-skin' ? 'skinned' : 'mesh');
+  expect(pass.compile.wgsl).toMatch(/\.vertexNormalWS = select\([^;]+\.flatShading != 0u/);
+  expect(pass.compile.wgsl).toContain('.clearcoat');
 }, 120_000);

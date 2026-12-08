@@ -1,7 +1,8 @@
 import { rhi } from '@forgeax/engine-rhi-null';
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it, vi } from 'vitest';
 import { MemberCandidates } from '../gpu-driven/batch-members';
 import type { GpuDrivenBatch, SubmissionPlan } from '../gpu-driven/batch-topology';
+import { mainLayerSuppression } from '../gpu-driven/camera-layer-suppression';
 import { ShadowChannelSlots } from '../gpu-driven/production-raster-shadow';
 import {
   projectShadowLayer,
@@ -10,9 +11,13 @@ import {
 } from '../gpu-driven/shadow-layer-projection';
 import type { SceneContentCursor } from '../gpu-scene-content-boxes';
 import { GpuSceneInputs } from '../gpu-scene-inputs';
+import type { CameraSnapshot } from '../render-contract';
+import { captureOnlyCameras } from '../render-system-projections';
+import { sceneSnapshot, setSceneRow } from '../scene/__tests__/scene-row-writes';
 import { FrameSet } from '../scene/frame-set';
 import type { RenderSceneSlot } from '../scene/render-scene-types';
 import { RowChangeLog } from '../scene/row-change-log';
+import { SceneSlots } from '../scene/scene-slots';
 
 const BATCHES = 4;
 const FLIPS = 8;
@@ -233,6 +238,129 @@ describe('incremental shadow layer projection', () => {
 });
 
 describe('caster channel membership', () => {
+  it('reads native caster and camera layer facts without opening a renderable snapshot', () => {
+    const slots = new SceneSlots();
+    for (const i of [0, 1]) {
+      setSceneRow(slots, i, {
+        slot: i,
+        generation: 0,
+        version: 0,
+        entityKey: i,
+        snapshot: {
+          ...sceneSnapshot(i, new Float32Array(16)),
+          shadowChannels: 1 << i,
+          renderLayers: 1 << i,
+        },
+      });
+    }
+    const frame = slots.capture();
+    const first = frame.slotAt(0);
+    const second = frame.slotAt(1);
+    assert(first && second);
+    const readFirst = vi.spyOn(first, 'snapshot', 'get');
+    const readSecond = vi.spyOn(second, 'snapshot', 'get');
+    const source = { slots: frame, slotAt: frame.slotAt, scene: { rowCapacity: 2 } };
+    const channels = new ShadowChannelSlots().select(2, source, {
+      contentCursor: { journal: new RowChangeLog(), position: 0 },
+      changedSlotsSince: () => undefined,
+    });
+    expect(channels.has(0)).toBe(false);
+    expect(channels.has(1)).toBe(true);
+    const mask = mainLayerSuppression(
+      source as Parameters<typeof mainLayerSuppression>[0],
+      { cullMask: 2 } as CameraSnapshot,
+      new Uint32Array([4]),
+    );
+    expect(mask).toEqual(new Uint32Array([5]));
+    expect(readFirst).not.toHaveBeenCalled();
+    expect(readSecond).not.toHaveBeenCalled();
+  });
+
+  it('indexes mainLayerSuppression by GPU primitiveIndex rather than raw scene slot', () => {
+    const slots = new SceneSlots();
+    setSceneRow(slots, 0, {
+      slot: 0,
+      generation: 0,
+      version: 0,
+      entityKey: 10,
+      snapshot: { ...sceneSnapshot(10, new Float32Array(16)), renderLayers: 1 },
+    });
+    setSceneRow(slots, 1, {
+      slot: 1,
+      generation: 0,
+      version: 0,
+      entityKey: 11,
+      snapshot: { ...sceneSnapshot(11, new Float32Array(16)), renderLayers: 2 },
+    });
+    const frame = slots.capture();
+    const mapping = new Map<number, number>([
+      [0, 3],
+      [1, 0],
+    ]);
+    const gpuScene = {
+      rowCapacity: 2,
+      rowAddressExtent: 4,
+      primitiveIndexForSlot: (slot: number) => mapping.get(slot),
+    };
+    const source = { slots: frame, slotAt: frame.slotAt, scene: gpuScene };
+    // Camera accepts layer 2 only -> slot 0 (primitiveIndex 3) must be suppressed, not bit 0.
+    const mask = mainLayerSuppression(
+      source as unknown as Parameters<typeof mainLayerSuppression>[0],
+      { cullMask: 2 } as CameraSnapshot,
+      undefined,
+    );
+    expect(mask).toEqual(new Uint32Array([1 << 3]));
+    // Growing rowAddressExtent invalidates the cached suppression bitmap.
+    gpuScene.rowAddressExtent = 64;
+    const resized = mainLayerSuppression(
+      source as unknown as Parameters<typeof mainLayerSuppression>[0],
+      { cullMask: 2 } as CameraSnapshot,
+      undefined,
+    );
+    expect(resized).toEqual(new Uint32Array([1 << 3, 0]));
+  });
+
+  it('preserves cullMask, orderOpaqueByLayer and clipping in captureOnlyCameras', () => {
+    const clipping = {
+      planes: [new Float32Array([0, 1, 0, 0])],
+    } as unknown as CameraSnapshot['clipping'];
+    const cam = {
+      position: new Float32Array([0, 0, 5]),
+      world: new Float32Array(16),
+      fov: 60,
+      aspect: 1,
+      near: 0.1,
+      far: 100,
+      projection: 'perspective',
+      orthoLeft: -1,
+      orthoRight: 1,
+      orthoBottom: -1,
+      orthoTop: 1,
+      tonemap: 'aces',
+      exposure: 1.5,
+      whitePoint: 1,
+      antialias: 'msaa',
+      bloom: 'on',
+      bloomThreshold: 0.8,
+      bloomIntensity: 1.2,
+      bloomSmoothWidth: 0.1,
+      bloomRadius: 0.5,
+      clearColor: new Float32Array([0, 0, 0, 1]),
+      cullMask: 0x80000000,
+      orderOpaqueByLayer: true,
+      clipping,
+      entityKey: 42,
+    } as unknown as CameraSnapshot;
+    const [captured] = captureOnlyCameras([cam], 42);
+    expect(captured).toBeDefined();
+    expect(captured?.cullMask).toBe(0x80000000);
+    expect(captured?.orderOpaqueByLayer).toBe(true);
+    expect(captured?.clipping).toBe(clipping);
+    expect(captured?.tonemap).toBe('none');
+    expect(captured?.bloom).toBe('off');
+    expect(captured?.antialias).toBe('none');
+  });
+
   it('enumerates scene slots once per mask and then follows the change journal', () => {
     const rows = new Map<number, RenderSceneSlot>();
     const row = (slot: number, shadowChannels: number) =>

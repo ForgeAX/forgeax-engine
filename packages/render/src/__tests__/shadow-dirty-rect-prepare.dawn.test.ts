@@ -283,6 +283,8 @@ function createShadowRig(
     device,
     buffer,
     layout: materialLayout,
+    viewLayout,
+    materialState: custom?.deps.pipelineState,
     view: group(viewLayout, 1),
     shaderModuleFactory,
     shared: {
@@ -311,7 +313,6 @@ function createShadowRig(
 /** Route the prepared fixture through the custom material's real assembly path. */
 function adoptCustomMaterial(fixture: ShadowFixture, custom: CustomMaterial): void {
   const { deps } = custom;
-  Object.assign(fixture.context.pipelineState, deps.pipelineState);
   Object.assign(fixture.context.runtime, deps.runtime);
   Object.assign(fixture.context, {
     world: deps.world,

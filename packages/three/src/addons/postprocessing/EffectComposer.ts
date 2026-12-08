@@ -1,12 +1,22 @@
-import { Vector2 } from 'three/src/Three.Core.js';
-import { invalidError, unsupportedError } from '../../compatibility-error';
+import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import type { Pass } from 'three/examples/jsm/postprocessing/Pass.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import {
+  HalfFloatType,
+  Mesh,
+  MeshBasicMaterial,
+  OrthographicCamera,
+  PlaneGeometry,
+  RenderTarget,
+  Vector2,
+  WebGLRenderTarget,
+} from 'three/src/Three.Core.js';
+import { invalidError, ThreeCompatibilityError, unsupportedError } from '../../compatibility-error';
 import { renderThreePostProcessing, type ThreePostProcessing } from '../../post-processing';
 import type { WebGPURenderer } from '../../renderer';
-import { GTAOPass } from './GTAOPass';
-import { OutputPass } from './OutputPass';
-import type { Pass } from './Pass';
-import { RenderPass } from './RenderPass';
-import { UnrealBloomPass } from './UnrealBloomPass';
 
 function aoSettings(pass: GTAOPass, surfaceWidth: number): ThreePostProcessing['ao'] {
   const { defines, uniforms } = pass.gtaoMaterial;
@@ -39,19 +49,76 @@ function validateAoPass(pass: GTAOPass, render: RenderPass): void {
     );
 }
 
-/** Run a supported Three addon sequence as a single Forgeax display frame. */
+function renderPassOverrides(pass: RenderPass): boolean {
+  return (
+    pass.overrideMaterial !== null ||
+    pass.clearColor !== null ||
+    pass.clearAlpha !== null ||
+    pass.clearDepth ||
+    !pass.clear
+  );
+}
+
+function unrealBloomSettings(pass: UnrealBloomPass): NonNullable<ThreePostProcessing['bloom']> {
+  return { intensity: pass.strength * 9, radius: pass.radius ?? 0, threshold: pass.threshold ?? 0 };
+}
+
+function nativePass(pass: Pass): boolean {
+  return pass instanceof GTAOPass || pass instanceof UnrealBloomPass || pass instanceof OutputPass;
+}
+
+class ComposerBuffers {
+  write: RenderTarget;
+  read: RenderTarget;
+  private readonly material = new MeshBasicMaterial({ fog: false });
+  readonly quad = new Mesh(new PlaneGeometry(2, 2), this.material);
+  readonly camera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+  constructor(width: number, height: number, supplied?: RenderTarget) {
+    this.write = supplied ?? new WebGLRenderTarget(width, height, { type: HalfFloatType });
+    this.read = this.write.clone();
+  }
+
+  setSize(width: number, height: number): void {
+    this.write.setSize(width, height);
+    this.read.setSize(width, height);
+  }
+
+  swap(): void {
+    [this.read, this.write] = [this.write, this.read];
+  }
+
+  present(): Mesh {
+    if (this.material.map !== this.read.texture) {
+      this.material.map = this.read.texture;
+      this.material.needsUpdate = true;
+    }
+    return this.quad;
+  }
+
+  dispose(): void {
+    this.write.dispose();
+    this.read.dispose();
+    this.material.dispose();
+    this.quad.geometry.dispose();
+  }
+}
+
 export class EffectComposer {
   readonly passes: Pass[] = [];
   renderToScreen = true;
   private readonly size: Vector2;
   private pixelRatio: number;
   private disposed = false;
+  private buffers: ComposerBuffers | undefined;
+  private time = 0;
 
   constructor(
     readonly renderer: WebGPURenderer,
-    renderTarget?: unknown,
+    private readonly renderTarget?: RenderTarget,
   ) {
-    if (renderTarget !== undefined) throw unsupportedError('EffectComposer supplied render target');
+    if (renderTarget !== undefined && !(renderTarget instanceof RenderTarget))
+      throw invalidError('EffectComposer render target');
     this.size = renderer.getSize(new Vector2());
     this.pixelRatio = renderer.getPixelRatio();
   }
@@ -60,9 +127,13 @@ export class EffectComposer {
     this.insertPass(pass, this.passes.length);
   }
 
+  private pixelExtent(extent: number): number {
+    return Math.max(1, Math.floor(extent * this.pixelRatio));
+  }
+
   insertPass(pass: Pass, index: number): void {
     this.passes.splice(index, 0, pass);
-    pass.setSize(this.size.x * this.pixelRatio, this.size.y * this.pixelRatio);
+    pass.setSize(this.pixelExtent(this.size.x), this.pixelExtent(this.size.y));
   }
 
   removePass(pass: Pass): void {
@@ -74,7 +145,10 @@ export class EffectComposer {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0)
       throw invalidError('EffectComposer.setSize');
     this.size.set(width, height);
-    for (const pass of this.passes) pass.setSize(width * this.pixelRatio, height * this.pixelRatio);
+    const pw = this.pixelExtent(width),
+      ph = this.pixelExtent(height);
+    this.buffers?.setSize(pw, ph);
+    for (const pass of this.passes) pass.setSize(pw, ph);
   }
 
   setPixelRatio(ratio: number): void {
@@ -84,52 +158,146 @@ export class EffectComposer {
   }
 
   dispose(): void {
-    // The renderer owns GPU targets. As in Three, callers dispose their own passes.
     this.disposed = true;
     this.passes.length = 0;
+    this.buffers?.dispose();
+    this.buffers = undefined;
   }
 
-  render(_deltaTime?: number): void {
+  get readBuffer(): RenderTarget {
+    return this.composerBuffers().read;
+  }
+
+  get writeBuffer(): RenderTarget {
+    return this.composerBuffers().write;
+  }
+
+  render(deltaTime?: number): void {
     if (this.disposed) throw invalidError('EffectComposer is disposed');
-    if (!this.renderToScreen) throw unsupportedError('EffectComposer offscreen output');
+    const now = typeof performance === 'undefined' ? 0 : performance.now() / 1000;
+    const delta = deltaTime ?? (this.time === 0 ? 0 : now - this.time);
+    this.time = now;
     const first = this.passes.findIndex((pass) => pass.enabled);
-    let last = this.passes.length - 1;
-    while (last > first && !this.passes[last]?.enabled) last--;
-    const scene = this.passes[first];
-    const output = this.passes[last];
-    if (!(scene instanceof RenderPass) || !(output instanceof OutputPass)) {
-      throw unsupportedError('EffectComposer requires an enabled RenderPass and final OutputPass');
+    if (first < 0) throw unsupportedError('EffectComposer requires an enabled pass');
+    for (const pass of this.passes) {
+      if (pass.enabled && pass instanceof ShaderPass) {
+        throw unsupportedError(
+          'EffectComposer GLSL ShaderPass is not supported; use TSL RenderPipeline',
+        );
+      }
     }
-    if (
-      scene.overrideMaterial !== null ||
-      scene.clearColor !== null ||
-      scene.clearAlpha !== null ||
-      scene.clearDepth ||
-      !scene.clear
+    if (!this.renderToScreen) {
+      this.runPasses(first, this.passes.length, delta);
+      return;
+    }
+    const last = this.passes.findIndex((pass) => pass.enabled && pass instanceof OutputPass);
+    const scene = this.passes[first];
+    if (scene === undefined || last < 0)
+      throw unsupportedError('EffectComposer requires an enabled scene pass and an OutputPass');
+    const native = scene instanceof RenderPass && !renderPassOverrides(scene) ? scene : undefined;
+    const { tail, post } = this.nativeTail(first, last, native);
+    if (native !== undefined && tail === first + 1) {
+      this.renderer[renderThreePostProcessing](native.scene, native.camera, post);
+      return;
+    }
+    if (last < tail) throw unsupportedError('EffectComposer OutputPass before a custom pass');
+    this.runPasses(first, tail, delta);
+    this.renderer[renderThreePostProcessing](
+      this.composerBuffers().present(),
+      this.composerBuffers().camera,
+      post,
+    );
+  }
+
+  private nativeTail(
+    first: number,
+    last: number,
+    scene: RenderPass | undefined,
+  ): { readonly tail: number; readonly post: ThreePostProcessing } {
+    const native = (pass: Pass) =>
+      nativePass(pass) && !(pass instanceof GTAOPass && scene === undefined);
+    let tail = this.passes.length;
+    while (
+      tail > first &&
+      (!this.passes[tail - 1]?.enabled || native(this.passes[tail - 1] as Pass))
     )
-      throw unsupportedError('EffectComposer RenderPass overrides');
+      tail--;
+    for (; tail <= last; tail++) {
+      try {
+        const post = this.collectPostProcessing(
+          tail === first + 1 ? scene : undefined,
+          tail - 1,
+          last,
+        );
+        return { tail, post };
+      } catch (error) {
+        if (!(error instanceof ThreeCompatibilityError) || tail === last) throw error;
+      }
+    }
+    return { tail, post: {} };
+  }
+
+  private composerBuffers(): ComposerBuffers {
+    this.buffers ??= new ComposerBuffers(
+      this.pixelExtent(this.size.x),
+      this.pixelExtent(this.size.y),
+      this.renderTarget,
+    );
+    return this.buffers;
+  }
+
+  private runPasses(from: number, to: number, delta: number): void {
+    const buffers = this.composerBuffers();
+    const { renderer } = this;
+    const target = renderer.getRenderTarget();
+    const { autoClear, autoClearColor, autoClearDepth, autoClearStencil } = renderer;
+    try {
+      for (let index = from; index < to; index++) {
+        const pass = this.passes[index];
+        if (!pass?.enabled) continue;
+        pass.renderToScreen = false;
+        pass.render(renderer as never, buffers.write as never, buffers.read as never, delta, false);
+        if (pass.needsSwap) buffers.swap();
+      }
+    } finally {
+      renderer.setRenderTarget(target);
+      Object.assign(renderer, { autoClear, autoClearColor, autoClearDepth, autoClearStencil });
+    }
+  }
+
+  private collectPostProcessing(
+    scene: RenderPass | undefined,
+    first: number,
+    last: number,
+  ): ThreePostProcessing {
     let ao: ThreePostProcessing['ao'];
     let bloom: ThreePostProcessing['bloom'];
-    for (let i = first + 1; i < last; i++) {
+    for (let i = first + 1; i < this.passes.length; i++) {
       const pass = this.passes[i];
-      if (!pass?.enabled) continue;
-      if (pass instanceof GTAOPass && ao === undefined && bloom === undefined) {
+      if (!pass?.enabled || i === last) continue;
+      if (pass instanceof ShaderPass) {
+        throw unsupportedError(
+          'EffectComposer GLSL ShaderPass is not supported; use TSL RenderPipeline',
+        );
+      }
+      if (
+        i < last &&
+        scene !== undefined &&
+        pass instanceof GTAOPass &&
+        ao === undefined &&
+        bloom === undefined
+      ) {
         validateAoPass(pass, scene);
         ao = aoSettings(pass, this.size.x * this.pixelRatio);
-      } else if (pass instanceof UnrealBloomPass && bloom === undefined) {
-        bloom = {
-          // Three r187 composites with 3 * strength; native Bloom uses intensity / 3.
-          intensity: pass.strength * 9,
-          radius: pass.radius ?? 0,
-          threshold: pass.threshold ?? 0,
-        };
+      } else if (i < last && pass instanceof UnrealBloomPass && bloom === undefined) {
+        bloom = unrealBloomSettings(pass);
       } else {
         throw unsupportedError(`EffectComposer pass or ordering: ${pass.constructor.name}`);
       }
     }
-    this.renderer[renderThreePostProcessing](scene.scene, scene.camera, {
+    return {
       ...(ao === undefined ? {} : { ao }),
       ...(bloom === undefined ? {} : { bloom }),
-    });
+    };
   }
 }

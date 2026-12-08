@@ -44,14 +44,12 @@ describe('Standard surface discard override', () => {
       /#if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true\s*#if LOD_DITHER == true\s*#if WATER_WAVES_AVAILABLE == true\s*applyLodCoverage\(in\.clip\.xy, bitcast<f32>\(in\.materialAddress\.w\)\);\s*#else\s*applyLodCoverage\(in\.clip\.xy, in\.lodFade\);\s*#endif\s*#endif\s*#endif/,
     );
     expect(body).not.toContain('applyViewClipping(');
-    const rejection = shader.slice(
-      shader.indexOf('fn standardSurfaceRejected('),
-      shader.indexOf('fn alphaTestSurface('),
+    expect(shader).toMatch(
+      /#if CLIPPING_PLANES == true\s*if \(viewClippingRejected\(standardPositionWS, false\)\) \{ discard; \}\s*#endif/,
     );
-    expect(rejection).toMatch(
-      /#if CLIPPING_PLANES == true\s*if \(viewClippingRejected\(standardPositionWS, false\)\) \{ return true; \}\s*#endif/,
+    expect(read('alpha-hash.wgsl')).toMatch(
+      /fn surfaceAlphaRejected\([^{]+\{\s*return threshold > 0\.0 && opacity <= threshold;\s*\}/,
     );
-    expect(rejection).not.toContain('discard;');
     expect(body).not.toContain('standardSurfaceDiscards');
     // Material-local clipping is a per-material fact and stays unconditional.
     expect(body).toMatch(/#ifdef MATERIAL_CLIPPING_AVAILABLE\s*applyLocalClipping\(/);
@@ -64,9 +62,8 @@ describe('Standard surface discard override', () => {
     const packedVelocity =
       'return encodeSceneVelocityRaster(materialTemporal(in), in.previousClip);';
     expect(temporal).toContain(packedVelocity);
-    const skin = read('default-standard-pbr-skin.wgsl');
-    expect(skin).toContain(packedVelocity);
-    expect(skin).not.toContain('standardSurfaceDiscards');
+    expect(shader).toContain('#ifdef SKINNING_ENABLED');
+    expect(shader).not.toContain('standardSurfaceDiscards');
   });
 
   it('rejects uncovered Water geometry in every Standard raster entry after Surface evaluation', () => {

@@ -16,8 +16,8 @@ import type {
   Texture,
 } from '@forgeax/engine-rhi';
 import type { Result } from '@forgeax/engine-types';
-import { err, ok } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugErrorFor } from './errors';
+import { ok } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugErrorFor } from './errors';
 import type { TextureLayout } from './texel-layout';
 
 // GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ = 8 | 1 = 9.
@@ -39,6 +39,61 @@ const COPY_DST_MAP_READ = 9;
  * @param texWidth - Texture width in pixels.
  * @param texHeight - Texture height in pixels.
  */
+export async function readbackSingleTextureSlice(
+  device: RhiDevice,
+  handleId: string,
+  texture: unknown,
+  width: number,
+  height: number,
+  opts: {
+    readonly bytesPerBlock: number;
+    readonly blockWidth?: number | undefined;
+    readonly blockHeight?: number | undefined;
+    readonly mipLevel?: number | undefined;
+    readonly baseArrayLayer?: number | undefined;
+    readonly aspect?: GPUTextureAspect | undefined;
+    readonly isCancelled?: (() => boolean) | undefined;
+  },
+): Promise<Result<Uint8Array, RhiDebugErrorFor<'readback-failed'>>> {
+  const blockWidth = opts.blockWidth ?? 1;
+  const blockHeight = opts.blockHeight ?? 1;
+  const totalBytes =
+    Math.ceil(width / blockWidth) * Math.ceil(height / blockHeight) * opts.bytesPerBlock;
+  const result = await readbackTexturePixelsBatch(
+    device,
+    [
+      {
+        handleId,
+        texture,
+        bytesPerBlock: opts.bytesPerBlock,
+        blockWidth,
+        blockHeight,
+        totalBytes,
+        ...(opts.aspect === undefined ? {} : { aspect: opts.aspect }),
+        slices: [
+          {
+            layer: opts.baseArrayLayer ?? 0,
+            mip: opts.mipLevel ?? 0,
+            width,
+            height,
+            byteOffset: 0,
+            byteLength: totalBytes,
+          },
+        ],
+      },
+    ],
+    opts.isCancelled === undefined ? {} : { isCancelled: opts.isCancelled },
+  );
+  if (!result.ok) return result;
+  const bytes = result.value.get(handleId);
+  if (bytes === undefined)
+    return debugFailure('readback-failed', {
+      stage: 'readback',
+      cause: 'texture readback returned no bytes',
+    });
+  return ok(new Uint8Array(bytes));
+}
+
 export async function readbackTexturePixels(
   device: RhiDevice,
   texture: unknown,
@@ -56,37 +111,16 @@ export async function readbackTexturePixels(
     aspect?: GPUTextureAspect;
   },
 ): Promise<Uint8Array> {
-  const bytesPerBlock = opts?.bytesPerBlock ?? opts?.bytesPerTexel ?? 4;
-  const blockWidth = opts?.blockWidth ?? 1;
-  const blockHeight = opts?.blockHeight ?? 1;
-  const totalBytes =
-    Math.ceil(texWidth / blockWidth) * Math.ceil(texHeight / blockHeight) * bytesPerBlock;
-  const result = await readbackTexturePixelsBatch(device, [
-    {
-      handleId: 'texture',
-      texture,
-      bytesPerBlock,
-      blockWidth,
-      blockHeight,
-      totalBytes,
-      ...(opts?.aspect === undefined ? {} : { aspect: opts.aspect }),
-      slices: [
-        {
-          layer: opts?.baseArrayLayer ?? 0,
-          mip: opts?.mipLevel ?? 0,
-          width: texWidth,
-          height: texHeight,
-          byteOffset: 0,
-          byteLength: totalBytes,
-        },
-      ],
-    },
-  ]);
+  const result = await readbackSingleTextureSlice(device, 'texture', texture, texWidth, texHeight, {
+    bytesPerBlock: opts?.bytesPerBlock ?? opts?.bytesPerTexel ?? 4,
+    blockWidth: opts?.blockWidth,
+    blockHeight: opts?.blockHeight,
+    mipLevel: opts?.mipLevel,
+    baseArrayLayer: opts?.baseArrayLayer,
+    aspect: opts?.aspect,
+  });
   if (!result.ok) throw new Error(result.error.detail.cause);
-  // A successful batch returns exactly one result per request.
-  const bytes = result.value.get('texture');
-  if (bytes === undefined) throw new Error('texture readback returned no bytes');
-  return new Uint8Array(bytes);
+  return result.value;
 }
 
 // ============================================================================
@@ -114,13 +148,11 @@ export async function readbackBufferBytes(
   // A successful batch returns exactly one result per request.
   const bytes = result.value.get('buffer');
   if (bytes === undefined)
-    return err(
-      createRhiDebugError('readback-failed', {
-        stage: 'readback',
-        phase: 'map',
-        cause: 'buffer readback returned no bytes',
-      }),
-    );
+    return debugFailure('readback-failed', {
+      stage: 'readback',
+      phase: 'map',
+      cause: 'buffer readback returned no bytes',
+    });
   return ok(bytes);
 }
 
@@ -244,13 +276,11 @@ async function readbackBatch(
   if (firstRequest === undefined) return ok(new Map());
 
   const fail = (handleId: string, phase: 'copy' | 'map', cause: string) =>
-    err(
-      createRhiDebugError('readback-failed', {
-        stage: 'readback',
-        phase,
-        cause: `${handleId}: ${cause}`,
-      }),
-    );
+    debugFailure('readback-failed', {
+      stage: 'readback',
+      phase,
+      cause: `${handleId}: ${cause}`,
+    });
   const staging: Array<{
     readonly handleId: string;
     readonly buffer: Buffer;

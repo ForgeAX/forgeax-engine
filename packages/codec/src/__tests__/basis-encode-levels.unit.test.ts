@@ -3,8 +3,10 @@ import { fileURLToPath } from 'node:url';
 import {
   ktx2ChannelLanes,
   parseKtx2,
+  registerNativeBasisTranscoder,
   selectTranscodeTarget,
   transcodeKtx2,
+  transcodeKtx2Packed,
 } from '@forgeax/engine-codec';
 import { basisEncode } from '@forgeax/engine-codec/encode';
 import { describe, expect, it } from 'vitest';
@@ -214,6 +216,36 @@ describe.skipIf(!pkgBuilt)('two-channel UASTC sources (BK-E1)', () => {
     }
     return px;
   }
+
+  it('projects the native RGBA mip chain into the same RG bytes as WASM', async () => {
+    const source = await basisEncode(rgPixels(), { ...options, channels: 'rg', mipGen: true });
+    if (!source.ok) throw new Error(source.error.code);
+    const parsed = parseKtx2(source.value);
+    if (!parsed.ok) throw new Error(parsed.error.code);
+    const rgba = await transcodeKtx2Packed(parsed.value, 'rgba8unorm');
+    const rg = await transcodeKtx2Packed(parsed.value, 'rg8unorm');
+    if (!rgba.ok || !rg.ok) throw new Error('failed to transcode the mip chain');
+    expect(rg.value.levels.length).toBeGreaterThan(1);
+    const storage = new Uint8Array(rgba.value.data.length + 16);
+    storage.set(rgba.value.data, 8);
+    registerNativeBasisTranscoder({
+      async transcodeKtx2Async(_source, format) {
+        expect(format).toBe('rgba8unorm');
+        return {
+          ...rgba.value,
+          format,
+          isSrgb: false,
+          hasAlpha: true,
+          data: storage.subarray(8, -8),
+        };
+      },
+    });
+    try {
+      expect(await transcodeKtx2Packed(parsed.value, 'rg8unorm')).toEqual(rg);
+    } finally {
+      registerNativeBasisTranscoder(undefined);
+    }
+  });
 
   it('marks the DFD RRRG, selects BC5 and transcodes X and Y', async () => {
     const pixels = rgPixels();

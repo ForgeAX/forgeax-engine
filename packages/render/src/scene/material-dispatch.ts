@@ -32,15 +32,28 @@ import {
 } from '../render-system-extract';
 import { sameMaterialCullingBounds } from '../standard-displacement-bounds';
 import { dispatchEntry } from './dispatch-entry';
-import { type FrameList, FrameListBase, ProjectionIterator } from './frame-list';
+import {
+  clampSliceIndex,
+  type FrameList,
+  FrameListBase,
+  getOrSet,
+  getOrSetWeak,
+  growTypedArray,
+  hasNativeMember,
+  normalizeIndex,
+  ProjectionIterator,
+  ReusableIterator,
+} from './frame-list';
 import {
   at,
   changes,
+  findNode,
   type Node,
   nodes,
   put,
   range,
   remove,
+  visitOrderedValues,
   visitUnorderedValues,
 } from './frame-tree';
 import type { MeshFrame, MeshGeometry } from './mesh-frame';
@@ -55,6 +68,7 @@ import {
   prepareMeshMaterialBindings,
   retainMeshMaterialBindings,
 } from './mesh-materials';
+import type { RowContent } from './row-contents';
 import { SceneSlotFrame } from './scene-slots';
 import {
   type Roster,
@@ -120,16 +134,11 @@ const BINDING_PAGE_SIZE = 64;
 const bindingPageId = (slot: number) => Math.floor(slot / BINDING_PAGE_SIZE);
 const bindingOffset = (slot: number) => (slot % BINDING_PAGE_SIZE) * 2;
 
-interface BindingPage {
-  data: Float64Array;
-  live: number;
-}
-
 class BindingColumns {
   groups: (BindingGroup | undefined)[] = [];
   flags = new Uint8Array(64);
   count = 0;
-  private readonly pages: (BindingPage | undefined)[] = [];
+  private readonly pages: ({ data: Float64Array; live: number } | undefined)[] = [];
   private readonly changedPages = new Set<number>();
   private root: Node<Float64Array> | undefined;
 
@@ -140,11 +149,7 @@ class BindingColumns {
     return this.pages[bindingPageId(slot)]?.data[bindingOffset(slot) + 1] ?? 0;
   }
   add(slot: number, entity: number, layer: number): void {
-    if (slot >= this.flags.length) {
-      const flags = new Uint8Array(2 ** Math.ceil(Math.log2(slot + 1)));
-      flags.set(this.flags);
-      this.flags = flags;
-    }
+    if (slot >= this.flags.length) this.flags = growTypedArray(this.flags, slot + 1);
     const id = bindingPageId(slot);
     let page = this.pages[id];
     if (page === undefined) {
@@ -184,24 +189,28 @@ class BindingColumns {
     return this.root;
   }
 }
+function uniqueMaterials(
+  source: Pick<RowContent, 'material' | 'materials'>,
+): readonly MaterialResource[] {
+  return [...new Set(source.materials.length === 0 ? [source.material] : source.materials)];
+}
+
 /** The binding group key; equal keys select the same held materials and members. */
 function materialBindingKey(
-  snapshot: RenderableSnapshot,
+  snapshot: RowContent,
   overrides = snapshot.materialOverrides === undefined
     ? undefined
     : captureMaterialOverrides(snapshot.materialOverrides),
-  direct = [...new Set(snapshot.materials.length === 0 ? [snapshot.material] : snapshot.materials)],
+  direct = uniqueMaterials(snapshot),
   geometry = meshMaterialGeometry(snapshot),
 ): string {
   const key =
     overrides === undefined || snapshot.assetHandle === undefined
       ? `${direct.some((resource) => resource.snapshot.sourceAssets !== undefined) ? `source:${0}:` : ''}direct:${direct.map(getOpaqueResourceIdentity).join(',')}`
       : `mesh:${0}:${snapshot.assetHandle}:${geometry}:${getOpaqueResourceIdentity(overrides)}`;
-  return residencyBindingKey(snapshot.residencyGroup, key);
-}
-
-function residencyBindingKey(group: RenderResidencyGroup | undefined, key: string): string {
-  return group === undefined ? key : `residency:${getOpaqueResourceIdentity(group)}:${key}`;
+  return snapshot.residencyGroup === undefined
+    ? key
+    : `residency:${getOpaqueResourceIdentity(snapshot.residencyGroup)}:${key}`;
 }
 
 function assertResidencySelection(
@@ -212,7 +221,7 @@ function assertResidencySelection(
 }
 
 /** An unreadable source takes the ordinary replacement path, which retires the old binding. */
-function tryMaterialBindingKey(snapshot: RenderableSnapshot): string | undefined {
+function tryMaterialBindingKey(snapshot: RowContent): string | undefined {
   try {
     return materialBindingKey(snapshot);
   } catch {
@@ -359,93 +368,81 @@ export function hasShadowPasses(material: AcceptedMaterial): boolean {
     : material.programs.shadow.length > 0;
 }
 
-interface MaterialDemandCounts {
-  readonly water: number;
-  readonly transmission: number;
-  readonly rough: number;
-  readonly backs: number;
-  readonly medium: number;
-  readonly unfogged: number;
-  readonly borrowed: number;
-  readonly foldableSprites: number;
-  readonly shadowPreparation: number;
-}
-const EMPTY_DEMAND: MaterialDemandCounts = {
-  water: 0,
-  transmission: 0,
-  rough: 0,
-  backs: 0,
-  medium: 0,
-  unfogged: 0,
-  borrowed: 0,
-  foldableSprites: 0,
-  shadowPreparation: 0,
-};
+const [
+  D_WATER,
+  D_TRANSMISSION,
+  D_ROUGH,
+  D_BACKS,
+  D_MEDIUM,
+  D_SUBSURFACE,
+  D_UNFOGGED,
+  D_BORROWED,
+  D_SPRITES,
+  D_SHADOW_PREP,
+  D_DIFFUSE_TRANSMISSION,
+] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
+const EMPTY_DEMAND: readonly number[] = Object.freeze([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
-function demandCounts(material: AcceptedMaterial | undefined): MaterialDemandCounts {
-  if (material === undefined) return EMPTY_DEMAND;
-  const snapshot = material.snapshot;
-  const owned = ownedMaterialValues(snapshot);
-  const transmission = matchesRecordMode(snapshot, 'transmission');
-  const roughness = snapshot.paramSnapshot?.roughness ?? snapshot.roughness;
-  return {
-    water: snapshot.surfaceModel === 'single-layer-water' ? material.bindings : 0,
-    transmission: transmission ? material.bindings : 0,
-    rough: transmission && typeof roughness === 'number' && roughness > 0 ? material.bindings : 0,
-    backs:
-      transmission && material.passes.some((pass) => pass.tags.LightMode === 'TransmissionBack')
-        ? material.bindings
-        : 0,
-    medium:
-      isMediumMaterial(snapshot) && snapshot.surfaceModel !== 'single-layer-water'
-        ? material.bindings
-        : 0,
-    unfogged:
-      snapshot.renderState?.fog === false && matchesRecordMode(snapshot, 'opaque-unfogged')
-        ? material.bindings
-        : 0,
-    borrowed: owned ? 0 : 1,
-    // Zero-binding accepted entries can still be consumed by actual Pass queries.
-    foldableSprites:
-      owned && snapshot.transparent === true && usesAcceptedSpriteGeometry(material) ? 1 : 0,
-    shadowPreparation:
-      owned &&
-      (material.programs === undefined
-        ? material.passes.some((pass) => shadowDispatchRequiresPreparation(snapshot, pass))
-        : material.programs.prepareShadow.length > 0)
-        ? 1
-        : 0,
+function needsShadowPrep(material: AcceptedMaterial): boolean {
+  return material.programs === undefined
+    ? material.passes.some((pass) => shadowDispatchRequiresPreparation(material.snapshot, pass))
+    : material.programs.prepareShadow.length > 0;
+}
+
+function addDemand(out: number[], material: AcceptedMaterial, sign: 1 | -1): void {
+  const { snapshot, bindings: count, passes } = material;
+  const bindings = count * sign;
+  const add = (index: number, delta: number) => {
+    out[index] = (out[index] as number) + delta;
   };
+  if (
+    (snapshot.staticSwitches?.subsurface || snapshot.staticSwitches?.preintegratedSkin) &&
+    snapshot.deferredPass !== false
+  )
+    add(D_SUBSURFACE, bindings);
+  const diffuseTransmission = deferredDiffuseTransmissionBindings(material);
+  if (diffuseTransmission > 0) add(D_DIFFUSE_TRANSMISSION, diffuseTransmission * sign);
+  if (snapshot.surfaceModel === 'single-layer-water') add(D_WATER, bindings);
+  else if (isMediumMaterial(snapshot)) add(D_MEDIUM, bindings);
+  if (matchesRecordMode(snapshot, 'transmission')) {
+    add(D_TRANSMISSION, bindings);
+    const roughness = snapshot.paramSnapshot?.roughness ?? snapshot.roughness;
+    if (typeof roughness === 'number' && roughness > 0) add(D_ROUGH, bindings);
+    if (passes.some((pass) => pass.tags.LightMode === 'TransmissionBack')) add(D_BACKS, bindings);
+  }
+  if (snapshot.renderState?.fog === false && matchesRecordMode(snapshot, 'opaque-unfogged'))
+    add(D_UNFOGGED, bindings);
+  if (!ownedMaterialValues(snapshot)) add(D_BORROWED, sign);
+  else {
+    if (snapshot.transparent === true && usesAcceptedSpriteGeometry(material)) add(D_SPRITES, sign);
+    if (needsShadowPrep(material)) add(D_SHADOW_PREP, sign);
+  }
+}
+
+/** Bindings of a G-buffer writer whose Two-Sided Foliage pixels need the custom-data word. */
+function deferredDiffuseTransmissionBindings(material: AcceptedMaterial): number {
+  const factor = material.snapshot.paramSnapshot?.diffuseTransmission;
+  return typeof factor === 'number' &&
+    factor > 0 &&
+    material.passes.some((pass) => pass.tags.LightMode === 'Deferred')
+    ? material.bindings
+    : 0;
 }
 
 function replaceDemand(
-  counts: MaterialDemandCounts,
+  counts: readonly number[],
   previous: AcceptedMaterial | undefined,
   next: AcceptedMaterial | undefined,
-): MaterialDemandCounts {
-  const old = demandCounts(previous);
-  const current = demandCounts(next);
-  return {
-    water: counts.water - old.water + current.water,
-    transmission: counts.transmission - old.transmission + current.transmission,
-    rough: counts.rough - old.rough + current.rough,
-    medium: counts.medium - old.medium + current.medium,
-    backs: counts.backs - old.backs + current.backs,
-    unfogged: counts.unfogged - old.unfogged + current.unfogged,
-    borrowed: counts.borrowed - old.borrowed + current.borrowed,
-    foldableSprites: counts.foldableSprites - old.foldableSprites + current.foldableSprites,
-    shadowPreparation: counts.shadowPreparation - old.shadowPreparation + current.shadowPreparation,
-  };
+): readonly number[] {
+  const out = counts.slice();
+  if (previous !== undefined) addDemand(out, previous, -1);
+  if (next !== undefined) addDemand(out, next, 1);
+  return out;
 }
 
 const passDefinitions = new WeakMap<MaterialSnapshot['passes'], string>();
 function passDefinition(passes: MaterialSnapshot['passes']): string {
-  let definition = passDefinitions.get(passes);
-  if (definition === undefined) {
-    definition = JSON.stringify(passes);
-    passDefinitions.set(passes, definition);
-  }
-  return definition;
+  return getOrSetWeak(passDefinitions, passes, () => JSON.stringify(passes));
 }
 
 function sameMaterialPasses(previous: MaterialSnapshot, next: MaterialSnapshot): boolean {
@@ -495,12 +492,6 @@ function mayReadSource(material: AcceptedMaterial | undefined): boolean {
   );
 }
 
-interface PublishedMaterialChanges {
-  /** Both frames share only the lane masks. Each owns references to its own pages. */
-  readonly masks: number[];
-  readonly pages: (MaterialPage | undefined)[];
-}
-
 /** Fixed shared material roots; capturing or adopting a version never copies bindings. */
 export class MaterialFrame {
   readonly #programRoot = true;
@@ -520,24 +511,27 @@ export class MaterialFrame {
     return frame.#cullRevision;
   }
 
-  private incoming?: PublishedMaterialChanges;
-  private outgoing?: PublishedMaterialChanges;
+  private incoming?: { readonly masks: number[]; readonly pages: (MaterialPage | undefined)[] };
+  private outgoing?: { readonly masks: number[]; readonly pages: (MaterialPage | undefined)[] };
 
   static provesNoShadowPreparation(frame: unknown): boolean {
-    return MaterialFrame.fixedProgramRoot(frame)?.counts.shadowPreparation === 0;
+    return MaterialFrame.fixedProgramRoot(frame)?.counts[D_SHADOW_PREP] === 0;
   }
 
   /** Native fixed program root; proxies and borrowed/custom read protocols stay observable. */
   static fixedProgramRoot(frame: unknown): MaterialFrame | undefined {
-    if (typeof frame !== 'object' || frame === null || !(#programRoot in frame)) return undefined;
     if (
-      Object.getPrototypeOf(frame) !== MaterialFrame.prototype ||
-      Object.hasOwn(frame, 'get') ||
-      Object.hasOwn(frame, 'hasBorrowedValues') ||
-      Object.getOwnPropertyDescriptor(MaterialFrame.prototype, 'get')?.value !==
-        MATERIAL_FRAME_GET ||
-      Object.getOwnPropertyDescriptor(MaterialFrame.prototype, 'hasBorrowedValues')?.get !==
-        MATERIAL_FRAME_BORROWED ||
+      typeof frame !== 'object' ||
+      frame === null ||
+      !(#programRoot in frame) ||
+      !hasNativeMember(frame, MaterialFrame.prototype, 'get', MATERIAL_FRAME_GET) ||
+      !hasNativeMember(
+        frame,
+        MaterialFrame.prototype,
+        'hasBorrowedValues',
+        MATERIAL_FRAME_BORROWED,
+        true,
+      ) ||
       frame.hasBorrowedValues
     )
       return undefined;
@@ -547,32 +541,39 @@ export class MaterialFrame {
   readonly transmissionDemand: import('../transmission/projection').TransmissionDemand;
   constructor(
     private readonly root: Node<MaterialBlock> | undefined,
-    private readonly counts: MaterialDemandCounts = EMPTY_DEMAND,
+    private readonly counts: readonly number[] = EMPTY_DEMAND,
     private readonly sourceReaders?: Node<MaterialResource>,
   ) {
     this.transmissionDemand = Object.freeze({
-      activeCount: counts.transmission,
-      needsRoughMips: counts.rough > 0,
-      ...(counts.backs > 0 ? { needsBackPass: true } : {}),
+      activeCount: counts[D_TRANSMISSION] as number,
+      needsRoughMips: (counts[D_ROUGH] as number) > 0,
+      ...((counts[D_BACKS] as number) > 0 ? { needsBackPass: true } : {}),
     });
   }
+  get hasColoredSubsurface(): boolean {
+    return (this.counts[D_SUBSURFACE] as number) > 0;
+  }
   get hasMedium(): boolean {
-    return this.counts.medium > 0;
+    return (this.counts[D_MEDIUM] as number) > 0;
   }
   get hasWater(): boolean {
-    return this.counts.water > 0;
+    return (this.counts[D_WATER] as number) > 0;
   }
   /** Accepted owned Sprite materials that can participate in folding. */
   get hasFoldableSprites(): boolean {
-    return this.counts.foldableSprites > 0;
+    return (this.counts[D_SPRITES] as number) > 0;
   }
   /** Raw snapshots cannot prove cross-capture reuse from value or program identity. */
   get hasBorrowedValues(): boolean {
-    return this.counts.borrowed > 0;
+    return (this.counts[D_BORROWED] as number) > 0;
   }
   /** An opaque material opts out of scene fog (`renderState.fog: false`). */
   get hasUnfoggedOpaque(): boolean {
-    return this.counts.unfogged > 0;
+    return (this.counts[D_UNFOGGED] as number) > 0;
+  }
+  /** A bound Deferred material transmits diffuse light (Two-Sided Foliage custom data). */
+  get hasDeferredDiffuseTransmission(): boolean {
+    return (this.counts[D_DIFFUSE_TRANSMISSION] as number) > 0;
   }
   /** Capture a newly generated view material at its producer, preserving this frame's root. */
   with(material: MaterialResource, bindings?: number, snapshot = material.snapshot): MaterialFrame {
@@ -636,29 +637,19 @@ export class MaterialFrame {
       return this;
     // A producer may spread an old leaf before replacing its snapshot or pass list.
     const programs = accepted.programs;
-    const next =
+    let next = accepted;
+    if (
       programs !== undefined &&
       (programs.snapshot !== accepted.snapshot || programs.passes !== accepted.passes)
-        ? {
-            resource: accepted.resource,
-            snapshot: accepted.snapshot,
-            passes: accepted.passes,
-            bindings,
-          }
-        : accepted.bindings === bindings
-          ? accepted
-          : { ...accepted, bindings };
+    ) {
+      const { programs: _dropped, ...rest } = accepted;
+      next = { ...rest, bindings };
+    } else if (accepted.bindings !== bindings) next = { ...accepted, bindings };
     return this.replaceMaterial(accepted.resource, previous, next);
   }
   without(material: MaterialResource): MaterialFrame {
     const previous = this.get(material);
     return previous === undefined ? this : this.replaceMaterial(material, previous, undefined);
-  }
-
-  private block(key: number): Node<MaterialBlock> | undefined {
-    let node = this.root;
-    while (node !== undefined && node.key !== key) node = key < node.key ? node.left : node.right;
-    return node;
   }
 
   private replaceMaterial(
@@ -668,7 +659,7 @@ export class MaterialFrame {
   ): MaterialFrame {
     const address = MaterialResource._frameAddress(material);
     const key = Math.floor(address / MATERIAL_BLOCK_WIDTH);
-    const block = this.block(key);
+    const block = findNode(this.root, key);
     const weight =
       (block?.weight ?? 0) + Number(next !== undefined) - Number(previous !== undefined);
     let root: Node<MaterialBlock> | undefined;
@@ -771,9 +762,7 @@ export class MaterialFrame {
         const submesh = selection.mesh.submeshes[selection.submeshIndices?.[index] ?? index];
         if (submesh === undefined) throw new Error('Direct draw has no selected submesh');
         resource = source.materials[submesh.materialSlot] ?? source.material;
-      } else {
-        resource = selection[index] as MaterialResource;
-      }
+      } else resource = selection[index] as MaterialResource;
       if (resource === first) continue;
       if (first === undefined) first = resource;
       else {
@@ -800,7 +789,7 @@ export class MaterialFrame {
 
   get(material: MaterialResource): AcceptedMaterial | undefined {
     const address = MaterialResource._frameAddress(material);
-    const pages = this.block(Math.floor(address / MATERIAL_BLOCK_WIDTH))?.value;
+    const pages = findNode(this.root, Math.floor(address / MATERIAL_BLOCK_WIDTH))?.value;
     return pages?.[Math.floor((address % MATERIAL_BLOCK_WIDTH) / MATERIAL_PAGE_WIDTH)]?.[
       address % MATERIAL_PAGE_WIDTH
     ];
@@ -895,10 +884,10 @@ function workSlots(work: Work, rank = 0): RosterCursor | MergedBindings {
 /** Walk the physical page values without retaining a flattened copy of the pass. */
 function visitWorkBindings(work: Work, visit: (slot: number) => void): void {
   if (work.groups.size === 1) {
-    for (const { value: page } of nodes(work.groups.value)) {
+    visitOrderedValues(work.groups.value, (page) => {
       const values = page.values;
       for (let i = 0; i < values.length; i++) visit(values[i] as number);
-    }
+    });
     return;
   }
   const merged = new MergedBindings(work);
@@ -1076,9 +1065,7 @@ class DispatchEntries {
     }
     page = this.current;
     this.previous = page;
-    this.current = undefined;
-    this.pass = undefined;
-    this.pages = undefined;
+    this.current = this.pass = this.pages = undefined;
     while (page !== undefined) {
       page.previous = page.used;
       page.used = 0;
@@ -1088,13 +1075,17 @@ class DispatchEntries {
     }
   }
 
-  /** An observed row already carries its rank for this particular issuing frame. */
-  rank(frame: FrameDispatch, pass: Pass, slot: number): number | undefined {
+  /** Read an already observed entry without extending its lifetime or issuing a new one. */
+  observed(frame: FrameDispatch, pass: Pass, slot: number): DispatchEntry | undefined {
     const page = this.pagesOf(pass)?.get(Math.floor(slot / 32));
     const lane = slot & 31;
     return page?.address === frame.address && (page.proven & (1 << lane)) !== 0
-      ? page.read(lane)?.renderableIndex
-      : frame.slots.indexOfSlot(slot);
+      ? page.read(lane)
+      : undefined;
+  }
+
+  rank(frame: FrameDispatch, pass: Pass, slot: number): number | undefined {
+    return this.observed(frame, pass, slot)?.renderableIndex ?? frame.slots.indexOfSlot(slot);
   }
 
   get(frame: FrameDispatch, pass: Pass, slot: number): DispatchEntry {
@@ -1111,23 +1102,17 @@ class DispatchEntries {
     ) {
       entry = frame.resolveEntry(pass, slot, entry);
       // Resolve can throw or re-enter through a foreign slot accessor. Publish only after it returns.
-      let pages = this.pagesOf(pass);
-      if (pages === undefined) {
-        pages = new Map();
-        this.pages = pages;
-        this.passes.set(pass, pages);
+      const pages = getOrSet(this.passes, pass, () => new Map<number, ObservedPassPage>());
+      this.pass = pass;
+      this.pages = pages;
+      const resolved = getOrSet(pages, id, () => new ObservedPassPage(pass, id));
+      if (resolved.address !== frame.address) {
+        resolved.address = frame.address;
+        resolved.proven = 0;
       }
-      page = pages.get(id);
-      if (page === undefined) {
-        page = new ObservedPassPage(pass, id);
-        pages.set(id, page);
-      }
-      if (page.address !== frame.address) {
-        page.address = frame.address;
-        page.proven = 0;
-      }
-      page.write(lane, entry);
-      page.proven |= bit;
+      resolved.write(lane, entry);
+      resolved.proven |= bit;
+      page = resolved;
     }
     if (page.used === 0) {
       page.currentNext = this.current;
@@ -1139,10 +1124,7 @@ class DispatchEntries {
 
   clear(): void {
     this.passes.clear();
-    this.current = undefined;
-    this.previous = undefined;
-    this.pass = undefined;
-    this.pages = undefined;
+    this.current = this.previous = this.pass = this.pages = undefined;
   }
 }
 
@@ -1152,7 +1134,7 @@ class FrameDispatch extends FrameListBase<DispatchEntry> {
   constructor(
     private readonly root: Node<Work> | undefined,
     readonly slots: SceneSlotFrame,
-    private readonly dispatchEntries: DispatchEntries,
+    readonly dispatchEntries: DispatchEntries,
     private readonly bindingRoot: Node<Float64Array> | undefined,
   ) {
     super();
@@ -1180,23 +1162,20 @@ class FrameDispatch extends FrameListBase<DispatchEntry> {
   private bindingPage(slot: number): Float64Array {
     const id = bindingPageId(slot);
     if (this.pageId !== id) {
-      let node = this.bindingRoot;
-      while (node !== undefined && node.key !== id) node = id < node.key ? node.left : node.right;
-      this.addresses = node?.value;
+      this.addresses = findNode(this.bindingRoot, id)?.value;
       this.pageId = id;
     }
-    const page = this.addresses;
-    if (page === undefined) throw new Error('Missing captured material binding page');
-    return page;
+    if (this.addresses === undefined) throw new Error('Missing captured material binding page');
+    return this.addresses;
   }
   /** Complete synchronous consumers need no cursor for each already captured Pass roster. */
   override forEach(consume: (value: DispatchEntry, index: number) => void): void {
     const iterator = this[Symbol.iterator];
+    let index = 0;
     if (iterator !== nativeDispatchIterator) {
-      forEachCustomDispatch(this, iterator, consume);
+      for (const value of { [Symbol.iterator]: () => iterator.call(this) }) consume(value, index++);
       return;
     }
-    let index = 0;
     let pass: Pass;
     const read = (slot: number) => consume(this.entry(pass, slot), index++);
     for (const { value: work } of nodes(this.root)) {
@@ -1224,11 +1203,27 @@ class FrameDispatch extends FrameListBase<DispatchEntry> {
     let fixed = true;
     let pass: Pass;
     let shadow = false;
+    let owned = false;
     const prior = previous?.dispatch;
-    const priorRanges = prior && isCulledDispatch(prior) ? prior.ranges : undefined;
-    const sameSource = priorRanges !== undefined && previous?.sourceDispatch === this;
+    const captured = prior !== undefined && isCulledDispatch(prior) ? prior : undefined;
+    const priorRanges = captured?.ranges;
+    const sameSource = captured !== undefined && previous?.sourceDispatch === this;
     let priorRange = 0;
     let priorOutput = 0;
+    // Matching ranks can borrow an existing observation. The previous view's
+    // membership may never have been expanded into objects.
+    const previousEntry = (index: number): DispatchEntry | undefined => {
+      if (captured === undefined || priorRanges === undefined) return undefined;
+      if (!sameSource) {
+        while (
+          priorRange < priorRanges.length &&
+          index >= (priorRanges[priorRange] as CulledPassRange).end
+        )
+          priorRange++;
+        if (priorRanges[priorRange]?.pass !== pass) return undefined;
+      }
+      return captured.observedAt(index);
+    };
     const visit = (slot: number) => {
       const sourceRank = slot < directLimit ? slot : this.memberRank(pass, slot);
       const rank = projectRank(sourceRank, shadow);
@@ -1239,62 +1234,60 @@ class FrameDispatch extends FrameListBase<DispatchEntry> {
       const oldIndex = sameSource && oldRank >= 0 ? priorOutput++ : output.length;
       if (rank < 0) return;
       if (rank === sourceRank) {
-        output.push(this.entry(pass, slot));
-        return;
-      }
-      // An unchanged input sequence identifies the prior draw exactly. Across
-      // publications also prove the Pass, source address, entity and layer.
-      let candidate: DispatchEntry | undefined;
-      if (rank === oldRank && prior !== undefined) {
-        if (sameSource) {
-          output.push(prior.at(oldIndex) as DispatchEntry);
+        const entry = owned
+          ? this.dispatchEntries.observed(this, pass, slot)
+          : this.entry(pass, slot);
+        if (entry !== undefined) {
+          output.push(entry);
           return;
         }
-        if (priorRanges !== undefined) {
-          while (
-            priorRange < priorRanges.length &&
-            oldIndex >= (priorRanges[priorRange] as CulledPassRange).end
-          )
-            priorRange++;
-          if (priorRanges[priorRange]?.pass === pass) candidate = prior.at(oldIndex);
-        }
+      }
+      const candidate = rank === oldRank ? previousEntry(oldIndex) : undefined;
+      if (sameSource && candidate !== undefined) {
+        output.push(candidate);
+        return;
       }
       const page = this.bindingPage(slot);
-      const at = bindingOffset(slot);
-      const entity = page[at] as number;
-      const layer = page[at + 1] as number;
-      if (
-        candidate?.renderableIndex === rank &&
-        candidate.entityIndex === entity &&
-        candidate.layer === layer
-      ) {
-        output.push(candidate);
-      } else if (pass[ownedShadowCoverage] === undefined) {
-        output.push(dispatchEntry(pass, entity, rank, layer));
-      } else {
-        if (binding?.page !== page || binding.pass !== pass) {
-          binding = { start: output.length, page, pass };
-          bindings.push(binding);
+      if (!owned || candidate !== undefined) {
+        const at = bindingOffset(slot);
+        const entity = page[at] as number;
+        const layer = page[at + 1] as number;
+        if (
+          candidate?.renderableIndex === rank &&
+          candidate.entityIndex === entity &&
+          candidate.layer === layer
+        ) {
+          output.push(candidate);
+          return;
         }
-        output.push(rank * BINDING_PAGE_SIZE + (slot % BINDING_PAGE_SIZE));
+        if (!owned) {
+          output.push(dispatchEntry(pass, entity, rank, layer));
+          return;
+        }
       }
+      if (binding?.page !== page || binding.pass !== pass) {
+        binding = { start: output.length, page, pass };
+        bindings.push(binding);
+      }
+      output.push(rank * BINDING_PAGE_SIZE + (slot % BINDING_PAGE_SIZE));
     };
-    for (const { value: work } of nodes(this.root)) {
+    visitOrderedValues(this.root, (work) => {
       pass = work.pass;
       shadow = pass.tags.LightMode === 'ShadowCaster';
+      const coverage = pass[ownedShadowCoverage];
+      owned = coverage !== undefined;
       const start = output.length;
       visitWorkBindings(work, visit);
-      if (output.length === start) continue;
+      if (output.length === start) return;
       ranges.push({ pass, resource: work.resource, end: output.length });
-      if (!fixed) continue;
-      const coverage = pass[ownedShadowCoverage];
+      if (!fixed) return;
       if (coverage === undefined) {
         fixed = false;
-        continue;
+        return;
       }
       programs.add(pass.materialShaderId);
       if (coverage !== 'empty' && shadowCoverage !== 'incompatible') shadowCoverage = coverage;
-    }
+    });
     return new CulledDispatch(
       output,
       bindings,
@@ -1306,30 +1299,32 @@ class FrameDispatch extends FrameListBase<DispatchEntry> {
 
   /** Membership consumers need each physical rank, independent of draw order. */
   visitPassRanks(lane: 'display' | 'shadow', visit: (index: number) => void): void {
+    this.walkPassRanks(lane, visit);
+  }
+
+  walkPassRanks(lane: 'display' | 'shadow', visit: (index: number) => void): void {
     const shadow = lane === 'shadow';
     const limit = SceneSlotFrame.directRankLimit(this.slots);
     let pass: Pass;
-    const visitPage = (page: RosterPage): void => {
+    let lastGroups: Node<Roster> | undefined;
+    const visitPage = (page: RosterPage) => {
       const slots = page.values;
       for (let i = 0; i < slots.length; i++) {
         const slot = slots[i] as number;
-        visit(limit !== undefined && slot < limit ? slot : this.memberRank(pass, slot));
+        visit(slot < (limit as number) ? slot : this.memberRank(pass, slot));
       }
     };
-    const visitRoster = (roster: Roster): void => visitUnorderedValues(roster, visitPage);
-    let lastGroups: Node<Roster> | undefined;
-    for (const { value: work } of nodes(this.root)) {
-      if ((work.pass.tags.LightMode === 'ShadowCaster') !== shadow) continue;
-      if (limit === undefined) {
-        // An authored indexed reader observes the original Pass and entity order.
-        visitWorkBindings(work, (slot) => visit(this.memberRank(work.pass, slot)));
-        continue;
-      }
-      if (work.groups === lastGroups) continue;
-      lastGroups = work.groups;
+    const visitRoster = (roster: Roster) => visitUnorderedValues(roster, visitPage);
+    visitOrderedValues(this.root, (work) => {
+      if ((work.pass.tags.LightMode === 'ShadowCaster') !== shadow) return;
       pass = work.pass;
-      visitUnorderedValues(work.groups, visitRoster);
-    }
+      if (limit === undefined)
+        visitWorkBindings(work, (slot) => visit(this.memberRank(pass, slot)));
+      else if (work.groups !== lastGroups) {
+        lastGroups = work.groups;
+        visitUnorderedValues(work.groups, visitRoster);
+      }
+    });
   }
 
   private memberRank(pass: Pass, slot: number): number {
@@ -1339,23 +1334,22 @@ class FrameDispatch extends FrameListBase<DispatchEntry> {
   }
 
   somePass(matches: (pass: MaterialDispatchPass, material: MaterialResource) => boolean): boolean {
-    for (const { value } of nodes(this.root))
-      if (value.groups.count > 0 && matches(value.pass, value.resource)) return true;
-    return false;
+    return visitOrderedValues(
+      this.root,
+      ({ groups, pass, resource }) => groups.count > 0 && matches(pass, resource),
+    );
   }
 
   visitCasterMaterials(visit: (material: MaterialResource) => void): void {
-    for (const { value: work } of nodes(this.root))
+    visitOrderedValues(this.root, (work) => {
       if (work.pass.tags.LightMode === 'ShadowCaster' && work.groups.count > 0)
         visit(work.resource);
+    });
   }
 
   /** Pass-level work without visiting members; a pass fact classifies all of its entries. */
   *passWork(): Generator<DispatchPassWork> {
     for (const { value: work } of nodes(this.root)) yield this.passWorkOf(work);
-  }
-  get lineage(): object {
-    return this.dispatchEntries;
   }
   private passWorkOf(work: Work): DispatchPassWork {
     const dispatch = this;
@@ -1404,27 +1398,19 @@ class FrameDispatch extends FrameListBase<DispatchEntry> {
     return rank;
   }
   at(index: number): DispatchEntry | undefined {
-    index = Math.trunc(index) || 0;
-    if (index < 0) index += this.length;
-    if (index < 0 || index >= this.length) return undefined;
-    const work = at(this.root, index);
+    const i = normalizeIndex(index, this.length);
+    if (i < 0) return undefined;
+    const work = at(this.root, i);
     if (work === undefined) return undefined;
     const current = work.node.value;
-    if (current.groups.size === 1) {
-      const row = at(current.groups.value, work.offset);
-      const slot = row?.node.value.values[row.offset];
-      return slot === undefined ? undefined : this.entry(current.pass, slot);
-    }
-    const slots = new MergedBindings(current, work.offset);
+    const slots = workSlots(current, work.offset);
     return slots.next() ? this.entry(current.pass, slots.value) : undefined;
   }
   override slice(start = 0, end = this.length): DispatchEntry[] {
-    start = Math.trunc(start) || 0;
-    end = Math.trunc(end) || 0;
-    start = start < 0 ? Math.max(0, this.length + start) : Math.min(start, this.length);
-    end = end < 0 ? Math.max(0, this.length + end) : Math.min(end, this.length);
+    const from = clampSliceIndex(start, this.length);
+    const to = clampSliceIndex(end, this.length);
     const result: DispatchEntry[] = [];
-    for (const { value, start: first, end: last } of range(this.root, start, end)) {
+    for (const { value, start: first, end: last } of range(this.root, from, to)) {
       const slots = workSlots(value, first);
       for (let i = first; i < last && slots.next(); i++)
         result.push(this.entry(value.pass, slots.value));
@@ -1449,12 +1435,11 @@ class GeneratedQueue extends FrameListBase<DispatchEntry> {
     this.length = base.length + added.length;
   }
   at(index: number): DispatchEntry | undefined {
-    index = Math.trunc(index) || 0;
-    if (index < 0) index += this.length;
-    if (index < 0 || index >= this.length) return undefined;
-    if (index < this.offset) return this.base.at(index);
-    if (index < this.offset + this.added.length) return this.added[index - this.offset];
-    return this.base.at(index - this.added.length);
+    const i = normalizeIndex(index, this.length);
+    if (i < 0) return undefined;
+    if (i < this.offset) return this.base.at(i);
+    if (i < this.offset + this.added.length) return this.added[i - this.offset];
+    return this.base.at(i - this.added.length);
   }
   *[Symbol.iterator](): IterableIterator<DispatchEntry> {
     let rank = 0;
@@ -1470,8 +1455,7 @@ class GeneratedQueue extends FrameListBase<DispatchEntry> {
 export function captureGeneratedQueueSource(base: DispatchList): DispatchList {
   return base instanceof FrameDispatch &&
     nativePassRoster(base) !== undefined &&
-    !Object.hasOwn(base, 'at') &&
-    Object.getOwnPropertyDescriptor(FrameDispatch.prototype, 'at')?.value === nativeDispatchAt
+    hasNativeMember(base, FrameDispatch.prototype, 'at', nativeDispatchAt)
     ? base
     : [...base];
 }
@@ -1504,7 +1488,10 @@ export function someCapturedMaterialPass(
     return list.somePass(matches);
   if (!isCulledDispatch(list)) return undefined;
   const { ranges } = list;
-  for (const { pass, resource } of ranges) if (matches(pass, resource)) return true;
+  for (let index = 0; index < ranges.length; index++) {
+    const { pass, resource } = ranges[index] as CulledPassRange;
+    if (matches(pass, resource)) return true;
+  }
   return false;
 }
 
@@ -1517,15 +1504,10 @@ export function capturedDispatchAddresses(list: DispatchList, slots: SceneSlotFr
 }
 
 function nativePassRoster(list: DispatchList): SceneSlotFrame | undefined {
-  if (
-    !(list instanceof FrameDispatch) ||
-    Object.getPrototypeOf(list) !== FrameDispatch.prototype ||
-    Object.hasOwn(list, Symbol.iterator) ||
-    Object.getOwnPropertyDescriptor(FrameDispatch.prototype, Symbol.iterator)?.value !==
-      nativeDispatchIterator
-  )
-    return undefined;
-  return list.slots;
+  return list instanceof FrameDispatch &&
+    hasNativeMember(list, FrameDispatch.prototype, Symbol.iterator, nativeDispatchIterator)
+    ? list.slots
+    : undefined;
 }
 
 interface CulledPassRange {
@@ -1534,15 +1516,39 @@ interface CulledPassRange {
   readonly end: number;
 }
 
-interface CulledViewDemand {
-  readonly programs: ReadonlySet<string>;
-  readonly shadow: ForwardShadowCoverage;
-}
-
 interface ViewBindingSpan {
   readonly start: number;
   readonly page: Float64Array;
   readonly pass: Pass;
+}
+
+class CulledDispatchIterator extends ReusableIterator<DispatchEntry> {
+  private index = 0;
+  private span = 0;
+  constructor(private view: CulledDispatch | undefined) {
+    super();
+  }
+  next(): IteratorResult<DispatchEntry> {
+    const view = this.view;
+    if (view === undefined || this.index >= view.length) return this.return();
+    const row = view.rows[this.index] as number | DispatchEntry;
+    let entry: DispatchEntry;
+    if (typeof row === 'number') {
+      const bindings = view.bindings;
+      while (
+        this.span + 1 < bindings.length &&
+        (bindings[this.span + 1] as ViewBindingSpan).start <= this.index
+      )
+        this.span++;
+      entry = view.issue(this.index, bindings[this.span] as ViewBindingSpan, row);
+    } else entry = row;
+    this.index++;
+    return this.yieldValue(entry);
+  }
+  override return(): IteratorResult<DispatchEntry> {
+    this.view = undefined;
+    return this.finish();
+  }
 }
 
 /** Pass classification and membership need only numeric view ranks. A public draw
@@ -1550,10 +1556,12 @@ interface ViewBindingSpan {
  * binding page. An in-flight view holds neither earlier views nor the source scene. */
 class CulledDispatch extends FrameListBase<DispatchEntry> {
   constructor(
-    private readonly rows: (number | DispatchEntry)[],
-    private readonly bindings: readonly ViewBindingSpan[],
+    readonly rows: (number | DispatchEntry)[],
+    readonly bindings: readonly ViewBindingSpan[],
     readonly ranges: readonly CulledPassRange[],
-    readonly demand: CulledViewDemand | undefined,
+    readonly demand:
+      | { readonly programs: ReadonlySet<string>; readonly shadow: ForwardShadowCoverage }
+      | undefined,
     readonly domain: symbol | undefined,
   ) {
     super();
@@ -1563,12 +1571,17 @@ class CulledDispatch extends FrameListBase<DispatchEntry> {
     return this.rows.length;
   }
 
+  observedAt(index: number): DispatchEntry | undefined {
+    const row = this.rows[index];
+    return typeof row === 'number' ? undefined : row;
+  }
+
   rankAt(index: number): number {
     const row = this.rows[index] as DispatchEntry | number;
     return typeof row === 'number' ? Math.floor(row / BINDING_PAGE_SIZE) : row.renderableIndex;
   }
 
-  private issue(index: number, span: ViewBindingSpan, address: number): DispatchEntry {
+  issue(index: number, span: ViewBindingSpan, address: number): DispatchEntry {
     const offset = (address % BINDING_PAGE_SIZE) * 2;
     const draw = dispatchEntry(
       span.pass,
@@ -1581,72 +1594,37 @@ class CulledDispatch extends FrameListBase<DispatchEntry> {
   }
 
   at(index: number): DispatchEntry | undefined {
-    index = Math.trunc(index) || 0;
-    if (index < 0) index += this.length;
-    const row = this.rows[index];
+    const i = normalizeIndex(index, this.length);
+    if (i < 0) return undefined;
+    const row = this.rows[i];
     if (typeof row !== 'number') return row;
-    let lo = 0;
-    let hi = this.bindings.length - 1;
+    let lo = 0,
+      hi = this.bindings.length - 1;
     while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
-      if ((this.bindings[mid] as ViewBindingSpan).start <= index) lo = mid;
+      if ((this.bindings[mid] as ViewBindingSpan).start <= i) lo = mid;
       else hi = mid - 1;
     }
-    return this.issue(index, this.bindings[lo] as ViewBindingSpan, row);
+    return this.issue(i, this.bindings[lo] as ViewBindingSpan, row);
   }
 
   [Symbol.iterator](): IterableIterator<DispatchEntry> {
-    let index = 0;
-    let span = 0;
-    const result: { done: boolean; value: DispatchEntry | undefined } = {
-      done: false,
-      value: undefined,
-    };
-    let view: CulledDispatch | undefined = this;
-    const close = (): IteratorResult<DispatchEntry> => {
-      view = undefined;
-      result.done = true;
-      result.value = undefined;
-      return result as IteratorResult<DispatchEntry>;
-    };
-    return {
-      [Symbol.iterator]() {
-        return this;
-      },
-      next: () => {
-        if (view === undefined || index >= view.length) return close();
-        const row = view.rows[index] as number | DispatchEntry;
-        if (typeof row === 'number') {
-          const bindings = view.bindings;
-          while (
-            span + 1 < bindings.length &&
-            (bindings[span + 1] as ViewBindingSpan).start <= index
-          )
-            span++;
-          result.value = view.issue(index, bindings[span] as ViewBindingSpan, row);
-        } else result.value = row;
-        index++;
-        return result as IteratorResult<DispatchEntry>;
-      },
-      return: close,
-    };
+    return new CulledDispatchIterator(this);
   }
 }
 
 const culledIterator = CulledDispatch.prototype[Symbol.iterator];
 
 /** Only detached pass declarations can publish demand with their projected membership. */
-export function culledViewDemand(list: Iterable<DispatchEntry>): CulledViewDemand | undefined {
-  return isCulledDispatch(list) ? list.demand : undefined;
+export function culledViewDemand(list: Iterable<DispatchEntry>) {
+  return nativeCulledSource(list)?.demand;
 }
 
 /** A caller-defined iterator owns its reads. */
 function isCulledDispatch(list: Iterable<DispatchEntry>): list is CulledDispatch {
   return (
     list instanceof CulledDispatch &&
-    Object.getPrototypeOf(list) === CulledDispatch.prototype &&
-    !Object.hasOwn(list, Symbol.iterator) &&
-    list[Symbol.iterator] === culledIterator
+    hasNativeMember(list, CulledDispatch.prototype, Symbol.iterator, culledIterator)
   );
 }
 
@@ -1690,19 +1668,16 @@ class OrderedCulledDraws extends FrameListBase<DispatchEntry> {
     return this.source.length;
   }
   at(index: number): DispatchEntry | undefined {
-    index = Math.trunc(index) || 0;
-    if (index < 0) index += this.length;
-    if (index < 0 || index >= this.length) return undefined;
+    const i = normalizeIndex(index, this.length);
+    if (i < 0) return undefined;
     let lo = 0,
       hi = this.moves.length / 2;
     while (lo < hi) {
-      const mid = Math.floor((lo + hi) / 2);
-      if ((this.moves[mid * 2] as number) < index) lo = mid + 1;
+      const mid = (lo + hi) >>> 1;
+      if ((this.moves[mid * 2] as number) < i) lo = mid + 1;
       else hi = mid;
     }
-    return this.source.at(
-      this.moves[lo * 2] === index ? (this.moves[lo * 2 + 1] as number) : index,
-    );
+    return this.source.at(this.moves[lo * 2] === i ? (this.moves[lo * 2 + 1] as number) : i);
   }
   [Symbol.iterator](): IterableIterator<DispatchEntry> {
     let cursor = 0;
@@ -1745,18 +1720,23 @@ export function orderMaterialDraws(
   return moves === undefined ? dispatch : Object.freeze(new OrderedCulledDraws(dispatch, moves));
 }
 
+/** Selection and demand can use the original membership of a native permutation. */
+function nativeCulledSource(list: Iterable<DispatchEntry>): CulledDispatch | undefined {
+  const source =
+    list instanceof OrderedCulledDraws &&
+    hasNativeMember(list, OrderedCulledDraws.prototype, Symbol.iterator, orderedIterator)
+      ? list.source
+      : list;
+  return isCulledDispatch(source) ? source : undefined;
+}
+
 /** Aggregate only the bindings that culling issued in this renderable address domain. */
 export function culledPassMembership(
   list: DispatchList,
   domain: symbol,
 ): Pick<CulledDispatch, 'ranges' | 'rankAt'> | undefined {
-  const source =
-    list instanceof OrderedCulledDraws &&
-    Object.getPrototypeOf(list) === OrderedCulledDraws.prototype &&
-    list[Symbol.iterator] === orderedIterator
-      ? list.source
-      : list;
-  return isCulledDispatch(source) && source.domain === domain ? source : undefined;
+  const source = nativeCulledSource(list);
+  return source?.domain === domain ? source : undefined;
 }
 
 export function visitCulledPassRanks(
@@ -1765,9 +1745,8 @@ export function visitCulledPassRanks(
   visit: (rank: number) => void,
 ): boolean {
   if (!isCulledDispatch(list)) return false;
-  const { ranges } = list;
   let start = 0;
-  for (const { pass, resource, end } of ranges) {
+  for (const { pass, resource, end } of list.ranges) {
     if (select(pass, resource)) for (let i = start; i < end; i++) visit(list.rankAt(i));
     start = end;
   }
@@ -1798,7 +1777,7 @@ export function writeCapturedCasterRanks(
   count: number,
 ): boolean {
   if (!(list instanceof FrameDispatch) || nativePassRoster(list) === undefined) return false;
-  list.visitPassRanks('shadow', (rank) => {
+  list.walkPassRanks('shadow', (rank) => {
     if (rank >= 0 && rank < count) {
       const word = rank >>> 5;
       words[word] = (words[word] ?? 0) | (1 << (rank & 31));
@@ -1807,29 +1786,15 @@ export function writeCapturedCasterRanks(
   return true;
 }
 
-/** Preserve a custom iterator's single lookup, receiver and IteratorClose. */
-function forEachCustomDispatch(
-  frame: FrameDispatch,
-  iterator: FrameDispatch[typeof Symbol.iterator],
-  consume: (value: DispatchEntry, index: number) => void,
-): void {
-  const values = { [Symbol.iterator]: () => iterator.call(frame) };
-  let index = 0;
-  for (const value of values) consume(value, index++);
-}
-
-class FrameDispatchIterator implements IterableIterator<DispatchEntry> {
+class FrameDispatchIterator extends ReusableIterator<DispatchEntry> {
   private works: IterableIterator<Node<Work>> | undefined;
   private pass: Pass | undefined;
   private slots: RosterCursor | MergedBindings | undefined;
-  private readonly result: { value: DispatchEntry | undefined; done: boolean } = {
-    value: undefined,
-    done: false,
-  };
   constructor(
     private frame: FrameDispatch | undefined,
     root: Node<Work> | undefined,
   ) {
+    super();
     this.works = nodes(root);
   }
   next(): IteratorResult<DispatchEntry> {
@@ -1842,24 +1807,17 @@ class FrameDispatchIterator implements IterableIterator<DispatchEntry> {
         this.pass = work.pass;
         this.slots = workSlots(work);
       }
-      this.result.value = (this.frame as FrameDispatch).entry(this.pass as Pass, this.slots.value);
-      return this.result as IteratorResult<DispatchEntry>;
+      return this.yieldValue(
+        (this.frame as FrameDispatch).entry(this.pass as Pass, this.slots.value),
+      );
     } catch (cause) {
       this.return();
       throw cause;
     }
   }
-  return(): IteratorResult<DispatchEntry> {
-    this.frame = undefined;
-    this.works = undefined;
-    this.slots = undefined;
-    this.pass = undefined;
-    this.result.value = undefined;
-    this.result.done = true;
-    return this.result as IteratorResult<DispatchEntry>;
-  }
-  [Symbol.iterator](): IterableIterator<DispatchEntry> {
-    return this;
+  override return(): IteratorResult<DispatchEntry> {
+    this.frame = this.works = this.slots = this.pass = undefined;
+    return this.finish();
   }
 }
 
@@ -1884,7 +1842,7 @@ export function dispatchPassWork(list: DispatchList):
         source: list.slots,
         work: list.passWork(),
         dispatch: list,
-        lineage: list.lineage,
+        lineage: list.dispatchEntries,
       }
     : undefined;
 }
@@ -1899,8 +1857,7 @@ export function visitCapturedCasterMaterials(
     return true;
   }
   if (!isCulledDispatch(list)) return false;
-  const { ranges } = list;
-  for (const { pass, resource } of ranges)
+  for (const { pass, resource } of list.ranges)
     if (pass.tags.LightMode === 'ShadowCaster') visit(resource);
   return true;
 }
@@ -1912,7 +1869,6 @@ type MaterialBinding = Pick<
 interface BindingGroup {
   readonly residencyGroup: RenderResidencyGroup | undefined;
   readonly source: MaterialBinding;
-  readonly worldId: number;
   readonly identity: number;
   readonly meshHandle: number | undefined;
   sourceHandles: ReadonlySet<number> | undefined;
@@ -1931,7 +1887,7 @@ interface BindingGroup {
   // Hidden preparation rows draw nothing but validate against the accepted
   // frame, so their effective (Mesh-default) materials must be resolved too.
   prepared: Roster | undefined;
-  /** Ascending joins not yet appended to each roster; see {@link stageJoin}. */
+  /** Ascending joins not yet appended to each roster; see {@link joinGroup}. */
   readonly staged: Record<GroupRoster, number[]>;
 }
 function attachGroup(
@@ -1939,12 +1895,7 @@ function attachGroup(
   key: number,
   group: BindingGroup,
 ): void {
-  let groups = index.get(key);
-  if (groups === undefined) {
-    groups = new Set();
-    index.set(key, groups);
-  }
-  groups.add(group);
+  getOrSet(index, key, () => new Set()).add(group);
 }
 
 function detachGroup(
@@ -1959,22 +1910,14 @@ function detachGroup(
 
 type GroupRoster = 'members' | 'ownCasters' | 'prepared';
 const GROUP_ROSTERS: readonly GroupRoster[] = ['members', 'ownCasters', 'prepared'];
-/**
- * Joins are staged and merged in bulk on the next read of the group, so bulk
- * admission fills roster pages once instead of copying one page per member.
- */
-function stageJoin(group: BindingGroup, roster: GroupRoster, identity: number, slot: number): void {
-  group.staged[roster].push(identity, slot);
-}
 function flushGroupRoster(group: BindingGroup, roster: GroupRoster): void {
   const pending = group.staged[roster];
   if (pending.length === 0) return;
   group[roster] = rosterMerge(group[roster], pending);
   pending.length = 0;
 }
-function flushGroup(group: BindingGroup): BindingGroup {
+function flushGroup(group: BindingGroup): void {
   for (const roster of GROUP_ROSTERS) flushGroupRoster(group, roster);
-  return group;
 }
 function joinGroup(group: BindingGroup, slot: number, flags: number, identity: number): void {
   if ((flags & VISIBLE) !== 0) {
@@ -1983,12 +1926,10 @@ function joinGroup(group: BindingGroup, slot: number, flags: number, identity: n
         flushGroupRoster(group, 'members');
         group.ownCasters = group.members;
       }
-    } else if (group.nonCasters > 0) {
-      stageJoin(group, 'ownCasters', identity, slot);
-    }
-    stageJoin(group, 'members', identity, slot);
+    } else if (group.nonCasters > 0) group.staged.ownCasters.push(identity, slot);
+    group.staged.members.push(identity, slot);
   }
-  if ((flags & PREPARED) !== 0) stageJoin(group, 'prepared', identity, slot);
+  if ((flags & PREPARED) !== 0) group.staged.prepared.push(identity, slot);
 }
 function leaveGroup(group: BindingGroup, flags: number, identity: number): void {
   flushGroup(group);
@@ -2002,29 +1943,15 @@ function leaveGroup(group: BindingGroup, flags: number, identity: number): void 
   }
   if ((flags & PREPARED) !== 0) group.prepared = rosterRemove(group.prepared, identity);
 }
-function groupCasters(group: BindingGroup): Roster | undefined {
-  flushGroup(group);
-  return group.nonCasters === 0 ? group.members : group.ownCasters;
-}
-/** Draw members or pipeline preparation both need the group's effective materials. */
-function groupHasDemand(group: BindingGroup): boolean {
-  flushGroup(group);
-  return group.members !== undefined || group.prepared !== undefined;
-}
-function addRoot(
-  roots: Node<Roster> | undefined,
-  members: Roster | undefined,
-  identity: number,
-): Node<Roster> | undefined {
-  return members === undefined ? roots : put(roots, members, 0, identity, members.count);
-}
 function addGroupWork(value: QueryWork, group: BindingGroup): QueryWork {
   flushGroup(group);
+  const putRoot = (roots: Node<Roster> | undefined, members: Roster | undefined) =>
+    members === undefined ? roots : put(roots, members, 0, group.identity, members.count);
   return {
     ...value,
-    members: addRoot(value.members, group.members, group.identity),
-    casters: addRoot(value.casters, groupCasters(group), group.identity),
-    prepared: addRoot(value.prepared, group.prepared, group.identity),
+    members: putRoot(value.members, group.members),
+    casters: putRoot(value.casters, group.nonCasters === 0 ? group.members : group.ownCasters),
+    prepared: putRoot(value.prepared, group.prepared),
   };
 }
 function removeGroupWork(value: QueryWork, identity: number): QueryWork {
@@ -2035,15 +1962,35 @@ function removeGroupWork(value: QueryWork, identity: number): QueryWork {
     prepared: remove(value.prepared, 0, identity),
   };
 }
-function workIsEmpty(value: QueryWork): boolean {
-  return value.members === undefined && value.casters === undefined && value.prepared === undefined;
-}
 const EMPTY_WORK: QueryWork = Object.freeze({
   members: undefined,
   casters: undefined,
   prepared: undefined,
   passes: [],
 });
+
+function insertResourceWork(
+  root: Node<Work> | undefined,
+  resource: MaterialResource,
+  value: QueryWork,
+  materials: MaterialFrame,
+): { root: Node<Work> | undefined; materials: MaterialFrame; passes: readonly Pass[] } {
+  const accepted = materials.get(resource);
+  if (accepted === undefined) throw new Error('Pass query has no accepted material');
+  materials = materials.withAccepted(accepted, value.members?.count ?? 0);
+  for (const pass of accepted.passes) {
+    const members = pass.tags.LightMode === 'ShadowCaster' ? value.casters : value.members;
+    if (members !== undefined)
+      root = put(
+        root,
+        { pass, resource, groups: members },
+        pass.queue,
+        getOpaqueResourceIdentity(pass),
+        members.count,
+      );
+  }
+  return { root, materials, passes: accepted.passes };
+}
 
 /** Rebuild only changed material Pass roots; existing issued roots remain immutable. */
 function projectAffectedMaterialWork(
@@ -2059,28 +2006,21 @@ function projectAffectedMaterialWork(
       root = remove(root, pass.queue, getOpaqueResourceIdentity(pass));
     const value = work.get(resource);
     if (value === undefined) continue;
-    if (workIsEmpty(value)) {
+    if (
+      value.members === undefined &&
+      value.casters === undefined &&
+      value.prepared === undefined
+    ) {
       work.delete(resource);
       const source = sources.get(resource);
       materials =
         source === undefined ? materials.without(resource) : materials.withAccepted(source, 0);
       continue;
     }
-    const accepted = materials.get(resource);
-    if (accepted === undefined) throw new Error('Pass query has no accepted material');
-    materials = materials.withAccepted(accepted, value.members?.count ?? 0);
-    work.set(resource, { ...value, passes: accepted.passes });
-    for (const pass of accepted.passes) {
-      const members = pass.tags.LightMode === 'ShadowCaster' ? value.casters : value.members;
-      if (members !== undefined)
-        root = put(
-          root,
-          { pass, resource, groups: members },
-          pass.queue,
-          getOpaqueResourceIdentity(pass),
-          members.count,
-        );
-    }
+    const inserted = insertResourceWork(root, resource, value, materials);
+    root = inserted.root;
+    materials = inserted.materials;
+    work.set(resource, { ...value, passes: inserted.passes });
   }
   return { root, materials };
 }
@@ -2179,6 +2119,13 @@ class MaterialDemandProjection {
       if (!this.queryWork.has(resource)) this.dirtyPasses.delete(resource);
     this.previous = undefined;
   }
+  retireUnheld(resource: MaterialResource): void {
+    if (
+      this.materialFrame.get(resource)?.bindings === 0 &&
+      this.queryWork.get(resource)?.prepared === undefined
+    )
+      this.materialFrame = this.materialFrame.without(resource);
+  }
   clear(): void {
     this.invalidate();
     this.queryWork.clear();
@@ -2217,22 +2164,15 @@ export class MaterialDispatch {
   private readonly active = new MaterialDemandProjection('active', this.sourceMaterials);
   private resident: MaterialDemandProjection | undefined;
 
-  private select(
-    projection: MaterialDemandProjection,
-    selection: RenderResidencySelection | undefined,
-  ): void {
-    if (projection.selection !== selection) projection.invalidate();
-  }
-
   private hasDemand(group: BindingGroup, selection: RenderResidencySelection | undefined): boolean {
     if (group.residencyGroup !== undefined && selection === undefined)
       throw new Error('Grouped material demand requires its owning residency selection');
-    return (
-      (selection === undefined || selection.includes(group.residencyGroup)) && groupHasDemand(group)
-    );
+    if (selection !== undefined && !selection.includes(group.residencyGroup)) return false;
+    flushGroup(group);
+    return group.members !== undefined || group.prepared !== undefined;
   }
 
-  private invalidateQuery(): void {
+  invalidateQuery(): void {
     this.active.invalidate();
     this.resident?.invalidate();
   }
@@ -2314,10 +2254,7 @@ export class MaterialDispatch {
   /** Mesh topology changes reach the live binding expressions that consume that Mesh. */
   prepare(meshes: MeshFrame): void {
     this.assertSourceWritable();
-    const changed = (
-      before: import('./mesh-frame').MeshGeometry | undefined,
-      after: import('./mesh-frame').MeshGeometry | undefined,
-    ) => {
+    const changed = (before: MeshGeometry | undefined, after: MeshGeometry | undefined) => {
       const source = after ?? before;
       if (source === undefined) return;
       const groups = this.meshGroups.get(source.handle);
@@ -2350,11 +2287,7 @@ export class MaterialDispatch {
     } else if (this.meshFrame !== meshes) meshes.changesSince(this.meshFrame, changed);
     this.meshFrame = meshes;
     for (const resource of this.unpublished)
-      if (!this.holds.has(resource)) {
-        this.sourceMaterials = this.sourceMaterials.without(resource);
-        this.retireUnheldMaterial(this.active, resource);
-        if (this.resident !== undefined) this.retireUnheldMaterial(this.resident, resource);
-      }
+      if (!this.holds.has(resource)) this.retireUnheld(resource);
     this.unpublished.clear();
   }
 
@@ -2430,82 +2363,80 @@ export class MaterialDispatch {
   }
 
   bind(slot: number, snapshot: RenderableSnapshot): void {
+    this.bindContent(slot, snapshot.entityKey, snapshot);
+  }
+
+  private createBindingGroup(
+    snapshot: RowContent,
+    inputs: BindingInputs,
+    accepted: MaterialFrame,
+  ): BindingGroup {
+    const { overrides, direct, geometry, key } = inputs;
+    const meshHandle = overrides === undefined ? undefined : snapshot.assetHandle;
+    const source: MaterialBinding = {
+      material: snapshot.material,
+      materials: direct,
+      materialBindingSources: snapshot.materialBindingSources,
+      ...(overrides === undefined ? {} : { materialOverrides: overrides }),
+    };
+    const held =
+      overrides === undefined || meshHandle === undefined
+        ? direct
+        : [...new Set(overrides.filter((value): value is MaterialResource => value !== undefined))];
+    for (const resource of held) this.adoptBinding(resource, accepted);
+    for (const resource of held) this.hold(resource);
+    const group: BindingGroup = {
+      residencyGroup: snapshot.residencyGroup,
+      source,
+      identity: getOpaqueResourceIdentity(source),
+      meshHandle,
+      sourceHandles: undefined,
+      held,
+      key,
+      geometry,
+      holders: 0,
+      members: undefined,
+      nonCasters: 0,
+      ownCasters: undefined,
+      prepared: undefined,
+      staged: { members: [], ownCasters: [], prepared: [] },
+    };
+    this.groups.set(key, group);
+    if (meshHandle !== undefined) {
+      attachGroup(this.meshGroups, meshHandle, group);
+      this.updateSourceHandles(group, this.meshFrame?.get(meshHandle));
+    }
+    return group;
+  }
+
+  /** Bind the Scene's authored material facts without projecting a pose. */
+  bindContent(slot: number, identity: number, snapshot: RowContent): void {
     this.assertSourceWritable();
     const columns = this.bindings;
     const current = columns.groups[slot];
-    const identity = snapshot.entityKey;
     const flags =
       (snapshot.authorVisible !== false ? VISIBLE : 0) |
       (snapshot.shadowCaster !== false ? CASTER : 0) |
       (snapshot.pipelinePreparation !== undefined ? PREPARED : 0);
-    if (current !== undefined) {
-      const group = current;
-      // Pose-only republication keeps every material and membership fact; the
-      // retained query root, ranks and dispatch entries stay valid.
-      if (
-        columns.entity(slot) === identity &&
-        columns.layer(slot) === (snapshot.layer ?? 0) &&
-        columns.flags[slot] === flags &&
-        group.key === tryMaterialBindingKey(snapshot)
-      ) {
-        for (const resource of group.held) this.adopt(resource);
-        return;
-      }
+    if (
+      current !== undefined &&
+      columns.entity(slot) === identity &&
+      columns.layer(slot) === (snapshot.layer ?? 0) &&
+      columns.flags[slot] === flags &&
+      current.key === tryMaterialBindingKey(snapshot)
+    ) {
+      // Pose-only republication keeps every material and membership fact.
+      for (const resource of current.held) this.adopt(resource);
+      return;
     }
     const accepted = this.active.materialFrame;
     this.remove(slot);
     // Re-admit only replacement inputs; retired member counts and unrelated old materials stay retired.
     try {
-      const { overrides, direct, geometry, key } = this.bindingInputs(snapshot);
-      let group = this.groups.get(key);
-      if (group === undefined) {
-        const createMaterialBindingGroup = (): BindingGroup => {
-          const meshHandle = overrides === undefined ? undefined : snapshot.assetHandle;
-          const source: MaterialBinding = {
-            material: snapshot.material,
-            materials: direct,
-            materialBindingSources: snapshot.materialBindingSources,
-            ...(overrides === undefined ? {} : { materialOverrides: overrides }),
-          };
-          const held =
-            overrides === undefined || meshHandle === undefined
-              ? direct
-              : [
-                  ...new Set(
-                    overrides.filter((value): value is MaterialResource => value !== undefined),
-                  ),
-                ];
-          for (const resource of held) this.adoptBinding(resource, accepted);
-          for (const resource of held) this.hold(resource);
-          const created: BindingGroup = {
-            residencyGroup: snapshot.residencyGroup,
-            source,
-            worldId: 0,
-            identity: getOpaqueResourceIdentity(source),
-            meshHandle,
-            sourceHandles: undefined,
-            held,
-            key,
-            geometry,
-            holders: 0,
-            members: undefined,
-            nonCasters: 0,
-            ownCasters: undefined,
-            prepared: undefined,
-            staged: { members: [], ownCasters: [], prepared: [] },
-          };
-          this.groups.set(key, created);
-          if (meshHandle !== undefined) {
-            attachGroup(this.meshGroups, meshHandle, created);
-            this.updateSourceHandles(created, this.meshFrame?.get(meshHandle));
-          }
-          return created;
-        };
-        group = createMaterialBindingGroup();
-      } else {
-        // Joining an existing group admits its current author overrides.
-        for (const resource of group.held) this.adoptBinding(resource, accepted);
-      }
+      const inputs = this.bindingInputs(snapshot);
+      let group = this.groups.get(inputs.key);
+      if (group === undefined) group = this.createBindingGroup(snapshot, inputs, accepted);
+      else for (const resource of group.held) this.adoptBinding(resource, accepted);
       group.holders++;
       columns.add(slot, identity, snapshot.layer ?? 0);
       columns.flags[slot] = flags;
@@ -2525,7 +2456,7 @@ export class MaterialDispatch {
    * template whose material fields are the same references; they reuse the
    * previous row's derivation instead of re-deriving the key.
    */
-  private bindingInputs(snapshot: RenderableSnapshot): BindingInputs {
+  private bindingInputs(snapshot: RowContent): BindingInputs {
     const recent = this.recentBinding;
     const geometry = meshMaterialGeometry(snapshot);
     // Element-wise: an admitted binding is captured, never borrowed.
@@ -2543,9 +2474,7 @@ export class MaterialDispatch {
       snapshot.materialOverrides === undefined
         ? undefined
         : captureMaterialOverrides(snapshot.materialOverrides);
-    const direct = [
-      ...new Set(snapshot.materials.length === 0 ? [snapshot.material] : snapshot.materials),
-    ];
+    const direct = uniqueMaterials(snapshot);
     const key = materialBindingKey(snapshot, overrides, direct, geometry);
     this.recentBinding = {
       residencyGroup: snapshot.residencyGroup,
@@ -2659,16 +2588,27 @@ export class MaterialDispatch {
         assertResidencySelection(selection, projection.phase);
       };
       validateInputs();
-      this.select(projection, selection);
+      if (projection.selection !== selection) projection.invalidate();
       if (meshes !== this.meshFrame)
         throw new Error('Pass query requires the current adopted MeshFrame');
-      if (
-        projection.queryDirty &&
-        !projection.fullQuery &&
-        this.queryIncrementally(projection, meshes, validateInputs, selection)
-      )
+      const revision = this.revision;
+      const sources = this.sourceMaterials;
+      const resolve = this.resolveMaterial;
+      const assertFence = () => {
+        if (
+          this.revision !== revision ||
+          this.sourceMaterials !== sources ||
+          this.meshFrame !== meshes ||
+          this.resolveMaterial !== resolve
+        )
+          throw new Error('Pass sources changed during material query');
+        validateInputs();
+      };
+      if (projection.queryDirty) {
+        if (projection.fullQuery) this.queryComplete(projection, meshes, assertFence, selection);
+        else this.queryIncrementally(projection, meshes, assertFence, selection);
         projection.queryDirty = false;
-      if (projection.queryDirty) this.queryComplete(projection, meshes, validateInputs, selection);
+      }
       // Entry addresses are slot ranks. Pose-only frames replace slot records but
       // keep the identity roster, so ranks and the projected work are unchanged.
       if (
@@ -2694,11 +2634,9 @@ export class MaterialDispatch {
   private queryComplete(
     projection: MaterialDemandProjection,
     meshes: MeshFrame | undefined,
-    validateInputs: () => void,
+    assertFence: () => void,
     selection: RenderResidencySelection | undefined,
   ): void {
-    const revision = this.revision;
-    const sources = this.sourceMaterials;
     const resolve = this.resolveMaterial;
     const pendingBindings: MeshMaterialBindingWrite[] = [];
     const work = new Map<MaterialResource, QueryWork>();
@@ -2717,42 +2655,33 @@ export class MaterialDispatch {
     }
     let root: Node<Work> | undefined;
     for (const [resource, value] of work) {
-      const accepted = materials.get(resource);
-      if (accepted === undefined) throw new Error('Pass query has no accepted material');
-      materials = materials.withAccepted(accepted, value.members?.count ?? 0);
-      value.passes = accepted.passes;
-      for (const pass of accepted.passes) {
-        const members = pass.tags.LightMode === 'ShadowCaster' ? value.casters : value.members;
-        if (members !== undefined)
-          root = put(
-            root,
-            { pass, resource, groups: members },
-            pass.queue,
-            getOpaqueResourceIdentity(pass),
-            members.count,
-          );
-      }
+      const inserted = insertResourceWork(root, resource, value, materials);
+      root = inserted.root;
+      materials = inserted.materials;
+      value.passes = inserted.passes;
     }
-    if (
-      this.revision !== revision ||
-      this.sourceMaterials !== sources ||
-      this.meshFrame !== meshes ||
-      this.resolveMaterial !== resolve
-    )
-      throw new Error('Pass sources changed during material query');
-    validateInputs();
-    for (const { contexts, geometry, value } of pendingBindings) contexts[geometry] = value;
-    projection.queryRoot = root;
-    projection.materialFrame = materials;
+    this.commitQueryFence(projection, root, materials, pendingBindings, assertFence);
     projection.queryWork = work;
     for (const groups of this.meshGroups.values())
       for (const group of groups)
         this.publishSourceSelection(projection, group, groupResources.get(group));
     projection.groupResources = groupResources;
+    projection.fullQuery = false;
+  }
+
+  private commitQueryFence(
+    projection: MaterialDemandProjection,
+    root: Node<Work> | undefined,
+    materials: MaterialFrame,
+    pendingBindings: readonly MeshMaterialBindingWrite[],
+    assertFence: () => void,
+  ): void {
+    assertFence();
+    for (const { contexts, geometry, value } of pendingBindings) contexts[geometry] = value;
+    projection.queryRoot = root;
+    projection.materialFrame = materials;
     projection.dirtyGroups.clear();
     projection.dirtyPasses.clear();
-    projection.fullQuery = false;
-    projection.queryDirty = false;
     projection.previous = undefined;
   }
 
@@ -2764,12 +2693,10 @@ export class MaterialDispatch {
   private queryIncrementally(
     projection: MaterialDemandProjection,
     meshes: MeshFrame | undefined,
-    validate?: () => void,
+    assertFence: () => void,
     selection?: RenderResidencySelection,
   ): boolean {
     const dirty = [...projection.dirtyGroups];
-    const revision = this.revision;
-    const sources = this.sourceMaterials;
     const resolve = this.resolveMaterial;
     const pendingBindings: MeshMaterialBindingWrite[] = [];
     // Stage only touched keys. Readers and a failed source fence keep observing the
@@ -2796,15 +2723,14 @@ export class MaterialDispatch {
       groupResources.set(group, resources);
       for (const resource of resources) {
         const value = work.get(resource) ?? projection.queryWork.get(resource);
-        if (value === undefined) {
+        if (value === undefined)
           materials = this.admit(projection, materials, resource, mesh, resolve);
-        } else if (
+        else if (
           mesh !== undefined &&
           resolve !== undefined &&
           materials.get(resource)?.snapshot !== resource.snapshot
-        ) {
+        )
           materials = materials.with(resource);
-        }
         if (!affected.has(resource)) affected.set(resource, value?.passes ?? []);
         work.set(resource, addGroupWork(value ?? EMPTY_WORK, group));
       }
@@ -2813,20 +2739,16 @@ export class MaterialDispatch {
       projection.queryRoot,
       work,
       materials,
-      sources,
+      this.sourceMaterials,
       affected,
     );
-    const root = updated.root;
-    materials = updated.materials;
-    if (
-      this.revision !== revision ||
-      this.sourceMaterials !== sources ||
-      this.meshFrame !== meshes ||
-      this.resolveMaterial !== resolve
-    )
-      throw new Error('Pass sources changed during material query');
-    validate?.();
-    for (const { contexts, geometry, value } of pendingBindings) contexts[geometry] = value;
+    this.commitQueryFence(
+      projection,
+      updated.root,
+      updated.materials,
+      pendingBindings,
+      assertFence,
+    );
     for (const resource of affected.keys()) {
       const value = work.get(resource);
       if (value === undefined) projection.queryWork.delete(resource);
@@ -2838,11 +2760,6 @@ export class MaterialDispatch {
       if (resources === undefined) projection.groupResources.delete(group);
       else projection.groupResources.set(group, resources);
     }
-    projection.queryRoot = root;
-    projection.materialFrame = materials;
-    projection.dirtyGroups.clear();
-    projection.dirtyPasses.clear();
-    projection.previous = undefined;
     return true;
   }
 
@@ -2860,11 +2777,7 @@ export class MaterialDispatch {
       resolve === undefined
         ? effectiveMeshMaterials(group.source, mesh, group.geometry)
         : prepareMeshMaterialBindings(group.source, mesh, group.geometry, resolve, pending);
-    // One binding can repeat a material in several authored slots.
-    const resources = [
-      ...new Set(effective.materials.length === 0 ? [effective.material] : effective.materials),
-    ];
-    return { mesh, resources };
+    return { mesh, resources: uniqueMaterials(effective) };
   }
 
   /** Admit a resource's accepted version; a resolved Mesh variant adopts its current bytes. */
@@ -2886,15 +2799,10 @@ export class MaterialDispatch {
     return this.revision;
   }
 
-  private retireUnheldMaterial(
-    projection: MaterialDemandProjection,
-    resource: MaterialResource,
-  ): void {
-    if (
-      projection.materialFrame.get(resource)?.bindings === 0 &&
-      projection.queryWork.get(resource)?.prepared === undefined
-    )
-      projection.materialFrame = projection.materialFrame.without(resource);
+  private retireUnheld(resource: MaterialResource): void {
+    this.sourceMaterials = this.sourceMaterials.without(resource);
+    this.active.retireUnheld(resource);
+    this.resident?.retireUnheld(resource);
   }
 
   private hold(resource: MaterialResource): void {
@@ -2908,8 +2816,6 @@ export class MaterialDispatch {
       return;
     }
     this.holds.delete(resource);
-    this.sourceMaterials = this.sourceMaterials.without(resource);
-    this.retireUnheldMaterial(this.active, resource);
-    if (this.resident !== undefined) this.retireUnheldMaterial(this.resident, resource);
+    this.retireUnheld(resource);
   }
 }

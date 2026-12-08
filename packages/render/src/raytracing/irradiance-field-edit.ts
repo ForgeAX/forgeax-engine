@@ -443,7 +443,8 @@ function writeProjections(
     writeCardLookupProjection(bytes, index, projection, instanceId, 1);
   });
   updateCardProjectionRows(cards.projections.bytes, run.first, bytes);
-  write(cards.projections, run.first * CARD_PROJECTION_BYTES, bytes);
+  rebuildCardOwnerIndex(cards.projections.bytes, cards.capture.allocatedTiles);
+  write(cards.projections, 0, cards.projections.bytes);
   return { first: run.first, end: run.first + run.count };
 }
 function removeProjections(cards: ProbeCardCapture, row: number) {

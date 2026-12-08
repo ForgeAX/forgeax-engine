@@ -1,6 +1,11 @@
 // Animation clip and graph contracts.
-import type { AnimationTargetIdValue } from './animation-target.js';
 import type { AssetHandle } from './asset-handle';
+
+declare const animationTargetIdBrand: unique symbol;
+
+export type AnimationTargetIdValue = string & {
+  readonly [animationTargetIdBrand]: true;
+};
 
 // === Skeleton / Skin / AnimationClip asset POD shapes (feat-20260523-skin-skeleton-animation M0) ===
 //

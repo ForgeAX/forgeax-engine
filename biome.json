@@ -102,6 +102,7 @@
   "overrides": [
     {
       "includes": [
+        "packages/modeling-kernel-wasm/src/generated/modeling-kernel-abi.d.ts",
         "packages/pack/src/generated/schema-validators.cjs",
         "packages/pack/src/generated/schema-validators.d.cts",
         "packages/profiler/src/generated/schema-validator.cjs",

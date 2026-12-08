@@ -2,8 +2,11 @@
 #import forgeax_view::common::{forwardScreenSurface}
 #import forgeax_cloud::layer::{viewLinearSampler}
 
+#ifdef TRANSMISSION_AVAILABLE
+#import forgeax_pbr::standard_lighting::{standardRefraction, standardTransmissionThickness, standardBeerAttenuation, sampleStandardTransmissionBackdrop}
+#endif
 #import forgeax_pbr::sky_sh_polynomial::{SkyShPolynomial}
-#import forgeax_material::texture_coordinates::{materialUvLinear}
+#import forgeax_material::texture_coordinates::{materialUvLinear, materialUvOffset}
 #import forgeax_view::common::{view, sampleMaterialTexture}
 #import forgeax_view::fog::{forward_fog_transmission}
 #import forgeax_pbr::brdf::{f_schlick}
@@ -243,7 +246,7 @@ fn transformedMaterialUv(transform : vec4<f32>, metadata : vec4<f32>, rotation :
   if (metadata.x >= 5.0) { source = in.uvFive; }
   if (metadata.x >= 6.0) { source = in.uvSix; }
   if (metadata.x >= 7.0) { source = in.uvSeven; }
-  return materialUvLinear(source, transform, rotation) + transform.xy;
+  return materialUvLinear(source, transform, rotation) + materialUvOffset(transform, rotation, view.fogHeightOpacity.w);
 }
 
 fn materialAlpha(baseSample : vec4<f32>) -> f32 {
@@ -451,24 +454,8 @@ fn evaluateStandardSurfaceWithNormalMode(
     0.0,
     1.0,
   );
-  let viewDot = finiteScalar(dot(n, v), 0.0);
-  let refractionFromInside = viewDot < 0.0;
-  let refractionNormal = select(n, -n, refractionFromInside);
-  let refractionEta = select(1.0 / safeIor, safeIor, refractionFromInside);
-  let incident = -v;
-  let refracted = refract(incident, refractionNormal, refractionEta);
-  let refractedLengthSquared = dot(refracted, refracted);
-  let viewCos = clamp(abs(viewDot), 0.0, 1.0);
-  let fresnel = clamp(f_schlick(viewCos, vec3<f32>(dielectricF0)).x, 0.0, 1.0);
-  // `refract` returns the zero vector for total internal reflection. Keep the
-  // reflection/IBL term above authoritative and remove transmission energy
-  // instead of sampling and adding a second reflected environment.
-  let transmittedEnergy = select(
-    0.0,
-    transmissionFactor * (1.0 - metallic) * (1.0 - fresnel),
-    refractedLengthSquared > 1e-6,
-  );
-  diffuseAlbedo = albedo * (1.0 - transmittedEnergy);
+  let ray = standardRefraction(n, v, finiteScalar(dot(n, v), 0.0), safeIor, dielectricF0, transmissionFactor, metallic);
+  diffuseAlbedo = albedo * (1.0 - ray.energy);
 #endif
   let coatRoughness = specularAntiAliasedRoughness(max(factors.clearcoatRoughness, 0.04), normalSpread);
   let coatAlpha = coatRoughness * coatRoughness;
@@ -512,7 +499,7 @@ fn evaluateStandardSurfaceWithNormalMode(
 #else
   let irradiance = skyIrradiance;
 #endif
-  let environment = evaluateStandardEnvironment(in.worldPos, n, v,
+  let environment = evaluateStandardEnvironment(in.worldPos, n, v, n,
     diffuseAlbedo, vec3<f32>(0.0), metallic, iblRoughness, f0,
     vec4<f32>(vec3<f32>(dielectricF0) * specularTint, 1.0), albedo,
     skylight, skylight.ambientIrradiance.xyz, irradiance, prefilterMap, prefilterSampler,
@@ -565,53 +552,9 @@ fn evaluateStandardSurfaceWithNormalMode(
     in.transmissionBasisSecond.w,
     in.ndc.w,
   );
-  let inverseCofactor0 = cross(localToWorld1, localToWorld2);
-  let inverseCofactor1 = cross(localToWorld2, localToWorld0);
-  let inverseCofactor2 = cross(localToWorld0, localToWorld1);
-  let localToWorldDet = dot(localToWorld0, inverseCofactor0);
-  let safeLocalToWorldDet = select(1.0, localToWorldDet, abs(localToWorldDet) >= 1e-6);
-  let worldToLocal0 = vec3<f32>(
-    inverseCofactor0.x,
-    inverseCofactor1.x,
-    inverseCofactor2.x,
-  ) / safeLocalToWorldDet;
-  let worldToLocal1 = vec3<f32>(
-    inverseCofactor0.y,
-    inverseCofactor1.y,
-    inverseCofactor2.y,
-  ) / safeLocalToWorldDet;
-  let worldToLocal2 = vec3<f32>(
-    inverseCofactor0.z,
-    inverseCofactor1.z,
-    inverseCofactor2.z,
-  ) / safeLocalToWorldDet;
-  let refractedLocal = normalize(
-    worldToLocal0 * refracted.x +
-      worldToLocal1 * refracted.y +
-      worldToLocal2 * refracted.z,
-  );
-  let worldRefractedDirection =
-    localToWorld0 * refractedLocal.x +
-    localToWorld1 * refractedLocal.y +
-    localToWorld2 * refractedLocal.z;
-  let worldThickness = max(
-    finiteScalar(material.thickness, 0.0) * length(worldRefractedDirection) *
-      finiteScalar(thicknessSample, 1.0),
-    0.0,
-  );
-  // Project the refracted ray's exit point instead of offsetting screen UVs by
-  // world-space direction deltas: world +Y is screen -V, and only a projection
-  // follows the camera orientation.
-  let refractedExitClip = view.worldViewProj * vec4<f32>(
-    in.worldPos + refracted * inverseSqrt(max(refractedLengthSquared, 1e-12)) * worldThickness,
-    1.0,
-  );
-  let refractedUv = refractedExitClip.xy / max(refractedExitClip.w, 1e-6) *
-    vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-  let guardBand = 0.02;
-  let insideGuardBand = refractedExitClip.w > 1e-6 &&
-    all(refractedUv >= vec2<f32>(guardBand)) &&
-    all(refractedUv <= vec2<f32>(1.0 - guardBand));
+  let worldThickness = standardTransmissionThickness(
+    mat3x3<f32>(localToWorld0, localToWorld1, localToWorld2), ray.direction,
+    finiteScalar(material.thickness, 0.0), finiteScalar(thicknessSample, 1.0));
 #if STORAGE_BUFFER_AVAILABLE == false
   // GLES 3.0 has textureSize but no textureQueryLevels. The backdrop owner
   // builds a complete chain whenever rough transmission needs mip sampling.
@@ -621,35 +564,16 @@ fn evaluateStandardSurfaceWithNormalMode(
   let backdropMipCount = textureNumLevels(transmissionBackdropTexture);
   let backdropMaxLod = max(f32(backdropMipCount) - 1.0, 0.0);
 #endif
-  let backdropLod = clamp(iblRoughness * iblRoughness * backdropMaxLod, 0.0, backdropMaxLod);
-  let unrefractedBackdrop = textureSampleLevel(
-    transmissionBackdropTexture,
-    transmissionBackdropSampler,
-    clamp(screenUv, vec2<f32>(0.0), vec2<f32>(1.0)),
-    backdropLod,
-  ).rgb;
-  var transmittedBackdrop = unrefractedBackdrop;
-  if (refractedLengthSquared > 1e-6 && insideGuardBand) {
-    transmittedBackdrop = textureSampleLevel(
-      transmissionBackdropTexture,
-      transmissionBackdropSampler,
-      clamp(refractedUv, vec2<f32>(0.0), vec2<f32>(1.0)),
-      backdropLod,
-    ).rgb;
-  }
+  let transmittedBackdrop = sampleStandardTransmissionBackdrop(transmissionBackdropTexture, transmissionBackdropSampler,
+    screenUv, in.worldPos, view.worldViewProj, ray, worldThickness, iblRoughness, backdropMaxLod);
   let safeAttenuationColor = clamp(
     finiteColor(material.attenuationColor, vec3<f32>(1.0)),
     vec3<f32>(0.0),
     vec3<f32>(1.0),
   );
   let safeAttenuationDistance = max(finiteScalar(material.attenuationDistance, 0.0), 0.0);
-  let attenuationExponent = worldThickness / max(safeAttenuationDistance, 1e-6);
-  let beerAttenuation = select(
-    vec3<f32>(1.0),
-    pow(safeAttenuationColor, vec3<f32>(attenuationExponent)),
-    safeAttenuationDistance > 1e-6 && worldThickness > 0.0,
-  );
-  transmittedCoefficient=transmittedEnergy*albedo*beerAttenuation;
+  let beerAttenuation = standardBeerAttenuation(safeAttenuationColor, safeAttenuationDistance, worldThickness);
+  transmittedCoefficient=ray.energy*albedo*beerAttenuation;
   transmittedContribution=finiteColor(transmittedBackdrop,vec3<f32>(0.0))*transmittedCoefficient;
   color+=transmittedContribution;
 #endif

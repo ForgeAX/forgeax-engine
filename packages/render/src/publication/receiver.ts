@@ -4,7 +4,6 @@ import {
   type AssetReader,
   assetDataBytes,
 } from '@forgeax/engine-assets-runtime/internal';
-import type { World } from '@forgeax/engine-ecs';
 import {
   deriveVertexCount,
   deriveVertexLayoutProjection,
@@ -24,11 +23,11 @@ import {
 import { isWaterMeshLayoutReceiptValid } from '@forgeax/engine-water/internal';
 import { LIGHTING_CHANNELS_DEFAULT, validateChannelMask } from '../components/lighting-channels';
 import { validatePointLightDecay } from '../components/point-light';
+import { MeshResidencyError } from '../dynamic-geometry';
 import {
   DEFAULT_DYNAMIC_GEOMETRY_MESH_BUDGET_BYTES,
-  MeshResidencyError,
   validateDynamicGeometryMeshBudget,
-} from '../dynamic-geometry';
+} from '../dynamic-geometry-budget';
 import { isRenderFeatureTextureSource } from '../features/feature-texture-source';
 import {
   isOwnedRenderFeatureProgramData,
@@ -43,6 +42,7 @@ import { sameValue } from '../same-value';
 import { ScenePoseWriter } from '../scene/captured-transform';
 import { dispatchEntry } from '../scene/dispatch-entry';
 import { FrameListBase } from '../scene/frame-list';
+import { slotContent } from '../scene/mesh-draw';
 import { captureMaterialOverrides } from '../scene/mesh-materials';
 import type { RenderSceneApplyResult, RenderSceneOperation } from '../scene/render-scene-types';
 import { SceneRows, type SceneRowWriteAccess, type WorldTransformSpan } from '../scene/scene-rows';
@@ -163,9 +163,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function isUnknownArray(value: unknown): value is readonly unknown[] {
-  return Array.isArray(value);
-}
+const isUnknownArray = (value: unknown): value is readonly unknown[] => Array.isArray(value);
+const isIntIn = (value: unknown, min: number, max: number): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
+const isNonNegInt = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const isPosInt = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+const isPosU32 = (value: unknown): value is number => isIntIn(value, 1, 0xffffffff);
+const isNonEmptyStr = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0;
+const isU32 = (value: unknown): value is number => isIntIn(value, 0, 0xffffffff);
+const isObj = (value: unknown): boolean => value !== null && typeof value === 'object';
 
 const vertexAttributeNames = new Set<string>([
   'position',
@@ -199,23 +208,24 @@ function isVertexAttributeMap(value: unknown): value is VertexAttributeMap {
   return true;
 }
 
+const WATER_LAYOUT_INT_KEYS = [
+  'schemaVersion',
+  'strideBytes',
+  'byteLength',
+  'coverageByteLength',
+] as const;
+const WATER_LAYOUT_STR_KEYS = ['layoutHash', 'dataHash', 'coverageDataHash'] as const;
+
 function isWaterMeshLayoutReceipt(value: unknown): value is WaterMeshLayoutReceipt {
   if (!isRecord(value) || !isRecord(value.offsets)) return false;
   return (
-    typeof value.schemaVersion === 'number' &&
-    Number.isSafeInteger(value.schemaVersion) &&
-    typeof value.strideBytes === 'number' &&
-    Number.isSafeInteger(value.strideBytes) &&
-    typeof value.byteLength === 'number' &&
-    Number.isSafeInteger(value.byteLength) &&
-    typeof value.coverageByteLength === 'number' &&
-    Number.isSafeInteger(value.coverageByteLength) &&
+    WATER_LAYOUT_INT_KEYS.every(
+      (k) => typeof value[k] === 'number' && Number.isSafeInteger(value[k]),
+    ) &&
     Object.values(value.offsets).every(
       (offset) => typeof offset === 'number' && Number.isSafeInteger(offset),
     ) &&
-    typeof value.layoutHash === 'string' &&
-    typeof value.dataHash === 'string' &&
-    typeof value.coverageDataHash === 'string'
+    WATER_LAYOUT_STR_KEYS.every((k) => typeof value[k] === 'string')
   );
 }
 type FrameLights = RenderPublicationMetadata['lights'];
@@ -233,13 +243,15 @@ function rejectPublication(
   return err(new RenderPublicationError({ reason, subject }));
 }
 
+const rejectShape = (subject: string) => rejectPublication('shape', subject);
+const rejectRevision = (subject: string) => rejectPublication('revision', subject);
+
 /** Handle/revision/payload shape, including an explicit packed-rows Mesh POD. */
 function preparedMeshShapeError(input: PublishedMeshPreparation): string | undefined {
   if (
     !Number.isSafeInteger(input.meshHandle) ||
     input.mesh?.kind !== 'mesh' ||
-    !Number.isSafeInteger(input.revision) ||
-    input.revision < 1
+    !isPosInt(input.revision)
   )
     return 'prepared mesh handle/payload';
   if (input.mesh.attributeStorage === 'static-streams') {
@@ -279,19 +291,23 @@ function numericColumnsValid(packet: RenderPublication): boolean {
   );
 }
 
+const PACKET_LIST_KEYS = [
+  'videoFrames',
+  'targets',
+  'targetSources',
+  'features',
+  'templates',
+  'programs',
+  'assets',
+  'retiredAssets',
+  'assetPatches',
+] as const;
+
 function publicationListsValid(packet: RenderPublication): boolean {
-  return (
-    Array.isArray(packet.videoFrames) &&
-    Array.isArray(packet.targets) &&
-    Array.isArray(packet.targetSources) &&
-    Array.isArray(packet.features) &&
-    Array.isArray(packet.templates) &&
-    Array.isArray(packet.programs) &&
-    Array.isArray(packet.assets) &&
-    Array.isArray(packet.retiredAssets) &&
-    Array.isArray(packet.assetPatches)
-  );
+  return PACKET_LIST_KEYS.every((k) => Array.isArray(packet[k]));
 }
+
+const LIGHT_LIST_KEYS = ['point', 'pointShadow', 'spot', 'rect'] as const;
 
 function frameMetadataValid(packet: RenderPublication): boolean {
   const metadata = packet.metadata;
@@ -301,26 +317,30 @@ function frameMetadataValid(packet: RenderPublication): boolean {
     Array.isArray(metadata.cameras) &&
     metadata.lights !== null &&
     typeof metadata.lights === 'object' &&
-    Array.isArray(metadata.lights.point) &&
-    Array.isArray(metadata.lights.pointShadow) &&
-    Array.isArray(metadata.lights.spot) &&
-    Array.isArray(metadata.lights.rect) &&
+    LIGHT_LIST_KEYS.every((k) => Array.isArray(metadata.lights[k])) &&
     publicationTimeValid(packet.time)
   );
 }
 
-function invalidLightingChannels(
-  light: { readonly lightingChannels?: number } | null | undefined,
+function invalidChannelOwner<K extends string>(
+  owner: Partial<Record<K, number>> | null | undefined,
+  field: K,
+  fallback: number,
+  label?: string,
 ): boolean {
-  return (
-    light !== undefined &&
-    (light === null ||
-      typeof light !== 'object' ||
-      validateChannelMask(
-        light.lightingChannels === undefined ? LIGHTING_CHANNELS_DEFAULT : light.lightingChannels,
-      ) !== null)
-  );
+  if (owner === undefined) return false;
+  if (owner === null || typeof owner !== 'object') return true;
+  const mask = owner[field];
+  return validateChannelMask(mask === undefined ? fallback : mask, label) !== null;
 }
+
+const invalidLightingChannels = (
+  light: { readonly lightingChannels?: number } | null | undefined,
+) => invalidChannelOwner(light, 'lightingChannels', LIGHTING_CHANNELS_DEFAULT);
+
+const invalidShadowCasterChannels = (
+  shadow: { readonly shadowCasterChannels?: number } | null | undefined,
+) => invalidChannelOwner(shadow, 'shadowCasterChannels', 0xffffffff, 'shadowCasterChannels');
 
 function lightingChannelsError(lights: FrameLights): RenderPublicationError | undefined {
   if (
@@ -333,20 +353,6 @@ function lightingChannelsError(lights: FrameLights): RenderPublicationError | un
   return undefined;
 }
 
-function invalidShadowCasterChannels(
-  shadow: { readonly shadowCasterChannels?: number } | null | undefined,
-): boolean {
-  return (
-    shadow !== undefined &&
-    (shadow === null ||
-      typeof shadow !== 'object' ||
-      validateChannelMask(
-        shadow.shadowCasterChannels === undefined ? 0xffffffff : shadow.shadowCasterChannels,
-        'shadowCasterChannels',
-      ) !== null)
-  );
-}
-
 function shadowCasterChannelsError(lights: FrameLights): RenderPublicationError | undefined {
   if (
     invalidShadowCasterChannels(lights.directionalCsmConfig) ||
@@ -357,21 +363,15 @@ function shadowCasterChannelsError(lights: FrameLights): RenderPublicationError 
   return undefined;
 }
 
+const orDef = <T>(v: T | undefined, fallback: T): T => (v === undefined ? fallback : v);
+
 function punctualLightDecayError(lights: FrameLights): RenderPublicationError | undefined {
-  for (const light of lights.point) {
-    if (
-      light === undefined ||
-      validatePointLightDecay(light.decay === undefined ? 2 : light.decay) !== null
-    )
+  for (const light of lights.point)
+    if (light === undefined || validatePointLightDecay(orDef(light.decay, 2)) !== null)
       return shapeError('point light decay');
-  }
-  for (const light of lights.spot) {
-    if (
-      light === undefined ||
-      validatePointLightDecay(light.decay === undefined ? 2 : light.decay, 'SpotLight') !== null
-    )
+  for (const light of lights.spot)
+    if (light === undefined || validatePointLightDecay(orDef(light.decay, 2), 'SpotLight') !== null)
       return shapeError('spot light decay');
-  }
   return undefined;
 }
 
@@ -405,24 +405,20 @@ function admitCanvasFrameIds(
   rows: RenderPublication['canvasFrames'],
   canvases: CanvasFrameReceiver,
 ): Result<ReadonlySet<string>, RenderPublicationError> {
-  if (rows !== undefined && !Array.isArray(rows))
-    return rejectPublication('shape', 'canvas frames');
+  if (rows !== undefined && !Array.isArray(rows)) return rejectShape('canvas frames');
   if (rows === undefined || rows.length === 0) return ok(NO_KEYS);
   const canvasIds = new Set<string>();
   for (const row of rows) {
     if (
-      row === null ||
-      typeof row !== 'object' ||
-      typeof row.id !== 'string' ||
-      row.id.length === 0 ||
+      !isObj(row) ||
+      !isNonEmptyStr(row.id) ||
       typeof row.flipY !== 'boolean' ||
       canvasIds.has(row.id) ||
-      !Number.isSafeInteger(row.version) ||
-      row.version < 1 ||
+      !isPosInt(row.version) ||
       typeof row.disposed !== 'boolean' ||
       !validCanvasPixels(row, canvases)
     )
-      return rejectPublication('shape', 'canvas frame');
+      return rejectShape('canvas frame');
     canvasIds.add(row.id);
   }
   return ok(canvasIds);
@@ -455,16 +451,13 @@ function admitTargetTokens(
   const targetTokens = new Set<object>();
   for (const row of rows) {
     if (
-      !Number.isSafeInteger(row.id) ||
-      row.id <= 0 ||
+      !isPosInt(row.id) ||
       targetIds.has(row.id) ||
-      typeof row.token !== 'object' ||
-      row.token === null ||
+      !isObj(row.token) ||
       targetTokens.has(row.token) ||
-      typeof row.descriptor !== 'object' ||
-      row.descriptor === null
+      !isObj(row.descriptor)
     )
-      return rejectPublication('shape', 'target identity/descriptor');
+      return rejectShape('target identity/descriptor');
     targetIds.add(row.id);
     targetTokens.add(row.token);
   }
@@ -482,27 +475,19 @@ function cameraTargetsError(
   for (const camera of [...metadata.cameras, ...metadata.auxiliaryCameras]) {
     if (camera.orderOpaqueByLayer !== undefined && typeof camera.orderOpaqueByLayer !== 'boolean')
       return shapeError('camera orderOpaqueByLayer');
-    if (
-      camera.cullMask !== undefined &&
-      (!Number.isInteger(camera.cullMask) || camera.cullMask < 0 || camera.cullMask > 0xffffffff)
-    )
+    if (camera.cullMask !== undefined && !isU32(camera.cullMask))
       return shapeError('camera cullMask');
   }
   const unpublished = (camera: { readonly target?: object }) =>
     camera.target !== undefined && !targetTokens.has(camera.target);
-  if (
-    metadata.cameras.some(unpublished) ||
-    metadata.auxiliaryCameras.some(unpublished) ||
-    metadata.cubeCameras.some(unpublished)
-  )
-    return shapeError('missing target descriptor');
-  if (!metadata.auxiliaryCameras.some((camera) => camera.planarReflection !== undefined))
-    return undefined;
   const cameraWriters = [
     ...metadata.cameras,
     ...metadata.auxiliaryCameras,
     ...metadata.cubeCameras,
   ];
+  if (cameraWriters.some(unpublished)) return shapeError('missing target descriptor');
+  if (!metadata.auxiliaryCameras.some((camera) => camera.planarReflection !== undefined))
+    return undefined;
   const planarTargets = new Set(
     metadata.auxiliaryCameras
       .filter((camera) => camera.planarReflection !== undefined)
@@ -529,7 +514,7 @@ function admitTargetSourceKeys(
       row.token.source !== 'target' ||
       sourceTokens.has(renderTextureSourceKey(row.token))
     )
-      return rejectPublication('shape', 'target source');
+      return rejectShape('target source');
     sourceTokens.add(renderTextureSourceKey(row.token));
   }
   return ok(sourceTokens);
@@ -567,15 +552,7 @@ function versionKey(row: { handle: number; revision: number }): string {
 }
 
 function validVersion(row: { handle: number; revision: number }): boolean {
-  return (
-    row !== null &&
-    typeof row === 'object' &&
-    Number.isSafeInteger(row.handle) &&
-    row.handle > 0 &&
-    row.handle <= 0xffffffff &&
-    Number.isSafeInteger(row.revision) &&
-    row.revision > 0
-  );
+  return isObj(row) && isPosU32(row.handle) && isPosInt(row.revision);
 }
 function closedLevelAssetError(
   identity: RenderPublicationIdentity,
@@ -583,8 +560,7 @@ function closedLevelAssetError(
 ): string | undefined {
   if (
     !validVersion(row) ||
-    row.value === null ||
-    typeof row.value !== 'object' ||
+    !isObj(row.value) ||
     typeof row.value.kind !== 'string' ||
     (row.guid !== undefined && (typeof row.guid !== 'string' || !AssetGuid.parse(row.guid).ok))
   )
@@ -616,24 +592,12 @@ function featureIdentitiesError(
   if (rows.length === 0) return undefined;
   const featureIdentities = new Set<string>();
   for (const row of rows) {
-    if (
-      row === null ||
-      typeof row !== 'object' ||
-      typeof row.identity !== 'string' ||
-      featureIdentities.has(row.identity)
-    )
+    if (!isObj(row) || typeof row.identity !== 'string' || featureIdentities.has(row.identity))
       return shapeError('feature identity');
     if (
       row.hiddenEntities !== undefined &&
       (!Array.isArray(row.hiddenEntities) ||
-        row.hiddenEntities.some(
-          (report) =>
-            report === null ||
-            typeof report !== 'object' ||
-            !Number.isInteger(report.entity) ||
-            report.entity < 0 ||
-            report.entity > 0xffff_ffff,
-        ))
+        row.hiddenEntities.some((report) => !isObj(report) || !isU32(report.entity)))
     )
       return shapeError('feature hidden entity');
     if (
@@ -660,8 +624,7 @@ function validMaterialContext(
 ): boolean {
   return (
     context === undefined ||
-    (context !== null &&
-      typeof context === 'object' &&
+    (isObj(context) &&
       ['mesh', 'skinned', 'sprite', 'sprite-instances', 'terrain'].includes(context.geometry) &&
       typeof context.vertexColor === 'boolean')
   );
@@ -669,13 +632,9 @@ function validMaterialContext(
 
 function validSharedMaterialRow(row: RenderPublication['materials'][number]): boolean {
   return (
-    typeof row === 'object' &&
-    row !== null &&
-    Number.isSafeInteger(row.id) &&
-    row.id > 0 &&
-    row.id <= 0xffffffff &&
-    row.value !== null &&
-    typeof row.value === 'object' &&
+    isObj(row) &&
+    isPosU32(row.id) &&
+    isObj(row.value) &&
     Array.isArray(row.value.passes) &&
     ArrayBuffer.isView(row.value.baseColor) &&
     Number.isFinite(row.value.roughness) &&
@@ -693,7 +652,7 @@ function stageSharedMaterials(
   const stagedMaterials = new Map<number, MaterialResource>();
   for (const row of materials) {
     if (!validSharedMaterialRow(row) || stagedMaterials.has(row.id) || retiredMaterials.has(row.id))
-      return rejectPublication('shape', 'shared material');
+      return rejectShape('shared material');
     stagedMaterials.set(
       row.id,
       new MaterialResource(adoptValues === undefined ? row.value : adoptValues(row.value)),
@@ -704,11 +663,8 @@ function stageSharedMaterials(
 
 function validGlyphSource(glyph: NonNullable<TemplateSnapshot['glyph']>): boolean {
   return (
-    glyph !== null &&
-    typeof glyph === 'object' &&
-    Number.isInteger(glyph.font) &&
-    glyph.font > 0 &&
-    glyph.font <= 4294967295 &&
+    isObj(glyph) &&
+    isPosU32(glyph.font) &&
     typeof glyph.text === 'string' &&
     Number.isFinite(glyph.size) &&
     glyph.size > 0 &&
@@ -722,20 +678,12 @@ function validGlyphSource(glyph: NonNullable<TemplateSnapshot['glyph']>): boolea
 function validWaterGpuMeshDraw(value: unknown): boolean {
   if (
     !isRecord(value) ||
-    typeof value.zoneKey !== 'string' ||
-    value.zoneKey.length === 0 ||
+    !isNonEmptyStr(value.zoneKey) ||
     value.viewIndex !== 0 ||
     value.viewCount !== 1 ||
-    typeof value.materialCount !== 'number' ||
-    !Number.isSafeInteger(value.materialCount) ||
-    value.materialCount < 1 ||
-    typeof value.materialBucket !== 'number' ||
-    !Number.isSafeInteger(value.materialBucket) ||
-    value.materialBucket < 0 ||
-    value.materialBucket >= value.materialCount ||
-    typeof value.tileCapacity !== 'number' ||
-    !Number.isSafeInteger(value.tileCapacity) ||
-    value.tileCapacity < 1 ||
+    !isPosInt(value.materialCount) ||
+    !isIntIn(value.materialBucket, 0, value.materialCount - 1) ||
+    !isPosInt(value.tileCapacity) ||
     !isUnknownArray(value.sourceBodies) ||
     value.sourceBodies.length < 1 ||
     value.sourceBodies.length > 127
@@ -745,12 +693,9 @@ function validWaterGpuMeshDraw(value: unknown): boolean {
   return value.sourceBodies.every((body) => {
     if (
       !isRecord(body) ||
-      typeof body.guid !== 'string' ||
-      body.guid.length === 0 ||
+      !isNonEmptyStr(body.guid) ||
       bodies.has(body.guid) ||
-      typeof body.generation !== 'number' ||
-      !Number.isSafeInteger(body.generation) ||
-      body.generation < 0
+      !isNonNegInt(body.generation)
     )
       return false;
     bodies.add(body.guid);
@@ -758,198 +703,137 @@ function validWaterGpuMeshDraw(value: unknown): boolean {
   });
 }
 
+function validWaterMeshSubmesh(submesh: unknown, indexCount: number, vertexCount: number): boolean {
+  return (
+    isRecord(submesh) &&
+    submesh.indexOffset === 0 &&
+    submesh.indexCount === indexCount &&
+    submesh.vertexCount === vertexCount &&
+    submesh.topology === 'triangle-list' &&
+    submesh.materialSlot === 0
+  );
+}
+
+function validWaterMeshGeometry(mesh: unknown): { readonly vertexCount: number } | undefined {
+  if (
+    !isRecord(mesh) ||
+    mesh.kind !== 'mesh' ||
+    !(mesh.vertices instanceof Float32Array) ||
+    mesh.vertices.length === 0 ||
+    !isVertexAttributeMap(mesh.attributes) ||
+    !(mesh.attributes.position instanceof Float32Array) ||
+    mesh.attributes.position.length === 0 ||
+    mesh.attributes.position.length % 3 !== 0 ||
+    !isUnknownArray(mesh.submeshes) ||
+    mesh.submeshes.length !== 1 ||
+    !(mesh.indices instanceof Uint32Array)
+  )
+    return undefined;
+  const vertexCount = deriveVertexCount(
+    mesh.vertices,
+    deriveVertexLayoutProjection(mesh.attributes),
+  );
+  if (
+    vertexCount === undefined ||
+    vertexCount < 1 ||
+    vertexCount !== mesh.attributes.position.length / 3 ||
+    !finiteFloats(mesh.vertices) ||
+    !validWaterMeshSubmesh(mesh.submeshes[0], mesh.indices.length, vertexCount)
+  )
+    return undefined;
+  return { vertexCount };
+}
+
+function validWaterMeshBounds(localAabb: unknown): boolean {
+  return (
+    localAabb instanceof Float32Array &&
+    localAabb.length === 6 &&
+    finiteFloats(localAabb) &&
+    (localAabb[0] as number) <= (localAabb[3] as number) &&
+    (localAabb[1] as number) <= (localAabb[4] as number) &&
+    (localAabb[2] as number) <= (localAabb[5] as number)
+  );
+}
+
+function validWaterMeshDraw(
+  draw: unknown,
+  materialStartIndex: number,
+  materialCount: number,
+  drawKeys: Set<string>,
+): boolean {
+  if (!isRecord(draw)) return false;
+  const {
+    drawKey,
+    materialIndex,
+    localAabb,
+    instanceCount,
+    bytes,
+    coverageBytes,
+    layout,
+    transitionTargets,
+  } = draw;
+  if (
+    !isNonEmptyStr(drawKey) ||
+    drawKeys.has(drawKey) ||
+    !isIntIn(materialIndex, materialStartIndex, materialCount - 1) ||
+    validWaterMeshGeometry(draw.mesh) === undefined ||
+    !validWaterMeshBounds(localAabb) ||
+    !isPosInt(instanceCount) ||
+    !(bytes instanceof Uint8Array) ||
+    !(coverageBytes instanceof Uint8Array) ||
+    !isWaterMeshLayoutReceipt(layout) ||
+    !isWaterMeshLayoutReceiptValid(layout, bytes, coverageBytes) ||
+    !isUnknownArray(transitionTargets)
+  )
+    return false;
+  const storageOk =
+    draw.gpu === undefined
+      ? bytes.byteLength === instanceCount * layout.strideBytes
+      : validWaterGpuMeshDraw(draw.gpu) &&
+        instanceCount === 1 &&
+        bytes.byteLength === 0 &&
+        coverageBytes.byteLength === 0;
+  if (!storageOk) return false;
+  const validTargets = transitionTargets.every(
+    (t) =>
+      isRecord(t) &&
+      isIntIn(t.instanceIndex, 0, instanceCount - 1) &&
+      typeof t.bodyGuid === 'string' &&
+      isNonNegInt(t.bodyGeneration),
+  );
+  if (!validTargets) return false;
+  drawKeys.add(drawKey);
+  return true;
+}
+
 function validWaterMeshSource(sourceValue: unknown, materialCount: number): boolean {
-  const materialStartIndex = isRecord(sourceValue) ? sourceValue.materialStartIndex : undefined;
   if (
     !isRecord(sourceValue) ||
     typeof sourceValue.guid !== 'string' ||
-    typeof sourceValue.generation !== 'number' ||
-    !Number.isSafeInteger(sourceValue.generation) ||
-    sourceValue.generation < 0 ||
+    !isNonNegInt(sourceValue.generation) ||
     typeof sourceValue.worldIdentity !== 'string' ||
     typeof sourceValue.zoneGuid !== 'string' ||
-    typeof sourceValue.zoneGeneration !== 'number' ||
-    !Number.isSafeInteger(sourceValue.zoneGeneration) ||
-    sourceValue.zoneGeneration < 0 ||
+    !isNonNegInt(sourceValue.zoneGeneration) ||
     (sourceValue.targetFormat !== 'rgba16float' && sourceValue.targetFormat !== 'rgba32float') ||
-    typeof materialStartIndex !== 'number' ||
-    !Number.isSafeInteger(materialStartIndex) ||
-    materialStartIndex < 0 ||
-    materialStartIndex > materialCount ||
+    !isIntIn(sourceValue.materialStartIndex, 0, materialCount) ||
     !isUnknownArray(sourceValue.views)
   )
     return false;
+  const materialStartIndex = sourceValue.materialStartIndex;
   const viewIdentities = new Set<string>();
   const drawKeys = new Set<string>();
   return sourceValue.views.every((viewValue: unknown) => {
     if (
       !isRecord(viewValue) ||
-      typeof viewValue.viewIdentity !== 'string' ||
-      viewValue.viewIdentity.length === 0 ||
+      !isNonEmptyStr(viewValue.viewIdentity) ||
       viewIdentities.has(viewValue.viewIdentity) ||
       !isUnknownArray(viewValue.draws)
     )
       return false;
     viewIdentities.add(viewValue.viewIdentity);
-    return viewValue.draws.every((drawValue: unknown) => {
-      if (!isRecord(drawValue)) return false;
-      const readCheckedWaterMesh = () => {
-        const mesh = drawValue.mesh;
-        if (
-          !isRecord(mesh) ||
-          mesh.kind !== 'mesh' ||
-          !(mesh.vertices instanceof Float32Array) ||
-          !isVertexAttributeMap(mesh.attributes)
-        )
-          return undefined;
-        const position = mesh.attributes.position;
-        if (
-          !(position instanceof Float32Array) ||
-          position.length === 0 ||
-          position.length % 3 !== 0
-        )
-          return undefined;
-
-        return {
-          mesh: mesh as Record<string, unknown> & {
-            vertices: Float32Array;
-            attributes: import('@forgeax/engine-types').VertexAttributeMap;
-          },
-          position,
-        };
-      };
-      const checkedWaterMesh = readCheckedWaterMesh();
-      if (checkedWaterMesh === undefined) return false;
-      const { mesh, position } = checkedWaterMesh;
-      const vertexCount = deriveVertexCount(
-        mesh.vertices,
-        deriveVertexLayoutProjection(mesh.attributes),
-      );
-      const indices = mesh.indices;
-      const submeshes = mesh.submeshes;
-      const drawKey = drawValue.drawKey;
-      const materialIndex = drawValue.materialIndex;
-      const localAabb = drawValue.localAabb;
-      const instanceCount = drawValue.instanceCount;
-      const bytes = drawValue.bytes;
-      const coverageBytes = drawValue.coverageBytes;
-      const layout = drawValue.layout;
-      const transitionTargets = drawValue.transitionTargets;
-
-      const invalidWaterMeshVertices = (
-        mesh: Record<string, unknown> & { vertices: Float32Array },
-      ) =>
-        mesh.vertices.length === 0 ||
-        vertexCount === undefined ||
-        vertexCount < 1 ||
-        vertexCount !== position.length / 3 ||
-        !finiteFloats(mesh.vertices);
-      const invalidWaterMeshLocalBounds = (localAabb: Float32Array) =>
-        localAabb.length !== 6 ||
-        !finiteFloats(localAabb) ||
-        (localAabb[0] as number) > (localAabb[3] as number) ||
-        (localAabb[1] as number) > (localAabb[4] as number) ||
-        (localAabb[2] as number) > (localAabb[5] as number);
-      const invalidWaterMeshInstanceStorage = (
-        bytes: Uint8Array,
-        coverageBytes: Uint8Array,
-        layout: WaterMeshLayoutReceipt,
-        instanceCount: number,
-      ) =>
-        drawValue.gpu === undefined
-          ? bytes.byteLength !== instanceCount * layout.strideBytes
-          : !validWaterGpuMeshDraw(drawValue.gpu) ||
-            instanceCount !== 1 ||
-            bytes.byteLength !== 0 ||
-            coverageBytes.byteLength !== 0;
-      const validateWaterMeshDrawInput = (
-        mesh: Record<string, unknown> & {
-          vertices: Float32Array;
-          attributes: import('@forgeax/engine-types').VertexAttributeMap;
-        },
-      ) => {
-        const invalidWaterMeshDrawKey = (drawKey: string) =>
-          drawKey.length === 0 || drawKeys.has(drawKey);
-        const invalidWaterMeshMaterialIndex = (materialIndex: number) =>
-          !Number.isSafeInteger(materialIndex) ||
-          materialIndex < materialStartIndex ||
-          materialIndex >= materialCount;
-        if (
-          typeof drawKey !== 'string' ||
-          invalidWaterMeshDrawKey(drawKey) ||
-          typeof materialIndex !== 'number' ||
-          invalidWaterMeshMaterialIndex(materialIndex) ||
-          invalidWaterMeshVertices(mesh as Record<string, unknown> & { vertices: Float32Array }) ||
-          !isUnknownArray(submeshes) ||
-          submeshes.length !== 1 ||
-          !(indices instanceof Uint32Array) ||
-          !(localAabb instanceof Float32Array) ||
-          invalidWaterMeshLocalBounds(localAabb) ||
-          typeof instanceCount !== 'number' ||
-          !Number.isSafeInteger(instanceCount) ||
-          instanceCount < 1 ||
-          !(bytes instanceof Uint8Array) ||
-          !(coverageBytes instanceof Uint8Array) ||
-          !isWaterMeshLayoutReceipt(layout) ||
-          !isWaterMeshLayoutReceiptValid(layout, bytes, coverageBytes) ||
-          invalidWaterMeshInstanceStorage(bytes, coverageBytes, layout, instanceCount) ||
-          !isUnknownArray(transitionTargets)
-        )
-          return false;
-        const validateWaterMeshDrawTail = (
-          submeshes: readonly unknown[],
-          indices: Uint32Array,
-          vertexCount: number,
-          transitionTargets: readonly unknown[],
-          instanceCount: number,
-          drawKey: string,
-        ) => {
-          const submesh = submeshes.at(0);
-          if (
-            !isRecord(submesh) ||
-            typeof submesh.indexOffset !== 'number' ||
-            !Number.isSafeInteger(submesh.indexOffset) ||
-            submesh.indexOffset !== 0 ||
-            typeof submesh.indexCount !== 'number' ||
-            !Number.isSafeInteger(submesh.indexCount) ||
-            submesh.indexCount !== indices.length ||
-            typeof submesh.vertexCount !== 'number' ||
-            !Number.isSafeInteger(submesh.vertexCount) ||
-            submesh.vertexCount !== vertexCount ||
-            submesh.topology !== 'triangle-list' ||
-            submesh.materialSlot !== 0
-          )
-            return false;
-          const validTargets = transitionTargets.every((targetValue: unknown) => {
-            if (!isRecord(targetValue)) return false;
-            const instanceIndex = targetValue.instanceIndex;
-            const bodyGeneration = targetValue.bodyGeneration;
-            return (
-              typeof instanceIndex === 'number' &&
-              Number.isSafeInteger(instanceIndex) &&
-              instanceIndex >= 0 &&
-              instanceIndex < instanceCount &&
-              typeof targetValue.bodyGuid === 'string' &&
-              typeof bodyGeneration === 'number' &&
-              Number.isSafeInteger(bodyGeneration) &&
-              bodyGeneration >= 0
-            );
-          });
-          if (!validTargets) return false;
-          drawKeys.add(drawKey);
-          return true;
-        };
-        return validateWaterMeshDrawTail(
-          submeshes,
-          indices,
-          vertexCount as number,
-          transitionTargets,
-          instanceCount,
-          drawKey,
-        );
-      };
-      return validateWaterMeshDrawInput(mesh);
-    });
+    return viewValue.draws.every((draw) =>
+      validWaterMeshDraw(draw, materialStartIndex, materialCount, drawKeys),
+    );
   });
 }
 
@@ -1017,10 +901,7 @@ function templateBindingError(snapshot: TemplateSnapshot): RenderPublicationErro
   const gpuError = gpuVertexBindingError(snapshot);
   if (gpuError !== undefined) return gpuError;
   if (
-    (snapshot.layer !== undefined &&
-      (!Number.isInteger(snapshot.layer) ||
-        snapshot.layer < -0x80000000 ||
-        snapshot.layer > 0x7fffffff)) ||
+    (snapshot.layer !== undefined && !isIntIn(snapshot.layer, -0x80000000, 0x7fffffff)) ||
     (snapshot.shadowCaster !== undefined && snapshot.shadowCaster !== false)
   )
     return shapeError('material binding');
@@ -1028,27 +909,11 @@ function templateBindingError(snapshot: TemplateSnapshot): RenderPublicationErro
     return shapeError('pipeline preparation passes');
   if (snapshot.frustumCulled !== undefined && snapshot.frustumCulled !== false)
     return shapeError('receiver frustumCulled');
-  if (
-    snapshot.renderLayers !== undefined &&
-    (!Number.isInteger(snapshot.renderLayers) ||
-      snapshot.renderLayers < 0 ||
-      snapshot.renderLayers > 0xffffffff)
-  )
+  if (snapshot.renderLayers !== undefined && !isU32(snapshot.renderLayers))
     return shapeError('receiver renderLayers');
-  if (
-    validateChannelMask(
-      snapshot.lightingChannels === undefined
-        ? LIGHTING_CHANNELS_DEFAULT
-        : snapshot.lightingChannels,
-    ) !== null
-  )
+  if (validateChannelMask(orDef(snapshot.lightingChannels, LIGHTING_CHANNELS_DEFAULT)) !== null)
     return shapeError('receiver lightingChannels');
-  if (
-    validateChannelMask(
-      snapshot.shadowChannels === undefined ? 0xffffffff : snapshot.shadowChannels,
-      'shadowChannels',
-    ) !== null
-  )
+  if (validateChannelMask(orDef(snapshot.shadowChannels, 0xffffffff), 'shadowChannels') !== null)
     return shapeError('receiver shadowChannels');
   return undefined;
 }
@@ -1073,7 +938,7 @@ function resolveTemplateMaterials(
 > {
   const resources = snapshot.materials.map(material);
   if (snapshot.materialOverrides !== undefined && !Array.isArray(snapshot.materialOverrides))
-    return rejectPublication('shape', 'material overrides');
+    return rejectShape('material overrides');
   const overrides = snapshot.materialOverrides?.map((id: number) =>
     id === 0 ? undefined : material(id),
   );
@@ -1083,14 +948,14 @@ function resolveTemplateMaterials(
         resource === undefined && snapshot.materialOverrides?.[index] !== 0,
     )
   )
-    return rejectPublication('shape', 'missing material override');
+    return rejectShape('missing material override');
   const first = material(snapshot.material);
   if (
     first === undefined ||
     !snapshot.materials.includes(snapshot.material) ||
     !everyMaterialResolved(resources)
   )
-    return rejectPublication('shape', 'missing material reference');
+    return rejectShape('missing material reference');
   return ok({ first, resources, overrides });
 }
 
@@ -1120,21 +985,12 @@ function materialTextureSourcesError(
 
 function validStaticSkinBinding(binding: NonNullable<TemplateSnapshot['skinBinding']>): boolean {
   return (
-    binding !== null &&
-    typeof binding === 'object' &&
-    Number.isSafeInteger(binding.skeleton) &&
-    binding.skeleton > 0 &&
-    binding.skeleton <= 0xffffffff &&
+    isObj(binding) &&
+    isPosU32(binding.skeleton) &&
     (binding.affinePoint === undefined || typeof binding.affinePoint === 'boolean') &&
     Array.isArray(binding.joints) &&
     binding.joints.length !== 0 &&
-    !binding.joints.some(
-      (joint: unknown) =>
-        !Number.isSafeInteger(joint) ||
-        typeof joint !== 'number' ||
-        joint < 0 ||
-        joint > 0xffffffff,
-    )
+    binding.joints.every(isU32)
   );
 }
 
@@ -1265,43 +1121,33 @@ export function decodeClosedLevelRows(
   return ok(rows);
 }
 
-function isClosedLevelTemplate(snapshot: TemplateSnapshot): boolean {
-  const { assetHandle, instances } = snapshot;
-  if (
-    assetHandle === undefined ||
-    !Number.isInteger(assetHandle) ||
-    assetHandle <= 0 ||
-    assetHandle > 0xffffffff
-  )
-    return false;
-  return (
-    validStaticLevelGeometry(snapshot) &&
-    snapshot.residencyGroup === undefined &&
-    snapshot.temporal === undefined &&
-    snapshot.probeBlendRecord === undefined &&
-    validClosedLevelInstances(instances)
-  );
-}
+const STATIC_LEVEL_FORBIDDEN_KEYS = [
+  'skinBinding',
+  'morph',
+  'terrain',
+  'terrainSection',
+  'tilemap',
+  'glyph',
+  'gpuVertexSource',
+  'waterMeshSource',
+  'waterGpuMesh',
+  'waterMeshTiles',
+  'waterOwner',
+  'nativeDraw',
+  'capsuleShadowRequested',
+  'spriteRegion',
+  'spriteInstances',
+  'pointsLines',
+  'residencyGroup',
+  'temporal',
+  'probeBlendRecord',
+] as const;
 
-/** This transport carries authored static Mesh rows; derived geometry is prepared by Render. */
-function validStaticLevelGeometry(snapshot: TemplateSnapshot): boolean {
+function isClosedLevelTemplate(snapshot: TemplateSnapshot): boolean {
   return (
-    snapshot.skinBinding === undefined &&
-    snapshot.morph === undefined &&
-    snapshot.terrain === undefined &&
-    snapshot.terrainSection === undefined &&
-    snapshot.tilemap === undefined &&
-    snapshot.glyph === undefined &&
-    snapshot.gpuVertexSource === undefined &&
-    snapshot.waterMeshSource === undefined &&
-    snapshot.waterGpuMesh === undefined &&
-    snapshot.waterMeshTiles === undefined &&
-    snapshot.waterOwner === undefined &&
-    snapshot.nativeDraw === undefined &&
-    snapshot.capsuleShadowRequested === undefined &&
-    snapshot.spriteRegion === undefined &&
-    snapshot.spriteInstances === undefined &&
-    snapshot.pointsLines === undefined
+    isPosU32(snapshot.assetHandle) &&
+    STATIC_LEVEL_FORBIDDEN_KEYS.every((k) => snapshot[k] === undefined) &&
+    validClosedLevelInstances(snapshot.instances)
   );
 }
 
@@ -1407,13 +1253,7 @@ function bindTemplateMaterials(
 }
 
 function validAssetSource(row: AcceptedAssetRow): boolean {
-  return (
-    row.sourceKey === undefined ||
-    (typeof row.sourceKey === 'string' &&
-      row.sourceKey.length !== 0 &&
-      typeof row.guid === 'string' &&
-      row.guid.length !== 0)
-  );
+  return row.sourceKey === undefined || (isNonEmptyStr(row.sourceKey) && isNonEmptyStr(row.guid));
 }
 
 function validSkinSkeleton(skeleton: Asset | undefined): boolean {
@@ -1536,13 +1376,23 @@ export class RenderPublicationReceiver {
     );
   }
 
+  private get retired(): boolean {
+    return this.disposed || this.failed;
+  }
+
+  private rejectRetired(subject = 'receiver retired or failed; start a new source epoch') {
+    return rejectPublication('disposed', subject);
+  }
+
+  private sameIdentity(id: RenderPublicationIdentity): boolean {
+    return id.source === this.identity.source && id.epoch === this.identity.epoch;
+  }
+
   reserveMeshTransfer(
     bytes: number,
   ): Result<PublishedMeshTransferReservation, RenderPublicationError | MeshResidencyError> {
-    if (this.disposed || this.failed)
-      return rejectPublication('disposed', 'receiver retired or failed; start a new source epoch');
-    if (!Number.isSafeInteger(bytes) || bytes < 1)
-      return rejectPublication('shape', 'Mesh transfer size must be a positive safe integer');
+    if (this.retired) return this.rejectRetired();
+    if (!isPosInt(bytes)) return rejectShape('Mesh transfer size must be a positive safe integer');
     const failure = this.preparedMeshBudgetError(bytes);
     if (failure !== undefined) return err(failure);
     this.reservedMeshTransferBytes += bytes;
@@ -1614,7 +1464,6 @@ export class RenderPublicationReceiver {
     private readonly identity: RenderPublicationIdentity,
     targets?: RenderTargetAuthoring,
     prepareRows?: PublicationRowPreparation,
-    private readonly memory?: World,
     private readonly maxPreparedMeshBytes = DEFAULT_DYNAMIC_GEOMETRY_MESH_BUDGET_BYTES,
   ) {
     validateDynamicGeometryMeshBudget(maxPreparedMeshBytes);
@@ -1730,25 +1579,24 @@ export class RenderPublicationReceiver {
     identity: RenderPublicationIdentity,
     row: ClosedLevelAssetPublication,
   ): Result<ClosedLevelAssetHold, RenderPublicationError> {
-    if (this.disposed || this.failed)
-      return rejectPublication('disposed', 'closed Level asset receiver');
-    if (identity.source !== this.identity.source || identity.epoch !== this.identity.epoch)
+    if (this.retired) return this.rejectRetired('closed Level asset receiver');
+    if (!this.sameIdentity(identity))
       return rejectPublication('identity', 'closed Level asset source');
-    const hasPayload = row !== null && typeof row === 'object' && 'value' in row;
+    const hasPayload = isObj(row) && 'value' in row;
     if (hasPayload) {
       const invalid = closedLevelAssetError(identity, row);
-      if (invalid !== undefined) return rejectPublication('shape', invalid);
-    } else if (!validVersion(row)) return rejectPublication('shape', 'closed Level asset version');
+      if (invalid !== undefined) return rejectShape(invalid);
+    } else if (!validVersion(row)) return rejectShape('closed Level asset version');
     const current = this.assets.get(row.handle);
     const held = this.levelAssets.get(row.handle);
     if (
       (current !== undefined && current.revision !== row.revision) ||
       (held !== undefined && (!held.current || held.revision !== row.revision))
     )
-      return rejectPublication('revision', 'closed Level asset differs from the live revision');
+      return rejectRevision('closed Level asset differs from the live revision');
     if (hasPayload) return this.holdReceivedLevelAsset(row, current?.value, held);
     return held === undefined
-      ? rejectPublication('revision', 'closed Level asset is no longer retained')
+      ? rejectRevision('closed Level asset is no longer retained')
       : ok(this.holdLevelAsset(held));
   }
 
@@ -1763,14 +1611,14 @@ export class RenderPublicationReceiver {
       (previous?.current === true && previous.handle !== row.handle) ||
       (held !== undefined && held.guid?.toLowerCase() !== guid)
     )
-      return rejectPublication('shape', 'closed Level asset conflicts with its source identity');
+      return rejectShape('closed Level asset conflicts with its source identity');
     const known =
       held?.value ??
       current ??
       this.assetVersions.get(versionKey(row))?.value ??
       this.findPreparedMesh(row.handle, row.revision)?.mesh;
     if (known !== undefined && !sameAssetPayload(known, row.value))
-      return rejectPublication('shape', 'closed Level asset conflicts with the retained payload');
+      return rejectShape('closed Level asset conflicts with the retained payload');
     const value =
       known ??
       (row.value.kind === 'mesh'
@@ -1852,21 +1700,20 @@ export class RenderPublicationReceiver {
     },
     RenderPublicationError | MeshResidencyError
   > {
-    if (this.disposed || this.failed)
-      return rejectPublication('disposed', 'receiver retired or failed; start a new source epoch');
-    if (input.source !== this.identity.source || input.epoch !== this.identity.epoch)
+    if (this.retired) return this.rejectRetired();
+    if (!this.sameIdentity(input))
       return rejectPublication('identity', 'prepared mesh source/epoch');
     const invalid = preparedMeshShapeError(input);
-    if (invalid !== undefined) return rejectPublication('shape', invalid);
+    if (invalid !== undefined) return rejectShape(invalid);
     if (reservation !== undefined) {
       try {
         if (
           inputOwnership !== 'received' ||
           assetDataBytes(input.mesh, undefined, 'receive') !== reservation.bytes
         )
-          return rejectPublication('shape', 'received Mesh size does not match its reserved bytes');
+          return rejectShape('received Mesh size does not match its reserved bytes');
       } catch (cause) {
-        return rejectPublication('shape', cause instanceof Error ? cause.message : String(cause));
+        return rejectShape(cause instanceof Error ? cause.message : String(cause));
       }
       // No async work can intervene between returning credit and adopting the
       // exact prepared storage (or reusing an earlier entry).
@@ -1889,7 +1736,7 @@ export class RenderPublicationReceiver {
     return ok({
       resources: this.resources,
       mesh: entry.mesh,
-      isCurrent: () => !released && !this.disposed && !this.failed && owns(),
+      isCurrent: () => !released && !this.retired && owns(),
       release: () => {
         if (released) return;
         released = true;
@@ -1911,12 +1758,8 @@ export class RenderPublicationReceiver {
     message: RenderPublicationMessage,
     materialAssets?: AssetRegistry,
   ): Result<PreparedRenderPublication, RenderPublicationError> {
-    if (this.accepting)
-      return err(
-        new RenderPublicationError({ reason: 'in-flight', subject: 'publication adoption' }),
-      );
-    if (this.disposed || this.failed)
-      return rejectPublication('disposed', 'receiver retired or failed; start a new source epoch');
+    if (this.accepting) return rejectPublication('in-flight', 'publication adoption');
+    if (this.retired) return this.rejectRetired();
     const packet = decodeRenderPublication(message, this.acceptedMetadata);
     if (!packet.ok) return packet;
     this.accepting = true;
@@ -1931,8 +1774,7 @@ export class RenderPublicationReceiver {
     input: RenderPublication,
     materialAssets?: AssetRegistry,
   ): Result<PreparedRenderPublication, RenderPublicationError> {
-    if (this.disposed || this.failed)
-      return rejectPublication('disposed', 'receiver retired or failed; start a new source epoch');
+    if (this.retired) return this.rejectRetired();
     const admitted = this.admitPacket(input);
     if (!admitted.ok) return admitted;
     const packet = admitted.value;
@@ -1974,11 +1816,12 @@ export class RenderPublicationReceiver {
       hold(id, -1);
     };
     const releaseEntityMaterials = (entity: number) => {
-      const snapshot = this.rows.lookup(entity)?.snapshot;
-      if (snapshot === undefined) return;
-      for (const resource of snapshot.materials) releaseMaterial(resource);
-      if (snapshot.materialOverrides !== undefined)
-        for (const resource of snapshot.materialOverrides)
+      const row = this.rows.lookup(entity);
+      if (row === undefined) return;
+      const content = slotContent(row);
+      for (const resource of content.materials) releaseMaterial(resource);
+      if (content.materialOverrides !== undefined)
+        for (const resource of content.materialOverrides)
           if (resource !== undefined) releaseMaterial(resource);
     };
     const holdTemplateMaterials = (snapshot: TemplateSnapshot) => {
@@ -2425,13 +2268,8 @@ export class RenderPublicationReceiver {
 
   private assetRowAdmissible(row: AcceptedAssetRow): boolean {
     return (
-      row.value !== null &&
-      typeof row.value === 'object' &&
-      Number.isSafeInteger(row.handle) &&
-      row.handle > 0 &&
-      row.handle <= 0xffffffff &&
-      Number.isSafeInteger(row.revision) &&
-      row.revision >= 1 &&
+      isObj(row.value) &&
+      validVersion(row) &&
       row.revision > (this.assets.get(row.handle)?.revision ?? 0)
     );
   }
@@ -2470,6 +2308,7 @@ export class RenderPublicationReceiver {
     // A program row is validated and owned once per id; later projections
     // reference the receiver program table entry.
     const projections = new Map<AcceptedAssetRow, MaterialRenderProjection>();
+    const admitProjection = this.projections.stage(programKnown);
     for (const row of packet.assets) {
       if (
         !this.assetRowAdmissible(row) ||
@@ -2479,7 +2318,11 @@ export class RenderPublicationReceiver {
         return rejectPublication('shape', 'asset payload');
       if (!validAssetSource(row)) return rejectPublication('shape', 'asset source');
       assetHandles.add(row.handle);
-      const projection = this.receivedMaterialProjection(row, packet.retiredAssets, programKnown);
+      const projection = this.receivedMaterialProjection(
+        row,
+        packet.retiredAssets,
+        admitProjection,
+      );
       if (!projection.ok) return rejectPublication('shape', projection.error);
       const held = this.levelAssets.get(row.handle);
       if (held?.revision === row.revision && !sameAssetPayload(held.value, row.value))
@@ -2508,7 +2351,7 @@ export class RenderPublicationReceiver {
   private receivedMaterialProjection(
     row: RenderPublication['assets'][number],
     retired: readonly number[],
-    available: (key: string) => boolean,
+    admit: ReturnType<PublicationMaterialProjectionAdmission['stage']>,
   ): Result<MaterialRenderProjection | undefined, string> {
     const source = row.materialProjectionSource;
     if (source === undefined && row.materialProjection === undefined)
@@ -2521,7 +2364,7 @@ export class RenderPublicationReceiver {
       if (input === undefined) return err('material projection holder');
     }
     if (input === null) return ok(undefined);
-    const projection = this.projections.admit(input, row.value, available);
+    const projection = admit(input, row.value);
     return projection === undefined ? err('material source projection') : ok(projection);
   }
 
@@ -2810,11 +2653,13 @@ export class RenderPublicationReceiver {
     this.releasePreparedMeshBytes(preparation);
   }
 
-  private commitAcceptedAsset(row: AcceptedAssetRow): void {
+  private commitAcceptedAsset(row: AcceptedAssetRow, materialAssets?: AssetRegistry): void {
     const staged = this.levelAssets.get(row.handle);
     if (staged !== undefined && (staged.revision !== row.revision || staged.value !== row.value))
       staged.current = false;
     this.assets.set(row.handle, row);
+    if (row.materialProjection != null && materialAssets !== undefined)
+      materialAssets.materialPayloadProjections.set(row.value, row.materialProjection);
   }
 
   private commitAssetRows(
@@ -2823,20 +2668,11 @@ export class RenderPublicationReceiver {
     patched: readonly PatchedAssetRow[],
     materialAssets: AssetRegistry | undefined,
   ): void {
-    for (const row of admitted) {
-      this.commitAcceptedAsset(row);
-      if (row.materialProjection != null && materialAssets !== undefined)
-        materialAssets.materialPayloadProjections.set(row.value, row.materialProjection);
-    }
+    for (const row of admitted) this.commitAcceptedAsset(row, materialAssets);
     for (const program of packet.programs) this.acceptedPrograms.add(program.key);
     for (const patch of patched) {
       patch.commit();
-      this.commitAcceptedAsset(patch.row);
-      if (patch.row.materialProjection != null && materialAssets !== undefined)
-        materialAssets.materialPayloadProjections.set(
-          patch.row.value,
-          patch.row.materialProjection,
-        );
+      this.commitAcceptedAsset(patch.row, materialAssets);
     }
   }
 
@@ -2925,7 +2761,10 @@ export class RenderPublicationReceiver {
     const completed = this.prepareRows?.(prepared) ?? prepared;
     // The receiver built every staged snapshot and owns it immutably: rows
     // adopt them as-is instead of copying matrices, bounds and draw tables.
-    const delta = this.rows.apply(completed.operations, transforms, true, this.memory);
+    const delta =
+      completed.operations.length === 0
+        ? this.rows.commitDistinctTransformSpans(transforms)
+        : this.rows.apply(completed.operations, transforms, true);
     return { ...completed, scene: { rows: this.rows, stageRows: this.stageRows, before, delta } };
   }
 
@@ -3053,20 +2892,20 @@ export class RenderPublicationReceiver {
   }
 }
 
+const TIME_KEYS = [
+  'elapsed',
+  'delta',
+  'maxDeltaSeconds',
+  'unscaledDelta',
+  'unscaledElapsed',
+  'scale',
+] as const;
+
 function publicationTimeValid(time: RenderPublication['time']): boolean {
   return (
-    Number.isFinite(time?.elapsed) &&
-    Number.isFinite(time?.delta) &&
-    Number.isFinite(time?.maxDeltaSeconds) &&
-    Number.isFinite(time?.unscaledDelta) &&
-    Number.isFinite(time?.unscaledElapsed) &&
-    Number.isFinite(time?.scale) &&
-    time.delta >= 0 &&
-    time.elapsed >= 0 &&
-    time.maxDeltaSeconds >= 0 &&
-    time.unscaledDelta >= 0 &&
-    time.unscaledElapsed >= 0 &&
-    time.scale >= 0
+    time !== null &&
+    typeof time === 'object' &&
+    TIME_KEYS.every((k) => Number.isFinite(time[k]) && time[k] >= 0)
   );
 }
 
@@ -3074,13 +2913,10 @@ function gpuVertexBindingError(snapshot: TemplateSnapshot): RenderPublicationErr
   const gpu = snapshot.gpuVertexSource;
   if (
     gpu !== undefined &&
-    (gpu === null ||
-      typeof gpu !== 'object' ||
-      typeof gpu.feature !== 'string' ||
-      gpu.feature.length === 0 ||
-      typeof gpu.resource !== 'string' ||
-      gpu.resource.length === 0 ||
-      Object.keys(gpu).some((key) => key !== 'feature' && key !== 'resource'))
+    (!isRecord(gpu) ||
+      !isNonEmptyStr(gpu.feature) ||
+      !isNonEmptyStr(gpu.resource) ||
+      Object.keys(gpu).length !== 2)
   )
     return shapeError('GPU mesh vertex source');
   return undefined;

@@ -6,8 +6,8 @@ import {
   GPU_SCENE_PRIMITIVE_MOTION_INVALID,
   GPU_SCENE_PRIMITIVE_NO_SHADOW_RECEIVE,
   GpuScene,
+  PrimitiveAllocations,
 } from '../gpu-scene';
-import { PrimitiveAllocations } from '../gpu-scene-allocations';
 import type { GpuSceneCapacityPreparation } from '../gpu-scene-capacity';
 import type { GpuSceneInputPreparation } from '../gpu-scene-inputs';
 import { GPU_SCENE_LAYOUTS, gpuSceneFieldOffset } from '../gpu-scene-schema';
@@ -157,7 +157,7 @@ it.each([
           snapshot: { ...record.snapshot, shadowReceiver: false },
         },
       ]);
-      const changed = ordinary.updatedSlots[0];
+      const changed = ordinary.updatedSlots.at(0);
       assert(changed);
       expect(f.scene.acceptSourceRow(capacity, 0, changed).ok).toBe(false);
     }

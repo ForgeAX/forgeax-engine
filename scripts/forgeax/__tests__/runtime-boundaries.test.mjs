@@ -81,7 +81,7 @@ test('runtime imports cannot depend on build tools even through a constant speci
     'import "@forgeax/engine/devkit";',
     'import "@forgeax/engine-shader-compiler";',
     'import "@forgeax/engine/vfx-compiler";',
-    'import "@forgeax/engine-dsh";',
+    'import "@forgeax/engine-mesh-io";',
     'import "@forgeax/engine-three/build";',
     'import "virtual:forgeax/bundler";',
   ])
@@ -274,9 +274,8 @@ test('source asset transforms require an owned producer and may not survive into
   const source = 'import text from "./shader.wgsl?raw";';
   assert.ok(codes(source).includes('runtime-tool-resource'));
   for (const file of [
-    'packages/shader/src/auto-exposure-source.ts',
     'packages/shader/src/tsr-source.ts',
-    'packages/shader/src/screen-probe-candidate-source.ts',
+    'packages/shader/src/embedded-wgsl.ts',
     'packages/render/src/terrain/layer-bake.ts',
   ]) {
     assert.deepEqual(codes(source, { file }), []);
@@ -330,7 +329,7 @@ test('static tool URL transforms are fenced while standard URLs and API queries 
   );
   assert.deepEqual(
     codes('new URL("./shader.wgsl?raw", import.meta.url);', {
-      file: 'packages/shader/src/auto-exposure-source.ts',
+      file: 'packages/shader/src/embedded-wgsl.ts',
     }),
     [],
   );

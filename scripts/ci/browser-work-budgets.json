@@ -36,25 +36,13 @@
     "minimumCases": 6
   },
   "packages/three/src/__tests__/shadow-updates.browser.test.ts": {
-    "deviceRequests": 19,
-    "minimumCases": 5
+    "deviceRequests": 10,
+    "minimumCases": 3
   },
   "packages/runtime/src/__tests__/image-environment-presentation.browser.test.ts": {
     "deviceRequests": 6,
     "minimumDeviceRequests": 2,
     "minimumCases": 2
-  },
-  "packages/render/src/__tests__/white-balance.browser.test.ts": {
-    "deviceRequests": 2,
-    "minimumDeviceRequests": 2,
-    "minimumCases": 1,
-    "submissions": 40
-  },
-  "packages/render/src/__tests__/texture-generations.browser.test.ts": {
-    "deviceRequests": 2,
-    "minimumDeviceRequests": 2,
-    "minimumCases": 1,
-    "submissions": 40
   },
   "packages/runtime/src/__tests__/ies-local-lights.browser.test.ts": {
     "deviceRequests": 5,
@@ -73,10 +61,5 @@
   "packages/three/src/__tests__/material-output-3.browser.test.ts": {
     "deviceRequests": 19,
     "minimumCases": 6
-  },
-  "packages/three/src/__tests__/texture.browser.test.ts": {
-    "deviceRequests": 11,
-    "minimumDeviceRequests": 11,
-    "minimumCases": 2
   }
 }

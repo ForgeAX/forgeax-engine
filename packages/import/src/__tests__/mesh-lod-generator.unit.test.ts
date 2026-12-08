@@ -9,8 +9,8 @@ const guid = (index: number) => {
   return parsed.value;
 };
 const levels = [
-  { mesh: guid(1), triangleRatio: 0.5, screenCoverage: 0.5 },
-  { mesh: guid(2), triangleRatio: 0.25, screenCoverage: 0.2 },
+  { mesh: guid(1), triangleRatio: 0.5, screenSize: 0.5 },
+  { mesh: guid(2), triangleRatio: 0.25, screenSize: 0.2 },
 ];
 describe('automatic Mesh LOD production', () => {
   it('generates bounded, compact ordinary meshes without changing the source', async () => {
@@ -18,7 +18,7 @@ describe('automatic Mesh LOD production', () => {
     const before = source.vertices.slice();
     const generated = (await generateMeshLods(source, { levels, maxError: 0.02 })).unwrap();
     expect(generated.root.lods).toEqual(
-      levels.map(({ mesh, screenCoverage }) => ({ mesh, screenCoverage })),
+      levels.map(({ mesh, screenSize }) => ({ mesh, screenSize })),
     );
     expect(source.vertices).toEqual(before);
     expect(source.lods).toBeUndefined();
@@ -82,7 +82,7 @@ it.each([NaN, Infinity, -0.01, 1.01])('rejects invalid error budget %s', async (
 it('rejects conflicting authored chains, malformed geometry, coverage, and ratios', async () => {
   const source = createSphereGeometry(1).unwrap();
   for (const mesh of [
-    { ...source, lods: [{ mesh: guid(3), screenCoverage: 0.5 }] },
+    { ...source, lods: [{ mesh: guid(3), screenSize: 0.5 }] },
     { ...source, indices: new Uint32Array([0, 1, 99999]) },
     {
       ...source,
@@ -94,7 +94,7 @@ it('rejects conflicting authored chains, malformed geometry, coverage, and ratio
   for (const changed of [
     [{ ...required(levels[0]), triangleRatio: 1 }],
     [{ ...required(levels[0]), triangleRatio: -1 }],
-    [{ ...required(levels[0]), screenCoverage: 0 }],
+    [{ ...required(levels[0]), screenSize: 0 }],
     [required(levels[0]), { ...required(levels[1]), mesh: required(levels[0]).mesh }],
   ])
     expect((await generateMeshLods(source, { levels: changed, maxError: 0.01 })).ok).toBe(false);

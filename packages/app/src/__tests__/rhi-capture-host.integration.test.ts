@@ -12,7 +12,7 @@ import {
 import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
-import { createApp } from '../create-app';
+import { createAppFromAssemble as createApp } from '../app-assembly';
 import {
   bindRhiCaptureFrameDriver,
   createRhiCapture,

@@ -2,7 +2,7 @@
 #import forgeax_material::water_deformation_v1::{WaterDeformationInput, WaterDeformationOutput}
 #import forgeax_material::water_waves::{waterBodyData, waterHeightMappingVS, waterWaveDepthAt, waterBodyVelocity, evaluateWaterWavesForward, waterWrappedPhase}
 #if WATER_SHALLOW_SIMULATION == true
-#import forgeax_material::water_advanced_sampling::{shallowUv, shallowPreviousUv, shallowInside, shallowGrid, shallowPreviousGrid, shallowSurfaceNormal, shallowPreviousSurfaceNormal, shallowCompositionWeight, shallowComposeNormal, shallowResidualHeight}
+#import forgeax_material::water_advanced_sampling::{shallowUv, shallowPreviousUv, shallowInside, shallowGrid, shallowPreviousGrid, shallowSampleGrid, shallowCompositionWeight, shallowComposeNormal, shallowResidualHeight}
 #endif
 #if WATER_OCEAN_PATCH == true
 #import forgeax_material::water_advanced_sampling::{oceanPatchSample, oceanPatchPreviousSample}
@@ -42,6 +42,26 @@ fn waterTransitionDeformation(input: WaterDeformationInput, current: vec3<f32>, 
 }
 #endif
 
+#if WATER_SHALLOW_SIMULATION == true
+#if WATER_SHALLOW_ADDITIVE == false
+struct ShallowDeformation {
+  position: vec3<f32>,
+  normal: vec3<f32>,
+};
+
+fn replaceShallowDeformation(
+  originalXZ: vec2<f32>, base: ShallowDeformation, uv: vec2<f32>, row: i32,
+) -> ShallowDeformation {
+  let weight = shallowCompositionWeight(uv);
+  if (weight <= 0.0) { return base; }
+  let height = shallowSampleGrid(uv, row).x;
+  let position = mix(base.position, vec3<f32>(originalXZ.x, height, originalXZ.y), weight);
+  let normal = shallowComposeNormal(uv, row, height - base.position.y, base.normal);
+  return ShallowDeformation(position, normal);
+}
+#endif
+#endif
+
 fn deform_water_vertex(input: WaterDeformationInput) -> WaterDeformationOutput {
   if (input.displacementMode != 0u) {
     return WaterDeformationOutput(input.positionM, input.previousPositionM, input.normalYUp, input.normalYUp, 1.0, input.bodyRenderIndex);
@@ -55,22 +75,6 @@ fn deform_water_vertex(input: WaterDeformationInput) -> WaterDeformationOutput {
   current = waterHeightMappingVS(input.bodyRenderIndex, current, vec3<f32>(0.0)).worldPositionM;
   previous = waterHeightMappingVS(input.bodyRenderIndex, previous, vec3<f32>(0.0)).worldPositionM;
 #endif
-  #if WATER_SHALLOW_SIMULATION == true
-  #if WATER_SHALLOW_ADDITIVE == false
-  let shallowCurrentUv=shallowUv(current.xz);
-  if(shallowInside(shallowCurrentUv)){
-    current.y=shallowGrid(shallowCurrentUv).x;
-    currentNormal=shallowSurfaceNormal(shallowCurrentUv);
-    waveWeight.x=0.0;
-  }
-  let previousUv=shallowPreviousUv(previous.xz);
-  if(shallowInside(previousUv)){
-    previous.y=shallowPreviousGrid(previousUv).x;
-    previousNormal=shallowPreviousSurfaceNormal(previousUv);
-    waveWeight.y=0.0;
-  }
-  #endif
-  #endif
   #if WATER_OCEAN_PATCH == true
   #if WATER_OCEAN_DISPLACEMENT == true
   let oceanCurrent=oceanPatchSample(current.xz);
@@ -104,6 +108,15 @@ fn deform_water_vertex(input: WaterDeformationInput) -> WaterDeformationOutput {
     deformation.previousPositionM.y+=residual*shallowCompositionWeight(previousUv);
     deformation.previousNormalYUp=shallowComposeNormal(previousUv,1,residual,deformation.previousNormalYUp);
   }
+#else
+  let currentShallow = replaceShallowDeformation(current.xz,
+    ShallowDeformation(deformation.currentPositionM, deformation.currentNormalYUp), shallowUv(current.xz), 0);
+  let previousShallow = replaceShallowDeformation(previous.xz,
+    ShallowDeformation(deformation.previousPositionM, deformation.previousNormalYUp), shallowPreviousUv(previous.xz), 1);
+  deformation.currentPositionM = currentShallow.position;
+  deformation.previousPositionM = previousShallow.position;
+  deformation.currentNormalYUp = currentShallow.normal;
+  deformation.previousNormalYUp = previousShallow.normal;
 #endif
 #endif
   return deformation;

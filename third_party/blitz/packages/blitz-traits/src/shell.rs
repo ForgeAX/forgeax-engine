@@ -80,6 +80,8 @@ pub struct Viewport {
     pub window_size: (u32, u32),
     pub hidpi_scale: f32,
     pub zoom: f32,
+    /// Safe area in CSS pixels in top, right, bottom, left order.
+    pub safe_area_insets: [f32; 4],
 }
 
 impl Default for Viewport {
@@ -88,6 +90,7 @@ impl Default for Viewport {
             window_size: (0, 0),
             hidpi_scale: 1.0,
             zoom: 1.0,
+            safe_area_insets: [0.0; 4],
             color_scheme: ColorScheme::Light,
             prefers_reduced_motion: false,
         }
@@ -105,6 +108,7 @@ impl Viewport {
             window_size: (physical_width, physical_height),
             hidpi_scale: scale_factor,
             zoom: 1.0,
+            safe_area_insets: [0.0; 4],
             color_scheme,
             prefers_reduced_motion: false,
         }

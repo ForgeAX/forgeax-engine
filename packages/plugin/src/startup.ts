@@ -57,6 +57,14 @@ function descendant(fiber: Fiber, root: Fiber): boolean {
   }
 }
 
+function observedTree(observed: ReadonlySet<Fiber>, root: Fiber, liveOnly = false): Fiber[] {
+  const tree: Fiber[] = [];
+  for (const fiber of observed) {
+    if ((!liveOnly || fiber.uid !== null) && descendant(fiber, root)) tree.push(fiber);
+  }
+  return tree;
+}
+
 export interface PluginCleanupResult {
   readonly cleanup: 'completed' | 'timeout' | 'failed';
   readonly cause?: unknown;
@@ -246,8 +254,8 @@ async function startPluginTree(
       const observedRoot = root;
       const failObserver = async (cause: unknown) => {
         controller.abort();
-        const tree = [...observed].filter((fiber) => descendant(fiber, observedRoot));
-        if (!tree.includes(observedRoot)) tree.push(observedRoot);
+        const tree = observedTree(observed, observedRoot);
+        if (!observed.has(observedRoot)) tree.push(observedRoot);
         const snapshots = tree.map(inspectPluginFiber);
         const cleanup = await settlePluginDisposal(
           observedRoot,
@@ -274,12 +282,11 @@ async function startPluginTree(
         return await failObserver(cause);
       }
     }
-    const mountedRoot = root;
     while (root && !controller.signal.aborted) {
-      const tree = [...observed].filter((fiber) => descendant(fiber, mountedRoot ?? fiber));
-      if (!tree.includes(root)) tree.push(root);
-      const live = tree.filter((fiber) => fiber.uid !== null);
-      if (root.uid === null || live.some((fiber) => fiber.state === 3)) break;
+      if (root.uid === null) break;
+      const live = observedTree(observed, root, true);
+      if (!observed.has(root)) live.push(root);
+      if (live.some((fiber) => fiber.state === 3)) break;
       if (live.every((fiber) => fiber.state === 2 && !fiber.inertia)) {
         const before = revision;
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -292,9 +299,7 @@ async function startPluginTree(
       });
       wake = undefined;
     }
-    const tree = root
-      ? [...observed].filter((fiber) => descendant(fiber, mountedRoot ?? fiber))
-      : [];
+    const tree = root ? observedTree(observed, root) : [];
     const snapshots = tree.map(inspectPluginFiber);
     const reason = startupFailureReason(expired, controller.signal.aborted, root);
     controller.abort();

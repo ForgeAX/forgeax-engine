@@ -7,6 +7,7 @@ import type {
   RhiError,
   RhiRenderPassEncoder,
 } from '@forgeax/engine-rhi';
+import { getOrInit } from '../assembly/bgl-helpers';
 import { type ShadowViewInspection, shadowViewIdentityKey } from '../gpu-driven/shadow-views';
 import type {
   ShadowCacheStatistics,
@@ -214,6 +215,15 @@ const EMPTY_SHADOW_RASTER: ShadowRasterInspection = Object.freeze({
   views: Object.freeze([]),
 });
 
+interface MutableShadowCacheStatistics {
+  revision?: ShadowUpdateRevision;
+  decisions: number;
+  hits: number;
+  rebuilds: number;
+  drawCount: number;
+  invalidations: Partial<Record<ShadowViewInvalidationReason, number>>;
+}
+
 /**
  * Per-frame shadow view decisions and draw counts. Entries are reused across
  * frames; the detached inspection is built only when a consumer reads it.
@@ -226,17 +236,7 @@ export class ShadowRasterLedger {
   private committed: ShadowRasterEntry[] = [];
   private committedLength = 0;
   private snapshot: ShadowRasterInspection | undefined = EMPTY_SHADOW_RASTER;
-  private readonly statistics = new Map<
-    string,
-    {
-      revision?: ShadowUpdateRevision;
-      decisions: number;
-      hits: number;
-      rebuilds: number;
-      drawCount: number;
-      invalidations: Partial<Record<ShadowViewInvalidationReason, number>>;
-    }
-  >();
+  private readonly statistics = new Map<string, MutableShadowCacheStatistics>();
   private readonly activeKeys = new Set<string>();
   private readonly recordedStaticViews = new Map<string, number>();
   private readonly counter = new DrawCountingRenderPass();
@@ -337,11 +337,17 @@ export class ShadowRasterLedger {
     for (let slot = 0; slot < this.stagedLength; slot += 1) {
       const entry = this.staged[slot] as ShadowRasterEntry;
       active.add(entry.key);
-      let statistics = this.statistics.get(entry.key);
-      if (statistics === undefined) {
-        statistics = { decisions: 0, hits: 0, rebuilds: 0, drawCount: 0, invalidations: {} };
-        this.statistics.set(entry.key, statistics);
-      }
+      const statistics = getOrInit(
+        this.statistics,
+        entry.key,
+        (): MutableShadowCacheStatistics => ({
+          decisions: 0,
+          hits: 0,
+          rebuilds: 0,
+          drawCount: 0,
+          invalidations: {},
+        }),
+      );
       statistics.decisions += 1;
       statistics.drawCount += entry.drawCount;
       if (entry.invalidationReason === undefined) statistics.hits += 1;
@@ -424,31 +430,24 @@ export class ShadowRasterLedger {
         drawCount: accumulated.drawCount,
         invalidations: Object.freeze({ ...accumulated.invalidations }),
       });
-      const culled = {
-        statistics,
-        ...(entry.texelCulled === undefined ? {} : { texelCulled: entry.texelCulled }),
-        ...(entry.cameraCulled === undefined ? {} : { cameraCulled: entry.cameraCulled }),
-      };
-      if (entry.invalidationReason === undefined) {
-        views.push(
-          Object.freeze({
-            identity: entry.identity,
-            cache: 'hit',
-            drawCount: entry.drawCount,
-            ...culled,
-          }),
-        );
-        continue;
-      }
-      passCount += 1;
+      const reason = entry.invalidationReason;
+      if (reason !== undefined) passCount += 1;
       views.push(
         Object.freeze({
           identity: entry.identity,
-          cache: 'miss',
-          invalidationReason: entry.invalidationReason,
           drawCount: entry.drawCount,
-          ...culled,
-          ...(entry.dirtyRectCount === undefined ? {} : { dirtyRectCount: entry.dirtyRectCount }),
+          statistics,
+          ...(entry.texelCulled === undefined ? {} : { texelCulled: entry.texelCulled }),
+          ...(entry.cameraCulled === undefined ? {} : { cameraCulled: entry.cameraCulled }),
+          ...(reason !== undefined
+            ? {
+                cache: 'miss' as const,
+                invalidationReason: reason,
+                ...(entry.dirtyRectCount === undefined
+                  ? {}
+                  : { dirtyRectCount: entry.dirtyRectCount }),
+              }
+            : { cache: 'hit' as const }),
         }),
       );
     }

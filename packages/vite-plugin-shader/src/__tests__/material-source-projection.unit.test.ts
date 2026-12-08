@@ -1,6 +1,6 @@
 import type { MaterialShaderManifestEntry } from '@forgeax/engine-shader';
 import { describe, expect, it } from 'vitest';
-import { inlineMaterialShaderComposedWgsl } from '../material-source-projection.js';
+import { inlineMaterialShaderComposedWgsl } from '../index.js';
 
 const sourcePath = '/packages/shader/src/default-standard-pbr.wgsl';
 const identifier = 'forgeax::default-standard-pbr';

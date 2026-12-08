@@ -1,114 +1,10 @@
 [
   {
-    "file": "apps/learn-render/1.getting-started/1.hello-window/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/1.getting-started/2.hello-triangle/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/1.getting-started/3.shaders/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
     "file": "apps/learn-render/1.getting-started/4.textures/src/__tests__/onerror-gate.browser.test.ts",
     "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
   },
   {
-    "file": "apps/learn-render/1.getting-started/5.transformations/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/1.getting-started/6.coordinate-systems/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/1.getting-started/7.camera/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/2.lighting/1.colors/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/2.lighting/2.basic-lighting/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/2.lighting/3.materials/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/2.lighting/4.lighting-maps/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/2.lighting/5.light-casters/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/2.lighting/6.multiple-lights/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/1.depth-testing/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/10.anti-aliasing-msaa/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/2.stencil-testing/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/3.blending/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/4.face-culling/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/5.framebuffers/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
     "file": "apps/learn-render/4.advanced-opengl/6.cubemaps/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/7.advanced-glsl-ubo/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/1.advanced-lighting/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/2.gamma-correction/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/3.1.shadow-mapping/3.full/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/3.2.point-shadows/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/3.3.csm/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/4.normal-mapping/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/5.parallax-mapping/src/__tests__/onerror-gate.browser.test.ts",
     "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
   },
   {
@@ -120,27 +16,7 @@
     "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
   },
   {
-    "file": "apps/learn-render/5.advanced-lighting/8.deferred-shading/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
     "file": "apps/learn-render/5.advanced-lighting/9.ssao/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/6.pbr/2.ibl-irradiance/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/6.pbr/3.ibl-specular/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/6.pbr/4.render-target-reflection/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/6.pbr/4.transmission-refraction/src/__tests__/onerror-gate.browser.test.ts",
     "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
   },
   {
@@ -292,11 +168,6 @@
   {
     "file": "packages/three/src/__tests__/environment-response.browser.test.ts",
     "reason": "Full Three reference comparison; daily retains bridge render, texture, directional-shadow and runtime material/shadow owners."
-  },
-  {
-    "file": "packages/three/src/__tests__/node-inputs.browser.test.ts",
-    "reason": "Expanded r187 pixel comparison. Daily Browser retains bound and material references, node instance inputs and node family pixels. The Dawn suites cover the same input fixtures.",
-    "retained": "packages/three/src/__tests__/bound-reference-inputs.browser.test.ts"
   },
   {
     "file": "packages/three/src/__tests__/transmission-output.browser.test.ts",
@@ -787,5 +658,318 @@
   {
     "file": "packages/shader/src/__tests__/sdf-surface-pool.dawn.test.ts",
     "reason": "Extended GI native correctness and adversarial evidence remains in the full Dawn profile. Retain the existing PR renderer smoke and focused unit checks."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-skin-deferred.browser.test.ts",
+    "reason": "World skinning and replay retain the forward pixel oracle. The rigid deferred oracle separately exercises deferred channel masking.",
+    "retained": "packages/runtime/src/__tests__/lighting-channels-world-skin-forward.browser.test.ts"
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-rigid-forward.browser.test.ts",
+    "reason": "The identical World rigid scene retains deferred draw and replay. Forward membership retains both skinning and rigid publication cases.",
+    "retained": "packages/runtime/src/__tests__/lighting-channels-world-rigid-deferred.browser.test.ts"
+  },
+  {
+    "file": "packages/runtime/src/__tests__/cube-plane-shadow-contact-deferred.browser.test.ts",
+    "reason": "The forward pixel matrix covers the same camera, caster, bias, scale and filter inputs. Independent deferred lighting and shadow receivers remain in core.",
+    "retained": "packages/runtime/src/__tests__/cube-plane-shadow-contact.browser.test.ts"
+  },
+  {
+    "file": "packages/three/src/__tests__/scene-format-addons-render.dawn.test.ts",
+    "reason": "Browser runs the same legacy scene, static batching and animation journeys with an independent display comparison.",
+    "retained": "packages/three/src/__tests__/scene-format-addons-render.browser.test.ts"
+  },
+  {
+    "file": "packages/three/src/__tests__/point-colors.dawn.test.ts",
+    "reason": "Browser exercises each point color mode and checks mapped additive sprites against the r187 raster size.",
+    "retained": "packages/three/src/__tests__/point-colors.browser.test.ts"
+  },
+  {
+    "file": "apps/modeling-show/__tests__/show.dawn.test.ts",
+    "reason": "Heavy modeling showcase capture runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/texture.browser.test.ts",
+    "reason": "Covered by texture.dawn.test.ts in PR Dawn; full Browser retained in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/render.browser.test.ts",
+    "reason": "Covered by render.dawn.test.ts in PR Dawn; full Browser retained in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/shadow-directional.browser.test.ts",
+    "reason": "Heavy multi-minute shadow sweep covered by Dawn shadow gates; retained in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/hooked-material.browser.test.ts",
+    "reason": "Covered by hooked-material.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/interop.browser.test.ts",
+    "reason": "Covered by interop.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-physical.browser.test.ts",
+    "reason": "Covered by lighting-channels.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/curved-shadow-receiver.browser.test.ts",
+    "reason": "Covered by curved-shadow-receiver.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/ies-local-lights.browser.test.ts",
+    "reason": "Covered by PR Dawn local-light suites; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/point-light-decay.browser.test.ts",
+    "reason": "Covered by PR Dawn point-light suites; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/cube-plane-shadow-contact.browser.test.ts",
+    "reason": "Covered by cube-plane-shadow-contact.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/volumetric-fog-world-time.browser.test.ts",
+    "reason": "Heavy volumetric fog rendering sweep; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts",
+    "reason": "Covered by surface-standard-pipeline.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/subsurface.browser.test.ts",
+    "reason": "Covered by subsurface.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/app/__tests__/subsurface.browser.test.ts",
+    "reason": "Heavy subsurface App sweep; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lod-transition.browser.test.ts",
+    "reason": "Covered by lod-transition.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/multi-camera-vfx.browser.test.ts",
+    "reason": "Covered by multi-camera-vfx.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/direct-light/__tests__/direct-light.browser.test.ts",
+    "reason": "Covered by direct-light.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/ibl/__tests__/ibl.browser.test.ts",
+    "reason": "Covered by ibl.dawn.test.ts in PR Dawn; retained in Nightly."
+  },
+  {
+    "file": "packages/modeling/examples/mech-gt/__tests__/s6c.case.dawn.test.ts",
+    "reason": "Heavy modeling example capture belongs to modeling submodule CI and Nightly."
+  },
+  {
+    "file": "packages/modeling/examples/mech-gt/__tests__/s6.case.dawn.test.ts",
+    "reason": "Heavy modeling example capture belongs to modeling submodule CI and Nightly."
+  },
+  {
+    "file": "packages/modeling/src/__tests__/bake-atoms.dawn.test.ts",
+    "reason": "Full 1024-square bake correspondence belongs to modeling submodule CI and Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/extended-lighting/__tests__/probe.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/extended-lighting/__tests__/recovery.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/extended-lighting/__tests__/rect-area.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/extended-lighting/__tests__/spot-modifiers.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/cases/material-alpha/__tests__/alpha.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/src/visual/__tests__/vertex-color-forgeax.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/src/visual/__tests__/vertex-color-three.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "apps/parity/color-lighting/src/visual/__tests__/vertex-color-visual.browser.test.ts",
+    "reason": "Covered by PR Dawn color-lighting parity suite; full Browser parity runs in Nightly."
+  },
+  {
+    "file": "packages/render/src/__tests__/raytracing/material-publication.browser.test.ts",
+    "reason": "Raytracing pipelines are covered by PR Dawn; full Browser raytracing runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-publication-rigid-forward.browser.test.ts",
+    "reason": "Representative lighting-channels-views-world + lifecycle run in PR Browser; Dawn covers full matrix; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-instances.browser.test.ts",
+    "reason": "Representative lighting-channels-views-world + lifecycle run in PR Browser; Dawn covers full matrix; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-rigid-deferred.browser.test.ts",
+    "reason": "Representative lighting-channels-views-world + lifecycle run in PR Browser; Dawn covers full matrix; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-sections.browser.test.ts",
+    "reason": "Representative lighting-channels-views-world + lifecycle run in PR Browser; Dawn covers full matrix; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-skin-forward.browser.test.ts",
+    "reason": "Representative lighting-channels-views-world + lifecycle run in PR Browser; Dawn covers full matrix; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/lighting-channels-world-transparent.browser.test.ts",
+    "reason": "Representative lighting-channels-views-world + lifecycle run in PR Browser; Dawn covers full matrix; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shadow-contact-centimeter-1024.browser.test.ts",
+    "reason": "shadow-contact-webgl2-column runs in PR Browser; remaining shadow-contact permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shadow-contact-centimeter-2048.browser.test.ts",
+    "reason": "shadow-contact-webgl2-column runs in PR Browser; remaining shadow-contact permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shadow-contact-column.browser.test.ts",
+    "reason": "shadow-contact-webgl2-column runs in PR Browser; remaining shadow-contact permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/shadow-contact-webgl2-centimeter.browser.test.ts",
+    "reason": "shadow-contact-webgl2-column runs in PR Browser; remaining shadow-contact permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/solar-atmosphere-calibration.browser.test.ts",
+    "reason": "atmosphere-full-webgl2 runs in PR Browser; WebGPU atmosphere permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/solar-atmosphere-fog-time.browser.test.ts",
+    "reason": "atmosphere-full-webgl2 runs in PR Browser; WebGPU atmosphere permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/solar-atmosphere-mesh-occlusion.browser.test.ts",
+    "reason": "atmosphere-full-webgl2 runs in PR Browser; WebGPU atmosphere permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/solar-atmosphere-transparent-deferred.browser.test.ts",
+    "reason": "atmosphere-full-webgl2 runs in PR Browser; WebGPU atmosphere permutations run in Nightly."
+  },
+  {
+    "file": "packages/runtime/src/__tests__/solar-atmosphere-transparent-forward.browser.test.ts",
+    "reason": "atmosphere-full-webgl2 runs in PR Browser; WebGPU atmosphere permutations run in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/addon-passes.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/anisotropy.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/authoring-addons-render.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/bound-reference-inputs.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/cpu-addons-render.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/data-addons-render.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/eager-texture.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/features-1.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/features-2.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/features-3.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/material-reference-inputs.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/node-family.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/node-material-instance.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/node-materials.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/opaque-order.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/point-colors.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/procedural-addons-render.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/renderer-target-state.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/scene-format-addons-render.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/shader-material.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/shader-pass.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/surface-expression-roughness.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/surface-expression-unlit.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/surface-expression.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/target-mips.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
+  },
+  {
+    "file": "packages/three/src/__tests__/target-surface.browser.test.ts",
+    "reason": "Covered by PR Dawn Three suite or representative features-0/material-output-0; full Browser runs in Nightly."
   }
 ]

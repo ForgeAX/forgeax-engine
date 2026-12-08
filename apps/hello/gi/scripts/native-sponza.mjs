@@ -8,7 +8,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { execFileSync } from "node:child_process";
 
 import { Transform } from "@forgeax/engine-scene";
-import { DIFFUSE_GI_TIER_BUDGETS, resolveDiffuseGiTier } from "@forgeax/engine-render";
+import {
+  DIFFUSE_GI_TIER_BUDGETS,
+  resolveDiffuseGiTier,
+  skyEnvironmentFromSun,
+} from "@forgeax/engine-render";
 import { summarizeGpuPassTimingIntervals } from "@forgeax/engine-render/internal";
 import { attachRecorder } from "@forgeax/engine-rhi-debug";
 import {
@@ -33,6 +37,8 @@ import {
   commandForKey,
   exposureForControls,
   initialHardwareRayTracing,
+  initialReflections,
+  initialSkyEnvironment,
   createRoamCamera,
   roamCameraPose,
 } from "./native-sponza-controls.mjs";
@@ -49,6 +55,20 @@ const height = Number(option("height", "900"));
 const warmupFrames = Number(option("warmup-frames", "120"));
 const durationSeconds = Number(option("duration-seconds", "150"));
 const maxFrames = Number(option("max-frames", "9000"));
+const maxInFlight = Number(option("max-in-flight", "2"));
+const targetFps = Number(option("target-fps", "60"));
+const presentModeOption = option("present-mode", "");
+const validPresentModes = new Set([
+  "",
+  "fifo",
+  "fifo-relaxed",
+  "mailbox",
+  "immediate",
+  "auto-vsync",
+  "auto-no-vsync",
+]);
+if (!validPresentModes.has(presentModeOption))
+  throw new Error(`invalid --present-mode ${presentModeOption}`);
 // Interactive previews retain readiness/input receipts without collecting timings.
 const collectTiming = option('collect-timing', 'false') === 'true';
 const gpuTimingOption = option('gpu-pass-timing', 'false');
@@ -60,9 +80,15 @@ const captureRhiBudgets = nativeSponzaCaptureBudgetsFromOptions(option);
 const captureRhiMaxResourceMiB = captureRhiBudgets.maxResourceMiB;
 const requestedMode = option("gi", "screen-probe");
 const requestedHardwareRayTracing = initialHardwareRayTracing(option("hardware-ray-tracing", "on"));
+const requestedReflections = initialReflections(option("reflections", "on"));
+const requestedSkyEnvironment = initialSkyEnvironment(option("sky-environment", "legacy"));
 const softwareTracing = option("software-tracing", "strict");
 if (softwareTracing !== "strict" && softwareTracing !== "mesh-df")
   throw new Error(`invalid --software-tracing ${softwareTracing}; choose strict or mesh-df`);
+const antialiasOption = option("antialias", "tsr");
+const antialiasModes = { none: 0, taa: 3, tsr: 5 };
+if (!(antialiasOption in antialiasModes))
+  throw new Error(`invalid --antialias ${antialiasOption}; choose none, taa or tsr`);
 const screenProbeTier = option("screen-probe-tier", "high");
 if (screenProbeTier !== "high" && screenProbeTier !== "epic")
   throw new Error(`invalid --screen-probe-tier ${screenProbeTier}; choose high or epic`);
@@ -93,14 +119,18 @@ for (const [name, value] of Object.entries({
   warmupFrames,
   durationSeconds,
   maxFrames,
+  maxInFlight,
   captureRhiMaxResourceMiB,
 }))
   if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`invalid ${name}`);
+if (maxInFlight > 2) throw new Error("--max-in-flight must be 1 or 2");
+if (!Number.isFinite(targetFps) || targetFps < 0)
+  throw new Error("--target-fps must be 0 (uncapped) or a positive number");
 if (!Number.isSafeInteger(captureRhiAfterReadyFrames) || captureRhiAfterReadyFrames < 0)
   throw new Error("capture-rhi-after-ready-frames must be 0 or a positive integer");
 if (durationSeconds > 160) throw new Error("--duration-seconds must be at most 160");
 
-const FRAME_TARGET_MS = 1000 / 60;
+const FRAME_TARGET_MS = targetFps > 0 ? 1000 / targetFps : 0;
 // A sub-millisecond Node timer rounds up and can slip an entire Windows timer tick.
 // Keep the absolute deadline so skipped short waits carry into the next frame.
 const FRAME_PACING_EARLY_TOLERANCE_MS = 1;
@@ -210,6 +240,8 @@ const report = {
   runtimeModules: undefined,
   requestedWindow: { width, height },
   requestedHardwareRayTracing,
+  requestedReflections,
+  requestedSkyEnvironment,
   requestedSoftwareTracing: softwareTracing,
   requestedScreenProbeTier: screenProbeTier,
   requestedProbeIrradiance: probeIrradiance,
@@ -339,7 +371,12 @@ try {
   report.catalogSha256 = sha256(catalogBytes);
   startup.finish('catalog');
   startup.begin('renderer');
-  nativeWindow = createNativeWindow({ title: "ForgeAX Native Sponza GI", width, height }).unwrap();
+  nativeWindow = createNativeWindow({
+    title: "ForgeAX Native Sponza GI",
+    width,
+    height,
+    ...(presentModeOption === "" ? {} : { presentMode: /** @type {any} */ (presentModeOption) }),
+  }).unwrap();
   installNavigatorGpu(nativeWindow.gpu).unwrap();
   let rendererRhi = nativeWindow.rhi;
   if (captureRhiAfterReadyFrames > 0) {
@@ -467,6 +504,7 @@ try {
     // The same filmic shoulder protects direct highlights in both exposure modes.
     world.set(cameraEntity, CameraComponent, {
       exposureMode, exposure, compensationEv, rangeEv, rates, tonemap: TONEMAP_UE_FILMIC,
+      antialias: antialiasModes[antialiasOption],
     }).unwrap();
     report.exposure = { automatic: automaticExposure, ev: exposureEv };
   };
@@ -479,10 +517,20 @@ try {
   const baseProfile = gi.directProfile(renderer.inspect().profile);
   let mode = requestedMode;
   let hardwareRayTracing = requestedHardwareRayTracing;
+  let reflectionsEnabled = requestedReflections;
+  const sponzaEnvironment =
+    requestedSkyEnvironment === 'sun'
+      ? skyEnvironmentFromSun(SPONZA.light.direction, SPONZA.light.color, SPONZA.light.intensity)
+      : SPONZA.environment;
   const profileFor = (next) => {
     if (next === 'off') return baseProfile;
     const tier = next === 'screen-probe' ? screenProbeTier : 'medium';
-    const resolved = resolveDiffuseGiTier(tier, tierSceneFor(SPONZA), rendererCapabilities).unwrap();
+    const tierScene = {
+      ...tierSceneFor(SPONZA),
+      environment: sponzaEnvironment,
+      ...(reflectionsEnabled ? { reflections: true } : {}),
+    };
+    const resolved = resolveDiffuseGiTier(tier, tierScene, rendererCapabilities).unwrap();
     const diffuseGi = resolved.profile.diffuseGi;
     const profile = { ...baseProfile, ...resolved.profile };
     if (diffuseGi === undefined || !('field' in diffuseGi)) return profile;
@@ -544,7 +592,10 @@ try {
     );
     const presentationReady = surfacePresentation.ready;
     const giReady =
-      mode === "off" || (diffuseGi.state === "ready" && diffuseGi.submittedFrames > 0);
+      mode === "off" ||
+      (diffuseGi.state === "ready" &&
+        diffuseGi.submittedFrames > 0 &&
+        (!reflectionsEnabled || diffuseGi.fieldState === "ready"));
     const qualified = presentationReady && giReady;
     const byMode = (report.frameReadiness.byMode[mode] ??= {
       completed: 0,
@@ -710,6 +761,203 @@ try {
 
   let previousUpdate = performance.now();
   let sceneDrawStarted = false;
+  const inFlight = [];
+  const recordSettledSurface = (receipt) => {
+    const currentWindowFacts = nativeWindow.facts().unwrap();
+    const observedSurface = captureNativeSurfaceAfterFrame(
+      surfaceContext,
+      adapter,
+      receipt.frameId,
+      currentWindowFacts,
+    );
+    if (observedSurface !== undefined) {
+      surfaceSnapshot ??= observedSurface;
+      report.adapter.rendererDevice = surfaceSnapshot.rendererDevice;
+      report.renderer.surface = surfaceSnapshot.surface;
+      report.renderer.surfaceConfiguredFrameId ??= receipt.frameId;
+    } else {
+      report.renderer.surface = {
+        state: "unconfigured-after-completed-frame",
+        lastObservedFrameId: receipt.frameId,
+      };
+    }
+    // Keep surface/surfaceConfiguredFrameId as the initial configured identity.
+    // Current facts reuse this frame's observation and the same native query.
+    report.renderer.currentSurface = observedSurface?.surface ?? {
+      state: "unconfigured-after-completed-frame",
+      lastObservedFrameId: receipt.frameId,
+    };
+    report.renderer.currentSurfaceFrameId = receipt.frameId;
+    report.renderer.currentWindow = currentWindowFacts;
+    return observedSurface;
+  };
+  const collectGpuTimingSample = async (receipt, frameMode, frameReadiness) => {
+    if (
+      gpuTiming === undefined ||
+      gpuTiming.samples.length >= gpuTiming.sampleLimit ||
+      readyFramesForMode <= modeWarmupFrames ||
+      readyFramesForMode % GPU_TIMING_SAMPLE_STRIDE !== 0
+    )
+      return;
+    const observed = await renderer.observe(receipt, { include: ['timings'] });
+    const timings = observed.ok ? observed.value.timings : undefined;
+    const frame =
+      timings?.status === 'complete' || timings?.status === 'partial'
+        ? timings.frame
+        : undefined;
+    const sameFrame =
+      frame?.frameId === receipt.frameId && frame.deviceGeneration === receipt.deviceGeneration;
+    // The envelope includes measured inter-pass gaps. It has no outer GPU timestamps.
+    const intervals = sameFrame
+      ? summarizeGpuPassTimingIntervals(frame.passes, frame.timestampPeriodNanoseconds)
+      : undefined;
+    gpuTiming.samples.push({
+      frameId: receipt.frameId,
+      deviceGeneration: receipt.deviceGeneration,
+      mode: frameMode,
+      traversal: frameReadiness.diffuseGi.traversal,
+      sameFrame,
+      ...(observed.ok === false ? { error: observed.error } : { timings }),
+      intervals,
+    });
+  };
+  const recordQualifiedFrame = async (
+    receipt,
+    frameMode,
+    frameReadiness,
+    workMs,
+    completedAt,
+    qualifiedIntervalMs,
+  ) => {
+    report.qualifiedFrames++;
+    lastQualifiedCompletedAt = completedAt;
+    readyFramesForMode++;
+    await collectGpuTimingSample(receipt, frameMode, frameReadiness);
+    if (nativeRhiCapture?.idle === true && readyFramesForMode >= captureRhiAfterReadyFrames) {
+      report.rhiCapture = nativeRhiCapture.requestAfterCompletedFrame(receipt.frameId, frameMode);
+      await flushReport();
+      console.log(`[native-sponza] RHI capture armed after ready frame ${receipt.frameId}`);
+    }
+    const phaseName = readyFramesForMode <= modeWarmupFrames ? "warmup" : "steady";
+    const samples = blockSamples[phaseName];
+    samples.firstFrameId ??= receipt.frameId;
+    samples.lastFrameId = receipt.frameId;
+    if (collectTiming) samples.work.push(workMs);
+    samples.giSubmittedFrames.push(frameReadiness.diffuseGi.submittedFrames);
+    if (qualifiedIntervalMs !== null) samples.intervals.push(qualifiedIntervalMs);
+    if (samples.work.length >= BLOCK_FRAMES) flushBlock(phaseName);
+  };
+  const maybeWriteProgressReport = (
+    receipt,
+    frameMode,
+    observedSurface,
+    frameReadiness,
+    completedAt,
+  ) => {
+    if (progressWrite !== undefined || completedAt - lastProgressWriteAt < 1000) return;
+    report.currentFrame = {
+      frameId: receipt.frameId,
+      mode: frameMode,
+      presentation: receipt.presentation,
+      surfaceConfigured: observedSurface !== undefined,
+      presentationReady: frameReadiness.presentationReady,
+      completedReadyFrames: report.completedReadyFrames,
+      diffuseGi: frameReadiness.diffuseGi,
+      qualifiedForTiming: collectTiming && frameReadiness.qualified,
+    };
+    if (report.camera !== undefined) {
+      report.camera.current = cameraSnapshot(roamCamera);
+      report.camera.pathLengthMeters = cameraTravelMeters;
+    }
+    report.elapsedSeconds = (completedAt - sessionStartedAt) / 1000;
+    report.startup = startup.snapshot();
+    report.debugUi = debugUi.snapshot();
+    report.hardwareRayTracing = { allowed: hardwareRayTracing, actual: inspectGi() };
+    report.exposure.inspection = renderer.inspect().output.autoExposure;
+    progressWrite = atomicWrite(report)
+      .catch((error) => { progressWriteFailure = { error }; })
+      .finally(() => { progressWrite = undefined; });
+    lastProgressWriteAt = completedAt;
+  };
+  const settleFrame = async (entry) => {
+    const { receipt, drawStarted, drawMs, mode: frameMode } = entry;
+    const completed = await receipt.completed;
+    if (completed.ok === false)
+      throw new Error(
+        `native frame ${receipt.frameId} did not complete: ${JSON.stringify(completed.error)}`,
+      );
+    const completedAt = performance.now();
+    const captured = await nativeRhiCapture?.afterFrame(receipt.frameId, frameMode);
+    if (captured !== undefined) {
+      report.rhiCapture = captured;
+      await flushReport();
+      console.log(`[native-sponza] RHI capture ${captured.status}; ${JSON.stringify(captured)}`);
+    }
+    lastFrameId = receipt.frameId;
+    totalCompletedFrames++;
+    report.completedFrames = totalCompletedFrames;
+    lastCompletedFrameId = receipt.frameId;
+    const workMs = collectTiming ? completedAt - drawStarted : undefined;
+    const observedSurface = recordSettledSurface(receipt);
+    const frameReadiness = recordFrameReadiness(receipt, observedSurface !== undefined);
+    if (startup.loading) {
+      startup.observeFrame(frameReadiness, drawStarted, completedAt);
+      if (!startup.loading) {
+        // The first visible view uses its own histogram. The exposure owner
+        // starts a new history when the Camera enters UE adaptation.
+        if (automaticExposure) applyExposure();
+        debugUi.updateStartup(startup.snapshot());
+      }
+    }
+    if (frameReadiness.presentationReady) report.completedReadyFrames++;
+    const completedIntervalMs =
+      lastCompletedAt === undefined ? null : completedAt - lastCompletedAt;
+    lastCompletedAt = completedAt;
+    const qualifiedIntervalMs =
+      frameReadiness.qualified && lastQualifiedCompletedAt !== undefined
+        ? completedAt - lastQualifiedCompletedAt
+        : null;
+    frameSamples.push({
+      frameId: receipt.frameId,
+      mode: frameMode,
+      presentation: receipt.presentation,
+      surfaceConfigured: observedSurface !== undefined,
+      surfaceConfiguredFrameId: report.renderer.surfaceConfiguredFrameId,
+      presentationReady: frameReadiness.presentationReady,
+      diffuseGi: frameReadiness.diffuseGi,
+      qualifiedForTiming: collectTiming && frameReadiness.qualified,
+      workMs,
+      drawMs: collectTiming ? drawMs : undefined,
+      completedIntervalMs: collectTiming ? completedIntervalMs : undefined,
+      qualifiedIntervalMs: collectTiming ? qualifiedIntervalMs : undefined,
+    });
+    if (frameReadiness.qualified) {
+      await recordQualifiedFrame(
+        receipt,
+        frameMode,
+        frameReadiness,
+        workMs,
+        completedAt,
+        qualifiedIntervalMs,
+      );
+    } else {
+      report.unqualifiedCompletedFrames++;
+    }
+    maybeWriteProgressReport(receipt, frameMode, observedSurface, frameReadiness, completedAt);
+    if (frameReadiness.invalidReadySurface)
+      throw new Error(
+        `native Renderer reported frame ${receipt.frameId} ready without configuring the real window Surface`,
+      );
+    if (errors.length > 0)
+      throw new Error(
+        `Renderer reported ${errors.length} error(s): ${JSON.stringify(errors.at(-1))}`,
+      );
+  };
+  const drainInFlight = async () => {
+    while (inFlight.length > 0) {
+      await settleFrame(inFlight.shift());
+    }
+  };
   process.on("SIGINT", () => {
     stopReason ??= "sigint";
     running = false;
@@ -747,7 +995,7 @@ try {
           key, code: event.code, repeat: event.repeat,
           shiftKey: heldKeys.has('ShiftLeft') || heldKeys.has('ShiftRight') });
         if (event.kind === 'key-down' && !event.repeat) {
-          const command = commandForKey(event.code);
+          const command = commandForKey(event.code, event);
           if (command !== undefined) commands.push({ command, source: event.code });
         }
       }
@@ -767,6 +1015,15 @@ try {
       else if (command === 'toggle-hardware') {
         hardwareRayTracing = !hardwareRayTracing;
         setMode(mode, source, true);
+      }
+      else if (command === 'toggle-reflections') {
+        reflectionsEnabled = !reflectionsEnabled;
+        setMode(mode, source, true);
+      }
+      else if (command === 'toggle-fullscreen') {
+        await drainInFlight();
+        const current = nativeWindow.facts().unwrap();
+        nativeWindow.setFullscreen(!(current.fullscreen ?? false)).unwrap();
       }
       else if (command === 'reset-camera') {
         roamCamera = createRoamCamera(SPONZA.camera);
@@ -821,6 +1078,9 @@ try {
       nextUiUpdateAt = now + 250;
     }
 
+    if (nativeRhiCapture !== undefined && !nativeRhiCapture.idle) {
+      await drainInFlight();
+    }
     const captureStart = await nativeRhiCapture?.beforeNextFrame();
     if (captureStart !== undefined) {
       report.rhiCapture = { ...report.rhiCapture, ...captureStart };
@@ -839,166 +1099,33 @@ try {
     });
     if (submitted.ok === false)
       throw new Error(`native draw failed: ${JSON.stringify(submitted.error)}`);
+    const drawFinished = performance.now();
     const receipt = submitted.value;
-    const completed = await receipt.completed;
-    if (completed.ok === false)
-      throw new Error(
-        `native frame ${receipt.frameId} did not complete: ${JSON.stringify(completed.error)}`,
-      );
-    const completedAt = performance.now();
-    const captured = await nativeRhiCapture?.afterFrame(receipt.frameId, mode);
-    if (captured !== undefined) {
-      report.rhiCapture = captured;
-      await flushReport();
-      console.log(`[native-sponza] RHI capture ${captured.status}; ${JSON.stringify(captured)}`);
-    }
-    lastFrameId = receipt.frameId;
-    totalCompletedFrames++;
-    report.completedFrames = totalCompletedFrames;
-    lastCompletedFrameId = receipt.frameId;
-    const workMs = collectTiming ? completedAt - drawStarted : undefined;
-    const currentWindowFacts = nativeWindow.facts().unwrap();
-    const observedSurface = captureNativeSurfaceAfterFrame(
-      surfaceContext,
-      adapter,
-      receipt.frameId,
-      currentWindowFacts,
-    );
-    if (observedSurface !== undefined) {
-      surfaceSnapshot ??= observedSurface;
-      report.adapter.rendererDevice = surfaceSnapshot.rendererDevice;
-      report.renderer.surface = surfaceSnapshot.surface;
-      report.renderer.surfaceConfiguredFrameId ??= receipt.frameId;
-    } else {
-      report.renderer.surface = {
-        state: "unconfigured-after-completed-frame",
-        lastObservedFrameId: receipt.frameId,
-      };
-    }
-    // Keep surface/surfaceConfiguredFrameId as the initial configured identity.
-    // Current facts reuse this frame's observation and the same native query.
-    report.renderer.currentSurface = observedSurface?.surface ?? {
-      state: "unconfigured-after-completed-frame",
-      lastObservedFrameId: receipt.frameId,
-    };
-    report.renderer.currentSurfaceFrameId = receipt.frameId;
-    report.renderer.currentWindow = currentWindowFacts;
-    const frameReadiness = recordFrameReadiness(receipt, observedSurface !== undefined);
-    if (startup.loading) {
-      startup.observeFrame(frameReadiness, drawStarted, completedAt);
-      if (!startup.loading) {
-        // The first visible view uses its own histogram. The exposure owner
-        // starts a new history when the Camera enters UE adaptation.
-        if (automaticExposure) applyExposure();
-        debugUi.updateStartup(startup.snapshot());
-      }
-    }
-    if (frameReadiness.presentationReady) report.completedReadyFrames++;
-    const completedIntervalMs =
-      lastCompletedAt === undefined ? null : completedAt - lastCompletedAt;
-    lastCompletedAt = completedAt;
-    let qualifiedIntervalMs = null;
-    if (frameReadiness.qualified && lastQualifiedCompletedAt !== undefined)
-      qualifiedIntervalMs = completedAt - lastQualifiedCompletedAt;
-    frameSamples.push({
-      frameId: receipt.frameId,
+    inFlight.push({
+      receipt,
+      drawStarted,
+      drawMs: drawFinished - drawStarted,
       mode,
-      presentation: receipt.presentation,
-      surfaceConfigured: observedSurface !== undefined,
-      surfaceConfiguredFrameId: report.renderer.surfaceConfiguredFrameId,
-      presentationReady: frameReadiness.presentationReady,
-      diffuseGi: frameReadiness.diffuseGi,
-      qualifiedForTiming: collectTiming && frameReadiness.qualified,
-      workMs,
-      completedIntervalMs: collectTiming ? completedIntervalMs : undefined,
-      qualifiedIntervalMs: collectTiming ? qualifiedIntervalMs : undefined,
     });
-    if (frameReadiness.qualified) {
-      report.qualifiedFrames++;
-      lastQualifiedCompletedAt = completedAt;
-      readyFramesForMode++;
-      if (
-        gpuTiming !== undefined &&
-        gpuTiming.samples.length < gpuTiming.sampleLimit &&
-        readyFramesForMode > modeWarmupFrames &&
-        readyFramesForMode % GPU_TIMING_SAMPLE_STRIDE === 0
-      ) {
-        const observed = await renderer.observe(receipt, { include: ['timings'] });
-        const timings = observed.ok ? observed.value.timings : undefined;
-        const frame = timings?.status === 'complete' || timings?.status === 'partial'
-          ? timings.frame
-          : undefined;
-        const sameFrame = frame?.frameId === receipt.frameId &&
-          frame.deviceGeneration === receipt.deviceGeneration;
-        // The envelope includes measured inter-pass gaps. It has no outer GPU timestamps.
-        const intervals = sameFrame
-          ? summarizeGpuPassTimingIntervals(frame.passes, frame.timestampPeriodNanoseconds)
-          : undefined;
-        gpuTiming.samples.push({
-          frameId: receipt.frameId,
-          deviceGeneration: receipt.deviceGeneration,
-          mode,
-          traversal: frameReadiness.diffuseGi.traversal,
-          sameFrame,
-          ...(observed.ok === false ? { error: observed.error } : { timings }),
-          intervals,
-        });
-      }
-      if (nativeRhiCapture?.idle === true && readyFramesForMode >= captureRhiAfterReadyFrames) {
-        report.rhiCapture = nativeRhiCapture.requestAfterCompletedFrame(receipt.frameId, mode);
-        await flushReport();
-        console.log(`[native-sponza] RHI capture armed after ready frame ${receipt.frameId}`);
-      }
-      const phaseName = readyFramesForMode <= modeWarmupFrames ? "warmup" : "steady";
-      const samples = blockSamples[phaseName];
-      samples.firstFrameId ??= receipt.frameId;
-      samples.lastFrameId = receipt.frameId;
-      if (collectTiming) samples.work.push(workMs);
-      samples.giSubmittedFrames.push(frameReadiness.diffuseGi.submittedFrames);
-      if (qualifiedIntervalMs !== null) samples.intervals.push(qualifiedIntervalMs);
-      if (samples.work.length >= BLOCK_FRAMES) flushBlock(phaseName);
-    } else {
-      report.unqualifiedCompletedFrames++;
+    const effectiveMaxInFlight =
+      startup.loading ||
+      (nativeRhiCapture !== undefined && !nativeRhiCapture.idle)
+        ? 1
+        : maxInFlight;
+    let settledThisIter = false;
+    while (inFlight.length >= effectiveMaxInFlight) {
+      await settleFrame(inFlight.shift());
+      settledThisIter = true;
     }
-    if (progressWrite === undefined && completedAt - lastProgressWriteAt >= 1000) {
-      report.currentFrame = {
-        frameId: receipt.frameId,
-        mode,
-        presentation: receipt.presentation,
-        surfaceConfigured: observedSurface !== undefined,
-        presentationReady: frameReadiness.presentationReady,
-        completedReadyFrames: report.completedReadyFrames,
-        diffuseGi: frameReadiness.diffuseGi,
-        qualifiedForTiming: collectTiming && frameReadiness.qualified,
-      };
-      if (report.camera !== undefined) {
-        report.camera.current = cameraSnapshot(roamCamera);
-        report.camera.pathLengthMeters = cameraTravelMeters;
-      }
-      report.elapsedSeconds = (completedAt - sessionStartedAt) / 1000;
-      report.startup = startup.snapshot();
-      report.debugUi = debugUi.snapshot();
-      report.hardwareRayTracing = { allowed: hardwareRayTracing, actual: inspectGi() };
-      report.exposure.inspection = renderer.inspect().output.autoExposure;
-      progressWrite = atomicWrite(report)
-        .catch((error) => { progressWriteFailure = { error }; })
-        .finally(() => { progressWrite = undefined; });
-      lastProgressWriteAt = completedAt;
+    if (settledThisIter && FRAME_TARGET_MS > 0) {
+      const nowAfterSettle = performance.now();
+      nextFrameAt += FRAME_TARGET_MS;
+      if (nextFrameAt < nowAfterSettle) nextFrameAt = nowAfterSettle;
+      const waitMs = nextFrameAt - performance.now();
+      if (waitMs > FRAME_PACING_EARLY_TOLERANCE_MS) await delay(waitMs);
     }
-    if (frameReadiness.invalidReadySurface)
-      throw new Error(
-        `native Renderer reported frame ${receipt.frameId} ready without configuring the real window Surface`,
-      );
-    if (errors.length > 0)
-      throw new Error(
-        `Renderer reported ${errors.length} error(s): ${JSON.stringify(errors.at(-1))}`,
-      );
-
-    nextFrameAt += FRAME_TARGET_MS;
-    if (nextFrameAt < completedAt) nextFrameAt = completedAt;
-    const waitMs = nextFrameAt - performance.now();
-    if (waitMs > FRAME_PACING_EARLY_TOLERANCE_MS) await delay(waitMs);
   }
+  await drainInFlight();
 
   flushBlock("warmup", false);
   flushBlock("steady", false);

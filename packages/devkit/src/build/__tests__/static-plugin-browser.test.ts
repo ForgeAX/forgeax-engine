@@ -24,7 +24,7 @@ import { chromium } from 'playwright';
 import { build, createServer, type Plugin, preview, type ViteDevServer } from 'vite';
 import { expect, it } from 'vitest';
 import { defined } from '../../__tests__/assert-defined.js';
-import { projectToolProjection } from '../../tools/project-tools.js';
+import { readProjectToolContracts } from '../../tools/project-tools.js';
 import { executionWorkerEntries } from '../execution-workers.js';
 import { discoverPluginAssets } from '../plugin-assets.js';
 import { pluginProgramsBuild, pluginRuntimeProjection } from '../plugin-programs.js';
@@ -269,7 +269,7 @@ it.each([
         }),
       );
       const inventory = await discoverPluginAssets({ root, assetRoots: ['assets'] });
-      const { tools } = await projectToolProjection(root, inventory);
+      const tools = await readProjectToolContracts(root, inventory);
       const workerEntry: Plugin = {
         name: 'static-worker-entry',
         resolveId: (id) => (id === 'virtual:static-worker' ? '\0static-worker' : null),

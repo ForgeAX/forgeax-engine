@@ -178,27 +178,15 @@ function sameShadowUniformRead(
   if (read.fields === undefined) return before.every((byte, index) => byte === after[index]);
   for (const name of read.fields) {
     const field = layout.uboLayout.entries.find((entry) => entry.name === name);
-    const coordinates =
-      field === undefined
-        ? layout.coordinateRecords.find(
-            (record) =>
-              record.transformMember === name ||
-              record.metadataMember === name ||
-              record.rotationMember === name,
-          )
-        : undefined;
-    const start =
-      field !== undefined
-        ? field.offset
-        : coordinates === undefined
-          ? undefined
-          : coordinates.offset +
-            (coordinates.transformMember === name
-              ? 0
-              : coordinates.metadataMember === name
-                ? 16
-                : 32);
-    if (start === undefined) return false;
+    let start = field?.offset;
+    if (start === undefined) {
+      const rec = layout.coordinateRecords.find(
+        (r) => r.transformMember === name || r.metadataMember === name || r.rotationMember === name,
+      );
+      if (rec === undefined) return false;
+      start =
+        rec.offset + (rec.transformMember === name ? 0 : rec.metadataMember === name ? 16 : 32);
+    }
     const size = field?.size ?? 16;
     for (let offset = start; offset < start + size; offset++)
       if (before[offset] !== after[offset]) return false;
@@ -331,8 +319,6 @@ export class ShadowMaterialContent {
     preparedMaterialTexture: RenderSystemRuntime['preparedMaterialTexture'],
     worldId: number,
   ): void {
-    const materials = this.entries.get(scope)?.materials;
-    if (materials?.has(resource)) return;
     const accepted = frame.get(resource);
     if (accepted !== undefined)
       this.capture(
@@ -341,7 +327,6 @@ export class ShadowMaterialContent {
         scope,
         preparedMaterialTexture,
         worldId,
-        materials,
         frame === this.materials,
       );
   }
@@ -353,9 +338,7 @@ export class ShadowMaterialContent {
     preparedMaterialTexture?: RenderSystemRuntime['preparedMaterialTexture'],
     worldId?: number,
   ): void {
-    const materials = this.entries.get(scope)?.materials;
-    if (materials?.has(resource)) return;
-    this.capture(resource, snapshot, scope, preparedMaterialTexture, worldId, materials, false);
+    this.capture(resource, snapshot, scope, preparedMaterialTexture, worldId, false);
   }
 
   private capture(
@@ -364,9 +347,10 @@ export class ShadowMaterialContent {
     scope: RenderResourceScope,
     preparedMaterialTexture: RenderSystemRuntime['preparedMaterialTexture'],
     worldId: number | undefined,
-    materials: ShadowScopeContent['materials'] | undefined,
     fromOwnedFrame: boolean,
   ): void {
+    let materials = this.entries.get(scope)?.materials;
+    if (materials?.has(resource)) return;
     const contract = shadowContract(snapshot);
     if (contract.passes.length === 0) return;
     const captured =

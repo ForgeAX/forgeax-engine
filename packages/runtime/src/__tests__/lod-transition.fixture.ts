@@ -75,7 +75,7 @@ export async function verifyLodTransition(
     testAssets(world)
       .create({
         ...root,
-        lods: [{ mesh: lowerGuid, screenCoverage: 0.5 }],
+        lods: [{ mesh: lowerGuid, screenSize: 0.5 }],
         lodHysteresis: width,
       })
       .unwrap();

@@ -17,7 +17,6 @@ import { err, ok, RhiError } from '@forgeax/engine-rhi';
 import type { MaterialShaderArtifact } from '@forgeax/engine-shader';
 import type { MaterialDynamicInputLayout } from '@forgeax/engine-types';
 import { isStripTopology } from '@forgeax/engine-types';
-import { requiresProbeBlendRecord } from '../assembly/material/artifact-probe-blend';
 import type { MeshGpuHandles } from '../device/gpu-residency';
 import { GpuDrivenPreparationError } from '../errors/gpu-driven';
 import {
@@ -52,6 +51,7 @@ import {
   type RecordProfileRunner,
   runRecordProfilePhase,
 } from '../record/render-context';
+import { STANDARD_OPAQUE_FRAGMENT_ENTRY } from '../record/standard-opaque-entry.js';
 import { primitiveForPipeline } from '../reflection/primitive-bindings';
 import type { CameraSnapshot } from '../render-contract';
 import type {
@@ -101,13 +101,6 @@ import {
   PreparedRasterPassCache,
 } from './prepared-raster-bundle';
 import { InitialViewPreparationOwner } from './production-initial-view';
-import {
-  bindSceneTables,
-  prepareProductionInputBindings,
-  prepareProductionStorageInputs,
-  readSourceResources,
-  sameInputViews,
-} from './production-input-bindings';
 import { registerRasterPipelinePreparation } from './production-pipeline-preparation';
 import { activeFrustum, occlusionCamera, shadowViewClipping } from './production-raster-camera';
 import {
@@ -122,7 +115,6 @@ import {
   rasterClassFor,
   rasterClassProjectionKey,
   rasterPipelineShapeKey,
-  selectRasterPipeline,
 } from './production-raster-classes';
 import type {
   CurrentCameraRaster,
@@ -147,12 +139,13 @@ import {
   selectedMaterialSlot,
   visibleWindowsFor,
 } from './production-raster-encode';
-import type {
-  PipelinePreparationJob,
-  PreparedRasterFrame,
-  ProjectedRasterGraph,
-  RasterGraphTarget,
-  RasterProjectionFrame,
+import {
+  type PipelinePreparationJob,
+  type PreparedRasterFrame,
+  type ProjectedRasterGraph,
+  RasterGraphIdentity,
+  type RasterGraphTarget,
+  type RasterProjectionFrame,
 } from './production-raster-frame';
 import {
   type GBufferOrderEvidence,
@@ -165,7 +158,14 @@ import {
   gbufferGeometryProgram,
   observeProductionGeometry,
 } from './production-raster-geometry-capture';
-import type { ProductionRasterInputs } from './production-raster-inputs';
+import {
+  bindSceneTables,
+  type ProductionRasterInputs,
+  prepareProductionInputBindings,
+  prepareProductionStorageInputs,
+  readSourceResources,
+  sameInputViews,
+} from './production-raster-inputs.js';
 import {
   admittedRasterBatchCount,
   lodCoverageMayFade,
@@ -230,7 +230,6 @@ import {
   shadowViewPass,
   surfaceArtifactInspection,
 } from './production-raster-support';
-import { RasterGraphIdentity } from './raster-graph-identity';
 import {
   createResidentRowPreparation,
   type ResidentRowPreparation,
@@ -282,6 +281,8 @@ type ShadowViewUpdateStorage = {
 
 const NO_CAMERA_BATCHES: readonly LiveRasterBatch[] = Object.freeze([]);
 const DIRECT_TOPOLOGY_SIGNATURE = () => 'direct';
+const internalRhiError = (expected: string, hint: string): RhiError =>
+  new RhiError({ code: 'internal-error', expected, hint });
 
 /**
  * Candidate order is the same address carried in rigid visibleItems.z. The
@@ -449,11 +450,7 @@ export class GpuDrivenProduction {
         return !production.disposed;
       },
       get idle() {
-        return (
-          !production.disposed &&
-          !production.residentPreparing &&
-          production.resourceFrames.size === 0
-        );
+        return production.isIdle();
       },
       get view() {
         return production.view;
@@ -464,15 +461,37 @@ export class GpuDrivenProduction {
       discard: (view) => {
         if (production.view === view) production.view = undefined;
       },
-      prepareConsumers: (scene, storage) =>
-        prepareProductionStorageInputs(
-          scene,
-          storage,
-          this.inputBindingViews(scene),
-          () => this.rasterInputState(),
-          (main, shadows) => this.acceptRasterInputs(main, shadows),
-        ),
+      prepareConsumers: (scene, storage) => this.prepareStorageInputs(scene, storage),
     });
+  }
+
+  private prepareStorageInputs(
+    scene: GpuScene,
+    storage: Parameters<typeof prepareProductionStorageInputs>[1],
+  ) {
+    return prepareProductionStorageInputs(
+      scene,
+      storage,
+      this.inputBindingViews(scene),
+      () => this.rasterInputState(),
+      (main, shadows) => this.acceptRasterInputs(main, shadows),
+    );
+  }
+
+  private assembleAndFilterForward(
+    input: GpuDrivenPrepareInput,
+    scene: PersistentGpuDrivenState,
+    resources: GpuSceneResourceFrame,
+  ): Result<FilteredFrame | undefined, GpuDrivenPreparationError> {
+    const prepared = this.assemblePrepared(
+      scene,
+      resources,
+      'forward',
+      input.batchExecutions,
+      input.meshByBinding,
+    );
+    if (!prepared.ok) return prepared;
+    return ok(this.filterFrame(input, scene, resources, prepared.value));
   }
 
   static forDevice(
@@ -492,20 +511,13 @@ export class GpuDrivenProduction {
   > {
     const invalid = () =>
       err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'one idle original Production and current prospective input',
-          hint: 'retry the original Source demand outside recording',
-        }),
+        RhiError.invalidDescriptor(
+          'one idle original Production and current prospective input',
+          'retry the original Source demand outside recording',
+        ),
       );
     const scene = input.scene;
-    if (
-      this.disposed ||
-      this.residentPreparing ||
-      this.resourceFrames.size !== 0 ||
-      scene === undefined
-    )
-      return invalid();
+    if (!this.isIdle() || scene === undefined) return invalid();
     this.residentPreparing = true;
     try {
       if (!current() || this.disposed || this.resourceFrames.size !== 0) return invalid();
@@ -529,22 +541,15 @@ export class GpuDrivenProduction {
     { readonly main: SubmissionPlan; readonly shadow?: SubmissionPlan },
     RhiError | GpuDrivenPreparationError
   > {
-    const prepared = this.assemblePrepared(
-      scene,
-      resources,
-      'forward',
-      input.batchExecutions,
-      input.meshByBinding,
-    );
-    if (!prepared.ok) return prepared;
-    const filtered = this.filterFrame(input, scene, resources, prepared.value);
+    const filteredResult = this.assembleAndFilterForward(input, scene, resources);
+    if (!filteredResult.ok) return filteredResult;
+    const filtered = filteredResult.value;
     if (filtered === undefined || !current() || this.disposed)
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'current nonempty prospective material execution',
-          hint: 'prepare the actual target consumers before accepting',
-        }),
+        RhiError.invalidDescriptor(
+          'current nonempty prospective material execution',
+          'prepare the actual target consumers before accepting',
+        ),
       );
     const sealed = resources.seal();
     if (!sealed.ok) return sealed;
@@ -603,43 +608,28 @@ export class GpuDrivenProduction {
     visible: Buffer,
     current: () => boolean,
   ): Result<RasterProjectionFrame, RhiError | GpuDrivenPreparationError> {
-    const prepared = this.assemblePrepared(
-      scene,
-      resources,
-      'forward',
-      input.batchExecutions,
-      input.meshByBinding,
-    );
-    if (!prepared.ok) return prepared;
-    const filtered = this.filterFrame(input, scene, resources, prepared.value);
+    const filteredResult = this.assembleAndFilterForward(input, scene, resources);
+    if (!filteredResult.ok) return filteredResult;
+    const filtered = filteredResult.value;
     if (filtered === undefined || !current())
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'current prospective main batches',
-          hint: 'reprepare the current Source',
-        }),
+        RhiError.invalidDescriptor(
+          'current prospective main batches',
+          'reprepare the current Source',
+        ),
       );
     const main = prospectiveMainRaster(input, filtered.filtered);
-    const raster = this.ensureMaterialRaster(
+    const adapters = this.bindRasterAdapters(
       input,
       pipeline,
       main,
       filtered.shadowFiltered,
       visible,
+      scene,
+      view,
     );
-    if (!raster.ok) return raster;
-    const skinRaster = this.ensureSkinRaster(
-      input,
-      pipeline,
-      main,
-      filtered.shadowFiltered,
-      visible,
-      raster.value,
-    );
-    if (!skinRaster.ok) return skinRaster;
-    bindSceneTables(raster.value, scene, view);
-    if (skinRaster.value !== undefined) bindSceneTables(skinRaster.value, scene, view);
+    if (!adapters.ok) return adapters;
+    const { materialRaster: raster, skinRaster } = adapters.value;
     const pool = this.sourceShadowPool();
     resources.seal().unwrap();
     return ok({
@@ -652,13 +642,13 @@ export class GpuDrivenProduction {
         undefined,
         main,
         visible,
-        raster.value.visibleBindingIdentity,
-        skinRaster.value?.visibleBindingIdentity,
+        raster.visibleBindingIdentity,
+        skinRaster?.visibleBindingIdentity,
       ).value,
       view,
       shadowViewPool: pool,
-      materialRaster: raster.value,
-      skinRaster: skinRaster.value,
+      materialRaster: raster,
+      skinRaster,
       viewClipping: shadowViewClipping(input.camera),
       viewClippingLive: (input.camera.clipping?.planes.length ?? 0) > 0,
     });
@@ -683,15 +673,8 @@ export class GpuDrivenProduction {
     scene: GpuScene,
     current: () => boolean,
   ) {
-    const pool = this.sourceShadowPool();
-    return pool.prepareSourceView(identity, plan, scene, current, (storage) =>
-      prepareProductionStorageInputs(
-        scene,
-        storage,
-        this.inputBindingViews(scene),
-        () => this.rasterInputState(),
-        (main, shadows) => this.acceptRasterInputs(main, shadows),
-      ),
+    return this.sourceShadowPool().prepareSourceView(identity, plan, scene, current, (storage) =>
+      this.prepareStorageInputs(scene, storage),
     );
   }
 
@@ -755,11 +738,10 @@ export class GpuDrivenProduction {
       this.inputBindingPreparation !== undefined
     )
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'one idle Production View input preparation',
-          hint: 'finish recording or release its previous preparation',
-        }),
+        RhiError.invalidDescriptor(
+          'one idle Production View input preparation',
+          'finish recording or release its previous preparation',
+        ),
       );
     const views = this.inputBindingViews(scene);
     let building = true;
@@ -834,154 +816,142 @@ export class GpuDrivenProduction {
     );
   }
 
+  private isIdle(): boolean {
+    return !this.disposed && !this.residentPreparing && this.resourceFrames.size === 0;
+  }
+
+  private withResidentMaintenance<T>(
+    expected: string,
+    hint: string,
+    action: () => Result<T, RhiError | GpuDrivenPreparationError>,
+  ): Result<T, RhiError | GpuDrivenPreparationError> {
+    if (!this.isIdle()) return err(RhiError.invalidDescriptor(expected, hint));
+    this.residentPreparing = true;
+    try {
+      return action();
+    } finally {
+      this.residentPreparing = false;
+    }
+  }
+
+  private liveInputGuard<T extends { readonly isCurrent: () => boolean }>(input: T): T {
+    const observed = { ...input };
+    return {
+      ...observed,
+      isCurrent: () => !this.disposed && observed.isCurrent.call(input) === true && !this.disposed,
+    };
+  }
+
   /** Group-scoped work units; App still owns outer-frame admission and complete Render readiness. */
   createResidentPreparation(
     input: ResidentRowPreparationInput,
   ): Result<ResidentRowPreparation, RhiError | GpuDrivenPreparationError> {
-    if (this.disposed || this.residentPreparing || this.resourceFrames.size !== 0)
-      return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'a live idle owner for resident task creation',
-          hint: 'finish ordinary recording before creating resident work',
-        }),
-      );
-    this.residentPreparing = true;
-    try {
-      const created = createResidentRowPreparation(
-        {
-          alive: () => !this.disposed,
-          available: () =>
-            !this.disposed && !this.residentPreparing && this.resourceFrames.size === 0,
-          prepare: (contribution) => this.prepareResidentBatch(contribution),
-          accept: (set) => this.acceptResidentBatches(set),
-          finished: (task) => this.residentRowTasks.delete(task),
-        },
-        input,
-      );
-      if (!created.ok) return created;
-      if (this.disposed) {
-        created.value.release();
-        return err(
-          new RhiError({
-            code: 'rhi-descriptor-invalid',
-            expected: 'a live owner after resident task creation',
-            hint: 'discard terminated work',
-          }),
+    return this.withResidentMaintenance(
+      'a live idle owner for resident task creation',
+      'finish ordinary recording before creating resident work',
+      () => {
+        const created = createResidentRowPreparation(
+          {
+            alive: () => !this.disposed,
+            available: () => this.isIdle(),
+            prepare: (contribution) => this.prepareResidentBatch(contribution),
+            accept: (set) => this.acceptResidentBatches(set),
+            finished: (task) => this.residentRowTasks.delete(task),
+          },
+          input,
         );
-      }
-      this.residentRowTasks.add(created.value);
-      return created;
-    } finally {
-      this.residentPreparing = false;
-    }
+        if (!created.ok) return created;
+        if (this.disposed) {
+          created.value.release();
+          return err(
+            RhiError.invalidDescriptor(
+              'a live owner after resident task creation',
+              'discard terminated work',
+            ),
+          );
+        }
+        this.residentRowTasks.add(created.value);
+        return created;
+      },
+    );
   }
 
   /** One off-frame contribution. Successful facts remain provisional, not Ready. */
   prepareResidentBatch(
     input: ResidentBatchPreparationInput,
   ): Result<ProvisionalBatchContribution, RhiError | GpuDrivenPreparationError> {
-    if (this.disposed || this.residentPreparing || this.resourceFrames.size !== 0)
-      return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'a live idle GPU preparation owner at an exclusive maintenance boundary',
-          hint: 'finish the ordinary recording before advancing a resident contribution',
-        }),
-      );
-    this.residentPreparing = true;
-    try {
-      const observed = { ...input };
-      const scope = {
-        ...observed,
-        isCurrent: () => {
-          if (this.disposed) return false;
-          const current = observed.isCurrent.call(input) === true;
-          return current && !this.disposed;
-        },
-      };
-      const preparation = this.preparations[observed.pass];
-      const result = BatchRowAssembly.prepareContribution(preparation, scope);
-      if (!result.ok) return result;
-      const filtered =
-        observed.pass === 'forward' ? this.mainFilterContributions : this.shadowFilterContributions;
-      const staged = filtered.prepareContribution({
-        taskContext: { scene: observed.scene.scene, device: this.device },
-        plan: observed.plan,
-        index: observed.index,
-        row: result.value.kind === 'provisional' ? result.value.row : undefined,
-        isCurrent: () => BatchRowAssembly.isCurrentContribution(preparation, scope, result.value),
-      });
-      if (!staged.ok) return staged;
-      if (observed.pass === 'forward') this.filteredCache = undefined;
-      else this.shadowFilteredCache = undefined;
-      return result;
-    } finally {
-      this.residentPreparing = false;
-    }
+    return this.withResidentMaintenance(
+      'a live idle GPU preparation owner at an exclusive maintenance boundary',
+      'finish the ordinary recording before advancing a resident contribution',
+      () => {
+        const scope = this.liveInputGuard(input);
+        const preparation = this.preparations[scope.pass];
+        const result = BatchRowAssembly.prepareContribution(preparation, scope);
+        if (!result.ok) return result;
+        const filtered =
+          scope.pass === 'forward' ? this.mainFilterContributions : this.shadowFilterContributions;
+        const staged = filtered.prepareContribution({
+          taskContext: { scene: scope.scene.scene, device: this.device },
+          plan: scope.plan,
+          index: scope.index,
+          row: result.value.kind === 'provisional' ? result.value.row : undefined,
+          isCurrent: () => BatchRowAssembly.isCurrentContribution(preparation, scope, result.value),
+        });
+        if (!staged.ok) return staged;
+        if (scope.pass === 'forward') this.filteredCache = undefined;
+        else this.shadowFilteredCache = undefined;
+        return result;
+      },
+    );
   }
 
   /** Accept exact issued contributions in one read domain and retain its Scene versions. */
   acceptResidentBatches(
     input: ResidentBatchSetInput,
   ): Result<HeldResidentBatchRows, RhiError | GpuDrivenPreparationError> {
-    if (this.disposed || this.residentPreparing || this.resourceFrames.size !== 0)
-      return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'a live idle GPU preparation owner for resident row acceptance',
-          hint: 'finish the ordinary recording before accepting resident rows',
-        }),
-      );
-    this.residentPreparing = true;
-    try {
-      const observed = { ...input };
-      const accepted = BatchRowAssembly.acceptContributions(this.preparations, {
-        ...observed,
-        isCurrent: () => {
-          if (this.disposed) return false;
-          const current = observed.isCurrent.call(input) === true;
-          return current && !this.disposed;
-        },
-      });
-      if (!accepted.ok) return accepted;
-      const raw = accepted.value;
-      const held: HeldResidentBatchRows = Object.freeze({
-        forward: raw.forward,
-        shadow: raw.shadow,
-        isCurrent: () => !this.disposed && raw.isCurrent() && !this.disposed,
-        release: () => {
-          raw.release();
-          this.residentRowHolds.delete(held);
-        },
-      });
-      this.residentRowHolds.add(held);
-      if (this.disposed) {
-        held.release();
-        return err(
-          new RhiError({
-            code: 'rhi-descriptor-invalid',
-            expected: 'a live owner after resident row acceptance',
-            hint: 'discard this terminated preparation owner',
-          }),
+    return this.withResidentMaintenance(
+      'a live idle GPU preparation owner for resident row acceptance',
+      'finish the ordinary recording before accepting resident rows',
+      () => {
+        const accepted = BatchRowAssembly.acceptContributions(
+          this.preparations,
+          this.liveInputGuard(input),
         );
-      }
-      return ok(held);
-    } finally {
-      this.residentPreparing = false;
-    }
+        if (!accepted.ok) return accepted;
+        const raw = accepted.value;
+        const held: HeldResidentBatchRows = Object.freeze({
+          forward: raw.forward,
+          shadow: raw.shadow,
+          isCurrent: () => !this.disposed && raw.isCurrent() && !this.disposed,
+          release: () => {
+            raw.release();
+            this.residentRowHolds.delete(held);
+          },
+        });
+        this.residentRowHolds.add(held);
+        if (this.disposed) {
+          held.release();
+          return err(
+            RhiError.invalidDescriptor(
+              'a live owner after resident row acceptance',
+              'discard this terminated preparation owner',
+            ),
+          );
+        }
+        return ok(held);
+      },
+    );
   }
 
   prepare(
     input: GpuDrivenPrepareInput,
   ): Result<PreparedGpuDrivenFrame | undefined, RhiError | GpuDrivenPreparationError> {
-    if (this.disposed || this.residentPreparing || this.resourceFrames.size !== 0)
+    if (!this.isIdle())
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'finish the unsubmitted GPU preparation before preparing another frame',
-          hint: 'submit or abort the existing recording; game asset edits remain independent',
-        }),
+        RhiError.invalidDescriptor(
+          'finish the unsubmitted GPU preparation before preparing another frame',
+          'submit or abort the existing recording; game asset edits remain independent',
+        ),
       );
     const sources = input.scene?.residentExecution?.sourceGroups ?? input.scene?.plan.sourceGroups;
     try {
@@ -1032,11 +1002,10 @@ export class GpuDrivenProduction {
     const scene = input.scene;
     if (materials === undefined)
       return err(
-        new RhiError({
-          code: 'internal-error',
-          expected: 'the captured GPU Scene resource frame',
-          hint: 'capture the Scene read domain before GPU preparation',
-        }),
+        internalRhiError(
+          'the captured GPU Scene resource frame',
+          'capture the Scene read domain before GPU preparation',
+        ),
       );
     const materialPipelineState = input.materialPipelineState;
     if (materialPipelineState === undefined) return this.missingMaterialPipelineState(input);
@@ -1152,6 +1121,22 @@ export class GpuDrivenProduction {
     return ok(undefined);
   }
 
+  private blockMaterialResource(
+    expected: string,
+    actual?: string,
+  ): Result<never, GpuDrivenPreparationError> {
+    this.lane = 'blocked';
+    this.laneReason = 'resource-not-ready';
+    const failure = new GpuDrivenPreparationError('resource-not-ready', {
+      reason: 'material-resource-missing',
+      owner: 'material',
+      expected,
+      ...(actual === undefined ? {} : { actual }),
+    });
+    this.preparationFailure = preparationFailureInspection(failure);
+    return err(failure);
+  }
+
   /** Without producer pipeline state, any GPU-routed execution blocks the frame. */
   private missingMaterialPipelineState(
     input: GpuDrivenPrepareInput,
@@ -1164,15 +1149,7 @@ export class GpuDrivenProduction {
       }
     }
     if (!required) return ok(undefined);
-    this.lane = 'blocked';
-    this.laneReason = 'resource-not-ready';
-    const failure = new GpuDrivenPreparationError('resource-not-ready', {
-      reason: 'material-resource-missing',
-      owner: 'material',
-      expected: 'producer-owned GPU-driven material pipeline state',
-    });
-    this.preparationFailure = preparationFailureInspection(failure);
-    return err(failure);
+    return this.blockMaterialResource('producer-owned GPU-driven material pipeline state');
   }
 
   private blockPlanAssembly(scene: PersistentGpuDrivenState, error: GpuDrivenPreparationError) {
@@ -1248,11 +1225,10 @@ export class GpuDrivenProduction {
       },
       project: () =>
         err(
-          new RhiError({
-            code: 'rhi-descriptor-invalid',
-            expected: 'an automatic geometry preparation before projecting indirect work',
-            hint: 'record the selected direct frame through its ordinary CPU draw commands',
-          }),
+          RhiError.invalidDescriptor(
+            'an automatic geometry preparation before projecting indirect work',
+            'record the selected direct frame through its ordinary CPU draw commands',
+          ),
         ),
     });
   }
@@ -1389,34 +1365,24 @@ export class GpuDrivenProduction {
     const view = owners.value;
     const visibleBuffer = this.updateMainView(view, input, scene, materials, filtered, admission);
     if (!visibleBuffer.ok) return visibleBuffer;
-    const materialRaster = this.ensureMaterialRaster(
+    const adapters = this.bindRasterAdapters(
       input,
       materialPipelineState,
       filtered,
       shadowFiltered,
       visibleBuffer.value,
+      scene,
+      view,
     );
-    if (!materialRaster.ok) return materialRaster;
-    const skinRaster = this.ensureSkinRaster(
-      input,
-      materialPipelineState,
-      filtered,
-      shadowFiltered,
-      visibleBuffer.value,
-      materialRaster.value,
-    );
-    if (!skinRaster.ok) return skinRaster;
-    // Visible windows bind the whole GPU Scene instance and primitive tables;
-    // rebinding follows table growth, never per-frame row content.
-    bindSceneTables(materialRaster.value, scene, view);
-    if (skinRaster.value !== undefined) bindSceneTables(skinRaster.value, scene, view);
+    if (!adapters.ok) return adapters;
+    const { materialRaster, skinRaster } = adapters.value;
     if (this.surfaceSubmission !== undefined) {
       const surfaceInput = this.prepareSurfaceInput(
         input,
         scene,
         filtered,
-        materialRaster.value,
-        skinRaster.value,
+        materialRaster,
+        skinRaster,
         surfaceArtifact?.receipt?.surface?.dynamicInput?.layout,
       );
       if (!surfaceInput.ok) return surfaceInput;
@@ -1424,11 +1390,10 @@ export class GpuDrivenProduction {
     const shadowViewPool = this.shadowViews;
     if (shadowViewPool === undefined) {
       return err(
-        new RhiError({
-          code: 'internal-error',
-          expected: 'ShadowViewStatePool after GPU-driven preparation',
-          hint: 'publish view-keyed shadow state with the prepared frame',
-        }),
+        internalRhiError(
+          'ShadowViewStatePool after GPU-driven preparation',
+          'publish view-keyed shadow state with the prepared frame',
+        ),
       );
     }
     // Shadow depth bakes the camera clipping casters opt into. A retained
@@ -1439,14 +1404,14 @@ export class GpuDrivenProduction {
       this.liveRasterCache,
       filtered,
       visibleBuffer.value,
-      materialRaster.value.visibleBindingIdentity,
-      skinRaster.value?.visibleBindingIdentity,
+      materialRaster.visibleBindingIdentity,
+      skinRaster?.visibleBindingIdentity,
       (prepared) =>
         this.sourceRasters.borrow(
           prepared,
           visibleBuffer.value,
-          materialRaster.value.visibleBindingIdentity,
-          skinRaster.value?.visibleBindingIdentity,
+          materialRaster.visibleBindingIdentity,
+          skinRaster?.visibleBindingIdentity,
         ),
     );
     this.liveRasterBatches = this.liveRasterCache.value;
@@ -1463,8 +1428,8 @@ export class GpuDrivenProduction {
         liveRasterBatches: this.liveRasterBatches,
         view,
         shadowViewPool,
-        materialRaster: materialRaster.value,
-        skinRaster: skinRaster.value,
+        materialRaster,
+        skinRaster,
         viewClipping,
         // Camera planes keep the Standard view clipping discard; a toggle recompiles.
         viewClippingLive: (input.camera.clipping?.planes.length ?? 0) > 0,
@@ -1495,18 +1460,11 @@ export class GpuDrivenProduction {
       deviceGeneration,
       preparedDeviceGeneration: deviceGeneration,
     });
-    if (!admitted.ok) {
-      this.lane = 'blocked';
-      this.laneReason = 'resource-not-ready';
-      const failure = new GpuDrivenPreparationError('resource-not-ready', {
-        reason: 'material-resource-missing',
-        owner: 'material',
-        expected: admitted.error.expected,
-        actual: JSON.stringify(admitted.error.actual),
-      });
-      this.preparationFailure = preparationFailureInspection(failure);
-      return err(failure);
-    }
+    if (!admitted.ok)
+      return this.blockMaterialResource(
+        admitted.error.expected,
+        JSON.stringify(admitted.error.actual),
+      );
     this.surfaceSubmission = admitted.value;
     return ok(undefined);
   }
@@ -1560,19 +1518,87 @@ export class GpuDrivenProduction {
       scene.skin,
     );
     if (!updated.ok) return updated;
+    view._setCullingReadbackDemand(
+      this.geometryCapture !== undefined ||
+        this.surfaceSubmission !== undefined ||
+        input.selectionReadbackDemanded === true,
+    );
     view.setTelemetrySubmit(input.telemetrySubmit);
     this.telemetryPrepared = true;
     const visibleBuffer = view.visibleBuffer;
     if (visibleBuffer === undefined) {
       return err(
-        new RhiError({
-          code: 'internal-error',
-          expected: 'GpuDrivenView visible buffer after update',
-          hint: 'keep the visible-index binding request on the updated GPU scene view',
-        }),
+        internalRhiError(
+          'GpuDrivenView visible buffer after update',
+          'keep the visible-index binding request on the updated GPU scene view',
+        ),
       );
     }
     return ok(visibleBuffer);
+  }
+
+  private bindRasterAdapters(
+    input: GpuDrivenPrepareInput,
+    pipelineState: PipelineState,
+    filtered: FilteredProductionPlan,
+    shadowFiltered: FilteredProductionPlan | undefined,
+    visibleBuffer: Buffer,
+    scene: PersistentGpuDrivenState,
+    view: GpuDrivenView,
+  ): Result<
+    {
+      readonly materialRaster: MaterialAbiRasterAdapter;
+      readonly skinRaster: MaterialAbiRasterAdapter | undefined;
+    },
+    RhiError | GpuDrivenPreparationError
+  > {
+    const materialRaster = this.ensureMaterialRaster(
+      input,
+      pipelineState,
+      filtered,
+      shadowFiltered,
+      visibleBuffer,
+    );
+    if (!materialRaster.ok) return materialRaster;
+    const skinRaster = this.ensureSkinRaster(
+      input,
+      pipelineState,
+      filtered,
+      shadowFiltered,
+      visibleBuffer,
+      materialRaster.value,
+    );
+    if (!skinRaster.ok) return skinRaster;
+    // Visible windows bind the whole GPU Scene instance and primitive tables;
+    // rebinding follows table growth, never per-frame row content.
+    bindSceneTables(materialRaster.value, scene, view);
+    if (skinRaster.value !== undefined) bindSceneTables(skinRaster.value, scene, view);
+    return ok({ materialRaster: materialRaster.value, skinRaster: skinRaster.value });
+  }
+
+  private createRasterAdapter(
+    input: GpuDrivenPrepareInput,
+    pipelineState: PipelineState,
+    artifact: MaterialShaderArtifact,
+    visibleBuffer: Buffer,
+    extra?: {
+      readonly deformation: 'skin';
+      readonly sharedSurfaceFrame: MaterialAbiRasterAdapter['surfaceDynamicSharedFrameState'];
+    },
+  ): Result<MaterialAbiRasterAdapter, RhiError | GpuDrivenPreparationError> {
+    return MaterialAbiRasterAdapter.create({
+      device: this.device,
+      pipelineState,
+      artifact,
+      visibleBuffer,
+      ...extra,
+      ...(input.materialPipelineFactory === undefined
+        ? {}
+        : { pipelineFactory: input.materialPipelineFactory }),
+      ...(input.probeBlendRecordBuffer === undefined
+        ? {}
+        : { probeBlendRecordBuffer: input.probeBlendRecordBuffer }),
+    });
   }
 
   private ensureMaterialRaster(
@@ -1594,15 +1620,14 @@ export class GpuDrivenProduction {
       return rebindRaster(this.materialRaster, input, visibleBuffer);
     if (representativeArtifact === undefined) {
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'one selected MaterialProgramAbi artifact for GPU-driven batches',
-          hint: 'keep receipt-backed draws blocked until Catalog/load publishes their artifact',
-        }),
+        RhiError.unavailable(
+          'one selected MaterialProgramAbi artifact for GPU-driven batches',
+          'keep receipt-backed draws blocked until Catalog/load publishes their artifact',
+        ),
       );
     }
-    const probeBlendRequested = filtered.materialBatches.some(({ artifact }) =>
-      requiresProbeBlendRecord(artifact),
+    const probeBlendRequested = filtered.materialBatches.some(
+      ({ artifact }) => artifact.program.probeBlendRecordRequired,
     );
     if (probeBlendRequested && input.probeBlendRecordBuffer === undefined) {
       return err(
@@ -1617,18 +1642,12 @@ export class GpuDrivenProduction {
     }
     if (this.materialRaster !== undefined)
       return rebindRaster(this.materialRaster, input, visibleBuffer);
-    const created = MaterialAbiRasterAdapter.create({
-      device: this.device,
+    const created = this.createRasterAdapter(
+      input,
       pipelineState,
-      artifact: representativeArtifact,
+      representativeArtifact,
       visibleBuffer,
-      ...(input.materialPipelineFactory === undefined
-        ? {}
-        : { pipelineFactory: input.materialPipelineFactory }),
-      ...(input.probeBlendRecordBuffer === undefined
-        ? {}
-        : { probeBlendRecordBuffer: input.probeBlendRecordBuffer }),
-    });
+    );
     if (!created.ok) return created;
     this.materialRaster = created.value;
     return created;
@@ -1648,20 +1667,16 @@ export class GpuDrivenProduction {
       shadowFiltered?.batches.find(isSkinPreparedBatch);
     if (skinBatch === undefined) return ok(this.skinRaster);
     if (this.skinRaster !== undefined) return rebindRaster(this.skinRaster, input, visibleBuffer);
-    const created = MaterialAbiRasterAdapter.create({
-      device: this.device,
+    const created = this.createRasterAdapter(
+      input,
       pipelineState,
-      artifact: skinBatch.artifact,
+      skinBatch.artifact,
       visibleBuffer,
-      deformation: 'skin',
-      sharedSurfaceFrame: materialRaster.surfaceDynamicSharedFrameState,
-      ...(input.probeBlendRecordBuffer === undefined
-        ? {}
-        : { probeBlendRecordBuffer: input.probeBlendRecordBuffer }),
-      ...(input.materialPipelineFactory === undefined
-        ? {}
-        : { pipelineFactory: input.materialPipelineFactory }),
-    });
+      {
+        deformation: 'skin',
+        sharedSurfaceFrame: materialRaster.surfaceDynamicSharedFrameState,
+      },
+    );
     if (!created.ok) return created;
     this.skinRaster = created.value;
     return created;
@@ -1684,37 +1699,25 @@ export class GpuDrivenProduction {
       directRanges,
     );
     if (!projection.ok) return projection;
-    const capacity = projection.value.capacity;
+    const { capacity, ranges, addresses } = projection.value;
     const frameTime = input.surfaceDynamicInput?.frameTime ?? input.frameTime ?? 0;
     const deviceGeneration = input.deviceGeneration ?? 1;
-    const ranges = projection.value.ranges;
-    const surfaceInput = materialRaster.ensureSurfaceDynamicInput(
-      input.surfaceDynamicInput,
-      capacity,
-      frameTime,
-      layout,
-      deviceGeneration,
-      ranges,
-      projection.value.addresses,
-    );
-    if (!surfaceInput.ok) return surfaceInput;
-    if (skinRaster !== undefined) {
-      const skinSurfaceInput = skinRaster.ensureSurfaceDynamicInput(
+    const rasters = skinRaster === undefined ? [materialRaster] : [materialRaster, skinRaster];
+    for (const raster of rasters) {
+      const prepared = raster.ensureSurfaceDynamicInput(
         input.surfaceDynamicInput,
         capacity,
         frameTime,
         layout,
         deviceGeneration,
         ranges,
-        projection.value.addresses,
+        addresses,
       );
-      if (!skinSurfaceInput.ok) return skinSurfaceInput;
+      if (!prepared.ok) return prepared;
     }
-    const committed = materialRaster.commitSurfaceDynamicInput();
-    if (!committed.ok) return committed;
-    if (skinRaster !== undefined) {
-      const skinCommitted = skinRaster.commitSurfaceDynamicInput();
-      if (!skinCommitted.ok) return skinCommitted;
+    for (const raster of rasters) {
+      const committed = raster.commitSurfaceDynamicInput();
+      if (!committed.ok) return committed;
     }
     this.surfaceFrames.remember(
       filtered,
@@ -1774,18 +1777,11 @@ export class GpuDrivenProduction {
     GpuDrivenGraphProjection,
     'topologySignature' | '_recordingTopologySignature' | 'cameraRasterIdentity'
   > {
-    const { input, scene, filtered, view, materialRaster, skinRaster } = frame;
+    const { input, scene } = frame;
     // The graph imports scene and view buffers live, so neither a replaced
     // material table nor grown view storage is a graph dependency: key the
     // raster graph on the view's pass-list generation only.
-    const graphIdentity = this.rasterGraphIdentity.update(
-      filtered,
-      this.rasterGraphIdentity.sceneIdentity(scene.scene),
-      view.graphResourceGeneration,
-      frame.liveRasterBatches,
-      materialRaster.visibleBindingIdentity,
-      skinRaster?.visibleBindingIdentity,
-    );
+    const graphIdentity = this.rasterGraphIdentity.update(frame);
     const discardSignature = frame.viewClippingLive
       ? `|view-clipping${frame.input.camera.clipping?.caps === true ? '-caps' : ''}`
       : '';
@@ -1794,20 +1790,16 @@ export class GpuDrivenProduction {
     const signature = `gpu:${getOpaqueResourceIdentity(graphIdentity.raw)}${variantSignature}`;
     const recordingSignature = `gpu:${getOpaqueResourceIdentity(graphIdentity.recording)}${variantSignature}`;
 
+    const withShadow = (base: string) => () => {
+      const shadow = source
+        ? frame.shadowViewPool.sourceTopologySignature(scene.scene)
+        : this.shadowTopologySignature();
+      return shadow.length === 0 ? base : `${base}|shadow=${shadow}`;
+    };
     return {
       cameraRasterIdentity: recordingSignature,
-      topologySignature: () => {
-        const shadow = source
-          ? frame.shadowViewPool.sourceTopologySignature(scene.scene)
-          : this.shadowTopologySignature();
-        return shadow.length === 0 ? signature : `${signature}|shadow=${shadow}`;
-      },
-      _recordingTopologySignature: () => {
-        const shadow = source
-          ? frame.shadowViewPool.sourceTopologySignature(scene.scene)
-          : this.shadowTopologySignature();
-        return shadow.length === 0 ? recordingSignature : `${recordingSignature}|shadow=${shadow}`;
-      },
+      topologySignature: withShadow(signature),
+      _recordingTopologySignature: withShadow(recordingSignature),
     };
   }
 
@@ -1827,7 +1819,7 @@ export class GpuDrivenProduction {
       // selection, depth pyramid or camera telemetry allocation.
       ...(input.geometryLane !== 'direct' &&
       (this.indirectDrawCount > 0 ||
-        filtered.plan.batches.some((batch) => (batch.lod?.coverages.length ?? 0) > 0))
+        filtered.plan.batches.some((batch) => (batch.lod?.screenSizes.length ?? 0) > 0))
         ? { cameraView: view }
         : {}),
       captureCameraMeshes: () => this.liveRasterCache?.meshBindings.capture(),
@@ -1959,11 +1951,10 @@ export class GpuDrivenProduction {
     const frame = readFrame();
     if (frame === undefined)
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'an active GPU camera frame',
-          hint: 'stage the current view before its physical draw',
-        }),
+        RhiError.unavailable(
+          'an active GPU camera frame',
+          'stage the current view before its physical draw',
+        ),
       );
     const formats = [target.format, ...(target.additionalColorFormats ?? [])];
     const view = frame.view;
@@ -1971,11 +1962,10 @@ export class GpuDrivenProduction {
       get frame() {
         const live = readFrame();
         if (live === undefined || live.view !== view)
-          throw new RhiError({
-            code: 'internal-error',
-            expected: 'the active camera GPU scene when encoding a raster projection',
-            hint: 'stage the current view before its physical draw',
-          });
+          throw internalRhiError(
+            'the active camera GPU scene when encoding a raster projection',
+            'stage the current view before its physical draw',
+          );
         return live;
       },
       target: {
@@ -2144,11 +2134,10 @@ export class GpuDrivenProduction {
       this.rasterGraphIdentity.built(rasterClasses.keys());
     if (rasterClasses.size === 0 && frame.filtered.batches.length > 0) {
       return err(
-        new RhiError({
-          code: 'internal-error',
-          expected: 'one material ABI raster class for the eligible batches',
-          hint: 'repair the receipt-backed batch projection before encoding the frame',
-        }),
+        internalRhiError(
+          'one material ABI raster class for the eligible batches',
+          'repair the receipt-backed batch projection before encoding the frame',
+        ),
       );
     }
     return ok(undefined);
@@ -2234,11 +2223,10 @@ export class GpuDrivenProduction {
     const raster = deformation === 'skin' ? frame.skinRaster : frame.materialRaster;
     if (raster === undefined) {
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: `${deformation === 'skin' ? 'skinned ' : ''}published material ABI raster owner`,
-          hint: 'publish the selected material artifact before entering the GPU lane',
-        }),
+        RhiError.unavailable(
+          `${deformation === 'skin' ? 'skinned ' : ''}published material ABI raster owner`,
+          'publish the selected material artifact before entering the GPU lane',
+        ),
       );
     }
     // Mesh rows are the shared GPU Scene transform table: visible.x names the
@@ -2263,7 +2251,7 @@ export class GpuDrivenProduction {
     // Admit the batch with the pipeline its ordinary forward encode binds, so
     // a frame that never needs fs_main does not compile it.
     if (!target.rendererRecording || frame.input.materialPipelinePreparationFactory === undefined) {
-      const initialPipeline = pipelines.opaquePipelineFor(
+      const initialPipeline = pipelines(STANDARD_OPAQUE_FRAGMENT_ENTRY)(
         target.colorFormats,
         target.colorFormatKey,
       );
@@ -2326,10 +2314,7 @@ export class GpuDrivenProduction {
           ? mesh.indexFormat
           : undefined,
       // Class key splits LOD fade capability, the signature view clipping.
-      standardSurfaceDiscards: standardSurfaceDiscardMask(
-        lodCoverageMayFade(batch),
-        frame.viewClippingLive,
-      ),
+      standardSurfaceDiscards: discardMask,
       layoutProjection: recording ? mesh.layoutProjection : undefined,
       topology: recording ? batch.key.topology : undefined,
       renderState:
@@ -2599,12 +2584,7 @@ export class GpuDrivenProduction {
         ),
       (cls) => {
         const batch = cls as ProjectedRasterClass;
-        const pipelineFor = selectRasterPipeline(
-          batch,
-          fragmentEntryPoint,
-          coverageOnly,
-          seededDepth,
-        );
+        const pipelineFor = batch.pipelines(fragmentEntryPoint, coverageOnly, seededDepth);
         const pipeline = pipelineFor(
           colorFormats,
           formatKey,
@@ -2757,8 +2737,7 @@ export class GpuDrivenProduction {
     if (batch === undefined) return;
     const globalMaterialSlot = selectedMaterialSlot(live, frameResources);
     if (globalMaterialSlot === undefined) return;
-    const selectedPipeline = selectRasterPipeline(
-      batch,
+    const selectedPipeline = batch.pipelines(
       call.fragmentEntryPoint,
       call.coverageOnly,
       call.seededDepth,
@@ -2957,12 +2936,11 @@ export class GpuDrivenProduction {
       meshByBinding,
       sameInputs,
     );
-    const batchRows =
-      profilePhase === undefined
-        ? assembly.assemble()
-        : runRecordProfilePhase(profilePhase, 'record/gpu-driven-prepare/plan/rows', () =>
-            assembly.assemble(),
-          );
+    const batchRows = runRecordProfilePhase(
+      profilePhase,
+      'record/gpu-driven-prepare/plan/rows',
+      () => assembly.assemble(),
+    );
     this.preparedBatchBuilds += assembly.rebuiltBatches;
     this.planRebuildBatches += assembly.rebuiltBatches;
     this.planRebuildCandidates = 0;
@@ -2993,12 +2971,11 @@ export class GpuDrivenProduction {
       return ok(previous.value);
     }
     this.gpuOwnedSnapshotsMaterialized = 0;
-    const value =
-      profilePhase === undefined
-        ? assemblePreparedPlan(resident, batchRows, scene.plan)
-        : runRecordProfilePhase(profilePhase, 'record/gpu-driven-prepare/plan/admission', () =>
-            assemblePreparedPlan(resident, batchRows, scene.plan),
-          );
+    const value = runRecordProfilePhase(
+      profilePhase,
+      'record/gpu-driven-prepare/plan/admission',
+      () => assemblePreparedPlan(resident, batchRows, scene.plan),
+    );
     preparation.cached = {
       plan: scene.plan,
       slotAt: scene.slotAt,
@@ -3045,11 +3022,10 @@ export class GpuDrivenProduction {
     const materialRaster = this.materialRaster;
     if (materialRaster === undefined) {
       return err(
-        new RhiError({
-          code: 'internal-error',
-          expected: 'material ABI raster adapter for shadow projection',
-          hint: 'prepare the selected-artifact raster owner before updating shadow views',
-        }),
+        internalRhiError(
+          'material ABI raster adapter for shadow projection',
+          'prepare the selected-artifact raster owner before updating shadow views',
+        ),
       );
     }
     const diffs = new ShadowProjectionDiffs(filtered, batchExecutions);
@@ -3086,14 +3062,11 @@ export class GpuDrivenProduction {
       const captured = ownedRequests ? requested : { ...requested };
       const single = captured.staticLayer === false;
       if (!single && classes === undefined) {
-        classes =
-          profilePhase === undefined
-            ? this.shadowCasterClasses.update(scene, shadowScene)
-            : runRecordProfilePhase(
-                profilePhase,
-                'record/gpu-driven-prepare/shadow-views/caster-classes',
-                () => this.shadowCasterClasses.update(scene, shadowScene),
-              );
+        classes = runRecordProfilePhase(
+          profilePhase,
+          'record/gpu-driven-prepare/shadow-views/caster-classes',
+          () => this.shadowCasterClasses.update(scene, shadowScene),
+        );
       }
       const projected = this.projectRequestedShadowView(
         pass,
@@ -3199,11 +3172,10 @@ export class GpuDrivenProduction {
     const visibleBuffer = submission?.view.visibleBuffer;
     if (submission === undefined || visibleBuffer === undefined) {
       return err(
-        new RhiError({
-          code: 'internal-error',
-          expected: 'shadow view visible buffer after update',
-          hint: 'publish the per-view visible window before recording indirect shadow draws',
-        }),
+        internalRhiError(
+          'shadow view visible buffer after update',
+          'publish the per-view visible window before recording indirect shadow draws',
+        ),
       );
     }
     const skinMeshBinding = this.shadowSkinMeshBinding(submission.view);
@@ -3294,7 +3266,6 @@ export class GpuDrivenProduction {
     // The pool reads cameras only when compute consumes this frame's inputs.
     let lodCamera: ReturnType<typeof lodViewCameraFromMatrix> | undefined;
     let cull: Omit<GpuDrivenShadowCameraCull, 'lightViewProjection'> | undefined;
-    const { directMaterials, shadowMaterials } = pass;
     return runRecordProfilePhase(
       pass.profilePhase,
       'record/gpu-driven-prepare/shadow-views/project-view/cache-update',
@@ -3312,45 +3283,30 @@ export class GpuDrivenProduction {
           }
           return cull;
         };
-        const update = pass.ownedRequests
-          ? this.consumeShadowViewRequest(pass, input, readLodCamera, readCameraCull)
-          : {
-              ...input,
-              sourcePlan: pass.sourcePlan,
-              scene: pass.shadowScene,
-              inputReads: pass.inputReads,
-              materialSource: pass.scene,
-              skin: pass.scene.skin,
-              capsuleDirectional:
-                pass.capsuleShadowDirectional && input.identity.kind === 'directional',
-              ...(directMaterials === undefined || input.identity.layer === 'static'
-                ? {}
-                : { directMaterials }),
-              ...(shadowMaterials === undefined ? {} : { shadowMaterials }),
-              lodCamera: readLodCamera,
-              cameraCull: readCameraCull,
-            };
-        return pass.pool.update(update, pass.projectionSource);
+        const target = (pass.ownedRequests ? input : { ...input }) as ShadowViewUpdateStorage;
+        return pass.pool.update(
+          this.populateShadowViewUpdate(pass, target, readLodCamera, readCameraCull),
+          pass.projectionSource,
+        );
       },
     );
   }
 
-  /** Recorder-created requests transfer to this frame's pool read domain. */
-  private consumeShadowViewRequest(
+  /** Populate a frame shadow-view update in place (owned) or on a shallow copy. */
+  private populateShadowViewUpdate(
     pass: ShadowProjectionPass,
-    input: ShadowViewCacheRequest,
+    update: ShadowViewUpdateStorage,
     lodCamera: NonNullable<ShadowViewUpdateInput['lodCamera']>,
     cameraCull: NonNullable<ShadowViewUpdateInput['cameraCull']>,
   ): ShadowViewUpdateInput {
-    const update = input as ShadowViewUpdateStorage;
     update.sourcePlan = pass.sourcePlan;
     update.scene = pass.shadowScene;
     update.inputReads = pass.inputReads;
     update.materialSource = pass.scene;
     update.skin = pass.scene.skin;
     update.capsuleDirectional =
-      pass.capsuleShadowDirectional && input.identity.kind === 'directional';
-    if (pass.directMaterials === undefined || input.identity.layer === 'static')
+      pass.capsuleShadowDirectional && update.identity.kind === 'directional';
+    if (pass.directMaterials === undefined || update.identity.layer === 'static')
       delete update.directMaterials;
     else update.directMaterials = pass.directMaterials;
     if (pass.shadowMaterials === undefined) delete update.shadowMaterials;
@@ -3958,7 +3914,7 @@ export class GpuDrivenProduction {
         // be homogeneous; fail closed if a producer violates that invariant
         // instead of guessing a split for aggregate counters.
         const lodCandidateRows =
-          (prepared.batch.lod?.coverages.length ?? 0) > 1 ? prepared.batch.candidates : [];
+          (prepared.batch.lod?.screenSizes.length ?? 0) > 1 ? prepared.batch.candidates : [];
         if (lodCandidateRows.length === 0) continue;
         if (lodCandidateRows.length !== batchSelection.candidateCount) return undefined;
         lodCandidateCount += batchSelection.candidateCount;

@@ -61,7 +61,7 @@ it('binds every provider archive URL to all targets and the full Engine identity
         resolve(root, `${target}.js`),
         `import { createPrograms } from 'virtual:forgeax/plugin-programs/${target}'; globalThis.${target}Programs = createPrograms('session', '${target}', 1);`,
       );
-    const compile = async (value: number, unusedEngineValue: number) => {
+    const compile = async (value: number, unusedEngineValue: number, stale = false) => {
       await writeFile(
         resolve(root, 'dist/engine.js'),
         `export default { apply() { globalThis.engineValue = ${value}; } };`,
@@ -104,7 +104,32 @@ it('binds every provider archive URL to all targets and the full Engine identity
                 .guid,
             },
             tools: [],
-            inventory: async () => inventory,
+            inventory: async () =>
+              stale
+                ? {
+                    ...inventory,
+                    assets: new Map(
+                      records.map((record) => [
+                        record.definition.guid,
+                        {
+                          ...record,
+                          definition: {
+                            ...record.definition,
+                            evidence: {
+                              kind: 'publication' as const,
+                              publication: {
+                                scopeId: 'test',
+                                generation: 0,
+                                digest: 'old',
+                                outputSetDigest: 'old',
+                              },
+                            },
+                          },
+                        },
+                      ]),
+                    ),
+                  }
+                : inventory,
             binding: createStandaloneRuntimeAssetBinding('test'),
             pack: { ready: async () => {}, catalogSnapshot: () => rows } as unknown as PluginPack,
           }),
@@ -148,6 +173,9 @@ it('binds every provider archive URL to all targets and the full Engine identity
     expect(identityOnly.source).not.toBe(otherTarget.source);
     expect(identityOnly.filename).not.toBe(otherTarget.filename);
     expect(await compile(2, 2)).toEqual(identityOnly);
+    await expect(compile(2, 2, true)).rejects.toThrow(
+      'plugin publication changed during program preparation',
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

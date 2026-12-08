@@ -1,9 +1,12 @@
 import { RhiError } from '@forgeax/engine-rhi';
 import type { SkeletonAsset } from '@forgeax/engine-types';
+import { dynamicCapacity, shouldShrinkCapacity } from '../dynamic-capacity';
 import type { GpuInputArena } from '../gpu-input-arena';
+import { slotContent } from './mesh-draw';
 import type { RenderSceneApplyResult, RenderSceneSlot } from './render-scene-types';
 import type { SceneSlotFrame } from './scene-slots';
 import {
+  rollbackOnError,
   type SkinInputFrame,
   type SkinInputSlot,
   SkinInputs,
@@ -17,12 +20,21 @@ export interface SkinBindingInput {
   readonly affinePoint?: boolean;
 }
 
+/** An affected winding keeps the accepted binding even without an authored edit. */
+function priorUpdatedBinding(
+  delta: RenderSceneApplyResult,
+  row: RenderSceneSlot,
+): SkinBindingInput | undefined {
+  return slotContent(delta.previous.get(row) ?? row).skinBinding;
+}
+
 /** Borrowed by one recording until discard or its actual GPU completion.
  * Both numeric roots and the Scene slot root describe the same accepted frame.
  */
 export interface SkinSceneFrame {
   readonly slots: SceneSlotFrame;
-  readonly previousSlots?: SceneSlotFrame;
+  /** Previous accepted uniform-backend affine input. Borrow only during CPU recording. */
+  readonly previousTranslation?: SkinTranslationReader;
   readonly current: SkinInputFrame;
   readonly previous: SkinInputFrame | undefined;
 }
@@ -83,11 +95,10 @@ interface Source {
 }
 
 function invalid(expected: string): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
+  return RhiError.invalidDescriptor(
     expected,
-    hint: 'apply known Scene slot edits and source deltas; rebuild the Scene after partial adoption failure',
-  });
+    'apply known Scene slot edits and source deltas; rebuild the Scene after partial adoption failure',
+  );
 }
 
 /** Scene admission over one shared numeric root. Before facts come from the
@@ -107,36 +118,47 @@ export class SkinSceneInputs {
   private healthy(): void {
     if (this.disposed || this.failed) throw invalid('a live healthy shared Skin Scene');
   }
+  private mutate(run: () => void): void {
+    this.healthy();
+    try {
+      run();
+    } catch (cause) {
+      this.failed = true;
+      throw cause;
+    }
+  }
   /** No source binds a Skin; a view without submitted history then records none. */
   get empty(): boolean {
     return this.sourceValue === undefined;
   }
   private source(): Source {
-    let source = this.sourceValue;
-    if (source !== undefined) return source;
-    const slot = this.inputs.source();
-    source = { slot, skeletons: new Map(), joints: new Map(), first: new Set(), bindings: 0 };
-    try {
-      this.sourceValue = source;
-    } catch (cause) {
-      this.inputs.remove(slot);
-      throw cause;
-    }
-    return source;
+    this.sourceValue ??= {
+      slot: this.inputs.source(),
+      skeletons: new Map(),
+      joints: new Map(),
+      first: new Set(),
+      bindings: 0,
+    };
+    return this.sourceValue;
+  }
+  private updateSkeletonSlot(slot: SkinInputSlot, definition: SkeletonAsset | undefined): void {
+    const valid = admissible(definition);
+    if (valid !== undefined)
+      this.inputs.updateSkeleton(
+        slot,
+        valid.jointCount,
+        valid.inverseBindMatrices,
+        valid.shadowCapsules,
+      );
+    else this.inputs.clearSkeleton(slot);
   }
   private skeleton(source: Source, handle: number): Skeleton {
     const current = source.skeletons.get(handle);
     if (current !== undefined) return current;
     const slot = this.inputs.reserveSkeleton();
     try {
-      const definition = admissible(this.resolve?.(handle));
-      if (definition !== undefined)
-        this.inputs.updateSkeleton(
-          slot,
-          definition.jointCount,
-          definition.inverseBindMatrices,
-          definition.shadowCapsules,
-        );
+      const valid = admissible(this.resolve?.(handle));
+      if (valid !== undefined) this.updateSkeletonSlot(slot, valid);
       const value = { slot, references: 0 };
       source.skeletons.set(handle, value);
       return value;
@@ -154,16 +176,12 @@ export class SkinSceneInputs {
     before: SkinBindingInput | undefined,
     after: SkinBindingInput | undefined,
   ): void {
-    this.healthy();
-    if (before === after) return;
-    try {
+    this.mutate(() => {
+      if (before === after) return;
       if (after === undefined) this.inputs.unbind(slot);
       else this.acquireBinding(slot, after);
       if (before !== undefined) this.releaseBinding(before);
-    } catch (cause) {
-      this.failed = true;
-      throw cause;
-    }
+    });
   }
   private acquireBinding(slot: number, after: SkinBindingInput): void {
     if (!Number.isSafeInteger(after.skeleton) || after.skeleton <= 0 || after.skeleton > 0xffffffff)
@@ -219,53 +237,38 @@ export class SkinSceneInputs {
    * Only known static edits are visited; transform-only updates do no work.
    */
   apply(delta: RenderSceneApplyResult): void {
-    this.healthy();
-    try {
+    this.mutate(() => {
+      const prior = (row: RenderSceneSlot) =>
+        slotContent(this.previousRecord(delta, row)).skinBinding;
       for (const removed of delta.removedSlots)
-        if (removed.snapshot.skinBinding !== undefined) this.inputs.unbind(removed.slot);
-      for (const recreated of delta.recreatedSlots) {
-        const previous = this.previousRecord(delta, recreated);
-        if (previous.snapshot.skinBinding !== undefined) this.inputs.unbind(previous.slot);
-      }
+        if (slotContent(removed).skinBinding !== undefined) this.inputs.unbind(removed.slot);
+      for (const recreated of delta.recreatedSlots)
+        if (prior(recreated) !== undefined)
+          this.inputs.unbind(this.previousRecord(delta, recreated).slot);
       for (const updated of delta.contentUpdatedSlots)
         if (
-          this.previousRecord(delta, updated).snapshot.skinBinding !== undefined &&
-          updated.snapshot.skinBinding === undefined
+          slotContent(updated).skinBinding === undefined &&
+          priorUpdatedBinding(delta, updated) !== undefined
         )
           this.inputs.unbind(updated.slot);
 
-      for (const created of delta.createdSlots)
-        if (created.snapshot.skinBinding !== undefined)
-          this.acquireBinding(created.slot, created.snapshot.skinBinding);
-      for (const recreated of delta.recreatedSlots)
-        if (recreated.snapshot.skinBinding !== undefined)
-          this.acquireBinding(recreated.slot, recreated.snapshot.skinBinding);
-      for (const updated of delta.contentUpdatedSlots) {
-        const after = updated.snapshot.skinBinding;
-        if (
-          after !== undefined &&
-          this.previousRecord(delta, updated).snapshot.skinBinding !== after
-        )
-          this.acquireBinding(updated.slot, after);
-      }
+      const acquire = (row: RenderSceneSlot, old?: SkinBindingInput) => {
+        const after = slotContent(row).skinBinding;
+        if (after !== undefined && after !== old) this.acquireBinding(row.slot, after);
+      };
+      for (const created of delta.createdSlots) acquire(created);
+      for (const recreated of delta.recreatedSlots) acquire(recreated);
+      for (const updated of delta.contentUpdatedSlots)
+        acquire(updated, priorUpdatedBinding(delta, updated));
 
-      for (const removed of delta.removedSlots) {
-        const previous = removed.snapshot.skinBinding;
-        if (previous !== undefined) this.releaseBinding(previous);
-      }
-      for (const recreated of delta.recreatedSlots) {
-        const previous = this.previousRecord(delta, recreated).snapshot.skinBinding;
-        if (previous !== undefined) this.releaseBinding(previous);
-      }
-      for (const updated of delta.contentUpdatedSlots) {
-        const previous = this.previousRecord(delta, updated).snapshot.skinBinding;
-        if (previous !== undefined && previous !== updated.snapshot.skinBinding)
-          this.releaseBinding(previous);
-      }
-    } catch (cause) {
-      this.failed = true;
-      throw cause;
-    }
+      const release = (binding: SkinBindingInput | undefined, current?: SkinBindingInput) => {
+        if (binding !== undefined && binding !== current) this.releaseBinding(binding);
+      };
+      for (const removed of delta.removedSlots) release(slotContent(removed).skinBinding);
+      for (const recreated of delta.recreatedSlots) release(prior(recreated));
+      for (const updated of delta.contentUpdatedSlots)
+        release(priorUpdatedBinding(delta, updated), slotContent(updated).skinBinding);
+    });
   }
   private previousRecord(delta: RenderSceneApplyResult, record: RenderSceneSlot): RenderSceneSlot {
     const previous = delta.previous.get(record);
@@ -276,23 +279,10 @@ export class SkinSceneInputs {
 
   /** Asset change evidence updates one shared definition, including removal. */
   skeletonChanged(handle: number, changed: SkeletonAsset | undefined): void {
-    this.healthy();
-    const skeleton = this.sourceValue?.skeletons.get(handle);
-    if (skeleton === undefined) return;
-    const definition = admissible(changed);
-    try {
-      if (definition === undefined) this.inputs.clearSkeleton(skeleton.slot);
-      else
-        this.inputs.updateSkeleton(
-          skeleton.slot,
-          definition.jointCount,
-          definition.inverseBindMatrices,
-          definition.shadowCapsules,
-        );
-    } catch (cause) {
-      this.failed = true;
-      throw cause;
-    }
+    this.mutate(() => {
+      const skeleton = this.sourceValue?.skeletons.get(handle);
+      if (skeleton !== undefined) this.updateSkeletonSlot(skeleton.slot, changed);
+    });
   }
   readonly hasJoint = (entity: number): boolean => {
     this.healthy();
@@ -306,18 +296,36 @@ export class SkinSceneInputs {
     return this.sourceValue?.first;
   }
   readonly joint = (entity: number, matrix: Float32Array | undefined, offset?: number): void => {
-    this.healthy();
-    const source = this.sourceValue;
-    if (source === undefined || !source.joints.has(entity)) return;
-    try {
+    this.mutate(() => {
+      const source = this.sourceValue;
+      if (source === undefined || !source.joints.has(entity)) return;
       if (matrix === undefined) this.inputs.removeJoint(source.slot, entity);
       else this.inputs.setJoint(source.slot, entity, matrix, offset);
       source.first.delete(entity);
-    } catch (cause) {
-      this.failed = true;
-      throw cause;
-    }
+    });
   };
+
+  /** Consume only the selected joint rows before the receiver can recycle the packet. */
+  publishedJoints(rows: Iterable<number>, entities: Uint32Array, transforms: Float32Array): void {
+    this.mutate(() => {
+      const source = this.sourceValue;
+      if (source === undefined) return;
+      // Shared buffers use checked scalar capture. Ordinary packets borrow one word view.
+      const buffer = transforms.buffer;
+      let words: Int32Array<ArrayBuffer> | undefined;
+      for (const row of rows) {
+        const entity = entities[row] as number;
+        if (!source.joints.has(entity)) continue;
+        const start = row * 16;
+        if (buffer instanceof ArrayBuffer) {
+          words ??= new Int32Array(buffer, transforms.byteOffset, transforms.length);
+          this.inputs.setPublishedJoint(source.slot, entity, words, start);
+        } else this.inputs.setJoint(source.slot, entity, transforms, start);
+        source.first.delete(entity);
+      }
+    });
+  }
+
   capture() {
     this.healthy();
     return this.inputs.capture();
@@ -328,6 +336,90 @@ export class SkinSceneInputs {
     this.resolve = undefined;
     this.sourceValue = undefined;
     this.inputs.dispose();
+  }
+}
+
+type SkinTranslationReader = (slot: number, entity: number, out: Float32Array) => boolean;
+
+const TRANSLATION_ROW = 5;
+const EMPTY_TRANSLATIONS = new Float64Array(0);
+
+/**
+ * Submitted uniform Skin reads three historical floats and the address owner.
+ * Use two view-owned banks so a failed recording cannot modify accepted history.
+ * Sorted physical addresses support sparse Scene slots without reserving gaps.
+ */
+class SkinTranslations {
+  private rows = EMPTY_TRANSLATIONS;
+  private length = 0;
+  private version = 0;
+
+  capture(slots: SceneSlotFrame): void {
+    this.length = 0;
+    this.version++;
+    const members = slots.indexedSlots('skin');
+    if (members !== undefined) {
+      if (shouldShrinkCapacity(members.size, this.rows.length / TRANSLATION_ROW))
+        this.rows = EMPTY_TRANSLATIONS;
+      this.reserve(members.size);
+      for (const slot of members.borrowKeys()) {
+        const entity = slots.entityAt(slot);
+        if (entity === undefined) throw invalid('a live Scene address for each Skin row');
+        this.append(slots, slot, entity);
+      }
+    } else {
+      slots.findContent((content, entity, slot) => {
+        if (content.skinBinding !== undefined) this.append(slots, slot, entity);
+        return undefined;
+      });
+    }
+    if (this.length === 0) this.rows = EMPTY_TRANSLATIONS;
+  }
+
+  private reserve(count: number): void {
+    if (count <= this.rows.length / TRANSLATION_ROW) return;
+    const rows = new Float64Array(dynamicCapacity(count) * TRANSLATION_ROW);
+    if (this.length > 0) rows.set(this.rows);
+    this.rows = rows;
+  }
+
+  private append(slots: SceneSlotFrame, slot: number, entity: number): void {
+    const at = this.length * TRANSLATION_ROW;
+    this.reserve(this.length + 1);
+    this.rows[at] = slot;
+    this.rows[at + 1] = entity;
+    if (slots.writeTranslation(slot, this.rows, at + 2) === undefined)
+      throw invalid('the captured Scene translation of a Skin row');
+    this.length++;
+  }
+
+  borrow(): SkinTranslationReader | undefined {
+    if (this.length === 0) return undefined;
+    const version = this.version;
+    return (slot, entity, out) => this.version === version && this.write(slot, entity, out);
+  }
+
+  private write(slot: number, entity: number, out: Float32Array): boolean {
+    const rows = this.rows;
+    let low = 0;
+    let high = this.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if ((rows[middle * TRANSLATION_ROW] as number) < slot) low = middle + 1;
+      else high = middle;
+    }
+    const at = low * TRANSLATION_ROW;
+    if (low === this.length || rows[at] !== slot || rows[at + 1] !== entity) return false;
+    out[0] = rows[at + 2] as number;
+    out[1] = rows[at + 3] as number;
+    out[2] = rows[at + 4] as number;
+    return true;
+  }
+
+  reset(): void {
+    this.rows = EMPTY_TRANSLATIONS;
+    this.length = 0;
+    this.version++;
   }
 }
 
@@ -343,13 +435,14 @@ export class SkinFrames {
   /** Physical reads transfer before any post-submit observer can retire the Scene. */
   private pendingRelease: Promise<void> | undefined;
   private submitted: SkinInputFrame | undefined;
-  private submittedSlots: SceneSlotFrame | undefined;
+  private submittedTranslations = new SkinTranslations();
+  private pendingTranslations = new SkinTranslations();
   constructor(readonly inputs: SkinSceneInputs) {}
 
   /** Capture once before visibility/recording, independently of TAA demand.
    * Preparing or abandoning a newer frame never advances submitted history.
    */
-  prepareFrame(slots: SceneSlotFrame): SkinSceneFrame | undefined {
+  prepareFrame(slots: SceneSlotFrame, uniformHistory = true): SkinSceneFrame | undefined {
     if (this.pending !== undefined) throw invalid('submit or discard the current Skin recording');
     if (this.inputs.empty && this.submitted === undefined) return undefined;
     const current = this.inputs.capture();
@@ -358,24 +451,22 @@ export class SkinFrames {
     try {
       previous = this.submitted?.retain();
       history = current.jointCapacity === 0 ? undefined : current.retain();
+      if (uniformHistory && history !== undefined) this.pendingTranslations.capture(slots);
+      else this.pendingTranslations.reset();
+      const previousTranslation = uniformHistory ? this.submittedTranslations.borrow() : undefined;
       const frame = Object.freeze({
         slots,
         current,
         previous,
-        ...(this.submittedSlots === undefined ? {} : { previousSlots: this.submittedSlots }),
+        ...(previousTranslation === undefined ? {} : { previousTranslation }),
       });
       this.pending = frame;
       this.pendingHistory = history;
       return frame;
     } catch (cause) {
-      try {
-        releaseRoots(current, previous, history);
-      } catch (cleanup) {
-        throw new AggregateError([cause, cleanup], 'Skin frame preparation rollback failed', {
-          cause,
-        });
-      }
-      throw cause;
+      rollbackOnError(cause, 'Skin frame preparation rollback failed', () =>
+        releaseRoots(current, previous, history),
+      );
     }
   }
 
@@ -395,16 +486,10 @@ export class SkinFrames {
     const { current, previous } = frame;
     const released = completed.then(
       () => releaseRoots(current, previous),
-      (cause) => {
-        try {
-          releaseRoots(current, previous);
-        } catch (cleanup) {
-          throw new AggregateError([cause, cleanup], 'Skin completion and retirement failed', {
-            cause,
-          });
-        }
-        throw cause;
-      },
+      (cause) =>
+        rollbackOnError(cause, 'Skin completion and retirement failed', () =>
+          releaseRoots(current, previous),
+        ),
     );
     this.pendingRelease = released;
     return released;
@@ -421,10 +506,13 @@ export class SkinFrames {
     const retiredHistory = acceptHistory ? this.submitted : this.pendingHistory;
     if (acceptHistory) {
       this.submitted = this.pendingHistory;
-      this.submittedSlots = this.submitted === undefined ? undefined : frame.slots;
+      [this.submittedTranslations, this.pendingTranslations] = [
+        this.pendingTranslations,
+        this.submittedTranslations,
+      ];
+      if (this.submitted === undefined) this.pendingTranslations.reset();
     }
-    this.pendingHistory = undefined;
-    this.pending = undefined;
+    this.pendingHistory = this.pending = undefined;
     try {
       retiredHistory?.release();
     } catch (retirement) {
@@ -444,25 +532,23 @@ export class SkinFrames {
     return released;
   }
 
-  discardFrame(): void {
+  private clearPending(submitted?: SkinInputFrame): void {
     const pending = this.pendingRelease === undefined ? this.pending : undefined;
     const history = this.pendingHistory;
-    this.pending = undefined;
-    this.pendingHistory = undefined;
-    this.pendingRelease = undefined;
-    releaseRoots(pending?.current, pending?.previous, history);
+    this.pending = this.pendingHistory = this.pendingRelease = undefined;
+    releaseRoots(pending?.current, pending?.previous, history, submitted);
+  }
+
+  discardFrame(): void {
+    this.clearPending();
   }
 
   /** Recovery/retirement invalidates history without retiring in-flight roots. */
   resetHistory(): void {
-    const pending = this.pendingRelease === undefined ? this.pending : undefined;
-    const history = this.pendingHistory;
     const submitted = this.submitted;
-    this.pending = undefined;
-    this.pendingHistory = undefined;
     this.submitted = undefined;
-    this.submittedSlots = undefined;
-    this.pendingRelease = undefined;
-    releaseRoots(pending?.current, pending?.previous, history, submitted);
+    this.submittedTranslations.reset();
+    this.pendingTranslations.reset();
+    this.clearPending(submitted);
   }
 }

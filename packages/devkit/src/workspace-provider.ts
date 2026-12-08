@@ -17,6 +17,7 @@ import {
   engineWorkspaceResultService,
   type MaterialPreviewMesh,
   type MaterialPreviewState,
+  type ScenePreviewLightingState,
   type TextureViewInfo,
 } from '@forgeax/engine-app';
 import { createCatalogSource } from '@forgeax/engine-assets-runtime';
@@ -35,7 +36,7 @@ import {
   probePackCatalog,
   servingPackPlugin,
 } from './host.js';
-import { type DevKitHostBinding, DevKitProjectPages } from './host-binding.js';
+import { adoptProjectConfig, type DevKitHostBinding, DevKitProjectPages } from './host-binding.js';
 import { rememberKnownProject } from './known-projects.js';
 import { materializeViteDevPort } from './loopback.js';
 import { readProjectFacts } from './project.js';
@@ -181,8 +182,22 @@ export class DevKitWorkspaceError extends Error {
   }
 }
 
+function wsErr(
+  code: string,
+  expected: string,
+  hint: string,
+  detail: Readonly<Record<string, unknown>> = {},
+): DevKitWorkspaceError {
+  return new DevKitWorkspaceError(code, expected, hint, detail);
+}
+
+function throwCollectedFailures(failures: readonly unknown[], message: string): void {
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, message);
+}
+
 function workspaceFailure(error: CommandError): DevKitWorkspaceError {
-  return new DevKitWorkspaceError(error.code, error.expected, error.hint, error.detail);
+  return wsErr(error.code, error.expected, error.hint, error.detail);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -204,7 +219,7 @@ async function inspectAuthoredPack(
     typeof result.value.guid !== 'string' ||
     result.value.guid.toLowerCase() !== guid.toLowerCase()
   )
-    throw new DevKitWorkspaceError(
+    throw wsErr(
       'asset-inspect-identity-mismatch',
       'the authored Pack output GUID to match the inspected Catalog GUID',
       'Refresh the Catalog or repair the source locator before inspecting this asset.',
@@ -254,7 +269,7 @@ function assertWorkspaceCaller(
     caller.capability === acceptedCaller.capability
   )
     return;
-  throw new DevKitWorkspaceError(
+  throw wsErr(
     'engine-workspace-caller-mismatch',
     'the Engine workspace result caller to match the active session and target',
     'Discard results from an old, shell, or unassociated host connection and use the active display host page.',
@@ -271,20 +286,19 @@ function assertWorkspaceCaller(
 
 function positiveInteger(value: number | undefined, fallback: number, name: string): number {
   const result = value ?? fallback;
-  if (!Number.isSafeInteger(result) || result < 1) {
-    throw new DevKitWorkspaceError(
+  if (!Number.isSafeInteger(result) || result < 1)
+    throw wsErr(
       'engine-workspace-invalid-extent',
       `${name} to be a positive safe integer`,
       `Pass a positive ${name} when opening the Engine workspace.`,
       { [name]: value ?? null },
     );
-  }
   return result;
 }
 
 function wireError(error: unknown, operation: string): DevKitWorkspaceError {
   const failure = isRecord(error) ? error : undefined;
-  return new DevKitWorkspaceError(
+  return wsErr(
     typeof failure?.code === 'string' ? failure.code : 'engine-workspace-browser-failure',
     typeof failure?.expected === 'string'
       ? failure.expected
@@ -302,17 +316,15 @@ function hasFailedNativeCleanup(error: unknown): boolean {
 }
 
 function assertProject(value: unknown, facts: ProjectFacts): EngineWorkspaceProject {
-  if (value === null || typeof value !== 'object') {
-    throw new DevKitWorkspaceError(
+  if (value === null || typeof value !== 'object')
+    throw wsErr(
       'engine-workspace-project-invalid',
       'the browser page to return a project identity',
       'Inspect the generated Engine workspace page and reopen the project.',
-      {},
     );
-  }
   const project = value as Partial<EngineWorkspaceProject>;
-  if (project.id !== facts.id || project.root !== facts.root) {
-    throw new DevKitWorkspaceError(
+  if (project.id !== facts.id || project.root !== facts.root)
+    throw wsErr(
       'engine-workspace-project-mismatch',
       'the browser project identity to match the opened project',
       'Treat the headed target as stale and reopen the project.',
@@ -323,12 +335,11 @@ function assertProject(value: unknown, facts: ProjectFacts): EngineWorkspaceProj
         receivedRoot: project.root ?? null,
       },
     );
-  }
   return {
     id: facts.id,
     root: facts.root,
     assetRoots: facts.assetRoots,
-    ...(typeof project.name === 'string' ? { name: project.name } : { name: facts.name }),
+    name: typeof project.name === 'string' ? project.name : facts.name,
     ...(typeof project.revision === 'string' ? { revision: project.revision } : {}),
   };
 }
@@ -337,17 +348,14 @@ function assertTarget(
   value: unknown,
   expected: DevKitWorkspaceTargetOptions,
 ): EngineWorkspaceTarget {
-  if (value === null || typeof value !== 'object') {
-    throw new DevKitWorkspaceError(
+  if (value === null || typeof value !== 'object')
+    throw wsErr(
       'engine-workspace-target-invalid',
       'the browser page to return a stable workspace target',
       'Reopen the project and wait for the Engine browser realm to become ready.',
-      {},
     );
-  }
   const target = value as Partial<EngineWorkspaceTarget>;
-  const targetWidth = target.width;
-  const targetHeight = target.height;
+  const { width: targetWidth, height: targetHeight } = target;
   if (
     target.targetId !== expected.targetId ||
     target.sessionId !== expected.sessionId ||
@@ -360,8 +368,8 @@ function assertTarget(
     typeof targetHeight !== 'number' ||
     !Number.isSafeInteger(targetHeight) ||
     targetHeight < 1
-  ) {
-    throw new DevKitWorkspaceError(
+  )
+    throw wsErr(
       'engine-workspace-target-mismatch',
       'the browser target identity and dimensions to match the opened session',
       'Treat the workspace target as stale and reopen the project.',
@@ -372,7 +380,6 @@ function assertTarget(
         receivedTargetId: target.targetId ?? null,
       },
     );
-  }
   return {
     targetId: expected.targetId,
     sessionId: expected.sessionId,
@@ -389,19 +396,17 @@ function localServerUrl(server: ViteDevServer): string {
   const local = server.resolvedUrls?.local?.[0];
   if (typeof local === 'string' && local.length !== 0) return local;
   const address = server.httpServer?.address();
-  if (address !== null && typeof address === 'object' && address.port > 0) {
+  if (address !== null && typeof address === 'object' && address.port > 0)
     return `http://127.0.0.1:${address.port}/`;
-  }
-  throw new DevKitWorkspaceError(
+  throw wsErr(
     'engine-workspace-server-url-missing',
     'the Engine Vite server to publish a loopback URL',
     'Inspect the DevKit server startup diagnostics and reopen the project.',
-    {},
   );
 }
 
 function catalogNotReady(detail: Readonly<Record<string, unknown>>): DevKitWorkspaceError {
-  return new DevKitWorkspaceError(
+  return wsErr(
     'engine-workspace-catalog-not-ready',
     'the project Pack catalog to become ready before the workspace page loads',
     'Wait for the project producer to finish, repair its diagnostics if it failed, and reopen the workspace.',
@@ -469,14 +474,13 @@ function operationResultTarget(
   value: unknown,
   expected: DevKitWorkspaceTargetOptions,
 ): EngineWorkspaceTarget {
-  if (value === null || typeof value !== 'object') {
+  if (value === null || typeof value !== 'object')
     throw new DevKitWorkspaceError(
       'engine-workspace-preview-invalid',
       'the browser page to return preview metadata',
       'Retry only after the Engine workspace target is ready.',
       {},
     );
-  }
   return assertTarget((value as { readonly target?: unknown }).target, expected);
 }
 
@@ -516,9 +520,8 @@ export function createDevKitWorkspaceProvider(
     'readyTimeoutMs',
   );
   const backendFactory = options.backendFactory ?? (() => createBackendHost());
-  if (options.hostBinding !== undefined && options.backendFactory !== undefined) {
+  if (options.hostBinding !== undefined && options.backendFactory !== undefined)
     throw new TypeError('DevKit workspace provider cannot combine hostBinding and backendFactory');
-  }
   const serverFactory =
     options.viteServerFactory ?? ((config: InlineConfig) => createViteServer(config));
   let disposed = false;
@@ -624,12 +627,22 @@ export function createDevKitWorkspaceProvider(
       authoring.reject(cause);
       startupCapabilities.reject(cause);
     };
-    const closedError = (): DevKitWorkspaceError =>
-      new DevKitWorkspaceError(
-        'engine-workspace-session-closed',
-        'the admitted project session to remain open',
-        'Open a new project session before using its capabilities.',
-        { sessionId, targetId },
+    const wsErr = (
+      code: string,
+      expected: string,
+      hint: string,
+      detail: Record<string, unknown> = { sessionId, targetId },
+    ) => new DevKitWorkspaceError(code, expected, hint, detail);
+    const closedError = (
+      expected = 'the admitted project session to remain open',
+      hint = 'Open a new project session before using its capabilities.',
+    ) => wsErr('engine-workspace-session-closed', expected, hint);
+    const disposedError = (detail: Record<string, unknown> = { sessionId, targetId }) =>
+      wsErr(
+        'engine-workspace-provider-disposed',
+        'the Engine workspace provider to remain active',
+        'Create a new workspace provider before opening another project.',
+        detail,
       );
     const requireCapabilities = async (signal?: AbortSignal): Promise<SessionCapabilities> => {
       signal?.throwIfAborted();
@@ -642,15 +655,13 @@ export function createDevKitWorkspaceProvider(
     const close = (): Promise<void> =>
       (closing ??= (async () => {
         startupController.abort(new Error('Project session closed'));
-        if (!authoringReady && failure === undefined) {
-          const error = new DevKitWorkspaceError(
-            'engine-workspace-session-closed',
-            'The Engine workspace session to remain open',
-            'Reopen the project before issuing another workspace operation.',
-            { sessionId, targetId },
+        if (!authoringReady && failure === undefined)
+          authoring.reject(
+            closedError(
+              'The Engine workspace session to remain open',
+              'Reopen the project before issuing another workspace operation.',
+            ),
           );
-          authoring.reject(error);
-        }
         await startup.catch(() => {});
         try {
           await cleanupOwner?.();
@@ -661,21 +672,11 @@ export function createDevKitWorkspaceProvider(
         listeners.clear();
         activeProjectSessions.delete(close);
       })());
-    // The returned preparing session owns its continuing startup. A ToolRun
-    // ends its execution signal even on success; only session close/disposal
-    // may cancel work after this admission boundary.
     activeProjectSessions.add(close);
     const initializeBrowser = async (): Promise<void> => {
       const startupAt = performance.now();
       let lastStageAt = startupAt;
-      if (disposed) {
-        throw new DevKitWorkspaceError(
-          'engine-workspace-provider-disposed',
-          'the Engine workspace provider to remain active',
-          'Create a new workspace provider before opening another project.',
-          {},
-        );
-      }
+      if (disposed) throw disposedError({});
       const timing = (stage: string): void => {
         const game = parent !== undefined;
         if (!game && process.env.FORGEAX_WORKSPACE_TIMING !== '1') return;
@@ -865,17 +866,10 @@ export function createDevKitWorkspaceProvider(
 
       const inactiveError = (): DevKitWorkspaceError =>
         disposed
-          ? new DevKitWorkspaceError(
-              'engine-workspace-provider-disposed',
-              'the Engine workspace provider to remain active',
-              'Create a new workspace provider before opening another project.',
-              { sessionId, targetId },
-            )
-          : new DevKitWorkspaceError(
-              'engine-workspace-session-closed',
+          ? disposedError()
+          : closedError(
               'the Engine workspace session to remain open',
               'Reopen the project before issuing another workspace operation.',
-              { sessionId, targetId },
             );
       const assertSessionActive = (): void => {
         if (disposed || sessionClosed) throw inactiveError();
@@ -891,8 +885,6 @@ export function createDevKitWorkspaceProvider(
         try {
           await options.onTargetChanged?.();
         } catch (error) {
-          // A failed notification must not replace an existing cleanup failure
-          // or recurse when publishing that failure also rejects.
           if (pageLost || sessionClosed) return;
           await settleResult({
             kind: 'failed',
@@ -909,8 +901,7 @@ export function createDevKitWorkspaceProvider(
         if (!preview || preview.failure) return;
         preview.failure = wireError(payload.error, 'target execution');
         for (const waiter of pending.values()) {
-          if (waiter.targetId !== payload.targetId) continue;
-          waiter.reject(preview.failure);
+          if (waiter.targetId === payload.targetId) waiter.reject(preview.failure);
         }
         await notifyTargetChanged();
       };
@@ -922,45 +913,43 @@ export function createDevKitWorkspaceProvider(
         for (const waiter of pending.values()) waiter.reject(error);
         return notifyTargetChanged();
       };
+      const lostPageError = (
+        hint: string,
+        expected = 'the Engine workspace browser page to remain connected',
+      ) =>
+        wsErr('engine-workspace-page-lost', expected, hint, {
+          sessionId,
+          targetId,
+          cleanup: 'unconfirmed',
+          reason: 'transport-lost',
+        });
+      const detachedError = (
+        hint: string,
+        expected = 'the replacement Engine workspace page to become ready',
+      ) => wsErr('engine-workspace-browser-detached', expected, hint);
       const settleLost = async (payload: WorkspacePageLostResult): Promise<void> => {
         if (payload.targetId !== targetId || (pageLost && acceptedCaller !== undefined)) return;
         if (hasFailedNativeCleanup(readyFailure)) return;
-        // A disconnect must not erase the failure that made the live realm terminal.
         if (!sessionClosed && readyFailure !== undefined) {
           pageLost = true;
           return;
         }
-        // A close already owns this session. Keep the terminal lost-target
-        // record so a later reopen can prove the old page will not answer.
-        if (sessionClosed) {
+        if (sessionClosed)
           return settleTerminalBrowser(
-            new DevKitWorkspaceError(
-              'engine-workspace-page-lost',
-              'the Engine workspace browser page to remain connected',
+            lostPageError(
               'The headed page was destroyed or navigated away; reopen the project instead of replaying commands.',
-              { sessionId, targetId, cleanup: 'unconfirmed', reason: 'transport-lost' },
             ),
             'browser-lost',
           );
-        }
-        // A refresh destroys the browser realm, not the Vite server or the
-        // accepted catalog. Fail commands already sent to the old page, and
-        // let the replacement page's ready resume new ones.
         browserDetached = true;
-        // pagehide precedes socket closure. Its retiring realm must no longer
-        // publish readiness or teardown failures into the replacement's session.
         acceptedCaller = undefined;
         ready = undefined;
         timing('browser-detached');
-        const detached = new DevKitWorkspaceError(
-          'engine-workspace-browser-detached',
-          'the replacement Engine workspace page to become ready',
+        const detached = detachedError(
           'The headed page is reloading. Wait for it instead of replaying commands or reopening the project.',
-          { sessionId, targetId },
         );
         for (const waiter of pending.values()) {
-          if (waiter.operation === 'workspace readiness') continue;
-          waiter.reject(detached);
+          if (waiter.operation !== 'workspace readiness') waiter.reject(detached);
         }
         browserRetirement = Promise.all([browserRetirement, notifyTargetChanged()]).then(
           () => undefined,
@@ -1062,7 +1051,7 @@ export function createDevKitWorkspaceProvider(
       const installBackendListeners = (): void => {
         // A headed target samples one presentation lease. Replacing that provider
         // retires its frontend identity; independent game sessions have no such lease.
-        if (!parent && binding.frontendAssembly !== undefined) {
+        if (!parent && binding.frontendAssembly !== undefined)
           removePresentation = backend.context.on(
             'internal/service',
             (name) => {
@@ -1088,7 +1077,6 @@ export function createDevKitWorkspaceProvider(
             },
             { global: true },
           );
-        }
 
         resultRegistration = backend.transport.register(
           engineWorkspaceResultService(targetId),
@@ -1161,15 +1149,12 @@ export function createDevKitWorkspaceProvider(
       };
 
       const assertCurrentBrowser = (handshake: WorkspaceReadyResult, operation?: string): void => {
-        // Session disposal still sends closePreview to its original browser.
         if (operation !== 'closePreview') assertSessionActive();
         if (pageLost || readyFailure !== undefined) throw readyFailure;
         if (ready === handshake && !browserDetached && acceptedCaller) return;
-        throw new DevKitWorkspaceError(
-          'engine-workspace-browser-detached',
-          'the browser that admitted this operation to remain current',
+        throw detachedError(
           'Retry explicitly after the replacement Editor becomes ready.',
-          { sessionId, targetId },
+          'the browser that admitted this operation to remain current',
         );
       };
 
@@ -1183,35 +1168,35 @@ export function createDevKitWorkspaceProvider(
         const handshake = closing ? undefined : (admitted ?? (await waitReady(signal)));
         const target = closing ? currentTarget : handshake?.target;
         if (target === undefined)
-          throw new DevKitWorkspaceError(
+          throw wsErr(
             'engine-workspace-capability-unavailable',
             'An authenticated Engine World target',
             'Wait for this exact project document to authenticate and publish its real World.',
             { sessionId, targetId, operation },
           );
-        if (target.targetId !== targetId) {
-          throw new DevKitWorkspaceError(
+        if (target.targetId !== targetId)
+          throw wsErr(
             'engine-workspace-target-mismatch',
             'the browser page target identity to remain current',
             'Treat the iframe as stale and reopen the project.',
             { expectedTargetId: targetId, receivedTargetId: target.targetId },
           );
-        }
         signal?.throwIfAborted();
         if (handshake !== undefined) assertCurrentBrowser(handshake, operation);
         const connectionId = acceptedCaller?.connectionId;
         if (!connectionId) throw inactiveError();
         const destination = commandPayload as { targetId?: string; previewOwner?: string };
+        const destTarget = destination.targetId ?? targetId;
         if (
           operation !== 'closePreview' &&
           destination.previewOwner !== undefined &&
-          previews.get(destination.targetId ?? targetId)?.handle !== destination.previewOwner
+          previews.get(destTarget)?.handle !== destination.previewOwner
         )
-          throw new DevKitWorkspaceError(
+          throw wsErr(
             'engine-workspace-preview-closed',
             'this preview owner to remain active when its command is published',
             'Open the asset again before issuing preview operations.',
-            { sessionId, targetId: destination.targetId ?? targetId },
+            { sessionId, targetId: destTarget },
           );
         const id = randomUUID();
         const result = waitFor<T>(
@@ -1219,7 +1204,7 @@ export function createDevKitWorkspaceProvider(
           operation,
           signal,
           operation === 'openPreview' ? readyTimeoutMs : undefined,
-          destination.targetId ?? targetId,
+          destTarget,
           destination.previewOwner,
         );
         try {
@@ -1250,20 +1235,14 @@ export function createDevKitWorkspaceProvider(
       };
 
       const retireLost = () => {
-        // Retiring a lost transport is not proof of native cleanup. Keep the
-        // existing lost-target recovery category on the old session handle.
-        readyFailure = new DevKitWorkspaceError(
-          'engine-workspace-page-lost',
-          'The old Workspace connection was lost',
+        readyFailure = lostPageError(
           'The session is retired; native cleanup is unconfirmed. Do not replay its commands.',
-          { targetId, sessionId, cleanup: 'unconfirmed', reason: 'transport-lost' },
+          'The old Workspace connection was lost',
         );
         publishStatus();
       };
       const closeResources = async (): Promise<void> => {
-        if (sessionClosePromise !== undefined) {
-          return sessionClosePromise;
-        }
+        if (sessionClosePromise !== undefined) return sessionClosePromise;
         startupController.abort(new Error('Project session closed'));
         sessionClosed = true;
         preparation.close();
@@ -1286,46 +1265,43 @@ export function createDevKitWorkspaceProvider(
           play = undefined;
           removeBackendDispose?.();
           removeBackendDispose = undefined;
+          const closed = closedError(
+            'the Engine workspace session to remain open',
+            'Reopen the project before issuing another workspace operation.',
+          );
           for (const waiter of pending.values()) {
-            waiter.reject(
-              new DevKitWorkspaceError(
-                'engine-workspace-session-closed',
-                'the Engine workspace session to remain open',
-                'Reopen the project before issuing another workspace operation.',
-                { sessionId, targetId },
-              ),
-            );
+            waiter.reject(closed);
             waiter.cancel();
           }
           for (const preview of [...previews.values()])
             await attemptCleanup(() => closePreview(preview));
-          const retireBrowser = async () => {
-            let cleanupFailure: unknown;
-            if (hasFailedNativeCleanup(readyFailure)) {
-              cleanupFailure = readyFailure;
-            } else if (ready !== undefined && acceptedCaller === undefined) {
+          const closeRemoteWorkspace = async (): Promise<unknown> => {
+            if (hasFailedNativeCleanup(readyFailure)) return readyFailure;
+            if (ready === undefined) return undefined;
+            if (acceptedCaller === undefined) {
               retireLost();
-            } else if (ready !== undefined) {
-              try {
-                const cleanup = await command<{ cleanup?: string }>('closeWorkspace', { targetId });
-                if (cleanup?.cleanup !== 'completed')
-                  throw new DevKitWorkspaceError(
-                    'engine-workspace-cleanup-incomplete',
-                    'The old Workspace plugin scopes to report completed cleanup',
-                    'Inspect the old browser session before considering project closure complete.',
-                    { targetId, cleanup },
-                  );
-              } catch (cause) {
-                if (!acceptedCaller && !hasFailedNativeCleanup(cause)) retireLost();
-                else {
-                  cleanupFailure = cause;
-                  readyFailure = cause;
-                }
-              }
+              return undefined;
             }
-            return cleanupFailure;
+            try {
+              const cleanup = await command<{ cleanup?: string }>('closeWorkspace', { targetId });
+              if (cleanup?.cleanup !== 'completed')
+                throw wsErr(
+                  'engine-workspace-cleanup-incomplete',
+                  'The old Workspace plugin scopes to report completed cleanup',
+                  'Inspect the old browser session before considering project closure complete.',
+                  { targetId, cleanup },
+                );
+              return undefined;
+            } catch (cause) {
+              if (!acceptedCaller && !hasFailedNativeCleanup(cause)) {
+                retireLost();
+                return undefined;
+              }
+              readyFailure = cause;
+              return cause;
+            }
           };
-          const cleanupFailure = await retireBrowser();
+          const cleanupFailure = await closeRemoteWorkspace();
           revokePage?.();
           revokePage = undefined;
           if (!parent && server !== undefined && !serverClosed) {
@@ -1333,18 +1309,13 @@ export function createDevKitWorkspaceProvider(
             const serverToClose = server;
             await attemptCleanup(() => serverToClose.close());
           }
-          // Finish an accepted cleanup response before invalidating its result service.
           await setImmediate();
           resultRegistration?.();
           resultRegistration = undefined;
-          // A missing acknowledgment may still become a lost connection. Keep
-          // observing that connection, without admitting a replacement caller.
           if (!cleanupFailure || hasFailedNativeCleanup(cleanupFailure)) removeClientDisconnect();
           if (ownsBackend && backendBound) await attemptCleanup(() => backend.dispose());
           if (cleanupFailure !== undefined) cleanupFailures.unshift(cleanupFailure);
-          if (cleanupFailures.length === 1) throw cleanupFailures[0];
-          if (cleanupFailures.length > 1)
-            throw new AggregateError(cleanupFailures, 'Project resource cleanup failed');
+          throwCollectedFailures(cleanupFailures, 'Project resource cleanup failed');
         })();
         return sessionClosePromise;
       };
@@ -1356,13 +1327,7 @@ export function createDevKitWorkspaceProvider(
         backend = parent?.backend ?? options.hostBinding?.backend ?? (await backendFactory());
         backendBound = true;
         startupController.signal.throwIfAborted();
-        if (disposed)
-          throw new DevKitWorkspaceError(
-            'engine-workspace-provider-disposed',
-            'the Engine workspace provider to remain active',
-            'Create a new workspace provider before opening another project.',
-            { sessionId, targetId },
-          );
+        if (disposed) throw disposedError();
         timing('backend-bound');
         const browserHostBinding = (): DevKitHostBinding => ({
           ...(parent ? { backend } : (options.hostBinding ?? { backend })),
@@ -1424,9 +1389,11 @@ export function createDevKitWorkspaceProvider(
               scriptablePackMetadata,
             });
             timing('vite-config');
-            await closeIfInactive();
-            preparation.host('vite-server');
-            server = await serverFactory(config);
+            server = await adoptProjectConfig(config, async () => {
+              await closeIfInactive();
+              preparation.host('vite-server');
+              return serverFactory(config);
+            });
             timing('vite-server-created');
             await closeIfInactive();
             assertSessionActive();
@@ -1469,20 +1436,18 @@ export function createDevKitWorkspaceProvider(
         timing('target-url-published');
 
         const assertSessionOpen = (): void => {
-          if (sessionClosed) {
-            throw new DevKitWorkspaceError(
-              'engine-workspace-session-closed',
+          if (sessionClosed)
+            throw closedError(
               'the Engine workspace session to remain open',
               'Reopen the project before issuing another workspace operation.',
-              { sessionId, targetId },
             );
-          }
         };
         const proxyTarget = (value: {
           previewOwner: string;
           target?: EngineWorkspaceTarget;
           asset?: EngineWorkspaceAsset | undefined;
           assetBinding?: EngineWorkspacePreview['assetBinding'];
+          lighting?: boolean;
         }) => {
           const previewOwner = value.previewOwner;
           let ownerBrowserGeneration = Math.max(1, browserGeneration);
@@ -1495,13 +1460,9 @@ export function createDevKitWorkspaceProvider(
           const previewClose = async (): Promise<void> => {
             if (previewClosePromise !== undefined) return previewClosePromise;
             previewClosed = true;
-            // Preview replacement keeps targetId stable. An older returned
-            // wrapper must not close the newer browser preview occupying the
-            // same target; only the currently adopted wrapper owns the
-            // close command.
             if (previews.get(preview.target.targetId) !== preview) return;
             previews.delete(previewTargetId);
-            const closed = new DevKitWorkspaceError(
+            const closed = wsErr(
               'engine-workspace-preview-closed',
               'the Engine workspace preview to remain open',
               'Open the asset again before issuing preview operations.',
@@ -1522,8 +1483,6 @@ export function createDevKitWorkspaceProvider(
             ).then(
               () => undefined,
               (error: unknown) => {
-                // Page retirement also interrupts a close already sent by the
-                // Shell. It owns no resource in the replacement browser realm.
                 if (
                   error instanceof DevKitWorkspaceError &&
                   error.code === 'engine-workspace-browser-detached' &&
@@ -1538,43 +1497,35 @@ export function createDevKitWorkspaceProvider(
           const assertPreviewOpen = (): void => {
             assertSessionOpen();
             if (preview.failure) throw preview.failure;
-            if (browserDetached) {
-              throw new DevKitWorkspaceError(
-                'engine-workspace-browser-detached',
-                'the replacement Engine workspace page to become ready',
+            if (browserDetached)
+              throw detachedError(
                 'The headed page is reloading. Wait for it before issuing another command.',
-                { sessionId, targetId },
               );
-            }
             if (
               previewClosed ||
               (!parent && ownerBrowserGeneration !== Math.max(1, browserGeneration))
-            ) {
-              throw new DevKitWorkspaceError(
+            )
+              throw wsErr(
                 'engine-workspace-preview-closed',
                 'the Engine workspace preview to remain open',
                 'Open the asset again before issuing camera or capture operations.',
                 { targetId },
               );
-            }
-            if (previews.get(previewTargetId) !== preview) {
-              throw new DevKitWorkspaceError(
+            if (previews.get(previewTargetId) !== preview)
+              throw wsErr(
                 'engine-workspace-preview-closed',
                 'this Engine workspace preview to remain the active preview',
                 'The preview was replaced; reopen the asset before issuing camera or capture operations.',
                 { targetId, reason: 'replaced' },
               );
-            }
           };
           let adopted = !deferred;
           const awaitPlayTarget = async () => {
             assertSessionOpen();
             if (browserDetached)
-              throw new DevKitWorkspaceError(
-                'engine-workspace-browser-detached',
-                'The replacement game page to authenticate',
+              throw detachedError(
                 'Wait for the reloaded Play page.',
-                { sessionId, targetId },
+                'The replacement game page to authenticate',
               );
             await waitReady();
             if (!adopted) {
@@ -1621,6 +1572,10 @@ export function createDevKitWorkspaceProvider(
                 return result;
               }),
               focus: onTarget((input) => sendPreview('entity.focus', input)),
+              viewportOutput: {
+                get: onTarget(() => sendPreview('viewport.output.get')),
+                set: onTarget((input) => sendPreview('viewport.output.set', input)),
+              },
             },
             getCamera: camera('camera.get'),
             beginCameraInteraction: camera('camera.begin'),
@@ -1686,6 +1641,23 @@ export function createDevKitWorkspaceProvider(
             },
             ...(previewAsset ? { asset: previewAsset } : {}),
             ...(value.assetBinding === undefined ? {} : { assetBinding: value.assetBinding }),
+            ...(value.lighting
+              ? {
+                  lighting: {
+                    get: (signal?: AbortSignal) =>
+                      sendPreview<ScenePreviewLightingState>('preview.lighting.get', {}, signal),
+                    set: (
+                      lighting: import('@forgeax/engine-app').ScenePreviewLightingUpdate,
+                      signal?: AbortSignal,
+                    ) =>
+                      sendPreview<ScenePreviewLightingState>(
+                        'preview.lighting.set',
+                        { lighting },
+                        signal,
+                      ),
+                  },
+                }
+              : {}),
             ...(previewAsset?.kind !== 'material'
               ? {}
               : {
@@ -1858,14 +1830,13 @@ export function createDevKitWorkspaceProvider(
               signal,
               admitted,
             );
-            if (!Array.isArray(result)) {
+            if (!Array.isArray(result))
               throw new DevKitWorkspaceError(
                 'engine-workspace-assets-invalid',
                 'the browser page to return an asset array',
                 'Inspect the generated Engine workspace page and retry.',
                 {},
               );
-            }
             return result;
           },
           openPreview: async (
@@ -1892,19 +1863,19 @@ export function createDevKitWorkspaceProvider(
               typeof value !== 'object' ||
               !('previewOwner' in value) ||
               typeof value.previewOwner !== 'string'
-            ) {
+            )
               throw new DevKitWorkspaceError(
                 'engine-workspace-preview-invalid',
                 'the Engine browser preview allocation identity',
                 'Use the matching generated Engine workspace document.',
                 {},
               );
-            }
             return proxyTarget({
               previewOwner: value.previewOwner,
               target: operationResultTarget(value, { ...dimensions, targetId: previewTargetId }),
               asset:
                 normalizePreviewAsset(Reflect.get(value, 'asset')) ?? normalizePreviewAsset(asset),
+              lighting: Reflect.get(value, 'lighting') === true,
               ...('assetBinding' in value
                 ? { assetBinding: value.assetBinding as EngineWorkspacePreview['assetBinding'] }
                 : {}),
@@ -2024,81 +1995,15 @@ export function createDevKitWorkspaceProvider(
     },
     async inspectAsset(input: Parameters<NonNullable<EngineWorkspaceProvider['inspectAsset']>>[0]) {
       input.signal?.throwIfAborted();
-      // The live Registry owns runtime-only payloads and their current facts.
-      if (input.handle !== undefined) {
-        const inspection = await provider.inspectAsset?.(input);
-        input.signal?.throwIfAborted();
-        if (!isRecord(inspection) || !isRecord(inspection.asset)) return inspection;
-        const asset = inspection.asset;
-        const sourcePath = typeof asset.path === 'string' ? asset.path : undefined;
-        // Internal delivery containers share the suffix but have no authored
-        // output identity. Only the producer's packageId + sourceKey admits enrichment.
-        if (
-          !sourcePath?.endsWith('.pack.json') ||
-          typeof asset.packageId !== 'string' ||
-          typeof asset.sourceKey !== 'string'
-        )
-          return inspection;
-        const authored = await inspectAuthoredPack(
-          input.project.root,
-          sourcePath,
-          asset.sourceKey,
-          input.guid,
-          input.signal,
-        );
-        return {
-          ...inspection,
-          source: {
-            ...(isRecord(inspection.source) ? inspection.source : {}),
-            path: sourcePath,
-            ...(authored.revision === undefined ? {} : { revision: authored.revision }),
-          },
-          meta: { ...(isRecord(inspection.meta) ? inspection.meta : {}), ...authored.meta },
-          ...(authored.revision === undefined ? {} : { revision: authored.revision }),
-        };
-      }
-      const result = await assetInspectCommand({ root: input.project.root, subject: input.guid });
-      input.signal?.throwIfAborted();
-      if (!result.ok) throw workspaceFailure(result.error);
-      const asset = result.value as Record<string, unknown>;
-      const sourcePath = typeof asset.sourcePath === 'string' ? asset.sourcePath : undefined;
-      const authored =
-        sourcePath?.endsWith('.pack.json') && typeof asset.sourceKey === 'string'
-          ? await inspectAuthoredPack(
-              input.project.root,
-              sourcePath,
-              asset.sourceKey,
-              input.guid,
-              input.signal,
-            )
-          : undefined;
-      const revision = authored?.revision ?? asset.revision;
-      return {
-        guid: input.guid,
-        asset,
-        ...(sourcePath === undefined
-          ? {}
-          : {
-              source: {
-                path: sourcePath,
-                ...(sourcePath.endsWith('.pack.ts') ? { kind: 'pack.ts' } : {}),
-                ...(revision === undefined ? {} : { revision }),
-              },
-            }),
-        ...(authored === undefined ? {} : { meta: authored.meta }),
-        ...(revision === undefined ? {} : { revision }),
-        ...(asset.cookReceiptUrl === undefined
-          ? {}
-          : { ddc: { receiptUrl: asset.cookReceiptUrl } }),
-      };
+      if (input.handle !== undefined) return inspectLiveWorkspaceAsset(provider, input);
+      return inspectOfflineWorkspaceAsset(input);
     },
     async dispose() {
       const cleanupFailures: unknown[] = [];
       const closeOwned = async (owners: readonly (() => Promise<void>)[]): Promise<void> => {
-        const results = await Promise.allSettled(owners.map((close) => close()));
-        for (const result of results) {
-          if (result.status !== 'rejected' || cleanupFailures.includes(result.reason)) continue;
-          cleanupFailures.push(result.reason);
+        for (const result of await Promise.allSettled(owners.map((close) => close()))) {
+          if (result.status === 'rejected' && !cleanupFailures.includes(result.reason))
+            cleanupFailures.push(result.reason);
         }
       };
       disposed = true;
@@ -2110,11 +2015,80 @@ export function createDevKitWorkspaceProvider(
         await closeOwned([...activeProjectSessions]);
         scriptablePackMetadata.clear();
       }
-      if (cleanupFailures.length === 1) throw cleanupFailures[0];
-      if (cleanupFailures.length > 1)
-        throw new AggregateError(cleanupFailures, 'DevKit project resource cleanup failed');
+      throwCollectedFailures(cleanupFailures, 'DevKit project resource cleanup failed');
     },
   });
+}
+
+async function inspectLiveWorkspaceAsset(
+  provider: EngineWorkspaceProvider,
+  input: Parameters<NonNullable<EngineWorkspaceProvider['inspectAsset']>>[0],
+) {
+  const inspection = await provider.inspectAsset?.(input);
+  input.signal?.throwIfAborted();
+  if (!isRecord(inspection) || !isRecord(inspection.asset)) return inspection;
+  const asset = inspection.asset;
+  const sourcePath = typeof asset.path === 'string' ? asset.path : undefined;
+  if (
+    !sourcePath?.endsWith('.pack.json') ||
+    typeof asset.packageId !== 'string' ||
+    typeof asset.sourceKey !== 'string'
+  )
+    return inspection;
+  const authored = await inspectAuthoredPack(
+    input.project.root,
+    sourcePath,
+    asset.sourceKey,
+    input.guid,
+    input.signal,
+  );
+  return {
+    ...inspection,
+    source: {
+      ...(isRecord(inspection.source) ? inspection.source : {}),
+      path: sourcePath,
+      ...(authored.revision === undefined ? {} : { revision: authored.revision }),
+    },
+    meta: { ...(isRecord(inspection.meta) ? inspection.meta : {}), ...authored.meta },
+    ...(authored.revision === undefined ? {} : { revision: authored.revision }),
+  };
+}
+
+async function inspectOfflineWorkspaceAsset(
+  input: Parameters<NonNullable<EngineWorkspaceProvider['inspectAsset']>>[0],
+) {
+  const result = await assetInspectCommand({ root: input.project.root, subject: input.guid });
+  input.signal?.throwIfAborted();
+  if (!result.ok) throw workspaceFailure(result.error);
+  const asset = result.value as Record<string, unknown>;
+  const sourcePath = typeof asset.sourcePath === 'string' ? asset.sourcePath : undefined;
+  const authored =
+    sourcePath?.endsWith('.pack.json') && typeof asset.sourceKey === 'string'
+      ? await inspectAuthoredPack(
+          input.project.root,
+          sourcePath,
+          asset.sourceKey,
+          input.guid,
+          input.signal,
+        )
+      : undefined;
+  const revision = authored?.revision ?? asset.revision;
+  return {
+    guid: input.guid,
+    asset,
+    ...(sourcePath === undefined
+      ? {}
+      : {
+          source: {
+            path: sourcePath,
+            ...(sourcePath.endsWith('.pack.ts') ? { kind: 'pack.ts' } : {}),
+            ...(revision === undefined ? {} : { revision }),
+          },
+        }),
+    ...(authored === undefined ? {} : { meta: authored.meta }),
+    ...(revision === undefined ? {} : { revision }),
+    ...(asset.cookReceiptUrl === undefined ? {} : { ddc: { receiptUrl: asset.cookReceiptUrl } }),
+  };
 }
 
 function texturePreviewKind(kind: string | undefined): boolean {

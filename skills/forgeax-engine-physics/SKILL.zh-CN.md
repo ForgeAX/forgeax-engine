@@ -7,6 +7,14 @@
 
 物理向实体附加 `Transform + RigidBody + Collider`。static/kinematic collider 同步解析后的 world TRS；dynamic body 将模拟姿态写回 `Transform`。`@forgeax/engine-physics` 定义 `RigidBody`、`Collider`、`CollidingEntities` schema，`PhysicsWorld`/`PhysicsWorld2D` resource，以及封闭 `PhysicsErrorCode` 联合。WASM 实现在 `@forgeax/engine-physics-rapier2d`、`@forgeax/engine-physics-rapier3d`。从 `@forgeax/engine/physics-rapier3d` 或 `@forgeax/engine/physics-rapier2d` 导入默认插件，传入 `createApp` plugins。模块静态选择一个后端；激活时初始化 WASM、安装三阶段 tick 系统。
 
+## 不再需要模拟时去掉碰撞体
+
+大量独立动态刚体堆在同一座求解岛里，成本跟着仍在求解的刚体数量走。某个刚体不必再参与模拟时，在 `physicsSyncBackend` 之前去掉它的 `RigidBody` 和 `Collider`，把占据收成一份静态体素形状。
+
+占据要留下来，就在一个已有的 static 刚体上，用 `prepareDerivedShapeCandidate` / `admitDerivedShapeCandidate` 提交完整形状：同一个 `sourceKey`，`revision` 严格递增。形状字段见 Physics README 的 Compact voxel shapes。不要直接改原生碰撞体。
+
+这条路径只去掉碰撞。网格仍单独绘制。
+
 ## 心智模型
 
 物理由组件驱动，附加组件而非调用 body 创建 API。`physicsSyncBackend` 扫描 `(Transform, RigidBody, Collider)` archetype，对新实体调用 `ensureBody`；`physicsStepSimulation` 推进模拟；`physicsWriteback` 把动态位置和旋转写回 `Transform`。`propagateTransforms` 后解析的 world TRS 为 static 和非 CharacterController 的 kinematic collider 提供姿态，包含层级、旋转、缩放。创建后 Rapier 拥有 dynamic pose。选定后端在 `PhysicsWorldResource` 或 `PhysicsWorld2DResource` 发布 ready resource，接口为 `PhysicsWorld`、`PhysicsWorld2D`。World 把 host delta 限制为 `Time.delta`，再以恒定 `FixedTime.delta` 最多推进 `maxStepsPerUpdate` 次。丢弃的完整步累计到 `droppedSeconds`/`droppedUpdates`，仅保留小数 `overstep`，以后不重放。App 开始模拟前原生插件必须 ready。通过只读 `CollidingEntities` 读当前碰撞对。
@@ -149,6 +157,7 @@ app.start();
 - 初始几帧无物理：WASM 异步加载时 PhysicsWorld 暂不可用，系统按设计提前返回。
 - host delta 很大：由 World 驱动物理，限制 `Time.delta` 为 `maxDeltaSeconds`，最多 `maxStepsPerUpdate` 个 fixed step，记录并丢弃完整超额步，以后不补跑。`physicsStepSimulation` 对 `dt <= 0` / `> 0.1s` 的保护仅为后端防御，不是 host-frame 恢复。
 - 2D/3D 不匹配：`'rapier-2d'` 使用 `PhysicsWorld2D`，`'rapier-3d'` 使用 `PhysicsWorld`。schema 共享，坐标维度不同。
+- 胶囊总高与运行时蹲伏缩胶囊：胶囊总高为 `2 * (halfHeight + radius)`（另加 `CharacterController.offset` 间隙）；出生位置应放在 `groundTop + radius + halfHeight + offset`。运行时修改蹲伏高度时，先 `world.set(entity, Collider, { ..., halfHeight })`，再在下次 `moveAndSlide` 前调用 `pw.synchronizeCharacter(entity, { position, grounded })` 提交原生胶囊尺寸与中心。
 
 ## 托管关节与骨骼运动
 

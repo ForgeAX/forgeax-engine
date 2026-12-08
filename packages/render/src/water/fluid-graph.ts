@@ -41,8 +41,256 @@ import {
   waterFluidFoamContactStrength,
   waterFluidFoamOwnerKey,
 } from './fluid-foam';
-import { type WaterFluidStage, waterFluidShader } from './fluid-shaders';
 import type { WaterInfoDescriptorRow, WaterInfoFramePublication } from './water-info-feature';
+
+export type WaterFluidStage =
+  | 'initialize'
+  | 'forces'
+  | 'velocity-forces'
+  | 'ripple'
+  | 'advect-height'
+  | 'advect-velocity'
+  | 'height-divergence'
+  | 'gravity'
+  | 'normal-height'
+  | 'wave'
+  | 'foam-diffuse'
+  | 'foam-tonemap'
+  | 'contact-foam'
+  | 'shallow-foam'
+  | 'atlas';
+
+const FLUID_FULLSCREEN_WGSL = /* wgsl */ `
+struct VertexOutput { @builtin(position) position: vec4<f32> };
+@vertex fn vs_main(@builtin(vertex_index) vertex: u32) -> VertexOutput {
+  var positions = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  return VertexOutput(vec4<f32>(positions[vertex], 0.0, 1.0));
+}
+`;
+const FLUID_EQUATIONS: Readonly<Record<WaterFluidStage, string>> = {
+  'shallow-foam': `
+    let world = p[1].xy + (uv - vec2<f32>(0.5)) * p[1].zw;
+    let mapping = textureLoad(source2, vec2<i32>(0, 0), 0);
+    let settings = textureLoad(source2, vec2<i32>(1, 0), 0);
+    var foam = sample0(uv).r;
+    if (all(mapping.zw > vec2<f32>(0.0))) {
+      let offset = world - mapping.xy;
+      let c = cos(settings.x); let s = sin(settings.x);
+      let local = vec2<f32>(c * offset.x + s * offset.y, -s * offset.x + c * offset.y) / mapping.zw + vec2<f32>(0.5);
+      if (all(local >= vec2<f32>(0.0)) && all(local <= vec2<f32>(1.0))) {
+        let edgeCells = min(local, vec2<f32>(1.0) - local) * vec2<f32>(textureDimensions(source1));
+        foam = max(foam, sample1(local).r * smoothstep(0.0, 4.0, min(edgeCells.x, edgeCells.y)));
+      }
+    }
+    return vec4<f32>(foam, 0.0, 0.0, 1.0);`,
+  'contact-foam': `
+    let world = p[1].xy + (uv - vec2<f32>(0.5)) * p[1].zw;
+    var foam = sample0(uv).r * exp(-p[2].x * p[0].z);
+    for (var i = 0u; i < u32(p[0].w); i++) {
+      let brush = inputs[i * 2u]; let motion = inputs[i * 2u + 1u];
+      let feather = max(p[1].z / p[0].x, brush.z * 0.15);
+      let distance = length(world - brush.xy);
+      let rim = 1.0 - smoothstep(0.0, feather, abs(distance - brush.z));
+      let disk = 1.0 - smoothstep(max(0.0, brush.z - feather), brush.z + feather, distance);
+      foam = max(foam, select(rim, disk, motion.w > 0.5) * brush.w * exp(-p[2].x * motion.z));
+    }
+    return vec4<f32>(clamp(foam, 0.0, 1.0), 0.0, 0.0, 1.0);`,
+  initialize: `
+    if (p[8].w > 0.5) { let field = terrain(uv); return vec4<f32>(max(field.x - field.y, 0.0), field.y, 0.0, 1.0); }
+    return p[11];`,
+  forces: `
+    var result = p[12];
+    let world = p[1].xy + (uv - vec2<f32>(0.5)) * p[1].zw;
+    for (var i = 0u; i < u32(p[0].w); i++) {
+      let brush = inputs[i * 3u]; let extra = inputs[i * 3u + 1u];
+      let weight = clamp(1.0 - length((world - brush.xy) / brush.z), 0.0, 1.0);
+      let noise = textureSample(source0, impulseNoiseSampler, (world - brush.xy) / (2.0 * brush.z) + vec2<f32>(0.5)).r;
+      result.r += brush.w * weight * impulseNoisePower(noise);
+      result.g += clamp((weight - 0.75) / 0.25, 0.0, 1.0) * max(abs(brush.w * 100.0) - 0.25, 0.0) * extra.x;
+    }
+    return result;`,
+  'velocity-forces': `return vec4<f32>(0.0, 0.0, 0.0, 1.0);`,
+  ripple: `
+    let offset = (p[1].xy - p[2].xy) / p[1].zw;
+    let offset2 = (p[1].xy - p[3].xy) / p[1].zw;
+    let q = uv + offset;
+    let h = sample0(q).r; let previous = sample1(uv + offset2).r;
+    let sum4 = sample0(q + vec2<f32>(texel.x, 0.0)).r + sample0(q - vec2<f32>(texel.x, 0.0)).r
+      + sample0(q + vec2<f32>(0.0, texel.y)).r + sample0(q - vec2<f32>(0.0, texel.y)).r;
+    let force = sample2(uv);
+    let height = (0.5 * (4.0 * h + p[4].x * (sum4 - 4.0 * h)) - previous) * clamp(1.0 - p[4].y, 0.0, 1.0) + force.r;
+    let shore = select(1.0, clamp(terrain(uv).x - terrain(uv).y, 0.0, 1.0), p[8].w > 0.5);
+    let mask = clamp(ceil(force.a - p[5].w), 0.0, 1.0);
+    let foamAverage = (sample0(q).g + sample0(q + vec2<f32>(texel.x, 0.0)).g
+      + sample0(q - vec2<f32>(texel.x, 0.0)).g + sample0(q + vec2<f32>(0.0, texel.y)).g
+      + sample0(q - vec2<f32>(0.0, texel.y)).g) / 5.0;
+    let foam = clamp(foamAverage + max(-h * 100.0 - 2.0, 0.0) * p[19].w, 1.5 / p[0].x, 1.0 - 1.5 / p[0].x) * p[19].z;
+    return vec4<f32>(vec2<f32>(height, foam + abs(force.g)) * mask * shore, 0.0, 1.0);`,
+  'advect-height': `
+    let q = uv + (p[1].xy - p[2].xy) / p[1].zw;
+    let velocity = 0.5 * (sample1(q).rg + vec2<f32>(sample1(q + vec2<f32>(texel.x, 0.0)).r, sample1(q + vec2<f32>(0.0, texel.y)).g));
+    let source = sample0(q - velocity * p[0].z / p[1].zw);
+    var depth = source.r - p[5].y * p[0].z + sample2(uv).r;
+    var bed = select(0.0, p[7].y - p[5].x, p[14].z >= 2.0);
+    if (p[7].z > 0.5) {
+      let field = terrain(uv); let targetDepth = max(field.x - field.y, 0.0);
+      depth = mix(select(targetDepth, depth, source.g > -650.0), targetDepth, 1.0 - exp(-p[15].y * p[0].z));
+      bed = mix(field.y, select(-targetDepth, p[7].y - targetDepth, p[14].z >= 2.0), p[15].z);
+    }
+    var foam = 0.0;
+    if (p[7].w > 0.5) {
+      let normal = normal0(q, p[15].w, 0.0, 0.0);
+      foam = source.b * clamp(1.0 - p[16].x * p[0].z, 0.0, 1.0)
+        + p[16].y * clamp(length(sample1(q).rg) / p[16].z, 0.0, 1.0) * clamp((length(normal.xz) - p[16].w) / p[17].x, 0.0, 1.0);
+    }
+    return vec4<f32>(depth, bed, foam, 1.0);`,
+  'advect-velocity': `
+    let q = uv + (p[1].xy - p[2].xy) / p[1].zw;
+    let vx = sample0(q).r; let vz = sample0(q).g;
+    let vxOther = sample0(q + vec2<f32>(-texel.x, texel.y) * 0.5).g;
+    let vzOther = sample0(q + vec2<f32>(texel.x, -texel.y) * 0.5).r;
+    return vec4<f32>(sample0(q - vec2<f32>(vx, vxOther) * p[0].z / (2.0 * p[1].zw)).r,
+      sample0(q - vec2<f32>(vzOther, vz) * p[0].z / (2.0 * p[1].zw)).g, 0.0, 1.0);`,
+  'height-divergence': `
+    let value = sample0(uv); let velocity = sample1(uv).rg;
+    let cell = p[1].zw / (p[0].xy - vec2<f32>(1.0));
+    let divergence = (sample1(uv + vec2<f32>(texel.x, 0.0)).r - velocity.x) / cell.x
+      + (sample1(uv + vec2<f32>(0.0, texel.y)).g - velocity.y) / cell.y;
+    let expansion = select(clamp(max(divergence * p[0].z, 0.0), 0.0, 1.0), clamp(divergence * p[0].z, -0.5, 1.0), p[14].z >= 2.0);
+    return vec4<f32>(max(value.r / (1.0 + expansion), 0.0), value.g, select(value.g * 100.0, value.b, p[14].z >= 2.0), 1.0);`,
+  gravity: `
+    let value = sample0(uv); let left = sample0(uv - vec2<f32>(texel.x, 0.0)); let down = sample0(uv - vec2<f32>(0.0, texel.y));
+    let surface = value.r + value.g; let cell = p[1].zw / (p[0].xy - vec2<f32>(1.0));
+    let slope = (vec2<f32>(left.r + left.g, down.r + down.g) - vec2<f32>(surface)) / cell;
+    let edgeDepth = select(vec2<f32>(value.r), vec2<f32>(left.r, down.r), vec2<f32>(left.r + left.g, down.r + down.g) > vec2<f32>(surface));
+    let velocity = (sample1(uv).rg + slope * p[4].w * p[0].z * clamp(edgeDepth / p[15].x, vec2<f32>(0.0), vec2<f32>(1.0))) * exp(-p[4].z * p[0].z);
+    return vec4<f32>(velocity, 0.0, 1.0);`,
+  'normal-height': `
+    if (p[7].x < 0.5) {
+      let offset = 1.0 / 1024.0;
+      let positiveX = sample0(uv + vec2<f32>(offset, 0.0)).r; let negativeX = sample0(uv - vec2<f32>(offset, 0.0)).r;
+      let positiveY = sample0(uv + vec2<f32>(0.0, offset)).r; let negativeY = sample0(uv - vec2<f32>(0.0, offset)).r;
+      let normal = normalize(vec3<f32>(-(positiveX - negativeX) / 0.01, 1.0, -(positiveY - negativeY) / 0.01));
+      return vec4<f32>(normal.xz, positiveX, 1.0);
+    }
+    let value = sample0(uv); let normal = normal0(uv, p[5].z, p[18].y, p[18].z);
+    let ao = clamp((boxMask2D(uv, p[18].w) - 0.02) / 0.98, 0.0, 1.0);
+    let surface = select(p[7].y, value.r + value.g, value.r > 0.0);
+    let displacement = select(value.r - p[18].x, surface - p[7].y, p[14].z >= 2.0);
+    return vec4<f32>(vec3<f32>(normal.xz, displacement) * ao, clamp(ao * value.b, 0.0, 1.0));`,
+  wave: `
+    let world = p[1].xy + (uv - vec2<f32>(0.5)) * p[1].zw;
+    var wave = legacyGerstner(world);
+    for (var iteration = 0u; iteration < 4u; iteration++) { wave = legacyGerstner(world - wave.displacement.xz); }
+    let crest = sqrt(boxMask2D(uv, p[6].w)) * (clamp(-wave.normal.y - p[17].y, 0.0, 1.0) * p[6].x + max((wave.displacement.y - p[17].z) / p[17].w, 0.0));
+    return vec4<f32>(crest, sample0(uv).r, wave.displacement.y, 1.0);`,
+  'foam-diffuse': `
+    let q = uv + (p[1].xy - p[2].xy) / p[1].zw;
+    let current = sample0(q);
+    let average = current.r + sample0(q + vec2<f32>(texel.x, 0.0)).r + sample0(q - vec2<f32>(texel.x, 0.0)).r
+      + sample0(q + vec2<f32>(0.0, texel.y)).r + sample0(q - vec2<f32>(0.0, texel.y)).r;
+    let wave = sample1(uv);
+    let edge = pow(1.0 - clamp(length(max(abs(uv - vec2<f32>(.5)) - vec2<f32>(.5 - p[13].x), vec2<f32>(0.0))) / p[13].x, 0.0, 1.0), 1.0 / 16.0);
+    return vec4<f32>((mix(current.r, average / 5.0, p[6].z) * (1.0 - p[6].y) + wave.r) * edge,
+      clamp(wave.g * p[13].y + current.g * (1.0 - p[13].z), 0.0, 1.0), wave.b, 1.0);`,
+  'foam-tonemap': `let value = sample0(uv); return vec4<f32>(1.0 - exp(-value.r * p[13].w), value.gb, 1.0);`,
+  atlas: `
+    let pixel = vec2<i32>(input.position.xy);
+    if (any(pixel >= vec2<i32>(textureDimensions(source0)))) { return vec4<f32>(0.0); }
+    return textureLoad(source0, pixel, 0);`,
+};
+
+export function waterFluidShader(
+  stage: WaterFluidStage,
+  count: number,
+  linear: readonly boolean[],
+  waterInfo: boolean,
+  repeat: readonly boolean[] = [],
+): string {
+  const textures = Array.from(
+    { length: count },
+    (_, index) => `@group(0) @binding(${index}) var source${index}: texture_2d<f32>;`,
+  ).join('\n');
+  const samples = Array.from(
+    { length: count },
+    (_, index) => `
+fn tap${index}(pixel: vec2<i32>) -> vec4<f32> {
+  let size = vec2<i32>(textureDimensions(source${index}));
+  return textureLoad(source${index}, ${stage !== 'ripple' && repeat[index] === true ? '(pixel % size + size) % size' : 'clamp(pixel, vec2<i32>(0), size - vec2<i32>(1))'}, 0);
+}
+fn sample${index}(uv: vec2<f32>) -> vec4<f32> {
+  let pixel = uv * vec2<f32>(textureDimensions(source${index})) - vec2<f32>(0.5);
+  ${
+    linear[index] === false
+      ? `return tap${index}(vec2<i32>(floor(pixel + vec2<f32>(0.5))));`
+      : `let base = vec2<i32>(floor(pixel)); let weight = fract(pixel);
+  return mix(mix(tap${index}(base), tap${index}(base + vec2<i32>(1,0)), weight.x),
+    mix(tap${index}(base + vec2<i32>(0,1)), tap${index}(base + vec2<i32>(1,1)), weight.x), weight.y);`
+  }
+}`,
+  ).join('\n');
+  return `${FLUID_FULLSCREEN_WGSL}
+${textures}
+@group(0) @binding(${count}) var<storage, read> p: array<vec4<f32>>;
+@group(0) @binding(${count + 1}) var<storage, read> inputs: array<vec4<f32>>;
+${waterInfo ? `@group(0) @binding(${count + 2}) var waterInfo: texture_2d_array<f32>;` : ''}
+${stage === 'forces' ? `@group(0) @binding(${count + 2}) var impulseNoiseSampler: sampler;\nfn impulseNoisePower(value: f32) -> f32 { if (value <= 2.980233e-8) { return 0.0; } return pow(value, 0.001); }` : ''}
+${samples}
+${
+  stage === 'wave'
+    ? `struct LegacyWave { displacement: vec3<f32>, normal: vec3<f32> };
+fn legacyGerstner(world: vec2<f32>) -> LegacyWave {
+  var displacement = vec3<f32>(0.0); var normal = vec3<f32>(0.0);
+  for (var index = 0u; index < u32(p[19].x); index++) {
+    let wave = inputs[index * 2u]; let shape = inputs[index * 2u + 1u];
+    let phase = dot(world, wave.xy) * shape.y - shape.z * p[19].y;
+    let sine = sin(phase); let cosine = cos(phase); let horizontal = -shape.w * wave.z * sine;
+    displacement += vec3<f32>(wave.x * horizontal, wave.z * cosine, wave.y * horizontal);
+    normal += vec3<f32>(sine * wave.z * shape.y * wave.x, cosine * shape.x * clamp(wave.z * 50.0 / wave.w, 0.0, 1.0), sine * wave.z * shape.y * wave.y);
+  }
+  let waveNormal = normalize(vec3<f32>(normal.x, 1.0 - normal.y, normal.z));
+  let packed = floor(displacement * 10000.0) + (waveNormal + vec3<f32>(1.01)) / 2.02;
+  return LegacyWave(floor(packed) / 10000.0, fract(packed) * 2.02 - vec3<f32>(1.01));
+}`
+    : ''
+}
+fn boxMask2D(uv: vec2<f32>, falloff: f32) -> f32 {
+  return 1.0 - clamp(length(max(abs(uv - vec2<f32>(0.5)) - vec2<f32>(0.5 - falloff), vec2<f32>(0.0))) / falloff, 0.0, 1.0);
+}
+fn terrain(uv: vec2<f32>) -> vec2<f32> {
+  ${
+    waterInfo
+      ? `let world = p[1].xy + (uv - vec2<f32>(0.5)) * p[1].zw;
+  let infoUv = clamp((world - p[8].xy) / p[9].xy + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let size = vec2<i32>(textureDimensions(waterInfo));
+  let data = textureLoad(waterInfo, clamp(vec2<i32>(infoUv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1)), i32(p[8].z), 0);
+  let ground = data.a * (p[9].w - p[10].x) + p[10].x;
+  let water = select(data.b * (p[9].w - p[9].z) + p[9].z, ground - 2.56, data.b == 0.0);
+  return vec2<f32>(water, ground);`
+      : 'return vec2<f32>(p[7].y, p[7].y - p[5].x);'
+  }
+}
+${
+  count > 0
+    ? `fn elevation0(uv: vec2<f32>, foamDensity: f32, foamHeightScale: f32) -> f32 {
+  let value = sample0(uv); let cell = p[1].z / (p[0].x - 1.0);
+  let surface = select(value.r + value.g, p[7].y, p[14].z >= 2.0 && value.r <= 0.0);
+  return surface + (1.0 - exp(-value.b * foamDensity)) * foamHeightScale * cell;
+}
+fn normal0(uv: vec2<f32>, heightScale: f32, foamDensity: f32, foamHeightScale: f32) -> vec3<f32> {
+  let texel = vec2<f32>(1.0) / p[0].xy; let point = (floor(uv * p[0].xy) + vec2<f32>(0.5)) / p[0].xy;
+  let cell = p[1].zw / (p[0].xy - vec2<f32>(1.0));
+  let dx = (elevation0(point + vec2<f32>(texel.x, 0.0), foamDensity, foamHeightScale) - elevation0(point - vec2<f32>(texel.x, 0.0), foamDensity, foamHeightScale)) / (2.0 * cell.x);
+  let dz = (elevation0(point + vec2<f32>(0.0, texel.y), foamDensity, foamHeightScale) - elevation0(point - vec2<f32>(0.0, texel.y), foamDensity, foamHeightScale)) / (2.0 * cell.y);
+  return normalize(vec3<f32>(-dx * heightScale, 1.0, -dz * heightScale));
+}`
+    : ''
+}
+@fragment fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+  let uv = input.position.xy / p[0].xy; let texel = vec2<f32>(1.0) / p[0].xy;
+  ${FLUID_EQUATIONS[stage]}
+}`;
+}
 
 export interface WaterFluidGraphFrame extends RenderGraphFrame {
   readonly runtime: Pick<RenderSystemInternals, 'device'>;
@@ -102,15 +350,46 @@ export interface WaterFluidMaterialPublication {
   readonly render: WaterFluidRenderFrame;
   readonly waterInfo: WaterInfoFramePublication | undefined;
 }
-export function waterFluidMaterialTopology(publication: WaterFluidMaterialPublication | undefined) {
-  return publication === undefined
-    ? undefined
-    : [
-        Math.max(1, publication.waterInfo?.waveUploadPlan.bodyData.length ?? 0),
-        publication.render.simulations.length,
-        publication.render.contactFoam !== undefined,
-        publication.render.deviceGeneration,
-      ];
+export type WaterFluidMaterialTopology = readonly [
+  bodyCapacity: number,
+  simulations: number,
+  hasFoam: boolean,
+  deviceGeneration: number,
+  hasWaterInfo: boolean,
+];
+
+function waterFluidBodyCapacity(publication: WaterFluidMaterialPublication): number {
+  return Math.max(1, publication.waterInfo?.waveUploadPlan.bodyData.length ?? 0);
+}
+
+export function waterFluidMaterialTopology(
+  publication: WaterFluidMaterialPublication | undefined,
+): WaterFluidMaterialTopology | undefined {
+  if (publication === undefined) return undefined;
+  const { render, waterInfo } = publication;
+  return [
+    waterFluidBodyCapacity(publication),
+    render.simulations.length,
+    render.contactFoam !== undefined,
+    render.deviceGeneration,
+    waterInfo !== undefined,
+  ];
+}
+
+export function matchesWaterFluidMaterialTopology(
+  shape: WaterFluidMaterialTopology | undefined,
+  publication: WaterFluidMaterialPublication | undefined,
+): boolean {
+  if (shape === undefined || publication === undefined)
+    return shape === undefined && publication === undefined;
+  const { render, waterInfo } = publication;
+  return (
+    shape[0] === waterFluidBodyCapacity(publication) &&
+    shape[1] === render.simulations.length &&
+    shape[2] === (render.contactFoam !== undefined) &&
+    shape[3] === render.deviceGeneration &&
+    shape[4] === (waterInfo !== undefined)
+  );
 }
 export interface WaterFluidBodyDescriptorInspection {
   readonly viewIdentity: string;
@@ -335,6 +614,20 @@ function target<Frame extends WaterFluidGraphFrame>(
   return view.ok ? ok({ texture: texture.value, view: view.value, descriptor, resolution }) : view;
 }
 
+function retainViews<Frame extends WaterFluidGraphFrame>(
+  graph: RenderGraphBuilder<Frame>,
+  entries: Iterable<readonly [string, FluidTarget]>,
+): Result<void, RenderGraphError> {
+  for (const [passName, retained] of entries) {
+    const keep = graph.addComputePass(passName, {
+      accesses: [{ resource: retained.view, usage: 'sampled-read' }],
+      encodeDirect: () => {},
+    });
+    if (!keep.ok) return keep;
+  }
+  return ok(undefined);
+}
+
 function clearTarget<Frame extends WaterFluidGraphFrame>(
   graph: RenderGraphBuilder<Frame>,
   label: string,
@@ -550,29 +843,13 @@ function infoRow(
   );
 }
 
-function simulate(
+function createFluidTargets(
   graph: RenderGraphBuilder<WaterFluidGraphFrame>,
-  render: WaterFluidRenderFrame,
-  entry: WaterFluidRenderFrame['simulations'][number],
-  publication: WaterInfoFramePublication | undefined,
-  context: SharedContext,
-): Result<SimulationProjection, RenderGraphError> {
-  const { frame, worldIndex } = entry;
-  const recipe = frame.instance.recipe;
+  label: string,
+  recipe: WaterFluidRenderFrame['simulations'][number]['frame']['instance']['recipe'],
+): Result<Map<string, FluidTarget>, RenderGraphError> {
   const foamResolution = [recipe.waveFoam.resolution, recipe.waveFoam.resolution] as const;
-  const id = waterFluidSimulationKey(entry);
-  const label = `water-fluid-${id}-${frame.simulationGeneration}-device${frame.deviceGeneration}`;
   const rt = new Map<string, FluidTarget>();
-  const make = (name: string, kind: WaterFluidTarget): Result<FluidTarget, RenderGraphError> => {
-    const result = target(
-      graph,
-      `${label}-${name}`,
-      recipe.targets[kind],
-      kind === 'wave' || kind === 'foam' ? foamResolution : recipe.resolution,
-    );
-    if (result.ok) rt.set(name, result.value);
-    return result;
-  };
   const physical =
     recipe.solverMode === 'ripple'
       ? ([
@@ -586,34 +863,79 @@ function simulate(
           ['velocity0', 'velocity'],
           ['velocity1', 'velocity'],
         ] as const);
-  const createFluidTargets = () => {
-    for (const [name, kind] of [
-      ...physical,
-      ['forces', 'forces'],
-      ['velocity-forces', 'velocityForces'],
-      ['normal-height', 'normalHeight'],
-      ['normal-previous', 'normalHeight'],
-      ...(recipe.foamEnabled
-        ? [
-            ['wave', 'wave'],
-            ['foam0', 'foam'],
-            ['foam1', 'foam'],
-            ['foam-output', 'foam'],
-          ]
-        : [['foam-neutral', 'foam']]),
-    ] as readonly (readonly [string, WaterFluidTarget])[]) {
-      const created = make(name, kind);
-      if (!created.ok) return created;
-    }
-    if (recipe.solverMode === 'ripple') {
-      const black = target(graph, `${label}-wave-shallow-black`, CLEAR_DESCRIPTOR, [1, 1]);
-      if (!black.ok) return black;
-      rt.set('wave-shallow-black', black.value);
-    }
-    return undefined;
-  };
-  const targetFailure = createFluidTargets();
-  if (targetFailure !== undefined) return targetFailure;
+  for (const [name, kind] of [
+    ...physical,
+    ['forces', 'forces'],
+    ['velocity-forces', 'velocityForces'],
+    ['normal-height', 'normalHeight'],
+    ['normal-previous', 'normalHeight'],
+    ...(recipe.foamEnabled
+      ? [
+          ['wave', 'wave'],
+          ['foam0', 'foam'],
+          ['foam1', 'foam'],
+          ['foam-output', 'foam'],
+        ]
+      : [['foam-neutral', 'foam']]),
+  ] as readonly (readonly [string, WaterFluidTarget])[]) {
+    const created = target(
+      graph,
+      `${label}-${name}`,
+      recipe.targets[kind],
+      kind === 'wave' || kind === 'foam' ? foamResolution : recipe.resolution,
+    );
+    if (!created.ok) return created;
+    rt.set(name, created.value);
+  }
+  if (recipe.solverMode === 'ripple') {
+    const black = target(graph, `${label}-wave-shallow-black`, CLEAR_DESCRIPTOR, [1, 1]);
+    if (!black.ok) return black;
+    rt.set('wave-shallow-black', black.value);
+  }
+  return ok(rt);
+}
+
+function fluidStepStages(
+  solverMode: WaterFluidRenderFrame['simulations'][number]['frame']['instance']['recipe']['solverMode'],
+  step: WaterFluidRenderFrame['simulations'][number]['frame']['steps'][number],
+  get: (name: string) => FluidTarget,
+): readonly (readonly [WaterFluidStage, readonly FluidTarget[], FluidTarget, boolean?])[] {
+  if (solverMode === 'ripple')
+    return [
+      [
+        'ripple',
+        [get(`height${step.before.current}`), get(`height${step.before.previous}`), get('forces')],
+        get(`height${step.after.current}`),
+        true,
+      ],
+    ];
+  const h0 = get(`height${step.before.heightReadSide}`),
+    h1 = get(`height${1 - step.before.heightReadSide}`);
+  const v0 = get(`velocity${step.before.velocityReadSide}`),
+    v1 = get(`velocity${1 - step.before.velocityReadSide}`);
+  return [
+    ['advect-height', [h0, v0, get('forces')], h1, true],
+    ['advect-velocity', [v0], v1],
+    ['height-divergence', [h1, v1], h0],
+    ['gravity', [h0, v1], v0],
+  ];
+}
+
+function simulate(
+  graph: RenderGraphBuilder<WaterFluidGraphFrame>,
+  render: WaterFluidRenderFrame,
+  entry: WaterFluidRenderFrame['simulations'][number],
+  publication: WaterInfoFramePublication | undefined,
+  context: SharedContext,
+): Result<SimulationProjection, RenderGraphError> {
+  const { frame, worldIndex } = entry;
+  const recipe = frame.instance.recipe;
+  const foamResolution = [recipe.waveFoam.resolution, recipe.waveFoam.resolution] as const;
+  const id = waterFluidSimulationKey(entry);
+  const label = `water-fluid-${id}-${frame.simulationGeneration}-device${frame.deviceGeneration}`;
+  const createdTargets = createFluidTargets(graph, label, recipe);
+  if (!createdTargets.ok) return createdTargets;
+  const rt = createdTargets.value;
   const get = (name: string): FluidTarget => {
     const value = rt.get(name);
     return value === undefined ? invalid(`${label} target ${name}`).unwrap() : value;
@@ -621,13 +943,11 @@ function simulate(
   const projectFields = (): Result<SimulationProjection, RenderGraphError> => {
     // A held simulation retains the same physical usages and material fields.
     // It emits no submitted-step markers, so pending impulses stay queued.
-    for (const [name, retained] of rt) {
-      const keep = graph.addComputePass(`${label}-retain-${name}`, {
-        accesses: [{ resource: retained.view, usage: 'sampled-read' }],
-        encodeDirect: () => {},
-      });
-      if (!keep.ok) return keep;
-    }
+    const kept = retainViews(
+      graph,
+      [...rt].map(([name, retained]) => [`${label}-retain-${name}`, retained] as const),
+    );
+    if (!kept.ok) return kept;
     return ok({
       id,
       frame,
@@ -850,152 +1170,114 @@ function simulate(
   };
   const forceFailure = drawFluidForceCanvas();
   if (forceFailure !== undefined) return forceFailure;
-  const addFluidSolverSteps = () => {
-    for (const step of frame.steps) {
-      const values = upload(
-        graph,
-        `${label}-step${step.fixedStep}-parameters`,
-        params(frame, step, row, ...recipe.resolution, recipe.targets.height.clear, waveBody),
+  const runStage = (
+    prefix: string,
+    recordPrefix: string,
+    parameterBuffer: GraphBuffer,
+    resolution: readonly [number, number],
+    stage: WaterFluidStage,
+    sources: readonly FluidTarget[],
+    destination: FluidTarget,
+    withTerrain = false,
+  ) =>
+    raster(
+      graph,
+      `${prefix}-${stage}`,
+      stage,
+      sources,
+      destination,
+      parameterBuffer,
+      stage === 'wave' && waveInputs?.ok ? waveInputs.value : batch.value,
+      withTerrain ? terrain : undefined,
+      ...resolution,
+      { render, id: `${recordPrefix}${stage}` },
+    );
+  const runBatch = (
+    prefix: string,
+    recordPrefix: string,
+    parameterBuffer: GraphBuffer,
+    resolution: readonly [number, number],
+    stages: readonly (readonly [WaterFluidStage, readonly FluidTarget[], FluidTarget, boolean?])[],
+  ): Result<void, RenderGraphError> => {
+    for (const [stage, sources, destination, withTerrain] of stages) {
+      const added = runStage(
+        prefix,
+        recordPrefix,
+        parameterBuffer,
+        resolution,
+        stage,
+        sources,
+        destination,
+        withTerrain,
       );
-      if (!values.ok) return values;
-      const add = (
-        stage: WaterFluidStage,
-        sources: readonly FluidTarget[],
-        destination: FluidTarget,
-        withTerrain = false,
-      ) =>
-        raster(
-          graph,
-          `${label}-step${step.fixedStep}-${stage}`,
-          stage,
-          sources,
-          destination,
-          values.value,
-          stage === 'wave' && waveInputs?.ok ? waveInputs.value : batch.value,
-          withTerrain ? terrain : undefined,
-          ...recipe.resolution,
-          { render, id: `${id}/step${step.fixedStep}/${stage}` },
-        );
-      let added: Result<void, RenderGraphError>;
-      if (recipe.solverMode === 'ripple') {
-        added = add(
-          'ripple',
-          [
-            get(`height${step.before.current}`),
-            get(`height${step.before.previous}`),
-            get('forces'),
-          ],
-          get(`height${step.after.current}`),
-          true,
-        );
-        if (!added.ok) return added;
-      } else {
-        const h0 = get(`height${step.before.heightReadSide}`),
-          h1 = get(`height${1 - step.before.heightReadSide}`);
-        const v0 = get(`velocity${step.before.velocityReadSide}`),
-          v1 = get(`velocity${1 - step.before.velocityReadSide}`);
-        added = add('advect-height', [h0, v0, get('forces')], h1, true);
-        if (!added.ok) return added;
-        added = add('advect-velocity', [v0], v1);
-        if (!added.ok) return added;
-        added = add('height-divergence', [h1, v1], h0);
-        if (!added.ok) return added;
-        added = add('gravity', [h0, v1], v0);
-        if (!added.ok) return added;
-      }
+      if (!added.ok) return added;
     }
-    return undefined;
+    return ok(undefined);
   };
-  const solverFailure = addFluidSolverSteps();
-  if (solverFailure !== undefined) return solverFailure;
+  for (const step of frame.steps) {
+    const values = upload(
+      graph,
+      `${label}-step${step.fixedStep}-parameters`,
+      params(frame, step, row, ...recipe.resolution, recipe.targets.height.clear, waveBody),
+    );
+    if (!values.ok) return values;
+    const stepped = runBatch(
+      `${label}-step${step.fixedStep}`,
+      `${id}/step${step.fixedStep}/`,
+      values.value,
+      recipe.resolution,
+      fluidStepStages(recipe.solverMode, step, get),
+    );
+    if (!stepped.ok) return stepped;
+  }
   const frameValues = upload(
     graph,
     `${label}-tick-parameters`,
     params(frame, undefined, row, ...recipe.resolution, recipe.targets.height.clear, waveBody),
   );
   if (!frameValues.ok) return frameValues;
-  const addFrame = (
-    stage: WaterFluidStage,
-    sources: readonly FluidTarget[],
-    destination: FluidTarget,
-  ) =>
-    raster(
-      graph,
-      `${label}-tick-${stage}`,
-      stage,
-      sources,
-      destination,
-      frameValues.value,
-      stage === 'wave' && waveInputs?.ok ? waveInputs.value : batch.value,
-      undefined,
-      ...recipe.resolution,
-      { render, id: `${id}/tick-${stage}` },
-    );
   const height = get(
     `height${recipe.solverMode === 'ripple' ? frame.roles.current : frame.roles.heightReadSide}`,
   );
-  const normal = addFrame('normal-height', [height], get('normal-height'));
+  const normal = runStage(
+    `${label}-tick`,
+    `${id}/tick-`,
+    frameValues.value,
+    recipe.resolution,
+    'normal-height',
+    [height],
+    get('normal-height'),
+  );
   if (!normal.ok) return normal;
-  const addFluidFoamStages = () => {
-    if (recipe.foamEnabled) {
-      const foamValues = upload(
-        graph,
-        `${label}-tick-wave-foam-parameters`,
-        params(
-          frame,
-          undefined,
-          row,
-          ...foamResolution,
-          recipe.targets.foam.clear,
-          waveBody,
-          'wave-foam',
-        ),
-      );
-      if (!foamValues.ok) return foamValues;
-      const addFoam = (
-        stage: WaterFluidStage,
-        sources: readonly FluidTarget[],
-        destination: FluidTarget,
-      ) =>
-        raster(
-          graph,
-          `${label}-tick-${stage}`,
-          stage,
-          sources,
-          destination,
-          foamValues.value,
-          stage === 'wave' && waveInputs?.ok ? waveInputs.value : batch.value,
-          undefined,
-          ...foamResolution,
-          { render, id: `${id}/tick-${stage}` },
-        );
-      const wave = addFoam(
-        'wave',
-        [recipe.solverMode === 'shallow' ? height : get('wave-shallow-black')],
-        get('wave'),
-      );
-      if (!wave.ok) return wave;
-      const foam = addFoam(
+  const finalizeFoam = (): Result<void, RenderGraphError> => {
+    if (!recipe.foamEnabled)
+      return clearTarget(graph, `${label}-foam-neutral-clear`, get('foam-neutral'));
+    const foamValues = upload(
+      graph,
+      `${label}-tick-wave-foam-parameters`,
+      params(
+        frame,
+        undefined,
+        row,
+        ...foamResolution,
+        recipe.targets.foam.clear,
+        waveBody,
+        'wave-foam',
+      ),
+    );
+    if (!foamValues.ok) return foamValues;
+    return runBatch(`${label}-tick`, `${id}/tick-`, foamValues.value, foamResolution, [
+      ['wave', [recipe.solverMode === 'shallow' ? height : get('wave-shallow-black')], get('wave')],
+      [
         'foam-diffuse',
         [get(`foam${1 - frame.roles.foamReadSide}`), get('wave')],
         get(`foam${frame.roles.foamReadSide}`),
-      );
-      if (!foam.ok) return foam;
-      const toneMap = addFoam(
-        'foam-tonemap',
-        [get(`foam${frame.roles.foamReadSide}`)],
-        get('foam-output'),
-      );
-      if (!toneMap.ok) return toneMap;
-    }
-    return undefined;
+      ],
+      ['foam-tonemap', [get(`foam${frame.roles.foamReadSide}`)], get('foam-output')],
+    ]);
   };
-  const foamFailure = addFluidFoamStages();
-  if (foamFailure !== undefined) return foamFailure;
-  if (!recipe.foamEnabled) {
-    const cleared = clearTarget(graph, `${label}-foam-neutral-clear`, get('foam-neutral'));
-    if (!cleared.ok) return cleared;
-  }
+  const foamDone = finalizeFoam();
+  if (!foamDone.ok) return foamDone;
   return projectFields();
 }
 
@@ -1171,19 +1453,12 @@ function addContactFoam(
     { render, id: 'contact-foam/final' },
   );
   if (!copied.ok) return copied;
-  const retainContactFoamHistory = () => {
-    // Both ping-pong sides belong to the shared graph across view recreation.
-    for (const [side, retained] of [read, write].entries()) {
-      const kept = graph.addComputePass(`water-fluid-contact-retain${side}`, {
-        accesses: [{ resource: retained.view, usage: 'sampled-read' }],
-        encodeDirect: () => {},
-      });
-      if (!kept.ok) return kept;
-    }
-    return undefined;
-  };
-  const historyFailure = retainContactFoamHistory();
-  if (historyFailure !== undefined) return historyFailure;
+  // Both ping-pong sides belong to the shared graph across view recreation.
+  const historyFailure = retainViews(graph, [
+    ['water-fluid-contact-retain0', read],
+    ['water-fluid-contact-retain1', write],
+  ]);
+  if (!historyFailure.ok) return historyFailure;
   return ok({
     name: 'water-fluid-foam',
     label: 'water-fluid-foam-final',
@@ -1392,8 +1667,7 @@ export function addWaterFluidGraph(
   const source = context.waterFluid;
   const initial = source?.publication;
   const read = source?.read;
-  const requiresWaterInfo = initial?.waterInfo !== undefined;
-  const topology = JSON.stringify(waterFluidMaterialTopology(initial));
+  const topology = waterFluidMaterialTopology(initial);
   let fields = context.getSharedGraphTextureBinding?.('water-fluid-material-fields')?.view;
   if (fields === undefined) {
     if ((initial?.render.simulations.length ?? 0) > 0)
@@ -1406,7 +1680,7 @@ export function addWaterFluidGraph(
     if (!array.ok) return array;
     fields = array.value;
   }
-  const count = Math.max(1, initial?.waterInfo?.waveUploadPlan.bodyData.length ?? 0);
+  const count = topology?.[0] ?? 1;
   const table = new Float32Array(count * STRIDE_FLOATS);
   let encoded: WaterFluidMaterialPublication | undefined;
   const descriptorResource = `water-fluid-material-descriptors-${viewIdentity}`;
@@ -1419,8 +1693,7 @@ export function addWaterFluidGraph(
       if (
         read !== undefined &&
         (current === undefined ||
-          JSON.stringify(waterFluidMaterialTopology(current)) !== topology ||
-          (requiresWaterInfo && current.waterInfo === undefined) ||
+          !matchesWaterFluidMaterialTopology(topology, current) ||
           (current.waterInfo !== undefined &&
             (current.waterInfo.frameGeneration !== current.render.frameNumber ||
               current.waterInfo.deviceGeneration !== current.render.deviceGeneration ||

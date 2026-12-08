@@ -1,4 +1,11 @@
-import { AssetError, err, ok, type Result } from '@forgeax/engine-types';
+import { AssetError, err, ok, type Result, sha256Async } from '@forgeax/engine-types';
+import {
+  checkedItem,
+  cross,
+  dot,
+  includeTriangleBounds,
+  normalizeVec as normalize,
+} from './deformation-math';
 import { distanceFieldMeshDigest, type FieldVec3 } from './distance-field';
 import { createTriangleQuery, type QueryTriangle } from './triangle-query';
 
@@ -26,16 +33,6 @@ interface Cluster {
   minZ: number;
   maxZ: number;
 }
-const cross = (a: FieldVec3, b: FieldVec3): FieldVec3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
-const dot = (a: FieldVec3, b: FieldVec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const normalize = (a: FieldVec3): FieldVec3 => {
-  const size = Math.hypot(...a);
-  return size === 0 ? [0, 0, 0] : [a[0] / size, a[1] / size, a[2] / size];
-};
 export function meshCardFailure(reason: string, value: unknown): Result<never, AssetError> {
   return err(
     new AssetError({
@@ -126,11 +123,7 @@ export async function buildMeshCardLayout(
     triangles.push([a, b, c]);
     triangleSides.push(item(sidedness, i / 3));
     normals.push(normal);
-    for (const p of [a, b, c])
-      for (const axis of [0, 1, 2] as const) {
-        min[axis] = Math.min(min[axis], p[axis]);
-        max[axis] = Math.max(max[axis], p[axis]);
-      }
+    includeTriangleBounds(min, max, [a, b, c]);
   }
   if (triangles.length === 0) return meshCardFailure('mesh has no nondegenerate surface', 0);
   const spacing = Math.max(...max.map((x, i) => x - item(min, i))) / resolution;
@@ -416,14 +409,10 @@ export async function buildMeshCardLayout(
   });
 }
 
-function item<T>(values: ArrayLike<T>, index: number): T {
-  const value = values[index];
-  if (value === undefined) throw new RangeError('Card layout index outside validated input');
-  return value;
-}
+const item = <T>(values: ArrayLike<T>, index: number): T =>
+  checkedItem(values, index, 'Card layout index outside validated input');
 
 /** Representation policy identity; independent of geometry and material values. */
-export async function meshCardSidednessDigest(flags: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(flags));
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+export function meshCardSidednessDigest(flags: Uint8Array): Promise<string> {
+  return sha256Async(flags);
 }

@@ -6,14 +6,18 @@
 // - Result<T, E> / ok / err -- binary result type
 // - PassInfo / ResourceInfo -- query interfaces
 
-export { RenderGraphBuilder, renderGraphCompileCount } from './builder.js';
+export * from './builder.js';
 export {
   appendCompiledRenderGraphPassNames,
+  type BoundRenderGraphRecording,
+  boundRenderGraphResources,
   compiledRenderGraphAllocation,
   compiledRenderGraphGeneration,
   compiledRenderGraphHasPass,
+  compiledRenderGraphPassCountByPrefix,
   compiledRenderGraphPassDeclarations,
   compiledRenderGraphResourceDeclarations,
+  observeCompiledRenderGraphAllocations,
 } from './compiled-graph.js';
 export {
   err,
@@ -52,6 +56,7 @@ export type {
 export { RenderGraph } from './graph.js';
 export { sameGraphTexture } from './kernel-internal.js';
 export { allocateRenderPassGeneration, encodeNativeRenderPass } from './native-pass.js';
+export type { BoundRenderGraphResources } from './native-recording-resources.js';
 export {
   type CurrentFrameObservationDescriptor,
   type CurrentFrameObservationLease,
@@ -60,15 +65,7 @@ export {
   createCurrentFrameObservationLease,
   type ObservationSize,
 } from './observation.js';
-export {
-  COLOR_VALUE_DOMAINS,
-  type ColorDomainConnection,
-  type ColorDomainConversion,
-  type ColorDomainValidation,
-  type ColorValueDomain,
-  isColorValueDomain,
-  validateColorDomainConnection,
-} from './pipeline/color-value-domain.js';
+export * from './pipeline/color-value-domain.js';
 export type {
   CompiledRenderGraph,
   CompiledRenderGraphInfo,

@@ -28,40 +28,31 @@ export type DirectionalShadowQuality =
       readonly maxPenumbraTexels: number;
     };
 
+const STATIC_SHADOW_QUALITY: Readonly<Record<number, DirectionalShadowQuality>> = {
+  [DirectionalShadowFilterValue.pcf1]: { kind: 'pcf', kernel: 1 },
+  [DirectionalShadowFilterValue.pcf3]: { kind: 'pcf', kernel: 3 },
+  [DirectionalShadowFilterValue.pcf5]: { kind: 'pcf', kernel: 5 },
+  [DirectionalShadowFilterValue.pcfVogel]: { kind: 'pcf-vogel' },
+  [DirectionalShadowFilterValue.pcfSoft]: { kind: 'pcf-soft' },
+};
+
 /** Resolve the closed serialized label to the receiver-facing semantic union. */
 export function directionalShadowQualityFromF32(
   value: number,
   angularRadiusRadians: number,
   maxPenumbraTexels: number,
 ): DirectionalShadowQuality | undefined {
-  switch (value) {
-    case DirectionalShadowFilterValue.pcfSoft:
-      return { kind: 'pcf-soft' };
-    case DirectionalShadowFilterValue.pcfVogel:
-      return { kind: 'pcf-vogel' };
-    case DirectionalShadowFilterValue.pcf1:
-      return { kind: 'pcf', kernel: 1 };
-    case DirectionalShadowFilterValue.pcf3:
-      return { kind: 'pcf', kernel: 3 };
-    case DirectionalShadowFilterValue.pcf5:
-      return { kind: 'pcf', kernel: 5 };
-    case DirectionalShadowFilterValue.pcssMedium:
-      return {
-        kind: 'pcss',
-        preset: 'medium',
-        angularRadiusRadians,
-        maxPenumbraTexels,
-      };
-    case DirectionalShadowFilterValue.pcssHigh:
-      return {
-        kind: 'pcss',
-        preset: 'high',
-        angularRadiusRadians,
-        maxPenumbraTexels,
-      };
-    default:
-      return undefined;
-  }
+  if (
+    value === DirectionalShadowFilterValue.pcssMedium ||
+    value === DirectionalShadowFilterValue.pcssHigh
+  )
+    return {
+      kind: 'pcss',
+      preset: value === DirectionalShadowFilterValue.pcssMedium ? 'medium' : 'high',
+      angularRadiusRadians,
+      maxPenumbraTexels,
+    };
+  return STATIC_SHADOW_QUALITY[value];
 }
 
 /** Rasterization and bilinear comparison footprint beyond the filter taps. */

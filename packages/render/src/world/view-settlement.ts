@@ -1,5 +1,4 @@
-import type { World } from '@forgeax/engine-ecs';
-import { defineSystem } from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import type { RhiDevice, RhiTextureFormatCapabilityReceipt } from '@forgeax/engine-rhi';
 import type { Handle } from '@forgeax/engine-types';
 import type { createPostProcessParamsOwner } from '../assembly/post-process-params';
@@ -24,7 +23,7 @@ import type { SurfaceSubmissionObservationOwner } from '../surface/submission-ob
 import { ViewRecordHistory, viewRecordHistory } from './record-history';
 import { ViewRecorder, ViewSubmission } from './render-views';
 import { RenderCommit, renderSubmission } from './render-world';
-import { requireViewField } from './view-field';
+import { addViewEachSystem, requireViewField } from './view-field';
 
 /** RenderCommit: the accepted attempt's staged shadow candidate becomes shadow history. */
 export const RENDER_SHADOW_COMMIT_SYSTEM = 'render-shadow-commit';
@@ -173,6 +172,11 @@ export function ownerOf(world: World, state: Handle<string, 'unique'>): ViewSett
   return world.resolveUniqueRef<{ readonly owner: ViewSettlementOwner }>(state).unwrap().owner;
 }
 
+/** The recording owner of a view whose recorder component is required by the query. */
+export function requireViewOwner(world: World, entity: EntityHandle): ViewSettlementOwner {
+  return ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state'));
+}
+
 /**
  * Register a RenderCommit system running `commit` for each view whose attempt
  * of this frame was accepted. Scene commits require encoded scene work;
@@ -185,34 +189,21 @@ export function registerViewCommit(
   after: import('@forgeax/engine-ecs').SystemOrderReference,
   scope: 'accepted' | 'scene' | 'presented' = 'accepted',
 ): void {
-  world
-    .addSystem(
-      RenderCommit,
-      defineSystem({
-        commands: 'none',
-        name: stage.name,
-        sets: [stage],
-        queries: [{ read: [ViewRecorder, ViewSubmission], optional: [ViewRecordHistory] }],
-        after: [after],
-        fn: (world, [views]) => {
-          const frame = renderSubmission(world).frame;
-
-          views.forEach((row) => {
-            const entity = row.entity;
-
-            if (
-              !requireViewField(world, entity, ViewSubmission, 'accepted') ||
-              requireViewField(world, entity, ViewSubmission, 'attempt') !== frame
-            )
-              return;
-            if (scope !== 'accepted' && !requireViewField(world, entity, ViewSubmission, 'scene'))
-              return;
-            if (scope === 'presented' && viewRecordHistory(world, entity)?.presentation !== 'ready')
-              return;
-            commit(ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')), world);
-          });
-        },
-      }),
-    )
-    .unwrap();
+  addViewEachSystem(world, RenderCommit, {
+    name: stage.name,
+    set: stage,
+    read: [ViewRecorder, ViewSubmission],
+    optional: [ViewRecordHistory],
+    after: [after],
+    each: (w, entity) => {
+      if (
+        !requireViewField(w, entity, ViewSubmission, 'accepted') ||
+        requireViewField(w, entity, ViewSubmission, 'attempt') !== renderSubmission(w).frame
+      )
+        return;
+      if (scope !== 'accepted' && !requireViewField(w, entity, ViewSubmission, 'scene')) return;
+      if (scope === 'presented' && viewRecordHistory(w, entity)?.presentation !== 'ready') return;
+      commit(requireViewOwner(w, entity), w);
+    },
+  });
 }

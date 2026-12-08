@@ -401,8 +401,10 @@ test('optional uploads get the in-place retry and app consumers receive base art
     const inputs = workflow.jobs[consumer].steps.find(
       (step: { with?: { consumer?: string } }) => step.with?.consumer === consumer,
     )?.with;
-    expect(inputs?.['shared-artifact-id']).toContain('needs.shared-app-inputs.outputs.');
-    expect(inputs?.['input-fingerprint']).toContain('needs.shared-app-inputs.outputs.');
+    expect(inputs?.['shared-artifact-id']).toContain('needs.core-build.outputs.shared_artifact_id');
+    expect(inputs?.['input-fingerprint']).toContain(
+      'needs.core-build.outputs.shared_input_fingerprint',
+    );
     expect(inputs?.['artifact-ids']).toContain('needs.core-build.outputs.core_artifact_id');
     if (consumer === 'smoke-fleet') {
       expect(inputs?.['core-artifact-ids']).toContain('needs.core-build.outputs.core_artifact_id');

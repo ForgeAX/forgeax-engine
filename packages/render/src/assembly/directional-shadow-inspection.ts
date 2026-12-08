@@ -6,36 +6,30 @@ import type {
 } from '../inspection-types';
 import type { DirectionalShadowBackendAdmission } from '../render-pipeline';
 
-export interface DirectionalShadowInspectionSource {
+interface ShadowViewFacts {
+  readonly cascadeCount: number;
+  readonly mapSize: number;
+  readonly shadowMapBytes: number;
+  readonly writerPasses: number;
+  readonly shadowAngularRadius?: number | undefined;
+  readonly maxPenumbraTexels?: number | undefined;
+  readonly deviceGeneration: number;
+  readonly graphGeneration: number;
+  readonly error?: DirectionalShadowInspectionError | undefined;
+}
+
+export interface DirectionalShadowInspectionSource extends ShadowViewFacts {
   readonly requested: DirectionalShadowProfile;
   readonly candidate: 'accepted' | 'failed';
   readonly lastKnownGood?: DirectionalShadowProfile | undefined;
-  readonly cascadeCount: number;
-  readonly mapSize: number;
-  readonly shadowMapBytes: number;
-  readonly writerPasses: number;
-  readonly shadowAngularRadius?: number | undefined;
-  readonly maxPenumbraTexels?: number | undefined;
-  readonly deviceGeneration: number;
-  readonly graphGeneration: number;
   readonly shadowReady: boolean;
-  readonly error?: DirectionalShadowInspectionError | undefined;
 }
 
-export interface DirectionalShadowInspectionInput {
+export interface DirectionalShadowInspectionInput extends ShadowViewFacts {
   readonly admission: DirectionalShadowBackendAdmission;
-  readonly cascadeCount: number;
-  readonly mapSize: number;
-  readonly shadowMapBytes: number;
-  readonly writerPasses: number;
   readonly blockerTaps: number;
   readonly filterTapUpperBound: number;
   readonly seamTapUpperBound: number;
-  readonly shadowAngularRadius?: number | undefined;
-  readonly maxPenumbraTexels?: number | undefined;
-  readonly deviceGeneration: number;
-  readonly graphGeneration: number;
-  readonly error?: DirectionalShadowInspectionError | undefined;
 }
 
 function deepFreeze<T>(value: T, seen = new WeakSet<object>()): T {
@@ -51,29 +45,42 @@ function deepFreeze<T>(value: T, seen = new WeakSet<object>()): T {
 export function projectDirectionalShadowInspection(
   input: DirectionalShadowInspectionInput,
 ): DirectionalShadowInspection {
-  const projection: DirectionalShadowInspection = {
-    requested: input.admission.requested,
-    effective: input.admission.effective,
-    status: input.admission.status,
-    ...(input.admission.fallbackReason === undefined
-      ? {}
-      : { fallbackReason: input.admission.fallbackReason }),
-    lastKnownGood: input.admission.lastKnownGood,
-    pixelEvidence: input.admission.pixelEvidence,
+  return shadowInspection(
+    input,
+    input.admission,
+    input.blockerTaps,
+    input.filterTapUpperBound,
+    input.seamTapUpperBound,
+  );
+}
+
+function shadowInspection(
+  input: ShadowViewFacts,
+  admission: DirectionalShadowBackendAdmission,
+  blockerTaps: number,
+  filterTapUpperBound: number,
+  seamTapUpperBound: number,
+): DirectionalShadowInspection {
+  return Object.freeze({
+    requested: admission.requested,
+    effective: admission.effective,
+    status: admission.status,
+    ...(admission.fallbackReason === undefined ? {} : { fallbackReason: admission.fallbackReason }),
+    lastKnownGood: admission.lastKnownGood,
+    pixelEvidence: admission.pixelEvidence,
     cascadeCount: input.cascadeCount,
     mapSize: input.mapSize,
     shadowMapBytes: input.shadowMapBytes,
     writerPasses: input.writerPasses,
-    blockerTaps: input.blockerTaps,
-    filterTapUpperBound: input.filterTapUpperBound,
-    seamTapUpperBound: input.seamTapUpperBound,
+    blockerTaps,
+    filterTapUpperBound,
+    seamTapUpperBound,
     deviceGeneration: input.deviceGeneration,
     graphGeneration: input.graphGeneration,
     shadowAngularRadius: input.shadowAngularRadius,
     maxPenumbraTexels: input.maxPenumbraTexels,
-    ...(input.error === undefined ? {} : { error: input.error }),
-  };
-  return deepFreeze(projection);
+    ...(input.error === undefined ? {} : { error: deepFreeze(input.error) }),
+  });
 }
 
 export function directionalShadowProfileFromQuality(
@@ -86,23 +93,23 @@ export function directionalShadowProfileFromQuality(
   return quality.preset === 'medium' ? 'pcssMedium' : 'pcssHigh';
 }
 
+const FILTER_TAPS = {
+  off: 1,
+  pcf1: 1,
+  pcf3: 9,
+  pcf5: 25,
+  pcfVogel: 5,
+  pcfSoft: 16,
+  pcssMedium: 16,
+  pcssHigh: 32,
+} satisfies Record<DirectionalShadowProfile, number>;
+
 export function projectDirectionalShadowInspectionSource(
   input: DirectionalShadowInspectionSource,
 ): DirectionalShadowInspection {
-  const filter =
-    input.requested === 'pcssMedium'
-      ? { blockerTaps: 8, filterTapUpperBound: 16, seamTapUpperBound: 48 }
-      : input.requested === 'pcssHigh'
-        ? { blockerTaps: 16, filterTapUpperBound: 32, seamTapUpperBound: 96 }
-        : input.requested === 'pcfSoft'
-          ? { blockerTaps: 0, filterTapUpperBound: 16, seamTapUpperBound: 16 }
-          : input.requested === 'pcfVogel'
-            ? { blockerTaps: 0, filterTapUpperBound: 5, seamTapUpperBound: 5 }
-            : input.requested === 'pcf5'
-              ? { blockerTaps: 0, filterTapUpperBound: 25, seamTapUpperBound: 25 }
-              : input.requested === 'pcf3'
-                ? { blockerTaps: 0, filterTapUpperBound: 9, seamTapUpperBound: 9 }
-                : { blockerTaps: 0, filterTapUpperBound: 1, seamTapUpperBound: 1 };
+  const configured = FILTER_TAPS[input.requested];
+  const filterTaps = typeof configured === 'number' ? configured : 1;
+  const pcss = input.requested === 'pcssMedium' || input.requested === 'pcssHigh';
   const admission: DirectionalShadowBackendAdmission = {
     requested: input.requested,
     effective:
@@ -112,17 +119,11 @@ export function projectDirectionalShadowInspectionSource(
     lastKnownGood: input.candidate === 'failed' && input.lastKnownGood !== undefined,
     pixelEvidence: input.shadowReady ? 'available' : 'not-available',
   };
-  return projectDirectionalShadowInspection({
+  return shadowInspection(
+    input,
     admission,
-    cascadeCount: input.cascadeCount,
-    mapSize: input.mapSize,
-    shadowMapBytes: input.shadowMapBytes,
-    writerPasses: input.writerPasses,
-    ...filter,
-    shadowAngularRadius: input.shadowAngularRadius,
-    maxPenumbraTexels: input.maxPenumbraTexels,
-    deviceGeneration: input.deviceGeneration,
-    graphGeneration: input.graphGeneration,
-    ...(input.error === undefined ? {} : { error: input.error }),
-  });
+    pcss ? filterTaps / 2 : 0,
+    filterTaps,
+    pcss ? filterTaps * 3 : filterTaps,
+  );
 }

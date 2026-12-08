@@ -1,9 +1,11 @@
-import type { RhiComputePassEncoder, RhiDevice, ShaderModule } from '@forgeax/engine-rhi';
-import { RhiError } from '@forgeax/engine-rhi';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { isBufferOffsetAligned, isBufferRangeWithinLimits } from './buffer-range';
+import type { RhiComputePassEncoder, RhiDevice, RhiError, ShaderModule } from '@forgeax/engine-rhi';
+import { ok, type Result } from '@forgeax/engine-types';
+import {
+  prepareRayBufferKernel,
+  recordRayBufferPass,
+  validateRayBufferRanges,
+} from './buffer-range';
 import type { GlobalSdfQueryInputs } from './global-sdf-query';
-import { prepareComputePipeline } from './prepare-pipeline';
 import { PROBE_PLACEMENT_DIAGNOSTIC_STRIDE, PROBE_PLACEMENT_STRIDE } from './probe-placement';
 import { RAY_INPUT_STRIDE, RAY_REFERENCE_LIMIT } from './scene';
 
@@ -91,6 +93,14 @@ fn probeRayInputStatus(probe: Probe, state: Candidate) -> u32 {
 }
 `;
 
+const PROBE_RAY_BUFFER_SLOTS = [
+  ['probes', PROBE_PLACEMENT_STRIDE, 'read-only-storage'],
+  ['candidate', PROBE_PLACEMENT_STRIDE, 'read-only-storage'],
+  ['settings', 16, 'uniform'],
+  ['rays', RAY_INPUT_STRIDE, 'storage'],
+  ['diagnostics', PROBE_PLACEMENT_DIAGNOSTIC_STRIDE, 'storage'],
+] as const;
+
 /** Borrowed-pass recorder. Owns no buffers, queue work or accepted placement.
  * Resolution is 1..256, and probeCount * resolution^2 must fit 65,536 rays.
  * Each probe owns a fixed row-major texel interval: identity is its diagnostic
@@ -98,57 +108,17 @@ fn probeRayInputStatus(probe: Probe, state: Candidate) -> u32 {
  * Invalid/untraced inputs overwrite their entire interval with safe mask-zero
  * rays; consumers must inspect emission diagnostics before interpreting hits. */
 export async function createProbeRayRecorder(device: RhiDevice, module: ShaderModule) {
-  const failure = (expected: string, code: RhiError['code'] = 'rhi-descriptor-invalid') =>
-    err(
-      new RhiError({
-        code,
-        expected,
-        hint: 'Supply exact borrowed probe/candidate ranges, a bounded square direction budget and separate outputs.',
-      }),
-    );
-  if (!device.caps.compute || !device.caps.storageBuffer)
-    return failure('compute and storage-buffer support for probe rays', 'rhi-not-available');
-  for (const [name, required] of [
-    ['maxBindGroups', 1],
-    ['maxBindingsPerBindGroup', 5],
-    ['maxStorageBuffersPerShaderStage', 4],
-    ['maxUniformBuffersPerShaderStage', 1],
-    ['maxUniformBufferBindingSize', 16],
-    ['maxComputeWorkgroupSizeX', 64],
-    ['maxComputeInvocationsPerWorkgroup', 64],
-  ] as const)
-    if (!(device.limits[name] >= required))
-      return failure(`probe rays require ${name} >= ${required}`, 'limit-exceeded');
-  const layout = device.createBindGroupLayout({
-    entries: [
-      PROBE_PLACEMENT_STRIDE,
-      PROBE_PLACEMENT_STRIDE,
-      16,
-      RAY_INPUT_STRIDE,
-      PROBE_PLACEMENT_DIAGNOSTIC_STRIDE,
-    ].map((minBindingSize, binding) => ({
-      binding,
-      visibility: 4,
-      buffer: {
-        type:
-          binding === 2
-            ? ('uniform' as const)
-            : binding >= 3
-              ? ('storage' as const)
-              : ('read-only-storage' as const),
-        minBindingSize,
-      },
-    })),
-  });
-  if (!layout.ok) return layout;
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout.value] });
-  if (!pipelineLayout.ok) return pipelineLayout;
-  const pipeline = await prepareComputePipeline(device, {
-    label: 'probe-rays.emit',
-    layout: pipelineLayout.value,
-    compute: { module, entryPoint: 'emitProbeRays' },
-  });
-  if (!pipeline.ok) return pipeline;
+  const prepared = await prepareRayBufferKernel(
+    device,
+    module,
+    PROBE_RAY_BUFFER_SLOTS,
+    'probe-rays.emit',
+    'emitProbeRays',
+    'probe rays',
+    'Supply exact borrowed probe/candidate ranges, a bounded square direction budget and separate outputs.',
+  );
+  if (!prepared.ok) return prepared;
+  const { layout, pipeline, fail } = prepared.value;
   return ok({
     record(
       pass: RhiComputePassEncoder,
@@ -167,7 +137,7 @@ export async function createProbeRayRecorder(device: RhiDevice, module: ShaderMo
         rayCount > RAY_REFERENCE_LIMIT ||
         !(Math.ceil(rayCount / 64) <= device.limits.maxComputeWorkgroupsPerDimension)
       )
-        return failure(
+        return fail(
           '1..256 square direction resolution and 1..65536 total rays within dispatch limits',
           'limit-exceeded',
         );
@@ -178,35 +148,24 @@ export async function createProbeRayRecorder(device: RhiDevice, module: ShaderMo
         input.rays.size !== rayCount * RAY_INPUT_STRIDE ||
         input.diagnostics.size !== probeCount * PROBE_PLACEMENT_DIAGNOSTIC_STRIDE
       )
-        return failure('exact probe/candidate/settings/ray/diagnostic binding sizes');
-      for (const name of ['probes', 'candidate', 'settings', 'rays', 'diagnostics'] as const) {
-        const range = input[name],
-          offset = range.offset ?? 0,
-          uniform = name === 'settings';
-        if (!isBufferOffsetAligned(device.limits, offset, uniform))
-          return failure(`device-aligned nonnegative ${name} offset`);
-        if (!isBufferRangeWithinLimits(device.limits, range, uniform))
-          return failure(`${name} range within device buffer limits`, 'limit-exceeded');
-      }
-      if (
-        input.rays.buffer === input.diagnostics.buffer ||
-        [input.probes, input.candidate, input.settings].some(
-          (range) =>
-            range.buffer === input.rays.buffer || range.buffer === input.diagnostics.buffer,
-        )
-      )
-        return failure('probe ray outputs must not alias each other or borrowed inputs');
-      const group = device.createBindGroup({
-        layout: layout.value,
-        entries: [input.probes, input.candidate, input.settings, input.rays, input.diagnostics].map(
-          (value, binding) => ({ binding, resource: { kind: 'buffer' as const, value } }),
-        ),
-      });
-      if (!group.ok) return group;
-      pass.setPipeline(pipeline.value);
-      pass.setBindGroup(0, group.value);
-      pass.dispatchWorkgroups(Math.ceil(rayCount / 64));
-      return ok(undefined);
+        return fail('exact probe/candidate/settings/ray/diagnostic binding sizes');
+      const valid = validateRayBufferRanges(
+        device.limits,
+        PROBE_RAY_BUFFER_SLOTS,
+        input,
+        fail,
+        'probe ray outputs must not alias each other or borrowed inputs',
+      );
+      if (!valid.ok) return valid;
+      return recordRayBufferPass(
+        device,
+        layout,
+        pipeline,
+        pass,
+        PROBE_RAY_BUFFER_SLOTS,
+        input,
+        Math.ceil(rayCount / 64),
+      );
     },
   });
 }

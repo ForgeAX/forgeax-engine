@@ -17,14 +17,11 @@ import {
   type Affine,
   type Angles,
   applyPoint,
-  axisAngle,
-  fromAngles,
   IDENTITY,
   invertRigid,
   multiply,
   toColumnMajor,
   toQuaternion,
-  translation,
 } from './affine';
 import { maxOf, minOf, pushAll } from './arrays';
 import { extractFaces } from './boolean';
@@ -46,16 +43,23 @@ import {
 import { SKIN_INFLUENCES, tsSkinBackend } from './compute/skin-ts';
 import { atan2, hypot3 } from './dmath';
 import { type DraftFace, draftFace, draftInputs } from './draft';
-import { type ModelingError, modelingError } from './errors';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  invalidArgument,
+  type ModelingError,
+  modelingError,
+  modelingFailure,
+} from './errors';
+import { triangleCount } from './face-triangles';
 import { type ClipReport, type ExportReport, exportMesh, type NormalMode } from './finish';
-import { encodeSnapshot } from './fxem';
-import { type Axis, axisVector, faceCentroid, faceNormal, type Tuple3 } from './geom';
+import { encodeCompactedSnapshot, encodeSnapshot } from './fxem';
+import { type Axis, faceCentroid, faceNormal, facePoints, type Tuple3 } from './geom';
 import {
   type ConnectivityOptions,
   type ConnectivityReport,
   contactTolerance,
   type DesignedContact,
-  FIT_TOLERANCE,
   type FloatingPart,
   type InterferenceOptions,
   type InterferenceReport,
@@ -74,6 +78,7 @@ import {
 } from './interference';
 import { rigActuation, solidProperties } from './mass';
 import type { EditMesh } from './mesh';
+import { meshShells } from './mesh-topology';
 import type { Model, OpStatus } from './model';
 import { model } from './model';
 import { rigPhaseClaims, rigSweep, type SweepOverlap, type SweptVolume } from './motion-space';
@@ -98,6 +103,20 @@ import {
   planHardware,
 } from './rig-hardware';
 import {
+  AXES,
+  clampValue,
+  compileJoints,
+  finite,
+  isRange,
+  KEY,
+  lerp,
+  motion,
+  rejectSpec,
+  steffen,
+  unit,
+  within,
+} from './rig-kernel';
+import {
   acrossOf,
   analyze,
   CLOSURE_ROWS,
@@ -110,11 +129,13 @@ import {
   orientation,
   solveLinear,
 } from './rig-loops';
+import { buildRigManifest, type RigManifest } from './rig-manifest';
 import { type FaceSelector, sel } from './selectors';
 import { SurfaceQuery } from './shrinkwrap';
 import { rigStopReport } from './stops';
 
 export type { Affine, Angles } from './affine';
+export { finite } from './rig-kernel';
 
 /** `fixed` has no value; `revolute` turns about `axis` (degrees); `prismatic` slides along `axis` (meters); `spherical` turns by `Angles`. */
 export type JointKind = 'fixed' | 'revolute' | 'prismatic' | 'spherical';
@@ -221,6 +242,22 @@ export const LOOP_TOLERANCE = 1e-9;
 
 /** Largest driver step of one solve when walking from a known pose (radians; meters / 10). */
 const CONTINUATION_STEP = 0.1;
+
+/** Largest gap between a solved coordinate's change and its mean end rate, over the larger of the two (scan motion bound). */
+const RATE_AGREEMENT = 0.1;
+
+/** Margin on the larger end rate of a solved coordinate for its travel within the agreement. */
+const RATE_SAFETY = 1.25;
+
+/** Rates of the solved loop coordinates along the drivers at one scan sample. */
+interface LoopRates {
+  /** Coordinate slots of the drivers. */
+  readonly drivers: readonly number[];
+  /** Driver units per continuation step: 1 for angles, 0.1 for slides. */
+  readonly scale: readonly number[];
+  /** Per solved coordinate slot: d(slot)/d(driver) per driver. */
+  readonly rows: ReadonlyMap<number, readonly number[]>;
+}
 
 /** A pose with its loops closed: the full pose, the driven and solved joints and the fit. */
 export interface LoopSolution {
@@ -727,333 +764,10 @@ export interface ResolvedPart {
   readonly closed: boolean;
 }
 
-const KEY = /^[a-z0-9][a-z0-9_.-]*$/;
-const AXES: readonly Axis[] = ['x', 'y', 'z'];
-
-/** @internal */
-export function finite(...values: readonly unknown[]): boolean {
-  return values.every((v) => typeof v === 'number' && Number.isFinite(v));
-}
-
-function isRange(value: unknown): value is Range {
-  return Array.isArray(value) && value.length === 2 && finite(...value) && value[0] <= value[1];
-}
-
-function unit(axis: Axis | Tuple3): Tuple3 | undefined {
-  if (typeof axis === 'string') return AXES.includes(axis) ? axisVector(axis) : undefined;
-  if (!Array.isArray(axis) || axis.length !== 3 || !finite(...axis)) return undefined;
-  const l = Math.sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
-  return l > 1e-12 ? [axis[0] / l, axis[1] / l, axis[2] / l] : undefined;
-}
-
-function rejectSpec(expected: string, detail: Record<string, unknown>, hint?: string) {
-  return err(modelingError('model-invalid-argument', expected, detail, hint));
-}
-
-function compileJoints(spec: RigSpec): Result<JointRecord[], ModelingError> {
-  if (!Array.isArray(spec?.joints) || spec.joints.length === 0) {
-    return rejectSpec('a rig has at least one joint', {});
-  }
-  const index = new Map<string, number>();
-  const out: JointRecord[] = [];
-  for (const [i, j] of spec.joints.entries()) {
-    if (typeof j.name !== 'string' || !KEY.test(j.name)) {
-      return rejectSpec('joint names are lowercase key segments', { joint: i, name: j.name });
-    }
-    if (index.has(j.name)) return rejectSpec('joint names are unique', { joint: j.name });
-    let parent = -1;
-    if (j.parent === null) {
-      if (out.some((o) => o.parent < 0)) {
-        return rejectSpec(
-          'a rig has a single root joint',
-          { joint: j.name },
-          'parent every other joint to the root',
-        );
-      }
-    } else {
-      const p = index.get(j.parent);
-      if (p === undefined) {
-        return rejectSpec('a parent joint precedes its children', {
-          joint: j.name,
-          parent: j.parent,
-        });
-      }
-      parent = p;
-    }
-    if (!Array.isArray(j.position) || j.position.length !== 3 || !finite(...j.position)) {
-      return rejectSpec('a finite rest position [x, y, z]', { joint: j.name });
-    }
-    if (
-      j.rotation !== undefined &&
-      !AXES.every((a) => j.rotation?.[a] === undefined || finite(j.rotation[a]))
-    ) {
-      return rejectSpec('finite rest rotation angles', { joint: j.name });
-    }
-    const kind = j.kind ?? 'fixed';
-    let axis: Tuple3 = [0, 0, 0];
-    if (kind === 'revolute' || kind === 'prismatic') {
-      const u = j.axis === undefined ? undefined : unit(j.axis);
-      if (u === undefined) {
-        return rejectSpec(`a ${kind} joint has a non-zero axis`, { joint: j.name });
-      }
-      axis = u;
-      if (j.limits !== undefined && !isRange(j.limits)) {
-        return rejectSpec(`${kind} limits are [min, max] with min <= max`, { joint: j.name });
-      }
-      const ends = j.stops === undefined ? [] : [j.stops.min, j.stops.max];
-      if (
-        ends.length > 0 &&
-        (j.limits === undefined ||
-          ends.every((e) => e === undefined) ||
-          !ends.every(
-            (e) =>
-              e === undefined ||
-              (typeof e.stop === 'string' &&
-                KEY.test(e.stop) &&
-                (e.against === undefined ||
-                  (typeof e.against === 'string' && KEY.test(e.against)))),
-          ))
-      ) {
-        return rejectSpec(
-          'stops on a limited joint: { min?, max? } with stop (and against) part names',
-          { joint: j.name },
-        );
-      }
-    } else if (kind === 'spherical') {
-      const limits = j.limits;
-      if (
-        limits !== undefined &&
-        (Array.isArray(limits) ||
-          !AXES.every(
-            (a) =>
-              (limits as Record<string, unknown>)[a] === undefined ||
-              isRange((limits as Record<string, unknown>)[a]),
-          ))
-      ) {
-        return rejectSpec('spherical limits are { x?, y?, z? } ranges in degrees', {
-          joint: j.name,
-        });
-      }
-    } else if (kind === 'fixed') {
-      if (j.limits !== undefined || j.axis !== undefined || j.stops !== undefined) {
-        return rejectSpec('a fixed joint has no axis or limits', { joint: j.name });
-      }
-    } else {
-      return rejectSpec("a joint kind 'fixed' | 'revolute' | 'prismatic' | 'spherical'", {
-        joint: j.name,
-        kind,
-      });
-    }
-    let mimic: MimicLink | undefined;
-    if (j.mimic !== undefined) {
-      const linked = linkMimic(j, kind, index, out);
-      if (!linked.ok) return linked;
-      mimic = linked.value;
-    }
-    const restWorld = multiply(translation(j.position), fromAngles(j.rotation));
-    const restLocal =
-      parent < 0
-        ? restWorld
-        : multiply(invertRigid((out[parent] as JointRecord).restWorld), restWorld);
-    index.set(j.name, out.length);
-    if (kind === 'spherical' && j.stops !== undefined) {
-      return rejectSpec('stops on revolute and prismatic joints', { joint: j.name });
-    }
-    out.push({
-      name: j.name,
-      parent,
-      kind,
-      axis,
-      limits: j.limits,
-      stops: j.stops,
-      ...(mimic === undefined ? {} : { mimic }),
-      restWorld,
-      restLocal,
-    });
-  }
-  return reachOf(out);
-}
-
-function linkMimic(
-  j: JointSpec,
-  kind: JointKind,
-  index: ReadonlyMap<string, number>,
-  out: readonly JointRecord[],
-): Result<MimicLink, ModelingError> {
-  const m = j.mimic as NonNullable<JointSpec['mimic']>;
-  const leader = typeof m?.joint === 'string' ? index.get(m.joint) : undefined;
-  if (kind !== 'revolute' && kind !== 'prismatic') {
-    return rejectSpec('a mimic follower is a revolute or prismatic joint', { joint: j.name, kind });
-  }
-  if (leader === undefined) {
-    return rejectSpec(
-      'a mimic joint precedes its follower',
-      { joint: j.name, mimic: m?.joint },
-      'declare the leader before the follower; a cycle needs a forward reference, so it cannot be written',
-    );
-  }
-  const head = out[leader] as JointRecord;
-  if (head.kind !== 'revolute' && head.kind !== 'prismatic') {
-    return rejectSpec('a mimic leader is a revolute or prismatic joint', {
-      joint: j.name,
-      mimic: m.joint,
-      kind: head.kind,
-    });
-  }
-  const offset = m.offset ?? 0;
-  if (!finite(m.ratio, offset) || m.ratio === 0) {
-    return rejectSpec(
-      'a finite non-zero mimic ratio and a finite offset',
-      { joint: j.name, ratio: m.ratio, offset: m.offset },
-      m.ratio === 0 ? "a zero ratio is a fixed joint: use kind: 'fixed'" : undefined,
-    );
-  }
-  const above = head.mimic;
-  return ok({
-    leader,
-    ratio: m.ratio,
-    offset,
-    root: above === undefined ? leader : above.root,
-    rootRatio: above === undefined ? m.ratio : m.ratio * above.rootRatio,
-    rootOffset: above === undefined ? offset : m.ratio * above.rootOffset + offset,
-  });
-}
-
-const near = (a: number, b: number) =>
-  Math.abs(a - b) <= 1e-12 * Math.max(1, Math.abs(a), Math.abs(b));
-
-/** Combine every follower's limits onto its root leader, in declaration order. */
-function reachOf(out: JointRecord[]): Result<JointRecord[], ModelingError> {
-  const reach = new Map<number, Range>();
-  const mapped = (f: JointRecord): Range | undefined => {
-    const link = f.mimic as MimicLink;
-    if (!Array.isArray(f.limits)) return undefined;
-    const [lo, hi] = f.limits as Range;
-    const a = (lo - link.rootOffset) / link.rootRatio;
-    const b = (hi - link.rootOffset) / link.rootRatio;
-    return a <= b ? [a, b] : [b, a];
-  };
-  for (const f of out) {
-    const link = f.mimic;
-    if (link === undefined) continue;
-    const root = out[link.root] as JointRecord;
-    const own =
-      reach.get(link.root) ?? (Array.isArray(root.limits) ? (root.limits as Range) : undefined);
-    const to = mapped(f);
-    const next: Range | undefined =
-      to === undefined
-        ? own
-        : own === undefined
-          ? to
-          : [Math.max(own[0], to[0]), Math.min(own[1], to[1])];
-    if (next === undefined) continue;
-    const detail = {
-      joint: f.name,
-      leader: root.name,
-      ratio: link.rootRatio,
-      leaderRange: own,
-      followerRange: to,
-    };
-    if (next[0] > next[1]) {
-      return rejectSpec(
-        'follower limits that overlap the leader range',
-        detail,
-        `no value of '${root.name}' keeps '${f.name}' (= ${link.rootRatio} * '${root.name}' + ${link.rootOffset}) in its limits`,
-      );
-    }
-    if (next[0] > 0 || next[1] < 0) {
-      return rejectSpec(
-        'an effective leader range that includes the rest value 0',
-        { ...detail, effective: next },
-        `widen the limits of '${f.name}' or '${root.name}' (or set the mimic offset) so the rest pose is reachable`,
-      );
-    }
-    reach.set(link.root, next);
-  }
-  const held = (j: JointRecord, end: 'min' | 'max', lo: number, hi: number, r: Range) => {
-    const link = j.mimic;
-    const sign = link === undefined ? 1 : Math.sign(link.rootRatio);
-    const own = (end === 'min') === sign > 0 ? 'min' : 'max';
-    return (
-      j.stops?.[own] !== undefined && near(end === 'min' ? lo : hi, end === 'min' ? r[0] : r[1])
-    );
-  };
-  for (const [root, r] of reach) {
-    const holds = { min: false, max: false };
-    for (const j of out) {
-      if (j.mimic === undefined ? out.indexOf(j) !== root : j.mimic.root !== root) continue;
-      const to = j.mimic === undefined ? (j.limits as Range | undefined) : mapped(j);
-      if (to === undefined) continue;
-      holds.min ||= held(j, 'min', to[0], to[1], r);
-      holds.max ||= held(j, 'max', to[0], to[1], r);
-    }
-    out[root] = { ...(out[root] as JointRecord), reach: r, holds };
-  }
-  return ok(out);
-}
-
-function clampValue(value: number, range: Range | undefined): number {
-  if (range === undefined) return value;
-  return Math.min(range[1], Math.max(range[0], value));
-}
-
-/** Local motion of a joint at its value, in the joint's rest frame. */
-function motion(joint: JointRecord, value: JointValue | null): Affine {
-  switch (joint.kind) {
-    case 'fixed':
-      return IDENTITY;
-    case 'revolute':
-      return axisAngle(joint.axis, value as number);
-    case 'prismatic':
-      return translation(joint.axis.map((c) => c * (value as number)));
-    case 'spherical':
-      return fromAngles(value as Angles);
-  }
-}
-
-/** A distance inside a fit band, with 1 nm slack for flush faces. */
-function within(d: number, gap: readonly [number, number]): boolean {
-  return d >= gap[0] - FIT_TOLERANCE && d <= gap[1] + FIT_TOLERANCE;
-}
-
-/**
- * Steffen's monotone cubic between keys s and s + 1 (of 0..last) at fraction t: tangents limited so the
- * curve never overshoots between keys; zero at the first and last key (the value holds there).
- */
-function steffen(
-  u: (k: number) => number,
-  v: (k: number) => number,
-  last: number,
-  s: number,
-  t: number,
-): number {
-  const h = (k: number) => u(k + 1) - u(k);
-  const d = (k: number) => (v(k + 1) - v(k)) / h(k);
-  const tangent = (k: number) => {
-    if (k <= 0 || k >= last) return 0;
-    const d0 = d(k - 1);
-    const d1 = d(k);
-    if (d0 * d1 <= 0) return 0;
-    const p = (d0 * h(k) + d1 * h(k - 1)) / (h(k - 1) + h(k));
-    return (
-      (Math.sign(d0) + Math.sign(d1)) * Math.min(Math.abs(d0), Math.abs(d1), 0.5 * Math.abs(p))
-    );
-  };
-  const a = v(s);
-  const b = v(s + 1);
-  const span = h(s);
-  const t2 = t * t;
-  const t3 = t2 * t;
-  return (
-    (2 * t3 - 3 * t2 + 1) * a +
-    (t3 - 2 * t2 + t) * span * tangent(s) +
-    (-2 * t3 + 3 * t2) * b +
-    (t3 - t2) * span * tangent(s + 1)
-  );
-}
-
-function lerp(a: number, b: number, t: number): number {
-  return a + (b - a) * t;
+function sharedJointCount(a: readonly number[], b: readonly number[]): number {
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  return i;
 }
 
 /**
@@ -1074,7 +788,12 @@ export class Rig {
     Result<Map<number, TrackKey[]>, ModelingError>
   >();
   private exported:
-    | { readonly key: string; readonly path?: PosePath; readonly clips: readonly ClipReport[] }
+    | {
+        readonly key: string;
+        readonly form: RigExportForm;
+        readonly path?: PosePath;
+        readonly clips: readonly ClipReport[];
+      }
     | undefined;
   private readonly weightCache = new Map<string, SkinWeights>();
   private readonly closures: readonly ClosureRecord[];
@@ -1108,12 +827,38 @@ export class Rig {
     return this.exported === undefined ? undefined : `scene/${this.exported.key}`;
   }
 
+  /**
+   * The joint manifest: joint kinds, axes, limits, stops, mimic relations and part bindings as a
+   * schema-validated document a game can pose without this class. Refuses rigs with closed loops.
+   */
+  manifest(): Result<RigManifest, ModelingError> {
+    if (this.failure !== undefined) return err(this.failure);
+    const parts = this.resolveAll();
+    if (!parts.ok) return parts;
+    return buildRigManifest({
+      joints: this._table,
+      parts: parts.value.parts
+        .map((p) => ({
+          part: p.name,
+          joints: [p.joint],
+          skinned: false,
+        }))
+        .concat(
+          parts.value.skins.map((s) => ({ part: s.name, joints: [...s.joints], skinned: true })),
+        ),
+      loops: this.closures.length > 0,
+      ...(this.exported === undefined
+        ? {}
+        : { finished: { key: this.exported.key, form: this.exported.form } }),
+    });
+  }
+
   /** The clips the last finish() exported with `clips`: name, source key, loop, duration, frames. */
   get exportedClips(): readonly ClipReport[] {
     return this.exported?.clips ?? [];
   }
 
-  /** The transformation path the last finish() exported; tools scan and pose along it. */
+  /** Default inspection path: the legacy path or the first named clip the exported player starts on. */
   get path(): PosePath | undefined {
     return this.exported?.path;
   }
@@ -1125,12 +870,10 @@ export class Rig {
   partFaces(part: string): Result<FaceSelector, ModelingError> {
     const i = this.bindings.findIndex((b) => b.part === part);
     if (i < 0) {
-      return err(
-        modelingError('model-invalid-argument', 'the part is bound in the rig', {
-          part,
-          parts: this.bindings.map((b) => b.part),
-        }),
-      );
+      return invalidArgument('the part is bound in the rig', {
+        part,
+        parts: this.bindings.map((b) => b.part),
+      });
     }
     return ok(
       this.bindings
@@ -1261,12 +1004,10 @@ export class Rig {
     if (!resolved.ok) return resolved;
     const skin = resolved.value.skins.find((s) => s.name === part);
     if (skin === undefined) {
-      return err(
-        modelingError('model-invalid-argument', 'the part is a bindAuto region of the rig', {
-          part,
-          regions: resolved.value.skins.map((s) => s.name),
-        }),
-      );
+      return invalidArgument('the part is a bindAuto region of the rig', {
+        part,
+        regions: resolved.value.skins.map((s) => s.name),
+      });
     }
     return this.skinWeights(skin, resolved.value);
   }
@@ -1293,12 +1034,10 @@ export class Rig {
     for (const [name, value] of Object.entries(pose)) {
       const i = this.index.get(name);
       if (i === undefined) {
-        return err(
-          modelingError('model-invalid-argument', 'pose joints exist in the rig', {
-            joint: name,
-            joints: this._table.map((t) => t.name),
-          }),
-        );
+        return invalidArgument('pose joints exist in the rig', {
+          joint: name,
+          joints: this._table.map((t) => t.name),
+        });
       }
       const joint = this._table[i] as JointRecord;
       const follower = this.followerError(i);
@@ -1329,16 +1068,13 @@ export class Rig {
     }
     this.follow(values);
     if (options.limits === 'reject' && clamped.length > 0) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'pose values within the joint limits',
-          { clamped },
-          "move the values inside detail.clamped[].applied, or use limits: 'clamp'",
-        ),
+      return invalidArgument(
+        'pose values within the joint limits',
+        { clamped },
+        "move the values inside detail.clamped[].applied, or use limits: 'clamp'",
       );
     }
-    const world = this.worlds(values);
+    const world = this.resolvedWorlds(values);
     const joints = this._table.map((joint, i) => ({
       name: joint.name,
       value: this.valueAt(values, i),
@@ -1369,11 +1105,9 @@ export class Rig {
       for (const [name, value] of Object.entries(options.guess)) {
         const i = this.index.get(name);
         if (i === undefined) {
-          return err(
-            modelingError('model-invalid-argument', 'guess joints exist in the rig', {
-              joint: name,
-            }),
-          );
+          return invalidArgument('guess joints exist in the rig', {
+            joint: name,
+          });
         }
         const follower = this.followerError(i);
         if (follower !== undefined) return err(follower);
@@ -1479,11 +1213,9 @@ export class Rig {
       for (const name of options.drivers) {
         const i = this.index.get(name);
         if (i === undefined || (this._table[i] as JointRecord).kind === 'fixed') {
-          return err(
-            modelingError('model-invalid-argument', 'drivers name moving joints of the rig', {
-              driver: name,
-            }),
-          );
+          return invalidArgument('drivers name moving joints of the rig', {
+            driver: name,
+          });
         }
         const follower = this.followerError(i);
         if (follower !== undefined) return err(follower);
@@ -1693,11 +1425,9 @@ export class Rig {
       const l = at(pair[0]);
       const r = at(pair[1]);
       if (l === undefined || r === undefined) {
-        return err(
-          modelingError('model-invalid-argument', 'hip and shoulder joints exist in the rig', {
-            pair,
-          }),
-        );
+        return invalidArgument('hip and shoulder joints exist in the rig', {
+          pair,
+        });
       }
       // From the subject's right to its left as the viewer sees them: + when the left side is higher.
       const d: Tuple3 = [l[0] - r[0], l[1] - r[1], l[2] - r[2]];
@@ -1760,9 +1490,7 @@ export class Rig {
     }
     for (const name of options.feet ?? []) {
       if (!feet.some((f) => f.part === name)) {
-        return err(
-          modelingError('model-invalid-argument', 'feet name bound parts', { part: name }),
-        );
+        return invalidArgument('feet name bound parts', { part: name });
       }
     }
     const hull = convexHull(support);
@@ -1938,8 +1666,13 @@ export class Rig {
 
   /** World transform of every joint for the given values. */
   private worlds(given: readonly (JointValue | null)[]): Affine[] {
-    const values = this._table.some((j) => j.mimic !== undefined) ? [...given] : given;
-    this.follow(values as (JointValue | null)[]);
+    if (!this._table.some((joint) => joint.mimic !== undefined)) return this.resolvedWorlds(given);
+    const values = [...given];
+    this.follow(values);
+    return this.resolvedWorlds(values);
+  }
+
+  private resolvedWorlds(values: readonly (JointValue | null)[]): Affine[] {
     const world: Affine[] = [];
     for (const [i, joint] of this._table.entries()) {
       const local = multiply(joint.restLocal, motion(joint, this.valueAt(values, i)));
@@ -2160,17 +1893,15 @@ export class Rig {
       }
     }
     if (fit.residual > LOOP_TOLERANCE) {
-      return err(
-        modelingError(
-          'model-solver-diverged',
-          'the rig loops close at the pose',
-          {
-            residual: fit.residual,
-            solved: passive.map((j) => (this._table[j] as JointRecord).name),
-            loops: this.closures.map((c) => c.name),
-          },
-          'the drivers are out of reach of the loop (a link too short, or past a limit position); move them back, or pass solve({ guess }) for the other branch',
-        ),
+      return modelingFailure(
+        'model-solver-diverged',
+        'the rig loops close at the pose',
+        {
+          residual: fit.residual,
+          solved: passive.map((j) => (this._table[j] as JointRecord).name),
+          loops: this.closures.map((c) => c.name),
+        },
+        'the drivers are out of reach of the loop (a link too short, or past a limit position); move them back, or pass solve({ guess }) for the other branch',
       );
     }
     for (const [k, c] of coords.entries()) this._setCoordinate(values, c, fit.x[k] as number);
@@ -2302,11 +2033,9 @@ export class Rig {
         .map((joint) => ({ phase: p.id, joint })),
     );
     if (unknown.length > 0) {
-      return err(
-        modelingError('model-invalid-argument', 'phase joints that exist in the rig', {
-          unknown: unknown.slice(0, 16),
-        }),
-      );
+      return invalidArgument('phase joints that exist in the rig', {
+        unknown: unknown.slice(0, 16),
+      });
     }
     for (const p of options.phases) {
       for (const name of [...Object.keys(p.from), ...Object.keys(p.to), ...(p.joints ?? [])]) {
@@ -2367,14 +2096,12 @@ export class Rig {
     const inputs = draftInputs([0, 0, 1], options.warn ?? 85);
     if (!inputs.ok) return inputs;
     if (index < 0 || !finite(u, near) || u < 0 || u >= 1 || near <= 0) {
-      return err(
-        modelingError('model-invalid-argument', 'a bound part, u in [0, 1) and a positive near', {
-          part,
-          u,
-          near,
-          parts: all.value.map((p) => p.name),
-        }),
-      );
+      return invalidArgument('a bound part, u in [0, 1) and a positive near', {
+        part,
+        u,
+        near,
+        parts: all.value.map((p) => p.name),
+      });
     }
     const released = all.value[index] as ResolvedPart;
     const at = (v: number) => {
@@ -2404,18 +2131,15 @@ export class Rig {
       return [c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]];
     };
     if (released.faces.every((f) => hypot3(...shift(f)) <= 1e-12)) {
-      return err(
-        modelingError(
-          'model-precondition',
-          'a part that moves at u',
-          { part, u },
-          'release reads the direction from the motion: pick the u where the part starts to move',
-        ),
+      return failedPrecondition(
+        'a part that moves at u',
+        { part, u },
+        'release reads the direction from the motion: pick the u where the part starts to move',
       );
     }
     const faces: ReleaseFace[] = [];
     for (const f of released.faces) {
-      const points = [faceCentroid(mesh, f), ...mesh.faceVertices(f).map((v) => mesh.position(v))];
+      const points = [faceCentroid(mesh, f), ...facePoints(mesh, f)];
       let gap = Infinity;
       let neighbour = '';
       const n = faceNormal(mesh, f);
@@ -2464,7 +2188,7 @@ export class Rig {
     if (this.failure !== undefined) return err(this.failure);
     const tracks = this.tracks(path);
     if (!tracks.ok) return tracks;
-    if (!finite(u)) return err(modelingError('model-invalid-argument', 'a finite u', { u }));
+    if (!finite(u)) return invalidArgument('a finite u', { u });
     const mode = path.interpolation ?? 'linear';
     const out: Record<string, JointValue> = {};
     for (const [i, track] of tracks.value) {
@@ -2588,46 +2312,49 @@ export class Rig {
     if (!tracks.ok) return tracks;
     const step = options.step ?? 0.05;
     if (!finite(step) || step <= 0 || step > 1) {
-      return err(modelingError('model-invalid-argument', 'a scan step in (0, 1]', { step }));
+      return invalidArgument('a scan step in (0, 1]', { step });
     }
     const clearance = options.clearance;
     if (clearance !== undefined && (!finite(clearance) || clearance <= 0)) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'a positive clearance in meters',
-          { clearance },
-          'the CAD default is 0.005 (5 mm)',
-        ),
+      return invalidArgument(
+        'a positive clearance in meters',
+        { clearance },
+        'the CAD default is 0.005 (5 mm)',
       );
     }
     const refine = options.refine ?? 6;
     if (!Number.isInteger(refine) || refine < 0 || refine > 32) {
-      return err(
-        modelingError('model-invalid-argument', 'refine is an integer in [0, 32]', { refine }),
-      );
+      return invalidArgument('refine is an integer in [0, 32]', {
+        refine,
+      });
     }
     const maxTravel = options.maxTravel ?? 0.005;
     if (!finite(maxTravel) || maxTravel <= 0) {
-      return err(
-        modelingError('model-invalid-argument', 'a positive maxTravel in meters', { maxTravel }),
-      );
+      return invalidArgument('a positive maxTravel in meters', {
+        maxTravel,
+      });
     }
     const { parts, geometry, contacts, tolerance, bands } = prepared.value;
     const us = new Set<number>();
     const count = Math.ceil(1 / step - 1e-9);
     for (let i = 0; i <= count; i++) us.add(Math.min(1, i * step));
     for (const key of path.keys) us.add(key.u);
-    const motion = this.motionBounds(parts);
+    const rates = new WeakMap<Float64Array, LoopRates>();
+    const chains = this.partChains(parts);
+    const offsets = this.coordinateOffsets();
+    const motion = this.motionBounds(parts, rates, chains, offsets);
     const at = (u: number) => {
       const sampled = this.sample(path, u);
       if (!sampled.ok) return sampled;
       const posed = this.pose(sampled.value, options);
       if (!posed.ok) return posed;
+      const q = this.coordinates(posed.value, offsets);
+      const rate = this.loopRates(sampled.value, posed.value, offsets);
+      if (rate !== undefined) rates.set(q, rate);
       return ok({
-        ...this.placement(parts, posed.value),
+        ...this.placeAlong(parts, posed.value, chains),
         clamped: posed.value.clamped,
-        q: this.coordinates(posed.value),
+        q,
         worlds: posed.value.joints.map((j) => j.world),
       });
     };
@@ -2790,9 +2517,7 @@ export class Rig {
       }
     }
     if (scratch.poisoned !== undefined) return fail(scratch.poisoned);
-    let triangles = 0;
-    for (const f of scratch.editMesh.faces())
-      triangles += scratch.editMesh.faceVertices(f).length - 2;
+    const triangles = triangleCount(scratch.editMesh);
     if (plan.pieces.length > 0) {
       const appended = this.source.append(scratch.snapshot(), { label: 'hardware' });
       if (appended.status !== 'ok') {
@@ -2863,16 +2588,25 @@ export class Rig {
     if (!resolved.ok) return resolved;
     const gap = options.gap ?? 5e-4;
     if (!finite(gap) || gap < 0) {
-      return err(modelingError('model-invalid-argument', 'a non-negative gap in meters', { gap }));
+      return invalidArgument('a non-negative gap in meters', { gap });
     }
     if (!Array.isArray(poses) || poses.length === 0) {
-      return err(modelingError('model-invalid-argument', 'at least one pose', {}));
+      return invalidArgument('at least one pose', {});
     }
     const roots = this.rootJoints(options.roots);
     if (!roots.ok) return roots;
-    const parts = resolved.value;
     const mesh = this.source.editMesh;
+    const parts: ResolvedPart[] = [];
+    for (const part of resolved.value) {
+      const closed: boolean[] = [];
+      const shells = meshShells(mesh, closed, new Set(part.faces));
+      for (const [i, faces] of shells.faces.entries())
+        parts.push({ ...part, faces, closed: closed[i] as boolean });
+    }
     const geometry = parts.map((p) => partGeometry(mesh, p.name, p.faces, p.closed));
+    const chains = this.partChains(parts);
+    const shellCounts = new Map<string, number>();
+    for (const part of parts) shellCounts.set(part.name, (shellCounts.get(part.name) ?? 0) + 1);
     const out: ConnectivityReport['poses'][number][] = [];
     const floating = new Set<string>();
     for (const [index, pose] of poses.entries()) {
@@ -2881,21 +2615,24 @@ export class Rig {
       const at = this.groupsAt(
         parts,
         geometry,
-        this.placement(parts, posed.value),
+        this.placeAlong(parts, posed.value, chains),
         gap,
         options.hardware,
         roots.value,
       );
       const loose: FloatingPart[] = [];
-      const groups = new Map<number, string[]>();
+      const groups = new Map<number, Set<string>>();
       for (const [i, p] of parts.entries()) {
         if (at.attached[i] === 1) continue;
         floating.add(p.name);
         const g = at.group[i] as number;
-        groups.set(g, [...(groups.get(g) ?? []), p.name]);
+        const group = groups.get(g);
+        if (group) group.add(p.name);
+        else groups.set(g, new Set([p.name]));
         const n = at.nearest.get(i);
         loose.push({
           part: p.name,
+          ...((shellCounts.get(p.name) ?? 0) > 1 ? { faces: p.faces } : {}),
           joint: (this._table[p.joint] as JointRecord).name,
           ...(n === undefined
             ? {}
@@ -2905,14 +2642,14 @@ export class Rig {
       out.push({
         index,
         floating: loose,
-        detached: [...groups.values()],
+        detached: [...groups.values()].map((names) => [...names]),
         unlinked: at.unlinked.map((j) => (this._table[j] as JointRecord).name),
       });
     }
     return ok({
       attached: floating.size === 0,
       gap,
-      roots: parts.filter((p) => roots.value.has(p.joint)).map((p) => p.name),
+      roots: [...new Set(parts.filter((p) => roots.value.has(p.joint)).map((p) => p.name))],
       poses: out,
       floating: [...floating].sort(),
     });
@@ -2925,12 +2662,10 @@ export class Rig {
     for (const name of Array.isArray(names) ? names : [undefined]) {
       const j = typeof name === 'string' ? this.index.get(name) : undefined;
       if (j === undefined) {
-        return err(
-          modelingError('model-invalid-argument', 'roots name joints of the rig', {
-            roots: names,
-            joints: this._table.map((t) => t.name),
-          }),
-        );
+        return invalidArgument('roots name joints of the rig', {
+          roots: names,
+          joints: this._table.map((t) => t.name),
+        });
       }
       // The joints above a root (a stand) are fixed with it, not structure.
       for (let k = j; k >= 0; k = (this._table[k] as JointRecord).parent) out.add(k);
@@ -2948,7 +2683,7 @@ export class Rig {
     geometry: readonly PartGeometry[],
     placement: Placement,
     gap: number,
-    hardware: ((part: string) => boolean) | undefined,
+    hardware: ((part: string, faces: readonly number[]) => boolean) | undefined,
     roots: ReadonlySet<number>,
   ): {
     readonly attached: Uint8Array;
@@ -2964,7 +2699,7 @@ export class Rig {
       while (k >= 0 && !carries.has(k)) k = (this._table[k] as JointRecord).parent;
       return k;
     });
-    const hw = parts.map((p) => isHardware(p.name));
+    const hw = parts.map((p) => isHardware(p.name, p.faces));
     const crossing = (a: number, b: number) => {
       const ja = (parts[a] as ResolvedPart).joint;
       const jb = (parts[b] as ResolvedPart).joint;
@@ -3031,25 +2766,19 @@ export class Rig {
     ModelingError
   > {
     if (typeof options.key !== 'string' || !KEY.test(options.key)) {
-      return err(
-        modelingError('model-invalid-argument', 'key is a lowercase source key segment', {
-          key: options.key,
-        }),
-      );
+      return invalidArgument('key is a lowercase source key segment', {
+        key: options.key,
+      });
     }
     const named = this.checkClips(options);
     if (!named.ok) return named;
     const all = this.resolveAll();
     if (!all.ok) return all;
-    const resolved = { ok: true, value: all.value.parts } as const;
     if (options.form !== 'skinned' && all.value.skins.length > 0) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          "bindAuto regions export with form: 'skinned'",
-          { regions: all.value.skins.map((s) => s.name) },
-          "pass form: 'skinned', or bind those faces with bindRigid",
-        ),
+      return invalidArgument(
+        "bindAuto regions export with form: 'skinned'",
+        { regions: all.value.skins.map((s) => s.name) },
+        "pass form: 'skinned', or bind those faces with bindRigid",
       );
     }
     const key = options.key;
@@ -3085,13 +2814,10 @@ export class Rig {
       const slots = asset.materialSlots.map((m) => m.slotName);
       const missing = slots.filter((n) => options.materials?.[n] === undefined);
       if (missing.length > 0)
-        return err(
-          modelingError(
-            'model-invalid-argument',
-            'materials names every mesh slot',
-            { output, slots: missing },
-            'add the missing slot names to the finish materials option',
-          ),
+        return invalidArgument(
+          'materials names every mesh slot',
+          { output, slots: missing },
+          'add the missing slot names to the finish materials option',
         );
       return ok(slots.map((n) => guid(options.materials?.[n] as string)));
     };
@@ -3100,13 +2826,11 @@ export class Rig {
       const skinned = this.skinnedMesh(all.value, normals);
       if (!skinned.ok) {
         const cause = skinned.error;
-        return err(
-          modelingError(
-            cause.code,
-            cause.expected,
-            { output: `mesh/${key}`, ...cause.detail },
-            cause.hint,
-          ),
+        return modelingFailure(
+          cause.code,
+          cause.expected,
+          { output: `mesh/${key}`, ...cause.detail },
+          cause.hint,
         );
       }
       const skinnedMaterials = bind(skinned.value, `mesh/${key}`);
@@ -3123,7 +2847,9 @@ export class Rig {
       outputs[`skin/${key}`] = {
         kind: 'skin',
         skeletonGuid: guid(`skeleton/${key}`),
-        jointPaths: this._table.map((j) => [key, ...this.chain(j)].join('/')),
+        jointPaths: this._table.map((_, i) =>
+          [key, ...this.jointChain(i).map((j) => (this._table[j] as JointRecord).name)].join('/'),
+        ),
       };
       entities.mesh = {
         components: {
@@ -3136,20 +2862,18 @@ export class Rig {
         },
       };
     } else {
-      for (const part of resolved.value) {
+      for (const part of all.value.parts) {
         const joint = this._table[part.joint] as JointRecord;
         const local = invertRigid(joint.restWorld);
         const meshKey = `mesh/${key}.${part.name}`;
         const exported = exportMesh(this.partMesh(mesh, part, local), { normals });
         if (!exported.ok) {
           const cause = exported.error;
-          return err(
-            modelingError(
-              cause.code,
-              cause.expected,
-              { output: meshKey, part: part.name, ...cause.detail },
-              cause.hint,
-            ),
+          return modelingFailure(
+            cause.code,
+            cause.expected,
+            { output: meshKey, part: part.name, ...cause.detail },
+            cause.hint,
           );
         }
         const materials = bind(exported.value.mesh, meshKey);
@@ -3189,13 +2913,11 @@ export class Rig {
         const clip = this.clip(spec.path, spec.duration, spec.frameRate ?? 30, target);
         if (!clip.ok) {
           const cause = clip.error;
-          return err(
-            modelingError(
-              cause.code,
-              cause.expected,
-              { output: clipKey, clip: spec.name, ...cause.detail },
-              cause.hint,
-            ),
+          return modelingFailure(
+            cause.code,
+            cause.expected,
+            { output: clipKey, clip: spec.name, ...cause.detail },
+            cause.hint,
           );
         }
         outputs[clipKey] = clip.value.clip;
@@ -3225,9 +2947,12 @@ export class Rig {
       entities,
       ...(options.form === 'skinned' ? { skinGuids: [guid(`skin/${key}`)] } : {}),
     };
+    const inspectionPath = options.path ?? options.clips?.[0]?.path;
+    this.source._recordExportNormals(normals);
     this.exported = {
       key,
-      ...(options.path === undefined ? {} : { path: options.path }),
+      form: options.form ?? 'rigid',
+      ...(inspectionPath === undefined ? {} : { path: inspectionPath }),
       clips: reports,
     };
     return ok(outputs);
@@ -3235,15 +2960,14 @@ export class Rig {
 
   // ---- internals ----------------------------------------------------------------------
 
-  private chain(j: JointRecord): string[] {
-    const names = [j.name];
-    let p = j.parent;
-    while (p >= 0) {
-      const parent = this._table[p] as JointRecord;
-      names.unshift(parent.name);
-      p = parent.parent;
-    }
-    return names;
+  private jointChain(joint: number): number[] {
+    const path: number[] = [];
+    for (let j = joint; j >= 0; j = (this._table[j] as JointRecord).parent) path.push(j);
+    return path.reverse();
+  }
+
+  private partChains(parts: readonly ResolvedPart[]): number[][] {
+    return parts.map((part) => this.jointChain(part.joint));
   }
 
   private applyLimits(
@@ -3251,8 +2975,7 @@ export class Rig {
     value: JointValue,
     clamped: Clamp[],
   ): Result<JointValue | null, ModelingError> {
-    const bad = (expected: string) =>
-      err(modelingError('model-invalid-argument', expected, { joint: joint.name, value }));
+    const bad = (expected: string) => invalidArgument(expected, { joint: joint.name, value });
     switch (joint.kind) {
       case 'fixed':
         return bad('fixed joints take no pose value');
@@ -3307,52 +3030,39 @@ export class Rig {
 
   private compileTracks(path: PosePath): Result<Map<number, TrackKey[]>, ModelingError> {
     if (!Array.isArray(path?.keys) || path.keys.length === 0) {
-      return err(modelingError('model-invalid-argument', 'a path has at least one key', {}));
+      return invalidArgument('a path has at least one key', {});
     }
     const mode = path.interpolation ?? 'linear';
     if (mode !== 'linear' && mode !== 'smooth' && mode !== 'step' && mode !== 'hermite') {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          "interpolation 'linear' | 'smooth' | 'step' | 'hermite'",
-          {
-            interpolation: mode,
-          },
-        ),
-      );
+      return invalidArgument("interpolation 'linear' | 'smooth' | 'step' | 'hermite'", {
+        interpolation: mode,
+      });
     }
     const tracks = new Map<number, TrackKey[]>();
     let previous = -Infinity;
     for (const [k, key] of path.keys.entries()) {
       if (!finite(key.u) || key.u < 0 || key.u > 1 || key.u <= previous) {
-        return err(
-          modelingError('model-invalid-argument', 'key u values in [0, 1], strictly increasing', {
-            key: k,
-            u: key.u,
-          }),
-        );
+        return invalidArgument('key u values in [0, 1], strictly increasing', {
+          key: k,
+          u: key.u,
+        });
       }
       previous = key.u;
       for (const [name, value] of Object.entries(key.pose ?? ({} as Pose))) {
         const i = this.index.get(name);
         const joint = i === undefined ? undefined : this._table[i];
         if (i === undefined || joint === undefined || joint.kind === 'fixed') {
-          return err(
-            modelingError('model-invalid-argument', 'path keys name movable rig joints', {
-              key: k,
-              joint: name,
-            }),
-          );
+          return invalidArgument('path keys name movable rig joints', {
+            key: k,
+            joint: name,
+          });
         }
         const follower = this.followerError(i);
         if (follower !== undefined) return err(follower);
         if ((joint.kind === 'spherical') !== (typeof value === 'object')) {
-          return err(
-            modelingError(
-              'model-invalid-argument',
-              'numbers for revolute/prismatic joints, angles for spherical joints',
-              { key: k, joint: name },
-            ),
+          return invalidArgument(
+            'numbers for revolute/prismatic joints, angles for spherical joints',
+            { key: k, joint: name },
           );
         }
         let track = tracks.get(i);
@@ -3377,23 +3087,17 @@ export class Rig {
     if (this.failure !== undefined) return err(this.failure);
     const sourceFailure = this.source.poisoned;
     if (sourceFailure !== undefined) {
-      return err(
-        modelingError(
-          'model-precondition',
-          'the rig source session is not poisoned',
-          { cause: sourceFailure.code },
-          'fix the source session first; its first failure is in detail.cause',
-        ),
+      return failedPrecondition(
+        'the rig source session is not poisoned',
+        { cause: sourceFailure.code },
+        'fix the source session first; its first failure is in detail.cause',
       );
     }
     if (this.bindings.length === 0) {
-      return err(
-        modelingError(
-          'model-precondition',
-          'the rig binds at least one part',
-          {},
-          "bindRigid(sel.all(), '<root joint>') binds the whole session",
-        ),
+      return failedPrecondition(
+        'the rig binds at least one part',
+        {},
+        "bindRigid(sel.all(), '<root joint>') binds the whole session",
       );
     }
     const mesh = this.source.editMesh;
@@ -3402,70 +3106,74 @@ export class Rig {
       const ids = binding.faces.resolve(mesh);
       if (!ids.ok) {
         const cause = ids.error;
-        return err(
-          modelingError(
-            cause.code,
-            cause.expected,
-            { ...cause.detail, part: binding.part },
-            cause.hint,
-          ),
+        return modelingFailure(
+          cause.code,
+          cause.expected,
+          { ...cause.detail, part: binding.part },
+          cause.hint,
         );
       }
       for (const f of ids.value) owner.set(f, b);
     }
-    const unbound = mesh.faces().filter((f) => !owner.has(f));
-    if (unbound.length > 0) {
-      return err(
-        modelingError(
-          'model-precondition',
-          'every face belongs to a bound part',
-          { unbound: unbound.length, faces: unbound.slice(0, 16) },
-          "bindRigid(sel.all(), '<root joint>') first; later bindings take over the faces they select",
-        ),
+    const faces = this.bindings.map(() => [] as number[]);
+    const missing: number[] = [];
+    let unbound = 0;
+    for (let f = 0; f < mesh.faceHighWater; f++) {
+      if (!mesh.isFaceAlive(f)) continue;
+      const binding = owner.get(f);
+      if (binding !== undefined) (faces[binding] as number[]).push(f);
+      else {
+        unbound++;
+        if (missing.length < 16) missing.push(f);
+      }
+    }
+    if (unbound > 0) {
+      return failedPrecondition(
+        'every face belongs to a bound part',
+        { unbound, faces: missing },
+        "bindRigid(sel.all(), '<root joint>') first; later bindings take over the faces they select",
       );
     }
-    const faces = this.bindings.map(() => [] as number[]);
-    for (const [f, b] of owner) (faces[b] as number[]).push(f);
-    const rigidOwner = new Map<number, number>();
     const skinOwner = new Map<number, number>();
     const rigidVertex = new Map<number, number>();
     const parts: ResolvedPart[] = [];
     const skins: ResolvedSkin[] = [];
     for (const [b, binding] of this.bindings.entries()) {
-      const list = (faces[b] as number[]).sort((x, y) => x - y);
+      const list = faces[b] as number[];
       if (list.length === 0) {
-        return err(
-          modelingError(
-            'model-precondition',
-            'every binding keeps at least one face',
-            { part: binding.part },
-            'a later binding selected all of its faces; narrow that selector',
-          ),
+        return failedPrecondition(
+          'every binding keeps at least one face',
+          { part: binding.part },
+          'a later binding selected all of its faces; narrow that selector',
         );
       }
-      const vertexOwner = binding.auto === undefined ? rigidOwner : skinOwner;
+      const groups = binding.auto === undefined ? parts : skins;
+      const vertexOwner = binding.auto === undefined ? rigidVertex : skinOwner;
       let closed = true;
       for (const f of list) {
-        for (const v of mesh.faceVertices(f)) {
+        const first = mesh.fHalf[f] as number;
+        let h = first;
+        do {
+          const v = mesh.hVert[h] as number;
           const other = vertexOwner.get(v);
-          if (other !== undefined && other !== b) {
-            return err(
-              modelingError(
-                'model-precondition',
-                binding.auto === undefined
-                  ? 'rigid parts share no vertex'
-                  : 'bindAuto regions share no vertex',
-                { parts: [(this.bindings[other] as Binding).part, binding.part], vertex: v },
-                binding.auto === undefined
-                  ? 'disconnect(faces) one part, or model the parts as separate shells'
-                  : 'bind the connected surface as one bindAuto region over all of its joints',
-              ),
+          if (other !== undefined && other !== groups.length) {
+            return failedPrecondition(
+              binding.auto === undefined
+                ? 'rigid parts share no vertex'
+                : 'bindAuto regions share no vertex',
+              {
+                parts: [(groups[other] as ResolvedPart | ResolvedSkin).name, binding.part],
+                vertex: v,
+              },
+              binding.auto === undefined
+                ? 'disconnect(faces) one part, or model the parts as separate shells'
+                : 'bind the connected surface as one bindAuto region over all of its joints',
             );
           }
-          vertexOwner.set(v, b);
-          if (binding.auto === undefined) rigidVertex.set(v, parts.length);
-        }
-        for (const h of mesh.faceHalves(f)) if (mesh.isBoundaryEdge(h >> 1)) closed = false;
+          vertexOwner.set(v, groups.length);
+          if (mesh.isBoundaryEdge(h >> 1)) closed = false;
+          h = mesh.hNext[h] as number;
+        } while (h !== first);
       }
       if (binding.auto === undefined) {
         parts.push({ name: binding.part, joint: binding.joint, faces: list, closed });
@@ -3483,11 +3191,9 @@ export class Rig {
 
   /** Run (or reuse) the `skin.bind` job of one region and map it back to rig joints. */
   private skinWeights(skin: ResolvedSkin, resolved: Resolved): Result<SkinWeights, ModelingError> {
-    const region = this.source.editMesh.clone();
-    const keep = new Set(skin.faces);
-    for (const f of region.faces()) if (!keep.has(f)) region.removeFace(f);
-    const { mesh: compacted, vertexMap } = region.compact();
-    const vertices = new Int32Array(compacted.vertexCount);
+    const compacted = this.source.editMesh._compactFaces(skin.faces);
+    const { vertexMap } = compacted;
+    const vertices = new Int32Array(compacted.mesh.vertexCount);
     for (let v = 0; v < vertexMap.length; v++) {
       const c = vertexMap[v] as number;
       if (c >= 0) vertices[c] = v;
@@ -3508,17 +3214,14 @@ export class Rig {
       const joint = (resolved.parts[part] as ResolvedPart).joint;
       const bone = skin.joints.indexOf(joint);
       if (bone < 0) {
-        return err(
-          modelingError(
-            'model-precondition',
-            "a bindAuto region's joints include the joints of the rigid parts it touches",
-            {
-              part: skin.name,
-              rigid: (resolved.parts[part] as ResolvedPart).name,
-              joint: (this._table[joint] as JointRecord).name,
-            },
-            'add that joint to the bindAuto joints',
-          ),
+        return failedPrecondition(
+          "a bindAuto region's joints include the joints of the rigid parts it touches",
+          {
+            part: skin.name,
+            rigid: (resolved.parts[part] as ResolvedPart).name,
+            joint: (this._table[joint] as JointRecord).name,
+          },
+          'add that joint to the bindAuto joints',
         );
       }
       pins.push(c, bone);
@@ -3526,7 +3229,7 @@ export class Rig {
     const o = skin.options;
     const request = {
       kind: 'skin.bind' as const,
-      inputs: [encodeSnapshot(compacted)],
+      inputs: [encodeCompactedSnapshot(compacted)],
       params: {
         bones,
         resolution: o.resolution ?? 64,
@@ -3546,8 +3249,11 @@ export class Rig {
     const job = runComputeJob(request, tsSkinBackend, context);
     if (!job.ok) {
       const cause = job.error;
-      return err(
-        modelingError(cause.code, cause.expected, { ...cause.detail, part: skin.name }, cause.hint),
+      return modelingFailure(
+        cause.code,
+        cause.expected,
+        { ...cause.detail, part: skin.name },
+        cause.hint,
       );
     }
     const [indexBytes, weightBytes] = job.value.outputs as [Uint8Array, Uint8Array];
@@ -3590,60 +3296,45 @@ export class Rig {
     if (!resolved.ok) return resolved;
     const tolerance = options.tolerance ?? 1e-4;
     if (!finite(tolerance) || tolerance < 0) {
-      return err(
-        modelingError('model-invalid-argument', 'a non-negative tolerance in meters', {
-          tolerance,
-        }),
-      );
+      return invalidArgument('a non-negative tolerance in meters', {
+        tolerance,
+      });
     }
     const names = new Set(resolved.value.map((p) => p.name));
     const contacts = new Map<string, number>();
     for (const c of [...this.designed, ...(options.contacts ?? [])]) {
       const [a, b] = c.parts;
       if (!names.has(a) || !names.has(b) || a === b) {
-        return err(
-          modelingError(
-            'model-invalid-argument',
-            'designed contacts name two different bound parts',
-            { parts: c.parts, known: [...names] },
-          ),
-        );
+        return invalidArgument('designed contacts name two different bound parts', {
+          parts: c.parts,
+          known: [...names],
+        });
       }
       if (c.kind !== undefined && c.kind !== 'seat' && c.kind !== 'fit') {
-        return err(
-          modelingError('model-invalid-argument', "a designed contact kind 'seat' | 'fit'", {
-            parts: c.parts,
-            kind: c.kind,
-          }),
-        );
+        return invalidArgument("a designed contact kind 'seat' | 'fit'", {
+          parts: c.parts,
+          kind: c.kind,
+        });
       }
       if (c.kind === 'fit' && c.tolerance !== undefined) {
-        return err(
-          modelingError(
-            'model-invalid-argument',
-            'a fit accepts no penetration',
-            { parts: c.parts, tolerance: c.tolerance },
-            "drop tolerance, or declare kind: 'seat' for a part sunk into another",
-          ),
+        return invalidArgument(
+          'a fit accepts no penetration',
+          { parts: c.parts, tolerance: c.tolerance },
+          "drop tolerance, or declare kind: 'seat' for a part sunk into another",
         );
       }
       const t = contactTolerance(c);
       if (!finite(t) || t < 0)
-        return err(
-          modelingError('model-invalid-argument', 'a non-negative contact tolerance', {
-            parts: c.parts,
-          }),
-        );
+        return invalidArgument('a non-negative contact tolerance', {
+          parts: c.parts,
+        });
       if (c.gap !== undefined) {
         const [lo, hi] = Array.isArray(c.gap) ? c.gap : [Number.NaN, Number.NaN];
         if (c.kind !== 'fit' || !finite(lo, hi) || lo < 0 || lo > (hi as number)) {
-          return err(
-            modelingError(
-              'model-invalid-argument',
-              "a fit's gap band [min, max] with 0 <= min <= max meters",
-              { parts: c.parts, kind: c.kind, gap: c.gap },
-              "declare the band on a kind: 'fit' contact",
-            ),
+          return invalidArgument(
+            "a fit's gap band [min, max] with 0 <= min <= max meters",
+            { parts: c.parts, kind: c.kind, gap: c.gap },
+            "declare the band on a kind: 'fit' contact",
           );
         }
       }
@@ -3678,45 +3369,118 @@ export class Rig {
     });
   }
 
-  /** Joint coordinates of a pose: radians for revolute and spherical axes, meters for prismatic. */
-  private coordinates(pose: PoseResult): Float64Array {
-    const q: number[] = [];
-    for (const [i, joint] of this._table.entries()) {
-      const value = (pose.joints[i] as JointPose).value;
-      if (joint.kind === 'revolute') q.push(((value as number) * Math.PI) / 180);
-      else if (joint.kind === 'prismatic') q.push(value as number);
-      else if (joint.kind === 'spherical') {
-        for (const axis of AXES) q.push((((value as Angles)[axis] ?? 0) * Math.PI) / 180);
-      }
-    }
-    return Float64Array.from(q);
-  }
-
-  /**
-   * Motion of two parts relative to each other between two samples. Every joint is
-   * monotone between samples (keys are samples); joints shared by both chains move them
-   * rigidly and drop out. Each other moving joint is reported in the part's rest frame
-   * at the first sample, with its turn and axis, or as prismatic travel.
-   */
-  private motionBounds(
-    parts: readonly ResolvedPart[],
-  ): (s0: ScanPose, s1: ScanPose, a: number, b: number) => readonly [MotionBound, MotionBound] {
+  /** Index of each joint's first slot in `coordinates`. */
+  private coordinateOffsets(): number[] {
     const offset: number[] = [];
     let n = 0;
     for (const joint of this._table) {
       offset.push(n);
       n += joint.kind === 'fixed' ? 0 : joint.kind === 'spherical' ? 3 : 1;
     }
-    const chains = parts.map((p) => {
-      const chain: number[] = [];
-      for (let j = p.joint; j >= 0; j = (this._table[j] as JointRecord).parent) chain.unshift(j);
-      return chain;
-    });
+    offset.push(n);
+    return offset;
+  }
+
+  /** Rates of the solved loop coordinates at a posed scan sample (none without solved joints). */
+  private loopRates(
+    named: Pose,
+    posed: PoseResult,
+    offset: readonly number[],
+  ): LoopRates | undefined {
+    if (this.closures.length === 0) return undefined;
+    const values = posed.joints.map((j) => j.value);
+    const loop = this.loopJoints();
+    const given = (j: number) => Object.hasOwn(named, (this._table[j] as JointRecord).name);
+    const coords = this.coordinatesOf(loop.filter((j) => !given(j)));
+    if (coords.length === 0) return undefined;
+    const driverCoords = this.coordinatesOf(loop.filter(given));
+    const tangent = this.loopTangent(
+      values,
+      coords,
+      driverCoords,
+      driverCoords.map((c) => this.coordinate(values, c)),
+      coords.map((c) => this.coordinate(values, c)),
+    );
+    const slot = (c: { joint: number; axis?: Axis }) =>
+      (offset[c.joint] as number) + (c.axis === undefined ? 0 : AXES.indexOf(c.axis));
+    return {
+      drivers: driverCoords.map(slot),
+      scale: driverCoords.map((c) =>
+        (this._table[c.joint] as JointRecord).kind === 'prismatic' ? 0.1 : 1,
+      ),
+      rows: new Map(coords.map((c, k) => [slot(c), tangent[k] as number[]])),
+    };
+  }
+
+  /** Joint coordinates of a pose: radians for revolute and spherical axes, meters for prismatic. */
+  private coordinates(pose: PoseResult, offsets: readonly number[]): Float64Array {
+    const q = new Float64Array(offsets[this._table.length] as number);
+    for (const [i, joint] of this._table.entries()) {
+      const value = (pose.joints[i] as JointPose).value;
+      let slot = offsets[i] as number;
+      if (joint.kind === 'revolute') q[slot] = ((value as number) * Math.PI) / 180;
+      else if (joint.kind === 'prismatic') q[slot] = value as number;
+      else if (joint.kind === 'spherical') {
+        for (const axis of AXES) q[slot++] = (((value as Angles)[axis] ?? 0) * Math.PI) / 180;
+      }
+    }
+    return q;
+  }
+
+  /**
+   * Motion of two parts relative to each other between two samples. Path joints are
+   * monotone between samples (keys are samples, and every interpolation is monotone), so
+   * their change bounds their travel; a spherical joint's summed Euler changes bound its
+   * turn. A solved loop coordinate can reverse inside the interval: its travel is bounded
+   * by its rate along the drivers (the loop tangent) at both ends, times the driver step,
+   * when the two rates and the change agree with a rate that varies linearly over the
+   * interval; otherwise (rates that disagree, a driver step longer than a continuation
+   * step) the bound is unknown and the interval is split. Mimic followers scale their
+   * root's bound. Joints shared by both chains move them rigidly and drop out. Each other
+   * moving joint is reported in the part's rest frame at the first sample, with its turn
+   * and axis, or as prismatic travel.
+   */
+  private motionBounds(
+    parts: readonly ResolvedPart[],
+    rates: WeakMap<Float64Array, LoopRates>,
+    chains = this.partChains(parts),
+    offset = this.coordinateOffsets(),
+  ): (s0: ScanPose, s1: ScanPose, a: number, b: number) => readonly [MotionBound, MotionBound] {
     return (s0, s1, a, b) => {
       const ca = chains[a] as number[];
       const cb = chains[b] as number[];
-      let common = 0;
-      while (common < ca.length && common < cb.length && ca[common] === cb[common]) common++;
+      const common = sharedJointCount(ca, cb);
+      const r0 = rates.get(s0.q);
+      const r1 = rates.get(s1.q);
+      const step = (i: number) => (s1.q[i] as number) - (s0.q[i] as number);
+      // Travel of coordinate slot i over the interval.
+      const travel = (i: number): number => {
+        const row0 = r0?.rows.get(i);
+        const row1 = r1?.rows.get(i);
+        if (row0 === undefined && row1 === undefined) return Math.abs(step(i));
+        if (r0 === undefined || r1 === undefined || row0 === undefined || row1 === undefined) {
+          return Infinity;
+        }
+        const drivers = r0.drivers;
+        if (drivers.length !== r1.drivers.length || drivers.some((k, n) => k !== r1.drivers[n])) {
+          return Infinity;
+        }
+        const dd = drivers.map(step);
+        if (dd.some((v, n) => Math.abs(v) / (r0.scale[n] as number) > CONTINUATION_STEP)) {
+          return Infinity;
+        }
+        const rate0 = row0.reduce((sum, g, n) => sum + g * (dd[n] as number), 0);
+        const rate1 = row1.reduce((sum, g, n) => sum + g * (dd[n] as number), 0);
+        const change = step(i);
+        const peak = Math.max(Math.abs(rate0), Math.abs(rate1));
+        if (
+          Math.abs(change - (rate0 + rate1) / 2) >
+          RATE_AGREEMENT * Math.max(peak, Math.abs(change)) + 1e-12
+        ) {
+          return Infinity;
+        }
+        return Math.max(Math.abs(change), RATE_SAFETY * peak);
+      };
       const bound = (chain: readonly number[], part: number): MotionBound => {
         let linear = 0;
         const turns: JointTurn[] = [];
@@ -3725,10 +3489,12 @@ export class Rig {
           const j = chain[k] as number;
           const joint = this._table[j] as JointRecord;
           const o = offset[j] as number;
-          const dims = joint.kind === 'spherical' ? 3 : joint.kind === 'fixed' ? 0 : 1;
           let change = 0;
-          for (let d = 0; d < dims; d++) {
-            change += Math.abs((s1.q[o + d] as number) - (s0.q[o + d] as number));
+          const link = joint.mimic;
+          if (link !== undefined && (r0?.rows.has(offset[link.root] as number) ?? false)) {
+            change = Math.abs(link.rootRatio) * travel(offset[link.root] as number);
+          } else {
+            for (let d = o; d < (offset[j + 1] as number); d++) change += travel(d);
           }
           if (change === 0) continue;
           if (joint.kind === 'prismatic') {
@@ -3761,6 +3527,14 @@ export class Rig {
    * all at rest gets the exact identity (coincident seams of split skins stay exact).
    */
   placement(parts: readonly ResolvedPart[], pose: PoseResult): Placement {
+    return this.placeAlong(parts, pose, this.partChains(parts));
+  }
+
+  private placeAlong(
+    parts: readonly ResolvedPart[],
+    pose: PoseResult,
+    chains: readonly number[][],
+  ): Placement {
     const deltas = this.deltas(parts, pose);
     const moving = this._table.map((joint, i) => {
       const value = (pose.joints[i] as JointPose).value;
@@ -3771,20 +3545,21 @@ export class Rig {
     const local = this._table.map((joint, i) =>
       multiply(joint.restLocal, motion(joint, (pose.joints[i] as JointPose).value)),
     );
-    const chains = parts.map((p) => {
-      const chain: number[] = [];
-      for (let j = p.joint; j >= 0; j = (this._table[j] as JointRecord).parent) chain.unshift(j);
-      return chain;
-    });
-    const below = (chain: readonly number[], from: number): Affine =>
-      chain.slice(from).reduce<Affine>((m, j) => multiply(m, local[j] as Affine), IDENTITY);
+    const below = (chain: readonly number[], from: number): Affine => {
+      let m = IDENTITY;
+      for (let k = from; k < chain.length; k++)
+        m = multiply(m, local[chain[k] as number] as Affine);
+      return m;
+    };
+    const still = (chain: readonly number[], from: number): boolean => {
+      for (let k = from; k < chain.length; k++) if (moving[chain[k] as number]) return false;
+      return true;
+    };
     const relative = (a: number, b: number): Affine => {
       const ca = chains[a] as number[];
       const cb = chains[b] as number[];
-      let common = 0;
-      while (common < ca.length && common < cb.length && ca[common] === cb[common]) common++;
-      const still = (chain: readonly number[]) => chain.slice(common).every((j) => !moving[j]);
-      if (still(ca) && still(cb)) return IDENTITY;
+      const common = sharedJointCount(ca, cb);
+      if (still(ca, common) && still(cb, common)) return IDENTITY;
       const ja = (this._table[(parts[a] as ResolvedPart).joint] as JointRecord).restWorld;
       const jb = (this._table[(parts[b] as ResolvedPart).joint] as JointRecord).restWorld;
       return multiply(
@@ -3809,10 +3584,8 @@ export class Rig {
   ): Result<{ mesh: EditMesh; pose: PoseResult }, ModelingError> {
     const all = this.resolveAll();
     if (!all.ok) return all;
-    const resolved = { ok: true, value: all.value.parts } as const;
     const posed = this.pose(pose, options);
     if (!posed.ok) return posed;
-    const deltas = this.deltas(resolved.value, posed.value);
     const mesh = this.source.editMesh.clone();
     const done = new Set<number>();
     const jointDelta = this._table.map((joint, j) =>
@@ -3838,8 +3611,8 @@ export class Rig {
         mesh.setPosition(v, ...out);
       }
     }
-    for (const [i, part] of resolved.value.entries()) {
-      const m = deltas[i] as Affine;
+    for (const part of all.value.parts) {
+      const m = jointDelta[part.joint] as Affine;
       for (const f of part.faces) {
         for (const v of mesh.faceVertices(f)) {
           if (done.has(v)) continue;
@@ -3851,7 +3624,6 @@ export class Rig {
     return ok({ mesh, pose: posed.value });
   }
 
-  /** The part's faces alone, with positions mapped by `m`. */
   /** The part's faces alone (attributes, corners, edge intent), with positions mapped by `m`. */
   partMesh(source: EditMesh, part: ResolvedPart, m: Affine): EditMesh {
     // compact() puts the extracted faces in canonical order, as for the whole session.
@@ -3887,8 +3659,8 @@ export class Rig {
         if (c >= 0) blended.set(c, { weights: weights.value, row: r });
       }
     }
-    for (let t = 0; t < exported.value.triangleFace.length; t++) {
-      const joint = jointOfFace[exported.value.triangleFace[t] as number] as number;
+    for (let t = 0; t < exported.value.sidecar.triangleFace.length; t++) {
+      const joint = jointOfFace[exported.value.sidecar.triangleFace[t] as number] as number;
       for (let k = 0; k < 3; k++) {
         const v = indices[t * 3 + k] as number;
         if (joint >= 0) {
@@ -3896,7 +3668,7 @@ export class Rig {
           skinWeight[v * 4] = 1;
           continue;
         }
-        const corner = exported.value.vertexCorner[v] as number;
+        const corner = exported.value.sidecar.vertexCorner[v] as number;
         const owner = blended.get(compacted.hVert[corner] as number);
         if (owner === undefined) continue;
         const base = owner.row * SKIN_INFLUENCES;
@@ -3911,33 +3683,21 @@ export class Rig {
     const clips = options.clips;
     if (clips === undefined) return ok(null);
     if (options.path !== undefined) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'either path or clips, not both',
-          { clips: clips.map((c) => c.name) },
-          'move the path into a clips entry',
-        ),
+      return invalidArgument(
+        'either path or clips, not both',
+        { clips: clips.map((c) => c.name) },
+        'move the path into a clips entry',
       );
     }
     const seen = new Set<string>();
     for (const spec of clips) {
       if (typeof spec.name !== 'string' || !KEY.test(spec.name)) {
-        return err(
-          modelingError('model-invalid-argument', 'a lowercase source key segment as clip name', {
-            name: spec.name,
-          }),
-        );
+        return invalidArgument('a lowercase source key segment as clip name', {
+          name: spec.name,
+        });
       }
       if (seen.has(spec.name)) {
-        return err(
-          modelingError(
-            'model-invalid-argument',
-            'unique clip names',
-            { name: spec.name },
-            'rename one of the clips',
-          ),
-        );
+        return invalidArgument('unique clip names', { name: spec.name }, 'rename one of the clips');
       }
       seen.add(spec.name);
     }
@@ -3951,12 +3711,10 @@ export class Rig {
     target: (j: JointRecord) => string,
   ): Result<{ clip: AnimationClip; frames: number }, ModelingError> {
     if (!finite(duration, rate) || duration <= 0 || rate <= 0) {
-      return err(
-        modelingError('model-invalid-argument', 'a positive clip duration and frame rate', {
-          duration,
-          frameRate: rate,
-        }),
-      );
+      return invalidArgument('a positive clip duration and frame rate', {
+        duration,
+        frameRate: rate,
+      });
     }
     const frames = Math.max(2, Math.ceil(duration * rate) + 1);
     const input = new Float32Array(frames);
@@ -4029,11 +3787,9 @@ function withSkin(
     materialSlots: mesh.materialSlots,
   }).build();
   if (!built.ok) {
-    return err(
-      modelingError('model-degenerate', 'the skinned buffers form a valid MeshAsset', {
-        cause: built.error.code,
-      }),
-    );
+    return degenerateGeometry('the skinned buffers form a valid MeshAsset', {
+      cause: built.error.code,
+    });
   }
   return ok(built.value);
 }

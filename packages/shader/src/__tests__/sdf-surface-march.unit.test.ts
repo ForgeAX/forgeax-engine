@@ -20,7 +20,7 @@ it('composes the march foundation without an exact triangle CFG', () => {
   requireMarchFoundation(SDF_SURFACE_MARCH_FOUNDATION_WGSL);
 });
 
-// Lock composition after interval refinement, authored opacity and near-first traversal.
+// Lock the exact interval kernels, affine ray evaluation and near-first traversal.
 it('retains the current exact query and trace composition', () => {
   const entries = {
     SDF_SURFACE_INTERSECTION_WGSL,
@@ -29,9 +29,9 @@ it('retains the current exact query and trace composition', () => {
   };
   const expected = {
     SDF_SURFACE_INTERSECTION_WGSL:
-      'e45f25518906fdc66ae2e1255b1b57c08dd1bdf9bb32f54abacc7fb798e6a769',
-    SDF_SURFACE_LOCAL_RAY_WGSL: 'eb491ee0ec9e634aa04a994f5eef0a6578becdd2a7520dd68b4c927661de7dbd',
-    SDF_SURFACE_TRACE_WGSL: 'b16e1ae23467776679ba812051f13add917492f6045c0629ecd101033c18bd0f',
+      '579b81a65cd774c7705f19a7aaa24052849407b19520d1a2cd2d8e2a70c95a14',
+    SDF_SURFACE_LOCAL_RAY_WGSL: 'ec26e92b23881509d884a6cf9cc81355d247415cf4f7aa89530a6a89e007789e',
+    SDF_SURFACE_TRACE_WGSL: 'd06671af6978c31206be6d3ec8dde371a10ebf7a0bc917d8e1ddce9523029f26',
   };
   const actual = Object.fromEntries(
     Object.entries(entries).map(([name, source]) => [

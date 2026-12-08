@@ -1,4 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { rustUvOrientation2d } from '@forgeax/modeling-kernel';
 import { maxOf, minOf } from './arrays';
 import {
   type ComputeBackend,
@@ -11,18 +12,41 @@ import {
   type UvPinRule,
 } from './compute/job';
 import { tsUvBackend } from './compute/uv-backend';
-import { decodeCornerUvs, orientation } from './compute/uv-ts';
+import { type PartList, partDensities, partList } from './compute/uv-parts';
+import { decodeCornerUvs, measureUv } from './compute/uv-ts';
 import { cos } from './dmath';
-import { type ModelingError, modelingError } from './errors';
-import { UnionFind } from './finish';
-import { decodeSnapshot, encodeSnapshot } from './fxem';
-import { cross, dot, length, newell, normalize, sub, type Tuple3, triangulateLoop } from './geom';
+import {
+  degenerateGeometry,
+  failedPrecondition,
+  invalidArgument,
+  type ModelingError,
+  modelingFailure,
+} from './errors';
+import { localFaceTriangles } from './face-triangles';
+import { isRespectSharp, type NormalMode, shadingHard } from './finish';
+import { encodeCompactedSnapshot } from './fxem';
+import {
+  cross,
+  dot,
+  faceArea,
+  faceNewell,
+  faceNormal,
+  length,
+  normalize,
+  sub,
+  type Tuple3,
+} from './geom';
 import { EDGE_SEAM, EDGE_SHARP, type EditMesh, NONE } from './mesh';
+import { kernelErrorToModelingError } from './mesh-store-rust';
+import { edgeConnectedFaces, faceVertexSet, joinedCornerEdge } from './mesh-topology';
+import { mirrorPairs } from './mirror-pairing';
 import type { Model } from './model';
+import { definedProps, jobRunOptions, pickDefined } from './model-helpers';
 import type { OpDiagnostic, RoleCounts } from './ops';
 import { orient2d } from './predicates';
 import type { EdgeSelector } from './selectors';
 import type { TrimRegion } from './trim';
+import { uvOverlapPairs } from './uv-overlap';
 
 export type UvChannel = 'uv0' | 'uv1';
 
@@ -85,6 +109,9 @@ export function paddingTexels(padding: UvPadding): number {
   return Number.isInteger(k) && k >= 0 && k <= 10 ? 1 << (k + 1) : Number.NaN;
 }
 
+const byTag = ([a]: readonly [string, unknown], [b]: readonly [string, unknown]) =>
+  a < b ? -1 : a > b ? 1 : 0;
+
 export interface PackOptions {
   /** Square atlas size in texels; padding and the texel density metric refer to it. */
   readonly resolution: number;
@@ -98,6 +125,14 @@ export interface PackOptions {
    * (default true); `{ step: 45 }` also tries eighth turns (raster only).
    */
   readonly rotate?: boolean | { readonly step: 90 | 45 };
+  /**
+   * Island orientation when `rotate` is on. `'straight'` (default): the dominant boundary direction on
+   * an axis when enough of the boundary agrees, else the minimal rectangle. `'minimal'`: the minimal
+   * rectangle only. `'worldUp'`: world +Y projected onto the island points to +v (the area-weighted mean
+   * over its faces; wood grain, brushed metal) and no island is turned afterwards, so the pack only
+   * translates them; an island whose mean projection is under 0.2 of unit (a floor) keeps `'straight'`.
+   */
+  readonly orient?: 'minimal' | 'straight' | 'worldUp';
   /** Scale islands to their 3D area before packing, for one texel density (default true). */
   readonly normalize?: boolean;
   /**
@@ -106,13 +141,79 @@ export interface PackOptions {
    * concave parts of large ones.
    */
   readonly method?: 'skyline' | 'raster';
-  /** Congruent islands (same triangles, same shape up to quarter turns) share one placement and identical UVs. */
-  readonly stack?: boolean;
+  /**
+   * Congruent islands (same triangles, same shape up to quarter turns) share one placement and identical UVs.
+   * `'mirrored'` also stacks the island of every `FACE_MIRRORED` copy onto the island of the faces it reflects
+   * (`mirror` makes them; paired by position), each paired vertex taking its partner's UV: the copy's triangles
+   * come out inverted, which is the mirror image. Copies without a partner keep their own texels and are counted
+   * in `unpaired`; pairs whose material or tags differ are warned about. Plan with `uv.plan({ mirror: 'mirrored' })` so both halves are cut alike.
+   */
+  readonly stack?: boolean | 'mirrored';
+  /**
+   * Round every island's bounding rectangle to whole texels, so axis-aligned island edges sit
+   * on pixel boundaries (an island that would stretch more than 6% on an axis is only
+   * translated). Use it with a small atlas, where texel-exact trim-sheet edges matter.
+   */
+  readonly snap?: boolean;
+  /**
+   * Regular layout (raster only): face tags naming the parts. Islands whose faces mostly carry
+   * one tag share one rectangular atlas region; regions split the atlas by guillotine cuts
+   * proportional to their islands' area, largest part first, so a part reads as one block.
+   */
+  readonly groups?: readonly string[];
+  /**
+   * With `groups`: 'tight' also tries, per cut, the smallest region that holds the first side
+   * (binary search; about 7x slower, spends at most half of the work budget left when it starts
+   * and then falls back to the proportional layout, so the result can depend on `budget`). Default 'proportional'.
+   */
+  readonly fill?: 'proportional' | 'tight';
+  /**
+   * Several atlases in one call (raster only; at most 64): tile `t` is the unit cell
+   * `(t mod across, floor(t / across))` of the channel, so `floor(uv)` names the tile (an S1
+   * material zone when the tile is a zone). `by: 'group'` packs each `groups` entry into its own
+   * tile (tile = its index in `groups`); `by: 'zone'` places each `groups` tag in the cell
+   * `zones[tag]` (every part needs a cell; `validate({ surface: { zones } })` then passes);
+   * `by: 'fit'` fills tile 0 first, in priority then size order, and spills the rest to the next
+   * tiles (one sub-atlas per tile when `groups` is given). A part that does not fit a tile fails
+   * `model-precondition` with `detail.tile` and `detail.achievable`. `down` defaults to the rows
+   * the parts need (`fit`: 1). Stacked islands must stay inside their leader's tile.
+   */
+  readonly tiles?: {
+    readonly across: number;
+    readonly down?: number;
+    readonly by: 'group' | 'zone' | 'fit';
+    readonly zones?: Readonly<Record<string, readonly [number, number]>>;
+  };
+  /**
+   * Face tag -> priority (raster only). An island whose faces mostly carry the tag is placed before
+   * lower priorities, and with a `density.target` and tolerance the highest priority keeps the target
+   * density while the others may drop to its floor. Unlisted islands rank 0; equal priority keeps
+   * the area order. Absent: byte-identical to a pack without it.
+   */
+  readonly priority?: Readonly<Record<string, number>>;
   /**
    * Pack at `target` texels per meter instead of the largest scale that fits; the scale
-   * may drop to target x (1 - tolerance) (default 0) before `model-precondition`.
+   * may drop to target x (1 - tolerance) (default 0) before `model-precondition`, which
+   * names the density that does fit (`achievable`). Without `target` the base density is the
+   * largest that fits. With `normalize: false`, `target` is the mean density of the layout.
+   * `parts` (needs `normalize`): face tag -> multiplier above 0, so an island whose faces mostly
+   * carry the tag (the first of the sorted tags on a tie) is packed at multiplier x the base
+   * density (1 = base; 2 = twice the texels per meter); the packed base is then the one common
+   * scale that fits. `validate({ texelDensity: { parts } })` checks the same table.
    */
-  readonly density?: { readonly target: number; readonly tolerance?: number };
+  readonly density?: {
+    readonly target?: number;
+    readonly tolerance?: number;
+    readonly parts?: Readonly<Record<string, number>>;
+  };
+  /**
+   * Passes (integer 0 to 8, default 0 = off) that repair UV overlap left by the layout: triangle
+   * pairs of different faces that overlap in the packed channel (the exact `validate` predicate)
+   * have every edge of their faces cut, those faces are flattened on their own and the atlas is
+   * packed again. No seam flag is written; the info diagnostic reports `overlaps` left and
+   * `overlapPasses` used. Overlap with faces of `with` sessions is not seen.
+   */
+  readonly resolveOverlaps?: number;
   /**
    * Other sessions sharing the atlas: their islands (every face) are packed too,
    * and only this session's UVs are written. Pass the same list to each session, this
@@ -131,8 +232,11 @@ export interface AutoUvOptions {
   readonly maxDistortion?: number;
   /** Largest angle in degrees between the average normals of two merging charts (default 45). */
   readonly maxNormalDeviation?: number;
-  /** Sharp edges are hard chart boundaries and seams (default true); marked seams always are. */
-  readonly respectSharp?: boolean;
+  /**
+   * Hard edges are chart boundaries and seams (default true): `true` takes edges flagged sharp, a
+   * `NormalMode` the edges its shading hardens (`edgeKinds` hard); marked seams always are.
+   */
+  readonly respectSharp?: boolean | NormalMode;
   /** Per-chart flattening (default 'lscm'). */
   readonly method?: UnwrapMethod;
   /** `'slim'`: SLIM-refine every chart after the flattening, behind the `UnwrapOptions.refine` gate (default off). */
@@ -142,7 +246,7 @@ export interface AutoUvOptions {
   /** Texels between charts in the pack, or `{ mips: k }` (see `PackOptions.padding`). */
   readonly padding: UvPadding;
   /** The uv.pack options of the same names; absent ones keep their uv.pack defaults. */
-  readonly pack?: Pick<PackOptions, 'method' | 'rotate' | 'stack' | 'density'>;
+  readonly pack?: Pick<PackOptions, 'method' | 'rotate' | 'orient' | 'stack' | 'snap' | 'density'>;
   readonly channel?: UvChannel;
   readonly compute?: ComputePolicy;
   readonly budget?: number;
@@ -164,17 +268,13 @@ export interface UvContext {
 function jobMesh(
   mesh: EditMesh,
   faces: readonly number[],
-  prepare: (copy: EditMesh) => void,
-): Result<{ bytes: Uint8Array; job: EditMesh; corner: Map<number, number> }, ModelingError> {
-  const copy = mesh.clone();
-  const keep = new Set(faces);
-  for (const f of copy.faces()) if (!keep.has(f)) copy.removeFace(f);
-  prepare(copy);
-  const { mesh: canonical, faceMap, vertexMap } = copy.compact();
-  const bytes = encodeSnapshot(canonical);
-  const decoded = decodeSnapshot(bytes);
-  if (!decoded.ok) return decoded;
-  const job = decoded.value;
+  channel?: UvChannel,
+  edgeFlags?: (edge: number) => number,
+): { bytes: Uint8Array; job: EditMesh; corner: Map<number, number> } {
+  const compacted = mesh._compactFaces(faces, false);
+  const { mesh: job, faceMap, vertexMap } = compacted;
+  const inputUv = channel === undefined ? undefined : mesh.channels.get(channel);
+  const outputUv = inputUv !== undefined && job.faceCount !== 0 ? job.channel('uv0') : undefined;
   const corner = new Map<number, number>();
   for (const f of faces) {
     const halves = mesh.faceHalves(f);
@@ -182,10 +282,20 @@ function jobMesh(
     const first = vertexMap[mesh.hVert[halves[0] as number] as number] as number;
     const offset = target.findIndex((h) => job.hVert[h] === first);
     for (const [i, h] of halves.entries()) {
-      corner.set(h, target[(i + offset) % target.length] as number);
+      const to = target[(i + offset) % target.length] as number;
+      corner.set(h, to);
+      if (edgeFlags !== undefined && ((to & 1) === 0 || job.hFace[to ^ 1] === NONE)) {
+        job.eFlags[to >> 1] = edgeFlags(h >> 1);
+      }
+      if (inputUv !== undefined && outputUv !== undefined && inputUv.set[h] !== 0) {
+        const from = h * inputUv.dim;
+        outputUv.values[to * 2] = inputUv.values[from] as number;
+        outputUv.values[to * 2 + 1] = inputUv.values[from + 1] as number;
+        outputUv.set[to] = 1;
+      }
     }
   }
-  return ok({ bytes, job, corner });
+  return { bytes: encodeCompactedSnapshot(compacted), job, corner };
 }
 
 function runJob<K extends ComputeJobKind>(
@@ -195,15 +305,55 @@ function runJob<K extends ComputeJobKind>(
   context: UvContext,
   options: { readonly compute?: ComputePolicy; readonly budget?: number },
 ): Result<ComputeJobResult<K>, ModelingError> {
-  const budget = options.budget ?? context.budget;
   const inputs = bytes instanceof Uint8Array ? [bytes] : [...bytes];
-  return runComputeJob({ kind, inputs, params }, tsUvBackend, {
-    policy: options.compute ?? context.policy,
-    ...(context.native === undefined ? {} : { native: context.native }),
-    ...(context.signal === undefined ? {} : { signal: context.signal }),
-    ...(budget === undefined ? {} : { budget }),
-  });
+  return runComputeJob({ kind, inputs, params }, tsUvBackend, jobRunOptions(context, options));
 }
+
+function checkResolutionPadding(options: {
+  readonly resolution: number;
+  readonly padding: UvPadding;
+}): Result<undefined, ModelingError> {
+  if (!Number.isFinite(options.resolution)) {
+    return invalidArgument('resolution is a finite number', { resolution: options.resolution });
+  }
+  if (!Number.isFinite(paddingTexels(options.padding))) {
+    return invalidArgument(
+      'padding is a finite number of texels or { mips: k } with k an integer in [0, 10]',
+      { padding: options.padding },
+    );
+  }
+  return ok(undefined);
+}
+
+function requireFaceUvs(
+  mesh: EditMesh,
+  faces: readonly number[],
+  channel: UvChannel,
+  subject: string,
+  hint: string,
+): Result<undefined, ModelingError> {
+  const missing = faces.find((f) =>
+    mesh.faceHalves(f).some((h) => mesh.corner(channel, h) === undefined),
+  );
+  if (missing !== undefined) {
+    return failedPrecondition(`every ${subject} has ${channel}`, { face: missing, channel }, hint);
+  }
+  return ok(undefined);
+}
+
+function writeJobUvs(
+  mesh: EditMesh,
+  job: EditMesh,
+  corner: ReadonlyMap<number, number>,
+  bytes: Uint8Array,
+  channel: UvChannel,
+): Map<number, number[]> {
+  const values = decodeCornerUvs(job, bytes);
+  for (const [h, target] of corner) mesh.setCorner(channel, h, values.get(target) as number[]);
+  return values;
+}
+
+const UV_FORWARD_KEYS = ['channel', 'compute', 'budget'] as const;
 
 /**
  * Soft effect assertion of every uv.* operation: faces whose UV triangles have zero
@@ -216,12 +366,14 @@ function checkWritten(
   op: string,
   diagnostics: OpDiagnostic[],
   mirrored: ReadonlySet<number> = new Set(),
-): void {
+  reflected: ReadonlySet<number> = new Set(),
+): number[] {
   let flat = 0;
   let flipped = 0;
+  const reflectedInverted: number[] = [];
   for (const f of faces) {
     const halves = mesh.faceHalves(f);
-    const indices = triangulateLoop(halves.map((h) => mesh.position(mesh.hVert[h] as number)));
+    const indices = localFaceTriangles(mesh, halves, 'half-edge');
     if (indices === undefined) continue;
     let zero = false;
     let inverted = false;
@@ -241,7 +393,9 @@ function checkWritten(
       if (turn < 0) inverted = true;
     }
     if (zero) flat++;
-    if (inverted !== mirrored.has(f)) flipped++;
+    if (reflected.has(f)) {
+      if (inverted) reflectedInverted.push(f);
+    } else if (inverted !== mirrored.has(f)) flipped++;
   }
   if (flat > 0 || flipped > 0) {
     diagnostics.push({
@@ -250,6 +404,7 @@ function checkWritten(
       detail: { zeroArea: flat, flipped },
     });
   }
+  return reflectedInverted;
 }
 
 function summary(report: ComputeJobResult['report']) {
@@ -289,71 +444,59 @@ export function unwrapUv(
 ): Result<RoleCounts, ModelingError> {
   const method = options.method ?? 'lscm';
   if (method !== 'lscm' && method !== 'expmap' && method !== 'rectify') {
-    return err(
-      modelingError('model-invalid-argument', "method is 'lscm', 'expmap' or 'rectify'", {
-        method,
-      }),
-    );
+    return invalidArgument("method is 'lscm', 'expmap' or 'rectify'", {
+      method,
+    });
   }
   if (options.refine !== undefined && options.refine !== 'slim') {
-    return err(
-      modelingError('model-invalid-argument', "refine is 'slim' when given", {
-        refine: options.refine,
-      }),
-    );
+    return invalidArgument("refine is 'slim' when given", {
+      refine: options.refine,
+    });
   }
   const pins = options.pins ?? 'boundary';
   if (pins !== 'boundary' && pins !== 'extent') {
-    return err(modelingError('model-invalid-argument', "pins is 'boundary' or 'extent'", { pins }));
+    return invalidArgument("pins is 'boundary' or 'extent'", { pins });
   }
   const channel = options.channel ?? 'uv0';
   const seams = options.seams ?? 'marked';
   const extra = new Set(seamEdges);
-  const prepared = jobMesh(mesh, faces, (copy) => {
-    copy.channels.clear();
-    for (const e of copy.edges()) {
-      const flags = copy.eFlags[e] as number;
-      const cut =
-        (flags & EDGE_SEAM) !== 0 ||
-        (seams === 'sharp' && (flags & EDGE_SHARP) !== 0) ||
-        extra.has(e);
-      copy.eFlags[e] = cut ? EDGE_SEAM : 0;
-    }
-  });
-  if (!prepared.ok) return prepared;
-  const { bytes, job, corner } = prepared.value;
+  const hardFlags = seams === 'sharp' ? EDGE_SHARP | EDGE_SEAM : EDGE_SEAM;
+  const { bytes, job, corner } = jobMesh(mesh, faces, undefined, (edge) =>
+    ((mesh.eFlags[edge] as number) & hardFlags) !== 0 || extra.has(edge) ? EDGE_SEAM : 0,
+  );
   const result = runJob(
     'uv.unwrap',
     bytes,
-    {
+    definedProps({
       method,
       pins,
       tolerance: options.tolerance ?? 1e-9,
-      ...(options.maxIterations === undefined ? {} : { maxIterations: options.maxIterations }),
-      ...(start === undefined ? {} : { start }),
-      ...(options.refine === undefined ? {} : { refine: options.refine }),
-    },
+      maxIterations: options.maxIterations,
+      start,
+      refine: options.refine,
+    }),
     context,
     options,
   );
   if (!result.ok) return result;
-  const values = decodeCornerUvs(job, result.value.outputs[0] as Uint8Array);
-  for (const [h, target] of corner) mesh.setCorner(channel, h, values.get(target) as number[]);
+  writeJobUvs(mesh, job, corner, result.value.outputs[0] as Uint8Array, channel);
   checkWritten(mesh, faces, channel, 'uv.unwrap', diagnostics);
   const islands = result.value.provenance.islands;
   const sessionFace = new Map<number, number>();
   for (const [h, target] of corner) {
-    const f = mesh.hFace[h] as number;
     const g = job.hFace[target] as number;
-    if (!sessionFace.has(g)) sessionFace.set(g, f);
+    if (!sessionFace.has(g)) sessionFace.set(g, mesh.hFace[h] as number);
   }
   const firstFace = new Map<number, number>();
   for (const [g, island] of result.value.provenance.faceIsland.entries()) {
     if (!firstFace.has(island)) firstFace.set(island, sessionFace.get(g) as number);
   }
-  const distorted = islands
-    .map((island, index) => ({ index, face: firstFace.get(index) as number, island }))
-    .filter(({ island }) => island.areaDistortion >= DISTORTION_WARN);
+  const indexed = islands.map((island, index) => ({
+    index,
+    face: firstFace.get(index) as number,
+    island,
+  }));
+  const distorted = indexed.filter(({ island }) => island.areaDistortion >= DISTORTION_WARN);
   if (distorted.length > 0) {
     diagnostics.push({
       severity: 'warn',
@@ -370,9 +513,7 @@ export function unwrapUv(
     });
   }
   if (method === 'rectify') {
-    const bent = islands
-      .map((island, index) => ({ index, face: firstFace.get(index) as number, island }))
-      .filter(({ island }) => island.areaDistortion >= RECTIFY_WARN);
+    const bent = indexed.filter(({ island }) => island.areaDistortion >= RECTIFY_WARN);
     if (bent.length > 0) {
       diagnostics.push({
         severity: 'warn',
@@ -389,16 +530,16 @@ export function unwrapUv(
   }
   const metrics = result.value.report.metrics;
   if (options.refine !== undefined) {
-    const overlapping = islands.filter((island) => (island.overlaps ?? 0) > 0);
+    const overlapping = indexed.filter(({ island }) => (island.overlaps ?? 0) > 0);
     if (overlapping.length > 0) {
       diagnostics.push({
         severity: 'warn',
         message: `uv.unwrap (slim): ${metrics.overlaps as number} triangle pair(s) overlap in UV inside ${overlapping.length} island(s); refinement keeps a layout only when it overlaps no more than its start, so add seams that cut these islands open`,
         detail: {
           overlaps: metrics.overlaps as number,
-          islands: overlapping.slice(0, ISLAND_DETAIL_LIMIT).map((island) => ({
-            island: islands.indexOf(island),
-            face: firstFace.get(islands.indexOf(island)) as number,
+          islands: overlapping.slice(0, ISLAND_DETAIL_LIMIT).map(({ index, face, island }) => ({
+            island: index,
+            face,
             faces: island.faces,
             overlaps: island.overlaps as number,
           })),
@@ -429,47 +570,92 @@ export function packUv(
   context: UvContext,
   diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
-  const channel = options.channel ?? 'uv0';
-  for (const name of ['resolution', 'padding'] as const) {
-    const value = name === 'padding' ? paddingTexels(options.padding) : options.resolution;
-    if (!Number.isFinite(value)) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          name === 'padding'
-            ? 'padding is a finite number of texels or { mips: k } with k an integer in [0, 10]'
-            : `${name} is a finite number`,
-          { [name]: options[name] },
-        ),
-      );
-    }
-  }
-  for (const f of faces) {
-    const h = mesh.faceHalves(f).find((half) => mesh.corner(channel, half) === undefined);
-    if (h !== undefined) {
-      return err(
-        modelingError(
-          'model-precondition',
-          `every packed face has ${channel}`,
-          { face: f, channel },
-          'unwrap (m.uv.unwrap) or project (m.uv.project) these faces before packing',
-        ),
-      );
-    }
-  }
-  const prepare = (source: EditMesh, ids: readonly number[]) =>
-    jobMesh(source, ids, (copy) => {
-      const values = new Map<number, Float32Array>();
-      for (const f of copy.faces()) {
-        for (const h of copy.faceHalves(f)) values.set(h, copy.corner(channel, h) as Float32Array);
-      }
-      copy.channels.clear();
-      for (const [h, v] of values) copy.setCorner('uv0', h, v);
-      for (const e of copy.edges()) copy.eFlags[e] = 0;
+  const passes = options.resolveOverlaps ?? 0;
+  if (!Number.isInteger(passes) || passes < 0 || passes > MAX_OVERLAP_PASSES) {
+    return invalidArgument(`resolveOverlaps is an integer in [0, ${MAX_OVERLAP_PASSES}]`, {
+      resolveOverlaps: options.resolveOverlaps,
     });
-  const prepared = prepare(mesh, faces);
-  if (!prepared.ok) return prepared;
-  const { bytes, job, corner } = prepared.value;
+  }
+  if (passes === 0) return packOnce(mesh, faces, options, context, diagnostics);
+  const channel = options.channel ?? 'uv0';
+  let scratch: OpDiagnostic[] = [];
+  let packed = packOnce(mesh, faces, options, context, scratch);
+  let pairs = packed.ok ? uvOverlapPairs(mesh, faces, channel) : [];
+  const before = scratch.find((d) => d.severity === 'info')?.detail?.metrics as
+    | { islands?: number; texelsPerMeter?: number }
+    | undefined;
+  let used = 0;
+  while (packed.ok && pairs.length > 0 && used < passes) {
+    used++;
+    const split = new Set<number>(pairs.flat());
+    const cuts = new Set<number>();
+    for (const f of split) for (const h of mesh.faceHalves(f)) cuts.add(h >> 1);
+    const flattened = unwrapUv(
+      mesh,
+      [...split].sort((a, b) => a - b),
+      { method: 'lscm', seams: 'marked', ...pickDefined(options, UV_FORWARD_KEYS) },
+      [...cuts].sort((a, b) => a - b),
+      context,
+      [],
+    );
+    if (!flattened.ok) return flattened;
+    scratch = [];
+    packed = packOnce(mesh, faces, options, context, scratch);
+    pairs = packed.ok ? uvOverlapPairs(mesh, faces, channel) : [];
+  }
+  if (!packed.ok) return packed;
+  for (const d of scratch) {
+    diagnostics.push(
+      d.severity === 'info'
+        ? {
+            ...d,
+            detail: {
+              ...d.detail,
+              overlaps: pairs.length,
+              overlapPasses: used,
+              islandsBefore: before?.islands,
+              texelsPerMeterBefore: before?.texelsPerMeter,
+            },
+          }
+        : d,
+    );
+  }
+  if (pairs.length > 0) {
+    diagnostics.push({
+      severity: 'warn',
+      message: `uv.pack: ${pairs.length} triangle pair(s) still overlap in UV after ${used} repair pass(es); raise resolveOverlaps or add seams that cut these faces`,
+      detail: {
+        overlaps: pairs.length,
+        overlapPasses: used,
+        faces: pairs.slice(0, ISLAND_DETAIL_LIMIT),
+      },
+    });
+  }
+  return packed;
+}
+
+/** Most repair passes `resolveOverlaps` accepts. */
+const MAX_OVERLAP_PASSES = 8;
+
+function packOnce(
+  mesh: EditMesh,
+  faces: readonly number[],
+  options: PackOptions,
+  context: UvContext,
+  diagnostics: OpDiagnostic[],
+): Result<RoleCounts, ModelingError> {
+  const channel = options.channel ?? 'uv0';
+  const checked = checkResolutionPadding(options);
+  if (!checked.ok) return checked;
+  const ownUvs = requireFaceUvs(
+    mesh,
+    faces,
+    channel,
+    'packed face',
+    'unwrap (m.uv.unwrap) or project (m.uv.project) these faces before packing',
+  );
+  if (!ownUvs.ok) return ownUvs;
+  const { bytes, job, corner } = jobMesh(mesh, faces, channel);
   const inputs: Uint8Array[] = [];
   let own = 0;
   const sessions = options.with ?? [];
@@ -480,57 +666,288 @@ export function packUv(
       inputs.push(bytes);
       continue;
     }
-    const failure = other.poisoned;
-    if (failure !== undefined) return err(failure);
+    if (other.poisoned !== undefined) return err(other.poisoned);
     const source = other.editMesh;
     const ids = source.faces();
-    const missing = ids.find((f) =>
-      source.faceHalves(f).some((h) => source.corner(channel, h) === undefined),
+    const otherUvs = requireFaceUvs(
+      source,
+      ids,
+      channel,
+      'face of every shared session',
+      'unwrap the other sessions before packing them together',
     );
-    if (missing !== undefined) {
-      return err(
-        modelingError(
-          'model-precondition',
-          `every face of every shared session has ${channel}`,
-          { face: missing, channel },
-          'unwrap the other sessions before packing them together',
-        ),
-      );
-    }
-    const theirs = prepare(source, ids);
-    if (!theirs.ok) return theirs;
-    inputs.push(theirs.value.bytes);
+    if (!otherUvs.ok) return otherUvs;
+    inputs.push(jobMesh(source, ids, channel).bytes);
   }
   const rotate = options.rotate ?? true;
   const density = options.density;
+  const parts = partList(density?.parts);
+  const tiles = options.tiles;
+  const priority =
+    options.priority !== undefined && Object.keys(options.priority).length > 0
+      ? Object.entries(options.priority).sort(byTag)
+      : undefined;
   const result = runJob(
     'uv.pack',
     inputs,
-    {
+    definedProps({
       resolution: options.resolution,
       padding: paddingTexels(options.padding),
       rotate: rotate !== false,
       normalize: options.normalize ?? true,
-      ...(options.method === undefined ? {} : { method: options.method }),
-      ...(typeof rotate === 'object' ? { rotateStep: rotate.step } : {}),
-      ...(options.stack === undefined ? {} : { stack: options.stack }),
-      ...(density === undefined
-        ? {}
-        : { density: { target: density.target, tolerance: density.tolerance ?? 0 } }),
-    },
+      ...pickDefined(options, ['method', 'orient', 'stack', 'snap', 'groups', 'fill']),
+      rotateStep: typeof rotate === 'object' ? rotate.step : undefined,
+      mirrorTolerance: options.stack === 'mirrored' ? context.tolerance : undefined,
+      tiles:
+        tiles === undefined
+          ? undefined
+          : definedProps({
+              across: tiles.across,
+              down: tiles.down,
+              by: tiles.by,
+              zones:
+                tiles.zones === undefined ? undefined : Object.entries(tiles.zones).sort(byTag),
+            }),
+      priority,
+      density:
+        density === undefined
+          ? undefined
+          : definedProps({ target: density.target, tolerance: density.tolerance ?? 0, parts }),
+    }),
     context,
     options,
   );
   if (!result.ok) return result;
-  const values = decodeCornerUvs(job, result.value.outputs[own] as Uint8Array);
-  for (const [h, target] of corner) mesh.setCorner(channel, h, values.get(target) as number[]);
-  checkWritten(mesh, faces, channel, 'uv.pack', diagnostics);
+  const values = writeJobUvs(mesh, job, corner, result.value.outputs[own] as Uint8Array, channel);
+  const followers = new Set<number>();
+  if (options.stack === 'mirrored') {
+    const { faceIsland, placements } = result.value.provenance;
+    for (const f of faces) {
+      const first = corner.get(mesh.fHalf[f] as number) as number;
+      const island = faceIsland[job.hFace[first] as number] as number;
+      if (placements[island]?.mirrored === true) followers.add(f);
+    }
+  }
+  const pairs = mirrorPairs(mesh, faces, context.tolerance);
+  const reflected = new Set<number>();
+  for (const f of pairs.partner.keys()) if (!followers.has(f)) reflected.add(f);
+  const unstacked = checkWritten(
+    mesh,
+    faces,
+    channel,
+    'uv.pack',
+    diagnostics,
+    followers,
+    reflected,
+  );
+  if (unstacked.length > 0) {
+    const stacking = options.stack === 'mirrored';
+    diagnostics.push({
+      severity: 'warn',
+      message: `uv.pack: ${unstacked.length} mirrored face(s) carry the reflected UVs of their partner (from uv.plan mirror 'mirrored') but ${
+        stacking
+          ? `were not stacked on it: ${
+              pairs.unpaired.length > 0
+                ? `${pairs.unpaired.length} copy face(s) reflect no original face, so the pairing is partial`
+                : "its island does not cover the same faces as its partner's island"
+            }`
+          : "were not stacked, because the pack stacks mirrored islands only with stack 'mirrored'"
+      }; the island keeps its own texels and its triangles stay inverted. ${
+        stacking
+          ? "Repair the copy and re-plan, or plan with mirror 'unique'"
+          : "Pack with stack 'mirrored', or plan with mirror 'unique'"
+      }`,
+      detail: {
+        reflectedUnstacked: unstacked.length,
+        unpairedCopies: pairs.unpaired.length,
+        faces: unstacked.slice(0, ISLAND_DETAIL_LIMIT),
+      },
+    });
+  }
+  if (followers.size > 0) {
+    const odd = pairs.asymmetric.filter((f) => followers.has(f));
+    if (odd.length > 0) {
+      diagnostics.push({
+        severity: 'warn',
+        message: `uv.pack: ${odd.length} mirrored face(s) share texels with a partner that has another material or tag set; give the copy its own island (plan with mirror 'unique') or make the halves equal`,
+        detail: {
+          faces: odd.slice(0, ISLAND_DETAIL_LIMIT).map((f) => ({
+            face: f,
+            partner: pairs.partner.get(f)?.face,
+          })),
+        },
+      });
+    }
+  }
+  const table =
+    parts === undefined
+      ? undefined
+      : partTable(job, values, parts, options.resolution, result.value.report.metrics);
   diagnostics.push({
     severity: 'info',
     message: `uv.pack placed ${result.value.provenance.placements.length} island(s) in a ${options.resolution} texel atlas on the ${result.value.report.backend} backend (${result.value.report.quality})`,
-    detail: summary(result.value.report),
+    detail: {
+      ...summary(result.value.report),
+      ...(options.stack === undefined || options.stack === false
+        ? {}
+        : {
+            pairs: result.value.report.metrics.stacked,
+            mirroredPairs: result.value.report.metrics.mirrored,
+            unpaired: result.value.report.metrics.mirrorUnpaired,
+            texelsSaved: Math.round(result.value.report.metrics.texelsSaved ?? 0),
+          }),
+      ...(table === undefined ? {} : { parts: table.rows }),
+    },
   });
+  if (table !== undefined) {
+    const empty = table.rows.filter((r) => r.part !== null && r.islands === 0).map((r) => r.part);
+    if (empty.length > 0) {
+      diagnostics.push({
+        severity: 'warn',
+        message: `uv.pack density parts ${empty.join(', ')} match no island: no face carries the tag`,
+        detail: { parts: empty },
+      });
+    }
+    if (table.mixed > 0) {
+      diagnostics.push({
+        severity: 'warn',
+        message: `uv.pack: ${table.mixed} island(s) carry faces of several density parts and take the majority part; cut the part borders as seams (uv.plan tagBorders)`,
+        detail: { islands: table.mixed },
+      });
+    }
+  }
   return ok({ packed: faces.length });
+}
+
+/** Per-part density rows of a finished pack: the job mesh with the packed corner values measured. */
+function partTable(
+  job: EditMesh,
+  values: ReadonlyMap<number, readonly number[]>,
+  parts: PartList,
+  resolution: number,
+  metrics: Readonly<Record<string, number>>,
+) {
+  const packed = job.clone();
+  for (const f of packed.faces()) {
+    for (const h of packed.faceHalves(f)) packed.setCorner('uv0', h, values.get(h) as number[]);
+  }
+  const measured = measureUv(packed, 'uv0');
+  if (!measured.ok) return undefined;
+  const found = partDensities(packed, measured.value, parts, resolution);
+  const base = metrics.texelsPerUnit ?? 0;
+  return {
+    mixed: found.mixed,
+    rows: found.rows.map((r) => ({
+      ...r,
+      ratio: base > 0 ? r.texelsPerMeter / base : 0,
+    })),
+  };
+}
+
+export interface StraightenOptions {
+  /** Only boundary chains with an edge in the selection (default: every island's boundary). */
+  readonly edges?: EdgeSelector;
+  /**
+   * Degrees (default 20, in (0, 90)): a boundary turn above it is a corner that ends a chain,
+   * and a chain whose edges stay within it of the chord between its corners is straightened.
+   */
+  readonly maxAngle?: number;
+  /** An island keeps the result only if its largest stretch grows by at most this factor (default 1.15, >= 1). */
+  readonly maxStretch?: number;
+  readonly channel?: UvChannel;
+  readonly compute?: ComputePolicy;
+  readonly budget?: number;
+}
+
+/**
+ * Straighten the boundary chains of the UV islands of `faces`: each run between corners moves onto
+ * the chord between its corners (at its 3D arc-length parameter) and the island interior relaxes
+ * by SLIM with the chains held. An island keeps the result only when it stays flip-free, within
+ * `maxStretch` of its stretch and no more overlapped; otherwise it keeps its UVs and the verdict is
+ * reported. Chains on the selection border (a neighbor outside `faces`) stay put. Islands are not
+ * moved or rescaled as a whole: pack afterwards.
+ */
+export function straightenUv(
+  mesh: EditMesh,
+  faces: readonly number[],
+  options: StraightenOptions,
+  edgeIds: readonly number[] | undefined,
+  context: UvContext,
+  diagnostics: OpDiagnostic[],
+): Result<RoleCounts, ModelingError> {
+  const channel = options.channel ?? 'uv0';
+  const hasUvs = requireFaceUvs(
+    mesh,
+    faces,
+    channel,
+    'straightened face',
+    'unwrap (m.uv.unwrap) or project (m.uv.project) these faces before straightening',
+  );
+  if (!hasUvs.ok) return hasUvs;
+  const inside = new Set(faces);
+  const chosen = edgeIds === undefined ? undefined : new Set(edgeIds);
+  const { bytes, job, corner } = jobMesh(mesh, faces, channel, (e) => {
+    const first = mesh.hFace[e * 2] as number;
+    const second = mesh.hFace[e * 2 + 1] as number;
+    const outside =
+      (first !== NONE && !inside.has(first)) || (second !== NONE && !inside.has(second));
+    return (chosen?.has(e) === true ? EDGE_SEAM : 0) | (outside ? EDGE_SHARP : 0);
+  });
+  const result = runJob(
+    'uv.straighten',
+    bytes,
+    definedProps({
+      maxAngle: options.maxAngle ?? 20,
+      maxStretch: options.maxStretch ?? 1.15,
+      selected: chosen === undefined ? undefined : true,
+    }),
+    context,
+    options,
+  );
+  if (!result.ok) return result;
+  writeJobUvs(mesh, job, corner, result.value.outputs[0] as Uint8Array, channel);
+  checkWritten(mesh, faces, channel, 'uv.straighten', diagnostics);
+  const islands = result.value.provenance.islands;
+  const metrics = result.value.report.metrics;
+  const kept = islands.filter((i) =>
+    ['flipped', 'blocked', 'stretch', 'overlap', 'unavailable'].includes(i.status),
+  );
+  if (kept.length > 0) {
+    diagnostics.push({
+      severity: 'warn',
+      message: `uv.straighten: ${kept.length} island(s) keep their UVs (a straightened layout would fold, stretch beyond maxStretch or overlap more); cut them into smaller islands or raise maxStretch`,
+      detail: {
+        islands: kept.slice(0, ISLAND_DETAIL_LIMIT).map((island) => ({
+          island: islands.indexOf(island),
+          faces: island.faces,
+          verdict: island.status,
+          angleBefore: island.angleBefore,
+        })),
+      },
+    });
+  }
+  diagnostics.push({
+    severity: 'info',
+    message: `uv.straighten straightened ${metrics.straightened as number} of ${metrics.chains as number} boundary chain(s) in ${islands.length} island(s) on the ${result.value.report.backend} backend (${result.value.report.quality}); worst remaining chord deviation ${(metrics.maxAngleError as number).toPrecision(3)} degrees`,
+    detail: {
+      ...summary(result.value.report),
+      chains: metrics.chains,
+      straightened: metrics.straightened,
+      maxAngleError: metrics.maxAngleError,
+      verdicts: {
+        accepted: metrics.accepted,
+        partial: metrics.partial,
+        none: metrics.none,
+        flipped: metrics.flipped,
+        blocked: metrics.blocked,
+        stretch: metrics.stretchRejected,
+        overlap: metrics.overlapRejected,
+        unavailable: metrics.unavailable,
+      },
+      islands: islands.slice(0, ISLAND_DETAIL_LIMIT),
+    },
+  });
+  return ok({ straightened: metrics.straightened as number });
 }
 
 /** Edges an edge selector resolved to, for the unwrap seam source. */
@@ -540,11 +957,9 @@ export function seamSelection(
 ): Result<number[], ModelingError> {
   if (seams === undefined || seams === 'marked' || seams === 'sharp') return ok([]);
   if (typeof seams === 'string' || seams.domain !== 'edge') {
-    return err(
-      modelingError('model-invalid-argument', "seams is 'marked', 'sharp' or an edge selector", {
-        seams: typeof seams === 'string' ? seams : seams.description,
-      }),
-    );
+    return invalidArgument("seams is 'marked', 'sharp' or an edge selector", {
+      seams: typeof seams === 'string' ? seams : seams.description,
+    });
   }
   return seams.resolve(mesh);
 }
@@ -560,11 +975,7 @@ export function crossedEdges(
   flags: number,
 ): number {
   const inFaces = new Set(faces);
-  const same = (a: number, b: number) => {
-    const x = mesh.corner(channel, a);
-    const y = mesh.corner(channel, b);
-    return x !== undefined && y !== undefined && x.every((v, k) => v === (y[k] as number));
-  };
+  const joined = joinedCornerEdge(mesh, channel);
   let crossing = 0;
   for (const f of faces) {
     for (const h of mesh.faceHalves(f)) {
@@ -572,7 +983,7 @@ export function crossedEdges(
       const g = mesh.hFace[t] as number;
       if (g === NONE || g < f || !inFaces.has(g)) continue;
       if (((mesh.eFlags[h >> 1] as number) & flags) === 0) continue;
-      if (same(h, mesh.hNext[t] as number) && same(mesh.hNext[h] as number, t)) crossing++;
+      if (joined(h)) crossing++;
     }
   }
   return crossing;
@@ -603,35 +1014,19 @@ export function autoUv(
   context: UvContext,
   diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
-  const respectSharp = options.respectSharp ?? true;
-  if (typeof respectSharp !== 'boolean') {
-    return err(
-      modelingError('model-invalid-argument', 'respectSharp is a boolean', { respectSharp }),
-    );
+  const respectSharp = options.respectSharp === undefined ? true : options.respectSharp;
+  if (!isRespectSharp(respectSharp)) {
+    return invalidArgument('respectSharp is a boolean or a NormalMode', {
+      respectSharp,
+    });
   }
-  for (const name of ['resolution', 'padding'] as const) {
-    const value = name === 'padding' ? paddingTexels(options.padding) : options.resolution;
-    if (!Number.isFinite(value)) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          name === 'padding'
-            ? 'padding is a finite number of texels or { mips: k } with k an integer in [0, 10]'
-            : `${name} is a finite number`,
-          { [name]: options[name] },
-        ),
-      );
-    }
-  }
-  const hardFlags = EDGE_SEAM | (respectSharp ? EDGE_SHARP : 0);
-  const prepared = jobMesh(mesh, faces, (copy) => {
-    copy.channels.clear();
-    for (const e of copy.edges()) {
-      copy.eFlags[e] = ((copy.eFlags[e] as number) & hardFlags) !== 0 ? EDGE_SEAM : 0;
-    }
-  });
-  if (!prepared.ok) return prepared;
-  const { bytes, corner } = prepared.value;
+  const hardMode = typeof respectSharp === 'object' ? respectSharp : undefined;
+  const checked = checkResolutionPadding(options);
+  if (!checked.ok) return checked;
+  const hardFlags = EDGE_SEAM | (respectSharp === true ? EDGE_SHARP : 0);
+  const { bytes, corner } = jobMesh(mesh, faces, undefined, (e) =>
+    ((mesh.eFlags[e] as number) & hardFlags) !== 0 ? EDGE_SEAM : 0,
+  );
   const charted = runJob(
     'uv.chart',
     bytes,
@@ -647,18 +1042,28 @@ export function autoUv(
   const cutBytes = charted.value.outputs[0] as Uint8Array;
   const cuts = new Set<number>();
   for (const [h, target] of corner) if (cutBytes[target >> 1] === 1) cuts.add(h >> 1);
+  if (hardMode !== undefined) {
+    // The one write of a NormalMode's hard edges: they are not mesh flags, so the chart job's cuts
+    // do not carry them; unwrap takes them as extra seams.
+    const inside = new Set(faces);
+    for (const f of faces) {
+      for (const h of mesh.faceHalves(f)) {
+        const e = h >> 1;
+        if (inside.has(mesh.hFace[h ^ 1] as number) && shadingHard(mesh, e, hardMode)) cuts.add(e);
+      }
+    }
+  }
+  const forwarded = pickDefined(options, UV_FORWARD_KEYS);
   const start = diagnostics.length;
   const unwrapped = unwrapUv(
     mesh,
     faces,
-    {
+    definedProps({
       method: options.method ?? 'lscm',
-      ...(options.refine === undefined ? {} : { refine: options.refine }),
-      seams: respectSharp ? 'sharp' : 'marked',
-      ...(options.channel === undefined ? {} : { channel: options.channel }),
-      ...(options.compute === undefined ? {} : { compute: options.compute }),
-      ...(options.budget === undefined ? {} : { budget: options.budget }),
-    },
+      refine: options.refine,
+      seams: (respectSharp === true ? 'sharp' : 'marked') as SeamSource,
+      ...forwarded,
+    }),
     [...cuts].sort((a, b) => a - b),
     context,
     diagnostics,
@@ -670,14 +1075,7 @@ export function autoUv(
   const packed = packUv(
     mesh,
     faces,
-    {
-      ...options.pack,
-      resolution: options.resolution,
-      padding: options.padding,
-      ...(options.channel === undefined ? {} : { channel: options.channel }),
-      ...(options.compute === undefined ? {} : { compute: options.compute }),
-      ...(options.budget === undefined ? {} : { budget: options.budget }),
-    },
+    { ...options.pack, resolution: options.resolution, padding: options.padding, ...forwarded },
     context,
     diagnostics,
   );
@@ -685,13 +1083,11 @@ export function autoUv(
   const packMetrics = lastInfo(diagnostics, packStart);
   const crossing = crossedEdges(mesh, faces, options.channel ?? 'uv0', hardFlags);
   if (crossing > 0) {
-    return err(
-      modelingError(
-        'model-op-no-effect',
-        'uv.auto cuts every hard edge',
-        { edges: crossing },
-        'report this mesh: a chart crossed a hard edge',
-      ),
+    return modelingFailure(
+      'model-op-no-effect',
+      'uv.auto cuts every hard edge',
+      { edges: crossing },
+      'report this mesh: a chart crossed a hard edge',
     );
   }
   const report = charted.value.report;
@@ -807,13 +1203,10 @@ function checkRegion(region: TrimRegion): Result<TrimRegion, ModelingError> {
     !(Number.isInteger(region.variant) && region.variant >= 0) ||
     !(Number.isInteger(region.resolution) && region.resolution > 0)
   ) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'region is a TrimRegion from trimSheet',
-        { region: typeof region === 'object' && region !== null ? region.id : region },
-        'pass sheet.regions.<id> of a trimSheet result',
-      ),
+    return invalidArgument(
+      'region is a TrimRegion from trimSheet',
+      { region: typeof region === 'object' && region !== null ? region.id : region },
+      'pass sheet.regions.<id> of a trimSheet result',
     );
   }
   return ok(region);
@@ -824,33 +1217,19 @@ function checkRegion(region: TrimRegion): Result<TrimRegion, ModelingError> {
  * whose normals turn by at most `split` degrees, in order of their lowest face.
  */
 function components(mesh: EditMesh, faces: readonly number[], split: number): number[][] {
-  const local = new Map<number, number>();
-  for (const f of faces) local.set(f, local.size);
   const normals = new Map<number, Tuple3>();
   for (const f of faces) {
-    normals.set(f, normalize(newell(mesh.faceVertices(f).map((v) => mesh.position(v) as Tuple3))));
+    normals.set(f, faceNormal(mesh, f));
   }
   const limit = cos((split * Math.PI) / 180);
-  const sets = new UnionFind(faces.length);
-  for (const f of faces) {
-    for (const h of mesh.faceHalves(f)) {
-      const other = mesh.hFace[h ^ 1] as number;
-      const g = local.get(other);
-      if (g === undefined || ((mesh.eFlags[h >> 1] as number) & (EDGE_SEAM | EDGE_SHARP)) !== 0) {
-        continue;
-      }
-      if (dot(normals.get(f) as Tuple3, normals.get(other) as Tuple3) < limit) continue;
-      sets.union(local.get(f) as number, g);
-    }
-  }
-  const groups = new Map<number, number[]>();
-  for (const f of [...faces].sort((a, b) => a - b)) {
-    const root = sets.find(local.get(f) as number);
-    const group = groups.get(root);
-    if (group === undefined) groups.set(root, [f]);
-    else group.push(f);
-  }
-  return [...groups.values()];
+  return edgeConnectedFaces(
+    mesh,
+    faces,
+    (h, f, other) =>
+      ((mesh.eFlags[h >> 1] as number) & (EDGE_SEAM | EDGE_SHARP)) === 0 &&
+      !(dot(normals.get(f) as Tuple3, normals.get(other) as Tuple3) < limit),
+    'ascending',
+  );
 }
 
 /** An orthonormal pair spanning the plane of unit `n`. */
@@ -890,46 +1269,40 @@ function instanceFrame(
 ): Result<InstanceFrame, ModelingError> {
   const sum: Tuple3 = [0, 0, 0];
   for (const f of faces) {
-    const a = newell(mesh.faceVertices(f).map((v) => mesh.position(v) as Tuple3));
+    const a = faceNewell(mesh, f);
     sum[0] += a[0];
     sum[1] += a[1];
     sum[2] += a[2];
   }
   if (!(length(sum) > 0)) {
-    return err(
-      modelingError('model-degenerate', 'every trimmed instance has a positive area', {
-        face: faces[0],
-      }),
-    );
+    return degenerateGeometry('every trimmed instance has a positive area', {
+      face: faces[0],
+    });
   }
   const n = normalize(sum);
   let s: Tuple3;
   if (axis === 'longest') {
     const [e1, e2] = planeBasis(n);
-    const vertices = [...new Set(faces.flatMap((f) => mesh.faceVertices(f)))];
-    const d = orientation(
-      vertices.map((v) => {
-        const p = mesh.position(v) as Tuple3;
-        return [dot(p, e1), dot(p, e2)];
-      }),
-    );
+    const vertices = [...faceVertexSet(mesh, faces)];
+    const pts = new Float64Array(vertices.length * 2);
+    for (let i = 0; i < vertices.length; i++) {
+      const p = mesh.position(vertices[i] as number) as Tuple3;
+      pts[i * 2] = dot(p, e1);
+      pts[i * 2 + 1] = dot(p, e2);
+    }
+    const oriented = rustUvOrientation2d(pts);
+    if (!oriented.ok) return err(kernelErrorToModelingError(oriented.error));
+    const { dx, dy } = oriented.value;
     s = canonicalSign(
-      normalize([
-        d[0] * e1[0] + d[1] * e2[0],
-        d[0] * e1[1] + d[1] * e2[1],
-        d[0] * e1[2] + d[1] * e2[2],
-      ]),
+      normalize([dx * e1[0] + dy * e2[0], dx * e1[1] + dy * e2[1], dx * e1[2] + dy * e2[2]]),
     );
   } else {
     const along = sub(axis, [n[0] * dot(axis, n), n[1] * dot(axis, n), n[2] * dot(axis, n)]);
     if (!(length(along) > 1e-6 * Math.max(1, length(axis)))) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          "axis has a component in every trimmed instance's plane",
-          { face: faces[0], axis, normal: n },
-          "use axis: 'longest' for instances that face along the axis",
-        ),
+      return invalidArgument(
+        "axis has a component in every trimmed instance's plane",
+        { face: faces[0], axis, normal: n },
+        "use axis: 'longest' for instances that face along the axis",
       );
     }
     s = normalize(along);
@@ -960,9 +1333,9 @@ function axisMap(
   const extent = hi - lo;
   if (fit === 'fit') {
     if (!(extent > 0)) {
-      return err(
-        modelingError('model-degenerate', `every instance has an extent along ${name}`, { face }),
-      );
+      return degenerateGeometry(`every instance has an extent along ${name}`, {
+        face,
+      });
     }
     return ok({ lo, scale: 1 / extent, start: 0, factor: regionLength / extent });
   }
@@ -972,13 +1345,10 @@ function axisMap(
     (lo - origin + offset < -FIT_SLACK * regionLength ||
       hi - origin + offset > regionLength * (1 + FIT_SLACK))
   ) {
-    return err(
-      modelingError(
-        'model-precondition',
-        `every instance fits the region along ${name} at its texel density`,
-        { face, extent, offset, regionLength },
-        `use fit: { ${name}: 'fit' } to stretch, a 'u' strip to tile, or split the faces at the region length`,
-      ),
+    return failedPrecondition(
+      `every instance fits the region along ${name} at its texel density`,
+      { face, extent, offset, regionLength },
+      `use fit: { ${name}: 'fit' } to stretch, a 'u' strip to tile, or split the faces at the region length`,
     );
   }
   return ok({ lo: origin, scale: 1 / regionLength, start: offset / regionLength, factor: 1 });
@@ -1004,7 +1374,7 @@ function familyOf(
 ): Result<readonly TrimRegion[], ModelingError> {
   const list = Array.isArray(region) ? (region as readonly TrimRegion[]) : [region as TrimRegion];
   if (list.length === 0) {
-    return err(modelingError('model-invalid-argument', 'a region family has members', {}));
+    return invalidArgument('a region family has members', {});
   }
   for (const r of list) {
     const checked = checkRegion(r);
@@ -1021,13 +1391,9 @@ function familyOf(
       Math.abs(s0 / s1 - 1) > 1e-9 ||
       Math.abs(t0 / t1 - 1) > 1e-9
     ) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'a region list is one family of one sheet (sheet.families.<id>)',
-          { regions: list.map((x) => x.id) },
-        ),
-      );
+      return invalidArgument('a region list is one family of one sheet (sheet.families.<id>)', {
+        regions: list.map((x) => x.id),
+      });
     }
   }
   return ok(list);
@@ -1057,57 +1423,44 @@ export function trimUv(
     axis !== 'longest' &&
     !(Array.isArray(axis) && axis.length === 3 && axis.every((v) => Number.isFinite(v)))
   ) {
-    return err(
-      modelingError('model-invalid-argument', "axis is 'longest' or a world direction [x, y, z]", {
-        axis,
-      }),
-    );
+    return invalidArgument("axis is 'longest' or a world direction [x, y, z]", {
+      axis,
+    });
   }
   const buckets = [...new Set(members.map((r) => r.scale))].sort((a, b) => a - b);
   const sized = buckets.length > 1;
   const fitU = options.fit?.u ?? (head.tiling === 'u' ? 'tile' : sized ? 'fit' : 'metric');
   const fitV = options.fit?.v ?? (sized ? 'fit' : 'metric');
   if (!['metric', 'fit', 'tile'].includes(fitU) || !['metric', 'fit'].includes(fitV)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        "fit.u is 'metric', 'fit' or 'tile'; fit.v is 'metric' or 'fit'",
-        { fit: options.fit },
-      ),
-    );
+    return invalidArgument("fit.u is 'metric', 'fit' or 'tile'; fit.v is 'metric' or 'fit'", {
+      fit: options.fit,
+    });
   }
   if (fitU === 'tile' && head.tiling !== 'u') {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        "fit.u 'tile' maps into a region with tiling 'u'",
-        { region: head.id, tiling: head.tiling },
-        "declare the module with tiling: 'u' (a strip across the sheet), or use 'metric' / 'fit'",
-      ),
+    return invalidArgument(
+      "fit.u 'tile' maps into a region with tiling 'u'",
+      { region: head.id, tiling: head.tiling },
+      "declare the module with tiling: 'u' (a strip across the sheet), or use 'metric' / 'fit'",
     );
   }
   const offset = options.offset ?? [0, 0];
   if (!(offset.length === 2 && offset.every((v) => Number.isFinite(v)))) {
-    return err(modelingError('model-invalid-argument', 'offset is [u, v] in meters', { offset }));
+    return invalidArgument('offset is [u, v] in meters', { offset });
   }
   const anchor = options.anchor ?? 'instance';
   if (anchor !== 'instance' && anchor !== 'world') {
-    return err(
-      modelingError('model-invalid-argument', "anchor is 'instance' or 'world'", { anchor }),
-    );
+    return invalidArgument("anchor is 'instance' or 'world'", { anchor });
   }
   const split = options.split ?? 30;
   if (!(Number.isFinite(split) && split >= 0 && split <= 180)) {
-    return err(
-      modelingError('model-invalid-argument', 'split is an angle in [0, 180] degrees', { split }),
-    );
+    return invalidArgument('split is an angle in [0, 180] degrees', {
+      split,
+    });
   }
   const inset = head.inset;
   const tolerance = options.tolerance ?? 0.1;
   if (!(Number.isFinite(tolerance) && tolerance >= 0)) {
-    return err(
-      modelingError('model-invalid-argument', 'tolerance is a fraction >= 0', { tolerance }),
-    );
+    return invalidArgument('tolerance is a fraction >= 0', { tolerance });
   }
   const variation = options.variation ?? {};
   const seed = variation.seed ?? 0;
@@ -1127,22 +1480,16 @@ export function trimUv(
     !Number.isInteger(seed) ||
     !(variation.hashTo === undefined || typeof variation.hashTo === 'boolean')
   ) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'variation is { variant: hash | index < variants, rotate: hash | 0 | 90 | 180 | 270, mirror: hash | boolean, phase: hash, seed: integer, hashTo: boolean }',
-        { variation, variants: variantCount },
-      ),
+    return invalidArgument(
+      'variation is { variant: hash | index < variants, rotate: hash | 0 | 90 | 180 | 270, mirror: hash | boolean, phase: hash, seed: integer, hashTo: boolean }',
+      { variation, variants: variantCount },
     );
   }
   if ((rotate === 90 || rotate === 270) && (!square || fitU === 'tile')) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'quarter turns map into square cells',
-        { rotate, region: head.id },
-        "use rotate: 180 or 'hash' (which keeps to half turns on non-square regions)",
-      ),
+    return invalidArgument(
+      'quarter turns map into square cells',
+      { rotate, region: head.id },
+      "use rotate: 180 or 'hash' (which keeps to half turns on non-square regions)",
     );
   }
   const baseSize = [head.size[0] / head.scale, head.size[1] / head.scale] as const;
@@ -1203,12 +1550,10 @@ export function trimUv(
     const res = region.resolution;
     const iu = fitU === 'tile' ? 0 : inset;
     if (2 * iu >= w || 2 * inset >= h) {
-      return err(
-        modelingError('model-invalid-argument', 'inset leaves part of the region', {
-          inset,
-          rect: region.rect,
-        }),
-      );
+      return invalidArgument('inset leaves part of the region', {
+        inset,
+        rect: region.rect,
+      });
     }
     const [u0, v0, u1, v1] = [
       (x + iu) / res,
@@ -1266,7 +1611,7 @@ export function trimUv(
         if (tint !== undefined) colors.push([h, tint]);
       }
       if (mirrored) mirroredFaces.add(f);
-      area3d += length(newell(mesh.faceVertices(f).map((v) => mesh.position(v) as Tuple3))) / 2;
+      area3d += faceArea(mesh, f);
       let twice = 0;
       for (let i = 0; i < uvs.length; i++) {
         const p = uvs[i] as [number, number];
@@ -1330,8 +1675,8 @@ export function trimUv(
         regionDensity: (head.density[0] + head.density[1]) / 2,
         densityMin: minOf(densities),
         densityMax: maxOf(densities),
-        densityDeviation: Math.max(0, ...reports.map((r) => r.deviation)),
-        projectionError: Math.max(0, ...reports.map((r) => r.projectionError)),
+        densityDeviation: Math.max(0, maxOf(reports.map((r) => r.deviation))),
+        projectionError: Math.max(0, maxOf(reports.map((r) => r.projectionError))),
         mirrored: reports.filter((r) => r.mirrored).length,
         turned: reports.filter((r) => r.turn !== 0).length,
       },

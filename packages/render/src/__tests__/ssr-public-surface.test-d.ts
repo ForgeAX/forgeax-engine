@@ -2,6 +2,7 @@ import { expectTypeOf } from 'vitest';
 import {
   ScreenSpaceReflection,
   type ScreenSpaceReflectionData,
+  type SsrSceneInputWithheldReason,
   type SsrSpatialInspection,
   type SsrSpatialUnavailableReason,
 } from '../index';
@@ -18,9 +19,15 @@ expectTypeOf<SsrSpatialUnavailableReason>().toEqualTypeOf<
   | 'scene-input-unavailable'
   | 'capability-unavailable'
   | 'format-unavailable'
+  | 'forward-direct-output'
+  | 'forward-prepass-disabled'
   | 'temporal-unavailable'
   | 'reflection-fallback-unavailable'
   | 'recovery-unavailable'
+>();
+// The closed reasons a renderable withholds the scene inputs, reported in `detail.actual`.
+expectTypeOf<SsrSceneInputWithheldReason>().toEqualTypeOf<
+  'no-renderable' | 'no-receiver' | 'writer-without-reflection-outputs' | 'writer-not-gbuffer'
 >();
 expectTypeOf<SsrSpatialInspection['status']>().toEqualTypeOf<
   'not-requested' | 'requested' | 'admitted' | 'fallback-only' | 'structural-only'

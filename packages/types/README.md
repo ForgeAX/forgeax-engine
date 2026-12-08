@@ -105,7 +105,7 @@ nested strength. Migrate old scalar normal strengths `s` to `[s, s]` and
 recook from source; old cooked layouts are not compatible.
 
 Mesh LOD author facts are part of the root `MeshAsset`: `lods` contains ordered
-ordinary mesh GUIDs and absolute `screenCoverage` thresholds, while
+ordinary mesh GUIDs and absolute `screenSize` thresholds (Unreal `ScreenSize`), while
 `lodHysteresis` is an optional fractional band. There is no `LodAsset` or ECS
 threshold component; importers validate and materialize these facts from their
 source sidecars.
@@ -270,7 +270,7 @@ The ScriptablePack consumer matrix follows `SCRIPTABLE_PACK_ASSET_KINDS`:
 `plugin`, `mesh`, `material`, `scene`, `texture`, `texture-generator`,
 `gpu-texture`, `equirect`, `sampler`, `font`, `render-pipeline`, `tileset`,
 `video`, `skeleton`, `skin`, `animation-clip`, `animation-graph`, `audio`,
-`particle-effect`, `ies-profile`, `terrain`, `navigation-mesh`, `water-body`,
+`cloth`, `soft-body`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
 `water-zone`, `water-wave-set`, `water-brush-recipe`, and
 `water-simulation-recipe`. The source list is authoritative; this paragraph is a discovery index.
 
@@ -670,25 +670,41 @@ A: Decision S-6 / research F-2 option (b): spec at W3C CR 3.6 already defines `G
 ## Mesh LOD contract
 
 `MeshAsset.lods` is an ordered list of ordinary lower-detail MeshAsset GUIDs;
-the owning MeshAsset is always LOD0. Each entry uses an absolute projected
-height fraction, so selection thresholds decrease toward the last level.
+the owning MeshAsset is always LOD0. Each entry names the **screen size** below
+which it is drawn: the world bounding sphere's diameter over the view height,
+the same quantity as Unreal's `ScreenSize` (`r / (d tan(fovY / 2))` in
+perspective, `2r / viewHeight` in orthographic views).
 
 ```ts
 interface MeshLodLevel {
   mesh: AssetGuid;
-  screenCoverage: number; // (0, 1], strictly decreasing
+  screenSize: number; // > 0, finite, strictly decreasing by level; may exceed 1
 }
 ```
+
+A value above 1 is legal and is how a large mesh near the camera switches: a
+25 m tree (sphere radius about 15 m) seen with a 37 degree field of view has
+screen size 1 at 45 m, so a LOD1 that should start 30 m out needs about 1.5.
+To author by distance, convert once with `lodScreenSize({ radius, distance,
+fovY })`; the stored value stays one metric, so zoom (a narrower field of
+view) keeps detail farther out, as in Unreal. Godot visibility ranges and
+Three.js `LOD.addLevel(object, distance)` are distance-based; their distance
+`d` for a sphere of radius `r` maps to `r / (d tan(fovY / 2))`.
 
 The optional `lodHysteresis` is a fractional band in `[0, 1)`. LOD data is
 authoring metadata, not a new asset kind: every lower GUID must be present in
 the same Pack closure and in the root mesh `refs[]`.
 
-`screenCoverage` is deliberately absolute and normalized to LOD0. This keeps
-the glTF `MSFT_lod`, FBX `FbxLODGroup`, sidecar, CPU selector, and GPU row
-layout on one contract. A producer that authorizes adjacent distance bands may
-accumulate those bands first, then publish the resulting normalized coverage;
+`screenSize` is absolute for every level. This keeps the glTF `MSFT_lod`, FBX
+`FbxLODGroup`, sidecar, CPU selector and GPU row layout on one contract;
 runtime never compares a level against a non-adjacent level.
+
+> [!NOTE]
+> `screenSize` replaced `screenCoverage` (diameter over *half* the view
+> height, capped below 1). A `MeshAsset` that still carries `screenCoverage`
+> is rejected; cooked mesh artifacts and import sidecars written before the
+> change are read as `screenSize = screenCoverage / 2`, which keeps their
+> perspective switch distances. Re-import or re-cook to rewrite them.
 
 `ClippingPlane` and `ClippingOptions` describe up to six world-space Hessian
 planes. `normalizeClippingPlanes` rejects invalid coefficients with

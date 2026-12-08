@@ -20,7 +20,7 @@ import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { RendererContractFailureError } from '../../../render/src/errors/render';
 
-import { createApp } from '../create-app';
+import { createAppFromAssemble as createApp } from '../app-assembly';
 
 type ReadyResult = { ok: true; value: undefined } | { ok: false; error: RhiError };
 

@@ -1,0 +1,11 @@
+{
+  "tests": ["src/brep/__tests__/trim.unit.test.ts"],
+  "mutations": [
+    {
+      "id": "l1-old-trim-spacing",
+      "file": "src/brep/tessellate.ts",
+      "old": "...(angle === undefined ? {} : { angle }),",
+      "new": "...(angle === undefined ? {} : { angle: Math.PI / 2 }),"
+    }
+  ]
+}

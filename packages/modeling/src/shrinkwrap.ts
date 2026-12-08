@@ -1,24 +1,11 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { pushAll } from './arrays';
-import { LEGACY_BVH, TriangleBvh } from './compute/bvh';
-import { applyDeformation } from './deform';
+import { TriangleBvh } from './compute/bvh';
 import { atan2 } from './dmath';
 import { type ModelingError, modelingError } from './errors';
-import { checkFalloff, type Falloff, falloffWeights } from './falloff';
-import {
-  add,
-  cross,
-  dot,
-  length,
-  newell,
-  normalize,
-  scale,
-  sub,
-  type Tuple3,
-  triangulateLoop,
-} from './geom';
+import type { Falloff } from './falloff';
+import { cross, dot, length, normalize, scale, sub, type Tuple3, triangulateLoop } from './geom';
 import type { EditMesh } from './mesh';
-import type { OpDiagnostic, RoleCounts } from './ops';
 
 /** How a wrapped vertex finds its surface point. */
 export type ShrinkwrapMode = 'nearest' | 'project';
@@ -68,7 +55,7 @@ export class SurfaceQuery {
     this.positions = positions;
     this.indices = indices;
     this.faces = faces;
-    this.bvh = new TriangleBvh(positions, indices, LEGACY_BVH);
+    this.bvh = new TriangleBvh(positions, indices);
   }
 
   private surfaceNormals() {
@@ -161,8 +148,14 @@ export class SurfaceQuery {
   /** True when a ray from `p` along `direction` hits a face other than `face`. */
   occluded(p: Tuple3, direction: Tuple3, face: number): boolean {
     return (
-      this.bvh.raycast(p, direction, Infinity, true, (t) => (this.faces[t] as number) !== face) !==
-      undefined
+      this.bvh.raycast(
+        p,
+        direction,
+        Infinity,
+        true,
+        (t) => (this.faces[t] as number) !== face,
+        1e-12,
+      ) !== undefined
     );
   }
 
@@ -201,141 +194,4 @@ export class SurfaceQuery {
     if (hit === undefined) return undefined;
     return this.surfacePoint(hit.triangle, hit.u, hit.v, hit.t);
   }
-}
-
-/** Angle-weighted vertex normals of `mesh` at `vertices` over every incident face. */
-function vertexNormals(mesh: EditMesh, vertices: ReadonlySet<number>): Map<number, Tuple3> {
-  const sums = new Map<number, Tuple3>();
-  for (const f of mesh.faces()) {
-    const halves = mesh.faceHalves(f);
-    if (!halves.some((h) => vertices.has(mesh.hVert[h] as number))) continue;
-    const n = normalize(newell(mesh.faceVertices(f).map((v) => mesh.position(v))));
-    for (const h of halves) {
-      const v = mesh.hVert[h] as number;
-      if (!vertices.has(v)) continue;
-      const here = mesh.position(v);
-      const prev = sub(mesh.position(mesh.hVert[mesh.hPrev[h] as number] as number), here);
-      const next = sub(mesh.position(mesh.hVert[mesh.hNext[h] as number] as number), here);
-      const angle = atan2(length(cross(next, prev)), dot(next, prev));
-      sums.set(v, add(sums.get(v) ?? [0, 0, 0], scale(n, angle)));
-    }
-  }
-  return new Map([...sums].map(([v, s]) => [v, normalize(s)]));
-}
-
-const MAX_REPORTED = 32;
-
-function invalid(expected: string, detail: Record<string, unknown>): Result<never, ModelingError> {
-  return err(modelingError('model-invalid-argument', expected, detail));
-}
-
-/**
- * Move vertices onto a target surface: each selected vertex goes
- * to its surface point plus `offset` along the surface normal; with a falloff, nearby
- * unselected vertices move by their weight. Topology never changes. Vertices without
- * a surface point within `maxDistance` stay and are reported as a warning; when no
- * vertex moves, `model-op-no-effect`.
- */
-export function shrinkwrap(
-  mesh: EditMesh,
-  vertices: readonly number[],
-  target: { readonly mesh: EditMesh; readonly faces: readonly number[] },
-  options: ShrinkwrapOptions,
-  tolerance: number,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
-  const mode = options.mode ?? 'nearest';
-  if (mode !== 'nearest' && mode !== 'project') {
-    return invalid("mode is 'nearest' or 'project'", { mode });
-  }
-  const offset = options.offset ?? 0;
-  if (!Number.isFinite(offset)) return invalid('offset is a finite length', { offset });
-  const maxDistance = options.maxDistance ?? Infinity;
-  if (!(maxDistance > 0)) return invalid('maxDistance is a length > 0', { maxDistance });
-  let direction: Tuple3 | 'normal' = 'normal';
-  if (options.direction !== undefined) {
-    if (mode !== 'project') {
-      return invalid("direction applies to mode 'project'", { direction: options.direction });
-    }
-    if (options.direction !== 'normal') {
-      const d = options.direction;
-      if (!Array.isArray(d) || d.length !== 3 || !d.every(Number.isFinite) || length(d) === 0) {
-        return invalid("direction is 'normal' or three finite numbers, not all zero", {
-          direction: d,
-        });
-      }
-      direction = normalize(d);
-    }
-  }
-  let falloff: Required<Falloff> | undefined;
-  if (options.falloff !== undefined) {
-    const checked = checkFalloff(options.falloff);
-    if (!checked.ok) return checked;
-    falloff = checked.value;
-  }
-  const weights = falloffWeights(mesh, vertices, falloff);
-  if (target.mesh === mesh) {
-    const shared = target.faces.filter((f) => mesh.faceVertices(f).some((v) => weights.has(v)));
-    if (shared.length > 0) {
-      return invalid('the wrapped vertices (with their falloff) touch no target face', {
-        faces: shared.slice(0, MAX_REPORTED),
-        count: shared.length,
-      });
-    }
-  }
-  const surface = SurfaceQuery.of(target.mesh, target.faces);
-  if (!surface.ok) return surface;
-  const moving = [...weights.keys()].sort((a, b) => a - b);
-  const normals =
-    mode === 'project' && direction === 'normal' ? vertexNormals(mesh, new Set(moving)) : undefined;
-  const placed = new Map<number, Tuple3>();
-  const missed: number[] = [];
-  let farthest = 0;
-  for (const v of moving) {
-    const p = mesh.position(v);
-    let hit: SurfacePoint | undefined;
-    if (mode === 'nearest') {
-      hit = surface.value.below(p);
-      if (hit !== undefined && hit.distance > maxDistance) hit = undefined;
-    } else {
-      const d = direction === 'normal' ? (normals?.get(v) ?? [0, 0, 0]) : direction;
-      hit = length(d) === 0 ? undefined : surface.value.project(p, d, maxDistance);
-    }
-    if (hit === undefined) {
-      missed.push(v);
-      continue;
-    }
-    farthest = Math.max(farthest, hit.distance);
-    const goal = add(hit.point, scale(hit.normal, offset));
-    const w = weights.get(v) as number;
-    placed.set(v, add(p, scale(sub(goal, p), w)));
-  }
-  if (missed.length > 0) {
-    diagnostics.push({
-      severity: 'warn',
-      message: `shrinkwrap found no surface point for ${missed.length} of ${moving.length} vertices`,
-      detail: {
-        missed: missed.length,
-        vertices: missed.slice(0, MAX_REPORTED),
-        at: missed.slice(0, MAX_REPORTED).map((v) => mesh.position(v)),
-        ...(Number.isFinite(maxDistance) ? { maxDistance } : {}),
-      },
-    });
-  }
-  return applyDeformation(
-    mesh,
-    'shrinkwrap',
-    moving,
-    { kind: 'positions', position: (v) => placed.get(v) ?? mesh.position(v) },
-    tolerance,
-    diagnostics,
-    () => ({
-      mode,
-      offset,
-      wrapped: placed.size,
-      missed: missed.length,
-      farthestSurface: farthest,
-      ...(falloff === undefined ? {} : { blended: moving.length - vertices.length }),
-    }),
-  );
 }

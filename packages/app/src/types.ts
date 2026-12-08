@@ -1,7 +1,7 @@
 // App contracts for explicit host assembly and browser construction.
 //
 // AI users: see packages/app/src/index.ts for the public surface and
-// packages/app/src/create-app.ts for the runtime implementation.
+// packages/app/src/app-assembly.ts for the runtime implementation.
 //
 // M1 (this milestone) ships the skeleton: interfaces are final-shape, but
 // start / stop / pause / resume / onError on the returned App are stubs
@@ -28,6 +28,7 @@ import type {
   RenderFeature,
   RenderProfile,
   SsrAdmissionIdentity,
+  ViewportOutputExtension,
 } from '@forgeax/engine-render';
 import type {
   BundlerOptions as RenderBundlerOptions,
@@ -213,6 +214,8 @@ export interface CreateAppOptions extends InputAttachOptions {
   readonly backgroundPipelineLibraryConcurrency?: number;
   /** Warm visible GPU picking pipelines in this viewport after first presentation. Default off. */
   readonly viewportHitWarmup?: boolean;
+  /** Optional opt-in viewport output / GBuffer visualizer extension. Default omitted (tree-shaken). */
+  readonly viewportOutput?: ViewportOutputExtension;
   /** Renderer-owned retained dynamic mesh budget; default 64 MiB, maximum 512 MiB. */
   readonly dynamicGeometryMeshBudgetBytes?: number;
   readonly staticShadowBudgetBytes?: number;

@@ -2,8 +2,10 @@
 //! it never owns a second tree or a layout implementation.
 use anyrender::{ImageRenderer, PaintScene};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
+use blitz_dom::node::{ImageData, RasterImageData, SpecialElementData};
 use blitz_dom::{DocumentConfig, Node, NodeData, NodeId, QualName, StyleThreading};
 use std::sync::Arc;
+pub mod canvas2d;
 #[cfg(test)]
 mod control_tests;
 #[cfg(test)]
@@ -21,9 +23,14 @@ mod text_tests;
 use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
 use blitz_traits::shell::{ColorScheme, Viewport};
+use cursor_icon::CursorIcon;
 use resources::Resources;
+#[cfg(feature = "wasm")]
 use serde::Serialize;
+#[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;
+
+pub use canvas2d::{Canvas2D, register_canvas_font};
 
 fn name(local: &str, element: bool) -> QualName {
     QualName::new(
@@ -52,16 +59,46 @@ fn viewport(width: u32, height: u32, scale: f32) -> Result<Viewport, String> {
 
 enum Painter {
     Cpu(VelloCpuImageRenderer),
+    #[cfg(any(feature = "wasm", test))]
     Gpu(gpu::GpuPainter),
 }
 
-#[wasm_bindgen]
+#[cfg(feature = "multithreading")]
+static STYLO_PARALLEL_RESOLVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(feature = "gpu-wgpu")]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct UiPaintProfile {
+    pub resolve_us: u64,
+    pub paint_scene_us: u64,
+    pub uploaded_image_bytes: u64,
+    pub image_count: u32,
+    pub dirty_paints: u64,
+}
+
+#[cfg_attr(feature = "wasm", wasm_bindgen)]
 pub struct UiDocument {
     document: HtmlDocument,
     resources: Arc<Resources>,
     painter: Option<Painter>,
+    #[cfg(feature = "gpu-wgpu")]
+    gpu_image_cache: gpu::DirectGpuImageCache,
+    #[cfg(feature = "gpu-wgpu")]
+    paint_profile: UiPaintProfile,
     time_ms: f64,
     dirty: bool,
+    layout_resolved: bool,
+    layout_version: u64,
+    has_detached_candidates: bool,
+}
+
+fn parse_css_px(value: &str) -> f64 {
+    value
+        .split_whitespace()
+        .next()
+        .and_then(|tok| tok.strip_suffix("px").unwrap_or(tok).parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
 }
 
 impl UiDocument {
@@ -100,8 +137,47 @@ impl UiDocument {
         Ok(())
     }
 
+    /// Cursor for the most recently resolved hover style. An empty hover uses the arrow.
+    pub fn resolved_cursor(&self) -> Option<CursorIcon> {
+        let hovered = self
+            .document
+            .get_hover_node_id()
+            .and_then(|id| self.document.get_node(id));
+        if hovered.is_some_and(|node| node.flags.is_in_document()) {
+            self.document.get_cursor()
+        } else {
+            Some(CursorIcon::Default)
+        }
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.layout_resolved = false;
+        self.layout_version = self.layout_version.wrapping_add(1);
+    }
+
+    #[inline]
+    fn mark_dirty_if(&mut self, changed: bool) {
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
     fn resolve(&mut self) {
+        if self.document.prune_expired_scrollbars() {
+            self.mark_dirty();
+        }
+        if self.layout_resolved {
+            return;
+        }
         // Stylo takes seconds. The public host clock and binding take milliseconds.
+        // Serialize parallel Stylo traversal across multiple documents to avoid Stylo's
+        // global rayon pool RefCell contention (blitz#430) while keeping multi-core speedup.
+        #[cfg(feature = "multithreading")]
+        let _stylo_guard = STYLO_PARALLEL_RESOLVE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.document.resolve(self.time_ms / 1000.0);
         if self
             .document
@@ -109,13 +185,15 @@ impl UiDocument {
             .is_some_and(|id| !self.document.can_focus(id))
         {
             self.document.clear_focus();
+            self.document.resolve(self.time_ms / 1000.0);
         }
+        self.layout_resolved = true;
     }
 }
 
-#[wasm_bindgen]
+#[cfg_attr(feature = "wasm", wasm_bindgen)]
 impl UiDocument {
-    #[wasm_bindgen(constructor)]
+    #[cfg_attr(feature = "wasm", wasm_bindgen(constructor))]
     pub fn new(
         html: &str,
         width: u32,
@@ -141,16 +219,24 @@ impl UiDocument {
             blitz_traits::net::Url::parse(url)
                 .map_err(|error| format!("ui-invalid-base-url: {error}"))?;
         }
-        let font_ctx = blitz_dom::build_single_font_ctx_with_family(&font, font_family.as_deref())
-            .map_err(|error| format!("ui-invalid-font: {error}"))?;
+        let font_ctx = blitz_dom::build_font_ctx_with_family(
+            &font,
+            font_family.as_deref(),
+            cfg!(any(target_vendor = "apple", target_os = "android")),
+        )
+        .map_err(|error| format!("ui-invalid-font: {error}"))?;
         let resources = Arc::new(Resources::default());
+        #[cfg(feature = "multithreading")]
+        let style_threading = StyleThreading::Parallel;
+        #[cfg(not(feature = "multithreading"))]
+        let style_threading = StyleThreading::Sequential;
         Ok(Self {
             document: HtmlDocument::from_html(
                 html,
                 DocumentConfig {
                     scripting_enabled: true,
                     viewport: Some(viewport),
-                    style_threading: StyleThreading::Sequential,
+                    style_threading,
                     font_ctx: Some(font_ctx),
                     base_url,
                     net_provider: Some(resources.clone()),
@@ -160,13 +246,22 @@ impl UiDocument {
             ),
             resources,
             painter: None,
+            #[cfg(feature = "gpu-wgpu")]
+            gpu_image_cache: gpu::DirectGpuImageCache::new(),
+            #[cfg(feature = "gpu-wgpu")]
+            paint_profile: UiPaintProfile::default(),
             time_ms: 0.0,
             dirty: true,
+            layout_resolved: false,
+            layout_version: 1,
+            has_detached_candidates: false,
         })
     }
 
     pub fn resource_requests(&mut self) -> Vec<u32> {
-        self.resolve();
+        if !self.layout_resolved {
+            self.resolve();
+        }
         self.resources.take_requests()
     }
 
@@ -177,14 +272,14 @@ impl UiDocument {
     pub fn resource_response(&mut self, id: u32, bytes: Vec<u8>) -> Result<(), String> {
         self.resources.complete(id, Ok(bytes))?;
         self.document.handle_messages();
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
 
     pub fn resource_failed(&mut self, id: u32, message: String) -> Result<(), String> {
         self.resources.complete(id, Err(message))?;
         self.document.handle_messages();
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
 
@@ -218,6 +313,7 @@ impl UiDocument {
         if node.shadow_host_id().is_some() || self.node_type(id)? == 9 {
             return Err("NotSupportedError: cannot clone document or shadow root".into());
         }
+        self.has_detached_candidates = true;
         Ok(self
             .document
             .clone_node(NodeId::from_u64(id), deep)
@@ -241,6 +337,10 @@ impl UiDocument {
             .name
             .local
             .to_string())
+    }
+    pub fn namespace_uri(&self, id: u64) -> Result<Option<String>, String> {
+        let element = self.element(id)?.element_data().unwrap();
+        Ok((element.name.ns != blitz_dom::ns!()).then(|| element.name.ns.to_string()))
     }
     pub fn parent(&self, id: u64) -> Result<u64, String> {
         Ok(self.node(id)?.parent.map_or(0, NodeId::as_u64))
@@ -274,22 +374,54 @@ impl UiDocument {
         {
             return Err("InvalidCharacterError: invalid element name".into());
         }
+        self.has_detached_candidates = true;
         Ok(self
             .document
             .mutate()
             .create_element(name(&tag.to_ascii_lowercase(), true), vec![])
             .as_u64())
     }
+    pub fn create_element_ns(&mut self, namespace: Option<String>, tag: &str) -> Result<u64, String> {
+        let (prefix, local) = tag
+            .split_once(':')
+            .map_or((None, tag), |(prefix, local)| (Some(prefix), local));
+        let is_name = |value: &str| {
+            let mut chars = value.chars();
+            chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        };
+        if !is_name(local) || prefix.is_some_and(|prefix| !is_name(prefix)) {
+            return Err("InvalidCharacterError: invalid qualified element name".into());
+        }
+        let namespace = namespace.filter(|value| !value.is_empty());
+        let xml = "http://www.w3.org/XML/1998/namespace";
+        let xmlns = "http://www.w3.org/2000/xmlns/";
+        if (prefix.is_some() && namespace.is_none())
+            || (prefix == Some("xml") && namespace.as_deref() != Some(xml))
+            || ((prefix == Some("xmlns") || tag == "xmlns") != (namespace.as_deref() == Some(xmlns)))
+        {
+            return Err("NamespaceError: invalid namespace for qualified element name".into());
+        }
+        let name = QualName::new(
+            prefix.map(blitz_dom::Prefix::from),
+            namespace.as_deref().map_or_else(|| blitz_dom::ns!(), blitz_dom::Namespace::from),
+            local.into(),
+        );
+        self.has_detached_candidates = true;
+        Ok(self.document.mutate().create_element(name, vec![]).as_u64())
+    }
     pub fn create_text(&mut self, text: &str) -> u64 {
+        self.has_detached_candidates = true;
         self.document.mutate().create_text_node(text).as_u64()
     }
     pub fn create_fragment(&mut self) -> u64 {
+        self.has_detached_candidates = true;
         self.document.mutate().create_document_fragment().as_u64()
     }
     pub fn attach_shadow(&mut self, id: u64) -> Result<u64, String> {
         self.element(id)?;
         let root = self.document.mutate().attach_shadow(NodeId::from_u64(id))?;
-        self.dirty = true;
+        self.mark_dirty();
         Ok(root.as_u64())
     }
     pub fn shadow_root(&self, id: u64) -> Result<u64, String> {
@@ -299,12 +431,13 @@ impl UiDocument {
         Ok(self.node(id)?.shadow_host_id().map_or(0, NodeId::as_u64))
     }
     pub fn attribute(&self, id: u64, attr: &str) -> Result<Option<String>, String> {
-        Ok(self
-            .element(id)?
-            .element_data()
-            .unwrap()
-            .attr(blitz_dom::LocalName::from(attr))
-            .map(str::to_string))
+        let element = self.element(id)?.element_data().unwrap();
+        let name = if element.name.ns == blitz_dom::ns!(html) {
+            blitz_dom::LocalName::from(attr.to_ascii_lowercase())
+        } else {
+            blitz_dom::LocalName::from(attr)
+        };
+        Ok(element.attr(name).map(str::to_string))
     }
     pub fn attribute_names(&self, id: u64) -> Result<Vec<String>, String> {
         Ok(self
@@ -330,7 +463,11 @@ impl UiDocument {
         {
             return Err("InvalidCharacterError: invalid attribute name".into());
         }
-        let attr = attr.to_ascii_lowercase();
+        let attr = if self.element(id)?.element_data().unwrap().name.ns == blitz_dom::ns!(html) {
+            attr.to_ascii_lowercase()
+        } else {
+            attr.to_owned()
+        };
         if self.attribute(id, &attr)? == value {
             return Ok(());
         }
@@ -339,7 +476,8 @@ impl UiDocument {
             Some(value) => mutation.set_attribute(NodeId::from_u64(id), name(&attr, false), &value),
             None => mutation.clear_attribute(NodeId::from_u64(id), name(&attr, false)),
         }
-        self.dirty = true;
+        drop(mutation);
+        self.mark_dirty();
         Ok(())
     }
     pub fn insert(&mut self, parent: u64, child: u64, before: u64) -> Result<(), String> {
@@ -357,7 +495,8 @@ impl UiDocument {
         } else {
             mutation.insert_nodes_before(NodeId::from_u64(before), &[NodeId::from_u64(child)]);
         }
-        self.dirty = true;
+        drop(mutation);
+        self.mark_dirty();
         Ok(())
     }
     pub fn remove(&mut self, id: u64) -> Result<(), String> {
@@ -366,7 +505,8 @@ impl UiDocument {
             return Err("HierarchyRequestError: cannot remove document".into());
         }
         self.document.mutate().remove_node(NodeId::from_u64(id));
-        self.dirty = true;
+        self.has_detached_candidates = true;
+        self.mark_dirty();
         Ok(())
     }
     pub fn text_content(&self, id: u64) -> Result<String, String> {
@@ -374,20 +514,48 @@ impl UiDocument {
     }
     pub fn set_text_content(&mut self, id: u64, text: &str) -> Result<(), String> {
         let node_type = self.node_type(id)?;
+        if !matches!(node_type, 1 | 3 | 11) {
+            return Err("ui-unsupported-operation: textContent setter on this node".into());
+        }
+        if self.text_content(id)? == text {
+            return Ok(());
+        }
+        // Fast path: mutate an existing single text child in place rather than tearing down
+        // and recreating the child node via `replace_children`, which forces heavier Stylo/box
+        // invalidation on high-frequency HUD counters and labels.
+        let single_text_child = if node_type == 1 && !text.is_empty() {
+            self.node(id).ok().and_then(|node| {
+                if node.children.len() == 1 {
+                    let child_id = node.children[0];
+                    self.document
+                        .get_node(child_id)
+                        .filter(|c| matches!(c.data, NodeData::Text(_)))
+                        .map(|_| child_id)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let mut mutation = self.document.mutate();
         if node_type == 3 {
             mutation.set_node_text(NodeId::from_u64(id), text);
-        } else if matches!(node_type, 1 | 11) {
+            drop(mutation);
+        } else if let Some(child_id) = single_text_child {
+            mutation.set_node_text(child_id, text);
+            drop(mutation);
+        } else {
             let children = if text.is_empty() {
                 vec![]
             } else {
                 vec![mutation.create_text_node(text)]
             };
             mutation.replace_children(NodeId::from_u64(id), &children);
-        } else {
-            return Err("ui-unsupported-operation: textContent setter on this node".into());
+            drop(mutation);
+            self.has_detached_candidates = true;
         }
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
     pub fn inner_html(&self, id: u64) -> Result<String, String> {
@@ -410,10 +578,14 @@ impl UiDocument {
         if !matches!(self.node_type(id)?, 1 | 11) {
             return Err("ui-invalid-node: innerHTML requires element or fragment".into());
         }
+        if self.inner_html(id)? == html {
+            return Ok(());
+        }
         self.document
             .mutate()
             .set_inner_html(NodeId::from_u64(id), html);
-        self.dirty = true;
+        self.has_detached_candidates = true;
+        self.mark_dirty();
         Ok(())
     }
     pub fn style_value(&self, id: u64, property: &str) -> Result<String, String> {
@@ -458,12 +630,27 @@ impl UiDocument {
     }
     pub fn set_viewport(&mut self, width: u32, height: u32, scale: f32) -> Result<(), String> {
         let mut viewport = viewport(width, height, scale)?;
-        viewport.prefers_reduced_motion = self.document.get_viewport().prefers_reduced_motion;
+        let previous = self.document.get_viewport();
+        viewport.prefers_reduced_motion = previous.prefers_reduced_motion;
+        viewport.safe_area_insets = previous.safe_area_insets;
         self.document.set_viewport(viewport);
         if let Some(Painter::Cpu(painter)) = self.painter.as_mut() {
             painter.resize(width, height);
         }
-        self.dirty = true;
+        self.mark_dirty();
+        Ok(())
+    }
+    pub fn set_safe_area_insets(&mut self, top: f32, right: f32, bottom: f32, left: f32) -> Result<(), String> {
+        let insets = [top, right, bottom, left];
+        if insets.iter().any(|inset| !inset.is_finite() || *inset < 0.0) {
+            return Err("ui-invalid-viewport: safe-area insets must be finite nonnegative CSS pixels".into());
+        }
+        let mut viewport = self.document.get_viewport();
+        if viewport.safe_area_insets != insets {
+            viewport.safe_area_insets = insets;
+            self.document.set_viewport(viewport);
+            self.mark_dirty();
+        }
         Ok(())
     }
     pub fn set_reduced_motion(&mut self, reduce: bool) {
@@ -471,7 +658,7 @@ impl UiDocument {
         if viewport.prefers_reduced_motion != reduce {
             viewport.prefers_reduced_motion = reduce;
             self.document.set_viewport(viewport);
-            self.dirty = true;
+            self.mark_dirty();
         }
     }
     pub fn set_time(&mut self, time_ms: f64) -> Result<(), String> {
@@ -479,7 +666,7 @@ impl UiDocument {
             return Err("ui-invalid-clock: expected monotonic milliseconds".into());
         }
         if time_ms != self.time_ms && self.document.is_animating() {
-            self.dirty = true;
+            self.mark_dirty();
         }
         self.time_ms = time_ms;
         Ok(())
@@ -489,7 +676,7 @@ impl UiDocument {
         self.resolve();
         self.document
             .show_validation_message(NodeId::from_u64(id), message);
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
     pub fn can_focus(&mut self, id: u64) -> Result<bool, String> {
@@ -515,7 +702,7 @@ impl UiDocument {
                 self.document.set_focus_to(NodeId::from_u64(id));
             }
         }
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
     pub fn select_input_text(&mut self, id: u64) -> Result<bool, String> {
@@ -534,29 +721,97 @@ impl UiDocument {
         }
         self.document
             .with_text_input(node_id, |mut driver| driver.select_all());
-        self.dirty = true;
+        self.mark_dirty();
         Ok(true)
     }
     pub fn keyboard_focus(&mut self) {
-        self.dirty |= self.document.use_keyboard_focus();
+        let changed = self.document.use_keyboard_focus();
+        self.mark_dirty_if(changed);
     }
     pub fn set_hover(&mut self, id: u64) -> Result<(), String> {
+        self.update_hover(id, None)
+    }
+    pub fn set_hover_at(&mut self, id: u64, x: f64, y: f64) -> Result<(), String> {
+        self.update_hover(id, Some((x as f32, y as f32)))
+    }
+    fn update_hover(&mut self, id: u64, position: Option<(f32, f32)>) -> Result<(), String> {
+        let target = (id != 0).then(|| NodeId::from_u64(id));
         if id != 0 {
             self.element(id)?;
         }
-        self.dirty |= self
-            .document
-            .set_hover_element((id != 0).then(|| NodeId::from_u64(id)));
+        let hover_changed = self.document.set_hover_element(target);
+        self.mark_dirty_if(hover_changed);
+        let stepper = position
+            .filter(|_| target.and_then(|id| self.document.get_node(id))
+                .is_some_and(|node| node.number_stepper_rect().is_some()))
+            .and_then(|(x, y)| self.document.hit(x, y))
+            .filter(|hit| Some(hit.node_id) == target)
+            .and_then(|hit| self.document.number_stepper_part(&hit));
+        let stepper_changed = self.document.set_number_stepper_hover(stepper);
+        self.mark_dirty_if(stepper_changed);
         Ok(())
     }
     pub fn set_active(&mut self, id: u64) -> Result<(), String> {
         if id != 0 {
             self.element(id)?;
         }
-        self.dirty |= self
+        let active_changed = self
             .document
             .set_active_element((id != 0).then(|| NodeId::from_u64(id)));
+        self.mark_dirty_if(active_changed);
         Ok(())
+    }
+    /// Returns `[padLeft, padTop, contentWidth, contentHeight, borderWidth, borderHeight, isVertical]`
+    /// in one native call after resolving layout at most once per dirty revision.
+    pub fn resize_box_metrics(&mut self, id: u64) -> Result<Vec<f64>, String> {
+        self.element(id)?;
+        self.resolve();
+        let node = self.node(id)?;
+        let node_id = NodeId::from_u64(id);
+        let client_w = if node.has_boxes() {
+            f64::from(node.client_width())
+        } else {
+            0.0
+        };
+        let client_h = if node.has_boxes() {
+            f64::from(node.client_height())
+        } else {
+            0.0
+        };
+        let has_box = self
+            .document
+            .get_client_bounding_rect(node_id)
+            .is_some_and(|r| r.width != 0.0 || r.height != 0.0);
+        let (pad_l, pad_t, pad_r, pad_b, brd_l, brd_r, brd_t, brd_b) = if has_box {
+            (
+                parse_css_px(&self.document.resolved_style_value(node_id, "padding-left")),
+                parse_css_px(&self.document.resolved_style_value(node_id, "padding-top")),
+                parse_css_px(&self.document.resolved_style_value(node_id, "padding-right")),
+                parse_css_px(&self.document.resolved_style_value(node_id, "padding-bottom")),
+                parse_css_px(&self.document.resolved_style_value(node_id, "border-left-width")),
+                parse_css_px(&self.document.resolved_style_value(node_id, "border-right-width")),
+                parse_css_px(&self.document.resolved_style_value(node_id, "border-top-width")),
+                parse_css_px(&self.document.resolved_style_value(node_id, "border-bottom-width")),
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+        let content_w = (client_w - pad_l - pad_r).max(0.0);
+        let content_h = (client_h - pad_t - pad_b).max(0.0);
+        let border_w = client_w + brd_l + brd_r;
+        let border_h = client_h + brd_t + brd_b;
+        let vertical = if self
+            .document
+            .resolved_style_value(node_id, "writing-mode")
+            .starts_with("vertical")
+        {
+            1.0
+        } else {
+            0.0
+        };
+        Ok(vec![
+            pad_l, pad_t, content_w, content_h, border_w, border_h, vertical,
+        ])
     }
     pub fn scroll_metrics(&mut self, id: u64) -> Result<Vec<f64>, String> {
         self.element(id)?;
@@ -593,7 +848,7 @@ impl UiDocument {
             y,
             blitz_dom::ScrollBehavior::Instant,
         );
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
     pub fn scroll_into_view(
@@ -623,7 +878,7 @@ impl UiDocument {
             block,
             inline,
         );
-        self.dirty |= !changed.is_empty();
+        self.mark_dirty_if(!changed.is_empty());
         Ok(changed.into_iter().map(NodeId::as_u64).collect())
     }
     /// CSS/wheel deltas are positive towards larger scroll offsets. Return the
@@ -635,11 +890,12 @@ impl UiDocument {
         }
         self.resolve();
         let mut changed = Vec::new();
-        self.dirty |=
-            self.document
-                .scroll_node_by_has_changed(NodeId::from_u64(id), -x, -y, |event| {
-                    changed.push(event.target.as_u64())
-                });
+        let scrolled = self
+            .document
+            .scroll_node_by_has_changed(NodeId::from_u64(id), -x, -y, |event| {
+                changed.push(event.target.as_u64())
+            });
+        self.mark_dirty_if(scrolled);
         Ok(changed)
     }
     /// Snapshot direct-manipulation pan permissions at pointerdown. Bit 0 is X,
@@ -649,6 +905,55 @@ impl UiDocument {
         self.resolve();
         let (x, y) = blitz_dom::touch_action_pan_axes(&self.document, NodeId::from_u64(id));
         Ok(u8::from(x) | (u8::from(y) << 1))
+    }
+
+    /// Handle native scrollbar chrome before delivering pointer events to DOM content.
+    /// `Some` means the scrollbar captured the event, with any scroll targets that changed.
+    #[cfg(feature = "scrollbars")]
+    pub fn scrollbar_pointer(&mut self, phase: &str, x: f32, y: f32) -> Result<Option<Vec<u64>>, String> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("ui-invalid-coordinate: expected finite coordinates".into());
+        }
+        if phase == "cancel" {
+            let a = self.document.end_scrollbar_drag();
+            let b = self.document.update_scrollbar_hover_at(None);
+            self.mark_dirty_if(a || b);
+            return Ok(None);
+        }
+
+        self.resolve();
+        let viewport_scroll = self.document.viewport_scroll();
+        let point = (x + viewport_scroll.x as f32, y + viewport_scroll.y as f32);
+        let hit = self.document.select_popup_hit(f64::from(x), f64::from(y)).is_none().then_some(point);
+        let mut changed = Vec::new();
+        let consumed = match phase {
+            "down" => {
+                let hovered = self.document.update_scrollbar_hover_at(hit);
+                let captured = hit.is_some_and(|(x, y)| self.document.begin_scrollbar_drag(x, y));
+                self.mark_dirty_if(hovered || captured);
+                captured
+            }
+            "move" if self.document.scrollbar_drag_target().is_some() => {
+                let dragged = self.document.drag_scrollbar(point.0, point.1, &mut |event| {
+                    changed.push(event.target.as_u64());
+                });
+                self.mark_dirty_if(dragged);
+                true
+            }
+            "move" => {
+                let hovered = self.document.update_scrollbar_hover_at(hit);
+                self.mark_dirty_if(hovered);
+                false
+            }
+            "up" => {
+                let captured = self.document.end_scrollbar_drag();
+                let hovered = self.document.update_scrollbar_hover_at(hit);
+                self.mark_dirty_if(captured || hovered);
+                captured
+            }
+            _ => return Err("ui-invalid-pointer-phase: expected down, move, up or cancel".into()),
+        };
+        Ok(consumed.then_some(changed))
     }
     pub fn focused(&self) -> u64 {
         self.document
@@ -695,7 +1000,7 @@ impl UiDocument {
     pub fn set_select_index(&mut self, id: u64, index: i32) -> Result<(), String> {
         self.select_index(id)?;
         self.document.set_select_index(NodeId::from_u64(id), index);
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
     pub fn option_selected(&self, id: u64) -> Result<bool, String> {
@@ -708,14 +1013,14 @@ impl UiDocument {
         self.option_selected(id)?;
         self.document
             .set_option_selected(NodeId::from_u64(id), selected);
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
     pub fn select_key(&mut self, id: u64, key: &str) -> Result<bool, String> {
         self.select_index(id)?;
         self.resolve();
         let changed = self.document.select_key(NodeId::from_u64(id), key);
-        self.dirty = true;
+        self.mark_dirty();
         Ok(changed)
     }
     pub fn select_pointer(
@@ -733,13 +1038,13 @@ impl UiDocument {
         let changed = self
             .document
             .select_pointer(NodeId::from_u64(id), x, y, commit);
-        self.dirty = true;
+        self.mark_dirty();
         Ok(changed)
     }
     pub fn select_close(&mut self, id: u64) -> Result<(), String> {
         self.select_index(id)?;
         self.document.select_close(NodeId::from_u64(id));
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
     pub fn input_checked(&self, id: u64) -> Result<bool, String> {
@@ -752,7 +1057,7 @@ impl UiDocument {
         self.input_checked(id)?;
         self.document
             .set_input_checked(NodeId::from_u64(id), checked);
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
     pub fn radio_group(&self, id: u64) -> Result<Vec<u64>, String> {
@@ -765,9 +1070,11 @@ impl UiDocument {
             .collect())
     }
     pub fn set_input_value(&mut self, id: u64, value: &str) -> Result<(), String> {
-        self.input_value(id)?;
+        if self.input_value(id)? == value {
+            return Ok(());
+        }
         self.document.set_input_value(NodeId::from_u64(id), value);
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
     pub fn form_owner(&self, id: u64) -> Result<u64, String> {
@@ -782,7 +1089,7 @@ impl UiDocument {
         if !self.document.reset_form(NodeId::from_u64(id)) {
             return Err("ui-invalid-node: expected a form".into());
         }
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
     /// Pointer defaults and painting use the same native value and thumb geometry.
@@ -790,22 +1097,25 @@ impl UiDocument {
         if !x.is_finite() || !y.is_finite() {
             return Err("ui-invalid-coordinate: expected finite coordinates".into());
         }
-        let rect = self.rect(id)?;
+        let node_id = NodeId::from_u64(id);
+        self.resolve();
+        let point = self.document.viewport_to_local_point(node_id, x, y);
         let node = self.node(id)?;
         let constraints = node
             .element_data()
             .unwrap()
             .range_constraints()
             .ok_or("ui-invalid-node: expected a range input")?;
-        let (vertical, reversed) = node.range_axis();
-        let thumb = blitz_dom::node::RANGE_THUMB_SIZE.min(rect[2]).min(rect[3]);
-        let (position, length) = if vertical {
-            (y - rect[1], rect[3])
-        } else {
-            (x - rect[0], rect[2])
+        let Some(point) = point else {
+            return Ok(());
         };
-        let ratio = if length > thumb {
-            ((position - thumb / 2.0) / (length - thumb)).clamp(0.0, 1.0)
+        let (vertical, reversed) = node.range_axis();
+        let layout = node.final_layout();
+        let size = vello_common::kurbo::Size::new(layout.size.width.into(), layout.size.height.into());
+        let (start, end) = node.range_travel(size, node.range_thumb_size(size));
+        let position = if vertical { point.y } else { point.x };
+        let ratio = if end > start {
+            ((position - start) / (end - start)).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -849,17 +1159,10 @@ impl UiDocument {
         if hit.node_id != NodeId::from_u64(id) {
             return Ok(0);
         }
-        let Some(rect) = self.node(id)?.number_stepper_rect() else {
+        if !self.document.number_stepper_visible(self.node(id)?) {
             return Ok(0);
-        };
-        let point = vello_common::kurbo::Point::new(f64::from(hit.x), f64::from(hit.y));
-        Ok(if !rect.contains(point) {
-            0
-        } else if point.y < rect.center().y {
-            1
-        } else {
-            -1
-        })
+        }
+        Ok(self.document.number_stepper_part(&hit).map_or(0, |(_, step)| step))
     }
     /// User number stepping accepts step=any as a unit increment, as native browsers do.
     pub fn number_step(&mut self, id: u64, count: i32) -> Result<(), String> {
@@ -908,7 +1211,7 @@ impl UiDocument {
             return Ok(false);
         }
         let accepted = self.document.set_input_text(node_id, value);
-        self.dirty |= accepted;
+        self.mark_dirty_if(accepted);
         Ok(accepted)
     }
     /// Native keyboard editing and the rendered caret borrow the same editor.
@@ -946,55 +1249,73 @@ impl UiDocument {
                 let (anchor, caret) = (byte_index(anchor), byte_index(caret));
                 driver.select_byte_range(anchor, caret);
             });
-        self.dirty = true;
+        self.mark_dirty();
         Ok(())
     }
     pub fn input_bad_input(&self, id: u64) -> Result<bool, String> {
         self.input_value(id)?;
         Ok(self.document.input_bad_input(NodeId::from_u64(id)))
     }
+    pub fn has_detached_candidates(&self) -> bool {
+        self.has_detached_candidates
+    }
     /// Collect only detached subtrees with no reachable JS node wrappers. A
     /// retained descendant also retains its parents and siblings, as in DOM.
     pub fn collect_detached(&mut self, retained: &[u64]) -> Result<usize, String> {
-        let mut roots = std::collections::HashSet::new();
-        roots.insert(self.document.root_node().id);
+        if !self.has_detached_candidates {
+            return Ok(0);
+        }
+        let doc_root = self.document.root_node().id;
+        let mut template_roots = std::collections::HashSet::new();
+        template_roots.insert(doc_root);
         for (_, node) in self.document.tree().iter() {
             if let Some(contents) = node
                 .element_data()
                 .and_then(|element| element.template_contents)
             {
-                roots.insert(contents);
+                template_roots.insert(contents);
             }
         }
+        let mut roots = template_roots.clone();
         for &raw in retained {
-            let mut node = self.node(raw)?;
+            let Ok(mut node) = self.node(raw) else {
+                // JS WeakRefs to nodes replaced by innerHTML/textContent may stay alive until GC.
+                continue;
+            };
             while let Some(parent) = node.parent.or(node.shadow_host_id()) {
-                node = self.document.get_node(parent).unwrap();
+                let Some(next) = self.document.get_node(parent) else {
+                    break;
+                };
+                node = next;
             }
             roots.insert(node.id);
         }
-        let garbage: Vec<_> = self
-            .document
-            .tree()
-            .iter()
-            .filter(|(id, node)| {
-                node.parent.is_none()
-                    && !roots.contains(id)
-                    && matches!(
-                        node.data,
-                        NodeData::Element(_)
-                            | NodeData::Text(_)
-                            | NodeData::Comment { .. }
-                            | NodeData::DocumentFragment(_)
-                    )
-                    && node.shadow_host_id().is_none()
-            })
-            .map(|(id, _)| id)
-            .collect();
+        let mut still_detached = false;
+        let mut garbage = Vec::new();
+        for (id, node) in self.document.tree().iter() {
+            if node.parent.is_none()
+                && !template_roots.contains(&id)
+                && matches!(
+                    node.data,
+                    NodeData::Element(_)
+                        | NodeData::Text(_)
+                        | NodeData::Comment { .. }
+                        | NodeData::DocumentFragment(_)
+                )
+                && node.shadow_host_id().is_none()
+            {
+                if roots.contains(&id) {
+                    still_detached = true;
+                } else {
+                    garbage.push(id);
+                }
+            }
+        }
         let before = self.document.tree().len();
         for id in garbage {
             self.document.mutate().remove_and_drop_node(id);
         }
+        self.has_detached_candidates = still_detached;
         Ok(before - self.document.tree().len())
     }
     /// Empty means unchanged. Otherwise wasm-bindgen copies the complete RGBA
@@ -1053,10 +1374,12 @@ impl UiDocument {
             &mut bytes,
         );
         self.dirty = false;
+        self.layout_resolved = true;
         Ok(bytes)
     }
 
     /// Owns only CPU preparation bytes. The Renderer owns device, textures and submission.
+    #[cfg(feature = "wasm")]
     pub fn paint_gpu(&mut self) -> Result<JsValue, String> {
         if !self.dirty {
             return Ok(JsValue::NULL);
@@ -1066,10 +1389,242 @@ impl UiDocument {
             .serialize(&serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true))
             .map_err(|error| format!("ui-gpu-serialization: {error}"))?;
         self.dirty = false;
+        self.layout_resolved = true;
         Ok(value)
+    }
+
+    pub fn add_font(&mut self, font: Vec<u8>, family_name: Option<String>) -> Result<(), String> {
+        if font.is_empty() {
+            return Ok(());
+        }
+        canvas2d::register_canvas_font(font.clone());
+        let decoded = blitz_dom::decode_font_bytes(&font).into_owned();
+        let _ = self.document.take_resource_errors();
+        self.document
+            .load_resource(blitz_dom::net::ResourceLoadResponse {
+                request_id: 0,
+                node_id: None,
+                resolved_url: None,
+                result: Ok(blitz_dom::net::Resource::Font(
+                    decoded.into(),
+                    blitz_dom::net::FontFaceOverrides {
+                        family_name,
+                        ..Default::default()
+                    },
+                )),
+            });
+        if let Some((_, msg)) = self.document.take_resource_errors().into_iter().next() {
+            return Err(format!("ui-invalid-font: {msg}"));
+        }
+        self.mark_dirty();
+        Ok(())
+    }
+
+    /// Directly binds straight RGBA8 pixel data to a `<canvas>` (or image) DOM element without
+    /// PNG encoding, base64 data URLs, or CSS stylesheet re-parsing.
+    pub fn set_canvas_image(
+        &mut self,
+        id: u64,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> Result<(), String> {
+        self.set_canvas_image_arc(id, width, height, Arc::new(rgba))
+    }
+
+    pub fn viewport_width(&self) -> u32 {
+        self.document.get_viewport().window_size.0
+    }
+
+    pub fn viewport_height(&self) -> u32 {
+        self.document.get_viewport().window_size.1
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn layout_version(&self) -> f64 {
+        self.layout_version as f64
+    }
+
+    /// Marks a `<canvas>` element as an independently composited GPU layer.
+    /// Clears any inline `SpecialElementData::Image` once so Blitz keeps its CSS layout box
+    /// transparent without dirtying or triggering full-document Stylo/Taffy/`vello_gpu` repaints.
+    pub fn set_canvas_layer_promoted(&mut self, id: u64, promoted: bool) -> Result<(), String> {
+        let node_id = NodeId::from_u64(id);
+        let node = self
+            .document
+            .get_node_mut(node_id)
+            .ok_or_else(|| "ui-stale-node: node identity is no longer live".to_owned())?;
+        let element = node
+            .element_data_mut()
+            .ok_or_else(|| "ui-invalid-node: expected an element".to_owned())?;
+        if promoted && matches!(element.special_data, SpecialElementData::Image(_)) {
+            element.special_data = SpecialElementData::None;
+            self.mark_dirty();
+        }
+        Ok(())
+    }
+
+    /// Returns the promoted layer's physical box and corner radius, followed by the
+    /// physical width and height of the UI viewport that owns that box.
+    pub fn element_layer_rect(&mut self, id: u64) -> Result<Vec<f64>, String> {
+        self.element(id)?;
+        let viewport = self.document.get_viewport();
+        let scale = f64::from(viewport.scale());
+        let (viewport_width, viewport_height) = viewport.window_size;
+        let node_id = NodeId::from_u64(id);
+        let rect_opt = match self.document.get_client_bounding_rect(node_id) {
+            Some(r) => Some(r),
+            None if self.dirty => {
+                self.resolve();
+                self.document.get_client_bounding_rect(node_id)
+            }
+            None => None,
+        };
+        let Some(rect) = rect_opt else {
+            return Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0, viewport_width.into(), viewport_height.into()]);
+        };
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0, viewport_width.into(), viewport_height.into()]);
+        }
+        // Parse resolved border-top-left-radius if present (px).
+        let br_str = self
+            .document
+            .resolved_style_value(node_id, "border-top-left-radius");
+        let br_css: f64 = br_str
+            .split_whitespace()
+            .next()
+            .and_then(|tok| tok.strip_suffix("px").unwrap_or(tok).parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        Ok(vec![
+            rect.x * scale,
+            rect.y * scale,
+            rect.width * scale,
+            rect.height * scale,
+            br_css * scale,
+            viewport_width.into(),
+            viewport_height.into(),
+        ])
     }
 }
 
+impl UiDocument {
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn set_canvas_texture(&mut self, id: u64, texture: u32, width: u32, height: u32) -> Result<(), String> {
+        let node_id = NodeId::from_u64(id);
+        let node = self.document.get_node_mut(node_id)
+            .ok_or("ui-stale-node: node identity is no longer live")?;
+        if !node.element_data().is_some_and(|element| element.name.local == blitz_dom::local_name!("canvas")) {
+            return Err("ui-invalid-node: expected a canvas element".into());
+        }
+        if texture != 0 && (width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32) {
+            return Err("ui-invalid-canvas-image: invalid texture dimensions".into());
+        }
+        let element = node.element_data_mut().ok_or("ui-invalid-node: expected a canvas element")?;
+        element.special_data = if texture == 0 {
+            if !matches!(element.special_data, SpecialElementData::Canvas(_)) { return Ok(()); }
+            SpecialElementData::None
+        } else {
+            SpecialElementData::Canvas(blitz_dom::node::CanvasData {
+                custom_paint_source_id: u64::from(texture),
+                texture_size: Some([width, height]),
+            })
+        };
+        self.mark_dirty();
+        Ok(())
+    }
+
+    /// Zero-copy Rust-to-Rust bitmap handoff from `Canvas2D` into a Blitz DOM element.
+    pub fn set_canvas_image_arc(
+        &mut self,
+        id: u64,
+        width: u32,
+        height: u32,
+        rgba: Arc<Vec<u8>>,
+    ) -> Result<(), String> {
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width == 0 || height == 0 || rgba.len() != expected {
+            return Err("ui-invalid-canvas-image: invalid dimensions or RGBA buffer length".into());
+        }
+        let node_id = NodeId::from_u64(id);
+        let node = self
+            .document
+            .get_node_mut(node_id)
+            .ok_or_else(|| "ui-stale-node: node identity is no longer live".to_owned())?;
+        let element = node
+            .element_data_mut()
+            .ok_or_else(|| "ui-invalid-node: expected an element".to_owned())?;
+        element.special_data =
+            SpecialElementData::Image(Box::new(ImageData::Raster(RasterImageData::new(
+                width, height, rgba,
+            ))));
+        self.mark_dirty();
+        Ok(())
+    }
+}
+
+#[cfg(feature = "gpu-wgpu")]
+pub use gpu::DirectGpuImages;
+#[cfg(feature = "gpu-wgpu")]
+pub use vello_gpu;
+
+#[cfg(feature = "gpu-wgpu")]
+impl UiDocument {
+    /// Returns the most recent paint phase timing profile (`resolve_us`, `paint_scene_us`,
+    /// `uploaded_image_bytes`, `image_count`, `dirty_paints`).
+    pub fn last_paint_profile(&self) -> UiPaintProfile {
+        self.paint_profile
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn reset_gpu_image_cache(&mut self) {
+        self.gpu_image_cache.clear();
+    }
+
+    /// Resolve layout and encode the UI scene directly into `vello_gpu::Scene` for hardware GPU
+    /// rasterization via `vello_gpu::Renderer` (zero CPU pixel rasterization).
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn paint_vello_gpu(
+        &mut self,
+        scene: &mut vello_gpu::Scene,
+        resources: &mut vello_gpu::Resources,
+        backdrop: bool,
+    ) -> Result<Option<gpu::DirectGpuImages>, String> {
+        if !self.dirty {
+            return Ok(None);
+        }
+        let t0 = std::time::Instant::now();
+        self.resolve();
+        let resolve_us = t0.elapsed().as_micros() as u64;
+        let t1 = std::time::Instant::now();
+        let viewport = self.document.get_viewport();
+        let (width, height) = viewport.window_size;
+        let scale = f64::from(viewport.scale());
+        let mut painter =
+            gpu::DirectGpuPainter::new(scene, resources, &mut self.gpu_image_cache, width, height, backdrop);
+        paint_scene(&mut painter, &mut self.document, scale, width, height, 0, 0);
+        let images = painter.finish();
+        let paint_scene_us = t1.elapsed().as_micros() as u64;
+        let uploaded_image_bytes: u64 = images.bitmaps.iter().map(|im| im.rgba.len() as u64).sum();
+        self.paint_profile = UiPaintProfile {
+            resolve_us,
+            paint_scene_us,
+            uploaded_image_bytes,
+            image_count: (images.bitmaps.len() + images.canvas_textures.len()) as u32,
+            dirty_paints: self.paint_profile.dirty_paints.saturating_add(1),
+        };
+        self.dirty = false;
+        self.layout_resolved = true;
+        Ok(Some(images))
+    }
+}
+
+#[cfg(any(feature = "wasm", test))]
 impl UiDocument {
     fn prepare_gpu(&mut self) -> Result<vello_gpu::portable::Frame, String> {
         self.resolve();
@@ -1096,6 +1651,60 @@ mod tests {
     }
     fn find(doc: &UiDocument, selector: &str) -> u64 {
         doc.query(doc.root(), selector).unwrap()[0]
+    }
+
+    #[test]
+    fn dynamically_created_svg_repaints_after_path_changes_and_removal() {
+        const SVG: &str = "http://www.w3.org/2000/svg";
+        let mut doc = doc("<style>body{margin:0}</style><main></main>");
+        let main = find(&doc, "main");
+        let svg = doc.create_element_ns(Some(SVG.into()), "svg").unwrap();
+        let path = doc.create_element_ns(Some(SVG.into()), "path").unwrap();
+        assert_eq!(doc.namespace_uri(svg).unwrap().as_deref(), Some(SVG));
+        doc.set_attribute(svg, "width", Some("80".into())).unwrap();
+        doc.set_attribute(svg, "height", Some("80".into())).unwrap();
+        doc.set_attribute(svg, "viewBox", Some("0 0 8 8".into())).unwrap();
+        assert_eq!(doc.attribute(svg, "viewBox").unwrap().as_deref(), Some("0 0 8 8"));
+        doc.set_attribute(path, "fill", Some("#f00".into())).unwrap();
+        doc.set_attribute(path, "d", Some("M1 1H3V3H1Z".into())).unwrap();
+        doc.insert(svg, path, 0).unwrap();
+        doc.insert(main, svg, 0).unwrap();
+
+        let sample = (20 * 100 + 20) * 4;
+        let paint = doc.paint().unwrap();
+        assert_eq!(&paint[sample..sample + 4], &[255, 0, 0, 255]);
+
+        doc.set_attribute(path, "d", Some("M5 5H7V7H5Z".into())).unwrap();
+        let moved = (60 * 100 + 60) * 4;
+        let moved_paint = doc.paint().unwrap();
+        assert_eq!(moved_paint[sample + 3], 0);
+        assert_eq!(&moved_paint[moved..moved + 4], &[255, 0, 0, 255]);
+
+        doc.remove(path).unwrap();
+        assert_eq!(doc.paint().unwrap()[moved + 3], 0);
+    }
+
+    #[test]
+    fn resolved_cursor_follows_hover_inheritance_and_style_changes() {
+        let mut doc = doc(
+            "<style>button:hover { cursor: pointer }</style><button><span>Start</span></button>",
+        );
+        let span = find(&doc, "span");
+        assert_eq!(doc.resolved_cursor(), Some(CursorIcon::Default));
+
+        doc.set_hover(span).unwrap();
+        doc.resolve();
+        assert_eq!(doc.resolved_cursor(), Some(CursorIcon::Pointer));
+
+        let button = find(&doc, "button");
+        doc.set_attribute(button, "style", Some("cursor: none".into()))
+            .unwrap();
+        doc.resolve();
+        assert_eq!(doc.resolved_cursor(), None);
+
+        doc.set_hover(0).unwrap();
+        doc.resolve();
+        assert_eq!(doc.resolved_cursor(), Some(CursorIcon::Default));
     }
 
     #[test]
@@ -1176,6 +1785,26 @@ mod tests {
         doc.set_viewport(140, 120, 1.0).unwrap();
         assert_eq!(doc.computed_style(fallback, "display").unwrap(), "none");
         assert_eq!(doc.rect(fallback).unwrap(), vec![0.0; 4]);
+    }
+
+    #[test]
+    fn viewport_units_keep_precision_inside_css_math() {
+        let mut doc = doc(
+            "<style>:root { --unit: min(calc(100vw / 3840), calc(100vh / 2160)); }
+             #target { width: calc(2284 * var(--unit)); height: calc(270 * var(--unit)); }</style>
+             <div id='target'></div>",
+        );
+        let target = find(&doc, "#target");
+        doc.set_viewport(2560, 1440, 2.0).unwrap();
+        let [_, _, width, height] = <[f64; 4]>::try_from(doc.rect(target).unwrap()).unwrap();
+        assert!((width - 2284.0 / 3.0).abs() < 0.6, "{width}");
+        assert!((height - 90.0).abs() < 0.6, "{height}");
+        doc.set_viewport(1600, 900, 1.25).unwrap();
+        assert!((doc.rect(target).unwrap()[2] - width).abs() < 0.6);
+        doc.set_viewport(2000, 1440, 2.0).unwrap();
+        let resized = doc.rect(target).unwrap();
+        assert!((resized[2] - 2284.0 * 1000.0 / 3840.0).abs() < 0.6);
+        assert!((resized[3] - 270.0 * 1000.0 / 3840.0).abs() < 0.6);
     }
 
     #[test]
@@ -1480,7 +2109,9 @@ mod tests {
         assert!(!doc.select_key(select, "ArrowDown").unwrap());
         assert_eq!(doc.input_value(select).unwrap(), "b");
         doc.paint().unwrap();
-        doc.select_pointer(select, 20.0, 20.0, false).unwrap();
+        // The first activation opens the popup, even when its rows will cover the control.
+        assert!(!doc.select_pointer(select, 20.0, 20.0, true).unwrap());
+        assert_eq!(doc.input_value(select).unwrap(), "b");
         let popup = doc
             .document
             .select_popup_rect(NodeId::from_u64(select))
@@ -1898,10 +2529,7 @@ mod tests {
         let idle = doc.paint().unwrap();
         doc.set_hover(input).unwrap();
         let hover = doc.paint().unwrap();
-        assert!(
-            hover == idle,
-            "native number buttons are already visible before hover"
-        );
+        assert_ne!(hover, idle, "desktop number buttons appear on hover");
         doc.focus(input, false).unwrap();
         let focused = doc.paint().unwrap();
         for y in 28..44 {
@@ -2377,6 +3005,56 @@ mod tests {
     }
 
     #[test]
+    fn explicit_radial_gradient_lengths_follow_device_scale() {
+        for scale in [1, 2] {
+            let width = 256 * scale;
+            let mut doc = UiDocument::new(
+                "<style>html,body{margin:0;width:100%;height:100%}body{background:radial-gradient(ellipse 80px 45px at 120px 50%,red,transparent 40px),black}</style>",
+                width, 128 * scale, scale as f32, Vec::new(),
+            ).unwrap();
+            let pixels = doc.paint().unwrap();
+            let red = |x, y| pixels[(4 * scale * (y * width + x)) as usize];
+            assert!(red(120, 64) > 240);
+            assert!((100..150).contains(&red(140, 64)));
+            assert!(red(162, 64) < 10);
+        }
+    }
+
+    #[test]
+    fn fractional_borders_keep_all_four_edges_on_retina() {
+        let mut doc = UiDocument::new(
+            "<style>body{margin:0;background:black}div{position:absolute;left:8px;top:8px;box-sizing:border-box;width:20px;height:20px;border:.5px solid red}</style><div></div>",
+            80, 80, 2.0, Vec::new(),
+        ).unwrap();
+        let pixels = doc.paint().unwrap();
+        let red = |x: usize, y: usize| pixels[4 * (y * 80 + x)];
+        for (x, y) in [(16, 36), (55, 36), (36, 16), (36, 55)] {
+            assert!(red(x, y) > 240, "missing edge at {x},{y}");
+        }
+        assert_eq!(red(17, 36), 0);
+        assert_eq!(red(54, 36), 0);
+    }
+
+    #[test]
+    fn authored_range_parts_paint_and_share_pointer_travel() {
+        let mut doc = UiDocument::new(
+            "<style>body{margin:0;background:black}input{appearance:none;position:absolute;left:0;top:0;width:100px;height:24px;margin:0}input::-webkit-slider-runnable-track{height:6px;background:linear-gradient(90deg, lime 25%, blue 25%)}input::-webkit-slider-thumb{width:10px;height:22px;background:red}</style><input type=range min=0 max=100 value=50>",
+            110, 32, 1.0, Vec::new(),
+        ).unwrap();
+        let input = find(&doc, "input");
+        let pixels = doc.paint().unwrap();
+        let pixel = |x: usize, y: usize| &pixels[4 * (y * 110 + x)..4 * (y * 110 + x + 1)];
+        assert_eq!(pixel(15, 12), [0, 255, 0, 255]);
+        assert_eq!(pixel(35, 12), [0, 0, 255, 255]);
+        assert_eq!(pixel(46, 4), [255, 0, 0, 255]);
+        assert_eq!(pixel(44, 4), [0, 0, 0, 255]);
+        doc.range_pointer(input, 5.0, 12.0).unwrap();
+        assert_eq!(doc.input_value(input).unwrap(), "0");
+        doc.range_pointer(input, 90.0, 12.0).unwrap();
+        assert_eq!(doc.input_value(input).unwrap(), "94");
+    }
+
+    #[test]
     fn raster_bytes_are_premultiplied_rgba_with_group_opacity() {
         let mut doc = doc(
             "<style>body{margin:0}section{width:50px;height:50px;background:red;opacity:.5}div{width:50px;height:50px;background:blue}</style><section><div></div></section>",
@@ -2693,5 +3371,223 @@ mod resource_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dom_write_dedup_keeps_clean_document_clean() {
+        let mut doc = UiDocument::new(
+            "<div id='label'>HP 100</div><div id='box'><span>ok</span></div><input id='inp' value='abc'>",
+            160,
+            80,
+            1.0,
+            vec![],
+        )
+        .unwrap();
+        let label = doc.query(doc.root(), "#label").unwrap()[0];
+        let box_el = doc.query(doc.root(), "#box").unwrap()[0];
+        let inp = doc.query(doc.root(), "#inp").unwrap()[0];
+        let _ = doc.paint().unwrap();
+        assert!(!doc.is_dirty());
+
+        // Identical writes must not mark the document dirty.
+        doc.set_text_content(label, "HP 100").unwrap();
+        assert!(!doc.is_dirty());
+        doc.set_input_value(inp, "abc").unwrap();
+        assert!(!doc.is_dirty());
+        doc.set_inner_html(box_el, "<span>ok</span>").unwrap();
+        let _ = doc.paint().unwrap();
+        assert!(!doc.is_dirty());
+        doc.set_inner_html(box_el, "<span>ok</span>").unwrap();
+        assert!(!doc.is_dirty());
+
+        // Real changes still dirty the document.
+        doc.set_text_content(label, "HP 99").unwrap();
+        assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn promoted_canvas_layer_clears_inline_image_and_reads_cached_rect() {
+        let mut doc = UiDocument::new(
+            "<style>body{margin:0}#mini{width:120px;height:80px;border-radius:12px}</style><canvas id='mini'></canvas>",
+            200,
+            120,
+            2.0,
+            vec![],
+        )
+        .unwrap();
+        let mini = doc.query(doc.root(), "#mini").unwrap()[0];
+        doc.set_canvas_image(mini, 2, 2, vec![255; 16]).unwrap();
+        let _ = doc.paint().unwrap();
+        assert!(!doc.is_dirty());
+
+        doc.set_canvas_layer_promoted(mini, true).unwrap();
+        assert!(doc.is_dirty());
+        let _ = doc.paint().unwrap();
+        assert!(!doc.is_dirty());
+
+        // Promoting again is a no-op and keeps document clean.
+        doc.set_canvas_layer_promoted(mini, true).unwrap();
+        assert!(!doc.is_dirty());
+
+        let rect = doc.element_layer_rect(mini).unwrap();
+        assert_eq!(rect.len(), 7);
+        assert!((rect[2] - 240.0).abs() < 1.0, "scaled width={}", rect[2]);
+        assert!((rect[3] - 160.0).abs() < 1.0, "scaled height={}", rect[3]);
+        assert!((rect[4] - 24.0).abs() < 1.0, "scaled radius={}", rect[4]);
+        assert_eq!(rect[5..], [200.0, 120.0]);
+    }
+
+    #[test]
+    fn add_font_registers_bytes_and_rejects_invalid_font() {
+        let mut doc = UiDocument::new("<p>Hello</p>", 120, 40, 1.0, vec![]).unwrap();
+        let ttf = include_bytes!(
+            "../../../third_party/blitz/packages/blitz-dom/tests/fonts/dejavu-sans-ascii.ttf"
+        )
+        .to_vec();
+        doc.add_font(ttf, Some("DejaVuTest".into())).unwrap();
+        assert!(doc.is_dirty());
+        let err = doc.add_font(vec![0, 1, 2, 3], None).unwrap_err();
+        assert!(err.contains("ui-invalid-font"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn set_text_content_mutates_single_text_child_in_place() {
+        let mut doc = UiDocument::new("<span id='hud'>HP 100</span>", 120, 40, 1.0, vec![]).unwrap();
+        let hud = doc.query(doc.root(), "#hud").unwrap()[0];
+        let _ = doc.paint().unwrap();
+        let children_before = doc.children(hud).unwrap();
+        assert_eq!(children_before.len(), 1);
+        let text_child_id = children_before[0];
+
+        doc.set_text_content(hud, "HP 88").unwrap();
+        assert!(doc.is_dirty());
+        assert_eq!(doc.text_content(hud).unwrap(), "HP 88");
+        let children_after = doc.children(hud).unwrap();
+        assert_eq!(
+            children_after,
+            vec![text_child_id],
+            "single text child should be mutated in place without recreating nodes"
+        );
+        assert!(
+            !doc.has_detached_candidates(),
+            "in-place text mutation should not mark detached GC candidates"
+        );
+    }
+
+    #[test]
+    fn detached_candidate_tracking_reclaims_orphans_and_clears_when_clean() {
+        let mut doc = UiDocument::new("<div id='host'></div>", 64, 64, 1.0, vec![]).unwrap();
+        assert!(!doc.has_detached_candidates());
+        let host = doc.query(doc.root(), "#host").unwrap()[0];
+        let orphan = doc.create_element("span").unwrap();
+        assert!(doc.has_detached_candidates());
+        // While JS retains `orphan`, collect_detached must keep it alive and keep tracking.
+        assert_eq!(doc.collect_detached(&[orphan]).unwrap(), 0);
+        assert!(doc.has_detached_candidates());
+        // Attaching `orphan` into the live tree leaves zero detached roots after collection.
+        doc.insert(host, orphan, 0).unwrap();
+        assert_eq!(doc.collect_detached(&[]).unwrap(), 0);
+        assert!(!doc.has_detached_candidates());
+        // Removing it without retaining lets collect_detached reclaim it and clear the flag.
+        doc.remove(orphan).unwrap();
+        assert!(doc.has_detached_candidates());
+        assert_eq!(doc.collect_detached(&[]).unwrap(), 1);
+        assert!(!doc.has_detached_candidates());
+    }
+
+    #[test]
+    fn resolve_caches_layout_until_mutated_and_resize_box_metrics_matches() {
+        let mut doc = UiDocument::new(
+            "<style>body{margin:0}#box{box-sizing:content-box;width:100px;height:40px;padding:6px 8px;border:2px solid #fff;}</style><div id='box'></div>",
+            320,
+            200,
+            1.0,
+            vec![],
+        )
+        .unwrap();
+        let box_id = doc.query(doc.root(), "#box").unwrap()[0];
+        let v0 = doc.layout_version();
+        let m0 = doc.resize_box_metrics(box_id).unwrap();
+        assert!(doc.layout_resolved);
+        assert_eq!(m0, vec![8.0, 6.0, 100.0, 40.0, 120.0, 56.0, 0.0]);
+        // Repeated read without mutation must not bump layout_version or invalidate layout_resolved.
+        let m1 = doc.resize_box_metrics(box_id).unwrap();
+        assert_eq!(m1, m0);
+        assert_eq!(doc.layout_version(), v0);
+        // Mutating style invalidates layout_resolved, bumps layout_version, and updates metrics.
+        doc.set_style(box_id, "width", "140px", "").unwrap();
+        assert!(!doc.layout_resolved);
+        assert!(doc.layout_version() > v0);
+        let m2 = doc.resize_box_metrics(box_id).unwrap();
+        assert!(doc.layout_resolved);
+        assert_eq!(m2, vec![8.0, 6.0, 140.0, 40.0, 160.0, 56.0, 0.0]);
+    }
+
+    #[test]
+    fn shadow_root_child_remove_and_collect_rebuilds_host_layout() {
+        let mut doc = UiDocument::new("<div id='host'></div>", 320, 200, 1.0, vec![]).unwrap();
+        let host = doc.query(doc.root(), "#host").unwrap()[0];
+        let shadow = doc.attach_shadow(host).unwrap();
+        let child = doc.create_element("div").unwrap();
+        doc.set_style(child, "width", "100px", "").unwrap();
+        doc.set_style(child, "height", "40px", "").unwrap();
+        doc.insert(shadow, child, 0).unwrap();
+        let _ = doc.paint().unwrap();
+
+        doc.remove(child).unwrap();
+        assert_eq!(doc.collect_detached(&[]).unwrap(), 1);
+        // Must rebuild the shadow host's layout_children instead of panicking on a freed SlotMap key.
+        let _ = doc.paint().unwrap();
+        assert_eq!(doc.rect(host).unwrap()[3], 0.0);
+    }
+
+    #[test]
+    fn shadow_root_fixed_child_remove_and_collect_prunes_hoisted_layout() {
+        let mut doc = UiDocument::new(
+            "<div id='host'></div><div id='sibling'>ok</div>",
+            320,
+            200,
+            1.0,
+            vec![],
+        )
+        .unwrap();
+        let host = doc.query(doc.root(), "#host").unwrap()[0];
+        let sibling = doc.query(doc.root(), "#sibling").unwrap()[0];
+        let shadow = doc.attach_shadow(host).unwrap();
+        let modal = doc.create_element("div").unwrap();
+        doc.set_style(modal, "position", "fixed", "").unwrap();
+        doc.set_style(modal, "left", "10px", "").unwrap();
+        doc.set_style(modal, "top", "10px", "").unwrap();
+        doc.set_style(modal, "width", "80px", "").unwrap();
+        doc.set_style(modal, "height", "60px", "").unwrap();
+        doc.insert(shadow, modal, 0).unwrap();
+        let _ = doc.paint().unwrap();
+
+        doc.remove(modal).unwrap();
+        assert_eq!(doc.collect_detached(&[]).unwrap(), 1);
+        doc.set_text_content(sibling, "updated").unwrap();
+        let _ = doc.paint().unwrap();
+    }
+
+    #[test]
+    fn remove_and_drop_all_children_prunes_hoisted_and_layout_children() {
+        let mut doc = UiDocument::new(
+            "<div id='box'><div style='position:fixed;left:0;top:0;width:40px;height:40px'></div><div style='width:50px;height:30px'></div></div>",
+            320,
+            200,
+            1.0,
+            vec![],
+        )
+        .unwrap();
+        let container = doc.query(doc.root(), "#box").unwrap()[0];
+        let _ = doc.paint().unwrap();
+        assert_eq!(doc.rect(container).unwrap()[3], 30.0);
+
+        doc.document
+            .mutate()
+            .remove_and_drop_all_children(NodeId::from_u64(container));
+        doc.mark_dirty();
+        let _ = doc.paint().unwrap();
+        assert_eq!(doc.rect(container).unwrap()[3], 0.0);
     }
 }

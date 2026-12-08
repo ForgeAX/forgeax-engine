@@ -23,9 +23,7 @@ export function commandInvocation(
   platform: NodeJS.Platform = process.platform,
   comSpec = process.env.ComSpec ?? process.env.COMSPEC ?? 'cmd.exe',
 ): CommandInvocation {
-  if (platform !== 'win32' || /\.exe$/i.test(command)) {
-    return { file: command, args, options: {} };
-  }
+  if (platform !== 'win32' || /\.exe$/i.test(command)) return { file: command, args, options: {} };
   return {
     file: comSpec,
     args: ['/d', '/s', '/c', command, ...args],
@@ -64,9 +62,8 @@ export function execFileCommand(
         typeof cause !== 'object' ||
         !('code' in cause) ||
         cause.code !== 'ENOEXEC'
-      ) {
+      )
         throw cause;
-      }
       return execFileAsync('/bin/sh', ['-c', 'exec "$0" "$@"', command, ...args], execOptions);
     })
     .then((result) => ({

@@ -1,4 +1,10 @@
 import { fnv1aUtf16 } from '@forgeax/engine-types';
+import {
+  type AttributeFormat,
+  type AttributeKey,
+  CANONICAL_ATTRIBUTE_KEYS,
+  defaultFormatForKey,
+} from '@forgeax/modeling-kernel';
 // @forgeax/engine-runtime - Vertex attribute layout SSOT (14-key closed set
 // to GPUVertexBufferLayout derived function).
 //
@@ -47,26 +53,6 @@ import {
   type VertexAttributeStorage,
 } from '@forgeax/engine-types';
 
-const ATTRIBUTE_FORMAT_MAP = {
-  position: 'float32x3' as const,
-  normal: 'float32x3' as const,
-  uv: 'float32x2' as const,
-  tangent: 'float32x4' as const,
-  skinIndex: 'uint16x4' as const,
-  skinWeight: 'float32x4' as const,
-  uv1: 'float32x2' as const,
-  uv2: 'float32x2' as const,
-  uv3: 'float32x2' as const,
-  uv4: 'float32x2' as const,
-  uv5: 'float32x2' as const,
-  uv6: 'float32x2' as const,
-  uv7: 'float32x2' as const,
-  color: 'float32x4' as const,
-  tangentFrame: 'uint32' as const,
-} as const;
-
-type AttributeKey = keyof typeof ATTRIBUTE_FORMAT_MAP;
-type AttributeFormat = (typeof ATTRIBUTE_FORMAT_MAP)[AttributeKey] | 'unorm8x4' | 'unorm16x4';
 const SKIN_WEIGHT_PRESENT = 1 << 5;
 const SKIN_WEIGHT_FORMAT_BITS = SKIN_WEIGHT_UNORM8 | SKIN_WEIGHT_UNORM16;
 
@@ -80,10 +66,7 @@ export interface GpuVertexBufferLayoutEntry {
   readonly stepMode?: 'vertex' | 'instance' | undefined;
 }
 
-const isAttributeKey = (key: string): key is AttributeKey => key in ATTRIBUTE_FORMAT_MAP;
-
-export const CANONICAL_KEYS: readonly AttributeKey[] =
-  Object.keys(ATTRIBUTE_FORMAT_MAP).filter(isAttributeKey);
+export const CANONICAL_KEYS: readonly AttributeKey[] = CANONICAL_ATTRIBUTE_KEYS;
 const UV_KEYS: readonly AttributeKey[] = CANONICAL_KEYS.filter(
   (key) => key === 'uv' || key.startsWith('uv'),
 );
@@ -235,7 +218,7 @@ export function deriveVertexBufferLayoutFromProjection(
       layouts[stream]?.attributes.push({
         shaderLocation,
         offset,
-        format: ATTRIBUTE_FORMAT_MAP[key],
+        format: defaultFormatForKey(key),
       });
     },
   );
@@ -294,11 +277,33 @@ export function deriveVertexCount(
   return Number.isSafeInteger(count) ? count : undefined;
 }
 
+export type VertexAttributeArray = Float32Array | Uint8Array | Uint16Array | Uint32Array;
+type VertexAttributeArrayCtor = {
+  new (length: number): VertexAttributeArray;
+  new (buffer: ArrayBufferLike, byteOffset?: number, length?: number): VertexAttributeArray;
+  readonly BYTES_PER_ELEMENT: number;
+};
+
+const FORMAT_INFO: Readonly<
+  Record<
+    string,
+    {
+      readonly bytes: number;
+      readonly storage: 'float32' | 'uint8' | 'uint16' | 'uint32';
+      readonly ctor: VertexAttributeArrayCtor;
+    }
+  >
+> = {
+  uint32: { bytes: 4, storage: 'uint32', ctor: Uint32Array },
+  unorm8x4: { bytes: 4, storage: 'uint8', ctor: Uint8Array },
+  uint16x4: { bytes: 8, storage: 'uint16', ctor: Uint16Array },
+  unorm16x4: { bytes: 8, storage: 'uint16', ctor: Uint16Array },
+  float32x2: { bytes: 8, storage: 'float32', ctor: Float32Array },
+  float32x3: { bytes: 12, storage: 'float32', ctor: Float32Array },
+};
+
 function bytesForFormat(format: string): number {
-  if (format === 'uint32' || format === 'unorm8x4') return 4;
-  if (format === 'uint16x4' || format === 'unorm16x4' || format === 'float32x2') return 8;
-  if (format === 'float32x3') return 12;
-  return 16;
+  return FORMAT_INFO[format]?.bytes ?? 16;
 }
 
 function storageOf(value: unknown): VertexAttributeStorage {
@@ -311,37 +316,11 @@ function storageOf(value: unknown): VertexAttributeStorage {
 }
 
 function sourceStorage(format: AttributeFormat): 'float32' | 'uint8' | 'uint16' | 'uint32' {
-  switch (format) {
-    case 'unorm8x4':
-      return 'uint8';
-    case 'unorm16x4':
-    case 'uint16x4':
-      return 'uint16';
-    case 'uint32':
-      return 'uint32';
-    default:
-      return 'float32';
-  }
+  return FORMAT_INFO[format]?.storage ?? 'float32';
 }
 
-export type VertexAttributeArray = Float32Array | Uint8Array | Uint16Array | Uint32Array;
-
-export function vertexAttributeArrayType(format: string): {
-  new (length: number): VertexAttributeArray;
-  new (buffer: ArrayBufferLike, byteOffset?: number, length?: number): VertexAttributeArray;
-  readonly BYTES_PER_ELEMENT: number;
-} {
-  switch (format) {
-    case 'unorm8x4':
-      return Uint8Array;
-    case 'unorm16x4':
-    case 'uint16x4':
-      return Uint16Array;
-    case 'uint32':
-      return Uint32Array;
-    default:
-      return Float32Array;
-  }
+export function vertexAttributeArrayType(format: string): VertexAttributeArrayCtor {
+  return FORMAT_INFO[format]?.ctor ?? Float32Array;
 }
 
 export function elementView(
@@ -624,22 +603,16 @@ export function prepareStaticMeshVertexStreams(
       if (output?.buffer === vertices.buffer)
         throw new RangeError('Static stream output must not alias its source');
       const source = new Uint32Array(vertices.buffer, vertices.byteOffset, vertices.length);
-      if (slot !== undefined) {
-        const stream = streams[slot];
-        if (stream === undefined) throw new RangeError('Missing static mesh vertex stream slot');
-        const words = (stream.arrayStride * count) / 4;
-        const bytes = output ?? new Uint32Array(words);
-        if (bytes.length !== words) throw new RangeError('Invalid static stream output size');
-        copyStream(stream, source, bytes, 0);
-        return bytes;
-      }
-      const bytes = output ?? new Uint32Array(vertices.length);
-      if (bytes.length !== vertices.length)
-        throw new RangeError('Invalid static stream output size');
-      for (const [index, stream] of streams.entries()) {
-        // biome-ignore lint/style/noNonNullAssertion: each stream owns one range
-        copyStream(stream, source, bytes, ranges[index]!.offset);
-      }
+      const stream = slot === undefined ? undefined : streams[slot];
+      if (slot !== undefined && stream === undefined)
+        throw new RangeError('Missing static mesh vertex stream slot');
+      const words = stream === undefined ? vertices.length : (stream.arrayStride * count) / 4;
+      const bytes = output ?? new Uint32Array(words);
+      if (bytes.length !== words) throw new RangeError('Invalid static stream output size');
+      if (stream !== undefined) copyStream(stream, source, bytes, 0);
+      else
+        for (const [index, entry] of streams.entries())
+          copyStream(entry, source, bytes, ranges[index]?.offset ?? 0);
       return bytes;
     },
   };
@@ -669,7 +642,7 @@ function layoutFromMask(mask: number): VertexLayoutProjection {
   for (let index = 0; index < CANONICAL_KEYS.length; index += 1) {
     const key = CANONICAL_KEYS[index];
     if (key === undefined || (mask & (1 << index)) === 0) continue;
-    let format: AttributeFormat = ATTRIBUTE_FORMAT_MAP[key];
+    let format: AttributeFormat = defaultFormatForKey(key);
     if (key === 'skinWeight') {
       if (mask & SKIN_WEIGHT_UNORM8) format = 'unorm8x4';
       else if (mask & SKIN_WEIGHT_UNORM16) format = 'unorm16x4';
@@ -740,35 +713,36 @@ export function deriveVertexLayoutProjectionFromMask(
   const knownMask = ((1 << CANONICAL_KEYS.length) - 1) | SKIN_WEIGHT_FORMAT_BITS;
   const unsignedMask = Number.isInteger(mask) && mask >= 0 ? mask >>> 0 : 0xffffffff;
   const unknownMask = unsignedMask & ~knownMask;
-  if (mask === 0) {
-    return err({
+  const maskErr = (expected: string, reason: VertexLayoutProjectionMaskError['detail']['reason']) =>
+    err<VertexLayoutProjectionMaskError>({
       code: 'vertex-layout-mask-invalid',
-      expected: 'a non-empty canonical vertex attribute mask',
+      expected,
       hint: 're-cook the mesh-bin payload from MeshAsset.attributes',
-      detail: { mask, knownMask, unknownMask, reason: 'empty' },
+      detail: { mask, knownMask, unknownMask, reason },
     });
-  }
-  if (!Number.isInteger(mask) || mask < 0 || unknownMask !== 0) {
-    return err({
-      code: 'vertex-layout-mask-invalid',
-      expected: `a mask using only canonical attribute and format bits (0x${knownMask.toString(16)})`,
-      hint: 're-cook the mesh-bin payload from MeshAsset.attributes',
-      detail: { mask, knownMask, unknownMask, reason: 'unknown-bits' },
-    });
-  }
+  if (mask === 0) return maskErr('a non-empty canonical vertex attribute mask', 'empty');
+  if (!Number.isInteger(mask) || mask < 0 || unknownMask !== 0)
+    return maskErr(
+      `a mask using only canonical attribute and format bits (0x${knownMask.toString(16)})`,
+      'unknown-bits',
+    );
   const weightFormat = unsignedMask & SKIN_WEIGHT_FORMAT_BITS;
   if (
     weightFormat &&
     (!(unsignedMask & SKIN_WEIGHT_PRESENT) || weightFormat === SKIN_WEIGHT_FORMAT_BITS)
-  ) {
-    return err({
-      code: 'vertex-layout-mask-invalid',
-      expected: 'one packed weight format on a skinWeight attribute',
-      hint: 're-cook the mesh-bin payload from MeshAsset.attributes',
-      detail: { mask, knownMask, unknownMask, reason: 'invalid-format' },
-    });
-  }
+  )
+    return maskErr('one packed weight format on a skinWeight attribute', 'invalid-format');
   return ok(layoutFromMask(unsignedMask));
+}
+
+export function nonFiniteKind(
+  component: number,
+): 'nan' | 'positive-infinity' | 'negative-infinity' {
+  return Number.isNaN(component)
+    ? 'nan'
+    : component === Number.POSITIVE_INFINITY
+      ? 'positive-infinity'
+      : 'negative-infinity';
 }
 
 function nonFiniteColor(source: VertexAttributeArray): VertexAttributePackDetail | undefined {
@@ -779,11 +753,7 @@ function nonFiniteColor(source: VertexAttributeArray): VertexAttributePackDetail
         field: 'color',
         reason: 'attribute-non-finite',
         elementIndex,
-        actual: Number.isNaN(component)
-          ? 'nan'
-          : component === Number.POSITIVE_INFINITY
-            ? 'positive-infinity'
-            : 'negative-infinity',
+        actual: nonFiniteKind(component),
       };
   }
   return undefined;
@@ -826,6 +796,15 @@ export function packVertexAttributes(
       ? projectStaticMeshVertexStreams(projection, vertexCount)
       : undefined;
   const streams = physical?.layout.streams ?? [projection];
+  const cardinalityErr = (field: AttributeKey, componentsPerVertex: number, actualLength: number) =>
+    invalid({
+      field,
+      reason: 'attribute-cardinality-mismatch',
+      vertexCount,
+      componentsPerVertex,
+      expectedLength: vertexCount * componentsPerVertex,
+      actualLength,
+    });
   for (const [slot, stream] of streams.entries()) {
     const origin = physical?.ranges[slot]?.offset ?? 0;
     for (const entry of stream.attributes) {
@@ -834,16 +813,8 @@ export function packVertexAttributes(
       const ArrayType = vertexAttributeArrayType(entry.format);
       const bytesPerComponent = ArrayType.BYTES_PER_ELEMENT;
       const components = entry.byteLength / bytesPerComponent;
-      if (sourceValue instanceof ArrayBuffer && sourceValue.byteLength % bytesPerComponent !== 0) {
-        return invalid({
-          field: entry.key,
-          reason: 'attribute-cardinality-mismatch',
-          vertexCount,
-          componentsPerVertex: components,
-          expectedLength: vertexCount * components,
-          actualLength: sourceValue.byteLength / bytesPerComponent,
-        });
-      }
+      if (sourceValue instanceof ArrayBuffer && sourceValue.byteLength % bytesPerComponent !== 0)
+        return cardinalityErr(entry.key, components, sourceValue.byteLength / bytesPerComponent);
       const source = elementView(sourceValue, entry.format);
       if (
         source === undefined ||
@@ -858,16 +829,8 @@ export function packVertexAttributes(
         });
       }
       const expectedLength = vertexCount * components;
-      if (source.length !== expectedLength) {
-        return invalid({
-          field: entry.key,
-          reason: 'attribute-cardinality-mismatch',
-          vertexCount,
-          componentsPerVertex: components,
-          expectedLength,
-          actualLength: source.length,
-        });
-      }
+      if (source.length !== expectedLength)
+        return cardinalityErr(entry.key, components, source.length);
       if (entry.key === 'color') {
         const colorFailure = nonFiniteColor(source);
         if (colorFailure !== undefined) return invalid(colorFailure);
@@ -889,7 +852,7 @@ export function packVertexAttributes(
   return ok(Object.freeze({ projection: physical?.layout ?? projection, vertices: outputFloats }));
 }
 
-const nativeLittleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+export const nativeLittleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 /** Copy canonical interleaved bytes to owned attributes; callers validate semantic values. */
 export function unpackInterleavedVertexAttributes(

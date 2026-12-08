@@ -1,6 +1,12 @@
-import type { Asset, AssetGuid, Result } from '@forgeax/engine-types';
-import type { PackOutput } from './pack-authoring.js';
-import { SCRIPTABLE_PACK_ASSET_KINDS } from './scriptable-pack-kinds.js';
+import type {
+  Asset,
+  AssetGuid as AssetGuidBrand,
+  Result,
+  TextureGeneratorAsset,
+} from '@forgeax/engine-types';
+import { validateTextureGenerator } from '@forgeax/engine-types';
+import { AssetGuid, isValidPackSourceKey, type PackageId } from './guid.js';
+import { type PackOutput, SCRIPTABLE_PACK_ASSET_KINDS } from './pack-authoring.js';
 
 /**
  * Build-time Pack vocabulary shared by the source loader and output
@@ -11,8 +17,6 @@ export * from './guid.js';
 export * from './pack-authoring.js';
 export * from './pack-parameter-bindings.js';
 export * from './plugin-asset.js';
-
-export * from './scriptable-pack-kinds.js';
 
 export const SCRIPTABLE_PACK_CAPABILITY_MANIFEST = {
   assetKinds: SCRIPTABLE_PACK_ASSET_KINDS,
@@ -62,7 +66,7 @@ export interface ScriptablePackSourceClosureEntry {
 /** AssetReader is intentionally a small, realm-neutral source boundary. */
 export interface AssetReader {
   readByGuid<TAsset extends PackOutput = Asset>(
-    guid: AssetGuid,
+    guid: AssetGuidBrand,
   ): Promise<Result<TAsset, ScriptablePackReadError>>;
 }
 
@@ -73,5 +77,28 @@ export interface ScriptablePackReadError {
   readonly detail?: unknown;
 }
 
-export { gpuTextureOutputs } from './gpu-texture-outputs.js';
+/** Expand declarations only. Renderer generates all pixels on the consuming device. */
+export function gpuTextureOutputs(
+  packageId: PackageId,
+  name: string,
+  recipe: Omit<TextureGeneratorAsset, 'kind'>,
+): Readonly<Record<string, Asset>> {
+  const key = `generator/${name}`;
+  if (!isValidPackSourceKey(key))
+    throw new TypeError('GPU texture output name must be a valid Pack source key');
+  const generator: TextureGeneratorAsset = { kind: 'texture-generator', ...recipe };
+  validateTextureGenerator(generator).unwrap();
+  const guid = AssetGuid.format(AssetGuid.derive(packageId, key));
+  return Object.fromEntries([
+    [key, generator],
+    ...Object.entries(recipe.outputs).map(([output, descriptor]) => [
+      `gpu-texture/${name}/${output}`,
+      {
+        kind: 'gpu-texture',
+        ...descriptor,
+        source: { kind: 'generated', generator: guid, output },
+      },
+    ]),
+  ]) as Readonly<Record<string, Asset>>;
+}
 export * from './pack-authoring-draft.js';

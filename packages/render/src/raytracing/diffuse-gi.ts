@@ -17,6 +17,7 @@ import { getOrCreateDirectDfgLut, materialUsesDirectDfgLut } from '../device/dir
 import type { LightSnapshot } from '../render-system-extract';
 import { captureViewProjection, type SurfaceViewProjection } from './capture-view';
 import { rebuildCardOwnerIndex } from './card-owner-index';
+import { createRayBuffers } from './global-sdf-buffers';
 import type { ResolveSurfaceTexture } from './material-bindings';
 import { packLights } from './path-input';
 import { type RayReferenceError, rayGeometryKey, rayReferenceFailure } from './scene';
@@ -33,7 +34,6 @@ import {
 export const GI_PIXEL_STRIDE = 80;
 export const GI_SURFACE_STRIDE = 64;
 export const GI_PROBE_SAMPLE_STRIDE = 32;
-export const GiStatus = { background: 0, complete: 1, incomplete: 2, invalidMaterial: 3 } as const;
 type GiBufferName =
   | 'instances'
   | 'fields'
@@ -96,32 +96,19 @@ export async function createDiffuseGi(
   const admitted = admitGiRequest(request);
   if (!admitted.ok) return admitted;
   const { kernel, usesLut, projection, scene, lightData } = admitted.value;
-  const owned: Buffer[] = [],
-    captures: SurfaceCapture[] = [];
+  let storage: { dispose(): void } | undefined;
+  const captures: SurfaceCapture[] = [];
   let bytes = 0;
   const scope = usesLut ? DeviceScope.create(0, 'diffuse-gi') : undefined;
   const dispose = () => {
-    for (const b of owned) device.destroyBuffer(b);
+    storage?.dispose();
     for (const c of captures) c.dispose();
-    owned.length = 0;
     captures.length = 0;
     scope?.dispose();
   };
   const fail = <E>(result: Result<never, E>) => {
     dispose();
     return result;
-  };
-  const make = (label: string, data: Uint8Array, uniform = false) => {
-    const b = device.createBuffer({
-      label: `gi.${label}`,
-      size: data.byteLength,
-      usage: (uniform ? 64 : 128) | 12,
-    });
-    if (!b.ok) return b;
-    owned.push(b.value);
-    bytes += data.byteLength;
-    const w = device.queue.writeBuffer(b.value, 0, data);
-    return w.ok ? b : w;
   };
   const lut = scope === undefined ? undefined : getOrCreateDirectDfgLut(device, scope);
   if (lut !== undefined && !lut.ok) return fail(lut);
@@ -166,24 +153,23 @@ export async function createDiffuseGi(
   f.set([bounds.bias, 0, 0, 0], 20);
   f.set(projection.inverse, 24);
   f.set(projection.eye, 40);
-  const data: Record<GiBufferName, Uint8Array> = {
+  const data: Record<GiBufferName, Uint8Array | number> = {
     instances: scene.instances,
     fields: scene.fields,
     cards: projections,
     lights: lightData,
-    surfaceA: new Uint8Array(texels * GI_SURFACE_STRIDE),
-    surfaceB: new Uint8Array(texels * GI_SURFACE_STRIDE),
-    probes: new Uint8Array(probeCount * s.samples * GI_PROBE_SAMPLE_STRIDE),
-    field: new Uint8Array(pixels * GI_PIXEL_STRIDE),
-    reference: new Uint8Array(pixels * GI_PIXEL_STRIDE),
+    surfaceA: texels * GI_SURFACE_STRIDE,
+    surfaceB: texels * GI_SURFACE_STRIDE,
+    probes: probeCount * s.samples * GI_PROBE_SAMPLE_STRIDE,
+    field: pixels * GI_PIXEL_STRIDE,
+    reference: pixels * GI_PIXEL_STRIDE,
     settings,
   };
-  const buffers = {} as Record<GiBufferName, Buffer>;
-  for (const key of Object.keys(data) as GiBufferName[]) {
-    const b = make(key, data[key], key === 'settings');
-    if (!b.ok) return fail(b);
-    buffers[key] = b.value;
-  }
+  const allocation = createRayBuffers(device, 'gi', data);
+  if (!allocation.ok) return fail(allocation);
+  storage = allocation.value;
+  const { buffers, byteLength } = allocation.value;
+  bytes += byteLength;
   const bindings = createGiBindings(device, buffers, cards, view.value, directDfgLut, s.iterations);
   if (!bindings.ok) return fail(bindings);
   const { bgl, forward, backward, fieldGroup, referenceGroup, finalRead } = bindings.value;

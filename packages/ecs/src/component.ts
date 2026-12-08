@@ -133,19 +133,13 @@ export function parseManagedArraySchema(
 
 /** Registration-time vocabulary validator; row operations consume compiled FieldPlans. */
 export function isSchemaVocabKeyword(s: string): s is SchemaVocabKeyword {
-  if (s === 'string') return true;
-  if (s === 'entity') return true;
-  if (s.startsWith('unique<') && s.endsWith('>')) {
-    return /^\w+$/.test(s.slice(7, -1));
-  }
-  if (s.startsWith('asset<') && s.endsWith('>')) return /^[\w-]+$/.test(s.slice(6, -1));
-  if (s.startsWith('shared<') && s.endsWith('>')) {
-    return /^\w+$/.test(s.slice(7, -1));
-  }
-  if (s.startsWith('array<') && s.endsWith('>')) {
-    return parseManagedArraySchema(s) !== null;
-  }
-  return false;
+  return (
+    s === 'string' ||
+    s === 'entity' ||
+    /^(?:unique|shared)<\w+>$/.test(s) ||
+    /^asset<[\w-]+>$/.test(s) ||
+    (s.startsWith('array<') && s.endsWith('>') && parseManagedArraySchema(s) !== null)
+  );
 }
 
 /** Public field value. Numeric arrays borrow TypedArray storage; asset arrays and
@@ -312,26 +306,18 @@ export interface ScalarLayout {
   readonly storage: ScalarFieldType;
 }
 
-function scalarLayout(storage: ScalarFieldType): ScalarLayout {
-  return Object.freeze({
-    storage,
-    viewCtor: VIEW_CTORS[storage],
-    byteSize: VIEW_CTORS[storage].BYTES_PER_ELEMENT,
-  });
-}
-
-export const SCALAR_LAYOUTS = Object.freeze({
-  f32: scalarLayout('f32'),
-  f64: scalarLayout('f64'),
-  i32: scalarLayout('i32'),
-  u32: scalarLayout('u32'),
-  i16: scalarLayout('i16'),
-  u16: scalarLayout('u16'),
-  i8: scalarLayout('i8'),
-  u8: scalarLayout('u8'),
-  bool: scalarLayout('bool'),
-  enum: scalarLayout('enum'),
-});
+export const SCALAR_LAYOUTS = Object.freeze(
+  Object.fromEntries(
+    (Object.keys(VIEW_CTORS) as ScalarFieldType[]).map((storage) => [
+      storage,
+      Object.freeze({
+        storage,
+        viewCtor: VIEW_CTORS[storage],
+        byteSize: VIEW_CTORS[storage].BYTES_PER_ELEMENT,
+      }),
+    ]),
+  ) as unknown as Record<ScalarFieldType, ScalarLayout>,
+);
 // FieldDescriptor — input field-descriptor object + per-field reflection
 // (feat-20260602 M1 / D-A1 / D-A3)
 

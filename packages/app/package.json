@@ -83,7 +83,7 @@
     "@forgeax/engine-skinning": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "@types/ws": "^8.5.10",
-    "ws": "^8.22.0"
+    "ws": "^8.23.1"
   },
   "forgeax": {
     "metrics": {

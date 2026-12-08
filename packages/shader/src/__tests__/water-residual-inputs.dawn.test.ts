@@ -6,8 +6,9 @@ it('preserves Terrain depth and Body flow for residual fields while full shallow
   if (!adapter) throw new Error('Residual Water input acceptance requires a native GPU');
   const device = await adapter.requestDevice();
   const surface = readFileSync(new URL('../water-surface.wgsl', import.meta.url), 'utf8');
-  const start = surface.indexOf('  let advancedUv = shallowUv(input.positionWS.xz);');
-  const end = surface.indexOf('\n#endif', start);
+  const uv = surface.indexOf('  let advancedUv = shallowUv(input.positionWS.xz);');
+  const start = surface.lastIndexOf('#if WATER_SHALLOW_ADDITIVE == true', uv);
+  const end = surface.lastIndexOf('\n#endif', surface.indexOf('  let toCamera', uv));
   if (start < 0 || end < 0) throw new Error('Missing production shallow depth/flow consumer');
   const compiler = await import(
     /* @vite-ignore */ new URL('../../../shader-compiler/dist/index.mjs', import.meta.url).href
@@ -17,10 +18,10 @@ it('preserves Terrain depth and Body flow for residual fields while full shallow
       `
 #import forgeax_material::water_advanced_sampling::{shallowUv, shallowInside, shallowGrid, shallowDepthFlowAvailable, shallowCompositionWeight, shallowRotate}
 #import forgeax_material::parameters::{waterShallowMappingTexture}
-struct Input { positionWS:vec3<f32> }
+struct Input { positionWS:vec3<f32>, originalPositionWS:vec3<f32> }
 @group(0) @binding(0) var<storage, read_write> output:array<vec4<f32>>;
 @compute @workgroup_size(1) fn main(){
-  let input=Input(vec3<f32>(0.0));var depthM=7.0;var flowMPerSec=vec2<f32>(2.0,-3.0);
+  let input=Input(vec3<f32>(0.0),vec3<f32>(0.0));var depthM=7.0;var flowMPerSec=vec2<f32>(2.0,-3.0);
 ${surface.slice(start, end)}
   output[0]=vec4<f32>(depthM,flowMPerSec,1.0);
 }`,

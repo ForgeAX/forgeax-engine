@@ -21,7 +21,9 @@ export const VOLUME_RESOLVED_FORMAT = 'rgba16float' as const;
 
 export const VOLUME_PACKING_Z = 4;
 /** Renderer-owned parameter allocation shared by staging and inspection. */
-export const VOLUMETRIC_FOG_PARAMS_BYTES = (1 + MAX_VOLUMETRIC_FOG_OWNERS) * 9 * 16;
+export const VOLUMETRIC_FOG_MEMBER_WORDS = 9 * 4;
+export const VOLUMETRIC_FOG_PARAMS_BYTES =
+  (1 + MAX_VOLUMETRIC_FOG_OWNERS) * VOLUMETRIC_FOG_MEMBER_WORDS * Float32Array.BYTES_PER_ELEMENT;
 
 interface VolumetricFogExtent {
   readonly width: number;
@@ -194,6 +196,23 @@ function resolvedDescriptor(extent: VolumetricFogExtent): GraphTextureDescriptor
   };
 }
 
+function createTextureWithView(
+  graph: RenderGraphBuilder<RenderPipelineFrame>,
+  label: string,
+  descriptor: GraphTextureDescriptor,
+  viewDescriptor: {
+    readonly dimension: '2d' | '2d-array';
+    readonly baseArrayLayer?: number;
+    readonly arrayLayerCount?: number;
+  } = { dimension: '2d' },
+): Result<{ readonly texture: GraphTexture; readonly view: GraphTextureView }, RenderGraphError> {
+  const texture = graph.createTexture(label, descriptor);
+  if (!texture.ok) return texture;
+  const view = graph.view(texture.value, { label: `${label}.view`, ...viewDescriptor });
+  if (!view.ok) return view;
+  return ok({ texture: texture.value, view: view.value });
+}
+
 export function createVolumetricFogResources(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   extent: VolumetricFogExtent = { width: 64, height: 64, depth: 64 },
@@ -204,55 +223,34 @@ export function createVolumetricFogResources(
     height: extent.height,
     depth: 1,
   };
-  const froxel = graph.createTexture(
+  const resolvedDesc = resolvedDescriptor(effectiveResolvedExtent);
+  const froxel = createTextureWithView(
+    graph,
     'volume-froxel',
     textureDescriptor(VOLUME_FROXEL_FORMAT, extent),
+    {
+      dimension: '2d-array',
+      baseArrayLayer: 0,
+      arrayLayerCount: Math.ceil(extent.depth / VOLUME_PACKING_Z),
+    },
   );
   if (!froxel.ok) return froxel;
-  const froxelView = graph.view(froxel.value, {
-    label: 'volume-froxel.view',
-    dimension: '2d-array',
-    baseArrayLayer: 0,
-    arrayLayerCount: Math.ceil(extent.depth / VOLUME_PACKING_Z),
-  });
-  if (!froxelView.ok) return froxelView;
-  const resolved = graph.createTexture(
-    'volume-resolved-current',
-    resolvedDescriptor(effectiveResolvedExtent),
-  );
+  const resolved = createTextureWithView(graph, 'volume-resolved-current', resolvedDesc);
   if (!resolved.ok) return resolved;
-  const resolvedView = graph.view(resolved.value, {
-    label: 'volume-resolved-current.view',
-    dimension: '2d',
-  });
-  if (!resolvedView.ok) return resolvedView;
-  const history = graph.createTexture(
-    'volume-history',
-    resolvedDescriptor(effectiveResolvedExtent),
-  );
+  const history = createTextureWithView(graph, 'volume-history', resolvedDesc);
   if (!history.ok) return history;
-  const historyView = graph.view(history.value, { label: 'volume-history.view', dimension: '2d' });
-  if (!historyView.ok) return historyView;
-  const temporal = graph.createTexture(
-    'volume-temporal',
-    resolvedDescriptor(effectiveResolvedExtent),
-  );
+  const temporal = createTextureWithView(graph, 'volume-temporal', resolvedDesc);
   if (!temporal.ok) return temporal;
-  const temporalView = graph.view(temporal.value, {
-    label: 'volume-temporal.view',
-    dimension: '2d',
-  });
-  if (!temporalView.ok) return temporalView;
   return ok({
     extent,
     resolvedExtent: effectiveResolvedExtent,
-    froxel: froxel.value,
-    froxelView: froxelView.value,
-    resolved: resolved.value,
-    resolvedView: resolvedView.value,
-    history: history.value,
-    historyView: historyView.value,
-    temporal: temporal.value,
-    temporalView: temporalView.value,
+    froxel: froxel.value.texture,
+    froxelView: froxel.value.view,
+    resolved: resolved.value.texture,
+    resolvedView: resolved.value.view,
+    history: history.value.texture,
+    historyView: history.value.view,
+    temporal: temporal.value.texture,
+    temporalView: temporal.value.view,
   });
 }

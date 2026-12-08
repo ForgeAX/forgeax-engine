@@ -131,8 +131,10 @@ and key a path; its `finish` exports part meshes, a scene and a clip. Interferen
 clearance and mobility checks belong to the same owner ([rig](../../packages/modeling/reference/rig.md), examples
 `limb-choreography`, `door-hinge`, `transforming-limb`).
 
-**Appearance.** Assign material slots with `assign(faces, slot)`. Procedural Standard
-materials, textures and text are in [materials](../../packages/modeling/reference/materials.md). UV projection,
+**Appearance.** Assign material slots with `assign(faces, slot)`. Group faces with the same finish under one slot, choose each
+shading response with `Materials.surface`, and call `finish({ key, packageId, materials })`
+to bind used materials to the mesh. Compare a specialty finish under front and back lighting
+with identical geometry and textures (example `orchid-station`). Recipes, textures and text are in [materials](../../packages/modeling/reference/materials.md). UV projection,
 unwrapping, automatic charts (`uv.unwrap` / `uv.auto` accept opt-in `refine: 'slim'`), trim sheets, and baking a
 detailed mesh onto a low one are in [uv-bake](../../packages/modeling/reference/uv-bake.md) (example `armor-bake`);
 `cage-clip` and `stray-detail` bake issues now carry clustered findings with a fix `hint`.

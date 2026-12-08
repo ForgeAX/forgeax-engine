@@ -206,7 +206,7 @@ mod tests {
         let shadow = m.attach_shadow(host).unwrap();
         assert!(m.attach_shadow(host).is_err());
         let style = m.create_element(qual_name!("style", html), vec![]);
-        let css = m.create_text_node(":host{display:block;width:100px}span{display:block;width:20px;height:10px}:host(.wide) span{width:40px}:host(:hover){opacity:.25}span:active{opacity:.5}@media(prefers-reduced-motion:reduce){span{height:20px}}");
+        let css = m.create_text_node(":host{display:block;width:100px;--child-width:20px}span{display:block;width:var(--child-width);height:10px}span:root{width:60px}:host(.wide) span{width:40px}:host(:hover){opacity:.25}span:active{opacity:.5}@media(prefers-reduced-motion:reduce){span{height:20px}}");
         m.append_children(style, &[css]);
         let child = m.create_element(qual_name!("span", html), vec![]);
         m.append_children(shadow, &[style, child]);

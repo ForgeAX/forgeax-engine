@@ -20,22 +20,9 @@ import {
 type Element = DefaultTreeAdapterTypes.Element;
 type ParentNode = DefaultTreeAdapterTypes.ParentNode;
 
-const voidElements = new Set([
-  'area',
-  'base',
-  'br',
-  'col',
-  'embed',
-  'hr',
-  'img',
-  'input',
-  'link',
-  'meta',
-  'param',
-  'source',
-  'track',
-  'wbr',
-]);
+const voidElements = new Set(
+  'area base br col embed hr img input link meta param source track wbr'.split(' '),
+);
 const allowedHookNames = new Set(UI_AUTHORING_PROFILE.html.hooks);
 const urlAttributes = new Set(UI_AUTHORING_PROFILE.html.urlAttributes);
 
@@ -62,11 +49,9 @@ function attributeOffset(
 
 function rangeOfValue(
   source: string,
-  node: Element,
-  name: string,
+  attrRange: ReturnType<typeof sourceRange>,
   value: string,
 ): ReturnType<typeof sourceRange> {
-  const attrRange = attributeOffset(source, node, name);
   const offset = source.indexOf(value, attrRange.start);
   return offset < 0 ? attrRange : sourceRange(source, offset, offset + Math.max(value.length, 1));
 }
@@ -92,26 +77,9 @@ export interface HtmlAuthoringOptions {
 
 // HTML permits these end tags to be omitted. All other implicit closes in the
 // parse5 tree are recoveries, and are reported at the original opening tag.
-const optionalEndTags = new Set([
-  'html',
-  'head',
-  'body',
-  'p',
-  'li',
-  'dt',
-  'dd',
-  'rt',
-  'rp',
-  'optgroup',
-  'option',
-  'colgroup',
-  'thead',
-  'tbody',
-  'tfoot',
-  'tr',
-  'td',
-  'th',
-]);
+const optionalEndTags = new Set(
+  'html head body p li dt dd rt rp optgroup option colgroup thead tbody tfoot tr td th'.split(' '),
+);
 
 export function parseHtmlAuthoring(
   source: string,
@@ -119,6 +87,26 @@ export function parseHtmlAuthoring(
   options: HtmlAuthoringOptions = {},
 ): UiAuthoringParse {
   const diagnostics: ImportDiagnostic[] = [];
+  function report(
+    code: string,
+    rule: string,
+    range: ImportDiagnostic['sourceRange'],
+    actual: string,
+    expected: string,
+    hint: string,
+    severity: ImportDiagnostic['severity'] = 'error',
+  ): void {
+    diagnostics.push({
+      code,
+      severity,
+      sourcePath,
+      sourceRange: range,
+      rule,
+      expected,
+      actual,
+      hint,
+    });
+  }
   const references: UiAuthoringParse['references'][number][] = [];
   let category: UiAuthoringCategory = 'native';
   const parts = new Set<string>();
@@ -129,16 +117,14 @@ export function parseHtmlAuthoring(
     onParseError(error) {
       if (error.code === 'missing-doctype') return;
       category = 'runtime-bound';
-      diagnostics.push({
-        code: 'html-syntax-error',
-        severity: 'error',
-        sourcePath,
-        sourceRange: sourceRange(source, error.startOffset, error.endOffset),
-        rule: 'html-grammar',
-        expected: 'valid HTML grammar',
-        actual: error.code,
-        hint: 'Correct the HTML token at the reported source range.',
-      });
+      report(
+        'html-syntax-error',
+        'html-grammar',
+        sourceRange(source, error.startOffset, error.endOffset),
+        error.code,
+        'valid HTML grammar',
+        'Correct the HTML token at the reported source range.',
+      );
     },
   };
   const parser =
@@ -169,7 +155,6 @@ export function parseHtmlAuthoring(
   const acceptedTags = new Set<number>();
   walk(fragment, (element) => {
     const tag = element.tagName.toLowerCase();
-    const elementRange = locationFor(source, element);
     if (tag === 'label') hasLabel = true;
     const location = element.sourceCodeLocation;
     if (location?.startTag) acceptedTags.add(location.startTag.startOffset);
@@ -181,32 +166,28 @@ export function parseHtmlAuthoring(
       !optionalEndTags.has(tag)
     ) {
       category = 'runtime-bound';
-      diagnostics.push({
-        code: 'html-unclosed-tag',
-        severity: 'error',
-        sourcePath,
-        sourceRange: elementRange,
-        rule: 'html-grammar',
-        expected: `closing </${tag}>`,
-        actual: 'implicit parser recovery',
-        hint: `Close <${tag}> before its parent or the end of the source.`,
-      });
+      report(
+        'html-unclosed-tag',
+        'html-grammar',
+        locationFor(source, element),
+        'implicit parser recovery',
+        `closing </${tag}>`,
+        `Close <${tag}> before its parent or the end of the source.`,
+      );
     }
     if (
       !UI_AUTHORING_PROFILE.html.nativeElements.includes(tag) &&
       !(options.portableOnly && UI_AUTHORING_PROFILE.html.documentElements.includes(tag))
     ) {
       category = 'runtime-bound';
-      diagnostics.push({
-        code: 'runtime-html-surface',
-        severity: 'error',
-        sourcePath,
-        sourceRange: elementRange,
-        rule: 'html-native-elements',
-        expected: 'a supported semantic HTML element',
-        actual: `<${tag}>`,
-        hint: 'Move executable or custom runtime markup into a framework island.',
-      });
+      report(
+        'runtime-html-surface',
+        'html-native-elements',
+        locationFor(source, element),
+        `<${tag}>`,
+        'a supported semantic HTML element',
+        'Move executable or custom runtime markup into a framework island.',
+      );
     }
     if (
       !options.portableOnly &&
@@ -216,16 +197,14 @@ export function parseHtmlAuthoring(
       )
     ) {
       category = 'runtime-bound';
-      diagnostics.push({
-        code: 'invalid-template',
-        severity: 'error',
-        sourcePath,
-        sourceRange: elementRange,
-        rule: 'html-template-hook',
-        expected: 'template[data-ui-template] with a non-empty name',
-        actual: '<template>',
-        hint: 'Name templates with data-ui-template so the consumer can clone them explicitly.',
-      });
+      report(
+        'invalid-template',
+        'html-template-hook',
+        locationFor(source, element),
+        '<template>',
+        'template[data-ui-template] with a non-empty name',
+        'Name templates with data-ui-template so the consumer can clone them explicitly.',
+      );
     }
     for (const attr of element.attrs) {
       const name = attr.name.toLowerCase();
@@ -233,95 +212,83 @@ export function parseHtmlAuthoring(
       const range = attributeOffset(source, element, attr.name);
       if (name.startsWith('on')) {
         category = 'runtime-bound';
-        diagnostics.push({
-          code: 'runtime-event-handler',
-          severity: 'error',
-          sourcePath,
-          sourceRange: range,
-          rule: 'html-event-handlers',
-          expected: 'data-ui-action with a consumer-side listener',
-          actual: name,
-          hint: 'Remove inline event handlers and bind behavior from the framework island.',
-        });
+        report(
+          'runtime-event-handler',
+          'html-event-handlers',
+          range,
+          name,
+          'data-ui-action with a consumer-side listener',
+          'Remove inline event handlers and bind behavior from the framework island.',
+        );
       } else if (name === 'style' && !options.portableOnly) {
         category = category === 'runtime-bound' ? category : 'normalizable';
-        diagnostics.push({
-          code: 'inline-style',
-          severity: 'error',
-          sourcePath,
-          sourceRange: range,
-          rule: 'html-inline-style',
-          expected: 'stylesheet-owned declarations',
-          actual: value,
-          hint: 'Move inline declarations to the companion CSS source.',
-        });
+        report(
+          'inline-style',
+          'html-inline-style',
+          range,
+          value,
+          'stylesheet-owned declarations',
+          'Move inline declarations to the companion CSS source.',
+        );
       } else if (
         !options.portableOnly &&
         (name.startsWith('data-ui-') || name === 'data-framework-island')
       ) {
         if (!allowedHookNames.has(name) || value.trim().length === 0) {
           category = 'runtime-bound';
-          diagnostics.push({
-            code: 'invalid-ui-hook',
-            severity: 'error',
-            sourcePath,
-            sourceRange: range,
-            rule: 'html-ui-hooks',
-            expected: 'a supported non-empty ForgeAX UI hook',
-            actual: `${name}=${value}`,
-            hint: 'Use data-ui-part, data-ui-action, data-ui-template, or data-framework-island with a non-empty value.',
-          });
+          report(
+            'invalid-ui-hook',
+            'html-ui-hooks',
+            range,
+            `${name}=${value}`,
+            'a supported non-empty ForgeAX UI hook',
+            'Use data-ui-part, data-ui-action, data-ui-template, or data-framework-island with a non-empty value.',
+          );
         }
         if (name === 'data-ui-part' && value.trim().length > 0) {
           if (parts.has(value))
-            diagnostics.push({
-              code: 'duplicate-ui-part',
-              severity: 'warning',
-              sourcePath,
-              sourceRange: range,
-              rule: 'html-ui-part-unique',
-              expected: 'one element per data-ui-part value',
-              actual: value,
-              hint: 'Rename one part so scenario selectors remain unambiguous.',
-            });
+            report(
+              'duplicate-ui-part',
+              'html-ui-part-unique',
+              range,
+              value,
+              'one element per data-ui-part value',
+              'Rename one part so scenario selectors remain unambiguous.',
+              'warning',
+            );
           parts.add(value);
         }
       } else if (urlAttributes.has(name) && value.length > 0) {
         const urlClass = authoringUrlCategory(value);
         if (!options.portableOnly && urlClass !== 'native') {
           category = pickAuthoringCategory(category, urlClass);
-          diagnostics.push({
-            code: urlClass === 'runtime-bound' ? 'runtime-url' : 'root-absolute-url',
-            severity: 'error',
-            sourcePath,
-            sourceRange: rangeOfValue(source, element, attr.name, value),
-            rule: 'html-companion-url',
-            expected: 'a package-relative companion or #fragment URL',
-            actual: value,
-            hint:
-              urlClass === 'runtime-bound'
-                ? 'Use a package-relative companion URL.'
-                : 'Remove the leading root or parent traversal from the URL.',
-          });
+          report(
+            urlClass === 'runtime-bound' ? 'runtime-url' : 'root-absolute-url',
+            'html-companion-url',
+            rangeOfValue(source, range, value),
+            value,
+            'a package-relative companion or #fragment URL',
+            urlClass === 'runtime-bound'
+              ? 'Use a package-relative companion URL.'
+              : 'Remove the leading root or parent traversal from the URL.',
+          );
         }
         if (!value.startsWith('#'))
-          references.push({ value, range: rangeOfValue(source, element, attr.name, value) });
+          references.push({ value, range: rangeOfValue(source, range, value) });
       }
       if (
         tag === 'select' &&
         (name === 'multiple' || (name === 'size' && Number.parseInt(value, 10) > 1))
       ) {
         category = 'runtime-bound';
-        diagnostics.push({
-          code: 'unsupported-select-mode',
-          severity: 'error',
-          sourcePath,
-          sourceRange: range,
-          rule: 'html-select-mode',
-          expected: 'a single-selection dropdown',
-          actual: `${name}=${value}`,
-          hint: 'Use a single-selection select. Native multiple-selection listboxes are not implemented.',
-        });
+        report(
+          'unsupported-select-mode',
+          'html-select-mode',
+          range,
+          `${name}=${value}`,
+          'a single-selection dropdown',
+          'Use a single-selection select. Native multiple-selection listboxes are not implemented.',
+        );
       }
       if (
         tag === 'input' &&
@@ -330,29 +297,25 @@ export function parseHtmlAuthoring(
         !UI_AUTHORING_PROFILE.html.inputTypes.includes(value.toLowerCase())
       ) {
         category = 'runtime-bound';
-        diagnostics.push({
-          code: 'unsupported-input-type',
-          severity: 'error',
-          sourcePath,
-          sourceRange: range,
-          rule: 'html-input-type',
-          expected: UI_AUTHORING_PROFILE.html.inputTypes.join(', '),
-          actual: value,
-          hint: 'Use a supported control; native pickers require a qualified host implementation.',
-        });
+        report(
+          'unsupported-input-type',
+          'html-input-type',
+          range,
+          value,
+          UI_AUTHORING_PROFILE.html.inputTypes.join(', '),
+          'Use a supported control; native pickers require a qualified host implementation.',
+        );
       }
       if (name === 'srcset' || name === 'is' || name.startsWith('shadowroot')) {
         category = 'runtime-bound';
-        diagnostics.push({
-          code: 'unsupported-html-attribute',
-          severity: 'error',
-          sourcePath,
-          sourceRange: range,
-          rule: 'html-native-attributes',
-          expected: 'a portable element attribute',
-          actual: name,
-          hint: 'Use a single src, ordinary elements and explicit attachShadow({ mode: "open" }).',
-        });
+        report(
+          'unsupported-html-attribute',
+          'html-native-attributes',
+          range,
+          name,
+          'a portable element attribute',
+          'Use a single src, ordinary elements and explicit attachShadow({ mode: "open" }).',
+        );
       }
       if (name === 'style') {
         const css = parseCssAuthoring(value, sourcePath, {
@@ -397,28 +360,25 @@ export function parseHtmlAuthoring(
   for (const token of tags) {
     if (!token.location || acceptedTags.has(token.location.startOffset)) continue;
     category = 'runtime-bound';
-    diagnostics.push({
-      code: 'html-ignored-tag',
-      severity: 'error',
-      sourcePath,
-      sourceRange: sourceRange(source, token.location.startOffset, token.location.endOffset),
-      rule: 'html-grammar-recovery',
-      expected: 'a tag admitted by the HTML tree builder',
-      actual: token.tagName,
-      hint: 'Remove the stray tag or place it in the correct HTML parent/context.',
-    });
+    report(
+      'html-ignored-tag',
+      'html-grammar-recovery',
+      sourceRange(source, token.location.startOffset, token.location.endOffset),
+      token.tagName,
+      'a tag admitted by the HTML tree builder',
+      'Remove the stray tag or place it in the correct HTML parent/context.',
+    );
   }
   if (inputWithoutLabel && !hasLabel) {
-    diagnostics.push({
-      code: 'missing-accessible-label',
-      severity: 'warning',
-      sourcePath,
-      sourceRange: locationFor(source, inputWithoutLabel),
-      rule: 'html-accessible-label',
-      expected: 'label, aria-label, or aria-labelledby',
-      actual: inputWithoutLabel.tagName,
-      hint: 'Associate the control with an accessible label.',
-    });
+    report(
+      'missing-accessible-label',
+      'html-accessible-label',
+      locationFor(source, inputWithoutLabel),
+      inputWithoutLabel.tagName,
+      'label, aria-label, or aria-labelledby',
+      'Associate the control with an accessible label.',
+      'warning',
+    );
   }
   return { sourcePath, source, category, diagnostics, references };
 }

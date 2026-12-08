@@ -1,6 +1,11 @@
 import type { ToolExecutionContext } from '@forgeax/engine-tool-runtime';
 import { expect, it, vi } from 'vitest';
 
+const loadRenderer = vi.hoisted(() => vi.fn());
+vi.mock('../tools/model-render.js', async (original) => {
+  loadRenderer();
+  return original();
+});
 const loadShaderProducer = vi.hoisted(() => vi.fn());
 const runCapture = vi.hoisted(() => vi.fn());
 vi.mock('@forgeax/engine-modeling/tools', async (original) => ({
@@ -12,11 +17,12 @@ vi.mock('@forgeax/engine-vite-plugin-shader', () => {
   throw new Error('the shader producer belongs to model render execution');
 });
 
-import { createModelRenderTool, createModelReplayTool } from '../tools/model-render.js';
+import { createModelRenderTool, createModelReplayTool } from '../tools/model-image-commands.js';
 
-it('declares model commands without loading the shader build producer', () => {
+it('declares model commands without loading the renderer or the shader build producer', () => {
   expect(createModelRenderTool('/explicit/project').descriptor.id).toBe('model.render');
   expect(createModelReplayTool('/explicit/project').descriptor.id).toBe('model.replay');
+  expect(loadRenderer).not.toHaveBeenCalled();
   expect(loadShaderProducer).not.toHaveBeenCalled();
 });
 

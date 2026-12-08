@@ -1,9 +1,15 @@
+import { RenderGraphBuilder } from '@forgeax/engine-render-graph';
 import type { RhiDevice } from '@forgeax/engine-rhi';
-import { rhi } from '@forgeax/engine-rhi-null';
+import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-null';
 import { expect, it, vi } from 'vitest';
+import { DeviceScope } from '../device/device-scope';
+import { addAtmospherePackedLuts } from '../environment/background';
+import { selectEnvironment } from '../environment/frame';
+import { releaseAtmosphere, retainAtmosphere } from '../environment/storage';
 import { atmosphereVisibilityGroup } from '../environment/visibility';
 import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import type { RenderPipelineFrame } from '../render-pipeline';
+import { earthAtmosphere } from './atmosphere-fixture';
 
 it('binds a Beer shadow without float32 filtering and retains the Atmosphere fallback and samplers', async () => {
   const backing = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
@@ -85,4 +91,151 @@ it('binds a Beer shadow without float32 filtering and retains the Atmosphere fal
       ]),
     );
   }
+});
+
+it('executes packed atmosphere distant_sky_light without reading undeclared directional shadows', async () => {
+  const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
+  const runtime = { device, deviceScope: DeviceScope.create(1, 'packed-atmosphere-visibility') };
+  const selected = selectEnvironment({
+    environments: [
+      {
+        kind: 'atmosphere',
+        entityKey: 1,
+        sourceKey: 'sky',
+        atmosphere: earthAtmosphere,
+      },
+    ],
+    fogs: [],
+    suns: [{ entityKey: 2, direction: [0.3, 0.8, 0.5], color: [1, 1, 1], intensity: 100000 }],
+  }).unwrap();
+  const retained = retainAtmosphere(runtime, selected);
+  const clusterTex = device
+    .createTexture({
+      size: { width: 1024, height: 64, depthOrArrayLayers: 1 },
+      format: 'rgba32uint',
+      usage: 0x14,
+    })
+    .unwrap();
+  const shadowTex = device
+    .createTexture({
+      size: { width: 16, height: 16, depthOrArrayLayers: 2 },
+      format: 'depth32float',
+      usage: 0x14,
+    })
+    .unwrap();
+  const shadowFallbackTex = device
+    .createTexture({
+      size: { width: 1, height: 1, depthOrArrayLayers: 2 },
+      format: 'depth32float',
+      usage: 0x04,
+    })
+    .unwrap();
+  const whiteTex = device
+    .createTexture({
+      size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+      format: 'rgba8unorm',
+      usage: 0x04,
+    })
+    .unwrap();
+  const viewBuf = device.createBuffer({ size: VIEW_UNIFORM_BYTES, usage: 0x40 }).unwrap();
+  const comparison = device.createSampler({ compare: 'greater-equal' }).unwrap();
+  const linear = device.createSampler({ minFilter: 'linear', magFilter: 'linear' }).unwrap();
+  const shadowFallbackView = device
+    .createTextureView(shadowFallbackTex, { dimension: '2d-array' })
+    .unwrap();
+  const whiteView = device.createTextureView(whiteTex, { dimension: '2d' }).unwrap();
+  const shaderModuleFactory = {
+    createShaderModule: () => createShaderModuleImmediate(device, { code: '' }),
+  };
+
+  const graph = new RenderGraphBuilder<RenderPipelineFrame>();
+  const clusterGraphTex = graph
+    .importTexture(
+      'standard-cluster-tables',
+      { format: 'rgba32uint', size: { width: 1024, height: 64 }, usage: 0x14 },
+      () => clusterTex,
+    )
+    .unwrap();
+  const clusterGraphView = graph.view(clusterGraphTex, { dimension: '2d' }).unwrap();
+  const captureParams = graph
+    .importBuffer('capture-params', { size: VIEW_UNIFORM_BYTES, usage: 0x40 }, () => viewBuf)
+    .unwrap();
+  const dirShadowTex = graph
+    .importTexture(
+      'directional-shadow-depth',
+      {
+        format: 'depth32float',
+        size: { width: 16, height: 16, depthOrArrayLayers: 2 },
+        usage: 0x14,
+      },
+      () => shadowTex,
+    )
+    .unwrap();
+  const dirShadowView = graph.view(dirShadowTex, { dimension: '2d-array' }).unwrap();
+
+  addAtmospherePackedLuts(
+    graph,
+    {
+      kind: 'texture',
+      texture: clusterGraphView,
+      textureLayout: {
+        width: 1024,
+        height: 64,
+        atmosphere: { originY: 14, writeHeight: 50 },
+      } as never,
+      resolve: () =>
+        ({
+          atmosphereContent: {
+            medium: {},
+            aerial: {},
+          },
+        }) as never,
+    } as never,
+    captureParams,
+    () => true,
+    { directional: dirShadowView },
+  ).unwrap();
+
+  const compiled = graph.compile({ device, surfaceSize: { width: 16, height: 16 } }).unwrap();
+  const encoder = device.createCommandEncoder().unwrap();
+  const frame = {
+    runtime: { ...runtime, shaderModuleFactory },
+    encoder,
+    frameState: { pendingAtmospherePublishes: [] },
+    capturedAtmosphere: retained.storage,
+    atmosphereShaders: { lutsFragment: '// stub' },
+    camera: {
+      position: new Float32Array([0, 2, 0]),
+      world: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 2, 0, 1]),
+      fov: 60,
+      aspect: 1,
+      near: 0.1,
+      far: 1000,
+      projection: 'perspective',
+    },
+    viewUniformBuffer: viewBuf,
+    viewUniformData: {
+      cameraPosition: [0, 2, 0],
+      forward: [0, 0, -1],
+      near: 0.1,
+      far: 1000,
+    },
+    pipelineState: {
+      viewUniformBuffer: viewBuf,
+      perPassResources: { shadowSampler: comparison, shadowCascadeCount: 0 },
+      shadowArrayFallbackTextureView: shadowFallbackView,
+      defaultWhiteTextureView: whiteView,
+      viewLinearSampler: linear,
+    },
+  } as unknown as RenderPipelineFrame;
+
+  const exec = compiled.execute(frame);
+  releaseAtmosphere(runtime);
+  retained.release();
+  runtime.deviceScope.retire();
+  if (!exec.ok) {
+    const cause = (exec.error as { detail?: { cause?: unknown } }).detail?.cause;
+    throw cause instanceof Error ? cause : exec.error;
+  }
+  expect(exec.ok).toBe(true);
 });

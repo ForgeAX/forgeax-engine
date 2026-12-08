@@ -16,6 +16,8 @@ export function preparedShadowFixture({
   buffer,
   layout,
   shared,
+  viewLayout = layout,
+  materialState,
   view,
   shaderModuleFactory,
   retainIndirectBundles = false,
@@ -25,6 +27,8 @@ export function preparedShadowFixture({
   readonly layout: BindGroupLayout;
   readonly shared: GpuDrivenShadowBatch;
   readonly view: BindGroup;
+  readonly viewLayout?: BindGroupLayout;
+  readonly materialState?: Partial<PipelineState> | undefined;
   readonly shaderModuleFactory: PipelineBuilderShaderModuleFactory;
   readonly retainIndirectBundles?: boolean;
 }) {
@@ -39,7 +43,7 @@ export function preparedShadowFixture({
     shadowAtlasFallbackTextureView: {},
     shadowParamsBuffer: buffer,
     shadowCasterCascadeBuffer: buffer,
-    viewBindGroupLayout: layout,
+    viewBindGroupLayout: viewLayout,
     skylightFallback: null,
     materialBindGroupLayout: layout,
     materialUniformBuffer: materialBuffer,
@@ -47,18 +51,16 @@ export function preparedShadowFixture({
     defaultSampler: {},
     defaultNormalTextureView: {},
     fallbackTextureView: {},
+    ...materialState,
   };
   const viewBindGroupCache = new WeakMap<object, unknown>();
   const shadowMaterialBindGroups = new WeakMap<object, unknown>();
-  const binding = shadowViewBindingKeys(pipelineState as unknown as PipelineState);
-  if (binding === undefined) throw Error('Missing prepared shadow binding keys');
-  getOrCreateFromChain(
-    viewBindGroupCache,
-    binding.keys,
-    'view-shadow-directional-0',
-    () => view,
-    counts,
-  );
+  function seedView(variant: string) {
+    const binding = shadowViewBindingKeys(pipelineState as unknown as PipelineState);
+    if (binding === undefined) throw Error('Missing prepared shadow binding keys');
+    return getOrCreateFromChain(viewBindGroupCache, binding.keys, variant, () => view, counts);
+  }
+  seedView('view-shadow-directional-0');
   const seedMaterial = (group: BindGroup) =>
     getOrCreateFromChain(
       shadowMaterialBindGroups,
@@ -148,6 +150,7 @@ export function preparedShadowFixture({
     projections,
     materialBuffer,
     seedMaterial,
+    seedView,
     shadowMaterialBindGroups,
     pipelineLookup,
   };

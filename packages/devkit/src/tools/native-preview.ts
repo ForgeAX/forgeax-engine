@@ -94,12 +94,11 @@ function previewCatalogFailure(
     projection !== undefined && isRecord(projection.operations) ? projection.operations : undefined;
   const preview =
     operations !== undefined && isRecord(operations.preview) ? operations.preview : undefined;
-  if (preview?.enabled === false) {
+  if (preview?.enabled === false)
     return {
       code: 'asset-preview-disabled',
       detail: { guid, reason: preview.reason ?? 'catalog disabled preview' },
     };
-  }
   const publication = isRecord(row.publication) ? row.publication : undefined;
   const current =
     publication !== undefined && isRecord(publication.current) ? publication.current : undefined;
@@ -107,12 +106,11 @@ function previewCatalogFailure(
     row.lifecycle !== 'current' ||
     typeof current?.packageUrl !== 'string' ||
     current.packageUrl.length === 0
-  ) {
+  )
     return {
       code: 'asset-preview-output-unavailable',
       detail: { guid, lifecycle: row.lifecycle ?? null },
     };
-  }
   return undefined;
 }
 
@@ -176,14 +174,13 @@ async function previewCatalogAdmission(
   const facts = await readProjectFacts(projectRoot);
   if (!facts.ok) return undefined;
   const catalog = await readPreviewCatalogRow(projectRoot, guid);
-  if (!catalog.ok) {
+  if (!catalog.ok)
     return failed({
       code: catalog.code,
       expected: 'the project asset catalog to be readable',
       hint: 'Rebuild the project to regenerate dist/pack-index.json, then retry.',
       detail: catalog.detail,
     });
-  }
   if (catalog.row === undefined) return inspectedOutputAdmission(projectRoot, guid);
   const catalogFailure = previewCatalogFailure(guid, catalog.row);
   if (catalogFailure === undefined) return undefined;
@@ -207,14 +204,13 @@ async function inspectedOutputAdmission(
   const inspected = await assetInspectCommand({ root: projectRoot, subject: guid });
   if (!inspected.ok) return failed(inspected.error);
   const value = inspected.value;
-  if (isRecord(value) && 'status' in value && value.status !== 'ready') {
+  if (isRecord(value) && 'status' in value && value.status !== 'ready')
     return failed({
       code: 'asset-preview-output-unavailable',
       expected: 'the selected asset to have a ready published output',
       hint: 'Run the owning producer, then retry the preview with the same GUID.',
       detail: { guid, status: value.status as JsonValue },
     });
-  }
   return undefined;
 }
 
@@ -247,9 +243,8 @@ async function runWithSoftwareFallback(
     (backend ?? 'auto') !== 'auto' ||
     (first.artifacts?.length ?? 0) > 0 ||
     !adapterUnavailable(first.error)
-  ) {
+  )
     return { value: first, fallbackReason: undefined };
-  }
   const retry = await runBrowser('software');
   return {
     value: retry,
@@ -441,7 +436,7 @@ export async function runNativePreviewTool(
   if (owner === undefined) throw new Error(`unsupported native preview operation ${operationId}`);
   const [kind, plugin] = owner;
   const parsed = contribution.descriptor.argsSchema.parse(args);
-  if (!parsed.ok) {
+  if (!parsed.ok)
     return failToolRun(
       {
         code: 'tool-invalid-args',
@@ -451,19 +446,17 @@ export async function runNativePreviewTool(
       },
       [],
     );
-  }
   const request = parsed.value as { readonly guid: string; readonly size?: number };
   const { guid, size = RESOURCE_PREVIEW_DEFAULT_SIZE } = request;
   const width = previewOptions.width ?? size;
   const height = previewOptions.height ?? size;
-  if (!isPositiveExtent(width, height)) {
+  if (!isPositiveExtent(width, height))
     return failed({
       code: 'tool-preview-extent-invalid',
       expected: 'preview width and height to be positive safe integers',
       hint: 'Pass positive --width and --height values.',
       detail: { width, height },
     });
-  }
   const admissionFailure = await previewCatalogAdmission(projectRoot, guid);
   if (admissionFailure !== undefined) return admissionFailure;
   const run: NativePreviewRun = {
@@ -533,7 +526,7 @@ async function executeNativePreview(
   // that capture so the caller can inspect the evidence while returning the
   // original owner failure. There is no successful domain report for this
   // branch, so publication intentionally contains only capture artifacts.
-  if (!toolPreviewSubjectDrawn(run.kind, browser.drawCalls)) {
+  if (!toolPreviewSubjectDrawn(run.kind, browser.drawCalls))
     return failed(
       {
         code: 'tool-preview-subject-not-rendered',
@@ -544,7 +537,6 @@ async function executeNativePreview(
       },
       await publishFailureEvidence(run, capture),
     );
-  }
   const ctx = new Context();
   try {
     await ctx.plugin(createToolApiPlugin());
@@ -570,7 +562,7 @@ async function executeNativePreview(
           record.callable &&
           record.providerState === 'active',
       );
-    if (provider === undefined) {
+    if (provider === undefined)
       return failed(
         {
           code: 'tool-preview-provider-unavailable',
@@ -579,7 +571,6 @@ async function executeNativePreview(
         },
         await publishFailureEvidence(run, capture),
       );
-    }
     const terminal = await api.run(run.operationId, args, {
       ...options,
       snapshot: run.snapshot,
@@ -634,9 +625,8 @@ async function publishSucceededPreview(
     );
   }
   const report = published.manifest.artifacts.find((artifact) => artifact.role === 'report');
-  if (report === undefined) {
+  if (report === undefined)
     throw new Error('resource preview publisher returned no report artifact');
-  }
   await copyReplayOutput(run.projectRoot, published, run.outputPath);
   return {
     ...terminal,

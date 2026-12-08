@@ -141,33 +141,23 @@ export function createViewportHitRequests(options: {
   }
 
   function admitPickSample(item: Request, sample: HitFrame | undefined, primary: RenderFrameState) {
+    const reject = (result: ViewportHitResult) => {
+      item.finish(result);
+      return undefined;
+    };
     const { input } = item;
-    if (sample?.state !== primary || sample.mapping?.camera === undefined || !sample.capture) {
-      item.finish(unavailable('view-mapping'));
-      return undefined;
-    }
+    if (sample?.state !== primary || sample.mapping?.camera === undefined || !sample.capture)
+      return reject(unavailable('view-mapping'));
     if (sample.capture.warmup) return undefined;
-    if (sample.unsupportedView) {
-      item.finish(unavailable('view-coverage'));
-      return undefined;
-    }
-    if (input.width !== sample.mapping.width || input.height !== sample.mapping.height) {
-      item.finish(stale('viewport-extent'));
-      return undefined;
-    }
-    if (sample.width !== input.width || sample.height !== input.height) {
-      item.finish(unavailable('view-resolution'));
-      return undefined;
-    }
-    if (sample.gpuDriven) {
-      item.finish(unavailable('gpu-driven-draws'));
-      return undefined;
-    }
+    if (sample.unsupportedView) return reject(unavailable('view-coverage'));
+    if (input.width !== sample.mapping.width || input.height !== sample.mapping.height)
+      return reject(stale('viewport-extent'));
+    if (sample.width !== input.width || sample.height !== input.height)
+      return reject(unavailable('view-resolution'));
+    if (sample.gpuDriven) return reject(unavailable('gpu-driven-draws'));
     const pixel = { x: 0, y: 0 };
-    if (!mapDisplayToScene(pixel, sample.mapping, input.x, input.y)) {
-      item.finish(unavailable('view-mapping'));
-      return undefined;
-    }
+    if (!mapDisplayToScene(pixel, sample.mapping, input.x, input.y))
+      return reject(unavailable('view-mapping'));
     return {
       capture: sample.capture,
       pixel: {
@@ -273,9 +263,15 @@ export function createViewportHitRequests(options: {
       frame = undefined;
     },
     submit,
-    invalidate() {
-      pending?.finish(stale('renderer'));
-      inFlight?.finish(stale('renderer'));
+    detachWorld(worldIdentity: string) {
+      if (pending?.input.worldIdentity === worldIdentity) pending.finish(stale('world-or-request'));
+      if (inFlight?.input.worldIdentity === worldIdentity)
+        inFlight.finish(stale('world-or-request'));
+    },
+    invalidate(reason: 'renderer' | 'device-generation' = 'renderer') {
+      pending?.finish(stale(reason));
+      inFlight?.finish(stale(reason));
+      if (reason === 'device-generation') inFlight = undefined;
       frame = undefined;
       cached = undefined;
       warmupRun?.abort();

@@ -8,12 +8,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { createRenderer } from '../assembly/factory';
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '../components';
 import { Materials } from '../materials';
-import { renderLifecycleManifestUrl } from './shader-manifest-fixture';
+import { renderLifecycleManifestJson } from './shader-manifest-fixture';
 
 /** Lifecycle fixture whose Standard program sources append `marker`. */
 function manifestWithStandardSource(marker: string): string {
-  const data = renderLifecycleManifestUrl();
-  const manifest = JSON.parse(decodeURIComponent(data.slice(data.indexOf(',') + 1)));
+  const manifest = JSON.parse(renderLifecycleManifestJson());
   for (const entry of manifest.materialShaders) {
     if (entry.identifier !== 'forgeax::default-standard-pbr') continue;
     entry.composedWgsl += marker;

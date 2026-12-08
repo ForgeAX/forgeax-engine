@@ -62,21 +62,6 @@ export function depthOfFieldTopology(
   };
 }
 
-function target(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
-  label: string,
-  descriptor: Parameters<RenderGraphBuilder<RenderPipelineFrame>['createTexture']>[1],
-): Result<RenderPipelineTarget, RenderGraphError> {
-  return createRenderPipelineTarget(graph, label, descriptor);
-}
-
-function addPass(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
-  options: Parameters<typeof addTypedFullscreenPass>[1],
-): Result<void, RenderGraphError> {
-  return addTypedFullscreenPass(graph, options);
-}
-
 function addDepthOfFieldTilePasses(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   coc: RenderPipelineTarget,
@@ -92,9 +77,9 @@ function addDepthOfFieldTilePasses(
     format: compute ? 'rgba8unorm' : 'rg8unorm',
     lifetime: 'pass-local',
   } as const;
-  const radius = target(graph, DEPTH_OF_FIELD_TILE_PASSES[0], descriptor);
+  const radius = createRenderPipelineTarget(graph, DEPTH_OF_FIELD_TILE_PASSES[0], descriptor);
   if (!radius.ok) return radius;
-  const influence = target(graph, DEPTH_OF_FIELD_TILE_PASSES[1], descriptor);
+  const influence = createRenderPipelineTarget(graph, DEPTH_OF_FIELD_TILE_PASSES[1], descriptor);
   if (!influence.ok) return influence;
   if (compute) {
     const pass = addDepthOfFieldComputeTiles(graph, coc, radius.value, influence.value, tileSize);
@@ -104,7 +89,7 @@ function addDepthOfFieldTilePasses(
     [DEPTH_OF_FIELD_TILE_PASSES[0], coc, radius.value, 'fs_tile_radius'],
     [DEPTH_OF_FIELD_TILE_PASSES[1], radius.value, influence.value, 'fs_tile_influence'],
   ] as const) {
-    const pass = addPass(graph, {
+    const pass = addTypedFullscreenPass(graph, {
       name,
       shader: DEPTH_OF_FIELD_TILES_ID,
       fragmentEntryPoint,
@@ -201,15 +186,14 @@ function addDepthOfFieldComputeTiles(
 /** Apply spatial DoF to the current scene at the internal render extent. */
 export function addDepthOfFieldPasses(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
-  params: DepthOfFieldParams | undefined,
+  topology: DepthOfFieldTopology | undefined,
   fullSize: { readonly width: number; readonly height: number },
   input: RenderPipelineTarget,
   depth: RenderPipelineTarget,
   cocFormat: 'rg16float' | 'rgba16float',
   lane: Pick<RenderPipelineTopology['lane'], 'compute' | 'storageTexture'>,
 ): Result<RenderPipelineTarget, RenderGraphError> {
-  const topology = depthOfFieldTopology(params);
-  if (params === undefined || topology === undefined) return ok(input);
+  if (topology === undefined) return ok(input);
 
   // The graph texture is the contract. Never select the multisampled shader
   // from a camera flag while the bound depth target is single-sample.
@@ -218,13 +202,13 @@ export function addDepthOfFieldPasses(
     width: Math.ceil(fullSize.width / 2),
     height: Math.ceil(fullSize.height / 2),
   };
-  const coc = target(graph, 'dof-coc', {
+  const coc = createRenderPipelineTarget(graph, 'dof-coc', {
     format: cocFormat,
     size: fullSize,
     domain: 'linear-hdr',
   });
   if (!coc.ok) return coc;
-  const cocPass = addPass(graph, {
+  const cocPass = addTypedFullscreenPass(graph, {
     name: 'dof-coc',
     shader: depthOfFieldPostProcessId(DEPTH_OF_FIELD_COC_ID, multisampled),
     fragmentEntryPoint: 'fs_coc',
@@ -241,39 +225,35 @@ export function addDepthOfFieldPasses(
   );
   if (!tileInfluence.ok) return tileInfluence;
 
+  const halfColor = { format: 'rgba16float', size: halfSize } as const;
   const near = topology.useNear
-    ? target(graph, 'dof-near', { format: 'rgba16float', size: halfSize })
+    ? createRenderPipelineTarget(graph, 'dof-near', halfColor)
     : undefined;
   if (near !== undefined && !near.ok) return near;
-  const far = topology.useFar
-    ? target(graph, 'dof-far', { format: 'rgba16float', size: halfSize })
-    : undefined;
+  const far = topology.useFar ? createRenderPipelineTarget(graph, 'dof-far', halfColor) : undefined;
   if (far !== undefined && !far.ok) return far;
   const background = topology.useNear
-    ? target(graph, 'dof-background', { format: 'rgba16float', size: halfSize })
+    ? createRenderPipelineTarget(graph, 'dof-background', halfColor)
     : undefined;
   if (background !== undefined && !background.ok) return background;
 
-  const sources = new Map<
-    'near' | 'far',
-    { color: RenderPipelineTarget; metadata: RenderPipelineTarget }
-  >();
+  let nearColor = input,
+    nearMetadata = input,
+    farColor = input,
+    farMetadata = input;
+  const prefilterTarget = { ...halfColor, lifetime: 'pass-local' } as const;
   for (const side of ['near', 'far'] as const) {
     const enabled = side === 'near' ? topology.useNear : topology.useFar;
     if (!enabled) continue;
-    const prefilter = target(graph, `dof-prefilter-${side}`, {
-      format: 'rgba16float',
-      lifetime: 'pass-local',
-      size: halfSize,
-    });
+    const prefilter = createRenderPipelineTarget(graph, `dof-prefilter-${side}`, prefilterTarget);
     if (!prefilter.ok) return prefilter;
-    const prefilterMetadata = target(graph, `dof-prefilter-${side}-metadata`, {
-      format: 'rgba16float',
-      lifetime: 'pass-local',
-      size: halfSize,
-    });
+    const prefilterMetadata = createRenderPipelineTarget(
+      graph,
+      `dof-prefilter-${side}-metadata`,
+      prefilterTarget,
+    );
     if (!prefilterMetadata.ok) return prefilterMetadata;
-    const prefilterPass = addPass(graph, {
+    const prefilterPass = addTypedFullscreenPass(graph, {
       name: `dof-prefilter-${side}`,
       shader: depthOfFieldPostProcessId(DEPTH_OF_FIELD_PREFILTER_ID, multisampled),
       fragmentEntryPoint: side === 'near' ? 'fs_prefilter_near' : 'fs_prefilter_far',
@@ -287,41 +267,47 @@ export function addDepthOfFieldPasses(
       ],
     });
     if (!prefilterPass.ok) return prefilterPass;
-    sources.set(side, { color: prefilter.value, metadata: prefilterMetadata.value });
+    if (side === 'near') {
+      nearColor = prefilter.value;
+      nearMetadata = prefilterMetadata.value;
+    } else {
+      farColor = prefilter.value;
+      farMetadata = prefilterMetadata.value;
+    }
   }
 
-  const nearInput = near?.ok === true ? near.value : input;
-  const farInput = far?.ok === true ? far.value : input;
-  const backgroundInput = background?.ok === true ? background.value : input;
+  const nearInput = near?.value ?? input;
+  const farInput = far?.value ?? input;
+  const backgroundInput = background?.value ?? input;
   const outputs: [RenderPipelineTarget, ...RenderPipelineTarget[]] = topology.useNear
     ? [nearInput, ...(topology.useFar ? [farInput] : []), backgroundInput]
     : [farInput];
-  const gatherPass = addPass(graph, {
+  const gatherPass = addTypedFullscreenPass(graph, {
     name: `dof-gather-${topology.blurSide}`,
     shader: depthOfFieldPostProcessId(DEPTH_OF_FIELD_GATHER_ID, multisampled),
     fragmentEntryPoint: `fs_gather_${topology.blurSide}`,
-    input: sources.get('near')?.color ?? input,
+    input: nearColor,
     depth,
     outputs,
     clearColor: [0, 0, 0, 0],
     additionalReads: [
       { key: 'dof-coc', target: coc.value },
-      { key: 'dof-near-metadata', target: sources.get('near')?.metadata ?? input },
-      { key: 'dof-far-metadata', target: sources.get('far')?.metadata ?? input },
-      { key: 'dof-prefilter-far', target: sources.get('far')?.color ?? input },
+      { key: 'dof-near-metadata', target: nearMetadata },
+      { key: 'dof-far-metadata', target: farMetadata },
+      { key: 'dof-prefilter-far', target: farColor },
       { key: 'scene-color', target: input },
       { key: 'dof-tile-influence', target: tileInfluence.value },
     ],
   });
   if (!gatherPass.ok) return gatherPass;
 
-  const composite = target(graph, 'dof-composite', {
+  const composite = createRenderPipelineTarget(graph, 'dof-composite', {
     format: input.format,
     size: fullSize,
     domain: input.domain,
   });
   if (!composite.ok) return composite;
-  const compositePass = addPass(graph, {
+  const compositePass = addTypedFullscreenPass(graph, {
     name: 'dof-composite',
     shader: depthOfFieldPostProcessId(DEPTH_OF_FIELD_COMPOSITE_ID, multisampled),
     fragmentEntryPoint: 'fs_composite',

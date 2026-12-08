@@ -28,3 +28,32 @@ export function waterR0RecipeGuid(sourceKey: string): string {
 export function waterR0TerrainGuid(sourceKey: string): string {
   return AssetGuid.format(AssetGuid.derive(WATER_R0_TERRAIN_PACKAGE_NAMESPACE, sourceKey));
 }
+
+const studioNamespace = PackageId.parse('01a1d7f3-4713-7041-8430-23753c744076');
+if (!studioNamespace.ok) throw new Error('Invalid shading model studio package ID');
+export const STUDIO_PACKAGE_ID = studioNamespace.value;
+export function studioMaterialGuid(sample: string): string {
+  return AssetGuid.format(AssetGuid.derive(STUDIO_PACKAGE_ID, `material/studio-${sample}`));
+}
+
+const headNamespace = PackageId.parse('01a22423-e50a-72bc-96dc-bdd410f38bbb');
+if (!headNamespace.ok) throw new Error('Invalid head study package ID');
+export const HEAD_STUDY_PACKAGE_ID = headNamespace.value;
+
+export function headStudyGuid(sourceKey: string): string {
+  return AssetGuid.format(AssetGuid.derive(HEAD_STUDY_PACKAGE_ID, sourceKey));
+}
+
+const hairNamespace = PackageId.parse('019fc58b-70f9-7b9e-9fa9-550f74cd6036');
+if (!hairNamespace.ok) throw new Error('Invalid wWavy study package ID');
+export const HAIR_STUDY_PACKAGE_ID = hairNamespace.value;
+export function hairStudyGuid(key: string): string {
+  return AssetGuid.format(AssetGuid.derive(HAIR_STUDY_PACKAGE_ID, key));
+}
+
+const eyeNamespace = PackageId.parse('019fc58b-70f9-7b9e-9fa9-550f74cd6037');
+if (!eyeNamespace.ok) throw new Error('Invalid U2Eyes study package ID');
+export const EYE_STUDY_PACKAGE_ID = eyeNamespace.value;
+export function eyeStudyGuid(key: string): string {
+  return AssetGuid.format(AssetGuid.derive(EYE_STUDY_PACKAGE_ID, key));
+}

@@ -21,10 +21,22 @@ export const SDF_SURFACE_SLAB_WGSL = `fn sdfSurfaceSlab(ray:SdfSurfaceRay,loBits
    continue;
   }
   if(d.lo<=0 && d.hi>=0){return unknown;}
-  let first=sdfIntervalDivide(sdfIntervalSubtract(SdfRealInterval(box.lo,box.lo,1u),o),d);
-  let last=sdfIntervalDivide(sdfIntervalSubtract(SdfRealInterval(box.hi,box.hi,1u),o),d);
-  if(first.valid==0u || last.valid==0u){return unknown;}
-  near=max(near,min(first.lo,last.lo));far=min(far,max(first.hi,last.hi));
+  // On a sign-stable direction interval, the two outer slab times are
+  // monotone in the plane and origin. The numerator sign selects the divisor.
+  if(max(abs(d.lo),abs(d.hi))>bitcast<f32>(0x7e800000u)){return unknown;}
+  for(var side=0u;side<2u;side++){
+   let upper=side!=0u;let highPlane=upper==(d.lo>0.0);
+   let edge=select(box.lo,box.hi,highPlane);
+   let coordinate=select(o.hi,o.lo,highPlane);
+   var delta=sdfIntervalZero();
+   if(edge!=coordinate){delta=sdfIntervalSumEndpoint(edge,-coordinate);}
+   if(delta.valid==0u){return unknown;}
+   let numerator=select(delta.lo,delta.hi,highPlane);
+   let divisor=select(d.lo,d.hi,upper==(numerator<0.0));
+   let time=sdfIntervalQuotientEndpoint(numerator,divisor);
+   if(time.valid==0u){return unknown;}
+   if(upper){far=min(far,time.hi);}else{near=max(near,time.lo);}
+  }
   if(near>far){return SdfSurfaceBounds(0u,1u,near,far);}
  }
  return SdfSurfaceBounds(1u,1u,near,far);

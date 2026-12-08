@@ -21,19 +21,19 @@ import {
 const UNCAPPED_DIGESTS = [
   [
     { point: 1, spot: 0, rect: 0 },
-    '0970622e61b66c2ddcc77b4202a89f9fb566bc6c10083543c8374190744b53f9',
+    '6d08d5336529a77496aca2ac7c4463c81e628c2e782e82eacb33885413b15142',
   ],
   [
     { point: 20, spot: 8, rect: 4 },
-    '2aaa190f0c38d688185734227dc236879c51570010517e8fcf995f4d1173fd04',
+    'c94f5c71111d60ba23408e9abf2befb453069d33ff706c1a9a6c77a32e943ea7',
   ],
   [
     { point: 160, spot: 64, rect: 32 },
-    'd26db93675b6110858ae29d93492f31bc787d489feda8694de001f99165a0ff4',
+    'f8d45b72e4a9a768cb3a97516e5e3adeedda66c8c05f6c2c905fb7cbfb8dd564',
   ],
   [
     { point: 160, spot: 64, rect: 32, range: 40 },
-    '8d37fe8d7d0d12946322c478aa1db7a3238aef24f05006037c033d85c5308516',
+    '3a82c7bd8b698b076bfae797c11f7df18ef3cd0f880de7eef048c29f88fc95bd',
   ],
 ] as const;
 

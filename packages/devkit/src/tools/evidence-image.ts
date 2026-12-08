@@ -136,8 +136,7 @@ export function bitmapText(
     if (glyph === undefined) continue;
     for (let row = 0; row < 7; row++)
       for (let column = 0; column < 5; column++)
-        if (glyph[row * 5 + column] === '1') {
+        if (glyph[row * 5 + column] === '1')
           draw(x + (index * BITMAP_GLYPH_ADVANCE + column) * scale, y + row * scale);
-        }
   }
 }

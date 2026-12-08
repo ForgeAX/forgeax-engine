@@ -37,36 +37,19 @@ function isNumericValue(value: unknown): value is number | readonly number[] {
   return typeof value === 'number' || Array.isArray(value);
 }
 
-function numericFallback(
-  name: string,
-  material: MaterialSnapshot,
-): number | readonly number[] | undefined {
-  switch (name) {
-    case 'baseColor':
-      return [
-        material.baseColor[0] ?? 0,
-        material.baseColor[1] ?? 0,
-        material.baseColor[2] ?? 0,
-        1,
-      ];
-    case 'metallic':
-      return material.metallic;
-    case 'roughness':
-      return material.roughness;
-    case 'emissive':
-      return material.emissive ?? [0, 0, 0];
-    case 'emissiveIntensity':
-      return material.emissiveIntensity;
-    case 'occlusionStrength':
-      return material.occlusionStrength ?? 1;
-    case 'normalScale':
-      return material.normalScale ?? [1, 1];
-    case 'specularColor':
-      return material.specularColor ?? [1, 1, 1];
-    default:
-      return undefined;
-  }
-}
+const NUMERIC_FALLBACKS: Record<
+  string,
+  (m: MaterialSnapshot) => number | readonly number[] | undefined
+> = {
+  baseColor: (m) => [m.baseColor[0] ?? 0, m.baseColor[1] ?? 0, m.baseColor[2] ?? 0, 1],
+  metallic: (m) => m.metallic,
+  roughness: (m) => m.roughness,
+  emissive: (m) => m.emissive ?? [0, 0, 0],
+  emissiveIntensity: (m) => m.emissiveIntensity,
+  occlusionStrength: (m) => m.occlusionStrength ?? 1,
+  normalScale: (m) => m.normalScale ?? [1, 1],
+  specularColor: (m) => m.specularColor ?? [1, 1, 1],
+};
 
 function declaredDefault(
   name: string,
@@ -91,39 +74,16 @@ function numericValue(
 ): number | readonly number[] | undefined {
   const snapshotValue = material.paramSnapshot?.[name];
   if (isNumericValue(snapshotValue)) return snapshotValue;
-  const materialValue = numericFallback(name, material);
-  if (materialValue !== undefined) return materialValue;
-  return declaredDefault(name, schema, defaults);
+  return NUMERIC_FALLBACKS[name]?.(material) ?? declaredDefault(name, schema, defaults);
 }
 
-function writeScalar(view: DataView, member: UboFieldLayout, value: number): void {
-  switch (member.type) {
-    case 'f32':
-      view.setFloat32(member.offset, value, true);
-      return;
-    case 'i32':
-      view.setInt32(member.offset, value, true);
-      return;
-    case 'u32':
-      view.setUint32(member.offset, value, true);
-      return;
-  }
-}
+const SCALAR_WRITERS: Record<string, (v: DataView, o: number, n: number) => void> = {
+  f32: (v, o, n) => v.setFloat32(o, n, true),
+  i32: (v, o, n) => v.setInt32(o, n, true),
+  u32: (v, o, n) => v.setUint32(o, n, true),
+};
 
-function componentCount(member: UboFieldLayout): number {
-  switch (member.type) {
-    case 'f32':
-    case 'i32':
-    case 'u32':
-      return 1;
-    case 'vec2':
-      return 2;
-    case 'vec3':
-      return 3;
-    default:
-      return 4;
-  }
-}
+const COMPONENT_COUNTS: Record<string, number> = { f32: 1, i32: 1, u32: 1, vec2: 2, vec3: 3 };
 
 /**
  * Components a shorter vector omits keep its declared default, matching the
@@ -138,13 +98,17 @@ function writeMember(
   defaults: ReadonlyMap<string, unknown> | undefined,
 ): void {
   const value = numericValue(member.name, material, schema, defaults);
-  const count = componentCount(member);
+  const count = COMPONENT_COUNTS[member.type] ?? 4;
   const declared =
     Array.isArray(value) && value.length < count
       ? declaredDefault(member.name, schema, defaults)
       : undefined;
   if (count === 1) {
-    writeScalar(view, member, typeof value === 'number' ? value : (value?.[0] ?? 0));
+    SCALAR_WRITERS[member.type]?.(
+      view,
+      member.offset,
+      typeof value === 'number' ? value : (value?.[0] ?? 0),
+    );
     return;
   }
   const values = Array.isArray(value) ? value : undefined;

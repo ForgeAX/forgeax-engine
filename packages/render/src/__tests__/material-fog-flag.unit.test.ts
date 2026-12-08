@@ -32,7 +32,14 @@ describe('surfaceEmissionOnly', () => {
     expect(src).toMatch(
       /fn surfaceEmissionOnly\(input : SurfaceInput, emissive : vec3<f32>, opacity : f32\)/,
     );
-    expect(src).toContain(
+    expect(
+      src
+        .replace(
+          /#ifdef (EYE_SHADING_MODEL|HAIR_SHADING_MODEL|THIN_TRANSLUCENT|SUBSURFACE_SHADING_MODEL)[\s\S]*?#endif/g,
+          '',
+        )
+        .replace(/,\s*\)/g, ')'),
+    ).toContain(
       'SurfaceData(vec3<f32>(0.0), input.viewDirectionWS, 0.0, 1.0, emissive, 0.0, opacity, 0.0, 0.0)',
     );
   });

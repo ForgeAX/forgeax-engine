@@ -67,7 +67,7 @@ Render 把 World 的场景与资产事实投影为持久渲染场景，通过 Re
 | 输出颜色 | [色调映射](README.md#tone-mapping-output-contract)、[Display-P3](README.md#display-p3-output-colour-space)、[自动曝光与 3D LUT](README.md#auto-exposure-and-3d-lut-authoring) |
 | 抗锯齿与缩放 | [SMAA](README.md#smaa)、[时域超分辨率](README.md#temporal-super-resolution)、[TAA](README.md#taa-accumulation-and-private-stability)、[动态分辨率](README.md#adaptive-dynamic-resolution) |
 | 遮蔽 | [屏幕空间环境光遮蔽](README.md#screen-space-ambient-occlusion) |
-| 镜头效果 | [运动模糊](README.md#motion-blur-temporal-consumer)、[Bloom](README.md#multiscale-hdr-bloom)、[耀斑](README.md#camera-lens-flare)、[景深](README.md#camera-depth-of-field)、[桶形畸变](README.md#standard-camera-barrel-distortion) |
+| 镜头效果 | [运动模糊](README.md#motion-blur-temporal-consumer)、[Bloom](README.md#multiscale-hdr-bloom)、[耀斑](README.md#camera-lens-flare)、[光束](README.md#camera-light-shafts)、[景深](README.md#camera-depth-of-field)、[桶形畸变](README.md#standard-camera-barrel-distortion) |
 | 选择反馈 | [选择轮廓](README.md#selection-outline)、[距离场轮廓](README.md#camera-distance-field-outlines) |
 
 ## 资源、捕获与扩展

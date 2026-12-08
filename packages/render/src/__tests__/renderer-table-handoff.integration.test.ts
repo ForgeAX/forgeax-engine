@@ -270,9 +270,9 @@ it('publishes actual Scene tables and their consumers without first-draw binding
         .map((view) => view.inspect());
       expect((await f.draw()).presentation).toBe('ready');
       const targetBuffers = new Set([
-        target.primitiveBuffer,
-        target.instanceBuffer,
-        target.transformBuffer,
+        target.geometry.primitiveBuffer,
+        target.geometry.instanceBuffer,
+        target.geometry.transformBuffer,
         target.materialBuffer,
       ]);
       expect(

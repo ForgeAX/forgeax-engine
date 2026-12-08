@@ -31,6 +31,8 @@ export interface SsrConfigInvalidError {
 
 /** Closed spatial admission reasons. */
 export type SsrSpatialUnavailableReason =
+  | 'forward-direct-output'
+  | 'forward-prepass-disabled'
   | 'lane-unsupported'
   | 'projection-unsupported'
   | 'scene-input-unavailable'
@@ -39,6 +41,29 @@ export type SsrSpatialUnavailableReason =
   | 'temporal-unavailable'
   | 'reflection-fallback-unavailable'
   | 'recovery-unavailable';
+
+/**
+ * Closed reasons a view's renderables withhold the SSR scene inputs.
+ * `no-renderable`: the view draws nothing. `no-receiver`: no drawn material can
+ * reflect. `writer-without-reflection-outputs`: a Forward material cannot write the
+ * reflection attachments of the separate trace. `writer-not-gbuffer`: a selected
+ * Deferred opaque writer has no G-buffer pass.
+ */
+export type SsrSceneInputWithheldReason =
+  | 'no-renderable'
+  | 'no-receiver'
+  | 'writer-without-reflection-outputs'
+  | 'writer-not-gbuffer';
+
+/** The first renderable and material that keep the scene inputs incomplete. */
+export interface SsrSceneInputWithheld {
+  readonly reason: SsrSceneInputWithheldReason;
+  /** Index in the view's renderable order. */
+  readonly renderableIndex?: number;
+  readonly entityKey?: number;
+  readonly materialShader?: string;
+  readonly surfaceModel?: string;
+}
 
 /** Structured spatial admission failure with bounded actual facts. */
 export interface SsrUnavailableError {

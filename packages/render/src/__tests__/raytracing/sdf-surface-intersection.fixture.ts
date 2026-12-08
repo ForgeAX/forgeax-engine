@@ -152,7 +152,35 @@ export function surfaceCases(): readonly SurfaceCase[] {
         expected: 'oracle',
       });
     }
+  const diagonal: SurfaceCase['triangle'] = [
+    [2.5, -2.5, 0],
+    [-2.5, -2.5, 0],
+    [-2.5, 2.5, 0],
+  ];
+  const coordinate = Math.fround(0.8015625);
   rows.push(
+    {
+      ...base,
+      triangle: diagonal,
+      name: 'exact-diagonal',
+      origin: [coordinate, -coordinate, 2],
+      expected: 'hit',
+    },
+    {
+      ...base,
+      triangle: diagonal,
+      name: 'near-diagonal-outside',
+      origin: [coordinate, -coordinate + 2 ** -24, 2],
+      expected: 'oracle',
+    },
+    {
+      ...base,
+      triangle: diagonal,
+      name: 'diagonal-interval-crosses-edge',
+      origin: [coordinate, -coordinate, 2],
+      originHi: [coordinate, -coordinate + 2 ** -16, 2],
+      expected: 'uncertain',
+    },
     { ...base, name: 'outside-aabb', origin: [3, 0, 2], expected: 'clear' },
     { ...base, name: 'aabb-overlap-triangle-miss', origin: [0.9, 0.9, 2], expected: 'clear' },
     { ...base, name: 'ray-range-before-hit', range: [0, 1], expected: 'clear' },

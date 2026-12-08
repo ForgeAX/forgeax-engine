@@ -13,6 +13,7 @@ import {
   Transform,
   TransformInterpolation,
 } from '@forgeax/engine-scene';
+import { definedProps } from '../gpu-resource';
 import { sameValue } from '../same-value';
 
 interface InputReads {
@@ -43,16 +44,16 @@ export function createEnvironmentQuery<
   const R extends readonly Component[] = readonly [],
   const O extends readonly Component[] = readonly [],
 >(descriptor: Pick<QueryDescriptor<R, readonly [], O>, 'read' | 'optional' | 'with' | 'without'>) {
-  const owned = Object.freeze({
-    ...(descriptor.read === undefined ? {} : { read: Object.freeze([...descriptor.read]) as R }),
-    ...(descriptor.optional === undefined
-      ? {}
-      : { optional: Object.freeze([...descriptor.optional]) as O }),
-    ...(descriptor.with === undefined ? {} : { with: Object.freeze([...descriptor.with]) }),
-    ...(descriptor.without === undefined
-      ? {}
-      : { without: Object.freeze([...descriptor.without]) }),
-  });
+  const freeze = <T extends readonly Component[] | undefined>(list: T) =>
+    list === undefined ? undefined : (Object.freeze([...list]) as T);
+  const owned: QueryDescriptor<R, readonly [], O> = Object.freeze(
+    definedProps({
+      read: freeze(descriptor.read),
+      optional: freeze(descriptor.optional),
+      with: freeze(descriptor.with),
+      without: freeze(descriptor.without),
+    }),
+  ) as QueryDescriptor<R, readonly [], O>;
   const construct = (world: World) => world.query<R, readonly [], O>(owned);
   const queries = new WeakMap<World, ReturnType<typeof construct>>();
   return (world: World): ReturnType<typeof construct> => {
@@ -83,29 +84,17 @@ function noteQueryInputs(
   readsPresentationPose: boolean,
 ) {
   const reads = observedInputs(world);
-  if (reads !== undefined) {
-    for (let roleIndex = 0; roleIndex < QUERY_INPUT_ROLES.length; roleIndex++) {
-      const role = QUERY_INPUT_ROLES[roleIndex];
-      if (role === undefined) continue;
-      const components = descriptor[role];
-      if (components === undefined) continue;
-      for (let index = 0; index < components.length; index++) {
-        const component = components[index];
-        // Stock queries observe pose values at the entity that supplied them.
-        // Candidate membership still observes changes to required and optional joins.
-        if (component === undefined) continue;
-        if (readsPresentationPose && (component === Transform || component === GlobalTransform))
-          continue;
+  if (reads === undefined) return;
+  for (const role of QUERY_INPUT_ROLES) {
+    for (const component of descriptor[role] ?? []) {
+      // Stock queries observe pose values at the entity that supplied them.
+      // Candidate membership still observes changes to required and optional joins.
+      if (!readsPresentationPose || (component !== Transform && component !== GlobalTransform))
         reads.components.add(component);
-      }
     }
-    const candidates = descriptor.read ?? descriptor.with;
-    if (candidates !== undefined)
-      for (let index = 0; index < candidates.length; index++) {
-        const component = candidates[index];
-        if (component !== undefined && component !== Transform && component !== GlobalTransform)
-          reads.candidates.add(component);
-      }
+  }
+  for (const component of descriptor.read ?? descriptor.with ?? []) {
+    if (component !== Transform && component !== GlobalTransform) reads.candidates.add(component);
   }
 }
 

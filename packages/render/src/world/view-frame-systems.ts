@@ -1,4 +1,4 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import { defineComponent, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import type { RenderReadLease } from '@forgeax/engine-ecs/projection';
 import type { RecorderSession } from '@forgeax/engine-profiler';
 import { selectCaptureViewCamera } from '../capture/capture-view';
@@ -6,11 +6,11 @@ import { createCloudFeatureView } from '../cloud/reconstruction/frame-context';
 import { renderMaterialContext } from '../extract/material-context';
 import { renderFeatureSourceContext } from '../features/source';
 import { renderFeatureViewIdentity } from '../features/view';
+import { resetViewFeatures } from '../features/view-feature-work';
 import type { PreparedRenderPublication } from '../publication/receiver';
 import { type RenderResourceScope, worldRenderResources } from '../publication/resource-scope';
 import { activeRenderProfileSession } from '../record/profile-session';
 import { type RenderSystemInternals, runProfiledRenderPhase } from '../record/render-context';
-import { resetRenderFeatureGraphState } from '../record/typed-frame-graph';
 import type { CameraSnapshot, DrawOptions } from '../render-contract';
 import type { ExtractedFrame } from '../render-system-extract';
 import { extractSource } from '../render-system-extract-tail';
@@ -31,10 +31,17 @@ import {
 } from './render-views';
 import { RenderPrepare, renderSubmission } from './render-world';
 import { type RenderSceneAdoption, RenderSceneDelta, RenderSceneInput } from './scene-systems';
-import { readViewField, readViewState, requireViewField } from './view-field';
+import {
+  addSimpleSystem,
+  attachViewState,
+  readViewField,
+  readViewState,
+  requireViewState,
+  type ViewStateComponent,
+} from './view-field';
+import { adoptViewRecordAttempt } from './view-record-attempt';
 import { recordContext } from './view-record-context';
-import { adoptViewRecordAttempt } from './view-record-systems';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 /** System names other Render World systems order against. */
 export const RENDER_VIEW_RECORDERS_SYSTEM = 'render-view-recorders';
@@ -116,9 +123,7 @@ export function stageViewFrame(
   adoptViewRecordAttempt(world, entity);
   const frame = renderSubmission(world).frame;
   if (world.hasComponent(entity, ViewFrame)) {
-    const state = world
-      .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-      .unwrap();
+    const state = requireViewState<ViewFrameState>(world, entity, ViewFrame);
     state.frame = frame;
     state.opts = opts;
     state.mode = mode;
@@ -126,8 +131,18 @@ export function stageViewFrame(
     ViewFrameRecord.owned(world, state)?.reset();
     return;
   }
-  const state = world.allocUniqueRef('ViewFrame', new ViewFrameRecord(world, frame, opts, mode));
-  world.addComponent(entity, { component: ViewFrame, data: { state } }).unwrap();
+  attachViewState(world, entity, ViewFrame, new ViewFrameRecord(world, frame, opts, mode));
+}
+
+/** Read a view product only during the submission that prepared it. */
+export function currentViewState<T extends { readonly frame: number }>(
+  world: World,
+  entity: EntityHandle | undefined,
+  component: ViewStateComponent,
+): T | undefined {
+  const state = readViewState<T>(world, entity, component);
+  if (state === undefined) return undefined;
+  return state.frame === renderSubmission(world).frame ? state : undefined;
 }
 
 /** The view's frame staged for the current renderer frame; undefined when it does not record. */
@@ -135,9 +150,7 @@ export function viewFrameOf(
   world: World,
   entity: EntityHandle | undefined,
 ): ViewFrameState | undefined {
-  const state = readViewState<ViewFrameState>(world, entity, ViewFrame);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state : undefined;
+  return currentViewState<ViewFrameState>(world, entity, ViewFrame);
 }
 
 /** The staged view's canonical composition and the resource scopes it records against. */
@@ -217,12 +230,12 @@ export function viewPublication(
  * old graph before the next frame re-runs feature contribution.
  */
 function retireSwappedPipelineGraph(
-  { frameState, internals, scene }: ViewSettlementOwner,
+  { frameState, scene }: ViewSettlementOwner,
   publication: PreparedRenderPublication | undefined,
 ): void {
   const install = frameState.standardInstall;
   if (frameState.installedPipelineHandle === install.built) return;
-  resetRenderFeatureGraphState(internals);
+  resetViewFeatures(frameState);
   install.built = frameState.installedPipelineHandle;
   if (publication === undefined) scene.resetView();
 }
@@ -289,30 +302,31 @@ export function stageRenderScene(
   );
   const host = recordContext(owner.internals).featureHost;
   if (host !== undefined)
-    source.captureFeatures = (frame) =>
-      host.captureSource({
-        ...renderFeatureSourceContext(
-          sourceWorld,
-          frame,
-          owner.internals.rendererFrameNumber ?? owner.frameState.frameNumber,
-          renderMaterialContext(owner.internals.device.caps, owner.internals.device.limits),
-          (camera) =>
-            createCloudFeatureView(
-              camera,
-              undefined,
-              recordContext(owner.internals).canvas.width,
-              recordContext(owner.internals).canvas.height,
-              recordContext(owner.internals).deviceScope.generation,
-              opts.temporalReset === true,
-              false,
-            ),
-          {
-            owner: owner.frameState.graphResourceOwner,
-            retained: owner.frameState.compiledFrameGraph !== null,
-          },
-        ),
-        caps: owner.internals.device.caps,
-      });
+    source.captureFeatures = (frame) => {
+      const { caps, limits } = owner.internals.device;
+      const { canvas, deviceScope } = recordContext(owner.internals);
+      const context = renderFeatureSourceContext(
+        sourceWorld,
+        frame,
+        owner.internals.rendererFrameNumber ?? owner.frameState.frameNumber,
+        renderMaterialContext(caps, limits),
+        (camera) =>
+          createCloudFeatureView(
+            camera,
+            undefined,
+            canvas.width,
+            canvas.height,
+            deviceScope.generation,
+            opts.temporalReset === true,
+            false,
+          ),
+        {
+          owner: owner.frameState.graphResourceOwner,
+          retained: owner.frameState.compiledFrameGraph !== null,
+        },
+      );
+      return host.captureSource(Object.assign(context, { caps }));
+    };
 }
 
 /**
@@ -378,29 +392,29 @@ function followRecordPublication(
   mode: ViewFrameState['mode'],
 ): ExtractedFrame {
   const { internals, scene } = owner;
-  if (mode === 'capture' || recordContext(internals).captureView !== undefined)
-    return scene.followPublication(
-      adoption,
-      captureViewFrame(internals, publication.frame),
-      'renderer:capture',
-    );
+  const kernel = internals.renderKernel;
+  if (mode === 'capture' || recordContext(internals).captureView !== undefined) {
+    const captureFrame = captureViewFrame(internals, publication.frame);
+    return kernel === undefined
+      ? scene.followPublication(adoption, captureFrame, 'renderer:capture')
+      : scene.followPublication(adoption, captureFrame, 'renderer:capture', kernel);
+  }
   const view = composedViewCamera(world, entity);
   if (view === undefined) {
     const selectedCamera = viewCameraOf(world, entity)?.camera ?? publication.frame.cameras[0];
-    return scene.followPublication(
-      adoption,
-      publication.frame,
-      selectedCamera === undefined ? undefined : renderFeatureViewIdentity(selectedCamera),
-    );
+    const id = selectedCamera === undefined ? undefined : renderFeatureViewIdentity(selectedCamera);
+    return kernel === undefined
+      ? scene.followPublication(adoption, publication.frame, id)
+      : scene.followPublication(adoption, publication.frame, id, kernel);
   }
-  return scene.followPublication(
-    adoption,
-    {
-      ...publication.frame,
-      cameras: view.camera === undefined ? [] : [view.camera],
-    },
-    view.camera === undefined ? undefined : renderFeatureViewIdentity(view.camera),
-  );
+  const viewFrame = {
+    ...publication.frame,
+    cameras: view.camera === undefined ? [] : [view.camera],
+  };
+  const viewId = view.camera === undefined ? undefined : renderFeatureViewIdentity(view.camera);
+  return kernel === undefined
+    ? scene.followPublication(adoption, viewFrame, viewId)
+    : scene.followPublication(adoption, viewFrame, viewId, kernel);
 }
 
 /**
@@ -440,17 +454,26 @@ function prepareViewFrame(
         return followRecordPublication(world, owner, entity, adoption, publication, state.mode);
       const inputs = viewFrameScopes(world, state);
       if (inputs.world === undefined) throw new Error('A local view requires its source World');
+      const kernel = owner.internals.renderKernel;
       if (
         adoption.localFrame !== undefined &&
         inputs.cameraEntityKey === source.opts.cameraEntityKey &&
         readViewField(world, entity, RenderView, 'primary') === true
       )
-        return owner.scene.followAdoption(adoption, undefined, session);
-      return owner.scene.followAdoption(
-        adoption,
-        candidateFrameBuilder(world, owner, entity, inputs.world, inputs.cameraEntityKey, session),
+        return kernel === undefined
+          ? owner.scene.followAdoption(adoption, undefined, session)
+          : owner.scene.followAdoption(adoption, undefined, session, kernel);
+      const builder = candidateFrameBuilder(
+        world,
+        owner,
+        entity,
+        inputs.world,
+        inputs.cameraEntityKey,
         session,
       );
+      return kernel === undefined
+        ? owner.scene.followAdoption(adoption, builder, session)
+        : owner.scene.followAdoption(adoption, builder, session, kernel);
     });
     return { ok: true, value };
   } catch (cause) {
@@ -465,29 +488,22 @@ function prepareViewFrame(
  * recording recovers from (preparation barrier) or reports.
  */
 export function registerViewFrameSystem(world: World): void {
-  const systemToken1 = defineSystem({
-    sets: [RenderViewFrameOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderPrepare, {
+    set: RenderViewFrameOrder,
     name: RENDER_VIEW_FRAME_SYSTEM,
     after: [RenderScenePublishOrder],
     queries: [{ read: [ViewRecorder, ViewFrame] }],
-    fn: (world, [rows]) => {
-      if (!world.hasResource(RenderViewInput)) return;
-      const source = world.getResource(RenderViewInput);
-      const frame = renderSubmission(world).frame;
-
+    fn: (w, [rows]) => {
+      if (!w.hasResource(RenderViewInput)) return;
+      const source = w.getResource(RenderViewInput);
+      const frame = renderSubmission(w).frame;
       rows.forEach((row) => {
         const entity = row.entity;
-
-        const state = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
+        const state = requireViewState<ViewFrameState>(w, entity, ViewFrame);
         if (state.frame !== frame) return;
-        const owner = ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state'));
-        state.result = prepareViewFrame(world, owner, entity, source, state);
+        state.result = prepareViewFrame(w, requireViewOwner(w, entity), entity, source, state);
       });
-      world.getResource(RenderSceneDelta).localFrame = undefined;
+      w.getResource(RenderSceneDelta).localFrame = undefined;
     },
   });
-  world.addSystem(RenderPrepare, systemToken1).unwrap();
 }

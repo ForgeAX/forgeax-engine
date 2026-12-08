@@ -1,11 +1,137 @@
-import type { ToolJsonSchema } from '@forgeax/engine-tool-runtime';
-import { environmentOf, type ToolEnvironment } from './environment';
+import {
+  defineCommand,
+  type JsonValue,
+  operationCommandPath,
+  type ToolContribution,
+  type ToolJsonSchema,
+  toolJsonSchema,
+} from '@forgeax/engine-tool-runtime';
+import { TS_KERNEL_DIGEST } from '../compute/kernel-digest';
 import type {
+  CaptureFailure,
   CaptureReport,
+  CaptureRequest,
+  CaptureResponse,
   SessionSummary,
   SessionValidation,
   ValidationFinding,
 } from './protocol';
+
+/** What produced a tool report: the kernel build digest, comparable with the source digest. */
+export interface ToolEnvironment {
+  readonly kernel: string;
+}
+
+export function environmentOf(): ToolEnvironment {
+  return { kernel: TS_KERNEL_DIGEST };
+}
+
+/** Internal shared strict-object JSON schema builder for modeling tool commands. */
+export function objSchema(
+  required: readonly string[],
+  properties: Record<string, unknown>,
+): ToolJsonSchema {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    ...(required.length > 0 ? { required: [...required] } : {}),
+    properties,
+  } as unknown as ToolJsonSchema;
+}
+
+/** Internal shared `source`/`values`/`session`/`checkpoint` schema properties. */
+export const CAPTURE_SIDE_PROPS = {
+  source: {
+    type: 'string',
+    description: 'Project-relative .pack.ts path whose build() uses model()',
+  },
+  values: {
+    type: 'object',
+    description: 'Parameter overrides; defaults come from the Pack declaration',
+  },
+  session: {
+    type: 'integer',
+    minimum: 0,
+    description:
+      'Captured model() session index; default is the only session, else the one whose finish() produced the output',
+  },
+  checkpoint: {
+    type: 'string',
+    description: 'Name passed to m.checkpoint(); default is the final mesh',
+  },
+} as const;
+
+export function toolFail(error: CaptureFailure): never {
+  return { ok: false, error: { ...error, detail: (error.detail ?? null) as JsonValue } } as never;
+}
+
+export function pickDefined<T extends object>(
+  src: Readonly<Record<string, unknown>>,
+  keys: readonly (keyof T & string)[],
+): Partial<T> {
+  const out: Record<string, unknown> = {};
+  for (const k of keys) if (src[k] !== undefined) out[k] = src[k];
+  return out as Partial<T>;
+}
+
+export function defineModelingCommand(
+  spec: {
+    readonly id: string;
+    readonly title: string;
+    readonly summary: string;
+    readonly argsSchema: ToolJsonSchema | object;
+    readonly resultSchema?: ToolJsonSchema;
+    readonly errors: readonly string[];
+  },
+  run: (args: Record<string, unknown>) => Promise<unknown> | unknown,
+): ToolContribution {
+  const argsSchema = spec.argsSchema as ToolJsonSchema;
+  return defineCommand(
+    {
+      id: spec.id,
+      path: operationCommandPath(spec.id as never),
+      title: spec.title,
+      summary: spec.summary,
+      realm: 'build',
+      argsSchema: toolJsonSchema(argsSchema),
+      resultSchema: toolJsonSchema(spec.resultSchema ?? ({ type: 'object' } as ToolJsonSchema)),
+      evidence: [],
+      capabilities: [],
+      errors: [...spec.errors],
+      inputSchema: argsSchema as unknown as JsonValue,
+    },
+    async (raw) => (await run(raw as Record<string, unknown>)) as never,
+  ) as ToolContribution;
+}
+
+export async function captureSnapshotSide(
+  request: (
+    args: Record<string, unknown>,
+  ) => CaptureRequest | { readonly ok: false; readonly error: CaptureFailure },
+  capture: (request: CaptureRequest) => Promise<CaptureResponse>,
+  args: Record<string, unknown>,
+  expected: string,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly report: CaptureReport;
+      readonly state: NonNullable<CaptureReport['state']>;
+    }
+  | { readonly ok: false; readonly error: CaptureFailure }
+> {
+  const built = request(args);
+  if ('ok' in built) return built;
+  const response = await capture({ ...built, snapshot: true });
+  if (!response.ok) return response;
+  const state = response.value.state;
+  if (state === undefined) {
+    return {
+      ok: false,
+      error: { code: 'model-capture-failed', expected, hint: 'inspect the capture' },
+    };
+  }
+  return { ok: true, report: response.value, state };
+}
 
 /** Version tag of the `model.validate` report. */
 export const MODEL_VALIDATE_REPORT = 'forgeax.model.validate/2';

@@ -190,7 +190,7 @@ describe('unpackMeshBin v4 happy path', () => {
     expect(out.value.attributes.skinWeight).toBeInstanceOf(Float32Array);
   });
 
-  it('decodes lower-detail mesh refs and coverage metadata', () => {
+  it('reads pre-screenSize LOD coverage metadata as half its value', () => {
     const out = unpackMeshBin(
       makeArtifact({
         json: {
@@ -200,6 +200,44 @@ describe('unpackMeshBin v4 happy path', () => {
             { meshRef: 2, screenCoverage: 0.5 },
             { meshRef: 3, screenCoverage: 0.2 },
           ],
+        },
+      }),
+      'mesh/legacy-lod',
+    );
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+    expect(out.value.lods).toEqual([
+      { meshRef: 2, screenSize: 0.25 },
+      { meshRef: 3, screenSize: 0.1 },
+    ]);
+  });
+
+  it('decodes lower-detail mesh refs and screen sizes above 1', () => {
+    const out = unpackMeshBin(
+      makeArtifact({
+        json: {
+          submeshes: [{ indexOffset: 0, indexCount: 0, materialSlot: 0 }],
+          materialSlots: [{ slotName: 'Default' }],
+          lods: [{ meshRef: 2, screenSize: 1.6 }],
+        },
+      }),
+      'mesh/lod-large',
+    );
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+    expect(out.value.lods).toEqual([{ meshRef: 2, screenSize: 1.6 }]);
+  });
+
+  it('decodes lower-detail mesh refs and coverage metadata', () => {
+    const out = unpackMeshBin(
+      makeArtifact({
+        json: {
+          submeshes: [{ indexOffset: 0, indexCount: 0, materialSlot: 0 }],
+          materialSlots: [{ slotName: 'Default' }],
+          lods: [
+            { meshRef: 2, screenSize: 0.5 },
+            { meshRef: 3, screenSize: 0.2 },
+          ],
           lodHysteresis: 0.08,
         },
       }),
@@ -208,8 +246,8 @@ describe('unpackMeshBin v4 happy path', () => {
     expect(out.ok).toBe(true);
     if (!out.ok) return;
     expect(out.value.lods).toEqual([
-      { meshRef: 2, screenCoverage: 0.5 },
-      { meshRef: 3, screenCoverage: 0.2 },
+      { meshRef: 2, screenSize: 0.5 },
+      { meshRef: 3, screenSize: 0.2 },
     ]);
     expect(out.value.lodHysteresis).toBe(0.08);
   });
@@ -241,8 +279,8 @@ describe('unpackMeshBin v4 fail-closed', () => {
           submeshes: [{ indexOffset: 0, indexCount: 0, materialSlot: 0 }],
           materialSlots: [{ slotName: 'Default' }],
           lods: [
-            { meshRef: 0, screenCoverage: 0.5 },
-            { meshRef: 1, screenCoverage: 0.6 },
+            { meshRef: 0, screenSize: 0.5 },
+            { meshRef: 1, screenSize: 0.6 },
           ],
         },
       }),

@@ -3,7 +3,8 @@
 // Three.js is MIT licensed; this file preserves the upstream attribution.
 
 import type { MeshAsset } from '@forgeax/engine-types';
-import { ASSET_ERROR_HINTS, AssetError, err, ok, type Result } from '@forgeax/engine-types';
+import { AssetError, err, ok, type Result } from '@forgeax/engine-types';
+import { cross } from './deformation-math';
 import { createPrimitiveAttributes, finishPrimitiveMesh } from './primitive-attributes';
 
 const PATCHES = new Uint16Array([
@@ -155,14 +156,7 @@ function evaluatePatch(
   return { point, ds, dt };
 }
 
-function cross(
-  a: readonly [number, number, number],
-  b: readonly [number, number, number],
-): [number, number, number] {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-}
-
-function normalize(value: [number, number, number]): [number, number, number] {
+function normalize(value: readonly [number, number, number]): [number, number, number] {
   const length = Math.hypot(value[0], value[1], value[2]);
   return length > 0 ? [value[0] / length, value[1] / length, value[2] / length] : [0, 1, 0];
 }
@@ -182,7 +176,6 @@ export function createTeapotGeometry(
       new AssetError({
         code: 'asset-parse-failed',
         expected: 'finite positive size and segments >= 2',
-        hint: ASSET_ERROR_HINTS['asset-parse-failed'],
         detail: { field: 'parameters', value: size, reason: `segments=${segments}` },
       }),
     );

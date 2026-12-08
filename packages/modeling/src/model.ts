@@ -1,18 +1,18 @@
-import { err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
-import { type ArrayOptions, arrayCopies } from './array';
+import { AssetGuid, isValidPackSourceKey, type PackageId } from '@forgeax/engine-pack/guid';
+import { err, type MaterialAsset, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
+import type { ModelingIntent, RustEditMesh } from '@forgeax/modeling-kernel';
+import type { ArrayOptions } from './array';
 import { maxOf, replaceAll } from './arrays';
-import { type BevelOptions, bevel } from './bevel';
-import { resolveBlends } from './blend';
-import { type BooleanOptions, booleanOp } from './boolean';
+import { type BevelOptions, bevelOnRustStore, resolveWidthsOnRustStore } from './bevel';
+import type { BooleanOptions } from './boolean';
+import type * as exact from './brep';
 import {
   authorSite,
   type CaptureOptions,
   MAX_CHECKPOINTS,
   MAX_STEP_BYTES,
   registerCapturedSession,
-  type SourceSite,
 } from './capture';
-import { dissolve, fillHoles, orient, split, triangulate } from './cleanup';
 import type {
   BooleanOperation,
   ComputeBackend,
@@ -20,118 +20,231 @@ import type {
   ComputePolicy,
 } from './compute/job';
 import type { FlowGuide } from './compute/line-field';
-import { append, bridge, disconnect, duplicate } from './connect';
 import { growOutline } from './contour';
-import { markCrease } from './crease';
-import {
-  bisect,
-  type CutPlane,
-  loopCut,
-  type PlaneCutOptions,
-  planeCut,
-  type SupportLoopOptions,
-  supportLoops,
-} from './cut';
-import {
-  type BendOptions,
-  bend,
-  type CageOptions,
-  type CurveDeformOptions,
-  cage,
-  curveDeform,
-  type LatticeOptions,
-  lattice,
-  type SmoothOptions,
-  smooth,
-  type TaperOptions,
-  type TwistOptions,
-  taper,
-  twist,
+import type { CutPlane, PlaneCutOptions, SupportLoopOptions } from './cut';
+import type {
+  BendOptions,
+  CageOptions,
+  CurveDeformOptions,
+  LatticeOptions,
+  SmoothOptions,
+  TaperOptions,
+  TwistOptions,
 } from './deform';
 import {
   type ArapOptions,
-  arap,
   describeHandles,
   describePins,
   type ImplicitSmoothOptions,
-  implicitSmooth,
-  type SolveContext,
 } from './deform-solve';
+import type { ApplyDraftOptions } from './draft';
+import { type Contour, type Drawing, type ResolvedDrawing, resolveDrawing } from './drawing';
+import { ModelingError, modelingError } from './errors';
 import {
-  type Contour,
-  type Drawing,
-  type ResolvedDrawing,
-  resolveCurveSpec,
-  resolveDrawing,
-} from './drawing';
-import { checkDrawings } from './drawing-check';
-import { checkEdgeFlow } from './edge-flow';
-import { type ModelingError, type ModelingSite, modelingError } from './errors';
-import { type ExportOptions, type ExportReport, exportMesh, MIRROR_SUFFIX } from './finish';
-import { checkSnapshotOperand, decodeSnapshot, encodeSnapshot, notePoisonedSnapshot } from './fxem';
-import { type Axis, axisIndex, type Tuple3 } from './geom';
+  type ExportOptions,
+  type ExportReport,
+  type ExportSidecar,
+  exportMesh,
+  MIRROR_SUFFIX,
+  type NormalMode,
+} from './finish';
+import { encodeSnapshot, notePoisonedSnapshot } from './fxem';
+import { type Axis, axisIndex, newell, normalize, type SignedAxis, type Tuple3 } from './geom';
+import type { HoleCutOptions } from './hole';
 import {
   debugValidate,
   type Generations,
   generationsOf,
-  type InvariantViolation,
   invariantChecksEnabled,
 } from './invariants';
-import { type KnifeOptions, knife } from './knife';
-import { type LayerOptions, layer } from './layer';
+import type { KnifeOptions } from './knife';
+import type { LayerOptions } from './layer';
+import { type PatchLayoutSpec, resolveLayout } from './layout';
+import { type LowpolyOptions, lowpolyOnRustStore } from './lowpoly';
 import {
-  buildLayout,
-  checkLayout,
-  type LayoutFit,
-  layoutPatches,
-  type PatchLayoutSpec,
-  type ResolvedLayout,
-  resolveLayout,
-} from './layout';
-import { lift } from './lift';
-import { type LowpolyOptions, lowpolyFaces } from './lowpoly';
-import { EDGE_SEAM, EditMesh } from './mesh';
+  type CornerChannelName,
+  EditMesh,
+  FACE_FLOAT,
+  FACE_ROLE_MASK,
+  FACE_ROLE_SHIFT,
+  NONE,
+  PART_ROLES,
+  type PartRole,
+  partRole,
+  takeMeshState,
+} from './mesh';
 import {
   type MeshQualityLimits,
   type MeshQualityReport,
   meshQuality,
   resolveFlowGuides,
 } from './mesh-quality';
-import { checkCurve, type NurbsSurface, surfaceDomain, surfacePoint } from './nurbs';
+import { type EditMeshStore, type MeshSnapshotToken, TsEditMeshStore } from './mesh-store';
 import {
-  type Attribution,
-  deleteFaces,
-  extrude,
-  flipFaces,
-  inset,
-  markEdges,
-  mirror,
-  type OpDiagnostic,
-  offset,
-  type ProjectOptions,
-  projectUv,
-  type RegionMode,
-  type RepairReport,
-  type RepairSink,
-  type RoleCounts,
-  transformVertices,
-  weld,
+  createEditMeshStore,
+  kernelErrorToModelingError,
+  type MeshSelectionMapping,
+  mapSelectorIds,
+  RustEditMeshStore,
+  resolveAuthorSelector,
+  syncRustToTs,
+  syncTsToRust,
+} from './mesh-store-rust';
+import {
+  type Checkpoint,
+  checkedStage,
+  contourItem,
+  decodeOperand,
+  type ExactStage,
+  type ExtrudeContourOptions,
+  type FinishOptions,
+  InvariantError,
+  internalError,
+  type JournalEntry,
+  type ModelDiagnostics,
+  type ModelInspection,
+  type ModelOptions,
+  noExactStage,
+  type OpReport,
+  type OpStatus,
+  PRODUCING_OPS,
+  poisonedOperand,
+  type SmoothOperation,
+  type StepSnapshot,
+  shapeSize,
+  type ThreeViewOptions,
+} from './model-helpers';
+import {
+  type RustPeerMesh,
+  resolveRustFaces,
+  rustAppend,
+  rustArrayFaces,
+  rustArrayPeer,
+  rustBox,
+  rustCone,
+  rustCylinder,
+  rustExtrude,
+  rustFillHoles,
+  rustInset,
+  rustOffset,
+  rustPlane,
+  rustRevolve,
+  rustSphere,
+  rustTorus,
+} from './model-rust';
+import {
+  applyModelIntent,
+  emitRustTube,
+  rustApplyDraft,
+  rustArap,
+  rustBend,
+  rustBridge,
+  rustCleanupPlanar,
+  rustCleanupQuads,
+  rustCleanupSlivers,
+  rustCurveDeform,
+  rustDisconnect,
+  rustDissolve,
+  rustDuplicate,
+  rustExtrudePolygon,
+  rustImplicitSmooth,
+  rustLattice,
+  rustLift,
+  rustLoopCut,
+  rustOrient,
+  rustPlaneCut,
+  rustPolygon,
+  rustResolveTJunctions,
+  rustShrinkwrap,
+  rustSmooth,
+  rustSoftTransform,
+  rustSpherize,
+  rustSplit,
+  rustTaper,
+  rustTransform,
+  rustTriangulate,
+  rustTwist,
+  rustWeld,
+  triangulateEditMeshFaces,
+  triangulateRustStoreFaces,
+} from './model-rust-ext';
+import {
+  canRunDirectRustJob,
+  cleanupTilingOnRustStore,
+  createModelVoxelOps,
+  decodeOperandToRustStore,
+  executeModelBoolean,
+  hasAnyHoles,
+  liveFaceIds,
+  remeshOnRustStore,
+  simplifyOnRustStore,
+} from './model-rust-jobs';
+import {
+  applyRustShutLinesValidation,
+  canExportInRust,
+  canValidateCoreInRust,
+  encodeRustStoreFxem,
+  rustStoreAuditVisibility,
+  rustStoreExportMesh,
+  rustStoreMeshQuality,
+  rustStoreSeamVisibility,
+  rustStoreShutLines,
+  rustStoreValidateCore,
+} from './model-rust-queries';
+import { createModelUvOps } from './model-uv-ops';
+import {
+  type DeclaredLayout,
+  runValidationChecks,
+  type ValidationInputs,
+} from './model-validation';
+
+export {
+  type Checkpoint,
+  type ExactStage,
+  type ExtrudeContourOptions,
+  type FinishOptions,
+  InvariantError,
+  type JournalEntry,
+  type ModelDiagnostics,
+  type ModelInspection,
+  type ModelOptions,
+  type OpReport,
+  type OpStatus,
+  type SmoothOperation,
+  type StepSnapshot,
+  type ThreeViewOptions,
+} from './model-helpers';
+
+import {
+  rustCage,
+  rustHole,
+  rustKnife,
+  rustLayer,
+  rustPathExtrude,
+  rustPipeNetwork,
+  rustSheet,
+  rustSnapToLimit,
+  rustStrands,
+  rustSubdivisionLimit,
+  rustSupportLoops,
+  rustWeldEdgeSequence,
+} from './model-rust-ops';
+import { checkCurve, type NurbsSurface } from './nurbs';
+import type {
+  Attribution,
+  OpDiagnostic,
+  RegionMode,
+  RepairReport,
+  RepairSink,
+  RoleCounts,
 } from './ops';
-import { type PanelLineOptions, panelLine } from './panel';
-import { type PathExtrudeOptions, pathExtrude } from './path-extrude';
-import { type PipeNetworkOptions, pipeNetwork } from './pipe-network';
-import { cleanupPlanar, cleanupQuads, type QuadOptions } from './planar';
-import type { Point2 } from './primitives';
+import { type PanelLineOptions, panelLineOnRustStore } from './panel';
+import { assignBakeGroupsOnRustStore, type BakeGroupsOptions } from './part-groups';
+import type { PathExtrudeOptions } from './path-extrude';
+import type { PipeNetworkOptions } from './pipe-network';
+import type { QuadOptions } from './planar';
 import {
-  appendBox,
-  appendCone,
-  appendCylinder,
   appendExtrudePolygon,
-  appendPlane,
-  appendPolygon,
-  appendRevolve,
-  appendSphere,
-  appendTorus,
   type BoxOptions,
   type ConeOptions,
   type CylinderOptions,
@@ -150,330 +263,69 @@ import {
   simplifyFaces,
   type TilingOptions,
 } from './remesh';
-import { cleanupSlivers, resolveTJunctions, weldEdgeSequence } from './repair';
-import type { Issue } from './report';
 import {
+  measureSeamVisibility,
+  type SeamVisibilityOptions,
+  type SeamVisibilityReport,
+} from './seam-visibility';
+import {
+  type Domain,
   type EdgeSelector,
   type FaceSelector,
   recordSelectors,
   Selector,
   type SelectorLog,
-  type SelectorUse,
   sel,
   type VertSelector,
 } from './selectors';
-import { type ShellFlange, type ShellOptions, shell } from './shell';
-import { type ShrinkwrapOptions, shrinkwrap } from './shrinkwrap';
+import type { SheetMetalSpec } from './sheet';
+import { type ShellFlange, type ShellOptions, shellOnRustStore } from './shell';
+import type { ShrinkwrapOptions } from './shrinkwrap';
+import { measureShutLines, type ShutLineOptions, type ShutLineReport } from './shut-lines';
+import type { SoftOptions, WeightedTransform } from './soft';
+import type { SpherizeOptions } from './spherize';
+import type { StrandsOptions } from './strands';
+import type { LimitOptions, LimitSurface } from './subd-limit';
+import { type SubdivideOptions, subdivide, subdivideOnRustStore } from './subdivide';
 import {
-  measureShutLines,
-  type ShutLineOptions,
-  type ShutLineReport,
-  shutLineChecks,
-} from './shut-lines';
+  runSurfaceOnRustStore,
+  type SurfaceOptions,
+  type SurfacePatch,
+  summarizeSurfaceOptions,
+} from './surface';
 import {
-  checkTransform,
-  type SoftOptions,
-  softTransform,
-  type WeightedTransform,
-  weighted,
-} from './soft';
-import { type SpherizeOptions, spherize } from './spherize';
-import { type StrandsOptions, strands } from './strands';
-import { type LimitOptions, type LimitSurface, subdivisionLimit } from './subd-limit';
-import { type SubdivideOptions, subdivide } from './subdivide';
-import { appendSurface, type SurfaceOptions, type SurfacePatch } from './surface';
-import {
-  checkSurfaceQuality,
   type FeatureLine,
   inflectionRanges,
   type NamedSurface,
-  type SurfaceQualityCode,
   type SurfaceSeam,
 } from './surface-quality';
-import { type LoftOptions, loft, type SweepOptions, sweep } from './sweep';
-import type { TrimRegion } from './trim';
+import { type LoftOptions, prepareLoft, prepareSweep, type SweepOptions } from './sweep';
+import type { UvContext } from './uv';
+import { type Carrier, carrierOverwriteNote } from './uv-channel';
 import {
-  type AutoUvOptions,
-  autoUv,
-  type PackOptions,
-  packUv,
-  type SeamSource,
-  type SwatchUvOptions,
-  seamSelection,
-  swatchUv,
-  type TrimUvOptions,
-  trimUv,
-  type UnwrapOptions,
-  type UvContext,
-  unwrapUv,
-} from './uv';
-import {
-  CoverageLedger,
-  mergeCoverage,
+  poisonedReport,
+  STRICT_QUALITY_CODES,
   type ValidateOptions,
-  type ValidationCode,
+  type ValidationCounts,
   type ValidationReport,
-  validateMesh,
 } from './validate';
 import { fromView, ORTHO_VIEWS } from './views';
-import {
-  gridToMesh,
-  type ProcessContext,
-  SdfGrid,
-  type VoxelFillOptions,
-  type VoxelizeOptions,
-  type VoxelMeshOptions,
-  type VoxelOffsetOptions,
-  type VoxelUnionOptions,
-  voxelize,
-  voxelRebuild,
-} from './voxel';
+import { auditVisibility, type VisibilityAudit, type VisibilityOptions } from './visibility-audit';
+import type { ProcessContext } from './voxel';
 
 /** A shell flange; `at` limits it to the open boundary edges of those faces (default all). */
 type SelectedFlange = ShellFlange & { readonly at?: FaceSelector };
 
-export type OpStatus = 'ok' | 'skipped' | 'failed';
-
-/** What one operation call did; returned to the author and recorded in the journal. */
-export interface OpReport {
-  readonly op: string;
-  readonly opIndex: number;
-  readonly label?: string;
-  readonly status: OpStatus;
-  /** Faces produced or moved per role (for example { top: 1, side: 4 }). */
-  readonly roles: Readonly<RoleCounts>;
-  readonly faces: number;
-  readonly vertices: number;
-  readonly error?: ModelingError;
-  /** Non-fatal facts (clamps, fallbacks, repairs) the operation reports. */
-  readonly diagnostics?: readonly OpDiagnostic[];
-  /** What a repair operation changed and its largest departures from the input. */
-  readonly repair?: RepairReport;
-}
-
-export interface JournalEntry extends OpReport {
-  readonly args: unknown;
-  readonly topologyStamp: readonly [number, number];
-  readonly durationMs: number;
-  /** Author call site; recorded only in captured sessions. */
-  readonly source?: SourceSite;
-  /** Selector arguments the operation resolved, in call order; absent when it resolved none. */
-  readonly selectors?: readonly SelectorUse[];
-  /** True when more than the bounded number of selector uses were resolved. */
-  readonly selectorsTruncated?: true;
-}
-
-export interface ModelOptions {
-  /** Model-wide geometric tolerance in meters (default 1e-5). */
-  readonly tolerance?: number;
-  /**
-   * Cooperative cancellation, checked before every operation: once aborted, the
-   * next operation fails with `model-cancelled` and poisons the session.
-   */
-  readonly signal?: { readonly aborted: boolean };
-  /**
-   * Element budget: an operation that leaves more faces fails with `model-work-budget`;
-   * `work` bounds each compute job (TS baseline work units, default DEFAULT_WORK_BUDGET).
-   */
-  readonly budget?: { readonly faces?: number; readonly work?: number };
-  /** Compute-job backend policy (design 4.1, default 'auto'); operations can override it. */
-  readonly compute?: ComputePolicy;
-  /** Native compute backend injected by the Host (design X6); absent, `native` is unavailable. */
-  readonly native?: ComputeBackend;
+export interface MaterialFinishOptions extends FinishOptions {
+  readonly packageId: PackageId;
+  /** An authored material or an existing Pack source key per used slot, as in rig.finish. */
+  readonly materials: Readonly<Record<string, MaterialAsset | string>>;
 }
 
 interface Placement {
   readonly label?: string;
   readonly tag?: string;
   readonly material?: string;
-}
-
-export interface FinishOptions extends ExportOptions {
-  /** Output source key becomes `mesh/<key>`. */
-  readonly key: string;
-}
-
-export interface Checkpoint {
-  readonly name: string;
-  /** Number of journal entries before the checkpoint. */
-  readonly opIndex: number;
-  /** FXEM snapshot of the mesh at the checkpoint. */
-  readonly snapshot: Uint8Array;
-  readonly faces: number;
-  readonly vertices: number;
-  /** Author call site of `m.checkpoint()`, when it can be determined. */
-  readonly source?: SourceSite;
-}
-
-/** FXEM snapshot of a session right after one operation (captured step replay). */
-export interface StepSnapshot {
-  readonly opIndex: number;
-  readonly snapshot: Uint8Array;
-}
-
-export interface ThreeViewOptions {
-  /** Overshoot of each view prism beyond the other views' extent, meters (default 2% of the largest extent). */
-  readonly margin?: number;
-  /**
-   * Views share extremes by construction (nose, roof, floor lines), which makes their
-   * prisms coplanar or tangent there. The first contour stays exact; contour i grows
-   * outward by i x clearance meters (default 0.0005), so the result follows every
-   * contour within 2 x clearance: an extent drawn only by later views grows by up to
-   * 2 x clearance (contour order decides which), and a later view's slots narrower than
-   * 2 x i x clearance close (the grown outline crosses itself). Draw thin features in the
-   * first contour, or lower clearance.
-   */
-  readonly clearance?: number;
-  readonly label?: string;
-  readonly material?: string;
-}
-
-export interface ExtrudeContourOptions {
-  /** View depths `[near, far]` (meters along the view's `toward` axis) the prism spans. */
-  readonly depth: readonly [number, number];
-  /** Offset the outline outward by this many meters before extruding (default 0). */
-  readonly grow?: number;
-}
-
-/**
- * Build-only diagnostic companion of a captured session. `validation` (exact
- * self-intersection over every face pair) and `snapshot` are computed on first
- * read, so callers that only inspect never pay for them.
- */
-export interface ModelDiagnostics {
-  readonly inspection: ModelInspection;
-  readonly validation: ValidationReport;
-  /** FXEM snapshot of the final mesh. */
-  readonly snapshot: Uint8Array;
-  readonly checkpoints: readonly Checkpoint[];
-  /** State after each successful operation, when the capture asked for steps (`captureModels(body, { steps: true })`). */
-  readonly steps: readonly StepSnapshot[];
-  /** True when step snapshots stopped at the capture byte budget. */
-  readonly stepsTruncated: boolean;
-  /** Design drawings attached with `m.drawing()`. */
-  readonly drawings: readonly ResolvedDrawing[];
-  /** Contours extruded by the session, in call order. */
-  readonly contours: readonly Contour[];
-  /**
-   * NURBS patches tessellated by `surface()`, in call order, named by their patch `name`
-   * (default `surface`; repeats get `.1`, `.2` ...). Views and checks evaluate them exactly.
-   */
-  readonly surfaces: readonly NamedSurface[];
-  /** Feature lines declared with `m.featureLine()`. */
-  readonly featureLines: readonly FeatureLine[];
-  /** Provenance of the last export: render vertex -> corner, triangle -> face (compacted ids). */
-  readonly provenance?: { readonly vertexCorner: Int32Array; readonly triangleFace: Int32Array };
-}
-
-export interface ModelInspection {
-  readonly faces: number;
-  readonly edges: number;
-  readonly vertices: number;
-  readonly tags: readonly string[];
-  readonly labels: readonly {
-    readonly label: string;
-    readonly roles: Readonly<Record<string, number>>;
-  }[];
-  readonly materials: readonly string[];
-  /** Source key of the last successful finish() (`mesh/<key>`); absent for helper sessions. */
-  readonly output?: string;
-  readonly poisoned?: ModelingError;
-  readonly journal: readonly JournalEntry[];
-}
-
-/** Where a surface-quality issue is worst: the failing measure's point, or a patch center. */
-function qualityPoint(
-  issue: Issue<SurfaceQualityCode>,
-  surfaces: readonly NamedSurface[],
-): readonly number[] | undefined {
-  const d = issue.detail as Record<string, unknown>;
-  const at = (value: unknown) => (value as { point?: readonly number[] } | undefined)?.point;
-  switch (issue.code) {
-    case 'surface-continuity':
-      return at(d.achieved === 'none' ? d.gap : d.achieved === 'G0' ? d.angle : d.curvature);
-    case 'surface-density': {
-      const surface = surfaces.find((s) => s.name === issue.detail.subject)?.surface;
-      if (surface === undefined) return undefined;
-      const [[u0, u1], [v0, v1]] = surfaceDomain(surface);
-      return surfacePoint(surface, (u0 + u1) / 2, (v0 + v1) / 2);
-    }
-    case 'curve-inflection':
-      return at((d.inflections as readonly unknown[] | undefined)?.[0]);
-    case 'curve-spike':
-      return at((d.spikes as readonly unknown[] | undefined)?.[0]);
-    case 'curve-curvature-rate':
-      return at(d.at);
-    case 'surface-fairness':
-    case 'highlight':
-      return d.point as readonly number[] | undefined;
-    case 'nothing-checked':
-      return undefined;
-  }
-}
-
-/** Operations whose effect assertion includes producing at least one face. */
-const PRODUCING_OPS = new Set([
-  'bevel',
-  'extrude',
-  'inset',
-  'offset',
-  'mirror',
-  'duplicate',
-  'bridge',
-  'fillHoles',
-  'shell',
-  'layer',
-  'strands',
-  'panelLine',
-  'sweep',
-  'loft',
-  'pipeNetwork',
-  'array',
-  'surface',
-  'voxel.toMesh',
-  'voxel.union',
-  'voxel.offset',
-  'voxel.fillHoles',
-]);
-
-/** `m.smooth(...)` (Taubin) with its solved variant `m.smooth.implicit(...)`. */
-export interface SmoothOperation {
-  (target: FaceSelector | VertSelector, options: SmoothOptions): OpReport;
-  /** Implicit fairing of the selection (default: the whole mesh). */
-  implicit(
-    target: FaceSelector | VertSelector | undefined,
-    options: ImplicitSmoothOptions,
-  ): OpReport;
-}
-
-/** Journal arguments of uv.trim / uv.swatch: the region by identity, not its whole record. */
-function trimArgs(options: {
-  readonly region: TrimRegion | readonly TrimRegion[];
-  readonly faces: FaceSelector;
-}): object {
-  const { faces: _faces, region, ...rest } = options;
-  const name = (r: TrimRegion | undefined) => `${r?.sheet}/${r?.id}`;
-  return {
-    ...rest,
-    region: Array.isArray(region)
-      ? (region as readonly TrimRegion[]).map(name)
-      : name(region as TrimRegion),
-  };
-}
-
-function describeSeams(seams: SeamSource | undefined): string | undefined {
-  return seams instanceof Selector ? seams.description : seams;
-}
-
-function now(): number {
-  return typeof performance === 'undefined' ? 0 : performance.now();
-}
-
-/** Decode an FXEM operand; a poisoned session's snapshot fails like the session itself. */
-function decodeOperand(bytes: Uint8Array): Result<EditMesh, ModelingError> {
-  const poisoned = checkSnapshotOperand(bytes);
-  if (!poisoned.ok) return poisoned;
-  return decodeSnapshot(bytes);
 }
 
 /**
@@ -488,7 +340,15 @@ export class Model {
   private readonly workBudget: number | undefined;
   private readonly compute: ComputePolicy;
   private readonly native: ComputeBackend | undefined;
+  private exactStage: ExactStage | undefined;
+  private readonly rollbackOnInternal: boolean | undefined;
   private mesh = new EditMesh();
+  private readonly meshStore: TsEditMeshStore = new TsEditMeshStore(this.mesh);
+  private rustStore: RustEditMeshStore | undefined;
+  private readonly heldRustSnapshots = new Map<RustEditMeshStore, number>();
+  private authority: 'ts' | 'rust' = 'ts';
+  /** True when `rustStore` was freshly mirrored from `this.mesh` and no Rust op has mutated it yet. */
+  private rustMirrorMatchesTs = false;
   private failure: ModelingError | undefined;
   private readonly entries: JournalEntry[] = [];
   private readonly capture: CaptureOptions | undefined;
@@ -498,13 +358,30 @@ export class Model {
   private readonly drawings: ResolvedDrawing[] = [];
   private readonly contours: Contour[] = [];
   private readonly surfaces: NamedSurface[] = [];
+  /** Corner channel holding the patch domain `m.surface` writes (BK56); moves with `uv.lightmap`. */
+  private domainChannel: CornerChannelName = 'uv1';
+  /**
+   * The session holds patch-domain data it did not record itself: a join adopted a carrier from
+   * a patched operand. Together with its own surfaces it makes the session patch-holding, so the
+   * next join compares carriers instead of adopting again, whether the session is the host or
+   * the operand of that join. Rolled back with the session state.
+   */
+  private adoptedCarrier = false;
+  /**
+   * Names of the patches adopted from operand sessions (their recorded surfaces and, nested,
+   * their own adopted names); the uv guards read them with `surfaces`. A snapshot records no
+   * patch names, so a carrier adopted from a snapshot protects nothing. Rolled back like the flag.
+   */
+  private adoptedPatches: string[] = [];
   private readonly featureLines: FeatureLine[] = [];
+  private readonly shapes = new Map<string, exact.Shape>();
   /** Operation index that declared each surface and feature line, for located reports. */
   private readonly qualitySources = new Map<string, number>();
   /** Declared patch layouts, with their matched patches once `surface({ layout })` built them. */
   private readonly layouts: DeclaredLayout[] = [];
   private provenance: ModelDiagnostics['provenance'];
   private output: string | undefined;
+  private exportedNormals: NormalMode | undefined;
   private selectorLog: SelectorLog | undefined;
   private generations: Generations | undefined;
 
@@ -515,6 +392,12 @@ export class Model {
     this.workBudget = options.budget?.work;
     this.compute = options.compute ?? 'auto';
     this.native = options.native;
+    if (options.exact !== undefined || 'exact' in options) {
+      const checked = checkedStage(options.exact);
+      if (checked instanceof ModelingError) this.failure = checked;
+      else this.exactStage = checked;
+    }
+    this.rollbackOnInternal = options.rollbackOnInternal;
     this.capture = registerCapturedSession(this);
   }
 
@@ -529,6 +412,18 @@ export class Model {
   checkpoint(name: string): void {
     if (!this.captured || this.checkpoints.length >= MAX_CHECKPOINTS) return;
     const source = authorSite();
+    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
+      this.checkpoints.push({
+        name,
+        opIndex: this.entries.length,
+        snapshot: encodeRustStoreFxem(this.rustStore),
+        faces: this.rustStore.faceCount,
+        vertices: this.rustStore.vertexCount,
+        ...(source === undefined ? {} : { source }),
+      });
+      return;
+    }
+    this.ensureTsAuthority();
     this.checkpoints.push({
       name,
       opIndex: this.entries.length,
@@ -565,6 +460,17 @@ export class Model {
     };
   }
 
+  /**
+   * What an analytic bake (BK63) reads from this session: the recorded patches with their
+   * tessellation criteria (a detail) and the corner channel holding the patch domain (a base).
+   */
+  analyticSource(): {
+    readonly surfaces: readonly NamedSurface[];
+    readonly domain: CornerChannelName;
+  } {
+    return { surfaces: [...this.surfaces], domain: this.domainChannel };
+  }
+
   /** The first failure, if any. */
   get poisoned(): ModelingError | undefined {
     return this.failure;
@@ -574,66 +480,223 @@ export class Model {
     return this.entries;
   }
 
+  private editMeshExposed = false;
+  private mirroredShapeStamp = -1;
+  private mirroredTopologyStamp = -1;
+
+  private isExposedMeshDirty(): boolean {
+    return (
+      this.editMeshExposed &&
+      (this.mesh.shapeStamp !== this.mirroredShapeStamp ||
+        this.mesh.topologyStamp !== this.mirroredTopologyStamp)
+    );
+  }
+
   /** Read-only access to the underlying editable mesh. */
   get editMesh(): EditMesh {
+    this.ensureTsAuthority();
+    this.editMeshExposed = true;
+    this.mirroredShapeStamp = this.mesh.shapeStamp;
+    this.mirroredTopologyStamp = this.mesh.topologyStamp;
     return this.mesh;
+  }
+
+  /** Zero-copy storage view over the session's active editable mesh. */
+  get store(): EditMeshStore {
+    return this.authority === 'rust' && this.rustStore !== undefined
+      ? this.rustStore
+      : this.meshStore;
+  }
+
+  /** @internal Live Rust store when this session is clean, unpoisoned, and in Rust authority. */
+  _liveRustStore(): RustEditMeshStore | undefined {
+    if (
+      this.failure !== undefined ||
+      this.authority !== 'rust' ||
+      this.rustStore === undefined ||
+      this.isExposedMeshDirty()
+    ) {
+      return undefined;
+    }
+    return this.rustStore;
+  }
+
+  /** @internal Live Rust mesh handle when this session is clean, unpoisoned, and in Rust authority. */
+  _liveRustMesh(): RustEditMesh | undefined {
+    return this._liveRustStore()?.rustMesh;
+  }
+
+  private swapRustStore(next: RustEditMeshStore): void {
+    if (this.rustStore !== undefined && this.rustStore !== next) {
+      this.disposeRustStoreIfUnheld(this.rustStore);
+    }
+    this.rustStore = next;
+    this.authority = 'rust';
+    this.rustMirrorMatchesTs = false;
+  }
+
+  /** Release any retained Rust/WASM EditMesh handles owned by this session. */
+  dispose(): void {
+    if (this.rustStore !== undefined) {
+      this.rustStore.dispose();
+      this.heldRustSnapshots.delete(this.rustStore);
+      this.rustStore = undefined;
+    }
+    for (const store of this.heldRustSnapshots.keys()) store.dispose();
+    this.heldRustSnapshots.clear();
+    this.authority = 'ts';
+    this.rustMirrorMatchesTs = false;
+  }
+
+  private retainRustSnapshot(store: RustEditMeshStore): void {
+    this.heldRustSnapshots.set(store, (this.heldRustSnapshots.get(store) ?? 0) + 1);
+  }
+
+  private releaseRustSnapshot(snap: RustSessionSnapshot): void {
+    snap.store.releaseSnapshot(snap.token);
+    const remaining = (this.heldRustSnapshots.get(snap.store) ?? 1) - 1;
+    if (remaining <= 0) {
+      this.heldRustSnapshots.delete(snap.store);
+      if (snap.store !== this.rustStore) snap.store.dispose();
+    } else {
+      this.heldRustSnapshots.set(snap.store, remaining);
+    }
+  }
+
+  private disposeRustStoreIfUnheld(store: RustEditMeshStore): void {
+    if (!this.heldRustSnapshots.has(store)) store.dispose();
+  }
+
+  private ensureRustAuthority(
+    selection?: MeshSelectionMapping,
+  ): Result<RustEditMeshStore, ModelingError> {
+    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
+      return ok(this.rustStore);
+    }
+    if (this.rustStore !== undefined) {
+      this.disposeRustStoreIfUnheld(this.rustStore);
+      this.rustStore = undefined;
+    }
+    if (this.mesh.faceCount === 0 && this.mesh.vertexCount === 0) {
+      const created = createEditMeshStore('rust');
+      if (!created.ok) return created;
+      this.rustStore = created.value as RustEditMeshStore;
+      this.authority = 'rust';
+      this.rustMirrorMatchesTs = true;
+      return ok(this.rustStore);
+    }
+    if (invariantChecksEnabled()) {
+      const violations = debugValidate(this.mesh, this.generations);
+      if (violations.length > 0) throw new InvariantError('sync', violations);
+    }
+    const synced = syncTsToRust(this.mesh, selection);
+    if (!synced.ok) return synced;
+    this.rustStore = synced.value;
+    this.authority = 'rust';
+    this.rustMirrorMatchesTs = true;
+    return ok(this.rustStore);
+  }
+
+  private ensureTsAuthority(): void {
+    if (this.authority === 'ts' || this.rustStore === undefined) return;
+    if (!this.isExposedMeshDirty() && !this.rustMirrorMatchesTs) {
+      syncRustToTs(this.rustStore, this.mesh);
+    }
+    this.rustMirrorMatchesTs = false;
+    this.disposeRustStoreIfUnheld(this.rustStore);
+    this.rustStore = undefined;
+    this.authority = 'ts';
+    this.generations = invariantChecksEnabled() ? generationsOf(this.mesh) : undefined;
+    this.mirroredShapeStamp = this.mesh.shapeStamp;
+    this.mirroredTopologyStamp = this.mesh.topologyStamp;
+  }
+
+  private activeFaceCount(): number {
+    return this.authority === 'rust' && this.rustStore !== undefined
+      ? this.rustStore.faceCount
+      : this.mesh.faceCount;
+  }
+
+  private activeVertexCount(): number {
+    return this.authority === 'rust' && this.rustStore !== undefined
+      ? this.rustStore.vertexCount
+      : this.mesh.vertexCount;
+  }
+
+  private activeTopologyStamp(): number {
+    return this.authority === 'rust' && this.rustStore !== undefined
+      ? this.rustStore.topologyStamp
+      : this.mesh.topologyStamp;
+  }
+
+  private rustAttribution(store: RustEditMeshStore, placement: Placement): Attribution {
+    return {
+      label: placement.label === undefined ? 0 : store.internLabel(placement.label),
+      material: placement.material === undefined ? 0 : store.internMaterial(placement.material),
+      tag: placement.tag === undefined ? -1 : store.internTag(placement.tag, true),
+    };
+  }
+
+  private peerRustOperand(other: Model): RustPeerMesh {
+    return {
+      authority: other.authority,
+      rustStore: other.rustStore,
+      poisoned: other.poisoned,
+      mesh: other.mesh,
+    };
   }
 
   // ---- primitives ---------------------------------------------------------
 
   box(options: BoxOptions & Placement): OpReport {
-    return this.run('box', options, options, (attribution) =>
-      appendBox(this.mesh, options, attribution),
-    );
+    return this.runRust('box', options, options, (s, a) => rustBox(s, a, options));
   }
 
   plane(options: PlaneOptions & Placement): OpReport {
-    return this.run('plane', options, options, (attribution) =>
-      appendPlane(this.mesh, options, attribution),
-    );
+    return this.runRust('plane', options, options, (s, a) => rustPlane(s, a, options));
   }
 
   polygon(options: PolygonOptions & Placement): OpReport {
-    return this.run('polygon', options, options, (attribution) =>
-      appendPolygon(this.mesh, options, attribution),
-    );
+    return this.runRust('polygon', options, options, (s, a) => rustPolygon(s, a, options));
   }
 
   cylinder(options: CylinderOptions & Placement): OpReport {
-    return this.run('cylinder', options, options, (attribution) =>
-      appendCylinder(this.mesh, options, attribution),
-    );
+    return this.runRust('cylinder', options, options, (s, a) => rustCylinder(s, a, options));
   }
 
   cone(options: ConeOptions & Placement): OpReport {
-    return this.run('cone', options, options, (attribution) =>
-      appendCone(this.mesh, options, attribution),
-    );
+    return this.runRust('cone', options, options, (s, a) => rustCone(s, a, options));
   }
 
   sphere(options: SphereOptions & Placement): OpReport {
-    return this.run('sphere', options, options, (attribution) =>
-      appendSphere(this.mesh, options, attribution),
-    );
+    return this.runRust('sphere', options, options, (s, a) => rustSphere(s, a, options));
   }
 
   torus(options: TorusOptions & Placement): OpReport {
-    return this.run('torus', options, options, (attribution) =>
-      appendTorus(this.mesh, options, attribution),
-    );
+    return this.runRust('torus', options, options, (s, a) => rustTorus(s, a, options));
   }
 
   /** Revolve a `[radius, y]` profile about +Y. */
   revolve(options: RevolveOptions & Placement): OpReport {
-    return this.run('revolve', options, options, (attribution) =>
-      appendRevolve(this.mesh, options, attribution),
-    );
+    return this.runRust('revolve', options, options, (s, a) => rustRevolve(s, a, options));
   }
 
   /** Extrude an `[x, y]` outline along +Z without holes or bevel. */
   extrudePolygon(options: ExtrudePolygonOptions & Placement): OpReport {
-    return this.run('extrudePolygon', options, options, (attribution) =>
-      appendExtrudePolygon(this.mesh, options, attribution),
+    return this.runRust('extrudePolygon', options, options, (s, a) =>
+      rustExtrudePolygon(s, a, options),
+    );
+  }
+
+  /**
+   * Fold a sheet-metal flat pattern (`outline`, `bends`, `thickness`, `kFactor`) into a
+   * solid: the pattern is the source, the body derived. Roles `sheet`, `bend` and
+   * `sheet-edge`; a pattern that cannot fold is `model-precondition` with
+   * `reason: 'not-sheet'`. `sheet.dxf` / `sheet.drawing` project the same pattern.
+   */
+  sheet(spec: SheetMetalSpec & Placement): OpReport {
+    return this.runRust('sheet', spec, spec, (store, attribution) =>
+      rustSheet(store, spec, attribution, this.tolerance),
     );
   }
 
@@ -646,8 +709,14 @@ export class Model {
    * sharp edges; uv0 runs along the section (u) and the path (v) in meters.
    */
   sweep(options: SweepOptions & Placement): OpReport {
-    return this.run('sweep', options, options, (attribution, diagnostics) =>
-      sweep(this.mesh, options, attribution, this.tolerance, diagnostics),
+    return this.runRust('sweep', options, options, (store, attribution, diagnostics) =>
+      emitRustTube(
+        store,
+        prepareSweep(options, this.tolerance),
+        attribution,
+        this.tolerance,
+        diagnostics,
+      ),
     );
   }
 
@@ -659,18 +728,13 @@ export class Model {
    * struts too short or too close are `model-precondition` (`detail.reason`).
    */
   pipeNetwork(options: PipeNetworkOptions): OpReport {
-    return this.run('pipeNetwork', options, {}, (_attribution, diagnostics) =>
-      pipeNetwork(
-        this.mesh,
+    return this.runRust('pipeNetwork', options, {}, (store, _attribution, diagnostics) =>
+      rustPipeNetwork(
+        store,
         options,
-        {
-          tolerance: this.tolerance,
-          policy: this.compute,
-          faceBudget: this.faceBudget,
-          ...(this.native === undefined ? {} : { native: this.native }),
-          ...(this.signal === undefined ? {} : { signal: this.signal }),
-          ...(this.workBudget === undefined ? {} : { budget: this.workBudget }),
-        },
+        this.tolerance,
+        this.faceBudget,
+        this.workBudget,
         diagnostics,
       ),
     );
@@ -682,8 +746,14 @@ export class Model {
    * and `end`; `segments` > 1 interpolates rows on a Catmull-Rom curve.
    */
   loft(options: LoftOptions & Placement): OpReport {
-    return this.run('loft', options, options, (attribution, diagnostics) =>
-      loft(this.mesh, options, attribution, this.tolerance, diagnostics),
+    return this.runRust('loft', options, options, (store, attribution, diagnostics) =>
+      emitRustTube(
+        store,
+        prepareLoft(options, this.tolerance),
+        attribution,
+        this.tolerance,
+        diagnostics,
+      ),
     );
   }
 
@@ -711,7 +781,7 @@ export class Model {
       })),
       featureLines: spec?.featureLines ?? [],
     };
-    return this.run('patchLayout', summary, {}, () => {
+    return this.runMeta('patchLayout', summary, {}, () => {
       const resolved = resolveLayout(spec);
       if (!resolved.ok) return resolved;
       if (this.layouts.some((l) => l.resolved.name === resolved.value.name))
@@ -736,111 +806,20 @@ export class Model {
       readonly layout?: string;
     } & Placement,
   ): OpReport {
-    const summary = {
-      ...options,
-      patches: options.patches?.map((p) => ({
-        ...(p.name === undefined ? {} : { name: p.name }),
-        degree: [p.surface?.degreeU, p.surface?.degreeV],
-        net: [p.surface?.points?.length, p.surface?.points?.[0]?.length],
-        rational: p.surface?.weights !== undefined,
-        trims: p.trims?.length ?? 0,
-        imprints: p.imprints?.map((i) => i.role ?? 'imprint') ?? [],
-        ...(p.flip === true ? { flip: true } : {}),
-        ...(p.support === undefined ? {} : { support: p.support }),
-      })),
-    };
-    return this.run('surface', summary, options, (attribution, diagnostics) => {
-      let patches = options.patches ?? [];
-      let blends = options.blends ?? [];
-      let corners = options.corners ?? [];
-      let layout: (typeof this.layouts)[number] | undefined;
-      if (options.layout !== undefined) {
-        layout = this.layouts.find((l) => l.resolved.name === options.layout);
-        if (layout === undefined)
-          return err(
-            modelingError('model-invalid-argument', 'layout names a declared patchLayout', {
-              layout: options.layout,
-              declared: this.layouts.map((l) => l.resolved.name),
-            }),
-          );
-        if (layout.built !== undefined)
-          return err(
-            modelingError('model-invalid-argument', 'a layout is built once', {
-              layout: options.layout,
-            }),
-          );
-        const built = buildLayout(layout.resolved);
-        if (!built.ok) return built;
-        patches = [...layoutPatches(layout.resolved, built.value.surfaces), ...patches];
-        blends = [...(layout.resolved.spec.blends ?? []), ...blends];
-        corners = [...(layout.resolved.spec.corners ?? []), ...corners];
-        layout.built = built.value.surfaces;
-        layout.fits = built.value.fits;
-        if (built.value.fits.size > 0)
-          diagnostics.push({
-            severity: 'info',
-            message: `${built.value.fits.size} layout patch(es) fit to points: residual per patch`,
-            detail: { fits: Object.fromEntries(built.value.fits) },
-          });
-      }
-      if (blends.length > 0) {
-        const resolved = resolveBlends(patches, blends, corners, diagnostics);
-        if (!resolved.ok) return resolved;
-        patches = resolved.value.patches;
-        if (layout !== undefined) {
-          const quads = new Map<string, NurbsSurface[]>();
-          for (const p of patches)
-            if (p.transition?.kind === 'corner') {
-              const group = (p.name ?? 'corner').replace(/-\d+$/, '');
-              quads.set(group, [...(quads.get(group) ?? []), p.surface]);
-            }
-          layout.corners = quads;
-        }
-        diagnostics.push({
-          severity: 'info',
-          message: `${resolved.value.reports.length} blend(s) and corner(s): setback and gap per blend, setback, kink and fill residual per corner`,
-          detail: { blends: resolved.value.reports },
-        });
-      }
-      const taken = new Set(this.surfaces.map((s) => s.name));
-      const names = patches.map((patch) => {
-        const name = patch.name ?? 'surface';
-        let id = name;
-        for (let k = 1; taken.has(id); k++) id = `${name}.${k}`;
-        taken.add(id);
-        return id;
-      });
-      const index = new Map<string, number>();
-      for (const [k, patch] of patches.entries())
-        if (patch.name !== undefined && !index.has(patch.name)) index.set(patch.name, k);
-      const declared = (layout?.resolved.edges ?? []).flatMap((e) => {
-        const a = index.get(e.a);
-        const b = index.get(e.b);
-        return a === undefined || b === undefined ? [] : [{ a, sideA: e.sideA, b, sideB: e.sideB }];
-      });
-      const trimLoops: Point2[][][] = [];
-      const seams: { owner: number; seam: SurfaceSeam }[] = [];
-      const appended = appendSurface(
-        this.mesh,
-        { ...options, patches, blends },
-        attribution,
-        this.tolerance,
-        this.computeOptions(),
-        diagnostics,
-        { names, declared, trimLoops, seams },
-      );
-      if (appended.ok)
-        for (const [k, patch] of patches.entries()) {
-          const owned = seams.filter((s) => s.owner === k).map((s) => s.seam);
-          this.recordSurface(names[k] as string, patch.surface, {
-            ...(patch.inflections === undefined ? {} : { inflections: patch.inflections }),
-            ...(patch.transition === undefined ? {} : { transition: patch.transition }),
-            ...((trimLoops[k]?.length ?? 0) > 0 ? { trims: trimLoops[k] } : {}),
-            ...(owned.length > 0 ? { seams: owned } : {}),
-          });
-        }
-      return appended;
-    });
+    return this.runRust(
+      'surface',
+      summarizeSurfaceOptions(options),
+      options,
+      (store, attribution, diagnostics) =>
+        runSurfaceOnRustStore(store, options, attribution, diagnostics, {
+          layouts: this.layouts,
+          surfaces: this.surfaces,
+          domainChannel: this.domainChannel,
+          tolerance: this.tolerance,
+          compute: this.computeOptions(),
+          recordSurface: (name, surface, facts) => this.recordSurface(name, surface, facts),
+        }),
+    );
   }
 
   private recordSurface(
@@ -853,6 +832,126 @@ export class Model {
     this.surfaces.push({ name: id, surface, ...facts });
     this.qualitySources.set(id, this.entries.length);
     return id;
+  }
+
+  /**
+   * Exact (B-rep) build ops: each stores a named, frozen `Shape` in the session and leaves the
+   * mesh unchanged; `fromShape` is the only crossing into the mesh. The journal records the name
+   * and plain parameters, never Shape bytes, so a replay rebuilds the Shape.
+   */
+  readonly brep = {
+    box: (name: string, options: exact.BoxOptions) =>
+      this.buildShape('brep.box', name, options, (stage, o) => stage.box(o)),
+    cylinder: (name: string, options: exact.CylinderOptions) =>
+      this.buildShape('brep.cylinder', name, options, (stage, o) => stage.cylinder(o)),
+    cone: (name: string, options: exact.ConeOptions) =>
+      this.buildShape('brep.cone', name, options, (stage, o) => stage.cone(o)),
+    sphere: (name: string, options: exact.SphereOptions) =>
+      this.buildShape('brep.sphere', name, options, (stage, o) => stage.sphere(o)),
+    torus: (name: string, options: exact.TorusOptions) =>
+      this.buildShape('brep.torus', name, options, (stage, o) => stage.torus(o)),
+    extrude: (name: string, options: exact.ExtrudeOptions) =>
+      this.buildShape('brep.extrude', name, options, (stage, o) => stage.extrude(o)),
+    revolve: (name: string, options: exact.RevolveOptions) =>
+      this.buildShape('brep.revolve', name, options, (stage, o) => stage.revolve(o)),
+  } as const;
+
+  /** The named exact shape of this session, if any. */
+  shape(name: string): exact.Shape | undefined {
+    return this.shapes.get(name);
+  }
+
+  private buildShape<O extends object>(
+    op: string,
+    name: string,
+    options: O,
+    make: (stage: ExactStage, options: O) => Result<exact.Shape, ModelingError>,
+  ): OpReport {
+    return this.runMeta(op, { ...options, name }, {}, () => {
+      const stage = this.exactStage;
+      if (stage === undefined) return noExactStage(op);
+      if (
+        typeof name !== 'string' ||
+        name.length === 0 ||
+        typeof options !== 'object' ||
+        options === null
+      )
+        return err(stage.brepError('brep-bad-argument', 'a shape name and an options object', {}));
+      if (this.shapes.has(name))
+        return err(stage.brepError('brep-bad-argument', 'shape names are unique', { name }));
+      const made = make(stage, options);
+      if (!made.ok) return made;
+      const size = shapeSize(made.value);
+      if (size.faces > stage.BREP_LIMITS.faces || size.edges > stage.BREP_LIMITS.edges)
+        return err(
+          modelingError(
+            'model-work-budget',
+            `a shape within ${stage.BREP_LIMITS.faces} faces and ${stage.BREP_LIMITS.edges} edges`,
+            { name, ...size },
+          ),
+        );
+      this.shapes.set(name, made.value);
+      return ok({});
+    });
+  }
+
+  /**
+   * Tessellate a named exact shape and append it to the mesh beside any authored geometry. Faces
+   * keep the shape's labels and roles, analytic creases are flagged sharp, and `uv0` is a metric
+   * packed chart per face (option `uv`). The one crossing from the exact stage into the editable mesh.
+   */
+  fromShape(name: string, options: exact.TessellateOptions = {}): OpReport {
+    let read: exact.TessellateOptions | undefined;
+    try {
+      read = { ...options };
+    } catch {
+      read = undefined;
+    }
+    return this.runRust('fromShape', { name, ...read }, {}, (s, attribution) => {
+      const stage = this.exactStage;
+      if (stage === undefined) return noExactStage('fromShape');
+      if (read === undefined)
+        return err(
+          stage.brepError('brep-bad-argument', 'options are readable (a property access threw)', {
+            name,
+          }),
+        );
+      const shape = typeof name === 'string' ? this.shapes.get(name) : undefined;
+      if (shape === undefined)
+        return err(stage.brepError('brep-bad-argument', 'the name of a built shape', { name }));
+      const toRustStore = (
+        stage.tessellate as typeof stage.tessellate & {
+          readonly toRustStore?: (
+            s: exact.Shape,
+            opts?: exact.TessellateOptions,
+          ) => Result<RustEditMeshStore, ModelingError>;
+        }
+      ).toRustStore;
+      if (toRustStore !== undefined) {
+        const meshed = toRustStore(shape, read);
+        if (!meshed.ok) return meshed;
+        try {
+          return rustAppend(
+            s,
+            attribution,
+            false,
+            { authority: 'rust', rustStore: meshed.value, poisoned: undefined, mesh: this.mesh },
+            undefined,
+          );
+        } finally {
+          meshed.value.dispose();
+        }
+      }
+      const meshed = stage.tessellate(shape, read);
+      if (!meshed.ok) return meshed;
+      return rustAppend(
+        s,
+        attribution,
+        false,
+        { authority: 'ts', rustStore: undefined, poisoned: undefined, mesh: meshed.value },
+        undefined,
+      );
+    });
   }
 
   /**
@@ -869,7 +968,7 @@ export class Model {
       degree: line?.curve?.degree,
       points: line?.curve?.points?.length,
     };
-    return this.run('featureLine', summary, {}, () => {
+    return this.runMeta('featureLine', summary, {}, () => {
       if (typeof line?.name !== 'string' || line.name.length === 0)
         return err(modelingError('model-invalid-argument', 'a feature line has a name', {}));
       if (this.featureLines.some((f) => f.name === line.name))
@@ -952,12 +1051,12 @@ export class Model {
     for (const id of ids) {
       const contour = contourItem(d, id);
       if (!contour.ok)
-        return this.run('threeView', { drawing: d?.name, items: ids }, options, () => contour);
+        return this.runMeta('threeView', { drawing: d?.name, items: ids }, options, () => contour);
       axes.add(ORTHO_VIEWS[contour.value.view].toward.findIndex((c) => c !== 0));
       resolved.push(contour.value);
     }
     if (resolved.length < 2 || resolved.length > 3 || axes.size !== resolved.length) {
-      return this.run('threeView', { views: resolved.map((c) => c.view) }, options, () =>
+      return this.runMeta('threeView', { views: resolved.map((c) => c.view) }, options, () =>
         err(
           modelingError(
             'model-invalid-argument',
@@ -1016,7 +1115,7 @@ export class Model {
    * data; no images). It leaves the mesh unchanged; ortho renders draw it under the subject.
    */
   drawing(d: Drawing): OpReport {
-    return this.run('drawing', { name: d?.name }, {}, () => {
+    return this.runMeta('drawing', { name: d?.name }, {}, () => {
       const resolved = resolveDrawing(d);
       if (!resolved.ok) return resolved;
       this.drawings.push(resolved.value);
@@ -1039,12 +1138,32 @@ export class Model {
       | (PathExtrudeOptions & { readonly label?: string }),
   ): OpReport {
     if ('path' in options) {
-      return this.runOn('extrude', faces, options, (ids, attribution, diagnostics) =>
-        pathExtrude(this.mesh, ids, options, attribution.label, this.tolerance, diagnostics),
+      return this.runRustSelected(
+        'extrude',
+        faces,
+        options,
+        (store, ids, diagnostics, attribution) =>
+          rustPathExtrude(store, ids, options, attribution, this.tolerance, diagnostics),
       );
     }
-    return this.runOn('extrude', faces, options, (ids, attribution, diagnostics) =>
-      extrude(this.mesh, ids, options, attribution.label, this.tolerance, diagnostics),
+    return this.runRustSelected('extrude', faces, options, (s, ids, diagnostics, a) =>
+      rustExtrude(s, ids, a, options, this.tolerance, diagnostics),
+    );
+  }
+
+  /**
+   * Cut round holes into a planar face: simple, counterbore, countersink or tapped (bore =
+   * the thread's tap drill, `threads.lookup`). `centers` are `[u, v]` in the face frame: with
+   * the face normal's dominant axis a, `u` is the next world axis after a (cyclic X, Y, Z) and
+   * `v = normal x u`, so a +Z face reads centers as world (x, y), measured from the world
+   * origin projected onto the face plane. One call is one boolean for all centers; faces take
+   * `label` (default `hole`) with roles `hole-wall`, `hole-floor`, `counterbore`, `countersink`.
+   * `'through'` cuts every component along the axis, not only the selected face's solid.
+   */
+  hole(faces: FaceSelector, options: HoleCutOptions): OpReport {
+    const placed = { ...options, label: options.label ?? 'hole' };
+    return this.runRustSelected('hole', faces, placed, (store, ids, diagnostics) =>
+      rustHole(store, ids, placed, this.tolerance, this.workBudget, diagnostics),
     );
   }
 
@@ -1052,8 +1171,8 @@ export class Model {
     faces: FaceSelector,
     options: { readonly thickness: number; readonly region: RegionMode; readonly label?: string },
   ): OpReport {
-    return this.runOn('inset', faces, options, (ids, attribution) =>
-      inset(this.mesh, ids, options, attribution.label),
+    return this.runRustSelected('inset', faces, options, (s, ids, _diagnostics, a) =>
+      rustInset(s, ids, a, options),
     );
   }
 
@@ -1062,8 +1181,8 @@ export class Model {
     faces: FaceSelector,
     options: { readonly distance: number; readonly region: RegionMode; readonly label?: string },
   ): OpReport {
-    return this.runOn('offset', faces, options, (ids, attribution, diagnostics) =>
-      offset(this.mesh, ids, options, attribution.label, this.tolerance, diagnostics),
+    return this.runRustSelected('offset', faces, options, (s, ids, diagnostics, a) =>
+      rustOffset(s, ids, a, options, this.tolerance, diagnostics),
     );
   }
 
@@ -1117,10 +1236,10 @@ export class Model {
               : describe(list[0] as SelectedFlange, 0),
           }),
     };
-    return this.runOn('shell', faces, args, (ids, attribution, diagnostics) => {
+    return this.runRustSelected('shell', faces, args, (store, ids, diagnostics, attribution) => {
       let opened: number[] = [];
       if (open !== undefined) {
-        const resolved = open.resolve(this.mesh);
+        const resolved = resolveOnRustStore(store, open, this.selectorLog);
         if (!resolved.ok) return resolved;
         opened = resolved.value;
       }
@@ -1130,12 +1249,12 @@ export class Model {
           at.push(undefined);
           continue;
         }
-        const resolved = selector.resolve(this.mesh);
+        const resolved = resolveOnRustStore(store, selector, this.selectorLog);
         if (!resolved.ok) return resolved;
         at.push(resolved.value);
       }
-      return shell(
-        this.mesh,
+      const res = shellOnRustStore(
+        store,
         ids,
         opened,
         {
@@ -1147,29 +1266,51 @@ export class Model {
         attribution.label,
         this.tolerance,
         diagnostics,
-        undefined,
         at,
       );
+      if (res.ok) this.generations = undefined;
+      return res;
     });
   }
 
   /** Copy faces as a separate island; the copies get role `copy`. */
   duplicate(faces: FaceSelector, options: { readonly label?: string } = {}): OpReport {
-    return this.runOn('duplicate', faces, options, (ids, attribution) =>
-      duplicate(this.mesh, ids, attribution.label),
+    return this.runRustSelected('duplicate', faces, options, (s, ids, _d, a) =>
+      rustDuplicate(s, ids, a),
     );
   }
 
   /** Detach faces from the rest of the mesh in place (shared vertices are duplicated). */
   disconnect(faces: FaceSelector): OpReport {
-    return this.runOn('disconnect', faces, {}, (ids) => disconnect(this.mesh, ids));
+    return this.runRustSelected('disconnect', faces, {}, (s, ids) => rustDisconnect(s, ids));
   }
 
   /**
    * Copy another session or an FXEM snapshot into this one. The operand is read
    * only; tags, labels and material slots merge by name. With `label`, the copied
-   * faces get role `part` instead of their own origins.
+   * faces get role `part` instead of their own origins. An operand whose patch domain
+   * sits on a different carrier channel than this session's is refused (`carrier-mismatch`).
    */
+  /** @internal Append an already-resident `RustEditMeshStore` directly without FXEM round-trip. */
+  _appendRustStore(
+    part: RustEditMeshStore,
+    options: {
+      readonly translate?: Tuple3;
+      readonly label?: string;
+      readonly tag?: string;
+    } = {},
+  ): OpReport {
+    return this.runRust('append', options, options, (s, a) =>
+      rustAppend(
+        s,
+        a,
+        false,
+        { authority: 'rust', rustStore: part, poisoned: undefined, mesh: this.mesh },
+        options.translate,
+      ),
+    );
+  }
+
   append(
     part: Model | Uint8Array,
     options: {
@@ -1178,10 +1319,37 @@ export class Model {
       readonly tag?: string;
     } = {},
   ): OpReport {
-    return this.run('append', options, options, (attribution) => {
-      const source = this.operand(part);
-      if (!source.ok) return source;
-      return append(this.mesh, source.value, options, attribution);
+    return this.runRust('append', options, options, (s, a) => {
+      if (part instanceof Model) {
+        const joined = this.joinCarrier(part, undefined);
+        if (!joined.ok) return joined;
+        const appended = rustAppend(
+          s,
+          a,
+          part === this,
+          this.peerRustOperand(part),
+          options.translate,
+        );
+        if (appended.ok) joined.value();
+        return appended;
+      }
+      const decoded = decodeOperandToRustStore(part);
+      if (!decoded.ok) return decoded;
+      try {
+        const joined = this.joinCarrier(part, decoded.value);
+        if (!joined.ok) return joined;
+        const appended = rustAppend(
+          s,
+          a,
+          false,
+          { authority: 'rust', rustStore: decoded.value, poisoned: undefined, mesh: this.mesh },
+          options.translate,
+        );
+        if (appended.ok) joined.value();
+        return appended;
+      } finally {
+        decoded.value.dispose();
+      }
     });
   }
 
@@ -1199,17 +1367,8 @@ export class Model {
       readonly material?: string;
     } = {},
   ): OpReport {
-    return this.runEdges('bridge', edges, options, (ids, attribution, diagnostics) =>
-      bridge(
-        this.mesh,
-        ids,
-        {
-          ...(options.segments === undefined ? {} : { segments: options.segments }),
-          ...(options.material === undefined ? {} : { material: attribution.material }),
-        },
-        attribution,
-        diagnostics,
-      ),
+    return this.runRustSelected('bridge', edges, options, (s, ids, diagnostics, a) =>
+      rustBridge(s, ids, a, options, diagnostics),
     );
   }
 
@@ -1219,7 +1378,9 @@ export class Model {
    * faces and boundaries.
    */
   loopCut(edges: EdgeSelector, options: { readonly cuts: number }): OpReport {
-    return this.runEdges('loopCut', edges, options, (ids) => loopCut(this.mesh, ids, options));
+    return this.runRustSelected('loopCut', edges, options, (store, ids) =>
+      rustLoopCut(store, ids, options.cuts),
+    );
   }
 
   /**
@@ -1228,16 +1389,18 @@ export class Model {
    * those edges crisp; the thin strips get the tag `support`.
    */
   supportLoops(edges: EdgeSelector, options: SupportLoopOptions): OpReport {
-    return this.runEdges('supportLoops', edges, options, (ids) =>
-      supportLoops(this.mesh, ids, options),
+    return this.runRustSelected('supportLoops', edges, options, (store, ids) =>
+      rustSupportLoops(store, ids, options),
     );
   }
 
   /**
    * Replace interior edges by bevel strips (role `bevel`) `width` from the edge in
    * each adjacent face, with `segments` faces across (1 = flat chamfer, more = round).
-   * Corners where three or more bevels meet get role `corner`. Widths that would
-   * invert a face are clamped and reported; boundary edges are `model-precondition`.
+   * Corners where three or more bevels meet get role `corner`. `width` may list
+   * `{ edges, width }` entries (first match wins; selected edges no entry matches stay
+   * unbevelled), so mixed widths meet in one corner. Widths that would invert a face are
+   * clamped and reported; boundary edges are `model-precondition`.
    * Pass `material` when the faces around a bevel use several slots.
    */
   bevel(
@@ -1248,17 +1411,43 @@ export class Model {
       readonly material?: string;
     },
   ): OpReport {
-    return this.runEdges('bevel', edges, options, (ids, attribution, diagnostics) =>
-      bevel(
-        this.mesh,
-        ids,
-        options,
+    const { width } = options;
+    const args =
+      typeof width === 'number'
+        ? options
+        : {
+            ...options,
+            width: width.map((entry) => ({ edges: entry.edges.description, width: entry.width })),
+          };
+    if (typeof width === 'number') {
+      return this.runRustSelected('bevel', edges, args, (store, ids, diagnostics, attribution) => {
+        const done = bevelOnRustStore(
+          store,
+          ids,
+          { ...options, width },
+          attribution,
+          options.material === undefined ? undefined : attribution.material,
+          this.tolerance,
+          diagnostics,
+        );
+        return done.ok ? ok(done.value.counts) : done;
+      });
+    }
+    return this.runRustSelected('bevel', edges, args, (store, ids, diagnostics, attribution) => {
+      const resolved = resolveWidthsOnRustStore(store, ids, width);
+      if (!resolved.ok) return resolved;
+      const done = bevelOnRustStore(
+        store,
+        resolved.value.edges,
+        { ...options, width: resolved.value.widest },
         attribution,
         options.material === undefined ? undefined : attribution.material,
         this.tolerance,
         diagnostics,
-      ),
-    );
+        resolved.value.perEdge,
+      );
+      return done.ok ? ok(done.value.counts) : done;
+    });
   }
 
   /**
@@ -1280,40 +1469,44 @@ export class Model {
   ): OpReport {
     const material = (attribution: Attribution) =>
       options.material === undefined ? undefined : attribution.material;
-    if (path instanceof Selector) {
-      return this.runEdges('panelLine', path, options, (ids, attribution, diagnostics) =>
-        panelLine(
-          this.mesh,
-          { kind: 'edges', edges: ids },
-          options,
-          attribution,
-          material(attribution),
-          this.tolerance,
-          diagnostics,
-        ),
-      );
-    }
-    const { faces, point, normal } = path;
-    return this.runOn(
-      'panelLine',
-      faces,
-      { point, normal, ...options },
-      (ids, attribution, diagnostics) =>
-        panelLine(
-          this.mesh,
-          { kind: 'plane', faces: ids, plane: { point, normal } },
-          options,
-          attribution,
-          material(attribution),
-          this.tolerance,
-          diagnostics,
-        ),
-    );
+    return path instanceof Selector
+      ? this.runRustSelected('panelLine', path, options, (store, ids, diagnostics, attribution) =>
+          panelLineOnRustStore(
+            store,
+            { kind: 'edges', edges: ids },
+            options,
+            attribution,
+            material(attribution),
+            this.tolerance,
+            diagnostics,
+          ),
+        )
+      : this.runRustSelected(
+          'panelLine',
+          path.faces,
+          { point: path.point, normal: path.normal, ...options },
+          (store, ids, diagnostics, attribution) =>
+            panelLineOnRustStore(
+              store,
+              {
+                kind: 'plane',
+                faces: ids,
+                plane: { point: path.point, normal: path.normal },
+              },
+              options,
+              attribution,
+              material(attribution),
+              this.tolerance,
+              diagnostics,
+            ),
+        );
   }
 
   /** Split the faces a plane crosses, keeping both sides. */
   bisect(options: CutPlane): OpReport {
-    return this.run('bisect', options, {}, () => bisect(this.mesh, options, this.tolerance));
+    return this.runRust('bisect', options, {}, (s, a, diagnostics) =>
+      rustPlaneCut(s, a, options, false, this.tolerance, diagnostics),
+    );
   }
 
   /**
@@ -1328,40 +1521,33 @@ export class Model {
       readonly material?: string;
     },
   ): OpReport {
-    return this.run('planeCut', options, options, (attribution, diagnostics) =>
-      planeCut(
-        this.mesh,
-        options,
-        this.tolerance,
-        attribution,
-        options.material === undefined ? undefined : attribution.material,
-        diagnostics,
-      ),
+    return this.runRust('planeCut', options, options, (s, a, diagnostics) =>
+      rustPlaneCut(s, a, options, true, this.tolerance, diagnostics),
     );
   }
 
   /** Remove interior edges, merging the faces on both sides into one n-gon per group. */
   dissolve(edges: EdgeSelector): OpReport {
-    return this.runEdges('dissolve', edges, {}, (ids, _attribution, diagnostics) =>
-      dissolve(this.mesh, ids, this.tolerance, diagnostics),
+    return this.runRustSelected('dissolve', edges, {}, (s, ids, diagnostics) =>
+      rustDissolve(s, ids, this.tolerance, diagnostics),
     );
   }
 
   /** Split the mesh open along interior edges whose cut reaches a boundary or closes a loop. */
   split(edges: EdgeSelector): OpReport {
-    return this.runEdges('split', edges, {}, (ids, _attribution, diagnostics) =>
-      split(this.mesh, ids, diagnostics),
+    return this.runRustSelected('split', edges, {}, (s, ids, diagnostics) =>
+      rustSplit(s, ids, diagnostics),
     );
   }
 
   /** Flip inside-out closed components touched by the selection so they face outward. */
   orient(faces: FaceSelector): OpReport {
-    return this.runOn('orient', faces, {}, (ids) => orient(this.mesh, ids));
+    return this.runRustSelected('orient', faces, {}, rustOrient);
   }
 
   /** Triangulate n-gons exactly as export would; a self-overlapping face is `model-degenerate` in both. */
   triangulate(faces: FaceSelector): OpReport {
-    return this.runOn('triangulate', faces, {}, (ids) => triangulate(this.mesh, ids));
+    return this.runRustSelected('triangulate', faces, {}, rustTriangulate);
   }
 
   /**
@@ -1372,15 +1558,8 @@ export class Model {
     edges: EdgeSelector,
     options: { readonly material?: string; readonly label?: string; readonly tag?: string } = {},
   ): OpReport {
-    return this.runEdges('fillHoles', edges, options, (ids, attribution, _diagnostics, repair) =>
-      fillHoles(
-        this.mesh,
-        ids,
-        options.material === undefined ? undefined : attribution.material,
-        this.tolerance,
-        attribution,
-        repair,
-      ),
+    return this.runRustSelected('fillHoles', edges, options, (s, ids, _d, a, repair) =>
+      rustFillHoles(s, a, ids, options.material, this.tolerance, repair),
     );
   }
 
@@ -1394,8 +1573,8 @@ export class Model {
     mesh: MeshAsset,
     options: { readonly label?: string; readonly tag?: string } = {},
   ): OpReport {
-    return this.run('lift', options, options, (attribution, diagnostics) =>
-      lift(this.mesh, mesh, attribution, diagnostics),
+    return this.runRust('lift', options, options, (s, a, diagnostics) =>
+      rustLift(s, a, mesh, diagnostics),
     );
   }
 
@@ -1412,21 +1591,45 @@ export class Model {
   ): OpReport {
     const prefix = options.label ?? 'copy';
     if (target instanceof Model || target instanceof Uint8Array) {
-      return this.run('array', options, options, (attribution) => {
-        const source = this.operand(target);
-        if (!source.ok) return source;
-        return arrayCopies(
-          this.mesh,
-          { source: source.value },
-          options,
-          attribution,
-          prefix,
-          this.tolerance,
-        );
+      return this.runRust('array', options, options, (s, a) => {
+        if (target instanceof Model) {
+          const joined = this.joinCarrier(target, undefined);
+          if (!joined.ok) return joined;
+          const copies = rustArrayPeer(
+            s,
+            a,
+            target === this,
+            this.peerRustOperand(target),
+            options,
+            prefix,
+            this.tolerance,
+          );
+          if (copies.ok) joined.value();
+          return copies;
+        }
+        const decoded = decodeOperandToRustStore(target);
+        if (!decoded.ok) return decoded;
+        try {
+          const joined = this.joinCarrier(target, decoded.value);
+          if (!joined.ok) return joined;
+          const copies = rustArrayPeer(
+            s,
+            a,
+            false,
+            { authority: 'rust', rustStore: decoded.value, poisoned: undefined, mesh: this.mesh },
+            options,
+            prefix,
+            this.tolerance,
+          );
+          if (copies.ok) joined.value();
+          return copies;
+        } finally {
+          decoded.value.dispose();
+        }
       });
     }
-    return this.runOn('array', target, options, (ids, attribution) =>
-      arrayCopies(this.mesh, { faces: ids }, options, attribution, prefix, this.tolerance),
+    return this.runRustSelected('array', target, options, (s, ids, _diagnostics, a) =>
+      rustArrayFaces(s, ids, a, options, prefix, this.tolerance),
     );
   }
 
@@ -1438,39 +1641,38 @@ export class Model {
    * take their side from the face, so they still point outward.
    */
   mirror(options: { readonly axis: Axis; readonly weldDistance?: number }): OpReport {
-    return this.run('mirror', options, {}, () => {
-      const mirrored = mirror(this.mesh, {
-        axis: options.axis,
-        weldDistance: options.weldDistance ?? this.tolerance,
-      });
-      if (!mirrored.ok) return mirrored;
-      const k = axisIndex(options.axis);
-      const reflect = (p: Tuple3): Tuple3 => {
-        const q: Tuple3 = [p[0], p[1], p[2]];
-        q[k] = -q[k];
-        return q;
-      };
-      const renamed = new Map<string, string>();
-      const owners: [number, readonly SurfaceSeam[]][] = [];
-      for (const { name, surface, seams, ...facts } of [...this.surfaces]) {
-        const points = surface.points.map((row) => row.map(reflect));
-        const id = this.recordSurface(`${name}${MIRROR_SUFFIX}`, { ...surface, points }, facts);
-        renamed.set(name, id);
-        if (seams !== undefined) owners.push([this.surfaces.length - 1, seams]);
-      }
-      for (const [index, seams] of owners) {
-        const named = this.surfaces[index] as NamedSurface;
-        this.surfaces[index] = {
-          ...named,
-          seams: seams.map(({ weldAt, ...seam }) => ({
-            ...seam,
-            a: renamed.get(seam.a) ?? seam.a,
-            b: renamed.get(seam.b) ?? seam.b,
-            ...(weldAt === undefined ? {} : { weldAt: reflect(weldAt) }),
-          })),
+    return this.runRust('mirror', options, {}, (store) => {
+      const res = store.rustMesh.mirror(options.axis, options.weldDistance ?? this.tolerance);
+      if (!res.ok) return err(kernelErrorToModelingError(res.error));
+      if (this.surfaces.length > 0) {
+        const k = axisIndex(options.axis);
+        const reflect = (p: Tuple3): Tuple3 => {
+          const q: Tuple3 = [p[0], p[1], p[2]];
+          q[k] = -q[k];
+          return q;
         };
+        const renamed = new Map<string, string>();
+        const owners: [number, readonly SurfaceSeam[]][] = [];
+        for (const { name, surface, seams, ...facts } of [...this.surfaces]) {
+          const points = surface.points.map((row) => row.map(reflect));
+          const id = this.recordSurface(`${name}${MIRROR_SUFFIX}`, { ...surface, points }, facts);
+          renamed.set(name, id);
+          if (seams !== undefined) owners.push([this.surfaces.length - 1, seams]);
+        }
+        for (const [index, seams] of owners) {
+          const named = this.surfaces[index] as NamedSurface;
+          this.surfaces[index] = {
+            ...named,
+            seams: seams.map(({ weldAt, ...seam }) => ({
+              ...seam,
+              a: renamed.get(seam.a) ?? seam.a,
+              b: renamed.get(seam.b) ?? seam.b,
+              ...(weldAt === undefined ? {} : { weldAt: reflect(weldAt) }),
+            })),
+          };
+        }
       }
-      return mirrored;
+      return ok({ mirrored: res.value });
     });
   }
 
@@ -1480,15 +1682,12 @@ export class Model {
    * the selection and the move across x = 0.
    */
   translate(target: FaceSelector | VertSelector, offset: Tuple3, options?: SoftOptions): OpReport {
+    const transform: WeightedTransform = { kind: 'translate', offset };
     if (options !== undefined) {
-      return this.soft('translate', target, { kind: 'translate', offset }, options);
+      return this.soft('translate', target, transform, options);
     }
-    return this.runVertices('translate', target, { offset }, (ids) =>
-      transformVertices(this.mesh, ids, (p) => [
-        p[0] + offset[0],
-        p[1] + offset[1],
-        p[2] + offset[2],
-      ]),
+    return this.runRustVertices('translate', target, { offset }, (store, ids) =>
+      rustTransform(store, ids, transform),
     );
   }
 
@@ -1507,17 +1706,14 @@ export class Model {
             'scale factors are positive; use mirror() to reflect',
             { factor },
           );
+    const transform: WeightedTransform = { kind: 'scale', factor, pivot };
     if (options !== undefined) {
-      return this.soft('scale', target, { kind: 'scale', factor, pivot }, options, positive);
+      return this.soft('scale', target, transform, options, positive);
     }
-    return this.runVertices('scale', target, { factor, pivot }, (ids) => {
+    return this.runRustVertices('scale', target, { factor, pivot }, (store, ids) => {
       const invalid = positive();
       if (invalid !== undefined) return err(invalid);
-      return transformVertices(this.mesh, ids, (p) => [
-        pivot[0] + (p[0] - pivot[0]) * factor[0],
-        pivot[1] + (p[1] - pivot[1]) * factor[1],
-        pivot[2] + (p[2] - pivot[2]) * factor[2],
-      ]);
+      return rustTransform(store, ids, transform);
     });
   }
 
@@ -1534,8 +1730,8 @@ export class Model {
   ): OpReport {
     const transform: WeightedTransform = { kind: 'rotate', axis, degrees, pivot };
     if (options !== undefined) return this.soft('rotate', target, transform, options);
-    return this.runVertices('rotate', target, { axis, degrees, pivot }, (ids) =>
-      transformVertices(this.mesh, ids, (p) => weighted(transform, p, 1)),
+    return this.runRustVertices('rotate', target, { axis, degrees, pivot }, (store, ids) =>
+      rustTransform(store, ids, transform),
     );
   }
 
@@ -1546,8 +1742,8 @@ export class Model {
    * `strand:<i>` per strand.
    */
   strands(faces: FaceSelector, options: StrandsOptions & { readonly label?: string }): OpReport {
-    return this.runOn('strands', faces, options, (ids, attribution, diagnostics) =>
-      strands(this.mesh, ids, options, attribution.label, this.tolerance, diagnostics),
+    return this.runRustSelected('strands', faces, options, (store, ids, diagnostics, attribution) =>
+      rustStrands(store, ids, options, attribution, this.tolerance, diagnostics),
     );
   }
 
@@ -1557,8 +1753,8 @@ export class Model {
    * A spherized subdivided box is a pole-free quad-cage head.
    */
   spherize(target: FaceSelector | VertSelector, options: SpherizeOptions): OpReport {
-    return this.runVertices('spherize', target, options, (ids, diagnostics) =>
-      spherize(this.mesh, ids, options, this.tolerance, diagnostics),
+    return this.runRustVertices('spherize', target, options, (store, ids, diagnostics) =>
+      rustSpherize(store, ids, options, this.tolerance, diagnostics),
     );
   }
 
@@ -1571,11 +1767,27 @@ export class Model {
     options: Omit<LimitOptions, 'vertices'> = {},
   ): Result<LimitSurface, ModelingError> {
     if (this.failure !== undefined) return err(this.failure);
-    if (target === undefined) return subdivisionLimit(this.mesh, options);
-    const ids = (target as Selector<'face' | 'vert'>).resolve(this.mesh);
+    const ensured = this.ensureRustAuthority();
+    if (!ensured.ok) return ensured;
+    const store = ensured.value;
+    if (target === undefined) return rustSubdivisionLimit(store, options);
+    const ids = resolveOnRustStore(store, target as Selector<'face' | 'vert'>);
     if (!ids.ok) return ids;
-    const vertices = target.domain === 'vert' ? ids.value : this.verticesOf(ids.value);
-    return subdivisionLimit(this.mesh, { ...options, vertices });
+    if (target.domain === 'vert') {
+      return rustSubdivisionLimit(store, { ...options, vertices: ids.value });
+    }
+    const v = store.views();
+    const seen = new Set<number>();
+    for (const f of ids.value) {
+      const start = v.fHalf[f] ?? -1;
+      let h = start;
+      if (h < 0) continue;
+      do {
+        seen.add(v.hVert[h] ?? 0);
+        h = v.hNext[h] ?? -1;
+      } while (h >= 0 && h !== start);
+    }
+    return rustSubdivisionLimit(store, { ...options, vertices: [...seen].sort((a, b) => a - b) });
   }
 
   /**
@@ -1586,20 +1798,9 @@ export class Model {
     target: FaceSelector | VertSelector,
     options: Omit<LimitOptions, 'vertices'> = {},
   ): OpReport {
-    return this.runVertices('snapToLimit', target, options, (ids) => {
-      const surface = subdivisionLimit(this.mesh, { ...options, vertices: ids });
-      if (!surface.ok) return surface;
-      const at = surface.value;
-      for (const [i, v] of at.vertices.entries()) {
-        this.mesh.setPosition(
-          v,
-          at.position[i * 3] as number,
-          at.position[i * 3 + 1] as number,
-          at.position[i * 3 + 2] as number,
-        );
-      }
-      return ok({});
-    });
+    return this.runRustVertices('snapToLimit', target, options, (store, ids) =>
+      rustSnapToLimit(store, ids, options),
+    );
   }
 
   private soft(
@@ -1610,13 +1811,16 @@ export class Model {
     check: () => ModelingError | undefined = () => undefined,
   ): OpReport {
     const { kind: _kind, ...parameters } = transform;
-    return this.runVertices(op, target, { ...parameters, ...options }, (ids, diagnostics) => {
-      const invalid = check();
-      if (invalid !== undefined) return err(invalid);
-      const checked = checkTransform(transform);
-      if (!checked.ok) return checked;
-      return softTransform(this.mesh, op, ids, transform, options, this.tolerance, diagnostics);
-    });
+    return this.runRustVertices(
+      op,
+      target,
+      { ...parameters, ...options },
+      (store, ids, diagnostics) => {
+        const invalid = check();
+        if (invalid !== undefined) return err(invalid);
+        return rustSoftTransform(store, op, ids, transform, options, this.tolerance, diagnostics);
+      },
+    );
   }
 
   /**
@@ -1634,28 +1838,38 @@ export class Model {
     },
   ): OpReport {
     const { faces, ...rest } = options ?? ({} as typeof options);
-    const body = (ids: number[], attribution: Attribution, diagnostics: OpDiagnostic[]) =>
-      knife(this.mesh, ids, rest, attribution.label, attribution.tag, this.tolerance, diagnostics);
     if (faces === undefined) {
-      return this.run('knife', rest, rest, (attribution, diagnostics) =>
-        body(this.mesh.faces(), attribution, diagnostics),
-      );
+      return this.runRust('knife', rest, rest, (store, attribution, diagnostics) => {
+        const scope = resolveRustFaces(store, undefined);
+        if (!scope.ok) return scope;
+        return rustKnife(store, scope.value, rest, attribution, this.tolerance, diagnostics);
+      });
     }
-    return this.runOn('knife', faces, rest, body);
+    return this.runRustSelected('knife', faces, rest, (store, ids, diagnostics, attribution) =>
+      rustKnife(store, ids, rest, attribution, this.tolerance, diagnostics),
+    );
   }
 
   flip(faces: FaceSelector): OpReport {
-    return this.runOn('flip', faces, {}, (ids) => flipFaces(this.mesh, ids));
+    return this.runRustSelected('flip', faces, {}, (store, ids) => {
+      const result = store.rustMesh.flipFaces(ids);
+      return result.ok
+        ? ok({ flipped: result.value })
+        : err(kernelErrorToModelingError(result.error));
+    });
   }
 
   delete(faces: FaceSelector): OpReport {
-    return this.runOn('delete', faces, {}, (ids) => deleteFaces(this.mesh, ids));
+    return this.runRustSelected('delete', faces, {}, (store, ids) => {
+      const res = store.rustMesh.deleteFaces(ids);
+      return res.ok ? ok({ deleted: res.value }) : err(kernelErrorToModelingError(res.error));
+    });
   }
 
   /** Merge vertices closer than `distance` (meters). */
   weld(options: { readonly distance: number }): OpReport {
-    return this.run('weld', options, {}, (_attribution, _diagnostics, repair) =>
-      weld(this.mesh, options.distance, repair),
+    return this.runRust('weld', options, {}, (s, _a, _d, repair) =>
+      rustWeld(s, options.distance, repair),
     );
   }
 
@@ -1668,70 +1882,90 @@ export class Model {
    * faces stay put, so the neighbours only gain edge points.
    */
   subdivide(faces: FaceSelector | undefined, options: SubdivideOptions): OpReport {
-    const body = (ids: readonly number[], diagnostics: OpDiagnostic[]) =>
-      subdivide(
-        this.mesh,
-        ids,
-        options,
-        {
-          tolerance: this.tolerance,
-          policy: this.compute,
-          faceBudget: this.faceBudget,
-          ...(this.native === undefined ? {} : { native: this.native }),
-          ...(this.signal === undefined ? {} : { signal: this.signal }),
-          ...(this.workBudget === undefined ? {} : { budget: this.workBudget }),
-        },
-        diagnostics,
-      );
-    if (faces === undefined) {
-      return this.run('subdivide', options, {}, (_attribution, diagnostics) =>
-        body(this.mesh.faces(), diagnostics),
-      );
+    const context = {
+      tolerance: this.tolerance,
+      policy: this.compute,
+      faceBudget: this.faceBudget,
+      ...(this.native === undefined ? {} : { native: this.native }),
+      ...(this.signal === undefined ? {} : { signal: this.signal }),
+      ...(this.workBudget === undefined ? {} : { budget: this.workBudget }),
+    };
+    if (this.native === undefined && (options?.compute ?? this.compute) !== 'native') {
+      return faces === undefined
+        ? this.runRust('subdivide', options, {}, (store, _attribution, diagnostics) =>
+            subdivideOnRustStore(store, undefined, options, context, diagnostics),
+          )
+        : this.runRustSelected('subdivide', faces, options, (store, ids, diagnostics) =>
+            subdivideOnRustStore(store, ids, options, context, diagnostics),
+          );
     }
-    return this.runOn('subdivide', faces, options, (ids, _attribution, diagnostics) =>
-      body(ids, diagnostics),
-    );
+    const body = (ids: readonly number[], diagnostics: OpDiagnostic[]) =>
+      subdivide(this.mesh, ids, options, context, diagnostics);
+    const report =
+      faces === undefined
+        ? this.run('subdivide', options, {}, (_attribution, diagnostics) =>
+            body(this.mesh.faces(), diagnostics),
+          )
+        : this.runOn('subdivide', faces, options, (ids, _attribution, diagnostics) =>
+            body(ids, diagnostics),
+          );
+    if (report.status === 'ok') this.ensureRustAuthority();
+    return report;
   }
 
   /** Free-form deformation: move lattice control points; Bernstein weights move the vertices. */
   lattice(target: FaceSelector | VertSelector, options: LatticeOptions): OpReport {
-    return this.runVertices('lattice', target, options, (ids, diagnostics) =>
-      lattice(this.mesh, ids, options, this.tolerance, diagnostics),
+    return this.runRustVertices('lattice', target, options, (s, verts, diagnostics) =>
+      rustLattice(s, verts, options, this.tolerance, diagnostics),
     );
   }
 
   /** Cage deformation by mean value coordinates of a closed rest cage and its moved points. */
   cage(target: FaceSelector | VertSelector, options: CageOptions): OpReport {
-    return this.runVertices('cage', target, options, (ids, diagnostics) =>
-      cage(this.mesh, ids, options, this.tolerance, diagnostics),
+    return this.runRustVertices('cage', target, options, (store, ids, diagnostics) =>
+      rustCage(store, ids, options, this.tolerance, diagnostics),
     );
   }
 
   /** Bend the `range` along `axis` into a circular arc of `angle` degrees curling `toward`. */
   bend(target: FaceSelector | VertSelector, options: BendOptions): OpReport {
-    return this.runVertices('bend', target, options, (ids, diagnostics) =>
-      bend(this.mesh, ids, options, this.tolerance, diagnostics),
+    return this.runRustVertices('bend', target, options, (s, verts, diagnostics) =>
+      rustBend(s, verts, options, this.tolerance, diagnostics),
     );
   }
 
   /** Twist about `axis`, ramping from 0 to `angle` degrees over `range`. */
   twist(target: FaceSelector | VertSelector, options: TwistOptions): OpReport {
-    return this.runVertices('twist', target, options, (ids, diagnostics) =>
-      twist(this.mesh, ids, options, this.tolerance, diagnostics),
+    return this.runRustVertices('twist', target, options, (s, verts, diagnostics) =>
+      rustTwist(s, verts, options, this.tolerance, diagnostics),
     );
   }
 
   /** Scale cross sections of `axis`, ramping from 1 to `factor` over `range`. */
   taper(target: FaceSelector | VertSelector, options: TaperOptions): OpReport {
-    return this.runVertices('taper', target, options, (ids, diagnostics) =>
-      taper(this.mesh, ids, options, this.tolerance, diagnostics),
+    return this.runRustVertices('taper', target, options, (s, verts, diagnostics) =>
+      rustTaper(s, verts, options, this.tolerance, diagnostics),
+    );
+  }
+
+  /**
+   * Draft prism walls `faces` by `angle` degrees toward `direction`, pivoting each wall about
+   * its line on the plane of the `neutral` faces, which keep their exact positions.
+   */
+  applyDraft(faces: FaceSelector, options: ApplyDraftOptions): OpReport {
+    const { neutral, ...rest } = options;
+    return this.runRustSelected(
+      'applyDraft',
+      faces,
+      { ...rest, neutral: neutral.description },
+      (s, ids) => rustApplyDraft(s, ids, options, this.tolerance),
     );
   }
 
   /** Lay the mesh along a path: distance along `axis` becomes arc length. */
   curveDeform(target: FaceSelector | VertSelector, options: CurveDeformOptions): OpReport {
-    return this.runVertices('curveDeform', target, options, (ids, diagnostics) =>
-      curveDeform(this.mesh, ids, options, this.tolerance, diagnostics),
+    return this.runRustVertices('curveDeform', target, options, (s, verts, diagnostics) =>
+      rustCurveDeform(s, verts, options, this.tolerance, diagnostics),
     );
   }
 
@@ -1742,8 +1976,8 @@ export class Model {
    */
   readonly smooth: SmoothOperation = Object.assign(
     (target: FaceSelector | VertSelector, options: SmoothOptions): OpReport =>
-      this.runVertices('smooth', target, options, (ids, diagnostics) =>
-        smooth(this.mesh, ids, options, this.tolerance, diagnostics),
+      this.runRustVertices('smooth', target, options, (s, verts, diagnostics) =>
+        rustSmooth(s, verts, options, this.tolerance, diagnostics),
       ),
     {
       implicit: (
@@ -1751,14 +1985,30 @@ export class Model {
         options: ImplicitSmoothOptions,
       ): OpReport => {
         const args = { ...options, pin: describePins(options?.pin) };
-        const body = (ids: number[], diagnostics: OpDiagnostic[]) =>
-          implicitSmooth(this.mesh, ids, options, this.solveContext(), diagnostics);
         if (target === undefined) {
-          return this.run('smooth.implicit', args, {}, (_attribution, diagnostics) =>
-            body(this.mesh.vertices(), diagnostics),
+          return this.runRust('smooth.implicit', args, {}, (s, _a, diagnostics) =>
+            rustImplicitSmooth(
+              s,
+              undefined,
+              options,
+              this.tolerance,
+              this.compute,
+              this.native !== undefined,
+              diagnostics,
+            ),
           );
         }
-        return this.runVertices('smooth.implicit', target, args, body);
+        return this.runRustVertices('smooth.implicit', target, args, (s, verts, diagnostics) =>
+          rustImplicitSmooth(
+            s,
+            verts,
+            options,
+            this.tolerance,
+            this.compute,
+            this.native !== undefined,
+            diagnostics,
+          ),
+        );
       },
     },
   );
@@ -1775,8 +2025,16 @@ export class Model {
       handles: describeHandles(options?.handles),
       pin: describePins(options?.pin),
     };
-    return this.runVertices('arap', target, args, (ids, diagnostics) =>
-      arap(this.mesh, ids, options, this.solveContext(), diagnostics),
+    return this.runRustVertices('arap', target, args, (s, verts, diagnostics) =>
+      rustArap(
+        s,
+        verts,
+        options,
+        this.tolerance,
+        this.compute,
+        this.native !== undefined,
+        diagnostics,
+      ),
     );
   }
 
@@ -1795,10 +2053,45 @@ export class Model {
   ): OpReport {
     const { onto, ...rest } = options ?? ({} as typeof options);
     const args = { onto: this.describeOperand(onto), ...rest };
-    return this.runVertices('shrinkwrap', target, args, (ids, diagnostics) => {
-      const surface = this.surfaceOperand(onto);
-      if (!surface.ok) return surface;
-      return shrinkwrap(this.mesh, ids, surface.value, rest, this.tolerance, diagnostics);
+    return this.runRustVertices('shrinkwrap', target, args, (s, verts, diagnostics) => {
+      if (onto instanceof Model) {
+        if (onto === this) {
+          return err(
+            modelingError(
+              'model-invalid-argument',
+              'onto is another session, a snapshot or a face selector',
+              {},
+            ),
+          );
+        }
+        if (onto.poisoned !== undefined) {
+          return err(poisonedOperand(onto.poisoned));
+        }
+        const surface =
+          onto.authority === 'rust' && onto.rustStore !== undefined
+            ? triangulateRustStoreFaces(onto.rustStore)
+            : triangulateEditMeshFaces(onto.editMesh);
+        return rustShrinkwrap(s, verts, surface, undefined, rest, this.tolerance, diagnostics);
+      }
+      if (onto instanceof Uint8Array) {
+        const decoded = decodeOperand(onto);
+        if (!decoded.ok) return decoded;
+        const surface = triangulateEditMeshFaces(decoded.value);
+        return rustShrinkwrap(s, verts, surface, undefined, rest, this.tolerance, diagnostics);
+      }
+      if (onto instanceof Selector && onto.domain === 'face') {
+        const resolved = resolveOnRustStore(s, onto, this.selectorLog);
+        if (!resolved.ok) return resolved;
+        const surface = triangulateRustStoreFaces(s, resolved.value);
+        return rustShrinkwrap(s, verts, surface, resolved.value, rest, this.tolerance, diagnostics);
+      }
+      return err(
+        modelingError(
+          'model-invalid-argument',
+          'onto is a Model, an FXEM snapshot or a face selector',
+          {},
+        ),
+      );
     });
   }
 
@@ -1817,28 +2110,9 @@ export class Model {
       readonly material?: string;
     },
   ): OpReport {
-    return this.runOn('layer', faces, options, (ids, attribution, diagnostics) => {
-      const before = new Set(this.mesh.faces());
-      const done = layer(
-        this.mesh,
-        ids,
-        options,
-        attribution.label,
-        attribution.tag,
-        this.tolerance,
-        diagnostics,
-      );
-      if (done.ok && options.material !== undefined) {
-        for (const f of this.mesh.faces()) {
-          if (!before.has(f)) this.mesh.fMaterial[f] = attribution.material;
-        }
-      }
-      return done;
-    });
-  }
-
-  private solveContext(): SolveContext {
-    return { tolerance: this.tolerance, ...this.computeOptions() };
+    return this.runRustSelected('layer', faces, options, (store, ids, diagnostics, attribution) =>
+      rustLayer(store, ids, options, attribution, this.tolerance, diagnostics),
+    );
   }
 
   // ---- booleans and repair (compute jobs, design 4.1 / 8.1) ------------------------
@@ -1880,8 +2154,15 @@ export class Model {
    * change are in the info diagnostic.
    */
   simplify(faces: FaceSelector | undefined, options: SimplifyOptions): OpReport {
+    const ctx = this.processContext();
+    const live = this._liveRustStore();
+    if (canRunDirectRustJob(ctx, options) && (live === undefined || !hasAnyHoles(live))) {
+      return this.runRustSwap('simplify', faces, options, (store, ids, diagnostics) =>
+        simplifyOnRustStore(store, ids, options, ctx, diagnostics),
+      );
+    }
     return this.processOn('simplify', faces, options, (ids, diagnostics) =>
-      simplifyFaces(this.mesh, ids, options, this.processContext(), diagnostics),
+      simplifyFaces(this.mesh, ids, options, ctx, diagnostics),
     );
   }
 
@@ -1895,18 +2176,22 @@ export class Model {
    * verdict (`pass`, `issues`) and the measured facts.
    */
   lowpoly(faces: FaceSelector | undefined, options: LowpolyOptions): OpReport {
-    return this.processOn('lowpoly', faces, options, (ids, diagnostics) =>
-      lowpolyFaces(
-        this.mesh,
-        ids,
-        options,
-        {
-          remesh: this.processContext(),
-          uv: this.uvContext(),
-          boolean: { tolerance: this.tolerance, ...this.computeOptions() },
-        },
-        diagnostics,
-      ),
+    if (faces === undefined) {
+      return this.runRust('lowpoly', options, {}, (store, _attribution, diagnostics) => {
+        const scope = resolveRustFaces(store, undefined);
+        if (!scope.ok) return scope;
+        return lowpolyOnRustStore(
+          store,
+          scope.value,
+          options,
+          this.tolerance,
+          this.workBudget,
+          diagnostics,
+        );
+      });
+    }
+    return this.runRustSelected('lowpoly', faces, options, (store, ids, diagnostics) =>
+      lowpolyOnRustStore(store, ids, options, this.tolerance, this.workBudget, diagnostics),
     );
   }
 
@@ -1916,8 +2201,15 @@ export class Model {
    * with the same `preserve` constraints as simplify.
    */
   remesh(faces: FaceSelector | undefined, options: RemeshOptions): OpReport {
+    const ctx = this.processContext();
+    const live = this._liveRustStore();
+    if (canRunDirectRustJob(ctx, options) && (live === undefined || !hasAnyHoles(live))) {
+      return this.runRustSwap('remesh', faces, options, (store, ids, diagnostics) =>
+        remeshOnRustStore(store, ids, options, ctx, diagnostics),
+      );
+    }
     return this.processOn('remesh', faces, options, (ids, diagnostics) =>
-      remeshFaces(this.mesh, ids, options, this.processContext(), diagnostics),
+      remeshFaces(this.mesh, ids, options, ctx, diagnostics),
     );
   }
 
@@ -1926,67 +2218,52 @@ export class Model {
    * get the operation's label with role `surface`, and the tags and material slot of
    * their nearest source face; corner values, edge intent and source labels are lost.
    */
-  readonly voxel = {
-    /** Narrow-band signed distance grid of faces (default all); the mesh is unchanged. */
-    fromMesh: (faces: FaceSelector | undefined, options: VoxelizeOptions): SdfGrid => {
-      let grid = SdfGrid.empty;
-      this.processOn('voxel.fromMesh', faces, options, (ids, diagnostics) => {
-        const built = voxelize(this.mesh, ids, options, this.processContext(), diagnostics);
-        if (!built.ok) return built;
-        grid = built.value;
-        return ok({});
-      });
-      return grid;
-    },
-    /** Append the iso surface of a grid (Surface Nets), role `surface`. */
-    toMesh: (grid: SdfGrid, options: VoxelMeshOptions & Placement = {}): OpReport => {
-      const summary = { grid: { dims: grid?.dims, voxelSize: grid?.voxelSize }, ...options };
-      return this.run('voxel.toMesh', summary, options, (attribution, diagnostics) =>
-        gridToMesh(
-          this.mesh,
-          grid,
-          options,
-          attribution,
-          options.material !== undefined,
-          this.processContext(),
-          diagnostics,
-        ),
-      );
-    },
-    /** Replace faces (default all) by the smooth union of their parts (blend `radius`, 0 is hard). */
-    union: (faces: FaceSelector | undefined, options: VoxelUnionOptions & Placement): OpReport =>
-      this.rebuild('voxel.union', 'union', faces, options),
-    /** Replace faces (default all) by their offset surface at `distance` (outward > 0). */
-    offset: (faces: FaceSelector | undefined, options: VoxelOffsetOptions & Placement): OpReport =>
-      this.rebuild('voxel.offset', 'offset', faces, options),
-    /** Replace open faces (default all) by the closed voxel surface their winding number bounds. */
-    fillHoles: (faces: FaceSelector | undefined, options: VoxelFillOptions & Placement): OpReport =>
-      this.rebuild('voxel.fillHoles', 'fill', faces, options),
-  };
+  readonly voxel = createModelVoxelOps({
+    getMesh: () => this.mesh,
+    liveRustStore: () => this._liveRustStore(),
+    processContext: () => this.processContext(),
+    ensureRustAuthority: () => this.ensureRustAuthority(),
+    runRust: (op, args, placement, body) => this.runRust(op, args, placement as Placement, body),
+    runRustSelected: (op, faces, args, body) =>
+      this.runRustSelected(op, faces, args as Placement, body),
+    runRustSwap: (op, faces, options, body) =>
+      this.runRustSwap(op, faces, options as Placement, body),
+    run: (op, args, placement, body) => this.run(op, args, placement as Placement, body),
+    runOn: (op, faces, args, body) => this.runOn(op, faces, args as Placement, body),
+    processOn: (op, faces, options, body) => this.processOn(op, faces, options, body),
+  });
 
-  private rebuild(
+  private runRustSwap(
     op: string,
-    operation: 'union' | 'offset' | 'fill',
     faces: FaceSelector | undefined,
-    options: (VoxelUnionOptions | VoxelOffsetOptions | VoxelFillOptions) & Placement,
+    options: object,
+    body: (
+      store: RustEditMeshStore,
+      ids: number[],
+      diagnostics: OpDiagnostic[],
+      attribution: Attribution,
+    ) => Result<{ readonly next: RustEditMeshStore; readonly roles: RoleCounts }, ModelingError>,
   ): OpReport {
-    const body = (ids: number[], attribution: Attribution, diagnostics: OpDiagnostic[]) =>
-      voxelRebuild(
-        this.mesh,
-        ids,
-        operation,
-        options,
-        attribution,
-        options.material !== undefined,
-        this.processContext(),
-        diagnostics,
-      );
+    const placement = options as Placement;
+    const runBody = (
+      store: RustEditMeshStore,
+      ids: number[],
+      diagnostics: OpDiagnostic[],
+      attribution: Attribution,
+    ): Result<RoleCounts, ModelingError> => {
+      const res = body(store, ids, diagnostics, attribution);
+      if (!res.ok) return res;
+      this.swapRustStore(res.value.next);
+      return ok(res.value.roles);
+    };
     if (faces === undefined) {
-      return this.run(op, options, options, (attribution, diagnostics) =>
-        body(this.mesh.faces(), attribution, diagnostics),
+      return this.runRust(op, options, placement, (store, attribution, diagnostics) =>
+        runBody(store, liveFaceIds(store), diagnostics, attribution),
       );
     }
-    return this.runOn(op, faces, options, body);
+    return this.runRustSelected(op, faces, placement, (store, ids, diagnostics, attribution) =>
+      runBody(store, ids, diagnostics, attribution),
+    );
   }
 
   private processOn(
@@ -1995,14 +2272,16 @@ export class Model {
     options: object,
     body: (ids: number[], diagnostics: OpDiagnostic[]) => Result<RoleCounts, ModelingError>,
   ): OpReport {
-    if (faces === undefined) {
-      return this.run(op, options, {}, (_attribution, diagnostics) =>
-        body(this.mesh.faces(), diagnostics),
-      );
-    }
-    return this.runOn(op, faces, options, (ids, _attribution, diagnostics) =>
-      body(ids, diagnostics),
-    );
+    const report =
+      faces === undefined
+        ? this.run(op, options, {}, (_attribution, diagnostics) =>
+            body(this.mesh.faces(), diagnostics),
+          )
+        : this.runOn(op, faces, options, (ids, _attribution, diagnostics) =>
+            body(ids, diagnostics),
+          );
+    if (report.status === 'ok') this.ensureRustAuthority();
+    return report;
   }
 
   private processContext(): ProcessContext {
@@ -2015,13 +2294,11 @@ export class Model {
      * drop collinear vertices (design 8, the boolean's return to face regions).
      */
     planar: (faces?: FaceSelector): OpReport => {
-      if (faces === undefined) {
-        return this.run('cleanup.planar', {}, {}, () =>
-          cleanupPlanar(this.mesh, this.mesh.faces(), this.tolerance),
-        );
-      }
-      return this.runOn('cleanup.planar', faces, {}, (ids) =>
-        cleanupPlanar(this.mesh, ids, this.tolerance),
+      return this.runRust(
+        'cleanup.planar',
+        faces === undefined ? {} : { selector: faces.description },
+        {},
+        (s) => rustCleanupPlanar(s, faces, this.tolerance),
       );
     },
     /**
@@ -2034,13 +2311,11 @@ export class Model {
      * p99 and valence.
      */
     quads: (faces?: FaceSelector, options: QuadOptions = {}): OpReport => {
-      if (faces === undefined) {
-        return this.run('cleanup.quads', options, {}, (_attribution, diagnostics) =>
-          cleanupQuads(this.mesh, this.mesh.faces(), options, diagnostics),
-        );
-      }
-      return this.runOn('cleanup.quads', faces, options, (ids, _attribution, diagnostics) =>
-        cleanupQuads(this.mesh, ids, options, diagnostics),
+      return this.runRust(
+        'cleanup.quads',
+        faces === undefined ? options : { selector: faces.description, ...options },
+        {},
+        (s, _attribution, diagnostics) => rustCleanupQuads(s, faces, options, diagnostics),
       );
     },
     /**
@@ -2055,18 +2330,12 @@ export class Model {
       faces: FaceSelector | undefined,
       options: { readonly width: number; readonly quiet?: boolean },
     ): OpReport => {
-      const body = (ids: number[], diagnostics: OpDiagnostic[], repair: RepairSink) =>
-        cleanupSlivers(this.mesh, ids, options, this.tolerance, diagnostics, repair);
-      if (faces === undefined) {
-        return this.run('cleanup.slivers', options, {}, (_attribution, diagnostics, repair) =>
-          body(this.mesh.faces(), diagnostics, repair),
-        );
-      }
-      return this.runOn(
+      return this.runRust(
         'cleanup.slivers',
-        faces,
-        options,
-        (ids, _attribution, diagnostics, repair) => body(ids, diagnostics, repair),
+        faces === undefined ? options : { selector: faces.description, ...options },
+        {},
+        (s, _attribution, diagnostics, repair) =>
+          rustCleanupSlivers(s, faces, options, this.tolerance, diagnostics, repair),
       );
     },
     /**
@@ -2075,16 +2344,24 @@ export class Model {
      * of triangles above `maxAspect`, within `maxError` of the input and, with `clearance`,
      * off other surfaces (`TilingOptions`); a remesh job like simplify.
      */
-    tiling: (faces: FaceSelector | undefined, options: TilingOptions): OpReport =>
-      this.processOn('cleanup.tiling', faces, options, (ids, diagnostics) =>
-        cleanupTiling(this.mesh, ids, options, this.processContext(), diagnostics),
-      ),
+    tiling: (faces: FaceSelector | undefined, options: TilingOptions): OpReport => {
+      const ctx = this.processContext();
+      const live = this._liveRustStore();
+      if (canRunDirectRustJob(ctx, options) && (live === undefined || !hasAnyHoles(live))) {
+        return this.runRustSwap('cleanup.tiling', faces, options, (store, ids, diagnostics) =>
+          cleanupTilingOnRustStore(store, ids, options, ctx, diagnostics),
+        );
+      }
+      return this.processOn('cleanup.tiling', faces, options, (ids, diagnostics) =>
+        cleanupTiling(this.mesh, ids, options, ctx, diagnostics),
+      );
+    },
   };
 
   /** Insert boundary vertices that lie on other boundary edges (default distance: tolerance). */
   resolveTJunctions(options: { readonly distance?: number } = {}): OpReport {
-    return this.run('resolveTJunctions', options, {}, (_attribution, _diagnostics, repair) =>
-      resolveTJunctions(this.mesh, options.distance ?? this.tolerance, repair),
+    return this.runRust('resolveTJunctions', options, {}, (s, _attribution, _diagnostics, repair) =>
+      rustResolveTJunctions(s, options.distance ?? this.tolerance, repair),
     );
   }
 
@@ -2093,37 +2370,42 @@ export class Model {
    * (missing ones are inserted) and merged at their midpoints.
    */
   weldEdgeSequence(edges: EdgeSelector, options: { readonly maxDistance?: number } = {}): OpReport {
-    return this.runEdges(
+    return this.runRustSelected(
       'weldEdgeSequence',
       edges,
       options,
-      (ids, _attribution, _diagnostics, repair) =>
-        weldEdgeSequence(this.mesh, ids, options.maxDistance ?? Infinity, repair),
+      (store, ids, _diagnostics, _attribution, repair) =>
+        rustWeldEdgeSequence(store, ids, options.maxDistance ?? Infinity, repair),
     );
   }
 
   // ---- intent and attributes ------------------------------------------------------
 
   tag(faces: FaceSelector, name: string): OpReport {
-    return this.runOn('tag', faces, { name }, (ids) => {
-      const t = this.mesh.tagIndex(name, true);
-      for (const f of ids) this.mesh.addTag(f, t);
+    return this.runRustSelected('tag', faces, { name }, (store, ids) => {
+      const res = store.rustMesh.tagFaces(ids, name);
+      if (!res.ok) return err(kernelErrorToModelingError(res.error));
+      store.internTag(name, true);
       return ok({ tagged: ids.length });
     });
   }
 
   /** Assign a material slot by name; slot order follows first use. */
   assign(faces: FaceSelector, slot: string): OpReport {
-    return this.runOn('assign', faces, { slot }, (ids) => {
-      const m = this.mesh.nameIndex(this.mesh.materialNames, slot);
-      for (const f of ids) this.mesh.fMaterial[f] = m;
+    return this.runRustSelected('assign', faces, { slot }, (store, ids) => {
+      const res = store.rustMesh.setMaterial(ids, slot);
+      if (!res.ok) return err(kernelErrorToModelingError(res.error));
+      store.internMaterial(slot);
       return ok({ assigned: ids.length });
     });
   }
 
   markSharp(edges: EdgeSelector, sharp = true): OpReport {
-    return this.runEdges('markSharp', edges, { sharp }, (ids, _attribution, diagnostics) =>
-      markCrease(this.mesh, ids, sharp ? Infinity : 0, diagnostics),
+    return this.runIntent(
+      'markSharp',
+      edges,
+      { sharp },
+      { kind: 'crease', sharpness: sharp ? Infinity : 0 },
     );
   }
 
@@ -2135,99 +2417,89 @@ export class Model {
    */
   markCrease(edges: EdgeSelector, sharpness: number): OpReport {
     const recorded = sharpness === Infinity ? 'Infinity' : sharpness;
-    return this.runEdges(
+    return this.runIntent(
       'markCrease',
       edges,
       { sharpness: recorded },
-      (ids, _attribution, diagnostics) => markCrease(this.mesh, ids, sharpness, diagnostics),
+      { kind: 'crease', sharpness },
     );
+  }
+
+  /**
+   * Mark what the faces' part is for (BK46): `detail` faces are what booleans' `details`
+   * option, `lowpoly({ roles: 'form' })` and the bake read; `tool` faces shape a form.
+   */
+  markRole(faces: FaceSelector, role: PartRole): OpReport {
+    return this.runIntent('markRole', faces, { role }, { kind: 'role', role });
+  }
+
+  /**
+   * Tag faces with their bake group from the part tags (BK48): `parts` is the ordered
+   * part -> group map (first match wins; see `BakeGroupsOptions`), applied to the selected faces
+   * (default all). Run it on the low and on the high with the same map, then bake with
+   * `tags: { groupPrefix }`; `idMap(m.editMesh)` paints the result in UV space.
+   */
+  bakeGroups(options: BakeGroupsOptions, faces: FaceSelector = sel.all()): OpReport {
+    return this.runRustSelected(
+      'bakeGroups',
+      faces,
+      { parts: options.parts.length },
+      (store, ids, diagnostics) => assignBakeGroupsOnRustStore(store, ids, options, diagnostics),
+    );
+  }
+
+  /**
+   * Set or clear the floating flag (`details: 'float'` sets it): floating detail shells ride
+   * later booleans untouched and are bake floaters. `markRole` never touches it, so
+   * `m.markFloat(sel.all(), false)` is how a floated shell becomes an ordinary part again.
+   */
+  markFloat(faces: FaceSelector, float = true): OpReport {
+    return this.runIntent('markFloat', faces, { float }, { kind: 'float', enabled: float });
   }
 
   markSeam(edges: EdgeSelector, seam = true): OpReport {
-    return this.runEdges('markSeam', edges, { seam }, (ids) =>
-      markEdges(this.mesh, ids, EDGE_SEAM, seam),
-    );
+    return this.runIntent('markSeam', edges, { seam }, { kind: 'seam', enabled: seam });
   }
 
-  readonly uv = {
-    project: (options: ProjectOptions & { readonly faces?: FaceSelector }): OpReport => {
-      const faces = options.faces;
-      if (faces === undefined) {
-        return this.run('uv.project', options, {}, (_attribution, diagnostics) =>
-          projectUv(this.mesh, this.mesh.faces(), options, this.tolerance, diagnostics),
-        );
-      }
-      return this.runOn('uv.project', faces, options, (ids, _attribution, diagnostics) =>
-        projectUv(this.mesh, ids, options, this.tolerance, diagnostics),
-      );
+  readonly uv = createModelUvOps({
+    getTolerance: () => this.tolerance,
+    hasRustMesh: () => this.authority === 'rust',
+    liveRustStore: () => this._liveRustStore(),
+    getMesh: () => this.mesh,
+    hasSurfaces: () => this.surfaces.length > 0 || this.adoptedCarrier,
+    domainChannel: () => this.domainChannel,
+    setDomainChannel: (channel) => {
+      this.domainChannel = channel;
     },
-    /**
-     * Unwrap faces (default all) per seam-cut island with LSCM (pins substituted,
-     * solved by the solve.sparse compute job) or ExpMap; islands are normalized to
-     * their 3D area, oriented and laid out side by side. Metrics (Sander stretch,
-     * area distortion, texel density dispersion) are in the info diagnostic.
-     */
-    unwrap: (options: UnwrapOptions & { readonly faces?: FaceSelector } = {}): OpReport => {
-      const args =
-        options.seams === undefined ? options : { ...options, seams: describeSeams(options.seams) };
-      const body = (ids: number[], diagnostics: OpDiagnostic[]) => {
-        const seams = seamSelection(this.mesh, options.seams);
-        if (!seams.ok) return seams;
-        return unwrapUv(this.mesh, ids, options, seams.value, this.uvContext(), diagnostics);
-      };
-      const faces = options.faces;
-      if (faces === undefined) {
-        return this.run('uv.unwrap', args, {}, (_attribution, diagnostics) =>
-          body(this.mesh.faces(), diagnostics),
-        );
-      }
-      return this.runOn('uv.unwrap', faces, args, (ids, _attribution, diagnostics) =>
-        body(ids, diagnostics),
-      );
-    },
-    /** Pack the UV islands of faces (default all) into one square atlas (skyline, scale search). */
-    pack: (options: PackOptions & { readonly faces?: FaceSelector }): OpReport => {
-      const faces = options.faces;
-      if (faces === undefined) {
-        return this.run('uv.pack', options, {}, (_attribution, diagnostics) =>
-          packUv(this.mesh, this.mesh.faces(), options, this.uvContext(), diagnostics),
-        );
-      }
-      return this.runOn('uv.pack', faces, options, (ids, _attribution, diagnostics) =>
-        packUv(this.mesh, ids, options, this.uvContext(), diagnostics),
-      );
-    },
-    /**
-     * Automatic seams, unwrap and pack of faces (default all): uv.chart patches merged
-     * under distortion / normal limits, sharp edges as hard boundaries, per-chart
-     * unwrap and one atlas. Chart count and metrics are in the info diagnostic.
-     */
-    auto: (options: AutoUvOptions & { readonly faces?: FaceSelector }): OpReport => {
-      const faces = options.faces;
-      if (faces === undefined) {
-        return this.run('uv.auto', options, {}, (_attribution, diagnostics) =>
-          autoUv(this.mesh, this.mesh.faces(), options, this.uvContext(), diagnostics),
-        );
-      }
-      return this.runOn('uv.auto', faces, options, (ids, _attribution, diagnostics) =>
-        autoUv(this.mesh, ids, options, this.uvContext(), diagnostics),
-      );
-    },
-    /**
-     * Map faces (each connected instance on its own plane frame) into a trim-sheet
-     * region: metric, fit or tile per region axis. Instances and texel density
-     * against the region are in the info diagnostic.
-     */
-    trim: (options: TrimUvOptions & { readonly faces: FaceSelector }): OpReport =>
-      this.runOn('uv.trim', options.faces, trimArgs(options), (ids, _attribution, diagnostics) =>
-        trimUv(this.mesh, ids, options, diagnostics),
-      ),
-    /** Map every face on its own into a region's interior (U24 swatch UVs). */
-    swatch: (options: SwatchUvOptions & { readonly faces: FaceSelector }): OpReport =>
-      this.runOn('uv.swatch', options.faces, trimArgs(options), (ids, _attribution, diagnostics) =>
-        swatchUv(this.mesh, ids, options, diagnostics),
-      ),
-  };
+    carrier: () => this.carrier(),
+    uvContext: () => this.uvContext(),
+    noteCarrierWrite: (op, ids, channel, diagnostics) =>
+      this.noteCarrierWrite(op, ids, channel, diagnostics),
+    ensureRustAuthority: () => this.ensureRustAuthority(),
+    runRust: (op, args, placement, body) => this.runRust(op, args, placement as Placement, body),
+    run: (op, args, placement, body) => this.run(op, args, placement as Placement, body),
+    runOn: (op, faces, args, body) => this.runOn(op, faces, args, body),
+  });
+
+  /** Warn when a UV operator's output channel holds the patch domain of the faces it rewrites. */
+  private noteCarrierWrite(
+    op: string,
+    ids: readonly number[],
+    channel: CornerChannelName | undefined,
+    diagnostics: OpDiagnostic[],
+  ): void {
+    carrierOverwriteNote(op, this.mesh, ids, channel, this.carrier(), diagnostics);
+  }
+
+  private carrier(): Carrier {
+    return {
+      channel: this.domainChannel,
+      surfaces:
+        this.adoptedPatches.length === 0
+          ? this.surfaces
+          : [...this.surfaces, ...this.adoptedPatches.map((name) => ({ name }))],
+    };
+  }
 
   private uvContext(): UvContext {
     return {
@@ -2244,6 +2516,17 @@ export class Model {
   /** Number of elements the selector matches now; 0 once the session is poisoned. */
   count(selector: FaceSelector | EdgeSelector | VertSelector): number {
     if (this.failure !== undefined) return 0;
+    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
+      if (selector.invalid() !== undefined) return 0;
+      if (selector.isPureAst()) {
+        const res = this.rustStore.evaluateSelector(selector);
+        if (res.ok) return res.value.length;
+      }
+      const temp = new EditMesh();
+      const synced = syncRustToTs(this.rustStore, temp);
+      return synced.ok ? selector.evaluate(temp).length : 0;
+    }
+    this.ensureTsAuthority();
     return selector.evaluate(this.mesh).length;
   }
 
@@ -2260,6 +2543,23 @@ export class Model {
     options: { readonly flow?: readonly FlowGuide[] } = {},
   ): Result<MeshQualityReport, ModelingError> {
     if (this.failure !== undefined) return err(this.failure);
+    if (
+      this.authority === 'rust' &&
+      this.rustStore !== undefined &&
+      !this.isExposedMeshDirty() &&
+      (options.flow === undefined || options.flow.length === 0)
+    ) {
+      let resolvedIds: readonly number[] | undefined;
+      if (faces !== undefined) {
+        const ids = faces.isPureAst()
+          ? this.rustStore.resolveSelector(faces)
+          : resolveAuthorSelector(this.rustStore, faces);
+        if (!ids.ok) return ids;
+        resolvedIds = ids.value;
+      }
+      return rustStoreMeshQuality(this.rustStore, resolvedIds, limits);
+    }
+    this.ensureTsAuthority();
     const ids = (faces ?? sel.all()).resolve(this.mesh);
     if (!ids.ok) return ids;
     const flow = resolveFlowGuides(this.mesh, options.flow);
@@ -2276,6 +2576,43 @@ export class Model {
     selector: FaceSelector | EdgeSelector | VertSelector,
   ): Result<{ readonly min: Tuple3; readonly max: Tuple3 }, ModelingError> {
     if (this.failure !== undefined) return err(this.failure);
+    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
+      const resolved = selector.isPureAst()
+        ? this.rustStore.resolveSelector(selector)
+        : resolveAuthorSelector(this.rustStore, selector);
+      if (!resolved.ok) return resolved;
+      const v = this.rustStore.views();
+      const vertices = new Set<number>();
+      for (const id of resolved.value) {
+        if (selector.domain === 'face') {
+          const start = v.fHalf[id] ?? -1;
+          let h = start;
+          if (h >= 0) {
+            do {
+              vertices.add(v.hVert[h] ?? 0);
+              h = v.hNext[h] ?? -1;
+            } while (h >= 0 && h !== start);
+          }
+        } else if (selector.domain === 'edge') {
+          vertices.add(v.hVert[id * 2] ?? 0);
+          vertices.add(v.hVert[id * 2 + 1] ?? 0);
+        } else {
+          vertices.add(id);
+        }
+      }
+      const min: Tuple3 = [Infinity, Infinity, Infinity];
+      const max: Tuple3 = [-Infinity, -Infinity, -Infinity];
+      for (const vi of vertices) {
+        const base = vi * 3;
+        for (let k = 0; k < 3; k++) {
+          const coord = v.pos[base + k] as number;
+          min[k] = Math.min(min[k] as number, coord);
+          max[k] = Math.max(max[k] as number, coord);
+        }
+      }
+      return ok({ min, max });
+    }
+    this.ensureTsAuthority();
     const ids = selector.resolve(this.mesh);
     if (!ids.ok) return ids;
     const vertices = new Set<number>();
@@ -2299,69 +2636,95 @@ export class Model {
 
   /** Kernel invariants and asset-quality facts; `options` enables thickness and unique-UV checks. */
   validate(options: ValidateOptions = {}): ValidationReport {
-    const report = this.validateShellClearance(
-      this.validateDrawings(
-        this.validateShutLines(
-          this.validateLayouts(
-            this.validateEdgeFlow(validateMesh(this.mesh, this.tolerance, options), options),
-            options,
-          ),
-          options,
-        ),
-        options,
-      ),
-    );
-    if (options.surfaceQuality === undefined || options.surfaceQuality === false)
-      return this.withCoverage(report, (ledger) => ledger.off('surface-quality', 'not-requested'));
-    const quality = checkSurfaceQuality(
-      { surfaces: this.surfaces, curves: this.featureLines },
-      options.surfaceQuality === true ? {} : options.surfaceQuality,
-    );
-    const issues: Issue<ValidationCode>[] = quality.ok
-      ? quality.value.issues.map((issue) => {
-          const owner = (issue.detail.subject as string).split(':')[0] as string;
-          const opIndex = this.qualitySources.get(owner);
-          const point = qualityPoint(issue, this.surfaces);
-          return {
-            code: 'surface-quality',
-            severity: 'warn',
-            detail: {
-              check: issue.code,
-              ...(point === undefined ? {} : { point }),
-              ...(opIndex === undefined ? {} : { opIndex }),
-              ...issue.detail,
-            },
-          };
-        })
-      : [
-          {
-            code: 'surface-quality',
-            severity: 'error',
-            detail: { check: 'options', error: quality.error },
-          },
-        ];
-    return this.withCoverage(
-      { ...report, pass: report.pass && quality.ok, issues: [...report.issues, ...issues] },
-      (ledger) => {
-        const subjects = [...this.surfaces, ...this.featureLines].map((x) => x.name);
-        if (quality.ok) ledger.run('surface-quality', subjects.length === 0 ? ['mesh'] : subjects);
-        else {
-          ledger.enumerated['surface-quality'] = ['mesh'];
-          ledger.skip('surface-quality', 'mesh', 'missing-input');
-        }
-      },
-    );
+    if (this.failure !== undefined) {
+      const site = this.failure.detail?.site as { readonly opIndex?: number } | undefined;
+      const cause = {
+        code: this.failure.code,
+        ...(site?.opIndex === undefined ? {} : { opIndex: site.opIndex }),
+      };
+      if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
+        return poisonedReport(rustValidationCounts(this.rustStore), cause);
+      }
+      return poisonedReport(this.mesh, cause);
+    }
+    const report = this.validateChecks(options);
+    if (options.strict === undefined || options.strict === false) return report;
+    const gated = new Set<string>(options.strict === true ? STRICT_QUALITY_CODES : options.strict);
+    const failing = report.issues.some((i) => i.severity === 'warn' && gated.has(i.code));
+    return failing ? { ...report, pass: false } : report;
   }
 
-  /** The report with one stage's subjects added to its coverage; the stage fills the ledger. */
-  private withCoverage(
-    report: ValidationReport,
-    fill: (ledger: CoverageLedger) => void,
-  ): ValidationReport {
-    const ledger = new CoverageLedger();
-    fill(ledger);
-    const coverage = mergeCoverage(report.coverage, ledger.coverage());
-    return { ...report, coverage, pass: report.pass && coverage.checked.length > 0 };
+  private validationInputs(): ValidationInputs {
+    return {
+      mesh: this.mesh,
+      tolerance: this.tolerance,
+      entries: this.entries,
+      drawings: this.drawings,
+      surfaces: this.surfaces,
+      featureLines: this.featureLines,
+      qualitySources: this.qualitySources,
+      layouts: this.layouts,
+    };
+  }
+
+  private validateChecks(options: ValidateOptions): ValidationReport {
+    if (
+      this.authority === 'rust' &&
+      this.rustStore !== undefined &&
+      !this.isExposedMeshDirty() &&
+      canValidateCoreInRust(options)
+    ) {
+      const core = rustStoreValidateCore(this.rustStore, options, this.tolerance);
+      if (options.shutLines === undefined) {
+        return runValidationChecks(this.validationInputs(), options, core);
+      }
+      const { shutLines, ...restOptions } = options;
+      const base = runValidationChecks(this.validationInputs(), restOptions, core);
+      return applyRustShutLinesValidation(this.rustStore, base, shutLines, this.drawings);
+    }
+    this.ensureTsAuthority();
+    const inputs = this.validationInputs();
+    return runValidationChecks(inputs, options);
+  }
+
+  /**
+   * Audit part roles by geometric visibility (BK64): from a sphere of viewpoints, how much of
+   * each part can be seen, and which `detail` / `tool` parts show or `form` parts are hidden.
+   * Does not change the session.
+   */
+  auditVisibility(
+    options: VisibilityOptions & { readonly faces?: FaceSelector } = {},
+  ): Result<VisibilityAudit, ModelingError> {
+    if (this.failure !== undefined) return err(this.failure);
+    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
+      let resolvedIds: readonly number[] | undefined;
+      if (options.faces !== undefined) {
+        const ids = options.faces.isPureAst()
+          ? this.rustStore.resolveSelector(options.faces)
+          : resolveAuthorSelector(this.rustStore, options.faces);
+        if (!ids.ok) return ids;
+        resolvedIds = ids.value;
+      }
+      return rustStoreAuditVisibility(this.rustStore, resolvedIds, options);
+    }
+    this.ensureTsAuthority();
+    const ids =
+      options.faces === undefined ? ok(this.mesh.faces()) : options.faces.resolve(this.mesh);
+    if (!ids.ok) return ids;
+    return auditVisibility(this.mesh, ids.value, options);
+  }
+
+  /**
+   * Measure how well the UV seams of a channel are hidden from a sphere of viewpoints
+   * (see `measureSeamVisibility`). Does not change the session.
+   */
+  seamVisibility(options: SeamVisibilityOptions = {}): Result<SeamVisibilityReport, ModelingError> {
+    if (this.failure !== undefined) return err(this.failure);
+    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
+      return rustStoreSeamVisibility(this.rustStore, options);
+    }
+    this.ensureTsAuthority();
+    return measureSeamVisibility(this.mesh, options);
   }
 
   /**
@@ -2369,219 +2732,60 @@ export class Model {
    * flush, parallelism, symmetry; see `measureShutLines`). Does not change the session.
    */
   shutLines(options: ShutLineOptions): Result<ShutLineReport, ModelingError> {
+    if (this.failure !== undefined) return err(this.failure);
+    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
+      return rustStoreShutLines(this.rustStore, options, this.drawings);
+    }
+    this.ensureTsAuthority();
     return measureShutLines(this.mesh, options, this.drawings);
   }
 
-  /**
-   * Append `shut-line` issues for a DTS table when requested: errors for failing and
-   * unmeasured rows, warnings for excepted rows and for exception limits whose check passes.
-   */
-  private validateShutLines(report: ValidationReport, options: ValidateOptions): ValidationReport {
-    if (options.shutLines === undefined)
-      return this.withCoverage(report, (ledger) => ledger.off('shut-line', 'not-requested'));
-    const measured = measureShutLines(this.mesh, options.shutLines, this.drawings);
-    const issues: Issue<ValidationCode>[] = measured.ok
-      ? measured.value.rows.flatMap((r): Issue<ValidationCode>[] => {
-          const out: Issue<ValidationCode>[] = [];
-          if (r.status === 'fail' || r.status === 'unmeasured')
-            out.push({ code: 'shut-line', severity: 'error', detail: { ...r } });
-          if (r.status === 'excepted')
-            out.push({ code: 'shut-line', severity: 'warn', detail: { check: 'excepted', ...r } });
-          const unused =
-            r.exception === undefined || r.status === 'unmeasured'
-              ? []
-              : shutLineChecks(r.exception.limits).filter(
-                  (c) => !r.excepted.includes(c) && !r.failures.includes(c),
-                );
-          if (unused.length > 0)
-            out.push({
-              code: 'shut-line',
-              severity: 'warn',
-              detail: { check: 'exception-unused', id: r.id, unused, exception: r.exception },
-            });
-          return out;
-        })
-      : [
-          {
-            code: 'shut-line',
-            severity: 'error',
-            detail: { check: 'options', error: measured.error },
-          },
-        ];
-    const rows = options.shutLines.table.map((r) => r.id);
-    return this.withCoverage(
-      {
-        ...report,
-        pass: report.pass && measured.ok && measured.value.pass,
-        issues: [...report.issues, ...issues],
-      },
-      (ledger) => {
-        ledger.enumerated['shut-line'] = rows;
-        if (!measured.ok) {
-          for (const id of rows) ledger.skip('shut-line', id, 'missing-input');
-          return;
-        }
-        const done = new Set<string>();
-        for (const r of measured.value.rows) {
-          if (r.status === 'unmeasured') ledger.skip('shut-line', r.id, 'missing-input');
-          else done.add(r.id);
-        }
-        ledger.evaluated['shut-line'] = done;
-      },
-    );
-  }
-
-  /** Append `drawing` issues (`detail.check`: the drawing check) when requested. */
-  private validateDrawings(report: ValidationReport, options: ValidateOptions): ValidationReport {
-    if (options.drawing === undefined || options.drawing === false)
-      return this.withCoverage(report, (ledger) => ledger.off('drawing', 'not-requested'));
-    const findings = checkDrawings(
-      this.mesh,
-      this.tolerance,
-      this.drawings,
-      this.featureLines,
-      options.drawing === true ? {} : options.drawing,
-    );
-    const issues: Issue<ValidationCode>[] = findings.map((f) => ({
-      code: 'drawing',
-      severity: 'warn',
-      detail: { ...f },
-    }));
-    return this.withCoverage({ ...report, issues: [...report.issues, ...issues] }, (ledger) =>
-      this.declared(
-        ledger,
-        'drawing',
-        this.drawings.map((d) => d.name),
-      ),
-    );
-  }
-
-  /** The declared subjects of a requested check, all evaluated; none declared is a missing input. */
-  private declared(ledger: CoverageLedger, code: ValidationCode, names: readonly string[]): void {
-    if (names.length > 0) ledger.run(code, names);
-    else {
-      ledger.enumerated[code] = ['mesh'];
-      ledger.skip(code, 'mesh', 'missing-input');
-    }
-  }
-
-  /**
-   * Append a `thin-wall` issue (`detail.check: 'shell-clearance'`) for every shell in the
-   * journal whose walls came within a third of the thickness of another part's, relieved or
-   * not: the shell's own thickness warning, so a gate can fail on it.
-   */
-  private validateShellClearance(report: ValidationReport): ValidationReport {
-    const issues: Issue<ValidationCode>[] = this.entries.flatMap((entry) =>
-      (entry.diagnostics ?? []).flatMap((d) =>
-        d.detail?.nearWalls === undefined
-          ? []
-          : [
-              {
-                code: 'thin-wall' as const,
-                severity: 'warn' as const,
-                detail: {
-                  check: 'shell-clearance',
-                  opIndex: entry.opIndex,
-                  thickness: d.detail.thickness,
-                  clearance: d.detail.clearance,
-                  relieved: d.detail.relieved,
-                  count: d.detail.nearCount,
-                  walls: d.detail.nearWalls,
-                  point: d.detail.point,
-                },
-              },
-            ],
-      ),
-    );
-    const shells = this.entries
-      .filter((entry) => entry.op === 'shell' && entry.status === 'ok')
-      .map((entry) => `op${entry.opIndex}`);
-    return this.withCoverage(
-      issues.length === 0 ? report : { ...report, issues: [...report.issues, ...issues] },
-      (ledger) => {
-        if (shells.length > 0) ledger.run('thin-wall', shells);
-      },
-    );
-  }
-
-  /** Append `patch-layout` issues (`detail.check`: the layout check) when requested. */
-  private validateLayouts(report: ValidationReport, options: ValidateOptions): ValidationReport {
-    if (options.layout === undefined || options.layout === false)
-      return this.withCoverage(report, (ledger) => ledger.off('patch-layout', 'not-requested'));
-    const layoutOptions = options.layout === true ? {} : options.layout;
-    const issues: Issue<ValidationCode>[] = this.layouts.flatMap((l) =>
-      checkLayout(l.resolved, this.featureLines, layoutOptions, {
-        ...(l.built === undefined ? {} : { built: l.built }),
-        ...(l.corners === undefined ? {} : { corners: l.corners }),
-        ...(l.fits === undefined ? {} : { fits: l.fits }),
-      }).map((issue) => ({
-        code: 'patch-layout' as const,
-        severity: 'warn' as const,
-        detail: {
-          check: issue.code,
-          layout: l.resolved.name,
-          opIndex: l.opIndex,
-          ...issue.detail,
-        },
-      })),
-    );
-    return this.withCoverage({ ...report, issues: [...report.issues, ...issues] }, (ledger) =>
-      this.declared(
-        ledger,
-        'patch-layout',
-        this.layouts.map((l) => l.resolved.name),
-      ),
-    );
-  }
-
-  /** Append `edge-flow` issues (`detail.check`: the edge-flow code) when requested. */
-  private validateEdgeFlow(report: ValidationReport, options: ValidateOptions): ValidationReport {
-    if (options.edgeFlow === undefined || options.edgeFlow === false)
-      return this.withCoverage(report, (ledger) => ledger.off('edge-flow', 'not-requested'));
-    const flow = checkEdgeFlow(
-      this.mesh,
-      this.featureLines,
-      options.edgeFlow === true ? {} : options.edgeFlow,
-    );
-    const issues: Issue<ValidationCode>[] = flow.ok
-      ? flow.value.issues.map((issue) => ({
-          code: 'edge-flow',
-          severity: issue.severity,
-          detail: {
-            check: issue.code,
-            ...issue.detail,
-            ...(issue.code === 'feature-loop'
-              ? { opIndex: this.qualitySources.get(issue.detail.line as string) }
-              : {}),
-          },
-        }))
-      : [{ code: 'edge-flow', severity: 'error', detail: { check: 'options', error: flow.error } }];
-    return this.withCoverage(
-      { ...report, pass: report.pass && flow.ok, issues: [...report.issues, ...issues] },
-      (ledger) => {
-        const lines = this.featureLines.map((l) => l.name);
-        const subjects = ['mesh', ...lines];
-        if (flow.ok) ledger.run('edge-flow', subjects);
-        else {
-          ledger.enumerated['edge-flow'] = subjects;
-          for (const subject of subjects) ledger.skip('edge-flow', subject, 'missing-input');
-        }
-      },
-    );
-  }
-
   inspect(): ModelInspection {
+    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
+      const store = this.rustStore;
+      const v = store.views();
+      const labels = store.labelNames.slice(1).map((label) => ({
+        label,
+        roles: {} as Record<string, number>,
+      }));
+      const roles = { form: 0, detail: 0, tool: 0, float: 0 };
+      for (let f = 0; f < v.faceHighWater; f++) {
+        if (((v.fGen[f] ?? 0) & 0x80000000) === 0) continue;
+        const flags = v.fFlags[f] ?? 0;
+        roles[PART_ROLES[(flags & FACE_ROLE_MASK) >> FACE_ROLE_SHIFT] ?? 'form']++;
+        if ((flags & FACE_FLOAT) !== 0) roles.float++;
+        const label = labels[(v.fLabel[f] ?? 0) - 1];
+        if (label === undefined) continue;
+        const role = store.roleNames[v.fRole[f] ?? 0] ?? '';
+        label.roles[role] = (label.roles[role] ?? 0) + 1;
+      }
+      return {
+        faces: store.faceCount,
+        edges: store.edgeCount,
+        vertices: store.vertexCount,
+        tags: [...store.tagNames],
+        labels,
+        materials: [...store.materialNames],
+        roles,
+        ...(this.output === undefined ? {} : { output: this.output }),
+        ...(this.exportedNormals === undefined ? {} : { normals: this.exportedNormals }),
+        ...(this.failure === undefined ? {} : { poisoned: this.failure }),
+        journal: this.entries,
+      };
+    }
+    this.ensureTsAuthority();
     const labels = this.mesh.labelNames.slice(1).map((label) => ({
       label,
       roles: {} as Record<string, number>,
     }));
-    if (labels.length > 0) {
-      for (const f of this.mesh.faces()) {
-        const label = labels[(this.mesh.fLabel[f] as number) - 1];
-        if (label === undefined) continue;
-        const role = this.mesh.roleNames[this.mesh.fRole[f] as number] ?? '';
-        label.roles[role] = (label.roles[role] ?? 0) + 1;
-      }
+    const roles = { form: 0, detail: 0, tool: 0, float: 0 };
+    for (const f of this.mesh.faces()) {
+      roles[partRole(this.mesh, f)]++;
+      if (((this.mesh.fFlags[f] as number) & FACE_FLOAT) !== 0) roles.float++;
+      const label = labels[(this.mesh.fLabel[f] as number) - 1];
+      if (label === undefined) continue;
+      const role = this.mesh.roleNames[this.mesh.fRole[f] as number] ?? '';
+      label.roles[role] = (label.roles[role] ?? 0) + 1;
     }
     return {
       faces: this.mesh.faceCount,
@@ -2590,20 +2794,26 @@ export class Model {
       tags: [...this.mesh.tagNames],
       labels,
       materials: [...this.mesh.materialNames],
+      roles,
       ...(this.output === undefined ? {} : { output: this.output }),
+      ...(this.exportedNormals === undefined ? {} : { normals: this.exportedNormals }),
       ...(this.failure === undefined ? {} : { poisoned: this.failure }),
       journal: this.entries,
     };
   }
 
-  /** Canonical FXEM bytes of the current mesh. */
   /**
    * Canonical FXEM bytes of the current mesh. A poisoned session's bytes are its partial
    * state: used as an operand (append, array, booleans, shrinkwrap), they fail with the
    * session's first failure instead of adding partial geometry.
    */
   snapshot(): Uint8Array {
-    const bytes = encodeSnapshot(this.mesh);
+    let bytes: Uint8Array;
+    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
+      bytes = encodeRustStoreFxem(this.rustStore);
+    } else {
+      bytes = encodeSnapshot(this.mesh);
+    }
     if (this.failure !== undefined) notePoisonedSnapshot(bytes, this.failure);
     return bytes;
   }
@@ -2617,29 +2827,64 @@ export class Model {
   try(body: (model: Model) => void): Result<void, ModelingError> {
     if (this.failure !== undefined) return err(this.failure);
     const saved = this.captureState();
-    let thrown: ModelingError | undefined;
+    let restored = false;
     try {
-      body(this);
-    } catch (cause) {
-      if (cause instanceof InvariantError) throw cause;
-      thrown = internalError({ op: 'try', opIndex: this.entries.length }, cause);
-    }
-    const cause = thrown ?? this.poisoned;
-    if (cause === undefined) return ok(undefined);
-    if (
-      thrown === undefined &&
-      (cause.code === 'model-cancelled' || cause.code === 'model-work-budget')
-    )
+      let thrown: ModelingError | undefined;
+      try {
+        body(this);
+      } catch (cause) {
+        if (cause instanceof InvariantError) throw cause;
+        thrown = internalError({ op: 'try', opIndex: this.entries.length }, cause);
+      }
+      const cause = thrown ?? this.poisoned;
+      if (cause === undefined) return ok(undefined);
+      if (
+        thrown === undefined &&
+        (cause.code === 'model-cancelled' || cause.code === 'model-work-budget')
+      )
+        return err(cause);
+      this.restoreState(saved);
+      restored = true;
       return err(cause);
-    this.restoreState(saved);
-    return err(cause);
+    } finally {
+      if (!restored) this.releaseState(saved);
+    }
+  }
+
+  private releaseState(state: SessionState): void {
+    if (state.rust !== undefined) this.releaseRustSnapshot(state.rust);
   }
 
   /** Everything an operation can change, for rollback by `try()` and the operation boundary. */
   private captureState(): SessionState {
+    let mesh: EditMesh | undefined;
+    let rust: RustSessionSnapshot | undefined;
+    if (this.authority === 'rust' && this.rustStore !== undefined && !this.isExposedMeshDirty()) {
+      const store = this.rustStore;
+      rust = {
+        store,
+        token: store.takeSnapshot(),
+        names: {
+          tags: [...store.tagNames],
+          labels: [...store.labelNames],
+          roles: [...store.roleNames],
+          materials: [...store.materialNames],
+        },
+      };
+      this.retainRustSnapshot(store);
+    } else {
+      if (this.authority === 'rust' && this.rustStore !== undefined && !this.rustMirrorMatchesTs) {
+        syncRustToTs(this.rustStore, this.mesh).unwrap();
+        this.rustMirrorMatchesTs = true;
+      }
+      mesh = this.mesh.clone();
+    }
     return {
-      mesh: this.mesh.clone(),
-      generations: this.generations,
+      mesh,
+      rust,
+      generations:
+        this.generations ??
+        (mesh !== undefined && invariantChecksEnabled() ? generationsOf(mesh) : undefined),
       failure: this.failure,
       entries: this.entries.length,
       checkpoints: this.checkpoints.length,
@@ -2648,17 +2893,62 @@ export class Model {
       drawings: [...this.drawings],
       contours: [...this.contours],
       surfaces: [...this.surfaces],
+      domainChannel: this.domainChannel,
+      adoptedCarrier: this.adoptedCarrier,
+      adoptedPatches: [...this.adoptedPatches],
       featureLines: [...this.featureLines],
+      shapes: new Map(this.shapes),
       qualitySources: new Map(this.qualitySources),
       layouts: this.layouts.map((layout) => ({ layout, fields: { ...layout } })),
       provenance: this.provenance,
       output: this.output,
+      normals: this.exportedNormals,
     };
   }
 
   private restoreState(state: SessionState): void {
-    this.mesh.assign(state.mesh);
-    this.generations = state.generations;
+    if (state.rust !== undefined) {
+      const { store, token, names } = state.rust;
+      if (this.rustStore !== undefined && this.rustStore !== store) {
+        this.disposeRustStoreIfUnheld(this.rustStore);
+      }
+      store.restoreSnapshot(token);
+      const namesChanged =
+        store.tagNames.length !== names.tags.length ||
+        store.labelNames.length !== names.labels.length ||
+        store.roleNames.length !== names.roles.length ||
+        store.materialNames.length !== names.materials.length;
+      if (namesChanged) {
+        const cloned = store.rustMesh.clone();
+        if (!cloned.ok) throw new Error(cloned.error.reason);
+        const fresh = new RustEditMeshStore(cloned.value);
+        fresh.registerRustNames(names);
+        this.rustStore = fresh;
+      } else {
+        this.rustStore = store;
+      }
+      this.authority = 'rust';
+      this.rustMirrorMatchesTs = false;
+      this.generations = undefined;
+      this.releaseRustSnapshot(state.rust);
+      if (this.editMeshExposed) {
+        syncRustToTs(this.rustStore, this.mesh);
+        this.mirroredShapeStamp = this.mesh.shapeStamp;
+        this.mirroredTopologyStamp = this.mesh.topologyStamp;
+      }
+    } else {
+      if (this.rustStore !== undefined) {
+        this.disposeRustStoreIfUnheld(this.rustStore);
+        this.rustStore = undefined;
+      }
+      this.authority = 'ts';
+      this.rustMirrorMatchesTs = false;
+      if (state.mesh !== undefined) takeMeshState(this.mesh, state.mesh);
+      this.generations =
+        state.generations === undefined
+          ? undefined
+          : { ...state.generations, replaceEpoch: this.mesh.replaceEpoch };
+    }
     this.failure = state.failure;
     this.entries.splice(state.entries);
     this.checkpoints.splice(state.checkpoints);
@@ -2667,7 +2957,12 @@ export class Model {
     replaceAll(this.drawings, state.drawings);
     replaceAll(this.contours, state.contours);
     replaceAll(this.surfaces, state.surfaces);
+    this.domainChannel = state.domainChannel;
+    this.adoptedCarrier = state.adoptedCarrier;
+    this.adoptedPatches = [...state.adoptedPatches];
     replaceAll(this.featureLines, state.featureLines);
+    this.shapes.clear();
+    for (const [key, value] of state.shapes) this.shapes.set(key, value);
     this.qualitySources.clear();
     for (const [key, value] of state.qualitySources) this.qualitySources.set(key, value);
     this.layouts.length = 0;
@@ -2680,6 +2975,12 @@ export class Model {
     }
     this.provenance = state.provenance;
     this.output = state.output;
+    this.exportedNormals = state.normals;
+  }
+
+  /** @internal Mesh and rig finish share one successful shading policy for inspection. */
+  _recordExportNormals(normals: NormalMode): void {
+    this.exportedNormals = { ...normals };
   }
 
   // ---- output -----------------------------------------------------------------------
@@ -2687,12 +2988,33 @@ export class Model {
   /** Export the compacted mesh with its report. */
   toMesh(
     options: ExportOptions = {},
-  ): Result<{ readonly mesh: MeshAsset; readonly report: ExportReport }, ModelingError> {
+  ): Result<
+    { readonly mesh: MeshAsset; readonly report: ExportReport; readonly sidecar: ExportSidecar },
+    ModelingError
+  > {
     if (this.failure !== undefined) return err(this.failure);
+    const effectiveOptions =
+      options.normals?.mode === 'surface'
+        ? { ...options, surfaces: this.surfaces, domain: this.domainChannel }
+        : options;
+    if (
+      this.authority === 'rust' &&
+      this.rustStore !== undefined &&
+      !this.isExposedMeshDirty() &&
+      canExportInRust(effectiveOptions)
+    ) {
+      const exported = rustStoreExportMesh(this.rustStore, effectiveOptions, true);
+      if (!exported.ok) return exported;
+      if (this.captured) this.provenance = exported.value.sidecar;
+      return ok(exported.value);
+    }
+    this.ensureTsAuthority();
     const { mesh: compacted, faceMap } = this.mesh.compact();
     const exported = exportMesh(
       compacted,
-      options.normals?.mode === 'surface' ? { ...options, surfaces: this.surfaces } : options,
+      options.normals?.mode === 'surface'
+        ? { ...options, surfaces: this.surfaces, domain: this.domainChannel }
+        : options,
     );
     if (!exported.ok) {
       // Report the session's face id, as operations do, not the compacted one.
@@ -2704,17 +3026,18 @@ export class Model {
         modelingError(cause.code, cause.expected, { ...cause.detail, face: session }, cause.hint),
       );
     }
-    if (this.captured) {
-      this.provenance = {
-        vertexCorner: exported.value.vertexCorner,
-        triangleFace: exported.value.triangleFace,
-      };
-    }
-    return ok({ mesh: exported.value.mesh, report: exported.value.report });
+    if (this.captured) this.provenance = exported.value.sidecar;
+    return ok(exported.value);
   }
 
-  /** Pack build output: `{ 'mesh/<key>': MeshAsset }`. */
-  finish(options: FinishOptions): Result<Readonly<Record<string, MeshAsset>>, ModelingError> {
+  /** Export the mesh with its used Pack materials, or just the mesh when no palette is supplied. */
+  finish(
+    options: MaterialFinishOptions,
+  ): Result<Readonly<Record<string, MeshAsset | MaterialAsset>>, ModelingError>;
+  finish(options: FinishOptions): Result<Readonly<Record<string, MeshAsset>>, ModelingError>;
+  finish(
+    options: FinishOptions | MaterialFinishOptions,
+  ): Result<Readonly<Record<string, MeshAsset | MaterialAsset>>, ModelingError> {
     if (!/^[a-z0-9][a-z0-9_.-]*$/.test(options.key)) {
       return err(
         modelingError('model-invalid-argument', 'key is a lowercase source key segment', {
@@ -2735,30 +3058,99 @@ export class Model {
         ),
       );
     }
-    this.output = `mesh/${options.key}`;
-    return ok({ [this.output]: exported.value.mesh });
+    const key = `mesh/${options.key}`;
+    const mesh = exported.value.mesh;
+    const outputs: Record<string, MeshAsset | MaterialAsset> = { [key]: mesh };
+    if ('materials' in options) {
+      const slots = [];
+      for (const slot of mesh.materialSlots) {
+        const name = slot.slotName;
+        const material = options.materials[name];
+        const sourceKey = typeof material === 'string' ? material : `material/${name}`;
+        if (
+          !isValidPackSourceKey(sourceKey) ||
+          !Object.hasOwn(options.materials, name) ||
+          (typeof material !== 'string' && material?.kind !== 'material')
+        ) {
+          return err(
+            modelingError(
+              'model-invalid-argument',
+              'each used slot names a material with a valid Pack source key',
+              { output: key, slot: name },
+            ),
+          );
+        }
+        if (typeof material !== 'string') outputs[sourceKey] = material;
+        slots.push({ ...slot, defaultMaterial: AssetGuid.derive(options.packageId, sourceKey) });
+      }
+      outputs[key] = { ...mesh, materialSlots: slots };
+    }
+    this._recordExportNormals(options.normals ?? { mode: 'weighted' });
+    this.output = key;
+    return ok(outputs);
   }
 
-  // ---- internals ----------------------------------------------------------------------
-
-  private operand(part: Model | Uint8Array): Result<EditMesh, ModelingError> {
-    if (part === this) {
-      return err(modelingError('model-invalid-argument', 'the operand is another session', {}));
+  /**
+   * Whether joining `part` keeps one patch-domain carrier. Only an operand that holds
+   * patch-domain data on a different channel than this session's own patch data is refused.
+   * A session holds patch data when it records patches (its carrier is `domainChannel`) or
+   * adopted a carrier from a patched operand; as an operand it counts the same way, and keeps
+   * counting after all its patch faces were deleted (the record outlives the faces, so the
+   * refusal errs on the safe side). A snapshot records no patches, so its carrier is only a
+   * heuristic derived from its channels: uv2 present reads as a patch domain moved to uv2 (a
+   * user-made uv2 is indistinguishable and treated the same), else uv1. A session without
+   * patch data adopts the carrier of a patched operand once the join succeeds (the returned
+   * thunk, run only for a join that went through) and from then on holds patch data itself,
+   * so a later join is compared, not adopted. A uv1-only snapshot never marks a free host:
+   * uv1 is the default channel of every lightmapped or projected bare mesh. Joins of sessions
+   * that never moved a domain, and of bare meshes, are unaffected; a bare snapshot with uv1
+   * is still compared against a host that holds patch data on uv2.
+   */
+  private joinCarrier(
+    part: Model | Uint8Array,
+    mesh: EditMesh | RustEditMeshStore | undefined,
+  ): Result<() => void, ModelingError> {
+    let theirs: CornerChannelName | undefined;
+    if (part instanceof Model)
+      theirs = part.surfaces.length > 0 || part.adoptedCarrier ? part.domainChannel : undefined;
+    else if (mesh instanceof EditMesh) {
+      if (mesh.channels.has('uv2')) theirs = 'uv2';
+      else if (mesh.channels.has('uv1')) theirs = 'uv1';
+    } else if (mesh !== undefined) {
+      if (mesh.channelViews('uv2') !== undefined) theirs = 'uv2';
+      else if (mesh.channelViews('uv1') !== undefined) theirs = 'uv1';
     }
-    if (part instanceof Model) {
-      if (part.poisoned !== undefined) {
-        return err(
-          modelingError(
-            'model-precondition',
-            'the operand session is not poisoned',
-            { cause: part.poisoned.code },
-            'fix the operand session first; its first failure is in detail.cause',
-          ),
-        );
-      }
-      return ok(part.editMesh);
+    if (theirs === undefined) return ok(() => {});
+    const adoptPatches = () => {
+      if (!(part instanceof Model)) return;
+      for (const name of [...part.surfaces.map((x) => x.name), ...part.adoptedPatches])
+        if (!this.adoptedPatches.includes(name)) this.adoptedPatches.push(name);
+    };
+    if (this.surfaces.length === 0 && !this.adoptedCarrier) {
+      if (part instanceof Uint8Array && theirs === 'uv1') return ok(() => {});
+      return ok(() => {
+        this.domainChannel = theirs;
+        this.adoptedCarrier = true;
+        adoptPatches();
+      });
     }
-    return decodeOperand(part);
+    if (theirs === this.domainChannel) return ok(adoptPatches);
+    const snapshot = part instanceof Uint8Array;
+    return err(
+      modelingError(
+        'model-precondition',
+        'a join keeps one patch-domain carrier: the operand holds its patch domain on the same channel as this session',
+        {
+          code: 'carrier-mismatch',
+          host: this.domainChannel,
+          operand: theirs,
+          ...(snapshot ? { derived: true } : {}),
+        },
+        snapshot
+          ? 'a snapshot records no carrier (derived from its uv channels): join the Model session itself, or move the patch domain of this session and the snapshot alike'
+          : 'run uv.lightmap with domain copyTo-uv2 on the session that has not moved its patch domain, or move neither',
+      ),
+    );
   }
 
   private describeOperand(operand: Model | Uint8Array | FaceSelector | undefined): unknown {
@@ -2771,96 +3163,30 @@ export class Model {
           : operand;
   }
 
-  /** A surface operand: another session, an FXEM snapshot, or faces of this session. */
-  private surfaceOperand(
-    operand: Model | Uint8Array | FaceSelector | undefined,
-  ): Result<{ readonly mesh: EditMesh; readonly faces: readonly number[] }, ModelingError> {
-    if (operand instanceof Selector) {
-      if (operand.domain !== 'face') {
-        return err(
-          modelingError(
-            'model-invalid-argument',
-            'onto is a session, an FXEM snapshot or a face selector',
-            {
-              onto: operand.description,
-            },
-          ),
-        );
-      }
-      const ids = (operand as FaceSelector).resolve(this.mesh);
-      if (!ids.ok) return ids;
-      return ok({ mesh: this.mesh, faces: ids.value });
-    }
-    if (!(operand instanceof Model) && !(operand instanceof Uint8Array)) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'onto is a session, an FXEM snapshot or a face selector',
-          {
-            onto: operand,
-          },
-        ),
-      );
-    }
-    const source = this.operand(operand);
-    if (!source.ok) return source;
-    return ok({ mesh: source.value, faces: source.value.faces() });
-  }
-
   private boolean(
     operation: BooleanOperation,
     operand: Model | Uint8Array | FaceSelector,
     options: BooleanOptions,
   ): OpReport {
-    const op = operation === 'split' ? 'splitBy' : operation;
-    const described =
-      operand instanceof Selector
-        ? { selector: operand.description }
-        : operand instanceof Model
-          ? { operand: 'session' }
-          : { operand: `fxem(${operand.length} bytes)` };
-    return this.run(op, { ...described, ...options }, options, (attribution, diagnostics) => {
-      let target: { readonly mesh: EditMesh } | { readonly faces: readonly number[] };
-      if (operand instanceof Selector) {
-        const ids = (operand as FaceSelector).resolve(this.mesh);
-        if (!ids.ok) return ids;
-        target = { faces: ids.value };
-      } else if (operand instanceof Model) {
-        if (operand === this) {
-          return err(
-            modelingError(
-              'model-invalid-argument',
-              'the operand is another session, an FXEM snapshot or a selection',
-              {},
-            ),
-          );
-        }
-        if (operand.poisoned !== undefined) {
-          return err(
-            modelingError(
-              'model-precondition',
-              'the operand session is not poisoned',
-              { cause: operand.poisoned.code },
-              'fix the operand session first; its first failure is in detail.cause',
-            ),
-          );
-        }
-        target = { mesh: operand.editMesh };
-      } else {
-        const decoded = decodeOperand(operand);
-        if (!decoded.ok) return decoded;
-        target = { mesh: decoded.value };
-      }
-      return booleanOp(
-        this.mesh,
-        operation,
-        target,
-        options,
-        attribution,
-        { tolerance: this.tolerance, ...this.computeOptions() },
-        diagnostics,
-      );
-    });
+    return executeModelBoolean<Model>(
+      {
+        failed: this.failure !== undefined,
+        mesh: this.mesh,
+        context: { tolerance: this.tolerance, ...this.computeOptions() },
+        isSelf: (peer) => peer === this,
+        isPeer: (x): x is Model => x instanceof Model,
+        liveRustStore: () => this._liveRustStore(),
+        swapRustStore: (next) => this.swapRustStore(next),
+        ensureRustAuthority: () => this.ensureRustAuthority(),
+        joinCarrier: (part, mesh) => this.joinCarrier(part, mesh),
+        runRust: (op, args, placement, body) =>
+          this.runRust(op, args, placement as Placement, body),
+        run: (op, args, placement, body) => this.run(op, args, placement as Placement, body),
+      },
+      operation,
+      operand,
+      options,
+    );
   }
 
   /** @internal Policy, native backend, signal and budget of this session's compute jobs. */
@@ -2875,12 +3201,6 @@ export class Model {
       ...(this.signal === undefined ? {} : { signal: this.signal }),
       ...(this.workBudget === undefined ? {} : { budget: this.workBudget }),
     };
-  }
-
-  private verticesOf(faces: readonly number[]): number[] {
-    const set = new Set<number>();
-    for (const f of faces) for (const v of this.mesh.faceVertices(f)) set.add(v);
-    return [...set].sort((a, b) => a - b);
   }
 
   private attribution(placement: Placement): Attribution {
@@ -2920,45 +3240,319 @@ export class Model {
     );
   }
 
-  private runEdges(
+  private runIntent(
     op: string,
-    edges: EdgeSelector,
+    selector: Selector<'face' | 'edge'>,
+    args: object,
+    edit: ModelingIntent,
+  ): OpReport {
+    const input = { selector: selector.description, ...args };
+    if (this.authority === 'ts') {
+      return this.run(op, input, {}, (_attr, diagnostics) => {
+        const ids = selector.resolve(this.mesh);
+        return ids.ok
+          ? applyModelIntent(() => this.mesh, selector.domain, ids.value, edit, diagnostics)
+          : ids;
+      });
+    }
+    return this.runRustSelected(op, selector, args, (store, ids, diagnostics) =>
+      applyModelIntent(() => store.views(), selector.domain, ids, edit, diagnostics),
+    );
+  }
+
+  private runRustVertices(
+    op: string,
+    target: FaceSelector | VertSelector,
     args: object,
     body: (
-      ids: number[],
-      attribution: Attribution,
+      store: RustEditMeshStore,
+      verts: number[],
       diagnostics: OpDiagnostic[],
-      repair: RepairSink,
     ) => Result<RoleCounts, ModelingError>,
   ): OpReport {
-    return this.run(
+    let verts: number[] = [];
+    return this.runRust(
       op,
-      { selector: edges.description, ...args },
-      args as Placement,
-      (attribution, diagnostics, repair) => {
-        const ids = edges.resolve(this.mesh);
-        if (!ids.ok) return ids;
-        return body(ids.value, attribution, diagnostics, repair);
+      { selector: target.description, ...args },
+      {},
+      (store, _attr, diagnostics) => body(store, verts, diagnostics),
+      () => {
+        const log: SelectorLog = { uses: [], truncated: false };
+        this.selectorLog = log;
+        return recordSelectors(log, () => {
+          const selector = target as Selector<'face' | 'vert'>;
+          const native = this.rustStore;
+          let store: RustEditMeshStore;
+          let selectedIds: number[];
+          if (this.authority === 'rust' && native !== undefined && !this.isExposedMeshDirty()) {
+            const selected = resolveOnRustStore(native, selector, log);
+            if (!selected.ok) return selected;
+            store = native;
+            selectedIds = selected.value;
+          } else {
+            const selected = selector.resolve(this.mesh);
+            if (!selected.ok) return selected;
+            const mapping: MeshSelectionMapping = { domain: selector.domain, ids: [] };
+            const ensured = this.ensureRustAuthority(mapping);
+            if (!ensured.ok) return ensured;
+            const mapped = mapSelectorIds(selector, selected.value, mapping.ids);
+            if (!mapped.ok) return mapped;
+            store = ensured.value;
+            selectedIds = mapped.value;
+          }
+          if (target.domain === 'vert') {
+            verts = selectedIds;
+          } else {
+            const v = store.views();
+            const seen = new Set<number>();
+            for (const f of selectedIds) {
+              const start = v.fHalf[f] ?? -1;
+              let h = start;
+              if (h < 0) continue;
+              do {
+                seen.add(v.hVert[h] ?? 0);
+                h = v.hNext[h] ?? -1;
+              } while (h >= 0 && h !== start);
+            }
+            verts = [...seen].sort((a, b) => a - b);
+          }
+          return ok(store);
+        });
       },
     );
   }
 
-  private runVertices(
+  private runRustSelected(
     op: string,
-    target: FaceSelector | VertSelector,
+    selector: Selector<'face' | 'edge'>,
     args: object,
-    body: (ids: number[], diagnostics: OpDiagnostic[]) => Result<RoleCounts, ModelingError>,
+    body: (
+      store: RustEditMeshStore,
+      ids: number[],
+      diagnostics: OpDiagnostic[],
+      attribution: Attribution,
+      repair: RepairSink,
+    ) => Result<RoleCounts, ModelingError>,
   ): OpReport {
-    return this.run(
+    let ids: number[] = [];
+    return this.runRust(
       op,
-      { selector: target.description, ...args },
-      {},
-      (_attribution, diagnostics) => {
-        const ids = (target as Selector<'face' | 'vert'>).resolve(this.mesh);
-        if (!ids.ok) return ids;
-        return body(target.domain === 'vert' ? ids.value : this.verticesOf(ids.value), diagnostics);
+      { selector: selector.description, ...args },
+      args as Placement,
+      (store, attr, diagnostics, repair) => body(store, ids, diagnostics, attr, repair),
+      () => {
+        const log: SelectorLog = { uses: [], truncated: false };
+        this.selectorLog = log;
+        return recordSelectors(log, () => {
+          const native = this.rustStore;
+          if (this.authority === 'rust' && native !== undefined && !this.isExposedMeshDirty()) {
+            const selected = resolveOnRustStore(native, selector, log);
+            if (!selected.ok) return selected;
+            ids = selected.value;
+            return ok(native);
+          }
+          const selected = selector.resolve(this.mesh);
+          if (!selected.ok) return selected;
+          const mapping: MeshSelectionMapping = { domain: selector.domain, ids: [] };
+          const store = this.ensureRustAuthority(mapping);
+          if (!store.ok) return store;
+          const mapped = mapSelectorIds(selector, selected.value, mapping.ids);
+          if (!mapped.ok) return mapped;
+          ids = mapped.value;
+          return store;
+        });
       },
     );
+  }
+
+  private runRust(
+    op: string,
+    args: unknown,
+    placement: Placement,
+    body: (
+      store: RustEditMeshStore,
+      attribution: Attribution,
+      diagnostics: OpDiagnostic[],
+      repair: RepairSink,
+    ) => Result<RoleCounts, ModelingError>,
+    prepareStore = () => this.ensureRustAuthority(),
+  ): OpReport {
+    const opIndex = this.entries.length;
+    const label = placement.label;
+    const before = this.activeTopologyStamp();
+    const started = now();
+    const base = { op, opIndex, ...(label === undefined ? {} : { label }) };
+    if (this.failure !== undefined) {
+      return this.record(base, args, 'skipped', {}, before, started);
+    }
+    if (this.signal?.aborted === true) {
+      const failure = modelingError('model-cancelled', 'the build is not cancelled', {
+        site: base,
+      });
+      this.failure = failure;
+      return this.record(base, args, 'failed', {}, before, started, failure);
+    }
+    const diagnostics: OpDiagnostic[] = [];
+    let repairReport: RepairReport | undefined;
+    const repair: RepairSink = (report) => {
+      repairReport = report;
+    };
+    const captureRollback = this.rollbackOnInternal ?? (this.captured || invariantChecksEnabled());
+    const saved = captureRollback ? this.captureState() : undefined;
+    let outcome: Result<RoleCounts, ModelingError>;
+    let restored = false;
+    try {
+      try {
+        const storeRes = prepareStore();
+        if (!storeRes.ok) {
+          outcome = storeRes;
+        } else {
+          const store = storeRes.value;
+          this.rustMirrorMatchesTs = false;
+          outcome = body(store, this.rustAttribution(store, placement), diagnostics, repair);
+        }
+      } catch (cause) {
+        if (cause instanceof InvariantError) throw cause;
+        outcome = err(internalError(base, cause));
+      }
+      if (!outcome.ok && outcome.error.code === 'model-internal' && saved !== undefined) {
+        this.restoreState(saved);
+        restored = true;
+      }
+    } finally {
+      if (saved !== undefined && !restored) this.releaseState(saved);
+    }
+    if (!outcome.ok) {
+      const cause = outcome.error;
+      const failure = modelingError(
+        cause.code,
+        cause.expected,
+        { ...cause.detail, site: base },
+        cause.hint,
+      );
+      this.failure = failure;
+      return this.record(base, args, 'failed', {}, before, started, failure, diagnostics);
+    }
+    const roles = outcome.value;
+    const currentFaces = this.activeFaceCount();
+    if (currentFaces > this.faceBudget) {
+      const failure = modelingError(
+        'model-work-budget',
+        `the mesh stays within ${this.faceBudget} faces`,
+        {
+          site: base,
+          faces: currentFaces,
+        },
+      );
+      this.failure = failure;
+      return this.record(base, args, 'failed', roles, before, started, failure, diagnostics);
+    }
+    if (PRODUCING_OPS.has(op)) {
+      const produced = Object.values(roles).reduce((sum, n) => sum + n, 0);
+      if (produced === 0) {
+        const failure = modelingError('model-op-no-effect', `${op} produces at least one face`, {
+          site: base,
+        });
+        this.failure = failure;
+        return this.record(base, args, 'failed', roles, before, started, failure, diagnostics);
+      }
+    }
+    if (this.editMeshExposed && this.authority === 'rust' && this.rustStore !== undefined) {
+      syncRustToTs(this.rustStore, this.mesh);
+      this.mirroredShapeStamp = this.mesh.shapeStamp;
+      this.mirroredTopologyStamp = this.mesh.topologyStamp;
+    }
+    return this.record(
+      base,
+      args,
+      'ok',
+      roles,
+      before,
+      started,
+      undefined,
+      diagnostics,
+      repairReport,
+    );
+  }
+
+  private runMeta(
+    op: string,
+    args: unknown,
+    placement: Placement,
+    body: (diagnostics: OpDiagnostic[]) => Result<RoleCounts, ModelingError>,
+  ): OpReport {
+    const opIndex = this.entries.length;
+    const label = placement.label;
+    const before = this.activeTopologyStamp();
+    const started = now();
+    const base = { op, opIndex, ...(label === undefined ? {} : { label }) };
+    if (this.failure !== undefined) {
+      return this.record(base, args, 'skipped', {}, before, started);
+    }
+    if (this.signal?.aborted === true) {
+      const failure = modelingError('model-cancelled', 'the build is not cancelled', {
+        site: base,
+      });
+      this.failure = failure;
+      return this.record(base, args, 'failed', {}, before, started, failure);
+    }
+    const diagnostics: OpDiagnostic[] = [];
+    const log: SelectorLog = { uses: [], truncated: false };
+    this.selectorLog = log;
+    const captureRollback = this.rollbackOnInternal ?? (this.captured || invariantChecksEnabled());
+    const saved = captureRollback ? this.captureState() : undefined;
+    let outcome: Result<RoleCounts, ModelingError>;
+    let restored = false;
+    try {
+      try {
+        outcome = recordSelectors(log, () => body(diagnostics));
+      } catch (cause) {
+        if (cause instanceof InvariantError) throw cause;
+        outcome = err(internalError(base, cause));
+      }
+      if (!outcome.ok && outcome.error.code === 'model-internal' && saved !== undefined) {
+        this.restoreState(saved);
+        restored = true;
+      }
+    } finally {
+      if (saved !== undefined && !restored) this.releaseState(saved);
+    }
+    if (!outcome.ok) {
+      const cause = outcome.error;
+      const failure = modelingError(
+        cause.code,
+        cause.expected,
+        { ...cause.detail, site: base },
+        cause.hint,
+      );
+      this.failure = failure;
+      return this.record(base, args, 'failed', {}, before, started, failure, diagnostics);
+    }
+    const roles = outcome.value;
+    const currentFaces = this.activeFaceCount();
+    if (currentFaces > this.faceBudget) {
+      const failure = modelingError(
+        'model-work-budget',
+        `the mesh stays within ${this.faceBudget} faces`,
+        {
+          site: base,
+          faces: currentFaces,
+        },
+      );
+      this.failure = failure;
+      return this.record(base, args, 'failed', roles, before, started, failure, diagnostics);
+    }
+    if (PRODUCING_OPS.has(op)) {
+      const produced = Object.values(roles).reduce((sum, n) => sum + n, 0);
+      if (produced === 0) {
+        const failure = modelingError('model-op-no-effect', `${op} produces at least one face`, {
+          site: base,
+        });
+        this.failure = failure;
+        return this.record(base, args, 'failed', roles, before, started, failure, diagnostics);
+      }
+    }
+    return this.record(base, args, 'ok', roles, before, started, undefined, diagnostics);
   }
 
   private run(
@@ -2971,6 +3565,7 @@ export class Model {
       repair: RepairSink,
     ) => Result<RoleCounts, ModelingError>,
   ): OpReport {
+    this.ensureTsAuthority();
     const opIndex = this.entries.length;
     const label = placement.label;
     const before = this.mesh.topologyStamp;
@@ -2990,19 +3585,28 @@ export class Model {
     let repair: RepairReport | undefined;
     const log: SelectorLog = { uses: [], truncated: false };
     this.selectorLog = log;
-    const saved = this.captureState();
+    const captureRollback = this.rollbackOnInternal ?? (this.captured || invariantChecksEnabled());
+    const saved = captureRollback ? this.captureState() : undefined;
     let outcome: Result<RoleCounts, ModelingError>;
+    let restored = false;
     try {
-      outcome = recordSelectors(log, () =>
-        body(this.attribution(placement), diagnostics, (report) => {
-          repair = report;
-        }),
-      );
-    } catch (cause) {
-      if (cause instanceof InvariantError) throw cause;
-      outcome = err(internalError(base, cause));
+      try {
+        outcome = recordSelectors(log, () =>
+          body(this.attribution(placement), diagnostics, (report) => {
+            repair = report;
+          }),
+        );
+      } catch (cause) {
+        if (cause instanceof InvariantError) throw cause;
+        outcome = err(internalError(base, cause));
+      }
+      if (!outcome.ok && outcome.error.code === 'model-internal' && saved !== undefined) {
+        this.restoreState(saved);
+        restored = true;
+      }
+    } finally {
+      if (saved !== undefined && !restored) this.releaseState(saved);
     }
-    if (!outcome.ok && outcome.error.code === 'model-internal') this.restoreState(saved);
     if (!outcome.ok) {
       const cause = outcome.error;
       const failure = modelingError(
@@ -3041,6 +3645,14 @@ export class Model {
   }
 
   private assertInvariants(op: string): void {
+    if (this.authority === 'rust' && this.rustStore !== undefined && !this.rustMirrorMatchesTs) {
+      const probe = new EditMesh();
+      syncRustToTs(this.rustStore, probe);
+      const violations = debugValidate(probe);
+      if (violations.length > 0) throw new InvariantError(op, violations);
+      this.generations = undefined;
+      return;
+    }
     const violations = debugValidate(this.mesh, this.generations);
     if (violations.length > 0) throw new InvariantError(op, violations);
     this.generations = generationsOf(this.mesh);
@@ -3064,22 +3676,22 @@ export class Model {
       ...base,
       status,
       roles,
-      faces: this.mesh.faceCount,
-      vertices: this.mesh.vertexCount,
+      faces: this.activeFaceCount(),
+      vertices: this.activeVertexCount(),
       ...(error === undefined ? {} : { error }),
       ...(diagnostics.length === 0 ? {} : { diagnostics }),
       ...(repair === undefined ? {} : { repair }),
     };
     const source = this.captured ? authorSite() : undefined;
     if (status === 'ok' && this.capture?.steps === true && this.stepBytes <= MAX_STEP_BYTES) {
-      const snapshot = encodeSnapshot(this.mesh);
+      const snapshot = this.snapshot();
       this.stepBytes += snapshot.byteLength;
       if (this.stepBytes <= MAX_STEP_BYTES) this.steps.push({ opIndex: base.opIndex, snapshot });
     }
     this.entries.push({
       ...report,
       args,
-      topologyStamp: [before, this.mesh.topologyStamp],
+      topologyStamp: [before, this.activeTopologyStamp()],
       durationMs: now() - started,
       ...(source === undefined ? {} : { source }),
       ...(log === undefined || log.uses.length === 0 ? {} : { selectors: log.uses }),
@@ -3089,18 +3701,303 @@ export class Model {
   }
 }
 
-/** A declared patch layout, with its matched patches once `surface({ layout })` built them. */
-interface DeclaredLayout {
-  resolved: ResolvedLayout;
-  opIndex: number;
-  built?: Map<string, NurbsSurface>;
-  /** Quads of the layout's setback corners, by corner name. */
-  corners?: Map<string, NurbsSurface[]>;
-  fits?: Map<string, LayoutFit>;
+const ALIVE = 0x80000000;
+const MAX_SELECTOR_USES = 256;
+const MAX_PROVENANCE_KEYS = 16;
+const SIGNATURE_LIMIT = 512;
+const NORMAL_ZERO_BAND = 0.4;
+
+function fnv1a(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+function boundedList(keys: readonly string[]): string[] {
+  if (keys.length <= MAX_PROVENANCE_KEYS) return [...keys];
+  const rest = keys.slice(MAX_PROVENANCE_KEYS);
+  return [...keys.slice(0, MAX_PROVENANCE_KEYS), `+${rest.length}#${fnv1a(rest.join('|'))}`];
+}
+
+function rustIncidentFaces(store: RustEditMeshStore, verts: readonly number[]): number[] {
+  const v = store.views();
+  const mark = new Uint8Array(v.vertexHighWater);
+  for (const vert of verts) mark[vert] = 1;
+  const found = new Set<number>();
+  for (let h = 0; h < v.halfHighWater; h++) {
+    const f = v.hFace[h] as number;
+    if (
+      f !== NONE &&
+      mark[v.hVert[h] as number] === 1 &&
+      (v.hVert[(h >> 1) * 2] as number) !== NONE
+    )
+      found.add(f);
+  }
+  return [...found].sort((a, b) => a - b);
+}
+
+function rustProvenanceCounts(
+  store: RustEditMeshStore,
+  domain: Domain,
+  ids: readonly number[],
+): string[] {
+  const v = store.views();
+  const roles = store.roleNames.length;
+  const counts = new Int32Array(store.labelNames.length * roles);
+  const bump = (idx: number) => {
+    counts[idx] = (counts[idx] as number) + 1;
+  };
+  if (domain === 'face') {
+    for (let i = 0; i < ids.length; i++) {
+      const f = ids[i] as number;
+      bump((v.fLabel[f] as number) * roles + (v.fRole[f] as number));
+    }
+  } else if (domain === 'edge') {
+    for (let i = 0; i < ids.length; i++) {
+      for (let side = 0; side < 2; side++) {
+        const f = v.hFace[(ids[i] as number) * 2 + side] as number;
+        if (f !== NONE) bump((v.fLabel[f] as number) * roles + (v.fRole[f] as number));
+      }
+    }
+  } else {
+    for (const f of rustIncidentFaces(store, ids)) {
+      bump((v.fLabel[f] as number) * roles + (v.fRole[f] as number));
+    }
+  }
+  const keys: string[] = [];
+  for (let i = 0; i < counts.length; i++) {
+    const n = counts[i] as number;
+    if (n > 0) {
+      keys.push(`${store.labelNames[Math.floor(i / roles)]}/${store.roleNames[i % roles]}:${n}`);
+    }
+  }
+  return boundedList(keys.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
+}
+
+function rustNormalClass(n: Tuple3): string {
+  let out = '';
+  const names = ['x', 'y', 'z'];
+  for (let a = 0; a < 3; a++) {
+    const c = n[a] as number;
+    if (c >= NORMAL_ZERO_BAND) out += `+${names[a]}`;
+    else if (c <= -NORMAL_ZERO_BAND) out += `-${names[a]}`;
+  }
+  return out === '' ? '0' : out;
+}
+
+function rustSignatureOf(store: RustEditMeshStore, domain: Domain, ids: readonly number[]): string {
+  if (ids.length > SIGNATURE_LIMIT) return 'n[*] a[*]';
+  const v = store.views();
+  let faces: number[];
+  if (domain === 'face') faces = [...ids];
+  else if (domain === 'edge') {
+    faces = [];
+    for (const id of ids) {
+      for (const h of [id * 2, id * 2 + 1]) {
+        const f = v.hFace[h] as number;
+        if (f !== NONE) faces.push(f);
+      }
+    }
+  } else faces = rustIncidentFaces(store, ids);
+  const classes = new Set<string>();
+  const across = new Set<string>();
+  for (const f of new Set(faces)) {
+    const start = v.fHalf[f] as number;
+    if (start === NONE) continue;
+    const points: Tuple3[] = [];
+    let h = start;
+    do {
+      const vi = (v.hVert[h] as number) * 3;
+      points.push([v.pos[vi] as number, v.pos[vi + 1] as number, v.pos[vi + 2] as number]);
+      const g = v.hFace[h ^ 1] as number;
+      if (g !== NONE) {
+        across.add(
+          `${store.labelNames[v.fLabel[g] as number] ?? ''}/${store.roleNames[v.fRole[g] as number] ?? ''}`,
+        );
+      }
+      h = v.hNext[h] as number;
+    } while (h !== start && h !== NONE);
+    classes.add(rustNormalClass(normalize(newell(points))));
+  }
+  const sorted = (set: Set<string>) => [...set].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return `n[${sorted(classes).join(' ')}] a[${boundedList(sorted(across)).join(' ')}]`;
+}
+
+function recordRustSelectorUse(
+  log: SelectorLog | undefined,
+  store: RustEditMeshStore,
+  selector: Selector<Domain>,
+  ids: readonly number[],
+): void {
+  if (log === undefined) return;
+  if (log.uses.length < MAX_SELECTOR_USES) {
+    log.uses.push({
+      text: selector.description,
+      domain: selector.domain,
+      matched: ids.length,
+      assert: selector.cardinality,
+      provenance: rustProvenanceCounts(store, selector.domain, ids),
+      signature: rustSignatureOf(store, selector.domain, ids),
+    });
+  } else {
+    log.truncated = true;
+  }
+}
+
+function rustEmptySelectionHints(
+  store: RustEditMeshStore,
+  description: string,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    availableTags: [...store.tagNames],
+    availableLabels: store.labelNames.slice(1),
+  };
+  const facing =
+    /facing\(([+-][xyz])/.exec(description) ?? /extreme\(([+-][xyz])/.exec(description);
+  if (facing?.[1]?.endsWith('z')) {
+    const sign = facing[1][0] as '+' | '-';
+    const up = `${sign}y` as SignedAxis;
+    const hits = store.evaluateSelector(sel.facing(up, 1));
+    if (hits.ok && hits.value.length > 0) {
+      out.coordinateHint = `the engine is Y-up; facing('${up}') matches ${hits.value.length} faces`;
+    }
+  }
+  return out;
+}
+
+function resolveOnRustStore<D extends Domain>(
+  store: RustEditMeshStore,
+  selector: Selector<D>,
+  log?: SelectorLog,
+): Result<number[], ModelingError> {
+  if (!selector.isPureAst()) {
+    return resolveAuthorSelector(store, selector);
+  }
+  const invalid = selector.invalid();
+  if (invalid !== undefined) return err(invalid);
+  const res = store.resolveSelector(selector);
+  if (res.ok) {
+    recordRustSelectorUse(log, store, selector, res.value);
+    return res;
+  }
+  if (res.error.code === 'model-selection-empty') {
+    recordRustSelectorUse(log, store, selector, []);
+    return err(
+      modelingError(
+        res.error.code,
+        res.error.expected,
+        {
+          ...res.error.detail,
+          ...rustEmptySelectionHints(store, selector.description),
+        },
+        res.error.hint,
+      ),
+    );
+  }
+  if (res.error.code === 'model-selection-cardinality') {
+    const evaluated = store.evaluateSelector(selector);
+    const ids = evaluated.ok ? evaluated.value : [];
+    recordRustSelectorUse(log, store, selector, ids);
+    const c = selector.cardinality;
+    const expected =
+      c.kind === 'nonEmpty'
+        ? res.error.expected
+        : `selector ${selector.description} matches ${c.kind === 'exactly' ? 'exactly' : 'at least'} ${c.count}`;
+    return err(
+      modelingError('model-selection-cardinality', expected, {
+        selector: selector.description,
+        matched: ids.length,
+      }),
+    );
+  }
+  return res;
+}
+
+function rustValidationCounts(store: RustEditMeshStore): ValidationCounts {
+  const v = store.views();
+  const edgeHW = v.halfHighWater >> 1;
+  let boundaryEdges = 0;
+  for (let e = 0; e < edgeHW; e++) {
+    if ((v.hVert[e * 2] as number) === NONE) continue;
+    const a = v.hFace[e * 2] as number;
+    const b = v.hFace[e * 2 + 1] as number;
+    if ((a === NONE) !== (b === NONE)) boundaryEdges++;
+  }
+  const faces = store.faceCount;
+  const closed = boundaryEdges === 0 && faces > 0;
+  let volume = 0;
+  if (closed) {
+    let refX = 0;
+    let refY = 0;
+    let refZ = 0;
+    let hasRef = false;
+    for (let f = 0; f < v.faceHighWater; f++) {
+      if (((v.fGen[f] ?? 0) & ALIVE) === 0) continue;
+      const start = v.fHalf[f] as number;
+      if (start === NONE) continue;
+      if (!hasRef) {
+        const rv = (v.hVert[start] as number) * 3;
+        refX = v.pos[rv] as number;
+        refY = v.pos[rv + 1] as number;
+        refZ = v.pos[rv + 2] as number;
+        hasRef = true;
+      }
+      const origin = (v.hVert[start] as number) * 3;
+      const ox = (v.pos[origin] as number) - refX;
+      const oy = (v.pos[origin + 1] as number) - refY;
+      const oz = (v.pos[origin + 2] as number) - refZ;
+      let half = v.hNext[start] as number;
+      let i = (v.hVert[half] as number) * 3;
+      let ax = (v.pos[i] as number) - refX;
+      let ay = (v.pos[i + 1] as number) - refY;
+      let az = (v.pos[i + 2] as number) - refZ;
+      for (half = v.hNext[half] as number; half !== start; half = v.hNext[half] as number) {
+        i = (v.hVert[half] as number) * 3;
+        const bx = (v.pos[i] as number) - refX;
+        const by = (v.pos[i + 1] as number) - refY;
+        const bz = (v.pos[i + 2] as number) - refZ;
+        volume +=
+          (ox * (ay * bz - az * by) + oy * (az * bx - ax * bz) + oz * (ax * by - ay * bx)) / 6;
+        ax = bx;
+        ay = by;
+        az = bz;
+      }
+    }
+  }
+  return {
+    faces,
+    edges: store.edgeCount,
+    vertices: store.vertexCount,
+    boundaryEdges,
+    closed,
+    volume,
+  };
+}
+
+/** Wall-clock milliseconds, guarding environments without `performance`. */
+function now(): number {
+  return typeof performance === 'undefined' ? 0 : performance.now();
+}
+
+interface RustSnapshotNames {
+  readonly tags: readonly string[];
+  readonly labels: readonly string[];
+  readonly roles: readonly string[];
+  readonly materials: readonly string[];
+}
+
+interface RustSessionSnapshot {
+  readonly store: RustEditMeshStore;
+  readonly token: MeshSnapshotToken;
+  readonly names: RustSnapshotNames;
 }
 
 interface SessionState {
-  readonly mesh: EditMesh;
+  readonly mesh: EditMesh | undefined;
+  readonly rust: RustSessionSnapshot | undefined;
   readonly generations: Generations | undefined;
   readonly failure: ModelingError | undefined;
   readonly entries: number;
@@ -3110,57 +4007,16 @@ interface SessionState {
   readonly drawings: ResolvedDrawing[];
   readonly contours: Contour[];
   readonly surfaces: NamedSurface[];
+  readonly domainChannel: CornerChannelName;
+  readonly adoptedCarrier: boolean;
+  readonly adoptedPatches: string[];
   readonly featureLines: FeatureLine[];
+  readonly shapes: Map<string, exact.Shape>;
   readonly qualitySources: Map<string, number>;
   readonly layouts: { readonly layout: DeclaredLayout; readonly fields: DeclaredLayout }[];
   readonly provenance: ModelDiagnostics['provenance'];
   readonly output: string | undefined;
-}
-
-/** A thrown value that is not an InvariantError becomes a structured kernel-defect failure. */
-function internalError(site: ModelingSite, cause: unknown): ModelingError {
-  const message = cause instanceof Error ? cause.message : String(cause);
-  return modelingError('model-internal', 'the operation completes without a kernel exception', {
-    site,
-    cause: message.slice(0, 500),
-    ...(cause instanceof Error ? { name: cause.name } : {}),
-  });
-}
-
-/** Thrown only while `checkInvariants(true)`: an operation broke a kernel invariant. */
-export class InvariantError extends Error {
-  readonly violations: readonly InvariantViolation[];
-  constructor(op: string, violations: readonly InvariantViolation[]) {
-    super(
-      `[InvariantError] ${op} broke ${violations.map((v) => v.code).join(', ')}: ${JSON.stringify(violations)}`,
-    );
-    this.name = 'InvariantError';
-    this.violations = violations;
-  }
-}
-
-/** Start a modeling session. */
-/** A drawing's closed curve item in an ortho view, resolved as a contour. */
-function contourItem(d: Drawing, id: string): Result<Contour, ModelingError> {
-  const item = d?.items?.find((i) => i.id === id);
-  const view = d?.views?.find((v) => v.id === item?.view);
-  if (item?.kind !== 'curve' || item.closed !== true || view === undefined || !('ortho' in view)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a closed curve item of the drawing in an ortho view',
-        {
-          drawing: d?.name,
-          item: id,
-        },
-      ),
-    );
-  }
-  const curve = resolveCurveSpec(item.curve, {
-    closed: true,
-    ...(item.tolerance === undefined ? {} : { tolerance: item.tolerance }),
-  });
-  return curve.ok ? ok({ ...curve.value, id, view: view.ortho }) : curve;
+  readonly normals: NormalMode | undefined;
 }
 
 export function model(options: ModelOptions = {}): Model {

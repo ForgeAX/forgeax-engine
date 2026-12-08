@@ -4,7 +4,12 @@ import { readRenderArrayView } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { mat4, vec3 } from '@forgeax/engine-math';
 import { ChildOf, GlobalTransform } from '@forgeax/engine-scene';
-import type { AssetHandle, SamplerAsset, TextureAsset } from '@forgeax/engine-types';
+import {
+  type AssetHandle,
+  materialValuesToLinearRuntime,
+  type SamplerAsset,
+  type TextureAsset,
+} from '@forgeax/engine-types';
 import { Visibility } from '../components/visibility';
 import {
   createEnvironmentQuery,
@@ -14,12 +19,10 @@ import {
 import { worldRenderResources } from '../publication/resource-scope';
 import { deriveRenderDataTexture } from '../render-data';
 import {
+  captureMaterialBindings,
   collectAuthoredMaterialSamplerFields,
-  collectAuthoredMaterialTextureFields,
-  type MaterialSnapshot,
-  materialSnapshotContext,
+  materialValueSnapshot,
   type PreparedExtractContext,
-  resolveMaterialSnapshot,
 } from '../render-system-extract';
 import { ProjectedDecal, ProjectedDecalInvalidError } from './component';
 
@@ -32,11 +35,17 @@ export const DECAL_TEXTURE_FIELDS = [
   'roughnessTexture',
 ] as const;
 
+const projectionTextures = new Set<string>(DECAL_TEXTURE_FIELDS);
+const projectionLayout = { fields: projectionTextures, sourceFields: projectionTextures };
+
 export interface ProjectedDecalSnapshot {
   readonly entityKey: number;
   readonly transform: Float32Array;
   readonly inverse: Float32Array;
-  readonly material: MaterialSnapshot;
+  readonly material: { readonly materialHandle: number } & ReturnType<
+    typeof materialValueSnapshot
+  > &
+    ReturnType<typeof captureMaterialBindings>;
   readonly textures: readonly (TextureAsset | undefined)[];
   readonly samplers: readonly (SamplerAsset | undefined)[];
   readonly order: number;
@@ -45,6 +54,50 @@ export interface ProjectedDecalSnapshot {
   readonly colorOpacity: number;
   readonly normalOpacity: number;
   readonly roughnessOpacity: number;
+}
+
+function resolveProjectionMaterial(
+  world: World,
+  context: PreparedExtractContext,
+  entity: EntityHandle,
+  materialHandle: number,
+) {
+  const handle = materialHandle as AssetHandle<'material'>;
+  if (context.assets === undefined || context.assets === null || Number(materialHandle) === 0)
+    throw new ProjectedDecalInvalidError('material', 'a loaded decal material');
+  const resolved = readMaterialContent(runtimeAssets(world.assets), handle);
+  if (!resolved.ok) throw new ProjectedDecalInvalidError('material', resolved.error.expected);
+  if (resolved.value.domain !== 'decal')
+    throw new ProjectedDecalInvalidError(
+      'material',
+      `a decal material on entity ${entity}; received ${resolved.value.domain ?? 'a non-decal material'}`,
+    );
+  const values = materialValuesToLinearRuntime(
+    resolved.value.values,
+    resolved.value.parameters,
+    resolved.value.colorSpace,
+  );
+  const bindings = captureMaterialBindings(
+    values,
+    projectionLayout,
+    worldRenderResources(world),
+    undefined,
+  );
+  const material = {
+    materialHandle: Number(handle),
+    ...bindings,
+    ...materialValueSnapshot(values, bindings.paramSnapshot),
+  };
+  const authored = bindings.authoredTextureFields;
+  const authoredSamplers = collectAuthoredMaterialSamplerFields(resolved.value.values, authored);
+  for (const field of authored ?? []) {
+    if (!(DECAL_TEXTURE_FIELDS as readonly string[]).includes(field))
+      throw new ProjectedDecalInvalidError(
+        field,
+        'baseColorTexture, normalTexture, or roughnessTexture',
+      );
+  }
+  return { material, values, authored, authoredSamplers };
 }
 
 function invertProjectedDecalTransform(transform: Float32Array): Float32Array {
@@ -132,49 +185,12 @@ export function extractProjectedDecals(
         throw new ProjectedDecalInvalidError('transform', 'a propagated world transform');
       const transform = new Float32Array(raw);
       const inverse = invertProjectedDecalTransform(transform);
-      const handle = Number(materialHandle) as AssetHandle<'material'>;
-      if (context.assets === undefined || context.assets === null || Number(materialHandle) === 0)
-        throw new ProjectedDecalInvalidError('material', 'a loaded Standard MaterialAsset');
-      const resolved = readMaterialContent(runtimeAssets(world.assets), handle);
-      if (!resolved.ok) throw new ProjectedDecalInvalidError('material', resolved.error.expected);
-      const material = resolveMaterialSnapshot(
-        Number(handle),
-        worldRenderResources(world),
-        context.assets,
-        undefined,
-        materialSnapshotContext(
-          context.materialSnapshotContexts,
-          context.materialContext?.geometry ?? 'mesh',
-          false,
-        ),
-        context.materialContext,
+      const { material, values, authored, authoredSamplers } = resolveProjectionMaterial(
+        world,
+        context,
+        entity,
+        materialHandle,
       );
-      if (!material.deferredPass || material.materialShaderId !== 'forgeax::default-standard-pbr')
-        throw new ProjectedDecalInvalidError(
-          'material',
-          'a base Standard material with a Deferred pass',
-        );
-      if (![...material.baseColor, material.roughness].every(Number.isFinite))
-        throw new ProjectedDecalInvalidError('material', 'finite color and roughness');
-      const authored = collectAuthoredMaterialTextureFields(
-        resolved.value.values,
-        material.materialShaderId,
-        material.materialParamSchema,
-        context.assets,
-      );
-      const authoredSamplers = collectAuthoredMaterialSamplerFields(
-        resolved.value.values,
-        authored,
-      );
-      if (Number(material.paramSnapshot?.alphaHash ?? 0) !== 0)
-        throw new ProjectedDecalInvalidError('alphaHash', 'continuous opacity or alphaCutoff');
-      for (const field of authored ?? []) {
-        if (!(DECAL_TEXTURE_FIELDS as readonly string[]).includes(field))
-          throw new ProjectedDecalInvalidError(
-            field,
-            'baseColorTexture, normalTexture, or roughnessTexture',
-          );
-      }
       const textures = DECAL_TEXTURE_FIELDS.map((field) => {
         const textureHandle = material.textureHandles?.get(field);
         if (textureHandle === undefined) {
@@ -200,6 +216,9 @@ export function extractProjectedDecals(
         const coordinates = material.textureCoordinates?.get(field);
         if (coordinates?.set !== undefined && coordinates.set !== 0)
           throw new ProjectedDecalInvalidError(field, 'projector UV set 0');
+        const scroll = coordinates?.transform?.scroll;
+        if (scroll !== undefined && (scroll[0] !== 0 || scroll[1] !== 0))
+          throw new ProjectedDecalInvalidError(field, 'a static projector transform (no scroll)');
         return texture.value;
       });
       const samplers = DECAL_TEXTURE_FIELDS.map((field) => {
@@ -219,9 +238,16 @@ export function extractProjectedDecals(
         order: columns.order[physicalRow] as number,
         opacity: columns.opacity[physicalRow] as number,
         normalThreshold: columns.normalThreshold[physicalRow] as number,
-        colorOpacity: columns.colorOpacity[physicalRow] as number,
-        normalOpacity: columns.normalOpacity[physicalRow] as number,
-        roughnessOpacity: columns.roughnessOpacity[physicalRow] as number,
+        colorOpacity:
+          values.baseColor != null || values.baseColorTexture != null
+            ? (columns.colorOpacity[physicalRow] as number)
+            : 0,
+        normalOpacity:
+          values.normalTexture != null ? (columns.normalOpacity[physicalRow] as number) : 0,
+        roughnessOpacity:
+          values.roughness != null || values.roughnessTexture != null
+            ? (columns.roughnessOpacity[physicalRow] as number)
+            : 0,
         entityKey: entity,
         transform,
         inverse,

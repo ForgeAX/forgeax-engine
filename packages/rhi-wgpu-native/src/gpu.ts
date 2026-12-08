@@ -222,6 +222,18 @@ class NativeGPUQueue {
   }
 
   onSubmittedWorkDone(): Promise<undefined> {
+    if (
+      typeof this.device.native.queueWorkDoneAsync === 'function' &&
+      this.device.hasAsyncPoller()
+    ) {
+      const id = this.device.native.queueWorkDoneAsync();
+      return new Promise((resolve) => {
+        this.device.registerWaiter(id, () => {
+          this.device.touch();
+          resolve(undefined);
+        });
+      });
+    }
     return new Promise((resolve) => {
       setImmediate(() => {
         this.device.native.queueWait();
@@ -247,6 +259,9 @@ export class NativeGPUDevice extends EventTarget {
   private resolveLost!: (info: GPUDeviceLostInfo) => void;
   private drainScheduled = false;
   private destroyed = false;
+  private readonly asyncPollerReady: boolean;
+  private readonly waiters = new Map<number, (error: string | null) => void>();
+  private waiterKeepalive: ReturnType<typeof setInterval> | undefined;
 
   constructor(
     readonly native: NativeDevice,
@@ -262,6 +277,50 @@ export class NativeGPUDevice extends EventTarget {
     this.lost = new Promise((resolve) => {
       this.resolveLost = resolve;
     });
+    if (
+      typeof native.setPollWake === 'function' &&
+      typeof native.drainCompletedWaiters === 'function'
+    ) {
+      native.setPollWake(() => this.drainWaiters());
+      this.asyncPollerReady = true;
+    } else {
+      this.asyncPollerReady = false;
+    }
+  }
+
+  hasAsyncPoller(): boolean {
+    return this.asyncPollerReady && !this.destroyed;
+  }
+
+  registerWaiter(id: number, onDone: (error: string | null) => void): () => void {
+    this.waiters.set(id, onDone);
+    if (this.waiterKeepalive === undefined) {
+      this.waiterKeepalive = setInterval(() => {}, 60_000);
+    }
+    return () => {
+      this.waiters.delete(id);
+      this.releaseWaiterKeepalive();
+    };
+  }
+
+  private releaseWaiterKeepalive(): void {
+    if (this.waiters.size === 0 && this.waiterKeepalive !== undefined) {
+      clearInterval(this.waiterKeepalive);
+      this.waiterKeepalive = undefined;
+    }
+  }
+
+  private drainWaiters(): void {
+    if (typeof this.native.drainCompletedWaiters !== 'function') return;
+    const completed = this.native.drainCompletedWaiters();
+    for (const entry of completed) {
+      const handler = this.waiters.get(entry.id);
+      if (handler !== undefined) {
+        this.waiters.delete(entry.id);
+        handler(entry.error ?? null);
+      }
+    }
+    this.releaseWaiterKeepalive();
   }
 
   toJSON(): Record<string, never> {
@@ -336,6 +395,13 @@ export class NativeGPUDevice extends EventTarget {
     this.retireSurfaces();
     this.destroyed = true;
     this.native.destroy();
+    this.drainWaiters();
+    if (this.waiters.size > 0) {
+      const remaining = Array.from(this.waiters.values());
+      this.waiters.clear();
+      for (const handler of remaining) handler('GPUDevice was destroyed');
+    }
+    this.releaseWaiterKeepalive();
     this.resolveLost({ reason: 'destroyed', message: 'device.destroy()' } as GPUDeviceLostInfo);
   }
 
@@ -505,6 +571,22 @@ export class NativeGPUDevice extends EventTarget {
     const id = this.native.createBlas(JSON.stringify(descriptor));
     this.touch();
     return new NativeAccelerationStructure(this, id, descriptor.label);
+  }
+
+  /** Ray Query extension: prepare a BLAS built with `allowCompaction` for compaction. */
+  prepareBlasCompaction(blas: NativeAccelerationStructure): boolean {
+    if (typeof this.native.prepareBlasCompaction !== 'function') return false;
+    const ready = this.native.prepareBlasCompaction(blas.nativeId);
+    this.touch();
+    return ready;
+  }
+
+  /** Ray Query extension: compact a prepared BLAS and return the compacted handle. */
+  compactBlas(blas: NativeAccelerationStructure): NativeAccelerationStructure | undefined {
+    if (typeof this.native.compactBlas !== 'function') return undefined;
+    const id = this.native.compactBlas(blas.nativeId);
+    this.touch();
+    return id === 0 ? undefined : new NativeAccelerationStructure(this, id, blas.label);
   }
 
   /** Ray Query extension: the descriptor is the RHI `TlasDescriptor`. */

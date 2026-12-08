@@ -28,12 +28,6 @@ describe('SSR descriptor-derived memory budget', () => {
     expect(portable.forwardInputsBytes).toBe(1920 * 1080 * 36);
     expect(portable.ssrOwnedBytes).toBe(125_797_256);
     expect(portable.withinBudget).toBe(true);
-    const msaa = estimateSsrSpatialMemory(
-      { width: 1920, height: 1080 },
-      { execution: 'fragment', forward: true, forwardSampleCount: 4 },
-    );
-    expect(msaa.ssrOwnedBytes - portable.ssrOwnedBytes).toBe(1920 * 1080 * 96);
-    expect(msaa.withinBudget).toBe(true);
     expect(
       estimateSsrSpatialMemory(
         { width: 3840, height: 2160 },

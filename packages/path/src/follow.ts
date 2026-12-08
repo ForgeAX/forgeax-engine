@@ -1,5 +1,6 @@
 import {
   defineSystem,
+  defineSystemSet,
   type EntityHandle,
   FixedTime,
   FixedUpdate,
@@ -10,13 +11,33 @@ import { Collider, RigidBody } from '@forgeax/engine-physics';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { ChildOf, PropagateTransformsFixed, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { DesiredPathPose, Path, PathFollower, PathMotion } from './components';
-import { invalidPath, type PathError } from './errors';
-import { createPathSample } from './frame';
-import { advancePathDistance, type PreparedPath, preparePath } from './prepared';
-import { PathFollowOrder } from './system-order';
+import {
+  advancePathDistance,
+  createPathSample,
+  invalidPath,
+  type PathError,
+  type PreparedPath,
+  preparePath,
+} from './prepared';
+
+/** Stable ordering contracts shared by this owner's system implementations. */
+export const PathFollowOrder = defineSystemSet({ name: 'path/follow' });
 
 type MatrixEntry = { matrix: Mat4; tick: number; visiting: boolean };
 type PathEntry = { prepared: PreparedPath; linear: Mat4; tick: number };
+
+const isFinite3 = (v: ArrayLike<number>) =>
+  Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
+
+function det3(m: Mat4): number {
+  return (
+    (m[0] as number) *
+      ((m[5] as number) * (m[10] as number) - (m[6] as number) * (m[9] as number)) -
+    (m[4] as number) *
+      ((m[1] as number) * (m[10] as number) - (m[2] as number) * (m[9] as number)) +
+    (m[8] as number) * ((m[1] as number) * (m[6] as number) - (m[2] as number) * (m[5] as number))
+  );
+}
 
 function linearEqual(a: Mat4, b: Mat4): boolean {
   for (let i = 0; i < 12; i++) if (a[i] !== b[i]) return false;
@@ -31,18 +52,8 @@ function similarity(matrix: Mat4): boolean {
     (matrix[a] as number) * (matrix[b] as number) +
     (matrix[a + 1] as number) * (matrix[b + 1] as number) +
     (matrix[a + 2] as number) * (matrix[b + 2] as number);
-  const determinant =
-    (matrix[0] as number) *
-      ((matrix[5] as number) * (matrix[10] as number) -
-        (matrix[6] as number) * (matrix[9] as number)) -
-    (matrix[4] as number) *
-      ((matrix[1] as number) * (matrix[10] as number) -
-        (matrix[2] as number) * (matrix[9] as number)) +
-    (matrix[8] as number) *
-      ((matrix[1] as number) * (matrix[6] as number) -
-        (matrix[2] as number) * (matrix[5] as number));
   return (
-    determinant > 0 &&
+    det3(matrix) > 0 &&
     Math.abs(dot(0, 4)) < x * x * 1e-5 &&
     Math.abs(dot(0, 8)) < x * x * 1e-5 &&
     Math.abs(dot(4, 8)) < x * x * 1e-5
@@ -201,11 +212,7 @@ function installFollower(world: World): () => void {
           if (matrix === undefined) throw invalidPath('path matrix', 'A prepared path instance');
           for (let i = 0; i < 3; i++)
             sample.position[i] = (sample.position[i] as number) + (matrix[12 + i] as number);
-          if (
-            !Number.isFinite(sample.position[0]) ||
-            !Number.isFinite(sample.position[1]) ||
-            !Number.isFinite(sample.position[2])
-          )
+          if (!isFinite3(sample.position))
             throw invalidPath('world position', 'Finite Float32 transformed position');
           if ((columns.motion[index] as number) === PathMotion.desired) {
             world
@@ -221,36 +228,29 @@ function installFollower(world: World): () => void {
               if (parentEntity === null || parentEntity === undefined)
                 throw invalidPath('follower parent', 'Live nonnull parent');
               const parent = matrixFor(parentEntity);
-              // Inversion must not silently accept a singular parent.
-              const a = parent[0] as number,
-                b = parent[4] as number,
-                c = parent[8] as number;
-              const d = parent[1] as number,
-                e = parent[5] as number,
-                f = parent[9] as number;
-              const g = parent[2] as number,
-                h = parent[6] as number,
-                i = parent[10] as number;
-              const determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+              const determinant = det3(parent);
               if (!Number.isFinite(determinant) || determinant === 0)
                 throw invalidPath('follower parent', 'Invertible finite parent transform');
-              // The general inverse deliberately falls back to identity for
-              // small determinants. Affine point conversion must preserve
-              // valid small-scale parents and reject Float32 overflow.
-              const x = (sample.position[0] as number) - (parent[12] as number);
-              const y = (sample.position[1] as number) - (parent[13] as number);
-              const z = (sample.position[2] as number) - (parent[14] as number);
+              const [a, d, g, , b, e, h, , c, f, i, , tx, ty, tz] = parent as unknown as number[];
+              const x = (sample.position[0] as number) - (tx as number);
+              const y = (sample.position[1] as number) - (ty as number);
+              const z = (sample.position[2] as number) - (tz as number);
               sample.position[0] =
-                ((e * i - f * h) * x + (c * h - b * i) * y + (b * f - c * e) * z) / determinant;
+                (((e as number) * (i as number) - (f as number) * (h as number)) * x +
+                  ((c as number) * (h as number) - (b as number) * (i as number)) * y +
+                  ((b as number) * (f as number) - (c as number) * (e as number)) * z) /
+                determinant;
               sample.position[1] =
-                ((f * g - d * i) * x + (a * i - c * g) * y + (c * d - a * f) * z) / determinant;
+                (((f as number) * (g as number) - (d as number) * (i as number)) * x +
+                  ((a as number) * (i as number) - (c as number) * (g as number)) * y +
+                  ((c as number) * (d as number) - (a as number) * (f as number)) * z) /
+                determinant;
               sample.position[2] =
-                ((d * h - e * g) * x + (b * g - a * h) * y + (a * e - b * d) * z) / determinant;
-              if (
-                !Number.isFinite(sample.position[0]) ||
-                !Number.isFinite(sample.position[1]) ||
-                !Number.isFinite(sample.position[2])
-              )
+                (((d as number) * (h as number) - (e as number) * (g as number)) * x +
+                  ((b as number) * (g as number) - (a as number) * (h as number)) * y +
+                  ((a as number) * (e as number) - (b as number) * (d as number)) * z) /
+                determinant;
+              if (!isFinite3(sample.position))
                 throw invalidPath('follower parent', 'Finite Float32 parent-local position');
               if (columns.followTangent[index] === 1) {
                 if (!similarity(parent))

@@ -79,6 +79,8 @@ pub struct RecordedLayer {
     pub kind: RecordedLayerKind,
     /// Nesting depth of the layer.
     pub depth: usize,
+    /// Filtered copy of the parent that forms the first draw in this layer.
+    pub backdrop: Option<LayerBackdrop>,
     /// Tile-aligned bounding box of the layer.
     ///
     /// **IMPORTANT**: This field only indicates the bounding box of visible contents directly
@@ -123,6 +125,19 @@ pub struct LayerClip {
     pub bbox: RectU16,
 }
 
+/// Background capture in the parent coordinate space, clipped in the layer's space.
+#[derive(Debug)]
+pub struct LayerBackdrop {
+    /// Filter applied to the capture before drawing the foreground.
+    pub filter: FilterData,
+    /// Capture and compositing bounds in the parent coordinate space.
+    pub placement: FilterLayerPlacement,
+    /// Clip in the layer's drawing coordinate space.
+    pub clip: LayerClip,
+    /// Translation from the parent space to the layer's drawing space.
+    pub shift: (i32, i32),
+}
+
 /// Additional metadata for regular and filter layers.
 #[derive(Debug)]
 pub enum RecordedLayerKind {
@@ -145,6 +160,7 @@ impl RecordedLayer {
             nodes: SmallVec::new(),
             kind: RecordedLayerKind::Regular,
             depth,
+            backdrop: None,
             // Will be initialized once we call `pop_layer`.
             bbox: RectU16::ZERO,
         }
@@ -160,6 +176,7 @@ impl RecordedLayer {
                 placement: FilterLayerPlacement::EMPTY,
             },
             depth,
+            backdrop: None,
             // Will be initialized once we call `pop_layer`.
             bbox: RectU16::ZERO,
         }
@@ -182,6 +199,8 @@ pub struct CommandRecorder<D> {
     pub filter_layers: Vec<u32>,
     /// Whether the root is the target of a non-default blending operation.
     pub root_is_blend_target: bool,
+    /// Whether any recorded operation samples already drawn content.
+    pub has_backdrop_filter: bool,
     /// Maximum layer depth across the whole layer graph.
     pub max_layer_depth: usize,
     /// The largest dimensions of any recorded layer.
@@ -207,6 +226,7 @@ impl<D> Default for CommandRecorder<D> {
             layers: Vec::new(),
             filter_layers: Vec::new(),
             root_is_blend_target: false,
+            has_backdrop_filter: false,
             max_layer_depth: 0,
             largest_layer_size: None,
             largest_filter_layer_size: None,
@@ -249,6 +269,7 @@ impl<D> CommandRecorder<D> {
         self.layers.clear();
         self.filter_layers.clear();
         self.root_is_blend_target = false;
+        self.has_backdrop_filter = false;
         self.max_layer_depth = 0;
         self.largest_layer_size = None;
         self.largest_filter_layer_size = None;
@@ -266,6 +287,50 @@ impl<D> CommandRecorder<D> {
         }
 
         self.push_regular_layer(props);
+    }
+
+    /// Attach a backdrop to the open compositing layer.
+    pub fn set_layer_backdrop(
+        &mut self,
+        filter: FilterData,
+        viewport: RectU16,
+        clip: LayerClip,
+        shift: (i32, i32),
+    ) {
+        if clip.bbox.is_empty() {
+            return;
+        }
+        let bounds = clip.bbox.shift((-shift.0, -shift.1)).intersect(viewport);
+        if bounds.is_empty() {
+            return;
+        }
+
+        let placement = FilterLayerPlacement::backdrop(bounds, &filter, viewport);
+        let size = placement.pixmap_bbox().into();
+        self.largest_filter_layer_size = Some(
+            self.largest_filter_layer_size.map_or(size, |current| current.max(size)),
+        );
+        let open = self.layer_stack.last().expect("backdrop requires an open layer");
+        self.layers[open.id as usize].backdrop = Some(LayerBackdrop { filter, placement, clip, shift });
+        self.root_is_blend_target |= open.parent_layer.is_none();
+        self.has_backdrop_filter = true;
+        self.record_bbox(|| Some(bounds.shift(shift)));
+    }
+
+    /// Move the last recorded root draw to the start of the root paint order.
+    pub fn prepend_last_root_draw(&mut self) {
+        debug_assert!(self.active_layer.is_none());
+        let last = self.nodes.last_mut().expect("a root draw was just recorded");
+        debug_assert!(last.layer.is_none() && !last.draws.is_empty());
+        last.draws.end -= 1;
+        let draw = last.draws.end;
+        if last.draws.is_empty() {
+            self.nodes.pop();
+        }
+        self.nodes.insert(0, Node {
+            draws: draw..draw + 1,
+            layer: None,
+        });
     }
 
     fn push_regular_layer(&mut self, props: LayerProps) {

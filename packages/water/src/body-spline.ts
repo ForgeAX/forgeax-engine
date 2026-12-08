@@ -157,9 +157,8 @@ export function interpolateWaterSplineRotation(
 ): WaterQuat | undefined {
   if (!a.rotationQuat || !b.rotationQuat) return undefined;
   const first = quaternionSlerpShortest(a.rotationQuat, b.rotationQuat, t);
-  if (a.interpolationMode === 'linear' || !a.leaveRotationQuat || !b.arriveRotationQuat) {
+  if (a.interpolationMode === 'linear' || !a.leaveRotationQuat || !b.arriveRotationQuat)
     return quaternionNormalize(first);
-  }
   const second = quaternionSlerpFullPath(a.leaveRotationQuat, b.arriveRotationQuat, t);
   return quaternionNormalize(quaternionSlerpFullPath(first, second, 2 * t * (1 - t)));
 }
@@ -608,12 +607,11 @@ export function duplicateWaterSplinePointInSpline(
   if (
     spline.interpolationVersion === 'water-spline/2' &&
     spline.points.some((point) => !point.rotationQuat)
-  ) {
+  )
     return invalid(
       'water-spline/2 points with canonical rotation quaternions before duplication',
       spline.points.map((point) => point.inputKey),
     );
-  }
   return duplicateWaterSplinePoint(spline.points, index);
 }
 

@@ -10,15 +10,9 @@ type Bindings = Extract<
 interface Batch {
   readonly program: string;
   readonly passes: Compute[];
-  /** Owned resource names (read once each, as the original observation order). */
   readonly resources: string[];
-  /** Cleared once the batch is flushed; stale owner entries are then absent. */
   live: boolean;
 }
-// Coalescing is synchronous and non-reentrant. Resource tables persist across
-// calls and are overwritten in place (Map.clear/delete would release and regrow
-// their hash tables every frame); entries are validated by batch liveness or
-// group serial and the tables are dropped once they exceed a bounded size.
 const TABLE_LIMIT = 8192;
 const pendingScratch = new Map<string, Batch>();
 let ownerScratch = new Map<string, Batch>();
@@ -26,20 +20,12 @@ let copySources = new Map<string, number>();
 let copyDestinations = new Map<string, number>();
 let copyGroup = 0;
 
-/**
- * These programs are proven by the stock producer to have only private Player
- * storage and no data-interface/provider aliases. Keep every dispatch and its
- * original binding, while delaying independent work into one compute encoder.
- * Copies and unknown work remain barriers wherever they can observe that work.
- */
 export function coalesceVfxComputePasses(
   passes: readonly Pass[],
   privatePrograms: ReadonlySet<string>,
   bindings: (name: string) => Bindings | undefined,
 ): readonly Pass[] {
   if (privatePrograms.size === 0 || passes.length < 2) return passes;
-  // Copies only flush pending compute batches; without a private compute pass
-  // there is nothing to batch and the order is returned unchanged.
   if (!passes.some((pass) => pass.kind === 'compute' && privatePrograms.has(pass.program)))
     return passes;
   const output: Pass[] = [];
@@ -48,8 +34,6 @@ export function coalesceVfxComputePasses(
   try {
     return coalesceComputeInto(passes, privatePrograms, bindings, output, pending, resourceOwners);
   } finally {
-    // Every batch is flushed (dead) on success; an exception may leave live
-    // batches, so the pending table is dropped and owners are revalidated.
     for (const batch of pending.values()) {
       batch.live = false;
       batch.passes.length = 0;

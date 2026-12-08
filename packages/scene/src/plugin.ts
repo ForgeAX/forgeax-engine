@@ -1,10 +1,15 @@
-import type { Component, World } from '@forgeax/engine-ecs';
+import {
+  type Component,
+  defineSystem,
+  type EntityHandle,
+  type Query,
+  Update,
+  type World,
+} from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
-import { ChildOf } from './components/child-of';
-import { Children } from './components/children';
-import { Mobility } from './components/mobility';
-import { MorphWeights } from './components/morph-weights';
-import { Name } from './components/name';
+import { ChildOf, Children } from './components/children';
+import { Mobility, MobilityKindValue } from './components/mobility';
+import { MorphWeights, Name } from './components/name';
 import { GlobalTransform, Transform } from './components/transform';
 import {
   WaterBodyInstance,
@@ -16,9 +21,53 @@ import {
   WaterTerrainProvider,
   WaterZoneInstance,
 } from './components/water';
+import { emitMobilityDiagnostic } from './mobility-diagnostics';
 import { TransformInterpolation } from './presentation';
-import { registerMobilityStaticMoved } from './systems/mobility-static-moved';
 import { registerPropagateTransforms } from './systems/propagate-transforms';
+
+const STATIC_MOVED_QUERIES = new WeakMap<
+  World,
+  { readonly declared: Query; readonly moved: Query }
+>();
+
+function detectMobilityStaticMoved(world: World): void {
+  let queries = STATIC_MOVED_QUERIES.get(world);
+  if (queries === undefined) {
+    queries = {
+      declared: world.query({ with: [Transform], added: [Mobility] }).unwrap(),
+      moved: world.query({ read: [Mobility], with: [Transform], changed: [Transform] }).unwrap(),
+    };
+    STATIC_MOVED_QUERIES.set(world, queries);
+  }
+  const placed = new Set<number>();
+  for (const span of queries.declared.spans().unwrap()) {
+    for (let row = 0; row < span.length; row += 1) placed.add(span.entities[row] as number);
+  }
+  const violations: EntityHandle[] = [];
+  for (const span of queries.moved.spans().unwrap()) {
+    const kinds = span.get(Mobility).kind;
+    for (let row = 0; row < span.length; row += 1) {
+      if (kinds[row] !== MobilityKindValue.static) continue;
+      const entity = span.entities[row] as number;
+      if (!placed.has(entity)) violations.push(entity as EntityHandle);
+    }
+  }
+  for (const entity of violations)
+    emitMobilityDiagnostic(world, entity, { code: 'mobility-static-moved' });
+}
+
+function registerMobilityStaticMoved(world: World): () => void {
+  const systemToken1 = defineSystem({
+    name: 'mobilityStaticMoved',
+    queries: [],
+    fn: detectMobilityStaticMoved,
+  });
+  world.addSystem(Update, systemToken1).unwrap();
+  return () => {
+    world.removeSystem(Update, systemToken1);
+    STATIC_MOVED_QUERIES.delete(world);
+  };
+}
 
 const SCENE_COMPONENTS: readonly Component[] = [
   ChildOf,

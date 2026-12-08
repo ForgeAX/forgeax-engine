@@ -24,7 +24,7 @@ function sampleTypeFor(format: GPUTextureFormat): GPUTextureSampleType {
 }
 
 function invalid(expected: string, hint: string): Result<never, RhiError> {
-  return err(new RhiErrorClass({ code: 'rhi-descriptor-invalid', expected, hint }));
+  return err(RhiErrorClass.invalidDescriptor(expected, hint));
 }
 
 interface ImportedTextureMeta {
@@ -105,11 +105,10 @@ export function importExternalTexture(
 ): Result<ExternalTexture, RhiError> {
   if (!hasExternalTextureCapability(device)) {
     return err(
-      new RhiErrorClass({
-        code: 'feature-not-enabled',
-        expected: 'caps.externalTexture === true',
-        hint: 'bind a copied texture view in the same externalTexture slot instead',
-      }),
+      RhiErrorClass.featureNotEnabled(
+        'caps.externalTexture === true',
+        'bind a copied texture view in the same externalTexture slot instead',
+      ),
     );
   }
   try {

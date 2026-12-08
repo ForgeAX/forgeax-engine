@@ -12,7 +12,9 @@ import { projectedRows, type ReadAsset, RowProjection } from '../scene/row-proje
 import { recordContext } from '../world/view-record-context';
 import { CARD_LOOKUP_STRIDE } from './card-lookup';
 import { GLOBAL_CARD_CANDIDATE_STRIDE } from './global-card-lookup';
+import { createRayBuffer } from './global-sdf-buffers.js';
 import { packGlobalSdfQuerySettings } from './global-sdf-query';
+import { inspectRhiError, rayPreparationError } from './prepare-pipeline';
 import { PROBE_CARD_SUPPORT_STRIDE } from './probe-card-support';
 import { PROBE_ORIGIN_SUPPORT_STRIDE } from './probe-origin-support';
 import { createRasterProbePlacement } from './probe-placement';
@@ -193,16 +195,7 @@ export class RendererProbePlacement {
       generation: this.#publishedGeneration,
       submittedFrames: this.#submitted,
       seedCount: this.#count,
-      ...(this.#error === undefined
-        ? {}
-        : {
-            error: {
-              code: this.#error.code,
-              expected: this.#error.expected,
-              hint: this.#error.hint,
-              detail: this.#error.detail,
-            },
-          }),
+      ...(this.#error === undefined ? {} : { error: inspectRhiError(this.#error) }),
     };
   }
   disable(): void {
@@ -276,21 +269,13 @@ export class RendererProbePlacement {
         })
         .catch((cause: unknown) => {
           if (this.#disposed || this.#regionPending !== token) return;
-          this.#error =
-            cause instanceof RhiError
-              ? cause
-              : new RhiError({
-                  code: 'rhi-not-available',
-                  expected: 'a complete admitted retained field source for Global probe queries',
-                  hint: 'repair the named field/material source and retry its owned publication',
-                  detail: {
-                    error: {
-                      code: 'probe-global-preparation',
-                      message: cause instanceof Error ? cause.message : JSON.stringify(cause),
-                      ...(typeof cause === 'object' && cause !== null ? { detail: cause } : {}),
-                    },
-                  },
-                });
+          this.#error = rayPreparationError(
+            'a complete admitted retained field source for Global probe queries',
+            'repair the named field/material source and retry its owned publication',
+            'probe-global-preparation',
+            cause,
+            true,
+          );
           runtime.errorRegistry.fire(this.#error);
         })
         .finally(() => {
@@ -313,11 +298,10 @@ export class RendererProbePlacement {
     this.#materialContext = context;
     this.#unqualified.sync(projectedRows(scene));
     if (this.#unqualified.size > 0)
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: 'native lit Standard materials for every admitted placement row',
-        hint: 'publish the selected native Standard program and Surface; custom/unlit rows are not admitted',
-      });
+      throw RhiError.unavailable(
+        'native lit Standard materials for every admitted placement row',
+        'publish the selected native Standard program and Surface; custom/unlit rows are not admitted',
+      );
   }
 
   prepare(input: {
@@ -410,11 +394,10 @@ export class RendererProbePlacement {
         );
         const compile = runtime.createShaderModule;
         if (source === undefined || compile === undefined)
-          throw new RhiError({
-            code: 'rhi-not-available',
-            expected: 'one published raster placement kernel',
-            hint: 'publish the ordinary Standard shader closure before enabling placement',
-          });
+          throw RhiError.unavailable(
+            'one published raster placement kernel',
+            'publish the ordinary Standard shader closure before enabling placement',
+          );
         this.#pending = true;
         void compile(device, { label: 'probe-placement.kernel', code: source })
           .then((module) => {
@@ -426,17 +409,16 @@ export class RendererProbePlacement {
             this.#error =
               cause instanceof RhiError
                 ? cause
-                : new RhiError({
-                    code: 'webgpu-runtime-error',
-                    expected: 'supported raster placement preparation',
-                    hint: 'inspect the producer cause before retrying placement',
-                    detail: {
+                : RhiError.runtimeFailure(
+                    'supported raster placement preparation',
+                    'inspect the producer cause before retrying placement',
+                    {
                       error: {
                         code: 'probe-placement-preparation',
                         message: cause instanceof Error ? cause.message : String(cause),
                       },
                     },
-                  });
+                  );
             runtime.errorRegistry.fire(this.#error);
           })
           .finally(() => {
@@ -447,19 +429,11 @@ export class RendererProbePlacement {
     }
     if (records.byteLength === 0 || (globalProfile !== undefined && region === undefined))
       return undefined;
-    const buffer = (label: string, data: ArrayBufferView, usage = 128 | 12): Buffer => {
-      const result = device.createBuffer({ label, size: data.byteLength, usage }).unwrap();
-      try {
-        device.queue.writeBuffer(result, 0, data).unwrap();
-      } catch (cause) {
-        device.destroyBuffer(result);
-        throw cause;
-      }
-      return result;
-    };
+    const buffer = (label: string, data: ArrayBufferView | number, usage = 128 | 12) =>
+      createRayBuffer(device, label, data, usage).unwrap();
     if (this.#pair === undefined) {
       const owned: Buffer[] = [];
-      const create = (label: string, data: ArrayBufferView, usage = 128 | 12): Buffer => {
+      const create = (label: string, data: ArrayBufferView | number, usage = 128 | 12): Buffer => {
         const value = buffer(label, data, usage);
         owned.push(value);
         return value;
@@ -477,37 +451,28 @@ export class RendererProbePlacement {
         let global: Pair['global'];
         if (globalProfile !== undefined) {
           const rayCount = seeds.length * globalProfile.rayResolution ** 2;
-          const makePair = (name: string, data: ArrayBufferView) =>
+          const makePair = (name: string, data: ArrayBufferView | number) =>
             [
               create(`probe-global.${name}-a`, data),
               create(`probe-global.${name}-b`, data),
             ] as const;
           global = {
-            rays: makePair('rays', new Uint8Array(rayCount * 48)),
+            rays: makePair('rays', rayCount * 48),
             ...(globalProfile.cards === undefined
               ? {}
               : {
                   cards: {
                     candidates: makePair(
                       'card-candidates',
-                      new Uint8Array(rayCount * GLOBAL_CARD_CANDIDATE_STRIDE),
+                      rayCount * GLOBAL_CARD_CANDIDATE_STRIDE,
                     ),
-                    samples: makePair(
-                      'card-samples',
-                      new Uint8Array(rayCount * 4 * CARD_LOOKUP_STRIDE),
-                    ),
-                    diagnostics: makePair(
-                      'card-support',
-                      new Uint8Array(rayCount * PROBE_CARD_SUPPORT_STRIDE),
-                    ),
+                    samples: makePair('card-samples', rayCount * 4 * CARD_LOOKUP_STRIDE),
+                    diagnostics: makePair('card-support', rayCount * PROBE_CARD_SUPPORT_STRIDE),
                   },
                 }),
             hits: makePair('hits', new Uint32Array(rayCount * 16).fill(0xffffffff)),
             emission: makePair('emission', new Uint32Array(seeds.length * 4).fill(0xffffffff)),
-            diagnostics: makePair(
-              'origin-support',
-              new Uint8Array(seeds.length * PROBE_ORIGIN_SUPPORT_STRIDE),
-            ),
+            diagnostics: makePair('origin-support', seeds.length * PROBE_ORIGIN_SUPPORT_STRIDE),
             raySettings: create(
               'probe-global.ray-settings',
               new Float32Array([globalProfile.tMax, 0, 0, 0]),
@@ -525,10 +490,10 @@ export class RendererProbePlacement {
           create('probe-placement.state-a', state),
           create('probe-placement.state-b', state),
         ] as const;
-        const diagnostic = new Uint32Array(seeds.length * 4);
+        const diagnosticBytes = seeds.length * 16;
         const diagnostics = [
-          create('probe-placement.status-a', diagnostic),
-          create('probe-placement.status-b', diagnostic),
+          create('probe-placement.status-a', diagnosticBytes),
+          create('probe-placement.status-b', diagnosticBytes),
         ] as const;
         this.#pair = {
           probes,
@@ -573,6 +538,16 @@ export class RendererProbePlacement {
     const expectedEncoding =
       (region === undefined ? 1 : 1 | 4 | 8 | 16 | (composeRequired ? 2 : 0)) |
       (cardRegion === undefined ? 0 : 64 | 128 | 256 | (captureSlice !== undefined ? 32 : 0));
+    const mark =
+      <Args extends readonly unknown[], R extends { readonly ok: boolean }>(
+        bit: number,
+        fn: (...args: Args) => R,
+      ) =>
+      (...args: Args): R => {
+        const result = fn(...args);
+        if (result.ok) encoded |= bit;
+        return result;
+      };
     const global: PreparedProbeGlobal | undefined =
       region === undefined || pair.global === undefined || globalProfile === undefined
         ? undefined
@@ -603,11 +578,7 @@ export class RendererProbePlacement {
                       if (result.ok) encoded |= args[3] === 'selectCandidates' ? 64 : 128;
                       return result;
                     },
-                    support: (...args) => {
-                      const result = cardRegion.support(...args);
-                      if (result.ok) encoded |= 256;
-                      return result;
-                    },
+                    support: mark(256, cardRegion.support),
                   },
                 }),
             composeRequired,
@@ -619,26 +590,10 @@ export class RendererProbePlacement {
             diagnostics: pair.global.diagnostics[candidate],
             raySettings: pair.global.raySettings,
             querySettings: pair.global.querySettings,
-            compose: (...args) => {
-              const result = region.compose(...args);
-              if (result.ok) encoded |= 2;
-              return result;
-            },
-            emit: (...args) => {
-              const result = region.rays(...args);
-              if (result.ok) encoded |= 4;
-              return result;
-            },
-            query: (...args) => {
-              const result = region.query(...args);
-              if (result.ok) encoded |= 8;
-              return result;
-            },
-            support: (...args) => {
-              const result = region.support(...args);
-              if (result.ok) encoded |= 16;
-              return result;
-            },
+            compose: mark(2, region.compose),
+            emit: mark(4, region.rays),
+            query: mark(8, region.query),
+            support: mark(16, region.support),
           };
     const kernel = this.#kernel;
     return {
@@ -646,11 +601,7 @@ export class RendererProbePlacement {
       generation,
       count: seeds.length,
       recordBytes: records.byteLength,
-      record: (...args) => {
-        const result = kernel.record(...args);
-        if (result.ok) encoded |= 1;
-        return result;
-      },
+      record: mark(1, kernel.record),
       probes: pair.probes,
       accepted: pair.states[pair.accepted],
       candidate: pair.states[candidate],

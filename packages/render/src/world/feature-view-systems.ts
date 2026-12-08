@@ -1,6 +1,5 @@
 import {
   beginScheduleWork,
-  defineSystem,
   type EntityHandle,
   hasScheduleRunObservers,
   type World,
@@ -17,6 +16,7 @@ import {
   type RenderFeatureInputUnavailableReason,
 } from '../errors/render';
 import type { RenderFeatureFrameInput, RenderFeatureHost } from '../features/host';
+import { MOTION_BLUR_FEATURE_IDENTITY } from '../features/motion-blur/motion-blur-execution';
 import type { MotionBlurFeatureInput } from '../features/motion-blur/motion-blur-feature';
 import { planMotionBlurFrame } from '../features/motion-blur/motion-blur-runtime';
 import { createPreparedResolver } from '../features/prepared-resolver';
@@ -68,6 +68,7 @@ import {
   standardSurfaceProducerPath,
 } from '../temporal/standard-scene-data-admission';
 import { captureWaterFluidFoamMaterials } from '../water/fluid-foam';
+import { fixedGerstnerSurfaceBodyKeys } from '../water/surface-source';
 import {
   RENDER_FEATURE_VIEWS_SYSTEM,
   RENDER_MOTION_BLUR_PLAN_SYSTEM,
@@ -84,7 +85,14 @@ import { ViewRecorder } from './render-views';
 import { RenderPrepare, renderSubmission, renderWorldFor } from './render-world';
 import { RenderSceneDelta } from './scene-systems';
 import { viewStandardLightingOf } from './standard-lighting-systems';
-import { readViewField, requireViewField } from './view-field';
+import {
+  addSimpleSystem,
+  addViewEachSystem,
+  attachViewStates,
+  type PendingViewStates,
+  readViewField,
+  requireViewState,
+} from './view-field';
 import {
   type StagedViewInputs,
   stagedViewInputs,
@@ -92,7 +100,7 @@ import {
   type ViewFrameState,
 } from './view-frame-systems';
 import { recordContext } from './view-record-context';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 import { viewTopologyOf } from './view-topology-systems';
 
 /** A view's motion blur plan, or the unexpected cause its recording rethrows. */
@@ -272,6 +280,7 @@ function prepareFeatureFrameInput(
     camera,
     cloudLayer,
     materials.hasWater || frameState.candidatePipelinePreparations?.materials.hasWater === true,
+    profile,
   );
   const gi = viewDiffuseGiOf(world, entity);
   const extent = gi?.ok === true ? gi.value.renderExtent : undefined;
@@ -445,6 +454,13 @@ function planViewMotionBlur(
   if (staged.result?.ok !== true) return undefined;
   const view = stagedViewInputs(world, staged);
   const camera = view.cameras[0];
+  if (
+    camera?.motionBlur === undefined ||
+    recordContext(internals).featureHost?.features.some(
+      (feature) => feature.identity === MOTION_BLUR_FEATURE_IDENTITY,
+    ) !== true
+  )
+    return undefined;
   const cameraScope = view.source as RenderResourceScope;
   const opts = staged.opts;
   const environment = view.frame.environment;
@@ -496,6 +512,7 @@ function featureFrameInput(
   const beginProfileWork = hasScheduleRunObservers(profileWorld)
     ? (work: string) => beginScheduleWork(profileWorld, work)
     : undefined;
+  let surfaceBodyKeys: ReadonlySet<string> | undefined;
   return {
     ...(beginProfileWork === undefined ? {} : { beginProfileWork }),
     identity,
@@ -589,7 +606,12 @@ function featureFrameInput(
       : { materialShaderBindingContract: internals.getMaterialShaderBindingContract }),
     createPreparedGraphicsResolver: (input) =>
       createPreparedResolver(
-        { ...preparedResolver, leanLighting },
+        {
+          ...preparedResolver,
+          leanLighting,
+          waterSurfaceBodyKeys: () =>
+            (surfaceBodyKeys ??= fixedGerstnerSurfaceBodyKeys(frame.renderables, identity)),
+        },
         input,
         source as RenderResourceScope,
       ),
@@ -635,84 +657,50 @@ function guardedMotionBlur(plan: () => MotionBlurFeatureInput | undefined): View
  * plans each prepared view's motion blur. A failure is stored, never thrown.
  */
 export function registerFeatureViewsSystem(world: World): void {
-  const systemToken1 = defineSystem({
-    sets: [RenderFeatureViewsOrder],
-    commands: 'none',
+  const viewsToken = addSimpleSystem(world, RenderPrepare, {
+    set: RenderFeatureViewsOrder,
     name: RENDER_FEATURE_VIEWS_SYSTEM,
     after: [RenderStandardLightingOrder, RenderViewTopologyOrder, ViewDiffuseGiOrder],
     queries: [{ read: [ViewRecorder, ViewFrame], optional: [ViewFeatureInput] }],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
-      const first: { entity: EntityHandle; state: ViewFeatureInputState }[] = [];
-
+    fn: (w, [rows]) => {
+      const frame = renderSubmission(w).frame;
+      let first: PendingViewStates<ViewFeatureInputState> | undefined;
       rows.forEach((row) => {
         const entity = row.entity;
-
-        const staged = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
+        const staged = requireViewState<ViewFrameState>(w, entity, ViewFrame);
         if (staged.frame !== frame) return;
         const outcome = guardedFeatureInput(() =>
-          deriveViewFeatureInput(
-            world,
-            entity,
-            staged,
-            ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
-          ),
+          deriveViewFeatureInput(w, entity, staged, requireViewOwner(w, entity)),
         );
-        const stored = readViewField(world, entity, ViewFeatureInput, 'state');
+        const stored = readViewField(w, entity, ViewFeatureInput, 'state');
         if (stored === undefined) {
-          first.push({ entity: entity, state: { frame, outcome, motionBlur: undefined } });
+          first ??= [];
+          first.push({ entity, state: { frame, outcome, motionBlur: undefined } });
           return;
         }
-        const state = world.resolveUniqueRef<ViewFeatureInputState>(stored).unwrap();
+        const state = w.resolveUniqueRef<ViewFeatureInputState>(stored).unwrap();
         state.frame = frame;
         state.outcome = outcome;
       });
-      // A view's first input attaches its component after the iteration.
-      for (const { entity, state } of first)
-        world
-          .addComponent(entity, {
-            component: ViewFeatureInput,
-            data: { state: world.allocUniqueRef('ViewFeatureInput', state) },
-          })
-          .unwrap();
+      attachViewStates(w, ViewFeatureInput, first);
     },
   });
-  world.addSystem(RenderPrepare, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    sets: [RenderMotionBlurPlanOrder],
-    commands: 'none',
+  addViewEachSystem(world, RenderPrepare, {
+    set: RenderMotionBlurPlanOrder,
     name: RENDER_MOTION_BLUR_PLAN_SYSTEM,
-    after: [systemToken1],
-    queries: [{ read: [ViewRecorder, ViewFrame, ViewFeatureInput] }],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
-
-      rows.forEach((row) => {
-        const entity = row.entity;
-
-        const state = world
-          .resolveUniqueRef<ViewFeatureInputState>(
-            requireViewField(world, entity, ViewFeatureInput, 'state'),
-          )
-          .unwrap();
-        if (state.frame !== frame || state.outcome.kind !== 'prepared') return;
-        if (state.outcome.value.input === undefined) return;
-        const staged = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
-        const planned = guardedMotionBlur(() =>
-          planViewMotionBlur(
-            world,
-            staged,
-            ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
-          ),
-        );
-        if (planned.kind === 'failed') state.outcome = planned;
-        else state.motionBlur = { frame, input: planned.input };
-      });
+    after: viewsToken ? [viewsToken] : [RenderFeatureViewsOrder],
+    read: [ViewRecorder, ViewFrame, ViewFeatureInput],
+    each: (w, entity) => {
+      const frame = renderSubmission(w).frame;
+      const state = requireViewState<ViewFeatureInputState>(w, entity, ViewFeatureInput);
+      if (state.frame !== frame || state.outcome.kind !== 'prepared') return;
+      if (state.outcome.value.input === undefined) return;
+      const staged = requireViewState<ViewFrameState>(w, entity, ViewFrame);
+      const planned = guardedMotionBlur(() =>
+        planViewMotionBlur(w, staged, requireViewOwner(w, entity)),
+      );
+      if (planned.kind === 'failed') state.outcome = planned;
+      else state.motionBlur = { frame, input: planned.input };
     },
   });
-  world.addSystem(RenderPrepare, systemToken2).unwrap();
 }

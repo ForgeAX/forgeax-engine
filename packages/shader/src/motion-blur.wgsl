@@ -144,10 +144,21 @@ fn selectNeighbourMotion(
   var secondary = vec2<f32>(0.0);
   var secondaryLength = 0.0;
   // The derived lattice expands with the authored support but keeps a fixed
-  // 32-probe upper bound. A candidate is metadata-only until its decoded
+  // shell count. A candidate is metadata-only until its decoded
   // source velocity proves that it covers this receiver.
-  for (var index = 0u; index < RASTER_CANDIDATE_COUNT; index += 1u) {
-    let offset = rasterCandidateOffset(index, maxRadiusPixels);
+  // With a large authored radius the first shell can be several pixels away.
+  // Check the immediate four neighbors as well so a thin moving silhouette
+  // can supply a direction in the gap between the center and the first shell.
+  let adjacent = select(0u, 4u, maxRadiusPixels > 6.0);
+  for (var index = 0u; index < RASTER_CANDIDATE_COUNT + adjacent; index += 1u) {
+    var offset: vec2<f32>;
+    if (index < RASTER_CANDIDATE_COUNT) {
+      offset = rasterCandidateOffset(index, maxRadiusPixels);
+    } else {
+      let axis = index - RASTER_CANDIDATE_COUNT;
+      let direction = select(1.0, -1.0, (axis & 2u) != 0u);
+      offset = select(vec2<f32>(direction, 0.0), vec2<f32>(0.0, direction), (axis & 1u) != 0u);
+    }
     let candidatePixel = pixel + vec2<i32>(round(offset));
     if (!pixelInBounds(candidatePixel, colorDimensions)) { continue; }
     let candidate = temporalAt(candidatePixel, colorDimensions, temporalDimensions);

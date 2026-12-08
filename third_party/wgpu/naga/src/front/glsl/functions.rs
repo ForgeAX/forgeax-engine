@@ -521,6 +521,17 @@ impl Frontend {
         raw_args: &[Handle<HirExpr>],
         meta: Span,
     ) -> Result<Option<Handle<Expression>>> {
+        // GLSL ES 1.00 names each lookup by the sampler's shape; later versions overload.
+        let name = match (self.webgl.is_some(), name.as_str()) {
+            (true, "texture2D" | "textureCube" | "texture3D") => "texture".into(),
+            (true, "texture2DProj") => "textureProj".into(),
+            (true, "texture2DLod" | "texture2DLodEXT" | "textureCubeLod" | "textureCubeLodEXT") => {
+                "textureLod".into()
+            }
+            (true, "texture2DProjLod" | "texture2DProjLodEXT") => "textureProjLod".into(),
+            (true, "texture2DGradEXT" | "textureCubeGradEXT") => "textureGrad".into(),
+            _ => name,
+        };
         // Grow the typifier to be able to index it later without needing
         // to hold the context mutably
         for &(expr, span) in args.iter() {
@@ -813,7 +824,48 @@ impl Frontend {
                 ctx.implicit_conversion(&mut handle, meta, scalar)?;
             }
 
-            arguments.push(handle)
+            arguments.push(handle);
+
+            // A WebGL sampler argument carries its sampler into the callee.
+            if ctx.webgl
+                && matches!(kind, FunctionKind::Call(_))
+                && matches!(ctx.module.types[*parameter].inner, TypeInner::Image { .. })
+            {
+                let sampler = ctx.samplers.get(&handle).copied().ok_or_else(|| Error {
+                    kind: ErrorKind::SemanticError(
+                        "a sampler argument must name a sampler uniform or parameter".into(),
+                    ),
+                    meta,
+                })?;
+                // A callee samples its parameter as an ordinary texture: a
+                // reversed depth, loaded rather than sampled, cannot be one.
+                let (flipped, reversed) = match (self.webgl.as_ref(), &ctx.expressions[handle]) {
+                    (Some(state), &Expression::GlobalVariable(global)) => (
+                        state.flipped.contains(&global),
+                        state.reversed_depth.contains(&global),
+                    ),
+                    _ => (false, false),
+                };
+                if reversed {
+                    self.errors.push(Error {
+                        kind: ErrorKind::SemanticError(
+                            "a sampler over a reversed depth cannot be passed to a function".into(),
+                        ),
+                        meta,
+                    });
+                }
+                arguments.push(sampler);
+                if super::context::webgl_flippable(&ctx.module.types[*parameter].inner) {
+                    // The callee flips its lookups when the caller's image is flipped.
+                    let flag = match ctx.webgl_flips.get(&handle).copied() {
+                        Some(flag) => flag,
+                        None => {
+                            ctx.add_expression(Expression::Literal(Literal::Bool(flipped)), meta)?
+                        }
+                    };
+                    arguments.push(flag);
+                }
+            }
         }
 
         match kind {
@@ -1268,7 +1320,50 @@ impl Frontend {
                     ctx.body
                         .push(Statement::Store { pointer, value }, Default::default());
                 },
-            )?
+            )?;
+
+            // WebGL window coordinates rise from the bottom row of the target.
+            let height = self.webgl.as_ref().and_then(|state| {
+                matches!(
+                    arg.binding,
+                    crate::Binding::BuiltIn(crate::BuiltIn::Position { .. })
+                )
+                .then_some((state.block?, state.frag_coord_height?))
+            });
+            if let Some((block, index)) = height {
+                let append = |ctx: &mut Context, expression| {
+                    let handle = ctx.expressions.append(expression, Default::default());
+                    ctx.local_expression_kind_tracker
+                        .insert(handle, crate::proc::ExpressionKind::Runtime);
+                    handle
+                };
+                let block = append(&mut ctx, Expression::GlobalVariable(block));
+                let start = ctx.expressions.len();
+                let height = append(&mut ctx, Expression::AccessIndex { base: block, index });
+                let height = append(&mut ctx, Expression::Load { pointer: height });
+                let y = append(
+                    &mut ctx,
+                    Expression::AccessIndex {
+                        base: pointer,
+                        index: 1,
+                    },
+                );
+                let top_down = append(&mut ctx, Expression::Load { pointer: y });
+                let value = append(
+                    &mut ctx,
+                    Expression::Binary {
+                        op: crate::BinaryOperator::Subtract,
+                        left: height,
+                        right: top_down,
+                    },
+                );
+                ctx.body.push(
+                    Statement::Emit(ctx.expressions.range_from(start)),
+                    Default::default(),
+                );
+                ctx.body
+                    .push(Statement::Store { pointer: y, value }, Default::default());
+            }
         }
 
         ctx.body.extend_block(global_init_body);
@@ -1281,6 +1376,12 @@ impl Frontend {
             },
             Default::default(),
         );
+
+        let host = self.webgl.as_ref().and_then(|state| match self.meta.stage {
+            crate::ShaderStage::Vertex => state.options.vertex_function.clone(),
+            crate::ShaderStage::Fragment => state.options.fragment_function.clone(),
+            _ => None,
+        });
 
         let mut span = 0;
         let mut members = Vec::new();
@@ -1332,7 +1433,7 @@ impl Frontend {
         let (ty, value) = if !components.is_empty() {
             let ty = ctx.module.types.insert(
                 Type {
-                    name: None,
+                    name: host.as_ref().map(|name| format!("{name}Output")),
                     inner: TypeInner::Struct { members, span },
                 },
                 Default::default(),
@@ -1360,6 +1461,28 @@ impl Frontend {
         let Context {
             body, expressions, ..
         } = ctx;
+
+        // A host that owns the vertex entry point calls the stage as a function.
+        if let Some(name) = host {
+            ctx.module.functions.append(
+                Function {
+                    name: Some(name),
+                    arguments: arguments
+                        .into_iter()
+                        .map(|argument| FunctionArgument {
+                            binding: None,
+                            ..argument
+                        })
+                        .collect(),
+                    expressions,
+                    body,
+                    result: ty.map(|ty| FunctionResult { ty, binding: None }),
+                    ..Default::default()
+                },
+                Default::default(),
+            );
+            return Ok(());
+        }
 
         ctx.module.entry_points.push(EntryPoint {
             name: "main".to_string(),

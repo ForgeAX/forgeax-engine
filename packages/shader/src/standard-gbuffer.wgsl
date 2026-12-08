@@ -12,6 +12,37 @@ const STANDARD_GBUFFER_SCREEN_TRACE_BACKFACE_DIFFUSE_BIT : u32 = 0x00020000u;
 const STANDARD_GBUFFER_SCREEN_TRACE_MASK : u32 =
   STANDARD_GBUFFER_SCREEN_TRACE_CLASSIFIED_BIT | STANDARD_GBUFFER_SCREEN_TRACE_BACKFACE_DIFFUSE_BIT;
 
+// Diffuse transmission (Unreal Two-Sided Foliage): the full layout stores the
+// factor in normal_roughness.y bits 24..31 and the tint in the custom-data
+// word (lighting_context.y) with a zero subsurface weight byte, so subsurface
+// readers never see it. A subsurface profile or the ordinary Subsurface
+// shading model (STANDARD_GBUFFER_SUBSURFACE_BIT) owns that word and wins.
+const STANDARD_GBUFFER_DIFFUSE_TRANSMISSION_SHIFT : u32 = 24u;
+const STANDARD_GBUFFER_DIFFUSE_TRANSMISSION_MASK : u32 = 0xff000000u;
+
+// Tint RGB use the reflectance square-root code; alpha carries the factor in
+// the compact custom data and stays zero in the full layout.
+fn encodeStandardDiffuseTransmission(transmission : vec4<f32>, factorByte : bool) -> u32 {
+  let value = clamp(transmission, vec4<f32>(0.0), vec4<f32>(1.0));
+  return pack4x8unorm(vec4<f32>(sqrt(value.rgb), select(0.0, value.a, factorByte)));
+}
+
+// Tint RGB and factor A, or zero when the pixel carries no transmission.
+fn decodeStandardDiffuseTransmission(normalY : u32, customData : u32) -> vec4<f32> {
+  let factor = f32(normalY >> STANDARD_GBUFFER_DIFFUSE_TRANSMISSION_SHIFT) / 255.0;
+  if (factor <= 0.0 || (normalY & STANDARD_GBUFFER_SUBSURFACE_BIT) != 0u || standardSubsurfaceActive(customData)) {
+    return vec4<f32>(0.0);
+  }
+  let tint = unpack4x8unorm(customData).rgb;
+  return vec4<f32>(tint * tint, factor);
+}
+
+fn decodeCompactDiffuseTransmission(material : u32, customData : u32) -> vec4<f32> {
+  if (((material >> 24u) & 15u) != COMPACT_TWO_SIDED_FOLIAGE) { return vec4<f32>(0.0); }
+  let value = unpack4x8unorm(customData);
+  return vec4<f32>(value.rgb * value.rgb, value.a);
+}
+
 fn encodeStandardGBufferNormal(normal : vec3<f32>, roughness : f32, occlusion : f32, directDfg : bool) -> vec2<u32> {
   let xyz = vec3<u32>(round(clamp(normalize(normal) * 0.5 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0));
   let scalars = vec2<u32>(round(clamp(vec2<f32>(roughness, occlusion), vec2<f32>(0.0), vec2<f32>(1.0)) * 255.0));
@@ -148,19 +179,62 @@ fn projectDeferredReceiverChannels(raw : u32, mapping : u32) -> u32 {
 // UE 5.8.1 desktop legacy Default Lit with dynamic lighting and no velocity MRT.
 // R32Uint retains the logical channel widths without increasing WebGPU MRT cost.
 const COMPACT_DEFAULT_LIT : u32 = 1u;
+const COMPACT_SUBSURFACE : u32 = 2u;
+const STANDARD_GBUFFER_SUBSURFACE_BIT : u32 = 1u << 18u;
+const COMPACT_PREINTEGRATED_SKIN : u32 = 3u;
+const STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT : u32 = 1u << 19u;
 const COMPACT_SUBSURFACE_PROFILE : u32 = 5u;
 const COMPACT_TWO_SIDED_FOLIAGE : u32 = 6u;
+const COMPACT_SINGLE_LAYER_WATER : u32 = 10u;
+const COMPACT_WATER_FLAG_REFLECTIONS : u32 = 1u;
+const COMPACT_WATER_FLAG_SSR : u32 = 2u;
+const STANDARD_GBUFFER_SINGLE_LAYER_WATER_BIT : u32 = 1u << 20u;
+const STANDARD_GBUFFER_WATER_REFLECTIONS_BIT : u32 = 1u << 21u;
+const STANDARD_GBUFFER_WATER_SSR_BIT : u32 = 1u << 22u;
 const COMPACT_SKIP_PRECOMPUTED_SHADOW : u32 = 32u;
 const COMPACT_SKIP_VELOCITY : u32 = 128u;
 
 fn encodeCompactGBuffer(normal : vec3<f32>, metallic : f32, dielectricF0 : f32,
-  roughness : f32, baseColor : vec3<f32>, ao : f32, hasCustomData : bool, hasBackfaceDiffuse : bool, objectFlags : u32) -> vec3<u32> {
+  roughness : f32, baseColor : vec3<f32>, ao : f32, model : u32, objectFlags : u32) -> vec3<u32> {
   let a = (encodeStandardGBufferNormal(normal, 0.0, 0.0, false).x & 0x3fffffffu) | (objectFlags << 30u);
-  let litModel = select(COMPACT_DEFAULT_LIT, COMPACT_TWO_SIDED_FOLIAGE, hasBackfaceDiffuse);
-  let model = select(litModel, COMPACT_SUBSURFACE_PROFILE, hasCustomData);
   let modelAndMask = model | COMPACT_SKIP_PRECOMPUTED_SHADOW | COMPACT_SKIP_VELOCITY;
   let b = pack4x8unorm(vec4<f32>(metallic, dielectricF0 / 0.08, roughness, f32(modelAndMask) / 255.0));
   return vec3<u32>(a, b, encodeCompactBaseColor(baseColor, ao));
+}
+
+// UE 5.8 SingleLayerWater ShadingModel ID 10 in Compact GBuffer A + B.
+// GBuffer A bits 30..31 carry reflection/SSR admission flags; GBuffer B byte 0 carries coverage.
+fn encodeCompactWaterGBuffer(normal : vec3<f32>, coverage : f32, dielectricF0 : f32,
+  roughness : f32, waterFlags : u32) -> vec2<u32> {
+  let a = (encodeStandardGBufferNormal(normal, 0.0, 0.0, false).x & 0x3fffffffu) | ((waterFlags & 3u) << 30u);
+  let modelAndMask = COMPACT_SINGLE_LAYER_WATER | COMPACT_SKIP_PRECOMPUTED_SHADOW | COMPACT_SKIP_VELOCITY;
+  let b = pack4x8unorm(vec4<f32>(
+    clamp(coverage, 0.0, 1.0),
+    clamp(dielectricF0 / 0.08, 0.0, 1.0),
+    clamp(roughness, 0.0, 1.0),
+    f32(modelAndMask) / 255.0,
+  ));
+  return vec2<u32>(a, b);
+}
+
+fn compactGBufferSingleLayerWater(word : u32) -> bool {
+  return ((word >> 24u) & 15u) == COMPACT_SINGLE_LAYER_WATER;
+}
+
+fn encodeFullWaterGBufferNormal(normal : vec3<f32>, roughness : f32, coverage : f32, waterFlags : u32) -> vec2<u32> {
+  let base = encodeStandardGBufferNormal(normal, roughness, coverage, false);
+  let flagBits = STANDARD_GBUFFER_SINGLE_LAYER_WATER_BIT
+    | select(0u, STANDARD_GBUFFER_WATER_REFLECTIONS_BIT, (waterFlags & COMPACT_WATER_FLAG_REFLECTIONS) != 0u)
+    | select(0u, STANDARD_GBUFFER_WATER_SSR_BIT, (waterFlags & COMPACT_WATER_FLAG_SSR) != 0u);
+  return vec2<u32>(base.x, base.y | flagBits);
+}
+
+fn encodeFullWaterGBufferSpecular(dielectricF0 : f32, coverage : f32) -> u32 {
+  return pack4x8unorm(vec4<f32>(clamp(dielectricF0 / 0.08, 0.0, 1.0), 0.0, 0.0, clamp(coverage, 0.0, 1.0)));
+}
+
+fn fullGBufferSingleLayerWater(packed : vec2<u32>) -> bool {
+  return (packed.y & STANDARD_GBUFFER_SINGLE_LAYER_WATER_BIT) != 0u;
 }
 
 fn encodeCompactBaseColor(baseColor : vec3<f32>, ao : f32) -> u32 {
@@ -172,10 +246,26 @@ fn encodeCompactBaseColor(baseColor : vec3<f32>, ao : f32) -> u32 {
 
 fn compactGBufferLit(word : u32) -> bool {
   let model = (word >> 24u) & 15u;
-  return model == COMPACT_DEFAULT_LIT || model == COMPACT_SUBSURFACE_PROFILE || model == COMPACT_TWO_SIDED_FOLIAGE;
+  return model == COMPACT_DEFAULT_LIT || model == COMPACT_SUBSURFACE || model == COMPACT_PREINTEGRATED_SKIN || model == COMPACT_SUBSURFACE_PROFILE || model == COMPACT_TWO_SIDED_FOLIAGE;
 }
 
-fn compactGBufferSubsurface(word : u32) -> bool {
+fn compactGBufferTwoSidedFoliage(word : u32) -> bool {
+  return ((word >> 24u) & 15u) == COMPACT_TWO_SIDED_FOLIAGE;
+}
+
+fn compactGBufferPreintegratedSkin(word : u32) -> bool {
+  return ((word >> 24u) & 15u) == COMPACT_PREINTEGRATED_SKIN;
+}
+
+fn compactGBufferColoredSubsurface(word : u32) -> bool {
+  return ((word >> 24u) & 15u) == COMPACT_SUBSURFACE || compactGBufferPreintegratedSkin(word);
+}
+
+fn encodeSubsurfaceMaterial(color : vec3<f32>, opacity : f32) -> u32 {
+  return pack4x8unorm(vec4f(sqrt(saturate(color)), saturate(opacity)));
+}
+
+fn compactGBufferSubsurfaceProfile(word : u32) -> bool {
   return ((word >> 24u) & 15u) == COMPACT_SUBSURFACE_PROFILE;
 }
 

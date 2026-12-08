@@ -10,71 +10,59 @@ import {
   compileShaderProgram,
   compileShaderWithComposition,
 } from './compile.js';
-import { freezeSnapshot } from './frozen.js';
+import { freezeCompilerValue } from './frozen.js';
 import { canonicalizePortableWgsl } from './wgsl-compat.js';
 
 let nextCompilerInstance = 0;
+
+function createLengthHasher() {
+  const hash = createHash('sha256');
+  let bytes = 0;
+  return {
+    append(text: string): void {
+      const length = Buffer.byteLength(text);
+      bytes += length;
+      hash.update(`${length}:`).update(text);
+    },
+    appendBuffer(buf: Uint8Array): void {
+      bytes += buf.byteLength;
+      hash.update(`${buf.byteLength}:`).update(buf);
+    },
+    appendImports(imports: Readonly<Record<string, string>>): void {
+      const entries = Object.entries(imports);
+      this.append(String(entries.length));
+      for (const [name, text] of entries) {
+        this.append(name);
+        this.append(text);
+      }
+    },
+    digest: () => hash.digest('hex'),
+    bytes: () => bytes,
+  };
+}
+
+function resultMetadataBytes(value: CompileResult): number {
+  return Buffer.byteLength(
+    JSON.stringify({
+      ...value,
+      wgsl: '',
+      manifestEntry: { ...value.manifestEntry, wgsl: '' },
+    }),
+  );
+}
 
 function invocationIdentity(
   source: string,
   options: CompileOptions,
 ): { key: string; bytes: number; options: CompileOptions } | undefined {
   try {
-    // Accessor-backed or non-data options stay on the ordinary admission path.
-    const seen = new WeakSet<object>();
-    let unsupported = false;
-    const copy = (value: unknown): unknown => {
-      if (typeof value === 'function' || typeof value === 'symbol') {
-        unsupported = true;
-        return value;
-      }
-      if (value === null || typeof value !== 'object') return value;
-      if (
-        seen.has(value) ||
-        (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype)
-      ) {
-        unsupported = true;
-        return value;
-      }
-      seen.add(value);
-      const captured = Array.isArray(value) ? new Array(value.length) : {};
-      for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
-        if (!('value' in descriptor)) {
-          unsupported = true;
-          return value;
-        }
-        if (descriptor.enumerable)
-          Object.defineProperty(captured, key, {
-            value: copy(descriptor.value),
-            enumerable: true,
-            configurable: true,
-            writable: true,
-          });
-      }
-      return Object.freeze(captured);
-    };
-    // Freeze the detached selector snapshot once so the successful result can
-    // be admitted under the original digest without hashing the same sources again.
-    const captured = copy(options) as CompileOptions;
-    if (unsupported) return undefined;
-    const hash = createHash('sha256');
-    let bytes = 0;
-    const append = (text: string): void => {
-      const length = Buffer.byteLength(text);
-      bytes += length;
-      hash.update(`${length}:`).update(text);
-    };
-    append(source);
-    const metadata = serialize({ ...captured, imports: undefined });
-    bytes += metadata.byteLength;
-    hash.update(`${metadata.byteLength}:`).update(metadata);
-    const imports = Object.entries(captured.imports ?? {});
-    append(String(imports.length));
-    for (const [name, text] of imports) {
-      append(name);
-      append(text);
-    }
-    return { key: `request:${hash.digest('hex')}`, bytes, options: captured };
+    const captured = freezeCompilerValue(options);
+    if (!captured) return undefined;
+    const hasher = createLengthHasher();
+    hasher.append(source);
+    hasher.appendBuffer(serialize({ ...captured, imports: undefined }));
+    hasher.appendImports(captured.imports ?? {});
+    return { key: `request:${hasher.digest()}`, bytes: hasher.bytes(), options: captured };
   } catch {
     return undefined;
   }
@@ -131,7 +119,7 @@ function copyResult(result: CompileResult): CompileResult {
 // A cached result is keyed by its inputs and never changes: keep one frozen copy
 // and hand it to every hit. Results that cannot be frozen are copied per hit.
 function freezeResult(result: CompileResult): CompileResult {
-  return freezeSnapshot(result)?.value ?? copyResult(result);
+  return freezeCompilerValue(result) ?? copyResult(result);
 }
 
 function shareResult(result: CompileResult): CompileResult {
@@ -224,21 +212,12 @@ export function createShaderProgramCompiler(): typeof compileShader {
     // Absent names cannot affect composition. Literal matching conservatively keeps
     // names occurring in comments or longer identifiers; prepared branches stay in the key.
     const relevantDefines = referencedDefines(source, imports, defines);
-    const hash = createHash('sha256');
-    let inputBytes = 0;
-    const append = (text: string): void => {
-      const bytes = Buffer.byteLength(text);
-      inputBytes += bytes;
-      hash.update(`${bytes}:`).update(text);
-    };
-    append(source);
-    append(String(Object.keys(imports).length));
-    for (const [name, text] of Object.entries(imports)) {
-      append(name);
-      append(text);
-    }
-    append(JSON.stringify(relevantDefines));
-    const key = `composition:${hash.digest('hex')}`;
+    const hasher = createLengthHasher();
+    hasher.append(source);
+    hasher.appendImports(imports);
+    hasher.append(JSON.stringify(relevantDefines));
+    const key = `composition:${hasher.digest()}`;
+    const inputBytes = hasher.bytes();
     const previous = programs.get(key);
     if (previous?.kind === 'composition') {
       touch(key, previous);
@@ -312,13 +291,7 @@ export function createShaderProgramCompiler(): typeof compileShader {
       if (programs.get(key) === entry)
         retain(key, {
           ...entry,
-          bytes: Buffer.byteLength(
-            JSON.stringify({
-              ...value,
-              wgsl: '',
-              manifestEntry: { ...value.manifestEntry, wgsl: '' },
-            }),
-          ),
+          bytes: resultMetadataBytes(value),
           wgsl: value.wgsl,
           wgslBytes: Buffer.byteLength(value.wgsl),
         });
@@ -371,13 +344,7 @@ export function createShaderProgramCompiler(): typeof compileShader {
       retain(identity.key, {
         kind: 'result',
         value: Promise.resolve(ok(value)),
-        bytes: Buffer.byteLength(
-          JSON.stringify({
-            ...value,
-            wgsl: '',
-            manifestEntry: { ...value.manifestEntry, wgsl: '' },
-          }),
-        ),
+        bytes: resultMetadataBytes(value),
         wgsl: value.wgsl,
         wgslBytes: Buffer.byteLength(value.wgsl),
       });

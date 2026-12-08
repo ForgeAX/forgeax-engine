@@ -91,11 +91,10 @@ export function decodeHdrFrame(frame: ExecutionHdrFrameObservation): HdrRgbFrame
     for (let x = 0; x < width; x += 1) {
       const source = y * bytesPerRow + x * texelBytes;
       const target = (y * width + x) * 3;
-      for (let channel = 0; channel < 3; channel += 1) {
+      for (let channel = 0; channel < 3; channel += 1)
         rgb[target + channel] = half
           ? halfToFloat(view.getUint16(source + channel * 2, true))
           : view.getFloat32(source + channel * 4, true);
-      }
     }
   }
   return { width, height, rgb };

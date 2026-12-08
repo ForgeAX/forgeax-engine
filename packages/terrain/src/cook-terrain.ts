@@ -13,7 +13,7 @@ import { terrainHeightAtlas, terrainHeightMipOffset } from './height-atlas.js';
 import { terrainSourceHeightRange } from './height-bounds.js';
 import { terrainHeightTexel, terrainWeightTexel } from './height-packing.js';
 import { cookTerrainIds } from './material-id.js';
-import { terrainFailure, validateTerrain } from './validation.js';
+import { terrainFailure, terrainLayerPeriodsShared, validateTerrain } from './validation.js';
 
 export interface CookedTerrainSection
   extends Pick<TerrainSection, 'x' | 'z' | 'minHeight' | 'maxHeight' | 'activeLayers'> {
@@ -32,6 +32,12 @@ function materialEncodingFailure(
     return terrainFailure('terrain-layer-invalid', 'materialEncoding', 'weights or budgeted IDs');
   if (materialEncoding.kind === 'ids' && source.weightDetail !== undefined)
     return terrainFailure('terrain-layer-invalid', 'weightDetail', 'weight control encoding');
+  if (materialEncoding.kind === 'ids' && !terrainLayerPeriodsShared(source.layers))
+    return terrainFailure(
+      'terrain-layer-invalid',
+      'period',
+      'one repeat period shared by every layer of an ID-encoded Terrain',
+    );
   return undefined;
 }
 

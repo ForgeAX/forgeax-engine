@@ -135,11 +135,10 @@ class RhiWgpuCommandEncoderImpl implements RhiCommandEncoder {
     const destination = args[full ? 2 : 1] as Buffer;
     const size = full ? args[4] : (args[2] ?? bufferByteLength(source));
     if (size === undefined) {
-      throw new RhiErrorClass({
-        code: 'rhi-descriptor-invalid',
-        expected: 'source buffer creation size for an omitted copy size',
-        hint: 'create the source buffer through this device or pass an explicit size',
-      });
+      throw RhiErrorClass.invalidDescriptor(
+        'source buffer creation size for an omitted copy size',
+        'create the source buffer through this device or pass an explicit size',
+      );
     }
     this.raw.copyBufferToBuffer.call(
       this.raw,

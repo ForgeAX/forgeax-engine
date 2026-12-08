@@ -4,10 +4,14 @@ import type {
   GraphTextureView,
 } from '@forgeax/engine-render-graph';
 import { SCENE_VELOCITY_RECONSTRUCTION_WGSL } from '@forgeax/engine-shader';
-import { computeBindGroup } from '../compute-graph-state';
+import { GraphPassBindings } from '../compute-graph-state';
 import { GPU_TEXTURE_USAGE_COPY_SRC } from '../gpu-texture-usage';
 import { PREDEPTH_FRAGMENT_ENTRY } from '../predepth-coverage';
-import { createRasterState, type RasterState } from '../raster-graph-state';
+import {
+  addFullscreenRasterStage,
+  createRasterState,
+  type RasterState,
+} from '../raster-graph-state';
 import type { _InternalRenderPipelineContext } from '../record/render-context';
 import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import {
@@ -16,7 +20,8 @@ import {
   type RenderPipelineGpuDrivenProjection,
   type RenderPipelineTarget,
 } from '../render-pipeline';
-import type { RenderableSnapshot } from '../render-system-extract';
+import type { InstancesSnapshot, RenderableSnapshot } from '../render-system-extract';
+import { CapturedSceneTransform } from '../scene/captured-transform';
 import { COLOR_PASS_SELECTOR } from '../systems/pass-selector';
 import { addTypedScenePass } from '../typed-render-graph-primitives';
 
@@ -42,25 +47,38 @@ function writesVelocity(source: RenderableSnapshot): boolean {
     source.spriteInstances !== undefined
   )
     return true;
-  if (
-    source.transform.world.some(
-      (value, index) =>
-        Math.abs(value - (temporal.previousTransform.world[index] ?? value)) > 0.0001,
-    )
-  )
+  if (CapturedSceneTransform.differs(source.transform, temporal.previousTransform, 0.0001))
     return true;
-  const previous = temporal.previousInstances;
   const instances = source.instances;
+  return instances !== undefined && instanceMotionChanged(instances, temporal.previousInstances);
+}
+
+/**
+ * Whether an instance collection moved since its submitted baseline. A collection
+ * publishes one immutable column per revision, so an unchanged revision is unchanged
+ * motion and costs no row scan; only borrowed columns and new revisions compare rows.
+ */
+export function instanceMotionChanged(
+  instances: InstancesSnapshot,
+  previous: InstancesSnapshot | undefined,
+): boolean {
+  if (previous === undefined) return true;
+  if (
+    instances === previous ||
+    (instances.collectionId !== undefined &&
+      instances.collectionId === previous.collectionId &&
+      instances.revision !== undefined &&
+      instances.revision === previous.revision)
+  )
+    return false;
   return (
-    instances !== undefined &&
-    (previous === undefined ||
-      instances.transforms.length !== previous.transforms.length ||
-      instances.transforms.some(
-        (value, index) => Math.abs(value - (previous.transforms[index] ?? value)) > 0.0001,
-      ) ||
-      instances.generations?.some(
-        (generation, index) => generation !== previous.generations?.[index],
-      ) === true)
+    instances.transforms.length !== previous.transforms.length ||
+    instances.transforms.some(
+      (value, index) => Math.abs(value - (previous.transforms[index] ?? value)) > 0.0001,
+    ) ||
+    instances.generations?.some(
+      (generation, index) => generation !== previous.generations?.[index],
+    ) === true
   );
 }
 
@@ -183,53 +201,24 @@ export function addDefaultVelocityTemporalProjection(
   });
   if (!target.ok) return target;
   const output = target.value;
+  const bindings = new GraphPassBindings([
+    { binding: 0, view: source.depth, sampleType: 'depth' },
+    { binding: 1, view: velocity.view, sampleType: 'uint' },
+    { binding: 2, buffer: source.view, size: VIEW_UNIFORM_BYTES },
+  ]);
   let program: RasterState | undefined;
   const passName = label === 'standard-scene-temporal' ? 'standard-scene-data' : label;
-  const added = graph.addRasterPass(passName, {
-    accesses: [
-      { resource: source.depth, usage: 'sampled-read' },
-      { resource: velocity.view, usage: 'sampled-read' },
-      { resource: source.view, usage: 'uniform-read' },
-      { resource: output.view, usage: 'color-attachment' },
-    ],
-    colorAttachments: [{ view: output.view, loadOp: 'clear', storeOp: 'store' }],
-    encodeDirect(pass, frame, resources) {
-      program ??= createRasterState(
-        frame,
-        SCENE_VELOCITY_TEMPORAL_WGSL,
-        SCENE_VELOCITY_TEMPORAL_LABEL,
-        [
-          { binding: 0, visibility: 2, texture: { sampleType: 'depth', viewDimension: '2d' } },
-          { binding: 1, visibility: 2, texture: { sampleType: 'uint', viewDimension: '2d' } },
-          { binding: 2, visibility: 2, buffer: { type: 'uniform' } },
-        ],
-        'vs_main',
-        'fs_main',
-        [output.format],
-      );
-      pass.setPipeline(program.pipeline);
-      pass.setBindGroup(
-        0,
-        computeBindGroup(frame, program, [
-          {
-            binding: 0,
-            resource: { kind: 'textureView', value: resources.textureView(source.depth).unwrap() },
-          },
-          {
-            binding: 1,
-            resource: { kind: 'textureView', value: resources.textureView(velocity.view).unwrap() },
-          },
-          {
-            binding: 2,
-            resource: {
-              kind: 'buffer',
-              value: { buffer: resources.buffer(source.view).unwrap(), size: VIEW_UNIFORM_BYTES },
-            },
-          },
-        ]),
-      );
-      pass.draw(3);
-    },
+  const added = addFullscreenRasterStage(graph, passName, bindings, [output.view], (frame) => {
+    program ??= createRasterState(
+      frame,
+      SCENE_VELOCITY_TEMPORAL_WGSL,
+      SCENE_VELOCITY_TEMPORAL_LABEL,
+      bindings.layout(2),
+      'vs_main',
+      'fs_main',
+      [output.format],
+    );
+    return program;
   });
   return added.ok ? target : added;
 }

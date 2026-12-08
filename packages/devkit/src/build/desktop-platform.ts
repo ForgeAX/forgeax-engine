@@ -1,5 +1,7 @@
-import { mkdir, open, readFile, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { mkdir, open, readFile, realpath, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import { type TransferListItem, Worker } from 'node:worker_threads';
 import { createRecordGameSaves } from '@forgeax/engine-app';
 import { runtimePackTaskKinds } from '@forgeax/engine-import';
@@ -23,8 +25,9 @@ import { writeFileAtomic } from '../filesystem-path.js';
 import { createDesktopRecordStore } from './desktop-storage.js';
 
 export { desktopDeviceFacts, validateDesktopStartup } from './desktop-configuration.js';
-export { createDesktopRuntimePackCache } from './desktop-runtime-pack-cache.js';
-export { createDesktopFileStore } from './desktop-storage.js';
+export * from './desktop-native-host.js';
+export * from './desktop-native-kernel.js';
+export { createDesktopFileStore, createDesktopRuntimePackCache } from './desktop-storage.js';
 
 /** Submit authored Pack jobs through the installed game's Node Worker entry. */
 export function createDesktopRuntimePackTasks(url: string) {
@@ -100,12 +103,11 @@ async function readDesktopAsset(
     const match = range === undefined ? null : /^bytes=(\d+)-(\d*)$/.exec(range);
     const start = match === null ? 0 : Number(match[1]);
     const end = Math.min(info.size - 1, match?.[2] ? Number(match[2]) : info.size - 1);
-    if (range !== undefined && (match === null || !Number.isSafeInteger(start) || start > end)) {
+    if (range !== undefined && (match === null || !Number.isSafeInteger(start) || start > end))
       return new Response(null, {
         status: 416,
         headers: { 'Content-Range': `bytes */${info.size}` },
       });
-    }
     const length = end - start + 1;
     const headers = new Headers({ 'Content-Length': String(length), 'Accept-Ranges': 'bytes' });
     if (range !== undefined) headers.set('Content-Range', `bytes ${start}-${end}/${info.size}`);
@@ -216,13 +218,24 @@ interface DesktopWindow {
       readonly height: number;
       readonly scaleFactor: number;
       readonly visible: boolean;
+      readonly fullscreen?: boolean;
     };
   };
   pollEvents(): { unwrap(): readonly DesktopEvent[] };
   requestRedraw(): { unwrap(): void };
+  setFullscreen?(fullscreen: boolean): { unwrap(): boolean };
 }
 
 /** Schedule App through winit redraw notifications and keep pumping when hidden. */
+function isFullscreenToggleKey(
+  event: Extract<DesktopEvent, { readonly kind: 'key-down' | 'key-up' }>,
+): boolean {
+  if (event.code === 'F11') {
+    return !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
+  }
+  return event.code === 'Enter' && Boolean(event.altKey) && !event.ctrlKey && !event.metaKey;
+}
+
 export function createDesktopPlatform(
   window: DesktopWindow,
   onClose: () => void,
@@ -235,6 +248,8 @@ export function createDesktopPlatform(
   let displayFacts = facts;
   let pending: (() => void) | undefined;
   let retryRedrawAt = 0;
+  let immediatePump: ReturnType<typeof setImmediate> | undefined;
+  let inPump = false;
   const hasDrawableSize = () => facts.width > 0 && facts.height > 0;
   const visible = () => facts.visible && hasDrawableSize();
   const display = (): DisplayFacts => {
@@ -249,31 +264,62 @@ export function createDesktopPlatform(
       safeArea: { x: 0, y: 0, width, height },
     };
   };
-  const pump = setInterval(() => {
+  const scheduleImmediatePump = () => {
+    if (immediatePump !== undefined || lifecycle.disposed) return;
+    immediatePump = setImmediate(() => {
+      immediatePump = undefined;
+      pumpOnce();
+    });
+  };
+  const dispatchEvents = (
+    events: readonly DesktopEvent[],
+  ): { closed: boolean; redraw: boolean } => {
+    let redraw = false;
+    for (const event of events) {
+      if (event.kind === 'close-requested') {
+        onClose();
+        return { closed: true, redraw };
+      }
+      if (event.kind === 'redraw') {
+        redraw = true;
+      } else if (event.kind === 'surface-lost') {
+        lifecycle.emit({ kind: 'surface-lost', cause: event });
+      } else if (
+        event.kind === 'key-down' &&
+        typeof window.setFullscreen === 'function' &&
+        isFullscreenToggleKey(event)
+      ) {
+        if (!event.repeat) {
+          const next = window.setFullscreen(!(facts.fullscreen ?? false)).unwrap();
+          facts = { ...facts, fullscreen: next };
+        }
+      } else {
+        onInput(event, facts.scaleFactor);
+      }
+    }
+    return { closed: false, redraw };
+  };
+  const syncWindowFacts = () => {
+    const wasVisible = visible();
+    facts = window.facts().unwrap();
+    // A minimized window may report a zero extent. Keep its last drawable viewport.
+    const displayChanged =
+      hasDrawableSize() &&
+      (displayFacts.width !== facts.width ||
+        displayFacts.height !== facts.height ||
+        displayFacts.scaleFactor !== facts.scaleFactor);
+    if (displayChanged) displayFacts = facts;
+    if (wasVisible !== visible()) lifecycle.emit({ kind: 'visibility', visible: visible() });
+    if (displayChanged) lifecycle.emit({ kind: 'display', display: display() });
+  };
+  const pumpOnce = () => {
+    if (lifecycle.disposed || inPump) return;
+    inPump = true;
     try {
       const events = window.pollEvents().unwrap();
-      const wasVisible = visible();
-      facts = window.facts().unwrap();
-      // A minimized window may report a zero extent. Keep its last drawable viewport.
-      const displayChanged =
-        hasDrawableSize() &&
-        (displayFacts.width !== facts.width ||
-          displayFacts.height !== facts.height ||
-          displayFacts.scaleFactor !== facts.scaleFactor);
-      if (displayChanged) displayFacts = facts;
-      if (wasVisible !== visible()) lifecycle.emit({ kind: 'visibility', visible: visible() });
-      if (displayChanged) lifecycle.emit({ kind: 'display', display: display() });
-      let redraw = false;
-      for (const event of events) {
-        if (event.kind === 'close-requested') {
-          onClose();
-          return;
-        }
-        if (event.kind === 'redraw') redraw = true;
-        else if (event.kind === 'surface-lost')
-          lifecycle.emit({ kind: 'surface-lost', cause: event });
-        else onInput(event, facts.scaleFactor);
-      }
+      syncWindowFacts();
+      const { closed, redraw } = dispatchEvents(events);
+      if (closed) return;
       if (redraw || !visible()) retryRedrawAt = 0;
       if (redraw && visible() && pending !== undefined) {
         const frame = pending;
@@ -285,13 +331,28 @@ export function createDesktopPlatform(
       if (visible() && pending !== undefined && now >= retryRedrawAt) {
         window.requestRedraw().unwrap();
         retryRedrawAt = now + 32;
+        // Avoid waiting on OS timer quantization (15.6 ms on Windows) while frames are flowing.
+        if (redraw) scheduleImmediatePump();
       }
     } catch (error) {
       lifecycle.dispose();
       onError(error);
+    } finally {
+      inPump = false;
     }
-  }, 4);
-  lifecycle.bind((releases) => releases.push(() => clearInterval(pump))).unwrap();
+  };
+  const pump = setInterval(pumpOnce, 4);
+  lifecycle
+    .bind((releases) =>
+      releases.push(() => {
+        clearInterval(pump);
+        if (immediatePump !== undefined) {
+          clearImmediate(immediatePump);
+          immediatePump = undefined;
+        }
+      }),
+    )
+    .unwrap();
   return {
     now: clock.now,
     visible,
@@ -304,6 +365,19 @@ export function createDesktopPlatform(
       lifecycle.requestFrame((run) => {
         if (pending !== undefined) throw new Error('A desktop frame is already pending');
         pending = run;
+        if (!inPump && visible()) {
+          try {
+            const now = performance.now();
+            if (now >= retryRedrawAt) {
+              window.requestRedraw().unwrap();
+              retryRedrawAt = now + 32;
+            }
+            scheduleImmediatePump();
+          } catch (error) {
+            lifecycle.dispose();
+            onError(error);
+          }
+        }
         return () => {
           if (pending === run) pending = undefined;
         };
@@ -664,6 +738,154 @@ export function createDesktopInput(
       clear();
       stopFocus?.();
       modeListeners.clear();
+    },
+  };
+}
+
+const execFileAsync = promisify(execFile);
+
+function formatDesktopCaseId(lastId: string): string {
+  const now = new Date();
+  const pad = (value: number, width = 2) => String(value).padStart(width, '0');
+  const base = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return base === lastId ? `${base}-${pad(now.getMilliseconds(), 3)}` : base;
+}
+
+const WINDOWS_CASE_CAPTURE_PS = [
+  'Add-Type -AssemblyName System.Windows.Forms,System.Drawing;',
+  'Add-Type "using System;using System.Runtime.InteropServices;public static class FgWinCap{[StructLayout(LayoutKind.Sequential)]public struct R{public int L,T,R2,B;}[DllImport(\\"user32.dll\\")]public static extern bool SetProcessDPIAware();[DllImport(\\"user32.dll\\")]public static extern bool GetWindowRect(IntPtr h,out R r);[DllImport(\\"user32.dll\\")]public static extern IntPtr GetForegroundWindow();}";',
+  '[FgWinCap]::SetProcessDPIAware()|Out-Null;',
+  '$h=[IntPtr]::Zero;',
+  '$p=Get-Process -Id ([int]$env:FORGEAX_CASE_PID) -ErrorAction SilentlyContinue;',
+  'if($p -and $p.MainWindowHandle -ne [IntPtr]::Zero){$h=$p.MainWindowHandle}else{$h=[FgWinCap]::GetForegroundWindow()}',
+  'if($h -ne [IntPtr]::Zero -and $env:FORGEAX_CASE_PNG){$r=New-Object FgWinCap+R;[FgWinCap]::GetWindowRect($h,[ref]$r)|Out-Null;$w=[Math]::Max(1,$r.R2-$r.L);$ht=[Math]::Max(1,$r.B-$r.T);$b=New-Object System.Drawing.Bitmap($w,$ht);$g=[System.Drawing.Graphics]::FromImage($b);$g.CopyFromScreen($r.L,$r.T,0,0,(New-Object System.Drawing.Size($w,$ht)));$b.Save($env:FORGEAX_CASE_PNG,[System.Drawing.Imaging.ImageFormat]::Png);$g.Dispose();$b.Dispose()}',
+  'if($env:FORGEAX_CASE_CLIP){[System.Windows.Forms.Clipboard]::SetText($env:FORGEAX_CASE_CLIP)}',
+].join(' ');
+
+export interface DesktopCaseCapture {
+  capture(payload: {
+    readonly caseId?: string;
+    readonly summaryLine: string;
+    readonly data: Record<string, unknown>;
+  }): Promise<{
+    readonly ok: boolean;
+    readonly caseId: string;
+    readonly caseDir: string;
+    readonly screenshotPath?: string;
+    readonly copiedToClipboard?: boolean;
+    readonly error?: string;
+  }>;
+  openFolder(): Promise<void>;
+}
+
+/**
+ * Desktop case-capture host: saves `case.json`, `latest.json`, and a window
+ * `screenshot.png` into `casesDirectory/<caseId>/`, copies the summary line to
+ * the OS clipboard, and can open the folder in Explorer / Finder.
+ */
+export function createDesktopCaseCapture(options: {
+  readonly casesDirectory: string;
+  readonly platform?: NodeJS.Platform;
+}): DesktopCaseCapture {
+  const casesRoot = resolve(options.casesDirectory);
+  const platform = options.platform ?? process.platform;
+  let lastCaseId = '';
+  return {
+    async capture(payload) {
+      const caseId =
+        payload.caseId !== undefined && payload.caseId.length > 0
+          ? payload.caseId
+          : formatDesktopCaseId(lastCaseId);
+      lastCaseId = caseId;
+      const caseDir = join(casesRoot, caseId);
+      const caseJsonPath = join(caseDir, 'case.json');
+      const screenshotPath = join(caseDir, 'screenshot.png');
+      const summaryLine = payload.summaryLine.includes(caseDir)
+        ? payload.summaryLine
+        : `${payload.summaryLine} | ${caseDir}`;
+      try {
+        await mkdir(caseDir, { recursive: true });
+        let capturedScreenshot = false;
+        let copiedToClipboard = false;
+        if (platform === 'win32') {
+          try {
+            await execFileAsync(
+              'powershell.exe',
+              [
+                '-NoProfile',
+                '-NonInteractive',
+                '-STA',
+                '-WindowStyle',
+                'Hidden',
+                '-Command',
+                WINDOWS_CASE_CAPTURE_PS,
+              ],
+              {
+                windowsHide: true,
+                timeout: 10_000,
+                env: {
+                  ...process.env,
+                  FORGEAX_CASE_PID: String(process.pid),
+                  FORGEAX_CASE_PNG: screenshotPath,
+                  FORGEAX_CASE_CLIP: summaryLine,
+                },
+              },
+            );
+            capturedScreenshot = true;
+            copiedToClipboard = true;
+          } catch {
+            // Keep case.json even if screenshot/clipboard helper fails in headless sessions.
+          }
+        } else if (platform === 'darwin') {
+          try {
+            await execFileAsync('screencapture', ['-x', screenshotPath], { timeout: 10_000 });
+            capturedScreenshot = true;
+          } catch {
+            // Ignore headless screenshot failures.
+          }
+          try {
+            const pb = spawn('pbcopy', [], { stdio: ['pipe', 'ignore', 'ignore'] });
+            pb.stdin.end(summaryLine);
+            copiedToClipboard = true;
+          } catch {
+            // Ignore clipboard failure.
+          }
+        }
+        const record = {
+          caseId,
+          capturedAt: new Date().toISOString(),
+          caseDir,
+          ...(capturedScreenshot ? { screenshotPath } : {}),
+          summaryLine,
+          ...payload.data,
+        };
+        await writeFile(caseJsonPath, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+        await writeFileAtomic(
+          join(casesRoot, 'latest.json'),
+          `${JSON.stringify({ caseId, caseDir, caseJsonPath, ...(capturedScreenshot ? { screenshotPath } : {}), summaryLine }, null, 2)}\n`,
+        );
+        return {
+          ok: true,
+          caseId,
+          caseDir,
+          ...(capturedScreenshot ? { screenshotPath } : {}),
+          copiedToClipboard,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          caseId,
+          caseDir,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+    async openFolder() {
+      await mkdir(casesRoot, { recursive: true });
+      const cmd =
+        platform === 'win32' ? 'explorer.exe' : platform === 'darwin' ? 'open' : 'xdg-open';
+      const child = spawn(cmd, [casesRoot], { detached: true, stdio: 'ignore' });
+      child.unref();
     },
   };
 }

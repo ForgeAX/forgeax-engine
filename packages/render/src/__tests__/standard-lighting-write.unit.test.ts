@@ -539,7 +539,7 @@ describe('Standard Cluster upload ownership', () => {
     expect(clusterFields[12]).toBe(0);
     expect(clusterFields[7]).toBe(0.75);
     expect(Array.from(clusterFields.subarray(13, 16))).toEqual([0, 0, 0]);
-    expect(Array.from(clusterWords.subarray(16, 20))).toEqual([6, 0, 0, 0]);
+    expect(Array.from(clusterWords.subarray(16, 20))).toEqual([7, 0, 0, 0]);
     expect(Array.from(clusterWords.subarray(20, 24))).toEqual([2, 1, 0, 0]);
     expect(errors).toEqual([]);
 
@@ -728,6 +728,26 @@ describe('Standard Cluster upload ownership', () => {
     expect(translations).toEqual([181.421875, 380.3046875]);
   });
 
+  it('uploads different texels even when the two source chains have the same FNV32 hash', () => {
+    const device = { queue: { writeTexture: vi.fn(() => rhiOk(undefined)) } };
+    const pipeline = { cookieTexture: {} } as unknown as PipelineState;
+    const upload = (bytes: Uint8Array) =>
+      writeLightModifierTextures({ device } as unknown as RenderSystemInternals, pipeline, {
+        point: [],
+        spot: [],
+        rect: [{ cookieSlice: 0, cookieSource: { kind: 'mip-chain', data: bytes } } as never],
+      });
+    const a = new Uint8Array(COOKIE_SLICE_MIP_CHAIN_BYTES);
+    const b = a.slice();
+    a.set([133, 49, 135, 215, 171, 87, 252, 59]);
+    b.set([131, 149, 220, 43, 244, 20, 95, 219]);
+    upload(a);
+    upload(b);
+    upload(b.slice());
+    upload(b);
+    expect(device.queue.writeTexture).toHaveBeenCalledTimes(2 * COOKIE_MIP_LEVEL_COUNT);
+  });
+
   it('reports an unavailable GPU resample once and leaves the slice white', () => {
     const textureWrites: { destination: unknown; data: Uint8Array }[] = [];
     const fired: unknown[] = [];
@@ -764,15 +784,41 @@ describe('Standard Cluster upload ownership', () => {
           data: new Uint8Array(16),
         },
       },
-    } as never;
+    } as const;
 
-    writeLightModifierTextures(internals, pipelineState, { point: [], spot: [], rect: [rect] });
-    writeLightModifierTextures(internals, pipelineState, { point: [], spot: [], rect: [rect] });
+    writeLightModifierTextures(internals, pipelineState, {
+      point: [],
+      spot: [],
+      rect: [rect as never],
+    });
+    writeLightModifierTextures(internals, pipelineState, {
+      point: [],
+      spot: [],
+      rect: [rect as never],
+    });
 
     expect(fired).toEqual([expect.objectContaining({ code: 'feature-not-enabled' })]);
     expect(textureWrites).toHaveLength(COOKIE_MIP_LEVEL_COUNT);
     expect(textureWrites[0]?.destination).toMatchObject({ mipLevel: 0, origin: { z: 3 } });
     expect(textureWrites.every(({ data }) => data.every((byte) => byte === 255))).toBe(true);
+    const changed = {
+      ...rect,
+      cookieSource: {
+        ...rect.cookieSource,
+        asset: {
+          ...rect.cookieSource.asset,
+          format: 'bc7-rgba-unorm',
+          colorSpace: 'linear',
+        },
+      },
+    };
+    writeLightModifierTextures(internals, pipelineState, {
+      point: [],
+      spot: [],
+      rect: [changed as never],
+    });
+    expect(fired).toHaveLength(2);
+    expect(textureWrites).toHaveLength(2 * COOKIE_MIP_LEVEL_COUNT);
   });
 
   it('returns device-operation-failed instead of publishing after a required upload fails', () => {

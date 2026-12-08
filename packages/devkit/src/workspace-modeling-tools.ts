@@ -4,7 +4,7 @@ import type {
   ToolExecutionContext,
   ToolRealm,
 } from '@forgeax/engine-tool-runtime';
-import { createModelRenderTool } from './tools/model-render.js';
+import { createModelRenderTool } from './tools/model-image-commands.js';
 
 /**
  * Modeling operations a workspace frontend (the View modeling plugin) may run through
@@ -31,9 +31,13 @@ export function modelingContributions(projectRoot: string): readonly ToolContrib
  * realm, because each ToolRuntime provider serves one realm.
  */
 export function createWorkspaceModelingTools(
-  rootOf: (context: ToolExecutionContext) => string | undefined,
+  admittedProject: (context: ToolExecutionContext) => { readonly root: string } | undefined,
 ): ReadonlyMap<ToolRealm, readonly ToolContribution[]> {
   const byRealm = new Map<ToolRealm, ToolContribution[]>();
+  const projectTools = new WeakMap<
+    { readonly root: string },
+    Map<string, ToolContribution['execute']>
+  >();
   const exposed: ReadonlySet<string> = new Set(WORKSPACE_MODELING_OPERATIONS);
   for (const template of modelingContributions('/')) {
     const id = template.descriptor.id;
@@ -41,8 +45,8 @@ export function createWorkspaceModelingTools(
     const tool: ToolContribution = {
       descriptor: template.descriptor,
       async execute(args, context) {
-        const root = rootOf(context);
-        if (root === undefined) {
+        const project = admittedProject(context);
+        if (project === undefined)
           return {
             ok: false as const,
             error: {
@@ -51,12 +55,18 @@ export function createWorkspaceModelingTools(
               hint: 'Open the project before running modeling operations on its Packs.',
             },
           };
+        let tools = projectTools.get(project);
+        if (!tools) {
+          tools = new Map(
+            modelingContributions(project.root)
+              .filter(({ descriptor }) => exposed.has(descriptor.id))
+              .map(({ descriptor, execute }) => [descriptor.id, execute]),
+          );
+          projectTools.set(project, tools);
         }
-        const owner = modelingContributions(root).find(
-          (candidate) => candidate.descriptor.id === id,
-        );
-        if (owner === undefined) throw new Error(`modeling operation ${id} is unavailable`);
-        return owner.execute(args, context);
+        const execute = tools.get(id);
+        if (!execute) throw new Error(`modeling operation ${id} is unavailable`);
+        return execute(args, context);
       },
     };
     const list = byRealm.get(template.descriptor.realm) ?? [];

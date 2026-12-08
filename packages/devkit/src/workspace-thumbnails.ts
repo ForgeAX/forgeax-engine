@@ -11,7 +11,7 @@ import { defineTool, toolJsonSchema } from '@forgeax/engine-tool-runtime';
 import type { CatalogEntry } from '@forgeax/engine-types';
 import { sha256 } from '@forgeax/engine-types';
 import type { Browser, Page } from 'playwright';
-import { browserLaunchArgs, resolveBrowserExecutable } from './browser-capture.js';
+import { resolveChromiumLaunchOptions } from './browser-capture.js';
 import { launchChromiumBrowser } from './chromium-sandbox.js';
 import { decodeArtifactDataUri, PNG_DATA_URI } from './tools/evidence-image.js';
 import { rejectCommand } from './types.js';
@@ -458,18 +458,14 @@ export function createWorkspacePreviewBatch(url: string) {
   let closed = false;
   let opening: Promise<Page> | undefined;
   async function open(): Promise<Page> {
-    const channel = process.env.FORGEAX_CHROME_CHANNEL;
-    const executablePath = channel ? undefined : await resolveBrowserExecutable(undefined);
-    browser = await launchChromiumBrowser({
-      headless: true,
-      ...(channel ? { channel } : {}),
-      ...(executablePath ? { executablePath } : {}),
-      args: browserLaunchArgs(
-        process.env.FORGEAX_THUMBNAIL_BACKEND === 'software' ? 'software' : 'hardware',
-        'development',
-        false,
-      ),
-    });
+    browser = await launchChromiumBrowser(
+      await resolveChromiumLaunchOptions({
+        backend: process.env.FORGEAX_THUMBNAIL_BACKEND === 'software' ? 'software' : 'hardware',
+        headless: true,
+        useChannelEnv: true,
+        includeEnv: false,
+      }),
+    );
     if (closed) {
       await browser.close();
       throw new Error('Preview batch retired');

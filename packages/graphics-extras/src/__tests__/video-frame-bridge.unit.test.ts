@@ -7,14 +7,14 @@ import { Update, World } from '@forgeax/engine-ecs';
 import { type AssetHandle, err, ok, type VideoAsset } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { createVideoFrameHost } from '../video-frame-host';
+import { createVideoFrameEndpoint, installWorkerVideoSourceProvider } from '../video-frame-worker';
 import {
   isVideoFrameNotice,
   isVideoFrameRequest,
+  VIDEO_SOURCE_PROVIDER_KEY,
+  VideoPlayer,
   videoFrameBridgeError,
-} from '../video-frame-protocol';
-import { createVideoFrameEndpoint, installWorkerVideoSourceProvider } from '../video-frame-worker';
-import { VideoPlayer } from '../video-player';
-import { VIDEO_SOURCE_PROVIDER_KEY } from '../video-source-provider';
+} from '../video-source-provider';
 
 /** A frame that counts closes; closing twice is the bug these tests catch. */
 class FakeFrame {

@@ -30,6 +30,11 @@ export {
   captureBrowserExecutionSurface,
   createBrowserCapture,
 } from './browser-capture.js';
+export {
+  type DesktopRenderKernelAddonHandle,
+  desktopRenderKernelAddon,
+} from './build/desktop-addon.js';
+export * from './build/desktop-native-kernel.js';
 export { createNodePackProgramHost } from './build/pack-program-host.js';
 export { createNodePackProgramImports } from './build/pack-program-imports.js';
 export {
@@ -83,21 +88,7 @@ export {
   validateHostBinding,
 } from './host-binding.js';
 export { createInitPlan } from './init.js';
-export {
-  browseProjectDirectories,
-  type KnownProject,
-  type KnownProjectEntry,
-  type KnownProjectError,
-  type KnownProjectErrorCode,
-  type KnownProjectResult,
-  KnownProjectStoreError,
-  knownProjectStorePath,
-  listKnownProjects,
-  type ProjectDirectoryEntry,
-  type ProjectDirectoryListing,
-  registerKnownProject,
-  rememberKnownProject,
-} from './known-projects.js';
+export * from './known-projects.js';
 export type {
   LiveDevBackend,
   LiveDevDaemonOptions,
@@ -111,13 +102,7 @@ export {
   runLiveProjectProcess,
   startLiveDev,
 } from './live-dev.js';
-export {
-  createOperationHistoryStore,
-  createOperationHistoryTools,
-  type OperationHistoryEntry,
-  type OperationHistoryPage,
-  type OperationHistorySummary,
-} from './operation-history.js';
+export * from './operation-history.js';
 export type {
   PlayAdvanceOptions,
   PlayClockReport,
@@ -173,18 +158,7 @@ export {
   renderRhiDebugHelp,
   runRhiDebugOperation,
 } from './rhi-debug/operations.js';
-export type {
-  SingleHtmlBundle,
-  SingleHtmlBundleArtifact,
-  SingleHtmlPackageOptions,
-  SingleHtmlPackageResult,
-} from './single-html.js';
-export {
-  bundleSingleHtmlEntry,
-  packageFormatError,
-  packageOutputError,
-  writeSingleHtml,
-} from './single-html.js';
+export * from './single-html.js';
 export { assetSourceImportCommand, type SourceTransferOptions } from './source-transfer.js';
 export * from './tools/index.js';
 export type {
@@ -212,12 +186,7 @@ export type {
 } from './types.js';
 export { resolveProjectPort } from './types.js';
 export { runUnifiedCli, type UnifiedCliResult } from './unified-cli.js';
-export {
-  type DevKitWorkspacePluginOptions,
-  devKitWorkspacePlugin,
-  ENGINE_WORKSPACE_CALL_SERVICE,
-  ENGINE_WORKSPACE_CAPABILITIES_SERVICE,
-} from './workspace-plugin.js';
+export * from './workspace-plugin.js';
 export {
   createDevKitWorkspaceProvider,
   DevKitWorkspaceError,

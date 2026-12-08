@@ -56,9 +56,7 @@ vi.mock('../record/shadow-pass', async (importOriginal) => {
         raster.draw?.(pass, raster.staticDepth);
       }
     },
-    encodeDirectionalShadowPass: () => undefined,
-    encodeSpotShadowPass: () => undefined,
-    encodePointShadowPass: () => undefined,
+    encodeShadowPass: () => undefined,
   };
 });
 

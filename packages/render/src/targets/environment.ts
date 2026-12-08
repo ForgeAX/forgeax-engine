@@ -1,5 +1,5 @@
 import type { Buffer, RhiDevice, TextureView } from '@forgeax/engine-rhi';
-import { err, ok } from '@forgeax/engine-types';
+import { ok } from '@forgeax/engine-types';
 import type { RenderTargetHost } from '../assembly/render-target-host';
 import type { RenderTargetEnvironmentSource } from '../components/render-target-environment';
 import type { DeviceScope } from '../device/device-scope';
@@ -11,10 +11,6 @@ import {
 } from '../device/gpu-residency';
 import type { RenderError } from '../errors/render';
 import {
-  RenderTargetDescriptorInvalidError,
-  RenderTargetOperationFailedError,
-} from '../errors/render';
-import {
   CUBEMAP_FACE_VERTICES,
   createIblPipelines,
   type IblShaderModuleFactory,
@@ -22,7 +18,7 @@ import {
   runIblPrecompute,
 } from '../ibl/IblPipelineCache';
 import type { FrameReceipt, RenderResult } from '../render-contract';
-import type { RenderTarget } from './contracts';
+import { invalidTargetDescriptor, type RenderTarget, targetOperationFailed } from './contracts';
 import type { RenderTargetPhysical } from './physical';
 
 export interface RenderTargetEnvironmentLease {
@@ -49,13 +45,14 @@ export function resolveTargetEnvironment(
 export async function prepareTargetEnvironment(input: {
   readonly target: RenderTarget;
   readonly faces: readonly FrameReceipt[] | undefined;
+  readonly blurSigma?: number | undefined;
   readonly targets: Pick<RenderTargetHost, 'environmentTarget'>;
   readonly device: RhiDevice;
   readonly scope: DeviceScope;
   readonly factory: IblShaderModuleFactory | undefined;
   readonly environments: Set<RenderTargetEnvironmentLease>;
 }): Promise<RenderResult<RenderTargetEnvironmentLease, RenderError>> {
-  const { target, faces, targets, device, scope, factory, environments } = input;
+  const { target, faces, blurSigma, targets, device, scope, factory, environments } = input;
   const cube = targets.environmentTarget(target, faces);
   if (
     cube === undefined ||
@@ -64,12 +61,10 @@ export async function prepareTargetEnvironment(input: {
     cube.physical.generation !== scope.generation ||
     factory === undefined
   )
-    return err(
-      new RenderTargetDescriptorInvalidError({
-        field: 'environment',
-        value: target,
-        expected: 'six current mip-0 HDR cube faces and native IBL shader factory',
-      }),
+    return invalidTargetDescriptor(
+      'environment',
+      target,
+      'six current mip-0 HDR cube faces and native IBL shader factory',
     );
   const current = () => {
     const next = targets.environmentTarget(target, faces);
@@ -80,6 +75,7 @@ export async function prepareTargetEnvironment(input: {
     scope,
     factory,
     current,
+    blurSigma,
   });
   if (!filtered.ok) return filtered;
   if (faces !== undefined) {
@@ -94,15 +90,13 @@ export async function prepareTargetEnvironment(input: {
   }
   if (!current() || !scope.isAlive()) {
     filtered.value.release();
-    return err(
-      new RenderTargetOperationFailedError({
-        operation: 'source',
-        stage: 'submit',
-        generation: cube.physical.generation,
-        cause: 'superseded-target-environment',
-        recovery: 'retain-last-known-good',
-      }),
-    );
+    return targetOperationFailed({
+      operation: 'source',
+      stage: 'submit',
+      generation: cube.physical.generation,
+      cause: 'superseded-target-environment',
+      recovery: 'retain-last-known-good',
+    });
   }
   const environment: RenderTargetEnvironmentLease = {
     source: filtered.value.source,
@@ -121,38 +115,45 @@ export async function filterTargetEnvironment(input: {
   readonly scope: DeviceScope;
   readonly factory: IblShaderModuleFactory;
   readonly current: () => boolean;
+  readonly blurSigma?: number | undefined;
 }): Promise<RenderResult<RenderTargetEnvironmentLease, RenderError>> {
-  const { physical, scope: parent, factory, current } = input;
+  const { physical, scope: parent, factory, current, blurSigma = 0 } = input;
   const device = physical.device;
   const scope = parent.createChild('target-environment');
+  const disposeLater = () => {
+    const dispose = () => scope.dispose();
+    void device.queue.onSubmittedWorkDone().then(dispose, dispose);
+  };
   const fail = (cause: unknown): RenderResult<never, RenderError> => {
-    void device.queue.onSubmittedWorkDone().then(
-      () => scope.dispose(),
-      () => scope.dispose(),
-    );
-    return err(
-      new RenderTargetOperationFailedError({
-        operation: 'source',
-        stage: 'allocation',
-        generation: physical.generation,
-        cause,
-        recovery: 'retry',
-      }),
-    );
+    disposeLater();
+    return targetOperationFailed({
+      operation: 'source',
+      stage: 'allocation',
+      generation: physical.generation,
+      cause,
+      recovery: 'retry',
+    });
+  };
+  const adoptBuffer = (buf: Buffer) => {
+    scope._adopt('buffer', buf, (v) => {
+      device.destroyBuffer(v);
+    });
+    return buf;
   };
   const get = <T>(value: { ok: true; value: T } | { ok: false; error: unknown }): T => {
     if (!value.ok) throw value.error;
     return value.value;
   };
+  const size = {
+    width: physical.descriptor.width,
+    height: physical.descriptor.height,
+    depthOrArrayLayers: 6,
+  };
   try {
     const texture = get(
       device.createTexture({
         label: 'target-environment-snapshot',
-        size: {
-          width: physical.descriptor.width,
-          height: physical.descriptor.height,
-          depthOrArrayLayers: 6,
-        },
+        size,
         dimension: '2d',
         format: physical.descriptor.format,
         mipLevelCount: 1,
@@ -169,33 +170,22 @@ export async function filterTargetEnvironment(input: {
     encoder.copyTextureToTexture(
       { texture: physical.resolveTexture ?? physical.texture },
       { texture },
-      {
-        width: physical.descriptor.width,
-        height: physical.descriptor.height,
-        depthOrArrayLayers: 6,
-      },
+      size,
     );
     get(device.queue.submit([get(encoder.finish())]));
-    const face = get(createFaceUniformsBuffer(device)),
-      prefilter = get(createPrefilterUniformsBuffer(device));
-    scope._adopt('buffer', face, (value) => {
-      device.destroyBuffer(value);
-    });
-    scope._adopt('buffer', prefilter, (value) => {
-      device.destroyBuffer(value);
-    });
+    const face = adoptBuffer(get(createFaceUniformsBuffer(device)));
+    const prefilter = adoptBuffer(get(createPrefilterUniformsBuffer(device)));
     get(writeAllFaceUniforms(device, face));
-    get(writeAllPrefilterUniforms(device, prefilter, PREFILTER_SIZE, 'camera'));
-    const vertices = get(
-      device.createBuffer({
-        label: 'target-environment-vertices',
-        size: CUBEMAP_FACE_VERTICES.byteLength,
-        usage: 0x20 | 0x08,
-      }),
+    get(writeAllPrefilterUniforms(device, prefilter, PREFILTER_SIZE, 'camera', blurSigma));
+    const vertices = adoptBuffer(
+      get(
+        device.createBuffer({
+          label: 'target-environment-vertices',
+          size: CUBEMAP_FACE_VERTICES.byteLength,
+          usage: 0x20 | 0x08,
+        }),
+      ),
     );
-    scope._adopt('buffer', vertices, (value) => {
-      device.destroyBuffer(value);
-    });
     get(device.queue.writeBuffer(vertices, 0, CUBEMAP_FACE_VERTICES));
     get(await createIblPipelines(parent, device, factory, 'rgba16float'));
     if (!current() || !parent.isAlive()) return fail('superseded-target-environment');
@@ -215,12 +205,7 @@ export async function filterTargetEnvironment(input: {
     const source: RenderTargetEnvironmentSource = Object.freeze({
       kind: 'render-target-environment',
     });
-    sources.set(source, {
-      device,
-      scope,
-      skySh: output.skySh,
-      prefilter: output.prefilterView,
-    });
+    sources.set(source, { device, scope, skySh: output.skySh, prefilter: output.prefilterView });
     let released = false;
     return ok({
       source,
@@ -228,10 +213,7 @@ export async function filterTargetEnvironment(input: {
         if (released) return ok(undefined);
         released = true;
         sources.delete(source);
-        void device.queue.onSubmittedWorkDone().then(
-          () => scope.dispose(),
-          () => scope.dispose(),
-        );
+        disposeLater();
         return ok(undefined);
       },
     });

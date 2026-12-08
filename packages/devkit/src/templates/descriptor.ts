@@ -21,14 +21,13 @@ export type TemplateValidation =
   | { readonly ok: false; readonly error: TemplateDescriptorError };
 
 export function validateTemplateDescriptor(value: unknown): TemplateValidation {
-  if (typeof value !== 'object' || value === null) {
+  if (typeof value !== 'object' || value === null)
     return failCommand(
       'template-invalid',
       'a template descriptor object',
       'declare the template identity and purpose in template.json',
       {},
     );
-  }
   const candidate = value as Record<string, unknown>;
   const identity = candidate.defaultIdentity;
   if (
@@ -39,14 +38,13 @@ export function validateTemplateDescriptor(value: unknown): TemplateValidation {
     typeof (identity as Record<string, unknown>).name !== 'string' ||
     typeof (identity as Record<string, unknown>).packageName !== 'string' ||
     !Array.isArray(candidate.journeys)
-  ) {
+  )
     return failCommand(
       'template-invalid',
       'id, purpose, defaultIdentity, and journeys',
       'complete template.json before discovering the template',
       { ...(typeof candidate.id === 'string' ? { id: candidate.id } : {}) },
     );
-  }
   const defaultIdentity = identity as { readonly name: string; readonly packageName: string };
   const invalidJourneys =
     candidate.journeys.length === 0 ||
@@ -60,7 +58,7 @@ export function validateTemplateDescriptor(value: unknown): TemplateValidation {
     candidate.purpose.trim().length === 0 ||
     defaultIdentity.name.trim().length === 0 ||
     defaultIdentity.packageName.trim().length === 0;
-  if (invalidIdentity || invalidJourneys) {
+  if (invalidIdentity || invalidJourneys)
     return failCommand(
       invalidJourneys ? 'template-journey-missing' : 'template-invalid',
       invalidJourneys
@@ -71,7 +69,6 @@ export function validateTemplateDescriptor(value: unknown): TemplateValidation {
         : 'repair the template identity and purpose in template.json',
       { id: candidate.id },
     );
-  }
   return completeCommand({
     id: candidate.id,
     purpose: candidate.purpose,

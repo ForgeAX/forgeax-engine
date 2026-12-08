@@ -1,9 +1,9 @@
 ---
 name: forgeax-engine-rhi-debug
 description: >-
-  ForgeAX capture, replay and per-work diagnosis. Use when output is black, missing,
-  mis-lit, flickering, backend-divergent or unexplained, and to benchmark a GPU-bound
-  frame by replaying its capture (pass timing, skip ablation).
+  ForgeAX lightweight, AI-friendly GPU frame capture, per-pass readback, and timing.
+  Use when debugging visual defects (broken reflections, speckles, black/mis-lit/flickering
+  output, backend divergence) or benchmarking GPU passes.
 ---
 
 # forgeax-engine-rhi-debug
@@ -11,10 +11,14 @@ description: >-
 [Simplified Chinese](SKILL.zh-CN.md)
 
 > [!IMPORTANT]
-> Start difficult or unexplained rendering investigations here, before speculative
-> shader/material edits or broad instrumentation. Capture the real failing frame
-> and use GPU work and resource evidence to choose the repair owner. A concrete
-> startup, asset, or schema error can go directly to its named owner.
+> Rendering investigations combine code reading, reference lookup, live screenshots, and
+> frame capture—and RHI Debug is the engine's lightweight, AI-friendly way to inspect
+> actual GPU pass outputs and bindings. Whenever you see a visual defect (broken
+> reflections, speckles/noise, wrong lighting or post-process, resolution/depth mismatch,
+> black/missing output) or need multi-pass attribution, capture the real failing frame
+> before editing shaders; do not skip capture just because a cause looks guessable from
+> source alone. A concrete startup, asset, or schema error can go directly to its named
+> owner.
 >
 > Use it for an observed rendering failure or for a GPU-bound frame you are
 > optimizing ([GPU performance from a capture](#gpu-performance-from-a-capture)).
@@ -131,7 +135,7 @@ exports images/HTML/AI JSON, and needs no replay device for structural inspectio
    On a complete Three case timeout, inspect its `three-render-phase` and
    `three-render-replay` receipts before selecting the next performance owner.
    For recorder fallback without a usable WebGPU adapter, use the
-   [Browser without WebGPU route](../../scripts/ci/README.md#browser-without-webgpu).
+   [Browser without WebGPU route](../../scripts/ci/README.md).
    Keep its Worker, sixty-frame and decoded-tape checks in the Browser owner.
 
 If capture, replay, or readback is blocked, preserve the attempted command,
@@ -174,6 +178,16 @@ pnpm exec forgeax rhi inspect --artifact <path> --work-index <workIndex> --json
 pnpm exec forgeax rhi read --artifact <path> --reads '[{"binding":{"group":0,"binding":2},"workIndex":<workIndex>,"image":{"format":"rgba16float","width":256,"height":256,"tile":{"tileWidth":8,"tileHeight":8,"index":0,"border":1},"png":"probe0.png"}}]' --json
 pnpm exec forgeax rhi timing <path>
 ```
+
+### Contributor Vite dev demos
+
+Repo demos whose `vite.config.ts` mounts `vitePluginRhiDebug` (such as `apps/water/*`)
+attach the recorder automatically during `vite dev`. Start the demo with
+`FORGEAX_RHI_CAPTURE_ROOT=<dir>` (outside the source tree), call
+`await globalThis.__forgeax.captureFrame()` from the page or Playwright, and `POST`
+the raw `captured.value.bytes` with `content-type: application/x-forgeax-rhitape` to
+`/__forgeax-debug/tape?runId=<label>`. Inspect the saved `.rhitape` directly with
+`pnpm exec forgeax rhi summary|inspect|read|timing` above.
 
 Replay GPU benchmark: `rhi timing <path>` replays the tape `--warmup` (default
 3, discarded) plus `--repeat` (default 20) times back to back, restoring state
@@ -396,12 +410,14 @@ occur before motion captures are emitted.
 | `handoff-raw-<side>-<mode>.bin` | Unmodified Screen/World ray and receiver readback for a completed control |
 | `motion-captures.json` and `*.rhitape` | Renderer motion and inspection captures when produced |
 
+For a directional-support assertion, inspect `[screen-probe-support]` in the job log
+for resolve, filter, pixel, history and validation evidence.
 Read the timing and result fields in `handoff-result.json`.
 `jq '.controls | keys' handoff-result.json` lists completed controls. Inspect
 the matching raw file against the test's
 readback layout in `screen-probe-support.dawn.test.ts`; the JSON also carries
 the downstream production-support result. Keep the 180-second case bound and
-all original controls. See the [CI artifact contract](../../scripts/ci/README.md#screen-probe-dawn-failure-evidence).
+all original controls. See the [CI artifact contract](../../scripts/ci/README.md).
 
 ## Verification
 

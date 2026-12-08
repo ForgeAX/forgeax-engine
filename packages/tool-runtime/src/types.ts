@@ -278,93 +278,52 @@ export interface ArtifactRef {
   readonly mediaType?: string;
   readonly sizeBytes?: number;
 }
+type ToolFailure<Code extends string, Detail> = Readonly<{
+  code: Code;
+  expected: string;
+  hint: string;
+  detail: Detail;
+}>;
 
 export type ToolRuntimeError =
-  | {
-      readonly code: 'tool-bootstrap-not-clone-safe';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly message: string };
-    }
-  | {
-      readonly code: 'tool-migration-live-state';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly path: string; readonly key: string };
-    }
-  | {
-      readonly code: 'tool-invalid-args';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly message: string; readonly value: JsonValue };
-    }
-  | {
-      readonly code: 'tool-capability-unavailable';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly capability: string; readonly realm: ToolRealm };
-    }
-  | {
-      readonly code: 'tool-snapshot-stale';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly expectedDigest: string; readonly actualDigest: string };
-    }
-  | {
-      readonly code: 'tool-artifact-incomplete';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly missing: readonly ToolEvidenceKind[]; readonly runId: string };
-    }
-  | {
-      readonly code: 'tool-run-cancelled';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly reason: string };
-    }
-  | {
-      readonly code: 'tool-run-timeout';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly deadlineMs: number };
-    }
-  | {
-      readonly code: 'tool-run-disconnected';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly transport: string };
-    }
-  | {
-      readonly code: 'tool-run-terminal';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: {
+  | ToolFailure<'tool-bootstrap-not-clone-safe', { readonly message: string }>
+  | ToolFailure<'tool-migration-live-state', { readonly path: string; readonly key: string }>
+  | ToolFailure<'tool-invalid-args', { readonly message: string; readonly value: JsonValue }>
+  | ToolFailure<
+      'tool-capability-unavailable',
+      { readonly capability: string; readonly realm: ToolRealm }
+    >
+  | ToolFailure<
+      'tool-snapshot-stale',
+      { readonly expectedDigest: string; readonly actualDigest: string }
+    >
+  | ToolFailure<
+      'tool-artifact-incomplete',
+      { readonly missing: readonly ToolEvidenceKind[]; readonly runId: string }
+    >
+  | ToolFailure<'tool-run-cancelled', { readonly reason: string }>
+  | ToolFailure<'tool-run-timeout', { readonly deadlineMs: number }>
+  | ToolFailure<'tool-run-disconnected', { readonly transport: string }>
+  | ToolFailure<
+      'tool-run-terminal',
+      {
         readonly runId: string;
         readonly outcome: ToolTerminal<unknown>['outcome'];
-      };
-    }
-  | {
-      readonly code: 'tool-cleanup-failed';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly runId: string; readonly message: string };
-    }
-  | {
-      readonly code: 'tool-domain-failed';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: {
+      }
+    >
+  | ToolFailure<'tool-cleanup-failed', { readonly runId: string; readonly message: string }>
+  | ToolFailure<
+      'tool-domain-failed',
+      {
         readonly code: string;
         readonly payload?: JsonValue;
         readonly suggestedOperation?: string;
         readonly recovery?: readonly ToolRecoveryAction[];
-      };
-    }
-  | {
-      readonly code: 'tool-artifact-manifest-invalid';
-      readonly expected: string;
-      readonly hint: string;
-      readonly detail: { readonly reason: string; readonly runId?: string };
-    };
+      }
+    >
+  | ToolFailure<
+      'tool-artifact-manifest-invalid',
+      { readonly reason: string; readonly runId?: string }
+    >;
 
 export type ToolRuntimeErrorCode = ToolRuntimeError['code'];

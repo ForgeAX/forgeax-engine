@@ -13,9 +13,10 @@ import { prepareBatchExecution } from '../gpu-driven/batch-execution';
 import { BatchTopology } from '../gpu-driven/batch-topology';
 import { GpuDrivenProduction } from '../gpu-driven/production-raster';
 import {
+  createRasterPipelines,
   type ProjectedRasterClass,
+  type RasterPipelineShape,
   rasterClassFor,
-  selectRasterPipeline,
 } from '../gpu-driven/production-raster-classes';
 import { prepareBatchRows } from '../gpu-driven/production-raster-prepare';
 import { GpuBuffer } from '../gpu-resource';
@@ -55,10 +56,27 @@ function updateSnapshot(value: RenderableSnapshot) {
   };
 }
 
+function selectedFragment(entry: string): string | undefined {
+  let selected: MaterialShaderArtifact | undefined;
+  const shape = {
+    artifact: { material: 'fixture', pass: 'forward' },
+    layoutProjection: {},
+    topology: 'triangle-list',
+    format: 'rgba8unorm',
+    sampleCount: 1,
+    raster: {
+      pipeline: (...args: unknown[]) => {
+        selected = args[7] as MaterialShaderArtifact;
+        return ok({});
+      },
+    },
+  } as unknown as RasterPipelineShape;
+  createRasterPipelines(shape)(entry)(['rgba8unorm']).unwrap();
+  return selected?.fragmentEntry;
+}
+
 it('selects the dedicated colorless coverage pipeline', () => {
-  const predepthPipelineFor = vi.fn();
-  const batch = { pipelines: { predepthPipelineFor } } as unknown as ProjectedRasterClass;
-  expect(selectRasterPipeline(batch, 'fs_depth_masked', false)).toBe(predepthPipelineFor);
+  expect(selectedFragment('fs_depth_masked')).toBe('fs_depth_masked');
 });
 
 it('keeps an authored Forward program without proven depth coverage out of the GPU scene prepasses', () => {
@@ -80,11 +98,7 @@ it('keeps an authored Forward program without proven depth coverage out of the G
 });
 
 it('preserves the explicit Forward screen entry and the prepared Cluster authority', () => {
-  const screenPipelineFor = vi.fn();
-  const batch = {
-    pipelines: { pipelineFor: vi.fn(), screenPipelineFor },
-  } as unknown as ProjectedRasterClass;
-  expect(selectRasterPipeline(batch, 'fs_forward_screen', false)).toBe(screenPipelineFor);
+  expect(selectedFragment('fs_forward_screen')).toBe('fs_forward_screen');
   expect(
     clusteredLightingActive({
       kind: 'clustered',
@@ -459,7 +473,7 @@ it.each([
     temporalFrameTransaction: createTemporalFrameTransaction({ deviceEpoch: 0 }),
     temporalView: new TemporalViewHistory(),
     compiledFrameGraph: null,
-    compiledFrameGraphGeneration: 0,
+    graphGeneration: 0,
     retiredCompiledFrameGraphs: new Set(),
     materialBgAssemblyCache: new MaterialBgAssemblyCache(),
     meshBindGroupCache: new WeakMap(),
@@ -541,7 +555,7 @@ it.each([
     expect(current.selection.has(selectedSource.snapshot, 0)).toBe(true);
     expect(errors).toHaveLength(0);
     expect(next).toBe(first);
-    expect(state.compiledFrameGraphGeneration).toBe(1);
+    expect(state.graphGeneration).toBe(1);
     expect(afterInfo.resources).toEqual(firstInfo.resources);
     expect(afterInfo.passes).toEqual(firstInfo.passes);
     // Retiring either graph must not own or destroy either asset texture.
@@ -607,9 +621,8 @@ it('separates physical layouts, specializations and selected programs after reso
       () => selected,
     ).unwrap();
     const rows = prepareBatchRows(batch, { mesh: resident, execution });
-    const key = rows.fact?.rasterClassKey;
-    if (key === undefined) throw Error('missing prepared raster class');
-    return key;
+    if (rows.fact === undefined) throw Error('missing prepared raster class');
+    return rows.fact;
   };
   const materialSource = (snapshot: MaterialSnapshot): RenderableSnapshot => {
     const material = new MaterialResource(snapshot);
@@ -634,6 +647,8 @@ it('separates physical layouts, specializations and selected programs after reso
       { ...originalMesh, indexBuffer: replacedMesh.indexBuffer },
       artifact,
     ],
+    ['vertex bytes', original, { ...originalMesh, vboBytes: originalMesh.vboBytes + 4 }, artifact],
+    ['index bytes', original, { ...originalMesh, iboBytes: originalMesh.iboBytes + 4 }, artifact],
     ['index format', original, { ...originalMesh, indexFormat: 'uint32' }, artifact],
     ['shader UV ABI', original, originalMesh, { ...artifact, uvSetCount: 2 }],
     [
@@ -685,7 +700,17 @@ it('separates physical layouts, specializations and selected programs after reso
   ];
   try {
     for (const [name, source, resident, selected] of cases) {
-      expect(classFor(source, resident, selected), name).not.toBe(baseline);
+      const facts = classFor(source, resident, selected);
+      expect(facts.rasterClassKey, name).not.toBe(baseline.rasterClassKey);
+      expect(facts.recordingRasterClassKey === baseline.recordingRasterClassKey, name).toBe(
+        [
+          'physical buffers',
+          'vertex buffer',
+          'index buffer',
+          'vertex bytes',
+          'index bytes',
+        ].includes(name),
+      );
     }
     const customId = 'game::custom-coverage';
     const customMaterial = { ...original.material.snapshot, materialShaderId: customId };
@@ -702,9 +727,9 @@ it('separates physical layouts, specializations and selected programs after reso
         };
       }),
     };
-    expect(classFor(customSource, originalMesh, { ...artifact, material: customId })).not.toBe(
-      baseline,
-    );
+    const custom = classFor(customSource, originalMesh, { ...artifact, material: customId });
+    expect(custom.rasterClassKey).not.toBe(baseline.rasterClassKey);
+    expect(custom.recordingRasterClassKey).not.toBe(baseline.recordingRasterClassKey);
   } finally {
     for (const resident of [originalMesh, replacedMesh]) {
       resident.vertexBuffer.destroy().unwrap();
@@ -829,7 +854,7 @@ it.each([
     temporalFrameTransaction: createTemporalFrameTransaction({ deviceEpoch: 0 }),
     temporalView: new TemporalViewHistory(),
     compiledFrameGraph: null,
-    compiledFrameGraphGeneration: 0,
+    graphGeneration: 0,
     retiredCompiledFrameGraphs: new Set(),
     materialBgAssemblyCache: new MaterialBgAssemblyCache(),
     meshBindGroupCache: new WeakMap(),
@@ -839,13 +864,14 @@ it.each([
   const errors: unknown[] = [];
   const errorRegistry = new RhiErrorListenerRegistry();
   errorRegistry.add((error) => errors.push(error));
+  const internals = {
+    device,
+    errorRegistry,
+    deviceScope: DeviceScope.create(0, 'view-graph-test'),
+  } as unknown as RenderSystemInternals;
   const compile = () => {
     const graph = compileAndAdoptViewGraph({
-      internals: {
-        device,
-        errorRegistry,
-        deviceScope: DeviceScope.create(0, 'view-graph-test'),
-      } as unknown as RenderSystemInternals,
+      internals,
       frameState: state,
       pipelineState: { format: 'rgba8unorm', colorAttachmentFormat: 'rgba8unorm' } as PipelineState,
       camera: makeZeroCameraFallbackSnapshot(),
@@ -894,7 +920,7 @@ it.each([
       current = prepare();
       const next = compile();
       encode(next);
-      expect(state.compiledFrameGraphGeneration).toBe(1);
+      expect(state.graphGeneration).toBe(1);
       expect(next).toBe(first);
       // The first Deferred draw may lazily create its PSO; subsequent route
       // changes must reuse the graph's already selected pipeline closures.
@@ -917,7 +943,7 @@ it.each([
     const changedLayout = compile();
     encode(changedLayout);
     expect(changedLayout).not.toBe(first);
-    expect(state.compiledFrameGraphGeneration).toBe(2);
+    expect(state.graphGeneration).toBe(2);
     const changedVertexLayout = pipelines.mock.calls.at(-1)?.[0].vertex.buffers;
     expect(changedVertexLayout).not.toEqual(initialVertexLayout);
 
@@ -929,7 +955,7 @@ it.each([
     const changedAbi = compile();
     encode(changedAbi);
     expect(changedAbi).not.toBe(changedLayout);
-    expect(state.compiledFrameGraphGeneration).toBe(3);
+    expect(state.graphGeneration).toBe(3);
     expect(pipelines.mock.calls.at(-1)?.[0].vertex.buffers).not.toEqual(changedVertexLayout);
   } finally {
     draws.mockRestore();
@@ -1035,7 +1061,7 @@ it('retains shared mesh residency when replacement grows the shared GPU input bu
     temporalFrameTransaction: createTemporalFrameTransaction({ deviceEpoch: 0 }),
     temporalView: new TemporalViewHistory(),
     compiledFrameGraph: null,
-    compiledFrameGraphGeneration: 0,
+    graphGeneration: 0,
     retiredCompiledFrameGraphs: new Set(),
     materialBgAssemblyCache: new MaterialBgAssemblyCache(),
     meshBindGroupCache: new WeakMap(),
@@ -1127,7 +1153,7 @@ it('retains shared mesh residency when replacement grows the shared GPU input bu
     expect(replacement.mesh.indexBuffer?.isDestroyed).toBe(false);
     encode(replacementGraph);
     store.trackMeshSubmission(newCompleted);
-    expect(state.compiledFrameGraphGeneration).toBe(1);
+    expect(state.graphGeneration).toBe(1);
     expect(replacementGraph.inspect().passes.map((pass) => pass.name)).toEqual(
       beforeInfo.passes.map((pass) => pass.name),
     );

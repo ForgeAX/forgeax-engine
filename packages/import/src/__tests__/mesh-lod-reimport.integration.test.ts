@@ -4,12 +4,12 @@ import { reconcileMeshLodMeta } from '../mesh-lod.js';
 describe('mesh LOD reimport identity', () => {
   it('keeps coverage attached to sourceKey instead of array position', () => {
     const result = reconcileMeshLodMeta(
-      [{ sourceKey: 'root/lod1', meshGuid: 'guid-1', screenCoverage: 0.5 }],
-      [{ sourceKey: 'root/lod1', meshGuid: 'guid-1', screenCoverage: 0.5 }],
+      [{ sourceKey: 'root/lod1', meshGuid: 'guid-1', screenSize: 0.5 }],
+      [{ sourceKey: 'root/lod1', meshGuid: 'guid-1', screenSize: 0.5 }],
     );
     expect(result).toMatchObject({
       ok: true,
-      value: { lods: [{ meshGuid: 'guid-1', screenCoverage: 0.5 }] },
+      value: { lods: [{ meshGuid: 'guid-1', screenSize: 0.5 }] },
     });
   });
 });
@@ -25,16 +25,16 @@ it('admits legacy retained entries before preserving coverage and checking ident
     4,
     {},
     { sourceKey: 'incomplete' },
-    { sourceKey: 'root/lod1', meshGuid: 'guid-1', screenCoverage: 0.3 },
+    { sourceKey: 'root/lod1', meshGuid: 'guid-1', screenSize: 0.3 },
   ];
   expect(reconcileMeshLodMeta(retained, next)).toMatchObject({
     ok: true,
-    value: { lods: [{ ...next[0], screenCoverage: 0.3 }] },
+    value: { lods: [{ ...next[0], screenSize: 0.3 }] },
   });
   expect(
     reconcileMeshLodMeta(retained, [{ sourceKey: 'root/lod1', meshGuid: 'changed' }]),
   ).toMatchObject({ ok: false, error: { code: 'mesh-lod-authority-conflict' } });
-  expect(reconcileMeshLodMeta([{ ...next[0], screenCoverage: NaN }], next)).toMatchObject({
+  expect(reconcileMeshLodMeta([{ ...next[0], screenSize: NaN }], next)).toMatchObject({
     ok: false,
     error: { code: 'mesh-lod-contract-invalid' },
   });

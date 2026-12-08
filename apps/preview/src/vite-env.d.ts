@@ -15,3 +15,8 @@ declare module '*.wgsl' {
   const value: { readonly hash: string; readonly wgsl: string };
   export default value;
 }
+
+declare module '*?bytes' {
+  const bytes: Uint8Array;
+  export default bytes;
+}

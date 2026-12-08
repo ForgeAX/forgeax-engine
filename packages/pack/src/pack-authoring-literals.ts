@@ -27,6 +27,89 @@ export interface PackAuthoringDeclaration {
   readonly generationSource: string;
 }
 
+/** Parse TS/JS text into a TypeScript AST with parent pointers enabled. */
+export function parseSourceAst(
+  path: string,
+  text: string,
+  options?: { readonly target?: ts.ScriptTarget; readonly scriptKind?: ts.ScriptKind },
+): ts.SourceFile {
+  return ts.createSourceFile(
+    path,
+    text,
+    options?.target ?? ts.ScriptTarget.Latest,
+    true,
+    options?.scriptKind,
+  );
+}
+
+/** Pre-order depth-first AST walk using `ts.forEachChild`. */
+export function walkSourceAst(root: ts.Node, visit: (node: ts.Node) => void): void {
+  const step = (node: ts.Node): void => {
+    visit(node);
+    ts.forEachChild(node, step);
+  };
+  step(root);
+}
+
+export function isDynamicImportCall(node: ts.Node): node is ts.CallExpression {
+  return ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword;
+}
+
+/** Extract the literal module specifier from a static import or re-export declaration. */
+export function staticModuleSpecifier(node: ts.Node): string | undefined {
+  return (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+    node.moduleSpecifier !== undefined &&
+    ts.isStringLiteral(node.moduleSpecifier)
+    ? node.moduleSpecifier.text
+    : undefined;
+}
+
+/** Extract static or single-literal dynamic `import(...)` specifiers from any AST node. */
+export function literalImportSpecifier(
+  node: ts.Node,
+): { readonly specifier: string; readonly dynamic: boolean } | undefined {
+  const staticSpecifier = staticModuleSpecifier(node);
+  if (staticSpecifier !== undefined) return { specifier: staticSpecifier, dynamic: false };
+  if (
+    isDynamicImportCall(node) &&
+    node.arguments.length === 1 &&
+    node.arguments[0] !== undefined &&
+    ts.isStringLiteral(node.arguments[0])
+  )
+    return { specifier: node.arguments[0].text, dynamic: true };
+  return undefined;
+}
+
+/** Top-level `import type` and `export type ... from` literal module specifiers. */
+export function typeOnlyModuleSpecifiers(text: string): string[] {
+  const specifiers: string[] = [];
+  for (const statement of parseSourceAst('pack-source.ts', text).statements) {
+    const typeOnly =
+      (ts.isImportDeclaration(statement) && statement.importClause?.isTypeOnly === true) ||
+      (ts.isExportDeclaration(statement) && statement.isTypeOnly);
+    const specifier = typeOnly ? staticModuleSpecifier(statement) : undefined;
+    if (specifier !== undefined) specifiers.push(specifier);
+  }
+  return specifiers;
+}
+
+/** Apply one TypeScript AST transformer and print the resulting file, disposing its context. */
+export function transformSourceAst(
+  file: ts.SourceFile,
+  transformer: ts.TransformerFactory<ts.SourceFile>,
+  printer: ts.Printer = ts.createPrinter(),
+  failureMessage = `AST rewrite failed for ${file.fileName}`,
+): string {
+  const transformed = ts.transform(file, [transformer]);
+  try {
+    const rewritten = transformed.transformed[0];
+    if (rewritten === undefined) throw new Error(failureMessage);
+    return printer.printFile(rewritten);
+  } finally {
+    transformed.dispose();
+  }
+}
+
 export function packSourceRevision(source: string): string {
   return `sha256:${createHash('sha256').update(source).digest('hex')}`;
 }
@@ -190,13 +273,7 @@ export function readPackAuthoringDeclaration(
   source: string,
 ): Result<PackAuthoringDeclaration, PackAuthoringError> {
   try {
-    const file = ts.createSourceFile(
-      sourcePath,
-      source,
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.TS,
-    );
+    const file = parseSourceAst(sourcePath, source, { scriptKind: ts.ScriptKind.TS });
     const syntax = (file as ts.SourceFile & { readonly parseDiagnostics: readonly ts.Diagnostic[] })
       .parseDiagnostics;
     if (syntax[0])

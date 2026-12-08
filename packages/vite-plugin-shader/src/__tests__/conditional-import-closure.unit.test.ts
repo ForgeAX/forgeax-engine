@@ -1,5 +1,5 @@
+import { filterImportsByDefines } from '@forgeax/engine-shader-compiler';
 import { describe, expect, it } from 'vitest';
-import { filterImportsByDefines } from '../engine-inputs/prepare-engine-shader-source';
 
 const imports = Object.fromEntries(
   ['first', 'second', 'third', 'live'].map((id) => [id, `#define_import_path ${id}`]),

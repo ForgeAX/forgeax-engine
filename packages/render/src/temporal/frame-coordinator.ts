@@ -105,6 +105,21 @@ function failure(code: TemporalFrameErrorCode, hint: string): TemporalFrameError
   };
 }
 
+const EMPTY_COVERAGE: TemporalFrameSnapshot['coverage'] = Object.freeze({
+  exactContributorIds: [],
+  reactiveContributorIds: [],
+  missingContributorIds: [],
+  omittedMissingContributorCount: 0,
+});
+
+function hasTemporalDemand(input: TemporalFrameBeginInput): boolean {
+  return (
+    isTemporalAntialias(input.antialias) ||
+    input.temporalDemand === true ||
+    (input.consumerIds?.length ?? 0) > 0
+  );
+}
+
 /**
  * Renderer-owned temporal transaction. It has no graph or backend dependency:
  * graph assembly supplies the four phase callbacks and only submit publishes
@@ -122,12 +137,7 @@ export class TemporalFrameCoordinator<T = unknown> {
   private historyDirection: 'a-to-b' | 'b-to-a' = 'a-to-b';
   private temporalFrameIndex = 0;
   private lastSubmittedView: SubmittedTemporalView | undefined;
-  private coverage: TemporalFrameSnapshot<T>['coverage'] = {
-    exactContributorIds: [],
-    reactiveContributorIds: [],
-    missingContributorIds: [],
-    omittedMissingContributorCount: 0,
-  };
+  private coverage: TemporalFrameSnapshot<T>['coverage'] = EMPTY_COVERAGE;
   private readonly historyAttempts = new WeakMap<object, TaaHistoryAttempt>();
 
   constructor(
@@ -143,52 +153,35 @@ export class TemporalFrameCoordinator<T = unknown> {
   }
 
   begin(input: TemporalFrameBeginInput<T>): Result<TemporalFrameCandidate<T>, TemporalFrameError> {
-    const consumerIds = Object.freeze([...(input.consumerIds ?? [])]);
-    const demanded =
-      isTemporalAntialias(input.antialias) ||
-      input.temporalDemand === true ||
-      consumerIds.length > 0;
-    if (!demanded) {
-      return ok({
-        epoch: this.epoch,
-        current: input.current,
-        previous: this.previous,
-        history: { direction: this.historyDirection, valid: false },
-        contributors: Object.freeze([...(input.contributors ?? [])]),
-        requiredContributorIds: Object.freeze([...(input.requiredContributorIds ?? [])]),
-        consumerIds,
-        ...(input.temporalView === undefined ? {} : { temporalView: input.temporalView }),
-      });
-    }
-    if (input.available === false) {
+    const demanded = hasTemporalDemand(input);
+    const makeCandidate = (epoch: number, valid: boolean): TemporalFrameCandidate<T> => ({
+      epoch,
+      current: input.current,
+      previous: this.previous,
+      history: { direction: this.historyDirection, valid },
+      contributors: Object.freeze([...(input.contributors ?? [])]),
+      requiredContributorIds: Object.freeze([...(input.requiredContributorIds ?? [])]),
+      consumerIds: Object.freeze([...(input.consumerIds ?? [])]),
+      ...(input.temporalView === undefined ? {} : { temporalView: input.temporalView }),
+    });
+    if (!demanded) return ok(makeCandidate(this.epoch, false));
+    if (input.available === false)
       return err(
         failure('taa-unavailable', 'enable rgba16float temporal targets and retry the frame'),
       );
-    }
-    if (this.active !== undefined) {
+    if (this.active !== undefined)
       return err(
         failure(
           'temporal-active',
           'commit or abort the active temporal frame before beginning another',
         ),
       );
-    }
-    const candidate: TemporalFrameCandidate<T> = {
-      epoch: this.epoch + 1,
-      current: input.current,
-      previous: this.previous,
-      history: { direction: this.historyDirection, valid: this.previous !== undefined },
-      contributors: Object.freeze([...(input.contributors ?? [])]),
-      requiredContributorIds: Object.freeze([...(input.requiredContributorIds ?? [])]),
-      consumerIds,
-      ...(input.temporalView === undefined ? {} : { temporalView: input.temporalView }),
-    };
-    if (isTemporalAntialias(input.antialias)) {
-      this.historyAttempts.set(candidate, this.historyStore.begin());
-    }
+    const candidate = makeCandidate(this.epoch + 1, this.previous !== undefined);
+    const taa = isTemporalAntialias(input.antialias);
+    if (taa) this.historyAttempts.set(candidate, this.historyStore.begin());
     this.active = candidate;
     this.attempt = 'active';
-    this.historyAttempt = isTemporalAntialias(input.antialias) ? 'active' : 'none';
+    this.historyAttempt = taa ? 'active' : 'none';
     this.lastFailure = undefined;
     return ok(candidate);
   }
@@ -245,13 +238,7 @@ export class TemporalFrameCoordinator<T = unknown> {
     const started = this.begin(input);
     if (!started.ok) return started;
     const candidate = started.value;
-    if (
-      !isTemporalAntialias(input.antialias) &&
-      input.temporalDemand !== true &&
-      (input.consumerIds?.length ?? 0) === 0
-    ) {
-      return ok(undefined);
-    }
+    if (!hasTemporalDemand(input)) return ok(undefined);
     try {
       const built = phases.build();
       phases.encode(built);
@@ -340,12 +327,7 @@ export class TemporalFrameCoordinator<T = unknown> {
     this.attempt = 'none';
     this.historyAttempt = 'none';
     this.lastFailure = undefined;
-    this.coverage = {
-      exactContributorIds: [],
-      reactiveContributorIds: [],
-      missingContributorIds: [],
-      omittedMissingContributorCount: 0,
-    };
+    this.coverage = EMPTY_COVERAGE;
     this.consumerIds = [];
   }
 }

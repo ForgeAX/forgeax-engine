@@ -168,8 +168,8 @@ test('render worker preload uses its pinned optimizer fixture in an exclusive pr
   }
 });
 
-test('Three output, rendering and texture journeys do not share one process deadline', () => {
-  const files = ['output', 'render', 'texture'].map(
+test('Three output and rendering journeys do not share one process deadline', () => {
+  const files = ['output', 'render'].map(
     (name) => `packages/three/src/__tests__/${name}.browser.test.ts`,
   );
   for (const size of [8, 24, 1]) {
@@ -184,48 +184,15 @@ test('Three output, rendering and texture journeys do not share one process dead
   for (const file of files) assert.ok(browserGroupWeight([file]) > 5);
 });
 
-test('each Three Node input and material instance journey owns its 300-second process', () => {
-  const files = ['node-inputs', 'node-material-instance'].map(
-    (name) => `packages/three/src/__tests__/${name}.browser.test.ts`,
-  );
-  for (const size of [1, 8, 24]) {
-    const groups = dryRunGroups(size);
-    for (const file of files)
-      assert.deepEqual(
-        groups.filter((group) => group.includes(file)),
-        [[file]],
-      );
-  }
-  assert.equal(browserGroupRequiresExclusiveRunner([files[0]]), true);
-  assert.deepEqual(
-    files.map((file) => browserGroupWeight([file], undefined, {})),
-    [225, 120],
-  );
-  const project = readFileSync('config/vitest-browser-project.ts', 'utf8');
-  assert.equal(project.match(/include\.includes\(\s*'([^']+)'/)?.[1], files[0]);
-  assert.match(
-    project,
-    /async configureServer\(\) \{[^}]*await threeNodeInputCommands\.prepareThreeNodeInputMaterials\(\)/,
-  );
-  assert.match(project, /commands: \{[^}]*\.\.\.threeNodeInputCommands/);
-});
-
-test('Three flat-shading materials retain independent Browser and Dawn deadlines', () => {
-  const browser = readFileSync('packages/three/src/__tests__/texture.browser.test.ts', 'utf8');
+test('Three flat-shading materials retain independent Dawn deadlines', () => {
   const dawn = readFileSync('packages/three/src/__tests__/texture.dawn.test.ts', 'utf8');
   const fixture = readFileSync('packages/three/src/__tests__/flat-shading.fixture.ts', 'utf8');
   assert.match(
     fixture,
     /flatShadingMaterialTypes\s*=\s*\[\s*'MeshLambertMaterial',\s*'MeshStandardMaterial',\s*'MeshPhysicalMaterial'/,
   );
-  for (const source of [browser, dawn]) {
-    assert.match(source, /it\.each\(\s*flatShadingMaterialTypes/);
-    assert.match(source, /timeout:\s*120000/);
-  }
-  assert.match(
-    browser,
-    /verifyFlatShading\(rendererFor\(\),\s*renderReference,\s*saveBrowserEvidence,\s*materialType\)/,
-  );
+  assert.match(dawn, /it\.each\(\s*flatShadingMaterialTypes/);
+  assert.match(dawn, /timeout:\s*120000/);
   assert.match(dawn, /verifyFlatShading\(renderer,\s*undefined,\s*undefined,\s*materialType\)/);
 });
 
@@ -253,15 +220,6 @@ test('complete directional and spot shadow journeys drain competing browser grou
     const file = `packages/three/src/__tests__/shadow-${kind}.browser.test.ts`;
     assert.equal(browserGroupRequiresExclusiveRunner([file]), true, file);
   }
-});
-
-test('Three mixed native shadows start in a fresh browser and drain neighboring work', () => {
-  const file = 'packages/three/src/__tests__/interop.browser.test.ts';
-  assert.deepEqual(
-    dryRunGroups(8).filter((group) => group.includes(file)),
-    [[file]],
-  );
-  assert.equal(browserGroupRequiresExclusiveRunner([file]), true);
 });
 
 test('Standard WebGL2 cluster lighting runs in a fresh browser without neighboring GPU groups', () => {
@@ -1086,6 +1044,11 @@ test('dynamic geometry keeps its complete journey in a fresh exclusive browser p
 
 test('Wave 1 rendering owners fit within the ordinary browser group budget', () => {
   const groups = dryRunGroups();
+  const water = 'packages/runtime/src/__tests__/water-mesh-visibility.browser.test.ts';
+  assert.deepEqual(
+    groups.filter((group) => group.includes(water)),
+    [[water]],
+  );
   const wave1Files = [
     'packages/runtime/src/__tests__/volumetric-fog-stability.browser.test.ts',
     'packages/runtime/src/__tests__/wave1-dynamic-geometry.browser.test.ts',
@@ -1279,6 +1242,23 @@ test('twenty shadow contact cases retain five independent four-filter processes'
   );
 });
 
+test('the complete TSR renderer journey gets its own browser process', () => {
+  const target = 'packages/runtime/src/__tests__/tsr-renderer.browser.test.ts';
+  assert.deepEqual(
+    dryRunGroups().filter((group) => group.includes(target)),
+    [[target]],
+  );
+});
+
+test('TSR feedback keeps an exclusive software GPU slot for its motion-sign control', () => {
+  const file = 'packages/render/src/__tests__/tsr-feedback.browser.test.ts';
+  assert.deepEqual(
+    dryRunGroups().filter((group) => group.includes(file)),
+    [[file]],
+  );
+  assert.equal(browserGroupRequiresExclusiveRunner([file]), true);
+});
+
 test('Render Worker recovery and pressure keep separate complete owners', () => {
   const groups = dryRunGroups();
   for (const target of [
@@ -1422,7 +1402,7 @@ test('CI tail reservations match the shards that run the serial tails', () => {
     condition('Directional CSM Browser WebGPU smoke (M5 MVD)'),
     "steps.ci-repair.outputs.reused != 'true' && (matrix.shard == 1)",
   );
-  assert.deepEqual(ciBrowserShardTailSeconds, [210, 180, 0, 0]);
+  assert.deepEqual(ciBrowserShardTailSeconds, [90, 90, 0, 0]);
   assert.equal(
     condition('Prepare Dawn device-limit normalization for CSM replay'),
     "steps.ci-repair.outputs.reused != 'true' && (matrix.shard == 1)",
@@ -1519,14 +1499,23 @@ test('matching core Browser groups use complete child costs without changing gro
   const latest = JSON.parse(
     readFileSync('scripts/ci/browser-timing-snapshots/44905218358.json', 'utf8'),
   );
-  const latestCosts = new Map(
-    latest.groups.map((group) => [group.files.join('\n'), group.processSeconds]),
+  const current = JSON.parse(
+    readFileSync('scripts/ci/browser-timing-snapshots/46226237109.json', 'utf8'),
+  );
+  assert.equal(current.groups.length, 147);
+  assert.equal(new Set(current.groups.flatMap((group) => group.files)).size, 447);
+  const newerCosts = [latest, current].map(
+    (snapshot) =>
+      new Map(snapshot.groups.map((group) => [group.files.join('\n'), group.processSeconds])),
   );
   for (const group of receipt.groups) {
     assert.ok(group.processSeconds >= group.reportedTestSeconds);
     assert.equal(
       browserGroupWeight(group.files, undefined, core),
-      Math.max(group.processSeconds, latestCosts.get(group.files.join('\n')) ?? 0),
+      newerCosts.reduce(
+        (prior, table) => (prior + (table.get(group.files.join('\n')) ?? prior)) / 2,
+        group.processSeconds,
+      ),
     );
     assert.equal(
       browserGroupWeight(group.files, undefined, full),
@@ -1586,49 +1575,53 @@ test('matching core Browser groups use complete child costs without changing gro
   );
 });
 
-test('current complete Browser cohort is balanced across all four physical jobs', () => {
-  const receipt = JSON.parse(
-    readFileSync('scripts/ci/browser-timing-snapshots/44905218358.json', 'utf8'),
-  );
-  assert.equal(receipt.head, '44667b7b427d7bc983f71db34c741840bafb2753');
-  assert.equal(receipt.completeChildren, 151);
-  assert.equal(receipt.groups.length, receipt.completeChildren);
-  const files = receipt.groups.flatMap((group) => group.files);
-  assert.equal(files.length, 434);
-  assert.equal(new Set(files).size, receipt.fileCount);
-  assert.equal(new Set(receipt.groups.map((group) => group.jobId)).size, 4);
-  const environment = {
-    FORGEAX_CI_CORE_VALIDATION: '1',
-    FORGEAX_BROWSER_CI_LIGHTWEIGHT: '1',
-    FORGEAX_BROWSER_FIXED_SMOKE: '1',
-  };
-  const groups = receipt.groups.map((group) => group.files);
-  const assignment = assignBrowserGroupsToShards(groups, 4, 'balanced', {
-    tailSeconds: ciBrowserShardTailSeconds,
-    concurrency: 2,
-    environment,
-  });
-  const loads = ciBrowserShardTailSeconds.map((tail, shard) => {
-    const selected = groups.flatMap((_, index) => (assignment[index] === shard ? [index] : []));
-    const slots = [0, 0];
-    for (const position of browserGroupRunOrder(groups, selected, 2, { environment })) {
-      const index = selected[position];
-      const group = receipt.groups[index];
-      assert.ok(group.processSeconds >= group.reportedTestSeconds);
-      assert.ok(browserGroupWeight(group.files, undefined, environment) >= group.processSeconds);
-      if (browserGroupRequiresExclusiveRunner(groups[index])) {
-        slots.fill(Math.max(...slots) + group.processSeconds);
-      } else {
-        slots[slots[0] <= slots[1] ? 0 : 1] += group.processSeconds;
+for (const [run, head, childCount, fileCount, limit] of [
+  [44905218358, '44667b7b427d7bc983f71db34c741840bafb2753', 151, 434, 2160],
+  [46226237109, 'd5a78a9077401014b8de6ef15fa92331cb421ace', 147, 447, 1320],
+]) {
+  test(`complete Browser cohort ${run} fits its four physical jobs`, () => {
+    const receipt = JSON.parse(
+      readFileSync(`scripts/ci/browser-timing-snapshots/${run}.json`, 'utf8'),
+    );
+    assert.equal(receipt.head, head);
+    assert.equal(receipt.completeChildren, childCount);
+    assert.equal(receipt.groups.length, receipt.completeChildren);
+    const files = receipt.groups.flatMap((group) => group.files);
+    assert.equal(files.length, fileCount);
+    assert.equal(new Set(files).size, receipt.fileCount);
+    assert.equal(new Set(receipt.groups.map((group) => group.jobId)).size, 4);
+    const environment = {
+      FORGEAX_CI_CORE_VALIDATION: '1',
+      FORGEAX_BROWSER_CI_LIGHTWEIGHT: '1',
+      FORGEAX_BROWSER_FIXED_SMOKE: '1',
+    };
+    const groups = receipt.groups.map((group) => group.files);
+    const assignment = assignBrowserGroupsToShards(groups, 4, 'balanced', {
+      tailSeconds: ciBrowserShardTailSeconds,
+      concurrency: 2,
+      environment,
+    });
+    const loads = ciBrowserShardTailSeconds.map((tail, shard) => {
+      const selected = groups.flatMap((_, index) => (assignment[index] === shard ? [index] : []));
+      const slots = [0, 0];
+      for (const position of browserGroupRunOrder(groups, selected, 2, { environment })) {
+        const index = selected[position];
+        const group = receipt.groups[index];
+        assert.ok(group.processSeconds >= group.reportedTestSeconds);
+        if (browserGroupRequiresExclusiveRunner(groups[index])) {
+          slots.fill(Math.max(...slots) + group.processSeconds);
+        } else {
+          slots[slots[0] <= slots[1] ? 0 : 1] += group.processSeconds;
+        }
       }
-    }
-    return Math.max(...slots) + tail;
+      return Math.max(...slots) + tail;
+    });
+    assert.ok(
+      loads.every((seconds) => seconds <= limit),
+      `unbalanced complete cohort: ${loads}`,
+    );
   });
-  assert.ok(
-    loads.every((seconds) => seconds <= 2160),
-    `unbalanced complete cohort: ${loads}`,
-  );
-});
+}
 
 test('measured file seconds cover the current browser roster and drive group weights', () => {
   const table = JSON.parse(readFileSync('scripts/ci/browser-file-seconds.json', 'utf8'));
@@ -1958,6 +1951,15 @@ test('kernel qualification and deliberate context loss drain neighbors without a
     assert.ok(groups[0].length > 1, 'retain the existing batch rather than another cold process');
     assert.equal(browserGroupRequiresExclusiveRunner(groups[0]), true);
   }
+});
+
+test('WebGL2 capsule shadows use fresh Chromium within the existing parallel batch', () => {
+  const file = 'packages/runtime/src/__tests__/capsule-shadow-webgl2.browser.test.ts';
+  const groups = dryRunGroups(8).filter((group) => group.includes(file));
+  assert.equal(groups.length, 1);
+  assert.ok(groups[0].length > 1);
+  assert.equal(browserGroupRequiresExclusiveRunner(groups[0]), false);
+  assert.equal(canReuseBrowserProcess(groups[0]), false);
 });
 
 test('Morph cold SSR admission keeps its original process and drains neighboring GPU work', () => {

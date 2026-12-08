@@ -77,9 +77,9 @@ export async function generateMeshLods(
     )
       return invalid('require one to seven levels and maxError in [0, 1]');
     const contract = validateMeshLodContract({
-      lods: options.levels.map(({ mesh: guid, screenCoverage }) => ({
+      lods: options.levels.map(({ mesh: guid, screenSize }) => ({
         meshGuid: AssetGuid.format(guid),
-        screenCoverage,
+        screenSize,
       })),
       ...(mesh.lodHysteresis === undefined ? {} : { lodHysteresis: mesh.lodHysteresis }),
     });
@@ -164,7 +164,12 @@ export async function generateMeshLods(
     const meshes: MeshAsset[] = [];
     const reports: MeshLodGenerationReport[] = [];
     // The source is the valid level a rejected first LOD falls back to.
-    let accepted = { bySection: sectionIndices(mesh, indices), error: 0 };
+    let accepted = {
+      bySection: mesh.submeshes.map((s) =>
+        Array.from(indices.subarray(s.indexOffset, s.indexOffset + s.indexCount)),
+      ),
+      error: 0,
+    };
     for (const level of options.levels) {
       const target = Math.max(3, Math.floor((indices.length / 3) * level.triangleRatio) * 3);
       const attempt = (levelFlags: Flags[]) => {
@@ -231,9 +236,9 @@ export async function generateMeshLods(
     return ok({
       root: {
         ...source,
-        lods: options.levels.map(({ mesh: guid, screenCoverage }) => ({
+        lods: options.levels.map(({ mesh: guid, screenSize }) => ({
           mesh: guid,
-          screenCoverage,
+          screenSize,
         })),
       },
       meshes,
@@ -301,31 +306,10 @@ export async function generatePackMeshLods(
 /** Rings of source surface locked around a rejected level's defects before it falls back. */
 const TOPOLOGY_REPAIR_RINGS = 4;
 
-function triangleTotal(bySection: readonly (readonly number[])[]): number {
-  return bySection.reduce((sum, section) => sum + section.length, 0);
-}
+const triangleTotal = (bySection: readonly (readonly number[])[]) =>
+  bySection.reduce((sum, section) => sum + section.length, 0);
 
-function sectionIndices(mesh: MeshAsset, indices: Uint32Array): number[][] {
-  return mesh.submeshes.map((section) =>
-    Array.from(indices.subarray(section.indexOffset, section.indexOffset + section.indexCount)),
-  );
-}
-
-interface SourceTopology {
-  /** Source vertex to its bit-identical position class: the simplifier's own weld. */
-  readonly weld: Uint32Array;
-  readonly edgeUses: ReadonlyMap<number, number>;
-  readonly boundary: Uint8Array;
-  readonly lockBorder: boolean;
-  edgeKey(a: number, b: number): number;
-  ring(seeds: readonly number[], hops: number): number[];
-}
-
-function sourceTopology(
-  positions: Float32Array,
-  indices: Uint32Array,
-  lockBorder: boolean,
-): SourceTopology {
+function sourceTopology(positions: Float32Array, indices: Uint32Array, lockBorder: boolean) {
   const bits = new Uint32Array(positions.buffer, positions.byteOffset, positions.length);
   const classes = new Map<string, number>();
   const weld = new Uint32Array(positions.length / 3);
@@ -344,8 +328,8 @@ function sourceTopology(
   const boundary = new Uint8Array(width);
   const neighbours = Array.from({ length: width }, () => [] as number[]);
   for (const [key, uses] of edgeUses) {
-    const a = Math.floor(key / width);
-    const b = key % width;
+    const a = Math.floor(key / width),
+      b = key % width;
     neighbours[a]?.push(b);
     neighbours[b]?.push(a);
     if (uses === 1) boundary[a] = boundary[b] = 1;
@@ -356,7 +340,7 @@ function sourceTopology(
     boundary,
     lockBorder,
     edgeKey,
-    ring(seeds, hops) {
+    ring(seeds: readonly number[], hops: number) {
       const reached = new Set(seeds);
       let front = [...reached];
       for (let hop = 0; hop < hops; hop++) {
@@ -395,33 +379,22 @@ function countEdges(
  * Welded vertices of edges the level made non-manifold or opened beyond the source's
  * boundary. Defects the source already owns are not the generator's to repair.
  */
-function topologyDefects(topology: SourceTopology, indices: readonly number[]): number[] {
+function topologyDefects(
+  topology: ReturnType<typeof sourceTopology>,
+  indices: readonly number[],
+): number[] {
   const defects: number[] = [];
   for (const [key, uses] of countEdges(topology.weld, indices, topology.edgeKey)) {
     const source = topology.edgeUses.get(key) ?? 0;
     const width = topology.boundary.length;
-    const a = Math.floor(key / width);
-    const b = key % width;
+    const a = Math.floor(key / width),
+      b = key % width;
     const opened =
       uses === 1 &&
       (topology.lockBorder ? source !== 1 : !(topology.boundary[a] && topology.boundary[b]));
     if ((uses > 2 && source <= 2) || opened) defects.push(a, b);
   }
   return defects;
-}
-
-interface SimplifierInput {
-  readonly indices: Uint32Array;
-  readonly positions: Float32Array;
-  readonly attributes: Float32Array;
-  readonly stride: number;
-  readonly locks: Uint8Array;
-  /** Simplifier vertex to source vertex and to its single owning section. */
-  readonly origin: Uint32Array;
-  readonly section: Uint32Array;
-  wedges(welded: number): readonly number[];
-  /** Wedges of positions shared by two sections: permissive collapses would mix their triangles. */
-  readonly sectionSeams: readonly number[];
 }
 
 /**
@@ -435,10 +408,10 @@ function simplifierInput(
   weld: Uint32Array,
   attributeEntries: readonly { readonly key: string; readonly byteLength: number }[],
   locks: Uint8Array,
-): SimplifierInput {
+) {
   const ids = new Map<number, number>();
-  const origin: number[] = [];
-  const section: number[] = [];
+  const origin: number[] = [],
+    section: number[] = [];
   const simplified = new Uint32Array(indices.length);
   for (const [index, entry] of mesh.submeshes.entries())
     for (let i = entry.indexOffset; i < entry.indexOffset + entry.indexCount; i++) {
@@ -485,7 +458,7 @@ function simplifierInput(
     locks: wedgeLocks,
     origin: Uint32Array.from(origin),
     section: Uint32Array.from(section),
-    wedges: (welded) => wedges.get(welded) ?? [],
+    wedges: (welded: number) => wedges.get(welded) ?? [],
     sectionSeams: [...wedges.values()]
       .filter((list) => list.some((id) => section[id] !== section[list[0] as number]))
       .flat(),
@@ -503,26 +476,19 @@ function deformationLocks(mesh: MeshAsset, indices: Uint32Array, count: number):
       target.tangent,
     ]),
   ].filter(
-    (stream): stream is Float32Array | Uint8Array | Uint16Array =>
-      stream instanceof Float32Array ||
-      stream instanceof Uint8Array ||
-      stream instanceof Uint16Array,
+    (s): s is Float32Array | Uint8Array | Uint16Array =>
+      s instanceof Float32Array || s instanceof Uint8Array || s instanceof Uint16Array,
   );
-  for (let i = 0; i < indices.length; i += 3) {
+  for (let i = 0; i < indices.length; i += 3)
     for (let edge = 0; edge < 3; edge++) {
-      const a = indices[i + edge] as number;
-      const b = indices[i + ((edge + 1) % 3)] as number;
+      const a = indices[i + edge] as number,
+        b = indices[i + ((edge + 1) % 3)] as number;
       for (const stream of streams) {
         const width = stream.length / count;
-        for (let lane = 0; lane < width; lane++) {
-          if (stream[a * width + lane] !== stream[b * width + lane]) {
-            locks[a] = 1;
-            locks[b] = 1;
-          }
-        }
+        for (let lane = 0; lane < width; lane++)
+          if (stream[a * width + lane] !== stream[b * width + lane]) locks[a] = locks[b] = 1;
       }
     }
-  }
   return locks;
 }
 
@@ -552,15 +518,13 @@ function compactMesh(
   ) as VertexAttributeMap;
   const packed = packInterleavedVertexAttributes(attributes, count);
   if (!packed.ok) throw packed.error;
-  const positions = attributes.position as Float32Array;
-  const aabb = box3.fromPositions(box3.create(), positions);
   return {
     kind: 'mesh',
     vertices: packed.value.vertices,
     attributes,
     // A LOD chain shares one GPU index-buffer format with its source.
     indices: mesh.indices instanceof Uint32Array ? indices : Uint16Array.from(indices),
-    aabb,
+    aabb: box3.fromPositions(box3.create(), attributes.position as Float32Array),
     submeshes: submeshes.map((section) => ({ ...section, vertexCount: count })),
     materialSlots: mesh.materialSlots.map((slot) => ({ ...slot })),
     ...(mesh.morphTargets === undefined
@@ -573,7 +537,7 @@ function compactMesh(
                 remapStream(stream, key === 'tangent' ? 4 : 3),
               ]),
             ),
-          ),
+          ) as NonNullable<MeshAsset['morphTargets']>,
         }),
     ...(mesh.morphWeights === undefined ? {} : { morphWeights: mesh.morphWeights.slice() }),
   };

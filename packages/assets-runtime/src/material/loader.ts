@@ -139,6 +139,43 @@ function recordError(
   );
 }
 
+const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+const nonEmptyStrings = (v: unknown): v is readonly string[] =>
+  Array.isArray(v) && v.every(nonEmpty);
+
+function completeReceiptField(
+  record: CookedMaterialRecord | SourceCookedMaterialRecord,
+): string | undefined {
+  const r = record.receipt;
+  if (
+    !nonEmptyStrings(r.sourceClosure) ||
+    r.sourceClosure.length !== record.sourceClosure?.length ||
+    r.sourceClosure.some((p, i) => p !== record.sourceClosure?.[i])
+  )
+    return 'receipt.sourceClosure';
+  if (
+    !nonEmpty(r.profile) ||
+    !nonEmpty(r.compilerVersion) ||
+    !nonEmpty(r.identity.cookIdentity) ||
+    r.identity.artifactDigest !== record.artifactDigest ||
+    r.identity.cookGeneration !== record.publicationGeneration
+  )
+    return 'receipt';
+  if (
+    !nonEmpty(r.identity.layoutIdentity) ||
+    r.derivedInterface?.layoutIdentity !== r.identity.layoutIdentity
+  )
+    return 'receipt.identity.layoutIdentity';
+  try {
+    const expected = materialLayerPlanIdentity(record);
+    return expected !== undefined && r.derivedInterface.layerPlanIdentity !== expected
+      ? 'receipt.derivedInterface.layerPlanIdentity'
+      : undefined;
+  } catch {
+    return 'resolved.layerPlanIdentity';
+  }
+}
+
 function completeTupleField(
   record: CookedMaterialRecord | SourceCookedMaterialRecord,
 ): string | undefined {
@@ -148,61 +185,19 @@ function completeTupleField(
     (record.publicationGeneration as number) < 1
   )
     return 'publicationGeneration';
-  if (typeof record.specializationKey !== 'string' || record.specializationKey.length === 0)
-    return 'specializationKey';
-  if (typeof record.artifactDigest !== 'string' || record.artifactDigest.length === 0)
-    return 'artifactDigest';
+  if (!nonEmpty(record.specializationKey)) return 'specializationKey';
+  if (!nonEmpty(record.artifactDigest)) return 'artifactDigest';
+  if (!nonEmptyStrings(record.sourceClosure)) return 'sourceClosure';
+  const pc = record.parameterContract;
   if (
-    !Array.isArray(record.sourceClosure) ||
-    record.sourceClosure.some((path) => typeof path !== 'string' || path.length === 0)
-  )
-    return 'sourceClosure';
-  const parameterContract = record.parameterContract;
-  if (
-    parameterContract === undefined ||
-    !Array.isArray(parameterContract.parameters) ||
-    parameterContract.values === null ||
-    typeof parameterContract.values !== 'object' ||
-    Array.isArray(parameterContract.values)
+    pc === undefined ||
+    !Array.isArray(pc.parameters) ||
+    pc.values === null ||
+    typeof pc.values !== 'object' ||
+    Array.isArray(pc.values)
   )
     return 'parameterContract';
-  const receipt = record.receipt;
-  if (
-    !Array.isArray(receipt.sourceClosure) ||
-    receipt.sourceClosure.some((path) => typeof path !== 'string' || path.length === 0) ||
-    receipt.sourceClosure.length !== record.sourceClosure.length ||
-    receipt.sourceClosure.some((path, index) => path !== record.sourceClosure?.[index])
-  )
-    return 'receipt.sourceClosure';
-  if (
-    typeof receipt.profile !== 'string' ||
-    receipt.profile.length === 0 ||
-    typeof receipt.compilerVersion !== 'string' ||
-    receipt.compilerVersion.length === 0 ||
-    typeof receipt.identity.cookIdentity !== 'string' ||
-    receipt.identity.cookIdentity.length === 0 ||
-    receipt.identity.artifactDigest !== record.artifactDigest ||
-    receipt.identity.cookGeneration !== record.publicationGeneration
-  )
-    return 'receipt';
-  if (
-    typeof receipt.identity.layoutIdentity !== 'string' ||
-    receipt.identity.layoutIdentity.length === 0 ||
-    receipt.derivedInterface?.layoutIdentity !== receipt.identity.layoutIdentity
-  )
-    return 'receipt.identity.layoutIdentity';
-  let expectedLayerPlanIdentity: string | undefined;
-  try {
-    expectedLayerPlanIdentity = materialLayerPlanIdentity(record);
-  } catch {
-    return 'resolved.layerPlanIdentity';
-  }
-  if (
-    expectedLayerPlanIdentity !== undefined &&
-    receipt.derivedInterface.layerPlanIdentity !== expectedLayerPlanIdentity
-  )
-    return 'receipt.derivedInterface.layerPlanIdentity';
-  return undefined;
+  return completeReceiptField(record);
 }
 
 /** The compact record and original source declaration have passed their Pack validators. */
@@ -244,7 +239,7 @@ export function createMaterialLoader(options: MaterialLoaderOptions) {
     async load(request: MaterialLoadRequest): Promise<MaterialReady | MaterialLoadError> {
       const publication = await options.loadPublication(request.guid, request.specializationKey);
       if (publication === undefined) return missingCook(request);
-      if (publication.artifactError !== undefined) {
+      if (publication.artifactError !== undefined)
         return materialError(
           request,
           publication.artifactError.code,
@@ -258,40 +253,24 @@ export function createMaterialLoader(options: MaterialLoaderOptions) {
           },
           true,
         );
-      }
       const parsed = validateCookedMaterialRecord(publication.record);
       if (!parsed.ok) return recordError(request, parsed.error.detail.field);
-      const record = parsed.value;
-      const invalidTupleField = completeTupleField(record);
+      const invalidTupleField = completeTupleField(parsed.value);
       if (invalidTupleField !== undefined) return recordError(request, invalidTupleField);
-      const publicationGeneration = record.publicationGeneration;
-      const sourceClosure = record.sourceClosure;
-      const parameterContract = record.parameterContract;
-      const materialGuid = record.materialGuid;
-      const recordSpecializationKey = record.specializationKey;
-      const artifactDigest = record.artifactDigest;
-      if (publicationGeneration === undefined) return recordError(request, 'publicationGeneration');
-      if (sourceClosure === undefined) return recordError(request, 'sourceClosure');
-      if (parameterContract === undefined) return recordError(request, 'parameterContract');
-      if (materialGuid === undefined) return recordError(request, 'materialGuid');
-      if (recordSpecializationKey === undefined) return recordError(request, 'specializationKey');
-      if (artifactDigest === undefined) return recordError(request, 'artifactDigest');
+      const record = parsed.value as CompleteMaterialRecord<CookedMaterialRecord>;
+      const { publicationGeneration, materialGuid } = record;
       if (
         publication.guid.toLowerCase() !== request.guid.toLowerCase() ||
         record.guid.toLowerCase() !== request.guid.toLowerCase()
-      ) {
+      )
         return recordError(
           request,
           'guid',
           `record GUID ${request.guid} to match the requested GUID`,
         );
-      }
       if (materialGuid.toLowerCase() !== request.guid.toLowerCase())
         return recordError(request, 'materialGuid');
-      if (recordSpecializationKey !== request.specializationKey) return missingCook(request);
-      // Program bytes are content-addressed and verified once, where the package
-      // container is read; the loader only checks that the publication is complete.
-      const programs: CookedMaterialRecord['programs'][number][] = [];
+      if (record.specializationKey !== request.specializationKey) return missingCook(request);
       for (const program of record.programs) {
         const artifact = program.artifact;
         const published = publication.artifacts?.[artifact.path];
@@ -304,7 +283,7 @@ export function createMaterialLoader(options: MaterialLoaderOptions) {
             { publicationGeneration, field: artifact.path },
             true,
           );
-        if (published.digest !== undefined && published.digest !== artifact.digest) {
+        if (published.digest !== undefined && published.digest !== artifact.digest)
           return materialError(
             request,
             'asset-artifact-integrity-mismatch',
@@ -317,11 +296,7 @@ export function createMaterialLoader(options: MaterialLoaderOptions) {
               actual: published.digest,
             },
           );
-        }
-        // Preserve transport storage through the validator's independent copy.
-        // This association checks exact bytes and never authorizes admission.
         copyRetainedZstdBytes(published.bytes, program.artifact.bytes);
-        programs.push(program);
       }
       const refs = [
         ...record.refs.parent,
@@ -332,13 +307,11 @@ export function createMaterialLoader(options: MaterialLoaderOptions) {
       const missing = options.loadReference
         ? (
             await Promise.all(
-              refs.map(async (reference) =>
-                (await options.loadReference?.(reference)) ? undefined : reference,
-              ),
+              refs.map(async (ref) => ((await options.loadReference?.(ref)) ? undefined : ref)),
             )
-          ).filter((reference): reference is string => reference !== undefined)
+          ).filter((ref): ref is string => ref !== undefined)
         : [];
-      if (missing.length > 0) {
+      if (missing.length > 0)
         return materialError(
           request,
           'material-reference-not-ready',
@@ -347,20 +320,7 @@ export function createMaterialLoader(options: MaterialLoaderOptions) {
           { publicationGeneration, missing },
           true,
         );
-      }
-      return {
-        status: 'Ready',
-        record: {
-          ...record,
-          materialGuid,
-          publicationGeneration,
-          specializationKey: recordSpecializationKey,
-          artifactDigest,
-          sourceClosure,
-          parameterContract,
-          programs,
-        },
-      };
+      return { status: 'Ready', record };
     },
   };
 }

@@ -20,25 +20,16 @@
   ],
   "references": [
     {
-      "path": "../app"
-    },
-    {
-      "path": "../assets-runtime"
-    },
-    {
-      "path": "../ecs"
-    },
-    {
-      "path": "../geometry"
+      "path": "../codec"
     },
     {
       "path": "../math"
     },
     {
-      "path": "../physics"
+      "path": "../render"
     },
     {
-      "path": "../render"
+      "path": "../render-kernel"
     },
     {
       "path": "../rhi-debug"
@@ -50,22 +41,7 @@
       "path": "../runtime"
     },
     {
-      "path": "../scene"
-    },
-    {
       "path": "../types"
-    },
-    {
-      "path": "../skinning"
-    },
-    {
-      "path": "../codec"
-    },
-    {
-      "path": "../pack"
-    },
-    {
-      "path": "../shader-compiler"
     }
   ]
 }

@@ -8,10 +8,10 @@ import {
 import { expect, it, vi } from 'vitest';
 import { disposeDevice, makeRhiDevice } from '../device';
 import { createShaderModule, createShaderModuleImmediate } from '../index';
-import { PipelineCompilationRecords } from '../pipeline-compilation-records';
 import {
   backgroundPipelineWarmupConcurrency,
   FOREGROUND_SHADER_BATCH_BYTES,
+  PipelineCompilationRecords,
 } from '../pipeline-library';
 import { createMockGpu } from './__mocks__/gpu-device';
 

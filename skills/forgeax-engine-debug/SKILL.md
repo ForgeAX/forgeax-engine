@@ -8,7 +8,30 @@ description: >-
 
 # forgeax-engine-debug
 
+For a TSR renderer browser timeout, run `pnpm ci:focus --kind browser --select packages/runtime/src/__tests__/tsr-renderer.browser.test.ts`. Check the Forward and Deferred 60-frame receipts and replay in the dedicated browser process. Reproduce a feedback motion-sign timeout with the sibling Render test `packages/render/src/__tests__/tsr-feedback.browser.test.ts` in its exclusive GPU slot.
+
+When an upload loses final confirmation, compare the submitted archive digest and size with the current run inventory before replacing its canonical artifact. Native release hits use local verification. Inspect the nested recovery action on a cache or source build.
+
 [Simplified Chinese](SKILL.zh-CN.md)
+
+For slow Focus preparation, check whether the selected Node test consumes any build output. For package owners, inspect Rapier release hydration before investigating Rust compilation.
+
+Engine Coverage keeps B-rep tessellation, serialization and the public quad remesher. Modeling CI runs the complete B-rep and quad unit directories. Engine core retains reference examples, authored integration journeys and representative baking, bevel, blending, boolean, highlight, joint, recipe and UV operators. Asset-construction unit tests and extended parameter sweeps for those operator families remain available in full Coverage. Mesh jobs, topology export, remeshing and golden bakes retain their independent Engine checks. The C4 turret shaded and UV galleries and S6a vehicle turnaround can run locally. The automated Dawn profiles keep real surface-view, texture and Modeling Show coverage. Browser core runs both WebGL2 temporal quality scales. Full Browser also records the 512px timing tapes for offline replay. The required Smoke fleet runs all six Standard transmission partitions and the canonical 60-frame receipt once. Direct Dawn diagnosis still runs the complete transmission owner. Browser owns the core Three.js reference-input, node family, material instance, scene-format add-on and point-color comparisons against r187. Native-only cases remain in Dawn. Check edited workflows with `actionlint -shellcheck= -pyflakes= .github/workflows/ci.yml` before updating the PR.
+
+For uneven Modeling Coverage partitions, compare the regular files in all four successful shards with the core file timings. Use module queue and completion from the same reporter PID. Keep the expanded profile separate and compare end-to-end time after any placement change.
+
+For slow pnpm setup or cleanup on Linux, distinguish local tool-cache admission
+from remote lockfile-verdict transport. For a long View shard one, replay the
+complete four-lane roster including its Project Play tail. See
+[CI operations](../../scripts/ci/README.md) for both routes.
+
+For a long Modeling Coverage child, inspect the individual case times. The housing
+query keeps its analytic cases on coverage-perf and the contact sheet in the full suite.
+Full V8 coverage runs the motion-bound scan and NURBS analytic marcher in the serial geometry child under their original 60-second case limits.
+For Modeling intersection (including the NURBS analytic hook), cable and subdivision stress, Profiler D-6
+and ECS iteration failures, inspect coverage-perf. Primary owns script, app
+and Modeling test typechecks after its declaration build. On a coverage SIGKILL,
+compare the cgroup OOM counters and working set at the next child admission.
 
 For Native GI jobs canceled after shared shader preparation consumes their
 execution window, use the existing Main core/point producer admission before
@@ -17,11 +40,11 @@ all three complete rosters, and their original thirty-minute execution bounds.
 Explicit manual diagnostics retain the independent complete source producer.
 Keep qualified earlier successes and never relabel an artifact receipt or treat
 the completed prefix of a canceled job as a passed owner. See
-[Native GI shader input admission](../../scripts/ci/README.md#native-gi-shader-input-admission).
+[Native GI shader input admission](../../scripts/ci/README.md).
 
 For exhaustive Standard lean-input Dawn failures, select the case from the
 `surface-pipelines` native group. Retain all 2,560 paired comparisons and the ten-minute case bound.
-The [Dawn gate guide](../../scripts/ci/README.md#exhaustive-standard-lean-inputs)
+The [Dawn gate guide](../../scripts/ci/README.md)
 records compiler admission.
 
 For Browser stalls before the test body, distinguish profile preparation from
@@ -75,7 +98,7 @@ Measure a complete instrumented owner cold, warm and with a later uncached contr
 
 For a Coverage shard cancelled before its report, use the live case failure
 categories and complete child timings. Keep interrupted work as a separate
-reservation. Use the [Coverage placement guide](../../scripts/ci/README.md#vitest-type-test-and-coverage-ownership)
+reservation. Use the [Coverage placement guide](../../scripts/ci/README.md)
 to rebalance the existing four lanes and qualify the new partition.
 
 For long Three Dawn input families, count native device requests before tuning
@@ -126,6 +149,12 @@ coverage routes. Daily primary executes all three native Browser journeys once
 without instrumentation, on its existing prepared worker; core coverage excludes
 them. Keep exact roster checks, every oracle and all original timeouts when
 moving an acceptance owner. Do not drop native acceptance with its coverage copy.
+Reproduce the generated Worker game in headed Chrome under Xvfb for Primary
+and full-profile V8. Record the ready count at the 240-second deadline and
+check the following 1280x720 resize through 60 more completed frames.
+For a full V8 shard timeout, replay completed children from the four jobs
+against the last complete full roster. Keep missing times as forecasts and
+check the placement against both runs before dispatching the complete profile.
 For large native fixture manifests, use the shared owned sealed-byte publication
 instead of decoding and percent-encoding the same complete document per Renderer.
 Keep independent devices and every workload/falsifier; retire the URL after all
@@ -134,7 +163,9 @@ owners. A transport optimization does not qualify a previously stalled GPU frame
 For CPU performance-case timeouts, distinguish the ratio assertion from total
 sampling time. Use performance Focus selectors `ecs-ratios` and `render-ratios`
 to reproduce CI's complete single-worker, uninstrumented projects and shared CPU
-diagnostics. The daily visibility gate defers its unrelated unasserted flat
+diagnostics. The performance config shares the workspace's project definitions and
+excludes unrelated app initialization. Both relationship arms use the built ECS package.
+The daily visibility gate defers its unrelated unasserted flat
 diagnostic, retaining both 101-sample 10k-entity streams, the ten-percent bound and
 sixty-second limit. Full-profile execution retains the flat baseline. Preserve
 failed samples and qualify the entire performance owner before publishing.
@@ -219,8 +250,10 @@ When a merge tree differs from its green PR, the native planner may keep one
 current lane per unaffected suite only after comparing the exact source delta
 and qualifying every original omitted execution. Unclassified inputs run the
 full matrix. View layout changes require fresh original placement receipts for
-affected lanes. Read [CI operations](../../scripts/ci/README.md#native-and-view-consolidation)
+affected lanes. Read [CI operations](../../scripts/ci/README.md)
 before changing a return path or interpreting inherited timings.
+
+For ray Surface qualification, use a compute-only invalid WGSL call to exercise fatal Pack errors through the normal compiler worker budget.
 
 ## Daily CI workload and disk pressure
 
@@ -237,12 +270,12 @@ relying on persistent modules or removing the guard. The Browser/Dawn/Coverage c
 owners. Keep core RHI, completed-frame and pixel gates. Coverage retains every
 project and threshold; remove redundant preparation at the consumer owner.
 The workflow default shell disables native core dumps before running commands. Preserve ordinary failure diagnostics and distinguish queue time from
-execution time. See [CI operation](../../scripts/ci/README.md#core-validation-cost-and-crash-output).
+execution time. See [CI operation](../../scripts/ci/README.md).
 
 When retiring redundant cases, change the owning test matrix shared by local,
 PR and Nightly. Preserve the representative backend and original thresholds.
 Qualify revised native device counts and distinguish historical case time from
-measured critical-path savings. See [reduced matrices](../../scripts/ci/README.md#reduced-test-matrices).
+measured critical-path savings. See [reduced matrices](../../scripts/ci/README.md).
 
 Run `43781598349` timed out coverage shard 1 while its complete cold resampling
 owner was pending. Its ordinary DevKit and Vite Pack children now request that
@@ -259,10 +292,10 @@ Core owns cold compilation. Full-profile and standalone source checks retain
 the independent compilation path.
 During SDK CI repair, check the archive profile recorded in each receipt.
 An expanded scope must execute fresh when a valid expanded predecessor
-cannot be established. See [required PR work by consumer](../../scripts/ci/README.md#required-pr-work-by-consumer).
+cannot be established. See [required PR work by consumer](../../scripts/ci/README.md).
 
 For ordinary PR throughput, read the Core native-scope receipt and the
-[core validation policy](../../scripts/ci/README.md#core-validation-policy).
+[core validation policy](../../scripts/ci/README.md).
 Narrow only explicitly owned backends or isolated test inputs with qualified
 base executions. View paired smoke can use the admitted shared shaders. The
 independent Engine source build clears that input and remains the falsifier
@@ -281,13 +314,17 @@ then qualify the new placement with fresh Browser shards. When checking the
 expanded SDK archive, locate the independent browser
 receipt on the source consumer and the installed View receipt on project. The job-local game-3d cache shares build data across MCP, View
 and DevKit with separate project lifecycles. Use the
-[CI guide](../../scripts/ci/README.md#reducing-repeated-execution) for Coverage
+[CI guide](../../scripts/ci/README.md) for Coverage
 receipt admission and benchmarked GPU runner routing.
 
 ## PR CI repair workflow
 
+For RenderKernel Dawn pixel parity failures in `loadRenderKernelWasm`, verify the
+Core artifact contains `packages/render-kernel/dist/forgeax_render_kernel_wasm_bg.wasm`.
+The [Dawn guide](../../scripts/ci/README.md) describes its source build.
+
 Use the representative required lanes in the
-[CI operations guide](../../scripts/ci/README.md#representative-required-test-work).
+[CI operations guide](../../scripts/ci/README.md).
 A narrowed native plan still needs qualified same-base evidence and current
 execution of its affected owner. Report the actual lanes and test workloads.
 
@@ -308,7 +345,7 @@ Dawn or View matrix. Verify the original execution on its exact base and the
 real representative lane. Explicit repair and Nightly use the complete matrix.
 For same-tree main View reuse, check the fresh startup result and the four
 original PR executions. Follow the
-[core validation contract](../../scripts/ci/README.md#core-validation-policy).
+[core validation contract](../../scripts/ci/README.md).
 
 For an ordinary Dawn SIGKILL, correlate the cgroup OOM-counter delta with the
 original job before assigning a cause. The bounded module-phase reporter retains
@@ -318,7 +355,21 @@ case bounds. A signal, lifetime memory peak or unfinished file alone cannot
 identify a leaking owner; fresh native execution still qualifies the repair.
 GI-4 and Screen Probe retain exclusive admission and bounded software GPU
 workers in CI and Focus. Check the cgroup OOM delta in addition to the isolated
-process result. See [bounded native Dawn pairs](../../scripts/ci/README.md#bounded-native-dawn-pairs).
+process result. See [bounded native Dawn pairs](../../scripts/ci/README.md).
+For template collision startup, inspect the initial physical completion (30 seconds)
+and the completed authored scene in renderer startup (120 seconds) before the
+60/96/24-tick input journey. For a browser process timeout after WaterMesh
+finishes, compare its full file duration with the remaining group time.
+
+When core Dawn lanes move, verify that Level, shallow-water history and
+screen-probe reconstruction still run in a serial phase. For a full nightly environment
+bake failure before its first presented frame, check all 13 Three WebGL
+pipeline cases on a lane with a serial phase. Keep the pre-start synchronous
+cube captures, both PMREM bounces, presentation attempts and pixel assertions.
+For a rotated field room timeout, compare the timestamps of the closed and open
+field samples and all four exact-reference windows. Reproduce with eight
+Lavapipe threads and normal LLVM optimization on the locked driver.
+For a split full nightly, use completed native receipts from the same smoke assignment when reserving work.
 When all native owners pass and ordinary backfill runs out of time, compare
 complete owner durations across runner classes. Spread serial Surface, Three
 Surface and GI-4 across lanes, then requalify all four retained lanes.
@@ -326,15 +377,35 @@ For run `45026514954`, exchange the complete Path Tracer and Compact-1 owners.
 Keep Path Tracer exclusive with its 360-second placement reserve. Replay the
 retained timing cohorts before requalifying the four affected Dawn lanes.
 
+For Render Coverage import time, compare cold and warm isolated files in the
+same child. Native utility shaders compile from the checkout into the child's
+temporary directory. A fresh child must repeat the cook. Compare executed
+assertions, production coverage and peak memory on the same machine.
+For a suppression upload timeout, vary the GPU address extent with the same
+live population and inspect the first and last changed words, upload bytes and
+repeat-patch visits under V8 coverage.
+
+When Preview collision has a completed preparation frame, check the separate
+scene presentation deadline. Require a completed ready presentation before
+movement and retain the fixed-tick approach and settling checks. Preview smoke
+scripts participate in the WebGPU compatibility surface. Run the Core surface
+check locally and record the reviewed digest with the browser evidence.
+
 When the Three Surface expression file crosses its native case budgets beside
 ordinary work, use its existing two-slot Dawn owner. Keep the complete cook,
 60-frame, texture, rebind and replay evidence at the original 120-second limits.
+Core Dawn exercises Standard, including the tracked draw and shadow receiver.
+Full Dawn and core Chromium exercise Standard, Unlit and Roughness.
 Requalify all four Dawn lanes after moving the owner.
 
 Each Chromium Three Surface expression case owns an exclusive process. Keep
 all three cases and special lights in the Browser roster with the captures,
 original deadlines and sixty completed frames. Requalify all four Browser
 lanes after changing placement or exclusive admission.
+
+For a WebGL2 capsule-shadow completion failure, inspect the structured device
+error, last completed variant and RHI tapes in the Browser failure artifact.
+Reproduce the complete batch in fresh Chromium with the original parallel scheduling.
 
 If the complete Three Node inputs file passes but a paired material instance
 file reaches the 300-second Browser process deadline, preserve both complete
@@ -349,9 +420,15 @@ material hook deadline, use its single-material Worker to give the admitted
 compiler slots to program variants. Keep the real Cook, exact map and alpha-map
 publication, all 18 cases, and the original Browser deadlines.
 
+For a Coverage timeout in the evenodd SVG case, check the cold isolated Worker
+startup with Coverage Focus on `formats.integration.test.ts`. Preserve the
+five-second test deadline and the independent DOM, hole geometry and stroke
+assertions. If Coverage spends time before the first child starts, measure the
+planner separately and compare exact group assignments and replay windows.
+
 For Standard transmission Coverage failures, select the failing Water selection
 file and retain its complete output checks and 60-second batch deadlines. See
-[Standard transmission output coverage](../../scripts/ci/README.md#standard-transmission-output-coverage).
+[Standard transmission output coverage](../../scripts/ci/README.md).
 
 For cold publication Coverage timeouts, retain Pack's parent graph and
 Runtime's complete transport and selection contracts. Verify the real built
@@ -367,6 +444,8 @@ phases. The split batches retain every instrumented file and its original
 deadline. Run Coverage Focus for each child and requalify all four shards.
 Keep the two serial compiler batches on separate jobs when later timings
 change the layout. A canceled tail supplies a forecast, not a timing sample.
+
+For a private Chromium Worker import failure, inspect the network events for the transitive module. HTTP 200 for the entry can precede an incomplete cached dependency after HTTP 304. Check for `ERR_CACHE_WRITE_FAILURE` and verify the full module response on first start and reload.
 
 When the five Modeling View steps pass but backend stop stalls, inspect the
 backend-dispose phase and active Modeling work. Check that superseded frontend
@@ -460,19 +539,33 @@ lifecycle plugin on two short-lived servers. Preserve delayed admission,
 replacement and stale-owner close. Keep complete shader and Pack preparation
 in the browser journeys.
 
+Lighting Channels keeps the complete Forward/Deferred live masks and uses the
+physical material's directional and rectangular lights for core replay. Use
+fresh-device falsification for both families and verify the emitted native
+evidence before qualifying the CI change.
+
+For ordinary Dawn timeouts, run the failed cases against the PR profile with
+their case deadlines. Wet-hull keeps all 300 simulation steps and five phase
+readbacks on the smaller moving window. Level/View retirement still observes
+three full unload/attachment-resize cycles and 42 rendered retirement frames
+per cycle. Direct full runs retain the wider hull window and eight cycles.
+
 For stalled CI artifact restores, check body progress and the enclosing transfer
 deadline. Keep the accelerated restore's 25-second idle retry inside its existing
-120-second wall bound, plus exact product SHA and digest checks. Ordinary artifact
-downloads retain their own body-idle policy. Use Node Focus for the downloader
-and input-preparation owners.
+120-second wall bound, plus exact product SHA and digest checks. Core and SDK
+use the common 128 MiB range threshold. For larger archives, a transient range
+failure closes all writers before requesting a fresh single stream. Preserve
+integrity failures and ordinary downloads' independent body-idle policy. Use
+Node Focus for the downloader and input-preparation owners.
 
 For render-worker recovery, retain separate Worker termination and explicit GPU
 loss after confirmed dynamic-mesh admission, including replacement frames.
 
 Before publishing source repairs, run `node scripts/ci/check-webgpu-compatibility.mjs`.
-It fingerprints whole candidate files, including CPU admission and DOM helpers
-that contain native tokens. Review the actual delta and record only that review;
-retain unrelated digests and identities, and keep semantic/GPU acceptance gates.
+It inspects only the PR's changed RHI/WASM/WGSL/native-WebGPU inputs without a
+checked-in snapshot file. When compatibility inputs changed, record a concrete
+`WebGPU-Compatibility-Review:` line in the PR description or commit message and
+keep semantic/GPU acceptance gates.
 
 Transmission Dawn partitions verify the complete assertion count, including
 skipped rows in each native child. When adding cases, update the feature
@@ -607,7 +700,7 @@ tool. Fixed MCP carriers need the service's stable binding heartbeat; native
 Codex migration remains routing-owned. Projectless diagnostic pages must not auto-open the chooser.
 App test providers publish lifecycle status/document through the owning contract;
 missing fixture fields must not bypass capture/artifact assertions. See the
-[paired repair route](../../scripts/ci/README.md#paired-view-capability-repairs).
+[paired repair route](../../scripts/ci/README.md).
 
 Core builds packages and publishes the source library with the Pack catalog.
 The standard-capacity projection forwards those outputs. Retain verified source
@@ -641,6 +734,8 @@ while retaining mandatory successful-run roster evidence.
 For a slow runtime metrics job, separate setup from actual producer time. A disabled,
 unbudgeted software-compositor FPS probe must not install a second browser. Preserve
 the real sandboxed Browser path, original LOD/GPU assertions and sixty-frame smokes.
+For delayed shard admission, compare the Core completion timestamp with the first consumer step. Core owns both artifact IDs and the shared input fingerprint. The SDK verifies both uploads against the identified producer execution.
+
 For Core-transfer recovery, check the existing shared artifact's independently
 verified BASE companion before compiling that profile again; do not substitute
 POINT, relax fingerprints or add another transfer/job.
@@ -730,7 +825,7 @@ every declared threshold and independent app/runtime acceptance.
 A standalone cold-source Focus must use the shared capacity-derived compiler
 admission, matching the CI capacity preflight. Apply the group's documented
 heap and compiler allowance, smaller explicit requests and original case
-deadlines. [Coverage admission](../../scripts/ci/README.md#vitest-type-test-and-coverage-ownership)
+deadlines. [Coverage admission](../../scripts/ci/README.md)
 Keep the two-worker 889.57-second sample; qualify the complete cold owner after
 changing its default instead of extending its 900-second deadline.
 
@@ -802,7 +897,7 @@ Keep Shell controls in their parent document and retain pixel, capture, frame an
 refresh assertions. Projectless diagnostic pages must not auto-open the chooser.
 App test providers publish lifecycle status/document through the owning contract;
 missing fixture fields must not bypass capture/artifact assertions. See the
-[paired repair route](../../scripts/ci/README.md#paired-view-capability-repairs).
+[paired repair route](../../scripts/ci/README.md).
 
 For private source submodule authentication failures after a checkout with
 `persist-credentials: false`, retain the supplied `GH_TOKEN`/`GITHUB_TOKEN` in
@@ -899,16 +994,18 @@ fresh within this workflow; it is not a reason to remove the declaration.
 |:--|:--|
 | Diagnose | Read the current PR head, CI run and jobs. Reproduce finished failures while independent jobs finish; keep their results. |
 | Prepare | Pass relevant local `pnpm ci:focus` checks on the final candidate. Wait for the current CI run to complete before the next push; use that completed same-PR run as the baseline, even if its overall conclusion failed. If no CI run exists yet, establish the initial run before pushing another update. |
-| Before each push | Preserve the PR description and replace or add exactly one `CI-Repair-From:` line with the baseline run ID or URL. Update `CI-Repair-Rerun:` for checks that need fresh execution, then read back the body before pushing. Follow the [declaration and artifact contract](../../scripts/ci/README.md#explicit-pr-ci-repair-success-reuse). |
+| Before each push | Preserve the PR description and replace or add exactly one `CI-Repair-From:` line with the baseline run ID or URL. Update `CI-Repair-Rerun:` for checks that need fresh execution, then read back the body before pushing. Follow the [declaration and artifact contract](../../scripts/ci/README.md). |
 | Observe | Verify the new run targets the final PR head. Inspect `[ci-repair-reused]` steps and qualification summaries; record original run/job/source SHA for inherited successes and fresh results separately. A green check alone does not prove reuse. |
 | Reuse falls back | Inspect the emitted qualification reason. Correct declaration or baseline errors before the next repair push; report missing history or artifacts. Keep eligible unrelated successes and let unqualified checks execute under the contract. |
-| Qualify | Require complete final-head CI qualification through fresh execution or qualified reuse, plus protected review and normal merge. Advance the baseline to this completed CI run before the next update. |
+| Qualify | Require complete final-head CI qualification through fresh execution or qualified reuse before merging. Advance the baseline to this completed CI run before the next update. |
+
+Allow independent matrix siblings to finish on the initial run so the first repair can qualify their results.
 
 For Core Coverage reuse, inspect the original group and artifact IDs in
 `shard.json`. Verify the main-base input comparison, affected package closure
 and complete merged thresholds. Missing or unqualified group evidence executes
 fresh. For View, Dawn and Browser roster changes, use the retained native
-owners and full-profile rules in [Core validation](../../scripts/ci/README.md#core-validation-policy).
+owners and full-profile rules in [Core validation](../../scripts/ci/README.md).
 
 Coverage core validation retains Modeling kernel suites, nominal S6 and
 representative consuming motion and publication tests. The CI guide lists the
@@ -957,7 +1054,7 @@ execution, retaining GitHub Actions attribution and scoped status-write permissi
 Old workflow greens without that status cannot qualify for merge. Core enforces
 the declaration before expensive
 preparation; missing, invalid or stale declarations and unavailable history fail
-the job and block normal merge. Only the initial PR revision may omit it.
+the job and block merge qualification. Only the initial PR revision may omit it.
 Same-revision retries and reopening retain their original baseline. This gate
 adds no job or matrix lane. Recover a failed policy check through the same repair
 workflow; never remove the declaration to force full CI.
@@ -1080,7 +1177,7 @@ native owner with its planning cost before moving files. Carry the observed
 reservation with the owner so ordinary backfill cannot consume the same time.
 Keep interrupted work outside measurements. Run the complete Dawn roster Node
 owner and qualify changed primary contracts plus all four Dawn lanes fresh.
-Keep historical samples under their original source and worker identities. See [Dawn gates](../../scripts/ci/README.md#dawn-gates).
+Keep historical samples under their original source and worker identities. See [Dawn gates](../../scripts/ci/README.md).
 After adding reuse, update workflow contract assertions to include its guard
 while preserving lane, prerequisite-order and failure-evidence requirements.
 The cross-repository Modeling candidate workflow shards only its Vitest suite
@@ -1095,7 +1192,7 @@ For coverage history blocked before execution, include the current artifact
 restoration step in the unrun-step guard. It must be skipped and unique when
 present; retain older captures without it and reject any executed restoration.
 Exercise the complete reuse owner with the current workflow-derived step roster.
-Never bypass merge protection or disable rulesets. A separate Linux host is not
+A separate Linux host is not
 a publication prerequisite; required Linux execution remains in PR CI. Keep
 cancelled or failed attempts in the evidence.
 For artifact-runtime preflight failures, retain the upload/install admission
@@ -1145,14 +1242,14 @@ Node test's imports and workflow order. Source-export policy regressions use
 workspace dependencies such as `yaml` and run after the seed's existing primary
 workspace install, with pinned sources prepared first. Preserve every test and
 reuse that install; do not add a second unconditional install, stub the import or
-remove the test. See [SDK consumers](../../scripts/ci/README.md#sdk-consumers).
+remove the test. See [SDK consumers](../../scripts/ci/README.md).
 
 For an SDK PR seed canceled in its cold Engine stage, follow the SDK route and
 inspect live child output. Same-head Main core base and shared point preparation
 must finish before seed execution; the seed rebuilds its compiler before verifying
 and restoring the original publications. Keep producer waiting distinct from the
 unchanged 30-minute seed budget and reject missing or mismatched artifact inputs.
-See [SDK consumers](../../scripts/ci/README.md#sdk-consumers).
+See [SDK consumers](../../scripts/ci/README.md).
 
 For an SDK build OOM, inspect the actual `pnpm build:engine` stage and child
 heap before changing capacity. The SDK packages Engine template sources and the
@@ -1191,7 +1288,7 @@ after signalled pipeline preparation shares the original settlement budget;
 pending/steady fences retain 15 seconds. Close a recording at each physical
 submission, re-arm exact-frame observations, and let timeout-control clocks
 advance through the current owner budget. Follow
-[readiness-aware test drivers](../../scripts/ci/README.md#readiness-aware-test-drivers).
+[readiness-aware test drivers](../../scripts/ci/README.md).
 Publication submitters return the receipt before awaiting GPU completion, so
 the readiness driver sees its preparation signal. Recycle the packet only after
 physical completion and await recycling in `onCompleted`. Keep bounded failure
@@ -1204,7 +1301,7 @@ For green main pushes with skipped runtime owners, inspect post-merge
 qualification. Reuse requires identical Git trees and the latest matching PR
 CI success; unchanged main alone is insufficient after an early admin merge.
 Pending/failed/cancelled runs and missing API evidence retain full CI. Follow
-[post-merge qualification reuse](../../scripts/ci/README.md#post-merge-qualification-reuse).
+[post-merge qualification reuse](../../scripts/ci/README.md).
 
 For failed PR matrices, inspect the first failed child before cancelled siblings.
 Ordinary PR matrices release remaining runner capacity on failure. Explicit
@@ -1212,7 +1309,7 @@ CI-repair iterations and push/manual runs retain independent sibling results for
 reuse or diagnosis. Interrupted owners provide no timing
 samples. Recover the original owner with `ci:focus`, then complete the full
 workflow including all cancelled siblings before qualification. See
-[failed PR matrix admission](../../scripts/ci/README.md#failed-pr-matrix-admission).
+[failed PR matrix admission](../../scripts/ci/README.md).
 
 For a file-discovery CLI oracle, compose the canonical owner with the existing
 shared Vitest policy instead of importing the root entry and then replacing its
@@ -1225,7 +1322,7 @@ process overhead in all four children and replay their whole-file shares in the
 existing sequencer. Preserve older snapshots, uncompleted-owner forecasts and
 the 2,200-second replay bound; do not extend forty-minute steps. Ordinary membership
 changes require all four fresh native lanes. Follow
-[Dawn execution](../../scripts/ci/README.md#dawn-gates).
+[Dawn execution](../../scripts/ci/README.md).
 For a compact-owner exchange, use Linux Focus to execute both complete compact
 groups and the interrupted native journey. A green placement replay alone does
 not qualify the new native execution.
@@ -1268,7 +1365,7 @@ within the existing four jobs; preserve both lighting paths and all deadlines.
 For a coverage lane timeout before its serial tail drains, replay completed child
 costs from all four jobs. Update only complete observations, retain inherited
 reservations and keep interrupted/unstarted owners at their admitted forecasts;
-follow [coverage execution](../../scripts/ci/README.md#coverage-execution).
+follow [coverage execution](../../scripts/ci/README.md).
 For cold ScriptablePack Worker timeouts beside another coverage compiler child,
 retain the complete captured-JSON and publication-clock files in the existing
 exclusive Pack publication owner. Keep single/reusable execution, artifact
@@ -1279,7 +1376,7 @@ reservation; qualify the complete child and every retained replay window.
 For a cold Surface Pack inheritance timeout, run the complete exclusive child
 with Coverage Focus. Inspect the material Worker's nested program allocation
 before changing the outer worker count. Preserve the complete source variants
-and original 30-second case bound. See [coverage ownership](../../scripts/ci/README.md#vitest-type-test-and-coverage-ownership).
+and original 30-second case bound. See [coverage ownership](../../scripts/ci/README.md).
 
 For an instrumented asset-library catalog timeout during native Water cooking,
 route the whole library integration file with the existing exclusive DevKit
@@ -1366,7 +1463,7 @@ For cold material-output readiness failures, inspect actual first-frame pass
 timings and native pipeline requests. Reuse generation-owned asynchronous PSO
 preparation; missing required pipelines or material entries keep presentation
 pending. Preserve sixty completed frames, reference/replay controls and original
-bounds; follow [Browser gates](../../scripts/ci/README.md#browser-gates).
+bounds; follow [Browser gates](../../scripts/ci/README.md).
 For CSM capture preparation timeouts, verify the maintained runner-affinity
 wrapper also owns the Browser's GPU worker threads. Preserve the first error,
 original readiness bound and complete scene; no tape exists before admission.
@@ -1383,12 +1480,12 @@ ordinary performance admission. Retain failed raw evidence and full PR metrics.
 For GI off/dark byte mismatches after pipeline preparation changes, inspect the
 baseline image's receipt before changing shading. Image oracles use the shared
 ready-frame driver without advancing World during retries; preserve exact pixels,
-volume state and replay controls. Follow [native acceptance](../../scripts/ci/README.md#test-work-and-cost-regression-checks).
+volume state and replay controls. Follow [native acceptance](../../scripts/ci/README.md).
 
 For a direct-light attachment-provenance timeout, distinguish its two completed
 scene frames from the spot-shadow convergence captures. Preserve the 15-second
 case bound, all attachment assertions and the complete eight-case Browser file;
-follow [Browser gates](../../scripts/ci/README.md#browser-gates).
+follow [Browser gates](../../scripts/ci/README.md).
 
 For a primary manual-override stance failure, inspect the named workflow field
 and run `node apps/hello/triangle/scripts/ac-08-grep-gate.mjs` on the exact source.
@@ -1411,26 +1508,26 @@ producer owns both dimension keys and final byte/inventory verification. For a
 Linux inventory mismatch after Mac packaging, inspect the archive's AppleDouble
 members and regenerate it without host metadata; never relax the inventory. Keep
 rollback, locked source fallback and all runtime/sixty-frame owners; follow
-[CI input recovery](../../scripts/ci/README.md#failure-recovery).
+[CI input recovery](../../scripts/ci/README.md).
 
 For FBX/Basis setup delayed by optional cache, use the shared preparation owner
 in main, Focus and SDK. Release readiness precedes cache admission; strict
 complete-file checks retain the locked source fallback. Preserve the real FBX
 parse, Basis encode/transcode and all runtime owners. Follow
-[CI input recovery](../../scripts/ci/README.md#failure-recovery).
+[CI input recovery](../../scripts/ci/README.md).
 
 For UI Blitz or wgpu-wasm setup delayed by optional cache transport, verify the
 current local/release payload before cache admission. Preserve source/byte
 verification, source-keyed cache fallback and the locked native build. Follow
-[CI input recovery](../../scripts/ci/README.md#failure-recovery).
+[CI input recovery](../../scripts/ci/README.md).
 
 For Candidate checkout `Unable to replace auth placeholder in .git/config`,
 inspect standalone View and Modeling Git directories before recursive checkout;
-follow [Modeling source preparation](../../scripts/ci/README.md#modeling-source-preparation).
+follow [Modeling source preparation](../../scripts/ci/README.md).
 
 For public-source `export-source-missing` naming `packages/modeling`, prepare
 that exact gitlink in the screening checkout before export; follow [Modeling
-source preparation](../../scripts/ci/README.md#modeling-source-preparation).
+source preparation](../../scripts/ci/README.md).
 
 For cold ready-picture failures, inspect receipt preparation and capture-view
 program readiness before adding settling sleeps. Preserve positive picture counts
@@ -1446,7 +1543,7 @@ facade. For native image probes, queue completion alone does not establish
 scene readiness; retain their ready-picture count and original pixels.
 
 For SVG source rejected by the zero-binary gate, inspect the file's actual bytes
-and follow [text vector source assets](../../scripts/ci/README.md#text-vector-source-assets).
+and follow [text vector source assets](../../scripts/ci/README.md).
 Keep binary media and NUL-content rejection active. A startup module imported
 from a data URL has no filesystem directory: embed its vector source at build
 time and run `tools/forgeax-mcp/test/runtime-acceptance.mjs` for the complete
@@ -1464,34 +1561,59 @@ existing exclusive-file owner, exclude it from ordinary siblings, and preserve
 V8 instrumentation, case deadlines and every retained placement window. Inspect
 the runner's sampled memory and CPU topology before changing compile capacity.
 The serial material owners use the ordinary heap and spare compiler capacity
-under [CI operations](../../scripts/ci/README.md#vitest-type-test-and-coverage-ownership).
+under [CI operations](../../scripts/ci/README.md).
 Keep the complete frozen Toon publication file in the exclusive Shader Compiler
 child with its existing five-second cases and real Forward and ShadowCaster cooks.
 For Linux graphics preparation blocked by Ubuntu mirror size mismatches or
 HTTP 502, use the existing signed-source and bounded mirror recovery installer.
 Keep package failures fatal and requalify all affected native carriers; follow
-[Build inputs](../../scripts/ci/README.md#build-inputs).
+[Build inputs](../../scripts/ci/README.md).
 
 For a ready first WebGL2 frame stalled at GPU completion, capture its actual
 works and inspect shadow-reception specialization. Follow the
-[shadow-free first-frame route](../../scripts/ci/README.md#webgl2-shadow-free-first-frame);
+[shadow-free first-frame route](../../scripts/ci/README.md);
 retain the completion bounds and real receiving-shadow controls.
 
+For a Nightly `startup_failure` with zero jobs, compare the reusable CI
+permissions with the caller. For Metal World parity failures, check fixture
+preparation on the Metal host before the native tests. Both contracts are
+covered by `scripts/ci/__tests__/nightly-linux-owner.test.mjs`.
+
 For Nightly coverage cancellation at the job deadline after successful Dawn,
-follow [Nightly Linux ownership](../../scripts/ci/README.md#nightly-linux-ownership).
+follow [Nightly Linux ownership](../../scripts/ci/README.md).
 Linux calls the same-commit full CI graph, including four coverage shards and
 the global threshold aggregate; do not restore a serial unsharded fallback.
+For a full Dawn timeout, price completed native owners and files from the full
+run. Pair only the native owners whose complete inputs received the daily
+memory qualification. Run the canonical query group against the locked driver
+for a failed geometry, clearance or Screen receiver GPU readback. Reproduce a cold Screen receiver with the group's eight raster threads, driver-selected vector width and four compiler workers. When a native worker exits, check the complete five-file group as well as the individual receiver. Inspect the saved directional phases for actual blocker hits before changing a visibility threshold. In full nightly,
+use the existing smoke matrix roster for multiview, room, cavity, curved, directional,
+moving-divider, colored-panel and Card/silhouette cases. Check the JSON report
+against the declared files and every expected test status.
+For a native lane-two timeout, compare the time of ordinary admission with the
+complete GI-2 file durations. Reproduce Radiance Cache with one raster thread
+and the original allocator limits on native lane two. Screen Probe runs on native lane one,
+and the moving-screen occluder runs on smoke zero. GI-6 and Three
+surface-expression run together with GI-4 on native lane four.
+A screen/axis room timeout needs the actual closed/open divider case on locked
+Mesa 25.2.8. Use the roster's eight raster threads and `GALLIVM_PERF=nopt`.
+Verify the complete file report and partition match under the original 900 s.
+Preserve the original frame and case limits when comparing compiler settings. For a screen cavity fence, time the actual cold pass. Compare uniform ray words with the published general generator across inactive slots and temporal phases before qualifying a specialization.
 Check its explicit `nightly_full_profile` input as well as the reused Dawn
 step: Nightly retains full frames and browser-owned unit workloads, while
 PR/main keep their bounded profile. Consistency gates follow that call edge.
 Preserve hosted probes, Metal and every acceptance bound. Timeout cancellation
 must remain visible in tracking issues; only a complete Nightly run qualifies it.
 
+For an E1 corpus timeout, compare the Modeling file start and end records with concurrent examples. Full V8 coverage runs all 24 corpus cases in the serial geometry child with their original deadlines.
+
+For a Modeling bake or NURBS intersection timeout, inspect the process placement in the job log. For the bake, verify the `[dawn-graphics]` record selects the locked Mesa 25.2.8 ICD. `pnpm ci:focus --kind dawn --select modeling-bake` exercises both bake cases. The serial subdivision coverage group owns the complete NURBS crossing file and, in full coverage, the analytic-hook file. For a late ordinary Dawn file, compare its start time with its completed full-profile cost. Preserve the 1024-square maps, geometric bounds and case deadlines.
+
 For a capture-timing integration failure comparing hot and cold wall times,
 inspect the phase report contract and actual rebuild parameter trace. A warm
 Worker can legitimately take longer. Retain measured durations, environment
 identity and the separate performance tier gates; follow
-[coverage execution](../../scripts/ci/README.md#coverage-execution).
+[coverage execution](../../scripts/ci/README.md).
 
 For long collision scans, profile the complete owner and check nearest-triangle
 query work while retaining the full motion report and negative controls. Follow
@@ -1545,10 +1667,10 @@ four-cascade resolution, tape and live/replay controls. Cold preparation waits
 on the Engine signal inside the owner's startup budget; GPU submission and
 completion retain their short bounds. A readiness failure before recorder
 admission cannot supply a frame tape. Follow
-[Browser gates](../../scripts/ci/README.md#browser-gates).
+[Browser gates](../../scripts/ci/README.md).
 
 For `runtime-tool-*`, `runtime-host-*` or `runtime-test-export`, fix
-the named owner using the [runtime boundary contracts](../../scripts/ci/README.md#runtime-and-tool-boundary-contracts).
+the named owner using the [runtime boundary contracts](../../scripts/ci/README.md).
 Run `pnpm check:runtime-boundaries`, `pnpm test:runtime-boundaries` and the dist
 check after normal package production. Do not hide a runtime dependency with
 a consumer define, development-mode fallback or violation baseline.
@@ -1557,14 +1679,14 @@ For the Water browser distribution probe failing to resolve the package before
 rendering, verify its Vite root is `packages/engine`, the declared umbrella
 consumer, and that Water dist was built. Preserve public/internal package imports
 without source aliases; root-level dependency hoisting is not required. Follow
-the [suite entry](../../scripts/ci/README.md#browser-gates).
+the [suite entry](../../scripts/ci/README.md).
 
 For cube/plane contact-matrix timeouts, run the Forward and Deferred Browser
 owners separately; each retains all 36 cases, its cold renderer and original
 frame/pixel/deadline bounds. A buffered log ending at dependency scanning does
 not establish a scanner stall. Inspect completed case timings or capture live
 process/page evidence before assigning the cause; follow
-[Browser gates](../../scripts/ci/README.md#browser-gates).
+[Browser gates](../../scripts/ci/README.md).
 
 For a workflow stance failure, fix the named job configuration. Auxiliary
 publication must report its own verification and publication failures; bounded
@@ -1599,7 +1721,7 @@ windows and original job deadlines. Bound each job to at most one child above
 its even roster share, so optimistic estimates cannot collect a long serial tail
 on one runner. Complete all four local V8 shards and their threshold merge before
 pushing a replacement after a repeated coverage-parent timeout. Follow
-[complete-run placement scenarios](../../scripts/ci/README.md#complete-run-placement-scenarios).
+[complete-run placement scenarios](../../scripts/ci/README.md).
 For native single-receiver direct-light deadlines, capture the full RHI interval
 before changing its optional occlusion profile. Shadow/clearcoat fixtures keep
 their default occlusion path; preserve all HDR/reference/shadow assertions and
@@ -1693,7 +1815,7 @@ devices, original pixels and frames. Keep each flat-shading material in its own
 120-second Browser and Dawn case so all three complete material matrices remain
 within their individual deadlines; the Browser work guard enforces eleven
 device requests. Follow the
-[CI fixture budgets](../../scripts/ci/README.md#test-work-and-cost-regression-checks).
+[CI fixture budgets](../../scripts/ci/README.md).
 
 For multi-camera and Three alpha-shadow replay process deadlines, inspect the
 readback phase and overlapping native devices. Qualify both complete files in
@@ -1710,7 +1832,7 @@ another native/replay owner, reproduce the complete file with the same-head
 CI-profile Linux Focus diagnostic. These owners drain competing Browser groups
 through existing exclusive admission. Preserve all cases and original bounds;
 local hardware and focused passes do not qualify full-shard CI. Follow the
-[Browser gates](../../scripts/ci/README.md#browser-gates).
+[Browser gates](../../scripts/ci/README.md).
 
 For Standard material first-submit timeouts, capture the actual frame before
 changing shaders. Separate cold submission from warm replay and inspect the
@@ -1743,7 +1865,7 @@ deadlines and exclusive admission. Construct the selected cold profile directly.
 The shared settlement owner bounds multiple completed preparation waves and a
 ready picture separately from each 15-second submit/pending-or-steady-GPU/ordinary-compile wait;
 a completed ready GPU picture after legitimate preparation waves must not be
-reported as a missing compilation signal. Follow the [Browser gates](../../scripts/ci/README.md#browser-gates).
+reported as a missing compilation signal. Follow the [Browser gates](../../scripts/ci/README.md).
 
 For full-source shader production failing at parent-side `ValueDeserializer`,
 inspect retained input/output bodies before changing heap limits. Worker replies
@@ -1769,16 +1891,16 @@ reserve before ordinary backfill; move complete owners without splitting cases.
 Preserve independently admitted snapshots as separate replays and the first
 cost-ranked ordinary wave on distinct lanes; interrupted owners keep forecasts.
 Freeze outgoing replay fixtures so timing refreshes cannot erase the failure
-oracle. Retain larger costs, complete owners, four jobs and original deadlines. Follow the [Dawn placement ledger](../../scripts/ci/README.md#dawn-gates)
+oracle. Retain larger costs, complete owners, four jobs and original deadlines. Follow the [Dawn placement ledger](../../scripts/ci/README.md)
 and coverage execution owners below. Preserve complete coverage child receipts
 through parent cancellation; append a partial cohort with inherited unfinished
 reservations instead of restamping it as the latest complete cohort. See
-[complete-run placement scenarios](../../scripts/ci/README.md#complete-run-placement-scenarios).
+[complete-run placement scenarios](../../scripts/ci/README.md).
 
 For a coverage lane stranded behind isolated source production, compare its
 ordinary project forecast with the actual excluded files. Charge the moved
 source work once, retain completed child evidence and keep all coverage owners
-and deadlines; follow [coverage execution](../../scripts/ci/README.md#coverage-execution).
+and deadlines; follow [coverage execution](../../scripts/ci/README.md).
 For Modeling coverage overruns, refresh all completed partition file ledgers,
 including process overhead. Derive placement reservations from that same ledger
 after excluding separately owned and performance-only files; retain larger
@@ -1802,19 +1924,19 @@ complete-child receipts across all four jobs. Admit partial runs as distinct
 replays, preserving inherited maxima; interrupted children supply no sample.
 Refresh file costs when file placement needs repair, including skipped-file
 overhead. Preserve every file, exclusive owner and deadline; planning replays
-still require final-head CI. Follow [coverage execution](../../scripts/ci/README.md#coverage-execution).
+still require final-head CI. Follow [coverage execution](../../scripts/ci/README.md).
 
 For live-daemon recovery or ordinary App Worker build timeouts under coverage,
 qualify the complete files in exclusive CPU children before changing deadlines.
 Preserve HTTP recovery, module identity and graphics falsifiers; nested native
 cases retain their own GPU admission. Follow the
-[coverage execution owners](../../scripts/ci/README.md#execution-owners).
+[coverage execution owners](../../scripts/ci/README.md).
 
 For Vite shader coverage stalled in full source production, retain the resampling,
 Surface ABI and direct DFG files in the existing exclusive source owner. Publication
 checks inherit the runner compiler budget; call-count and mock-bound checks retain
 their observing realm. See the execution-owner contract above. Three Browser
-readiness failures retain native tapes through the [failure artifact selector](../../scripts/ci/README.md#failure-recovery);
+readiness failures retain native tapes through the [failure artifact selector](../../scripts/ci/README.md);
 verify uploaded bytes before claiming the failed frame is available.
 CI Focus retains the same Three/IES tape and pixel roots. Full and focused uploads
 derive literal source/test directories from tracked owners before globbing;
@@ -1847,7 +1969,7 @@ completed ready receipt. Do not infer preparation readiness from a sleep. A unif
 must fail against sampled background pixels. Before changing material shaders,
 capture the failing frame and isolate shadow participation from a flat-normal
 oracle. Prepare positive capture frames before arming; submission readback hooks
-must not draw again. See [Core smoke scene readiness](../../scripts/ci/README.md#core-smoke-scene-readiness).
+must not draw again. See [Core smoke scene readiness](../../scripts/ci/README.md).
 Paused recovery captures keep the World snapshot fixed, including physical input.
 Structural unsupported-video controls retain completed submissions rather than
 requiring a picture that their native host cannot produce.
@@ -1865,7 +1987,7 @@ ready-frame helper with the original 15-second frame deadline.
 For 16 GB Dawn GI runs, verify which complete Renderer journeys the Native
 Ray Query matrix already owns. Keep the independent Dawn shader and reflection
 checks in core. For full software traversal, select the Dawn owner explicitly
-or use the full profile. See [Core validation](../../scripts/ci/README.md#core-validation-policy).
+or use the full profile. See [Core validation](../../scripts/ci/README.md).
 
 For a native job cancellation, inspect the actual test-step verdict and setup
 cost before changing test membership or timing forecasts. Optional artifact
@@ -1903,7 +2025,7 @@ belong to Vite Pack's revision observer. Its bounded path inspections retain eve
 root, the construction baseline and drain/close freshness fences. Record the
 Catalog preparation allowance and keep the browser, GPU, case and job bounds
 separate. Report runtime speed separately.
-[Preview startup budgets](../../scripts/ci/README.md#test-work-and-cost-regression-checks)
+[Preview startup budgets](../../scripts/ci/README.md)
 
 For sky/IBL preparation deadlines inside a long native test parent, inspect the
 named resource and qualify the complete consumer in a fresh native lifetime.
@@ -1933,14 +2055,14 @@ For Browser/Dawn fixture overhead, audit both reachable source graphs, including
 conditional shadow flags. Inspect actual shadow resources and replay queue work
 before reducing a fixture. Keep performance/precision profiles, independent
 publication and falsifier devices, selected-work provenance and every frame.
-Follow the [CI fixture budgets](../../scripts/ci/README.md#test-work-and-cost-regression-checks)
-and [native replay owners](../../scripts/ci/README.md#dawn-gates).
+Follow the [CI fixture budgets](../../scripts/ci/README.md)
+and [native replay owners](../../scripts/ci/README.md).
 
 For an independent-run SDK UI color mismatch, inspect the retained PNG and the
 status footer at the actual CI viewport before assigning a Renderer cause.
 A full version can wrap into an authored UI color oracle. Preserve exact color
 and solid-patch assertions while reserving the fixture's minimum UI height;
-follow [SDK consumers](../../scripts/ci/README.md#sdk-consumers).
+follow [SDK consumers](../../scripts/ci/README.md).
 
 For instrumented global-probe partial-write recovery timeouts, keep the complete
 file in the existing exclusive GI coverage child rather than competing with broad
@@ -1949,7 +2071,7 @@ and complete native-owner costs across all four lanes before adjusting owner
 reservations. Preserve cases, pixels and original deadlines. Interrupted or
 cancelled owners supply no completion sample; include skipped files in their
 completed ordinary child's process overhead. Follow
-[GI coverage and material publication](../../scripts/ci/README.md#gi-coverage-and-material-publication).
+[GI coverage and material publication](../../scripts/ci/README.md).
 An interrupted later owner does not invalidate an earlier successful ordinary
 child. Refresh its measured file costs in `scripts/ci/dawn-file-seconds.json`
 while retaining larger inherited forecasts and the complete native roster. If
@@ -1959,7 +2081,7 @@ lane bound before moving those reserves. Preserve first-in-lane capture
 admission and verify the exact discovery-to-lane partition.
 
 For large GPU snapshot or reference-oracle costs, inspect actual matcher traversal
-before changing native work. Follow [native payload and startup work](../../scripts/ci/README.md#native-payload-and-startup-work);
+before changing native work. Follow [native payload and startup work](../../scripts/ci/README.md);
 keep full payload equality, provenance and independent negative controls. A byte
 work-budget failure requires fixing the oracle, not exempting the test.
 
@@ -1979,7 +2101,7 @@ projection once before native JSON encoding. Storage WebGPU-only fixtures can
 declare the qualified cooker target; GI/ray requires `webgpu-storage-ray` to
 retain both ray-hit and Card programs. Keep actual output-context work guards,
 full compiler byte parity and portable/constrained/fallback coverage; see
-[material fixture production](../../scripts/ci/README.md#native-payload-and-startup-work).
+[material fixture production](../../scripts/ci/README.md).
 A preliminary JSON roundtrip makes the publication digest traverse every byte
 as an ordinary numeric array. Preserve the real source/decode/adopt path and its
 artifact-integrity checks.
@@ -1988,23 +2110,23 @@ For material-parity timeouts, inspect binary comparison overhead before changing
 compiler concurrency or deadlines. Keep exact byte and metadata equality,
 concurrent cooks, diagnostics and crash recovery.
 
-For Modeling Dawn collection or stale-frame guards, retain the self-contained default TG scene and the native validation/recovery falsifier; an external `TG_CASE_DIR` is optional. After shader template edits, keep the probe SH work test on the actual production preblend block, regardless of `let`/`var` spelling. See [Modeling admission](../../scripts/ci/README.md#modeling-source-preparation).
+For Modeling Dawn collection or stale-frame guards, retain the self-contained default TG scene and the native validation/recovery falsifier; an external `TG_CASE_DIR` is optional. After shader template edits, keep the probe SH work test on the actual production preblend block, regardless of `let`/`var` spelling. See [Modeling admission](../../scripts/ci/README.md).
 
-For a Modeling `R-internal-C` failure, rename the marked internal member and its typed callers in the kernel owner, run the complete candidate gate, merge the kernel PR, then bump the Engine pin. Preserve the naming gate; [source preparation](../../scripts/ci/README.md#modeling-source-preparation) describes candidate admission.
+For a Modeling `R-internal-C` failure, rename the marked internal member and its typed callers in the kernel owner, run the complete candidate gate, merge the kernel PR, then bump the Engine pin. Preserve the naming gate; [source preparation](../../scripts/ci/README.md) describes candidate admission.
 
-For a Modeling coverage long tail, check the active profile's native project partitions across four jobs and their exact manifest membership. Preserve the retained test oracles, aggregate thresholds and deadlines. For C-410 region-query timeouts, retain the complete brute-force connectivity oracle and original geometry falsifiers. For S7 playback timeouts, profile label inspection and preserve the complete animation case and its 600-second bound. For capture heap mismatches, verify the budgeted Node host: inherited V8 flags override Worker resource limits. See [coverage execution](../../scripts/ci/README.md#coverage-execution).
+For a Modeling coverage long tail, check the active profile's native project partitions across four jobs and their exact manifest membership. Preserve the retained test oracles, aggregate thresholds and deadlines. For C-410 region-query timeouts, retain the complete brute-force connectivity oracle and original geometry falsifiers. For S7 playback timeouts, profile label inspection and preserve the complete animation case and its 600-second bound. For capture heap mismatches, verify the budgeted Node host: inherited V8 flags override Worker resource limits. See [coverage execution](../../scripts/ci/README.md).
 
 For declared-material publication timeouts in an already exclusive coverage
 child, check whether a file-wide spy setting disabled the normal Node material
 Worker route. Only Naga call-count cases need the observing realm. Keep every
 authored material, real cook, publication assertion and original deadline; see
-the [coverage guide](../../scripts/ci/README.md#coverage-execution).
+the [coverage guide](../../scripts/ci/README.md).
 
 For absolute Modeling tier failures, record the failed clock, case and runner
 class before changing execution placement. Use the nominal heavy CPU pool for
 that uninstrumented owner; keep every runtime/offline case, sample, attempt and
 budget. Cross-host timing is diagnostic, never an algorithm speedup or a reason
-to retry a failed measurement. See the [tier contract](../../scripts/ci/README.md#coverage-execution).
+to retry a failed measurement. See the [tier contract](../../scripts/ci/README.md).
 
 For a first-picture preparation timeout, correlate the pending receipt with
 native pipeline requests and queue completion. A pending reason names that
@@ -2017,7 +2139,7 @@ complete file and original deadlines.
 For an SDK source job that finishes its consumers but expires in its integrity
 tail, inspect `verifySdkArtifactInventory` and `verifyImmutableSdkStore`. Reuse
 the SDK's bounded file-I/O owner, reread all current bytes, and preserve the
-SQLite-only mutable-store exception. See the [consumer contract](../../scripts/ci/README.md#sdk-consumers).
+SQLite-only mutable-store exception. See the [consumer contract](../../scripts/ci/README.md).
 
 For a source job cancelled after its verifier emits `ok: true`, preserve the
 cancelled result and inspect the complete cold-build, template, View, exit and
@@ -2027,6 +2149,11 @@ journey now has a 40-minute job budget, with both cold profiles and all original
 browser/case bounds unchanged. This calibration is not a speedup; the 30-minute
 target remains unmet and the complete job still needs fresh Linux qualification.
 
+For a generated Worker project that times out while reporting ready frames,
+check the Vulkan loader environment of that step and the CPU masks of the
+browser GPU threads. Keep the Hello M4 Lavapipe selection scoped to its smoke.
+Measure the DevKit journey through both the touch viewport and the final resize.
+
 For concurrent CI slowdowns, compare the affinity receipts' kernel fingerprints,
 CPU masks and execution intervals. Equal masks alone do not prove a shared host.
 Quota-only containers retain all available physical cores in the scheduler pool,
@@ -2034,7 +2161,7 @@ with one allowed logical CPU per verified core; a runner-name hash cannot reserv
 host cores. Inspect every owned GPU thread because SwiftShader may reset sparse
 inherited masks to contiguous IDs. Apply the existing generation-checked correction
 to the full pool, and keep quota-derived worker caps and acceptance bounds. See the
-[runner resource contract](../../scripts/ci/README.md#failure-recovery).
+[runner resource contract](../../scripts/ci/README.md).
 
 For Bun portability source-scan timeouts, compare visible CPUs with the admitted
 cgroup CPU/memory budget and actual concurrent scan owners. The complete
@@ -2042,7 +2169,7 @@ Math/ECS canary uses one Vitest worker through the existing runner CPU-affinity
 owner: an admitted six-worker CPU quota still let live-tree reads contend in
 run `41572730945`. Preserve every case, source-scan negative control, type check
 and original deadline; a local serial pass is not Linux runner acceptance. See the
-[CI recovery route](../../scripts/ci/README.md#failure-recovery).
+[CI recovery route](../../scripts/ci/README.md).
 
 For SDK bootstrap or publication failures, compare the actual Node, npm and pnpm
 versions with `.nvmrc`, `.npm-version` and `.pnpm-version` in the
@@ -2053,13 +2180,13 @@ and immutable package bytes.
 For a Candidate collision cancellation, distinguish the job's cold-build budget
 from the browser journey's own deadline. Read the check annotation and shader
 producer timings before retrying; preserve the pinned source and all collision
-assertions. Follow the [Candidate critical path](../../scripts/ci/README.md#sdk-candidate-critical-path)
+assertions. Follow the [Candidate critical path](../../scripts/ci/README.md)
 for the cold-build ceiling and complete-Candidate recovery after cancellation.
 
 For repeated Candidate shader cold builds, check the optional same-source BASE
 and POINT producer admission before changing source or deadlines. Receiver
 compiler/source/profile and payload verification remain required; follow the
-[Candidate critical path](../../scripts/ci/README.md#sdk-candidate-critical-path).
+[Candidate critical path](../../scripts/ci/README.md).
 
 For public source CI cancelled at its job limit, distinguish a cold-build budget
 from a compiler failure. Keep the complete Engine build and setup dry-run; the
@@ -2083,7 +2210,7 @@ both project/source archive owners on an already qualified Linux carrier.
 Qualify the exact archive's project journey as well as the npm diagnostic
 workload, retain shared task admission for each selected owner and keep
 private host configuration isolated; follow the
-[Candidate critical path](../../scripts/ci/README.md#sdk-candidate-critical-path).
+[Candidate critical path](../../scripts/ci/README.md).
 For a conditional runner-policy failure, validate every literal branch through
 the existing pool/capability owner. Dynamic label values remain unverified;
 never exempt a workflow or ignore the unselected branch to pass CI.
@@ -2093,7 +2220,7 @@ the complete function-complexity gate; keep its fail-closed assertions.
 
 For cookbook missing-export diagnostics, repair the independently owned Harness
 recipes and compile the full cookbook against the current Engine. Then update
-the explicit Preflight documentation pin through the [input contract](../../scripts/ci/README.md#independently-owned-documentation-inputs).
+the explicit Preflight documentation pin through the [input contract](../../scripts/ci/README.md).
 
 For a Pack draft that retains a source-declaration error after repair, compare
 the source digest with the draft revision. Explicit reopen uses Pack's serialized
@@ -2115,26 +2242,26 @@ CI Focus and Smoke preflight both apply the core app-build deferrals. Run
 procedural GI case with the Engine point-shadow shader profile. The authored
 Sponza bundle belongs to the GI gallery.
 
-For native UI control failures, inspect the paired snapshots in `artifacts/ui-*/` before assigning a layout cause. Verify the UI WASM provenance and browser version, and use the Host platform's native edit modifier. Reproduce the exact file through CI Focus Browser with the `ci` profile; preserve geometry, pixel and lifecycle assertions. See [failure recovery](../../scripts/ci/README.md#failure-recovery).
+For native UI control failures, inspect the paired snapshots in `artifacts/ui-*/` before assigning a layout cause. Verify the UI WASM provenance and browser version, and use the Host platform's native edit modifier. Reproduce the exact file through CI Focus Browser with the `ci` profile; preserve geometry, pixel and lifecycle assertions. See [failure recovery](../../scripts/ci/README.md).
 
 For a Browser measured-roster coverage failure, refresh missing file costs from
-completed successful exact-child observations through [Browser gates](../../scripts/ci/README.md#browser-gates).
+completed successful exact-child observations through [Browser gates](../../scripts/ci/README.md).
 Keep the 85% floor, inherited costs and retained cases; skipped or interrupted
 work does not establish a measured cost.
 
 For opposite native-UI geometry failures on different runners, compare their
 actual Chrome versions before changing the portable owner again. Host reuse and
 cached installation must both satisfy the existing
-[Browser version policy](../../scripts/ci/README.md#browser-gates). Preserve the
+[Browser version policy](../../scripts/ci/README.md). Preserve the
 original native assertions; repair stale toolchain admission rather than
 alternating implementations or retrying until a compatible runner is selected.
 
 For a Browser optimizer preflight deadline, replay the complete discovery file
 with Node CI Focus. Use the Browser gate's quota-aware CPU affinity on Linux and
 retain all six cold configurations and their 60-second subprocess deadline.
-See [Browser gates](../../scripts/ci/README.md#browser-gates).
+See [Browser gates](../../scripts/ci/README.md).
 
-For a Worker-policy browser failure at `replacement-epoch`, preserve the execution report and reproduce real termination. Check render-credit waiting before changing the source frame deadline; retain stale/duplicate phase fencing and the real recovery assertions. Follow [split Worker admission recovery](../../scripts/ci/README.md#split-worker-admission-recovery).
+For a Worker-policy browser failure at `replacement-epoch`, preserve the execution report and reproduce real termination. Check render-credit waiting before changing the source frame deadline; retain stale/duplicate phase fencing and the real recovery assertions. Follow [split Worker admission recovery](../../scripts/ci/README.md).
 
 For Dawn native-lane cancellations, preserve the original job and recover its
 unfinished complete owner through `ci:focus`. Placement may use only complete
@@ -2146,7 +2273,7 @@ For Three browser group timeouts, compare each complete native/reference/replay
 journey with its planner weight. Shadow/filter mutations, manual-update replay, loading, material-output,
 environment, transmission, output, rendering and texture comparisons must
 not fall back to the unknown-file five-second weight; follow
-[Browser gates](../../scripts/ci/README.md#browser-gates). Preserve cases, frames,
+[Browser gates](../../scripts/ci/README.md). Preserve cases, frames,
 pixel/replay assertions and deadlines when correcting scheduling estimates.
 The directional, point and spot shadow/filter journeys each own a separate
 Browser process through `shadow.fixture.ts`; run the corresponding
@@ -2173,14 +2300,14 @@ capture and cold fresh-device replay receipts before changing scheduling. Its tw
 bounded replay slots retain independent devices and immutable tapes, drain before
 renderer teardown and propagate replay failures. Preserve all original pixels,
 sixty-frame windows and the 120-second case limit; see the
-[repeated GPU work policy](../../scripts/ci/README.md#browser-gates).
+[repeated GPU work policy](../../scripts/ci/README.md).
 
 For View texture channels, source mip/slice or environment projection failures,
 run `tools/view/scripts/verify-texture-preview-integration.mjs` and inspect its
 PNG/pixel evidence under `artifacts/texture-preview`. It uses the real browser
 Pack path and the existing exact-target capture. One-level Equirect sources do
 not expose Renderer-owned IBL roughness mips. Follow RHI Debug first for an
-unexplained rendering failure; see the [View texture gate](../../scripts/ci/README.md#concurrent-local-sessions-and-the-gpu-lease).
+unexplained rendering failure; see the [View texture gate](../../scripts/ci/README.md).
 
 For View UV layouts or material primitive/navigation failures, run
 `tools/view/scripts/verify-resource-preview-lifecycle.mjs` and inspect its UV and
@@ -2200,7 +2327,7 @@ Price work after BASE acceptance when a lane also owns a POINT browser gate.
 Keep the longer plugin journey off both POINT lanes. Place measured probes as
 complete owners across the four existing shards. Preserve the complete JS and
 TS live/cold chains, all assertions and the original cap. See the
-[Engine/View integration roster](../../scripts/ci/README.md#failure-recovery).
+[Engine/View integration roster](../../scripts/ci/README.md).
 For a long Engine-only source build, inspect producer receipts for a verified
 shared shader cache miss before moving owners. The projected source may carry
 the shared payload only as a candidate: the rebuilt compiler, source and profile
@@ -2212,7 +2339,7 @@ For a View startup Host disconnect, read the failed probe's Backend diagnostics
 under `artifacts/view-integration/<probe>/` before assigning a renderer cause.
 The CI owner matches native daemon spawn records to the failed child and retains
 its stderr after cleanup. Preserve the original timeout and failed exit; follow
-the [failure recovery route](../../scripts/ci/README.md#failure-recovery).
+the [failure recovery route](../../scripts/ci/README.md).
 For an MCP bundle 404 whose URL appends a bare package name to the importing
 module's directory, repair the dynamic import adapter's specifier classification.
 Package names retain native resolution; URL references retain broker admission.
@@ -2225,7 +2352,7 @@ failure when log collection is unavailable; a disconnected socket alone does
 not identify the server or process cause.
 
 For repeated app builds, slow metric aggregation or successful diagnostic uploads,
-follow [one build and one metrics execution owner](../../scripts/ci/README.md#one-build-and-one-metrics-execution-owner).
+follow [one build and one metrics execution owner](../../scripts/ci/README.md).
 Check the disjoint App/Bevy source roster and actual metric consumers before
 adding a cache or scheduler rule. Keep all retained Bevy cases at 60 completed
 frames and preserve metric producer failures through the required aggregate.
@@ -2248,7 +2375,7 @@ pixels do not establish a rendered scene. Follow the Bloom recovery gate in the
 Measure complete Runner minutes and the critical path without queue time.
 For a shared shader producer exiting 134 with V8 heap exhaustion, compare its
 parent heap with the shared `build-shaders` step's limit before changing shader
-variants or worker admission. Follow [shared shader budgets](../../scripts/ci/README.md#ci-code-ownership)
+variants or worker admission. Follow [shared shader budgets](../../scripts/ci/README.md)
 and retain the cold-source failure and verified publication receipt.
 For compiler `sourceContentKey` mismatches during input restoration, compare the
 actual wgpu/Blitz checkouts with the Engine gitlinks before rebuilding. The shared
@@ -2256,16 +2383,16 @@ input entry must synchronize existing public source checkouts too; `Cargo.toml`
 presence is not pin admission. Retain compiler source and byte verification.
 For frozen-install `ERR_PNPM_PACKAGE_MANAGER_NO_IMPORTER`, check whether the named
 package exists in target HEAD. A removed submodule left by checkout routes to
-`prepare-pnpm-workspace.mjs`; follow [Build inputs](../../scripts/ci/README.md#build-inputs)
+`prepare-pnpm-workspace.mjs`; follow [Build inputs](../../scripts/ci/README.md)
 and retain the checkout warning and original install error.
 An independent nested checkout can have an embedded `.git` directory and no
 root submodule config. Prove its exact historical gitlink from the local HEAD
 reflog before pruning; preserve unrelated repositories and changed commits.
 For repeated native fixture startup, compare actual device requests and replay
-submissions before changing placement. Follow [native fixture workload budgets](../../scripts/ci/README.md#native-fixture-workload-budgets): reuse renderer/device preparation across independent World/asset owners, retain constrained/publication hosts and fresh falsifiers, and restore redundant work as a failing control. Never bind one asset registry to multiple Worlds. Alpha Hash keeps its cold live hosts and batches only replay work; aggregate counters still check every original texel. Furnace readiness must belong to the current ready receipt, and multiview GI reuses staging storage while retaining every frame and owned readback snapshot.
+submissions before changing placement. Follow [native fixture workload budgets](../../scripts/ci/README.md): reuse renderer/device preparation across independent World/asset owners, retain constrained/publication hosts and fresh falsifiers, and restore redundant work as a failing control. Never bind one asset registry to multiple Worlds. Alpha Hash keeps its cold live hosts and batches only replay work; aggregate counters still check every original texel. Furnace readiness must belong to the current ready receipt, and multiview GI reuses staging storage while retaining every frame and owned readback snapshot.
 
 For a Dawn overall job cancellation with passing groups, compare complete group
-costs, ordinary-file backfill and lane headroom in `dawn-gate-roster.mjs`; follow [Build inputs](../../scripts/ci/README.md#build-inputs)
+costs, ordinary-file backfill and lane headroom in `dawn-gate-roster.mjs`; follow [Build inputs](../../scripts/ci/README.md)
 while preserving the full roster, native process isolation and existing deadlines.
 Check new files against the measured cost table: the maximum-file fallback can
 strand a lane even when the new file itself is short. Admit only complete-child observations.
@@ -2285,9 +2412,9 @@ For a Linux nightly failure in `Build shared shader inputs`, inspect the Node he
 limit separately from the Dawn shard. The source producer needs the same explicit
 4 GiB V8 heap as its downstream Dawn command; the 2 GiB default can exhaust while
 assembling the full reflected shader publication.
-For Bevy Skybox's missing Chrome Beta after a passing Dawn smoke, repair the
+For Bevy Skybox's missing Chrome after a passing Dawn smoke, repair the
 fleet's browser preparation through the shared installation action. Its composite
-smoke retains the real WebGL2 journey; see [failure recovery](../../scripts/ci/README.md#failure-recovery).
+smoke retains the real WebGL2 journey; see [failure recovery](../../scripts/ci/README.md).
 For guide-form input scroll-width mismatches, compare native client widths and
 outer rectangles before assigning layout overflow. Follow the UI owner's
 [control parity contract](../../packages/ui-blitz/README.md#ownership-and-observable-behavior);
@@ -2303,7 +2430,7 @@ a lane with measured headroom to the overrun lane; replay ordinary-file backfill
 for all four lanes before keeping that placement.
 
 For Linux software validation, use `pnpm ci:graphics setup` and the
-[isolated graphics contract](../../scripts/ci/README.md#concurrent-local-sessions-and-the-gpu-lease).
+[isolated graphics contract](../../scripts/ci/README.md).
 For a native Rust GPU-owner crash, retain the failed process evidence and use
 the workflow's serial test entry, matching the upstream GPU suites. Preserve
 the complete target roster and required Ray Query admission; SIGSEGV is not
@@ -2318,11 +2445,11 @@ upstream Dawn prebuild for `pnpm test:dawn`. Follow the
 Report missing GPU evidence and keep the native wgpu Ray Query gate independent.
 
 On Windows, run `pnpm test:browser` / `pnpm test:dawn` through the
-[Node suite entry](../../scripts/ci/README.md#concurrent-local-sessions-and-the-gpu-lease).
+[Node suite entry](../../scripts/ci/README.md).
 It preserves the full roster and owner deadlines while passing environment
 values directly; no POSIX assignment or package-manager upgrade is required.
 For Smoke roster drift or exit-zero shell controls without a receipt, inspect
-the [Windows repository shell route](../../scripts/ci/README.md#windows-repository-shell-commands).
+the [Windows repository shell route](../../scripts/ci/README.md).
 Retain the real child assertions and canonical frame evidence; exit zero alone
 does not qualify the command.
 For a Windows multi-project Vitest failure, verify that CLI exclusion globs reach
@@ -2337,15 +2464,15 @@ For a cold package build that imports an unbuilt workspace compiler, inspect its
 `forgeax.buildDependencies` selection and declared `devDependencies`; the package
 build graph owns ordering and cache invalidation for these build-only tools
 ([CI guide](../../scripts/ci/README.md)). Keep the compiler out of player imports.
-For workflow ShellCheck failures, follow the [CI shell transport contract](../../scripts/ci/README.md#ci-code-ownership)
+For workflow ShellCheck failures, follow the [CI shell transport contract](../../scripts/ci/README.md)
 and retain the original file roster and preparation failure exits.
 For a missing descendant PID in `gate-process-lifecycle.test.mjs`, inspect fixture
 startup and parallel Node admission before assigning a cleanup failure. The
 complete owner runs serially after the bulk regression batch; keep its original
 1.5/2-second command deadlines and every readiness, escalation and exit assertion.
-See the [owned process route](../../scripts/ci/README.md#concurrent-local-sessions-and-the-gpu-lease).
+See the [owned process route](../../scripts/ci/README.md).
 For a leaked Vite port or a completed browser smoke that never exits, follow
-the [owned server lifetime route](../../scripts/ci/README.md#concurrent-local-sessions-and-the-gpu-lease).
+the [owned server lifetime route](../../scripts/ci/README.md).
 Inspect descendants that retain inherited output, use the shared owned
 process-tree cleanup and its actual TCP regression, and terminate only
 the owned process tree. For Import
@@ -2365,7 +2492,7 @@ reproduce with that exact browser version. The parent must navigate to its owned
 HTTP Host before creating the sandboxed `srcdoc`; retain `allow-scripts`, opaque
 child origin, Chromium sandboxing and every original pixel/failure assertion.
 Run the complete View `contracts` owner; do not substitute a retry or disable
-site isolation. See the [MCP CI guide](../../scripts/ci/README.md#optional-mcp-app-consumer).
+site isolation. See the [MCP CI guide](../../scripts/ci/README.md).
 For an all-transparent fallback color-lighting result, compare the original pixel
 bytes, frame presentation receipt and Three reference before changing shaders.
 Chromium and WebKit read the visible ForgeAX WebGL canvas through the same
@@ -2395,25 +2522,25 @@ For direct-DFG manifest boot timeouts under coverage, retain the Renderer's
 ordinary shared/packaged manifest selection. The shader-owner producer test
 still forces source compilation; the boot consumer keeps JSON publication,
 fit/LUT and material-admission checks within its original deadline. See the
-[shader coverage preparation](../../scripts/ci/README.md#build-inputs).
+[shader coverage preparation](../../scripts/ci/README.md).
 If Windows Rapier preparation stalls after compilation, inspect the declaration
 producer and its exact tsup entry; retain the real junction-mounted regression in
 `scripts/__tests__/rapier-wasm-declarations.test.mjs` before rebuilding the payload.
 
-For Runtime Pack's Windows `wgpu-webgl2` assertion, follow [Windows Runtime Pack WebGPU admission](../../scripts/ci/README.md#windows-runtime-pack-webgpu-admission). Keep the backend, pixel and sixty-frame assertions.
+For Runtime Pack's Windows `wgpu-webgl2` assertion, follow [Windows Runtime Pack WebGPU admission](../../scripts/ci/README.md). Keep the backend, pixel and sixty-frame assertions.
 For Mesh I/O `adapter-unavailable` on Windows CI, check whether Linux-only
 Vulkan/SwiftShader flags reached Chromium. For its sRGB source-color oracle,
 inspect the real linear readback and RHI live/replay/missing-draw triptych;
 native format conversion precision is separate from the unchanged authored
 linear HDR budget. Retain the twenty cases and gamma/UV falsifiers.
 
-For native artifact producer scheduling, follow [Windows native Ray Query artifact producer](../../scripts/ci/README.md#windows-native-ray-query-artifact-producer). Windows hosted producers use explicit maintainer dispatch in the nightly lane; daily PR and post-merge checks retain self-hosted runners and strict artifact admission.
+For native artifact producer scheduling, follow [Windows native Ray Query artifact producer](../../scripts/ci/README.md). Windows hosted producers use explicit maintainer dispatch in the nightly lane; daily PR and post-merge checks retain self-hosted runners and strict artifact admission.
 For the upstream Linux Naga producer, a Vulkan SDK `tar` failure naming missing
 `xz` belongs to archive-tool setup. Install `xz-utils` before the pinned SDK action
 and rerun the original WGSL/SPIR-V snapshots; setup failure is not a snapshot pass.
 
 For slow isolated native GI imports, prepare the source-bound shared shader inputs and pass `FORGEAX_SHARED_APP_INPUTS_MANIFEST` through the ordinary shader builder, as the native CI group does. Retain the full GPU roster and its falsifiers; never point the consumer at an unchecked old manifest.
-For late Preview or Capability Lab readiness, follow [failure recovery](../../scripts/ci/README.md#failure-recovery).
+For late Preview or Capability Lab readiness, follow [failure recovery](../../scripts/ci/README.md).
 Keep the actual failed frame and distinguish Browser evidence from diagnostic
 Dawn replay. Separate Catalog preparation, payload decoding and completed-frame
 readiness before assigning a renderer cause. Source-byte reuse must retain digest
@@ -2423,7 +2550,7 @@ readiness policy: native imports belong to the existing before-consume Catalog
 barrier, before browser admission. Preserve the browser and completion deadlines.
 
 For SDK contracts that cannot import built Engine subpaths on a clean runner,
-inspect [build inputs](../../scripts/ci/README.md#build-inputs) and the seed's
+inspect [build inputs](../../scripts/ci/README.md) and the seed's
 production outputs before its producer-owned contracts. For a missing native
 binding after npm installation, reproduce with the exact package bytes and
 installation flags. Preserve the published bundle layout and external peer edges
@@ -2439,7 +2566,7 @@ For Preview Catalog timeouts or Windows DDC publication `EPERM`, inspect the
 producer-readiness option, native watcher and destination bytes before assigning
 a shader or renderer cause. For template startup failures, preserve native Error
 fields through console transport and inspect the named cause. Follow the
-[SDK failure route](../../scripts/ci/README.md#failure-recovery): visible terminal
+[SDK failure route](../../scripts/ci/README.md): visible terminal
 errors fail promptly, healthy startup retains its allowance, and backend stop
 requires its own retirement evidence. Preview keeps separate Catalog and
 completed-frame deadlines; an inspection connection or capture is not readiness.
@@ -2462,13 +2589,18 @@ For native publication and limit-16 failures, compare the original receipt's
 GPU credit and Renderer completion alongside the bounded first-submission tape.
 An in-flight frame retains its unavailable-capture result; diagnose its recorded
 renderer/device owner before requesting a later frame. Check both local and
-publication variants' exclusive admission under [Browser gates](../../scripts/ci/README.md#browser-gates)
+publication variants' exclusive admission under [Browser gates](../../scripts/ci/README.md)
 before changing a first-frame GPU deadline. For WebSocket status 1009
 or `WS_ERR_UNSUPPORTED_MESSAGE_LENGTH`, preserve the original error, tape bytes
 and transport budget. For Topology Browser failures, read
 `artifacts/ci-focus/topology/failure.json`: Catalog startup belongs to its named
-producer; frame or PNG failures use RHI Debug. Follow [failure recovery](../../scripts/ci/README.md#failure-recovery)
+producer; frame or PNG failures use RHI Debug. Follow [failure recovery](../../scripts/ci/README.md)
 and retain the original oracle and timeout.
+
+For a daily Dawn lane-four memory failure, compare the exclusive and bounded
+phases with a complete serial run. Both phases use the same discovered
+partition. Track the faulting file and cgroup OOM counters before changing
+admission. The full profile keeps its original serial execution.
 
 For an oversized Three feature Browser file, keep the shared feature callback
 and its initial/edited captures intact, then inspect all four partition entries
@@ -2496,7 +2628,7 @@ Shared sequencer changes require fresh Coverage through the existing input guard
 Run `42147390301` reached lane 4's `screen-probe` after 39 minutes and interrupted
 it at the unchanged 40-minute step deadline. Keep its previous forecast and
 redistribute completed owner work across the same four lanes; see the
-[Dawn placement ledger](../../scripts/ci/README.md#complete-run-placement-scenarios).
+[Dawn placement ledger](../../scripts/ci/README.md).
 Run `42156059037` then timed out lanes three and four at the same 40-minute step:
 lane four's ordinary shard alone took 1773 seconds before its native owners, and
 lane three timed out during `direct-light`. Keep the four lanes and deadline;
@@ -2521,7 +2653,7 @@ their native execution path. Preserve native remote-server and real cold-browser
 regressions when correcting that boundary.
 For the learn-render 4.10 MSAA paired proof, a cold Vite optimizer scan followed
 by the app's 30-second `page.goto` timeout has one signature-bound retry through
-the [Browser gate guide](../../scripts/ci/README.md#failure-recovery). Keep the
+the [Browser gate guide](../../scripts/ci/README.md). Keep the
 real OFF/ON captures and P2 assertions on both attempts; a repeated timeout stays
 red.
 For Play startup `ERR_OUTDATED_OPTIMIZED_DEP`, check the frozen plugin graph's
@@ -2547,26 +2679,34 @@ case-sensitive patterns in `scripts/ci/run-dawn-partitions.mjs`. VFX depth's
 standalone Player MeshFilter belongs to the mesh partition in both modes.
 For Standard transmission include the expanded Forward, Deferred and shadow
 parameter combinations when reconciling the declared test count.
-Follow the [Dawn gate roster](../../scripts/ci/README.md#dawn-gates) and retain
+Follow the [Dawn gate roster](../../scripts/ci/README.md) and retain
 unique coverage, original assertions, and failed-result rejection.
 
 For run `38488147135` at `9ef74f951`, follow
-[artifact sharing and adopted Play readiness](../../scripts/ci/README.md#artifact-sharing-and-adopted-play-readiness).
+[artifact sharing and adopted Play readiness](../../scripts/ci/README.md).
 Separate live WeakRef sharing from collection/refetch, and distinguish hidden
 fatal markup from an actual startup failure. MCP Backend logs belong to the
 spawning CLI child; keep the original 120-second readiness/cleanup bound.
 
 For `7a25ead8e` initial MCP connection or mobile input failures, use
-[first workspace connection and concurrent validation](../../scripts/ci/README.md#first-workspace-connection-and-concurrent-validation).
+[first workspace connection and concurrent validation](../../scripts/ci/README.md).
 Inspect the owned Backend stages and complete pointer-event evidence. A reduced
 compiler invocation count does not qualify the original Browser deadlines.
 
 For Snake late-join `ACK retry budget exhausted`, follow
-[multiplayer startup and baseline ACK admission](../../scripts/ci/README.md#multiplayer-startup-and-baseline-ack-admission).
+[multiplayer startup and baseline ACK admission](../../scripts/ci/README.md).
 Keep initial polling with the World receive system and reproduce delayed Host
 activation on the real browser path without expanding the game ACK budget.
 
 ## Cold compiler and graphics admission
+
+For a killed ordinary Dawn child, pair the last started files with the runner's
+cgroup OOM counter. GI rooms and curved GI share lane three's exclusive phase.
+Verify the exclusive and bounded phases cover its original file roster. For a
+DevKit physics closure timeout, run all four production entries and check the
+instrumented file's serial coverage admission in the CI guide. For GI multiview,
+verify the loaded adapter, cold driver cache and first completed GPU frame with
+the locked group's LLVM and raster-worker settings.
 
 For clearcoat publication timeouts in `declared-standard-material.integration.test.ts`,
 use the existing exclusive coverage file owner in
@@ -2628,7 +2768,7 @@ Pack's offline source/evidence boundary. Keep runtime imports out of Pack and
 retain the executable allowed-game/rejected-Pack regression cases.
 
 For a manual run that rejects evidence already on the PR target branch, inspect
-the guard's comparison base. Follow [manual CI comparison base](../../scripts/ci/README.md#manual-ci-comparison-base)
+the guard's comparison base. Follow [manual CI comparison base](../../scripts/ci/README.md)
 and dispatch with the actual target comparison SHA through `comparison_base`.
 Keep new-evidence rejection and the complete product checks; do not delete
 unrelated baseline files to compensate for a missing PR event base.
@@ -2641,7 +2781,7 @@ samples by their original files before assigning the new numeric group labels. P
 checks; a selector failure before execution is not a backend failure.
 
 For `[function-complexity]` or `[dependency-vulnerabilities]` failures, follow
-[source quality ratchets](../../scripts/ci/README.md#source-quality-ratchets): split the
+[source quality ratchets](../../scripts/ci/README.md): split the
 named function by owner or upgrade the owning dependency declaration; accept a
 baseline increase only with a reviewed reason.
 When a withdrawn advisory leaves a stale exception, verify the upstream status
@@ -2654,11 +2794,11 @@ target feature trees. An unused optional Cargo adapter can remain in a lockfile;
 accept it only with exact owning manifests, non-reachability evidence and an
 expiry, retaining the complete digest-pinned scan and fresh CI qualification.
 
-For CI code reduction, follow [CI code ownership](../../scripts/ci/README.md#ci-code-ownership).
+For CI code reduction, follow [CI code ownership](../../scripts/ci/README.md).
 A sudden roster or fixture-cost increase after a merge may restore retired work.
 Check deletion history and retain the shared budgets and four-job matrices while
 keeping genuine new feature and lifecycle coverage. Follow the
-[SDK consumer mapping](../../scripts/ci/README.md#sdk-consumers): the npm
+[SDK consumer mapping](../../scripts/ci/README.md): the npm
 diagnostics install must also run the shipped Game 3D Play helper, while ZIP
 project retains TypeScript live/cold coverage. A local Engine View success does
 not qualify the installed Play snapshot. Inspect the failing owner's stage log
@@ -2706,7 +2846,7 @@ across Browser and Dawn; all lifecycle, pixel and error assertions still run.
 For interrupted dpkg state, use the existing system-dependency installer. A
 skipped target-repair step is missing recovery evidence, even when its job is green.
 For measured Browser roster coverage failures, refresh missing costs from completed
-process receipts using the [Browser cost formula](../../scripts/ci/README.md#browser-gates).
+process receipts using the [Browser cost formula](../../scripts/ci/README.md).
 Keep source-run provenance, distinguish amortized group costs from independent
 file timings, and preserve the coverage threshold without counting startup twice.
 For all-zero TAA Dawn readbacks, inspect native pipeline validation in the actual
@@ -2725,7 +2865,7 @@ starting without a published session file. Stop the actual spawned child and
 await its exit before deleting the project; keep the owner-liveness assertion.
 
 For a Dawn job cancelled at its 27-minute limit during or after native execution,
-inspect the job annotation, complete owner costs and runner variation through the [Dawn cost table](../../scripts/ci/README.md#dawn-gates).
+inspect the job annotation, complete owner costs and runner variation through the [Dawn cost table](../../scripts/ci/README.md).
 Preserve the cancelled receipt and qualify the refreshed placement with full final-head CI.
 If a full-lane retry of the same head hits the same deadline, refresh completed
 file and owner costs before another attempt; attribute the repeated delay
@@ -2748,7 +2888,7 @@ and 28 completed native owners. `shadow-fields` stopped after 9/12 assertions;
 keep its 172.358-second inherited reservation and exclude the 75.378-second
 partial process from completed costs. Move the complete 442.941-second
 `modeling-s6` owner from lane one to lane two, replay every retained window, and
-keep the original 40-minute Dawn deadline. The [Dawn cost table](../../scripts/ci/README.md#dawn-gates)
+keep the original 40-minute Dawn deadline. The [Dawn cost table](../../scripts/ci/README.md)
 records the placement forecast; the full Nightly run remains required.
 For a View parent timeout, compare complete owner receipts across all four
 shards before changing placement. Keep Game 3D stages contiguous, language
@@ -2757,7 +2897,7 @@ diagnostic probes into complete owners when needed to balance lanes. Put the
 complete Modeling journey last on an existing lane with measured headroom; an
 interrupted journey keeps its earlier complete forecast. Preserve
 every command and the original four jobs and 30-minute cap; follow
-[Modeling window verification](../../scripts/ci/README.md#modeling-window-verification).
+[Modeling window verification](../../scripts/ci/README.md).
 
 For a complete GI journey reached near the native-step deadline, use the
 existing placement-reserve admission before ordinary backfill. Spread independent
@@ -2775,7 +2915,7 @@ Freeze an older missing-owner forecast before admitting a larger observation;
 keep the new measurement in current capacity and its independent replay. A
 historical cohort must not change merely because another runner completed that
 owner later. Exhaust the four-lane first-wave permutations before changing an
-execution window; see the [Dawn gate receipts](../../scripts/ci/README.md#dawn-gates).
+execution window; see the [Dawn gate receipts](../../scripts/ci/README.md).
 If complete-file redistribution cannot fit the retained constraints, evaluate
 complete native-owner transfers under those same constraints, then rerun every
 affected lane. A successful subpartition does not measure its interrupted owner.
@@ -2815,7 +2955,7 @@ allocation, and keep cache-hit timing separate from compilation speed.
 For `ERR_INPUT_TYPE_NOT_ALLOWED` in a declaration Worker, reproduce with the
 actual Dawn preload. Start the fixture from a file instead of forwarding an
 eval-only argument into tsup Workers; retain declaration content assertions.
-For a slow Coverage tail, inspect [coverage execution](../../scripts/ci/README.md#coverage-execution):
+For a slow Coverage tail, inspect [coverage execution](../../scripts/ci/README.md):
 ordinary children must fill available slots before the exclusive phase. Refresh
 existing project costs from complete runs rather than adding worker exceptions.
 Render and Vite Pack retain independent ordinary children; keep their
@@ -2864,10 +3004,13 @@ For large capture transfers, reuse the shared lossless `compactTape` fixture.
 Keep the seeds, events, pixel checks and real replay falsifiers; omit duplicate
 work/resource JSON only when it is reconstructible from the retained tape and
 has no downstream consumer.
-Smoke placement uses current complete gate times plus post-roster tails; remove
-retired work from estimates as well as execution. For an idle App build slot,
-inspect start order: the existing input inventory prioritizes larger closures
-without adding another cost table or increasing concurrency. Live-sync uses the
+Smoke placement assigns the authoritative roster and prepared Bevy examples in
+one plan with fixed tails. Include startup in complete gate costs and replay
+the total job against multiple measured runs before changing four-lane
+placement. Keep the original frame gates and validate all four workers. For an
+idle App build slot, inspect start order: the existing input inventory
+prioritizes larger closures without adding another cost table or increasing
+concurrency. Live-sync uses the
 shared disposable-project reducer; retain the real CLI/daemon/browser journey
 and report fixture size reduction separately from measured elapsed-time effects.
 Mesh keeps sixteen distinct routes and all real capture/replay/falsifier checks.
@@ -2916,7 +3059,7 @@ teardown. Retire Renderer, World context and its offscreen target, then drain th
 shared Dawn owner before the receipt. Verify both the real 60-frame smoke and
 `FALSIFY=static`; a local non-reproduction does not qualify the failed CI job.
 
-Missing outputs require [source build or verified producer artifacts](../../scripts/ci/README.md#cross-platform-host-build-inputs).
+Missing outputs require [source build or verified producer artifacts](../../scripts/ci/README.md).
 CI artifact consumers restore and verify first; only a real source-build miss
 provisions the wgpu, Rapier, Blitz UI and Codec owners through the shared
 preparation Action. For SDK Candidate UI contract failures, inspect parsed YAML
@@ -2934,7 +3077,7 @@ longer deadlines or per-test scheduler exceptions.
 For Rapier cache misses, compare `build-rapier-native.mjs <2d|3d> --key` with
 the cache entry and `--verify`; the producer content key owns the input closure.
 For a Rapier post-step upload stall after successful verification, inspect the
-verified payload cache and follow [Build inputs](../../scripts/ci/README.md#build-inputs).
+verified payload cache and follow [Build inputs](../../scripts/ci/README.md).
 Rapier reuses that payload across runs; it does not upload a second Cargo target archive.
 For fetch 401/exit 128, inspect URL-matched checkout HTTP configuration: temporary
 Git repositories receive it through `git-http-environment.mjs` and the existing
@@ -2987,8 +3130,7 @@ For a slow DevKit Browser journey, measure Vite server creation and the first
 presented frame separately. Inspect authored-Pack timing for the active fixture.
 The lightweight Worker, live-look, MCP Game 3D and Runtime Vase fixtures use their own assets.
 They share the opt-in reduction for the optional Engine content mount. On the
-View matrix, keep the JS live/cold chain together on shard 2 to reserve shard 0
-for the complete Runtime Pack browser owner. Library
+View matrix, keep the JS live/cold chain together on shard 0 and the cache-sharing game-3d and project Play checks on shard 1. Library
 admission has a dedicated owner and the full profile keeps the template mount. The
 lightweight Worker interaction fixture also omits its optional local reflection
 probe. Keep the authored probe in the IBL diagnostic and in the full profile.
@@ -3059,7 +3201,7 @@ Game 3D build/input/rendering belongs to SDK Project and its complete Play/resta
 journey belongs to Engine/View integration, without a second installed View run.
 View Game 3D imports the reducer from the paired Engine checkout.
 For its preparation Stop timeout, follow
-[Play preparation cancellation](../../scripts/ci/README.md#play-preparation-cancellation).
+[Play preparation cancellation](../../scripts/ci/README.md).
 Retain the real Play gesture, matching request cancellation and original
 30-second recovery; a previously observed Preparing label cannot classify a
 later adopted Stop. Keep native readiness and cleanup as separate required evidence.
@@ -3108,12 +3250,12 @@ CI guide's Browser and managed VFX sections for these shared boundaries.
 Full SDK Candidate retains four parallel consumer owners after source-producing
 jobs; retain their full-scene profile window and require a complete seal. An
 isolated consumer pass cannot qualify Promotion. For npm visibility or publication
-transport failure, follow [SDK release recovery](../../scripts/ci/README.md#sdk-candidate-critical-path):
+transport failure, follow [SDK release recovery](../../scripts/ci/README.md):
 rerun failed jobs in the completed Promotion instead of repeating successful
 qualification and publication jobs. Distinguish submitted/staged npm bytes from
 public metadata, exact tarball bytes and the fresh-consumer result.
 For Candidate seed transport failures before verification, follow the
-[SDK consumer guide](../../scripts/ci/README.md#sdk-consumers): reuse the bounded
+[SDK consumer guide](../../scripts/ci/README.md): reuse the bounded
 downloader and keep exact artifact counts and source/byte checks. Retry failed
 jobs only while the unchanged-source run's required artifacts remain complete;
 source repairs, expired inputs or a cancelled run need a new Candidate. Retained
@@ -3142,7 +3284,7 @@ its deleted repeated cost report retired (it had no performance threshold). For 
 lane cancellation, compare completed processes and the unfinished tail; an equal
 container CPU budget does not establish equal runner speed or a passing estimate.
 
-For managed scene-SDF failures, use the [CI guide](../../scripts/ci/README.md#managed-vfx-scene-sdf)
+For managed scene-SDF failures, use the [CI guide](../../scripts/ci/README.md)
 and its linked real-carrier evidence. Missing Pack indexes or field/program
 artifacts belong to app-shard preparation; prepare them before GPU admission.
 
@@ -3172,7 +3314,7 @@ authored result order and failure draining. Keep the Catalog deadline and full
 source closure; an isolated startup pass does not qualify the browser gate.
 
 For native startup overhead or Preview first-frame timeouts, use the
-[CI guide](../../scripts/ci/README.md#failure-recovery). Inspect real frame
+[CI guide](../../scripts/ci/README.md). Inspect real frame
 resources before reducing a smoke fixture. CI uses bounded native batches and
 the shared [test workload](../../scripts/test/render-quality.json) and
 [project reducer](../../scripts/test/reduce-test-project.mjs) for ordinary fixtures.
@@ -3208,12 +3350,12 @@ For `build-shared-app-inputs.mjs` heap exhaustion after a shared archive timeout
 check the recovery child's Node launch flags. It needs the same bounded 4 GiB
 parent heap as the normal shader producer, separately from compiler worker
 admission. Retain verified core inputs, the complete shader publication and
-original transfer/recovery deadlines; follow [Build inputs](../../scripts/ci/README.md#build-inputs).
+original transfer/recovery deadlines; follow [Build inputs](../../scripts/ci/README.md).
 
 For native Host failures, follow the CI guide's
-[build-input](../../scripts/ci/README.md#cross-platform-host-build-inputs),
-[Rapier](../../scripts/ci/README.md#native-rapier-artifact-admission), and
-[Codec](../../scripts/ci/README.md#codec-payloads-before-native-factory-builds)
+[build-input](../../scripts/ci/README.md),
+[Rapier](../../scripts/ci/README.md), and
+[Codec](../../scripts/ci/README.md)
 owners. Check explicit Host initialization, the `forgeax-native` condition,
 source identity and complete generated inventories before runtime diagnosis.
 Preserve retryable initialization and real native tests; report a missing Host boundary instead of intercepting global
@@ -3282,10 +3424,10 @@ baseline check needs history. Do not fetch unrelated branches/tags or extend
 the 30-minute deadline. Replay the real ancestry/source-export and SDK checkout
 regressions, then require complete final-head consumer CI.
 
-For `release-source-not-on-main` or `release-source-not-on-stable` after a successful resolve step, follow [shallow release ancestry](../../scripts/ci/README.md#release-source-ancestry-from-shallow-checkouts). Compare complete branch history before assigning source drift; the release-policy owner must fetch sufficient history and still reject outsiders. Keep the sealed Candidate bytes and all publication guards.
+For `release-source-not-on-main` or `release-source-not-on-stable` after a successful resolve step, follow [shallow release ancestry](../../scripts/ci/README.md). Compare complete branch history before assigning source drift; the release-policy owner must fetch sufficient history and still reject outsiders. Keep the sealed Candidate bytes and all publication guards.
 
 For green MCP checks with a black Scene or fatal Play screenshot, follow the
-[consumer acceptance gate](../../scripts/ci/README.md#optional-mcp-app-consumer).
+[consumer acceptance gate](../../scripts/ci/README.md).
 Inspect the real screenshots, visible native fatal details and console errors;
 old completed-frame counters and an empty `pageerror` array are insufficient.
 Preserve the failing frame through RHI Debug. For local Vite cold-start delay,
@@ -3336,7 +3478,7 @@ connection, inspect document compilation separately from project restoration.
 The presentation owns pending compilation; short document queries poll its
 completed resource reference. Preserve RPC/source-read deadlines, bounded tasks,
 replacement cancellation, terminal source failures and the complete native Scene,
-Play/Stop and Backend recovery journey. See the [MCP consumer gate](../../scripts/ci/README.md#optional-mcp-app-consumer).
+Play/Stop and Backend recovery journey. See the [MCP consumer gate](../../scripts/ci/README.md).
 
 For a View project left in `starting`, read the failed document reply in
 `artifacts/view-integration/mcp-app/result.json` before changing the startup
@@ -3362,7 +3504,7 @@ retained windows locally before pushing, with the original job deadlines,
 concurrency, coverage ownership and thresholds unchanged.
 For Dawn placement headroom failures after adding files, check their measured
 entries before changing sharding. Admit complete ordinary-child costs, including
-skipped-file overhead, through the [placement ledger](../../scripts/ci/README.md#dawn-gates).
+skipped-file overhead, through the [placement ledger](../../scripts/ci/README.md).
 Retain existing forecasts, snapshots, lanes and deadlines.
 Run 42388664877 is a complete ordinary cohort with an interrupted Direct Light
 owner. Retain its full forecast and all older replays when updating file costs;
@@ -3409,7 +3551,7 @@ retire the measured SSR file's provisional reserve, and reserve the complete VFX
 journey before ordinary backfill. Keep the interrupted owner unmeasured, all
 older observations and original bounds, and qualify all four changed lanes.
 If retained serial work exceeds four windows together, placement alone cannot
-qualify it. Follow [bounded ordinary forks](../../scripts/ci/README.md#dawn-gates):
+qualify it. Follow [bounded ordinary forks](../../scripts/ci/README.md):
 verify resource admission and the actual resolved project pool, retain raw serial
 costs and full native owners, then qualify all four PR lanes and full nightly.
 Retain complete startup/import/cleanup overhead across ordinary files, including
@@ -3431,12 +3573,21 @@ historical file cost for placement and retain failed child logs separately.
 Require local red/green placement replay and relevant final-candidate `ci:focus`
 checks before publication. Required Linux native owners execute in final-head PR CI.
 
+If Screen Probe Support stalls at first submit, recover the complete
+`pnpm ci:focus --kind dawn --select screen-probe-support` group with the
+CI carrier. On Linux, run `pnpm ci:graphics setup` and pass its bundle path
+through `FORGEAX_CI_GRAPHICS_ROOT`. Compare `before-finish`, `before-submit`,
+`submitted` and `world-readback` using a fresh shader cache. Keep all controls
+and their original deadlines.
+
 If World Card Bounds or World Bounds Index reaches its case deadline in
 ordinary Dawn, run `pnpm ci:focus --kind dawn --select world-card-bounds`
-for the complete GPU group. Diagnose cold Mesa execution from the finite-ray
-and strict index pipelines, the guard mutant and readbacks. Keep the
-dedicated serial group, the original case deadlines and four final-head
-Linux lanes.
+for the complete GPU group. Compare the `[world-bounds-index]` phase markers
+for strict traversal, retained move and the canonical-guard mutant. The
+strict traversal case owns the disabled candidate and the stale-index
+mutation. The separate guard mutant case still compares the real
+composition rejection with the mutated World query. Keep the dedicated
+serial group, the original case deadlines and four final-head Linux lanes.
 
 If a Standard nonreceiver stalls in its first native GPU completion, retain the
 actual failing tape and inspect its declared shadow reception before changing
@@ -3456,7 +3607,7 @@ Preserve existing `BASH_ENV` fragments when installing Dawn preloads; verify the
 next runner Bash step and descendant core limits on Linux. Source-test guards
 that import workspace packages must follow the root locked install. The shared
 setup regression checks every workflow for cold Node test imports; follow
-[core validation and crash output](../../scripts/ci/README.md#core-validation-cost-and-crash-output).
+[core validation and crash output](../../scripts/ci/README.md).
 
 For LOD performance reproduction, use the Focus performance owner, which shares
 CI's CPU-affinity wrapper and default 10-GiB Node heap ceiling. A local default
@@ -3484,7 +3635,7 @@ assertion separately from the real importer and native Cook. Compare complete
 typed array products with Node strict equality and retain the producer call
 counts, source invalidation and test deadline.
 Do not rerun successful tests for an external transport failure. See
-[core validation and transport recovery](../../scripts/ci/README.md#core-validation-cost-and-crash-output).
+[core validation and transport recovery](../../scripts/ci/README.md).
 
 For authored-shadow process timeouts after all cases pass, inspect completed
 fresh-device replay counts as well as test-hook duration. The explicit daily core

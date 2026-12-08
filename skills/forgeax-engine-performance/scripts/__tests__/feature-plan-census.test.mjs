@@ -206,19 +206,49 @@ test('operation and identity retention is explicitly bounded', () => {
   assert.equal(census.snapshot().droppedCalls, 3);
 });
 
-test('maintained five source seams parse and disabled versions remain exact', async () => {
+test('maintained source owners instrument the exact semantic operations and preserve disabled bytes', async () => {
   const ts = await typescript();
-  const root = new URL('../../../../', import.meta.url);
-  const paths = [
-    'features/host.ts',
-    'features/prepared-gpu-work.ts',
-    'features/prepared-graphics-store.ts',
-    'features/native-resource-admission.ts',
-    'prepare/prepared-graphics-resolver.ts',
-  ];
-  const counts = [];
-  for (const path of paths) {
-    const file = fileURLToPath(new URL(`packages/render/src/${path}`, root));
+  const root = new URL('../../../../packages/render/src/', import.meta.url);
+  const owners = {
+    'features/host.ts': [
+      'host.preparePlanResources',
+      'host.projectPlanPasses',
+      'host/one-feature-transaction',
+      'host/work-scope',
+      'host/work-scope',
+    ],
+    'features/graphics-projection.ts': ['host.resolveGraphicsSnapshot'],
+    'features/prepared-gpu-work.ts': [
+      'gpu-session.prepareProgram',
+      'gpu-session.prepareBuffer',
+      'gpu-session.prepareBufferResource',
+      'gpu-session.prepareTextureView',
+      'gpu-session.prepareSampler',
+      'gpu-session.prepareBindings',
+      'gpu-session.resolveComputePass',
+      'gpu-session.resolveBuffer',
+      ...Array(4).fill('physical/upload'),
+    ],
+    'features/prepared-graphics-store.ts': [
+      'graphics-store.prepare',
+      'graphics-store.lookup',
+      'graphics-store.validateGraphicsPass',
+    ],
+    'features/native-resource-admission.ts': ['resource-map/local-inherited-fallback', 'host.preparePlanResources'],
+    'prepare/prepared-graphics-resolver.ts': [
+      'graphics-resolver.uploadBuffer',
+      'physical/upload',
+      'graphics-resolver.resolve',
+      'graphics-resolver.resolvePipeline',
+      'provider/resolvePipeline',
+      'graphics-resolver.resolveBindings',
+      'provider/resolveBindings',
+      'graphics-resolver.resolveBuffer',
+      'provider/resolveGpuBuffer',
+    ],
+  };
+  for (const [path, hooks] of Object.entries(owners)) {
+    const file = fileURLToPath(new URL(path, root));
     const source = await readFile(file, 'utf8');
     assert.equal(instrumentFeaturePlanCensus(ts, file, source).source, source);
     const observed = instrumentFeaturePlanCensus(ts, file, source, {
@@ -226,11 +256,123 @@ test('maintained five source seams parse and disabled versions remain exact', as
       runtimeModule,
       selection,
     });
-    counts.push(observed.hooks.length);
+    assert.deepEqual(observed.hooks.toSorted(), hooks.toSorted(), path);
     assert.equal(observed.originalSha256.length, 64);
     assert.notEqual(observed.observedSha256, observed.originalSha256);
   }
-  assert.deepEqual(counts, [4, 12, 3, 1, 9]);
+});
+
+async function productionModule(ts, path, select, harness) {
+  const file = fileURLToPath(new URL('../../../../packages/render/src/' + path, import.meta.url));
+  const text = await readFile(file, 'utf8');
+  const ast = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const parts = select(ast).map((node) => node.getText(ast));
+  const observed = instrumentFeaturePlanCensus(ts, file, harness(...parts), {
+    enabled: true,
+    runtimeModule,
+    selection,
+  });
+  const code = ts.transpileModule(observed.source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  }).outputText;
+  return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+}
+
+test('physical census sees initialization, complete and ranged writes at their production queue calls', async () => {
+  const ts = await typescript();
+  const module = await productionModule(
+    ts,
+    'features/prepared-gpu-work.ts',
+    (ast) =>
+      ['bytes', 'writeBufferContent'].map((name) =>
+        ast.statements.find((node) => node.name?.text === name),
+      ),
+    (bytes, write) => bytes + '\nexport ' + write,
+  );
+  const census = configureFeaturePlanCensus(selection),
+    token = census.begin(input, 'stock');
+  const offsets = [],
+    device = {
+      queue: {
+        writeBuffer(_buffer, offset) {
+          offsets.push(offset);
+          return { ok: true };
+        },
+      },
+    };
+  const item = { buffer: {} },
+    empty = {},
+    init = { version: '1', byteLength: 4, copyInto: () => true };
+  module.writeBufferContent(device, item, empty, init);
+  module.writeBufferContent(device, item, empty, init);
+  const data = new Uint32Array([42]);
+  module.writeBufferContent(device, item, {
+    data,
+    uploads: [
+      { offset: 4, data },
+      { offset: 8, data },
+    ],
+  });
+  census.finish(token, 0);
+  assert.deepEqual(offsets, [0, 0, 4, 8]);
+  assert.equal(
+    census.snapshot().rows.find((row) => row.operation === 'upload.writeBuffer').calls,
+    offsets.length,
+  );
+});
+
+test('production feature slots observe one transaction after dependency joins and close every exit', async () => {
+  const ts = await typescript();
+  const module = await productionModule(
+    ts,
+    'features/host.ts',
+    (ast) => [
+      ast.statements
+        .find((node) => node.name?.text === 'FeatureHostImpl')
+        .members.find((node) => node.name?.text === 'prepareSlot'),
+    ],
+    (
+      method,
+    ) => `const openBatch=frame=>frame,findSlot=(slots,id)=>slots.find(s=>s.feature.identity===id),featureRunsThisFrame=()=>true,releaseFeatureAssetVersionOwners=()=>{};
+      class FeatureFramePreparation { constructor(batch,slot){this.slot=slot} run(){this.slot.run()} }
+      export class FeatureHostImpl {constructor(slots,begin){this.slots=slots;this.beginPreparedFrame=begin} ${method} }`,
+  );
+  const failure = new Error('selected feature failed');
+  for (const mode of ['missing', 'success', 'thrown']) {
+    const census = configureFeaturePlanCensus(selection),
+      calls = [];
+    const slot = (id) => ({
+      feature: { identity: id, dependencies: id === 'stock' ? ['producer'] : [] },
+      run() {
+        calls.push([id, census.isActive()]);
+        if (id === 'stock' && mode === 'thrown') throw failure;
+      },
+    });
+    const stock = slot('stock'),
+      host = new module.FeatureHostImpl([stock, slot('producer')], (id) =>
+        id === 'stock' && mode === 'missing' ? undefined : { generation: 2 },
+      );
+    const batch = { input, joined: new Set(), errors: [] };
+    if (mode === 'thrown')
+      assert.throws(
+        () => host.prepareSlot(batch, stock),
+        (e) => e === failure,
+      );
+    else host.prepareSlot(batch, stock);
+    host.prepareSlot(batch, stock);
+    assert.deepEqual(
+      calls,
+      mode === 'missing'
+        ? [['producer', false]]
+        : [
+            ['producer', false],
+            ['stock', true],
+          ],
+    );
+    assert.equal(census.isActive(), false);
+    assert.equal(census.snapshot().escapedException, mode === 'thrown');
+    assert.equal(census.snapshot().identity.preparedGeneration, mode === 'missing' ? undefined : 2);
+  }
 });
 
 test('actual upload expression overlay executes once, with exact failure identity and inactive return', async () => {

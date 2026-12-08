@@ -1,7 +1,9 @@
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, relative, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gzipSync } from 'node:zlib';
+import { compressZstd } from '@forgeax/engine-codec/encode';
 import { sha256 } from '@forgeax/engine-types';
 import { type DefaultTreeAdapterTypes, defaultTreeAdapter, parse } from 'parse5';
 import ts from 'typescript';
@@ -10,15 +12,98 @@ import { publishChecksummedFile } from './archive.js';
 import { staticPackEntryUrlPrefix } from './build/execution-workers.js';
 import { DIST_MANIFEST_FILE, type DistArtifact, type DistManifest, mediaType } from './dist.js';
 import { createEngineWorkspaceResolverForProject } from './host.js';
-import {
-  GENERATED_PREFIX,
-  isImportMetaUrl,
-  linkSingleHtmlModules,
-  singleHtmlModuleLoaderSource,
-} from './single-html-module-links.js';
-import { prepareSingleHtmlStorage } from './single-html-storage.js';
 import type { CommandError, CommandResult } from './types.js';
 import { completeCommand } from './types.js';
+
+const GENERATED_PREFIX = '__forgeax-bundle/';
+
+function isImportMetaUrl(node: ESTree.Expression | ESTree.SpreadElement | undefined): boolean {
+  return (
+    node?.type === 'MemberExpression' &&
+    !node.computed &&
+    node.object.type === 'MetaProperty' &&
+    node.object.meta.name === 'import' &&
+    node.object.property.name === 'meta' &&
+    node.property.type === 'Identifier' &&
+    node.property.name === 'url'
+  );
+}
+
+/** Relocate native static ESM specifiers; execution and live bindings remain browser-owned. */
+export function linkSingleHtmlModules(
+  resources: readonly SingleHtmlBundleArtifact[],
+): SingleHtmlBundleArtifact[] {
+  const paths = new Set(resources.map((row) => row.path));
+  return resources.map((resource) => {
+    if (!/\.[cm]?js$/i.test(resource.path)) return resource;
+    const code = Buffer.from(resource.bytes).toString('utf8');
+    const imports: { kind: 'import' | 'url'; start: number; end: number; path: string }[] = [];
+    const link = (node: { start: number; end: number; value?: unknown } | null | undefined) => {
+      if (typeof node?.value !== 'string' || !/^(?:\.\/|\.\.\/)/.test(node.value)) return;
+      const canonical = resource.path.startsWith(GENERATED_PREFIX)
+        ? resource.path.slice(GENERATED_PREFIX.length)
+        : resource.path;
+      const target = decodeURIComponent(
+        new URL(node.value, `https://forgeax.invalid/${canonical}`).pathname,
+      ).slice(1);
+      const generated = resource.path.startsWith(GENERATED_PREFIX)
+        ? `${GENERATED_PREFIX}${target}`
+        : target;
+      const path = paths.has(generated) ? generated : target;
+      if (!paths.has(path))
+        throw new Error(
+          `Single HTML static dependency is missing: ${resource.path} -> ${node.value}`,
+        );
+      imports.push({ kind: 'import', start: node.start, end: node.end, path });
+    };
+    const ast = parseAst(code);
+    new Visitor({
+      MemberExpression(node) {
+        if (isImportMetaUrl(node))
+          imports.push({ kind: 'url', start: node.start, end: node.end, path: resource.path });
+      },
+      ImportDeclaration(node) {
+        link(node.source);
+      },
+      ExportNamedDeclaration(node) {
+        link(node.source);
+      },
+      ExportAllDeclaration(node) {
+        link(node.source);
+      },
+    }).visit(ast);
+    return imports.length === 0
+      ? resource
+      : { ...resource, moduleLinks: imports.sort((a, b) => a.start - b.start) };
+  });
+}
+
+/** Each realm uses one URL per canonical module, including concurrent imports. */
+function singleHtmlModuleLoaderSource(): string {
+  return `((load, createURL) => {
+ const urls = new Map();
+ const moduleURL = (path, ancestors = []) => {
+  if (ancestors.includes(path)) throw new TypeError('forgeax single-html unclosed static module cycle: ' + path);
+  let pending = urls.get(path); if (pending !== undefined) return pending;
+  pending = (async () => {
+   const loaded = await load(path);
+   if (loaded.path !== undefined && loaded.path !== path) return moduleURL(loaded.path, ancestors);
+   let source = new TextDecoder().decode(loaded.data);
+   const links = loaded.moduleLinks || [];
+   const dependencies = await Promise.all(links.map(link => link.kind === 'url' ? 'forgeax-resource:///' + link.path : moduleURL(link.path, [...ancestors, path])));
+   for (let index = links.length - 1; index >= 0; index--) {
+    const link = links[index];
+    source = source.slice(0, link.start) + JSON.stringify(dependencies[index]) + source.slice(link.end);
+   }
+   return createURL(source);
+  })();
+  urls.set(path, pending);
+  pending.catch(() => { if (urls.get(path) === pending) urls.delete(path); });
+  return pending;
+ };
+ return moduleURL;
+})`;
+}
 
 const SINGLE_HTML_FORMAT = 'forgeax-single-html-game' as const;
 const ENTRY_RESOURCE_PATH = `${GENERATED_PREFIX}entry.mjs`;
@@ -47,6 +132,152 @@ export interface SingleHtmlPackageOptions {
   readonly output: string;
   readonly manifest: DistManifest;
   readonly bundle: SingleHtmlBundle;
+}
+
+interface StoredBody {
+  readonly bytes: Uint8Array;
+  readonly encoding?: 'gzip' | 'zstd';
+  readonly decodedByteLength?: number;
+}
+
+interface StoredResource {
+  readonly path: string;
+  readonly mime: string;
+  readonly moduleLinks?: SingleHtmlBundleArtifact['moduleLinks'];
+  readonly index: number;
+  readonly encoding?: 'gzip' | 'zstd';
+  readonly decodedByteLength?: number;
+  readonly offset?: number;
+  readonly length?: number;
+}
+
+let zstdDecoderSource: Promise<string> | undefined;
+function prepareZstdDecoderSource(): Promise<string> {
+  zstdDecoderSource ??= (async () => {
+    const entry = fileURLToPath(import.meta.resolve('fzstd'));
+    const result = await viteBuild({
+      configFile: false,
+      logLevel: 'error',
+      build: {
+        write: false,
+        minify: true,
+        target: 'esnext',
+        lib: { entry, name: '__forgeaxZstd', formats: ['iife'] },
+      },
+    });
+    const output = Array.isArray(result) ? result[0] : result;
+    if (output === undefined || !('output' in output))
+      throw Error('Single HTML Zstd decoder was not emitted');
+    const chunk = output.output.find((row) => row.type === 'chunk');
+    if (chunk?.type !== 'chunk') throw Error('Single HTML Zstd decoder entry is missing');
+    const license = await readFile(resolve(dirname(entry), '../LICENSE'), 'utf8');
+    return `/* fzstd (MIT)\n${license.replaceAll('*/', '* /')}\n*/\n${chunk.code}`;
+  })().catch((cause) => {
+    zstdDecoderSource = undefined;
+    throw cause;
+  });
+  return zstdDecoderSource;
+}
+
+async function prepareSingleHtmlStorage(
+  resources: readonly SingleHtmlBundleArtifact[],
+  digest: (bytes: Uint8Array) => string,
+) {
+  const unique: SingleHtmlBundleArtifact[] = [];
+  const identities = new Map<string, number>();
+  const resourceBodies = resources.map((resource) => {
+    const key = digest(resource.bytes);
+    let index = identities.get(key);
+    if (index === undefined) {
+      index = unique.length;
+      unique.push(resource);
+      identities.set(key, index);
+    }
+    return index;
+  });
+  const compressed: StoredBody[] = unique.map(({ bytes }) => {
+    const gzip = gzipSync(bytes, { level: 9 });
+    return gzip.byteLength < bytes.byteLength * 0.9 ? { bytes: gzip, encoding: 'gzip' } : { bytes };
+  });
+  const scripts = unique
+    .map((resource, index) => ({ resource, index }))
+    .filter(({ resource }) => /\.[cm]?js$/i.test(resource.path));
+  const scriptBytes = scripts.reduce((sum, { resource }) => sum + resource.bytes.byteLength, 0);
+  let decoder = '';
+  let archive: StoredBody | undefined;
+  if (scriptBytes >= 1024 * 1024 && scriptBytes <= 64 * 1024 * 1024) {
+    const encoded = await compressZstd(
+      Buffer.concat(scripts.map(({ resource }) => resource.bytes)),
+      {
+        level: 19,
+      },
+    );
+    if (!encoded.ok) throw encoded.error;
+    const independent = scripts.reduce(
+      (sum, { index }) => sum + (compressed[index]?.bytes.byteLength ?? 0),
+      0,
+    );
+    if (encoded.value.byteLength + 16384 < independent * 0.9) {
+      decoder = await prepareZstdDecoderSource();
+      archive = { bytes: encoded.value, encoding: 'zstd', decodedByteLength: scriptBytes };
+    }
+  }
+  const bodies: StoredBody[] = archive === undefined ? [] : [archive];
+  const locations = new Map<number, Omit<StoredResource, 'path' | 'mime'>>();
+  if (archive !== undefined) {
+    let offset = 0;
+    for (const { resource, index } of scripts) {
+      locations.set(index, {
+        index: 0,
+        encoding: 'zstd',
+        decodedByteLength: scriptBytes,
+        offset,
+        length: resource.bytes.byteLength,
+      });
+      offset += resource.bytes.byteLength;
+    }
+  }
+  for (const [index, resource] of unique.entries()) {
+    if (locations.has(index)) continue;
+    let stored = compressed[index];
+    if (stored === undefined) throw Error('Single HTML storage body is missing');
+    if (
+      archive !== undefined &&
+      /\.wasm$/i.test(resource.path) &&
+      resource.bytes.byteLength >= 128 * 1024
+    ) {
+      const encoded = await compressZstd(resource.bytes, { level: 19 });
+      if (!encoded.ok) throw encoded.error;
+      if (encoded.value.byteLength < stored.bytes.byteLength * 0.9)
+        stored = {
+          bytes: encoded.value,
+          encoding: 'zstd',
+          decodedByteLength: resource.bytes.byteLength,
+        };
+    }
+    locations.set(index, {
+      index: bodies.length,
+      ...(stored.encoding === undefined ? {} : { encoding: stored.encoding }),
+      ...(stored.decodedByteLength === undefined
+        ? {}
+        : { decodedByteLength: stored.decodedByteLength }),
+    });
+    bodies.push(stored);
+  }
+  return {
+    entries: resources.map((resource, index): StoredResource => {
+      const location = locations.get(resourceBodies[index] ?? -1);
+      if (location === undefined) throw Error('Single HTML resource location is missing');
+      return {
+        path: resource.path,
+        mime: resource.mediaType,
+        ...(resource.moduleLinks === undefined ? {} : { moduleLinks: resource.moduleLinks }),
+        ...location,
+      };
+    }),
+    bodies,
+    decoder,
+  };
 }
 
 export interface SingleHtmlPackageResult {
@@ -110,9 +341,8 @@ function normalizePath(value: string): string | undefined {
   if (
     normalized.length === 0 ||
     segments.some((segment) => segment.length === 0 || segment === '.' || segment === '..')
-  ) {
+  )
     return undefined;
-  }
   return normalized;
 }
 
@@ -227,18 +457,16 @@ function resourcePath(reference: string, basePath: string): string | undefined {
 
 function applyReplacements(source: string, replacements: readonly Replacement[]): string {
   const unique = new Map<string, Replacement>();
-  for (const replacement of replacements) {
+  for (const replacement of replacements)
     unique.set(`${replacement.start}:${replacement.end}`, replacement);
-  }
   const ordered = [...unique.values()].sort((left, right) => left.start - right.start);
   for (let index = 1; index < ordered.length; index += 1) {
     const previous = ordered[index - 1];
     const current = ordered[index];
-    if (previous !== undefined && current !== undefined && previous.end > current.start) {
+    if (previous !== undefined && current !== undefined && previous.end > current.start)
       throw new Error(
         `single-html AST replacements overlap (${previous.start}:${previous.end} and ${current.start}:${current.end})`,
       );
-    }
   }
   return ordered
     .reverse()
@@ -265,27 +493,24 @@ function inlineCss(
       reference.length === 0 ||
       reference.startsWith('data:') ||
       reference.startsWith('#')
-    ) {
+    )
       continue;
-    }
-    if (/^(?:https?:|blob:)/i.test(reference)) {
+    if (/^(?:https?:|blob:)/i.test(reference))
       return errorResult(
         'single-html-css-external-resource',
         'CSS URL references to be embedded or data/blob URLs',
         'Move the CSS resource into the verified dist closure before packaging.',
         { cssPath, reference },
       );
-    }
     const path = resourcePath(reference, cssPath);
     const resource = resourceForPath(path, resources);
-    if (resource === undefined) {
+    if (resource === undefined)
       return errorResult(
         'single-html-css-asset-missing',
         'every local CSS URL to resolve to an embedded dist artifact',
         'Add the referenced asset to the project asset closure and rebuild.',
         { cssPath, reference, path: path ?? null },
       );
-    }
     replacements.push({
       start: match.index,
       end: match.index + match[0].length,
@@ -300,21 +525,19 @@ function collectEntrySource(html: string, distRoot: string): CommandResult<Singl
   const entries = locatedElements(html).filter(isModuleScript);
   const external = entries.filter((element) => attributeValue(element, 'src') !== undefined);
   const inline = entries.filter((element) => attributeValue(element, 'src') === undefined);
-  if (external.length === 0 && inline.length === 0) {
+  if (external.length === 0 && inline.length === 0)
     return errorResult(
       'single-html-entry-missing',
       'production index.html to contain one module entry',
       'Rebuild the game with a module entry in its generated host.',
     );
-  }
-  if (inline.length > 1 || (inline.length > 0 && external.length > 0)) {
+  if (inline.length > 1 || (inline.length > 0 && external.length > 0))
     return errorResult(
       'single-html-entry-ambiguous',
       'production index.html to contain local module entries or one inline entry',
       'Keep inline startup code in one entry, or use ordered local production modules.',
       { external: external.length, inline: inline.length },
     );
-  }
   if (external.length > 1) {
     const imports: string[] = [];
     for (const element of external) {
@@ -323,14 +546,13 @@ function collectEntrySource(html: string, distRoot: string): CommandResult<Singl
         src === undefined || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)
           ? undefined
           : normalizePath(src);
-      if (path === undefined) {
+      if (path === undefined)
         return errorResult(
           'single-html-entry-external',
           'every module entry to be a project-local dist artifact',
           'Rebuild the generated host with local production modules.',
           { src: src ?? null },
         );
-      }
       imports.push(`import ${JSON.stringify(resolve(distRoot, path))};`);
     }
     // A single module graph preserves document order and evaluates shared dependencies once.
@@ -349,14 +571,13 @@ function collectEntrySource(html: string, distRoot: string): CommandResult<Singl
       },
     };
   }
-  if (/^(?:https?:|file:|data:|blob:)/i.test(src)) {
+  if (/^(?:https?:|file:|data:|blob:)/i.test(src))
     return errorResult(
       'single-html-entry-external',
       'the module entry to be a project-local dist artifact',
       'Rebuild the game so the generated host points at a local production module.',
       { src },
     );
-  }
   return { ok: true, value: { kind: 'file', value: src } };
 }
 
@@ -477,13 +698,12 @@ function preloadDependencyReplacements(code: string): Replacement[] {
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
       const symbol = checker.getSymbolAtLocation(node.expression);
       const dependencies = node.arguments[1];
-      if (symbol !== undefined && bindings.has(symbol) && dependencies !== undefined) {
+      if (symbol !== undefined && bindings.has(symbol) && dependencies !== undefined)
         replacements.push({
           start: dependencies.getStart(source),
           end: dependencies.end,
           value: 'void 0',
         });
-      }
     }
     ts.forEachChild(node, visit);
   }
@@ -606,9 +826,8 @@ function resolveStaticGraphImport(
   // project-relative loader can remain a raw dist artifact. Resolve that
   // cross-namespace edge by canonical path only; never fall back to a
   // basename or suffix match.
-  if (importerNamespace === 'generated' && !path.startsWith(GENERATED_PREFIX) && index.has(path)) {
+  if (importerNamespace === 'generated' && !path.startsWith(GENERATED_PREFIX) && index.has(path))
     return { namespace: 'raw', path };
-  }
   return undefined;
 }
 
@@ -642,6 +861,14 @@ function isEmbeddedImportCall(callee: ESTree.CallExpression['callee']): boolean 
   );
 }
 
+function tryParseAst(code: string): SingleHtmlProgram | undefined {
+  try {
+    return parseAst(code);
+  } catch {
+    return undefined;
+  }
+}
+
 function staticGraphImporterPlugin(graphRoot: string, index: StaticGraphArtifactIndex): Plugin {
   return {
     name: 'forgeax-single-html-static-graph-importer',
@@ -650,12 +877,8 @@ function staticGraphImporterPlugin(graphRoot: string, index: StaticGraphArtifact
       const sourcePath = id.split(/[?#]/, 1)[0] ?? id;
       const address = graphAddressFromId(graphRoot, sourcePath);
       if (address === undefined) return null;
-      let program: SingleHtmlProgram;
-      try {
-        program = parseAst(code);
-      } catch {
-        return null;
-      }
+      const program = tryParseAst(code);
+      if (program === undefined) return null;
       const replacements: Replacement[] = [];
       const replacementFor = (source: unknown): Replacement | undefined => {
         if (!isStaticImportSource(source) || typeof source.value !== 'string') return undefined;
@@ -785,23 +1008,21 @@ async function closeStaticJavaScriptGraphs(
     }
 
     const outputRelativePaths = [...output.keys()].sort();
-    if (!output.has(graphEntry(candidate.path))) {
+    if (!output.has(graphEntry(candidate.path)))
       return errorResult(
         'single-html-static-graph-entry-missing',
         'the static graph bundler to emit the original artifact path',
         'Inspect the generated static graph output and preserve its artifact entry.',
         { path: candidate.path, outputPaths: outputRelativePaths },
       );
-    }
     for (const [outputPath, bytes] of output) {
-      if (!outputPath.startsWith(GENERATED_GRAPH_DIRECTORY)) {
+      if (!outputPath.startsWith(GENERATED_GRAPH_DIRECTORY))
         return errorResult(
           'single-html-static-graph-namespace-missing',
           'static graph output paths to retain their source namespace',
           'Inspect the static graph bundler output and preserve its raw/generated namespace.',
           { path: candidate.path, outputPath },
         );
-      }
       const canonicalOutputPath = outputPath.slice(GENERATED_GRAPH_DIRECTORY.length);
       const embeddedPath = `${GENERATED_PREFIX}${canonicalOutputPath}`;
       const previous = artifacts.get(embeddedPath);
@@ -822,12 +1043,8 @@ function singleHtmlBundlePlugin(outputPrefix = ''): Plugin {
     transform: {
       order: 'post',
       handler(code) {
-        let program: SingleHtmlProgram;
-        try {
-          program = parseAst(code);
-        } catch {
-          return null;
-        }
+        const program = tryParseAst(code);
+        if (program === undefined) return null;
         const replacements = programReplacements(program, code);
         return replacements.length === 0 ? null : applyReplacements(code, replacements);
       },
@@ -894,12 +1111,8 @@ function prebuiltWorkerPlugin(
         .split(sep)
         .join('/');
       if (importer.startsWith('../') || !isJavaScriptOutputAsset(importer)) return null;
-      let program: SingleHtmlProgram;
-      try {
-        program = parseAst(code);
-      } catch {
-        return null;
-      }
+      const program = tryParseAst(code);
+      if (program === undefined) return null;
       const emitChunk = (id: string, fileName: string) => {
         this.emitFile({ type: 'chunk', id, fileName, preserveSignature: 'strict' });
       };
@@ -1032,14 +1245,13 @@ export async function bundleSingleHtmlEntry(
     );
     const entry = 'entry.mjs';
     const entryBytes = output.get(entry);
-    if (entryBytes === undefined) {
+    if (entryBytes === undefined)
       return errorResult(
         'single-html-bundle-entry-missing',
         'Vite to emit exactly one entry.mjs',
         'Inspect the production entry and the single-html bundler output.',
         { outputRoot, paths: [...output.keys()].sort() },
       );
-    }
     await includePublicFiles(resolve(distRoot, 'public'), output);
     output.delete(entry);
     return completeCommand({
@@ -1064,47 +1276,35 @@ export async function bundleSingleHtmlEntry(
 
 function workerBootstrapSource(): string {
   const runtime = workerRuntimeSource();
-  return `const __forgeaxQueuedMessages=[];
-let __forgeaxWorkerStarted=false;
-let __forgeaxWorkerReady=false;
-let __forgeaxNextRequest=0;
-const __forgeaxPendingRequests=new Map();
-const __forgeaxForwardedRequests=new Map();
-const __forgeaxReplay=(event)=>{globalThis.dispatchEvent(new MessageEvent('message',{data:event.data,ports:event.ports,origin:event.origin,lastEventId:event.lastEventId}));};
+  return `const __forgeaxQueuedMessages=[],__forgeaxPendingRequests=new Map(),__forgeaxForwardedRequests=new Map();let __forgeaxWorkerStarted=false,__forgeaxWorkerReady=false,__forgeaxNextRequest=0;
+const __forgeaxReplay=(e)=>globalThis.dispatchEvent(new MessageEvent('message',{data:e.data,ports:e.ports,origin:e.origin,lastEventId:e.lastEventId}));
 const __forgeaxRequestResource=(path,kind)=>new Promise((resolve,reject)=>{const requestId=String(++__forgeaxNextRequest);__forgeaxPendingRequests.set(requestId,{resolve,reject});try{globalThis.postMessage({__forgeaxResourceRequest:{requestId,path:String(path),kind:String(kind)}});}catch(cause){__forgeaxPendingRequests.delete(requestId);reject(cause);}});
-const __forgeaxForwardRequest=(request,worker,token)=>{const requestId='f:'+token+':'+String(request.requestId);__forgeaxForwardedRequests.set(requestId,{worker,requestId:String(request.requestId)});globalThis.postMessage({__forgeaxResourceRequest:{requestId,path:String(request.path),kind:String(request.kind)}});};
-const __forgeaxForwardTelemetry=(value)=>{try{globalThis.postMessage(value);}catch{}};
-const __forgeaxHandleResponse=(response)=>{const requestId=String(response.requestId);const pending=__forgeaxPendingRequests.get(requestId);if(pending!==undefined){__forgeaxPendingRequests.delete(requestId);pending.resolve(response);return true;}const forwarded=__forgeaxForwardedRequests.get(requestId);if(forwarded!==undefined){__forgeaxForwardedRequests.delete(requestId);const forwardedResponse={...response,requestId:forwarded.requestId};try{const transfer=forwardedResponse.data instanceof ArrayBuffer?[forwardedResponse.data]:[];forwarded.worker.postMessage({__forgeaxResourceResponse:forwardedResponse},transfer);}catch{}return true;}return false;};
-const __forgeaxStart=async(init)=>{const runtime=(${runtime});await runtime(init,__forgeaxRequestResource,__forgeaxForwardRequest,__forgeaxForwardTelemetry);__forgeaxWorkerReady=true;for(const event of __forgeaxQueuedMessages.splice(0))__forgeaxReplay(event);};
-globalThis.addEventListener('message',(event)=>{const response=event.data?.__forgeaxResourceResponse;if(response!==undefined){if(__forgeaxHandleResponse(response))event.stopImmediatePropagation?.();return;}const init=event.data?.__forgeaxWorkerInit;if(init!==undefined){event.stopImmediatePropagation?.();if(!__forgeaxWorkerStarted){__forgeaxWorkerStarted=true;void __forgeaxStart(init);}return;}if(!__forgeaxWorkerReady){event.stopImmediatePropagation?.();__forgeaxQueuedMessages.push({data:event.data,ports:[...event.ports],origin:event.origin,lastEventId:event.lastEventId});}}, {capture:true});`;
+const __forgeaxForwardRequest=(r,worker,token)=>{const requestId='f:'+token+':'+String(r.requestId);__forgeaxForwardedRequests.set(requestId,{worker,requestId:String(r.requestId)});globalThis.postMessage({__forgeaxResourceRequest:{requestId,path:String(r.path),kind:String(r.kind)}});};
+const __forgeaxForwardTelemetry=(v)=>{try{globalThis.postMessage(v);}catch{}};
+const __forgeaxHandleResponse=(response)=>{const id=String(response.requestId),pending=__forgeaxPendingRequests.get(id);if(pending!==undefined){__forgeaxPendingRequests.delete(id);pending.resolve(response);return true;}const fwd=__forgeaxForwardedRequests.get(id);if(fwd!==undefined){__forgeaxForwardedRequests.delete(id);const msg={...response,requestId:fwd.requestId};try{fwd.worker.postMessage({__forgeaxResourceResponse:msg},msg.data instanceof ArrayBuffer?[msg.data]:[]);}catch{}return true;}return false;};
+const __forgeaxStart=async(init)=>{await (${runtime})(init,__forgeaxRequestResource,__forgeaxForwardRequest,__forgeaxForwardTelemetry);__forgeaxWorkerReady=true;for(const e of __forgeaxQueuedMessages.splice(0))__forgeaxReplay(e);};
+globalThis.addEventListener('message',(e)=>{const res=e.data?.__forgeaxResourceResponse;if(res!==undefined){if(__forgeaxHandleResponse(res))e.stopImmediatePropagation?.();return;}const init=e.data?.__forgeaxWorkerInit;if(init!==undefined){e.stopImmediatePropagation?.();if(!__forgeaxWorkerStarted){__forgeaxWorkerStarted=true;void __forgeaxStart(init);}return;}if(!__forgeaxWorkerReady){e.stopImmediatePropagation?.();__forgeaxQueuedMessages.push({data:e.data,ports:[...e.ports],origin:e.origin,lastEventId:e.lastEventId});}},{capture:true});`;
 }
 
 function workerRuntimeSource(): string {
   return `(async (init, requestResource, forwardRequest, forwardTelemetry) => {
 globalThis.process??={env:{},versions:{},platform:'browser',argv:[]};
-const nativeURL=globalThis.URL;
-const nativeFetch=globalThis.fetch?.bind(globalThis);
-const nativePostMessage=globalThis.postMessage?.bind(globalThis);
-const nativeWorker=globalThis.Worker;
-const sourcePath=String(init.sourcePath??'');
-const bootstrapURL=String(init.bootstrapURL??'');
-const normalize=(value)=>{try{return decodeURIComponent(String(value).split(/[?#]/,1)[0]).replaceAll('\\\\','/').replace(/^\\/+/, '');}catch{return undefined;}};
-const withoutBundle=(value)=>String(value).replace(/^__forgeax-bundle\\//,'');
-const resolveInput=(value)=>{try{const raw=String(value);if(raw.startsWith('__forgeax-bundle/'))return {kind:'resource',path:raw,url:new nativeURL('forgeax-resource:///'+raw)};const url=value instanceof nativeURL?value:new nativeURL(raw,'https://forgeax.invalid/'+sourcePath);if(url.protocol==='data:'||url.protocol==='blob:')return {kind:'native',url};if((url.protocol==='http:'||url.protocol==='https:')&&/^[a-z][a-z0-9+.-]*:/i.test(raw))return {kind:'external',url};const path=normalize(url.pathname);return path===undefined?{kind:'missing',url}:{kind:'resource',path,url};}catch{return {kind:'missing'};}};
-const resourceURL=(value)=>{try{const url=new nativeURL(String(value),'https://forgeax.invalid/'+sourcePath);if(url.protocol!=='http:'&&url.protocol!=='https:')return url;const path=normalize(url.pathname);return path===undefined?url:new nativeURL('forgeax-resource:///'+withoutBundle(path));}catch{return new nativeURL(String(value),'https://forgeax.invalid/'+sourcePath);}};
-class ForgeaxURL extends nativeURL{constructor(input,base){if(base!==undefined&&/^(?:blob:|data:)/i.test(String(base))&&!/^[a-z][a-z0-9+.-]*:/i.test(String(input))){super(resourceURL(input));return;}super(input,base);}}
-globalThis.URL=ForgeaxURL;
-const note=(kind,specifier)=>{try{nativePostMessage?.({__forgeaxResourceMiss:{kind,specifier:String(specifier)}});}catch{}};
-const noteHit=()=>{try{nativePostMessage?.({__forgeaxResourceHit:1});}catch{}};
-const noteExternal=(kind,specifier)=>{try{nativePostMessage?.({__forgeaxExternalRequest:{kind,specifier:String(specifier)}});}catch{}};
-const load=async(value,kind)=>{const resolved=resolveInput(value);if(resolved.kind==='native')return {native:true,url:resolved.url};if(resolved.kind==='external'){noteExternal(kind,value);throw new TypeError('forgeax single-html external resource blocked');}if(resolved.kind!=='resource'){note(kind,value);throw new TypeError('forgeax single-html worker resource miss');}const result=await requestResource(resolved.path,kind);if(result?.ok!==true){note(kind,value);throw new TypeError('forgeax single-html worker resource miss');}noteHit();return {native:false,path:result.path??resolved.path,data:new Uint8Array(result.data),moduleLinks:result.moduleLinks??[],mime:result.mime??'application/octet-stream'};};
-if(typeof nativeFetch==='function')globalThis.fetch=(input,init)=>load(input,'fetch').then((value)=>value.native?nativeFetch(value.url,init):new Response(value.data,{status:200,headers:{'Content-Type':value.mime}}));
+const nativeURL=globalThis.URL,nativeFetch=globalThis.fetch?.bind(globalThis),nativePostMessage=globalThis.postMessage?.bind(globalThis),nativeWorker=globalThis.Worker,sourcePath=String(init.sourcePath??''),bootstrapURL=String(init.bootstrapURL??'');
+const normalize=(v)=>{try{return decodeURIComponent(String(v).split(/[?#]/,1)[0]).replaceAll('\\\\','/').replace(/^\\/+/, '');}catch{return undefined;}};
+const withoutBundle=(v)=>String(v).replace(/^__forgeax-bundle\\//,'');
+const resolveInput=(v)=>{try{const raw=String(v);if(raw.startsWith('__forgeax-bundle/'))return {kind:'resource',path:raw,url:new nativeURL('forgeax-resource:///'+raw)};const url=v instanceof nativeURL?v:new nativeURL(raw,'https://forgeax.invalid/'+sourcePath);if(url.protocol==='data:'||url.protocol==='blob:')return {kind:'native',url};if((url.protocol==='http:'||url.protocol==='https:')&&/^[a-z][a-z0-9+.-]*:/i.test(raw))return {kind:'external',url};const path=normalize(url.pathname);return path===undefined?{kind:'missing',url}:{kind:'resource',path,url};}catch{return {kind:'missing'};}};
+const resourceURL=(v)=>{try{const url=new nativeURL(String(v),'https://forgeax.invalid/'+sourcePath);if(url.protocol!=='http:'&&url.protocol!=='https:')return url;const path=normalize(url.pathname);return path===undefined?url:new nativeURL('forgeax-resource:///'+withoutBundle(path));}catch{return new nativeURL(String(v),'https://forgeax.invalid/'+sourcePath);}};
+globalThis.URL=class extends nativeURL{constructor(input,base){if(base!==undefined&&/^(?:blob:|data:)/i.test(String(base))&&!/^[a-z][a-z0-9+.-]*:/i.test(String(input))){super(resourceURL(input));return;}super(input,base);}};
+const emit=(m)=>{try{nativePostMessage?.(m);}catch{}};
+const note=(kind,specifier)=>emit({__forgeaxResourceMiss:{kind,specifier:String(specifier)}}),noteHit=()=>emit({__forgeaxResourceHit:1}),noteExternal=(kind,specifier)=>emit({__forgeaxExternalRequest:{kind,specifier:String(specifier)}});
+const load=async(v,kind)=>{const r=resolveInput(v);if(r.kind==='native')return {native:true,url:r.url};if(r.kind==='external'){noteExternal(kind,v);throw new TypeError('forgeax single-html external resource blocked');}if(r.kind!=='resource'){note(kind,v);throw new TypeError('forgeax single-html worker resource miss');}const res=await requestResource(r.path,kind);if(res?.ok!==true){note(kind,v);throw new TypeError('forgeax single-html worker resource miss');}noteHit();return {native:false,path:res.path??r.path,data:new Uint8Array(res.data),moduleLinks:res.moduleLinks??[],mime:res.mime??'application/octet-stream'};};
+if(typeof nativeFetch==='function')globalThis.fetch=(input,init)=>load(input,'fetch').then((v)=>v.native?nativeFetch(v.url,init):new Response(v.data,{status:200,headers:{'Content-Type':v.mime}}));
 const moduleURL=(${singleHtmlModuleLoaderSource()})(path=>load('forgeax-resource:///'+path,'import'),source=>nativeURL.createObjectURL(new Blob([source],{type:'text/javascript'})));
-globalThis.__forgeaxImport=async(value)=>{const resolved=resolveInput(value);if(resolved.kind==='native')return import(resolved.url);if(resolved.kind!=='resource'){await load(value,'import');throw new TypeError('forgeax single-html module unavailable');}return import(await moduleURL(resolved.path));};
+globalThis.__forgeaxImport=async(v)=>{const r=resolveInput(v);if(r.kind==='native')return import(r.url);if(r.kind!=='resource'){await load(v,'import');throw new TypeError('forgeax single-html module unavailable');}return import(await moduleURL(r.path));};
 let childToken=0;
-const attachWorker=(worker)=>{const token=String(++childToken);worker.addEventListener('message',(event)=>{const request=event.data?.__forgeaxResourceRequest;if(request!==undefined){forwardRequest(request,worker,token);event.stopImmediatePropagation?.();return;}if(event.data?.__forgeaxResourceMiss||event.data?.__forgeaxResourceHit||event.data?.__forgeaxExternalRequest){forwardTelemetry(event.data);event.stopImmediatePropagation?.();return;}},{capture:true});return worker;};
-const nativeWorkerURL=(input)=>{try{const url=input instanceof nativeURL?input:new nativeURL(String(input),'https://forgeax.invalid/'+sourcePath);return /^(?:blob:|data:)$/i.test(url.protocol);}catch{return false;}};
-if(typeof nativeWorker==='function')globalThis.Worker=class extends nativeWorker{constructor(input,options){if(nativeWorkerURL(input)){super(input,options);return;}const resolved=resolveInput(input);if(resolved.kind!=='resource'){if(resolved.kind==='external')noteExternal('worker',input);else note('worker',input);throw new TypeError('forgeax single-html worker resource miss');}super(bootstrapURL,options);attachWorker(this);this.postMessage({__forgeaxWorkerInit:{sourcePath:resolved.path,bootstrapURL}});}};
+const attachWorker=(w)=>{const token=String(++childToken);w.addEventListener('message',(e)=>{if(e.data?.__forgeaxResourceRequest!==undefined){forwardRequest(e.data.__forgeaxResourceRequest,w,token);e.stopImmediatePropagation?.();return;}if(e.data?.__forgeaxResourceMiss||e.data?.__forgeaxResourceHit||e.data?.__forgeaxExternalRequest){forwardTelemetry(e.data);e.stopImmediatePropagation?.();}},{capture:true});return w;};
+const nativeWorkerURL=(i)=>{try{return /^(?:blob:|data:)$/i.test((i instanceof nativeURL?i:new nativeURL(String(i),'https://forgeax.invalid/'+sourcePath)).protocol);}catch{return false;}};
+if(typeof nativeWorker==='function')globalThis.Worker=class extends nativeWorker{constructor(i,o){if(nativeWorkerURL(i)){super(i,o);return;}const r=resolveInput(i);if(r.kind!=='resource'){if(r.kind==='external')noteExternal('worker',i);else note('worker',i);throw new TypeError('forgeax single-html worker resource miss');}super(bootstrapURL,o);attachWorker(this);this.postMessage({__forgeaxWorkerInit:{sourcePath:r.path,bootstrapURL}});}};
 await globalThis.__forgeaxImport('forgeax-resource:///'+sourcePath);
 })`;
 }
@@ -1114,89 +1314,56 @@ function runtimeBootstrap(decoderSource: string): string {
   return `(() => {
   ${decoderSource}
   globalThis.process ??= { env: {}, versions: {}, platform: 'browser', argv: [] };
-  const nativeURL = globalThis.URL;
-  const nativeFetch = globalThis.fetch?.bind(globalThis);
-  const assetManifestNode = document.getElementById('forgeax-asset-payload');
-  const assetManifest = JSON.parse((assetManifestNode?.textContent || '[]').trim());
-  const assetDataNodes = [...document.querySelectorAll('script[data-forgeax-asset-index]')];
-  const entries = assetManifest.map((entry) => ({ ...entry, node: assetDataNodes[entry.index] })).filter((entry) => entry.node !== undefined);
-  const decodeStored = (entry) => { const binary = atob(entry.node.textContent || ''); const bytes = new Uint8Array(binary.length); for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index); return bytes; };
+  const nativeURL = globalThis.URL, nativeFetch = globalThis.fetch?.bind(globalThis), assetDataNodes = [...document.querySelectorAll('script[data-forgeax-asset-index]')];
+  const entries = JSON.parse((document.getElementById('forgeax-asset-payload')?.textContent || '[]').trim()).map((e) => ({ ...e, node: assetDataNodes[e.index] })).filter((e) => e.node !== undefined);
+  const decodeStored = (e) => { const b = atob(e.node.textContent || ''), out = new Uint8Array(b.length); for (let i = 0; i < b.length; i += 1) out[i] = b.charCodeAt(i); return out; };
   const sharedDecoded = new Map();
-  const bodyOf = (entry) => {
-    if (entry.encoding === 'zstd') {
-      const shared = entry.offset !== undefined;
-      let bytes = shared ? sharedDecoded.get(entry.index) : undefined;
-      if (bytes === undefined) {
-        bytes = __forgeaxZstd.decompress(decodeStored(entry));
-        if (bytes.byteLength !== entry.decodedByteLength) throw new TypeError('forgeax single-html decoded size mismatch');
-        if (shared) sharedDecoded.set(entry.index, bytes);
-      }
+  const bodyOf = (e) => {
+    if (e.encoding === 'zstd') {
+      const shared = e.offset !== undefined;
+      let bytes = shared ? sharedDecoded.get(e.index) : undefined;
+      if (bytes === undefined) { bytes = __forgeaxZstd.decompress(decodeStored(e)); if (bytes.byteLength !== e.decodedByteLength) throw new TypeError('forgeax single-html decoded size mismatch'); if (shared) sharedDecoded.set(e.index, bytes); }
       if (!shared) return bytes;
-      if (!Number.isSafeInteger(entry.offset) || !Number.isSafeInteger(entry.length) || entry.offset < 0 || entry.length < 0 || entry.offset + entry.length > bytes.byteLength) throw new TypeError('forgeax single-html resource range invalid');
-      // A fetch/Worker transfer owns its bytes; it cannot detach or mutate the shared archive.
-      return bytes.slice(entry.offset, entry.offset + entry.length);
+      if (!Number.isSafeInteger(e.offset) || !Number.isSafeInteger(e.length) || e.offset < 0 || e.length < 0 || e.offset + e.length > bytes.byteLength) throw new TypeError('forgeax single-html resource range invalid');
+      return bytes.slice(e.offset, e.offset + e.length);
     }
-    const stored = decodeStored(entry);
-    return entry.encoding === 'gzip' ? new Blob([stored]).stream().pipeThrough(new DecompressionStream('gzip')) : stored;
+    const stored = decodeStored(e);
+    return e.encoding === 'gzip' ? new Blob([stored]).stream().pipeThrough(new DecompressionStream('gzip')) : stored;
   };
-  const decode = async (entry) => { const body = bodyOf(entry); return body instanceof Uint8Array ? body : new Uint8Array(await new Response(body).arrayBuffer()); };
-  const normalize = (value) => { try { return decodeURIComponent(String(value).split(/[?#]/, 1)[0]).replaceAll('\\\\', '/').replace(/^\\/+/, ''); } catch { return undefined; } };
-  const withoutBundle = (value) => String(value).replace(/^__forgeax-bundle\\//, '');
+  const decode = async (e) => { const b = bodyOf(e); return b instanceof Uint8Array ? b : new Uint8Array(await new Response(b).arrayBuffer()); };
+  const normalize = (v) => { try { return decodeURIComponent(String(v).split(/[?#]/, 1)[0]).replaceAll('\\\\', '/').replace(/^\\/+/, ''); } catch { return undefined; } };
+  const withoutBundle = (v) => String(v).replace(/^__forgeax-bundle\\//, '');
   const lookup = (input) => {
-    const raw = normalize(input);
-    const direct = entries.find((entry) => entry.path === raw);
+    const raw = normalize(input), direct = entries.find((e) => e.path === raw);
     if (direct !== undefined) return direct;
-    if (raw?.startsWith('__forgeax-bundle/')) {
-      const original = entries.find((entry) => entry.path === withoutBundle(raw));
-      if (original !== undefined) return original;
-    }
+    if (raw?.startsWith('__forgeax-bundle/')) { const orig = entries.find((e) => e.path === withoutBundle(raw)); if (orig !== undefined) return orig; }
     let url; try { url = input instanceof nativeURL ? input : new nativeURL(String(input), document.baseURI); } catch { return undefined; }
     if (url.protocol === 'data:' || url.protocol === 'blob:') return undefined;
     const path = normalize(url.pathname); if (path === undefined) return undefined;
-    const exact = entries.find((entry) => entry.path === path); if (exact !== undefined) return exact;
-    const normalized = withoutBundle(path);
-    if (normalized !== path) {
-      const original = entries.find((entry) => entry.path === normalized); if (original !== undefined) return original;
-    }
-    const suffix = entries.filter((entry) => path.endsWith('/' + entry.path));
-    const longest = suffix.reduce((length, entry) => Math.max(length, entry.path.length), 0);
-    const qualified = suffix.filter((entry) => entry.path.length === longest);
+    const exact = entries.find((e) => e.path === path); if (exact !== undefined) return exact;
+    const norm = withoutBundle(path);
+    if (norm !== path) { const orig = entries.find((e) => e.path === norm); if (orig !== undefined) return orig; }
+    const suffix = entries.filter((e) => path.endsWith('/' + e.path)), longest = suffix.reduce((m, e) => Math.max(m, e.path.length), 0), qualified = suffix.filter((e) => e.path.length === longest);
     if (qualified.length === 1) return qualified[0];
-    const name = normalized.slice(normalized.lastIndexOf('/') + 1);
-    const matches = entries.filter((entry) => entry.path.slice(entry.path.lastIndexOf('/') + 1) === name);
+    const name = norm.slice(norm.lastIndexOf('/') + 1), matches = entries.filter((e) => e.path.slice(e.path.lastIndexOf('/') + 1) === name);
     return matches.length === 1 ? matches[0] : undefined;
   };
-  const lookupModule = input => {const entry=lookup(input); if(entry === undefined)return undefined; return entry.path.startsWith('__forgeax-bundle/') ? entry : (entries.find(row=>row.path==='__forgeax-bundle/'+entry.path) ?? entry);};
-  const resourceMisses = [];
-  const externalRequests = [];
-  let resourceHits = 0;
-  const noteMiss = (kind, specifier) => { resourceMisses.push({ kind, specifier: String(specifier), realm: 'main' }); };
-  const noteExternal = (kind, specifier) => { externalRequests.push({ kind, specifier: String(specifier), realm: 'main' }); };
-  const response = (entry) => { resourceHits += 1; return new Response(bodyOf(entry), { status: 200, headers: { 'Content-Type': entry.mime } }); };
-  const ownedBlobUrls = new Set();
-  const makeBlobUrl = (${singleHtmlModuleLoaderSource()})(async path => {
-    const entry = lookup(path);
-    if (entry === undefined) throw new TypeError('forgeax single-html static module missing: ' + path);
-    return {data:await decode(entry),moduleLinks:entry.moduleLinks};
-  }, source => {
-    const url = nativeURL.createObjectURL(new Blob([source], {type:'text/javascript'}));
-    ownedBlobUrls.add(url);
-    return url;
-  });
-  const workerBootstrapSource = ${JSON.stringify(bootstrapSource)};
-  const workerBootstrapUrl = 'data:text/javascript;charset=utf-8,' + encodeURIComponent(workerBootstrapSource);
-  const forgeaxImport = async (specifier) => { const entry = lookupModule(specifier); if (entry === undefined) { const text = String(specifier); if (/^(?:https?:)/i.test(text)) noteExternal('import', text); else noteMiss('import', text); throw new TypeError('forgeax single-html resource miss'); } const url = await makeBlobUrl(entry.path); resourceHits += 1; return import(url); };
-  globalThis.__forgeaxImport = forgeaxImport;
-  const external = (input) => { try { const url = input instanceof nativeURL ? input : new nativeURL(String(input), document.baseURI); return url.protocol === 'http:' || url.protocol === 'https:'; } catch { return false; } };
-  if (typeof nativeFetch === 'function') globalThis.fetch = (input, init) => { const entry = lookup(input); if (entry !== undefined) return Promise.resolve(response(entry)); if (/^(?:data:|blob:)/i.test(String(input))) return nativeFetch(input, init); if (external(input)) { noteExternal('fetch', input); return Promise.reject(new TypeError('forgeax single-html blocked an external request')); } noteMiss('fetch', input); return Promise.reject(new TypeError('forgeax single-html resource miss')); };
-  const sendResource = async (worker, request) => { const entry = request.kind === 'import' ? lookupModule(request.path) : lookup(request.path); if (entry === undefined) { worker.postMessage({ __forgeaxResourceResponse: { requestId: String(request.requestId), ok: false } }); return; } try { const decoded = await decode(entry); const data = decoded.byteOffset === 0 && decoded.byteLength === decoded.buffer.byteLength ? decoded : decoded.slice(); worker.postMessage({ __forgeaxResourceResponse: { requestId: String(request.requestId), ok: true, path:entry.path, moduleLinks:entry.moduleLinks, mime: entry.mime, data: data.buffer } }, [data.buffer]); } catch { worker.postMessage({ __forgeaxResourceResponse: { requestId: String(request.requestId), ok: false } }); } };
-  const nativeWorker = globalThis.Worker;
-  const nativeWorkerURL = (input) => { try { const url = input instanceof nativeURL ? input : new nativeURL(String(input), document.baseURI); return /^(?:blob:|data:)$/i.test(url.protocol); } catch { return false; } };
-  const attachWorker = (worker) => { worker.addEventListener('message', (event) => { const request = event.data?.__forgeaxResourceRequest; if (request !== undefined) { sendResource(worker, request); event.stopImmediatePropagation?.(); return; } const miss = event.data?.__forgeaxResourceMiss; if (miss !== undefined) { resourceMisses.push({ ...miss, realm: 'worker' }); event.stopImmediatePropagation?.(); return; } const externalRequest = event.data?.__forgeaxExternalRequest; if (externalRequest !== undefined) { externalRequests.push({ ...externalRequest, realm: 'worker' }); event.stopImmediatePropagation?.(); return; } const hit = event.data?.__forgeaxResourceHit; if (typeof hit === 'number' && Number.isFinite(hit)) { resourceHits += hit; event.stopImmediatePropagation?.(); } }, { capture: true }); return worker; };
-  if (typeof nativeWorker === 'function') globalThis.Worker = class extends nativeWorker { constructor(input, options) { if (nativeWorkerURL(input)) { super(input, options); return; } const entry = lookup(input); if (entry === undefined) { const text = String(input); if (external(input)) noteExternal('worker', text); else noteMiss('worker', text); throw new TypeError('forgeax single-html worker resource miss'); } super(workerBootstrapUrl, options); attachWorker(this); this.postMessage({ __forgeaxWorkerInit: { sourcePath: entry.path, bootstrapURL: workerBootstrapUrl } }); } };
-  const witness = () => ({ ready: document.documentElement.dataset.forgeaxSingleHtmlReady === 'true', resourceHits, resourceMisses: resourceMisses.slice(), externalRequests: externalRequests.slice() });
-  globalThis.__forgeaxSingleHtml = { lookup, entries: entries.map(({ path, mime }) => ({ path, mime })), witness };
-  globalThis.addEventListener('pagehide', () => { for (const url of ownedBlobUrls) nativeURL.revokeObjectURL(url); ownedBlobUrls.clear(); }, { once: true });
+  const lookupModule = (i) => { const e = lookup(i); return e === undefined ? undefined : e.path.startsWith('__forgeax-bundle/') ? e : (entries.find((r) => r.path === '__forgeax-bundle/' + e.path) ?? e); };
+  const resourceMisses = [], externalRequests = [], ownedBlobUrls = new Set(); let resourceHits = 0;
+  const noteMiss = (kind, specifier) => resourceMisses.push({ kind, specifier: String(specifier), realm: 'main' });
+  const noteExternal = (kind, specifier) => externalRequests.push({ kind, specifier: String(specifier), realm: 'main' });
+  const response = (e) => { resourceHits += 1; return new Response(bodyOf(e), { status: 200, headers: { 'Content-Type': e.mime } }); };
+  const makeBlobUrl = (${singleHtmlModuleLoaderSource()})(async (p) => { const e = lookup(p); if (e === undefined) throw new TypeError('forgeax single-html static module missing: ' + p); return { data: await decode(e), moduleLinks: e.moduleLinks }; }, (s) => { const u = nativeURL.createObjectURL(new Blob([s], { type: 'text/javascript' })); ownedBlobUrls.add(u); return u; });
+  const workerBootstrapUrl = 'data:text/javascript;charset=utf-8,' + encodeURIComponent(${JSON.stringify(bootstrapSource)});
+  globalThis.__forgeaxImport = async (s) => { const e = lookupModule(s); if (e === undefined) { const t = String(s); if (/^(?:https?:)/i.test(t)) noteExternal('import', t); else noteMiss('import', t); throw new TypeError('forgeax single-html resource miss'); } const u = await makeBlobUrl(e.path); resourceHits += 1; return import(u); };
+  const external = (i) => { try { const p = (i instanceof nativeURL ? i : new nativeURL(String(i), document.baseURI)).protocol; return p === 'http:' || p === 'https:'; } catch { return false; } };
+  if (typeof nativeFetch === 'function') globalThis.fetch = (i, init) => { const e = lookup(i); if (e !== undefined) return Promise.resolve(response(e)); if (/^(?:data:|blob:)/i.test(String(i))) return nativeFetch(i, init); if (external(i)) { noteExternal('fetch', i); return Promise.reject(new TypeError('forgeax single-html blocked an external request')); } noteMiss('fetch', i); return Promise.reject(new TypeError('forgeax single-html resource miss')); };
+  const sendResource = async (w, r) => { const e = r.kind === 'import' ? lookupModule(r.path) : lookup(r.path); if (e === undefined) { w.postMessage({ __forgeaxResourceResponse: { requestId: String(r.requestId), ok: false } }); return; } try { const d = await decode(e), buf = d.byteOffset === 0 && d.byteLength === d.buffer.byteLength ? d : d.slice(); w.postMessage({ __forgeaxResourceResponse: { requestId: String(r.requestId), ok: true, path: e.path, moduleLinks: e.moduleLinks, mime: e.mime, data: buf.buffer } }, [buf.buffer]); } catch { w.postMessage({ __forgeaxResourceResponse: { requestId: String(r.requestId), ok: false } }); } };
+  const nativeWorker = globalThis.Worker, nativeWorkerURL = (i) => { try { return /^(?:blob:|data:)$/i.test((i instanceof nativeURL ? i : new nativeURL(String(i), document.baseURI)).protocol); } catch { return false; } };
+  const attachWorker = (w) => { w.addEventListener('message', (ev) => { const d = ev.data; if (d?.__forgeaxResourceRequest !== undefined) { sendResource(w, d.__forgeaxResourceRequest); ev.stopImmediatePropagation?.(); return; } if (d?.__forgeaxResourceMiss !== undefined) { resourceMisses.push({ ...d.__forgeaxResourceMiss, realm: 'worker' }); ev.stopImmediatePropagation?.(); return; } if (d?.__forgeaxExternalRequest !== undefined) { externalRequests.push({ ...d.__forgeaxExternalRequest, realm: 'worker' }); ev.stopImmediatePropagation?.(); return; } if (typeof d?.__forgeaxResourceHit === 'number' && Number.isFinite(d.__forgeaxResourceHit)) { resourceHits += d.__forgeaxResourceHit; ev.stopImmediatePropagation?.(); } }, { capture: true }); return w; };
+  if (typeof nativeWorker === 'function') globalThis.Worker = class extends nativeWorker { constructor(i, o) { if (nativeWorkerURL(i)) { super(i, o); return; } const e = lookup(i); if (e === undefined) { const t = String(i); if (external(i)) noteExternal('worker', t); else noteMiss('worker', t); throw new TypeError('forgeax single-html worker resource miss'); } super(workerBootstrapUrl, o); attachWorker(this); this.postMessage({ __forgeaxWorkerInit: { sourcePath: e.path, bootstrapURL: workerBootstrapUrl } }); } };
+  globalThis.__forgeaxSingleHtml = { lookup, entries: entries.map(({ path, mime }) => ({ path, mime })), witness: () => ({ ready: document.documentElement.dataset.forgeaxSingleHtmlReady === 'true', resourceHits, resourceMisses: resourceMisses.slice(), externalRequests: externalRequests.slice() }) };
+  globalThis.addEventListener('pagehide', () => { for (const u of ownedBlobUrls) nativeURL.revokeObjectURL(u); ownedBlobUrls.clear(); }, { once: true });
   document.documentElement.dataset.forgeaxSingleHtmlReady = 'true';
 })();`;
 }
@@ -1243,23 +1410,21 @@ async function buildHtml(
     }
     if (hasLinkRel(element, 'stylesheet')) {
       const href = attributeValue(element, 'href');
-      if (href === undefined) {
+      if (href === undefined)
         return errorResult(
           'single-html-stylesheet-missing',
           'stylesheet link to contain href',
           'Repair the generated HTML stylesheet link.',
         );
-      }
       const path = resourcePath(href, 'index.html');
       const stylesheet = resourceForPath(path, resources);
-      if (stylesheet === undefined) {
+      if (stylesheet === undefined)
         return errorResult(
           'single-html-css-asset-missing',
           'stylesheet link to resolve to an embedded artifact',
           'Add the stylesheet to the dist closure and rebuild.',
           { href, path: path ?? null },
         );
-      }
       const css = inlineCss(
         Buffer.from(stylesheet.bytes).toString('utf8'),
         stylesheet.path,
@@ -1296,14 +1461,13 @@ async function buildHtml(
     ) {
       const path = resourcePath(resourceAttribute.value, 'index.html');
       const embedded = resourceForPath(path, resources);
-      if (embedded === undefined) {
+      if (embedded === undefined)
         return errorResult(
           'single-html-asset-missing',
           'every local HTML resource to resolve to an embedded dist artifact',
           'Add the referenced asset to the project closure and rebuild.',
           { value: resourceAttribute.value, path: path ?? null },
         );
-      }
       replacements.push({
         start: resourceAttributeRange.startOffset,
         end: resourceAttributeRange.endOffset,
@@ -1311,14 +1475,13 @@ async function buildHtml(
       });
       continue;
     }
-    if (name === 'script' && attributeValue(element, 'src') !== undefined) {
+    if (name === 'script' && attributeValue(element, 'src') !== undefined)
       return errorResult(
         'single-html-script-external',
         'non-module script sources to be absent from the generated host',
         'Move the script into the production module entry before packaging.',
         { src: attributeValue(element, 'src') },
       );
-    }
   }
 
   const orderedResources = [...resources.values()].sort((left, right) =>

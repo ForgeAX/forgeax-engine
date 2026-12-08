@@ -7,13 +7,15 @@ import { Transform } from '@forgeax/engine-scene';
 import { createMaterialProgramArtifactReceipt, ShaderRegistry } from '@forgeax/engine-shader';
 import { type MeshAsset, ok } from '@forgeax/engine-types';
 import { WATER_SYSTEM_RESOURCE, WaterSystem } from '@forgeax/engine-water';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { publishRuntimeAssets } from '../../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import { runSingleViewFeatureFrame } from '../../__tests__/single-view-feature-fixture';
-import { MeshFilter, MeshRenderer } from '../../components';
+import { Camera, MeshFilter, MeshRenderer } from '../../components';
+import * as featureBuiltins from '../../features/builtins';
 import { createFullscreenRenderFeature } from '../../features/fullscreen';
 import { createRenderFeatureHost } from '../../features/host';
 import type { RenderFeature } from '../../features/types';
+import * as featureView from '../../features/view';
 import {
   captureMaterialSource,
   materialSourceReferences,
@@ -31,6 +33,68 @@ import { worldRenderResources } from '../resource-scope';
 
 const BUILTIN_CUBE = createPrimitiveMesh('cube').unwrap();
 
+it('projects each moving source view once for built-ins and keeps extension inputs detached', () => {
+  const assets = new AssetRegistry();
+  const world = new World({ assets });
+  const camera = world
+    .spawn(
+      { component: Transform, data: { pos: [0, 0, 5] } },
+      { component: Camera, data: { fov: 1, aspect: 1, near: 0.1, far: 100 } },
+    )
+    .unwrap();
+  const alter: RenderFeature<number> = {
+    identity: 'game::alter-feature-view',
+    extract(context) {
+      const position = context.views[0]?.selectedView?.position;
+      if (position === undefined) throw new Error('Expected the selected camera position');
+      position[0] = 999;
+      return ok(position[0]);
+    },
+    plan: () => ok({ work: [] }),
+  };
+  const read: RenderFeature<number | undefined> = {
+    identity: 'game::read-feature-view',
+    extract: (context) => ok(context.views[0]?.selectedView?.position[0]),
+    plan: () => ok({ work: [] }),
+  };
+  const installed: RenderFeature<unknown>[] = [alter, read];
+  const project = vi.spyOn(featureView, 'renderFeatureCameraView');
+  const resolveRoster = vi.spyOn(featureBuiltins, 'withBuiltinRenderFeatures');
+  const publisher = createRenderPublisher(
+    world,
+    assets,
+    { source: 'feature-views', epoch: 1 },
+    undefined,
+    installed,
+  );
+  try {
+    for (let frame = 0; frame < 60; frame++) {
+      if (frame === 29) installed.splice(0, 1);
+      if (frame === 39) installed.unshift(alter);
+      world.set(camera, Transform, { pos: [frame, 0, 5] }).unwrap();
+      world.update(1 / 60).unwrap();
+      project.mockClear();
+      const candidate = publisher.prepare(frame / 60).unwrap();
+      expect(candidate.packet.features.find((row) => row.identity === read.identity)?.data).toBe(
+        frame,
+      );
+      expect(candidate.packet.features.find((row) => row.identity === alter.identity)?.data).toBe(
+        installed.length === 2 ? 999 : undefined,
+      );
+      expect(project).toHaveBeenCalledTimes(1 + installed.length);
+      const storage = renderPublicationTransfers(candidate.message);
+      candidate.accept();
+      publisher.recycle(candidate.packet.revision, storage).unwrap();
+    }
+    expect(resolveRoster).toHaveBeenCalledTimes(3);
+  } finally {
+    publisher.dispose();
+    project.mockRestore();
+    resolveRoster.mockRestore();
+    assets.dispose();
+  }
+});
+
 it('resends retained exact material bytes and its old program to a new receiver epoch', () => {
   const assets = new AssetRegistry({
     shaderRegistry: new ShaderRegistry({ manifestUrl: undefined }),
@@ -38,15 +102,17 @@ it('resends retained exact material bytes and its old program to a new receiver 
   const world = new World({ assets });
   const key = 'game::retained-material-epoch';
   const shader = '@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0); }';
-  assets.shaderRegistry.installMaterialArtifact(key, {
-    source: shader,
-    paramSchema: [],
-    receipt: createMaterialProgramArtifactReceipt({
-      schema: [],
-      directEntry: 'vs_main',
-      vertexInputs: [],
-    }),
-  });
+  const selected = 'game::retained-feature-program';
+  for (const program of [key, selected])
+    assets.shaderRegistry.installMaterialArtifact(program, {
+      source: shader,
+      paramSchema: [],
+      receipt: createMaterialProgramArtifactReceipt({
+        schema: [],
+        directEntry: 'vs_main',
+        vertexInputs: [],
+      }),
+    });
   const handle = assets.create(Materials.unlit([0.2, 0.4, 0.8, 1])).unwrap();
   const value = runtimeAssets(assets).resolveAsset(handle).unwrap();
   const projection: MaterialRenderProjection = {
@@ -94,6 +160,7 @@ it('resends retained exact material bytes and its old program to a new receiver 
           value: asset.value,
         });
       }
+      context.referenceMaterialProgram?.(selected);
       return ok(references);
     },
     plan: () => ok({ work: [{ scope: 'frame', resources: [], passes: [] }] }),
@@ -116,7 +183,10 @@ it('resends retained exact material bytes and its old program to a new receiver 
             value: { values: { baseColor: [0.2, 0.4, 0.8, 1] } },
           },
         ]);
-        expect(candidate.packet.programs.map((program) => program.key)).toEqual([key]);
+        expect(candidate.packet.programs.map((program) => program.key).sort()).toEqual([
+          selected,
+          key,
+        ]);
         const message = structuredClone(candidate.message, {
           transfer: renderPublicationTransfers(candidate.message),
         });
@@ -127,6 +197,9 @@ it('resends retained exact material bytes and its old program to a new receiver 
           materialSourceScope(accepted.resources, references).resolveAsset(handle).unwrap(),
         ).toMatchObject({ values: { baseColor: [0.2, 0.4, 0.8, 1] } });
         expect(receivedAssets.shaderRegistry.findMaterialArtifact(key).unwrap().source).toBe(
+          shader,
+        );
+        expect(receivedAssets.shaderRegistry.findMaterialArtifact(selected).unwrap().source).toBe(
           shader,
         );
         publisher.recycle(message.revision, renderPublicationTransfers(message)).unwrap();
@@ -352,7 +425,7 @@ it('publishes LOD GUID dependencies and rejects a missing lower-detail asset bef
   const assetHandle = assets
     .create({
       ...mesh,
-      lods: [{ mesh: parsed.value, screenCoverage: 0.5 }],
+      lods: [{ mesh: parsed.value, screenSize: 0.5 }],
     })
     .unwrap();
   world

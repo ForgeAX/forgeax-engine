@@ -31,9 +31,8 @@ export type KernelLoader = (moduleUrl: string) => Promise<LoadedKernel>;
 export const importKernel: KernelLoader = async (moduleUrl) => {
   const module = await import(/* @vite-ignore */ moduleUrl);
   const candidate = (module.default ?? module) as { run?: unknown; queries?: unknown };
-  if (typeof candidate.run !== 'function') {
+  if (typeof candidate.run !== 'function')
     throw new TypeError('SharedKernel module default export has no run function.');
-  }
   if (!Array.isArray(candidate.queries))
     throw new TypeError('SharedKernel module default export has no query declarations.');
   return candidate as LoadedKernel;
@@ -115,9 +114,8 @@ export function kernelSliceRanges(
   const batch = Math.max(1, Math.ceil(rows / (participants * BATCHES_PER_PARTICIPANT)));
   const ranges: number[] = [];
   for (const [index, span] of spans.entries()) {
-    for (let start = 0; start < span.length; start += batch) {
+    for (let start = 0; start < span.length; start += batch)
       ranges.push(index, start, Math.min(start + batch, span.length));
-    }
   }
   return Int32Array.from(ranges);
 }

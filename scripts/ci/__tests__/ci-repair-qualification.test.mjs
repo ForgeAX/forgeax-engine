@@ -416,21 +416,64 @@ test('a stronger validation scope requires its original completed execution step
   assert.equal((await qualify()).reused, true);
 });
 
-test('primary-pnpm reuse requires all three moved declaration checks', async () => {
+test('primary-pnpm reuse requires all declaration and consumer typechecks', async () => {
   const f = fixture();
   f.input.jobKey = 'primary-pnpm';
   f.input.checkName = 'primary-pnpm';
   f.job.name = 'primary-pnpm';
   const workflow = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'));
+  const sourceTypecheckOwners = Object.entries(workflow.jobs).filter(([, job]) =>
+    job.steps?.some((step) => step.run?.includes('node scripts/typecheck-apps.mjs')),
+  );
+  assert.deepEqual(
+    sourceTypecheckOwners.map(([name]) => name),
+    ['primary-pnpm'],
+  );
   const checks = workflow.jobs['primary-pnpm'].steps
-    .filter((step) => step.run?.includes('node node_modules/typescript/bin/tsc -b'))
+    .filter(
+      (step) =>
+        step.run?.includes('node node_modules/typescript/bin/tsc -b') ||
+        step.run?.includes('node scripts/typecheck-apps.mjs'),
+    )
     .map(({ name }) => ({ name, status: 'completed', conclusion: 'success' }));
-  assert.equal(checks.length, 3);
+  assert.equal(checks.length, 4);
 
   for (const omitted of checks) {
     f.job.steps = checks.filter((step) => step !== omitted);
     const result = await ciRepairQualification(f.input, f.api);
     assert.equal(result.reason, 'required-execution-step-unqualified', omitted.name);
+  }
+  f.job.steps = checks;
+  assert.equal((await ciRepairQualification(f.input, f.api)).reused, true);
+});
+
+test('performance job reuse requires its Modeling stress, profiler and allocation checks', async () => {
+  const f = fixture();
+  f.input.checkName = f.input.jobKey = f.job.name = 'coverage-perf';
+  const workflow = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'));
+  const commands = [
+    'engine-profiler test:perf',
+    'src/brep/__tests__/ssi/intersect-nurbs-analytic-hook.unit.test.ts',
+    'pnpm check:ecs-iteration',
+  ];
+  const owners = commands.map((command) =>
+    Object.values(workflow.jobs).flatMap((job) =>
+      (job.steps ?? [])
+        .filter((step) => step.run?.includes(command))
+        .map((step) => [job.name, step.name]),
+    ),
+  );
+  for (const matches of owners) {
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0][0], 'coverage-perf');
+  }
+  const checks = owners.map(([[, name]]) => ({ name, status: 'completed', conclusion: 'success' }));
+  for (const check of checks) {
+    f.job.steps = checks.filter((step) => step !== check);
+    assert.equal(
+      (await ciRepairQualification(f.input, f.api)).reason,
+      'required-execution-step-unqualified',
+    );
   }
   f.job.steps = checks;
   assert.equal((await ciRepairQualification(f.input, f.api)).reused, true);
@@ -1263,17 +1306,11 @@ test('all integrated consumers preserve checkout, explicit provenance and step g
       step.run?.includes('ci-repair-qualification.test.mjs'),
     ),
   );
-  for (const job of Object.values(ci.jobs)) {
-    if (!job.strategy?.matrix) continue;
-    if (typeof job.strategy['fail-fast'] === 'string')
-      assert.match(
-        job.strategy['fail-fast'],
-        /!contains\(github.event.pull_request.body, 'CI-Repair-From:'\)/,
-      );
+  for (const [name, job] of Object.entries(ci.jobs)) {
+    if (job.strategy?.matrix) assert.equal(job.strategy['fail-fast'], false, name);
   }
   for (const id of [
     'core-build',
-    'shared-app-inputs',
     'app-shard-0',
     'app-shard-1',
     'app-shard-2',
@@ -1508,6 +1545,12 @@ test('coverage artifact reuse rejects changed covered source, submodule pins and
     'tsconfig.base.json',
     'pnpm-lock.yaml',
     'config/vitest-policy.ts',
+    'scripts/ci/core-validation.mjs',
+    'scripts/ci/core-coverage-modeling-deferred.json',
+    'scripts/ci/modeling-core-coverage-file-seconds.json',
+    'scripts/ci/modeling-coverage-file-seconds.json',
+    'scripts/ci/run-vitest-projects.mjs',
+    'scripts/ci/vitest-project-context.mjs',
   ])
     assert.throws(
       () => assertCoverageInputsUnchanged(files, [changed]),

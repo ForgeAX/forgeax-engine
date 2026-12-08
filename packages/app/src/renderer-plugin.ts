@@ -134,20 +134,17 @@ export function admitPointShadowBudget(
     requested,
     capacity: SHADOW_ATLAS_DEFAULT_LAYERS,
   } satisfies PointShadowRecipeErrorDetail;
-  if (missingCapability !== undefined) {
+  if (missingCapability !== undefined)
     return err(
       new PointShadowRecipeError('point-shadow-capability-missing', {
         ...detail,
         capability: missingCapability,
       }),
     );
-  }
-  if (!Number.isSafeInteger(requested) || requested < 0) {
+  if (!Number.isSafeInteger(requested) || requested < 0)
     return err(new PointShadowRecipeError('point-shadow-invalid-request', detail));
-  }
-  if (requested > SHADOW_ATLAS_DEFAULT_LAYERS) {
+  if (requested > SHADOW_ATLAS_DEFAULT_LAYERS)
     return err(new PointShadowRecipeError('point-shadow-budget-exceeded', detail));
-  }
   return ok(requested);
 }
 
@@ -159,13 +156,12 @@ export function pointShadowPlugin(): Plugin {
     provide: 'pointShadow',
     apply(ctx) {
       const renderer = ctx.renderer;
-      if (renderer === undefined) {
+      if (renderer === undefined)
         throw new PointShadowRecipeError('point-shadow-capability-missing', {
           requested: 0,
           capacity: SHADOW_ATLAS_DEFAULT_LAYERS,
           capability: 'storageBuffer',
         });
-      }
       const capability: PointShadowCapability = {
         inspect() {
           const inspection = renderer.inspect({ fields: ['pointShadow'] }).pointShadow;
@@ -228,9 +224,8 @@ export function renderFeaturePlugin(feature: RenderFeature<unknown>): Plugin {
     name: `render-feature:${feature.identity}`,
     inject: ['renderFeatureHost'],
     async apply(ctx) {
-      if (ctx.renderFeatureHost === undefined) {
+      if (ctx.renderFeatureHost === undefined)
         throw new Error('render-feature host capability is unavailable in this App realm');
-      }
       const installed = await ctx.renderFeatureHost.installFeature(feature);
       if (!installed.ok) throw installed.error;
       ctx.effect(

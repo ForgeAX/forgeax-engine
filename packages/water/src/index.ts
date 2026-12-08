@@ -4,7 +4,6 @@ export * from './async-buoyancy.js';
 export * from './body-geometry.js';
 export * from './body-spline.js';
 export * from './brush-manifest.js';
-export * from './brush-migration.js';
 export * from './brush-terrain.js';
 export * from './buoyancy.js';
 export * from './capability-report.js';
@@ -16,7 +15,6 @@ export * from './material-family.js';
 export { waterInfoZoneTransformSupported } from './mesh-transforms.js';
 export * from './ocean-patch.js';
 export * from './pack-cook.js';
-export * from './particle-query.js';
 export * from './physics-candidate.js';
 export {
   queryWaterBodySnapshot,
@@ -27,12 +25,8 @@ export {
 export * from './query-residual.js';
 export * from './resource-budget.js';
 export * from './river-bake.js';
-export {
-  WATER_BUOYANCY_RESOURCE,
-  WATER_SYSTEM_RESOURCE,
-  WATER_VISUAL_CONTACTS_RESOURCE,
-  type WaterBuoyancyState,
-} from './runtime-resources.js';
+export * from './runtime-resources.js';
+export * from './surface-source.js';
 export * from './system.js';
 export * from './validate.js';
 export {

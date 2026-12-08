@@ -1,4 +1,12 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { err, ok, type Result, sha256Async } from '@forgeax/engine-types';
+import {
+  checkedItem,
+  cross,
+  dot,
+  includeTriangleBounds,
+  vecLength as length,
+  sub,
+} from './deformation-math';
 import { brickDistanceFieldValues, distanceFieldTexel } from './distance-field-bricks';
 import { createTriangleQuery } from './triangle-query';
 
@@ -41,14 +49,6 @@ export function distanceFieldFailure(
     detail: { reason },
   });
 }
-const sub = (a: FieldVec3, b: FieldVec3): FieldVec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const dot = (a: FieldVec3, b: FieldVec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: FieldVec3, b: FieldVec3): FieldVec3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
-const length = (a: FieldVec3) => Math.hypot(...a);
 /** Canonical derived-data identity; source validation belongs to buildMeshDistanceField. */
 export async function distanceFieldMeshDigest(
   positions: ArrayLike<number>,
@@ -61,8 +61,7 @@ export async function distanceFieldMeshDigest(
   for (let i = 0; i < positions.length; i++) v.setFloat32(8 + i * 4, positions[i] ?? NaN, true);
   for (let i = 0; i < indices.length; i++)
     v.setUint32(8 + (positions.length + i) * 4, indices[i] ?? 0xffffffff, true);
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  return sha256Async(bytes);
 }
 
 type FieldTriangle = [FieldVec3, FieldVec3, FieldVec3];
@@ -189,12 +188,7 @@ function triangleBounds(triangles: readonly FieldTriangle[]): {
 } {
   const min: FieldTriple = [Infinity, Infinity, Infinity],
     max: FieldTriple = [-Infinity, -Infinity, -Infinity];
-  for (const [a, b, c] of triangles)
-    for (const p of [a, b, c])
-      for (const axis of [0, 1, 2] as const) {
-        min[axis] = Math.min(min[axis], p[axis]);
-        max[axis] = Math.max(max[axis], p[axis]);
-      }
+  for (const triangle of triangles) includeTriangleBounds(min, max, triangle);
   return { min, max };
 }
 
@@ -405,9 +399,5 @@ export function sampleMeshDistanceField(field: MeshDistanceField, p: FieldVec3):
   return result;
 }
 
-function item<T>(values: ArrayLike<T>, index: number): T {
-  const value = values[index];
-  if (value === undefined)
-    throw new RangeError(`distance field index ${index} outside validated span`);
-  return value;
-}
+const item = <T>(values: ArrayLike<T>, index: number): T =>
+  checkedItem(values, index, `distance field index ${index} outside validated span`);

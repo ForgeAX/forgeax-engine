@@ -8,7 +8,7 @@ import { inspectPluginFiber } from '@forgeax/engine-plugin';
 import { Camera, orthographic, perspective, type RendererOptions } from '@forgeax/engine-render';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { DEFAULT_LOAD_PROGRESS_LABELS } from '@forgeax/engine-types';
-import { VFX_GPU_RUNTIME_RESOURCE_KEY } from '@forgeax/engine-vfx';
+import { ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY } from '@forgeax/engine-vfx';
 import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
@@ -46,7 +46,7 @@ async function host(
   const createGameVfx = vi.fn(
     runInNewContext(
       `${(await transformWithOxc(gameVfxSource.replace(/^import .*;$/gm, '').replace('export function', 'function'), 'game-vfx.ts', { lang: 'ts' })).code}\ncreateGameVfx`,
-      { createVfxRuntimeHost },
+      { createVfxRuntimeHost, ParticleEffectPlayer },
     ),
   );
   const features = gameRenderFeaturesSource(process.cwd(), process.cwd());

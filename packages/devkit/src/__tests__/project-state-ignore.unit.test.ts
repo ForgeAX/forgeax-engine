@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { ignoreProjectState, PROJECT_STATE_GITIGNORE } from '../project-state-ignore.js';
+import { ignoreProjectState, PROJECT_STATE_GITIGNORE } from '../unified-cli.js';
 
 const roots: string[] = [];
 afterEach(async () => {

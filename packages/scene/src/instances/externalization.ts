@@ -80,25 +80,36 @@ function externalizeFields(
   return fields;
 }
 
+function externalizeComponents(
+  rawComponents: Readonly<Record<string, unknown>>,
+  resolveSchema: SceneComponentSchemaResolver,
+  context: RefContext,
+  sceneEntityKey: string,
+): Record<string, Record<string, unknown>> {
+  const components: Record<string, Record<string, unknown>> = {};
+  for (const [componentName, raw] of Object.entries(rawComponents)) {
+    const source = raw as Record<string, unknown> | undefined;
+    if (source === undefined) continue;
+    components[componentName] = externalizeFields(
+      componentName,
+      source,
+      resolveSchema,
+      context,
+      sceneEntityKey,
+    );
+  }
+  return components;
+}
+
 function externalizeOverride(
   override: SceneInstanceOverride,
   resolveSchema: SceneComponentSchemaResolver,
   context: RefContext,
   sceneEntityKey: string,
 ): SceneInstanceOverride {
-  const components: Record<string, Record<string, unknown>> = {};
-  for (const [componentName, rawFields] of Object.entries(override.components)) {
-    components[componentName] = externalizeFields(
-      componentName,
-      { ...(rawFields as Record<string, unknown>) },
-      resolveSchema,
-      context,
-      sceneEntityKey,
-    );
-  }
   return {
     target: [...override.target],
-    components,
+    components: externalizeComponents(override.components, resolveSchema, context, sceneEntityKey),
   };
 }
 
@@ -111,18 +122,7 @@ export function externalizeSceneAsset(
   const context: RefContext = { refs: [], indexByGuid: new Map() };
   const entities: Record<string, Record<string, unknown>> = {};
   for (const [key, entity] of Object.entries(normalized.entities)) {
-    const components: Record<string, Record<string, unknown>> = {};
-    for (const [componentName, raw] of Object.entries(entity.components)) {
-      const source = raw as Record<string, unknown> | undefined;
-      if (source === undefined) continue;
-      components[componentName] = externalizeFields(
-        componentName,
-        source,
-        resolveSchema,
-        context,
-        key,
-      );
-    }
+    const components = externalizeComponents(entity.components, resolveSchema, context, key);
     const instance = entity.instance;
     if (instance !== undefined && typeof instance.source !== 'string')
       return err({ field: `entities.${key}.instance.source`, value: instance.source });
@@ -167,3 +167,14 @@ export function externalizeSceneAsset(
     refs: context.refs,
   });
 }
+
+/** Immutable Scene collection policy shared by runtime collectors. */
+export interface SceneCollectProfile {
+  readonly includeComponent: (componentName: string, transient: boolean) => boolean;
+  readonly includeField: (componentName: string, fieldName: string, transient: boolean) => boolean;
+}
+
+export const SCENE_COLLECT_PROFILE: SceneCollectProfile = Object.freeze({
+  includeComponent: (_componentName: string, transient: boolean) => !transient,
+  includeField: (_componentName: string, _fieldName: string, transient: boolean) => !transient,
+});

@@ -5,6 +5,7 @@ import type {
   SubmissionPlan,
 } from '../gpu-driven/batch-topology';
 import { GpuDrawSelection, gpuDrawCoverageKey } from '../gpu-driven/draw-selection';
+import { getOrSet } from './frame-list';
 import { FrameSet } from './frame-set';
 
 /** Cumulative roster work; tests and benches read deltas. */
@@ -144,7 +145,7 @@ export class ResidualRoster {
 
   #indexBinding(batch: GpuDrivenBatch, binding: GpuDrivenBatchBinding, add: boolean): void {
     const key = gpuDrawCoverageKey(binding);
-    let meshes = this.#coverage.get(key);
+    const meshes = this.#coverage.get(key);
     if (!add) {
       const draws = meshes?.get(binding.assetHandle);
       const batches = draws?.get(binding.drawItemIndex);
@@ -154,21 +155,12 @@ export class ResidualRoster {
       if (meshes?.size === 0) this.#coverage.delete(key);
       return;
     }
-    if (meshes === undefined) {
-      meshes = new Map();
-      this.#coverage.set(key, meshes);
-    }
-    let draws = meshes.get(binding.assetHandle);
-    if (draws === undefined) {
-      draws = new Map();
-      meshes.set(binding.assetHandle, draws);
-    }
-    let batches = draws.get(binding.drawItemIndex);
-    if (batches === undefined) {
-      batches = new Map();
-      draws.set(binding.drawItemIndex, batches);
-    }
-    batches.set(batch.batchId, batch);
+    const draws = getOrSet(
+      getOrSet(this.#coverage, key, () => new Map()),
+      binding.assetHandle,
+      () => new Map(),
+    );
+    getOrSet(draws, binding.drawItemIndex, () => new Map()).set(batch.batchId, batch);
   }
 
   /** Replace one batch's counted contribution with `after`'s, visiting only differing members. */

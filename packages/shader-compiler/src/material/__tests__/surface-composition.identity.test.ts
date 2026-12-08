@@ -1,6 +1,6 @@
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { composeSurfaceSource } from '../compose.js';
+import { composeSurfaceSource, lowerSurfaceSource } from '../compose.js';
 import { buildMaterialSourceCatalog } from '../source-catalog.js';
 import { validateSurfaceSource } from '../surface-contract.js';
 
@@ -10,7 +10,7 @@ const template = `#define_import_path forgeax_material::standard
 #import forgeax_material::parameters::{material}
 @fragment
 fn fs_main() -> @location(0) vec4<f32> {
-  let input = SurfaceInput(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0), vec4<f32>(1.0), vec3<f32>(0.0, 0.0, 1.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec4<f32>(1.0), true, vec4<f32>(0.0), vec4<f32>(0.0), mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0)), 0.0);
+  let input = SurfaceInput(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0), vec4<f32>(1.0), vec3<f32>(0.0, 0.0, 1.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec4<f32>(1.0), true, vec4<f32>(0.0), vec4<f32>(0.0), mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0)), 0.0, 0.0);
   let surface = evaluate_surface(input);
   return vec4<f32>(surface.baseColor, surface.opacity);
 }`;
@@ -57,7 +57,7 @@ struct SurfaceInput {
   positionOS: vec3<f32>, positionWS: vec3<f32>, geometricNormalWS: vec3<f32>, vertexNormalWS: vec3<f32>,
   tangentWS: vec4<f32>, viewDirectionWS: vec3<f32>, uv0: vec2<f32>, uv1: vec2<f32>,
   uv2: vec2<f32>, uv3: vec2<f32>, uv4: vec2<f32>, uv5: vec2<f32>, uv6: vec2<f32>, uv7: vec2<f32>,
-  vertexColor: vec4<f32>, frontFacing: bool, uvFootprint0: vec4<f32>, uvFootprint1: vec4<f32>, objectToWorld: mat3x3<f32>, frameTime: f32,
+  vertexColor: vec4<f32>, frontFacing: bool, uvFootprint0: vec4<f32>, uvFootprint1: vec4<f32>, objectToWorld: mat3x3<f32>, frameTime: f32, materialTextureMipBias: f32,
 }
 struct SurfaceData {
   baseColor: vec3<f32>, normalWS: vec3<f32>, metallic: f32, roughness: f32,
@@ -105,11 +105,13 @@ describe('Surface composition and identity contract', () => {
       expect(changed.ok).toBe(true);
       if (changed.ok && first.ok) expect(changed.value).not.toEqual(first.value);
     }
-    const invalid = composeSurfaceSource({
+    const invalidInput = {
       ...input,
       material: 'invalid-owner',
       sources: catalog(noise, `${customSurface}\n@group(1) @binding(0) var forbidden: sampler;`),
-    });
+    };
+    const invalid = composeSurfaceSource(invalidInput);
+    expect(lowerSurfaceSource(invalidInput, 'module-ids')).toEqual(invalid);
     expect(invalid).toMatchObject({
       ok: false,
       error: { code: 'material-surface-forbidden-interface' },
@@ -117,17 +119,21 @@ describe('Surface composition and identity contract', () => {
   });
 
   it('resolves one slot and includes transitive source closure for custom Surface', () => {
-    const result = composeSurfaceSource({
+    const request = {
       material: 'rusted-iron',
       pass: 'Forward',
       templateModule: 'forgeax_material::standard',
       surfaceModule: 'game::rusted_surface',
       sources: catalog(),
       generatedParameters: '#define_import_path forgeax_material::parameters\n',
-    });
+    };
+    const result = composeSurfaceSource(request);
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
+    expect([...lowerSurfaceSource(request, 'module-ids').unwrap()].sort()).toEqual(
+      result.value.sourceClosure,
+    );
     expect(result.value.surfaceModule).toBe('game::rusted_surface');
     expect(result.value.source).toContain('fbm3');
     expect(result.value.sourceClosure).toEqual([

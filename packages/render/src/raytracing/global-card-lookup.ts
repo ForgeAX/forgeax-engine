@@ -9,7 +9,7 @@ import type {
 } from '@forgeax/engine-rhi';
 import { RhiError } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { isBufferOffsetAligned, isBufferRangeWithinLimits } from './buffer-range';
+import { validateRayBufferRanges } from './buffer-range';
 import {
   CARD_LOOKUP_STRIDE,
   CARD_LOOKUP_WGSL,
@@ -17,6 +17,7 @@ import {
   packCardLookupProjections,
 } from './card-lookup';
 import { GLOBAL_SDF_SETTINGS_BYTES, type GlobalSdfComposition } from './global-sdf';
+import { createRayBuffers } from './global-sdf-buffers';
 import {
   GLOBAL_SDF_HIT_STRIDE,
   type GlobalSdfQuery,
@@ -152,48 +153,19 @@ export async function createGlobalSdfCardLookup(
     composition.sources.map((s) => ({ instanceId: s.instanceId, key: s.geometryKey })),
     expected,
   );
-  const owned: Buffer[] = [];
-  let disposed = false;
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    for (const b of owned) device.destroyBuffer(b);
-    owned.length = 0;
-  };
-  const fail = <E>(r: Result<never, E>) => {
-    dispose();
-    return r;
-  };
-  const make = (name: string, data: Uint8Array, uniform = false) => {
-    const b = device.createBuffer({
-      label: `global-sdf.cards.${name}`,
-      size: data.byteLength,
-      usage: (uniform ? 64 : 128) | 12,
-    });
-    if (!b.ok) return b;
-    owned.push(b.value);
-    const w = device.queue.writeBuffer(b.value, 0, data);
-    return w.ok ? b : w;
-  };
-  const projections = make('projections', bytes);
-  if (!projections.ok) return fail(projections);
-  const candidates = make(
-    'candidates',
-    new Uint8Array(query.rayCount * GLOBAL_CARD_CANDIDATE_STRIDE),
-  );
-  if (!candidates.ok) return fail(candidates);
-  const output = make('samples', new Uint8Array(query.rayCount * 4 * CARD_LOOKUP_STRIDE));
-  if (!output.ok) return fail(output);
-  const settings = make(
-    'settings',
-    new Uint8Array(new Uint32Array([count, cache.resolution, 0, 0]).buffer),
-    true,
-  );
-  if (!settings.ok) return fail(settings);
+  const allocation = createRayBuffers(device, 'global-sdf.cards', {
+    projections: bytes,
+    candidates: query.rayCount * GLOBAL_CARD_CANDIDATE_STRIDE,
+    samples: query.rayCount * 4 * CARD_LOOKUP_STRIDE,
+    settings: new Uint8Array(new Uint32Array([count, cache.resolution, 0, 0]).buffer),
+  });
+  if (!allocation.ok) return allocation;
+  const owner = allocation.value;
+  const { projections, candidates, samples: output, settings } = owner.buffers;
   const textures = {} as Record<(typeof CARD_TEXTURES)[number], TextureView>;
   for (const name of CARD_TEXTURES) {
     const view = device.createTextureView(cache.textures[name], {});
-    if (!view.ok) return fail(view);
+    if (!view.ok) return owner.fail(view);
     textures[name] = view.value;
   }
   const rayCount = query.rayCount;
@@ -204,25 +176,25 @@ export async function createGlobalSdfCardLookup(
     fields: { buffer: composition.buffers.fields },
     bounds: { buffer: composition.buffers.bounds },
     grid: { buffer: composition.buffers.settings, size: GLOBAL_SDF_SETTINGS_BYTES },
-    candidates: { buffer: candidates.value, size: rayCount * GLOBAL_CARD_CANDIDATE_STRIDE },
-    cards: { buffer: projections.value, size: bytes.byteLength },
-    output: { buffer: output.value, size: rayCount * 4 * CARD_LOOKUP_STRIDE },
-    settings: { buffer: settings.value, size: 16 },
+    candidates: { buffer: candidates, size: rayCount * GLOBAL_CARD_CANDIDATE_STRIDE },
+    cards: { buffer: projections, size: bytes.byteLength },
+    output: { buffer: output, size: rayCount * 4 * CARD_LOOKUP_STRIDE },
+    settings: { buffer: settings, size: 16 },
     textures,
   };
   const shader = await compile(device, {
     code: GLOBAL_SDF_CARD_LOOKUP_WGSL,
     label: 'global-sdf.cards',
   });
-  if (!shader.ok) return fail(shader);
+  if (!shader.ok) return owner.fail(shader);
   const recorder = await createGlobalSdfCardLookupRecorder(device, shader.value);
-  if (!recorder.ok) return fail(recorder);
+  if (!recorder.ok) return owner.fail(recorder);
   return ok({
-    buffer: output.value,
-    candidateBuffer: candidates.value,
-    dispose,
+    buffer: output,
+    candidateBuffer: candidates,
+    dispose: owner.dispose,
     record(encoder) {
-      if (disposed) return rayReferenceFailure('global Card lookup is disposed');
+      if (owner.disposed) return rayReferenceFailure('global Card lookup is disposed');
       for (const stage of CARD_STAGES) {
         const pass = encoder.beginComputePass({ label: `global-sdf.cards.${stage}` });
         try {
@@ -373,27 +345,14 @@ export async function createGlobalSdfCardLookupRecorder(device: RhiDevice, modul
         return failure(
           'matching instance/bounds rows, u32 field words, Card projections and exact hit/candidate/sample/settings ranges',
         );
-      for (const [name, , type] of CARD_BUFFER_BINDINGS) {
-        const range = input[name],
-          offset = range.offset ?? 0;
-        const uniform = type === 'uniform';
-        if (!isBufferOffsetAligned(device.limits, offset, uniform))
-          return failure(`device-aligned nonnegative ${name} offset`);
-        if (
-          !(offset < device.limits.maxBufferSize) ||
-          !isBufferRangeWithinLimits(device.limits, range, uniform)
-        )
-          return failure(`${name} range within device buffer limits`, 'limit-exceeded');
-      }
-      // Conservatively reject any shared output allocation, including an unknown
-      // whole-buffer fields tail; offset arithmetic cannot prove it disjoint.
-      for (const output of ['candidates', 'output'] as const)
-        if (
-          CARD_BUFFER_BINDINGS.some(
-            ([name]) => name !== output && input[name].buffer === input[output].buffer,
-          )
-        )
-          return failure('Global Card candidate/sample outputs must not alias another binding');
+      const valid = validateRayBufferRanges(
+        device.limits,
+        CARD_BUFFER_BINDINGS,
+        input,
+        failure,
+        'Global Card candidate/sample outputs must not alias another binding',
+      );
+      if (!valid.ok) return valid;
       const group = device.createBindGroup({
         layout: layout.value,
         entries: [

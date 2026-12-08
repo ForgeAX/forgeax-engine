@@ -52,8 +52,7 @@ export function validateRuntimeRow(row: CatalogEntry): Result<RuntimeCatalogRow,
     publication.receipt === null ||
     typeof publication.receipt !== 'object' ||
     !Array.isArray(publication.externalEvidence)
-  ) {
+  )
     return invalidRow(guid, 'publication tuple');
-  }
   return ok(Object.freeze({ ...candidate, guid, publication }) as RuntimeCatalogRow);
 }

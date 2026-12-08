@@ -1,4 +1,5 @@
 import type {
+  GraphAccess,
   GraphBuffer,
   GraphResourceResolver,
   GraphTextureView,
@@ -6,7 +7,9 @@ import type {
 } from '@forgeax/engine-render-graph';
 import type {
   BindGroup,
+  BindGroupEntry,
   BindGroupLayout,
+  BindGroupLayoutEntry,
   Buffer,
   ComputePipeline,
   RhiDevice,
@@ -16,6 +19,7 @@ import type {
 } from '@forgeax/engine-rhi';
 import { type ComputePipelineDescriptor, err, type Result, RhiError } from '@forgeax/engine-rhi';
 import { type ShaderSource, shaderSourceDescriptor } from '@forgeax/engine-types';
+import { bgBuf, bglBuf, bglSamp, bglTex, bgSamp, bgView } from './assembly/bgl-helpers';
 import { getOrCreateFromChain } from './record/mesh-ssbo';
 import type { _InternalRenderPipelineContext } from './record/render-context';
 import type { RenderPipelineFrame } from './render-pipeline';
@@ -146,27 +150,6 @@ export function computePipelineError(stage: string): RhiError {
   });
 }
 
-/**
- * Build one compute program. `label` must equal the manifest stage label the
- * renderer prewarms, otherwise the first production frame races the async
- * shader adapter instead of hitting the seeded module cache.
- */
-export function createComputeState(
-  frame: RenderGraphFrame,
-  source: string | ShaderSource,
-  label: string,
-  entries: readonly unknown[],
-  entryPoint: string,
-  constants?: Readonly<Record<string, number>>,
-): ComputeState {
-  const factory = (frame as RenderPipelineFrame).runtime?.shaderModuleFactory;
-  if (factory === undefined) throw computePipelineError(`${label} shader module`);
-  const module = factory.createShaderModule(shaderSourceDescriptor(source, label));
-  if (!module.ok) throw module.error;
-  const device = (frame as RenderPipelineFrame).runtime.device;
-  return createComputeStateForModule(device, module.value, label, entries, entryPoint, constants);
-}
-
 /** Build against the exact module witness already admitted by its factory. */
 export function createComputeStateForModule(
   device: RhiDevice,
@@ -177,9 +160,12 @@ export function createComputeStateForModule(
   constants?: Readonly<Record<string, number>>,
 ): ComputeState {
   const prepared = computeStateDescriptor(device, module, label, entries, entryPoint, constants);
-  const pipeline = device.createComputePipeline(prepared.descriptor);
-  if (!pipeline.ok) throw pipeline.error;
-  return { label, pipeline: pipeline.value, layout: prepared.layout, bindGroups: new WeakMap() };
+  return {
+    label,
+    pipeline: device.createComputePipeline(prepared.descriptor).unwrap(),
+    layout: prepared.layout,
+    bindGroups: new WeakMap(),
+  };
 }
 
 function computeStateDescriptor(
@@ -190,24 +176,145 @@ function computeStateDescriptor(
   entryPoint: string,
   constants?: Readonly<Record<string, number>>,
 ): { readonly layout: BindGroupLayout; readonly descriptor: ComputePipelineDescriptor } {
-  const layout = device.createBindGroupLayout({
-    label: `${label}.bind-group-layout`,
-    entries: entries as never,
-  });
-  if (!layout.ok) throw layout.error;
-  const pipelineLayout = device.createPipelineLayout({
-    label: `${label}.pipeline-layout`,
-    bindGroupLayouts: [layout.value],
-  });
-  if (!pipelineLayout.ok) throw pipelineLayout.error;
+  const layout = device
+    .createBindGroupLayout({ label: `${label}.bind-group-layout`, entries: entries as never })
+    .unwrap();
+  const pipelineLayout = device
+    .createPipelineLayout({ label: `${label}.pipeline-layout`, bindGroupLayouts: [layout] })
+    .unwrap();
   return {
-    layout: layout.value,
+    layout,
     descriptor: {
       label,
-      layout: pipelineLayout.value,
+      layout: pipelineLayout,
       compute: { module, entryPoint, ...(constants === undefined ? {} : { constants }) },
     },
   };
+}
+
+export type GraphPassBinding =
+  | {
+      readonly binding: number;
+      readonly view: GraphTextureView;
+      readonly sampleType: GPUTextureSampleType;
+      readonly dimension?: GPUTextureViewDimension;
+    }
+  | {
+      readonly binding: number;
+      readonly view: GraphTextureView;
+      readonly storageFormat: GPUTextureFormat;
+      readonly dimension?: '2d' | '3d';
+    }
+  | {
+      readonly binding: number;
+      readonly buffer: GraphBuffer | undefined;
+      /** The graph tracks this phase's use of the shader's read_write storage binding. */
+      readonly storageAccess?: 'storage-write' | 'storage-read';
+      readonly readOnlyStorage?: true;
+      readonly size?: number;
+      readonly minBindingSize?: number;
+    }
+  | { readonly binding: number; readonly sampler: true };
+
+function resolveSlot(
+  slot: GraphPassBinding,
+  resources: GraphResourceResolver,
+  sampler: Sampler | undefined,
+  label: string,
+): TextureView | Buffer | Sampler {
+  if ('view' in slot) return resolvedGraphView(resources, slot.view);
+  if ('buffer' in slot && slot.buffer !== undefined)
+    return resolvedGraphBuffer(resources, slot.buffer);
+  if ('sampler' in slot && sampler !== undefined) return sampler;
+  throw computePipelineError(`${label} binding ${slot.binding}`);
+}
+
+function physicalEntry(slot: GraphPassBinding, handle: object): BindGroupEntry {
+  if ('view' in slot) return bgView(slot.binding, handle as TextureView);
+  if ('buffer' in slot) return bgBuf(slot.binding, handle as Buffer, undefined, slot.size);
+  return bgSamp(slot.binding, handle as Sampler);
+}
+
+/** Fixed binding slots own the dependency, layout and physical range used by a graph pass. */
+export class GraphPassBindings {
+  constructor(readonly slots: readonly GraphPassBinding[]) {}
+
+  accesses(): GraphAccess[] {
+    const accesses: GraphAccess[] = [];
+    for (const slot of this.slots) {
+      if ('view' in slot)
+        accesses.push({
+          resource: slot.view,
+          usage: 'storageFormat' in slot ? 'storage-write' : 'sampled-read',
+        });
+      else if ('buffer' in slot && slot.buffer !== undefined)
+        accesses.push({ resource: slot.buffer, usage: slot.storageAccess ?? 'uniform-read' });
+    }
+    return accesses;
+  }
+
+  layout(visibility: number): BindGroupLayoutEntry[] {
+    return this.slots.map((slot) => {
+      const { binding } = slot;
+      if ('sampleType' in slot) return bglTex(binding, visibility, slot.sampleType, slot.dimension);
+      if ('storageFormat' in slot)
+        return {
+          binding,
+          visibility,
+          storageTexture: {
+            access: 'write-only',
+            format: slot.storageFormat,
+            viewDimension: slot.dimension ?? '2d',
+          },
+        };
+      if ('buffer' in slot)
+        return bglBuf(
+          binding,
+          visibility,
+          slot.readOnlyStorage === true
+            ? 'read-only-storage'
+            : slot.storageAccess === undefined
+              ? 'uniform'
+              : 'storage',
+          undefined,
+          slot.minBindingSize,
+        );
+      return bglSamp(binding, visibility);
+    });
+  }
+
+  /** Direct writers bind the current physical resources without retaining them between frames. */
+  entries(resources: GraphResourceResolver, label: string, sampler?: Sampler): BindGroupEntry[] {
+    return this.slots.map((slot) =>
+      physicalEntry(slot, resolveSlot(slot, resources, sampler, label)),
+    );
+  }
+
+  bind(
+    frame: RenderGraphFrame,
+    resources: GraphResourceResolver,
+    state: Pick<ComputeState, 'label' | 'layout' | 'bindGroups'>,
+    sampler?: Sampler,
+    groupLabel?: string,
+  ): BindGroup {
+    const handles = this.slots.map((slot) => resolveSlot(slot, resources, sampler, state.label));
+    return getOrCreateFromChain(
+      state.bindGroups,
+      handles,
+      state.label,
+      () => {
+        const entries = this.slots.map((slot, i) => physicalEntry(slot, handles[i] as object));
+        return (frame as RenderPipelineFrame).runtime.device
+          .createBindGroup({
+            layout: state.layout,
+            entries,
+            ...(groupLabel === undefined ? {} : { label: groupLabel }),
+          })
+          .unwrap();
+      },
+      (frame as _InternalRenderPipelineContext).bindGroupCounts,
+    );
+  }
 }
 
 export function computeBindGroup(
@@ -227,17 +334,18 @@ export function computeBindGroup(
   );
 }
 
+function unwrapResult<T>(result: Result<T, unknown>): T {
+  if (!result.ok) throw result.error;
+  return result.value;
+}
+
 export function resolvedGraphView(
   resources: GraphResourceResolver,
   view: GraphTextureView,
 ): TextureView {
-  const resolved = resources.textureView(view);
-  if (!resolved.ok) throw resolved.error;
-  return resolved.value;
+  return unwrapResult(resources.textureView(view));
 }
 
 export function resolvedGraphBuffer(resources: GraphResourceResolver, buffer: GraphBuffer): Buffer {
-  const resolved = resources.buffer(buffer);
-  if (!resolved.ok) throw resolved.error;
-  return resolved.value;
+  return unwrapResult(resources.buffer(buffer));
 }

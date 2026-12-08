@@ -1,65 +1,5 @@
-import { CloudAdoptionReceipts } from '../cloud/reconstruction/adoption-receipts';
-import { retainPipelineView } from '../environment/bindings';
-import { editorAssistancePresentation } from '../features/editor-assistance/feature';
-import { retainPipelineRasterWindow } from '../gpu-driven/raster-window-layout';
-import { retainStandardPipelineMaterialLayout } from '../pbr-pipeline';
-import {
-  defaultMaterialFragmentEntry,
-  defaultMaterialVertexEntry,
-  positionOnlyMaterialBuffer,
-} from '../pipeline-builder';
-import { retainPipelinePrimitiveReflection } from '../reflection/primitive-bindings';
-import {
-  prepareTargetEnvironment,
-  type RenderTargetEnvironmentLease,
-} from '../targets/environment';
-import { deferredPostProcessEntry } from './deferred-post-process-entry';
-import { extendedLightingFallbackCandidate } from './extended-lighting-fallback';
-import {
-  buildFullscreenFeaturePipeline,
-  prewarmFullscreenFeatureModules,
-} from './fullscreen-feature-preparation';
-import { createLevelSourceAccess } from './level-source-access';
-import { materialFragmentEntry } from './material-fragment-entry';
-import {
-  type MaterialPipelineSelection,
-  materialLayoutProjections,
-  materialPipelineSelection,
-  runBuildMaterialShaderPipeline,
-  runBuildPipelineContext,
-  runGetMaterialShaderPipelineEntryFor,
-  runGetMaterialShaderPipelineFor,
-  runRememberMaterialUvSetCount,
-  runRequestedMaterialVariantSet,
-  runSelectMaterialPipelineSource,
-  runSelectStandardPbrFallback,
-  runSelectUnlitPreparedFallback,
-} from './material-pipeline-requests';
-import { prepareRenderFrame } from './render-frame';
-import { rendererConformanceHost } from './renderer-conformance';
-import { runDrawLifecycleError, runDrawReadinessError } from './renderer-draw-admission';
-import {
-  runCompileMaterialPipeline,
-  runDeliverFeatureSourceCompletion,
-  runDrawHealthError,
-  runDrawRequestError,
-  runDrawWorldError,
-  runMeshBodyPublished,
-  runRetirePreviousWaterFrames,
-} from './renderer-frame-operations';
-import { createTextureResidencyPreparer } from './texture-residency';
-import { createViewportHitRequests } from './viewport-hit-requests';
-import { prepareWaterFrameBindingCohorts as prepareWaterFrameBindingCohortsImpl } from './water-frame-cohorts';
-import {
-  createWaterFrameLayouts,
-  runDestroyWaterMaterialFrameEntry,
-  runSameWaterMeshDraw as sameWaterMeshDraw,
-  runWaterMaterialFrameTargetsMatch as waterMaterialFrameTargetsMatch,
-} from './water-frame-layouts';
-import { projectGpuPassTimingCapture } from './webgpu-renderer-pass-timing';
 // @forgeax/engine-render — WebGPU renderer lifecycle/frame interpreter.
 // Runtime selects the backend; structured RHI errors and browser isolation stay intact.
-
 import {
   AssetRegistry,
   adaptDynamicTextureDevice,
@@ -67,7 +7,6 @@ import {
 } from '@forgeax/engine-assets-runtime';
 import type { World } from '@forgeax/engine-ecs';
 import { createRenderReadLease, type RenderReadLease } from '@forgeax/engine-ecs/projection';
-import type { VertexLayoutProjection } from '@forgeax/engine-geometry';
 import type { ProfileFrameToken } from '@forgeax/engine-profiler';
 import type {
   BindGroupLayout,
@@ -75,6 +14,7 @@ import type {
   Result,
   RhiCanvasTarget,
   RhiDevice,
+  Sampler,
   ShaderModule,
   TextureView,
 } from '@forgeax/engine-rhi';
@@ -84,29 +24,76 @@ import {
   type MaterialShaderManifestEntry,
   type RegisteredMaterialShaderEntry,
   ShaderCatalog,
-  TONEMAP_PARAMS_LAYOUT,
 } from '@forgeax/engine-shader';
-import type {
-  MaterialRenderState,
-  PassKind,
-  PrimitiveTopology,
-  VertexAttributeMap,
-} from '@forgeax/engine-types';
-import { shaderSourceForDescriptor } from '@forgeax/engine-types';
+import { type MaterialRenderState, shaderSourceForDescriptor } from '@forgeax/engine-types';
+import { CloudAdoptionReceipts } from '../cloud/reconstruction/adoption-receipts';
 import { ProjectedDecalInvalidError } from '../decals/component';
+import { adoptBackendDevice, DeviceScope } from '../device/device-scope';
+import { GpuResidencyCache } from '../device/gpu-residency';
+import { createEngineMetrics } from '../engine-metrics';
+import { retainPipelineView } from '../environment/bindings';
+import { RecoverError, type RecoverFailure } from '../errors/recover';
+import {
+  CameraViewInvalidError,
+  FrameReceiptStaleError,
+  type RenderError,
+  RendererContractFailureError,
+  type RendererOperationCause,
+  RendererOperationError,
+  RenderFeatureCapabilityMissingError,
+  RenderFeatureStageFailedError,
+} from '../errors/render';
+import { withBuiltinRenderFeatures } from '../features/builtins';
+import { registerDepthOfFieldBuiltins } from '../features/depth-of-field/depth-of-field-assembly';
+import { editorAssistancePresentation } from '../features/editor-assistance/feature';
+import { createRenderFeatureHost } from '../features/host';
+import type { RenderFeature } from '../features/types';
+import {
+  type PostProcessShaderEntry,
+  postProcessShaderModuleLabel,
+} from '../fullscreen-post-process-pass';
+import { retainPipelineRasterWindow } from '../gpu-driven/raster-window-layout';
 import { InstanceProjectionStore } from '../instances';
+import { materialColorTarget } from '../material-render-state';
 import {
   isOutputColorSpace,
   OUTPUT_COLOR_SPACES,
   type OutputColorSpace,
 } from '../output-color-space';
+import { retainStandardPipelineMaterialLayout, SKIN_MATERIAL_SHADER_ID } from '../pbr-pipeline';
+import { createRenderProfileSelection } from '../pipeline/render-profile-selection';
+import { resolvePremultipliedForwardPipeline } from '../pipeline/standard-forward-output';
+import { standardPipeline } from '../pipeline/standard-pipeline';
+import { DEFAULT_STANDARD_PROFILE, type StandardProfile } from '../pipeline/standard-profile';
+import {
+  defaultMaterialFragmentEntry,
+  defaultMaterialVertexEntry,
+  type PipelineBuilderShaderModuleFactory,
+  positionOnlyMaterialBuffer,
+} from '../pipeline-builder';
+import { PipelineSpecError } from '../pipeline-spec';
 import { projectPointShadowInspection } from '../point-shadow-inspection';
+import {
+  createExtendedLightingState,
+  projectExtendedLightingInspection,
+  promoteExtendedLightingCandidate,
+} from '../prepare/extended-lighting/state';
 import { type PublishedRenderFrameInput, RenderPublicationError } from '../publication/contract';
 import { SurfaceDynamicInputReceiver } from '../publication/dynamic-input';
 import { captureMeshPipelinePreparation } from '../publication/mesh-pipeline-preparation';
 import { preparePublicationGeometry } from '../publication/prepare-geometry';
 import { type PreparedRenderPublication, RenderPublicationReceiver } from '../publication/receiver';
 import { candidateMaterialPipelineRequests } from '../record/candidate-pipeline-preparation';
+import type { FrameObservationOptions } from '../record/frame';
+import { finalizeRenderPassCpuIdentityCapture } from '../record/frame-targets';
+import type { GpuPassTimingError } from '../record/gpu-pass-timing/errors.js';
+import {
+  DEFAULT_GPU_PASS_TIMING_OPTIONS,
+  type GpuPassTimingObservation,
+  type GpuPassTimingSession,
+  prepareGpuPassTimingSession,
+} from '../record/gpu-pass-timing/index.js';
+import { GpuTimingCapture, type VolumeTimingObservation } from '../record/gpu-timing';
 import { activeRenderProfileSession } from '../record/profile-session';
 import {
   configureSurface,
@@ -116,10 +103,66 @@ import {
   runProfiledRenderPhase,
   selectSwapChainFormat,
 } from '../record/render-context';
-import { isFrameObservationDomain } from '../render-contract';
+import { createRenderKernelBridge } from '../record/render-kernel-bridge';
+import type { RecoveryPostProcessResources, RecoveryRootBundle } from '../recovery/types';
+import { retainPipelinePrimitiveReflection } from '../reflection/primitive-bindings';
+import {
+  type AtmosphereShaderSources,
+  type DepthPyramidShaderSources,
+  type DrawOptions,
+  type FrameObservationDomain,
+  type FrameReceipt,
+  FXAA_POST_PROCESS_ID,
+  type HealthSnapshot,
+  isFrameObservationDomain,
+  type RendererErrorListener,
+  type RendererLostListener,
+  type RendererOptions,
+  type RenderFrameInput,
+  type RenderInspection,
+  type RenderProfile,
+  type RenderResult,
+  type RenderWorldLease,
+  type SsrShaderSources,
+  type VolumetricFogShaderSources,
+} from '../render-contract';
+import {
+  attachGpuPassTimingSession,
+  createRendererState,
+  type PipelineState,
+  type RendererState,
+} from '../render-system';
+import { recordFailureError } from '../render-system-record-attempt';
+import { createGpuPassTimingObservationStore, observeGpuPassTimingDisabled } from '../renderer.js';
 import { registerRenderSourceSystems } from '../scene/source-systems';
+import { postSpawnResolveJoints } from '../scene-instances/post-spawn-resolve-joints';
 import { captureSurfaceDynamicInput, surfaceDynamicInputOf } from '../surface/frame-source';
+import type { RenderTarget } from '../targets/contracts';
+import {
+  prepareTargetEnvironment,
+  type RenderTargetEnvironmentLease,
+} from '../targets/environment';
 import { createTerrainReceiptOwner } from '../terrain/submitted.js';
+import {
+  observeViewFrame,
+  viewAutoExposure,
+  viewBarrelDistortion,
+  viewGraphGeneration,
+  viewGraphInfo,
+  viewGraphTarget,
+  viewMeshMaterialBindings,
+  viewRenderScene,
+  viewStandardLut,
+} from '../view-inspection';
+import {
+  defaultViewportOutputInspection,
+  isViewportOutputMode,
+  VIEWPORT_OUTPUT_MODES,
+  type ViewportOutputExtension,
+  type ViewportOutputInspection,
+  type ViewportOutputMode,
+  type ViewportOutputResolution,
+} from '../viewport-output-contract';
 import { prepareVolumePrograms } from '../volume/programs';
 import { isOwnedWaterMeshAdmissionUploadClosure } from '../water/mesh-source-admission';
 import {
@@ -139,128 +182,12 @@ import {
 } from '../world/render-world';
 import { retireAfterSubmission } from '../world/submission-systems';
 import { installSurfaceUi, RenderSurfaceUiInput, type SurfaceUiInput } from '../world/surface-ui';
+import { viewOwnerOf } from '../world/view-settlement';
+import type { RhiBackendPack } from './backend-contract';
+import { getOrInit } from './bgl-helpers';
+import type { RendererHostBundlerOptions } from './bundler-contract';
 import { createCameraViews } from './camera-views';
 import { inspectDeviceCapabilities } from './device-feature-admission';
-import { drainFramePreparation, type FramePreparation } from './frame-recording';
-import { createMaterialLayoutCache } from './material/layout-cache';
-import {
-  materialPipelineRequestCompletion,
-  materialPipelineRequestPending,
-} from './material/pipeline-preparation-readiness';
-import type {
-  MaterialPipelineRequestCache,
-  PendingMaterialPipelineRequest,
-} from './material/pipeline-request-cache';
-import {
-  type PreparedRenderPipelineOwner,
-  preparedRenderPipelineOwner,
-} from './material/prepared-pipeline-owner';
-import { resolveFeatureShaderSource } from './material-shader-policy';
-import { recoveryMaterialShaders } from './material-shader-prewarm';
-import {
-  createPublishedMeshResidencyHost,
-  inspectPublishedMeshResidency,
-  reservePublishedMeshTransfer,
-} from './published-mesh-residency';
-import { captureShadowWorkload } from './shadow-workload';
-import { createUiCompositor } from './ui-compositor';
-
-export type { MaterialShaderManifestEntry } from '@forgeax/engine-shader';
-
-import { adoptBackendDevice, DeviceScope } from '../device/device-scope';
-import { GpuResidencyCache } from '../device/gpu-residency';
-import { createEngineMetrics } from '../engine-metrics';
-import { RecoverError, type RecoverFailure } from '../errors/recover';
-import {
-  CameraViewInvalidError,
-  FrameReceiptStaleError,
-  type RenderError,
-  RendererContractFailureError,
-  type RendererOperationCause,
-  RendererOperationError,
-  RenderFeatureCapabilityMissingError,
-  RenderFeatureStageFailedError,
-} from '../errors/render';
-import { withBuiltinRenderFeatures } from '../features/builtins';
-import { registerDepthOfFieldBuiltins } from '../features/depth-of-field/depth-of-field-assembly';
-import { createRenderFeatureHost } from '../features/host';
-import type { RenderFeature, RenderFeatureShaderModuleMode } from '../features/types';
-import {
-  type PostProcessShaderEntry,
-  postProcessShaderModuleLabel,
-} from '../fullscreen-post-process-pass';
-import { SKIN_MATERIAL_SHADER_ID } from '../pbr-pipeline';
-import { createRenderProfileSelection } from '../pipeline/render-profile-selection';
-import { registerSingleLayerMediumBuiltins } from '../pipeline/single-layer-medium-passes';
-import { standardPipeline } from '../pipeline/standard-pipeline';
-import { DEFAULT_STANDARD_PROFILE } from '../pipeline/standard-profile';
-import { type PipelineSpec, PipelineSpecError } from '../pipeline-spec';
-import {
-  createExtendedLightingState,
-  projectExtendedLightingInspection,
-  promoteExtendedLightingCandidate,
-} from '../prepare/extended-lighting/state';
-import type { FrameObservationOptions } from '../record/frame';
-import { finalizeRenderPassCpuIdentityCapture } from '../record/frame-targets';
-import type { GpuPassTimingError } from '../record/gpu-pass-timing/errors.js';
-import {
-  DEFAULT_GPU_PASS_TIMING_OPTIONS,
-  type GpuPassTimingCapture,
-  type GpuPassTimingObservation,
-  type GpuPassTimingSession,
-  prepareGpuPassTimingSession,
-} from '../record/gpu-pass-timing/index.js';
-import { GpuTimingCapture, type VolumeTimingObservation } from '../record/gpu-timing';
-import type { RecoveryPostProcessResources, RecoveryRootBundle } from '../recovery/types';
-import type {
-  AtmosphereShaderSources,
-  DepthPyramidShaderSources,
-  DrawOptions,
-  FrameObservationDomain,
-  FrameReceipt,
-  HealthSnapshot,
-  RendererErrorListener,
-  RendererLostListener,
-  RendererOptions,
-  RenderFrameInput,
-  RenderInspection,
-  RenderProfile,
-  RenderResult,
-  RenderWorldLease,
-  SsrShaderSources,
-  VolumetricFogShaderSources,
-} from '../render-contract';
-import {
-  STANDARD_OUTPUT_GLARE_FEATURE_ID,
-  STANDARD_OUTPUT_SMAA_FEATURE_ID,
-  STANDARD_OUTPUT_TRANSFORM_FEATURE_ID,
-  STANDARD_OUTPUT_V2_FEATURE_ID,
-} from '../render-contract';
-import {
-  attachGpuPassTimingSession,
-  createRendererState,
-  type PipelineState,
-  type RendererState,
-} from '../render-system';
-import { recordFailureError } from '../render-system-record-attempt';
-import { createGpuPassTimingObservationStore, observeGpuPassTimingDisabled } from '../renderer.js';
-import { postSpawnResolveJoints } from '../scene-instances/post-spawn-resolve-joints';
-import type { RenderTarget } from '../targets/contracts';
-import {
-  observeViewFrame,
-  viewAutoExposure,
-  viewBarrelDistortion,
-  viewGraphGeneration,
-  viewGraphInfo,
-  viewMeshMaterialBindings,
-  viewRenderScene,
-  viewStandardLut,
-} from '../view-inspection';
-import { viewOwnerOf } from '../world/view-settlement';
-import { registerAnalyticFogPostProcess } from './analytic-fog-registration';
-import type { RhiBackendPack } from './backend-contract';
-import { inspectBarrelDistortion } from './barrel-distortion-inspection';
-import type { RendererHostBundlerOptions } from './bundler-contract';
 import {
   captureDrawOwnerProfileFrame,
   type DrawRequest,
@@ -272,26 +199,52 @@ import {
 } from './draw-frame-input';
 import { captureMaterialDraws } from './draw-observation';
 import { createRendererDynamicGeometryController } from './dynamic-geometry-host';
+import { extendedLightingFallbackCandidate } from './extended-lighting-fallback';
 import { createExternalTextureHost } from './external-texture-host';
-import { registerFxaaPostProcess } from './fxaa-registration';
+import { drainFramePreparation, type FramePreparation } from './frame-recording';
 import type { RendererAssemblyImplementation } from './host-contract';
+import { createLevelSourceAccess } from './level-source-access';
 import type { LodObservationCaptureValidity } from './lod-observation';
+import { createMaterialLayoutCache } from './material/layout-cache';
 import {
   hasPackedTangentFrame,
   resolveCompiledMaterialGroup2Contract,
   resolveMaterialPipelineVertexEntry,
   resolveRendererMaterialShaderArtifact,
 } from './material/pipeline-helpers';
+import type {
+  MaterialPipelineRequestCache,
+  PendingMaterialPipelineRequest,
+} from './material/pipeline-request-cache';
+import {
+  type PreparedRenderPipelineOwner,
+  preparedRenderPipelineOwner,
+} from './material/prepared-pipeline-owner';
+import { materialFragmentEntry } from './material-fragment-entry';
+import {
+  createMaterialPipelineBuilder,
+  type MaterialPipelineCompiler,
+  type MaterialPipelineSelection,
+  materialLayoutProjections,
+  materialPipelineSelection,
+  runBuildPipelineContext,
+  runGetMaterialShaderPipelineEntryFor,
+} from './material-pipeline-requests';
 import {
   invokeDeviceCreateShaderModule,
-  type LayoutKind,
   makeShaderDeviceAdapter,
   prepareMaterialShaders,
   resolveCachedMaterialShaderVariant,
+  resolveFeatureShaderSource,
   type ShaderDeviceAdapterInternal,
   viewAndSceneDepthLayoutEntries,
 } from './material-shader-policy';
-import { registerMotionBlurPostProcess } from './motion-blur-registration';
+import { recoveryMaterialShaders } from './material-shader-prewarm';
+import {
+  createPublishedMeshResidencyHost,
+  inspectPublishedMeshResidency,
+  reservePublishedMeshTransfer,
+} from './published-mesh-residency';
 import {
   createRecoveryFailureLocation,
   type RecoveryFailureLocation,
@@ -309,11 +262,24 @@ import {
 } from './recovery/renderer-recover';
 import {
   collectRequiredFullscreenPostProcesses,
+  registerAnalyticFogPostProcess,
+  registerFxaaPostProcess,
+  registerStandardOutputPrograms,
   registerStandardPostProcessBuiltins,
+  registerTemporalPrograms,
 } from './render-feature-post-processes';
+import { prepareRenderFrame } from './render-frame';
 import { createRenderTargetHost } from './render-target-host';
 import { freezeRenderProfile, structuredRendererCause } from './renderer-facade';
 import { projectRendererFeatureInspection } from './renderer-feature-inspection';
+import {
+  runCompileMaterialPipeline,
+  runDeliverFeatureSourceCompletion,
+  runDrawHealthError,
+  runDrawRequestError,
+  runDrawWorldError,
+  runMeshBodyPublished,
+} from './renderer-frame-operations';
 import {
   type ContinuationTerminator,
   completeFrameFailure,
@@ -348,10 +314,22 @@ import {
   createSingleFlight,
   type RecoveryPhase,
 } from './renderer-lifecycle';
-
-export type { RecoveryFailureLocation } from './recovery/failure-location';
-
 import { ADMIT_EVERY_VARIANT } from './shader-prewarm-policy';
+import { captureShadowWorkload } from './shadow-workload';
+import { createTextureResidencyPreparer } from './texture-residency';
+import { createUiCompositor } from './ui-compositor';
+import { createViewportHitRequests } from './viewport-hit-requests';
+import {
+  destroyWaterMaterialFrameEntry,
+  prepareWaterFrameBindingCohorts,
+  retirePreviousWaterFrames,
+  type WaterMaterialFrameEntry,
+} from './water-frame-cohorts';
+import {
+  createWaterFrameLayouts,
+  runSameWaterMeshDraw as sameWaterMeshDraw,
+  runWaterMaterialFrameTargetsMatch as waterMaterialFrameTargetsMatch,
+} from './water-frame-layouts';
 import {
   buildReadyWebGPU,
   prepareBackgroundPipelineLibrary,
@@ -362,7 +340,7 @@ import {
   tryCreateRendererFromBackend as tryCreateRendererFromBackendBootstrap,
   type WebGPURendererInternals,
 } from './webgpu-renderer-bootstrap';
-import type { MaterialPipelineSource, WebGPUOutcome } from './webgpu-renderer-contract';
+import type { WebGPUOutcome } from './webgpu-renderer-contract';
 import {
   createRendererReceiptObservers,
   projectReceiptColorObservations,
@@ -373,8 +351,67 @@ import {
   createRendererObservationCaptureOwner,
   submittedFramePresentation,
 } from './webgpu-renderer-observation-owner';
+import { projectGpuPassTimingCapture } from './webgpu-renderer-pass-timing';
+import { CLIP_POSITION_COLOR_VERTEX_BUFFERS } from './webgpu-vertex-layouts';
 
-export * from './webgpu-renderer-exports';
+export type { MaterialShaderManifestEntry } from '@forgeax/engine-shader';
+export type { BundlerOptions } from './bundler-contract';
+export type {
+  LayoutKind,
+  MaterialShaderBindingContract,
+  MaterialShaderVertexInputContract,
+} from './material-shader-policy';
+export {
+  allowsUnlitPreparedFallback,
+  isSharedMaterialUserRegionCompatible,
+  normalizeMaterialShaderVariantSet,
+  requiresPreparedMaterialShader,
+  resolveMaterialShaderBackendArtifactKey,
+  resolveMaterialShaderBindingContract,
+  resolveMaterialShaderUvSetCount,
+  resolveMaterialShaderVariantSet,
+  resolveMaterialShaderVertexInputContract,
+  selectNoColorPbrVariant,
+  selectPipelineLayoutForVariant,
+  stripCloudShadowBindingsForLowLimit,
+} from './material-shader-policy';
+export {
+  createMeshSsboGrowController,
+  deriveStorageBufferCeiling,
+  INITIAL_MESH_SSBO_SLOT_COUNT,
+  requireMeshSsboBuffer,
+} from './mesh-ssbo-grow';
+export type { RecoveryFailureLocation } from './recovery/failure-location';
+export { exposeRenderer } from './renderer-facade';
+export {
+  selectGpuDrivenSceneIndexVariant,
+  selectHdrpPbrPrewarmVariants,
+  selectProbePrewarmVariants,
+  selectSkinPrewarmVariants,
+  selectStandardPbrTransmissionPrewarmVariants,
+} from './shader-prewarm-policy';
+export { disposeObservationCaptureSet } from './webgpu-renderer-observation';
+
+function forwardInternalsProps<T extends object>(
+  target: Partial<T>,
+  source: Record<string, unknown>,
+  readonlyKeys: readonly (keyof T & string)[],
+  readwriteKeys: readonly (keyof T & string)[],
+): T {
+  const descriptors: PropertyDescriptorMap = {};
+  for (const key of readonlyKeys)
+    descriptors[key] = { enumerable: true, configurable: true, get: () => source[key] };
+  for (const key of readwriteKeys)
+    descriptors[key] = {
+      enumerable: true,
+      configurable: true,
+      get: () => source[key],
+      set: (value: unknown) => {
+        source[key] = value;
+      },
+    };
+  return Object.defineProperties(target, descriptors) as T;
+}
 
 /** Bundler injection and construction from the selected backend pack. */
 export async function tryCreateRendererFromBackend(
@@ -384,6 +421,12 @@ export async function tryCreateRendererFromBackend(
   bundler: RendererHostBundlerOptions | undefined,
 ): Promise<WebGPUOutcome> {
   return tryCreateRendererFromBackendBootstrap(canvas, options, pack, bundler, makeWebGPURenderer);
+}
+
+function isDirectOutputOption(
+  profile: { readonly renderPath?: string; readonly directOutput?: boolean } | undefined,
+): boolean {
+  return profile?.renderPath !== 'deferred' && profile?.directOutput === true;
 }
 
 async function makeWebGPURenderer(
@@ -433,10 +476,8 @@ async function makeWebGPURenderer(
       internals.healthRegistry.getLastSnapshot().reason === 'alive',
   );
   const featureHostResult = createRenderFeatureHost(
-    withBuiltinRenderFeatures(
-      internals.options?.features ?? [],
-      internals.device.caps,
-      (frame, view, adoption) => cloudAdoption.record(frame, view, adoption),
+    withBuiltinRenderFeatures(internals.options?.features ?? [], (frame, view, adoption) =>
+      cloudAdoption.record(frame, view, adoption),
     ),
     renderWorld,
     internals.errorRegistry.fire.bind(internals.errorRegistry),
@@ -581,11 +622,12 @@ async function makeWebGPURenderer(
     sharedShaderModuleAdapter: null,
     sharedImmediateShaderModuleAdapter: null,
   };
-  let candidateShaderState: RendererShaderState | undefined;
+  const currentShaderState = (): RendererShaderState =>
+    candidateBuildState?.shaderState ?? activeShaderState;
   const getShaderModuleAdapter = (
     mode: 'validated' | 'immediate' = 'validated',
   ): ShaderDeviceAdapterInternal => {
-    const state = candidateShaderState ?? activeShaderState;
+    const state = currentShaderState();
     const slot =
       mode === 'validated' ? 'sharedShaderModuleAdapter' : 'sharedImmediateShaderModuleAdapter';
     let adapter = state[slot];
@@ -607,53 +649,36 @@ async function makeWebGPURenderer(
     }
     return adapter;
   };
-  // RenderSystem retains this factory across recovery. Module requests select
-  // the current adapter synchronously; volume preparation resolves all modules
-  // before its first await and shares this exact factory with live recording.
-  const peekShaderModule = (
-    descriptor: Parameters<ShaderDeviceAdapterInternal['createShaderModule']>[0],
-    mode: 'validated' | 'immediate',
-  ) => {
-    if (descriptor.label === undefined) return undefined;
-    const state = candidateShaderState ?? activeShaderState;
-    const adapter =
-      mode === 'validated'
-        ? state.sharedShaderModuleAdapter
-        : state.sharedImmediateShaderModuleAdapter;
-    return adapter?.completedModule(
-      descriptor.label,
-      shaderSourceForDescriptor(descriptor) ?? descriptor.code,
-    );
+  const createShaderModuleFactory = (mode: 'validated' | 'immediate') => {
+    const slot =
+      mode === 'validated' ? 'sharedShaderModuleAdapter' : 'sharedImmediateShaderModuleAdapter';
+    return {
+      createShaderModule: (
+        descriptor: Parameters<ShaderDeviceAdapterInternal['createShaderModule']>[0],
+      ) => getShaderModuleAdapter(mode).createShaderModule(descriptor),
+      isPending: (error: Parameters<ShaderDeviceAdapterInternal['isPending']>[0]) =>
+        getShaderModuleAdapter(mode).isPending(error),
+      peekShaderModule: (
+        descriptor: Parameters<ShaderDeviceAdapterInternal['createShaderModule']>[0],
+      ) =>
+        descriptor.label === undefined
+          ? undefined
+          : currentShaderState()[slot]?.completedModule(
+              descriptor.label,
+              shaderSourceForDescriptor(descriptor) ?? descriptor.code,
+            ),
+      pendingShaderModuleCompletion: (signal: RhiError) =>
+        currentShaderState()[slot]?.pendingCompletion(signal),
+    };
   };
-  const renderShaderModuleFactory = {
-    createShaderModule: (
-      descriptor: Parameters<ShaderDeviceAdapterInternal['createShaderModule']>[0],
-    ) => getShaderModuleAdapter().createShaderModule(descriptor),
-    isPending: (error: Parameters<ShaderDeviceAdapterInternal['isPending']>[0]) =>
-      getShaderModuleAdapter().isPending(error),
-    peekShaderModule: (
-      descriptor: Parameters<ShaderDeviceAdapterInternal['createShaderModule']>[0],
-    ) => peekShaderModule(descriptor, 'validated'),
-    pendingShaderModuleCompletion: (signal: RhiError) =>
-      (candidateShaderState ?? activeShaderState).sharedShaderModuleAdapter?.pendingCompletion(
-        signal,
-      ),
-  };
+  const renderShaderModuleFactory = createShaderModuleFactory('validated');
+  const immediateShaderModuleFactory = createShaderModuleFactory('immediate');
   const featureShaderScopes = new WeakMap<RenderFeature<unknown>, DeviceScope>();
   const getShader = (): ShaderCatalog => {
-    const state = candidateShaderState ?? activeShaderState;
+    const state = currentShaderState();
     if (state.shaderInstance === null) {
       const activeCatalog =
         activeShaderState.shaderInstance ?? internals.bundler?.admittedShaderCatalog;
-      // Reuse validated manifest CPU rows; candidate preparation selects variants.
-      // feat-20260608-create-app-param-surface-trim / M2 / D-2 q5-A:
-      // shaderManifestUrl moved to BundlerOptions (third arg). The fallback
-      // literal '/shaders/manifest.json' stays here so the LO 1.1
-      // hello-window zero-config takeoff path keeps working without an
-      // bundler injection. The 'shaderManifestUrl' in (...) check preserves
-      // the zero-entry opt-in: explicitly passing
-      // `bundler: { shaderManifestUrl: undefined }` retains the
-      // old "no manifest fetched" mode used by tests / camera-only worlds.
       state.shaderInstance =
         activeCatalog !== undefined
           ? activeCatalog.forkForDevice(getShaderModuleAdapter())
@@ -686,21 +711,15 @@ async function makeWebGPURenderer(
       ? {}
       : { limits: { maxBytes: internals.options.assetBudgetBytes } }),
   });
-  // feat-20260601-device/gpu-residency-extraction M1: the GPU residency layer
-  // lives in a standalone store; `assets` keeps the CPU POD registry only.
   let gpuStore = new GpuResidencyCache(internals.options?.tasks, {
     textureMipSkip: internals.options?.textureMipSkip,
   });
-  // feat-20260623-world-space-video-asset M4 / w16 (D-3): transient per-frame
-  // video texture store, fully independent of gpuStore (AC-08). Configured with
-  // the device alongside gpuStore below; threaded into the record stage via the
-  // RenderSystemRuntime so a `videoTextureFields` material field uploads its
-  // frame here instead of entering the static ensureResident cache.
   let dynamicTextureStore = new DynamicTextureStore();
   const targetEnvironments = new Set<RenderTargetEnvironmentLease>();
   const releaseTargetEnvironments = () => {
     for (const environment of targetEnvironments) environment.release();
   };
+  let hasFramebufferSnapshotTarget = false;
   const renderTargetHost = createRenderTargetHost({
     onError: (error) => internals.errorRegistry.fire(error),
     rendererId: Symbol('renderer'),
@@ -735,15 +754,8 @@ async function makeWebGPURenderer(
                 ? renderInternals.getMaterialShaderArtifact
                 : undefined,
             ),
-          renderWorld,
           internals.options.dynamicGeometryMeshBudgetBytes,
         );
-  // feat-20260527-sprite-nineslice M4 / w16 (D-5): detached host-owned
-  // EngineMetrics counter reaches the record stage via `RenderSystemRuntime.metrics`.
-  // (`nineslice.scale-too-small`, `nineslice.tile-needs-repeat-sampler`) bump
-  // counters through the owning service (charter P3 machine-readable signals
-  // over a per-frame console.warn flood). Each renderer assembly owns its own
-  // counter Map (D-5 candidate 1 isolation); Renderer does not expose it.
   const metrics = createEngineMetrics();
   let extendedLightingState = createExtendedLightingState(activeDeviceScope.generation);
   const gpuPassTimingOptions = internals.options?.gpuPassTiming;
@@ -785,32 +797,13 @@ async function makeWebGPURenderer(
   ({ gpuPassTimingSession, gpuPassTimingUnavailable } = prepareGpuPassTimingState(
     internals.device,
   ));
-  // feat-20260629 M4: per-material-shader UV set count from naga vertex
-  // @location reflection. Populated during prepareMaterialShaders from
-  // MaterialShaderManifestEntry.uvSetCount. Read by getMaterialShaderPipeline
-  // to auto-fill shaderUvSetCount for clamp-to-last alias.
   let materialShaderUvSetCounts = new Map<string, number>();
-  // feat-20260527-sprite-nineslice M4 / w18 prep (D-9): hand the same
-  // EngineMetrics instance to AssetRegistry so register-time soft-warns
-  // (sliceMode=1 + sampler.addressMode !== 'repeat') bump
-  // 'nineslice.tile-needs-repeat-sampler' on the SAME counter the runtime
-  // reads.
   assets.setMetrics(metrics);
-  // feat-20260707 M5 / w33 (D-11 + D-8): project the RhiCaps three-way
-  // compression triple into the codec-facing `TranscodeCaps` and wire it into
-  // the registry so the texture / equirect Basis arms can pick a transcode
-  // target. One-line projection; the loader stays a pure consumer of declared ctx input (Pipeline Isolation).
   assets.setTranscodeCaps({
     bc: internals.device.caps.textureCompressionBc,
     etc2: internals.device.caps.textureCompressionEtc2,
     astc: internals.device.caps.textureCompressionAstc,
   });
-  // M1 (bug-20260601-hello-tonemap-material-register D-1/D-2): prepare
-  // engine-shipped material shaders (cap gate + manifest load + registration)
-  // so they are available in ShaderCatalog before `register<MaterialAsset>`.
-  // Failures throw structured RhiError / ShaderError through `createRenderer`.
-  // Graphics/UI boot has no dependency on the game shader manifest. The same
-  // surface, device and frame transaction remain active during scene loading.
   const uiFormats = selectSwapChainFormat(
     internals.device.caps.storageBuffer,
     (internals.device as unknown as { readonly surfaceViewFormats?: boolean }).surfaceViewFormats ??
@@ -852,6 +845,8 @@ async function makeWebGPURenderer(
       uiFormats.storage,
       uiFormats.view,
       internals.outputColorSpace.requested,
+      internals.outputColorSpace.alphaMode,
+      isDirectOutputOption(internals.options?.standardProfile),
     );
     if (!configured.ok) {
       ui.owner.dispose();
@@ -859,34 +854,11 @@ async function makeWebGPURenderer(
     }
     internals.outputColorSpace.report = configured.value;
   }
-  // MaterialAsset per-slot texCoord: the built-in standard PBR + skin shaders
-  // unconditionally declare all eight supported UV sets so they can honor
-  // per-slot coordinate selection. Their vertex layout must therefore always
-  // carry the declared UV slots or CreateRenderPipeline rejects the module.
-  // in VertexState"). `materialShaderUvSetCounts` is the SSOT both PSO paths read
-  // (runBuildPipelineContext + getMaterialShaderPipeline) to drive the clamp-to-last
-  // alias; naga reflection can be stale for engine-shipped modules, so the
-  // count is asserted explicitly. Missing mesh sets are clamp-to-last aliases.
   const packShaderFactory = internals.pack.createShaderModule;
   gpuStore.configureGpuDevice(internals.device, packShaderFactory, internals.device.caps);
-  gpuStore.configureIblDevice(
-    internals.device,
-    internals.pack.createShaderModule === undefined
-      ? undefined
-      : (
-          (createShaderModule) => (device, descriptor) =>
-            createShaderModule(device, descriptor)
-        )(internals.pack.createShaderModule),
-  );
+  gpuStore.configureIblDevice(internals.device, packShaderFactory);
   gpuStore.bindDeviceScope(activeDeviceScope);
-  // feat-20260623-world-space-video-asset M4 / w16 (D-3): wire the same device
-  // into the transient video texture store (createTexture / createTextureView /
-  // destroyTexture / queue.copyExternalImageToTexture all live on RhiDevice).
   dynamicTextureStore.configureGpuDevice(adaptDynamicTextureDevice(internals.device));
-  // D-S3: Renderer.initialization three-step strict-serial Promise. Kicked off
-  // synchronously here so `await renderer.initialization` is the AI-user-facing
-  // barrier; failure is structured and goes through Promise reject (no
-  // throw, no silent skip — charter proposition 4 explicit failure).
   let pipelineState: PipelineState | null = null;
   const generationPublication: GenerationPublication<RendererGeneration | undefined> = {
     current: undefined,
@@ -926,32 +898,19 @@ async function makeWebGPURenderer(
   // remains shared across the renderer's recovery candidates.
   const materialShaderVariantResolutionCache =
     activePipelineCacheState.materialShaderVariantResolutionCache;
-  let candidatePipelineCacheState: RendererPipelineCacheState | undefined;
-  let candidateMaterialShaderUvSetCounts: Map<string, number> | undefined;
   let emptyPostProcessBgl: BindGroupLayout | null = null;
-  let candidateEmptyPostProcessBgl: BindGroupLayout | null | undefined;
   const currentPipelineCacheState = (): RendererPipelineCacheState =>
-    candidatePipelineCacheState ?? activePipelineCacheState;
+    candidateBuildState?.pipelineCacheState ?? activePipelineCacheState;
   const currentPipelineState = (): PipelineState | null =>
     candidateBuildState === undefined ? pipelineState : candidateBuildState.pipelineState;
   const currentBuildDevice = (): RhiDevice => candidateBuildState?.device ?? internals.device;
   const currentMaterialShaderUvSetCounts = (): Map<string, number> =>
-    candidateMaterialShaderUvSetCounts ?? materialShaderUvSetCounts;
+    candidateBuildState?.materialShaderUvSetCounts ?? materialShaderUvSetCounts;
   const currentEmptyPostProcessBgl = (): BindGroupLayout | null =>
-    candidateEmptyPostProcessBgl === undefined ? emptyPostProcessBgl : candidateEmptyPostProcessBgl;
-  const {
-    getMaterialShaderBindingContract,
-    getOrBuildPreparedStoragePipelineLayout,
-    getOrBuildGroup0MaterialLayout,
-    getOrBuildViewOnlyMaterialPipelineLayout,
-    getOrBuildViewAndSceneDepthMaterialPipelineLayout,
-    getOrBuildGroup0ResourceLayout,
-    getOrBuildPreparedMaterialPipelineLayout,
-    getOrBuildPerShaderMaterialLayout,
-    getParamSchema,
-    getMaterialBindGroupLayout,
-    lookupMaterialBindGroupLayout,
-  } = createMaterialLayoutCache({
+    candidateBuildState === undefined
+      ? emptyPostProcessBgl
+      : candidateBuildState.emptyPostProcessBgl;
+  const materialLayouts = createMaterialLayoutCache({
     currentPipelineCacheState,
     currentPipelineState,
     currentBuildDevice,
@@ -960,6 +919,13 @@ async function makeWebGPURenderer(
       viewAndSceneDepthLayoutEntries(currentPipelineState()?.atmosphereAvailable === true),
     reportError: (error) => internals.errorRegistry.fire(error),
   });
+  const {
+    getMaterialShaderBindingContract,
+    getOrBuildPreparedStoragePipelineLayout,
+    getParamSchema,
+    getMaterialBindGroupLayout,
+    lookupMaterialBindGroupLayout,
+  } = materialLayouts;
   const resolveCachedMaterialShaderVariantSet = (
     requestedVariantSet: string | undefined,
     manifestEntry: MaterialShaderManifestEntry | undefined,
@@ -986,6 +952,23 @@ async function makeWebGPURenderer(
   const drewWithModule = (label: string): boolean =>
     activeShaderState.sharedShaderModuleAdapter?.hasModule(label) === true ||
     activeShaderState.sharedImmediateShaderModuleAdapter?.hasModule(label) === true;
+  const volumePreparation = createDeferredVolumePreparation({
+    device: () => internals.device,
+    isCurrent: (scope) =>
+      !disposed &&
+      scope.isAlive() &&
+      scope === activeDeviceScope &&
+      candidateBuildState === undefined &&
+      internals.healthRegistry.getLastSnapshot().reason === 'alive',
+    shaderModuleFactory: (dev) =>
+      dev.caps.backendKind === 'webgpu' ? immediateShaderModuleFactory : renderShaderModuleFactory,
+    compositeFormat: (dev) =>
+      (internals.options?.standardProfile ?? DEFAULT_STANDARD_PROFILE).renderPath === 'forward' &&
+      dev.caps.rg11b10ufloatRenderable &&
+      internals.outputColorSpace.alphaMode === 'opaque'
+        ? 'rg11b10ufloat'
+        : 'rgba16float',
+  });
   const buildPipeline = async (
     scope: DeviceScope = activeDeviceScope,
     device: RhiDevice = currentBuildDevice(),
@@ -999,11 +982,10 @@ async function makeWebGPURenderer(
     const buildIsCurrent = () => scope.isAlive() && candidateBuildState === buildState;
     const ensureBuildAlive = () => {
       if (!buildIsCurrent())
-        throw new RhiError({
-          code: 'rhi-not-available',
-          expected: 'pipeline preparation keeps its device generation',
-          hint: 'discard the retired preparation and retry on the current Renderer',
-        });
+        throw RhiError.unavailable(
+          'pipeline preparation keeps its device generation',
+          'discard the retired preparation and retry on the current Renderer',
+        );
     };
     if (internals.options?.pipelineLibrary !== undefined)
       await prepareDevicePipelineLibrary(
@@ -1042,7 +1024,8 @@ async function makeWebGPURenderer(
         }
       },
       (label, module, source) => {
-        ensureBuildAlive();
+        // Native passes may first publish a module after this generation is installed.
+        if (scope !== activeDeviceScope || !scope.isAlive()) ensureBuildAlive();
         seededModules.set(label, module);
         shaderAdapter.seedModule(label, module, source);
         immediateAdapter.seedModule(label, module, source);
@@ -1054,33 +1037,10 @@ async function makeWebGPURenderer(
         }
         materialShaderPipelineSelections.set(pso as object, { contract: group2Contract });
       },
-      (source: string, nativeSource?: () => string) => {
+      (source: () => string, nativeSource?: () => string) => {
         ensureBuildAlive();
         if (buildState !== undefined || tonemapRegistered) return;
-        const params = {
-          byteSize: TONEMAP_PARAMS_LAYOUT.byteSize,
-          defaultValue: new Uint8Array(TONEMAP_PARAMS_LAYOUT.byteSize),
-        };
-        renderSystem.registerBuiltinPostProcess(STANDARD_OUTPUT_TRANSFORM_FEATURE_ID, {
-          source,
-          params,
-          reads: ['hdrColor'],
-        });
-        renderSystem.registerBuiltinPostProcess(STANDARD_OUTPUT_GLARE_FEATURE_ID, {
-          source,
-          params,
-          reads: ['hdrColor', 'glare'],
-        });
-        renderSystem.registerBuiltinPostProcess(STANDARD_OUTPUT_SMAA_FEATURE_ID, {
-          source,
-          params,
-          reads: ['hdrColor', 'smaa-weights'],
-        });
-        if (nativeSource !== undefined)
-          renderSystem.registerBuiltinPostProcess(
-            STANDARD_OUTPUT_V2_FEATURE_ID,
-            deferredPostProcessEntry({}, nativeSource),
-          );
+        registerStandardOutputPrograms(renderSystem, source, nativeSource);
         tonemapRegistered = true;
       },
       (source: string) => {
@@ -1094,26 +1054,7 @@ async function makeWebGPURenderer(
       (entries: { readonly motionBlur?: () => string; readonly taaResolve?: () => string }) => {
         ensureBuildAlive();
         if (buildState !== undefined || temporalPostProcessesRegistered) return;
-        if (entries.motionBlur !== undefined) {
-          registerMotionBlurPostProcess(renderSystem, entries.motionBlur);
-        }
-        if (entries.taaResolve !== undefined) {
-          renderSystem.registerBuiltinPostProcess(
-            'forgeax.taa-resolve',
-            deferredPostProcessEntry(
-              {
-                params: { byteSize: 16, defaultValue: new Uint8Array(16) },
-                reads: [
-                  'scene-color',
-                  'scene-temporal',
-                  'taa-history-color',
-                  'taa-history-temporal',
-                ],
-              },
-              entries.taaResolve,
-            ),
-          );
-        }
+        registerTemporalPrograms(renderSystem, entries);
         temporalPostProcessesRegistered = true;
       },
       (entries: {
@@ -1125,20 +1066,17 @@ async function makeWebGPURenderer(
         registerDepthOfFieldBuiltins(renderSystem, entries);
         depthOfFieldRegistered = true;
       },
-      async (sources: VolumetricFogShaderSources) => {
-        ensureBuildAlive();
-        await prepareVolumePrograms(
-          {
-            device,
-            deviceScope: scope,
-            shaderModuleFactory: renderShaderModuleFactory,
-            isCurrent: buildIsCurrent,
-          },
+      async (sources: VolumetricFogShaderSources, preparePipelines: boolean) => {
+        const restorePreparedPrograms =
+          buildState !== undefined && volumePreparation.sources(activeDeviceScope) !== undefined;
+        await volumePreparation.installFromBuild(
+          scope,
+          device,
           sources,
-          HDR_COLOR_ATTACHMENT_FORMAT,
+          preparePipelines || restorePreparedPrograms,
+          buildIsCurrent,
+          ensureBuildAlive,
         );
-        ensureBuildAlive();
-        internals.volumetricFogShaders = sources;
       },
       (sources: SsrShaderSources | undefined, pyramid: DepthPyramidShaderSources) => {
         ensureBuildAlive();
@@ -1239,44 +1177,16 @@ async function makeWebGPURenderer(
         return err(rendererInitializationError(e));
       },
     );
-  const waterMaterialFrameEntries = new Map<
-    object,
-    Parameters<typeof prepareWaterFrameBindingCohortsImpl>[12]
-  >();
-  const waterMaterialFrameSamplers = new WeakMap<object, import('@forgeax/engine-rhi').Sampler>();
+  const waterMaterialFrameEntries = new Map<object, Map<string, WaterMaterialFrameEntry>>();
+  const waterMaterialFrameSamplers = new WeakMap<object, Sampler>();
   const waterInfoFeature = (): object | undefined =>
     internals.featureHost?.features.find(
       (feature) => feature.identity === WATER_INFO_FEATURE_IDENTITY,
     );
-  const waterMaterialBuffers = (
-    bindings: import('../water/wave-material').WaterMaterialFrameGpuBuffers,
-  ) => [
-    bindings.bodyDataBuffer,
-    bindings.waveDataBuffer,
-    bindings.drawDataBuffer,
-    bindings.waterInfoDescriptorBuffer,
-    bindings.waterMeshInstanceBuffer,
-    bindings.bakedDescriptorBuffer,
-    bindings.bakedSamplesBuffer,
-  ];
-  const destroyWaterMaterialFrameEntry = (
-    device: RhiDevice,
-    entry: {
-      lifetime: 'active' | 'retiring' | 'destroyed';
-      readonly deviceGeneration: number;
-      readonly bindings: ReadonlyMap<
-        string,
-        import('../water/wave-material').WaterMaterialFrameBindings
-      >;
-      readonly retiredBuffers: readonly (readonly import('@forgeax/engine-rhi').Buffer[])[];
-    },
-  ): void => {
-    runDestroyWaterMaterialFrameEntry(internals, waterMaterialBuffers, device, entry);
-  };
   const destroyWaterMaterialFrameEntries = (device: RhiDevice): void => {
     const entries = waterMaterialFrameEntries.get(device as object);
     if (entries === undefined) return;
-    for (const entry of entries.values()) destroyWaterMaterialFrameEntry(device, entry);
+    for (const entry of entries.values()) destroyWaterMaterialFrameEntry(internals, device, entry);
     entries.clear();
     waterMaterialFrameEntries.delete(device as object);
   };
@@ -1296,50 +1206,46 @@ async function makeWebGPURenderer(
   const resolvePipelineEntryProgram = (entry: MaterialShaderEntry) =>
     (entry as Partial<RegisteredMaterialShaderEntry>).program ??
     getShader().materialProgram(entry.sourceReference ?? entry.source);
-  const buildAndCachePipeline = (
-    cacheKey: string,
-    entry: MaterialShaderEntry,
-    label: string,
-    moduleLabel: string,
-    isHdr: boolean,
-    attachments: PipelineSpec['attachments'],
-    renderState: MaterialRenderState | undefined,
-    topology: PrimitiveTopology | undefined,
-    stripIndexFormat: 'uint16' | 'uint32' | undefined,
-    // feat-20260609 M4.5 / w37 (D-10): thread variantSet to the layout selector
-    // so HDRP-variant PSOs build with `hdrpPbrPipelineLayout` (7-slot group(2))
-    // and URP-variant PSOs build with `pbrPipelineLayout` (1-slot group(2)).
-    variantSet?: string,
-    passKind: PassKind = 'forward',
-    // bug-20260611-skin-pipeline-layout: thread materialShaderId so
-    // the pipeline builder can derive `LayoutKind === 'pbr-skin'` and pick
-    // the 2-entry mesh-array BGL chain.
-    materialShaderId?: string,
-    // feat-20260611-fox-skinning-vertex-attribute-chain M4 / w16 (D-4):
-    // pass the per-mesh `VertexAttributeMap` so the pbr-skin path's
-    // vertex buffer layout flows from the SSOT `deriveVertexBufferLayout`
-    // (vertex-attribute-layout.ts) instead of a parallel hardcoded copy.
-    // Undefined falls into the synthetic 6-key sentinel inside
-    // the pipeline builder (key-presence-only); non-skin layoutKinds
-    // ignore this parameter entirely.
-    meshAttributes?: VertexAttributeMap,
-    // Sample count follows camera attachments and participates in PSO identity.
-    // Storage views retain their non-sRGB format. A null target is colorless.
-    vertexLayout?: string,
-    vertexLayoutProjection?: VertexLayoutProjection,
-    shaderModuleMode?: RenderFeatureShaderModuleMode,
-    layoutKindOverride?: LayoutKind,
-    vertexEntryPoint?: string,
-    vertexEntry?: string,
-    authoredFragmentEntry?: string | null,
-    particleInputLanes?: number,
+  const prepareCompiledPipeline = (device: RhiDevice) => {
+    if (device.createRenderPipelineAsync === undefined) return undefined;
+    const cache = currentPipelineCacheState();
+    return preparedRenderPipelineOwner(
+      preparedPipelineOwners,
+      cache,
+      device,
+      candidateBuildState?.scope ?? activeDeviceScope,
+      () => pipelineRequests.delete(cache),
+    );
+  };
+  const buildAndCachePipeline: MaterialPipelineCompiler = (
+    cacheKey,
+    entry,
+    label,
+    moduleLabel,
+    isHdr,
+    attachments,
+    renderState,
+    topology,
+    stripIndexFormat,
+    variantSet,
+    passKind = 'forward',
+    materialShaderId,
+    meshAttributes,
+    vertexLayout,
+    vertexLayoutProjection,
+    shaderModuleMode,
+    layoutKindOverride,
+    vertexEntryPoint,
+    vertexEntry,
+    authoredFragmentEntry,
+    particleInputLanes,
     coverageOnly = false,
-    constants?: Readonly<Record<string, number>>,
+    constants,
     pipelinePreparation = false,
-    waterInfoFormat?: 'rgba16float' | 'rgba32float',
+    waterInfoFormat,
     preparedStorageBindings = false,
     projectSurfaceResources = false,
-  ): RenderPipeline | null => {
+  ) => {
     const program = resolvePipelineEntryProgram(entry);
     const usesWaterResources = entry.receipt?.systemInputs?.water === 'water-frame/3';
     const requiresWaterInfo =
@@ -1347,11 +1253,10 @@ async function makeWebGPURenderer(
     if (usesWaterResources && requiresWaterInfo && waterInfoFormat === undefined) {
       reportMaterialPipelineFailure(
         cacheKey,
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'the selected Water program has a prepared WaterInfo texture format',
-          hint: 'prepare the generation-qualified Water frame before requesting its pipeline',
-        }),
+        RhiError.invalidDescriptor(
+          'the selected Water program has a prepared WaterInfo texture format',
+          'prepare the generation-qualified Water frame before requesting its pipeline',
+        ),
       );
       return null;
     }
@@ -1405,14 +1310,7 @@ async function makeWebGPURenderer(
       currentBuildDevice,
       internals,
       getShaderModuleAdapter,
-      getOrBuildPerShaderMaterialLayout,
-      getMaterialShaderBindingContract,
-      getOrBuildGroup0MaterialLayout,
-      getOrBuildGroup0ResourceLayout,
-      getOrBuildViewOnlyMaterialPipelineLayout,
-      getOrBuildViewAndSceneDepthMaterialPipelineLayout,
-      getOrBuildPreparedMaterialPipelineLayout,
-      getOrBuildPreparedStoragePipelineLayout,
+      materialLayouts,
       variantSet,
       materialShaderId,
       group2Contract,
@@ -1432,24 +1330,7 @@ async function makeWebGPURenderer(
       selectPositionOnly,
     );
     if (ctx === null) return null;
-    const cache = currentPipelineCacheState();
-    const prepareCompiledPipelineOwner = (
-      ctx: NonNullable<ReturnType<typeof runBuildPipelineContext>>,
-    ) => {
-      const prepared =
-        pipelinePreparation && ctx.device.createRenderPipelineAsync !== undefined
-          ? preparedRenderPipelineOwner(
-              preparedPipelineOwners,
-              cache,
-              ctx.device,
-              candidateBuildState?.scope ?? activeDeviceScope,
-              () => pipelineRequests.delete(cache),
-            )
-          : undefined;
-      return prepared;
-    };
-    const prepared = prepareCompiledPipelineOwner(ctx);
-
+    const prepared = pipelinePreparation ? prepareCompiledPipeline(ctx.device) : undefined;
     const currentState = currentPipelineState();
     if (currentState === null) return null;
     const ldrColorFormat = attachments.colorFormats[0] ?? currentState.colorAttachmentFormat;
@@ -1457,52 +1338,47 @@ async function makeWebGPURenderer(
     // caller decides: `null` arrives only when no coverage source can discard
     // (see shadowCasterDepthOnly); otherwise the producer's fragment stage stays.
     const preparedSource = program.sourceReference;
-    const compileMaterialPipeline = (
-      ctx: NonNullable<ReturnType<typeof runBuildPipelineContext>>,
-    ) => {
-      return runCompileMaterialPipeline(
-        cacheKey,
-        entry,
-        prepared,
-        preparedSource,
-        isHdr,
-        ldrColorFormat,
-        attachments,
-        renderState,
-        coverageOnly,
-        constants,
-        label,
-        moduleLabel,
-        topology,
-        stripIndexFormat,
-        resolvedVertexEntry,
-        fragmentEntry,
-        passKind,
-        {
-          ...ctx,
-          stockStandardVertexProgram,
-          projectSurfaceResources,
-        },
-      );
-    };
-    const built = compileMaterialPipeline(ctx);
-    if (!built.ok) {
-      if (
-        materialPipelineRequestPending(built, prepared, activeShaderState, candidateShaderState)
-      ) {
+    const built = runCompileMaterialPipeline(
+      cacheKey,
+      entry,
+      prepared,
+      preparedSource,
+      isHdr,
+      ldrColorFormat,
+      attachments,
+      renderState,
+      coverageOnly,
+      constants,
+      label,
+      moduleLabel,
+      topology,
+      stripIndexFormat,
+      resolvedVertexEntry,
+      fragmentEntry,
+      passKind,
+      {
+        ...ctx,
+        stockStandardVertexProgram,
+        projectSurfaceResources,
+      },
+    );
+    const handleCompileFailure = (error: RhiError): null => {
+      const shaderState = currentShaderState();
+      const isPending =
+        prepared?.isPending(built) === true ||
+        shaderState.sharedShaderModuleAdapter?.isPending(error) === true ||
+        shaderState.sharedImmediateShaderModuleAdapter?.isPending(error) === true;
+      if (isPending) {
         candidatePipelinePending?.(
-          materialPipelineRequestCompletion(
-            built.error,
-            cacheKey,
-            prepared,
-            activeShaderState,
-            candidateShaderState,
-          ),
+          prepared?.pendingCompletion(cacheKey) ??
+            shaderState.sharedShaderModuleAdapter?.pendingCompletion(error) ??
+            shaderState.sharedImmediateShaderModuleAdapter?.pendingCompletion(error),
         );
-      } else if (candidatePipelineErrorScope) throw built.error;
-      reportMaterialPipelineFailure(cacheKey, built.error);
+      } else if (candidatePipelineErrorScope) throw error;
+      reportMaterialPipelineFailure(cacheKey, error);
       return null;
-    }
+    };
+    if (!built.ok) return handleCompileFailure(built.error);
     retainStandardPipelineMaterialLayout(built.value, ctx.standardMaterialLayoutIndex);
     retainPipelineView(built.value, ctx.standardViewLayout);
     retainPipelineRasterWindow(built.value, ctx.rasterWindowLayout);
@@ -1561,217 +1437,32 @@ async function makeWebGPURenderer(
     if (!ready.ok) throw ready.error;
     return ready.value;
   };
-  const buildMaterialShaderPipeline = (
-    materialShaderId: string,
-    isHdr: boolean,
-    renderState?: MaterialRenderState,
-    topology?: PrimitiveTopology,
-    indexFormat?: 'uint16' | 'uint32',
-    variantSet?: string,
-    passKind: PassKind = 'forward',
-    meshAttributes?: VertexAttributeMap,
-    // Camera sample count belongs to both the immutable PSO key and descriptor.
-    sampleCount: number = 1,
-    // feat-20260625-refactor-sprite-as-transparent-mesh R2 fix-up: LDR-color
-    // override for sub-passes that write to a non-default attachment view.
-    // The LDR sprite split sub-pass writes through the storage (non-sRGB)
-    // view of the swap-chain texture; the encoder's beginRenderPass
-    // colorFormats uses `pipelineState.format` (storage), so the PSO must
-    // build with the same non-sRGB format or WebGPU rejects SetPipeline
-    // with "Attachment state ... not compatible". Pre-w14 the dedicated
-    // `forgeax::default-sprite` SPEC_CONST entries (deleted) baked this
-    // mapping into SPRITE_ATTACHMENTS_LDR_S1/S4; the generic lazy build
-    // path that replaced them defaults to `colorAttachmentFormat` (the
-    // sRGB view used by the geometry pass), so transparent-split callers
-    // must override. Threaded into both the cache key (via the spec's
-    // `attachments.colorFormats`) and the actual PSO descriptor. Null
-    // explicitly requests no color attachment; undefined uses pass defaults.
-    colorFormatOverride?: GPUTextureFormat | null,
-    // feat-20260629-multi-uv-set-support m3-w5: shader-declared UV set count,
-    // forwarded to PipelineSpec.geometry.shaderUvSetCount for clamp-to-last
-    // alias. Undefined = fallback to mesh-provided count (no clamping).
-    // m4-w3: auto-filled from naga reflection when caller passes undefined.
-    shaderUvSetCount?: number,
-    // Prepared graphics passes use `null` to request an explicit color-only
-    // pipeline; omitted preserves the material forward depth default.
-    depthFormatOverride?: GPUTextureFormat | null,
-    vertexLayout?: string,
-    vertexLayoutProjection?: VertexLayoutProjection,
-    shaderModuleMode: RenderFeatureShaderModuleMode = 'validated',
-    layoutKindOverride?: LayoutKind,
-    vertexEntryPoint?: string,
-    additionalColorFormats?: readonly GPUTextureFormat[],
-    vertexEntry?: string,
-    fragmentEntry?: string | null,
-    particleInputLanes?: number,
-    constants?: Readonly<Record<string, number>>,
-    waterInfoFormat?: 'rgba16float' | 'rgba32float',
-    preparedStorageBindings = false,
-    pipelinePreparation = false,
-  ): RenderPipeline | null => {
-    return runBuildMaterialShaderPipeline(
-      currentPipelineState,
-      internals,
-      assets,
-      getShader,
-      rememberMaterialUvSetCount,
-      requestedMaterialVariantSet,
-      pipelineRequests,
-      currentPipelineCacheState,
-      currentBuildDevice,
-      preparedPipelineOwners,
-      materialPipelineBuildable,
-      prepareMaterialProgram,
-      candidatePipelinePending,
-      selectMaterialPipelineSource,
-      buildAndCachePipeline,
-      getOrBuildPreparedStoragePipelineLayout,
-      pipelineLibraryCollection.recordForCurrentDevice(),
-      materialShaderId,
-      isHdr,
-      renderState,
-      topology,
-      indexFormat,
-      variantSet,
-      passKind,
-      meshAttributes,
-      sampleCount,
-      colorFormatOverride,
-      shaderUvSetCount,
-      depthFormatOverride,
-      vertexLayout,
-      vertexLayoutProjection,
-      shaderModuleMode,
-      layoutKindOverride,
-      vertexEntryPoint,
-      additionalColorFormats,
-      vertexEntry,
-      fragmentEntry,
-      particleInputLanes,
-      constants,
-      waterInfoFormat,
-      preparedStorageBindings,
-      pipelinePreparation,
-    );
-  };
-  // feat-20260629 M4: auto-fill shaderUvSetCount from naga reflection
-  // (stored in materialShaderUvSetCounts during prepareMaterialShaders).
-  const rememberMaterialUvSetCount = (
-    pipelineShaderId: string,
-    materialShaderEntry: ReturnType<ShaderCatalog['findMaterialArtifact']>,
-  ): number | undefined => {
-    return runRememberMaterialUvSetCount(
-      currentMaterialShaderUvSetCounts,
-      pipelineShaderId,
-      materialShaderEntry,
-    );
-  };
-  // Sprite's omitted request is the boot-selected default artifact. The
-  // explicit empty key remains the PER_INSTANCE_REGION=true request used by
-  // SpriteInstances, so only that path is capability-rewritten here.
-  const requestedMaterialVariantSet = (
-    variantSet: string | undefined,
-    pipelineShaderId: string,
-    manifestEntry: MaterialShaderManifestEntry | undefined,
-  ): string | undefined => {
-    return runRequestedMaterialVariantSet(
-      resolveCachedMaterialShaderVariantSet,
-      variantSet,
-      pipelineShaderId,
-      manifestEntry,
-    );
-  };
-  /**
-   * Choose the program a material PSO compiles: the registered shader (with
-   * its manifest variant), or, when the id is not registered, the engine
-   * unlit or standard-PBR fallback. `null` keeps a missing shader retryable.
-   */
-  const selectMaterialPipelineSource = (
-    pipelineShaderId: string,
-    effectiveVariantSet: string | undefined,
-    isHdr: boolean,
-    passKind: PassKind,
-    renderState: MaterialRenderState | undefined,
-    depthFormatOverride: GPUTextureFormat | null | undefined,
-    vertexLayout: string | undefined,
-    surfaceProgram?: Pick<RegisteredMaterialShaderEntry, 'program' | 'receipt'>,
-  ): MaterialPipelineSource | null => {
-    return runSelectMaterialPipelineSource(
-      getShader,
-      selectUnlitPreparedFallback,
-      selectStandardPbrFallback,
-      currentBuildDevice,
-      pipelineShaderId,
-      effectiveVariantSet,
-      isHdr,
-      passKind,
-      renderState,
-      depthFormatOverride,
-      vertexLayout,
-      surfaceProgram,
-    );
-  };
-  // bug-20260527-renderstate-pipeline-dispatch-gap D-3: an unregistered id
-  // without renderState builds against the engine unlit module.
-  const selectUnlitPreparedFallback = (
-    pipelineShaderId: string,
-    depthFormatOverride: GPUTextureFormat | null | undefined,
-    vertexLayout: string | undefined,
-  ) => {
-    return runSelectUnlitPreparedFallback(
-      getShader,
-      pipelineShaderId,
-      depthFormatOverride,
-      vertexLayout,
-    );
-  };
-  // An unregistered id with renderState builds a renderState variant of the
-  // engine-shipped standard PBR program.
-  const selectStandardPbrFallback = (
-    pipelineShaderId: string,
-    effectiveVariantSet: string | undefined,
-    isHdr: boolean,
-  ) => {
-    return runSelectStandardPbrFallback(
-      getShader,
-      currentBuildDevice,
-      pipelineShaderId,
-      effectiveVariantSet,
-      isHdr,
-    );
-  };
   const pipelineRequests = new WeakMap<
     RendererPipelineCacheState,
     MaterialPipelineRequestCache<RenderPipeline | PendingMaterialPipelineRequest>
   >();
-  const pipelineRequestScratch: Parameters<typeof runGetMaterialShaderPipelineFor>[6] = {
-    idle: [],
-  };
-  // Array form: per-draw callers pass their argument list without re-spreading.
-  const getMaterialShaderPipelineFor = (
-    args: Parameters<typeof buildMaterialShaderPipeline>,
-    lookupOnly = false,
-  ): RenderPipeline | null => {
-    return runGetMaterialShaderPipelineFor(
-      buildMaterialShaderPipeline,
-      getShader,
-      assets,
-      internals,
-      currentPipelineCacheState,
-      pipelineRequests,
-      pipelineRequestScratch,
-      currentMaterialShaderUvSetCounts,
+  const getMaterialShaderPipelineFor = createMaterialPipelineBuilder(
+    {
       currentPipelineState,
+      internals,
+      assets,
+      getShader,
+      currentMaterialShaderUvSetCounts,
+      pipelineRequests,
+      currentPipelineCacheState,
       currentBuildDevice,
       preparedPipelineOwners,
-      args,
-      lookupOnly,
-      requestedMaterialVariantSet,
-      candidatePipelinePending !== undefined,
-    );
-  };
+    },
+    resolveCachedMaterialShaderVariantSet,
+    materialPipelineBuildable,
+    prepareMaterialProgram,
+    () => candidatePipelinePending,
+    buildAndCachePipeline,
+    getOrBuildPreparedStoragePipelineLayout,
+    () => pipelineLibraryCollection.recordForCurrentDevice(),
+  );
   const getMaterialShaderPipeline = (
-    ...args: Parameters<typeof buildMaterialShaderPipeline>
+    ...args: Parameters<typeof getMaterialShaderPipelineFor>[0]
   ): RenderPipeline | null => getMaterialShaderPipelineFor(args);
   let activeProfile = freezeRenderProfile(
     internals.options?.standardProfile ?? DEFAULT_STANDARD_PROFILE,
@@ -1794,11 +1485,10 @@ async function makeWebGPURenderer(
     );
   const pipelineEntries = new WeakMap<object, MaterialShaderPipelineEntry[]>();
   const getMaterialShaderPipelineEntryFor = (
-    args: Parameters<typeof buildMaterialShaderPipeline>,
+    args: Parameters<typeof getMaterialShaderPipelineFor>[0],
     lookupOnly = false,
   ) => {
     return runGetMaterialShaderPipelineEntryFor(
-      buildMaterialShaderPipeline,
       getMaterialShaderPipelineFor,
       getMaterialShaderArtifact,
       materialShaderPipelineSelections,
@@ -1818,29 +1508,18 @@ async function makeWebGPURenderer(
     getMaterialShaderPipelineFor,
     getMaterialShaderPipelineEntryFor,
   );
-  // Post-process modules share the async shader adapter: pending compilation
-  // returns null; subsequent frames consume the cached pipeline. Group 0 is
-  // reserved for View, group 1 holds inputs; vs_main/fs_main draw a fullscreen
-  // triangle into the requested color formats.
-  const buildPostProcessPipeline = (
-    entry: PostProcessShaderEntry,
-    bgl: BindGroupLayout,
-    colorFormats: readonly GPUTextureFormat[],
-    label: string,
-  ): RenderPipeline | null =>
-    buildFullscreenFeaturePipeline(entry, bgl, colorFormats, label, {
-      device: currentBuildDevice(),
-      modules: getShaderModuleAdapter(),
-      errorRegistry: internals.errorRegistry,
-      viewLayout: currentPipelineState()?.viewBindGroupLayout,
-      emptyLayout: currentEmptyPostProcessBgl(),
-      publishEmptyLayout: (layout) => {
-        if (candidateBuildState !== undefined) {
-          candidateBuildState.emptyPostProcessBgl = layout;
-          candidateEmptyPostProcessBgl = layout;
-        } else emptyPostProcessBgl = layout;
-      },
-    });
+  const buildPostProcessPipeline = createFullscreenPipelineBuilder({
+    device: currentBuildDevice,
+    adapter: getShaderModuleAdapter,
+    nativeImmediate: internals.pack.createShaderModuleImmediate !== undefined,
+    errorRegistry: internals.errorRegistry,
+    viewLayout: () => currentPipelineState()?.viewBindGroupLayout,
+    emptyLayout: currentEmptyPostProcessBgl,
+    publishEmptyLayout: (layout) => {
+      if (candidateBuildState !== undefined) candidateBuildState.emptyPostProcessBgl = layout;
+      else emptyPostProcessBgl = layout;
+    },
+  });
   const viewportHits = createViewportHitRequests({
     warmup: internals.options?.viewportHitWarmup === true,
     device: () => internals.device,
@@ -1854,17 +1533,16 @@ async function makeWebGPURenderer(
       ).unwrap(),
     trackMeshes: (completion) => gpuStore.trackMeshSubmission(completion),
   });
-  const renderInternals: RenderSystemInternals = {
+  const renderKernel = createRenderKernelBridge(internals.options?.renderKernel);
+  const baseRenderInternals: Partial<RenderSystemInternals> = {
     viewportHits,
+    renderKernel,
     options: internals.options,
     get presentationOutput() {
       return ui?.owner.output;
     },
     renderWorld,
     ...(publicationInstances === undefined ? {} : { instanceCollections: publicationInstances }),
-    get canvas() {
-      return internals.canvas;
-    },
     get shaderRegistry() {
       return getShader();
     },
@@ -1880,7 +1558,10 @@ async function makeWebGPURenderer(
     get standardProfile() {
       return selectedProfile(currentBuildDevice());
     },
-    standardPipeline: internals.options?.pipeline ?? standardPipeline,
+    standardPipeline:
+      internals.options?.pipeline !== undefined
+        ? resolvePremultipliedForwardPipeline(internals.options.pipeline)
+        : standardPipeline,
     get featureHost() {
       return internals.featureHost;
     },
@@ -1888,22 +1569,8 @@ async function makeWebGPURenderer(
       internals.featureHost = host;
     },
     shaderModuleFactory: renderShaderModuleFactory,
-    immediateShaderModuleFactory: {
-      createShaderModule: (descriptor) =>
-        getShaderModuleAdapter('immediate').createShaderModule(descriptor),
-      isPending: (error) => getShaderModuleAdapter('immediate').isPending(error),
-      peekShaderModule: (descriptor) => peekShaderModule(descriptor, 'immediate'),
-      pendingShaderModuleCompletion: (signal) =>
-        (
-          candidateShaderState ?? activeShaderState
-        ).sharedImmediateShaderModuleAdapter?.pendingCompletion(signal),
-    },
+    immediateShaderModuleFactory,
     profiler: internals.options?.profiler,
-    // Keep device/context getters live so recovery swaps are observed by the
-    // record stage without reconstructing the RendererState.
-    get device() {
-      return internals.device;
-    },
     get resolvePipelineReference() {
       return internals.pack.instrumentation?.resolvePipelineReference;
     },
@@ -1925,10 +1592,6 @@ async function makeWebGPURenderer(
       ? {}
       : { resolveSurfaceDevice: internals.pack.instrumentation.resolveSurfaceDevice }),
     outputColorSpace: internals.outputColorSpace,
-    // The graph records receipt-bound color observations through the same
-    // renderer-owned capture bridge consumed after queue submission. Keep the
-    // identity and demand live on internals so recovery and per-frame graph
-    // rebuilds observe the current device without reconstructing RendererState.
     get deviceGeneration() {
       return activeDeviceScope.generation;
     },
@@ -1957,154 +1620,111 @@ async function makeWebGPURenderer(
         );
       if (publication === undefined || pipelineState === null) return undefined;
       const waterInfoTextureViews = new Map<string, TextureView>();
-      const capturePublishedWaterTextureViews = () => {
-        for (const target of publication.targets) {
-          const view = input.waterInfoTextureViews.get(target.targetName);
-          if (view !== undefined) waterInfoTextureViews.set(target.targetName, view);
-        }
-      };
-      capturePublishedWaterTextureViews();
-      const owner = device as object;
-      let entries = waterMaterialFrameEntries.get(owner);
-      if (entries === undefined) {
-        entries = new Map();
-        waterMaterialFrameEntries.set(owner, entries);
+      for (const target of publication.targets) {
+        const view = input.waterInfoTextureViews.get(target.targetName);
+        if (view !== undefined) waterInfoTextureViews.set(target.targetName, view);
       }
+      const entries = getOrInit(waterMaterialFrameEntries, device as object, () => new Map());
       const key = JSON.stringify([
         input.viewIdentity,
         input.deviceGeneration,
         input.frameGeneration,
       ]);
-      const retirePreviousWaterFrames = (
-        entries: NonNullable<ReturnType<typeof waterMaterialFrameEntries.get>>,
-      ) => {
-        return runRetirePreviousWaterFrames(
-          key,
-          input,
-          renderWorld,
-          device,
-          internals,
-          destroyWaterMaterialFrameEntry,
-          entries,
-        );
-      };
-      retirePreviousWaterFrames(entries);
+      retirePreviousWaterFrames(
+        key,
+        input.frameGeneration,
+        renderWorld,
+        device,
+        internals,
+        entries,
+      );
       const cached = entries.get(key);
-      const reuseOwnedWaterFrameBindings = () => {
-        if (
-          cached !== undefined &&
-          input.waterMeshDrawsOwned === true &&
-          isOwnedWaterMeshAdmissionUploadClosure(input.waterMeshDraws) &&
-          cached.publication === publication &&
-          cached.waterMeshDrawUploads === input.waterMeshDraws &&
-          cached.pipelineState === pipelineState &&
-          cached.viewOriginM[0] === input.viewOriginM[0] &&
-          cached.viewOriginM[1] === input.viewOriginM[1] &&
-          cached.viewOriginM[2] === input.viewOriginM[2] &&
-          waterMaterialFrameTargetsMatch(cached.bindings, waterInfoTextureViews)
-        )
-          return cached.bindings;
-        return undefined;
-      };
+      const reuseOwnedWaterFrameBindings = () =>
+        cached !== undefined &&
+        input.waterMeshDrawsOwned === true &&
+        isOwnedWaterMeshAdmissionUploadClosure(input.waterMeshDraws) &&
+        cached.publication === publication &&
+        cached.waterMeshDrawUploads === input.waterMeshDraws &&
+        cached.pipelineState === pipelineState &&
+        cached.viewOriginM[0] === input.viewOriginM[0] &&
+        cached.viewOriginM[1] === input.viewOriginM[1] &&
+        cached.viewOriginM[2] === input.viewOriginM[2] &&
+        waterMaterialFrameTargetsMatch(cached.bindings, waterInfoTextureViews)
+          ? cached.bindings
+          : undefined;
       const ownedBindings = reuseOwnedWaterFrameBindings();
       if (ownedBindings !== undefined) return ownedBindings;
-      // Preserve the frame's accumulated draw union for ordinary subset consumers.
-      // A changed owned closure still goes through the live per-key conflict check below.
-      const waterMeshDraws = new Map(cached?.waterMeshDraws);
-      const publishedBodyKeys = new Set(publication.waveUploadPlan.bodyIndices.keys());
-      const meshBodyPublished = (bodyKey: string): boolean => {
-        return runMeshBodyPublished(publication, publishedBodyKeys, waterInfoTextureViews, bodyKey);
-      };
-      // Independent fixed/Baked Body inputs do not authorize tiled WaterMesh ranges.
-      const admittedWaterMeshDraws = input.waterMeshDraws.filter(
-        (draw) =>
-          meshBodyPublished(draw.bodyGuid) &&
-          draw.transitionTargets.every((target) => meshBodyPublished(target.bodyGuid)),
-      );
-      try {
-        for (const draw of admittedWaterMeshDraws) {
-          const previous = waterMeshDraws.get(draw.drawKey);
+      const mergeWaterMeshDraws = () => {
+        const map = new Map<string, (typeof input.waterMeshDraws)[number]>(cached?.waterMeshDraws);
+        const publishedBodyKeys = new Set(publication.waveUploadPlan.bodyIndices.keys());
+        const meshBodyPublished = (bodyKey: string) =>
+          runMeshBodyPublished(publication, publishedBodyKeys, waterInfoTextureViews, bodyKey);
+        const admitted: (typeof input.waterMeshDraws)[number][] = [];
+        for (const draw of input.waterMeshDraws) {
+          if (
+            !meshBodyPublished(draw.bodyGuid) ||
+            !draw.transitionTargets.every((target) => meshBodyPublished(target.bodyGuid))
+          )
+            continue;
+          admitted.push(draw);
+          const previous = map.get(draw.drawKey);
           if (previous !== undefined && !sameWaterMeshDraw(previous, draw))
             throw new RangeError(
               `WaterMesh draw ${draw.drawKey} changed contents within one view frame`,
             );
-          waterMeshDraws.set(draw.drawKey, draw);
+          map.set(draw.drawKey, draw);
         }
+        return { map, admitted };
+      };
+      let waterMeshDraws: Map<string, (typeof input.waterMeshDraws)[number]>;
+      let admittedWaterMeshDraws: (typeof input.waterMeshDraws)[number][];
+      try {
+        ({ map: waterMeshDraws, admitted: admittedWaterMeshDraws } = mergeWaterMeshDraws());
       } catch (cause) {
         internals.errorRegistry.fire(
-          new RhiError({
-            code: 'webgpu-runtime-error',
-            expected: 'stable WaterMesh draw records for one view frame',
-            hint: 'publish the complete immutable owner/bucket draw set before recording the first pass',
-            detail: {
+          RhiError.runtimeFailure(
+            'stable WaterMesh draw records for one view frame',
+            'publish the complete immutable owner/bucket draw set before recording the first pass',
+            {
               error: {
                 code: 'water-material-frame-draw-set-invalid',
                 message: cause instanceof Error ? cause.message : String(cause),
               },
             },
-          }),
+          ),
         );
         return undefined;
       }
-      const matchCompleteWaterDrawSet = () => {
-        const drawSetComplete =
-          cached !== undefined &&
-          cached.publication === publication &&
-          cached.pipelineState === pipelineState &&
-          cached.viewOriginM[0] === input.viewOriginM[0] &&
-          cached.viewOriginM[1] === input.viewOriginM[1] &&
-          cached.viewOriginM[2] === input.viewOriginM[2] &&
-          admittedWaterMeshDraws.every((draw) => cached.waterMeshDraws.has(draw.drawKey));
-        return drawSetComplete;
-      };
-      const drawSetComplete = matchCompleteWaterDrawSet();
+      const drawSetComplete =
+        cached !== undefined &&
+        cached.publication === publication &&
+        cached.pipelineState === pipelineState &&
+        cached.viewOriginM[0] === input.viewOriginM[0] &&
+        cached.viewOriginM[1] === input.viewOriginM[1] &&
+        cached.viewOriginM[2] === input.viewOriginM[2] &&
+        admittedWaterMeshDraws.every((draw) => cached.waterMeshDraws.has(draw.drawKey));
       const cachedBindings =
         cached === undefined
           ? undefined
           : selectWaterMaterialFrameTargets(cached.bindings, waterInfoTextureViews);
       if (drawSetComplete && cachedBindings !== undefined)
         return cachedBindings.size === 0 ? undefined : cachedBindings;
-      const prepareWaterFrameBindingCohorts = (
-        entries: NonNullable<ReturnType<typeof waterMaterialFrameEntries.get>>,
-        pipelineState: PipelineState,
-      ) => {
-        return prepareWaterFrameBindingCohortsImpl(
-          publication,
-          internals,
-          owner,
-          waterMaterialFrameSamplers,
-          device,
-          waterInfoTextureViews,
-          waterMeshDraws,
-          input,
-          waterMaterialBuffers,
-          waterMaterialFrameLayout,
-          key,
-          cached,
-          entries,
-          pipelineState,
-        );
-      };
-      return prepareWaterFrameBindingCohorts(entries, pipelineState);
-    },
-    get observationFrameId() {
-      return internals.observationFrameId;
-    },
-    get observationGraphGeneration() {
-      return internals.observationGraphGeneration;
-    },
-    set observationGraphGeneration(generation: number | undefined) {
-      internals.observationGraphGeneration = generation;
-    },
-    get observationCaptureOwner() {
-      return internals.observationCaptureOwner;
-    },
-    get observationCaptureDomains() {
-      return internals.observationCaptureDomains;
+      return prepareWaterFrameBindingCohorts(
+        publication,
+        internals,
+        waterMaterialFrameSamplers,
+        device,
+        waterInfoTextureViews,
+        waterMeshDraws,
+        input,
+        waterMaterialFrameLayout,
+        key,
+        cached,
+        entries,
+        pipelineState,
+      );
     },
     invalidateShaderModule: (label: string) => {
-      // Empty plans retire targets/bindings. Installed features retain shader
-      // readiness until uninstall or device retirement so reactivation is immediate.
       if (
         requiredFullscreenPostProcesses.some(
           (entry) => postProcessShaderModuleLabel(entry) === label,
@@ -2113,16 +1733,9 @@ async function makeWebGPURenderer(
         return;
       activeShaderState.sharedShaderModuleAdapter?.invalidateModule(label);
     },
-    get context() {
-      return internals.context;
+    get viewportOutput() {
+      return internals.viewportOutput ?? internals.options?.viewportOutput;
     },
-    get debugOverlay() {
-      return internals.debugOverlay;
-    },
-    // feat-20260608-create-app-param-surface-trim / M1 / AC-02: clearColor
-    // is no longer threaded through createRendererState; the record stage
-    // reads `camera.clearColor` straight from the Camera SoA column
-    // (array<f32,4>, feat-20260709 M3).
     getPipelineState: () => pipelineState,
     get standardClusterAbi() {
       return pipelineState?.standardClusterAbi;
@@ -2151,7 +1764,7 @@ async function makeWebGPURenderer(
     lookupMaterialShaderPipeline,
     lookupMaterialShaderPipelineEntry,
     withPipelinePreparationErrors,
-    getMaterialShaderBindingContract: getMaterialShaderBindingContract,
+    getMaterialShaderBindingContract,
     getFeatureShaderSource: (identifier) =>
       resolveFeatureShaderSource(getShader(), internals.device, identifier),
     getMaterialShaderArtifact,
@@ -2159,108 +1772,54 @@ async function makeWebGPURenderer(
     getMaterialBindGroupLayout,
     lookupMaterialBindGroupLayout,
     metrics,
-    // createRendererState wraps this in a per-RendererState cache + the public
-    // getPostProcessPipeline lookup the dispatcher reads at frame time.
     buildPostProcessPipeline,
-    // feat-20260608-mesh-ssbo-dynamic-grow-l1-lift-1024-entity-cap M3 / T-M3-04:
-    // forward the grow hook + state via getter closures — buildReadyWebGPU
-    // sets `internals.growMeshSsbo` / `internals.meshSsboState` after this
-    // factory call, so the record stage reads them through the closures
-    // (read at frame time, when ready has already settled).
-    get growMeshSsbo() {
-      return internals.growMeshSsbo;
-    },
-    get meshSsboState() {
-      return internals.meshSsboState;
-    },
-    get gpuPassTimingSession() {
-      return (
-        internals as WebGPURendererInternals & {
-          gpuPassTimingSession?: GpuPassTimingSession | undefined;
-        }
-      ).gpuPassTimingSession;
-    },
-    set gpuPassTimingSession(session: GpuPassTimingSession | undefined) {
-      (
-        internals as WebGPURendererInternals & {
-          gpuPassTimingSession?: GpuPassTimingSession | undefined;
-        }
-      ).gpuPassTimingSession = session;
-    },
-    get gpuPassTimingCapture() {
-      return (
-        internals as WebGPURendererInternals & {
-          gpuPassTimingCapture?: GpuPassTimingCapture | undefined;
-        }
-      ).gpuPassTimingCapture;
-    },
-    set gpuPassTimingCapture(capture: GpuPassTimingCapture | undefined) {
-      (
-        internals as WebGPURendererInternals & {
-          gpuPassTimingCapture?: GpuPassTimingCapture | undefined;
-        }
-      ).gpuPassTimingCapture = capture;
-    },
-    get renderPassCpuIdentityCapture() {
-      return internals.renderPassCpuIdentityCapture;
-    },
-    set renderPassCpuIdentityCapture(capture: WebGPURendererInternals['renderPassCpuIdentityCapture']) {
-      internals.renderPassCpuIdentityCapture = capture;
-    },
-    get gpuPassTimingSubmittedWork() {
-      return internals.gpuPassTimingSubmittedWork;
-    },
-    set gpuPassTimingSubmittedWork(completion: Promise<void> | undefined) {
-      internals.gpuPassTimingSubmittedWork = completion;
-    },
-    get gpuPassTimingDeviceGeneration() {
-      return internals.gpuPassTimingDeviceGeneration;
-    },
-    set gpuPassTimingDeviceGeneration(generation: number | undefined) {
-      internals.gpuPassTimingDeviceGeneration = generation;
-    },
-    get gpuPassTimingBeginReason() {
-      return (
-        internals as WebGPURendererInternals & {
-          gpuPassTimingBeginReason?: GpuPassTimingError | undefined;
-        }
-      ).gpuPassTimingBeginReason;
-    },
-    set gpuPassTimingBeginReason(reason: GpuPassTimingError | undefined) {
-      (
-        internals as WebGPURendererInternals & {
-          gpuPassTimingBeginReason?: GpuPassTimingError | undefined;
-        }
-      ).gpuPassTimingBeginReason = reason;
-    },
-    getRenderTargetPhysical: (target) => renderTargetHost.getPhysicalTarget(target),
+    getRenderTargetPhysical: renderTargetHost.getPhysicalTarget,
     ownedRenderTargets: renderTargetHost,
-    markRenderTargetSubmitted: (target, physical) =>
-      renderTargetHost.markTargetSubmitted(target, physical),
-    resolveRenderTargetTextureSource: (source) =>
-      renderTargetHost.resolveRenderTargetTextureSource(source),
+    markRenderTargetSubmitted: renderTargetHost.markTargetSubmitted,
+    stageRenderTargetWrite: renderTargetHost.stageRenderTargetWrite,
+    resolveRenderTargetTextureSource: renderTargetHost.resolveRenderTargetTextureSource,
     externalTextures: externalTextureHost,
-    encodeRenderTargetReadbacks: (encoder, written) =>
-      renderTargetHost.encodePendingReadbacks(encoder, written),
-    encodeFramebufferSnapshots: (encoder, source) =>
-      renderTargetHost.encodeFramebufferSnapshots(encoder, source),
+    encodeRenderTargetReadbacks: renderTargetHost.encodePendingReadbacks,
+    get hasFramebufferSnapshotTarget() {
+      return hasFramebufferSnapshotTarget;
+    },
+    encodeFramebufferSnapshots: renderTargetHost.encodeFramebufferSnapshots,
     get volumetricFogShaders() {
-      return internals.volumetricFogShaders;
+      return volumePreparation.sources(activeDeviceScope);
     },
-    // Readiness-prewarmed SSR sources stay visible through the live internals seam.
-    get ssrShaders() {
-      return internals.ssrShaders;
-    },
-    get depthPyramidShaders() {
-      return internals.depthPyramidShaders;
-    },
-    get standardSceneShaders() {
-      return internals.standardSceneShaders;
-    },
-    get atmosphereShaders() {
-      return internals.atmosphereShaders;
-    },
+    requestVolumetricFogPrograms: () => volumePreparation.request(activeDeviceScope),
   };
+  const renderInternals = forwardInternalsProps<RenderSystemInternals>(
+    baseRenderInternals,
+    internals as unknown as Record<string, unknown>,
+    [
+      'canvas',
+      'featureHost',
+      'device',
+      'observationFrameId',
+      'observationCaptureOwner',
+      'observationCaptureDomains',
+      'lodSelectionReadbackDemanded',
+      'linearObservationDemanded',
+      'context',
+      'debugOverlay',
+      'growMeshSsbo',
+      'meshSsboState',
+      'ssrShaders',
+      'depthPyramidShaders',
+      'standardSceneShaders',
+      'atmosphereShaders',
+    ],
+    [
+      'observationGraphGeneration',
+      'gpuPassTimingSession',
+      'gpuPassTimingCapture',
+      'renderPassCpuIdentityCapture',
+      'gpuPassTimingSubmittedWork',
+      'gpuPassTimingDeviceGeneration',
+      'gpuPassTimingBeginReason',
+    ],
+  );
   const renderSystem: RendererState = createRendererState(renderInternals);
   const primaryOwner = viewOwnerOf(renderInternals);
   let uiOnlyFrame = false;
@@ -2270,14 +1829,8 @@ async function makeWebGPURenderer(
     internals.options?.maxRenderShortSide,
     () => publicationReceiver?.borrowAcceptedDemand(),
   );
-  internals.lossObserver.current = (detail) => {
-    renderInternals.submittedPassNames = [];
-    for (const continuation of frameContinuations.keys())
-      continuation.terminate({ code: 'device-lost', detail });
-  };
   cameraViewsForTargetPromotion = cameraViews;
   attachGpuPassTimingSession(internals, gpuPassTimingSession);
-  registerSingleLayerMediumBuiltins(renderSystem);
   registerStandardPostProcessBuiltins(renderSystem);
   // The Standard pipeline is the sole built-in graph owner. Feature plans are
   // projected into that graph directly; no second post-process registry is
@@ -2314,6 +1867,7 @@ async function makeWebGPURenderer(
   let latestReceipt: FrameReceipt | undefined;
   let latestLodObservation: RendererReceiptLodCaptureState | undefined;
   let pendingObservationDomains: readonly FrameObservationDomain[] | undefined;
+  let linearObservationFormatTransitionArmed = false;
   const observationOwner = createRendererObservationCaptureOwner((error) => {
     internals.errorRegistry.fire(error);
   }, internals.options?.featureTextureReadbackBudgetBytes);
@@ -2324,6 +1878,17 @@ async function makeWebGPURenderer(
     disposeOwnedObservationCaptures,
     disposeReceiptObservationCaptures,
   } = observationOwner;
+  internals.lossObserver.current = (detail) => {
+    renderInternals.submittedPassNames = [];
+    for (const continuation of frameContinuations.keys())
+      continuation.terminate({ code: 'device-lost', detail });
+    renderTargetHost.onDeviceLost();
+    viewportHits.invalidate('device-generation');
+    pendingObservationDomains = undefined;
+    linearObservationFormatTransitionArmed = false;
+    internals.lodSelectionReadbackDemanded = undefined;
+    disposeReceiptObservationCaptures();
+  };
   Object.assign(internals, { observationCaptureOwner });
   const staleObservationReceipt = (receipt: FrameReceipt): FrameReceiptStaleError | undefined =>
     disposed ||
@@ -2383,57 +1948,61 @@ async function makeWebGPURenderer(
         'one active Renderer preparation operation without interleaved resource mutation',
       ),
     );
-  /** Frame input shape and publication/local-lease route admission. */
-  const drawRequestError = (
-    frameRequest: RenderFrameInput | undefined,
-    publicationRequest: PublishedRenderFrameInput | undefined,
-  ): RenderError | undefined =>
-    runDrawRequestError(ui, publicationReceiver, frameRequest, publicationRequest);
-  /** The attached source lease is the sole local frame authority. */
-  const drawWorldError = (
-    world: World | undefined,
-    request: RenderFrameInput | undefined,
-  ): RenderError | undefined => runDrawWorldError(dynamicGeometryHost, world, request);
-  // feat-20260612-rhi-destroy-renderer-dispose-gpu-lifecycle / M5 / w21
-  // (plan-strategy D-1, D-8): post-dispose the renderer is dead. AI users
-  // observing `rhi-not-available` know to rebuild the renderer; the same
-  // existing closed-union member covers every lifecycle admission below.
-  const drawLifecycleError = (): RhiError | undefined =>
-    runDrawLifecycleError(
-      () => disposed,
-      () => surfaceReleased,
-      internals,
-      drawHealthError,
-      drawReadinessError,
+  const fireUnavailable = (expected: string, hint: string): RhiError => {
+    const error = RhiError.unavailable(expected, hint);
+    internals.errorRegistry.fire(error);
+    return error;
+  };
+  const drawReadinessError = (): RhiError | undefined => {
+    if (ui !== undefined) return undefined;
+    if (!readySettled)
+      return fireUnavailable(
+        'await renderer.initialization before calling renderer.draw(input)',
+        'await renderer.initialization resolves once the manifest / pipeline / asset upload chain completes',
+      );
+    if (pipelineState !== null) return undefined;
+    return fireUnavailable(
+      'pipelineState built during Renderer.initialization',
+      'await renderer.initialization resolved successfully; rebuild renderer or fix the upstream RhiError',
     );
-  // Health owns admission for the legacy Host entry as well as the public
-  // Renderer. The initiating failure was already reported; do not fire it
-  // again for every attempted frame while the Host chooses recovery/rebuild.
-  const drawHealthError = (): RhiError | undefined => runDrawHealthError(internals);
-  // Screen UI may present before scene readiness; otherwise an unsettled or
-  // rejected initialization fires onError and skips the frame (charter
-  // propositions 4 and 9: explicit failure, the AI user owns the retry).
-  const drawReadinessError = (): RhiError | undefined =>
-    runDrawReadinessError(
-      ui,
-      () => readySettled,
-      () => pipelineState,
-      internals,
-    );
+  };
+  const drawLifecycleError = (): RhiError | undefined => {
+    if (disposed)
+      return fireUnavailable(
+        'renderer not disposed before calling renderer.draw(input)',
+        'renderer.dispose() flipped the lifecycle latch; rebuild via createRenderer / Engine.create',
+      );
+    if (surfaceReleased)
+      return RhiError.unavailable(
+        'renderer surface restored before drawing',
+        'call renderer.restoreSurface() after the temporary surface owner stops',
+      );
+    if (!(internals.canvas.width > 0 && internals.canvas.height > 0))
+      return RhiError.unavailable(
+        'canvas drawing buffer has positive width and height before drawing',
+        'restore a positive canvas width and height before retrying renderer.draw',
+      );
+    return runDrawHealthError(internals) ?? drawReadinessError();
+  };
   function* prepareDraw(
     request: DrawRequest,
     isCurrent?: () => boolean,
   ): FramePreparation<Result<void | FrameReceipt, RhiError | RenderError>> {
     const publicationRequest = publicationDrawRequest(request);
     const frameRequest = frameDrawRequest(request);
-    const requestError = drawRequestError(frameRequest, publicationRequest);
+    const requestError = runDrawRequestError(
+      ui,
+      publicationReceiver,
+      frameRequest,
+      publicationRequest,
+    );
     if (requestError !== undefined) return err(requestError);
     const world =
       frameRequest === undefined || frameRequest.source === null
         ? undefined
         : attachedLeases.get(frameRequest.source);
     const readLease = frameRequest?.source ?? undefined;
-    const worldError = drawWorldError(world, frameRequest);
+    const worldError = runDrawWorldError(dynamicGeometryHost, world, frameRequest);
     if (worldError !== undefined) return err(worldError);
     const drawOptions =
       frameRequest === undefined
@@ -2562,7 +2131,7 @@ async function makeWebGPURenderer(
     };
     const surfaceFailure = restoreFrameSurfaceInput();
     if (surfaceFailure !== undefined) return surfaceFailure;
-    renderTargetHost.beginFrame();
+    hasFramebufferSnapshotTarget = renderTargetHost.beginFrame();
     externalTextureHost.beginFrame();
     const selectFrameTimingRequest = () => {
       const timingRequested =
@@ -2645,28 +2214,20 @@ async function makeWebGPURenderer(
       if (cleanupFailure !== undefined) return err(cleanupFailure);
       return ok(undefined);
     }
+    const issue = () =>
+      issueFrameReceipt(
+        receiptFrameId,
+        receiptGeneration,
+        queueCompletion,
+        reflectionFallbackCompletion,
+        unheldQueueCompletion,
+        profileFrame,
+        publicationRequest?.onFeatureSourceCompleted,
+      );
     const receipt =
       profileSession === undefined
-        ? issueFrameReceipt(
-            receiptFrameId,
-            receiptGeneration,
-            queueCompletion,
-            reflectionFallbackCompletion,
-            unheldQueueCompletion,
-            profileFrame,
-            publicationRequest?.onFeatureSourceCompleted,
-          )
-        : runProfiledRenderPhase(profileSession, 'submission/receipt-issue', () =>
-            issueFrameReceipt(
-              receiptFrameId,
-              receiptGeneration,
-              queueCompletion,
-              reflectionFallbackCompletion,
-              unheldQueueCompletion,
-              profileFrame,
-              publicationRequest?.onFeatureSourceCompleted,
-            ),
-          );
+        ? issue()
+        : runProfiledRenderPhase(profileSession, 'submission/receipt-issue', issue);
     submitViewportHitFrame(receipt, world, publicationRequest);
     if (timingRequested && gpuPassTimingOptions === undefined) {
       receiptTimings.set(
@@ -2774,18 +2335,21 @@ async function makeWebGPURenderer(
         );
   };
   const pendingFramePreparations = () => {
-    const shaderState = candidateShaderState ?? activeShaderState;
+    const shaderState = currentShaderState();
     // Optional GI can prepare behind a ready direct picture. Its completion is
     // observable without delaying draw or changing that submitted presentation.
-    return [
+    const pending = [
       internals.device.pipelineLibrary?.pendingRuntimeCompilation?.(),
       gpuStore.pendingCubemapCompletion(),
+      volumePreparation.pendingCompletion(activeDeviceScope),
       preparedPipelineOwners.get(currentPipelineCacheState())?.pendingCompletion(),
       shaderState.shaderInstance?.pendingTemplatePreparations(),
       shaderState.shaderInstance?.pendingMaterialPreparations(),
       shaderState.sharedShaderModuleAdapter?.pendingCompletion(),
       shaderState.sharedImmediateShaderModuleAdapter?.pendingCompletion(),
     ].filter((value) => value !== undefined);
+    cameraViews.collectFieldPreparations(pending);
+    return pending;
   };
   /** Publish the receipt of a submitted frame with its completion and observations. */
   const issueFrameReceipt = (
@@ -2795,7 +2359,7 @@ async function makeWebGPURenderer(
     reflectionFallbackCompletion: Promise<unknown> | undefined,
     unheldQueueCompletion?: Promise<unknown>,
     profileFrame?: ProfileFrameToken,
-    onFeatureSourceCompleted?: import('../publication/contract').PublishedRenderFrameInput['onFeatureSourceCompleted'],
+    onFeatureSourceCompleted?: PublishedRenderFrameInput['onFeatureSourceCompleted'],
   ): FrameReceipt => {
     const passIdentityCapture = internals.renderPassCpuIdentityCapture;
     finalizeRenderPassCpuIdentityCapture({
@@ -2875,14 +2439,30 @@ async function makeWebGPURenderer(
     const captureFrameReceiptObservations = () => {
       const captureFrame = observationCaptureOwner.consume(receiptFrameId);
       const { captures } = captureFrame;
+      const receiptGraphGeneration =
+        internals.observationGraphGeneration ??
+        (uiOnlyFrame ? 0 : viewGraphGeneration(cameraViews.currentOwner));
+      if (linearObservationFormatTransitionArmed && presentation === 'pending') {
+        if (captures.length > 0) {
+          void completed.finally(() => {
+            disposeOwnedObservationCaptures(captures);
+          });
+        }
+        return {
+          captureFrame,
+          captures: [] as typeof captures,
+          observationDomains: Object.freeze([]) as readonly FrameObservationDomain[],
+          receiptGraphGeneration,
+        };
+      }
+      linearObservationFormatTransitionArmed = false;
       const observationDomains =
         pendingObservationDomains === undefined && captures.length === 0
           ? undefined
           : Object.freeze([...new Set(captures.map((capture) => capture.domain))]);
-      pendingObservationDomains = undefined;
-      const receiptGraphGeneration =
-        internals.observationGraphGeneration ??
-        (uiOnlyFrame ? 0 : viewGraphGeneration(cameraViews.currentOwner));
+      if (presentation !== 'pending' || captures.length > 0) {
+        pendingObservationDomains = undefined;
+      }
       return { captureFrame, captures, observationDomains, receiptGraphGeneration };
     };
     const { captureFrame, captures, observationDomains, receiptGraphGeneration } =
@@ -2941,7 +2521,7 @@ async function makeWebGPURenderer(
       renderSubmission(renderWorld).accepted,
       receipt,
     );
-    renderTargetHost.onFrameSubmitted(completed, receipt);
+    renderTargetHost.onFrameSubmitted(completed, receipt, renderSubmission(renderWorld).accepted);
     latestReceipt = receipt;
     latestPublicationRevision = publicationReceiver?.acceptedRevision ?? 0;
     latestLodObservation = {
@@ -2953,17 +2533,14 @@ async function makeWebGPURenderer(
       captures.length > 0
         ? observationOwner.registerReceiptReads(receipt, captureFrame)
         : undefined;
-    const deliverFeatureSourceCompletion = () => {
-      return runDeliverFeatureSourceCompletion(
-        onFeatureSourceCompleted,
-        observationCaptureOwner,
-        receipt,
-        completed,
-        readCaptures,
-        internals,
-      );
-    };
-    deliverFeatureSourceCompletion();
+    runDeliverFeatureSourceCompletion(
+      onFeatureSourceCompleted,
+      observationCaptureOwner,
+      receipt,
+      completed,
+      readCaptures,
+      internals,
+    );
     internals.featureHost?.deliverFrameReceipt(receipt, (identity) =>
       (async () => {
         const completion = await completed;
@@ -3029,6 +2606,9 @@ async function makeWebGPURenderer(
       renderTargetHost,
       receiptTimings,
       isCaptureGenerationCurrent: () => internals.pack.instrumentation?.isCaptureGenerationCurrent,
+      onLodOcclusionObserved: (included) => {
+        if (included) internals.lodSelectionReadbackDemanded = true;
+      },
     },
     () => cameraViews.currentOwner,
   );
@@ -3074,7 +2654,7 @@ async function makeWebGPURenderer(
       getGpuStore: () => gpuStore,
       currentGeneration: () => activeDeviceScope.generation,
       completeUploads: () => {
-        const failure = drawHealthError();
+        const failure = runDrawHealthError(internals);
         if (failure !== undefined) throw failure;
         const generation = activeDeviceScope.generation;
         const completed = internals.device.queue.onSubmittedWorkDone();
@@ -3088,96 +2668,53 @@ async function makeWebGPURenderer(
       recordStageLane: (resources, entity, handle) =>
         cameraViews.dynamicGeometryRecordStageLane(resources, entity, handle),
     }),
-    prepareRenderTargetEnvironment: (target, faces) =>
+    prepareRenderTargetEnvironment: (target, faces, blurSigma) =>
       prepareTargetEnvironment({
         target,
         faces,
+        blurSigma,
         targets: renderTargetHost,
         device: internals.device,
         scope: activeDeviceScope,
         factory: internals.pack.createShaderModule,
         environments: targetEnvironments,
       }),
-    createRenderTarget: (descriptor) => renderTargetHost.createRenderTarget(descriptor),
-    resizeRenderTarget: (target, descriptor) =>
-      renderTargetHost.resizeRenderTarget(target, descriptor),
-    createRenderTargetTextureSource: (target, options) =>
-      renderTargetHost.createRenderTargetTextureSource(target, options),
-    requestTargetReadback: (target, request) =>
-      renderTargetHost.requestTargetReadback(target, request),
-    requestFramebufferSnapshot: (target, request) =>
-      renderTargetHost.requestFramebufferSnapshot(target, request),
-    destroyRenderTarget: (target) => renderTargetHost.destroyRenderTarget(target),
-    importTexture: (input) => externalTextureHost.importTexture(input),
-    requestViewportHit: (request, signal) =>
-      disposed || surfaceReleased
-        ? Promise.resolve({ kind: 'unavailable', reason: 'renderer' })
-        : viewportHits.request(request, signal),
-    nativeDevice: () => externalTextureHost.nativeDevice(),
-    setProfile(profile: RenderProfile): RenderResult<void, RenderError> {
-      if (
-        activeProfile.configurationRevision !== undefined &&
-        profile?.configurationRevision === undefined
-      )
-        return err(
-          new RendererOperationError('frame-input-invalid', {
-            operation: 'set-profile',
-            cause: new RendererContractFailureError(
-              'draw',
-              'Use App.configuration for a managed Renderer; constructor policy cannot bypass its revision',
-            ),
-          }),
-        );
-      const invalid = selectProfile.validate(profile, internals.device);
-      if (invalid !== undefined) {
-        return err(
-          new RendererOperationError('frame-input-invalid', {
-            operation: 'set-profile',
-            cause: new RendererContractFailureError('draw', invalid),
-          }),
-        );
-      }
-      const previous = activeProfile;
-      activeProfile = freezeRenderProfile(profile);
-      try {
-        cameraViews.configureStandard(undefined);
-        return ok(undefined);
-      } catch (cause) {
-        activeProfile = previous;
-        try {
-          cameraViews.configureStandard(undefined);
-        } catch {
-          // The original structured profile failure remains authoritative.
-        }
-        return err(
-          new RendererOperationError('graph-build-failed', {
-            operation: 'set-profile',
-            cause: structuredRendererCause(cause, 'set-profile'),
-          }),
-        );
-      }
+    createRenderTarget: renderTargetHost.createRenderTarget,
+    resizeRenderTarget: renderTargetHost.resizeRenderTarget,
+    createRenderTargetTextureSource: renderTargetHost.createRenderTargetTextureSource,
+    requestTargetReadback: renderTargetHost.requestTargetReadback,
+    requestFramebufferSnapshot: renderTargetHost.requestFramebufferSnapshot,
+    destroyRenderTarget: renderTargetHost.destroyRenderTarget,
+    importTexture: externalTextureHost.importTexture,
+    requestViewportHit(request, signal) {
+      if (disposed || surfaceReleased)
+        return Promise.resolve({ kind: 'unavailable', reason: 'renderer' });
+      if (internals.healthRegistry.getLastSnapshot().reason === 'device-lost')
+        return Promise.resolve({ kind: 'stale', reason: 'device-generation' });
+      if (publicationReceiver !== undefined) return viewportHits.request(request, signal);
+      for (const world of attachedWorlds)
+        if (world.identity === request.worldIdentity) return viewportHits.request(request, signal);
+      return Promise.resolve({ kind: 'stale', reason: 'world-or-request' });
     },
-    setOutputColorSpace(colorSpace: OutputColorSpace): RenderResult<void, RenderError> {
-      if (!isOutputColorSpace(colorSpace)) {
-        return err(
-          new RendererOperationError('frame-input-invalid', {
-            operation: 'set-output-color-space',
-            cause: {
-              code: 'output-color-space-invalid',
-              expected: `one of ${OUTPUT_COLOR_SPACES.join(' | ')}`,
-              hint: "pass 'srgb' or 'display-p3'",
-              detail: { received: String(colorSpace) },
-            },
-          }),
-        );
-      }
-      const state = internals.outputColorSpace;
-      if (state.requested === colorSpace) return ok(undefined);
-      state.requested = colorSpace;
-      if (pipelineState !== null) pipelineState.perPassResources.configured = false;
-      return ok(undefined);
-    },
+    nativeDevice: externalTextureHost.nativeDevice,
+    setProfile: (profile: RenderProfile): RenderResult<void, RenderError> =>
+      setRendererProfile(
+        internals,
+        cameraViews,
+        selectProfile,
+        () => activeProfile,
+        (next) => {
+          activeProfile = next;
+        },
+        profile,
+      ),
+    setOutputColorSpace: (colorSpace: OutputColorSpace): RenderResult<void, RenderError> =>
+      setRendererOutputColorSpace(internals, pipelineState, colorSpace),
+    setViewportOutput: (mode) =>
+      setRendererViewportOutput(internals, cameraViews, selectedProfile, mode),
+    getViewportOutput: () => getRendererViewportOutput(internals, cameraViews, selectedProfile),
     inspectLodOcclusion() {
+      internals.lodSelectionReadbackDemanded = true;
       const inspected = cameraViews.currentOwner;
       return {
         lodOcclusion: inspected.lod.cell?.value(),
@@ -3224,13 +2761,10 @@ async function makeWebGPURenderer(
           : {}),
         ...(want('barrelDistortion')
           ? {
-              barrelDistortion: inspectBarrelDistortion(
-                disposed,
-                deviceLost,
-                surfaceReleased,
+              barrelDistortion: viewBarrelDistortion(
+                disposed || deviceLost || surfaceReleased ? undefined : inspected,
                 frameId,
                 generation,
-                viewBarrelDistortion(inspected),
               ),
             }
           : {}),
@@ -3257,6 +2791,13 @@ async function makeWebGPURenderer(
       });
       const inspection = {
         ...(want('debugOverlay') ? debugOverlayInspectionField(renderWorld) : {}),
+        ...projectViewportOutputInspectionField(
+          internals,
+          cameraViews,
+          selectedProfile,
+          want('viewportOutput'),
+          (fields as readonly string[] | undefined)?.includes('viewportOutput') === true,
+        ),
         ...(fields?.some((field) => field === 'shaderTemplates') === true
           ? { shaderTemplates: getShader().programTemplateInspection({ includePrograms: true }) }
           : {}),
@@ -3334,39 +2875,36 @@ async function makeWebGPURenderer(
     attachScene(world: World): Result<void, RhiError> {
       if (disposed) {
         return err(
-          new RhiError({
-            code: 'rhi-not-available',
-            expected: 'renderer not disposed before attaching a World',
-            hint: 'rebuild the renderer before attaching another World',
-          }),
+          RhiError.unavailable(
+            'renderer not disposed before attaching a World',
+            'rebuild the renderer before attaching another World',
+          ),
         );
       }
       if (attachedWorlds.has(world)) return ok(undefined);
       if (attachedWorlds.size !== 0)
         return err(
-          new RhiError({
-            code: 'rhi-descriptor-invalid',
-            expected: 'one active source World per Renderer',
-            hint: 'Release the current source leases before attaching another World.',
-          }),
+          RhiError.invalidDescriptor(
+            'one active source World per Renderer',
+            'Release the current source leases before attaching another World.',
+          ),
         );
       try {
         transformReleases.set(world, registerRenderSourceSystems(world));
         attachedWorlds.add(world);
         return ok(undefined);
       } catch (cause) {
-        const error = new RhiError({
-          code: 'webgpu-runtime-error',
-          expected: 'renderer.attach(world) installs derived-state systems once',
-          hint: 'inspect the World schedule registration or derived-state system failure',
-          detail: {
+        const error = RhiError.runtimeFailure(
+          'renderer.attach(world) installs derived-state systems once',
+          'inspect the World schedule registration or derived-state system failure',
+          {
             error: {
               code: 'unknown',
               message: cause instanceof Error ? cause.message : String(cause),
               ...(cause instanceof Error ? { name: cause.name } : {}),
             },
           },
-        });
+        );
         internals.errorRegistry.fire(error);
         return err(error);
       }
@@ -3381,6 +2919,7 @@ async function makeWebGPURenderer(
     }),
     detachScene(world: World): void {
       if (!attachedWorlds.delete(world)) return;
+      viewportHits.detachWorld(world.identity);
       dynamicGeometryHost.invalidateDynamicGeometryWorld(world);
       for (const [lease, leaseWorld] of attachedLeases) {
         if (leaseWorld === world) lease.dispose();
@@ -3396,11 +2935,12 @@ async function makeWebGPURenderer(
     requestObservation(
       domains: readonly FrameObservationDomain[],
     ): RenderResult<void, RenderError> {
-      if (disposed) {
+      const state = disposed ? 'disposed' : internals.healthRegistry.getLastSnapshot().reason;
+      if (state === 'disposed' || state === 'device-lost') {
         return err(
           new RendererOperationError('renderer-state-invalid', {
             operation: 'request-observation',
-            state: 'disposed',
+            state,
           }),
         );
       }
@@ -3437,9 +2977,31 @@ async function makeWebGPURenderer(
         );
       }
       pendingObservationDomains = Object.freeze([...domains]);
+      if (domains.includes('linear-hdr')) {
+        if (
+          !internals.linearObservationDemanded &&
+          internals.device.caps.rg11b10ufloatRenderable &&
+          internals.outputColorSpace?.alphaMode === 'opaque'
+        ) {
+          linearObservationFormatTransitionArmed = true;
+        }
+        internals.linearObservationDemanded = true;
+      }
       return ok(undefined);
     },
-    ...rendererConformanceHost(cameraViews),
+    getCurrentGraphTarget: (name) => viewGraphTarget(cameraViews.currentOwner, name),
+    requestGraphTargetCapture(request) {
+      cameraViews.currentOwner.frameState.graphTargetCapture = request;
+    },
+    cancelGraphTargetCapture: cameraViews.cancelGraphTargetCapture,
+    setGtaoExecutionOverrideForConformance: cameraViews.setGtaoExecutionOverride,
+    armGtaoCandidatePreparationFailureForConformance:
+      cameraViews.armGtaoCandidatePreparationFailureForConformance,
+    setClusterWorkObservationForConformance: cameraViews.setClusterWorkObservationForConformance,
+    clusterWorkObservationForConformance: cameraViews.clusterWorkObservationForConformance,
+    clusterWorkFrameTraceForConformance: cameraViews.clusterWorkFrameTraceForConformance,
+    setFeatureGraphTraceForConformance: cameraViews.setFeatureGraphTraceForConformance,
+    featureGraphTraceForConformance: cameraViews.featureGraphTraceForConformance,
     get frustumStats() {
       return cameraViews.currentOwner.recorded.frustum;
     },
@@ -3467,25 +3029,18 @@ async function makeWebGPURenderer(
     async installRenderFeature(
       feature: RenderFeature<unknown>,
     ): Promise<RenderResult<void, RenderError>> {
-      if (disposed || candidateShaderState !== undefined) {
-        return err(
-          new RenderFeatureStageFailedError(feature.identity, -1, 'extract', 'registration'),
-        );
-      }
+      const failFeature = (stage: 'extract' | 'prepare') =>
+        err(new RenderFeatureStageFailedError(feature.identity, -1, stage, 'registration'));
       const host = internals.featureHost;
-      if (host === undefined) {
-        return err(
-          new RenderFeatureStageFailedError(feature.identity, -1, 'extract', 'registration'),
-        );
-      }
+      if (disposed || candidateBuildState !== undefined || host === undefined)
+        return failFeature('extract');
       const missingCapability = feature.requiredCapabilities?.find(
         (capability) => internals.device.caps[capability] !== true,
       );
-      if (missingCapability !== undefined) {
+      if (missingCapability !== undefined)
         return err(
           new RenderFeatureCapabilityMissingError(feature.identity, host.size, missingCapability),
         );
-      }
       let nextRequiredFullscreenPostProcesses: typeof requiredFullscreenPostProcesses;
       try {
         nextRequiredFullscreenPostProcesses = collectRequiredFullscreenPostProcesses([
@@ -3493,18 +3048,16 @@ async function makeWebGPURenderer(
           feature,
         ]);
       } catch (cause) {
-        const conflict =
+        internals.errorRegistry.fire(
           cause instanceof RhiError
             ? cause
             : new RhiError({
                 code: 'internal-error',
                 expected: 'fullscreen feature declarations are internally consistent',
                 hint: 'repair the conflicting fullscreen identity/source declarations',
-              });
-        internals.errorRegistry.fire(conflict);
-        return err(
-          new RenderFeatureStageFailedError(feature.identity, -1, 'prepare', 'registration'),
+              }),
         );
+        return failFeature('prepare');
       }
       const featureScope = activeDeviceScope;
       const featureDevice = internals.device;
@@ -3514,7 +3067,7 @@ async function makeWebGPURenderer(
         !disposed &&
         featureScope.isAlive() &&
         featureScope === activeDeviceScope &&
-        candidateShaderState === undefined;
+        candidateBuildState === undefined;
       const warmupScope = featureScope.createChild('render-feature-shaders');
       const modules = new Map<string, ShaderModule>();
       warmupScope._adopt('shader', modules, (retained) => retained.clear());
@@ -3531,39 +3084,29 @@ async function makeWebGPURenderer(
           retain,
           generationIsCurrent,
         );
-        if (!fullscreenPrewarm.ok || !generationIsCurrent()) {
-          return err(
-            new RenderFeatureStageFailedError(feature.identity, -1, 'prepare', 'registration'),
-          );
-        }
+        if (!fullscreenPrewarm.ok || !generationIsCurrent()) return failFeature('prepare');
         for (const materialShaderId of feature.requiredMaterialShaders ?? []) {
           const lookup = featureCatalog.findMaterialArtifact(materialShaderId);
           if (!lookup.ok) {
-            const error = new RhiError({
-              code: 'shader-compile-failed',
-              expected: `declared render feature material shader '${materialShaderId}' is present in the loaded manifest`,
-              hint: `add material shader '${materialShaderId}' to the shader manifest or remove it from the feature declaration`,
-            });
-            internals.errorRegistry.fire(error);
-            return err(
-              new RenderFeatureStageFailedError(feature.identity, -1, 'prepare', 'registration'),
+            internals.errorRegistry.fire(
+              new RhiError({
+                code: 'shader-compile-failed',
+                expected: `declared render feature material shader '${materialShaderId}' is present in the loaded manifest`,
+                hint: `add material shader '${materialShaderId}' to the shader manifest or remove it from the feature declaration`,
+              }),
             );
+            return failFeature('prepare');
           }
           const label = `module-${materialShaderId}`;
           const descriptor = lookup.value.program.sourceReference.descriptor(label);
-          const moduleResult = internals.pack.createShaderModule
-            ? await internals.pack.createShaderModule(featureDevice, descriptor)
-            : await invokeDeviceCreateShaderModule(featureDevice, descriptor);
+          const moduleResult = await (
+            internals.pack.createShaderModule ?? invokeDeviceCreateShaderModule
+          )(featureDevice, descriptor);
           if (!moduleResult.ok) {
             internals.errorRegistry.fire(moduleResult.error);
-            return err(
-              new RenderFeatureStageFailedError(feature.identity, -1, 'prepare', 'registration'),
-            );
+            return failFeature('prepare');
           }
-          if (!generationIsCurrent())
-            return err(
-              new RenderFeatureStageFailedError(feature.identity, -1, 'prepare', 'registration'),
-            );
+          if (!generationIsCurrent()) return failFeature('prepare');
           retain(label, moduleResult.value);
           featureAdapter.seedModule(
             label,
@@ -3573,17 +3116,14 @@ async function makeWebGPURenderer(
         }
         const installed = host.install(feature);
         if (!installed.ok) return installed;
-        if (installed.ok) {
-          featureShaderScopes.get(feature)?.dispose();
-          featureShaderScopes.set(feature, warmupScope);
-          committed = true;
-          for (const materialShaderId of feature.requiredMaterialShaders ?? []) {
-            requiredMaterialShaderSet.add(materialShaderId);
-          }
-          requiredMaterialShaders = Object.freeze([...requiredMaterialShaderSet]);
-          requiredFullscreenPostProcesses = nextRequiredFullscreenPostProcesses;
-          cameraViews.reset();
-        }
+        featureShaderScopes.get(feature)?.dispose();
+        featureShaderScopes.set(feature, warmupScope);
+        committed = true;
+        for (const materialShaderId of feature.requiredMaterialShaders ?? [])
+          requiredMaterialShaderSet.add(materialShaderId);
+        requiredMaterialShaders = Object.freeze([...requiredMaterialShaderSet]);
+        requiredFullscreenPostProcesses = nextRequiredFullscreenPostProcesses;
+        cameraViews.reset();
         return installed;
       } finally {
         if (!committed) warmupScope.dispose();
@@ -3592,29 +3132,23 @@ async function makeWebGPURenderer(
     async uninstallRenderFeature(
       feature: RenderFeature<unknown>,
     ): Promise<RenderResult<void, RenderError>> {
+      const failDispose = () =>
+        err(new RenderFeatureStageFailedError(feature.identity, -1, 'dispose', 'registration'));
       const host = internals.featureHost;
-      if (disposed || host === undefined) {
-        return err(
-          new RenderFeatureStageFailedError(feature.identity, -1, 'dispose', 'registration'),
-        );
-      }
+      if (disposed || host === undefined) return failDispose();
       try {
         await internals.device.queue.onSubmittedWorkDone();
       } catch {
-        return err(
-          new RenderFeatureStageFailedError(feature.identity, -1, 'dispose', 'registration'),
-        );
+        return failDispose();
       }
       const removed = host.uninstall(feature);
       if (removed.ok) {
         featureShaderScopes.get(feature)?.dispose();
         featureShaderScopes.delete(feature);
         requiredMaterialShaderSet.clear();
-        for (const remaining of host.features) {
-          for (const materialShaderId of remaining.requiredMaterialShaders ?? []) {
+        for (const remaining of host.features)
+          for (const materialShaderId of remaining.requiredMaterialShaders ?? [])
             requiredMaterialShaderSet.add(materialShaderId);
-          }
-        }
         requiredMaterialShaders = Object.freeze([...requiredMaterialShaderSet]);
         requiredFullscreenPostProcesses = collectRequiredFullscreenPostProcesses(host.features);
         cameraViews.reset();
@@ -3736,11 +3270,10 @@ async function makeWebGPURenderer(
       if (surfaceReleased) return ok(undefined);
       if (disposed) {
         return err(
-          new RhiError({
-            code: 'rhi-not-available',
-            expected: 'live renderer before releasing its surface',
-            hint: 'create a new Renderer; disposed renderers are terminal',
-          }),
+          RhiError.unavailable(
+            'live renderer before releasing its surface',
+            'create a new Renderer; disposed renderers are terminal',
+          ),
         );
       }
       try {
@@ -3757,11 +3290,10 @@ async function makeWebGPURenderer(
       if (!surfaceReleased) return ok(undefined);
       if (disposed) {
         return err(
-          new RhiError({
-            code: 'rhi-not-available',
-            expected: 'live renderer before restoring its surface',
-            hint: 'create a new Renderer; disposed renderers are terminal',
-          }),
+          RhiError.unavailable(
+            'live renderer before restoring its surface',
+            'create a new Renderer; disposed renderers are terminal',
+          ),
         );
       }
       surfaceReleased = false;
@@ -3779,6 +3311,7 @@ async function makeWebGPURenderer(
       if (disposed) return ok(undefined);
       disposed = true;
       viewportHits.invalidate();
+      renderKernel.dispose();
       terrainReceipts.clear();
       // A live backend's unresolved loss promise must not retain this renderer.
       internals.lossObserver.current = null;
@@ -3797,133 +3330,55 @@ async function makeWebGPURenderer(
         continuation.terminate({ code: 'disposed' });
       }
       const cleanupFailures: RendererOperationCause[] = [];
-      try {
-        ui?.owner.dispose();
-      } catch (cause) {
-        const error = wrapDisposeError(cause, 'ui.dispose');
-        cleanupFailures.push(error);
-        internals.errorRegistry.fire(error);
-      }
-      const observationCleanupFailure = disposeReceiptObservationCaptures();
-      if (observationCleanupFailure !== undefined) {
-        cleanupFailures.push(observationCleanupFailure);
-      }
-      for (const world of attachedWorlds) {
+      const runDisposeStep = (label: string, action: () => void): void => {
         try {
-          transformReleases.get(world)?.();
-          transformReleases.delete(world);
+          action();
         } catch (cause) {
-          const error = wrapDisposeError(cause, 'world.removeSystem(renderDerived)');
+          const error = wrapDisposeError(cause, label);
           cleanupFailures.push(error);
           internals.errorRegistry.fire(error);
         }
+      };
+      runDisposeStep('ui.dispose', () => ui?.owner.dispose());
+      const observationCleanupFailure = disposeReceiptObservationCaptures();
+      if (observationCleanupFailure !== undefined) cleanupFailures.push(observationCleanupFailure);
+      for (const world of attachedWorlds) {
+        runDisposeStep('world.removeSystem(renderDerived)', () => {
+          transformReleases.get(world)?.();
+          transformReleases.delete(world);
+        });
       }
       attachedWorlds.clear();
       for (const lease of attachedLeases.keys()) {
-        try {
-          lease.dispose();
-        } catch (cause) {
-          const error = wrapDisposeError(cause, 'read-lease.dispose');
-          cleanupFailures.push(error);
-          internals.errorRegistry.fire(error);
-        }
+        runDisposeStep('read-lease.dispose', () => lease.dispose());
       }
       attachedLeases.clear();
-      // Release the current swap-chain image before destroying a resource
-      // wrappers that may share its underlying device allocation. The wgpu
-      // WebGL2 surface owns an explicit SurfaceTexture; leaving this until
-      // after the resource sweep lets wasm drop it against a dead Surface.
-      if (!surfaceReleased) {
-        try {
-          internals.context.unconfigure();
-        } catch (cause) {
-          const error = wrapDisposeError(cause, 'context.unconfigure');
-          cleanupFailures.push(error);
-          internals.errorRegistry.fire(error);
-        }
-      }
+      if (!surfaceReleased)
+        runDisposeStep('context.unconfigure', () => internals.context.unconfigure());
       externalTextureHost.dispose();
-      try {
+      runDisposeStep('renderTargetHost.dispose', () => {
         releaseTargetEnvironments();
         renderTargetHost.dispose();
-      } catch (cause) {
-        const error = wrapDisposeError(cause, 'renderTargetHost.dispose');
-        cleanupFailures.push(error);
-        internals.errorRegistry.fire(error);
-      }
-      // Step 2: release every Buffer / Texture handle owned by the runtime
-      // GPU residency layer (feat-20260601-device/gpu-residency-extraction).
+      });
       for (const [owner, store] of Object.entries({ dynamicTextureStore, gpuStore })) {
-        try {
-          store.destroyAll();
-        } catch (cause) {
-          const error = wrapDisposeError(cause, `${owner}.destroyAll`);
-          cleanupFailures.push(error);
-          internals.errorRegistry.fire(error);
-        }
+        runDisposeStep(`${owner}.destroyAll`, () => store.destroyAll());
       }
-      // Step 3: drain the per-frame render-graph pool + the per-entity
-      // instanceBuffers GPU storage cache. Both walks live on the
-      // RendererState closure (frameState is closure-private).
-      try {
-        primaryOwner.disposeFrameState();
-      } catch (cause) {
-        const error = wrapDisposeError(cause, 'viewOwner.disposeFrameState');
-        cleanupFailures.push(error);
-        internals.errorRegistry.fire(error);
-      }
-      try {
-        renderSystem.releaseProfilerCatalog();
-      } catch (cause) {
-        const error = wrapDisposeError(cause, 'renderSystem.releaseProfilerCatalog');
-        cleanupFailures.push(error);
-        internals.errorRegistry.fire(error);
-      }
-      // Step 4: release feature-owned resources and invoke feature disposal
-      // hooks after render-graph state has been drained. The host is already
-      // idempotent, and its structured cleanup detail is preserved by the
-      // error registry when a feature cleanup fails.
-      try {
+      runDisposeStep('viewOwner.disposeFrameState', () => primaryOwner.disposeFrameState());
+      runDisposeStep('renderSystem.releaseProfilerCatalog', () =>
+        renderSystem.releaseProfilerCatalog(),
+      );
+      runDisposeStep('featureHost.dispose', () => {
         const featureDispose = internals.featureHost?.dispose();
         if (featureDispose !== undefined && !featureDispose.ok) {
           cleanupFailures.push(featureDispose.error);
           internals.errorRegistry.fire(featureDispose.error);
         }
-      } catch (cause) {
-        const error = wrapDisposeError(cause, 'featureHost.dispose');
-        cleanupFailures.push(error);
-        internals.errorRegistry.fire(error);
-      }
-      // This Registry is created by this host. Borrowed World asset owners
-      // remain with their callers; only the host's own content retires here.
-      try {
-        assets.dispose();
-      } catch (cause) {
-        const error = wrapDisposeError(cause, 'assets.dispose');
-        cleanupFailures.push(error);
-        internals.errorRegistry.fire(error);
-      }
-      // Retire assembly-owned device resources only after the surface and
-      // renderer-owned GPU pools have been released. The wgpu WebGL2 surface
-      // still needs a live device while `unconfigure()` presents its pending
-      // image; disposing the scope first lets wasm finalizers race that
-      // presentation and can surface a parking_lot panic in WebKit.
-      try {
+      });
+      runDisposeStep('assets.dispose', () => assets.dispose());
+      runDisposeStep('activeDeviceScope.dispose', () => {
         destroyWaterMaterialFrameEntries(internals.device);
         activeDeviceScope.dispose();
-      } catch (cause) {
-        const error = wrapDisposeError(cause, 'activeDeviceScope.dispose');
-        cleanupFailures.push(error);
-        internals.errorRegistry.fire(error);
-      }
-      // Step 5: the IBL cache is keyed by the retired DeviceScope generation.
-      // It is no longer reachable through the active renderer scope, while
-      // the device teardown owns the child GPU handles.
-      // Step 6: detach the listener registries so a post-dispose error
-      // event (race with the spec layer) does not fan out to user-supplied
-      // listeners (charter P3 explicit failure: post-dispose the renderer
-      // is dead, no observable side-effects). Performed last so steps 1-5
-      // can still surface failures through `errorRegistry.fire`.
+      });
       try {
         internals.lostRegistry.clear();
         internals.errorRegistry.clear();
@@ -3974,15 +3429,7 @@ async function makeWebGPURenderer(
       return recoveryFlight.run();
     },
   };
-  /**
-   * Publish a fully prepared generation and retire the previous owner set.
-   *
-   * This is deliberately synchronous: all candidate state is complete before
-   * entering the function, and no callback or await is allowed between the
-   * active-reference swap and the old-generation retirement. The candidate
-   * carries its own shader adapters, pipeline caches, stores, hooks, and
-   * post-process handles; a failed build never reaches this boundary.
-   */
+  /** Publish a prepared generation synchronously and retire the previous owners. */
   const publishAndRetireRendererGeneration = (
     candidate: RendererGeneration,
     candidatePostProcessResources: RecoveryPostProcessResources,
@@ -3998,24 +3445,10 @@ async function makeWebGPURenderer(
     const previousDynamicTextureStore =
       previousBindings?.dynamicTextureStore ?? dynamicTextureStore;
     const previousScope = previous?.scope ?? activeDeviceScope;
-    // This is the first line of the synchronous publication boundary. The
-    // candidate was already compiled and its setup work completed; now shed
-    // lost-device RendererState owners before installing the candidate state.
     renderSystem.resetForRecover(previous?.pipeline, candidate.device);
-    // Candidate readiness is the first point where the target owner may shed
-    // old physical handles. Keep its device getter pinned to the old device,
-    // but advance its generation so active targets enter their rebuild state;
-    // this call is inside the same synchronous publication boundary.
     renderTargetGeneration = candidate.scope.generation;
     renderTargetHost.recover();
     externalTextureHost.recover();
-    // GPUCanvasContext is canvas-owned rather than generation-owned: the
-    // candidate and previous RHI wrappers address the same underlying
-    // context. Detach the previous configuration first, then configure the
-    // candidate again after that detach. Otherwise the old wrapper's
-    // unconfigure() can silently revoke the candidate's configuration while
-    // candidate.perPassResources.configured still says true, producing a
-    // submitted-but-black recovery frame.
     const previousContext = previous?.context ?? internals.context;
     candidate.pipeline.perPassResources.configured = false;
     previousContext.unconfigure();
@@ -4033,16 +3466,9 @@ async function makeWebGPURenderer(
     viewportHits.invalidate();
     publishRendererGeneration(candidate);
     renderTargetDevice = candidate.device;
-    // Arm the first-frame guard before any publication code can resolve a
-    // fallback pipeline or residency entry. Candidate preparation populated
-    // these caches already; a miss here is a hard recovery failure, not an
-    // opportunity to hide cold work inside the first visible frame.
     renderSystem.publishRecoveryPostProcessResources(candidatePostProcessResources);
     candidate.pipeline.perPassResources.commitBloomResources?.();
     recoveryRootBundle.publish();
-    // RendererState owns frame/feature GPU state; the generation bindings own
-    // residency stores; DeviceScope owns the remaining lifecycle roots. Their
-    // retirement is intentionally centralized and ordered after publication.
     previousGpuStore.destroyAll();
     previousDynamicTextureStore.destroyAll();
     destroyWaterMaterialFrameEntries(previous?.device ?? internals.device);
@@ -4059,21 +3485,6 @@ async function makeWebGPURenderer(
     setCandidateBuildState(state) {
       candidateBuildState = state;
     },
-    getCandidateShaderState: () => candidateShaderState,
-    setCandidateShaderState(state) {
-      candidateShaderState = state;
-    },
-    getCandidatePipelineCacheState: () => candidatePipelineCacheState,
-    setCandidatePipelineCacheState(state) {
-      candidatePipelineCacheState = state;
-    },
-    getCandidateMaterialShaderUvSetCounts: () => candidateMaterialShaderUvSetCounts,
-    setCandidateMaterialShaderUvSetCounts(state) {
-      candidateMaterialShaderUvSetCounts = state;
-    },
-    setCandidateEmptyPostProcessBgl(layout) {
-      candidateEmptyPostProcessBgl = layout;
-    },
     getShader,
     buildPipeline,
     renderSystem,
@@ -4081,4 +3492,400 @@ async function makeWebGPURenderer(
     publishAndRetireRendererGeneration,
   });
   return renderer;
+}
+
+type VolumeEntry =
+  | { readonly kind: 'idle'; readonly sources: VolumetricFogShaderSources }
+  | {
+      readonly kind: 'pending';
+      readonly sources: VolumetricFogShaderSources;
+      readonly completed: PipelinePreparationCompletion;
+    }
+  | { readonly kind: 'prepared'; readonly sources: VolumetricFogShaderSources }
+  | { readonly kind: 'failed'; readonly error: RhiError };
+
+function createDeferredVolumePreparation(deps: {
+  readonly device: () => RhiDevice;
+  readonly isCurrent: (scope: DeviceScope) => boolean;
+  readonly shaderModuleFactory: (device: RhiDevice) => PipelineBuilderShaderModuleFactory;
+  readonly compositeFormat?: (device: RhiDevice) => 'rg11b10ufloat' | 'rgba16float';
+}) {
+  const entries = new WeakMap<DeviceScope, VolumeEntry>();
+  const staleErr = () =>
+    RhiError.unavailable(
+      'volumetric fog preparation owns the current device generation',
+      'prepare the effect again on the replacement Renderer device',
+    );
+  const preparePrograms = (
+    scope: DeviceScope,
+    device: RhiDevice,
+    targetSources: VolumetricFogShaderSources,
+    isCurrent: () => boolean,
+  ) =>
+    prepareVolumePrograms(
+      {
+        device,
+        deviceScope: scope,
+        shaderModuleFactory: deps.shaderModuleFactory(device),
+        isCurrent,
+      },
+      targetSources,
+      deps.compositeFormat?.(device) ?? HDR_COLOR_ATTACHMENT_FORMAT,
+    );
+  return {
+    async installFromBuild(
+      scope: DeviceScope,
+      device: RhiDevice,
+      sources: VolumetricFogShaderSources,
+      preparePipelines: boolean,
+      isCurrent: () => boolean,
+      ensureAlive: () => void,
+    ): Promise<VolumetricFogShaderSources | undefined> {
+      ensureAlive();
+      if (preparePipelines) {
+        await preparePrograms(scope, device, sources, isCurrent);
+        ensureAlive();
+      }
+      entries.set(scope, { kind: preparePipelines ? 'prepared' : 'idle', sources });
+      return preparePipelines ? sources : undefined;
+    },
+    sources(scope: DeviceScope): VolumetricFogShaderSources | undefined {
+      const entry = entries.get(scope);
+      return entry?.kind === 'prepared' ? entry.sources : undefined;
+    },
+    pendingCompletion(scope: DeviceScope): PipelinePreparationCompletion | undefined {
+      const entry = entries.get(scope);
+      return entry?.kind === 'pending' ? entry.completed : undefined;
+    },
+    request(scope: DeviceScope): boolean {
+      const entry = entries.get(scope);
+      if (entry === undefined || entry.kind === 'prepared') return false;
+      if (entry.kind === 'failed') throw entry.error;
+      if (entry.kind === 'pending') return true;
+      const targetSources = entry.sources;
+      const device = deps.device();
+      const isCurrent = (): boolean => deps.isCurrent(scope);
+      const completed: PipelinePreparationCompletion = Promise.resolve()
+        .then(async () => {
+          if (!isCurrent()) throw staleErr();
+          await preparePrograms(scope, device, targetSources, isCurrent);
+          if (!isCurrent()) throw staleErr();
+          entries.set(scope, { kind: 'prepared', sources: targetSources });
+          return ok(undefined);
+        })
+        .catch((cause: unknown) => {
+          const failure =
+            cause instanceof RhiError
+              ? cause
+              : new RhiError({
+                  code: 'shader-compile-failed',
+                  expected: 'volumetric fog prepares its shaders and pipelines',
+                  hint: `inspect the volumetric fog preparation cause: ${String(cause)}`,
+                });
+          if (isCurrent()) entries.set(scope, { kind: 'failed', error: failure });
+          return err(failure);
+        });
+      entries.set(scope, { kind: 'pending', sources: targetSources, completed });
+      return true;
+    },
+  };
+}
+
+// forgeax-async-whitelist: dom-native - prepare the declared native shader modules.
+async function prewarmFullscreenFeatureModules(
+  internals: Pick<WebGPURendererInternals, 'pack' | 'errorRegistry'>,
+  feature: RenderFeature<unknown>,
+  device: RhiDevice,
+  adapter: ShaderDeviceAdapterInternal,
+  retain: (label: string, module: ShaderModule) => void,
+  generationIsCurrent: () => boolean,
+): Promise<Result<void, RhiError>> {
+  for (const postProcess of feature.requiredFullscreenPostProcesses ?? []) {
+    const label = postProcessShaderModuleLabel(postProcess);
+    const shaderResult = await (
+      internals.pack.createShaderModule ?? invokeDeviceCreateShaderModule
+    )(device, { code: postProcess.source, label });
+    if (!shaderResult.ok) {
+      internals.errorRegistry.fire(shaderResult.error);
+      return err(shaderResult.error);
+    }
+    if (!generationIsCurrent())
+      return err(
+        RhiError.unavailable(
+          'the installing Feature keeps its device generation',
+          'retry Feature installation after Renderer recovery',
+        ),
+      );
+    retain(label, shaderResult.value);
+    adapter.seedModule(label, shaderResult.value, postProcess.source);
+  }
+  return ok(undefined);
+}
+
+const VERTEX_ALPHA_BLEND: GPUBlendState = {
+  color: { operation: 'add', srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
+  alpha: { operation: 'add', srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+};
+
+function fullscreenDepthStencil(entry: PostProcessShaderEntry): GPUDepthStencilState | undefined {
+  if (entry.stencilMask === undefined)
+    return entry.depthOutput === undefined
+      ? undefined
+      : { format: entry.depthOutput, depthWriteEnabled: true, depthCompare: 'always' };
+  const write = entry.stencilMask === 'write';
+  const face: GPUStencilFaceState = write
+    ? { compare: 'always', passOp: 'replace' }
+    : { compare: 'equal' };
+  return {
+    format: 'depth24plus-stencil8',
+    depthWriteEnabled: false,
+    depthCompare: 'always',
+    stencilFront: face,
+    stencilBack: face,
+    stencilReadMask: 1,
+    stencilWriteMask: write ? 1 : 0,
+  };
+}
+
+/** Only the renderer's own deferred sources can bypass the async module wait. */
+function createFullscreenPipelineBuilder(input: {
+  readonly device: () => RhiDevice;
+  readonly adapter: (mode?: 'validated' | 'immediate') => ShaderDeviceAdapterInternal;
+  readonly nativeImmediate: boolean;
+  readonly errorRegistry: { fire(error: RhiError): void };
+  readonly viewLayout: () => BindGroupLayout | undefined;
+  readonly emptyLayout: () => BindGroupLayout | null;
+  readonly publishEmptyLayout: (layout: BindGroupLayout) => void;
+}) {
+  return (
+    entry: PostProcessShaderEntry,
+    bgl: BindGroupLayout,
+    colorFormats: readonly GPUTextureFormat[],
+    label: string,
+    colorState?: MaterialRenderState,
+    rendererOwnedSource = false,
+  ): RenderPipeline | null => {
+    const device = input.device();
+    const fail = (error: RhiError): null => {
+      input.errorRegistry.fire(error);
+      return null;
+    };
+    const immediate =
+      rendererOwnedSource && input.nativeImmediate && device.caps.backendKind === 'webgpu';
+    const moduleResult = input
+      .adapter(immediate ? 'immediate' : 'validated')
+      .createShaderModule({ code: entry.source, label: postProcessShaderModuleLabel(entry) });
+    if (!moduleResult.ok)
+      return moduleResult.error.code === 'rhi-not-available' ? null : fail(moduleResult.error);
+    let emptyLayout = input.emptyLayout();
+    const isFxaaPipeline = label.startsWith(`post-process-${FXAA_POST_PROCESS_ID}-pso-`);
+    if (!isFxaaPipeline && entry.usesView !== true && emptyLayout === null) {
+      const bglRes = device.createBindGroupLayout({ entries: [] });
+      if (!bglRes.ok) return fail(bglRes.error);
+      emptyLayout = bglRes.value;
+      input.publishEmptyLayout(bglRes.value);
+    }
+    const group0Layout = (entry.usesView === true ? input.viewLayout() : undefined) ?? emptyLayout;
+    if (group0Layout === null || group0Layout === undefined)
+      return fail(new Error('fullscreen post-process View layout is unavailable') as never);
+    const layoutRes = device.createPipelineLayout({
+      label: `${label}-layout`,
+      bindGroupLayouts: isFxaaPipeline ? [bgl] : [group0Layout, bgl],
+    });
+    if (!layoutRes.ok) return fail(layoutRes.error);
+    const pipelineRes = device.createRenderPipeline({
+      label,
+      layout: layoutRes.value,
+      vertex: {
+        module: moduleResult.value,
+        entryPoint: 'vs_main',
+        buffers:
+          entry.vertexLayout === 'clip-position-color'
+            ? [...CLIP_POSITION_COLOR_VERTEX_BUFFERS]
+            : [],
+      },
+      fragment: {
+        module: moduleResult.value,
+        entryPoint: entry.fragmentEntryPoint ?? 'fs_main',
+        targets: colorFormats.map((format, index) =>
+          colorState === undefined
+            ? entry.vertexLayout === undefined
+              ? { format }
+              : { format, blend: VERTEX_ALPHA_BLEND }
+            : materialColorTarget(format, colorState, index),
+        ),
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none', frontFace: 'ccw' },
+      depthStencil: fullscreenDepthStencil(entry),
+      multisample: undefined,
+    });
+    return pipelineRes.ok ? pipelineRes.value : fail(pipelineRes.error);
+  };
+}
+
+type CameraViewsHandle = ReturnType<typeof createCameraViews>;
+type ProfileSelector = ReturnType<typeof createRenderProfileSelection>;
+
+function freezeViewportOutputResolution(
+  resolved: Pick<
+    ViewportOutputResolution,
+    'enabled' | 'requestedMode' | 'effectiveMode' | 'activePath' | 'unavailableReason' | 'caveats'
+  >,
+): ViewportOutputInspection {
+  return Object.freeze({
+    enabled: resolved.enabled,
+    requestedMode: resolved.requestedMode,
+    effectiveMode: resolved.effectiveMode,
+    activePath: resolved.activePath,
+    ...(resolved.unavailableReason === undefined
+      ? {}
+      : { unavailableReason: resolved.unavailableReason }),
+    caveats: Object.freeze([...resolved.caveats]),
+  });
+}
+
+const viewportExtensionOf = (
+  internals: Pick<WebGPURendererInternals, 'viewportOutput' | 'options'>,
+): ViewportOutputExtension | undefined =>
+  internals.viewportOutput ?? internals.options?.viewportOutput;
+
+const invalidOp = (
+  operation: 'set-profile' | 'set-output-color-space' | 'set-viewport-output',
+  cause: RendererOperationCause,
+) => err(new RendererOperationError('frame-input-invalid', { operation, cause }));
+
+function resolveViewportOutput(
+  internals: WebGPURendererInternals,
+  cameraViews: CameraViewsHandle,
+  selectedProfile: () => StandardProfile,
+  ext: ViewportOutputExtension,
+): ViewportOutputInspection {
+  const inspected = cameraViews.currentOwner;
+  const profile = selectedProfile();
+  return freezeViewportOutputResolution(
+    ext.resolveView({
+      deviceCaps: internals.device.caps,
+      deviceLimits: internals.device.limits,
+      antialias: inspected.frameState.lastSuccessfulCameraAntialias,
+      profile,
+      ambientOcclusionEnabled: profile.ambientOcclusion?.enabled ?? false,
+      compactGbuffer: profile.gbufferFormat === 'default',
+      hasReceiverGeometry: profile.gbufferFormat !== 'default',
+    }),
+  );
+}
+
+function setRendererProfile(
+  internals: WebGPURendererInternals,
+  cameraViews: CameraViewsHandle,
+  selectProfile: ProfileSelector,
+  getActiveProfile: () => RenderProfile,
+  setActiveProfile: (profile: RenderProfile) => void,
+  profile: RenderProfile,
+): RenderResult<void, RenderError> {
+  const activeProfile = getActiveProfile();
+  if (
+    activeProfile.configurationRevision !== undefined &&
+    profile?.configurationRevision === undefined
+  )
+    return invalidOp(
+      'set-profile',
+      new RendererContractFailureError(
+        'draw',
+        'Use App.configuration for a managed Renderer; constructor policy cannot bypass its revision',
+      ),
+    );
+  const invalid = selectProfile.validate(profile, internals.device);
+  if (invalid !== undefined)
+    return invalidOp('set-profile', new RendererContractFailureError('draw', invalid));
+  const previous = activeProfile;
+  setActiveProfile(freezeRenderProfile(profile));
+  try {
+    cameraViews.configureStandard(undefined);
+    return ok(undefined);
+  } catch (cause) {
+    setActiveProfile(previous);
+    try {
+      cameraViews.configureStandard(undefined);
+    } catch {
+      /* Preserve original failure. */
+    }
+    return err(
+      new RendererOperationError('graph-build-failed', {
+        operation: 'set-profile',
+        cause: structuredRendererCause(cause, 'set-profile'),
+      }),
+    );
+  }
+}
+
+function setRendererOutputColorSpace(
+  internals: WebGPURendererInternals,
+  pipelineState: PipelineState | null,
+  colorSpace: OutputColorSpace,
+): RenderResult<void, RenderError> {
+  if (!isOutputColorSpace(colorSpace))
+    return invalidOp('set-output-color-space', {
+      code: 'output-color-space-invalid',
+      expected: `one of ${OUTPUT_COLOR_SPACES.join(' | ')}`,
+      hint: "pass 'srgb' or 'display-p3'",
+      detail: { received: String(colorSpace) },
+    });
+  const state = internals.outputColorSpace;
+  if (state === undefined || state.requested === colorSpace) return ok(undefined);
+  state.requested = colorSpace;
+  if (pipelineState !== null) pipelineState.perPassResources.configured = false;
+  return ok(undefined);
+}
+
+function setRendererViewportOutput(
+  internals: WebGPURendererInternals,
+  cameraViews: CameraViewsHandle,
+  selectedProfile: () => StandardProfile,
+  mode: ViewportOutputMode,
+): RenderResult<ViewportOutputInspection, RenderError> {
+  if (!isViewportOutputMode(mode))
+    return invalidOp('set-viewport-output', {
+      code: 'viewport-output-mode-invalid',
+      expected: `one of ${VIEWPORT_OUTPUT_MODES.join(' | ')}`,
+      hint: "pass a supported ViewportOutputMode such as 'lit' or 'base-color'",
+      detail: { received: String(mode) },
+    });
+  const ext = viewportExtensionOf(internals);
+  if (ext === undefined) {
+    if (mode === 'lit') return ok(defaultViewportOutputInspection(false));
+    return invalidOp('set-viewport-output', {
+      code: 'viewport-output-unavailable',
+      expected: 'a renderer created with the optional debug-view extension',
+      hint: 'enable viewportDebugView or pass viewportOutput: createViewportOutputExtension()',
+      detail: { requestedMode: mode },
+    });
+  }
+  ext.setMode(mode);
+  return ok(resolveViewportOutput(internals, cameraViews, selectedProfile, ext));
+}
+
+function getRendererViewportOutput(
+  internals: WebGPURendererInternals,
+  cameraViews: CameraViewsHandle,
+  selectedProfile: () => StandardProfile,
+): ViewportOutputInspection {
+  const ext = viewportExtensionOf(internals);
+  if (ext === undefined) return defaultViewportOutputInspection(false);
+  const last = cameraViews.currentOwner.frameState.viewportOutputResolution;
+  if (last !== undefined && last.requestedMode === ext.getMode())
+    return freezeViewportOutputResolution(last);
+  return resolveViewportOutput(internals, cameraViews, selectedProfile, ext);
+}
+
+function projectViewportOutputInspectionField(
+  internals: WebGPURendererInternals,
+  cameraViews: CameraViewsHandle,
+  selectedProfile: () => StandardProfile,
+  wantViewportOutput: boolean,
+  explicitlyRequested: boolean,
+): { readonly viewportOutput?: ViewportOutputInspection } {
+  if (!wantViewportOutput || (viewportExtensionOf(internals) === undefined && !explicitlyRequested))
+    return {};
+  return { viewportOutput: getRendererViewportOutput(internals, cameraViews, selectedProfile) };
 }

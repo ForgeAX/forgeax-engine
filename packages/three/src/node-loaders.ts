@@ -1,15 +1,44 @@
 import UpstreamNodeLoader from 'three/src/loaders/nodes/NodeLoader.js';
 import UpstreamNodeMaterialLoader from 'three/src/loaders/nodes/NodeMaterialLoader.js';
 import UpstreamNodeObjectLoader from 'three/src/loaders/nodes/NodeObjectLoader.js';
+import type NodeMaterial from 'three/src/materials/nodes/NodeMaterial.js';
 import type Node from 'three/src/nodes/core/Node.js';
 import type { NodeJSONIntermediateOutputData } from 'three/src/nodes/core/Node.js';
-import type { LoadingManager, Material, Texture } from 'three/src/Three.Core.js';
-
 import type {
-  NodeLoaderContract,
-  NodeMaterialLoaderContract,
-  NodeObjectLoaderContract,
-} from './node-loader-types';
+  Loader,
+  LoadingManager,
+  Material,
+  MaterialLoader,
+  ObjectLoader,
+  Texture,
+} from 'three/src/Three.Core.js';
+
+// Type corrections only: r187 registry values are constructors, never Node/Material instances.
+
+type NodeTypes = Record<string, new (...args: never[]) => Node>;
+type NodeMaterialTypes = Record<string, new (...args: never[]) => NodeMaterial>;
+interface NodeLoaderContract extends Loader<Node> {
+  nodes: NodeTypes;
+  textures: Record<string, Texture>;
+  setNodes(value: NodeTypes): this;
+  setTextures(value: Record<string, Texture>): this;
+  parseNodes(input: unknown): Record<string, Node>;
+  parse(input: unknown): Node;
+  createNodeFromType(type: string): Node;
+}
+interface NodeMaterialLoaderContract extends MaterialLoader {
+  nodes: Record<string, Node>;
+  nodeMaterials: NodeMaterialTypes;
+  setNodes(value: Record<string, Node>): this;
+  setNodeMaterials(value: NodeMaterialTypes): this;
+}
+interface NodeObjectLoaderContract extends ObjectLoader {
+  nodes: NodeTypes;
+  nodeMaterials: NodeMaterialTypes;
+  setNodes(value: NodeTypes): this;
+  setNodeMaterials(value: NodeMaterialTypes): this;
+  parseNodes(input: unknown, textures: Record<string, Texture>): Record<string, Node>;
+}
 
 // Preserve the source implementations; only the inherited registry declaration changes.
 const NodeLoaderSource = UpstreamNodeLoader as unknown as {

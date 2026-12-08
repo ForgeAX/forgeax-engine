@@ -1,5 +1,4 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { defineSystem } from '@forgeax/engine-ecs';
 import { PlanarCaptureState } from '../capture/planar-state';
 import { PlanarTargetLease } from '../capture/planar-target';
 import type { RenderFeatureFrameInput, RenderFeaturePlanExecution } from '../features/host';
@@ -19,10 +18,10 @@ import {
 } from './feature-systems';
 import { ViewRecorder } from './render-views';
 import { RenderPrepare, renderSubmission } from './render-world';
-import { requireViewField } from './view-field';
+import { addSimpleSystem, requireViewState } from './view-field';
 import { stagedViewInputs, ViewFrame, type ViewFrameState } from './view-frame-systems';
 import { recordContext } from './view-record-context';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 /** The Feature view identity of a display camera's planar mirror face. */
 export function planarFaceIdentity(display: Pick<CameraSnapshot, 'entityKey'> | undefined): string {
@@ -120,35 +119,24 @@ export function planarFaceFeatureWork(
  * `render-feature-open` merges these inputs after the display views'.
  */
 export function registerCaptureFaceFeatureSystem(world: World): void {
-  const systemToken1 = defineSystem({
-    sets: [RenderCaptureFaceInputsOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderPrepare, {
+    set: RenderCaptureFaceInputsOrder,
     name: RENDER_CAPTURE_FACE_INPUTS_SYSTEM,
     after: [RenderFeatureViewsOrder],
     queries: [{ read: [ViewRecorder, ViewFrame] }],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
+    fn: (w, [rows]) => {
+      const frame = renderSubmission(w).frame;
       const inputs: RenderFeatureFrameInput[] = [];
       rows.forEach((row) => {
         const entity = row.entity;
-        const staged = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
+        const staged = requireViewState<ViewFrameState>(w, entity, ViewFrame);
         if (staged.frame !== frame) return;
         try {
-          const input = planarFaceInput(
-            world,
-            entity,
-            staged,
-            ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
-          );
+          const input = planarFaceInput(w, entity, staged, requireViewOwner(w, entity));
           if (input !== undefined) inputs.push(input);
-        } catch {
-          // The face is optional Feature work; the capture schedule reports mirror failures.
-        }
+        } catch {}
       });
-      stageCaptureFaceInputs(world, inputs);
+      stageCaptureFaceInputs(w, inputs);
     },
   });
-  world.addSystem(RenderPrepare, systemToken1).unwrap();
 }

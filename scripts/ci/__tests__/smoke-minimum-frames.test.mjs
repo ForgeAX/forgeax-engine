@@ -256,13 +256,6 @@ test('core fleet conserves every retained frame and semantic owner', () => {
   );
   assert.deepEqual(
     entries
-      .filter((e) => e.package === '@forgeax/hello-transform-gizmo')
-      .map((e) => e.gateId)
-      .sort(),
-    ['hello-transform-gizmo/browser', 'hello-transform-gizmo/smoke'],
-  );
-  assert.deepEqual(
-    entries
       .filter((e) => e.package === '@forgeax/app-learn-render-6-pbr-4-transmission-refraction')
       .map((e) => [e.gateId, e.commandId, e.oracle])
       .sort(),
@@ -505,51 +498,6 @@ test('a receipt cannot mask an explicit skipped gate', () => {
     }),
     false,
   );
-});
-
-test('CI lightweight routing reaches only the TransformGizmo browser child', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'forgeax-gizmo-routing-'));
-  const previous = Object.fromEntries(
-    ['CI', 'FORGEAX_BROWSER_CI_LIGHTWEIGHT'].map((key) => [key, process.env[key]]),
-  );
-  const probe = join(directory, 'probe.mjs');
-  writeFileSync(
-    probe,
-    "console.log('lightweight=' + (process.env.FORGEAX_BROWSER_CI_LIGHTWEIGHT ?? 'unset')); console.log('[forgeax-smoke-receipt] ' + JSON.stringify({schemaVersion:1, gateId:process.argv[2], commandId:'smoke', framesObserved:Number(process.env.SMOKE_MIN_FRAMES), completed:true}));",
-  );
-  try {
-    delete process.env.FORGEAX_BROWSER_CI_LIGHTWEIGHT;
-    for (const [ci, gateId, expected] of [
-      ['true', 'hello-transform-gizmo/browser', '1'],
-      ['true', 'hello-transform-gizmo/smoke', 'unset'],
-      ['true', 'hello-other/browser', 'unset'],
-      ['false', 'hello-transform-gizmo/browser', 'unset'],
-    ]) {
-      process.env.CI = ci;
-      const result = await smoke.runEntry({
-        entry: {
-          ...entry,
-          gateId,
-          command: `${JSON.stringify(process.execPath)} ${JSON.stringify(probe)} ${JSON.stringify(gateId)}`,
-        },
-        shardIndex: 0,
-        reportPath: join(directory, 'shard.json'),
-        timeoutMs: 10000,
-      });
-      assert.equal(result.status, 'pass');
-      assert.match(
-        readFileSync(join(directory, result.logPath), 'utf8'),
-        new RegExp(`lightweight=${expected}`),
-      );
-      assert.equal(result.framesObserved, 60);
-    }
-  } finally {
-    for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-    rmSync(directory, { recursive: true, force: true });
-  }
 });
 
 function driver(presentations, completion = { ok: true }) {

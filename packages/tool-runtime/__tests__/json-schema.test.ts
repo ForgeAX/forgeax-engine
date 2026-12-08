@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { parseToolJsonSchema, toolJsonSchema } from '../src/json-schema.js';
+import { parseToolJsonSchema, toolJsonSchema } from '../src/command-contract.js';
 
 it('enforces serialized array bounds before admitting nested items', () => {
   const schema = toolJsonSchema(JSON.parse('{"type":"object","properties":{"reads":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"integer"}}}}'));

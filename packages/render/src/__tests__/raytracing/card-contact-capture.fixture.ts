@@ -141,6 +141,7 @@ export async function prepareCardContactCapture() {
           triangleOnSegment(biased, directional, 4, blocker)
         )
           continue;
+        const towardReceiver: V3 = [-directional[0], -directional[1], -directional[2]];
         return {
           source,
           instances,
@@ -160,10 +161,10 @@ export async function prepareCardContactCapture() {
             {
               kind: 1,
               position: [0, 0, 0] as V3,
-              direction: [-delta[0], -delta[1], -delta[2]] as V3,
+              direction: towardReceiver,
             },
             { kind: 2, position: original.light, direction: [0, 0, -1] as V3 },
-            { kind: 3, position: original.light, direction: [0, 0, -1] as V3 },
+            { kind: 3, position: original.light, direction: towardReceiver },
             { kind: 2, position: [0.75, 0, 0.5] as V3, direction: [0, 0, -1] as V3 },
           ],
         };

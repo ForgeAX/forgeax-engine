@@ -1,6 +1,10 @@
 // biome-ignore-all lint/style/noNonNullAssertion: valid enclosure fixtures must fail if any expected bound or lane is absent.
 import { describe, expect, it } from 'vitest';
-import { type AnimatedBoundsNode, deriveConservativeAnimatedBounds } from '../animated-bounds';
+import {
+  type AnimatedBoundsNode,
+  deriveConservativeAnimatedBounds,
+  morphPositionExtent,
+} from '../animated-bounds';
 
 const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 const node = (parent: number | null = null): AnimatedBoundsNode => ({
@@ -115,6 +119,26 @@ describe('conservative imported animation bounds', () => {
     })!;
     contains(bounds, [-7, -2, -1]);
     contains(bounds, [5, 2, 1]);
+  });
+  it('encloses signed morphs after the second joint shears the vertex', () => {
+    const first = [-2, 1, 0];
+    const second = [1, -3, 2];
+    const extent = morphPositionExtent(3, [{ position: first }, { position: second }], 1)!;
+    expect(Array.from(extent)).toEqual([3, 4, 2]);
+    const binds = new Float32Array([...identity, ...identity]);
+    binds[16 + 4] = -2;
+    binds[16 + 9] = 3;
+    binds[16 + 12] = 5;
+    const bounds = deriveConservativeAnimatedBounds({
+      nodes: [node(), node(0), node(0)],
+      jointNodes: [0, 2],
+      inverseBindMatrices: binds,
+      meshes: [{ ...mesh, joints: [1, 0, 0, 0], morphExtent: extent }],
+      channels: [],
+    })!;
+    for (const x of [-2, 4])
+      for (const y of [-4, 4])
+        for (const z of [-2, 2]) contains(bounds, [x - 2 * y + 5, y + 3 * z, z]);
   });
   it('refuses singular, malformed and incomplete producer facts', () => {
     const input = {

@@ -1,8 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  createStandaloneRuntimeAssetBinding,
-  runtimeScopePath,
-} from '../src/runtime-scope';
+import { createStandaloneRuntimeAssetBinding, runtimeScopePath } from '../src/index';
 
 describe('runtime scope binding', () => {
   it('derives catalog, import, and package endpoints from one identity', () => {

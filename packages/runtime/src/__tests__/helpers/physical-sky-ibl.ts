@@ -197,9 +197,13 @@ export async function verifyPhysicalSkyIbl(
     return drawReadyFrame(renderer, { source: lease });
   };
   const observations: unknown[] = [];
+  let sampleName: string | undefined;
+  let completedFrames = 0;
   const sample = async (name: string, ibl: boolean) => {
+    sampleName = name;
+    completedFrames = 0;
     const work = await captureSkyWork(recorder, draw, save, name, ibl);
-    for (let frame = 0; frame < 60; frame++) await draw();
+    for (; completedFrames < 60; completedFrames++) await draw();
     const capture = await captureForwardGtaoLinearHdr(renderer, draw);
     await image(name, capture);
     const pixels = rgb(capture);
@@ -208,7 +212,7 @@ export async function verifyPhysicalSkyIbl(
     observations.push({
       name,
       receipt: capture.receipt,
-      completedFrames: 60,
+      completedFrames,
       diffuse,
       specular,
       work,
@@ -284,20 +288,25 @@ export async function verifyPhysicalSkyIbl(
       ),
     );
   } catch (error) {
-    const pending = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
-    try {
-      await draw();
-    } catch {
-      /* Preserve failing work. */
-    }
-    (await recorder.frameBoundary()).unwrap();
-    const tape = await pending;
-    if (tape.ok) await save('failure.rhitape', compactTape(tape.value).bytes);
+    const cause = error instanceof Error ? { message: error.message, stack: error.stack } : error;
     await save(
       'failure.json',
-      new TextEncoder().encode(JSON.stringify({ error: String(error), errors, observations })),
+      new TextEncoder().encode(
+        JSON.stringify({ sampleName, completedFrames, cause, errors, observations }),
+      ),
     );
+    // A lost queue may also prevent the diagnostic snapshot. Keep the original failure.
+    try {
+      const pending = recorder.captureFrame();
+      if ((await recorder.frameBoundary()).ok) {
+        await draw().catch(() => undefined);
+        await recorder.frameBoundary();
+        const tape = await pending;
+        if (tape.ok) await save('failure.rhitape', compactTape(tape.value).bytes);
+      }
+    } catch {
+      // The original failure and last completed sample are already recorded.
+    }
     throw error;
   } finally {
     unsubscribe();

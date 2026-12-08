@@ -32,13 +32,11 @@ export class StreamBudget {
     public maxBytes = 64 * 1024 * 1024,
     public retained = () => 0,
   ) {}
+  used(): number {
+    return this.retained() + this.encodedBytes + this.pcmBytes + this.pendingBytes;
+  }
   reserve(bytes: number): boolean {
-    if (
-      this.pendingReads >= 8 ||
-      this.retained() + this.encodedBytes + this.pcmBytes + this.pendingBytes + bytes >
-        this.maxBytes
-    )
-      return false;
+    if (this.pendingReads >= 8 || this.used() + bytes > this.maxBytes) return false;
     this.pendingBytes += bytes;
     this.pendingReads++;
     return true;
@@ -93,36 +91,25 @@ export class PcmStreamPlayer {
     this.manifest = clip.stream;
     this.context = context;
     this.metadataBytes = JSON.stringify(clip.stream).length * 2;
-    if (
-      budget.retained() +
-        budget.encodedBytes +
-        budget.pcmBytes +
-        budget.pendingBytes +
-        this.metadataBytes >
-      budget.maxBytes
-    ) {
+    this.paused = options.paused;
+    this.rate = options.rate;
+    this.loop = options.loop;
+    if (budget.used() + this.metadataBytes > budget.maxBytes) {
       this.metadataBytes = 0;
       this.paused = true;
-      this.rate = options.rate;
-      this.loop = options.loop;
       this.position = options.position;
       this.nextFrame = 0;
       this.fail('budget-exceeded', 'stream metadata exceeds the shared byte budget');
       return;
     }
     budget.pendingBytes += this.metadataBytes;
-    this.paused = options.paused;
-    this.rate = options.rate;
-    this.loop = options.loop;
     this.position = this.normalize(options.position);
     this.nextFrame = Math.round(this.position * clip.stream.sampleRate);
     if (!validAudioStream(clip.stream)) {
       this.fail('unsupported-format', 'invalid PCM16 stream manifest');
       return;
     }
-    this.status = this.paused ? 'paused' : 'buffering';
-    this.startTimer();
-    this.pump();
+    this.restart();
   }
   private readonly loop: boolean;
   get nodes(): readonly AudioBufferSourceNode[] {
@@ -150,44 +137,43 @@ export class PcmStreamPlayer {
       error: this.error,
     };
   }
-  seek(position: number): void {
-    if (this.disposed || this.metadataBytes === 0 || !Number.isFinite(position) || position < 0)
-      return;
-    this.reset();
-    this.position = this.normalize(position);
+  private restart(): void {
     this.nextFrame = Math.round(this.position * this.manifest.sampleRate);
-    this.pendingSeek = true;
     this.status = this.paused ? 'paused' : 'buffering';
-    this.error = null;
     this.startTimer();
     this.pump();
+  }
+  private charge(kind: 'encodedBytes' | 'pcmBytes' | 'pendingBytes', delta: number): void {
+    this.budget[kind] += delta;
+    this[kind] += delta;
+  }
+  private reconfigure(apply: () => void, updatePos = true): void {
+    if (this.disposed || this.metadataBytes === 0) return;
+    if (updatePos) this.updatePosition();
+    this.reset();
+    apply();
+    this.restart();
+  }
+  seek(position: number): void {
+    if (!Number.isFinite(position) || position < 0) return;
+    this.reconfigure(() => {
+      this.position = this.normalize(position);
+      this.pendingSeek = true;
+      this.error = null;
+    }, false);
   }
   setPaused(paused: boolean): void {
-    if (paused === this.paused || this.disposed || this.metadataBytes === 0) return;
-    this.updatePosition();
-    this.reset();
-    this.paused = paused;
-    this.nextFrame = Math.round(this.position * this.manifest.sampleRate);
-    this.status = paused ? 'paused' : 'buffering';
-    this.startTimer();
-    this.pump();
+    if (paused !== this.paused) this.reconfigure(() => (this.paused = paused));
   }
   setRate(rate: number): void {
-    if (!Number.isFinite(rate) || rate <= 0 || this.disposed || this.metadataBytes === 0) return;
-    this.updatePosition();
-    this.reset();
-    this.rate = rate;
-    this.nextFrame = Math.round(this.position * this.manifest.sampleRate);
-    this.status = this.paused ? 'paused' : 'buffering';
-    this.startTimer();
-    this.pump();
+    if (Number.isFinite(rate) && rate > 0) this.reconfigure(() => (this.rate = rate));
   }
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.budget.pendingBytes -= this.metadataBytes;
     this.reset();
-    if (this.timer) clearInterval(this.timer);
+    this.stopTimer();
   }
   private normalize(seconds: number): number {
     const duration = this.manifest.frames / this.manifest.sampleRate;
@@ -217,8 +203,7 @@ export class PcmStreamPlayer {
         /* Already ended. */
       }
       segment.node.disconnect();
-      this.budget.pcmBytes -= segment.bytes;
-      this.pcmBytes -= segment.bytes;
+      this.charge('pcmBytes', -segment.bytes);
     }
     this.segments.length = 0;
     this.nextAt = 0;
@@ -257,8 +242,7 @@ export class PcmStreamPlayer {
       if (!segment) break;
       segment.node.onended = null;
       segment.node.disconnect();
-      this.budget.pcmBytes -= segment.bytes;
-      this.pcmBytes -= segment.bytes;
+      this.charge('pcmBytes', -segment.bytes);
     }
     if (this.paused) {
       this.pendingSeek = false;
@@ -345,11 +329,9 @@ export class PcmStreamPlayer {
         }
         if (!valid()) return;
         if (offset !== encoded) throw new StreamReadError('network-failed', 'truncated PCM window');
-        this.encodedBytes += encoded;
-        this.budget.encodedBytes += encoded;
+        this.charge('encodedBytes', encoded);
         // The reservation already includes the retained encoded window.
-        this.budget.pendingBytes -= encoded;
-        this.pendingBytes -= encoded;
+        this.charge('pendingBytes', -encoded);
         const digest = await crypto.subtle.digest('SHA-256', bytes.buffer);
         if (!valid()) return;
         const hex = Array.from(new Uint8Array(digest), (byte) =>
@@ -363,10 +345,8 @@ export class PcmStreamPlayer {
           this.manifest.sampleRate,
         );
         accountedPcm = pcm;
-        this.budget.pcmBytes += pcm;
-        this.pcmBytes += pcm;
-        this.budget.pendingBytes -= pcm;
-        this.pendingBytes -= pcm;
+        this.charge('pcmBytes', pcm);
+        this.charge('pendingBytes', -pcm);
         const view = new DataView(bytes.buffer);
         for (let channel = 0; channel < this.manifest.channels; channel++) {
           const samples = buffer.getChannelData(channel);
@@ -407,14 +387,9 @@ export class PcmStreamPlayer {
         }
       } finally {
         clearTimeout(timeout);
-        if (accountedPcm) {
-          this.budget.pcmBytes -= accountedPcm;
-          this.pcmBytes -= accountedPcm;
-        }
-        this.budget.encodedBytes -= this.encodedBytes;
-        this.encodedBytes = 0;
-        this.budget.pendingBytes -= this.pendingBytes;
-        this.pendingBytes = 0;
+        if (accountedPcm) this.charge('pcmBytes', -accountedPcm);
+        this.charge('encodedBytes', -this.encodedBytes);
+        this.charge('pendingBytes', -this.pendingBytes);
         this.budget.pendingReads--;
         this.reading = false;
         if (this.controller === controller) this.controller = undefined;

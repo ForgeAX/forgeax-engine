@@ -4,18 +4,16 @@ import { createMaterialShaderProgram, type MaterialShaderArtifact } from '@forge
 import { expect, it, vi } from 'vitest';
 import type { MaterialShaderPipelineEntry } from '../../record/render-context';
 import { gpuLanePreparesAsynchronously } from '../batch-execution';
-import {
-  createRasterPipelines,
-  type ProjectedRasterPipelines,
-  type RasterPipelineShape,
-} from '../production-raster-classes';
+import { createRasterPipelines, type RasterPipelineShape } from '../production-raster-classes';
 import type { MaterialAbiRasterAdapter } from '../production-raster-material';
 
 function fixture() {
   const ready = { pipeline: {} as RenderPipeline } as MaterialShaderPipelineEntry;
   const get = vi.fn(() => ready);
   const prepare = vi.fn(() => null);
+  const artifacts: MaterialShaderArtifact[] = [];
   const pipeline: MaterialAbiRasterAdapter['pipeline'] = (...args) => {
+    artifacts.push(args[7]);
     const factory = args[11] ?? get;
     const entry = factory('test::raster', false);
     return entry === null
@@ -42,25 +40,28 @@ function fixture() {
     topology: 'triangle-list',
     preparationFactory: prepare,
   } as unknown as RasterPipelineShape;
-  return { pipelines: createRasterPipelines(shape), get, prepare };
+  return { pipelines: createRasterPipelines(shape), get, prepare, artifacts };
 }
 
 it.each([
-  'pipelineFor',
-  'opaquePipelineFor',
-  'gbufferPipelineFor',
-  'sceneVelocityPipelineFor',
-  'temporalPipelineFor',
-  'coveragePipelineFor',
-] satisfies (keyof ProjectedRasterPipelines)[])('keeps %s encoding synchronous until explicit preparation', (name) => {
+  { entry: undefined, coverage: false },
+  { entry: 'fs_opaque', coverage: false },
+  { entry: 'fs_gbuffer', coverage: false },
+  { entry: 'fs_scene_velocity', coverage: false },
+  { entry: 'fs_temporal', coverage: false },
+  { entry: 'fs_temporal', coverage: true },
+])('keeps $entry (coverage $coverage) synchronous until explicit preparation', ({
+  entry,
+  coverage,
+}) => {
   const f = fixture();
-  const selected = f.pipelines[name];
-  if (selected === undefined) throw new Error('Required raster entry is unavailable');
-  expect(selected(['rgba16float']).ok).toBe(true);
+  expect(f.pipelines(entry, coverage)(['rgba16float']).ok).toBe(true);
+  expect(f.artifacts[0]?.fragmentEntry).toBe(entry);
   expect(f.prepare).not.toHaveBeenCalled();
   expect(f.get).toHaveBeenCalledTimes(1);
   const pending = fixture();
-  expect(pending.pipelines[name]?.(['rgba16float'], undefined, true).ok).toBe(false);
+  expect(pending.pipelines(entry, coverage)(['rgba16float'], undefined, true).ok).toBe(false);
+  expect(pending.artifacts[0]?.fragmentEntry).toBe(entry);
   expect(pending.prepare).toHaveBeenCalledTimes(1);
   expect(pending.get).not.toHaveBeenCalled();
 });

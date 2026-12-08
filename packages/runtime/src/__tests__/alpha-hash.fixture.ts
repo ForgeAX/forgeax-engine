@@ -32,6 +32,13 @@ function statistics(values: readonly number[]) {
   return { mean, variance: values.reduce((a, b) => a + (b - mean) ** 2, 0) / values.length };
 }
 
+/** Temporal filter of the accumulation phase; only TAA Deferred captures its resolve. */
+function accumulationFilter(temporal: 'taa' | 'tsr' | undefined, renderPath: string | undefined) {
+  return temporal === 'tsr'
+    ? { name: 'tsr', antialias: 5, captureFinal: false }
+    : { name: 'taa', antialias: 3, captureFinal: renderPath === 'deferred' };
+}
+
 /** Real Renderer path, shared by browser WebGPU and native Dawn. */
 export async function verifyAlphaHash(
   renderer: Renderer,
@@ -40,6 +47,8 @@ export async function verifyAlphaHash(
     kind: 'standard' | 'unlit' | 'skin';
     taaScale?: number;
     taaRenderPath?: 'forward' | 'deferred';
+    /** Temporal filter of the accumulation phase; TAA by default. */
+    temporal?: 'taa' | 'tsr';
     shadowMapSize?: number;
     recorder?: RecorderAttachment;
     image?: (
@@ -52,6 +61,7 @@ export async function verifyAlphaHash(
   },
 ) {
   const { shadowMapSize = testQuality.shadowMapSize } = options;
+  const filter = accumulationFilter(options.temporal, options.taaRenderPath);
   const world = new World({ assets });
   const lease = unwrap(renderer.attach(world));
   const errors: unknown[] = [];
@@ -372,7 +382,7 @@ export async function verifyAlphaHash(
       }),
     );
     const noTaa = statistics(await sample(false, true, 'raw'));
-    world.set(camera, Camera, { antialias: 3 }).unwrap();
+    world.set(camera, Camera, { antialias: filter.antialias }).unwrap();
     if (options.taaScale !== undefined)
       world
         .addComponent(camera, {
@@ -383,13 +393,16 @@ export async function verifyAlphaHash(
     let accumulated = stationary;
     for (let i = 0; i < 60; i++)
       accumulated = await sample(
-        options.taaRenderPath === 'deferred' && i === 59,
+        filter.captureFinal && i === 59,
         true,
         i === 59 ? 'taa-60' : undefined,
       );
     const taa = statistics(accumulated);
+    // A held camera must integrate the hash into fractional coverage: the
+    // threshold changes every frame instead of repeating with the 8 (TAA) or
+    // 11 (TSR) jitter phases, which left a fixed grain at about 0.12x raw variance.
     expect(taa.variance, `TAA ${JSON.stringify(taa)} vs raw ${JSON.stringify(noTaa)}`).toBeLessThan(
-      noTaa.variance * 0.85,
+      noTaa.variance * 0.05,
     );
     const next = await sample(false, true);
     const temporalDelta =
@@ -415,6 +428,7 @@ export async function verifyAlphaHash(
       kind: options.kind,
       taaScale: options.taaScale ?? 1,
       taaRenderPath: options.taaRenderPath ?? 'forward',
+      temporal: filter.name,
       coverage,
       disabled,
       fence,

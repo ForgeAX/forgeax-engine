@@ -1,6 +1,6 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { atan2, cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { degenerateGeometry, invalidArgument, type ModelingError } from './errors';
 import {
   type Axis,
   add,
@@ -9,6 +9,8 @@ import {
   dot,
   length,
   normalize,
+  resolveSegments,
+  type SegmentsOrTolerance,
   scale,
   sub,
   type Tuple3,
@@ -21,6 +23,23 @@ export interface PathBend {
   /** Arc segments per corner (>= 1). */
   readonly segments: number;
 }
+
+/** Helix rising along `axis` from `center`: springs and threads. */
+export type HelixPath = {
+  readonly radius: number;
+  /** Rise per turn along the axis (meters, > 0). */
+  readonly pitch: number;
+  /** Number of turns (> 0, fractional allowed). */
+  readonly turns: number;
+  readonly axis?: Axis;
+  readonly center?: Tuple3;
+  readonly startAngle?: number;
+  /** 'right' (default) turns right-handed about the rising axis. */
+  readonly handedness?: 'right' | 'left';
+} & SegmentsOrTolerance<{
+  /** Samples per turn (>= 3). */
+  readonly segments: number;
+}>;
 
 /**
  * A 3D path, sampled into a polyline before use. Smooth kinds carry their own
@@ -51,22 +70,7 @@ export type PathSpec =
       /** Degrees; 0 lies on the axis after `axis` in x, y, z order (z for 'y'). */
       readonly startAngle?: number;
     }
-  | {
-      /** Helix rising along `axis` from `center`: springs and threads. */
-      readonly kind: 'helix';
-      readonly radius: number;
-      /** Rise per turn along the axis (meters, > 0). */
-      readonly pitch: number;
-      /** Number of turns (> 0, fractional allowed). */
-      readonly turns: number;
-      /** Samples per turn (>= 3). */
-      readonly segments: number;
-      readonly axis?: Axis;
-      readonly center?: Tuple3;
-      readonly startAngle?: number;
-      /** 'right' (default) turns right-handed about the rising axis. */
-      readonly handedness?: 'right' | 'left';
-    };
+  | ({ readonly kind: 'helix' } & HelixPath);
 
 /** A path: a spec, or a bare point list meaning a polyline. */
 export type PathInput = PathSpec | readonly Tuple3[];
@@ -84,7 +88,7 @@ export const path = {
     kind: 'arc',
     ...options,
   }),
-  helix: (options: Omit<Extract<PathSpec, { kind: 'helix' }>, 'kind'>): PathSpec => ({
+  helix: (options: HelixPath): PathSpec => ({
     kind: 'helix',
     ...options,
   }),
@@ -104,11 +108,9 @@ function requirePoints(
   minimum: number,
 ): Result<void, ModelingError> {
   if (points.length < minimum) {
-    return err(
-      modelingError('model-invalid-argument', `${name} has at least ${minimum} points`, {
-        count: points.length,
-      }),
-    );
+    return invalidArgument(`${name} has at least ${minimum} points`, {
+      count: points.length,
+    });
   }
   for (const p of points) {
     const checked = requirePoint(name, p);
@@ -154,13 +156,10 @@ function filletCorners(
   for (let i = 0; i < (closed ? n : n - 1); i++) {
     const span = length(sub(at(i + 1), at(i)));
     if ((reach[i] as number) + (reach[(i + 1) % n] as number) > span) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'neighbouring corner bends fit on the span between them',
-          { span: i, length: span, needed: (reach[i] as number) + (reach[(i + 1) % n] as number) },
-          'reduce bend.radius or move the corners apart',
-        ),
+      return invalidArgument(
+        'neighbouring corner bends fit on the span between them',
+        { span: i, length: span, needed: (reach[i] as number) + (reach[(i + 1) % n] as number) },
+        'reduce bend.radius or move the corners apart',
       );
     }
   }
@@ -212,7 +211,7 @@ function catmullRom(
     const t2 = t1 + Math.sqrt(length(sub(p2, p1)));
     const t3 = t2 + Math.sqrt(length(sub(p3, p2)));
     if (t1 === t0 || t2 === t1 || t3 === t2) {
-      return err(modelingError('model-degenerate', 'consecutive path points differ', { span: i }));
+      return degenerateGeometry('consecutive path points differ', { span: i });
     }
     const last = !closed && i === spans - 1 ? segments : segments - 1;
     for (let k = 0; k <= last; k++) {
@@ -260,11 +259,9 @@ function sampleSpec(spec: PathSpec, closed: boolean): Result<Tuple3[], ModelingE
       const angle = requireFinite('path.angle', spec.angle);
       if (!angle.ok) return angle;
       if (spec.angle <= 0 || spec.angle > 360) {
-        return err(
-          modelingError('model-invalid-argument', 'path.angle is in degrees, within (0, 360]', {
-            angle: spec.angle,
-          }),
-        );
+        return invalidArgument('path.angle is in degrees, within (0, 360]', {
+          angle: spec.angle,
+        });
       }
       const segments = requireSegments('path.segments', spec.segments, 1);
       if (!segments.ok) return segments;
@@ -285,21 +282,21 @@ function sampleSpec(spec: PathSpec, closed: boolean): Result<Tuple3[], ModelingE
     }
     case 'helix': {
       if (closed) {
-        return err(
-          modelingError('model-invalid-argument', 'a helix path is open (closed: false)', {}),
-        );
+        return invalidArgument('a helix path is open (closed: false)', {});
       }
       for (const name of ['radius', 'pitch', 'turns'] as const) {
         const checked = requirePositive(`path.${name}`, spec[name]);
         if (!checked.ok) return checked;
       }
-      const segments = requireSegments('path.segments', spec.segments, 3);
+      const perTurn = resolveSegments('segments', spec.segments, spec.tolerance, spec.radius, 3);
+      if (!perTurn.ok) return perTurn;
+      const segments = requireSegments('path.segments', perTurn.value, 3);
       if (!segments.ok) return segments;
       const center = spec.center ?? [0, 0, 0];
       const centered = requirePoint('path.center', center);
       if (!centered.ok) return centered;
       const [u, w, a] = planeAxes(spec.axis ?? 'y');
-      const steps = Math.max(1, Math.ceil(spec.turns * spec.segments - 1e-9));
+      const steps = Math.max(1, Math.ceil(spec.turns * perTurn.value - 1e-9));
       const sign = spec.handedness === 'left' ? -1 : 1;
       const out: Tuple3[] = [];
       for (let k = 0; k <= steps; k++) {
@@ -331,20 +328,15 @@ export function samplePath(
     const d = length(sub(points[(i + 1) % points.length] as Tuple3, points[i] as Tuple3));
     total += d;
     if (d <= tolerance) {
-      return err(
-        modelingError(
-          'model-degenerate',
-          'consecutive path points are farther apart than the tolerance',
-          { span: i, distance: d, tolerance },
-          'remove repeated path points',
-        ),
+      return degenerateGeometry(
+        'consecutive path points are farther apart than the tolerance',
+        { span: i, distance: d, tolerance },
+        'remove repeated path points',
       );
     }
   }
   if (total <= tolerance) {
-    return err(
-      modelingError('model-degenerate', 'the path has non-zero length', { length: total }),
-    );
+    return degenerateGeometry('the path has non-zero length', { length: total });
   }
   return ok(points);
 }
@@ -412,9 +404,9 @@ export function pathFrames(
     const sum = add(dIn, dOut);
     const half = length(sum) / 2;
     if (half <= 1e-9) {
-      return err(
-        modelingError('model-degenerate', 'the path does not reverse on itself', { station: i }),
-      );
+      return degenerateGeometry('the path does not reverse on itself', {
+        station: i,
+      });
     }
     tangents.push(scale(sum, 1 / (2 * half)));
     turns.push(atan2(length(cross(dIn, dOut)), dot(dIn, dOut)));
@@ -428,13 +420,10 @@ export function pathFrames(
     for (let i = 0; i < n; i++) {
       const y = perpendicular(up, tangents[i] as Tuple3);
       if (length(y) <= 1e-6 * length(up)) {
-        return err(
-          modelingError(
-            'model-degenerate',
-            "the path never runs parallel to 'up' in frame mode 'up'",
-            { station: i, up },
-            "use frame: 'rmf' for paths that run along the up direction",
-          ),
+        return degenerateGeometry(
+          "the path never runs parallel to 'up' in frame mode 'up'",
+          { station: i, up },
+          "use frame: 'rmf' for paths that run along the up direction",
         );
       }
       ys.push(normalize(y));

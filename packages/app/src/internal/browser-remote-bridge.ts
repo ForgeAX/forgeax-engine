@@ -25,8 +25,9 @@
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { defineSystem, Update, type World } from '@forgeax/engine-ecs';
+import type { Profiler } from '@forgeax/engine-profiler';
 import type { ExecuteContext } from '@forgeax/engine-remote/execute';
-import type { ExecutionRemoteEval } from '../types';
+import type { ExecutionApp, ExecutionRemoteEval } from '../types';
 
 type ExecuteResult = { ok: true; value: unknown } | { ok: false; error: unknown };
 
@@ -45,20 +46,12 @@ export interface BrowserRemoteBridgeDeps
   readonly port: string;
 }
 
-export interface BrowserExecutionBridgeDeps {
+export interface BrowserExecutionBridgeDeps
+  extends Pick<ExecutionApp, 'clearInput' | 'beginInputLease' | 'finishProfiler'> {
   readonly execute: NonNullable<ExecutionRemoteEval>;
   /** Read Host-owned execution facts without waiting for a Worker frame boundary. */
   readonly readStatus: () => unknown;
   readonly port: string;
-  /** Revoke synthetic input when the relay socket disappears. */
-  readonly clearInput?: () => void;
-  /** Open a fresh Worker synthetic-input lease. */
-  readonly beginInputLease?: () => void;
-  /** Finish a Worker-owned profiler session out-of-band after a timeout. */
-  readonly finishProfiler?: (expected?: {
-    readonly worldIdentity?: string;
-    readonly captureId?: string;
-  }) => void;
 }
 
 /**
@@ -123,50 +116,129 @@ function createInputLease(input: unknown): {
   return { value: input, revoke: () => revokeInputLease(input) };
 }
 
-/**
- * Install the same loopback bridge for an Engine Worker execution tier. The
- * browser owns only the socket; the supplied executor posts the code into the
- * Worker, so no host-side shadow World can become the observation authority.
- */
-export async function installBrowserExecutionBridge(
-  deps: BrowserExecutionBridgeDeps,
-): Promise<() => void> {
-  const url = bridgeUrl(deps.port);
-  let ws: WebSocket | null = null;
+interface BridgeMessage {
+  readonly type?: string;
+  readonly id?: number;
+  readonly code?: string;
+  readonly worldIdentity?: string;
+  readonly captureId?: string;
+}
+
+function finishRequestedCapture(value: unknown, world: World, message: BridgeMessage): void {
+  if (value === null || typeof value !== 'object') return;
+  const profiler = value as Partial<Pick<Profiler, 'activeCaptureId' | 'activeSession'>>;
+  try {
+    const active = profiler.activeSession?.();
+    const id = profiler.activeCaptureId?.();
+    if (
+      active !== undefined &&
+      (message.worldIdentity === undefined || message.worldIdentity === world.identity) &&
+      (message.captureId === undefined || message.captureId === id)
+    )
+      active.finish?.();
+  } catch {
+    // Diagnostic cleanup must not interrupt the World.
+  }
+}
+
+type BridgeReply =
+  | { readonly type: 'started'; readonly id: number }
+  | { readonly type: 'canceled'; readonly id: number; readonly admitted: boolean }
+  | { readonly type: 'result'; readonly id: number; readonly payload: BrowserBridgeResult };
+
+/** The relay owns request timeouts. Replies follow the current socket across reconnects. */
+function connectBridge(
+  port: string,
+  receive: (message: BridgeMessage) => void,
+  clearInput: () => void,
+  stop: () => void,
+) {
+  const url = bridgeUrl(port);
+  let socket: WebSocket | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   let backoff = 1000;
   let stopped = false;
-  const pending = new Map<number, ReturnType<NonNullable<ExecutionRemoteEval>>>();
-  const connect = (): void => {
+  const connect = () => {
     if (stopped) return;
+    let current: WebSocket;
     try {
-      ws = new WebSocket(url);
+      current = new WebSocket(url);
     } catch {
       return;
     }
-    ws.addEventListener('open', () => {
+    socket = current;
+    current.addEventListener('open', () => {
       backoff = 1000;
     });
-    ws.addEventListener('message', (event: MessageEvent) => {
-      let message: {
-        readonly type?: string;
-        readonly id?: number;
-        readonly code?: string;
-        readonly worldIdentity?: string;
-        readonly captureId?: string;
-      };
+    current.addEventListener('message', (event: MessageEvent) => {
+      if (current !== socket) return;
+      let message: BridgeMessage;
       try {
         message = JSON.parse(typeof event.data === 'string' ? event.data : '');
       } catch {
         return;
       }
-      if (message.type === 'input-clear') {
-        deps.clearInput?.();
-        return;
+      if (message?.type === 'input-clear') clearInput();
+      else if (message) receive(message);
+    });
+    current.addEventListener('close', (event) => {
+      if (current !== socket) return;
+      socket = undefined;
+      clearInput();
+      if (stopped || refusedByOwner(event)) return;
+      retry = setTimeout(connect, backoff);
+      backoff = Math.min(backoff * 2, 15_000);
+    });
+    current.addEventListener('error', () => {
+      try {
+        current.close();
+      } catch {
+        /* Already closed. */
       }
-      if (message.type === 'input-lease-open') {
-        deps.beginInputLease?.();
-        return;
+    });
+  };
+  connect();
+  return {
+    send(message: BridgeReply) {
+      try {
+        socket?.send(JSON.stringify(message));
+      } catch {
+        /* The relay times out lost replies. */
       }
+    },
+    dispose() {
+      if (stopped) return;
+      stopped = true;
+      clearTimeout(retry);
+      clearInput();
+      stop();
+      const current = socket;
+      socket = undefined;
+      try {
+        current?.close();
+      } catch {
+        /* Already closed. */
+      }
+    },
+  };
+}
+
+/** The Worker owns eval admission and completion; the browser owns its socket. */
+export async function installBrowserExecutionBridge(
+  deps: BrowserExecutionBridgeDeps,
+): Promise<() => void> {
+  const pending = new Map<number, ReturnType<NonNullable<ExecutionRemoteEval>>>();
+  const reply = (id: number, result: ExecuteResult) => {
+    try {
+      relay.send({ type: 'result', id, payload: serializeBridgeResult(result) });
+    } catch {
+      /* A non-serializable reply follows the relay timeout. */
+    }
+  };
+  const relay = connectBridge(
+    deps.port,
+    (message) => {
+      if (message.type === 'input-lease-open') return deps.beginInputLease?.();
       if (message.type === 'profile-finish') {
         deps.finishProfiler?.({
           ...(message.worldIdentity === undefined ? {} : { worldIdentity: message.worldIdentity }),
@@ -177,110 +249,42 @@ export async function installBrowserExecutionBridge(
       if (!Number.isSafeInteger(message.id)) return;
       const id = message.id as number;
       if (message.type === 'status') {
-        let result: ExecuteResult;
         try {
-          result = { ok: true, value: deps.readStatus() };
+          reply(id, { ok: true, value: deps.readStatus() });
         } catch (error) {
-          result = { ok: false, error };
+          reply(id, { ok: false, error });
         }
-        try {
-          ws?.send(JSON.stringify({ type: 'result', id, payload: serializeBridgeResult(result) }));
-        } catch {
-          // The relay owns timeout/retry semantics when the socket closes.
-        }
-        return;
+      } else if (message.type === 'cancel') {
+        void pending
+          .get(id)
+          ?.cancel()
+          .then((admitted) => relay.send({ type: 'canceled', id, admitted }));
+      } else if (message.type === 'eval' && typeof message.code === 'string') {
+        const call = deps.execute(message.code, message.worldIdentity);
+        pending.set(id, call);
+        void call.started.then(
+          () => relay.send({ type: 'started', id }),
+          () => {},
+        );
+        void call.then(
+          (value) => {
+            pending.delete(id);
+            reply(id, { ok: true, value });
+          },
+          (error) => {
+            pending.delete(id);
+            reply(id, { ok: false, error });
+          },
+        );
       }
-      if (message.type === 'cancel') {
-        const call = pending.get(id);
-        if (call !== undefined) {
-          void call.cancel().then((admitted) => {
-            try {
-              ws?.send(JSON.stringify({ type: 'canceled', id, admitted }));
-            } catch {
-              // The relay owns timeout/retry semantics when the socket closes.
-            }
-          });
-        }
-        return;
-      }
-      if (message.type !== 'eval' || typeof message.code !== 'string') return;
-      const call = deps.execute(message.code, message.worldIdentity);
-      pending.set(id, call);
-      void call.started.then(
-        () => {
-          try {
-            ws?.send(JSON.stringify({ type: 'started', id }));
-          } catch {
-            // The relay owns timeout/retry semantics when the socket closes.
-          }
-        },
-        () => {
-          // Queued cancellation rejects the admission witness; its explicit
-          // cancellation acknowledgement is the terminal signal.
-        },
-      );
-      void call.then(
-        (value) => {
-          pending.delete(id);
-          try {
-            ws?.send(
-              JSON.stringify({
-                type: 'result',
-                id,
-                payload: serializeBridgeResult({ ok: true, value }),
-              }),
-            );
-          } catch {
-            // The relay owns timeout/retry semantics when the socket closes.
-          }
-        },
-        (error) => {
-          pending.delete(id);
-          try {
-            ws?.send(
-              JSON.stringify({
-                type: 'result',
-                id,
-                payload: serializeBridgeResult({ ok: false, error }),
-              }),
-            );
-          } catch {
-            // The relay owns timeout/retry semantics when the socket closes.
-          }
-        },
-      );
-    });
-    const retry = (event: CloseEvent): void => {
-      deps.clearInput?.();
-      ws = null;
-      if (stopped || refusedByOwner(event)) return;
-      setTimeout(connect, backoff);
-      backoff = Math.min(backoff * 2, 15_000);
-    };
-    ws.addEventListener('close', retry);
-    ws.addEventListener('error', () => {
-      try {
-        ws?.close();
-      } catch {
-        // The socket already closed.
-      }
-    });
-  };
-  connect();
-  const teardown = (): void => {
-    if (stopped) return;
-    stopped = true;
-    deps.clearInput?.();
-    for (const call of pending.values()) call.cancel();
-    pending.clear();
-    const current = ws;
-    ws = null;
-    if (current !== null) {
-      current.onclose = null;
-      current.close();
-    }
-  };
-  return teardown;
+    },
+    () => deps.clearInput?.(),
+    () => {
+      for (const call of pending.values()) call.cancel();
+      pending.clear();
+    },
+  );
+  return relay.dispose;
 }
 
 /** Serialize a RemoteError-shaped object (or any thrown value) into a JSON-safe
@@ -324,18 +328,15 @@ function assertJsonSafe(value: unknown, ancestors = new WeakSet<object>()): void
     typeof value === 'function' ||
     typeof value === 'symbol' ||
     typeof value === 'bigint'
-  ) {
+  )
     throw new TypeError('value is not JSON-safe');
-  }
   if (typeof value !== 'object') throw new TypeError('value is not JSON-safe');
   if (ancestors.has(value)) throw new TypeError('cyclic value');
   const prototype = Object.getPrototypeOf(value);
-  if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null) {
+  if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null)
     throw new TypeError('custom object prototype');
-  }
-  if (typeof (value as { readonly toJSON?: unknown }).toJSON === 'function') {
+  if (typeof (value as { readonly toJSON?: unknown }).toJSON === 'function')
     throw new TypeError('custom toJSON');
-  }
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
@@ -347,14 +348,12 @@ function assertJsonSafe(value: unknown, ancestors = new WeakSet<object>()): void
         if (!isArrayIndex(key)) throw new TypeError('array property is omitted by JSON');
       }
     } else {
-      for (const key of Object.keys(value)) {
+      for (const key of Object.keys(value))
         assertJsonSafe((value as Record<string, unknown>)[key], ancestors);
-      }
     }
     for (const symbol of Object.getOwnPropertySymbols(value)) {
-      if (Object.prototype.propertyIsEnumerable.call(value, symbol)) {
+      if (Object.prototype.propertyIsEnumerable.call(value, symbol))
         throw new TypeError('symbol property is omitted by JSON');
-      }
     }
   } finally {
     ancestors.delete(value);
@@ -398,13 +397,10 @@ export async function installBrowserRemoteBridge(
   const { world, renderer, assets, rhiCapture, profiler, execution, plugins, simulation, port } =
     deps;
 
-  const clearSyntheticInput = (): void => {
-    if (simulation === undefined || simulation === null || typeof simulation !== 'object') return;
-    const input = (simulation as { readonly input?: unknown }).input;
-    if (input !== null && typeof input === 'object') {
-      revokeInputLease(input);
-    }
-  };
+  const currentInput = () =>
+    simulation && typeof simulation === 'object'
+      ? (simulation as { readonly input?: unknown }).input
+      : undefined;
 
   // The ws-free eval core. Dynamic import keeps @forgeax/engine-app free of a
   // static @forgeax/engine-remote dependency while allowing the consumer's
@@ -420,11 +416,6 @@ export async function installBrowserRemoteBridge(
     const browserSpecifier = specifier.startsWith('@') ? `/@id/${specifier}` : specifier;
     return import(/* @vite-ignore */ browserSpecifier);
   };
-
-  const url = bridgeUrl(port);
-  let ws: WebSocket | null = null;
-  let backoff = 1000;
-  let stopped = false;
 
   // Frame-start eval queue: a WebSocket `message` fires at an arbitrary phase of
   // the rAF tick, so running eval inline would land world writes at an
@@ -442,49 +433,15 @@ export async function installBrowserRemoteBridge(
     for (const job of jobs) {
       if (cancelledEvalIds.delete(job.id)) continue;
       if (job.worldIdentity !== world.identity) {
-        try {
-          ws?.send(
-            JSON.stringify({
-              type: 'result',
-              id: job.id,
-              payload: {
-                ok: false,
-                error: {
-                  code: 'live-world-stale',
-                  hint: 'The request crossed a World replacement before admission.',
-                  detail: { worldIdentity: world.identity },
-                },
-              },
-            }),
-          );
-        } catch {
-          // The relay owns timeout/retry semantics when the socket closes.
-        }
+        stale(job.id, 'The request crossed a World replacement before admission.');
         continue;
       }
-      const reply = (payload: unknown): void => {
-        // Reply on the CURRENT socket (it may have reconnected since enqueue).
-        // The relay keys replies by request id, so the live socket resolves it.
-        try {
-          ws?.send(JSON.stringify({ type: 'result', id: job.id, payload }));
-        } catch {
-          /* socket gone; relay times the request out */
-        }
-      };
-      try {
-        ws?.send(JSON.stringify({ type: 'started', id: job.id }));
-      } catch {
-        // The relay owns the terminal timeout if the socket disappeared.
-      }
+      relay.send({ type: 'started', id: job.id });
       void (async () => {
         // Once drained, cancellation can no longer remove the job. The relay
         // must receive an admitted=true witness and keep tracking the result.
         runningEvalIds.add(job.id);
-        const baseInput =
-          simulation !== undefined && simulation !== null && typeof simulation === 'object'
-            ? (simulation as { readonly input?: unknown }).input
-            : undefined;
-        const inputLease = createInputLease(baseInput);
+        const inputLease = createInputLease(currentInput());
         const simulationForEval =
           simulation !== undefined && simulation !== null && typeof simulation === 'object'
             ? { ...(simulation as Record<string, unknown>), input: inputLease.value }
@@ -503,7 +460,7 @@ export async function installBrowserRemoteBridge(
             importModule,
           });
         } catch (e) {
-          reply({
+          reply(job.id, {
             ok: false,
             error: { code: 'BRIDGE_EVAL_THREW', hint: String((e as Error)?.message ?? e) },
           });
@@ -515,7 +472,7 @@ export async function installBrowserRemoteBridge(
           inputLease.revoke();
           runningEvalIds.delete(job.id);
         }
-        reply(serializeBridgeResult(res));
+        reply(job.id, serializeBridgeResult(res));
       })();
     }
   };
@@ -526,64 +483,18 @@ export async function installBrowserRemoteBridge(
   });
   world.addSystem(Update, systemToken1).unwrap();
 
-  const connect = (): void => {
-    if (stopped) return;
-    try {
-      ws = new WebSocket(url);
-    } catch {
-      return;
-    }
-    ws.addEventListener('open', () => {
-      backoff = 1000;
+  const reply = (id: number, payload: BrowserBridgeResult) =>
+    relay.send({ type: 'result', id, payload });
+  const stale = (id: number, hint: string) =>
+    reply(id, {
+      ok: false,
+      error: { code: 'live-world-stale', hint, detail: { worldIdentity: world.identity } },
     });
-    ws.addEventListener('message', (ev: MessageEvent) => {
-      let msg: {
-        type?: string;
-        id?: number;
-        code?: string;
-        worldIdentity?: string;
-        captureId?: string;
-      };
-      try {
-        msg = JSON.parse(typeof ev.data === 'string' ? ev.data : '');
-      } catch {
-        return;
-      }
-      if (msg.type === 'input-clear') {
-        clearSyntheticInput();
-        return;
-      }
-      if (msg.type === 'input-lease-open') {
-        const input =
-          simulation !== undefined && simulation !== null && typeof simulation === 'object'
-            ? (simulation as { readonly input?: unknown }).input
-            : undefined;
-        beginInputLease(input);
-        return;
-      }
-      if (msg.type === 'profile-finish') {
-        try {
-          const profilerValue =
-            profiler !== undefined && typeof profiler === 'object'
-              ? (profiler as {
-                  activeSession?: () => { finish?: () => unknown } | undefined;
-                  activeCaptureId?: () => unknown;
-                })
-              : undefined;
-          const active = profilerValue?.activeSession?.();
-          const activeId = profilerValue?.activeCaptureId?.();
-          if (
-            active !== undefined &&
-            (msg.worldIdentity === undefined || msg.worldIdentity === world.identity) &&
-            (msg.captureId === undefined || activeId === msg.captureId)
-          ) {
-            active.finish?.();
-          }
-        } catch {
-          // Diagnostic cleanup is best effort and never changes the App state.
-        }
-        return;
-      }
+  const relay = connectBridge(
+    port,
+    (msg) => {
+      if (msg.type === 'input-lease-open') return beginInputLease(currentInput());
+      if (msg.type === 'profile-finish') return finishRequestedCapture(profiler, world, msg);
       if (typeof msg.id !== 'number') return;
       if (msg.type === 'status') {
         const executionReport =
@@ -594,62 +505,26 @@ export async function installBrowserRemoteBridge(
           executionReport !== null && typeof executionReport === 'object'
             ? (executionReport as { readonly workers?: unknown }).workers
             : undefined;
-        try {
-          ws?.send(
-            JSON.stringify({
-              type: 'result',
-              id: msg.id,
-              payload: serializeBridgeResult({
-                ok: true,
-                value: { worldIdentity: world.identity, execution: executionReport, workers },
-              }),
-            }),
-          );
-        } catch {
-          // The relay owns timeout/retry semantics when the socket closes.
-        }
+        reply(
+          msg.id,
+          serializeBridgeResult({
+            ok: true,
+            value: { worldIdentity: world.identity, execution: executionReport, workers },
+          }),
+        );
         return;
       }
       if (msg.type === 'cancel') {
         const index = evalQueue.findIndex((job) => job.id === msg.id);
-        if (index >= 0) {
-          evalQueue.splice(index, 1);
-          try {
-            ws?.send(JSON.stringify({ type: 'canceled', id: msg.id, admitted: false }));
-          } catch {
-            // The relay owns timeout/retry semantics when the socket closes.
-          }
-        } else {
-          const admitted = runningEvalIds.has(msg.id);
-          if (!admitted) cancelledEvalIds.add(msg.id);
-          try {
-            ws?.send(JSON.stringify({ type: 'canceled', id: msg.id, admitted }));
-          } catch {
-            // The relay owns timeout/retry semantics when the socket closes.
-          }
-        }
+        const admitted = runningEvalIds.has(msg.id);
+        if (index >= 0) evalQueue.splice(index, 1);
+        else if (!admitted) cancelledEvalIds.add(msg.id);
+        relay.send({ type: 'canceled', id: msg.id, admitted: index < 0 && admitted });
         return;
       }
       if (msg.type !== 'eval' || typeof msg.code !== 'string') return;
       if (msg.worldIdentity !== undefined && msg.worldIdentity !== world.identity) {
-        try {
-          ws?.send(
-            JSON.stringify({
-              type: 'result',
-              id: msg.id,
-              payload: {
-                ok: false,
-                error: {
-                  code: 'live-world-stale',
-                  hint: 'The request belongs to an older World; fetch dev status and retry.',
-                  detail: { worldIdentity: world.identity },
-                },
-              },
-            }),
-          );
-        } catch {
-          // The relay owns retry/timeout semantics when the socket closes.
-        }
+        stale(msg.id, 'The request belongs to an older World; fetch dev status and retry.');
         return;
       }
       evalQueue.push({
@@ -657,43 +532,13 @@ export async function installBrowserRemoteBridge(
         code: msg.code,
         worldIdentity: msg.worldIdentity ?? world.identity,
       });
-    });
-    const retry = (event: CloseEvent): void => {
-      clearSyntheticInput();
-      ws = null;
-      if (stopped || refusedByOwner(event)) return;
-      setTimeout(connect, backoff);
-      backoff = Math.min(backoff * 2, 15000);
-    };
-    ws.addEventListener('close', retry);
-    ws.addEventListener('error', () => {
-      try {
-        ws?.close();
-      } catch {
-        /* */
-      }
-    });
-  };
-  connect();
-
-  const teardown = (): void => {
-    if (stopped) return;
-    stopped = true;
-    clearSyntheticInput();
-    evalQueue.length = 0;
-    cancelledEvalIds.clear();
-    world.removeSystem(Update, systemToken1);
-    const s = ws;
-    ws = null;
-    if (s) {
-      try {
-        s.onclose = null;
-        s.close();
-      } catch {
-        /* */
-      }
-    }
-  };
-
-  return teardown;
+    },
+    () => revokeInputLease(currentInput()),
+    () => {
+      evalQueue.length = 0;
+      cancelledEvalIds.clear();
+      world.removeSystem(Update, systemToken1);
+    },
+  );
+  return relay.dispose;
 }

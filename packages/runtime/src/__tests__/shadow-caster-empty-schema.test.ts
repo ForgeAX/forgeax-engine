@@ -50,7 +50,9 @@ describe('shadow_caster shared Surface schema', () => {
     const sourcePath = join(repoRoot, 'packages', 'shader', 'src', 'shadow_caster.wgsl');
     const source = readFileSync(sourcePath, 'utf8');
     expect(source).toContain('#define_import_path forgeax::default-shadow-caster');
-    expect(source).toContain('#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData}');
+    expect(source).toContain(
+      '#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData, SurfaceVertexInput, SurfaceVertex}',
+    );
     expect(existsSync(`${sourcePath}.meta.json`)).toBe(false);
   });
 
@@ -80,6 +82,7 @@ describe('shadow_caster shared Surface schema', () => {
       loadManifest: async () => ({ ok: true, value: undefined }),
       materialShaderManifestEntries: () => [entry][Symbol.iterator](),
       isSourceBackedMaterialArtifact: () => false,
+      materialArtifactDeclaration: () => undefined,
       findMaterialArtifact: () => ({ ok: false }),
       installMaterialArtifact,
     } as unknown as ShaderCatalog;

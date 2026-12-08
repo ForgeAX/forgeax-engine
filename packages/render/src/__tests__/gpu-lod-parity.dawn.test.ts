@@ -11,7 +11,7 @@ describe('GPU LOD Dawn byte parity', () => {
         { firstIndex: 0, indexCount: 96, baseVertex: 0 },
         { firstIndex: 96, indexCount: 48, baseVertex: 0 },
       ],
-      coverages: [1, 0.5],
+      screenSizes: [1, 0.5],
       ready: [true, true],
     });
     const bytes = encodeGpuLodRows(rows);

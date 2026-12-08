@@ -18,6 +18,20 @@ export class UiDocument {
         wasm.__wbg_uidocument_free(ptr, 0);
     }
     /**
+     * @param {Uint8Array} font
+     * @param {string | null} [family_name]
+     */
+    add_font(font, family_name) {
+        const ptr0 = passArray8ToWasm0(font, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        var ptr1 = isLikeNone(family_name) ? 0 : passStringToWasm0(family_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len1 = WASM_VECTOR_LEN;
+        const ret = wasm.uidocument_add_font(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * @param {bigint} id
      * @returns {bigint}
      */
@@ -150,6 +164,22 @@ export class UiDocument {
         return BigInt.asUintN(64, ret[0]);
     }
     /**
+     * @param {string | null | undefined} namespace
+     * @param {string} tag
+     * @returns {bigint}
+     */
+    create_element_ns(namespace, tag) {
+        var ptr0 = isLikeNone(namespace) ? 0 : passStringToWasm0(namespace, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(tag, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.uidocument_create_element_ns(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return BigInt.asUintN(64, ret[0]);
+    }
+    /**
      * @returns {bigint}
      */
     create_fragment() {
@@ -172,6 +202,21 @@ export class UiDocument {
     document_element() {
         const ret = wasm.uidocument_document_element(this.__wbg_ptr);
         return BigInt.asUintN(64, ret);
+    }
+    /**
+     * Returns the promoted layer's physical box and corner radius, followed by the
+     * physical width and height of the UI viewport that owns that box.
+     * @param {bigint} id
+     * @returns {Float64Array}
+     */
+    element_layer_rect(id) {
+        const ret = wasm.uidocument_element_layer_rect(this.__wbg_ptr, id);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v1;
     }
     /**
      * @param {bigint} id
@@ -200,6 +245,13 @@ export class UiDocument {
             throw takeFromExternrefTable0(ret[1]);
         }
         return BigInt.asUintN(64, ret[0]);
+    }
+    /**
+     * @returns {boolean}
+     */
+    has_detached_candidates() {
+        const ret = wasm.uidocument_has_detached_candidates(this.__wbg_ptr);
+        return ret !== 0;
     }
     /**
      * @param {number} x
@@ -336,8 +388,22 @@ export class UiDocument {
             throw takeFromExternrefTable0(ret[0]);
         }
     }
+    /**
+     * @returns {boolean}
+     */
+    is_dirty() {
+        const ret = wasm.uidocument_is_dirty(this.__wbg_ptr);
+        return ret !== 0;
+    }
     keyboard_focus() {
         wasm.uidocument_keyboard_focus(this.__wbg_ptr);
+    }
+    /**
+     * @returns {number}
+     */
+    layout_version() {
+        const ret = wasm.uidocument_layout_version(this.__wbg_ptr);
+        return ret;
     }
     /**
      * @param {bigint} id
@@ -352,6 +418,22 @@ export class UiDocument {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ret[0] !== 0;
+    }
+    /**
+     * @param {bigint} id
+     * @returns {string | undefined}
+     */
+    namespace_uri(id) {
+        const ret = wasm.uidocument_namespace_uri(this.__wbg_ptr, id);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
     }
     /**
      * @param {string} html
@@ -539,6 +621,21 @@ export class UiDocument {
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
+    }
+    /**
+     * Returns `[padLeft, padTop, contentWidth, contentHeight, borderWidth, borderHeight, isVertical]`
+     * in one native call after resolving layout at most once per dirty revision.
+     * @param {bigint} id
+     * @returns {Float64Array}
+     */
+    resize_box_metrics(id) {
+        const ret = wasm.uidocument_resize_box_metrics(this.__wbg_ptr, id);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v1;
     }
     /**
      * Alternating URL/message pairs, drained after each transport batch.
@@ -777,10 +874,50 @@ export class UiDocument {
         }
     }
     /**
+     * Directly binds straight RGBA8 pixel data to a `<canvas>` (or image) DOM element without
+     * PNG encoding, base64 data URLs, or CSS stylesheet re-parsing.
+     * @param {bigint} id
+     * @param {number} width
+     * @param {number} height
+     * @param {Uint8Array} rgba
+     */
+    set_canvas_image(id, width, height, rgba) {
+        const ptr0 = passArray8ToWasm0(rgba, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.uidocument_set_canvas_image(this.__wbg_ptr, id, width, height, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Marks a `<canvas>` element as an independently composited GPU layer.
+     * Clears any inline `SpecialElementData::Image` once so Blitz keeps its CSS layout box
+     * transparent without dirtying or triggering full-document Stylo/Taffy/`vello_gpu` repaints.
+     * @param {bigint} id
+     * @param {boolean} promoted
+     */
+    set_canvas_layer_promoted(id, promoted) {
+        const ret = wasm.uidocument_set_canvas_layer_promoted(this.__wbg_ptr, id, promoted);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * @param {bigint} id
      */
     set_hover(id) {
         const ret = wasm.uidocument_set_hover(this.__wbg_ptr, id);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * @param {bigint} id
+     * @param {number} x
+     * @param {number} y
+     */
+    set_hover_at(id, x, y) {
+        const ret = wasm.uidocument_set_hover_at(this.__wbg_ptr, id, x, y);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -859,6 +996,18 @@ export class UiDocument {
      */
     set_reduced_motion(reduce) {
         wasm.uidocument_set_reduced_motion(this.__wbg_ptr, reduce);
+    }
+    /**
+     * @param {number} top
+     * @param {number} right
+     * @param {number} bottom
+     * @param {number} left
+     */
+    set_safe_area_insets(top, right, bottom, left) {
+        const ret = wasm.uidocument_set_safe_area_insets(this.__wbg_ptr, top, right, bottom, left);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * @param {bigint} id
@@ -1046,6 +1195,20 @@ export class UiDocument {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ret[0];
+    }
+    /**
+     * @returns {number}
+     */
+    viewport_height() {
+        const ret = wasm.uidocument_viewport_height(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    viewport_width() {
+        const ret = wasm.uidocument_viewport_width(this.__wbg_ptr);
+        return ret >>> 0;
     }
     /**
      * @param {string} html

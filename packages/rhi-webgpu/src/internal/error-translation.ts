@@ -178,10 +178,9 @@ export function translateErrorEventToRhiError(
       ? String(event)
       : '<unknown>';
   return err(
-    new RhiError({
-      code: 'webgpu-runtime-error',
-      expected: 'spec-recognised GPUUncapturedErrorEvent or GPUDeviceLostInfo',
-      hint: `unrecognised async-dispatch event: ${repr}`,
-    }),
+    RhiError.runtimeFailure(
+      'spec-recognised GPUUncapturedErrorEvent or GPUDeviceLostInfo',
+      `unrecognised async-dispatch event: ${repr}`,
+    ),
   );
 }

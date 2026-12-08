@@ -2,7 +2,8 @@ import { RenderGraphBuilder } from '@forgeax/engine-render-graph';
 import type { RenderPipeline } from '@forgeax/engine-rhi';
 import { rhi } from '@forgeax/engine-rhi-null';
 import { ok } from '@forgeax/engine-types';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import type { GraphAtmosphere } from '../environment/luts';
 import { featureResourceKey } from '../features/frame-plan';
 import {
   createRenderFeatureHost,
@@ -18,6 +19,10 @@ import {
 import { createRenderFeatureTarget } from '../features/targets';
 import type { RenderFeature } from '../features/types';
 import { createPreparedGraphicsResolver } from '../prepare/prepared-graphics-resolver';
+import {
+  resolveTargetBindings,
+  type TargetBindingsInput,
+} from '../record/typed-frame-graph-bindings';
 import { abortFeatureFrame, prepareFeatureFrame } from './feature-frame-driver';
 
 function required<T>(value: T | undefined): T {
@@ -221,5 +226,47 @@ it.each([
     abortFeatureFrame(host);
     host.dispose().unwrap();
     gpu.dispose().unwrap();
+  }
+});
+
+it('binds graphics storage without resolving textures from the View lighting group', async () => {
+  const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
+  const shader = (await rhi.createShaderModule(device, { code: 'storage-reader' })).unwrap();
+  const pipeline = device
+    .createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: shader, entryPoint: 'vs_main', buffers: [] },
+      fragment: { module: shader, entryPoint: 'fs_main', targets: [{ format: 'rgba8unorm' }] },
+    })
+    .unwrap();
+  const buffer = device.createBuffer({ size: 32, usage: 0x80 }).unwrap();
+  const textureView = vi.fn(() => {
+    throw Error('Undeclared View lighting read');
+  });
+  const createGroup = vi.spyOn(device, 'createBindGroup');
+  try {
+    const input = {
+      frame: { runtime: { device } },
+      binding: {
+        kind: 'bindings',
+        pipeline,
+        descriptor: { values: { bufferBindings: [{ binding: 2, resource: 'work' }] } },
+      },
+      resources: { textureView },
+      resolveGpuResource: () => ({ buffer, size: 32 }),
+    } as unknown as TargetBindingsInput;
+    const atmosphere = {
+      execution: 'compute-volume',
+      visibility: {},
+      transmittance: {},
+    } as GraphAtmosphere;
+    expect(resolveTargetBindings(input, undefined, atmosphere)).toBeDefined();
+    expect(textureView).not.toHaveBeenCalled();
+    expect(createGroup.mock.calls[0]?.[0].entries).toEqual([
+      { binding: 2, resource: { kind: 'buffer', value: { buffer, size: 32 } } },
+    ]);
+  } finally {
+    createGroup.mockRestore();
+    device.destroyBuffer(buffer);
   }
 });

@@ -13,6 +13,7 @@ import {
   type TextureAsset,
   validateMaterialValues,
 } from '@forgeax/engine-types';
+import { definedProps } from '../gpu-resource';
 import { RenderPublicationError } from './contract';
 import { beforePublishedMeshBufferWrite, ownPublishedMeshBuffers } from './mesh-buffer-ownership';
 
@@ -82,9 +83,7 @@ export function publishAssetPatch(
         ),
     removed: change.fields.filter((key) => !Object.hasOwn(value, key)),
     ranges: change.ranges.map((range) => {
-      const rowBytes = range.rowBytes ?? range.byteLength;
-      const stride = range.byteStride ?? rowBytes;
-      const rows = (range.byteLength - rowBytes) / stride + 1;
+      const { rowBytes, stride, rows } = rangeMetrics(range);
       const source = binary(value, range.path);
       const bytes = new Uint8Array(rows * rowBytes);
       if (
@@ -115,12 +114,22 @@ export function prepareAssetPatch(
 ): PreparedAssetPatch {
   if (current.kind === 'material') return prepareMaterialPatch(current, patch);
   if (current.kind === 'terrain') return prepareTerrainPatch(current, patch);
-  if (current.kind !== 'mesh' && current.kind !== 'texture') return failBinaryPatch();
+  if (current.kind !== 'mesh' && current.kind !== 'texture') return failPatch();
   return prepareBinaryPatch(current, patch, retained);
 }
 
-function failBinaryPatch(): never {
-  throw new RenderPublicationError({ reason: 'shape', subject: 'asset binary patch' });
+function rangeMetrics(range: {
+  readonly byteLength: number;
+  readonly rowBytes?: number;
+  readonly byteStride?: number;
+}) {
+  const rowBytes = range.rowBytes ?? range.byteLength;
+  const stride = range.byteStride ?? rowBytes;
+  return { rowBytes, stride, rows: (range.byteLength - rowBytes) / stride + 1 };
+}
+
+function failPatch(subject = 'asset binary patch'): never {
+  throw new RenderPublicationError({ reason: 'shape', subject });
 }
 
 function writeStridedRows(
@@ -140,6 +149,22 @@ function writeStridedRows(
   );
 }
 
+function patchChange(
+  stableKind: Asset['kind'],
+  patch: PublishedAssetPatch,
+  fields: readonly string[],
+  ranges: readonly AssetRange[],
+): AssetChange {
+  return {
+    stableKind,
+    handle: patch.handle as AssetChange['handle'],
+    revision: patch.revision,
+    removed: false,
+    fields,
+    ranges,
+  };
+}
+
 function patchFieldsRecord(fields: PublishedAssetPatch['fields']): boolean {
   return fields !== null && typeof fields === 'object' && !Array.isArray(fields);
 }
@@ -157,7 +182,7 @@ function prepareMaterialPatch(
     Object.keys(patch.fields).length !== 1 ||
     !Object.hasOwn(patch.fields, 'values')
   )
-    return failBinaryPatch();
+    return failPatch();
   const values = structuredClone(patch.fields.values);
   if (
     values === null ||
@@ -171,17 +196,10 @@ function prepareMaterialPatch(
         : new Map(current.parameters.map((parameter) => [parameter.name, parameter])),
     ).ok
   )
-    return failBinaryPatch();
+    return failPatch();
   return {
     value: { ...current, values: values as Record<string, MaterialValue | null> },
-    change: {
-      stableKind: current.kind,
-      handle: patch.handle as AssetChange['handle'],
-      revision: patch.revision,
-      removed: false,
-      fields: ['values'],
-      ranges: [],
-    },
+    change: patchChange(current.kind, patch, ['values'], []),
     commit() {},
   };
 }
@@ -275,13 +293,13 @@ function publishedRange(
   rowBytes: number,
   stride: number,
 ): AssetRange {
-  return {
+  return definedProps({
     path: [...range.path],
     byteOffset: range.byteOffset,
     byteLength: range.byteLength,
-    ...(range.rowBytes === undefined ? {} : { rowBytes }),
-    ...(range.byteStride === undefined ? {} : { byteStride: stride }),
-  };
+    rowBytes: range.rowBytes === undefined ? undefined : rowBytes,
+    byteStride: range.byteStride === undefined ? undefined : stride,
+  });
 }
 
 /**
@@ -309,19 +327,19 @@ function prepareBinaryPatch(
   patch: PublishedAssetPatch,
   retained: boolean,
 ): PreparedAssetPatch {
-  if (!binaryPatchShapeValid(patch)) return failBinaryPatch();
+  if (!binaryPatchShapeValid(patch)) return failPatch();
   const fields = structuredClone(patch.fields);
   const removed = [...patch.removed];
   const keys = Object.keys(fields);
   if (!binaryPatchFieldsValid(current.kind, keys, removed) || !patchAabbValid(fields.aabb))
-    return failBinaryPatch();
+    return failPatch();
   const touched = new Set([...keys, ...removed]);
   const next = { ...current, ...fields } as unknown as Record<string, unknown>;
   for (const key of removed) delete next[key];
   const ranges: AssetRange[] = [];
   const copied = new WeakMap<object, unknown>();
   const copyBranch = (value: unknown, path: readonly string[], index = 0): unknown => {
-    if (value === null || typeof value !== 'object') return failBinaryPatch();
+    if (value === null || typeof value !== 'object') return failPatch();
     const cached = copied.get(value);
     if (index === path.length) {
       if (cached !== undefined) return cached;
@@ -345,14 +363,12 @@ function prepareBinaryPatch(
   }[] = [];
   const packedRows = packedRowsPatch(current, patch);
   for (const range of patch.ranges) {
-    if (!binaryRangePathValid(current.kind, range, touched)) return failBinaryPatch();
-    const rowBytes = range.rowBytes ?? range.byteLength;
-    const stride = range.byteStride ?? rowBytes;
-    const rows = (range.byteLength - rowBytes) / stride + 1;
-    if (!binaryRangeLayoutValid(range, rowBytes, stride, rows)) return failBinaryPatch();
+    if (!binaryRangePathValid(current.kind, range, touched)) return failPatch();
+    const { rowBytes, stride, rows } = rangeMetrics(range);
+    if (!binaryRangeLayoutValid(range, rowBytes, stride, rows)) return failPatch();
     if (packedRows && range.path[0] === 'attributes') {
       if (!Object.hasOwn((current as MeshAsset).attributes, range.path[1] as string))
-        return failBinaryPatch();
+        return failPatch();
       ranges.push(publishedRange(range, rowBytes, stride));
       continue;
     }
@@ -365,7 +381,7 @@ function prepareBinaryPatch(
       );
     }
     const target = binary(next, range.path);
-    if (range.byteOffset + range.byteLength > target.byteLength) return failBinaryPatch();
+    if (range.byteOffset + range.byteLength > target.byteLength) return failPatch();
     const changed = publishedRange(range, rowBytes, stride);
     writes.push({
       target,
@@ -383,14 +399,7 @@ function prepareBinaryPatch(
   }
   return {
     value: next as unknown as Asset,
-    change: {
-      stableKind: current.kind,
-      handle: patch.handle as AssetChange['handle'],
-      revision: patch.revision,
-      removed: false,
-      fields: [...keys, ...removed],
-      ranges,
-    },
+    change: patchChange(current.kind, patch, [...keys, ...removed], ranges),
     commit: () => {
       for (const { target } of writes) beforePublishedMeshBufferWrite(target.buffer);
       for (const { target, bytes, offset, rowBytes, stride, vertexRange } of writes) {
@@ -408,19 +417,11 @@ function prepareTerrainPatch(
   current: TerrainAsset,
   patch: PublishedAssetPatch,
 ): PreparedAssetPatch {
-  const fail = (): never => {
-    throw new RenderPublicationError({ reason: 'shape', subject: 'terrain height patch' });
-  };
+  const fail = (): never => failPatch('terrain height patch');
   if (
-    patch.fields === null ||
-    typeof patch.fields !== 'object' ||
-    Array.isArray(patch.fields) ||
+    !binaryPatchShapeValid(patch) ||
     Object.keys(patch.fields).length !== 0 ||
-    !Array.isArray(patch.removed) ||
-    patch.removed.length !== 0 ||
-    !Array.isArray(patch.ranges) ||
-    patch.ranges.length === 0 ||
-    patch.ranges.length > 64
+    patch.removed.length !== 0
   )
     fail();
   let min = current.heightRange[0],
@@ -432,27 +433,17 @@ function prepareTerrainPatch(
   const ranges: AssetRange[] = [];
   const writes: { offset: number; stride: number; rowBytes: number; bytes: Uint8Array }[] = [];
   for (const range of patch.ranges) {
-    const rowBytes = range.rowBytes ?? range.byteLength;
-    const stride = range.byteStride ?? rowBytes;
-    const rows = (range.byteLength - rowBytes) / stride + 1;
+    const { rowBytes, stride, rows } = rangeMetrics(range);
     if (
       !Array.isArray(range.path) ||
       range.path.length !== 1 ||
       range.path[0] !== 'heights' ||
       !(range.bytes instanceof Uint8Array) ||
-      !Number.isSafeInteger(range.byteOffset) ||
-      range.byteOffset < 0 ||
-      !Number.isSafeInteger(rowBytes) ||
+      !binaryRangeLayoutValid(range, rowBytes, stride, rows) ||
       rowBytes < 4 ||
-      !Number.isSafeInteger(stride) ||
-      stride < rowBytes ||
-      !Number.isSafeInteger(rows) ||
-      rows < 1 ||
-      !Number.isSafeInteger(range.byteLength) ||
       range.byteOffset % 4 !== 0 ||
       rowBytes % 4 !== 0 ||
       stride % 4 !== 0 ||
-      rows * rowBytes !== range.bytes.byteLength ||
       range.byteOffset + range.byteLength > current.heights.byteLength
     )
       fail();
@@ -488,25 +479,17 @@ function prepareTerrainPatch(
           }
       }
     writes.push({ offset: range.byteOffset, stride, rowBytes, bytes });
-    ranges.push({
-      path: ['heights'],
-      byteOffset: range.byteOffset,
-      byteLength: range.byteLength,
-      ...(range.rowBytes === undefined ? {} : { rowBytes }),
-      ...(range.byteStride === undefined ? {} : { byteStride: stride }),
-    });
+    ranges.push(publishedRange(range, rowBytes, stride));
   }
   const value: TerrainAsset = { ...current, heightRange: [min, max] };
   return {
     value,
-    change: {
-      stableKind: current.kind,
-      handle: patch.handle as AssetChange['handle'],
-      revision: patch.revision,
-      removed: false,
-      fields: ['heightRange', ...(sections.size === 0 ? [] : ['sections'])],
+    change: patchChange(
+      current.kind,
+      patch,
+      ['heightRange', ...(sections.size === 0 ? [] : ['sections'])],
       ranges,
-    },
+    ),
     commit() {
       const target = new Uint8Array(
         current.heights.buffer,

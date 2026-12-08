@@ -1,5 +1,6 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { isVfxStructuredInputData } from './structured-input.js';
+import { isNonEmptyText, isRecord, isSafeNonNegInt, unknownField } from './validation.js';
 
 export type VfxDataInterfaceKind = keyof VfxDataInterfaceBindingTypeByKind;
 
@@ -206,8 +207,166 @@ function failure(
   expected: string,
   hint: string,
   detail: Omit<VfxDataInterfaceErrorDetail, 'token'> = {},
-): VfxDataInterfaceError {
-  return { code, expected, hint, detail: { token: requirement.token, ...detail } };
+) {
+  return err<VfxDataInterfaceError>({
+    code,
+    expected,
+    hint,
+    detail: { token: requirement.token, ...detail },
+  });
+}
+
+function indexProviders(
+  providers: readonly VfxDataInterfaceProvider[],
+  requirements: readonly VfxDataInterfaceRequirement[],
+): Result<Map<VfxDataInterfaceToken, VfxDataInterfaceProvider>, VfxDataInterfaceError> {
+  const byToken = new Map<VfxDataInterfaceToken, VfxDataInterfaceProvider>();
+  for (const provider of providers) {
+    const prior = byToken.get(provider.token);
+    if (prior !== undefined) {
+      const requirement = requirements.find((entry) => entry.token === provider.token) ?? {
+        token: provider.token,
+        kind: provider.kind,
+        binding: -1,
+        bindingType: provider.bindingType,
+        lifetime: 'generation',
+      };
+      return failure(
+        'vfx-data-interface-duplicate',
+        requirement,
+        'at most one provider for each reflected Data Interface token',
+        `remove duplicate providers ${prior.id} and ${provider.id} and retry`,
+        { providerId: provider.id },
+      );
+    }
+    byToken.set(provider.token, provider);
+  }
+  return ok(byToken);
+}
+
+function validRecoverySnapshot(resource: VfxDataInterfaceResource): boolean {
+  const recovery = resource.recovery;
+  if (!recovery) return true;
+  if (
+    !isSafeNonNegInt(recovery.frameNumber) ||
+    !isNonEmptyText(recovery.version) ||
+    !recovery.resource ||
+    recovery.resource.kind !== resource.resource?.kind
+  )
+    return false;
+  const t = recovery.temporal;
+  return (
+    t === undefined ||
+    (isNonEmptyText(t.timeline) &&
+      isSafeNonNegInt(t.epoch) &&
+      isSafeNonNegInt(t.tick) &&
+      unknownField(t as unknown as Record<string, unknown>, ['timeline', 'epoch', 'tick']) ===
+        undefined)
+  );
+}
+
+const validWaterView = (view: VfxDataInterfaceTextureView | undefined): boolean =>
+  view !== undefined &&
+  ((view.value !== undefined && view.value !== null) ||
+    view.logicalTarget !== undefined ||
+    (isNonEmptyText(view.asset?.guid) && isSafeNonNegInt(view.asset?.revision)));
+
+function validateProvidedResource(
+  requirement: VfxDataInterfaceRequirement,
+  provider: VfxDataInterfaceProvider,
+  resource: VfxDataInterfaceResource,
+  generation: number,
+): Result<never, VfxDataInterfaceError> | undefined {
+  const providerDetail = { providerId: provider.id };
+  if (!validRecoverySnapshot(resource))
+    return failure(
+      'vfx-data-interface-wrong-type',
+      requirement,
+      'an exact frame/version and same-kind temporal resource',
+      'publish a real producer snapshot instead of a current-resource alias',
+      providerDetail,
+    );
+  if (resource.token !== requirement.token || resource.kind !== requirement.kind)
+    return failure(
+      'vfx-data-interface-wrong-type',
+      requirement,
+      `${requirement.kind} resource for ${requirement.token}`,
+      `repair provider ${provider.id} so its resource matches its reflected token`,
+      providerDetail,
+    );
+  if (resource.bindingType !== requirement.bindingType)
+    return failure(
+      'vfx-data-interface-wrong-type',
+      requirement,
+      `resource binding type ${requirement.bindingType}`,
+      `repair provider ${provider.id} resource binding metadata`,
+      {
+        ...providerDetail,
+        expectedBindingType: requirement.bindingType,
+        actualBindingType: resource.bindingType,
+      },
+    );
+  const expectedKind = expectedResourceKind(requirement.kind);
+  if (resource.resource === undefined)
+    return failure(
+      'vfx-data-interface-missing',
+      requirement,
+      `${requirement.kind} backed by a resident ${expectedKind} resource`,
+      `refresh provider ${provider.id} with a generation-owned resource before dispatch`,
+      { ...providerDetail, expectedResourceKind: expectedKind },
+    );
+  if (resource.resource.kind !== expectedKind)
+    return failure(
+      'vfx-data-interface-wrong-type',
+      requirement,
+      `${requirement.kind} backed by a ${expectedKind} resource`,
+      `repair provider ${provider.id} so its opaque resource matches the reflected binding kind`,
+      {
+        ...providerDetail,
+        expectedResourceKind: expectedKind,
+        actualResourceKind: resource.resource.kind,
+      },
+    );
+  if (requirement.kind === 'structured-input' && !isVfxStructuredInputData(resource.resource.value))
+    return failure(
+      'vfx-data-interface-wrong-type',
+      requirement,
+      '16-aligned immutable storage input bytes within the 64 KiB bound',
+      'publish a detached bounded Uint8Array snapshot',
+      providerDetail,
+    );
+  if (
+    requirement.kind === 'water-surface' &&
+    (resource.textureViewPair === undefined ||
+      !validWaterView(resource.textureViewPair.grid) ||
+      !validWaterView(resource.textureViewPair.solverNormal) ||
+      resource.waterSurface === undefined ||
+      !validWaterSurfaceIdentity(resource.waterSurface))
+  )
+    return failure(
+      'vfx-data-interface-missing',
+      requirement,
+      'one complete Water grid + solver-normal pair with matching source identity and domain',
+      `refresh provider ${provider.id} with both current Water texture views and their CPU lineage/domain`,
+      providerDetail,
+    );
+  if (requirement.sampleCount !== undefined && resource.sampleCount !== requirement.sampleCount)
+    return failure(
+      'vfx-data-interface-wrong-type',
+      requirement,
+      `a scene-depth resource with sampleCount=${requirement.sampleCount}`,
+      `provide a single-sample scene depth target for ${provider.id}; MSAA resolve is not implicit`,
+      providerDetail,
+    );
+  if (resource.generation !== generation)
+    return failure(
+      'vfx-data-interface-stale',
+      requirement,
+      `a resource from generation ${generation}`,
+      `refresh provider ${provider.id} for generation ${generation} before rendering`,
+      { ...providerDetail, expectedGeneration: generation, actualGeneration: resource.generation },
+    );
+  return undefined;
 }
 
 export function resolveVfxDataInterfaces(
@@ -216,298 +375,88 @@ export function resolveVfxDataInterfaces(
   generation: number,
   context?: VfxDataInterfaceCaptureContext,
 ): Result<VfxDataInterfaceResolution, VfxDataInterfaceError> {
-  const byToken = new Map<VfxDataInterfaceToken, VfxDataInterfaceProvider>();
-  const indexProviders = (
-    providers: readonly VfxDataInterfaceProvider[],
-    requirements: readonly VfxDataInterfaceRequirement[],
-    byToken: Map<VfxDataInterfaceToken, VfxDataInterfaceProvider>,
-  ) => {
-    for (const provider of providers) {
-      const prior = byToken.get(provider.token);
-      if (prior !== undefined) {
-        const requirement = requirements.find((entry) => entry.token === provider.token) ?? {
-          token: provider.token,
-          kind: provider.kind,
-          binding: -1,
-          bindingType: provider.bindingType,
-          lifetime: 'generation',
-        };
-        return err(
-          failure(
-            'vfx-data-interface-duplicate',
-            requirement,
-            'at most one provider for each reflected Data Interface token',
-            `remove duplicate providers ${prior.id} and ${provider.id} and retry`,
-            { providerId: provider.id },
-          ),
-        );
-      }
-      byToken.set(provider.token, provider);
-    }
-
-    return undefined;
-  };
-  const indexed = indexProviders(providers, requirements, byToken);
-  if (indexed !== undefined) return indexed;
-
+  const indexed = indexProviders(providers, requirements);
+  if (!indexed.ok) return indexed;
+  const byToken = indexed.value;
   const resources: VfxDataInterfaceResource[] = [];
   for (const requirement of requirements) {
     const provider = byToken.get(requirement.token);
-    if (provider === undefined) {
-      return err(
-        failure(
-          'vfx-data-interface-missing',
-          requirement,
-          `a registered ${requirement.kind} provider for ${requirement.token}`,
-          `register ${requirement.token} for generation ${generation} before starting the effect`,
-        ),
+    if (provider === undefined)
+      return failure(
+        'vfx-data-interface-missing',
+        requirement,
+        `a registered ${requirement.kind} provider for ${requirement.token}`,
+        `register ${requirement.token} for generation ${generation} before starting the effect`,
       );
-    }
-    if (provider.kind !== requirement.kind || provider.bindingType !== requirement.bindingType) {
-      return err(
-        failure(
-          'vfx-data-interface-wrong-type',
-          requirement,
-          `${requirement.kind} with ${requirement.bindingType} binding semantics`,
-          `replace provider ${provider.id} with a ${requirement.token} provider matching reflection`,
-          {
-            providerId: provider.id,
-            expectedBindingType: requirement.bindingType,
-            actualBindingType: provider.bindingType,
-          },
-        ),
+    if (provider.kind !== requirement.kind || provider.bindingType !== requirement.bindingType)
+      return failure(
+        'vfx-data-interface-wrong-type',
+        requirement,
+        `${requirement.kind} with ${requirement.bindingType} binding semantics`,
+        `replace provider ${provider.id} with a ${requirement.token} provider matching reflection`,
+        {
+          providerId: provider.id,
+          expectedBindingType: requirement.bindingType,
+          actualBindingType: provider.bindingType,
+        },
       );
-    }
     const provided = provider.provide(generation, context);
     if (!provided.ok) return provided;
-    const resource = provided.value;
-    const validateRecoverySnapshot = () => {
-      if (
-        resource.recovery &&
-        (!Number.isSafeInteger(resource.recovery.frameNumber) ||
-          resource.recovery.frameNumber < 0 ||
-          typeof resource.recovery.version !== 'string' ||
-          resource.recovery.version.length === 0 ||
-          !resource.recovery.resource ||
-          resource.recovery.resource.kind !== resource.resource?.kind ||
-          (resource.recovery.temporal !== undefined &&
-            (typeof resource.recovery.temporal.timeline !== 'string' ||
-              resource.recovery.temporal.timeline.length === 0 ||
-              !Number.isSafeInteger(resource.recovery.temporal.epoch) ||
-              resource.recovery.temporal.epoch < 0 ||
-              !Number.isSafeInteger(resource.recovery.temporal.tick) ||
-              resource.recovery.temporal.tick < 0 ||
-              Object.keys(resource.recovery.temporal).some(
-                (key) => !['timeline', 'epoch', 'tick'].includes(key),
-              ))))
-      )
-        return err(
-          failure(
-            'vfx-data-interface-wrong-type',
-            requirement,
-            'an exact frame/version and same-kind temporal resource',
-            'publish a real producer snapshot instead of a current-resource alias',
-            { providerId: provider.id },
-          ),
-        );
-      return undefined;
-    };
-    const recoveryFailure = validateRecoverySnapshot();
-    if (recoveryFailure !== undefined) return recoveryFailure;
-    if (resource.token !== requirement.token || resource.kind !== requirement.kind) {
-      return err(
-        failure(
-          'vfx-data-interface-wrong-type',
-          requirement,
-          `${requirement.kind} resource for ${requirement.token}`,
-          `repair provider ${provider.id} so its resource matches its reflected token`,
-          { providerId: provider.id },
-        ),
-      );
-    }
-    if (resource.bindingType !== requirement.bindingType) {
-      return err(
-        failure(
-          'vfx-data-interface-wrong-type',
-          requirement,
-          `resource binding type ${requirement.bindingType}`,
-          `repair provider ${provider.id} resource binding metadata`,
-          {
-            providerId: provider.id,
-            expectedBindingType: requirement.bindingType,
-            actualBindingType: resource.bindingType,
-          },
-        ),
-      );
-    }
-    const expectedKind = expectedResourceKind(requirement.kind);
-    if (resource.resource === undefined) {
-      return err(
-        failure(
-          'vfx-data-interface-missing',
-          requirement,
-          `${requirement.kind} backed by a resident ${expectedKind} resource`,
-          `refresh provider ${provider.id} with a generation-owned resource before dispatch`,
-          { providerId: provider.id, expectedResourceKind: expectedKind },
-        ),
-      );
-    }
-    if (resource.resource.kind !== expectedKind) {
-      return err(
-        failure(
-          'vfx-data-interface-wrong-type',
-          requirement,
-          `${requirement.kind} backed by a ${expectedKind} resource`,
-          `repair provider ${provider.id} so its opaque resource matches the reflected binding kind`,
-          {
-            providerId: provider.id,
-            expectedResourceKind: expectedKind,
-            actualResourceKind: resource.resource.kind,
-          },
-        ),
-      );
-    }
-    if (
-      requirement.kind === 'structured-input' &&
-      !isVfxStructuredInputData(resource.resource.value)
-    )
-      return err(
-        failure(
-          'vfx-data-interface-wrong-type',
-          requirement,
-          '16-aligned immutable storage input bytes within the 64 KiB bound',
-          'publish a detached bounded Uint8Array snapshot',
-          { providerId: provider.id },
-        ),
-      );
-    const validateWaterPair = (
-      requirement: VfxDataInterfaceRequirement,
-      resource: VfxDataInterfaceResource,
-      provider: VfxDataInterfaceProvider,
-    ) => {
-      if (requirement.kind === 'water-surface') {
-        const pair = resource.textureViewPair;
-        const surface = resource.waterSurface;
-        const validView = (view: VfxDataInterfaceTextureView | undefined) =>
-          view !== undefined &&
-          ((view.value !== undefined && view.value !== null) ||
-            view.logicalTarget !== undefined ||
-            (typeof view.asset?.guid === 'string' &&
-              view.asset.guid.length > 0 &&
-              Number.isSafeInteger(view.asset.revision) &&
-              view.asset.revision >= 0));
-        if (
-          pair === undefined ||
-          !validView(pair.grid) ||
-          !validView(pair.solverNormal) ||
-          surface === undefined ||
-          !validWaterSurfaceIdentity(surface)
-        )
-          return err(
-            failure(
-              'vfx-data-interface-missing',
-              requirement,
-              'one complete Water grid + solver-normal pair with matching source identity and domain',
-              `refresh provider ${provider.id} with both current Water texture views and their CPU lineage/domain`,
-              { providerId: provider.id },
-            ),
-          );
-      }
-
-      return undefined;
-    };
-    const pairError = validateWaterPair(requirement, resource, provider);
-    if (pairError !== undefined) return pairError;
-    if (requirement.sampleCount !== undefined && resource.sampleCount !== requirement.sampleCount) {
-      return err(
-        failure(
-          'vfx-data-interface-wrong-type',
-          requirement,
-          `a scene-depth resource with sampleCount=${requirement.sampleCount}`,
-          `provide a single-sample scene depth target for ${provider.id}; MSAA resolve is not implicit`,
-          { providerId: provider.id },
-        ),
-      );
-    }
-    if (resource.generation !== generation) {
-      return err(
-        failure(
-          'vfx-data-interface-stale',
-          requirement,
-          `a resource from generation ${generation}`,
-          `refresh provider ${provider.id} for generation ${generation} before rendering`,
-          {
-            providerId: provider.id,
-            expectedGeneration: generation,
-            actualGeneration: resource.generation,
-          },
-        ),
-      );
-    }
-    resources.push(resource);
+    const error = validateProvidedResource(requirement, provider, provided.value, generation);
+    if (error !== undefined) return error;
+    resources.push(provided.value);
   }
   return ok({ generation, resources: Object.freeze(resources) });
 }
 
-function validWaterSurfaceIdentity(value: VfxWaterSurfaceIdentity): boolean {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const frame = value.sourceFrame;
-  const domain = value.domain;
-  const completion = value.completion;
-  const pair = (candidate: unknown): candidate is readonly [number, number] =>
-    Array.isArray(candidate) && candidate.length === 2 && candidate.every(Number.isFinite);
-  const resolution = (candidate: unknown): candidate is readonly [number, number] =>
-    Array.isArray(candidate) &&
-    candidate.length === 2 &&
-    candidate.every((part) => Number.isSafeInteger(part) && part > 0);
-  const nonNegativeIntegers = (...parts: unknown[]) =>
-    parts.every((part) => Number.isSafeInteger(part) && (part as number) >= 0);
-  const validateIdentityRecords = (value: VfxWaterSurfaceIdentity) => {
-    if (
-      typeof value.bodyGuid !== 'string' ||
-      value.bodyGuid.length === 0 ||
-      (value.source !== 'live' && value.source !== 'baked') ||
-      typeof value.sourceRecipeGuid !== 'string' ||
-      value.sourceRecipeGuid.length === 0 ||
-      frame === null ||
-      typeof frame !== 'object' ||
-      Array.isArray(frame) ||
-      domain === null ||
-      typeof domain !== 'object' ||
-      Array.isArray(domain)
-    )
-      return false;
+const finitePair = (candidate: unknown): candidate is readonly [number, number] =>
+  Array.isArray(candidate) && candidate.length === 2 && candidate.every(Number.isFinite);
 
-    return true;
-  };
-  if (!validateIdentityRecords(value)) return false;
+function validWaterDomain(domain: VfxWaterSurfaceIdentity['domain']): boolean {
   return (
-    nonNegativeIntegers(
-      value.bodyBindingGeneration,
-      value.sourceBodyGeneration,
-      value.simulationGeneration,
-      value.sequence,
-      frame.generation,
-      frame.sequence,
-      frame.step,
-    ) &&
-    Number.isFinite(frame.timeSeconds) &&
-    value.sequence === frame.sequence &&
-    (completion === undefined ||
-      (completion !== null &&
-        typeof completion === 'object' &&
-        !Array.isArray(completion) &&
-        nonNegativeIntegers(
-          completion.frameId,
-          completion.deviceGeneration,
-          completion.graphGeneration,
-        ))) &&
-    pair(domain.originXZ) &&
+    isRecord(domain) &&
+    finitePair(domain.originXZ) &&
     Number.isFinite(domain.originY) &&
-    pair(domain.spacingXZ) &&
+    finitePair(domain.spacingXZ) &&
     domain.spacingXZ.every((part) => part > 0) &&
-    resolution(domain.resolution) &&
+    Array.isArray(domain.resolution) &&
+    domain.resolution.length === 2 &&
+    domain.resolution.every((part) => Number.isSafeInteger(part) && part > 0) &&
     Number.isFinite(domain.yawRadians) &&
     domain.basis === 'lattice-axis0-axis1-up/1'
+  );
+}
+
+function validWaterSurfaceIdentity(value: VfxWaterSurfaceIdentity): boolean {
+  if (!isRecord(value)) return false;
+  const { sourceFrame: frame, domain, completion } = value;
+  if (
+    !isNonEmptyText(value.bodyGuid) ||
+    (value.source !== 'live' && value.source !== 'baked') ||
+    !isNonEmptyText(value.sourceRecipeGuid) ||
+    !isRecord(frame)
+  )
+    return false;
+  const integersOk = [
+    value.bodyBindingGeneration,
+    value.sourceBodyGeneration,
+    value.simulationGeneration,
+    value.sequence,
+    frame.generation,
+    frame.sequence,
+    frame.step,
+  ].every(isSafeNonNegInt);
+  const completionOk =
+    completion === undefined ||
+    (isRecord(completion) &&
+      [completion.frameId, completion.deviceGeneration, completion.graphGeneration].every(
+        isSafeNonNegInt,
+      ));
+  return (
+    integersOk &&
+    Number.isFinite(frame.timeSeconds) &&
+    value.sequence === frame.sequence &&
+    completionOk &&
+    validWaterDomain(domain)
   );
 }

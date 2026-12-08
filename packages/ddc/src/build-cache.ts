@@ -1,6 +1,17 @@
-import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import type { ByteCache } from '@forgeax/engine-types';
 import { DdcStoreError } from './errors.js';
 import { semanticDdcKey as ownerSemanticDdcKey } from './key.js';
 
@@ -91,4 +102,108 @@ export function semanticBuildKey(input: BuildDdcInput): string {
     targetProfile: input.cookProfile,
     producer: input.importerVersion,
   });
+}
+
+/** Default bound of `<buildCacheRoot>/native-cook`: a few full-scene sets of baked maps. */
+export const NATIVE_COOK_CACHE_MAX_BYTES = 4 * 1024 ** 3;
+
+export interface NativeCookCacheOptions {
+  readonly maxBytes?: number;
+}
+
+export interface NativeCookGcResult {
+  readonly deleted: readonly string[];
+  readonly retainedBytes: number;
+}
+
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+const nativeCookRoot = (buildCacheRoot: string) => join(buildCacheRoot, 'native-cook');
+
+function dirChildren(directory: string): string[] {
+  try {
+    return readdirSync(directory);
+  } catch {
+    return [];
+  }
+}
+
+export function collectNativeCookGarbage(
+  buildCacheRoot: string,
+  options: { readonly maxBytes: number; readonly keep?: string },
+): NativeCookGcResult {
+  const entries: { path: string; size: number; time: number }[] = [];
+  const root = nativeCookRoot(buildCacheRoot);
+  for (const ns of dirChildren(root))
+    for (const shard of dirChildren(join(root, ns)))
+      for (const name of dirChildren(join(root, ns, shard))) {
+        const path = join(root, ns, shard, name);
+        try {
+          const stat = statSync(path);
+          if (stat.isFile()) entries.push({ path, size: stat.size, time: stat.mtimeMs });
+        } catch {}
+      }
+  entries.sort((a, b) => b.time - a.time || (a.path < b.path ? -1 : 1));
+  const deleted: string[] = [];
+  let retainedBytes = 0;
+  for (const entry of entries) {
+    if (entry.path === options.keep || retainedBytes + entry.size <= options.maxBytes) {
+      retainedBytes += entry.size;
+      continue;
+    }
+    try {
+      rmSync(entry.path, { force: true });
+      deleted.push(entry.path);
+    } catch {
+      retainedBytes += entry.size;
+    }
+  }
+  return { deleted, retainedBytes };
+}
+
+export function createNativeCookCache(
+  buildCacheRoot: string,
+  namespace: string,
+  options: NativeCookCacheOptions = {},
+): ByteCache {
+  if (namespace.length === 0) throw new TypeError('native cook cache namespace is empty');
+  const maxBytes = options.maxBytes ?? NATIVE_COOK_CACHE_MAX_BYTES;
+  if (!Number.isFinite(maxBytes) || maxBytes < 0)
+    throw new RangeError('native cook cache maxBytes is a non-negative finite byte count');
+  const directory = join(nativeCookRoot(buildCacheRoot), sha256(namespace));
+  const file = (key: string) => {
+    const hash = sha256(key);
+    const shard = join(directory, hash.slice(0, 2));
+    return { shard, path: join(shard, hash) };
+  };
+  return {
+    get(key) {
+      const { path } = file(key);
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(readFileSync(path));
+      } catch {
+        return undefined;
+      }
+      try {
+        const now = new Date();
+        utimesSync(path, now, now);
+      } catch {}
+      return bytes;
+    },
+    put(key, bytes) {
+      const { shard, path } = file(key);
+      const staged = `${path}.${randomUUID()}.tmp`;
+      try {
+        mkdirSync(shard, { recursive: true });
+        writeFileSync(staged, bytes);
+        renameSync(staged, path);
+      } catch {
+        try {
+          rmSync(staged, { force: true });
+        } catch {}
+        return;
+      }
+      collectNativeCookGarbage(buildCacheRoot, { maxBytes, keep: path });
+    },
+  };
 }

@@ -111,17 +111,12 @@ function expectResources(row: Row, code: string): void {
   }
 }
 
-function expectProgramChoice(row: Row, code: string, choices: Map<string, string>): void {
+function programChoice(row: Row): string {
   const { defines, definesKey: key } = row;
-  // The original non-Water identity contract excludes the later lean/full-shadow rows.
-  if (defines.LEAN_LIGHTING && !defines.DIRECTIONAL_SHADOW_SIMPLE) return;
   const unusedProjector =
     !defines.STORAGE_BUFFER_AVAILABLE &&
     !defines.CLUSTER_FORWARD_AVAILABLE &&
     !defines.TRANSMISSION_AVAILABLE;
-  if (defines.LEAN_LIGHTING || unusedProjector) {
-    expect(code, key).not.toMatch(/textureSampleLevel\(projectorTexture\w*,/);
-  }
   let choice = key;
   if (unusedProjector)
     choice = choice.replace(/PROJECTOR_AVAILABLE=(true|false)/, 'PROJECTOR_AVAILABLE=*');
@@ -138,15 +133,28 @@ function expectProgramChoice(row: Row, code: string, choices: Map<string, string
       /EXTENDED_LIGHTING_AVAILABLE=(true|false)/,
       'EXTENDED_LIGHTING_AVAILABLE=*',
     );
+  return choice;
+}
+
+function expectProgramChoice(row: Row, code: string, choices: Map<string, string>): void {
+  const { defines, definesKey: key } = row;
+  // The original non-Water identity contract excludes the later lean/full-shadow rows.
+  if (defines.LEAN_LIGHTING && !defines.DIRECTIONAL_SHADOW_SIMPLE) return;
+  const unusedProjector =
+    !defines.STORAGE_BUFFER_AVAILABLE &&
+    !defines.CLUSTER_FORWARD_AVAILABLE &&
+    !defines.TRANSMISSION_AVAILABLE;
+  if (defines.LEAN_LIGHTING || unusedProjector) {
+    expect(code, key).not.toMatch(/textureSampleLevel\(projectorTexture\w*,/);
+  }
+  const choice = programChoice(row);
   const digest = createHash('sha256').update(code).digest('hex');
   const previous = choices.get(digest);
   if (previous !== undefined) expect(choice, key).toBe(previous);
   choices.set(digest, choice);
 }
 
-// Resource assertions depend on these flags. For the wet
-// slices, cross each remaining define with every reachable resource path.
-// The dry slice still compiles every row for its full program-identity oracle.
+// Cross each remaining define with every reachable resource path.
 function resourceWitnesses(rows: readonly Row[]): Row[] {
   const resourceFlags = [
     'CLUSTER_FORWARD_AVAILABLE',
@@ -168,6 +176,13 @@ function resourceWitnesses(rows: readonly Row[]): Row[] {
     }
     return witness;
   });
+}
+
+// Cross each resource path with each other flag and include all catalogue rows
+// that share a selected program choice, including both sides of legal aliases.
+function dryProgramWitnesses(rows: readonly Row[]): Row[] {
+  const choices = new Set(resourceWitnesses(rows).map(programChoice));
+  return rows.filter((row) => choices.has(programChoice(row)));
 }
 
 export async function testStandardTransmissionOutputs(
@@ -197,13 +212,15 @@ export async function testStandardTransmissionOutputs(
     }));
   expect(rows.filter(({ defines }) => !defines.FORWARD_INLINE_SSR)).toHaveLength(expectedRows);
   expect(rows.filter(({ defines }) => defines.FORWARD_INLINE_SSR)).toHaveLength(
-    !waves && rgba16 ? 96 : 544,
+    !waves ? (rgba16 ? 96 : 608) : 544,
   );
-  const witnesses = waves || rgba16 ? resourceWitnesses(rows) : rows;
+  const dry = !waves && !rgba16;
+  const coreDry = dry && process.env.FORGEAX_CI_CORE_VALIDATION === '1';
+  const witnesses = coreDry ? dryProgramWitnesses(rows) : dry ? rows : resourceWitnesses(rows);
   expect(witnesses.length).toBeGreaterThan(0);
   const choices = new Map<string, string>();
   const compiled = new Set<string>();
-  const batchSize = 128;
+  const batchSize = coreDry ? 32 : 128;
   const batches = Array.from({ length: Math.ceil(witnesses.length / batchSize) }, (_, i) =>
     witnesses.slice(i * batchSize, (i + 1) * batchSize),
   );
@@ -232,9 +249,14 @@ export async function testStandardTransmissionOutputs(
       await compiler?.close();
       expect(compiled.size).toBe(witnesses.length);
       if (!waves && !rgba16) {
-        // The identity oracle skips 96 baseline and 24 SSR full-shadow lean rows. The dry
-        // no-storage color slice aliases one projector pair per alpha/clip,
-        // vertex color and reflection choice. Coverage keys stay distinct.
+        if (coreDry) {
+          // Portable inline SSR adds thirteen witnesses and twelve distinct programs.
+          expect(compiled.size).toBe(160);
+          expect(choices.size).toBe(134);
+          return;
+        }
+        // The complete identity oracle skips the full-shadow lean rows and
+        // admits the unused projector and extended lighting aliases.
         const fullShadowLeanRows = 96 + 24;
         const unusedProjectorPairs = 4 * 2 * 2;
         const unusedExtendedLightingPairs = 420;

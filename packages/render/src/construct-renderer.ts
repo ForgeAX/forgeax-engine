@@ -7,16 +7,11 @@ import type {
   RendererHostImplementation,
   RendererLegacyHostAdapter,
 } from './assembly/host-contract';
-import { validateDynamicGeometryMeshBudget } from './dynamic-geometry';
+import { validateDynamicGeometryMeshBudget } from './dynamic-geometry-budget';
 import { type RenderError, RendererContractFailureError } from './errors/render';
 import type { Renderer, RendererOptions, RenderResult } from './render-contract';
 
-export type {
-  EngineEnvironmentErrorDetail,
-  RhiBackendInstrumentation,
-  RhiBackendPack,
-} from './assembly/backend-contract';
-export { EngineEnvironmentError, loadRhiPack } from './assembly/backend-contract';
+export * from './assembly/backend-contract';
 export type { RendererHostBundlerOptions } from './assembly/bundler-contract';
 export type { RendererLegacyHostAdapter } from './assembly/host-contract';
 export type { BundlerOptions };

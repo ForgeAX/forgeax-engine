@@ -1,6 +1,6 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { minOf } from './arrays';
-import { type ModelingError, modelingError } from './errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { maxOf, minOf } from './arrays';
+import { invalidArgument, type ModelingError } from './errors';
 import { partDistance } from './interference';
 import type {
   JointRecord,
@@ -21,9 +21,9 @@ export function rigStopReport(
 ): Result<StopReport, ModelingError> {
   const contact = options.contact ?? 0.0005;
   if (!finite(contact) || contact < 0) {
-    return err(
-      modelingError('model-invalid-argument', 'a non-negative contact in meters', { contact }),
-    );
+    return invalidArgument('a non-negative contact in meters', {
+      contact,
+    });
   }
   const prepared = r._prepare({});
   if (!prepared.ok) return prepared;
@@ -110,9 +110,11 @@ export function rigStopReport(
       if (!overlap.ok) return overlap;
       const depth = Math.max(
         0,
-        ...overlap.value.pairs
-          .filter((p) => p.parts.includes(spec.stop) && p.parts.some((n) => names.includes(n)))
-          .map((p) => p.depth),
+        maxOf(
+          overlap.value.pairs
+            .filter((p) => p.parts.includes(spec.stop) && p.parts.some((n) => names.includes(n)))
+            .map((p) => p.depth),
+        ),
       );
       const finding: StopFinding =
         gap.value > contact

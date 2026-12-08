@@ -9,6 +9,7 @@
 //! export catches unwinds.
 
 mod async_pipeline;
+mod async_poll;
 mod desc;
 mod device;
 mod errors;

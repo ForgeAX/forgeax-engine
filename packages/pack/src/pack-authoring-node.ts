@@ -1,16 +1,19 @@
 import { mkdir, readFile, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
-import type { AssetGuid as EngineAssetGuid, Result } from '@forgeax/engine-types';
+import type { Result } from '@forgeax/engine-types';
 import { err, isValidAssetGuidString, ok } from '@forgeax/engine-types';
+import { authoringError, authoringFailure } from './errors.js';
 import {
-  type AssetVerificationReport,
   projectAssetVerificationReport,
   verificationSourceFacts,
 } from './evidence/source-inventory.js';
+import type { AssetVerificationReport } from './evidence/verification-report.js';
 import { AssetGuid, isValidPackSourceKey, PackageId } from './guid.js';
+import { isRecord, guidJsonValue as jsonValue } from './internal-json.js';
 import {
   type AnyScriptablePackDefinition,
   createPackAuthoringGateway,
+  type DirectPackAssetProjection,
   type DirectPackJsonAsset,
   type PackAuthoringError,
   type PackAuthoringErrorCode,
@@ -19,7 +22,6 @@ import {
   type PackAuthoringOperationResult,
   type PackAuthoringResolutionStatus,
   type PackParameterDefinition,
-  type PackParameterInheritanceSubject,
   parsePackSourceJson,
   projectDirectPackJson,
   type ResolvedPackParameterInheritance,
@@ -70,11 +72,6 @@ interface ConfinedPath {
   readonly relative: string;
 }
 
-interface ProjectedDirectAsset extends DirectPackJsonAsset {
-  readonly guid: string;
-  readonly sourceKey: string;
-}
-
 interface SubjectBase {
   readonly packageId: PackageId;
   readonly sourcePath: string;
@@ -88,7 +85,7 @@ interface SourceSubject extends SubjectBase {
 
 interface DirectSubject extends SubjectBase {
   readonly format: 'direct';
-  readonly assets: readonly ProjectedDirectAsset[];
+  readonly assets: readonly DirectAuthorAsset[];
 }
 
 interface InstanceSubject extends SubjectBase {
@@ -99,18 +96,18 @@ interface InstanceSubject extends SubjectBase {
 
 type Subject = SourceSubject | DirectSubject | InstanceSubject;
 
-interface MaterializedAsset {
+interface MaterializedAsset
+  extends Pick<DirectPackAssetProjection, 'sourceKey' | 'guid' | 'kind' | 'name'> {
   readonly packageId: string;
-  readonly sourceKey: string;
-  readonly guid: string;
-  readonly kind: string;
   readonly sourcePath?: string;
-  readonly name?: string;
   readonly refs?: readonly string[];
   readonly ready: boolean;
 }
 
-type DirectAuthorAsset = Omit<MaterializedAsset, 'ready'>;
+interface DirectAuthorAsset extends DirectPackAssetProjection {
+  readonly packageId: string;
+  readonly sourcePath: string;
+}
 
 interface GatewaySnapshot {
   readonly inventory: ScanInventory;
@@ -122,48 +119,81 @@ interface GatewaySnapshot {
   readonly knownGuids: ReadonlySet<string>;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function jsonValue(value: unknown): unknown {
-  if (value instanceof Uint8Array) return AssetGuid.format(value as EngineAssetGuid);
-  if (Array.isArray(value)) return value.map((item) => jsonValue(item));
-  if (isRecord(value)) {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, jsonValue(item)]));
-  }
-  return value;
-}
-
-function makeError(
+function opError(
+  operation: PackAuthoringOperation,
   code: PackAuthoringErrorCode,
   expected: string,
   hint: string,
   detail: Readonly<Record<string, unknown>> = {},
   actual?: string,
 ): PackAuthoringError {
-  return {
+  return authoringError(
     code,
     expected,
     hint,
-    ...(actual === undefined ? {} : { actual }),
-    detail,
-  };
+    { requestId: operation.requestId, ...detail },
+    actual,
+  );
 }
 
-function pathError(
-  code:
-    | 'pack-source-path-invalid'
-    | 'pack-source-not-found'
-    | 'pack-source-write-failed'
-    | 'pack-source-revision-conflict',
+function opFail(
   operation: PackAuthoringOperation,
+  code: PackAuthoringErrorCode,
   expected: string,
   hint: string,
   detail: Readonly<Record<string, unknown>> = {},
   actual?: string,
-): PackAuthoringError {
-  return makeError(code, expected, hint, { requestId: operation.requestId, ...detail }, actual);
+): Result<never, PackAuthoringError> {
+  return err(opError(operation, code, expected, hint, detail, actual));
+}
+
+function parseOpPackageId(
+  operation: PackAuthoringOperation,
+  value: string,
+  expected: string,
+  hint: string,
+  detail: Readonly<Record<string, unknown>> = {},
+): Result<PackageId, PackAuthoringError> {
+  const parsed = PackageId.parse(value);
+  return parsed.ok
+    ? ok(parsed.value)
+    : opFail(operation, 'pack-package-id-invalid', expected, hint, detail, value);
+}
+
+function deriveOpGuid(
+  operation: PackAuthoringOperation,
+  packageId: PackageId,
+  sourceKey: string,
+  hint: string,
+  catchExpected = 'a valid lower-case sourceKey',
+): Result<string, PackAuthoringError> {
+  if (!isValidPackSourceKey(sourceKey))
+    return opFail(
+      operation,
+      'pack-source-key-invalid',
+      'a stable lower-case sourceKey',
+      hint,
+      { sourceKey },
+      sourceKey,
+    );
+  try {
+    return ok(AssetGuid.format(AssetGuid.derive(packageId, sourceKey)));
+  } catch (cause) {
+    return opFail(
+      operation,
+      'pack-source-key-invalid',
+      catchExpected,
+      hint,
+      { sourceKey, cause: cause instanceof Error ? cause.message : String(cause) },
+      sourceKey,
+    );
+  }
+}
+
+function findSubjectByPath(snapshot: GatewaySnapshot, relativePath: string): Subject | undefined {
+  for (const entry of snapshot.subjects.values())
+    if (entry.relativePath === relativePath) return entry;
+  return undefined;
 }
 
 function confinedPath(
@@ -171,18 +201,15 @@ function confinedPath(
   candidate: unknown,
   operation: PackAuthoringOperation,
 ): Result<ConfinedPath, PackAuthoringError> {
-  if (typeof candidate !== 'string' || candidate.length === 0 || isAbsolute(candidate)) {
-    return err(
-      pathError(
-        'pack-source-path-invalid',
-        operation,
-        'a non-empty game-root-relative .pack.ts or .pack.json path',
-        'pass a relative source locator inside the selected game root',
-        { sourcePath: candidate },
-        typeof candidate === 'string' ? candidate : undefined,
-      ),
+  if (typeof candidate !== 'string' || candidate.length === 0 || isAbsolute(candidate))
+    return opFail(
+      operation,
+      'pack-source-path-invalid',
+      'a non-empty game-root-relative .pack.ts or .pack.json path',
+      'pass a relative source locator inside the selected game root',
+      { sourcePath: candidate },
+      typeof candidate === 'string' ? candidate : undefined,
     );
-  }
   const root = resolve(gameRoot);
   const absolute = resolve(root, candidate);
   const relativePath = relative(root, absolute).split(sep).join('/');
@@ -191,23 +218,16 @@ function confinedPath(
     relativePath === '..' ||
     relativePath.startsWith('../') ||
     (!relativePath.endsWith('.pack.ts') && !relativePath.endsWith('.pack.json'))
-  ) {
-    return err(
-      pathError(
-        'pack-source-path-invalid',
-        operation,
-        'a game-root-relative .pack.ts or .pack.json path',
-        'choose a Pack source path inside the selected game root',
-        { sourcePath: candidate },
-        candidate,
-      ),
+  )
+    return opFail(
+      operation,
+      'pack-source-path-invalid',
+      'a game-root-relative .pack.ts or .pack.json path',
+      'choose a Pack source path inside the selected game root',
+      { sourcePath: candidate },
+      candidate,
     );
-  }
   return ok({ absolute, relative: relativePath });
-}
-
-function packageKey(packageId: PackageId): string {
-  return PackageId.format(packageId).toLowerCase();
 }
 
 function parsePackageId(value: unknown): PackageId | undefined {
@@ -287,14 +307,14 @@ function scanFailure(operation: PackAuthoringOperation, cause: unknown): PackAut
       : value.code === 'pack-guid-collision'
         ? 'pack-guid-collision'
         : 'pack-parameter-invalid';
-  return makeError(
+  return opError(
+    operation,
     code,
     typeof value.expected === 'string' ? value.expected : 'a valid Pack Source Index',
     typeof value.hint === 'string'
       ? value.hint
       : 'repair the first source or package diagnostic, then retry',
     {
-      requestId: operation.requestId,
       cause: {
         ...(typeof value.code === 'string' ? { code: value.code } : {}),
         ...(typeof value.expected === 'string' ? { expected: value.expected } : {}),
@@ -363,16 +383,13 @@ async function readCatalogProjection(
   options: FileSystemPackAuthoringOptions,
   operation: PackAuthoringOperation,
 ) {
-  const invalid = (
-    code: PackAuthoringError['code'],
-    expected: string,
-    detail: Record<string, unknown>,
-  ) =>
-    err(
-      makeError(code, expected, 'repair the Catalog projection before querying Pack authoring', {
-        requestId: operation.requestId,
-        ...detail,
-      }),
+  const invalid: InvalidCatalogRow = (code, expected, detail) =>
+    opFail(
+      operation,
+      code,
+      expected,
+      'repair the Catalog projection before querying Pack authoring',
+      detail,
     );
   let rows: unknown;
   try {
@@ -409,7 +426,13 @@ async function readCatalogProjection(
         });
       materialized.set(asset.guid, asset);
     }
-    if (ready && typeof row.kind === 'string' && row.kind && isValidAssetGuidString(row.guid))
+    if (
+      operation.operation === 'asset.verify' &&
+      ready &&
+      typeof row.kind === 'string' &&
+      row.kind &&
+      isValidAssetGuidString(row.guid)
+    )
       knownGuids.add(row.guid.toLowerCase());
   }
   return ok({
@@ -420,15 +443,38 @@ async function readCatalogProjection(
   });
 }
 
+function directInventoryAssets(inventory: ScanInventory) {
+  const captured = new Map<string, DirectPackAssetProjection[]>();
+  for (const { sourcePath, sourceKey, guid } of inventory.inventory) {
+    const declaration = inventory.declarations.get(sourcePath);
+    if (
+      declaration?.format !== 'pack.json' ||
+      declaration.value.format !== 'direct' ||
+      sourceKey === undefined
+    )
+      continue;
+    const entry = declaration.value.assets[sourceKey];
+    if (entry === undefined) continue;
+    const asset = { ...entry, sourceKey, guid };
+    const assets = captured.get(sourcePath);
+    if (assets === undefined) captured.set(sourcePath, [asset]);
+    else assets.push(asset);
+  }
+  return captured;
+}
+
+const sourceIndexReads: ReadonlySet<PackAuthoringOperation['operation']> = new Set([
+  'asset.list',
+  'asset.inspect',
+  'asset.resolve',
+]);
+
 async function createSnapshot(
   options: FileSystemPackAuthoringOptions,
   operation: PackAuthoringOperation,
 ): Promise<Result<GatewaySnapshot, PackAuthoringError>> {
   const sourceFailures = new Map<string, PackAuthoringError>();
-  const partialRead = ['asset.list', 'asset.inspect', 'asset.resolve'].includes(
-    operation.operation,
-  );
-  const onSourceFailure: ScanOptions['onSourceFailure'] = partialRead
+  const onSourceFailure: ScanOptions['onSourceFailure'] = sourceIndexReads.has(operation.operation)
     ? (sourcePath, error) => sourceFailures.set(sourcePath, scanFailure(operation, error))
     : undefined;
   // Authoring consumes metadata without retaining worker leases.
@@ -441,10 +487,13 @@ async function createSnapshot(
   if (!scanned.ok) return err(scanFailure(operation, scanned.error));
   const subjects = new Map<string, Subject>();
   const directAssets: DirectAuthorAsset[] = [];
+  // Host inventories can retain and edit their declarations between operations.
+  const captured =
+    options.inventory === undefined ? directInventoryAssets(scanned.value) : undefined;
   for (const [sourcePath, declaration] of scanned.value.declarations) {
     const relativePath = relative(resolve(options.gameRoot), sourcePath).split(sep).join('/');
     if (declaration.format === 'pack.ts') {
-      subjects.set(packageKey(declaration.definition.packageId), {
+      subjects.set(PackageId.format(declaration.definition.packageId), {
         format: 'source',
         packageId: declaration.definition.packageId,
         sourcePath,
@@ -456,100 +505,110 @@ async function createSnapshot(
     if (declaration.format !== 'pack.json') continue;
     const parsed = declaration.value;
     if (parsed.format === 'direct') {
-      const projected = projectDirectPackJson(parsed);
-      const subject: DirectSubject = {
+      const packageId = PackageId.format(parsed.packageId);
+      const assets: DirectAuthorAsset[] = [];
+      for (const entry of captured?.get(sourcePath) ?? projectDirectPackJson(parsed).assets) {
+        const { guid, sourceKey, kind, refs, payload, name } = entry;
+        const asset = {
+          packageId,
+          sourcePath: relativePath,
+          guid,
+          sourceKey,
+          kind,
+          refs,
+          payload,
+          ...(name === undefined ? {} : { name }),
+        };
+        assets.push(asset);
+        directAssets.push(asset);
+      }
+      subjects.set(packageId, {
         format: 'direct',
         packageId: parsed.packageId,
         sourcePath,
         relativePath,
-        assets: projected.assets,
-      };
-      subjects.set(packageKey(subject.packageId), subject);
-      directAssets.push(
-        ...projected.assets.map((asset) => ({
-          packageId: projected.packageId.toLowerCase(),
-          sourceKey: asset.sourceKey,
-          guid: asset.guid.toLowerCase(),
-          kind: asset.kind,
-          sourcePath: relativePath,
-          ...(asset.name === undefined ? {} : { name: asset.name }),
-          refs: asset.refs,
-        })),
-      );
+        assets,
+      });
     } else {
-      subjects.set(packageKey(parsed.packageId), { ...parsed, sourcePath, relativePath });
+      subjects.set(PackageId.format(parsed.packageId), { ...parsed, sourcePath, relativePath });
     }
   }
   const catalog = await readCatalogProjection(options, operation);
   if (!catalog.ok) return catalog;
   const { materialized, knownGuids } = catalog.value;
-  const guidOwners = new Map<string, string>();
-  const assets = new Map<string, DirectAuthorAsset | MaterializedAsset>();
-  for (const entry of scanned.value.inventory) {
-    const declaration = scanned.value.declarations.get(entry.sourcePath);
-    if (declaration?.format === 'pack.json') continue;
-    guidOwners.set(entry.guid.toLowerCase(), entry.sourcePath);
-  }
-  for (const asset of [...directAssets, ...materialized]) {
-    const existing = guidOwners.get(asset.guid);
-    const direct = assets.get(asset.guid);
-    if (
-      existing !== undefined &&
-      (!('ready' in asset) ||
-        direct?.packageId !== asset.packageId ||
-        direct.sourceKey !== asset.sourceKey)
-    ) {
-      return err(
-        makeError(
-          'pack-guid-collision',
-          'one current-generation owner per AssetGuid',
-          'remove the conflicting projection or repair the source owner before querying Pack authoring',
-          { requestId: operation.requestId, guid: asset.guid, paths: [existing, asset.sourcePath] },
-        ),
-      );
-    }
-    // A published row for a direct author asset overlays the same derived GUID.
-    assets.set(asset.guid, asset);
-    guidOwners.set(asset.guid, asset.sourcePath ?? asset.packageId);
-  }
-  for (const entry of scanned.value.inventory) knownGuids.add(entry.guid.toLowerCase());
-  for (const asset of assets.keys()) knownGuids.add(asset);
+  const indexed = indexSnapshotOutputs(
+    scanned.value,
+    directAssets,
+    materialized,
+    knownGuids,
+    operation,
+  );
+  if (!indexed.ok) return indexed;
   return ok({
     inventory: scanned.value,
     sourceFailures,
     subjects,
-    assets,
+    assets: indexed.value,
     materialized,
     declaredAssets: directAssets,
     knownGuids,
   });
 }
 
-function parentSubject(
-  snapshot: GatewaySnapshot,
-  packageId: PackageId,
-): PackParameterInheritanceSubject | undefined {
-  const subject = snapshot.subjects.get(packageKey(packageId));
-  if (subject === undefined) return undefined;
-  if (subject.format === 'source') {
-    return {
-      format: 'source',
-      packageId: subject.packageId,
-      parameters: 'parameters' in subject.definition ? subject.definition.parameters : [],
-    };
+function indexSnapshotOutputs(
+  inventory: ScanInventory,
+  directAssets: readonly DirectAuthorAsset[],
+  materialized: readonly MaterializedAsset[],
+  knownGuids: Set<string>,
+  operation: PackAuthoringOperation,
+): Result<GatewaySnapshot['assets'], PackAuthoringError> {
+  const nonPackOwners = new Map<string, string>();
+  const assets = new Map<string, DirectAuthorAsset | MaterializedAsset>();
+  for (const entry of inventory.inventory) {
+    const declaration = inventory.declarations.get(entry.sourcePath);
+    const guid = entry.guid.toLowerCase();
+    if (operation.operation === 'asset.verify') knownGuids.add(guid);
+    if (declaration?.format !== 'pack.json') nonPackOwners.set(guid, entry.sourcePath);
   }
-  return subject;
+  for (const group of [directAssets, materialized])
+    for (const asset of group) {
+      const direct = assets.get(asset.guid);
+      const existing = direct?.sourcePath ?? direct?.packageId ?? nonPackOwners.get(asset.guid);
+      if (
+        existing !== undefined &&
+        (!('ready' in asset) ||
+          direct?.packageId !== asset.packageId ||
+          direct.sourceKey !== asset.sourceKey)
+      )
+        return opFail(
+          operation,
+          'pack-guid-collision',
+          'one current-generation owner per AssetGuid',
+          'remove the conflicting projection or repair the source owner before querying Pack authoring',
+          { guid: asset.guid, paths: [existing, asset.sourcePath] },
+        );
+      // A published row for a direct author asset overlays the same derived GUID.
+      assets.set(asset.guid, asset);
+    }
+  return ok(assets);
 }
 
 async function resolveInstance(
   snapshot: GatewaySnapshot,
   subject: InstanceSubject,
 ): Promise<Result<ResolvedPackParameterInheritance, PackAuthoringError>> {
-  return resolvePackParameterInheritance(subject, (packageId) =>
-    packageKey(subject.packageId) === packageKey(packageId)
-      ? subject
-      : parentSubject(snapshot, packageId),
-  );
+  return resolvePackParameterInheritance(subject, (packageId) => {
+    const key = PackageId.format(packageId);
+    if (key === PackageId.format(subject.packageId)) return subject;
+    const parent = snapshot.subjects.get(key);
+    return parent?.format === 'source'
+      ? {
+          format: 'source',
+          packageId: parent.packageId,
+          parameters: 'parameters' in parent.definition ? parent.definition.parameters : [],
+        }
+      : parent;
+  });
 }
 
 function locateSourcePath(
@@ -561,19 +620,15 @@ function locateSourcePath(
   const confined = confinedPath(gameRoot, locator, operation);
   if (!confined.ok) return confined;
   const sourcePath = confined.value.relative;
-  const subject = [...snapshot.subjects.values()].find(
-    (entry) => entry.relativePath === sourcePath,
-  );
+  const subject = findSubjectByPath(snapshot, sourcePath);
   return subject === undefined
-    ? err(
-        pathError(
-          'pack-source-not-found',
-          operation,
-          'sourcePath to identify a current Pack subject',
-          'inspect the current Source Index and choose an existing source path',
-          { sourcePath },
-          sourcePath,
-        ),
+    ? opFail(
+        operation,
+        'pack-source-not-found',
+        'sourcePath to identify a current Pack subject',
+        'inspect the current Source Index and choose an existing source path',
+        { sourcePath },
+        sourcePath,
       )
     : ok(subject);
 }
@@ -584,13 +639,14 @@ function conflictingSourcePackage(
   packageId: PackageId | undefined,
   requestedText = packageId === undefined ? undefined : PackageId.format(packageId),
 ): PackAuthoringError | undefined {
-  if (packageId === undefined || packageKey(packageId) === packageKey(source.packageId)) return;
-  return makeError(
+  if (packageId === undefined || PackageId.format(packageId) === PackageId.format(source.packageId))
+    return;
+  return opError(
+    operation,
     'pack-parameter-invalid',
     'sourcePath and packageId to identify the same Pack subject',
     'remove the conflicting locator or use the packageId returned by asset.list',
     {
-      requestId: operation.requestId,
       sourcePath: source.relativePath,
       packageId: requestedText,
       observedPackageId: PackageId.format(source.packageId),
@@ -603,78 +659,63 @@ function subjectFor(
   snapshot: GatewaySnapshot,
   operation: PackAuthoringOperation,
 ): Result<Subject, PackAuthoringError> {
-  if (operation.sourcePath !== undefined) {
-    const source = locateSourcePath(gameRoot, snapshot, operation, operation.sourcePath);
-    if (!source.ok || operation.packageId === undefined) return source;
-    const parsed = PackageId.parse(operation.packageId);
-    if (!parsed.ok) {
-      return err(
-        makeError(
-          'pack-package-id-invalid',
-          'a UUID packageId',
-          'repair packageId before querying the Pack subject',
-          { requestId: operation.requestId, packageId: operation.packageId },
-          operation.packageId,
-        ),
-      );
-    }
-    const conflict = conflictingSourcePackage(
-      operation,
-      source.value,
-      parsed.value,
-      operation.packageId,
-    );
-    return conflict === undefined ? source : err(conflict);
-  }
+  const source =
+    operation.sourcePath === undefined
+      ? undefined
+      : locateSourcePath(gameRoot, snapshot, operation, operation.sourcePath);
+  if (source && (!source.ok || operation.packageId === undefined)) return source;
   if (operation.packageId !== undefined) {
-    const parsed = PackageId.parse(operation.packageId);
-    if (!parsed.ok) {
-      return err(
-        makeError(
-          'pack-package-id-invalid',
-          'a UUID packageId',
-          'repair packageId before querying the Pack',
-          { requestId: operation.requestId, packageId: operation.packageId },
-          operation.packageId,
-        ),
-      );
-    }
-    const subject = snapshot.subjects.get(packageKey(parsed.value));
-    if (subject !== undefined) return ok(subject);
-    return err(
-      makeError(
-        'pack-source-not-found',
-        'packageId to exist in the current Source Index',
-        'inspect the current source index and choose an existing packageId',
-        { requestId: operation.requestId, packageId: operation.packageId },
-      ),
+    const parsed = parseOpPackageId(
+      operation,
+      operation.packageId,
+      'a UUID packageId',
+      source
+        ? 'repair packageId before querying the Pack subject'
+        : 'repair packageId before querying the Pack',
+      { packageId: operation.packageId },
     );
+    if (!parsed.ok) return parsed;
+    if (source?.ok) {
+      const conflict = conflictingSourcePackage(
+        operation,
+        source.value,
+        parsed.value,
+        operation.packageId,
+      );
+      return conflict === undefined ? source : err(conflict);
+    }
+    const subject = snapshot.subjects.get(PackageId.format(parsed.value));
+    return subject !== undefined
+      ? ok(subject)
+      : opFail(
+          operation,
+          'pack-source-not-found',
+          'packageId to exist in the current Source Index',
+          'inspect the current source index and choose an existing packageId',
+          { packageId: operation.packageId },
+        );
   }
   if (operation.subject !== undefined && !isValidAssetGuidString(operation.subject)) {
     const confined = confinedPath(gameRoot, operation.subject, operation);
     if (!confined.ok) return confined;
-    const source = [...snapshot.subjects.values()].find(
-      (candidate) => candidate.relativePath === confined.value.relative,
-    );
-    if (source !== undefined) return ok(source);
-  }
-  if (operation.subject !== undefined && isValidAssetGuidString(operation.subject)) {
+    const found = findSubjectByPath(snapshot, confined.value.relative);
+    if (found !== undefined) return ok(found);
+  } else if (operation.subject !== undefined) {
     const guid = operation.subject.toLowerCase();
-    const packageSubject = snapshot.subjects.get(guid);
-    if (packageSubject !== undefined) return ok(packageSubject);
-    const asset = snapshot.assets.get(guid);
-    if (asset !== undefined) {
-      const subject = snapshot.subjects.get(asset.packageId);
-      if (subject !== undefined) return ok(subject);
-    }
+    const subject =
+      snapshot.subjects.get(guid) ??
+      (() => {
+        const asset = snapshot.assets.get(guid);
+        return asset === undefined ? undefined : snapshot.subjects.get(asset.packageId);
+      })();
+    if (subject !== undefined) return ok(subject);
   }
-  return err(
-    makeError(
-      'pack-source-not-found',
-      'a packageId, source path, or known AssetGuid subject',
-      'run asset.list or asset.inspect to obtain a current subject locator',
-      { requestId: operation.requestId, subject: operation.subject },
-    ),
+  return opFail(
+    operation,
+    'pack-source-not-found',
+    'a packageId, source path, or known AssetGuid subject',
+    'run asset.list or asset.inspect to obtain a current subject locator',
+    { subject: operation.subject },
   );
 }
 
@@ -690,19 +731,24 @@ function instanceInspection(snapshot: GatewaySnapshot, subject: InstanceSubject)
   const failure = snapshot.sourceFailures.get(subject.sourcePath);
   if (failure !== undefined) return err(failure);
   if (resolved === undefined)
-    return err(
-      makeError(
-        'pack-source-not-found',
-        'a resolved instance in the validated Source Index',
-        'repair the parent chain and refresh the Pack inventory',
-        { sourcePath: subject.relativePath },
-      ),
+    return authoringFailure(
+      'pack-source-not-found',
+      'a resolved instance in the validated Source Index',
+      'repair the parent chain and refresh the Pack inventory',
+      { sourcePath: subject.relativePath },
     );
   return ok({
     parameters: projectPackParameters(resolved.parameters),
     effectiveValues: jsonValue(resolved.values) as Readonly<Record<string, unknown>>,
     parentChain: resolved.parentChain,
   });
+}
+
+function publishedOutputs(snapshot: GatewaySnapshot, packageId: PackageId) {
+  const key = PackageId.format(packageId);
+  return snapshot.materialized
+    .filter((asset) => asset.packageId === key)
+    .map((asset) => ({ ...asset }));
 }
 
 async function inspectAsset(
@@ -720,40 +766,30 @@ async function inspectAsset(
     revision: source.value.revision,
     ...(subject.format === 'source'
       ? {
-          assets: snapshot.materialized
-            .filter((asset) => asset.packageId === packageKey(subject.packageId))
-            .map((asset) => ({ ...asset })),
+          assets: publishedOutputs(snapshot, subject.packageId),
         }
       : {}),
   };
   if (operation.sourceKey !== undefined) {
-    if (!isValidPackSourceKey(operation.sourceKey)) {
-      return err(
-        makeError(
-          'pack-source-key-invalid',
-          'a stable lower-case sourceKey',
-          'repair sourceKey before inspecting the output identity',
-          { requestId: operation.requestId, sourceKey: operation.sourceKey },
-          operation.sourceKey,
-        ),
+    if (!isValidPackSourceKey(operation.sourceKey))
+      return opFail(
+        operation,
+        'pack-source-key-invalid',
+        'a stable lower-case sourceKey',
+        'repair sourceKey before inspecting the output identity',
+        { sourceKey: operation.sourceKey },
+        operation.sourceKey,
       );
-    }
     if (subject.format === 'direct') {
       const asset = subject.assets.find((candidate) => candidate.sourceKey === operation.sourceKey);
-      if (asset === undefined) {
-        return err(
-          makeError(
-            'pack-output-not-materialized',
-            'sourceKey to exist in the direct Pack',
-            'inspect the current source and choose an existing sourceKey',
-            {
-              requestId: operation.requestId,
-              sourceKey: operation.sourceKey,
-              packageId: PackageId.format(subject.packageId),
-            },
-          ),
+      if (asset === undefined)
+        return opFail(
+          operation,
+          'pack-output-not-materialized',
+          'sourceKey to exist in the direct Pack',
+          'inspect the current source and choose an existing sourceKey',
+          { sourceKey: operation.sourceKey, packageId: PackageId.format(subject.packageId) },
         );
-      }
       const output = snapshot.assets.get(asset.guid.toLowerCase());
       return ok({
         ...inspectedSource,
@@ -764,32 +800,27 @@ async function inspectAsset(
         status: assetStatus(output),
       });
     }
-    try {
-      const guid = AssetGuid.format(AssetGuid.derive(subject.packageId, operation.sourceKey));
-      const output = snapshot.assets.get(guid.toLowerCase());
-      const materialized = output !== undefined && 'ready' in output ? output : undefined;
-      const resolvedInstance =
-        subject.format === 'instance' ? instanceInspection(snapshot, subject) : undefined;
-      if (resolvedInstance !== undefined && !resolvedInstance.ok) return resolvedInstance;
-      return ok({
-        ...inspectedSource,
-        sourceKey: operation.sourceKey,
-        guid,
-        ...resolvedInstance?.value,
-        status: assetStatus(materialized),
-        ...(materialized === undefined ? {} : { kind: materialized.kind }),
-      });
-    } catch (cause) {
-      return err(
-        makeError(
-          'pack-source-key-invalid',
-          'a valid lower-case sourceKey',
-          'repair sourceKey before inspecting the output identity',
-          { requestId: operation.requestId, sourceKey: operation.sourceKey, cause: String(cause) },
-          operation.sourceKey,
-        ),
-      );
-    }
+    const derived = deriveOpGuid(
+      operation,
+      subject.packageId,
+      operation.sourceKey,
+      'repair sourceKey before inspecting the output identity',
+    );
+    if (!derived.ok) return derived;
+    const guid = derived.value;
+    const output = snapshot.assets.get(guid.toLowerCase());
+    const materialized = output !== undefined && 'ready' in output ? output : undefined;
+    const resolvedInstance =
+      subject.format === 'instance' ? instanceInspection(snapshot, subject) : undefined;
+    if (resolvedInstance !== undefined && !resolvedInstance.ok) return resolvedInstance;
+    return ok({
+      ...inspectedSource,
+      sourceKey: operation.sourceKey,
+      guid,
+      ...resolvedInstance?.value,
+      status: assetStatus(materialized),
+      ...(materialized === undefined ? {} : { kind: materialized.kind }),
+    });
   }
   if (subject.format === 'instance') {
     const instance = instanceInspection(snapshot, subject);
@@ -842,13 +873,11 @@ async function inspectCatalogSubject(
       catalogSubject: entry,
     });
   const missing = matches.length === 0;
-  return err(
-    makeError(
-      missing ? 'asset-not-found' : 'asset-subject-ambiguous',
-      'the GUID or name to resolve to exactly one asset',
-      missing ? 'Run asset list and choose a known subject.' : 'Use the stable GUID.',
-      { subject, matches },
-    ),
+  return authoringFailure(
+    missing ? 'asset-not-found' : 'asset-subject-ambiguous',
+    'the GUID or name to resolve to exactly one asset',
+    missing ? 'Run asset list and choose a known subject.' : 'Use the stable GUID.',
+    { subject, matches },
   );
 }
 
@@ -894,6 +923,117 @@ function listAssets(
   };
 }
 
+function resolveGuidSubjectLocator(
+  snapshot: GatewaySnapshot,
+  operation: PackAuthoringOperation,
+  guidSubject: string,
+  packageId: PackageId | undefined,
+  sourceKey: string | undefined,
+): Result<
+  {
+    readonly packageId: PackageId | undefined;
+    readonly sourceKey: string | undefined;
+    readonly resolvedOutputGuid: string | undefined;
+  },
+  PackAuthoringError
+> {
+  const found = snapshot.assets.get(guidSubject.toLowerCase());
+  const parsed = found === undefined ? undefined : PackageId.parse(found.packageId);
+  if (found === undefined || !parsed?.ok) {
+    const asPkg = packageId === undefined ? PackageId.parse(guidSubject) : undefined;
+    return ok({
+      packageId: asPkg?.ok ? asPkg.value : packageId,
+      sourceKey,
+      resolvedOutputGuid: undefined,
+    });
+  }
+  if (packageId !== undefined && PackageId.format(packageId) !== PackageId.format(parsed.value))
+    return opFail(
+      operation,
+      'pack-parameter-invalid',
+      'packageId and AssetGuid to identify the same Pack subject',
+      'remove the conflicting locator or resolve the pair from one source',
+      {
+        packageId: PackageId.format(packageId),
+        observedPackageId: found.packageId,
+        guid: guidSubject,
+      },
+    );
+  if (sourceKey !== undefined && sourceKey !== found.sourceKey)
+    return opFail(
+      operation,
+      'pack-parameter-invalid',
+      'sourceKey and AssetGuid to identify the same Pack output',
+      'remove the conflicting locator or use the sourceKey returned by asset.list',
+      { sourceKey, observedSourceKey: found.sourceKey, guid: guidSubject },
+    );
+  return ok({
+    packageId: parsed.value,
+    sourceKey: sourceKey ?? found.sourceKey,
+    resolvedOutputGuid: found.guid,
+  });
+}
+
+function resolveAssetLocators(
+  gameRoot: string,
+  snapshot: GatewaySnapshot,
+  operation: PackAuthoringOperation,
+): Result<
+  {
+    readonly packageId: PackageId;
+    readonly sourceKey: string;
+    readonly resolvedOutputGuid: string | undefined;
+  },
+  PackAuthoringError
+> {
+  let packageId: PackageId | undefined;
+  let sourceKey = operation.sourceKey;
+  let resolvedOutputGuid: string | undefined;
+  if (operation.packageId !== undefined) {
+    const parsed = parseOpPackageId(
+      operation,
+      operation.packageId,
+      'a UUID packageId',
+      'repair packageId before resolving a sourceKey',
+    );
+    if (!parsed.ok) return parsed;
+    packageId = parsed.value;
+  }
+  const guidSubject =
+    operation.subject !== undefined && isValidAssetGuidString(operation.subject)
+      ? operation.subject
+      : undefined;
+  if (guidSubject !== undefined) {
+    const resolved = resolveGuidSubjectLocator(
+      snapshot,
+      operation,
+      guidSubject,
+      packageId,
+      sourceKey,
+    );
+    if (!resolved.ok) return resolved;
+    ({ packageId, sourceKey, resolvedOutputGuid } = resolved.value);
+  }
+  const sourceLocator =
+    operation.sourcePath ?? (guidSubject === undefined ? operation.subject : undefined);
+  if (sourceLocator !== undefined) {
+    const source = locateSourcePath(gameRoot, snapshot, operation, sourceLocator);
+    if (!source.ok) return source;
+    const conflict = conflictingSourcePackage(operation, source.value, packageId);
+    if (conflict !== undefined) return err(conflict);
+    packageId ??= source.value.packageId;
+  }
+  if (packageId === undefined || sourceKey === undefined)
+    return opFail(
+      operation,
+      'pack-parameter-invalid',
+      'packageId and sourceKey (or a known output GUID)',
+      'pass packageId + sourceKey, a known AssetGuid, or a source path plus sourceKey',
+      { packageId: operation.packageId, sourceKey },
+    );
+  return ok({ packageId, sourceKey, resolvedOutputGuid });
+}
+
 async function resolveAsset(
   gameRoot: string,
   snapshot: GatewaySnapshot,
@@ -901,189 +1041,65 @@ async function resolveAsset(
 ): Promise<Result<PackAuthoringOperationResult, PackAuthoringError>> {
   if (
     operation.require !== undefined &&
-    operation.require !== 'identity' &&
-    operation.require !== 'present' &&
-    operation.require !== 'ready'
-  ) {
-    return err(
-      makeError(
-        'pack-parameter-invalid',
-        "require to be 'identity', 'present', or 'ready'",
-        'choose one of the three Pack identity proof levels',
-        { requestId: operation.requestId, require: operation.require },
-      ),
+    !['identity', 'present', 'ready'].includes(operation.require)
+  )
+    return opFail(
+      operation,
+      'pack-parameter-invalid',
+      "require to be 'identity', 'present', or 'ready'",
+      'choose one of the three Pack identity proof levels',
+      { require: operation.require },
     );
-  }
-  let packageId: PackageId | undefined;
-  let sourceKey = operation.sourceKey;
-  let resolvedOutputGuid: string | undefined;
-  if (operation.packageId !== undefined) {
-    const parsed = PackageId.parse(operation.packageId);
-    if (!parsed.ok) {
-      return err(
-        makeError(
-          'pack-package-id-invalid',
-          'a UUID packageId',
-          'repair packageId before resolving a sourceKey',
-          { requestId: operation.requestId },
-          operation.packageId,
-        ),
-      );
-    }
-    packageId = parsed.value;
-  }
-  if (operation.subject !== undefined && isValidAssetGuidString(operation.subject)) {
-    const found = snapshot.assets.get(operation.subject.toLowerCase());
-    if (found !== undefined) {
-      const parsed = PackageId.parse(found.packageId);
-      if (parsed.ok) {
-        if (packageId !== undefined && packageKey(packageId) !== packageKey(parsed.value)) {
-          return err(
-            makeError(
-              'pack-parameter-invalid',
-              'packageId and AssetGuid to identify the same Pack subject',
-              'remove the conflicting locator or resolve the pair from one source',
-              {
-                requestId: operation.requestId,
-                packageId: PackageId.format(packageId),
-                observedPackageId: found.packageId,
-                guid: operation.subject,
-              },
-            ),
-          );
-        }
-        if (sourceKey !== undefined && sourceKey !== found.sourceKey) {
-          return err(
-            makeError(
-              'pack-parameter-invalid',
-              'sourceKey and AssetGuid to identify the same Pack output',
-              'remove the conflicting locator or use the sourceKey returned by asset.list',
-              {
-                requestId: operation.requestId,
-                sourceKey,
-                observedSourceKey: found.sourceKey,
-                guid: operation.subject,
-              },
-            ),
-          );
-        }
-        packageId = parsed.value;
-        sourceKey ??= found.sourceKey;
-        resolvedOutputGuid = found.guid;
-      }
-    }
-  }
-  if (
-    packageId === undefined &&
-    operation.subject !== undefined &&
-    isValidAssetGuidString(operation.subject)
-  ) {
-    const parsed = PackageId.parse(operation.subject);
-    if (parsed.ok) packageId = parsed.value;
-  }
-  const sourceLocatorCandidate =
-    operation.sourcePath ??
-    (operation.subject !== undefined && !isValidAssetGuidString(operation.subject)
-      ? operation.subject
-      : undefined);
-  if (sourceLocatorCandidate !== undefined) {
-    const source = locateSourcePath(gameRoot, snapshot, operation, sourceLocatorCandidate);
-    if (!source.ok) return source;
-    const conflict = conflictingSourcePackage(operation, source.value, packageId);
-    if (conflict !== undefined) return err(conflict);
-    packageId ??= source.value.packageId;
-  }
-  if (packageId === undefined || sourceKey === undefined) {
-    return err(
-      makeError(
-        'pack-parameter-invalid',
-        'packageId and sourceKey (or a known output GUID)',
-        'pass packageId + sourceKey, a known AssetGuid, or a source path plus sourceKey',
-        { requestId: operation.requestId, packageId: operation.packageId, sourceKey },
-      ),
-    );
-  }
-  if (!isValidPackSourceKey(sourceKey)) {
-    return err(
-      makeError(
-        'pack-source-key-invalid',
-        'a stable lower-case sourceKey',
-        'repair sourceKey before deriving its AssetGuid',
-        { requestId: operation.requestId, sourceKey },
+  const locators = resolveAssetLocators(gameRoot, snapshot, operation);
+  if (!locators.ok) return locators;
+  const { packageId, sourceKey, resolvedOutputGuid } = locators.value;
+  const derived = deriveOpGuid(
+    operation,
+    packageId,
+    sourceKey,
+    'repair sourceKey before deriving its AssetGuid',
+    'a valid packageId and sourceKey pair',
+  );
+  if (!derived.ok) return derived;
+  const guidString = derived.value;
+  const formattedPackageId = PackageId.format(packageId);
+  if (resolvedOutputGuid !== undefined && guidString.toLowerCase() !== resolvedOutputGuid)
+    return opFail(
+      operation,
+      'pack-guid-collision',
+      'the known output GUID to equal UUIDv5(packageId, sourceKey)',
+      'rebuild the current generation from the stable identity pair',
+      {
+        packageId: formattedPackageId,
         sourceKey,
-      ),
+        expectedGuid: guidString,
+        observedGuid: resolvedOutputGuid,
+      },
     );
-  }
-  let guid: EngineAssetGuid;
-  try {
-    guid = AssetGuid.derive(packageId, sourceKey);
-  } catch (cause) {
-    return err(
-      makeError(
-        'pack-source-key-invalid',
-        'a valid packageId and sourceKey pair',
-        'repair the identity pair before resolving',
-        {
-          requestId: operation.requestId,
-          cause: cause instanceof Error ? cause.message : String(cause),
-        },
-      ),
-    );
-  }
-  const guidString = AssetGuid.format(guid);
-  if (resolvedOutputGuid !== undefined && guidString.toLowerCase() !== resolvedOutputGuid) {
-    return err(
-      makeError(
-        'pack-guid-collision',
-        'the known output GUID to equal UUIDv5(packageId, sourceKey)',
-        'rebuild the current generation from the stable identity pair',
-        {
-          requestId: operation.requestId,
-          packageId: PackageId.format(packageId),
-          sourceKey,
-          expectedGuid: guidString,
-          observedGuid: resolvedOutputGuid,
-        },
-      ),
-    );
-  }
   const asset = snapshot.assets.get(guidString.toLowerCase());
   const status = assetStatus(asset);
   const requirement: PackAuthoringResolutionStatus = operation.require ?? 'identity';
-  if (requirement === 'present' && status === 'identity') {
-    return err(
-      makeError(
-        'pack-output-not-materialized',
-        'the current build topology to contain this sourceKey',
-        'run rebuild/cold-cook and retry after the current generation publishes the output',
-        {
-          requestId: operation.requestId,
-          packageId: PackageId.format(packageId),
-          sourceKey,
-          guid: guidString,
-        },
-      ),
+  const identityDetail = { packageId: formattedPackageId, sourceKey, guid: guidString };
+  if (requirement === 'present' && status === 'identity')
+    return opFail(
+      operation,
+      'pack-output-not-materialized',
+      'the current build topology to contain this sourceKey',
+      'run rebuild/cold-cook and retry after the current generation publishes the output',
+      identityDetail,
     );
-  }
-  if (requirement === 'ready' && status !== 'ready') {
-    return err(
-      makeError(
-        'asset-not-ready',
-        'current Pack evidence and artifacts for this derived GUID',
-        'inspect producer evidence, then rebuild or cold-cook the same subject',
-        {
-          requestId: operation.requestId,
-          packageId: PackageId.format(packageId),
-          sourceKey,
-          guid: guidString,
-        },
-      ),
+  if (requirement === 'ready' && status !== 'ready')
+    return opFail(
+      operation,
+      'asset-not-ready',
+      'current Pack evidence and artifacts for this derived GUID',
+      'inspect producer evidence, then rebuild or cold-cook the same subject',
+      identityDetail,
     );
-  }
   return ok({
     operation: operation.operation,
     requestId: operation.requestId,
-    packageId: PackageId.format(packageId),
+    packageId: formattedPackageId,
     sourceKey,
     guid: guidString,
     status,
@@ -1114,13 +1130,12 @@ function verificationSourceFormat(
 function verificationOutput(
   materialized: MaterializedAsset | undefined,
 ): VerificationAsset['output'] {
-  if (materialized !== undefined) {
+  if (materialized !== undefined)
     return {
       status: materialized.ready ? 'produced' : 'unknown',
       availability: materialized.ready ? 'available' : 'unknown',
       freshness: 'unknown',
     };
-  }
   return { status: 'unproduced', availability: 'unknown', freshness: 'unknown' };
 }
 
@@ -1128,13 +1143,11 @@ function createGatewayVerificationReport(
   gameRoot: string,
   snapshot: GatewaySnapshot,
 ): AssetVerificationReport {
-  const materializedByGuid = new Map(
-    snapshot.materialized.map((asset) => [asset.guid.toLowerCase(), asset] as const),
-  );
   const rows = new Map<string, VerificationAsset>();
   for (const entry of snapshot.inventory.inventory) {
     const declaration = snapshot.inventory.declarations.get(entry.sourcePath);
-    const materialized = materializedByGuid.get(entry.guid.toLowerCase());
+    const output = snapshot.assets.get(entry.guid.toLowerCase());
+    const materialized = output && 'ready' in output ? output : undefined;
     rows.set(entry.guid.toLowerCase(), {
       ...verificationSourceFacts(
         entry,
@@ -1145,11 +1158,14 @@ function createGatewayVerificationReport(
       producer: { state: materialized !== undefined ? 'published' : 'not-run' },
     });
   }
+  const publishedSources = new Set<string>();
   for (const asset of snapshot.materialized) {
-    const key = asset.guid.toLowerCase();
-    if (rows.has(key)) continue;
     const sourcePath =
       asset.sourcePath === undefined ? undefined : resolve(gameRoot, asset.sourcePath);
+    publishedSources.add(asset.packageId);
+    if (sourcePath !== undefined) publishedSources.add(sourcePath);
+    const key = asset.guid.toLowerCase();
+    if (rows.has(key)) continue;
     const declaration =
       sourcePath === undefined ? undefined : snapshot.inventory.declarations.get(sourcePath);
     const format = declaration?.format ?? verificationSourceFormat(gameRoot, asset.sourcePath);
@@ -1171,17 +1187,12 @@ function createGatewayVerificationReport(
   const assets = [...rows.values()].sort((left, right) =>
     `${left.source.path}:${left.guid}`.localeCompare(`${right.source.path}:${right.guid}`),
   );
-  const publishedSources = new Set<string>();
-  for (const asset of snapshot.materialized) {
-    publishedSources.add(asset.packageId);
-    if (asset.sourcePath !== undefined) publishedSources.add(resolve(gameRoot, asset.sourcePath));
-  }
   return projectAssetVerificationReport(
     resolve(gameRoot),
     snapshot.inventory.declarations,
     assets,
     (asset) => asset,
-    assets.filter((asset) => asset.type === 'material').length,
+    assets.reduce((count, asset) => count + Number(asset.type === 'material'), 0),
     publishedSources,
   );
 }
@@ -1191,12 +1202,16 @@ async function verify(
   snapshot: GatewaySnapshot,
   operation: PackAuthoringOperation,
 ): Promise<Result<PackAuthoringOperationResult, PackAuthoringError>> {
-  for (const asset of [...snapshot.declaredAssets, ...snapshot.materialized]) {
-    const missing = asset.refs?.find((ref) => !snapshot.knownGuids.has(ref.toLowerCase()));
-    if (missing === undefined) continue;
-    const direct = !('ready' in asset);
-    return err(
-      makeError(
+  for (const group of [snapshot.declaredAssets, snapshot.materialized])
+    for (const asset of group) {
+      const missing = asset.refs?.find((ref) => {
+        const key = ref.toLowerCase();
+        return !snapshot.assets.has(key) && !snapshot.knownGuids.has(key);
+      });
+      if (missing === undefined) continue;
+      const direct = !('ready' in asset);
+      return opFail(
+        operation,
         'pack-output-reference-missing',
         direct
           ? 'every direct Pack ref to resolve to a known AssetGuid'
@@ -1204,15 +1219,9 @@ async function verify(
         direct
           ? 'repair the payload ref or add the owning external asset before verifying'
           : 'repair the published output reference or publish its owning asset before verifying',
-        {
-          requestId: operation.requestId,
-          packageId: asset.packageId,
-          sourceKey: asset.sourceKey,
-          guid: missing,
-        },
-      ),
-    );
-  }
+        { packageId: asset.packageId, sourceKey: asset.sourceKey, guid: missing },
+      );
+    }
   const report = createGatewayVerificationReport(gameRoot, snapshot);
   return ok({ ...report, operation: operation.operation, requestId: operation.requestId });
 }
@@ -1224,28 +1233,22 @@ function packageIdFromOperation(
   const value =
     operation.packageId === undefined
       ? ok(PackageId.random())
-      : PackageId.parse(operation.packageId);
-  if (!value.ok) {
-    return err(
-      makeError(
-        'pack-package-id-invalid',
-        'a UUID packageId',
-        'repair packageId or omit it so the gateway can mint one',
-        { requestId: operation.requestId },
-        operation.packageId,
-      ),
-    );
-  }
-  const normalized = packageKey(value.value);
+      : parseOpPackageId(
+          operation,
+          operation.packageId,
+          'a UUID packageId',
+          'repair packageId or omit it so the gateway can mint one',
+        );
+  if (!value.ok) return value;
+  const normalized = PackageId.format(value.value);
   const alreadyMaterialized = snapshot.materialized.some((asset) => asset.packageId === normalized);
   return snapshot.subjects.has(normalized) || alreadyMaterialized
-    ? err(
-        makeError(
-          'pack-package-id-collision',
-          'a packageId unused by the current Source Index',
-          'choose a new packageId or use clone without an explicit identity',
-          { requestId: operation.requestId, packageId: PackageId.format(value.value) },
-        ),
+    ? opFail(
+        operation,
+        'pack-package-id-collision',
+        'a packageId unused by the current Source Index',
+        'choose a new packageId or use clone without an explicit identity',
+        { packageId: normalized },
       )
     : ok(value.value);
 }
@@ -1263,22 +1266,20 @@ async function readConfined(
     const source = await readFile(path.value.absolute, 'utf8');
     return ok({ ...path.value, source, revision: packSourceRevision(source) });
   } catch (cause) {
-    const code: 'pack-source-not-found' | 'pack-source-write-failed' =
+    const code =
       (cause as NodeJS.ErrnoException).code === 'ENOENT'
         ? 'pack-source-not-found'
         : 'pack-source-write-failed';
-    return err(
-      pathError(
-        code,
-        operation,
-        'the requested Pack source to be readable',
-        'restore the source or choose a current locator',
-        {
-          sourcePath: path.value.relative,
-          cause: cause instanceof Error ? cause.message : String(cause),
-        },
-        path.value.relative,
-      ),
+    return opFail(
+      operation,
+      code,
+      'the requested Pack source to be readable',
+      'restore the source or choose a current locator',
+      {
+        sourcePath: path.value.relative,
+        cause: cause instanceof Error ? cause.message : String(cause),
+      },
+      path.value.relative,
     );
   }
 }
@@ -1288,16 +1289,12 @@ function revisionConflict(
   path: string,
   actual: string,
 ): PackAuthoringError {
-  return makeError(
+  return opError(
+    operation,
     'pack-source-revision-conflict',
     'expectedRevision to match the current source bytes',
     'inspect the current source, reconcile the edit, and retry with a new requestId',
-    {
-      requestId: operation.requestId,
-      sourcePath: path,
-      expectedRevision: operation.expectedRevision,
-      actualRevision: actual,
-    },
+    { sourcePath: path, expectedRevision: operation.expectedRevision, actualRevision: actual },
     actual,
   );
 }
@@ -1364,31 +1361,29 @@ async function writeAuthoringSource(
       : creatingInstance
         ? 'new instance'
         : 'new Pack source';
-    return err(
-      pathError(
-        'pack-source-write-failed',
-        operation,
-        `the ${subject} to be written atomically`,
-        creatingInstance
-          ? 'repair filesystem permissions or disk capacity, then retry'
-          : 'repair filesystem permissions or disk capacity, then retry with a new requestId',
-        {
-          [updating ? 'sourcePath' : 'targetPath']: path.relative,
-          cause: cause instanceof Error ? cause.message : String(cause),
-        },
-      ),
+    return opFail(
+      operation,
+      'pack-source-write-failed',
+      `the ${subject} to be written atomically`,
+      creatingInstance
+        ? 'repair filesystem permissions or disk capacity, then retry'
+        : 'repair filesystem permissions or disk capacity, then retry with a new requestId',
+      {
+        [updating ? 'sourcePath' : 'targetPath']: path.relative,
+        cause: cause instanceof Error ? cause.message : String(cause),
+      },
     );
   }
   return inspectAfterWrite(operation, path, source, packageId, extra);
 }
 
-async function inspectAfterWrite(
+function inspectAfterWrite(
   operation: PackAuthoringOperation,
   path: ConfinedPath,
   source: string,
   packageId: PackageId,
   extra: Partial<PackAuthoringOperationResult> = {},
-): Promise<Result<PackAuthoringOperationResult, PackAuthoringError>> {
+): Result<PackAuthoringOperationResult, PackAuthoringError> {
   return ok({
     operation: operation.operation,
     requestId: operation.requestId,
@@ -1437,23 +1432,22 @@ async function inspectParameters(
 /** asset.list / asset.inspect / asset.resolve over one Source Index snapshot. */
 async function readSourceIndex(
   options: FileSystemPackAuthoringOptions,
+  snapshot: GatewaySnapshot,
   operation: PackAuthoringOperation,
 ): Promise<OperationResult> {
-  const snapshot = await createSnapshot(options, operation);
-  if (!snapshot.ok) return snapshot;
   const selected = operation.sourcePath ?? operation.subject;
   const sourceFailure =
     typeof selected === 'string'
-      ? snapshot.value.sourceFailures.get(resolve(options.gameRoot, selected))
+      ? snapshot.sourceFailures.get(resolve(options.gameRoot, selected))
       : undefined;
   if (operation.operation === 'asset.inspect' && options.inspectCatalogSubjects)
-    return inspectCatalogSubject(options.gameRoot, snapshot.value, operation, sourceFailure);
+    return inspectCatalogSubject(options.gameRoot, snapshot, operation, sourceFailure);
   if (sourceFailure) return err(sourceFailure);
   if (operation.operation === 'asset.resolve')
-    return resolveAsset(options.gameRoot, snapshot.value, operation);
+    return resolveAsset(options.gameRoot, snapshot, operation);
   return operation.operation === 'asset.list'
-    ? ok(listAssets(snapshot.value, operation))
-    : await inspectAsset(options.gameRoot, snapshot.value, operation);
+    ? ok(listAssets(snapshot, operation))
+    : await inspectAsset(options.gameRoot, snapshot, operation);
 }
 
 /** A missing path is the only valid target for source or instance creation. */
@@ -1466,29 +1460,25 @@ async function ensureNewSourceTarget(
     await stat(path.absolute);
   } catch (cause) {
     if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return ok(undefined);
-    return err(
-      pathError(
-        'pack-source-write-failed',
-        operation,
-        instance
-          ? 'the instance target to be writable'
-          : 'the target path to be available for atomic creation',
-        instance ? 'repair filesystem permissions and retry' : 'repair the filesystem and retry',
-        { targetPath: path.relative, cause: String(cause) },
-      ),
+    return opFail(
+      operation,
+      'pack-source-write-failed',
+      instance
+        ? 'the instance target to be writable'
+        : 'the target path to be available for atomic creation',
+      instance ? 'repair filesystem permissions and retry' : 'repair the filesystem and retry',
+      { targetPath: path.relative, cause: String(cause) },
     );
   }
-  return err(
-    pathError(
-      'pack-source-revision-conflict',
-      operation,
-      instance ? 'an unused instance target path' : 'an unused target source path',
-      instance
-        ? 'inspect the existing instance or choose another path'
-        : 'inspect the existing source or choose another target path',
-      { targetPath: path.relative },
-      path.relative,
-    ),
+  return opFail(
+    operation,
+    'pack-source-revision-conflict',
+    instance ? 'an unused instance target path' : 'an unused target source path',
+    instance
+      ? 'inspect the existing instance or choose another path'
+      : 'inspect the existing source or choose another target path',
+    { targetPath: path.relative },
+    path.relative,
   );
 }
 
@@ -1501,29 +1491,22 @@ function directCreateSource(
     operation.parent !== undefined ||
     operation.parentPackageId !== undefined ||
     operation.values !== undefined
-  ) {
-    return err(
-      makeError(
-        'pack-parameter-invalid',
-        'direct create to contain assets only',
-        'use pack.ts for a ScriptablePack source or create-instance for parent+values',
-        { requestId: operation.requestId },
-      ),
+  )
+    return opFail(
+      operation,
+      'pack-parameter-invalid',
+      'direct create to contain assets only',
+      'use pack.ts for a ScriptablePack source or create-instance for parent+values',
     );
-  }
-  const assets = operation.initialAssets ?? {};
-  const parsed = parsePackSourceJson(directJson(packageId, assets));
-  if (!parsed.ok) return err(parsed.error);
-  if (parsed.value.format !== 'direct') {
-    return err(
-      makeError(
-        'pack-parameter-invalid',
-        'direct create to produce a direct v3 Pack document',
-        'use create-instance for parent + values instead of direct assets',
-        { requestId: operation.requestId },
-      ),
+  const parsed = parsePackSourceJson(directJson(packageId, operation.initialAssets ?? {}));
+  if (!parsed.ok) return parsed;
+  if (parsed.value.format !== 'direct')
+    return opFail(
+      operation,
+      'pack-parameter-invalid',
+      'direct create to produce a direct v3 Pack document',
+      'use create-instance for parent + values instead of direct assets',
     );
-  }
   return ok(`${JSON.stringify(directJson(packageId, parsed.value.assets), null, 2)}\n`);
 }
 
@@ -1532,30 +1515,24 @@ function scriptCreateParameters(
   packageId: PackageId,
   operation: PackAuthoringOperation,
 ): Result<readonly PackParameterDefinition[] | undefined, PackAuthoringError> {
-  if (operation.initialAssets !== undefined && Object.keys(operation.initialAssets).length > 0) {
-    return err(
-      makeError(
-        'pack-parameter-invalid',
-        'a pack.ts source to define its outputs in build()',
-        'use pack.json for direct assets or omit initialAssets when creating a pack.ts source',
-        { requestId: operation.requestId },
-      ),
+  if (operation.initialAssets !== undefined && Object.keys(operation.initialAssets).length > 0)
+    return opFail(
+      operation,
+      'pack-parameter-invalid',
+      'a pack.ts source to define its outputs in build()',
+      'use pack.json for direct assets or omit initialAssets when creating a pack.ts source',
     );
-  }
   if (
     operation.parent !== undefined ||
     operation.parentPackageId !== undefined ||
     operation.values !== undefined
-  ) {
-    return err(
-      makeError(
-        'pack-parameter-invalid',
-        'a new pack.ts source without instance-only parent/value fields',
-        'use asset.source.instance.create for parent + values',
-        { requestId: operation.requestId },
-      ),
+  )
+    return opFail(
+      operation,
+      'pack-parameter-invalid',
+      'a new pack.ts source without instance-only parent/value fields',
+      'use asset.source.instance.create for parent + values',
     );
-  }
   if (operation.parameters === undefined) return ok(undefined);
   const validated = validatePackDefinition({
     schemaVersion: '2.0.0',
@@ -1563,17 +1540,14 @@ function scriptCreateParameters(
     parameters: operation.parameters,
     build: () => ok({}),
   });
-  if (!validated.ok) return err(validated.error);
-  if (!('parameters' in validated.value)) {
-    return err(
-      makeError(
-        'pack-parameter-invalid',
-        'parameters to be non-empty when supplied',
-        'omit parameters for a zero-parameter Pack',
-        { requestId: operation.requestId },
-      ),
+  if (!validated.ok) return validated;
+  if (!('parameters' in validated.value))
+    return opFail(
+      operation,
+      'pack-parameter-invalid',
+      'parameters to be non-empty when supplied',
+      'omit parameters for a zero-parameter Pack',
     );
-  }
   return ok(validated.value.parameters);
 }
 
@@ -1586,16 +1560,14 @@ function createdSourceFormat(
   if (
     (format === 'pack.json' && !path.relative.endsWith('.pack.json')) ||
     (format === 'pack.ts' && !path.relative.endsWith('.pack.ts'))
-  ) {
-    return err(
-      makeError(
-        'pack-source-path-invalid',
-        'format and target extension to agree',
-        'use a .pack.ts target for source creation or a .pack.json target for direct data',
-        { requestId: operation.requestId, format, targetPath: path.relative },
-      ),
+  )
+    return opFail(
+      operation,
+      'pack-source-path-invalid',
+      'format and target extension to agree',
+      'use a .pack.ts target for source creation or a .pack.json target for direct data',
+      { format, targetPath: path.relative },
     );
-  }
   return ok(format);
 }
 
@@ -1642,59 +1614,45 @@ function instanceParent(
   operation: PackAuthoringOperation,
 ): Result<PackageId, PackAuthoringError> {
   const parentText = operation.parentPackageId ?? operation.parent;
-  if (parentText === undefined) {
-    return err(
-      makeError(
-        'pack-parent-not-found',
-        'a parent packageId for the new instance',
-        'pass parentPackageId or parent and point it at a ScriptablePack source with parameters',
-        { requestId: operation.requestId },
-      ),
+  if (parentText === undefined)
+    return opFail(
+      operation,
+      'pack-parent-not-found',
+      'a parent packageId for the new instance',
+      'pass parentPackageId or parent and point it at a ScriptablePack source with parameters',
     );
-  }
-  const parentId = PackageId.parse(parentText);
-  if (!parentId.ok) {
-    return err(
-      makeError(
-        'pack-package-id-invalid',
-        'a UUID parent packageId',
-        'repair the parent package identity',
-        { requestId: operation.requestId },
-        parentText,
-      ),
+  const parentId = parseOpPackageId(
+    operation,
+    parentText,
+    'a UUID parent packageId',
+    'repair the parent package identity',
+  );
+  if (!parentId.ok) return parentId;
+  const parent = snapshot.subjects.get(PackageId.format(parentId.value));
+  if (parent === undefined)
+    return opFail(
+      operation,
+      'pack-parent-not-found',
+      'the parent packageId to exist in the current Source Index',
+      'inspect the Source Index and choose a ScriptablePack parent with parameters',
+      { parent: parentText },
     );
-  }
-  const parent = snapshot.subjects.get(packageKey(parentId.value));
-  if (parent === undefined) {
-    return err(
-      makeError(
-        'pack-parent-not-found',
-        'the parent packageId to exist in the current Source Index',
-        'inspect the Source Index and choose a ScriptablePack parent with parameters',
-        { requestId: operation.requestId, parent: parentText },
-      ),
+  if (parent.format === 'source' && !('parameters' in parent.definition))
+    return opFail(
+      operation,
+      'pack-parent-has-no-parameters',
+      'a ScriptablePack source with a non-empty parameter list as the parent',
+      'use asset.source.clone for a zero-parameter Pack',
+      { parent: parentText },
     );
-  }
-  if (parent.format === 'source' && !('parameters' in parent.definition)) {
-    return err(
-      makeError(
-        'pack-parent-has-no-parameters',
-        'a ScriptablePack source with a non-empty parameter list as the parent',
-        'use asset.source.clone for a zero-parameter Pack',
-        { requestId: operation.requestId, parent: parentText },
-      ),
+  if (parent.format === 'direct')
+    return opFail(
+      operation,
+      'pack-parent-has-no-parameters',
+      'a ScriptablePack source or instance with parameters as the parent',
+      'direct Packs cannot be instance parents',
+      { parent: parentText },
     );
-  }
-  if (parent.format === 'direct') {
-    return err(
-      makeError(
-        'pack-parent-has-no-parameters',
-        'a ScriptablePack source or instance with parameters as the parent',
-        'direct Packs cannot be instance parents',
-        { requestId: operation.requestId, parent: parentText },
-      ),
-    );
-  }
   return ok(parentId.value);
 }
 
@@ -1778,9 +1736,8 @@ async function readExpectedRevision(
   if (
     operation.expectedRevision === undefined ||
     operation.expectedRevision !== read.value.revision
-  ) {
+  )
     return err(revisionConflict(operation, read.value.relative, read.value.revision));
-  }
   return read;
 }
 
@@ -1792,27 +1749,24 @@ function readInstanceDocument(
   try {
     json = JSON.parse(read.source);
   } catch {
-    return err(
-      makeError(
-        'pack-parameter-invalid',
-        'a valid v3 instance JSON document',
-        'repair the source before applying values',
-        { requestId: operation.requestId, sourcePath: read.relative },
-      ),
+    return opFail(
+      operation,
+      'pack-parameter-invalid',
+      'a valid v3 instance JSON document',
+      'repair the source before applying values',
+      { sourcePath: read.relative },
     );
   }
   const parsed = parsePackSourceJson(json);
-  if (!parsed.ok) return err(parsed.error);
-  if (parsed.value.format !== 'instance') {
-    return err(
-      makeError(
-        'pack-parameter-invalid',
-        'an instance pack.json subject',
-        'apply-values only edits parent+values instances',
-        { requestId: operation.requestId, sourcePath: read.relative },
-      ),
+  if (!parsed.ok) return parsed;
+  if (parsed.value.format !== 'instance')
+    return opFail(
+      operation,
+      'pack-parameter-invalid',
+      'an instance pack.json subject',
+      'apply-values only edits parent+values instances',
+      { sourcePath: read.relative },
     );
-  }
   return ok({ packageId: parsed.value.packageId, parent: parsed.value.parent });
 }
 
@@ -1853,16 +1807,14 @@ async function rebuildSource(
     read.value.relative,
     operation.operation === 'asset.source.rebuild' ? 'rebuild' : 'cold-cook',
   );
-  if (rebuilt === undefined) {
-    return err(
-      makeError(
-        'pack-source-mutation-unsupported',
-        'a build-owner callback for rebuild or cold-cook',
-        'connect the gateway to the project build owner before requesting a mutation',
-        { requestId: operation.requestId, sourcePath: read.value.relative },
-      ),
+  if (rebuilt === undefined)
+    return opFail(
+      operation,
+      'pack-source-mutation-unsupported',
+      'a build-owner callback for rebuild or cold-cook',
+      'connect the gateway to the project build owner before requesting a mutation',
+      { sourcePath: read.value.relative },
     );
-  }
   if (!rebuilt.ok) return err(rebuilt.error);
   const refreshed = await readConfined(options, operation, operation.sourcePath);
   if (!refreshed.ok) return refreshed;
@@ -1877,9 +1829,7 @@ async function rebuildSource(
     selected.value.packageId,
     {
       format: refreshed.value.relative.endsWith('.pack.json') ? 'pack.json' : 'pack.ts',
-      assets: refreshedSnapshot.value.materialized
-        .filter((asset) => asset.packageId === packageKey(selected.value.packageId))
-        .map((asset) => ({ ...asset })),
+      assets: publishedOutputs(refreshedSnapshot.value, selected.value.packageId),
     },
   );
 }
@@ -1890,49 +1840,42 @@ async function executeRaw(
 ): Promise<OperationResult> {
   if (operation.operation === 'asset.inspect' && operation.parametersOnly)
     return inspectParameters(options, operation);
-  if (
-    operation.operation === 'asset.list' ||
-    operation.operation === 'asset.inspect' ||
-    operation.operation === 'asset.resolve'
-  )
-    return readSourceIndex(options, operation);
   const snapshot = await createSnapshot(options, operation);
   if (!snapshot.ok) return snapshot;
-  if (operation.operation === 'asset.verify')
-    return verify(options.gameRoot, snapshot.value, operation);
-  if (operation.operation === 'asset.source.create')
-    return createSource(options, snapshot.value, operation);
-  if (
-    operation.operation === 'asset.source.clone' ||
-    operation.operation === 'asset.source.import'
-  ) {
-    if (options.transfer) return options.transfer(operation);
-    return err(
-      makeError(
-        'pack-source-mutation-unsupported',
-        'a project-owned source closure transfer adapter',
-        'run this operation through DevKit so dependencies and compilation are validated',
-        { requestId: operation.requestId, sourcePath: operation.sourcePath },
-      ),
-    );
+  if (sourceIndexReads.has(operation.operation))
+    return readSourceIndex(options, snapshot.value, operation);
+  switch (operation.operation) {
+    case 'asset.verify':
+      return verify(options.gameRoot, snapshot.value, operation);
+    case 'asset.source.create':
+      return createSource(options, snapshot.value, operation);
+    case 'asset.source.clone':
+    case 'asset.source.import':
+      return options.transfer
+        ? options.transfer(operation)
+        : opFail(
+            operation,
+            'pack-source-mutation-unsupported',
+            'a project-owned source closure transfer adapter',
+            'run this operation through DevKit so dependencies and compilation are validated',
+            { sourcePath: operation.sourcePath },
+          );
+    case 'asset.source.instance.create':
+      return createInstance(options, snapshot.value, operation);
+    case 'asset.source.values.apply':
+      return applyInstanceValues(options, snapshot.value, operation);
+    case 'asset.source.rebuild':
+    case 'asset.source.cold-cook':
+      return rebuildSource(options, operation);
+    default:
+      return opFail(
+        operation,
+        'pack-parameter-invalid',
+        'a supported Pack authoring operation',
+        'use one of PACK_AUTHORING_OPERATION_IDS',
+        { operation: operation.operation },
+      );
   }
-  if (operation.operation === 'asset.source.instance.create')
-    return createInstance(options, snapshot.value, operation);
-  if (operation.operation === 'asset.source.values.apply')
-    return applyInstanceValues(options, snapshot.value, operation);
-  if (
-    operation.operation === 'asset.source.rebuild' ||
-    operation.operation === 'asset.source.cold-cook'
-  )
-    return rebuildSource(options, operation);
-  return err(
-    makeError(
-      'pack-parameter-invalid',
-      'a supported Pack authoring operation',
-      'use one of PACK_AUTHORING_OPERATION_IDS',
-      { requestId: operation.requestId, operation: operation.operation },
-    ),
-  );
 }
 
 export function createFileSystemPackAuthoringPort(
@@ -1944,8 +1887,11 @@ export function createFileSystemPackAuthoringPort(
     async execute(operation) {
       if (operation.operation !== 'asset.source.draft') return executeRaw(options, operation);
       if (!operation.draft)
-        return err(
-          makeError('pack-parameter-invalid', 'a draft request', 'supply a draft action', {}),
+        return authoringFailure(
+          'pack-parameter-invalid',
+          'a draft request',
+          'supply a draft action',
+          {},
         );
       try {
         return ok({
@@ -1962,13 +1908,11 @@ export function createFileSystemPackAuthoringPort(
           'hint' in cause
         )
           return err(cause as PackAuthoringError);
-        return err(
-          makeError(
-            'pack-source-write-failed',
-            'a successful draft source operation',
-            'repair the source or filesystem error and retry',
-            { reason: cause instanceof Error ? cause.message : String(cause) },
-          ),
+        return authoringFailure(
+          'pack-source-write-failed',
+          'a successful draft source operation',
+          'repair the source or filesystem error and retry',
+          { reason: cause instanceof Error ? cause.message : String(cause) },
         );
       }
     },

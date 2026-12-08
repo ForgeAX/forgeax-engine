@@ -37,6 +37,7 @@ const expectedCodes = [
   'material-surface-abi-mismatch',
   'material-surface-forbidden-interface',
   'material-parallax-contract-invalid',
+  'material-layer-unsupported',
 ] as const;
 
 const expectedPolicy = {
@@ -149,6 +150,11 @@ const expectedPolicy = {
     expected:
       'displacementMode parallax has a normalTexture value and no independent metallicTexture value',
     hint: 'parallax needs normalTexture; bumpTexture is ignored in parallax mode',
+  },
+  'material-layer-unsupported': {
+    expected:
+      'the Standard program selected for the material evaluates every authored physical layer',
+    hint: 'bind the material to a cooked Standard alias that declares the named layer (or keep it on Forward), or remove the authored values',
   },
 } satisfies Record<MaterialErrorCode, { expected: string; hint: string }>;
 

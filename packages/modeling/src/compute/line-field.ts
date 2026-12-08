@@ -1,5 +1,7 @@
-import { atan2, cos, sin } from '../dmath';
-import type { Tuple3 } from '../geom';
+import { rustLineField } from '@forgeax/modeling-kernel';
+import { atan2 } from '../dmath';
+import { cross, dot, length as norm, sub, type Tuple3 } from '../geom';
+import { kernelErrorToModelingError } from '../mesh-store-rust';
 import type { FaceSelector } from '../selectors';
 
 /**
@@ -27,15 +29,6 @@ export interface FlowGuide {
    */
   readonly border?: { readonly crossing: number };
 }
-
-const dot = (a: Tuple3, b: Tuple3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const sub = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const cross = (a: Tuple3, b: Tuple3): Tuple3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
-const norm = (a: Tuple3) => Math.sqrt(dot(a, a));
 
 /** `d` projected onto the plane of unit normal `n`, unit length, or undefined when it vanishes. */
 export function tangent(d: Tuple3, n: Tuple3): Tuple3 | undefined {
@@ -77,58 +70,6 @@ export function lineAngle(a: Tuple3, b: Tuple3): number {
   return (atan2(Math.sqrt(1 - k * k), k) * 180) / Math.PI;
 }
 
-/** Solution of the 3 x 3 system A x = r (row-major), or undefined when it is singular. */
-function solve3(A: readonly number[], r: readonly number[]): number[] | undefined {
-  const m = A.map((x) => x);
-  const b = r.map((x) => x);
-  for (let c = 0; c < 3; c++) {
-    let pivot = c;
-    for (let i = c + 1; i < 3; i++)
-      if (Math.abs(m[i * 3 + c] as number) > Math.abs(m[pivot * 3 + c] as number)) pivot = i;
-    if (Math.abs(m[pivot * 3 + c] as number) < 1e-12) return undefined;
-    for (let k = 0; k < 3; k++) {
-      const t = m[c * 3 + k] as number;
-      m[c * 3 + k] = m[pivot * 3 + k] as number;
-      m[pivot * 3 + k] = t;
-    }
-    const t = b[c] as number;
-    b[c] = b[pivot] as number;
-    b[pivot] = t;
-    for (let i = 0; i < 3; i++) {
-      if (i === c) continue;
-      const q = (m[i * 3 + c] as number) / (m[c * 3 + c] as number);
-      for (let k = 0; k < 3; k++)
-        m[i * 3 + k] = (m[i * 3 + k] as number) - q * (m[c * 3 + k] as number);
-      b[i] = (b[i] as number) - q * (b[c] as number);
-    }
-  }
-  return [0, 1, 2].map((c) => (b[c] as number) / (m[c * 3 + c] as number));
-}
-
-/** A tangent frame of unit normal n. */
-function frame(n: Tuple3): [Tuple3, Tuple3] {
-  const helper: Tuple3 = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
-  const t1 = tangent(helper, n) as Tuple3;
-  return [t1, cross(n, t1)];
-}
-
-/** Direction d (in the plane of the frame) as a unit vector of the doubled angle: lines agree mod pi. */
-function doubled(d: Tuple3, [t1, t2]: [Tuple3, Tuple3]): [number, number] | undefined {
-  const c = dot(d, t1);
-  const s = dot(d, t2);
-  const l2 = c * c + s * s;
-  if (!(l2 > 1e-24)) return undefined;
-  return [(c * c - s * s) / l2, (2 * c * s) / l2];
-}
-
-/** The line direction of a doubled-angle vector in the frame. */
-function halved([x, y]: [number, number], [t1, t2]: [Tuple3, Tuple3]): Tuple3 {
-  const theta = atan2(y, x) / 2;
-  const c = cos(theta);
-  const s = sin(theta);
-  return [c * t1[0] + s * t2[0], c * t1[1] + s * t2[1], c * t1[2] + s * t2[2]];
-}
-
 export interface LineFieldInput {
   /** Vertex positions (x, y, z per vertex). */
   readonly positions: ArrayLike<number>;
@@ -163,182 +104,48 @@ export interface LineField {
  * A smooth line field (direction mod pi) on a triangle mesh: data from the
  * caller's directions or principal curvature, hard constraints along edges, then local
  * averaging of doubled angles (the orientation phase of Instant Meshes for 2-RoSy).
+ * Delegates smoothing, curvature fitting, and roughness calculation to Rust/WASM.
  */
 export function lineField(input: LineFieldInput): LineField {
   const P = input.positions;
   const T = input.triangles;
-  const n = Math.floor(P.length / 3);
-  const p = (v: number): Tuple3 => [
-    P[v * 3] as number,
-    P[v * 3 + 1] as number,
-    P[v * 3 + 2] as number,
-  ];
-  const normals = new Float64Array(n * 3);
-  const neighbours: Set<number>[] = Array.from({ length: n }, () => new Set<number>());
-  const data: ([number, number] | undefined)[] = new Array(n).fill(undefined);
-  const dataSum = Array.from({ length: n }, () => [0, 0] as [number, number]);
-  const triangleCount = Math.floor(T.length / 3);
-  const triangleData: (Tuple3 | undefined)[] = [];
-  for (let t = 0; t < triangleCount; t++) {
-    const ids = [T[t * 3] as number, T[t * 3 + 1] as number, T[t * 3 + 2] as number];
-    const [a, b, c] = ids.map(p) as [Tuple3, Tuple3, Tuple3];
-    const face = cross(sub(b, a), sub(c, a));
-    for (const v of ids) {
-      for (let k = 0; k < 3; k++)
-        normals[v * 3 + k] = (normals[v * 3 + k] as number) + (face[k] as number);
-      for (const u of ids) if (u !== v) neighbours[v]?.add(u);
-    }
-    const l = norm(face);
-    const unit: Tuple3 = l > 0 ? [face[0] / l, face[1] / l, face[2] / l] : [0, 0, 1];
-    const centroid: Tuple3 = [
-      (a[0] + b[0] + c[0]) / 3,
-      (a[1] + b[1] + c[1]) / 3,
-      (a[2] + b[2] + c[2]) / 3,
-    ];
-    triangleData.push(input.data?.(t, centroid, unit));
-  }
-  const N = (v: number): Tuple3 => {
-    const m: Tuple3 = [
-      normals[v * 3] as number,
-      normals[v * 3 + 1] as number,
-      normals[v * 3 + 2] as number,
-    ];
-    const l = norm(m);
-    return l > 0 ? [m[0] / l, m[1] / l, m[2] / l] : [0, 0, 1];
-  };
-  for (let v = 0; v < n; v++) {
-    const m = N(v);
-    normals.set(m, v * 3);
-  }
-  const frames = Array.from({ length: n }, (_, v) => frame(N(v)));
-  for (let t = 0; t < triangleCount; t++) {
-    const d = triangleData[t];
-    if (d === undefined) continue;
-    for (let k = 0; k < 3; k++) {
-      const v = T[t * 3 + k] as number;
-      const w = doubled(d, frames[v] as [Tuple3, Tuple3]);
-      if (w === undefined) continue;
-      const s = dataSum[v] as [number, number];
-      s[0] += w[0];
-      s[1] += w[1];
-    }
-  }
-  if (input.principal === true) {
-    // Normal curvature along each edge from the normal change, kappa(phi) fitted per vertex as
-    // a + b cos 2phi + c sin 2phi (least squares, so a lopsided set of edge directions does not
-    // bias it); (b, c) points at the maximum curvature, the minimum is its negation.
-    for (let v = 0; v < n; v++) {
-      const nv = N(v);
-      const f = frames[v] as [Tuple3, Tuple3];
-      const A = [0, 0, 0, 0, 0, 0, 0, 0, 0];
-      const r = [0, 0, 0];
-      for (const u of neighbours[v] ?? []) {
-        const e = sub(p(u), p(v));
-        const l2 = dot(e, e);
-        const w = doubled(e, f);
-        if (l2 === 0 || w === undefined) continue;
-        const kappa = dot(sub(N(u), nv), e) / l2;
-        const row = [1, w[0], w[1]];
-        for (let i = 0; i < 3; i++) {
-          r[i] = (r[i] as number) + (row[i] as number) * kappa;
-          for (let k = 0; k < 3; k++)
-            A[i * 3 + k] = (A[i * 3 + k] as number) + (row[i] as number) * (row[k] as number);
-        }
-      }
-      const x = solve3(A, r);
-      if (x === undefined) continue;
-      const s = dataSum[v] as [number, number];
-      s[0] -= x[1] as number;
-      s[1] -= x[2] as number;
-    }
-  }
-  for (let v = 0; v < n; v++) {
-    const s = dataSum[v] as [number, number];
-    const l = Math.sqrt(s[0] * s[0] + s[1] * s[1]);
-    if (l > 1e-12) data[v] = [s[0] / l, s[1] / l];
-  }
-  // Hard constraints: the doubled average of the constraint edges at a vertex.
-  const fixed = new Map<number, [number, number]>();
-  for (const [a, b] of input.constraints ?? []) {
-    const e = sub(p(b), p(a));
-    for (const v of [a, b]) {
-      const w = doubled(e, frames[v] as [Tuple3, Tuple3]);
-      if (w === undefined) continue;
-      const s = fixed.get(v) ?? [0, 0];
-      s[0] += w[0];
-      s[1] += w[1];
-      fixed.set(v, s);
-    }
-  }
-  const field = new Float64Array(n * 3);
-  const current: ([number, number] | undefined)[] = data.map((d) => d);
-  for (const [v, s] of fixed) {
-    const l = Math.sqrt(s[0] * s[0] + s[1] * s[1]);
-    // Edges meeting at a right angle cancel: the corner stays free.
-    if (!(l > 1e-6)) {
-      fixed.delete(v);
-      continue;
-    }
-    // A border can carry long edges along it or end them across it: the field takes whichever
-    // of the border direction and its perpendicular (opposite in doubled angles) is nearer the
-    // data, so a flow crossing a border (meridians at a dome's rim) is not turned along it.
-    const along: [number, number] = [s[0] / l, s[1] / l];
-    const d = data[v];
-    const across = d !== undefined && along[0] * d[0] + along[1] * d[1] < 0;
-    current[v] = across ? [-along[0], -along[1]] : along;
-  }
-  const weight = input.dataWeight ?? 4;
-  const passes = input.iterations ?? 30;
-  // Directions live in each vertex's own frame; a neighbour's is carried over in 3D.
-  const world = (v: number): Tuple3 | undefined => {
-    const c = current[v];
-    return c === undefined ? undefined : halved(c, frames[v] as [Tuple3, Tuple3]);
-  };
-  for (let pass = 0; pass < passes; pass++) {
-    for (let v = 0; v < n; v++) {
-      if (fixed.has(v)) continue;
-      const f = frames[v] as [Tuple3, Tuple3];
-      const d = data[v];
-      let x = d === undefined ? 0 : weight * d[0];
-      let y = d === undefined ? 0 : weight * d[1];
-      for (const u of neighbours[v] ?? []) {
-        const wu = world(u);
-        if (wu === undefined) continue;
-        const w = doubled(wu, f);
-        if (w === undefined) continue;
-        x += w[0];
-        y += w[1];
-      }
-      const l = Math.sqrt(x * x + y * y);
-      if (l > 1e-12) current[v] = [x / l, y / l];
-    }
-  }
-  for (let v = 0; v < n; v++) {
-    const w = world(v);
-    if (w !== undefined) field.set(w, v * 3);
-  }
-  // Roughness compares a neighbour's direction carried into each vertex's tangent plane, so a
-  // field turning with the surface (circles on a cylinder) is smooth.
-  let total = 0;
-  let edges = 0;
-  for (let v = 0; v < n; v++) {
-    const a: Tuple3 = [
-      field[v * 3] as number,
-      field[v * 3 + 1] as number,
-      field[v * 3 + 2] as number,
-    ];
-    for (const u of neighbours[v] ?? []) {
-      if (u < v) continue;
-      const b: Tuple3 = [
-        field[u * 3] as number,
-        field[u * 3 + 1] as number,
-        field[u * 3 + 2] as number,
+  const triCount = Math.floor(T.length / 3);
+  let triData: Float64Array | undefined;
+  let triDataMask: Uint8Array | undefined;
+  if (input.data !== undefined) {
+    triData = new Float64Array(triCount * 3);
+    triDataMask = new Uint8Array(triCount);
+    for (let t = 0; t < triCount; t++) {
+      const i0 = (T[t * 3] as number) * 3;
+      const i1 = (T[t * 3 + 1] as number) * 3;
+      const i2 = (T[t * 3 + 2] as number) * 3;
+      const a: Tuple3 = [P[i0] as number, P[i0 + 1] as number, P[i0 + 2] as number];
+      const b: Tuple3 = [P[i1] as number, P[i1 + 1] as number, P[i1 + 2] as number];
+      const c: Tuple3 = [P[i2] as number, P[i2 + 1] as number, P[i2 + 2] as number];
+      const face = cross(sub(b, a), sub(c, a));
+      const l = norm(face);
+      const unit: Tuple3 = l > 0 ? [face[0] / l, face[1] / l, face[2] / l] : [0, 0, 1];
+      const centroid: Tuple3 = [
+        (a[0] + b[0] + c[0]) / 3,
+        (a[1] + b[1] + c[1]) / 3,
+        (a[2] + b[2] + c[2]) / 3,
       ];
-      const carried = norm(a) === 0 || norm(b) === 0 ? undefined : tangent(b, N(v));
-      if (carried === undefined) continue;
-      total += lineAngle(a, carried);
-      edges++;
+      const d = input.data(t, centroid, unit);
+      if (d !== undefined) {
+        triData[t * 3] = d[0];
+        triData[t * 3 + 1] = d[1];
+        triData[t * 3 + 2] = d[2];
+        triDataMask[t] = 1;
+      }
     }
   }
-  return { field, normals, constrained: fixed.size, roughness: edges === 0 ? 0 : total / edges };
+  const res = rustLineField(P, T, {
+    ...(input.principal === undefined ? {} : { principal: input.principal }),
+    ...(input.constraints === undefined ? {} : { constraints: input.constraints }),
+    ...(triData === undefined || triDataMask === undefined ? {} : { triData, triDataMask }),
+    ...(input.iterations === undefined ? {} : { iterations: input.iterations }),
+    ...(input.dataWeight === undefined ? {} : { dataWeight: input.dataWeight }),
+  });
+  if (!res.ok) throw kernelErrorToModelingError(res.error);
+  return res.value;
 }

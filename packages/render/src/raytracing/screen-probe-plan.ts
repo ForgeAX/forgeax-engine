@@ -19,7 +19,9 @@ export const SCREEN_PROBE_RADIANCE_BYTES = 40;
 /** Retained geometry and directional transport records with effective history ages. */
 export const SCREEN_PROBE_HISTORY_BYTES =
   SCREEN_PROBE_RECORD_BYTES + SCREEN_PROBE_TEXELS * SCREEN_PROBE_RADIANCE_BYTES;
-export const SCREEN_PROBE_FRAME_BYTES = 192;
+export const SCREEN_PROBE_FRAME_BYTES = 208;
+/** Byte offset of `previousJitter.z` (f32 View PreExposure) inside ScreenProbeFrame. */
+export const SCREEN_PROBE_EXPOSURE_BYTE_OFFSET = 200;
 /** Per-pixel history metadata: view distance, encoded normal, sample count, and flags with optional f16 AO. */
 export const SCREEN_PROBE_META_BYTES = 16;
 
@@ -191,6 +193,7 @@ export function screenProbeAllocationSizes(
   paidRoot = false,
   receiverSourceBytes = 0,
   screenDepthHistory = false,
+  roughSpecularHistory = false,
 ) {
   if (
     !Number.isSafeInteger(receiverSourceBytes) ||
@@ -219,6 +222,7 @@ export function screenProbeAllocationSizes(
     metaB: pixels * SCREEN_PROBE_META_BYTES,
     previousScene: pixels * 8,
     ...(screenDepthHistory ? { previousScreenDepth: pixels * 4 } : {}),
+    ...(roughSpecularHistory ? { roughOutput: pixels * 16 } : {}),
     ...(paidRoot ? { rootRequests: texels * SCREEN_PROBE_ROOT_REQUEST_BYTES } : {}),
     ...(receiverSourceBytes > 0 ? { receiverSource: receiverSourceBytes } : {}),
   };
@@ -267,6 +271,8 @@ export interface ScreenProbeFrame {
   /** Last accepted view geometry; absent after a geometric reset, which rejects all history. */
   readonly reprojection: ScreenProbeReprojection | undefined;
   readonly worldSource: WorldFrameSource;
+  /** View PreExposure multiplier for UE 5.8.1 MaxRayIntensity clamping (defaults to 1). */
+  readonly exposure?: number;
 }
 
 /**
@@ -276,7 +282,12 @@ export interface ScreenProbeFrame {
 export interface ScreenProbeReprojection {
   readonly viewProjection: ArrayLike<number>;
   readonly cameraPosition: readonly [number, number, number];
+  /** Jitter (uv) of the view that rendered the retained history; absent for an unjittered view. */
+  readonly jitterUv?: readonly [number, number] | undefined;
 }
+
+const screenProbeExposure = (exposure: number | undefined): number =>
+  exposure !== undefined && Number.isFinite(exposure) && exposure > 0 ? exposure : 1;
 
 /** Must match `ScreenProbeFrame` in ray-screen-probe.wgsl. */
 export function packScreenProbeFrame(frame: ScreenProbeFrame): Uint8Array {
@@ -317,6 +328,8 @@ export function packScreenProbeFrame(frame: ScreenProbeFrame): Uint8Array {
   if (previous !== undefined) {
     for (let i = 0; i < 16; i++) f[24 + i] = previous.viewProjection[i] ?? 0;
     f.set([...previous.cameraPosition, 1], 40);
+    f.set(previous.jitterUv ?? [0, 0], 48);
   }
+  f[50] = screenProbeExposure(frame.exposure);
   return bytes;
 }

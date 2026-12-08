@@ -15,7 +15,7 @@ import {
 import { animationPlaybackSchema } from '../animation-playback.js';
 import { executionWorkersSchema } from '../execution-workers.js';
 import { createOperationHistoryTools } from '../operation-history.js';
-import { PLAY_CONTEXT_HELP } from '../play-context-reference.js';
+import type { PlayContext } from '../play.js';
 import { readProjectStartupTimeoutMs } from '../project.js';
 import {
   discoverRhiDebugOperations,
@@ -24,14 +24,36 @@ import {
 import { type AssetAddOptions, completeCommand, failCommand } from '../types.js';
 import { createWorkspaceLiveTools, liveExecutionOptions } from '../workspace-live-tools.js';
 import { modelingContributions } from '../workspace-modeling-tools.js';
-import { createModelReplayTool } from './model-render.js';
+import { createModelReplayTool } from './model-image-commands.js';
+
+export const PLAY_CONTEXT_REFERENCE: Readonly<Record<keyof PlayContext, string>> = {
+  page: 'page: playwright Page (native DOM queries the helpers do not cover)',
+  signal: 'signal: AbortSignal (aborted on timeout or cancel; stop raw page loops on it)',
+  release:
+    'release: boolean (true under --release, the built static release; state and waitFor read the registered projection on both builds, advance needs the development host, so guard it with this flag)',
+  step: "step<T>(name: string, run: () => T | Promise<T>, options?: { setup?: (play) => unknown /* reaches this step's starting state when --from or --steps starts here */ }): Promise<T> (outside a step range: not run, resolves undefined)",
+  state: 'state<T>(read?: string): Promise<T> (game read projection; defaults to the only read)',
+  waitFor:
+    'waitFor<T>(predicate: (state: T) => boolean, options?: { read?: string; timeoutMs?: number /* 10000 */ }): Promise<T>',
+  advance:
+    'advance<T>(seconds: number /* <= 600 */, options?: { stepSeconds?: number /* (0, 0.1], 1/60 */; render?: boolean; read?: string }): Promise<T>',
+  keyboard:
+    "keyboard.press(key: string /* 'KeyW', 'Space', 'Shift+KeyA' */): Promise<void>; keyboard.hold<T>(keys: string | string[], until: number /* ms */ | ((state: T) => boolean), options?: { read?: string; timeoutMs?: number }): Promise<T | undefined>",
+  mouse:
+    "mouse.click(at: Point, options?: { button?: 'left' | 'right' | 'middle' }); mouse.move(to: Point); mouse.look(dx: number, dy: number); mouse.drag(from: Point, to: Point, options?: { button?: 'left' | 'right' | 'middle' }); all Promise<void>; Point is [x, y] or { x, y } normalized to the canvas, [0, 0] top-left, [1, 1] bottom-right",
+  wait: 'wait(ms: number /* game time; under --time-scale the game advances only inside waits, holds, presses and clicks */): Promise<void>',
+  screenshot:
+    'screenshot(name: string): Promise<{ name: string; path: string; rendered: boolean; digest: string }>',
+  reload: 'reload(): Promise<void> (waits until input is open again)',
+};
+
+const PLAY_CONTEXT_HELP = [
+  "The playthrough module's default export receives `play: PlayContext`; type it with `/** @param {import('@forgeax/engine/devkit').PlayContext} play */`.",
+  ...Object.values(PLAY_CONTEXT_REFERENCE).map((line) => `play.${line}`),
+].join('\n');
 
 type CommandValue =
-  | {
-      readonly ok: true;
-      readonly value: unknown;
-      readonly artifacts?: readonly ArtifactRef[];
-    }
+  | { readonly ok: true; readonly value: unknown; readonly artifacts?: readonly ArtifactRef[] }
   | {
       readonly ok: false;
       readonly error: {
@@ -45,121 +67,105 @@ type CommandValue =
 
 type LiveControlOperation = Parameters<typeof import('../live-dev.js').liveDevControl>[1];
 
-const string = { type: 'string' } satisfies ToolJsonSchema;
-const captureBackend = {
-  type: 'string',
-  enum: ['auto', 'hardware', 'software'],
-} satisfies ToolJsonSchema;
-const boolean = { type: 'boolean' } satisfies ToolJsonSchema;
-const number = { type: 'number' } satisfies ToolJsonSchema;
-const integer = { type: 'integer' } satisfies ToolJsonSchema;
+const string: ToolJsonSchema = { type: 'string' };
+const boolean: ToolJsonSchema = { type: 'boolean' };
+const number: ToolJsonSchema = { type: 'number' };
+const integer: ToolJsonSchema = { type: 'integer' };
 const positiveInteger = { ...integer, minimum: 1 } as const;
-const port = { type: 'integer', minimum: 0, maximum: 65_535 } satisfies ToolJsonSchema;
+const port: ToolJsonSchema = { type: 'integer', minimum: 0, maximum: 65_535 };
+const captureBackend: ToolJsonSchema = { type: 'string', enum: ['auto', 'hardware', 'software'] };
+const enumStr = (values: readonly string[]): ToolJsonSchema => ({ type: 'string', enum: values });
+const described = (base: ToolJsonSchema, description: string): ToolJsonSchema => ({
+  ...base,
+  description,
+});
+const props = (type: ToolJsonSchema, names: string): Record<string, ToolJsonSchema> =>
+  Object.fromEntries(names.split(' ').map((name) => [name, type]));
+const schema = (
+  properties: Readonly<Record<string, ToolJsonSchema>>,
+  required: readonly string[] = [],
+): ToolJsonSchema => ({ type: 'object', properties, required, additionalProperties: false });
+
+const root = { root: string };
+const rootOnly = schema(root);
+const rootJson = schema({ ...root, json: boolean });
 const liveIdentity = { revision: string };
-const liveReady = {
+const liveReady: Readonly<Record<string, ToolJsonSchema>> = {
   readyTimeoutMs: {
     type: 'integer',
     minimum: 0,
     description:
       'Wait up to this many milliseconds for a reloading, replaced, or busy live runtime before running; 0 fails immediately. Default 120000.',
   },
-} satisfies Readonly<Record<string, ToolJsonSchema>>;
-
-const schema = (
-  properties: Readonly<Record<string, ToolJsonSchema>>,
-  required: readonly string[] = [],
-): ToolJsonSchema => ({
-  type: 'object',
-  properties,
-  required,
-  additionalProperties: false,
-});
-
-const root = { root: string };
+};
 const readyLive = { ...root, ...liveIdentity, ...liveReady };
+const readyLiveOnly = schema(readyLive);
 const cameraVector = { type: 'array', items: number, minItems: 3 } as const;
+const rootPathJson = schema({ ...root, path: string, json: boolean });
+const rootArtifactJson = schema({ ...root, artifact: string, json: boolean });
+
 const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
   'backend.start': schema({ ...root, hostPack: string }),
-  'project.view': schema(root),
-  'backend.status': schema(root),
-  'backend.stop': schema(root),
+  'backend.status': rootOnly,
+  'backend.stop': rootOnly,
+  'project.view': rootOnly,
   'project.new': schema({
     ...root,
-    template: string,
-    id: string,
-    name: string,
-    packageName: string,
+    ...props(string, 'template id name packageName'),
     dryRun: boolean,
   }),
-  'project.list': schema({ ...root, json: boolean }),
+  'project.list': rootJson,
   'project.import': schema({ ...root, path: string, json: boolean }, ['path']),
-  'project.browse': schema({ ...root, path: string, json: boolean }),
-  'project.init': schema({ ...root, install: boolean, dryRun: boolean }),
-  'project.check': schema({ ...root, json: boolean }),
-  'project.test': schema({ ...root, json: boolean }),
+  'project.browse': rootPathJson,
+  'project.init': schema({ ...root, ...props(boolean, 'install dryRun') }),
+  'project.check': rootJson,
+  'project.test': rootJson,
   'project.package': schema({
     ...root,
-    output: string,
-    format: { type: 'string', enum: ['web-zip', 'single-html', 'tauri', 'native'] },
-    platform: { type: 'string', enum: ['windows', 'macos', 'linux', 'android', 'ios'] },
-    arch: { type: 'string', enum: ['x64', 'arm64'] },
-    publisher: string,
-    version: string,
-    channel: string,
-    nodeDist: string,
-    vcRuntime: string,
-    signThumbprint: string,
-    signStore: { type: 'string', enum: ['user', 'machine'] },
-    timestampUrl: string,
-    bundleId: string,
-    signIdentity: string,
-    notaryKeychainProfile: string,
-    prepareOnly: boolean,
-    compress: boolean,
-    json: boolean,
+    ...props(
+      string,
+      'output publisher version channel nodeDist vcRuntime signThumbprint timestampUrl bundleId signIdentity notaryKeychainProfile',
+    ),
+    ...props(boolean, 'prepareOnly compress json'),
+    format: enumStr(['web-zip', 'single-html', 'tauri', 'native']),
+    platform: enumStr(['windows', 'macos', 'linux', 'android', 'ios']),
+    arch: enumStr(['x64', 'arm64']),
+    signStore: enumStr(['user', 'machine']),
   }),
   'project.preview': schema({ ...root, dist: string, port, json: boolean }),
   'project.capture': schema({
     ...root,
     output: string,
     backend: captureBackend,
-    headless: boolean,
     port,
-    width: integer,
-    height: integer,
-    waitMs: integer,
-    requireUi: boolean,
-    deterministic: boolean,
+    ...props(integer, 'width height waitMs'),
+    ...props(boolean, 'headless requireUi deterministic'),
   }),
   'project.play': {
     ...schema(
       {
         ...root,
-        script: {
-          type: 'string',
-          description:
-            'Playthrough module whose default export receives the play helper (`PlayContext` from `@forgeax/engine/devkit`; signatures in the schema description).',
-        },
+        script: described(
+          string,
+          'Playthrough module whose default export receives the play helper (`PlayContext` from `@forgeax/engine/devkit`; signatures in the schema description).',
+        ),
         backend: captureBackend,
         headless: boolean,
         port,
-        viewports: {
-          type: 'string',
-          description:
-            'WxH[,WxH...] (default 1280x720,1280x600); the script runs in the first, later ones get a screenshot under the final-frame gate.',
-        },
+        viewports: described(
+          string,
+          'WxH[,WxH...] (default 1280x720,1280x600); the script runs in the first, later ones get a screenshot under the final-frame gate.',
+        ),
         requireUi: boolean,
         timeoutMs: positiveInteger,
-        from: {
-          type: 'string',
-          description:
-            'Start at this top-level step (name or 1-based position); earlier steps are skipped without input and the step runs its setup first. Not final acceptance.',
-        },
-        steps: {
-          type: 'string',
-          description:
-            'a..b, a.. or a: run only these top-level steps (names or 1-based positions). Not final acceptance.',
-        },
+        from: described(
+          string,
+          'Start at this top-level step (name or 1-based position); earlier steps are skipped without input and the step runs its setup first. Not final acceptance.',
+        ),
+        steps: described(
+          string,
+          'a..b, a.. or a: run only these top-level steps (names or 1-based positions). Not final acceptance.',
+        ),
         timeScale: {
           type: 'number',
           minimum: 0.0625,
@@ -167,112 +173,86 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
           description:
             'Speed cap in game seconds per wall second (default 1, real time). Other values run the game in lockstep with the script: the App stays paused and steps fixed 1/60 s frames (physics and input included) only while a helper waits, waitFor and predicate holds check every 3 frames, and waits, holds and wait timeouts count game time. Not final acceptance.',
         },
-        session: {
-          type: 'boolean',
-          description:
-            "Run in the page of the project's running `forgeax dev start` owner: it reloads that page (warm browser and dev server) and the script runs there; the owner keeps running. Fails with play-not-ready (session-unavailable) when no owner runs; never starts one.",
-        },
-        release: {
-          type: 'boolean',
-          description:
-            "Run the same playthrough against the built static release (run `forgeax project build` first) on play's own loopback server; this real-time run is the final acceptance. Requests to non-local hosts are blocked, listed in externalRequests and fail the run (play-runtime-failed, external-request). state, waitFor and hold predicates read the game's registered read projection as in development; advance needs the development host, so guard it with play.release. Refuses --time-scale and --session.",
-        },
-        dist: {
-          type: 'string',
-          description: '--release distribution directory relative to the root (default dist).',
-        },
-        headers: {
-          type: 'string',
-          enum: ['isolated', 'none'],
-          description:
-            "--release response headers. isolated (default) sends COOP/COEP/CORP like `project preview`; none sends none, like a plain static host (crossOriginIsolated false, the App's non-isolated path). The result names the headers used.",
-        },
-        detail: {
-          type: 'boolean',
-          description: 'Return the complete play report instead of the compact summary.',
-        },
-        progress: {
-          type: 'boolean',
-          description:
-            'Progress lines on stderr (one at start, then at most one per 30 s). Default true.',
-        },
+        session: described(
+          boolean,
+          "Run in the page of the project's running `forgeax dev start` owner: it reloads that page (warm browser and dev server) and the script runs there; the owner keeps running. Fails with play-not-ready (session-unavailable) when no owner runs; never starts one.",
+        ),
+        release: described(
+          boolean,
+          "Run the same playthrough against the built static release (run `forgeax project build` first) on play's own loopback server; this real-time run is the final acceptance. Requests to non-local hosts are blocked, listed in externalRequests and fail the run (play-runtime-failed, external-request). state, waitFor and hold predicates read the game's registered read projection as in development; advance needs the development host, so guard it with play.release. Refuses --time-scale and --session.",
+        ),
+        dist: described(
+          string,
+          '--release distribution directory relative to the root (default dist).',
+        ),
+        headers: described(
+          enumStr(['isolated', 'none']),
+          "--release response headers. isolated (default) sends COOP/COEP/CORP like `project preview`; none sends none, like a plain static host (crossOriginIsolated false, the App's non-isolated path). The result names the headers used.",
+        ),
+        detail: described(
+          boolean,
+          'Return the complete play report instead of the compact summary.',
+        ),
+        progress: described(
+          boolean,
+          'Progress lines on stderr (one at start, then at most one per 30 s). Default true.',
+        ),
         json: boolean,
       },
       ['script'],
     ),
     description: PLAY_CONTEXT_HELP,
   },
-  'project.engine.status': schema({ ...root, json: boolean }),
-  'project.engine.use-local': schema({ ...root, path: string, json: boolean }),
-  'project.engine.unlink': schema({ ...root, json: boolean }),
-  'project.engine.check': schema({ ...root, json: boolean }),
-  'project.skill.install': schema({ ...root, json: boolean }),
-  'project.skill.verify': schema({ ...root, json: boolean }),
+  'project.engine.status': rootJson,
+  'project.engine.use-local': rootPathJson,
+  'project.engine.unlink': rootJson,
+  'project.engine.check': rootJson,
+  'project.skill.install': rootJson,
+  'project.skill.verify': rootJson,
   'asset.import': schema({ ...root, path: string, dryRun: boolean, json: boolean }, ['path']),
-  'asset.guid': schema({ packageId: string, key: string, json: boolean }, ['packageId', 'key']),
-  'asset.shader.check': schema({ ...root, path: string, json: boolean }),
+  'asset.guid': schema({ ...props(string, 'packageId key'), json: boolean }, ['packageId', 'key']),
+  'asset.shader.check': rootPathJson,
   'asset.preview': schema(
     {
       ...root,
-      kind: string,
-      guid: string,
+      ...props(string, 'kind guid output'),
       backend: captureBackend,
-      headless: boolean,
-      width: integer,
-      height: integer,
-      output: string,
-      json: boolean,
+      ...props(boolean, 'headless json'),
+      ...props(integer, 'width height'),
     },
     ['kind', 'guid'],
   ),
   'asset.atlas': schema(
-    {
-      ...root,
-      input: string,
-      name: string,
-      output: string,
-      maxAtlasSize: integer,
-      json: boolean,
-    },
+    { ...root, ...props(string, 'input name output'), maxAtlasSize: integer, json: boolean },
     ['input', 'name'],
   ),
   'sdk.install': schema({ ...root, version: string }),
-  'preview.analyze': schema({ ...root, artifact: string, json: boolean }),
+  'preview.analyze': rootArtifactJson,
   'profile.capture': schema({
     ...root,
     ...liveReady,
-    output: string,
-    frameLimit: integer,
-    eventLimit: integer,
-    revision: string,
+    ...props(string, 'output revision'),
+    ...props(integer, 'frameLimit eventLimit'),
     json: boolean,
   }),
-  'profile.summary': schema({ ...root, artifact: string, json: boolean }),
+  'profile.summary': rootArtifactJson,
   'profile.frame': schema({ ...root, artifact: string, frameId: integer, json: boolean }),
-  'profile.phase': schema({
-    ...root,
-    artifact: string,
-    source: string,
-    phase: string,
-    json: boolean,
-  }),
-  'profile.compare': schema({ ...root, leftFile: string, rightFile: string, json: boolean }, [
+  'profile.phase': schema({ ...root, ...props(string, 'artifact source phase'), json: boolean }),
+  'profile.compare': schema({ ...root, ...props(string, 'leftFile rightFile'), json: boolean }, [
     'leftFile',
     'rightFile',
   ]),
   'dev.start': schema({
     ...root,
-    headless: boolean,
+    ...props(boolean, 'headless rhiCapture'),
     backend: captureBackend,
     workers: executionWorkersSchema,
     animation: animationPlaybackSchema,
-    rhiCapture: boolean,
   }),
-  'dev.status': schema({ ...root }),
+  'dev.status': rootOnly,
   'dev.verify': schema({
     ...readyLive,
-    output: string,
-    checkpoint: string,
+    ...props(string, 'output checkpoint'),
     requireUi: boolean,
     timeoutMs: positiveInteger,
   }),
@@ -281,17 +261,13 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
       ...root,
       ...liveIdentity,
       output: string,
-      limits: schema({
-        outputBytes: positiveInteger,
-        temporaryBytes: positiveInteger,
-        entries: positiveInteger,
-      }),
+      limits: schema(props(positiveInteger, 'outputBytes temporaryBytes entries')),
       requestedOnly: boolean,
     },
     ['revision'],
   ),
-  'dev.reload': schema({ ...root }),
-  'dev.stop': schema({ ...root }),
+  'dev.reload': rootOnly,
+  'dev.stop': rootOnly,
   'dev.eval': schema({ ...readyLive, code: string, timeoutMs: integer, lease: boolean }, [
     'code',
     'revision',
@@ -304,48 +280,35 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
   'dev.pick': schema(
     {
       ...readyLive,
-      x: {
-        type: 'number',
-        description: 'Pixel column of the presented frame (0 = left), as in dev look PNGs.',
-      },
-      y: {
-        type: 'number',
-        description: 'Pixel row of the presented frame (0 = top), as in dev look PNGs.',
-      },
+      x: described(number, 'Pixel column of the presented frame (0 = left), as in dev look PNGs.'),
+      y: described(number, 'Pixel row of the presented frame (0 = top), as in dev look PNGs.'),
     },
     ['x', 'y'],
   ),
-  'dev.camera.release': schema({ ...readyLive }),
-  'dev.camera.get': schema({ ...readyLive }),
+  'dev.camera.release': readyLiveOnly,
+  'dev.camera.get': readyLiveOnly,
   'dev.camera.set': schema({
     ...readyLive,
-    position: cameraVector,
-    target: cameraVector,
-    up: cameraVector,
-    lens: { type: 'object' },
-    exposure: { type: 'object' },
+    ...props(cameraVector, 'position target up'),
+    ...props({ type: 'object' }, 'lens exposure'),
   }),
   'dev.focus': schema({
     ...readyLive,
-    name: string,
-    ref: string,
+    ...props(string, 'name ref'),
     distance: number,
-    target: cameraVector,
-    position: cameraVector,
-    up: cameraVector,
+    ...props(cameraVector, 'target position up'),
   }),
   'dev.capture': schema({
     ...readyLive,
     output: string,
-    checkpoint: {
-      type: 'string',
-      description:
-        'Wait for a game-published forgeaxCaptureReady value. Omit for an immediate snapshot; this is not an image name.',
-    },
+    checkpoint: described(
+      string,
+      'Wait for a game-published forgeaxCaptureReady value. Omit for an immediate snapshot; this is not an image name.',
+    ),
   }),
   'dev.look': schema({
     ...readyLive,
-    output: { type: 'string', description: 'Directory for the view PNGs.' },
+    output: described(string, 'Directory for the view PNGs.'),
     cameras: {
       type: 'array',
       maxItems: 8,
@@ -353,40 +316,29 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
         'Fixed observation cameras, each {name?, position, target, up?, lens?} as for dev camera set; omit for the game camera.',
       items: { type: 'object' },
     },
-    viewports: {
-      type: 'string',
-      description:
-        'WxH[,WxH...] CSS viewports, as for project play (headless dev page only); omit for the current size.',
-    },
-    hideUi: {
-      type: 'boolean',
-      description: 'Hide #game-ui while capturing so the image and metrics show the scene alone.',
-    },
-    view: {
-      type: 'string',
-      enum: ['final', 'luminance'],
-      description:
-        'luminance also writes a pre-tonemap HDR luminance heat map banded in stops around the bloom threshold.',
-    },
+    viewports: described(
+      string,
+      'WxH[,WxH...] CSS viewports, as for project play (headless dev page only); omit for the current size.',
+    ),
+    hideUi: described(
+      boolean,
+      'Hide #game-ui while capturing so the image and metrics show the scene alone.',
+    ),
+    view: described(
+      enumStr(['final', 'luminance']),
+      'luminance also writes a pre-tonemap HDR luminance heat map banded in stops around the bloom threshold.',
+    ),
   }),
 };
 
-function commandSchema(id: string): ToolJsonSchema {
-  return commandSchemas[id] ?? schema({ ...root });
-}
-
 function commandResult(value: CommandValue) {
-  if (value.ok)
-    return {
-      ok: true,
-      value: value.value,
-      ...(value.artifacts === undefined ? {} : { artifacts: value.artifacts }),
-    };
+  const artifacts = value.artifacts === undefined ? {} : { artifacts: value.artifacts };
+  if (value.ok) return { ok: true, value: value.value, ...artifacts };
   const { code, expected, hint, detail } = value.error;
   return {
     ok: false as const,
     error: { code, expected, hint, detail: detail as JsonValue },
-    ...(value.artifacts === undefined ? {} : { artifacts: value.artifacts }),
+    ...artifacts,
   };
 }
 
@@ -409,7 +361,7 @@ export function command<TArgs extends Record<string, unknown>>(
     readonly example?: JsonValue;
   } = {},
 ): ToolContribution<TArgs, unknown> {
-  const argsSchema = options.schema ?? commandSchema(id);
+  const argsSchema = options.schema ?? commandSchemas[id] ?? rootOnly;
   return defineCommand(
     {
       id,
@@ -429,8 +381,11 @@ export function command<TArgs extends Record<string, unknown>>(
   );
 }
 
-function rootArgs<T extends Record<string, unknown>>(root: string, args: T): T & { root: string } {
-  return { ...args, root: typeof args.root === 'string' ? args.root : root };
+function rootArgs<T extends Record<string, unknown>>(
+  rootDir: string,
+  args: T,
+): T & { root: string } {
+  return { ...args, root: typeof args.root === 'string' ? args.root : rootDir };
 }
 
 type CommandExports = typeof import('../commands.js');
@@ -442,24 +397,285 @@ type ProjectCommand = {
     : never;
 }[keyof CommandExports];
 
+const PROJECT_COMMANDS: readonly (readonly [string, string, string, ProjectCommand])[] = [
+  ['project.new', 'Create project', 'Creates a project from an Engine template.', 'newCommand'],
+  [
+    'project.init',
+    'Initialize project',
+    'Initializes the local project and its dependencies.',
+    'initCommand',
+  ],
+  [
+    'project.check',
+    'Check project',
+    'Runs project diagnostics, dry-cooks authored material and particle-effect packs offline, and reports the supported HTML/CSS authoring profile without starting a live instance.',
+    'doctorCommand',
+  ],
+  ['project.test', 'Test project', 'Runs the project test gate.', 'testCommand'],
+  [
+    'project.package',
+    'Package project',
+    'Packages the built project for delivery.',
+    'packageCommand',
+  ],
+  [
+    'project.preview',
+    'Preview project',
+    'Serves the built project for inspection.',
+    'previewCommand',
+  ],
+  [
+    'project.capture',
+    'Capture project',
+    'Starts a temporary project and captures evidence.',
+    'browserCaptureCommand',
+  ],
+  [
+    'project.engine.status',
+    'Engine status',
+    'Reports the project Engine binding.',
+    'engineStatusCommand',
+  ],
+  [
+    'project.engine.use-local',
+    'Use local Engine',
+    'Binds the project to a local Engine source.',
+    'engineUseLocalCommand',
+  ],
+  [
+    'project.engine.unlink',
+    'Unlink Engine',
+    'Removes the local Engine binding.',
+    'engineUnlinkCommand',
+  ],
+  [
+    'project.engine.check',
+    'Check Engine',
+    'Checks the project Engine binding.',
+    'engineDoctorCommand',
+  ],
+  [
+    'project.skill.install',
+    'Install skills',
+    'Installs the project skill surface.',
+    'skillInstallCommand',
+  ],
+  [
+    'project.skill.verify',
+    'Verify skills',
+    'Verifies the project skill surface.',
+    'skillVerifyCommand',
+  ],
+  [
+    'asset.guid',
+    'Derive asset guid',
+    'Prints the stable AssetGuid a Pack package id and sourceKey derive (UUIDv5), for example for material refs and effect renderer fields.',
+    'assetGuidCommand',
+  ],
+  ['asset.shader-check', 'Check shader', 'Checks authored shader sources.', 'shaderCheckCommand'],
+];
+
+const PROFILE_COMMANDS: readonly (readonly [
+  'capture' | 'summary' | 'frame' | 'phase' | 'compare',
+  string,
+])[] = [
+  ['capture', 'Captures one bounded CPU profile from a live App host.'],
+  ['summary', 'Projects a profile ArtifactRef into an offline summary.'],
+  ['frame', 'Selects one frame from a profile ArtifactRef.'],
+  ['phase', 'Selects one phase from a profile ArtifactRef.'],
+  ['compare', 'Compares two profile ArtifactRefs without starting a browser.'],
+];
+
+const LIVE_COMMANDS: readonly (readonly [LiveControlOperation | 'status', string, string])[] = [
+  [
+    'status',
+    'Live status',
+    'Reports the current project phase, revision, frame, and unfinished evaluation.',
+  ],
+  [
+    'reload',
+    'Reload live project',
+    'Replaces the project execution environment and invalidates its old identity.',
+  ],
+  ['stop', 'Stop live project', 'Destroys the persistent page and project execution environment.'],
+  ['eval', 'Evaluate live project', 'Evaluates through the project live inspection capability.'],
+  [
+    'camera/get',
+    'Get observation camera',
+    'Reads transient observation camera state from the actual App realm.',
+  ],
+  [
+    'camera/set',
+    'Set observation camera',
+    'Updates transient observation camera state in the actual App realm.',
+  ],
+  [
+    'find',
+    'Find scene entities',
+    'Finds names and revision-bound references in the current World.',
+  ],
+  [
+    'pick',
+    'Pick at a pixel',
+    'Reports the HDR sample and the frontmost surface (entity, mesh, material, world hit; transparent surfaces included) under one canvas pixel without changing the World.',
+  ],
+  ['camera/release', 'Release observation camera', 'Returns control to the game camera.'],
+  [
+    'focus',
+    'Focus observation camera',
+    'Focuses an exact name or revision-bound reference; ambiguous names fail without moving.',
+  ],
+  [
+    'verify',
+    'Verify live runtime',
+    'Validates the exact live execution and publishes strict runtime evidence; blocked checks fail.',
+  ],
+  ['capture', 'Capture live project', 'Captures the held Page after a confirmed submitted frame.'],
+  [
+    'look',
+    'Look at live project',
+    'Waits for the edited revision, captures fresh frames and flags a renderer error or a flat frame.',
+  ],
+];
+
+const LIVE_EXAMPLES: Partial<Record<LiveControlOperation, JsonValue>> = {
+  focus: { name: 'Player' },
+  pick: { x: 640, y: 360 },
+  eval: { revision: '<from dev status>', code: 'return simulation.execution.report()' },
+};
+
+function isPreviewManifest(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    typeof Reflect.get(value, 'schemaVersion') === 'string' &&
+    Reflect.get(value, 'identity') !== undefined &&
+    Array.isArray(Reflect.get(value, 'artifacts'))
+  );
+}
+
+async function runOfflinePreviewAnalysis(
+  projectRoot: string,
+  args: Record<string, unknown>,
+): Promise<CommandValue> {
+  const { analyzePreviewArtifacts } = await import('./offline-analysis.js');
+  const artifact =
+    typeof args.artifact === 'string' ? resolve(projectRoot, args.artifact) : undefined;
+  if (artifact === undefined)
+    return failCommand(
+      'tool-invalid-args',
+      '--artifact to point to a preview manifest or report',
+      'Pass the retained .forgeax/tool-runs/.../manifest.json or report.json path.',
+      {},
+    );
+  const failRead = (code: string, expected: string, hint: string, cause: unknown): CommandValue =>
+    failCommand(code, expected, hint, {
+      path: artifact,
+      reason: cause instanceof Error ? cause.message : String(cause),
+    });
+  let raw: string;
+  try {
+    raw = await readFile(artifact, 'utf8');
+  } catch (cause) {
+    return failRead(
+      'preview-artifact-read-failed',
+      'the preview artifact file to be readable',
+      'Pass a retained preview manifest or report path, then retry.',
+      cause,
+    );
+  }
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(raw) as unknown;
+  } catch (cause) {
+    return failRead(
+      'preview-artifact-invalid',
+      'the preview artifact file to contain JSON',
+      'Regenerate the preview artifacts and pass manifest.json or report.json.',
+      cause,
+    );
+  }
+  if (!isPreviewManifest(manifest)) {
+    const sibling = resolve(dirname(artifact), 'manifest.json');
+    try {
+      manifest = JSON.parse(await readFile(sibling, 'utf8')) as unknown;
+    } catch {
+      return failCommand(
+        'preview-artifact-manifest-missing',
+        'the artifact or its sibling manifest.json to contain a preview manifest',
+        'Pass the retained manifest.json from the same ToolRun directory.',
+        { artifact, manifest: sibling },
+      );
+    }
+  }
+  const analyzed = analyzePreviewArtifacts({ manifest: manifest as never });
+  return analyzed.ok ? { ok: true, value: analyzed.value } : { ok: false, error: analyzed.error };
+}
+
+async function runAssetPreview(
+  projectRoot: string,
+  args: Record<string, unknown>,
+  context: ToolExecutionContext,
+): Promise<CommandValue> {
+  const kind = typeof args.kind === 'string' ? args.kind : 'mesh';
+  if (kind === 'scene') {
+    const { runScenePreviewTool } = await import('./scene-preview.js');
+    return commandTerminal(await runScenePreviewTool(args, projectRoot));
+  }
+  const [nativePreview, catalog] = await Promise.all([
+    import('./native-preview.js'),
+    import('./preview-catalog.js'),
+  ]);
+  const owner = catalog.nativePreviewOwner(`asset.${kind}.preview`);
+  if (owner === undefined)
+    return failCommand(
+      'asset-preview-kind-unavailable',
+      'kind to select scene, material, mesh, texture, or vfx',
+      'Pass { kind, guid } and retry with one of the admitted preview owners.',
+      { kind },
+    );
+  return commandTerminal(
+    await nativePreview.runNativePreviewTool(
+      owner[2] as ToolContribution<unknown, unknown>,
+      { guid: args.guid },
+      {
+        signal: context.signal,
+        ...(context.snapshot === undefined ? {} : { snapshot: context.snapshot }),
+      },
+      projectRoot,
+      {
+        ...(args.backend === 'auto' || args.backend === 'hardware' || args.backend === 'software'
+          ? { backend: args.backend }
+          : {}),
+        ...(typeof args.headless === 'boolean' ? { headless: args.headless } : {}),
+        ...(typeof args.width === 'number' ? { width: args.width } : {}),
+        ...(typeof args.height === 'number' ? { height: args.height } : {}),
+        ...(typeof args.output === 'string' ? { output: args.output } : {}),
+      },
+    ),
+  );
+}
+
 export function createUnifiedCommandContributions(
   projectRoot = process.cwd(),
 ): readonly ToolContribution[] {
-  const project = (id: string, title: string, summary: string, method: ProjectCommand) =>
-    command(id, title, summary, async (args) =>
-      (await import('../commands.js'))[method](rootArgs(projectRoot, args)),
-    );
-
-  const live = (operation: LiveControlOperation | 'status', title: string, summary: string) =>
+  const live = ([operation, title, summary]: readonly [
+    LiveControlOperation | 'status',
+    string,
+    string,
+  ]) =>
     command(
       `dev.${operation.replaceAll('/', '.')}`,
       title,
       summary,
       async (args) => {
         const liveDev = await import('../live-dev.js');
-        if (operation === 'status')
-          return (await liveDev.liveDevStatus(projectRoot)) as CommandValue;
-        return (await liveDev.liveDevControl(projectRoot, operation, args)) as CommandValue;
+        return (
+          operation === 'status'
+            ? await liveDev.liveDevStatus(projectRoot)
+            : await liveDev.liveDevControl(projectRoot, operation, args)
+        ) as CommandValue;
       },
       'host',
       {
@@ -472,203 +688,10 @@ export function createUnifiedCommandContributions(
           'live-world-stale',
           'live-instance-changed',
         ],
-        ...(operation === 'status'
-          ? {}
-          : {
-              example:
-                operation === 'focus'
-                  ? { name: 'Player' }
-                  : operation === 'pick'
-                    ? { x: 640, y: 360 }
-                    : operation === 'eval'
-                      ? {
-                          revision: '<from dev status>',
-                          code: 'return simulation.execution.report()',
-                        }
-                      : {},
-            }),
+        ...(operation === 'status' ? {} : { example: LIVE_EXAMPLES[operation] ?? {} }),
       },
     );
-  const start = command(
-    'dev.start',
-    'Start live project',
-    'Starts one persistent DevKit owner and its controlled browser Page.',
-    async (args) =>
-      (await (
-        await import('../live-dev.js')
-      ).startLiveDev(projectRoot, {
-        ...(typeof args.headless === 'boolean' ? { headless: args.headless } : {}),
-        ...liveExecutionOptions(args),
-        ...(typeof args.rhiCapture === 'boolean' ? { rhiCapture: args.rhiCapture } : {}),
-      })) as CommandValue,
-    'host',
-  );
-  const offlinePreviewAnalysis = command(
-    'preview.analyze',
-    'Analyze preview artifacts',
-    'Validates artifact identity and required evidence without starting a browser.',
-    async (args) => {
-      const { analyzePreviewArtifacts } = await import('./offline-analysis.js');
-      const artifact =
-        typeof args.artifact === 'string' ? resolve(projectRoot, args.artifact) : undefined;
-      if (artifact === undefined) {
-        return failCommand(
-          'tool-invalid-args',
-          '--artifact to point to a preview manifest or report',
-          'Pass the retained .forgeax/tool-runs/.../manifest.json or report.json path.',
-          {},
-        );
-      }
-      const failure = (
-        code: string,
-        expected: string,
-        hint: string,
-        cause: unknown,
-      ): CommandValue =>
-        failCommand(code, expected, hint, {
-          path: artifact,
-          reason: cause instanceof Error ? cause.message : String(cause),
-        });
-      let raw: string;
-      try {
-        raw = await readFile(artifact, 'utf8');
-      } catch (cause) {
-        return failure(
-          'preview-artifact-read-failed',
-          'the preview artifact file to be readable',
-          'Pass a retained preview manifest or report path, then retry.',
-          cause,
-        );
-      }
-      let value: unknown;
-      try {
-        value = JSON.parse(raw) as unknown;
-      } catch (cause) {
-        return failure(
-          'preview-artifact-invalid',
-          'the preview artifact file to contain JSON',
-          'Regenerate the preview artifacts and pass manifest.json or report.json.',
-          cause,
-        );
-      }
-      const isManifest = (
-        candidate: unknown,
-      ): candidate is {
-        readonly schemaVersion: string;
-        readonly identity: unknown;
-        readonly artifacts: unknown;
-      } =>
-        candidate !== null &&
-        typeof candidate === 'object' &&
-        !Array.isArray(candidate) &&
-        typeof Reflect.get(candidate, 'schemaVersion') === 'string' &&
-        Reflect.get(candidate, 'identity') !== undefined &&
-        Array.isArray(Reflect.get(candidate, 'artifacts'));
-      let manifest: unknown = value;
-      // `report.json` is a convenient user-facing input. Its sibling
-      // manifest.json remains the identity authority consumed by the pure
-      // offline analyzer.
-      if (!isManifest(manifest)) {
-        const sibling = resolve(dirname(artifact), 'manifest.json');
-        try {
-          manifest = JSON.parse(await readFile(sibling, 'utf8')) as unknown;
-        } catch {
-          return failCommand(
-            'preview-artifact-manifest-missing',
-            'the artifact or its sibling manifest.json to contain a preview manifest',
-            'Pass the retained manifest.json from the same ToolRun directory.',
-            { artifact, manifest: sibling },
-          );
-        }
-      }
-      const analyzed = analyzePreviewArtifacts({ manifest: manifest as never });
-      return analyzed.ok
-        ? { ok: true, value: analyzed.value }
-        : { ok: false, error: analyzed.error };
-    },
-  );
-  const assetPreview = command(
-    'asset.preview',
-    'Preview an asset',
-    'Produces canonical GUID-based resource evidence through the owning preview plugin; --kind scene renders a SceneAsset through its authored camera without running the game.',
-    async (args, context) => {
-      const kind = typeof args.kind === 'string' ? args.kind : 'mesh';
-      if (kind === 'scene') {
-        const { runScenePreviewTool } = await import('./scene-preview.js');
-        return commandTerminal(await runScenePreviewTool(args, projectRoot));
-      }
-      const nativePreview = await import('./native-preview.js');
-      const catalog = await import('./preview-catalog.js');
-      const owner = catalog.nativePreviewOwner(`asset.${kind}.preview`);
-      if (owner === undefined) {
-        return failCommand(
-          'asset-preview-kind-unavailable',
-          'kind to select scene, material, mesh, texture, or vfx',
-          'Pass { kind, guid } and retry with one of the admitted preview owners.',
-          { kind },
-        );
-      }
-      const request = { guid: args.guid };
-      const terminal = await nativePreview.runNativePreviewTool(
-        owner[2] as ToolContribution<unknown, unknown>,
-        request,
-        {
-          signal: context.signal,
-          ...(context.snapshot === undefined ? {} : { snapshot: context.snapshot }),
-        },
-        projectRoot,
-        {
-          ...(args.backend === 'auto' || args.backend === 'hardware' || args.backend === 'software'
-            ? { backend: args.backend }
-            : {}),
-          ...(typeof args.headless === 'boolean' ? { headless: args.headless } : {}),
-          ...(typeof args.width === 'number' ? { width: args.width } : {}),
-          ...(typeof args.height === 'number' ? { height: args.height } : {}),
-          ...(typeof args.output === 'string' ? { output: args.output } : {}),
-        },
-      );
-      return commandTerminal(terminal);
-    },
-    'host',
-    { example: { kind: 'scene', guid: '<scene guid from asset list --type scene>' } },
-  );
-  const assetAtlas = command(
-    'asset.atlas',
-    'Build asset atlas',
-    'Builds a deterministic PNG atlas and sidecar through the Pack producer.',
-    async (args) => {
-      const input = typeof args.input === 'string' ? args.input : undefined;
-      const name = typeof args.name === 'string' ? args.name : undefined;
-      if (input === undefined || name === undefined) {
-        return {
-          ok: false as const,
-          error: {
-            code: 'tool-invalid-args',
-            expected: '--input <glob> and --name <prefix>',
-            hint: 'Pass the image glob and output prefix, then retry.',
-            detail: {},
-          },
-        };
-      }
-      const { runAtlasCommand } = await import('@forgeax/engine-pack/cli-asset');
-      const result = await runAtlasCommand(
-        {
-          input,
-          name,
-          ...(typeof args.output === 'string' ? { output: args.output } : {}),
-          ...(typeof args.maxAtlasSize === 'number' ? { maxAtlasSize: args.maxAtlasSize } : {}),
-        },
-        projectRoot,
-      );
-      return result.ok ? completeCommand({ root: projectRoot, ...result.value }) : result;
-    },
-    'build',
-    {
-      capabilities: ['asset-atlas-producer'],
-      errors: ['atlas-empty-input', 'atlas-size-exceeded', 'atlas-region-mismatch'],
-      example: { input: 'assets/frames/*.png', name: 'walk', output: 'dist/assets' },
-    },
-  );
+
   const rhi = ({ name, summary, inputSchema }: RhiDebugOperationDescriptor) =>
     command(
       name,
@@ -703,38 +726,7 @@ export function createUnifiedCommandContributions(
               ),
       },
     );
-  const profile = (
-    operation: 'capture' | 'summary' | 'frame' | 'phase' | 'compare',
-    summary: string,
-  ) =>
-    command(
-      `profile.${operation}`,
-      `Profile ${operation}`,
-      summary,
-      async (args) => {
-        if (operation === 'capture') {
-          const liveDev = await import('../live-dev.js');
-          return (await liveDev.liveDevControl(
-            projectRoot,
-            'profile/capture',
-            args,
-          )) as CommandValue;
-        }
-        const { runProfilerToolQuery } = await import('@forgeax/engine-profiler/cli');
-        // The ToolClient exposes the same JSON projection as the standalone CLI.
-        return JSON.parse(JSON.stringify(runProfilerToolQuery(operation, args))) as CommandValue;
-      },
-      operation === 'capture' ? 'host' : 'build',
-    );
-  const debugContributions = [
-    offlinePreviewAnalysis,
-    ...discoverRhiDebugOperations().map(rhi),
-    profile('capture', 'Captures one bounded CPU profile from a live App host.'),
-    profile('summary', 'Projects a profile ArtifactRef into an offline summary.'),
-    profile('frame', 'Selects one frame from a profile ArtifactRef.'),
-    profile('phase', 'Selects one phase from a profile ArtifactRef.'),
-    profile('compare', 'Compares two profile ArtifactRefs without starting a browser.'),
-  ];
+
   return [
     ...createOperationHistoryTools(projectRoot),
     ...modelingContributions(projectRoot),
@@ -744,12 +736,10 @@ export function createUnifiedCommandContributions(
         `project.${operation}`,
         `Project ${operation}`,
         'Read or register Node-visible project metadata without preparing a runtime.',
-        async (args) => {
-          const { projectCatalogueOperations } = await import('../project-catalogue-tools.js');
-          return projectCatalogueOperations[operation === 'import' ? 'register' : operation](
-            args.path,
-          );
-        },
+        async (args) =>
+          (await import('../known-projects.js')).projectCatalogueOperations[
+            operation === 'import' ? 'register' : operation
+          ](args.path),
         'host',
         { schema: commandSchemas[`project.${operation}`] },
       ),
@@ -762,10 +752,10 @@ export function createUnifiedCommandContributions(
         async (args) => {
           const backend = await import('../backend-process.js');
           const selectedRoot = rootArgs(projectRoot, args).root;
-          const hostPack = Reflect.get(args, 'hostPack');
           if (operation === 'start') {
             const startup = await readProjectStartupTimeoutMs(selectedRoot);
             if (!startup.ok) return startup;
+            const hostPack = Reflect.get(args, 'hostPack');
             return completeCommand(
               await backend.startDevKitBackend(selectedRoot, {
                 ...(typeof hostPack === 'string' ? { hostPack } : {}),
@@ -782,36 +772,10 @@ export function createUnifiedCommandContributions(
       ),
     ),
     ...createWorkspaceLiveTools(projectRoot),
-    project(
-      'project.new',
-      'Create project',
-      'Creates a project from an Engine template.',
-      'newCommand',
-    ),
-    project(
-      'project.init',
-      'Initialize project',
-      'Initializes the local project and its dependencies.',
-      'initCommand',
-    ),
-    project(
-      'project.check',
-      'Check project',
-      'Runs project diagnostics, dry-cooks authored material and particle-effect packs offline, and reports the supported HTML/CSS authoring profile without starting a live instance.',
-      'doctorCommand',
-    ),
-    project('project.test', 'Test project', 'Runs the project test gate.', 'testCommand'),
-    project(
-      'project.package',
-      'Package project',
-      'Packages the built project for delivery.',
-      'packageCommand',
-    ),
-    project(
-      'project.preview',
-      'Preview project',
-      'Serves the built project for inspection.',
-      'previewCommand',
+    ...PROJECT_COMMANDS.map(([id, title, summary, method]) =>
+      command(id, title, summary, async (args) =>
+        (await import('../commands.js'))[method](rootArgs(projectRoot, args)),
+      ),
     ),
     command(
       'project.view',
@@ -826,22 +790,16 @@ export function createUnifiedCommandContributions(
             'Install the complete Engine package and rerun forgeax project view.',
             {},
           );
-        const root = rootArgs(projectRoot, args).root;
-        const startup = await readProjectStartupTimeoutMs(root);
+        const selectedRoot = rootArgs(projectRoot, args).root;
+        const startup = await readProjectStartupTimeoutMs(selectedRoot);
         if (!startup.ok) return startup;
-        return (await import('../backend-process.js')).ensureDevKitView(root, {
+        return (await import('../backend-process.js')).ensureDevKitView(selectedRoot, {
           hostPack,
-          project: root,
+          project: selectedRoot,
           signal: context.signal,
           ...(startup.value === undefined ? {} : { startupTimeoutMs: startup.value }),
         });
       },
-    ),
-    project(
-      'project.capture',
-      'Capture project',
-      'Starts a temporary project and captures evidence.',
-      'browserCaptureCommand',
     ),
     command(
       'project.play',
@@ -865,60 +823,11 @@ export function createUnifiedCommandContributions(
         ],
       },
     ),
-    project(
-      'project.engine.status',
-      'Engine status',
-      'Reports the project Engine binding.',
-      'engineStatusCommand',
-    ),
-    project(
-      'project.engine.use-local',
-      'Use local Engine',
-      'Binds the project to a local Engine source.',
-      'engineUseLocalCommand',
-    ),
-    project(
-      'project.engine.unlink',
-      'Unlink Engine',
-      'Removes the local Engine binding.',
-      'engineUnlinkCommand',
-    ),
-    project(
-      'project.engine.check',
-      'Check Engine',
-      'Checks the project Engine binding.',
-      'engineDoctorCommand',
-    ),
-    project(
-      'project.skill.install',
-      'Install skills',
-      'Installs the project skill surface.',
-      'skillInstallCommand',
-    ),
-    project(
-      'project.skill.verify',
-      'Verify skills',
-      'Verifies the project skill surface.',
-      'skillVerifyCommand',
-    ),
-
     command<AssetAddOptions & Record<string, unknown>>(
       'asset.import',
       'Import asset',
       'Imports a source asset through the project asset authority.',
       async (args) => (await import('../assets.js')).assetAddCommand(rootArgs(projectRoot, args)),
-    ),
-    project(
-      'asset.guid',
-      'Derive asset guid',
-      'Prints the stable AssetGuid a Pack package id and sourceKey derive (UUIDv5), for example for material refs and effect renderer fields.',
-      'assetGuidCommand',
-    ),
-    project(
-      'asset.shader-check',
-      'Check shader',
-      'Checks authored shader sources.',
-      'shaderCheckCommand',
     ),
     command(
       'sdk.install',
@@ -927,24 +836,87 @@ export function createUnifiedCommandContributions(
       async (args) =>
         (await import('../sdk-install.js')).sdkInstallCommand(rootArgs(projectRoot, args)),
     ),
-    assetPreview,
-    assetAtlas,
-    ...debugContributions,
-    start,
-    live(
-      'status',
-      'Live status',
-      'Reports the current project phase, revision, frame, and unfinished evaluation.',
+    command(
+      'asset.preview',
+      'Preview an asset',
+      'Produces canonical GUID-based resource evidence through the owning preview plugin; --kind scene renders a SceneAsset through its authored camera without running the game.',
+      (args, context) => runAssetPreview(projectRoot, args, context),
+      'host',
+      { example: { kind: 'scene', guid: '<scene guid from asset list --type scene>' } },
     ),
-    live(
-      'reload',
-      'Reload live project',
-      'Replaces the project execution environment and invalidates its old identity.',
+    command(
+      'asset.atlas',
+      'Build asset atlas',
+      'Builds a deterministic PNG atlas and sidecar through the Pack producer.',
+      async (args) => {
+        const input = typeof args.input === 'string' ? args.input : undefined;
+        const name = typeof args.name === 'string' ? args.name : undefined;
+        if (input === undefined || name === undefined)
+          return failCommand(
+            'tool-invalid-args',
+            '--input <glob> and --name <prefix>',
+            'Pass the image glob and output prefix, then retry.',
+            {},
+          );
+        const { runAtlasCommand } = await import('@forgeax/engine-pack/cli-asset');
+        const result = await runAtlasCommand(
+          {
+            input,
+            name,
+            ...(typeof args.output === 'string' ? { output: args.output } : {}),
+            ...(typeof args.maxAtlasSize === 'number' ? { maxAtlasSize: args.maxAtlasSize } : {}),
+          },
+          projectRoot,
+        );
+        return result.ok ? completeCommand({ root: projectRoot, ...result.value }) : result;
+      },
+      'build',
+      {
+        capabilities: ['asset-atlas-producer'],
+        errors: ['atlas-empty-input', 'atlas-size-exceeded', 'atlas-region-mismatch'],
+        example: { input: 'assets/frames/*.png', name: 'walk', output: 'dist/assets' },
+      },
     ),
-    live(
-      'stop',
-      'Stop live project',
-      'Destroys the persistent page and project execution environment.',
+    command(
+      'preview.analyze',
+      'Analyze preview artifacts',
+      'Validates artifact identity and required evidence without starting a browser.',
+      (args) => runOfflinePreviewAnalysis(projectRoot, args),
+    ),
+    ...discoverRhiDebugOperations().map(rhi),
+    ...PROFILE_COMMANDS.map(([operation, summary]) =>
+      command(
+        `profile.${operation}`,
+        `Profile ${operation}`,
+        summary,
+        async (args) => {
+          if (operation === 'capture') {
+            const liveDev = await import('../live-dev.js');
+            return (await liveDev.liveDevControl(
+              projectRoot,
+              'profile/capture',
+              args,
+            )) as CommandValue;
+          }
+          const { runProfilerToolQuery } = await import('@forgeax/engine-profiler/cli');
+          return JSON.parse(JSON.stringify(runProfilerToolQuery(operation, args))) as CommandValue;
+        },
+        operation === 'capture' ? 'host' : 'build',
+      ),
+    ),
+    command(
+      'dev.start',
+      'Start live project',
+      'Starts one persistent DevKit owner and its controlled browser Page.',
+      async (args) =>
+        (await (
+          await import('../live-dev.js')
+        ).startLiveDev(projectRoot, {
+          ...(typeof args.headless === 'boolean' ? { headless: args.headless } : {}),
+          ...liveExecutionOptions(args),
+          ...(typeof args.rhiCapture === 'boolean' ? { rhiCapture: args.rhiCapture } : {}),
+        })) as CommandValue,
+      'host',
     ),
     command(
       'dev.pipelines.export',
@@ -968,51 +940,6 @@ export function createUnifiedCommandContributions(
       'host',
       { capabilities: ['live-instance', 'world-observation'] },
     ),
-    live(
-      'eval',
-      'Evaluate live project',
-      'Evaluates through the project live inspection capability.',
-    ),
-    live(
-      'camera/get',
-      'Get observation camera',
-      'Reads transient observation camera state from the actual App realm.',
-    ),
-    live(
-      'camera/set',
-      'Set observation camera',
-      'Updates transient observation camera state in the actual App realm.',
-    ),
-    live(
-      'find',
-      'Find scene entities',
-      'Finds names and revision-bound references in the current World.',
-    ),
-    live(
-      'pick',
-      'Pick at a pixel',
-      'Reports the HDR sample and the frontmost surface (entity, mesh, material, world hit; transparent surfaces included) under one canvas pixel without changing the World.',
-    ),
-    live('camera/release', 'Release observation camera', 'Returns control to the game camera.'),
-    live(
-      'focus',
-      'Focus observation camera',
-      'Focuses an exact name or revision-bound reference; ambiguous names fail without moving.',
-    ),
-    live(
-      'verify',
-      'Verify live runtime',
-      'Validates the exact live execution and publishes strict runtime evidence; blocked checks fail.',
-    ),
-    live(
-      'capture',
-      'Capture live project',
-      'Captures the held Page after a confirmed submitted frame.',
-    ),
-    live(
-      'look',
-      'Look at live project',
-      'Waits for the edited revision, captures fresh frames and flags a renderer error or a flat frame.',
-    ),
+    ...LIVE_COMMANDS.map(live),
   ] as readonly ToolContribution[];
 }

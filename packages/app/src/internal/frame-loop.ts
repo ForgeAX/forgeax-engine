@@ -1,6 +1,7 @@
-import type { World } from '@forgeax/engine-ecs';
+import { scheduleWorkNames, type World } from '@forgeax/engine-ecs';
 import type { Platform } from '@forgeax/engine-platform';
 import type { ProfileFrameToken, Profiler, RecorderSession } from '@forgeax/engine-profiler';
+import { createScheduleRunObserver, schedulePhaseCatalog } from '@forgeax/engine-profiler/schedule';
 import type {
   FrameReceipt,
   RenderError,
@@ -9,13 +10,10 @@ import type {
   RenderWorldLease,
 } from '@forgeax/engine-render';
 import { err, ok, type Result } from '@forgeax/engine-types';
-
-import type { AppErrorCode, AppErrorDetailFor } from '../errors';
 import { AppError } from '../errors';
 import type { ExecutionFrameInspection } from '../execution';
 import { APP_PHASE_CATALOG, type SceneAdmission } from '../types';
 import type { FramePacer } from './frame-pacer';
-import { appSchedulePhaseCatalog, observeAppScheduleRuns } from './profiled-schedule-runs';
 
 /** Delta given to the first tick after start()/resume() when its measured interval is ~0. */
 const NOMINAL_FRAME_SECONDS = 1 / 60;
@@ -73,6 +71,16 @@ export interface FrameLoopHandle {
   releaseSource(): void;
 }
 
+function safeProfilerOp(
+  session: RecorderSession | undefined,
+  op: 'endFrame' | 'endPhase' | 'finish',
+): void {
+  if (session === undefined) return;
+  try {
+    session[op]();
+  } catch {}
+}
+
 function beginFrame(session: RecorderSession | undefined): ProfileFrameToken | undefined {
   if (session === undefined) return undefined;
   try {
@@ -92,89 +100,35 @@ function beginPhase(session: RecorderSession | undefined, phase: string): boolea
   }
 }
 
-function endPhase(session: RecorderSession | undefined): void {
-  if (session === undefined) return;
-  try {
-    session.endPhase();
-  } catch {
-    // Profiler failures never alter the host loop.
-  }
-}
-
-function endFrame(session: RecorderSession | undefined): void {
-  if (session === undefined) return;
-  try {
-    session.endFrame();
-  } catch {
-    // Profiler failures never alter the host loop.
-  }
-}
-
-function finishProfilerCapture(profiler: Profiler | undefined): void {
-  const session = profiler?.activeSession();
-  if (session === undefined) return;
-  try {
-    session.finish();
-  } catch {
-    // Profiler failures never alter the host stop transition.
-  }
-}
-
-function makeAppError<C extends AppErrorCode>(
-  code: C,
-  expected: string,
-  hint: string,
-  detail: AppErrorDetailFor<C>,
-): AppError {
-  return new AppError({ code, expected, hint, detail }) as AppError;
-}
-
 function makeWorldUpdateError(cause: unknown): AppError {
-  return makeAppError(
-    'app-system-update-failed',
-    'world.update(deltaSeconds) completes successfully',
-    'check detail.cause for the original structured ECS error',
-    { cause },
+  return new AppError({
+    code: 'app-system-update-failed',
+    expected: 'world.update(deltaSeconds) completes successfully',
+    hint: 'check detail.cause for the original structured ECS error',
+    detail: { cause },
+  });
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { then?: unknown }).then === 'function'
   );
 }
+
+const isNonNegInt = (v: unknown): boolean => Number.isSafeInteger(v) && (v as number) >= 0;
 
 function isFrameReceipt(value: unknown): value is FrameReceipt {
   if (value === null || typeof value !== 'object') return false;
-  const candidate = value as {
-    readonly frameId?: unknown;
-    readonly deviceGeneration?: unknown;
-    readonly backendId?: unknown;
-    readonly graphGeneration?: unknown;
-    readonly completed?: unknown;
-  };
-  if (!Number.isSafeInteger(candidate.frameId) || (candidate.frameId as number) < 0) return false;
-  if (
-    !Number.isSafeInteger(candidate.deviceGeneration) ||
-    (candidate.deviceGeneration as number) < 0
-  )
-    return false;
-  if (candidate.backendId !== undefined && typeof candidate.backendId !== 'string') return false;
-  if (
-    candidate.graphGeneration !== undefined &&
-    (!Number.isSafeInteger(candidate.graphGeneration) || (candidate.graphGeneration as number) < 0)
-  )
-    return false;
-  const completion = candidate.completed;
+  const c = value as Record<string, unknown>;
   return (
-    (typeof completion === 'object' || typeof completion === 'function') &&
-    completion !== null &&
-    typeof (completion as { then?: unknown }).then === 'function'
+    isNonNegInt(c.frameId) &&
+    isNonNegInt(c.deviceGeneration) &&
+    (c.backendId === undefined || typeof c.backendId === 'string') &&
+    (c.graphGeneration === undefined || isNonNegInt(c.graphGeneration)) &&
+    isThenable(c.completed)
   );
-}
-
-function fireWorldUpdateResult(
-  result: ReturnType<World['update']>,
-  fireError: ((e: AppError | RenderError) => void) | undefined,
-): boolean {
-  if (!result.ok && fireError !== undefined) {
-    fireError(makeWorldUpdateError(result.error));
-  }
-  return result.ok;
 }
 
 export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
@@ -182,7 +136,7 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
   const phaseCatalogRegistration = opts.profiler?.registerPhaseCatalog(
     'app',
     APP_PHASE_CATALOG,
-    () => appSchedulePhaseCatalog([world]),
+    () => schedulePhaseCatalog(scheduleWorkNames(world), world.scheduleData()),
   );
   let releasePhaseCatalog =
     phaseCatalogRegistration?.ok === true ? phaseCatalogRegistration.value : undefined;
@@ -373,11 +327,7 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
       return true;
     };
     const completion = receipt.completed;
-    if (
-      completion === null ||
-      (typeof completion !== 'object' && typeof completion !== 'function') ||
-      typeof (completion as { then?: unknown }).then !== 'function'
-    ) {
+    if (!isThenable(completion)) {
       reportReceiptError(
         fireError,
         makeWorldUpdateError(new Error('renderer returned an invalid completion Promise')),
@@ -386,20 +336,17 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
       return;
     }
     try {
-      (completion as PromiseLike<unknown>).then(
+      completion.then(
         (result: unknown) => {
           let completed = false;
-          if (result !== null && typeof result === 'object' && 'ok' in result) {
-            if ((result as { ok?: unknown }).ok === false && 'error' in result) {
-              reportReceiptError(fireError, (result as { error: RenderError }).error);
-            } else if ((result as { ok?: unknown }).ok === true) {
-              completed = notifyCompleted();
-            } else {
-              reportReceiptError(
-                fireError,
-                makeWorldUpdateError(new Error('renderer returned an invalid completion Result')),
-              );
-            }
+          const r =
+            result !== null && typeof result === 'object'
+              ? (result as Record<string, unknown>)
+              : undefined;
+          if (r?.ok === false && 'error' in r) {
+            reportReceiptError(fireError, r.error as RenderError);
+          } else if (r?.ok === true) {
+            completed = notifyCompleted();
           } else {
             reportReceiptError(
               fireError,
@@ -458,7 +405,7 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
     try {
       return action();
     } finally {
-      if (opened) endPhase(session);
+      if (opened) safeProfilerOp(session, 'endPhase');
     }
   }
 
@@ -522,12 +469,12 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
         const releaseObserver =
           profileFrame === undefined || session?.detail !== 'nested'
             ? undefined
-            : observeAppScheduleRuns(world, session);
+            : world.observeScheduleRuns(createScheduleRunObserver('app', session));
         try {
           opts.beforeUpdate?.(render);
-          if (fireWorldUpdateResult(world.update(deltaSeconds), reportError)) {
-            primaryUpdated = true;
-          }
+          const updated = world.update(deltaSeconds);
+          if (updated.ok) primaryUpdated = true;
+          else reportError(makeWorldUpdateError(updated.error));
         } catch (cause: unknown) {
           reportError(makeWorldUpdateError(cause));
         } finally {
@@ -601,7 +548,7 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
         }
       });
     });
-    endFrame(session);
+    safeProfilerOp(session, 'endFrame');
     try {
       if (render) opts.debugRhi?.onFrameEnd();
     } catch {
@@ -681,25 +628,31 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
     runFrame();
   }
 
-  function releaseProfiler(): void {
-    finishProfilerCapture(opts.profiler);
+  const stateErr = (
+    code: 'app-not-started' | 'app-already-running',
+    expected: string,
+    hint: string,
+  ): Result<never, AppError> => err(new AppError({ code, expected, hint, detail: {} }));
+
+  function stopLoop(): Result<void, AppError> {
+    setState('stopped');
+    const cancelled = cancelFrame();
+    if (opts.retainSourceOnStop?.() !== true) releaseAttachments();
+    safeProfilerOp(opts.profiler?.activeSession(), 'finish');
     releasePhaseCatalog?.();
     releasePhaseCatalog = undefined;
+    return cancelled;
   }
 
   return {
     drainFrameReceipts,
     suspendScheduling(): Result<() => Result<void, AppError>, AppError> {
-      if (state !== 'running' || schedulingSuspension !== undefined) {
-        return err(
-          makeAppError(
-            'app-not-started',
-            'the running frame loop has no active scheduling suspension',
-            'capture only an active App and finish its current snapshot first',
-            {},
-          ),
+      if (state !== 'running' || schedulingSuspension !== undefined)
+        return stateErr(
+          'app-not-started',
+          'the running frame loop has no active scheduling suspension',
+          'capture only an active App and finish its current snapshot first',
         );
-      }
       let suspendedAt: number;
       try {
         suspendedAt = now();
@@ -742,39 +695,31 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
             : render && pendingReceipts >= maxFramesInFlight
               ? 'credit'
               : undefined;
-      if (reason !== undefined) {
+      if (reason !== undefined)
         return err(
-          makeAppError(
-            'app-frame-step-invalid',
-            'state is "paused", deltaSeconds is finite and non-negative, and a frame receipt credit is available',
-            'pause the App, pass a finite non-negative delta, and retry after an in-flight receipt settles',
-            { state, deltaSeconds, reason },
-          ),
+          new AppError({
+            code: 'app-frame-step-invalid',
+            expected:
+              'state is "paused", deltaSeconds is finite and non-negative, and a frame receipt credit is available',
+            hint: 'pause the App, pass a finite non-negative delta, and retry after an in-flight receipt settles',
+            detail: { state, deltaSeconds, reason },
+          }),
         );
-      }
       return runFrame(deltaSeconds, render);
     },
     start(): Result<void, AppError> {
-      if (state === 'running') {
-        return err(
-          makeAppError(
-            'app-already-running',
-            'state must be "idle" or "paused" to start',
-            'audit start() call sites; the App is already running',
-            {},
-          ),
+      if (state === 'running')
+        return stateErr(
+          'app-already-running',
+          'state must be "idle" or "paused" to start',
+          'audit start() call sites; the App is already running',
         );
-      }
-      if (state === 'stopped') {
-        return err(
-          makeAppError(
-            'app-not-started',
-            'frame-loop is in terminal "stopped" state',
-            'create a new App via createApp({...}); the existing handle is dead',
-            {},
-          ),
+      if (state === 'stopped')
+        return stateErr(
+          'app-not-started',
+          'frame-loop is in terminal "stopped" state',
+          'create a new App via createApp({...}); the existing handle is dead',
         );
-      }
       const wasPaused = state === 'paused';
       try {
         lastTimestamp = now();
@@ -792,60 +737,40 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
     },
 
     stop(): Result<void, AppError> {
-      if (state === 'idle') {
-        return err(
-          makeAppError(
-            'app-not-started',
-            'state must be "running" to stop',
-            'call start() before stop(); idle handles cannot stop',
-            {},
-          ),
+      if (state === 'idle')
+        return stateErr(
+          'app-not-started',
+          'state must be "running" to stop',
+          'call start() before stop(); idle handles cannot stop',
         );
-      }
-      if (state === 'stopped') {
-        return err(
-          makeAppError(
-            'app-not-started',
-            'frame-loop is in terminal "stopped" state',
-            'discard this handle and create a new App',
-            {},
-          ),
+      if (state === 'stopped')
+        return stateErr(
+          'app-not-started',
+          'frame-loop is in terminal "stopped" state',
+          'discard this handle and create a new App',
         );
-      }
-      setState('stopped');
-      const cancelled = cancelFrame();
-      if (opts.retainSourceOnStop?.() !== true) releaseAttachments();
-      releaseProfiler();
-      return cancelled;
+      return stopLoop();
     },
 
     pause(): Result<void, AppError> {
       if (state === 'paused') return ok(undefined);
-      if (state !== 'running') {
-        return err(
-          makeAppError(
-            'app-not-started',
-            'state must be "running" or "paused" to pause',
-            'call start() first; idle handles cannot pause',
-            {},
-          ),
+      if (state !== 'running')
+        return stateErr(
+          'app-not-started',
+          'state must be "running" or "paused" to pause',
+          'call start() first; idle handles cannot pause',
         );
-      }
       setState('paused');
       return cancelFrame();
     },
 
     resume(): Result<void, AppError> {
-      if (state === 'idle' || state === 'stopped') {
-        return err(
-          makeAppError(
-            'app-not-started',
-            'state must be "paused" to resume',
-            'call start() first to leave idle; resume() expects an active handle',
-            {},
-          ),
+      if (state === 'idle' || state === 'stopped')
+        return stateErr(
+          'app-not-started',
+          'state must be "paused" to resume',
+          'call start() first to leave idle; resume() expects an active handle',
         );
-      }
       if (state === 'running') return ok(undefined);
       try {
         lastTimestamp = now();
@@ -861,17 +786,10 @@ export function createFrameLoop(opts: FrameLoopOptions): FrameLoopHandle {
       return scheduled;
     },
 
-    getState(): FrameState {
-      return state;
-    },
-
+    getState: () => state,
     inspect,
-
     setStopped(): void {
-      setState('stopped');
-      const cancelled = cancelFrame();
-      if (opts.retainSourceOnStop?.() !== true) releaseAttachments();
-      releaseProfiler();
+      const cancelled = stopLoop();
       if (!cancelled.ok) opts.onError?.(cancelled.error);
     },
   };

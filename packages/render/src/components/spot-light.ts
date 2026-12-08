@@ -155,4 +155,12 @@ export const SpotLight = defineComponent('SpotLight', {
   // Optional shared TextureAsset identity; absent keeps the normal spot path.
   // Publication and residency remain owned by the asset and GPU resource owners.
   projector: { type: 'asset<texture>', simulationTransient: true },
+  /**
+   * Radius in metres of the emitting sphere seen in reflections (Unreal
+   * `SourceRadius`); specular only, see `PointLight.sourceRadius`. 0 is a
+   * point source.
+   */
+  sourceRadius: { type: 'f32', default: 0 },
+  /** Length in metres of a tube source along `direction` (Unreal `SourceLength`); specular only. */
+  sourceLength: { type: 'f32', default: 0 },
 });

@@ -56,10 +56,10 @@ export interface DerivedRangeAllocationTrace {
   bindingRebuilds: number;
 }
 
-let allocationTrace: DerivedRangeAllocationTrace | undefined;
+const isNonNegInt = (n: number): boolean => Number.isSafeInteger(n) && n >= 0;
 
-export function beginDerivedRangeAllocationTrace(): void {
-  allocationTrace = {
+function emptyAllocationTrace(): DerivedRangeAllocationTrace {
+  return {
     subarrayCalls: 0,
     shapeAllocations: 0,
     closureAllocations: 0,
@@ -71,21 +71,16 @@ export function beginDerivedRangeAllocationTrace(): void {
   };
 }
 
+let allocationTrace: DerivedRangeAllocationTrace | undefined;
+
+export function beginDerivedRangeAllocationTrace(): void {
+  allocationTrace = emptyAllocationTrace();
+}
+
 export function endDerivedRangeAllocationTrace(): DerivedRangeAllocationTrace {
   const trace = allocationTrace;
   allocationTrace = undefined;
-  return (
-    trace ?? {
-      subarrayCalls: 0,
-      shapeAllocations: 0,
-      closureAllocations: 0,
-      columnWindowAllocations: 0,
-      rowFacadeAllocations: 0,
-      proxyAllocations: 0,
-      rangeCacheAllocations: 0,
-      bindingRebuilds: 0,
-    }
-  );
+  return trace ?? emptyAllocationTrace();
 }
 
 function countAllocation(name: keyof DerivedRangeAllocationTrace): void {
@@ -222,14 +217,10 @@ export function createDerivedRangeWriter<R extends Component, C extends Componen
     syncTables();
     const binding = bindings[index];
     return binding !== undefined &&
-      Number.isSafeInteger(index) &&
-      index >= 0 &&
-      Number.isSafeInteger(base) &&
-      base >= 0 &&
-      Number.isSafeInteger(start) &&
-      start >= 0 &&
-      Number.isSafeInteger(count) &&
-      count >= 0 &&
+      isNonNegInt(index) &&
+      isNonNegInt(base) &&
+      isNonNegInt(start) &&
+      isNonNegInt(count) &&
       base + start + count <= binding.rowCapacity &&
       binding.table.storage.has(outputId)
       ? binding

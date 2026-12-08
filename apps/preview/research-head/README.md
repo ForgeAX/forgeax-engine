@@ -1,0 +1,9 @@
+# Infinite, 3D Head Scan
+
+Lee Perry-Smith / Triplegangers. [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). The original license accompanies the unchanged GLB. The albedo and tangent normal were resized to 1024 square, vertically flipped to match the Three.js example and stored as lossless PNG. Scene scale, lights and material are specific to this study. [Original files at three.js r180](https://github.com/mrdoob/three.js/tree/0af9729d0c143a86a1d725d6e2c3ad83301f3f34/examples/models/gltf/LeePerrySmith)
+
+The pinned asset repository owns the mesh, textures and license under `forgeax-engine-assets/threejs/lee-perry-smith/`. Run `git submodule update --init forgeax-engine-assets` and `pnpm --dir apps/preview dev:shading-models`, then open `/?shadingModel=head-profile&distance=near&lights=side`. The studio cooks the mesh and both maps from [the study Pack](../assets/head-study.pack.ts). Other studio materials can run with the Engine sources alone.
+
+Run `pnpm --dir apps/preview dev:skin-study` for the close-up comparison. The selector switches Default Lit, Preintegrated Skin, zero scattering and Subsurface Profile on the same scan. Side and rim lighting use white directional lights. To repeat pixel acceptance against the running studio, run `node apps/preview/scripts/check-preintegrated-skin.mjs http://localhost:5173` from the Engine root. An optional second argument saves the original PNGs to an external directory.
+
+For a direct Profile / Preintegrated comparison, open `/?shadingModel=head-profile&distance=portrait&lights=shadow-band` and switch models. The off-camera flag casts a narrow shadow across the forehead. Append `&blocker=off` to capture the same lighting without the flag. The pixel check compares how much red each material loses under the flag relative to its own unblocked frame.

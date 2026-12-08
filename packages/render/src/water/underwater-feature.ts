@@ -16,6 +16,7 @@ import {
 import type { WaterSystem, WaterViewState } from '@forgeax/engine-water';
 import { WATER_SYSTEM_RESOURCE, waterBodyOwnerKey } from '@forgeax/engine-water';
 import { type RenderError, RenderFeatureStageFailedError } from '../errors/render';
+import { COPY_PROGRAM, COPY_SOURCE } from '../features/material-scene-copy';
 import type {
   RenderFeaturePlan,
   RenderFeaturePlanContext,
@@ -42,19 +43,6 @@ import {
 import type { WaterRenderView } from './view-projection';
 
 export const WATER_UNDERWATER_FEATURE_IDENTITY = 'water-underwater-post-process';
-const STOCK_UNDERWATER_PROGRAM = 'forgeax_material::water_underwater';
-const COPY_PROGRAM = 'forgeax.water-underwater-scene-copy';
-const COPY_SOURCE = /* wgsl */ `
-struct Output { @builtin(position) position: vec4<f32> };
-@group(1) @binding(0) var scene: texture_2d<f32>;
-@group(1) @binding(1) var sceneSampler: sampler;
-@vertex fn vs_main(@builtin(vertex_index) index: u32) -> Output {
-  let xy = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
-  return Output(vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0));
-}
-@fragment fn fs_main(input: Output) -> @location(0) vec4<f32> {
-  return textureLoad(scene, vec2<i32>(input.position.xy), 0);
-}`;
 
 type UnderwaterProgramInputs = Readonly<{
   entryPoints: ReturnType<typeof waterMaterialEntryPointReferences>;
@@ -66,7 +54,6 @@ interface UnderwaterMaterialFrame {
   readonly handle: number;
   readonly revision: number;
   readonly shader: string;
-  readonly depthTarget: 'depth' | typeof POST_PROCESS_OUTPUT_DEPTH;
   readonly sourceAssets: MaterialSourceReferences;
   readonly selection: Float32Array;
   readonly state: WaterViewState;
@@ -83,7 +70,6 @@ interface AcceptedUnderwaterMaterial {
   readonly source: MaterialSourceSnapshot;
   readonly references: MaterialSourceReferences;
   readonly shader: string;
-  readonly depthTarget: 'depth' | typeof POST_PROCESS_OUTPUT_DEPTH;
   readonly views: Set<string>;
   readonly waterProgramInputs?: UnderwaterProgramInputs;
 }
@@ -273,7 +259,11 @@ function extractUnderwater(
               registry,
               context.materialContext,
             )?.find((entry) => entry.pass === pass.name);
-            if (program === undefined || !isCurrentOutputPostProcessAbi(program.abi))
+            if (
+              program === undefined ||
+              !isCurrentOutputPostProcessAbi(program.abi) ||
+              program.abi.sceneDepth !== 'before-pass'
+            )
               throw failure('a cooked reflected fullscreen PostProcess ABI', {
                 reason: 'post-process-abi-unavailable',
               });
@@ -313,10 +303,6 @@ function extractUnderwater(
                 references: materialSourceReferences(source),
                 views: previous?.views ?? new Set<string>(),
                 shader: program.specializationKey,
-                depthTarget:
-                  pass.program?.module === STOCK_UNDERWATER_PROGRAM
-                    ? 'depth'
-                    : POST_PROCESS_OUTPUT_DEPTH,
                 ...(checkedInputs === undefined || checkedPoints === undefined
                   ? {}
                   : {
@@ -408,7 +394,6 @@ function extractUnderwater(
           handle: accepted.source.root,
           revision: accepted.source.revision,
           shader: accepted.shader,
-          depthTarget: accepted.depthTarget,
           sourceAssets: accepted.references,
           selection: new Float32Array([
             positionY + checkedState.immersionDepthM,
@@ -510,7 +495,7 @@ export function createWaterUnderwaterFeature(): RenderFeature<UnderwaterFeatureF
         }
         const view = context.views.find((entry) => entry.identity === material.view);
         const color = view?.targets.find((target) => target.name === 'color');
-        const depth = view?.targets.find((target) => target.name === material.depthTarget);
+        const depth = view?.targets.find((target) => target.name === POST_PROCESS_OUTPUT_DEPTH);
         const width = view?.frame.extent?.outputWidth ?? view?.frame.width;
         const height = view?.frame.extent?.outputHeight ?? view?.frame.height;
         if (

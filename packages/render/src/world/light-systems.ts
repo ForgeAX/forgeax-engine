@@ -1,7 +1,5 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { defineSystem } from '@forgeax/engine-ecs';
 import { DirectionalLight } from '../components/directional-light';
-
 import {
   RenderCascadeFitOrder,
   RenderRecordCommitOrder,
@@ -35,12 +33,17 @@ import {
   renderSubmission,
 } from './render-world';
 import { RenderLightInput } from './scene-systems';
-
-import { readViewField, requireViewField } from './view-field';
 import {
-  ownerOf,
+  addSimpleSystem,
+  addViewEachSystem,
+  readViewField,
+  requireViewField,
+  requireViewState,
+} from './view-field';
+import {
   RENDER_SHADOW_DISCARD_SYSTEM,
   registerViewCommit,
+  requireViewOwner,
   type ViewSettlementOwner,
 } from './view-settlement';
 
@@ -111,168 +114,119 @@ function discardShadow({ frameState }: ViewSettlementOwner): void {
  */
 export function registerLightSystems(world: World): void {
   const owner = renderLightsOf(world);
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderExtract, {
     name: RENDER_LIGHTS_SYSTEM,
-    queries: [],
     after: [RenderSceneOrder],
-    fn: (world) => {
-      const roster = world.getResource(RenderLightInput).roster;
+    fn: (w) => {
+      const roster = w.getResource(RenderLightInput).roster;
       if (roster !== undefined) owner.adopt(roster);
     },
   });
-  world.addSystem(RenderExtract, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    commands: 'none',
+  const shadowViews = addSimpleSystem(world, RenderPrepare, {
     name: RENDER_SHADOW_VIEWS_SYSTEM,
     queries: [
       { read: [RenderLight], changed: [RenderLight] },
       { read: [RenderPointShadow], changed: [RenderPointShadow] },
     ],
-    // RenderPrepare follows RenderExtract, so `render-lights` adopted this frame's roster.
-    fn: (_world, [lights, shadows]) => owner.fitShadowViews(lights, shadows),
+    fn: (_w, [lights, shadows]) => owner.fitShadowViews(lights, shadows),
   });
-  world.addSystem(RenderPrepare, systemToken2).unwrap();
-  const systemToken3 = defineSystem({
-    sets: [RenderCascadeFitOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderPrepare, {
+    set: RenderCascadeFitOrder,
     name: RENDER_CASCADE_FIT_SYSTEM,
-    queries: [
-      {
-        read: [RenderView, ViewCamera],
-        optional: [ViewCascadeFit, ViewCascadeHistory],
-      },
-    ],
-    // Each fit's lights carry the point face and spot views refitted first.
-    after: [systemToken2],
-    fn: (world, [views]) => {
+    queries: [{ read: [RenderView, ViewCamera], optional: [ViewCascadeFit, ViewCascadeHistory] }],
+    ...(shadowViews ? { after: [shadowViews] } : {}),
+    fn: (w, [views]) => {
       const roster = owner.roster;
       const normalBias =
         roster.normalBias ?? (DirectionalLight.fields.normalBias.default as number);
-      // Fitting and retiring spawn or despawn cascade view entities, which
-      // invalidates the view query: the iteration only reads, the
-      // structural work follows it.
       const retired: ViewRecord[] = [];
       const fits: { record: ViewRecord; fit: CascadeFit }[] = [];
       const unfitted: EntityHandle[] = [];
-
       views.forEach((row) => {
         const entity = row.entity;
-
-        const fit = readViewField(world, entity, ViewCascadeFit, 'fit');
-        const record =
-          fit === undefined ? undefined : world.resolveUniqueRef<ViewRecord>(fit).unwrap();
-        const history = readViewField(world, entity, ViewCascadeHistory, 'history');
-        if (!requireViewField(world, entity, RenderView, 'enabled')) {
+        const fit = readViewField(w, entity, ViewCascadeFit, 'fit');
+        const record = fit === undefined ? undefined : w.resolveUniqueRef<ViewRecord>(fit).unwrap();
+        const history = readViewField(w, entity, ViewCascadeHistory, 'history');
+        if (!requireViewField(w, entity, RenderView, 'enabled')) {
           if (record !== undefined) retired.push(record);
           if (history !== undefined)
-            world.resolveUniqueRef<CascadeHistory>(history).unwrap().lightViewProj = undefined;
+            w.resolveUniqueRef<CascadeHistory>(history).unwrap().lightViewProj = undefined;
           return;
         }
-        // The shared capture view records only captures, against fresh cascades.
         const fresh =
-          requireViewField(world, entity, RenderView, 'primary') &&
-          requireViewField(world, entity, RenderView, 'capture');
+          requireViewField(w, entity, RenderView, 'primary') &&
+          requireViewField(w, entity, RenderView, 'capture');
         if (fresh && history !== undefined)
-          world.resolveUniqueRef<CascadeHistory>(history).unwrap().lightViewProj = undefined;
+          w.resolveUniqueRef<CascadeHistory>(history).unwrap().lightViewProj = undefined;
         if (record === undefined || history === undefined) {
           unfitted.push(entity);
           return;
         }
-        const camera = world
-          .resolveUniqueRef<ViewCameraState>(requireViewField(world, entity, ViewCamera, 'state'))
-          .unwrap().camera;
         fits.push({
           record,
           fit: {
-            camera,
+            camera: requireViewState<ViewCameraState>(w, entity, ViewCamera).camera,
             retained: fresh
               ? undefined
-              : world.resolveUniqueRef<CascadeHistory>(history).unwrap().lightViewProj,
+              : w.resolveUniqueRef<CascadeHistory>(history).unwrap().lightViewProj,
             normalBias,
           },
         });
       });
       for (const record of retired) owner.retireFit(record);
       for (const { record, fit } of fits) owner.fitView(record, roster, fit);
-      // A view's first fit attaches its components after the iteration.
       for (const entity of unfitted) {
         const record = createViewRecord(entity);
-        world
-          .addComponent(entity, {
-            component: ViewCascadeFit,
-            data: { fit: world.allocUniqueRef('ViewCascadeFit', record) },
-          })
-          .unwrap();
-        const history: CascadeHistory = { lightViewProj: undefined };
-        world
-          .addComponent(entity, {
-            component: ViewCascadeHistory,
-            data: { history: world.allocUniqueRef('CascadeHistory', history) },
-          })
-          .unwrap();
-        const state = world
-          .resolveUniqueRef<ViewCameraState>(requireViewField(world, entity, ViewCamera, 'state'))
-          .unwrap();
-        owner.fitView(record, roster, { camera: state.camera, normalBias });
+        w.addComponent(entity, {
+          component: ViewCascadeFit,
+          data: { fit: w.allocUniqueRef('ViewCascadeFit', record) },
+        }).unwrap();
+        w.addComponent(entity, {
+          component: ViewCascadeHistory,
+          data: { history: w.allocUniqueRef('CascadeHistory', { lightViewProj: undefined }) },
+        }).unwrap();
+        owner.fitView(record, roster, {
+          camera: requireViewState<ViewCameraState>(w, entity, ViewCamera).camera,
+          normalBias,
+        });
       }
     },
   });
-  world.addSystem(RenderPrepare, systemToken3).unwrap();
-  const systemToken4 = defineSystem({
-    commands: 'none',
+  addViewEachSystem(world, RenderCommit, {
     name: RENDER_CASCADE_HISTORY_SYSTEM,
-    queries: [
-      {
-        read: [RenderView, ViewSubmission, ViewCascadeFit, ViewCascadeHistory],
-        optional: [ViewRecorder],
-      },
-    ],
-    // Only an accepted scene submission of this frame rasterized the fitted
-    // cascades; a rejected, held or stale view keeps its history.
-    fn: (world, [views]) => {
-      const frame = renderSubmission(world).frame;
-
-      views.forEach((row) => {
-        const entity = row.entity;
-
-        if (
-          requireViewField(world, entity, RenderView, 'primary') &&
-          requireViewField(world, entity, RenderView, 'capture')
+    read: [RenderView, ViewSubmission, ViewCascadeFit, ViewCascadeHistory],
+    optional: [ViewRecorder],
+    each: (w, entity) => {
+      if (
+        requireViewField(w, entity, RenderView, 'primary') &&
+        requireViewField(w, entity, RenderView, 'capture')
+      )
+        return;
+      if (
+        !requireViewField(w, entity, ViewSubmission, 'accepted') ||
+        requireViewField(w, entity, ViewSubmission, 'attempt') !== renderSubmission(w).frame ||
+        !requireViewField(w, entity, ViewSubmission, 'scene')
+      )
+        return;
+      const recorder = readViewField(w, entity, ViewRecorder, 'state');
+      if (
+        !requireViewField(w, entity, RenderView, 'primary') &&
+        recorder !== undefined &&
+        !w.resolveUniqueRef<ViewHistory>(recorder).unwrap().rendered
+      )
+        return;
+      const record = w
+        .resolveUniqueRef<ViewRecord>(requireViewField(w, entity, ViewCascadeFit, 'fit'))
+        .unwrap();
+      w
+        .resolveUniqueRef<CascadeHistory>(
+          requireViewField(w, entity, ViewCascadeHistory, 'history'),
         )
-          return;
-
-        if (
-          !requireViewField(world, entity, ViewSubmission, 'accepted') ||
-          requireViewField(world, entity, ViewSubmission, 'attempt') !== frame ||
-          !requireViewField(world, entity, ViewSubmission, 'scene')
-        )
-          return;
-        const recorder = readViewField(world, entity, ViewRecorder, 'state');
-        if (
-          !requireViewField(world, entity, RenderView, 'primary') &&
-          recorder !== undefined &&
-          !world.resolveUniqueRef<ViewHistory>(recorder).unwrap().rendered
-        )
-          return;
-        const record = world
-          .resolveUniqueRef<ViewRecord>(requireViewField(world, entity, ViewCascadeFit, 'fit'))
-          .unwrap();
-        world
-          .resolveUniqueRef<CascadeHistory>(
-            requireViewField(world, entity, ViewCascadeHistory, 'history'),
-          )
-          .unwrap().lightViewProj = record.cascades?.lightViewProj;
-      });
+        .unwrap().lightViewProj = record.cascades?.lightViewProj;
     },
   });
-  world.addSystem(RenderCommit, systemToken4).unwrap();
 }
 
-/**
- * Register the shadow commit and discard systems on every Render World: any
- * recording view stages a shadow candidate, not only the scene owner's.
- */
 export function registerShadowSettlement(world: World): void {
   registerViewCommit(
     world,
@@ -281,16 +235,9 @@ export function registerShadowSettlement(world: World): void {
     RenderRecordCommitOrder,
     'scene',
   );
-  const systemToken5 = defineSystem({
-    commands: 'none',
+  addViewEachSystem(world, RenderCleanup, {
     name: RENDER_SHADOW_DISCARD_SYSTEM,
-    queries: [{ read: [ViewRecorder] }],
-    fn: (world, [views]) => {
-      views.forEach((row) => {
-        const entity = row.entity;
-        discardShadow(ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')));
-      });
-    },
+    read: [ViewRecorder],
+    each: (w, entity) => discardShadow(requireViewOwner(w, entity)),
   });
-  world.addSystem(RenderCleanup, systemToken5).unwrap();
 }

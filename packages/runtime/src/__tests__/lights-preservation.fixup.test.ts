@@ -97,8 +97,8 @@ describe('Point/Spot and shared-light regression guard', () => {
     const pointSlot = packDirectLightSlot({ ...point, shadowAtlasLayer: 2 });
     const spotSlot = packDirectLightSlot(spot);
 
-    expect(pointSlot.byteLength).toBe(96);
-    expect(spotSlot.byteLength).toBe(96);
+    expect(pointSlot.byteLength).toBe(112);
+    expect(spotSlot.byteLength).toBe(112);
     expect((new Uint32Array(pointSlot.buffer)[16] ?? 0) & DIRECT_LIGHT_SLOT_KIND_MASK).toBe(0);
     expect(new Uint32Array(pointSlot.buffer)[17]).toBe(2);
     expect((new Uint32Array(spotSlot.buffer)[16] ?? 0) & DIRECT_LIGHT_SLOT_KIND_MASK).toBe(1);

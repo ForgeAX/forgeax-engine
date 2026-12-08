@@ -37,7 +37,7 @@ export function validatePackBlob(value: unknown): asserts value is PackBlob {
   }
 }
 
-export function decodePackBlob(value: PackBlob): Uint8Array<ArrayBuffer> {
+export function decodePackBlob(value: unknown): Uint8Array<ArrayBuffer> {
   validatePackBlob(value);
   if (typeof value !== 'string') return new Uint8Array(value);
   const native = (

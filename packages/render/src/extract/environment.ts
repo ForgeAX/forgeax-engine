@@ -166,78 +166,62 @@ function validateFogColor(color: FogCandidate['color']): FogParameterIssue | und
 }
 
 function validateFogScalars(candidate: FogCandidate): FogParameterIssue | undefined {
-  if (!Number.isFinite(candidate.density) || candidate.density < 0) {
-    return { field: 'density', value: candidate.density, expected: 'a finite number >= 0' };
-  }
-  if (!Number.isFinite(candidate.heightFalloff) || candidate.heightFalloff < 0) {
-    return {
-      field: 'heightFalloff',
-      value: candidate.heightFalloff,
-      expected: 'a finite number >= 0',
-    };
+  for (const field of ['density', 'heightFalloff'] as const) {
+    if (!Number.isFinite(candidate[field]) || candidate[field] < 0)
+      return { field, value: candidate[field], expected: 'a finite number >= 0' };
   }
   if (
     !Number.isFinite(candidate.maxOpacity) ||
     candidate.maxOpacity < 0 ||
     candidate.maxOpacity > 1
-  ) {
+  )
     return {
       field: 'maxOpacity',
       value: candidate.maxOpacity,
       expected: 'a finite number in [0, 1]',
     };
-  }
   if (
     !Number.isFinite(candidate.sunScatter ?? 0) ||
     (candidate.sunScatter ?? 0) < 0 ||
     !Number.isFinite(candidate.skyOpacity) ||
     candidate.skyOpacity < 0 ||
     candidate.skyOpacity > 1
-  ) {
+  )
     return {
       field: 'skyOpacity',
       value: candidate.skyOpacity,
       expected: 'a finite number in [0, 1]',
     };
-  }
   return undefined;
 }
 
 /** Mode-specific fields: height falloff is exp-only; linear needs 0 <= near < far. */
 function validateFogLaw(candidate: FogCandidate): FogParameterIssue | undefined {
-  if (candidate.mode === undefined) {
+  if (candidate.mode === undefined)
     return {
       field: 'mode',
       value: Number.NaN,
       expected: 'a known FogModeValue label: exp, exp2 or linear',
     };
-  }
   if (candidate.mode !== 'linear') return undefined;
-  if (!Number.isFinite(candidate.near) || candidate.near < 0) {
+  if (!Number.isFinite(candidate.near) || candidate.near < 0)
     return { field: 'near', value: candidate.near, expected: 'a finite number >= 0' };
-  }
-  if (!Number.isFinite(candidate.far) || candidate.far <= candidate.near) {
+  if (!Number.isFinite(candidate.far) || candidate.far <= candidate.near)
     return { field: 'far', value: candidate.far, expected: 'a finite number greater than near' };
-  }
   return undefined;
 }
+
+const freezeVec3 = (v: readonly [number, number, number]): readonly [number, number, number] =>
+  Object.freeze([v[0], v[1], v[2]]) as readonly [number, number, number];
 
 export function freezeAtmosphere(parameters: AtmosphereParameters): AtmosphereParameters {
   return Object.freeze({
     ...parameters,
-    capturePosition: Object.freeze([
-      ...parameters.capturePosition,
-    ]) as AtmosphereParameters['capturePosition'],
-    groundOrigin: Object.freeze([
-      ...parameters.groundOrigin,
-    ]) as AtmosphereParameters['groundOrigin'],
-    rayleighScattering: Object.freeze([
-      ...parameters.rayleighScattering,
-    ]) as AtmosphereParameters['rayleighScattering'],
-    absorption: Object.freeze([...parameters.absorption]) as AtmosphereParameters['absorption'],
-    groundAlbedo: Object.freeze([
-      ...parameters.groundAlbedo,
-    ]) as AtmosphereParameters['groundAlbedo'],
+    capturePosition: freezeVec3(parameters.capturePosition),
+    groundOrigin: freezeVec3(parameters.groundOrigin),
+    rayleighScattering: freezeVec3(parameters.rayleighScattering),
+    absorption: freezeVec3(parameters.absorption),
+    groundAlbedo: freezeVec3(parameters.groundAlbedo),
   });
 }
 

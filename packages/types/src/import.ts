@@ -177,16 +177,53 @@ export class ImportError extends Error {
     code: ImportErrorCode;
     expected: string;
     actual?: string;
-    hint: string;
+    hint?: string;
     detail: ImportErrorDetail;
   }) {
-    super(`[ImportError ${args.code}] expected: ${args.expected}; hint: ${args.hint}`);
+    const hint = args.hint ?? IMPORT_ERROR_HINTS[args.code];
+    super(`[ImportError ${args.code}] expected: ${args.expected}; hint: ${hint}`);
     this.name = 'ImportError';
     this.code = args.code;
     this.expected = args.expected;
     if (args.actual !== undefined) this.actual = args.actual;
-    this.hint = args.hint;
+    this.hint = hint;
     this.detail = args.detail;
+  }
+  static internal(
+    expected: string,
+    detail: { reason: string } | { loadError: string },
+    hint?: string,
+  ): ImportError {
+    return new ImportError({
+      code: 'import-internal-error',
+      expected,
+      detail,
+      hint: hint ?? IMPORT_ERROR_HINTS['import-internal-error'],
+    });
+  }
+
+  static readFailed(expected: string, source: string, reason: string): ImportError {
+    return new ImportError({ code: 'source-read-failed', expected, detail: { source, reason } });
+  }
+
+  /** A blocking diagnostic about the whole source rather than a parsed token. */
+  static sourceDiagnostic(
+    diagnostic: Omit<ImportDiagnostic, 'severity' | 'sourceRange'>,
+  ): ImportError {
+    return new ImportError({
+      code: 'source-validation-failed',
+      expected: diagnostic.expected,
+      actual: diagnostic.actual,
+      detail: {
+        diagnostics: [
+          {
+            ...diagnostic,
+            severity: 'error',
+            sourceRange: { start: 0, end: 0, line: 1, column: 1 },
+          },
+        ],
+      },
+    });
   }
 }
 
@@ -451,7 +488,7 @@ export interface ImportTransport {
   fetchPack(
     guid: string,
     scope?: Pick<
-      import('./runtime-scope.js').RuntimeAssetBinding,
+      import('./core-contracts.js').RuntimeAssetBinding,
       'scopeId' | 'generation' | 'status'
     >,
   ): Promise<

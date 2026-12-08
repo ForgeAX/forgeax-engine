@@ -18,7 +18,7 @@ import {
 } from '../../../render/src/__tests__/level-native-resources-fixture';
 import { loadRhiPack } from '../../../render/src/assembly/backend-contract';
 import { DirectionalLight } from '../../../render/src/components/directional-light';
-import { createApp } from '../create-app';
+import { createAppFromAssemble as createApp } from '../app-assembly';
 import { type AppLevelCandidate, appLevelOwner } from '../levels/app-level-owner';
 import { testPlatform } from './platform-fixture';
 

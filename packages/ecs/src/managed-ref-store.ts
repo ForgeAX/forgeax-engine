@@ -40,6 +40,15 @@ class ReferenceSlots<Entry> {
     return this._generations[slot] ?? 0;
   }
 
+  protected staleSlotInfo(
+    handle: Handle<string, 'unique' | 'shared'>,
+  ): [slot: number, expected: number, actual: number] | undefined {
+    const slot = handleSlot(handle);
+    const expected = handleGeneration(handle);
+    const actual = this.generationAt(slot);
+    return expected === actual ? undefined : [slot, expected, actual];
+  }
+
   protected allocateSlot(owner: string, reference: string): number {
     const slot = this.freeSlots.pop() ?? this.nextSlot++;
     if (slot > MAX_SLOT) {
@@ -92,22 +101,11 @@ export class UniqueRefStore extends ReferenceSlots<UniqueRefEntry> {
   resolve<Target extends string, T = unknown>(
     handle: Handle<Target, 'unique'>,
   ): Result<T, UniqueRefReleasedError | UniqueRefStaleError> {
+    const stale = this.staleSlotInfo(handle);
+    if (stale !== undefined) return err(new UniqueRefStaleError(...stale));
     const raw = unwrapHandle(handle);
-    // Gen comparison (M4): extract slot + handle gen, compare against
-    // store's current gen. Runs BEFORE payload lookup.
-    const slot = handleSlot(handle);
-    const handleGen = handleGeneration(handle);
-    const storeGen = this.generationAt(slot);
-    if (handleGen !== storeGen) {
-      return err(new UniqueRefStaleError(slot, handleGen, storeGen));
-    }
     const entry = this.entries.get(raw);
-    const payload = entry?.resolution.value;
-    if (entry === undefined || payload === undefined) {
-      // Slot 0 (sentinel) and any handle whose payload was already removed
-      // both surface as released. The phantom Target is unavailable at
-      // runtime - the error carries '<unknown>' to keep the structured
-      // shape consistent.
+    if (entry === undefined || entry.resolution.value === undefined) {
       return err(createUniqueRefReleasedError(raw, '<unknown>'));
     }
     return entry.resolution as ResultOk<T>;
@@ -117,28 +115,18 @@ export class UniqueRefStore extends ReferenceSlots<UniqueRefEntry> {
   release<Target extends string>(
     handle: Handle<Target, 'unique'>,
   ): Result<void, UniqueRefDoubleReleaseError | UniqueRefStaleError> {
+    const stale = this.staleSlotInfo(handle);
+    if (stale !== undefined) return err(new UniqueRefStaleError(...stale));
     const raw = unwrapHandle(handle);
-    // Gen comparison runs FIRST (q12: all operations compare gen first).
-    const slot = handleSlot(handle);
-    const handleGen = handleGeneration(handle);
-    const storeGen = this.generationAt(slot);
-    if (handleGen !== storeGen) {
-      // AC-03: stale release MUST NOT drop payload / fire callback / touch freeSlots.
-      return err(new UniqueRefStaleError(slot, handleGen, storeGen));
-    }
     const entry = this.entries.get(raw);
     const payload = entry?.resolution.value;
     if (entry === undefined || payload === undefined) {
       return err(createUniqueRefDoubleReleaseError(raw, '<unknown>'));
     }
-    // Retire the complete entry and generation before user cleanup can
-    // re-enter or throw. A recycled slot must never expose its old callback.
-    const cb = entry?.onRelease;
+    const cb = entry.onRelease;
     this.entries.delete(raw);
-    this.retireSlot(slot, storeGen);
-    if (cb !== undefined) {
-      cb(payload);
-    }
+    this.retireSlot(handleSlot(handle), handleGeneration(handle));
+    cb?.(payload);
     return ok(undefined);
   }
 }
@@ -226,10 +214,8 @@ export class SharedRefStore extends ReferenceSlots<SharedRefEntry> {
 
   /** Live keys already include their generation. Look up slot history to classify misses. */
   private staleError(handle: Handle<string, 'shared'>): SharedRefStaleError | undefined {
-    const slot = handleSlot(handle);
-    const generation = handleGeneration(handle);
-    const current = this.generationAt(slot);
-    return generation === current ? undefined : new SharedRefStaleError(slot, generation, current);
+    const stale = this.staleSlotInfo(handle);
+    return stale === undefined ? undefined : new SharedRefStaleError(...stale);
   }
 
   /**

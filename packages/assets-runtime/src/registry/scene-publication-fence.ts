@@ -45,7 +45,7 @@ export function compareNestedScenePublication(
     evidence !== undefined &&
     ((evidence.generation !== undefined && evidence.generation !== child.generation) ||
       (evidence.digest !== undefined && evidence.digest !== output?.digest))
-  ) {
+  )
     return err({
       ...errorFor('instantiate', `nested SceneAsset publication changed at ${address}`, {
         publication: child,
@@ -53,7 +53,6 @@ export function compareNestedScenePublication(
       }),
       currentGeneration: child.generation,
     });
-  }
   return ok(undefined);
 }
 
@@ -105,32 +104,28 @@ function sameFence(left: ScenePublicationFence, right: ScenePublicationFence): b
 export function createScenePublicationFence(
   publication: AssetPublicationEnvelope,
 ): Result<ScenePublicationFence, ScenePublicationFenceError> {
-  if (publication.outputs.length === 0) {
+  if (publication.outputs.length === 0)
     return err(
       errorFor('publication', 'publication must contain at least one output', { publication }),
     );
-  }
-  if (!Number.isSafeInteger(publication.generation) || publication.generation < 1) {
+  if (!Number.isSafeInteger(publication.generation) || publication.generation < 1)
     return err(
       errorFor('publication', 'publication generation must be a positive integer', { publication }),
     );
-  }
   const receipt = publication.receipt;
-  if (!assetPublicationReceiptMatches(publication)) {
+  if (!assetPublicationReceiptMatches(publication))
     return err(
       errorFor('publication', 'publication receipt does not match the complete output tuple', {
         publication,
       }),
     );
-  }
   const outputGuids = new Set<string>();
   for (const output of publication.outputs) {
     const key = output.guid.toLowerCase();
-    if (outputGuids.has(key)) {
+    if (outputGuids.has(key))
       return err(
         errorFor('publication', 'publication output GUIDs must be unique', { publication }),
       );
-    }
     outputGuids.add(key);
   }
   return ok({

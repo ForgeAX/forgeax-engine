@@ -1,3 +1,4 @@
+import { type Mat4, mat4 } from '@forgeax/engine-math';
 import type {
   BindGroupLayout,
   Buffer,
@@ -8,22 +9,35 @@ import type {
   TextureFormat,
   TextureView,
 } from '@forgeax/engine-rhi';
+import { bglBuf, bglSamp, bglTex, STAGE_F } from '../assembly/bgl-helpers';
 import type { CloudTransportFormat } from '../cloud/reconstruction/history';
-import { cloudHistoryExtent } from '../cloud/reconstruction/history';
+import { cloudHistoryExtent, cloudMode0DepthFormat } from '../cloud/reconstruction/history';
 import type { DeviceScope } from '../device/device-scope';
+import { samplerDescriptor, textureView2dDescriptor } from '../gpu-resource';
 import {
+  GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_COPY_SRC,
   GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
   GPU_TEXTURE_USAGE_STORAGE_BINDING,
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
 } from '../gpu-texture-usage';
-import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from '../gpu-usage';
+import {
+  GPU_BUFFER_USAGE_COPY_DST,
+  GPU_BUFFER_USAGE_COPY_SRC,
+  GPU_BUFFER_USAGE_UNIFORM,
+} from '../gpu-usage';
 import { temporalAnalysisCapacity } from '../pipeline/render-extent';
 import type { RenderFrameState } from '../record/frame-snapshot';
 import type { CameraSnapshot } from '../render-contract';
 import { ssrColorExtent } from '../ssr/scene-color-input';
 import { requireTsrCapabilities, usesTsrCompute } from '../tsr/capabilities';
-import { TSR_ANALYSIS_FORMATS } from '../tsr/layout';
+import { TSR_ANALYSIS_FORMATS, TSR_PARAMS_BYTES } from '../tsr/layout';
+import {
+  abortResurrection,
+  commitResurrection,
+  type TsrResurrection,
+  type TsrResurrectionSlot,
+} from '../tsr/resurrection';
 
 export const TEMPORAL_HISTORY_FORMATS = Object.freeze({
   color: 'rgba16float',
@@ -42,6 +56,24 @@ export const TAA_FLICKER_MAX_PARALLAX_VELOCITY = 10;
 /** UE `MinBlendFinal` in TSRShadingAnalysis.ush ComputeMoireError. */
 export const TAA_FLICKER_MIN_BLEND = 0.05;
 
+/**
+ * Frame-rate dependent flickering terms (TemporalSuperResolution.cpp ~1929-1942, 3012-3014,
+ * 2528-2529). `deltaSeconds` is zero when the frame time is unknown.
+ */
+export function flickerTerms(
+  deltaSeconds: number,
+  width: number,
+): { invThreshold: number; invMaxParallax: number } {
+  // AdjustToFrameRate: below FrameRateCap (60 Hz) the period shrinks so that a
+  // slower frame rate does not stretch the tolerated flicker window.
+  const refreshToCap = deltaSeconds > 0 ? deltaSeconds * TAA_FLICKER_FRAME_RATE_CAP : 1;
+  const period = TAA_FLICKER_PERIOD / Math.max(refreshToCap, 1);
+  return {
+    invThreshold: 1 - (1 - TAA_FLICKER_MIN_BLEND) ** period,
+    invMaxParallax: 1 / (refreshToCap * TAA_FLICKER_MAX_PARALLAX_VELOCITY * (width / 1920)),
+  };
+}
+
 /** Uniform bytes of `TaaResolveParams` in taa-resolve.wgsl. */
 export const TEMPORAL_PARAMS_BYTES = 48;
 
@@ -57,11 +89,33 @@ export interface TemporalSurface {
   readonly view: TextureView;
 }
 
+export interface TsrParamsScratch {
+  readonly bytes: ArrayBuffer;
+  readonly floats: Float32Array;
+  readonly words: Uint32Array;
+  readonly u8: Uint8Array;
+  readonly matA: Mat4;
+  readonly matB: Mat4;
+  readonly matC: Mat4;
+  readonly matD: Mat4;
+  uploadedFrame: object | undefined;
+  uploadedWidth: number;
+  uploadedHeight: number;
+}
+
 export interface TsrGpuAnalysis {
   readonly width: number;
   readonly height: number;
   readonly guide: [TemporalSurface, TemporalSurface];
   readonly moire: [TemporalSurface, TemporalSurface];
+  readonly dilated: [TemporalSurface, TemporalSurface] | undefined;
+  readonly resurrection: TsrResurrection;
+  readonly paramsScratch: TsrParamsScratch;
+  /** 4x f32 GPU exposure slots: [guide0, guide1, resurrection0, resurrection1]. */
+  readonly exposureHistory: Buffer;
+  /** CPU mirror for manual-exposure frames (auto-exposure overwrites on GPU). */
+  readonly guideExposure: [number, number];
+  pendingExposure: number | undefined;
   inputWidth: number;
   inputHeight: number;
   pendingInput: readonly [number, number] | undefined;
@@ -84,6 +138,7 @@ interface TemporalGpuStateBase {
   /** Whether this candidate owns the optional cloud transport history MRT. */
   readonly cloudHistoryEnabled: boolean;
   readonly cloudHistoryFormat: CloudTransportFormat;
+  readonly cloudHistoryDepthFormat: CloudTransportFormat;
   /** Previous/current cloud radiance, transmittance and representative depth. */
   readonly cloudRadiance: [TemporalSurface, TemporalSurface] | undefined;
   readonly cloudTransmittance: [TemporalSurface, TemporalSurface] | undefined;
@@ -116,6 +171,7 @@ function createSurface(
   format: TextureFormat = TEMPORAL_HISTORY_FORMATS.color,
   storage = false,
   mipLevelCount = 1,
+  copyDestination = false,
 ): TemporalSurface {
   const texture = device.createTexture({
     label,
@@ -127,20 +183,14 @@ function createSurface(
       GPU_TEXTURE_USAGE_COPY_SRC |
       GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
       GPU_TEXTURE_USAGE_TEXTURE_BINDING |
+      (copyDestination ? GPU_TEXTURE_USAGE_COPY_DST : 0) |
       (storage ? GPU_TEXTURE_USAGE_STORAGE_BINDING : 0),
   });
   if (!texture.ok) throw texture.error;
   childScope._adopt('texture', texture.value, (value) => {
     device.destroyTexture(value);
   });
-  const view = device.createTextureView(texture.value, {
-    label: `${label}.view`,
-    dimension: '2d',
-    baseMipLevel: 0,
-    mipLevelCount: 1,
-    baseArrayLayer: 0,
-    arrayLayerCount: 1,
-  });
+  const view = device.createTextureView(texture.value, textureView2dDescriptor(`${label}.view`));
   if (!view.ok) throw view.error;
   return { texture: texture.value, view: view.value };
 }
@@ -152,6 +202,7 @@ function createState(
   height: number,
   cloudHistoryEnabled: boolean,
   cloudHistoryFormat: CloudTransportFormat,
+  cloudHistoryDepthFormat: CloudTransportFormat,
   algorithm: TemporalGpuMode,
   guideWidth: number,
   guideHeight: number,
@@ -161,53 +212,122 @@ function createState(
   try {
     const isTsr = algorithm === 'tsr';
     const storage = isTsr && usesTsrCompute(device.caps);
-    const surface = (label: string, format: TextureFormat = TEMPORAL_HISTORY_FORMATS.color) =>
-      createSurface(device, childScope, label, width, height, format, storage);
+    const surfacePair = (
+      prefix: string,
+      w: number,
+      h: number,
+      format: TextureFormat,
+      useStorage = false,
+    ): [TemporalSurface, TemporalSurface] => [
+      createSurface(device, childScope, `${prefix}-a`, w, h, format, useStorage),
+      createSurface(device, childScope, `${prefix}-b`, w, h, format, useStorage),
+    ];
     const colorSize =
       algorithm === 'scene-color' ? ssrColorExtent({ width, height }) : { width, height };
-    const colorSurface = (slot: string) =>
-      createSurface(
-        device,
-        childScope,
-        `${algorithm}-history-color-${slot}`,
-        colorSize.width,
-        colorSize.height,
-        TEMPORAL_HISTORY_FORMATS.color,
-        storage,
-      );
-    const analysisPair = (kind: 'guide' | 'moire'): [TemporalSurface, TemporalSurface] => [
-      createSurface(
-        device,
-        childScope,
-        `tsr-${kind}-a`,
-        guideWidth,
-        guideHeight,
-        TSR_ANALYSIS_FORMATS[kind],
-        storage,
-      ),
-      createSurface(
-        device,
-        childScope,
-        `tsr-${kind}-b`,
-        guideWidth,
-        guideHeight,
-        TSR_ANALYSIS_FORMATS[kind],
-        storage,
-      ),
-    ];
-    return {
-      algorithm,
-      tsr: isTsr
-        ? {
+    // Persistent snapshots only receive copies and are sampled; they never need storage usage.
+    const resurrectionSlot = (slot: string): TsrResurrectionSlot => {
+      const copy = (label: string, w: number, h: number, format: TextureFormat) =>
+        createSurface(
+          device,
+          childScope,
+          `tsr-resurrection-${label}-${slot}`,
+          w,
+          h,
+          format,
+          false,
+          1,
+          true,
+        );
+      return {
+        guide: copy('guide', guideWidth, guideHeight, TSR_ANALYSIS_FORMATS.guide),
+        color: copy('color', width, height, TEMPORAL_HISTORY_FORMATS.color),
+        stability: copy('stability', width, height, 'rgba8unorm'),
+        viewProjection: new Float32Array(16),
+        storedAt: undefined,
+        inputWidth: 0,
+        inputHeight: 0,
+        exposure: 1,
+      };
+    };
+    const tsr: TsrGpuAnalysis | undefined = isTsr
+      ? (() => {
+          const bytes = new ArrayBuffer(TSR_PARAMS_BYTES);
+          const exposureHistory = device.createBuffer({
+            label: 'tsr-exposure-history',
+            size: 16,
+            usage: GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST,
+            mappedAtCreation: false,
+          });
+          if (!exposureHistory.ok) throw exposureHistory.error;
+          childScope._adopt('buffer', exposureHistory.value, (value) => {
+            device.destroyBuffer(value);
+          });
+          const initExposure = device.queue.writeBuffer(
+            exposureHistory.value,
+            0,
+            new Float32Array([1, 1, 1, 1]),
+          );
+          if (!initExposure.ok) throw initExposure.error;
+          return {
             width: guideWidth,
             height: guideHeight,
-            guide: analysisPair('guide'),
-            moire: analysisPair('moire'),
+            guide: surfacePair(
+              'tsr-guide',
+              guideWidth,
+              guideHeight,
+              TSR_ANALYSIS_FORMATS.guide,
+              storage,
+            ),
+            moire: surfacePair(
+              'tsr-moire',
+              guideWidth,
+              guideHeight,
+              TSR_ANALYSIS_FORMATS.moire,
+              storage,
+            ),
+            dilated: storage
+              ? surfacePair(
+                  'tsr-history-dilated',
+                  guideWidth,
+                  guideHeight,
+                  TSR_ANALYSIS_FORMATS.dilated,
+                  storage,
+                )
+              : undefined,
+            resurrection: {
+              slots: [resurrectionSlot('a'), resurrectionSlot('b')],
+              frame: 0,
+              pending: undefined,
+            },
+            paramsScratch: {
+              bytes,
+              floats: new Float32Array(bytes),
+              words: new Uint32Array(bytes),
+              u8: new Uint8Array(bytes),
+              matA: mat4.create(),
+              matB: mat4.create(),
+              matC: mat4.create(),
+              matD: mat4.create(),
+              uploadedFrame: undefined,
+              uploadedWidth: 0,
+              uploadedHeight: 0,
+            },
+            exposureHistory: exposureHistory.value,
+            guideExposure: [1, 1] as [number, number],
+            pendingExposure: undefined,
             inputWidth: 0,
             inputHeight: 0,
             pendingInput: undefined,
-          }
-        : undefined,
+          };
+        })()
+      : undefined;
+    const cloudPair = (name: string, format: TextureFormat) =>
+      cloudHistoryEnabled
+        ? surfacePair(`cloud-history-${name}`, cloudExtent.width, cloudExtent.height, format)
+        : undefined;
+    return {
+      algorithm,
+      tsr,
       device,
       scope,
       childScope,
@@ -216,95 +336,48 @@ function createState(
       valid: false,
       readIndex: 0,
       pendingIndex: undefined,
-      color: [colorSurface('a'), colorSurface('b')],
+      color: surfacePair(
+        `${algorithm}-history-color`,
+        colorSize.width,
+        colorSize.height,
+        TEMPORAL_HISTORY_FORMATS.color,
+        storage,
+      ),
       ...(algorithm === 'scene-color'
         ? { mode: algorithm }
         : {
             mode: algorithm,
-            temporal: [
-              surface(`${algorithm}-history-temporal-a`, TEMPORAL_HISTORY_FORMATS.temporal),
-              surface(`${algorithm}-history-temporal-b`, TEMPORAL_HISTORY_FORMATS.temporal),
-            ],
-            stability: [
-              surface(
-                `${algorithm}-history-stability-a`,
-                isTsr ? 'rgba8unorm' : TEMPORAL_HISTORY_FORMATS.stability,
-              ),
-              surface(
-                `${algorithm}-history-stability-b`,
-                isTsr ? 'rgba8unorm' : TEMPORAL_HISTORY_FORMATS.stability,
-              ),
-            ],
+            temporal: surfacePair(
+              `${algorithm}-history-temporal`,
+              width,
+              height,
+              TEMPORAL_HISTORY_FORMATS.temporal,
+              storage,
+            ),
+            stability: surfacePair(
+              `${algorithm}-history-stability`,
+              width,
+              height,
+              isTsr ? 'rgba8unorm' : TEMPORAL_HISTORY_FORMATS.stability,
+              storage,
+            ),
           }),
       flicker:
         isTsr || algorithm === 'scene-color'
           ? undefined
-          : [
-              surface('taa-history-flicker-a', TEMPORAL_HISTORY_FORMATS.flicker),
-              surface('taa-history-flicker-b', TEMPORAL_HISTORY_FORMATS.flicker),
-            ],
+          : surfacePair(
+              'taa-history-flicker',
+              width,
+              height,
+              TEMPORAL_HISTORY_FORMATS.flicker,
+              storage,
+            ),
       cloudHistoryEnabled,
       cloudHistoryFormat,
-      cloudRadiance: cloudHistoryEnabled
-        ? [
-            createSurface(
-              device,
-              childScope,
-              'cloud-history-radiance-a',
-              cloudExtent.width,
-              cloudExtent.height,
-              cloudHistoryFormat,
-            ),
-            createSurface(
-              device,
-              childScope,
-              'cloud-history-radiance-b',
-              cloudExtent.width,
-              cloudExtent.height,
-              cloudHistoryFormat,
-            ),
-          ]
-        : undefined,
-      cloudTransmittance: cloudHistoryEnabled
-        ? [
-            createSurface(
-              device,
-              childScope,
-              'cloud-history-transmittance-a',
-              cloudExtent.width,
-              cloudExtent.height,
-              cloudHistoryFormat,
-            ),
-            createSurface(
-              device,
-              childScope,
-              'cloud-history-transmittance-b',
-              cloudExtent.width,
-              cloudExtent.height,
-              cloudHistoryFormat,
-            ),
-          ]
-        : undefined,
-      cloudDepth: cloudHistoryEnabled
-        ? [
-            createSurface(
-              device,
-              childScope,
-              'cloud-history-depth-a',
-              cloudExtent.width,
-              cloudExtent.height,
-              CLOUD_HISTORY_FORMATS.depth,
-            ),
-            createSurface(
-              device,
-              childScope,
-              'cloud-history-depth-b',
-              cloudExtent.width,
-              cloudExtent.height,
-              CLOUD_HISTORY_FORMATS.depth,
-            ),
-          ]
-        : undefined,
+      cloudHistoryDepthFormat,
+      cloudRadiance: cloudPair('radiance', cloudHistoryFormat),
+      cloudTransmittance: cloudPair('transmittance', cloudHistoryFormat),
+      cloudDepth: cloudPair('depth', cloudHistoryDepthFormat),
       bindGroupLayout: undefined,
       sampler: undefined,
       temporalSampler: undefined,
@@ -319,30 +392,29 @@ function createState(
 
 export function getTemporalParamsBuffer(state: TemporalGpuState): Buffer {
   if (state.paramsBuffer !== undefined) return state.paramsBuffer;
-  const created = state.device.createBuffer({
-    label: `${state.algorithm}-resolve-params`,
-    size: state.algorithm === 'tsr' ? 64 : TEMPORAL_PARAMS_BYTES,
-    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false,
-  });
-  if (!created.ok) {
+  const size = state.algorithm === 'tsr' ? TSR_PARAMS_BYTES : TEMPORAL_PARAMS_BYTES;
+  try {
+    const buffer = state.device
+      .createBuffer({
+        label: `${state.algorithm}-resolve-params`,
+        size,
+        usage:
+          GPU_BUFFER_USAGE_UNIFORM |
+          GPU_BUFFER_USAGE_COPY_DST |
+          (state.algorithm === 'tsr' ? GPU_BUFFER_USAGE_COPY_SRC : 0),
+        mappedAtCreation: false,
+      })
+      .unwrap();
+    state.childScope._adopt('buffer', buffer, (value) => {
+      state.device.destroyBuffer(value);
+    });
+    state.device.queue.writeBuffer(buffer, 0, new Uint8Array(size)).unwrap();
+    state.paramsBuffer = buffer;
+    return buffer;
+  } catch (cause) {
     if (!state.committed) state.childScope.abandon();
-    throw created.error;
+    throw cause;
   }
-  state.childScope._adopt('buffer', created.value, (value) => {
-    state.device.destroyBuffer(value);
-  });
-  const written = state.device.queue.writeBuffer(
-    created.value,
-    0,
-    new Uint8Array(state.algorithm === 'tsr' ? 64 : TEMPORAL_PARAMS_BYTES),
-  );
-  if (!written.ok) {
-    if (!state.committed) state.childScope.abandon();
-    throw written.error;
-  }
-  state.paramsBuffer = created.value;
-  return created.value;
 }
 
 export function getTemporalGpuState(
@@ -369,6 +441,7 @@ export function getTemporalGpuState(
     frameState.pendingCloudHistoryActive === true
       ? (frameState.pendingCloudHistoryFormat ?? CLOUD_HISTORY_FORMATS.radiance)
       : (frameState.cloudHistoryFormat ?? CLOUD_HISTORY_FORMATS.radiance);
+  const cloudHistoryDepthFormat = cloudMode0DepthFormat(frameState.cameraStandardProfile);
   const matches = (state: TemporalGpuState | undefined): state is TemporalGpuState =>
     state !== undefined &&
     state.scope === scope &&
@@ -382,7 +455,9 @@ export function getTemporalGpuState(
     // the two shapes distinct so turning CloudLayer off retires its six HDR
     // surfaces instead of retaining them on an otherwise TAA-only frame.
     state.cloudHistoryEnabled === wantsCloudHistory &&
-    (!wantsCloudHistory || state.cloudHistoryFormat === cloudHistoryFormat);
+    (!wantsCloudHistory ||
+      (state.cloudHistoryFormat === cloudHistoryFormat &&
+        state.cloudHistoryDepthFormat === cloudHistoryDepthFormat));
   const staged = frameState.temporalGpuState;
   if (matches(staged)) return staged;
   const existing = frameState.activeTemporalGpuState;
@@ -394,6 +469,7 @@ export function getTemporalGpuState(
     height,
     wantsCloudHistory,
     cloudHistoryFormat,
+    cloudHistoryDepthFormat,
     algorithm,
     upper.width,
     upper.height,
@@ -419,89 +495,41 @@ export function getTemporalBindGroupResources(
     };
   }
   try {
-    const layout = state.device.createBindGroupLayout({
-      label: 'taa-resolve-bind-group',
-      entries: [
-        {
-          binding: 0,
-          visibility: 2,
-          texture: { sampleType: 'float', viewDimension: '2d' },
-        },
-        { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
-        {
-          binding: 2,
-          visibility: 2,
-          texture: { sampleType: 'float', viewDimension: '2d' },
-        },
-        { binding: 3, visibility: 2, sampler: { type: 'filtering' } },
-        {
-          binding: 4,
-          visibility: 2,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
-        { binding: 5, visibility: 2, sampler: { type: 'non-filtering' } },
-        {
-          binding: 6,
-          visibility: 2,
-          texture: {
-            sampleType: sceneVelocity ? 'uint' : 'unfilterable-float',
-            viewDimension: '2d',
-          },
-        },
-        { binding: 7, visibility: 2, sampler: { type: 'non-filtering' } },
-        { binding: 8, visibility: 2, buffer: { type: 'uniform' } },
-        { binding: 9, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
-        {
-          binding: 10,
-          visibility: 2,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
-        {
-          binding: 11,
-          visibility: 2,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
-        {
-          binding: 12,
-          visibility: 2,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-        },
-        { binding: 13, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
-        ...(sceneVelocity
-          ? [
-              {
-                binding: 14,
-                visibility: 2,
-                texture: { sampleType: 'depth' as const, viewDimension: '2d' as const },
-              },
-              { binding: 15, visibility: 2, buffer: { type: 'uniform' as const } },
-            ]
-          : []),
-      ],
-    });
-    if (!layout.ok) throw layout.error;
-    state.childScope._adopt('binding', layout.value, () => undefined);
-    const sampler = state.device.createSampler({
-      addressModeU: 'clamp-to-edge',
-      addressModeV: 'clamp-to-edge',
-      magFilter: 'linear',
-      minFilter: 'linear',
-    });
-    if (!sampler.ok) throw sampler.error;
-    state.childScope._adopt('binding', sampler.value, () => undefined);
-    const temporalSampler = state.device.createSampler({
-      addressModeU: 'clamp-to-edge',
-      addressModeV: 'clamp-to-edge',
-      magFilter: 'nearest',
-      minFilter: 'nearest',
-    });
-    if (!temporalSampler.ok) throw temporalSampler.error;
-    state.childScope._adopt('binding', temporalSampler.value, () => undefined);
-    if (sceneVelocity) state.sceneVelocityLayout = layout.value;
-    else state.bindGroupLayout = layout.value;
-    state.sampler = sampler.value;
-    state.temporalSampler = temporalSampler.value;
-    return { layout: layout.value, sampler: sampler.value, temporalSampler: temporalSampler.value };
+    const layout = state.device
+      .createBindGroupLayout({
+        label: 'taa-resolve-bind-group',
+        entries: [
+          bglTex(0, STAGE_F, 'float'),
+          bglSamp(1, STAGE_F, 'filtering'),
+          bglTex(2, STAGE_F, 'float'),
+          bglSamp(3, STAGE_F, 'filtering'),
+          bglTex(4, STAGE_F, 'unfilterable-float'),
+          bglSamp(5, STAGE_F, 'non-filtering'),
+          bglTex(6, STAGE_F, sceneVelocity ? 'uint' : 'unfilterable-float'),
+          bglSamp(7, STAGE_F, 'non-filtering'),
+          bglBuf(8, STAGE_F, 'uniform'),
+          bglTex(9, STAGE_F, 'float'),
+          bglTex(10, STAGE_F, 'unfilterable-float'),
+          bglTex(11, STAGE_F, 'unfilterable-float'),
+          bglTex(12, STAGE_F, 'unfilterable-float'),
+          bglTex(13, STAGE_F, 'float'),
+          ...(sceneVelocity ? [bglTex(14, STAGE_F, 'depth'), bglBuf(15, STAGE_F, 'uniform')] : []),
+        ],
+      })
+      .unwrap();
+    state.childScope._adopt('binding', layout, () => undefined);
+    const makeSampler = (filter: 'linear' | 'nearest') => {
+      const s = state.device.createSampler(samplerDescriptor(undefined, filter)).unwrap();
+      state.childScope._adopt('binding', s, () => undefined);
+      return s;
+    };
+    const sampler = makeSampler('linear');
+    const temporalSampler = makeSampler('nearest');
+    if (sceneVelocity) state.sceneVelocityLayout = layout;
+    else state.bindGroupLayout = layout;
+    state.sampler = sampler;
+    state.temporalSampler = temporalSampler;
+    return { layout, sampler, temporalSampler };
   } catch (cause) {
     if (!state.committed) {
       state.childScope.abandon();
@@ -536,6 +564,11 @@ export function commitTemporalGpuSubmit(state: TemporalGpuState): boolean {
     [state.tsr.inputWidth, state.tsr.inputHeight] = state.tsr.pendingInput;
     state.tsr.pendingInput = undefined;
   }
+  if (state.tsr?.pendingExposure !== undefined) {
+    state.tsr.guideExposure[state.pendingIndex] = state.tsr.pendingExposure;
+    state.tsr.pendingExposure = undefined;
+  }
+  if (state.tsr !== undefined) commitResurrection(state.tsr.resurrection);
   state.readIndex = state.pendingIndex;
   state.pendingIndex = undefined;
   state.valid = true;
@@ -544,7 +577,11 @@ export function commitTemporalGpuSubmit(state: TemporalGpuState): boolean {
 }
 
 function abortTemporalGpuSubmit(state: TemporalGpuState): void {
-  if (state.tsr !== undefined) state.tsr.pendingInput = undefined;
+  if (state.tsr !== undefined) {
+    state.tsr.pendingInput = undefined;
+    state.tsr.pendingExposure = undefined;
+    abortResurrection(state.tsr.resurrection);
+  }
   state.pendingIndex = undefined;
 }
 

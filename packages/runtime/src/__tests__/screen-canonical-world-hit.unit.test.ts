@@ -31,7 +31,7 @@ it('forwards both bind-group overloads and null or undefined unbinding without c
   });
   const observer = observeScreenWorldHit(device);
   try {
-    expect(device.createShaderModule({ code: 'diagnostic boundary only' })).toBe(module);
+    expect(device.createShaderModule({ code: screenProbeWorldWgsl('global-sdf') })).toBe(module);
     const promise = device.createComputePipelineAsync({
       layout: 'auto',
       compute: { module, entryPoint: 'traceWorldProbes' },

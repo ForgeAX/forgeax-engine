@@ -31,7 +31,7 @@ it('owns numeric Mesh defaults and LODs and retains the old closure only while f
     .create({
       ...geometry,
       materialSlots: [{ slotName: 'surface', defaultMaterial: material }],
-      lods: [{ mesh: lower, screenCoverage: 0.5 }],
+      lods: [{ mesh: lower, screenSize: 0.5 }],
     })
     .unwrap();
   expect(runtimeAssets(assets).dependencies(root).unwrap()).toEqual([material, lower]);
@@ -54,13 +54,11 @@ it('rejects foreign, mistyped and cyclic Mesh dependencies before changing conte
   const other = new AssetRegistry();
   const geometry = createBoxGeometry(1, 1, 1).unwrap();
   const root = assets.create(geometry).unwrap();
-  const lower = assets
-    .create({ ...geometry, lods: [{ mesh: root, screenCoverage: 0.5 }] })
-    .unwrap();
+  const lower = assets.create({ ...geometry, lods: [{ mesh: root, screenSize: 0.5 }] }).unwrap();
   const foreign = other.create(geometry).unwrap();
   const observer = assets.observe().unwrap();
   for (const mesh of [lower, root, foreign])
-    expect(assets.update(root, { lods: [{ mesh, screenCoverage: 0.5 }] }).ok).toBe(false);
+    expect(assets.update(root, { lods: [{ mesh, screenSize: 0.5 }] }).ok).toBe(false);
   expect(
     assets.update(root, {
       materialSlots: [
@@ -84,7 +82,7 @@ it('links a loaded source Mesh closure once and keeps runtime references out of 
   const source = {
     ...geometry,
     materialSlots: [{ slotName: 'surface', defaultMaterial: materialGuid }],
-    lods: [{ mesh: lowerGuid, screenCoverage: 0.5 }],
+    lods: [{ mesh: lowerGuid, screenSize: 0.5 }],
   };
   expect(prepareMeshData(source, 'source').ok).toBe(true);
   expect(packMeshBin(source, 'source').ok).toBe(false);
@@ -108,7 +106,7 @@ it('links a loaded source Mesh closure once and keeps runtime references out of 
         materialSlots: [
           { slotName: 'surface', defaultMaterial: AssetGuid.format(materialGuid) as never },
         ],
-        lods: [{ mesh: 1 as never, screenCoverage: 0.5 }],
+        lods: [{ mesh: 1 as never, screenSize: 0.5 }],
       },
       refs: [AssetGuid.format(materialGuid), AssetGuid.format(lowerGuid)],
     },

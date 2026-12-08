@@ -1,4 +1,5 @@
-import { type Renderer, renderAblation } from '@forgeax/engine-render';
+import type { Renderer } from '@forgeax/engine-render';
+import { renderAblation } from '@forgeax/engine-render/internal/host-data';
 
 type CanvasSurface = Pick<
   HTMLCanvasElement,
@@ -46,7 +47,7 @@ export function syncCanvasDrawingBuffer(
       : (measured ?? retainedSize(canvas));
   if (canvas.width !== size.width) canvas.width = size.width;
   if (canvas.height !== size.height) canvas.height = size.height;
-  if (measured !== undefined) {
+  if (measured !== undefined)
     measurements.set(canvas, {
       cssWidth: measured.cssWidth,
       cssHeight: measured.cssHeight,
@@ -54,7 +55,6 @@ export function syncCanvasDrawingBuffer(
       drawingWidth: size.width,
       drawingHeight: size.height,
     });
-  }
 }
 
 /** Measure the same bounded size without allocating or changing the canvas. */

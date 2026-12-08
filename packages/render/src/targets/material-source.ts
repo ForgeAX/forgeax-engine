@@ -1,27 +1,28 @@
 import type { TextureView } from '@forgeax/engine-rhi';
 import type { RenderError } from '../errors/render';
-import {
-  RenderTargetDescriptorInvalidError,
-  RenderTargetStateInvalidError,
-} from '../errors/render';
 import type { RenderResult } from '../render-contract';
-import type {
-  RenderTarget,
-  RenderTargetDescriptor,
-  RenderTargetTextureSource,
-  RenderTargetTextureSourceOptions,
+import {
+  invalidTargetDescriptor,
+  invalidTargetState,
+  type RenderTarget,
+  type RenderTargetDescriptor,
+  type RenderTargetTextureSource,
+  type RenderTargetTextureSourceOptions,
+  renderTargetMipCount,
 } from './contracts';
-import { renderTargetMipCount } from './contracts';
 
 interface RenderTargetMaterialSourceView {
   readonly dimension: RenderTargetTextureSourceOptions['dimension'];
   readonly mipLevel: number;
+  /** The view spans the whole chain instead of `mipLevel` alone. */
+  readonly mipChain: boolean;
   readonly resolveRequired: boolean;
 }
 
 export interface RenderTargetMaterialSourceBinding {
   readonly source: RenderTargetTextureSource;
   readonly target: RenderTarget;
+  readonly aspect: RenderTargetTextureSourceOptions['aspect'];
   readonly generation: number;
   readonly shape: RenderTargetDescriptor['shape'];
   readonly format: RenderTargetDescriptor['format'];
@@ -83,19 +84,27 @@ export function renderTargetMaterialSourceIdentity(
     binding.format,
     binding.view.dimension,
     binding.view.mipLevel,
+    binding.view.mipChain ? 1 : 0,
     binding.view.resolveRequired ? 1 : 0,
+    binding.aspect,
   ].join(':');
 }
 
-function invalid(
-  field: string,
-  value: unknown,
-  expected: string,
-): RenderResult<never, RenderError> {
-  return {
-    ok: false,
-    error: new RenderTargetDescriptorInvalidError({ field, value, expected }),
-  };
+/**
+ * A material samples depth only from level 0 of a 2D target with a depth
+ * attachment, and a multisampled one only when it declared `sampledDepth`.
+ */
+function depthAspectSampleable(
+  descriptor: RenderTargetDescriptor,
+  options: Pick<RenderTargetTextureSourceOptions, 'mipLevel' | 'mipLevels'>,
+): boolean {
+  return (
+    descriptor.shape === '2d' &&
+    descriptor.depth !== undefined &&
+    options.mipLevel === 0 &&
+    options.mipLevels === undefined &&
+    (descriptor.sampleCount === 1 || descriptor.sampledDepth === true)
+  );
 }
 
 export function createRenderTargetMaterialSource(
@@ -106,79 +115,96 @@ export function createRenderTargetMaterialSource(
     readonly source: RenderTargetTextureSource;
   },
 ): RenderResult<RenderTargetMaterialSourceBinding, RenderError> {
-  if (options.aspect !== 'color') return invalid('aspect', options.aspect, 'color');
-  if (options.dimension !== descriptor.shape) {
-    return invalid('dimension', options.dimension, `dimension matches ${descriptor.shape}`);
-  }
   const mipCount = renderTargetMipCount(descriptor);
-  if (!Number.isInteger(options.mipLevel) || options.mipLevel < 0 || options.mipLevel >= mipCount) {
-    return invalid('mipLevel', options.mipLevel, `an admitted mip level below ${mipCount}`);
-  }
-  if (!Number.isInteger(options.generation) || options.generation < 0) {
-    return invalid('generation', options.generation, 'a non-negative device generation');
-  }
-  const result: RenderResult<RenderTargetMaterialSourceBinding, RenderError> = {
-    ok: true,
-    value: Object.freeze({
-      source: options.source,
-      target,
-      generation: options.generation,
-      shape: descriptor.shape,
-      format: descriptor.format,
-      view: Object.freeze({
-        dimension: options.dimension,
-        mipLevel: options.mipLevel,
-        resolveRequired: descriptor.sampleCount === 4,
-      }),
+  const checks: readonly [boolean, string, unknown, string][] = [
+    [
+      options.aspect !== 'color' && options.aspect !== 'depth',
+      'aspect',
+      options.aspect,
+      "'color' or 'depth'",
+    ],
+    [
+      options.aspect === 'depth' && !depthAspectSampleable(descriptor, options),
+      'aspect',
+      options.aspect,
+      'level 0 of a 2D target with a depth attachment, declared sampledDepth when multisampled',
+    ],
+    [
+      options.dimension !== descriptor.shape,
+      'dimension',
+      options.dimension,
+      `dimension matches ${descriptor.shape}`,
+    ],
+    [
+      !Number.isInteger(options.mipLevel) || options.mipLevel < 0 || options.mipLevel >= mipCount,
+      'mipLevel',
+      options.mipLevel,
+      `an admitted mip level below ${mipCount}`,
+    ],
+    [
+      options.mipLevels !== undefined && options.mipLevels !== 'chain',
+      'mipLevels',
+      options.mipLevels,
+      "'chain' or omitted",
+    ],
+    [
+      options.mipLevels === 'chain' && (descriptor.shape !== '2d' || options.mipLevel !== 0),
+      'mipLevels',
+      options.mipLevels,
+      'a 2D target chain from level 0',
+    ],
+    [
+      !Number.isInteger(options.generation) || options.generation < 0,
+      'generation',
+      options.generation,
+      'a non-negative device generation',
+    ],
+  ];
+  for (const [bad, field, val, expected] of checks)
+    if (bad) return invalidTargetDescriptor(field, val, expected);
+  const value: RenderTargetMaterialSourceBinding = Object.freeze({
+    source: options.source,
+    target,
+    aspect: options.aspect,
+    generation: options.generation,
+    shape: descriptor.shape,
+    format: descriptor.format,
+    view: Object.freeze({
+      dimension: options.dimension,
+      mipLevel: options.mipLevel,
+      mipChain: options.mipLevels === 'chain',
+      resolveRequired: descriptor.sampleCount === 4,
     }),
-  };
+  });
   let owned = sourceBindings.get(options.source.owner);
   if (owned === undefined) {
     owned = new Map();
     sourceBindings.set(options.source.owner, owned);
   }
-  owned.set(options.source.id, result.value);
-  return result;
+  owned.set(options.source.id, value);
+  return { ok: true, value };
 }
 
 export function validateRenderTargetMaterialSource(
   binding: RenderTargetMaterialSourceBinding,
   expected: RenderTargetMaterialSourceExpectation,
 ): RenderResult<void, RenderError> {
-  if (binding.target !== expected.target) {
-    return {
-      ok: false,
-      error: new RenderTargetStateInvalidError({
-        operation: 'source',
-        reason: 'foreign-renderer',
-        state: 'active',
-        generation: binding.generation,
-      }),
-    };
-  }
-  if (binding.generation !== expected.generation) {
-    return {
-      ok: false,
-      error: new RenderTargetStateInvalidError({
-        operation: 'source',
-        reason: 'generation-mismatch',
-        state: 'active',
-        generation: binding.generation,
-      }),
-    };
-  }
-  if (binding.shape !== expected.shape || binding.format !== expected.format) {
-    return invalid(
+  const stateFail = (reason: 'foreign-renderer' | 'generation-mismatch') =>
+    invalidTargetState({
+      operation: 'source',
+      reason,
+      state: 'active',
+      generation: binding.generation,
+    });
+  if (binding.target !== expected.target) return stateFail('foreign-renderer');
+  if (binding.generation !== expected.generation) return stateFail('generation-mismatch');
+  if (binding.shape !== expected.shape || binding.format !== expected.format)
+    return invalidTargetDescriptor(
       'descriptor',
       { shape: binding.shape, format: binding.format },
       'matching target descriptor',
     );
-  }
-  if (
-    binding.view.dimension !== expected.dimension ||
-    binding.view.mipLevel !== expected.mipLevel
-  ) {
-    return invalid('view', binding.view, 'matching target view subresource');
-  }
+  if (binding.view.dimension !== expected.dimension || binding.view.mipLevel !== expected.mipLevel)
+    return invalidTargetDescriptor('view', binding.view, 'matching target view subresource');
   return { ok: true, value: undefined };
 }

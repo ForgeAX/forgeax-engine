@@ -62,6 +62,16 @@ export function rosterGet(root: Roster | undefined, key: number): number | undef
   return keys[index] === key ? (values[index] as number) : undefined;
 }
 
+function spliceColumn(src: Float64Array, index: number, inserted?: number): Float64Array {
+  const out = new Float64Array(src.length + (inserted === undefined ? -1 : 1));
+  out.set(src.subarray(0, index));
+  if (inserted !== undefined) {
+    out[index] = inserted;
+    out.set(src.subarray(index), index + 1);
+  } else out.set(src.subarray(index + 1), index);
+  return out;
+}
+
 export function rosterPut(root: Roster | undefined, key: number, value: number): Roster {
   if (root === undefined)
     return place(undefined, page(Float64Array.of(key), Float64Array.of(value)));
@@ -74,16 +84,9 @@ export function rosterPut(root: Roster | undefined, key: number, value: number):
     nextValues[index] = value;
     return put(root, page(keys, nextValues), 0, node.key, keys.length);
   }
-  const length = keys.length + 1;
-  const nextKeys = new Float64Array(length);
-  const nextValues = new Float64Array(length);
-  nextKeys.set(keys.subarray(0, index));
-  nextValues.set(values.subarray(0, index));
-  nextKeys[index] = key;
-  nextValues[index] = value;
-  nextKeys.set(keys.subarray(index), index + 1);
-  nextValues.set(values.subarray(index), index + 1);
-  if (length > PAGE_MAX) {
+  const nextKeys = spliceColumn(keys, index, key);
+  const nextValues = spliceColumn(values, index, value);
+  if (nextKeys.length > PAGE_MAX) {
     const rest = remove(root, 0, node.key);
     const left = page(nextKeys.slice(0, PAGE_SPLIT), nextValues.slice(0, PAGE_SPLIT));
     const right = page(nextKeys.slice(PAGE_SPLIT), nextValues.slice(PAGE_SPLIT));
@@ -133,6 +136,18 @@ export function rosterAppend(
   let next = 0;
   let last: Roster | undefined = root;
   if (last !== undefined) while (last.right !== undefined) last = last.right;
+  const fill = (
+    keys: Float64Array,
+    values: Float64Array,
+    from: number,
+    length: number,
+  ): RosterPage => {
+    for (let index = from; index < length; index++, next++) {
+      keys[index] = entries[next * 2] as number;
+      values[index] = entries[next * 2 + 1] as number;
+    }
+    return page(keys, values);
+  };
   if (last !== undefined && last.value.keys.length < PAGE_MAX) {
     const { keys, values } = last.value;
     const length = Math.min(PAGE_MAX, keys.length + count);
@@ -140,21 +155,11 @@ export function rosterAppend(
     const nextValues = new Float64Array(length);
     nextKeys.set(keys);
     nextValues.set(values);
-    for (let index = keys.length; index < length; index++, next++) {
-      nextKeys[index] = entries[next * 2] as number;
-      nextValues[index] = entries[next * 2 + 1] as number;
-    }
-    root = put(root, page(nextKeys, nextValues), 0, last.key, length);
+    root = put(root, fill(nextKeys, nextValues, keys.length, length), 0, last.key, length);
   }
   while (next < count) {
     const length = Math.min(PAGE_MAX, count - next);
-    const keys = new Float64Array(length);
-    const values = new Float64Array(length);
-    for (let index = 0; index < length; index++, next++) {
-      keys[index] = entries[next * 2] as number;
-      values[index] = entries[next * 2 + 1] as number;
-    }
-    root = place(root, page(keys, values));
+    root = place(root, fill(new Float64Array(length), new Float64Array(length), 0, length));
   }
   return root;
 }
@@ -222,13 +227,7 @@ export function rosterRemove(root: Roster | undefined, key: number): Roster | un
   if (keys[index] !== key) return root;
   const rest = remove(root, 0, node.key);
   if (keys.length === 1) return rest;
-  const nextKeys = new Float64Array(keys.length - 1);
-  const nextValues = new Float64Array(keys.length - 1);
-  nextKeys.set(keys.subarray(0, index));
-  nextValues.set(values.subarray(0, index));
-  nextKeys.set(keys.subarray(index + 1), index);
-  nextValues.set(values.subarray(index + 1), index);
-  return place(rest, page(nextKeys, nextValues));
+  return place(rest, page(spliceColumn(keys, index), spliceColumn(values, index)));
 }
 
 /** Values of the entries ranked `[start, end)`, visiting only the pages they occupy. */

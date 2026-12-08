@@ -257,6 +257,62 @@ it('revisits only changed Pass work of a sorted view across frames of unique mat
   expect(resolve()).toEqual({ sortedDrawCount: 2, reads: 1 });
 });
 
+it('updates the scene color requirement when a selected Forward pass changes', () => {
+  const initial = material(1, true);
+  const pass = initial.passes[0];
+  if (pass === undefined) throw Error('missing Forward pass');
+  const resource = new MaterialResource(initial);
+  const owner = new MaterialDispatch();
+  const slots = new SceneSlots();
+  const snapshot: RenderableSnapshot = {
+    entityKey: 0,
+    assetHandle: 1,
+    material: resource,
+    materials: [resource],
+    transform: { world: new Float32Array(16) },
+  };
+  owner.bind(0, snapshot);
+  setSceneRow(slots, 0, { slot: 0, generation: 1, entityKey: 0, snapshot });
+  for (const [color, extra, expected] of [
+    [{ srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, {}, false],
+    [{ srcFactor: 'dst-alpha' }, {}, true],
+    [{ dstFactor: 'one-minus-dst-alpha' }, {}, true],
+    [{ srcFactor: 'src-alpha-saturated' }, {}, true],
+    [{ srcFactor: 'dst-alpha' }, { colorWriteMask: 8 }, false],
+    [{ operation: 'reverse-subtract' }, {}, true],
+    [{}, { alphaToCoverageEnabled: true }, true],
+    [{ srcFactor: 'dst' }, {}, false],
+  ] as const) {
+    resource.adopt({
+      ...initial,
+      passes: [
+        {
+          ...pass,
+          renderState: {
+            ...pass.renderState,
+            ...extra,
+            blend: { color, alpha: { srcFactor: 'dst-alpha' } },
+          },
+        },
+      ],
+    });
+    owner.adopt(resource);
+    const native = owner.query(slots.capture());
+    for (const dispatch of [native, [...native]]) {
+      for (const requested of ['weighted-blended', 'sorted'] as const) {
+        const result = resolveTransparencyView({
+          requested,
+          rgba16floatRenderable: true,
+          renderables: [snapshot],
+          materialFrame: owner.materials(),
+          dispatch,
+        });
+        expect(result.requiresWideSceneColor ?? false).toBe(expected);
+      }
+    }
+  }
+});
+
 it('sorts only culled transparent members and counts their accepted pass across pose changes', () => {
   const projection = new RenderScene();
   const owner = new MaterialDispatch();
@@ -302,8 +358,10 @@ it('sorts only culled transparent members and counts their accepted pass across 
         projection,
         tick,
         undefined,
-        (row, out) => {
-          const x = (row.entityKey + tick) % 3 === 0 ? 150 : 0;
+        (slot, _version, _content, _column, _offset, out) => {
+          const entity = projection.slotsSnapshot().readContentSlot(slot, (_row, key) => key);
+          if (entity === undefined) throw Error('missing row');
+          const x = (entity + tick) % 3 === 0 ? 150 : 0;
           out.set([x, 0, -9, x + 1, 1, -8]);
           return true;
         },

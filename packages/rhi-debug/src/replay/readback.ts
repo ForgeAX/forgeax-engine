@@ -1,14 +1,12 @@
-import type {
-  Buffer,
-  MappedBuffer,
-  RhiCommandEncoder,
-  RhiDevice,
-  Texture,
-} from '@forgeax/engine-rhi';
+import type { Buffer, MappedBuffer, RhiDevice, Texture } from '@forgeax/engine-rhi';
 import { textureReadbackLayout } from '@forgeax/engine-rhi';
-import { err, isCompressedFormat, mipDimension, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError, type RhiDebugErrorFor } from '../errors';
-import { readbackTexturePixelsBatch, type TextureReadbackBatchRequest } from '../readback';
+import { isCompressedFormat, mipDimension, ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError, type RhiDebugErrorFor } from '../errors';
+import {
+  readbackSingleTextureSlice,
+  readbackTexturePixelsBatch,
+  type TextureReadbackBatchRequest,
+} from '../readback';
 import { isDepth32FloatCopySource, readbackDepthTexture } from '../readback-depth';
 import type { CreateShaderModuleFn } from '../recorder';
 import { projectTextureExtent } from '../texel-layout';
@@ -346,6 +344,28 @@ async function readTexture(
   const width = mipDimension(size.width, mipLevel);
   const height = mipDimension(size.height, mipLevel);
   const requestedAspect = textureAspect(subresource);
+  const copySlice = async (
+    bytesPerBlock: number,
+    aspect: GPUTextureAspect,
+  ): Promise<Result<ReplayReadbackPayload, RhiDebugError>> => {
+    const { rowBytes, bytesPerRow, byteLength } = textureReadbackLayout(width, height, {
+      blockWidth: 1,
+      blockHeight: 1,
+      bytesPerBlock,
+    });
+    const bytes = await readCopy(device, entry.resource.value as Texture, byteLength, {
+      mipLevel,
+      arrayLayer,
+      aspect,
+      width,
+      height,
+      bytesPerRow,
+      rowBytes,
+    });
+    return !bytes.ok
+      ? bytes
+      : ok({ resourceId, kind: 'texture', format, width, height, bytes: bytes.value });
+  };
   if (isDepthStencilTextureFormat(format)) {
     if (requestedAspect === 'all') {
       return readbackUnsupported(
@@ -354,24 +374,7 @@ async function readTexture(
         `${format} requires an explicit depth-only or stencil-only aspect`,
       );
     }
-    if (requestedAspect === 'stencil-only') {
-      const layout = textureReadbackLayout(width, height, {
-        blockWidth: 1,
-        blockHeight: 1,
-        bytesPerBlock: 1,
-      });
-      const bytes = await readCopy(device, entry.resource.value as Texture, layout.byteLength, {
-        mipLevel,
-        arrayLayer,
-        aspect: 'stencil-only',
-        width,
-        height,
-        bytesPerRow: layout.bytesPerRow,
-        rowBytes: width,
-      });
-      if (!bytes.ok) return bytes;
-      return ok({ resourceId, kind: 'texture', format, width, height, bytes: bytes.value });
-    }
+    if (requestedAspect === 'stencil-only') return copySlice(1, 'stencil-only');
   }
   if (isDepthTextureFormat(format)) {
     if (requestedAspect === 'stencil-only') {
@@ -389,25 +392,11 @@ async function readTexture(
       undefined,
       isDepth32FloatCopySource(format, numberField(descriptor, 'usage')),
     );
-    if (!bytes.ok) return bytes;
-    return ok({ resourceId, kind: 'texture', format, width, height, bytes: bytes.value });
+    return !bytes.ok
+      ? bytes
+      : ok({ resourceId, kind: 'texture', format, width, height, bytes: bytes.value });
   }
-  const { rowBytes, bytesPerRow, byteLength } = textureReadbackLayout(width, height, {
-    blockWidth: 1,
-    blockHeight: 1,
-    bytesPerBlock: texelBytes,
-  });
-  const bytes = await readCopy(device, entry.resource.value as Texture, byteLength, {
-    mipLevel,
-    arrayLayer,
-    aspect: requestedAspect,
-    width,
-    height,
-    bytesPerRow,
-    rowBytes,
-  });
-  if (!bytes.ok) return bytes;
-  return ok({ resourceId, kind: 'texture', format, width, height, bytes: bytes.value });
+  return copySlice(texelBytes, requestedAspect);
 }
 
 function readbackUnsupported(
@@ -415,58 +404,16 @@ function readbackUnsupported(
   format: string,
   reason: string,
 ): Result<never, RhiDebugError> {
-  return err(
-    createRhiDebugError('readback-unsupported', {
-      stage: 'readback',
-      resourceId,
-      format,
-      reason,
-    }),
-  );
+  return debugFailure('readback-unsupported', {
+    stage: 'readback',
+    resourceId,
+    format,
+    reason,
+  });
 }
 
 /** Own the staging lifetime through encoding, submission, mapping and detached output. */
-async function copyReadbackBytes(
-  device: RhiDevice,
-  bufferSize: number,
-  mappedSize: number,
-  kind: 'buffer' | 'texture',
-  encode: (encoder: RhiCommandEncoder, staging: Buffer) => void,
-  read: (mapped: Uint8Array) => Uint8Array,
-): Promise<Result<Uint8Array, RhiDebugError>> {
-  let staging: Buffer | undefined;
-  let mapped: MappedBuffer | undefined;
-  try {
-    const created = device.createBuffer({ size: bufferSize, usage: COPY_DST_MAP_READ });
-    if (!created.ok)
-      return readbackFailure(`staging buffer creation failed: ${created.error.code}`);
-    staging = created.value;
-    const encoderResult = device.createCommandEncoder({});
-    if (!encoderResult.ok)
-      return readbackFailure(`readback encoder creation failed: ${encoderResult.error.code}`);
-    const encoder = encoderResult.value;
-    encode(encoder, staging);
-    const finished = encoder.finish();
-    if (!finished.ok)
-      return readbackFailure(`readback encoder finish failed: ${finished.error.code}`);
-    const submitted = device.queue.submit([finished.value]);
-    if (!submitted.ok) return readbackFailure(`readback submit failed: ${submitted.error.code}`);
-    await device.queue.onSubmittedWorkDone();
-    const mappedResult = await staging.mapAsync(GPU_MAP_MODE_READ);
-    if (!mappedResult.ok) return readbackFailure(`readback map failed: ${mappedResult.error.code}`);
-    mapped = mappedResult.value;
-    const range = mapped.getMappedRange(0, mappedSize);
-    if (!range.ok) return readbackFailure(`readback mapped range failed: ${range.error.code}`);
-    return ok(read(new Uint8Array(range.value)));
-  } catch (cause) {
-    return readbackFailure(`${kind} readback failed: ${messageOf(cause)}`);
-  } finally {
-    if (mapped !== undefined) mapped.unmap();
-    if (staging !== undefined) device.destroyBuffer(staging);
-  }
-}
-
-function copyBufferBytes(
+async function copyBufferBytes(
   device: RhiDevice,
   source: Buffer,
   sourceOffset: number,
@@ -475,21 +422,44 @@ function copyBufferBytes(
   const alignedSourceOffset = sourceOffset - (sourceOffset % 4);
   const leadingBytes = sourceOffset - alignedSourceOffset;
   const copySize = align4(leadingBytes + size);
-  return copyReadbackBytes(
-    device,
-    Math.max(4, copySize),
-    copySize,
-    'buffer',
-    (encoder, staging) =>
-      encoder.copyBufferToBuffer(source, alignedSourceOffset, staging, 0, copySize),
-    (bytes) => bytes.slice(leadingBytes, leadingBytes + size),
-  );
+  let staging: Buffer | undefined;
+  let mapped: MappedBuffer | undefined;
+  try {
+    const created = device.createBuffer({
+      size: Math.max(4, copySize),
+      usage: COPY_DST_MAP_READ,
+    });
+    if (!created.ok)
+      return readbackFailure(`staging buffer creation failed: ${created.error.code}`);
+    staging = created.value;
+    const encoderResult = device.createCommandEncoder({});
+    if (!encoderResult.ok)
+      return readbackFailure(`readback encoder creation failed: ${encoderResult.error.code}`);
+    encoderResult.value.copyBufferToBuffer(source, alignedSourceOffset, staging, 0, copySize);
+    const finished = encoderResult.value.finish();
+    if (!finished.ok)
+      return readbackFailure(`readback encoder finish failed: ${finished.error.code}`);
+    const submitted = device.queue.submit([finished.value]);
+    if (!submitted.ok) return readbackFailure(`readback submit failed: ${submitted.error.code}`);
+    await device.queue.onSubmittedWorkDone();
+    const mappedResult = await staging.mapAsync(GPU_MAP_MODE_READ);
+    if (!mappedResult.ok) return readbackFailure(`readback map failed: ${mappedResult.error.code}`);
+    mapped = mappedResult.value;
+    const range = mapped.getMappedRange(0, copySize);
+    if (!range.ok) return readbackFailure(`readback mapped range failed: ${range.error.code}`);
+    return ok(new Uint8Array(range.value).slice(leadingBytes, leadingBytes + size));
+  } catch (cause) {
+    return readbackFailure(`buffer readback failed: ${messageOf(cause)}`);
+  } finally {
+    if (mapped !== undefined) mapped.unmap();
+    if (staging !== undefined) device.destroyBuffer(staging);
+  }
 }
 
 function copyTextureBytes(
   device: RhiDevice,
   source: Texture,
-  bufferSize: number,
+  _bufferSize: number,
   copy: {
     readonly mipLevel: number;
     readonly arrayLayer: number;
@@ -500,42 +470,16 @@ function copyTextureBytes(
     readonly rowBytes: number;
   },
 ): Promise<Result<Uint8Array, RhiDebugError>> {
-  return copyReadbackBytes(
-    device,
-    bufferSize,
-    bufferSize,
-    'texture',
-    (encoder, staging) =>
-      encoder.copyTextureToBuffer(
-        {
-          texture: source,
-          mipLevel: copy.mipLevel,
-          origin: { x: 0, y: 0, z: copy.arrayLayer },
-          aspect: copy.aspect,
-        },
-        {
-          buffer: staging,
-          offset: 0,
-          bytesPerRow: copy.bytesPerRow,
-          rowsPerImage: copy.height,
-        },
-        { width: copy.width, height: copy.height, depthOrArrayLayers: 1 },
-      ),
-    (padded) => {
-      const bytes = new Uint8Array(copy.rowBytes * copy.height);
-      for (let row = 0; row < copy.height; row++) {
-        bytes.set(
-          padded.subarray(row * copy.bytesPerRow, row * copy.bytesPerRow + copy.rowBytes),
-          row * copy.rowBytes,
-        );
-      }
-      return bytes;
-    },
-  );
+  return readbackSingleTextureSlice(device, 'texture', source, copy.width, copy.height, {
+    bytesPerBlock: copy.rowBytes / copy.width,
+    mipLevel: copy.mipLevel,
+    baseArrayLayer: copy.arrayLayer,
+    aspect: copy.aspect,
+  });
 }
 
 function readbackFailure(cause: string): Result<never, RhiDebugErrorFor<'readback-failed'>> {
-  return err(createRhiDebugError('readback-failed', { stage: 'readback', cause }));
+  return debugFailure('readback-failed', { stage: 'readback', cause });
 }
 
 function recordField(

@@ -51,7 +51,7 @@ export interface DynamicTextureDevice {
   }): Result<Texture, RhiError>;
   createTextureView(texture: Texture, desc: Record<string, never>): Result<TextureView, RhiError>;
   destroyTexture(texture: Texture): Result<void, RhiError>;
-  /** Record prewarmed mips into the Renderer encoder; release scratch after submit/abort. */
+  /** Record mips into the Renderer encoder; release scratch after submit/abort. */
   encodeMipmaps?: (
     encoder: RhiCommandEncoder,
     texture: Texture,
@@ -161,9 +161,7 @@ export class DynamicTextureStore {
    * map belong to the old device and cannot be reused after renderer recovery.
    */
   configureGpuDevice(device: DynamicTextureDevice): void {
-    if (this.device !== undefined && this.device !== device) {
-      this.destroyAll();
-    }
+    if (this.device !== undefined && this.device !== device) this.destroyAll();
     this.device = device;
   }
 
@@ -313,9 +311,7 @@ export class DynamicTextureStore {
     entry.writes++;
     entry.flipY = flipY;
     entry.generateMipmaps = generateMipmaps;
-    if (entry.mipLevelCount > 1) {
-      this.pendingMips.set(entry, entry.writes);
-    }
+    if (entry.mipLevelCount > 1) this.pendingMips.set(entry, entry.writes);
     if (entry !== previous) {
       this.install(key, entry, signal);
       if (previous !== undefined) {
@@ -376,7 +372,7 @@ export class DynamicTextureStore {
               new RhiError({
                 code: 'rhi-not-available',
                 expected: 'dynamic mipmap encoder is configured',
-                hint: 'use adaptDynamicTextureDevice with prewarmed mipmap pipelines',
+                hint: 'configure the Renderer device and its mipmap encoder',
               }),
             )
           );

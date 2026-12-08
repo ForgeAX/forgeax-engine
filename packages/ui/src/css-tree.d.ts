@@ -7,7 +7,11 @@ declare module 'css-tree/dist/csstree.esm' {
     property?: string;
     important?: boolean | string;
     value?: string | CssNode;
-    children?: Iterable<CssNode>;
+    children?: Iterable<CssNode> & {
+      readonly first: CssNode | null;
+      readonly isEmpty: boolean;
+      some(predicate: (node: CssNode) => boolean): boolean;
+    };
     prelude?: CssNode | null;
     block?: CssNode | null;
     left?: CssNode;

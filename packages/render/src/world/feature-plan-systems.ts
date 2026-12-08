@@ -1,16 +1,9 @@
-import {
-  defineComponent,
-  defineResource,
-  defineSystem,
-  type EntityHandle,
-  type World,
-} from '@forgeax/engine-ecs';
+import { defineResource, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { type BindGroup, err, ok, type Result, type RhiError } from '@forgeax/engine-rhi';
 import {
   getRenderFeaturePlanExecutionProjection,
   type RenderFeatureFrameResult,
 } from '../features/host';
-
 import { postProcessShaderEntrySignature } from '../fullscreen-post-process-pass';
 import { adoptPreparedMaterialBindings } from '../record/prepared-material-bindings';
 import type { RenderSystemInternals } from '../record/render-context';
@@ -29,9 +22,21 @@ import {
 } from './feature-systems';
 import { ViewRecorder } from './render-views';
 import { RenderCleanup, RenderQueue, renderSubmission, renderWorldFor } from './render-world';
-import { readViewField, readViewState, requireViewField } from './view-field';
+import {
+  addSimpleSystem,
+  attachViewStates,
+  defineViewStateComponent,
+  type PendingViewStates,
+  readViewState,
+  requireViewState,
+} from './view-field';
+import { currentViewState } from './view-frame-systems';
 import { recordContext } from './view-record-context';
-import { ownerOf, type PostProcessSettlement, type ViewSettlementOwner } from './view-settlement';
+import {
+  type PostProcessSettlement,
+  requireViewOwner,
+  type ViewSettlementOwner,
+} from './view-settlement';
 
 /*
  * A view's composite/post plan. `render-feature-plan` (RenderQueue) runs after
@@ -85,15 +90,10 @@ interface ViewFeaturePlanState {
   taken: boolean;
 }
 
-/** A recording view's Feature plan; written only by `render-feature-plan`. */
-export const ViewFeaturePlans = defineComponent('ViewFeaturePlans', {
-  state: 'unique<ViewFeaturePlans>',
-});
+export const ViewFeaturePlans = defineViewStateComponent('ViewFeaturePlans');
 
 function planStateOf(world: World, entity: EntityHandle): ViewFeaturePlanState | undefined {
-  const state = readViewState<ViewFeaturePlanState>(world, entity, ViewFeaturePlans);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state : undefined;
+  return currentViewState<ViewFeaturePlanState>(world, entity, ViewFeaturePlans);
 }
 
 /** The view's Feature plan of this renderer frame; undefined when the system did not plan it. */
@@ -108,11 +108,6 @@ export function viewFeaturePlanOf(
 export interface FeaturePlanMissing {
   readonly code: 'feature-plan-missing';
   readonly system: typeof RENDER_FEATURE_PLAN_SYSTEM;
-}
-
-/** The message of a missing Feature plan. */
-export function featurePlanMissingMessage(missing: FeaturePlanMissing): string {
-  return `${missing.system} did not plan the recorded view`;
 }
 
 /**
@@ -248,81 +243,48 @@ function planView(
   }
 }
 
-/**
- * Register `render-feature-plan` (RenderQueue) and `render-feature-plan-release`
- * (RenderCleanup) once. A plan failure is stored with its closed code, never thrown.
- */
 export function registerFeaturePlanSystems(world: World): void {
   if (world.hasResource(FeaturePlanSystems)) return;
   world.insertResource(FeaturePlanSystems, true);
-  const systemToken1 = defineSystem({
-    sets: [RenderFeaturePlanOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderQueue, {
+    set: RenderFeaturePlanOrder,
     name: RENDER_FEATURE_PLAN_SYSTEM,
     queries: [{ read: [ViewRecorder, ViewFeatureInput], optional: [ViewFeaturePlans] }],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
-      const first: { entity: EntityHandle; state: ViewFeaturePlanState }[] = [];
-
+    fn: (w, [rows]) => {
+      const frame = renderSubmission(w).frame;
+      let first: PendingViewStates<ViewFeaturePlanState> | undefined;
       rows.forEach((row) => {
         const entity = row.entity;
-
-        const input = world
-          .resolveUniqueRef<ViewFeatureInputState>(
-            requireViewField(world, entity, ViewFeatureInput, 'state'),
-          )
-          .unwrap();
+        const input = requireViewState<ViewFeatureInputState>(w, entity, ViewFeatureInput);
         if (input.frame !== frame) return;
-        const outcome = planView(
-          world,
-          input,
-          ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
-        );
+        const outcome = planView(w, input, requireViewOwner(w, entity));
         if (outcome === undefined) return;
-        const stored = readViewField(world, entity, ViewFeaturePlans, 'state');
-        if (stored === undefined) {
-          first.push({ entity: entity, state: { frame, outcome, taken: false } });
+        const state = readViewState<ViewFeaturePlanState>(w, entity, ViewFeaturePlans);
+        if (state === undefined) {
+          first ??= [];
+          first.push({ entity, state: { frame, outcome, taken: false } });
           return;
         }
-        const state = world.resolveUniqueRef<ViewFeaturePlanState>(stored).unwrap();
         state.frame = frame;
         state.outcome = outcome;
         state.taken = false;
       });
-      // A view's first plan attaches its component after the iteration.
-      for (const { entity, state } of first)
-        world
-          .addComponent(entity, {
-            component: ViewFeaturePlans,
-            data: { state: world.allocUniqueRef('ViewFeaturePlans', state) },
-          })
-          .unwrap();
+      attachViewStates(w, ViewFeaturePlans, first);
     },
   });
-  world.addSystem(RenderQueue, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderCleanup, {
     name: RENDER_FEATURE_PLAN_RELEASE_SYSTEM,
     queries: [{ read: [ViewFeaturePlans] }],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
-
+    fn: (w, [rows]) => {
+      const frame = renderSubmission(w).frame;
       rows.forEach((row) => {
-        const entity = row.entity;
-
-        const state = world
-          .resolveUniqueRef<ViewFeaturePlanState>(
-            requireViewField(world, entity, ViewFeaturePlans, 'state'),
-          )
-          .unwrap();
+        const state = requireViewState<ViewFeaturePlanState>(w, row.entity, ViewFeaturePlans);
         if (state.frame !== frame || state.taken || state.outcome.kind !== 'planned') return;
         state.taken = true;
-        // No compile read the candidate: release its unpublished parameter buffers.
         state.outcome.plan.candidate?.onAbandoned?.();
       });
     },
   });
-  world.addSystem(RenderCleanup, systemToken2).unwrap();
 }
 
 const FeaturePlanSystems = defineResource<boolean>('FeaturePlanSystems');

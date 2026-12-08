@@ -82,7 +82,7 @@ function updateSnapshot(value: RenderableSnapshot) {
 describe('GPU-driven batch topology and CPU oracle', () => {
   it('shares one batch per LOD chain and reserves one indirect command per level', () => {
     const projection = new RenderScene();
-    const lods = [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.5 }];
+    const lods = [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.5 }];
     projection.apply([
       updateSnapshot({ ...snapshot(1, 0), lods }),
       updateSnapshot({ ...snapshot(2, 4), lods }),
@@ -123,7 +123,16 @@ describe('GPU-driven batch topology and CPU oracle', () => {
 
   it('selects LOD levels and crossfade pairs on the GPU, never from a CPU height payload', () => {
     expect(GPU_DRIVEN_VIEW_WGSL).toContain('LodViewConstants');
-    expect(GPU_DRIVEN_VIEW_WGSL).toContain('primitiveHeight(primitive, rootWorld)');
+    // Each Instances row selects from its composed matrix (root * instance),
+    // the same one frustum and occlusion tests use, in both cull phases.
+    expect(GPU_DRIVEN_VIEW_WGSL).toContain('candidateHeight(primitive, world)');
+    expect(GPU_DRIVEN_VIEW_WGSL.match(/candidateLod\(candidate, primitive, world\)/g)?.length).toBe(
+      2,
+    );
+    expect(GPU_DRIVEN_VIEW_WGSL).not.toMatch(/candidateLod\([^)]*rootWorld/);
+    expect(GPU_DRIVEN_VIEW_WGSL).toMatch(
+      /let world = rootWorld \* transforms\[instance\.transformIndex\]\.currentWorld;\s*let lod = candidateLod\(candidate, primitive, world\);/,
+    );
     expect(GPU_DRIVEN_VIEW_WGSL).toContain('lodCrossfade(height, rows');
     expect(GPU_DRIVEN_VIEW_WGSL).toMatch(
       /if \(lod\.paired\) \{ countVisible\(candidate\.batchIndex, candidateIndex, level \+ 1u\); \}/,

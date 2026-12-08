@@ -997,6 +997,16 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
     ).unwrap();
     expect(acceptWaterMeshViewForRenderer(water, next)).toBe(false);
     expect(acceptWaterMeshViewForRenderer(water, restored)).toBe(true);
+    water.retireWaterMeshZone(zoneGuid);
+    const replacement = buildWaterZoneMeshViewForRenderer(
+      water,
+      zoneGuid,
+      2,
+      zone,
+      view('camera:a'),
+    ).unwrap();
+    expect(acceptWaterMeshViewForRenderer(water, restored)).toBe(false);
+    expect(acceptWaterMeshViewForRenderer(water, replacement)).toBe(true);
     water.observeWaterMeshViewDevice('camera:a', 3);
     water.observeWaterMeshViewDevice('camera:a', 4);
     expect(water.zoneMeshView(zoneGuid, 'camera:a')).toBeUndefined();

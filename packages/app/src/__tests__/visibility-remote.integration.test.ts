@@ -4,7 +4,7 @@ import { Visibility } from '@forgeax/engine-render';
 import { defaultConnect } from '@forgeax/engine-types/inspector-client';
 import { describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import { createApp } from '../create-app';
+import { createAppFromAssemble as createApp } from '../app-assembly';
 import { testPlatform } from './platform-fixture';
 
 async function introspect(port: number): Promise<Record<string, unknown>> {

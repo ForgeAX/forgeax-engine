@@ -52,6 +52,7 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
                       s.address === address &&
                       s.context.pipeline !== 'ray' &&
                       (s.context.lodCoverage === true) === lodCoverage &&
+                      s.context.inlineReflection !== true &&
                       s.context.capability === capability &&
                       (s.context.visibleSurface === true) === visibleSurface &&
                       (s.context.viewClipping === true) === viewClipping &&

@@ -1,6 +1,7 @@
 import type { World } from '@forgeax/engine-ecs';
 import { ok } from '@forgeax/engine-types';
 import type { CompiledSceneEntity } from './keyed';
+import { drainSteps } from './state.js';
 
 /**
  * Topological sort over the implicit ChildOf graph (parents before children).
@@ -19,10 +20,7 @@ export function sceneTopoSort(
   indeg.fill(0);
   const visited = world.frameArena.alloc(Uint8Array, n).unwrap();
   visited.fill(0);
-  const steps = sceneTopoSortWithStorage(nodes, indeg, visited, false);
-  let next = steps.next();
-  while (!next.done) next = steps.next();
-  return next.value;
+  return drainSteps(sceneTopoSortWithStorage(nodes, indeg, visited, false));
 }
 
 /** Owned scratch may span continuations; no FrameArena view escapes a frame. */

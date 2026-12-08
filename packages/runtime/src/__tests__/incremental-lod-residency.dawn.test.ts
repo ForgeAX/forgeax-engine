@@ -37,7 +37,7 @@ it('submits resident LOD1, then admits late LOD2 without using retired mesh buff
   const root = testAssets(world)
     .create({
       ...coloredMesh(0),
-      lods: [{ mesh: middle, screenCoverage: 0.9 }],
+      lods: [{ mesh: middle, screenSize: 0.9 }],
       lodHysteresis: 0,
     })
     .unwrap();
@@ -120,8 +120,8 @@ it('submits resident LOD1, then admits late LOD2 without using retired mesh buff
     assets
       .update(root, {
         lods: [
-          { mesh: middle, screenCoverage: 0.9 },
-          { mesh: lowest, screenCoverage: 0.8 },
+          { mesh: middle, screenSize: 0.9 },
+          { mesh: lowest, screenSize: 0.8 },
         ],
       })
       .unwrap();

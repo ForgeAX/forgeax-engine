@@ -78,6 +78,31 @@ function observeNativeInput(): void {
     );
 }
 
+function waitForReadyFrames(page: Page, target: number): Promise<void> {
+  return page.evaluate(
+    (count) =>
+      new Promise<void>((done, reject) => {
+        const check = () => {
+          if ((globalThis.__forgeaxWorkerPresentation?.readyCount ?? 0) < count) return;
+          clearTimeout(timer);
+          window.removeEventListener('forgeax:frame-completed', check, true);
+          done();
+        };
+        const timer = setTimeout(() => {
+          window.removeEventListener('forgeax:frame-completed', check, true);
+          reject(
+            new Error(
+              `Ready frames ${globalThis.__forgeaxWorkerPresentation?.readyCount ?? 0}/${count} after 240 seconds`,
+            ),
+          );
+        }, 240_000);
+        window.addEventListener('forgeax:frame-completed', check, true);
+        check();
+      }),
+    target,
+  );
+}
+
 async function workerProjectDirectory(
   prepared: { readonly scratch: string; readonly root: string } | undefined,
   sourceRoot: string,
@@ -253,7 +278,9 @@ it('new game-3d defaults to combined workers with visible UI, input, physics and
     context.signal.throwIfAborted();
     const executablePath = [
       process.env.FORGEAX_BROWSER_EXECUTABLE,
-      '/opt/google/chrome-beta/chrome',
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/opt/google/chrome/chrome',
+      '/usr/bin/google-chrome',
       '/usr/bin/google-chrome',
       chromium.executablePath(),
     ].find((path): path is string => path !== undefined && existsSync(path));
@@ -507,12 +534,17 @@ it('new game-3d defaults to combined workers with visible UI, input, physics and
     );
     const frameWaitStarted = performance.now();
     const framePage = page;
-    const frameSamples: { elapsedMs: number; execution: ExecutionReport | null }[] = [];
+    const frameSamples: {
+      elapsedMs: number;
+      readyCount: number;
+      execution: ExecutionReport | null;
+    }[] = [];
     const sampleFrames = async () => {
-      const execution = await framePage.evaluate(
-        () => globalThis.__forgeaxGameInspection?.renderer().execution ?? null,
-      );
-      const sample = { elapsedMs: Math.round(performance.now() - frameWaitStarted), execution };
+      const progress = await framePage.evaluate(() => ({
+        readyCount: globalThis.__forgeaxWorkerPresentation?.readyCount ?? 0,
+        execution: globalThis.__forgeaxGameInspection?.renderer().execution ?? null,
+      }));
+      const sample = { elapsedMs: Math.round(performance.now() - frameWaitStarted), ...progress };
       frameSamples.push(sample);
       process.stdout.write(`[new-project-workers] frame-progress ${JSON.stringify(sample)}\n`);
     };
@@ -527,11 +559,7 @@ it('new game-3d defaults to combined workers with visible UI, input, physics and
       // CI qualifies sixty completed real frames; the 300-frame soak remains
       // available outside CI. Keep the complete interaction and resize journey.
       const completedFrames = process.env.FORGEAX_BROWSER_CI_LIGHTWEIGHT === '1' ? 60 : 300;
-      await page.waitForFunction(
-        (frames) => (globalThis.__forgeaxWorkerPresentation?.readyCount ?? 0) >= frames,
-        completedFrames,
-        { timeout: 240_000 },
-      );
+      await waitForReadyFrames(page, completedFrames);
     } finally {
       clearInterval(sampleTimer);
       await sampling;
@@ -566,12 +594,7 @@ it('new game-3d defaults to combined workers with visible UI, input, physics and
     const readyAtResize = await page.evaluate(
       () => globalThis.__forgeaxWorkerPresentation?.readyCount ?? 0,
     );
-    await page.waitForFunction(
-      (before) => (globalThis.__forgeaxWorkerPresentation?.readyCount ?? 0) >= before + 60,
-      readyAtResize,
-      // The outer 480-second deadline and sixty completed resized frames remain.
-      { timeout: 240_000 },
-    );
+    await waitForReadyFrames(page, readyAtResize + 60);
     expect((await read()).animation.walkWeight).toBe(0);
     await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     await touch.detach();

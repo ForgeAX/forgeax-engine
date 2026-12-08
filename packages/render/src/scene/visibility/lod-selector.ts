@@ -10,7 +10,7 @@ interface ProjectedHeightInput extends Pick<CameraSnapshot, 'projection'> {
 
 export interface LodSelectorInput {
   /** Lower-detail levels in ascending detail order; LOD0 is implicit. */
-  readonly levels: readonly Pick<MeshLodLevel, 'screenCoverage'>[];
+  readonly levels: readonly Pick<MeshLodLevel, 'screenSize'>[];
   readonly projectedHeight: number;
   readonly previousLevel: number;
   readonly hysteresis: number;
@@ -34,7 +34,13 @@ export function projectedHeight(input: ProjectedHeightInput): number {
   );
 }
 
-/** Scalar form for rendering many numeric bounds without allocating a descriptor per instance. */
+/**
+ * Screen size of a bounding sphere: its diameter over the view height
+ * (Unreal `ScreenSize`), `r / (d tan(fov / 2))` in perspective and
+ * `2r / orthoHeight` in orthographic views. `MeshLodLevel.screenSize` is
+ * compared against this value. Scalar form for many numeric bounds without a
+ * descriptor per instance.
+ */
 export function sphereProjectedHeight(
   radius: number,
   depth: number,
@@ -45,16 +51,16 @@ export function sphereProjectedHeight(
   if (!Number.isFinite(radius) || radius <= 0 || !Number.isFinite(depth)) return Number.NaN;
   if (projection === 'perspective') {
     if (fov === undefined || !Number.isFinite(fov) || fov <= 0 || depth <= 0) return Number.NaN;
-    return (2 * radius) / (depth * Math.tan(fov / 2));
+    return radius / (depth * Math.tan(fov / 2));
   }
   if (orthoHeight === undefined || !Number.isFinite(orthoHeight) || orthoHeight <= 0)
     return Number.NaN;
   return (2 * radius) / orthoHeight;
 }
 
-function rawLevel(levels: readonly Pick<MeshLodLevel, 'screenCoverage'>[], height: number): number {
+function rawLevel(levels: readonly Pick<MeshLodLevel, 'screenSize'>[], height: number): number {
   for (let index = 0; index < levels.length; index += 1) {
-    const threshold = levels[index]?.screenCoverage;
+    const threshold = levels[index]?.screenSize;
     if (threshold !== undefined && height >= threshold) return index;
   }
   return levels.length;
@@ -77,8 +83,7 @@ export function targetLodLevel(
   // boundaries even when a frame jumps over several levels.
   const thresholdIndex =
     raw > previous ? Math.min(previous, levels.length - 1) : Math.min(previous, levels.length) - 1;
-  const threshold =
-    thresholdIndex < 0 ? levels[0]?.screenCoverage : levels[thresholdIndex]?.screenCoverage;
+  const threshold = thresholdIndex < 0 ? levels[0]?.screenSize : levels[thresholdIndex]?.screenSize;
   if (threshold === undefined || !Number.isFinite(threshold)) return raw;
   if (raw > previous && height >= threshold * (1 - clampedHysteresis)) return previous;
   if (raw < previous && height < threshold * (1 + clampedHysteresis)) return previous;
@@ -86,21 +91,17 @@ export function targetLodLevel(
 }
 
 export function selectLod(input: LodSelectorInput): LodSelection {
-  const root = 0;
-  if (!Number.isFinite(input.projectedHeight) || input.projectedHeight <= 0) {
-    return { level: root, confidence: 1 };
-  }
+  if (!Number.isFinite(input.projectedHeight) || input.projectedHeight <= 0)
+    return { level: 0, confidence: 1 };
   const selected = targetLodLevel(
     input.levels,
     input.projectedHeight,
     input.historyValid ? input.previousLevel : undefined,
     input.hysteresis,
   );
-  if (input.ready[selected] === true) return { level: selected, confidence: 1 };
-  for (let level = selected - 1; level >= root; level -= 1) {
+  for (let level = selected; level >= 0; level--)
     if (input.ready[level] === true) return { level, confidence: 1 };
-  }
-  return { level: root, confidence: 1 };
+  return { level: 0, confidence: 1 };
 }
 
 /** Signed screen-door coverage: zero is full; a pair shares one threshold with opposite signs. */
@@ -116,10 +117,10 @@ export function lodDraws(
   const height = input.projectedHeight;
   if (Number.isFinite(height) && height > 0 && input.hysteresis > 0) {
     for (let level = 0; level < input.levels.length; level += 1) {
-      const threshold = input.levels[level]?.screenCoverage;
+      const threshold = input.levels[level]?.screenSize;
       if (threshold === undefined) continue;
-      const previous = input.levels[level - 1]?.screenCoverage ?? Number.POSITIVE_INFINITY;
-      const next = input.levels[level + 1]?.screenCoverage ?? 0;
+      const previous = input.levels[level - 1]?.screenSize ?? Number.POSITIVE_INFINITY;
+      const next = input.levels[level + 1]?.screenSize ?? 0;
       // Midpoints bound each band; even very dense authoring never admits three levels.
       const halfWidth = Math.min(
         threshold * Math.min(input.hysteresis, 0.99),

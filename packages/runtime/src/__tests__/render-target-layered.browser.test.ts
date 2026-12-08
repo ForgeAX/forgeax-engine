@@ -42,7 +42,10 @@ it('renders 3D slices and array layers, samples them in a material, reads back a
   canvas.width = canvas.height = LAYERED_CANVAS_SIZE;
   document.body.append(canvas);
   const recorder = attachRecorder(webgpu).unwrap();
-  const host = await constructRuntimeRendererHost(canvas, { rhi: recorder.backend.rhi });
+  const host = await constructRuntimeRendererHost(canvas, {
+    rhi: recorder.backend.rhi,
+    surfaceAlphaMode: 'premultiplied',
+  });
   if (!host.ok) throw host.error;
   try {
     const evidence = await verifyLayeredTargets(host.value.renderer, recorder);

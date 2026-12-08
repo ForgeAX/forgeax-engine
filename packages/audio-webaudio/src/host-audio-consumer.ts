@@ -11,6 +11,7 @@ import {
   validAudioStream,
 } from '@forgeax/engine-audio';
 import { audioClipKey, borrowAudioClip } from '@forgeax/engine-audio/internal';
+import type { Plugin } from '@forgeax/engine-plugin';
 import { type AudioClipAsset, AudioError } from '@forgeax/engine-types';
 import { MusicTransport } from './music-transport';
 import { WebAudioEngine } from './web-audio-engine';
@@ -29,15 +30,14 @@ export interface HostAudioConsumer {
 }
 
 function decodeError(sourceKey: string, cause: unknown): AudioError {
-  return new AudioError({
-    code: 'decode-failed',
-    expected: `browser-decodable audio bytes for sourceKey ${sourceKey}`,
-    hint: 'verify the audio media type and source bytes',
-    detail: {
+  return AudioError.fromDetail(
+    `browser-decodable audio bytes for sourceKey ${sourceKey}`,
+    {
       code: 'decode-failed',
       reason: cause instanceof Error ? cause.message : String(cause),
     },
-  });
+    'verify the audio media type and source bytes',
+  );
 }
 
 interface DecodeEntry {
@@ -143,6 +143,28 @@ export function createHostAudioConsumer(
     const pending = pendingPlays.get(entityId);
     if (pending !== undefined) pending.options = { ...pending.options, ...patch };
   };
+  const admitEntry = <T extends DecodeEntry | StreamEntry>(
+    key: string,
+    revision: number,
+    size: number,
+    msg: string,
+    make: (cached: boolean) => T,
+  ): { entry: T; cached: boolean } => {
+    const prev = sources.get(key);
+    const cached = prev === undefined || revision > prev.revision;
+    if (
+      (!prev && sources.size >= maxCachedSources) ||
+      cachedBytes() - (cached ? releasableBytes(prev) : 0) + size + engine.streamingBytes >
+        maxCachedBytes
+    )
+      throw new Error(msg);
+    if (cached) retire(prev);
+    const entry = make(cached);
+    encodedBytes += size;
+    if (cached) sources.set(key, entry);
+    bytesHighWater = Math.max(bytesHighWater, cachedBytes());
+    return { entry, cached };
+  };
   const prepareBuffer = (
     asset: AudioClipIdentity,
     sourceKey: string,
@@ -152,33 +174,23 @@ export function createHostAudioConsumer(
     let entry = sources.get(key);
     if (entry?.revision !== asset.revision) {
       if (bytes === undefined) throw new Error('audio asset version was not published');
-      // Ordered preparation may still decode an older fixed request after a new
-      // play. It completes that request without replacing the current cache.
-      const cached = entry === undefined || asset.revision > entry.revision;
-      if (
-        (!entry && sources.size >= maxCachedSources) ||
-        cachedBytes() -
-          (cached ? releasableBytes(entry) : 0) +
-          bytes.byteLength +
-          engine.streamingBytes >
-          maxCachedBytes
-      )
-        throw new Error('audio cache publication budget exceeded');
-      if (cached) retire(entry);
-      entry = {
-        kind: 'buffer',
-        revision: asset.revision,
-        bytes: bytes.slice(),
-        promise: undefined,
-        decodedBytes: 0,
-        holds: 0,
-        decoding: false,
-        cached,
-        charged: true,
-      };
-      encodedBytes += bytes.byteLength;
-      if (cached) sources.set(key, entry);
-      bytesHighWater = Math.max(bytesHighWater, cachedBytes());
+      entry = admitEntry(
+        key,
+        asset.revision,
+        bytes.byteLength,
+        'audio cache publication budget exceeded',
+        (cached): DecodeEntry => ({
+          kind: 'buffer',
+          revision: asset.revision,
+          bytes: bytes.slice(),
+          promise: undefined,
+          decodedBytes: 0,
+          holds: 0,
+          decoding: false,
+          cached,
+          charged: true,
+        }),
+      ).entry;
     }
     if (entry.kind !== 'buffer') throw new Error('asset version is not buffered audio');
     const current = entry;
@@ -358,45 +370,44 @@ export function createHostAudioConsumer(
           };
           const key = audioClipKey(intent.asset);
           let entry = sources.get(key);
-          if (intent.stream && entry?.revision !== intent.asset.revision) {
-            if (!validAudioStream(intent.stream)) {
+          const stream = intent.stream;
+          if (stream && entry?.revision !== intent.asset.revision) {
+            if (!validAudioStream(stream)) {
               lastError = {
                 sourceKey: intent.sourceKey,
-                error: new AudioError({
-                  code: 'stream-failed',
-                  expected: 'a bounded PCM16 stream manifest',
-                  hint: 'load the verified stream through the audio asset owner',
-                  detail: {
+                error: AudioError.fromDetail(
+                  'a bounded PCM16 stream manifest',
+                  {
                     code: 'stream-failed',
                     reason: 'unsupported-format',
                     message: 'invalid stream publication',
                   },
-                }),
+                  'load the verified stream through the audio asset owner',
+                ),
               };
               return intent.asset;
             }
-            const size = JSON.stringify(intent.stream).length * 2;
-            const cached = entry === undefined || intent.asset.revision > entry.revision;
-            if (
-              (!entry && sources.size >= maxCachedSources) ||
-              cachedBytes() - (cached ? releasableBytes(entry) : 0) + size + engine.streamingBytes >
-                maxCachedBytes
-            ) {
-              fail('audio stream publication exceeds the shared Host source/byte budget');
+            const size = JSON.stringify(stream).length * 2;
+            try {
+              const admitted = admitEntry(
+                key,
+                intent.asset.revision,
+                size,
+                'audio stream publication exceeds the shared Host source/byte budget',
+                (): StreamEntry => ({
+                  kind: 'stream',
+                  revision: intent.asset.revision,
+                  stream: structuredClone(stream),
+                  size,
+                  charged: true,
+                }),
+              );
+              entry = admitted.entry;
+              if (!admitted.cached) release(entry);
+            } catch (cause) {
+              fail(cause instanceof Error ? cause.message : cause);
               return intent.asset;
             }
-            if (cached) retire(entry);
-            entry = {
-              kind: 'stream',
-              revision: intent.asset.revision,
-              stream: structuredClone(intent.stream),
-              size,
-              charged: true,
-            };
-            encodedBytes += size;
-            if (cached) sources.set(key, entry);
-            else release(entry);
-            bytesHighWater = Math.max(bytesHighWater, cachedBytes());
           }
           if (
             intent.bytes === undefined &&
@@ -557,4 +568,19 @@ export function createWebAudioBackend(
     else control(command);
   };
   return backend;
+}
+
+export function webAudioPlugin(
+  engine = new WebAudioEngine(),
+  options?: Parameters<typeof createWebAudioBackend>[1],
+): Plugin {
+  return {
+    name: 'web-audio',
+    provide: 'audio',
+    apply(ctx) {
+      const backend = createWebAudioBackend(engine, options);
+      ctx.effect(() => () => backend.destroy(), 'audio/destroy-webaudio');
+      ctx.provide('audio', backend);
+    },
+  };
 }

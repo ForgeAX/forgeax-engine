@@ -13,6 +13,10 @@ import {
   ok,
   type Result,
   resolveMaterialAsset,
+  type ShaderReflection,
+  type ShaderReflectionBoundGlobal,
+  type ShaderReflectionTypeDescriptor,
+  type ShaderValueMemberReads,
   selectMaterialStaticContract,
   standardPhysicalTextureFields,
   stripWgslComments,
@@ -20,11 +24,113 @@ import {
 import { compileShader, type PreparedShaderCompiler } from '../compile.js';
 import type { ShaderError } from '../errors.js';
 import { compareDerivedMaterialInterface } from '../reflection.js';
-import { staticCardContextFailure } from './card-context.js';
-import { composeSurfaceSource, digestMaterialSourceClosure } from './compose.js';
+import {
+  composeSurfaceSource,
+  digestMaterialSourceClosure,
+  SURFACE_INPUT_FIELDS,
+} from './compose.js';
 import { generateParameterModule, type MaterialCompilation } from './cook.js';
 import { lowerStandardContract, lowerStandardPhysicalBindings } from './lower-standard-contract.js';
 import type { MaterialSourceCatalog } from './source-catalog.js';
+
+type StructReads = ShaderValueMemberReads['structs'][number];
+const RESOURCE_FACTS = [
+  'addressSpace',
+  'resourceKind',
+  'resourceAccess',
+  'textureClass',
+  'viewDimension',
+  'multisampled',
+  'storageFormat',
+] as const;
+
+function surfaceFieldType(type: ShaderReflectionTypeDescriptor): string | undefined {
+  if (type.kind === 'scalar') {
+    if (type.scalarKind === 'bool' && type.width === 1) return 'bool';
+    return type.scalarKind === 'float' && type.width === 4 ? 'f32' : undefined;
+  }
+  if (type.kind === 'vector' && type.scalarKind === 'float' && type.width === 4)
+    return `vec${type.components}<f32>`;
+  if (type.kind === 'matrix' && type.scalarKind === 'float' && type.width === 4)
+    return `mat${type.columns}x${type.rows}<f32>`;
+  return undefined;
+}
+
+function sameResource(
+  left: ShaderReflectionBoundGlobal,
+  right: ShaderReflectionBoundGlobal,
+): boolean {
+  const sample = (t: ShaderReflectionBoundGlobal['sampleType']) =>
+    t === 'float' || t === 'unfilterable-float' ? 'f32' : t;
+  const sampler = (t: ShaderReflectionBoundGlobal['samplerType']) =>
+    t === 'filtering' || t === 'non-filtering' ? 'sampler' : t;
+  return (
+    RESOURCE_FACTS.every((field) => left[field] === right[field]) &&
+    sample(left.sampleType) === sample(right.sampleType) &&
+    sampler(left.samplerType) === sampler(right.samplerType)
+  );
+}
+
+function cardInputFailure(
+  input: StructReads,
+  reflection: ShaderReflection,
+  material: ShaderReflection,
+): string | undefined {
+  if (input.fields === undefined) return 'whole SurfaceInput aggregate consumption is unavailable';
+  for (const [index, [field]] of SURFACE_INPUT_FIELDS.entries()) {
+    if (field !== 'viewDirectionWS' && field !== 'frameTime') continue;
+    const member = input.typeDescriptor.members[index];
+    if (member === undefined || input.fields.includes(member.name))
+      return `reads unavailable ${field}`;
+  }
+  if (input.consumerGlobals === undefined)
+    return 'missing typed consumer global facts; recook with the current producer';
+  for (const global of input.consumerGlobals) {
+    if (global.kind !== 'bound' || global.group !== 1)
+      return 'Surface consumer reads an unavailable renderer or private global';
+    const actual = reflection.boundGlobals.find(
+      (row) => row.group === global.group && row.binding === global.binding,
+    );
+    const expected = material.boundGlobals.find(
+      (row) => row.group === global.group && row.binding === global.binding,
+    );
+    if (actual === undefined || expected === undefined || !sameResource(actual, expected))
+      return 'Surface consumer resource does not match the derived Material interface';
+  }
+  return undefined;
+}
+
+function staticCardContextFailure(
+  reflection: ShaderReflection,
+  material: ShaderReflection,
+): string | undefined {
+  for (const [name, stage] of [
+    ['vs_card', 'vertex'],
+    ['fs_card', 'fragment'],
+  ] as const) {
+    const facts = reflection.entryPoints?.find(
+      (entry) => entry.name === name && entry.stage === stage,
+    )?.valueReads;
+    if (facts?.schemaVersion !== 'shader-value-member-reads/1')
+      return `${name}: missing typed member facts; recook with the current producer`;
+    const candidates = facts.structs.filter(
+      (row) =>
+        row.typeDescriptor.members.length === SURFACE_INPUT_FIELDS.length &&
+        SURFACE_INPUT_FIELDS.every(([, type], i) => {
+          const m = row.typeDescriptor.members[i];
+          return m !== undefined && surfaceFieldType(m.typeDescriptor) === type;
+        }),
+    );
+    if (candidates.length === 0 && stage === 'vertex') continue;
+    if (candidates.length !== 1)
+      return `${name}: ${candidates.length === 0 ? 'missing' : 'ambiguous'} authoritative SurfaceInput shape`;
+    const input = candidates[0];
+    if (input === undefined) return `${name}: missing authoritative SurfaceInput shape`;
+    const failure = cardInputFailure(input, reflection, material);
+    if (failure !== undefined) return `${name}: ${failure}`;
+  }
+  return undefined;
+}
 
 // Ray compute cannot use screen derivatives. Project Surface closures without
 // an explicit ray-context path remain raster-only; the native compiler still

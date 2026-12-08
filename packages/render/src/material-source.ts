@@ -74,30 +74,6 @@ export function materialSourceMatchesCurrent(
   return source.assets.every((asset) => scope.assetRevision(asset.handle) === asset.revision);
 }
 
-export function sameMaterialSource(
-  left: MaterialSourceSnapshot | undefined,
-  right: MaterialSourceSnapshot | undefined,
-): boolean {
-  return (
-    left === right ||
-    (left !== undefined &&
-      right !== undefined &&
-      left.root === right.root &&
-      left.revision === right.revision &&
-      left.assets.length === right.assets.length &&
-      left.assets.every((asset, index) => {
-        const other = right.assets[index];
-        return (
-          other !== undefined &&
-          asset.handle === other.handle &&
-          asset.revision === other.revision &&
-          asset.source?.guid === other.source?.guid &&
-          asset.source?.sourceKey === other.source?.sourceKey
-        );
-      }))
-  );
-}
-
 const scopes = new WeakMap<
   MaterialSourceSnapshot,
   WeakMap<RenderResourceScope, RenderResourceScope>
@@ -110,9 +86,17 @@ export function materialSourceScope(
   resolveVersion?: (handle: number, revision: number) => Asset | undefined,
 ): RenderResourceScope {
   if (source === undefined) return scope;
-  let owners = scopes.get(source);
-  const previous = owners?.get(scope);
-  if (previous !== undefined) return previous;
+  return (
+    scopes.get(source)?.get(scope) ?? installMaterialSourceScope(scope, source, resolveVersion)
+  );
+}
+
+/** The complete scope's closures refer only to its accepted assets and owner. */
+function installMaterialSourceScope(
+  scope: RenderResourceScope,
+  source: MaterialSourceSnapshot,
+  resolveVersion: ((handle: number, revision: number) => Asset | undefined) | undefined,
+): RenderResourceScope {
   type SourceAsset = MaterialSourceSnapshot['assets'][number];
   let single: SourceAsset | undefined;
   const assets = source.assets.length > 1 ? new Map<number, SourceAsset>() : undefined;
@@ -174,7 +158,7 @@ export function materialSourceScope(
   };
   if (complete) {
     // Source lookup can reenter; publish into the current owner table.
-    owners = scopes.get(source);
+    let owners = scopes.get(source);
     if (owners === undefined) {
       owners = new WeakMap();
       scopes.set(source, owners);

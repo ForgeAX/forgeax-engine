@@ -14,6 +14,17 @@ interface InternalState {
   malformNext: boolean;
 }
 
+function endpointErr<C extends EndpointErrorType['code']>(
+  code: C,
+  detail: Extract<EndpointErrorType, { readonly code: C }>['detail'],
+): Result<never, EndpointErrorType> {
+  return err(
+    new EndpointError({ code, detail } as ConstructorParameters<
+      typeof EndpointError
+    >[0]) as EndpointErrorType,
+  );
+}
+
 class MemoryEndpoint implements NetEndpoint {
   readonly _peerId: PeerId;
   _remote: MemoryEndpoint | null = null;
@@ -35,58 +46,27 @@ class MemoryEndpoint implements NetEndpoint {
   }
 
   send(peerId: PeerId, data: Uint8Array): Result<void, EndpointErrorType> {
-    if (this._closed) {
-      return err(
-        new EndpointError({
-          code: 'already-closed',
-          detail: { cause: 'endpoint is closed' },
-        }),
-      );
-    }
-    if (!this._remote || this._remote._peerId !== peerId) {
-      return err(
-        new EndpointError({
-          code: 'peer-not-found',
-          detail: { peerId },
-        }),
-      );
-    }
-    if (!this._remoteConnected) {
-      return err(
-        new EndpointError({
-          code: 'connection-closed',
-          detail: { peerId },
-        }),
-      );
-    }
+    if (this._closed) return endpointErr('already-closed', { cause: 'endpoint is closed' });
+    if (!this._remote || this._remote._peerId !== peerId)
+      return endpointErr('peer-not-found', { peerId });
+    if (!this._remoteConnected) return endpointErr('connection-closed', { peerId });
 
     const deliver = (bytes: Uint8Array) => {
-      if (this._state.delayNext) {
-        this._remote?._delayed.push({ kind: 'message', peerId: this._peerId, data: bytes });
-        this._state.delayNext = false;
-      } else {
-        this._remote?._incoming.push({ kind: 'message', peerId: this._peerId, data: bytes });
-      }
+      const target = this._state.delayNext ? this._remote?._delayed : this._remote?._incoming;
+      this._state.delayNext = false;
+      target?.push({ kind: 'message', peerId: this._peerId, data: bytes });
     };
 
     if (this._state.malformNext) {
       const corrupted = new Uint8Array(data);
-      if (corrupted.length > 0) {
-        const firstByte = corrupted[0];
-        if (firstByte !== undefined) corrupted[0] = firstByte ^ 0xff;
-      }
+      if (corrupted.length > 0) corrupted[0] = (corrupted[0] as number) ^ 0xff;
       deliver(corrupted);
       this._state.malformNext = false;
     } else {
       deliver(data);
       if (this._state.duplicateNext) {
         this._state.duplicateNext = false;
-        if (this._state.delayNext) {
-          this._remote?._delayed.push({ kind: 'message', peerId: this._peerId, data });
-          this._state.delayNext = false;
-        } else {
-          this._remote?._incoming.push({ kind: 'message', peerId: this._peerId, data });
-        }
+        deliver(data);
       }
     }
 
@@ -95,19 +75,8 @@ class MemoryEndpoint implements NetEndpoint {
 
   disconnect(peerId: PeerId): Result<void, EndpointErrorType> {
     if (!this._remote || this._remote._peerId !== peerId)
-      return err(
-        new EndpointError({
-          code: 'peer-not-found',
-          detail: { peerId },
-        }),
-      );
-    if (this._closed || !this._remoteConnected)
-      return err(
-        new EndpointError({
-          code: 'connection-closed',
-          detail: { peerId },
-        }),
-      );
+      return endpointErr('peer-not-found', { peerId });
+    if (this._closed || !this._remoteConnected) return endpointErr('connection-closed', { peerId });
     this._remoteConnected = false;
     this._delayed = [];
     this._incoming.push({ kind: 'peer-disconnected', peerId });
@@ -120,14 +89,7 @@ class MemoryEndpoint implements NetEndpoint {
   }
 
   close(): Result<void, EndpointErrorType> {
-    if (this._closed) {
-      return err(
-        new EndpointError({
-          code: 'already-closed',
-          detail: { cause: 'endpoint is already closed' },
-        }),
-      );
-    }
+    if (this._closed) return endpointErr('already-closed', { cause: 'endpoint is already closed' });
     if (this._remote && this._remoteConnected) this.disconnect(this._remote._peerId);
     this._closed = true;
     return ok(undefined);

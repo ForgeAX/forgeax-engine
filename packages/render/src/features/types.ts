@@ -70,8 +70,8 @@ export type RenderFeatureCompletion = Pick<
 /**
  * Graph placement for a producer-owned feature.
  *
- * `scene` is admitted after the opaque scene and before transmission,
- * ordinary transparency, and volumetric composition. `post` is admitted at
+ * `before-medium` consumes lit opaque color before Single Layer Water and
+ * ordinary transparency. `scene` runs after scene composition. `post` is admitted at
  * the existing post-TAA extension point. Keeping this as one closed value
  * lets the Standard owner place atmospheric transport without adding a
  * second renderer or a feature-specific side channel.
@@ -80,6 +80,7 @@ export type RenderFeaturePlacement =
   | 'environment'
   | 'scene'
   | 'after-depth'
+  | 'before-medium'
   | 'after-tonemap'
   | 'post';
 
@@ -178,18 +179,20 @@ export interface RenderFeatureExtractContext {
   readonly beginProfileWork?: (
     work: string,
   ) => import('@forgeax/engine-ecs').ScheduleWorkScope | undefined;
-  /**
-   * A publication producer may replace an exactly matching captured payload
-   * with its existing asset handle. An undefined result keeps the feature's
-   * inline value authoritative (for example a custom provider's mesh).
-   * Declare accepted handles through assetDependencies and resolve them in plan.
-   */
+  /** Publish the exact cooked program selected for a feature on a separate render receiver. */
+  readonly referenceMaterialProgram?: (specializationKey: string) => void;
   /** Capture a held exact version for in-flight work. The source asset identity stays unchanged. */
   readonly referenceAssetVersion?: (version: {
     readonly handle: number;
     readonly revision: number;
     readonly value: Asset;
   }) => void;
+  /**
+   * A publication producer may replace an exactly matching captured payload
+   * with its existing asset handle. An undefined result keeps the feature's
+   * inline value authoritative (for example a custom provider's mesh).
+   * Declare accepted handles through assetDependencies and resolve them in plan.
+   */
   readonly referenceAsset?: (identity: string | number, captured: Asset) => number | undefined;
 }
 

@@ -541,7 +541,11 @@ export async function createForgeaxVertexColorCaptureSession(
   forgeaxBundler: VertexColorForgeaxBundler,
 ): Promise<VertexColorCaptureSession> {
   const surface = createCanvas();
-  const constructed = await constructRuntimeRendererHost(surface.canvas, {}, forgeaxBundler as never);
+  const constructed = await constructRuntimeRendererHost(
+    surface.canvas,
+    { surfaceAlphaMode: 'premultiplied' },
+    forgeaxBundler as never,
+  );
   if (!constructed.ok) {
     surface.destroy();
     const error = constructed.error;

@@ -12,8 +12,8 @@ const packageId = definePackageId('01900000-0000-7000-8000-0000000c0151');
 const request: PackMeshLodRequest = {
   maxError: 0.02,
   levels: [
-    { triangleRatio: 0.5, screenCoverage: 0.5 },
-    { triangleRatio: 0.25, screenCoverage: 0.2 },
+    { triangleRatio: 0.5, screenSize: 0.5 },
+    { triangleRatio: 0.25, screenSize: 0.2 },
   ],
 };
 const derived = (key: string) => AssetGuid.format(AssetGuid.derive(packageId, key)).toLowerCase();
@@ -65,11 +65,11 @@ describe('Pack mesh LOD requests (X4)', () => {
     expect(
       root.mesh.lods?.map((level) => ({
         mesh: AssetGuid.format(level.mesh as never).toLowerCase(),
-        screenCoverage: level.screenCoverage,
+        screenSize: level.screenSize,
       })),
     ).toEqual([
-      { mesh: derived('mesh/ball/lod1'), screenCoverage: 0.5 },
-      { mesh: derived('mesh/ball/lod2'), screenCoverage: 0.2 },
+      { mesh: derived('mesh/ball/lod1'), screenSize: 0.5 },
+      { mesh: derived('mesh/ball/lod2'), screenSize: 0.2 },
     ]);
     const triangles = (entry: (typeof decoded)[number]) => (entry.mesh.indices?.length ?? 0) / 3;
     expect(triangles(lod1)).toBeLessThanOrEqual(triangles(root) * 0.5);
@@ -99,8 +99,8 @@ describe('Pack mesh LOD requests (X4)', () => {
   it('applies a per-level error budget over the request default', async () => {
     const ball = createSphereGeometry(1, 64, 32).unwrap();
     const levels = [
-      { triangleRatio: 0.2, screenCoverage: 0.5 },
-      { triangleRatio: 0.1, screenCoverage: 0.2, maxError: 0.05 },
+      { triangleRatio: 0.2, screenSize: 0.5 },
+      { triangleRatio: 0.1, screenSize: 0.2, maxError: 0.05 },
     ];
     const result = await generatePackMeshLods(
       packageId,
@@ -155,7 +155,7 @@ describe('Pack mesh LOD requests (X4)', () => {
     const ratios = await generatePackMeshLods(
       packageId,
       { 'mesh/ball': ball },
-      { 'mesh/ball': { maxError: 0.02, levels: [{ triangleRatio: 1.5, screenCoverage: 0.5 }] } },
+      { 'mesh/ball': { maxError: 0.02, levels: [{ triangleRatio: 1.5, screenSize: 0.5 }] } },
     );
     expect(ratios).toMatchObject({
       ok: false,

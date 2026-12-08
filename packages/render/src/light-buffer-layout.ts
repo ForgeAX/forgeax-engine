@@ -2,7 +2,7 @@ import { CLUSTER_LIGHT_VIEW_SLOT, CLUSTER_PARAMS_VIEW_SLOT } from './environment
 // @forgeax/engine-render - host-side DirectLightSlot ABI and buffer helpers.
 //
 // Point, Spot, Rect and additional unshadowed Directional snapshots share
-// one reflected six-row Cluster slot.
+// one reflected seven-row Cluster slot.
 // The same packer is used by the Cluster producer and every Cluster consumer.
 // No-storage devices carry a bounded unshadowed point subset in the View UBO.
 
@@ -17,7 +17,7 @@ import type {
   SpotLightSnapshot,
 } from './render-system-extract';
 // Owns the byte-frozen std430 layout (D-S2). Point, Spot, and Rect all use the
-// same six-row DirectLightSlot; the kind and resource identities are carried
+// same seven-row DirectLightSlot; the kind and resource identities are carried
 // by the metadata row. Point uses the angular lanes as neutral values. Spot
 // uses row 3's x/y/z lanes for volume shadow receiver controls and w for the
 // extended-lighting roll angle. Rect uses row 2/3 for its two tangent axes.
@@ -69,7 +69,7 @@ export const STORAGE_BUFFER_MIN_REQUIRED = 4;
  * other local-light frames require a Cluster storage transport; up to four
  * unshadowed point lights use the View-uniform raster lane.
  */
-/** Closed direct-light kind carried by the unified six-row slot. */
+/** Closed direct-light kind carried by the unified seven-row slot. */
 export const DirectLightSlotKind = {
   POINT: 0,
   SPOT: 1,
@@ -115,6 +115,8 @@ export interface ReflectedDirectLightSlotLayout {
   readonly iesProfileByteOffset: number;
   readonly cookieByteOffset: number;
   readonly rollDegByteOffset: number;
+  /** Point/Spot extended source: tube half axis xyz + sphere radius (world metres). */
+  readonly sourceOffset: number;
   readonly floatCount: number;
   readonly vec4Count: number;
   readonly lightingChannelsByteOffset: number;
@@ -143,21 +145,6 @@ type ClusterUniformGlobal = ClusterReflectionGlobal & {
   readonly span: number;
   readonly members: readonly ClusterReflectionMember[];
 };
-
-interface ClusterReflectionRows {
-  readonly position: ClusterReflectionMember;
-  readonly color: ClusterReflectionMember;
-  readonly direction: ClusterReflectionMember;
-  readonly auxiliary: ClusterReflectionMember;
-  readonly metadata: ClusterReflectionMember;
-  readonly channels: ClusterReflectionMember;
-  readonly grid: ClusterReflectionMember;
-  readonly nearFarLog: ClusterReflectionMember;
-  readonly ao: ClusterReflectionMember;
-  readonly directAo: ClusterReflectionMember;
-  readonly texture: ClusterReflectionMember;
-  readonly clusterLayout: ClusterReflectionMember;
-}
 
 function isClusterLightDataGlobal(
   global: ClusterReflectionGlobal | undefined,
@@ -201,69 +188,47 @@ function requiredClusterGlobals(
   return { lightData, uniform };
 }
 
-function requiredClusterRows(
-  lightData: ClusterLightDataGlobal,
-  uniform: ClusterUniformGlobal,
-  fields: readonly string[],
-  expectedUniformFields: readonly string[],
-): ClusterReflectionRows | undefined {
-  const slot = new Map(lightData.members.map((member) => [member.name, member]));
-  const slotMembers = fields.map((name) => slot.get(name));
-  const uniformMembers = new Map(uniform.members.map((member) => [member.name, member]));
-  const uniformRows = expectedUniformFields.map((name) => uniformMembers.get(name));
-  if (
-    slotMembers.some(
-      (member, index) =>
-        member === undefined ||
-        member.size !== 16 ||
-        member.alignment !== 16 ||
-        member.offset !== index * 16 ||
-        member.type !== (index >= 4 ? 'vec4<u32>' : 'vec4<f32>'),
-    ) ||
-    lightData.elementStride !== fields.length * 16 ||
-    uniformRows.some(
-      (member, index) =>
-        member === undefined ||
-        member.size !== 16 ||
-        member.alignment !== 16 ||
-        member.offset !== index * 16 ||
-        member.type !== (index === 1 || index === 3 ? 'vec4<f32>' : 'vec4<u32>'),
-    ) ||
-    uniform.span !== expectedUniformFields.length * 16
-  )
-    return undefined;
-  const [position, color, direction, auxiliary, metadata, channels] = slotMembers;
-  const [grid, nearFarLog, ao, directAo, texture, clusterLayout] = uniformRows;
-  if (
-    position === undefined ||
-    color === undefined ||
-    direction === undefined ||
-    auxiliary === undefined ||
-    metadata === undefined ||
-    channels === undefined ||
-    grid === undefined ||
-    nearFarLog === undefined ||
-    ao === undefined ||
-    directAo === undefined ||
-    texture === undefined ||
-    clusterLayout === undefined
-  )
-    return undefined;
-  return {
-    position,
-    color,
-    direction,
-    auxiliary,
-    metadata,
-    channels,
-    grid,
-    nearFarLog,
-    ao,
-    directAo,
-    texture,
-    clusterLayout,
-  };
+function readReflectedVec4Rows(
+  members: readonly ClusterReflectionMember[],
+  names: readonly string[],
+  byteSpan: number,
+  expectedType: (index: number) => 'vec4<f32>' | 'vec4<u32>',
+): readonly number[] | undefined {
+  if (byteSpan !== names.length * 16) return undefined;
+  const byName = new Map(members.map((member) => [member.name, member]));
+  const offsets: number[] = [];
+  for (let index = 0; index < names.length; index++) {
+    const member = byName.get(names[index] as string);
+    if (
+      member === undefined ||
+      member.size !== 16 ||
+      member.alignment !== 16 ||
+      member.offset !== index * 16 ||
+      member.type !== expectedType(index)
+    )
+      return undefined;
+    offsets.push(member.offset);
+  }
+  return offsets;
 }
+
+const DIRECT_LIGHT_SLOT_FIELDS = [
+  'position',
+  'colorTimesIntensity',
+  'direction',
+  'auxiliary',
+  'metadata',
+  'channels',
+  'source',
+] as const;
+const CLUSTER_UNIFORM_FIELDS = [
+  'grid',
+  'near_far_log',
+  'ao',
+  'direct_ao',
+  'texture',
+  'cluster_layout',
+] as const;
 
 /** Resolve the host Cluster layout from the compiler reflection published with Standard PBR. */
 export function deriveStandardClusterReflectedAbi(
@@ -287,67 +252,62 @@ function deriveStandardClusterAbiFromReflection(
   if (reflection?.schemaVersion !== 'shader-reflection/3') return undefined;
   const globals = requiredClusterGlobals(reflection);
   if (globals === undefined) return undefined;
-  const fields = [
-    'position',
-    'colorTimesIntensity',
-    'direction',
-    'auxiliary',
-    'metadata',
-    'channels',
-  ];
-  const expectedUniformFields = [
-    'grid',
-    'near_far_log',
-    'ao',
-    'direct_ao',
-    'texture',
-    'cluster_layout',
-  ] as const;
   const { lightData, uniform } = globals;
-  const rows = requiredClusterRows(lightData, uniform, fields, expectedUniformFields);
-  if (rows === undefined) return undefined;
-  const { position, color, direction, auxiliary, metadata, channels } = rows;
-  const { grid, nearFarLog, ao, directAo, texture, clusterLayout } = rows;
-  const rowByteOffsets = [
-    position.offset,
-    color.offset,
-    direction.offset,
-    auxiliary.offset,
-    metadata.offset,
-    channels.offset,
+  const slotOffsets = readReflectedVec4Rows(
+    lightData.members,
+    DIRECT_LIGHT_SLOT_FIELDS,
+    lightData.elementStride,
+    (i) => (i === 4 || i === 5 ? 'vec4<u32>' : 'vec4<f32>'),
+  );
+  const uniformOffsets = readReflectedVec4Rows(
+    uniform.members,
+    CLUSTER_UNIFORM_FIELDS,
+    uniform.span,
+    (i) => (i === 1 || i === 3 ? 'vec4<f32>' : 'vec4<u32>'),
+  );
+  if (slotOffsets === undefined || uniformOffsets === undefined) return undefined;
+  const [position, color, direction, auxiliary, metadata, channels, source] = slotOffsets as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
   ];
-  const directLightSlot = {
-    capacity: lightData.arrayLength,
-    byteSize: lightData.elementStride,
-    rowByteOffsets,
-    positionOffset: position.offset,
-    rangeOffset: position.offset + 12,
-    colorOffset: color.offset,
-    firstAngleOffset: color.offset + 12,
-    primaryAxisOffset: direction.offset,
-    secondAngleOffset: direction.offset + 12,
-    auxiliaryAxisOffset: auxiliary.offset,
-    metadataByteOffset: metadata.offset,
-    kindByteOffset: metadata.offset,
-    shadowByteOffset: metadata.offset + 4,
-    iesProfileByteOffset: metadata.offset + 8,
-    cookieByteOffset: metadata.offset + 12,
-    rollDegByteOffset: auxiliary.offset + 12,
-    floatCount: lightData.elementStride / Float32Array.BYTES_PER_ELEMENT,
-    vec4Count: lightData.elementStride / 16,
-    lightingChannelsByteOffset: channels.offset,
-  } as const;
+  const [grid, near_far_log, ao, direct_ao, texture, cluster_layout] = uniformOffsets as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
   return {
-    directLightSlot,
-    clusterUniformBytes: uniform.span,
-    clusterUniformOffsets: {
-      grid: grid.offset,
-      near_far_log: nearFarLog.offset,
-      ao: ao.offset,
-      direct_ao: directAo.offset,
-      texture: texture.offset,
-      cluster_layout: clusterLayout.offset,
+    directLightSlot: {
+      capacity: lightData.arrayLength,
+      byteSize: lightData.elementStride,
+      rowByteOffsets: slotOffsets,
+      positionOffset: position,
+      rangeOffset: position + 12,
+      colorOffset: color,
+      firstAngleOffset: color + 12,
+      primaryAxisOffset: direction,
+      secondAngleOffset: direction + 12,
+      auxiliaryAxisOffset: auxiliary,
+      metadataByteOffset: metadata,
+      kindByteOffset: metadata,
+      shadowByteOffset: metadata + 4,
+      iesProfileByteOffset: metadata + 8,
+      cookieByteOffset: metadata + 12,
+      rollDegByteOffset: auxiliary + 12,
+      sourceOffset: source,
+      floatCount: lightData.elementStride / Float32Array.BYTES_PER_ELEMENT,
+      vec4Count: lightData.elementStride / 16,
+      lightingChannelsByteOffset: channels,
     },
+    clusterUniformBytes: uniform.span,
+    clusterUniformOffsets: { grid, near_far_log, ao, direct_ao, texture, cluster_layout },
   };
 }
 
@@ -379,7 +339,24 @@ function writeSlotVec3(out: Float32Array, byteOffset: number, value: ArrayLike<n
   out[index + 2] = value[2] ?? 0;
 }
 
-/** One transport-owned staging record for the reflected six-row direct light ABI. */
+/** Row 6: tube half axis (sourceLength / 2 along the light axis) and sphere radius. */
+function writeLightSource(
+  out: Float32Array,
+  layout: ReflectedDirectLightSlotLayout,
+  snapshot: PointLightSnapshot | SpotLightSnapshot,
+): void {
+  const index = layout.sourceOffset / 4;
+  const halfLength = (snapshot.sourceLength ?? 0) / 2;
+  const axis = snapshot.kind === 'spot' ? snapshot.direction : snapshot.sourceAxis;
+  if (halfLength > 0 && axis !== undefined) {
+    out[index] = (axis[0] ?? 0) * halfLength;
+    out[index + 1] = (axis[1] ?? 0) * halfLength;
+    out[index + 2] = (axis[2] ?? 0) * halfLength;
+  }
+  out[index + 3] = snapshot.sourceRadius ?? 0;
+}
+
+/** One transport-owned staging record for the reflected seven-row direct light ABI. */
 export class DirectLightSlotWriter {
   readonly floats: Float32Array;
   private readonly words: Uint32Array;
@@ -425,12 +402,14 @@ export class DirectLightSlotWriter {
     writeSlotVec3(out, layout.colorOffset, snapshot.color);
 
     if (snapshot.kind === 'point') {
+      writeLightSource(out, layout, snapshot);
       out[layout.firstAngleOffset / 4] = snapshot.decay ?? 2;
       if (snapshot.iesProfileSlice !== undefined) {
         writeSlotVec3(out, layout.primaryAxisOffset, snapshot.axisY ?? DEFAULT_AXIS_Y);
         writeSlotVec3(out, layout.auxiliaryAxisOffset, snapshot.axisX ?? DEFAULT_AXIS_X);
       }
     } else if (snapshot.kind === 'spot') {
+      writeLightSource(out, layout, snapshot);
       out[layout.firstAngleOffset / 4] = snapshot.cosInner;
       out[layout.lightingChannelsByteOffset / 4 + 1] = packSpotDecay(snapshot.decay);
       writeSlotVec3(out, layout.primaryAxisOffset, snapshot.direction);

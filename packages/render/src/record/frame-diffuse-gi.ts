@@ -70,11 +70,10 @@ function requireRetainedScene(
   expected: string,
 ): PersistentGpuDrivenState {
   if (scene === undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
+    throw RhiError.unavailable(
       expected,
-      hint: 'prepare the ordinary deferred scene before enabling diffuse GI',
-    });
+      'prepare the ordinary deferred scene before enabling diffuse GI',
+    );
   return scene;
 }
 
@@ -95,11 +94,10 @@ function prepareProbePlacement(
     return undefined;
   }
   if (visibleSurface === undefined || scene === undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'the actual visible-surface row projection for placement',
-      hint: 'prepare the ordinary rigid deferred scene',
-    });
+    throw RhiError.unavailable(
+      'the actual visible-surface row projection for placement',
+      'prepare the ordinary rigid deferred scene',
+    );
   frameState.probePlacement ??= new RendererProbePlacement();
   frameState.probePlacement.admitMaterials(
     { internals, world, sourceScope, surfaces: visibleSurface.slotBases },
@@ -138,11 +136,10 @@ function prepareRayDiffuse(
   }
   const retained = requireRetainedScene(scene, 'a retained scene for diffuse GI');
   if (visibleSurface === undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'the frame visible-surface projection for exact diffuse GI',
-      hint: 'diffuse GI profiles enable visible surfaces; prepare the ordinary deferred scene',
-    });
+    throw RhiError.unavailable(
+      'the frame visible-surface projection for exact diffuse GI',
+      'diffuse GI profiles enable visible surfaces; prepare the ordinary deferred scene',
+    );
   frameState.rayDiffuse ??= new RendererRayDiffuse();
   frameState.rayDiffuse.prepare({
     runtime: internals,
@@ -493,12 +490,15 @@ export function consumeViewDiffuseGi(
     return { ...prepared.value, gi: { ...prepared.value.gi, probePlacement: undefined } };
   }
   const profile = internals.standardProfile;
-  if (profile?.diffuseGi !== undefined || profile?.probePlacement !== undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'the view GI the view-diffuse-gi RenderPrepare system prepared',
-      hint: 'record diffuse GI inside a Render World frame of the composition owner',
-    });
+  if (
+    internals.viewEntity !== undefined ||
+    profile?.diffuseGi !== undefined ||
+    profile?.probePlacement !== undefined
+  )
+    throw RhiError.unavailable(
+      'the view GI the view-diffuse-gi RenderPrepare system prepared',
+      'record diffuse GI inside a Render World frame of the composition owner',
+    );
   return {
     ...configureViewResolution(internals, frameState, world, sourceScope, camera),
     gi: NO_DIFFUSE_GI,
@@ -523,9 +523,14 @@ export function reprojectDiffuseGiHistory(
   const previousCameraPosition = previousTemporalView?.currentCameraPosition;
   gi.screenProbe?.reproject(
     continuousGeometry &&
+      previousTemporalView !== undefined &&
       previousViewProjection !== undefined &&
       previousCameraPosition !== undefined
-      ? { viewProjection: previousViewProjection, cameraPosition: previousCameraPosition }
+      ? {
+          viewProjection: previousViewProjection,
+          cameraPosition: previousCameraPosition,
+          jitterUv: previousTemporalView.currentJitterUv,
+        }
       : undefined,
   );
   gi.rayDiffuse?.reconstruction?.prepare(temporalView, previousTemporalView, camera);

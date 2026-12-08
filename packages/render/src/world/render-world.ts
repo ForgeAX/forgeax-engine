@@ -1,3 +1,8 @@
+// LEGACY DIRECT-RHI FREEZE: New rendering features and pipelines MUST target `KernelRenderGraph`
+// and `KernelRenderFeature` in `@forgeax/engine-render-kernel` (see `packages/render/src/kernel/`).
+// Adding new non-test source files under `packages/render/src/world/` is blocked by
+// `pnpm check:legacy-render-freeze` (bugfixes and gradual retirement only).
+
 import { defineResource, defineSchedule, type ScheduleToken, World } from '@forgeax/engine-ecs';
 
 export {
@@ -100,7 +105,7 @@ export const RenderPrepare = defineSchedule('RenderPrepare');
 export const RenderQueue = defineSchedule('RenderQueue');
 /**
  * Open the submission's one command encoder (`RenderFrameEncoder`) and compile
- * every staged view graph (`render-graph-compile`) after Queue, at the
+ * every staged view recording (`render-graph-seal`) after Queue, at the
  * submission's compile barrier, before any view records GPU work. It is the
  * only phase that owns an encoder. A submission outside an open frame (a
  * UI-only frame or a direct recording) has no Queue phase or compile barrier:

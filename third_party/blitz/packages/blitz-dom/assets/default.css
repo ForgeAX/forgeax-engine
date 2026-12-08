@@ -76,6 +76,11 @@ input[type="hidden" i] {
     display: none !important;
 }
 
+input[type="checkbox" i],
+input[type="radio" i] {
+    background: transparent;
+}
+
 input[type="checkbox"] {
     box-sizing: border-box;
     margin: 3px 3px 3px 4px;

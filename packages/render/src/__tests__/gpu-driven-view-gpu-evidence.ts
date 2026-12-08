@@ -1062,7 +1062,7 @@ export async function runGpuDrivenViewGpuEvidence(
   if (instancedDraw === undefined) throw new Error('GPU-driven LOD fixture unavailable');
   const instancedWithLod: RenderableSnapshot = {
     ...instanced,
-    lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.5 }],
+    lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.5 }],
     gpuDrivenDraws: [
       {
         ...instancedDraw,

@@ -148,11 +148,10 @@ class RowPreparation implements ResidentRowPreparation {
   step(maxWork: number): Result<ResidentRowPreparationStatus, Failure> {
     if (!Number.isSafeInteger(maxWork) || maxWork < 1)
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'a positive work grant',
-          hint: 'advance one admitted contribution at a time under the shared maintenance budget',
-        }),
+        RhiError.invalidDescriptor(
+          'a positive work grant',
+          'advance one admitted contribution at a time under the shared maintenance budget',
+        ),
       );
     if (this.retirementFailure !== undefined) throw this.retirementFailure;
     if (this.failure !== undefined) return err(this.failure);

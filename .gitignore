@@ -6,7 +6,6 @@
 /apps/hello/lod-occlusion/artifacts/
 node_modules
 dist/
-packages/dsh/lib/
 .turbo/
 coverage/
 report/
@@ -65,6 +64,10 @@ apps/**/*.tsbuildinfo
 # general whitelist exceptions; a stray committed image is a regression,
 # not a fixture. Regenerate IBL baselines via `pnpm bake:ibl-reference`
 # (writes into the submodule); charter P5 baseline-as-SSOT.
+
+# Licensed Lee Perry-Smith study inputs accompany the scan and its attribution.
+!apps/preview/research-head/albedo.png
+!apps/preview/research-head/normal.png
 
 # Generated together from the selected Preview environment source.
 packages/preview/assets/canonical-kit/sky.hdr

@@ -9,15 +9,12 @@ describe('IBL residency publication', () => {
     const precomputeCall = source.indexOf('const runResult = await runIblPrecompute({');
     const precomputeSuccess = source.indexOf('if (!runResult.ok)', precomputeCall);
     const sourceReady = source.indexOf("status: 'ready'", precomputeCall);
-    const cubeRegistration = source.indexOf('const cubeHandle = sourceHandle;', precomputeCall);
-    const mapPublication = source.indexOf(
-      'this.cubemapIdempotentMap.set(sourceId, cubeHandle, namespace);',
-      precomputeCall,
-    );
+    const returnedIdentity = source.indexOf('return ok(sourceHandle);', sourceReady);
+    const mapPublication = source.indexOf('this.cubemapGpuHandles.set(', precomputeCall);
     expect(precomputeCall).toBeGreaterThan(-1);
     expect(precomputeSuccess).toBeGreaterThan(precomputeCall);
     expect(sourceReady).toBeGreaterThan(precomputeSuccess);
-    expect(cubeRegistration).toBeGreaterThan(precomputeSuccess);
+    expect(returnedIdentity).toBeGreaterThan(sourceReady);
     expect(mapPublication).toBeGreaterThan(precomputeSuccess);
   });
 
@@ -46,10 +43,7 @@ describe('IBL residency publication', () => {
     const call = source.indexOf('const runResult = await runIblPrecompute({');
     const success = source.indexOf('if (!runResult.ok)', call);
     const ready = source.indexOf("status: 'ready'", call);
-    const map = source.indexOf(
-      'this.cubemapIdempotentMap.set(sourceId, cubeHandle, namespace);',
-      call,
-    );
+    const map = source.indexOf('this.cubemapGpuHandles.set(', call);
     expect(call).toBeGreaterThan(-1);
     expect(success).toBeGreaterThan(call);
     expect(ready).toBeGreaterThan(success);

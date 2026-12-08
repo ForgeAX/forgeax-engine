@@ -1,4 +1,4 @@
-import { World } from '@forgeax/engine-ecs';
+import { defineComponent, World } from '@forgeax/engine-ecs';
 import type { RuntimePackAssetInput } from '@forgeax/engine-pack/runtime';
 import { SceneInstance } from '@forgeax/engine-render';
 import type { SceneAsset } from '@forgeax/engine-types';
@@ -93,6 +93,46 @@ it('transient SceneInstance state is not emitted as an authored component', () =
     expect(world.get(root, SceneInstance).ok).toBe(true);
     const collected = rootsToSceneAsset(assets, world, [root]).unwrap();
     expect(collected.entities.root?.components.SceneInstance).toBeUndefined();
+  } finally {
+    assets.dispose();
+  }
+});
+
+it('keeps collected nested entity references independent of the live instance', async () => {
+  const world = new World();
+  const target = defineComponent('TargetLink', { target: 'entity', targets: 'array<entity>' });
+  registerSceneComponents(world, [target]);
+  const assets = testAssets(world);
+  try {
+    publishTestAssets(assets, [
+      {
+        guid: CHILD,
+        kind: 'scene',
+        payload: { kind: 'scene', entities: { door: { components: {} } } },
+      },
+    ]);
+    const child = (await assets.load(CHILD, 'scene')).unwrap();
+    const scene = assets
+      .create({
+        kind: 'scene',
+        entities: {
+          left: { components: {}, instance: { source: child } },
+          right: { components: {}, instance: { source: child } },
+          link: {
+            components: { TargetLink: { target: ['left', 'door'], targets: [['right', 'door']] } },
+          },
+        },
+      })
+      .unwrap();
+    const root = assets.instantiate(scene, world).unwrap();
+    const references = () =>
+      rootsToSceneAsset(assets, world, [root]).unwrap().entities.link?.components.TargetLink;
+    const first = references();
+    const expected = { target: ['left', 'door'], targets: [['right', 'door']] };
+    expect(first).toEqual(expected);
+    (first?.target as string[])[1] = 'changed';
+    ((first?.targets as string[][])[0] as string[])[0] = 'changed';
+    expect(references()).toEqual(expected);
   } finally {
     assets.dispose();
   }

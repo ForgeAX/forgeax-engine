@@ -19,10 +19,8 @@ import {
 import { ChildOf, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { type PickHit, pick } from '../pick';
-import { PickError } from '../pick-errors';
+import { PickError, type PickHit, pick, viewportToWorld } from '../pick-core';
 import { pickVertex, pickVertexOnEntity } from '../pick-vertex';
-import { viewportToWorld } from '../viewport-to-world';
 import { makeMockShaderRegistry } from './helpers/mock-shader-registry';
 
 // --- from pick.test.ts ---

@@ -1,8 +1,8 @@
 import { createVideoFrameHost } from '@forgeax/engine-graphics-extras';
-import { createTaskPool, type TaskWorkerToPoolMessage } from '@forgeax/engine-platform';
 import { addLoadWork, err, loadProgressScope, ok, type Result } from '@forgeax/engine-types';
-import { APP_ERROR_HINTS, APP_EXPECTED, AppError, type AppError as AppErrorType } from '../errors';
-import { validateExecutionBootstrapData } from './bootstrap-entry';
+import { type AppError as AppErrorType, makeAppError } from '../errors';
+import { validateExecutionBootstrapData } from './bootstrap-url';
+import { browserTaskWorker } from './browser-task-worker';
 import { forwardGpuStub } from './gpu-stub';
 import {
   type EngineToHostMessage,
@@ -11,13 +11,11 @@ import {
   type ExecutionInitMessage,
   type ExecutionReadyMessage,
   type ExecutionRenderErrorMessage,
-  forwardPipelinePreparation,
-  forwardResourceBudgets,
   type HostToEngineMessage,
+  RENDER_HOST_FIELDS,
+  rendererStartupFields,
 } from './protocol';
-import { forwardRenderBackend } from './render-backend';
 import type { BrowserRenderWorkerControl } from './render-worker-browser-channel';
-import { executionTaskKinds } from './task-kinds';
 import { type FrameNotice, WorkerFrameSource } from './worker-frame-source';
 import { shutdownWorker } from './worker-shutdown';
 
@@ -44,20 +42,14 @@ interface StartEngineWorkerOptions
 }
 
 function deadlineError(timeoutMs: number): AppErrorType {
-  return new AppError({
-    code: 'app-execution-deadline-exceeded',
-    expected: APP_EXPECTED['app-execution-deadline-exceeded'],
-    hint: APP_ERROR_HINTS['app-execution-deadline-exceeded'],
-    detail: { phase: 'handshake', timeoutMs },
-  });
+  return makeAppError('app-execution-deadline-exceeded', { phase: 'handshake', timeoutMs });
 }
 
 function startupFault(message: ExecutionFaultMessage, moduleUrl: string): AppErrorType {
-  return new AppError({
-    code: 'app-execution-bootstrap-failed',
-    expected: APP_EXPECTED['app-execution-bootstrap-failed'],
-    hint: APP_ERROR_HINTS['app-execution-bootstrap-failed'],
-    detail: { phase: 'bootstrap', moduleUrl, cause: message.detail },
+  return makeAppError('app-execution-bootstrap-failed', {
+    phase: 'bootstrap',
+    moduleUrl,
+    cause: message.detail,
   });
 }
 
@@ -106,45 +98,6 @@ function openVideoBridge(): VideoBridge {
     transfer: [channel.port2],
     dispose: () => host.dispose(),
   };
-}
-
-function browserTaskWorker(): Worker {
-  return new Worker(new URL('./task-worker-runtime.mjs', import.meta.url), {
-    type: 'module',
-    name: 'forgeax-task',
-  });
-}
-
-/** Main-thread Apps can submit the same worker-only task kinds as an Engine Worker. */
-export function createBrowserTaskPool() {
-  return createTaskPool({
-    kinds: executionTaskKinds,
-    workerFactory(listener) {
-      const worker = browserTaskWorker();
-      const { port1, port2 } = new MessageChannel();
-      const terminate = () => {
-        port1.close();
-        worker.terminate();
-      };
-      port1.onmessage = (event: MessageEvent<TaskWorkerToPoolMessage>) =>
-        listener.message(event.data);
-      worker.onerror = (event) => {
-        event.preventDefault();
-        listener.error(new Error(event.message));
-      };
-      try {
-        worker.postMessage({ kind: 'task-connect', port: port2 }, [port2]);
-      } catch (cause) {
-        port2.close();
-        terminate();
-        throw cause;
-      }
-      return {
-        postMessage: (message, transfer) => port1.postMessage(message, transfer ?? []),
-        terminate,
-      };
-    },
-  });
 }
 
 export async function startEngineWorker(
@@ -440,12 +393,7 @@ export async function startEngineWorker(
     ...(options.animation === undefined ? {} : { animation: options.animation }),
     ...(options.diagnostics === undefined ? {} : { diagnostics: options.diagnostics }),
     ...forwardGpuStub(options),
-    ...forwardPipelinePreparation(options),
-    ...(options.outputColorSpace === undefined
-      ? {}
-      : { outputColorSpace: options.outputColorSpace }),
-    ...forwardRenderBackend(options),
-    ...forwardResourceBudgets(options),
+    ...rendererStartupFields(options, RENDER_HOST_FIELDS),
     ...(options.startup === undefined ? {} : { startup: options.startup }),
     ...(options.featureTextureReadbackBudgetBytes === undefined
       ? {}

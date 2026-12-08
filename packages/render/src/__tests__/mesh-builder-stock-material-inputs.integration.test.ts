@@ -69,10 +69,13 @@ describe('MeshBuilder triangle meshes satisfy stock material vertex inputs', () 
       Materials.standard({ baseColor: [1, 1, 1, 1], normalTexture: texture }),
     ],
   ] as const) {
+    // Each mesh in this matrix consumes the same immutable cooked vertex ABI.
+    let cookedLocations: Promise<Set<number>> | undefined;
     it.each(authored)(
       `${name}: %s`,
       async (_label, attributes) => {
-        const required = await stockVertexLocations(material);
+        cookedLocations ??= stockVertexLocations(material);
+        const required = await cookedLocations;
         // Plain triangles, triangles sharing the stream with a line submesh, and a strip.
         for (const [indices, submeshes] of [
           [[0, 1, 2, 0, 2, 3], []],

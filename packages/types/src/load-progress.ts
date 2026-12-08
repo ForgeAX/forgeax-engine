@@ -15,7 +15,7 @@
  * held at its session maximum, so it never moves backwards while totals grow.
  */
 
-import { type LoadChannel, loadChannelConstructor } from './load-channel.js';
+import { isPageRealm, type LoadChannel, openLoadChannel, randomRealmId } from './load-channel.js';
 import zhCN from './locales/load-progress.zh-CN.json';
 
 /** Increments reported by one producer. Every count is a non-negative delta. */
@@ -145,9 +145,9 @@ function store(): Store {
   // One store per realm even when bundlers duplicate this module.
   let current = scope[GLOBAL_KEY];
   if (current === undefined) {
-    const page = typeof (globalThis as { document?: unknown }).document === 'object';
+    const page = isPageRealm();
     current = {
-      realm: Math.random().toString(36).slice(2, 12),
+      realm: randomRealmId(10),
       page,
       local: new Map(),
       remote: new Map(),
@@ -165,18 +165,12 @@ function store(): Store {
 function openChannel(target: Store, name: string): void {
   if (target.channel !== undefined) return;
   target.scope = name;
-  const Channel = loadChannelConstructor();
-  if (Channel === undefined) return;
-  try {
-    const channel = new Channel(CHANNEL_PREFIX + name);
-    // Node keeps a process alive while a channel is referenced.
-    channel.unref?.();
-    channel.onmessage = (event) => receive(target, event.data as ProgressMessage | undefined);
-    target.channel = channel;
-    if (target.page) channel.postMessage({ type: 'sync' } satisfies ProgressMessage);
-  } catch {
-    // Without a channel, each realm still reports its own work locally.
-  }
+  const channel = openLoadChannel(CHANNEL_PREFIX + name, (data) =>
+    receive(target, data as ProgressMessage | undefined),
+  );
+  if (channel === undefined) return;
+  target.channel = channel;
+  if (target.page) channel.postMessage({ type: 'sync' } satisfies ProgressMessage);
 }
 
 function receive(target: Store, message: ProgressMessage | undefined): void {

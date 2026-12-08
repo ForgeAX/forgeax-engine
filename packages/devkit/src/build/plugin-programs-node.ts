@@ -3,25 +3,28 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { isBuiltin } from 'node:module';
 import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { PackProgramImport } from '@forgeax/engine-pack/runtime';
+import { type PackProgramImport, preparePackProgramSelections } from '@forgeax/engine-pack/runtime';
 import { sha256 } from '@forgeax/engine-types';
 import { resolve as resolveImport } from 'import-meta-resolve';
 import { build, type InlineConfig } from 'vite';
-import { projectToolProjection } from '../tools/project-tools.js';
+import { readProjectToolContracts } from '../tools/project-tools.js';
 import type { ProjectFacts } from '../types.js';
 import { rewriteModuleSpecifiers } from './module-specifiers.js';
 import { nativeModuleIdentity, nativeModuleKey } from './native-module-identity.js';
-import { createNodePackProgramResolver } from './pack-program-imports.js';
+import {
+  createNodePackProgramResolver,
+  packProgramImportIdentities,
+} from './pack-program-imports.js';
 import {
   assertPluginSourceInputs,
   capturePluginProgramInputs,
   type PluginSourceInventory,
   pluginAssetClosure,
 } from './plugin-assets.js';
-import { packProgramImportIdentities, sealPluginProgramGraph } from './plugin-program-artifacts.js';
 import {
   assertPluginProgramGraphInputs,
   exportModule,
+  type PluginProgramBuildOptions,
   pluginRuntimeProjection,
   projectPluginPrograms,
 } from './plugin-programs.js';
@@ -34,12 +37,15 @@ export async function openNodePluginStage(root: string, realm: 'build' | 'host')
   return { path, dispose: () => rm(path, { recursive: true, force: true }) };
 }
 
+export type NodePluginResolution = Pick<InlineConfig, 'resolve' | 'plugins'> &
+  Pick<PluginProgramBuildOptions, 'tools'>;
+
 export async function compileNodePluginPrograms(
   facts: ProjectFacts,
   target: 'build' | 'host',
   inventory: PluginSourceInventory,
   temporary: string,
-  resolution: Pick<InlineConfig, 'resolve' | 'plugins'> = {},
+  { tools: admittedTools, ...resolution }: NodePluginResolution = {},
   trace: <T>(stage: string, operation: () => Promise<T>) => Promise<T> = (_stage, operation) =>
     operation(),
 ): Promise<{
@@ -50,9 +56,16 @@ export async function compileNodePluginPrograms(
   // The selected realm root and its references own execution placement.
   // Sharing a Pack source does not make another realm's plugins executable here.
   const records = pluginAssetClosure(inventory, facts.roots[target]);
-  const { tools } = await trace('host-compile-tools', () =>
-    projectToolProjection(facts.root, inventory),
-  );
+  const tools = await trace('host-compile-tools', async () => {
+    if (admittedTools === undefined) return readProjectToolContracts(facts.root, inventory);
+    for (const record of inventory.assets.values()) {
+      if (record.source.toolContract) {
+        await assertPluginSourceInputs(inventory, facts.root);
+        break;
+      }
+    }
+    return admittedTools;
+  });
   const projection = projectPluginPrograms(records, target, tools, facts.root);
   const entries = [...projection.programs];
   const watchFiles = new Set<string>();
@@ -194,11 +207,11 @@ export async function compileNodePluginPrograms(
     if (entry === undefined) throw new TypeError(`missing compiled plugin export ${key}`);
     return [key, entry] as const;
   });
-  const { graph, programs: artifacts } = sealPluginProgramGraph(
-    modules,
-    packProgramImportIdentities(imports),
+  const { graph, programs: artifacts } = preparePackProgramSelections(
+    { modules, imports: packProgramImportIdentities(imports) },
     selections,
-  );
+    'default',
+  ).unwrap();
   await trace('host-compile-fence', () => assertPluginSourceInputs(inventory, facts.root));
   const entry = resolve(temporary, 'compiled/entry.mjs');
   await mkdir(resolve(temporary, 'compiled'), { recursive: true });

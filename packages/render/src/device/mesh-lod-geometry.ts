@@ -32,6 +32,10 @@ interface PackedMeshLodGeometry {
   readonly lodRanges: readonly (readonly MeshGpuRange[])[] | undefined;
 }
 
+function lodError(expected: string, hint: string): Result<never, RhiError> {
+  return err(new RhiError({ code: 'asset-not-registered', expected, hint }));
+}
+
 function projectMeshLodLayouts(
   root: TypesMeshAsset,
   rootData: MeshRenderData,
@@ -44,15 +48,11 @@ function projectMeshLodLayouts(
       continue;
     }
     const projected = deriveRenderDataMesh(lower);
-    if (!projected.ok) {
-      return err(
-        new RhiError({
-          code: 'asset-not-registered',
-          expected: 'every MeshAsset LOD to project to a compatible GPU layout',
-          hint: 'repair the lower-detail MeshAsset attributes before drawing the LOD chain',
-        }),
+    if (!projected.ok)
+      return lodError(
+        'every MeshAsset LOD to project to a compatible GPU layout',
+        'repair the lower-detail MeshAsset attributes before drawing the LOD chain',
       );
-    }
     lowerData.push(projected.value);
   }
   if (
@@ -65,12 +65,9 @@ function projectMeshLodLayouts(
       );
     })
   ) {
-    return err(
-      new RhiError({
-        code: 'asset-not-registered',
-        expected: 'every MeshAsset LOD vertex byte length to match its layout projection stride',
-        hint: 'reimport the LOD chain so interleaved vertex bytes match attributes',
-      }),
+    return lodError(
+      'every MeshAsset LOD vertex byte length to match its layout projection stride',
+      'reimport the LOD chain so interleaved vertex bytes match attributes',
     );
   }
   if (
@@ -82,12 +79,9 @@ function projectMeshLodLayouts(
           data.indexFormat !== rootData.indexFormat),
     )
   ) {
-    return err(
-      new RhiError({
-        code: 'asset-not-registered',
-        expected: 'LOD meshes to share vertex/index layout and material-slot topology',
-        hint: 'reimport LOD meshes with matching attributes, index format, and submesh slots',
-      }),
+    return lodError(
+      'LOD meshes to share vertex/index layout and material-slot topology',
+      'reimport LOD meshes with matching attributes, index format, and submesh slots',
     );
   }
   return ok(lowerData);
@@ -118,12 +112,9 @@ function writeMeshLodVertices(
         const destination = staticStreams.ranges[slot];
         const range = sourcePlan?.ranges[slot];
         if (range === undefined || destination === undefined)
-          return err(
-            new RhiError({
-              code: 'asset-not-registered',
-              expected: 'matching static vertex stream ranges across LODs',
-              hint: 're-cook the static mesh LOD chain',
-            }),
+          return lodError(
+            'matching static vertex stream ranges across LODs',
+            're-cook the static mesh LOD chain',
           );
         const offset =
           (destination.offset + ((vertexCursor * 4) / rootStride) * stream.arrayStride) / 4;
@@ -172,12 +163,9 @@ function projectMeshLodRanges(
       submesh.materialSlot !== rootSubmesh.materialSlot ||
       submesh.topology !== rootSubmesh.topology
     ) {
-      return err(
-        new RhiError({
-          code: 'asset-not-registered',
-          expected: 'LOD submeshes to preserve root material-slot and topology identity',
-          hint: 'repair LOD material slots and primitive topology before import',
-        }),
+      return lodError(
+        'LOD submeshes to preserve root material-slot and topology identity',
+        'repair LOD material slots and primitive topology before import',
       );
     }
     const count = indexed ? submesh.indexCount : submesh.vertexCount;
@@ -212,12 +200,9 @@ export function packMeshLodGeometry(
       (mesh) => mesh !== undefined && (mesh.indices === undefined) !== (root.indices === undefined),
     )
   ) {
-    return err(
-      new RhiError({
-        code: 'asset-not-registered',
-        expected: 'all LOD meshes to use the same indexed or non-indexed draw mode',
-        hint: 'reimport the LOD chain with consistent index data',
-      }),
+    return lodError(
+      'all LOD meshes to use the same indexed or non-indexed draw mode',
+      'reimport the LOD chain with consistent index data',
     );
   }
   const vertices = new Float32Array(words);

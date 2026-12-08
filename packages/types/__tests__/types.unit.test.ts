@@ -2304,7 +2304,7 @@ describe('MeshAsset LOD contract', () => {
   it('exposes root-owned ordered LOD levels and bounded hysteresis', () => {
     const level = null as unknown as MeshLodLevel;
     expectTypeOf<MeshLodLevel['mesh']>().toEqualTypeOf<import('../src/index').AssetGuid>();
-    expectTypeOf<MeshLodLevel['screenCoverage']>().toEqualTypeOf<number>();
+    expectTypeOf<MeshLodLevel['screenSize']>().toEqualTypeOf<number>();
     expectTypeOf<MeshAsset['lods']>().toEqualTypeOf<readonly MeshLodLevel[] | undefined>();
     expectTypeOf<MeshAsset['lodHysteresis']>().toEqualTypeOf<number | undefined>();
     expect(level).toBeNull();

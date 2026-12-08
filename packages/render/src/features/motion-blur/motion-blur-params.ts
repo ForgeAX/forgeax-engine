@@ -78,14 +78,12 @@ export function validateMotionBlurParams(
   const maxRadiusPixels = value.maxRadiusPixels ?? DEFAULT_MOTION_BLUR_PARAMS.maxRadiusPixels;
   const sampleCount = value.sampleCount ?? DEFAULT_MOTION_BLUR_PARAMS.sampleCount;
   const targetFps = value.targetFps ?? DEFAULT_MOTION_BLUR_PARAMS.targetFps;
-  const shutterError = validateField('shutterAngle', shutterAngle, 0, 360);
-  if (shutterError !== undefined) return err(shutterError);
-  const radiusError = validateField('maxRadiusPixels', maxRadiusPixels, 0, 64);
-  if (radiusError !== undefined) return err(radiusError);
-  const sampleError = validateField('sampleCount', sampleCount, 4, 16, true);
-  if (sampleError !== undefined) return err(sampleError);
-  const targetFpsError = validateField('targetFps', targetFps, 0, 240, true);
-  if (targetFpsError !== undefined) return err(targetFpsError);
+  const failure =
+    validateField('shutterAngle', shutterAngle, 0, 360) ??
+    validateField('maxRadiusPixels', maxRadiusPixels, 0, 64) ??
+    validateField('sampleCount', sampleCount, 4, 16, true) ??
+    validateField('targetFps', targetFps, 0, 240, true);
+  if (failure !== undefined) return err(failure);
   return ok(Object.freeze({ shutterAngle, maxRadiusPixels, sampleCount, targetFps }));
 }
 
@@ -154,4 +152,27 @@ export function resolveMotionBlurParams(
 ): Result<MotionBlurParams | undefined, MotionBlurValidationError> {
   if (input === undefined) return ok(undefined);
   return validateMotionBlurParams(input);
+}
+
+/** Shared compute and fullscreen uniform ABI; the final word is reserved and zero. */
+export function packMotionBlurParams(
+  params: Pick<MotionBlurParams, 'shutterAngle' | 'maxRadiusPixels' | 'sampleCount'>,
+  targetFps: number,
+  frameDeltaSeconds: number,
+  reset: boolean,
+): Uint8Array {
+  const bytes = new Uint8Array(MOTION_BLUR_PARAMS_BYTE_SIZE);
+  const view = new DataView(bytes.buffer);
+  // Keep invalid timing out of the GPU parameter block. The reset bit carries
+  // the discontinuity; a finite zero makes the bypass deterministic and
+  // avoids propagating NaN payloads through backend validation.
+  const uniformDeltaSeconds = Number.isFinite(frameDeltaSeconds) ? frameDeltaSeconds : 0;
+  view.setFloat32(0, params.shutterAngle, true);
+  view.setFloat32(4, params.maxRadiusPixels, true);
+  view.setUint32(8, effectiveMotionBlurSampleCount(params.sampleCount), true);
+  view.setUint32(12, reset ? 1 : 0, true);
+  view.setFloat32(16, targetFps, true);
+  view.setFloat32(20, motionBlurExposureScale(uniformDeltaSeconds, targetFps), true);
+  view.setFloat32(24, uniformDeltaSeconds, true);
+  return bytes;
 }

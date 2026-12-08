@@ -5,9 +5,9 @@ import { model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  arc2d,
+  checkRanges,
   finishPart,
-  inRange,
   type Range,
   type RecipeNaming,
   type RecipePart,
@@ -33,13 +33,8 @@ export const BALL_BEARING_RANGES = {
   segments: [24, 96],
 } as const satisfies Record<string, Range>;
 
-/** Points of the groove arc around (cx, 0) from angle `from` to `to` (radians), ends included. */
-function arc(cx: number, radius: number, from: number, to: number, n: number): Point2[] {
-  return Array.from({ length: n + 1 }, (_, k) => {
-    const a = from + ((to - from) * k) / n;
-    return [cx + radius * cos(a), radius * sin(a)] as Point2;
-  });
-}
+const arc = (cx: number, radius: number, from: number, to: number, n: number): Point2[] =>
+  arc2d(radius, from, to, n, [cx, 0]);
 
 /**
  * Deep-groove ball bearing about +Y: inner and outer races with a ball groove
@@ -56,12 +51,12 @@ export function ballBearing(options: BallBearingOptions): Result<RecipePart, Mod
   const ball = 0.6 * section;
   const fit = Math.floor((2 * Math.PI * pitch) / (1.1 * ball));
   const balls = options.balls ?? fit;
-  const checked = checkAll([
-    () => inRange('bore', bore, BALL_BEARING_RANGES.bore),
-    () => inRange('outer', outer, [bore * 1.6, bore * 3.2]),
-    () => inRange('width', width, [section * 0.65, section * 1.4]),
-    () => inRange('balls', balls, [3, fit], true),
-    () => inRange('segments', segments, BALL_BEARING_RANGES.segments, true),
+  const checked = checkRanges([
+    ['bore', bore, BALL_BEARING_RANGES.bore],
+    ['outer', outer, [bore * 1.6, bore * 3.2]],
+    ['width', width, [section * 0.65, section * 1.4]],
+    ['balls', balls, [3, fit], true],
+    ['segments', segments, BALL_BEARING_RANGES.segments, true],
   ]);
   if (!checked.ok) return checked;
   const groove = 0.53 * ball;

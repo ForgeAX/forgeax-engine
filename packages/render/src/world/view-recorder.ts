@@ -8,6 +8,7 @@ import { seedViewConfiguration } from '../view-configuration';
 import { adoptViewRecordHistory } from './record-history';
 import { ViewRecorder } from './render-views';
 import { adoptViewDraws } from './view-draw-receipt';
+import { attachViewState } from './view-field';
 import {
   type ViewRecorderFactory,
   type ViewRecorderState,
@@ -48,8 +49,7 @@ export function createViewRecorder(
     );
     if (renderWorld.hasComponent(entity, ViewRecordContext))
       renderWorld.removeComponent(entity, ViewRecordContext).unwrap();
-    const state = renderWorld.allocUniqueRef('ViewRecordContext', context);
-    renderWorld.addComponent(entity, { component: ViewRecordContext, data: { state } }).unwrap();
+    attachViewState(renderWorld, entity, ViewRecordContext, context);
     // Shared renderer services are inherited live. Only view identity and local owners are private.
     const recordInternals: RenderSystemInternals = Object.assign(Object.create(internals), {
       viewEntity: entity,
@@ -85,10 +85,7 @@ export function createViewRecorder(
       rendered: false,
       retired: false,
     };
-    const recorderState = renderWorld.allocUniqueRef('ViewRecorder', view, retire);
-    renderWorld
-      .addComponent(entity, { component: ViewRecorder, data: { state: recorderState } })
-      .unwrap();
+    attachViewState(renderWorld, entity, ViewRecorder, view, 'ViewRecorder', retire);
     adoptViewDraws(renderWorld, entity);
     adoptViewRecordHistory(renderWorld, entity);
     adoptViewPointsLines(renderWorld, entity, recordInternals);

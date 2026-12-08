@@ -80,13 +80,12 @@ export async function inspectWorkspaceCloudMaterial(
       for (const [name, parameter] of entries) {
         if (parameter.kind !== 'texture') continue;
         dependencies.push({ guid: parameter.default, kind: 'texture', declaredBy: 'material' });
-        if (Object.hasOwn(instance?.overrides ?? {}, name)) {
+        if (Object.hasOwn(instance?.overrides ?? {}, name))
           dependencies.push({
             guid: String(values[name]),
             kind: 'texture',
             declaredBy: 'instance',
           });
-        }
       }
       const declaredDependencies = [
         ...new Map(

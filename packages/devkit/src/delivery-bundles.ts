@@ -1,11 +1,15 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile as readFileCallback } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, posix, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { compressZstd } from '@forgeax/engine-codec/encode';
 import { encodeAssetBundle, readAssetBundleTable } from '@forgeax/engine-pack/bundle';
 import { type ArtifactDescriptor, type ContentEncoding, sha256 } from '@forgeax/engine-types';
 import { readDeliveryDocument } from './delivery-documents.js';
 import { type DistArtifact, withDistBytes } from './dist.js';
 import type { DevKitDeliveryOptions } from './plugin-build.js';
+
+const readFile = promisify(readFileCallback);
 
 /** Limit shared decompression work; a single larger program remains indivisible. */
 export const SHADER_GROUP_TARGET_BYTES = 1024 * 1024;
@@ -16,38 +20,39 @@ export interface ShaderGroupEntry {
 }
 
 /** Whole programs share compression history without parsing or changing WGSL. */
-export async function compressShaderGroups(entries: readonly ShaderGroupEntry[]) {
-  const groups: ShaderGroupEntry[][] = [];
-  let group: ShaderGroupEntry[] = [],
-    size = 0;
-  for (const entry of entries) {
-    if (group.length > 0 && size + entry.bytes.byteLength > SHADER_GROUP_TARGET_BYTES) {
-      groups.push(group);
-      group = [];
-      size = 0;
-    }
-    group.push(entry);
-    size += entry.bytes.byteLength;
-  }
-  if (group.length > 0) groups.push(group);
+export async function compressShaderGroups(
+  entries: Iterable<ShaderGroupEntry> | AsyncIterable<ShaderGroupEntry>,
+) {
   const output: {
     bytes: Uint8Array;
     members: { identity: string; decodedRange: NonNullable<ArtifactDescriptor['decodedRange']> }[];
   }[] = [];
-  for (const members of groups) {
-    const bytes = new Uint8Array(members.reduce((sum, entry) => sum + entry.bytes.byteLength, 0));
+  let group: ShaderGroupEntry[] = [];
+  let size = 0;
+  async function flush() {
+    const first = group[0];
+    if (!first) return;
+    const bytes = group.length === 1 ? first.bytes : new Uint8Array(size);
     let offset = 0;
-    const windows = members.map((entry) => {
-      bytes.set(entry.bytes, offset);
+    const members = group.map((entry) => {
+      if (group.length > 1) bytes.set(entry.bytes, offset);
       const decodedRange = { offset, length: entry.bytes.byteLength };
       offset += entry.bytes.byteLength;
       return { identity: entry.identity, decodedRange };
     });
+    group = [];
+    size = 0;
     const compressed = await compressZstd(bytes, { level: 19 });
     if (!compressed.ok)
       throw new Error(`shader group compression failed: ${compressed.error.code}`);
-    output.push({ bytes: compressed.value, members: windows });
+    output.push({ bytes: compressed.value, members });
   }
+  for await (const entry of entries) {
+    if (group.length && size + entry.bytes.byteLength > SHADER_GROUP_TARGET_BYTES) await flush();
+    group.push(entry);
+    size += entry.bytes.byteLength;
+  }
+  await flush();
   return output;
 }
 
@@ -130,28 +135,29 @@ function* descriptors(input: AssetBundleInput, document: PackDocument, pack: str
 }
 
 /** Deterministic split by key bits until each bucket fits; single items never split. */
-function buckets<T>(
-  items: readonly T[],
+function* buckets<T>(
+  items: T[],
   key: (item: T) => string,
   weight: (item: T) => number,
   target: number,
   prefix = '',
-): [string, T[]][] {
+): Generator<readonly [string, T[]]> {
+  if (!items.length) return;
   const total = items.reduce((sum, item) => sum + weight(item), 0);
-  if (items.length <= 1 || total <= target || prefix.length >= 64) return [[prefix, [...items]]];
-  const bit = (item: T) => {
-    const hex = Number.parseInt(key(item)[prefix.length >> 2] ?? '0', 16);
-    return (hex >> (3 - (prefix.length & 3))) & 1;
-  };
-  return [0, 1].flatMap((value) =>
-    buckets(
-      items.filter((item) => bit(item) === value),
-      key,
-      weight,
-      target,
-      `${prefix}${value}`,
-    ).filter(([, members]) => members.length > 0),
-  );
+  if (items.length === 1 || total <= target || prefix.length >= 64) {
+    yield [prefix, items];
+    return;
+  }
+  const left: T[] = [];
+  const right: T[] = [];
+  const digit = prefix.length >> 2;
+  const mask = 1 << (3 - (prefix.length & 3));
+  for (const item of items) {
+    const hex = Number.parseInt(key(item)[digit] ?? '0', 16);
+    ((hex & mask) === 0 ? left : right).push(item);
+  }
+  yield* buckets(left, key, weight, target, `${prefix}0`);
+  yield* buckets(right, key, weight, target, `${prefix}1`);
 }
 
 async function compressBundleEntry(bytes: Uint8Array, enabled: boolean) {
@@ -165,24 +171,23 @@ export async function planAssetBundles(input: AssetBundleInput): Promise<AssetBu
   const packs = [...sources.keys()].filter((path) => input.artifacts.has(path)).sort();
 
   const { entries, retained, existing } = await collectEntries(input, packs);
-  const groups = groupEntries(input, sources, packs, entries);
+  const groups = groupEntries(input, packs, entries);
   const windows = new Map<string, Window>();
   const written: DistArtifact[] = [];
   const report = await existingBundleReport(input, existing);
   for (const group of [...groups.keys()].sort()) {
-    const output = await writeBundle(input, groups.get(group) ?? []);
-    written.push(output.artifact);
-    for (const [identity, window] of output.windows) windows.set(identity, window);
-    report.storedBytes += output.artifact.bytes;
-    report.sourceBytes += output.sourceBytes;
+    const artifact = await writeBundle(input, groups.get(group) ?? [], windows);
+    written.push(artifact);
+    report.storedBytes += artifact.bytes;
   }
   written.push(...(await rewritePacks(input, packs, windows)));
+  const removed = new Set<string>();
+  for (const entry of entries.values()) {
+    report.sourceBytes += entry.decodedBytes;
+    for (const path of entry.paths) if (!retained.has(path)) removed.add(path);
+  }
   return {
-    removed: new Set(
-      [...entries.values()]
-        .flatMap((entry) => [...entry.paths])
-        .filter((path) => !retained.has(path)),
-    ),
+    removed,
     written,
     report: {
       ...report,
@@ -237,15 +242,13 @@ async function collectEntries(input: AssetBundleInput, packs: readonly string[])
   return { entries, retained, existing };
 }
 
-function namedGroups(
-  input: AssetBundleInput,
-  sources: ReadonlyMap<string, string>,
-  packs: readonly string[],
-) {
+function namedGroups(input: AssetBundleInput, packs: readonly string[]) {
+  const { sources } = input;
+  const rules = Object.entries(input.delivery.bundles ?? {});
   const named = new Map<string, string>();
   for (const pack of packs) {
     const source = sources.get(pack) ?? '';
-    const matches = Object.entries(input.delivery.bundles ?? {}).filter(([, prefixes]) =>
+    const matches = rules.filter(([, prefixes]) =>
       prefixes.some((prefix) => source.startsWith(prefix)),
     );
     if (matches.length > 1)
@@ -254,7 +257,7 @@ function namedGroups(
       );
     if (matches[0] !== undefined) named.set(pack, `named-${matches[0][0]}`);
   }
-  for (const [name, prefixes] of Object.entries(input.delivery.bundles ?? {}))
+  for (const [name, prefixes] of rules)
     for (const prefix of prefixes)
       if (![...sources.values()].some((source) => source.startsWith(prefix)))
         throw new Error(`Bundle ${name} prefix ${prefix} matches no published Pack`);
@@ -264,11 +267,10 @@ function namedGroups(
 
 function groupEntries(
   input: AssetBundleInput,
-  sources: ReadonlyMap<string, string>,
   packs: readonly string[],
   entries: ReadonlyMap<string, Entry>,
 ) {
-  const named = namedGroups(input, sources, packs);
+  const groupOf = namedGroups(input, packs);
   const target = input.targetBytes ?? AUTO_BUNDLE_TARGET_BYTES;
   const exclusive = new Map<string, number>();
   for (const entry of entries.values()) {
@@ -276,9 +278,8 @@ function groupEntries(
     if (entry.owners.size === 1 && owner !== undefined)
       exclusive.set(owner, (exclusive.get(owner) ?? 0) + entry.bytes);
   }
-  const groupOf = new Map(named);
   for (const [prefix, members] of buckets(
-    packs.filter((pack) => !named.has(pack) && (exclusive.get(pack) ?? 0) > 0),
+    packs.filter((pack) => !groupOf.has(pack) && (exclusive.get(pack) ?? 0) > 0),
     sha256,
     (pack) => exclusive.get(pack) ?? 0,
     target,
@@ -288,11 +289,15 @@ function groupEntries(
   const groups = new Map<string, Entry[]>();
   const shared: Entry[] = [];
   for (const entry of entries.values()) {
-    const owners = new Set([...entry.owners].map((pack) => groupOf.get(pack)));
-    const [group] = owners;
-    if (owners.size === 1 && group !== undefined)
-      groups.set(group, [...(groups.get(group) ?? []), entry]);
-    else shared.push(entry);
+    const owner = entry.owners.values().next().value;
+    const group = owner === undefined ? undefined : groupOf.get(owner);
+    if (group === undefined || !sameGroup(entry.owners, group)) {
+      shared.push(entry);
+      continue;
+    }
+    const members = groups.get(group);
+    if (members === undefined) groups.set(group, [entry]);
+    else members.push(entry);
   }
   for (const [prefix, members] of buckets(
     shared,
@@ -300,9 +305,14 @@ function groupEntries(
     (entry) => entry.bytes,
     target,
   ))
-    if (members.length > 0) groups.set(`shared-${prefix}`, members);
+    groups.set(`shared-${prefix}`, members);
 
   return groups;
+
+  function sameGroup(owners: ReadonlySet<string>, group: string): boolean {
+    for (const owner of owners) if (groupOf.get(owner) !== group) return false;
+    return true;
+  }
 }
 
 async function existingBundleReport(
@@ -322,72 +332,79 @@ async function existingBundleReport(
         throw new Error(`${path}: descriptor is not a Bundle entry`);
     storedBytes += bytes.byteLength;
     entries += windows.size;
-    sourceBytes += [...windows.values()].reduce((sum, length) => sum + length, 0);
+    for (const length of windows.values()) sourceBytes += length;
   }
   return { storedBytes, sourceBytes, entries };
 }
 
-async function writeBundle(input: AssetBundleInput, entries: readonly Entry[]) {
-  let sourceBytes = 0;
-  const windows = new Map<string, Window>();
+async function writeBundle(
+  input: AssetBundleInput,
+  entries: readonly Entry[],
+  windows: Map<string, Window>,
+): Promise<DistArtifact> {
   const members = [...entries].sort((a, b) => a.identity.localeCompare(b.identity));
   const stored: Uint8Array[] = [];
-  const locations = new Map<
-    string,
-    {
-      index: number;
-      contentEncoding: ContentEncoding;
-      decodedRange?: ArtifactDescriptor['decodedRange'];
+  const locations: {
+    identity: string;
+    index: number;
+    contentEncoding: ContentEncoding;
+    decodedRange?: ArtifactDescriptor['decodedRange'];
+  }[] = [];
+  async function* shaderSources() {
+    for (const entry of members) {
+      if (entry.shader)
+        yield {
+          identity: entry.identity,
+          bytes: await readFile(resolve(input.sourceRoot, entry.path)),
+        };
     }
-  >();
-  const shaders: ShaderGroupEntry[] = [];
+  }
   for (const entry of members) {
-    const bytes = new Uint8Array(await readFile(resolve(input.sourceRoot, entry.path)));
-    sourceBytes += entry.decodedBytes;
-    if (entry.shader && input.compressEntries !== false) {
-      shaders.push({ identity: entry.identity, bytes });
-      continue;
-    }
+    if (entry.shader && input.compressEntries !== false) continue;
+    const bytes = await readFile(resolve(input.sourceRoot, entry.path));
     const identity = entry.identity.endsWith(':identity');
     const compressed = identity
       ? await compressBundleEntry(bytes, input.compressEntries !== false)
       : undefined;
     const smaller = compressed?.ok === true && compressed.value.byteLength < bytes.byteLength * 0.9;
-    locations.set(entry.identity, {
+    locations.push({
+      identity: entry.identity,
       index: stored.length,
       contentEncoding: smaller || !identity ? 'zstd' : 'identity',
     });
     stored.push(smaller ? compressed.value : bytes);
   }
-  for (const group of await compressShaderGroups(shaders)) {
+  for (const group of await compressShaderGroups(
+    input.compressEntries === false ? [] : shaderSources(),
+  )) {
     const index = stored.length;
     stored.push(group.bytes);
     for (const { identity, decodedRange } of group.members)
-      locations.set(identity, { index, contentEncoding: 'zstd', decodedRange });
+      locations.push({ identity, index, contentEncoding: 'zstd', decodedRange });
   }
   const bundle = encodeAssetBundle(stored);
   const digest = sha256(bundle.bytes);
   const bundlePath = `assets/bundles/${digest}.bin`;
   await mkdir(dirname(resolve(input.outputRoot, bundlePath)), { recursive: true });
   await writeFile(resolve(input.outputRoot, bundlePath), bundle.bytes);
-  const artifact = {
-    path: bundlePath,
-    mediaType: 'application/octet-stream',
-    bytes: bundle.bytes.byteLength,
-    sha256: digest,
-  };
-  for (const [identity, { index, contentEncoding, decodedRange }] of locations) {
+  const bundleDigest = `sha256:${digest}`;
+  for (const { identity, index, contentEncoding, decodedRange } of locations) {
     const window = bundle.windows[index];
     if (window === undefined) continue;
     windows.set(identity, {
       bundlePath,
       ...window,
-      bundleDigest: `sha256:${digest}`,
+      bundleDigest,
       contentEncoding,
       ...(decodedRange === undefined ? {} : { decodedRange }),
     });
   }
-  return { artifact, windows, sourceBytes };
+  return {
+    path: bundlePath,
+    mediaType: 'application/octet-stream',
+    bytes: bundle.bytes.byteLength,
+    sha256: digest,
+  };
 }
 
 async function rewritePacks(

@@ -1,6 +1,6 @@
 import { resourcePreviewRequestId } from '@forgeax/view-workspace-core/resource-open';
 import type { PreviewOwner, ViewPresentation as PreviewPresentation } from '@forgeax/view-workspace-core/engine-presentation';
-import { EmptyState, IconButton, Toolbar, Tooltip, usePanelVisible } from '@forgeax/view-components';
+import { EmptyState, IconButton, Toolbar, Tooltip, usePanelVisible, ViewportOutputMenu } from '@forgeax/view-components';
 import { RotateCcw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { bindWorkspacePreviewSurface } from '@forgeax/view-workspace-core/preview-surface';
@@ -9,7 +9,7 @@ import {
   selectWorkspaceResourceSubject,
 } from '@forgeax/view-workspace-core/resource-open';
 import type { ViewWorkspaceClient } from '@forgeax/view-workspace-core/client';
-import { VIEW_WORKSPACE_TAB_ID, type MaterialPreviewMesh, type MaterialPreviewState } from '@forgeax/view-workspace-core/contract';
+import { VIEW_WORKSPACE_TAB_ID, type MaterialPreviewMesh, type MaterialPreviewState, type ViewportOutputInspection, type ViewportOutputMode } from '@forgeax/view-workspace-core/contract';
 import { createWorkspaceObservation, createWorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
 import {
   previewShouldCapture,
@@ -98,6 +98,8 @@ function LivePreview({
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState('');
   const [material, setMaterial] = useState<MaterialPreviewState>();
+  const [outputInspection, setOutputInspection] = useState<ViewportOutputInspection | null>(null);
+  const [outputPending, setOutputPending] = useState(false);
   const rotationRef = useRef<ReturnType<typeof attachMaterialRotation> | null>(null);
   const observationRef = useRef<ReturnType<typeof createWorkspaceObservation> | null>(null);
   const busyRef = useRef(false);
@@ -196,6 +198,15 @@ function LivePreview({
       const pose = await rememberInitialPreviewCamera(client, target, { signal });
       if (signal.aborted) return;
       setMaterial(info); setInitialPose(pose ?? null); setRestoreError('');
+      if (typeof client.getViewportOutput === 'function') {
+        void client.capabilities()
+          .then(capabilities => {
+            if (!capabilities || typeof capabilities !== 'object' || !('operations' in capabilities) || !Array.isArray(capabilities.operations) || !capabilities.operations.includes('viewport.output.get')) return null;
+            return client.getViewportOutput({ targetId: target.targetId, targetGeneration: target.generation, signal, reportError: false });
+          })
+          .then(value => { if (!signal.aborted) setOutputInspection(value); })
+          .catch(() => { if (!signal.aborted) setOutputInspection(null); });
+      }
       ready = true; attachInput();
     })().catch((error: unknown) => {
       if (!signal.aborted) setRestoreError(error instanceof Error ? error.message : String(error));
@@ -261,6 +272,18 @@ function LivePreview({
       .finally(() => { if (!signal.aborted) { busyRef.current = false; setRestoring(false); } });
   };
 
+  const changeOutput = (mode: ViewportOutputMode) => {
+    const target = preview?.target, signal = observationRef.current?.signal;
+    if (!target || outputPending || !signal || signal.aborted) return;
+    setOutputPending(true);
+    void client.call<ViewportOutputInspection>('viewport.output.set', {
+      targetId: target.targetId, targetGeneration: target.generation, mode,
+    }, { signal, reportError: false })
+      .then(value => { if (!signal.aborted) { setOutputInspection(value); setRestoreError(''); } })
+      .catch(error => { if (!signal.aborted) setRestoreError(error instanceof Error ? error.message : String(error)); })
+      .finally(() => { if (!signal.aborted) setOutputPending(false); });
+  };
+
   if (!subject) {
     return <PreviewEmpty title={t('material.previewEmpty')} description={t('material.previewEmptyDescription')} />;
   }
@@ -288,6 +311,36 @@ function LivePreview({
           />
         </Tooltip>
         <MaterialPreviewMeshControls mesh={material?.mesh} disabled={!material || restoring || Boolean(failure)} onChange={changeMesh} />
+        <ViewportOutputMenu
+          value={outputInspection?.requestedMode ?? 'lit'}
+          busy={outputPending}
+          disabled={Boolean(failure) || (outputInspection !== null && !outputInspection.enabled)}
+          unavailable={outputInspection?.activePath === 'unavailable'}
+          caveats={outputInspection?.caveats ?? []}
+          testId="material-viewport-output"
+          onSelect={changeOutput}
+          labels={{
+            title: t('material.outputMode'),
+            description: t('material.outputModeDescription'),
+            groupLighting: t('material.outputGroupLighting'),
+            groupBuffers: t('material.outputGroupBuffers'),
+            unavailable: t('material.outputUnavailable'),
+            modes: {
+              lit: t('material.outputLit'),
+              'lighting-only': t('material.outputLightingOnly'),
+              overview: t('material.outputOverview'),
+              'base-color': t('material.outputBaseColor'),
+              'world-normal': t('material.outputWorldNormal'),
+              'geometric-normal': t('material.outputGeometricNormal'),
+              metallic: t('material.outputMetallic'),
+              roughness: t('material.outputRoughness'),
+              'material-ao': t('material.outputMaterialAo'),
+              'screen-ao': t('material.outputScreenAo'),
+              emissive: t('material.outputEmissive'),
+              depth: t('material.outputDepth'),
+            },
+          }}
+        />
       </Toolbar>
       {restoreError ? (
         <p className="fx-material-restore-error" role="alert">{restoreError}</p>

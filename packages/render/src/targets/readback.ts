@@ -1,8 +1,7 @@
 import { textureReadbackLayout } from '@forgeax/engine-rhi';
 import type { RenderError } from '../errors/render';
-import { RenderTargetOperationFailedError, RenderTargetStateInvalidError } from '../errors/render';
 import type { RenderResult } from '../render-contract';
-import type { RenderTarget } from './contracts';
+import { invalidTargetState, type RenderTarget, targetOperationFailed } from './contracts';
 
 export interface RenderTargetReadbackReceipt {
   readonly frameId: number;
@@ -40,29 +39,32 @@ interface RenderTargetReadbackResult {
   readonly layer?: number;
 }
 
-function invalidTicket(
+const invalidTicket = (
   ticket: RenderTargetReadbackTicket,
   reason: 'uninitialized' | 'generation-mismatch' | 'destroyed',
-): RenderResult<never, RenderError> {
-  return {
-    ok: false,
-    error: new RenderTargetStateInvalidError({
-      operation: 'readback',
-      reason,
-      state: reason === 'destroyed' ? 'destroyed' : 'active',
-      generation: ticket.deviceGeneration,
-    }),
-  };
-}
+) =>
+  invalidTargetState({
+    operation: 'readback',
+    reason,
+    state: reason === 'destroyed' ? 'destroyed' : 'active',
+    generation: ticket.deviceGeneration,
+  });
+
+const readbackFailed = (generation: number, message: string) =>
+  targetOperationFailed({
+    operation: 'readback',
+    stage: 'copy',
+    generation,
+    cause: new Error(message),
+    recovery: 'retry',
+  });
 
 export function bindRenderTargetReadbackTicket(
   ticket: RenderTargetReadbackTicket,
   receipt: RenderTargetReadbackReceipt,
 ): RenderResult<void, RenderError> {
   if (ticket.consumed) return invalidTicket(ticket, 'destroyed');
-  if (ticket.frameId !== undefined) {
-    return invalidTicket(ticket, 'generation-mismatch');
-  }
+  if (ticket.frameId !== undefined) return invalidTicket(ticket, 'generation-mismatch');
   ticket.frameId = receipt.frameId;
   ticket.deviceGeneration = receipt.deviceGeneration;
   return { ok: true, value: undefined };
@@ -84,18 +86,11 @@ export function createRenderTargetReadbackTicket(
     input.height < 1 ||
     !Number.isInteger(input.bytesPerPixel) ||
     input.bytesPerPixel < 1
-  ) {
-    return {
-      ok: false,
-      error: new RenderTargetOperationFailedError({
-        operation: 'readback',
-        stage: 'copy',
-        generation: input.deviceGeneration,
-        cause: new Error('readback dimensions and identity must be non-negative integers'),
-        recovery: 'retry',
-      }),
-    };
-  }
+  )
+    return readbackFailed(
+      input.deviceGeneration,
+      'readback dimensions and identity must be non-negative integers',
+    );
   const { bytesPerRow, byteLength } = textureReadbackLayout(input.width, input.height, {
     blockWidth: 1,
     blockHeight: 1,
@@ -128,21 +123,13 @@ export function completeRenderTargetReadback(
     ticket.frameId === undefined ||
     receipt.frameId !== ticket.frameId ||
     receipt.deviceGeneration !== ticket.deviceGeneration
-  ) {
+  )
     return invalidTicket(ticket, 'generation-mismatch');
-  }
-  if (bytes.byteLength !== ticket.byteLength) {
-    return {
-      ok: false,
-      error: new RenderTargetOperationFailedError({
-        operation: 'readback',
-        stage: 'copy',
-        generation: ticket.deviceGeneration,
-        cause: new Error(`expected ${ticket.byteLength} bytes, received ${bytes.byteLength}`),
-        recovery: 'retry',
-      }),
-    };
-  }
+  if (bytes.byteLength !== ticket.byteLength)
+    return readbackFailed(
+      ticket.deviceGeneration,
+      `expected ${ticket.byteLength} bytes, received ${bytes.byteLength}`,
+    );
   ticket.consumed = true;
   return {
     ok: true,

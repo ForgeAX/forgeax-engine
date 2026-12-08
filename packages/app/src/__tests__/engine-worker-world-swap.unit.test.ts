@@ -1,7 +1,7 @@
 import { World } from '@forgeax/engine-ecs';
 import type { Renderer, RenderWorldLease } from '@forgeax/engine-render';
 import { describe, expect, it, vi } from 'vitest';
-import { commitAttachedWorld, SerializedRebuildQueue } from '../execution/attached-world-swap';
+import { commitAttachedWorld, SerializedRebuildQueue } from '../execution/engine-worker-runtime';
 
 function rendererOwner(): Pick<Renderer, 'attach'> {
   const lease = {

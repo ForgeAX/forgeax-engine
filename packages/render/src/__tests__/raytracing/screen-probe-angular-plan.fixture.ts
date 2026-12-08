@@ -174,13 +174,14 @@ export function carryPolicyCull(stage: 'temporal' | 'filter') {
   const anchor =
     stage === 'temporal'
       ? 'if(distributionIsPolicyCull(currentRecord,texel))'
-      : 'if (probe >= probeFrame.probes.x ||';
+      : 'if (!probeLive(probe) ||';
   const at = text.indexOf(anchor);
   if (at < 0) return { packet, radiance: undefined, history: undefined };
   const end = text.indexOf('}', at) + 1;
   const start = stage === 'filter' ? text.lastIndexOf('let empty =', at) : at;
   if (start < 0) throw Error('Missing spatial support classification');
   execute<() => void>(text.slice(start, end), '', {
+    SUPPORT_POLICY_CULL: POLICY_CULL_SUPPORT,
     SUPPORT_SCATTER_EMPTY: -4,
     SUPPORT_SPATIAL_ESTIMATE: 0.5,
     currentRecord: packet,
@@ -192,7 +193,7 @@ export function carryPolicyCull(stage: 'temporal' | 'filter') {
     index: 0,
     probe: 0,
     texel: 29,
-    probeFrame: { probes: { x: 1 } },
+    probeFrame: { probes: { x: 1 }, query: { w: 0 } },
     probeLive: () => true,
     probeRadianceMeasure: () => 0,
   })();

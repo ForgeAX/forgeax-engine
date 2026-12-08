@@ -22,6 +22,15 @@ import type {
 } from '../record/candidate-pipeline-preparation';
 import type { FrameReceipt, RenderInspection } from '../render-contract';
 
+function failResidency(
+  code: 'mesh-residency-gpu-not-ready' | 'mesh-residency-gpu-failed',
+  expected: string,
+  hint: string,
+  cause?: unknown,
+) {
+  return err(new MeshResidencyError(code, expected, hint, cause));
+}
+
 function unavailablePublicationSource() {
   return err(
     new RenderPublicationError({
@@ -76,12 +85,10 @@ export function createPublishedMeshResidencyHost(options: {
     const receiver = options.receiver;
     if (receiver === undefined) return unavailablePublicationSource();
     if (preparationOptions?.reservation !== undefined && preparationOptions.signal?.aborted)
-      return err(
-        new MeshResidencyError(
-          'mesh-residency-gpu-not-ready',
-          'mesh transfer is active at receiver admission',
-          'discard the cancelled preparation',
-        ),
+      return failResidency(
+        'mesh-residency-gpu-not-ready',
+        'mesh transfer is active at receiver admission',
+        'discard the cancelled preparation',
       );
     const { meshHandle } = input;
     let retire = () => {};
@@ -105,13 +112,11 @@ export function createPublishedMeshResidencyHost(options: {
     );
     if (!resident.ok) {
       source.release();
-      return err(
-        new MeshResidencyError(
-          'mesh-residency-gpu-failed',
-          'the published MeshAsset has GPU residency',
-          'repair the reported MeshAsset or RHI failure',
-          resident.error,
-        ),
+      return failResidency(
+        'mesh-residency-gpu-failed',
+        'the published MeshAsset has GPU residency',
+        'repair the reported MeshAsset or RHI failure',
+        resident.error,
       );
     }
     const physical = resident.value;
@@ -183,18 +188,24 @@ export function createPublishedMeshResidencyHost(options: {
       physical.commit();
       if (released) release(false);
     };
+    const cleanupAndFail = async (
+      code: 'mesh-residency-gpu-not-ready' | 'mesh-residency-gpu-failed',
+      expected: string,
+      hint: string,
+      cause?: unknown,
+    ) => {
+      signal?.removeEventListener('abort', abortPipelines);
+      await release();
+      return failResidency(code, expected, hint, cause);
+    };
     try {
       let pipelines: Promise<Result<PreparedCandidatePipelines, DynamicGeometryError>> | undefined;
       if (input.pipelinePreparation !== undefined) {
         if (options.assets === undefined || options.prepareCandidatePipelines === undefined) {
-          signal?.removeEventListener('abort', abortPipelines);
-          await release();
-          return err(
-            new MeshResidencyError(
-              'mesh-residency-gpu-not-ready',
-              'the Renderer owns candidate pipeline preparation',
-              'prepare through the full Renderer host',
-            ),
+          return await cleanupAndFail(
+            'mesh-residency-gpu-not-ready',
+            'the Renderer owns candidate pipeline preparation',
+            'prepare through the full Renderer host',
           );
         }
         installPublicationPrograms(options.assets, input.pipelinePreparation.programs);
@@ -207,20 +218,12 @@ export function createPublishedMeshResidencyHost(options: {
           })),
         };
         pipelines = options.prepareCandidatePipelines(
-          {
-            preparation,
-            mesh: physical.entry,
-            asset: source.mesh,
-            isCurrent,
-          },
+          { preparation, mesh: physical.entry, asset: source.mesh, isCurrent },
           pipelineAbort.signal,
         );
       }
       const completed = options.completeUploads();
       lease.track(completed);
-      // The same queue orders these writes before a future draw. Completion
-      // still owns retirement, but does not gate submission-ready resources.
-      // The Renderer separately reports this original promise to its fault owner.
       void completed.catch((cause: unknown) => {
         uploadFailed = true;
         uploadFailure = cause;
@@ -231,39 +234,29 @@ export function createPublishedMeshResidencyHost(options: {
         if (result.ok) preparedPipelines = result.value;
         if (uploadFailed) throw uploadFailure;
         if (!result.ok || !result.value.isCurrent()) {
-          signal?.removeEventListener('abort', abortPipelines);
-          await release();
-          return err(
-            new MeshResidencyError(
-              'mesh-residency-gpu-not-ready',
-              'candidate pipelines complete for the captured current raster demand',
-              'discard the candidate and prepare again after renderer readiness',
-              result.ok ? undefined : result.error,
-            ),
+          return await cleanupAndFail(
+            'mesh-residency-gpu-not-ready',
+            'candidate pipelines complete for the captured current raster demand',
+            'discard the candidate and prepare again after renderer readiness',
+            result.ok ? undefined : result.error,
           );
         }
       }
     } catch (cause) {
-      signal?.removeEventListener('abort', abortPipelines);
-      await release();
-      return err(
-        new MeshResidencyError(
-          'mesh-residency-gpu-failed',
-          'published mesh upload completes on the active GPU queue',
-          'recover the Renderer before preparing again',
-          cause,
-        ),
+      return await cleanupAndFail(
+        'mesh-residency-gpu-failed',
+        'published mesh upload completes on the active GPU queue',
+        'recover the Renderer before preparing again',
+        cause,
       );
     }
     signal?.removeEventListener('abort', abortPipelines);
     if (!isCurrent()) {
       await release();
-      return err(
-        new MeshResidencyError(
-          'mesh-residency-gpu-not-ready',
-          'prepared mesh belongs to the current receiver and device generation',
-          'discard the stale preparation and retry after recovery',
-        ),
+      return failResidency(
+        'mesh-residency-gpu-not-ready',
+        'prepared mesh belongs to the current receiver and device generation',
+        'discard the stale preparation and retry after recovery',
       );
     }
     const currentFrame = (frame: FrameReceipt) =>

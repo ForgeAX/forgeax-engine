@@ -66,12 +66,10 @@ export function packFieldReceiverGpuSource(
     expected[3] === 0
   )
     return err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected:
-          'a complete receiver source projection within the existing device and allocation budgets',
-        hint: 'retain unavailable receivers instead of truncating rows or changing their identity',
-      }),
+      RhiError.invalidDescriptor(
+        'a complete receiver source projection within the existing device and allocation budgets',
+        'retain unavailable receivers instead of truncating rows or changing their identity',
+      ),
     );
   const words = new Uint32Array(bytes / 4);
   words.set([FIELD_RECEIVER_GPU.magic, FIELD_RECEIVER_GPU.version, rowCount, frame]);
@@ -81,11 +79,10 @@ export function packFieldReceiverGpuSource(
   for (const row of rows) {
     if (!receiverRowValid(row, rowCount, expected[2])) {
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'only admitted canonical receiver rows with complete forward matrices',
-          hint: 'derive this projection from the accepted FieldReceiverFrame',
-        }),
+        RhiError.invalidDescriptor(
+          'only admitted canonical receiver rows with complete forward matrices',
+          'derive this projection from the accepted FieldReceiverFrame',
+        ),
       );
     }
     const at = FIELD_RECEIVER_GPU.headerWords + (row.rasterRow - 1) * FIELD_RECEIVER_GPU.rowWords;

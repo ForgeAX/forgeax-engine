@@ -36,7 +36,11 @@ const liveHosts = new Map<string, ReturnType<typeof createFurnaceHost>>();
 async function createFurnaceHost(manifestUrl: string, rhi: RhiInstance) {
   const target = offscreenCanvas(FURNACE_SIZE);
   const host = unwrap(
-    await constructRuntimeRendererHost(target.canvas, { rhi }, { shaderManifestUrl: manifestUrl }),
+    await constructRuntimeRendererHost(
+      target.canvas,
+      { rhi, surfaceAlphaMode: 'premultiplied' },
+      { shaderManifestUrl: manifestUrl },
+    ),
   );
   return { target, host };
 }

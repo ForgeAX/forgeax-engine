@@ -26,6 +26,24 @@ import {
   type WaterSplinePoint,
 } from './body-spline.js';
 import type { Vec2, Vec3, WaterBodyAsset } from './contracts.js';
+import {
+  pointBoundsXZ,
+  rectRingXZ,
+  transformPoint,
+  vecAdd,
+  vecCross,
+  vecDot,
+  vecNormalize,
+  vecScale,
+  vecSub,
+} from './mesh-transforms.js';
+import {
+  orientXZ as cross,
+  firstRingCrossing,
+  edgesIntersect as intersects,
+  ringContainsPoint,
+  twiceSignedRingArea as signedArea,
+} from './polygon.js';
 import { requireWaterValue } from './required-value.js';
 
 export type WaterBoundary = Readonly<{
@@ -86,50 +104,23 @@ const failure = (expected: string, detail: unknown): Result<never, AssetError> =
       detail: { field: 'water-body-geometry', got: detail },
     }),
   );
-const cross = (a: Vec2, b: Vec2, c: Vec2) =>
-  (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
 const key = (a: number, b: number) => (a < b ? `${a}:${b}` : `${b}:${a}`);
-const contains = (ring: readonly Vec2[], p: Vec2) => {
-  let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const a = requireWaterValue(ring[i]),
-      b = requireWaterValue(ring[j]);
-    if (on(a, b, p)) return false;
-    if (
-      a[1] > p[1] !== b[1] > p[1] &&
-      p[0] < ((b[0] - a[0]) * (p[1] - a[1])) / (b[1] - a[1]) + a[0]
-    )
-      inside = !inside;
-  }
-  return inside;
-};
-const on = (a: Vec2, b: Vec2, p: Vec2) =>
-  cross(a, b, p) === 0 &&
-  p[0] >= Math.min(a[0], b[0]) &&
-  p[0] <= Math.max(a[0], b[0]) &&
-  p[1] >= Math.min(a[1], b[1]) &&
-  p[1] <= Math.max(a[1], b[1]);
-const intersects = (a: Vec2, b: Vec2, c: Vec2, d: Vec2) =>
-  (cross(a, b, c) > 0 !== cross(a, b, d) > 0 && cross(c, d, a) > 0 !== cross(c, d, b) > 0) ||
-  on(a, b, c) ||
-  on(a, b, d) ||
-  on(c, d, a) ||
-  on(c, d, b);
-const signedArea = (ring: readonly Vec2[]) =>
-  ring.reduce((sum, p, i) => {
-    const q = requireWaterValue(ring[(i + 1) % ring.length]);
-    return sum + p[0] * q[1] - q[0] * p[1];
-  }, 0);
 function orientBoundary(boundary: WaterBoundary): WaterBoundary {
   const outer = signedArea(boundary.outer) > 0 ? [...boundary.outer].reverse() : boundary.outer;
   const holes = boundary.holes.map((ring) => (signedArea(ring) < 0 ? [...ring].reverse() : ring));
   return { outer, holes };
 }
 
+type Triangle = readonly [number, number, number];
+interface TriangulatedBoundary {
+  points: Vec2[];
+  triangles: Triangle[];
+}
+
 function dilateBoundary(
   boundary: WaterBoundary,
   radius: number,
-): Result<WaterBoundary, AssetError> {
+): Result<TriangulatedBoundary, AssetError> {
   try {
     // Clipper2 expects positive outer rings and negative holes; the public WaterBoundary uses the inverse.
     const input = [boundary.outer, ...boundary.holes].map((ring, index) => {
@@ -138,23 +129,24 @@ function dilateBoundary(
       return (shouldReverse ? [...ring].reverse() : ring).map(([x, y]) => ({ x, y }));
     });
     const paths = inflatePathsD(input, radius, JoinType.Miter, EndType.Polygon, 2, 6);
-    const outers = paths.filter(
-      (ring) => signedArea(ring.map((point) => [point.x, point.y] satisfies Vec2)) > 0,
-    );
-    const holes = paths.filter(
-      (ring) => signedArea(ring.map((point) => [point.x, point.y] satisfies Vec2)) < 0,
-    );
+    const outers: Vec2[][] = [],
+      holes: Vec2[][] = [];
+    for (const path of paths) {
+      const ring = path.map(({ x, y }) => [x, y] satisfies Vec2);
+      const area = signedArea(ring);
+      if (area > 0) outers.push(ring);
+      if (area < 0) holes.push(ring);
+    }
     if (outers.length !== 1)
       return failure('Clipper2 offset preserving one WaterBody outer contour', {
         radius,
         outerCount: outers.length,
       });
     const result = orientBoundary({
-      outer: requireWaterValue(outers[0]).map((point) => [point.x, point.y] satisfies Vec2),
-      holes: holes.map((ring) => ring.map((point) => [point.x, point.y] satisfies Vec2)),
+      outer: requireWaterValue(outers[0]),
+      holes,
     });
-    const checked = validateBoundary(result);
-    return checked.ok ? ok(result) : checked;
+    return triangulateBoundary(result);
   } catch (detail) {
     return failure('a valid WaterInfo footprint polygon offset', {
       radius,
@@ -163,47 +155,13 @@ function dilateBoundary(
   }
 }
 
-function surfaceForBoundary(
-  boundary: WaterBoundary,
-  height: number | readonly number[],
-): Result<MeshAsset, AssetError> {
-  const checked = validateBoundary(boundary);
-  if (!checked.ok) return checked;
-  const edges: [number, number][] = [];
-  let base = 0;
-  for (const ring of [boundary.outer, ...boundary.holes]) {
-    for (let index = 0; index < ring.length; index++)
-      edges.push([base + index, base + ((index + 1) % ring.length)]);
-    base += ring.length;
-  }
-  const triangles = cdt2d(
-    checked.value.map((point) => [point[0], point[1]]),
-    edges,
-    { delaunay: true, interior: true, exterior: false },
-  );
-  return surfaceMesh(checked.value, triangles, height);
-}
-
 function validateSimpleWaterRings(rings: readonly (readonly Vec2[])[]): Result<void, AssetError> {
   for (const [ri, ring] of rings.entries()) {
     const ringArea = signedArea(ring);
     if (Math.abs(ringArea) < 1e-10) return failure('non-degenerate polygon rings', { ring: ri });
-    for (let i = 0; i < ring.length; i++)
-      for (let j = i + 1; j < ring.length; j++) {
-        if (j === i + 1 || (i === 0 && j === ring.length - 1)) continue;
-        if (
-          intersects(
-            requireWaterValue(ring[i]),
-            requireWaterValue(ring[(i + 1) % ring.length]),
-            requireWaterValue(ring[j]),
-            requireWaterValue(ring[(j + 1) % ring.length]),
-          )
-        )
-          return failure('simple polygon rings without self-intersection', {
-            ring: ri,
-            edges: [i, j],
-          });
-      }
+    const edges = firstRingCrossing(ring);
+    if (edges)
+      return failure('simple polygon rings without self-intersection', { ring: ri, edges });
   }
   return ok(undefined);
 }
@@ -229,18 +187,19 @@ function validateWaterRingSeparation(
               rings: [a, b],
               edges: [i, j],
             });
-      if (a === 0 && !contains(left, requireWaterValue(right[0])))
+      if (a === 0 && !ringContainsPoint(left, requireWaterValue(right[0]), true))
         return failure('holes strictly inside the outer contour', b);
       if (
         a > 0 &&
-        (contains(left, requireWaterValue(right[0])) || contains(right, requireWaterValue(left[0])))
+        (ringContainsPoint(left, requireWaterValue(right[0]), true) ||
+          ringContainsPoint(right, requireWaterValue(left[0]), true))
       )
         return failure('non-nested holes', { rings: [a, b] });
     }
   return ok(undefined);
 }
 
-function validateBoundary(boundary: WaterBoundary): Result<readonly Vec2[], AssetError> {
+function triangulateBoundary(boundary: WaterBoundary): Result<TriangulatedBoundary, AssetError> {
   const rings = [boundary.outer, ...boundary.holes],
     flat: Vec2[] = [];
   if (
@@ -258,14 +217,13 @@ function validateBoundary(boundary: WaterBoundary): Result<readonly Vec2[], Asse
   const separated = validateWaterRingSeparation(rings);
   if (!separated.ok) return separated;
   for (const ring of rings) flat.push(...ring);
-  const points = flat.map((p) => [p[0], p[1]] as const),
-    edges: [number, number][] = [];
+  const edges: [number, number][] = [];
   let base = 0;
   for (const ring of rings) {
     for (let i = 0; i < ring.length; i++) edges.push([base + i, base + ((i + 1) % ring.length)]);
     base += ring.length;
   }
-  const triangles = cdt2d(points, edges, { delaunay: true, interior: true, exterior: false });
+  const triangles = cdt2d(flat, edges, { delaunay: true, interior: true, exterior: false });
   if (!triangles.length)
     return failure(
       'constrained Delaunay triangulation covering polygon domain',
@@ -276,9 +234,9 @@ function validateBoundary(boundary: WaterBoundary): Result<readonly Vec2[], Asse
       sum +
       Math.abs(
         cross(
-          requireWaterValue(flat[requireWaterValue(t[0])]),
-          requireWaterValue(flat[requireWaterValue(t[1])]),
-          requireWaterValue(flat[requireWaterValue(t[2])]),
+          requireWaterValue(flat[t[0]]),
+          requireWaterValue(flat[t[1]]),
+          requireWaterValue(flat[t[2]]),
         ),
       ) /
         2,
@@ -300,34 +258,30 @@ function validateBoundary(boundary: WaterBoundary): Result<readonly Vec2[], Asse
   for (const edge of edges)
     if (!seen.has(key(edge[0], edge[1])))
       return failure('every contour and hole edge represented in triangulation', edge);
-  return ok(flat);
+  return ok({ points: flat, triangles });
 }
 
 function surfaceMesh(
   points: readonly Vec2[],
-  triangles: readonly (readonly number[])[],
+  triangles: readonly Triangle[],
   height: number | readonly number[],
 ): Result<MeshAsset, AssetError> {
   const values = new Float32Array(points.length * 8);
-  points.forEach((p, i) => {
-    values.set(
-      [
-        p[0],
-        typeof height === 'number' ? height : requireWaterValue(height[i]),
-        p[1],
-        0,
-        1,
-        0,
-        p[0],
-        p[1],
-      ],
-      i * 8,
-    );
-  });
-  const indices: number[] = [];
-  for (const tri of triangles)
-    indices.push(requireWaterValue(tri[0]), requireWaterValue(tri[2]), requireWaterValue(tri[1]));
-  return meshFromInterleaved(values, new Uint32Array(indices));
+  for (const [i, [x, z]] of points.entries()) {
+    const offset = i * 8;
+    values[offset] = values[offset + 6] = x;
+    values[offset + 1] = typeof height === 'number' ? height : requireWaterValue(height[i]);
+    values[offset + 2] = values[offset + 7] = z;
+    values[offset + 4] = 1;
+  }
+  const indices = new Uint32Array(triangles.length * 3);
+  let offset = 0;
+  for (const [a, b, c] of triangles) {
+    indices[offset++] = a;
+    indices[offset++] = c;
+    indices[offset++] = b;
+  }
+  return meshFromInterleaved(values, indices);
 }
 
 function buildOceanSurfaceMesh(
@@ -336,19 +290,13 @@ function buildOceanSurfaceMesh(
 ): Result<MeshAsset, AssetError> {
   const island = boundary.holes[0];
   if (!island) return failure('Ocean island spline boundary', 'missing island ring');
-  const outerX = boundary.outer.map((point) => point[0]),
-    outerZ = boundary.outer.map((point) => point[1]);
-  const islandX = island.map((point) => point[0]),
-    islandZ = island.map((point) => point[1]);
-  const outerLeft = Math.min(...outerX),
-    outerRight = Math.max(...outerX),
-    outerBottom = Math.min(...outerZ),
-    outerTop = Math.max(...outerZ);
+  const [outerLeft, outerBottom, outerRight, outerTop] = pointBoundsXZ(boundary.outer, 1);
+  const [islandLeft, islandBottom, islandRight, islandTop] = pointBoundsXZ(island, 1);
   const padding = 0.01;
-  const innerLeft = Math.min(0, ...islandX) - padding,
-    innerRight = Math.max(0, ...islandX) + padding;
-  const innerBottom = Math.min(0, ...islandZ) - padding,
-    innerTop = Math.max(0, ...islandZ) + padding;
+  const innerLeft = Math.min(0, islandLeft) - padding,
+    innerRight = Math.max(0, islandRight) + padding;
+  const innerBottom = Math.min(0, islandBottom) - padding,
+    innerTop = Math.max(0, islandTop) + padding;
   if (
     !(
       outerLeft < innerLeft &&
@@ -358,86 +306,32 @@ function buildOceanSurfaceMesh(
       innerBottom < innerTop &&
       innerTop < outerTop
     )
-  ) {
+  )
     return failure('Ocean island bounds plus 1 cm margin strictly inside the Ocean bounds', {
       innerBounds: [innerLeft, innerBottom, innerRight, innerTop],
       outerBounds: [outerLeft, outerBottom, outerRight, outerTop],
     });
-  }
-  const innerRect: readonly Vec2[] = [
-    [innerLeft, innerBottom],
-    [innerRight, innerBottom],
-    [innerRight, innerTop],
-    [innerLeft, innerTop],
-  ];
-  const innerBoundary = orientBoundary({ outer: innerRect, holes: [island] });
-  const checked = validateBoundary(innerBoundary);
+  const innerBoundary = orientBoundary({
+    outer: rectRingXZ(innerLeft, innerBottom, innerRight, innerTop),
+    holes: [island],
+  });
+  const checked = triangulateBoundary(innerBoundary);
   if (!checked.ok) return checked;
-  const points: Vec2[] = [...checked.value];
-  const edges: [number, number][] = [];
-  let base = 0;
-  for (const ring of [innerBoundary.outer, ...innerBoundary.holes]) {
-    for (let i = 0; i < ring.length; i++) edges.push([base + i, base + ((i + 1) % ring.length)]);
-    base += ring.length;
-  }
-  const triangles = cdt2d(
-    points.map((point) => [point[0], point[1]]),
-    edges,
-    { delaunay: true, interior: true, exterior: false },
-  ).map((triangle) => [...triangle]);
-  const quads: readonly (readonly Vec2[])[] = [
-    [
-      [innerLeft, innerTop],
-      [innerRight, innerTop],
-      [innerRight, outerTop],
-      [innerLeft, outerTop],
-    ],
-    [
-      [innerRight, innerBottom],
-      [innerRight, innerTop],
-      [outerRight, innerTop],
-      [outerRight, innerBottom],
-    ],
-    [
-      [innerLeft, innerBottom],
-      [innerRight, innerBottom],
-      [innerRight, outerBottom],
-      [innerLeft, outerBottom],
-    ],
-    [
-      [outerLeft, innerBottom],
-      [outerLeft, innerTop],
-      [innerLeft, innerTop],
-      [innerLeft, innerBottom],
-    ],
-    [
-      [outerLeft, innerTop],
-      [innerLeft, innerTop],
-      [innerLeft, outerTop],
-      [outerLeft, outerTop],
-    ],
-    [
-      [innerRight, innerTop],
-      [outerRight, innerTop],
-      [outerRight, outerTop],
-      [innerRight, outerTop],
-    ],
-    [
-      [innerRight, outerBottom],
-      [outerRight, outerBottom],
-      [outerRight, innerBottom],
-      [innerRight, innerBottom],
-    ],
-    [
-      [outerLeft, outerBottom],
-      [innerLeft, outerBottom],
-      [innerLeft, innerBottom],
-      [outerLeft, innerBottom],
-    ],
+  const { points, triangles } = checked.value;
+  const quadBoxes: readonly (readonly [number, number, number, number])[] = [
+    [innerLeft, innerTop, innerRight, outerTop],
+    [innerRight, innerBottom, outerRight, innerTop],
+    [innerLeft, innerBottom, innerRight, outerBottom],
+    [outerLeft, innerBottom, innerLeft, innerTop],
+    [outerLeft, innerTop, innerLeft, outerTop],
+    [innerRight, innerTop, outerRight, outerTop],
+    [innerRight, outerBottom, outerRight, innerBottom],
+    [outerLeft, outerBottom, innerLeft, innerBottom],
   ];
   const vertexIndices = new Map(points.map((point, index) => [`${point[0]},${point[1]}`, index]));
-  for (const quad of quads) {
-    const indices = quad.map((point) => {
+  for (const [x0, z0, x1, z1] of quadBoxes) {
+    const quad = rectRingXZ(x0, z0, x1, z1);
+    const idx = quad.map((point) => {
       const pointKey = `${point[0]},${point[1]}`;
       const existing = vertexIndices.get(pointKey);
       if (existing !== undefined) return existing;
@@ -446,122 +340,78 @@ function buildOceanSurfaceMesh(
       vertexIndices.set(pointKey, index);
       return index;
     });
-    const winding = cross(
-      requireWaterValue(quad[0]),
-      requireWaterValue(quad[3]),
-      requireWaterValue(quad[1]),
-    );
-    if (winding > 0)
-      triangles.push(
-        [
-          requireWaterValue(indices[0]),
-          requireWaterValue(indices[3]),
-          requireWaterValue(indices[1]),
-        ],
-        [
-          requireWaterValue(indices[1]),
-          requireWaterValue(indices[3]),
-          requireWaterValue(indices[2]),
-        ],
-      );
-    else
-      triangles.push(
-        [
-          requireWaterValue(indices[0]),
-          requireWaterValue(indices[1]),
-          requireWaterValue(indices[3]),
-        ],
-        [
-          requireWaterValue(indices[1]),
-          requireWaterValue(indices[2]),
-          requireWaterValue(indices[3]),
-        ],
-      );
+    const [i0, i1, i2, i3] = idx as [number, number, number, number];
+    if (
+      cross(requireWaterValue(quad[0]), requireWaterValue(quad[3]), requireWaterValue(quad[1])) > 0
+    )
+      triangles.push([i0, i3, i1], [i1, i3, i2]);
+    else triangles.push([i0, i1, i3], [i1, i2, i3]);
   }
   return surfaceMesh(points, triangles, height);
 }
 
+const atOrConst = (src: number | readonly number[], index: number): number =>
+  typeof src === 'number' ? src : requireWaterValue(src[index]);
+
 function prismMesh(
   boundary: WaterBoundary,
-  triangles: readonly (readonly number[])[],
+  triangles: readonly Triangle[],
   top: number | readonly number[],
   depth: number | readonly number[],
 ): Result<MeshAsset, AssetError> {
   const points = boundary.outer.concat(...boundary.holes),
     values: number[] = [],
     indices: number[] = [];
-  const emit = (
-    a: readonly [number, number, number],
-    b: readonly [number, number, number],
-    c: readonly [number, number, number],
-    expected: readonly [number, number, number],
-  ) => {
-    const ab: Vec3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
-      ac: Vec3 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    let n: [number, number, number] = [
-      ab[1] * ac[2] - ab[2] * ac[1],
-      ab[2] * ac[0] - ab[0] * ac[2],
-      ab[0] * ac[1] - ab[1] * ac[0],
-    ];
-    if (n[0] * expected[0] + n[1] * expected[1] + n[2] * expected[2] < 0) {
+  const emit = (a: Vec3, b: Vec3, c: Vec3, expected: Vec3) => {
+    let n = vecCross(vecSub(b, a), vecSub(c, a));
+    if (vecDot(n, expected) < 0) {
       [b, c] = [c, b];
-      n = [-n[0], -n[1], -n[2]];
+      n = vecScale(n, -1);
     }
     const size = Math.hypot(...n);
     if (!(size > 0)) return;
-    n = [n[0] / size, n[1] / size, n[2] / size];
+    n = vecScale(n, 1 / size);
     for (const p of [a, b, c]) {
       indices.push(values.length / 8);
       values.push(p[0], p[1], p[2], ...n, p[0], p[2]);
     }
   };
-  for (const tri of triangles) {
-    const position = (index: number, bottom: boolean): Vec3 => {
-      const p = requireWaterValue(points[index]),
-        y = typeof top === 'number' ? top : requireWaterValue(top[index]),
-        d = typeof depth === 'number' ? depth : requireWaterValue(depth[index]);
-      return [p[0], y - (bottom ? d : 0), p[1]];
-    };
-    emit(
-      position(requireWaterValue(tri[0]), false),
-      position(requireWaterValue(tri[1]), false),
-      position(requireWaterValue(tri[2]), false),
-      [0, 1, 0],
-    );
-    emit(
-      position(requireWaterValue(tri[0]), true),
-      position(requireWaterValue(tri[2]), true),
-      position(requireWaterValue(tri[1]), true),
-      [0, -1, 0],
-    );
+  const vertexAt = (index: number, bottom: boolean): Vec3 => {
+    const p = requireWaterValue(points[index]);
+    return [p[0], atOrConst(top, index) - (bottom ? atOrConst(depth, index) : 0), p[1]];
+  };
+  for (const [t0, t1, t2] of triangles) {
+    emit(vertexAt(t0, false), vertexAt(t1, false), vertexAt(t2, false), [0, 1, 0]);
+    emit(vertexAt(t0, true), vertexAt(t2, true), vertexAt(t1, true), [0, -1, 0]);
   }
   let base = 0;
   for (const ring of [boundary.outer, ...boundary.holes]) {
     for (let i = 0; i < ring.length; i++) {
+      const next = (i + 1) % ring.length;
       const a = requireWaterValue(ring[i]),
-        b = requireWaterValue(ring[(i + 1) % ring.length]);
-      const dx = b[0] - a[0],
-        dz = b[1] - a[1],
-        nx = -dz,
-        nz = dx;
-      const topA = typeof top === 'number' ? top : requireWaterValue(top[base + i]),
-        topB =
-          typeof top === 'number' ? top : requireWaterValue(top[base + ((i + 1) % ring.length)]);
-      const depthA = typeof depth === 'number' ? depth : requireWaterValue(depth[base + i]),
-        depthB =
-          typeof depth === 'number'
-            ? depth
-            : requireWaterValue(depth[base + ((i + 1) % ring.length)]);
-      const p0: Vec3 = [a[0], topA - depthA, a[1]],
-        p1: Vec3 = [b[0], topB - depthB, b[1]],
-        p2: Vec3 = [b[0], topB, b[1]],
-        p3: Vec3 = [a[0], topA, a[1]];
-      emit(p0, p1, p2, [nx, 0, nz]);
-      emit(p0, p2, p3, [nx, 0, nz]);
+        b = requireWaterValue(ring[next]);
+      const normal: Vec3 = [-(b[1] - a[1]), 0, b[0] - a[0]];
+      const p0 = vertexAt(base + i, true),
+        p1 = vertexAt(base + next, true),
+        p2 = vertexAt(base + next, false),
+        p3 = vertexAt(base + i, false);
+      emit(p0, p1, p2, normal);
+      emit(p0, p2, p3, normal);
     }
     base += ring.length;
   }
   return meshFromInterleaved(new Float32Array(values), new Uint32Array(indices));
+}
+
+function interpolateSplineUp(start: Vec3, end: Vec3, t: number): Vec3 {
+  const a = vecNormalize(start),
+    b = vecNormalize(end);
+  const angle = Math.acos(Math.max(-1, Math.min(1, vecDot(a, b))));
+  if (angle < 1e-5) return vecNormalize(vecAdd(vecScale(a, 1 - t), vecScale(b, t)));
+  const s = Math.sin(angle);
+  return vecNormalize(
+    vecAdd(vecScale(a, Math.sin((1 - t) * angle) / s), vecScale(b, Math.sin(t * angle) / s)),
+  );
 }
 
 function splinePoint(a: WaterSplinePoint, b: WaterSplinePoint, t: number): WaterSplinePoint {
@@ -588,40 +438,14 @@ function splinePoint(a: WaterSplinePoint, b: WaterSplinePoint, t: number): Water
         (3 * t ** 2 - 2 * t) * b.arriveTangentM[axis],
   ) as [number, number, number];
   const scalar = (x: number, y: number) => x * (1 - t) + y * t;
-  const normalizedUpA = normalized(a.up),
-    normalizedUpB = normalized(b.up);
-  const upDot = Math.max(
-    -1,
-    Math.min(
-      1,
-      normalizedUpA[0] * normalizedUpB[0] +
-        normalizedUpA[1] * normalizedUpB[1] +
-        normalizedUpA[2] * normalizedUpB[2],
-    ),
-  );
-  const upAngle = Math.acos(upDot);
-  const up = normalized(
-    upAngle < 1e-5
-      ? (([0, 1, 2] as const).map((axis) => scalar(normalizedUpA[axis], normalizedUpB[axis])) as [
-          number,
-          number,
-          number,
-        ])
-      : (([0, 1, 2] as const).map(
-          (axis) =>
-            (Math.sin((1 - t) * upAngle) * normalizedUpA[axis] +
-              Math.sin(t * upAngle) * normalizedUpB[axis]) /
-            Math.sin(upAngle),
-        ) as [number, number, number]),
-  );
   const rotationQuat = interpolateWaterSplineRotation(a, b, t);
   const orientationUp = rotationQuat
-    ? normalized([
+    ? vecNormalize([
         2 * (rotationQuat[0] * rotationQuat[1] - rotationQuat[3] * rotationQuat[2]),
         1 - 2 * (rotationQuat[0] ** 2 + rotationQuat[2] ** 2),
         2 * (rotationQuat[1] * rotationQuat[2] + rotationQuat[3] * rotationQuat[0]),
       ])
-    : up;
+    : interpolateSplineUp(a.up, b.up, t);
   const rollDelta = ((b.rollAngle - a.rollAngle + 540) % 360) - 180;
   return {
     ...a,
@@ -639,121 +463,97 @@ function splinePoint(a: WaterSplinePoint, b: WaterSplinePoint, t: number): Water
   };
 }
 
+function forEachSplineSegment(
+  spline: WaterBodyAsset['spline'],
+  visit: (start: WaterSplinePoint, end: WaterSplinePoint) => void,
+): void {
+  const points = resolveWaterSplinePoints(spline);
+  for (let i = 1; i < points.length; i++)
+    visit(requireWaterValue(points[i - 1]), requireWaterValue(points[i]));
+  if (spline.closed && points.length) {
+    const first = requireWaterValue(points[0]);
+    const last = requireWaterValue(points.at(-1));
+    const step = points.length === 1 ? 1 : requireWaterValue(points[1]).inputKey - first.inputKey;
+    visit(last, { ...first, inputKey: last.inputKey + step });
+  }
+}
+
 export function sampleSplineSegments(
   body: WaterBodyAsset,
   toleranceM: number,
   bodyWorldMatrixM?: readonly number[],
 ): WaterSplinePoint[][] {
-  const source = resolveWaterSplinePoints(body.spline),
-    segments = body.spline.closed
-      ? source.map((point, i) => {
-          const next = requireWaterValue(source[(i + 1) % source.length]);
-          if (i !== source.length - 1) return [point, next] as const;
-          const keyStep =
-            source.length > 1
-              ? requireWaterValue(source[1]).inputKey - requireWaterValue(source[0]).inputKey
-              : 1;
-          return [point, { ...next, inputKey: point.inputKey + keyStep }] as const;
-        })
-      : source.slice(0, -1).map((point, i) => [point, requireWaterValue(source[i + 1])] as const);
-  return segments.map(([a, b]) => {
-    const reparam: { t: number; distanceM: number; point: WaterSplinePoint }[] = [];
-    let distanceM = 0;
-    for (let index = 0; index <= 10; index++) {
-      const t = index / 10;
-      const point = splinePoint(a, b, t);
-      if (index > 0) distanceM = splineSegmentLength(a, b, t, bodyWorldMatrixM);
-      reparam.push({ t, distanceM, point });
-    }
-    const totalDistanceM = requireWaterValue(reparam.at(-1)).distanceM;
-    const atDistance = (distanceM: number): WaterSplinePoint => {
-      let high = 1;
-      while (high < reparam.length - 1 && requireWaterValue(reparam[high]).distanceM < distanceM)
-        high++;
-      const low = high - 1,
-        start = requireWaterValue(reparam[low]),
-        end = requireWaterValue(reparam[high]);
-      const fraction =
-        end.distanceM === start.distanceM
-          ? 0
-          : (distanceM - start.distanceM) / (end.distanceM - start.distanceM);
-      return splinePoint(a, b, start.t + (end.t - start.t) * fraction);
-    };
-    const distanceToSegmentSquared = (
-      point: WaterSplinePoint,
-      start: WaterSplinePoint,
-      end: WaterSplinePoint,
-    ) => {
-      const direction = transformSplineVector(
-        bodyWorldMatrixM,
-        end.positionM.map((value, axis) => value - requireWaterValue(start.positionM[axis])) as [
-          number,
-          number,
-          number,
-        ],
-      );
-      const lengthSquared = direction.reduce((sum, value) => sum + value * value, 0);
-      const offset = transformSplineVector(
-        bodyWorldMatrixM,
-        point.positionM.map((value, axis) => value - requireWaterValue(start.positionM[axis])) as [
-          number,
-          number,
-          number,
-        ],
-      );
-      const fraction =
-        lengthSquared > 0
-          ? Math.max(
-              0,
-              Math.min(
-                1,
-                offset.reduce(
-                  (sum, value, axis) => sum + value * requireWaterValue(direction[axis]),
-                  0,
-                ) / lengthSquared,
-              ),
-            )
-          : 0;
-      return offset.reduce(
-        (sum, value, axis) => sum + (value - requireWaterValue(direction[axis]) * fraction) ** 2,
-        0,
-      );
-    };
-    const recurse = (
+  const segments: WaterSplinePoint[][] = [];
+  forEachSplineSegment(body.spline, (a, b) => {
+    const table = splineDistanceTable(a, b, bodyWorldMatrixM);
+    const totalDistanceM = requireWaterValue(table.at(-1));
+    const atDistance = (distanceM: number) =>
+      splinePoint(a, b, splineParameterAtDistance(table, distanceM));
+    const subdivide = (
+      out: WaterSplinePoint[],
       startDistanceM: number,
       endDistanceM: number,
+      start: WaterSplinePoint,
+      end: WaterSplinePoint,
       depth: number,
-    ): WaterSplinePoint[] => {
-      const start = atDistance(startDistanceM),
-        end = atDistance(endDistanceM);
+    ): void => {
       const middleDistanceM = startDistanceM + (endDistanceM - startDistanceM) / 2;
       const middle = atDistance(middleDistanceM);
-      if (distanceToSegmentSquared(middle, start, end) > toleranceM * toleranceM && depth < 24) {
-        const left = recurse(startDistanceM, middleDistanceM, depth + 1),
-          right = recurse(middleDistanceM, endDistanceM, depth + 1);
-        return [...left.slice(0, -1), ...right];
+      if (
+        depth < 24 &&
+        splineChordErrorSquared(
+          start.positionM,
+          end.positionM,
+          middle.positionM,
+          bodyWorldMatrixM,
+        ) >
+          toleranceM * toleranceM
+      ) {
+        subdivide(out, startDistanceM, middleDistanceM, start, middle, depth + 1);
+        out.pop(); // The right half owns the shared knot, including coincident endpoints.
+        subdivide(out, middleDistanceM, endDistanceM, middle, end, depth + 1);
+      } else {
+        out.push(start);
+        if (!start.positionM.every((value, axis) => value === end.positionM[axis])) out.push(end);
       }
-      return [
-        start,
-        ...(start.positionM.every((value, axis) => value === end.positionM[axis]) ? [] : [end]),
-      ];
     };
-    if (totalDistanceM <= 0) return [requireWaterValue(reparam[0]).point];
-    const samples: WaterSplinePoint[] = [];
-    for (let step = 0; step < 2; step++) {
-      const part = recurse((totalDistanceM * step) / 2, (totalDistanceM * (step + 1)) / 2, 0);
-      samples.push(...(step === 0 ? part : part.slice(1)));
+    if (totalDistanceM <= 0) {
+      segments.push([splinePoint(a, b, 0)]);
+      return;
     }
-    return samples;
+    const half = totalDistanceM / 2;
+    const mid = atDistance(half);
+    const samples: WaterSplinePoint[] = [],
+      right: WaterSplinePoint[] = [];
+    subdivide(samples, 0, half, atDistance(0), mid, 0);
+    subdivide(right, half, totalDistanceM, mid, atDistance(totalDistanceM), 0);
+    for (let i = 1; i < right.length; i++) samples.push(requireWaterValue(right[i]));
+    segments.push(samples);
   });
+  return segments;
 }
 
-/** Mirrors USplineComponent's five-point Legendre-Gauss GetSegmentLength table in meter units. */
+function splineChordErrorSquared(
+  start: Vec3,
+  end: Vec3,
+  midpoint: Vec3,
+  matrix?: readonly number[],
+): number {
+  const offset = (p: Vec3) =>
+    transformSplineVector(matrix, [p[0] - start[0], p[1] - start[1], p[2] - start[2]]);
+  const [dx, dy, dz] = offset(end);
+  const [x, y, z] = offset(midpoint);
+  const lengthSquared = dx * dx + dy * dy + dz * dz;
+  const fraction =
+    lengthSquared > 0 ? Math.max(0, Math.min(1, (x * dx + y * dy + z * dz) / lengthSquared)) : 0;
+  return (x - dx * fraction) ** 2 + (y - dy * fraction) ** 2 + (z - dz * fraction) ** 2;
+}
+
 function transformSplineVector(
   matrix: readonly number[] | undefined,
-  vector: readonly [number, number, number],
+  vector: [number, number, number],
 ): [number, number, number] {
-  if (!matrix) return [...vector];
+  if (!matrix) return vector;
   return [
     requireWaterValue(matrix[0]) * vector[0] +
       requireWaterValue(matrix[4]) * vector[1] +
@@ -767,26 +567,33 @@ function transformSplineVector(
   ];
 }
 
-function splineSegmentLength(
+const splineQuadrature = [
+  [0, 0.5688889],
+  [-0.5384693, 0.47862867],
+  [0.5384693, 0.47862867],
+  [-0.90617985, 0.23692688],
+  [0.90617985, 0.23692688],
+] as const;
+
+/** Ten distance knots from the five-point Legendre-Gauss segment integral. */
+function splineDistanceTable(
   a: WaterSplinePoint,
   b: WaterSplinePoint,
-  param: number,
   bodyWorldMatrixM?: readonly number[],
-): number {
+): number[] {
   const delta = b.inputKey - a.inputKey;
-  if (a.interpolationMode === 'linear')
-    return (
-      Math.hypot(
-        ...transformSplineVector(
-          bodyWorldMatrixM,
-          b.positionM.map((value, axis) => value - requireWaterValue(a.positionM[axis])) as [
-            number,
-            number,
-            number,
-          ],
-        ),
-      ) * param
+  const distances = [0];
+  if (a.interpolationMode === 'linear') {
+    const length = Math.hypot(
+      ...transformSplineVector(bodyWorldMatrixM, [
+        b.positionM[0] - a.positionM[0],
+        b.positionM[1] - a.positionM[1],
+        b.positionM[2] - a.positionM[2],
+      ]),
     );
+    for (let i = 1; i <= 10; i++) distances.push(length * (i / 10));
+    return distances;
+  }
   const p0 = a.positionM,
     p1 = b.positionM;
   const t0 = a.leaveTangentM.map((value) => value * delta) as [number, number, number],
@@ -797,26 +604,32 @@ function splineSegmentLength(
   const coefficient2 = ([0, 1, 2] as const).map(
     (axis) => (p1[axis] - p0[axis]) * 6 - t0[axis] * 4 - t1[axis] * 2,
   ) as [number, number, number];
-  const halfParam = param * 0.5;
-  const quadrature: readonly (readonly [number, number])[] = [
-    [0, 0.5688889],
-    [-0.5384693, 0.47862867],
-    [0.5384693, 0.47862867],
-    [-0.90617985, 0.23692688],
-    [0.90617985, 0.23692688],
-  ];
-  let length = 0;
-  for (const [abscissa, weight] of quadrature) {
-    const alpha = halfParam * (1 + abscissa);
-    const derivative = transformSplineVector(
-      bodyWorldMatrixM,
-      ([0, 1, 2] as const).map(
-        (axis) => (coefficient1[axis] * alpha + coefficient2[axis]) * alpha + t0[axis],
-      ) as [number, number, number],
-    );
-    length += Math.hypot(...derivative) * weight;
+  for (let i = 1; i <= 10; i++) {
+    const halfParam = (i / 10) * 0.5;
+    let length = 0;
+    for (const [abscissa, weight] of splineQuadrature) {
+      const alpha = halfParam * (1 + abscissa);
+      const derivative = transformSplineVector(
+        bodyWorldMatrixM,
+        ([0, 1, 2] as const).map(
+          (axis) => (coefficient1[axis] * alpha + coefficient2[axis]) * alpha + t0[axis],
+        ) as [number, number, number],
+      );
+      length += Math.hypot(...derivative) * weight;
+    }
+    distances.push(length * halfParam);
   }
-  return length * halfParam;
+  return distances;
+}
+
+function splineParameterAtDistance(table: readonly number[], distance: number): number {
+  let high = 1;
+  while (high < table.length - 1 && requireWaterValue(table[high]) < distance) high++;
+  const lo = requireWaterValue(table[high - 1]),
+    hi = requireWaterValue(table[high]);
+  const fraction = hi === lo ? 0 : (distance - lo) / (hi - lo);
+  const start = (high - 1) / 10;
+  return start + (high / 10 - start) * Math.max(0, Math.min(1, fraction));
 }
 
 /** Spline distance table: ten linear entries over the five-point segment integral. */
@@ -824,61 +637,31 @@ export function createWaterSplineDistanceSampler(
   spline: WaterBodyAsset['spline'],
   bodyWorldMatrixM?: readonly number[],
 ): Readonly<{ lengthM: number; sampleAtDistanceM(distanceM: number): WaterSplinePoint }> {
-  const points = resolveWaterSplinePoints(spline);
-  const pairs = spline.closed
-    ? points.map((point, index) => {
-        const next = requireWaterValue(points[(index + 1) % points.length]);
-        return index === points.length - 1
-          ? ([
-              point,
-              {
-                ...next,
-                inputKey:
-                  point.inputKey +
-                  requireWaterValue(points[1]).inputKey -
-                  requireWaterValue(points[0]).inputKey,
-              },
-            ] as const)
-          : ([point, next] as const);
-      })
-    : points
-        .slice(0, -1)
-        .map((point, index) => [point, requireWaterValue(points[index + 1])] as const);
-  const tables = pairs.map(([a, b]) =>
-    Array.from({ length: 11 }, (_, index) => ({
-      t: index / 10,
-      distanceM: splineSegmentLength(a, b, index / 10, bodyWorldMatrixM),
-    })),
-  );
-  const segmentLengths = tables.map((table) => requireWaterValue(table.at(-1)).distanceM);
-  const lengthM = segmentLengths.reduce((sum, value) => sum + value, 0);
+  const segments: { a: WaterSplinePoint; b: WaterSplinePoint; table: number[]; length: number }[] =
+    [];
+  let lengthM = 0;
+  forEachSplineSegment(spline, (a, b) => {
+    const table = splineDistanceTable(a, b, bodyWorldMatrixM);
+    const length = requireWaterValue(table.at(-1));
+    lengthM += length;
+    segments.push({ a, b, table, length });
+  });
   const sampleAtDistanceM = (distanceM: number): WaterSplinePoint => {
     if (!Number.isFinite(distanceM)) throw new RangeError('Spline distance must be finite');
-    if (pairs.length === 0)
+    if (segments.length === 0)
       throw new RangeError('Spline distance sampling requires at least two points');
     let remaining =
       spline.closed && lengthM > 0
         ? ((distanceM % lengthM) + lengthM) % lengthM
         : Math.max(0, Math.min(lengthM, distanceM));
-    let segmentIndex = 0;
-    while (
-      segmentIndex < segmentLengths.length - 1 &&
-      remaining > requireWaterValue(segmentLengths[segmentIndex])
-    ) {
-      remaining -= requireWaterValue(segmentLengths[segmentIndex]);
-      segmentIndex++;
+    for (let i = 0; i < segments.length - 1; i++) {
+      const { a, b, table, length } = requireWaterValue(segments[i]);
+      if (remaining <= length)
+        return splinePoint(a, b, splineParameterAtDistance(table, remaining));
+      remaining -= length;
     }
-    const [a, b] = requireWaterValue(pairs[segmentIndex]);
-    const table = requireWaterValue(tables[segmentIndex]);
-    let high = table.findIndex((entry) => entry.distanceM >= remaining);
-    if (high < 1) high = 1;
-    const start = requireWaterValue(table[high - 1]),
-      end = requireWaterValue(table[Math.min(high, table.length - 1)]);
-    const fraction =
-      end.distanceM === start.distanceM
-        ? 0
-        : (remaining - start.distanceM) / (end.distanceM - start.distanceM);
-    return splinePoint(a, b, start.t + (end.t - start.t) * Math.max(0, Math.min(1, fraction)));
+    const { a, b, table } = requireWaterValue(segments.at(-1));
+    return splinePoint(a, b, splineParameterAtDistance(table, remaining));
   };
   return Object.freeze({ lengthM, sampleAtDistanceM });
 }
@@ -977,7 +760,7 @@ function riverOutline(points: readonly WaterSplinePoint[]): Result<WaterBoundary
       outer: requireWaterValue(outers[0]),
       holes: rings.filter((ring) => signedArea(ring) < 0),
     });
-    const checked = validateBoundary(boundary);
+    const checked = triangulateBoundary(boundary);
     return checked.ok ? ok(boundary) : checked;
   } catch (detail) {
     return failure('Clipper2 union for overlapping River ribbon edges', String(detail));
@@ -1010,57 +793,24 @@ function isSimpleRiverRing(ring: readonly Vec2[]): boolean {
 }
 
 function splineBounds(body: WaterBodyAsset): Readonly<{ minM: Vec3; maxM: Vec3 }> {
-  const source = resolveWaterSplinePoints(body.spline);
-  const segments = body.spline.closed
-    ? source.map((point, index) => {
-        const next = requireWaterValue(source[(index + 1) % source.length]);
-        return index === source.length - 1
-          ? ([
-              point,
-              {
-                ...next,
-                inputKey:
-                  point.inputKey +
-                  requireWaterValue(source[1]).inputKey -
-                  requireWaterValue(source[0]).inputKey,
-              },
-            ] as const)
-          : ([point, next] as const);
-      })
-    : source
-        .slice(0, -1)
-        .map((point, index) => [point, requireWaterValue(source[index + 1])] as const);
-  const min: [number, number, number] = [
-      Number.POSITIVE_INFINITY,
-      Number.POSITIVE_INFINITY,
-      Number.POSITIVE_INFINITY,
-    ],
-    max: [number, number, number] = [
-      Number.NEGATIVE_INFINITY,
-      Number.NEGATIVE_INFINITY,
-      Number.NEGATIVE_INFINITY,
-    ];
-  const include = (point: WaterSplinePoint) => {
-    for (const [axis, coordinate] of [0, 1, 2].entries()) {
-      min[axis] = Math.min(
-        requireWaterValue(min[axis]),
-        requireWaterValue(point.positionM[coordinate]),
-      );
-      max[axis] = Math.max(
-        requireWaterValue(max[axis]),
-        requireWaterValue(point.positionM[coordinate]),
-      );
+  const min: [number, number, number] = [Infinity, Infinity, Infinity],
+    max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  const include = (point: Vec3) => {
+    for (let axis = 0; axis < 3; axis++) {
+      const value = requireWaterValue(point[axis]);
+      if (value < requireWaterValue(min[axis])) min[axis] = value;
+      if (value > requireWaterValue(max[axis])) max[axis] = value;
     }
   };
-  for (const [a, b] of segments) {
-    include(a);
-    include(b);
+  forEachSplineSegment(body.spline, (a, b) => {
+    include(a.positionM);
+    include(b.positionM);
     const keyDelta = b.inputKey - a.inputKey;
-    for (const [boundAxis, coordinate] of [0, 1, 2].entries()) {
-      const p0 = requireWaterValue(a.positionM[coordinate]),
-        p1 = requireWaterValue(b.positionM[coordinate]);
-      const m0 = requireWaterValue(a.leaveTangentM[coordinate]) * keyDelta,
-        m1 = requireWaterValue(b.arriveTangentM[coordinate]) * keyDelta;
+    for (let axis = 0; axis < 3; axis++) {
+      const p0 = requireWaterValue(a.positionM[axis]),
+        p1 = requireWaterValue(b.positionM[axis]);
+      const m0 = requireWaterValue(a.leaveTangentM[axis]) * keyDelta,
+        m1 = requireWaterValue(b.arriveTangentM[axis]) * keyDelta;
       const cubic = 2 * p0 + m0 - 2 * p1 + m1,
         quadratic = -3 * p0 - 2 * m0 + 3 * p1 - m1,
         linear = m0;
@@ -1074,20 +824,9 @@ function splineBounds(body: WaterBodyAsset): Readonly<{ minM: Vec3; maxM: Vec3 }
           roots.push((-2 * quadratic - root) / (6 * cubic), (-2 * quadratic + root) / (6 * cubic));
         }
       }
-      for (const t of roots)
-        if (t > 0 && t < 1) {
-          const point = splinePoint(a, b, t);
-          min[boundAxis] = Math.min(
-            requireWaterValue(min[boundAxis]),
-            requireWaterValue(point.positionM[coordinate]),
-          );
-          max[boundAxis] = Math.max(
-            requireWaterValue(max[boundAxis]),
-            requireWaterValue(point.positionM[coordinate]),
-          );
-        }
+      for (const t of roots) if (t > 0 && t < 1) include(splinePoint(a, b, t).positionM);
     }
-  }
+  });
   return { minM: min, maxM: max };
 }
 
@@ -1218,92 +957,42 @@ function lakeBoundsMesh(
   if (bodyWorldMatrixM) {
     if (bodyWorldMatrixM.length !== 16 || !bodyWorldMatrixM.every(Number.isFinite))
       return failure('finite Body world transform for Lake world-AABB mesh', bodyWorldMatrixM);
-    const matrix = bodyWorldMatrixM;
-    const transform = (point: Vec3): Vec3 => [
-      requireWaterValue(matrix[0]) * point[0] +
-        requireWaterValue(matrix[4]) * point[1] +
-        requireWaterValue(matrix[8]) * point[2] +
-        requireWaterValue(matrix[12]),
-      requireWaterValue(matrix[1]) * point[0] +
-        requireWaterValue(matrix[5]) * point[1] +
-        requireWaterValue(matrix[9]) * point[2] +
-        requireWaterValue(matrix[13]),
-      requireWaterValue(matrix[2]) * point[0] +
-        requireWaterValue(matrix[6]) * point[1] +
-        requireWaterValue(matrix[10]) * point[2] +
-        requireWaterValue(matrix[14]),
-    ];
-    const c0 = [
-        requireWaterValue(matrix[0]),
-        requireWaterValue(matrix[1]),
-        requireWaterValue(matrix[2]),
-      ],
-      c1 = [
-        requireWaterValue(matrix[4]),
-        requireWaterValue(matrix[5]),
-        requireWaterValue(matrix[6]),
-      ],
-      c2 = [
-        requireWaterValue(matrix[8]),
-        requireWaterValue(matrix[9]),
-        requireWaterValue(matrix[10]),
-      ];
-    const cross = (a: readonly number[], b: readonly number[]) => [
-      requireWaterValue(a[1]) * requireWaterValue(b[2]) -
-        requireWaterValue(a[2]) * requireWaterValue(b[1]),
-      requireWaterValue(a[2]) * requireWaterValue(b[0]) -
-        requireWaterValue(a[0]) * requireWaterValue(b[2]),
-      requireWaterValue(a[0]) * requireWaterValue(b[1]) -
-        requireWaterValue(a[1]) * requireWaterValue(b[0]),
-    ];
-    const dot = (a: readonly number[], b: readonly number[]) =>
-      requireWaterValue(a[0]) * requireWaterValue(b[0]) +
-      requireWaterValue(a[1]) * requireWaterValue(b[1]) +
-      requireWaterValue(a[2]) * requireWaterValue(b[2]);
-    const determinant = dot(c0, cross(c1, c2));
+    const m = bodyWorldMatrixM;
+    const c0: Vec3 = [requireWaterValue(m[0]), requireWaterValue(m[1]), requireWaterValue(m[2])];
+    const c1: Vec3 = [requireWaterValue(m[4]), requireWaterValue(m[5]), requireWaterValue(m[6])];
+    const c2: Vec3 = [requireWaterValue(m[8]), requireWaterValue(m[9]), requireWaterValue(m[10])];
+    const cofactor0 = vecCross(c1, c2),
+      cofactor1 = vecCross(c2, c0),
+      cofactor2 = vecCross(c0, c1);
+    const determinant = vecDot(c0, cofactor0);
     if (!Number.isFinite(determinant) || Math.abs(determinant) < 1e-12)
       return failure('invertible Body transform for Lake world-AABB mesh', bodyWorldMatrixM);
-    const worldCorners = [
-      [minX, height, minZ],
-      [maxX, height, minZ],
-      [maxX, height, maxZ],
-      [minX, height, maxZ],
-    ] as const;
-    const transformed = worldCorners.map(transform);
-    const minWorldX = Math.min(...transformed.map((point) => point[0])),
-      maxWorldX = Math.max(...transformed.map((point) => point[0]));
-    const minWorldZ = Math.min(...transformed.map((point) => point[2])),
-      maxWorldZ = Math.max(...transformed.map((point) => point[2]));
-    worldBounds = [minWorldX, minWorldZ, maxWorldX, maxWorldZ];
-    worldY = transform([0, height, 0])[1];
-    const cofactor0 = cross(c1, c2),
-      cofactor1 = cross(c2, c0),
-      cofactor2 = cross(c0, c1);
+    const transformed = rectRingXZ(minX, minZ, maxX, maxZ).map(([x, z]) =>
+      transformPoint(m, [x, height, z]),
+    );
+    worldBounds = pointBoundsXZ(transformed, 2);
+    worldY = transformPoint(m, [0, height, 0])[1];
+    const translation: Vec3 = [
+      requireWaterValue(m[12]),
+      requireWaterValue(m[13]),
+      requireWaterValue(m[14]),
+    ];
     toLocal = (point) => {
-      const relative = [
-        point[0] - requireWaterValue(matrix[12]),
-        point[1] - requireWaterValue(matrix[13]),
-        point[2] - requireWaterValue(matrix[14]),
-      ];
+      const relative = vecSub(point, translation);
       return [
-        dot(relative, cofactor0) / determinant,
-        dot(relative, cofactor1) / determinant,
-        dot(relative, cofactor2) / determinant,
+        vecDot(relative, cofactor0) / determinant,
+        vecDot(relative, cofactor1) / determinant,
+        vecDot(relative, cofactor2) / determinant,
       ];
     };
-    const up = [
-      requireWaterValue(matrix[1]),
-      requireWaterValue(matrix[5]),
-      requireWaterValue(matrix[9]),
-    ];
-    const upLength = Math.hypot(...up);
-    if (!(upLength > 1e-12))
+    const up = vecNormalize([
+      requireWaterValue(m[1]),
+      requireWaterValue(m[5]),
+      requireWaterValue(m[9]),
+    ]);
+    if (up[0] === 0 && up[1] === 0 && up[2] === 0)
       return failure('invertible world-up normal for Lake world-AABB mesh', bodyWorldMatrixM);
-    localNormal = [
-      requireWaterValue(up[0]) / upLength,
-      requireWaterValue(up[1]) / upLength,
-      requireWaterValue(up[2]) / upLength,
-    ];
+    localNormal = up;
     flipWinding = determinant < 0;
   }
   const [worldMinX, worldMinZ, worldMaxX, worldMaxZ] = worldBounds;
@@ -1343,6 +1032,153 @@ function lakeBoundsMesh(
   return meshFromInterleaved(values, new Uint32Array(indices));
 }
 
+function collisionHeightBounds(
+  body: WaterBodyAsset,
+): { minimumYM: number; maximumYM: number } | null {
+  const centerOffset = (body.collision.collisionHeightOffsetM ?? 0) / 2;
+  if (body.type === 'lake') {
+    const depth = body.collision.channelDepthM;
+    if (!depth || !(depth > 0)) return null;
+    const half = depth / 2 + centerOffset;
+    if (!(half > 0)) return null;
+    const center = body.baseHeightM - depth / 2 + centerOffset;
+    return { minimumYM: center - half, maximumYM: center + half };
+  }
+  if (body.type === 'ocean') {
+    const halfHeight = body.collision.collisionHalfHeightM;
+    if (!halfHeight || !(halfHeight > 0)) return null;
+    const half = halfHeight + centerOffset;
+    if (!(half > 0)) return null;
+    const center = body.baseHeightM + (body.heightOffsetM ?? 0) - halfHeight + centerOffset;
+    return { minimumYM: center - half, maximumYM: center + half };
+  }
+  const top = body.baseHeightM + centerOffset;
+  const depth = Math.max(0, ...resolveWaterSplinePoints(body.spline).map((point) => point.depthM));
+  return { minimumYM: top - depth, maximumYM: top };
+}
+
+function customMeshCollisionDescriptor(
+  body: WaterBodyAsset,
+  customCollisionMesh?: MeshAsset,
+): WaterBodyCollisionDescriptor | null {
+  if (
+    body.collision.type !== 'custom-mesh' ||
+    !(customCollisionMesh?.indices instanceof Uint32Array) ||
+    !(customCollisionMesh.attributes.position instanceof Float32Array)
+  )
+    return null;
+  const vertices = customCollisionMesh.attributes.position;
+  const indices = customCollisionMesh.indices;
+  if (
+    vertices.length < 9 ||
+    vertices.length % 3 ||
+    indices.length < 3 ||
+    indices.length % 3 ||
+    [...indices].some((index) => index >= vertices.length / 3)
+  )
+    return null;
+  let minX = Infinity,
+    maxX = -Infinity,
+    minY = Infinity,
+    maxY = -Infinity,
+    minZ = Infinity,
+    maxZ = -Infinity;
+  for (let i = 0; i < vertices.length; i += 3) {
+    const x = requireWaterValue(vertices[i]),
+      y = requireWaterValue(vertices[i + 1]),
+      z = requireWaterValue(vertices[i + 2]);
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  if (!(maxX > minX && maxZ > minZ)) return null;
+  return Object.freeze({
+    footprint: { outer: rectRingXZ(minX, minZ, maxX, maxZ), holes: [] },
+    minimumYM: minY,
+    maximumYM: maxY,
+    customMesh: {
+      meshGuid: requireWaterValue(body.collision.meshGuid),
+      vertices: [...vertices],
+      indices: [...indices],
+    },
+  });
+}
+
+function resolveCollisionFootprint(
+  body: WaterBodyAsset,
+  oceanHalfExtentsM: Vec2 | undefined,
+  bodyWorldMatrixM: readonly number[] | undefined,
+): WaterBoundary | null {
+  if (body.type === 'river') {
+    const samples = flattenSplineSegments(
+      sampleSplineSegments(
+        body,
+        body.geometryCook?.splineToleranceM ?? 0.05,
+        bodyWorldMatrixM ?? body.geometryAuthoringWorldMatrixM,
+      ),
+      body.spline.closed,
+    );
+    const outline = riverOutline(samples);
+    return outline.ok ? outline.value : null;
+  }
+  if (body.type === 'ocean') {
+    if (!oceanHalfExtentsM || oceanHalfExtentsM.some((v) => !(v > 0) || !Number.isFinite(v)))
+      return null;
+    const [w, d] = oceanHalfExtentsM;
+    return { outer: rectRingXZ(-w, -d, w, d), holes: [] };
+  }
+  if (body.type === 'custom')
+    return body.collision.type === 'polygon' && body.collision.points
+      ? { outer: body.collision.points, holes: [] }
+      : null;
+  if (body.type === 'lake') {
+    const [minX, minZ, maxX, maxZ] = splineBoundsXZ(body);
+    return { outer: rectRingXZ(minX, minZ, maxX, maxZ), holes: [] };
+  }
+  return null;
+}
+
+function riverCollisionDescriptor(
+  body: WaterBodyAsset,
+  footprint: WaterBoundary,
+): WaterBodyCollisionDescriptor | null {
+  const points = resolveWaterSplinePoints(body.spline);
+  const riverSegmentConvexes = points.slice(0, -1).map((start, index) =>
+    riverSplineCollisionConvexes(start, requireWaterValue(points[index + 1])).map((hull) => {
+      const pts: Vec3[] = [];
+      for (let i = 0; i < hull.length; i += 3)
+        pts.push([
+          requireWaterValue(hull[i]),
+          requireWaterValue(hull[i + 1]),
+          requireWaterValue(hull[i + 2]),
+        ]);
+      return pts;
+    }),
+  );
+  if (!riverSegmentConvexes.length) return null;
+  let minimumYM = Infinity,
+    maximumYM = -Infinity;
+  for (const segment of riverSegmentConvexes)
+    for (const hull of segment)
+      for (const point of hull) {
+        if (point[1] < minimumYM) minimumYM = point[1];
+        if (point[1] > maximumYM) maximumYM = point[1];
+      }
+  const topCap = Object.freeze([4, 5, 6, 7]);
+  return Object.freeze({
+    footprint,
+    minimumYM,
+    maximumYM,
+    riverSegmentConvexes,
+    riverSegmentConvexTopCapVertexIndices: Object.freeze(
+      riverSegmentConvexes.map((segment) => Object.freeze(segment.map(() => topCap))),
+    ),
+  });
+}
+
 export function waterBodyCollisionDescriptor(
   body: WaterBodyAsset,
   oceanHalfExtentsM: Vec2 | undefined = body.collision.collisionHalfExtentsM,
@@ -1351,187 +1187,14 @@ export function waterBodyCollisionDescriptor(
 ): WaterBodyCollisionDescriptor | null {
   if (!body.collision.enabled) return null;
   if (body.geometrySnapshot) return body.geometrySnapshot.collisionDescriptor;
-  const resolveHeightBounds = () => {
-    const centerOffset = (body.collision.collisionHeightOffsetM ?? 0) / 2;
-    let minimumYM: number, maximumYM: number;
-    if (body.type === 'lake') {
-      if (!body.collision.channelDepthM || !(body.collision.channelDepthM > 0)) return null;
-      const halfHeight = body.collision.channelDepthM / 2 + centerOffset;
-      if (!(halfHeight > 0)) return null;
-      const center = body.baseHeightM - body.collision.channelDepthM / 2 + centerOffset;
-      minimumYM = center - halfHeight;
-      maximumYM = center + halfHeight;
-    } else if (body.type === 'ocean') {
-      if (!body.collision.collisionHalfHeightM || !(body.collision.collisionHalfHeightM > 0))
-        return null;
-      const halfHeight = body.collision.collisionHalfHeightM + centerOffset;
-      if (!(halfHeight > 0)) return null;
-      const center =
-        body.baseHeightM +
-        (body.heightOffsetM ?? 0) -
-        body.collision.collisionHalfHeightM +
-        centerOffset;
-      minimumYM = center - halfHeight;
-      maximumYM = center + halfHeight;
-    } else {
-      const top = body.baseHeightM + centerOffset;
-      const points = resolveWaterSplinePoints(body.spline);
-      const depth = Math.max(0, ...points.map((point) => point.depthM));
-      minimumYM = top - depth;
-      maximumYM = top;
-    }
-
-    return { minimumYM, maximumYM };
-  };
-  const heights = resolveHeightBounds();
+  const heights = collisionHeightBounds(body);
   if (heights === null) return null;
-  let { minimumYM, maximumYM } = heights;
-  const resolveCustomMesh = (): WaterBodyCollisionDescriptor | null => {
-    if (
-      body.collision.type === 'custom-mesh' &&
-      customCollisionMesh?.indices instanceof Uint32Array &&
-      customCollisionMesh.attributes.position instanceof Float32Array
-    ) {
-      const vertices = customCollisionMesh.attributes.position;
-      const indices = customCollisionMesh.indices;
-      if (
-        vertices.length < 9 ||
-        vertices.length % 3 ||
-        indices.length < 3 ||
-        indices.length % 3 ||
-        [...indices].some((index) => index >= vertices.length / 3)
-      )
-        return null;
-      let minX = Infinity,
-        maxX = -Infinity,
-        minZ = Infinity,
-        maxZ = -Infinity,
-        minY = Infinity,
-        maxY = -Infinity;
-      for (let index = 0; index < vertices.length; index += 3) {
-        minX = Math.min(minX, requireWaterValue(vertices[index]));
-        maxX = Math.max(maxX, requireWaterValue(vertices[index]));
-        minY = Math.min(minY, requireWaterValue(vertices[index + 1]));
-        maxY = Math.max(maxY, requireWaterValue(vertices[index + 1]));
-        minZ = Math.min(minZ, requireWaterValue(vertices[index + 2]));
-        maxZ = Math.max(maxZ, requireWaterValue(vertices[index + 2]));
-      }
-      if (!(maxX > minX && maxZ > minZ)) return null;
-      const footprint: WaterBoundary = {
-        outer: [
-          [minX, minZ],
-          [maxX, minZ],
-          [maxX, maxZ],
-          [minX, maxZ],
-        ],
-        holes: [],
-      };
-      minimumYM = minY;
-      maximumYM = maxY;
-      return Object.freeze({
-        footprint,
-        minimumYM,
-        maximumYM,
-        customMesh: {
-          meshGuid: requireWaterValue(body.collision.meshGuid),
-          vertices: [...vertices],
-          indices: [...indices],
-        },
-      });
-    } else return null;
-  };
-  if (body.type === 'custom' && body.collision.type === 'custom-mesh') return resolveCustomMesh();
-  const resolveFootprint = (): WaterBoundary | null => {
-    let footprint: WaterBoundary;
-    if (body.type === 'river') {
-      const samplingMatrix = bodyWorldMatrixM ?? body.geometryAuthoringWorldMatrixM;
-      const samples = flattenSplineSegments(
-        sampleSplineSegments(body, body.geometryCook?.splineToleranceM ?? 0.05, samplingMatrix),
-        body.spline.closed,
-      );
-      const outline = riverOutline(samples);
-      if (!outline.ok) return null;
-      footprint = outline.value;
-    } else if (body.type === 'ocean') {
-      if (
-        !oceanHalfExtentsM ||
-        oceanHalfExtentsM.some((value) => !(value > 0) || !Number.isFinite(value))
-      )
-        return null;
-      const [halfWidth, halfDepth] = oceanHalfExtentsM;
-      footprint = {
-        outer: [
-          [-halfWidth, -halfDepth],
-          [halfWidth, -halfDepth],
-          [halfWidth, halfDepth],
-          [-halfWidth, halfDepth],
-        ],
-        holes: [],
-      };
-    } else if (body.type === 'custom') {
-      if (body.collision.type === 'polygon' && body.collision.points)
-        footprint = { outer: body.collision.points, holes: [] };
-      else return null;
-    } else if (body.type === 'lake') {
-      const [minX, minZ, maxX, maxZ] = splineBoundsXZ(body);
-      footprint = {
-        outer: [
-          [minX, minZ],
-          [maxX, minZ],
-          [maxX, maxZ],
-          [minX, maxZ],
-        ],
-        holes: [],
-      };
-    } else return null;
-
-    return footprint;
-  };
-  const footprint = resolveFootprint();
+  if (body.type === 'custom' && body.collision.type === 'custom-mesh')
+    return customMeshCollisionDescriptor(body, customCollisionMesh);
+  const footprint = resolveCollisionFootprint(body, oceanHalfExtentsM, bodyWorldMatrixM);
   if (footprint === null) return null;
-  const resolveRiverConvexes = (): WaterBodyCollisionDescriptor | null => {
-    const points = resolveWaterSplinePoints(body.spline);
-    const convexes = points
-      .slice(0, -1)
-      .map((start, index) =>
-        riverSplineCollisionConvexes(start, requireWaterValue(points[index + 1])),
-      );
-    const riverSegmentConvexes = convexes.map((segment) =>
-      segment.map((hull) => {
-        const points: Vec3[] = [];
-        for (let i = 0; i < hull.length; i += 3)
-          points.push([
-            requireWaterValue(hull[i]),
-            requireWaterValue(hull[i + 1]),
-            requireWaterValue(hull[i + 2]),
-          ]);
-        return points;
-      }),
-    );
-    if (!riverSegmentConvexes.length) return null;
-    minimumYM = Infinity;
-    maximumYM = -Infinity;
-    for (const segment of riverSegmentConvexes)
-      for (const hull of segment)
-        for (const point of hull) {
-          minimumYM = Math.min(minimumYM, point[1]);
-          maximumYM = Math.max(maximumYM, point[1]);
-        }
-    const riverSegmentConvexTopCapVertexIndices = Object.freeze(
-      riverSegmentConvexes.map((segment) =>
-        Object.freeze(segment.map(() => Object.freeze([4, 5, 6, 7]))),
-      ),
-    );
-    return Object.freeze({
-      footprint,
-      minimumYM,
-      maximumYM,
-      riverSegmentConvexes,
-      riverSegmentConvexTopCapVertexIndices,
-    });
-  };
-  if (body.type === 'river') return resolveRiverConvexes();
-  return Object.freeze({ footprint, minimumYM, maximumYM });
+  if (body.type === 'river') return riverCollisionDescriptor(body, footprint);
+  return Object.freeze({ footprint, ...heights });
 }
 
 export function waterBodyCollisionBoundary(
@@ -1654,31 +1317,24 @@ function dilatedRiverSurfaceMesh(
     }
   }
   const normalSums = new Float64Array(rows.length * 4 * 3);
+  const vertPos = (v: number): Vec3 => [
+    requireWaterValue(vertices[v * 8]),
+    requireWaterValue(vertices[v * 8 + 1]),
+    requireWaterValue(vertices[v * 8 + 2]),
+  ];
   for (let index = 0; index < indices.length; index += 3) {
     const a = requireWaterValue(indices[index]),
       b = requireWaterValue(indices[index + 1]),
       c = requireWaterValue(indices[index + 2]);
-    const ax = requireWaterValue(vertices[a * 8]),
-      ay = requireWaterValue(vertices[a * 8 + 1]),
-      az = requireWaterValue(vertices[a * 8 + 2]);
-    const ab: Vec3 = [
-      requireWaterValue(vertices[b * 8]) - ax,
-      requireWaterValue(vertices[b * 8 + 1]) - ay,
-      requireWaterValue(vertices[b * 8 + 2]) - az,
-    ];
-    const ac: Vec3 = [
-      requireWaterValue(vertices[c * 8]) - ax,
-      requireWaterValue(vertices[c * 8 + 1]) - ay,
-      requireWaterValue(vertices[c * 8 + 2]) - az,
-    ];
-    const faceNormal = cross3(ab, ac);
+    const pa = vertPos(a);
+    const faceNormal = vecCross(vecSub(vertPos(b), pa), vecSub(vertPos(c), pa));
     for (const vertex of [a, b, c])
       for (let axis = 0; axis < 3; axis++)
         normalSums[vertex * 3 + axis] =
           requireWaterValue(normalSums[vertex * 3 + axis]) + requireWaterValue(faceNormal[axis]);
   }
   for (let vertex = 0; vertex < rows.length * 4; vertex++) {
-    const normal = normalized([
+    const normal = vecNormalize([
       requireWaterValue(normalSums[vertex * 3]),
       requireWaterValue(normalSums[vertex * 3 + 1]),
       requireWaterValue(normalSums[vertex * 3 + 2]),
@@ -1699,46 +1355,25 @@ const RIVER_COLLISION_HULLS = [
   [0.25, 0.5],
 ] as const;
 
-function cross3(a: Vec3, b: Vec3): Vec3 {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-}
-
-function normalized(value: Vec3): Vec3 {
-  const length = Math.hypot(...value);
-  return length > 1e-12 ? [value[0] / length, value[1] / length, value[2] / length] : [0, 0, 0];
-}
-
 function riverPointFrame(point: WaterSplinePoint, useAuthoredOrientation: boolean) {
-  const direction = normalized(point.leaveTangentM);
+  const direction = vecNormalize(point.leaveTangentM);
   const sourceUp = useAuthoredOrientation ? point.up : ([0, 1, 0] as const);
-  const dot = sourceUp[0] * direction[0] + sourceUp[1] * direction[1] + sourceUp[2] * direction[2];
-  const projectedUp = normalized([
-    sourceUp[0] - direction[0] * dot,
-    sourceUp[1] - direction[1] * dot,
-    sourceUp[2] - direction[2] * dot,
-  ]);
+  const projectedUp = vecNormalize(
+    vecSub(sourceUp, vecScale(direction, vecDot(sourceUp, direction))),
+  );
   const referenceUp =
     Math.hypot(...projectedUp) > 1e-9
       ? projectedUp
-      : normalized(cross3(normalized(cross3(direction, [0, 1, 0])), direction));
-  let lateral = normalized(cross3(direction, referenceUp));
-  let up = normalized(cross3(lateral, direction));
+      : vecNormalize(vecCross(vecNormalize(vecCross(direction, [0, 1, 0])), direction));
+  let lateral = vecNormalize(vecCross(direction, referenceUp));
+  let up = vecNormalize(vecCross(lateral, direction));
   const roll = useAuthoredOrientation ? (point.rollAngle * Math.PI) / 180 : 0;
   if (roll !== 0) {
     const cosine = Math.cos(roll),
       sine = Math.sin(roll);
-    const rolledLateral: Vec3 = [
-      lateral[0] * cosine + up[0] * sine,
-      lateral[1] * cosine + up[1] * sine,
-      lateral[2] * cosine + up[2] * sine,
-    ];
-    const rolledUp: Vec3 = [
-      up[0] * cosine - lateral[0] * sine,
-      up[1] * cosine - lateral[1] * sine,
-      up[2] * cosine - lateral[2] * sine,
-    ];
+    const rolledLateral = vecAdd(vecScale(lateral, cosine), vecScale(up, sine));
+    up = vecSub(vecScale(up, cosine), vecScale(lateral, sine));
     lateral = rolledLateral;
-    up = rolledUp;
   }
   return { direction, lateral, up };
 }
@@ -1882,436 +1517,363 @@ export function buildRiverPhysicsCandidateInput(input: {
   });
 }
 
+type WaterBodyGeometryOptions = {
+  oceanExtentM?: Vec2;
+  oceanCenterM?: Vec2;
+  bodyWorldMatrixM?: readonly number[];
+  customOverride?: MeshAsset;
+  customCollisionMesh?: MeshAsset;
+  exclusionRingsM?: readonly (readonly Vec2[])[];
+};
+
+function prepareBodyBoundary(
+  body: WaterBodyAsset,
+  samples: readonly WaterSplinePoint[],
+  options: WaterBodyGeometryOptions,
+): Result<{ boundary: WaterBoundary; visibleMesh?: MeshAsset }, AssetError> {
+  if (body.type === 'river') {
+    const outline = riverOutline(samples);
+    return outline.ok ? ok({ boundary: orientBoundary(outline.value) }) : outline;
+  }
+  if (body.type === 'lake')
+    return ok({
+      boundary: orientBoundary({
+        outer: samples.map((p) => [p.positionM[0], p.positionM[2]]),
+        holes: [],
+      }),
+    });
+  if (body.type === 'ocean') {
+    const oceanExtentM = options.oceanExtentM ?? body.oceanExtentM;
+    if (!oceanExtentM || oceanExtentM.some((v) => !(v > 0) || !Number.isFinite(v)))
+      return failure('positive Ocean body extent in meters', oceanExtentM);
+    const [x, z] = options.oceanCenterM ?? body.oceanCenterM ?? [0, 0],
+      [sx, sz] = oceanExtentM;
+    return ok({
+      boundary: orientBoundary({
+        outer: rectRingXZ(x - sx / 2, z - sz / 2, x + sx / 2, z + sz / 2),
+        holes: [samples.map((p) => [p.positionM[0], p.positionM[2]] satisfies Vec2)],
+      }),
+    });
+  }
+  if (body.customMeshOverrideGuid && !options.customOverride)
+    return failure('resolved Custom override MeshAsset', body.customMeshOverrideGuid);
+  if (options.customOverride) {
+    const validated = prepareMeshData(options.customOverride, 'custom override');
+    if (!validated.ok) return failure('valid Custom override MeshAsset', validated.error);
+  }
+  return ok({
+    boundary: orientBoundary({ outer: body.queryFootprint, holes: [] }),
+    ...(options.customOverride === undefined ? {} : { visibleMesh: options.customOverride }),
+  });
+}
+
+function validateBodyCollisionDimensions(
+  body: WaterBodyAsset,
+  depth: number,
+): Result<void, AssetError> {
+  if (!body.collision.enabled) return ok(undefined);
+  if (body.type === 'lake' && !(Number(body.collision.channelDepthM) > 0))
+    return failure('positive Lake collision channelDepthM in meters', body.collision.channelDepthM);
+  if (body.type === 'ocean' && !(Number(body.collision.collisionHalfHeightM) > 0))
+    return failure(
+      'positive Ocean collisionHalfHeightM in meters',
+      body.collision.collisionHalfHeightM,
+    );
+  if (
+    body.type === 'ocean' &&
+    (!body.collision.collisionHalfExtentsM ||
+      body.collision.collisionHalfExtentsM.some((v) => !(v > 0)))
+  )
+    return failure(
+      'positive Ocean collision XZ world half extents in meters',
+      body.collision.collisionHalfExtentsM,
+    );
+  if (
+    (body.type === 'river' || body.type === 'custom') &&
+    body.collision.type !== 'custom-mesh' &&
+    depth <= 0
+  )
+    return failure('positive point depth in meters for River or Custom collision', depth);
+  return ok(undefined);
+}
+
+function buildBodyCollisionMesh(
+  body: WaterBodyAsset,
+  collisionBoundary: WaterBoundary | null,
+  collisionDescriptor: WaterBodyCollisionDescriptor | null,
+  depth: number,
+  customCollisionMesh?: MeshAsset,
+): Result<MeshAsset | undefined, AssetError> {
+  if (!body.collision.enabled) return ok(undefined);
+  if (body.type === 'custom' && body.collision.type === 'river-prism')
+    return failure('Custom collision type none, polygon or custom-mesh', body.collision.type);
+  if (body.collision.type === 'custom-mesh' && !customCollisionMesh)
+    return failure('resolved Custom collision MeshAsset', body.collision.meshGuid);
+  if (body.type === 'river') return ok(undefined);
+  let collision: Result<MeshAsset, AssetError> | undefined;
+  if (body.collision.type === 'custom-mesh') collision = ok(requireWaterValue(customCollisionMesh));
+  else if (collisionBoundary) {
+    const checked = triangulateBoundary(collisionBoundary);
+    if (!checked.ok) return checked;
+    const top = collisionDescriptor?.maximumYM ?? body.baseHeightM;
+    const colDepth = collisionDescriptor
+      ? collisionDescriptor.maximumYM - collisionDescriptor.minimumYM
+      : depth;
+    collision = prismMesh(collisionBoundary, checked.value.triangles, top, colDepth);
+  }
+  if (!collision) return ok(undefined);
+  if (!collision.ok) return collision;
+  const built = buildMeshCollision(collision.value);
+  return built.ok ? ok({ ...collision.value, collision: built.value }) : built;
+}
+
+function buildBodyDerivedSurfaces(
+  body: WaterBodyAsset,
+  boundary: WaterBoundary,
+  triangles: readonly Triangle[],
+  samples: readonly WaterSplinePoint[],
+  oceanSurface?: MeshAsset,
+): Result<
+  { waterInfo?: MeshAsset; brushShape?: MeshAsset; dilatedWaterInfo?: MeshAsset },
+  AssetError
+> {
+  if (body.type === 'custom') return ok({});
+  const makeSurface = () =>
+    body.type === 'river'
+      ? riverSurfaceMesh(samples)
+      : body.type === 'ocean'
+        ? ok(requireWaterValue(oceanSurface))
+        : surfaceMesh(boundary.outer.concat(...boundary.holes), triangles, body.baseHeightM);
+  const waterInfo = body.flags.affectsWaterInfo ? makeSurface() : undefined;
+  if (waterInfo && !waterInfo.ok) return waterInfo;
+  const brushShape = body.flags.affectsLandscape ? makeSurface() : undefined;
+  if (brushShape && !brushShape.ok) return brushShape;
+  const shapeDilationM = body.shapeDilationM ?? WATER_BODY_DEFAULT_SHAPE_DILATION_M;
+  let dilatedWaterInfo: Result<MeshAsset, AssetError> | undefined;
+  if (body.flags.affectsWaterInfo && shapeDilationM > 0) {
+    if (body.type === 'river') dilatedWaterInfo = dilatedRiverSurfaceMesh(samples, shapeDilationM);
+    else {
+      const dilated = dilateBoundary(boundary, shapeDilationM / 2);
+      if (!dilated.ok) return dilated;
+      dilatedWaterInfo = surfaceMesh(
+        dilated.value.points,
+        dilated.value.triangles,
+        body.type === 'ocean' ? body.baseHeightM + (body.heightOffsetM ?? 0) : body.baseHeightM,
+      );
+    }
+  }
+  if (dilatedWaterInfo && !dilatedWaterInfo.ok) return dilatedWaterInfo;
+  return ok({
+    ...(waterInfo === undefined ? {} : { waterInfo: waterInfo.value }),
+    ...(brushShape === undefined ? {} : { brushShape: brushShape.value }),
+    ...(dilatedWaterInfo === undefined ? {} : { dilatedWaterInfo: dilatedWaterInfo.value }),
+  });
+}
+
+function buildRiverFlowBuffers(
+  body: WaterBodyAsset,
+  samples: readonly WaterSplinePoint[],
+  visibleMesh?: MeshAsset,
+): { flowByVertex: Float32Array; colors: Float32Array } {
+  const count = body.type === 'river' ? (visibleMesh?.vertices.length ?? 0) / 12 : 0;
+  const flowByVertex = new Float32Array(count * 2);
+  const colors = new Float32Array(count * 4);
+  if (body.type === 'river' && visibleMesh) {
+    for (let vertex = 0; vertex < count; vertex++) {
+      const sampleIndex = Math.floor(vertex / 2);
+      const point = requireWaterValue(samples[sampleIndex]);
+      const tangent =
+        !body.spline.closed && sampleIndex === samples.length - 1
+          ? point.arriveTangentM
+          : point.leaveTangentM;
+      const flow = riverVertexFlow(point.velocityMPerSec, tangent);
+      flowByVertex.set(flow, vertex * 2);
+      colors.set([flow[0], flow[1], 0, 0], vertex * 4);
+    }
+  }
+  return { flowByVertex, colors };
+}
+
+function applyFlowColor(
+  body: WaterBodyAsset,
+  mesh: MeshAsset | undefined,
+  colors: Float32Array,
+): Result<MeshAsset | undefined, AssetError> {
+  if (!mesh || (body.type !== 'river' && body.type !== 'custom')) return ok(mesh);
+  const position = mesh.attributes.position;
+  if (body.type === 'custom' && !(position instanceof Float32Array))
+    return failure('Float32Array positions for Custom water flow colour projection', position);
+  const meshColors =
+    body.type === 'river' ? colors : new Float32Array(((position as Float32Array).length / 3) * 4);
+  return withVertexColors(mesh, meshColors);
+}
+
+function buildBodyVisibleSurface(
+  body: WaterBodyAsset,
+  boundary: WaterBoundary,
+  samples: readonly WaterSplinePoint[],
+  options: WaterBodyGeometryOptions,
+  initialVisible?: MeshAsset,
+): Result<
+  { visibleMesh?: MeshAsset; triangles: Triangle[]; oceanSurface?: MeshAsset },
+  AssetError
+> {
+  if (body.type === 'custom')
+    return ok({
+      ...(initialVisible === undefined ? {} : { visibleMesh: initialVisible }),
+      triangles: [],
+    });
+  if (body.type === 'ocean') {
+    const made = buildOceanSurfaceMesh(boundary, body.baseHeightM + (body.heightOffsetM ?? 0));
+    return made.ok
+      ? ok({ visibleMesh: made.value, triangles: [], oceanSurface: made.value })
+      : made;
+  }
+  if (body.type === 'river') {
+    const made = riverSurfaceMesh(samples);
+    return made.ok ? ok({ visibleMesh: made.value, triangles: [] }) : made;
+  }
+  const validated = triangulateBoundary(boundary);
+  if (!validated.ok) return validated;
+  const made =
+    body.type === 'lake'
+      ? lakeBoundsMesh(body, body.baseHeightM, options.bodyWorldMatrixM)
+      : surfaceMesh(validated.value.points, validated.value.triangles, body.baseHeightM);
+  return made.ok ? ok({ visibleMesh: made.value, triangles: validated.value.triangles }) : made;
+}
+
+function applyBodyFlowSurfaces(
+  body: WaterBodyAsset,
+  samples: readonly WaterSplinePoint[],
+  options: WaterBodyGeometryOptions,
+  visibleMesh: MeshAsset | undefined,
+  derived: { waterInfo?: MeshAsset; brushShape?: MeshAsset; dilatedWaterInfo?: MeshAsset },
+): Result<
+  {
+    flowByVertex: Float32Array;
+    visibleMesh?: MeshAsset;
+    waterInfoMesh?: MeshAsset;
+    brushShapeMesh?: MeshAsset;
+    dilatedWaterInfoMesh?: MeshAsset;
+  },
+  AssetError
+> {
+  const { flowByVertex, colors } = buildRiverFlowBuffers(body, samples, visibleMesh);
+  const target = (enabled: boolean, mesh?: MeshAsset) =>
+    enabled ? (mesh ?? (body.type === 'custom' ? options.customOverride : undefined)) : undefined;
+  const vis = body.type === 'custom' ? ok(visibleMesh) : applyFlowColor(body, visibleMesh, colors);
+  if (!vis.ok) return vis;
+  const wi = applyFlowColor(body, target(body.flags.affectsWaterInfo, derived.waterInfo), colors);
+  if (!wi.ok) return wi;
+  const br = applyFlowColor(body, target(body.flags.affectsLandscape, derived.brushShape), colors);
+  if (!br.ok) return br;
+  return ok({
+    flowByVertex,
+    ...(vis.value === undefined ? {} : { visibleMesh: vis.value }),
+    ...(wi.value === undefined ? {} : { waterInfoMesh: wi.value }),
+    ...(br.value === undefined ? {} : { brushShapeMesh: br.value }),
+    ...(derived.dilatedWaterInfo === undefined
+      ? {}
+      : { dilatedWaterInfoMesh: derived.dilatedWaterInfo }),
+  });
+}
+
+function buildBodyGeometryResult(
+  body: WaterBodyAsset,
+  boundary: WaterBoundary,
+  collisionBoundary: WaterBoundary | null,
+  riverSegments: readonly RiverSegmentGeometry[],
+  flow: {
+    flowByVertex: Float32Array;
+    visibleMesh?: MeshAsset;
+    waterInfoMesh?: MeshAsset;
+    brushShapeMesh?: MeshAsset;
+    dilatedWaterInfoMesh?: MeshAsset;
+  },
+  collisionMesh: MeshAsset | undefined,
+  exclusionRingsM: readonly (readonly Vec2[])[],
+): WaterBodyGeometry {
+  const { visibleMesh, waterInfoMesh, brushShapeMesh, dilatedWaterInfoMesh, flowByVertex } = flow;
+  return Object.freeze({
+    ...(body.type !== 'river' && visibleMesh !== undefined ? { visibleMesh } : {}),
+    ...(body.type === 'river' && body.renderOptions?.visible !== false
+      ? { visibleSegments: Object.freeze(riverSegments.map((s) => s.visibleMesh)) }
+      : {}),
+    ...(waterInfoMesh === undefined ? {} : { waterInfoMesh }),
+    ...(dilatedWaterInfoMesh === undefined ? {} : { dilatedWaterInfoMesh }),
+    ...(brushShapeMesh === undefined ? {} : { brushShapeMesh }),
+    ...(collisionMesh === undefined ? {} : { collisionMesh }),
+    riverSegments,
+    queryFootprint: body.geometrySnapshot?.queryFootprint ?? boundary,
+    collisionFootprint: body.collision.enabled && body.type !== 'river' ? collisionBoundary : null,
+    queryExclusions: exclusionRingsM,
+    flowByVertex,
+    maxWaveHeightM: body.maxWaveHeightM,
+  });
+}
+
 export function buildWaterBodyGeometry(
   body: WaterBodyAsset,
-  options: {
-    oceanExtentM?: Vec2;
-    oceanCenterM?: Vec2;
-    bodyWorldMatrixM?: readonly number[];
-    customOverride?: MeshAsset;
-    customCollisionMesh?: MeshAsset;
-    exclusionRingsM?: readonly (readonly Vec2[])[];
-  } = {},
+  options: WaterBodyGeometryOptions = {},
 ): Result<WaterBodyGeometry, AssetError> {
-  let boundary: WaterBoundary,
-    triangles: number[][] = [],
-    visibleMesh: MeshAsset | undefined,
-    oceanSurface: MeshAsset | undefined;
   const samplingMatrix = options.bodyWorldMatrixM ?? body.geometryAuthoringWorldMatrixM;
-  const sourceSplineTolerance = () =>
-    body.geometryCook?.splineToleranceM ?? (body.type === 'river' ? 0.05 : 0.1);
-  const sampledSegments = sampleSplineSegments(body, sourceSplineTolerance(), samplingMatrix);
+  const tolerance = body.geometryCook?.splineToleranceM ?? (body.type === 'river' ? 0.05 : 0.1);
+  const sampledSegments = sampleSplineSegments(body, tolerance, samplingMatrix);
   const samples = flattenSplineSegments(sampledSegments, body.spline.closed);
   const riverSegments =
     body.type === 'river'
       ? makeRiverSegments(body, sampledSegments)
       : ok([] as readonly RiverSegmentGeometry[]);
   if (!riverSegments.ok) return riverSegments;
-  const prepareBoundary = (): Result<WaterBoundary, AssetError> => {
-    let boundary: WaterBoundary;
-    if (body.type === 'river') {
-      const outline = riverOutline(samples);
-      if (!outline.ok) return outline;
-      boundary = outline.value;
-    } else if (body.type === 'lake')
-      boundary = { outer: samples.map((p) => [p.positionM[0], p.positionM[2]]), holes: [] };
-    else if (body.type === 'ocean') {
-      const oceanExtentM = options.oceanExtentM ?? body.oceanExtentM;
-      if (!oceanExtentM || oceanExtentM.some((v) => !(v > 0) || !Number.isFinite(v)))
-        return failure('positive Ocean body extent in meters', oceanExtentM);
-      const hole = samples.map((p) => [p.positionM[0], p.positionM[2]] satisfies Vec2);
-      const [x, z] = options.oceanCenterM ?? body.oceanCenterM ?? [0, 0],
-        [sx, sz] = oceanExtentM;
-      boundary = {
-        outer: [
-          [x - sx / 2, z - sz / 2],
-          [x + sx / 2, z - sz / 2],
-          [x + sx / 2, z + sz / 2],
-          [x - sx / 2, z + sz / 2],
-        ],
-        holes: [hole],
-      };
-    } else {
-      if (body.customMeshOverrideGuid && !options.customOverride)
-        return failure('resolved Custom override MeshAsset', body.customMeshOverrideGuid);
-      if (options.customOverride) {
-        const validatedOverride = prepareMeshData(options.customOverride, 'custom override');
-        if (!validatedOverride.ok)
-          return failure('valid Custom override MeshAsset', validatedOverride.error);
-      }
-      visibleMesh = options.customOverride;
-      boundary = { outer: body.queryFootprint, holes: [] };
-    }
-
-    return ok(boundary);
-  };
-  const preparedBoundary = prepareBoundary();
-  if (!preparedBoundary.ok) return preparedBoundary;
-  boundary = orientBoundary(preparedBoundary.value);
-  const prepareVisibleSurface = (): Result<void, AssetError> => {
-    if (body.type !== 'custom') {
-      let flat = boundary.outer.concat(...boundary.holes);
-      if (body.type === 'ocean') {
-        const made = buildOceanSurfaceMesh(boundary, body.baseHeightM + (body.heightOffsetM ?? 0));
-        if (!made.ok) return made;
-        oceanSurface = made.value;
-        visibleMesh = oceanSurface;
-      } else if (body.type !== 'river') {
-        const valid = validateBoundary(boundary);
-        if (!valid.ok) return valid;
-        flat = [...valid.value];
-        triangles = cdt2d(
-          flat.map((p) => [p[0], p[1]]),
-          [boundary.outer, ...boundary.holes].flatMap((ring, ri) => {
-            const base = [boundary.outer, ...boundary.holes]
-              .slice(0, ri)
-              .reduce((sum, r) => sum + r.length, 0);
-            return ring.map(
-              (_, i) => [base + i, base + ((i + 1) % ring.length)] as [number, number],
-            );
-          }),
-          { delaunay: true, interior: true, exterior: false },
-        );
-      }
-      if (body.type !== 'ocean') {
-        const height =
-          body.type === 'river'
-            ? [
-                ...samples.map((p) => p.positionM[1]),
-                ...samples.map((p) => p.positionM[1]).reverse(),
-              ]
-            : body.baseHeightM;
-        const made =
-          body.type === 'river'
-            ? riverSurfaceMesh(samples)
-            : body.type === 'lake'
-              ? lakeBoundsMesh(body, body.baseHeightM, options.bodyWorldMatrixM)
-              : surfaceMesh(flat, triangles, height);
-        if (!made.ok) return made;
-        visibleMesh = made.value;
-      }
-    }
-
-    return ok(undefined);
-  };
-  const visibleSurface = prepareVisibleSurface();
-  if (!visibleSurface.ok) return visibleSurface;
+  const prepared = prepareBodyBoundary(body, samples, options);
+  if (!prepared.ok) return prepared;
+  const { boundary } = prepared.value;
+  const vis = buildBodyVisibleSurface(body, boundary, samples, options, prepared.value.visibleMesh);
+  if (!vis.ok) return vis;
   const depth = Math.max(0, ...samples.map((point) => point.depthM));
-  const validateCollisionDimensions = (): Result<void, AssetError> => {
-    if (
-      body.collision.enabled &&
-      body.type === 'lake' &&
-      (!body.collision.channelDepthM || !(body.collision.channelDepthM > 0))
-    )
-      return failure(
-        'positive Lake collision channelDepthM in meters',
-        body.collision.channelDepthM,
-      );
-    if (
-      body.collision.enabled &&
-      body.type === 'ocean' &&
-      (!body.collision.collisionHalfHeightM || !(body.collision.collisionHalfHeightM > 0))
-    )
-      return failure(
-        'positive Ocean collisionHalfHeightM in meters',
-        body.collision.collisionHalfHeightM,
-      );
-    if (
-      body.collision.enabled &&
-      body.type === 'ocean' &&
-      (!body.collision.collisionHalfExtentsM ||
-        body.collision.collisionHalfExtentsM.some((value) => !(value > 0)))
-    )
-      return failure(
-        'positive Ocean collision XZ world half extents in meters',
-        body.collision.collisionHalfExtentsM,
-      );
-    if (
-      body.collision.enabled &&
-      (body.type === 'river' || body.type === 'custom') &&
-      body.collision.type !== 'custom-mesh' &&
-      depth <= 0
-    )
-      return failure('positive point depth in meters for River or Custom collision', depth);
-
-    return ok(undefined);
-  };
-  const collisionDimensions = validateCollisionDimensions();
-  if (!collisionDimensions.ok) return collisionDimensions;
+  const dims = validateBodyCollisionDimensions(body, depth);
+  if (!dims.ok) return dims;
   const collisionDescriptor = waterBodyCollisionDescriptor(
     body,
     body.collision.collisionHalfExtentsM,
     options.customCollisionMesh,
     samplingMatrix,
   );
-  const baseCollisionBoundary = collisionDescriptor?.footprint ?? null;
-  const collisionBoundary = baseCollisionBoundary
+  const baseCollision = collisionDescriptor?.footprint ?? null;
+  const collisionBoundary = baseCollision
     ? orientBoundary(
         body.type === 'ocean'
-          ? { outer: baseCollisionBoundary.outer, holes: options.exclusionRingsM ?? [] }
-          : baseCollisionBoundary,
+          ? { outer: baseCollision.outer, holes: options.exclusionRingsM ?? [] }
+          : baseCollision,
       )
     : null;
-  const triangulateCollision = (): Result<number[][], AssetError> => {
-    let collisionTriangles = triangles;
-    if (
-      collisionBoundary &&
-      body.collision.enabled &&
-      body.type !== 'river' &&
-      body.collision.type !== 'custom-mesh'
-    ) {
-      const checked = validateBoundary(collisionBoundary);
-      if (!checked.ok) return checked;
-      const edges: [number, number][] = [];
-      let start = 0;
-      for (const ring of [collisionBoundary.outer, ...collisionBoundary.holes]) {
-        for (let i = 0; i < ring.length; i++)
-          edges.push([start + i, start + ((i + 1) % ring.length)]);
-        start += ring.length;
-      }
-      collisionTriangles = cdt2d(
-        checked.value.map((p) => [p[0], p[1]]),
-        edges,
-        { delaunay: true, interior: true, exterior: false },
-      );
-    }
-
-    return ok(collisionTriangles);
-  };
-  const triangulatedCollision = triangulateCollision();
-  if (!triangulatedCollision.ok) return triangulatedCollision;
-  const collisionTriangles = triangulatedCollision.value;
-  const boundaryValues = (field: 'height' | 'depth') =>
-    (collisionBoundary?.outer ?? boundary.outer)
-      .concat(...(collisionBoundary?.holes ?? []))
-      .map((p) => {
-        let nearest = requireWaterValue(samples[0]),
-          best = Number.POSITIVE_INFINITY;
-        for (const sample of samples) {
-          const distance = (p[0] - sample.positionM[0]) ** 2 + (p[1] - sample.positionM[2]) ** 2;
-          if (distance < best) {
-            best = distance;
-            nearest = sample;
-          }
-        }
-        return field === 'height' ? nearest.positionM[1] : nearest.depthM;
-      });
-  const collisionTop =
-    body.type === 'river'
-      ? boundaryValues('height')
-      : (collisionDescriptor?.maximumYM ?? body.baseHeightM);
-  const collisionDepth =
-    body.type === 'river'
-      ? boundaryValues('depth')
-      : collisionDescriptor
-        ? collisionDescriptor.maximumYM - collisionDescriptor.minimumYM
-        : depth;
-  const prepareCollisionSurface = () => {
-    if (body.type === 'custom' && body.collision.enabled && body.collision.type === 'river-prism')
-      return failure('Custom collision type none, polygon or custom-mesh', body.collision.type);
-    const resolveCollisionMesh = () =>
-      collisionBoundary &&
-      body.type !== 'river' &&
-      body.collision.enabled &&
-      body.collision.type !== 'custom-mesh'
-        ? prismMesh(collisionBoundary, collisionTriangles, collisionTop, collisionDepth)
-        : body.type !== 'river' &&
-            body.collision.enabled &&
-            body.collision.type === 'custom-mesh' &&
-            options.customCollisionMesh
-          ? ok(options.customCollisionMesh)
-          : undefined;
-    const collision = resolveCollisionMesh();
-    if (
-      body.collision.enabled &&
-      body.collision.type === 'custom-mesh' &&
-      !options.customCollisionMesh
-    )
-      return failure('resolved Custom collision MeshAsset', body.collision.meshGuid);
-    if (collision && !collision.ok) return collision;
-    const collisionMesh = collision?.ok ? buildMeshCollision(collision.value) : undefined;
-    if (collisionMesh && !collisionMesh.ok) return collisionMesh;
-
-    return ok(
-      collision?.ok && collisionMesh?.ok
-        ? { ...collision.value, collision: collisionMesh.value }
-        : undefined,
-    );
-  };
-  const collisionSurface = prepareCollisionSurface();
+  const collisionSurface = buildBodyCollisionMesh(
+    body,
+    collisionBoundary,
+    collisionDescriptor,
+    depth,
+    options.customCollisionMesh,
+  );
   if (!collisionSurface.ok) return collisionSurface;
-  const prepareDerivedSurfaces = () => {
-    const height =
-      body.type === 'river'
-        ? [...samples.map((p) => p.positionM[1]), ...samples.map((p) => p.positionM[1]).reverse()]
-        : body.baseHeightM + (body.type === 'ocean' ? (body.heightOffsetM ?? 0) : 0);
-    const makeSurface = () =>
-      body.type === 'river'
-        ? riverSurfaceMesh(samples)
-        : body.type === 'ocean'
-          ? ok(requireWaterValue(oceanSurface))
-          : surfaceMesh(boundary.outer.concat(...boundary.holes), triangles, height);
-    const waterInfo =
-      body.flags.affectsWaterInfo && body.type !== 'custom' ? makeSurface() : undefined;
-    const brushShape =
-      body.flags.affectsLandscape && body.type !== 'custom' ? makeSurface() : undefined;
-    const prepareDilatedWaterInfo = (): Result<
-      Result<MeshAsset, AssetError> | undefined,
-      AssetError
-    > => {
-      const shapeDilationM = body.shapeDilationM ?? WATER_BODY_DEFAULT_SHAPE_DILATION_M;
-      let dilatedWaterInfo: Result<MeshAsset, AssetError> | undefined;
-      if (body.flags.affectsWaterInfo && body.type !== 'custom' && shapeDilationM > 0) {
-        if (body.type === 'river')
-          dilatedWaterInfo = dilatedRiverSurfaceMesh(samples, shapeDilationM);
-        else {
-          const dilated = dilateBoundary(boundary, shapeDilationM / 2);
-          if (!dilated.ok) return dilated;
-          dilatedWaterInfo = surfaceForBoundary(
-            dilated.value,
-            body.type === 'ocean' ? body.baseHeightM + (body.heightOffsetM ?? 0) : body.baseHeightM,
-          );
-        }
-      }
-
-      return ok(dilatedWaterInfo);
-    };
-    const dilation = prepareDilatedWaterInfo();
-    if (!dilation.ok) return dilation;
-    const dilatedWaterInfo = dilation.value;
-    if (waterInfo && !waterInfo.ok) return waterInfo;
-    if (brushShape && !brushShape.ok) return brushShape;
-    if (dilatedWaterInfo && !dilatedWaterInfo.ok) return dilatedWaterInfo;
-
-    return ok({
-      waterInfo: waterInfo?.ok ? waterInfo.value : undefined,
-      brushShape: brushShape?.ok ? brushShape.value : undefined,
-      dilatedWaterInfo: dilatedWaterInfo?.ok ? dilatedWaterInfo.value : undefined,
-    });
-  };
-  const derivedSurfaces = prepareDerivedSurfaces();
-  if (!derivedSurfaces.ok) return derivedSurfaces;
-  const { waterInfo, brushShape, dilatedWaterInfo } = derivedSurfaces.value;
-  const prepareRiverFlow = () => {
-    const flowByVertex = new Float32Array(
-      body.type === 'river' ? ((visibleMesh?.vertices.length ?? 0) / 12) * 2 : 0,
-    );
-    if (body.type === 'river' && visibleMesh) {
-      for (let vertex = 0; vertex < flowByVertex.length / 2; vertex++) {
-        const point = requireWaterValue(samples[Math.floor(vertex / 2)]);
-        const tangent =
-          !body.spline.closed && Math.floor(vertex / 2) === samples.length - 1
-            ? point.arriveTangentM
-            : point.leaveTangentM;
-        flowByVertex.set(riverVertexFlow(point.velocityMPerSec, tangent), vertex * 2);
-      }
-    }
-    const colors = new Float32Array((flowByVertex.length / 2) * 4);
-    for (let i = 0; i < flowByVertex.length / 2; i++)
-      colors.set(
-        [requireWaterValue(flowByVertex[i * 2]), requireWaterValue(flowByVertex[i * 2 + 1]), 0, 0],
-        i * 4,
-      );
-
-    return { flowByVertex, colors };
-  };
-  const { flowByVertex, colors } = prepareRiverFlow();
-  const addFlow = (mesh: MeshAsset | undefined) => {
-    if (!mesh || (body.type !== 'river' && body.type !== 'custom')) return undefined;
-    const position = mesh.attributes.position;
-    if (body.type === 'custom' && !(position instanceof Float32Array))
-      return failure('Float32Array positions for Custom water flow colour projection', position);
-    const meshColors =
-      body.type === 'river'
-        ? colors
-        : new Float32Array(
-            (requireWaterValue(position instanceof Float32Array ? position : undefined).length /
-              3) *
-              4,
-          );
-    return withVertexColors(mesh, meshColors);
-  };
-  const prepareFlowPublication = () => {
-    const prepareSurfaceFlow = () => {
-      const visibleWithFlow = body.type === 'custom' ? undefined : addFlow(visibleMesh);
-      const waterInfoWithFlow = body.flags.affectsWaterInfo
-        ? addFlow(
-            waterInfo !== undefined
-              ? waterInfo
-              : body.type === 'custom'
-                ? options.customOverride
-                : undefined,
-          )
-        : undefined;
-      const dilatedWaterInfoMesh = dilatedWaterInfo;
-      const brushWithFlow = body.flags.affectsLandscape
-        ? addFlow(
-            brushShape !== undefined
-              ? brushShape
-              : body.type === 'custom'
-                ? options.customOverride
-                : undefined,
-          )
-        : undefined;
-
-      return { visibleWithFlow, waterInfoWithFlow, brushWithFlow, dilatedWaterInfoMesh };
-    };
-    const { visibleWithFlow, waterInfoWithFlow, brushWithFlow, dilatedWaterInfoMesh } =
-      prepareSurfaceFlow();
-    if (visibleWithFlow && !visibleWithFlow.ok) return visibleWithFlow;
-    if (waterInfoWithFlow && !waterInfoWithFlow.ok) return waterInfoWithFlow;
-    if (brushWithFlow && !brushWithFlow.ok) return brushWithFlow;
-    visibleMesh = visibleWithFlow?.value ?? visibleMesh;
-    const waterInfoMesh =
-      waterInfoWithFlow?.value ??
-      (body.flags.affectsWaterInfo
-        ? waterInfo !== undefined
-          ? waterInfo
-          : body.type === 'custom'
-            ? options.customOverride
-            : undefined
-        : undefined);
-    const brushShapeMesh =
-      brushWithFlow?.value ??
-      (body.flags.affectsLandscape
-        ? brushShape !== undefined
-          ? brushShape
-          : body.type === 'custom'
-            ? options.customOverride
-            : undefined
-        : undefined);
-
-    return ok({ visibleMesh, waterInfoMesh, brushShapeMesh, dilatedWaterInfoMesh });
-  };
-  const flowPublication = prepareFlowPublication();
-  if (!flowPublication.ok) return flowPublication;
-  const { waterInfoMesh, brushShapeMesh, dilatedWaterInfoMesh } = flowPublication.value;
-  const publishGeometry = (): Result<WaterBodyGeometry, AssetError> => {
-    return ok(
-      Object.freeze({
-        ...(body.type !== 'river' && flowPublication.value.visibleMesh !== undefined
-          ? { visibleMesh: flowPublication.value.visibleMesh }
-          : {}),
-        ...(body.type === 'river' && body.renderOptions?.visible !== false
-          ? {
-              visibleSegments: Object.freeze(
-                riverSegments.value.map((segment) => segment.visibleMesh),
-              ),
-            }
-          : {}),
-        ...(waterInfoMesh === undefined ? {} : { waterInfoMesh }),
-        ...(dilatedWaterInfoMesh === undefined ? {} : { dilatedWaterInfoMesh }),
-        ...(brushShapeMesh === undefined ? {} : { brushShapeMesh }),
-        ...(collisionSurface.value === undefined ? {} : { collisionMesh: collisionSurface.value }),
-        riverSegments: riverSegments.value,
-        queryFootprint: body.geometrySnapshot?.queryFootprint ?? boundary,
-        collisionFootprint:
-          body.collision.enabled && body.type !== 'river' ? collisionBoundary : null,
-        queryExclusions: options.exclusionRingsM ?? [],
-        flowByVertex,
-        maxWaveHeightM: body.maxWaveHeightM,
-      }),
-    );
-  };
-  return publishGeometry();
+  const derived = buildBodyDerivedSurfaces(
+    body,
+    boundary,
+    vis.value.triangles,
+    samples,
+    vis.value.oceanSurface,
+  );
+  if (!derived.ok) return derived;
+  const flow = applyBodyFlowSurfaces(body, samples, options, vis.value.visibleMesh, derived.value);
+  if (!flow.ok) return flow;
+  return ok(
+    buildBodyGeometryResult(
+      body,
+      boundary,
+      collisionBoundary,
+      riverSegments.value,
+      flow.value,
+      collisionSurface.value,
+      options.exclusionRingsM ?? [],
+    ),
+  );
 }

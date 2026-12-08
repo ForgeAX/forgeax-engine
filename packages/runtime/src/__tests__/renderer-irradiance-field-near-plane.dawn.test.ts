@@ -229,16 +229,22 @@ it('keeps irradiance-field receivers on the exact reverse-Z near plane', {
       let capturingReflections = false;
 
       const capture = async (name: string, near: number): Promise<CapturedCase> => {
-        const requestObservation = h.renderer.requestObservation;
-        assert(requestObservation, 'renderer supports the requested frame observations');
-        renderValue(requestObservation.call(h.renderer, ['linear-hdr', 'visible-surface']));
-        const pending = recorder.captureFrame();
-        renderValue(await recorder.frameBoundary());
-        const receipt = await h.draw();
+        const domains = ['linear-hdr', 'visible-surface'] as const;
+        let pending: ReturnType<typeof recorder.captureFrame> | undefined;
+        const receipt = await h.draw(domains, {
+          beforeSubmit: async () => {
+            pending = recorder.captureFrame();
+            renderValue(await recorder.frameBoundary());
+          },
+          onCompleted: async (physical) => {
+            // Pipeline preparation can submit a pending frame after the material swap.
+            // Close its tape so both readbacks and replay use the same ready frame.
+            if (physical.presentation !== 'ready') renderValue(await recorder.frameBoundary());
+          },
+        });
+        assert(pending, 'the ready submission has a frame capture');
         const observations = renderValue(
-          await h.renderer.observe(receipt, {
-            include: ['linear-hdr', 'visible-surface'],
-          }),
+          await h.renderer.observe(receipt, { include: domains }),
         ).observations;
         const hdr = observations?.find((item) => item.domain === 'linear-hdr');
         const visible = observations?.find((item) => item.domain === 'visible-surface');

@@ -1,0 +1,40 @@
+[package]
+name = "forgeax-render-kernel-wgpu"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Native Rust wgpu 30 backend and dedicated render thread for ForgeAX RenderKernel."
+
+[features]
+default = []
+vello-gpu = ["dep:vello_gpu", "dep:vello_common"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+forgeax-render-kernel-core = { path = "../kernel-core" }
+vello_gpu = { path = "../../../../ui-blitz/vendor/vello_gpu", version = "=0.3.0", default-features = false, features = ["wgpu", "text", "std"], optional = true }
+vello_common = { version = "=0.3.0", default-features = false, features = ["std"], optional = true }
+wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["std", "wgsl"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["parking_lot"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["webgl", "wgsl"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["metal"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["dx12"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["vulkan", "gles"] }

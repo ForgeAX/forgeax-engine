@@ -10,11 +10,10 @@ import { createRenderer } from '../assembly/factory';
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '../components';
 import { GpuDrivenProduction } from '../gpu-driven/production-raster';
 import { Materials } from '../materials';
-import { renderLifecycleManifestUrl } from './shader-manifest-fixture';
+import { renderLifecycleManifestJson } from './shader-manifest-fixture';
 
 function distinctVariantManifest(): string {
-  const data = renderLifecycleManifestUrl();
-  const manifest = JSON.parse(decodeURIComponent(data.slice(data.indexOf(',') + 1)));
+  const manifest = JSON.parse(renderLifecycleManifestJson());
   for (const entry of manifest.materialShaders) {
     if (entry.identifier !== 'forgeax::default-standard-pbr') continue;
     for (const variant of entry.variants) {

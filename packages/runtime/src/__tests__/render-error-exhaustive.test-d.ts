@@ -104,6 +104,7 @@ function exhaustiveSwitchOnRenderCode(code: RenderErrorCode): string {
       return code;
     case 'lens-effects-invalid-parameter':
     case 'lens-flare-invalid-parameter':
+    case 'light-shafts-invalid-parameter':
     case 'barrel-distortion-invalid-parameter':
     case 'outline-invalid-parameter':
       return code;
@@ -186,7 +187,7 @@ function exhaustiveSwitchOnRenderCode(code: RenderErrorCode): string {
     case 'light-resource-unavailable':
     case 'projector-binding-failed':
       return code;
-    case 'volume-owner-conflict':
+    case 'volume-owner-budget-exceeded':
       return code;
     case 'volume-density-shape-mismatch':
       return code;
@@ -554,8 +555,10 @@ function narrowRenderError(err: RenderError): void {
       void err.detail.guid;
       void err.detail.status;
       break;
-    case 'volume-owner-conflict':
+    case 'volume-owner-budget-exceeded':
       void err.detail.ownerCount;
+      void err.detail.budget;
+      void err.detail.dropped;
       break;
     case 'volume-density-shape-mismatch':
       void err.detail.guid;
@@ -599,6 +602,7 @@ function narrowRenderError(err: RenderError): void {
       break;
     case 'lens-effects-invalid-parameter':
     case 'lens-flare-invalid-parameter':
+    case 'light-shafts-invalid-parameter':
       void err.detail.field;
       void err.detail.value;
       void err.detail.minimum;

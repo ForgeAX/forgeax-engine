@@ -167,15 +167,21 @@ impl<'source> ParsingContext<'source> {
 
     pub fn parse(&mut self, frontend: &mut Frontend) -> Result<Module> {
         let mut module = Module::default();
-        let mut global_expression_kind_tracker = crate::proc::ExpressionKindTracker::new();
+        self.parse_stage(frontend, &mut module)?;
+        frontend.finish_webgl_rows(&mut module);
+        Ok(module)
+    }
+
+    /// Parses one stage into `module`, which may already hold another stage
+    /// of the same program.
+    pub fn parse_stage(&mut self, frontend: &mut Frontend, module: &mut Module) -> Result<()> {
+        // A later stage of a program adds to the global expressions an earlier
+        // one left: the tracker starts from them, not empty.
+        let mut global_expression_kind_tracker =
+            crate::proc::ExpressionKindTracker::from_arena(&module.global_expressions);
 
         // Body and expression arena for global initialization
-        let mut ctx = Context::new(
-            frontend,
-            &mut module,
-            false,
-            &mut global_expression_kind_tracker,
-        )?;
+        let mut ctx = Context::new(frontend, module, false, &mut global_expression_kind_tracker)?;
 
         while self.peek(frontend).is_some() {
             self.parse_external_declaration(frontend, &mut ctx)?;
@@ -188,7 +194,7 @@ impl<'source> ParsingContext<'source> {
                 if let FunctionKind::Call(handle) = decl.kind {
                     if decl.defined && decl.parameters.is_empty() {
                         frontend.add_entry_point(handle, ctx)?;
-                        return Ok(module);
+                        return Ok(());
                     }
                 }
             }
@@ -265,6 +271,7 @@ impl Frontend {
                         location,
                     }) => match int.value {
                         440 | 450 | 460 => self.meta.version = int.value as u16,
+                        100 | 300 if self.webgl.is_some() => self.meta.version = int.value as u16,
                         _ => self.errors.push(Error {
                             kind: ErrorKind::InvalidVersion(int.value),
                             meta: location.into(),
@@ -288,6 +295,8 @@ impl Frontend {
                         location,
                     }) => match name.as_str() {
                         "core" => self.meta.profile = Profile::Core,
+                        // WebGL is always the embedded profile; the IR has one profile.
+                        "es" if self.webgl.is_some() => self.meta.profile = Profile::Core,
                         _ => self.errors.push(Error {
                             kind: ErrorKind::InvalidProfile(name),
                             meta: location.into(),

@@ -13,8 +13,7 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { WebSocket } from 'ws';
 import { WebSocketServer } from 'ws';
-import { REMOTE_ERROR_MESSAGES } from './error-messages';
-import { REMOTE_ERROR_CODE_TO_JSONRPC, RemoteError } from './errors';
+import { REMOTE_ERROR_CODE_TO_JSONRPC, REMOTE_ERROR_MESSAGES, RemoteError } from './errors';
 import { type ExecuteContext, executeScript } from './execute';
 import {
   buildIntrospectDoc,
@@ -24,9 +23,6 @@ import {
 } from './introspect';
 
 export type { ComponentIntrospectionDescriptor } from './introspect';
-
-const REMOTE_TO_JSONRPC = REMOTE_ERROR_CODE_TO_JSONRPC;
-
 export type { Result };
 
 export type ConsoleHandle = {
@@ -61,41 +57,32 @@ type JsonRpcResponse = {
 } & ({ result: unknown } | { error: JsonRpcError });
 
 function inspectorErrorToJsonRpc(e: RemoteError): JsonRpcError {
-  const detail = (e as unknown as { detail?: unknown }).detail;
-  const data: Record<string, unknown> = {
-    code: e.code,
-    expected: e.expected,
-    hint: e.hint,
-    message: e.message,
-  };
-  if (detail !== undefined) data.detail = detail;
   return {
-    code: REMOTE_TO_JSONRPC[e.code],
+    code: REMOTE_ERROR_CODE_TO_JSONRPC[e.code],
     message: REMOTE_ERROR_MESSAGES[e.code],
-    data,
+    data: e.toJSON(),
   };
 }
 
-function respondError(
+const respondError = (
   id: number | string | null,
   code: number,
   message: string,
   data?: unknown,
-): JsonRpcResponse {
-  const error: JsonRpcError = { code, message };
-  if (data !== undefined) {
-    error.data = data;
-  }
-  return { jsonrpc: '2.0', id, error };
-}
+): JsonRpcResponse => ({
+  jsonrpc: '2.0',
+  id,
+  error: { code, message, ...(data === undefined ? {} : { data }) },
+});
 
-function respondOk(id: number | string | null, result: unknown): JsonRpcResponse {
-  return { jsonrpc: '2.0', id, result };
-}
+const respondOk = (id: number | string | null, result: unknown): JsonRpcResponse => ({
+  jsonrpc: '2.0',
+  id,
+  result,
+});
 
-function isValidId(v: unknown): v is number | string | null {
-  return typeof v === 'number' || typeof v === 'string' || v === null;
-}
+const rpcId = (v: unknown): number | string | null =>
+  typeof v === 'number' || typeof v === 'string' || v === null ? v : null;
 
 async function handleEnvelope(
   raw: string,
@@ -112,19 +99,15 @@ async function handleEnvelope(
   } catch {
     return respondError(null, -32700, 'Parse error');
   }
-  if (typeof parsed.method !== 'string') {
-    const id = isValidId(parsed.id) ? parsed.id : null;
-    return respondError(id, -32600, 'Invalid Request');
-  }
+  const id = rpcId(parsed.id);
+  if (typeof parsed.method !== 'string') return respondError(id, -32600, 'Invalid Request');
   const isNotification = !('id' in parsed);
-  const id = isValidId(parsed.id) ? parsed.id : null;
 
   let response: JsonRpcResponse;
   if (parsed.method === 'introspect') {
     response = respondOk(id, buildIntrospectDoc(ctx.host, ctx.port, ctx.roots));
   } else if (parsed.method === 'eval') {
-    const params = parsed.params as { script?: unknown } | undefined;
-    const script = params?.script;
+    const script = (parsed.params as { script?: unknown } | undefined)?.script;
     if (typeof script !== 'string') {
       response = respondError(id, -32602, 'Invalid params: eval requires { script: string }');
     } else {
@@ -132,11 +115,9 @@ async function handleEnvelope(
         ...ctx.roots,
         ...(ctx.importModule === undefined ? {} : { importModule: ctx.importModule }),
       });
-      if (result.ok) {
-        response = respondOk(id, result.value);
-      } else {
-        response = { jsonrpc: '2.0', id, error: inspectorErrorToJsonRpc(result.error) };
-      }
+      response = result.ok
+        ? respondOk(id, result.value)
+        : { jsonrpc: '2.0', id, error: inspectorErrorToJsonRpc(result.error) };
     }
   } else {
     response = respondError(id, -32601, `Method not found: ${parsed.method}`);

@@ -121,6 +121,8 @@ export interface AssetTagMap {
   scene: 'SceneAsset';
   audio: 'AudioClipAsset';
   /** feat-20260523-skin-skeleton-animation M0 */
+  cloth: 'ClothAsset';
+  'soft-body': 'SoftBodyAsset';
   skin: 'SkinAsset';
   /** feat-20260523-skin-skeleton-animation M0 */
   skeleton: 'SkeletonAsset';
@@ -139,6 +141,7 @@ export interface AssetTagMap {
   video: 'VideoAsset';
   /** feat-20260728-wave1-vfx-contract-and-asset-cook M1 / m1-i1 */
   'particle-effect': 'ParticleEffectAsset';
+  'subsurface-profile': 'SubsurfaceProfileAsset';
   'ies-profile': 'IesProfileAsset';
 }
 

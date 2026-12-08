@@ -233,11 +233,10 @@ export function createRenderPassProxy(
         const recording = bundleCommands.get(handle);
         if (recording?.owner !== s)
           return err(
-            new RhiError({
-              code: 'rhi-not-available',
-              expected: 'a bundle recorded by this device recorder',
-              hint: 'create the bundle through the recorder-wrapped device',
-            }),
+            RhiError.unavailable(
+              'a bundle recorded by this device recorder',
+              'create the bundle through the recorder-wrapped device',
+            ),
           );
         recordings.push(recording.events);
       }

@@ -1,4 +1,4 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { isTemporalAntialias } from '../components/camera';
 import type { RenderFrameState } from '../record/frame-snapshot';
 import type { RenderSystemInternals } from '../record/render-context';
@@ -12,9 +12,16 @@ import { type ViewLights, viewLightsOf } from './render-lights';
 import { ViewRecorder } from './render-views';
 import { RenderQueue, renderSubmission, renderWorldFor } from './render-world';
 import { viewSsrAdmissionOf } from './ssr-admission-systems';
-import { readViewField, readViewState, requireViewField } from './view-field';
+import {
+  defineViewStateComponent,
+  registerViewOutcomeSystem,
+  requireViewState,
+  SKIP_VIEW_OUTCOME,
+  type ViewFrameOutcome,
+} from './view-field';
+import { currentViewState } from './view-frame-systems';
 import { recordContext } from './view-record-context';
-import { ownerOf } from './view-settlement';
+import { requireViewOwner } from './view-settlement';
 import { viewTopologyOf } from './view-topology-systems';
 
 /*
@@ -38,12 +45,6 @@ export interface VolumeHistoryAdmission {
   readonly elapsedSeconds: number;
 }
 
-/** Closed reasons a view has no history admission. */
-export type HistoryAdmissionFailureCode =
-  | 'topology-unavailable'
-  | 'ssr-admission-unavailable'
-  | 'fog-signature-failed';
-
 /**
  * One view's `render-history-admission` outcome. `admitted`: the fog history
  * decision (undefined without an available graph volume). `unavailable`: an
@@ -61,24 +62,18 @@ export type ViewHistoryAdmissionOutcome =
     }
   | { readonly kind: 'failed'; readonly code: 'fog-signature-failed'; readonly cause: unknown };
 
-interface ViewHistoryAdmissionState {
-  frame: number;
-  outcome: ViewHistoryAdmissionOutcome;
-}
-
-/** A recording view's history admission; written only by `render-history-admission`. */
-export const ViewHistoryAdmission = defineComponent('ViewHistoryAdmission', {
-  state: 'unique<ViewHistoryAdmission>',
-});
+export const ViewHistoryAdmission = defineViewStateComponent('ViewHistoryAdmission');
 
 /** The view's admission written this renderer frame; undefined when the system did not run for it. */
 export function viewHistoryAdmissionOf(
   world: World,
   entity: EntityHandle | undefined,
 ): ViewHistoryAdmissionOutcome | undefined {
-  const state = readViewState<ViewHistoryAdmissionState>(world, entity, ViewHistoryAdmission);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state.outcome : undefined;
+  return currentViewState<ViewFrameOutcome<ViewHistoryAdmissionOutcome>>(
+    world,
+    entity,
+    ViewHistoryAdmission,
+  )?.outcome;
 }
 
 /** The admission this recording reads; a stored failure rethrows inside its record recovery. */
@@ -314,58 +309,21 @@ function admitViewHistory(
   return { kind: 'admitted', fog };
 }
 
-/**
- * Register `render-history-admission` (RenderQueue, after
- * `render-ssr-admission`): each staged view admits its volumetric fog history
- * from committed state and stores a frame-stamped outcome. Failures are stored.
- */
 export function registerHistoryAdmissionSystem(world: World): void {
-  const systemToken1 = defineSystem({
-    sets: [RenderHistoryAdmissionOrder],
-    commands: 'none',
+  registerViewOutcomeSystem<ViewHistoryAdmissionOutcome, 'ViewHistoryAdmission'>(world, {
+    schedule: RenderQueue,
     name: RENDER_HISTORY_ADMISSION_SYSTEM,
+    set: RenderHistoryAdmissionOrder,
     after: [RenderSsrAdmissionOrder],
-    queries: [{ read: [ViewRecorder, ViewPassPlans], optional: [ViewHistoryAdmission] }],
-    fn: (world, [views]) => {
-      const frame = renderSubmission(world).frame;
-      const first: { entity: EntityHandle; state: ViewHistoryAdmissionState }[] = [];
-
-      views.forEach((row) => {
-        const entity = row.entity;
-
-        const input = world
-          .resolveUniqueRef<ViewPassPlanQueue>(
-            requireViewField(world, entity, ViewPassPlans, 'state'),
-          )
-          .unwrap().staged;
-        if (input === undefined) return;
-        const stored = readViewField(world, entity, ViewHistoryAdmission, 'state');
-        const previous =
-          stored === undefined
-            ? undefined
-            : world.resolveUniqueRef<ViewHistoryAdmissionState>(stored).unwrap();
-        if (previous?.frame === frame) return;
-        const { frameState, internals } = ownerOf(
-          world,
-          requireViewField(world, entity, ViewRecorder, 'state'),
-        );
-        const outcome = admitViewHistory(world, entity, frameState, internals, input);
-        if (previous === undefined) {
-          first.push({ entity: entity, state: { frame, outcome } });
-          return;
-        }
-        previous.frame = frame;
-        previous.outcome = outcome;
-      });
-      // A view's first admission attaches its component after the iteration.
-      for (const { entity, state } of first)
-        world
-          .addComponent(entity, {
-            component: ViewHistoryAdmission,
-            data: { state: world.allocUniqueRef('ViewHistoryAdmission', state) },
-          })
-          .unwrap();
+    read: [ViewRecorder, ViewPassPlans],
+    component: ViewHistoryAdmission,
+    frameOf: (w) => renderSubmission(w).frame,
+    skipCurrent: true,
+    evaluate: (w, entity) => {
+      const input = requireViewState<ViewPassPlanQueue>(w, entity, ViewPassPlans).staged;
+      if (input === undefined) return SKIP_VIEW_OUTCOME;
+      const { frameState, internals } = requireViewOwner(w, entity);
+      return admitViewHistory(w, entity, frameState, internals, input);
     },
   });
-  world.addSystem(RenderQueue, systemToken1).unwrap();
 }

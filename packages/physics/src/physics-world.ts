@@ -49,9 +49,13 @@ import type {
   PairIsolationInput,
   PairIsolationLease,
 } from './pair-isolation.js';
-import type { PhysicsQueryFailure, ShapeSweepResult } from './shape-query.js';
-import type { ShapeSweepQuery } from './shape-sweep.js';
-import type { SphereSweepQuery, SphereSweepResult } from './sphere-sweep.js';
+import type {
+  PhysicsQueryFailure,
+  ShapeSweepQuery,
+  ShapeSweepResult,
+  SphereSweepQuery,
+  SphereSweepResult,
+} from './shape-query.js';
 
 /**
  * Raycast hit result — returned by `PhysicsWorld.raycast()`.

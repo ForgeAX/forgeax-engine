@@ -316,6 +316,10 @@ export function createCameraViews(
     primary: primaryOwner,
     recorders,
   });
+  const collectFieldPreparation = (owner: ViewSettlementOwner, pending: Promise<unknown>[]) => {
+    const completion = owner.frameState.irradianceField?.pendingCompletion();
+    if (completion !== undefined) pending.push(completion);
+  };
   /** Composed display views replace the primary display recording. */
   const active = (): boolean => views.displayCount > 0;
   /** The owners whose recordings produce this frame: composed views, else the primary and captures. */
@@ -323,6 +327,12 @@ export function createCameraViews(
     active()
       ? recorders().map((view) => view.owner)
       : [primaryOwner, ...captureRecorders().map((view) => view.owner)];
+  const allOwners = (): readonly ViewSettlementOwner[] => [
+    primaryOwner,
+    ...recorders().map((view) => view.owner),
+  ];
+  const displayOwner = (): ViewSettlementOwner =>
+    active() ? (findDisplayRecorder()?.owner ?? primaryOwner) : primaryOwner;
   const demandReader =
     (owner: ViewSettlementOwner): CandidatePipelineDemandReader =>
     (input, materials) => {
@@ -444,7 +454,7 @@ export function createCameraViews(
           ];
     },
     get currentOwner(): ViewSettlementOwner {
-      return active() ? (findDisplayRecorder()?.owner ?? primaryOwner) : primaryOwner;
+      return displayOwner();
     },
     /** Held views retain the revision of their last accepted scene, never a newly compiled candidate. */
     get configurationRevision(): number | undefined {
@@ -470,11 +480,9 @@ export function createCameraViews(
         capture.views.every((row) => isLodObservationViewCurrent(capture, row))
       );
     },
-    isLodObservationViewCurrent(
-      capture: LodObservationCapture,
-      row: LodObservationViewCapture,
-    ): boolean {
-      return isLodObservationViewCurrent(capture, row);
+    isLodObservationViewCurrent,
+    collectFieldPreparations(pending: Promise<unknown>[]) {
+      for (const view of owners()) collectFieldPreparation(view, pending);
     },
     get perFramePassNames(): readonly string[] {
       return internals.submittedPassNames ?? [];
@@ -487,39 +495,36 @@ export function createCameraViews(
       return undefined;
     },
     configureStandard(config: RenderPipelineAsset['config']) {
-      for (const owner of [primaryOwner, ...recorders().map((view) => view.owner)])
-        configureViewStandard(owner, config);
+      for (const owner of allOwners()) configureViewStandard(owner, config);
     },
     setGtaoExecutionOverride(override: 'fragment' | 'compute' | undefined) {
-      for (const owner of [primaryOwner, ...recorders().map((view) => view.owner)])
-        owner.frameState.gtaoExecutionOverride = override;
+      for (const owner of allOwners()) owner.frameState.gtaoExecutionOverride = override;
     },
     armGtaoCandidatePreparationFailureForConformance() {
-      const owner = active() ? (findDisplayRecorder()?.owner ?? primaryOwner) : primaryOwner;
+      const owner = displayOwner();
       owner.frameState.gtaoCandidatePreparationFailureGeneration = recordContext(
         owner.internals,
       ).deviceScope.generation;
     },
     setClusterWorkObservationForConformance(enabled: boolean) {
-      for (const owner of [primaryOwner, ...recorders().map((view) => view.owner)])
+      for (const owner of allOwners())
         owner.frameState.standardClusterWorkConformance = enabled ? { enabled: true } : undefined;
     },
     clusterWorkObservationForConformance() {
-      const owner = active() ? (findDisplayRecorder()?.owner ?? primaryOwner) : primaryOwner;
+      const owner = displayOwner();
       const state = owner.frameState.standardClusterWorkConformance;
       return state === undefined
         ? undefined
         : readClusterWorkObservation(state, recordContext(owner.internals).deviceScope.generation);
     },
     clusterWorkFrameTraceForConformance() {
-      const owner = active() ? (findDisplayRecorder()?.owner ?? primaryOwner) : primaryOwner;
-      return readClusterWorkFrameTrace(owner.frameState.standardClusterWorkConformance);
+      return readClusterWorkFrameTrace(displayOwner().frameState.standardClusterWorkConformance);
     },
     recordClusterWorkReceiptForConformance(
       input: Parameters<typeof recordClusterWorkFrameReceiptForConformance>[1],
     ) {
       let recorded = false;
-      for (const owner of [primaryOwner, ...recorders().map((view) => view.owner)]) {
+      for (const owner of allOwners()) {
         if (
           readClusterWorkFrameTrace(owner.frameState.standardClusterWorkConformance)
             ?.observationFrameId !== input.observationFrameId
@@ -534,22 +539,21 @@ export function createCameraViews(
       return recorded;
     },
     setFeatureGraphTraceForConformance(identity: string | undefined) {
-      for (const owner of [primaryOwner, ...recorders().map((view) => view.owner)]) {
+      for (const owner of allOwners()) {
         const context = recordContext(owner.internals);
         if (identity === undefined) delete context.featureGraphConformanceTrace;
         else context.featureGraphConformanceTrace = createFeatureGraphConformanceTrace(identity);
       }
     },
     featureGraphTraceForConformance() {
-      const owner = active() ? (findDisplayRecorder()?.owner ?? primaryOwner) : primaryOwner;
       return readFeatureGraphConformanceTrace(
-        recordContext(owner.internals).featureGraphConformanceTrace,
+        recordContext(displayOwner().internals).featureGraphConformanceTrace,
       );
     },
     cancelGraphTargetCapture(
       request: import('../record/frame-snapshot').GraphTargetCaptureRequest,
     ) {
-      for (const owner of [primaryOwner, ...recorders().map((view) => view.owner)])
+      for (const owner of allOwners())
         if (owner.frameState.graphTargetCapture === request)
           owner.frameState.graphTargetCapture = undefined;
     },

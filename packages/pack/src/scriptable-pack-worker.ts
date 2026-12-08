@@ -6,6 +6,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parentPort } from 'node:worker_threads';
 import ts from 'typescript';
 import type { PackAuthoringError } from './pack-authoring.js';
+import {
+  isDynamicImportCall,
+  literalImportSpecifier,
+  parseSourceAst,
+  staticModuleSpecifier,
+  transformSourceAst,
+  walkSourceAst,
+} from './pack-authoring-literals.js';
 import { validatePluginAssetSource } from './plugin-asset.js';
 import { type CapturedJsonInputs, capturedJsonModule } from './scriptable-pack-json-input.js';
 import {
@@ -175,28 +183,9 @@ function resolvedModuleSpecifier(
     const id = createHash('sha256').update(target).digest('hex').slice(0, 20);
     return `./${DEFERRED_IMPORT_MODULE}?import=${id}${loadId === undefined ? '' : `&load=${loadId}`}`;
   }
-  if (sources.has(target)) {
+  if (sources.has(target))
     return `./${outputName(target)}${loadId === undefined ? '' : `?load=${loadId}`}`;
-  }
   return pathToFileURL(target).href;
-}
-
-function literalImportSpecifier(node: ts.Node): string | undefined {
-  if (
-    (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
-    node.moduleSpecifier !== undefined &&
-    ts.isStringLiteral(node.moduleSpecifier)
-  )
-    return node.moduleSpecifier.text;
-  if (
-    ts.isCallExpression(node) &&
-    node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-    node.arguments.length === 1 &&
-    node.arguments[0] !== undefined &&
-    ts.isStringLiteral(node.arguments[0])
-  )
-    return node.arguments[0].text;
-  return undefined;
 }
 
 /** Admit serialized transpile entries before the compiler looks up derived text. */
@@ -269,47 +258,42 @@ function compileModuleClosure(
     const source = capturedSources?.[path] ?? readFileSync(path, 'utf8');
     const resolvedImports = new Map<string, string>();
     const collectRuntimeImports = (sourceFile: ts.SourceFile): ts.SourceFile => {
-      const visit = (node: ts.Node): void => {
-        const dynamic =
-          ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword;
-        const specifier = literalImportSpecifier(node);
-        if (specifier !== undefined) {
-          const resolved = specifier.startsWith('.')
-            ? resolveRelativeImport(path, specifier)
-            : resolveBareImport(path, specifier);
-          // Node builtins are valid native specifiers. Every other surviving
-          // import must resolve from its authored importer before relocation.
-          if (resolved === undefined && !isBuiltin(specifier)) {
-            throw {
-              code: 'pack-module-not-found',
-              expected: 'a runtime module resolvable from the original Pack source',
-              hint: 'Correct the import relative to detail.sourcePath, or install the named package in the project, then rebuild.',
-              detail: { sourcePath: path, specifier },
-            } satisfies PackAuthoringError;
-          }
-          const target =
-            resolved === undefined
-              ? undefined
-              : /\?(?:raw|bytes)$/.test(specifier)
-                ? `${resolved}${specifier.slice(specifier.lastIndexOf('?'))}`
-                : resolved;
-          const local =
-            target !== undefined &&
-            (specifier.startsWith('.') || /\.(?:ts|tsx|mts|cts)$/.test(target));
-          if (target !== undefined && staticOnly && dynamic && local) {
-            // Definition metadata cannot depend on a module that is only
-            // imported on demand; its stub reports any attempt to use it. A
-            // static import of the same specifier keeps the compiled module.
-            if (!resolvedImports.has(specifier))
-              resolvedImports.set(specifier, DEFERRED_IMPORT_PREFIX + target);
-          } else if (target !== undefined) {
-            resolvedImports.set(specifier, target);
-            if (local) pending.push(target);
-          }
+      walkSourceAst(sourceFile, (node) => {
+        const parsed = literalImportSpecifier(node);
+        if (parsed === undefined) return;
+        const { specifier, dynamic } = parsed;
+        const resolved = specifier.startsWith('.')
+          ? resolveRelativeImport(path, specifier)
+          : resolveBareImport(path, specifier);
+        // Node builtins are valid native specifiers. Every other surviving
+        // import must resolve from its authored importer before relocation.
+        if (resolved === undefined && !isBuiltin(specifier))
+          throw {
+            code: 'pack-module-not-found',
+            expected: 'a runtime module resolvable from the original Pack source',
+            hint: 'Correct the import relative to detail.sourcePath, or install the named package in the project, then rebuild.',
+            detail: { sourcePath: path, specifier },
+          } satisfies PackAuthoringError;
+        const target =
+          resolved === undefined
+            ? undefined
+            : /\?(?:raw|bytes)$/.test(specifier)
+              ? `${resolved}${specifier.slice(specifier.lastIndexOf('?'))}`
+              : resolved;
+        const local =
+          target !== undefined &&
+          (specifier.startsWith('.') || /\.(?:ts|tsx|mts|cts)$/.test(target));
+        if (target !== undefined && staticOnly && dynamic && local) {
+          // Definition metadata cannot depend on a module that is only
+          // imported on demand; its stub reports any attempt to use it. A
+          // static import of the same specifier keeps the compiled module.
+          if (!resolvedImports.has(specifier))
+            resolvedImports.set(specifier, DEFERRED_IMPORT_PREFIX + target);
+        } else if (target !== undefined) {
+          resolvedImports.set(specifier, target);
+          if (local) pending.push(target);
         }
-        ts.forEachChild(node, visit);
-      };
-      visit(sourceFile);
+      });
       return sourceFile;
     };
     // Collect surviving dependencies after type erasure. Captured author
@@ -344,7 +328,7 @@ function compileModuleClosure(
       transpiled.diagnostics?.filter(
         (diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error,
       ) ?? [];
-    if (errors.length > 0) {
+    if (errors.length > 0)
       throw new Error(
         `ScriptablePack TypeScript transpile failed for ${path}: ${errors
           .map((diagnostic) => {
@@ -357,17 +341,13 @@ function compileModuleClosure(
           })
           .join('; ')}`,
       );
-    }
     // Only derived text is reusable. Resolve every surviving import again in this load.
     if (hit)
       collectRuntimeImports(
-        ts.createSourceFile(
-          path,
-          transpiled.outputText,
-          ts.ScriptTarget.ES2022,
-          true,
-          ts.ScriptKind.JS,
-        ),
+        parseSourceAst(path, transpiled.outputText, {
+          target: ts.ScriptTarget.ES2022,
+          scriptKind: ts.ScriptKind.JS,
+        }),
       );
     if (transpileRecipeDigest !== undefined && capturedSources?.[path] !== undefined)
       completedTranspiles.push(
@@ -393,12 +373,12 @@ function compileModuleClosure(
     }
     const rewriteRuntimeImports: ts.TransformerFactory<ts.SourceFile> = (context) => {
       const visit: ts.Visitor = (node) => {
+        const staticSpec = staticModuleSpecifier(node);
         if (
-          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
-          node.moduleSpecifier !== undefined &&
-          ts.isStringLiteral(node.moduleSpecifier)
+          staticSpec !== undefined &&
+          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
         ) {
-          const target = replacements.get(node.moduleSpecifier.text);
+          const target = replacements.get(staticSpec);
           if (target !== undefined) {
             const rewrittenSpecifier = ts.factory.createStringLiteral(
               resolvedModuleSpecifier(target, sources, loadId),
@@ -442,34 +422,34 @@ function compileModuleClosure(
           }
         }
         if (
-          ts.isCallExpression(node) &&
-          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          isDynamicImportCall(node) &&
           node.arguments.length === 1 &&
           node.arguments[0] !== undefined &&
           ts.isStringLiteral(node.arguments[0])
         ) {
           const target = replacements.get(node.arguments[0].text);
-          if (target !== undefined) {
+          if (target !== undefined)
             return ts.factory.updateCallExpression(node, node.expression, node.typeArguments, [
               ts.factory.createStringLiteral(resolvedModuleSpecifier(target, sources, loadId)),
             ]);
-          }
         }
         return ts.visitEachChild(node, visit, context);
       };
       return (sourceFile) => ts.visitNode(sourceFile, visit) as ts.SourceFile;
     };
-    const transformed = ts.transform(
-      ts.createSourceFile(path, source, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS),
-      [rewriteRuntimeImports],
+    const file = parseSourceAst(path, source, {
+      target: ts.ScriptTarget.ES2022,
+      scriptKind: ts.ScriptKind.JS,
+    });
+    writeFileSync(
+      join(outputRoot, outputName(path)),
+      transformSourceAst(
+        file,
+        rewriteRuntimeImports,
+        printer,
+        `ScriptablePack rewrite failed for ${path}`,
+      ),
     );
-    try {
-      const rewritten = transformed.transformed[0];
-      if (rewritten === undefined) throw new Error(`ScriptablePack rewrite failed for ${path}`);
-      writeFileSync(join(outputRoot, outputName(path)), printer.printFile(rewritten));
-    } finally {
-      transformed.dispose();
-    }
   }
   return join(outputRoot, outputName(resolve(entryPath)));
 }

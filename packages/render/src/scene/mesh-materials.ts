@@ -78,13 +78,6 @@ export interface EffectiveMeshMaterials {
 }
 
 const EMPTY_COLUMN: readonly never[] = Object.freeze([]);
-
-/** A new immutable column needs its accepted prefix only on the first differing slot. */
-function copyBindingPrefix<T>(fixed: readonly T[], count: number, end: number): T[] {
-  const next = new Array<T>(count);
-  for (let index = 0; index < end; index++) next[index] = fixed[index] as T;
-  return next;
-}
 export type MeshMaterialGeometry = MaterialCookRasterContext['geometry'];
 export type MeshMaterialResolver = (
   handle: number,
@@ -230,21 +223,11 @@ function writeBindingValue<T>(
 ): T[] | undefined {
   if (output === undefined) {
     if (fixed[index] === value) return undefined;
-    output = copyBindingPrefix(fixed, count, index);
+    output = new Array<T>(count);
+    for (let i = 0; i < index; i++) output[i] = fixed[i] as T;
   }
   output[index] = value;
   return output;
-}
-
-function bindingSource(
-  mesh: MeshGeometry,
-  override: MaterialResource | undefined,
-  index: number,
-): MeshMaterialBindingSource {
-  if (override !== undefined) return 'renderer-override';
-  return mesh.materialSlots[index]?.defaultMaterial === undefined
-    ? 'engine-default'
-    : 'mesh-default';
 }
 
 function buildMeshMaterials(
@@ -277,13 +260,13 @@ function buildMeshMaterials(
       }
     }
     materials = writeBindingValue(fixedMaterials, materials, count, index, material);
-    sources = writeBindingValue(
-      fixedSources,
-      sources,
-      count,
-      index,
-      bindingSource(mesh, override, index),
-    );
+    const source: MeshMaterialBindingSource =
+      override !== undefined
+        ? 'renderer-override'
+        : mesh.materialSlots[index]?.defaultMaterial === undefined
+          ? 'engine-default'
+          : 'mesh-default';
+    sources = writeBindingValue(fixedSources, sources, count, index, source);
   }
   // Membership-only queries still resolve the current source, but an unchanged
   // binding must retain the draw/GPU projection identity shared by its instances.

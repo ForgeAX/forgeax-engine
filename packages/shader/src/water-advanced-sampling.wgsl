@@ -19,15 +19,23 @@ fn shallowResidualHeight(heightM: f32, row: i32, bodyReferenceM: f32) -> f32 {
   return heightM-select(bodyReferenceM,settings.w,settings.z>0.5);
 }
 fn shallowInside(uv: vec2<f32>) -> bool { return all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)); }
-fn shallowCompositionWeight(uv: vec2<f32>) -> f32 {
-#if WATER_SHALLOW_ADDITIVE == true
+// Return the patch weight and its derivative in lattice-cell coordinates.
+fn shallowEdgeBlend(uv: vec2<f32>) -> vec3<f32> {
   let dimensions = vec2<f32>(textureDimensions(waterShallowGridTexture)) * vec2<f32>(1.0, 0.5);
   let edgeCells = min(uv, vec2<f32>(1.0) - uv) * dimensions;
-  return smoothstep(0.0, 4.0, min(edgeCells.x, edgeCells.y));
+  let t = clamp(edgeCells / 4.0, vec2<f32>(0.0), vec2<f32>(1.0));
+  let weight = t * t * (3.0 - 2.0 * t);
+  let direction = select(vec2<f32>(1.0), vec2<f32>(-1.0), uv > vec2<f32>(0.5));
+  let derivative = direction * (1.5 * t * (1.0 - t));
+#if WATER_SHALLOW_ADDITIVE == true
+  return select(vec3<f32>(weight.y, 0.0, derivative.y),
+    vec3<f32>(weight.x, derivative.x, 0.0), edgeCells.x <= edgeCells.y);
 #else
-  return 1.0;
+  // The separable window keeps the replacement seam differentiable at corners.
+  return vec3<f32>(weight.x * weight.y, derivative * weight.yx);
 #endif
 }
+fn shallowCompositionWeight(uv: vec2<f32>) -> f32 { return shallowEdgeBlend(uv).x; }
 fn shallowSampleCells(source: texture_2d<f32>, uv: vec2<f32>, dimensions: vec2<i32>, offset: vec2<i32>) -> vec4<f32> {
   let pixel = uv * vec2<f32>(dimensions) - 0.5;
   let low = vec2<i32>(floor(pixel)); let fraction = fract(pixel);
@@ -59,15 +67,16 @@ fn shallowComposeNormal(uv: vec2<f32>, row: i32, residualM: f32, baseNormal: vec
   let dimensions=vec2<f32>(textureDimensions(waterShallowGridTexture))*vec2<f32>(1.0,0.5);
   let mapping=textureLoad(waterShallowMappingTexture,vec2<i32>(0,row),0);
   let settings=textureLoad(waterShallowMappingTexture,vec2<i32>(1,row),0);
-  let edgeCells=min(uv,vec2<f32>(1.0)-uv)*dimensions;
-  let t=clamp(min(edgeCells.x,edgeCells.y)/4.0,0.0,1.0);
-  let weight=t*t*(3.0-2.0*t);
-  let direction=select(vec2<f32>(1.0),vec2<f32>(-1.0),uv>vec2<f32>(0.5));
-  let gradient=select(vec2<f32>(0.0,direction.y*dimensions.y/max(mapping.w,0.000001)),
-    vec2<f32>(direction.x*dimensions.x/max(mapping.z,0.000001),0.0),edgeCells.x<=edgeCells.y);
-  let weightGradient=shallowRotate(gradient,settings.x)*(6.0*t*(1.0-t)/4.0);
+  let blend = shallowEdgeBlend(uv);
+  let weightGradient = shallowRotate(blend.yz * dimensions / max(mapping.zw, vec2<f32>(0.000001)), settings.x);
   let localNormal=shallowSampleNormal(uv,row);
-  let slope=baseNormal.xz/max(baseNormal.y,0.0001)+localNormal.xz/max(localNormal.y,0.0001)*weight-residualM*weightGradient;
+  let baseSlope = baseNormal.xz / max(baseNormal.y, 0.0001);
+  let localSlope = localNormal.xz / max(localNormal.y, 0.0001);
+#if WATER_SHALLOW_ADDITIVE == true
+  let slope = baseSlope + localSlope * blend.x - residualM * weightGradient;
+#else
+  let slope = mix(baseSlope, localSlope, blend.x) - residualM * weightGradient;
+#endif
   return normalize(vec3<f32>(slope.x,1.0,slope.y));
 }
 fn shallowFoam(uv: vec2<f32>) -> f32 {

@@ -9,9 +9,13 @@ import type {
   BlasDescriptor,
   Buffer,
   BufferDescriptor,
+  CommandBuffer,
   CommandEncoderDescriptor,
   ComputePipeline,
   ComputePipelineDescriptor,
+  ExternalTexture,
+  ExternalTextureDescriptor,
+  ExternalTextureSource,
   PipelineLayoutDescriptor,
   PipelineLibrary,
   QuerySet,
@@ -20,6 +24,8 @@ import type {
   RenderPipelineDescriptor,
   RhiCommandEncoder,
   RhiDevice,
+  RhiQueue,
+  RhiRenderPipelineOps,
   SamplerDescriptor,
   Texture,
   TextureDescriptor,
@@ -27,31 +33,179 @@ import type {
   Tlas,
   TlasDescriptor,
 } from '@forgeax/engine-rhi';
-import { RhiError } from '@forgeax/engine-rhi';
+import { bufferWriteRange, RhiError, textureCopyOrigin } from '@forgeax/engine-rhi';
 import { err as makeErr, ok as makeOk, type Result } from '@forgeax/engine-types';
-import type { HandleId, RhiBindResourceKind, RhiCallEvent } from '../types';
+import { projectTextureExtent, textureBlockLayout } from '../texel-layout';
+import type {
+  HandleId,
+  RhiBindResourceKind,
+  RhiCallEvent,
+  RhiCallEventWriteTexture,
+} from '../types';
 
 import type { RecorderDevice, RecorderInternal } from './core';
 import {
   allocHandleId,
   ensureTextureCreateEvent,
   getHandleId,
+  invalidateTinyTextureShadow,
   isDepthOrStencilFormat,
   promoteBufferUsage,
   pushEvent,
   registerHandle,
   shouldRecord,
+  storeOwnedBlob,
   TEXTURE_USAGE_BINDING,
   TEXTURE_USAGE_COPY_DST,
   TEXTURE_USAGE_COPY_SRC,
 } from './core';
 import { createCommandEncoderProxy, observeIdleResourceMutations } from './encoder';
-import { recordImportExternalTexture, recordImportTexture } from './external-texture';
 import { createRenderBundleProxy } from './pass';
-import { wrapPipeline } from './pipeline';
-import { createQueueProxy } from './queue';
 
 const UNKNOWN_EXTERNAL = 'externalTexture:unknown' as HandleId;
+const RGBA8_BYTES = 4;
+
+async function recordImportTexture(
+  s: RecorderInternal,
+  realDevice: RhiDevice,
+  texture: GPUTexture,
+): Promise<Result<Texture, RhiError>> {
+  const res = await realDevice.importTexture(texture);
+  if (!res.ok) return res;
+  const size = {
+    width: texture.width,
+    height: texture.height,
+    depthOrArrayLayers: texture.depthOrArrayLayers,
+  };
+  const event: RhiCallEvent = {
+    kind: 'createTexture',
+    handleId: '' as HandleId,
+    desc: {
+      ...(texture.label === '' ? {} : { label: texture.label }),
+      size,
+      mipLevelCount: texture.mipLevelCount,
+      sampleCount: texture.sampleCount,
+      dimension: texture.dimension,
+      format: texture.format,
+      usage: texture.usage | TEXTURE_USAGE_COPY_SRC | TEXTURE_USAGE_COPY_DST,
+    },
+  };
+  const resource = res.value as object;
+  const handleId = registerHandle(s, resource, 'texture', event);
+  if ((texture.usage & TEXTURE_USAGE_COPY_SRC) !== 0) {
+    s.descriptorTable.set(handleId, {
+      kind: 'texture',
+      size,
+      format: texture.format,
+      mipLevelCount: texture.mipLevelCount,
+      usage: texture.usage,
+      resource,
+    });
+  }
+  pushEvent(s, event);
+  return res;
+}
+
+function readExternalPixels(
+  source: ExternalTextureSource,
+): { width: number; height: number; pixels: Uint8ClampedArray } | undefined {
+  const { width, height } =
+    typeof VideoFrame !== 'undefined' && source instanceof VideoFrame
+      ? { width: source.displayWidth, height: source.displayHeight }
+      : {
+          width: (source as HTMLVideoElement).videoWidth,
+          height: (source as HTMLVideoElement).videoHeight,
+        };
+  if (typeof OffscreenCanvas === 'undefined' || width === 0 || height === 0) return undefined;
+  const ctx = new OffscreenCanvas(width, height).getContext('2d');
+  if (ctx === null) return undefined;
+  ctx.drawImage(source as CanvasImageSource, 0, 0, width, height);
+  return { width, height, pixels: ctx.getImageData(0, 0, width, height).data };
+}
+
+function recordImportExternalTexture(
+  s: RecorderInternal,
+  realDevice: RhiDevice,
+  proxy: RhiDevice,
+  queue: RhiQueue,
+  desc: ExternalTextureDescriptor,
+): Result<ExternalTexture, RhiError> {
+  const res = realDevice.importExternalTexture(desc);
+  if (!res.ok || !shouldRecord(s)) return res;
+  const frame = readExternalPixels(desc.source);
+  if (frame === undefined) return res;
+  const { width, height, pixels } = frame;
+  const tex = proxy.createTexture({
+    label: `rhi-debug:external-snapshot:${desc.label ?? 'video'}`,
+    size: { width, height },
+    format: 'rgba8unorm',
+    usage: 0x04,
+  });
+  if (!tex.ok) return res;
+  queue.writeTexture(
+    { texture: tex.value },
+    pixels,
+    { bytesPerRow: width * RGBA8_BYTES, rowsPerImage: height },
+    { width, height },
+  );
+  const view = proxy.createTextureView(tex.value, {});
+  if (!view.ok) {
+    proxy.destroyTexture(tex.value);
+    return res;
+  }
+  const viewId = s.textureViewHandleMap.get(view.value);
+  if (viewId !== undefined) {
+    s.handleMap.set(res.value as object, { handleId: viewId });
+    const pending = s.pendingExternalBindings.get(res.value as object);
+    s.pendingExternalBindings.delete(res.value as object);
+    for (const { event, index } of pending ?? []) {
+      if (event.kind !== 'createBindGroup') continue;
+      (event.resourceHandleIds as HandleId[])[index] = viewId;
+      const entry = event.entries[index];
+      if (entry !== undefined) (entry as { resourceKind: string }).resourceKind = 'textureView';
+      if (s.bootstrapCreates.get(event.handleId) === event)
+        s.bootstrapCreates.set(event.handleId, event);
+      if (!s.events.includes(event)) pushEvent(s, event);
+    }
+  }
+  s.frameEndReleases.push(() => {
+    proxy.destroyTexture(tex.value);
+  });
+  return res;
+}
+
+function wrapPipeline<T extends RenderPipeline | ComputePipeline>(
+  state: RecorderInternal,
+  pipeline: T,
+  pipelineHandleId: HandleId,
+): T {
+  // Preserve native pipeline identity: renderer-owned command paths may pass
+  // the opaque handle directly to WebGPU, which rejects a JavaScript Proxy.
+  const operation = (pipeline as T & Partial<RhiRenderPipelineOps>).getBindGroupLayout;
+  if (operation === undefined) return pipeline;
+  const getLayout = operation.bind(pipeline);
+  Object.defineProperty(pipeline, 'getBindGroupLayout', {
+    configurable: true,
+    value: (index: number) => {
+      const layout = getLayout(index);
+      const event = {
+        kind: 'getBindGroupLayout' as const,
+        handleId: '' as HandleId,
+        pipelineHandleId,
+        index,
+      };
+      registerHandle(state, layout, 'bindGroupLayout', event);
+      pushEvent(state, event);
+      return layout;
+    },
+  });
+  return pipeline;
+}
+
+function stripStageModule<T extends { module: unknown; constants?: unknown }>(stage: T) {
+  const { module: _module, constants, ...fields } = stage;
+  return constants === undefined ? fields : { ...fields, constants };
+}
 
 export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): RhiDevice {
   const proxiedQueue = createQueueProxy(s, realDevice.queue);
@@ -61,81 +215,74 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
   const selectRender = pipelineLibrary?.selectRender?.bind(pipelineLibrary);
   const selectCompute = pipelineLibrary?.selectCompute?.bind(pipelineLibrary);
 
+  const layoutHandleId = (layout: RenderPipelineDescriptor['layout']): HandleId =>
+    typeof layout === 'string' ? 'layout:auto' : getHandleId(s, layout as object, 'pipelineLayout');
+
+  const recordCreated = <T extends object>(
+    res: Result<T, RhiError>,
+    prefix: Parameters<typeof registerHandle>[2],
+    event: RhiCallEvent,
+  ): Result<T, RhiError> => {
+    if (!res.ok) return res;
+    registerHandle(s, res.value, prefix, event);
+    pushEvent(s, event);
+    return res;
+  };
+
+  const recordDestroyed = <T extends object>(
+    resource: T,
+    destroy: () => Result<void, RhiError>,
+    kind: 'destroyBuffer' | 'destroyTexture' | 'destroyQuerySet' | 'destroyBlas' | 'destroyTlas',
+    onRetire?: (hId: HandleId) => void,
+  ): Result<void, RhiError> => {
+    const hId = s.handleMap.get(resource)?.handleId;
+    const res = destroy();
+    if (res.ok && hId !== undefined) {
+      onRetire?.(hId);
+      pushEvent(s, { kind, handleId: hId });
+      s.bootstrapCreates.retire(hId);
+    }
+    return res;
+  };
+
   const captureRenderPipeline = (
     desc: RenderPipelineDescriptor,
   ): Extract<RhiCallEvent, { kind: 'createRenderPipeline' }> => {
-    let layoutId: HandleId;
-    if (typeof desc.layout === 'string') {
-      layoutId = 'layout:auto';
-    } else {
-      layoutId = getHandleId(s, desc.layout as object, 'pipelineLayout');
-    }
-    let vertexShaderModuleHandleId: HandleId | undefined;
-    if (desc.vertex !== undefined) {
-      vertexShaderModuleHandleId = getHandleId(s, desc.vertex.module as object, 'shaderModule');
-    }
-    let fragmentShaderModuleHandleId: HandleId | undefined;
-    if (desc.fragment !== undefined) {
-      fragmentShaderModuleHandleId = getHandleId(s, desc.fragment.module as object, 'shaderModule');
-    }
-    const { module: _vertexModule, constants: vertexConstants, ...vertexFields } = desc.vertex;
-    const recordedVertex =
-      vertexConstants === undefined
-        ? vertexFields
-        : { ...vertexFields, constants: vertexConstants };
-    const recordedFragment =
-      desc.fragment === undefined
-        ? undefined
-        : (() => {
-            const {
-              module: _fragmentModule,
-              constants: fragmentConstants,
-              ...fragmentFields
-            } = desc.fragment;
-            return fragmentConstants === undefined
-              ? fragmentFields
-              : { ...fragmentFields, constants: fragmentConstants };
-          })();
     const event: Extract<RhiCallEvent, { kind: 'createRenderPipeline' }> = {
       kind: 'createRenderPipeline',
       handleId: '' as HandleId,
       desc: {
         ...(desc.label === undefined ? {} : { label: desc.label }),
-        vertex: recordedVertex,
+        vertex: stripStageModule(desc.vertex),
         primitive: desc.primitive,
         depthStencil: desc.depthStencil,
         multisample: desc.multisample,
-        ...(recordedFragment === undefined ? {} : { fragment: recordedFragment }),
+        ...(desc.fragment === undefined ? {} : { fragment: stripStageModule(desc.fragment) }),
       },
-      layoutHandleId: layoutId,
-      vertexShaderModuleHandleId,
-      fragmentShaderModuleHandleId,
+      layoutHandleId: layoutHandleId(desc.layout),
+      vertexShaderModuleHandleId:
+        desc.vertex === undefined
+          ? undefined
+          : getHandleId(s, desc.vertex.module as object, 'shaderModule'),
+      fragmentShaderModuleHandleId:
+        desc.fragment === undefined
+          ? undefined
+          : getHandleId(s, desc.fragment.module as object, 'shaderModule'),
     };
     return { ...event, desc: structuredClone(event.desc) };
   };
   const captureComputePipeline = (
     desc: ComputePipelineDescriptor,
   ): Extract<RhiCallEvent, { kind: 'createComputePipeline' }> => {
-    let layoutId: HandleId;
-    if (typeof desc.layout === 'string') {
-      layoutId = 'layout:auto';
-    } else {
-      layoutId = getHandleId(s, desc.layout as object, 'pipelineLayout');
-    }
-    const computeShaderModuleHandleId = getHandleId(
-      s,
-      desc.compute.module as object,
-      'shaderModule',
-    );
-    const event: RhiCallEvent = {
+    const event: Extract<RhiCallEvent, { kind: 'createComputePipeline' }> = {
       kind: 'createComputePipeline',
       handleId: '' as HandleId,
       desc: {
         ...(desc.label === undefined ? {} : { label: desc.label }),
         compute: JSON.parse(JSON.stringify(desc.compute)),
       },
-      layoutHandleId: layoutId,
-      computeShaderModuleHandleId,
+      layoutHandleId: layoutHandleId(desc.layout),
+      computeShaderModuleHandleId: getHandleId(s, desc.compute.module as object, 'shaderModule'),
     };
     return { ...event, desc: structuredClone(event.desc) };
   };
@@ -155,6 +302,37 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
     pushEvent(s, event);
     return makeOk(wrapPipeline(s, pipeline, pipelineId));
   };
+
+  const wrapSelectResult = <T extends RenderPipeline | ComputePipeline>(
+    result: Result<T | undefined, RhiError> | Promise<Result<T | undefined, RhiError>>,
+    recordFn: (pipeline: T) => Result<T, RhiError>,
+  ) => {
+    const record = (value: Result<T | undefined, RhiError>) =>
+      !value.ok || value.value === undefined || s.handleMap.has(value.value as object)
+        ? value
+        : recordFn(value.value);
+    // forgeax-async-whitelist: dom-native - preserve selected native completion through capture.
+    return 'ok' in result ? record(result) : result.then(record);
+  };
+
+  const wrapAsyncPipeline =
+    <D, T extends RenderPipeline | ComputePipeline>(
+      create: (desc: D) => Result<T, RhiError> | Promise<Result<T, RhiError>>,
+      capture: (desc: D) => RhiCallEvent,
+      recordFn: (pipeline: T, event: never) => Result<T, RhiError>,
+    ) =>
+    (desc: D): Result<T, RhiError> | Promise<Result<T, RhiError>> => {
+      try {
+        const completion = create.call(realDevice, desc);
+        const event = capture(desc);
+        // forgeax-async-whitelist: dom-native - preserve backend pipeline completion through capture.
+        const record = (result: Result<T, RhiError>) =>
+          result.ok ? recordFn(result.value, event as never) : result;
+        return 'ok' in completion ? record(completion) : completion.then(record);
+      } catch (cause) {
+        return Promise.reject(cause);
+      }
+    };
 
   // Debug records the recipe selected by the fast path as well as native misses.
   // Materializing diagnostic events is confined to this opt-in recorder.
@@ -182,17 +360,10 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
             ...(selectRender === undefined
               ? {}
               : {
-                  selectRender: (state, dependencies, completed) => {
-                    const result = selectRender(state, dependencies, completed);
-                    const record = (value: Result<RenderPipeline | undefined, RhiError>) => {
-                      if (
-                        !value.ok ||
-                        value.value === undefined ||
-                        s.handleMap.has(value.value as object)
-                      )
-                        return value;
-                      return recordRenderPipeline(
-                        value.value,
+                  selectRender: (state, dependencies, completed) =>
+                    wrapSelectResult(selectRender(state, dependencies, completed), (pipeline) =>
+                      recordRenderPipeline(
+                        pipeline,
                         captureRenderPipeline({
                           ...state.value,
                           layout: dependencies.layout,
@@ -209,26 +380,16 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
                                 },
                               }),
                         } as RenderPipelineDescriptor),
-                      );
-                    };
-                    // forgeax-async-whitelist: dom-native - preserve selected native completion through capture.
-                    return 'ok' in result ? record(result) : result.then(record);
-                  },
+                      ),
+                    ),
                 }),
             ...(selectCompute === undefined
               ? {}
               : {
-                  selectCompute: (state, dependencies, completed) => {
-                    const result = selectCompute(state, dependencies, completed);
-                    const record = (value: Result<ComputePipeline | undefined, RhiError>) => {
-                      if (
-                        !value.ok ||
-                        value.value === undefined ||
-                        s.handleMap.has(value.value as object)
-                      )
-                        return value;
-                      return recordComputePipeline(
-                        value.value,
+                  selectCompute: (state, dependencies, completed) =>
+                    wrapSelectResult(selectCompute(state, dependencies, completed), (pipeline) =>
+                      recordComputePipeline(
+                        pipeline,
                         captureComputePipeline({
                           ...state.value,
                           layout: dependencies.layout,
@@ -237,11 +398,8 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
                             module: dependencies.compute,
                           },
                         } as ComputePipelineDescriptor),
-                      );
-                    };
-                    // forgeax-async-whitelist: dom-native - preserve selected native completion through capture.
-                    return 'ok' in result ? record(result) : result.then(record);
-                  },
+                      ),
+                    ),
                 }),
           };
 
@@ -255,6 +413,9 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
     ...(recordedLibrary === undefined ? {} : { pipelineLibrary: recordedLibrary }),
     _realDevice: realDevice,
 
+    get adapterInfo() {
+      return realDevice.adapterInfo;
+    },
     get caps() {
       return realDevice.caps;
     },
@@ -392,11 +553,10 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
       const textureError = ensureTextureCreateEvent(s, texture as object, srcId, desc.format);
       if (textureError !== undefined) {
         return makeErr(
-          new RhiError({
-            code: 'webgpu-runtime-error',
-            expected: 'texture-view creation to remain representable in the capture graph',
-            hint: textureError.hint,
-            detail: {
+          RhiError.runtimeFailure(
+            'texture-view creation to remain representable in the capture graph',
+            textureError.hint,
+            {
               error: {
                 code: textureError.code,
                 message:
@@ -404,7 +564,7 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
                 name: 'RhiDebugError',
               },
             },
-          }),
+          ),
         );
       }
       const viewId = registerHandle(s, res.value as object, 'textureView');
@@ -431,29 +591,19 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
     },
 
     createSampler(desc?: SamplerDescriptor | undefined) {
-      const res = realDevice.createSampler(desc);
-      if (!res.ok) return res;
-      const event: RhiCallEvent = {
+      return recordCreated(realDevice.createSampler(desc), 'sampler', {
         kind: 'createSampler',
         handleId: '' as HandleId,
         desc: desc as Partial<GPUSamplerDescriptor> | undefined,
-      };
-      registerHandle(s, res.value as object, 'sampler', event);
-      pushEvent(s, event);
-      return res;
+      });
     },
 
     createBindGroupLayout(desc: BindGroupLayoutDescriptor) {
-      const res = realDevice.createBindGroupLayout(desc);
-      if (!res.ok) return res;
-      const event: RhiCallEvent = {
+      return recordCreated(realDevice.createBindGroupLayout(desc), 'bindGroupLayout', {
         kind: 'createBindGroupLayout',
         handleId: '' as HandleId,
         desc: { label: desc.label, entries: desc.entries ?? [] },
-      };
-      registerHandle(s, res.value as object, 'bindGroupLayout', event);
-      pushEvent(s, event);
-      return res;
+      });
     },
 
     createBindGroup(desc: BindGroupDescriptor) {
@@ -470,39 +620,22 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
           bufferOffset?: number;
           bufferSize?: number;
         } = { binding: e.binding, resourceKind: r.kind };
-        switch (r.kind) {
-          case 'sampler':
-            resourceHandleIds.push(getHandleId(s, r.value as object, 'sampler'));
-            break;
-          case 'buffer': {
-            resourceHandleIds.push(getHandleId(s, r.value.buffer as object, 'buffer'));
-            // Capture the bound sub-range so a dynamic-offset slice (e.g. a
-            // 256 B view of a 256 KiB pool) replays as that slice, not the
-            // whole buffer.
-            const { offset, size } = r.value;
-            if (offset !== undefined) entry.bufferOffset = offset;
-            if (size !== undefined) entry.bufferSize = size;
-            break;
+        if (r.kind === 'buffer') {
+          resourceHandleIds.push(getHandleId(s, r.value.buffer as object, 'buffer'));
+          if (r.value.offset !== undefined) entry.bufferOffset = r.value.offset;
+          if (r.value.size !== undefined) entry.bufferSize = r.value.size;
+        } else if (r.kind === 'externalTexture') {
+          const viewId = s.handleMap.get(r.value as object)?.handleId;
+          if (viewId === undefined) {
+            resourceHandleIds.push(UNKNOWN_EXTERNAL);
+            unresolvedExternal.push({ key: r.value as object, index });
+          } else {
+            entry.resourceKind = 'textureView';
+            resourceHandleIds.push(viewId);
           }
-          case 'textureView':
-            resourceHandleIds.push(getHandleId(s, r.value as object, 'textureView'));
-            break;
-          case 'externalTexture': {
-            // A recorded external texture binds its upload view; an unknown
-            // one stays pending until its upload view is recorded.
-            const viewId = s.handleMap.get(r.value as object)?.handleId;
-            if (viewId === undefined) {
-              resourceHandleIds.push(UNKNOWN_EXTERNAL);
-              unresolvedExternal.push({ key: r.value as object, index });
-            } else {
-              entry.resourceKind = 'textureView';
-              resourceHandleIds.push(viewId);
-            }
-            break;
-          }
-          case 'accelerationStructure':
-            resourceHandleIds.push(getHandleId(s, r.value as object, 'tlas'));
-            break;
+        } else {
+          const prefix = r.kind === 'accelerationStructure' ? 'tlas' : r.kind;
+          resourceHandleIds.push(getHandleId(s, r.value as object, prefix));
         }
         return entry;
       });
@@ -526,42 +659,27 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
     createPipelineLayout(desc: PipelineLayoutDescriptor) {
       const res = realDevice.createPipelineLayout(desc);
       if (!res.ok) return res;
-      const bglIds = Array.from(desc.bindGroupLayouts).map((bgl) =>
-        getHandleId(s, bgl as object, 'bindGroupLayout'),
-      );
-      const event: RhiCallEvent = {
+      return recordCreated(res, 'pipelineLayout', {
         kind: 'createPipelineLayout',
         handleId: '' as HandleId,
-        bglHandleIds: bglIds,
-      };
-      registerHandle(s, res.value as object, 'pipelineLayout', event);
-      pushEvent(s, event);
-      return res;
+        bglHandleIds: Array.from(desc.bindGroupLayouts).map((bgl) =>
+          getHandleId(s, bgl as object, 'bindGroupLayout'),
+        ),
+      });
     },
 
     createRenderPipeline(desc: RenderPipelineDescriptor) {
       const res = realDevice.createRenderPipeline(desc);
-      if (!res.ok) return res;
-      return recordRenderPipeline(res.value, captureRenderPipeline(desc));
+      return res.ok ? recordRenderPipeline(res.value, captureRenderPipeline(desc)) : res;
     },
     ...(realDevice.createRenderPipelineAsync === undefined
       ? {}
       : {
-          createRenderPipelineAsync(desc: RenderPipelineDescriptor) {
-            try {
-              const create = realDevice.createRenderPipelineAsync;
-              if (create === undefined) return realDevice.createRenderPipeline(desc);
-              // Capture the native call's descriptor before its completion permits caller mutation.
-              const completion = create.call(realDevice, desc);
-              const event = captureRenderPipeline(desc);
-              // forgeax-async-whitelist: dom-native - preserve backend pipeline completion through capture.
-              const record = (result: Result<RenderPipeline, RhiError>) =>
-                result.ok ? recordRenderPipeline(result.value, event) : result;
-              return 'ok' in completion ? record(completion) : completion.then(record);
-            } catch (cause) {
-              return Promise.reject(cause);
-            }
-          },
+          createRenderPipelineAsync: wrapAsyncPipeline(
+            realDevice.createRenderPipelineAsync,
+            captureRenderPipeline,
+            recordRenderPipeline,
+          ),
         }),
 
     createComputePipeline(desc: ComputePipelineDescriptor) {
@@ -571,26 +689,15 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
     ...(realDevice.createComputePipelineAsync === undefined
       ? {}
       : {
-          createComputePipelineAsync(desc: ComputePipelineDescriptor) {
-            try {
-              const create = realDevice.createComputePipelineAsync;
-              if (create === undefined) return realDevice.createComputePipeline(desc);
-              const completion = create.call(realDevice, desc);
-              const event = captureComputePipeline(desc);
-              // forgeax-async-whitelist: dom-native - preserve native compute completion through capture.
-              const record = (result: Result<ComputePipeline, RhiError>) =>
-                result.ok ? recordComputePipeline(result.value, event) : result;
-              return 'ok' in completion ? record(completion) : completion.then(record);
-            } catch (cause) {
-              return Promise.reject(cause);
-            }
-          },
+          createComputePipelineAsync: wrapAsyncPipeline(
+            realDevice.createComputePipelineAsync,
+            captureComputePipeline,
+            recordComputePipeline,
+          ),
         }),
 
     createQuerySet(desc: QuerySetDescriptor) {
-      const res = realDevice.createQuerySet(desc);
-      if (!res.ok) return res;
-      const event: RhiCallEvent = {
+      return recordCreated(realDevice.createQuerySet(desc), 'querySet', {
         kind: 'createQuerySet',
         handleId: '' as HandleId,
         desc: {
@@ -598,84 +705,60 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
           type: desc.type ?? 'occlusion',
           count: desc.count ?? 0,
         },
-      };
-      registerHandle(s, res.value as object, 'querySet', event);
-      pushEvent(s, event);
-      return res;
+      });
     },
 
     createBlas(desc: BlasDescriptor) {
-      const res = realDevice.createBlas(desc);
-      if (!res.ok) return res;
-      const event: RhiCallEvent = {
+      return recordCreated(realDevice.createBlas(desc), 'blas', {
         kind: 'createBlas',
         handleId: '' as HandleId,
         desc: JSON.parse(JSON.stringify(desc)),
-      };
-      registerHandle(s, res.value as object, 'blas', event);
-      pushEvent(s, event);
-      return res;
+      });
     },
     createTlas(desc: TlasDescriptor) {
-      const res = realDevice.createTlas(desc);
-      if (!res.ok) return res;
-      const event: RhiCallEvent = {
+      return recordCreated(realDevice.createTlas(desc), 'tlas', {
         kind: 'createTlas',
         handleId: '' as HandleId,
         desc: JSON.parse(JSON.stringify(desc)),
-      };
-      registerHandle(s, res.value as object, 'tlas', event);
-      pushEvent(s, event);
-      return res;
+      });
     },
     destroyBlas(blas: Blas) {
-      const hId = s.handleMap.get(blas as object)?.handleId;
-      const res = realDevice.destroyBlas(blas);
-      if (res.ok && hId !== undefined) retireBootstrapHandle(s, hId, 'destroyBlas');
-      return res;
+      return recordDestroyed(blas as object, () => realDevice.destroyBlas(blas), 'destroyBlas');
     },
     destroyTlas(tlas: Tlas) {
-      const hId = s.handleMap.get(tlas as object)?.handleId;
-      const res = realDevice.destroyTlas(tlas);
-      if (res.ok && hId !== undefined) retireBootstrapHandle(s, hId, 'destroyTlas');
-      return res;
+      return recordDestroyed(tlas as object, () => realDevice.destroyTlas(tlas), 'destroyTlas');
     },
 
     destroyBuffer(buf: Buffer) {
-      const hId = s.handleMap.get(buf as object)?.handleId;
-      const res = realDevice.destroyBuffer(buf);
-      if (!res.ok) return res;
-      if (hId !== undefined) {
-        s.descriptorTable.delete(hId);
-        s.indexBufferShadow.delete(hId);
-        pushEvent(s, { kind: 'destroyBuffer', handleId: hId });
-        s.bootstrapCreates.retire(hId);
-      }
-      return res;
+      return recordDestroyed(
+        buf as object,
+        () => realDevice.destroyBuffer(buf),
+        'destroyBuffer',
+        (hId) => {
+          s.descriptorTable.delete(hId);
+          s.indexBufferShadow.delete(hId);
+        },
+      );
     },
 
     destroyQuerySet(querySet: QuerySet) {
-      const hId = s.handleMap.get(querySet as object)?.handleId;
-      const res = realDevice.destroyQuerySet(querySet);
-      if (!res.ok) return res;
-      if (hId !== undefined) {
-        pushEvent(s, { kind: 'destroyQuerySet', handleId: hId });
-        s.bootstrapCreates.retire(hId);
-      }
-      return res;
+      return recordDestroyed(
+        querySet as object,
+        () => realDevice.destroyQuerySet(querySet),
+        'destroyQuerySet',
+      );
     },
 
     destroyTexture(tex: Texture) {
-      const hId = s.handleMap.get(tex as object)?.handleId;
-      const res = realDevice.destroyTexture(tex);
-      if (!res.ok) return res;
-      if (hId !== undefined) {
-        s.descriptorTable.delete(hId);
-        s.tinyTextureShadow.delete(hId);
-        pushEvent(s, { kind: 'destroyTexture', handleId: hId });
-        s.bootstrapCreates.retire(hId);
-      }
-      return res;
+      return recordDestroyed(
+        tex as object,
+        () => realDevice.destroyTexture(tex),
+        'destroyTexture',
+        (hId) => {
+          s.descriptorTable.delete(hId);
+          s.tinyTextureShadow.delete(hId);
+        },
+      );
     },
 
     createRenderBundleEncoder(desc) {
@@ -718,15 +801,175 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
   return d;
 }
 
-function retireBootstrapHandle(
-  s: RecorderInternal,
-  hId: HandleId,
-  kind: 'destroyBlas' | 'destroyTlas',
-): void {
-  pushEvent(s, { kind, handleId: hId });
-  s.bootstrapCreates.retire(hId);
+function rawBytes(data: ArrayBufferView | ArrayBuffer): Uint8Array {
+  return ArrayBuffer.isView(data)
+    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+    : new Uint8Array(data);
 }
 
-// --------------------------------------------------
-// wrap RhiInstance
-// --------------------------------------------------
+function isTinyTextureLayoutEligible(
+  entry: ReturnType<RecorderInternal['descriptorTable']['get']>,
+  extent: ReturnType<typeof projectTextureExtent>,
+  copy: ReturnType<typeof projectTextureExtent>,
+  block: ReturnType<typeof textureBlockLayout>,
+  destination: Parameters<RhiQueue['writeTexture']>[0],
+): boolean {
+  const origin = textureCopyOrigin(destination.origin);
+  return (
+    entry?.kind === 'texture' &&
+    extent !== undefined &&
+    copy !== undefined &&
+    block !== undefined &&
+    (entry.usage & (0x08 | 0x10)) === 0 &&
+    extent.width === 1 &&
+    extent.height === 1 &&
+    copy.width === 1 &&
+    copy.height === 1 &&
+    copy.layerCount === extent.layerCount &&
+    (entry.mipLevelCount ?? 1) === 1 &&
+    (destination.mipLevel ?? 0) === 0 &&
+    origin.x === 0 &&
+    origin.y === 0 &&
+    origin.z === 0 &&
+    block.blockWidth === 1 &&
+    block.blockHeight === 1 &&
+    block.bytesPerBlock <= 16
+  );
+}
+
+function rememberTinyTextureUpload(
+  s: RecorderInternal,
+  destination: Parameters<RhiQueue['writeTexture']>[0],
+  data: Parameters<RhiQueue['writeTexture']>[1],
+  dataLayout: Parameters<RhiQueue['writeTexture']>[2],
+  copySize: Parameters<RhiQueue['writeTexture']>[3],
+): void {
+  const handleId = s.handleMap.get(destination.texture as object)?.handleId;
+  if (handleId === undefined) return;
+  const entry = s.descriptorTable.get(handleId);
+  const extent = projectTextureExtent(entry?.size);
+  const copy = projectTextureExtent(copySize);
+  const block = textureBlockLayout(entry?.format);
+  if (!isTinyTextureLayoutEligible(entry, extent, copy, block, destination) || !extent || !block) {
+    s.tinyTextureShadow.delete(handleId);
+    return;
+  }
+  const raw = rawBytes(data);
+  const rowBytes = dataLayout.bytesPerRow ?? block.bytesPerBlock;
+  const imageStride = rowBytes * (dataLayout.rowsPerImage ?? 1);
+  const offset = dataLayout.offset ?? 0;
+  const lastByte = offset + (extent.layerCount - 1) * imageStride + block.bytesPerBlock;
+  if (rowBytes < block.bytesPerBlock || imageStride < rowBytes || lastByte > raw.byteLength) {
+    s.tinyTextureShadow.delete(handleId);
+    return;
+  }
+  const tight = new Uint8Array(extent.layerCount * block.bytesPerBlock);
+  for (let layer = 0; layer < extent.layerCount; layer += 1) {
+    const start = offset + layer * imageStride;
+    tight.set(raw.subarray(start, start + block.bytesPerBlock), layer * block.bytesPerBlock);
+  }
+  s.tinyTextureShadow.set(handleId, tight);
+}
+
+function createQueueProxy(s: RecorderInternal, realQueue: RhiQueue): RhiQueue {
+  return {
+    writeBuffer(
+      buffer: Buffer,
+      bufferOffset: number,
+      data: ArrayBufferView | ArrayBuffer,
+      dataOffset?: number,
+      size?: number,
+    ) {
+      const recording = shouldRecord(s);
+      const shadowId = s.handleMap.get(buffer as object)?.handleId;
+      const shadow = shadowId === undefined ? undefined : s.indexBufferShadow.get(shadowId);
+      if (!recording && shadow === undefined)
+        return realQueue.writeBuffer(buffer, bufferOffset, data, dataOffset, size);
+      const raw = rawBytes(data);
+      const range = bufferWriteRange(data, dataOffset, size);
+      if (!range.ok) return range;
+      const sz = range.value.byteLength;
+      const slice = raw.slice(range.value.byteOffset, range.value.byteOffset + sz);
+      const result = realQueue.writeBuffer(buffer, bufferOffset, data, dataOffset, size);
+      if (!result.ok) return result;
+      if (shadowId !== undefined && s.indexBufferShadow.has(shadowId)) {
+        if (shadow !== null && shadow !== undefined && bufferOffset + sz <= shadow.byteLength)
+          shadow.set(slice, bufferOffset);
+        else if (bufferOffset === 0 && sz === s.descriptorTable.get(shadowId)?.size)
+          s.indexBufferShadow.set(shadowId, slice);
+        else s.indexBufferShadow.set(shadowId, null);
+      }
+      if (recording) {
+        const hId = getHandleId(s, buffer as object, 'buffer');
+        const dataHash = storeOwnedBlob(s, slice.buffer as ArrayBuffer);
+        pushEvent(s, { kind: 'writeBuffer', handleId: hId, bufferOffset, dataHash, size: sz });
+      }
+      return result;
+    },
+    writeTexture(destination, data, dataLayout, copySize) {
+      if (shouldRecord(s)) {
+        const hId = getHandleId(s, destination.texture as object, 'texture');
+        const dataHash = storeOwnedBlob(s, rawBytes(data).slice().buffer as ArrayBuffer);
+        pushEvent(s, {
+          kind: 'writeTexture',
+          destination: {
+            textureHandleId: hId,
+            mipLevel: destination.mipLevel,
+            origin: destination.origin,
+            aspect: destination.aspect,
+          },
+          dataHash,
+          dataLayout: {
+            offset: dataLayout.offset,
+            bytesPerRow: dataLayout.bytesPerRow,
+            rowsPerImage: dataLayout.rowsPerImage,
+          },
+          size: copySize,
+        } as RhiCallEventWriteTexture);
+      }
+      const result = realQueue.writeTexture(destination, data, dataLayout, copySize);
+      if (result.ok) rememberTinyTextureUpload(s, destination, data, dataLayout, copySize);
+      return result;
+    },
+    copyExternalImageToTexture(source, destination, copySize) {
+      if (shouldRecord(s)) {
+        const hId = getHandleId(s, destination.texture as object, 'texture');
+        pushEvent(s, {
+          kind: 'copyExternalImageToTexture',
+          source: { origin: source.origin, flipY: source.flipY },
+          destination: {
+            textureHandleId: hId,
+            mipLevel: destination.mipLevel,
+            origin: destination.origin,
+            aspect: destination.aspect,
+            colorSpace: destination.colorSpace,
+            premultipliedAlpha: destination.premultipliedAlpha,
+          },
+          copySize,
+        });
+      }
+      const result = realQueue.copyExternalImageToTexture(source, destination, copySize);
+      if (result.ok) invalidateTinyTextureShadow(s, destination.texture as object);
+      return result;
+    },
+    submit(commandBuffers: readonly CommandBuffer[]) {
+      if (shouldRecord(s)) {
+        pushEvent(s, {
+          kind: 'submit',
+          cmdHandleIds: commandBuffers.map((cb) => getHandleId(s, cb as object, 'commandBuffer')),
+        });
+      }
+      return realQueue.submit(commandBuffers);
+    },
+    onSubmittedWorkDone: () => realQueue.onSubmittedWorkDone(),
+    ...(realQueue.holdCompletions === undefined
+      ? {}
+      : { holdCompletions: () => realQueue.holdCompletions?.() ?? (() => {}) }),
+    ...(realQueue.onSubmittedWorkDoneUnheld === undefined
+      ? {}
+      : {
+          onSubmittedWorkDoneUnheld: () =>
+            realQueue.onSubmittedWorkDoneUnheld?.() ?? realQueue.onSubmittedWorkDone(),
+        }),
+  };
+}

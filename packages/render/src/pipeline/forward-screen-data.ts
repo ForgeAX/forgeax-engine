@@ -8,6 +8,14 @@ import type {
 import { RhiError } from '@forgeax/engine-rhi';
 import { ok, shaderSourceDescriptor } from '@forgeax/engine-types';
 import {
+  bgBuf,
+  bglBuf,
+  bglTex,
+  bgView,
+  createFullscreenRenderPipeline,
+  STAGE_F,
+} from '../assembly/bgl-helpers';
+import {
   buildCapsuleShadowFrame,
   capsuleTileTableWords,
   MAX_FRAME_CAPSULES,
@@ -22,9 +30,6 @@ import {
   type RenderPipelineTarget,
 } from '../render-pipeline';
 
-/** Four surface-data tiles share the existing Forward sampled transport. */
-export const FORWARD_SCREEN_TILE_AXIS = 2;
-
 type ScreenProgram = 'forwardContact' | 'forwardScreenCompose';
 interface ScreenRaster {
   readonly program: ScreenProgram;
@@ -35,29 +40,21 @@ interface ScreenRaster {
   readonly parameters: (frame: RenderPipelineFrame) => Uint32Array | Float32Array;
 }
 
-function screenLayout(program: ScreenProgram, inputCount: number): BindGroupLayoutEntry[] {
-  if (program === 'forwardContact')
-    return [
-      { binding: 0, visibility: 2, texture: { sampleType: 'depth', viewDimension: '2d' } },
-      { binding: 1, visibility: 2, buffer: { type: 'uniform' } },
-      {
-        binding: 3,
-        visibility: 2,
-        texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-      },
-      { binding: 4, visibility: 2, texture: { sampleType: 'uint', viewDimension: '2d' } },
-    ];
-  return [
-    { binding: 0, visibility: 2, buffer: { type: 'uniform' } },
-    ...Array.from({ length: inputCount }, (_, index) => ({
-      binding: index + 1,
-      visibility: 2,
-      texture: { sampleType: 'unfilterable-float' as const, viewDimension: '2d' as const },
-    })),
-  ];
-}
+const screenLayout = (program: ScreenProgram, inputCount: number): BindGroupLayoutEntry[] =>
+  program === 'forwardContact'
+    ? [
+        bglTex(0, STAGE_F, 'depth', '2d'),
+        bglBuf(1, STAGE_F),
+        bglTex(3, STAGE_F, 'unfilterable-float', '2d'),
+        bglTex(4, STAGE_F, 'uint', '2d'),
+      ]
+    : [
+        bglBuf(0, STAGE_F),
+        ...Array.from({ length: inputCount }, (_, i) =>
+          bglTex(i + 1, STAGE_F, 'unfilterable-float', '2d'),
+        ),
+      ];
 
-/** Private assembly for the three fixed screen-data programs; the graph owns submission. */
 function addScreenRaster(graph: RenderGraphBuilder<RenderPipelineFrame>, work: ScreenRaster) {
   const uniform = graph.createBuffer(`${work.name}-params`, {
     size: work.program === 'forwardScreenCompose' ? 32 : 16,
@@ -109,13 +106,13 @@ function addScreenRaster(graph: RenderGraphBuilder<RenderPipelineFrame>, work: S
       const device = frame.runtime.device;
       if (prepared === undefined) {
         const source = internal.runtime.standardSceneShaders?.[work.program];
-        const factory = frame.runtime.shaderModuleFactory;
+        const factory =
+          frame.runtime.immediateShaderModuleFactory ?? frame.runtime.shaderModuleFactory;
         if (source === undefined || factory === undefined)
-          throw new RhiError({
-            code: 'feature-not-enabled',
-            expected: `cooked ${work.program} program`,
-            hint: 'Rebuild the Engine shader manifest with Forward screen-data utilities.',
-          });
+          throw RhiError.featureNotEnabled(
+            `cooked ${work.program} program`,
+            'Rebuild the Engine shader manifest with Forward screen-data utilities.',
+          );
         const module = factory
           .createShaderModule(shaderSourceDescriptor(source, `forgeax::engine-${work.name}`))
           .unwrap();
@@ -127,81 +124,48 @@ function addScreenRaster(graph: RenderGraphBuilder<RenderPipelineFrame>, work: S
             ? undefined
             : device
                 .createBindGroupLayout({
-                  entries: [
-                    {
-                      binding: 0,
-                      visibility: 2,
-                      buffer: {
-                        type: 'uniform',
-                        hasDynamicOffset: true,
-                        minBindingSize: VIEW_UNIFORM_BYTES,
-                      },
-                    },
-                  ],
+                  entries: [bglBuf(0, STAGE_F, 'uniform', true, VIEW_UNIFORM_BYTES)],
                 })
                 .unwrap();
-        const pipeline = device
-          .createRenderPipeline({
-            label: work.name,
-            layout: device
-              .createPipelineLayout({
-                bindGroupLayouts: viewLayout !== undefined ? [viewLayout, layout] : [layout],
-              })
-              .unwrap(),
-            vertex: { module, entryPoint: 'vs_main', buffers: [] },
-            fragment: { module, entryPoint: 'fs_main', targets: [{ format: work.format }] },
-            primitive: { topology: 'triangle-list' },
-          })
-          .unwrap();
+        const pipeline = createFullscreenRenderPipeline(device, {
+          label: work.name,
+          layout: device
+            .createPipelineLayout({
+              bindGroupLayouts: viewLayout !== undefined ? [viewLayout, layout] : [layout],
+            })
+            .unwrap(),
+          module,
+          targets: [{ format: work.format }],
+        }).unwrap();
         prepared = { pipeline, layout, viewLayout, groups: new WeakMap() };
       }
       const buffer = resources.buffer(uniform.value).unwrap();
-      const textures = work.inputs.map((input) => resources.textureView(input).unwrap());
+      const textures = work.inputs.map((i) => resources.textureView(i).unwrap());
       const entries =
         work.program === 'forwardContact'
-          ? [
-              ...textures.map((value, index) => ({
-                binding: index === 0 ? 0 : index + 2,
-                resource: { kind: 'textureView' as const, value },
-              })),
-              { binding: 1, resource: { kind: 'buffer' as const, value: { buffer } } },
-            ]
-          : [
-              { binding: 0, resource: { kind: 'buffer' as const, value: { buffer } } },
-              ...textures.map((value, index) => ({
-                binding: index + 1,
-                resource: { kind: 'textureView' as const, value },
-              })),
-            ];
-      const layout = prepared.layout;
+          ? [...textures.map((v, i) => bgView(i === 0 ? 0 : i + 2, v)), bgBuf(1, buffer)]
+          : [bgBuf(0, buffer), ...textures.map((v, i) => bgView(i + 1, v))];
+      const current = prepared;
       const group = getOrCreateFromChain(
-        prepared.groups,
+        current.groups,
         [buffer, ...textures],
         work.name,
-        () => device.createBindGroup({ layout, entries }).unwrap(),
+        () => device.createBindGroup({ layout: current.layout, entries }).unwrap(),
         internal.bindGroupCounts,
       ) as BindGroup;
-      pass.setPipeline(prepared.pipeline);
-      if (view !== undefined && prepared.viewLayout !== undefined) {
+      pass.setPipeline(current.pipeline);
+      if (view !== undefined && current.viewLayout !== undefined) {
         const viewBuffer = resources.buffer(view.value).unwrap();
-        const layout = prepared.viewLayout;
+        const viewLayout = current.viewLayout;
         const viewGroup = getOrCreateFromChain(
-          prepared.groups,
+          current.groups,
           [viewBuffer],
           `${work.name}-view`,
           () =>
             device
               .createBindGroup({
-                layout,
-                entries: [
-                  {
-                    binding: 0,
-                    resource: {
-                      kind: 'buffer',
-                      value: { buffer: viewBuffer, offset: 0, size: VIEW_UNIFORM_BYTES },
-                    },
-                  },
-                ],
+                layout: viewLayout,
+                entries: [bgBuf(0, viewBuffer, 0, VIEW_UNIFORM_BYTES)],
               })
               .unwrap(),
           internal.bindGroupCounts,
@@ -214,7 +178,6 @@ function addScreenRaster(graph: RenderGraphBuilder<RenderPipelineFrame>, work: S
   });
 }
 
-/** Bounded numeric textures carry the existing posed capsule/tile ABI to a raster consumer. */
 function addForwardCapsuleTextures(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   size: { readonly width: number; readonly height: number },
@@ -273,22 +236,19 @@ function addForwardCapsuleTextures(
         tileData.set(current.tiles);
       }
       const queue = frame.runtime.device.queue;
-      queue
-        .writeTexture(
-          { texture: resources.texture(capsules.value).unwrap() },
-          capsuleData,
-          { bytesPerRow: width * 16, rowsPerImage: capsuleRows },
-          { width, height: capsuleRows, depthOrArrayLayers: 1 },
-        )
-        .unwrap();
-      queue
-        .writeTexture(
-          { texture: resources.texture(tiles.value).unwrap() },
-          tileData,
-          { bytesPerRow: width * 16, rowsPerImage: tileRows },
-          { width, height: tileRows, depthOrArrayLayers: 1 },
-        )
-        .unwrap();
+      for (const [tex, data, rows] of [
+        [capsules.value, capsuleData, capsuleRows],
+        [tiles.value, tileData, tileRows],
+      ] as const) {
+        queue
+          .writeTexture(
+            { texture: resources.texture(tex).unwrap() },
+            data,
+            { bytesPerRow: width * 16, rowsPerImage: rows },
+            { width, height: rows, depthOrArrayLayers: 1 },
+          )
+          .unwrap();
+      }
     },
   });
   return prepared.ok ? ok({ capsules: capsuleView.value, tiles: tileView.value }) : prepared;
@@ -335,10 +295,7 @@ export function addForwardScreenData(
     });
     if (!made.ok) return made;
     contact = made.value;
-    const depth = graph.view(input.depth.texture, {
-      dimension: '2d',
-      aspect: 'depth-only',
-    });
+    const depth = graph.view(input.depth.texture, { dimension: '2d', aspect: 'depth-only' });
     if (!depth.ok) return depth;
     const rendered = addScreenRaster(graph, {
       program: 'forwardContact',
@@ -388,6 +345,5 @@ export function addForwardScreenData(
         0,
       ]),
   });
-  if (!composed.ok) return composed;
-  return ok(atlas.value);
+  return composed.ok ? ok(atlas.value) : composed;
 }

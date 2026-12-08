@@ -180,6 +180,13 @@ export function deriveRenderDataMesh(mesh: MeshAsset): Result<MeshRenderData, As
  * fails fast if the POD's `format` and `colorSpace` are internally
  * inconsistent (a `-srgb` format requires an `srgb` colorSpace and vice versa).
  */
+function invalidSourceFormat(
+  expected: string,
+  hint: string = ASSET_ERROR_HINTS['invalid-source-format'],
+): Result<never, AssetError> {
+  return err(new AssetError({ code: 'invalid-source-format', expected, hint }));
+}
+
 export function deriveRenderDataTexture(
   tex: SampledTextureAsset,
 ): Result<TextureRenderData, AssetError> {
@@ -188,26 +195,15 @@ export function deriveRenderDataTexture(
   const isSrgbFormat = tex.format.endsWith('-srgb');
   const expectedColorSpace: 'srgb' | 'linear' = isSrgbFormat ? 'srgb' : 'linear';
   if (tex.colorSpace !== expectedColorSpace) {
-    return err(
-      new AssetError({
-        code: 'invalid-source-format',
-        expected: "format ends in '-srgb' iff colorSpace is 'srgb' (linear otherwise)",
-        hint: `colorSpace '${tex.colorSpace}' does not match format '${tex.format}'; author sRGB color data as a '-srgb' format with colorSpace 'srgb', and data textures (normals, masks) as a linear format with colorSpace 'linear'`,
-      }),
+    return invalidSourceFormat(
+      "format ends in '-srgb' iff colorSpace is 'srgb' (linear otherwise)",
+      `colorSpace '${tex.colorSpace}' does not match format '${tex.format}'; author sRGB color data as a '-srgb' format with colorSpace 'srgb', and data textures (normals, masks) as a linear format with colorSpace 'linear'`,
     );
   }
 
   const compressed = isCompressedFormat(tex.format);
   const layout = deriveTextureLayout({ shape: tex.shape, format: tex.format, mips: tex.mips });
-  if (!layout.ok) {
-    return err(
-      new AssetError({
-        code: 'invalid-source-format',
-        expected: layout.error.expected,
-        hint: layout.error.hint,
-      }),
-    );
-  }
+  if (!layout.ok) return invalidSourceFormat(layout.error.expected, layout.error.hint);
   // feat-20260707 M5 / w35 (AC-09, D-9): a block-compressed texture cannot have
   // its mips GPU-generated (F-7). An OFFLINE chain baked into `data`
   // (mipLevelCount > 1, e.g. a KTX2 level chain) is the normal compressed path
@@ -231,24 +227,10 @@ export function deriveRenderDataTexture(
   const mipLevelCount = layout.value.levels.length;
 
   const baseLevel = layout.value.levels[0];
-  if (baseLevel === undefined) {
-    return err(
-      new AssetError({
-        code: 'invalid-source-format',
-        expected: 'texture layout contains a base mip level',
-        hint: ASSET_ERROR_HINTS['invalid-source-format'],
-      }),
-    );
-  }
-  if (!compressed && tex.kind === 'texture' && tex.data.byteLength < baseLevel.byteLength) {
-    return err(
-      new AssetError({
-        code: 'invalid-source-format',
-        expected: 'uncompressed texture data contains at least one complete base mip',
-        hint: ASSET_ERROR_HINTS['invalid-source-format'],
-      }),
-    );
-  }
+  if (baseLevel === undefined)
+    return invalidSourceFormat('texture layout contains a base mip level');
+  if (!compressed && tex.kind === 'texture' && tex.data.byteLength < baseLevel.byteLength)
+    return invalidSourceFormat('uncompressed texture data contains at least one complete base mip');
 
   // Row pitch derives from the format's block, not aggregate payload length:
   // imported images may retain trailing decoder bytes and offline mip chains
@@ -307,15 +289,8 @@ export function deriveRenderDataCubemap(
   source: Pick<SampledTextureAsset, 'format' | 'colorSpace' | 'shape'>,
 ): Result<CubeRenderData, AssetError> {
   const isAcceptedHdr = source.format === 'rgba16float' || source.format === 'rgba32float';
-  if (!isAcceptedHdr || source.colorSpace !== 'linear') {
-    return err(
-      new AssetError({
-        code: 'invalid-source-format',
-        expected: "format 'rgba16float' or 'rgba32float' with colorSpace 'linear'",
-        hint: ASSET_ERROR_HINTS['invalid-source-format'],
-      }),
-    );
-  }
+  if (!isAcceptedHdr || source.colorSpace !== 'linear')
+    return invalidSourceFormat("format 'rgba16float' or 'rgba32float' with colorSpace 'linear'");
   const sourceHeight = source.shape.viewDimension === '2d' ? source.shape.extent.height : 0;
   return ok({
     cubeFaceSize: sourceHeight,

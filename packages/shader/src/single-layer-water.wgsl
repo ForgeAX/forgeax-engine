@@ -25,7 +25,7 @@
 #else
 #import forgeax_view::common::{meshes, instances}
 #endif
-#import forgeax_pbr::gbuffer::{encodeStandardNormalRoughness}
+#import forgeax_pbr::gbuffer::{encodeStandardNormalRoughness, encodeCompactWaterGBuffer, encodeFullWaterGBufferNormal, encodeFullWaterGBufferSpecular, COMPACT_WATER_FLAG_REFLECTIONS, COMPACT_WATER_FLAG_SSR}
 #import forgeax_scene_temporal::{encodeSceneVelocity, packSceneTemporalV1, sceneTemporalUv, sceneViewZ}
 #import forgeax_clipping::planes::{applyViewClipping}
 #import forgeax_shadow::surface::{projectShadowPosition}
@@ -448,16 +448,110 @@ fn waterColor(input: WaterVertexOutput, surface: SingleLayerWaterSurfaceData, fr
     mediumPrefilterMap, mediumPrefilterSampler);
   let shoreFade = clamp(max(0.0, behind.depthM - surfaceDepthM) * 2.0, 0.0, 1.0);
   reflectionWeight = envBrdf * shoreFade;
-#ifdef EXTENDED_LIGHTING_AVAILABLE
-#if WATER_USE_SSR == true
-  let screenReflection = forwardSsrWater(forwardHiZ, forwardSsrColor, view,
-    input.positionWS, normal, toCamera, roughness);
-  captureSky = screenReflection.rgb + captureSky * (1.0 - screenReflection.a);
-#endif
-#endif
 #endif
   let coverage = clamp(surface.coverage * input.maskAndVertexFlow.x, 0.0, 1.0);
   return WaterColorOutput(vec4<f32>(max(basePassColor, vec3<f32>(0.0)), coverage), vec4<f32>(captureSky, coverage), vec4<f32>(reflectionWeight, roughness, 0.0, coverage));
+}
+fn waterDeferredFlags() -> u32 {
+  var flags = 0u;
+#if WATER_USE_REFLECTIONS == true
+  flags |= COMPACT_WATER_FLAG_REFLECTIONS;
+#if WATER_USE_SSR == true
+  flags |= COMPACT_WATER_FLAG_SSR;
+#endif
+#endif
+  return flags;
+}
+struct WaterDeferredCompactOutput {
+  @location(0) color: vec4<f32>,
+  @location(1) gbufferA: u32,
+  @location(2) gbufferB: u32,
+};
+struct WaterDeferredCompactVelocityOutput {
+  @location(0) color: vec4<f32>,
+  @location(1) gbufferA: u32,
+  @location(2) gbufferB: u32,
+  @location(3) velocity: u32,
+};
+struct WaterDeferredCompactTemporalOutput {
+  @location(0) color: vec4<f32>,
+  @location(1) gbufferA: u32,
+  @location(2) gbufferB: u32,
+  @location(3) temporal: vec4<f32>,
+};
+struct WaterDeferredFullOutput {
+  @location(0) color: vec4<f32>,
+  @location(1) gbufferA: vec2<u32>,
+  @location(2) gbufferB: u32,
+};
+struct WaterDeferredFullVelocityOutput {
+  @location(0) color: vec4<f32>,
+  @location(1) gbufferA: vec2<u32>,
+  @location(2) gbufferB: u32,
+  @location(3) velocity: u32,
+};
+struct WaterDeferredFullTemporalOutput {
+  @location(0) color: vec4<f32>,
+  @location(1) gbufferA: vec2<u32>,
+  @location(2) gbufferB: u32,
+  @location(3) temporal: vec4<f32>,
+};
+@fragment fn fs_water_deferred_compact(input: WaterVertexOutput, @builtin(front_facing) frontFacing: bool) -> WaterDeferredCompactOutput {
+  let surface = evaluate_surface(waterSurfaceInput(input, frontFacing));
+  let lit = waterColor(input, surface, frontFacing);
+  if (!waterCoverage(input, surface)) { discard; }
+  let normal = normalize(select(-surface.normalWS, surface.normalWS, frontFacing));
+  let gb = encodeCompactWaterGBuffer(normal, lit.color.a, standardDielectricF0(max(surface.physicalIor, 1.0)), clamp(surface.roughness, 0.0, 1.0), waterDeferredFlags());
+  return WaterDeferredCompactOutput(lit.color, gb.x, gb.y);
+}
+@fragment fn fs_water_deferred_compact_velocity(input: WaterVertexOutput, @builtin(front_facing) frontFacing: bool) -> WaterDeferredCompactVelocityOutput {
+  let surface = evaluate_surface(waterSurfaceInput(input, frontFacing));
+  let lit = waterColor(input, surface, frontFacing);
+  if (!waterCoverage(input, surface)) { discard; }
+  let normal = normalize(select(-surface.normalWS, surface.normalWS, frontFacing));
+  let gb = encodeCompactWaterGBuffer(normal, lit.color.a, standardDielectricF0(max(surface.physicalIor, 1.0)), clamp(surface.roughness, 0.0, 1.0), waterDeferredFlags());
+  return WaterDeferredCompactVelocityOutput(lit.color, gb.x, gb.y, waterPackedVelocity(input));
+}
+@fragment fn fs_water_deferred_compact_temporal(input: WaterVertexOutput, @builtin(front_facing) frontFacing: bool) -> WaterDeferredCompactTemporalOutput {
+  let surfaceInput = waterSurfaceInput(input, frontFacing);
+  let surface = evaluate_surface(surfaceInput);
+  let reactivity = waterShadingReactivity(surfaceInput, surface, waterBodyData[input.bodyIndex].timeAndMask.y);
+  let lit = waterColor(input, surface, frontFacing);
+  if (!waterCoverage(input, surface)) { discard; }
+  let normal = normalize(select(-surface.normalWS, surface.normalWS, frontFacing));
+  let gb = encodeCompactWaterGBuffer(normal, lit.color.a, standardDielectricF0(max(surface.physicalIor, 1.0)), clamp(surface.roughness, 0.0, 1.0), waterDeferredFlags());
+  return WaterDeferredCompactTemporalOutput(lit.color, gb.x, gb.y,
+    packSceneTemporalV1(input.currentClip, input.previousClip, view.temporalProjection, reactivity));
+}
+@fragment fn fs_water_deferred_full(input: WaterVertexOutput, @builtin(front_facing) frontFacing: bool) -> WaterDeferredFullOutput {
+  let surface = evaluate_surface(waterSurfaceInput(input, frontFacing));
+  let lit = waterColor(input, surface, frontFacing);
+  if (!waterCoverage(input, surface)) { discard; }
+  let normal = normalize(select(-surface.normalWS, surface.normalWS, frontFacing));
+  let gbA = encodeFullWaterGBufferNormal(normal, clamp(surface.roughness, 0.0, 1.0), lit.color.a, waterDeferredFlags());
+  let gbB = encodeFullWaterGBufferSpecular(standardDielectricF0(max(surface.physicalIor, 1.0)), lit.color.a);
+  return WaterDeferredFullOutput(lit.color, gbA, gbB);
+}
+@fragment fn fs_water_deferred_full_velocity(input: WaterVertexOutput, @builtin(front_facing) frontFacing: bool) -> WaterDeferredFullVelocityOutput {
+  let surface = evaluate_surface(waterSurfaceInput(input, frontFacing));
+  let lit = waterColor(input, surface, frontFacing);
+  if (!waterCoverage(input, surface)) { discard; }
+  let normal = normalize(select(-surface.normalWS, surface.normalWS, frontFacing));
+  let gbA = encodeFullWaterGBufferNormal(normal, clamp(surface.roughness, 0.0, 1.0), lit.color.a, waterDeferredFlags());
+  let gbB = encodeFullWaterGBufferSpecular(standardDielectricF0(max(surface.physicalIor, 1.0)), lit.color.a);
+  return WaterDeferredFullVelocityOutput(lit.color, gbA, gbB, waterPackedVelocity(input));
+}
+@fragment fn fs_water_deferred_full_temporal(input: WaterVertexOutput, @builtin(front_facing) frontFacing: bool) -> WaterDeferredFullTemporalOutput {
+  let surfaceInput = waterSurfaceInput(input, frontFacing);
+  let surface = evaluate_surface(surfaceInput);
+  let reactivity = waterShadingReactivity(surfaceInput, surface, waterBodyData[input.bodyIndex].timeAndMask.y);
+  let lit = waterColor(input, surface, frontFacing);
+  if (!waterCoverage(input, surface)) { discard; }
+  let normal = normalize(select(-surface.normalWS, surface.normalWS, frontFacing));
+  let gbA = encodeFullWaterGBufferNormal(normal, clamp(surface.roughness, 0.0, 1.0), lit.color.a, waterDeferredFlags());
+  let gbB = encodeFullWaterGBufferSpecular(standardDielectricF0(max(surface.physicalIor, 1.0)), lit.color.a);
+  return WaterDeferredFullTemporalOutput(lit.color, gbA, gbB,
+    packSceneTemporalV1(input.currentClip, input.previousClip, view.temporalProjection, reactivity));
 }
 fn waterColorVisible(input: WaterVertexOutput, surface: SingleLayerWaterSurfaceData) -> bool {
   if (!waterCoverage(input, surface)) { return false; }
@@ -471,11 +565,23 @@ fn waterColorVisible(input: WaterVertexOutput, surface: SingleLayerWaterSurfaceD
 }
 fn waterForwardColor(input: WaterVertexOutput, surface: SingleLayerWaterSurfaceData, frontFacing: bool) -> vec4<f32> {
   let lit = waterColor(input, surface, frontFacing);
-  return vec4<f32>(lit.color.rgb + lit.captureSky.rgb * lit.reflectionWeight.r, lit.color.a);
+  var reflected = lit.captureSky.rgb;
+#if WATER_USE_REFLECTIONS == true
+#ifdef EXTENDED_LIGHTING_AVAILABLE
+#if WATER_USE_SSR == true
+  let normal = normalize(select(-surface.normalWS, surface.normalWS, frontFacing));
+  let toCamera = normalize(view.cameraPos - input.positionWS);
+  let screenReflection = forwardSsrWater(forwardHiZ, forwardSsrColor, view,
+    input.positionWS, normal, toCamera, clamp(surface.roughness, 0.0, 1.0));
+  reflected = screenReflection.rgb + reflected * (1.0 - screenReflection.a);
+#endif
+#endif
+#endif
+  return vec4<f32>(lit.color.rgb + reflected * lit.reflectionWeight.r, lit.color.a);
 }
 @fragment fn fs_water_forward_color(input: WaterVertexOutput, @builtin(front_facing) frontFacing: bool) -> @location(0) vec4<f32> {
   let surface = evaluate_surface(waterSurfaceInput(input, frontFacing));
-  if (!waterColorVisible(input, surface)) { discard; }
+  if (!waterCoverage(input, surface)) { discard; }
   return waterForwardColor(input, surface, frontFacing);
 }
 struct WaterForwardTemporalOutput {
@@ -484,7 +590,7 @@ struct WaterForwardTemporalOutput {
 };
 @fragment fn fs_water_forward_color_temporal(input: WaterVertexOutput, @builtin(front_facing) frontFacing: bool) -> WaterForwardTemporalOutput {
   let surface = evaluate_surface(waterSurfaceInput(input, frontFacing));
-  if (!waterColorVisible(input, surface)) { discard; }
+  if (!waterCoverage(input, surface)) { discard; }
   return WaterForwardTemporalOutput(waterForwardColor(input, surface, frontFacing),
     packSceneTemporalV1(input.currentClip, input.previousClip, view.temporalProjection, 0.0));
 }
@@ -494,7 +600,7 @@ struct WaterForwardVelocityOutput {
 };
 @fragment fn fs_water_forward_color_velocity(input: WaterVertexOutput, @builtin(front_facing) frontFacing: bool) -> WaterForwardVelocityOutput {
   let surface = evaluate_surface(waterSurfaceInput(input, frontFacing));
-  if (!waterColorVisible(input, surface)) { discard; }
+  if (!waterCoverage(input, surface)) { discard; }
   return WaterForwardVelocityOutput(waterForwardColor(input, surface, frontFacing), waterPackedVelocity(input));
 }
 @fragment fn fs_main(input: WaterVertexOutput, @builtin(front_facing) frontFacing: bool) -> WaterColorOutput {

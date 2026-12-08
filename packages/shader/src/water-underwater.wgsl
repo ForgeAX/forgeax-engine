@@ -13,12 +13,36 @@ struct UnderwaterSelection { surfaceYM: f32, immersionM: f32, blendWeight: f32, 
   return vec4<f32>(uv * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
 }
 
+fn waterlineRampIntegral(edge: f32, width: f32) -> f32 {
+  let ramp = clamp(edge, 0.0, width);
+  return ramp * ramp / (2.0 * width) + max(edge - width, 0.0);
+}
+
+fn waterlineBandCoverage(deltaM: f32, radiusM: f32, hardness: f32, footprintM: f32) -> f32 {
+  // The wet meniscus is a screen-space detail. Grazing rays on the virtual
+  // near plane can project the authored world-space radius across the view.
+  // Cap its projected support and integrate the authored profile over a pixel.
+  let radius = clamp(radiusM / footprintM, 0.0, 1.5);
+  let feather = max(radius * (1.0 - clamp(hardness, 0.0, 1.0)), 0.00001);
+  let center = clamp(deltaM / footprintM, -2.0, 2.0);
+  let left = clamp(center - 0.5, -radius, radius);
+  let right = clamp(center + 0.5, -radius, radius);
+  return clamp(
+    waterlineRampIntegral(right + radius, feather) - waterlineRampIntegral(left + radius, feather) -
+    waterlineRampIntegral(right - radius + feather, feather) +
+    waterlineRampIntegral(left - radius + feather, feather),
+    0.0, 1.0,
+  );
+}
+
 @fragment fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
   let pixel = vec2<i32>(position.xy);
   let size = vec2<f32>(textureDimensions(underwaterSceneColor));
   let uv = position.xy / size;
   let rasterUv = sceneTemporalRasterUv(uv, view.worldViewProj, view.temporalCurrentViewProj);
-  let depthPixel = sceneTemporalDepthTexel(rasterUv, textureDimensions(underwaterSceneDepth));
+  // The after-tonemap depth target uses the output lattice. Convert only the
+  // reconstruction UV so it can use the shared raster inverse projection.
+  let depthPixel = sceneTemporalDepthTexel(uv, textureDimensions(underwaterSceneDepth));
   let rawDepth = textureLoad(underwaterSceneDepth, depthPixel, 0);
   let h = view.inverseViewProj * vec4<f32>(rasterUv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), max(rawDepth, 0.00001), 1.0);
   let scenePosition = h.xyz / h.w;
@@ -53,12 +77,14 @@ struct UnderwaterSelection { surfaceYM: f32, immersionM: f32, blendWeight: f32, 
   let wave = evaluateWaterWavesForward(bodyIndex, wavePhaseXZ, heightDepth.y, body.timeAndMask.x);
   let waveMask = 1.0 - clamp(length(velocity), 0.0, 1.0);
   let delta = heightDepth.x + wave.displacement.y * waveMask - nearPoint.y;
-  let wet = clamp((delta + material.underwaterWetAlphaM) / material.underwaterWetAlphaM, 0.0, 1.0);
+  let footprintM = max(fwidth(delta), 0.0000001);
+  let wetWidthM = max(material.underwaterWetAlphaM, footprintM);
+  let wet = clamp(0.5 + (delta + 0.5 * material.underwaterWetAlphaM) / wetWidthM, 0.0, 1.0);
   let underwater = mix(original.rgb, core, wet);
   // The graph transforms a view direction; translation never enters the band radius.
   let radiusM = material.underwaterWetRadiusM * length(cameraDirection.xz);
-  let bandDistance = abs(delta - material.underwaterWetLocationM) / max(radiusM, 0.0000001);
-  let bandMask = clamp((1.0 - bandDistance) / max(1.0 - material.underwaterWetHardness, 0.00001), 0.0, 1.0);
+  let bandMask = waterlineBandCoverage(delta - material.underwaterWetLocationM, radiusM,
+    material.underwaterWetHardness, footprintM);
   let bandPhase = clamp(-delta / material.underwaterBandWidthM + material.underwaterBandOffset, 0.0, 1.0);
   let bandColor = mix(material.underwaterBandColor * 0.5, material.underwaterBandColor * 2.0, bandPhase) * phase;
   let band = mix(underwater, bandColor, bandMask * material.underwaterBandOpacity);

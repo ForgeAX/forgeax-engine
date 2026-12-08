@@ -8,7 +8,10 @@ import {
 import type { MeshAsset } from '@forgeax/engine-types';
 import { waterDependencyMeshView } from '@forgeax/engine-water/internal';
 import { describe, expect, it } from 'vitest';
-import { buildWaterInfoTriangleBuffer } from '../water-info-producer';
+import {
+  appendWaterInfoMeshVertices,
+  waterInfoRasterProjection,
+} from '../water-info-publication-work';
 
 function snapshot(mesh: MeshAsset) {
   const freeze = (value: unknown): unknown => {
@@ -50,7 +53,16 @@ describe('WaterInfo canonical mesh snapshots', () => {
       const view = waterDependencyMeshView(source.payload, source.kinds);
       expect(view).toBeDefined();
       if (!view) throw new Error('Valid mesh snapshot was rejected');
-      return buildWaterInfoTriangleBuffer([{ mesh: view, worldMatrixM: identity, kind: 'water' }]);
+      const vertices: number[] = [];
+      appendWaterInfoMeshVertices(
+        vertices,
+        { mesh: view, worldMatrixM: identity, kind: 'water' },
+        waterInfoRasterProjection(
+          { centerXZ: [0, 0], extentXZ: [8, 6], waterYMinM: 0, groundYMinM: -2 },
+          3,
+        ),
+      );
+      return new Float32Array(vertices);
     });
     expect(rows[0]?.length).toBeGreaterThan(0);
     expect(rows[1]).toEqual(rows[0]);

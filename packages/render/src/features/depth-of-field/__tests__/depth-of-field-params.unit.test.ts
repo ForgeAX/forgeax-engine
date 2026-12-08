@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { loadEngineShaderEntries } from '../../../../../vite-plugin-shader/src/engine-inputs/load-engine-shader-entries';
 import {
   DepthOfFieldQualityValue,
   DepthOfFieldSideValue,
@@ -489,13 +490,14 @@ describe('Depth of Field parameter and shader contract', () => {
     }
   });
 
+  let dofSources: readonly [string, string];
+  beforeAll(async () => {
+    const entries = await loadEngineShaderEntries();
+    dofSources = [entries.depthOfField.source, entries.depthOfFieldMsaa.source];
+  });
+
   it('uses the same row/field mapping in single-sample and MSAA WGSL', () => {
-    const paths = [
-      new URL('../../../../../shader/src/depth-of-field.wgsl', import.meta.url),
-      new URL('../../../../../shader/src/depth-of-field-msaa.wgsl', import.meta.url),
-    ];
-    for (const path of paths) {
-      const source = readFileSync(path, 'utf8');
+    for (const source of dofSources) {
       expect(source).toContain('let focus = params.optics.x;');
       expect(source).toContain('let outputHeight = params.image.x;');
       expect(source).toContain('let near = params.camera.x;');
@@ -522,11 +524,7 @@ describe('Depth of Field parameter and shader contract', () => {
     );
     expect(feature).toContain('outputs: [prefilter.value, prefilterMetadata.value]');
     expect(feature).not.toContain('paramsTransform: sideParamsTransform');
-    for (const path of [
-      new URL('../../../../../shader/src/depth-of-field.wgsl', import.meta.url),
-      new URL('../../../../../shader/src/depth-of-field-msaa.wgsl', import.meta.url),
-    ]) {
-      const source = readFileSync(path, 'utf8');
+    for (const source of dofSources) {
       expect(source).toContain('fn fs_prefilter_near');
       expect(source).toContain('fn fs_prefilter_far');
       expect(source).toContain('@location(1) metadata : vec4<f32>');
@@ -534,13 +532,7 @@ describe('Depth of Field parameter and shader contract', () => {
   });
 
   it('carries source coverage through the DoF resolve contract', () => {
-    const msaaPath = new URL('../../../../../shader/src/depth-of-field-msaa.wgsl', import.meta.url);
-    const paths = [
-      new URL('../../../../../shader/src/depth-of-field.wgsl', import.meta.url),
-      msaaPath,
-    ];
-    for (const path of paths) {
-      const source = readFileSync(path, 'utf8');
+    for (const source of dofSources) {
       expect(source).toContain('fn depthAndCoverageAt');
       expect(source).toContain('fn sampleCoc');
       expect(source).toContain('depthSample.coverage');
@@ -606,7 +598,7 @@ describe('Depth of Field parameter and shader contract', () => {
       expect(source).toContain('let largeFactor = smoothstep(2.0, 3.0, absoluteCoc);');
       expect(source).toContain('let smallFactor = smoothstep(0.5, 2.0, absoluteCoc)');
     }
-    const msaa = readFileSync(msaaPath, 'utf8');
+    const [, msaa] = dofSources;
     expect(msaa).toContain('var nearestSamples = 0u;');
     expect(msaa).toContain('abs(sampleDepth - depth) <= layerTolerance');
     expect(msaa).toContain('f32(nearestSamples) / 4.0');

@@ -47,8 +47,8 @@ describe('recovery generation contract', () => {
     // Initial readiness and recovery await the same pipeline preparation owner.
     expect(rendererSource).toContain('await renderSystem.initializeSsr(device)');
     expect(rendererSource).not.toContain('initializeSsr(internals.device)');
-    expect(rendererRecoverySource).toContain(
-      'await buildPipeline(recoveryScope, device, candidateGpuStore)',
+    expect(rendererRecoverySource).toMatch(
+      /await runValidStep\('compile-graph',\s*'pipeline',\s*\(\)\s*=>\s*buildPipeline\(recoveryScope, device, candidateGpuStore\),?\s*\)/,
     );
     expect(rendererRecoverySource).not.toContain('initializeSsr(');
     expect(reset).toContain('ssrFormats.delete(internals.device)');
@@ -87,7 +87,8 @@ describe('recovery generation contract', () => {
 
   it('forks the validated shader catalog onto a recovery device', () => {
     expect(rendererSource).toContain('activeCatalog.forkForDevice(getShaderModuleAdapter())');
-    expect(rendererSource).toContain('const state = candidateShaderState ?? activeShaderState;');
+    expect(rendererSource).toContain('candidateBuildState?.shaderState ?? activeShaderState;');
+    expect(rendererSource).toContain('const state = currentShaderState();');
     expect(rendererSource).toContain(
       'activeShaderState.shaderInstance ?? internals.bundler?.admittedShaderCatalog',
     );
@@ -106,12 +107,13 @@ describe('recovery generation contract', () => {
   });
 
   it('rehydrates capability variants before copying late-installed material declarations', () => {
-    const preparation = rendererRecoverySource.indexOf('await prepareMaterialShaders(');
+    const preparation = rendererRecoverySource.indexOf("await runValidStep('rehydrate', 'shader',");
     const copy = rendererRecoverySource.indexOf(
       'const activeShaderCatalog = getActiveShaderState().shaderInstance',
     );
     expect(preparation).toBeGreaterThanOrEqual(0);
     expect(copy).toBeGreaterThan(preparation);
+    expect(rendererRecoverySource.slice(preparation, copy)).toContain('prepareMaterialShaders(');
     const copyBlock = rendererRecoverySource.slice(copy);
     expect(copyBlock).toContain('candidateShaderCatalog.materialShaderIdentifiers()');
     expect(copyBlock).toContain('candidateShaderCatalog.installMaterialArtifactsFrom(');
@@ -119,7 +121,9 @@ describe('recovery generation contract', () => {
   });
 
   it('keeps render-system residency bindings live across publication', () => {
-    const start = rendererSource.indexOf('const renderInternals: RenderSystemInternals = {');
+    const start = rendererSource.indexOf(
+      'const baseRenderInternals: Partial<RenderSystemInternals> = {',
+    );
     const end = rendererSource.indexOf('errorRegistry: internals.errorRegistry', start);
     const assembly = rendererSource.slice(start, end);
 
@@ -127,5 +131,8 @@ describe('recovery generation contract', () => {
     expect(assembly).toContain('get dynamicTextureStore()');
     expect(assembly).not.toMatch(/\n\s*gpuStore,\n/);
     expect(assembly).not.toMatch(/\n\s*dynamicTextureStore,\n/);
+    expect(rendererSource).toMatch(
+      /forwardInternalsProps<RenderSystemInternals>\(\s*baseRenderInternals,/,
+    );
   });
 });

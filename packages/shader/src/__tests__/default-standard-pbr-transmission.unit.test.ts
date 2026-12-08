@@ -84,7 +84,8 @@ function expectedStandardCombinations(): Map<string, Record<string, boolean>> {
     const baseline: Record<string, boolean> = { ...defines, FORWARD_INLINE_SSR: false };
     expected.set(STANDARD_AXES.map((axis) => `${axis}=${baseline[axis]}`).join('+'), baseline);
     if (
-      defines.EXTENDED_LIGHTING_AVAILABLE &&
+      !defines.COVERAGE_ONLY &&
+      (defines.EXTENDED_LIGHTING_AVAILABLE || !defines.STORAGE_BUFFER_AVAILABLE) &&
       !defines.VISIBLE_SURFACE_AVAILABLE &&
       !defines.REFLECTION_FALLBACK_AVAILABLE
     ) {
@@ -263,7 +264,7 @@ describe('default Standard PBR transmission manifest contract', () => {
     );
     const leanOrdinary = [...ordinary.values()].filter((row) => row.STANDARD_LEAN_INPUTS);
     const inlineSsrRows = [...expected.values()].filter((row) => row.FORWARD_INLINE_SSR);
-    expect(inlineSsrRows).toHaveLength(1728);
+    expect(inlineSsrRows).toHaveLength(1792);
     expect(expected.size).toBe(
       ordinary.size +
         2 * storageOrdinary.length +

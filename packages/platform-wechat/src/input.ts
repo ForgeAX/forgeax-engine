@@ -8,7 +8,147 @@ import {
 } from '@forgeax/engine-platform';
 import { ok, type Result } from '@forgeax/engine-types';
 import type { BlitzUiInput } from '@forgeax/engine-ui-blitz';
-import { attachWechatKeyboard, type WechatKeyboardSource } from './keyboard.js';
+
+export interface WechatKeyboardEvent {
+  readonly value: string;
+}
+
+export interface WechatKeyboardSource {
+  showKeyboard(options: {
+    readonly defaultValue: string;
+    readonly maxLength: number;
+    readonly multiple: boolean;
+    readonly keyboardType: 'text' | 'number';
+    readonly confirmHold: boolean;
+    readonly confirmType: 'done';
+    readonly fail: (cause: unknown) => void;
+  }): void;
+  hideKeyboard(options: { readonly fail: (cause: unknown) => void }): void;
+  onKeyboardInput(listener: (event: WechatKeyboardEvent) => void): void;
+  offKeyboardInput(listener: (event: WechatKeyboardEvent) => void): void;
+  onKeyboardConfirm(listener: (event: WechatKeyboardEvent) => void): void;
+  offKeyboardConfirm(listener: (event: WechatKeyboardEvent) => void): void;
+  onKeyboardComplete(listener: (event: WechatKeyboardEvent) => void): void;
+  offKeyboardComplete(listener: (event: WechatKeyboardEvent) => void): void;
+}
+
+export function attachWechatKeyboard(
+  ui: BlitzUiInput,
+  source: WechatKeyboardSource,
+  reportError: (error: PlatformError) => void,
+): PlatformRelease {
+  for (const name of [
+    'showKeyboard',
+    'hideKeyboard',
+    'onKeyboardInput',
+    'offKeyboardInput',
+    'onKeyboardConfirm',
+    'offKeyboardConfirm',
+    'onKeyboardComplete',
+    'offKeyboardComplete',
+  ] as const) {
+    if (typeof source[name] !== 'function')
+      throw platformError('platform-unavailable', { operation: `wx.${name}` }).error;
+  }
+  let disposed = false;
+  let generation = 0;
+  let releaseSession: PlatformRelease | undefined;
+  const fail = (operation: string, cause: unknown) =>
+    reportError(platformError('platform-operation-failed', { operation, cause }).error);
+  const close = (hide: boolean) => {
+    generation++;
+    const release = releaseSession;
+    releaseSession = undefined;
+    if (!release) return;
+    releasePlatformResources([
+      release,
+      () => {
+        if (!hide) return;
+        try {
+          source.hideKeyboard({ fail: (cause) => fail('wx.hideKeyboard', cause) });
+        } catch (cause) {
+          fail('wx.hideKeyboard', cause);
+        }
+      },
+    ]);
+  };
+  const synchronize = () => {
+    if (disposed) return;
+    close(true);
+    const editor = ui.focusedText();
+    if (!editor) return;
+    const current = ++generation;
+    const valid = () => !disposed && current === generation;
+    let accepted = editor.value;
+    const update = (event: WechatKeyboardEvent) => {
+      if (!valid()) return;
+      if (typeof event.value !== 'string') {
+        fail('wx.keyboard', new TypeError('Keyboard value must be a string'));
+        return;
+      }
+      if (event.value !== accepted) {
+        accepted = event.value;
+        ui.text(event.value);
+      }
+    };
+    const releases: PlatformRelease[] = [];
+    releaseSession = () => releasePlatformResources(releases.reverse());
+    const bind = (
+      on: 'onKeyboardInput' | 'onKeyboardConfirm' | 'onKeyboardComplete',
+      off: 'offKeyboardInput' | 'offKeyboardConfirm' | 'offKeyboardComplete',
+      listener: (event: WechatKeyboardEvent) => void,
+    ) => {
+      releases.push(() => source[off](listener));
+      source[on](listener);
+    };
+    try {
+      bind('onKeyboardInput', 'offKeyboardInput', update);
+      bind('onKeyboardConfirm', 'offKeyboardConfirm', (event) => {
+        update(event);
+        if (valid()) ui.confirm();
+      });
+      bind('onKeyboardComplete', 'offKeyboardComplete', (event) => {
+        update(event);
+        if (!valid()) return;
+        close(false);
+        ui.commitText();
+      });
+      source.showKeyboard({
+        defaultValue: editor.value,
+        maxLength: editor.maxLength < 0 ? 2_147_483_647 : editor.maxLength,
+        multiple: editor.multiline,
+        keyboardType: 'text',
+        confirmHold: false,
+        confirmType: 'done',
+        fail: (cause) => {
+          if (valid()) {
+            close(false);
+            fail('wx.showKeyboard', cause);
+          }
+        },
+      });
+    } catch (cause) {
+      close(false);
+      fail('wx.showKeyboard', cause);
+    }
+  };
+  const unsubscribe = ui.subscribeFocus(() => close(true));
+  let unsubscribeEdit: PlatformRelease | undefined;
+  try {
+    unsubscribeEdit = ui.subscribeTextEdit(synchronize);
+  } catch (cause) {
+    disposed = true;
+    unsubscribe();
+    unsubscribeEdit?.();
+    close(false);
+    throw cause;
+  }
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    releasePlatformResources([unsubscribe, () => unsubscribeEdit?.(), () => close(true)]);
+  };
+}
 
 export interface WechatTouch {
   readonly identifier: number;
@@ -139,10 +279,6 @@ export function createWechatInputBackend(
     }
   }
 
-  const down = (event: WechatTouchEvent) => accept('down', event);
-  const move = (event: WechatTouchEvent) => accept('move', event);
-  const up = (event: WechatTouchEvent) => accept('up', event);
-  const cancel = (event: WechatTouchEvent) => accept('cancel', event);
   try {
     const subscribed = platform.subscribe((event) => {
       if (
@@ -173,14 +309,17 @@ export function createWechatInputBackend(
           ),
         );
     }
-    releases.push(() => source.offTouchStart(down));
-    source.onTouchStart(down);
-    releases.push(() => source.offTouchMove(move));
-    source.onTouchMove(move);
-    releases.push(() => source.offTouchEnd(up));
-    source.onTouchEnd(up);
-    releases.push(() => source.offTouchCancel(cancel));
-    source.onTouchCancel(cancel);
+    const touchBindings = [
+      ['down', 'onTouchStart', 'offTouchStart'],
+      ['move', 'onTouchMove', 'offTouchMove'],
+      ['up', 'onTouchEnd', 'offTouchEnd'],
+      ['cancel', 'onTouchCancel', 'offTouchCancel'],
+    ] as const;
+    for (const [phase, onKey, offKey] of touchBindings) {
+      const handler = (event: WechatTouchEvent) => accept(phase, event);
+      releases.push(() => source[offKey](handler));
+      source[onKey](handler);
+    }
   } catch (cause) {
     disposed = true;
     let cleanupCause: unknown;

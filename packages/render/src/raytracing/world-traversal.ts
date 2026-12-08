@@ -17,12 +17,12 @@ import {
 import { rayReferenceFailure } from './scene';
 import { SDF_TRACE_WGSL } from './sdf-query';
 import { SDF_SCENE_SURFACE_TRACE_WGSL, sdfSceneSurfaceTraceWgsl } from './sdf-surface-trace';
+import { WORLD_RAY_QUERY_ALPHA_WGSL } from './world-acceleration-alpha';
 import {
   WORLD_ACCELERATION_MOTION_ROW_WORDS,
   WORLD_ACCELERATION_TABLE_LAYOUT,
 } from './world-acceleration-coverage';
 import { WORLD_LOCAL_BOUNDS_INTERVAL_WGSL } from './world-clearance';
-import { worldSurfaceOriginWgsl } from './world-surface-origin';
 
 /**
  * How world-trace kernels find the first surface along a ray. Both kinds
@@ -98,10 +98,12 @@ export type WorldTraversalInput =
   | 'fields'
   | 'bounds'
   | 'tlas'
+  | 'alphaMeta'
   | 'traversalInstances'
-  | 'faceNormals';
+  | 'faceNormals'
+  | 'alphaAtlas';
 
-type WorldTraversalBinding = 'read' | 'uniform' | 'tlas';
+type WorldTraversalBinding = 'read' | 'uniform' | 'tlas' | 'uint' | 'float';
 
 export const WORLD_TRAVERSAL_ROSTER: Record<
   WorldTraversal,
@@ -116,8 +118,10 @@ export const WORLD_TRAVERSAL_ROSTER: Record<
   ],
   'ray-query': [
     [0, 'tlas', 'tlas'],
+    [1, 'uint', 'alphaMeta'],
     [2, 'read', 'traversalInstances'],
     [3, 'read', 'faceNormals'],
+    [4, 'float', 'alphaAtlas'],
   ],
 };
 
@@ -199,6 +203,18 @@ function worldReceiverParameters(receiver: boolean, approximate: boolean): strin
     : ',originHi:vec3u,directionHi:vec3u,contact:SdfSurfaceContact';
 }
 
+function globalSdfVisibilityHelperWgsl(
+  prepared: boolean,
+  receiver: boolean,
+  hinted: boolean,
+): string {
+  if (prepared || receiver || hinted) return '';
+  return `
+fn traceWorldVisibility(ray: Ray, maxSteps: u32, minStepFactor: f32) -> Hit {
+ return traceWorld(ray,maxSteps,minStepFactor);
+}`;
+}
+
 function globalSdfTraversalWgsl(
   prepared = false,
   receiver = false,
@@ -275,7 +291,7 @@ ${
  return Hit(state,surface.metrics,surface.position,surface.normal);
 `
 }\
-}
+}${globalSdfVisibilityHelperWgsl(prepared, receiver, hinted)}
 fn worldHitCandidates(hit: Hit) -> Candidates {
 ${approximate ? ' if(hit.state.x==1u && (hit.state.y&0x60000000u)==0x60000000u){return Candidates(vec4u(1u,0u,hit.state.x,1u),vec4u(hit.state.w,0xffffffffu,0xffffffffu,0xffffffffu));}\n' : ''}\
  if(hit.state.x==${GlobalSdfQueryStatus.hit}u && (hit.state.y&0x80000000u)!=0u){return Candidates(vec4u(1u,0u,hit.state.x,1u),vec4u(hit.state.w,0xffffffffu,0xffffffffu,0xffffffffu));}
@@ -296,6 +312,30 @@ fn worldCandidateOnRay(id: u32, ray: Ray) -> bool {
  let row=worldBoundsRowForId(id,grid.dimensionsCount.w,grid.originSpacing.w*1.5);
  if(row==0xffffffffu){return false;}
  return worldRayIntersectsBounds(row,ray);
+}
+
+fn worldSurfaceOrigin(position: vec3f, normal: vec3f, fieldBias: f32) -> vec3f {
+ let shortBias=min(fieldBias,max(1e-4,max(max(abs(position.x),abs(position.y)),abs(position.z))*1e-5));
+ let count=grid.dimensionsCount.w;
+ if(fieldBias<=shortBias || !worldBoundsValid(count)){return position+normal*fieldBias;}
+ // A field-sized offset may leave the receiver and cross a second thin object.
+ // Keep the ordinary field clearance inside a single enclosing receiver.
+ let radius=grid.originSpacing.w*1.5;
+ var cursor=vec4u(0u,0u,count,0u);
+ if(length(normal)*fieldBias<=radius){cursor=worldBoundsCursor(position,count,radius);}
+ let rows=worldBoundsCursorCount(cursor);
+ var enclosed=false;
+ for(var k=0u;k<rows;k++){
+  let row=worldBoundsCursorRow(&cursor);
+  if(sdfInstanceMask(row)==0u || !sdfInstanceValid(row)){continue;}
+  let m=sdfInstanceAt(row);let b=worldBoundsAt(row);
+  let p=(m.inverse*vec4f(position,1)).xyz;let n=(m.inverse*vec4f(normal,0)).xyz;
+  let span=worldLocalBoundsInterval(p,n,b.lo.xyz,b.hi.xyz,shortBias,fieldBias);
+  if(span.x>span.y){continue;}
+  if(enclosed || !all(p>b.lo.xyz) || !all(p<b.hi.xyz)){return position+normal*shortBias;}
+  enclosed=true;
+ }
+ return position + normal * fieldBias;
 }
 `;
 }
@@ -328,6 +368,7 @@ fn worldRayQueryOpaque(instance:u32, primitive:u32) -> bool {
  if(row.w<first || word<row.w || word-first>=count || word/4u>=arrayLength(&traversalInstances)){return false;}
  return ((traversalInstances[word/4u][word&3u]>>(primitive&31u))&1u)!=0u;
 }
+${WORLD_RAY_QUERY_ALPHA_WGSL}
 ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ray, maxSteps: u32, opaqueOccluderIsEnough: bool${hitMotion ? ', motion: ptr<function, WorldRayQueryHitMotion>' : ''}) -> Hit {
  var result=Hit(vec4u(${GlobalSdfQueryStatus.miss}u,0u,0u,0xffffffffu),vec4f(ray.tMax,0,0,0),vec4f(ray.origin+ray.direction*ray.tMax,1),vec4f(0));
  if(ray.mask.x==0u){return result;}
@@ -342,8 +383,11 @@ ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ra
  last=bitcast<f32>(bitcast<u32>(last)+1u);
  var query: ray_query;
  var forceOpaque=allOpaque;
- rayQueryInitialize(&query,tlas,RayDesc(select(0u,RAY_FLAG_FORCE_OPAQUE,forceOpaque),ray.mask.x&0xffu,first,last,ray.origin,ray.direction));
+ let opaqueFlags=select(RAY_FLAG_FORCE_OPAQUE,RAY_FLAG_FORCE_OPAQUE|RAY_FLAG_TERMINATE_ON_FIRST_HIT,opaqueOccluderIsEnough);
+ rayQueryInitialize(&query,tlas,RayDesc(select(0u,opaqueFlags,forceOpaque),ray.mask.x&0xffu,first,last,ray.origin,ray.direction));
  var steps=0u;
+ var sawUnknown=false;
+ var minUnknownT=last;
  loop {
   if(steps>=maxSteps){result.state.x=${GlobalSdfQueryStatus.missingField}u;return result;}
   steps++;
@@ -360,30 +404,53 @@ ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ra
    break;
   }
   let candidate=rayQueryGetCandidateIntersection(&query);
-  if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=ray.tMax && candidate.geometry_index==0u && worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index)){
-   rayQueryConfirmIntersection(&query);
+  if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=ray.tMax){
+   let coverage=select(2u,worldRayQueryCandidateCoverage(candidate.instance_custom_data,candidate.primitive_index,candidate.barycentrics),candidate.geometry_index==0u);
+   if(coverage==1u){
+    rayQueryConfirmIntersection(&query);
+    if(opaqueOccluderIsEnough){rayQueryTerminate(&query);}
+   }else if(coverage==2u){
+    sawUnknown=true;
+    minUnknownT=min(minUnknownT,candidate.t);
+   }
   }
  }
  let c=rayQueryGetCommittedIntersection(&query);
- result.state.z=1u;
- // A shadow needs existence, not the closest hit. A qualified opaque hit
- // already proves zero visibility, even if a nearer MASK candidate is unknown.
+ result.state.z=steps;
+ // A shadow needs existence, not the closest hit. A qualified solid hit
+ // already proves zero visibility, even if a nearer unproved candidate is unknown.
  if(!allOpaque && !(opaqueOccluderIsEnough && c.kind==RAY_QUERY_INTERSECTION_TRIANGLE)){
-  // A second non-committing closed-prefix query prevents an opaque closest-hit
-  // tie from hiding an unknown candidate. Both queries share the original budget.
-  var prefix=ray.tMax;
-  if(c.kind==RAY_QUERY_INTERSECTION_TRIANGLE){prefix=min(prefix,c.t);}
-  var unresolved: ray_query;
-  rayQueryInitialize(&unresolved,tlas,RayDesc(0u,ray.mask.x&0xffu,first,bitcast<f32>(bitcast<u32>(prefix)+1u),ray.origin,ray.direction));
-  loop {
-   if(steps>=maxSteps){result.state.x=${GlobalSdfQueryStatus.missingField}u;return result;}
-   steps++;
-   if(!rayQueryProceed(&unresolved)){break;}
-   let candidate=rayQueryGetCandidateIntersection(&unresolved);
-   if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=prefix && (candidate.geometry_index!=0u || !worldRayQueryOpaque(candidate.instance_custom_data,candidate.primitive_index))){
+  // Query 1 visited every non-opaque candidate strictly nearer than any
+  // committed solid hit (and every candidate in [tMin, tMax] on a miss).
+  // Only an exact closest-hit tie at c.t can hide an unproved unknown after confirming c.t.
+  if(c.kind!=RAY_QUERY_INTERSECTION_TRIANGLE){
+   if(sawUnknown){
     result.state.x=${GlobalSdfQueryStatus.missingField}u;
-    result.metrics.x=candidate.t;
+    result.metrics.x=minUnknownT;
     return result;
+   }
+  }else if(sawUnknown && minUnknownT<=c.t){
+   result.state.x=${GlobalSdfQueryStatus.missingField}u;
+   result.metrics.x=minUnknownT;
+   return result;
+  }else if(worldRayQueryHasUnprovedUnknown()){
+   let tieMin=select(first,max(first,bitcast<f32>(bitcast<u32>(c.t)-1u)),c.t>0.0);
+   let tieMax=bitcast<f32>(bitcast<u32>(c.t)+1u);
+   var unresolved: ray_query;
+   rayQueryInitialize(&unresolved,tlas,RayDesc(0u,ray.mask.x&0xffu,tieMin,tieMax,ray.origin,ray.direction));
+   loop {
+    if(steps>=maxSteps){result.state.x=${GlobalSdfQueryStatus.missingField}u;return result;}
+    steps++;
+    if(!rayQueryProceed(&unresolved)){break;}
+    let candidate=rayQueryGetCandidateIntersection(&unresolved);
+    if(candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE && candidate.t>=ray.tMin && candidate.t<=c.t){
+     let coverage=select(2u,worldRayQueryCandidateCoverage(candidate.instance_custom_data,candidate.primitive_index,candidate.barycentrics),candidate.geometry_index==0u);
+     if(coverage==2u){
+      result.state.x=${GlobalSdfQueryStatus.missingField}u;
+      result.metrics.x=candidate.t;
+      return result;
+     }
+    }
    }
   }
  }
@@ -393,8 +460,8 @@ ${hitMotion ? WORLD_RAY_QUERY_HIT_MOTION_WGSL : ''}fn traceWorldRayQuery(ray: Ra
  if(c.primitive_index>=(row.z>>${WORLD_ACCELERATION_TABLE_LAYOUT.modeBits}u)){result.state.x=${GlobalSdfQueryStatus.missingField}u;return result;}
  let face=faceNormals[row.y+c.primitive_index];
  let local=face.xyz;
- let n=transpose(mat3x3f(c.world_to_object[0],c.world_to_object[1],c.world_to_object[2]))*local;
- result.state=vec4u(${GlobalSdfQueryStatus.hit}u,0u,1u,row.x);
+ let n=vec3f(dot(c.world_to_object[0],local),dot(c.world_to_object[1],local),dot(c.world_to_object[2],local));
+ result.state=vec4u(${GlobalSdfQueryStatus.hit}u,0u,steps,row.x);
  result.metrics=vec4f(c.t,0,0,1);
  result.position=vec4f(ray.origin+ray.direction*c.t,1);${
    hitMotion
@@ -422,7 +489,7 @@ ${
     : `fn traceWorld(ray: Ray, maxSteps: u32, minStepFactor: f32) -> Hit {
  return traceWorldRayQuery(ray,maxSteps,false);
 }
-fn traceWorldVisibility(ray: Ray, maxSteps: u32) -> Hit {
+fn traceWorldVisibility(ray: Ray, maxSteps: u32, minStepFactor: f32) -> Hit {
  return traceWorldRayQuery(ray,maxSteps,true);
 }
 `
@@ -430,6 +497,13 @@ fn traceWorldVisibility(ray: Ray, maxSteps: u32) -> Hit {
  var out=Candidates(vec4u(0u,0u,hit.state.x,0u),vec4u(0xffffffffu));
  if(hit.state.x==${GlobalSdfQueryStatus.hit}u){out.state=vec4u(1u,0u,hit.state.x,1u);out.ids.x=hit.state.w;}
  return out;
+}
+
+// Match ray-raster-source/ray-path-tracer exact receiver precision. A field
+// voxel clearance can skip a nearby triangle and change the first surface.
+fn worldSurfaceOrigin(position: vec3f, normal: vec3f, fieldBias: f32) -> vec3f {
+ let bias = max(1e-4, max(max(abs(position.x), abs(position.y)), abs(position.z)) * 1e-5);
+ return position + normal * bias;
 }
 `;
 
@@ -465,19 +539,15 @@ export function worldTraversalWgsl(
   hinted = false,
   approximate?: MeshDfApproxPolicy,
 ): string {
-  switch (traversal) {
-    case 'global-sdf':
-      if (approximate)
-        return `${globalSdfTraversalWgsl(preparedRoot, receiver, hinted, approximate)}${worldSurfaceOriginWgsl(traversal)}`;
-      return `${receiver ? globalSdfTraversalWgsl(false, true, hinted) : preparedRoot ? globalSdfTraversalWgsl(true) : GLOBAL_SDF_TRAVERSAL_WGSL}${worldSurfaceOriginWgsl(traversal)}`;
-    case 'ray-query':
-      return `${rayQueryTraversalWgsl(false)}${worldSurfaceOriginWgsl(traversal)}`;
-  }
+  if (traversal === 'ray-query') return rayQueryTraversalWgsl(false);
+  if (approximate) return globalSdfTraversalWgsl(preparedRoot, receiver, hinted, approximate);
+  if (receiver) return globalSdfTraversalWgsl(false, true, hinted);
+  return preparedRoot ? globalSdfTraversalWgsl(true) : GLOBAL_SDF_TRAVERSAL_WGSL;
 }
 
 /** Closest hardware triangle and its submitted world displacement for Screen Probe motion. */
 export function worldRayQueryMotionTraversalWgsl(): string {
-  return `${rayQueryTraversalWgsl(true)}${worldSurfaceOriginWgsl('ray-query')}`;
+  return rayQueryTraversalWgsl(true);
 }
 
 /** Internal sample tags; backfaces are known zero but retain their own identity. */
@@ -516,30 +586,28 @@ fn worldCardRadiance(hit: Hit, projectionMargin: f32, pointSample: bool, ray: Ra
   // Approximate DF geometry keeps its uncertainty at the Card projection seam;
   // it never borrows the exact-triangle facing or primitive qualification.
   let margin=select(projectionMargin,max(projectionMargin,hit.metrics.y),(hit.state.y&0x20000000u)!=0u);
-  let lookup=lookupCardPoint(hit.position.xyz,hit.normal.xyz,candidates.ids[k],margin,hit.state.x,settings.x,settings.y);
+  let lookup=lookupCardTexels(hit.position.xyz,hit.normal.xyz,candidates.ids[k],margin,hit.state.x,settings.x,settings.y);
   if(lookup.state.x!=${CardLookupStatus.mapped}u){continue;}
-  var radiance=vec3f(0);var nearest=0u;
-  for(var t=0u;t<4u;t++){
-   if(lookup.texels[t]==0xffffffffu){continue;}
-   if(lookup.weights[t]>lookup.weights[nearest]){nearest=t;}
-  }
+  var nearestTexel=lookup.texels.x;var nearestW=select(-1.0,lookup.weights.x,lookup.texels.x!=0xffffffffu);
+  if(lookup.texels.y!=0xffffffffu&&lookup.weights.y>nearestW){nearestTexel=lookup.texels.y;nearestW=lookup.weights.y;}
+  if(lookup.texels.z!=0xffffffffu&&lookup.weights.z>nearestW){nearestTexel=lookup.texels.z;nearestW=lookup.weights.z;}
+  if(lookup.texels.w!=0xffffffffu&&lookup.weights.w>nearestW){nearestTexel=lookup.texels.w;nearestW=lookup.weights.w;}
   if(!WORLD_HIT_NORMAL_EXACT && (hit.state.y&0x80000000u)==0u){
-   let texel=lookup.texels[nearest];let width=textureDimensions(normal).x;
-   let pixel=vec2i(i32(texel%width),i32(texel/width));
+   let width=textureDimensions(normal).x;
+   let pixel=vec2i(i32(nearestTexel%width),i32(nearestTexel/width));
    let geometric=decodeCardNormal(textureLoad(normal,pixel,0).zw);
    if(dot(ray.direction,geometric)>0.0){return vec4f(0,0,0,${WorldCardSampleStatus.backface}.0);}
   }
+  var radiance=vec3f(0);
   if(pointSample){
-   let value=cardLit[lookup.texels[nearest]];
+   let value=cardLit[nearestTexel];
    if(!(value.w>0.0)){return vec4f(0,0,0,-1);}
    radiance=value.xyz;
   }else{
-   for(var t=0u;t<4u;t++){
-    if(lookup.texels[t]==0xffffffffu||!(lookup.weights[t]>0.0)){continue;}
-    let value=cardLit[lookup.texels[t]];
-    if(!(value.w>0.0)){return vec4f(0,0,0,-1);}
-    radiance+=value.xyz*lookup.weights[t];
-   }
+   if(lookup.texels.x!=0xffffffffu&&lookup.weights.x>0.0){let v=cardLit[lookup.texels.x];if(!(v.w>0.0)){return vec4f(0,0,0,-1);}radiance+=v.xyz*lookup.weights.x;}
+   if(lookup.texels.y!=0xffffffffu&&lookup.weights.y>0.0){let v=cardLit[lookup.texels.y];if(!(v.w>0.0)){return vec4f(0,0,0,-1);}radiance+=v.xyz*lookup.weights.y;}
+   if(lookup.texels.z!=0xffffffffu&&lookup.weights.z>0.0){let v=cardLit[lookup.texels.z];if(!(v.w>0.0)){return vec4f(0,0,0,-1);}radiance+=v.xyz*lookup.weights.z;}
+   if(lookup.texels.w!=0xffffffffu&&lookup.weights.w>0.0){let v=cardLit[lookup.texels.w];if(!(v.w>0.0)){return vec4f(0,0,0,-1);}radiance+=v.xyz*lookup.weights.w;}
   }
   return vec4f(radiance,1.0);
  }

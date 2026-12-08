@@ -1,12 +1,8 @@
-import type {
-  Buffer,
-  Result,
-  RhiDevice,
-  RhiError,
-  Texture,
-  TextureView,
-} from '@forgeax/engine-rhi';
-import { err, ok, RhiError as TableError } from '@forgeax/engine-rhi';
+import type { Buffer, Result, RhiDevice, Texture, TextureView } from '@forgeax/engine-rhi';
+import { err, ok, RhiError } from '@forgeax/engine-rhi';
+import { MATERIAL_SCENE_ADDRESS_UNIT_BYTES } from '@forgeax/engine-types';
+import { writeUintTableRange } from './device/uint-table';
+import { GPU_SCENE_LAYOUTS, type GpuSceneTableLayout } from './gpu-scene-schema';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
   GPU_BUFFER_USAGE_COPY_SRC,
@@ -38,6 +34,11 @@ const TEXEL_BYTES = 16;
 const TEXTURE_WIDTH = 1024;
 const TEXTURE_USAGE_COPY_DST = 0x02;
 const TEXTURE_USAGE_TEXTURE_BINDING = 0x04;
+
+export function internalSceneRhiError(expected: string, hint: string, cause?: unknown): RhiError {
+  const error = new RhiError({ code: 'internal-error', expected, hint });
+  return cause === undefined ? error : Object.assign(error, { cause });
+}
 
 function positiveLimit(value: unknown): number {
   const limit = Number(value);
@@ -108,13 +109,10 @@ export function createGpuSceneTable(
     failure = new AggregateError([failure, cleanup], 'GPU table view and cleanup failed');
   }
   return err(
-    Object.assign(
-      new TableError({
-        code: 'internal-error',
-        expected: 'a complete table view or confirmed native cleanup',
-        hint: 'retain the original failure and retire this GPU owner',
-      }),
-      { cause: failure },
+    internalSceneRhiError(
+      'a complete table view or confirmed native cleanup',
+      'retain the original failure and retire this GPU owner',
+      failure,
     ),
   );
 }
@@ -140,13 +138,10 @@ export function destroyGpuSceneTables(
   return failures.length === 0
     ? ok(undefined)
     : err(
-        Object.assign(
-          new TableError({
-            code: 'internal-error',
-            expected: 'confirmed cleanup for every private GPU table',
-            hint: 'retain the failed allocations and retire this GPU owner',
-          }),
-          { cause: new AggregateError(failures, 'GPU table cleanup remains unconfirmed') },
+        internalSceneRhiError(
+          'confirmed cleanup for every private GPU table',
+          'retain the failed allocations and retire this GPU owner',
+          new AggregateError(failures, 'GPU table cleanup remains unconfirmed'),
         ),
       );
 }
@@ -167,23 +162,167 @@ export function writeGpuSceneTable(
     const written = device.queue.writeBuffer(table.buffer, offset, source, offset, size);
     return written.ok ? ok(size) : written;
   }
-  const first = Math.floor(offset / TEXEL_BYTES);
-  const end = Math.ceil((offset + size) / TEXEL_BYTES);
-  let texel = first;
-  while (texel < end) {
-    const x = texel % table.width;
-    const y = Math.floor(texel / table.width);
-    const lineEnd = (y + 1) * table.width;
-    const rows = x === 0 && end >= lineEnd ? Math.floor((end - texel) / table.width) : 1;
-    const width = Math.min(end, lineEnd) - texel;
-    const written = device.queue.writeTexture(
-      { texture: table.texture, origin: { x, y, z: 0 } },
-      source,
-      { offset: texel * TEXEL_BYTES, bytesPerRow: table.width * TEXEL_BYTES, rowsPerImage: rows },
-      { width, height: rows, depthOrArrayLayers: 1 },
+  return writeUintTableRange(device, table.texture, table.width, source, offset, size);
+}
+
+export const MATERIAL = {
+  name: 'GpuSceneMaterialAddress',
+  stride: MATERIAL_SCENE_ADDRESS_UNIT_BYTES,
+  fields: [],
+} as const;
+
+export type GpuSceneTables = Readonly<Record<GpuSceneTableName, GpuSceneTableResource>>;
+
+/** Cull and depth consume these three native columns independently of material storage. */
+export interface GpuSceneGeometryBindings {
+  readonly primitiveBuffer: Buffer;
+  readonly instanceBuffer: Buffer;
+  readonly transformBuffer: Buffer;
+  readonly rowCapacity: number;
+  readonly transformBytes: number;
+}
+
+export interface GpuSceneTableBindings {
+  readonly identity: object;
+  readonly geometry: GpuSceneGeometryBindings;
+  readonly materialBuffer: Buffer;
+  readonly materialBytes: number;
+}
+
+export function sceneTableBindings(
+  tables: GpuSceneTables,
+  rowCapacity: number,
+  transformBytes: number,
+  materialBytes: number,
+): GpuSceneTableBindings {
+  return {
+    identity: tables,
+    geometry: Object.freeze({
+      primitiveBuffer: tableBuffer(tables.primitive),
+      instanceBuffer: tableBuffer(tables.instance),
+      transformBuffer: tableBuffer(tables.transform),
+      rowCapacity,
+      transformBytes,
+    }),
+    materialBuffer: tableBuffer(tables.material),
+    materialBytes,
+  };
+}
+
+export function sameSceneGeometry(
+  a: GpuSceneGeometryBindings | undefined,
+  b: GpuSceneGeometryBindings,
+): boolean {
+  return (
+    a === b ||
+    (a?.primitiveBuffer === b.primitiveBuffer &&
+      a.instanceBuffer === b.instanceBuffer &&
+      a.transformBuffer === b.transformBuffer)
+  );
+}
+
+/** The row tables a texture-backed scene binds to `textureLoad` reads. */
+export interface GpuSceneTableTextures {
+  readonly primitive: TextureView;
+  readonly instance: TextureView;
+  readonly transform: TextureView;
+}
+
+export type GpuSceneTableName = keyof typeof TABLE_LAYOUTS;
+
+export const TABLE_LAYOUTS = {
+  primitive: GPU_SCENE_LAYOUTS.primitive,
+  instance: GPU_SCENE_LAYOUTS.instance,
+  transform: GPU_SCENE_LAYOUTS.transform,
+  material: MATERIAL,
+} as const satisfies Readonly<Record<string, GpuSceneTableLayout>>;
+
+export const TABLE_NAMES = Object.freeze(Object.keys(TABLE_LAYOUTS) as GpuSceneTableName[]);
+
+/**
+ * Doubling growth keeps reallocation amortized O(1) per row; slack is clamped
+ * to the rows the device can bind, and only a requirement beyond that fails.
+ */
+export function growGpuSceneTableCapacity(
+  current: number,
+  required: number,
+  stride: number,
+  limitBytes: number,
+): Result<number, RhiError> {
+  if (required <= current) return ok(current);
+  const maxRows = Math.floor(limitBytes / stride);
+  if (required > maxRows)
+    return err(
+      new RhiError({
+        code: 'limit-exceeded',
+        expected: `GPU Scene table (${required} rows x ${stride} B) fits the device table binding limit (${limitBytes} B)`,
+        hint: 'reduce resident GPU-driven rows or request a device with larger storage binding limits',
+        detail: { maxStorageBufferBindingSize: limitBytes, requestedBytes: required * stride },
+      }),
     );
-    if (!written.ok) return written;
-    texel += rows > 1 ? rows * table.width : width;
+  let next = Math.max(1, current);
+  while (next < required) next *= 2;
+  return ok(Math.min(next, maxRows));
+}
+
+export function createTables(
+  device: RhiDevice,
+  backend: GpuSceneTableBackend,
+  capacity: number,
+  materialCapacity: number,
+): Result<GpuSceneTables, RhiError> {
+  const created = {} as Record<GpuSceneTableName, GpuSceneTableResource>;
+  const captured: GpuSceneTableStorage[] = [];
+  const capture = (table: GpuSceneTableStorage) => captured.push(table);
+  try {
+    for (const name of TABLE_NAMES)
+      created[name] = createGpuSceneTable(
+        device,
+        backend,
+        `gpu-scene-${name}-table`,
+        (name === 'material' ? materialCapacity : capacity) * TABLE_LAYOUTS[name].stride,
+        capture,
+      ).unwrap();
+    return ok(created);
+  } catch (cause) {
+    const cleanup = destroyGpuSceneTables(device, captured);
+    const failure =
+      cause instanceof RhiError
+        ? cause
+        : internalSceneRhiError(
+            'complete initial GPU Scene table construction',
+            'retain construction and cleanup failures and rebuild the GPU owner',
+            cause,
+          );
+    return cleanup.ok
+      ? err(failure)
+      : err(
+          Object.assign(cleanup.error, {
+            cause: new AggregateError(
+              [failure, cleanup.error.cause],
+              'GPU table creation and cleanup failed',
+            ),
+          }),
+        );
   }
-  return ok((end - first) * TEXEL_BYTES);
+}
+
+export function tableBuffer(table: GpuSceneTableResource): Buffer {
+  if (table.kind === 'buffer') return table.buffer;
+  throw internalSceneRhiError(
+    'storage-buffer GPU Scene tables for a storage-bound consumer',
+    'read texture-backed GPU Scene tables through tableTextures',
+  );
+}
+
+/** Publish the actual texture bindings when the scene installs new physical tables. */
+export function textureTableViews(tables: GpuSceneTables): GpuSceneTableTextures | undefined {
+  const { primitive, instance, transform } = tables;
+  if (primitive.kind !== 'texture' || instance.kind !== 'texture' || transform.kind !== 'texture')
+    return undefined;
+  return Object.freeze({
+    primitive: primitive.view,
+    instance: instance.view,
+    transform: transform.view,
+  });
 }

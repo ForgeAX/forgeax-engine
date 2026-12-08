@@ -1,9 +1,40 @@
-export {
-  ANIMATION_CLIP_SAMPLES_ARTIFACT,
-  type AnimationClipSampleWindow,
-  decodeAnimationClipSamples,
-  encodeAnimationClipSamples,
-} from './animation-clip-samples.js';
+import type { PackageResponse } from '@forgeax/engine-types';
+
+/** Own an immutable response body for retained publications and native file reads. */
+export function createPackageResponse(
+  source: Uint8Array,
+  options: { readonly status?: number; readonly mediaType?: string } = {},
+): PackageResponse {
+  const bytes = source.slice();
+  const status = options.status ?? 200;
+  let used = false;
+  const consume = (): Uint8Array<ArrayBuffer> => {
+    if (used) throw new TypeError('package response body has already been consumed');
+    used = true;
+    return bytes;
+  };
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: {
+      get: (name) => (name.toLowerCase() === 'content-type' ? (options.mediaType ?? null) : null),
+    },
+    get bodyUsed() {
+      return used;
+    },
+    async arrayBuffer() {
+      return consume().buffer;
+    },
+    async text() {
+      return new TextDecoder('utf-8', { fatal: true }).decode(consume());
+    },
+    async json() {
+      return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(consume()));
+    },
+  };
+}
+
+export * from './animation-clip-samples.js';
 export { validateArtifactPath } from './artifact-path.js';
 export { decodePackBlob, type PackBlob, validatePackBlob } from './blob.js';
 export { projectPackageCatalog } from './catalog-projection.js';
@@ -13,40 +44,11 @@ export {
   encodeCatalogWire,
   readCatalogNavigationRow,
 } from './catalog-wire.js';
-export {
-  copyPackData,
-  copyPackOutputData,
-  decodePackData,
-  decodePackDataRecord,
-  encodePackData,
-  encodePackDataRecord,
-  type PackBinary,
-  packArrayKind,
-  packArrayStorage,
-  packBufferLength,
-} from './data.js';
-export {
-  fixedPublicationDependencies,
-  matchesFixedDependency,
-  validateFixedPackPublication,
-} from './fixed-publication.js';
+export * from './data.js';
+export * from './fixed-publication.js';
 export { decodeMaterialProgramWire, encodeMaterialProgramWire } from './material-program-wire.js';
-export { createPackageResponse } from './package-response.js';
 export { validatePluginAsset } from './plugin-asset.js';
-export {
-  createStaticPackProgramHost,
-  linkPackProgram,
-  loadPackProgram,
-  type PackProgram,
-  type PackProgramError,
-  type PackProgramHost,
-  type PackProgramHostFactory,
-  type PackProgramImport,
-  type PackProgramSource,
-  packProgramModuleIdentity,
-  preparePackProgram,
-  verifyPackProgram,
-} from './program.js';
+export * from './program.js';
 export {
   bindRuntimePackScope,
   createRuntimePackPublication,

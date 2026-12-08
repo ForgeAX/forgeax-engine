@@ -9,8 +9,11 @@
 // See render-error-exhaustive.test-d.ts header for the shared *.test-d.ts
 // pattern rationale.
 
+import type {
+  EngineEnvironmentError,
+  EngineEnvironmentErrorDetail,
+} from '@forgeax/engine-render/internal/backend-contract';
 import type { RhiError } from '@forgeax/engine-rhi';
-import type { EngineEnvironmentError, EngineEnvironmentErrorDetail } from '../errors/environment';
 
 function narrowEnvironmentError(err: EngineEnvironmentError): void {
   void err.reason; // string

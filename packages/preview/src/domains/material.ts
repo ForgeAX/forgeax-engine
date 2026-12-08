@@ -1,12 +1,18 @@
 import { evaluateMaterialOracle, type MaterialOracleInput } from '../evidence/oracle.js';
-import { canonicalPresentation, createCanonicalPreviewRecipe } from '../kit/canonical.js';
-import { isRecord } from '../request-schema.js';
+import { isRecord } from '../host.js';
 import {
+  finishPreviewResult,
+  invalidSubjectField,
+  nonEmptyString,
+  obsStrings,
   type ResourcePreviewArgs,
   type ResourcePreviewInput,
   type ResourceSubject,
   readResourceSubject,
-  subjectFailure,
+  requireReadyRenderer,
+  resolveOwnerFacts,
+  type subjectFailure,
+  subjectKindMismatch,
 } from './subject.js';
 
 interface MaterialSubjectInspection {
@@ -68,32 +74,13 @@ type InspectionResult =
   | { readonly ok: true; readonly value: MaterialSubjectInspection }
   | ReturnType<typeof subjectFailure>;
 
-function digest(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
 function inspectMaterialSubject(input: ResourceSubject): InspectionResult {
   if (!isRecord(input.asset) || input.asset.kind !== 'material') {
-    return subjectFailure('resource-preview-kind-mismatch', 'a MaterialAsset with kind material', {
-      phase: 'subject',
-      guid: input.guid,
-      actualKind:
-        isRecord(input.asset) && typeof input.asset.kind === 'string'
-          ? input.asset.kind
-          : 'unknown',
-    });
+    return subjectKindMismatch(input, 'a MaterialAsset with kind material');
   }
   const passes = input.asset.passes;
   if (!Array.isArray(passes) || passes.length === 0) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
-      'a MaterialAsset with at least one pass',
-      {
-        phase: 'subject',
-        guid: input.guid,
-        field: 'passes',
-      },
-    );
+    return invalidSubjectField(input.guid, 'passes', 'a MaterialAsset with at least one pass');
   }
   const first =
     passes.find((pass) => {
@@ -106,37 +93,26 @@ function inspectMaterialSubject(input: ResourceSubject): InspectionResult {
       return !/shadow|depth/i.test(String(mode));
     }) ?? passes[0];
   if (!isRecord(first) || typeof first.name !== 'string' || !isRecord(first.program)) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
-      'every material pass to declare a program',
-      {
-        phase: 'subject',
-        guid: input.guid,
-        field: 'passes[0]',
-      },
-    );
+    return invalidSubjectField(input.guid, 'passes[0]', 'every material pass to declare a program');
   }
   if (typeof first.program.module !== 'string' || first.program.module.length === 0) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
+    return invalidSubjectField(
+      input.guid,
+      'passes[0].program.module',
       'the material program module identity to be present',
-      {
-        phase: 'subject',
-        guid: input.guid,
-        field: 'passes[0].program.module',
-      },
     );
   }
-  const owner = input.asset.ownerFacts;
-  const ownerFacts = isRecord(owner) ? owner : input.ownerFacts;
-  const subjectDigest = digest(input.asset.digest ?? input.digest ?? ownerFacts?.subjectDigest);
-  const bindingsDigest = digest(input.asset.bindingsDigest ?? ownerFacts?.bindingsDigest);
-  const closureDigest = digest(input.asset.closureDigest ?? ownerFacts?.closureDigest);
+  const ownerFacts = resolveOwnerFacts(input.asset, input.ownerFacts);
+  const subjectDigest = nonEmptyString(
+    input.asset.digest ?? input.digest ?? ownerFacts?.subjectDigest,
+  );
+  const bindingsDigest = nonEmptyString(input.asset.bindingsDigest ?? ownerFacts?.bindingsDigest);
+  const closureDigest = nonEmptyString(input.asset.closureDigest ?? ownerFacts?.closureDigest);
   if (subjectDigest === undefined || bindingsDigest === undefined || closureDigest === undefined) {
-    return subjectFailure(
-      'resource-preview-subject-invalid',
+    return invalidSubjectField(
+      input.guid,
+      'ownerFacts',
       'the MaterialAsset owner to publish subject, bindings, and closure digests',
-      { phase: 'subject', guid: input.guid, field: 'ownerFacts' },
     );
   }
   return {
@@ -159,55 +135,25 @@ export async function executeMaterialPreview(
   if (!loaded.ok) return loaded;
   const inspected = inspectMaterialSubject(loaded.value);
   if (!inspected.ok) return inspected;
-  const owner = loaded.value.asset.ownerFacts;
   const sampledTextureBudget = materialSampledTextureBudgetFacts(
-    isRecord(owner) ? owner : loaded.value.ownerFacts,
+    resolveOwnerFacts(loaded.value.asset, loaded.value.ownerFacts),
   );
-  const renderer = input.renderer;
-  if (
-    renderer?.rendererReady !== true ||
-    renderer.worldReady !== true ||
-    renderer.drawCalls <= 0 ||
-    renderer.nonBlackPixels <= 0 ||
-    renderer.observation === undefined
-  )
-    return subjectFailure(
-      'resource-preview-oracle-failed',
-      'shared World and Renderer to be ready',
-      { phase: 'renderer', runId: input.runId },
-    );
+  const ready = requireReadyRenderer(input);
+  if (!ready.ok) return ready;
+  const { renderer, observation: obs } = ready;
   const observed: MaterialOracleInput['observed'] = {
-    subjectDigest: digest(renderer.observation.subjectDigest) ?? '',
-    program: digest(renderer.observation.program) ?? '',
-    pass: digest(renderer.observation.pass) ?? '',
-    bindingsDigest: digest(renderer.observation.bindingsDigest) ?? '',
-    closureDigest: digest(renderer.observation.closureDigest) ?? '',
+    ...obsStrings(obs, ['subjectDigest', 'program', 'pass', 'bindingsDigest', 'closureDigest']),
     rendererHealthy: renderer.rendererReady && renderer.worldReady,
     drawCalls: renderer.drawCalls,
     nonBlackPixels: renderer.nonBlackPixels,
   };
-  const oracle = evaluateMaterialOracle({ requested: inspected.value, observed });
-  if (oracle.status !== 'passed') {
-    return subjectFailure(
-      'resource-preview-oracle-failed',
-      'the rendered material observation to match the loaded owner facts',
-      { phase: 'oracle', runId: input.runId, ...oracle.detail },
-    );
-  }
-  return {
-    ok: true as const,
-    value: {
-      subject: {
-        kind: 'material' as const,
-        guid: args.guid,
-        digest: inspected.value.subjectDigest,
-      },
-      presentation: canonicalPresentation('material'),
-      recipe: createCanonicalPreviewRecipe('material'),
-      oracle,
-      ...(sampledTextureBudget === undefined ? {} : { sampledTextureBudget }),
-      artifacts: input.artifacts ?? [],
-    },
-    artifacts: input.artifacts ?? [],
-  };
+  return finishPreviewResult(
+    'material',
+    args.guid,
+    inspected.value.subjectDigest,
+    input,
+    evaluateMaterialOracle({ requested: inspected.value, observed }),
+    'the rendered material observation to match the loaded owner facts',
+    sampledTextureBudget === undefined ? undefined : { sampledTextureBudget },
+  );
 }

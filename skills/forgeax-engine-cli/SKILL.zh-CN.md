@@ -159,7 +159,7 @@ auto 在无 WebGPU adapter 时软件回退，hardware 要非软件适配器，so
 
 ### 脚本游玩
 
-project play <script> --json 是默认交互循环：启动临时游戏与私有 sandbox 浏览器，等首个就绪帧 html[data-forgeax-input="open"]，以 play helper 调用模块 default export，最终帧执行 dev verify（无 fatal、console/page 错误，非均匀 Canvas，健康执行；--require-ui 再要 #game-ui 子节点）。无需 dev start/revision/轮询/手写就绪等待。每次 play 固定启动成本：timings.openMs 是自身 Vite（新增/变化 Pack cooking 常 10–30 秒，否则数秒，浏览器并行启动），readyMs 是 Engine 到输入开放。每次新 browser profile；Pack 产品和 .forgeax/play/vite 优化依赖保留，一脚本覆盖多项检查。Pack 产品按内容和 Engine release 定址，不按位置：复制项目保留 .forgeax/ddc，project new 复用 Engine 包内模板及预烘焙缓存，FORGEAX_BUILD_CACHE_DIR 跨项目共享。
+project play <script> --json 是默认交互循环：启动临时游戏与私有 sandbox 浏览器，等首个就绪帧 html[data-forgeax-input="open"]，以 play helper 调用模块 default export，最终帧执行 dev verify（无 fatal、console/page 错误，非均匀 Canvas，健康执行；--require-ui 再要 #game-ui 子节点）。无需 dev start/revision/轮询/手写就绪等待。严格截图默认每张 15 秒。可用更长的数值 `package.json#forgeax.frameTimeoutMs` 延长，最多 120 秒。每次 play 固定启动成本：timings.openMs 是自身 Vite（新增/变化 Pack cooking 常 10–30 秒，否则数秒，浏览器并行启动），readyMs 是 Engine 到输入开放。每次新 browser profile；Pack 产品和 .forgeax/play/vite 优化依赖保留，一脚本覆盖多项检查。Pack 产品按内容和 Engine release 定址，不按位置：复制项目保留 .forgeax/ddc，project new 复用 Engine 包内模板及预烘焙缓存，FORGEAX_BUILD_CACHE_DIR 跨项目共享。
 
 ```js
 // scripts/playthrough.mjs (new empty projects include an editable example)

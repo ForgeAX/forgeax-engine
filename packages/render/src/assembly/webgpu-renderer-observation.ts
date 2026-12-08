@@ -1,4 +1,4 @@
-import type { Buffer, RhiDevice } from '@forgeax/engine-rhi';
+import type { Buffer, RhiDevice, Texture } from '@forgeax/engine-rhi';
 import { err, ok } from '@forgeax/engine-types';
 import {
   type FrameReceiptStaleError,
@@ -23,8 +23,8 @@ import type {
   RenderResult,
 } from '../render-contract';
 import { isFrameObservationDomain } from '../render-contract';
-import {
-  type createGpuPassTimingObservationStore,
+import type {
+  createGpuPassTimingObservationStore,
   observeGpuPassTimingDisabled,
 } from '../renderer.js';
 import { type captureMaterialDraws, observeMaterialDraws } from './draw-observation';
@@ -39,6 +39,9 @@ import {
 import type { createRenderTargetHost } from './render-target-host';
 import type { RendererObservationCaptureOwner } from './webgpu-renderer-observation-owner';
 
+const observeContractErr = (message: string) =>
+  err(new RendererContractFailureError('observe', message));
+
 /** Dispose receipt-bound readback buffers while retaining failed ownership. */
 export function disposeObservationCaptureSet(
   captures: readonly RenderPipelineObservationCapture[],
@@ -47,33 +50,35 @@ export function disposeObservationCaptureSet(
   fire: (failure: RendererContractFailureError) => void,
 ): RendererContractFailureError | undefined {
   let firstFailure: RendererContractFailureError | undefined;
+  const recordFailure = (buffer: Buffer, hadPrevious: boolean, message: string): void => {
+    const failure = new RendererContractFailureError('observe', message);
+    failures.set(buffer, failure);
+    if (!hadPrevious) fire(failure);
+    firstFailure ??= failure;
+  };
   for (const capture of captures) {
     if (destroyed.has(capture.buffer)) continue;
-    const previousFailure = failures.get(capture.buffer);
+    const hadPrevious = failures.has(capture.buffer);
     try {
       const result = capture.device.destroyBuffer(capture.buffer);
       if (result.ok) {
         destroyed.add(capture.buffer);
         failures.delete(capture.buffer);
-        continue;
+      } else {
+        recordFailure(
+          capture.buffer,
+          hadPrevious,
+          `destroying ${capture.domain} receipt-bound readback failed: ${result.error.code}`,
+        );
       }
-      const failure = new RendererContractFailureError(
-        'observe',
-        `destroying ${capture.domain} receipt-bound readback failed: ${result.error.code}`,
-      );
-      failures.set(capture.buffer, failure);
-      if (previousFailure === undefined) fire(failure);
-      firstFailure ??= failure;
     } catch (cause) {
-      const failure = new RendererContractFailureError(
-        'observe',
+      recordFailure(
+        capture.buffer,
+        hadPrevious,
         `destroying ${capture.domain} receipt-bound readback threw: ${
           cause instanceof Error ? cause.message : String(cause)
         }`,
       );
-      failures.set(capture.buffer, failure);
-      if (previousFailure === undefined) fire(failure);
-      firstFailure ??= failure;
     }
   }
   return firstFailure;
@@ -103,14 +108,10 @@ export function projectReceiptColorObservations(
         !graphGenerations.has(capture.graphGeneration),
     ) ||
     (receipt.graphGeneration !== undefined && !graphGenerations.has(receipt.graphGeneration))
-  ) {
-    return err(
-      new RendererContractFailureError(
-        'observe',
-        'receipt-bound color-domain captures crossed frame, device, backend, or graph identity',
-      ),
+  )
+    return observeContractErr(
+      'receipt-bound color-domain captures crossed frame, device, backend, or graph identity',
     );
-  }
   const captureKey = (capture: RenderPipelineObservationCapture) =>
     capture.domain === 'feature-texture'
       ? `${capture.domain}:${capture.featureTexture?.featureIdentity}:${capture.featureTexture?.viewIdentity ?? 'frame'}:${capture.featureTexture?.name}`
@@ -119,17 +120,12 @@ export function projectReceiptColorObservations(
   if (
     byDomain.size !== captures.length ||
     requestedDomains.some((domain) => !captures.some(({ capture }) => capture.domain === domain))
-  ) {
-    return err(
-      new RendererContractFailureError(
-        'observe',
-        'receipt-bound color-domain captures must contain one source per requested domain',
-      ),
+  )
+    return observeContractErr(
+      'receipt-bound color-domain captures must contain one source per requested domain',
     );
-  }
   const read: NonNullable<FrameReceiptObservation['observations']>[number][] = [];
-  for (const resolved of captures) {
-    const { capture, bytes } = resolved;
+  for (const { capture, bytes } of captures) {
     const domain = capture.domain;
     if (!requestedDomains.includes(domain)) continue;
     const observation = {
@@ -141,9 +137,7 @@ export function projectReceiptColorObservations(
         format: capture.format,
         graphGeneration: capture.graphGeneration,
         textureIdentity: getTextureIdentity(capture.texture),
-        readbackIdentity: getTextureIdentity(
-          capture.buffer as unknown as import('@forgeax/engine-rhi').Texture,
-        ),
+        readbackIdentity: getTextureIdentity(capture.buffer as unknown as Texture),
         width: capture.width,
         height: capture.height,
         bytesPerRow: capture.bytesPerRow,
@@ -151,24 +145,15 @@ export function projectReceiptColorObservations(
       },
     };
     if (domain === 'visible-surface') {
-      const records = capture.surfaceRecords;
-      if (records === undefined)
-        return err(
-          new RendererContractFailureError(
-            'observe',
-            'visible-surface capture is missing its same-frame records',
-          ),
-        );
-      read.push({ ...observation, domain, records: records.slice() });
+      if (capture.surfaceRecords === undefined)
+        return observeContractErr('visible-surface capture is missing its same-frame records');
+      read.push({ ...observation, domain, records: capture.surfaceRecords.slice() });
     } else if (domain === 'final-display') {
       read.push({ ...observation, domain, colorSpace: capture.colorSpace ?? 'srgb' });
     } else if (domain === 'feature-texture') {
       if (capture.featureTexture === undefined)
-        return err(
-          new RendererContractFailureError(
-            'observe',
-            'feature texture capture requires its declared feature and target identity',
-          ),
+        return observeContractErr(
+          'feature texture capture requires its declared feature and target identity',
         );
       read.push({ ...observation, domain, ...capture.featureTexture });
     } else {
@@ -206,58 +191,12 @@ interface RendererReceiptObservationContext {
   readonly renderTargetHost: ReturnType<typeof createRenderTargetHost>;
   readonly receiptTimings: WeakMap<FrameReceipt, Promise<VolumeTimingObservation>>;
   readonly isCaptureGenerationCurrent: () => ((generation: number) => boolean) | undefined;
+  readonly onLodOcclusionObserved?: (included: boolean) => void;
 }
 
 type DrawObservation = ReturnType<typeof observeMaterialDraws>;
 
-function requestsTargetReadback(request: FrameObservationRequest): boolean {
-  return (
-    (request.targetReadbacks?.length ?? 0) > 0 || (request.framebufferSnapshots?.length ?? 0) > 0
-  );
-}
-
-/** Pass timings ride along a frame-data observation only when explicitly requested. */
-function attachesPassTimings(
-  request: FrameObservationRequest,
-  context: RendererReceiptObservationContext,
-  includesFrameData: boolean,
-): boolean {
-  return (
-    includesFrameData &&
-    context.gpuPassTimingOptions !== undefined &&
-    request.include.includes('timings')
-  );
-}
-
-async function observeAttachedPassTimings(
-  receipt: FrameReceipt,
-  request: FrameObservationRequest,
-  context: RendererReceiptObservationContext,
-): Promise<RenderResult<GpuPassTimingObservation | undefined, RenderError>> {
-  const timingResult =
-    context.timingObservationStore === undefined
-      ? await observeGpuPassTimingDisabled(receipt, request, () => context.currentGeneration())
-      : await context.timingObservationStore.observe(receipt, request);
-  if (!timingResult.ok) return timingResult;
-  return ok(timingResult.value.timings);
-}
-
-/** A timing-enabled request without frame data, LOD or draws needs only the timing owner. */
-function isTimingOnlyRequest(
-  context: RendererReceiptObservationContext,
-  includesFrameData: boolean,
-  includesLodOcclusion: boolean,
-  includesDraws: boolean,
-): boolean {
-  return (
-    context.gpuPassTimingOptions !== undefined &&
-    !includesFrameData &&
-    !includesLodOcclusion &&
-    !includesDraws
-  );
-}
-
-function observeTimingOnly(
+function observeTimingStore(
   receipt: FrameReceipt,
   request: FrameObservationRequest,
   context: RendererReceiptObservationContext,
@@ -273,27 +212,17 @@ async function observeReceiptColorDomains(
   requestedDomains: readonly RenderPipelineObservationCapture['domain'][],
   context: RendererReceiptObservationContext,
 ): Promise<RenderResult<NonNullable<FrameReceiptObservation['observations']>, RenderError>> {
-  if (new Set(requestedDomains).size !== requestedDomains.length) {
-    return err(
-      new RendererContractFailureError(
-        'observe',
-        'each receipt-bound color domain may be requested only once',
-      ),
-    );
-  }
+  if (new Set(requestedDomains).size !== requestedDomains.length)
+    return observeContractErr('each receipt-bound color domain may be requested only once');
   const { receiptObservationCaptures, receiptObservationBuffers, destroyedObservationBuffers } =
     context.observationOwner;
   const readCaptures = receiptObservationCaptures.get(receipt);
-  if (readCaptures === undefined) {
-    return err(
-      new RendererContractFailureError(
-        'observe',
-        'receipt-bound color-domain observations were not explicitly armed before draw, are stale, duplicated, or unavailable',
-      ),
+  if (readCaptures === undefined)
+    return observeContractErr(
+      'receipt-bound color-domain observations were not explicitly armed before draw, are stale, duplicated, or unavailable',
     );
-  }
   const capturesResult = await readCaptures();
-  const receiptCaptures = receiptObservationBuffers.get(receipt);
+  const receiptCaptures = receiptObservationBuffers.get(receipt)?.captures;
   if (receiptCaptures?.every((capture) => destroyedObservationBuffers.has(capture.buffer))) {
     receiptObservationBuffers.delete(receipt);
   }
@@ -480,6 +409,44 @@ function receiptLodAndDraws(
     : { lodOcclusion: unavailableLodObservation('snapshot-too-large'), draws: tooLarge };
 }
 
+async function preCompletionTimingDecision(
+  receipt: FrameReceipt,
+  request: FrameObservationRequest,
+  context: RendererReceiptObservationContext,
+  requestedDomainsCount: number,
+  includesLodOcclusion: boolean,
+  includesDraws: boolean,
+): Promise<
+  | {
+      readonly kind: 'short-circuit';
+      readonly result: RenderResult<FrameReceiptObservation, RenderError>;
+    }
+  | { readonly kind: 'continue'; readonly timings: GpuPassTimingObservation | undefined }
+> {
+  const includesFrameData =
+    requestedDomainsCount > 0 ||
+    (request.targetReadbacks?.length ?? 0) > 0 ||
+    (request.framebufferSnapshots?.length ?? 0) > 0;
+  let timings: GpuPassTimingObservation | undefined;
+  if (
+    includesFrameData &&
+    context.gpuPassTimingOptions !== undefined &&
+    request.include.includes('timings')
+  ) {
+    const attached = await observeTimingStore(receipt, request, context);
+    if (!attached.ok) return { kind: 'short-circuit', result: attached };
+    timings = attached.value.timings;
+  }
+  if (
+    context.gpuPassTimingOptions !== undefined &&
+    !includesFrameData &&
+    !includesLodOcclusion &&
+    !includesDraws
+  )
+    return { kind: 'short-circuit', result: await observeTimingStore(receipt, request, context) };
+  return { kind: 'continue', timings };
+}
+
 /** Observe one issued receipt, rechecking its live owners after asynchronous work. */
 export async function observeRendererReceipt(
   receipt: FrameReceipt,
@@ -491,16 +458,18 @@ export async function observeRendererReceipt(
   if (stale !== undefined) return err(stale);
   const requestedDomains = (request.include as readonly string[]).filter(isFrameObservationDomain);
   const includesLodOcclusion = request.include.includes('lod-occlusion');
+  context.onLodOcclusionObserved?.(includesLodOcclusion);
   const includesDraws = request.include.includes('draws');
-  const includesFrameData = requestedDomains.length > 0 || requestsTargetReadback(request);
-  let timings: GpuPassTimingObservation | undefined;
-  if (attachesPassTimings(request, context, includesFrameData)) {
-    const attached = await observeAttachedPassTimings(receipt, request, context);
-    if (!attached.ok) return attached;
-    timings = attached.value;
-  }
-  if (isTimingOnlyRequest(context, includesFrameData, includesLodOcclusion, includesDraws))
-    return observeTimingOnly(receipt, request, context);
+  const timingStep = await preCompletionTimingDecision(
+    receipt,
+    request,
+    context,
+    requestedDomains.length,
+    includesLodOcclusion,
+    includesDraws,
+  );
+  if (timingStep.kind === 'short-circuit') return timingStep.result;
+  const { timings } = timingStep;
   const completed = await receipt.completed;
   if (!completed.ok) return completed;
   const staleAfterCompletion = staleObservationReceipt(receipt);
@@ -563,22 +532,13 @@ export function createRendererReceiptObservers(
           state.capture,
           context.lodObservationValidity(state, receipt),
         ) === undefined;
-      if (!valid() || view === undefined)
-        return unavailableGeometry(
-          'receipt-or-source-unavailable',
-          receipt.frameId,
-          receipt.deviceGeneration,
-        );
+      const unavail = (reason: Parameters<typeof unavailableGeometry>[0]) =>
+        unavailableGeometry(reason, receipt.frameId, receipt.deviceGeneration);
+      if (!valid() || view === undefined) return unavail('receipt-or-source-unavailable');
       const completed = await receipt.completed;
-      if (!completed.ok || !valid())
-        return unavailableGeometry(
-          'superseded-or-incomplete',
-          receipt.frameId,
-          receipt.deviceGeneration,
-        );
+      if (!completed.ok || !valid()) return unavail('superseded-or-incomplete');
       const observed = await view.owner.gpuDriven.observeGeometry(receipt);
-      if (!valid())
-        return unavailableGeometry('superseded', receipt.frameId, receipt.deviceGeneration);
+      if (!valid()) return unavail('superseded');
       return {
         ...observed,
         viewKey: view.viewKey,

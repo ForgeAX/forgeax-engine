@@ -142,12 +142,11 @@ export class ShadowAtlas {
     // Faces receive their retained static caster layer by copy.
     const usage =
       GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST;
-    const texDesc = cubeArrayDepthDescriptor(this.faceSize, this.layers, usage);
-    const texRes = this.device.createTexture(texDesc);
+    const texRes = this.device.createTexture(
+      cubeArrayDepthDescriptor(this.faceSize, this.layers, usage),
+    );
     if (!texRes.ok) throw texRes.error;
-    this.texture = texRes.value;
-
-    const viewRes = this.device.createTextureView(this.texture, {
+    const viewRes = this.device.createTextureView(texRes.value, {
       label: 'shadow-atlas-cube-array-view',
       dimension: 'cube-array',
       aspect: 'depth-only',
@@ -156,23 +155,15 @@ export class ShadowAtlas {
       baseMipLevel: 0,
       mipLevelCount: 1,
     });
-    if (!viewRes.ok) {
-      this.device.destroyTexture(this.texture);
-      this.texture = null;
-      throw viewRes.error;
-    }
-    this.cubeArrayView = viewRes.value;
-
-    const sampRes = this.device.createSampler({
-      ...comparisonSamplerDescriptor(),
-      compare: 'greater',
-    });
+    const sampRes = viewRes.ok
+      ? this.device.createSampler({ ...comparisonSamplerDescriptor(), compare: 'greater' })
+      : viewRes;
     if (!sampRes.ok) {
-      this.device.destroyTexture(this.texture);
-      this.texture = null;
-      this.cubeArrayView = null;
+      this.device.destroyTexture(texRes.value);
       throw sampRes.error;
     }
+    this.texture = texRes.value;
+    this.cubeArrayView = (viewRes as { readonly ok: true; readonly value: TextureView }).value;
     this.compareSampler = sampRes.value;
   }
 

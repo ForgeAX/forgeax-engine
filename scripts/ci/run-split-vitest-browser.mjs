@@ -19,7 +19,7 @@ export function browserGroupIsHostOnly(group) {
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, '../..');
-const defaultGroupSize = 16;
+const defaultGroupSize = 20;
 const defaultMaxWorkers = 1;
 const defaultGroupConcurrency = 1;
 const maxGroupConcurrency = 3;
@@ -56,15 +56,11 @@ const threeShadowBrowserFiles = new Set(
     (kind) => `packages/three/src/__tests__/shadow-${kind}.browser.test.ts`,
   ),
 );
-const threeMaterialOutputBrowserFiles = [0, 1, 2, 3].map(
-  (partition) => `packages/three/src/__tests__/material-output-${partition}.browser.test.ts`,
-);
 const topologyBrowserFile = 'apps/hello/topology/src/__tests__/topology.browser.test.ts';
 const directLightBrowserFile =
   'apps/parity/color-lighting/cases/direct-light/__tests__/direct-light.browser.test.ts';
 const instancingStaticBrowserFile =
   'apps/parity/instancing-static/src/__tests__/instances.browser.test.ts';
-const thinWrapperBrowserFile = 'packages/app/__tests__/thin-wrapper.browser.test.ts';
 const thinWrapperThrowBrowserFile = 'packages/app/__tests__/thin-wrapper-throw.browser.test.ts';
 const solarAtmosphereBrowserFiles = [
   'packages/runtime/src/__tests__/atmosphere-full-webgl2.browser.test.ts',
@@ -120,15 +116,6 @@ const renderWorkerPreloadBrowserFile =
   'packages/app/src/__tests__/render-worker-preload-errors.browser.test.ts';
 const renderWorkerPressureBrowserFile =
   'packages/app/__tests__/render-worker-pressure.browser.test.ts';
-const shadowQualityBrowserFiles = new Set([
-  'packages/runtime/src/__tests__/cube-plane-shadow-contact.browser.test.ts',
-  'packages/runtime/src/__tests__/cube-plane-shadow-contact-deferred.browser.test.ts',
-  'packages/runtime/src/__tests__/curved-shadow-receiver.browser.test.ts',
-]);
-const pixelParityCaptureBrowserFile =
-  'packages/runtime/src/__tests__/pixel-parity-capture.browser.test.ts';
-const dynamicGeometryBrowserFile =
-  'packages/runtime/src/__tests__/wave1-dynamic-geometry.browser.test.ts';
 const standardClusterWebGl2BrowserFile =
   'packages/runtime/src/__tests__/standard-cluster-webgl2.browser.test.ts';
 const wave1RecoveryBrowserFile =
@@ -155,176 +142,48 @@ const appNativeBrowserFileSeconds = new Map([
   [editorAssistanceBrowserFile, 180],
   ['packages/app/__tests__/level-runtime-split.browser.test.ts', 150],
 ]);
-const iesBrowserFiles = [
-  'packages/runtime/src/__tests__/ies-local-lights.browser.test.ts',
-  'packages/runtime/src/__tests__/ies-local-lights-publication.browser.test.ts',
-];
 const exclusiveRunnerBrowserFiles = new Set([
-  // Cold Surface expression compilation and replay need the runner to themselves.
-  ...threeSurfaceExpressionBrowserSeconds.keys(),
-  // Run 44928704684 completed only 43 of 60 frames beside another GPU group.
-  'packages/three/src/__tests__/features-1.browser.test.ts',
-  // Run 43810781689 crossed cold SSR preparation beside another heavy
-  // Renderer owner. The same four cases pass in their existing process alone.
-  'packages/runtime/src/__tests__/morph-surface.browser.test.ts',
-  // Run 43802933357 crossed the kernel's original 15 s case bound beside
-  // another GPU group; deliberate WebGL loss also races device settlement.
-  // Drain neighbors for their existing mixed batches, without a new process.
-  'packages/render/src/__tests__/portable-kernel-expansion.browser.test.ts',
+  // Genuine exclusive owners: deliberate context/device loss, CPU benchmark,
+  // and heavy multi-viewport/memory journeys.
+  'packages/engine/src/__tests__/wasm-wgpu-kernel.browser.test.ts',
   'packages/runtime/src/__tests__/webgl-context-loss.browser.test.ts',
-  // Run42247651279 exceeded its 60 s case after two volumetric-fog owners.
-  // Preserve the complete geometry, physics, shadow and TAA journey alone.
-  dynamicGeometryBrowserFile,
-  // Run42045444805: these native/replay owners exhausted both 300 s children
-  // while sharing the same runner. Retain complete cases and original bounds.
-  'packages/runtime/src/__tests__/multi-camera.browser.test.ts',
-  'packages/runtime/src/__tests__/multi-camera-publication.browser.test.ts',
-  'packages/runtime/src/__tests__/multi-camera-vfx.browser.test.ts',
-  'packages/three/src/__tests__/shadow-alpha.browser.test.ts',
-  // Run41607916066: the 15 s direct-light capture overlapped the wave/Toon
-  // group. The native observer also needs its own complete GPU realm.
-  directLightBrowserFile,
-  'packages/runtime/src/__tests__/weapon-spirit-material.browser.test.ts',
-  // Runs 41474743972 and 41546866475 exhausted unchanged native readiness
-  // bounds beside another GPU owner. Run each complete view journey alone.
-  'packages/runtime/src/__tests__/lighting-channels-views-world.browser.test.ts',
-  'packages/runtime/src/__tests__/lighting-channels-views-publication.browser.test.ts',
-  'packages/three/src/__tests__/texture.browser.test.ts',
-  // Run 41535701837 exhausted Standard's 15 s preparation bound in a mixed
-  // four-file process. Keep both native pictures, compositor and light controls.
-  pixelParityCaptureBrowserFile,
-  // Ordinary and publication IES owners retain all four cases and 19 devices.
-  // Each keeps the original process deadline without competing GPU groups.
-  ...iesBrowserFiles, // Run 41269699158 exhausted a mixed 300 s process. Keep the complete
-  // shared-renderer contact matrix away from competing software GPU owners.
-  ...shadowQualityBrowserFiles,
-  // Run 40654473789 crossed the unchanged 120 s render/reference/replay case
-  // beside a 111 s lighting-channel group on the same eight-CPU affinity set.
-  'packages/three/src/__tests__/render.browser.test.ts',
-  // Run 41591466819 crossed the unchanged 240 s directional-shadow case
-  // beside mixed Browser work. Keep its full native/reference/replay journey.
-  'packages/three/src/__tests__/shadow-directional.browser.test.ts',
-  // Run 42292831412 exhausted the unchanged 240 s Spot case while a
-  // lighting-channel group competed with its fresh-device replay work.
-  'packages/three/src/__tests__/shadow-spot.browser.test.ts',
-  // The mixed native/Three shadow proof missed its 20 s readiness bound
-  // alongside GTAO and lighting-channel groups in run 44271875944.
-  // Drain neighbors and isolate its process from the interfaces GPU tests.
-  'packages/three/src/__tests__/interop.browser.test.ts',
-  // Independent alpha material journeys keep every original pixel/replay
-  // control in separate exclusive processes under the same 300 s bound.
-  'packages/three/src/__tests__/shadow-alpha.browser.test.ts',
-  'packages/three/src/__tests__/shadow-alpha-standard.browser.test.ts',
-  // Run 44746625868 reached both recovered devices but exceeded 120 s beside
-  // Standard G-buffer replay and LOD. Keep the complete recovery gate alone.
-  wave1RecoveryBrowserFile,
-  // The complete capture passed alone on Linux after mixed group 86 stalled.
-  'packages/runtime/src/__tests__/wave1-shadow-diagnostic.browser.test.ts',
-  // Run 39457755532 exceeded 300 s beside a 237 s GPU neighbor. The complete
-  // 24-case owner later took 280.693 s alone (run 39554721730), so its cases are
-  // partitioned across four processes that keep the original deadlines.
-  ...threeMaterialOutputBrowserFiles,
-  'packages/runtime/src/__tests__/vfx-mesh-lighting.browser.test.ts',
-  'packages/runtime/src/__tests__/vfx-mesh-lighting-publication.browser.test.ts',
-  'packages/runtime/src/__tests__/image-environment-presentation.browser.test.ts',
-  ...solarAtmosphereBrowserFiles,
-  'packages/runtime/src/__tests__/volumetric-fog-world-time.browser.test.ts',
-
-  'apps/parity/color-lighting/src/visual/__tests__/vertex-color-visual.browser.test.ts',
-  'packages/runtime/src/__tests__/external-texture-perf.browser.test.ts',
+  'packages/runtime/src/__tests__/backend-selection.browser.test.ts',
+  'packages/app/__tests__/device-lost.browser.test.ts',
+  'packages/runtime/src/__tests__/wave1-rendering-recovery.browser.test.ts',
   renderWorkerPreloadBrowserFile,
-  'apps/learn-render/1.getting-started/5.transformations/src/__tests__/onerror-gate.browser.test.ts',
-  // The complete SSS App consumer journey captures both Worker layouts and
-  // exceeded its mixed eight-file group twice in PR run 38102350918. Keep the
-  // original case/process deadlines and drain other Browser work while it runs.
-  'packages/app/__tests__/subsurface.browser.test.ts',
-  // Run 38129668305 exceeded the nine-light 30 s case budget while other
-  // Browser groups shared the same CPU set. Keep all three cases and their
-  // original scene; drain the competing groups before this owner starts.
-  'packages/runtime/src/__tests__/light-casters-9-light.browser.test.ts',
+  instancingStaticBrowserFile,
+  generatedLodBrowserFile,
+  editorAssistanceBrowserFile,
+  'packages/runtime/src/__tests__/tsr-renderer.browser.test.ts',
+  'packages/runtime/src/__tests__/lighting-channels-views-world.browser.test.ts',
 ]);
 const browserProcessIsolatedFiles = new Set([
-  ...iesBrowserFiles,
-  ...appNativeBrowserFileSeconds.keys(),
-  dynamicGeometryBrowserFile,
-  standardClusterWebGl2BrowserFile,
-  'packages/runtime/src/__tests__/weapon-spirit-material.browser.test.ts',
-  // Each independent-view path owns its own 300 s case and process deadline.
-  'packages/runtime/src/__tests__/lighting-channels-views-world.browser.test.ts',
-  'packages/runtime/src/__tests__/lighting-channels-views-publication.browser.test.ts',
-  pixelParityCaptureBrowserFile,
-  ...shadowQualityBrowserFiles,
-  // Run 40671760654 exhausted one 300 s process with all three native owners.
-  // Preserve each complete journey and its existing deadline in its own process.
-  'packages/runtime/src/__tests__/point-light-decay.browser.test.ts',
-  'packages/runtime/src/__tests__/point-light-shadow.browser.test.ts',
-  'packages/runtime/src/__tests__/point-sprites.browser.test.ts',
-  'packages/three/src/__tests__/render.browser.test.ts',
-  'packages/three/src/__tests__/interop.browser.test.ts',
-  ...threeSurfaceExpressionBrowserSeconds.keys(),
-  ...threeShadowBrowserFiles,
-  ...threeMaterialOutputBrowserFiles,
-  ...threeNodeBrowserFileSeconds.keys(),
-  'packages/audio-webaudio/src/__tests__/pcm-stream.browser.test.ts',
-  ...advancedLightingBrowserFiles,
+  // Custom Vitest config owners (must remain singleton processes).
+  compatibilitySceneBrowserFile,
+  renderWorkerPreloadBrowserFile,
+  // Asset-cold dev-server pack scope owners.
   iblIrradianceBrowserFile,
   iblSpecularBrowserFile,
   transmissionBrowserFile,
   topologyBrowserFile,
-  directLightBrowserFile,
-  instancingStaticBrowserFile,
-  thinWrapperBrowserFile,
-  // Its renderer-host module mock must not share the real App/Worker owner.
+  // Module-mock and deliberate device-loss isolation.
   thinWrapperThrowBrowserFile,
-  renderWorkerPreloadBrowserFile,
-  'apps/learn-render/1.getting-started/5.transformations/src/__tests__/onerror-gate.browser.test.ts',
-  'apps/learn-render/1.getting-started/2.hello-triangle/src/__tests__/onerror-gate.browser.test.ts',
-  ...solarAtmosphereBrowserFiles,
-  'packages/runtime/src/__tests__/volumetric-fog-world-time.browser.test.ts',
-  ...surfaceProvenanceBrowserFiles,
-  'packages/runtime/src/__tests__/framebuffer-snapshot.browser.test.ts',
-  'packages/runtime/src/__tests__/image-environment-presentation.browser.test.ts',
-  'packages/runtime/src/__tests__/light-casters-9-light.browser.test.ts',
-  'packages/runtime/src/__tests__/material-mrt.browser.test.ts',
-  generatedLodBrowserFile,
-  'packages/runtime/src/__tests__/material-publication.browser.test.ts',
-  'packages/runtime/src/__tests__/canvas-texture.browser.test.ts',
-  'packages/runtime/src/__tests__/render-publication.browser.test.ts',
-  'packages/runtime/src/__tests__/lod-transition.browser.test.ts',
-  'packages/runtime/src/__tests__/barrel-distortion-output.browser.test.ts',
-  ...shortRendererBootstrapBrowserFiles,
-  'packages/runtime/src/__tests__/external-texture-perf.browser.test.ts',
-  'packages/render/src/__tests__/ssr-gpu-dispatch.browser.test.ts',
-  'packages/runtime/src/__tests__/standard-gbuffer-replay.browser.test.ts',
-  // Complete subsurface journeys retain their measured process boundaries.
-  'packages/runtime/src/__tests__/subsurface.browser.test.ts',
-  'packages/app/__tests__/subsurface.browser.test.ts',
-
-  'packages/runtime/src/__tests__/multi-camera.browser.test.ts',
-  'packages/runtime/src/__tests__/multi-camera-publication.browser.test.ts',
-  'packages/runtime/src/__tests__/multi-camera-vfx.browser.test.ts',
-  'packages/runtime/src/__tests__/render-publication.browser.test.ts',
-  'packages/runtime/src/__tests__/shadow-contact-column.browser.test.ts',
-  'packages/runtime/src/__tests__/shadow-contact-centimeter-1024.browser.test.ts',
-  'packages/runtime/src/__tests__/shadow-contact-centimeter-2048.browser.test.ts',
-  'packages/runtime/src/__tests__/shadow-contact-webgl2-column.browser.test.ts',
-  'packages/runtime/src/__tests__/shadow-contact-webgl2-centimeter.browser.test.ts',
-  'packages/app/__tests__/render-worker.browser.test.ts',
-  // Run 42870354116 exhausted the shared 300 s child after the recovery and
-  // engine-pressure receipts; keep full-Renderer pressure in its own process.
-  renderWorkerPressureBrowserFile,
-  'packages/app/__tests__/render-worker-contract.browser.test.ts',
-  'packages/app/__tests__/worker-policy.browser.test.ts',
-  'packages/app/__tests__/engine-worker-asset-loss.browser.test.ts',
-  'packages/app/__tests__/render-worker-deformation.browser.test.ts',
-  'packages/app/__tests__/render-worker-media.browser.test.ts',
-  'packages/app/__tests__/render-worker-tiles.browser.test.ts',
-  'packages/runtime/src/__tests__/vfx-mesh-lighting.browser.test.ts',
-  'packages/runtime/src/__tests__/vfx-mesh-lighting-publication.browser.test.ts',
+  'packages/runtime/src/__tests__/backend-selection.browser.test.ts',
+  'packages/runtime/src/__tests__/webgl-context-loss.browser.test.ts',
+  'packages/app/__tests__/device-lost.browser.test.ts',
   wave1RecoveryBrowserFile,
-  'packages/runtime/src/__tests__/wave1-shadow-diagnostic.browser.test.ts',
+  // Heavy memory/duration owners that exceed shared group budgets.
+  instancingStaticBrowserFile,
+  generatedLodBrowserFile,
+  editorAssistanceBrowserFile,
+  renderWorkerPressureBrowserFile,
+  'packages/runtime/src/__tests__/tsr-renderer.browser.test.ts',
+  'packages/app/__tests__/render-worker-deformation.browser.test.ts',
+  'packages/app/__tests__/worker-policy.browser.test.ts',
+  'packages/app/__tests__/render-worker.browser.test.ts',
+  'packages/runtime/src/__tests__/multi-camera.browser.test.ts',
 ]);
-const renderingGroupSize = 4;
+const renderingGroupSize = 12;
 function isRenderingBrowserFile(file) {
   return (
     file.startsWith('packages/runtime/src/__tests__/') ||
@@ -438,19 +297,17 @@ const measuredBrowserSeconds = JSON.parse(
   readFileSync(path.join(scriptDir, 'browser-file-seconds.json'), 'utf8'),
 );
 const measuredBrowserFileSeconds = new Map(Object.entries(measuredBrowserSeconds.files));
-// Dispatch complete matching children without summing unrelated per-file maxima.
+// Smooth complete timings for each exact child so one slow host cannot dominate future assignments.
 // Group construction and full-profile forecasts retain the original file table.
 const measuredCoreBrowserGroups = new Map();
 for (const run of measuredBrowserSeconds.coreProfile.sourceRuns) {
-  const receipt = JSON.parse(
-    readFileSync(path.join(scriptDir, 'browser-timing-snapshots', `${run}.json`), 'utf8'),
-  );
+  const snapshotPath = path.join(scriptDir, 'browser-timing-snapshots', `${run}.json`);
+  if (!existsSync(snapshotPath)) continue;
+  const receipt = JSON.parse(readFileSync(snapshotPath, 'utf8'));
   for (const group of receipt.groups) {
     const key = group.files.join('\n');
-    measuredCoreBrowserGroups.set(
-      key,
-      Math.max(measuredCoreBrowserGroups.get(key) ?? 0, group.processSeconds),
-    );
+    const previous = measuredCoreBrowserGroups.get(key) ?? group.processSeconds;
+    measuredCoreBrowserGroups.set(key, (previous + group.processSeconds) / 2);
   }
 }
 
@@ -489,6 +346,8 @@ function estimatedBrowserFileSeconds(file) {
   if (shadowQualitySeconds !== undefined) return shadowQualitySeconds;
   // Full native/reference/replay journeys. These are scheduling estimates;
   // unknown-file weights grouped them into a 300 s timeout in run 39384469626.
+  // All nine WaterMesh cases completed in 223.2 s before their paired child timed out.
+  if (file === 'packages/runtime/src/__tests__/water-mesh-visibility.browser.test.ts') return 225;
   if (file === compatibilitySceneBrowserFile) return 90;
   const appSeconds = appNativeBrowserFileSeconds.get(file);
   if (appSeconds !== undefined) return appSeconds;
@@ -553,10 +412,8 @@ export function browserGroupRunOrder(
     );
 }
 
-// Reserve pressure headroom on shard zero after its timeout. Preserve the
-// balanced group placement while the fallback job runs MSAA and reconnect.
-// Shard one retains the complete CSM reservation.
-export const ciBrowserShardTailSeconds = Object.freeze([210, 180, 0, 0]);
+// Reserve the serial discovery and CSM work on their physical runners.
+export const ciBrowserShardTailSeconds = Object.freeze([90, 90, 0, 0]);
 
 export function assignBrowserGroupsToShards(
   groups,
@@ -643,7 +500,7 @@ function chunk(values, size, fileWeight) {
     const cost = fileWeight(file);
     // File count alone can fill a five-minute process with several heavy
     // owners. Use the existing measurements and leave room for host variance.
-    if (group.length && (group.length >= size || seconds + cost > browserGroupTimeoutMs / 2000)) {
+    if (group.length && (group.length >= size || seconds + cost > 210)) {
       groups.push(group);
       group = [];
       seconds = 0;
@@ -656,7 +513,7 @@ function chunk(values, size, fileWeight) {
   const last = groups.at(-1);
   if (previous?.length > 2 && last?.length === 1) {
     const neighbor = previous.at(-1);
-    if (fileWeight(neighbor) + fileWeight(last[0]) <= browserGroupTimeoutMs / 2000) {
+    if (fileWeight(neighbor) + fileWeight(last[0]) <= 210) {
       previous.pop();
       last.unshift(neighbor);
     }
@@ -890,6 +747,7 @@ export function canReuseBrowserProcess(group) {
       (file) =>
         !browserProcessIsolatedFiles.has(file) &&
         !file.startsWith('apps/preview/') &&
+        file !== 'packages/runtime/src/__tests__/capsule-shadow-webgl2.browser.test.ts' &&
         file !== 'packages/app/__tests__/worker-policy.browser.test.ts' &&
         file !== 'packages/app/__tests__/engine-worker-asset-loss.browser.test.ts',
     )

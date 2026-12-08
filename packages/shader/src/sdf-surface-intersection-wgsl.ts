@@ -20,6 +20,26 @@ struct SdfSurfaceIntersection { state: u32, tLower: f32, tUpper: f32, frontFace:
  if(lo>hi){return sdfIntervalInvalid();}
  return SdfRealInterval(lo,hi,1u);
 }
+// Test exact coordinate symmetries in primitive space. If both edge vertices,
+ // the ray origin and its direction satisfy x=y (or x=-y), the ray intersects
+ // the triangle on that edge's line. The nonzero determinant excludes coplanarity.
+fn sdfSurfaceSignedEqual(x:u32,y:u32,sign:u32)->bool {
+ return (x^y)==sign || ((x|y)&0x7fffffffu)==0u;
+}
+fn sdfSurfaceProjectedEdge(ray:SdfSurfaceRay,a:vec3u,b:vec3u)->bool {
+ for(var i=0u;i<3u;i++){
+  let j=(i+1u)%3u;
+  if(!sdfSurfaceSignedEqual(ray.originLo[i],ray.originHi[i],0u) || !sdfSurfaceSignedEqual(ray.originLo[j],ray.originHi[j],0u) ||
+     !sdfSurfaceSignedEqual(ray.directionLo[i],ray.directionHi[i],0u) || !sdfSurfaceSignedEqual(ray.directionLo[j],ray.directionHi[j],0u)){continue;}
+  for(var sign=0u;sign<2u;sign++){
+   let flip=sign<<31u;
+   if(sdfSurfaceSignedEqual(a[i],a[j],flip) && sdfSurfaceSignedEqual(b[i],b[j],flip) &&
+      sdfSurfaceSignedEqual(ray.originLo[i],ray.originLo[j],flip) &&
+      sdfSurfaceSignedEqual(ray.directionLo[i],ray.directionLo[j],flip)){return true;}
+  }
+ }
+ return false;
+}
 fn sdfSurfaceTriangle(ray:SdfSurfaceRay,aBits:vec3u,bBits:vec3u,cBits:vec3u) -> SdfSurfaceIntersection {
  let unknown=SdfSurfaceIntersection(2u,0,0,0u);
  let range=sdfIntervalRaw(ray.tRange.x,ray.tRange.y);
@@ -32,7 +52,14 @@ fn sdfSurfaceTriangle(ray:SdfSurfaceRay,aBits:vec3u,bBits:vec3u,cBits:vec3u) -> 
  let p=sdfIntervalCross(d,e2);var det=sdfIntervalDot(e1,p);
  if(det.valid==0u || (det.lo<=0 && det.hi>=0)){return unknown;}
  let s=sdfIntervalVectorSubtract(o,a);let q=sdfIntervalCross(s,e1);
- var u=sdfIntervalDot(s,p);var v=sdfIntervalDot(d,q);var t=sdfIntervalDot(e2,q);
+ // Evaluate the three barycentric/time numerators with one interval dot kernel.
+ var numerators:array<SdfRealInterval,3>;
+ for(var i=0u;i<3u;i++){
+  var lhs=s;var rhs=p;
+  if(i!=0u){rhs=q;if(i==1u){lhs=d;}else{lhs=e2;}}
+  numerators[i]=sdfIntervalDot(lhs,rhs);
+ }
+ var u=numerators[0];var v=numerators[1];var t=numerators[2];
  let frontFace=select(0u,1u,det.lo>0);
  if(det.hi<0){det=sdfIntervalNegate(det);u=sdfIntervalNegate(u);v=sdfIntervalNegate(v);t=sdfIntervalNegate(t);}
  let sum=sdfIntervalAdd(u,v);
@@ -48,13 +75,29 @@ fn sdfSurfaceTriangle(ray:SdfSurfaceRay,aBits:vec3u,bBits:vec3u,cBits:vec3u) -> 
  // Only refine the unresolved path. The cyclic W numerator retains the shared
  // origin dependence lost by adding independently bounded U and V.
  let b=sdfIntervalVector(bBits,bBits);let c=sdfIntervalVector(cBits,cBits);
- var affineV=sdfIntervalDot(s,sdfIntervalCross(e1,d));
- var affineT=sdfIntervalDot(s,sdfIntervalCross(e1,e2));
- var affineW=sdfIntervalDot(sdfIntervalVectorSubtract(b,o),sdfIntervalCross(d,sdfIntervalVectorSubtract(c,b)));
- if(frontFace==0u){affineV=sdfIntervalNegate(affineV);affineT=sdfIntervalNegate(affineT);affineW=sdfIntervalNegate(affineW);}
- let refinedV=sdfSurfaceTriangleTighten(v,affineV);
+ // Each refinement is a scalar triple product in the same operand order as
+ // its independent interval certificate. Share the native cross/dot body.
+ var affine:array<SdfRealInterval,3>;
+ for(var i=0u;i<3u;i++){
+  var lhs=s;var first=e1;var second=d;
+  if(i==1u){second=e2;}
+  if(i==2u){lhs=sdfIntervalVectorSubtract(b,o);first=d;second=sdfIntervalVectorSubtract(c,b);}
+  let value=sdfIntervalDot(lhs,sdfIntervalCross(first,second));
+  if(frontFace==0u){affine[i]=sdfIntervalNegate(value);}else{affine[i]=value;}
+ }
+ let affineV=affine[0];let affineT=affine[1];let affineW=affine[2];
+ var refinedV=sdfSurfaceTriangleTighten(v,affineV);
  let refinedT=sdfSurfaceTriangleTighten(t,affineT);
- let refinedW=sdfSurfaceTriangleTighten(sdfIntervalSubtract(det,sum),affineW);
+ var refinedW=sdfSurfaceTriangleTighten(sdfIntervalSubtract(det,sum),affineW);
+ var bounds=array<SdfRealInterval,3>(u,refinedV,refinedW);
+ let starts=array<vec3u,3>(aBits,aBits,bBits);let ends=array<vec3u,3>(cBits,bBits,cBits);
+ for(var edge=0u;edge<3u;edge++){
+  let bound=bounds[edge];
+  if(bound.valid==1u && bound.lo<0.0 && bound.hi>=0.0 && sdfSurfaceProjectedEdge(ray,starts[edge],ends[edge])){
+   bounds[edge]=sdfIntervalZero();
+  }
+ }
+ u=bounds[0];refinedV=bounds[1];refinedW=bounds[2];
  let refinedTime=sdfIntervalDivide(refinedT,det);
  if(refinedV.valid==1u && refinedW.valid==1u && refinedTime.valid==1u){
   if(refinedV.hi<0 || refinedW.hi<0 || refinedTime.hi<range.lo || refinedTime.lo>range.hi){

@@ -9,19 +9,11 @@ import {
   type ValidationCode,
   validateMesh,
 } from '@forgeax/engine-modeling';
-import {
-  defineCommand,
-  type JsonValue,
-  operationCommandPath,
-  type ToolContribution,
-  type ToolJsonSchema,
-  toolJsonSchema,
-} from '@forgeax/engine-tool-runtime';
+import type { JsonValue, ToolContribution } from '@forgeax/engine-tool-runtime';
 import { pushAll } from '../arrays';
 import type { BakeMapKind } from '../compute/job';
 import type { Issue } from '../report';
 import { confineToRoot } from './confine';
-import { environmentOf, type ToolEnvironment } from './environment';
 import {
   CAPTURE_HEAP_ARG,
   CAPTURE_TIMEOUT_ARG,
@@ -29,6 +21,16 @@ import {
   type CaptureRequest,
   type CaptureResponse,
 } from './protocol';
+import {
+  CAPTURE_SIDE_PROPS,
+  captureSnapshotSide,
+  defineModelingCommand,
+  environmentOf,
+  objSchema,
+  pickDefined,
+  type ToolEnvironment,
+  toolFail,
+} from './report';
 
 /** Version tag of the `model.bake` report. */
 export const MODEL_BAKE_REPORT = 'forgeax.model.bake/1';
@@ -55,11 +57,13 @@ export interface BakeMapStats {
 export interface BakeCompareView {
   readonly view: { readonly name: string; readonly yaw: number; readonly pitch: number };
   readonly high: {
+    readonly checkpoint?: string;
     readonly source: string;
     readonly session: number;
     readonly values: Readonly<Record<string, unknown>>;
   };
   readonly low: {
+    readonly checkpoint?: string;
     readonly source: string;
     readonly session: number;
     readonly values: Readonly<Record<string, unknown>>;
@@ -92,70 +96,83 @@ export const BAKE_COMPARE_VIEWS = [
   { name: 'grazing', yaw: 80, pitch: 4 },
 ] as const;
 
-const argsSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['source', 'base', 'detail', 'resolution'],
-  properties: {
-    source: {
-      type: 'string',
-      description: 'Project-relative .pack.ts path whose build() uses model()',
-    },
-    values: {
-      type: 'object',
-      description: 'Parameter overrides; defaults come from the Pack declaration',
-    },
-    base: {
-      type: 'integer',
-      minimum: 0,
-      description: 'Session index of the low-poly receiver (needs uv0)',
-    },
-    detail: { type: 'integer', minimum: 0, description: 'Session index of the high-poly detail' },
-    maps: {
-      type: 'array',
-      items: { type: 'string', enum: BAKE_MAP_KINDS.filter((m) => m !== 'resample') },
-      description: 'Maps to bake (default ["normal", "ao"])',
-    },
-    resolution: { type: 'integer', minimum: 4, maximum: 4096, description: 'Square texture size' },
-    samples: { type: 'integer', enum: [1, 4, 9, 16], description: 'Samples per texel (default 1)' },
-    cage: {
-      type: 'object',
-      description: "Cage { offset, maxRay }, meters or 'auto' (default auto)",
-    },
-    gutter: { type: 'integer', minimum: 0, description: "Gutter texels (default 'fill')" },
-    filter: {
-      type: 'string',
-      enum: ['bspline', 'none'],
-      description: 'Reconstruction (default bspline)',
-    },
-    normals: {
-      type: 'object',
-      description: 'Base export normal mode, as passed to toMesh (default smooth)',
-    },
-    detailNormals: {
-      type: 'object',
-      description: 'Detail shading normal mode (default autoSmooth 35 degrees)',
-    },
-    ao: { type: 'object', description: 'Occlusion rays: { rays, bias, distance }' },
-    out: {
-      type: 'string',
-      description: 'Project-relative directory for <map>.png (level 0, as baked); default none',
-    },
-    compare: {
-      type: 'boolean',
-      description:
-        'Add model.render argument pairs for the high and low sessions over the front, three-quarter, top and grazing views (evidence; the deterministic gate is the golden harness)',
-    },
-    timeoutMs: CAPTURE_TIMEOUT_ARG,
-    heapMb: CAPTURE_HEAP_ARG,
+const argsSchema = objSchema(['source', 'base', 'detail', 'resolution'], {
+  source: CAPTURE_SIDE_PROPS.source,
+  values: CAPTURE_SIDE_PROPS.values,
+  base: {
+    type: 'integer',
+    minimum: 0,
+    description: 'Session index of the low-poly receiver (needs uv0)',
   },
-} as const;
+  detail: { type: 'integer', minimum: 0, description: 'Session index of the high-poly detail' },
+  baseCheckpoint: {
+    type: 'string',
+    description: 'Named receiver state before display-only geometry',
+  },
+  detailCheckpoint: { type: 'string', description: 'Named high detail state to project' },
+  maps: {
+    type: 'array',
+    items: { type: 'string', enum: BAKE_MAP_KINDS.filter((m) => m !== 'resample') },
+    description: 'Maps to bake (default ["normal", "ao"])',
+  },
+  resolution: { type: 'integer', minimum: 4, maximum: 4096, description: 'Square texture size' },
+  samples: { type: 'integer', enum: [1, 4, 9, 16], description: 'Samples per texel (default 1)' },
+  cage: {
+    type: 'object',
+    description: "Cage { offset, maxRay }, meters or 'auto' (default auto)",
+  },
+  protectMip: {
+    type: 'integer',
+    minimum: 0,
+    maximum: 12,
+    description: 'Coarsest mip level whose chart gutters must remain isolated',
+  },
+  gutter: { type: 'integer', minimum: 0, description: "Gutter texels (default 'fill')" },
+  filter: {
+    type: 'string',
+    enum: ['bspline', 'none'],
+    description: 'Reconstruction (default bspline)',
+  },
+  normals: {
+    type: 'object',
+    description: 'Base export normal mode, as passed to toMesh (default smooth)',
+  },
+  detailNormals: {
+    type: 'object',
+    description: 'Detail shading normal mode (default autoSmooth 35 degrees)',
+  },
+  ao: { type: 'object', description: 'Occlusion rays: { rays, bias, distance }' },
+  tags: {
+    type: 'object',
+    description: 'Bake group and floater tag conventions: { groupPrefix, floater }',
+  },
+  groups: {
+    type: 'object',
+    description: 'Per-group cage and direction overrides, keyed by bake group id',
+  },
+  slots: {
+    type: 'object',
+    description:
+      'High material-slot surfaces: { slot: { baseColor, roughness, metallic, emissive, emissiveIntensity } }; * is the fallback',
+  },
+  direction: {
+    description: 'Ray field: averaged, shading, face, { face: tag } or { blend: meters }',
+    anyOf: [{ enum: ['averaged', 'shading', 'face'] }, { type: 'object' }],
+  },
+  out: {
+    type: 'string',
+    description: 'Project-relative directory for <map>.png (level 0, as baked); default none',
+  },
+  compare: {
+    type: 'boolean',
+    description:
+      'Add model.render argument pairs for the high and low sessions over the front, three-quarter, top and grazing views (evidence; the deterministic gate is the golden harness)',
+  },
+  timeoutMs: CAPTURE_TIMEOUT_ARG,
+  heapMb: CAPTURE_HEAP_ARG,
+});
 
 type Execute = (request: CaptureRequest) => Promise<CaptureResponse>;
-
-function fail(error: CaptureFailure) {
-  return { ok: false, error: { ...error, detail: (error.detail ?? null) as JsonValue } } as never;
-}
 
 function stats(data: Uint8Array, size: number): BakeMapStats {
   if (data.length !== size * size * 4)
@@ -190,18 +207,13 @@ export function modelBakeTool(
   projectRoot: string,
   relativeTo: <T>(value: T) => T,
 ): ToolContribution {
-  return defineCommand(
+  return defineModelingCommand(
     {
       id: 'model.bake',
-      path: operationCommandPath('model.bake'),
       title: 'Modeling bake',
       summary:
         'Re-runs a modeling Pack build, bakes --detail onto --base (session indices) with bakeMaps and returns the forgeax.model.bake/1 report: ray hit ratio and coverage, per-map statistics, bake findings (validate({ bake }) on the base, the bake checks of the result) and pass; --out writes <map>.png, --compare adds model.render argument pairs over front, three-quarter, top and grazing views.',
-      realm: 'build',
-      argsSchema: toolJsonSchema(argsSchema as unknown as ToolJsonSchema),
-      resultSchema: toolJsonSchema({ type: 'object' } as ToolJsonSchema),
-      evidence: [],
-      capabilities: [],
+      argsSchema,
       errors: [
         'tool-invalid-args',
         'model-work-budget',
@@ -209,16 +221,14 @@ export function modelBakeTool(
         'model-invalid-argument',
         'model-precondition',
       ],
-      inputSchema: argsSchema as unknown as JsonValue,
     },
-    async (raw) => {
-      const args = raw as Record<string, unknown>;
+    async (args) => {
       const out = args.out;
       let outDir: string | undefined;
       if (typeof out === 'string') {
         outDir = confineToRoot(projectRoot, out);
         if (outDir === undefined) {
-          return fail({
+          return toolFail({
             code: 'tool-invalid-args',
             expected: 'out stays inside the project root',
             hint: 'pass a project-relative directory',
@@ -237,19 +247,20 @@ export function modelBakeTool(
           compare: _c,
           ...rest
         } = args;
-        const built = request({ ...rest, session: args[key] });
-        if ('ok' in built) return built as never;
-        const response = await capture({ ...built, snapshot: true });
-        if (!response.ok) return fail(response.error);
-        const state = response.value.state;
-        if (state === undefined) {
-          return fail({
-            code: 'model-capture-failed',
-            expected: `the capture returns the ${key} state`,
-            hint: 'inspect the capture',
-          });
-        }
-        const output = response.value.sessions[state.session]?.output;
+        const checkpoint = args[`${key}Checkpoint`];
+        const cap = await captureSnapshotSide(
+          request,
+          capture,
+          {
+            ...rest,
+            session: args[key],
+            ...(typeof checkpoint === 'string' ? { checkpoint } : {}),
+          },
+          `the capture returns the ${key} state`,
+        );
+        if (!cap.ok) return toolFail(cap.error);
+        const { state, report: capReport } = cap;
+        const output = capReport.sessions[state.session]?.output;
         sides.push({
           snapshot: state.snapshot,
           side: {
@@ -266,23 +277,24 @@ export function modelBakeTool(
         maps,
         resolution,
         mips: false,
-        ...(typeof args.samples === 'number' ? { samples: args.samples as 1 | 4 | 9 | 16 } : {}),
-        ...(args.cage !== undefined
-          ? { cage: args.cage as NonNullable<BakeSettings['cage']> }
-          : {}),
-        ...(typeof args.gutter === 'number' ? { gutter: args.gutter } : {}),
-        ...(args.filter === 'bspline' || args.filter === 'none' ? { filter: args.filter } : {}),
-        ...(args.normals !== undefined
-          ? { normals: args.normals as NonNullable<BakeSettings['normals']> }
-          : {}),
-        ...(args.detailNormals !== undefined
-          ? { detailNormals: args.detailNormals as NonNullable<BakeSettings['detailNormals']> }
-          : {}),
-        ...(args.ao !== undefined ? { ao: args.ao as NonNullable<BakeSettings['ao']> } : {}),
+        ...pickDefined(args, [
+          'samples',
+          'cage',
+          'protectMip',
+          'gutter',
+          'filter',
+          'normals',
+          'detailNormals',
+          'ao',
+          'tags',
+          'groups',
+          'slots',
+          'direction',
+        ]),
       };
       const baked = bakeMaps({ ...settings, base: base.snapshot, detail: detail.snapshot });
       if (!baked.ok) {
-        return fail({
+        return toolFail({
           code: baked.error.code,
           expected: baked.error.expected,
           hint: baked.error.hint,
@@ -341,8 +353,22 @@ export function modelBakeTool(
           ? {
               compare: BAKE_COMPARE_VIEWS.map((view) => ({
                 view,
-                high: { source, session: detail.side.session, values },
-                low: { source, session: base.side.session, values },
+                high: {
+                  source,
+                  session: detail.side.session,
+                  values,
+                  ...(detail.side.checkpoint === undefined
+                    ? {}
+                    : { checkpoint: detail.side.checkpoint }),
+                },
+                low: {
+                  source,
+                  session: base.side.session,
+                  values,
+                  ...(base.side.checkpoint === undefined
+                    ? {}
+                    : { checkpoint: base.side.checkpoint }),
+                },
               })),
             }
           : {}),

@@ -114,6 +114,9 @@ if (hit) {
 const candidates = pickVertex(world, cameraEntity, sx, sy, w, h, { limit: 5 });
 ```
 
+> [!NOTE]
+> `pickTriangle` and `pickVertex*` read CPU mesh geometry. Loading a scene with `{ usage: 'render' }` (the `game-3d` template default) releases CPU vertex/index buffers after upload, so `pickTriangle` returns `{ status: 'unavailable', reason: 'cpu-geometry-unavailable' }`. Omit `{ usage: 'render' }` or load pickable meshes with default usage.
+
 ## worldToScreen: world coordinates to screen pixels
 
 `ray.worldToScreen` is the dual of `screenToRay`: project a world-space 3D point back to screen pixels. It computes `mat4 * vec4` internally to preserve pre-division `w`; `projectPoint` discards `w` and cannot be reused.

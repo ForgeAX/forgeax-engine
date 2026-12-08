@@ -1,28 +1,15 @@
-import {
-  defineTool,
-  type SnapshotRef,
-  type ToolContribution,
-  type ToolPreviewContract,
-  type ToolSchema,
-  type ToolSubjectRef,
-} from '@forgeax/engine-tool-runtime';
-import { nativePreviewPlugin, subjectDescriptor } from './domains/subject.js';
+import type { SnapshotRef, ToolContribution, ToolSubjectRef } from '@forgeax/engine-tool-runtime';
+import { nativePreviewPlugin, nativePreviewTool } from './domains/subject.js';
 import { executeVfxPreview } from './domains/vfx.js';
-import { previewHostCapability } from './host/preview-host.js';
 import {
-  domainFailure,
-  type PreviewDomainResult,
-  type PreviewDomainRunner,
-  previewRuntimeUnavailable,
-  REQUIRED_PREVIEW_EVIDENCE,
-  validateDomainValue,
-} from './host.js';
-import {
+  createPreviewContribution,
+  enginePreviewDescriptor,
   isNonemptyString,
   isRecord,
   isSafeInteger,
-  parsePreviewRequest,
-} from './request-schema.js';
+  type PreviewDomainRunner,
+  previewArgsSchema,
+} from './host.js';
 
 export interface VfxBinding {
   readonly guid: string;
@@ -55,118 +42,80 @@ export interface VfxPreviewReport {
   readonly captureNonBlackPixels: number;
 }
 
-const vfxPreviewArgsSchema: ToolSchema<VfxPreviewRequest> = {
-  parse(value) {
-    const envelope = parsePreviewRequest(value, 'ParticleEffectAsset');
-    if (!envelope.ok) return envelope;
-    const request = envelope.value;
-    const { binding, simulation } = request;
+const vfxPreviewArgsSchema = previewArgsSchema<VfxPreviewRequest>(
+  'ParticleEffectAsset',
+  ['guid', 'effectDigest'],
+  (request) => {
+    const { effectDigest } = request.binding;
+    const sim = request.simulation;
     if (
-      !isNonemptyString(binding.effectDigest) ||
-      !isRecord(simulation) ||
-      !isSafeInteger(simulation.seed) ||
-      typeof simulation.deltaSeconds !== 'number' ||
-      simulation.deltaSeconds <= 0 ||
-      !Number.isFinite(simulation.deltaSeconds) ||
-      !isSafeInteger(simulation.frames) ||
-      simulation.frames < 1 ||
-      simulation.frames > 240
+      !isNonemptyString(effectDigest) ||
+      !isRecord(sim) ||
+      !isSafeInteger(sim.seed) ||
+      typeof sim.deltaSeconds !== 'number' ||
+      sim.deltaSeconds <= 0 ||
+      !Number.isFinite(sim.deltaSeconds) ||
+      !isSafeInteger(sim.frames) ||
+      sim.frames < 1 ||
+      sim.frames > 240
     )
       return { ok: false, error: 'expected a bound effect and bounded deterministic timeline' };
     return {
       ok: true,
       value: {
         ...request,
-        binding: { guid: request.subject.guid, effectDigest: binding.effectDigest },
-        simulation: {
-          seed: simulation.seed,
-          deltaSeconds: simulation.deltaSeconds,
-          frames: simulation.frames,
-        },
+        binding: { guid: request.subject.guid, effectDigest },
+        simulation: { seed: sim.seed, deltaSeconds: sim.deltaSeconds, frames: sim.frames },
       },
     };
   },
-  describe:
-    '{"type":"object","required":["subject","snapshot","binding","simulation"],"properties":{"subject":{"type":"object","required":["kind","guid"],"properties":{"kind":{"const":"ParticleEffectAsset"},"guid":{"type":"string"}}},"snapshot":{"type":"object","required":["revision","digest"]},"binding":{"type":"object","required":["guid","effectDigest"]},"simulation":{"type":"object","required":["seed","deltaSeconds","frames"]}}}',
-};
+  { simulation: ['seed', 'deltaSeconds', 'frames'] },
+);
 
-const vfxPreviewResultSchema: ToolSchema<unknown> = {
-  parse: (value) => ({ ok: true, value }),
-  describe: '{"type":"object","required":["subject","snapshot","report","artifacts"]}',
-};
-
-export const vfxPreviewDescriptor = {
-  id: 'asset.vfx.preview',
-  title: 'Preview particle effect asset',
-  summary: 'Runs a fixed-seed particle compute/draw timeline and captures its subject output.',
-  realm: 'engine' as const,
-  argsSchema: vfxPreviewArgsSchema,
-  resultSchema: vfxPreviewResultSchema,
-  evidence: REQUIRED_PREVIEW_EVIDENCE,
-  preview: {
-    realm: 'engine' as const,
-    subject: { kind: 'ParticleEffectAsset', guid: '<request>' },
-    snapshot: { revision: 0, digest: '<request>' },
-    requiredEvidence: REQUIRED_PREVIEW_EVIDENCE,
-  } satisfies ToolPreviewContract,
-};
+export const vfxPreviewDescriptor = enginePreviewDescriptor(
+  'vfx',
+  'Preview particle effect asset',
+  'ParticleEffectAsset',
+  'Runs a fixed-seed particle compute/draw timeline and captures its subject output.',
+  vfxPreviewArgsSchema,
+);
 
 export function vfxDeterministicDigest(request: VfxPreviewRequest): string {
   return `sha256:vfx:${request.binding.effectDigest}:${request.simulation.seed}:${request.simulation.deltaSeconds}:${request.simulation.frames}`;
 }
 
-function defaultVfxRunner(
-  request: VfxPreviewRequest,
-): Promise<PreviewDomainResult<VfxPreviewReport>> {
-  return Promise.resolve(previewRuntimeUnavailable(request.subject, request.snapshot, 'vfx'));
-}
-
 export function createVfxPreviewContribution(
-  runner: PreviewDomainRunner<VfxPreviewRequest, VfxPreviewReport> = async (request) =>
-    defaultVfxRunner(request),
+  runner?: PreviewDomainRunner<VfxPreviewRequest, VfxPreviewReport>,
 ): ToolContribution<VfxPreviewRequest, unknown> {
-  return defineTool(vfxPreviewDescriptor, async (request, context) => {
-    const result = await runner(request, context);
-    if (!result.ok) return result;
-    const report = result.value.report;
+  return createPreviewContribution('vfx', vfxPreviewDescriptor, runner, (request, report) => {
     const expectedDigest = vfxDeterministicDigest(request);
-    if (
-      report.bindingGuid !== request.subject.guid ||
-      report.seed !== request.simulation.seed ||
-      report.deltaSeconds !== request.simulation.deltaSeconds ||
-      report.frames !== request.simulation.frames ||
-      report.computeSteps !== request.simulation.frames ||
-      report.drawCalls !== request.simulation.frames ||
+    const sim = request.simulation;
+    return report.bindingGuid !== request.subject.guid ||
+      report.seed !== sim.seed ||
+      report.deltaSeconds !== sim.deltaSeconds ||
+      report.frames !== sim.frames ||
+      report.computeSteps !== sim.frames ||
+      report.drawCalls !== sim.frames ||
       report.subjectOutputDigest.length === 0 ||
       report.deterministicDigest !== expectedDigest ||
       report.captureNonBlackPixels <= 0
-    ) {
-      return domainFailure(
-        'preview-subject-falsified',
-        'the effect binding, fixed simulation input, compute/draw steps, and subject output to agree',
-        'Reject stale seed/delta reports and captures without a subject output.',
-        {
-          requestGuid: request.subject.guid,
-          reportBindingGuid: report.bindingGuid,
-          expectedDigest,
-          actualDigest: report.deterministicDigest,
-          computeSteps: report.computeSteps,
-          drawCalls: report.drawCalls,
-        },
-      );
-    }
-    const validated = validateDomainValue(result.value, request);
-    if (!validated.ok) return validated;
-    return { ok: true, value: validated.value };
+      ? {
+          expected:
+            'the effect binding, fixed simulation input, compute/draw steps, and subject output to agree',
+          hint: 'Reject stale seed/delta reports and captures without a subject output.',
+          detail: {
+            requestGuid: request.subject.guid,
+            reportBindingGuid: report.bindingGuid,
+            expectedDigest,
+            actualDigest: report.deterministicDigest,
+            computeSteps: report.computeSteps,
+            drawCalls: report.drawCalls,
+          },
+        }
+      : undefined;
   });
 }
 
-export const vfxPreview = defineTool(subjectDescriptor('vfx'), (args, context) =>
-  (async () => {
-    const host = context.require(previewHostCapability);
-    if (!host.ok) return host;
-    return host.value.withSession(async (mechanisms) => executeVfxPreview(args, mechanisms));
-  })(),
-);
+export const vfxPreview = nativePreviewTool('vfx', executeVfxPreview);
 export const vfxPreviewPlugin = nativePreviewPlugin('vfx', vfxPreview);
 export default vfxPreviewPlugin;

@@ -4,9 +4,9 @@ import {
   verifyFileStore,
   verifyRecordStore,
 } from '../../../platform/src/__tests__/storage-contract.fixture';
-import { createBrowserFileStore } from '../file-storage';
 import { createBrowserPlatform } from '../index.js';
 import {
+  createBrowserFileStore,
   createBrowserRecordStore,
   createBrowserSaveRecords,
   createIndexedDbTransaction,

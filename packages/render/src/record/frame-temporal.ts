@@ -2,6 +2,7 @@
 // temporal view with its reset reason, and the camera-owned post-process
 // parameters projected from that view at record time.
 
+import type { Mat4 } from '@forgeax/engine-math';
 import { TONEMAP_PARAMS_LAYOUT } from '@forgeax/engine-shader';
 import { standardBloomAdmitted } from '../bloom-admission';
 import { isTemporalAntialias } from '../components/camera';
@@ -19,12 +20,17 @@ import {
 } from '../features/lens-effects';
 import { LENS_FLARE_PROGRAMS, packLensFlareParams } from '../features/lens-flare';
 import {
-  effectiveMotionBlurSampleCount,
+  LIGHT_SHAFTS_PARAMS_BYTES,
+  LIGHT_SHAFTS_PROGRAMS,
+  type LightShaftsFrameInput,
+  packLightShaftsParams,
+} from '../features/light-shafts';
+import {
+  DEFAULT_MOTION_BLUR_PARAMS,
   isMotionBlurIntervalValid,
-  MOTION_BLUR_PARAMS_BYTE_SIZE,
-  motionBlurExposureScale,
   motionBlurSampleDelta,
   motionBlurTemporalDemand,
+  packMotionBlurParams,
 } from '../features/motion-blur/motion-blur-params';
 import type { PostProcessShaderEntry } from '../fullscreen-post-process-pass';
 import { OUTPUT_GAMUT_CODE } from '../output-color-space';
@@ -33,6 +39,7 @@ import type { RenderResourceScope } from '../publication/resource-scope';
 import { renderTime } from '../publication/resource-scope';
 import type { CameraSnapshot } from '../render-contract';
 import { STANDARD_OUTPUT_TRANSFORM_FEATURE_ID } from '../render-contract';
+import { hasScreenAoPrograms, ssaoUsesLighting } from '../ssao-config';
 import type { TemporalCommitOutcome } from '../temporal/frame';
 import { standardSceneTemporalDemand } from '../temporal/standard-scene-data';
 import { createTemporalView, resolveTemporalReset, type TemporalView } from '../temporal/view';
@@ -43,7 +50,20 @@ import {
 } from './barrel-distortion-frame';
 import type { RenderFrameState } from './frame-snapshot';
 import type { RenderSystemInternals } from './render-context';
-import { standardGtaoTemporalDemand } from './standard-ao-admission';
+
+function standardGtaoTemporalDemand(
+  internals: RenderSystemInternals,
+  frameState: RenderFrameState,
+): boolean {
+  const ao = frameState.installedPipelineConfig?.ambientOcclusion;
+  return (
+    (frameState.cameraStandardProfile ?? internals.standardProfile)?.renderPath === 'deferred' &&
+    ssaoUsesLighting(ao) &&
+    ao?.method === 'gtao' &&
+    ao.gtao?.temporalFilter !== false &&
+    hasScreenAoPrograms(recordContext(internals).getPipelineState(), internals.depthPyramidShaders)
+  );
+}
 
 export interface FrameClockSample {
   readonly deltaSeconds: number;
@@ -203,12 +223,15 @@ export function resolveFrameTemporal(
   fogSignature: string,
   environmentReady: boolean,
   temporalReset: boolean,
-  currentUnjitteredViewProjection: Float32Array,
+  currentUnjitteredViewProjection: Mat4,
 ) {
   const previous = frameState.temporalView.accepted;
   const motionBlurDemand = motionBlurDemandFor(camera);
   const gtao = standardGtaoTemporalDemand(internals, frameState);
-  const temporalDemand = standardSceneTemporalDemand(camera, visibleSurfaceActive || gtao);
+  const temporalDemand = standardSceneTemporalDemand(
+    camera,
+    visibleSurfaceActive || gtao || frameState.ssrSpatialAdmission?.status === 'admitted',
+  );
   const deltaSeconds =
     temporalReset || clock.invalidSampleTime
       ? Number.NaN
@@ -301,28 +324,6 @@ function stampOutputGamut(
   params.set(STANDARD_OUTPUT_TRANSFORM_FEATURE_ID, tonemap);
 }
 
-function packMotionBlurFrameParams(
-  motionBlur: NonNullable<CameraSnapshot['motionBlur']>,
-  deltaSeconds: number,
-  historyValid: boolean,
-): Uint8Array {
-  const motionBlurParams = new Uint8Array(MOTION_BLUR_PARAMS_BYTE_SIZE);
-  const motionBlurView = new DataView(motionBlurParams.buffer);
-  const uniformDeltaSeconds = Number.isFinite(deltaSeconds) ? deltaSeconds : 0;
-  motionBlurView.setFloat32(0, motionBlur.shutterAngle, true);
-  motionBlurView.setFloat32(4, motionBlur.maxRadiusPixels, true);
-  motionBlurView.setUint32(8, effectiveMotionBlurSampleCount(motionBlur.sampleCount), true);
-  motionBlurView.setUint32(12, historyValid ? 0 : 1, true);
-  motionBlurView.setFloat32(16, motionBlur.targetFps ?? 60, true);
-  motionBlurView.setFloat32(
-    20,
-    motionBlurExposureScale(uniformDeltaSeconds, motionBlur.targetFps ?? 60),
-    true,
-  );
-  motionBlurView.setFloat32(24, uniformDeltaSeconds, true);
-  return motionBlurParams;
-}
-
 function setDepthOfFieldParams(
   params: Map<string, Uint8Array>,
   camera: CameraSnapshot,
@@ -338,6 +339,113 @@ function setDepthOfFieldParams(
   for (const id of [...DEPTH_OF_FIELD_POST_PROCESS_IDS, ...DEPTH_OF_FIELD_MSAA_POST_PROCESS_IDS]) {
     params.set(id, dofParams);
   }
+}
+
+/** The view's elected directional light (outgoing direction) for sun-anchored effects. */
+export interface FrameSunInput {
+  readonly direction: ArrayLike<number>;
+  readonly intensity: number;
+}
+
+interface LightShaftsParamBlock {
+  readonly floats: Float32Array;
+  readonly bytes: Uint8Array;
+  readonly frame: { -readonly [K in keyof LightShaftsFrameInput]: LightShaftsFrameInput[K] };
+}
+
+// One retained parameter block per frame state. Encode copies it into the
+// program UBO within the same recording, so it is rewritten every frame and
+// steady-state frames allocate nothing for it.
+const lightShaftsParamBlocks = new WeakMap<RenderFrameState, LightShaftsParamBlock>();
+
+function lightShaftsParamBlock(frameState: RenderFrameState): LightShaftsParamBlock {
+  let block = lightShaftsParamBlocks.get(frameState);
+  if (block === undefined) {
+    const floats = new Float32Array(LIGHT_SHAFTS_PARAMS_BYTES / 4);
+    block = {
+      floats,
+      bytes: new Uint8Array(floats.buffer),
+      frame: {
+        viewProjection: floats,
+        cameraWorld: floats,
+        lightDirection: floats,
+        lightIntensity: 0,
+        near: 0,
+        far: 0,
+        width: 1,
+        height: 1,
+        temporalFrameIndex: 0,
+      },
+    };
+    lightShaftsParamBlocks.set(frameState, block);
+  }
+  return block;
+}
+
+function setLightShaftsParams(
+  own: Map<string, Uint8Array>,
+  frameState: RenderFrameState,
+  camera: CameraSnapshot,
+  shafts: NonNullable<CameraSnapshot['lightShafts']>,
+  sun: FrameSunInput,
+  viewProjection: ArrayLike<number>,
+  temporalView: TemporalView,
+): void {
+  const block = lightShaftsParamBlock(frameState);
+  const frame = block.frame;
+  frame.viewProjection = viewProjection;
+  frame.cameraWorld = camera.world;
+  frame.lightDirection = sun.direction;
+  frame.lightIntensity = sun.intensity;
+  frame.near = camera.near;
+  frame.far = camera.far;
+  frame.width = temporalView.input.internalWidth;
+  frame.height = temporalView.input.internalHeight;
+  frame.temporalFrameIndex = temporalView.temporalFrameIndex;
+  packLightShaftsParams(shafts, frame, block.floats);
+  for (const program of LIGHT_SHAFTS_PROGRAMS) own.set(program.name, block.bytes);
+}
+
+function bindOpticalParams(
+  own: Map<string, Uint8Array> | undefined,
+  borrowed: ReadonlyMap<string, Uint8Array>,
+  frameState: RenderFrameState,
+  camera: CameraSnapshot,
+  temporalView: TemporalView,
+  targetH: number,
+  sun: FrameSunInput | undefined,
+  viewProjection: ArrayLike<number> | undefined,
+): Map<string, Uint8Array> | undefined {
+  if (camera.lightShafts !== undefined && sun !== undefined && viewProjection !== undefined) {
+    own ??= new Map(borrowed);
+    setLightShaftsParams(
+      own,
+      frameState,
+      camera,
+      camera.lightShafts,
+      sun,
+      viewProjection,
+      temporalView,
+    );
+  }
+  if (camera.depthOfField !== undefined) {
+    own ??= new Map(borrowed);
+    setDepthOfFieldParams(own, camera, camera.depthOfField, {
+      width: temporalView.input.width,
+      height: targetH,
+    });
+  }
+  if (camera.lensFlare !== undefined) {
+    own ??= new Map(borrowed);
+    const lensFlareParams = packLensFlareParams(
+      camera.lensFlare,
+      standardBloomAdmitted(camera) ? camera.bloomIntensity : 0,
+    );
+    for (const program of LENS_FLARE_PROGRAMS) {
+      if (program.params !== undefined) own.set(program.name, lensFlareParams);
+    }
+  }
+  return own;
 }
 
 /**
@@ -358,6 +466,8 @@ export function buildFramePostProcessParams(
   barrelMapping: ReturnType<typeof resolveSubmittedBarrelMapping>,
   featureEffects: ReadonlyMap<string, PostProcessShaderEntry>,
   nativeDisplayGrade = false,
+  sun?: FrameSunInput,
+  viewProjection?: ArrayLike<number>,
 ): ReadonlyMap<string, Uint8Array> {
   // Native display issues lens, white balance and output gamut from its current camera UBO.
   // Explicit and feature-owned bytes remain addressable by other fullscreen readers.
@@ -369,21 +479,36 @@ export function buildFramePostProcessParams(
       own.set(id, effect.frameParams);
     }
   }
+  if (!nativeDisplayGrade || camera.postProcessing !== false)
+    own = bindOpticalParams(
+      own,
+      postProcessParams,
+      frameState,
+      camera,
+      temporalView,
+      targetH,
+      sun,
+      viewProjection,
+    );
+  if (camera.motionBlur !== undefined && motionBlurDemand) {
+    own ??= new Map(postProcessParams);
+    own.set(
+      'forgeax.motion-blur',
+      packMotionBlurParams(
+        camera.motionBlur,
+        camera.motionBlur.targetFps ?? DEFAULT_MOTION_BLUR_PARAMS.targetFps,
+        deltaSeconds,
+        !temporalView.historyValid,
+      ),
+    );
+  }
+  if (barrelMapping !== undefined && barrelMapping.strength > 0) {
+    own ??= new Map(postProcessParams);
+    own.set(BARREL_DISTORTION_POST_PROCESS_ID, packBarrelDistortionParams(barrelMapping));
+  }
   if (nativeDisplayGrade) return own ?? postProcessParams;
   const params = own ?? new Map(postProcessParams);
   stampOutputGamut(internals, postProcessParams, params);
-  if (camera.motionBlur !== undefined && motionBlurDemand) {
-    params.set(
-      'forgeax.motion-blur',
-      packMotionBlurFrameParams(camera.motionBlur, deltaSeconds, temporalView.historyValid),
-    );
-  }
-  if (camera.depthOfField !== undefined) {
-    setDepthOfFieldParams(params, camera, camera.depthOfField, {
-      width: temporalView.input.width,
-      height: targetH,
-    });
-  }
   if (
     camera.lensEffects !== undefined ||
     internals.getPostProcessParamsBuffer?.(LENS_EFFECTS_POST_PROCESS_ID) !== undefined
@@ -396,18 +521,6 @@ export function buildFramePostProcessParams(
       CHROMATIC_ABERRATION_POST_PROCESS_ID,
       packChromaticAberrationParams(camera.lensEffects),
     );
-  }
-  if (camera.lensFlare !== undefined) {
-    const lensFlareParams = packLensFlareParams(
-      camera.lensFlare,
-      standardBloomAdmitted(camera) ? camera.bloomIntensity : 0,
-    );
-    for (const program of LENS_FLARE_PROGRAMS) {
-      if (program.params !== undefined) params.set(program.name, lensFlareParams);
-    }
-  }
-  if (barrelMapping !== undefined && barrelMapping.strength > 0) {
-    params.set(BARREL_DISTORTION_POST_PROCESS_ID, packBarrelDistortionParams(barrelMapping));
   }
   return params;
 }

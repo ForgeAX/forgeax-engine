@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { surfaceSamples } from '../compute/mesh-query';
 import { encodeSnapshot } from '../fxem';
 import { faceNormal, facesVolume } from '../geom';
 import { EDGE_SHARP } from '../mesh';
@@ -8,6 +7,35 @@ import { type Model, model } from '../model';
 import { sel } from '../selectors';
 
 type T3 = [number, number, number];
+
+function surfaceSamples(points: Float64Array, corners: Int32Array): T3[] {
+  const at = (i: number): T3 => [
+    points[i * 3] as number,
+    points[i * 3 + 1] as number,
+    points[i * 3 + 2] as number,
+  ];
+  const out: T3[] = [];
+  const seen = new Set<number>();
+  for (let t = 0; t < corners.length; t += 3) {
+    const ia = corners[t] as number;
+    const ib = corners[t + 1] as number;
+    const ic = corners[t + 2] as number;
+    for (const v of [ia, ib, ic]) {
+      if (!seen.has(v)) {
+        seen.add(v);
+        out.push(at(v));
+      }
+    }
+    const a = at(ia);
+    const b = at(ib);
+    const c = at(ic);
+    out.push([(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3]);
+    out.push([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2]);
+    out.push([(b[0] + c[0]) / 2, (b[1] + c[1]) / 2, (b[2] + c[2]) / 2]);
+    out.push([(c[0] + a[0]) / 2, (c[1] + a[1]) / 2, (c[2] + a[2]) / 2]);
+  }
+  return out;
+}
 
 /**
  * A 1 m hub with six 1.1 x 1.1 x 0.1 m plates flush on its faces, shifted by 5 cm so each
@@ -114,7 +142,14 @@ describe('lowpoly', () => {
       exactError: 'model-partial',
       clusters: 1,
     });
-    expect(info.lost).toMatchObject({ materials: { paint: edgeFaces } });
+    const paintIndex = m.editMesh.materialNames.indexOf('paint');
+    const paintKept = m.editMesh
+      .faces()
+      .filter((f) => m.editMesh.fMaterial[f] === paintIndex).length;
+    const paintLost = Math.max(0, edgeFaces - paintKept);
+    expect((info.lost as { materials: Record<string, number> }).materials.paint ?? 0).toBe(
+      paintLost,
+    );
     expect(info.lost).not.toHaveProperty('materials.steel');
     const kept = m.editMesh.faces().filter((f) => m.editMesh.fMaterial[f] === steel);
     expect(kept.length).toBeGreaterThan(0);
@@ -176,7 +211,6 @@ describe('lowpoly', () => {
     const hub = mesh.tagIndex('hub', false);
     const plate = mesh.tagIndex('plate0p', false);
     let hubFaces = 0;
-    let plateFaces = 0;
     let plateCorners = 0;
     for (const f of mesh.faces()) {
       if (mesh.hasTag(f, hub)) {
@@ -185,7 +219,6 @@ describe('lowpoly', () => {
       }
       if (mesh.hasTag(f, plate)) {
         mesh.fMaterial[f] = steel;
-        plateFaces++;
         for (const h of mesh.faceHalves(f)) {
           mesh.setCorner('uv0', h, [0.5, 0.5]);
           plateCorners++;
@@ -197,11 +230,13 @@ describe('lowpoly', () => {
     expect(info).toMatchObject({ union: 'voxel', fallback: false });
     expect(info.lost).toEqual({
       labels: { rail: hubFaces },
-      materials: { steel: plateFaces },
+      materials: {},
       corners: { uv0: plateCorners },
+      roles: {},
+      seams: 0,
       bySource: {
         hub: { labels: hubFaces, materials: 0, corners: 0 },
-        plate0p: { labels: 0, materials: plateFaces, corners: plateCorners },
+        plate0p: { labels: 0, materials: 0, corners: plateCorners },
       },
     });
   });
@@ -213,6 +248,8 @@ describe('lowpoly', () => {
       labels: {},
       materials: {},
       corners: {},
+      roles: {},
+      seams: 0,
       bySource: {},
     });
     const exact = model();

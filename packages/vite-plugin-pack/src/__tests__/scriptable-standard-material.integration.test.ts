@@ -276,8 +276,13 @@ it('reuses a Standard source template across generations and selects programs af
     const program = selectMaterialPassProgram(projection, 'forward', context);
     const family = shaderRegistry.materialShaderManifestEntry(program.specializationKey);
     if (family === undefined) throw new Error('Material coverage selections required');
-    expect(family.variants).toHaveLength(4);
-    const clipping = findVariantByDefines(family, { CLIPPING_PLANES: true, LOD_DITHER: false });
+    // Four coverage forms, each with its inline-reflection sibling.
+    expect(family.variants).toHaveLength(8);
+    const clipping = findVariantByDefines(family, {
+      CLIPPING_PLANES: true,
+      LOD_DITHER: false,
+      FORWARD_INLINE_SSR: false,
+    });
     if (clipping === undefined) throw new Error('Clipping selection required');
     expect(selected).toHaveBeenCalledTimes(3);
     const clippedSource = clipping.composedWgsl;

@@ -1,5 +1,6 @@
 import type { Buffer, QuerySet, RhiCommandEncoder, RhiDevice, RhiError } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
+import type { DeviceScope } from '../device/device-scope';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
   GPU_BUFFER_USAGE_COPY_SRC,
@@ -8,34 +9,28 @@ import {
 } from '../gpu-usage';
 
 // The pass descriptor timestampWrites API needs one pair per actual raster or
-// compute pass. Keep the capture bounded so enabling timing cannot turn into an
-// unbounded query allocation on a pathological graph.
-const MAX_CAPTURE_PASSES = 64;
+// compute pass. Keep the capture bounded while covering full Screen-Probe GI +
+// HWRT + TSR graphs (~90 passes) so DynamicResolution feedback never stalls
+// in an overflow-and-retry loop.
+const MAX_CAPTURE_PASSES = 256;
 const QUERY_COUNT = MAX_CAPTURE_PASSES * 2;
 const QUERY_RESULT_BYTES = 8;
 const READBACK_BYTES = QUERY_COUNT * QUERY_RESULT_BYTES;
-const PASS_NAMES = [
+const CLOUD_PASS_NAMES: ReadonlySet<string> = new Set([
+  'cloud-layer-shadow',
+  'cloud-analytic-trace',
+  'cloud-sampled-trace',
+  'cloud-mode0-probe',
+  'cloud-mode0-history-clear',
+  'cloud-layer-transport',
+  'cloud-layer-resolve',
+]);
+const VOLUME_ONLY_PASS_NAMES: ReadonlySet<string> = new Set([
   'volume-inject',
   'volume-integrate',
   'volume-temporal',
   'volume-composite',
-  'cloud-layer-shadow',
-  'cloud-analytic-trace',
-  'cloud-sampled-trace',
-  'cloud-mode0-probe',
-  'cloud-mode0-history-clear',
-  'cloud-layer-transport',
-  'cloud-layer-resolve',
-] as const;
-const CLOUD_PASS_NAMES = [
-  'cloud-layer-shadow',
-  'cloud-analytic-trace',
-  'cloud-sampled-trace',
-  'cloud-mode0-probe',
-  'cloud-mode0-history-clear',
-  'cloud-layer-transport',
-  'cloud-layer-resolve',
-] as const;
+]);
 
 type TimedPassKind = 'raster' | 'compute';
 
@@ -76,6 +71,39 @@ function unavailable(reason: string): VolumeTimingObservation {
   return Object.freeze({ status: 'unavailable', reason });
 }
 
+interface PooledTimingSlot {
+  readonly device: RhiDevice;
+  readonly querySet: QuerySet;
+  readonly resolveBuffer: Buffer;
+  readonly readbackBuffer: Buffer;
+  readonly periodNanoseconds: number;
+  inUse: boolean;
+  disposed: boolean;
+  destroyed: boolean;
+}
+
+const pooledTimingSlots = new WeakMap<DeviceScope, PooledTimingSlot>();
+
+function destroyPooledSlot(slot: PooledTimingSlot): void {
+  if (slot.destroyed) return;
+  slot.destroyed = true;
+  try {
+    slot.device.destroyBuffer(slot.readbackBuffer);
+  } catch {
+    // Device loss may already own backend teardown.
+  }
+  try {
+    slot.device.destroyBuffer(slot.resolveBuffer);
+  } catch {
+    // Device loss may already own backend teardown.
+  }
+  try {
+    slot.device.destroyQuerySet(slot.querySet);
+  } catch {
+    // Device loss may already own backend teardown.
+  }
+}
+
 /**
  * Renderer-owned timestamp capture for the authored volume graph. Query
  * resources are private to one accepted submit and never cross the receipt
@@ -88,6 +116,7 @@ export class GpuTimingCapture {
   readonly #resolveBuffer: Buffer;
   readonly #readbackBuffer: Buffer;
   readonly #periodNanoseconds: number;
+  readonly #pooledSlot: PooledTimingSlot | undefined;
   readonly #passes: TimedPass[] = [];
   #resolved = false;
   #submitted = false;
@@ -103,12 +132,96 @@ export class GpuTimingCapture {
     resolveBuffer: Buffer,
     readbackBuffer: Buffer,
     periodNanoseconds: number,
+    pooledSlot?: PooledTimingSlot,
   ) {
     this.#device = device;
     this.#querySet = querySet;
     this.#resolveBuffer = resolveBuffer;
     this.#readbackBuffer = readbackBuffer;
     this.#periodNanoseconds = periodNanoseconds;
+    this.#pooledSlot = pooledSlot;
+  }
+
+  /**
+   * Acquire a device-scoped reusable capture for bounded 1-in-flight feedback
+   * (e.g. DynamicResolution). Reuses one QuerySet + resolve/readback buffer
+   * pair per live DeviceScope instead of creating and destroying GPU objects
+   * on every sample, and destroys them when the DeviceScope is disposed.
+   */
+  static acquire(
+    device: RhiDevice,
+    scope: DeviceScope | undefined,
+  ): Result<GpuTimingCapture | undefined, RhiError> {
+    if (scope === undefined || !scope.isAlive()) return GpuTimingCapture.create(device);
+    let slot = pooledTimingSlots.get(scope);
+    if (slot !== undefined && !slot.disposed && !slot.destroyed && slot.device === device) {
+      if (slot.inUse) return ok(undefined);
+      slot.inUse = true;
+      return ok(
+        new GpuTimingCapture(
+          device,
+          slot.querySet,
+          slot.resolveBuffer,
+          slot.readbackBuffer,
+          slot.periodNanoseconds,
+          slot,
+        ),
+      );
+    }
+    const period = device.caps.timestampPeriodNanoseconds;
+    if (!device.caps.timestampQuery || period === null || !Number.isFinite(period) || period <= 0) {
+      return ok(undefined);
+    }
+    const querySet = device.createQuerySet({
+      label: 'volume-timing',
+      type: 'timestamp',
+      count: QUERY_COUNT,
+    });
+    if (!querySet.ok) return querySet;
+    const resolveBuffer = device.createBuffer({
+      label: 'volume-timing.resolve',
+      size: READBACK_BYTES,
+      usage: GPU_BUFFER_USAGE_QUERY_RESOLVE | GPU_BUFFER_USAGE_COPY_SRC,
+    });
+    if (!resolveBuffer.ok) {
+      device.destroyQuerySet(querySet.value);
+      return resolveBuffer;
+    }
+    const readbackBuffer = device.createBuffer({
+      label: 'volume-timing.readback',
+      size: READBACK_BYTES,
+      usage: GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_COPY_DST,
+    });
+    if (!readbackBuffer.ok) {
+      device.destroyBuffer(resolveBuffer.value);
+      device.destroyQuerySet(querySet.value);
+      return readbackBuffer;
+    }
+    slot = {
+      device,
+      querySet: querySet.value,
+      resolveBuffer: resolveBuffer.value,
+      readbackBuffer: readbackBuffer.value,
+      periodNanoseconds: period,
+      inUse: true,
+      disposed: false,
+      destroyed: false,
+    };
+    pooledTimingSlots.set(scope, slot);
+    scope._adopt('buffer', slot, (owned) => {
+      owned.disposed = true;
+      if (!owned.inUse) destroyPooledSlot(owned);
+    });
+    return ok(
+      new GpuTimingCapture(
+        device,
+        slot.querySet,
+        slot.resolveBuffer,
+        slot.readbackBuffer,
+        period,
+        slot,
+      ),
+    );
   }
 
   static create(device: RhiDevice): Result<GpuTimingCapture | undefined, RhiError> {
@@ -164,24 +277,20 @@ export class GpuTimingCapture {
   ): GpuTimingPassTimestampWrites | undefined {
     if (this.#unavailableReason !== undefined || this.#resolved || this.#discarded) return;
     const existing = this.#passes.find((pass) => pass.executionIndex === executionIndex);
-    if (existing !== undefined) {
-      return {
-        querySet: this.#querySet,
-        beginningOfPassWriteIndex: existing.queryIndex * 2,
-        endOfPassWriteIndex: existing.queryIndex * 2 + 1,
-      };
+    let queryIndex = existing?.queryIndex;
+    if (queryIndex === undefined) {
+      if (this.#passes.length >= MAX_CAPTURE_PASSES) {
+        this.#unavailableReason = `timestamp capture exceeded ${MAX_CAPTURE_PASSES} pass pairs`;
+        return;
+      }
+      queryIndex = this.#passes.length;
+      this.#passes.push({ name, kind, executionIndex, queryIndex });
+      this.#frameStarted = true;
     }
-    if (this.#passes.length >= MAX_CAPTURE_PASSES) {
-      this.#unavailableReason = `timestamp capture exceeded ${MAX_CAPTURE_PASSES} pass pairs`;
-      return;
-    }
-    const index = this.#passes.length;
-    this.#passes.push({ name, kind, executionIndex, queryIndex: index });
-    this.#frameStarted = true;
     return {
       querySet: this.#querySet,
-      beginningOfPassWriteIndex: index * 2,
-      endOfPassWriteIndex: index * 2 + 1,
+      beginningOfPassWriteIndex: queryIndex * 2,
+      endOfPassWriteIndex: queryIndex * 2 + 1,
     };
   }
 
@@ -262,55 +371,40 @@ export class GpuTimingCapture {
           begin: values.getBigUint64(index * 2 * QUERY_RESULT_BYTES, true),
           end: values.getBigUint64((index * 2 + 1) * QUERY_RESULT_BYTES, true),
         }));
+        const toMs = (begin: bigint, end: bigint) =>
+          (Number(end - begin) * this.#periodNanoseconds) / 1_000_000;
         const envelope = (entries: typeof decoded): { begin: bigint; end: bigint } | undefined => {
           const first = entries[0];
           if (first === undefined) return;
-          let begin = first.begin;
-          let end = first.end;
+          let { begin, end } = first;
           for (const entry of entries) {
             if (entry.begin < begin) begin = entry.begin;
             if (entry.end > end) end = entry.end;
           }
           return { begin, end };
         };
+        const envelopeMs = (entries: typeof decoded): number => {
+          const span = envelope(entries);
+          return span === undefined ? 0 : toMs(span.begin, span.end);
+        };
         const frame = envelope(decoded);
-        const frameBegin = frame?.begin;
-        const frameEnd = frame?.end;
         if (
-          frameBegin === undefined ||
-          frameEnd === undefined ||
-          frameEnd <= frameBegin ||
+          frame === undefined ||
+          frame.end <= frame.begin ||
           decoded.some(({ end, begin }) => end < begin)
         ) {
           mapped.value.unmap();
           this.#dispose();
           return unavailable('timestamp query returned a non-positive frame interval');
         }
-        const volumeDecoded = decoded.filter(({ name }) =>
-          PASS_NAMES.includes(name as (typeof PASS_NAMES)[number]),
-        );
-        const cloudDecoded = volumeDecoded.filter(({ name }) =>
-          CLOUD_PASS_NAMES.includes(name as (typeof CLOUD_PASS_NAMES)[number]),
-        );
-        const volumeOnlyDecoded = volumeDecoded.filter(
-          ({ name }) => !CLOUD_PASS_NAMES.includes(name as (typeof CLOUD_PASS_NAMES)[number]),
-        );
-        const passes = volumeOnlyDecoded.map(({ name, begin, end }) => ({
-          name,
-          milliseconds: (Number(end - begin) * this.#periodNanoseconds) / 1_000_000,
-        }));
-        const cloudPasses = cloudDecoded.map(({ name, begin, end }) => ({
-          name,
-          milliseconds: (Number(end - begin) * this.#periodNanoseconds) / 1_000_000,
-        }));
-        const frameMs = (Number(frameEnd - frameBegin) * this.#periodNanoseconds) / 1_000_000;
-        const volume = envelope(volumeOnlyDecoded);
-        const firstBegin = volume?.begin;
-        const lastEnd = volume?.end;
-        const totalMs =
-          firstBegin === undefined || lastEnd === undefined
-            ? 0
-            : (Number(lastEnd - firstBegin) * this.#periodNanoseconds) / 1_000_000;
+        const volumeOnlyDecoded = decoded.filter(({ name }) => VOLUME_ONLY_PASS_NAMES.has(name));
+        const cloudDecoded = decoded.filter(({ name }) => CLOUD_PASS_NAMES.has(name));
+        const mapPasses = (entries: typeof decoded) =>
+          entries.map(({ name, begin, end }) => ({ name, milliseconds: toMs(begin, end) }));
+        const passes = mapPasses(volumeOnlyDecoded);
+        const cloudPasses = mapPasses(cloudDecoded);
+        const frameMs = toMs(frame.begin, frame.end);
+        const totalMs = envelopeMs(volumeOnlyDecoded);
         mapped.value.unmap();
         this.#dispose();
         if (
@@ -321,13 +415,6 @@ export class GpuTimingCapture {
         ) {
           return unavailable('timestamp query returned a non-finite duration');
         }
-        const cloud = envelope(cloudDecoded);
-        const cloudFirstBegin = cloud?.begin;
-        const cloudLastEnd = cloud?.end;
-        const cloudTotalMs =
-          cloudFirstBegin === undefined || cloudLastEnd === undefined
-            ? 0
-            : (Number(cloudLastEnd - cloudFirstBegin) * this.#periodNanoseconds) / 1_000_000;
         return Object.freeze({
           status: 'ready',
           unit: 'ms',
@@ -336,7 +423,7 @@ export class GpuTimingCapture {
           passes,
           ...(cloudPasses.length === 0
             ? {}
-            : { cloud: Object.freeze({ totalMs: cloudTotalMs, passes: cloudPasses }) }),
+            : { cloud: Object.freeze({ totalMs: envelopeMs(cloudDecoded), passes: cloudPasses }) }),
         });
       })
       .catch((cause: unknown) => {
@@ -349,6 +436,11 @@ export class GpuTimingCapture {
   #dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    if (this.#pooledSlot !== undefined) {
+      this.#pooledSlot.inUse = false;
+      if (this.#pooledSlot.disposed) destroyPooledSlot(this.#pooledSlot);
+      return;
+    }
     this.#device.destroyBuffer(this.#resolveBuffer);
     this.#device.destroyBuffer(this.#readbackBuffer);
     this.#device.destroyQuerySet(this.#querySet);

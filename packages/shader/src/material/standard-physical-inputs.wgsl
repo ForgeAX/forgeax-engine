@@ -1,6 +1,9 @@
 #define_import_path forgeax_material::standard_physical_inputs
-#import forgeax_view::common::{sampleMaterialTexture}
-#import forgeax_material::texture_coordinates::{materialUvLinear}
+#ifdef SHEEN_AVAILABLE
+#import forgeax_pbr::sheen::{SheenLayer}
+#endif
+#import forgeax_view::common::{view, sampleMaterialTextureBiased}
+#import forgeax_material::texture_coordinates::{materialUvLinear, materialUvOffset}
 #import forgeax_pbr::tbn::{applyTBN, decodeTangentSpaceNormalRg, scaleTangentSpaceNormal}
 
 // Composed with the selected MaterialParameters provider. Each layer evaluates
@@ -25,7 +28,7 @@ fn transformedMaterialUv(transform : vec4<f32>, metadata : vec4<f32>, rotation :
   if (metadata.x >= 6.0) { source = uvs[3].xy; }
   if (metadata.x >= 7.0) { source = uvs[3].zw; }
 #endif
-  return materialUvLinear(source, transform, rotation) + transform.xy;
+  return materialUvLinear(source, transform, rotation) + materialUvOffset(transform, rotation, view.fogHeightOpacity.w);
 }
 #endif
 
@@ -52,7 +55,7 @@ fn evaluateStandardSpecular(uvs : PhysicalMaterialUvs, metallic : f32, dielectri
       material.specularColorTextureCoordinatesRotation,
       uvs,
     );
-    specularColor = specularColor * sampleMaterialTexture(
+    specularColor = specularColor * sampleMaterialTextureBiased(
       specularColorTexture,
       specularColorTexture_sampler,
       specularUv,
@@ -69,7 +72,7 @@ fn evaluateStandardSpecular(uvs : PhysicalMaterialUvs, metallic : f32, dielectri
       material.specularTextureCoordinatesRotation,
       uvs,
     );
-    specularWeight = specularWeight * sampleMaterialTexture(
+    specularWeight = specularWeight * sampleMaterialTextureBiased(
       specularTexture,
       specularTexture_sampler,
       specularWeightUv,
@@ -94,7 +97,7 @@ fn evaluateStandardAnisotropy(uvs : PhysicalMaterialUvs) -> vec4<f32> {
       material.anisotropyTextureCoordinatesRotation,
       uvs,
     );
-    let anisotropySample = sampleMaterialTexture(
+    let anisotropySample = sampleMaterialTextureBiased(
       anisotropyTexture,
       anisotropyTexture_sampler,
       anisotropyUv,
@@ -123,7 +126,7 @@ fn evaluateStandardIridescence(uvs : PhysicalMaterialUvs) -> vec3<f32> {
       material.iridescenceTextureCoordinatesRotation,
       uvs,
     );
-    let iridescenceSample = sampleMaterialTexture(
+    let iridescenceSample = sampleMaterialTextureBiased(
       iridescenceTexture,
       iridescenceTexture_sampler,
       iridescenceUv,
@@ -140,7 +143,7 @@ fn evaluateStandardIridescence(uvs : PhysicalMaterialUvs) -> vec3<f32> {
       material.iridescenceThicknessTextureCoordinatesRotation,
       uvs,
     );
-    let iridescenceThicknessSample = sampleMaterialTexture(
+    let iridescenceThicknessSample = sampleMaterialTextureBiased(
       iridescenceThicknessTexture,
       iridescenceThicknessTexture_sampler,
       iridescenceThicknessUv,
@@ -177,7 +180,7 @@ fn evaluateStandardTransmission(uvs : PhysicalMaterialUvs) -> StandardTransmissi
       material.transmissionTextureCoordinatesRotation,
       uvs,
     );
-    transmissionSample = sampleMaterialTexture(
+    transmissionSample = sampleMaterialTextureBiased(
       transmissionTexture,
       transmissionTexture_sampler,
       transmissionUv,
@@ -194,7 +197,7 @@ fn evaluateStandardTransmission(uvs : PhysicalMaterialUvs) -> StandardTransmissi
       material.thicknessTextureCoordinatesRotation,
       uvs,
     );
-    thicknessSample = sampleMaterialTexture(
+    thicknessSample = sampleMaterialTextureBiased(
       thicknessTexture,
       thicknessTexture_sampler,
       thicknessUv,
@@ -228,7 +231,7 @@ fn evaluateStandardDiffuseTransmission(uvs : PhysicalMaterialUvs) -> vec4<f32> {
       material.diffuseTransmissionTextureCoordinatesRotation,
       uvs,
     );
-    diffuseTransmissionSample = sampleMaterialTexture(
+    diffuseTransmissionSample = sampleMaterialTextureBiased(
       diffuseTransmissionTexture,
       diffuseTransmissionTexture_sampler,
       diffuseTransmissionUv,
@@ -245,7 +248,7 @@ fn evaluateStandardDiffuseTransmission(uvs : PhysicalMaterialUvs) -> vec4<f32> {
       material.diffuseTransmissionColorTextureCoordinatesRotation,
       uvs,
     );
-    diffuseTransmissionTint = diffuseTransmissionTint * sampleMaterialTexture(
+    diffuseTransmissionTint = diffuseTransmissionTint * sampleMaterialTextureBiased(
       diffuseTransmissionColorTexture,
       diffuseTransmissionColorTexture_sampler,
       diffuseTransmissionColorUv,
@@ -263,7 +266,7 @@ fn evaluateStandardDiffuseTransmission(uvs : PhysicalMaterialUvs) -> vec4<f32> {
 #endif
 
 #ifdef SHEEN_AVAILABLE
-fn evaluateStandardSheen(uvs : PhysicalMaterialUvs, roughness : f32) -> vec4<f32> {
+fn evaluateStandardSheen(uvs : PhysicalMaterialUvs, roughness : f32) -> SheenLayer {
   var sheenColor = material.sheenColor;
   var sheenRoughnessFactor = 1.0;
 #ifdef SHEEN_COLOR_TEXTURE_AVAILABLE
@@ -274,7 +277,7 @@ fn evaluateStandardSheen(uvs : PhysicalMaterialUvs, roughness : f32) -> vec4<f32
       material.sheenColorTextureCoordinatesRotation,
       uvs,
     );
-    sheenColor = sheenColor * sampleMaterialTexture(
+    sheenColor = sheenColor * sampleMaterialTextureBiased(
       sheenColorTexture,
       sheenColorTexture_sampler,
       sheenColorUv,
@@ -290,7 +293,7 @@ fn evaluateStandardSheen(uvs : PhysicalMaterialUvs, roughness : f32) -> vec4<f32
       material.sheenRoughnessTextureCoordinatesRotation,
       uvs,
     );
-    sheenRoughnessFactor = sampleMaterialTexture(
+    sheenRoughnessFactor = sampleMaterialTextureBiased(
       sheenRoughnessTexture,
       sheenRoughnessTexture_sampler,
       sheenRoughnessUv,
@@ -303,7 +306,11 @@ fn evaluateStandardSheen(uvs : PhysicalMaterialUvs, roughness : f32) -> vec4<f32
     0.0,
     1.0,
   );
-  return vec4<f32>(sheenColor, sheenRoughness);
+#ifdef CLOTH_SHADING_MODEL
+  return SheenLayer(sheenColor, sheenRoughness, saturate(finiteScalar(material.clothWeight, 1.0)));
+#else
+  return SheenLayer(sheenColor, sheenRoughness);
+#endif
 }
 #endif
 
@@ -319,7 +326,7 @@ fn evaluateStandardClearcoat(uvs : PhysicalMaterialUvs) -> vec2<f32> {
       uvs,
     );
     clearcoatFactor = clamp(
-      material.clearcoat * sampleMaterialTexture(
+      material.clearcoat * sampleMaterialTextureBiased(
         clearcoatTexture,
         clearcoatTexture_sampler,
         clearcoatUv,
@@ -340,7 +347,7 @@ fn evaluateStandardClearcoat(uvs : PhysicalMaterialUvs) -> vec2<f32> {
       uvs,
     );
     clearcoatRoughnessValue = clamp(
-      max(material.clearcoatRoughness, 0.04) * sampleMaterialTexture(
+      max(material.clearcoatRoughness, 0.04) * sampleMaterialTextureBiased(
         clearcoatRoughnessTexture,
         clearcoatRoughnessTexture_sampler,
         clearcoatRoughnessUv,
@@ -369,7 +376,7 @@ fn evaluateStandardClearcoatNormal(uvs : PhysicalMaterialUvs, clearcoatBaseNorma
       clearcoatBaseNormal,
       tangent,
       scaleTangentSpaceNormal(
-        decodeTangentSpaceNormalRg(sampleMaterialTexture(
+        decodeTangentSpaceNormalRg(sampleMaterialTextureBiased(
           clearcoatNormalTexture,
           clearcoatNormalTexture_sampler,
           clearcoatNormalUv,
@@ -382,5 +389,18 @@ fn evaluateStandardClearcoatNormal(uvs : PhysicalMaterialUvs, clearcoatBaseNorma
 #endif
 #endif
   return clearcoatNormalValue;
+}
+#endif
+
+#ifdef SUBSURFACE_DIFFUSION_AVAILABLE
+fn evaluateSubsurfaceProfile(uvs : PhysicalMaterialUvs) -> vec4<f32> {
+  var mask = material.scatterMask;
+#ifdef SCATTER_MASK_TEXTURE_AVAILABLE
+  let uv = transformedMaterialUv(material.scatterMaskTextureCoordinatesTransform,
+    material.scatterMaskTextureCoordinatesMetadata, material.scatterMaskTextureCoordinatesRotation, uvs);
+  mask *= sampleMaterialTextureBiased(scatterMaskTexture, scatterMaskTexture_sampler, uv,
+    material.scatterMaskTextureCoordinatesMetadata.zw).r;
+#endif
+  return vec4<f32>(material.profileShapeMm, mask);
 }
 #endif

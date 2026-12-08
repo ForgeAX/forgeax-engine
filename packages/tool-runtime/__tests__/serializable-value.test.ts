@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createToolRuntime, defineTool, isSerializableValue } from '../src/index.js';
-import { validateMigrationPayload } from '../src/migration.js';
+import { validateMigrationPayload } from '../src/capability.js';
 
 async function terminal(value: unknown) {
   const schema = { parse: (input: unknown) => ({ ok: true as const, value: input }) };

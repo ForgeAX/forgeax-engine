@@ -1,15 +1,13 @@
 export { sceneAssetContribution } from './assets/scene-decoder';
 export { collectSubtree } from './collect-subtree';
-export { ChildOf } from './components/child-of';
-export { Children } from './components/children';
+export { ChildOf, Children } from './components/children';
 export {
   Mobility,
   type MobilityKind,
   MobilityKindValue,
   mobilityKindFromU32,
 } from './components/mobility';
-export { MorphWeights } from './components/morph-weights';
-export { Name } from './components/name';
+export { MorphWeights, Name } from './components/name';
 export { GlobalTransform, Transform, TransformTreeChanged } from './components/transform';
 export {
   WaterBodyInstance,
@@ -42,19 +40,8 @@ export {
   sceneEntityAddressKey,
   validateSceneEntityKeys,
 } from './instances/binding';
-export { SCENE_COLLECT_PROFILE, type SceneCollectProfile } from './instances/collect-profile';
-export {
-  type ExternalizedSceneAsset,
-  externalizeSceneAsset,
-  type SceneComponentSchemaResolver,
-  type SceneExternalizationError,
-} from './instances/externalization';
-export {
-  type SceneFieldWriteError,
-  sceneFieldWritable,
-  worldSceneEntityAddressOf,
-  worldWriteSceneField,
-} from './instances/field-write';
+export * from './instances/externalization';
+export * from './instances/field-write';
 export {
   type CompiledSceneAsset,
   type CompiledSceneEntity,
@@ -95,12 +82,7 @@ export {
   worldValidateMountOverrides,
 } from './instances/scene-instances';
 export { setTransformLookAt } from './look-at';
-export {
-  emitMobilityDiagnostic,
-  type MobilityDiagnosticListener,
-  type MobilityViolation,
-  subscribeMobilityDiagnostics,
-} from './mobility-diagnostics';
+export * from './mobility-diagnostics';
 export { scenePlugin } from './plugin';
 export {
   copyPresentationWorldMatrix,
@@ -108,11 +90,7 @@ export {
   resetTransformInterpolation,
   TransformInterpolation,
 } from './presentation';
-export {
-  projectHierarchy,
-  type SceneHierarchyDiagnostic,
-  type SceneHierarchySnapshot,
-} from './systems/hierarchy-projection';
+export * from './systems/hierarchy-projection';
 export {
   PropagateTransforms,
   PropagateTransformsFixed,

@@ -13,7 +13,7 @@ import {
   RenderFeatureBatchIncompleteError,
   type RenderFeatureInputUnavailableError,
 } from '../errors/render';
-import type { RenderFeatureGraphReceipt } from '../features/graph-receipt';
+import type { RenderFeatureGraphReceipt } from '../features/graphics-projection';
 import type {
   RenderFeatureFrameBatch,
   RenderFeatureFrameInput,
@@ -34,7 +34,8 @@ import {
 } from '../system-order';
 import { viewAccepted } from './render-views';
 import { RenderCleanup, RenderCommit, RenderPrepare, renderSubmission } from './render-world';
-import { readViewState, requireViewField } from './view-field';
+import { addSimpleSystem, requireViewState } from './view-field';
+import { currentViewState } from './view-frame-systems';
 
 /*
  * Installed RenderFeatures prepare in RenderPrepare, once per Renderer frame:
@@ -153,9 +154,7 @@ export function viewFeatureInputOf(
   world: World,
   entity: EntityHandle | undefined,
 ): ViewFeatureInputOutcome | undefined {
-  const state = readViewState<ViewFeatureInputState>(world, entity, ViewFeatureInput);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state.outcome : undefined;
+  return currentViewState<ViewFeatureInputState>(world, entity, ViewFeatureInput)?.outcome;
 }
 
 /** The Renderer scene-input transaction a Feature frame opens and its submission settles. */
@@ -349,24 +348,16 @@ export function bindRenderFeatureFrame(
 ): void {
   const state: FeatureFrameState = { host, report, current: undefined };
   world.insertResource(RenderFeatureFrameKey, state);
-  const systemToken1 = defineSystem({
-    sets: [RenderFeatureOpenOrder],
-    commands: 'none',
+  const openToken = addSimpleSystem(world, RenderPrepare, {
+    set: RenderFeatureOpenOrder,
     name: RENDER_FEATURE_OPEN_SYSTEM,
     after: [RenderFeatureViewsOrder, RenderMotionBlurPlanOrder, RenderCaptureFaceInputsOrder],
     queries: [{ read: [ViewFeatureInput] }],
     fn: (world, [rows]) => {
       const inputs: RenderFeatureFrameInput[] = [];
       const frame = renderSubmission(world).frame;
-
       rows.forEach((row) => {
-        const entity = row.entity;
-
-        const view = world
-          .resolveUniqueRef<ViewFeatureInputState>(
-            requireViewField(world, entity, ViewFeatureInput, 'state'),
-          )
-          .unwrap();
+        const view = requireViewState<ViewFeatureInputState>(world, row.entity, ViewFeatureInput);
         if (view.frame !== frame || view.outcome.kind !== 'prepared') return;
         const input = view.outcome.value.input;
         if (input === undefined) return;
@@ -377,23 +368,17 @@ export function bindRenderFeatureFrame(
       openFeatureFrame(state, frame, inputs);
     },
   });
-  world.addSystem(RenderPrepare, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    sets: [RenderFeatureBatchOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderPrepare, {
+    set: RenderFeatureBatchOrder,
     name: RENDER_FEATURE_BATCH_SYSTEM,
-    after: [systemToken1],
-    queries: [],
+    after: openToken ? [openToken] : [RenderFeatureOpenOrder],
     fn: (world) => {
       const current = state.current;
       if (current?.frame === renderSubmission(world).frame) sealFeatureFrame(state, current);
     },
   });
-  world.addSystem(RenderPrepare, systemToken2).unwrap();
-  const systemToken3 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderCommit, {
     name: RENDER_FEATURE_COMMIT_SYSTEM,
-    queries: [],
     fn: (world) => {
       const current = currentFeatureFrame(world);
       if (current === undefined || current.settled || current.outcome?.kind !== 'sealed') return;
@@ -404,11 +389,8 @@ export function bindRenderFeatureFrame(
       );
     },
   });
-  world.addSystem(RenderCommit, systemToken3).unwrap();
-  const systemToken4 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderCleanup, {
     name: RENDER_FEATURE_ABORT_SYSTEM,
-    queries: [],
     fn: (world) => {
       const current = currentFeatureFrame(world);
       if (current === undefined) return;
@@ -419,7 +401,6 @@ export function bindRenderFeatureFrame(
       );
     },
   });
-  world.addSystem(RenderCleanup, systemToken4).unwrap();
 }
 
 function reportFailures(state: FeatureFrameState, failures: readonly unknown[]): void {

@@ -39,9 +39,14 @@
 //   #12 quat.fromUnitVectors(v, -v)                → perpendicular-axis 180° rotation (D-P18)
 //   #13 quat.fromUnitVectors(v, v)                 → out = identity
 
-import { EPS_NORMALIZE, EPS_QUAT_PARALLEL, EPS_SLERP_DOT_LIMIT } from './_internal/epsilon';
-import { rotationToQuat } from './_internal/rotation';
-import { lengthSq4, normalize4 } from './_internal/scalar';
+import {
+  EPS_NORMALIZE,
+  EPS_QUAT_PARALLEL,
+  EPS_SLERP_DOT_LIMIT,
+  lengthSq4,
+  normalize4,
+  rotationToQuat,
+} from './_internal/scalar';
 import * as mat4 from './mat4';
 import type { EulerOrder, Mat3Like, Quat, QuatLike, Vec3, Vec3Like } from './types';
 
@@ -123,62 +128,27 @@ export function fromAxisAngle(out: Quat, axis: Vec3Like, angleRadians: number): 
  * // Guard: pass an EulerOrder union literal; the TS layer already blocks unknown strings.
  * ```
  */
+const EULER_SIGNS: Readonly<Record<EulerOrder, readonly [1 | -1, 1 | -1, 1 | -1, 1 | -1]>> = {
+  XYZ: [1, -1, 1, -1],
+  YXZ: [1, -1, -1, 1],
+  ZXY: [-1, 1, 1, -1],
+  ZYX: [-1, 1, -1, 1],
+  YZX: [1, 1, -1, -1],
+  XZY: [-1, -1, 1, 1],
+};
+
 export function fromEuler(out: Quat, x: number, y: number, z: number, order: EulerOrder): Quat {
-  // Single-axis half-angle quat coefficients
   const c1 = Math.cos(x / 2);
   const c2 = Math.cos(y / 2);
   const c3 = Math.cos(z / 2);
   const s1 = Math.sin(x / 2);
   const s2 = Math.sin(y / 2);
   const s3 = Math.sin(z / 2);
-
-  // Formulas from Three.js Quaternion.setFromEuler (intrinsic rotation, Hamilton convention).
-  // 6 orders dispatched via switch; unknown silently falls back to XYZ (D-P2).
-  switch (order) {
-    case 'XYZ':
-      out[0] = s1 * c2 * c3 + c1 * s2 * s3;
-      out[1] = c1 * s2 * c3 - s1 * c2 * s3;
-      out[2] = c1 * c2 * s3 + s1 * s2 * c3;
-      out[3] = c1 * c2 * c3 - s1 * s2 * s3;
-      break;
-    case 'YXZ':
-      out[0] = s1 * c2 * c3 + c1 * s2 * s3;
-      out[1] = c1 * s2 * c3 - s1 * c2 * s3;
-      out[2] = c1 * c2 * s3 - s1 * s2 * c3;
-      out[3] = c1 * c2 * c3 + s1 * s2 * s3;
-      break;
-    case 'ZXY':
-      out[0] = s1 * c2 * c3 - c1 * s2 * s3;
-      out[1] = c1 * s2 * c3 + s1 * c2 * s3;
-      out[2] = c1 * c2 * s3 + s1 * s2 * c3;
-      out[3] = c1 * c2 * c3 - s1 * s2 * s3;
-      break;
-    case 'ZYX':
-      out[0] = s1 * c2 * c3 - c1 * s2 * s3;
-      out[1] = c1 * s2 * c3 + s1 * c2 * s3;
-      out[2] = c1 * c2 * s3 - s1 * s2 * c3;
-      out[3] = c1 * c2 * c3 + s1 * s2 * s3;
-      break;
-    case 'YZX':
-      out[0] = s1 * c2 * c3 + c1 * s2 * s3;
-      out[1] = c1 * s2 * c3 + s1 * c2 * s3;
-      out[2] = c1 * c2 * s3 - s1 * s2 * c3;
-      out[3] = c1 * c2 * c3 - s1 * s2 * s3;
-      break;
-    case 'XZY':
-      out[0] = s1 * c2 * c3 - c1 * s2 * s3;
-      out[1] = c1 * s2 * c3 - s1 * c2 * s3;
-      out[2] = c1 * c2 * s3 + s1 * s2 * c3;
-      out[3] = c1 * c2 * c3 + s1 * s2 * s3;
-      break;
-    default:
-      // D-P2 + AC-06: unknown order silently falls back to 'XYZ' (no throw, no console.warn).
-      out[0] = s1 * c2 * c3 + c1 * s2 * s3;
-      out[1] = c1 * s2 * c3 - s1 * c2 * s3;
-      out[2] = c1 * c2 * s3 + s1 * s2 * c3;
-      out[3] = c1 * c2 * c3 - s1 * s2 * s3;
-      break;
-  }
+  const [sx, sy, sz, sw] = Object.hasOwn(EULER_SIGNS, order) ? EULER_SIGNS[order] : EULER_SIGNS.XYZ;
+  out[0] = s1 * c2 * c3 + sx * c1 * s2 * s3;
+  out[1] = c1 * s2 * c3 + sy * s1 * c2 * s3;
+  out[2] = c1 * c2 * s3 + sz * s1 * s2 * c3;
+  out[3] = c1 * c2 * c3 + sw * s1 * s2 * s3;
   return out;
 }
 

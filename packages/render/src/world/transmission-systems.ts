@@ -1,4 +1,4 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import type { RhiDevice, TextureFormat } from '@forgeax/engine-rhi';
 import { numMipLevels } from '@forgeax/engine-types';
 import { isMultisampleAntialias } from '../components/camera';
@@ -21,10 +21,17 @@ import {
 import { limitRoughRefraction } from '../transmission/projection';
 import { ViewRecorder } from './render-views';
 import { RenderPrepare, renderSubmission } from './render-world';
-import { readViewField, readViewState, requireViewField } from './view-field';
+import {
+  addSimpleSystem,
+  attachViewStates,
+  defineViewStateComponent,
+  type PendingViewStates,
+  readViewState,
+  requireViewState,
+} from './view-field';
 import { ViewFrame, type ViewFrameState } from './view-frame-systems';
 import { recordContext } from './view-record-context';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 /** RenderPrepare: the view's transmission backdrop candidate gate. */
 export const VIEW_TRANSMISSION_ADMIT_SYSTEM = 'render-transmission-admit';
@@ -57,10 +64,7 @@ interface ViewTransmissionState {
   capabilities: CapabilityCache | undefined;
 }
 
-/** A recording view's transmission admission and inspection; written by `render-transmission-admit`. */
-export const ViewTransmission = defineComponent('ViewTransmission', {
-  state: 'unique<ViewTransmission>',
-});
+export const ViewTransmission = defineViewStateComponent('ViewTransmission');
 
 function stateOf(world: World, entity: EntityHandle | undefined) {
   return readViewState<ViewTransmissionState>(world, entity, ViewTransmission);
@@ -190,18 +194,17 @@ function refreshInspection(
   const current = targets?.current;
   const physical =
     submitted && current === undefined
-      ? frameState.compiledFrameGraph?.graph
-          .inspect()
-          .resources.find(
-            (resource) => resource.kind === 'texture' && resource.label === 'transmission-backdrop',
-          )
+      ? frameState.compiledFrameGraph?.transmissionBackdrop
       : undefined;
-  const descriptor = physical?.descriptor.kind === 'texture' ? physical.descriptor : undefined;
   const extent = {
     width:
-      current?.width ?? descriptor?.width ?? Math.max(1, recordContext(internals).canvas.width),
+      current?.width ??
+      physical?.extent.width ??
+      Math.max(1, recordContext(internals).canvas.width),
     height:
-      current?.height ?? descriptor?.height ?? Math.max(1, recordContext(internals).canvas.height),
+      current?.height ??
+      physical?.extent.height ??
+      Math.max(1, recordContext(internals).canvas.height),
   };
   const topology = submittedBackdropTopology(
     {
@@ -210,13 +213,13 @@ function refreshInspection(
     },
     targets?.copied,
   );
-  const format = current?.format ?? descriptor?.format ?? 'rgba16float';
+  const format = current?.format ?? physical?.format ?? 'rgba16float';
   const mipCount =
     (current === undefined ? undefined : frameState.currentTransmissionTargets?.mipCount) ??
-    descriptor?.mipLevelCount ??
+    physical?.mipCount ??
     (topology.mipCount === 0 ? 1 : numMipLevels(extent));
   const resource =
-    current === undefined && descriptor === undefined
+    current === undefined && physical === undefined
       ? undefined
       : ({
           extent,
@@ -224,7 +227,7 @@ function refreshInspection(
           mipCount,
           bytes:
             current?.color.allocation.bytes ??
-            physical?.byteSize ??
+            physical?.bytes ??
             estimateTransmissionBackdropBytes(extent, mipCount, format),
           deviceGeneration: recordContext(internals).deviceScope.generation,
         } as const);
@@ -296,43 +299,29 @@ export function recoverViewTransmission(
   refreshInspection(state, owner, state.antialias, false);
 }
 
-/**
- * Register `render-transmission-admit` (RenderPrepare): each staged view whose
- * frame resolved checks that the device can back its scene's transmission
- * demand. A missing capability fires the structured error and stores the
- * outcome the recording rejects on; it is never thrown here.
- */
 export function registerTransmissionSystem(world: World): void {
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderPrepare, {
     name: VIEW_TRANSMISSION_ADMIT_SYSTEM,
     after: [RenderViewFrameOrder],
     queries: [{ read: [ViewRecorder, ViewFrame], optional: [ViewTransmission] }],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
-      const first: { entity: EntityHandle; state: ViewTransmissionState }[] = [];
-
+    fn: (w, [rows]) => {
+      const frame = renderSubmission(w).frame;
+      let first: PendingViewStates<ViewTransmissionState> | undefined;
       rows.forEach((row) => {
         const entity = row.entity;
-
-        const staged = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
+        const staged = requireViewState<ViewFrameState>(w, entity, ViewFrame);
         if (staged.frame !== frame || staged.result?.ok !== true) return;
-        const owner = ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state'));
-        const stored = readViewField(world, entity, ViewTransmission, 'state');
-        const state: ViewTransmissionState =
-          stored === undefined
-            ? {
-                frame,
-                outcome: { kind: 'admitted' },
-                admission: new TransmissionCandidateAdmission(),
-                inspection: undefined,
-                key: '',
-                antialias: 'none',
-                capabilities: undefined,
-              }
-            : world.resolveUniqueRef<ViewTransmissionState>(stored).unwrap();
+        const owner = requireViewOwner(w, entity);
+        const existing = readViewState<ViewTransmissionState>(w, entity, ViewTransmission);
+        const state: ViewTransmissionState = existing ?? {
+          frame,
+          outcome: { kind: 'admitted' },
+          admission: new TransmissionCandidateAdmission(),
+          inspection: undefined,
+          key: '',
+          antialias: 'none',
+          capabilities: undefined,
+        };
         const antialias = staged.result.value.cameras[0]?.antialias ?? 'none';
         state.frame = frame;
         try {
@@ -343,17 +332,12 @@ export function registerTransmissionSystem(world: World): void {
           state.outcome = { kind: 'failed', cause };
         }
         state.antialias = antialias;
-        if (stored === undefined) first.push({ entity: entity, state });
+        if (existing === undefined) {
+          first ??= [];
+          first.push({ entity, state });
+        }
       });
-      // A view's first admission attaches its component after the iteration.
-      for (const { entity, state } of first)
-        world
-          .addComponent(entity, {
-            component: ViewTransmission,
-            data: { state: world.allocUniqueRef('ViewTransmission', state) },
-          })
-          .unwrap();
+      attachViewStates(w, ViewTransmission, first);
     },
   });
-  world.addSystem(RenderPrepare, systemToken1).unwrap();
 }

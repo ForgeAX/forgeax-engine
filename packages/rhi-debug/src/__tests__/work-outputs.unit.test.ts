@@ -4,7 +4,7 @@ import type { WorkEntry } from '../frame-model';
 import { depthImage, toRgba8 } from '../image';
 import type { Tape } from '../protocol/types';
 import { validateTape } from '../protocol/validation';
-import { workOutputs } from '../replay/outputs';
+import { workOutputs } from '../replay/session';
 
 describe('binding access', () => {
   it('derives access from explicit layout entries', () => {

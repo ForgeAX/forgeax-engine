@@ -1,6 +1,6 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { type DrawnTable, type ExplodedPart, TABLE_CELL_LIMIT } from './drawing';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError, modelingFailure } from './errors';
 import type { JointSpec, Range } from './rig';
 import { DTS_ZONES, type DtsRow, type ShutLineLimits, type ShutLineReport } from './shut-lines';
 
@@ -140,15 +140,13 @@ export function drawingTable(
       content = bomTable(source);
       return finish(id, view, content);
     default:
-      return err(
-        modelingError('model-invalid-argument', "a table source is 'dts', 'joints' or 'bom'", {
-          kind: (source as { kind?: unknown } | undefined)?.kind,
-        }),
-      );
+      return invalidArgument("a table source is 'dts', 'joints' or 'bom'", {
+        kind: (source as { kind?: unknown } | undefined)?.kind,
+      });
   }
-  return err(
-    modelingError('model-invalid-argument', `a ${source.kind} table has at least one row`, { id }),
-  );
+  return invalidArgument(`a ${source.kind} table has at least one row`, {
+    id,
+  });
 }
 
 function finish(
@@ -158,14 +156,12 @@ function finish(
 ): Result<DrawnTable, ModelingError> {
   const cells = (content.rows.length + 1) * content.columns.length;
   if (cells > TABLE_CELL_LIMIT) {
-    return err(
-      modelingError(
-        'model-work-budget',
-        `a drawing holds at most ${TABLE_CELL_LIMIT} table cells`,
-        {
-          cells,
-        },
-      ),
+    return modelingFailure(
+      'model-work-budget',
+      `a drawing holds at most ${TABLE_CELL_LIMIT} table cells`,
+      {
+        cells,
+      },
     );
   }
   return ok({ id, view, role: 'guide', kind: 'table', ...content });

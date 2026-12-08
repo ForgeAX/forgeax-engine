@@ -173,9 +173,8 @@ function releaseAll(held: readonly HeldMembers[]): {
 }
 
 function invalid(expected: string): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
+  return RhiError.invalidDescriptor(
     expected,
-    hint: 'prepare exact resident task membership on its live View and GPU Scene owner',
-  });
+    'prepare exact resident task membership on its live View and GPU Scene owner',
+  );
 }

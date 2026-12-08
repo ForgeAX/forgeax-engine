@@ -57,6 +57,21 @@ describe('ToolCommandRegistry', () => {
     ).toThrowError(ToolCommandError);
   });
 
+  it('retains registration identity and finds the nearest group for recovery', () => {
+    const last = command(['tool', 'z'], 'Z');
+    const first = command(['tool', 'a', 'read'], 'A');
+    const registry = createToolCommandRegistry([last, first]);
+    expect(registry.contributions).toEqual([first, last]);
+    expect(registry.describe('tool a read')).toBe(first.descriptor);
+    expect(registry.list()[0]?.summary).toBe('A summary');
+    expect(() => registry.help('tool a read missing')).toThrowError(
+      expect.objectContaining({ detail: { parent: 'tool a', candidates: ['read'] } }),
+    );
+    expect(() => createToolCommandRegistry([first, command(['tool', 'a'], 'group')])).toThrowError(
+      expect.objectContaining({ code: 'tool-command-conflict', path: 'tool a' }),
+    );
+  });
+
   it('reports an unknown path without mutating the registry', () => {
     const registry = createToolCommandRegistry([command(['project', 'check'], 'check')]);
     expect(() => registry.help('project missing')).toThrowError(/tool-command-not-found/);

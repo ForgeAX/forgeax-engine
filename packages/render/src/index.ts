@@ -1,16 +1,6 @@
-export {
-  type AsyncDynamicGeometryHost,
-  createAsyncDynamicGeometryHost,
-} from './async-dynamic-geometry';
+export * from './async-dynamic-geometry';
 export { CameraView, type CameraViewData } from './components/camera-view';
-export {
-  Outline,
-  type OutlineData,
-  type OutlineDistanceStyle,
-  OutlineOcclusionValue,
-  type OutlineSnapshot,
-  resolveOutline,
-} from './components/outline';
+export * from './components/outline';
 export {
   StereoCamera,
   type StereoCameraData,
@@ -20,17 +10,14 @@ export {
   StereoLayoutValue,
   stereoLayoutFromU32,
 } from './components/stereo-camera';
-export {
-  VolumetricCloudLayer,
-  type VolumetricCloudLayerData,
-} from './components/volumetric-cloud-layer';
+export * from './components/volumetric-cloud-layer';
 export {
   CameraViewInvalidError,
   OutlineInvalidParameterError,
   StereoCameraInvalidError,
 } from './errors/render';
 export { SceneSdfUnavailableError, type SceneSdfUnavailableReason } from './errors/scene-sdf';
-export type { RenderFeatureSceneSdfDescriptor } from './features/scene-sdf';
+export type { RenderFeatureSceneSdfDescriptor } from './features/plan';
 export type {
   GeometryCommandObservation,
   GeometryGBufferProgram,
@@ -64,20 +51,8 @@ export {
 } from '@forgeax/engine-types';
 export type { RhiBackendInstrumentation } from './assembly/backend-contract';
 export { validateRenderProfile } from './assembly/renderer-facade.js';
-export {
-  materialContribution,
-  renderPipelineContribution,
-  samplerContribution,
-} from './assets/asset-decoders.js';
-export {
-  type BakeDataKey,
-  type BakeDataRecord,
-  type BakeDataResolution,
-  type BakeDataStaleDiagnostic,
-  type BakeFingerprintInput,
-  bakeFingerprint,
-  resolveBakeData,
-} from './bake-data.js';
+export * from './assets/asset-decoders.js';
+export * from './bake-data.js';
 export {
   attachBarrelDistortionCameraFrame,
   type BarrelDistortionCameraFrame,
@@ -102,49 +77,19 @@ export type {
   CubeCameraFaceViewInput,
 } from './capture/cube-views.js';
 export { buildCubeCameraFaceViews } from './capture/cube-views.js';
-export {
-  type CaptureFaceKind,
-  DEFAULT_CAPTURE_POLICY,
-  featureRecordsInCapture,
-  type RenderFeatureCapturePolicy,
-} from './capture/feature-policy.js';
+export * from './capture/feature-policy.js';
 export { buildPlanarReflectionView, type PlanarReflectionViewInput } from './capture/planar-view';
 export { CLOUD_LAYER_FEATURE_IDENTITY } from './cloud/contracts.js';
 export { type ExtractedCloudLayer, extractStandardCloudLayer } from './cloud/extract.js';
-export {
-  type CloudCompletedAdoption,
-  type CloudGpuResourceEvidence,
-  type CloudLayerBudgetObservation,
-  type CloudLayerInspection,
-  type CloudLayerInspectionInput,
-  type CloudLayerInspectionStatus,
-  type CloudLayerResourceFacts,
-  type CloudLayerResourceStage,
-  type CloudPhysicalGpuEvidence,
-  type CloudTemporalResetReason,
-  cloudCapabilitiesFromRhi,
-  inspectCloudLayer,
-} from './cloud/inspection.js';
+export * from './cloud/inspection.js';
 export {
   type CloudShadowProjection,
   createCloudShadowProjection,
   projectCloudShadowUv,
 } from './cloud/lighting/shadow.js';
-export {
-  AMBIENT_OCCLUSION_INHERIT,
-  AMBIENT_OCCLUSION_QUALITY_HIGH,
-  AMBIENT_OCCLUSION_QUALITY_LOW,
-  AMBIENT_OCCLUSION_QUALITY_MEDIUM,
-  AmbientOcclusion,
-  type AmbientOcclusionData,
-  ambientOcclusionParameters,
-} from './components/ambient-occlusion.js';
+export * from './components/ambient-occlusion.js';
 export { Atmosphere } from './components/atmosphere.js';
-export {
-  BarrelDistortion,
-  type BarrelDistortionData,
-  validateBarrelDistortionParameters,
-} from './components/barrel-distortion.js';
+export * from './components/barrel-distortion.js';
 // ECS render vocabulary and grouped closed values.
 export type {
   Antialias,
@@ -216,107 +161,42 @@ export {
   type ClippingPlanesData,
   clippingPlanesData,
 } from './components/clipping-planes';
-export {
-  CUBE_CAMERA_FACE_ORDER,
-  CUBE_CAMERA_UPDATE_CONTINUOUS,
-  CUBE_CAMERA_UPDATE_ON_DEMAND,
-  CUBE_CAMERA_UPDATE_ONCE,
-  CubeCamera,
-  type CubeCameraData,
-  type CubeCameraFace,
-  type CubeCameraUpdateIntent,
-  cubeCameraUpdateIntentFromF32,
-} from './components/cube-camera.js';
-export {
-  DepthOfField,
-  type DepthOfFieldData,
-  type DepthOfFieldQuality,
-  DepthOfFieldQualityValue,
-  type DepthOfFieldSide,
-  DepthOfFieldSideValue,
-  depthOfFieldQualityFromF32,
-  depthOfFieldSideFromF32,
-} from './components/depth-of-field.js';
+export * from './components/cube-camera.js';
+export * from './components/depth-of-field.js';
 export * from './components/directional-light.js';
-export {
-  DynamicResolution,
-  type DynamicResolutionData,
-  validateDynamicResolutionCamera,
-  validateDynamicResolutionParameters,
-} from './components/dynamic-resolution.js';
+export * from './components/dynamic-resolution.js';
 export { Fog, type FogMode, FogModeValue } from './components/fog.js';
 export * from './components/gpu-mesh-vertex-source.js';
 export { Instances, type InstancesData } from './components/instances.js';
 export { Layer } from './components/layer.js';
-export {
-  LensEffects,
-  type LensEffectsData,
-  type LensEffectsSnapshot,
-  resolveLensEffects,
-} from './components/lens-effects.js';
-export {
-  LENS_FLARE_GHOST_COUNT,
-  LensFlare,
-  type LensFlareData,
-  type LensFlareSnapshot,
-  resolveLensFlare,
-} from './components/lens-flare.js';
+export * from './components/lens-effects.js';
+export * from './components/lens-flare.js';
 export * from './components/light-helpers.js';
 export { LightProbe } from './components/light-probe.js';
-export { LIGHTING_CHANNELS_DEFAULT } from './components/lighting-channels.js';
 export {
-  type LineCap,
-  LineCapValue,
-  Lines,
-  type LineWidthUnits,
-  LineWidthUnitsValue,
-  lineCapFromU32,
-  lineWidthUnitsFromU32,
-} from './components/lines.js';
+  LIGHT_SHAFTS_BOUNDS,
+  LightShafts,
+  type LightShaftsData,
+  type LightShaftsSnapshot,
+  resolveLightShafts,
+} from './components/light-shafts.js';
+export { LIGHTING_CHANNELS_DEFAULT } from './components/lighting-channels.js';
+export * from './components/lines.js';
 export { MeshDrawParameters } from './components/mesh-draw-parameters';
 export * from './components/mesh-filter.js';
 export * from './components/mesh-renderer.js';
 export { MotionBlur } from './components/motion-blur.js';
-export {
-  PlanarReflection,
-  type PlanarReflectionData,
-  PlanarReflectionInvalidError,
-} from './components/planar-reflection';
+export * from './components/planar-reflection';
 export { PointLight } from './components/point-light.js';
 export { PointLightShadow } from './components/point-light-shadow.js';
-export {
-  type PointShape,
-  PointShapeValue,
-  type PointSizeUnits,
-  PointSizeUnitsValue,
-  Points,
-  pointShapeFromU32,
-  pointSizeUnitsFromU32,
-} from './components/points.js';
+export * from './components/points.js';
 export { PostProcessParams } from './components/post-process-params.js';
 export { RectAreaLight } from './components/rect-area-light.js';
-export {
-  REFLECTION_PROBE_UPDATE_CONTINUOUS,
-  REFLECTION_PROBE_UPDATE_ON_CHANGE,
-  REFLECTION_PROBE_UPDATE_ONCE,
-  ReflectionProbe,
-  type ReflectionProbeData,
-  type ReflectionProbeUpdateIntent,
-  reflectionProbeUpdateIntentFromF32,
-} from './components/reflection-probe.js';
-export {
-  RenderFeatureEnvironment,
-  type RenderFeatureEnvironmentSource,
-} from './components/render-feature-environment';
-export {
-  RenderTargetEnvironment,
-  type RenderTargetEnvironmentSource,
-} from './components/render-target-environment';
+export * from './components/reflection-probe.js';
+export * from './components/render-feature-environment';
+export * from './components/render-target-environment';
 export { SceneInstance } from './components/scene-instance.js';
-export {
-  ScreenSpaceReflection,
-  type ScreenSpaceReflectionData,
-} from './components/screen-space-reflection';
+export * from './components/screen-space-reflection';
 export { ShadowParticipation } from './components/shadow-participation.js';
 export {
   SKYBOX_MODE_CUBEMAP,
@@ -326,13 +206,10 @@ export {
 export { Skylight } from './components/skylight.js';
 export { SortKey } from './components/sort-key.js';
 export { SpotLight } from './components/spot-light.js';
-export {
-  Visibility,
-  type VisibilityState,
-  VisibilityStateValue,
-  visibilityStateFromU32,
-} from './components/visibility.js';
+export * from './components/visibility.js';
 export { ProjectedDecal, ProjectedDecalInvalidError } from './decals/component';
+export { Cloth, clothPoseWriter, SoftBody, softBodyPoseWriter } from './deformation/component';
+export { createClothFeature, createSoftBodyFeature } from './deformation/feature';
 export {
   installRenderAblationDevtools,
   parseRenderAblation,
@@ -362,8 +239,8 @@ export {
   createDynamicGeometryLifecycle,
   DynamicGeometryError,
   MeshResidencyError,
-  validateDynamicGeometryMeshBudget,
 } from './dynamic-geometry.js';
+export { validateDynamicGeometryMeshBudget } from './dynamic-geometry-budget.js';
 export { resolveEntityMaterialHandles } from './entity-materials.js';
 // The environment selector owns this structured recovery error. Keep the
 // class on the public environment path so consumers can branch by `code` and
@@ -375,39 +252,11 @@ export type {
   EnvironmentInspectionGeneration,
   EnvironmentInspectionStatus,
 } from './environment/inspection.js';
-export type {
-  CloudLayerCacheInvalidDetail,
-  CloudLayerCapabilityMissingDetail,
-  CloudLayerError,
-  CloudLayerErrorCode,
-  CloudLayerInvalidParameterDetail,
-  CloudLayerOwnerConflictDetail,
-  CloudLayerResourceFailureDetail,
-} from './errors/cloud.js';
-export {
-  CloudLayerCacheInvalidError,
-  CloudLayerCapabilityMissingError,
-  CloudLayerInvalidParameterError,
-  CloudLayerOwnerConflictError,
-  CloudLayerResourceFailureError,
-} from './errors/cloud.js';
-export {
-  InstanceTransformsStrideMismatchError,
-  ResourceInvalidValueError,
-  SpawnLightInvalidBoundsError,
-  SpriteInstancesCountMismatchError,
-  SpriteInstancesMutuallyExclusiveWithInstancesError,
-  SpriteInstancesRequiresSpriteShaderError,
-} from './errors/component-validation';
+export * from './errors/cloud.js';
+export * from './errors/component-validation';
 // Public structured operation failure union. Concrete error classes stay
 // behind the Renderer Result/event boundary.
-export type {
-  GpuDrivenPreparationErrorCode,
-  GpuDrivenPreparationErrorDetail,
-  GpuDrivenPreparationReason,
-  GpuDrivenRecoveryAction,
-} from './errors/gpu-driven';
-export { GpuDrivenPreparationError } from './errors/gpu-driven';
+export * from './errors/gpu-driven';
 export type {
   BarrelDistortionInvalidParameterDetail,
   DynamicResolutionError,
@@ -429,6 +278,7 @@ export type {
   RenderTargetStateInvalidDetail,
   SceneDataUnavailableDetail,
   SceneDataUnavailableReason,
+  VolumeOwnerBudgetExceededDetail,
 } from './errors/render.js';
 export {
   AtmosphereInvalidParameterError,
@@ -443,16 +293,15 @@ export {
   FogCardinalityError,
   LensEffectsInvalidParameterError,
   LensFlareInvalidParameterError,
+  LightShaftsInvalidParameterError,
   MaterialSampledTextureBudgetExceededError,
   OwnerStageFailedError,
   RendererOperationError,
   SceneDataUnavailableError,
   TaaCapsInsufficientError,
+  VolumeOwnerBudgetExceededError,
 } from './errors/render.js';
-export {
-  SINGLE_LAYER_MEDIUM_SURFACE_EXAMPLE,
-  SINGLE_LAYER_MEDIUM_SURFACE_EXAMPLES,
-} from './examples/single-layer-medium-surface.js';
+export * from './examples/single-layer-medium-surface.js';
 export type {
   EnvironmentFrame,
   EnvironmentSource,
@@ -491,13 +340,7 @@ export {
   validateDepthOfFieldFrameParams,
   validateDepthOfFieldParams,
 } from './features/depth-of-field/depth-of-field-params.js';
-export {
-  type EditorAssistancePick,
-  type EditorAssistancePickRequest,
-  freezeSubmittedEditorAssistanceFrame,
-  pickSubmittedEditorAssistance,
-  type SubmittedEditorAssistanceFrame,
-} from './features/editor-assistance/picking';
+export * from './features/editor-assistance/picking';
 export {
   EDITOR_ASSISTANCE_LIMITS,
   type EditorAssistanceAction,
@@ -516,11 +359,7 @@ export type {
   RenderFeatureSamplerDescriptor,
   RenderFeatureTextureDescriptor,
 } from './features/feature-texture';
-export {
-  createRenderFeatureTextureSource,
-  isRenderFeatureTextureSource,
-  type RenderFeatureTextureSource,
-} from './features/feature-texture-source';
+export * from './features/feature-texture-source';
 export type {
   MotionBlurInvalidParamsDetail,
   MotionBlurParams,
@@ -578,17 +417,7 @@ export type {
   RenderFeatureViewContext,
 } from './features/types.js';
 export { glyphTextGeometry } from './glyph-geometry';
-export {
-  beginProbeIblUpdate,
-  createIblKernelCache,
-  createProbeIblOutput,
-  type IblKernelCache,
-  type ProbeIblOutput,
-  type ProbeIblUpdate,
-  publishProbeIblOutput,
-  REFLECTION_PROBE_IBL_STAGES,
-  type ReflectionProbeIblStage,
-} from './ibl/kernel-cache.js';
+export * from './ibl/kernel-cache.js';
 export type {
   BarrelDistortionInspection,
   BloomInspection,
@@ -641,13 +470,11 @@ export {
   type InstanceSubmissionLane,
   InstanceTransformsError,
 } from './instances';
+export { describeMaterial, type PostProcessMaterialOptions } from './material-domains.js';
 export { MaterialResource } from './material-resource';
+export * from './material-sampled-texture-budget';
 export {
-  type MaterialSampledTextureBudget,
-  materialSampledTextureBudget,
-  WEBGPU_MIN_SAMPLED_TEXTURES_PER_SHADER_STAGE,
-} from './material-sampled-texture-budget';
-export {
+  type DecalOptions,
   displayP3,
   MaterialAuthoringContractError,
   type MaterialColorInput3,
@@ -656,6 +483,8 @@ export {
   type MaterialColorTuple4,
   Materials,
   MaterialTransmissionContractError,
+  type ShadingModel,
+  type SurfaceMaterialOptions,
   srgb,
 } from './materials.js';
 export {
@@ -685,6 +514,7 @@ export {
   type OutputColorSpaceFallback,
   type OutputColorSpaceFallbackObservation,
   type OutputColorSpaceReport,
+  type SurfaceAlphaMode,
 } from './output-color-space.js';
 export type { DynamicResolutionInspection } from './pipeline/dynamic-resolution';
 export type { RenderExtent } from './pipeline/render-extent.js';
@@ -750,15 +580,7 @@ export {
   inspectPointShadow,
   type PointShadowInspection,
 } from './point-shadow-inspection.js';
-export {
-  admitPointsLines,
-  type LinesStyleInput,
-  type PointsLinesAdmission,
-  type PointsLinesAdmissionError,
-  type PointsLinesAdmissionInput,
-  type PointsLinesAdmissionLimits,
-  type PointsStyleInput,
-} from './points-lines/admission.js';
+export * from './points-lines/admission.js';
 export type { PointsLinesInspection } from './points-lines/inspection.js';
 export {
   type PreparedPublishedMeshResidency,
@@ -795,19 +617,7 @@ export {
   textureMipSkipForQuality,
   validateRenderQualityLimits,
 } from './quality.js';
-export {
-  DIFFUSE_GI_TIER_BUDGETS,
-  DIFFUSE_GI_TIERS,
-  type DiffuseGiTier,
-  type DiffuseGiTierBudget,
-  type DiffuseGiTierFallbackReason,
-  type DiffuseGiTierLane,
-  type DiffuseGiTierProfile,
-  type DiffuseGiTierResolution,
-  type DiffuseGiTierScene,
-  parseDiffuseGiTier,
-  resolveDiffuseGiTier,
-} from './raytracing/diffuse-gi-tier.js';
+export * from './raytracing/diffuse-gi-tier.js';
 export {
   IRRADIANCE_VOLUME_KIND,
   type IrradianceVolume,
@@ -843,30 +653,12 @@ export type {
   GpuPassTimingRef,
   GpuPassTimingUnmeasuredEntry,
 } from './record/gpu-pass-timing/index.js';
-export {
-  type SkyGpuPassTimingGroup,
-  type SkyGpuPassTimingSummary,
-  summarizeSkyGpuPassTiming,
-} from './record/gpu-pass-timing/sky-summary.js';
+export * from './record/gpu-pass-timing/sky-summary.js';
 // Runtime contract: leases, frame receipts, detached inspection, profile,
 // lifecycle state, and the single renderer event stream.
-export {
-  advanceProbeFilter,
-  boxProjectReflectionDirection,
-  commitProbeFilterStep,
-  createProbeFilterState,
-  type ProbeFilterState,
-  probeFilterIsSteady,
-} from './reflection/filter.js';
-export {
-  buildReflectionProbeTable,
-  type ReflectionProbeTable,
-  type ReflectionProbeTableRow,
-} from './reflection/gpu-table.js';
-export {
-  inspectReflectionFallback,
-  type ReflectionFallbackFailureInput,
-} from './reflection/inspection.js';
+export * from './reflection/filter.js';
+export * from './reflection/gpu-table.js';
+export * from './reflection/inspection.js';
 export {
   admitReflectionProbe,
   DEFAULT_REFLECTION_PROBE_LIMITS,
@@ -884,11 +676,13 @@ export {
   validateReflectionProbeInput,
 } from './reflection/projection.js';
 export type {
+  DisplayComposition,
   RenderTargetEnvironmentCapture,
   RenderTargetEnvironmentFace,
   RenderTargetWrite,
 } from './render-contract';
 export type {
+  AndroidBackendPolicy,
   CameraOutputSnapshot,
   CubeCameraSnapshot,
   DrawObservation,
@@ -917,7 +711,6 @@ export type {
 } from './render-contract.js';
 export { RENDER_PHASE_CATALOG } from './render-contract.js';
 export { extractCameraSnapshots } from './render-system-extract';
-export type { TemporalInspectionStatus } from './renderer-inspect.js';
 export type { RenderSceneBounds } from './scene/render-scene-types.js';
 export type {
   LodOcclusionAttribution,
@@ -968,17 +761,13 @@ export {
   validateScreenSpaceReflection,
   zeroSsrAdmissionWork,
 } from './ssr/admission.js';
-export {
-  composeSsrReflection,
-  type SsrCompositionInput,
-  type SsrCompositionInputError,
-  type SsrCompositionResult,
-  type SsrReflectionColor,
-} from './ssr/composition.js';
+export * from './ssr/composition.js';
 export type {
   SsrConfigField,
   SsrConfigInvalidError,
   SsrConfigRange,
+  SsrSceneInputWithheld,
+  SsrSceneInputWithheldReason,
   SsrSpatialUnavailableReason,
   SsrUnavailableError,
 } from './ssr/errors.js';
@@ -992,33 +781,9 @@ export {
   projectSsrSpatialInspection,
   serializeSsrSpatialInspection,
 } from './ssr/inspection.js';
-export {
-  type DynamicInputConsumptionReceipt,
-  type DynamicInputDirtyRange,
-  DynamicInputError,
-  type DynamicInputErrorCode,
-  type DynamicInputErrorDetail,
-  type DynamicInputPageSnapshot,
-  type DynamicInputRange,
-  type DynamicInputRangeSnapshot,
-  type DynamicInputResult,
-  type DynamicInputUploadReceipt,
-  type DynamicInputValue,
-  ReadonlyDynamicInputPage,
-  type SurfaceDynamicInputFrame,
-  type SurfaceDynamicInputMemberIdentity,
-} from './surface/dynamic-input.js';
+export * from './surface/dynamic-input.js';
 export { publishSurfaceDynamicInput, surfaceDynamicInputOf } from './surface/frame-source';
-export {
-  admitSingleLayerMediumSubmission,
-  type SurfaceGpuCapability,
-  type SurfaceGpuFallbackReason,
-  type SurfaceGpuPassAdmission,
-  type SurfaceGpuSubmissionAdmission,
-  type SurfaceGpuSubmissionError,
-  type SurfaceGpuSubmissionErrorCode,
-  type SurfaceGpuSubmissionInput,
-} from './surface/gpu-driven.js';
+export * from './surface/gpu-driven.js';
 export type { SurfaceGpuIndirectParameters } from './surface/submission-observation.js';
 export { getActiveCamera, setActiveCamera } from './systems/active-camera.js';
 export type {
@@ -1044,7 +809,11 @@ export type {
 } from './targets/contracts.js';
 export { renderTargetLayerCount } from './targets/contracts.js';
 export type { RenderTargetEnvironmentLease } from './targets/environment';
-export type { TemporalInspection, TemporalResourceInspection } from './temporal/inspection.js';
+export type {
+  TemporalInspection,
+  TemporalInspectionStatus,
+  TemporalResourceInspection,
+} from './temporal/inspection.js';
 export {
   SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_DESCRIPTOR,
   SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_SCHEMA,
@@ -1084,19 +853,20 @@ export {
   isExternalTextureSource,
 } from './textures/external-texture';
 export { tilemapGeometry } from './tilemap-geometry';
-export {
-  composeSingleLayerMediumColor,
-  integrateSingleLayerMedium,
-  type MediumVector3,
-  resolveSingleLayerMediumBackground,
-  type SingleLayerMediumBackgroundCandidate,
-  type SingleLayerMediumBackgroundInput,
-  type SingleLayerMediumBackgroundReason,
-  type SingleLayerMediumBackgroundResolution,
-  type SingleLayerMediumCoefficients,
-  type SingleLayerMediumOptics,
-} from './transmission/single-layer-medium.js';
+export * from './transmission/single-layer-medium.js';
 export type { ViewportHitRequest, ViewportHitResult } from './viewport-hit';
+export {
+  defaultViewportOutputInspection,
+  isViewportOutputMode,
+  VIEWPORT_OUTPUT_MODES,
+  type ViewportOutputCaveat,
+  type ViewportOutputExtension,
+  type ViewportOutputInspection,
+  type ViewportOutputMode,
+  type ViewportOutputResolution,
+  type ViewportOutputTopologyBucket,
+  type ViewportOutputUnavailableReason,
+} from './viewport-output-contract';
 export {
   hasVolumetricFogCapability,
   type IntegratedVolumeResource,
@@ -1118,14 +888,12 @@ export {
   VolumetricFogSamplingValue,
   validateVolumetricFog,
 } from './volume/component.js';
-export { extractVolumetricFog, type VolumetricFogExtract } from './volume/extract.js';
 export {
-  inspectVolumetricFog,
-  type VolumetricFogInspection,
-  type VolumetricFogInspectionInput,
-  type VolumetricFogInspectionStatus,
-  type VolumetricFogResourceStage,
-} from './volume/inspection.js';
+  extractVolumetricFog,
+  type VolumetricFogExtract,
+  volumetricFogImportance,
+} from './volume/extract.js';
+export * from './volume/inspection.js';
 export {
   inspectWaterRenderCapabilities,
   type WaterRenderCapabilities,
@@ -1137,6 +905,7 @@ export {
   type WaterFluidFeatureOptions,
 } from './water/fluid-feature';
 export type { WaterFluidFoamOptions } from './water/fluid-foam';
+export { waterGerstnerSurfaceBindings } from './water/surface-source.js';
 export {
   createWaterInfoFeature,
   type WaterInfoDescriptorRow,

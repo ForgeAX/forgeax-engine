@@ -2171,7 +2171,7 @@ dependencies = [
 [[package]]
 name = "libtest-mimic"
 version = "0.8.1"
-source = "git+https://github.com/cwfitzgerald/libtest-mimic.git?rev=9979b3c#9979b3c1aa932bd210505029e4639aafa6e3d4f3"
+source = "git+https://github.com/cwfitzgerald/libtest-mimic.git?rev=9979b3c1aa932bd210505029e4639aafa6e3d4f3#9979b3c1aa932bd210505029e4639aafa6e3d4f3"
 dependencies = [
  "anstream",
  "anstyle",

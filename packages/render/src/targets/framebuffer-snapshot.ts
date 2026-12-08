@@ -43,6 +43,7 @@ interface SnapshotRecord {
   sourceExtent?: { readonly width: number; readonly height: number };
   error?: RenderError;
   completed?: Promise<RenderResult<void, RenderError>>;
+  finishObservation?: (result: RenderResult<void, RenderError>) => void;
 }
 
 interface FramebufferSnapshotQueueOptions {
@@ -72,8 +73,8 @@ interface FramebufferSnapshotQueue {
     receipt: RenderTargetReadbackReceipt,
     tickets: readonly FramebufferSnapshotTicket[],
   ): Promise<RenderResult<readonly FramebufferSnapshotData[], RenderError>>;
-  release(target: RenderTarget): void;
-  clear(): void;
+  release(target: RenderTarget, reason: 'destroyed' | 'generation-mismatch'): void;
+  onDeviceLost(): void;
 }
 
 function failure(
@@ -90,6 +91,15 @@ function failure(
   });
 }
 
+function failResult(
+  reason: FramebufferSnapshotFailureReason,
+  expected: string,
+  actual: unknown,
+  frameId?: number,
+): RenderResult<never, RenderError> {
+  return { ok: false, error: failure(reason, expected, actual, frameId) };
+}
+
 function nonNegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
@@ -102,7 +112,7 @@ function fits(
   return origin.x + region.width <= extent.width && origin.y + region.height <= extent.height;
 }
 
-function compatible(descriptor: RenderTargetDescriptor): boolean {
+export function supportsFramebufferSnapshot(descriptor: RenderTargetDescriptor): boolean {
   return (
     descriptor.shape === '2d' &&
     descriptor.format === 'rgba16float' &&
@@ -129,6 +139,17 @@ export function createFramebufferSnapshotQueue(
       state: reason === 'generation-mismatch' ? 'active' : 'destroyed',
       generation,
     });
+  const cancel = (
+    ticket: FramebufferSnapshotTicket,
+    record: SnapshotRecord,
+    reason: 'destroyed' | 'generation-mismatch',
+  ): void => {
+    records.delete(ticket);
+    if (record.finishObservation === undefined) return;
+    const error = stateInvalid(reason, record.generation);
+    record.error = error;
+    record.finishObservation({ ok: false, error });
+  };
 
   return {
     request(target, request) {
@@ -137,60 +158,41 @@ export function createFramebufferSnapshotQueue(
       if (
         typeof region !== 'object' ||
         region === null ||
-        !nonNegativeInteger(region.x) ||
-        !nonNegativeInteger(region.y) ||
-        !nonNegativeInteger(region.width) ||
-        !nonNegativeInteger(region.height) ||
+        ![region.x, region.y, region.width, region.height, destination.x, destination.y].every(
+          nonNegativeInteger,
+        ) ||
         region.width < 1 ||
         region.height < 1 ||
-        !nonNegativeInteger(destination.x) ||
-        !nonNegativeInteger(destination.y) ||
         (request.camera !== undefined && !nonNegativeInteger(request.camera))
-      ) {
-        return {
-          ok: false,
-          error: failure(
-            'request-invalid',
-            'integer region x/y >= 0, width/height >= 1, destination x/y >= 0, camera entity key',
-            { region, destination, camera: request.camera },
-          ),
-        };
-      }
+      )
+        return failResult(
+          'request-invalid',
+          'integer region x/y >= 0, width/height >= 1, destination x/y >= 0, camera entity key',
+          { region, destination, camera: request.camera },
+        );
       const inspected = options.owner.inspect(target);
       if (!inspected.ok) return inspected;
       const descriptor = inspected.value.candidate?.descriptor ?? inspected.value.descriptor;
-      if (!compatible(descriptor)) {
-        return {
-          ok: false,
-          error: failure('target-incompatible', '2d rgba16float, sampleCount 1, mipLevels 1', {
-            shape: descriptor.shape,
-            format: descriptor.format,
-            sampleCount: descriptor.sampleCount,
-            mipLevels: descriptor.mipLevels,
-          }),
-        };
-      }
-      if (!fits(destination, region, descriptor)) {
-        return {
-          ok: false,
-          error: failure(
-            'destination-out-of-bounds',
-            `destination + region <= ${descriptor.width}x${descriptor.height}`,
-            { destination, region },
-          ),
-        };
-      }
-      for (const record of records.values()) {
+      if (!supportsFramebufferSnapshot(descriptor))
+        return failResult('target-incompatible', '2d rgba16float, sampleCount 1, mipLevels 1', {
+          shape: descriptor.shape,
+          format: descriptor.format,
+          sampleCount: descriptor.sampleCount,
+          mipLevels: descriptor.mipLevels,
+        });
+      if (!fits(destination, region, descriptor))
+        return failResult(
+          'destination-out-of-bounds',
+          `destination + region <= ${descriptor.width}x${descriptor.height}`,
+          { destination, region },
+        );
+      for (const record of records.values())
         if (record.target === target && record.status !== 'submitted' && record.status !== 'failed')
-          return {
-            ok: false,
-            error: failure(
-              'writer-conflict',
-              'one pending snapshot per target',
-              'pending snapshot',
-            ),
-          };
-      }
+          return failResult(
+            'writer-conflict',
+            'one pending snapshot per target',
+            'pending snapshot',
+          );
       const ticket = Object.freeze({}) as FramebufferSnapshotTicket;
       records.set(ticket, {
         target,
@@ -213,50 +215,40 @@ export function createFramebufferSnapshotQueue(
           reject(record, stateInvalid('generation-mismatch', options.currentGeneration()));
           continue;
         }
+        const fail = (
+          reason: FramebufferSnapshotFailureReason,
+          expected: string,
+          actual: unknown,
+        ) => reject(record, failure(reason, expected, actual));
         if (source.format !== 'rgba16float') {
-          reject(
-            record,
-            failure('source-unavailable', 'rgba16float linear-HDR scene color', source.format),
-          );
+          fail('source-unavailable', 'rgba16float linear-HDR scene color', source.format);
           continue;
         }
         if (!fits(record.region, record.region, source)) {
-          reject(
-            record,
-            failure('source-out-of-bounds', 'region inside the scene-color extent', {
-              width: source.width,
-              height: source.height,
-            }),
-          );
+          fail('source-out-of-bounds', 'region inside the scene-color extent', {
+            width: source.width,
+            height: source.height,
+          });
           continue;
         }
         if (options.claimedByWriter(record.target)) {
-          reject(
-            record,
-            failure(
-              'writer-conflict',
-              'no camera or capture writes the target in the same frame',
-              'camera writer',
-            ),
+          fail(
+            'writer-conflict',
+            'no camera or capture writes the target in the same frame',
+            'camera writer',
           );
           continue;
         }
         const physical = options.writablePhysical(record.target);
-        if (physical === undefined || !compatible(physical.descriptor)) {
-          reject(
-            record,
-            failure('destination-invalidated', 'a compatible physical target', undefined),
-          );
+        if (physical === undefined || !supportsFramebufferSnapshot(physical.descriptor)) {
+          fail('destination-invalidated', 'a compatible physical target', undefined);
           continue;
         }
         if (!fits(record.destination, record.region, physical.descriptor)) {
-          reject(
-            record,
-            failure(
-              'destination-out-of-bounds',
-              `destination + region <= ${physical.descriptor.width}x${physical.descriptor.height}`,
-              { destination: record.destination, region: record.region },
-            ),
+          fail(
+            'destination-out-of-bounds',
+            `destination + region <= ${physical.descriptor.width}x${physical.descriptor.height}`,
+            { destination: record.destination, region: record.region },
           );
           continue;
         }
@@ -309,47 +301,65 @@ export function createFramebufferSnapshotQueue(
       }
     },
     async observe(receipt, tickets) {
+      const stateErr = (
+        reason: 'foreign-renderer' | 'destroyed' | 'generation-mismatch',
+        generation: number,
+      ): RenderResult<never, RenderError> => ({
+        ok: false,
+        error: stateInvalid(reason, generation),
+      });
       const results: FramebufferSnapshotData[] = [];
       for (const ticket of tickets) {
         const record = records.get(ticket);
-        if (record === undefined)
-          return { ok: false, error: stateInvalid('foreign-renderer', receipt.deviceGeneration) };
+        if (record === undefined) return stateErr('foreign-renderer', receipt.deviceGeneration);
         if (
+          record.finishObservation !== undefined ||
           record.frameId !== receipt.frameId ||
           record.generation !== receipt.deviceGeneration ||
           (record.status !== 'submitted' && record.status !== 'failed')
-        ) {
-          return {
-            ok: false,
-            error: stateInvalid('generation-mismatch', receipt.deviceGeneration),
-          };
-        }
-        records.delete(ticket);
+        )
+          return stateErr('generation-mismatch', receipt.deviceGeneration);
         if (record.status === 'failed') {
+          records.delete(ticket);
           return {
             ok: false,
             error: record.error ?? failure('source-unavailable', 'an encoded snapshot', undefined),
           };
         }
-        const completion = await (record.completed ??
-          Promise.resolve({ ok: true, value: undefined } as const));
+        const completion = await new Promise<RenderResult<void, RenderError>>((resolve) => {
+          record.finishObservation = resolve;
+          if (record.completed === undefined) resolve({ ok: true, value: undefined });
+          else
+            void record.completed.then(resolve, (cause: unknown) =>
+              resolve(
+                failResult(
+                  'source-unavailable',
+                  'the submitted frame fence',
+                  cause,
+                  receipt.frameId,
+                ),
+              ),
+            );
+        });
+        if (records.get(ticket) !== record)
+          return {
+            ok: false,
+            error: record.error ?? stateInvalid('destroyed', record.generation),
+          };
+        records.delete(ticket);
         if (!completion.ok) return completion;
         const inspected = options.owner.inspect(record.target);
         if (!inspected.ok) return inspected;
         if (
           options.currentGeneration() !== record.generation ||
           options.activePhysical(record.target) !== record.physical
-        ) {
-          return {
-            ok: false,
-            error: failure(
-              'destination-invalidated',
-              'the written physical target is still active',
-              inspected.value.state,
-              receipt.frameId,
-            ),
-          };
-        }
+        )
+          return failResult(
+            'destination-invalidated',
+            'the written physical target is still active',
+            inspected.value.state,
+            receipt.frameId,
+          );
         results.push({
           ticket,
           frameId: receipt.frameId,
@@ -362,11 +372,12 @@ export function createFramebufferSnapshotQueue(
       }
       return { ok: true, value: Object.freeze(results) };
     },
-    release(target) {
-      for (const [ticket, record] of records) if (record.target === target) records.delete(ticket);
+    release(target, reason) {
+      for (const [ticket, record] of records)
+        if (record.target === target) cancel(ticket, record, reason);
     },
-    clear() {
-      records.clear();
+    onDeviceLost() {
+      for (const [ticket, record] of records) cancel(ticket, record, 'generation-mismatch');
     },
   };
 }

@@ -7,17 +7,10 @@ import type {
   SceneAsset,
   SceneEntityAddress,
 } from '@forgeax/engine-types';
-import {
-  type AssetHandle,
-  err,
-  ok,
-  PACK_ERROR_HINTS,
-  type Result,
-  type SceneEntity,
-} from '@forgeax/engine-types';
+import { type AssetHandle, err, ok, type Result, type SceneEntity } from '@forgeax/engine-types';
 import { migrateLegacySceneComponentFields, normalizeLegacySceneAsset } from './legacy.js';
 import type { MountOverride, SceneInstanceMount } from './runtime-types.js';
-import { isPrimitiveScalarFieldType, primitiveJsType } from './state.js';
+import { drainSteps, isPrimitiveScalarFieldType, packErr, primitiveJsType } from './state.js';
 
 /** Numeric representation used only inside the Scene runtime. */
 export interface CompiledSceneEntity {
@@ -98,10 +91,9 @@ export function fieldRemap(
   resolveAddress: (address: unknown, field: string) => number | undefined,
   entityKey?: string,
 ): Result<Record<string, unknown>, unknown> {
-  const steps = fieldRemapSteps(world, componentName, fields, resolveAddress, entityKey, false);
-  let next = steps.next();
-  while (!next.done) next = steps.next();
-  return next.value;
+  return drainSteps(
+    fieldRemapSteps(world, componentName, fields, resolveAddress, entityKey, false),
+  );
 }
 
 interface FieldInput {
@@ -272,15 +264,10 @@ function* compileInstances(
     if (!childHandle.ok) return childHandle;
     const childRaw = Number(childHandle.value);
     if (activeStack.has(childRaw)) {
-      return err({
+      return packErr('pack-cyclic-reference', 'acyclic SceneAsset instance graph', {
         code: 'pack-cyclic-reference',
-        expected: 'acyclic SceneAsset instance graph',
-        hint: PACK_ERROR_HINTS['pack-cyclic-reference'],
-        detail: {
-          code: 'pack-cyclic-reference',
-          kind: 'mount-asset',
-          cycle: [...activeStack, childRaw].map(String),
-        },
+        kind: 'mount-asset',
+        cycle: [...activeStack, childRaw].map(String),
       });
     }
     const childAsset = context.resolveAsset(childHandle.value);
@@ -504,10 +491,7 @@ export function compileKeyedSceneAsset(
   asset: SceneAsset,
   context: KeyedSceneCompileContext,
 ): Result<CompiledSceneResult, unknown> {
-  const steps = compileKeyedSceneAssetSteps(world, handle, asset, context, false);
-  let next = steps.next();
-  while (!next.done) next = steps.next();
-  return next.value;
+  return drainSteps(compileKeyedSceneAssetSteps(world, handle, asset, context, false));
 }
 
 /**

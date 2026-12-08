@@ -1,8 +1,8 @@
 import { buildVisibilityDistanceField } from '@forgeax/engine-geometry';
+import { SDF_INSTANCE_WORD_GUARDS_WGSL } from '../../../../shader/src/sdf-instance-word-guards-wgsl';
 import { SDF_SURFACE_CANDIDATES_WGSL } from '../../../../shader/src/sdf-surface-candidates-wgsl';
 import { SDF_SURFACE_TRACE_WGSL } from '../../../../shader/src/sdf-surface-trace-wgsl';
 import { packGlobalSdfComposition } from '../../raytracing/global-sdf';
-import { SDF_INSTANCE_WGSL } from '../../raytracing/sdf-instance-wgsl';
 import type { SdfMeshInstance } from '../../raytracing/sdf-query';
 import type { SdfSurfaceCoverage } from '../../raytracing/sdf-surface-coverage';
 import { SDF_SCENE_SURFACE_TRACE_WGSL } from '../../raytracing/sdf-surface-trace';
@@ -302,9 +302,7 @@ export async function preparePartialCoverage() {
 }
 
 const functions = [
-  ...['sdfInstanceMask', 'sdfInstanceFloatUsable', 'sdfInstanceValid'].map((name) =>
-    endpointFunction(SDF_INSTANCE_WGSL, name),
-  ),
+  SDF_INSTANCE_WORD_GUARDS_WGSL,
   ...['sdfSceneSurfaceReady', 'sdfSceneSurfaceTraceRows'].map((name) =>
     endpointFunction(SDF_SCENE_SURFACE_TRACE_WGSL, name),
   ),

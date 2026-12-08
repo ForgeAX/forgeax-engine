@@ -10,10 +10,10 @@ afterEach(scratch.clear);
 
 const sourceOverrides = {
   'mesh/a': {
-    lods: [{ screenCoverage: 0.5 }],
+    lods: [{ screenSize: 0.5 }],
     materialSlotDefaultOverrides: { 'material/body': '019f0000-0000-7000-8000-0000000000b1' },
   },
-  'mesh/b': { lods: [{ screenCoverage: 0.25 }] },
+  'mesh/b': { lods: [{ screenSize: 0.25 }] },
   'texture/albedo': { colorSpace: 'srgb' },
 } as const;
 
@@ -115,7 +115,7 @@ describe('Catalog rows carry only their own source override', () => {
       kind: 'mesh',
     }));
     const overrides = Object.fromEntries(
-      many.map((sub) => [sub.sourceKey, { lods: [{ screenCoverage: 0.5 }] }]),
+      many.map((sub) => [sub.sourceKey, { lods: [{ screenSize: 0.5 }] }]),
     );
     const catalog = await catalogFor({
       schemaVersion: '1.0.0',

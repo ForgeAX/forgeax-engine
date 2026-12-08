@@ -1,4 +1,6 @@
 import { type BakeSettings, type DomainRegion, type Model, model, nurbs, type Point2, proceduralMaterials, sel, type StandardMaterialOptions, type SurfacePatch, type TextureSink, type Tuple3 } from '@forgeax/engine-modeling';
+import type { MeshLodLevel } from '@forgeax/engine-types';
+import * as engineTypes from '@forgeax/engine-types';
 import { PAINT, panelMaterials } from '../body-panels/panels.ts';
 import type { SessionFactory } from '../case/record.ts';
 import { bodyPatches, bodyPoint, closures, cutIntakes, LINES, lifted } from './s3-rough.ts';
@@ -224,6 +226,16 @@ function atlas(m: Model, group: S6Group): void {
   m.uv.auto({ resolution: ATLAS.resolution[group], padding: ATLAS.padding, budget: ATLAS.budget });
 }
 
+type LodThreshold = 'screenSize' extends keyof MeshLodLevel
+  ? { readonly screenSize: number }
+  : { readonly screenCoverage: number };
+
+const LOD_THRESHOLD_KEY = 'lodScreenSize' in engineTypes ? 'screenSize' : 'screenCoverage';
+
+function lodThreshold(value: number): LodThreshold {
+  return { [LOD_THRESHOLD_KEY]: value } as LodThreshold;
+}
+
 /**
  * LOD levels of every group (Import's meshoptimizer chain; the error is relative to the
  * group's extent): half and a quarter of the triangles, for half and a fifth of the screen.
@@ -231,8 +243,8 @@ function atlas(m: Model, group: S6Group): void {
 export const S6_LODS = {
   maxError: 0.004,
   levels: [
-    { triangleRatio: 0.5, screenCoverage: 0.5 },
-    { triangleRatio: 0.25, screenCoverage: 0.2, maxError: 0.015 },
+    { triangleRatio: 0.5, ...lodThreshold(0.25) },
+    { triangleRatio: 0.25, ...lodThreshold(0.1), maxError: 0.015 },
   ],
 } as const;
 

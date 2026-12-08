@@ -32,11 +32,10 @@ export class RhiNullAdapter implements RhiAdapter {
       if (!this.features.has(feature))
         return Promise.resolve(
           err(
-            new RhiError({
-              code: 'feature-not-enabled',
-              expected: `an advertised RhiNull structural feature; received ${feature}`,
-              hint: 'use adapter.features to select supported descriptors; GPU validation requires a real backend',
-            }),
+            RhiError.featureNotEnabled(
+              `an advertised RhiNull structural feature; received ${feature}`,
+              'use adapter.features to select supported descriptors; GPU validation requires a real backend',
+            ),
           ),
         );
     }

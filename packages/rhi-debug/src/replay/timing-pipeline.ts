@@ -1,4 +1,4 @@
-import type { Buffer, MappedBuffer, QuerySet, RhiError } from '@forgeax/engine-rhi';
+import type { Buffer, MappedBuffer, RhiError } from '@forgeax/engine-rhi';
 import { ok, type Result } from '@forgeax/engine-types';
 import type { RhiDebugError } from '../errors';
 import {
@@ -7,6 +7,7 @@ import {
   encodeTimedFrame,
   QUERIES_PER_SET,
   type ReplayRunOptions,
+  resolveQuerySetsToBuffer,
   type TimedReplay,
   type TimingHost,
   timedReplay,
@@ -135,20 +136,14 @@ async function runSlot(
   if (!sets.ok) return sets;
   const encoded = await encodeTimedFrame(host, options, sets.value, signal);
   if (!encoded.ok) return encoded;
-  const encoder = context.device.createCommandEncoder({ label: 'rhi-debug:timing-resolve' });
-  if (!encoder.ok) return timingFailure(`timestamp resolve encoder: ${encoder.error.hint}`);
-  for (const [setIndex, id] of sets.value.entries()) {
-    const first = setIndex * QUERIES_PER_SET;
-    const count = Math.min(QUERIES_PER_SET, layout.queries - first);
-    const querySet = context.table.get(id)?.resource.value as QuerySet;
-    const offset = slot * layout.stride + first * 8;
-    const resolved = encoder.value.resolveQuerySet(querySet, 0, count, bank.resolve, offset);
-    if (!resolved.ok) return timingFailure(`timestamp resolve: ${resolved.error.hint}`);
-  }
-  const finished = encoder.value.finish();
-  if (!finished.ok) return timingFailure(`timestamp resolve finish: ${finished.error.hint}`);
-  const submitted = context.device.queue.submit([finished.value]);
-  return submitted.ok ? ok(undefined) : timingFailure(`timestamp submit: ${submitted.error.hint}`);
+  return resolveQuerySetsToBuffer(
+    context,
+    sets.value,
+    layout.queries,
+    bank.resolve,
+    slot * layout.stride,
+    'rhi-debug:timing-resolve',
+  );
 }
 
 /**

@@ -21,8 +21,8 @@ export async function startGeneratedLodServer() {
     await generateMeshLods(source, {
       maxError: 0.02,
       levels: [
-        { mesh: required(parsed[1]), triangleRatio: 0.5, screenCoverage: 0.5 },
-        { mesh: required(parsed[2]), triangleRatio: 0.25, screenCoverage: 0.45 },
+        { mesh: required(parsed[1]), triangleRatio: 0.5, screenSize: 0.5 },
+        { mesh: required(parsed[2]), triangleRatio: 0.25, screenSize: 0.45 },
       ],
     })
   ).unwrap();

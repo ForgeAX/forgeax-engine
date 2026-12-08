@@ -1,9 +1,9 @@
 import { World } from '@forgeax/engine-ecs';
+import { EngineEnvironmentError } from '@forgeax/engine-render/internal/backend-contract';
 import { rhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it } from 'vitest';
 import { defaultAssetDecoderContributions } from '../asset-contributions';
 import { createRenderer as createRuntimeRenderer } from '../createRenderer';
-import { EngineEnvironmentError } from '../errors/environment';
 import { requireRenderer } from './renderer-test-utils';
 
 function makeMockCanvas(_options: unknown): HTMLCanvasElement {

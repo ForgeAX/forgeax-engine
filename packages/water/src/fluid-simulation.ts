@@ -9,6 +9,24 @@ import {
   type WaterVec2,
 } from '@forgeax/engine-types';
 import type { WaterDependencySnapshot } from './contracts.js';
+import { immutableClone } from './gpu-sim-lifecycle.js';
+import {
+  asRecord,
+  bool,
+  closedRecord,
+  enumOf,
+  fieldsOf,
+  finite,
+  finiteVec,
+  hasText,
+  lit,
+  nonnegative,
+  numRange,
+  positive,
+  safeInt,
+  type ValidationRecord,
+  vec,
+} from './validation-schema.js';
 
 export type WaterFluidRecipe = WaterFluidSimulationSource & {
   readonly kind: 'water-simulation-recipe';
@@ -73,12 +91,14 @@ export type WaterFluidError = WaterFluidFailure &
     readonly hint: string;
   }>;
 export type WaterFluidErrorCode = WaterFluidError['code'];
-const failure = (problem: WaterFluidFailure, expected: string): WaterFluidError => ({
-  ...problem,
-  expected,
-  hint: 'repair the named fluid source and retry the same instance',
-});
-const targets: readonly WaterFluidTarget[] = [
+const fail = (problem: WaterFluidFailure, expected: string): Result<never, WaterFluidError> =>
+  err({
+    ...problem,
+    expected,
+    hint: 'repair the named fluid source and retry the same instance',
+  });
+
+const TARGET_NAMES: readonly WaterFluidTarget[] = [
   'height',
   'velocity',
   'normalHeight',
@@ -87,7 +107,9 @@ const targets: readonly WaterFluidTarget[] = [
   'wave',
   'foam',
 ];
-const channels: Readonly<Record<Exclude<WaterFluidTarget, 'height'>, WaterFluidTargetChannels>> = {
+const TARGET_CHANNELS: Readonly<
+  Record<Exclude<WaterFluidTarget, 'height'>, WaterFluidTargetChannels>
+> = {
   velocity: 'velocity-xz-m/s',
   velocityForces: 'velocity-xz-m/s',
   normalHeight: 'normal-xz-height-m',
@@ -95,93 +117,111 @@ const channels: Readonly<Record<Exclude<WaterFluidTarget, 'height'>, WaterFluidT
   wave: 'wave-foam',
   foam: 'foam',
 };
-const object = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === 'object' && !Array.isArray(value);
-const closed = (value: unknown, keys: readonly string[]): value is Record<string, unknown> =>
-  object(value) &&
-  Object.keys(value).length === keys.length &&
-  keys.every((key) => Object.hasOwn(value, key));
-function vector(value: unknown, length: 2): value is [number, number];
-function vector(value: unknown, length: 3): value is [number, number, number];
-function vector(value: unknown, length: 4): value is [number, number, number, number];
-function vector(value: unknown, length: number): value is number[] {
-  return Array.isArray(value) && value.length === length && value.every(Number.isFinite);
+
+const unit = numRange(0, 1);
+const edgeFalloff = numRange(0, 0.5, true);
+const nonnegInt = safeInt();
+const emptyArr = (value: unknown): boolean => Array.isArray(value) && value.length === 0;
+const waveFoamSchema = closedRecord({ resolution: safeInt(4), gridExtentM: positive });
+const injectionLimitRule = (unitName: string) =>
+  closedRecord(
+    { encodedRange: vec(2), unit: lit(unitName) },
+    (l) =>
+      l.encodedRange[0] < l.encodedRange[1] && l.encodedRange[0] <= 0 && l.encodedRange[1] >= 0,
+  );
+const injectionLimitsSchema = closedRecord({
+  heightDeltaM: injectionLimitRule('m'),
+  foamStrength: injectionLimitRule('unitless'),
+});
+const fluidTargetBase = closedRecord({
+  format: enumOf('rgba16float', 'rgba32float', 'rg32float', 'rg16float'),
+  filter: enumOf('nearest', 'linear'),
+  address: enumOf('clamp-to-edge', 'repeat'),
+  origin: lit('top-left'),
+  channels: hasText,
+  clear: vec(4),
+});
+const fluidParametersSchema = closedRecord({
+  ...fieldsOf(
+    unit,
+    'travelSpeed rippleDamping rippleFoamDamping terrainUseWaterDepthOnly foamFadePerFrame foamDiffusion foamWetFadePerFrame',
+  ),
+  ...fieldsOf(
+    nonnegative,
+    'rippleFoamErasure fluidDampingPerSecond gravityMPerSecSquared shallowFadingBackPerSecond shallowFoamFadePerSecond shallowFoamInjection shallowNormalHeightScale evaporationMPerSecond normalHeightScale normalDefaultDepthM normalFoamAmount normalFoamHeightScale waveNormalAmount foamWetPerMeter foamToneMapDensity',
+  ),
+  ...fieldsOf(
+    positive,
+    'shallowEdgeLengthM shallowVelocityForFoamMPerSecond shallowFoamSlopeRange constantWaterDepthM waveHeightDivisorM',
+  ),
+  ...fieldsOf(
+    finite,
+    'shallowFoamSlopeMinimum waveNormalBias waveMinimumHeightM waveTimeBiasSeconds',
+  ),
+  ...fieldsOf(edgeFalloff, 'normalEdgeFalloff waveEdgeFalloff foamEdgeFalloff'),
+  maskThreshold: numRange(0, 1, false, true),
+});
+
+function validFluidTargets(targets: unknown, solverMode: unknown): boolean {
+  const rec = asRecord(targets);
+  if (!rec || Object.keys(rec).length !== TARGET_NAMES.length) return false;
+  return TARGET_NAMES.every((name) => {
+    const t = Object.hasOwn(rec, name) ? rec[name] : undefined;
+    if (!fluidTargetBase(t)) return false;
+    const expectedChannels =
+      name === 'height'
+        ? solverMode === 'ripple'
+          ? 'ripple-height-m'
+          : 'shallow-depth-bed-m'
+        : TARGET_CHANNELS[name];
+    if (t.channels !== expectedChannels) return false;
+    if (
+      name !== 'velocity' &&
+      name !== 'velocityForces' &&
+      t.format !== 'rgba16float' &&
+      t.format !== 'rgba32float'
+    )
+      return false;
+    return (
+      name !== 'forces' || t.clear.every((n: number, index: number) => n === (index === 3 ? 1 : 0))
+    );
+  });
 }
-function immutableSnapshot<T>(value: T): T {
-  const freeze = (item: unknown): void => {
-    if (item === null || typeof item !== 'object' || Object.isFrozen(item)) return;
-    for (const child of Object.values(item)) freeze(child);
-    Object.freeze(item);
-  };
-  const snapshot = structuredClone(value);
-  freeze(snapshot);
-  return snapshot;
+
+function validFluidHeader(v: ValidationRecord): boolean {
+  return (
+    v.kind === 'water-simulation-recipe' &&
+    v.system === 'fluid-simulation' &&
+    (v.configurationVersion === 1 || v.configurationVersion === 2) &&
+    (v.solverMode === 'ripple' || v.solverMode === 'shallow') &&
+    (v.terrainMode === 'none' ||
+      v.terrainMode === 'constant-depth' ||
+      v.terrainMode === 'water-info') &&
+    vec(2, safeInt(4))(v.resolution) &&
+    v.resolution[0] === v.resolution[1] &&
+    vec(2, positive)(v.gridExtentM) &&
+    v.gridExtentM[0] === v.gridExtentM[1]
+  );
 }
 
 /** Source admission is shared by Pack decoding and live Scene configuration. */
 export function validWaterFluidConfiguration(value: unknown): value is WaterFluidRecipe {
-  if (
-    !object(value) ||
-    invalidFluidRecipeIdentity(value) ||
-    invalidFluidRecipeGrid(value) ||
-    invalidFluidWaveFoamDomain(value) ||
-    invalidFluidRecipeSubmission(value)
-  )
-    return false;
-  for (const name of targets) {
-    if (!validFluidTarget((value.targets as Record<string, unknown>)[name], value.solverMode, name))
-      return false;
-  }
-  if (!validFluidInjectionLimits(value)) return false;
-  const keys = [
-    'travelSpeed',
-    'rippleDamping',
-    'rippleFoamDamping',
-    'rippleFoamErasure',
-    'fluidDampingPerSecond',
-    'gravityMPerSecSquared',
-    'shallowEdgeLengthM',
-    'shallowFadingBackPerSecond',
-    'terrainUseWaterDepthOnly',
-    'shallowFoamFadePerSecond',
-    'shallowFoamInjection',
-    'shallowVelocityForFoamMPerSecond',
-    'shallowFoamSlopeMinimum',
-    'shallowFoamSlopeRange',
-    'shallowNormalHeightScale',
-    'constantWaterDepthM',
-    'evaporationMPerSecond',
-    'maskThreshold',
-    'normalHeightScale',
-    'normalDefaultDepthM',
-    'normalFoamAmount',
-    'normalFoamHeightScale',
-    'normalEdgeFalloff',
-    'waveNormalAmount',
-    'waveNormalBias',
-    'waveMinimumHeightM',
-    'waveHeightDivisorM',
-    'waveEdgeFalloff',
-    'waveTimeBiasSeconds',
-    'foamFadePerFrame',
-    'foamDiffusion',
-    'foamEdgeFalloff',
-    'foamWetPerMeter',
-    'foamWetFadePerFrame',
-    'foamToneMapDensity',
-  ];
-  if (
-    !closed(value.parameters, keys) ||
-    !Object.values(value.parameters).every((n) => typeof n === 'number' && Number.isFinite(n))
-  )
-    return false;
-  const p = value.parameters as WaterFluidRecipe['parameters'];
+  const v = asRecord(value);
   return (
-    validFluidRippleParameters(p) &&
-    validFluidShallowParameters(p) &&
-    validFluidWaveParameters(p) &&
-    validFluidNormalParameters(p) &&
-    validFluidFoamParameters(p)
+    v !== undefined &&
+    validFluidHeader(v) &&
+    waveFoamSchema(v.waveFoam) &&
+    positive(v.virtualFps) &&
+    safeInt(1, 16)(v.maxStepsPerFrame) &&
+    safeInt(1)(v.maxImpulses) &&
+    hasText(v.impulseNoiseGuid) &&
+    emptyArr(v.materialGuids) &&
+    emptyArr(v.textureGuids) &&
+    bool(v.foamEnabled) &&
+    bool(v.shallowFoamEnabled) &&
+    validFluidTargets(v.targets, v.solverMode) &&
+    injectionLimitsSchema(v.injectionLimits) &&
+    fluidParametersSchema(v.parameters)
   );
 }
 
@@ -205,6 +245,7 @@ const instanceSignature = (input: WaterFluidInstanceInput) =>
     waveFoamCenterM: undefined,
     impulseNoiseDependency: undefined,
   });
+
 /** Default material impulse. Height is metres; generated G remains source numeric foam. */
 export type WaterFluidImpulse = {
   readonly positionM: readonly [number, number, number];
@@ -282,6 +323,30 @@ export interface WaterFluidFrame {
   readonly previous2CenterM: readonly [number, number, number];
 }
 
+const lastSubmittedStep = (frame: WaterFluidFrame | undefined): number =>
+  frame?.steps.at(-1)?.fixedStep ?? frame?.baseStep ?? 0;
+
+function collectDrawImpulses(active: readonly WaterFluidActiveImpulse[]): WaterFluidDrawImpulse[] {
+  const impulses: WaterFluidDrawImpulse[] = [];
+  for (const impulse of active) {
+    const age =
+      impulse.elapsedSeconds - (impulse.kind === 'splash' ? impulse.startOffsetSeconds : 0);
+    if (impulse.kind === 'splash' && age < 0) continue;
+    const factor =
+      impulse.kind === 'direct'
+        ? 1
+        : Math.min(Math.max(age / impulse.lifetimeSeconds, 0), 1) ** impulse.strengthOverLifePower;
+    impulses.push({
+      positionM: impulse.positionM,
+      radiusM: impulse.radiusM,
+      heightDeltaM: impulse.heightDeltaM * factor,
+      foamStrength: impulse.foamStrength,
+      sequence: impulse.sequence,
+    });
+  }
+  return impulses;
+}
+
 /** The same transition runs at extraction and at the receiving render submission. */
 export function prepareWaterFluidFrame(
   input: WaterFluidInstanceInput,
@@ -301,17 +366,16 @@ export function prepareWaterFluidFrame(
   const prior = submitted?.simulationGeneration === simulationGeneration ? submitted : undefined;
   const dt = 1 / input.recipe.virtualFps;
   const outerDeltaSeconds = base === undefined ? 0 : Math.max(0, timeSeconds - base.timeSeconds);
-  const elapsed = Math.min(outerDeltaSeconds, dt * input.recipe.maxStepsPerFrame);
-  let accumulator = (base?.accumulatorSeconds ?? 0) + elapsed;
+  let accumulator =
+    (base?.accumulatorSeconds ?? 0) +
+    Math.min(outerDeltaSeconds, dt * input.recipe.maxStepsPerFrame);
   let roles = base?.roles ?? INITIAL_ROLES;
   let previousCenterM = base?.previousCenterM ?? input.centerM;
   let previous2CenterM = base?.previous2CenterM ?? input.centerM;
   let virtualTime = base?.virtualTimeSeconds ?? 0;
   const previousFrameCenterM = previousCenterM;
   const waveFoamCenterM = input.waveFoamCenterM;
-  const previousWaveFoamCenterM = base?.waveFoamCenterM ?? waveFoamCenterM;
-  const previous2WaveFoamCenterM = base?.previousWaveFoamCenterM ?? waveFoamCenterM;
-  const baseStep = fluidLastSubmittedStep(base);
+  const baseStep = lastSubmittedStep(base);
   const pending = pendingImpulses.filter(
     (impulse) => impulse.sequence > (prior?.consumedImpulseSequence ?? 0),
   );
@@ -319,8 +383,7 @@ export function prepareWaterFluidFrame(
     ...(prior?.activeImpulses ?? initialActiveImpulses),
     ...pending.map((impulse) => ({ ...impulse, elapsedSeconds: 0 })),
   ];
-  const impulses: WaterFluidDrawImpulse[] = [];
-  appendActiveFluidDrawImpulses(active, impulses);
+  const impulses = collectDrawImpulses(active);
   const steps: WaterFluidStep[] = [];
   // Draw one force snapshot per outer frame; catch-up steps reread it.
   for (let index = 0; index < input.recipe.maxStepsPerFrame && accumulator > dt; index++) {
@@ -358,7 +421,7 @@ export function prepareWaterFluidFrame(
         impulse.lifetimeSeconds >
         impulse.elapsedSeconds - (impulse.kind === 'splash' ? impulse.startOffsetSeconds : 0),
     );
-  return immutableSnapshot({
+  return immutableClone({
     instance: input,
     sourceFrame,
     simulationGeneration,
@@ -377,13 +440,14 @@ export function prepareWaterFluidFrame(
     outerDeltaSeconds,
     previousFrameCenterM,
     waveFoamCenterM,
-    previousWaveFoamCenterM,
-    previous2WaveFoamCenterM,
-    consumedImpulseSequence: fluidConsumedImpulseSequence(pending, prior),
+    previousWaveFoamCenterM: base?.waveFoamCenterM ?? waveFoamCenterM,
+    previous2WaveFoamCenterM: base?.previousWaveFoamCenterM ?? waveFoamCenterM,
+    consumedImpulseSequence: pending.at(-1)?.sequence ?? prior?.consumedImpulseSequence ?? 0,
     previousCenterM,
     previous2CenterM,
   });
 }
+
 export type WaterFluidRuntimeState =
   | Readonly<{
       kind: 'disabled';
@@ -421,6 +485,7 @@ export type WaterFluidRuntimeState =
       activeImpulses: readonly WaterFluidActiveImpulse[];
       error: WaterFluidError;
     }>;
+
 interface Instance {
   input: WaterFluidInstanceInput;
   signature: string;
@@ -432,6 +497,43 @@ interface Instance {
   error?: WaterFluidError;
 }
 
+const withinRange = (value: number, range: WaterVec2): boolean =>
+  finite(value) && value >= range[0] && value <= range[1];
+
+function validFluidImpulseShape(
+  impulse: WaterFluidImpulse,
+  limits: WaterFluidRecipe['injectionLimits'],
+): boolean {
+  if (
+    !finiteVec(impulse.positionM, 3) ||
+    !positive(impulse.radiusM) ||
+    !withinRange(impulse.heightDeltaM, limits.heightDeltaM.encodedRange) ||
+    !withinRange(impulse.foamStrength, limits.foamStrength.encodedRange) ||
+    !nonnegative(impulse.lifetimeSeconds)
+  )
+    return false;
+  if (impulse.kind === 'direct') return true;
+  return (
+    impulse.kind === 'splash' &&
+    impulse.lifetimeSeconds > 0 &&
+    nonnegative(impulse.startOffsetSeconds) &&
+    nonnegative(impulse.strengthOverLifePower)
+  );
+}
+
+const validFluidInstanceInput = (
+  input: WaterFluidInstanceInput,
+  seen: ReadonlySet<string>,
+  bodies: ReadonlySet<string>,
+): boolean =>
+  Boolean(input.instanceId && input.recipeGuid && input.recipeVersion && input.bodyGuid) &&
+  !seen.has(input.instanceId) &&
+  !(input.enabled && bodies.has(input.bodyGuid)) &&
+  finiteVec(input.centerM, 3) &&
+  finiteVec(input.waveFoamCenterM, 3) &&
+  nonnegInt(input.resetRevision) &&
+  nonnegInt(input.bodyGeneration);
+
 /** Scene-local visual simulation authority. GPU resources remain entirely graph-owned. */
 export class WaterFluidSimulationSystem {
   private readonly instances = new Map<string, Instance>();
@@ -442,29 +544,25 @@ export class WaterFluidSimulationSystem {
     const seen = new Set<string>();
     const bodies = new Set<string>();
     for (const input of inputs) {
-      if (!validFluidInstanceIdentity(input, seen, bodies))
-        return err(
-          failure(
-            {
-              code: 'fluid-instance-invalid',
-              detail: {
-                instanceId: input.instanceId,
-                field: 'instance',
-                reason: 'identity-grid-or-body',
-              },
+      if (!validFluidInstanceInput(input, seen, bodies))
+        return fail(
+          {
+            code: 'fluid-instance-invalid',
+            detail: {
+              instanceId: input.instanceId,
+              field: 'instance',
+              reason: 'identity-grid-or-body',
             },
-            'a unique instance and Body with a finite world grid and valid generations',
-          ),
+          },
+          'a unique instance and Body with a finite world grid and valid generations',
         );
       if (!validWaterFluidConfiguration(input.recipe))
-        return err(
-          failure(
-            {
-              code: 'fluid-recipe-invalid',
-              detail: { instanceId: input.instanceId, field: 'recipe' },
-            },
-            'a complete version-1 built-in Water fluid recipe with empty materialGuids and textureGuids',
-          ),
+        return fail(
+          {
+            code: 'fluid-recipe-invalid',
+            detail: { instanceId: input.instanceId, field: 'recipe' },
+          },
+          'a complete version-1 built-in Water fluid recipe with empty materialGuids and textureGuids',
         );
       seen.add(input.instanceId);
       if (input.enabled) bodies.add(input.bodyGuid);
@@ -496,67 +594,46 @@ export class WaterFluidSimulationSystem {
   enqueueImpulse(instanceId: string, impulse: WaterFluidImpulse): Result<number, WaterFluidError> {
     const instance = this.instances.get(instanceId);
     if (instance === undefined)
-      return err(
-        failure(
-          { code: 'fluid-instance-missing', detail: { instanceId, field: 'instance' } },
-          'a mounted Scene fluid instance',
-        ),
+      return fail(
+        { code: 'fluid-instance-missing', detail: { instanceId, field: 'instance' } },
+        'a mounted Scene fluid instance',
+      );
+    const forceErr = (
+      reason: 'disabled' | 'shape-or-limits' | 'outside-admission-circle',
+      expected: string,
+    ) =>
+      fail(
+        { code: 'fluid-force-invalid', detail: { instanceId, field: 'impulse', reason } },
+        expected,
       );
     if (!instance.input.enabled)
-      return err(
-        failure(
-          {
-            code: 'fluid-force-invalid',
-            detail: { instanceId, field: 'impulse', reason: 'disabled' },
-          },
-          'an enabled fluid instance accepting impulses',
-        ),
-      );
-
+      return forceErr('disabled', 'an enabled fluid instance accepting impulses');
     if (!validFluidImpulseShape(impulse, instance.input.recipe.injectionLimits))
-      return err(
-        failure(
-          {
-            code: 'fluid-force-invalid',
-            detail: { instanceId, field: 'impulse', reason: 'shape-or-limits' },
-          },
-          'finite default impulse position/radius, admitted height and foam multiplier, and a valid lifetime',
-        ),
+      return forceErr(
+        'shape-or-limits',
+        'finite default impulse position/radius, admitted height and foam multiplier, and a valid lifetime',
       );
-    if (
-      instance.pendingImpulses.length + instance.activeImpulses.length >=
-      instance.input.recipe.maxImpulses
-    )
-      return err(
-        failure(
-          {
-            code: 'fluid-force-capacity',
-            detail: {
-              instanceId,
-              field: 'impulses',
-              queued: instance.pendingImpulses.length,
-              active: instance.activeImpulses.length,
-              capacity: instance.input.recipe.maxImpulses,
-            },
-          },
-          'queued plus active impulses below the recipe capacity',
-        ),
+    const queued = instance.pendingImpulses.length;
+    const active = instance.activeImpulses.length;
+    const capacity = instance.input.recipe.maxImpulses;
+    if (queued + active >= capacity)
+      return fail(
+        {
+          code: 'fluid-force-capacity',
+          detail: { instanceId, field: 'impulses', queued, active, capacity },
+        },
+        'queued plus active impulses below the recipe capacity',
       );
     const center = instance.submitted?.previousCenterM ?? instance.input.centerM;
-    const distanceSquared =
+    const distSq =
       (impulse.positionM[0] - center[0]) ** 2 + (impulse.positionM[2] - center[2]) ** 2;
-    if (distanceSquared > instance.input.recipe.gridExtentM[0] ** 2)
-      return err(
-        failure(
-          {
-            code: 'fluid-force-invalid',
-            detail: { instanceId, field: 'impulse', reason: 'outside-admission-circle' },
-          },
-          'an impulse position inside the cached XZ grid admission circle',
-        ),
+    if (distSq > instance.input.recipe.gridExtentM[0] ** 2)
+      return forceErr(
+        'outside-admission-circle',
+        'an impulse position inside the cached XZ grid admission circle',
       );
     const sequence = instance.nextSequence++;
-    instance.pendingImpulses.push(immutableSnapshot({ ...impulse, sequence }));
+    instance.pendingImpulses.push(immutableClone({ ...impulse, sequence }));
     return ok(sequence);
   }
 
@@ -566,21 +643,13 @@ export class WaterFluidSimulationSystem {
     sourceFrame: number,
     receiverSession?: string,
   ): Result<readonly WaterFluidFrame[], WaterFluidError> {
-    if (
-      !Number.isFinite(timeSeconds) ||
-      !Number.isSafeInteger(deviceGeneration) ||
-      deviceGeneration < 0 ||
-      !Number.isSafeInteger(sourceFrame) ||
-      sourceFrame < 0
-    )
-      return err(
-        failure(
-          {
-            code: 'fluid-instance-invalid',
-            detail: { field: 'frame', reason: 'time-device-or-source-frame' },
-          },
-          'finite virtual time and nonnegative integer device generation and source frame',
-        ),
+    if (!finite(timeSeconds) || !nonnegInt(deviceGeneration) || !nonnegInt(sourceFrame))
+      return fail(
+        {
+          code: 'fluid-instance-invalid',
+          detail: { field: 'frame', reason: 'time-device-or-source-frame' },
+        },
+        'finite virtual time and nonnegative integer device generation and source frame',
       );
     if (this.receiverSession !== receiverSession) {
       this.receiverSession = receiverSession;
@@ -591,64 +660,70 @@ export class WaterFluidSimulationSystem {
       }
     }
     const frames: WaterFluidFrame[] = [];
-    for (const instance of this.instances.values()) {
-      if (!instance.input.enabled) continue;
-      frames.push(
-        prepareWaterFluidFrame(
-          instance.input,
-          instance.generation,
-          timeSeconds,
-          deviceGeneration,
-          sourceFrame,
-          instance.pendingImpulses,
-          instance.submitted,
-          instance.activeImpulses,
-        ),
-      );
-    }
+    for (const i of this.instances.values())
+      if (i.input.enabled)
+        frames.push(
+          prepareWaterFluidFrame(
+            i.input,
+            i.generation,
+            timeSeconds,
+            deviceGeneration,
+            sourceFrame,
+            i.pendingImpulses,
+            i.submitted,
+            i.activeImpulses,
+          ),
+        );
     return ok(Object.freeze(frames));
   }
 
   /** Complete graph submissions advance once per source frame in each device generation. */
   submit(frame: WaterFluidFrame): Result<void, WaterFluidError> {
     const instance = this.instances.get(frame.instance.instanceId);
-    const step = instance?.submitted?.steps.at(-1)?.fixedStep ?? instance?.submitted?.baseStep ?? 0;
-    const sameDevice = instance?.submitted?.deviceGeneration === frame.deviceGeneration;
-    if (instance === undefined || staleFluidSubmission(instance, frame, sameDevice, step))
-      return err(
-        failure(
-          {
-            code: 'fluid-step-stale',
-            detail: {
-              instanceId: frame.instance.instanceId,
-              field: 'submission',
-              submitted: {
-                sourceFrame: frame.sourceFrame,
-                simulationGeneration: frame.simulationGeneration,
-                deviceGeneration: frame.deviceGeneration,
-                fixedStep: frame.steps.at(-1)?.fixedStep ?? frame.baseStep,
-                timeSeconds: frame.timeSeconds,
-              },
-              ...(instance === undefined
-                ? {}
-                : {
-                    current: {
-                      sourceFrame: instance.submitted?.sourceFrame ?? frame.sourceFrame,
-                      simulationGeneration: instance.generation,
-                      deviceGeneration:
-                        instance.submitted?.deviceGeneration ?? frame.deviceGeneration,
-                      fixedStep: step,
-                      timeSeconds: instance.submitted?.timeSeconds ?? frame.timeSeconds,
-                    },
-                  }),
+    const prev = instance?.submitted;
+    const step = lastSubmittedStep(prev);
+    const sameDevice = prev?.deviceGeneration === frame.deviceGeneration;
+    const stale =
+      instance === undefined ||
+      instance.generation !== frame.simulationGeneration ||
+      instance.signature !== instanceSignature(frame.instance) ||
+      (sameDevice &&
+        prev !== undefined &&
+        (prev.sourceFrame >= frame.sourceFrame || step > lastSubmittedStep(frame))) ||
+      (prev !== undefined &&
+        (prev.deviceGeneration > frame.deviceGeneration || prev.timeSeconds > frame.timeSeconds));
+    if (stale)
+      return fail(
+        {
+          code: 'fluid-step-stale',
+          detail: {
+            instanceId: frame.instance.instanceId,
+            field: 'submission',
+            submitted: {
+              sourceFrame: frame.sourceFrame,
+              simulationGeneration: frame.simulationGeneration,
+              deviceGeneration: frame.deviceGeneration,
+              fixedStep: lastSubmittedStep(frame),
+              timeSeconds: frame.timeSeconds,
             },
+            ...(instance === undefined
+              ? {}
+              : {
+                  current: {
+                    sourceFrame: prev?.sourceFrame ?? frame.sourceFrame,
+                    simulationGeneration: instance.generation,
+                    deviceGeneration: prev?.deviceGeneration ?? frame.deviceGeneration,
+                    fixedStep: step,
+                    timeSeconds: prev?.timeSeconds ?? frame.timeSeconds,
+                  },
+                }),
           },
-          'the current simulation/device generation and a newer source frame with monotonic fluid time',
-        ),
+        },
+        'the current simulation/device generation and a newer source frame with monotonic fluid time',
       );
-    instance.submitted = immutableSnapshot(frame);
+    instance.submitted = immutableClone(frame);
     instance.pendingImpulses = instance.pendingImpulses.filter(
-      (impulse) => impulse.sequence > frame.consumedImpulseSequence,
+      (i) => i.sequence > frame.consumedImpulseSequence,
     );
     instance.activeImpulses = frame.activeImpulses;
     delete instance.error;
@@ -667,7 +742,7 @@ export class WaterFluidSimulationSystem {
           const common = {
             simulationGeneration: state.generation,
             queuedImpulses: state.pendingImpulses.length,
-            activeImpulses: immutableSnapshot(state.activeImpulses),
+            activeImpulses: immutableClone(state.activeImpulses),
           };
           const frame = state.submitted;
           const value: WaterFluidRuntimeState = !state.input.enabled
@@ -682,7 +757,7 @@ export class WaterFluidSimulationSystem {
                     recipeGuid: state.input.recipeGuid,
                     mode: state.input.recipe.solverMode,
                     deviceGeneration: frame.deviceGeneration,
-                    fixedStep: frame.steps.at(-1)?.fixedStep ?? frame.baseStep,
+                    fixedStep: lastSubmittedStep(frame),
                     virtualTimeSeconds: frame.virtualTimeSeconds,
                     roles: frame.roles,
                     centerM: frame.previousCenterM,
@@ -698,268 +773,4 @@ export class WaterFluidSimulationSystem {
   clear(): void {
     this.instances.clear();
   }
-}
-
-function invalidFluidRecipeIdentity(value: Record<string, unknown>): boolean {
-  return (
-    value.kind !== 'water-simulation-recipe' ||
-    value.system !== 'fluid-simulation' ||
-    (value.configurationVersion !== 1 && value.configurationVersion !== 2) ||
-    !['ripple', 'shallow'].includes(String(value.solverMode)) ||
-    !['none', 'constant-depth', 'water-info'].includes(String(value.terrainMode))
-  );
-}
-
-function invalidFluidRecipeGrid(value: Record<string, unknown>): boolean {
-  return (
-    !vector(value.resolution, 2) ||
-    !value.resolution.every((n) => Number.isSafeInteger(n) && n >= 4) ||
-    !vector(value.gridExtentM, 2) ||
-    !value.gridExtentM.every((n) => n > 0) ||
-    value.resolution[0] !== value.resolution[1] ||
-    value.gridExtentM[0] !== value.gridExtentM[1]
-  );
-}
-
-function invalidFluidWaveFoamDomain(value: Record<string, unknown>): boolean {
-  return (
-    !closed(value.waveFoam, ['resolution', 'gridExtentM']) ||
-    !Number.isSafeInteger(value.waveFoam.resolution) ||
-    (value.waveFoam.resolution as number) < 4 ||
-    typeof value.waveFoam.gridExtentM !== 'number' ||
-    !Number.isFinite(value.waveFoam.gridExtentM) ||
-    value.waveFoam.gridExtentM <= 0
-  );
-}
-
-function invalidFluidRecipeSubmission(value: Record<string, unknown>): boolean {
-  return (
-    typeof value.virtualFps !== 'number' ||
-    !Number.isFinite(value.virtualFps) ||
-    value.virtualFps <= 0 ||
-    !Number.isSafeInteger(value.maxStepsPerFrame) ||
-    (value.maxStepsPerFrame as number) < 1 ||
-    (value.maxStepsPerFrame as number) > 16 ||
-    !Number.isSafeInteger(value.maxImpulses) ||
-    (value.maxImpulses as number) < 1 ||
-    typeof value.impulseNoiseGuid !== 'string' ||
-    value.impulseNoiseGuid.length === 0 ||
-    !Array.isArray(value.materialGuids) ||
-    value.materialGuids.length !== 0 ||
-    !Array.isArray(value.textureGuids) ||
-    value.textureGuids.length !== 0 ||
-    typeof value.foamEnabled !== 'boolean' ||
-    typeof value.shallowFoamEnabled !== 'boolean' ||
-    !closed(value.targets, targets)
-  );
-}
-
-function validFluidTarget(target: unknown, solverMode: unknown, name: WaterFluidTarget): boolean {
-  if (
-    !closed(target, ['format', 'filter', 'address', 'origin', 'channels', 'clear']) ||
-    !['rgba16float', 'rgba32float', 'rg32float', 'rg16float'].includes(String(target.format)) ||
-    !['nearest', 'linear'].includes(String(target.filter)) ||
-    !['clamp-to-edge', 'repeat'].includes(String(target.address)) ||
-    target.origin !== 'top-left' ||
-    target.channels !==
-      (name === 'height'
-        ? solverMode === 'ripple'
-          ? 'ripple-height-m'
-          : 'shallow-depth-bed-m'
-        : channels[name]) ||
-    !vector(target.clear, 4)
-  )
-    return false;
-  if (
-    !['velocity', 'velocityForces'].includes(name) &&
-    !['rgba16float', 'rgba32float'].includes(String(target.format))
-  )
-    return false;
-  if (name === 'forces' && !target.clear.every((n, index) => n === (index === 3 ? 1 : 0)))
-    return false;
-
-  return true;
-}
-
-function validFluidRippleParameters(p: WaterFluidRecipe['parameters']): boolean {
-  return (
-    p.travelSpeed >= 0 &&
-    p.travelSpeed <= 1 &&
-    p.rippleDamping >= 0 &&
-    p.rippleDamping <= 1 &&
-    p.rippleFoamDamping >= 0 &&
-    p.rippleFoamDamping <= 1 &&
-    p.rippleFoamErasure >= 0 &&
-    p.fluidDampingPerSecond >= 0 &&
-    p.gravityMPerSecSquared >= 0 &&
-    p.shallowEdgeLengthM > 0 &&
-    p.constantWaterDepthM > 0
-  );
-}
-
-function validFluidShallowParameters(p: WaterFluidRecipe['parameters']): boolean {
-  return (
-    p.shallowFadingBackPerSecond >= 0 &&
-    p.terrainUseWaterDepthOnly >= 0 &&
-    p.terrainUseWaterDepthOnly <= 1 &&
-    p.shallowFoamFadePerSecond >= 0 &&
-    p.shallowFoamInjection >= 0 &&
-    p.shallowVelocityForFoamMPerSecond > 0 &&
-    p.shallowFoamSlopeRange > 0 &&
-    p.shallowNormalHeightScale >= 0
-  );
-}
-
-function validFluidWaveParameters(p: WaterFluidRecipe['parameters']): boolean {
-  return (
-    p.evaporationMPerSecond >= 0 &&
-    p.normalHeightScale >= 0 &&
-    p.waveNormalAmount >= 0 &&
-    p.waveHeightDivisorM > 0 &&
-    p.waveEdgeFalloff > 0 &&
-    p.waveEdgeFalloff <= 0.5
-  );
-}
-
-function validFluidNormalParameters(p: WaterFluidRecipe['parameters']): boolean {
-  return (
-    p.normalDefaultDepthM >= 0 &&
-    p.normalFoamAmount >= 0 &&
-    p.normalFoamHeightScale >= 0 &&
-    p.normalEdgeFalloff > 0 &&
-    p.normalEdgeFalloff <= 0.5
-  );
-}
-
-function validFluidFoamParameters(p: WaterFluidRecipe['parameters']): boolean {
-  return (
-    p.foamFadePerFrame >= 0 &&
-    p.foamFadePerFrame <= 1 &&
-    p.foamDiffusion >= 0 &&
-    p.foamDiffusion <= 1 &&
-    p.foamEdgeFalloff > 0 &&
-    p.foamEdgeFalloff <= 0.5 &&
-    p.foamWetPerMeter >= 0 &&
-    p.foamWetFadePerFrame >= 0 &&
-    p.foamWetFadePerFrame <= 1 &&
-    p.foamToneMapDensity >= 0 &&
-    p.maskThreshold >= 0 &&
-    p.maskThreshold < 1
-  );
-}
-
-function validFluidInjectionLimits(value: Record<string, unknown>): boolean {
-  if (!closed(value.injectionLimits, ['heightDeltaM', 'foamStrength'])) return false;
-  for (const [name, unit] of [
-    ['heightDeltaM', 'm'],
-    ['foamStrength', 'unitless'],
-  ] as const) {
-    const limit = value.injectionLimits[name];
-    if (
-      !closed(limit, ['encodedRange', 'unit']) ||
-      limit.unit !== unit ||
-      !vector(limit.encodedRange, 2) ||
-      limit.encodedRange[0] >= limit.encodedRange[1] ||
-      limit.encodedRange[0] > 0 ||
-      limit.encodedRange[1] < 0
-    )
-      return false;
-  }
-  return true;
-}
-
-function validFluidInstanceIdentity(
-  input: WaterFluidInstanceInput,
-  seen: ReadonlySet<string>,
-  bodies: ReadonlySet<string>,
-): boolean {
-  return !(
-    !input.instanceId ||
-    !input.recipeGuid ||
-    !input.recipeVersion ||
-    !input.bodyGuid ||
-    seen.has(input.instanceId) ||
-    (input.enabled && bodies.has(input.bodyGuid)) ||
-    !vector([...input.centerM], 3) ||
-    !vector([...input.waveFoamCenterM], 3) ||
-    !Number.isSafeInteger(input.resetRevision) ||
-    input.resetRevision < 0 ||
-    !Number.isSafeInteger(input.bodyGeneration) ||
-    input.bodyGeneration < 0
-  );
-}
-
-function validFluidImpulseShape(
-  impulse: WaterFluidImpulse,
-  limits: WaterFluidRecipe['injectionLimits'],
-): boolean {
-  const within = (value: number, range: WaterVec2) =>
-    Number.isFinite(value) && value >= range[0] && value <= range[1];
-  return !(
-    !vector([...impulse.positionM], 3) ||
-    !Number.isFinite(impulse.radiusM) ||
-    impulse.radiusM <= 0 ||
-    !within(impulse.heightDeltaM, limits.heightDeltaM.encodedRange) ||
-    !within(impulse.foamStrength, limits.foamStrength.encodedRange) ||
-    !Number.isFinite(impulse.lifetimeSeconds) ||
-    impulse.lifetimeSeconds < 0 ||
-    (impulse.kind !== 'direct' && impulse.kind !== 'splash') ||
-    (impulse.kind === 'splash' &&
-      (impulse.lifetimeSeconds <= 0 ||
-        !Number.isFinite(impulse.startOffsetSeconds) ||
-        impulse.startOffsetSeconds < 0 ||
-        !Number.isFinite(impulse.strengthOverLifePower) ||
-        impulse.strengthOverLifePower < 0))
-  );
-}
-
-function appendActiveFluidDrawImpulses(
-  active: readonly WaterFluidActiveImpulse[],
-  impulses: WaterFluidDrawImpulse[],
-): void {
-  for (const impulse of active) {
-    const age =
-      impulse.elapsedSeconds - (impulse.kind === 'splash' ? impulse.startOffsetSeconds : 0);
-    if (impulse.kind === 'splash' && age < 0) continue;
-    const factor =
-      impulse.kind === 'direct'
-        ? 1
-        : Math.min(Math.max(age / impulse.lifetimeSeconds, 0), 1) ** impulse.strengthOverLifePower;
-    impulses.push({
-      positionM: impulse.positionM,
-      radiusM: impulse.radiusM,
-      heightDeltaM: impulse.heightDeltaM * factor,
-      foamStrength: impulse.foamStrength,
-      sequence: impulse.sequence,
-    });
-  }
-}
-
-function staleFluidSubmission(
-  instance: Instance,
-  frame: WaterFluidFrame,
-  sameDevice: boolean,
-  step: number,
-): boolean {
-  return (
-    instance.generation !== frame.simulationGeneration ||
-    instance.signature !== instanceSignature(frame.instance) ||
-    (sameDevice &&
-      instance.submitted !== undefined &&
-      instance.submitted.sourceFrame >= frame.sourceFrame) ||
-    (sameDevice && step > (frame.steps.at(-1)?.fixedStep ?? frame.baseStep)) ||
-    (instance.submitted !== undefined &&
-      instance.submitted.deviceGeneration > frame.deviceGeneration) ||
-    (instance.submitted !== undefined && instance.submitted.timeSeconds > frame.timeSeconds)
-  );
-}
-
-function fluidLastSubmittedStep(base: WaterFluidFrame | undefined): number {
-  return base?.steps.at(-1)?.fixedStep ?? base?.baseStep ?? 0;
-}
-function fluidConsumedImpulseSequence(
-  pending: readonly WaterFluidQueuedImpulse[],
-  prior: WaterFluidFrame | undefined,
-): number {
-  return pending.at(-1)?.sequence ?? prior?.consumedImpulseSequence ?? 0;
 }

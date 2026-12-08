@@ -21,8 +21,10 @@ import {
   createDynamicGeometrySourceHost,
   prepareExtractContext,
   prepareRenderPublicationTransfer,
+  prepareSourceMeshPrograms,
   renderMaterialContext,
   StagedMeshSourceError,
+  sourceMaterialProgramDemand,
 } from '@forgeax/engine-render/internal';
 import { ownPipelineLibrary, textureReadbackLayout } from '@forgeax/engine-rhi';
 import {
@@ -30,21 +32,34 @@ import {
   createRhiDebugError,
   tapeArtifact,
 } from '@forgeax/engine-rhi-debug';
-import { err, ok, type TaskExecutor, textureFormatBlock } from '@forgeax/engine-types';
+import {
+  beginLoadTimeline,
+  err,
+  ok,
+  type TaskExecutor,
+  textureFormatBlock,
+} from '@forgeax/engine-types';
 import { ConfigurationRequests, staleConfiguration } from '../configuration-apply';
 import type { EngineStartupPlan } from '../configuration-types';
 import { type RhiCapture, toArtifact, uploadRhiTape } from '../internal/rhi-capture';
 import type { CandidateRenderHost } from '../levels/candidate-render-source';
 import { forwardGpuStub } from './gpu-stub';
 import {
+  dispatchWorkerRpc,
   type EngineToHostMessage,
   type ExecutionFrameMessage,
   type ExecutionInitMessage,
   type RetainedExecutionInit,
+  rendererStartupFields,
   renderPipelineCapacityOf,
+  SPLIT_SOURCE_RENDER_FIELDS,
 } from './protocol';
-import { forwardRenderBackend } from './render-backend';
 import type { RenderWorkerConnection } from './render-worker-browser-channel';
+import {
+  openRenderWorker,
+  preloadRenderWorker,
+  type RenderWorkerPreload,
+} from './render-worker-preload';
 import {
   MESH_RESIDENCY_REQUEST_LIMIT,
   type RenderWorkerInput,
@@ -226,13 +241,11 @@ export class SourceRenderWorker {
   private deadline: ReturnType<typeof setTimeout> | undefined;
   private epoch = 1;
   private initializationSent = false;
-  private preloadFailure:
-    | { readonly kind: 'constructor'; readonly cause: unknown }
-    | { readonly kind: 'module'; readonly cause: string }
-    | undefined;
+  private preloaded: RenderWorkerPreload | undefined;
   private readonly source = crypto.randomUUID();
   private readonly publicationCapacity: 2 | 3 | 4;
   private readonly transferBudgetBytes: number;
+  private inFlightTransferBytes = 0;
   private disposed = false;
   private inspectionReady = false;
   private preparingMeshBaseline = false;
@@ -292,12 +305,13 @@ export class SourceRenderWorker {
       readonly frameId: number;
       readonly fixedStep: number;
       readonly transferBytes: number;
-      readonly deviceGeneration?: number;
-      readonly graphGeneration?: number;
-      readonly featureIdentities?: readonly string[];
+      deviceGeneration?: number;
+      graphGeneration?: number;
+      featureIdentities?: readonly string[] | undefined;
     }
   >();
   private capacityWaiters: (() => void)[] = [];
+  private pendingPublicationTransfer: Promise<void> | undefined;
   private readonly meshResidency: SourceMeshResidency;
   private readonly disposeMeshPresenter: () => void;
   private readonly closedLevelEntities = new Set<number>();
@@ -448,35 +462,15 @@ export class SourceRenderWorker {
   }
 
   private createWorker(): RenderWorkerConnection {
-    return (
-      this.openBrowserRenderWorker?.() ??
-      new Worker(new URL('./render-worker-runtime.mjs', import.meta.url), {
-        type: 'module',
-        name: 'forgeax-render',
-      })
-    );
+    return this.openBrowserRenderWorker?.() ?? openRenderWorker();
   }
 
   /** Admit CPU shader inputs in the child; device startup remains owned by start(). */
-  preloadModule(): void {
-    if (this.disposed || this.worker !== undefined || this.preloadFailure !== undefined) return;
-    try {
-      const worker = this.createWorker();
-      this.worker = worker;
-      worker.onerror = (event) => {
-        // Staged errors remain owned here, including queued events after disposal.
-        event.preventDefault();
-        if (this.worker === worker && this.preloadFailure === undefined)
-          this.preloadFailure = { kind: 'module', cause: event.message };
-      };
-      const shaderManifestUrl = this.init.shaderManifestUrl;
-      worker.postMessage({
-        kind: 'stage-shader-manifest',
-        ...(shaderManifestUrl === undefined ? {} : { url: shaderManifestUrl }),
-      } satisfies RenderWorkerInput);
-    } catch (cause) {
-      this.preloadFailure = { kind: 'constructor', cause };
-    }
+  preloadModule(early?: RenderWorkerPreload): void {
+    if (this.disposed || this.worker !== undefined || this.preloaded !== undefined) return;
+    this.preloaded =
+      early ?? preloadRenderWorker(this.init.shaderManifestUrl, () => this.createWorker());
+    this.worker = this.preloaded.worker;
   }
   async start(
     canvas: OffscreenCanvas,
@@ -485,7 +479,8 @@ export class SourceRenderWorker {
   ): Promise<void> {
     if (this.disposed) return;
     const epoch = this.epoch;
-    const preloadFailure = this.preloadFailure;
+    const preloadFailure = this.preloaded?.failure;
+    this.preloaded = undefined;
     if (preloadFailure?.kind === 'constructor') throw preloadFailure.cause;
     const worker = this.worker ?? this.createWorker();
     this.worker = worker;
@@ -500,6 +495,7 @@ export class SourceRenderWorker {
       let ready = false;
       let failurePending = false;
       let acceptingReady = false;
+      let startedSourcePrograms = false;
       const failure = (
         cause: unknown,
         failure?: Extract<RenderWorkerOutput, { kind: 'failed' }>,
@@ -515,11 +511,10 @@ export class SourceRenderWorker {
         failurePending = true;
         // A Host frame may already own simulation credit while the lost
         // receiver is still retiring. Keep its admission open until recovery settles.
-        if (ready && recoverable && !this.disposed) {
+        if (ready && recoverable && !this.disposed)
           this.readyWait = new Promise((resolve) => {
             this.resolveReady = resolve;
           });
-        }
         const meshReleaseUnconfirmed = this.meshResidency.requiresRetirementAcknowledgement;
         const finish = (
           unconfirmed: boolean,
@@ -578,14 +573,56 @@ export class SourceRenderWorker {
         }
         finish(meshReleaseUnconfirmed);
       };
-      if (this.init.startupTimeoutMs !== null) {
+      if (this.init.startupTimeoutMs !== null)
         this.deadline = setTimeout(
           () => failure('Render Worker initialization timed out'),
           this.init.startupTimeoutMs,
         );
-      }
       const acceptsSceneMessages = (): boolean => !this.disposed && !failurePending;
       worker.onerror = (event) => failure(event.message);
+      const prepareInitialSourcePrograms = (
+        message: Extract<RenderWorkerOutput, { kind: 'device-admitted' }>,
+      ) => {
+        if (
+          ready ||
+          acceptingReady ||
+          startedSourcePrograms ||
+          epoch !== 1 ||
+          message.identity.source !== this.source ||
+          message.identity.epoch !== epoch ||
+          this.init.startup?.rendering.profile.renderPath !== 'forward'
+        )
+          return;
+        startedSourcePrograms = true;
+        const end = beginLoadTimeline('boot', 'first-source-material-programs');
+        try {
+          const limit = message.maxSampledTexturesPerShaderStage;
+          // Request the same program domain as the first source publication.
+          // Scene/frame ownership remains with the ordinary frame admission.
+          const demand = sourceMaterialProgramDemand(this.init.startup.rendering.profile);
+          prepareSourceMeshPrograms(this.world, {
+            assets: this.assets,
+            ...renderMaterialContext(
+              message.capabilities,
+              limit === undefined ? undefined : { maxSampledTexturesPerShaderStage: limit },
+            ),
+            ...(demand === undefined ? {} : { materialProgramDemand: demand }),
+          });
+          end(undefined, { ok: true });
+        } catch {
+          // Normal frame admission still owns the error if its selection fails.
+          end(undefined, { ok: false });
+        }
+      };
+      const receiveSceneIndexDemand = (
+        message: Extract<RenderWorkerOutput, { kind: 'scene-index-demand' }>,
+      ) => {
+        if (ready && this.matchesSourceWorld(message, epoch)) {
+          const demand = this.publisher?.materialProgramDemand;
+          if (demand?.sceneIndex === false)
+            this.publisher?.requireMaterialPrograms({ ...demand, sceneIndex: true });
+        }
+      };
       worker.onmessage = (event: MessageEvent<RenderWorkerOutput>) => {
         if (this.worker !== worker || this.epoch !== epoch) return;
         const message = event.data;
@@ -593,9 +630,11 @@ export class SourceRenderWorker {
         if (!acceptsSceneMessages()) return;
         const validateSceneMessage = () => {
           if (
-            (message.kind === 'geometry-observation-result' ||
+            (message.kind === 'device-admitted' ||
+              message.kind === 'geometry-observation-result' ||
               message.kind === 'inspect-result' ||
               message.kind === 'renderer-error' ||
+              message.kind === 'scene-index-demand' ||
               message.kind === 'submitted' ||
               message.kind === 'completed') &&
             !validWorkerIdentity(message.identity)
@@ -656,7 +695,15 @@ export class SourceRenderWorker {
           return true;
         };
         if (!validateSceneMessage()) return;
+        if (message.kind === 'device-admitted') {
+          prepareInitialSourcePrograms(message);
+          return;
+        }
         const receiveSceneResult = () => {
+          if (message.kind === 'scene-index-demand') {
+            receiveSceneIndexDemand(message);
+            return true;
+          }
           if (
             message.kind === 'geometry-observation-result' ||
             message.kind === 'hdr-observation-result'
@@ -665,11 +712,7 @@ export class SourceRenderWorker {
             return true;
           }
           if (message.kind === 'inspect-result') {
-            if (
-              message.identity.source === this.source &&
-              message.identity.epoch === epoch &&
-              message.worldIdentity === this.world.identity
-            )
+            if (this.matchesSourceWorld(message, epoch))
               this.inspectionRequests.get(message.requestId)?.finish(message.result);
             return true;
           }
@@ -742,10 +785,13 @@ export class SourceRenderWorker {
                 retainHidden: true,
               });
             this.captureCandidatePipelines = (input) => {
+              const demand = this.publisher?.materialProgramDemand;
               const captured = captureMeshPipelinePreparation({
                 ...input,
                 assets: this.assets,
                 capabilities: message.capabilities,
+                materialProgramDemand:
+                  demand === undefined ? undefined : { ...demand, sceneIndex: true },
                 ...(message.limits === undefined ? {} : { limits: message.limits }),
               });
               if (!captured.ok) return captured;
@@ -771,6 +817,7 @@ export class SourceRenderWorker {
               (handle, revision) => this.meshResidency.holdsPrepared(handle, revision),
               (handle) => this.dynamicGeometry.pendingMeshPreparation(this.world, handle),
               (entity) => this.closedLevelEntities.has(entity),
+              sourceMaterialProgramDemand(this.init.startup?.rendering.profile),
             );
             ready = true;
             this.inspectionReady = true;
@@ -819,14 +866,13 @@ export class SourceRenderWorker {
                 );
                 return;
               }
-              this.publishedFrames.set(message.revision, {
-                ...submitted,
-                deviceGeneration: message.frame.deviceGeneration,
-                ...(message.frame.graphGeneration === undefined
-                  ? {}
-                  : { graphGeneration: message.frame.graphGeneration }),
-                featureIdentities: message.features.map((feature) => feature.identity),
-              });
+              submitted.deviceGeneration = message.frame.deviceGeneration;
+              if (message.frame.graphGeneration !== undefined)
+                submitted.graphGeneration = message.frame.graphGeneration;
+              submitted.featureIdentities =
+                message.features.length === 0
+                  ? undefined
+                  : message.features.map((feature) => feature.identity);
             } catch (cause) {
               failure(cause, undefined, false);
               return;
@@ -929,7 +975,7 @@ export class SourceRenderWorker {
               return true;
             };
             if (!retireCompletedPublication()) return;
-            this.publishedFrames.delete(message.revision);
+            this.releasePublicationTransfer(message.revision);
             this.releaseCapacityWaiters();
             if (proof !== undefined) {
               this.meshResidency.complete(proof);
@@ -950,7 +996,7 @@ export class SourceRenderWorker {
                 message.frame.frameId > this.latestCompletedTerrainFrame)
             )
               this.latestCompletedTerrainFrame = message.frame.frameId;
-            if (this.publisher?.inspect().inFlight) this.armFrameDeadline();
+            if (this.publishedFrames.size !== 0) this.armFrameDeadline();
           };
           completeSourceFrame();
         }
@@ -987,63 +1033,27 @@ export class SourceRenderWorker {
         worldIdentity: this.world.identity,
         ...(this.init.diagnostics?.rhiCapture === true ? { rhiCapture: true } : {}),
         ...forwardGpuStub(this.init),
-        ...(this.init.diagnostics?.shadowWorkload === true ? { shadowWorkload: true } : {}),
-        ...(this.init.diagnostics?.gpuPassTiming === undefined
-          ? {}
-          : { gpuPassTiming: this.init.diagnostics.gpuPassTiming }),
-        ...(this.init.diagnostics?.featureReadOnlyDepthBatchDiagnostic === undefined
-          ? {}
-          : {
-              featureReadOnlyDepthBatchDiagnostic:
-                this.init.diagnostics.featureReadOnlyDepthBatchDiagnostic,
-            }),
-        ...(this.init.diagnostics?.gbufferBatchOrderDiagnostic === undefined
-          ? {}
-          : { gbufferBatchOrderDiagnostic: this.init.diagnostics.gbufferBatchOrderDiagnostic }),
-        ...(this.init.diagnostics?.geometryLane === undefined
-          ? {}
-          : { geometryLane: this.init.diagnostics.geometryLane }),
-        ...(this.init.diagnostics?.renderTaskYield === undefined
-          ? {}
-          : { renderTaskYield: this.init.diagnostics.renderTaskYield }),
+        ...rendererStartupFields(this.init.diagnostics, [
+          'shadowWorkload',
+          'gpuPassTiming',
+          'featureReadOnlyDepthBatchDiagnostic',
+          'gbufferBatchOrderDiagnostic',
+          'geometryLane',
+          'renderTaskYield',
+        ]),
         renderPipelineCapacity: this.publicationCapacity,
         ...this.takeStartupPipelineLibrary(),
-        ...(this.init.viewportHitWarmup === true ? { viewportHitWarmup: true } : {}),
-        ...(this.init.backgroundPipelineLibraryConcurrency === undefined
-          ? {}
-          : {
-              backgroundPipelineLibraryConcurrency: this.init.backgroundPipelineLibraryConcurrency,
-            }),
-        ...(this.init.outputColorSpace === undefined
-          ? {}
-          : { outputColorSpace: this.init.outputColorSpace }),
-        ...forwardRenderBackend(this.init),
-        ...(this.init.dynamicGeometryMeshBudgetBytes === undefined
-          ? {}
-          : { dynamicGeometryMeshBudgetBytes: this.init.dynamicGeometryMeshBudgetBytes }),
-        ...(this.init.assetBudgetBytes === undefined
-          ? {}
-          : { assetBudgetBytes: this.init.assetBudgetBytes }),
-        ...(this.init.featureTextureReadbackBudgetBytes === undefined
-          ? {}
-          : { featureTextureReadbackBudgetBytes: this.init.featureTextureReadbackBudgetBytes }),
-        ...(this.init.textureMipSkip === undefined
-          ? {}
-          : { textureMipSkip: this.init.textureMipSkip }),
-        ...(this.init.loadProgressScope === undefined
-          ? {}
-          : { loadProgressScope: this.init.loadProgressScope }),
-        ...(this.init.startup === undefined ? {} : { startup: this.init.startup }),
+        ...rendererStartupFields(this.init, [
+          ...SPLIT_SOURCE_RENDER_FIELDS,
+          'loadProgressScope',
+          'startup',
+          'bootstrapData',
+          'shaderManifestUrl',
+          'build',
+        ]),
         bootstrapUrl: this.init.bootstrapUrl,
-        ...(this.init.bootstrapData === undefined
-          ? {}
-          : { bootstrapData: this.init.bootstrapData }),
         canvas,
         identity: { source: this.source, epoch },
-        ...(this.init.shaderManifestUrl === undefined
-          ? {}
-          : { shaderManifestUrl: this.init.shaderManifestUrl }),
-        ...(this.init.build === undefined ? {} : { build: this.init.build }),
       } satisfies RenderWorkerInput,
       [canvas, hostChannel.port1, ...taskPort.transfer],
     );
@@ -1078,16 +1088,17 @@ export class SourceRenderWorker {
       ...(backgroundPipelineLibrary === undefined ? {} : { backgroundPipelineLibrary }),
     };
   }
-  private outstandingTransferBytes(): number {
-    let bytes = 0;
-    for (const flight of this.publishedFrames.values()) bytes += flight.transferBytes;
-    return bytes;
+  private releasePublicationTransfer(revision: number): void {
+    const flight = this.publishedFrames.get(revision);
+    if (flight === undefined) return;
+    this.publishedFrames.delete(revision);
+    this.inFlightTransferBytes -= flight.transferBytes;
   }
   get hasPublicationCapacity(): boolean {
     return (
       this.inspectionReady &&
       this.publishedFrames.size < this.publicationCapacity &&
-      this.outstandingTransferBytes() < this.transferBudgetBytes
+      this.inFlightTransferBytes < this.transferBudgetBytes
     );
   }
   private settleReadyWait(): void {
@@ -1135,6 +1146,13 @@ export class SourceRenderWorker {
       throw new Error('Render Worker is not ready');
     const geometryFault = this.dynamicGeometry.dynamicGeometryFault(this.world);
     if (geometryFault !== undefined) throw geometryFault;
+    if (publisher.materialProgramExpansionPending)
+      this.post({
+        kind: 'frame-admission',
+        worldIdentity: this.world.identity,
+        frameId: frame.frameId,
+        phase: 'render-preparation',
+      });
     const candidate = publisher
       .prepare(sampleTimeSeconds, frame.temporalReset === true, {
         frameId: frame.frameId,
@@ -1163,12 +1181,15 @@ export class SourceRenderWorker {
         width: frame.canvasWidth,
         height: frame.canvasHeight,
         publication,
+        ...(publisher.materialProgramDemand?.sceneIndex === false
+          ? { sourceSceneIndexDeferred: true as const }
+          : {}),
         ...selection,
         sourceFixedStep,
         engineUpdateMs,
         engineCreditWaitMs,
       } satisfies RenderWorkerInput;
-      if (this.outstandingTransferBytes() + transferBytes <= this.transferBudgetBytes) {
+      if (this.inFlightTransferBytes + transferBytes <= this.transferBudgetBytes) {
         this.sendPublication(worker, postMessage, message, candidate, transfers, transferBytes);
         return;
       }
@@ -1183,14 +1204,21 @@ export class SourceRenderWorker {
             this.disposed
           )
             throw new Error('Render Worker session ended during publication transfer admission');
-        } while (this.outstandingTransferBytes() + transferBytes > this.transferBudgetBytes);
+        } while (this.inFlightTransferBytes + transferBytes > this.transferBudgetBytes);
         message.engineCreditWaitMs += performance.now() - waitStarted;
         this.sendPublication(worker, postMessage, message, candidate, transfers, transferBytes);
       };
-      return resume().catch((cause) => {
-        this.discardPublication(worker, frame.frameId, candidate, cause);
-        throw cause;
-      });
+      const transfer = resume()
+        .catch((cause) => {
+          this.discardPublication(worker, frame.frameId, candidate, cause);
+          throw cause;
+        })
+        .finally(() => {
+          if (this.pendingPublicationTransfer === transfer)
+            this.pendingPublicationTransfer = undefined;
+        });
+      this.pendingPublicationTransfer = transfer;
+      return transfer;
     } catch (cause) {
       this.discardPublication(worker, frame.frameId, candidate, cause);
       throw cause;
@@ -1210,6 +1238,7 @@ export class SourceRenderWorker {
       fixedStep: message.sourceFixedStep,
       transferBytes,
     });
+    this.inFlightTransferBytes += transferBytes;
     candidate.observation?.phase('send');
     post.call(worker, message, transfers);
     candidate.observation?.count('send-returned');
@@ -1224,7 +1253,7 @@ export class SourceRenderWorker {
     cause: unknown,
   ): void {
     if (worker === this.worker && candidate.message.epoch === this.epoch) {
-      this.publishedFrames.delete(candidate.packet.revision);
+      this.releasePublicationTransfer(candidate.packet.revision);
       this.closedLevelRows.failSelection(frameId, cause);
     }
     candidate.observation?.count('send-or-accept-error');
@@ -1266,63 +1295,51 @@ export class SourceRenderWorker {
     if (worker === undefined || this.terrainRequests.size >= 32)
       return Promise.resolve(unavailable('session ended or request budget exhausted'));
     const requestId = ++this.nextRequestId;
-    return new Promise((resolve) => {
-      const finish = (
-        result: import('@forgeax/engine-types').Result<
-          number | undefined,
-          import('@forgeax/engine-types').TerrainError
-        >,
-      ) => {
-        clearTimeout(deadline);
-        this.terrainRequests.delete(requestId);
-        resolve(result);
-      };
-      const deadline = setTimeout(() => finish(unavailable('query deadline exceeded')), 30_000);
-      this.terrainRequests.set(requestId, { finish });
-      try {
+    return dispatchWorkerRpc({
+      timeoutMs: 30_000,
+      register: (finish) => {
+        this.terrainRequests.set(requestId, { finish });
+        return () => this.terrainRequests.delete(requestId);
+      },
+      send: () =>
         worker.postMessage({
           kind: 'terrain-height',
           requestId,
           frameId,
           request,
-        } satisfies RenderWorkerInput);
-      } catch (cause) {
-        finish(unavailable(String(cause)));
-      }
+        } satisfies RenderWorkerInput),
+      onTimeout: () => unavailable('query deadline exceeded'),
+      onSendError: (cause) => unavailable(String(cause)),
     });
   }
   private receiveResourceControl(message: RenderWorkerOutput): boolean {
-    if (message.kind === 'viewport-hit-result') {
-      if (
-        message.identity.source === this.source &&
-        message.identity.epoch === this.epoch &&
-        message.requestId === this.viewportHitRequest?.id
-      )
-        this.viewportHitRequest.finish(message.result);
-      return true;
+    switch (message.kind) {
+      case 'viewport-hit-result':
+        if (
+          message.identity.source === this.source &&
+          message.identity.epoch === this.epoch &&
+          message.requestId === this.viewportHitRequest?.id
+        )
+          this.viewportHitRequest.finish(message.result);
+        return true;
+      case 'closed-level-selection-result':
+        this.closedLevelRows.receiveSelection(message);
+        return true;
+      case 'closed-level-rows-result':
+        this.closedLevelRows.receive(message);
+        return true;
+      case 'mesh-reserved':
+      case 'mesh-ready':
+      case 'mesh-retired':
+      case 'mesh-released':
+        this.meshResidency.receive(message);
+        return true;
+      case 'configuration-result':
+        this.configurationRequests.receive(message);
+        return true;
+      default:
+        return false;
     }
-    if (message.kind === 'closed-level-selection-result') {
-      this.closedLevelRows.receiveSelection(message);
-      return true;
-    }
-    if (message.kind === 'closed-level-rows-result') {
-      this.closedLevelRows.receive(message);
-      return true;
-    }
-    if (
-      message.kind === 'mesh-reserved' ||
-      message.kind === 'mesh-ready' ||
-      message.kind === 'mesh-retired' ||
-      message.kind === 'mesh-released'
-    ) {
-      this.meshResidency.receive(message);
-      return true;
-    }
-    if (message.kind === 'configuration-result') {
-      this.configurationRequests.receive(message);
-      return true;
-    }
-    return false;
   }
   private readonly configurationRequests = new ConfigurationRequests();
   async applyConfiguration(plan: EngineStartupPlan, previousRevision: number) {
@@ -1330,6 +1347,19 @@ export class SourceRenderWorker {
     const epoch = this.epoch;
     if (worker === undefined || this.disposed)
       return err(staleConfiguration('the Render Worker is unavailable'));
+    if (
+      this.publisher?.requireMaterialPrograms(
+        sourceMaterialProgramDemand(plan.rendering.profile),
+      ) === true
+    ) {
+      try {
+        await this.pendingPublicationTransfer;
+      } catch {
+        return err(staleConfiguration('an earlier Render publication failed'));
+      }
+      if (this.worker !== worker || this.epoch !== epoch || this.disposed)
+        return err(staleConfiguration('the Render Worker was replaced'));
+    }
     const result = await this.configurationRequests.request(
       plan,
       previousRevision,
@@ -1350,31 +1380,28 @@ export class SourceRenderWorker {
     const worker = this.worker;
     if (worker === undefined) return Promise.reject(new Error('Render Worker session ended'));
     const requestId = ++this.nextRequestId;
-    return new Promise((resolve, reject) => {
-      const remove = () => {
-        clearTimeout(deadline);
-        this.boundsRequests.delete(requestId);
-      };
-      const fail = (cause: Error) => {
-        remove();
-        reject(cause);
-      };
-      const deadline = setTimeout(
-        () => fail(new Error('Render Worker bounds request timed out')),
-        30_000,
-      );
-      this.boundsRequests.set(requestId, {
-        finish: (bounds) => {
-          remove();
-          resolve(bounds);
-        },
-        fail,
-      });
-      try {
-        worker.postMessage({ kind: 'bounds', requestId, entity } satisfies RenderWorkerInput);
-      } catch (cause) {
-        fail(cause instanceof Error ? cause : new Error(String(cause)));
-      }
+    return dispatchWorkerRpc<
+      | { readonly ok: true; readonly value: RenderSceneBounds | undefined }
+      | { readonly ok: false; readonly cause: Error }
+    >({
+      timeoutMs: 30_000,
+      register: (finish) => {
+        this.boundsRequests.set(requestId, {
+          finish: (value) => finish({ ok: true, value }),
+          fail: (cause) => finish({ ok: false, cause }),
+        });
+        return () => this.boundsRequests.delete(requestId);
+      },
+      send: () =>
+        worker.postMessage({ kind: 'bounds', requestId, entity } satisfies RenderWorkerInput),
+      onTimeout: () => ({ ok: false, cause: new Error('Render Worker bounds request timed out') }),
+      onSendError: (cause) => ({
+        ok: false,
+        cause: cause instanceof Error ? cause : new Error(String(cause)),
+      }),
+    }).then((result) => {
+      if (result.ok) return result.value;
+      throw result.cause;
     });
   }
   requestViewportHit(
@@ -1389,38 +1416,33 @@ export class SourceRenderWorker {
     this.viewportHitRequest?.finish({ kind: 'stale', reason: 'superseded-request' });
     const requestId = ++this.nextRequestId;
     const identity = { source: this.source, epoch: this.epoch };
-    return new Promise((resolve) => {
-      const finish = (result: import('@forgeax/engine-render').ViewportHitResult) => {
-        if (this.viewportHitRequest?.id !== requestId) return;
-        this.viewportHitRequest = undefined;
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', cancel);
-        resolve(result);
-      };
-      const cancel = () => {
-        try {
-          worker.postMessage({
-            kind: 'viewport-hit-cancel',
-            requestId,
-          } satisfies RenderWorkerInput);
-        } catch {
-          // The request may outlive a Worker transport that has already closed.
-        }
-        finish({ kind: 'stale', reason: 'cancelled' });
-      };
-      const timer = setTimeout(cancel, 4000);
-      this.viewportHitRequest = { id: requestId, finish };
-      signal?.addEventListener('abort', cancel, { once: true });
+    const cancel = (): import('@forgeax/engine-render').ViewportHitResult => {
       try {
+        worker.postMessage({ kind: 'viewport-hit-cancel', requestId } satisfies RenderWorkerInput);
+      } catch {}
+      return { kind: 'stale', reason: 'cancelled' };
+    };
+    return dispatchWorkerRpc({
+      timeoutMs: 4000,
+      signal,
+      register: (finish) => {
+        this.viewportHitRequest = { id: requestId, finish };
+        return () => {
+          if (this.viewportHitRequest?.id !== requestId) return false;
+          this.viewportHitRequest = undefined;
+          return true;
+        };
+      },
+      send: () =>
         worker.postMessage({
           kind: 'viewport-hit',
           requestId,
           identity,
           request,
-        } satisfies RenderWorkerInput);
-      } catch {
-        finish({ kind: 'unavailable', reason: 'transport' });
-      }
+        } satisfies RenderWorkerInput),
+      onTimeout: cancel,
+      onAbort: cancel,
+      onSendError: () => ({ kind: 'unavailable', reason: 'transport' }),
     });
   }
   observeNextGeometry(
@@ -1450,41 +1472,53 @@ export class SourceRenderWorker {
     const id = ++this.nextRequestId;
     const cancelKind = kind === 'geometry' ? 'geometry-observe-cancel' : 'hdr-observe-cancel';
     const nextKind = kind === 'geometry' ? 'geometry-observe-next' : 'hdr-observe-next';
-    return new Promise((resolve) => {
-      const finish = (result: R) => {
-        if (requests[kind]?.id !== id) return;
-        delete requests[kind];
-        clearTimeout(timer);
-        options.signal?.removeEventListener('abort', cancel);
-        resolve(
-          this.worker === worker && this.epoch === epoch && !this.disposed
-            ? result
-            : rendererInspectionFailure('stale-session'),
-        );
-      };
-      const abandon = (reason: 'cancelled' | 'timeout') => {
-        try {
-          worker.postMessage({ kind: cancelKind, requestId: id } satisfies RenderWorkerInput);
-        } finally {
-          finish(rendererInspectionFailure(reason));
-        }
-      };
-      const cancel = () => abandon('cancelled');
-      const timer = setTimeout(() => abandon('timeout'), 30000);
-      requests[kind] = { id, finish };
-      options.signal?.addEventListener('abort', cancel, { once: true });
+    const abandon = (reason: 'cancelled' | 'timeout'): R => {
       try {
+        worker.postMessage({ kind: cancelKind, requestId: id } satisfies RenderWorkerInput);
+      } catch {}
+      return rendererInspectionFailure(reason);
+    };
+    return dispatchWorkerRpc<R>({
+      timeoutMs: 30_000,
+      signal: options.signal,
+      register: (finish) => {
+        requests[kind] = { id, finish };
+        return () => {
+          if (requests[kind]?.id !== id) return false;
+          delete requests[kind];
+          return true;
+        };
+      },
+      send: () =>
         worker.postMessage({
           kind: nextKind,
           requestId: id,
           identity: { source: this.source, epoch },
           worldIdentity: this.world.identity,
-        } satisfies RenderWorkerInput);
-      } catch (error) {
-        finish(rendererInspectionFailure('transport', error));
-      }
-    });
+        } satisfies RenderWorkerInput),
+      onTimeout: () => abandon('timeout'),
+      onAbort: () => abandon('cancelled'),
+      onSendError: (error) => rendererInspectionFailure('transport', error),
+    }).then((result) =>
+      this.worker === worker && this.epoch === epoch && !this.disposed
+        ? result
+        : rendererInspectionFailure('stale-session'),
+    );
   }
+  private matchesSourceWorld(
+    message: Pick<
+      Extract<RenderWorkerOutput, { kind: 'inspect-result' }>,
+      'identity' | 'worldIdentity'
+    >,
+    epoch: number,
+  ): boolean {
+    return (
+      message.identity.source === this.source &&
+      message.identity.epoch === epoch &&
+      message.worldIdentity === this.world.identity
+    );
+  }
+
   /** Delivers a one-shot diagnostic result only to the matching session and request. */
   private receiveOneShotResult(
     message: Extract<
@@ -1493,12 +1527,7 @@ export class SourceRenderWorker {
     >,
     epoch: number,
   ): void {
-    if (
-      message.identity.source !== this.source ||
-      message.identity.epoch !== epoch ||
-      message.worldIdentity !== this.world.identity
-    )
-      return;
+    if (!this.matchesSourceWorld(message, epoch)) return;
     if (message.kind === 'geometry-observation-result') {
       if (this.oneShotRequests.geometry?.id === message.requestId)
         this.oneShotRequests.geometry.finish(message.result);
@@ -1523,55 +1552,40 @@ export class SourceRenderWorker {
     if (this.inspectionRequests.size >= 32)
       return Promise.resolve(rendererInspectionFailure('request-limit'));
     const requestId = ++this.nextRequestId;
-    return new Promise((resolve) => {
-      const finish = (result: ExecutionRendererInspectionResult<Partial<RenderInspection>>) => {
-        if (!this.inspectionRequests.has(requestId)) return;
-        this.inspectionRequests.delete(requestId);
-        clearTimeout(timer);
-        options.signal?.removeEventListener('abort', cancel);
-        const current =
-          this.worker === worker &&
-          this.epoch === epoch &&
-          this.world.identity === worldIdentity &&
-          !this.disposed;
-        // The child projects the requested fields before transport; the request owns K.
-        resolve(
-          (result.ok && !current
-            ? rendererInspectionFailure('stale-session')
-            : result) as ExecutionRendererInspectionResult<Pick<RenderInspection, K>>,
-        );
-      };
-      const cancel = () => finish(rendererInspectionFailure('cancelled'));
-      // New inspection read bound follows existing child-read policy; caller abort may close sooner.
-      const timer = setTimeout(() => finish(rendererInspectionFailure('timeout')), 30_000);
-      this.inspectionRequests.set(requestId, { finish });
-      options.signal?.addEventListener('abort', cancel, { once: true });
-      try {
+    return dispatchWorkerRpc<ExecutionRendererInspectionResult<Partial<RenderInspection>>>({
+      timeoutMs: 30_000,
+      signal: options.signal,
+      register: (finish) => {
+        this.inspectionRequests.set(requestId, { finish });
+        return () => this.inspectionRequests.delete(requestId);
+      },
+      send: () =>
         worker.postMessage({
           kind: 'inspect',
-          ...(options.fields === undefined ? {} : { fields: options.fields }),
-          ...(options.pipelineLibrary === undefined
-            ? {}
-            : { pipelineLibrary: options.pipelineLibrary }),
-          ...(options.pipelineLibraryCollection === undefined
-            ? {}
-            : { pipelineLibraryCollection: options.pipelineLibraryCollection }),
-          ...(options.pipelineLibraryLimits === undefined
-            ? {}
-            : { pipelineLibraryLimits: options.pipelineLibraryLimits }),
-          ...(options.pipelineLibraryRequestedOnly === undefined
-            ? {}
-            : { pipelineLibraryRequestedOnly: options.pipelineLibraryRequestedOnly }),
-          ...(options.runtimeRequests === undefined
-            ? {}
-            : { runtimeRequests: options.runtimeRequests }),
+          ...rendererStartupFields(options, [
+            'fields',
+            'pipelineLibrary',
+            'pipelineLibraryCollection',
+            'pipelineLibraryLimits',
+            'pipelineLibraryRequestedOnly',
+            'runtimeRequests',
+          ]),
           requestId,
           identity: { source: this.source, epoch },
           worldIdentity,
-        } satisfies RenderWorkerInput);
-      } catch (cause) {
-        finish(rendererInspectionFailure('transport', cause));
-      }
+        } satisfies RenderWorkerInput),
+      onTimeout: () => rendererInspectionFailure('timeout'),
+      onAbort: () => rendererInspectionFailure('cancelled'),
+      onSendError: (cause) => rendererInspectionFailure('transport', cause),
+    }).then((result) => {
+      const current =
+        this.worker === worker &&
+        this.epoch === epoch &&
+        this.world.identity === worldIdentity &&
+        !this.disposed;
+      return (
+        result.ok && !current ? rendererInspectionFailure('stale-session') : result
+      ) as ExecutionRendererInspectionResult<Pick<RenderInspection, K>>;
     });
   }
   readonly upload: RhiCapture['upload'] = uploadRhiTape;
@@ -1586,6 +1600,10 @@ export class SourceRenderWorker {
       options.signal?.aborted
     )
       return Promise.resolve(unavailable('Render Worker capture is unavailable or cancelled'));
+    if (!this.inspectionReady)
+      return Promise.resolve(
+        unavailable('Render Worker initialization for this session is pending'),
+      );
     if (this.captureRequest !== undefined)
       return Promise.resolve(
         err(
@@ -1596,35 +1614,33 @@ export class SourceRenderWorker {
         ),
       );
     const id = ++this.nextRequestId;
-    return new Promise((resolve) => {
-      const cancel = () => {
-        worker.postMessage({ kind: 'capture-cancel', requestId: id } satisfies RenderWorkerInput);
-        finish(
-          unavailable(
-            'Render Worker capture was cancelled or did not complete before its deadline',
-          ),
-        );
-      };
-      const deadline = setTimeout(cancel, (options.snapshotTimeoutMs ?? 30_000) + 30_000);
-      const finish = (result: CaptureResult) => {
-        if (this.captureRequest?.id !== id) return;
-        this.captureRequest = undefined;
-        clearTimeout(deadline);
-        options.signal?.removeEventListener('abort', cancel);
-        resolve(result);
-      };
-      this.captureRequest = { id, finish };
-      options.signal?.addEventListener('abort', cancel, { once: true });
-      const { signal: _signal, ...configuration } = options;
-      try {
+    const { signal: _signal, ...configuration } = options;
+    const cancel = () => {
+      worker.postMessage({ kind: 'capture-cancel', requestId: id } satisfies RenderWorkerInput);
+      return unavailable(
+        'Render Worker capture was cancelled or did not complete before its deadline',
+      );
+    };
+    return dispatchWorkerRpc<CaptureResult>({
+      timeoutMs: (options.snapshotTimeoutMs ?? 30_000) + 30_000,
+      signal: options.signal,
+      register: (finish) => {
+        this.captureRequest = { id, finish };
+        return () => {
+          if (this.captureRequest?.id !== id) return false;
+          this.captureRequest = undefined;
+          return true;
+        };
+      },
+      send: () =>
         worker.postMessage({
           kind: 'capture',
           requestId: id,
           options: configuration,
-        } satisfies RenderWorkerInput);
-      } catch (cause) {
-        finish(unavailable(String(cause)));
-      }
+        } satisfies RenderWorkerInput),
+      onTimeout: cancel,
+      onAbort: cancel,
+      onSendError: (cause) => unavailable(String(cause)),
     });
   }
   private receiveGpuPassTiming(
@@ -1675,6 +1691,7 @@ export class SourceRenderWorker {
       this.meshResidency.clear('Render Worker session ended');
     }
     this.publishedFrames.clear();
+    this.inFlightTransferBytes = 0;
     this.releaseCapacityWaiters();
     for (const request of this.inspectionRequests.values())
       request.finish(rendererInspectionFailure('session-ended'));
@@ -1701,7 +1718,7 @@ export class SourceRenderWorker {
     this.worker?.terminate();
     this.worker = undefined;
     this.initializationSent = false;
-    this.preloadFailure = undefined;
+    this.preloaded = undefined;
     this.latestGpuPassTiming = undefined;
     this.latestCompletedTerrainFrame = undefined;
     this.publisher?.dispose();

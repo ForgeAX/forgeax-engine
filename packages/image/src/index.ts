@@ -17,21 +17,14 @@
 //   - imageError / ImageErrorImpl    -- structured 4-field error class
 //   - decodeHdr                      -- HDR sub-export passthrough (legacy)
 
+export type { Result, ResultErr, ResultOk } from '@forgeax/engine-types';
+export { err, ok } from '@forgeax/engine-types';
 export { IMAGE_ERROR_EXPECTED, ImageErrorImpl, imageError } from './errors.js';
 export { decodeHdr } from './hdr-decoder.js';
 export { decodeImageInBrowser } from './image-decoder-browser.js';
-export {
-  createPixelSurface,
-  type PixelColor,
-  type PixelSurface,
-  type PixelSurfaceNoiseOptions,
-  type PixelSurfaceOptions,
-  type PixelSurfaceRect,
-} from './pixel-surface.js';
+export * from './pixel-surface.js';
 export type { ExistingExternalAssetPackage } from './reimport-reuse-meta.js';
 export { reimportReuseMeta } from './reimport-reuse-meta.js';
-export type { Result, ResultErr, ResultOk } from './result.js';
-export { err, ok } from './result.js';
 export {
   equirectContribution,
   prepareRuntimeTexture,
@@ -40,8 +33,4 @@ export {
 export { deriveImageSourceKey } from './source-key.js';
 export type { SubAssetKey, SubAssetKeyInput } from './sub-asset-key.js';
 export { subAssetKey, subAssetKeyEqual } from './sub-asset-key.js';
-export type {
-  ExternalAssetPackage,
-  ImageImportSettings,
-} from './to-asset-pack.js';
-export { toAssetPack } from './to-asset-pack.js';
+export * from './to-asset-pack.js';

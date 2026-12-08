@@ -7,12 +7,12 @@ describe('LOD selector profile evidence', () => {
     const build = process.env.FORGEAX_BUILD_ID ?? 'workspace';
     const height = projectedHeight({
       radius: 1,
-      depth: 10,
+      depth: 5,
       projection: 'perspective',
       fov: Math.PI / 2,
     });
     const selection = selectLod({
-      levels: [{ screenCoverage: 0.5 }, { screenCoverage: 0.2 }],
+      levels: [{ screenSize: 0.5 }, { screenSize: 0.2 }],
       projectedHeight: height,
       previousLevel: 0,
       hysteresis: 0.1,

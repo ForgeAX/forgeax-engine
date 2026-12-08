@@ -104,11 +104,10 @@ export class InitialViewPreparationOwner {
   ): Generator<GpuDrivenViewCreationStep, Result<ProductionViewStorage, RhiError>> {
     const invalid = () =>
       err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'one live idle Production and its exact View preparation',
-          hint: 'prepare the current View without selecting the prospective Source',
-        }),
+        RhiError.invalidDescriptor(
+          'one live idle Production and its exact View preparation',
+          'prepare the current View without selecting the prospective Source',
+        ),
       );
     if (!this.host.idle) return invalid();
     // A subsequent construction shares an accepted View through its original Production.

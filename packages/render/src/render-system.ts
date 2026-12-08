@@ -1,9 +1,12 @@
 import type { World } from '@forgeax/engine-ecs';
 import type { BindGroupLayout, RenderPipeline, RhiDevice } from '@forgeax/engine-rhi';
 import { err, probeR32FloatRenderCapability, type Result, RhiError } from '@forgeax/engine-rhi';
+import { isDeferredPostProcessEntry } from './assembly/deferred-post-process-entry';
 import { createFeatureSceneInputs } from './assembly/feature-scene-inputs';
 import { createGpuDrivenOwner } from './assembly/gpu-driven-owner';
 import { createPostProcessParamsOwner } from './assembly/post-process-params';
+import { isStandardPostProcessSource } from './assembly/render-feature-post-processes';
+import { createCloudMode0BlueNoise } from './cloud/tracing/blue-noise';
 import { createClusterBinScratch } from './cluster-binner';
 import { EnvironmentLifecycle } from './environment/lifecycle';
 import { SkinDemandMissingError } from './errors/render';
@@ -15,6 +18,7 @@ import {
   type RenderFeatureGpuWorkOwner,
 } from './features/prepared-gpu-work';
 import { renderFeatureViewIdentity } from './features/view';
+import { resetViewFeatures } from './features/view-feature-work';
 import {
   type PostProcessShaderEntry,
   postProcessShaderEntrySignature,
@@ -29,6 +33,7 @@ import {
   disposeStandardOutput,
   resetStandardOutputForDeviceLoss,
 } from './pipeline/standard-output/resources';
+import { renderStateHash } from './pipeline-spec';
 import { worldRenderResources } from './publication/resource-scope';
 import { MaterialBgAssemblyCache } from './record/material-bg-assembly-cache';
 import { RecordingSkinTasks } from './record/recording-skin-tasks';
@@ -75,10 +80,7 @@ import {
 import type { PipelineState, RenderSystemInternals } from './record/render-context';
 import { ShadowRasterLedger } from './record/shadow-raster-ledger';
 import type { CubeCaptureGraphState } from './record/typed-frame-graph';
-import {
-  discardCompiledFrameGraphs,
-  resetRenderFeatureGraphState,
-} from './record/typed-frame-graph';
+import { discardCompiledFrameGraphs } from './record/typed-frame-graph';
 import { emptyVolumetricFogParams } from './record/volume-params';
 import { RENDER_PHASE_CATALOG } from './render-contract';
 import type { RenderableSnapshot } from './render-system-extract';
@@ -169,11 +171,52 @@ export {
   selectSwapChainFormat,
 } from './record/render-context';
 
-export type {
-  RendererProducerRoot,
-  RendererProducerRootKind,
-} from './render-system-producer-roots';
-export { createRendererProducerRootMatrix } from './render-system-producer-roots';
+export type RendererProducerRootKind =
+  | 'backend-surface'
+  | 'shader-material-pipeline'
+  | 'mesh-texture-sampler'
+  | 'render-scene'
+  | 'gpu-driven'
+  | 'feature'
+  | 'external-source'
+  | 'render-graph'
+  | 'target-history'
+  | 'observation-lease';
+
+export interface RendererProducerRoot {
+  readonly kind: RendererProducerRootKind;
+  readonly owner: string;
+  readonly candidateScope: 'device-scope';
+  readonly visibility: 'visible-workset' | 'non-visible-lazy';
+  readonly disabledWork: 'zero' | 'lazy';
+}
+
+const PRODUCER_ROOT_MATRIX: readonly RendererProducerRoot[] = Object.freeze(
+  (
+    [
+      ['backend-surface', 'backend-surface-owner', 'visible-workset', 'zero'],
+      ['shader-material-pipeline', 'shader-material-pipeline-owner', 'visible-workset', 'zero'],
+      ['mesh-texture-sampler', 'gpu-residency', 'visible-workset', 'lazy'],
+      ['render-scene', 'persistent-render-scene', 'visible-workset', 'zero'],
+      ['gpu-driven', 'gpu-driven-production', 'visible-workset', 'zero'],
+      ['feature', 'render-feature-host', 'visible-workset', 'lazy'],
+      ['external-source', 'external-source-owner', 'non-visible-lazy', 'zero'],
+      ['render-graph', 'typed-frame-graph', 'visible-workset', 'zero'],
+      ['target-history', 'temporal-target-owner', 'visible-workset', 'zero'],
+      ['observation-lease', 'render-observation-owner', 'non-visible-lazy', 'zero'],
+    ] as const
+  ).map(([kind, owner, visibility, disabledWork]) => ({
+    kind,
+    owner,
+    candidateScope: 'device-scope' as const,
+    visibility,
+    disabledWork,
+  })),
+);
+
+export function createRendererProducerRootMatrix(): readonly RendererProducerRoot[] {
+  return PRODUCER_ROOT_MATRIX;
+}
 
 /**
  * Production-owned recovery facts. These values are projections of the live
@@ -241,96 +284,145 @@ function visibleSurfaceDemand(internals: RenderSystemInternals): boolean {
   return false;
 }
 
+function addPlannedFeaturePhases(
+  phases: Set<string>,
+  plans: readonly Parameters<typeof getRenderFeaturePlanExecutionProjection>[0][],
+  owner: string,
+): void {
+  for (const planned of plans) {
+    const execution = getRenderFeaturePlanExecutionProjection(planned);
+    for (const pass of execution?.passes ?? []) {
+      const kind =
+        pass.graphics !== undefined
+          ? 'raster'
+          : pass.gpuCompute !== undefined
+            ? 'compute'
+            : pass.resolvedGpuCopies !== undefined
+              ? 'copy'
+              : undefined;
+      if (kind !== undefined)
+        phases.add(graphExecutionProfilePhase({ owner, pass: { name: pass.name, kind } }));
+    }
+  }
+}
+
+function unavailableShaderModuleFactory(
+  hint: string,
+): import('./pipeline-builder').PipelineBuilderShaderModuleFactory {
+  return {
+    createShaderModule: () =>
+      err(RhiError.unavailable('the renderer backend exposes shader module creation', hint)),
+  };
+}
+
+function disposeGiAndProbeOwners(
+  frameState: RenderFrameState,
+  reflectionProbeOwner: ReflectionProbeRecordOwner,
+): void {
+  reflectionProbeOwner.dispose();
+  frameState.probePlacement?.dispose();
+  frameState.probePlacement = undefined;
+  frameState.probePlacementFrame = undefined;
+  frameState.rayDiffuse?.dispose();
+  frameState.rayDiffuse = undefined;
+  frameState.irradianceField?.dispose();
+  frameState.irradianceField = undefined;
+  frameState.screenProbe?.dispose();
+  frameState.screenProbe = undefined;
+  frameState.bakedField?.dispose();
+  frameState.bakedField = undefined;
+  frameState.ssrSpatialAdmission = undefined;
+}
+
+function releaseViewTargetTextures(frameState: RenderFrameState): void {
+  frameState.viewTargetTextures = undefined;
+  frameState.currentOcclusionDepth?.release();
+  frameState.currentOcclusionDepth = undefined;
+  frameState.currentTransmissionTargets?.release();
+  frameState.currentTransmissionTargets = undefined;
+  frameState.weightedTransparencyTargets?.release();
+  frameState.weightedTransparencyTargets = undefined;
+  frameState.ordinaryMaterialDepth?.release();
+  frameState.ordinaryMaterialDepth = undefined;
+  frameState.shadowDepthLayers?.dispose();
+  frameState.shadowDepthLayers = undefined;
+}
+
+function resetFrameTransientOutputs(
+  frameState: RenderFrameState,
+  clearSubmittedTerrain: () => void,
+  temporalResetReason?: 'device-recovery',
+): void {
+  frameState.directionalShadowCache?.meshReads.release();
+  frameState.directionalShadowCache = null;
+  frameState.directionalShadowLod = undefined;
+  frameState.directionalShadowCacheRecorded = false;
+  resetFrameRecordingOutputs(frameState.frameOutputs);
+  frameState.lastSuccessfulCameraAntialias = undefined;
+  frameState.lastSuccessfulBarrelDistortion = undefined;
+  frameState.cloudHistoryActive = false;
+  delete frameState.pendingCloudHistoryActive;
+  delete frameState.cloudHistoryFormat;
+  delete frameState.pendingCloudHistoryFormat;
+  if (temporalResetReason !== undefined) resetTemporalHistory(frameState, temporalResetReason);
+  releaseTemporalGpuStates(frameState);
+  disposeGtaoHistory(frameState);
+  frameState.volumetricFogAccepted = undefined;
+  frameState.volumetricFogAcceptedContext = undefined;
+  frameState.volumetricFogHistoryGraph = null;
+  frameState.volumetricFogHistorySlot = null;
+  frameState.volumetricFogHistorySignature = null;
+  frameState.hdrpClusterMembership = null;
+  frameState.submittedInspection = undefined;
+  clearSubmittedTerrain();
+  frameState.depthOfFieldAccepted = undefined;
+  frameState.depthOfFieldLastSubmitFailed = false;
+  frameState.probeBlendRecordBufferCapacity = 0;
+  frameState.probeBlendBuffers.clear();
+  delete frameState.probeBlendRecordProjection;
+}
+
 /** Capture admission includes the exact live graph pass identities of every view. */
 function renderProfilePhaseCatalog(world: World): readonly string[] {
   const phases = new Set(renderSchedulePhaseCatalog(world));
   const featureOutcome = featureFrameOutcome(world);
   const views = world.query({ read: [ViewRecorder] });
   const viewScopes = new Set<string>();
-  const collectViewProfilePhases = () => {
-    if (views.ok) {
-      for (const row of views.value) {
-        const component = world.get(row.entity, ViewRecorder);
-        if (!component.ok) continue;
-        const owner = ownerOf(world, component.value.state);
-        if (owner.recorded.camera !== undefined)
-          viewScopes.add(renderFeatureViewIdentity(owner.recorded.camera));
-        const graph = owner.frameState.compiledFrameGraph?.graph;
-        const viewOwner = graphExecutionProfileOwner(owner.internals);
-        for (const pass of Object.values(REFLECTION_PROBE_FILTER_PHASES))
-          phases.add(graphExecutionProfilePhase({ owner: viewOwner, pass }));
-        if (graph !== undefined)
-          for (const phase of graphExecutionProfilePhases(graph, viewOwner)) phases.add(phase);
-        if (featureOutcome?.kind === 'sealed' && owner.recorded.camera !== undefined) {
-          const result = viewFeatureFrameResult(
-            featureOutcome,
-            renderFeatureViewIdentity(owner.recorded.camera),
-          );
-          for (const planned of result?.plans ?? []) {
-            const execution = getRenderFeaturePlanExecutionProjection(planned);
-            for (const pass of execution?.passes ?? []) {
-              const kind =
-                pass.graphics !== undefined
-                  ? 'raster'
-                  : pass.gpuCompute !== undefined
-                    ? 'compute'
-                    : pass.resolvedGpuCopies !== undefined
-                      ? 'copy'
-                      : undefined;
-              if (kind !== undefined)
-                phases.add(
-                  graphExecutionProfilePhase({
-                    owner: viewOwner,
-                    pass: { name: pass.name, kind },
-                  }),
-                );
-            }
-          }
-        }
-        // Capture graph pass names depend on the actual capture work (cube faces,
-        // reflection probes and mip targets); admit only declarations from those
-        // compiled graphs rather than guessing them from the display graph.
-        const capturePassManifest = captureGraphPassPhaseManifest(
-          owner.internals,
-          owner.recorded.camera?.entityKey,
+  if (views.ok) {
+    for (const row of views.value) {
+      const component = world.get(row.entity, ViewRecorder);
+      if (!component.ok) continue;
+      const owner = ownerOf(world, component.value.state);
+      if (owner.recorded.camera !== undefined)
+        viewScopes.add(renderFeatureViewIdentity(owner.recorded.camera));
+      const graph = owner.frameState.compiledFrameGraph?.graph;
+      const viewOwner = graphExecutionProfileOwner(owner.internals);
+      for (const pass of Object.values(REFLECTION_PROBE_FILTER_PHASES))
+        phases.add(graphExecutionProfilePhase({ owner: viewOwner, pass }));
+      if (graph !== undefined)
+        for (const phase of graphExecutionProfilePhases(graph, viewOwner)) phases.add(phase);
+      if (featureOutcome?.kind === 'sealed' && owner.recorded.camera !== undefined) {
+        const result = viewFeatureFrameResult(
+          featureOutcome,
+          renderFeatureViewIdentity(owner.recorded.camera),
         );
-        // This retained manifest extends the admission vocabulary only. Per-frame
-        // identities are appended by instrumentation at actual graph execution.
-        for (const pass of capturePassManifest?.passes ?? [])
-          if (pass.kind !== 'subgraph')
-            phases.add(graphExecutionProfilePhase({ owner: 'capture', pass }));
+        if (result !== undefined) addPlannedFeaturePhases(phases, result.plans, viewOwner);
       }
+      const capturePassManifest = captureGraphPassPhaseManifest(
+        owner.internals,
+        owner.recorded.camera?.entityKey,
+      );
+      for (const pass of capturePassManifest?.passes ?? [])
+        if (pass.kind !== 'subgraph')
+          phases.add(graphExecutionProfilePhase({ owner: 'capture', pass }));
     }
-  };
-  collectViewProfilePhases();
+  }
   for (const pass of renderFeatureProfileGraphPasses(world, [...viewScopes]))
     phases.add(
-      graphExecutionProfilePhase({
-        owner: 'shared',
-        pass: { name: pass.name, kind: pass.kind },
-      }),
+      graphExecutionProfilePhase({ owner: 'shared', pass: { name: pass.name, kind: pass.kind } }),
     );
-  const collectSharedFeaturePhases = () => {
-    if (featureOutcome?.kind === 'sealed')
-      for (const planned of featureOutcome.batch.frame.plans) {
-        const execution = getRenderFeaturePlanExecutionProjection(planned);
-        for (const pass of execution?.passes ?? []) {
-          const kind =
-            pass.graphics !== undefined
-              ? 'raster'
-              : pass.gpuCompute !== undefined
-                ? 'compute'
-                : pass.resolvedGpuCopies !== undefined
-                  ? 'copy'
-                  : undefined;
-          if (kind !== undefined)
-            phases.add(
-              graphExecutionProfilePhase({ owner: 'shared', pass: { name: pass.name, kind } }),
-            );
-        }
-      }
-  };
-  collectSharedFeaturePhases();
+  if (featureOutcome?.kind === 'sealed')
+    addPlannedFeaturePhases(phases, featureOutcome.batch.frame.plans, 'shared');
   const shared = sharedFeatureGraphInspection(world);
   for (const phase of graphExecutionProfilePhases(shared?.graph ?? { passes: [] }, 'shared'))
     phases.add(phase);
@@ -346,6 +438,31 @@ function renderProfilePhaseCatalog(world: World): readonly string[] {
 export function createRenderViewOwner(internals: RenderSystemInternals): ViewSettlementOwner {
   return createRenderOwner(internals, 'view');
 }
+
+const RENDER_WORLD_SYSTEMS: readonly ((world: World) => void)[] = [
+  registerViewFrameSystem,
+  registerSkinDemandSystem,
+  registerMaterialSystems,
+  registerLightSystems,
+  registerShadowCasterSystem,
+  registerReflectionProbeSystems,
+  registerViewDiffuseGiSystem,
+  registerDebugOverlaySystems,
+  registerStandardLightingSystem,
+  registerFeatureViewsSystem,
+  registerCaptureFaceFeatureSystem,
+  registerViewCaptureSystems,
+  registerTemporalStageSystems,
+  registerFeaturePlanSystems,
+  registerTransmissionSystem,
+  registerEnvironmentAdmissionSystem,
+  registerSsrAdmissionSystem,
+  registerGpuDrivenPrepareSystem,
+  registerGpuDrivenRasterSystem,
+  registerSubsurfaceAdmissionSystem,
+  registerViewTopologySystem,
+  registerHistoryAdmissionSystem,
+];
 
 function createRenderOwner(internals: RenderSystemInternals, role: 'renderer'): RendererState;
 function createRenderOwner(internals: RenderSystemInternals, role: 'view'): ViewSettlementOwner;
@@ -370,10 +487,17 @@ function createRenderOwner(
     getDevice: () => internals.device,
     onError: (error) => internals.errorRegistry.fire(error),
   });
+  const resolveCloudBlueNoise = createFeatureNoiseResolver({
+    scope: recordContext(internals).deviceScope,
+    getDevice: () => internals.device,
+    create: createCloudMode0BlueNoise,
+    onError: (error) => internals.errorRegistry.fire(error),
+  });
   const ownsSceneInputs = recordContext(internals).featureSceneInputs === undefined;
   recordContext(internals).featureSceneInputs ??= createFeatureSceneInputs(
     internals,
     resolveFeatureNoise,
+    resolveCloudBlueNoise,
   );
   const drawReceipt = (): ViewDrawReceipt | undefined =>
     viewDrawReceipt(renderWorldFor(internals), internals.viewEntity);
@@ -439,16 +563,9 @@ function createRenderOwner(
   const gpuDrivenShaderFactory =
     internals.shaderModuleFactory ??
     internals.immediateShaderModuleFactory ??
-    ({
-      createShaderModule: () =>
-        err(
-          new RhiError({
-            code: 'rhi-not-available',
-            expected: 'the renderer backend exposes shader module creation',
-            hint: 'construct the renderer through the backend pack before activating GPU-driven rendering',
-          }),
-        ),
-    } satisfies import('./pipeline-builder').PipelineBuilderShaderModuleFactory);
+    unavailableShaderModuleFactory(
+      'construct the renderer through the backend pack before activating GPU-driven rendering',
+    );
   const cubeCaptureState: CubeCaptureGraphState = { work: [] };
   /** This system's last record-attempt outcome, rewritten in place per attempt. */
 
@@ -508,38 +625,18 @@ function createRenderOwner(
       instanceCollections,
     });
   internals.sceneComposition = sceneComposition;
-  registerPassPlanSystems(renderWorldFor(internals));
+  const world = renderWorldFor(internals);
+  registerPassPlanSystems(world);
   // The composition owner registers the one scene adoption system of its Render World.
   if (ownsSceneComposition) {
-    registerSceneSystem(renderWorldFor(internals), sceneComposition, internals.assets);
-    registerViewFrameSystem(renderWorldFor(internals));
-    registerSkinDemandSystem(renderWorldFor(internals));
-    registerMaterialSystems(renderWorldFor(internals));
-    registerLightSystems(renderWorldFor(internals));
-    registerShadowCasterSystem(renderWorldFor(internals));
-    registerVisibleSurfaceSystem(renderWorldFor(internals), {
+    registerSceneSystem(world, sceneComposition, internals.assets);
+    registerVisibleSurfaceSystem(world, {
       enabled: () => visibleSurfaceDemand(internals),
       retained: () => sceneComposition.compositionRetainedScene(),
       maxRecords: () =>
         Math.min(1048576, Math.floor(internals.device.limits.maxStorageBufferBindingSize / 64)),
     });
-    registerReflectionProbeSystems(renderWorldFor(internals));
-    registerViewDiffuseGiSystem(renderWorldFor(internals));
-    registerDebugOverlaySystems(renderWorldFor(internals));
-    registerStandardLightingSystem(renderWorldFor(internals));
-    registerFeatureViewsSystem(renderWorldFor(internals));
-    registerCaptureFaceFeatureSystem(renderWorldFor(internals));
-    registerViewCaptureSystems(renderWorldFor(internals));
-    registerTemporalStageSystems(renderWorldFor(internals));
-    registerFeaturePlanSystems(renderWorldFor(internals));
-    registerTransmissionSystem(renderWorldFor(internals));
-    registerEnvironmentAdmissionSystem(renderWorldFor(internals));
-    registerSsrAdmissionSystem(renderWorldFor(internals));
-    registerGpuDrivenPrepareSystem(renderWorldFor(internals));
-    registerGpuDrivenRasterSystem(renderWorldFor(internals));
-    registerSubsurfaceAdmissionSystem(renderWorldFor(internals));
-    registerViewTopologySystem(renderWorldFor(internals));
-    registerHistoryAdmissionSystem(renderWorldFor(internals));
+    for (const register of RENDER_WORLD_SYSTEMS) register(world);
   }
   const terrainLayers = sceneComposition.terrainLayers;
   if (terrainLayers === undefined)
@@ -551,6 +648,7 @@ function createRenderOwner(
   });
   const persistentRenderScene = new PersistentRenderScene(
     {
+      getDevice: () => internals.device,
       getTemporalConsumerDemand: () =>
         ownsSceneComposition
           ? visibleSurfaceDemand(internals)
@@ -606,34 +704,17 @@ function createRenderOwner(
     gpuDrivenShaderFactory,
     gpuDrivenRecoveryCount,
   );
+  const missingFeatureShaderFactory = unavailableShaderModuleFactory(
+    'construct the renderer through the backend pack before activating GPU features',
+  );
   const createFeatureGpuWorkOwner = (runtime: RenderSystemInternals): RenderFeatureGpuWorkOwner =>
     createRenderFeatureGpuWorkOwner({
       getDevice: () => runtime.device,
-      getShaderModuleFactory: () =>
-        runtime.shaderModuleFactory ??
-        ({
-          createShaderModule: () =>
-            err(
-              new RhiError({
-                code: 'rhi-not-available',
-                expected: 'the renderer backend exposes shader module creation',
-                hint: 'construct the renderer through the backend pack before activating GPU features',
-              }),
-            ),
-        } satisfies import('./pipeline-builder').PipelineBuilderShaderModuleFactory),
+      getShaderModuleFactory: () => runtime.shaderModuleFactory ?? missingFeatureShaderFactory,
       getImmediateShaderModuleFactory: () =>
         runtime.immediateShaderModuleFactory ??
         runtime.shaderModuleFactory ??
-        ({
-          createShaderModule: () =>
-            err(
-              new RhiError({
-                code: 'rhi-not-available',
-                expected: 'the renderer backend exposes shader module creation',
-                hint: 'construct the renderer through the backend pack before activating GPU features',
-              }),
-            ),
-        } satisfies import('./pipeline-builder').PipelineBuilderShaderModuleFactory),
+        missingFeatureShaderFactory,
     });
   let ownedFeatureGpuWork =
     recordContext(internals).sharedFeatureGpuWork === undefined
@@ -669,7 +750,6 @@ function createRenderOwner(
     directionalShadowCacheRecorded: false,
     shadowRaster: new ShadowRasterLedger(),
     compiledFrameGraph: null,
-    compiledFrameGraphGeneration: 0,
     depthOfFieldAccepted: undefined,
     depthOfFieldLastSubmitFailed: false,
     volumetricFogParams: emptyVolumetricFogParams(),
@@ -709,7 +789,6 @@ function createRenderOwner(
     hdrpClusterBinScratch: createClusterBinScratch(),
     standardClusterMembership: new StandardClusterMembershipOwner(),
     hdrpClusterMembership: null,
-    standardLightingGraphSignature: '',
     submittedInspection: undefined,
     transientInstanceBuffers: [],
     warnedZeroLightStandard: false,
@@ -765,7 +844,12 @@ function createRenderOwner(
     // resolved asset config on every swap so the active graph reads its current config.
     installedPipelineConfig: undefined,
     // Install-time configuration stays separate from the private selected-view override.
-    standardInstall: { configured: undefined, built: 0, cameraSignature: '', cameraFailure: '' },
+    standardInstall: {
+      configured: undefined,
+      built: 0,
+      cameraConfigured: false,
+      cameraFailure: '',
+    },
     standardOncePerFrameFired: new Set(),
     // feat-20260612-point-light-shadows-urp-hdrp M3 / T-M3-2 (plan-strategy §D-1):
     // cube_array shadow atlas + per-frame snapshot list. Atlas is null until the
@@ -818,12 +902,13 @@ function createRenderOwner(
     colorFormats: readonly GPUTextureFormat[],
     entryOverride?: PostProcessShaderEntry,
     fragmentEntryPoint?: string,
+    colorState?: import('@forgeax/engine-types').MaterialRenderState,
   ): RenderPipeline | null => {
     const entry = entryOverride ?? lookupPostProcess(id);
     if (entry === undefined) return null;
     const signature = postProcessShaderEntrySignature(entry);
     const fragment = fragmentEntryPoint ?? entry.fragmentEntryPoint;
-    const key = `${id}|${colorFormats.join(',')}|${fragment ?? ''}|${signature}`;
+    const key = `${id}|${colorFormats.join(',')}|${fragment ?? ''}|${renderStateHash(colorState)}|${signature}`;
     const cached = postProcessPipelineCache.get(key);
     if (cached !== undefined) return cached;
     const factory = internals.buildPostProcessPipeline;
@@ -837,6 +922,8 @@ function createRenderOwner(
       bgl,
       colorFormats,
       postProcessShaderPipelineLabel(id, entry),
+      colorState,
+      isDeferredPostProcessEntry(entry) || isStandardPostProcessSource(entry.source),
     );
     if (built === null) return null;
     postProcessPipelineCache.set(key, built);
@@ -863,6 +950,26 @@ function createRenderOwner(
   });
   const lodInspection = new LodInspectionOwner(internals, persistentRenderScene);
   const activePreparedResolverCaches = createPreparedResolverCaches();
+  const resetCommonFrameState = (
+    bloomState: PipelineState | null | undefined,
+    temporalResetReason?: 'device-recovery',
+  ): void => {
+    frameState.gtaoCandidatePreparationFailureGeneration = undefined;
+    clearPreparedMaterialBindings(activePreparedResolverCaches.materialBindings);
+    frameState.dynamicResolution?.reset();
+    gpuDrivenProduction.dispose();
+    disposeFeatureGpuWork();
+    disposeGiAndProbeOwners(frameState, reflectionProbeOwner);
+    bloomState?.perPassResources.drainBloomResources?.();
+    resetSsaoResources(internals);
+    resetHdrpBuffers(internals);
+    discardCompiledFrameGraphs(frameState);
+    resetFrameTransientOutputs(frameState, clearSubmittedTerrain, temporalResetReason);
+    delete frameState.probeBlendRecordTransfer;
+    delete frameState.probeBlendRecordBuffer;
+    releaseViewTargetTextures(frameState);
+    frameState.pointShadowAtlas = null;
+  };
   // The view's owner bag: the Render World per-view prepare and settle systems
   // reach its frame state, scene, probes, captures and SSR receipts through it.
   const viewOwner: ViewSettlementOwner = {
@@ -901,144 +1008,55 @@ function createRenderOwner(
     recorded,
 
     disposeFrameState(): void {
-      frameState.gtaoCandidatePreparationFailureGeneration = undefined;
       let failure: unknown;
       try {
         frameState.standardClusterMembership.clear();
-        clearPreparedMaterialBindings(activePreparedResolverCaches.materialBindings);
         frameState.candidatePipelinePreparations?.dispose();
         if (ownsSceneInputs) recordContext(internals).featureSceneInputs?.dispose();
-        disposeTargetCaptures(cubeCaptureState);
-        frameState.dynamicResolution?.reset();
         viewPointsLines(renderWorldFor(internals), internals.viewEntity)?.dispose();
         persistentRenderScene.dispose();
         if (ownsSceneComposition) terrainLayers.dispose();
         if (ownsInstanceCollections) instanceCollections.dispose();
-        gpuDrivenProduction.dispose();
-        disposeFeatureGpuWork();
-        reflectionProbeOwner.dispose();
-        frameState.probePlacement?.dispose();
-        frameState.probePlacement = undefined;
-        frameState.probePlacementFrame = undefined;
-        frameState.rayDiffuse?.dispose();
-        frameState.rayDiffuse = undefined;
-        frameState.irradianceField?.dispose();
-        frameState.irradianceField = undefined;
-        frameState.screenProbe?.dispose();
-        frameState.screenProbe = undefined;
-        frameState.bakedField?.dispose();
-        frameState.bakedField = undefined;
-        frameState.ssrSpatialAdmission = undefined;
-        // Bloom generations are renderer-owned rather than graph-owned. Drain
-        // candidate, active, and fence-retiring bundles before the rest of the
-        // frame state is torn down; the owner callback is idempotent so the
-        // outer Renderer.dispose cascade can safely call this once only.
-        recordContext(internals).getPipelineState()?.perPassResources.drainBloomResources?.();
         internals.clearPostProcessPipelineCache?.('forgeax.taa-resolve');
         invalidatePostProcessModule('forgeax.taa-resolve');
-        // Post-process parameter UBOs are renderer-owned persistent resources,
-        // rather than graph-owned transient state. Clear the active table before
-        // the feature host is retired so the renderer remains the sole owner.
         postProcessOwner.dispose();
-        resetSsaoResources(internals);
-        resetHdrpBuffers(internals);
-        // Retire graph-owned resources and dispose instance-buffer caches.
-        // Both calls are idempotent + tolerate per-handle errors silently;
-        // the Renderer.dispose() cascade owns the surrounding try/catch
-        // (D-3 method A: void signature, sub-errors fan out via
-        // errorRegistry.fire at the cascade layer, dispose still walks all
-        // 6 steps).
-        frameState.directionalShadowCache?.meshReads.release();
-        frameState.directionalShadowCache = null;
-        frameState.directionalShadowLod = undefined;
-        frameState.directionalShadowCacheRecorded = false;
-        resetFrameRecordingOutputs(frameState.frameOutputs);
-        frameState.lastSuccessfulCameraAntialias = undefined;
-        frameState.lastSuccessfulBarrelDistortion = undefined;
-        frameState.cloudHistoryActive = false;
-        delete frameState.pendingCloudHistoryActive;
-        delete frameState.cloudHistoryFormat;
-        delete frameState.pendingCloudHistoryFormat;
         disposeStandardOutput(frameState);
-        releaseTemporalGpuStates(frameState);
-        disposeGtaoHistory(frameState);
-        for (const buffer of frameState.volumetricFogParams.buffers) {
-          if (buffer === null) continue;
-          const destroyed = internals.device.destroyBuffer(buffer);
+        for (const slot of frameState.volumetricFogParams.slots) {
+          if (slot === null) continue;
+          const destroyed = internals.device.destroyBuffer(slot.buffer);
           if (!destroyed.ok) internals.errorRegistry.fire(destroyed.error);
         }
-        frameState.volumetricFogParams = emptyVolumetricFogParams();
-        frameState.volumetricFogAccepted = undefined;
-        frameState.volumetricFogAcceptedContext = undefined;
-        frameState.volumetricFogHistoryGraph = null;
-        frameState.volumetricFogHistorySlot = null;
-        frameState.volumetricFogHistorySignature = null;
-        frameState.hdrpClusterMembership = null;
-        discardCompiledFrameGraphs(frameState);
-        frameState.standardLightingGraphSignature = '';
-        frameState.submittedInspection = undefined;
-        clearSubmittedTerrain();
-        frameState.depthOfFieldAccepted = undefined;
-        frameState.depthOfFieldLastSubmitFailed = false;
-        // feat-20260619 M4 (D-6): pass errorRegistry to disposeInstanceBuffers
-        // so destroy failures fire structured errors (unified per-frame +
-        // dispose error strategy).
         disposeInstanceBuffers(frameState.instanceBuffers, internals.errorRegistry);
-        if (frameState.instanceBufferChunks !== undefined) {
+        if (frameState.instanceBufferChunks !== undefined)
           disposeInstanceBufferChunks(frameState.instanceBufferChunks, internals.errorRegistry);
-        }
         disposeTransientInstanceBuffers(
           frameState.transientInstanceBuffers,
           internals.errorRegistry,
         );
-        if (frameState.probeBlendRecordBuffer !== undefined) {
-          if (!frameState.probeBlendRecordBuffer.isDestroyed) {
-            const result = frameState.probeBlendRecordBuffer.destroy();
-            if (!result.ok) internals.errorRegistry.fire(result.error);
-          }
-          delete frameState.probeBlendRecordBuffer;
+        if (frameState.probeBlendRecordBuffer && !frameState.probeBlendRecordBuffer.isDestroyed) {
+          const result = frameState.probeBlendRecordBuffer.destroy();
+          if (!result.ok) internals.errorRegistry.fire(result.error);
         }
         if (frameState.probeBlendRecordTransfer !== undefined) {
           const result = frameState.probeBlendRecordTransfer.buffer.destroy();
           if (!result.ok) internals.errorRegistry.fire(result.error);
-          delete frameState.probeBlendRecordTransfer;
         }
-        frameState.probeBlendRecordBufferCapacity = 0;
-        frameState.probeBlendBuffers.clear();
-        delete frameState.probeBlendRecordProjection;
-        // feat-20260612-point-light-shadows-urp-hdrp M4 / T-M4-2: dispose the
-        // cube_array shadow atlas owned by the RendererState closure. The atlas
-        // is per-RendererState (= per Renderer) and is shared transparently
-        // between URP and HDRP pipelines.
-        // Idempotent: dispose() on a null / already-disposed atlas is a no-op.
-        frameState.viewTargetTextures = undefined;
-        frameState.currentOcclusionDepth?.release();
-        frameState.currentOcclusionDepth = undefined;
-        frameState.currentTransmissionTargets?.release();
-        frameState.currentTransmissionTargets = undefined;
-        frameState.weightedTransparencyTargets?.release();
-        frameState.weightedTransparencyTargets = undefined;
-        frameState.ordinaryMaterialDepth?.release();
-        frameState.ordinaryMaterialDepth = undefined;
-        frameState.shadowDepthLayers?.dispose();
-        frameState.shadowDepthLayers = undefined;
-        if (frameState.pointShadowAtlas !== null) {
-          frameState.pointShadowAtlas.dispose();
-          frameState.pointShadowAtlas = null;
-        }
+        frameState.pointShadowAtlas?.dispose();
+        disposeTargetCaptures(cubeCaptureState);
+        frameState.volumetricFogParams = emptyVolumetricFogParams();
+        resetCommonFrameState(recordContext(internals).getPipelineState());
       } catch (cause) {
         failure = cause;
       }
       try {
         skinTasks.dispose();
       } catch (cause) {
-        if (failure === undefined) failure = cause;
-        else
-          failure = new AggregateError(
-            [failure, cause],
-            'Render state and Skin task disposal failed',
-            { cause: failure },
-          );
+        failure =
+          failure === undefined
+            ? cause
+            : new AggregateError([failure, cause], 'Render state and Skin task disposal failed', {
+                cause: failure,
+              });
       }
       if (failure !== undefined) throw failure;
     },
@@ -1059,127 +1077,39 @@ function createRenderOwner(
     },
     registerBuiltinPostProcess: postProcessOwner.registerBuiltinPostProcess,
     resetForRecover(retiringPipelineState?: PipelineState, replacementDevice?: RhiDevice): void {
-      clearPreparedMaterialBindings(activePreparedResolverCaches.materialBindings);
-      frameState.gtaoCandidatePreparationFailureGeneration = undefined;
-      frameState.viewTargetTextures = undefined;
-      frameState.currentOcclusionDepth?.release();
-      frameState.currentOcclusionDepth = undefined;
-      frameState.currentTransmissionTargets?.release();
-      frameState.currentTransmissionTargets = undefined;
-      frameState.weightedTransparencyTargets?.release();
-      frameState.weightedTransparencyTargets = undefined;
-      frameState.ordinaryMaterialDepth?.release();
-      frameState.ordinaryMaterialDepth = undefined;
-      frameState.shadowDepthLayers?.dispose();
-      frameState.shadowDepthLayers = undefined;
-      disposeTargetCaptures(cubeCaptureState);
-      frameState.dynamicResolution?.reset();
-      // The active expansion buffers belong to the lost generation. Abandon
-      // their handles without invoking destroy on a device that can no longer
-      // service cleanup; the staged candidate owns the replacement buffers.
       viewPointsLines(renderWorldFor(internals), internals.viewEntity)?.abandonForDeviceLoss();
       resetStandardOutputForDeviceLoss(frameState, recordContext(internals).deviceScope.generation);
       ssrFormats.delete(internals.device);
+      frameState.ssrSpatialAdmission = undefined;
       frameState.ssrFallbackGeneration = undefined;
-      // The replacement device cannot consume buffers minted by the lost
-      // device.  Drop the shared Standard Cluster bundle before the next
-      // frame asks for a new generation; resetHdrpBuffers fences the bundle
-      // using its own device/queue instead of the replacement runtime device.
-      resetSsaoResources(internals);
-      resetHdrpBuffers(internals);
-      // Keep the persistent material demand observable across device loss.
-      // The physical resource has already been fenced by markDeviceLost(); the
-      // detached inspection now exposes the rebuild-required lifecycle until a
-      // completed frame admits the replacement resource.
       recoverViewTransmission(renderWorldFor(internals), internals.viewEntity, viewOwner);
       persistentRenderScene.resetGpuForRecover();
-      gpuDrivenProduction.dispose();
+      disposeTargetCaptures(cubeCaptureState);
+      frameState.volumetricFogParams = emptyVolumetricFogParams();
+      resetCommonFrameState(
+        retiringPipelineState ?? recordContext(internals).getPipelineState(),
+        'device-recovery',
+      );
       gpuDrivenRecoveryCount += 1;
+      const nextDevice = replacementDevice ?? internals.device;
       gpuDrivenProduction = createGpuDrivenOwner(
-        replacementDevice ?? internals.device,
+        nextDevice,
         gpuDrivenShaderFactory,
         gpuDrivenRecoveryCount,
       );
-      disposeFeatureGpuWork();
       recordContext(internals)
         .featureHost?.recover({
-          caps: (replacementDevice ?? internals.device).caps,
+          caps: nextDevice.caps,
           frameNumber: internals.rendererFrameNumber ?? frameState.frameNumber,
         })
         .unwrap();
       if (ownedFeatureGpuWork !== undefined)
         ownedFeatureGpuWork = createFeatureGpuWorkOwner(internals);
-      reflectionProbeOwner.dispose();
-      frameState.probePlacement?.dispose();
-      frameState.probePlacement = undefined;
-      frameState.probePlacementFrame = undefined;
-      frameState.rayDiffuse?.dispose();
-      frameState.rayDiffuse = undefined;
-      frameState.irradianceField?.dispose();
-      frameState.irradianceField = undefined;
-      frameState.screenProbe?.dispose();
-      frameState.screenProbe = undefined;
-      frameState.bakedField?.dispose();
-      frameState.bakedField = undefined;
-      frameState.ssrSpatialAdmission = undefined;
       frameState.ssrRequested = false;
-      // A recovered device cannot retain handles from the lost device. The
-      // Bloom owner abandons candidates and retires every committed generation
-      // before the new PipelineState is rebuilt.
-      (
-        retiringPipelineState ?? recordContext(internals).getPipelineState()
-      )?.perPassResources.drainBloomResources?.();
-      // feat-20260622-s5 M3 / B-2 / w18: recover() rebuild drops device-bound
-      // state minted by the lost device. The active graph and per-entity caches
-      // must be discarded, not merely marked for destruction: their opaque
-      // handles cannot be used on the fresh device and the next draw must
-      // lazily build a new graph from the preserved ECS / asset POD caches.
-      // Inspection and capture stay detached from graph-owned texture and
-      // descriptor accessors until the replacement graph is accepted.
-      discardCompiledFrameGraphs(frameState);
-      frameState.volumetricFogAccepted = undefined;
-      frameState.volumetricFogAcceptedContext = undefined;
-      frameState.volumetricFogHistoryGraph = null;
-      frameState.volumetricFogHistorySlot = null;
-      frameState.volumetricFogHistorySignature = null;
-      // The old device owns these transient params buffers. Discard their
-      // handles without calling destroy() on the lost device; the next frame
-      // must allocate fresh buffers on the replacement device.
-      frameState.volumetricFogParams = emptyVolumetricFogParams();
-      frameState.standardLightingGraphSignature = '';
-      frameState.submittedInspection = undefined;
-      clearSubmittedTerrain();
-      frameState.depthOfFieldAccepted = undefined;
-      frameState.depthOfFieldLastSubmitFailed = false;
-      frameState.directionalShadowCache?.meshReads.release();
-      frameState.directionalShadowCache = null;
-      frameState.directionalShadowLod = undefined;
-      frameState.directionalShadowCacheRecorded = false;
-      resetFrameRecordingOutputs(frameState.frameOutputs);
-      frameState.lastSuccessfulCameraAntialias = undefined;
-      frameState.lastSuccessfulBarrelDistortion = undefined;
-      frameState.cloudHistoryActive = false;
-      delete frameState.pendingCloudHistoryActive;
-      delete frameState.cloudHistoryFormat;
-      delete frameState.pendingCloudHistoryFormat;
-      resetTemporalHistory(frameState, 'device-recovery');
-      releaseTemporalGpuStates(frameState);
-      disposeGtaoHistory(frameState);
-      frameState.hdrpClusterMembership = null;
       frameState.instanceBuffers.clear();
       frameState.instanceBufferChunks?.clear();
       instanceCollections._resetResidency();
-      delete frameState.probeBlendRecordTransfer;
-      delete frameState.probeBlendRecordBuffer;
-      frameState.probeBlendRecordBufferCapacity = 0;
-      frameState.probeBlendBuffers.clear();
-      delete frameState.probeBlendRecordProjection;
       frameState.transientInstanceBuffers = [];
-      frameState.pointShadowAtlas = null;
-      // Bind groups retain opaque handles from the lost device. WeakMap roots
-      // cannot be cleared, so replace them; the Map-backed caches can be
-      // emptied in place. The next frame recreates every binding from the
-      // rebuilt PipelineState and fresh residency handles.
       frameState.viewBindGroupCache = new WeakMap();
       frameState.meshBindGroupCache = new WeakMap();
       frameState.materialBgPerEntity.clear();
@@ -1187,24 +1117,12 @@ function createRenderOwner(
       frameState.materialBgAssemblyCache.clear();
       frameState.shadowMaterialBindGroups = new WeakMap();
       frameState.postProcessBgCache = new WeakMap();
-      // Fullscreen PSOs are cached outside frameState because the normal
-      // path reuses them across frames. They still carry opaque handles from
-      // the lost device, so recovery must invalidate this cache alongside the
-      // feature-host declarations and UBOs below.
       postProcessPipelineCache.clear();
-      // Logical declarations and the active params bundle stay live until the
-      // candidate post-process bundle crosses the publication boundary.
-      resetRenderFeatureGraphState(internals);
+      resetViewFeatures(frameState);
     },
-    prepareRecoveryPostProcessResources(device: RhiDevice) {
-      return postProcessOwner.prepareRecovery(device);
-    },
-    publishRecoveryPostProcessResources(candidate: RecoveryPostProcessResources): void {
-      postProcessOwner.publishRecovery(candidate);
-    },
-    discardRecoveryPostProcessResources(candidate: RecoveryPostProcessResources): void {
-      postProcessOwner.discardRecovery(candidate);
-    },
+    prepareRecoveryPostProcessResources: postProcessOwner.prepareRecovery,
+    publishRecoveryPostProcessResources: postProcessOwner.publishRecovery,
+    discardRecoveryPostProcessResources: postProcessOwner.discardRecovery,
     restorePostProcessResources(): void {
       const prepared = postProcessOwner.prepareRecovery(internals.device);
       if (!prepared.ok) throw prepared.error;

@@ -1,7 +1,17 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { type ModelingError, modelingError } from './errors';
-import { faceArea, faceCentroid, faceNormal, type Tuple3 } from './geom';
+import {
+  dot,
+  faceArea,
+  faceCentroid,
+  faceNormal,
+  facePoints,
+  length as len,
+  sub,
+  type Tuple3,
+} from './geom';
 import type { EditMesh } from './mesh';
+import { SparseGroups } from './mesh-topology';
 import { curveCurvature, domain } from './nurbs';
 import type { Issue } from './report';
 import type { FeatureLine } from './surface-quality';
@@ -94,10 +104,6 @@ export interface EdgeFlowReport {
   readonly issues: readonly Issue<EdgeFlowCode>[];
 }
 
-const sub = (a: Tuple3, b: Tuple3): Tuple3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const dot = (a: Tuple3, b: Tuple3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const len = (a: Tuple3) => Math.sqrt(dot(a, a));
-
 function invalid(expected: string, detail: Record<string, unknown>): ModelingError {
   return modelingError('model-invalid-argument', expected, detail);
 }
@@ -179,6 +185,7 @@ function featureLoop(
     points.push(p);
   }
   const length = arc[count] as number;
+  const closed = len(sub(points[0] as Tuple3, points[count] as Tuple3)) <= tolerance;
   // Segments hashed on a grid of cells at least as large as a segment and the tolerance.
   const cell = Math.max(length / count, tolerance) * 2;
   const key = (p: Tuple3) =>
@@ -218,7 +225,8 @@ function featureLoop(
           }
     return best?.s;
   };
-  const on: number[] = [];
+  const groups = new SparseGroups();
+  let matched = 0;
   const intervals: [number, number][] = [];
   for (const e of edges) {
     const [a, b] = mesh.edgeVertices(e);
@@ -228,9 +236,22 @@ function featureLoop(
     if (sb === undefined) continue;
     // The edge runs along the line: its length matches the arc it spans.
     const l = len(sub(mesh.position(b), mesh.position(a)));
-    if (Math.abs(sb - sa) < 0.9 * l - tolerance) continue;
-    on.push(e);
-    intervals.push([Math.min(sa, sb), Math.max(sa, sb)]);
+    // A closed line's seam vertex is arc 0 and arc `length` at once: take the end that
+    // lets the edge span its own length.
+    const ends = (s: number): number[] =>
+      closed && s <= tolerance ? [s, length] : closed && length - s <= tolerance ? [s, 0] : [s];
+    let span: [number, number] | undefined;
+    for (const x of ends(sa))
+      for (const y of ends(sb))
+        if (
+          Math.abs(y - x) >= 0.9 * l - tolerance &&
+          (span === undefined || Math.abs(y - x - l) < Math.abs(span[1] - span[0] - l))
+        )
+          span = [Math.min(x, y), Math.max(x, y)];
+    if (span === undefined) continue;
+    groups.union(a, b);
+    matched++;
+    intervals.push(span);
   }
   intervals.sort((x, y) => x[0] - y[0]);
   const gaps: FeatureLoop['gaps'][number][] = [];
@@ -255,27 +276,13 @@ function featureLoop(
     }
   }
   if (reach < length) gap(reach, length);
-  // Chains: edges on the line connected through shared vertices.
-  const parent = new Map<number, number>();
-  const find = (v: number): number => {
-    let r = v;
-    while (parent.get(r) !== undefined && parent.get(r) !== r) r = parent.get(r) as number;
-    parent.set(v, r);
-    return r;
-  };
-  for (const e of on) {
-    const [a, b] = mesh.edgeVertices(e);
-    if (!parent.has(a)) parent.set(a, a);
-    if (!parent.has(b)) parent.set(b, b);
-    parent.set(find(a), find(b));
-  }
-  const chains = new Set([...parent.keys()].map(find)).size;
+  const chains = groups.count;
   const coverage = length > 0 ? covered / length : 0;
   return {
     name: line.name,
     length,
     coverage,
-    edges: on.length,
+    edges: matched,
     chains,
     gaps,
     pass: coverage >= minimum && chains === 1,
@@ -331,7 +338,7 @@ export function checkEdgeFlow(
   let ngons = 0;
   const triangleAt: { face: number; point: Tuple3 }[] = [];
   for (const f of faces) {
-    const loop = mesh.faceVertices(f).map((v) => mesh.position(v));
+    const loop = facePoints(mesh, f);
     if (cut(f)) {
       trimFaces++;
       if (loop.length === 3) trimTriangles++;

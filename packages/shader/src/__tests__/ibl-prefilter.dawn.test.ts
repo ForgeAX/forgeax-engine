@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
+import { brdfShaderImports } from './shader-library.fixture';
 
 const directions = [
   [1, 0, 0],
@@ -27,7 +28,7 @@ it('bakes all CubeUV levels and retains the independent native-cube orientation 
     id: 'forgeax_pbr::ibl_prefilter',
     imports: {
       'forgeax_pbr::ibl_shared': read('ibl-shared'),
-      'forgeax_pbr::brdf': read('brdf'),
+      ...brdfShaderImports,
       'forgeax_pbr::pmrem': read('ibl-pmrem'),
     },
   });

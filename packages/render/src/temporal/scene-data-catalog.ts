@@ -1,6 +1,7 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { RenderError } from '../errors/render';
 import { SceneDataUnavailableError } from '../errors/render';
+import { definedProps } from '../gpu-resource';
 import {
   registerSceneDataTarget,
   SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_DESCRIPTOR,
@@ -127,68 +128,50 @@ function availability(
   };
 }
 
+const SCHEMA_TARGET_EXTRAS: Readonly<Record<SceneDataSchemaId, Readonly<Record<string, unknown>>>> =
+  {
+    [SCENE_DATA_TEMPORAL_V1_SCHEMA]: { format: SCENE_DATA_TEMPORAL_V1_DESCRIPTOR.format },
+    [SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_SCHEMA]:
+      SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_DESCRIPTOR,
+    [SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_SCHEMA]:
+      SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_DESCRIPTOR,
+    [SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA]: SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR,
+  };
+
+function baseOwnerIdentity(
+  options: SceneDataCatalogOptions,
+): import('./scene-data').SceneDataCatalogIdentity {
+  return {
+    featureIdentity: options.featureIdentity,
+    viewIdentity: options.viewIdentity ?? options.featureIdentity,
+    planIdentity: options.planIdentity,
+    generation: options.generation,
+    deviceGeneration: options.deviceGeneration ?? 0,
+  };
+}
+
 function createTarget<Schema extends SceneDataSchemaId>(
   owner: SceneDataCatalogOptions,
   schema: Schema,
 ): SceneDataTarget<Schema> {
-  const base = {
+  const target = Object.freeze({
     kind: 'scene-data' as const,
     schema,
     access: 'sampled-read' as const,
     sampleCount: 1 as const,
     extent: 'render-resolution' as const,
-  };
-  const target = Object.freeze(
-    schema === SCENE_DATA_TEMPORAL_V1_SCHEMA
-      ? { ...base, format: SCENE_DATA_TEMPORAL_V1_DESCRIPTOR.format }
-      : schema === SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_SCHEMA
-        ? { ...base, ...SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_DESCRIPTOR }
-        : schema === SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_SCHEMA
-          ? {
-              ...base,
-              format: SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_DESCRIPTOR.format,
-              space: SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_DESCRIPTOR.space,
-              encoding: SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_DESCRIPTOR.encoding,
-              coverage: SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_DESCRIPTOR.coverage,
-            }
-          : {
-              ...base,
-              format: SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR.format,
-              space: SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR.space,
-              encoding: SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR.encoding,
-              reconstruction: SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR.reconstruction,
-              coverage: SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR.coverage,
-            },
-  ) as SceneDataTarget<Schema>;
-  registerSceneDataTarget(target, {
-    featureIdentity: owner.featureIdentity,
-    viewIdentity: owner.viewIdentity ?? owner.featureIdentity,
-    planIdentity: owner.planIdentity,
-    generation: owner.generation,
-    deviceGeneration: owner.deviceGeneration ?? 0,
-    ...(schema === SCENE_DATA_TEMPORAL_V1_SCHEMA || owner.surfaceAdmission?.identity === undefined
-      ? {}
-      : { surfaceAdmissionIdentity: owner.surfaceAdmission.identity }),
-    ...(schema === SCENE_DATA_TEMPORAL_V1_SCHEMA || owner.surfaceAdmissionRevision === undefined
-      ? {}
-      : { surfaceAdmissionRevision: owner.surfaceAdmissionRevision }),
-  });
-  return target;
-}
-
-function tokenError(catalog: SceneDataCatalogOptions, operation: string): RenderError {
-  return sceneDataTokenMismatch(
-    operation,
-    'foreign-kind',
-    {
-      featureIdentity: catalog.featureIdentity,
-      viewIdentity: catalog.viewIdentity ?? catalog.featureIdentity,
-      planIdentity: catalog.planIdentity,
-      generation: catalog.generation,
-      deviceGeneration: catalog.deviceGeneration ?? 0,
-    },
-    undefined,
+    ...SCHEMA_TARGET_EXTRAS[schema],
+  }) as unknown as SceneDataTarget<Schema>;
+  const surface = schema !== SCENE_DATA_TEMPORAL_V1_SCHEMA;
+  registerSceneDataTarget(
+    target,
+    definedProps({
+      ...baseOwnerIdentity(owner),
+      surfaceAdmissionIdentity: surface ? owner.surfaceAdmission?.identity : undefined,
+      surfaceAdmissionRevision: surface ? owner.surfaceAdmissionRevision : undefined,
+    }),
   );
+  return target;
 }
 
 function unavailableError(
@@ -202,31 +185,28 @@ function unavailableError(
       : reason === 'renderer-recovering'
         ? 'renderer-recover'
         : 'next-frame';
+  const temporal = schema === SCENE_DATA_TEMPORAL_V1_SCHEMA;
+  const surfaceUnavailable =
+    !temporal &&
+    reason === 'coverage-incomplete' &&
+    options.surfaceAdmission?.status === 'unavailable'
+      ? options.surfaceAdmission
+      : undefined;
+  const missingContributorIds = temporal
+    ? (options.missingContributorIds ?? [])
+    : (options.surfaceAdmission?.missingContributorIds ?? []);
   return new SceneDataUnavailableError({
     featureIdentity: options.featureIdentity,
     schema,
     lane: options.lane ?? options.surfaceAdmission?.lane ?? 'direct',
     reason,
-    missingContributorIds:
-      schema === SCENE_DATA_TEMPORAL_V1_SCHEMA
-        ? (options.missingContributorIds ?? [])
-        : (options.surfaceAdmission?.missingContributorIds ?? []),
-    ...(schema !== SCENE_DATA_TEMPORAL_V1_SCHEMA &&
-    reason === 'coverage-incomplete' &&
-    options.surfaceAdmission?.status === 'unavailable'
-      ? { missingContributors: options.surfaceAdmission.missingContributors }
-      : {}),
+    missingContributorIds,
+    ...(surfaceUnavailable === undefined
+      ? {}
+      : { missingContributors: surfaceUnavailable.missingContributors }),
     omittedMissingContributorCount:
-      schema !== SCENE_DATA_TEMPORAL_V1_SCHEMA &&
-      reason === 'coverage-incomplete' &&
-      options.surfaceAdmission?.status === 'unavailable'
-        ? options.surfaceAdmission.omittedMissingContributorCount
-        : Math.max(
-            0,
-            (schema === SCENE_DATA_TEMPORAL_V1_SCHEMA
-              ? (options.missingContributorIds?.length ?? 0)
-              : (options.surfaceAdmission?.missingContributorIds.length ?? 0)) - 32,
-          ),
+      surfaceUnavailable?.omittedMissingContributorCount ??
+      Math.max(0, missingContributorIds.length - 32),
     recovery,
   });
 }
@@ -236,11 +216,7 @@ export function createSceneDataCatalog(options: SceneDataCatalogOptions): SceneD
   const viewIdentity = options.viewIdentity ?? options.featureIdentity;
   const surface = options.surfaceAdmission;
   const owner: import('./scene-data').SceneDataCatalogIdentity = {
-    featureIdentity: options.featureIdentity,
-    viewIdentity,
-    planIdentity: options.planIdentity,
-    generation: options.generation,
-    deviceGeneration: options.deviceGeneration ?? 0,
+    ...baseOwnerIdentity(options),
     ...(options.surfaceAdmissionRevision === undefined
       ? {}
       : { surfaceAdmissionRevision: options.surfaceAdmissionRevision }),
@@ -253,10 +229,10 @@ export function createSceneDataCatalog(options: SceneDataCatalogOptions): SceneD
   const missing = [...(options.missingContributorIds ?? [])];
   const inspection = (schema: SceneDataSchemaId): SceneDataInspection => {
     const schemaState = availability(options, schema);
-    const schemaMissing =
-      schema === SCENE_DATA_TEMPORAL_V1_SCHEMA
-        ? missing
-        : [...(options.surfaceAdmission?.missingContributorIds ?? [])];
+    const temporal = schema === SCENE_DATA_TEMPORAL_V1_SCHEMA;
+    const schemaMissing = temporal
+      ? missing
+      : [...(options.surfaceAdmission?.missingContributorIds ?? [])];
     const inspectionBase = {
       schema,
       generation: options.generation,
@@ -265,11 +241,9 @@ export function createSceneDataCatalog(options: SceneDataCatalogOptions): SceneD
       lane: options.lane ?? options.surfaceAdmission?.lane ?? 'direct',
       missingContributorIds: Object.freeze(schemaMissing.slice(0, 32)),
       omittedMissingContributorCount:
-        schema === SCENE_DATA_TEMPORAL_V1_SCHEMA
-          ? Math.max(0, schemaMissing.length - 32)
-          : options.surfaceAdmission?.status === 'unavailable'
-            ? options.surfaceAdmission.omittedMissingContributorCount
-            : Math.max(0, schemaMissing.length - 32),
+        !temporal && options.surfaceAdmission?.status === 'unavailable'
+          ? options.surfaceAdmission.omittedMissingContributorCount
+          : Math.max(0, schemaMissing.length - 32),
     };
     return Object.freeze(
       schemaState.status === 'available'
@@ -277,6 +251,10 @@ export function createSceneDataCatalog(options: SceneDataCatalogOptions): SceneD
         : { ...inspectionBase, status: schemaState.status, reason: schemaState.reason },
     );
   };
+  const mismatch = (
+    reason: Parameters<typeof sceneDataTokenMismatch>[1],
+    target: SceneDataTarget,
+  ) => err(sceneDataTokenMismatch('validate scene-data target', reason, owner, target));
   return {
     schema: SCENE_DATA_TEMPORAL_V1_SCHEMA,
     generation: options.generation,
@@ -289,68 +267,35 @@ export function createSceneDataCatalog(options: SceneDataCatalogOptions): SceneD
     availability: state,
     require(schema) {
       const schemaState = availability(options, schema);
-      if (schemaState.status !== 'available') {
+      if (schemaState.status !== 'available')
         throw unavailableError(options, schema, schemaState.reason);
-      }
-      if (
-        schema !== SCENE_DATA_TEMPORAL_V1_SCHEMA &&
-        schema !== SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_SCHEMA &&
-        schema !== SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_SCHEMA &&
-        schema !== SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA
-      ) {
-        throw tokenError(options, 'require scene-data target');
-      }
+      if (!(schema in SCHEMA_TARGET_EXTRAS))
+        throw sceneDataTokenMismatch(
+          'require scene-data target',
+          'foreign-kind',
+          baseOwnerIdentity(options),
+          undefined,
+        );
       return createTarget(options, schema);
     },
     validate(target, generation = options.generation) {
       const targetOwner = sceneDataTargetOwner(target);
-      if (targetOwner === undefined) {
-        return err(
-          sceneDataTokenMismatch('validate scene-data target', 'foreign-feature', owner, target),
-        );
-      }
       const surfaceSchema = target.schema !== SCENE_DATA_TEMPORAL_V1_SCHEMA;
       if (
+        targetOwner === undefined ||
         targetOwner.planIdentity !== owner.planIdentity ||
         targetOwner.featureIdentity !== owner.featureIdentity ||
         (surfaceSchema &&
           (targetOwner.surfaceAdmissionIdentity !== owner.surfaceAdmissionIdentity ||
             targetOwner.surfaceAdmissionRevision !== owner.surfaceAdmissionRevision))
-      ) {
-        return err(
-          sceneDataTokenMismatch('validate scene-data target', 'foreign-feature', owner, target),
-        );
-      }
-      if (targetOwner.viewIdentity !== owner.viewIdentity) {
-        return err(
-          sceneDataTokenMismatch('validate scene-data target', 'foreign-view', owner, target),
-        );
-      }
-      if (generation !== owner.generation || targetOwner.generation !== owner.generation) {
-        return err(
-          sceneDataTokenMismatch(
-            'validate scene-data target',
-            'generation-mismatch',
-            owner,
-            target,
-          ),
-        );
-      }
-      if (targetOwner.deviceGeneration !== owner.deviceGeneration) {
-        return err(
-          sceneDataTokenMismatch(
-            'validate scene-data target',
-            'device-generation-mismatch',
-            owner,
-            target,
-          ),
-        );
-      }
-      if (target.access !== 'sampled-read') {
-        return err(
-          sceneDataTokenMismatch('validate scene-data target', 'layout-mismatch', owner, target),
-        );
-      }
+      )
+        return mismatch('foreign-feature', target);
+      if (targetOwner.viewIdentity !== owner.viewIdentity) return mismatch('foreign-view', target);
+      if (generation !== owner.generation || targetOwner.generation !== owner.generation)
+        return mismatch('generation-mismatch', target);
+      if (targetOwner.deviceGeneration !== owner.deviceGeneration)
+        return mismatch('device-generation-mismatch', target);
+      if (target.access !== 'sampled-read') return mismatch('layout-mismatch', target);
       return ok(target);
     },
     availabilityFor(schema) {

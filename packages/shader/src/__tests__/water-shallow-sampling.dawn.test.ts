@@ -17,13 +17,14 @@ it.each([
     const compiled = (
       await compiler.compileShader(
         `
-#import forgeax_material::water_advanced_sampling::{shallowComposeNormal, shallowSurfaceNormal, shallowPreviousSurfaceNormal, shallowFoam}
+#import forgeax_material::water_advanced_sampling::{shallowComposeNormal, shallowCompositionWeight, shallowSurfaceNormal, shallowPreviousSurfaceNormal, shallowFoam}
 @group(0) @binding(0) var<storage, read_write> output: array<vec4<f32>>;
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id:vec3<u32>) {
   let uv=vec2<f32>(0.5+(f32(id.x)-0.5)*0.0002,0.5);
   output[id.x]=vec4<f32>(shallowComposeNormal(uv,0,0.0,vec3<f32>(0.0,1.0,0.0)),shallowFoam(uv));
   output[id.x+2u]=vec4<f32>(shallowPreviousSurfaceNormal(uv),1.0);
   output[id.x+4u]=vec4<f32>(shallowSurfaceNormal(vec2<f32>(uv.x,1.0)),1.0);
+  output[id.x+6u]=vec4f(shallowCompositionWeight(vec2f(0.0, 0.5)), shallowCompositionWeight(vec2f(0.25, 0.5)), 0.0, 0.0);
 }`,
         {
           imports: {
@@ -80,11 +81,11 @@ it.each([
     const foam = texture(2, [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
     const mapping = texture(2, [0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0]);
     const output = device.createBuffer({
-      size: 6 * 16,
+      size: 8 * 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
     });
     const readback = device.createBuffer({
-      size: 6 * 16,
+      size: 8 * 16,
       usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
     });
     buffers.push(output, readback);
@@ -112,7 +113,7 @@ it.each([
     );
     pass.dispatchWorkgroups(2);
     pass.end();
-    encoder.copyBufferToBuffer(output, 0, readback, 0, 6 * 16);
+    encoder.copyBufferToBuffer(output, 0, readback, 0, 8 * 16);
     device.queue.submit([encoder.finish()]);
     await readback.mapAsync(GPUMapMode.READ);
     const result = new Float32Array(readback.getMappedRange());
@@ -125,6 +126,9 @@ it.each([
     expect(result[9]).toBeCloseTo(0.8, 5);
     expect(result[10]).toBeCloseTo(0.6, 5);
     expect(result[18]).toBeCloseTo(0, 5);
+    expect(result[24]).toBe(0);
+    expect(result[25]).toBeGreaterThan(0);
+    expect(result[25]).toBeLessThan(1);
     readback.unmap();
   } finally {
     for (const texture of textures) texture.destroy();

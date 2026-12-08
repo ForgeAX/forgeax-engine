@@ -1,4 +1,4 @@
-import { type Mat4, mat4 } from '@forgeax/engine-math';
+import type { Mat4 } from '@forgeax/engine-math';
 import { RhiError } from '@forgeax/engine-rhi';
 import {
   MAX_SHADOW_CAPSULES_PER_SKELETON,
@@ -13,20 +13,41 @@ const PAGE_WORDS = 256;
 const SKELETONS = 0;
 const BINDINGS = 1;
 const POSES = 2;
+const F32_EXPONENT = 0x7f800000;
+const F32_MIN = 2 ** -126;
+const F32_MAX = 3.4028234663852886e38;
+const F32_ULP = 2 ** -23;
 
 type Shift = 0 | 8 | 16 | 24 | 32 | 40 | 48 | 56;
 
 function invalid(expected: string): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
+  return RhiError.invalidDescriptor(
     expected,
-    hint: 'admit complete Skin facts and keep the owning input root until its last actual reader retires',
-  });
+    'admit complete Skin facts and keep the owning input root until its last actual reader retires',
+  );
 }
 
 function u32(value: number): void {
   if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff)
     throw invalid('complete u32 Skin identities and addresses');
+}
+
+function jointMatrixStart(length: number, offset?: number): number {
+  if (offset === undefined) {
+    if (length === 16) return 0;
+  } else if (Number.isSafeInteger(offset) && offset >= 0 && offset + 16 <= length) return offset;
+  throw invalid('one finite presentation matrix per joint');
+}
+
+function sameJointWords(
+  before: Int32Array,
+  base: number,
+  words: Int32Array,
+  start: number,
+): boolean {
+  for (let lane = 0; lane < 16; lane++)
+    if (before[base + lane] !== words[start + lane]) return false;
+  return true;
 }
 
 function disjoint(a: Float32Array, b: Float32Array): void {
@@ -66,18 +87,13 @@ export function skeletonDefinitionValid(
   return true;
 }
 
-function composedOverflow(cause: unknown): boolean {
-  return (
-    cause instanceof RhiError &&
-    cause.code === 'rhi-descriptor-invalid' &&
-    cause.expected === 'finite composed Skin matrices'
-  );
-}
-
-function validateMatrixOutputs(a: Mat4, b: Mat4): void {
-  if (a.length !== 16 || b.length !== 16)
-    throw invalid('complete Skin matrix and inverse-bind scratch outputs');
-  disjoint(a, b);
+function releaseSlotId(state: State, id: number): void {
+  try {
+    state.slots.release(id, 1);
+  } catch (cause) {
+    state.failed = true;
+    throw cause;
+  }
 }
 
 interface State {
@@ -117,13 +133,7 @@ class Slot implements SkinInputSlot {
     this.#holders++;
   }
   release(): void {
-    if (--this.#holders !== 0) return;
-    try {
-      this.#state.slots.release(this.id, 1);
-    } catch (cause) {
-      this.#state.failed = true;
-      throw cause;
-    }
+    if (--this.#holders === 0) releaseSlotId(this.#state, this.id);
   }
   retire(): void {
     if (this.#retired) return;
@@ -187,46 +197,48 @@ function retirementFailure(
   return previous;
 }
 
-function retireRow(inputs: GpuInputArena, state: State, row: Row): void {
-  if (--row.holders !== 0) return;
+export function rollbackOnError(cause: unknown, message: string, cleanup: () => void): never {
+  try {
+    cleanup();
+  } catch (error) {
+    throw new AggregateError([cause, error], message, { cause });
+  }
+  throw cause;
+}
+
+function runRetirements(message: string, steps: readonly (() => void)[]): void {
   let failure: AggregateError | undefined;
-  try {
-    releaseRange(inputs, state, row.address, row.words);
-  } catch (cause) {
-    failure = retirementFailure(failure, cause, 'Skin row retirement failed');
-  }
-  try {
-    row.owner.release();
-  } catch (cause) {
-    failure = retirementFailure(failure, cause, 'Skin row retirement failed');
-    state.failed = true;
-  }
-  try {
-    row.skeleton?.release();
-  } catch (cause) {
-    failure = retirementFailure(failure, cause, 'Skin row retirement failed');
-    state.failed = true;
+  for (const step of steps) {
+    try {
+      step();
+    } catch (cause) {
+      failure = retirementFailure(failure, cause, message);
+    }
   }
   if (failure !== undefined) throw failure;
 }
 
+function retireRow(inputs: GpuInputArena, state: State, row: Row): void {
+  if (--row.holders !== 0) return;
+  runRetirements('Skin row retirement failed', [
+    () => releaseRange(inputs, state, row.address, row.words),
+    () => row.owner.release(),
+    () => row.skeleton?.release(),
+  ]);
+}
+
 function retireEntries(inputs: GpuInputArena, state: State, page: Page): void {
   let failure: AggregateError | undefined;
-  if (page.shift === 0) {
-    for (const row of page.entries.values()) {
-      try {
-        retireRow(inputs, state, row);
-      } catch (cause) {
-        failure = retirementFailure(failure, cause, 'Skin page children retirement failed');
-      }
-    }
-  } else {
-    for (const child of page.entries.values()) {
-      try {
-        retirePage(inputs, state, child);
-      } catch (cause) {
-        failure = retirementFailure(failure, cause, 'Skin page children retirement failed');
-      }
+  const retire = page.shift === 0 ? retireRow : retirePage;
+  for (const entry of page.entries.values()) {
+    try {
+      (retire as (inputs: GpuInputArena, state: State, value: unknown) => void)(
+        inputs,
+        state,
+        entry,
+      );
+    } catch (cause) {
+      failure = retirementFailure(failure, cause, 'Skin page children retirement failed');
     }
   }
   page.entries.clear();
@@ -235,25 +247,17 @@ function retireEntries(inputs: GpuInputArena, state: State, page: Page): void {
 
 function retirePage(inputs: GpuInputArena, state: State, page: Page | undefined): void {
   if (page === undefined || --page.holders !== 0) return;
-  let failure: AggregateError | undefined;
-  try {
-    retireEntries(inputs, state, page);
-  } catch (cause) {
-    failure = retirementFailure(failure, cause, 'Skin page retirement failed');
-  }
-  try {
-    releaseRange(inputs, state, page.address, PAGE_WORDS);
-  } catch (cause) {
-    failure = retirementFailure(failure, cause, 'Skin page retirement failed');
-  }
-  if (failure !== undefined) throw failure;
+  runRetirements('Skin page retirement failed', [
+    () => retireEntries(inputs, state, page),
+    () => releaseRange(inputs, state, page.address, PAGE_WORDS),
+  ]);
 }
 
 /** Latest joint matrices of one source namespace. Joints reach the GPU only
  * as whole Binding poses, so a joint edit costs no row or tree path. */
 class JointStore {
   readonly cells = new Map<number, number>();
-  matrices = new Float32Array(64 * 16);
+  matrices = new Int32Array(64 * 16);
   readonly free: number[] = [];
   size = 0;
   newCell(entity: number): number {
@@ -261,7 +265,7 @@ class JointStore {
     if (cell === undefined) {
       cell = this.size++;
       if (cell * 16 === this.matrices.length) {
-        const matrices = new Float32Array(cell * 32);
+        const matrices = new Int32Array(cell * 32);
         matrices.set(this.matrices);
         this.matrices = matrices;
       }
@@ -491,11 +495,13 @@ export class SkinInputs {
    * holders) or path copy (a new root), so the root identity validates it. */
   private leaf: { root: Page; space: number; high: number; page: LeafPage } | undefined;
   private readonly scratch = new DataView(new ArrayBuffer(4));
+  /** Local/foreign inputs are checked and converted before the live row is changed. */
+  private readonly jointWords = new Int32Array(16);
+  private readonly jointFloats = new Float32Array(this.jointWords.buffer);
   private readonly stores = new Map<Slot, JointStore>();
   private readonly poses = new PoseBindings();
   private epoch = 1;
   private poseWords = new Uint32Array(1 + 64 * 16);
-  private poseFloats = new Float32Array(this.poseWords.buffer);
   private poseView = new DataView(this.poseWords.buffer);
   private readonly pageWords = new Uint32Array(PAGE_WORDS);
   private readonly pageView = new DataView(this.pageWords.buffer);
@@ -530,14 +536,12 @@ export class SkinInputs {
       u32(id);
       return new Slot(this.state, id, kind);
     } catch (cause) {
-      try {
-        this.state.slots.release(id, 1);
-      } catch (cleanup) {
-        this.state.failed = true;
-        throw new AggregateError([cause, cleanup], 'Skin identity rollback failed', { cause });
-      }
-      throw cause;
+      rollbackOnError(cause, 'Skin identity rollback failed', () => releaseSlotId(this.state, id));
     }
+  }
+
+  private clearKey(space: number, key: number): void {
+    if (find(this.current, space, key) !== undefined) this.replace(space, key, undefined);
   }
 
   /** A resource identity survives missing/invalid versions without rewriting its Bindings. */
@@ -548,9 +552,7 @@ export class SkinInputs {
 
   clearSkeleton(value: SkinInputSlot): void {
     this.healthy();
-    const slot = this.slot(value, 'skeleton');
-    if (find(this.current, SKELETONS, slot.id) !== undefined)
-      this.replace(SKELETONS, slot.id, undefined);
+    this.clearKey(SKELETONS, this.slot(value, 'skeleton').id);
   }
 
   skeleton(count: number, inverseBinds: Float32Array, capsules?: ShadowCapsuleSet): SkinInputSlot {
@@ -559,12 +561,7 @@ export class SkinInputs {
     try {
       this.updateSkeleton(slot, count, inverseBinds, capsules);
     } catch (cause) {
-      try {
-        slot.retire();
-      } catch (cleanup) {
-        throw new AggregateError([cause, cleanup], 'Skeleton admission rollback failed', { cause });
-      }
-      throw cause;
+      rollbackOnError(cause, 'Skeleton admission rollback failed', () => slot.retire());
     }
     return slot;
   }
@@ -578,22 +575,25 @@ export class SkinInputs {
       skeleton?.retain();
       return { address, words, kind, owner, skeleton, holders: 1 };
     } catch (cause) {
-      const failures = [cause];
-      try {
-        if (retained) owner.release();
-      } catch (cleanup) {
-        failures.push(cleanup);
-        this.state.failed = true;
-      }
-      try {
-        releaseRange(this.inputs, this.state, address, words);
-      } catch (cleanup) {
-        failures.push(cleanup);
-      }
-      if (failures.length > 1)
-        throw new AggregateError(failures, 'Skin allocation rollback failed', { cause });
-      throw cause;
+      rollbackOnError(cause, 'Skin allocation rollback failed', () =>
+        runRetirements('Skin allocation rollback failed', [
+          () => {
+            if (retained) owner.release();
+          },
+          () => releaseRange(this.inputs, this.state, address, words),
+        ]),
+      );
     }
+  }
+
+  private writeRow(row: Row, write: (data: DataView) => void, message: string): DataView {
+    const data = new DataView(new ArrayBuffer(row.words * 4));
+    try {
+      write(data);
+    } catch (cause) {
+      rollbackOnError(cause, message, () => retireRow(this.inputs, this.state, row));
+    }
+    return data;
   }
 
   private publish(
@@ -607,57 +607,74 @@ export class SkinInputs {
       if (typeof key === 'number') this.replace(space, key, row);
       else for (const slot of key) this.replace(space, slot, row);
     } catch (cause) {
-      try {
-        retireRow(this.inputs, this.state, row);
-      } catch (cleanup) {
-        throw new AggregateError([cause, cleanup], 'Skin publication rollback failed', { cause });
-      }
-      throw cause;
+      rollbackOnError(cause, 'Skin publication rollback failed', () =>
+        retireRow(this.inputs, this.state, row),
+      );
     }
     retireRow(this.inputs, this.state, row);
   }
 
   setJoint(source: SkinInputSlot, entity: number, world: Float32Array, offset?: number): void {
-    this.healthy();
-    const slot = this.slot(source, 'source');
-    u32(entity);
-    const first = offset ?? 0;
-    if (
-      offset === undefined
-        ? world.length !== 16
-        : !Number.isSafeInteger(first) || first < 0 || first + 16 > world.length
-    )
-      throw invalid('one finite presentation matrix per joint');
-    let store = this.stores.get(slot);
-    const known = store?.cells.get(entity);
-    const base = known === undefined ? -1 : known * 16;
-    let equal = known !== undefined;
+    const slot = this.jointSource(source, entity);
+    const first = jointMatrixStart(world.length, offset);
     for (let lane = 0; lane < 16; lane++) {
       const value = world[first + lane];
       if (value === undefined || !Number.isFinite(value))
         throw invalid('finite presentation joint matrices');
-      const captured = Math.fround(value);
-      if (!Number.isFinite(captured))
+      this.jointFloats[lane] = value;
+      if (((this.jointWords[lane] as number) & F32_EXPONENT) === F32_EXPONENT)
         throw invalid('representable finite presentation joint matrices');
-      // Bitwise f32 identity: a signed zero is a changed word.
-      if (equal && !Object.is(store?.matrices[base + lane], captured)) equal = false;
     }
-    if (equal) return;
+    this.admitJointWords(slot, entity, this.jointWords, 0);
+  }
+
+  /** Borrow an ordinary publication buffer synchronously; only the words in this row are read. */
+  setPublishedJoint(
+    source: SkinInputSlot,
+    entity: number,
+    words: Int32Array<ArrayBuffer>,
+    offset: number,
+  ): void {
+    const slot = this.jointSource(source, entity);
+    const first = jointMatrixStart(words.length, offset);
+    for (let lane = 0; lane < 16; lane++) {
+      const word = words[first + lane] as number;
+      if ((word & F32_EXPONENT) === F32_EXPONENT)
+        throw invalid('finite presentation joint matrices');
+    }
+    this.admitJointWords(slot, entity, words, first);
+  }
+
+  private jointSource(source: SkinInputSlot, entity: number): Slot {
+    this.healthy();
+    const slot = this.slot(source, 'source');
+    u32(entity);
+    return slot;
+  }
+
+  private admitJointWords(slot: Slot, entity: number, words: Int32Array, first: number): void {
+    let store = this.stores.get(slot);
+    const known = store?.cells.get(entity);
+    // Match the physical f32 words, including signed zero.
+    if (
+      store !== undefined &&
+      known !== undefined &&
+      sameJointWords(store.matrices, known * 16, words, first)
+    )
+      return;
     if (store === undefined) {
       store = new JointStore();
       this.stores.set(slot, store);
     }
     const cell = known ?? store.newCell(entity);
-    const matrices = store.matrices;
+    const start = cell * 16;
     for (let lane = 0; lane < 16; lane++)
-      matrices[cell * 16 + lane] = world[first + lane] as number;
+      store.matrices[start + lane] = words[first + lane] as number;
     this.poses.joint(slot, entity, cell, ++this.epoch);
   }
 
   removeJoint(source: SkinInputSlot, entity: number): void {
-    this.healthy();
-    const slot = this.slot(source, 'source');
-    u32(entity);
+    const slot = this.jointSource(source, entity);
     const store = this.stores.get(slot);
     const cell = store?.cells.get(entity);
     if (store === undefined || cell === undefined) return;
@@ -685,10 +702,8 @@ export class SkinInputs {
     const store = this.stores.get(pose.source);
     const count = pose.joints.length;
     if (pose.missing !== 0 || store === undefined) {
-      for (const slot of pose.slots)
-        if (find(this.current, POSES, slot) !== undefined) this.replace(POSES, slot, undefined);
-      pose.row = undefined;
-      pose.unlinked = undefined;
+      for (const slot of pose.slots) this.clearKey(POSES, slot);
+      pose.row = pose.unlinked = undefined;
       pose.published = -1;
       return;
     }
@@ -704,10 +719,9 @@ export class SkinInputs {
     const words = 1 + count * 16;
     if (this.poseWords.length < words) {
       this.poseWords = new Uint32Array(words);
-      this.poseFloats = new Float32Array(this.poseWords.buffer);
       this.poseView = new DataView(this.poseWords.buffer);
     }
-    const out = this.poseFloats,
+    const out = this.poseWords,
       matrices = store.matrices;
     this.poseWords[0] = count;
     for (let index = 0; index < count; index++) {
@@ -732,9 +746,9 @@ export class SkinInputs {
     const slot = this.slot(skeleton, 'skeleton');
     if (!Number.isSafeInteger(count) || count <= 0 || inverseBinds.length !== count * 16)
       throw invalid('one complete inverse bind per declared Skeleton joint');
-    const capsuleJoints = capsules?.joints;
-    const capsuleShapes = capsules?.shapes;
-    const capsuleCount = capsuleJoints?.length;
+    const capsuleJoints = capsules?.joints,
+      capsuleShapes = capsules?.shapes,
+      capsuleCount = capsuleJoints?.length;
     if (
       capsules !== undefined &&
       (!(capsuleJoints instanceof Uint16Array) ||
@@ -747,105 +761,76 @@ export class SkinInputs {
     const capsuleBase = 1 + count * 16;
     const words = capsuleBase + 1 + (capsuleCount ?? 0) * 8;
     const previous = find(this.current, SKELETONS, slot.id);
-    let equal =
-      previous !== undefined &&
-      previous.words === words &&
-      this.inputs.readWord(previous.address) === count &&
-      this.inputs.readWord(previous.address + capsuleBase) === (capsuleCount ?? ABSENT);
-    for (let lane = 0; lane < count * 16; lane++) {
-      const value = inverseBinds[lane];
+    const checkFloat = (
+      value: number | undefined,
+      byteOffset: number,
+      wordOffset: number,
+      positive: boolean,
+      equal: boolean,
+      data?: DataView,
+    ): boolean => {
       if (value === undefined || !Number.isFinite(value))
-        throw invalid('finite shared inverse binds');
-      this.scratch.setFloat32(0, value, true);
-      if (!Number.isFinite(this.scratch.getFloat32(0, true)))
-        throw invalid('representable finite inverse binds');
-      if (
+        throw invalid('finite representable Skeleton values');
+      const target = data ?? this.scratch;
+      const off = data === undefined ? 0 : byteOffset;
+      target.setFloat32(off, value, true);
+      const captured = target.getFloat32(off, true);
+      if (!Number.isFinite(captured) || (positive && !(captured > 0)))
+        throw invalid('finite representable Skeleton values');
+      return (
         equal &&
         previous !== undefined &&
-        this.scratch.getUint32(0, true) !== this.inputs.readWord(previous.address + 1 + lane)
+        this.scratch.getUint32(0, true) === this.inputs.readWord(previous.address + wordOffset)
+      );
+    };
+    const encodeCapsules = (equal: boolean, data?: DataView): boolean => {
+      if (capsuleJoints === undefined || capsuleShapes === undefined) return equal;
+      if (
+        capsuleJoints.length !== capsuleCount ||
+        capsuleShapes.length !== capsuleCount * SHADOW_CAPSULE_STRIDE
       )
-        equal = false;
-    }
-    if (capsuleJoints !== undefined && capsuleShapes !== undefined) {
+        throw invalid('complete captured Skeleton capsule arrays');
       for (let index = 0; index < capsuleJoints.length; index++) {
         const joint = capsuleJoints[index] as number;
         if (!Number.isInteger(joint) || joint < 0 || joint >= count)
           throw invalid('Skeleton capsule joint positions inside the declared Skeleton');
         const base = capsuleBase + 1 + index * 8;
-        if (
-          equal &&
-          previous !== undefined &&
-          this.inputs.readWord(previous.address + base) !== joint
-        )
-          equal = false;
-        for (let lane = 0; lane < SHADOW_CAPSULE_STRIDE; lane++) {
-          const value = capsuleShapes[index * SHADOW_CAPSULE_STRIDE + lane] as number;
-          this.scratch.setFloat32(0, value, true);
-          if (
-            !Number.isFinite(value) ||
-            !Number.isFinite(this.scratch.getFloat32(0, true)) ||
-            (lane === 6 && !(this.scratch.getFloat32(0, true) > 0))
-          )
-            throw invalid('finite representable Skeleton capsules with positive radii');
-          if (
-            equal &&
-            previous !== undefined &&
-            this.scratch.getUint32(0, true) !==
-              this.inputs.readWord(previous.address + base + 1 + lane)
-          )
-            equal = false;
-        }
+        if (data !== undefined) data.setUint32(base * 4, joint, true);
+        else if (equal && previous !== undefined)
+          equal = this.inputs.readWord(previous.address + base) === joint;
+        for (let lane = 0; lane < SHADOW_CAPSULE_STRIDE; lane++)
+          equal = checkFloat(
+            capsuleShapes[index * SHADOW_CAPSULE_STRIDE + lane],
+            (base + 1 + lane) * 4,
+            base + 1 + lane,
+            lane === 6,
+            equal,
+            data,
+          );
       }
-    }
-    if (equal) return;
+      return equal;
+    };
+    const pass = (data?: DataView): boolean => {
+      let equal =
+        data === undefined &&
+        previous !== undefined &&
+        previous.words === words &&
+        this.inputs.readWord(previous.address) === count &&
+        this.inputs.readWord(previous.address + capsuleBase) === (capsuleCount ?? ABSENT);
+      data?.setUint32(0, count, true);
+      for (let lane = 0; lane < count * 16; lane++)
+        equal = checkFloat(inverseBinds[lane], (lane + 1) * 4, 1 + lane, false, equal, data);
+      data?.setUint32(capsuleBase * 4, capsuleCount ?? ABSENT, true);
+      return encodeCapsules(equal, data);
+    };
+    if (pass()) return;
     const row = this.allocate(words, 'skeleton', slot);
-    let data: DataView;
-    try {
-      data = new DataView(new ArrayBuffer(row.words * 4));
-      data.setUint32(0, count, true);
-      for (let lane = 0; lane < count * 16; lane++) {
-        const value = inverseBinds[lane];
-        if (value === undefined || !Number.isFinite(value))
-          throw invalid('finite shared inverse binds');
-        data.setFloat32((lane + 1) * 4, value, true);
-        if (!Number.isFinite(data.getFloat32((lane + 1) * 4, true)))
-          throw invalid('representable finite inverse binds');
-      }
-      data.setUint32(capsuleBase * 4, capsuleCount ?? ABSENT, true);
-      if (capsuleJoints !== undefined && capsuleShapes !== undefined) {
-        if (
-          capsuleJoints.length !== capsuleCount ||
-          capsuleShapes.length !== capsuleCount * SHADOW_CAPSULE_STRIDE
-        )
-          throw invalid('complete captured Skeleton capsule arrays');
-        for (let index = 0; index < capsuleJoints.length; index++) {
-          const base = capsuleBase + 1 + index * 8;
-          const joint = capsuleJoints[index] as number;
-          if (!Number.isInteger(joint) || joint < 0 || joint >= count)
-            throw invalid('captured Skeleton capsule joint positions inside the declared Skeleton');
-          data.setUint32(base * 4, joint, true);
-          for (let lane = 0; lane < SHADOW_CAPSULE_STRIDE; lane++) {
-            const offset = (base + 1 + lane) * 4;
-            data.setFloat32(
-              offset,
-              capsuleShapes[index * SHADOW_CAPSULE_STRIDE + lane] as number,
-              true,
-            );
-            const captured = data.getFloat32(offset, true);
-            if (!Number.isFinite(captured) || (lane === 6 && !(captured > 0)))
-              throw invalid('captured finite Skeleton capsules with positive radii');
-          }
-        }
-      }
-    } catch (cause) {
-      try {
-        retireRow(this.inputs, this.state, row);
-      } catch (cleanup) {
-        throw new AggregateError([cause, cleanup], 'Skeleton capture rollback failed', { cause });
-      }
-      throw cause;
-    }
-    this.publish(SKELETONS, slot.id, row, data);
+    this.publish(
+      SKELETONS,
+      slot.id,
+      row,
+      this.writeRow(row, pass, 'Skeleton capture rollback failed'),
+    );
   }
 
   bind(
@@ -859,59 +844,46 @@ export class SkinInputs {
     u32(bindingSlot);
     const namespace = this.slot(source, 'source');
     const asset = this.slot(skeleton, 'skeleton');
-    // Static membership survives a temporarily incompatible Skeleton version.
-    // Whole-pose demand, not Binding admission, checks the current joint count.
     const count = joints.length;
     u32(count);
     if (count === 0 || count > 0xffffffff - 4)
       throw invalid('a nonempty bounded ordered Skin binding');
     const previous = find(this.current, BINDINGS, bindingSlot);
-    let equal =
-      previous !== undefined &&
-      this.inputs.readWord(previous.address) === count &&
-      this.inputs.readWord(previous.address + 1) === namespace.id &&
-      this.inputs.readWord(previous.address + 2) === asset.id &&
-      this.inputs.readWord(previous.address + 3) === Number(affinePoint);
-    for (let index = 0; index < count; index++) {
-      const entity = joints[index];
-      if (entity === undefined) throw invalid('complete ordered joint identities');
-      u32(entity);
-      if (
-        equal &&
-        previous !== undefined &&
-        this.inputs.readWord(previous.address + 4 + index) !== entity
-      )
-        equal = false;
-    }
-    if (joints.length !== count) throw invalid('stable ordered Skin binding extent');
-    if (equal) return;
     let hash = namespace.id;
-    const row = this.allocate(4 + count, 'binding', namespace, asset);
-    let data: DataView;
-    try {
-      data = new DataView(new ArrayBuffer(row.words * 4));
-      data.setUint32(0, count, true);
-      data.setUint32(4, namespace.id, true);
-      data.setUint32(8, asset.id, true);
-      data.setUint32(12, Number(affinePoint), true);
+    const pass = (data?: DataView): boolean => {
+      let equal =
+        data === undefined &&
+        previous !== undefined &&
+        this.inputs.readWord(previous.address) === count &&
+        this.inputs.readWord(previous.address + 1) === namespace.id &&
+        this.inputs.readWord(previous.address + 2) === asset.id &&
+        this.inputs.readWord(previous.address + 3) === Number(affinePoint);
+      if (data !== undefined) {
+        data.setUint32(0, count, true);
+        data.setUint32(4, namespace.id, true);
+        data.setUint32(8, asset.id, true);
+        data.setUint32(12, Number(affinePoint), true);
+      }
       for (let index = 0; index < count; index++) {
         const entity = joints[index];
         if (entity === undefined) throw invalid('complete ordered joint identities');
         u32(entity);
-        data.setUint32((4 + index) * 4, entity, true);
-        hash = Math.imul(hash ^ entity, 16777619);
+        if (data !== undefined) {
+          data.setUint32((4 + index) * 4, entity, true);
+          hash = Math.imul(hash ^ entity, 16777619);
+        } else if (
+          equal &&
+          previous !== undefined &&
+          this.inputs.readWord(previous.address + 4 + index) !== entity
+        )
+          equal = false;
       }
       if (joints.length !== count) throw invalid('stable ordered Skin binding extent');
-    } catch (cause) {
-      try {
-        retireRow(this.inputs, this.state, row);
-      } catch (cleanup) {
-        throw new AggregateError([cause, cleanup], 'Skin binding capture rollback failed', {
-          cause,
-        });
-      }
-      throw cause;
-    }
+      return equal;
+    };
+    if (pass()) return;
+    const row = this.allocate(4 + count, 'binding', namespace, asset);
+    const data = this.writeRow(row, pass, 'Skin binding capture rollback failed');
     this.publish(BINDINGS, bindingSlot, row, data);
     this.poses.bind(bindingSlot, namespace, data, count, hash, this.stores.get(namespace));
   }
@@ -920,10 +892,8 @@ export class SkinInputs {
     this.healthy();
     u32(bindingSlot);
     this.poses.unbind(bindingSlot);
-    if (find(this.current, POSES, bindingSlot) !== undefined)
-      this.replace(POSES, bindingSlot, undefined);
-    if (find(this.current, BINDINGS, bindingSlot) !== undefined)
-      this.replace(BINDINGS, bindingSlot, undefined);
+    this.clearKey(POSES, bindingSlot);
+    this.clearKey(BINDINGS, bindingSlot);
   }
 
   remove(value: SkinInputSlot): void {
@@ -933,8 +903,7 @@ export class SkinInputs {
       // Its Bindings stay admitted but can never complete a pose again.
       this.stores.delete(slot);
       this.poses.removeSource(slot, ++this.epoch);
-    } else if (find(this.current, SKELETONS, slot.id) !== undefined)
-      this.replace(SKELETONS, slot.id, undefined);
+    } else this.clearKey(SKELETONS, slot.id);
     slot.retire();
   }
 
@@ -962,11 +931,11 @@ export class SkinInputs {
       if (page !== undefined) {
         const at = key & 255;
         const previous = page.entries.get(at);
-        {
-          try {
-            page.entries.set(at, row);
-            this.inputs.writeDescriptorWord(page.address, PAGE_WORDS, at, row.address);
-          } catch (cause) {
+        try {
+          page.entries.set(at, row);
+          this.inputs.writeDescriptorWord(page.address, PAGE_WORDS, at, row.address);
+        } catch (cause) {
+          rollbackOnError(cause, 'Exclusive Skin row rollback failed', () => {
             try {
               if (previous === undefined) page.entries.delete(at);
               else page.entries.set(at, previous);
@@ -974,32 +943,30 @@ export class SkinInputs {
                 page.address,
                 PAGE_WORDS,
                 at,
-                previous === undefined ? ABSENT : previous.address,
+                previous?.address ?? ABSENT,
               );
             } catch (cleanup) {
               this.state.failed = true;
-              throw new AggregateError([cause, cleanup], 'Exclusive Skin row rollback failed', {
-                cause,
-              });
+              throw cleanup;
             }
-            throw cause;
-          }
-          row.holders++;
-          const delta =
-            (row.kind === 'binding' ? row.words - 4 : 0) -
-            (previous?.kind === 'binding' ? previous.words - 4 : 0);
-          if (delta !== 0) {
-            let ancestor = this.current;
-            while (ancestor !== undefined) {
-              ancestor.jointCount += delta;
-              if (ancestor.shift === 0) break;
-              ancestor = ancestor.entries.get(keyByte(space, key, ancestor.shift));
-            }
-          }
-          if (previous !== undefined) retireRow(this.inputs, this.state, previous);
-          this.state.revision++;
-          return;
+          });
         }
+        row.holders++;
+        const delta =
+          (row.kind === 'binding' ? row.words - 4 : 0) -
+          (previous?.kind === 'binding' ? previous.words - 4 : 0);
+        if (delta !== 0) {
+          for (let ancestor = this.current; ancestor !== undefined; ) {
+            ancestor.jointCount += delta;
+            ancestor =
+              ancestor.shift === 0
+                ? undefined
+                : ancestor.entries.get(keyByte(space, key, ancestor.shift));
+          }
+        }
+        if (previous !== undefined) retireRow(this.inputs, this.state, previous);
+        this.state.revision++;
+        return;
       }
     }
     const next = this.copy(this.current, space, key, row, 56);
@@ -1042,12 +1009,9 @@ export class SkinInputs {
         if (child === undefined) entries.delete(at);
         else entries.set(at, child);
       } catch (cause) {
-        try {
-          retirePage(this.inputs, this.state, child);
-        } catch (cleanup) {
-          throw new AggregateError([cause, cleanup], 'Skin path rollback failed', { cause });
-        }
-        throw cause;
+        rollbackOnError(cause, 'Skin path rollback failed', () =>
+          retirePage(this.inputs, this.state, child),
+        );
       }
       if (entries.size === 0) return undefined;
       let jointCount = 0;
@@ -1068,20 +1032,14 @@ export class SkinInputs {
       page.address = address;
       return page;
     } catch (cause) {
-      const failures = [cause];
-      try {
-        if (address !== undefined) releaseRange(this.inputs, this.state, address, PAGE_WORDS);
-      } catch (cleanup) {
-        failures.push(cleanup);
-      }
-      try {
-        retireEntries(this.inputs, this.state, page);
-      } catch (cleanup) {
-        failures.push(cleanup);
-      }
-      if (failures.length > 1)
-        throw new AggregateError(failures, 'Skin page rollback failed', { cause });
-      throw cause;
+      rollbackOnError(cause, 'Skin page rollback failed', () =>
+        runRetirements('Skin page rollback failed', [
+          () => {
+            if (address !== undefined) releaseRange(this.inputs, this.state, address, PAGE_WORDS);
+          },
+          () => retireEntries(this.inputs, this.state, page),
+        ]),
+      );
     }
   }
 
@@ -1103,6 +1061,18 @@ export class SkinInputs {
   }
 }
 
+function copyPalette(
+  source: Float32Array,
+  target: Float32Array,
+  offset: number,
+  lanes: number,
+): void {
+  if (target === source) source.copyWithin(offset, 0, lanes);
+  else if (source.length === lanes) target.set(source, offset);
+  else if (source.buffer === target.buffer) target.set(source.subarray(0, lanes), offset);
+  else for (let lane = 0; lane < lanes; lane++) target[offset + lane] = source[lane] as number;
+}
+
 /** One reference increment on the exact fixed root; never samples the latest Scene. */
 function retainFrame(
   inputs: GpuInputArena,
@@ -1117,12 +1087,7 @@ function retainFrame(
     state.frames++;
     return frame;
   } catch (cause) {
-    try {
-      retirePage(inputs, state, page);
-    } catch (cleanup) {
-      throw new AggregateError([cause, cleanup], 'Skin frame rollback failed', { cause });
-    }
-    throw cause;
+    rollbackOnError(cause, 'Skin frame rollback failed', () => retirePage(inputs, state, page));
   }
 }
 
@@ -1164,49 +1129,52 @@ export class SkinInputFrame {
     inputs.assertLive();
     return inputs;
   }
-  /** The complete pose row for a Binding of `count` joints. */
-  #pose(inputs: GpuInputArena, slot: number, count: number): Row | undefined {
-    const pose = find(this.#page, POSES, slot);
-    return pose?.kind === 'pose' && inputs.readWord(pose.address) === count ? pose : undefined;
-  }
-  jointCount(slot: number): number | undefined {
+  private liveSlot(slot: number): GpuInputArena {
     const inputs = this.live();
     u32(slot);
-    const row = find(this.#page, BINDINGS, slot);
-    return row?.kind === 'binding' ? inputs.readWord(row.address) : undefined;
+    return inputs;
   }
-  available(slot: number): boolean {
-    const inputs = this.live();
-    u32(slot);
+  #resolvedCount = 0;
+  #resolvedSkeleton: Row | undefined;
+  #resolvedPose: Row | undefined;
+  #resolve(inputs: GpuInputArena, slot: number, needPose: boolean): boolean {
     const binding = find(this.#page, BINDINGS, slot);
     if (binding?.kind !== 'binding') return false;
     const count = inputs.readWord(binding.address);
     const skeleton = find(this.#page, SKELETONS, inputs.readWord(binding.address + 2));
     if (skeleton?.kind !== 'skeleton' || inputs.readWord(skeleton.address) !== count) return false;
-    return this.#pose(inputs, slot, count) !== undefined;
-  }
-  matrix(slot: number, index: number, out: Mat4, inverse: Mat4): boolean {
-    const inputs = this.live();
-    u32(slot);
-    if (!Number.isInteger(index) || index < 0) throw invalid('a complete Skin joint position');
-    validateMatrixOutputs(out, inverse);
-    const binding = find(this.#page, BINDINGS, slot);
-    if (binding?.kind !== 'binding') return false;
-    const count = inputs.readWord(binding.address);
-    const skeleton = find(this.#page, SKELETONS, inputs.readWord(binding.address + 2));
-    if (
-      index >= count ||
-      skeleton?.kind !== 'skeleton' ||
-      inputs.readWord(skeleton.address) !== count
-    )
+    const pose = needPose ? find(this.#page, POSES, slot) : undefined;
+    if (needPose && (pose?.kind !== 'pose' || inputs.readWord(pose.address) !== count))
       return false;
-    const pose = this.#pose(inputs, slot, count);
-    if (pose === undefined) return false;
-    inputs.readFloatWords(pose.address + 1 + index * 16, out);
-    inputs.readFloatWords(skeleton.address + 1 + index * 16, inverse);
-    mat4.multiply(out, out, inverse);
-    for (let lane = 0; lane < 16; lane++)
-      if (!Number.isFinite(out[lane])) throw invalid('finite composed Skin matrices');
+    this.#resolvedCount = count;
+    this.#resolvedSkeleton = skeleton;
+    this.#resolvedPose = pose;
+    return true;
+  }
+  jointCount(slot: number): number | undefined {
+    const inputs = this.liveSlot(slot);
+    const row = find(this.#page, BINDINGS, slot);
+    return row?.kind === 'binding' ? inputs.readWord(row.address) : undefined;
+  }
+  available(slot: number): boolean {
+    return this.#resolve(this.liveSlot(slot), slot, true);
+  }
+  matrix(slot: number, index: number, out: Mat4): boolean {
+    const inputs = this.liveSlot(slot);
+    if (!Number.isInteger(index) || index < 0) throw invalid('a complete Skin joint position');
+    if (out.length !== 16) throw invalid('one caller-owned Skin joint matrix output');
+    if (!this.#resolve(inputs, slot, true) || index >= this.#resolvedCount) return false;
+    const relative = 1 + index * 16;
+    if (
+      !inputs.readMatrixProducts(
+        out,
+        0,
+        (this.#resolvedPose as Row).address + relative,
+        (this.#resolvedSkeleton as Row).address + relative,
+        1,
+      )
+    )
+      throw invalid('finite composed Skin matrices');
     return true;
   }
   /** Actual CPU visibility/shadow demand from shared Mesh envelopes. A false
@@ -1223,8 +1191,7 @@ export class SkinInputFrame {
     meshWorld?: ArrayLike<number>,
     meshWorldOffset = 0,
   ): boolean {
-    const inputs = this.live();
-    u32(slot);
+    const inputs = this.liveSlot(slot);
     if (
       envelopes === undefined ||
       !Number.isFinite(displacementRadius) ||
@@ -1233,7 +1200,9 @@ export class SkinInputFrame {
     )
       return false;
     if (out.length < 6) throw invalid('six caller-owned Skin bound coordinates');
-    validateMatrixOutputs(matrix, inverse);
+    if (matrix.length !== 16 || inverse.length !== 16)
+      throw invalid('complete Skin matrix and inverse-bind scratch outputs');
+    disjoint(matrix, inverse);
     disjoint(out, matrix);
     disjoint(out, inverse);
     disjoint(out, envelopes);
@@ -1256,18 +1225,18 @@ export class SkinInputFrame {
     if (meshWorld === undefined) out.set(memo.box);
     else {
       // Independent intervals for blended xyz and (1 - sum) * mesh translation.
-      const minSum = envelopes[0] as number;
-      const maxSum = envelopes[1] as number;
+      const minSum = envelopes[0] as number,
+        maxSum = envelopes[1] as number;
       for (let axis = 0; axis < 3; axis++) {
         const t = meshWorld[meshWorldOffset + 12 + axis] as number;
-        const first = (1 - minSum) * t;
-        const second = (1 - maxSum) * t;
+        const first = (1 - minSum) * t,
+          second = (1 - maxSum) * t;
         const low = (memo.box[axis] as number) + Math.min(first, second);
         const high = (memo.box[axis + 3] as number) + Math.max(first, second);
         const padding =
-          2 ** -23 *
+          F32_ULP *
             (64 * (1 + maxSum) * Math.abs(t) + 4 * Math.max(Math.abs(low), Math.abs(high))) +
-          64 * 2 ** -126;
+          64 * F32_MIN;
         matrix[axis] = low - padding;
         matrix[axis + 3] = high + padding;
         if (!Number.isFinite(matrix[axis]) || !Number.isFinite(matrix[axis + 3])) return false;
@@ -1285,37 +1254,32 @@ export class SkinInputFrame {
     matrix: Mat4,
     inverse: Mat4,
   ): boolean {
-    const count = this.jointCount(slot);
     const minimumSum = envelopes[0] as number,
       maximumSum = envelopes[1] as number,
       required = envelopes[2] as number,
       used = envelopes[3] as number;
     if (
-      count === undefined ||
-      !this.available(slot) ||
+      !this.#resolve(inputs, slot, true) ||
       !Number.isFinite(minimumSum) ||
-      minimumSum < 2 ** -126 ||
+      minimumSum < F32_MIN ||
       !Number.isFinite(maximumSum) ||
       maximumSum < minimumSum ||
       !Number.isInteger(required) ||
       required < 1 ||
-      required > count ||
+      required > this.#resolvedCount ||
       !Number.isInteger(used) ||
       used < 1 ||
       envelopes.length !== 4 + used * 8
     )
       return false;
-    const binding = find(this.#page, BINDINGS, slot) as Row;
-    const skeleton = find(this.#page, SKELETONS, inputs.readWord(binding.address + 2)) as Row;
-    const pose = find(this.#page, POSES, slot) as Row;
-    const radius = Math.max(displacementRadius, Math.fround(displacementRadius));
-    let minX = Infinity,
-      minY = Infinity,
-      minZ = Infinity;
-    let maxX = -Infinity,
-      maxY = -Infinity,
-      maxZ = -Infinity,
-      magnitude = 1,
+    const count = this.#resolvedCount,
+      skeleton = this.#resolvedSkeleton as Row,
+      pose = this.#resolvedPose as Row,
+      radius = Math.max(displacementRadius, Math.fround(displacementRadius)),
+      limit = F32_MAX / (1 + 64 * F32_ULP);
+    out[0] = out[1] = out[2] = Infinity;
+    out[3] = out[4] = out[5] = -Infinity;
+    let magnitude = 1,
       localMagnitude = 1;
     for (let index = 0; index < used; index++) {
       const base = 4 + index * 8,
@@ -1323,8 +1287,6 @@ export class SkinInputFrame {
       if (!Number.isInteger(jointIndex) || jointIndex < 0 || jointIndex >= count) return false;
       inputs.readFloatWords(pose.address + 1 + jointIndex * 16, matrix);
       inputs.readFloatWords(skeleton.address + 1 + jointIndex * 16, inverse);
-      // Requiring both source matrices affine avoids accepting a projective
-      // cancellation that only rounds to an affine matrix on one processor.
       if (
         matrix[3] !== 0 ||
         matrix[7] !== 0 ||
@@ -1354,31 +1316,19 @@ export class SkinInputFrame {
           for (let lane = 0; lane < 4; lane++) {
             const left = matrix[lane * 4 + axis] as number,
               right = inverse[column * 4 + lane] as number;
-            // Flushing a source operand can be amplified by the other operand;
-            // the arithmetic-underflow allowance below cannot bound that case.
             if (
-              (left !== 0 && Math.abs(left) < 2 ** -126) ||
-              (right !== 0 && Math.abs(right) < 2 ** -126)
+              (left !== 0 && Math.abs(left) < F32_MIN) ||
+              (right !== 0 && Math.abs(right) < F32_MIN)
             )
               return false;
             const product = left * right;
             coefficient += product;
             products += Math.abs(product);
           }
-          // A GPU partial dot product may overflow even when CPU cancellation
-          // leaves a finite result. Such input grants no culling permission.
-          if (products > 3.4028234663852886e38 / (1 + 64 * 2 ** -23)) return false;
+          if (products > limit) return false;
           coefficient = Math.fround(coefficient);
-          // Budget all multiply/add roundoff plus legal f32 subnormal flushing,
-          // based on source products rather than a possibly cancelled result.
-          const error = products === 0 ? 0 : 64 * 2 ** -23 * products + 64 * 2 ** -126;
-          // Vertex blends matrices before multiplying position. A zero vertex
-          // cannot make an overflowing weighted coefficient a valid cull proof.
-          if (
-            (Math.abs(coefficient) + error) * Math.max(1, maximumSum) >
-            3.4028234663852886e38 / (1 + 64 * 2 ** -23)
-          )
-            return false;
+          const error = products === 0 ? 0 : 64 * F32_ULP * products + 64 * F32_MIN;
+          if ((Math.abs(coefficient) + error) * Math.max(1, maximumSum) > limit) return false;
           if (column === 3) {
             low += coefficient;
             high += coefficient;
@@ -1390,11 +1340,9 @@ export class SkinInputFrame {
             if (!Number.isFinite(a) || !Number.isFinite(b) || a > b) return false;
             let from = a - radius,
               to = b + radius;
-            if (Math.abs(from) > 3.4028234663852886e38 || Math.abs(to) > 3.4028234663852886e38)
-              return false;
-            // Vertex fetch/local arithmetic may legally flush subnormals to 0.
-            if (from > 0 && from < 2 ** -126) from = 0;
-            if (to < 0 && to > -(2 ** -126)) to = 0;
+            if (Math.abs(from) > F32_MAX || Math.abs(to) > F32_MAX) return false;
+            if (from > 0 && from < F32_MIN) from = 0;
+            if (to < 0 && to > -F32_MIN) to = 0;
             const first = coefficient * from,
               second = coefficient * to;
             low += Math.min(first, second);
@@ -1406,108 +1354,72 @@ export class SkinInputFrame {
         low -= compositionError;
         high += compositionError;
         magnitude = Math.max(magnitude, absolute + compositionError);
-        if (axis === 0) {
-          minX = Math.min(minX, low);
-          maxX = Math.max(maxX, high);
-        } else if (axis === 1) {
-          minY = Math.min(minY, low);
-          maxY = Math.max(maxY, high);
-        } else {
-          minZ = Math.min(minZ, low);
-          maxZ = Math.max(maxZ, high);
-        }
+        out[axis] = Math.min(out[axis] as number, low);
+        out[axis + 3] = Math.max(out[axis + 3] as number, high);
       }
     }
-    // Match the GPU proof's roundoff allowance and positive-weight interval.
-    // Blend performs four palette*weight products before multiplying position.
-    // FTZ of those intermediate coefficients has an absolute, not relative,
-    // error. Cover both xyz/W1 and homogeneous xyz/sum(weight) consumers.
-    const blendUnderflow =
-      Math.max(64 * 2 ** -126, (256 * 2 ** -126) / minimumSum) * localMagnitude;
-    const padding = 64 * 2 ** -23 * magnitude * Math.max(1, maximumSum) + blendUnderflow;
-    const lowX = Math.fround(
-        Math.min(minX, minX * minimumSum, minX * maximumSum, maxX * minimumSum, maxX * maximumSum) -
-          padding,
-      ),
-      lowY = Math.fround(
-        Math.min(minY, minY * minimumSum, minY * maximumSum, maxY * minimumSum, maxY * maximumSum) -
-          padding,
-      ),
-      lowZ = Math.fround(
-        Math.min(minZ, minZ * minimumSum, minZ * maximumSum, maxZ * minimumSum, maxZ * maximumSum) -
-          padding,
-      ),
-      highX = Math.fround(
-        Math.max(maxX, minX * minimumSum, minX * maximumSum, maxX * minimumSum, maxX * maximumSum) +
-          padding,
-      ),
-      highY = Math.fround(
-        Math.max(maxY, minY * minimumSum, minY * maximumSum, maxY * minimumSum, maxY * maximumSum) +
-          padding,
-      ),
-      highZ = Math.fround(
-        Math.max(maxZ, minZ * minimumSum, minZ * maximumSum, maxZ * minimumSum, maxZ * maximumSum) +
-          padding,
+    const padding =
+      64 * F32_ULP * magnitude * Math.max(1, maximumSum) +
+      Math.max(64 * F32_MIN, (256 * F32_MIN) / minimumSum) * localMagnitude;
+    for (let axis = 0; axis < 3; axis++) {
+      const lo = out[axis] as number,
+        hi = out[axis + 3] as number;
+      const low = Math.fround(
+        Math.min(lo, lo * minimumSum, lo * maximumSum, hi * minimumSum, hi * maximumSum) - padding,
       );
-    if (
-      !Number.isFinite(lowX) ||
-      !Number.isFinite(lowY) ||
-      !Number.isFinite(lowZ) ||
-      !Number.isFinite(highX) ||
-      !Number.isFinite(highY) ||
-      !Number.isFinite(highZ)
-    )
-      return false;
-    out[0] = lowX;
-    out[1] = lowY;
-    out[2] = lowZ;
-    out[3] = highX;
-    out[4] = highY;
-    out[5] = highZ;
+      const high = Math.fround(
+        Math.max(hi, lo * minimumSum, lo * maximumSum, hi * minimumSum, hi * maximumSum) + padding,
+      );
+      if (!Number.isFinite(low) || !Number.isFinite(high)) return false;
+      out[axis] = low;
+      out[axis + 3] = high;
+    }
     return true;
   }
 
   /** Static capsule membership belongs to the same fixed Skeleton row as its inverse binds. */
   capsuleCount(slot: number): number | undefined {
-    const inputs = this.live();
-    u32(slot);
-    const binding = find(this.#page, BINDINGS, slot);
-    if (binding?.kind !== 'binding') return undefined;
-    const skeleton = find(this.#page, SKELETONS, inputs.readWord(binding.address + 2));
-    const count = inputs.readWord(binding.address);
-    if (skeleton?.kind !== 'skeleton' || inputs.readWord(skeleton.address) !== count)
-      return undefined;
-    const base = 1 + count * 16;
-    const capsules = inputs.readWord(skeleton.address + base);
+    const inputs = this.liveSlot(slot);
+    if (!this.#resolve(inputs, slot, false)) return undefined;
+    const capsules = inputs.readWord(
+      (this.#resolvedSkeleton as Row).address + 1 + this.#resolvedCount * 16,
+    );
     return capsules === ABSENT ? undefined : capsules;
   }
 
   /** Actual CPU shadow demand only. False, including a composed-matrix overflow, invalidates the caller's whole task output. */
-  capsules(slot: number, out: Float32Array, matrix: Mat4, inverse: Mat4): boolean {
+  capsules(slot: number, out: Float32Array, matrix: Mat4): boolean {
     const inputs = this.live();
     const count = this.capsuleCount(slot);
-    if (count === undefined || !this.available(slot)) return false;
+    if (count === undefined || !this.#resolve(inputs, slot, true)) return false;
     if (out.length < count * 8) throw invalid('enough caller-owned world-capsule output');
-    validateMatrixOutputs(matrix, inverse);
+    if (matrix.length !== 16) throw invalid('one caller-owned Skin capsule matrix');
     disjoint(out, matrix);
-    disjoint(out, inverse);
-    const binding = find(this.#page, BINDINGS, slot) as Row;
-    const skeleton = find(this.#page, SKELETONS, inputs.readWord(binding.address + 2)) as Row;
-    const capsuleBase = skeleton.address + 2 + inputs.readWord(binding.address) * 16;
+    const skeleton = this.#resolvedSkeleton as Row,
+      pose = this.#resolvedPose as Row,
+      joints = this.#resolvedCount,
+      capsuleBase = skeleton.address + 2 + joints * 16;
     for (let index = 0; index < count; index++) {
-      const base = capsuleBase + index * 8;
-      try {
-        this.matrix(slot, inputs.readWord(base), matrix, inverse);
-      } catch (cause) {
-        if (!composedOverflow(cause)) throw cause;
+      const base = capsuleBase + index * 8,
+        joint = inputs.readWord(base),
+        relative = 1 + joint * 16;
+      if (
+        joint >= joints ||
+        !inputs.readMatrixProducts(
+          matrix,
+          0,
+          pose.address + relative,
+          skeleton.address + relative,
+          1,
+        )
+      )
         return false;
-      }
       for (let endpoint = 0; endpoint < 2; endpoint++) {
         // Read scalars from the arena without borrowing its replaceable backing store.
-        const x = inputs.readFloatWord(base + 1 + endpoint * 3);
-        const y = inputs.readFloatWord(base + 2 + endpoint * 3);
-        const z = inputs.readFloatWord(base + 3 + endpoint * 3);
-        const target = index * 8 + endpoint * 4;
+        const x = inputs.readFloatWord(base + 1 + endpoint * 3),
+          y = inputs.readFloatWord(base + 2 + endpoint * 3),
+          z = inputs.readFloatWord(base + 3 + endpoint * 3),
+          target = index * 8 + endpoint * 4;
         for (let lane = 0; lane < 3; lane++)
           out[target + lane] =
             (matrix[lane] as number) * x +
@@ -1515,12 +1427,14 @@ export class SkinInputFrame {
             (matrix[8 + lane] as number) * z +
             (matrix[12 + lane] as number);
       }
-      out[index * 8 + 3] =
-        (inputs.readFloatWord(base + 7) *
-          (Math.hypot(matrix[0] as number, matrix[1] as number, matrix[2] as number) +
-            Math.hypot(matrix[4] as number, matrix[5] as number, matrix[6] as number) +
-            Math.hypot(matrix[8] as number, matrix[9] as number, matrix[10] as number))) /
-        3;
+      let scale = 0;
+      for (let col = 0; col < 12; col += 4)
+        scale += Math.hypot(
+          matrix[col] as number,
+          matrix[col + 1] as number,
+          matrix[col + 2] as number,
+        );
+      out[index * 8 + 3] = (inputs.readFloatWord(base + 7) * scale) / 3;
       out[index * 8 + 7] = 0;
       for (let lane = 0; lane < 8; lane++)
         if (!Number.isFinite(out[index * 8 + lane]))
@@ -1529,108 +1443,61 @@ export class SkinInputFrame {
     return true;
   }
 
-  /** Compose into task-owned storage. False leaves output untouched; a numerical throw invalidates the whole output, including any written prefix. */
-  palette(slot: number, out: Float32Array, matrix: Mat4, inverse: Mat4): boolean {
-    const inputs = this.live();
-    const count = this.jointCount(slot);
-    if (count === undefined || !this.available(slot)) return false;
-    if (out.length < count * 16) throw invalid('enough caller-owned Skin palette output');
-    validateMatrixOutputs(matrix, inverse);
-    disjoint(out, matrix);
-    disjoint(out, inverse);
-    this.compose(inputs, slot, count, out, matrix, inverse);
+  /** Compose into task-owned storage. False leaves it untouched. Numerical overflow invalidates the entire output. */
+  palette(slot: number, out: Float32Array): boolean {
+    const inputs = this.liveSlot(slot);
+    if (!this.#resolve(inputs, slot, true)) return false;
+    if (out.length < this.#resolvedCount * 16)
+      throw invalid('enough caller-owned Skin palette output');
+    if (!this.compose(inputs, out)) throw invalid('finite composed Skin matrices');
     return true;
   }
-  /** Compose a palette whose complete pose the caller already proved available. */
-  private compose(
-    inputs: GpuInputArena,
-    slot: number,
-    count: number,
-    out: Float32Array,
-    matrix: Mat4,
-    inverse: Mat4,
-    offset = 0,
-  ): void {
-    // The complete-pose check precedes all output writes, including joints not used by this mesh.
-    const binding = find(this.#page, BINDINGS, slot) as Row;
-    const skeleton = find(this.#page, SKELETONS, inputs.readWord(binding.address + 2)) as Row;
-    const pose = find(this.#page, POSES, slot) as Row;
-    for (let index = 0; index < count; index++) {
-      inputs.readFloatWords(pose.address + 1 + index * 16, matrix);
-      inputs.readFloatWords(skeleton.address + 1 + index * 16, inverse);
-      mat4.multiply(matrix, matrix, inverse);
-      for (let lane = 0; lane < 16; lane++) {
-        const value = matrix[lane] as number;
-        if (!Number.isFinite(value)) throw invalid('finite composed Skin matrices');
-        out[offset + index * 16 + lane] = value;
-      }
-    }
+
+  private compose(inputs: GpuInputArena, out: Float32Array, offset = 0): boolean {
+    return inputs.readMatrixProducts(
+      out,
+      offset,
+      (this.#resolvedPose as Row).address + 1,
+      (this.#resolvedSkeleton as Row).address + 1,
+      this.#resolvedCount,
+    );
   }
-  /** Actual Direct/uniform demand. Flags match GPU task descriptors: 0 absent,
-   * 1 current with seeded history, 3 current with compatible previous pose.
-   * Caller-owned outputs and scratch are reused; no per-draw views or palettes
-   * are retained. Any current numerical failure invalidates the whole task.
-   */
   palettes(
     slot: number,
     previous: SkinInputFrame | undefined,
     currentOut: Float32Array,
-    /** Omit to place history immediately after the current matrices in the same output. */
     previousOut: Float32Array | undefined,
-    matrix: Mat4,
-    inverse: Mat4,
-    /** The previous frame's palette for this slot, already composed from its exact inputs. */
     previousPalette?: Float32Array,
   ): 0 | 1 | 3 {
-    const inputs = this.live();
-    const count = this.jointCount(slot);
-    if (count === undefined || !this.available(slot)) return 0;
-    const lanes = count * 16;
-    const history = previousOut ?? currentOut;
-    const offset = previousOut === undefined ? lanes : 0;
+    const inputs = this.liveSlot(slot);
+    if (!this.#resolve(inputs, slot, true)) return 0;
+    const lanes = this.#resolvedCount * 16,
+      history = previousOut ?? currentOut,
+      offset = previousOut === undefined ? lanes : 0;
     if (currentOut.length < lanes || history.length < offset + lanes)
       throw invalid('enough caller-owned current and previous Skin palette output');
-    validateMatrixOutputs(matrix, inverse);
-
-    disjoint(currentOut, matrix);
-    disjoint(currentOut, inverse);
-    if (previousOut !== undefined) {
-      disjoint(currentOut, previousOut);
-      disjoint(previousOut, matrix);
-      disjoint(previousOut, inverse);
-    }
-    // The current pose was proved available above; only the previous frame is checked again.
+    if (previousOut !== undefined) disjoint(currentOut, previousOut);
     const compatible = previous !== undefined && this.#historyCompatible(inputs, previous, slot);
-    // Finite source matrices can still overflow when composed. Like GPU
-    // resolution, an overflowing current pose omits only this draw and an
-    // overflowing previous pose seeds all history; lifecycle/admission errors
-    // remain terminal rather than being mistaken for an unavailable pose.
-    try {
-      this.compose(inputs, slot, count, currentOut, matrix, inverse);
-    } catch (cause) {
-      if (!composedOverflow(cause)) throw cause;
-      return 0;
-    }
-    if (compatible && previousPalette !== undefined && previousPalette.length >= count * 16) {
-      history.set(
-        previousPalette.length === count * 16
-          ? previousPalette
-          : previousPalette.subarray(0, count * 16),
-        offset,
-      );
-      return 3;
-    }
+    if (!this.compose(inputs, currentOut)) return 0;
     if (compatible) {
-      try {
-        // A compatible previous frame is live and its pose is available with the same count.
-        previous.compose(previous.live(), slot, count, history, matrix, inverse, offset);
+      const reused =
+        previousPalette !== undefined && previousPalette.length >= lanes
+          ? previousPalette
+          : this.#page === previous.#page && this.inputRevision === previous.inputRevision
+            ? currentOut
+            : undefined;
+      if (reused !== undefined) {
+        copyPalette(reused, history, offset, lanes);
         return 3;
-      } catch (cause) {
-        if (!composedOverflow(cause)) throw cause;
       }
+      const prevInputs = previous.live();
+      if (
+        previous.#resolve(prevInputs, slot, true) &&
+        previous.compose(prevInputs, history, offset)
+      )
+        return 3;
     }
-    if (previousOut === undefined) currentOut.copyWithin(offset, 0, lanes);
-    else for (let lane = 0; lane < lanes; lane++) previousOut[lane] = currentOut[lane] as number;
+    copyPalette(currentOut, history, offset, lanes);
     return 1;
   }
 
@@ -1644,8 +1511,7 @@ export class SkinInputFrame {
   }
 
   historyCompatible(previous: SkinInputFrame, slot: number): boolean {
-    const inputs = this.live();
-    u32(slot);
+    const inputs = this.liveSlot(slot);
     return this.available(slot) && this.#historyCompatible(inputs, previous, slot);
   }
   /** History compatibility once the current pose is known to be available. */

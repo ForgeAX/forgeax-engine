@@ -9,7 +9,7 @@ import {
 import { prepareDisabledBatch } from '@forgeax/engine-ecs/internal';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { ChildOf } from '../components/child-of';
+import { ChildOf } from '../components/children';
 import { captureSceneSourceGuard, type SceneSourceGuard } from './source-guard';
 
 export type SceneRosterFailure =

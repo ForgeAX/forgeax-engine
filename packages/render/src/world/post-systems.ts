@@ -1,5 +1,5 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { defineResource, defineSystem } from '@forgeax/engine-ecs';
+import { defineResource } from '@forgeax/engine-ecs';
 import type { RenderFrameState } from '../record/frame-snapshot';
 import type { RenderSystemInternals } from '../record/render-context';
 import type { CameraSnapshot } from '../render-contract';
@@ -10,6 +10,7 @@ import {
 } from '../render-system-record-attempt';
 import { ViewSubmission, viewAccepted } from './render-views';
 import { RenderCleanup, RenderCommit } from './render-world';
+import { addSimpleSystem } from './view-field';
 import { recordContext } from './view-record-context';
 
 export const RENDER_POST_COMMIT_SYSTEM = 'render-post-commit';
@@ -71,24 +72,19 @@ function discardPostReceipts({ frameState }: PostCandidate): void {
 /** Register the post commit/cleanup systems and their queue on a Render World once. */
 export function registerPostSystems(world: World): void {
   if (world.hasResource(PostSubmissions)) return;
-  const queue: PostSubmissionQueue = { staged: [] };
-  world.insertResource(PostSubmissions, queue);
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  world.insertResource(PostSubmissions, { staged: [] });
+  addSimpleSystem(world, RenderCommit, {
     name: RENDER_POST_COMMIT_SYSTEM,
-    queries: [],
-    // An accepted view that drew its scene adopts the camera's AA, DoF and
-    // bloom; an accepted barrier-only view drops its bloom candidate.
-    fn: (world) => {
-      const queue = world.getResource(PostSubmissions);
+    fn: (w) => {
+      const queue = w.getResource(PostSubmissions);
       let kept = 0;
       for (const candidate of queue.staged) {
         const entity = candidate.entity;
-        if (entity === undefined || !viewAccepted(world, entity)) {
+        if (entity === undefined || !viewAccepted(w, entity)) {
           queue.staged[kept++] = candidate;
           continue;
         }
-        const submission = world.get(entity, ViewSubmission).unwrap();
+        const submission = w.get(entity, ViewSubmission).unwrap();
         commitPostReceipts(candidate);
         const { frameState, internals, camera } = candidate;
         if (!submission.scene) {
@@ -102,15 +98,10 @@ export function registerPostSystems(world: World): void {
       queue.staged.length = kept;
     },
   });
-  world.addSystem(RenderCommit, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderCleanup, {
     name: RENDER_POST_CLEANUP_SYSTEM,
-    queries: [],
-    // A candidate no accepted view committed records the failed submit and
-    // releases its armed bloom resources.
-    fn: (world) => {
-      const queue = world.getResource(PostSubmissions);
+    fn: (w) => {
+      const queue = w.getResource(PostSubmissions);
       for (const candidate of queue.staged) {
         discardPostReceipts(candidate);
         discardUnsubmittedFrame(candidate.frameState, candidate.internals, candidate.camera);
@@ -118,5 +109,4 @@ export function registerPostSystems(world: World): void {
       queue.staged.length = 0;
     },
   });
-  world.addSystem(RenderCleanup, systemToken2).unwrap();
 }

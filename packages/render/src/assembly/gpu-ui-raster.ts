@@ -21,12 +21,20 @@ import type {
 } from '@forgeax/engine-rhi';
 import type { UiGpuDataTexture, UiGpuFrame, UiGpuPass, UiGpuShaders } from '@forgeax/engine-types';
 import { RendererContractFailureError } from '../errors/render';
+import {
+  bgBuf,
+  bglBuf,
+  bglSamp,
+  bglTex,
+  bgSamp,
+  bgView,
+  getOrInit,
+  STAGE_F,
+  STAGE_VF,
+} from './bgl-helpers';
 
-const sampled = (binding: number, sampleType: 'uint' | 'float'): BindGroupLayoutEntry => ({
-  binding,
-  visibility: 3,
-  texture: { sampleType, viewDimension: '2d' },
-});
+const sampled = (binding: number, sampleType: 'uint' | 'float'): BindGroupLayoutEntry =>
+  bglTex(binding, STAGE_VF, sampleType);
 
 /** Matches the pinned sparse-strip shader ABI, shared with real backend tests. */
 const UI_GPU_PIPELINES = {
@@ -34,11 +42,7 @@ const UI_GPU_PIPELINES = {
     stride: 24,
     formats: ['uint32', 'uint32', 'uint32', 'uint32', 'uint32', 'uint32'],
     groups: [
-      [
-        sampled(0, 'uint'),
-        { binding: 1, visibility: 3, buffer: { type: 'uniform', minBindingSize: 32 } },
-        sampled(2, 'float'),
-      ],
+      [sampled(0, 'uint'), bglBuf(1, STAGE_VF, 'uniform', false, 32), sampled(2, 'float')],
       [sampled(0, 'float')],
       [sampled(0, 'uint')],
       [sampled(0, 'float')],
@@ -60,7 +64,7 @@ const UI_GPU_PIPELINES = {
     formats: Array<GPUVertexFormat>(9).fill('uint32'),
     groups: [
       [sampled(0, 'uint')],
-      [sampled(0, 'float'), { binding: 1, visibility: 2, sampler: { type: 'filtering' } }],
+      [sampled(0, 'float'), bglSamp(1, STAGE_F)],
       [sampled(0, 'float')],
     ],
   },
@@ -73,10 +77,6 @@ const UI_GPU_PIPELINES = {
   }
 >;
 
-function value<T>(result: { ok: true; value: T } | { ok: false; error: unknown }): T {
-  if (!result.ok) throw result.error;
-  return result.value;
-}
 function fail(detail: string): never {
   throw new RendererContractFailureError('draw', `UI raster: ${detail}`);
 }
@@ -121,7 +121,7 @@ export async function createGpuUiRaster(options: {
       const contract = UI_GPU_PIPELINES[kind];
       const module = await options.createShaderModule(next, options.shaders[kind]);
       const layouts = contract.groups.map((entries) =>
-        value(next.createBindGroupLayout({ entries })),
+        next.createBindGroupLayout({ entries }).unwrap(),
       );
       let offset = 0;
       const attributes = contract.formats.map((format, shaderLocation) => {
@@ -129,10 +129,10 @@ export async function createGpuUiRaster(options: {
         offset += format === 'uint32x2' ? 8 : 4;
         return attribute;
       });
-      const pipeline = value(
-        next.createRenderPipeline({
+      const pipeline = next
+        .createRenderPipeline({
           label: `ui-raster-${kind}`,
-          layout: value(next.createPipelineLayout({ bindGroupLayouts: layouts })),
+          layout: next.createPipelineLayout({ bindGroupLayouts: layouts }).unwrap(),
           vertex: {
             module,
             entryPoint: 'vs_main',
@@ -164,36 +164,30 @@ export async function createGpuUiRaster(options: {
             ],
           },
           primitive: { topology: 'triangle-strip', cullMode: 'none' },
-        }),
-      );
+        })
+        .unwrap();
       nextPipelines.set(kind, { pipeline, layouts });
     }
     if (disposed) return;
     device = next;
     pipelines = nextPipelines;
-    sampler = value(
-      next.createSampler({
+    sampler = next
+      .createSampler({
         minFilter: 'linear',
         magFilter: 'linear',
         addressModeU: 'clamp-to-edge',
         addressModeV: 'clamp-to-edge',
-      }),
-    );
+      })
+      .unwrap();
   }
 
   function retireTexture(image: Image): void {
     const owner = device;
-    const release = () => {
-      value(owner.destroyTexture(image.texture));
-    };
-    options.retire(owner, release);
+    options.retire(owner, () => owner.destroyTexture(image.texture).unwrap());
   }
   function retireBuffer(buffer: Buffer): void {
     const owner = device;
-    const release = () => {
-      value(owner.destroyBuffer(buffer));
-    };
-    options.retire(owner, release);
+    options.retire(owner, () => owner.destroyBuffer(buffer).unwrap());
   }
   function discardGraph(): void {
     void graph?.retire();
@@ -227,18 +221,18 @@ export async function createGpuUiRaster(options: {
       current = undefined;
     }
     if (current === undefined) {
-      const texture = value(
-        device.createTexture({
+      const texture = device
+        .createTexture({
           label: `ui-${key}`,
           format,
           size: { width, height, depthOrArrayLayers: 1 },
           usage: 0x01 | 0x02 | 0x04 | (renderable ? 0x10 : 0),
           textureBindingViewDimension: '2d',
-        }),
-      );
+        })
+        .unwrap();
       current = {
         texture,
-        view: value(device.createTextureView(texture, { format })),
+        view: device.createTextureView(texture, { format }).unwrap(),
         width,
         height,
         format,
@@ -248,8 +242,8 @@ export async function createGpuUiRaster(options: {
     return current;
   }
   function upload(target: Image, data: Uint8Array): void {
-    value(
-      device.queue.writeTexture(
+    device.queue
+      .writeTexture(
         { texture: target.texture },
         data,
         {
@@ -257,8 +251,8 @@ export async function createGpuUiRaster(options: {
           rowsPerImage: target.height,
         },
         { width: target.width, height: target.height, depthOrArrayLayers: 1 },
-      ),
-    );
+      )
+      .unwrap();
   }
   function integer(n: number, label: string, maximum = 0xffffffff): void {
     if (!Number.isSafeInteger(n) || n < 0 || n > maximum)
@@ -387,13 +381,13 @@ export async function createGpuUiRaster(options: {
     if (instances === undefined || total > instanceCapacity) {
       if (instances !== undefined) retireBuffer(instances);
       instanceCapacity = Math.max(4, total);
-      instances = value(
-        device.createBuffer({
+      instances = device
+        .createBuffer({
           label: 'ui-raster-instances',
           size: instanceCapacity,
           usage: 0x08 | 0x20,
-        }),
-      );
+        })
+        .unwrap();
     }
     const instanceBuffer = instances;
     const packed = new Uint8Array(total);
@@ -402,93 +396,83 @@ export async function createGpuUiRaster(options: {
       packed.set(pass.instances, cursor);
       cursor += pass.instances.byteLength;
     }
-    if (total > 0) value(device.queue.writeBuffer(instanceBuffer, 0, packed));
+    if (total > 0) device.queue.writeBuffer(instanceBuffer, 0, packed).unwrap();
 
     const builder = new RenderGraphBuilder<{ encoder: RhiCommandEncoder }>();
     const views = new Map<string, GraphTextureView>();
-    const importedView = (key: string): GraphTextureView => {
-      let view = views.get(key);
-      if (view !== undefined) return view;
-      const data = textures.get(key);
-      if (data === undefined) return fail(`missing texture ${key}`);
-      const imported = value(
-        builder.importTexture(
-          `ui-${key}`,
-          {
-            format: data.format,
-            size: { width: data.width, height: data.height },
-            usage: 0x01 | 0x02 | 0x04 | (key.startsWith('target:') ? 0x10 : 0),
-          },
-          () => data.texture,
-        ),
-      );
-      view = value(builder.view(imported, { format: data.format }));
-      views.set(key, view);
-      return view;
-    };
-    const vertices = value(
-      builder.importBuffer(
+    const importedView = (key: string): GraphTextureView =>
+      getOrInit(views, key, () => {
+        const data = textures.get(key) ?? fail(`missing texture ${key}`);
+        const imported = builder
+          .importTexture(
+            `ui-${key}`,
+            {
+              format: data.format,
+              size: { width: data.width, height: data.height },
+              usage: 0x01 | 0x02 | 0x04 | (key.startsWith('target:') ? 0x10 : 0),
+            },
+            () => data.texture,
+          )
+          .unwrap();
+        return builder.view(imported, { format: data.format }).unwrap();
+      });
+    const vertices = builder
+      .importBuffer(
         'ui-raster-instances',
         { size: instanceCapacity, usage: 0x28 },
         () => instanceBuffer,
-      ),
-    );
+      )
+      .unwrap();
     for (const id of targets) {
       if (id === 1) continue;
       const view = importedView(`target:${id}`);
-      value(
-        builder.addRasterPass(`ui-clear-target-${id}`, {
+      builder
+        .addRasterPass(`ui-clear-target-${id}`, {
           accesses: [{ resource: view, usage: 'color-attachment' }],
           colorAttachments: [
             { view, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } },
           ],
           encode() {},
-        }),
-      );
+        })
+        .unwrap();
     }
     const configuration = new Map<
       number,
       { buffer: Buffer; resource: ReturnType<typeof builder.importBuffer> }
     >();
-    const config = (target: number) => {
-      let item = configuration.get(target);
-      if (item !== undefined) return item;
-      let buffer = uniforms.get(target);
-      if (buffer === undefined) {
-        buffer = value(
-          device.createBuffer({ label: `ui-config-${target}`, size: 32, usage: 0x08 | 0x40 }),
+    const config = (target: number) =>
+      getOrInit(configuration, target, () => {
+        const buffer = getOrInit(uniforms, target, () =>
+          device
+            .createBuffer({ label: `ui-config-${target}`, size: 32, usage: 0x08 | 0x40 })
+            .unwrap(),
         );
-        uniforms.set(target, buffer);
-      }
-      const output = textures.get(`target:${target}`) ?? fail(`missing target ${target}`);
-      value(
-        device.queue.writeBuffer(
+        const output = textures.get(`target:${target}`) ?? fail(`missing target ${target}`);
+        device.queue
+          .writeBuffer(
+            buffer,
+            0,
+            new Uint32Array([
+              output.width,
+              output.height,
+              4,
+              Math.log2(frame.alphas.width),
+              Math.log2(frame.paints.width),
+              0,
+              0,
+              0,
+            ]),
+          )
+          .unwrap();
+        return {
           buffer,
-          0,
-          new Uint32Array([
-            output.width,
-            output.height,
-            4,
-            Math.log2(frame.alphas.width),
-            Math.log2(frame.paints.width),
-            0,
-            0,
-            0,
-          ]),
-        ),
-      );
-      const retained = buffer;
-      item = {
-        buffer,
-        resource: builder.importBuffer(
-          `ui-config-${target}`,
-          { size: 32, usage: 0x48 },
-          () => retained,
-        ),
-      };
-      configuration.set(target, item);
-      return item;
-    };
+          resource: builder.importBuffer(
+            `ui-config-${target}`,
+            { size: 32, usage: 0x48 },
+            () => buffer,
+          ),
+        };
+      });
     cursor = 0;
     for (const [index, pass] of frame.passes.entries()) {
       const offset = cursor;
@@ -501,12 +485,12 @@ export async function createGpuUiRaster(options: {
       const textureEntry = (binding: number, key: string): BindGroupEntry => {
         reads.add(key);
         const texture = textures.get(key) ?? fail(`missing texture ${key}`);
-        return { binding, resource: { kind: 'textureView', value: texture.view } };
+        return bgView(binding, texture.view);
       };
       const groups: BindGroup[] = [];
       const bind = (entries: BindGroupEntry[]) => {
         const layout = pipeline.layouts[groups.length] ?? fail('missing bind group layout');
-        groups.push(value(device.createBindGroup({ layout, entries })));
+        groups.push(device.createBindGroup({ layout, entries }).unwrap());
       };
       const extra: GraphAccess[] = [];
       switch (pass.kind) {
@@ -514,16 +498,13 @@ export async function createGpuUiRaster(options: {
           const uniform = config(output);
           bind([
             textureEntry(0, 'alphas'),
-            {
-              binding: 1,
-              resource: { kind: 'buffer', value: { buffer: uniform.buffer, size: 32 } },
-            },
+            bgBuf(1, uniform.buffer, undefined, 32),
             textureEntry(2, pass.child === null ? 'dummy' : `target:${pass.child}`),
           ]);
           bind([textureEntry(0, pass.image === null ? 'dummy' : `image:${pass.image}`)]);
           bind([textureEntry(0, 'paints')]);
           bind([textureEntry(0, 'gradients')]);
-          extra.push({ resource: value(uniform.resource), usage: 'uniform-read' });
+          extra.push({ resource: uniform.resource.unwrap(), usage: 'uniform-read' });
           break;
         }
         case 'clear':
@@ -540,20 +521,15 @@ export async function createGpuUiRaster(options: {
           break;
         case 'filter': {
           bind([textureEntry(0, 'filterData')]);
-          bind([
-            textureEntry(0, `target:${pass.source}`),
-            { binding: 1, resource: { kind: 'sampler', value: sampler } },
-          ]);
-          // The planner filters between layer pages; scratch only preserves
-          // the original for shadow composition and is never a filter target.
+          bind([textureEntry(0, `target:${pass.source}`), bgSamp(1, sampler)]);
           bind([textureEntry(0, frame.scratch ? 'target:1' : 'dummy')]);
           break;
         }
       }
       if (reads.has(`target:${output}`)) fail('raster pass has a sampled/attachment alias');
       const view = importedView(`target:${output}`);
-      value(
-        builder.addRasterPass(`ui-raster-${pass.kind}-${index}`, {
+      builder
+        .addRasterPass(`ui-raster-${pass.kind}-${index}`, {
           accesses: [
             ...[...reads].map((key) => ({
               resource: importedView(key),
@@ -572,12 +548,12 @@ export async function createGpuUiRaster(options: {
             encoder.setVertexBuffer(0, instanceBuffer, offset, pass.instances.byteLength);
             encoder.draw(4, pass.instances.byteLength / contract.stride);
           },
-        }),
-      );
+        })
+        .unwrap();
     }
-    graph = value(
-      builder.compile({ device, surfaceSize: { width: frame.width, height: frame.height } }),
-    );
+    graph = builder
+      .compile({ device, surfaceSize: { width: frame.width, height: frame.height } })
+      .unwrap();
     lastFrame = frame;
     pending = true;
   }
@@ -590,7 +566,7 @@ export async function createGpuUiRaster(options: {
     prepare,
     encode(encoder: RhiCommandEncoder): void {
       if (pending && graph !== undefined) {
-        value(graph.execute({ encoder }));
+        graph.execute({ encoder }).unwrap();
         pending = false;
       }
     },

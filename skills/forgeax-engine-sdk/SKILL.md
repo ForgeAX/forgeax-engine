@@ -22,8 +22,10 @@ completed ready frames from Empty, and the single npm lane installs and runs
 Game 3D. Expanded qualification additionally checks the installed diagnostics
 and live and cold JavaScript View paths, the independent source result, and
 both template seeds. Follow the
-[Core validation policy](../../scripts/ci/README.md#core-validation-policy)
+[Core validation policy](../../scripts/ci/README.md)
 for compact admission, full fallback and release boundaries.
+
+If an SDK seed requests Cargo for the Modeling kernel, check the exact Core archive for both files in `packages/modeling-kernel-wasm/dist`. The SDK verifies and restores that native pair independently of the package build receipt.
 
 For a PR seed canceled during `build:engine`, inspect its live stage output.
 The same-head Core compiler admission runs before the unchanged 30-minute seed
@@ -53,7 +55,7 @@ For SDK carrier path failures, compare canonical download and resolver-selected
 Engine roots at the existing containment owner. Qualify aliased parents and
 out-of-download package redirects through the same installer; retain version,
 digest, writable-output and empty-target checks. Follow
-[SDK consumer diagnostics](../../scripts/ci/README.md#sdk-consumers).
+[SDK consumer diagnostics](../../scripts/ci/README.md).
 
 Both SDK transports include editable `source/engine/` with the same release's
 prebuilt package outputs. For a focused Engine change, install source dependencies,
@@ -64,7 +66,7 @@ for binding and the SDK README for the partial rebuild commands.
 Archive and post-consumer integrity stages reread byte counts and SHA-256 through
 the existing bounded file-I/O owner. A canceled integrity tail is unverified;
 retain every artifact and the SQLite-only mutable-store exclusion. See
-[SDK consumer diagnostics](../../scripts/ci/README.md#sdk-consumers).
+[SDK consumer diagnostics](../../scripts/ci/README.md).
 
 The Empty project verifier reads its authored scene through the installed
 SDK's Pack v3 source parser and direct projection. Verify the scene owner's
@@ -86,7 +88,7 @@ name their profile and deferred validation; never label core as full evidence.
 
 If a source consumer with precompiled Rapier unexpectedly requests Rust, compare
 its `SDK_SOURCE_WASM` closure with the complete producer receipt, including the
-3D SIMD glue and declarations. Follow [native artifact admission](../../scripts/ci/README.md#native-rapier-artifact-admission);
+3D SIMD glue and declarations. Follow [native artifact admission](../../scripts/ci/README.md);
 repair missing exported files without bypassing source, inventory or digest checks.
 
 Recover an earlier release with its original version, source SHA, sealed assets,

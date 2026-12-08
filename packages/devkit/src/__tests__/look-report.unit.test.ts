@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { LookRequestError, lookFindings, parseLookRequest, summarizeLook } from '../live-look.js';
+import { hostStartupDocument } from '../host/startup-source.js';
+import {
+  LOOK_HIDDEN_UI_SELECTORS,
+  LookRequestError,
+  lookFindings,
+  parseLookRequest,
+  summarizeLook,
+} from '../live-look.js';
 
 const WIDTH = 64;
 const HEIGHT = 32;
@@ -59,6 +66,15 @@ describe('lookFindings', () => {
 });
 
 describe('parseLookRequest', () => {
+  it('hides every host overlay the startup document mounts over the canvas', () => {
+    // A scene-only capture with the status strip burned in is not scene-only.
+    const page = hostStartupDocument('Game', undefined, undefined, undefined);
+    for (const selector of LOOK_HIDDEN_UI_SELECTORS.filter((id) => id.startsWith('#forgeax-')))
+      expect(page).toContain(`id="${selector.slice(1)}"`);
+    expect(LOOK_HIDDEN_UI_SELECTORS).toContain('#forgeax-status');
+    expect(LOOK_HIDDEN_UI_SELECTORS).toContain('#game-ui');
+  });
+
   it('accepts play-style viewports, dev-camera-style cameras and hideUi', () => {
     expect(
       parseLookRequest({

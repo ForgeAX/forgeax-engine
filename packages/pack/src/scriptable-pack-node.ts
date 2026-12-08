@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { AssetGuid, Result } from '@forgeax/engine-types';
-import { AssetError, err, ImportError, ok } from '@forgeax/engine-types';
+import { AssetError, err, hasErrorGuidance, ImportError, ok } from '@forgeax/engine-types';
 import { PackageId } from './guid.js';
 import {
   type AnyScriptablePackDefinition,
@@ -109,11 +109,7 @@ function hydrateThrownFailure(failure: StructuredFailure, message: string): Erro
   const error = new Error(message);
   if (typeof failure.name === 'string') error.name = failure.name;
   // Other structured throws (AssetGuid.derive's TypeError) keep their fields.
-  if (
-    typeof failure.code === 'string' &&
-    typeof failure.expected === 'string' &&
-    typeof failure.hint === 'string'
-  )
+  if (hasErrorGuidance(failure))
     Object.assign(error, {
       code: failure.code,
       expected: failure.expected,
@@ -127,33 +123,9 @@ function hydrateFailure(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
   const failure = value as StructuredFailure;
   if (failure.code === 'pack-module-not-found') return value;
-  if (
-    failure.name === 'AssetError' &&
-    typeof failure.code === 'string' &&
-    typeof failure.expected === 'string' &&
-    typeof failure.hint === 'string'
-  ) {
-    const args = {
-      code: failure.code as ConstructorParameters<typeof AssetError>[0]['code'],
-      expected: failure.expected,
-      hint: failure.hint,
-    };
-    return failure.detail === undefined
-      ? new AssetError(args)
-      : new AssetError({
-          ...args,
-          detail: failure.detail as NonNullable<
-            ConstructorParameters<typeof AssetError>[0]['detail']
-          >,
-        });
-  }
-  if (
-    failure.name === 'ImportError' &&
-    typeof failure.code === 'string' &&
-    typeof failure.expected === 'string' &&
-    typeof failure.hint === 'string' &&
-    failure.detail !== undefined
-  ) {
+  if (failure.name === 'AssetError' && hasErrorGuidance(failure))
+    return new AssetError(failure as ConstructorParameters<typeof AssetError>[0]);
+  if (failure.name === 'ImportError' && hasErrorGuidance(failure) && failure.detail !== undefined)
     return new ImportError({
       code: failure.code as ConstructorParameters<typeof ImportError>[0]['code'],
       expected: failure.expected,
@@ -161,10 +133,7 @@ function hydrateFailure(value: unknown): unknown {
       detail: failure.detail as ConstructorParameters<typeof ImportError>[0]['detail'],
       ...(typeof failure.actual === 'string' ? { actual: failure.actual } : {}),
     });
-  }
-  if (typeof failure.message === 'string') {
-    return hydrateThrownFailure(failure, failure.message);
-  }
+  if (typeof failure.message === 'string') return hydrateThrownFailure(failure, failure.message);
   return value;
 }
 
@@ -256,18 +225,16 @@ class WorkerScriptablePackExecutor
     const activeDisposal = this.disposal;
     if (activeDisposal !== undefined) {
       await activeDisposal;
-      if (this.disposal !== undefined) {
+      if (this.disposal !== undefined)
         return Promise.reject(new Error('ScriptablePack executor is not leased'));
-      }
     }
     this.released = false;
     if (
       this.preparation !== undefined ||
       this.pendingLoad !== undefined ||
       this.build !== undefined
-    ) {
+    )
       return Promise.reject(new Error('ScriptablePack executor already has an active task'));
-    }
     const loadId = this.nextLoadId;
     this.preparation = this.compileRootReady.then(async (allocated) => {
       if (!allocated.ok) throw allocated.error;
@@ -320,9 +287,7 @@ class WorkerScriptablePackExecutor
   dispose(reason: 'complete' | 'timeout' | 'failure' = 'complete'): Promise<void> {
     if (reason === 'failure') this.forceDispose = true;
     const activeDisposal = this.disposal;
-    if (activeDisposal !== undefined) {
-      return activeDisposal;
-    }
+    if (activeDisposal !== undefined) return activeDisposal;
     this.rejectActive(new Error(`ScriptablePack task disposed during ${reason}`));
     this.disposal = Promise.resolve().then(async () => {
       const allocated = await this.compileRootReady;
@@ -362,12 +327,10 @@ class WorkerScriptablePackExecutor
     reader: AssetReader,
     context?: SerializedScriptablePackBuildContext,
   ): Promise<unknown> {
-    if (this.released || this.disposal !== undefined) {
+    if (this.released || this.disposal !== undefined)
       return Promise.reject(new Error('ScriptablePack executor is not leased'));
-    }
-    if (this.build !== undefined) {
+    if (this.build !== undefined)
       return Promise.reject(new Error('ScriptablePack worker already has an active build'));
-    }
     const id = this.nextBuildId++;
     return new Promise((resolveBuild, rejectBuild) => {
       this.build = { id, reader, resolve: resolveBuild, reject: rejectBuild };
@@ -458,9 +421,8 @@ class DefaultScriptablePackModuleExecutorPool implements ScriptablePackModuleExe
     if (this.disposal !== undefined) throw new Error('ScriptablePack executor pool is closed');
     const executor = this.idle.pop();
     if (executor !== undefined) return Promise.resolve(executor);
-    if (this.executors.size < this.maxWorkers) {
+    if (this.executors.size < this.maxWorkers)
       return Promise.resolve(this.createExecutor(cache?.path));
-    }
     return new Promise((resolveAcquire, rejectAcquire) =>
       this.waiters.push({ resolve: resolveAcquire, reject: rejectAcquire }),
     );
@@ -470,9 +432,8 @@ class DefaultScriptablePackModuleExecutorPool implements ScriptablePackModuleExe
     if (this.disposal !== undefined) return this.disposal;
     const retirements: Promise<void>[] = [];
     this.disposal = Promise.resolve().then(async () => {
-      for (const waiter of this.waiters.splice(0)) {
+      for (const waiter of this.waiters.splice(0))
         waiter.reject(new Error('ScriptablePack executor pool is closed'));
-      }
       this.idle.length = 0;
       const retired = await Promise.allSettled(retirements);
       // Workers are retired before deleting a cache they may still flush.
@@ -627,7 +588,7 @@ export function createLazyScriptablePackDefinition(input: {
       if (
         closure.length !== expected.size ||
         closure.some((entry) => expected.get(entry.path) !== entry.digest)
-      ) {
+      )
         return err({
           code: 'pack-source-revision-conflict',
           expected:
@@ -638,7 +599,6 @@ export function createLazyScriptablePackDefinition(input: {
             reason: 'source closure changed before execution',
           },
         } satisfies PackAuthoringError);
-      }
       const executor = await input.executors.acquire();
       const loaded = await loadScriptablePack(input.sourcePath, {
         executor,
@@ -678,8 +638,8 @@ function scriptablePackLoadFailure(
   phase: 'module-load' | 'build',
   diagnostic: string,
   timeoutMs?: number,
-): PackAuthoringError {
-  return {
+) {
+  return err<PackAuthoringError>({
     code: 'pack-parameter-invalid',
     expected: 'a trusted Pack v2 authoring module with a valid default export',
     hint: 'repair the source module or its build timeout, then inspect the Pack again',
@@ -690,7 +650,7 @@ function scriptablePackLoadFailure(
       diagnostic,
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
     },
-  };
+  });
 }
 
 /** Load a ScriptablePack source contract in an isolated module executor. */
@@ -798,14 +758,12 @@ async function loadScriptablePackFresh(
     ]);
     if (loaded === timeoutSignal) {
       disposeReason = 'timeout';
-      return err(
-        scriptablePackLoadFailure(
-          sourcePath,
-          'timeout',
-          'module-load',
-          `Pack module initialization exceeded ${timeoutMs}ms`,
-          timeoutMs,
-        ),
+      return scriptablePackLoadFailure(
+        sourcePath,
+        'timeout',
+        'module-load',
+        `Pack module initialization exceeded ${timeoutMs}ms`,
+        timeoutMs,
       );
     }
     const loadedDefinition =
@@ -878,14 +836,12 @@ async function loadScriptablePackFresh(
       ): Promise<Awaited<PackBuildResult>> => {
         let buildTimedOut = false;
         let buildTimeout: ReturnType<typeof setTimeout> | undefined;
-        const timeoutResult = err(
-          scriptablePackLoadFailure(
-            sourcePath,
-            'timeout',
-            'build',
-            `ScriptablePack build exceeded ${buildTimeoutMs}ms`,
-            buildTimeoutMs,
-          ),
+        const timeoutResult = scriptablePackLoadFailure(
+          sourcePath,
+          'timeout',
+          'build',
+          `ScriptablePack build exceeded ${buildTimeoutMs}ms`,
+          buildTimeoutMs,
         );
         try {
           const invocation =
@@ -933,13 +889,11 @@ async function loadScriptablePackFresh(
       (error.code === 'pack-module-not-found' || error.code === 'pack-source-mutation-unsupported')
     )
       return err(error as PackAuthoringError);
-    return err(
-      scriptablePackLoadFailure(
-        sourcePath,
-        'module-load',
-        'module-load',
-        error instanceof Error ? error.message : String(error),
-      ),
+    return scriptablePackLoadFailure(
+      sourcePath,
+      'module-load',
+      'module-load',
+      error instanceof Error ? error.message : String(error),
     );
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);

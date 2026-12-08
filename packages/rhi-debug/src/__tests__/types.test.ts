@@ -5,6 +5,7 @@
 // and that Tape / RhiCapsRecorded types compile.
 
 import { describe, expect, expectTypeOf, it } from 'vitest';
+import type { Tape } from '../protocol/types';
 import type {
   RhiCallEvent,
   RhiCallEventBeginRenderPass,
@@ -15,7 +16,6 @@ import type {
   RhiCallEventSetPipeline,
   RhiCallEventWriteBuffer,
   RhiCapsRecorded,
-  Tape,
 } from '../types';
 
 describe('RhiCallEvent — closed union constructibility', () => {
@@ -115,56 +115,66 @@ describe('RhiCallEvent — closed union constructibility', () => {
 describe('Tape — constructibility', () => {
   it('minimal tape compiles', () => {
     const tape: Tape = {
-      formatVersion: 2,
-      rhiCapsRecorded: {
-        canvasFormat: 'bgra8unorm',
-        canvasColorSpace: 'srgb',
-        rgba16floatRenderable: true,
-        rgba32floatRenderable: false,
-        rgba16floatStorage: false,
-        rgba32floatStorage: false,
-        rg11b10ufloatRenderable: false,
-        firstInstanceIndirect: false,
-        float32Filterable: false,
-        textureCompressionBc: true,
-        textureCompressionEtc2: false,
-        textureCompressionAstc: false,
-        storageBuffer: true,
-        timestampQuery: false,
+      header: {
+        formatVersion: 7,
+        blobCount: 0,
+        eventCount: 1,
+        rhiCaps: {
+          canvasFormat: 'bgra8unorm',
+          canvasColorSpace: 'srgb',
+          rgba16floatRenderable: true,
+          rgba32floatRenderable: false,
+          rgba16floatStorage: false,
+          rgba32floatStorage: false,
+          rg11b10ufloatRenderable: false,
+          firstInstanceIndirect: false,
+          float32Filterable: false,
+          textureCompressionBc: true,
+          textureCompressionEtc2: false,
+          textureCompressionAstc: false,
+          storageBuffer: true,
+          timestampQuery: false,
+        },
       },
+      bootstrap: [],
       events: [
         {
           kind: 'frameMark',
           frameIdx: 0,
         },
       ],
-      blobPool: new Map(),
+      blobs: [],
     };
     expectTypeOf(tape).toMatchTypeOf<Tape>();
-    expect(tape.formatVersion).toBe(2);
+    expect(tape.header.formatVersion).toBe(7);
     expect(tape.events).toHaveLength(1);
   });
 
   it('tape with events + blobPool compiles', () => {
     const buf = new ArrayBuffer(16);
     const tape: Tape = {
-      formatVersion: 2,
-      rhiCapsRecorded: {
-        canvasFormat: 'bgra8unorm',
-        canvasColorSpace: 'srgb',
-        rgba16floatRenderable: false,
-        rgba32floatRenderable: false,
-        rgba16floatStorage: false,
-        rgba32floatStorage: false,
-        rg11b10ufloatRenderable: false,
-        firstInstanceIndirect: false,
-        float32Filterable: false,
-        textureCompressionBc: false,
-        textureCompressionEtc2: false,
-        textureCompressionAstc: false,
-        storageBuffer: true,
-        timestampQuery: false,
+      header: {
+        formatVersion: 7,
+        blobCount: 1,
+        eventCount: 3,
+        rhiCaps: {
+          canvasFormat: 'bgra8unorm',
+          canvasColorSpace: 'srgb',
+          rgba16floatRenderable: false,
+          rgba32floatRenderable: false,
+          rgba16floatStorage: false,
+          rgba32floatStorage: false,
+          rg11b10ufloatRenderable: false,
+          firstInstanceIndirect: false,
+          float32Filterable: false,
+          textureCompressionBc: false,
+          textureCompressionEtc2: false,
+          textureCompressionAstc: false,
+          storageBuffer: true,
+          timestampQuery: false,
+        },
       },
+      bootstrap: [],
       events: [
         { kind: 'frameMark', frameIdx: 0 },
         {
@@ -180,10 +190,10 @@ describe('Tape — constructibility', () => {
           size: 16,
         },
       ],
-      blobPool: new Map([['a1b2c3', buf]]),
+      blobs: [{ hash: 'a1b2c3', bytes: new Uint8Array(buf), compression: 'none' }],
     };
-    expect(tape.formatVersion).toBe(2);
-    expect(tape.blobPool.get('a1b2c3')).toBe(buf);
+    expect(tape.header.formatVersion).toBe(7);
+    expect(tape.blobs[0]?.bytes.buffer).toBe(buf);
   });
 });
 

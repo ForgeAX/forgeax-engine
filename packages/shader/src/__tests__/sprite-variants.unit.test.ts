@@ -62,7 +62,6 @@ describe('w6 (b) -- pbr / unlit / sprite-adjacent shaders DO NOT pick up PER_INS
   const NON_SPRITE_SHADERS = [
     'common.wgsl',
     'default-standard-pbr.wgsl',
-    'default-standard-pbr-skin.wgsl',
     'unlit.wgsl',
     'shadow_caster.wgsl',
     'msdf-text.wgsl',
@@ -191,7 +190,7 @@ describe('w6 (d) -- MAX_UNIFORM_INSTANCES=128 stays unchanged under the new axis
 });
 
 describe('HDR/display fragment contract', () => {
-  for (const file of ['sprite.wgsl', 'sprite-lit.wgsl'] as const) {
+  for (const file of ['sprite.wgsl'] as const) {
     it(`${file} keeps LDR OETF in fs_main and HDR output linear`, () => {
       const src = stripComments(readWgsl(file));
       const ldrStart = src.indexOf('fn fs_main(');

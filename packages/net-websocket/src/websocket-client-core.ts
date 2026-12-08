@@ -2,15 +2,70 @@ import {
   EndpointError,
   type EndpointEvent,
   type NetEndpoint,
+  type NetEndpointConnector,
   type PeerId,
 } from '@forgeax/engine-net';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { alreadyClosed, connectionClosed, connectionFailed, normalizeCause } from './errors';
 import {
   BoundedEventQueue,
   DEFAULT_MAX_QUEUED_BYTES,
   DEFAULT_MAX_QUEUED_EVENTS,
 } from './event-queue';
+
+export const normalizeCause = (cause: unknown): string =>
+  cause instanceof Error
+    ? cause.message
+    : typeof cause === 'string'
+      ? cause
+      : 'WebSocket operation failed without a platform error message.';
+
+export const connectionFailed = (address: string, cause: unknown): Result<never, EndpointError> =>
+  err(
+    new EndpointError({
+      code: 'connection-failed',
+      detail: { address, cause: normalizeCause(cause) },
+    }),
+  );
+
+export const alreadyClosed = (
+  cause = 'The WebSocket endpoint is closed.',
+): Result<never, EndpointError> =>
+  err(new EndpointError({ code: 'already-closed', detail: { cause } }));
+
+export const connectionClosed = (peerId: PeerId): Result<never, EndpointError> =>
+  err(new EndpointError({ code: 'connection-closed', detail: { peerId } }));
+
+export const peerNotFound = (peerId: PeerId): Result<never, EndpointError> =>
+  err(new EndpointError({ code: 'peer-not-found', detail: { peerId } }));
+
+export const sendFailed = (peerId: PeerId, cause: unknown): Result<never, EndpointError> =>
+  err(new EndpointError({ code: 'send-failed', detail: { peerId, cause: normalizeCause(cause) } }));
+
+export type ConnectWebSocketClientEndpointOptions = Pick<
+  WebSocketClientCoreOptions,
+  'maxQueuedEvents'
+>;
+
+export function createWebSocketConnectorAdapter(
+  runtime: {
+    readonly WebSocket: WebSocketConstructor;
+    readonly toBytes: WebSocketClientCoreOptions['toBytes'];
+  },
+  url: string,
+  options: ConnectWebSocketClientEndpointOptions = {},
+): NetEndpointConnector {
+  let nextPeerId = 1;
+  return {
+    connect: (signal) =>
+      createWebSocketClientEndpoint(runtime.WebSocket, {
+        ...options,
+        url,
+        peerId: nextPeerId++ as PeerId,
+        signal,
+        toBytes: runtime.toBytes,
+      }),
+  };
+}
 
 export interface WebSocketLike {
   readonly CONNECTING: number;
@@ -72,7 +127,7 @@ export function createWebSocketClientEndpoint(
       return;
     }
 
-    const terminalEvents: EndpointEvent[] = [];
+    let terminalEvent: EndpointEvent | undefined;
     let state: ClientState = 'connecting';
     const closed = (): boolean => state !== 'connecting' && state !== 'open';
     let messageTail = Promise.resolve();
@@ -121,7 +176,7 @@ export function createWebSocketClientEndpoint(
       if (closed()) return;
       state = terminal;
       queue.close(reason);
-      terminalEvents.push({ kind: 'peer-disconnected', peerId: clientPeerId });
+      terminalEvent = { kind: 'peer-disconnected', peerId: clientPeerId };
       releaseSocket();
     };
 
@@ -133,17 +188,18 @@ export function createWebSocketClientEndpoint(
     }
 
     const endpoint: NetEndpoint = {
-      poll: () => [...queue.drain(), ...terminalEvents.splice(0)],
+      poll: () => {
+        const events = queue.drain();
+        if (terminalEvent !== undefined) {
+          events.push(terminalEvent);
+          terminalEvent = undefined;
+        }
+        return events;
+      },
       send: (peerId, data) => {
         if (closed())
           return state === 'locally-closed' ? alreadyClosed() : connectionClosed(peerId);
-        if (peerId !== clientPeerId)
-          return err(
-            new EndpointError({
-              code: 'peer-not-found',
-              detail: { peerId },
-            }),
-          );
+        if (peerId !== clientPeerId) return peerNotFound(peerId);
         if (socket.readyState !== socket.OPEN) return connectionClosed(peerId);
         try {
           if ((socket.bufferedAmount ?? 0) + data.byteLength > DEFAULT_MAX_QUEUED_BYTES)
@@ -151,22 +207,11 @@ export function createWebSocketClientEndpoint(
           socket.send(data);
           return ok(undefined);
         } catch (cause) {
-          return err(
-            new EndpointError({
-              code: 'send-failed',
-              detail: { peerId, cause: normalizeCause(cause) },
-            }),
-          );
+          return sendFailed(peerId, cause);
         }
       },
       disconnect: (peerId) => {
-        if (peerId !== clientPeerId)
-          return err(
-            new EndpointError({
-              code: 'peer-not-found',
-              detail: { peerId },
-            }),
-          );
+        if (peerId !== clientPeerId) return peerNotFound(peerId);
         if (closed()) return connectionClosed(peerId);
         disconnect('Peer disconnect requested.');
         return ok(undefined);

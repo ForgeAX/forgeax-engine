@@ -6,17 +6,22 @@ export const TAPE_MAGIC = 'RHITAPE' as const;
 export type RhiCallEvent = LegacyRhiCallEvent;
 export type EventKind = RhiCallEvent['kind'];
 export type TapeBlobCompression = 'none' | 'gzip';
-export type ResourceKind =
-  | 'buffer'
-  | 'texture'
-  | 'query-set'
-  | 'acceleration-structure'
-  | 'texture-view'
-  | 'sampler'
-  | 'shader-module'
-  | 'pipeline'
-  | 'binding'
-  | 'encoder';
+const resourceKinds = [
+  'buffer',
+  'texture',
+  'query-set',
+  'acceleration-structure',
+  'texture-view',
+  'sampler',
+  'shader-module',
+  'pipeline',
+  'binding',
+  'encoder',
+] as const;
+export type ResourceKind = (typeof resourceKinds)[number];
+export function isResourceKind(value: string): value is ResourceKind {
+  return (resourceKinds as readonly string[]).includes(value);
+}
 
 export interface RhiCapsRecorded {
   readonly [key: string]: boolean | number | string | null;

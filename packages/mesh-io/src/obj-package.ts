@@ -3,9 +3,8 @@ import { toMaterialAsset } from '@forgeax/engine-gltf';
 import { type AssetError, type MaterialAsset, ok, type Result } from '@forgeax/engine-types';
 import { Color, SRGBColorSpace } from 'three';
 import { MTLLoader } from 'three/addons/loaders/MTLLoader.js';
-import { formatFailure } from './errors';
-import type { ImportedMesh } from './geometry';
-import { parseObj } from './parse';
+import { formatFailure, type ImportedMesh } from './geometry';
+import { parseObj } from './svg';
 
 export interface ObjTextureSource {
   readonly sourceKey: string;

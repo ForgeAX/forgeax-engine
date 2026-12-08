@@ -1,12 +1,135 @@
 import DOMException from 'core-js-pure/actual/dom-exception/index.js';
 import clone from 'core-js-pure/actual/structured-clone.js';
-import { Event, EventTarget } from 'event-target-shim';
+import {
+  Event,
+  EventTarget,
+  getEventAttributeValue,
+  setEventAttributeValue,
+} from 'event-target-shim';
+
+interface SignalState {
+  aborted: boolean;
+  reason: unknown;
+  readonly dependents: Set<WeakRef<RealmAbortSignal>>;
+  sources?: WeakRef<RealmAbortSignal>[];
+}
+const abortSignals = new WeakMap<RealmAbortSignal, SignalState>();
+const abortConstruction = Symbol('AbortSignal constructor');
+
+function signalState(signal: RealmAbortSignal): SignalState {
+  const value = abortSignals.get(signal);
+  if (!value) throw new TypeError('Expected an AbortSignal');
+  return value;
+}
+
+function abortSignal(signal: RealmAbortSignal, reason: unknown): void {
+  if (signalState(signal).aborted) return;
+  const pending: RealmAbortSignal[] = [];
+  const mark = (current: RealmAbortSignal) => {
+    const s = signalState(current);
+    if (s.aborted) return;
+    s.aborted = true;
+    s.reason = reason;
+    pending.push(current);
+    for (const ref of s.dependents) {
+      const dependent = ref.deref();
+      if (dependent) mark(dependent);
+    }
+    s.dependents.clear();
+  };
+  mark(signal);
+  for (const current of pending) current.dispatchEvent(new Event('abort'));
+}
+
+const defaultAbortReason = () => new DOMException('The operation was aborted.', 'AbortError');
+
+export class RealmAbortSignal extends EventTarget {
+  readonly [Symbol.toStringTag] = 'AbortSignal';
+  constructor(token?: symbol) {
+    super();
+    if (token !== abortConstruction) throw new TypeError('Illegal constructor');
+    abortSignals.set(this, { aborted: false, reason: undefined, dependents: new Set() });
+  }
+  get aborted(): boolean {
+    return signalState(this).aborted;
+  }
+  get reason(): unknown {
+    return signalState(this).reason;
+  }
+  get onabort(): ((event: globalThis.Event) => void) | null {
+    return getEventAttributeValue(this, 'abort');
+  }
+  set onabort(callback: ((event: globalThis.Event) => void) | null) {
+    setEventAttributeValue(this, 'abort', callback);
+  }
+  throwIfAborted(): void {
+    if (this.aborted) throw this.reason;
+  }
+  static abort(reason: unknown = defaultAbortReason()): RealmAbortSignal {
+    const signal = new RealmAbortSignal(abortConstruction);
+    abortSignal(signal, reason);
+    return signal;
+  }
+  static any(sources: Iterable<RealmAbortSignal>): RealmAbortSignal {
+    const inputs = [...sources];
+    for (const input of inputs) signalState(input);
+    const first = inputs.find((input) => input.aborted);
+    if (first) return RealmAbortSignal.abort(first.reason);
+    const signal = new RealmAbortSignal(abortConstruction);
+    const original = new Set<RealmAbortSignal>();
+    for (const input of inputs) {
+      const src = signalState(input).sources;
+      if (!src) original.add(input);
+      else
+        for (const ref of src) {
+          const resolved = ref.deref();
+          if (resolved) original.add(resolved);
+        }
+    }
+    signalState(signal).sources = [...original].map((source) => new WeakRef(source));
+    for (const input of original) {
+      const dependents = signalState(input).dependents;
+      for (const ref of dependents) if (!ref.deref()) dependents.delete(ref);
+      dependents.add(new WeakRef(signal));
+    }
+    return signal;
+  }
+  static timeout(milliseconds: number): RealmAbortSignal {
+    const duration = Number(milliseconds);
+    if (!Number.isFinite(duration) || duration < 0 || duration > Number.MAX_SAFE_INTEGER)
+      throw new TypeError('Timeout must be a finite unsigned millisecond duration');
+    const signal = new RealmAbortSignal(abortConstruction);
+    let remaining = Math.trunc(duration);
+    const schedule = () => {
+      const delay = Math.min(remaining, 2_147_483_647);
+      remaining -= delay;
+      setTimeout(() => {
+        if (remaining > 0) schedule();
+        else abortSignal(signal, new DOMException('The operation timed out.', 'TimeoutError'));
+      }, delay);
+    };
+    schedule();
+    return signal;
+  }
+}
+
+export class RealmAbortController {
+  readonly [Symbol.toStringTag] = 'AbortController';
+  readonly #signal = new RealmAbortSignal(abortConstruction);
+  get signal(): RealmAbortSignal {
+    return this.#signal;
+  }
+  abort(reason: unknown = defaultAbortReason()): void {
+    abortSignal(this.#signal, reason);
+  }
+}
 
 const EventBase: typeof globalThis.Event = globalThis.Event ?? Event;
 const EventTargetBase: typeof globalThis.EventTarget = globalThis.EventTarget ?? EventTarget;
 
 /** Standard same-realm event shape; no remote origin or transferred ports are invented. */
 export class RealmMessageEvent<T = unknown> extends EventBase {
+  readonly [Symbol.toStringTag] = 'MessageEvent';
   readonly data: T;
   readonly origin: string;
   readonly lastEventId: string;
@@ -31,9 +154,6 @@ export class RealmMessageEvent<T = unknown> extends EventBase {
     this.lastEventId = init.lastEventId ?? '';
     this.source = init.source ?? null;
     this.ports = Object.freeze([...(init.ports ?? [])]);
-  }
-  get [Symbol.toStringTag](): string {
-    return 'MessageEvent';
   }
 }
 interface PortState {

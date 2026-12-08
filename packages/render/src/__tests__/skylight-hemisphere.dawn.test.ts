@@ -18,6 +18,8 @@ const imports = Object.fromEntries(
     'cloud/geometry',
     'cloud/shadow',
     'brdf',
+    'material/physical/anisotropy',
+    'material/physical/sheen',
     'ibl-sampling',
     'ibl-pmrem',
     'ibl-shared',
@@ -59,7 +61,7 @@ fn ambient(normal: vec3<f32>) -> vec3<f32> {
     vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(0.0),
     parameters.ground);
   let irradiance = sampleStandardDiffuseIrradiance(sky, normal, vec3<f32>(0.0), skySh);
-  let result = evaluateStandardEnvironment(vec3<f32>(0.0), normal, normal, vec3<f32>(1.0),
+  let result = evaluateStandardEnvironment(vec3<f32>(0.0), normal, normal, normal, vec3<f32>(1.0),
     vec3<f32>(0.0), 0.0, 1.0, vec3<f32>(0.04), vec4<f32>(0.04, 0.04, 0.04, 1.0), vec3<f32>(1.0),
     sky, sky.ambientIrradiance.xyz, irradiance, prefilter, sampleState);
   return result.diffuse;
@@ -101,7 +103,7 @@ it('Skylight groundColor lerps the diffuse tint by normal.y and is off by defaul
     size: 32,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const view = device.createBuffer({ size: 1392, usage: GPUBufferUsage.UNIFORM });
+  const view = device.createBuffer({ size: 1408, usage: GPUBufferUsage.UNIFORM });
   const skySh = device.createBuffer({
     size: 112,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,

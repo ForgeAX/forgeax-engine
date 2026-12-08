@@ -1,16 +1,18 @@
-import type { BindGroup, BindGroupEntry, BindGroupLayout, Buffer } from '@forgeax/engine-rhi';
+import type {
+  BindGroup,
+  BindGroupEntry,
+  BindGroupLayout,
+  Buffer,
+  Sampler,
+  TextureView,
+} from '@forgeax/engine-rhi';
 import { err, ok } from '@forgeax/engine-rhi';
-import { STANDARD_DIRECT_DFG_LUT_BINDING } from '@forgeax/engine-shader';
-import type { AssetHandle } from '@forgeax/engine-types';
-import {
-  derive,
-  type MaterialAsset,
-  materialValuesToLinearRuntime,
-  type SamplerAsset,
-} from '@forgeax/engine-types';
+import type { Asset, AssetHandle, MaterialAsset } from '@forgeax/engine-types';
+import { derive, materialValuesToLinearRuntime } from '@forgeax/engine-types';
+import { bgBuf, bgSamp, bgView } from '../assembly/bgl-helpers';
 import { transmissionBackdropAvailable } from '../assembly/device-feature-admission';
 import { meshSsboBufferBinding } from '../assembly/mesh-ssbo-grow';
-import { getOrCreateDirectDfgLut, materialUsesDirectDfgLut } from '../device/direct-dfg-lut';
+import { materialUsesDirectDfgLut } from '../device/direct-dfg-lut';
 import type { ResidencyLease } from '../device/residency-lifetime';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from '../gpu-usage';
 import type { SkylightBindGroupResources } from '../ibl/skylight-bind-group';
@@ -41,8 +43,11 @@ import {
   resolveRuntimeAssetReference,
 } from '../render-system-extract';
 import { recordContext } from '../world/view-record-context';
+import { unwrapRhi } from './helpers';
 import {
+  appendStandardMaterialExtras,
   defaultViewForUserRegionField,
+  residentSampler,
   residentTextureView,
   writePreparedMaterialUbo,
 } from './main-pass-material';
@@ -100,24 +105,21 @@ export type PreparedMaterialBindingsScope = PreparedMaterialBindingRow[];
 function samePayload(left: Uint8Array | undefined, right: Uint8Array | undefined): boolean {
   if (left === undefined || right === undefined) return left === right;
   if (left.byteLength !== right.byteLength) return false;
-  for (let index = 0; index < left.byteLength; index++)
-    if (left[index] !== right[index]) return false;
+  for (let i = 0; i < left.byteLength; i++) if (left[i] !== right[i]) return false;
   return true;
 }
 
 function sameBindingEntry(left: MaterialBindingEntry, right: MaterialBindingEntry): boolean {
   if (typeof left === 'number' || typeof right === 'number') return left === right;
   if (left.binding !== right.binding || left.resource.kind !== right.resource.kind) return false;
-  const resource = left.resource;
-  const other = right.resource;
-  if (resource.kind === 'buffer')
+  if (left.resource.kind === 'buffer')
     return (
-      other.kind === 'buffer' &&
-      resource.value.buffer === other.value.buffer &&
-      resource.value.offset === other.value.offset &&
-      resource.value.size === other.value.size
+      right.resource.kind === 'buffer' &&
+      left.resource.value.buffer === right.resource.value.buffer &&
+      left.resource.value.offset === right.resource.value.offset &&
+      left.resource.value.size === right.resource.value.size
     );
-  return resource.value === other.value;
+  return left.resource.value === right.resource.value;
 }
 
 function acquireMaterialBinding(
@@ -151,6 +153,8 @@ function retireMaterialBinding(
   return row.buffer === undefined ? ok(undefined) : row.device.destroyBuffer(row.buffer);
 }
 
+const EMPTY_BIND_GROUP_SET: ReadonlySet<BindGroup> = new Set();
+
 /** The accepted Feature plan owns one row while submitted resolvers retain their own references. */
 export function adoptPreparedMaterialBindings(
   scope: PreparedMaterialBindingsScope,
@@ -158,33 +162,279 @@ export function adoptPreparedMaterialBindings(
 ): void {
   for (const row of [...scope]) {
     row.current = handles.has(row.handle);
-    const retired = retireMaterialBinding(scope, row);
-    if (!retired.ok) throw retired.error;
+    unwrapRhi(retireMaterialBinding(scope, row));
   }
 }
 
 export function clearPreparedMaterialBindings(scope: PreparedMaterialBindingsScope): void {
-  for (const row of [...scope]) {
-    row.current = false;
-    const retired = retireMaterialBinding(scope, row);
-    if (!retired.ok) throw retired.error;
-  }
+  adoptPreparedMaterialBindings(scope, EMPTY_BIND_GROUP_SET);
 }
 
 function preparedHandle<Brand extends string>(
   world: RenderResourceScope,
   reference: unknown,
-  brand: Brand,
+  ...brands: readonly Brand[]
 ): AssetHandle<Brand> | undefined {
   if (typeof reference === 'number')
     return reference === 0 ? undefined : (reference as AssetHandle<Brand>);
   const guid = assetReferenceText(reference);
   if (guid === undefined) return undefined;
-  return resolveRuntimeAssetReference(world, guid, brand);
+  for (const brand of brands) {
+    const resolved = resolveRuntimeAssetReference(world, guid, brand);
+    if (resolved !== undefined) return resolved;
+  }
+  return undefined;
 }
 
 function unavailablePreparedMaterial(reason: string, materialHandle: number) {
   return err(new Error(`prepared material ${reason} (handle=${String(materialHandle)})`));
+}
+
+type PreparedPipelineState = NonNullable<
+  ReturnType<ReturnType<typeof recordContext<RenderSystemInternals>>['getPipelineState']>
+>;
+
+class PreparedMaterialAssembler {
+  readonly device: RenderSystemInternals['device'];
+  readonly generation: number;
+  readonly schema: ReturnType<typeof materialParametersToParamSchema>;
+  readonly values: Readonly<Record<string, unknown>>;
+  readonly fields: readonly string[];
+  readonly lit: boolean;
+  readonly userRegion: ReturnType<typeof buildPbrMaterialUserRegionEntries>;
+  readonly payload: Uint8Array | undefined;
+  readonly textureHandles = new Set<AssetHandle<'texture' | 'gpu-texture'>>();
+
+  constructor(
+    readonly runtime: RenderSystemInternals,
+    readonly pipelineState: PreparedPipelineState,
+    readonly world: RenderResourceScope,
+    readonly sourceWorld: RenderResourceScope,
+    readonly sourceAssets: MaterialSourceSnapshot | undefined,
+    readonly material: MaterialAsset,
+    readonly shaderId: string,
+    readonly handle: number,
+    readonly layout: BindGroupLayout,
+    readonly skylight: SkylightBindGroupResources | undefined,
+    readonly scope: PreparedMaterialBindingsScope | undefined,
+  ) {
+    this.device = runtime.device;
+    this.generation = recordContext(runtime).deviceScope?.generation ?? 0;
+    const declared = runtime.getParamSchema?.(shaderId);
+    const schema = declared ?? materialParametersToParamSchema(material.parameters ?? [], shaderId);
+    const values = materialValuesToLinearRuntime(
+      material.values,
+      declared === undefined ? schema : [...schema, ...(material.parameters ?? [])],
+      material.colorSpace,
+    );
+    const derived = derive(schema);
+    this.schema = schema;
+    this.values = values;
+    this.fields = [...derived.textureFieldNames];
+    this.lit = materialUsesLitSceneInputs(runtime.shaderRegistry, shaderId);
+    const emptyLit = schema.length === 0 && this.lit;
+    this.userRegion = emptyLit ? [] : buildPbrMaterialUserRegionEntries(schema, [], [], this.lit);
+    if (!emptyLit) {
+      this.payload = new Uint8Array(Math.max(16, derived.uboLayout.totalBytes));
+      writePreparedMaterialUbo(
+        this.payload,
+        schema,
+        values as Readonly<Record<string, number | readonly number[]>>,
+      );
+    }
+  }
+
+  private resolveTextures(): Array<{ sampler: Sampler; view: TextureView }> {
+    const { runtime, pipelineState, world, material, shaderId, schema, values } = this;
+    const textureMask = materialStandardTextureMask(material.parameters, shaderId, values);
+    return this.fields.map((slot) => {
+      const field = isStandardPbrMaterialShader(shaderId)
+        ? standardInputField(slot, textureMask, values.displacementMode)
+        : slot;
+      const value = values[field];
+      const texVal = materialTextureValue(value);
+      const sHandle =
+        texVal?.sampler === undefined
+          ? undefined
+          : preparedHandle(world, texVal.sampler, 'sampler');
+      const sampler =
+        (sHandle === undefined
+          ? undefined
+          : residentSampler(world, runtime.gpuStore, runtime, sHandle, false)) ??
+        pipelineState.defaultSampler;
+      let view = defaultViewForUserRegionField(field, pipelineState, schema);
+      const tex = preparedHandle(world, materialTextureRef(value), 'texture', 'gpu-texture');
+      if (tex !== undefined) {
+        view = residentTextureView(world, runtime.gpuStore, runtime, tex) ?? view;
+        this.textureHandles.add(tex);
+      }
+      return { sampler, view };
+    });
+  }
+
+  private buildUserEntries(textures: readonly { sampler: Sampler; view: TextureView }[]) {
+    const entries: BindGroupEntry[] = [];
+    let ti = 0;
+    for (let i = 0; i < this.userRegion.length; i++) {
+      const expected = this.userRegion[i];
+      if (expected?.buffer?.type === 'uniform' && this.payload !== undefined)
+        entries.push(
+          bgBuf(expected.binding, MATERIAL_UBO_PLACEHOLDER, undefined, this.payload.byteLength),
+        );
+      else if (
+        expected?.sampler?.type === 'filtering' &&
+        this.userRegion[i + 1]?.texture !== undefined &&
+        textures[ti] !== undefined
+      )
+        entries.push(bgSamp(expected.binding, (textures[ti] as { sampler: Sampler }).sampler));
+      else if (expected?.texture !== undefined && textures[ti] !== undefined)
+        entries.push(bgView(expected.binding, (textures[ti++] as { view: TextureView }).view));
+      else return err(new Error('prepared material schema contains unsupported binding kinds'));
+    }
+    return ok(entries);
+  }
+
+  private buildEntries() {
+    const userRes = this.buildUserEntries(this.resolveTextures());
+    if (!userRes.ok) return userRes;
+    const { runtime, pipelineState, shaderId, schema, fields, layout } = this;
+    const fallback = pipelineState.skylightFallback;
+    if (fallback === null)
+      return err(new Error('prepared material skylight fallback is unavailable'));
+    const sky = this.skylight ?? skylightBindGroupResources(fallback);
+    let complete: MaterialBindingEntry[];
+    if (this.lit) {
+      complete = assembleLitMaterialEntries(
+        userRes.value,
+        sky,
+        derive(schema).userRegionBindingEnd,
+      );
+    } else {
+      const bindings = sharedMaterialBindingDeclarations(runtime.shaderRegistry, shaderId);
+      const transmission =
+        transmissionBackdropAvailable(this.device.limits.maxSampledTexturesPerShaderStage) ||
+        programDeclaresTransmissionBackdrop(bindings, 1 + fields.length * 2);
+      const omitted = omittedStandardMaterialBindings(
+        fields,
+        transmission,
+        isStandardPbrMaterialShader(shaderId),
+        isCanonicalStandardPbrMaterialShader(shaderId),
+        bindings,
+      );
+      const standard = assembleMaterialWithSkylightEntries(
+        userRes.value,
+        sky,
+        transmission ? undefined : null,
+      );
+      complete =
+        layout === pipelineState.materialBindGroupLayout
+          ? standard
+          : standard.filter((e) => !omitted.has(e.binding));
+    }
+    complete = complete.map((e) =>
+      typeof e !== 'number' &&
+      e.resource.kind === 'buffer' &&
+      e.resource.value.buffer === MATERIAL_UBO_PLACEHOLDER
+        ? e.binding
+        : e,
+    );
+    if (!this.lit) {
+      const extraErr = appendStandardMaterialExtras(
+        complete,
+        runtime,
+        shaderId,
+        materialUsesDirectDfgLut(schema),
+        this.device.caps.storageBuffer
+          ? meshSsboBufferBinding(pipelineState.meshStorageBuffer, 0).buffer
+          : undefined,
+      );
+      if (extraErr !== undefined) return extraErr;
+    }
+    return ok(projectMaterialLayoutEntries(layout, complete));
+  }
+
+  run() {
+    const built = this.buildEntries();
+    if (!built.ok) return built;
+    const entries = built.value;
+    const { device, generation, world, layout, payload, scope } = this;
+    const previous = scope?.find(
+      (row) =>
+        row.device === device &&
+        row.generation === generation &&
+        row.world === world &&
+        row.layout === layout &&
+        samePayload(row.payload, payload) &&
+        row.entries.length === entries.length &&
+        row.entries.every(
+          (e, i) =>
+            entries[i] !== undefined && sameBindingEntry(e, entries[i] as MaterialBindingEntry),
+        ),
+    );
+    if (previous !== undefined && scope !== undefined)
+      return ok(acquireMaterialBinding(scope, previous));
+    let buffer: Buffer | undefined;
+    if (payload !== undefined) {
+      const created = device.createBuffer({
+        label: `prepared-material:${this.handle}`,
+        size: payload.byteLength,
+        usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+      });
+      if (!created.ok) return created;
+      buffer = created.value;
+      const written = device.queue.writeBuffer(buffer, 0, payload);
+      if (!written.ok) {
+        device.destroyBuffer(buffer);
+        return written;
+      }
+    }
+    const actualEntries = entries.flatMap((entry) =>
+      typeof entry !== 'number'
+        ? [entry]
+        : buffer !== undefined
+          ? [bgBuf(entry, buffer, undefined, payload?.byteLength)]
+          : [],
+    );
+    const group = device.createBindGroup({ layout, entries: actualEntries });
+    if (!group.ok) {
+      if (buffer !== undefined) device.destroyBuffer(buffer);
+      return group;
+    }
+    if (scope === undefined)
+      return buffer === undefined
+        ? group
+        : ok({
+            handle: group.value,
+            dynamicOffsets: [0],
+            release: () => device.destroyBuffer(buffer),
+          });
+    const { sourceWorld, sourceAssets, runtime } = this;
+    const row: PreparedMaterialBindingRow = {
+      device,
+      generation,
+      world,
+      sourceWorld,
+      sourceAssets,
+      scopeLease:
+        sourceAssets === undefined ? undefined : runtime.gpuStore.retainMaterialScope(world),
+      textures:
+        sourceAssets === undefined
+          ? []
+          : [...this.textureHandles].flatMap((h) => {
+              const lease = runtime.gpuStore.retainTextureResidency(h, world);
+              return lease === undefined ? [] : [lease];
+            }),
+      layout,
+      payload,
+      entries,
+      handle: group.value,
+      buffer,
+      references: 0,
+      current: false,
+    };
+    scope.push(row);
+    return ok(acquireMaterialBinding(scope, row));
+  }
 }
 
 export function preparedMaterialBindings(
@@ -197,18 +447,12 @@ export function preparedMaterialBindings(
   scope?: PreparedMaterialBindingsScope,
   revision?: number,
   sourceAssets?: MaterialSourceSnapshot,
-  resolveVersion?: (
-    handle: number,
-    revision: number,
-  ) => import('@forgeax/engine-types').Asset | undefined,
+  resolveVersion?: (handle: number, revision: number) => Asset | undefined,
 ) {
-  const device = runtime.device;
-  const generation = recordContext(runtime).deviceScope?.generation ?? 0;
-  const sourceWorld = sourceScope;
   const world =
-    sourceWorld === undefined
+    sourceScope === undefined
       ? undefined
-      : materialSourceScope(sourceWorld, sourceAssets, resolveVersion);
+      : materialSourceScope(sourceScope, sourceAssets, resolveVersion);
   const pipelineState = recordContext(runtime).getPipelineState();
   if (world === undefined) return unavailablePreparedMaterial('source-world-unavailable', handle);
   if (!Number.isSafeInteger(handle) || handle <= 0)
@@ -218,317 +462,24 @@ export function preparedMaterialBindings(
   const resolved = world.resolveAsset<MaterialAsset>(handle, revision);
   if (!resolved.ok) return resolved;
   const material = resolved.value;
-  const kind = material.kind;
-  if (kind !== 'material') {
-    const label = typeof kind === 'string' ? (kind as string).slice(0, 24) : typeof kind;
+  if (material.kind !== 'material') {
+    const label =
+      typeof material.kind === 'string'
+        ? (material.kind as string).slice(0, 24)
+        : typeof material.kind;
     return unavailablePreparedMaterial(`asset-kind-mismatch:${label}`, handle);
   }
-  const prepareMaterialParameterPayload = () => {
-    const declaredSchema = runtime.getParamSchema?.(materialShaderId);
-    const schema =
-      declaredSchema ??
-      materialParametersToParamSchema(material.parameters ?? [], materialShaderId);
-    // Feature materials share the ordinary linear parameter domain and semantic texture defaults.
-    const values = materialValuesToLinearRuntime(
-      material.values,
-      declaredSchema === undefined ? schema : [...schema, ...(material.parameters ?? [])],
-      material.colorSpace,
-    );
-    const derived = derive(schema);
-    const fields = [...derived.textureFieldNames];
-    // Match the PBR layout's reserved dynamic UBO, including an empty schema.
-    const emptyLit =
-      schema.length === 0 && materialUsesLitSceneInputs(runtime.shaderRegistry, materialShaderId);
-    const userRegion = emptyLit
-      ? []
-      : buildPbrMaterialUserRegionEntries(
-          schema,
-          [],
-          [],
-          materialUsesLitSceneInputs(runtime.shaderRegistry, materialShaderId),
-        );
-    const payload = new Uint8Array(Math.max(16, derived.uboLayout.totalBytes));
-    writePreparedMaterialUbo(
-      payload,
-      schema,
-      values as Readonly<Record<string, number | readonly number[]>>,
-    );
-    return { schema, values, userRegion, fields, payload: emptyLit ? undefined : payload };
-  };
-  const { schema, values, userRegion, fields, payload } = prepareMaterialParameterPayload();
-  const resolvePreparedMaterialTextureResources = () => {
-    const textureResources: Array<{
-      sampler: import('@forgeax/engine-rhi').Sampler;
-      view: import('@forgeax/engine-rhi').TextureView;
-    }> = [];
-    const textureHandles = new Set<AssetHandle<'texture' | 'gpu-texture'>>();
-    const textureMask = materialStandardTextureMask(material.parameters, materialShaderId, values);
-    for (const slot of fields) {
-      const field = isStandardPbrMaterialShader(materialShaderId)
-        ? standardInputField(slot, textureMask, values.displacementMode)
-        : slot;
-      const value = values[field];
-      const textureValue = materialTextureValue(value);
-      let sampler = pipelineState.defaultSampler;
-      if (textureValue?.sampler !== undefined) {
-        const handle = preparedHandle(world, textureValue.sampler, 'sampler');
-        if (handle !== undefined) {
-          const asset = world.resolveAsset<SamplerAsset>(handle);
-          if (asset.ok) {
-            const resident = runtime.gpuStore.ensureSamplerResident(handle, asset.value, world);
-            if (resident.ok) {
-              sampler = resident.value;
-            }
-          }
-        }
-      }
-      let view = defaultViewForUserRegionField(field, pipelineState, schema);
-      const texture = preparedTextureHandle(world, materialTextureRef(value));
-      if (texture !== undefined) {
-        view = residentTextureView(world, runtime.gpuStore, runtime, texture) ?? view;
-        textureHandles.add(texture);
-      }
-      textureResources.push({ sampler, view });
-    }
-    return { textureResources, textureHandles };
-  };
-  const { textureResources, textureHandles } = resolvePreparedMaterialTextureResources();
-  const entries: BindGroupEntry[] = [];
-  let textureIndex = 0;
-  const assemblePreparedMaterialSchemaEntries = () => {
-    for (let index = 0; index < userRegion.length; index += 1) {
-      const expected = userRegion[index];
-      if (expected?.buffer?.type === 'uniform' && payload !== undefined) {
-        entries.push({
-          binding: expected.binding,
-          resource: {
-            kind: 'buffer',
-            value: { buffer: MATERIAL_UBO_PLACEHOLDER, size: payload.byteLength },
-          },
-        });
-        continue;
-      }
-      const textureResource = textureResources[textureIndex];
-      if (
-        expected?.sampler?.type === 'filtering' &&
-        userRegion[index + 1]?.texture !== undefined &&
-        textureResource !== undefined
-      ) {
-        entries.push({
-          binding: expected.binding,
-          resource: { kind: 'sampler', value: textureResource.sampler },
-        });
-        continue;
-      }
-      if (expected?.texture !== undefined && textureResource !== undefined) {
-        entries.push({
-          binding: expected.binding,
-          resource: { kind: 'textureView', value: textureResource.view },
-        });
-        textureIndex += 1;
-        continue;
-      }
-      return err(new Error('prepared material schema contains unsupported binding kinds'));
-    }
-    return undefined;
-  };
-  const schemaEntryFailure = assemblePreparedMaterialSchemaEntries();
-  if (schemaEntryFailure !== undefined) return schemaEntryFailure;
-  const fallback = pipelineState.skylightFallback;
-  if (fallback === null) {
-    return err(new Error('prepared material skylight fallback is unavailable'));
-  }
-  const litMaterial = materialUsesLitSceneInputs(runtime.shaderRegistry, materialShaderId);
-  const projectPreparedMaterialLayoutEntries = () => {
-    if (litMaterial)
-      return assembleLitMaterialEntries(
-        entries,
-        skylightResources ?? skylightBindGroupResources(fallback),
-        derive(schema).userRegionBindingEnd,
-      );
-    const programBindings = sharedMaterialBindingDeclarations(
-      runtime.shaderRegistry,
-      materialShaderId,
-    );
-    const transmissionAvailable =
-      transmissionBackdropAvailable(device.limits.maxSampledTexturesPerShaderStage) ||
-      programDeclaresTransmissionBackdrop(programBindings, 1 + fields.length * 2);
-    const omitted = omittedStandardMaterialBindings(
-      fields,
-      transmissionAvailable,
-      isStandardPbrMaterialShader(materialShaderId),
-      isCanonicalStandardPbrMaterialShader(materialShaderId),
-      programBindings,
-    );
-    const standardEntries = assembleMaterialWithSkylightEntries(
-      entries,
-      skylightResources ?? skylightBindGroupResources(fallback),
-      transmissionAvailable ? undefined : null,
-    );
-    // The shared Standard BGL has a fixed complete resource ABI. Reflection can
-    // project unused fields only when a shader has its own reduced layout; a
-    // prepared Standard Surface pipeline falls back to the shared BGL and must
-    // therefore keep its default texture/sampler entries and Skylight buffer.
-    const completeEntries: MaterialBindingEntry[] =
-      layout === pipelineState.materialBindGroupLayout
-        ? standardEntries
-        : standardEntries.filter((entry) => !omitted.has(entry.binding));
-    return completeEntries;
-  };
-  let completeEntries = projectPreparedMaterialLayoutEntries();
-  const appendPreparedMaterialOwnedEntries = () => {
-    for (let index = 0; index < completeEntries.length; index++) {
-      const entry = completeEntries[index];
-      if (
-        entry !== undefined &&
-        typeof entry !== 'number' &&
-        entry.resource.kind === 'buffer' &&
-        entry.resource.value.buffer === MATERIAL_UBO_PLACEHOLDER
-      )
-        completeEntries[index] = entry.binding;
-    }
-    if (litMaterial) return undefined;
-    if (
-      materialUsesDirectDfgLut(schema) &&
-      !isCanonicalStandardPbrMaterialShader(materialShaderId) &&
-      sharedMaterialBindingDeclarations(runtime.shaderRegistry, materialShaderId)?.includes(
-        STANDARD_DIRECT_DFG_LUT_BINDING,
-      ) !== false
-    ) {
-      const lut = getOrCreateDirectDfgLut(device, recordContext(runtime).deviceScope);
-      if (!lut.ok) {
-        return lut;
-      }
-      completeEntries.push({
-        binding: STANDARD_DIRECT_DFG_LUT_BINDING,
-        resource: { kind: 'textureView', value: lut.value.view },
-      });
-    }
-    // Per-shader PBR layouts reserve the scene-material SSBO at binding 46 on
-    // storage-capable devices. Prepared feature materials use this same layout,
-    // so they must provide the neutral producer-owned table even when their
-    // authored shader does not read it. Omitting the entry makes Dawn reject the
-    // bind group before submission.
-    if (device.caps.storageBuffer) {
-      completeEntries.push({
-        binding: 46,
-        resource: {
-          kind: 'buffer',
-          value: { buffer: meshSsboBufferBinding(pipelineState.meshStorageBuffer, 0).buffer },
-        },
-      });
-    }
-    return undefined;
-  };
-  const ownedEntryFailure = appendPreparedMaterialOwnedEntries();
-  if (ownedEntryFailure !== undefined) return ownedEntryFailure;
-  completeEntries = projectMaterialLayoutEntries(layout, completeEntries);
-  // Resolve all current values and physical resources before sharing. Neither
-  // a material GUID nor an immutable-looking source is sufficient authority.
-  const findPreparedMaterialBindingReuse = () => {
-    const previous = scope?.find(
-      (row) =>
-        row.device === device &&
-        row.generation === generation &&
-        row.world === world &&
-        row.layout === layout &&
-        samePayload(row.payload, payload) &&
-        row.entries.length === completeEntries.length &&
-        row.entries.every((entry, index) => {
-          const other = completeEntries[index];
-          return other !== undefined && sameBindingEntry(entry, other);
-        }),
-    );
-    return previous;
-  };
-  const previous = findPreparedMaterialBindingReuse();
-  if (previous !== undefined && scope !== undefined)
-    return ok(acquireMaterialBinding(scope, previous));
-  let buffer: Buffer | undefined;
-  if (payload !== undefined) {
-    const created = device.createBuffer({
-      label: `prepared-material:${handle}`,
-      size: payload.byteLength,
-      usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    });
-    if (!created.ok) return created;
-    buffer = created.value;
-    const written = device.queue.writeBuffer(buffer, 0, payload);
-    if (!written.ok) {
-      device.destroyBuffer(buffer);
-      return written;
-    }
-  }
-  const actualEntries: BindGroupEntry[] = [];
-  const resolvePreparedMaterialActualEntries = () => {
-    for (const entry of completeEntries) {
-      if (typeof entry !== 'number') actualEntries.push(entry);
-      else if (buffer !== undefined)
-        actualEntries.push({
-          binding: entry,
-          resource: {
-            kind: 'buffer',
-            value: { buffer, ...(payload === undefined ? {} : { size: payload.byteLength }) },
-          },
-        });
-    }
-  };
-  resolvePreparedMaterialActualEntries();
-  const group = device.createBindGroup({ layout, entries: actualEntries });
-  const completePreparedMaterialBinding = (buffer: Buffer | undefined) => {
-    if (!group.ok) {
-      if (buffer !== undefined) device.destroyBuffer(buffer);
-      return group;
-    }
-    const retainScopedPreparedMaterialBinding = () => {
-      if (scope !== undefined) {
-        const row: PreparedMaterialBindingRow = {
-          device,
-          generation,
-          world,
-          sourceWorld,
-          sourceAssets,
-          scopeLease:
-            sourceAssets === undefined ? undefined : runtime.gpuStore.retainMaterialScope(world),
-          textures:
-            sourceAssets === undefined
-              ? []
-              : [...textureHandles].flatMap((handle) => {
-                  const lease = runtime.gpuStore.retainTextureResidency(handle, world);
-                  return lease === undefined ? [] : [lease];
-                }),
-          layout,
-          payload,
-          entries: completeEntries,
-          handle: group.value,
-          buffer,
-          references: 0,
-          current: false,
-        };
-        scope.push(row);
-        return ok(acquireMaterialBinding(scope, row));
-      }
-      return undefined;
-    };
-    const scopedBindingResult = retainScopedPreparedMaterialBinding();
-    if (scopedBindingResult !== undefined) return scopedBindingResult;
-    if (buffer === undefined) return group;
-    return ok({
-      handle: group.value,
-      dynamicOffsets: [0],
-      release: () => device.destroyBuffer(buffer),
-    });
-  };
-  return completePreparedMaterialBinding(buffer);
-}
-
-function preparedTextureHandle(
-  world: RenderResourceScope,
-  reference: unknown,
-): AssetHandle<'texture' | 'gpu-texture'> | undefined {
-  if (typeof reference === 'number')
-    return reference === 0 ? undefined : (reference as AssetHandle<'texture' | 'gpu-texture'>);
-  return (
-    preparedHandle(world, reference, 'texture') ?? preparedHandle(world, reference, 'gpu-texture')
-  );
+  return new PreparedMaterialAssembler(
+    runtime,
+    pipelineState,
+    world,
+    sourceScope,
+    sourceAssets,
+    material,
+    materialShaderId,
+    handle,
+    layout,
+    skylightResources,
+    scope,
+  ).run();
 }

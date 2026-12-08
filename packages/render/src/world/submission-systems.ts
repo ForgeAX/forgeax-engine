@@ -1,10 +1,9 @@
-import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { defineResource, defineSystem } from '@forgeax/engine-ecs';
+import { defineResource, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import type { RenderResourceScope } from '../publication/resource-scope';
 import {
   markFramePending,
   projectFramePresentation,
-  projectResidualDisplayRows,
+  residualDisplayAdmission,
   skyCubemapPending,
   verifySubmittedShadows,
 } from '../render-system-presentation';
@@ -31,9 +30,9 @@ import { ViewRecorder, ViewSubmission } from './render-views';
 import { RenderCleanup, RenderCommit, renderSubmission } from './render-world';
 import { settleViewTransmission } from './transmission-systems';
 import { type ViewDrawReceipt, ViewDraws } from './view-draw-receipt';
-import { readViewField, requireViewField } from './view-field';
+import { addSimpleSystem, addViewEachSystem, readViewState, requireViewField } from './view-field';
 import { recordContext } from './view-record-context';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 /*
  * The Renderer's submission lifecycle. Every record attempt and every GPU
@@ -125,9 +124,8 @@ export function registerSubmissionSystems(world: World): void {
   if (world.hasResource(RenderSubmissionQueue)) return;
   const queue: SubmissionQueue = { retirements: [], ownedProfileFrames: [] };
   world.insertResource(RenderSubmissionQueue, queue);
-  const systemToken1 = defineSystem({
-    sets: [RenderRecordCommitOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderCommit, {
+    set: RenderRecordCommitOrder,
     name: RENDER_RECORD_COMMIT_SYSTEM,
     queries: [
       {
@@ -136,43 +134,26 @@ export function registerSubmissionSystems(world: World): void {
         optional: [ViewDraws],
       },
     ],
-    fn: (world, [views]) => {
-      const { frame, accepted } = renderSubmission(world);
-
+    fn: (w, [views]) => {
+      const { frame, accepted } = renderSubmission(w);
       views.forEach((row) => {
         const entity = row.entity;
-
-        const history = recordHistoryOf(
-          world,
-          requireViewField(world, entity, ViewRecordHistory, 'state'),
-        );
+        const history = recordHistoryOf(w, requireViewField(w, entity, ViewRecordHistory, 'state'));
         if (history.staged.length === 0) return;
-        const owner = ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state'));
-        const drawsState = readViewField(world, entity, ViewDraws, 'state');
-        const receipt =
-          drawsState === undefined
-            ? undefined
-            : world.resolveUniqueRef<ViewDrawReceipt>(drawsState).unwrap();
+        const owner = requireViewOwner(w, entity);
+        const receipt = readViewState<ViewDrawReceipt>(w, entity, ViewDraws);
         for (const staged of history.staged) {
           if (staged.frame !== frame) continue;
           try {
-            publishRecordOutcome(world, entity, owner, staged.attempt);
-            settleDirectionalShadow(
-              world,
-              entity,
-              owner,
-              history.directionalShadow,
-              staged,
-              accepted,
-            );
-            // A queue-accepted attempt whose frame was not accepted (a Feature scene input pending) commits nothing.
+            publishRecordOutcome(w, entity, owner, staged.attempt);
+            settleDirectionalShadow(w, entity, owner, history.directionalShadow, staged, accepted);
             if (!accepted || !staged.accepted) continue;
             if (commitRecordOutcome(owner, history, staged, receipt))
-              world.set(entity, ViewSubmission, { temporal: true }).unwrap();
+              w.set(entity, ViewSubmission, { temporal: true }).unwrap();
           } catch (cause) {
             const error = recordFailureError(cause);
             settleDirectionalShadow(
-              world,
+              w,
               entity,
               owner,
               history.directionalShadow,
@@ -185,49 +166,33 @@ export function registerSubmissionSystems(world: World): void {
       });
     },
   });
-  world.addSystem(RenderCommit, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    sets: [RenderRecordRetireOrder],
-    commands: 'none',
+  const retireToken = addViewEachSystem(world, RenderCleanup, {
+    set: RenderRecordRetireOrder,
     name: RENDER_RECORD_RETIRE_SYSTEM,
-    queries: [{ read: [ViewRecorder, ViewRecordHistory] }],
-    fn: (world, [views]) => {
-      views.forEach((row) => {
-        const entity = row.entity;
-
-        const history = recordHistoryOf(
-          world,
-          requireViewField(world, entity, ViewRecordHistory, 'state'),
-        );
-        history.finishUniformWrites?.();
-        history.finishUniformWrites = undefined;
-        const staged = history.staged;
-        if (staged.length === 0) return;
-        const owner = ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state'));
-        for (const record of staged.splice(0)) {
-          retireRecord(owner, record);
-          if (record.ownsProfileFrame && record.attempt.profileSession !== undefined)
-            queue.ownedProfileFrames.push({ owner, record });
-        }
-      });
+    read: [ViewRecorder, ViewRecordHistory],
+    each: (w, entity) => {
+      const history = recordHistoryOf(w, requireViewField(w, entity, ViewRecordHistory, 'state'));
+      history.finishUniformWrites?.();
+      history.finishUniformWrites = undefined;
+      if (history.staged.length === 0) return;
+      const owner = requireViewOwner(w, entity);
+      for (const record of history.staged.splice(0)) {
+        retireRecord(owner, record);
+        if (record.ownsProfileFrame && record.attempt.profileSession !== undefined)
+          queue.ownedProfileFrames.push({ owner, record });
+      }
     },
   });
-  world.addSystem(RenderCleanup, systemToken2).unwrap();
-  const systemToken3 = defineSystem({
-    sets: [RenderSubmissionRetireOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderCleanup, {
+    set: RenderSubmissionRetireOrder,
     name: RENDER_SUBMISSION_RETIRE_SYSTEM,
-    queries: [],
-    after: [systemToken2],
-    // A completion is a FIFO queue fence: it covers every earlier frame that
-    // may still read a released resource of its generation.
-    fn: (world) => {
-      const { completion, generation } = renderSubmission(world);
+    ...(retireToken ? { after: [retireToken] } : {}),
+    fn: (w) => {
+      const { completion, generation } = renderSubmission(w);
       for (const retirement of queue.retirements.splice(0))
         settleRetirement(retirement, retirement.generation === generation ? completion : undefined);
     },
   });
-  world.addSystem(RenderCleanup, systemToken3).unwrap();
 }
 
 /**
@@ -268,7 +233,7 @@ function publishRecordOutcome(
     );
   }
   const directionalShadowReady = directionalShadowSubmitted(frameState, internals, outcome.lights);
-  if (attempt.submitted && presentation.presentation === 'ready' && outcome.cameraCount > 0)
+  if (attempt.submitted && presentation.presentation === 'ready' && outcome.camera !== undefined)
     verifySubmittedPresentation(owner, attempt, outcome, directionalShadowReady);
   settleViewTransmission(world, entity, owner, attempt.sceneSubmitted);
 }
@@ -282,46 +247,49 @@ function verifySubmittedPresentation(
   const { frame, presentation, draws } = outcome;
   const sourceScope = attempt.sourceScope;
   const resourceScope = sourceScope as RenderResourceScope;
-  const handles = [frame.skylight?.equirectHandle, frame.skybox?.equirectHandle];
-  if (skyCubemapPending(handles, internals, resourceScope))
+  const vpBucket = frameState.viewportOutputResolution?.topologyBucket;
+  const lightingStageRequired = vpBucket !== 'surface-only' && vpBucket !== 'surface-with-ao';
+  if (
+    lightingStageRequired &&
+    (skyCubemapPending(frame.skylight?.equirectHandle, internals, resourceScope) ||
+      skyCubemapPending(frame.skybox?.equirectHandle, internals, resourceScope))
+  ) {
     markFramePending(presentation, { code: 'sky-cubemap' });
+    return;
+  }
   if (
     recordContext(internals).getPipelineState() === null ||
     (attempt.mode === 'capture' ? !attempt.sceneSubmitted : frameState.compiledFrameGraph === null)
-  )
+  ) {
     markFramePending(presentation, { code: 'compiled-graph-unavailable' });
+    return;
+  }
   const gpuOwned = frame.gpuOwned;
-  const displayRows =
-    gpuOwned === undefined
-      ? outcome.presentationRenderables
-      : projectResidualDisplayRows(
-          frame,
-          gpuOwned,
-          draws.gpuSelection,
-          attempt.mode === 'capture' ? undefined : frame.cameras[0],
-        );
-  const admits = outcome.captureAdmits;
-  const renderables = admits
-    ? displayRows.filter((row) =>
-        row.materials.length
-          ? row.materials.some((material) => admits(row, material))
-          : admits(row, row.material),
-      )
-    : displayRows;
-  if (presentation.presentation === 'ready') {
-    presentation.presentation = projectFramePresentation({
-      renderables,
-      admits,
+  const camera = attempt.mode === 'capture' ? undefined : outcome.camera;
+  presentation.presentation = projectFramePresentation(
+    {
+      renderables:
+        gpuOwned === undefined ? frame.renderables : gpuOwned.residual(draws.gpuSelection),
+      admits: outcome.captureAdmits,
+      ...(gpuOwned === undefined
+        ? {}
+        : {
+            rowAdmits: residualDisplayAdmission(frame, gpuOwned, camera),
+            coveredBindings: draws.gpuSelection.coveredBindings(),
+          }),
       draws: draws.presentedDraws,
-      ...(gpuOwned === undefined ? {} : { coveredBindings: draws.gpuSelection.coveredBindings() }),
       preparedSourceScope: sourceScope,
       internals,
       onPending: (reason) => {
         presentation.reason ??= reason;
       },
-    });
+    },
+    gpuOwned === undefined ? frame.dispatch : undefined,
+    camera,
+  );
+  if (lightingStageRequired) {
+    verifySubmittedShadows(presentation, outcome.lights, directionalShadowReady);
   }
-  verifySubmittedShadows(presentation, outcome.lights, directionalShadowReady);
 }
 
 /**

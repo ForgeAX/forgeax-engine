@@ -18,6 +18,87 @@ export interface FrameList<T> extends Iterable<T> {
 
 export const EMPTY_FRAME_ROWS: readonly never[] = Object.freeze([]);
 
+export function normalizeIndex(index: number, length: number): number {
+  index = Math.trunc(index) || 0;
+  if (index < 0) index += length;
+  return index >= 0 && index < length ? index : -1;
+}
+
+export function clampSliceIndex(index: number, length: number): number {
+  index = Math.trunc(index) || 0;
+  return index < 0 ? Math.max(0, length + index) : Math.min(index, length);
+}
+
+export function getOrSet<K, V>(map: Map<K, V>, key: K, create: () => V): V {
+  let value = map.get(key);
+  if (value === undefined) {
+    value = create();
+    map.set(key, value);
+  }
+  return value;
+}
+
+export function getOrSetWeak<K extends WeakKey, V>(map: WeakMap<K, V>, key: K, create: () => V): V {
+  let value = map.get(key);
+  if (value === undefined) {
+    value = create();
+    map.set(key, value);
+  }
+  return value;
+}
+
+export function growTypedArray<
+  T extends Float32Array | Float64Array | Int32Array | Uint32Array | Uint8Array | Int8Array,
+>(source: T, minLength: number, fill?: number): T {
+  let capacity = Math.max(1, source.length);
+  while (capacity < minLength) capacity *= 2;
+  const Ctor = source.constructor as new (length: number) => T;
+  const grown = new Ctor(capacity);
+  if (fill !== undefined) grown.fill(fill);
+  grown.set(source);
+  return grown;
+}
+
+/** Shared single-result cursor: allocates once per walk, never per element. */
+export abstract class ReusableIterator<T> implements IterableIterator<T> {
+  protected readonly result: { value: T | undefined; done: boolean } = {
+    value: undefined,
+    done: false,
+  };
+  abstract next(): IteratorResult<T>;
+  protected yieldValue(value: T): IteratorResult<T> {
+    this.result.value = value;
+    return this.result as IteratorResult<T>;
+  }
+  protected finish(): IteratorResult<T> {
+    this.result.value = undefined;
+    this.result.done = true;
+    return this.result as IteratorResult<T>;
+  }
+  return(): IteratorResult<T> {
+    return this.finish();
+  }
+  [Symbol.iterator](): IterableIterator<T> {
+    return this;
+  }
+}
+
+/** Verify an object keeps its class's own prototype and an unshadowed native member. */
+export function hasNativeMember(
+  target: object,
+  prototype: object,
+  key: PropertyKey,
+  expected: unknown,
+  getter = false,
+): boolean {
+  const desc = Object.getOwnPropertyDescriptor(prototype, key);
+  return (
+    Object.getPrototypeOf(target) === prototype &&
+    Object.getOwnPropertyDescriptor(target, key) === undefined &&
+    (getter ? desc?.get : desc?.value) === expected
+  );
+}
+
 /** Shared operations enumerate requested execution work, never maintain a dense copy. */
 export abstract class FrameListBase<T> implements FrameList<T> {
   abstract readonly length: number;
@@ -30,14 +111,9 @@ export abstract class FrameListBase<T> implements FrameList<T> {
 
   slice(start = 0, end = this.length): T[] {
     const result: T[] = [];
-    start = Math.trunc(start) || 0;
-    end = Math.trunc(end) || 0;
-    start = start < 0 ? Math.max(0, this.length + start) : Math.min(start, this.length);
-    end = end < 0 ? Math.max(0, this.length + end) : Math.min(end, this.length);
-    for (let index = start; index < end; index++) {
-      const value = this.at(index);
-      result.push(value as T);
-    }
+    const from = clampSliceIndex(start, this.length);
+    const to = clampSliceIndex(end, this.length);
+    for (let index = from; index < to; index++) result.push(this.at(index) as T);
     return result;
   }
 
@@ -125,11 +201,10 @@ export class JoinedFrameRows<T> extends FrameListBase<T> {
   }
 
   at(index: number): T | undefined {
-    index = Math.trunc(index) || 0;
-    if (index < 0) index += this.length;
-    if (index < 0 || index >= this.length) return undefined;
-    const range = this.containing(index);
-    return range?.rows.at(index - range.start);
+    const i = normalizeIndex(index, this.length);
+    if (i < 0) return undefined;
+    const range = this.containing(i);
+    return range?.rows.at(i - range.start);
   }
 
   /** Use the physical subtable after addressing when the pass owns this exact interval. */
@@ -138,7 +213,7 @@ export class JoinedFrameRows<T> extends FrameListBase<T> {
     return range?.start === start && range.rows.length === length ? range.rows : undefined;
   }
 
-  private containing(index: number) {
+  protected containing(index: number) {
     let low = 0;
     let high = this.ranges.length - 1;
     while (low < high) {
@@ -170,45 +245,40 @@ export class FrameProjection<T, U> extends FrameListBase<U> {
     this.#source = source;
     this.#project = project;
   }
-  /** Only the unchanged native projection can delegate to its captured column reader. */
-  static rowReaderOf(list: FrameList<unknown>, at: unknown): object | undefined {
-    if (!(#rowReader in list) || at !== frameProjectionAt) return undefined;
+  static #isNativeProjection(
+    list: object,
+    key: PropertyKey,
+    protoDesc: (d: PropertyDescriptor | undefined) => unknown,
+    expected: unknown,
+  ): list is FrameProjection<unknown, unknown> {
+    if (!(#rowReader in list)) return false;
     const prototype = Object.getPrototypeOf(list);
-    if (
+    return !(
       (prototype !== FrameProjection.prototype &&
         prototype !== RetainedFrameProjection.prototype) ||
-      Object.getOwnPropertyDescriptor(list, 'length') !== undefined ||
-      Object.getOwnPropertyDescriptor(FrameProjection.prototype, 'length')?.get !==
-        frameProjectionLength ||
+      Object.getOwnPropertyDescriptor(list, key) !== undefined ||
       (prototype === RetainedFrameProjection.prototype &&
-        Object.getOwnPropertyDescriptor(prototype, 'length') !== undefined)
-    )
-      return undefined;
-    // Descriptor reads do not invoke overridden getters before the ordinary fallback.
-    if (
+        Object.getOwnPropertyDescriptor(prototype, key) !== undefined) ||
+      protoDesc(Object.getOwnPropertyDescriptor(FrameProjection.prototype, key)) !== expected ||
       Object.getOwnPropertyDescriptor(list, 'source')?.value !== list.#source ||
       Object.getOwnPropertyDescriptor(list, 'project')?.value !== list.#project
-    )
-      return undefined;
-    return list.#rowReader;
+    );
+  }
+  /** Only the unchanged native projection can delegate to its captured column reader. */
+  static rowReaderOf(list: FrameList<unknown>, at: unknown): object | undefined {
+    return at === frameProjectionAt &&
+      FrameProjection.#isNativeProjection(list, 'length', (d) => d?.get, frameProjectionLength)
+      ? list.#rowReader
+      : undefined;
   }
   /** User-provided iterators, sources or mapping functions keep their ordinary read order. */
   static hasNativeIteration(list: Iterable<unknown>): list is FrameProjection<unknown, unknown> {
-    if (!(#rowReader in list)) return false;
-    const prototype = Object.getPrototypeOf(list);
-    if (
-      (prototype !== FrameProjection.prototype &&
-        prototype !== RetainedFrameProjection.prototype) ||
-      Object.getOwnPropertyDescriptor(list, Symbol.iterator) !== undefined ||
-      (prototype === RetainedFrameProjection.prototype &&
-        Object.getOwnPropertyDescriptor(prototype, Symbol.iterator) !== undefined) ||
-      Object.getOwnPropertyDescriptor(FrameProjection.prototype, Symbol.iterator)?.value !==
-        frameProjectionIterator ||
-      Object.getOwnPropertyDescriptor(list, 'source')?.value !== list.#source ||
-      Object.getOwnPropertyDescriptor(list, 'project')?.value !== list.#project
-    )
-      return false;
-    return true;
+    return FrameProjection.#isNativeProjection(
+      list,
+      Symbol.iterator,
+      (d) => d?.value,
+      frameProjectionIterator,
+    );
   }
   static iterationReaderOf(list: Iterable<unknown>): object | undefined {
     return FrameProjection.hasNativeIteration(list) ? list.#rowReader : undefined;
@@ -217,11 +287,8 @@ export class FrameProjection<T, U> extends FrameListBase<U> {
     return this.source.length;
   }
   at(index: number): U | undefined {
-    index = Math.trunc(index) || 0;
-    if (index < 0) index += this.length;
-    if (index < 0 || index >= this.length) return undefined;
-    const value = this.source.at(index);
-    return this.project(value as T, index);
+    const i = normalizeIndex(index, this.length);
+    return i < 0 ? undefined : this.project(this.source.at(i) as T, i);
   }
   [Symbol.iterator](): IterableIterator<U> {
     return new ProjectionIterator(this.source[Symbol.iterator](), this.project);
@@ -239,30 +306,23 @@ const frameProjectionLength = Object.getOwnPropertyDescriptor(
  * Projects each source step into one reused result object; consumers read the
  * value before the next step, so a walk allocates per walk, not per row.
  */
-export class ProjectionIterator<T, U> implements IterableIterator<U> {
+export class ProjectionIterator<T, U> extends ReusableIterator<U> {
   #index = 0;
-  readonly #result: { value: U | undefined; done: boolean } = { value: undefined, done: false };
   constructor(
     private readonly source: Iterator<T>,
     private readonly project: (value: T, index: number) => U,
-  ) {}
+  ) {
+    super();
+  }
   next(): IteratorResult<U> {
     const step = this.source.next();
-    const result = this.#result;
-    if (step.done === true) {
-      result.value = undefined;
-      result.done = true;
-    } else result.value = this.project(step.value, this.#index++);
-    return result as IteratorResult<U>;
+    return step.done === true
+      ? this.finish()
+      : this.yieldValue(this.project(step.value, this.#index++));
   }
-  return(): IteratorResult<U> {
+  override return(): IteratorResult<U> {
     this.source.return?.();
-    this.#result.value = undefined;
-    this.#result.done = true;
-    return this.#result as IteratorResult<U>;
-  }
-  [Symbol.iterator](): IterableIterator<U> {
-    return this;
+    return this.finish();
   }
 }
 

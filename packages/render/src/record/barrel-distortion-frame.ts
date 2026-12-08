@@ -1,13 +1,14 @@
 import { type Mat4, mat4 } from '@forgeax/engine-math';
-import { compiledRenderGraphHasPass } from '@forgeax/engine-render-graph';
 import {
   attachComputedBarrelDistortionCameraFrame,
   type BarrelDistortionMapping,
   createBarrelDistortionMapping,
   ownsBarrelDistortionMapping,
 } from '../barrel-distortion';
-import type { BarrelDistortionInspection } from '../inspection-types';
-import { projectBarrelDistortionInspection } from '../inspection-types';
+import {
+  type BarrelDistortionInspection,
+  projectBarrelDistortionInspection,
+} from '../inspection-types';
 import type { CameraSnapshot } from '../render-contract';
 import type { RenderFrameState } from './frame-snapshot';
 import { computeProjectionMatrix, computeViewMatrix } from './helpers';
@@ -90,14 +91,15 @@ function attachSubmittedCameraFrame(
   }
 }
 
-function identityBarrelMapping(
+function buildSubmittedBarrelMapping(
   camera: CameraSnapshot,
   width: number,
   height: number,
+  params: Parameters<typeof createBarrelDistortionMapping>[2],
   previous: BarrelDistortionMapping | undefined,
 ): BarrelDistortionMapping | undefined {
-  const identity = createBarrelDistortionMapping(width, height, undefined);
-  return identity.ok ? attachSubmittedCameraFrame(identity.value, camera, previous) : undefined;
+  const mapping = createBarrelDistortionMapping(width, height, params);
+  return mapping.ok ? attachSubmittedCameraFrame(mapping.value, camera, previous) : undefined;
 }
 
 export function packBarrelDistortionParams(mapping: BarrelDistortionMapping): Uint8Array {
@@ -110,57 +112,44 @@ export function packBarrelDistortionParams(mapping: BarrelDistortionMapping): Ui
   return params;
 }
 
-function resolveRetainedBarrelMapping(
-  accepted: BarrelDistortionMapping,
-  camera: CameraSnapshot,
-  width: number,
-  height: number,
-): BarrelDistortionMapping | undefined {
-  const mapping = createBarrelDistortionMapping(width, height, {
-    strength: accepted.strength,
-    centerX: accepted.centerX,
-    centerY: accepted.centerY,
-  });
-  return mapping.ok ? attachSubmittedCameraFrame(mapping.value, camera, accepted) : undefined;
-}
-
 export function resolveSubmittedBarrelMapping(
   frameState: RenderFrameState,
-  graph: { readonly inspect: () => { readonly passes: readonly { readonly name: string }[] } },
+  hasBarrelPass: boolean,
   camera: CameraSnapshot,
   width: number,
   height: number,
 ): BarrelDistortionMapping | undefined {
   const retained = frameState.barrelDistortionGraphResolution === 'retained';
   const accepted = frameState.lastSuccessfulBarrelDistortion;
-  if (retained && accepted !== undefined) {
-    return resolveRetainedBarrelMapping(accepted, camera, width, height);
-  }
-  const hasBarrelPass = compiledRenderGraphHasPass(graph, 'barrel-distortion');
-  if (!hasBarrelPass) return identityBarrelMapping(camera, width, height, accepted);
+  const retainedParams =
+    accepted === undefined
+      ? undefined
+      : { strength: accepted.strength, centerX: accepted.centerX, centerY: accepted.centerY };
+  if (retained && accepted !== undefined)
+    return buildSubmittedBarrelMapping(camera, width, height, retainedParams, accepted);
+  if (!hasBarrelPass)
+    return buildSubmittedBarrelMapping(camera, width, height, undefined, accepted);
   const authored = camera.barrelDistortion;
-  if (!retained && authored !== undefined && authored.strength > 0) {
-    const mapping = createBarrelDistortionMapping(width, height, authored);
-    return mapping.ok ? attachSubmittedCameraFrame(mapping.value, camera, accepted) : undefined;
-  }
-  return accepted === undefined
-    ? identityBarrelMapping(camera, width, height, accepted)
-    : resolveRetainedBarrelMapping(accepted, camera, width, height);
+  if (!retained && authored !== undefined && authored.strength > 0)
+    return buildSubmittedBarrelMapping(camera, width, height, authored, accepted);
+  return buildSubmittedBarrelMapping(camera, width, height, retainedParams, accepted);
 }
 
+/** Keep the submitted graph generation even if a recovery candidate has already compiled. */
 export function inspectBarrelDistortionState(
-  state: RenderFrameState,
+  state: RenderFrameState | undefined,
   deviceGeneration: number,
+  frameId = state?.frameNumber ?? 0,
 ): BarrelDistortionInspection {
-  const mapping = state.lastSuccessfulBarrelDistortion;
+  const mapping = state?.lastSuccessfulBarrelDistortion;
   return projectBarrelDistortionInspection({
     effectiveMapping: mapping,
-    frameId: state.frameNumber,
+    frameId,
     deviceGeneration,
-    graphGeneration: state.graphGeneration,
+    graphGeneration: state?.graphGeneration ?? 0,
     lastKnownGood:
       mapping !== undefined &&
-      state.compiledFrameGraph !== null &&
-      state.barrelDistortionGraphResolution === 'retained',
+      state?.compiledFrameGraph !== null &&
+      state?.barrelDistortionGraphResolution === 'retained',
   });
 }

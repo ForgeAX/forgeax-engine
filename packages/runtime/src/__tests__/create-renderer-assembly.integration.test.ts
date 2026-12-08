@@ -1,10 +1,10 @@
 import { World } from '@forgeax/engine-ecs';
 import type { RenderReadLease } from '@forgeax/engine-render';
+import { EngineEnvironmentError } from '@forgeax/engine-render/internal/backend-contract';
 import { rhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it } from 'vitest';
 import { constructRendererHost } from '../../../render/src/construct-renderer';
 import { createRenderer } from '../createRenderer';
-import { EngineEnvironmentError } from '../errors/environment';
 
 function canvas(): HTMLCanvasElement {
   return { width: 64, height: 64, getContext: () => null } as unknown as HTMLCanvasElement;

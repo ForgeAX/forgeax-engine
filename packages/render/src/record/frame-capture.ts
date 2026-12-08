@@ -2,10 +2,12 @@
 // view. Prepare each writer's recording, upload its View UBO and issue its
 // physical passes on the shared frame encoder.
 
-import { err, ok, type Result } from '@forgeax/engine-rhi';
+import { err, ok, type Result, type TextureFormat } from '@forgeax/engine-rhi';
+import { getOrInit } from '../assembly/bgl-helpers';
 import type { CloudShadowProjection } from '../cloud/lighting/shadow';
 import { stageAtmospherePublish } from '../environment/storage';
 import { RendererOperationError } from '../errors/render';
+import type { ScheduledLightTextureResample } from '../prepare/extended-lighting/light-texture-resample';
 import type { RenderPipelineFrame } from '../render-pipeline';
 import type { DirectionalLightSnapshot } from '../render-system-extract';
 import { markPipelinePreparationPending } from '../render-system-presentation';
@@ -19,6 +21,8 @@ import {
   createRenderGraphPassInstrumentation,
   renderGraphPassInstrumentationActive,
 } from './frame-targets';
+import { unwrapRhi } from './helpers';
+import { requestVisibleForwardPipelines } from './main-pass';
 import { flushMeshDrawUploads } from './mesh-ssbo';
 import {
   type CaptureRecording,
@@ -49,175 +53,26 @@ export type CubeCaptureFrame = ReturnType<
 > &
   CaptureViewRecording;
 export type ProbeCaptureFrame = ReturnType<typeof prepareTargetCaptureLighting> &
-  CaptureViewRecording;
+  CaptureViewRecording & { readonly outputFormat: TextureFormat };
 /** The planar mirror records inside the display graph, on the display view's shadows. */
 export type PlanarCaptureFrame = CubeCaptureFrame & { readonly shadows: SharedShadowSource };
 
-type CaptureCloudShadow =
-  | (CloudShadowProjection & { readonly baseHeight: number; readonly thickness: number })
-  | undefined;
-
-/** The cascade fit `render-capture-fit` prepared for a face; a face it did not fit cannot record. */
-function fitOf(cubeCapture: CubeCaptureFrameInput, work: object): ViewLights {
-  const fit = cubeCapture.fits.get(work);
-  if (fit === undefined)
-    throw new Error('A capture face records only the fit render-capture-fit prepared');
-  return fit;
+export interface CaptureExecutionInput {
+  readonly internals: RenderSystemInternals;
+  readonly frameState: RenderFrameState;
+  readonly passCtx: _InternalRenderPipelineContext;
+  readonly light: DirectionalLightSnapshot;
+  readonly projectorSpotIndex: number | undefined;
+  readonly cloudShadowProjection:
+    | (CloudShadowProjection & { readonly baseHeight: number; readonly thickness: number })
+    | undefined;
+  readonly elapsedSeconds: number | undefined;
+  readonly hasValidated: boolean;
+  readonly bindGroupCounts: BindGroupCounts;
+  readonly lightTextureResamples: ScheduledLightTextureResample[];
 }
 
-function prepareCubeCaptureFrame(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-  pipelineState: PipelineState,
-  cubeCapture: CubeCaptureFrameInput,
-  work: CubeCaptureGraphWork,
-  graphShadowMapSize: number | undefined,
-  terrainReceivers: readonly TerrainShadowReceiver[],
-  sharedShadows?: SharedShadowSource,
-): CubeCaptureFrame {
-  const lighting = prepareTargetCaptureLighting(
-    cubeCapture.state,
-    work,
-    internals,
-    frameState,
-    pipelineState,
-    fitOf(cubeCapture, work),
-  );
-  const viewport = {
-    width: Math.max(1, work.physical.descriptor.width >> (work.mipLevel ?? 0)),
-    height: Math.max(1, work.physical.descriptor.height >> (work.mipLevel ?? 0)),
-  };
-  const recording = prepareTargetCaptureRecording(
-    lighting.runtime,
-    lighting.frameState,
-    viewport,
-    lighting.lights,
-    graphShadowMapSize,
-    { work: [work], atmosphere: lighting.capturedAtmosphere !== undefined },
-    lighting.lighting,
-    undefined,
-    terrainReceivers,
-    sharedShadows,
-    lighting.scenePasses,
-  );
-  return {
-    ...lighting,
-    recording,
-    viewport,
-  };
-}
-
-function prepareProbeCaptureFrame(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-  pipelineState: PipelineState,
-  cubeCapture: CubeCaptureFrameInput,
-  probe: NonNullable<CubeCaptureFrameInput['reflectionProbes']>['graph']['work'][number],
-  graphShadowMapSize: number | undefined,
-  terrainReceivers: readonly TerrainShadowReceiver[],
-): ProbeCaptureFrame | undefined {
-  if (probe.rawCaptureFace === undefined || probe.faceCamera === undefined) return undefined;
-  const work = {
-    ...probe,
-    target: probe.rawTexture,
-    faceCamera: probe.faceCamera,
-    candidateGeneration: probe.captureGeneration ?? 0,
-  };
-  const lighting = prepareTargetCaptureLighting(
-    cubeCapture.state,
-    work,
-    internals,
-    frameState,
-    pipelineState,
-    fitOf(cubeCapture, probe),
-  );
-  const viewport = { width: probe.rawSize, height: probe.rawSize };
-  const recording = prepareTargetCaptureRecording(
-    lighting.runtime,
-    lighting.frameState,
-    viewport,
-    lighting.lights,
-    graphShadowMapSize,
-    { work: [], atmosphere: lighting.capturedAtmosphere !== undefined },
-    lighting.lighting,
-    { ...probe, viewBindGroupDynamicOffset: 0, step: undefined },
-    terrainReceivers,
-    undefined,
-    lighting.scenePasses,
-  );
-  return { ...lighting, recording, viewport };
-}
-
-interface RecordingCaptureBatch {
-  cube: CubeCaptureFrame[];
-  probes: ProbeCaptureFrame[];
-  planar?: PlanarCaptureFrame;
-}
-
-/**
- * Cube-target faces first, then raw reflection-probe faces, in capture order.
- * The planar mirror records separately: the display graph records it after its
- * own shadows, which the mirror samples instead of rasterising its own.
- */
-function compileCaptureFrames(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-  pipelineState: PipelineState,
-  cubeCapture: CubeCaptureFrameInput | undefined,
-  cubeCaptureWork: readonly CubeCaptureGraphWork[],
-  graphShadowMapSize: number | undefined,
-  terrainReceivers: readonly TerrainShadowReceiver[],
-  batch: RecordingCaptureBatch,
-): void {
-  if (cubeCapture === undefined) return;
-  for (const work of cubeCaptureWork) {
-    if (work.faceCamera.planarReflection !== undefined) {
-      const shadows: SharedShadowSource = { current: undefined };
-      const next = {
-        ...prepareCubeCaptureFrame(
-          internals,
-          frameState,
-          pipelineState,
-          cubeCapture,
-          work,
-          graphShadowMapSize,
-          terrainReceivers,
-          shadows,
-        ),
-        shadows,
-      };
-      if (batch.planar !== undefined && !(batch.planar.recording instanceof NativeCaptureRecording))
-        void batch.planar.recording.retire();
-      batch.planar = next;
-      continue;
-    }
-    batch.cube.push(
-      prepareCubeCaptureFrame(
-        internals,
-        frameState,
-        pipelineState,
-        cubeCapture,
-        work,
-        graphShadowMapSize,
-        terrainReceivers,
-      ),
-    );
-  }
-  for (const probe of cubeCapture.reflectionProbes?.graph.work ?? []) {
-    const frame = prepareProbeCaptureFrame(
-      internals,
-      frameState,
-      pipelineState,
-      cubeCapture,
-      probe,
-      graphShadowMapSize,
-      terrainReceivers,
-    );
-    if (frame !== undefined) batch.probes.push(frame);
-  }
-}
-
-/** The capture compiler's explicit input; production resolves it from current view components. */
+/** The admitted faces, fits and resources of one recording. */
 export interface CaptureGraphCompileInput {
   readonly internals: RenderSystemInternals;
   /** Immutable resolved camera identity for the producer that admits this pass vocabulary. */
@@ -241,6 +96,92 @@ export type CaptureGraphOutcome = Result<
   CaptureGraphBatch,
   RendererOperationError<'graph-build-failed'>
 >;
+
+export const EMPTY_CAPTURE_GRAPH_BATCH: CaptureGraphBatch = Object.freeze({
+  cube: Object.freeze([]),
+  probes: Object.freeze([]),
+});
+export const EMPTY_CAPTURE_GRAPH_OUTCOME: CaptureGraphOutcome = Object.freeze(
+  ok(EMPTY_CAPTURE_GRAPH_BATCH),
+);
+
+function fitOf(cubeCapture: CubeCaptureFrameInput, work: object): ViewLights {
+  const fit = cubeCapture.fits.get(work);
+  if (fit === undefined)
+    throw new Error('A capture face records only the fit render-capture-fit prepared');
+  return fit;
+}
+
+function prepareCubeCaptureFrame(
+  input: CaptureGraphCompileInput,
+  cubeCapture: CubeCaptureFrameInput,
+  work: CubeCaptureGraphWork,
+  sharedShadows?: SharedShadowSource,
+): CubeCaptureFrame {
+  const lighting = prepareTargetCaptureLighting(
+    cubeCapture.state,
+    work,
+    input.internals,
+    input.frameState,
+    input.pipelineState,
+    fitOf(cubeCapture, work),
+  );
+  const mip = work.mipLevel ?? 0;
+  const viewport = {
+    width: Math.max(1, work.physical.descriptor.width >> mip),
+    height: Math.max(1, work.physical.descriptor.height >> mip),
+  };
+  const recording = prepareTargetCaptureRecording(
+    lighting.runtime,
+    lighting.frameState,
+    viewport,
+    lighting.lights,
+    input.shadowMapSize,
+    { work: [work], atmosphere: lighting.capturedAtmosphere !== undefined },
+    lighting.lighting,
+    undefined,
+    input.terrainReceivers,
+    sharedShadows,
+    lighting.scenePasses,
+  );
+  return { ...lighting, recording, viewport };
+}
+
+function prepareProbeCaptureFrame(
+  input: CaptureGraphCompileInput,
+  cubeCapture: CubeCaptureFrameInput,
+  probe: NonNullable<CubeCaptureFrameInput['reflectionProbes']>['graph']['work'][number],
+): ProbeCaptureFrame | undefined {
+  if (probe.rawCaptureFace === undefined || probe.faceCamera === undefined) return undefined;
+  const lighting = prepareTargetCaptureLighting(
+    cubeCapture.state,
+    {
+      ...probe,
+      target: probe.rawTexture,
+      faceCamera: probe.faceCamera,
+      candidateGeneration: probe.captureGeneration ?? 0,
+    },
+    input.internals,
+    input.frameState,
+    input.pipelineState,
+    fitOf(cubeCapture, probe),
+  );
+  const viewport = { width: probe.rawSize, height: probe.rawSize };
+  const recording = prepareTargetCaptureRecording(
+    lighting.runtime,
+    lighting.frameState,
+    viewport,
+    lighting.lights,
+    input.shadowMapSize,
+    { work: [], atmosphere: lighting.capturedAtmosphere !== undefined },
+    lighting.lighting,
+    { ...probe, viewBindGroupDynamicOffset: 0, step: undefined },
+    input.terrainReceivers,
+    undefined,
+    lighting.scenePasses,
+  );
+  return { ...lighting, recording, viewport, outputFormat: probe.outputFormat };
+}
 
 export function captureGraphFailure(cause: unknown): RendererOperationError<'graph-build-failed'> {
   return new RendererOperationError('graph-build-failed', {
@@ -272,21 +213,33 @@ export function captureGraphFrames(
 
 /** Compile through the same owner for a Render World view and a direct recorder. */
 export function compileCaptureGraphBatch(input: CaptureGraphCompileInput): CaptureGraphOutcome {
-  const batch: RecordingCaptureBatch = {
-    cube: [],
-    probes: [],
-  };
+  const batch: {
+    cube: CubeCaptureFrame[];
+    probes: ProbeCaptureFrame[];
+    planar?: PlanarCaptureFrame;
+  } = { cube: [], probes: [] };
   try {
-    compileCaptureFrames(
-      input.internals,
-      input.frameState,
-      input.pipelineState,
-      input.capture,
-      input.work,
-      input.shadowMapSize,
-      input.terrainReceivers,
-      batch,
-    );
+    const cubeCapture = input.capture;
+    if (cubeCapture !== undefined) {
+      for (const work of input.work) {
+        if (work.faceCamera.planarReflection !== undefined) {
+          const shadows: SharedShadowSource = { current: undefined };
+          const next = { ...prepareCubeCaptureFrame(input, cubeCapture, work, shadows), shadows };
+          if (
+            batch.planar !== undefined &&
+            !(batch.planar.recording instanceof NativeCaptureRecording)
+          )
+            void batch.planar.recording.retire();
+          batch.planar = next;
+        } else {
+          batch.cube.push(prepareCubeCaptureFrame(input, cubeCapture, work));
+        }
+      }
+      for (const probe of cubeCapture.reflectionProbes?.graph.work ?? []) {
+        const frame = prepareProbeCaptureFrame(input, cubeCapture, probe);
+        if (frame !== undefined) batch.probes.push(frame);
+      }
+    }
     return ok(batch);
   } catch (cause) {
     retireCaptureGraphBatch(batch);
@@ -294,6 +247,22 @@ export function compileCaptureGraphBatch(input: CaptureGraphCompileInput): Captu
   } finally {
     if (input.capture !== undefined) finishTargetCaptureLighting(input.capture.state);
   }
+}
+
+function stripDisplayShadowFields(ctx: {
+  capsuleShadowLight?: unknown;
+  planarReflectionCapture?: unknown;
+  gpuDrivenShadowViews?: unknown;
+  shadowDirectRequired?: unknown;
+  directionalShadowCascadeMiss?: unknown;
+  gpuDrivenShadowBatchProjections?: unknown;
+}): void {
+  delete ctx.capsuleShadowLight;
+  delete ctx.planarReflectionCapture;
+  delete ctx.gpuDrivenShadowViews;
+  delete ctx.shadowDirectRequired;
+  delete ctx.directionalShadowCascadeMiss;
+  delete ctx.gpuDrivenShadowBatchProjections;
 }
 
 function captureGraphInstrumentation(capture: CubeCaptureFrame | ProbeCaptureFrame) {
@@ -310,19 +279,56 @@ function captureGraphInstrumentation(capture: CubeCaptureFrame | ProbeCaptureFra
   });
 }
 
-function executeCaptureFrame(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-  passCtx: _InternalRenderPipelineContext,
+function encodePendingCaptureResamples(
+  exec: CaptureExecutionInput,
   capture: CubeCaptureFrame | ProbeCaptureFrame,
-  light: DirectionalLightSnapshot,
-  projectorSpotIndex: number | undefined,
-  cloudShadowProjection: CaptureCloudShadow,
-  elapsedSeconds: number | undefined,
-  hasValidated: boolean,
-  bindGroupCounts: BindGroupCounts,
-  lightTextureResamples: import('../prepare/extended-lighting/light-texture-resample').ScheduledLightTextureResample[],
 ): void {
+  const pendingResamples = capture.frameState.pendingLightTextureResamples;
+  if (pendingResamples === undefined) return;
+  for (const pending of pendingResamples) {
+    const encoded = pending.work.execute(exec.passCtx.encoder, exec.internals.framePassNames);
+    if (!encoded.ok) {
+      pending.work.discard((error) => capture.runtime.errorRegistry.fire(error));
+      for (const remaining of pendingResamples) if (remaining !== pending) remaining.work.discard();
+      delete capture.frameState.pendingLightTextureResamples;
+      throw encoded.error;
+    }
+  }
+  exec.lightTextureResamples.push(...pendingResamples);
+  delete capture.frameState.pendingLightTextureResamples;
+}
+
+function finishCaptureTargetWrite(
+  internals: RenderSystemInternals,
+  capture: CubeCaptureFrame | ProbeCaptureFrame,
+  passSequenceCompleted: boolean,
+): void {
+  if (!passSequenceCompleted || !('physical' in capture.work) || !('layer' in capture.work)) return;
+  const root = internals.viewContext?.root ?? internals;
+  if (
+    'candidateGeneration' in capture.work &&
+    typeof capture.work.candidateGeneration === 'number'
+  ) {
+    root.rendererCaptureOwner?.recordEncoded(capture.work.target, capture.work.candidateGeneration);
+  }
+  root.stageRenderTargetWrite?.(capture.work);
+}
+
+function executeCaptureFrame(
+  exec: CaptureExecutionInput,
+  capture: CubeCaptureFrame | ProbeCaptureFrame,
+): void {
+  const {
+    internals,
+    frameState,
+    passCtx,
+    light,
+    projectorSpotIndex,
+    cloudShadowProjection,
+    elapsedSeconds,
+    hasValidated,
+    bindGroupCounts,
+  } = exec;
   writeViewUbo(
     internals.device.queue,
     capture.pipeline.viewUniformBuffer,
@@ -365,48 +371,21 @@ function executeCaptureFrame(
     capturedAtmosphere: capture.capturedAtmosphere,
     pipelineState: capture.pipeline,
     camera: capture.work.faceCamera,
-    // The face records only its own Feature plans, never the display view's.
     featureExecutions: (capture.work as CubeCaptureGraphWork).feature?.executions ?? [],
     shadowViewPlanesByView: shadowViewPlanesByView(capture.lights.shadowViews),
     frameState: capture.frameState,
-    // Raw capture views have no display GI inputs.
     bakedField: undefined,
     standardLighting: capture.lighting,
-    // Auxiliary capture graphs keep mesh cascades until they request their own
-    // capsule surface/transport; display-view admission cannot suppress them.
     capsuleShadowDirectional: false,
   };
-  delete context.capsuleShadowLight;
-  delete context.planarReflectionCapture;
-  delete context.gpuDrivenShadowViews;
-  delete context.shadowDirectRequired;
-  delete context.directionalShadowCascadeMiss;
-  delete context.gpuDrivenShadowBatchProjections;
-  const pendingResamples = capture.frameState.pendingLightTextureResamples;
-  if (pendingResamples !== undefined) {
-    for (const pending of pendingResamples) {
-      const encoded = pending.work.execute(passCtx.encoder, internals.framePassNames);
-      if (!encoded.ok) {
-        pending.work.discard((error) => capture.runtime.errorRegistry.fire(error));
-        for (const remaining of pendingResamples) {
-          if (remaining !== pending) remaining.work.discard();
-        }
-        delete capture.frameState.pendingLightTextureResamples;
-        throw encoded.error;
-      }
-    }
-    lightTextureResamples.push(...pendingResamples);
-    delete capture.frameState.pendingLightTextureResamples;
-  }
+  stripDisplayShadowFields(context);
+  encodePendingCaptureResamples(exec, capture);
   const instrumentation = captureGraphInstrumentation(capture);
   const execute = () => {
     if (capture.recording instanceof NativeCaptureRecording)
-      return capture.recording.encode(context, instrumentation);
-    const executed = capture.recording.execute(context, undefined, instrumentation);
-    if (!executed.ok) throw executed.error;
+      capture.recording.encode(context, instrumentation);
+    else unwrapRhi(capture.recording.execute(context, undefined, instrumentation));
   };
-  // Only the program owner can distinguish a pending native compile from a
-  // valid fallback or an unsupported request. Never infer it from a null draw.
   let encoded = true;
   const pending = () => {
     encoded = false;
@@ -427,85 +406,67 @@ function executeCaptureFrame(
       frameState,
       capture.frameState.pipelinePreparationPendingReason ?? { code: 'scene-pipeline-preparation' },
     );
-  if (
-    encoded &&
-    !capture.frameState.pipelinePreparationPending &&
-    'candidateGeneration' in capture.work &&
-    typeof capture.work.candidateGeneration === 'number'
-  )
-    (internals.viewContext?.root ?? internals).rendererCaptureOwner?.recordEncoded(
-      capture.work.target,
-      capture.work.candidateGeneration,
-    );
+  finishCaptureTargetWrite(internals, capture, passSequenceCompleted);
   flushMeshDrawUploads(internals.device.queue, capture.pipeline.meshStorageBuffer);
   const publishCapture = capture.frameState.pendingAtmospherePublish;
   if (publishCapture !== undefined) stageAtmospherePublish(frameState, publishCapture);
 }
 
+/** Start probe-capture material PSO requests while earlier shadow preparation is pending. */
+export function requestProbeCapturePipelines(
+  passCtx: _InternalRenderPipelineContext,
+  captures: readonly ProbeCaptureFrame[],
+): void {
+  const seen = new Map<object, Set<string>>();
+  for (const capture of captures) {
+    const colorFormat = capture.outputFormat as GPUTextureFormat;
+    const formats = getOrInit(seen, capture.frameState, () => new Set());
+    if (formats.has(colorFormat)) continue;
+    formats.add(colorFormat);
+    const probeCtx = {
+      ...passCtx,
+      runtime: capture.runtime,
+      capturedAtmosphere: capture.capturedAtmosphere,
+      pipelineState: capture.pipeline,
+      camera: capture.work.faceCamera,
+      frameState: capture.frameState,
+      bakedField: undefined,
+      standardLighting: capture.lighting,
+      capsuleShadowDirectional: false,
+      foldDispatchPlan: null,
+      viewBindGroupDynamicOffset: 0,
+      transparentColorFormat: colorFormat,
+      msaaActive: false,
+      splitLdrSprite: false,
+    };
+    delete probeCtx.reflectionProbes;
+    delete probeCtx.gpuDrivenSelection;
+    delete probeCtx.gpuDrivenStandardPbrFrameResources;
+    stripDisplayShadowFields(probeCtx);
+    requestVisibleForwardPipelines(probeCtx, undefined, { formats: [colorFormat], sampleCount: 1 });
+  }
+}
+
 /** Capture views share the display pass context minus its GPU-owned shadow state. */
 export function executeCaptureFrames(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-  passCtx: _InternalRenderPipelineContext,
+  exec: CaptureExecutionInput,
   captures: readonly (CubeCaptureFrame | ProbeCaptureFrame)[],
-  light: DirectionalLightSnapshot,
-  projectorSpotIndex: number | undefined,
-  cloudShadowProjection: CaptureCloudShadow,
-  elapsedSeconds: number | undefined,
-  hasValidated: boolean,
-  bindGroupCounts: BindGroupCounts,
-  lightTextureResamples: import('../prepare/extended-lighting/light-texture-resample').ScheduledLightTextureResample[],
 ): void {
-  for (const capture of captures)
-    executeCaptureFrame(
-      internals,
-      frameState,
-      passCtx,
-      capture,
-      light,
-      projectorSpotIndex,
-      cloudShadowProjection,
-      elapsedSeconds,
-      hasValidated,
-      bindGroupCounts,
-      lightTextureResamples,
-    );
+  for (const capture of captures) executeCaptureFrame(exec, capture);
 }
 
 /**
  * Record the planar mirror from inside the display graph, once the display
- * view's shadows are written: the mirror's View UBO already carries the
- * display view's light matrices, so it samples those same layers.
+ * view's shadows are written.
  */
 export function planarCaptureRecorder(
-  internals: RenderSystemInternals,
-  frameState: RenderFrameState,
-  passCtx: _InternalRenderPipelineContext,
+  exec: CaptureExecutionInput,
   planar: PlanarCaptureFrame,
-  light: DirectionalLightSnapshot,
-  projectorSpotIndex: number | undefined,
-  cloudShadowProjection: CaptureCloudShadow,
-  elapsedSeconds: number | undefined,
-  hasValidated: boolean,
-  bindGroupCounts: BindGroupCounts,
-  lightTextureResamples: import('../prepare/extended-lighting/light-texture-resample').ScheduledLightTextureResample[],
 ): (shadows: ResolvedShadowTargets) => void {
   return (shadows) => {
     planar.shadows.current = shadows;
     try {
-      executeCaptureFrame(
-        internals,
-        frameState,
-        passCtx,
-        planar,
-        light,
-        projectorSpotIndex,
-        cloudShadowProjection,
-        elapsedSeconds,
-        hasValidated,
-        bindGroupCounts,
-        lightTextureResamples,
-      );
+      executeCaptureFrame(exec, planar);
     } finally {
       planar.shadows.current = undefined;
     }

@@ -162,11 +162,20 @@ it.each([
         return drawn;
       };
       const ready = async () => {
+        let last: Awaited<ReturnType<typeof draw>> | undefined;
         for (let frame = 0; frame < 120; frame++) {
-          const receipt = await draw();
-          if (receipt.presentation === 'ready') return receipt;
+          last = await draw();
+          if (last.presentation === 'ready') return last;
         }
-        throw new Error('hidden preparation never reached a ready scene');
+        throw new Error(
+          `hidden preparation remained pending after 120 completed draws: ${JSON.stringify({
+            mode,
+            change,
+            frameId: last?.frameId,
+            pending: last?.presentationPendingReason,
+            errors,
+          })}`,
+        );
       };
       const capture = async () => {
         if (renderer.requestObservation === undefined)

@@ -33,6 +33,7 @@ import {
   type PhysicalBone,
   type SkeletalMotionDefinition,
   SkeletalMotionError,
+  type SkeletalMotionErrorCode,
   type SkeletalMotionFailure,
   validateSkeletalMotionDefinition,
 } from './skeletal-motion-definition';
@@ -49,23 +50,27 @@ import {
 } from './system-order';
 
 export const RESTORE_SKELETAL_MOTION_BASE = 'restoreSkeletalMotionBase';
-export type {
-  PhysicalBone,
-  PhysicalBoneJoint,
-  SkeletalMotionDefinition,
-  SkeletalMotionErrorCode,
-  SkeletalMotionFailure,
-  SpringBoneChain,
-} from './skeletal-motion-definition';
-export {
-  SkeletalMotionError,
-  validateSkeletalMotionDefinition,
-} from './skeletal-motion-definition';
+export * from './skeletal-motion-definition';
 
 export const CAPTURE_SKELETAL_MOTION_BASE = 'captureSkeletalMotionBase';
 export const COMPOSE_SKELETAL_MOTION = 'composeSkeletalMotion';
 export const PREPARE_SKELETAL_MOTION_JOINTS = 'prepareSkeletalMotionJoints';
 export const SkeletalMotionResource = defineResource<MotionOwner>('SkeletalMotion');
+
+function motionError<Code extends SkeletalMotionErrorCode>(
+  code: Code,
+  reason: string,
+  extra?: Omit<SkeletalMotionError<Code>['detail'], 'reason'>,
+): SkeletalMotionFailure {
+  return new SkeletalMotionError(code, {
+    reason,
+    ...extra,
+  } as SkeletalMotionError<Code>['detail']) as SkeletalMotionFailure;
+}
+
+function matrixScale(m: Float32Array): number {
+  return Math.hypot(m[0] as number, m[1] as number, m[2] as number);
+}
 
 function bodyVolume(shape: PhysicalBone['shape']): number {
   return shape.kind === 'cuboid'
@@ -140,9 +145,7 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
     private readonly poseReader: SkeletonTransformReader,
   ) {
     if (!world.hasComponent(player, AnimationPlayer))
-      throw new SkeletalMotionError('animation-motion-invalid', {
-        reason: 'player needs AnimationPlayer',
-      });
+      throw motionError('animation-motion-invalid', 'player needs AnimationPlayer');
     const map = new Map<string, EntityHandle>();
     const targets = world.get(player, AnimationTargets).unwrap().targets;
     for (const entity of targets) {
@@ -152,9 +155,8 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
     const resolve = (id: string): EntityHandle => {
       const entity = map.get(id);
       if (entity === undefined || world.get(entity, AnimatedBy).unwrap().player !== player)
-        throw new SkeletalMotionError('animation-motion-stale', {
+        throw motionError('animation-motion-stale', 'target is not bound to this player', {
           target: id,
-          reason: 'target is not bound to this player',
         });
       return entity;
     };
@@ -174,9 +176,10 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
           this.pose.parents[child] !== indices[i - 1] ||
           vec3.length(this.pose.positions[child] as (typeof this.pose.positions)[number]) < 1e-5
         )
-          throw new SkeletalMotionError('animation-motion-invalid', {
-            reason: 'spring requires continuous nonzero-length bones',
-          });
+          throw motionError(
+            'animation-motion-invalid',
+            'spring requires continuous nonzero-length bones',
+          );
       }
       return new SpringBoneSimulation(
         chain,
@@ -186,9 +189,10 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
     });
     const bodyIndices = (definition.physical?.bones ?? []).map((bone) => index(bone.target));
     if (bodyIndices.some((value, i) => i > 0 && value <= (bodyIndices[i - 1] as number)))
-      throw new SkeletalMotionError('animation-motion-invalid', {
-        reason: 'physical bones must be in parent-first scene order',
-      });
+      throw motionError(
+        'animation-motion-invalid',
+        'physical bones must be in parent-first scene order',
+      );
     this.writers = [
       ...new Set([
         ...this.springs.flatMap((spring) => spring.segments.map((segment) => segment.joint)),
@@ -198,26 +202,24 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
     for (const writer of this.writers) {
       const entity = this.pose.entities[writer] as EntityHandle;
       if (world.hasComponent(entity, RigidBody))
-        throw new SkeletalMotionError('animation-motion-conflict', {
-          target: String(entity),
-          reason: 'bone Transform cannot also be a Physics writeback target',
-        });
+        throw motionError(
+          'animation-motion-conflict',
+          'bone Transform cannot also be a Physics writeback target',
+          { target: String(entity) },
+        );
     }
     this.referencePositions = this.pose.positions.map((value) => vec3.clone(value));
     this.referenceRotations = this.pose.rotations.map((value) => quat.clone(value));
     this.basePositions = this.pose.positions.map((value) => vec3.clone(value));
     this.baseRotations = this.pose.rotations.map((value) => quat.clone(value));
-    // Validate every scaled shape and density before allocating the first body entity.
     for (const bone of definition.physical?.bones ?? []) {
-      const m = this.pose.matrices[index(bone.target)] as Float32Array;
-      const scale = Math.hypot(m[0] as number, m[1] as number, m[2] as number);
+      const scale = matrixScale(this.pose.matrices[index(bone.target)] as Float32Array);
       const shape = bone.shape;
       const dimensions =
         shape.kind === 'cuboid'
           ? shape.halfExtents
           : [shape.radius, ...(shape.kind === 'capsule' ? [shape.halfHeight] : [])];
-      const volume = bodyVolume(shape);
-      const density = bone.mass / (volume * scale ** 3);
+      const density = bone.mass / (bodyVolume(shape) * scale ** 3);
       if (
         !Number.isFinite(Math.fround(density)) ||
         Math.fround(density) <= 0 ||
@@ -225,15 +227,16 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
           (v) => !Number.isFinite(Math.fround(v * scale)) || (v > 0 && Math.fround(v * scale) <= 0),
         )
       )
-        throw new SkeletalMotionError('animation-motion-invalid', {
-          reason: 'scaled shape and mass density must fit finite positive Float32 values',
-        });
+        throw motionError(
+          'animation-motion-invalid',
+          'scaled shape and mass density must fit finite positive Float32 values',
+        );
     }
     try {
       for (const bone of definition.physical?.bones ?? []) {
         const joint = index(bone.target),
           m = this.pose.matrices[joint] as Float32Array;
-        const scale = Math.hypot(m[0] as number, m[1] as number, m[2] as number);
+        const scale = matrixScale(m);
         mat4.transformPoint(this.position, m, bone.offset);
         quat.multiply(
           this.rotation,
@@ -313,7 +316,6 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
     }));
   }
 
-  /** Explicit exact subset; empty stops every body. No descendant expansion. */
   simulate(targets: readonly AnimationTargetIdValue[]): Result<void, SkeletalMotionFailure> {
     const failure = this.admission();
     if (failure) return err(failure);
@@ -323,9 +325,10 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
       targets.some((target) => !this.physical.some((body) => body.definition.target === target))
     )
       return err(
-        new SkeletalMotionError('animation-motion-invalid', {
-          reason: 'simulate accepts unique physical targets from this definition',
-        }),
+        motionError(
+          'animation-motion-invalid',
+          'simulate accepts unique physical targets from this definition',
+        ),
       );
     for (const body of this.physical) body.requested = selected.has(body.definition.target);
     return ok(undefined);
@@ -333,21 +336,31 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
 
   private admission(): SkeletalMotionFailure | undefined {
     return this.status === 'disposed' || this.status === 'failed'
-      ? new SkeletalMotionError('animation-motion-unavailable', {
-          reason: `binding is ${this.status}`,
-        })
+      ? motionError('animation-motion-unavailable', `binding is ${this.status}`)
       : undefined;
+  }
+
+  private copyWriters(
+    srcPos: readonly Vec3[],
+    srcRot: readonly Quat[],
+    dstPos: readonly Vec3[],
+    dstRot: readonly Quat[],
+  ): void {
+    for (const writer of this.writers) {
+      const sp = srcPos[writer];
+      const dp = dstPos[writer];
+      if (sp !== undefined && dp !== undefined) dp.set(sp);
+      const sr = srcRot[writer];
+      const dr = dstRot[writer];
+      if (sr !== undefined && dr !== undefined) dr.set(sr);
+    }
   }
 
   setPhysicsWeight(weight: number): Result<void, SkeletalMotionFailure> {
     const failure = this.admission();
     if (failure) return err(failure);
     if (!Number.isFinite(weight) || weight < 0 || weight > 1)
-      return err(
-        new SkeletalMotionError('animation-motion-invalid', {
-          reason: 'weight must be finite in [0,1]',
-        }),
-      );
+      return err(motionError('animation-motion-invalid', 'weight must be finite in [0,1]'));
     this.weight = weight;
     return ok(undefined);
   }
@@ -357,14 +370,14 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
     const spring = this.springs[index];
     if (spring === undefined || !Number.isFinite(weight) || weight < 0 || weight > 1)
       return err(
-        new SkeletalMotionError('animation-motion-invalid', {
-          reason: 'valid chain index and finite weight in [0,1] required',
-        }),
+        motionError(
+          'animation-motion-invalid',
+          'valid chain index and finite weight in [0,1] required',
+        ),
       );
     spring.weight = weight;
     return ok(undefined);
   }
-  /** Teleport, clip/rest discontinuity or collision relocation: reset at next fixed step. */
   reset(): void {
     if (this.admission()) return;
     this.resetting = true;
@@ -381,14 +394,12 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
       try {
         this.poseReader.refresh();
         this.pose.readInputs();
-        for (const writer of this.writers) {
-          (this.pose.positions[writer] as (typeof this.pose.positions)[number]).set(
-            this.basePositions[writer] as (typeof this.basePositions)[number],
-          );
-          (this.pose.rotations[writer] as (typeof this.pose.rotations)[number]).set(
-            this.baseRotations[writer] as (typeof this.baseRotations)[number],
-          );
-        }
+        this.copyWriters(
+          this.basePositions,
+          this.baseRotations,
+          this.pose.positions,
+          this.pose.rotations,
+        );
         this.pose.update(0);
         this.pose.write(this.writers, true);
       } catch (cause) {
@@ -413,9 +424,8 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
       (!this.world.hasResource(PhysicsWorldResource) ||
         this.world.getResource(PhysicsWorldResource) !== this.physics)
     )
-      throw new SkeletalMotionError('animation-motion-stale', {
+      throw motionError('animation-motion-stale', 'PhysicsWorld generation changed; rebind', {
         target: String(this.player),
-        reason: 'PhysicsWorld generation changed; rebind',
       });
     const reader = this.world[worldRead];
     for (const writer of this.writers) {
@@ -424,48 +434,44 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
         reader.getFieldValue(entity, AnimatedBy, 'player') ??
         this.world.get(entity, AnimatedBy).unwrap().player;
       if (player !== this.player)
-        throw new SkeletalMotionError('animation-motion-stale', {
+        throw motionError('animation-motion-stale', 'animation target rebound', {
           target: String(entity),
-          reason: 'animation target rebound',
         });
     }
   }
 
   private validateBodies(): void {
     for (const body of this.physical) {
-      const m = this.pose.matrices[body.joint] as Float32Array;
-      if (Math.abs(Math.hypot(m[0] as number, m[1] as number, m[2] as number) - body.scale) > 1e-4)
-        throw new SkeletalMotionError('animation-motion-stale', {
-          target: body.definition.target,
-          reason: 'physical scale changed; rebind before changing body dimensions',
-        });
+      if (Math.abs(matrixScale(this.pose.matrices[body.joint] as Float32Array) - body.scale) > 1e-4)
+        throw motionError(
+          'animation-motion-stale',
+          'physical scale changed; rebind before changing body dimensions',
+          { target: body.definition.target },
+        );
       if (!this.world.get(body.entity, Entity).ok)
-        throw new SkeletalMotionError('animation-motion-stale', {
+        throw motionError('animation-motion-stale', 'managed body was removed', {
           target: body.definition.target,
-          reason: 'managed body was removed',
         });
     }
   }
 
   private validate(): void {
     this.validateOwner();
-    this.pose.readInputs(); // The owner refreshed the shared view at the batch boundary.
+    this.pose.readInputs();
     this.pose.update(0);
-    this.pose.validate(); // Entire hierarchy and finite TRS checked before any write.
+    this.pose.validate();
     this.validateBodies();
   }
 
   restore(): void {
     this.validateOwner();
     this.pose.readInputs();
-    for (const writer of this.writers) {
-      (this.pose.positions[writer] as (typeof this.pose.positions)[number]).set(
-        this.referencePositions[writer] as (typeof this.referencePositions)[number],
-      );
-      (this.pose.rotations[writer] as (typeof this.pose.rotations)[number]).set(
-        this.referenceRotations[writer] as (typeof this.referenceRotations)[number],
-      );
-    }
+    this.copyWriters(
+      this.referencePositions,
+      this.referenceRotations,
+      this.pose.positions,
+      this.pose.rotations,
+    );
     this.pose.update(0);
     this.pose.validate();
     this.validateBodies();
@@ -474,14 +480,12 @@ class ManagedSkeletalMotion implements SkeletalMotionBinding {
 
   capture(): void {
     this.validate();
-    for (const writer of this.writers) {
-      (this.basePositions[writer] as (typeof this.basePositions)[number]).set(
-        this.pose.positions[writer] as (typeof this.pose.positions)[number],
-      );
-      (this.baseRotations[writer] as (typeof this.baseRotations)[number]).set(
-        this.pose.rotations[writer] as (typeof this.pose.rotations)[number],
-      );
-    }
+    this.copyWriters(
+      this.pose.positions,
+      this.pose.rotations,
+      this.basePositions,
+      this.baseRotations,
+    );
     const dt = this.world.getResource(FixedTime).delta;
     for (const body of this.physical) {
       const m = this.pose.matrices[body.joint] as Float32Array;
@@ -703,30 +707,34 @@ export function bindSkeletalMotion(
   if (!valid.ok) return valid;
   if (!world.hasResource(SkeletalMotionResource))
     return err(
-      new SkeletalMotionError('animation-motion-unavailable', {
-        reason: 'install skeletalMotionPlugin and fixed animation playback first',
-      }),
+      motionError(
+        'animation-motion-unavailable',
+        'install skeletalMotionPlugin and fixed animation playback first',
+      ),
     );
   const owner = world.getResource(SkeletalMotionResource);
   if (definition.physical && !owner.physics)
     return err(
-      new SkeletalMotionError('animation-motion-unavailable', {
-        reason: 'physical definitions require skeletalMotionPlugin({ physics: true })',
-      }),
+      motionError(
+        'animation-motion-unavailable',
+        'physical definitions require skeletalMotionPlugin({ physics: true })',
+      ),
     );
   if (!world.hasSystem(FixedUpdate, AnimationPlayback))
     return err(
-      new SkeletalMotionError('animation-motion-unavailable', {
-        reason: 'motion requires animation playback in FixedUpdate',
-      }),
+      motionError(
+        'animation-motion-unavailable',
+        'motion requires animation playback in FixedUpdate',
+      ),
     );
   const previous = owner.bindings.get(player);
   if (previous && previous.status !== 'disposed' && previous.status !== 'failed')
     return err(
-      new SkeletalMotionError('animation-motion-conflict', {
-        target: String(player),
-        reason: 'one motion binding per player; dispose before rebinding',
-      }),
+      motionError(
+        'animation-motion-conflict',
+        'one motion binding per player; dispose before rebinding',
+        { target: String(player) },
+      ),
     );
   try {
     // Own a detached immutable authored snapshot, including plain JSON transport inputs.

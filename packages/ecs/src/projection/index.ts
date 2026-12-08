@@ -240,11 +240,4 @@ export function routeWorldError(
   world[worldInternal].routeError(error, context);
 }
 
-export {
-  createStateProjection,
-  observeStateChanges,
-  type StateChangeObservation,
-  type StateProjection,
-  type StateProjectionBatch,
-  StateProjectionExpiredError,
-} from './state-projection';
+export * from './state-projection';

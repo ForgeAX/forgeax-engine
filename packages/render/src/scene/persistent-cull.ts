@@ -17,10 +17,10 @@ import type {
 } from '../render-system-extract';
 import { sameMaterialCullingBounds } from '../standard-displacement-bounds';
 import { SubsurfaceSelection } from '../subsurface/selection';
-import { CullProjection } from './cull-projection';
 import { withRenderableIndex } from './dispatch-entry';
 import type { FrameList } from './frame-list';
-import { FrameSet } from './frame-set';
+import { FrameSet, popcount } from './frame-set';
+import { nodes } from './frame-tree';
 import {
   capturedDispatchAddresses,
   MaterialFrame,
@@ -28,17 +28,183 @@ import {
   writeCapturedCasterRanks,
 } from './material-dispatch';
 import { slotContent } from './mesh-draw';
-import type { MeshFrame } from './mesh-frame';
+import type { MeshFrame, MeshGeometry } from './mesh-frame';
 import type { PersistentShadowCasterProjection } from './render-scene';
-import { writeTransformedWorldBounds } from './render-scene-snapshots';
+import { writeSnapshotWorldBounds } from './render-scene-snapshots';
 import type { RenderSceneSlot } from './render-scene-types';
 import { sceneDrawContentOf } from './render-scene-view';
-import { ResidualBoundsProof } from './residual-bounds-proof';
 import type { RowContent } from './row-contents';
 import type { SceneSlotFrame } from './scene-slots';
 import { SelectedSceneDrawRows } from './selected-draw-rows';
 import { buildShadowFrusta } from './shadow-visibility';
 import type { SkinSceneFrame } from './skin-scene-inputs';
+
+// Four words per 32 input ranks: admitted, shadow-only, prefix rank, camera-hidden.
+const CULL_STRIDE = 4;
+const CULL_ADMITTED = 0;
+const CULL_SHADOW_ONLY = 1;
+const CULL_FIRST_RANK = 2;
+const CULL_CAMERA_HIDDEN = 3;
+
+class CullProjection {
+  private readonly words: Uint32Array;
+  constructor(readonly capacity: number) {
+    this.words = new Uint32Array(Math.ceil(capacity / 32) * CULL_STRIDE);
+  }
+  reset(rows: number): void {
+    this.words.fill(0, 0, Math.ceil(rows / 32) * CULL_STRIDE);
+  }
+  admit(index: number, shadowOnly: boolean): void {
+    const base = (index >>> 5) * CULL_STRIDE,
+      bit = 1 << (index & 31);
+    this.words[base + CULL_ADMITTED] = (this.words[base + CULL_ADMITTED] as number) | bit;
+    if (shadowOnly)
+      this.words[base + CULL_SHADOW_ONLY] = (this.words[base + CULL_SHADOW_ONLY] as number) | bit;
+  }
+  hide(index: number): void {
+    const at = (index >>> 5) * CULL_STRIDE + CULL_CAMERA_HIDDEN;
+    this.words[at] = (this.words[at] as number) | (1 << (index & 31));
+  }
+  finish(rows: number, previous: CullProjection | undefined): boolean {
+    let count = 0,
+      same = previous !== undefined;
+    const end = Math.ceil(rows / 32) * CULL_STRIDE;
+    for (let base = 0; base < end; base += CULL_STRIDE) {
+      const selected = this.words[base + CULL_ADMITTED] as number;
+      this.words[base + CULL_FIRST_RANK] = count;
+      count += popcount(selected);
+      if (
+        same &&
+        previous &&
+        (selected !== previous.words[base + CULL_ADMITTED] ||
+          this.words[base + CULL_SHADOW_ONLY] !== previous.words[base + CULL_SHADOW_ONLY])
+      )
+        same = false;
+    }
+    return same;
+  }
+  address(index: number, shadow: boolean): number {
+    if (!Number.isInteger(index) || index < 0 || index >= this.capacity) return -1;
+    const base = (index >>> 5) * CULL_STRIDE,
+      bit = 1 << (index & 31),
+      selected = this.words[base + CULL_ADMITTED] as number;
+    if (!(selected & bit) || (!shadow && (this.words[base + CULL_SHADOW_ONLY] as number) & bit))
+      return -1;
+    return (this.words[base + CULL_FIRST_RANK] as number) + popcount(selected & (bit - 1));
+  }
+  slots(source: SceneSlotFrame, hidden: boolean): FrameSet {
+    const channel = hidden ? CULL_CAMERA_HIDDEN : CULL_ADMITTED;
+    return FrameSet.fromOrderedWords((write) => {
+      if (source.capacity === source.length) {
+        const end = Math.ceil(source.length / 32);
+        for (let word = 0; word < end; word++) {
+          const value = this.words[word * CULL_STRIDE + channel] as number;
+          if (value !== 0) write(word, value);
+        }
+        return;
+      }
+      let rank = 0;
+      for (const page of nodes(source.root)) {
+        for (let half = 0; half < 2; half++) {
+          const occupied = (half === 0 ? page.value.lowMask : page.value.highMask) >>> 0;
+          if (!occupied) continue;
+          const base = (rank >>> 5) * CULL_STRIDE + channel,
+            shift = rank & 31,
+            count = popcount(occupied);
+          let selected = (this.words[base] as number) >>> shift;
+          if (shift + count > 32)
+            selected |= (this.words[base + CULL_STRIDE] as number) << (32 - shift);
+          rank += count;
+          const mask = 0xffffffff >>> (32 - count);
+          selected = (selected & mask) >>> 0;
+          if (!selected) continue;
+          let physical = selected === mask ? occupied : selected;
+          if (selected !== mask && count !== 32) {
+            physical = 0;
+            for (let rem = occupied; selected; rem &= rem - 1, selected >>>= 1)
+              if (selected & 1) physical |= rem & -rem;
+          }
+          write(page.key * 2 + half, physical >>> 0);
+        }
+      }
+    });
+  }
+}
+
+/** Conservative proof over this cull's actual residual bounds and Mesh reads. */
+export class ResidualBoundsProof {
+  private extent: box3.Box3 | undefined;
+  private meshReads: WeakSet<MeshGeometry> | undefined;
+
+  constructor(previous?: ResidualBoundsProof) {
+    this.extent =
+      previous === undefined || previous.extent !== undefined ? box3.create() : undefined;
+    if (previous?.extent !== undefined) this.extent?.set(previous.extent);
+    this.meshReads = previous === undefined ? new WeakSet() : previous.meshReads;
+  }
+
+  record(
+    source: Pick<RenderableSnapshot, 'assetHandle' | 'terrainSection' | 'generatedMesh'>,
+    meshes: MeshFrame,
+    bounds?: box3.Box3,
+  ): void {
+    if (
+      source.assetHandle !== undefined &&
+      source.generatedMesh === undefined &&
+      source.terrainSection === undefined
+    ) {
+      const mesh = meshes.get(source.assetHandle);
+      if (mesh === undefined) this.meshReads = undefined;
+      else this.meshReads?.add(mesh);
+    }
+    const extent = this.extent;
+    if (extent === undefined || bounds === undefined) return;
+    for (let axis = 0; axis < 3; axis++) {
+      const min = bounds[axis] as number,
+        max = bounds[axis + 3] as number;
+      if (!Number.isFinite(min) || !Number.isFinite(max) || min > max) {
+        this.extent = undefined;
+        return;
+      }
+      extent[axis] = Math.min(extent[axis] as number, min);
+      extent[axis + 3] = Math.max(extent[axis + 3] as number, max);
+    }
+  }
+
+  meshesUnchanged(previous: MeshFrame, current: MeshFrame): boolean {
+    if (previous === current) return true;
+    const reads = this.meshReads;
+    if (reads === undefined) return false;
+    let same = true;
+    current.changesSince(previous, (left) => {
+      if (left !== undefined && reads.has(left)) same = false;
+    });
+    return same;
+  }
+
+  enclosed(planes: readonly Float32Array[]): boolean {
+    if (planes.length === 0 || planes.some((camera) => camera.length === 0)) return true;
+    const extent = this.extent;
+    if (extent === undefined) return false;
+    return (
+      (extent[0] as number) > (extent[3] as number) ||
+      planes.some((camera) => this.inside(camera, extent))
+    );
+  }
+
+  private inside(planes: Float32Array, extent: box3.Box3): boolean {
+    for (let at = 0; at < planes.length; at += 4) {
+      const nx = planes[at] as number,
+        ny = planes[at + 1] as number,
+        nz = planes[at + 2] as number;
+      const x = extent[nx >= 0 ? 0 : 3] as number,
+        y = extent[ny >= 0 ? 1 : 4] as number,
+        z = extent[nz >= 0 ? 2 : 5] as number;
+      if (!(nx * x + ny * y + nz * z + (planes[at + 3] as number) >= 0)) return false;
+    }
+    return true;
+  }
+}
 
 export interface ViewCullStorage {
   value: PersistentCullMemo | undefined;
@@ -78,27 +244,43 @@ function assertResidencyCurrent(selection: RenderResidencySelection | undefined)
   if (selection !== undefined) assertRenderResidencySelection(selection);
 }
 
-function activeResidencyRecord(
-  record: RenderSceneSlot | undefined,
-  selection: RenderResidencySelection | undefined,
-): RenderSceneSlot | undefined {
-  return record !== undefined && residencySelected(selection, slotContent(record).residencyGroup)
-    ? record
-    : undefined;
-}
-
 function snapshotWorldBounds(
   snapshot: RenderableSnapshot,
   _index: number,
   out: box3.Box3,
 ): boolean {
-  return (
-    snapshot.frustumCulled !== false &&
-    writeTransformedWorldBounds(out, snapshot.localAabb, snapshot.transform.world)
-  );
+  return snapshot.frustumCulled !== false && writeSnapshotWorldBounds(out, snapshot);
 }
 
+function copyBox6(src: ArrayLike<number>, srcOff: number, dst: Float32Array, dstOff: number): void {
+  for (let i = 0; i < 6; i++) dst[dstOff + i] = src[srcOff + i] as number;
+}
+
+const BATCH_CULL_CONTENTS: (RowContent | undefined)[] = [];
+let BATCH_CULL_RANKS = new Int32Array(256);
+let BATCH_CULL_ENTITIES = new Int32Array(256);
+let BATCH_CULL_BOUNDS_INDEX = new Int32Array(256);
+
+function ensureBatchCullCapacity(count: number): void {
+  if (BATCH_CULL_RANKS.length >= count) return;
+  let cap = BATCH_CULL_RANKS.length;
+  while (cap < count) cap *= 2;
+  BATCH_CULL_RANKS = new Int32Array(cap);
+  BATCH_CULL_ENTITIES = new Int32Array(cap);
+  BATCH_CULL_BOUNDS_INDEX = new Int32Array(cap);
+}
+
+const NOOP_FILL_WORLD_AABBS = (): void => {};
+
 type SlotBoundsWriter = (row: RenderSceneSlot, out: box3.Box3) => boolean;
+type SlotPoseBoundsWriter = (
+  slot: number,
+  version: number,
+  content: RowContent,
+  column: Float32Array,
+  offset: number,
+  out: box3.Box3,
+) => boolean;
 
 export function cullPersistentFrame(
   frame: ExtractedFrame,
@@ -114,7 +296,8 @@ export function cullPersistentFrame(
   sourceOwner: object = frame.renderables,
   sourceRevision = 0,
   residencySelection?: RenderResidencySelection,
-  boundsOfSlot?: SlotBoundsWriter,
+  boundsOfPose?: SlotPoseBoundsWriter,
+  renderKernel?: import('../record/render-kernel-bridge').RenderKernelBridge,
 ): PersistentCullResult {
   assertResidencyCurrent(residencySelection);
   const rows = frame.renderables.length;
@@ -141,7 +324,8 @@ export function cullPersistentFrame(
       sourceRevision,
       residencySelection,
       scratch,
-      boundsOfSlot,
+      boundsOfPose,
+      renderKernel,
     ).run();
   } finally {
     if (owner !== undefined) {
@@ -196,7 +380,10 @@ class PersistentFrameCull {
     private readonly sourceRevision: number,
     private readonly residencySelection: RenderResidencySelection | undefined,
     private readonly projection: CullProjection,
-    private readonly boundsOfSlot: SlotBoundsWriter | undefined,
+    private readonly boundsOfPose: SlotPoseBoundsWriter | undefined,
+    private readonly renderKernel:
+      | import('../record/render-kernel-bridge').RenderKernelBridge
+      | undefined,
   ) {
     const previous = memo?.value;
     this.previous = previous;
@@ -218,18 +405,16 @@ class PersistentFrameCull {
 
   run(): PersistentCullResult {
     const sequence = this.frame.renderables;
-    const writeBounds = this.boundsOfSlot;
+    const writeBounds = this.boundsOfPose;
     const rows =
       writeBounds !== undefined && this.gpuCulled === undefined
         ? sceneDrawContentOf(sequence)
         : undefined;
-    let index = 0;
     let admission: CameraAdmission | undefined;
     if (rows?.permitsSlotCull(this.residencySelection) && writeBounds !== undefined) {
       this.columns = rows;
       const slotAdmission = rows.source.length === rows.source.identities.size;
-      for (const row of rows.source)
-        this.projectSlot(rows, row, index++, writeBounds, slotAdmission);
+      this.cullNativeSlotRows(rows, writeBounds, slotAdmission);
       if (slotAdmission) {
         const hidden = this.hasHiddenSlots
           ? this.projection.slots(rows.source, true)
@@ -238,6 +423,7 @@ class PersistentFrameCull {
           admission = { sceneOwner: this.sourceOwner, residency: this.residencySelection, hidden };
       }
     } else {
+      let index = 0;
       for (const candidate of sequence) {
         if (candidate !== undefined) this.projectCandidate(candidate, index);
         index++;
@@ -311,6 +497,7 @@ class PersistentFrameCull {
               admittedSubsurface.add(content, materials, this.meshes);
               return undefined;
             },
+            undefined,
             members,
           );
         else for (const source of selected) admittedSubsurface.add(source, materials, this.meshes);
@@ -355,8 +542,9 @@ class PersistentFrameCull {
         members,
       };
     }
-    return this.result(
-      {
+    assertResidencyCurrent(this.residencySelection);
+    return {
+      frame: {
         ...this.frame,
         renderables: selected,
         dispatch: passProjection.dispatch,
@@ -364,38 +552,142 @@ class PersistentFrameCull {
         cameraVisible: this.visibility.cameraVisible,
         cameraAdmission: admission,
       },
-      admittedSubsurface,
-    );
+      subsurface: {
+        source: this.sourceSubsurface.demand,
+        authorVisible: this.authorSubsurface.demand,
+        admitted: admittedSubsurface.demand,
+      },
+    };
   }
 
-  private projectSlot(
+  private cullNativeSlotRows(
     rows: NonNullable<ReturnType<typeof sceneDrawContentOf>>,
-    row: RenderSceneSlot,
-    index: number,
-    writeBounds: SlotBoundsWriter,
+    writeBounds: SlotPoseBoundsWriter,
     slotAdmission: boolean,
   ): void {
-    const content = slotContent(row);
-    if (content.terrainSection !== undefined || content.generatedMesh !== undefined) {
-      this.projectCandidate(rows.project(row), index);
+    const kernel = this.renderKernel;
+    const hotPath = kernel?.acquireHotPath();
+    if (
+      kernel !== undefined &&
+      hotPath !== undefined &&
+      rows.source.length >= 32 &&
+      this.cameraPlanes.length > 0 &&
+      this.cameraPlanes.every((p) => p.length === 24)
+    ) {
+      this.runBatchedSlotCull(rows, writeBounds, slotAdmission, kernel, hotPath);
       return;
     }
-    if (!this.authorAdmits(content, rows)) return;
-    const shadowOnly = this.cameraAdmission(
-      content,
-      row.entityKey,
-      index,
-      content.frustumCulled !== false && writeBounds(row, this.worldAabb),
-      slotAdmission,
-    );
-    rows.validateCullContent(content);
-    if (shadowOnly !== undefined) this.admitAddress(index, shadowOnly);
+    rows.source.visitPoses((slot, version, content, column, offset, rank, entity) => {
+      if (content.terrainSection !== undefined || content.generatedMesh !== undefined) {
+        const record = rows.source.slotAt(slot);
+        if (record !== undefined) this.projectCandidate(rows.project(record), rank);
+        return;
+      }
+      if (!this.authorAdmits(content, rows)) return;
+      const bounded =
+        content.frustumCulled !== false &&
+        writeBounds(slot, version, content, column, offset, this.worldAabb);
+      const shadowOnly = this.cameraAdmission(content, entity, rank, bounded, slotAdmission);
+      rows.validateCullContent(content);
+      if (shadowOnly !== undefined) this.admitAddress(rank, shadowOnly);
+    });
+  }
+
+  private runBatchedSlotCull(
+    rows: NonNullable<ReturnType<typeof sceneDrawContentOf>>,
+    writeBounds: SlotPoseBoundsWriter,
+    slotAdmission: boolean,
+    kernel: import('../record/render-kernel-bridge').RenderKernelBridge,
+    hotPath: import('@forgeax/engine-render-kernel/hot-path').RenderKernelHotPath,
+  ): void {
+    const rowCount = rows.source.length;
+    ensureBatchCullCapacity(rowCount);
+    const items = BATCH_CULL_CONTENTS;
+    const ranks = BATCH_CULL_RANKS;
+    const entities = BATCH_CULL_ENTITIES;
+    const boundsIndices = BATCH_CULL_BOUNDS_INDEX;
+    const dstAabbs = hotPath.borrowWorldAabbCullBuffers(
+      rowCount,
+      this.cameraPlanes.length,
+    ).worldAabbs;
+    let itemCount = 0;
+    let packed = 0;
+    try {
+      rows.source.visitPoses((slot, version, content, column, offset, rank, entity) => {
+        if (content.terrainSection !== undefined || content.generatedMesh !== undefined) {
+          items[itemCount] = undefined;
+          ranks[itemCount] = rank;
+          entities[itemCount] = slot;
+          boundsIndices[itemCount] = -2;
+          itemCount++;
+          return;
+        }
+        if (!this.authorAdmits(content, rows)) return;
+        const bounded =
+          content.frustumCulled !== false &&
+          writeBounds(slot, version, content, column, offset, this.worldAabb);
+        items[itemCount] = content;
+        ranks[itemCount] = rank;
+        entities[itemCount] = entity;
+        if (bounded) {
+          copyBox6(this.worldAabb, 0, dstAabbs, packed * 6);
+          boundsIndices[itemCount] = packed++;
+        } else boundsIndices[itemCount] = -1;
+        itemCount++;
+      });
+      const visBits =
+        packed > 0
+          ? kernel.cullWorldAabbs(packed, this.cameraPlanes, NOOP_FILL_WORLD_AABBS).bits
+          : undefined;
+      for (let i = 0; i < itemCount; i++) {
+        const boundsIndex = boundsIndices[i] as number;
+        const rank = ranks[i] as number;
+        const entityOrSlot = entities[i] as number;
+        if (boundsIndex === -2) {
+          const record = rows.source.slotAt(entityOrSlot);
+          if (record !== undefined) this.projectCandidate(rows.project(record), rank);
+          continue;
+        }
+        const row = items[i] as RowContent;
+        let shadowOnly: boolean | undefined = false;
+        if (boundsIndex >= 0) {
+          this.total++;
+          if (
+            visBits === undefined ||
+            ((visBits[boundsIndex >>> 5] ?? 0) & (1 << (boundsIndex & 31))) === 0
+          ) {
+            copyBox6(dstAabbs, boundsIndex * 6, this.worldAabb, 0);
+            shadowOnly = this.admitCulled(row, entityOrSlot, rank, slotAdmission);
+          }
+        }
+        rows.validateCullContent(row);
+        if (shadowOnly !== undefined) this.admitAddress(rank, shadowOnly);
+      }
+    } finally {
+      for (let i = 0; i < itemCount; i++) items[i] = undefined;
+      items.length = 0;
+    }
+  }
+
+  private admitCulled(
+    candidate: RowContent,
+    entity: number,
+    index: number,
+    slotAdmission: boolean,
+  ): boolean | undefined {
+    this.culled++;
+    if (slotAdmission && candidate.nativeDraw === undefined) {
+      this.projection.hide(index);
+      this.hasHiddenSlots = true;
+    } else this.visibility.hide(entity, candidate);
+    if (this.shadowCasterVisible(index)) return true;
+    this.clippedAuthorRow = true;
+    return undefined;
   }
 
   private projectCandidate(candidate: RenderableSnapshot, index: number): void {
     if (!this.authorAdmits(candidate)) return;
     if (this.gpuCulled?.(candidate) === true) {
-      // The GPU owns this cull; its camera statistic is available on demand.
       this.visibility.defer(candidate, index, this.boundsOf, this.cameraPlanes);
       this.admit(candidate, index, false);
       return;
@@ -413,9 +705,7 @@ class PersistentFrameCull {
     candidate: RowContent,
     rows?: NonNullable<ReturnType<typeof sceneDrawContentOf>>,
   ): boolean {
-    if (!residencySelected(this.residencySelection, candidate.residencyGroup)) {
-      return false;
-    }
+    if (!residencySelected(this.residencySelection, candidate.residencyGroup)) return false;
     if (this.newSources) {
       const source = rows?.cullContent(candidate) ?? candidate;
       if (candidate.authorVisible === false && this.authorSubsurface === this.sourceSubsurface)
@@ -442,14 +732,7 @@ class PersistentFrameCull {
     if (!bounded) return false;
     this.total++;
     if (cameraBoundsVisible(this.cameraPlanes, this.worldAabb)) return false;
-    this.culled++;
-    if (slotAdmission && candidate.nativeDraw === undefined) {
-      this.projection.hide(index);
-      this.hasHiddenSlots = true;
-    } else this.visibility.hide(entity, candidate);
-    if (this.shadowCasterVisible(index)) return true;
-    this.clippedAuthorRow = true;
-    return undefined;
+    return this.admitCulled(candidate, entity, index, slotAdmission);
   }
 
   /** Is this camera-culled row a shadow caster inside an active light frustum? */
@@ -483,8 +766,11 @@ class PersistentFrameCull {
       this.frame.cameras[0],
       this.memo?.shadowFrusta,
     );
-    for (const planes of this.shadowFrusta)
-      if (frustum.intersectsBox(planes, this.worldAabb as box3.Box3Like)) return true;
+    const frusta = this.shadowFrusta;
+    for (let light = 0; light < frusta.length; light++) {
+      if (frustum.intersectsBox(frusta[light] as frustum.Frustum, this.worldAabb as box3.Box3Like))
+        return true;
+    }
     return false;
   }
 
@@ -505,21 +791,6 @@ class PersistentFrameCull {
     if (shadowOnly) this.shadowOnlyRows = true;
     this.projection.admit(index, shadowOnly);
     return visibleCount;
-  }
-
-  private result(
-    frame: ExtractedFrame,
-    admittedSubsurface: SubsurfaceSelection,
-  ): PersistentCullResult {
-    assertResidencyCurrent(this.residencySelection);
-    return {
-      frame,
-      subsurface: {
-        source: this.sourceSubsurface.demand,
-        authorVisible: this.authorSubsurface.demand,
-        admitted: admittedSubsurface.demand,
-      },
-    };
   }
 
   private remapDispatch(domain: symbol | undefined) {
@@ -617,28 +888,24 @@ class FrameCameraVisibility {
   }
 
   hide(key: number, candidate: Pick<RowContent, 'nativeDraw' | 'terrainSection'>): void {
+    const addKeyed = <V>(map: Map<number, Set<V>>, value: V) => {
+      let set = map.get(key);
+      if (set === undefined) {
+        set = new Set();
+        map.set(key, set);
+      }
+      set.add(value);
+    };
     if (candidate.nativeDraw !== undefined) {
       this.hiddenNativeDraws ??= new Map();
-      let draws = this.hiddenNativeDraws.get(key);
-      if (draws === undefined) {
-        draws = new Set<string>();
-        this.hiddenNativeDraws.set(key, draws);
-      }
-      draws.add(candidate.nativeDraw.key);
-      return;
-    }
-    if (candidate.terrainSection === undefined) {
+      addKeyed(this.hiddenNativeDraws, candidate.nativeDraw.key);
+    } else if (candidate.terrainSection !== undefined) {
+      this.hiddenSections ??= new Map();
+      addKeyed(this.hiddenSections, candidate.terrainSection.index);
+    } else {
       this.hidden ??= new Set();
       this.hidden.add(key);
-      return;
     }
-    this.hiddenSections ??= new Map();
-    let sections = this.hiddenSections.get(key);
-    if (sections === undefined) {
-      sections = new Set();
-      this.hiddenSections.set(key, sections);
-    }
-    sections.add(candidate.terrainSection.index);
   }
 
   readonly cameraVisible: CameraVisibility = (source) => {
@@ -840,31 +1107,45 @@ function residualChanges(
   bounds: ResidualCullBounds,
 ): Set<number> | undefined {
   const dirty = new Set<number>();
-  if (
-    before.slots !== slots &&
-    !slots.visitChangedVersions(before.slots, (slot) => dirty.add(slot))
-  )
-    return undefined;
+  const accept = (slot: number) => {
+    if (residual.has(slot)) dirty.add(slot);
+  };
+  if (before.slots !== slots && !slots.visitChangedVersions(before.slots, accept)) return undefined;
   residual.changesSince(before.admission.residual, (slot) => dirty.add(slot));
-  bounds.unavailable.changesSince(before.unavailable, (slot) => dirty.add(slot));
+  bounds.unavailable.changesSince(before.unavailable, accept);
   if (!sameResidualSkin(before, bounds)) for (const slot of before.facts.skinSlots) dirty.add(slot);
   return dirty;
 }
 
+/** Stage a write only when this tested row changes the retained membership. */
+function recordMembershipEdit(
+  membership: FrameSet,
+  edits: Map<number, boolean> | undefined,
+  slot: number,
+  present: boolean,
+): Map<number, boolean> | undefined {
+  if (membership.has(slot) === present) return edits;
+  edits ??= new Map();
+  edits.set(slot, present);
+  return edits;
+}
+
 function testResidualRows(
-  slots: SceneSlotFrame,
-  records: () => Iterable<RenderSceneSlot>,
-  residual: FrameSet,
-  unavailable: FrameSet,
+  input: SlotCullInput,
   before: ResidualCullFacts | undefined,
   dirty: ReadonlySet<number> | undefined,
-  boundsOf: SlotCullInput['boundsOf'],
-  boundsOfSlot: SlotBoundsWriter | undefined,
-  intersects: (aabb: box3.Box3) => boolean,
-  meshes: MeshFrame,
-  residencySelection: RenderResidencySelection | undefined,
 ): ResidualCullFacts {
   if (dirty?.size === 0 && before !== undefined) return before;
+  const {
+    slots,
+    candidates: residual,
+    unavailable,
+    boundsOf,
+    boundsOfSlot,
+    meshes,
+    planes,
+  } = input;
+  const residency = input.residencySelection;
   const aabb = box3.create();
   const proof = new ResidualBoundsProof(dirty === undefined ? undefined : before?.bounds);
   const test = (record: RenderSceneSlot): boolean => {
@@ -880,16 +1161,17 @@ function testResidualRows(
     proof.record(content, meshes, known ? aabb : undefined);
     return known;
   };
-  if (dirty === undefined) {
+  if (dirty === undefined || before === undefined) {
     const hidden: number[] = [];
     const bounded: number[] = [];
     const skin: number[] = [];
-    for (const record of records()) {
-      if (!residencySelected(residencySelection, slotContent(record).residencyGroup)) continue;
-      if (slotContent(record).skinBinding !== undefined) skin.push(record.slot);
+    for (const record of input.records()) {
+      const content = slotContent(record);
+      if (!residencySelected(residency, content.residencyGroup)) continue;
+      if (content.skinBinding !== undefined) skin.push(record.slot);
       if (!test(record)) continue;
       bounded.push(record.slot);
-      if (!intersects(aabb)) hidden.push(record.slot);
+      if (!cameraBoundsVisible(planes, aabb)) hidden.push(record.slot);
     }
     return {
       bounds: proof,
@@ -898,22 +1180,37 @@ function testResidualRows(
       skinSlots: FrameSet.from(skin),
     };
   }
-  const hidden = new Map<number, boolean>();
-  const bounded = new Map<number, boolean>();
-  const skin = new Map<number, boolean>();
+  const activeRecord = (slot: number) => {
+    const row = residual.has(slot) && !unavailable.has(slot) ? slots.slotAt(slot) : undefined;
+    return row !== undefined && residencySelected(residency, slotContent(row).residencyGroup)
+      ? row
+      : undefined;
+  };
+  let hidden: Map<number, boolean> | undefined;
+  let bounded: Map<number, boolean> | undefined;
+  let skin: Map<number, boolean> | undefined;
   for (const slot of dirty) {
-    const candidate = residual.has(slot) && !unavailable.has(slot) ? slots.slotAt(slot) : undefined;
-    const record = activeResidencyRecord(candidate, residencySelection);
+    const record = activeRecord(slot);
     const known = record !== undefined && test(record);
-    skin.set(slot, record !== undefined && slotContent(record).skinBinding !== undefined);
-    bounded.set(slot, known);
-    hidden.set(slot, known && !intersects(aabb));
+    skin = recordMembershipEdit(
+      before.skinSlots,
+      skin,
+      slot,
+      record !== undefined && slotContent(record).skinBinding !== undefined,
+    );
+    bounded = recordMembershipEdit(before.boundedSlots, bounded, slot, known);
+    hidden = recordMembershipEdit(
+      before.hiddenSlots,
+      hidden,
+      slot,
+      known && !cameraBoundsVisible(planes, aabb),
+    );
   }
   return {
     bounds: proof,
-    hiddenSlots: (before?.hiddenSlots ?? new FrameSet()).edit(hidden),
-    boundedSlots: (before?.boundedSlots ?? new FrameSet()).edit(bounded),
-    skinSlots: (before?.skinSlots ?? new FrameSet()).edit(skin),
+    hiddenSlots: hidden === undefined ? before.hiddenSlots : before.hiddenSlots.edit(hidden),
+    boundedSlots: bounded === undefined ? before.boundedSlots : before.boundedSlots.edit(bounded),
+    skinSlots: skin === undefined ? before.skinSlots : before.skinSlots.edit(skin),
   };
 }
 
@@ -933,29 +1230,30 @@ export interface SlotCullInput extends ResidualCullBounds {
 }
 
 export function cameraBoundsVisible(planes: readonly Float32Array[], aabb: box3.Box3): boolean {
-  for (const camera of planes)
+  for (let index = 0; index < planes.length; index++) {
+    const camera = planes[index] as Float32Array;
     if (
       camera.length === 0 ||
       frustum.intersectsBox(camera as frustum.Frustum, aabb as box3.Box3Like)
     )
       return true;
+  }
   return planes.length === 0;
 }
 
 /** Reuse the native row journal, resource proofs and persistent visibility sets for every view. */
 export function cullSceneSlots(input: SlotCullInput, before?: SlotCullState): SlotCullState {
-  const { planes, materials, slots, candidates: residual, boundsOf } = input;
-  const bounds = input;
-  assertResidencyCurrent(bounds.residencySelection);
+  const { planes, materials, slots, candidates: residual } = input;
+  assertResidencyCurrent(input.residencySelection);
   const sameFrusta = before !== undefined && samePlanes(before.planes, planes);
   const fixedBounds = !materials.hasBorrowedValues && before?.materials.hasBorrowedValues === false;
   let dirty =
     before !== undefined &&
-    before.residencySelection === bounds.residencySelection &&
+    before.residencySelection === input.residencySelection &&
     sameResidualMaterials(before.materials, materials) &&
-    (before.meshes === bounds.meshes ||
-      (fixedBounds && before.facts.bounds.meshesUnchanged(before.meshes, bounds.meshes)))
-      ? residualChanges(before, slots, residual, bounds)
+    (before.meshes === input.meshes ||
+      (fixedBounds && before.facts.bounds.meshesUnchanged(before.meshes, input.meshes)))
+      ? residualChanges(before, slots, residual, input)
       : undefined;
   let previousFacts = before?.facts;
   if (!sameFrusta) {
@@ -965,19 +1263,7 @@ export function cullSceneSlots(input: SlotCullInput, before?: SlotCullState): Sl
     } else dirty = undefined;
   }
   const previous = before?.admission;
-  const facts = testResidualRows(
-    slots,
-    input.records,
-    residual,
-    bounds.unavailable,
-    previousFacts,
-    dirty,
-    boundsOf,
-    input.boundsOfSlot,
-    (aabb) => cameraBoundsVisible(planes, aabb),
-    bounds.meshes,
-    bounds.residencySelection,
-  );
+  const facts = testResidualRows(input, previousFacts, dirty);
   const hiddenSlots = facts.hiddenSlots;
   const admission: ResidualCameraAdmission =
     previous !== undefined &&
@@ -990,19 +1276,19 @@ export function cullSceneSlots(input: SlotCullInput, before?: SlotCullState): Sl
           residual,
           frusta: sameFrusta && previous !== undefined ? previous.frusta : {},
         };
-  assertResidencyCurrent(bounds.residencySelection);
+  assertResidencyCurrent(input.residencySelection);
   return {
-    residencySelection: bounds.residencySelection,
+    residencySelection: input.residencySelection,
     admission,
     planes,
     slots,
     materials,
-    meshes: bounds.meshes,
-    unavailable: bounds.unavailable,
-    skinRoot: bounds.skin?.current.inputRoot(),
-    skinRevision: bounds.skin?.current.inputRevision,
-    skinSlots: bounds.skin?.slots,
-    skinReadable: bounds.skin?.current.readable,
+    meshes: input.meshes,
+    unavailable: input.unavailable,
+    skinRoot: input.skin?.current.inputRoot(),
+    skinRevision: input.skin?.current.inputRevision,
+    skinSlots: input.skin?.slots,
+    skinReadable: input.skin?.current.readable,
     facts,
   };
 }

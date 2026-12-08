@@ -32,7 +32,7 @@ function batch(overrides: Partial<Record<string, unknown>> = {}): Batch {
   return {
     key: { admission: 'opaque' },
     prepared: rigidStandard,
-    lod: { crossfade: false, coverages: [1] },
+    lod: { crossfade: false, screenSizes: [1] },
     ...overrides,
   } as unknown as Batch;
 }
@@ -96,11 +96,11 @@ describe('shadowCasterDepthOnly', () => {
       ],
       [
         'LOD crossfade',
-        [undefined, projection(), batch({ lod: { crossfade: true, coverages: [1] } })],
+        [undefined, projection(), batch({ lod: { crossfade: true, screenSizes: [1] } })],
       ],
       [
         'LOD dither',
-        [undefined, projection(), batch({ lod: { crossfade: false, coverages: [1, 0.5] } })],
+        [undefined, projection(), batch({ lod: { crossfade: false, screenSizes: [1, 0.5] } })],
       ],
       ['unknown LOD capability', [undefined, projection(), batch({ prepared: undefined })]],
     ];

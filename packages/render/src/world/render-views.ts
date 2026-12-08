@@ -1,7 +1,6 @@
 import {
   defineComponent,
   defineResource,
-  defineSystem,
   type EntityHandle,
   type World,
 } from '@forgeax/engine-ecs';
@@ -28,7 +27,14 @@ import { cameraForView, resolveCameraTarget, selectCameraRoles } from '../render
 import { RenderViewCamerasOrder, RenderViewsOrder } from '../system-order';
 import type { RenderTarget } from '../targets/contracts';
 import { RenderCommit, RenderExtract, renderSubmission } from './render-world';
-import { readViewField, readViewState, requireViewField } from './view-field';
+import {
+  addSimpleSystem,
+  addViewEachSystem,
+  readViewField,
+  readViewState,
+  requireViewField,
+  requireViewState,
+} from './view-field';
 
 /** Eye column of a composed view: a mono CameraView or one stereo eye of it. */
 export const ViewEyeValue = Object.freeze({ mono: 0, left: 1, right: 2 } as const);
@@ -480,28 +486,23 @@ export class RenderViews {
   };
 
   constructor(readonly world: World) {
-    const systemToken1 = defineSystem({
-      sets: [RenderViewsOrder],
-      commands: 'none',
+    const viewsToken = addSimpleSystem(world, RenderExtract, {
+      set: RenderViewsOrder,
       name: RENDER_VIEWS_SYSTEM,
-      queries: [],
-      fn: (world) => {
-        if (world.hasResource(RenderViewInput)) this.apply(world.getResource(RenderViewInput));
+      fn: (w) => {
+        if (w.hasResource(RenderViewInput)) this.apply(w.getResource(RenderViewInput));
       },
     });
-    world.addSystem(RenderExtract, systemToken1).unwrap();
-    const systemToken2 = defineSystem({
-      sets: [RenderViewCamerasOrder],
-      commands: 'none',
+    addSimpleSystem(world, RenderExtract, {
+      set: RenderViewCamerasOrder,
       name: RENDER_VIEW_CAMERAS_SYSTEM,
-      after: [systemToken1],
+      after: viewsToken ? [viewsToken] : [RenderViewsOrder],
       queries: [{ read: [RenderView, ViewCamera] }],
       // Each view's final camera (aspect, stereo eye) and recording extent
       // become World state before any RenderPrepare system reads them.
-      fn: (world, [views]) => {
-        if (!world.hasResource(RenderViewInput)) return;
-        const source = world.getResource(RenderViewInput);
-
+      fn: (w, [views]) => {
+        if (!w.hasResource(RenderViewInput)) return;
+        const source = w.getResource(RenderViewInput);
         for (const span of views.spans().unwrap()) {
           const columns = span.get(RenderView);
           const states = span.get(ViewCamera).state;
@@ -521,45 +522,35 @@ export class RenderViews {
             const offset = index * 4;
             for (let axis = 0; axis < 4; axis++)
               view.viewport[axis] = columns.viewport[offset + axis] as number;
-            const state = world
+            const state = w
               .resolveUniqueRef<ViewCameraState>(
                 states.get(index) as Handle<'ViewCamera', 'unique'>,
               )
               .unwrap();
-            resolveViewCamera(world, view, state, source);
+            resolveViewCamera(w, view, state, source);
           }
         }
       },
     });
-    world.addSystem(RenderExtract, systemToken2).unwrap();
-    const systemToken3 = defineSystem({
-      commands: 'none',
+    addViewEachSystem(world, RenderCommit, {
       name: RENDER_VIEW_HISTORY_SYSTEM,
-      queries: [{ read: [RenderView, ViewRecorder, ViewSubmission] }],
+      read: [RenderView, ViewRecorder, ViewSubmission],
       // An accepted attempt of this frame that rendered a new picture advances
       // its view's cadence history; a held, rejected or stale view keeps it.
-      fn: (world, [views]) => {
-        const frame = renderSubmission(world).frame;
-
-        views.forEach((row) => {
-          const entity = row.entity;
-
-          if (
-            !requireViewField(world, entity, ViewSubmission, 'accepted') ||
-            requireViewField(world, entity, ViewSubmission, 'attempt') !== frame ||
-            requireViewField(world, entity, RenderView, 'primary')
-          )
-            return;
-          const view = world
-            .resolveUniqueRef<ViewHistory>(requireViewField(world, entity, ViewRecorder, 'state'))
-            .unwrap();
-          if (!view.rendered) return;
-          view.lastFrame = frame;
-          view.renderedFrames += 1;
-        });
+      each: (w, entity) => {
+        const frame = renderSubmission(w).frame;
+        if (
+          !requireViewField(w, entity, ViewSubmission, 'accepted') ||
+          requireViewField(w, entity, ViewSubmission, 'attempt') !== frame ||
+          requireViewField(w, entity, RenderView, 'primary')
+        )
+          return;
+        const view = requireViewState<ViewHistory>(w, entity, ViewRecorder);
+        if (!view.rendered) return;
+        view.lastFrame = frame;
+        view.renderedFrames += 1;
       },
     });
-    world.addSystem(RenderCommit, systemToken3).unwrap();
   }
 
   /** Any view declared by the last sync. */

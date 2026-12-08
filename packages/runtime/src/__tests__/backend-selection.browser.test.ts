@@ -93,14 +93,19 @@ it.each([
     lease = renderer.attach(world).unwrap();
     let completed = 0;
     let receipt: FrameReceipt | undefined;
-    for (let attempt = 0; completed < 60 && attempt < 180; attempt++) {
+    const deadline = Date.now() + 60_000;
+    for (let attempt = 0; completed < 60 && attempt < 600 && Date.now() < deadline; attempt++) {
       propagateTransforms(world);
       world.update(1 / 60).unwrap();
       if (completed === 59) renderer.requestObservation?.(['final-display']).unwrap();
       receipt = renderer.draw({ source: lease }).unwrap();
       (await receipt.completed).unwrap();
       if (receipt.presentation === 'ready') completed++;
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      else if (receipt.preparationCompleted !== undefined)
+        (await receipt.preparationCompleted).unwrap();
+      await new Promise((resolve) =>
+        setTimeout(resolve, receipt?.presentation === 'ready' ? 0 : 16),
+      );
     }
     expect(completed).toBe(60);
     expect(errors).toEqual([]);

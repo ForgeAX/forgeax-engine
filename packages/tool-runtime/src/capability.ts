@@ -1,6 +1,12 @@
+import { isSerializableValue } from './artifacts.js';
+import { capabilityUnavailableError } from './errors.js';
 import type {
+  ArtifactRef,
+  JsonValue,
+  SnapshotRef,
   ToolCapability,
   ToolCapabilityResolver,
+  ToolEvidenceKind,
   ToolRealm,
   ToolRuntimeError,
 } from './types.js';
@@ -94,9 +100,8 @@ function admissionFailure(
   if (
     admission.schema !== 'forgeax.tool-service-admission-ref.v1' ||
     !/^sha256:[0-9a-f]{64}$/.test(admission.reportDigest)
-  ) {
+  )
     return 'admission report identity is invalid';
-  }
   for (const key of [
     'toolId',
     'descriptorDigest',
@@ -105,36 +110,32 @@ function admissionFailure(
     'codeDigest',
     'browserVersion',
     'backend',
-  ] as const) {
+  ] as const)
     if (admission[key] !== expected[key]) return `admission ${key} does not match this run`;
-  }
   if (admission.frameCount < 300) return 'admission workload ran fewer than 300 frames';
-  if (Object.values(admission.samples).some((count) => count < 30)) {
+  if (Object.values(admission.samples).some((count) => count < 30))
     return 'admission sample set is incomplete';
-  }
+  const c = admission.correctness;
   if (
-    !admission.correctness.terminalEquivalent ||
-    !admission.correctness.artifactIntegrity ||
-    !admission.correctness.freshReplay ||
-    !admission.correctness.hiddenParity ||
-    admission.correctness.drawCalls <= 0 ||
-    admission.correctness.nonBlackPixels <= 0
-  ) {
+    !c.terminalEquivalent ||
+    !c.artifactIntegrity ||
+    !c.freshReplay ||
+    !c.hiddenParity ||
+    c.drawCalls <= 0 ||
+    c.nonBlackPixels <= 0
+  )
     return 'admission correctness gate failed';
-  }
-  const performance = admission.performance;
+  const p = admission.performance;
   if (
-    Object.values(performance).some((value) => !Number.isFinite(value) || value <= 0) ||
-    performance.serviceMedianMs > performance.privateMedianMs * 0.8 ||
-    performance.serviceP95Ms > performance.privateP95Ms * 0.9 ||
-    performance.serviceMaxMs > performance.privateMaxMs * 1.1 ||
-    performance.serviceRssBytes > performance.privateRssBytes * 1.25
-  ) {
+    Object.values(p).some((value) => !Number.isFinite(value) || value <= 0) ||
+    p.serviceMedianMs > p.privateMedianMs * 0.8 ||
+    p.serviceP95Ms > p.privateP95Ms * 0.9 ||
+    p.serviceMaxMs > p.privateMaxMs * 1.1 ||
+    p.serviceRssBytes > p.privateRssBytes * 1.25
+  )
     return 'admission performance threshold failed';
-  }
   if (!admission.cleanupPassed) return 'admission cleanup gate failed';
-  if (!admission.evictionPassed) return 'admission eviction gate failed';
-  return undefined;
+  return admission.evictionPassed ? undefined : 'admission eviction gate failed';
 }
 
 export function createServiceCapability(
@@ -142,9 +143,8 @@ export function createServiceCapability(
   expected: ServiceAdmissionExpectation,
 ): ServiceCapability {
   const reason = admissionFailure(admission, expected);
-  if (reason === undefined && admission !== undefined) {
+  if (reason === undefined && admission !== undefined)
     return { available: true, reportDigest: admission.reportDigest };
-  }
   return {
     available: false,
     code: 'tool-service-capability-absent',
@@ -171,31 +171,20 @@ export interface RealmCapabilityInput {
 }
 
 export function createRealmCapabilityMatrix(input: RealmCapabilityInput): RealmCapabilityMatrix {
-  const realms = TOOL_REALMS.reduce(
-    (result, realm) => {
-      const supported = input.supported[realm];
-      result[realm] = supported
+  const realms = Object.fromEntries(
+    TOOL_REALMS.map((realm) => [
+      realm,
+      input.supported[realm]
         ? { realm, supported: true }
-        : { realm, supported: false, reason: 'realm-capability-unavailable' };
-      return result;
-    },
-    {} as Record<ToolRealm, RealmCapability>,
-  );
+        : { realm, supported: false, reason: 'realm-capability-unavailable' },
+    ]),
+  ) as Record<ToolRealm, RealmCapability>;
   return { catalogDigest: input.catalogDigest, realms };
 }
 
 export type RealmBootstrapValidation =
   | { readonly ok: true }
   | { readonly ok: false; readonly error: ToolRuntimeError };
-
-function bootstrapNotCloneSafeError(detail: { readonly message: string }): ToolRuntimeError {
-  return {
-    code: 'tool-bootstrap-not-clone-safe',
-    expected: 'bootstrap input to contain structured-clone-safe data',
-    hint: 'Remove live handles, functions, ports, and realm-owned objects from bootstrap input.',
-    detail,
-  };
-}
 
 export function validateRealmBootstrapPayload(value: unknown): RealmBootstrapValidation {
   try {
@@ -204,9 +193,151 @@ export function validateRealmBootstrapPayload(value: unknown): RealmBootstrapVal
   } catch (cause) {
     return {
       ok: false,
-      error: bootstrapNotCloneSafeError({
-        message: cause instanceof Error ? cause.message : String(cause),
-      }),
+      error: {
+        code: 'tool-bootstrap-not-clone-safe',
+        expected: 'bootstrap input to contain structured-clone-safe data',
+        hint: 'Remove live handles, functions, ports, and realm-owned objects from bootstrap input.',
+        detail: { message: cause instanceof Error ? cause.message : String(cause) },
+      },
     };
   }
+}
+
+export type MigrationOperation =
+  | 'project.build'
+  | 'author.plugin-install'
+  | 'preview.run'
+  | 'project.preview'
+  | 'asset.material.preview'
+  | 'asset.mesh.preview'
+  | 'asset.vfx.preview'
+  | 'asset.texture.preview';
+
+export interface MigrationCapabilityProbe {
+  readonly realm: ToolRealm;
+  readonly catalogDigest: string;
+  readonly rhiBackend: 'webgpu' | 'null' | 'unknown';
+  readonly evidence: readonly ToolEvidenceKind[];
+  readonly carrier: boolean;
+  readonly service: boolean;
+}
+
+export interface CapabilityToken {
+  readonly kind: 'forgeax-tool-capability';
+  readonly version: '1.0.0';
+  readonly operation: MigrationOperation;
+  readonly source: MigrationCapabilityProbe;
+  readonly target: MigrationCapabilityProbe;
+}
+
+export interface MigrationRecipe {
+  readonly operation: MigrationOperation;
+  readonly args: JsonValue;
+  readonly snapshot?: SnapshotRef;
+  readonly artifacts: readonly ArtifactRef[];
+}
+
+export type MigrationPayloadValidation =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly error: ToolRuntimeError };
+
+const liveStateKeys = new Set([
+  'world',
+  'renderer',
+  'canvas',
+  'context',
+  'fiber',
+  'page',
+  'carrier',
+  'ui',
+  'selection',
+  'draft',
+  'undo',
+  'session',
+]);
+
+const liveStateError = (path: string, key: string): ToolRuntimeError => ({
+  code: 'tool-migration-live-state',
+  expected: 'migration payload to contain only recipe, snapshot, and artifact references',
+  hint: 'Recreate the operation from serializable authority facts; do not migrate live state.',
+  detail: { path, key },
+});
+
+export function createCapabilityToken(
+  operation: MigrationOperation,
+  source: MigrationCapabilityProbe,
+  version: '1.0.0',
+  target: MigrationCapabilityProbe,
+): CapabilityToken {
+  if (source.catalogDigest.length === 0 || target.catalogDigest.length === 0)
+    throw new TypeError('capability probe catalogDigest must not be empty');
+  return {
+    kind: 'forgeax-tool-capability',
+    version,
+    operation,
+    source: { ...source, evidence: [...source.evidence] },
+    target: { ...target, evidence: [...target.evidence] },
+  };
+}
+
+export function probeMigrationTarget(
+  token: CapabilityToken,
+  target: MigrationCapabilityProbe,
+):
+  | { readonly ok: true; readonly value: MigrationCapabilityProbe }
+  | { readonly ok: false; readonly error: ToolRuntimeError } {
+  const matches =
+    token.target.realm === target.realm &&
+    token.target.catalogDigest === target.catalogDigest &&
+    token.target.rhiBackend === target.rhiBackend &&
+    token.target.evidence.every((kind) => target.evidence.includes(kind));
+  return matches
+    ? { ok: true, value: { ...target, evidence: [...target.evidence] } }
+    : {
+        ok: false,
+        error: capabilityUnavailableError(`migration:${token.operation}`, target.realm),
+      };
+}
+
+export function createMigrationRecipe(input: {
+  readonly operation: MigrationOperation;
+  readonly args: JsonValue;
+  readonly snapshot?: SnapshotRef;
+  readonly artifacts?: readonly ArtifactRef[];
+}): MigrationRecipe {
+  const recipe: MigrationRecipe = {
+    operation: input.operation,
+    args: input.args,
+    ...(input.snapshot === undefined ? {} : { snapshot: { ...input.snapshot } }),
+    artifacts: (input.artifacts ?? []).map((artifact) => ({ ...artifact })),
+  };
+  const validation = validateMigrationPayload(recipe);
+  if (!validation.ok) {
+    throw new TypeError(
+      validation.error.code === 'tool-migration-live-state' ? validation.error.detail.path : '$',
+    );
+  }
+  return recipe;
+}
+
+export function validateMigrationPayload(value: unknown): MigrationPayloadValidation {
+  if (!isSerializableValue(value)) return { ok: false, error: liveStateError('$', '$') };
+  const visit = (candidate: JsonValue, path: string): MigrationPayloadValidation => {
+    if (candidate === null || typeof candidate !== 'object') return { ok: true };
+    if (Array.isArray(candidate)) {
+      for (const [index, child] of candidate.entries()) {
+        const result = visit(child, `${path}[${index}]`);
+        if (!result.ok) return result;
+      }
+      return { ok: true };
+    }
+    for (const [key, child] of Object.entries(candidate)) {
+      if (liveStateKeys.has(key.replaceAll('_', '').replaceAll('-', '').toLowerCase()))
+        return { ok: false, error: liveStateError(path, key) };
+      const result = visit(child, `${path}.${key}`);
+      if (!result.ok) return result;
+    }
+    return { ok: true };
+  };
+  return visit(value, '$');
 }

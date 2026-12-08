@@ -16,6 +16,7 @@ import { MaterialFrame } from '../scene/material-dispatch';
 import { MeshFrame } from '../scene/mesh-frame';
 import { captureMaterialOverrides } from '../scene/mesh-materials';
 import { RenderScene } from '../scene/render-scene';
+import { GPU_LOD_ROOT_SCREEN_SIZE } from '../scene/visibility/gpu-lod';
 import { observeCandidateReads } from './gpu-driven-candidate-read-observer';
 import { updateGpuView } from './helpers/gpu-input-read-domain';
 
@@ -75,7 +76,7 @@ function setup(count = 10000) {
       { ...section, indexOffset: 18, indexCount: 18, materialSlot: 1 },
     ],
     materialSlots: [{ slotName: 'one' }, { slotName: 'two' }],
-    lods: [{ mesh: 12 as never, screenCoverage: 0.2 }],
+    lods: [{ mesh: 12 as never, screenSize: 0.2 }],
     lodHysteresis: 0.12,
   };
   return { a, b, c, mesh, changed, scene, delta, topology, initial };
@@ -93,7 +94,7 @@ it('expands changed submeshes, topology and LOD from one fixed root without touc
   for (const batch of after.batches) {
     expect(batch.candidates).toBe(old.candidates);
     expect(batch.members).toBe(old.members);
-    expect(batch.lod).toEqual({ coverages: [1, 0.2], hysteresis: 0.12 });
+    expect(batch.lod).toEqual({ screenSizes: [GPU_LOD_ROOT_SCREEN_SIZE, 0.2], hysteresis: 0.12 });
   }
   expect(after.batches.map((batch) => batch.binding?.material)).toEqual([f.b, f.c]);
   expect(after.batches.map((batch) => [batch.key.first, batch.key.count])).toEqual([

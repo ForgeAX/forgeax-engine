@@ -13,12 +13,13 @@ const host: UiWasmHost = {
   instantiate: (imports) => WebAssembly.instantiate(bytes, imports as WebAssembly.Imports),
 };
 const live: Awaited<ReturnType<typeof createBlitzUi>>[] = [];
-async function create(html: string) {
+async function create(html: string, portableCheck = true) {
   const ui = await createBlitzUi({
     wasm: host,
     html,
     width: 100,
     height: 100,
+    portableCheck,
     onError: (cause) => {
       throw cause;
     },
@@ -30,6 +31,26 @@ afterEach(() => {
   for (const ui of live.splice(0)) ui.dispose();
 });
 describe('persistent real Blitz document', () => {
+  it('paints SVG elements created through the document namespace API', async () => {
+    const ui = await create('<style>body{margin:0}</style>');
+    const namespace = 'http://www.w3.org/2000/svg';
+    const svg = ui.document.createElementNS(namespace, 'svg');
+    const path = ui.document.createElementNS(namespace, 'path');
+    svg.setAttribute('width', '80');
+    svg.setAttribute('height', '80');
+    svg.setAttribute('viewBox', '0 0 8 8');
+    path.setAttribute('d', 'M1 1H3V3H1Z');
+    path.setAttribute('fill', '#f00');
+    svg.append(path);
+    ui.document.body.append(svg);
+    expect(svg.namespaceURI).toBe(namespace);
+    expect(svg.getAttribute('viewBox')).toBe('0 0 8 8');
+    expect(svg.getAttribute('viewbox')).toBeNull();
+    const sample = (20 * 100 + 20) * 4;
+    expect(ui.paint(0)?.slice(sample, sample + 4)).toEqual(Uint8Array.of(255, 0, 0, 255));
+    path.remove();
+    expect(ui.paint(1)?.[sample + 3]).toBe(0);
+  });
   it('gives mounted percentage-height UI a real viewport and preserves scrolling', async () => {
     const ui = await create('<style>body{margin:0}</style>');
     const actions: string[] = [];
@@ -169,6 +190,35 @@ describe('persistent real Blitz document', () => {
     expect(() => {
       text.checked = true;
     }).toThrow(UiDomError);
+  });
+  it('delivers checkbox changes to a replaceable onchange handler in a shadow root', async () => {
+    const ui = await create('<div id="host"></div>');
+    const shadow = required(ui.document.querySelector('#host')).attachShadow({ mode: 'open' });
+    shadow.innerHTML = '<label><input type="checkbox">Accept</label>';
+    const checkbox = required(shadow.querySelector('input'));
+    const changes: [string, boolean][] = [];
+    checkbox.addEventListener('change', () => changes.push(['before', checkbox.checked]));
+    checkbox.onchange = () => changes.push(['replaced', checkbox.checked]);
+    checkbox.addEventListener('change', () => changes.push(['after', checkbox.checked]));
+    checkbox.onchange = function (event) {
+      expect(this).toBe(checkbox);
+      expect(event.currentTarget).toBe(checkbox);
+      changes.push(['property', checkbox.checked]);
+    };
+
+    required(shadow.querySelector('label')).click();
+    expect(changes).toEqual([
+      ['before', true],
+      ['property', true],
+      ['after', true],
+    ]);
+
+    checkbox.onchange = null;
+    checkbox.click();
+    expect(changes.slice(3)).toEqual([
+      ['before', false],
+      ['after', false],
+    ]);
   });
   it('rejects unsupported DOM/CSS atomically with positioned diagnostics', async () => {
     const ui = await create('<style>body{margin:0}</style><main><span>kept</span></main>');
@@ -519,4 +569,180 @@ it('cancels a touch click when dragging an overflow panel and dispatches scroll 
   expect([clicks, scrolls, cancels]).toEqual([0, 1, 1]);
   expect(ui.input.wheel({ x: 20, y: 60, deltaX: 0, deltaY: 30 })).toBe(true);
   expect(section.scrollTop).toBe(50);
+});
+
+it('routes multi-touch pointer capture and auto-releases on pointerup', async () => {
+  const ui = await create(
+    '<style>html,body{margin:0;padding:0;width:100px;height:100px}.z{position:fixed;top:0;bottom:0;width:50px;touch-action:none}#left{left:0}#right{right:0}</style>' +
+      '<div id="left" class="z"><div id="knob" style="width:20px;height:20px"></div></div>' +
+      '<div id="right" class="z"></div>',
+  );
+  const left = ui.document.getElementById('left') as unknown as {
+    addEventListener: Element['addEventListener'];
+    setPointerCapture(id: number): void;
+    releasePointerCapture(id: number): void;
+    hasPointerCapture(id: number): boolean;
+  };
+  const right = ui.document.getElementById('right') as unknown as {
+    addEventListener: Element['addEventListener'];
+    setPointerCapture(id: number): void;
+    hasPointerCapture(id: number): boolean;
+  };
+  const log: string[] = [];
+
+  left.addEventListener('pointerdown', (e) => {
+    const pe = e as PointerEvent;
+    left.setPointerCapture(pe.pointerId);
+    log.push(`L:down:${pe.pointerId}:cap=${left.hasPointerCapture(pe.pointerId)}`);
+  });
+  left.addEventListener('gotpointercapture', (e) => {
+    log.push(`L:got:${(e as PointerEvent).pointerId}`);
+  });
+  left.addEventListener('pointermove', (e) => {
+    const pe = e as PointerEvent;
+    log.push(`L:move:${pe.pointerId}:${pe.clientX},${pe.clientY}`);
+  });
+  left.addEventListener('pointerup', (e) => {
+    log.push(`L:up:${(e as PointerEvent).pointerId}`);
+  });
+  left.addEventListener('lostpointercapture', (e) => {
+    log.push(`L:lost:${(e as PointerEvent).pointerId}`);
+  });
+  right.addEventListener('pointerdown', (e) => {
+    const pe = e as PointerEvent;
+    right.setPointerCapture(pe.pointerId);
+    log.push(`R:down:${pe.pointerId}`);
+  });
+  right.addEventListener('pointermove', (e) => {
+    const pe = e as PointerEvent;
+    log.push(`R:move:${pe.pointerId}:${pe.clientX},${pe.clientY}`);
+  });
+
+  // Finger 1 hits child #knob inside #left; #left captures pointer 1 and receives moves even over #right.
+  ui.input.pointer({ phase: 'down', pointerId: 1, x: 10, y: 10, pointerType: 'touch' });
+  // Finger 2 touches #right simultaneously (independent multi-touch).
+  ui.input.pointer({ phase: 'down', pointerId: 2, x: 75, y: 40, pointerType: 'touch' });
+  ui.input.pointer({ phase: 'move', pointerId: 1, x: 80, y: 70, pointerType: 'touch' });
+  ui.input.pointer({ phase: 'move', pointerId: 2, x: 60, y: 30, pointerType: 'touch' });
+  ui.input.pointer({ phase: 'up', pointerId: 1, x: 80, y: 70, pointerType: 'touch' });
+  expect(left.hasPointerCapture(1)).toBe(false);
+  expect(right.hasPointerCapture(2)).toBe(true);
+  ui.input.pointer({ phase: 'up', pointerId: 2, x: 60, y: 30, pointerType: 'touch' });
+  expect(right.hasPointerCapture(2)).toBe(false);
+
+  expect(log).toEqual([
+    'L:got:1',
+    'L:down:1:cap=true',
+    'R:down:2',
+    'L:move:1:80,70',
+    'R:move:2:60,30',
+    'L:up:1',
+    'L:lost:1',
+  ]);
+  expect(() => left.setPointerCapture(999)).toThrow(UiDomError);
+});
+
+it('supports HTMLDialogElement show, showModal, close, returnValue, oncancel, and onclose', async () => {
+  const ui = await create(
+    '<main><dialog id="d"><p>Hello</p></dialog><div id="other"></div></main>',
+    false,
+  );
+  const dialog = required(ui.document.querySelector('#d')) as HTMLDialogElement;
+  const other = required(ui.document.querySelector('#other')) as unknown as HTMLDialogElement;
+  const events: string[] = [];
+
+  expect(dialog.open).toBe(false);
+  expect(dialog.returnValue).toBe('');
+  expect(dialog.getBoundingClientRect().height).toBe(0);
+
+  dialog.oncancel = () => {
+    events.push('cancel');
+  };
+  dialog.onclose = () => {
+    events.push(`close:${dialog.returnValue}`);
+  };
+
+  dialog.showModal();
+  expect(dialog.open).toBe(true);
+  expect(dialog.hasAttribute('open')).toBe(true);
+  expect(dialog.getBoundingClientRect().height).toBeGreaterThan(0);
+
+  dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+  dialog.close('confirm');
+  expect(dialog.open).toBe(false);
+  expect(dialog.hasAttribute('open')).toBe(false);
+  expect(dialog.returnValue).toBe('confirm');
+  expect(events).toEqual(['cancel', 'close:confirm']);
+
+  // Calling close() on an already closed dialog is a no-op and does not fire another close event.
+  dialog.close('ignored');
+  expect(dialog.returnValue).toBe('confirm');
+  expect(events).toEqual(['cancel', 'close:confirm']);
+
+  dialog.show();
+  expect(dialog.open).toBe(true);
+  dialog.close();
+  expect(dialog.open).toBe(false);
+  expect(dialog.returnValue).toBe('confirm');
+
+  const detached = ui.document.createElement('dialog') as HTMLDialogElement;
+  expect(() => detached.showModal()).toThrow(UiDomError);
+  expect(() => other.show()).toThrow(UiDomError);
+  expect(() => other.showModal()).toThrow(UiDomError);
+  expect(() => other.close()).toThrow(UiDomError);
+});
+
+it('supports ShadowRoot.getElementById, DocumentFragment.getElementById, document.fonts, and HTMLTableElement.tBodies', async () => {
+  const ui = await create(
+    '<div id="dup">light</div><div id="host"></div><table id="tbl"><tfoot><tr id="f1"><td>foot</td></tr></tfoot><thead><tr id="h1"><th>head</th></tr></thead><tbody id="b1"><tr id="r1"><td>a</td><td>b</td></tr></tbody><tbody id="b2"><tr id="r2"><td>c</td></tr></tbody></table><textarea id="ta" rows="5"></textarea>',
+    false,
+  );
+
+  // 1. ShadowRoot.getElementById & DocumentFragment.getElementById
+  const hostEl = required(ui.document.getElementById('host'));
+  const shadow = hostEl.attachShadow({ mode: 'open' });
+  shadow.innerHTML = '<span id="dup">shadow</span><b id="only-shadow">ok</b>';
+  expect(shadow.getElementById('dup')?.textContent).toBe('shadow');
+  expect(shadow.getElementById('only-shadow')?.textContent).toBe('ok');
+  expect(shadow.getElementById('host')).toBeNull();
+  expect(ui.document.getElementById('dup')?.textContent).toBe('light');
+  expect(ui.document.getElementById('only-shadow')).toBeNull();
+
+  const frag = ui.document.createDocumentFragment();
+  const fragChild = ui.document.createElement('span');
+  fragChild.id = 'in-frag';
+  frag.append(fragChild);
+  expect(frag.getElementById('in-frag')).toBe(fragChild);
+  expect(frag.getElementById('missing')).toBeNull();
+
+  // 2. document.fonts (FontFaceSet EventTarget + ready + addFont loadingdone)
+  const fonts = ui.document.fonts;
+  expect(fonts).toBeDefined();
+  expect(fonts.status).toBe('loaded');
+  expect(await fonts.ready).toBe(fonts);
+  expect(fonts.check('16px sans-serif')).toBe(true);
+  expect(await fonts.load('16px sans-serif')).toEqual([]);
+  let doneEvents = 0;
+  const onDone = () => {
+    doneEvents += 1;
+  };
+  fonts.addEventListener('loadingdone', onDone);
+  ui.addFont(new Uint8Array());
+  expect(doneEvents).toBe(1);
+  fonts.removeEventListener('loadingdone', onDone);
+  ui.addFont(new Uint8Array());
+  expect(doneEvents).toBe(1);
+
+  // 3. HTMLTableElement.tBodies / tHead / tFoot / rows / cells + textarea.rows
+  const table = required(ui.document.getElementById('tbl')) as HTMLTableElement;
+  expect(table.tBodies.length).toBe(2);
+  expect(table.tBodies[0]?.id).toBe('b1');
+  expect(table.tBodies[1]?.id).toBe('b2');
+  expect(table.tHead?.querySelector('tr')?.id).toBe('h1');
+  expect(table.tFoot?.querySelector('tr')?.id).toBe('f1');
+  expect(Array.from(table.rows).map((r) => r.id)).toEqual(['h1', 'r1', 'r2', 'f1']);
+  expect(Array.from(required(table.tBodies[0]).rows).map((r) => r.id)).toEqual(['r1']);
+  expect(table.rows[1]?.cells.length).toBe(2);
+  const ta = required(ui.document.getElementById('ta')) as HTMLTextAreaElement;
+  expect(ta.rows).toBe(5);
 });

@@ -26,6 +26,7 @@ import {
   AmbientLight,
   type Camera,
   DirectionalLight,
+  HemisphereLight,
   type Material,
   type Object3D,
   PointLight,
@@ -37,8 +38,29 @@ import {
   type ToneMapping,
 } from 'three/src/Three.Core.js';
 import { afterAll, expect } from 'vitest';
-import { SURFACE_INPUTS } from '../node-inputs';
 import { SIZE } from './render.fixture';
+
+const SURFACE_INPUT_FIELDS = [
+  'colorNode',
+  'opacityNode',
+  'alphaTestNode',
+  'emissiveNode',
+  'roughnessNode',
+  'metalnessNode',
+  'normalNode',
+  'aoNode',
+  'positionNode',
+  'outputNode',
+  'clearcoatNode',
+  'clearcoatRoughnessNode',
+  'sheenNode',
+  'sheenRoughnessNode',
+  'specularIntensityNode',
+  'specularColorNode',
+  'transmissionNode',
+  'thicknessNode',
+  'iorNode',
+] as const;
 
 let deviceOwner: OriginalRenderer | undefined;
 let devicePromise: Promise<GPUDevice> | undefined;
@@ -115,7 +137,14 @@ export async function renderReference(
       resources.copy(source, copy);
     }
   }
-  const constructors = { AmbientLight, DirectionalLight, PointLight, SpotLight, RectAreaLight };
+  const constructors = {
+    AmbientLight,
+    DirectionalLight,
+    HemisphereLight,
+    PointLight,
+    SpotLight,
+    RectAreaLight,
+  };
   const replaceLights = (parent: Object3D) => {
     for (const child of [...parent.children]) {
       const Constructor =
@@ -264,7 +293,7 @@ class ReferenceResources {
   }
 
   private copyNodeInputs(value: Material, copy: Material): void {
-    for (const field of Object.keys(SURFACE_INPUTS)) {
+    for (const field of SURFACE_INPUT_FIELDS) {
       const node = (
         value as unknown as Record<
           string,

@@ -131,21 +131,16 @@ function hasCurrentCompilerProfile(value: unknown): boolean {
   );
 }
 
-function hasCurrentArtifactFacts(value: PublishedArtifactFacts): boolean {
-  return (
-    /^[a-f0-9]{8}$/.test(value.hash ?? '') &&
-    /^[a-f0-9]{64}$/.test(value.sourceDigest ?? '') &&
-    hasCurrentCompilerProfile(value.compilerProfile) &&
-    isShaderReflection(value.reflection)
-  );
-}
-
 function hasCurrentSourceReflection(value: PublishedArtifactFacts): boolean {
   return (
     /^[a-f0-9]{8}$/.test(value.hash ?? '') &&
     /^[a-f0-9]{64}$/.test(value.sourceDigest ?? '') &&
     isShaderReflection(value.reflection)
   );
+}
+
+function hasCurrentArtifactFacts(value: PublishedArtifactFacts): boolean {
+  return hasCurrentSourceReflection(value) && hasCurrentCompilerProfile(value.compilerProfile);
 }
 
 function hasRequiredEntryPoints(
@@ -240,6 +235,12 @@ const packagedEngineInputs = new Map<
  * Dawn preparation across source edits; using it would publish shaders whose
  * bindings no longer match the renderer, so any mismatch compiles from source.
  */
+function warnOnce(key: string, message: string): void {
+  if (reportedStaleProfiles.has(key)) return;
+  reportedStaleProfiles.add(key);
+  console.warn(message);
+}
+
 export function packagedProfileMatchesSource(
   recordedDigest: string | undefined,
   shaderSourceRoot: string | undefined,
@@ -248,12 +249,10 @@ export function packagedProfileMatchesSource(
   const current =
     shaderSourceRoot === undefined ? undefined : engineShaderSourceDigest(shaderSourceRoot);
   if (recordedDigest !== undefined && recordedDigest === current) return true;
-  if (!reportedStaleProfiles.has(label)) {
-    reportedStaleProfiles.add(label);
-    console.warn(
-      `[forgeax-shader] packaged engine shader profile ${label} was not prepared from the current engine WGSL sources; compiling engine shaders from source. Re-prepare or delete the profile to silence this.`,
-    );
-  }
+  warnOnce(
+    label,
+    `[forgeax-shader] packaged engine shader profile ${label} was not prepared from the current engine WGSL sources; compiling engine shaders from source. Re-prepare or delete the profile to silence this.`,
+  );
   return false;
 }
 
@@ -263,33 +262,27 @@ export function loadPackagedEngineShaderInputs(
 ): PackagedEngineShaderInputs | null {
   if (process.env.FORGEAX_ENGINE_SHADER_SOURCE_BUILD === '1') return null;
   const require = createRequire(import.meta.url);
-  let packageRoot: string;
-  try {
-    packageRoot = dirname(require.resolve('@forgeax/engine-vite-plugin-shader/package.json'));
-  } catch {
-    return null;
-  }
+  const resolvePkgDir = (pkg: string): string | undefined => {
+    try {
+      return dirname(require.resolve(`${pkg}/package.json`));
+    } catch {
+      return undefined;
+    }
+  };
+  const packageRoot = resolvePkgDir('@forgeax/engine-vite-plugin-shader');
+  if (packageRoot === undefined) return null;
   // SSAO is an independent utility entry, not a material compilation axis.
   const profile = pointShadows ? 'point-ssao' : 'base-ssao';
   const containerPath = resolve(packageRoot, 'dist/engine-inputs', PACKAGED_PROFILES_FILE);
   if (!existsSync(containerPath)) {
-    if (!reportedStaleProfiles.has(containerPath)) {
-      reportedStaleProfiles.add(containerPath);
-      console.warn(
-        `[forgeax-shader] no packaged engine shader profile ${profile}; prepare it from the Engine checkout with: node scripts/forgeax/prepare-shader-release-inputs.mjs --build --profile ${profile}`,
-      );
-    }
+    warnOnce(
+      containerPath,
+      `[forgeax-shader] no packaged engine shader profile ${profile}; prepare it from the Engine checkout with: node scripts/forgeax/prepare-shader-release-inputs.mjs --build --profile ${profile}`,
+    );
     return null;
   }
-  let shaderSourceRoot: string | undefined;
-  try {
-    shaderSourceRoot = resolve(
-      dirname(require.resolve('@forgeax/engine-shader/package.json')),
-      'src',
-    );
-  } catch {
-    shaderSourceRoot = undefined;
-  }
+  const shaderPkgRoot = resolvePkgDir('@forgeax/engine-shader');
+  const shaderSourceRoot = shaderPkgRoot === undefined ? undefined : resolve(shaderPkgRoot, 'src');
   const bytes = readFileSync(containerPath);
   const digest = createHash('sha256').update(bytes).digest('hex');
   if (packagedContainer?.digest !== digest) {
@@ -354,10 +347,8 @@ export function loadPackagedEngineShaderInputs(
 }
 
 function reportUnavailableProfile(label: string, profile: string, reason: string): void {
-  const key = `${label}:${reason}`;
-  if (reportedStaleProfiles.has(key)) return;
-  reportedStaleProfiles.add(key);
-  console.warn(
+  warnOnce(
+    `${label}:${reason}`,
     `[forgeax-shader] packaged engine shader profile ${label}: ${reason}; compiling engine shaders from source. Prepare it from the Engine checkout with: node scripts/forgeax/prepare-shader-release-inputs.mjs --build --profile ${profile}`,
   );
 }

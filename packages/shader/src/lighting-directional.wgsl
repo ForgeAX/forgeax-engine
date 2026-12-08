@@ -1,4 +1,13 @@
 #define_import_path forgeax_pbr::lighting_directional
+#ifdef EYE_SHADING_MODEL
+#import forgeax_pbr::brdf::{eyeDirectLobes}
+#endif
+#ifdef HAIR_SHADING_MODEL
+#import forgeax_pbr::brdf::{hairDirectLobes}
+#endif
+#ifdef SHEEN_AVAILABLE
+#import forgeax_pbr::sheen::{SheenLayer, evaluateDirectSheen}
+#endif
 
 // Directional BRDF and layered CSM receiver. Native CSM shares a bounded
 // caster-depth budget with authored normal offsets, then compares the receiver
@@ -7,8 +16,11 @@
 // native point loads where available and a portable comparison fallback.
 
 #import forgeax_view::common::{view, shadowMap, shadowSampler, shadowCasterCascade, directionalShadowCasterBias}
-#import forgeax_pbr::brdf::{DirectLobes, directLobesRadiance, standardOpaqueSpecularEnergy, halfVectorTerms, directLightingAlpha, sunDiscSpecularTerms}
-#import forgeax_pbr::shadow_pcf::{sample_shadow_2d_nearest, sample_shadow_2d, sample_shadow_2d_vogel, sample_shadow_2d_soft, shadow_vogel_rotation, SHADOW_VOGEL_OFFSETS, shadow_sample_compare}
+#import forgeax_pbr::brdf::{DirectLobes, thinSurfaceTransmission, directLobesRadiance, halfVectorTerms, directLightingAlpha, sunDiscSpecularTerms, d_ggx, v_smith, standardOpaqueSpecularWithDv}
+#ifdef ANISOTROPY_AVAILABLE
+#import forgeax_pbr::anisotropy::{AnisotropicLobe, anisotropicDVisibility}
+#endif
+#import forgeax_pbr::shadow_pcf::{filteredSubsurfaceShadow, sample_shadow_2d_nearest, sample_shadow_2d, sample_shadow_2d_vogel, sample_shadow_2d_soft, shadow_vogel_rotation, SHADOW_VOGEL_OFFSETS, shadow_sample_compare}
 #ifdef DIRECTIONAL_PCSS_AVAILABLE
 #import forgeax_pbr::shadow_pcf::{shadow_clamp_texel_to_tile, shadow_load_raw_depth}
 #endif
@@ -424,10 +436,19 @@ fn evalDirectionalNoShadowLobes(
   F0         : vec3<f32>,
   transmission : vec3<f32>,
   useDirectDfgLut: bool,
+#ifdef ANISOTROPY_AVAILABLE
+  anisotropic : AnisotropicLobe,
+#endif
+#ifdef SHEEN_AVAILABLE
+  sheen : SheenLayer,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
 ) -> DirectLobes {
+#ifdef HAIR_SHADING_MODEL
+  return hairDirectLobes(viewDir, normalize(-view.lightDir), view.lightColor);
+#else
   let l = normalize(-view.lightDir);
   let signedNDotL = dot(normal, l);
   let nDotL = max(signedNDotL, 0.0);
@@ -439,29 +460,47 @@ fn evalDirectionalNoShadowLobes(
   // (view.sunSourceRadius = sin(half angle) > 0) SphereMaxNoH and
   // EnergyNormalization replace them (BRDF.ush:63-137, ShadingModels.ush:122-160).
   // sunSourceRadius = 0 takes the point-light branch and is bit-identical to it.
-  var nDotH : f32;
+  let viewDotLight = dot(viewDir, l);
   var vDotH : f32;
-  var dEnergy = 1.0;
-  if (view.sunSourceRadius > 0.0) {
-    let disc = sunDiscSpecularTerms(signedNDotL, signedNDotV, dot(viewDir, l), view.sunSourceRadius, directAlpha);
-    nDotH = disc.x;
-    vDotH = disc.y;
-    dEnergy = disc.z;
-  } else {
-    let halfTerms = halfVectorTerms(signedNDotL, signedNDotV, dot(viewDir, l));
-    nDotH = halfTerms.x;
+  var dv : f32;
+#ifdef ANISOTROPY_AVAILABLE
+  if (anisotropic.strength > 0.0) {
+    // The spherical-source adjustment only models the isotropic GGX lobe.
+    let halfTerms = halfVectorTerms(signedNDotL, signedNDotV, viewDotLight);
     vDotH = halfTerms.y;
+    dv = anisotropicDVisibility(anisotropic, l, viewDotLight, nDotV, nDotL, halfTerms.x);
+  } else
+#endif
+  if (view.sunSourceRadius > 0.0) {
+    let disc = sunDiscSpecularTerms(signedNDotL, signedNDotV, viewDotLight, view.sunSourceRadius, directAlpha);
+    vDotH = disc.y;
+    dv = d_ggx(disc.x, directAlpha) * disc.z * v_smith(nDotV, nDotL, directAlpha);
+  } else {
+    let halfTerms = halfVectorTerms(signedNDotL, signedNDotV, viewDotLight);
+    vDotH = halfTerms.y;
+    dv = d_ggx(halfTerms.x, directAlpha) * v_smith(nDotV, nDotL, directAlpha);
   }
-  let specular = standardOpaqueSpecularEnergy(directAlpha, F0, nDotV, nDotL, nDotH, vDotH, dEnergy,
+  var specular = standardOpaqueSpecularWithDv(directAlpha, F0, nDotV, nDotL, vDotH, dv,
     useDirectDfgLut,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
   );
-  let transmitted = transmission * (max(-signedNDotL, 0.0) / 3.14159265);
-  let diffuse = (1.0 - metallic) * baseColor / 3.14159265;
+  var diffuse = (1.0 - metallic) * baseColor / 3.14159265;
+#ifdef SHEEN_AVAILABLE
+  let nh = halfVectorTerms(signedNDotL, signedNDotV, viewDotLight).x;
+  let layered = evaluateDirectSheen(diffuse, specular, sheen, nDotV, nDotL, nh, vDotH);
+  diffuse = layered.diffuse;
+  specular = layered.specular;
+#endif
+#ifdef EYE_SHADING_MODEL
+  return eyeDirectLobes(l, nDotL, diffuse, specular, view.lightColor, F0, vDotH);
+#else
+  let transmitted = transmission * thinSurfaceTransmission(signedNDotL, viewDotLight);
   return DirectLobes((diffuse + specular) * view.lightColor * nDotL + transmitted * view.lightColor,
     diffuse * view.lightColor * nDotL, specular * view.lightColor * nDotL + transmitted * view.lightColor);
+#endif
+#endif
 }
 
 fn evalDirectionalNoShadow(
@@ -478,6 +517,12 @@ fn evalDirectionalNoShadow(
 #endif
 ) -> vec3<f32> {
   return directLobesRadiance(evalDirectionalNoShadowLobes(normal, viewDir, baseColor, metallic, alphaSq, F0, transmission, useDirectDfgLut,
+#ifdef ANISOTROPY_AVAILABLE
+    AnisotropicLobe(),
+#endif
+#ifdef SHEEN_AVAILABLE
+    SheenLayer(),
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
@@ -571,6 +616,32 @@ fn evalProjectedDirectionalShadow(
 }
 #endif
 
+// Decode optical thickness in centimeters from the reverse-Z orthographic CSM.
+fn cascadeTransmissionVisibility(worldPos : vec3f, layer : u32, layerBase : u32, opacity : f32) -> f32 {
+  let matrix = _cascadeLightViewProj(layer);
+  let projected = matrix * vec4f(worldPos, 1.0);
+  let coord = projected.xyz / projected.w;
+  if (!(all(abs(coord.xy) <= vec2f(1.0)) && coord.z >= 0.0 && coord.z <= 1.0)) { return 1.0; }
+  let aspect = max(view.splitPlanes[3].w, 0.0001);
+  let scale = select(vec2f(1.0), min(vec2f(1.0), vec2f(aspect, 1.0 / aspect)), view.splitPlanes[3].w > 0.0);
+  return filteredSubsurfaceShadow(shadowMap, coord.xy * vec2f(0.5, -0.5) + 0.5, scale, i32(layer + layerBase),
+    coord.z, 100.0 * view.splitPlanes[layer].z, 0.0, false, opacity);
+}
+
+fn directionalTransmissionVisibility(worldPos : vec3f, viewDepth : f32, layerBase : u32, opacity : f32) -> f32 {
+  let count = u32(view.cascadeCount);
+  if (count == 0u || viewDepth > view.splitPlanes[max(count, 1u) - 1u].x) { return 1.0; }
+#ifdef DIRECTIONAL_SHADOW_SIMPLE
+  return cascadeTransmissionVisibility(worldPos, 0u, layerBase, opacity);
+#else
+  let layer = pickCascadeLayer(viewDepth, count);
+  let current = cascadeTransmissionVisibility(worldPos, layer, layerBase, opacity);
+  let blend = directionalCascadeBlend(layer, count, viewDepth);
+  if (blend <= 0.0) { return current; }
+  return mix(current, cascadeTransmissionVisibility(worldPos, layer + 1u, layerBase, opacity), blend);
+#endif
+}
+
 fn evalDirectionalShadowFactorAtPixel(
   normal   : vec3<f32>,
   worldPos : vec3<f32>,
@@ -647,56 +718,9 @@ fn evalDirectionalVolumeShadowFactor(
   return mix(current, next, blend);
 }
 
-// `evalDirectional` evaluates the GGX direct-lighting term for the single
-// directional light carried in `view.lightDir / view.lightColor`. CSM
-// pathway: pick cascade layer from viewZ + splitPlanes, sample that layer
-// via the matching lightViewProj, optionally blend with the next
-// cascade across a `cascadeBlend`-wide boundary band.
-//
-// feat-20260624 M1' / w3 (D-1): body now delegates the brdf math to
-// `evalDirectionalNoShadow` and multiplies the cascade shadow factor at
-// the call site (mirrors `evalPoint` / `evalSpot` shape). Output is
-// mathematically equivalent to the pre-refactor inline form — mesh PBR
-// pixel-parity bench is the regression guard (w8).
 // Preserve the coordinate-free public helper for custom receivers. Built-in
 // raster receivers supply framebuffer coordinates to the shared pixel path.
 fn evalDirectionalShadowFactor(normal: vec3<f32>, worldPos: vec3<f32>,
   viewZ: f32, layerBase: u32) -> f32 {
   return evalDirectionalShadowFactorAtPixel(normal, worldPos, viewZ, layerBase, worldPos.xy);
-}
-
-fn evalDirectional(
-  normal     : vec3<f32>,
-  viewDir    : vec3<f32>,
-  baseColor  : vec3<f32>,
-  metallic   : f32,
-  alphaSq    : f32,
-  F0         : vec3<f32>,
-  worldPos   : vec3<f32>,
-  viewZ      : f32,
-  useDirectDfgLut: bool,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-  directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
-#endif
-) -> vec3<f32> {
-  // No-shadow brdf body (factored out — same expression as the prior
-  // inline form, multiplied by shadow factor below). Reuse keeps the
-  // mesh PBR output byte-equivalent and gives sprite-lit a shared
-  // shadow-free entry point.
-  let lit = evalDirectionalNoShadow(normal, viewDir, baseColor, metallic, alphaSq, F0, vec3<f32>(0.0),
-    useDirectDfgLut,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
-#endif
-  );
-
-  // Cascade selection + layer sampling (AC-03 / AC-05 / AC-06 / AC-10).
-  // feat-20260613-csm-cascaded-shadow-maps M5 / w18: uses inline 9-tap PCF
-  // inside `_sampleShadowForCascade` rather than the shared sample_shadow_2d
-  // (forgeax_pbr::shadow_pcf used by point-light) — the cascade dispatch
-  // wraps the kernel per-tile so the shared core's `(uv, currentDepth)`
-  // entry shape doesn't fit (it expects pre-projected light-space coords;
-  // CSM derives them per-cascade after dispatch). F-J-1 future-tracks the
-  // dedup once `forgeax_view::cascade` lands as its own module (post-#387).
-  return lit * evalDirectionalShadowFactor(normal, worldPos, viewZ, 0u);
 }

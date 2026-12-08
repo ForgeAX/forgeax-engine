@@ -1,3 +1,4 @@
+import { isNonEmptyString, isNonNegInt, isPosInt } from '../_guards.js';
 import { AssetError } from '../asset-error-contracts.js';
 import { err, ok, type Result } from '../result.js';
 import type {
@@ -7,7 +8,12 @@ import type {
 } from '../runtime-contracts.js';
 import { isShaderReflection, type ManifestEntry } from '../runtime-contracts.js';
 import { sha256 } from '../sha256.js';
-import type { CustomTextureMipPolicy, TextureMipPolicy, TextureShape } from './asset.js';
+import type {
+  CustomTextureMipPolicy,
+  TextureAsset,
+  TextureMipPolicy,
+  TextureShape,
+} from './asset.js';
 import { mipDimension, numMipLevels } from './mips.js';
 
 export type GpuTextureMipFilter =
@@ -84,6 +90,19 @@ export interface GeneratedTextureSource {
   readonly kind: 'generated';
   readonly generator: string;
   readonly output: string;
+}
+
+/** GPU-only texture identity; pixels and mip levels belong to its consuming Renderer. */
+export interface GpuTextureAsset extends GeneratedTextureDescriptor {
+  readonly kind: 'gpu-texture';
+  readonly source: GeneratedTextureSource;
+}
+
+/** Texture assets accepted by GPU sampling consumers. CPU image APIs retain TextureAsset. */
+export type SampledTextureAsset = TextureAsset | GpuTextureAsset;
+
+export function isGpuTextureAsset(asset: { readonly kind: string }): asset is GpuTextureAsset {
+  return asset.kind === 'gpu-texture';
 }
 
 const only = (value: Record<string, unknown>, keys: readonly string[]) =>
@@ -211,9 +230,7 @@ function validateGenerationMips(
   if (object(mips) && mips.kind === 'custom') {
     if (
       !only(mips, ['kind', 'levelCount']) ||
-      typeof mips.levelCount !== 'number' ||
-      !Number.isSafeInteger(mips.levelCount) ||
-      mips.levelCount < 1 ||
+      !isPosInt(mips.levelCount) ||
       mips.levelCount > numMipLevels(target.extent) ||
       target.viewDimension === '3d'
     )
@@ -235,13 +252,14 @@ function collectResources(
 ): Result<Map<string, Record<string, unknown>>, AssetError> {
   const resources = new Map<string, Record<string, unknown>>();
   for (const [name, descriptor] of [...Object.entries(outputs), ...Object.entries(transient)]) {
+    const output = Object.hasOwn(outputs, name);
     if (
       !NAME.test(name) ||
       resources.has(name) ||
       !object(descriptor) ||
       !only(
         descriptor,
-        Object.hasOwn(outputs, name)
+        output
           ? ['shape', 'format', 'colorSpace', 'mips', 'mipFilter']
           : ['shape', 'format', 'mips'],
       ) ||
@@ -250,15 +268,13 @@ function collectResources(
       return invalid('distinct named output and transient descriptors');
     const shape = validateTargetShape(descriptor);
     if (!shape.ok) return shape;
-    const output = Object.hasOwn(outputs, name);
     const mipPolicy = validateGenerationMips(descriptor, output);
     if (!mipPolicy.ok) return mipPolicy;
-    if (
-      output &&
-      descriptor.colorSpace !== (String(descriptor.format).endsWith('-srgb') ? 'srgb' : 'linear')
-    )
-      return invalid('matching output format and color space');
-    if (Object.hasOwn(outputs, name)) {
+    if (output) {
+      if (
+        descriptor.colorSpace !== (String(descriptor.format).endsWith('-srgb') ? 'srgb' : 'linear')
+      )
+        return invalid('matching output format and color space');
       if (
         descriptor.shape.viewDimension === '3d' &&
         (descriptor.mips as { kind: string }).kind !== 'none'
@@ -361,9 +377,7 @@ export function textureGenerationMipShape(shape: TextureShape, level: number): T
 }
 
 function validMipIndex(level: unknown): level is number | undefined {
-  return (
-    level === undefined || (typeof level === 'number' && Number.isSafeInteger(level) && level >= 0)
-  );
+  return level === undefined || isNonNegInt(level);
 }
 
 function representable(number: unknown, scalarKind: string): boolean {
@@ -536,28 +550,25 @@ function validateProgramPass(
     JSON.stringify(receipt.colorFormats) !== JSON.stringify(formats)
   )
     return invalid('each pass matches its build-validated fragment output interface');
+  const selected = isShaderReflection(reflection)
+    ? reflection.entryPoints?.find(
+        (e) => e.stage === 'fragment' && e.name === pass.program.fragmentEntry,
+      )
+    : undefined;
   if (
     !isShaderReflection(reflection) ||
-    !reflection.entryPoints?.some(
-      (e) => e.stage === 'fragment' && e.name === pass.program.fragmentEntry,
-    ) ||
-    !reflection.entryPoints.some((e) => e.stage === 'vertex' && e.name === 'vs_generator')
+    selected === undefined ||
+    !reflection.entryPoints?.some((e) => e.stage === 'vertex' && e.name === 'vs_generator')
   )
     return invalid(
       'each generator pass resolved to a prepared full-screen vertex/fragment program',
     );
-  const selected = reflection.entryPoints?.find(
-    (e) => e.stage === 'fragment' && e.name === pass.program.fragmentEntry,
-  );
-  if (selected === undefined) return invalid('a selected fragment entry');
   const globals = reflection.boundGlobals.filter((global) =>
     selected.bindings.some(
       (binding) => binding.group === global.group && binding.binding === global.binding,
     ),
   );
-  const valid = validateBindings(globals, pass, values);
-  if (!valid.ok) return valid;
-  return ok(undefined);
+  return validateBindings(globals, pass, values);
 }
 
 function validateProgramClosure(
@@ -566,8 +577,7 @@ function validateProgramClosure(
 ): Result<void, AssetError> {
   if (
     !object(value.programs) ||
-    typeof value.programs.compilerFingerprint !== 'string' ||
-    value.programs.compilerFingerprint.length === 0 ||
+    !isNonEmptyString(value.programs.compilerFingerprint) ||
     !Array.isArray(value.programs.entries) ||
     !Array.isArray(value.programs.passes) ||
     value.programs.passes.length !== value.passes.length
@@ -612,16 +622,13 @@ function validateTargetShape(descriptor: Record<string, unknown>): Result<void, 
     ...(shape.viewDimension === '2d-array' ? [shape.extent.layers] : []),
     ...(shape.viewDimension === '3d' ? [shape.extent.depth] : []),
   ];
-  if (
-    !dims.every((n) => typeof n === 'number' && Number.isSafeInteger(n) && n > 0) ||
-    !FORMATS.has(String(descriptor.format))
-  )
+  if (!dims.every(isPosInt) || !FORMATS.has(String(descriptor.format)))
     return invalid('positive integer extents and supported uncompressed generation formats');
   return ok(undefined);
 }
 
 function hasPublishedGenerationModule(program: unknown): program is Record<string, unknown> {
-  return object(program) && typeof program.module === 'string' && program.module.length > 0;
+  return object(program) && isNonEmptyString(program.module);
 }
 
 function validatePassShape(

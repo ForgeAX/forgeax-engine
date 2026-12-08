@@ -145,10 +145,9 @@ export function merge(out: Box2, a: Box2Like, b: Box2Like): Box2 {
   return out;
 }
 
-/** Grow the box by a non-negative amount on each side. */
-export function grow(out: Box2, box: Box2Like, amount: Vec2Like): Box2 {
-  const x = Math.abs(amount[0] as number);
-  const y = Math.abs(amount[1] as number);
+function expandBox(out: Box2, box: Box2Like, amount: Vec2Like, sign: 1 | -1): Box2 {
+  const x = Math.abs(amount[0] as number) * sign;
+  const y = Math.abs(amount[1] as number) * sign;
   out[0] = (box[0] as number) - x;
   out[1] = (box[1] as number) - y;
   out[2] = (box[2] as number) + x;
@@ -156,13 +155,12 @@ export function grow(out: Box2, box: Box2Like, amount: Vec2Like): Box2 {
   return out;
 }
 
+/** Grow the box by a non-negative amount on each side. */
+export function grow(out: Box2, box: Box2Like, amount: Vec2Like): Box2 {
+  return expandBox(out, box, amount, 1);
+}
+
 /** Shrink the box by a non-negative amount on each side. */
 export function shrink(out: Box2, box: Box2Like, amount: Vec2Like): Box2 {
-  const x = Math.abs(amount[0] as number);
-  const y = Math.abs(amount[1] as number);
-  out[0] = (box[0] as number) + x;
-  out[1] = (box[1] as number) + y;
-  out[2] = (box[2] as number) - x;
-  out[3] = (box[3] as number) - y;
-  return out;
+  return expandBox(out, box, amount, -1);
 }

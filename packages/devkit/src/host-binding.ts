@@ -5,6 +5,7 @@ import {
   HostAssemblyError,
   validateHostAssembly,
 } from '@forgeax/engine-host/protocol';
+import type { InlineConfig, PluginOption } from 'vite';
 
 export type DevKitWorkspacePage = NonNullable<DevKitHostBinding['workspace']> & {
   readonly assembly?: HostAssembly;
@@ -44,6 +45,7 @@ export interface DevKitHostBinding {
   readonly pages?: DevKitProjectPages;
   /** Optional connection projection; does not mutate the borrowed Host's assembly. */
   readonly frontendAssembly?: HostAssembly | undefined;
+  readonly scenePreviewLighting?: true | undefined;
   /** Trusted immutable module supplied by the frontend owner, separate from wire program identity. */
   readonly frontendModule?:
     | {
@@ -61,6 +63,11 @@ export interface DevKitHostBinding {
     readonly admissionToken: string;
   };
 }
+/** A workspace target that previews resources rather than playing the game. */
+export function isWorkspacePreview(host: DevKitHostBinding | undefined): boolean {
+  return host?.workspace !== undefined && host.workspace.execution !== 'game';
+}
+
 declare module '@forgeax/engine-plugin' {
   interface EngineContextServices {
     devkitHostBinding: DevKitHostBinding;
@@ -92,9 +99,8 @@ export function validateHostBinding(binding: DevKitHostBinding): void {
   if (
     binding.workspace &&
     Object.values(binding.workspace).some((value) => typeof value !== 'string' || !value)
-  ) {
+  )
     hostBindingError('workspace identity and admission token must be nonempty');
-  }
   if (
     binding.frontendAssembly === undefined &&
     binding.workspace?.execution !== 'game' &&
@@ -115,4 +121,38 @@ export function composeBoundHostAssembly(
     ...(root ? { root } : {}),
     ...(current.config === undefined ? {} : { config: current.config }),
   });
+}
+
+/** Project resources exist before Vite can adopt the configuration into a server. */
+export function preparedProjectSession(config: {
+  readonly plugins?: readonly PluginOption[] | undefined;
+}) {
+  return config.plugins
+    ?.flat()
+    .find(
+      (plugin) =>
+        plugin &&
+        typeof plugin === 'object' &&
+        'name' in plugin &&
+        plugin.name === 'forgeax:project-session',
+    ) as { inputPaths(): readonly string[]; disposeUnadopted(): Promise<void> } | undefined;
+}
+
+export async function adoptProjectConfig<T>(
+  config: InlineConfig,
+  adopt: () => Promise<T>,
+  isAdopted?: () => boolean,
+): Promise<T> {
+  try {
+    return await adopt();
+  } catch (cause) {
+    // A Vite restart may adopt its next root before listening fails. That server owns disposal.
+    if (isAdopted?.()) throw cause;
+    try {
+      await preparedProjectSession(config)?.disposeUnadopted();
+    } catch (cleanup) {
+      throw new AggregateError([cause, cleanup], 'Project server admission and cleanup failed');
+    }
+    throw cause;
+  }
 }

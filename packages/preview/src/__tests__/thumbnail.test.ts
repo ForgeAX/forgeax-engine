@@ -1,6 +1,6 @@
 import type { CatalogEntry } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { previewThumbnailInput } from '../thumbnail.js';
+import { previewThumbnailInput } from '../host.js';
 
 const row = (guid: string, digest: string, refs: string[] = []): CatalogEntry => ({
   guid,

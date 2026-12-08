@@ -80,7 +80,7 @@ r187 canvas size/DPR/viewport/scissor 以 renderer.getCanvasTarget() 为准，se
 
 Basic/Lambert/Standard/Physical/line/point/Sprite NodeMaterial 的 colorNode/opacityNode 接原 UniformNode 或普通2D texture node，Lambert/Standard/Physical 另接 emissiveNode；Standard/Physical roughnessNode/metalnessNode 为 uniform。Physical 另投影 uniform clearcoat/roughness、sheen/roughness、specular intensity/color、IOR，替换普通 value/map，使用同 native parameter，bounds 见 README。另投影 uniform iridescence amount/IOR/absolute thickness、transmission/thickness/attenuation distance/color。transmission node 存在（即使零）选 sorted transparency/double passes。
 
-SpriteNodeMaterial 接 uniform positionNode Vector3、rotation finite float、scale positive finite Vector2。scene override 继承 source position，rotation/scale 保持 override selection。LineDashed 接 uniform offset/dashScale/dashSize/gapSize，经 lineDistance 投影，dashSize>0、gap>=0、scale 可 signed/zero。transform-only edit 复用 material asset。anisotropyNode 因 captured native gap 仍拒。Normal/Matcap/未列 graph field 保持 null。无 callback/operator/ConstNode/Fn/custom UV/LOD/precision override/attachment sampling/runtime graph compile，固定值用普通 color。现 topology/material 边界不变，Physical texture recipe 用 effective selection，可能需显式 build-only cook；publication 前拒 unsupported。
+SpriteNodeMaterial 接 uniform positionNode Vector3、rotation finite float、scale positive finite Vector2。scene override 继承 source position，rotation/scale 保持 override selection。LineDashed 接 uniform offset/dashScale/dashSize/gapSize，经 lineDistance 投影，dashSize>0、gap>=0、scale 可 signed/zero。transform-only edit 复用 material asset。anisotropyNode 仍未纳入 uniform node 的支持范围。拉丝金属可用普通 Physical 的 anisotropy 和 anisotropyRotation。Normal/Matcap/未列 graph field 保持 null。无 callback/operator/ConstNode/Fn/custom UV/LOD/precision override/attachment sampling/runtime graph compile，固定值用普通 color。现 topology/material 边界不变，Physical texture recipe 用 effective selection，可能需显式 build-only cook；publication 前拒 unsupported。
 
 精确 MaterialReferenceNode/TSL.materialReference leaf 可按 ASCII identifier 读单 direct material property，类型 float、Color/vec3、vec4，遵守同 surface fields/model/bounds/map replacement。无 explicit target 取当前 selected material/instance，有 target 替换 selection。独立 value 通过替换 instance property；不更新 source node cache/NodeFrame。Sprite pose 仍 UniformNode-only。path/array/texture/arbitrary graph/custom hook/missing/incompatible value 在 publication 前拒，无 reference JSON hydration。CPU Phong/Toon/SSS/Shadow/Volume/Line2、Basic/StandardNodeLibrary、Lighting、NodeMaterialObserver 仅原 CPU API，不加 native model/renderer；library.fromMaterial 不匹配返回 null。
 
@@ -116,7 +116,11 @@ runtime range factor 是 Three r184 的 clamp(1-(d/c)^4,0,1)^2，KHR 未平方�
 
 ## 可选物理特性
 
-root/child 用 staticSwitches:{feature:true} 开 clearcoat/sheen/anisotropy/iridescence/diffuse transmission，cook/load 所选。省略即关闭，scalar weight 为 runtime data，显式启用零 weight 保留动画代码。glTF 从 extension 推导选择。
+原生根材质通过 `Materials.surface({ shadingModel, ... })` 选择光照模型。自发显示颜色用 `unlit`，常规 PBR 用 `default-lit`，清漆用 `clear-coat`。清漆模型自动选择已编译的涂层，`clearcoat` 调覆盖率，`clearcoatRoughness` 调高光宽度。双面叶片选 `two-sided-foliage`，用 `diffuseTransmission`、透射色和叶脉遮罩调背光。绒布选 `cloth`，用 `clothWeight`（0 到 1）调覆盖权重，用 `sheenColor` 和 `sheenRoughness` 独立调颜色和宽度。叶片模型保留正面反射，并叠加随视角变化的包裹式背光。标准 glTF 漫透射按比例分配两侧的能量。模型自动选用对应开关，所有受光模型都可配自定义 Surface。
+
+底层资产和已有 Standard root/child 用 staticSwitches:{feature:true} 开 clearcoat/sheen/anisotropy/iridescence/diffuse transmission，cook/load 所选。省略即关闭，scalar weight 为 runtime data，显式启用零 weight 保留动画代码。glTF 从 extension 推导选择。
+
+拉丝 Standard 材质使用 anisotropyStrength 和以弧度计的 anisotropyRotation。线性 anisotropyTexture 的 RG 控制方向，B 调制强度。网格需要切线空间。先在直接光下检查旋转 90 度的高光，再关掉直接光检查环境高光。Forward 反射边界见 [Standard 物理材质契约](../../packages/render/README.md#standard-physical-material-authoring)。
 
 ## 透射/折射
 
@@ -137,15 +141,19 @@ factor 是分配而非额外项：反射(1-factor)*baseColor、透射factor*tint
 
 glTF extension 经同字段导入，越界为 gltf-material-physical-invalid。
 
-## Opaque Standard 表面扩散
+## 预积分皮肤
 
-Pack 中 Materials.standard({baseColor,subsurfaceRadius:[9,6,3],subsurfaceWeight:1})，cook/GUID load，经 MeshRenderer 绑定。radius 为 presentation pixel 的 linear RGB support，每项 finite[0,12]，weight finite[0,1]。Deferred profile 选 subsurfaceQuality high/low，renderer 按各 view internal extent 缩放。radius/weight 零走普通路径，无扩散 pass/new target。
+`Materials.surface({ shadingModel: 'preintegrated-skin', baseColor: [1, 1, 1, 1], baseColorTexture, normalTexture, subsurfaceColor: [0.8, 0.32, 0.18], subsurfaceOpacity: 0.35 })` 在明暗交界处逐光源计算有色散射，可用于 Forward 或 Deferred。散射色为零时恢复 Default Lit；Opacity 为 1 时采样平坦响应。自定义 Surface 可通过 `subsurface` 的 RGB 和 A 通道逐像素调制这两个输入。用 `pnpm --dir apps/preview dev:skin-study` 打开同光照的扫描头像并原位切换模型。
 
-该 lane 扩散 direct/已有 environment diffuse，保留 specular/emissive。需 compute/storage texture、float32 HDR filtering/blending、texture-formats-tier2 read-write storage、32KiB workgroup storage，缺能力明确失败。初始支持 opaque single-sample Standard rigid/instanced/skinned，每 view 最多16 active quantized RGB profiles。正 demand 搭 Forward/MSAA/blend/禁 depth-write/single-layer medium/Diffuse GI/cube-planar capture/ray-reference 均失败，不静默改材质。thin diffuse transmission 是局部背光，不是 surface diffusion。
+## Subsurface Profile 皮肤
 
-诊断见 [Render](../../packages/render/README.md#subsurface-surface-diffusion)、RHI Debug。改 author value 前查 published value、第二 lighting-context lane、separated diffuse carrier、cs_subsurface bindings。实现验收 ROI25，API 文档不等于实测质量/性能/完整CI receipt。
+不透明皮肤使用 `Materials.surface({ shadingModel: 'subsurface-profile', baseColor: [1, 1, 1, 1], baseColorTexture, normalTexture })`，相机选单采样 Deferred。场景单位为米，RGB 平均自由程单位为毫米。使用内置皮肤参数，或创建含 `surfaceAlbedo`、`meanFreePathMm` 的共享 `subsurface-profile` 资产，通过 `profile` 传入 GUID。实例可覆盖 GUID。线性 `scatterMaskTexture` 红通道乘以 `scatterMask`，像素遮罩不超过 0.10 时使用普通光照。
+
+运行 `pnpm --dir apps/preview dev:shading-models`，打开 `/?shadingModel=head-profile` 或 `/?shadingModel=head-off`。保持 `distance=near|far` 和 `quality=low|high` 相同进行对照。捕获帧可检查材质解析出的组织参数、GBuffer 模型与遮罩、拆分出的漫反射照明和 `fs_subsurface`。[渲染合同](../../packages/render/README.md#subsurface-profile)
 
 ## 投影与非 PBR 材质
+
+按消费者选材质工厂。网格使用 `Materials.surface(...)`；投影盒使用 `Materials.decal(...)`，只写声明的底色、法线和粗糙度通道。在 Pack 中用 `Materials.volume.cloud(...)` 声明云介质，加载后把句柄交给云层。全屏滤镜用 `Materials.postProcess({ module })`；需要场景深度时指定 `reads: ['color', 'depth']`。把加载后的滤镜按执行顺序放进 `Camera.postEffects`。[材质域契约](../../packages/render/README.md#material-domains)
 
 | 需求 | 入口 |
 |:--|:--|
@@ -153,6 +161,7 @@ Pack 中 Materials.standard({baseColor,subsurfaceRadius:[9,6,3],subsurfaceWeight
 | baked object-space normal | normalTexture、normalMapSpace:'object'。 |
 | 平面 relief/trim/grout/panel line | normalTexture、displacementTexture/Scale/Bias、displacementMode:'parallax'；geometry/shadow/bounds 不变。要 normalTexture，忽略 bumpTexture；无 independent metallicTexture，用 metallicRoughnessTexture；transmission 预算不足退 normal mapping，budget 中报告。 |
 | mirror/polished floor | Pack-cooked planarReflection:true，Camera PlanarReflection 同平面；target 不设由 Renderer 按 resolutionScale 管理。 |
+| 代码创建骨骼蒙皮网格（非 glTF 的 `Skin` + `SkeletonAsset`） | 在 `Materials.standard({ ..., skinned: true })` 或 `Materials.surface({ ..., skinned: true })` 传 `skinned: true` 把非 shadow pass 路由到 `forgeax::pbr-skin`（与 `preintegrated-skin` 皮肤次表面着色模型无关）；勿用强切 direct 路径绕过 `skin-receipt-mismatch`。 |
 | blurred glossy/brushed floor | 同上，generateMipmaps:true，roughness*(levels-1)选 mip，不是淡出。 |
 | wet ground/ripple puddle | custom Standard Surface planarReflection:true，frameTime 生 ripple normalWS、pixel roughness 控湿度；camera distortion 为米制法线扭曲半径。 |
 | diffuse 无 highlight | Materials.lambert({baseColor,...}) |
@@ -220,6 +229,10 @@ mount Content 的项目可加载 EngineContent.materials.default（mip checker S
 5. 需 source/derived/binding/draw 证据时 inspect/RHI capture。
 
 admission 原子，unsupported topology、invalid style、lane conflict、缺 unlit forward material 均 structured refusal。读 code/expected/hint/narrowed detail，不从 message 猜支持，不静默替 generic mesh。direct WebGPU probe 是 runtime evidence；clustered unlit、WebGL2 限制、RhiNull 结构分行，Null 不证明 pixel/hardware time。恢复 inspect、修 source/producer、rebuild/cold-cook、重试同 retained/prepared owner，不加 CLI/RPC/registry/cache/ledger。
+
+发片使用 `Materials.surface({ shadingModel: 'hair', baseColor, baseColorTexture, alphaCutoff: 0.48, roughness: 0.35, backlit: 1 })`。网格切线从发根指向发梢，或将这一方向展开到递增的 U。在 `?shadingModel=hair&lights=back` 查看程序化马尾，保留同一逆光切换到 `hair-base` 或 `hair-no-backlit` 做对照。
+
+薄彩色玻璃可用 `Materials.surface({ shadingModel: 'thin-translucent', transmittanceColor: [0.94, 0.4, 0.068] })`。每块单层玻璃网格只需绑定一个材质。线性 RGB 控制透色，`surfaceCoverage` 淡出整块玻璃，`coatingOpacity` 控制漫反射涂层。程序化柜门可在 `?shadingModel=glass-thin` 和 `?shadingModel=glass-alpha` 之间切换对照。
 
 ## 内置 PBR slot
 

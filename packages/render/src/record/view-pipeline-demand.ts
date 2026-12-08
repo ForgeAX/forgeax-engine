@@ -8,11 +8,16 @@ export function visibleSurfacePipelineDemand(profile: StandardProfile | undefine
   return profile?.visibleSurface === true;
 }
 
+/**
+ * Whether the view keeps the GPU-driven raster. A Forward pass that may carry the
+ * reflection fallback attachment is recorded by the direct producer. An admitted inline
+ * trace declares no such attachment, so it keeps the lane.
+ */
 export function gpuDrivenPipelineLane(
   renderPath: 'forward' | 'deferred',
-  reflectionFallbackCandidate: boolean,
+  ssr: { readonly reflectionFallbackCandidate: boolean; readonly forwardInline: boolean },
 ): boolean {
-  return !(reflectionFallbackCandidate && renderPath !== 'deferred');
+  return renderPath === 'deferred' || !ssr.reflectionFallbackCandidate || ssr.forwardInline;
 }
 
 export function hasShadowPipelineDemand(

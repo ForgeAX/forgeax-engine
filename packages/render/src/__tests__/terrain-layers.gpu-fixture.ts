@@ -26,13 +26,13 @@ export async function verifyTerrainLayerEdits(
   const registry = new AssetRegistry(),
     world = new World({ assets: registry });
   registry.installDecoder(samplerContribution.kind, samplerContribution.decoder);
-  const pixels = Uint8Array.from(Array.from({ length: 16 }, () => [255, 128, 0, 255]).flat());
+  const pixels = Uint8Array.from(Array.from({ length: 64 }, () => [255, 128, 0, 255]).flat());
   const texture = registry
     .create({
       kind: 'texture',
       format: 'rgba8unorm',
       colorSpace: 'linear',
-      shape: { viewDimension: '2d', extent: { width: 4, height: 4 } },
+      shape: { viewDimension: '2d', extent: { width: 8, height: 8 } },
       mips: { kind: 'none' },
       data: pixels,
     })
@@ -134,7 +134,7 @@ ${sampling.replace(/^#.*\n/gm, '')}
   let p=array<vec2<f32>,3>(vec2<f32>(-1.0,-1.0),vec2<f32>(3.0,-1.0),vec2<f32>(-1.0,3.0)); return vec4<f32>(p[i],0.0,1.0);
 }
 @fragment fn run()->@location(0) vec4<f32> {
-  let layer=terrain_layer(0, SurfaceInput(material.uv));
+  let layer=terrain_layer(0, material.uv, vec2<f32>(0.0), vec2<f32>(0.0));
   if(material.pad==1u) { return layer.normalHeight; }
   if(material.pad==2u) { return vec4<f32>(layer.orm,0.0); }
   if(material.pad==3u) { return vec4<f32>(layer.emission,0.0); }
@@ -160,7 +160,7 @@ ${sampling.replace(/^#.*\n/gm, '')}
     .unwrap();
   const outputView = device.createTextureView(output, {}).unwrap();
   const read = device.createBuffer({ size: 8 * 256, usage: 9 }).unwrap();
-  const run = async (snapshots: ReturnType<typeof fixed>[], uv = [0.375, 0.375], channel = 0) => {
+  const run = async (snapshots: ReturnType<typeof fixed>[], uv = [0.3125, 0.3125], channel = 0) => {
     const encoder = device.createCommandEncoder().unwrap();
     const buffers = [];
     for (const [index, snapshot] of snapshots.entries()) {
@@ -233,9 +233,29 @@ ${sampling.replace(/^#.*\n/gm, '')}
     for (const buffer of buffers) device.destroyBuffer(buffer).unwrap();
     return result;
   };
+  // The derived layer is rgba16float. WebGPU leaves the precision of a filtered
+  // sample implementation-defined: Vulkan returns the f32 blend, while Apple GPUs
+  // return a filtered half-float texture at half precision (0.316650390625 for
+  // the 0.3167724609375 midpoint). One half-float spacing of the expected value
+  // stays orders of magnitude below the sRGB-after-filter falsifier (~0.15).
+  const halfFloatSpacing = (value: number) =>
+    value === 0 ? 2 ** -24 : 2 ** (Math.floor(Math.log2(Math.abs(value))) - 10);
+  // Layers sample trilinearly with explicit gradients, so every layer read is a
+  // filtered sample under that rule.
+  const expectFiltered = (actual: readonly number[], expected: readonly number[]) => {
+    expect(actual).toHaveLength(expected.length);
+    for (let i = 0; i < expected.length; i++) {
+      const observed = actual[i],
+        wanted = expected[i];
+      assert(observed !== undefined && wanted !== undefined);
+      expect(Math.abs(observed - wanted)).toBeLessThanOrEqual(
+        Math.max(0.00001, halfFloatSpacing(wanted)),
+      );
+    }
+  };
   try {
     const original = fixed();
-    expect((await run([original])).slice(0, 4)).toEqual([1, 0.501953125, 0, 1]);
+    expectFiltered((await run([original])).slice(0, 4), [1, 0.501953125, 0, 1]);
     expect(await run([original], undefined, 1)).toEqual([0, 0, 1, 0]);
     expect(await run([original], undefined, 2)).toEqual([1, 1, 0, 0]);
     expect(await run([original], undefined, 3)).toEqual([0, 0, 0, 0]);
@@ -245,26 +265,31 @@ ${sampling.replace(/^#.*\n/gm, '')}
     const numeric = fixed(),
       shared = fixed(b);
     const values = await run([original, numeric, shared]);
-    expect(values).toEqual([1, 0.501953125, 0, 1, 0.5, 0.501953125, 0, 1, 0.5, 0.501953125, 0, 1]);
+    expectFiltered(values, [1, 0.501953125, 0, 1, 0.5, 0.501953125, 0, 1, 0.5, 0.501953125, 0, 1]);
     const bytes = writes.mock.calls
       .slice(bytesBefore)
       .reduce((sum, call) => sum + call[2].byteLength, 0);
     expect(bytes).toBeLessThan(512);
     expect(sources.resolve(worldRenderResources(world), first)).toBe(a);
     expect(sources.resolve(worldRenderResources(world), second)).toBe(b);
+    // Terrain layers use maxAnisotropy: 8. Software EWA implementations
+    // (Lavapipe, SwiftShader/ANGLE) retain a 1-texel Gaussian footprint even at
+    // zero gradient, so the partial writeRange covers the 3x3 neighborhood of
+    // texel (2, 2) while leaving the rest of the 8x8 source untouched.
     registry
       .writeRange(texture, {
         origin: { x: 1, y: 1 },
-        size: { width: 1, height: 1 },
-        data: new Uint8Array([0, 255, 0, 255]),
+        size: { width: 3, height: 3 },
+        data: Uint8Array.from(Array.from({ length: 9 }, () => [0, 255, 0, 255]).flat()),
       })
       .unwrap();
     expect(adopted()).toEqual([texture]);
     const edited = fixed();
     const beforeRangeUpload = writes.mock.calls.length;
-    expect(await run([original, numeric, edited])).toEqual([
-      1, 0.501953125, 0, 1, 0.5, 0.501953125, 0, 1, 0, 1, 0, 1,
-    ]);
+    expectFiltered(
+      await run([original, numeric, edited]),
+      [1, 0.501953125, 0, 1, 0.5, 0.501953125, 0, 1, 0, 1, 0, 1],
+    );
     expect(
       writes.mock.calls.slice(beforeRangeUpload).reduce((sum, call) => sum + call[2].byteLength, 0),
     ).toBeLessThan(512);
@@ -280,7 +305,7 @@ ${sampling.replace(/^#.*\n/gm, '')}
     // Evict older GPU roots, then replay their retained CPU trees beside the latest version.
     await run([resized]);
     await run([resized]);
-    expect((await run([original, resized])).slice(0, 4)).toEqual([1, 0.501953125, 0, 1]);
+    expectFiltered((await run([original, resized])).slice(0, 4), [1, 0.501953125, 0, 1]);
     // Linearize source texels before filtering, including repeated borders.
     registry
       .update(texture, {
@@ -292,24 +317,6 @@ ${sampling.replace(/^#.*\n/gm, '')}
     adopted();
     const filtered = fixed();
     const average = (0.05126953125 + 0.2158203125 + 1) / 4;
-    // The derived layer is rgba16float. WebGPU leaves the precision of a filtered
-    // sample implementation-defined: Vulkan returns the f32 blend, while Apple GPUs
-    // return a filtered half-float texture at half precision (0.316650390625 for
-    // the 0.3167724609375 midpoint). One half-float spacing of the expected value
-    // stays orders of magnitude below the sRGB-after-filter falsifier (~0.15).
-    const halfFloatSpacing = (value: number) =>
-      value === 0 ? 2 ** -24 : 2 ** (Math.floor(Math.log2(Math.abs(value))) - 10);
-    const expectFiltered = (actual: readonly number[], expected: readonly number[]) => {
-      expect(actual).toHaveLength(expected.length);
-      for (let i = 0; i < expected.length; i++) {
-        const observed = actual[i],
-          wanted = expected[i];
-        assert(observed !== undefined && wanted !== undefined);
-        expect(Math.abs(observed - wanted)).toBeLessThanOrEqual(
-          Math.max(0.00001, halfFloatSpacing(wanted)),
-        );
-      }
-    };
     expectFiltered(await run([filtered], [0.5, 0.5]), [average * 0.5, average, average, 1]);
     expectFiltered(await run([filtered], [0, 0]), [average * 0.5, average, average, 1]);
     registry

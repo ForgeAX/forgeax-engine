@@ -2,11 +2,7 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { LifecycleConstructionError } from '../errors/render';
 import type { DeviceResourceKind, DeviceScopeReceipt } from './resource-types';
 
-export {
-  DEVICE_RESOURCE_KINDS,
-  type DeviceResourceKind,
-  type DeviceScopeReceipt,
-} from './resource-types';
+export * from './resource-types';
 
 export type DeviceScopeState = 'active' | 'retiring' | 'retired' | 'abandoned' | 'disposed';
 
@@ -200,29 +196,25 @@ export class DeviceScope {
     this.children.delete(child);
   }
 
-  retire(): void {
-    if (this.lifecycleState !== 'active' && this.lifecycleState !== 'retiring') return;
-    this.lifecycleState = 'retiring';
+  private terminate(target: 'retired' | 'abandoned' | 'disposed'): void {
+    this.lifecycleState = target === 'retired' ? 'retiring' : target;
     this.clearChildren();
     this._clearResources();
-    this.lifecycleState = 'retired';
+    this.lifecycleState = target;
     this.parent?.detachChild(this);
+  }
+
+  retire(): void {
+    if (this.lifecycleState === 'active' || this.lifecycleState === 'retiring')
+      this.terminate('retired');
   }
 
   abandon(): void {
-    if (this.lifecycleState !== 'active') return;
-    this.lifecycleState = 'abandoned';
-    this.clearChildren();
-    this._clearResources();
-    this.parent?.detachChild(this);
+    if (this.lifecycleState === 'active') this.terminate('abandoned');
   }
 
   dispose(): void {
-    if (this.lifecycleState === 'disposed') return;
-    this.lifecycleState = 'disposed';
-    this.clearChildren();
-    this._clearResources();
-    this.parent?.detachChild(this);
+    if (this.lifecycleState !== 'disposed') this.terminate('disposed');
   }
 
   async replace(

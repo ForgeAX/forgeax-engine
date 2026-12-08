@@ -1,7 +1,7 @@
 #define_import_path forgeax_ray::diffuse_composite
 #import forgeax_ray::screen_reconstruction::{spReconstructionConfidence}
 #import forgeax_view::common::{View, FullscreenOutput, fullscreen_triangle}
-#import forgeax_pbr::gbuffer::{decodeStandardGBufferNormal, standardGBufferValid, decodeStandardReflectance, decodeStandardGBufferReflectance, decodeCompactBaseColor, usesDefaultGBuffer, compactGBufferSubsurface}
+#import forgeax_pbr::gbuffer::{decodeStandardGBufferNormal, standardGBufferValid, decodeStandardReflectance, decodeStandardGBufferReflectance, decodeCompactBaseColor, usesDefaultGBuffer, compactGBufferSubsurfaceProfile}
 #import forgeax_pbr::ibl_shared::{standardDiffuseWeight}
 #import forgeax_pbr::ibl_sampling::{environmentMultiScattering}
 
@@ -45,7 +45,7 @@ fn loadIndirectMaterial(pixel : vec2i, packedNormal : vec2u) -> IndirectMaterial
     let color = unpack4x8unorm(c);
     let baseColor = decodeCompactBaseColor(color.rgb);
     return IndirectMaterial(vec4f(baseColor, material.r),
-      vec4f(mix(vec3f(material.g * 0.08), baseColor, material.r), color.a), compactGBufferSubsurface(b));
+      vec4f(mix(vec3f(material.g * 0.08), baseColor, material.r), color.a), compactGBufferSubsurfaceProfile(b));
   }
   let albedo = decodeStandardReflectance(c);
   let decoded = decodeStandardGBufferReflectance(albedo, b, packedNormal);

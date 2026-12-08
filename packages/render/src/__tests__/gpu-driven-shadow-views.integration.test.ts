@@ -183,11 +183,18 @@ describe('GPU-driven shadow view graph integration', () => {
   });
 
   it.each([
-    ['point cube face', 'function addPointShadowFacePass(', 'function addPointShadowPasses('],
+    ['point cube face', 'function addPointShadowFacePass(', 'function activeShadowLayers('],
     ['spot atlas', 'function addSpotShadowPass(', 'function addSpotShadowPasses('],
   ])('%s carries an explicit cache predicate', (_name, start, end) => {
     const region = sourceRegion(typedShadowSource, start, end);
-    expect(region).toMatch(/shadowViewRaster\(/);
+    expect(region).toMatch(/recordProjectedShadowPass\(/);
+    const projected = sourceRegion(
+      typedShadowSource,
+      'function recordProjectedShadowPass(',
+      'export function currentShadowViews(',
+    );
+    expect(projected).toMatch(/const raster = shadowViewRaster\(graph, identity,/);
+    expect(projected).toMatch(/recordShadowPass\(graph, name, target, raster,/);
   });
 
   it('separates the capable GPU shadow lane from the CPU caster enumerator', () => {

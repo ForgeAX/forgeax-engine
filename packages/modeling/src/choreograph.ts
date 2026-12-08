@@ -1,7 +1,8 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import type { Angles } from './affine';
+import { maxOf, minOf } from './arrays';
 import { cos, sin } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError } from './errors';
 import type { Axis } from './geom';
 import type { Issue } from './report';
 import type {
@@ -157,13 +158,11 @@ export function choreograph(
   const { phases, duration } = options;
   const keyStep = options.keyStep ?? 0.05;
   if (!(duration > 0) || !(keyStep > 0) || !Array.isArray(phases) || phases.length === 0) {
-    return err(
-      modelingError('model-invalid-argument', 'phases, a positive duration and key step', {
-        duration,
-        keyStep,
-        phases: Array.isArray(phases) ? phases.length : phases,
-      }),
-    );
+    return invalidArgument('phases, a positive duration and key step', {
+      duration,
+      keyStep,
+      phases: Array.isArray(phases) ? phases.length : phases,
+    });
   }
   const offsetOf = (joint: string) =>
     (options.stagger ?? []).find((s) => s.joints.some((p) => joint.startsWith(p)))?.offset ?? 0;
@@ -171,13 +170,11 @@ export function choreograph(
   for (const phase of phases) {
     const [t0, t1] = phase.beat.span;
     if (!(Number.isFinite(t0) && Number.isFinite(t1) && t0 < t1 && t0 >= 0 && t1 <= duration)) {
-      return err(
-        modelingError('model-invalid-argument', 'a phase window [t0, t1] inside [0, duration]', {
-          phase: phase.id,
-          span: phase.beat.span,
-          duration,
-        }),
-      );
+      return invalidArgument('a phase window [t0, t1] inside [0, duration]', {
+        phase: phase.id,
+        span: phase.beat.span,
+        duration,
+      });
     }
     const names = [...new Set([...Object.keys(phase.from), ...Object.keys(phase.to)])];
     const movers =
@@ -270,7 +267,10 @@ export function choreograph(
   const extents = windows.map((w) => {
     const [w0, w1] = w.phase.beat.span;
     const shifts = w.movers.map(offsetOf);
-    return [w0 + Math.min(0, ...shifts), Math.min(duration, w1 + Math.max(0, ...shifts))] as const;
+    return [
+      w0 + Math.min(0, minOf(shifts)),
+      Math.min(duration, w1 + Math.max(0, maxOf(shifts))),
+    ] as const;
   });
   const times = new Set<number>();
   for (const [i, w] of windows.entries()) {
@@ -302,13 +302,10 @@ export function choreograph(
     byT.set(t, pose);
   }
   if (beyond.length > 0) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'choreographed values within the joint limits',
-        { beyond: beyond.slice(0, 16), count: beyond.length },
-        "reduce the anticipation or overshoot, move the phase ends away from the limits, or set limits: 'clamp' to hold and report them",
-      ),
+    return invalidArgument(
+      'choreographed values within the joint limits',
+      { beyond: beyond.slice(0, 16), count: beyond.length },
+      "reduce the anticipation or overshoot, move the phase ends away from the limits, or set limits: 'clamp' to hold and report them",
     );
   }
   const timed = [...byT].sort((x, y) => x[0] - y[0]);
@@ -321,7 +318,7 @@ export function choreograph(
     );
     const next = Math.min(
       duration,
-      ...windows.map(({ phase: o }) => o.beat.span[0]).filter((t0) => t0 >= end - 1e-9),
+      minOf(windows.map(({ phase: o }) => o.beat.span[0]).filter((t0) => t0 >= end - 1e-9)),
     );
     return {
       phase: phase.id,
@@ -356,13 +353,11 @@ export function rigMotionReport(
   const fps = options.fps ?? 24;
   const still = options.still ?? 0.02;
   if (!(options.duration > 0) || !(fps > 0) || !(still > 0)) {
-    return err(
-      modelingError('model-invalid-argument', 'a positive duration, fps and still speed', {
-        duration: options.duration,
-        fps,
-        still,
-      }),
-    );
+    return invalidArgument('a positive duration, fps and still speed', {
+      duration: options.duration,
+      fps,
+      still,
+    });
   }
   const frames = Math.max(1, Math.round(options.duration * fps));
   const groups = Object.entries(options.groups);

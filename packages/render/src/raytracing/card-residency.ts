@@ -179,6 +179,7 @@ export class CardResidency {
       this.#projections.bytes.buffer,
       this.#projections.bytes.byteOffset,
     );
+    let finishedCapture = false;
     this.#capturing = this.#capturing.filter(({ row, run }) => {
       if (!capture.has(row)) return false;
       if (!schedule.covers(run)) return true;
@@ -186,11 +187,12 @@ export class CardResidency {
         projectionView.setUint32(tile * CARD_PROJECTION_BYTES + 68, 1, true);
         this.#write(this.#projections, tile * CARD_PROJECTION_BYTES + 68, new Uint32Array([1]));
       }
+      finishedCapture = true;
       return false;
     });
     if (!this.#admitting) this.#install(focuses, schedule, tileLimit);
     const membershipChanged = this.#membershipDirty;
-    if (membershipChanged) {
+    if (membershipChanged || finishedCapture) {
       rebuildCardOwnerIndex(this.#projections.bytes, capture.allocatedTiles);
       this.#write(this.#projections, 0, this.#projections.bytes);
       this.#membershipDirty = false;

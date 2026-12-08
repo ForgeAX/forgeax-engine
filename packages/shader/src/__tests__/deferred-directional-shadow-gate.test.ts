@@ -6,11 +6,15 @@ import {
   deferredShaderSource as source,
 } from './deferred-shader.fixture';
 
-it('keeps the zero-transmission assumption local to the deferred directional gate', () => {
-  // Transmitting materials require back-side directional shadows. Changing this
-  // deferred ABI must revisit the no-contribution proof, not inherit this gate.
+it('admits back-lit Two-Sided Foliage pixels to the deferred directional gate', () => {
+  // A back-facing BRDF has no directional radiance, but a transmitting pixel is
+  // lit through its back face and needs the same shadow factor as Forward.
+  expect(source).toContain(
+    'if (receiveShadows && (nDotL > 0.0 || transmits || subsurfaceMaterial.preintegrated)) {',
+  );
+  expect(source).toContain('let transmits = surface.transmission.a > 0.0;');
   expect(source).toMatch(
-    /evaluateStandardDirectSplit\(position, ndc, viewZ, in\.position\.xy, normal, direction, albedo\.rgb, vec3<f32>\(0\.0\),/,
+    /evaluateStandardDirectSplit\(position, ndc, viewZ, in\.position\.xy, normal, direction,\s+deferredDiffuseAlbedo\(surface\), deferredTransmissionAlbedo\(surface\),/,
   );
 });
 
@@ -19,8 +23,10 @@ it('reuses the reconstructed clip reciprocal and the complete GBuffer context lo
     'sceneFragmentViewZ(vec4<f32>(in.position.xy, depth, homogeneous.w), view.temporalProjection)',
   );
   expect(source).not.toContain('view.worldViewProj * vec4<f32>(position, 1.0)');
-  expect(source).toContain('let context = textureLoad(lightingContext, pixel, 0).rg;');
-  expect(source).toContain('if (standardDeferredSubsurface && compactGBufferSubsurface(b))');
+  expect(source).toContain('let words = textureLoad(lightingContext, pixel, 0).rg;');
+  expect(source).toContain(
+    'if (compactGBufferColoredSubsurface(b) || compactGBufferTwoSidedFoliage(b) ||',
+  );
 });
 
 it('rejects pixels owned by another environment before reading their scene depth', () => {
@@ -49,7 +55,10 @@ const variants: Record<string, boolean>[] = [
 it.each(
   variants,
 )('retains the deferred shader ABI with optional lighting features %j', async (defines) => {
-  const reference = source.replace('receiveShadows && nDotL > 0.0', 'receiveShadows');
+  const reference = source.replace(
+    'receiveShadows && (nDotL > 0.0 || transmits || subsurfaceMaterial.preintegrated)',
+    'receiveShadows',
+  );
   const options = { id: 'forgeax_standard::deferred_lighting', imports, defines };
   const before = await compileShader(reference, options);
   const after = await compileShader(source, options);

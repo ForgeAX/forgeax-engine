@@ -11,6 +11,8 @@ import {
   prepareRasterWindows,
 } from '../gpu-driven/prepared-raster-bundle';
 
+import { collectWeakOwners } from './weak-owner-collection-fixture.js';
+
 function fixture() {
   const trace: unknown[][] = [];
   const methods = [
@@ -824,3 +826,26 @@ function prepareWindows(
     current,
   );
 }
+
+it.each([
+  'publish',
+  'release',
+] as const)('drops the native bundle cache and caller after %s on a retained preparation', async (operation) => {
+  const held = (() => {
+    const cache = new PreparedRasterBundleCache();
+    const camera = { current: true };
+    const task = cache
+      .prepareBindings(
+        (binding) => binding,
+        () => camera.current,
+      )
+      .unwrap();
+    if (operation === 'publish') task.publish().unwrap();
+    else task.release();
+    return { task, cache: new WeakRef(cache), camera: new WeakRef(camera) };
+  })();
+  await collectWeakOwners();
+  expect(held.cache.deref()).toBeUndefined();
+  expect(held.camera.deref()).toBeUndefined();
+  expect(held.task.isCurrent()).toBe(false);
+});

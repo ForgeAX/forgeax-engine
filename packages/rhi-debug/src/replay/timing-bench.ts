@@ -1,5 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from '../errors';
 import {
   closedPasses,
   type MissingTimestampReason,
@@ -191,7 +191,11 @@ export async function benchmarkReplayPasses(
       runs.base.push(...measured.value.base);
       runs.ablated.push(...measured.value.ablated);
       rounds += batch;
-      convergence = converge(options.ciTargetNanoseconds, runs, plan.value !== undefined);
+      convergence = convergenceCheck(
+        options.ciTargetNanoseconds,
+        runs.base,
+        plan.value !== undefined ? runs.ablated : undefined,
+      );
       batch =
         convergence === undefined || convergence.met
           ? 0
@@ -226,14 +230,12 @@ export function benchmarkSettings(
     depth >= 0 &&
     (target === undefined || (Number.isFinite(target) && target > 0));
   if (valid) return ok({ warmup, repeat, maxRepeat });
-  return err(
-    createRhiDebugError('replay-capability-mismatch', {
-      stage: 'replay',
-      cause:
-        `benchmark needs integer warmup >= 0, repeat >= 1, maxRepeat, pipelineDepth >= 0 ` +
-        `and a positive ciTargetNanoseconds (got ${warmup}, ${repeat}, ${maxRepeat}, ${depth}, ${target})`,
-    }),
-  );
+  return debugFailure('replay-capability-mismatch', {
+    stage: 'replay',
+    cause:
+      `benchmark needs integer warmup >= 0, repeat >= 1, maxRepeat, pipelineDepth >= 0 ` +
+      `and a positive ciTargetNanoseconds (got ${warmup}, ${repeat}, ${maxRepeat}, ${depth}, ${target})`,
+  });
 }
 
 /** @internal */
@@ -309,26 +311,6 @@ async function sequential(
   return ok(replays);
 }
 
-function converge(
-  target: number | undefined,
-  runs: Runs,
-  paired: boolean,
-): BenchmarkConvergence | undefined {
-  if (target === undefined) return undefined;
-  const union = (replay: TimedReplay) => frameTimes(intervalsOf(replay)).union;
-  const width = paired
-    ? pairedDeltaVerdict(
-        runs.base.map((replay, i) => union(replay) - union(runs.ablated[i] as TimedReplay)),
-      ).ci.width
-    : medianInterval(runs.base.map(union)).width;
-  return {
-    metric: paired ? 'delta-union-p50' : 'base-union-p50',
-    targetNanoseconds: target,
-    widthNanoseconds: width,
-    met: width <= target,
-  };
-}
-
 function hasSkip(skip: ReplaySkip | undefined): boolean {
   return (
     skip !== undefined &&
@@ -341,6 +323,45 @@ function hasSkip(skip: ReplaySkip | undefined): boolean {
 /** @internal */
 export function runOptions(isolate: boolean | undefined, skip: ReplaySkipPlan | undefined) {
   return { ...(isolate ? { isolate: true } : {}), ...(skip === undefined ? {} : { skip }) };
+}
+
+/** @internal Paired left-minus-right whole-frame delta distributions and union verdict. */
+export function pairedFrameDelta(
+  left: readonly FrameTimes[],
+  right: readonly FrameTimes[],
+): { readonly delta: FrameBenchmark; readonly unionVerdict: PairedDeltaVerdict } {
+  const deltas = (pick: (times: FrameTimes) => number) =>
+    left.map((times, i) => pick(times) - pick(right[i] as FrameTimes));
+  const unionDeltas = deltas((times) => times.union);
+  return {
+    delta: {
+      sum: timingStats(deltas((times) => times.sum)),
+      union: timingStats(unionDeltas),
+      envelope: timingStats(deltas((times) => times.envelope)),
+    },
+    unionVerdict: pairedDeltaVerdict(unionDeltas),
+  };
+}
+
+/** @internal Convergence check against a target CI width. */
+export function convergenceCheck(
+  target: number | undefined,
+  left: readonly TimedReplay[],
+  right?: readonly TimedReplay[],
+): BenchmarkConvergence | undefined {
+  if (target === undefined) return undefined;
+  const union = (replay: TimedReplay) => frameTimes(intervalsOf(replay)).union;
+  const width =
+    right !== undefined
+      ? pairedDeltaVerdict(left.map((replay, i) => union(replay) - union(right[i] as TimedReplay)))
+          .ci.width
+      : medianInterval(left.map(union)).width;
+  return {
+    metric: right !== undefined ? 'delta-union-p50' : 'base-union-p50',
+    targetNanoseconds: target,
+    widthNanoseconds: width,
+    met: width <= target,
+  };
 }
 
 function summarize(
@@ -361,9 +382,6 @@ function summarize(
   const base = variantBenchmark(runs.base);
   if (plan === undefined) return { warmup, repeat, isolate, timestampCoverage, passes, base };
   const ablated = variantBenchmark(runs.ablated);
-  const deltas = (pick: (times: FrameTimes) => number) =>
-    base.samples.map((times, i) => pick(times) - pick(ablated.samples[i] as FrameTimes));
-  const unionDeltas = deltas((times) => times.union);
   return {
     warmup,
     repeat,
@@ -375,12 +393,7 @@ function summarize(
       ...ablated,
       passIndices: plan.passIndices,
       workIndices: plan.workIndices,
-      delta: {
-        sum: timingStats(deltas((times) => times.sum)),
-        union: timingStats(unionDeltas),
-        envelope: timingStats(deltas((times) => times.envelope)),
-      },
-      unionVerdict: pairedDeltaVerdict(unionDeltas),
+      ...pairedFrameDelta(base.samples, ablated.samples),
     },
   };
 }

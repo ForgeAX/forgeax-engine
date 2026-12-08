@@ -56,7 +56,7 @@
   },
   {
     "file": "packages/modeling/examples/wheel-rim/__tests__/wheel-rim.robustness.unit.test.ts",
-    "retained": "packages/modeling/examples/wheel-rim/__tests__/wheel-rim.unit.test.ts",
+    "retained": "packages/modeling/examples/wheel-rim/__tests__/wheel-rim.tools.integration.test.ts",
     "reason": "The wide spoke and diameter sweep repeats authored wheel generation. Core retains nominal wheel geometry and tool export."
   },
   {

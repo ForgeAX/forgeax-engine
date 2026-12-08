@@ -1,4 +1,4 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { CONTOUR_POINT_LIMIT, signedArea } from './contour';
 import { hypot2 } from './dmath';
 import {
@@ -16,7 +16,7 @@ import {
   type Segment2,
 } from './drawing';
 import { drawingTable, rankParts } from './drawing-table';
-import { type ModelingError, modelingError } from './errors';
+import { type ModelingError, modelingFailure } from './errors';
 import { add, dot, faceNormal } from './geom';
 import { EDGE_SHARP, type EditMesh, NONE } from './mesh';
 import type { Point2 } from './primitives';
@@ -151,14 +151,12 @@ function explodeOne(
         for (const piece of pieces(line)) {
           total += piece.points.length;
           if (total > DRAWING_POINT_LIMIT) {
-            return err(
-              modelingError(
-                'model-work-budget',
-                'an exploded view stays within the drawing point limit',
-                {
-                  limit: DRAWING_POINT_LIMIT,
-                },
-              ),
+            return modelingFailure(
+              'model-work-budget',
+              'an exploded view stays within the drawing point limit',
+              {
+                limit: DRAWING_POINT_LIMIT,
+              },
             );
           }
           const id = `${view.id}/${part.name}/${role}-${k++}`;

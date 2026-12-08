@@ -18,8 +18,7 @@ import {
 } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { type Mat4, mat4, quat } from '@forgeax/engine-math';
-import { ChildOf } from './components/child-of';
-import { Children } from './components/children';
+import { ChildOf, Children } from './components/children';
 import { GlobalTransform, Transform } from './components/transform';
 
 /** Fixed-step local TRS whose presentation is sampled between the last two ticks. */
@@ -134,13 +133,21 @@ function refresh(world: World, state: Presentation): void {
   state.version += 1;
   const dropped = world.getResource(FixedTime).droppedUpdates;
   if (state.dropped !== dropped) {
-    for (const history of state.history.values()) {
-      history.previous.pos.set(history.current.pos);
-      history.previous.rotation.set(history.current.rotation);
-      history.previous.scale.set(history.current.scale);
-    }
+    for (const history of state.history.values()) copyPose(history.current, history.previous);
     state.dropped = dropped;
   }
+}
+
+function refreshedState(world: World): Presentation | undefined {
+  const state = presentations.get(world);
+  if (state !== undefined) refresh(world, state);
+  return state;
+}
+
+function dropHistoryEntry(state: Presentation, entity: EntityHandle, index?: number): void {
+  state.history.delete(entity);
+  state.moving.delete(entity);
+  if (index !== undefined) state.members.delete(index);
 }
 
 /** Build one ancestor path; hot entries already own the invocation's visit mark. */
@@ -226,20 +233,10 @@ export function readPresentationWorldMatrix(
   world: World,
   entity: EntityHandle,
 ): ArrayLike<number> | undefined {
-  const source = presentationSource(world, entity, presentations.get(world));
+  const source = selectedPresentationSource(world, entity, refreshedState(world));
   return typeof source === 'string'
     ? readRenderArrayView(world, entity, GlobalTransform, source)
     : source;
-}
-
-function presentationSource(
-  world: World,
-  entity: EntityHandle,
-  state: Presentation | undefined,
-  interpolates?: boolean,
-): 'world' | 'presentation' | Mat4 | undefined {
-  if (state !== undefined) refresh(world, state);
-  return selectedPresentationSource(world, entity, state, interpolates);
 }
 
 function selectedPresentationSource(
@@ -265,7 +262,7 @@ export function copyPresentationWorldMatrix(
   target: Float32Array | number[],
 ): boolean {
   if (target.length < 16) return false;
-  const source = presentationSource(world, entity, presentations.get(world));
+  const source = selectedPresentationSource(world, entity, refreshedState(world));
   if (source === undefined) return false;
   if (typeof source === 'string')
     return world[worldRead].copyArray(entity, GlobalTransform, source, target) === 16;
@@ -307,9 +304,7 @@ export function createPresentationMatrixReader(world: World) {
     values: new Float32Array(0) as Float32Array,
     offset: 0,
     locate(entity: EntityHandle): boolean {
-      const state = presentations.get(world);
-      if (state !== undefined) refresh(world, state);
-      return locate(entity, state);
+      return locate(entity, refreshedState(world));
     },
     /** Synchronous numeric projection. The consumers must leave the source World untouched. */
     visit(
@@ -317,8 +312,7 @@ export function createPresentationMatrixReader(world: World) {
       accepts: (entity: number) => boolean,
       write: (entity: number, values: Float32Array | undefined, offset: number) => void,
     ): void {
-      const state = presentations.get(world);
-      if (state !== undefined) refresh(world, state);
+      const state = refreshedState(world);
       for (const entity of entities) {
         if (!accepts(entity)) continue;
         if (locate(entity as EntityHandle, state)) write(entity, reader.values, reader.offset);
@@ -342,8 +336,7 @@ export function collectPresentationTransformSpans(
   out: PresentationSpan[],
   changedEntities?: (entities: Readonly<Uint32Array>, firstMatrix: number | undefined) => void,
 ): void {
-  const state = presentations.get(world);
-  if (state !== undefined) refresh(world, state);
+  const state = refreshedState(world);
   let nextMatrix = 0;
   const append = (entities: Readonly<Uint32Array>, worlds: Readonly<Float32Array>) => {
     out.push({ entities, worlds });
@@ -399,8 +392,7 @@ export function collectPresentationTransformSpans(
 export function resetTransformInterpolation(world: World, entity: EntityHandle): void {
   const state = presentations.get(world);
   if (state === undefined) return;
-  state.history.delete(entity);
-  state.moving.delete(entity);
+  dropHistoryEntry(state, entity);
   state.source.invalidate();
   state.version += 1;
 }
@@ -444,19 +436,13 @@ function captureMember(
 ): void {
   const entity = state.source.entity(index);
   const previous = state.members.get(index);
-  if (previous !== undefined && previous !== entity) {
-    state.history.delete(previous);
-    state.moving.delete(previous);
-    state.members.delete(index);
-  }
+  if (previous !== undefined && previous !== entity) dropHistoryEntry(state, previous, index);
   if (entity === undefined) return;
   if (
     !world.hasComponent(entity, TransformInterpolation) ||
     !world.hasComponent(entity, Transform)
   ) {
-    state.history.delete(entity);
-    state.moving.delete(entity);
-    state.members.delete(index);
+    dropHistoryEntry(state, entity, index);
     return;
   }
   let history = state.history.get(entity);
@@ -480,9 +466,8 @@ function captureMember(
 
 /** Called by the existing Update propagation owner, after simulation matrices settle. */
 export function publishPresentationTransforms(world: World): void {
-  const state = presentations.get(world);
+  const state = refreshedState(world);
   if (state === undefined) return;
-  refresh(world, state);
   const { pending, next } = state;
   pending.clear();
   next.clear();

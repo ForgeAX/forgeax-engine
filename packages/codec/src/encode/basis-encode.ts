@@ -19,11 +19,152 @@
  * only, never bundled into the browser runtime by the isolation gate).
  */
 
+import { createRequire } from 'node:module';
 import type { CodecResult } from '../errors.js';
 import { codecError } from '../errors.js';
-import { parseKtx2 } from '../ktx2.js';
+import { KTX2_IDENTIFIER, type Ktx2NativeFormat, nativeLevelBytes, parseKtx2 } from '../ktx2.js';
 import type { TranscodeChannels, TranscodeModel } from '../transcode.js';
 import type { BasisEncoder, BasisEncoderModule, BasisModuleFactory } from '../wasm/basis-types.js';
+
+const zstdRequire = createRequire(import.meta.url);
+
+interface ZstdWasm {
+  init(): Promise<void>;
+  compress(buf: Uint8Array, level?: number): Uint8Array;
+}
+
+type ZstdImporter = () => ZstdWasm;
+const defaultZstdImporter: ZstdImporter = () => zstdRequire('@bokuweb/zstd-wasm');
+let zstdImporter: ZstdImporter = defaultZstdImporter;
+let zstdInitPromise: Promise<ZstdWasm> | null = null;
+
+function getZstd(): Promise<ZstdWasm> {
+  if (zstdInitPromise !== null) return zstdInitPromise;
+  zstdInitPromise = Promise.resolve()
+    .then(() => {
+      const mod = zstdImporter();
+      return mod.init().then(() => mod);
+    })
+    .catch((cause: unknown) => {
+      zstdInitPromise = null;
+      throw new Error('codec-init-failed', { cause });
+    });
+  return zstdInitPromise;
+}
+
+export function _setZstdEncoderImporter(next?: ZstdImporter): void {
+  zstdImporter = next ?? defaultZstdImporter;
+  zstdInitPromise = null;
+}
+
+export async function compressZstd(
+  bytes: Uint8Array,
+  options: { readonly level?: number } = {},
+): Promise<CodecResult<Uint8Array>> {
+  try {
+    const level = options.level ?? 3;
+    if (!Number.isInteger(level) || level < 1 || level > 19)
+      return codecError('decompression-failed', {
+        reason: 'zstd compression level must be an integer in [1, 19]',
+      });
+    return { ok: true, value: (await getZstd()).compress(bytes, level) };
+  } catch (e) {
+    return codecError('decompression-failed', {
+      reason: `zstd compression failed: ${e instanceof Error ? e.message : String(e)}`,
+    });
+  }
+}
+
+export interface Ktx2NativeEncodeOptions {
+  readonly format: Ktx2NativeFormat;
+  readonly width: number;
+  readonly height: number;
+  readonly levels: readonly Uint8Array[];
+  readonly supercompression?: 'none' | 'zstd';
+}
+
+const NATIVE_LAYOUT = {
+  rg8unorm: { vkFormat: 16, model: 1, block: [0, 0], bytes: 2, bits: 8, upper: 255 },
+  'bc5-rg-unorm': { vkFormat: 141, model: 132, block: [3, 3], bytes: 16, bits: 64, upper: -1 },
+} as const;
+
+function writeNativeKtx2Bytes(
+  format: Ktx2NativeFormat,
+  width: number,
+  height: number,
+  levels: readonly Uint8Array[],
+  payloads: readonly Uint8Array[],
+  zstd: boolean,
+): Uint8Array {
+  const layout = NATIVE_LAYOUT[format];
+  const dfdOffset = 80 + levels.length * 24;
+  const descriptorSize = 56;
+  const dfdLength = 60;
+  const alignment = zstd ? 1 : layout.bytes === 2 ? 4 : 16;
+  const offsets: number[] = new Array(levels.length);
+  let cursor = dfdOffset + dfdLength;
+  for (let level = levels.length - 1; level >= 0; level--) {
+    cursor = Math.ceil(cursor / alignment) * alignment;
+    offsets[level] = cursor;
+    cursor += payloads[level]?.byteLength ?? 0;
+  }
+  const out = new Uint8Array(cursor);
+  const view = new DataView(out.buffer);
+  const u32 = (offset: number, value: number) => view.setUint32(offset, value >>> 0, true);
+  const u64 = (offset: number, value: number) => view.setBigUint64(offset, BigInt(value), true);
+  out.set(KTX2_IDENTIFIER, 0);
+  const hdr = [layout.vkFormat, 1, width, height, 0, 0, 1, levels.length, zstd ? 2 : 0];
+  for (let i = 0; i < hdr.length; i++) u32(12 + i * 4, hdr[i] as number);
+  u32(48, dfdOffset);
+  u32(52, dfdLength);
+  for (const [level, payload] of payloads.entries()) {
+    const entry = 80 + level * 24;
+    const off = offsets[level] ?? 0;
+    u64(entry, off);
+    u64(entry + 8, payload.byteLength);
+    u64(entry + 16, levels[level]?.byteLength ?? 0);
+    out.set(payload, off);
+  }
+  u32(dfdOffset, dfdLength);
+  u32(dfdOffset + 8, 2 | (descriptorSize << 16));
+  u32(dfdOffset + 12, layout.model | (1 << 8) | (1 << 16));
+  u32(dfdOffset + 16, layout.block[0] | (layout.block[1] << 8));
+  u32(dfdOffset + 20, layout.bytes);
+  for (let channel = 0; channel < 2; channel++) {
+    const sample = dfdOffset + 28 + channel * 16;
+    u32(sample, channel * layout.bits + ((layout.bits - 1) << 16) + channel * 2 ** 24);
+    u32(sample + 12, layout.upper);
+  }
+  return out;
+}
+
+export async function encodeKtx2Native(
+  options: Ktx2NativeEncodeOptions,
+): Promise<CodecResult<Uint8Array>> {
+  const { format, width, height, levels } = options;
+  const fail = (reason: string) => codecError('ktx2-encode-failed', { mode: format, reason });
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1)
+    return fail('invalid size');
+  if (levels.length < 1 || levels.length > Math.floor(Math.log2(Math.max(width, height))) + 1)
+    return fail('too many levels');
+  for (const [level, data] of levels.entries())
+    if (
+      data.byteLength !==
+      nativeLevelBytes(format, Math.max(1, width >> level), Math.max(1, height >> level))
+    )
+      return fail('level size mismatch');
+  const zstd = options.supercompression === 'zstd';
+  const payloads: Uint8Array[] = [];
+  for (const data of levels) {
+    if (!zstd) payloads.push(data);
+    else {
+      const packed = await compressZstd(data);
+      if (!packed.ok) return packed;
+      payloads.push(packed.value);
+    }
+  }
+  return { ok: true, value: writeNativeKtx2Bytes(format, width, height, levels, payloads, zstd) };
+}
 
 /** Which delivery encoding to produce. Mirrors the transcode source models (D-3). */
 export type BasisEncodeMode = TranscodeModel;
@@ -153,14 +294,11 @@ export function _setBasisEncoderImporter(next?: EncoderImporter): void {
 /** Map a delivery encoding to the encoder `basis_tex_format` enum value. */
 function formatModeValue(mod: BasisEncoderModule, mode: BasisEncodeMode): number {
   const f = mod.basis_tex_format;
-  switch (mode) {
-    case 'etc1s':
-      return f.cETC1S.value;
-    case 'uastc-ldr':
-      return f.cUASTC_LDR_4x4.value;
-    case 'uastc-hdr':
-      return f.cUASTC_HDR_4x4.value;
-  }
+  return mode === 'etc1s'
+    ? f.cETC1S.value
+    : mode === 'uastc-ldr'
+      ? f.cUASTC_LDR_4x4.value
+      : f.cUASTC_HDR_4x4.value;
 }
 
 /**
@@ -303,56 +441,34 @@ function encodeLevel(
   options: BasisEncodeOptions,
 ): CodecResult<Uint8Array> {
   const { mode, width, height, srgb, perceptual, uastcSupercompression, mipGen } = options;
-
+  const fail = (reason: string) => codecError('ktx2-encode-failed', { mode, reason });
   let encoder: BasisEncoder;
   try {
     encoder = new mod.BasisEncoder();
   } catch {
-    return codecError('ktx2-encode-failed', {
-      mode,
-      reason: 'encoder constructor failed',
-    });
+    return fail('encoder constructor failed');
   }
-  let result: CodecResult<Uint8Array> = codecError('ktx2-encode-failed', {
-    mode,
-    reason: 'encoder returned 0 bytes',
-  });
+  let result: CodecResult<Uint8Array> = fail('encoder returned 0 bytes');
   try {
-    // Single-threaded for deterministic, byte-identical output (AC-02 / R-11).
     encoder.controlThreading(false, 0);
-
-    let sourceAccepted: boolean;
-    if (mode === 'uastc-hdr') {
-      // img_type 0 = cHITRGBAHalfFloat: the source is rgba16float bytes; no
-      // LDR->HDR upconversion (already linear half-float from the image arm).
-      sourceAccepted = encoder.setSliceSourceImageHDR(0, pixels, width, height, 0, false, 1.0);
-    } else {
-      // img_type 0 = cRGBA32: tight-packed 8-bit RGBA.
-      sourceAccepted = encoder.setSliceSourceImage(0, pixels, width, height, 0);
-    }
-
-    if (!sourceAccepted) {
-      result = codecError('ktx2-encode-failed', {
-        mode,
-        reason:
-          mode === 'uastc-hdr' ? 'setSliceSourceImageHDR failed' : 'setSliceSourceImage failed',
-      });
+    const ok =
+      mode === 'uastc-hdr'
+        ? encoder.setSliceSourceImageHDR(0, pixels, width, height, 0, false, 1.0)
+        : encoder.setSliceSourceImage(0, pixels, width, height, 0);
+    if (!ok) {
+      result = fail(
+        mode === 'uastc-hdr' ? 'setSliceSourceImageHDR failed' : 'setSliceSourceImage failed',
+      );
     } else {
       encoder.setCreateKTX2File(true);
       encoder.setFormatMode(formatModeValue(mod, mode));
       encoder.setMipGen(mipGen);
-
       if (mode === 'etc1s') {
         encoder.setQualityLevel(128);
-        // Fastest perf tier (R-9): quality stays fixed by setQualityLevel above;
-        // the compression level only trades a marginally larger file for a much
-        // faster encode (the 'auto' default routes every texture through here).
         encoder.setETC1SCompressionLevel(ETC1S_COMPRESSION_LEVEL_FASTEST);
         encoder.setPerceptual(perceptual);
       } else if (mode === 'uastc-ldr') {
         encoder.setKTX2UASTCSupercompression(uastcSupercompression);
-        // Fastest pack tier (R-9). Unlike ETC1S this lowers quality; per-fixture
-        // opt-out / D-12 upgrade covers any smoke that will not converge.
         encoder.setPackUASTCFlags(options.uastcLevel ?? PACK_UASTC_LDR_LEVEL_FASTEST);
         encoder.setPerceptual(perceptual);
         if (options.channels === 'rg' || options.channels === 'r') {
@@ -364,39 +480,24 @@ function encodeLevel(
           encoder.setRDOUASTCQualityScalar(options.uastcRdo);
         }
       } else {
-        // uastc-hdr: fastest HDR search tier (R-9); block bytes unchanged in size.
         encoder.setUASTCHDRQualityLevel(UASTC_HDR_QUALITY_LEVEL_FASTEST);
       }
-      // sRGB transfer function into the KTX2 header + DFD (LDR color arm).
       encoder.setKTX2AndBasisSRGBTransferFunc(srgb);
-
-      // encode() copies into the provided buffer and returns the byte length (0 on
-      // failure). A 4 MiB scratch buffer covers a single-slice mip-0 image at the
-      // sizes this offline arm handles; grow-on-overflow retries once.
-      let capacity = 1 << 22;
-      let out = new Uint8Array(capacity);
+      let out = new Uint8Array(1 << 22);
       let n = encoder.encode(out);
       if (n === 0) {
-        capacity = 1 << 25;
-        out = new Uint8Array(capacity);
+        out = new Uint8Array(1 << 25);
         n = encoder.encode(out);
       }
-      if (n === 0) {
-        result = codecError('ktx2-encode-failed', { mode, reason: 'encoder returned 0 bytes' });
-      } else {
-        result = { ok: true, value: out.slice(0, n) };
-      }
+      result = n === 0 ? fail('encoder returned 0 bytes') : { ok: true, value: out.slice(0, n) };
     }
   } catch (e) {
-    const reason = e instanceof Error ? e.message : String(e);
-    result = codecError('ktx2-encode-failed', { mode, reason });
+    result = fail(e instanceof Error ? e.message : String(e));
   }
   try {
     encoder.delete();
   } catch {
-    if (result.ok) {
-      result = codecError('ktx2-encode-failed', { mode, reason: 'encoder cleanup failed' });
-    }
+    if (result.ok) result = fail('encoder cleanup failed');
   }
   return result;
 }

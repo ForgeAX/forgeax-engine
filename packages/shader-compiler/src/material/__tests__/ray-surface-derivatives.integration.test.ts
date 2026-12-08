@@ -4,15 +4,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateCookedMaterialRecord } from '@forgeax/engine-pack/material-cook';
 import { type MaterialAsset, standardSurfaceParameters } from '@forgeax/engine-types';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import * as compiler from '../../compile.js';
+import { describe, expect, it } from 'vitest';
 import { collectMaterialSources, createMaterialPackCooker } from '../pack-cooker.js';
 import { cookRayMaterial } from '../ray-material.js';
 import { buildMaterialSourceCatalog } from '../source-catalog.js';
-
-// Compiler spies observe their own realm; the Worker route has its own native contracts.
-vi.hoisted(() => vi.stubEnv('FORGEAX_SHADER_COMPILE_WORKERS', '1'));
-afterAll(() => vi.unstubAllEnvs());
 
 const material: MaterialAsset = {
   kind: 'material',
@@ -71,8 +66,6 @@ async function cookPack(root: string) {
   const product = await createMaterialPackCooker([root]).cook({ guid: 'game', source: material });
   return validateCookedMaterialRecord((product.payload as { cooked: unknown }).cooked).unwrap();
 }
-
-afterEach(() => vi.restoreAllMocks());
 
 describe('ray qualification of project Surface closures', { timeout: 30_000 }, () => {
   it('rejects reachable screen derivatives two imports below the selected Surface', async () => {
@@ -149,17 +142,18 @@ describe('ray qualification of project Surface closures', { timeout: 30_000 }, (
   });
 
   it('keeps an admitted ray compiler error fatal rather than treating it as optional rejection', async () => {
-    const original = compiler.compileShaderWithComposition;
-    const failure = await compiler.compileShader('invalid WGSL', { id: 'ray-rejection-control' });
-    if (failure.ok) throw new Error('invalid shader control compiled');
-    vi.spyOn(compiler, 'compileShaderWithComposition').mockImplementation(
-      (source, options, compose) =>
-        options?.id === 'forgeax_material::ray_surface::ray-hit'
-          ? Promise.resolve(failure)
-          : original(source, options, compose),
+    await fixture(
+      `#ifdef RAY_SURFACE_CONTEXT
+  return missingRayFilter(p);
+#else
+  return length(footprint.xy);
+#endif`,
+      async (root) => {
+        await expect(cookPack(root)).rejects.toMatchObject({
+          code: 'shader-compile-failed',
+          message: expect.stringContaining('missingRayFilter'),
+        });
+      },
     );
-    await fixture('return length(footprint.xy);', async (root) => {
-      await expect(cookPack(root)).rejects.toBe(failure.error);
-    });
   });
 });

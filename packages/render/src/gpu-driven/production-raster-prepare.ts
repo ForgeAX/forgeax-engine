@@ -1,16 +1,12 @@
 import type { MaterialShaderArtifact } from '@forgeax/engine-shader';
 import type { MaterialRenderState } from '@forgeax/engine-types';
-import {
-  materialArtifactProgramIdentity,
-  sameMaterialArtifactProgram,
-} from '../assembly/material/artifact-program-identity';
+import { sameMaterialArtifactProgram } from '../assembly/material/artifact-program-identity';
 import type { MeshGpuHandles } from '../device/gpu-residency';
 import { gpuDrivenMaterialArtifactKey } from '../extract/gpu-driven';
 import type { GpuScene } from '../gpu-scene';
 import { reflectedRenderState } from '../material-render-state';
 import { getOpaqueResourceIdentity } from '../record/frame-snapshot';
 import { geometryRenderStateForTopology } from '../record/main-pass-material';
-import type { MaterialSnapshot } from '../render-system-extract';
 import type { FrameList } from '../scene/frame-list';
 import type { PersistentGpuDrivenState } from '../scene/render-scene';
 import { SceneSlotFrame, SlotIdentityKeys } from '../scene/scene-slots';
@@ -28,20 +24,23 @@ import { captureGpuMaterialBindings } from './captured-material-bindings';
 import { GpuDrawSelection } from './draw-selection';
 import { fixedTaskPlan, hasCapturedTaskMembership, hasFixedTaskHeaders } from './fixed-task-plan';
 import { capturedPreparedMaterialArtifactKey } from './prepared-draw';
-import { lodCoverageMayFade, lodCrossfadeCapable } from './production-raster-lod';
+import { lodCoverageMayFade, lodCrossfadeCapable, lodHasFadeBand } from './production-raster-lod';
 import type { PreparedAssemblyInputs } from './retained-batch-inputs';
 
-export interface PreparedBatch {
-  readonly batch: GpuDrivenBatch;
+interface PreparedBatchFacts {
   readonly rasterClassKey: string;
   /** Stock recording binds the current resident mesh, independently of graph resources. */
   readonly recordingRasterClassKey: string;
   readonly mesh: MeshGpuHandles;
-  readonly meshContentEpoch: number;
   /** Exact producer artifact selected by every draw in this homogeneous batch. */
   readonly artifact: MaterialShaderArtifact;
   readonly renderState: MaterialRenderState | undefined;
   readonly standardTextureMask: number | undefined;
+}
+
+export interface PreparedBatch extends PreparedBatchFacts {
+  readonly batch: GpuDrivenBatch;
+  readonly meshContentEpoch: number;
   readonly materialBindingClass: string;
 }
 
@@ -54,15 +53,6 @@ export function meshSupportsBatch(mesh: MeshGpuHandles, batch: GpuDrivenBatch): 
     : !mesh.indexed;
 }
 
-export interface PreparedBatchFacts {
-  readonly mesh: MeshGpuHandles;
-  readonly artifact: MaterialShaderArtifact;
-  readonly material: Pick<MaterialSnapshot, 'materialHandle' | 'standardTextureMask'>;
-  readonly renderState: MaterialRenderState | undefined;
-  readonly rasterClassKey: string;
-  readonly recordingRasterClassKey: string;
-}
-
 /**
  * Everything a compiled raster encoder captures. Candidate membership,
  * visible windows, indirect offsets, LOD ranges and material slots are live
@@ -72,27 +62,23 @@ export interface PreparedBatchFacts {
  * Pass routing is live; vertex layout and the selected shader's UV ABI already
  * describe pipeline inputs independently of mesh UV-count metadata.
  */
-function rasterClassKeys(
+function prepareRasterClassFacts(
   batch: GpuDrivenBatch,
   mesh: MeshGpuHandles,
   artifact: MaterialShaderArtifact,
-  material: MaterialSnapshot,
+  standardTextureMask: number | undefined,
   renderState: MaterialRenderState | undefined,
-) {
+): PreparedBatchFacts {
   const key = batch.key;
-  const fields = [
+  const recordingRasterClassKey = JSON.stringify([
     key.drawKind,
     key.topology,
     key.pipelineClass,
     key.preparedIdentity ?? '',
     batch.prepared?.identity.deformation ?? 'rigid',
-    material.standardTextureMask ?? -1,
+    standardTextureMask ?? -1,
     renderState ?? null,
-    getOpaqueResourceIdentity(mesh.vertexBuffer.handle as object),
-    mesh.indexBuffer === null ? 0 : getOpaqueResourceIdentity(mesh.indexBuffer.handle as object),
     mesh.layoutProjection.digest,
-    mesh.vboBytes,
-    mesh.iboBytes,
     mesh.indexFormat,
     artifact.material,
     artifact.pass,
@@ -105,16 +91,25 @@ function rasterClassKeys(
     artifact.variantSet ?? '',
     artifact.uvSetCount ?? -1,
     artifact.reflectionFallbackOutputAvailable === true,
-    materialArtifactProgramIdentity(artifact),
+    artifact.program.identity,
+    artifact.specializationKey ?? null,
     // Selects the Standard surface's LOD coverage discard specialization.
     lodCoverageMayFade(batch),
-  ];
-  const rasterClassKey = JSON.stringify(fields);
-  // Main-pass direct draws already bind residency-owned mesh buffers outside
-  // the graph. Stock indirect recording follows the same lifetime authority;
-  // inter-pass Scene/visibility/indirect buffers remain graph declarations.
-  fields[7] = fields[8] = fields[10] = fields[11] = 0;
-  return { rasterClassKey, recordingRasterClassKey: JSON.stringify(fields) };
+  ]);
+  // The stock encoder binds current mesh storage live. Authored graphs import a
+  // physical mesh and must additionally distinguish its buffers and byte ranges.
+  const vertex = getOpaqueResourceIdentity(mesh.vertexBuffer.handle as object);
+  const index =
+    mesh.indexBuffer === null ? 0 : getOpaqueResourceIdentity(mesh.indexBuffer.handle as object);
+  const rasterClassKey = `${vertex}:${index}:${mesh.vboBytes}:${mesh.iboBytes}:${recordingRasterClassKey}`;
+  return Object.freeze({
+    mesh,
+    artifact,
+    standardTextureMask,
+    renderState,
+    rasterClassKey,
+    recordingRasterClassKey,
+  });
 }
 
 /** One geometry × accepted material × Pass join, never one record per instance. */
@@ -172,11 +167,11 @@ export function samePreparedBatchLod(
   if (
     captured.hysteresis !== lod.hysteresis ||
     captured.crossfade !== lod.crossfade ||
-    captured.coverages.length !== Math.min(lod.coverages.length, GPU_DRIVEN_LOD_LEVEL_CAPACITY)
+    captured.screenSizes.length !== Math.min(lod.screenSizes.length, GPU_DRIVEN_LOD_LEVEL_CAPACITY)
   )
     return false;
-  for (let i = 0; i < captured.coverages.length; i++)
-    if (!Object.is(captured.coverages[i], lod.coverages[i])) return false;
+  for (let i = 0; i < captured.screenSizes.length; i++)
+    if (!Object.is(captured.screenSizes[i], lod.screenSizes[i])) return false;
   const count = Math.max(
     0,
     Math.min(
@@ -233,20 +228,13 @@ export function prepareBatchRows(
       batch.key.topology,
       reflectedRenderState(execution.pass.renderState, batch.key.reflected === true),
     );
-    fact = Object.freeze({
+    fact = prepareRasterClassFacts(
+      batch,
       mesh,
       artifact,
+      material.standardTextureMask,
       renderState,
-      material: Object.freeze({
-        ...(material.materialHandle === undefined
-          ? {}
-          : { materialHandle: material.materialHandle }),
-        ...(material.standardTextureMask === undefined
-          ? {}
-          : { standardTextureMask: material.standardTextureMask }),
-      }),
-      ...rasterClassKeys(batch, mesh, artifact, material, renderState),
-    });
+    );
   }
   if (
     origin.batchId !== batch.batchId ||
@@ -441,7 +429,7 @@ export function assembleFilteredBatch(group: FilteredGroup): PreparedBatch {
     meshContentEpoch,
     artifact: fact.artifact,
     renderState: fact.renderState,
-    standardTextureMask: fact.material.standardTextureMask,
+    standardTextureMask: fact.standardTextureMask,
     materialBindingClass: partition.materialBindingClass,
   });
 }
@@ -458,10 +446,22 @@ export function groupForPartition(
     row,
     partition,
     lod:
-      crossfade && lod !== undefined && lod.coverages.length > 1
+      crossfade && lodHasFadeBand(lod) && lod !== undefined
         ? Object.freeze({ ...lod, crossfade: true })
         : lod,
   };
+}
+
+function preparedArtifactKey(prepared: NonNullable<GpuDrivenBatch['prepared']>): string {
+  return (
+    capturedPreparedMaterialArtifactKey(prepared) ??
+    gpuDrivenMaterialArtifactKey({
+      material: prepared.identity.material,
+      deformation: prepared.identity.deformation,
+      receiptIdentity: prepared.receiptIdentity,
+      receiptGeneration: prepared.receiptGeneration,
+    })
+  );
 }
 
 export function assembleFilteredGroups(
@@ -476,14 +476,7 @@ export function assembleFilteredGroups(
   for (const batch of batches) {
     const prepared = batch.batch.prepared;
     if (prepared !== undefined) {
-      const key =
-        capturedPreparedMaterialArtifactKey(prepared) ??
-        gpuDrivenMaterialArtifactKey({
-          material: prepared.identity.material,
-          deformation: prepared.identity.deformation,
-          receiptIdentity: prepared.receiptIdentity,
-          receiptGeneration: prepared.receiptGeneration,
-        });
+      const key = preparedArtifactKey(prepared);
       if (!materialBatches.has(key)) materialBatches.set(key, batch);
     }
   }
@@ -551,14 +544,25 @@ export interface SuppressionSource {
  * Words a patched bitmap changed relative to the bitmap it was patched from,
  * so each view uploading the earlier bitmap visits only those words.
  */
-const suppressionPatches = new WeakMap<
-  Uint32Array,
-  { readonly base: Uint32Array; readonly words: readonly number[] }
->();
+class SuppressionPatch {
+  private readonly previous: WeakRef<Uint32Array>;
 
-export function suppressionPatchOf(
-  words: Uint32Array,
-): { readonly base: Uint32Array; readonly words: readonly number[] } | undefined {
+  constructor(
+    base: Uint32Array,
+    readonly words: readonly number[],
+  ) {
+    // A live View already owns its base. The latest bitmap must not retain every earlier one.
+    this.previous = new WeakRef(base);
+  }
+
+  get base(): Uint32Array | undefined {
+    return this.previous.deref();
+  }
+}
+
+const suppressionPatches = new WeakMap<Uint32Array, SuppressionPatch>();
+
+export function suppressionPatchOf(words: Uint32Array): SuppressionPatch | undefined {
   return suppressionPatches.get(words);
 }
 
@@ -587,8 +591,8 @@ export function patchSuppressedPrimitiveWords(
     previous.words.length !== Math.max(1, Math.ceil(addresses.rowAddressExtent / 32))
   )
     return undefined;
-  const words = previous.words.slice();
-  const changed: number[] = [];
+  let words = previous.words;
+  let changed: number[] | undefined;
   const hidden = (_content: unknown, entity: number): boolean => !activeEntityKeys.has(entity);
   const evaluate = (slot: number): void => {
     const index = addresses.primitiveIndexForSlot(slot);
@@ -598,8 +602,12 @@ export function patchSuppressedPrimitiveWords(
     const suppressed = slots.readContentSlot(slot, hidden) === true;
     const bit = 1 << (index & 31);
     const before = words[word] ?? 0;
-    const after = suppressed ? before | bit : before & ~bit;
+    const after = (suppressed ? before | bit : before & ~bit) >>> 0;
     if (after === before) return;
+    if (changed === undefined) {
+      words = previous.words.slice();
+      changed = [];
+    }
     // A word enters the list when it first diverges from the base bitmap.
     if (before === previous.words[word]) changed.push(word);
     words[word] = after;
@@ -612,7 +620,10 @@ export function patchSuppressedPrimitiveWords(
     })
   )
     return undefined;
-  suppressionPatches.set(words, { base: previous.words, words: changed });
+  if (changed !== undefined) {
+    changed.sort((left, right) => left - right);
+    suppressionPatches.set(words, new SuppressionPatch(previous.words, changed));
+  }
   return words;
 }
 
@@ -629,15 +640,7 @@ export function artifactForPreparedBatch(
 ): MaterialShaderArtifact | undefined {
   const prepared = batch.prepared;
   if (prepared === undefined) return undefined;
-  const exact = artifacts?.get(
-    capturedPreparedMaterialArtifactKey(prepared) ??
-      gpuDrivenMaterialArtifactKey({
-        material: prepared.identity.material,
-        deformation: prepared.identity.deformation,
-        receiptIdentity: prepared.receiptIdentity,
-        receiptGeneration: prepared.receiptGeneration,
-      }),
-  );
+  const exact = artifacts?.get(preparedArtifactKey(prepared));
   if (exact !== undefined) return exact;
   // A map supplied by the real record path is authoritative. A receipt-backed
   // draw missing from it is a producer/load failure, not permission to pair
@@ -654,15 +657,7 @@ export function shadowArtifactForPreparedBatch(
 ): MaterialShaderArtifact | undefined {
   const prepared = batch.prepared;
   if (prepared === undefined) return undefined;
-  const exact = artifacts?.get(
-    capturedPreparedMaterialArtifactKey(prepared) ??
-      gpuDrivenMaterialArtifactKey({
-        material: prepared.identity.material,
-        deformation: prepared.identity.deformation,
-        receiptIdentity: prepared.receiptIdentity,
-        receiptGeneration: prepared.receiptGeneration,
-      }),
-  );
+  const exact = artifacts?.get(preparedArtifactKey(prepared));
   if (exact !== undefined) return exact;
   // Direct production fixtures predate the separate shadow publication map.
   // They are allowed to reuse the already validated artifact; a real frame

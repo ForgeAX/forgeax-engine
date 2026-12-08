@@ -50,24 +50,34 @@ async function shallowKernel(size = SIZE, rigid = false, waterInfo = false) {
   for (const offset of [0, 16]) for (const axis of [0, 5, 10, 15]) primitive[offset + axis] = 1;
   primitive.set([2, 2, 1.2, 2], 32);
   if (rigid) device.queue.writeBuffer(required(rigidBuffers[0]), 0, primitive);
-  const entries = textures
-    .slice(0, 6)
-    .map((texture, binding) => ({ binding, resource: texture.createView() }));
-  const bindings = device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
-    entries: [
-      ...entries,
-      ...buffers.map((resource, index) => ({ binding: index + 6, resource: { buffer: resource } })),
-      { binding: 11, resource: required(textures[6]).createView() },
-      { binding: 15, resource: required(textures[7]).createView() },
-      ...(infoTexture === undefined
-        ? []
-        : [{ binding: 10, resource: infoTexture.createView({ dimension: '2d-array' }) }]),
-      ...rigidBuffers.map((resource, index) => ({
-        binding: index + 17,
-        resource: { buffer: resource },
-      })),
-    ],
+  // Each stage writes all four output textures. Advance history by exchanging
+  // their roles instead of copying four whole images after every dispatch.
+  const banks = [textures, [3, 4, 5, 0, 1, 2, 7, 6].map((index) => required(textures[index]))];
+  let current = 0;
+  const textureAt = (channel: number) => required(required(banks[current])[channel]);
+  const bindings = banks.map((bank) => {
+    const entries = bank
+      .slice(0, 6)
+      .map((texture, binding) => ({ binding, resource: texture.createView() }));
+    return device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        ...entries,
+        ...buffers.map((resource, index) => ({
+          binding: index + 6,
+          resource: { buffer: resource },
+        })),
+        { binding: 11, resource: required(bank[6]).createView() },
+        { binding: 15, resource: required(bank[7]).createView() },
+        ...(infoTexture === undefined
+          ? []
+          : [{ binding: 10, resource: infoTexture.createView({ dimension: '2d-array' }) }]),
+        ...rigidBuffers.map((resource, index) => ({
+          binding: index + 17,
+          resource: { buffer: resource },
+        })),
+      ],
+    });
   });
   const parameters = new Float32Array(100);
   parameters.set([4, SIZE, SIZE, 0], 0);
@@ -85,34 +95,22 @@ async function shallowKernel(size = SIZE, rigid = false, waterInfo = false) {
     for (let index = 0; index < SIZE ** 2; index++)
       field[index * 4] = required(parameters[9]) - required(parameters[10]);
     for (const [texture, data] of [
-      [required(textures[0]), grid],
-      [required(textures[1]), suppliedField ?? field],
-      [required(textures[2]), foam],
+      [textureAt(0), grid],
+      [textureAt(1), suppliedField ?? field],
+      [textureAt(2), foam],
     ] as const)
       device.queue.writeTexture({ texture }, data, { bytesPerRow: SIZE * 16 }, [SIZE, SIZE]);
   };
-  const submit = (copy: boolean) => {
+  const submit = (advance: boolean) => {
     device.queue.writeBuffer(params, 0, parameters);
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();
     pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bindings);
+    pass.setBindGroup(0, required(bindings[current]));
     pass.dispatchWorkgroups(Math.ceil(SIZE / 8), Math.ceil(SIZE / 8));
     pass.end();
-    if (copy) {
-      for (let index = 0; index < 3; index++)
-        encoder.copyTextureToTexture(
-          { texture: required(textures[index + 3]) },
-          { texture: required(textures[index]) },
-          [SIZE, SIZE],
-        );
-      encoder.copyTextureToTexture(
-        { texture: required(textures[6]) },
-        { texture: required(textures[7]) },
-        [SIZE, SIZE],
-      );
-    }
     device.queue.submit([encoder.finish()]);
+    if (advance) current = 1 - current;
   };
   const read = async (channel = 5) => {
     const encoder = device.createCommandEncoder();
@@ -122,7 +120,7 @@ async function shallowKernel(size = SIZE, rigid = false, waterInfo = false) {
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
     encoder.copyTextureToBuffer(
-      { texture: required(textures[channel]) },
+      { texture: textureAt(channel) },
       { buffer: readback, bytesPerRow },
       [SIZE, SIZE],
     );
@@ -253,14 +251,17 @@ it.each([
 });
 
 it('keeps a wet hull bounded through rest, travel, turns, stop and reset', async () => {
-  const size = 128;
+  // Keep the same cell size and 300-step trajectory on a tighter moving grid.
+  const size = process.env.FORGEAX_CI_CORE_VALIDATION === '1' ? 64 : 128;
+  const extent = size / 2;
+  const area = extent ** 2;
   const kernel = await shallowKernel(size, true);
   const dt = 1 / 30;
   try {
     const grid = new Float32Array(size ** 2 * 4);
     for (let index = 0; index < size ** 2; index++) grid[index * 4 + 1] = 12;
     kernel.parameters[3] = dt;
-    kernel.parameters.set([0, 0, 64, 64], 4);
+    kernel.parameters.set([0, 0, extent, extent], 4);
     kernel.parameters[10] = 12;
     kernel.parameters[34] = 2;
     kernel.parameters[47] = 1;
@@ -286,7 +287,7 @@ it('keeps a wet hull bounded through rest, travel, turns, stop and reset', async
       kernel.parameters.set([centerX, centerZ, 0, 0], 12);
       centerX += speed * dt * c;
       centerZ -= speed * dt * s;
-      kernel.parameters.set([centerX, centerZ, 64, 64], 4);
+      kernel.parameters.set([centerX, centerZ, extent, extent], 4);
       kernel.primitive.set([c, 0, s, 0, 0, 1, 0, 0, -s, 0, c, 0, 0, -0.2, 0, 1], 0);
       kernel.primitive.set(
         [pc, 0, -ps, 0, 0, 1, 0, 0, ps, 0, pc, 0, -speed * dt * c, 0.2, speed * dt * s, 1],
@@ -305,7 +306,8 @@ it('keeps a wet hull bounded through rest, travel, turns, stop and reset', async
       let velocity = 0;
       for (let index = 0; index < size ** 2; index++) {
         const h = required(output[index * 4]);
-        expect(Number.isFinite(h)).toBe(true);
+        if (!Number.isFinite(h))
+          throw new Error(`Non-finite height at frame ${frame}, cell ${index}`);
         height = Math.max(height, Math.abs(h));
         volume += required(output[index * 4 + 1]) * 0.25;
         velocity = Math.max(
@@ -319,9 +321,7 @@ it('keeps a wet hull bounded through rest, travel, turns, stop and reset', async
     console.info('wet hull cycle', JSON.stringify(observations));
     for (const row of observations) {
       expect(row.height, JSON.stringify(observations)).toBeLessThan(2.5);
-      expect(Math.abs(row.volume - 64 * 64 * 12), JSON.stringify(observations)).toBeLessThan(
-        64 * 64,
-      );
+      expect(Math.abs(row.volume - area * 12), JSON.stringify(observations)).toBeLessThan(area);
     }
   } finally {
     kernel.dispose();

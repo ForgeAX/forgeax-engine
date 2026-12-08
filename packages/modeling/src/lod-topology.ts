@@ -3,6 +3,7 @@ import {
   unpackInterleavedVertexAttributes,
 } from '@forgeax/engine-geometry';
 import type { MeshAsset } from '@forgeax/engine-types';
+import { SparseGroups } from './mesh-topology';
 
 export interface LodTopology {
   readonly lod: number;
@@ -100,24 +101,7 @@ export function lodTopologyReport(lods: readonly MeshAsset[]): LodTopology[] {
 }
 
 function chainCount(boundary: ReadonlySet<number>, count: number): number {
-  const parent = new Map<number, number>();
-  const find = (v: number): number => {
-    let root = v;
-    for (let p = parent.get(root); p !== undefined && p !== root; p = parent.get(root)) root = p;
-    for (let node = v; node !== root; ) {
-      const next = parent.get(node) as number;
-      parent.set(node, root);
-      node = next;
-    }
-    return root;
-  };
-  for (const key of boundary) {
-    const a = Math.floor(key / count);
-    const b = key % count;
-    for (const v of [a, b]) if (!parent.has(v)) parent.set(v, v);
-    parent.set(find(a), find(b));
-  }
-  let chains = 0;
-  for (const v of parent.keys()) if (find(v) === v) chains++;
-  return chains;
+  const groups = new SparseGroups();
+  for (const key of boundary) groups.union(Math.floor(key / count), key % count);
+  return groups.count;
 }

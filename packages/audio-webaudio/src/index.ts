@@ -17,16 +17,11 @@
 // Re-exports from engine-audio for convenience
 export { AUDIO_ENGINE_RESOURCE_KEY, type AudioBackend } from '@forgeax/engine-audio';
 // audio listener sync system (GlobalTransform.world mat4 -> Web Audio listener)
+export * from './host-audio-consumer';
+export type { AudioStreamState } from './pcm-stream-player';
 export {
+  type AudioOutputDevice,
   audioListenerSyncSystem,
   syncListenerFromWorldMatrix,
-} from './audio-listener-sync-system';
-export {
-  createHostAudioConsumer,
-  createWebAudioBackend,
-  type HostAudioConsumer,
-  type HostAudioConsumerOptions,
-} from './host-audio-consumer';
-export type { AudioStreamState } from './pcm-stream-player';
-export { webAudioPlugin } from './plugin';
-export { type AudioOutputDevice, WebAudioEngine } from './web-audio-engine';
+  WebAudioEngine,
+} from './web-audio-engine';

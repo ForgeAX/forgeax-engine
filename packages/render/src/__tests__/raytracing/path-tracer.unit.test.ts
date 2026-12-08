@@ -20,8 +20,8 @@ describe('ray Surface admission and source ownership', () => {
     const active = Materials.standard({
       staticSwitches: { subsurfaceDiffusion: true },
       baseColor: [1, 1, 1, 1],
-      subsurfaceRadius: [9, 6, 3],
-      subsurfaceWeight: 1,
+      profileShapeMm: [9, 6, 3],
+      scatterMask: 1,
     });
     for (const context of ['ray-hit', 'raster-probe', 'card-capture'] as const) {
       expect(admitRayMaterial(active, 'wax', context)).toMatchObject({
@@ -33,14 +33,14 @@ describe('ray Surface admission and source ownership', () => {
       });
       expect(
         admitRayMaterial(
-          { ...active, values: { ...active.values, subsurfaceWeight: 0 } },
+          { ...active, values: { ...active.values, scatterMask: 0 } },
           'wax',
           context,
         ).ok,
       ).toBe(true);
       expect(
         admitRayMaterial(
-          { ...active, values: { ...active.values, subsurfaceRadius: [0, 0, 0] } },
+          { ...active, values: { ...active.values, profileShapeMm: [0, 0, 0] } },
           'wax',
           context,
         ).ok,
@@ -50,9 +50,9 @@ describe('ray Surface admission and source ownership', () => {
     const inherited: MaterialAsset = {
       ...active,
       parameters: (active.parameters ?? []).map((parameter) =>
-        parameter.name === 'subsurfaceRadius'
+        parameter.name === 'profileShapeMm'
           ? { ...parameter, default: [9, 6, 3] }
-          : parameter.name === 'subsurfaceWeight'
+          : parameter.name === 'scatterMask'
             ? { ...parameter, default: 1 }
             : parameter,
       ),
@@ -61,14 +61,14 @@ describe('ray Surface admission and source ownership', () => {
     expect(admitRayMaterial(inherited, 'default-profile').ok).toBe(false);
     expect(
       admitRayMaterialValues(
-        { subsurfaceRadius: [9, 6, 3], subsurfaceWeight: 0 },
+        { profileShapeMm: [9, 6, 3], scatterMask: 0 },
         'wax',
         'accepted-program',
       ).ok,
     ).toBe(true);
     expect(
       admitRayMaterialValues(
-        { subsurfaceRadius: [9, 6, 3], subsurfaceWeight: 1 },
+        { profileShapeMm: [9, 6, 3], scatterMask: 1 },
         'wax',
         'accepted-program',
       ),

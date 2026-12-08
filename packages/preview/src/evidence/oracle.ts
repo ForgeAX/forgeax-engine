@@ -88,13 +88,12 @@ function oracleDetail(
   observed: Record<string, unknown>,
   mismatch: string | undefined,
 ): Record<string, string | number | boolean> {
+  const str = (v: unknown) => (typeof v === 'string' ? v : 'unknown');
   return {
     kind,
     mismatch: mismatch ?? 'none',
-    requestedSubjectDigest:
-      typeof requested.subjectDigest === 'string' ? requested.subjectDigest : 'unknown',
-    observedSubjectDigest:
-      typeof observed.subjectDigest === 'string' ? observed.subjectDigest : 'unknown',
+    requestedSubjectDigest: str(requested.subjectDigest),
+    observedSubjectDigest: str(observed.subjectDigest),
     requestedOwnerDigest: JSON.stringify(requested),
     observedOwnerDigest: JSON.stringify(observed),
   };
@@ -105,18 +104,13 @@ function firstMismatch(
   observed: Record<string, unknown>,
 ): string | undefined {
   for (const key of Object.keys(requested)) {
-    const requestedValue = requested[key];
-    const observedValue = observed[key];
-    if (
-      Array.isArray(requestedValue) ||
-      Array.isArray(observedValue) ||
-      typeof requestedValue === 'object' ||
-      typeof observedValue === 'object'
-    ) {
-      if (JSON.stringify(requestedValue) !== JSON.stringify(observedValue)) return key;
-    } else if (requestedValue !== observedValue) {
-      return key;
-    }
+    const req = requested[key];
+    const obs = observed[key];
+    const eq =
+      typeof req === 'object' || typeof obs === 'object'
+        ? JSON.stringify(req) === JSON.stringify(obs)
+        : req === obs;
+    if (!eq) return key;
   }
   return undefined;
 }
@@ -134,8 +128,10 @@ function evaluateOracle(
   },
 ): PreviewOracle {
   const mismatch = firstMismatch(requested, observed);
-  const detail = { ...oracleDetail(kind, requested, observed, mismatch), ...facts.detail };
-  const result = { ...facts, detail };
+  const result = {
+    ...facts,
+    detail: { ...oracleDetail(kind, requested, observed, mismatch), ...facts.detail },
+  };
   return mismatch === undefined && healthy
     ? passedPreviewOracle(result)
     : failedPreviewOracle(result);
@@ -145,18 +141,12 @@ function evaluateRasterOracle(
   kind: 'material' | 'mesh',
   input: MaterialOracleInput | MeshOracleInput,
 ): PreviewOracle {
-  const observed = input.observed;
-  return evaluateOracle(
-    kind,
-    input.requested,
-    observed,
-    observed.rendererHealthy && observed.drawCalls > 0,
-    {
-      drawCalls: observed.drawCalls,
-      rendererHealthy: observed.rendererHealthy,
-      detail: { rendererHealthy: observed.rendererHealthy },
-    },
-  );
+  const { drawCalls, rendererHealthy } = input.observed;
+  return evaluateOracle(kind, input.requested, input.observed, rendererHealthy && drawCalls > 0, {
+    drawCalls,
+    rendererHealthy,
+    detail: { rendererHealthy },
+  });
 }
 
 export function evaluateMaterialOracle(input: MaterialOracleInput): PreviewOracle {

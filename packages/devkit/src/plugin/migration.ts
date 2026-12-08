@@ -22,7 +22,7 @@ import {
 } from '../build/plugin-programs.js';
 import { isFilesystemPathWithin } from '../filesystem-path.js';
 import { commandError } from '../project.js';
-import { projectToolProjection } from '../tools/project-tools.js';
+import { readProjectToolContracts } from '../tools/project-tools.js';
 import type { CommandResult, ProjectCommandOptions } from '../types.js';
 
 export interface PluginMigrationOptions extends ProjectCommandOptions {
@@ -394,7 +394,7 @@ export const scene = { inject: ['assets', 'world', 'pluginPrograms'], async appl
       if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
     }
     const inventory = await discoverPluginAssets({ root: temporary, assetRoots: ['assets'] });
-    const { tools } = await projectToolProjection(temporary, inventory);
+    const tools = await readProjectToolContracts(temporary, inventory);
     for (const [realm, guid] of Object.entries(roots)) {
       const target = realm as 'build' | 'host' | 'engine' | 'frontend';
       await compilePluginAuthoringCandidate({

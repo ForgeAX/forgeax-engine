@@ -5,13 +5,17 @@ import {
   type BindGroup,
   type BindGroupEntry,
   type Buffer,
+  type PipelineLayout,
   type RenderBundle,
   type RenderPipeline,
   type RenderPipelineDescriptor,
+  type Result,
   type RhiDevice,
   RhiError,
+  type RhiRenderCommands,
   type RhiRenderPassEncoder,
-  type TextureView,
+  type Sampler,
+  type ShaderModule,
 } from '@forgeax/engine-rhi';
 import {
   findMaterialShaderEntry,
@@ -20,20 +24,21 @@ import {
   STANDARD_PIPELINE_PARAM_SCHEMA,
   STANDARD_TEXTURE_MASK_OVERRIDE,
 } from '@forgeax/engine-shader';
-import type { PassSelector } from '@forgeax/engine-types';
-import { isTriangleTopology } from '@forgeax/engine-types';
+import {
+  isTriangleTopology,
+  type PassSelector,
+  type PrimitiveTopology,
+} from '@forgeax/engine-types';
+import { bgBuf, bgSamp, bgView, getOrInit } from '../assembly/bgl-helpers';
 import { transmissionBackdropAvailable } from '../assembly/device-feature-admission';
 import {
   MaterialPipelineRequestCache,
   type MaterialPipelineRequestFacts,
 } from '../assembly/material/pipeline-request-cache';
 import { meshSsboBuffer, meshSsboBufferBinding } from '../assembly/mesh-ssbo-grow';
+import type { MeshGpuHandles, MeshGpuRange } from '../device/gpu-residency';
 import { PassMeshVertexBindings } from '../device/mesh-vertex-streams';
-import {
-  atmosphereBindings,
-  FORWARD_HIZ_VIEW_SLOT,
-  FORWARD_SSR_COLOR_VIEW_SLOT,
-} from '../environment/bindings';
+import { atmosphereBindings } from '../environment/bindings';
 import { gpuLanePreparesAsynchronously } from '../gpu-driven/batch-execution';
 import { GPU_DRIVEN_INDIRECT_COMMAND_BYTES } from '../gpu-driven/batch-layout';
 import type { GpuDrivenBatch, SubmissionPlan } from '../gpu-driven/batch-topology';
@@ -44,10 +49,7 @@ import type { GpuDrivenShadowBatchProjection } from '../gpu-driven/production-ra
 import { lodCoverageMayFade } from '../gpu-driven/production-raster-lod';
 import { sameMaterialArtifact } from '../gpu-driven/production-raster-prepare';
 import { batchAdmission } from '../gpu-driven/retained-batch-inputs';
-import {
-  directionalShadowViewIdentity,
-  staticShadowViewIdentity,
-} from '../gpu-driven/shadow-view-identity';
+import { staticShadowViewIdentity } from '../gpu-driven/shadow-view-identity';
 import {
   type ShadowDirtyRect,
   type ShadowViewIdentity,
@@ -75,12 +77,11 @@ import {
   shadowCasterVariantSet,
 } from '../pbr-pipeline';
 import { renderStateHash } from '../pipeline-spec';
-import { COOKIE_MATRIX_BYTES } from '../prepare/extended-lighting/resources';
 import type { RenderResourceScope } from '../publication/resource-scope';
-import type { CameraSnapshot } from '../render-contract';
+import type { CameraSnapshot, FramePresentationPendingReason } from '../render-contract';
+import type { RenderPipelineFrame } from '../render-pipeline';
 import type { DispatchList, MaterialSnapshot, RenderableSnapshot } from '../render-system-extract';
 import { markPipelinePreparationPending } from '../render-system-presentation';
-import { CapturedSceneTransform } from '../scene/captured-transform';
 import {
   type AcceptedMaterial,
   hasShadowPasses,
@@ -88,19 +89,22 @@ import {
   MaterialFrame,
   shadowDispatchRequiresPreparation,
 } from '../scene/material-dispatch';
+import { drawPoseReflected } from '../scene/mesh-draw';
 import { matchPass } from '../systems/pass-selector';
+import type { TerrainShadowReceiver } from '../terrain/shadow-family';
 import { waterGpuMeshDrawBuffers } from '../water/gpu-mesh-draw';
 import { cpuInstanceLodDraws } from './cpu-lod';
-import { visitDrawRows, visitSubmittedDrawRows } from './draw-row-pages';
+import { recordingDrawReflected, visitRecordingDrawRows } from './draw-row-pages';
 import { FirstEntryMap } from './first-entry-map';
 import { meshBufferBindGroup } from './frame-lighting';
 import type { MaterialBgAssemblyCacheEntry, ValidatedRenderable } from './frame-snapshot';
-import { rasterMaterialOffset } from './geometry-bind-offsets';
-import type { PipelineRequestRuntime } from './geometry-pipeline-requests';
+import { PassMeshBindGroup, rasterMaterialOffset } from './geometry-bind-offsets';
+import { drawVertexLayout, type PipelineRequestRuntime } from './geometry-pipeline-requests';
 import { countDirectGeometry } from './geometry-recording';
 import {
   type GeometryInstanceDraw,
   geometrySkinBindGroup,
+  geometryVertexBuffer,
   PassGeometryInstances,
   resolveGeometryInstanceBuffer,
   waterGeometryGroup2,
@@ -111,27 +115,26 @@ import {
   materialBindingResourcesCurrent,
   type PerSubmeshMaterialBgDeps,
   prepareMaterialSkylight,
+  sameSkylightBindings,
 } from './main-pass-material';
 import {
   findFromChain,
   getOrCreateFromChain,
   getOrCreateFromChainResult,
   MESH_PER_ENTITY_STRIDE,
+  MeshDrawUploads,
   meshDrawSlot,
-  prepareMeshDraw,
 } from './mesh-ssbo';
 import type { _InternalRenderPipelineContext, MaterialShaderPipelineEntry } from './render-context';
 import { MATERIAL_UNIFORM_BYTES } from './render-context';
 import { directionalShadowCasterOffset, spotShadowCasterOffset } from './shadow-caster-uniforms';
 import { admittedShadowWindings, rasterShadowWindings, shadowViewContains } from './shadow-culling';
-import { ShadowDirectCommands } from './shadow-direct-commands';
 import { captureShadowMaterialBinding } from './shadow-material-table-bindings';
 import { capturesShadowBundleWorkload, recordShadowBundleWorkload } from './shadow-raster-ledger';
 import { type ShadowRasterBindingRow, ShadowRasterRows } from './shadow-raster-rows';
-import { shadowViewBindingKeys } from './shadow-view-resources';
-import { SingleMaterialHandleSet } from './single-material-handle-set';
+import { appendViewLightingEntries, shadowViewBindingKeys } from './shadow-view-resources';
 import { submeshRange } from './submesh-range';
-import { POINTS_LINES_VIEW_BYTES, pointShadowViewOffset, VIEW_UNIFORM_BYTES } from './view-ubo';
+import { pointShadowViewOffset } from './view-ubo';
 
 /**
  * Renderer-owned capable shadow submission. The view/counter/indirect ABI is
@@ -187,25 +190,6 @@ export function ensureTypedShadowViewBg(
     if (hit !== undefined) return hit;
   }
 
-  const shadowSampler = pipelineState.perPassResources.shadowSampler;
-  if (shadowSampler === null) return null;
-  const extendedLighting = pipelineState.extendedLightingAvailable ?? false;
-  const iesProfileTextureView = pipelineState.iesProfileTextureView;
-  const cookieTextureView = pipelineState.cookieTextureView;
-  const cookieMatrixBuffer = pipelineState.cookieMatrixBuffer;
-  const ltcLambertTextureView = pipelineState.ltcLambertTextureView;
-  const ltcGgxTextureView = pipelineState.ltcGgxTextureView;
-  if (
-    extendedLighting &&
-    (iesProfileTextureView === undefined ||
-      cookieTextureView === undefined ||
-      cookieMatrixBuffer === undefined ||
-      ltcLambertTextureView === undefined ||
-      ltcGgxTextureView === undefined)
-  )
-    return null;
-  const projectorAvailable = pipelineState.projectorAvailable !== false;
-  const lowLimitCloudBindings = !extendedLighting && !projectorAvailable;
   const binding = shadowViewBindingKeys(pipelineState);
   if (binding === undefined) return null;
   const keys = binding.keys;
@@ -215,149 +199,30 @@ export function ensureTypedShadowViewBg(
       keys,
       variant,
       () => {
-        // These entries are only consumed on an actual cache miss. The fixed
-        // resources above have already passed extended-lighting admission.
-        const extendedLightingEntries: BindGroupEntry[] = [];
-        if (extendedLighting) {
-          extendedLightingEntries.push(
-            {
-              binding: FORWARD_HIZ_VIEW_SLOT,
-              resource: { kind: 'textureView', value: pipelineState.defaultWhiteTextureView },
-            },
-            {
-              binding: FORWARD_SSR_COLOR_VIEW_SLOT,
-              resource: { kind: 'textureView', value: pipelineState.defaultWhiteTextureView },
-            },
-            {
-              binding: 9,
-              resource: { kind: 'sampler', value: pipelineState.defaultSampler },
-            },
-            {
-              binding: 11,
-              resource: { kind: 'textureView', value: iesProfileTextureView as TextureView },
-            },
-            {
-              binding: 12,
-              resource: { kind: 'textureView', value: cookieTextureView as TextureView },
-            },
-            {
-              binding: 13,
-              resource: { kind: 'textureView', value: ltcLambertTextureView as TextureView },
-            },
-            {
-              binding: 14,
-              resource: { kind: 'textureView', value: ltcGgxTextureView as TextureView },
-            },
-            {
-              binding: 15,
-              resource: {
-                kind: 'buffer',
-                value: { buffer: cookieMatrixBuffer as Buffer, size: COOKIE_MATRIX_BYTES },
-              },
-            },
-          );
-        }
-        const created = runtime.device.createBindGroup({
-          label: variant,
-          layout: pipelineState.viewBindGroupLayout,
-          entries: [
-            ...atmosphereBindings(pipelineState),
-            {
-              binding: 0,
-              resource: {
-                kind: 'buffer',
-                value: {
-                  buffer: pipelineState.viewUniformBuffer,
-                  offset: viewOffset,
-                  size: VIEW_UNIFORM_BYTES,
-                },
-              },
-            },
-            {
-              binding: 3,
-              resource: {
-                kind: 'textureView',
-                value: pipelineState.shadowArrayFallbackTextureView,
-              },
-            },
-            {
-              binding: 4,
-              resource: { kind: 'sampler', value: shadowSampler },
-            },
-            ...(runtime.device.caps.storageBuffer
-              ? [
-                  {
-                    binding: 5,
-                    resource: {
-                      kind: 'textureView' as const,
-                      value: pipelineState.shadowAtlasFallbackTextureView,
-                    },
-                  },
-                  {
-                    binding: 6,
-                    resource: {
-                      kind: 'buffer' as const,
-                      value: { buffer: pipelineState.shadowParamsBuffer },
-                    },
-                  },
-                ]
-              : []),
-            {
-              binding: 7,
-              resource: {
-                kind: 'buffer',
-                value: {
-                  buffer: pipelineState.shadowCasterCascadeBuffer,
-                  offset: cascadeOffset,
-                  size: POINTS_LINES_VIEW_BYTES,
-                },
-              },
-            },
-            {
-              binding: 8,
-              resource: {
-                kind: 'textureView',
-                value: pipelineState.shadowArrayFallbackTextureView,
-              },
-            },
-            ...extendedLightingEntries,
-            ...(!extendedLighting && projectorAvailable
-              ? [
-                  {
-                    binding: 11,
-                    resource: {
-                      kind: 'textureView' as const,
-                      value: pipelineState.defaultWhiteTextureView,
-                    },
-                  },
-                  {
-                    binding: 12,
-                    resource: { kind: 'sampler' as const, value: pipelineState.defaultSampler },
-                  },
-                ]
-              : []),
-            ...(lowLimitCloudBindings
-              ? []
-              : [
-                  {
-                    binding: 16,
-                    resource: {
-                      kind: 'textureView' as const,
-                      value: pipelineState.defaultWhiteTextureView,
-                    },
-                  },
-                ]),
-            {
-              binding: 17,
-              resource: {
-                kind: 'sampler' as const,
-                value: pipelineState.defaultSampler,
-              },
-            },
-          ],
+        const entries = atmosphereBindings(pipelineState);
+        const neutral = pipelineState.defaultWhiteTextureView;
+        appendViewLightingEntries(entries, pipelineState, {
+          storage: runtime.device.caps.storageBuffer,
+          extended: binding.extended,
+          projectorAvailable: pipelineState.projectorAvailable !== false,
+          shadowSampler: keys[binding.samplerIndex] as Sampler,
+          directional: pipelineState.shadowArrayFallbackTextureView,
+          point: pipelineState.shadowAtlasFallbackTextureView,
+          spot: pipelineState.shadowArrayFallbackTextureView,
+          cloud: neutral,
+          projector: neutral,
+          projectorSampler: pipelineState.defaultSampler,
+          linearSampler: pipelineState.defaultSampler,
+          viewOffset,
+          cascadeOffset,
         });
-        if (!created.ok) throw created.error;
-        return created.value;
+        return unwrapRhi(
+          runtime.device.createBindGroup({
+            label: variant,
+            layout: pipelineState.viewBindGroupLayout,
+            entries,
+          }),
+        );
       },
       c.bindGroupCounts,
     );
@@ -370,88 +235,67 @@ export function ensureTypedShadowViewBg(
   }
 }
 
-/** A static selection is usable after retained depth or this record's raster produced it. */
-function markStaticShadowRecorded(
-  c: _InternalRenderPipelineContext,
-  identity: ShadowViewIdentity,
-): void {
-  const submission = c.gpuDrivenShadowViews?.submission(identity);
-  if (submission === undefined) return;
-  c.frameState.shadowRaster.recordStaticView(identity, submission.generation);
-}
+const internalShadowError = (expected: string, hint: string) =>
+  new RhiError({ code: 'internal-error', expected, hint });
+const unavailable = (expected: string, hint: string) => RhiError.unavailable(expected, hint);
+const unwrapRhi = <T>(r: Result<T, RhiError>) => {
+  if (!r.ok) throw r.error;
+  return r.value;
+};
 
 function shadowMaterial(
   c: Pick<_InternalRenderPipelineContext, 'materialFrame'>,
   source: RenderableSnapshot,
   slot: number,
-  published?: import('../scene/material-dispatch').AcceptedMaterial,
+  published?: AcceptedMaterial,
 ) {
   const resource = source.materials[slot] ?? source.material;
-  if (published !== undefined && published.resource === resource) return published;
+  if (published?.resource === resource) return published;
   const accepted = c.materialFrame?.get(resource);
-  if (accepted === undefined)
-    throw new RhiError({
-      code: 'internal-error',
-      expected: 'the accepted material frame for each ShadowCaster draw',
-      hint: 'retain the shared material publication through shadow recording',
-    });
+  if (!accepted)
+    throw internalShadowError(
+      'the accepted material frame for each ShadowCaster draw',
+      'retain the shared material publication through shadow recording',
+    );
   return accepted;
 }
 
-function hasExpectedShadowCasters(c: _InternalRenderPipelineContext): boolean {
-  return (c.shadowValidatedOrdered ?? c.validatedOrdered).length > 0;
-}
-
-interface GpuDrivenShadowRecordResult {
-  readonly selections: readonly GpuDrawSelection[];
-  readonly complete: boolean;
-}
-
-function shadowViewClipping(clipping: CameraSnapshot['clipping'] | undefined): boolean {
-  return clipping?.clipShadows === true && clipping.planes.length > 0;
-}
+const shadowViewClipping = (clipping: CameraSnapshot['clipping'] | undefined) =>
+  clipping?.clipShadows === true && clipping.planes.length > 0;
 
 function shadowViewVariantSet(
   variantSet: string | undefined,
   clipping: CameraSnapshot['clipping'] | undefined,
   lodCoverage = false,
   artifact?: MaterialShaderArtifact,
-): string | undefined {
+) {
   const mask = standardSurfaceDiscardMask(lodCoverage, shadowViewClipping(clipping));
   const requested =
     artifact === undefined ? mask : effectiveStandardSurfaceDiscards(artifact, mask);
   return requested === undefined ? variantSet : variantSetForSurfaceDiscards(variantSet, requested);
 }
 
-function gpuShadowSkinOffsets(view: import('../gpu-driven/view-gpu').GpuDrivenView) {
+function gpuShadowSkinOffsets(view: GpuDrivenView) {
   const task = view.skinTaskBinding();
-  if (task === undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'the selected shadow view Skin task output',
-      hint: 'prepare the fixed Skin root pair before recording shadow consumers',
-    });
+  if (!task)
+    throw unavailable(
+      'the selected shadow view Skin task output',
+      'prepare the fixed Skin root pair before recording shadow consumers',
+    );
   return [task.auxiliaryOffset];
 }
 
-/**
- * Record the capable shadow lane from the shared view's indirect arguments.
- * The submission is an explicit prepared contract: missing view buffers or a
- * missing batch raster projection are terminal rather than a reason to fall
- * back to a CPU caster walk. The caller may then keep the existing CPU path
- * when no capable submission was published for the current view.
- */
+/** Record the capable shadow lane from the shared view's indirect arguments. */
 export function recordGpuDrivenShadowIndirect(
   pass: RhiRenderPassEncoder,
   submission: GpuDrivenShadowSubmission,
 ): void {
   const indirect = submission.view.indirectBuffer;
   if (indirect === undefined) {
-    throw new RhiError({
-      code: 'internal-error',
-      expected: 'GPU-driven shadow view indirect buffer',
-      hint: 'publish a prepared view generation before recording a capable shadow pass',
-    });
+    throw internalShadowError(
+      'GPU-driven shadow view indirect buffer',
+      'publish a prepared view generation before recording a capable shadow pass',
+    );
   }
   let currentPipeline: RenderPipeline | undefined;
   const vertexBindings = new PassMeshVertexBindings(pass);
@@ -465,8 +309,6 @@ export function recordGpuDrivenShadowIndirect(
     if (currentPipeline !== raster.pipeline) {
       pass.setPipeline(raster.pipeline);
       currentPipeline = raster.pipeline;
-      // Bindings survive pipeline changes. Different resources and deformation
-      // offset shapes still replace their slots below.
     }
     if (raster.vertexStreams === undefined) vertexBindings.bindSingle(raster.vertexBuffer);
     else vertexBindings.bind(raster.vertexBuffer, raster.vertexStreams);
@@ -477,15 +319,12 @@ export function recordGpuDrivenShadowIndirect(
     if (raster.indexBuffer !== undefined) {
       const indexFormat = raster.indexFormat;
       if (indexFormat === undefined) {
-        throw new RhiError({
-          code: 'internal-error',
-          expected: `index format for prepared shadow raster offset ${raster.indirectOffset}`,
-          hint: 'publish the geometry layout projection with the capable shadow batch',
-        });
+        throw internalShadowError(
+          `index format for prepared shadow raster offset ${raster.indirectOffset}`,
+          'publish the geometry layout projection with the capable shadow batch',
+        );
       }
       if (currentIndex !== raster.indexBuffer || currentIndexFormat !== indexFormat) {
-        // One physical buffer can be interpreted by either index format.
-        // Preserve the setter's original field read and retain its actual value.
         const boundBuffer = raster.indexBuffer;
         const boundFormat = raster.indexFormat as typeof indexFormat;
         pass.setIndexBuffer(boundBuffer, boundFormat);
@@ -574,6 +413,17 @@ export function positionOnlyShadowVertexEntry(
 type ShadowPipelineBatch = Pick<GpuDrivenBatch, 'key'> &
   Partial<Pick<GpuDrivenBatch, 'prepared' | 'lod'>>;
 
+const hasMaterialClipping = (mat: MaterialSnapshot) => {
+  const clip = mat.paramSnapshot?.clippingControl;
+  return Array.isArray(clip) && (clip[0] ?? 0) !== 0;
+};
+const batchMayFade = (batch: ShadowPipelineBatch) =>
+  batch.prepared === undefined ||
+  lodCoverageMayFade({
+    prepared: batch.prepared,
+    ...(batch.lod === undefined ? {} : { lod: batch.lod }),
+  });
+
 /**
  * Whether the stock caster's fragment stage can never discard for this batch,
  * so its shadow PSO is vertex-only (UE ShadowDepthRendering's PositionOnly
@@ -589,25 +439,19 @@ export function shadowCasterDepthOnly(
   projection: Pick<ShadowPipelineProjection, 'shadowArtifact' | 'shadowFragmentEntry' | 'material'>,
   batch: ShadowPipelineBatch,
 ): boolean {
-  if (projection.shadowArtifact.material !== SHADOW_CASTER_SHADER_ID) return false;
-  // A published custom Surface may discard inside its own evaluation.
-  if (projection.shadowArtifact.receipt?.surface !== undefined) return false;
   const entry = projection.shadowFragmentEntry;
-  if (entry !== undefined && entry !== 'fs_shadow') return false;
-  if (batch.key.admission !== 'opaque') return false;
-  if (cameraClipping?.clipShadows === true && cameraClipping.planes.length > 0) return false;
   const material = projection.material;
-  if (material.authoredTextureFields?.has('displacementTexture') === true) return false;
-  if (material.materialParamSchema?.some((p) => p.name === 'clippingControl') === true)
-    return false;
-  const clipping = material.paramSnapshot?.clippingControl;
-  if (Array.isArray(clipping) && (clipping[0] ?? 0) !== 0) return false;
-  // Without the prepared identity the fade capability is unknown: keep coverage.
-  if (batch.prepared === undefined) return false;
-  return !lodCoverageMayFade({
-    prepared: batch.prepared,
-    ...(batch.lod === undefined ? {} : { lod: batch.lod }),
-  });
+  return (
+    projection.shadowArtifact.material === SHADOW_CASTER_SHADER_ID &&
+    projection.shadowArtifact.receipt?.surface === undefined &&
+    (entry === undefined || entry === 'fs_shadow') &&
+    batch.key.admission === 'opaque' &&
+    !shadowViewClipping(cameraClipping) &&
+    material.authoredTextureFields?.has('displacementTexture') !== true &&
+    material.materialParamSchema?.some((p) => p.name === 'clippingControl') !== true &&
+    !hasMaterialClipping(material) &&
+    !batchMayFade(batch)
+  );
 }
 
 const shadowStaticLayouts = new WeakMap<VertexLayoutProjection, VertexLayoutProjection>();
@@ -626,15 +470,13 @@ function shadowPositionNormalLayout(layout: VertexLayoutProjection): VertexLayou
     !normal.attributes.some(({ key }) => key === 'normal' || key === 'tangentFrame')
   )
     return layout;
-  const previous = shadowStaticLayouts.get(layout);
-  if (previous !== undefined) return previous;
-  const selected = Object.freeze({
-    ...layout,
-    digest: `${layout.digest}/shadow-position-normal`,
-    streams: Object.freeze(streams.slice(0, 2)),
-  });
-  shadowStaticLayouts.set(layout, selected);
-  return selected;
+  return getOrInit(shadowStaticLayouts, layout, () =>
+    Object.freeze({
+      ...layout,
+      digest: `${layout.digest}/shadow-position-normal`,
+      streams: Object.freeze(streams.slice(0, 2)),
+    }),
+  );
 }
 
 function shadowVertexInput(
@@ -702,16 +544,7 @@ export function requestGpuDrivenShadowPipeline(
     reflectedRenderState(projection.shadowRenderState, reflected),
     batch.key.topology,
     batch.key.drawKind === 'indexed' ? projection.mesh.indexFormat : undefined,
-    shadowViewVariantSet(
-      shadowVariantSet,
-      c.camera?.clipping,
-      batch.prepared === undefined ||
-        lodCoverageMayFade({
-          prepared: batch.prepared,
-          ...(batch.lod === undefined ? {} : { lod: batch.lod }),
-        }),
-      shadowArtifact,
-    ),
+    shadowViewVariantSet(shadowVariantSet, c.camera?.clipping, batchMayFade(batch), shadowArtifact),
     'shadow-caster',
     undefined,
     undefined,
@@ -806,222 +639,8 @@ interface ShadowReplayCollector {
   readonly workload: ShadowBundleWorkload;
 }
 
-function collectShadowReplayRow(
-  collector: ShadowReplayCollector,
-  row: RetainedShadowBundleRow | undefined,
-): void {
-  if (!collector.replayable) return;
-  if (row === undefined) {
-    collector.replayable = false;
-    return;
-  }
-  if (!collector.pipelines.has(row.pipeline)) collector.pipelines.set(row.pipeline, row);
-  const material = row.material?.entry;
-  if (material !== undefined && !collector.materials.has(material))
-    collector.materials.set(material, row);
-  addShadowBundleWorkload(collector.workload, row.batch, row.projection);
-}
-
-/** The previous bundles of an unchanged view whose pipelines and bindings are still current. */
-function replayShadowView(
-  c: _InternalRenderPipelineContext,
-  identity: ShadowViewIdentity,
-  retainedView: RetainedShadowBundleView | undefined,
-  plan: SubmissionPlan,
-  projections: ReadonlyMap<number, GpuDrivenShadowBatchProjection>,
-  recording: ShadowBatchRecording,
-  validatedPipelines: Map<RenderPipeline, boolean>,
-): ShadowViewReplay | undefined {
-  const replay = retainedView?.replay;
-  if (retainedView !== undefined) retainedView.replay = undefined;
-  if (
-    replay === undefined ||
-    replay.plan.deref() !== plan ||
-    replay.projections.deref() !== projections
-  )
-    return undefined;
-  for (const row of replay.pipelines.values())
-    if (
-      retainedShadowPipeline(c, identity, row, row.batch, row.projection, validatedPipelines) ===
-      undefined
-    )
-      return undefined;
-  for (const row of replay.materials.values())
-    if (!retainedShadowMaterialCurrent(c, row.material, row.projection, recording))
-      return undefined;
-  if (retainedView !== undefined) retainedView.replay = replay;
-  return replay;
-}
-
 const retainedShadowBundles = new WeakMap<object, RetainedShadowBundleView>();
-
-/**
- * State shared by consecutive batch recordings of one shadow view invocation:
- * the previously recorded batch and the owners it resolved, which an adjacent
- * batch may reuse, plus the lazily resolved default opaque material group and
- * the once-per-invocation revalidation of retained static material bindings.
- */
-interface ShadowBatchRecording {
-  batch: GpuDrivenBatch | undefined;
-  projection: GpuDrivenShadowBatchProjection | undefined;
-  pipeline: RenderPipeline | undefined;
-  material: MaterialBgAssemblyCacheEntry | undefined;
-  /** The previous row's retainable material binding, when it has a static cache key. */
-  retainedMaterial: RetainedShadowMaterial | undefined;
-  materialPipelineState: _InternalRenderPipelineContext['pipelineState'] | undefined;
-  materialFallback: _InternalRenderPipelineContext['pipelineState']['skylightFallback'] | undefined;
-  opaqueMaterialGroup: BindGroup | null | undefined;
-  readonly reuseMaterialDeps: boolean;
-  materialDeps: PerSubmeshMaterialBgDeps | undefined;
-  /** A retained static material binding is revalidated once per invocation. */
-  readonly validatedMaterials: Map<MaterialBgAssemblyCacheEntry, boolean>;
-  /** A failed revalidation's query is the same row's recording query; use it once. */
-  rejected: { projection: GpuDrivenShadowBatchProjection; group: BindGroup | null } | undefined;
-}
-
 type ShadowBundleWorkload = { indirect: number; indexedIndirect: number };
-
-// Opaque standard rows depend only on their retained batch and projection plus
-// these per-view physical owners; reuse their bundles across frames.
-function retainedShadowBundleView(
-  c: _InternalRenderPipelineContext,
-  identity: ShadowViewIdentity,
-  viewBindGroup: BindGroup,
-  view: GpuDrivenView,
-  reuseAdjacentShadow: boolean,
-): RetainedShadowBundleView | undefined {
-  if (!reuseAdjacentShadow) return undefined;
-  const viewKey: ShadowBundleViewKey = {
-    viewBindGroup,
-    indirect: view.indirectBuffer,
-    pipelineState: c.pipelineState,
-    fallback: c.pipelineState.skylightFallback,
-    materialBuffer: c.pipelineState.materialUniformBuffer.buffer,
-    sceneMaterialBuffer: shadowSingletonSceneMaterialBuffer(c),
-    factory: c.runtime.getMaterialShaderPipeline,
-    point: identity.kind === 'point',
-  };
-  let retainedView = retainedShadowBundles.get(view);
-  if (retainedView === undefined || !sameShadowBundleView(retainedView.key, viewKey)) {
-    retainedView = { key: viewKey, rows: new Map() };
-    retainedShadowBundles.set(view, retainedView);
-  }
-  return retainedView;
-}
-
-function requireShadowBatchProjection(
-  projections: ReadonlyMap<number, GpuDrivenShadowBatchProjection>,
-  batch: GpuDrivenBatch,
-): GpuDrivenShadowBatchProjection {
-  const projection = projections.get(batch.batchId);
-  if (projection === undefined) {
-    throw new RhiError({
-      code: 'internal-error',
-      expected: `projected mesh binding for GPU-driven shadow batch ${batch.batchId}`,
-      hint: 'keep shadow batch scene rows aligned with the shared SubmissionPlan',
-    });
-  }
-  return projection;
-}
-
-/**
- * Each invocation still observes a retained row's actual PSO owner once per
- * pipeline. A current pipeline is also the row's own recording observation
- * when only its material binding is rejected.
- */
-function retainedShadowPipeline(
-  c: _InternalRenderPipelineContext,
-  identity: ShadowViewIdentity,
-  retainedRow: RetainedShadowBundleRow | undefined,
-  batch: GpuDrivenBatch,
-  projection: GpuDrivenShadowBatchProjection,
-  validatedPipelines: Map<RenderPipeline, boolean>,
-): RenderPipeline | undefined {
-  if (
-    retainedRow === undefined ||
-    retainedRow.batch !== batch ||
-    retainedRow.projection !== projection
-  ) {
-    return undefined;
-  }
-  let current = validatedPipelines.get(retainedRow.pipeline);
-  if (current === undefined) {
-    current =
-      requestGpuDrivenShadowPipeline(
-        c,
-        c.runtime.getMaterialShaderPipeline,
-        projection,
-        batch,
-        identity.kind === 'point',
-      ) === retainedRow.pipeline;
-    validatedPipelines.set(retainedRow.pipeline, current);
-  }
-  return current ? retainedRow.pipeline : undefined;
-}
-
-/** The group a fresh custom or alpha-mask row binds, consuming a rejected revalidation's query. */
-function queryShadowMaterialGroup(
-  c: _InternalRenderPipelineContext,
-  projection: GpuDrivenShadowBatchProjection,
-  recording: ShadowBatchRecording,
-): BindGroup | null {
-  const rejected = recording.rejected;
-  if (rejected?.projection === projection) {
-    recording.rejected = undefined;
-    return rejected.group;
-  }
-  return ownedShadowMaterialGroup(c, projection, recording);
-}
-
-/** Whether a retained row's static material binding is still the accepted one. */
-function retainedShadowMaterialCurrent(
-  c: _InternalRenderPipelineContext,
-  retained: RetainedShadowMaterial | undefined,
-  projection: GpuDrivenShadowBatchProjection,
-  recording: ShadowBatchRecording,
-): boolean {
-  if (retained === undefined) return true;
-  const entry = retained.entry;
-  let current = recording.validatedMaterials.get(entry);
-  if (current === undefined) {
-    // Each invocation still queries the current artifact, schema and layout
-    // once per shared binding, exactly as a recorded row would.
-    const group = queryShadowMaterialGroup(c, projection, recording);
-    current =
-      group === entry.bindGroup &&
-      entry.material === projection.material &&
-      c.materialBgAssemblyCache.get(
-        retained.handle === undefined ? undefined : c.world.identity,
-        retained.handle,
-        retained.shader,
-      ) === entry &&
-      (entry.materialBuffer === undefined ||
-        entry.materialBuffer === c.pipelineState.materialUniformBuffer.buffer) &&
-      entry.sceneMaterialBuffer === c.gpuDrivenStandardPbrFrameResources?.sceneMaterialBuffer &&
-      materialBindingResourcesCurrent(entry, c.world, c.store, c.runtime, projection.material);
-    recording.validatedMaterials.set(entry, current);
-    if (!current) recording.rejected = { projection, group };
-  }
-  return current;
-}
-
-/** A replayed row is the previous batch; adjacent rows may share its validated binding. */
-function adoptRetainedShadowRow(
-  c: _InternalRenderPipelineContext,
-  recording: ShadowBatchRecording,
-  batch: GpuDrivenBatch,
-  projection: GpuDrivenShadowBatchProjection,
-  row: RetainedShadowBundleRow,
-): void {
-  recording.batch = batch;
-  recording.projection = projection;
-  recording.pipeline = row.pipeline;
-  if (row.material === undefined) return;
-  recording.material = row.material.entry;
-  recording.retainedMaterial = row.material;
-  recording.materialPipelineState = c.pipelineState;
-  recording.materialFallback = c.pipelineState.skylightFallback;
-}
 
 function addShadowBundleWorkload(
   workload: ShadowBundleWorkload | undefined,
@@ -1029,101 +648,51 @@ function addShadowBundleWorkload(
   projection: GpuDrivenShadowBatchProjection,
 ): void {
   if (workload === undefined) return;
-  if (batch.key.drawKind === 'indexed') {
+  if (batch.key.drawKind === 'indexed')
     workload.indexedIndirect += projection.visibleBindGroups.length;
-  } else {
-    workload.indirect += projection.visibleBindGroups.length;
-  }
+  else workload.indirect += projection.visibleBindGroups.length;
 }
 
-// Artifact and geometry owners already publish immutable shader/layout
-// facts. Adjacent batches may differ only in resources or draw ranges;
-// keep their PSO locally without building another serialized request key.
-// The view kind and device capabilities are fixed for this invocation.
-function sharesAdjacentShadowPipeline(
-  previousProjection: GpuDrivenShadowBatchProjection | undefined,
-  previousBatch: GpuDrivenBatch | undefined,
-  projection: GpuDrivenShadowBatchProjection,
-  batch: GpuDrivenBatch,
+function sameShadowBatchPipelineFields(
+  prevP: ShadowPipelineProjection,
+  prevB: ShadowPipelineBatch,
+  proj: ShadowPipelineProjection,
+  batch: ShadowPipelineBatch,
 ): boolean {
-  if (previousProjection === undefined || previousBatch === undefined) return false;
   return (
-    previousProjection.shadowArtifact === projection.shadowArtifact &&
-    previousProjection.shadowRenderState === projection.shadowRenderState &&
-    previousProjection.shadowVertexEntry === projection.shadowVertexEntry &&
-    previousProjection.shadowFragmentEntry === projection.shadowFragmentEntry &&
-    previousProjection.deformation === projection.deformation &&
-    previousProjection.vertexColorAvailable === projection.vertexColorAvailable &&
-    previousProjection.material.standardTextureMask === projection.material.standardTextureMask &&
-    previousProjection.mesh.layoutProjection === projection.mesh.layoutProjection &&
-    previousBatch.key.admission === batch.key.admission &&
-    previousBatch.key.topology === batch.key.topology &&
-    previousBatch.key.drawKind === batch.key.drawKind &&
-    sameShadowCoverageFacts(previousProjection, previousBatch, projection, batch) &&
-    (batch.key.drawKind !== 'indexed' ||
-      previousProjection.mesh.indexFormat === projection.mesh.indexFormat)
+    prevP.shadowRenderState === proj.shadowRenderState &&
+    prevP.shadowVertexEntry === proj.shadowVertexEntry &&
+    prevP.shadowFragmentEntry === proj.shadowFragmentEntry &&
+    prevP.deformation === proj.deformation &&
+    prevP.vertexColorAvailable === proj.vertexColorAvailable &&
+    prevP.material.standardTextureMask === proj.material.standardTextureMask &&
+    prevP.mesh.layoutProjection === proj.mesh.layoutProjection &&
+    prevB.key.admission === batch.key.admission &&
+    prevB.key.topology === batch.key.topology &&
+    prevB.key.drawKind === batch.key.drawKind &&
+    sameShadowCoverageFacts(prevP, prevB, proj, batch) &&
+    (batch.key.drawKind !== 'indexed' || prevP.mesh.indexFormat === proj.mesh.indexFormat)
   );
 }
 
 /** Depth-only selection facts beyond the shared artifact/admission comparison. */
 function sameShadowCoverageFacts(
-  previousProjection: Pick<ShadowPipelineProjection, 'material'>,
-  previousBatch: ShadowPipelineBatch,
-  projection: Pick<ShadowPipelineProjection, 'material'>,
+  prevP: Pick<ShadowPipelineProjection, 'material'>,
+  prevB: ShadowPipelineBatch,
+  proj: Pick<ShadowPipelineProjection, 'material'>,
   batch: ShadowPipelineBatch,
 ): boolean {
+  const pm = prevP.material;
+  const m = proj.material;
   return (
-    (previousProjection.material === projection.material ||
-      (previousProjection.material.materialParamSchema ===
-        projection.material.materialParamSchema &&
-        (previousProjection.material.authoredTextureFields?.has('displacementTexture') === true) ===
-          (projection.material.authoredTextureFields?.has('displacementTexture') === true) &&
-        localClippingActive(previousProjection.material) ===
-          localClippingActive(projection.material))) &&
-    (previousBatch.prepared === undefined) === (batch.prepared === undefined) &&
-    (batch.prepared === undefined ||
-      lodCoverageMayFade(previousBatch as Pick<GpuDrivenBatch, 'prepared' | 'lod'>) ===
-        lodCoverageMayFade(batch as Pick<GpuDrivenBatch, 'prepared' | 'lod'>))
+    (pm === m ||
+      (pm.materialParamSchema === m.materialParamSchema &&
+        (pm.authoredTextureFields?.has('displacementTexture') === true) ===
+          (m.authoredTextureFields?.has('displacementTexture') === true) &&
+        hasMaterialClipping(pm) === hasMaterialClipping(m))) &&
+    (prevB.prepared === undefined) === (batch.prepared === undefined) &&
+    batchMayFade(prevB) === batchMayFade(batch)
   );
-}
-
-function localClippingActive(material: MaterialSnapshot): boolean {
-  const clipping = material.paramSnapshot?.clippingControl;
-  return Array.isArray(clipping) && (clipping[0] ?? 0) !== 0;
-}
-
-// The stock Renderer graph captures shader/layout owners before recording.
-// Raw and custom calls retain every accessor and factory observation.
-function shadowBatchPipeline(
-  c: _InternalRenderPipelineContext,
-  identity: ShadowViewIdentity,
-  batch: GpuDrivenBatch,
-  projection: GpuDrivenShadowBatchProjection,
-  validatedPipeline: RenderPipeline | undefined,
-  reuseAdjacentShadow: boolean,
-  recording: ShadowBatchRecording,
-): RenderPipeline {
-  // A retained row's validated pipeline is already this row's PSO observation.
-  if (validatedPipeline !== undefined) return validatedPipeline;
-  const pipeline =
-    reuseAdjacentShadow &&
-    sharesAdjacentShadowPipeline(recording.projection, recording.batch, projection, batch)
-      ? recording.pipeline
-      : requestGpuDrivenShadowPipeline(
-          c,
-          c.runtime.getMaterialShaderPipeline,
-          projection,
-          batch,
-          identity.kind === 'point',
-        );
-  if (pipeline === null || pipeline === undefined) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: `GPU-driven shadow pipeline variant for batch ${batch.batchId}`,
-      hint: 'publish the exact scene-index shadow variant before entering the capable lane',
-    });
-  }
-  return pipeline;
 }
 
 /** Custom programs, alpha-masked and displaced casters bind their own material group. */
@@ -1138,131 +707,310 @@ export function shadowBatchOwnsMaterial(
   );
 }
 
-function ownedShadowMaterialGroup(
-  c: _InternalRenderPipelineContext,
-  projection: GpuDrivenShadowBatchProjection,
-  recording?: ShadowBatchRecording,
-): BindGroup | null {
-  return projection.shadowArtifact.material !== SHADOW_CASTER_SHADER_ID
-    ? ensureGpuDrivenCustomShadowMaterialBg(c, projection, recording)
-    : ensureGpuDrivenAlphaMaskMaterialBg(c, projection, recording);
-}
+/** Per-invocation state shared by consecutive batch recordings of one shadow view. */
+class ShadowBatchSession {
+  batch?: GpuDrivenBatch;
+  projection?: GpuDrivenShadowBatchProjection;
+  pipeline?: RenderPipeline;
+  material: MaterialBgAssemblyCacheEntry | undefined;
+  retainedMaterial: RetainedShadowMaterial | undefined;
+  materialPipelineState?: _InternalRenderPipelineContext['pipelineState'];
+  materialFallback?: _InternalRenderPipelineContext['pipelineState']['skylightFallback'];
+  opaqueMaterialGroup?: BindGroup | null;
+  materialDeps?: PerSubmeshMaterialBgDeps;
+  readonly validatedMaterials = new Map<MaterialBgAssemblyCacheEntry, boolean>();
+  readonly validatedPipelines = new Map<RenderPipeline, boolean>();
+  rejected: { projection: GpuDrivenShadowBatchProjection; group: BindGroup | null } | undefined;
 
-/** The previous batch's accepted material entry, when it still binds this batch's resources. */
-function currentAdjacentShadowMaterial(
-  c: _InternalRenderPipelineContext,
-  batch: GpuDrivenBatch,
-  projection: GpuDrivenShadowBatchProjection,
-  recording: ShadowBatchRecording,
-): MaterialBgAssemblyCacheEntry | undefined {
-  const previous = recording.material;
-  const previousProjection = recording.projection;
-  if (
-    previous === undefined ||
-    previousProjection?.material !== projection.material ||
-    previousProjection.shadowArtifact !== projection.shadowArtifact ||
-    recording.batch?.key.admission !== batch.key.admission ||
-    !materialBindingResourcesCurrent(previous, c.world, c.store, c.runtime, projection.material)
+  constructor(
+    readonly c: _InternalRenderPipelineContext,
+    readonly identity: ShadowViewIdentity,
+    readonly view: GpuDrivenView,
+    readonly reuseMaterialDeps: boolean,
+  ) {}
+
+  retainedView(viewBindGroup: BindGroup): RetainedShadowBundleView | undefined {
+    if (!this.reuseMaterialDeps) return undefined;
+    const { c, identity, view } = this;
+    const viewKey: ShadowBundleViewKey = {
+      viewBindGroup,
+      indirect: view.indirectBuffer,
+      pipelineState: c.pipelineState,
+      fallback: c.pipelineState.skylightFallback,
+      materialBuffer: c.pipelineState.materialUniformBuffer.buffer,
+      sceneMaterialBuffer: shadowSingletonSceneMaterialBuffer(c),
+      factory: c.runtime.getMaterialShaderPipeline,
+      point: identity.kind === 'point',
+    };
+    let rv = retainedShadowBundles.get(view);
+    if (rv === undefined || !sameShadowBundleView(rv.key, viewKey)) {
+      rv = { key: viewKey, rows: new Map() };
+      retainedShadowBundles.set(view, rv);
+    }
+    return rv;
+  }
+
+  retainedPipeline(
+    row: RetainedShadowBundleRow | undefined,
+    batch: GpuDrivenBatch,
+    projection: GpuDrivenShadowBatchProjection,
+  ): RenderPipeline | undefined {
+    if (row === undefined || row.batch !== batch || row.projection !== projection) return undefined;
+    return getOrInit(
+      this.validatedPipelines,
+      row.pipeline,
+      () =>
+        requestGpuDrivenShadowPipeline(
+          this.c,
+          this.c.runtime.getMaterialShaderPipeline,
+          projection,
+          batch,
+          this.identity.kind === 'point',
+        ) === row.pipeline,
+    )
+      ? row.pipeline
+      : undefined;
+  }
+
+  private queryMaterial(projection: GpuDrivenShadowBatchProjection): BindGroup | null {
+    if (this.rejected?.projection === projection) {
+      const group = this.rejected.group;
+      this.rejected = undefined;
+      return group;
+    }
+    return ensureGpuDrivenShadowMaterialBg(
+      this.c,
+      projection,
+      projection.shadowArtifact.material !== SHADOW_CASTER_SHADER_ID,
+      this,
+    );
+  }
+
+  private entryCurrent(
+    entry: MaterialBgAssemblyCacheEntry,
+    material: MaterialSnapshot,
+    checkBuffers: boolean,
+  ): boolean {
+    const { c } = this;
+    return (
+      entry.material === material &&
+      (!checkBuffers ||
+        ((entry.materialBuffer === undefined ||
+          entry.materialBuffer === c.pipelineState.materialUniformBuffer.buffer) &&
+          entry.sceneMaterialBuffer ===
+            c.gpuDrivenStandardPbrFrameResources?.sceneMaterialBuffer)) &&
+      materialBindingResourcesCurrent(entry, c.world, c.store, c.runtime, material)
+    );
+  }
+
+  retainedMaterialCurrent(
+    retained: RetainedShadowMaterial | undefined,
+    projection: GpuDrivenShadowBatchProjection,
+  ): boolean {
+    if (retained === undefined) return true;
+    const { c } = this;
+    const entry = retained.entry;
+    let current = this.validatedMaterials.get(entry);
+    if (current === undefined) {
+      const group = this.queryMaterial(projection);
+      current =
+        group === entry.bindGroup &&
+        c.materialBgAssemblyCache.get(
+          retained.handle === undefined ? undefined : c.world.identity,
+          retained.handle,
+          retained.shader,
+        ) === entry &&
+        this.entryCurrent(entry, projection.material, true);
+      this.validatedMaterials.set(entry, current);
+      if (!current) this.rejected = { projection, group };
+    }
+    return current;
+  }
+
+  replay(
+    rv: RetainedShadowBundleView | undefined,
+    plan: SubmissionPlan,
+    projections: ReadonlyMap<number, GpuDrivenShadowBatchProjection>,
+  ): ShadowViewReplay | undefined {
+    const replay = rv?.replay;
+    if (rv !== undefined) rv.replay = undefined;
+    if (
+      replay === undefined ||
+      replay.plan.deref() !== plan ||
+      replay.projections.deref() !== projections
+    )
+      return undefined;
+    for (const row of replay.pipelines.values())
+      if (this.retainedPipeline(row, row.batch, row.projection) === undefined) return undefined;
+    for (const row of replay.materials.values())
+      if (!this.retainedMaterialCurrent(row.material, row.projection)) return undefined;
+    if (rv !== undefined) rv.replay = replay;
+    return replay;
+  }
+
+  adoptRetained(
+    batch: GpuDrivenBatch,
+    projection: GpuDrivenShadowBatchProjection,
+    row: RetainedShadowBundleRow,
+  ): void {
+    this.batch = batch;
+    this.projection = projection;
+    this.pipeline = row.pipeline;
+    if (row.material === undefined) return;
+    this.material = row.material.entry;
+    this.retainedMaterial = row.material;
+    this.materialPipelineState = this.c.pipelineState;
+    this.materialFallback = this.c.pipelineState.skylightFallback;
+  }
+
+  private resolvePipeline(
+    batch: GpuDrivenBatch,
+    projection: GpuDrivenShadowBatchProjection,
+    validated: RenderPipeline | undefined,
   ) {
-    return undefined;
+    if (validated !== undefined) return validated;
+    const reuse =
+      this.reuseMaterialDeps &&
+      this.projection !== undefined &&
+      this.batch !== undefined &&
+      this.projection.shadowArtifact === projection.shadowArtifact &&
+      sameShadowBatchPipelineFields(this.projection, this.batch, projection, batch);
+    const pipeline = reuse
+      ? this.pipeline
+      : requestGpuDrivenShadowPipeline(
+          this.c,
+          this.c.runtime.getMaterialShaderPipeline,
+          projection,
+          batch,
+          this.identity.kind === 'point',
+        );
+    if (!pipeline)
+      throw unavailable(
+        `GPU-driven shadow pipeline variant for batch ${batch.batchId}`,
+        'publish the exact scene-index shadow variant before entering the capable lane',
+      );
+    return pipeline;
   }
-  return recording.materialPipelineState === c.pipelineState &&
-    recording.materialFallback === c.pipelineState.skylightFallback &&
-    (previous.materialBuffer === undefined ||
-      previous.materialBuffer === c.pipelineState.materialUniformBuffer.buffer) &&
-    previous.sceneMaterialBuffer === c.gpuDrivenStandardPbrFrameResources?.sceneMaterialBuffer
-    ? previous
-    : undefined;
-}
 
-// The builder can return a fallback after a failed asset upload. Only
-// its accepted cache entry proves complete residency; retry incomplete
-// bindings on the next batch without keeping a second readiness flag.
-function acceptedShadowMaterial(
-  c: _InternalRenderPipelineContext,
-  projection: GpuDrivenShadowBatchProjection,
-  handle: number | undefined,
-  shader: string | undefined,
-  materialGroup: BindGroup | null,
-): MaterialBgAssemblyCacheEntry | undefined {
-  const worldIdentity = handle === undefined ? undefined : c.world.identity;
-  const accepted = c.materialBgAssemblyCache.get(worldIdentity, handle, shader);
-  return accepted?.bindGroup === materialGroup &&
-    accepted.material === projection.material &&
-    materialBindingResourcesCurrent(accepted, c.world, c.store, c.runtime, projection.material)
-    ? accepted
-    : undefined;
-}
+  private sameAdjacentMaterial(batch: GpuDrivenBatch, projection: GpuDrivenShadowBatchProjection) {
+    const { c, material: prev } = this;
+    return prev !== undefined &&
+      this.projection?.shadowArtifact === projection.shadowArtifact &&
+      this.batch?.key.admission === batch.key.admission &&
+      this.materialPipelineState === c.pipelineState &&
+      this.materialFallback === c.pipelineState.skylightFallback &&
+      this.entryCurrent(prev, projection.material, true)
+      ? prev
+      : undefined;
+  }
 
-// These immutable material/program facts select the same group for
-// adjacent batches. Keep the successful result only for this invocation;
-// later invocations still query the current artifact, schema and layout.
-// Logical texture sources can resolve a new physical view without a
-// material replacement, so they always visit the resource owner.
-function adjacentShadowMaterialGroup(
-  c: _InternalRenderPipelineContext,
-  batch: GpuDrivenBatch,
-  projection: GpuDrivenShadowBatchProjection,
-  recording: ShadowBatchRecording,
-): BindGroup | null {
-  const staticSources =
-    (projection.material.textureSources?.size ?? 0) === 0 &&
-    (projection.material.videoTextureFields?.size ?? 0) === 0;
-  const current = staticSources
-    ? currentAdjacentShadowMaterial(c, batch, projection, recording)
-    : undefined;
-  if (current !== undefined) return current.bindGroup;
-  const materialGroup = queryShadowMaterialGroup(c, projection, recording);
-  const handle = staticSources ? projection.material.materialHandle : undefined;
-  const shader = shadowMaterialCacheShader(projection, staticSources);
-  const accepted = acceptedShadowMaterial(c, projection, handle, shader, materialGroup);
-  recording.material = accepted;
-  recording.materialPipelineState = c.pipelineState;
-  recording.materialFallback = c.pipelineState.skylightFallback;
-  recording.retainedMaterial =
-    accepted === undefined || handle === undefined
+  private resolveAdjacentMaterial(
+    batch: GpuDrivenBatch,
+    projection: GpuDrivenShadowBatchProjection,
+  ) {
+    const { c } = this;
+    const staticSources =
+      (projection.material.textureSources?.size ?? 0) === 0 &&
+      (projection.material.videoTextureFields?.size ?? 0) === 0;
+    const hit = staticSources ? this.sameAdjacentMaterial(batch, projection) : undefined;
+    if (hit !== undefined) return hit.bindGroup;
+    const group = this.queryMaterial(projection);
+    const handle = staticSources ? projection.material.materialHandle : undefined;
+    const sa = projection.shadowArtifact;
+    const shader = !staticSources
       ? undefined
-      : { entry: accepted, handle, shader };
-  return materialGroup;
-}
-
-/** The shader component of a static shadow material's assembly cache key. */
-function shadowMaterialCacheShader(
-  projection: GpuDrivenShadowBatchProjection,
-  staticSources: boolean,
-): string | undefined {
-  if (!staticSources) return undefined;
-  const shadowArtifact = projection.shadowArtifact;
-  return shadowArtifact.material !== SHADOW_CASTER_SHADER_ID
-    ? (shadowArtifact.specializationKey ?? shadowArtifact.material)
-    : 'forgeax::default-standard-pbr';
-}
-
-function shadowBatchMaterialGroup(
-  c: _InternalRenderPipelineContext,
-  batch: GpuDrivenBatch,
-  projection: GpuDrivenShadowBatchProjection,
-  ownsMaterial: boolean,
-  reuseAdjacentShadow: boolean,
-  recording: ShadowBatchRecording,
-): BindGroup {
-  let materialGroup: BindGroup | null;
-  if (!ownsMaterial) {
-    recording.opaqueMaterialGroup ??= ensureSpotShadowMaterialBg(c);
-    materialGroup = recording.opaqueMaterialGroup;
-  } else if (reuseAdjacentShadow) {
-    materialGroup = adjacentShadowMaterialGroup(c, batch, projection, recording);
-  } else {
-    materialGroup = ownedShadowMaterialGroup(c, projection);
+      : sa.material !== SHADOW_CASTER_SHADER_ID
+        ? (sa.specializationKey ?? sa.material)
+        : 'forgeax::default-standard-pbr';
+    const candidate = c.materialBgAssemblyCache.get(
+      handle === undefined ? undefined : c.world.identity,
+      handle,
+      shader,
+    );
+    const accepted =
+      candidate?.bindGroup === group && this.entryCurrent(candidate, projection.material, false)
+        ? candidate
+        : undefined;
+    this.material = accepted;
+    this.materialPipelineState = c.pipelineState;
+    this.materialFallback = c.pipelineState.skylightFallback;
+    this.retainedMaterial =
+      accepted === undefined || handle === undefined
+        ? undefined
+        : { entry: accepted, handle, shader };
+    return group;
   }
-  if (materialGroup === null) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'material resources for every GPU shadow batch',
-      hint: 'publish the shadow material binding before recording the indirect batch',
-    });
+
+  prepareBindings(
+    batch: GpuDrivenBatch,
+    projection: GpuDrivenShadowBatchProjection,
+    validatedPipeline: RenderPipeline | undefined,
+    observed: ShadowRasterBindingRow,
+  ): PreparedRasterBindings {
+    const { c } = this;
+    if (projection.shadowArtifact.receipt === undefined)
+      throw unavailable(
+        `published shadow MaterialProgramAbi for batch ${batch.batchId}`,
+        'keep the shadow draw out of the capable lane until its producer receipt is ready',
+      );
+    const pipeline = this.resolvePipeline(batch, projection, validatedPipeline);
+    if (batch.key.drawKind === 'indexed' && projection.mesh.indexBuffer === null)
+      throw internalShadowError(
+        `indexed mesh buffer for GPU-driven shadow batch ${batch.batchId}`,
+        'keep the geometry residency and topology draw kind aligned before capable recording',
+      );
+    let materialGroup: BindGroup | null;
+    if (!shadowBatchOwnsMaterial(batch, projection)) {
+      this.opaqueMaterialGroup ??= ensureSpotShadowMaterialBg(c);
+      materialGroup = this.opaqueMaterialGroup;
+    } else if (this.reuseMaterialDeps)
+      materialGroup = this.resolveAdjacentMaterial(batch, projection);
+    else
+      materialGroup = ensureGpuDrivenShadowMaterialBg(
+        c,
+        projection,
+        projection.shadowArtifact.material !== SHADOW_CASTER_SHADER_ID,
+      );
+    if (materialGroup === null)
+      throw unavailable(
+        'material resources for every GPU shadow batch',
+        'publish the shadow material binding before recording the indirect batch',
+      );
+    this.batch = batch;
+    this.projection = projection;
+    this.pipeline = pipeline;
+    return assignShadowBatchBindings(
+      this.view,
+      batch,
+      projection,
+      pipeline,
+      materialGroup,
+      observed,
+      c.camera.clipping,
+    );
   }
-  return materialGroup;
+
+  retainRow(
+    rv: RetainedShadowBundleView | undefined,
+    batch: GpuDrivenBatch,
+    projection: GpuDrivenShadowBatchProjection,
+    bundle: RenderBundle,
+    pipeline: RenderPipeline,
+    materialGroup: BindGroup,
+  ) {
+    if (!rv) return;
+    const mat =
+      this.retainedMaterial?.entry.bindGroup === materialGroup ? this.retainedMaterial : undefined;
+    if (mat || (this.opaqueMaterialGroup != null && materialGroup === this.opaqueMaterialGroup))
+      rv.rows.set(batch.batchId, {
+        batch,
+        projection,
+        bundle,
+        pipeline,
+        ...(mat ? { material: mat } : {}),
+      });
+    else rv.rows.delete(batch.batchId);
+  }
 }
 
 export function assignShadowBatchBindings(
@@ -1280,35 +1028,26 @@ export function assignShadowBatchBindings(
   observed.meshOffsets = projection.deformation === 'skin' ? gpuShadowSkinOffsets(view) : [];
   observed.vertex = projection.mesh.vertexBuffer.handle;
   const streams = projection.mesh.vertexStreams;
-  const layout = projection.mesh.layoutProjection;
-  if (
+  observed.vertexStreams =
     streams !== undefined &&
     streams.length > 2 &&
-    shadowVertexInput(cameraClipping, projection, batch).layout !== layout
-  ) {
-    let ranges = shadowStaticRanges.get(streams);
-    if (ranges === undefined) {
-      ranges = Object.freeze(streams.slice(0, 2));
-      shadowStaticRanges.set(streams, ranges);
-    }
-    observed.vertexStreams = ranges;
-  } else {
-    observed.vertexStreams = streams;
-  }
-  if (batch.key.drawKind === 'indexed') {
+    shadowVertexInput(cameraClipping, projection, batch).layout !== projection.mesh.layoutProjection
+      ? getOrInit(shadowStaticRanges, streams, () => Object.freeze(streams.slice(0, 2)))
+      : streams;
+  const indexed = batch.key.drawKind === 'indexed';
+  if (indexed) {
     const index = projection.mesh.indexBuffer?.handle;
     if (index === undefined) throw new Error('Missing prepared shadow index buffer');
+    if (projection.mesh.indexFormat === undefined)
+      throw internalShadowError(
+        'index format for a prepared shadow raster',
+        'publish the mesh index format before recording the shadow batch',
+      );
     observed.index = index;
   } else observed.index = undefined;
-  if (batch.key.drawKind === 'indexed' && projection.mesh.indexFormat === undefined)
-    throw new RhiError({
-      code: 'internal-error',
-      expected: 'index format for a prepared shadow raster',
-      hint: 'publish the mesh index format before recording the shadow batch',
-    });
   observed.indexFormat = projection.mesh.indexFormat ?? 'uint16';
   observed.indirectOffset = batch.indirectOffset;
-  observed.indexed = batch.key.drawKind === 'indexed';
+  observed.indexed = indexed;
   observed.windows = projection.visibleBindGroups;
   return observed as PreparedRasterBindings;
 }
@@ -1324,116 +1063,55 @@ export function shadowsRecordDirectly(
   );
 }
 
-function prepareShadowBatchBindings(
-  c: _InternalRenderPipelineContext,
-  identity: ShadowViewIdentity,
-  view: GpuDrivenView,
-  batch: GpuDrivenBatch,
-  projection: GpuDrivenShadowBatchProjection,
-  validatedPipeline: RenderPipeline | undefined,
-  reuseAdjacentShadow: boolean,
-  recording: ShadowBatchRecording,
-  observed: ShadowRasterBindingRow,
-): PreparedRasterBindings {
-  if (projection.shadowArtifact.receipt === undefined) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: `published shadow MaterialProgramAbi for batch ${batch.batchId}`,
-      hint: 'keep the shadow draw out of the capable lane until its producer receipt is ready',
-    });
+function collectShadowReplayRow(
+  collector: ShadowReplayCollector,
+  row: RetainedShadowBundleRow | undefined,
+) {
+  if (!collector.replayable) return;
+  if (!row) {
+    collector.replayable = false;
+    return;
   }
-  const pipeline = shadowBatchPipeline(
-    c,
-    identity,
-    batch,
-    projection,
-    validatedPipeline,
-    reuseAdjacentShadow,
-    recording,
-  );
-  if (batch.key.drawKind === 'indexed' && projection.mesh.indexBuffer === null) {
-    throw new RhiError({
-      code: 'internal-error',
-      expected: `indexed mesh buffer for GPU-driven shadow batch ${batch.batchId}`,
-      hint: 'keep the geometry residency and topology draw kind aligned before capable recording',
-    });
-  }
-  const ownsMaterial = shadowBatchOwnsMaterial(batch, projection);
-  const materialGroup = shadowBatchMaterialGroup(
-    c,
-    batch,
-    projection,
-    ownsMaterial,
-    reuseAdjacentShadow,
-    recording,
-  );
-  recording.batch = batch;
-  recording.projection = projection;
-  recording.pipeline = pipeline;
-  return assignShadowBatchBindings(
-    view,
-    batch,
-    projection,
-    pipeline,
-    materialGroup,
-    observed,
-    c.camera.clipping,
-  );
-}
-
-/** Opaque rows and rows with an accepted static material binding replay across frames. */
-function retainShadowBundleRow(
-  retainedView: RetainedShadowBundleView | undefined,
-  recording: ShadowBatchRecording,
-  batch: GpuDrivenBatch,
-  projection: GpuDrivenShadowBatchProjection,
-  bundle: RenderBundle,
-  pipeline: RenderPipeline,
-  materialGroup: BindGroup,
-  rowMaterial: RetainedShadowMaterial | undefined,
-): void {
-  if (retainedView === undefined) return;
-  if (recording.opaqueMaterialGroup != null && materialGroup === recording.opaqueMaterialGroup)
-    retainedView.rows.set(batch.batchId, { batch, projection, bundle, pipeline });
-  else if (rowMaterial?.entry.bindGroup === materialGroup)
-    retainedView.rows.set(batch.batchId, {
-      batch,
-      projection,
-      bundle,
-      pipeline,
-      material: rowMaterial,
-    });
-  else retainedView.rows.delete(batch.batchId);
-}
-
-/** Retired batch IDs never return with new contents; bound the retained rows. */
-function trimRetainedShadowRows(
-  retainedView: RetainedShadowBundleView | undefined,
-  batches: SubmissionPlan['batches'],
-): void {
-  if (retainedView === undefined || retainedView.rows.size <= 2 * batches.length) return;
-  const live = new Set(batches.map((batch) => batch.batchId));
-  for (const batchId of retainedView.rows.keys())
-    if (!live.has(batchId)) retainedView.rows.delete(batchId);
+  if (!collector.pipelines.has(row.pipeline)) collector.pipelines.set(row.pipeline, row);
+  const material = row.material?.entry;
+  if (material && !collector.materials.has(material)) collector.materials.set(material, row);
+  addShadowBundleWorkload(collector.workload, row.batch, row.projection);
 }
 
 function finishShadowBundleReplay(
-  retainedView: RetainedShadowBundleView | undefined,
+  rv: RetainedShadowBundleView | undefined,
   plan: SubmissionPlan,
   projections: ReadonlyMap<number, GpuDrivenShadowBatchProjection>,
   collector: ShadowReplayCollector,
   bundles: readonly RenderBundle[],
-): void {
-  trimRetainedShadowRows(retainedView, plan.batches);
-  if (!collector.replayable || retainedView === undefined) return;
-  retainedView.replay = {
-    plan: new WeakRef(plan),
-    projections: new WeakRef(projections),
-    bundles,
-    pipelines: collector.pipelines,
-    materials: collector.materials,
-    workload: collector.workload,
-  };
+) {
+  if (!rv) return;
+  if (rv.rows.size > 2 * plan.batches.length) {
+    const live = new Set(plan.batches.map((b) => b.batchId));
+    for (const id of rv.rows.keys()) if (!live.has(id)) rv.rows.delete(id);
+  }
+  if (collector.replayable)
+    rv.replay = {
+      plan: new WeakRef(plan),
+      projections: new WeakRef(projections),
+      bundles,
+      pipelines: collector.pipelines,
+      materials: collector.materials,
+      workload: collector.workload,
+    };
+}
+
+function requireShadowBatchProjection(
+  projections: ReadonlyMap<number, GpuDrivenShadowBatchProjection>,
+  batch: GpuDrivenBatch,
+) {
+  const projection = projections.get(batch.batchId);
+  if (!projection)
+    throw internalShadowError(
+      `projected mesh binding for GPU-driven shadow batch ${batch.batchId}`,
+      'keep shadow batch scene rows aligned with the shared SubmissionPlan',
+    );
+  return projection;
 }
 
 function prepareGpuDrivenShadowIfPublished(
@@ -1445,39 +1123,19 @@ function prepareGpuDrivenShadowIfPublished(
 ): PreparedGpuDrivenShadowSubmission | undefined {
   const viewSubmission = c.gpuDrivenShadowViews?.submission(identity);
   const projections = c.gpuDrivenShadowBatchProjections?.get(shadowViewIdentityKey(identity));
-  if (viewSubmission === undefined) {
-    return undefined;
-  }
-  if (projections === undefined) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: `GPU-driven shadow projection for ${shadowViewIdentityKey(identity)}`,
-      hint: 'terminate the capable shadow frame instead of falling through to CPU caster enumeration',
-    });
-  }
+  if (viewSubmission === undefined) return undefined;
+  if (projections === undefined)
+    throw unavailable(
+      `GPU-driven shadow projection for ${shadowViewIdentityKey(identity)}`,
+      'terminate the capable shadow frame instead of falling through to CPU caster enumeration',
+    );
   const indirect = viewSubmission.view.indirectBuffer;
   if (indirect === undefined)
-    throw new RhiError({
-      code: 'internal-error',
-      expected: 'GPU-driven shadow view indirect buffer',
-      hint: 'publish a prepared view generation before recording a capable shadow pass',
-    });
-  // These physical inputs are fixed for the recording invocation. Resolve
-  // the default opaque binding once, only if an opaque batch needs it.
-  const recording: ShadowBatchRecording = {
-    batch: undefined,
-    projection: undefined,
-    pipeline: undefined,
-    material: undefined,
-    retainedMaterial: undefined,
-    materialPipelineState: undefined,
-    materialFallback: undefined,
-    opaqueMaterialGroup: undefined,
-    reuseMaterialDeps: reuseAdjacentShadow,
-    materialDeps: undefined,
-    validatedMaterials: new Map(),
-    rejected: undefined,
-  };
+    throw internalShadowError(
+      'GPU-driven shadow view indirect buffer',
+      'publish a prepared view generation before recording a capable shadow pass',
+    );
+  const session = new ShadowBatchSession(c, identity, viewSubmission.view, reuseAdjacentShadow);
   if (
     shadowsRecordDirectly(identity, c.runtime.device.caps, c.runtime.options?.retainIndirectBundles)
   ) {
@@ -1485,16 +1143,10 @@ function prepareGpuDrivenShadowIfPublished(
     try {
       for (const batch of viewSubmission.plan.batches) {
         if (batch.visibleCapacity === 0) continue;
-        const projection = requireShadowBatchProjection(projections, batch);
-        prepareShadowBatchBindings(
-          c,
-          identity,
-          viewSubmission.view,
+        session.prepareBindings(
           batch,
-          projection,
+          requireShadowBatchProjection(projections, batch),
           undefined,
-          reuseAdjacentShadow,
-          recording,
           rows.next(viewBindGroup, indirect),
         );
       }
@@ -1512,29 +1164,14 @@ function prepareGpuDrivenShadowIfPublished(
   };
   const bundles: RenderBundle[] = [];
   const workload = captureWorkload ? { indirect: 0, indexedIndirect: 0 } : undefined;
-  const retainedView = retainedShadowBundleView(
-    c,
-    identity,
-    viewBindGroup,
-    viewSubmission.view,
-    reuseAdjacentShadow,
-  );
-  const validatedPipelines = new Map<RenderPipeline, boolean>();
-  const replayed = replayShadowView(
-    c,
-    identity,
-    retainedView,
-    viewSubmission.plan,
-    projections,
-    recording,
-    validatedPipelines,
-  );
+  const retainedView = session.retainedView(viewBindGroup);
+  const replayed = session.replay(retainedView, viewSubmission.plan, projections);
   if (replayed !== undefined)
     return {
       lane: 'bundles',
       view: viewSubmission.view,
       bundles: replayed.bundles,
-      ...(workload === undefined ? {} : { workload: { ...replayed.workload } }),
+      ...(workload ? { workload: { ...replayed.workload } } : {}),
     };
   const collector: ShadowReplayCollector = {
     replayable: retainedView !== undefined,
@@ -1546,44 +1183,25 @@ function prepareGpuDrivenShadowIfPublished(
     if (batch.visibleCapacity === 0) continue;
     const projection = requireShadowBatchProjection(projections, batch);
     const retainedRow = retainedView?.rows.get(batch.batchId);
-    const validatedPipeline = retainedShadowPipeline(
-      c,
-      identity,
-      retainedRow,
-      batch,
-      projection,
-      validatedPipelines,
-    );
+    const validatedPipeline = session.retainedPipeline(retainedRow, batch, projection);
     if (
       validatedPipeline !== undefined &&
       retainedRow !== undefined &&
-      retainedShadowMaterialCurrent(c, retainedRow.material, projection, recording)
+      session.retainedMaterialCurrent(retainedRow.material, projection)
     ) {
-      adoptRetainedShadowRow(c, recording, batch, projection, retainedRow);
+      session.adoptRetained(batch, projection, retainedRow);
       bundles.push(retainedRow.bundle);
       collectShadowReplayRow(collector, retainedRow);
     } else {
-      const bindings = prepareShadowBatchBindings(
-        c,
-        identity,
-        viewSubmission.view,
-        batch,
-        projection,
-        validatedPipeline,
-        reuseAdjacentShadow,
-        recording,
-        observed,
-      );
+      const bindings = session.prepareBindings(batch, projection, validatedPipeline, observed);
       const bundle = viewSubmission.view.resolveShadowBundle(projection.bundles, bindings);
-      retainShadowBundleRow(
+      session.retainRow(
         retainedView,
-        recording,
         batch,
         projection,
         bundle,
         bindings.pipeline,
         bindings.material,
-        recording.retainedMaterial,
       );
       bundles.push(bundle);
       const retained = retainedView?.rows.get(batch.batchId);
@@ -1592,18 +1210,13 @@ function prepareGpuDrivenShadowIfPublished(
     addShadowBundleWorkload(workload, batch, projection);
   }
   finishShadowBundleReplay(retainedView, viewSubmission.plan, projections, collector, bundles);
-  return {
-    lane: 'bundles',
-    view: viewSubmission.view,
-    bundles,
-    ...(workload === undefined ? {} : { workload }),
-  };
+  return { lane: 'bundles', view: viewSubmission.view, bundles, ...(workload ? { workload } : {}) };
 }
 
 function recordPreparedGpuDrivenShadow(
   pass: RhiRenderPassEncoder,
   submission: PreparedGpuDrivenShadowSubmission,
-): void {
+) {
   if (submission.lane === 'direct') submission.record(pass);
   else if (submission.bundles.length > 0) {
     submission.view.recordShadow(pass, submission.bundles);
@@ -1618,7 +1231,7 @@ function recordGpuDrivenShadowIfPublished(
   viewBindGroup: BindGroup,
   opaqueMaterialGroup: BindGroup,
   reuseAdjacentShadow = false,
-): GpuDrivenShadowRecordResult | undefined {
+) {
   const submission = prepareGpuDrivenShadowIfPublished(
     c,
     identity,
@@ -1638,25 +1251,23 @@ function recordGpuDrivenShadowIfPublished(
   const current = c.gpuDrivenShadowViews?.submission(identity);
   if (current === undefined) return undefined;
   const selections = [current.selection];
-  const complete = true;
   if (identity.layer === undefined) {
-    const staticIdentity: ShadowViewIdentity = staticShadowViewIdentity(identity);
+    const staticIdentity = staticShadowViewIdentity(identity);
     const retained = c.gpuDrivenShadowViews?.submission(staticIdentity);
-    if (
-      retained !== undefined &&
-      (retained.cache === 'hit' ||
-        c.frameState.shadowRaster.hasStaticView(staticIdentity, retained.generation))
-    )
-      selections.push(retained.selection);
-    else if (retained !== undefined) {
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: 'submitted static shadow depth for the current view generation',
-        hint: 'record its static layer before composing the final shadow view',
-      });
+    if (retained !== undefined) {
+      if (
+        retained.cache === 'hit' ||
+        c.frameState.shadowRaster.hasStaticView(staticIdentity, retained.generation)
+      )
+        selections.push(retained.selection);
+      else
+        throw unavailable(
+          'submitted static shadow depth for the current view generation',
+          'record its static layer before composing the final shadow view',
+        );
     }
   }
-  return { selections, complete };
+  return { selections, complete: true };
 }
 
 /** A full-target triangle at reverse-Z far depth: a depth clear a scissor can bound. */
@@ -1671,70 +1282,71 @@ fn depth_clear_vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<
 } as const;
 
 const depthClearPipelines = new WeakMap<RhiDevice, RenderPipeline>();
-
-function depthClearPipeline(c: _InternalRenderPipelineContext): RenderPipeline {
-  const device = c.runtime.device;
-  const cached = depthClearPipelines.get(device);
-  if (cached !== undefined) return cached;
-  const factory = c.runtime.immediateShaderModuleFactory ?? c.runtime.shaderModuleFactory;
-  if (factory === undefined) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'a shader module factory for the static shadow depth clear',
-      hint: 'assemble the renderer with a shader module factory',
-    });
-  }
-  const module = factory.createShaderModule(STATIC_SHADOW_DEPTH_CLEAR_SHADER);
-  if (!module.ok) throw module.error;
-  const layout = device.createPipelineLayout({
-    label: 'shadow-static-depth-clear.layout',
-    bindGroupLayouts: [],
-  });
-  if (!layout.ok) throw layout.error;
-  const created = device.createRenderPipeline(depthClearDescriptor(layout.value, module.value));
-  if (!created.ok) throw created.error;
-  depthClearPipelines.set(device, created.value);
-  return created.value;
-}
-
-function depthClearDescriptor(
-  layout: import('@forgeax/engine-rhi').PipelineLayout,
-  module: import('@forgeax/engine-rhi').ShaderModule,
-): RenderPipelineDescriptor {
-  return {
-    label: STATIC_SHADOW_DEPTH_CLEAR_SHADER.label,
-    layout,
-    vertex: { module, entryPoint: 'depth_clear_vs', buffers: [] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' },
-  };
-}
 const qualifiedDepthClear = new WeakMap<RhiDevice, RenderPipeline>();
+const depthClearLayout = (device: RhiDevice) =>
+  unwrapRhi(
+    device.createPipelineLayout({
+      label: 'shadow-static-depth-clear.layout',
+      bindGroupLayouts: [],
+    }),
+  );
+const depthClearDescriptor = (
+  layout: PipelineLayout,
+  module: ShaderModule,
+): RenderPipelineDescriptor => ({
+  label: STATIC_SHADOW_DEPTH_CLEAR_SHADER.label,
+  layout,
+  vertex: { module, entryPoint: 'depth_clear_vs', buffers: [] },
+  primitive: { topology: 'triangle-list', cullMode: 'none' },
+  depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' },
+});
+const shadowProgramError = (expected: string) =>
+  RhiError.invalidDescriptor(
+    expected,
+    'prepare the current actual static shadow program before accepting this Source',
+  );
+
+function depthClearPipeline(c: _InternalRenderPipelineContext) {
+  const device = c.runtime.device;
+  return getOrInit(depthClearPipelines, device, () => {
+    const factory = c.runtime.immediateShaderModuleFactory ?? c.runtime.shaderModuleFactory;
+    if (!factory)
+      throw unavailable(
+        'a shader module factory for the static shadow depth clear',
+        'assemble the renderer with a shader module factory',
+      );
+    const module = unwrapRhi(factory.createShaderModule(STATIC_SHADOW_DEPTH_CLEAR_SHADER));
+    return unwrapRhi(
+      device.createRenderPipeline(depthClearDescriptor(depthClearLayout(device), module)),
+    );
+  });
+}
+
 export function* prepareStaticShadowDepthClear(
   runtime: _InternalRenderPipelineContext['runtime'],
   current: () => boolean,
 ): Generator<void | Promise<void>, () => boolean> {
   const device = runtime.device;
-  const live = () => current() && runtime.device === device;
-  if (!live()) throw shadowProgramError('current shadow program device');
+  const check = (expected: string) => {
+    if (!current() || runtime.device !== device) throw shadowProgramError(expected);
+  };
+  check('current shadow program device');
   const cached = qualifiedDepthClear.get(device);
   if (cached !== undefined && depthClearPipelines.get(device) === cached)
     return () => depthClearPipelines.get(device) === cached;
   const factory = runtime.immediateShaderModuleFactory ?? runtime.shaderModuleFactory;
   const create = device.createRenderPipelineAsync;
-  if (factory === undefined || create === undefined)
-    throw shadowProgramError('completion-qualified static shadow program');
-  const module = factory.createShaderModule(STATIC_SHADOW_DEPTH_CLEAR_SHADER).unwrap();
-  if (!live()) throw shadowProgramError('current shadow module owner');
+  if (!factory || !create) throw shadowProgramError('completion-qualified static shadow program');
+  const module = unwrapRhi(factory.createShaderModule(STATIC_SHADOW_DEPTH_CLEAR_SHADER));
+  check('current shadow module owner');
   yield;
-  const layout = device
-    .createPipelineLayout({ label: 'shadow-static-depth-clear.layout', bindGroupLayouts: [] })
-    .unwrap();
-  if (!live()) throw shadowProgramError('current shadow layout owner');
+  const layout = depthClearLayout(device);
+  check('current shadow layout owner');
   yield;
-  let result: import('@forgeax/engine-rhi').Result<RenderPipeline, RhiError> | undefined;
-  const failure: unknown[] = [];
-  if (!live()) throw shadowProgramError('current shadow compile owner');
+  let result: Result<RenderPipeline, RhiError> | undefined;
+  let failed: unknown;
+  let hasFailure = false;
+  check('current shadow compile owner');
   const completion = Promise.resolve(
     create.call(device, depthClearDescriptor(layout, module)),
   ).then(
@@ -1742,24 +1354,18 @@ export function* prepareStaticShadowDepthClear(
       result = value;
     },
     (cause) => {
-      failure.push(cause);
+      failed = cause;
+      hasFailure = true;
     },
   );
-  while (result === undefined && failure.length === 0) yield completion;
-  if (failure.length > 0) throw failure[0];
-  if (!live() || result === undefined) throw shadowProgramError('current completed shadow program');
-  const pipeline = result.unwrap();
+  while (result === undefined && !hasFailure) yield completion;
+  if (hasFailure) throw failed;
+  check('current completed shadow program');
+  if (result === undefined) throw shadowProgramError('current completed shadow program');
+  const pipeline = unwrapRhi(result);
   depthClearPipelines.set(device, pipeline);
   qualifiedDepthClear.set(device, pipeline);
   return () => depthClearPipelines.get(device) === pipeline;
-}
-
-function shadowProgramError(expected: string): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected,
-    hint: 'prepare the current actual static shadow program before accepting this Source',
-  });
 }
 
 /** The texel scissor of a normalized rect on a square target; undefined when empty. */
@@ -1787,232 +1393,104 @@ export function encodeStaticShadowPass(
   dirty?: { readonly rects: readonly ShadowDirtyRect[]; readonly size: number },
   reuseAdjacentShadow = false,
 ): void {
-  const staticIdentity: ShadowViewIdentity = staticShadowViewIdentity(identity);
+  const staticIdentity = staticShadowViewIdentity(identity);
   if (c.gpuDrivenShadowViews?.submission(staticIdentity) === undefined) return;
-  let viewBg: BindGroup | null;
-  if (identity.kind === 'directional') {
-    viewBg = ensureTypedShadowViewBg(
-      c,
-      0,
-      directionalShadowCasterOffset(identity.index),
-      `view-shadow-directional-${identity.index}`,
-      reuseAdjacentShadow,
+  const viewBg = shadowViewBinding(c, identity, reuseAdjacentShadow);
+  if (viewBg === undefined) return;
+  if (viewBg === null)
+    throw unavailable(
+      'the static layer ShadowCaster view binding',
+      'publish the physical view before recording the shadow lane',
     );
-  } else if (identity.kind === 'point') {
-    const face = identity.face;
-    if (pointShadowAt(c, identity.index) === undefined || face === undefined) return;
-    viewBg = ensureTypedShadowViewBg(
-      c,
-      pointShadowViewOffset(identity.index, face),
-      0,
-      `view-shadow-point-${identity.index}-${face}`,
-      reuseAdjacentShadow,
-    );
-  } else {
-    if (spotShadowAt(c, identity.index) === undefined) return;
-    viewBg = ensureTypedShadowViewBg(
-      c,
-      0,
-      spotShadowCasterOffset(identity.index),
-      `view-shadow-spot-${identity.index}`,
-      reuseAdjacentShadow,
-    );
-  }
-  if (viewBg === null) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'the static layer ShadowCaster view binding',
-      hint: 'publish the physical view before recording the shadow lane',
-    });
-  }
-  // Static casters own all bindings on this dedicated depth pass. Prepare the clear
-  // with the initial picture, then use it only for nonempty scissored updates.
   const clear = depthClearPipeline(c);
   let submission: PreparedGpuDrivenShadowSubmission | undefined;
+  const prepare = () =>
+    (submission ??= prepareGpuDrivenShadowIfPublished(
+      c,
+      staticIdentity,
+      viewBg,
+      reuseAdjacentShadow,
+      capturesShadowBundleWorkload(pass),
+    ));
   try {
     if (dirty === undefined) {
-      submission = prepareGpuDrivenShadowIfPublished(
-        c,
-        staticIdentity,
-        viewBg,
-        reuseAdjacentShadow,
-        capturesShadowBundleWorkload(pass),
-      );
-      if (submission !== undefined) recordPreparedGpuDrivenShadow(pass, submission);
+      const sub = prepare();
+      if (sub !== undefined) recordPreparedGpuDrivenShadow(pass, sub);
     } else {
       for (const rect of dirty.rects) {
         const scissor = shadowDirtyScissor(rect, dirty.size);
         if (scissor === undefined) continue;
-        submission ??= prepareGpuDrivenShadowIfPublished(
-          c,
-          staticIdentity,
-          viewBg,
-          reuseAdjacentShadow,
-          capturesShadowBundleWorkload(pass),
-        );
+        const sub = prepare();
         pass.setScissorRect(...scissor);
         pass.setPipeline(clear);
         pass.draw(3, 1, 0, 0);
-        if (submission !== undefined) recordPreparedGpuDrivenShadow(pass, submission);
+        if (sub !== undefined) recordPreparedGpuDrivenShadow(pass, sub);
       }
     }
   } finally {
     if (submission?.lane === 'direct') submission.release();
   }
-  // An empty proved region set preserves the retained depth for this selection.
-  // Reaching here also proves every nonempty region completed its raster.
-  markStaticShadowRecorded(c, staticIdentity);
+  const staticSub = c.gpuDrivenShadowViews?.submission(staticIdentity);
+  if (staticSub !== undefined)
+    c.frameState.shadowRaster.recordStaticView(staticIdentity, staticSub.generation);
 }
 
-export function encodeDirectionalShadowPass(
+/** An absent light has no pass. Null means its admitted view binding is unavailable. */
+function shadowViewBinding(
   c: _InternalRenderPipelineContext,
-  pass: RhiRenderPassEncoder,
-  cascadeIndex: number,
-  drawFeatures?: (view: BindGroup) => void,
-  terrainReceiver?: import('../terrain/shadow-family').TerrainShadowReceiver,
-  reuseAdjacentShadow = false,
-): void {
-  const directionalIdentity = reuseAdjacentShadow
-    ? directionalShadowViewIdentity(cascadeIndex)
-    : { kind: 'directional' as const, index: cascadeIndex };
-  const viewBg = ensureTypedShadowViewBg(
-    c,
-    0,
-    directionalShadowCasterOffset(cascadeIndex),
-    `view-shadow-directional-${cascadeIndex}`,
-    reuseAdjacentShadow,
-  );
-  const materialBg = viewBg === null ? null : ensureSpotShadowMaterialBg(c);
-  const capable = c.gpuDrivenShadowViews?.submission(directionalIdentity) !== undefined;
-  if (viewBg === null || materialBg === null) {
-    c.frameState.directionalShadowCacheRecorded = false;
-    if (capable || hasExpectedShadowCasters(c)) {
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: 'directional ShadowCaster bind groups',
-        hint: 'publish the view/material resources before recording the shadow lane',
-      });
-    }
-    return;
+  identity: ShadowViewIdentity,
+  reuseAdjacentShadow: boolean,
+) {
+  const { index, kind } = identity;
+  if (kind === 'point') {
+    const face = identity.face;
+    if (
+      face === undefined ||
+      !c.frameState.pointShadowSnapshots.some((light) => light.shadowAtlasLayer === index)
+    )
+      return undefined;
+    return ensureTypedShadowViewBg(
+      c,
+      pointShadowViewOffset(index, face),
+      0,
+      `view-shadow-point-${index}-${face}`,
+      reuseAdjacentShadow,
+    );
   }
-  c.frameState.directionalShadowCacheRecorded = true;
-  recordAdmittedShadowView(
-    c,
-    pass,
-    directionalIdentity,
-    viewBg,
-    materialBg,
-    capable,
-    drawFeatures,
-    reuseAdjacentShadow,
-    terrainReceiver,
-  );
+  if (
+    kind === 'spot' &&
+    c.frameState.spotShadowSnapshots.find((s) => s.shadowAtlasTile === index)?.lightViewProj ===
+      undefined
+  )
+    return undefined;
+  const offset =
+    kind === 'directional' ? directionalShadowCasterOffset(index) : spotShadowCasterOffset(index);
+  return ensureTypedShadowViewBg(c, 0, offset, `view-shadow-${kind}-${index}`, reuseAdjacentShadow);
 }
 
-/** The point shadow holding cube `layer`; the Render World keeps it for the light's lifetime. */
-function pointShadowAt(c: _InternalRenderPipelineContext, layer: number) {
-  return c.frameState.pointShadowSnapshots.find((shadow) => shadow.shadowAtlasLayer === layer);
-}
-
-/** The casting spot holding `tile`; the Render World keeps it for the light's lifetime. */
-function spotShadowAt(c: _InternalRenderPipelineContext, tile: number) {
-  const spot = c.frameState.spotShadowSnapshots.find((light) => light.shadowAtlasTile === tile);
-  return spot?.lightViewProj === undefined ? undefined : spot;
-}
-
-export function encodePointShadowPass(
-  c: _InternalRenderPipelineContext,
-  pass: RhiRenderPassEncoder,
-  layer: number,
-  face: number,
-  drawFeatures?: (view: BindGroup) => void,
-  reuseAdjacentShadow = false,
-): void {
-  if (pointShadowAt(c, layer) === undefined) return;
-  const viewBg = ensureTypedShadowViewBg(
-    c,
-    pointShadowViewOffset(layer, face),
-    0,
-    `view-shadow-point-${layer}-${face}`,
-    reuseAdjacentShadow,
-  );
-  const materialBg = viewBg === null ? null : ensureSpotShadowMaterialBg(c);
-  const pointIdentity = { kind: 'point' as const, index: layer, face };
-  const capable = c.gpuDrivenShadowViews?.submission(pointIdentity) !== undefined;
-  if (viewBg === null || materialBg === null) {
-    if (capable || hasExpectedShadowCasters(c))
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: 'point ShadowCaster bind groups',
-        hint: 'publish the view/material resources before recording the shadow lane',
-      });
-    return;
-  }
-  recordAdmittedShadowView(
-    c,
-    pass,
-    pointIdentity,
-    viewBg,
-    materialBg,
-    capable,
-    drawFeatures,
-    reuseAdjacentShadow,
-    undefined,
-  );
-}
-
-export function encodeSpotShadowPass(
-  c: _InternalRenderPipelineContext,
-  pass: RhiRenderPassEncoder,
-  tile: number,
-  drawFeatures?: (view: BindGroup) => void,
-  reuseAdjacentShadow = false,
-): void {
-  if (spotShadowAt(c, tile) === undefined) return;
-  const viewBg = ensureTypedShadowViewBg(
-    c,
-    0,
-    spotShadowCasterOffset(tile),
-    `view-shadow-spot-${tile}`,
-    reuseAdjacentShadow,
-  );
-  const materialBg = viewBg === null ? null : ensureSpotShadowMaterialBg(c);
-  const spotIdentity = { kind: 'spot' as const, index: tile };
-  const capable = c.gpuDrivenShadowViews?.submission(spotIdentity) !== undefined;
-  if (viewBg === null || materialBg === null) {
-    if (capable || hasExpectedShadowCasters(c))
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: 'spot ShadowCaster bind groups',
-        hint: 'publish the view/material resources before recording the shadow lane',
-      });
-    return;
-  }
-  recordAdmittedShadowView(
-    c,
-    pass,
-    spotIdentity,
-    viewBg,
-    materialBg,
-    capable,
-    drawFeatures,
-    reuseAdjacentShadow,
-    undefined,
-  );
-}
-
-/** Record the GPU lane and any remaining direct casters for an admitted light view. */
-function recordAdmittedShadowView(
+/** Record the GPU lane and residual casters against the graph's logical light view. */
+export function encodeShadowPass(
   c: _InternalRenderPipelineContext,
   pass: RhiRenderPassEncoder,
   identity: ShadowViewIdentity,
-  viewBg: BindGroup,
-  materialBg: BindGroup,
-  capable: boolean,
-  drawFeatures: ((view: BindGroup) => void) | undefined,
-  reuseAdjacentShadow: boolean,
-  terrainReceiver?: import('../terrain/shadow-family').TerrainShadowReceiver,
+  drawFeatures?: (view: BindGroup) => void,
+  reuseAdjacentShadow = false,
+  terrainReceiver?: TerrainShadowReceiver,
 ): void {
+  const viewBg = shadowViewBinding(c, identity, reuseAdjacentShadow);
+  if (viewBg === undefined) return;
+  const materialBg = viewBg === null ? null : ensureSpotShadowMaterialBg(c);
+  const capable = c.gpuDrivenShadowViews?.submission(identity) !== undefined;
+  if (identity.kind === 'directional')
+    c.frameState.directionalShadowCacheRecorded = viewBg !== null && materialBg !== null;
+  if (viewBg === null || materialBg === null) {
+    if (capable || (c.shadowValidatedOrdered ?? c.validatedOrdered).length > 0)
+      throw unavailable(
+        `${identity.kind} ShadowCaster bind groups`,
+        'publish the view/material resources before recording the shadow lane',
+      );
+    return;
+  }
   const viewport = c.shadowUpdatePolicy?.(identity)?.viewport;
   if (viewport !== undefined) {
     pass.setViewport(0, 0, viewport[0], viewport[1], 0, 1);
@@ -2030,11 +1508,10 @@ function recordAdmittedShadowView(
     reuseAdjacentShadow,
   );
   if (capable && gpuRecord === undefined)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'the prepared GPU shadow view',
-      hint: 'retain its resources through shadow recording',
-    });
+    throw unavailable(
+      'the prepared GPU shadow view',
+      'retain its resources through shadow recording',
+    );
   if (c.shadowDirectRequired === false && gpuRecord?.complete) return;
   recordShadowCasterDraws(
     c,
@@ -2052,18 +1529,7 @@ function recordAdmittedShadowView(
   );
 }
 
-/**
- * feat-20260609 M2: filter dispatch entries by a {@link PassSelector}.
- *
- * Each dispatch entry carries `tags` (a free key-value map) sourced from the
- * material's per-pass tags.  The selector is matched entry-by-entry via
- * {@link matchPass}; entries whose tags satisfy the selector are returned.
- * An empty selector returns the input array unchanged (match-all semantics).
- *
- * @param dispatch Per-frame dispatch entries (from the extract stage).
- * @param selector Pipeline-specific pass selector (e.g. `{ LightMode: ['Forward'] }`).
- * @returns Dispatch entries whose tags match the selector.
- */
+/** Filter dispatch entries by a PassSelector (empty selector matches all). */
 export function filterDispatchBySelector(
   dispatch: DispatchList,
   selector: PassSelector,
@@ -2072,17 +1538,59 @@ export function filterDispatchBySelector(
   return dispatch.filter((e) => matchPass(e.tags, selector));
 }
 
-/**
- * Build the material handles whose dispatch entries match a graph pass.
- *
- * A renderable can own more than one material pass, so renderable-level
- * filtering is insufficient for geometry recording: a Deferred graph pass
- * must not draw the same renderable's Forward-only material.  Keep the
- * renderable key in the result so mixed-material meshes retain their
- * per-submesh routing. An optional exclusion selector removes a material
- * handle when that same renderable/material pair also contributes to another
- * graph lane (for example Deferred Standard geometry after SSR composition).
- */
+/** Immutable membership for the common single-material lane; no hash table is needed. */
+export class SingleMaterialHandleSet implements ReadonlySet<number> {
+  readonly onlyHandle: number;
+  constructor(handle: number) {
+    this.onlyHandle = handle === 0 ? 0 : handle;
+    Object.freeze(this);
+  }
+  get size(): number {
+    return 1;
+  }
+  get [Symbol.toStringTag](): string {
+    return 'Set';
+  }
+  has(handle: number): boolean {
+    return handle === this.onlyHandle || Object.is(handle, this.onlyHandle);
+  }
+  *values(): SetIterator<number> {
+    yield this.onlyHandle;
+    return undefined;
+  }
+  keys(): SetIterator<number> {
+    return this.values();
+  }
+  [Symbol.iterator](): SetIterator<number> {
+    return this.values();
+  }
+  *entries(): SetIterator<[number, number]> {
+    yield [this.onlyHandle, this.onlyHandle];
+    return undefined;
+  }
+  forEach(
+    cb: (value: number, key: number, set: ReadonlySet<number>) => void,
+    thisArg?: unknown,
+  ): void {
+    cb.call(thisArg, this.onlyHandle, this.onlyHandle, this);
+  }
+}
+
+/** Repeated singleton lanes share a value; a second distinct handle owns its Set. */
+export function includeMaterialHandle(
+  handles: Set<number> | SingleMaterialHandleSet | undefined,
+  handle: number,
+  singletons: FirstEntryMap<number, SingleMaterialHandleSet>,
+): Set<number> | SingleMaterialHandleSet {
+  if (handles === undefined)
+    return getOrInit(singletons, handle, () => new SingleMaterialHandleSet(handle));
+  if (handles instanceof SingleMaterialHandleSet)
+    return handles.has(handle) ? handles : new Set([handles.onlyHandle, handle]);
+  handles.add(handle);
+  return handles;
+}
+
+/** Build the material handles whose dispatch entries match a graph pass. */
 export function buildMatchedMaterialHandlesByRenderable(
   dispatch: DispatchList,
   selector: PassSelector,
@@ -2090,27 +1598,12 @@ export function buildMatchedMaterialHandlesByRenderable(
 ): ReadonlyMap<number, ReadonlySet<number>> | null {
   if (dispatch.length === 0) return null;
   const handlesByRenderable = new Map<number, Set<number> | SingleMaterialHandleSet>();
-  // Pure singleton values are shared only within this selection invocation.
   const singletons = new FirstEntryMap<number, SingleMaterialHandleSet>();
-  const singleton = (handle: number) => {
-    let value = singletons.get(handle);
-    if (value === undefined) {
-      value = new SingleMaterialHandleSet(handle);
-      singletons.set(handle, value);
-    }
-    return value;
-  };
   for (const entry of dispatch) {
     if (!matchPass(entry.tags, selector)) continue;
-    const index = entry.renderableIndex;
-    const handles = handlesByRenderable.get(index);
-    if (handles === undefined)
-      handlesByRenderable.set(entry.renderableIndex, singleton(entry.materialHandle));
-    else if (handles instanceof SingleMaterialHandleSet) {
-      const handle = entry.materialHandle;
-      if (!handles.has(handle))
-        handlesByRenderable.set(index, new Set([handles.onlyHandle, handle]));
-    } else handles.add(entry.materialHandle);
+    const prev = handlesByRenderable.get(entry.renderableIndex);
+    const next = includeMaterialHandle(prev, entry.materialHandle, singletons);
+    if (next !== prev) handlesByRenderable.set(entry.renderableIndex, next);
   }
   if (excludeSelector !== undefined)
     for (const entry of dispatch) {
@@ -2119,19 +1612,16 @@ export function buildMatchedMaterialHandlesByRenderable(
       if (handles === undefined) continue;
       if (handles instanceof SingleMaterialHandleSet) {
         if (handles.has(entry.materialHandle)) handlesByRenderable.delete(entry.renderableIndex);
-      } else {
-        handles.delete(entry.materialHandle);
-        if (handles.size === 0) handlesByRenderable.delete(entry.renderableIndex);
-      }
+      } else if (handles.delete(entry.materialHandle) && handles.size === 0)
+        handlesByRenderable.delete(entry.renderableIndex);
     }
   return handlesByRenderable;
 }
 
-function shadowShaderId(pass: MaterialDispatchPass): string {
-  return pass.materialShaderId === 'forgeax::default-standard-pbr'
+const shadowShaderId = (pass: MaterialDispatchPass) =>
+  pass.materialShaderId === 'forgeax::default-standard-pbr'
     ? SHADOW_CASTER_SHADER_ID
     : pass.materialShaderId;
-}
 
 class ShadowPipelineSelections extends MaterialPipelineRequestCache<MaterialShaderPipelineEntry> {
   readonly scratch: MaterialPipelineRequestFacts = [];
@@ -2150,23 +1640,18 @@ enum ShadowPipelineAxis {
   Preparation = 256,
 }
 
-function shadowVariant(
-  source: RenderableSnapshot,
+const shadowVariant = (
+  entry: ValidatedRenderable,
   reflected: boolean,
   alpha: boolean,
   storage: boolean,
   clipping: boolean,
-): number {
-  return (
-    (reflected !== CapturedSceneTransform.reflected(source.transform)
-      ? ShadowPipelineAxis.Mirrored
-      : 0) |
-    (source.skinBinding !== undefined ? ShadowPipelineAxis.Skinned : 0) |
-    (alpha ? ShadowPipelineAxis.AlphaMask : 0) |
-    (storage ? ShadowPipelineAxis.Storage : 0) |
-    (clipping ? ShadowPipelineAxis.Clipping : 0)
-  );
-}
+) =>
+  (reflected !== recordingDrawReflected(entry) ? ShadowPipelineAxis.Mirrored : 0) |
+  (entry.source.skinBinding !== undefined ? ShadowPipelineAxis.Skinned : 0) |
+  (alpha ? ShadowPipelineAxis.AlphaMask : 0) |
+  (storage ? ShadowPipelineAxis.Storage : 0) |
+  (clipping ? ShadowPipelineAxis.Clipping : 0);
 
 /** The request is shared by hidden preparation and the real ShadowCaster draw. */
 function resolveShadowMaterialPipeline(
@@ -2176,7 +1661,7 @@ function resolveShadowMaterialPipeline(
     readonly waterInfoFormat?: 'rgba16float' | 'rgba32float' | undefined;
   },
   entry: ValidatedRenderable,
-  topology: import('@forgeax/engine-types').PrimitiveTopology,
+  topology: PrimitiveTopology,
   accepted: AcceptedMaterial,
   shadowDispatch: MaterialDispatchPass,
   reflected: boolean,
@@ -2185,77 +1670,77 @@ function resolveShadowMaterialPipeline(
   selections?: ShadowPipelineSelections,
   materialWorld?: RenderResourceScope,
 ): MaterialShaderPipelineEntry | null {
-  const submeshMaterial = accepted.snapshot;
-  const entryShadowShaderId = shadowShaderId(shadowDispatch);
-  const stock = entryShadowShaderId === SHADOW_CASTER_SHADER_ID;
+  const mat = accepted.snapshot;
+  const shaderId = shadowShaderId(shadowDispatch);
+  const stock = shaderId === SHADOW_CASTER_SHADER_ID;
   const water = entry.source.waterOwner !== undefined;
   const waterInfoFormat = water
     ? (entry.source.waterOwner?.targetFormat ?? c.waterInfoFormat)
     : undefined;
-  const storage = c.runtime.device.caps.storageBuffer;
-  const clipping = shadowViewClipping(c.camera?.clipping);
   const programs = accepted.programs;
   const published =
-    stock && programs?.snapshot === submeshMaterial && programs.prepareShadow[0] === shadowDispatch
+    stock && programs?.snapshot === mat && programs.prepareShadow[0] === shadowDispatch
       ? programs.stockShadow
       : undefined;
-  const alpha = published?.alphaMask ?? materialAlphaMask(submeshMaterial.paramSnapshot);
-  const layout = entry.mesh.layoutProjection;
-  const color = vertexLayoutHasColor(layout);
+  const alpha = published?.alphaMask ?? materialAlphaMask(mat.paramSnapshot);
+  const layout = drawVertexLayout(entry);
   const textureMask =
     published !== undefined
       ? published.textureMask
-      : submeshMaterial.standardTextureMask === undefined
+      : mat.standardTextureMask === undefined
         ? undefined
-        : submeshMaterial.standardTextureMask % STANDARD_ORM_REUSE_BIT;
+        : mat.standardTextureMask % STANDARD_ORM_REUSE_BIT;
   const factory = preparation
     ? (c.runtime.prepareMaterialShaderPipelineEntry ?? c.runtime.getMaterialShaderPipelineEntry)
     : c.runtime.getMaterialShaderPipelineEntry;
-  if (factory === undefined) return null;
-  const mode = preparation || stock ? 'validated' : 'immediate';
-  const renderState = shadowDispatch.renderState;
+  if (!factory) return null;
+  const { renderState, vertexEntry, fragmentEntry } = shadowDispatch;
   const indexFormat = entry.mesh.indexFormat;
-  const vertex = shadowDispatch.vertexEntry;
-  const fragment = shadowDispatch.fragmentEntry;
   const axes =
-    shadowVariant(entry.source, reflected, alpha, storage, clipping) |
-    (color ? ShadowPipelineAxis.Color : 0) |
+    shadowVariant(
+      entry,
+      reflected,
+      alpha,
+      c.runtime.device.caps.storageBuffer,
+      shadowViewClipping(c.camera?.clipping),
+    ) |
+    (vertexLayoutHasColor(layout) ? ShadowPipelineAxis.Color : 0) |
     (water ? ShadowPipelineAxis.Water : 0) |
     (receiver ? ShadowPipelineAxis.Receiver : 0) |
     (preparation ? ShadowPipelineAxis.Preparation : 0);
   let submitted: MaterialPipelineRequestFacts | undefined;
   if (selections !== undefined) {
-    const facts = selections.scratch;
-    facts[0] = topology;
-    facts[1] = indexFormat;
-    facts[2] = textureMask;
-    facts[3] = materialWorld;
-    facts[4] = factory;
-    facts[5] = axes;
-    const shared = published !== undefined || (stock && ownedMaterialValues(submeshMaterial));
-    facts[6] = shared ? (layout.digest ?? layout) : layout;
-    facts[7] = shared
+    const f = selections.scratch;
+    const shared = published !== undefined || (stock && ownedMaterialValues(mat));
+    f[0] = topology;
+    f[1] = indexFormat;
+    f[2] = textureMask;
+    f[3] = materialWorld;
+    f[4] = factory;
+    f[5] = axes;
+    f[6] = shared ? (layout.digest ?? layout) : layout;
+    f[7] = shared
       ? (published?.state ?? (renderState === undefined ? null : renderStateHash(renderState)))
       : renderState;
-    facts[8] = vertex;
-    facts[9] = fragment;
-    facts[10] = waterInfoFormat;
+    f[8] = vertexEntry;
+    f[9] = fragmentEntry;
+    f[10] = waterInfoFormat;
     // A published stock class is completely specified by its physical inputs.
     // Other shaders and live declarations keep their distinct identities.
-    if (shared) facts.length = 11;
+    if (shared) f.length = 11;
     else {
-      facts[11] = entryShadowShaderId;
-      facts[12] = submeshMaterial;
-      facts[13] = shadowDispatch;
+      f[11] = shaderId;
+      f[12] = mat;
+      f[13] = shadowDispatch;
     }
-    const found = selections.get(facts);
+    const found = selections.get(f);
     if (found !== undefined) return found;
     // A custom factory may re-enter preparation using the same scratch.
-    submitted = facts.slice();
+    submitted = f.slice();
   }
   const resolved = issueShadowPipeline(
     factory,
-    entryShadowShaderId,
+    shaderId,
     shadowDispatch,
     topology,
     indexFormat,
@@ -2263,7 +1748,7 @@ function resolveShadowMaterialPipeline(
     axes,
     waterInfoFormat,
     textureMask,
-    mode,
+    preparation || stock ? 'validated' : 'immediate',
   );
   if (resolved != null && submitted !== undefined) selections?.set(submitted, resolved);
   return resolved ?? null;
@@ -2273,22 +1758,15 @@ function issueShadowPipeline(
   factory: NonNullable<PipelineRequestRuntime['getMaterialShaderPipelineEntry']>,
   entryShadowShaderId: string,
   shadowDispatch: MaterialDispatchPass,
-  topology: import('@forgeax/engine-types').PrimitiveTopology,
+  topology: PrimitiveTopology,
   indexFormat: ValidatedRenderable['mesh']['indexFormat'],
   layout: VertexLayoutProjection,
   axes: number,
   waterInfoFormat: 'rgba16float' | 'rgba32float' | undefined,
   textureMask: number | undefined,
   mode: 'validated' | 'immediate',
-): MaterialShaderPipelineEntry | null {
-  const renderState = shadowDispatch.renderState;
+) {
   const skinned = (axes & ShadowPipelineAxis.Skinned) !== 0;
-  const entryShadowRenderState = reflectedRenderState(
-    (axes & ShadowPipelineAxis.Receiver) !== 0
-      ? { ...renderState, cullMode: 'front' }
-      : renderState,
-    (axes & ShadowPipelineAxis.Mirrored) !== 0,
-  );
   const baseVariants = shadowCasterVariantSet(
     (axes & ShadowPipelineAxis.Storage) !== 0,
     skinned,
@@ -2300,7 +1778,12 @@ function issueShadowPipeline(
     factory(
       entryShadowShaderId,
       false,
-      entryShadowRenderState,
+      reflectedRenderState(
+        (axes & ShadowPipelineAxis.Receiver) !== 0
+          ? { ...shadowDispatch.renderState, cullMode: 'front' }
+          : shadowDispatch.renderState,
+        (axes & ShadowPipelineAxis.Mirrored) !== 0,
+      ),
       topology,
       indexFormat,
       variantSetForSurfaceDiscards(
@@ -2310,8 +1793,8 @@ function issueShadowPipeline(
         standardSurfaceDiscardMask(false, (axes & ShadowPipelineAxis.Clipping) !== 0),
       ),
       'shadow-caster',
-      undefined, // meshAttributes
-      1, // sampleCount
+      undefined,
+      1,
       undefined,
       undefined,
       undefined,
@@ -2321,8 +1804,8 @@ function issueShadowPipeline(
       // the raster pass needs its pipeline synchronously.
       mode,
       entryShadowShaderId === SHADOW_CASTER_SHADER_ID ? (skinned ? 'pbr-skin' : 'pbr') : undefined,
-      undefined, // vertexEntryPoint
-      undefined, // additionalColorFormats
+      undefined,
+      undefined,
       shadowDispatch.vertexEntry,
       shadowDispatch.fragmentEntry,
       undefined,
@@ -2336,7 +1819,7 @@ export interface ShadowPipelineSelectionLease {
   resolve(
     c: _InternalRenderPipelineContext,
     entry: ValidatedRenderable,
-    topology: import('@forgeax/engine-types').PrimitiveTopology,
+    topology: PrimitiveTopology,
     accepted: AcceptedMaterial,
     shadowDispatch: MaterialDispatchPass,
     reflected: boolean,
@@ -2350,17 +1833,12 @@ export interface ShadowPipelineSelectionOwner {
   enter(c: _InternalRenderPipelineContext): ShadowPipelineSelectionLease | undefined;
 }
 
-interface ShadowPipelineSelectionOwnerInput {
-  readonly runtime: _InternalRenderPipelineContext['runtime'];
-  readonly pipelineState: _InternalRenderPipelineContext['pipelineState'];
-  readonly world: RenderResourceScope;
-  readonly resourceScopes: RenderResourceScope | undefined;
-  readonly materialFrame: MaterialFrame;
-}
-
 /** Created only by RenderRecord after it has fixed this attempt's material frame. */
 export function createShadowPipelineSelectionOwner(
-  input: ShadowPipelineSelectionOwnerInput,
+  input: Pick<
+    _InternalRenderPipelineContext,
+    'runtime' | 'pipelineState' | 'world' | 'resourceScopes'
+  > & { readonly materialFrame: MaterialFrame },
 ): ShadowPipelineSelectionOwner | undefined {
   const { runtime, pipelineState, world, resourceScopes, materialFrame } = input;
   const device = runtime.device;
@@ -2370,7 +1848,7 @@ export function createShadowPipelineSelectionOwner(
   let sharedSelections: ShadowPipelineSelections | undefined;
   let activeDepth = 0;
 
-  const current = (c: _InternalRenderPipelineContext): boolean =>
+  const current = (c: _InternalRenderPipelineContext) =>
     c.runtime === runtime &&
     c.runtime.device === device &&
     c.runtime.getMaterialShaderPipelineEntry === factory &&
@@ -2392,19 +1870,9 @@ export function createShadowPipelineSelectionOwner(
       return {
         resolve(currentContext, entry, topology, accepted, shadowDispatch, reflected, receiver) {
           const materialWorld = entry.world ?? currentContext.world;
-          if (
-            !current(currentContext) ||
-            (materialWorld !== world && materialWorld !== resourceScopes)
-          )
-            return resolveShadowMaterialPipeline(
-              currentContext,
-              entry,
-              topology,
-              accepted,
-              shadowDispatch,
-              reflected,
-              receiver,
-            );
+          const owned =
+            current(currentContext) &&
+            (materialWorld === world || materialWorld === resourceScopes);
           return resolveShadowMaterialPipeline(
             currentContext,
             entry,
@@ -2414,14 +1882,15 @@ export function createShadowPipelineSelectionOwner(
             reflected,
             receiver,
             false,
-            selections,
-            materialWorld,
+            owned ? selections : undefined,
+            owned ? materialWorld : undefined,
           );
         },
         leave() {
-          if (left) return;
-          left = true;
-          activeDepth--;
+          if (!left) {
+            left = true;
+            activeDepth--;
+          }
         },
       };
     },
@@ -2435,71 +1904,44 @@ interface PreparedShadowRequest {
 }
 
 /** Every fact `requestGpuDrivenShadowPipeline` reads, so equal requests name one PSO. */
-function sameShadowPipelineRequest(
+const sameShadowPipelineRequest = (
   previous: PreparedShadowRequest | undefined,
   projection: ShadowPipelineProjection,
   batch: ShadowPipelineBatch,
   reflected: boolean,
-): boolean {
-  const key = batch.key;
-  return (
-    previous !== undefined &&
-    previous.reflected === reflected &&
-    // Each binding resolves its own artifact object; equal content names one module.
-    (previous.projection.shadowArtifact === projection.shadowArtifact ||
-      (previous.projection.shadowArtifact.specializationKey ===
-        projection.shadowArtifact.specializationKey &&
-        sameMaterialArtifact(previous.projection.shadowArtifact, projection.shadowArtifact))) &&
-    previous.projection.shadowRenderState === projection.shadowRenderState &&
-    previous.projection.shadowVertexEntry === projection.shadowVertexEntry &&
-    previous.projection.shadowFragmentEntry === projection.shadowFragmentEntry &&
-    previous.projection.deformation === projection.deformation &&
-    previous.projection.vertexColorAvailable === projection.vertexColorAvailable &&
-    previous.projection.material.standardTextureMask === projection.material.standardTextureMask &&
-    previous.projection.mesh.layoutProjection === projection.mesh.layoutProjection &&
-    previous.batch.key.admission === key.admission &&
-    previous.batch.key.topology === key.topology &&
-    previous.batch.key.drawKind === key.drawKind &&
-    sameShadowCoverageFacts(previous.projection, previous.batch, projection, batch) &&
-    (key.drawKind !== 'indexed' ||
-      previous.projection.mesh.indexFormat === projection.mesh.indexFormat)
-  );
-}
+) =>
+  previous !== undefined &&
+  previous.reflected === reflected &&
+  (previous.projection.shadowArtifact === projection.shadowArtifact ||
+    (previous.projection.shadowArtifact.specializationKey ===
+      projection.shadowArtifact.specializationKey &&
+      sameMaterialArtifact(previous.projection.shadowArtifact, projection.shadowArtifact))) &&
+  sameShadowBatchPipelineFields(previous.projection, previous.batch, projection, batch);
 
 /** Prepare retained visible GPU batches, sharing equal successful requests across views. */
 function prepareGpuDrivenShadowViewPipelines(
   c: _InternalRenderPipelineContext,
   views: readonly ShadowViewIdentity[],
   rendererRecording: boolean,
-  requiredView?: (
-    frame: import('../render-pipeline').RenderPipelineFrame,
-    identity: ShadowViewIdentity,
-  ) => boolean,
-): void {
-  // Cascades publish the same scene batch addresses with different culling
-  // windows. Their PSO does not contain those windows. Keep successful exact
-  // requests only within this owned recording; pending and raw calls still
-  // visit the native owner, and the next frame starts with an empty roster.
+  requiredView?: (frame: RenderPipelineFrame, identity: ShadowViewIdentity) => boolean,
+) {
+  if (!c.runtime.prepareMaterialShaderPipeline) return;
   const preparedBatches = rendererRecording ? new Map<number, PreparedShadowRequest>() : undefined;
-  // Ordered batches sharing every request fact name the same PSO: within this
-  // owned recording one successful request covers each adjacent equal run.
   let lastPrepared: PreparedShadowRequest | undefined;
-  for (const view of c.runtime.prepareMaterialShaderPipeline === undefined ? [] : views) {
-    // The same compiled graph proves retained depth will bypass this raster.
-    // Explicit hidden preparation below remains independent of view reuse.
+  for (const view of views) {
     if (rendererRecording && requiredView?.(c, view) === false) continue;
     const projections = c.gpuDrivenShadowBatchProjections?.get(shadowViewIdentityKey(view));
     const submission = c.gpuDrivenShadowViews?.submission(view);
     for (const batch of submission?.plan.batches ?? []) {
       const projection = projections?.get(batch.batchId);
-      if (projection === undefined) continue;
+      if (!projection) continue;
       const reflected = view.kind === 'point';
       if (
         sameShadowPipelineRequest(preparedBatches?.get(batch.batchId), projection, batch, reflected)
       )
         continue;
       if (
-        preparedBatches !== undefined &&
+        preparedBatches &&
         sameShadowPipelineRequest(lastPrepared, projection, batch, reflected)
       ) {
         preparedBatches.set(batch.batchId, { projection, batch, reflected });
@@ -2515,13 +1957,9 @@ function prepareGpuDrivenShadowViewPipelines(
           batch,
           reflected,
         ) == null
-      ) {
-        markPipelinePreparationPending(c.frameState, {
-          code: 'shadow-pipeline-preparation',
-          pass: 'shadow',
-          shader: projection.shadowArtifact.material.slice(0, 256),
-        });
-      } else if (preparedBatches !== undefined) {
+      )
+        markShadowPipelinePending(c.frameState, undefined, projection.shadowArtifact.material);
+      else if (preparedBatches) {
         lastPrepared = { projection, batch, reflected };
         preparedBatches.set(batch.batchId, lastPrepared);
       }
@@ -2529,7 +1967,6 @@ function prepareGpuDrivenShadowViewPipelines(
   }
 }
 
-/** Requests real PSOs only; it never encodes or changes visibility. */
 /** Candidate-only shadow demand shares normal requests without retaining visible GPU plans. */
 export type HiddenShadowPipelineContext = Pick<
   _InternalRenderPipelineContext,
@@ -2538,224 +1975,208 @@ export type HiddenShadowPipelineContext = Pick<
   readonly runtime: PipelineRequestRuntime;
   readonly frameState: {
     pipelinePreparationPending?: boolean;
-    pipelinePreparationPendingReason?: import('../render-contract').FramePresentationPendingReason;
+    pipelinePreparationPendingReason?: FramePresentationPendingReason;
   };
 };
-function markPreparedHiddenDraw(
-  prepared: Map<ValidatedRenderable, Set<number>>,
-  entry: ValidatedRenderable,
-  sourceDrawIndex: number,
-): void {
-  let selected = prepared.get(entry);
-  if (selected === undefined) {
-    selected = new Set();
-    prepared.set(entry, selected);
-  }
-  selected.add(sourceDrawIndex);
-}
 
-function canPrepareHiddenShadowGpu(
-  c: HiddenShadowPipelineContext,
-  reflections: readonly boolean[],
-): boolean {
-  return (
-    c.runtime.device.caps.storageBuffer &&
-    c.gpuDrivenGeometryLane !== 'direct' &&
-    reflections.length > 0
-  );
-}
-
-function markHiddenShadowPending(
-  c: HiddenShadowPipelineContext,
-  entry: ValidatedRenderable,
+function markShadowPipelinePending(
+  frameState: HiddenShadowPipelineContext['frameState'],
+  entity: number | undefined,
   shaderId: string | undefined,
-): void {
-  markPipelinePreparationPending(c.frameState, {
+) {
+  markPipelinePreparationPending(frameState, {
     code: 'shadow-pipeline-preparation',
-    entity: entry.source.entityKey,
+    ...(entity === undefined ? {} : { entity }),
     pass: 'shadow',
     ...(shaderId === undefined ? {} : { shader: shaderId.slice(0, 256) }),
   });
+}
+
+function prepareHiddenGpuShadowDraws(
+  c: HiddenShadowPipelineContext,
+  reflections: readonly boolean[],
+) {
+  const preparePipeline = c.runtime.prepareMaterialShaderPipeline;
+  if (
+    !preparePipeline ||
+    !c.runtime.device.caps.storageBuffer ||
+    c.gpuDrivenGeometryLane === 'direct' ||
+    reflections.length === 0
+  )
+    return undefined;
+  let preparedHiddenDraws: Map<ValidatedRenderable, Set<number>> | undefined;
+  for (const entry of c.pipelinePreparationEntries ?? []) {
+    if (
+      entry.source.shadowCaster === false ||
+      entry.source.pointsLines !== undefined ||
+      entry.source.authorVisible !== false
+    )
+      continue;
+    for (const { draw, execution } of prepareHiddenMaterialExecutions(
+      entry,
+      c.materialFrame,
+      'shadow',
+      c.runtime.getMaterialShaderArtifact,
+      (identifier) => {
+        if (c.runtime.shaderRegistry?.isMaterialArtifactPreparationPending(identifier) !== true)
+          return false;
+        markShadowPipelinePending(c.frameState, entry.source.entityKey, identifier);
+        return true;
+      },
+    )) {
+      if (execution.route !== 'gpu') continue;
+      const { prepared, material, artifact, pass } = execution;
+      if (!artifact) {
+        markShadowPipelinePending(c.frameState, entry.source.entityKey, pass.shaderId);
+        continue;
+      }
+      preparedHiddenDraws ??= new Map();
+      getOrInit(preparedHiddenDraws, entry, () => new Set<number>()).add(draw.sourceDrawIndex);
+      const shadowRenderState = reflectedRenderState(
+        pass.renderState,
+        drawPoseReflected(entry.source),
+      );
+      const projection: ShadowPipelineProjection = {
+        mesh: entry.mesh,
+        deformation: prepared.identity.deformation,
+        shadowArtifact: artifact,
+        material,
+        vertexColorAvailable: vertexLayoutHasColor(entry.mesh.layoutProjection),
+        ...(shadowRenderState === undefined ? {} : { shadowRenderState }),
+        ...(pass.vertexEntry === undefined ? {} : { shadowVertexEntry: pass.vertexEntry }),
+        ...(pass.fragmentEntry === undefined ? {} : { shadowFragmentEntry: pass.fragmentEntry }),
+      };
+      const batch: ShadowPipelineBatch = {
+        key: { ...draw.key, admission: batchAdmission(material) },
+        prepared,
+        ...(draw.lod === undefined ? {} : { lod: draw.lod }),
+      };
+      for (const reflected of reflections)
+        if (
+          requestGpuDrivenShadowPipeline(c, preparePipeline, projection, batch, reflected) == null
+        )
+          markShadowPipelinePending(c.frameState, entry.source.entityKey, pass.shaderId);
+    }
+  }
+  return preparedHiddenDraws;
 }
 
 export function prepareHiddenShadowMaterialPipelines(
   c: HiddenShadowPipelineContext,
   reflections: readonly boolean[],
 ): void {
-  let preparedHiddenDraws: Map<ValidatedRenderable, Set<number>> | undefined;
-  const preparePipeline = c.runtime.prepareMaterialShaderPipeline;
-  if (preparePipeline !== undefined && canPrepareHiddenShadowGpu(c, reflections)) {
-    for (const entry of c.pipelinePreparationEntries ?? []) {
-      if (entry.source.shadowCaster === false || entry.source.pointsLines !== undefined) continue;
-      if (entry.source.authorVisible !== false) continue;
-      for (const { draw, execution } of prepareHiddenMaterialExecutions(
-        entry,
-        c.materialFrame,
-        'shadow',
-        c.runtime.getMaterialShaderArtifact,
-        (identifier) => {
-          if (c.runtime.shaderRegistry?.isMaterialArtifactPreparationPending(identifier) !== true)
-            return false;
-          markHiddenShadowPending(c, entry, identifier);
-          return true;
-        },
-      )) {
-        if (execution.route !== 'gpu') continue;
-        const { prepared, material, artifact } = execution;
-        const pass = execution.pass;
-        if (artifact === undefined) {
-          markHiddenShadowPending(c, entry, pass.shaderId);
-          continue;
-        }
-        preparedHiddenDraws ??= new Map();
-        markPreparedHiddenDraw(preparedHiddenDraws, entry, draw.sourceDrawIndex);
-        const shadowRenderState = reflectedRenderState(
-          pass.renderState,
-          CapturedSceneTransform.reflected(entry.source.transform),
-        );
-        for (const reflected of reflections) {
-          if (
-            requestGpuDrivenShadowPipeline(
-              c,
-              preparePipeline,
-              {
-                mesh: entry.mesh,
-                deformation: prepared.identity.deformation,
-                shadowArtifact: artifact,
-                material,
-                vertexColorAvailable: vertexLayoutHasColor(entry.mesh.layoutProjection),
-                ...(shadowRenderState === undefined ? {} : { shadowRenderState }),
-                ...(pass.vertexEntry === undefined ? {} : { shadowVertexEntry: pass.vertexEntry }),
-                ...(pass.fragmentEntry === undefined
-                  ? {}
-                  : { shadowFragmentEntry: pass.fragmentEntry }),
-              },
-              {
-                // The batch key carries admission only after GPU admission;
-                // a hidden draw derives it as admission will.
-                key: { ...draw.key, admission: batchAdmission(material) },
-                prepared,
-                ...(draw.lod === undefined ? {} : { lod: draw.lod }),
-              },
-              reflected,
-            ) == null
-          )
-            markHiddenShadowPending(c, entry, pass.shaderId);
-        }
-      }
-    }
-  }
+  const preparedHiddenDraws = prepareHiddenGpuShadowDraws(c, reflections);
+  const windings = reflections.length === 0 ? [false] : reflections;
   for (const entry of c.pipelinePreparationEntries ?? []) {
     if (entry.source.shadowCaster === false || entry.source.pointsLines !== undefined) continue;
     let nextSubmeshIndex = 0;
     for (const sm of entry.mesh.submeshes) {
-      const submeshIndex = nextSubmeshIndex++;
-      if (preparedHiddenDraws?.get(entry)?.has(submeshIndex)) continue;
+      if (preparedHiddenDraws?.get(entry)?.has(nextSubmeshIndex++)) continue;
       const accepted = shadowMaterial(c, entry.source, sm.materialSlot);
       for (const pass of accepted.programs?.shadow ?? accepted.passes) {
         if (accepted.programs === undefined && pass.tags.LightMode !== 'ShadowCaster') continue;
-        for (const reflected of reflections.length === 0 ? [false] : reflections) {
-          if (
-            resolveShadowMaterialPipeline(
-              c,
-              entry,
-              sm.topology,
-              accepted,
-              pass,
-              reflected,
-              false,
-              true,
-            ) === null
-          )
-            markPipelinePreparationPending(c.frameState, {
-              code: 'shadow-pipeline-preparation',
-              entity: entry.source.entityKey,
-              pass: 'shadow',
-              shader: shadowShaderId(pass).slice(0, 256),
-            });
-        }
+        prepareShadowPassWindings(c, entry, sm.topology, accepted, pass, windings);
       }
     }
   }
+}
+
+function prepareShadowPassWindings(
+  c: HiddenShadowPipelineContext & {
+    readonly camera?: { readonly clipping?: CameraSnapshot['clipping'] | undefined };
+    readonly waterInfoFormat?: 'rgba16float' | 'rgba32float' | undefined;
+  },
+  entry: ValidatedRenderable,
+  topology: PrimitiveTopology,
+  accepted: AcceptedMaterial,
+  pass: MaterialDispatchPass,
+  reflections: readonly boolean[],
+  selections?: ShadowPipelineSelections,
+  materialWorld?: RenderResourceScope,
+) {
+  for (const reflected of reflections)
+    if (
+      resolveShadowMaterialPipeline(
+        c,
+        entry,
+        topology,
+        accepted,
+        pass,
+        reflected,
+        false,
+        true,
+        selections,
+        materialWorld,
+      ) === null
+    )
+      markShadowPipelinePending(
+        c.frameState,
+        entry.source.entityKey,
+        selections === undefined ? shadowShaderId(pass) : pass.materialShaderId,
+      );
 }
 
 function prepareVisibleShadowMaterialPipelines(
   c: _InternalRenderPipelineContext,
   reflections: readonly boolean[],
   fixedMaterials: MaterialFrame | undefined,
-): void {
+) {
   if (reflections.length === 0 || c.shadowDirectRequired === false) return;
   let selections: ShadowPipelineSelections | undefined;
   let previous: AcceptedMaterial | undefined;
-  visitDrawRows(c.shadowValidatedOrdered ?? c.validatedOrdered, (entry) => {
-    if (entry.source.authorVisible === false || entry.source.shadowCaster === false) return;
-    const submeshes = entry.mesh.submeshes;
-    const indices = entry.submeshIndices;
-    const count = indices?.length ?? submeshes.length;
-    for (let ordinal = 0; ordinal < count; ordinal++) {
-      const index = indices === undefined ? ordinal : indices[ordinal];
-      const submesh = index === undefined ? undefined : submeshes[index];
-      if (submesh === undefined || !isTriangleTopology(submesh.topology)) continue;
-      const fixed = fixedMaterials !== undefined && c.materialFrame === fixedMaterials;
-      const accepted = shadowMaterial(
-        c,
-        entry.source,
-        submesh.materialSlot,
-        fixed ? previous : undefined,
-      );
-      if (fixed) previous = accepted;
-      for (const pass of accepted.programs?.prepareShadow ?? accepted.passes) {
-        if (
-          accepted.programs === undefined &&
-          !shadowDispatchRequiresPreparation(accepted.snapshot, pass)
-        )
-          continue;
-        selections ??= new ShadowPipelineSelections();
-        for (let winding = 0; winding < reflections.length; winding++) {
-          const reflected = reflections[winding] as boolean;
+  visitRecordingDrawRows(
+    c.shadowValidatedOrdered ?? c.validatedOrdered,
+    (entry) => {
+      if (entry.source.authorVisible === false || entry.source.shadowCaster === false) return;
+      const submeshes = entry.mesh.submeshes;
+      const indices = entry.submeshIndices;
+      const count = indices?.length ?? submeshes.length;
+      for (let ordinal = 0; ordinal < count; ordinal++) {
+        const index = indices === undefined ? ordinal : indices[ordinal];
+        const submesh = index === undefined ? undefined : submeshes[index];
+        if (!submesh || !isTriangleTopology(submesh.topology)) continue;
+        const fixed = fixedMaterials !== undefined && c.materialFrame === fixedMaterials;
+        const accepted = shadowMaterial(
+          c,
+          entry.source,
+          submesh.materialSlot,
+          fixed ? previous : undefined,
+        );
+        if (fixed) previous = accepted;
+        for (const pass of accepted.programs?.prepareShadow ?? accepted.passes) {
           if (
-            resolveShadowMaterialPipeline(
-              c,
-              entry,
-              submesh.topology,
-              accepted,
-              pass,
-              reflected,
-              false,
-              true,
-              selections,
-              entry.world ?? c.world,
-            ) === null
+            accepted.programs === undefined &&
+            !shadowDispatchRequiresPreparation(accepted.snapshot, pass)
           )
-            markPipelinePreparationPending(c.frameState, {
-              code: 'shadow-pipeline-preparation',
-              entity: entry.source.entityKey,
-              pass: 'shadow',
-              ...(pass.materialShaderId === undefined
-                ? {}
-                : { shader: pass.materialShaderId.slice(0, 256) }),
-            });
+            continue;
+          selections ??= new ShadowPipelineSelections();
+          prepareShadowPassWindings(
+            c,
+            entry,
+            submesh.topology,
+            accepted,
+            pass,
+            reflections,
+            selections,
+            entry.world ?? c.world,
+          );
         }
       }
-    }
-  });
+    },
+    'pose',
+  );
 }
 
 export function prepareShadowMaterialPipelines(
   c: _InternalRenderPipelineContext,
   rendererRecording = false,
   requiredView?: (
-    frame: import('../render-pipeline').RenderPipelineFrame,
+    frame: RenderPipelineFrame,
     identity: ShadowViewIdentity,
     includeStaticLayer?: boolean,
   ) => boolean,
 ): void {
-  // Only actual declared shadow view kinds participate. Hidden rows stay outside
-  // the scene/culling lists, but their accepted receipt owns the future native PSO.
   const views = c.gpuDrivenShadowViews?.activeIdentities() ?? [];
-  // The light projection roster exists before the first visible GPU batch.
-  // Hidden candidates must consume these exact planned views as well: using
-  // only submitted GPU views would miss a new caster's first shadow PSO.
   const reflections = admittedShadowWindings(c.shadowViewPlanesByView, views);
   prepareGpuDrivenShadowViewPipelines(c, views, rendererRecording, requiredView);
   prepareHiddenShadowMaterialPipelines(c, reflections);
@@ -2769,6 +2190,76 @@ export function prepareShadowMaterialPipelines(
     );
 }
 
+/** A pass owns only the physical state needed for its next command. */
+export class ShadowDirectCommands {
+  private readonly vertices: PassMeshVertexBindings;
+  private index: Buffer | undefined;
+  private indexFormat: GPUIndexFormat | undefined;
+  private material: BindGroup | undefined;
+  private materialOffset: number | undefined;
+  private readonly bindOffsetWord = new Uint32Array(1);
+  private readonly meshGroups: PassMeshBindGroup;
+  private instances: BindGroup | undefined;
+  count = 0;
+
+  constructor(
+    private readonly pass: RhiRenderCommands,
+    private pipeline: RenderPipeline | null,
+  ) {
+    this.vertices = new PassMeshVertexBindings(pass);
+    this.meshGroups = new PassMeshBindGroup(pass, this.bindOffsetWord);
+  }
+
+  draw(
+    pipeline: RenderPipeline,
+    mesh: MeshGpuHandles,
+    material: BindGroup,
+    materialOffset: number | undefined,
+    meshBinding: { readonly group: BindGroup; readonly offsets: readonly number[] },
+    instances: BindGroup,
+    range: MeshGpuRange,
+    instanceCount: number,
+    firstInstance: number,
+    generatedVertex?: Buffer,
+  ): void {
+    const pass = this.pass;
+    const changedPipeline = this.pipeline !== pipeline;
+    if (changedPipeline) {
+      pass.setPipeline(pipeline);
+      this.pipeline = pipeline;
+    }
+    if (generatedVertex) this.vertices.bindSingle(generatedVertex);
+    else this.vertices.bind(mesh.vertexBuffer.handle, mesh.vertexStreams, pipeline);
+    if (
+      mesh.indexed &&
+      mesh.indexBuffer !== null &&
+      (this.index !== mesh.indexBuffer.handle || this.indexFormat !== mesh.indexFormat)
+    ) {
+      this.index = mesh.indexBuffer.handle;
+      this.indexFormat = mesh.indexFormat;
+      pass.setIndexBuffer(this.index, this.indexFormat);
+    }
+    if (changedPipeline || this.material !== material || this.materialOffset !== materialOffset) {
+      this.material = material;
+      this.materialOffset = materialOffset;
+      if (materialOffset === undefined) pass.setBindGroup(1, material);
+      else {
+        this.bindOffsetWord[0] = materialOffset;
+        pass.setBindGroup(1, material, this.bindOffsetWord, 0, 1);
+      }
+    }
+    this.meshGroups.bind(meshBinding.group, meshBinding.offsets, changedPipeline);
+    if (changedPipeline || this.instances !== instances) {
+      this.instances = instances;
+      pass.setBindGroup(3, instances);
+    }
+    if (mesh.indexed)
+      pass.drawIndexed(range.count, instanceCount, range.first, range.baseVertex, firstInstance);
+    else pass.draw(range.count, instanceCount, range.first, firstInstance);
+    this.count++;
+  }
+}
+
 export function recordShadowCasterDraws(
   c: _InternalRenderPipelineContext,
   shadowPass: RhiRenderPassEncoder,
@@ -2778,7 +2269,7 @@ export function recordShadowCasterDraws(
   reflected = false,
   viewPlanes?: Float32Array,
   skipCapsuleReady = false,
-  terrainReceiver?: import('../terrain/shadow-family').TerrainShadowReceiver,
+  terrainReceiver?: TerrainShadowReceiver,
   casterChannels = 0xffffffff,
   reuseAdjacentShadow = false,
   passMaterialGroup?: BindGroup,
@@ -2806,6 +2297,14 @@ export function recordShadowCasterDraws(
   }
 }
 
+function castsInShadowChannels(entry: ValidatedRenderable, channels: number) {
+  return (
+    entry.source.shadowCaster !== false &&
+    entry.source.authorVisible !== false &&
+    ((entry.source.shadowChannels ?? 0xffffffff) & channels) !== 0
+  );
+}
+
 function recordShadowCasterDrawsBody(
   c: _InternalRenderPipelineContext,
   commands: ShadowDirectCommands,
@@ -2814,7 +2313,7 @@ function recordShadowCasterDrawsBody(
   reflected: boolean,
   viewPlanes: Float32Array | undefined,
   skipCapsuleReady: boolean,
-  terrainReceiver: import('../terrain/shadow-family').TerrainShadowReceiver | undefined,
+  terrainReceiver: TerrainShadowReceiver | undefined,
   casterChannels: number,
   selectionLease: ShadowPipelineSelectionLease | undefined,
   passMaterialGroup: BindGroup | undefined,
@@ -2830,205 +2329,208 @@ function recordShadowCasterDrawsBody(
   let materialDeps: PerSubmeshMaterialBgDeps | undefined;
   const materialAddress: MaterialBindingAddress = { byteOffset: 0, dynamicOffsetCount: 1 };
   const instanceBindings = new PassGeometryInstances(c);
+  const meshUploads = MeshDrawUploads.forPass(c);
   const rangeScratch = { first: 0, count: 0, baseVertex: 0 };
   let rigidBinding: ShadowMeshBinding | undefined;
   let localPipelines: ShadowPipelineSelections | undefined;
 
   const shadowMaterialDependencies = () => {
-    materialDeps ??= {
-      runtime,
-      pipelineState,
-      world: c.world,
-      store: c.store,
-      materialSlice: MATERIAL_UNIFORM_BYTES,
+    materialDeps ??= createShadowMaterialDeps(c, prepareMaterialSkylight(c).skylightResources, {
       videoHighPerfAvailable: probeVideoHighPerfUpload(runtime.device),
-      skylightResources: prepareMaterialSkylight(c).skylightResources,
       resolveRenderTargetTextureSource: runtime.resolveRenderTargetTextureSource,
-      materialBgAssemblyCache: c.materialBgAssemblyCache,
-      frameState: c.frameState,
-      bindGroupCounts: c.bindGroupCounts,
       ...(c.surfaceFluidSimulation === undefined
         ? {}
         : { surfaceFluidSimulation: c.surfaceFluidSimulation }),
-    };
+    });
     return materialDeps;
   };
 
-  visitSubmittedDrawRows(validatedOrdered, (entry, i) => {
-    if (entry.source.shadowCaster === false || entry.source.authorVisible === false) return;
-    if (((entry.source.shadowChannels ?? 0xffffffff) & casterChannels) === 0) return;
-    if (skipCapsuleReady && c.runtime.demandCapsuleShadow?.(entry.source)?.status === 'ready')
-      return;
-    if (!shadowViewContains(entry.source, viewPlanes, c.shadowCasterBounds, entry.sceneSlot))
-      return;
-
-    const submeshes = entry.mesh.submeshes;
-    const slot = entry.sceneSlot ?? c.shadowSlotForEntity?.(entry.source.entityKey);
-    let shadowInstanceDraws: readonly GeometryInstanceDraw[] | undefined;
-    let materialSlots: readonly number[] | undefined;
-    const indices = entry.submeshIndices;
-    const count = indices?.length ?? submeshes.length;
-    for (let ordinal = 0; ordinal < count; ordinal++) {
-      const submeshIndex = indices === undefined ? ordinal : indices[ordinal];
-      if (submeshIndex === undefined) continue;
-      const submesh = submeshes[submeshIndex];
-      if (submesh === undefined) continue;
-      if (!isTriangleTopology(submesh.topology)) continue;
-      const accepted = shadowMaterial(c, entry.source, submesh.materialSlot);
-      if (!hasShadowPasses(accepted)) continue;
-      const passes = accepted.programs?.shadow ?? accepted.passes;
+  const boundsOf = c.shadowCasterRecordingBounds ?? c.shadowCasterBounds;
+  // A snapshot-only caller or capsule callback can inspect the full current transform.
+  const numericPose =
+    c.shadowCasterRecordingBounds !== undefined &&
+    (!skipCapsuleReady || c.runtime.demandCapsuleShadow === undefined);
+  visitRecordingDrawRows(
+    validatedOrdered,
+    (entry, i) => {
+      if (!castsInShadowChannels(entry, casterChannels)) return;
+      if (skipCapsuleReady && c.runtime.demandCapsuleShadow?.(entry.source)?.status === 'ready')
+        return;
       if (
-        slot !== undefined &&
-        gpuSelections?.some((selection) =>
-          selection.ownsSlot(entry.source, submeshIndex, slot.slot, slot.generation),
+        !shadowViewContains(
+          entry.source,
+          viewPlanes,
+          boundsOf,
+          entry.sceneSlot,
+          entry.recordingPose,
         )
       )
-        continue;
-      const meshGroup = requireShadowMeshGroup(shadowMeshBindGroup);
-      if (shadowInstanceDraws === undefined) {
-        prepareMeshDraw(c, entry);
-        // Shadow and Forward consume the same resident projection, dirty ranges,
-        // temporal history and binding limits. A new revision uploads in place.
-        const draws =
-          entry.source.instances === undefined
-            ? instanceBindings.identity()
-            : resolveGeometryInstanceBuffer(c, entry, [], false);
-        if (draws === null || draws.length === 0) break;
-        shadowInstanceDraws = draws;
-      }
+        return;
 
-      // Resolve the ShadowCaster PSO for the material bound to this submesh.
-      // Built-in materials normally use the shared vertex-only caster, but an
-      // authored `cullMode:'none'`/`frontFace` must still reach that PSO so
-      // two-sided casters (such as the Three.js teapot) populate the atlas
-      // from both faces. Custom ShadowCaster shaders retain their own path.
-      const submeshMaterial = accepted.snapshot;
-      const range = submeshRange(entry.mesh, submeshIndex, rangeScratch);
-      for (const authoredPass of passes) {
-        if (accepted.programs === undefined && authoredPass.tags.LightMode !== 'ShadowCaster')
+      const generatedVertex = entry.source.gpuVertexSource
+        ? geometryVertexBuffer(runtime, entry)
+        : undefined;
+      if (entry.source.gpuVertexSource && !generatedVertex) return;
+      const submeshes = entry.mesh.submeshes;
+      const slot = entry.sceneSlot ?? c.shadowSlotForEntity?.(entry.source.entityKey);
+      let shadowInstanceDraws: readonly GeometryInstanceDraw[] | undefined;
+      let materialSlots: readonly number[] | undefined;
+      const indices = entry.submeshIndices;
+      const count = indices?.length ?? submeshes.length;
+      for (let ordinal = 0; ordinal < count; ordinal++) {
+        const submeshIndex = indices === undefined ? ordinal : indices[ordinal];
+        if (submeshIndex === undefined) continue;
+        const submesh = submeshes[submeshIndex];
+        if (submesh === undefined) continue;
+        if (!isTriangleTopology(submesh.topology)) continue;
+        const accepted = shadowMaterial(c, entry.source, submesh.materialSlot);
+        if (!hasShadowPasses(accepted)) continue;
+        const passes = accepted.programs?.shadow ?? accepted.passes;
+        if (
+          slot !== undefined &&
+          gpuSelections?.some((selection) =>
+            selection.ownsSlot(entry.source, submeshIndex, slot.slot, slot.generation),
+          )
+        )
           continue;
-        const entryShadowShaderId = shadowShaderId(authoredPass);
-        const receiver =
-          terrainReceiver !== undefined &&
-          entry.source.terrain !== undefined &&
-          entry.source.entityKey === terrainReceiver.entityKey;
-        let entryShadowPipeline: MaterialShaderPipelineEntry | null;
-        if (
-          entryShadowShaderId === SHADOW_CASTER_SHADER_ID &&
-          selectionLease !== undefined &&
-          ownedMaterialValues(submeshMaterial)
-        ) {
-          entryShadowPipeline = selectionLease.resolve(
+        const meshGroup = requireShadowMeshGroup(shadowMeshBindGroup);
+        if (shadowInstanceDraws === undefined) {
+          meshUploads.stage(entry);
+          // Shadow and Forward consume the same resident projection, dirty ranges,
+          // temporal history and binding limits. A new revision uploads in place.
+          const draws =
+            entry.source.instances === undefined
+              ? instanceBindings.identity()
+              : resolveGeometryInstanceBuffer(c, entry, [], false);
+          if (draws === null || draws.length === 0) break;
+          shadowInstanceDraws = draws;
+        }
+
+        // Resolve the ShadowCaster PSO for the material bound to this submesh.
+        // Built-in materials normally use the shared vertex-only caster, but an
+        // authored `cullMode:'none'`/`frontFace` must still reach that PSO so
+        // two-sided casters (such as the Three.js teapot) populate the atlas
+        // from both faces. Custom ShadowCaster shaders retain their own path.
+        const submeshMaterial = accepted.snapshot;
+        const range = submeshRange(entry.mesh, submeshIndex, rangeScratch);
+        for (const authoredPass of passes) {
+          if (accepted.programs === undefined && authoredPass.tags.LightMode !== 'ShadowCaster')
+            continue;
+          const entryShadowShaderId = shadowShaderId(authoredPass);
+          const receiver =
+            terrainReceiver !== undefined &&
+            entry.source.terrain !== undefined &&
+            entry.source.entityKey === terrainReceiver.entityKey;
+          let entryShadowPipeline: MaterialShaderPipelineEntry | null;
+          if (
+            entryShadowShaderId === SHADOW_CASTER_SHADER_ID &&
+            selectionLease !== undefined &&
+            ownedMaterialValues(submeshMaterial)
+          ) {
+            entryShadowPipeline = selectionLease.resolve(
+              c,
+              entry,
+              submesh.topology,
+              accepted,
+              authoredPass,
+              reflected,
+              receiver,
+            );
+          } else {
+            localPipelines ??= new ShadowPipelineSelections();
+            entryShadowPipeline = resolveShadowMaterialPipeline(
+              c,
+              entry,
+              submesh.topology,
+              accepted,
+              authoredPass,
+              reflected,
+              receiver,
+              false,
+              localPipelines,
+              entry.world ?? c.world,
+            );
+          }
+          if (entryShadowPipeline === null)
+            throw unavailable(
+              `CPU ShadowCaster pipeline ${entryShadowShaderId}`,
+              'publish the exact residual ShadowCaster pipeline; do not substitute the default shader',
+            );
+          rigidBinding ??= { group: meshGroup, offsets: [0] };
+          const meshBinding = shadowCasterMeshBinding(
             c,
             entry,
-            submesh.topology,
-            accepted,
-            authoredPass,
-            reflected,
-            receiver,
+            entryShadowPipeline,
+            meshGroup,
+            rigidBinding,
           );
-        } else {
-          localPipelines ??= new ShadowPipelineSelections();
-          entryShadowPipeline = resolveShadowMaterialPipeline(
-            c,
-            entry,
-            submesh.topology,
-            accepted,
-            authoredPass,
-            reflected,
-            receiver,
-            false,
-            localPipelines,
-            entry.world ?? c.world,
-          );
-        }
-        if (entryShadowPipeline === null) {
-          throw new RhiError({
-            code: 'rhi-not-available',
-            expected: `CPU ShadowCaster pipeline ${entryShadowShaderId}`,
-            hint: 'publish the exact residual ShadowCaster pipeline; do not substitute the default shader',
-          });
-        }
-        rigidBinding ??= { group: meshGroup, offsets: [0] };
-        const meshBinding = shadowCasterMeshBinding(
-          c,
-          entry,
-          entryShadowPipeline,
-          meshGroup,
-          rigidBinding,
-        );
-        if (meshBinding === undefined) continue;
-        let materialGroup: BindGroup;
-        let materialOffset: number | undefined;
-        if (
-          passMaterialGroup !== undefined &&
-          entryShadowPipeline.shadowPassMaterialLayout !== undefined &&
-          entryShadowPipeline.shadowPassMaterialLayout === pipelineState.materialBindGroupLayout
-        ) {
-          materialGroup = passMaterialGroup;
-          materialOffset = 0;
-        } else {
-          const dependencies = shadowMaterialDependencies();
-          materialSlots ??= c.materialSlotIndices.at(materialRowBase + i);
-          const materialSlot = shadowCasterMaterialSlot(materialSlots, submesh.materialSlot);
-          materialGroup = buildPerSubmeshMaterialBg(
-            dependencies,
-            submeshMaterial,
-            entry.source.entityKey,
-            entry.world ?? c.world,
-            entryShadowShaderId,
-            materialSlot,
-            undefined,
-            0,
-            undefined,
-            materialAddress,
-          );
-          materialOffset = rasterMaterialOffset(
-            materialAddress.byteOffset,
-            materialAddress.dynamicOffsetCount,
-          );
-        }
-        for (const instanceDraw of cpuInstanceLodDraws(entry, submeshIndex, shadowInstanceDraws)) {
-          const selected = instanceDraw.range ?? range;
-          commands.draw(
-            entryShadowPipeline.pipeline,
-            entry.mesh,
-            materialGroup,
-            materialOffset,
-            meshBinding,
-            instanceDraw.instanceBindGroup,
-            selected,
-            instanceDraw.instanceCount,
-            instanceDraw.firstInstance ?? 0,
-          );
+          if (meshBinding === undefined) continue;
+          let materialGroup: BindGroup;
+          let materialOffset: number | undefined;
+          if (
+            passMaterialGroup !== undefined &&
+            entryShadowPipeline.shadowPassMaterialLayout === pipelineState.materialBindGroupLayout
+          ) {
+            materialGroup = passMaterialGroup;
+            materialOffset = 0;
+          } else {
+            materialSlots ??= c.materialSlotIndices.at(materialRowBase + i);
+            materialGroup = buildPerSubmeshMaterialBg(
+              shadowMaterialDependencies(),
+              submeshMaterial,
+              entry.source.entityKey,
+              entry.world ?? c.world,
+              entryShadowShaderId,
+              shadowCasterMaterialSlot(materialSlots, submesh.materialSlot),
+              undefined,
+              0,
+              undefined,
+              materialAddress,
+            );
+            materialOffset = rasterMaterialOffset(
+              materialAddress.byteOffset,
+              materialAddress.dynamicOffsetCount,
+            );
+          }
+          for (const instanceDraw of cpuInstanceLodDraws(entry, submeshIndex, shadowInstanceDraws))
+            commands.draw(
+              entryShadowPipeline.pipeline,
+              entry.mesh,
+              materialGroup,
+              materialOffset,
+              meshBinding,
+              instanceDraw.instanceBindGroup,
+              instanceDraw.range ?? range,
+              instanceDraw.instanceCount,
+              instanceDraw.firstInstance ?? 0,
+              generatedVertex,
+            );
         }
       }
-    }
-  });
+    },
+    numericPose ? 'pose' : 'source',
+  );
 }
 
-function requireShadowMeshGroup(shadowMeshBindGroup: BindGroup | null): BindGroup {
+function requireShadowMeshGroup(shadowMeshBindGroup: BindGroup | null) {
   if (shadowMeshBindGroup === null)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'the CPU ShadowCaster mesh binding',
-      hint: 'prepare mesh resources for each direct shadow draw',
-    });
+    throw unavailable(
+      'the CPU ShadowCaster mesh binding',
+      'prepare mesh resources for each direct shadow draw',
+    );
   return shadowMeshBindGroup;
 }
 
 function shadowCasterMaterialSlot(
   slots: readonly number[] | undefined,
   submeshMaterialSlot: number,
-): number {
+) {
   const materialSlot = slots?.[submeshMaterialSlot] ?? slots?.[0];
-  if (materialSlot === undefined) {
-    throw new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'a prepared material slot for each shadow submesh',
-      hint: 'repair material slot preparation before recording shadows',
-    });
-  }
+  if (materialSlot === undefined)
+    throw RhiError.invalidDescriptor(
+      'a prepared material slot for each shadow submesh',
+      'repair material slot preparation before recording shadows',
+    );
   return materialSlot;
 }
 
@@ -3048,28 +2550,26 @@ function shadowCasterMeshBinding(
   const { runtime, pipelineState } = c;
   const meshOffset = meshDrawSlot(entry) * MESH_PER_ENTITY_STRIDE;
   const contract = entryShadowPipeline.group2Contract;
+  const storage = pipelineState.meshStorageBuffer;
+  const resolveAddress = () => {
+    rigid.address = meshSsboBufferBinding(storage, meshOffset, rigid.address);
+    return rigid.address;
+  };
   if (contract === 'skin' || contract === 'skin-cluster') {
     if (entry.source.skinBinding === undefined)
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'a Skin Binding for the selected ShadowCaster contract',
-        hint: 'bind a complete Skin source before recording a Skin-input material',
-      });
+      throw RhiError.invalidDescriptor(
+        'a Skin Binding for the selected ShadowCaster contract',
+        'bind a complete Skin source before recording a Skin-input material',
+      );
     const task = runtime.skinTask?.(entry.source, 'shadow');
     if (task === undefined) return undefined;
-    rigid.address = meshSsboBufferBinding(
-      pipelineState.meshStorageBuffer,
-      meshOffset,
-      rigid.address,
-    );
-    const meshBinding = rigid.address;
+    const meshBinding = resolveAddress();
     const group = geometrySkinBindGroup(c, task, meshBinding, contract);
     if (group === null)
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: 'the selected ShadowCaster Skin task binding',
-        hint: 'prepare the exact material group2 contract before recording',
-      });
+      throw unavailable(
+        'the selected ShadowCaster Skin task binding',
+        'prepare the exact material group2 contract before recording',
+      );
     rigid.group = group;
     pbrSkinMeshDynamicOffsets(
       meshBinding.byteOffset,
@@ -3078,48 +2578,38 @@ function shadowCasterMeshBinding(
       rigid.offsets,
     );
     return rigid;
-  } else if (entryShadowPipeline.waterGroup2Layout !== undefined) {
-    const layout = entryShadowPipeline.waterGroup2Layout;
-    const inputs = entryShadowPipeline.inputs;
-    if (inputs === undefined)
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: 'the admitted Water shadow pipeline compiled entry-point resource reads',
-        hint: 'retain the selected compiled program with its ShadowCaster pipeline before recording Water bindings',
-      });
-    rigid.address = meshSsboBufferBinding(
-      pipelineState.meshStorageBuffer,
-      meshOffset,
-      rigid.address,
-    );
-    const water = waterGeometryGroup2(
+  }
+  if (entryShadowPipeline.waterGroup2Layout !== undefined) {
+    if (entryShadowPipeline.inputs === undefined)
+      throw unavailable(
+        'the admitted Water shadow pipeline compiled entry-point resource reads',
+        'retain the selected compiled program with its ShadowCaster pipeline before recording Water bindings',
+      );
+    return waterGeometryGroup2(
       c,
       entry.source,
-      rigid.address,
-      layout,
-      inputs,
+      resolveAddress(),
+      entryShadowPipeline.waterGroup2Layout,
+      entryShadowPipeline.inputs,
       waterGpuMeshDrawBuffers(c, entry.source),
     );
-    return water;
-  } else {
-    const storage = pipelineState.meshStorageBuffer;
-    rigid.offsets.length = 1;
-    if (storage.pages === undefined && contract !== 'cluster') {
-      rigid.group = shadowMeshBindGroup;
-      rigid.offsets[0] = meshOffset;
-    } else {
-      rigid.address = meshSsboBufferBinding(storage, meshOffset, rigid.address);
-      rigid.group = meshBufferBindGroup(
-        runtime.device,
-        c.frameState,
-        pipelineState,
-        c.bindGroupCounts,
-        rigid.address.buffer,
-      );
-      rigid.offsets[0] = rigid.address.byteOffset;
-    }
-    return rigid;
   }
+  rigid.offsets.length = 1;
+  if (storage.pages === undefined && contract !== 'cluster') {
+    rigid.group = shadowMeshBindGroup;
+    rigid.offsets[0] = meshOffset;
+  } else {
+    const address = resolveAddress();
+    rigid.group = meshBufferBindGroup(
+      runtime.device,
+      c.frameState,
+      pipelineState,
+      c.bindGroupCounts,
+      address.buffer,
+    );
+    rigid.offsets[0] = address.byteOffset;
+  }
+  return rigid;
 }
 
 /**
@@ -3129,15 +2619,14 @@ function shadowCasterMeshBinding(
  * point, and spot passes share bindings only while every resource identity
  * matches; scene-table growth or recovery must create a fresh bind group.
  */
-function ensureSpotShadowMaterialBg(c: _InternalRenderPipelineContext): BindGroup | null {
-  return prepareShadowSingletonMaterialBinding(
+const ensureSpotShadowMaterialBg = (c: _InternalRenderPipelineContext) =>
+  prepareShadowSingletonMaterialBinding(
     c.runtime,
     c.frameState,
     c.pipelineState,
     shadowSingletonSceneMaterialBuffer(c),
     c.bindGroupCounts,
   );
-}
 
 export function prepareShadowSingletonMaterialBinding(
   runtime: _InternalRenderPipelineContext['runtime'],
@@ -3162,42 +2651,29 @@ export function prepareShadowSingletonMaterialBinding(
     'shadow-material-singleton',
   );
   if (cached !== undefined) return cached;
-  const fallbackEntries: BindGroupEntry[] = buildPbrMaterialUserRegionEntries().map((entry) => {
-    if (entry.buffer !== undefined) {
-      return {
-        binding: entry.binding,
-        resource: {
-          kind: 'buffer' as const,
-          value: {
-            buffer: meshSsboBuffer(pipelineState.materialUniformBuffer, 0),
-            offset: 0,
-            size: MATERIAL_UNIFORM_BYTES,
-          },
-        },
-      };
-    }
-    if (entry.sampler !== undefined) {
-      return {
-        binding: entry.binding,
-        resource: { kind: 'sampler' as const, value: pipelineState.defaultSampler },
-      };
-    }
-    return {
-      binding: entry.binding,
-      resource: {
-        kind: 'textureView' as const,
-        value:
-          entry.binding === 6
-            ? pipelineState.defaultNormalTextureView
-            : pipelineState.fallbackTextureView,
-      },
-    };
-  });
+  const fallbackEntries: BindGroupEntry[] = buildPbrMaterialUserRegionEntries().map((entry) =>
+    entry.buffer !== undefined
+      ? bgBuf(
+          entry.binding,
+          meshSsboBuffer(pipelineState.materialUniformBuffer, 0),
+          0,
+          MATERIAL_UNIFORM_BYTES,
+        )
+      : entry.sampler !== undefined
+        ? bgSamp(entry.binding, pipelineState.defaultSampler)
+        : bgView(
+            entry.binding,
+            entry.binding === 6
+              ? pipelineState.defaultNormalTextureView
+              : pipelineState.fallbackTextureView,
+          ),
+  );
+  const transmissionBackdrop = transmissionBackdropAvailable(
+    runtime.device.limits.maxSampledTexturesPerShaderStage,
+  );
   const omitted = omittedStandardMaterialBindings(
-    STANDARD_PIPELINE_PARAM_SCHEMA.filter((field) => field.type === 'texture2d').map(
-      (field) => field.name,
-    ),
-    transmissionBackdropAvailable(runtime.device.limits.maxSampledTexturesPerShaderStage),
+    STANDARD_PIPELINE_PARAM_SCHEMA.filter((field) => field.type === 'texture2d').map((f) => f.name),
+    transmissionBackdrop,
     true,
     true,
   );
@@ -3206,35 +2682,11 @@ export function prepareShadowSingletonMaterialBinding(
       ? assembleMaterialWithSkylightEntries(
           fallbackEntries,
           skylightBindGroupResources(fb),
-          transmissionBackdropAvailable(runtime.device.limits.maxSampledTexturesPerShaderStage)
-            ? undefined
-            : null,
+          transmissionBackdrop ? undefined : null,
         )
       : fallbackEntries
   ).filter((entry) => !omitted.has(entry.binding));
-  // Binding(46) is the optional scene-material storage table.  The material
-  // BGL intentionally omits it on the uniform-only WebGL2 lane, so emitting
-  // an entry unconditionally creates a deferred-invalid bind group in wgpu's
-  // downlevel backend and only surfaces at Queue::submit.  GPU-driven alpha
-  // batches build their own receipt-backed group and are storage-capable by
-  // admission; this singleton only needs the optional slot when that same
-  // capability is present.
-  if (runtime.device.caps.storageBuffer) {
-    // Scene-index shadow variants read MaterialParameters by the projected
-    // row selected in visibleItems.  The legacy singleton used the mesh SSBO
-    // here because the old shadow vertex path never consumed binding(46); on
-    // the capable scene-index lane that buffer is a different struct and can
-    // make the alpha/depth fragment discard every caster.  Reuse the frame's
-    // producer-owned scene material table, with the mesh buffer only for
-    // direct/legacy callers that do not publish one.
-    merged.push({
-      binding: 46,
-      resource: {
-        kind: 'buffer',
-        value: { buffer: sceneMaterialBuffer },
-      },
-    });
-  }
+  if (runtime.device.caps.storageBuffer) merged.push(bgBuf(46, sceneMaterialBuffer));
   const descriptor = {
     label: 'shadow-material-bg',
     layout: pipelineState.materialBindGroupLayout,
@@ -3260,159 +2712,95 @@ export function prepareShadowSingletonMaterialBinding(
   return r.value;
 }
 
-/**
- * The scene-material table the shadow singleton binds at binding(46). GPU
- * Scene growth replaces it, so retained opaque rows key on the same buffer.
- */
-function shadowSingletonSceneMaterialBuffer(c: _InternalRenderPipelineContext): Buffer {
-  const { pipelineState } = c;
-  return (
-    c.gpuDrivenStandardPbrFrameResources?.sceneMaterialBuffer ??
-    meshSsboBuffer(pipelineState.meshStorageBuffer, 0)
-  );
-}
+const shadowSingletonSceneMaterialBuffer = (c: _InternalRenderPipelineContext) =>
+  c.gpuDrivenStandardPbrFrameResources?.sceneMaterialBuffer ??
+  meshSsboBuffer(c.pipelineState.meshStorageBuffer, 0);
 
-/**
- * Assemble the material group for a GPU-driven alpha-mask caster from the
- * same material snapshot/residency owner as the main PBR pass. The shadow
- * shader only consumes the base-color pair and the scene-material table, but
- * the complete merged layout is still required by the shared pipeline.
- */
-function ensureGpuDrivenAlphaMaskMaterialBg(
+/** Assemble the group(1) material binding for GPU-driven alpha-mask or custom shadow programs. */
+function ensureGpuDrivenShadowMaterialBg(
   c: _InternalRenderPipelineContext,
   projection: GpuDrivenShadowBatchProjection,
-  recording?: ShadowBatchRecording,
-): BindGroup {
-  const sceneMaterialBuffer = c.gpuDrivenStandardPbrFrameResources?.sceneMaterialBuffer;
-  if (sceneMaterialBuffer === undefined) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'GPU Scene material buffer for alpha-mask shadow recording',
-      hint: 'publish the receipt-derived scene material table before the capable shadow pass',
-    });
-  }
+  custom: boolean,
+  recording?: ShadowBatchSession,
+) {
   const fallback = c.pipelineState.skylightFallback;
-  if (fallback === null) {
-    throw new RhiError({
-      code: 'webgpu-runtime-error',
-      expected: 'pipelineState.skylightFallback for alpha-mask shadow material layout',
-      hint: 'create the merged Standard PBR material resources before recording shadows',
-    });
-  }
-  const skylightResources = skylightBindGroupResources(fallback);
-  const deps = shadowMaterialDeps(c, skylightResources, sceneMaterialBuffer, recording);
-  const bindGroup = buildPerSubmeshMaterialBg(
-    deps,
-    projection.material,
-    undefined,
-    c.resourceScopes ?? c.world,
-    // The default shadow program uses the canonical Standard layout. The
-    // color alias can compact IBL slots and append physical textures, so its
-    // group cannot be bound to that shadow pipeline even for an opaque draw.
-    'forgeax::default-standard-pbr',
-  );
-  return bindGroup;
-}
-
-/**
- * Build the group(1) binding for a receipt-backed custom shadow program. The
- * ordinary shadow singleton is Standard-only; binding it for a custom layout
- * would make the pipeline appear executable while deferring a BGL mismatch to
- * submit. Custom resources therefore use the same material producer as the
- * main pass, using the selected scene-index row when the published custom ABI
- * declares that resource. No Standard-only alpha or shader rows are
- * synthesized for the custom artifact.
- */
-function ensureGpuDrivenCustomShadowMaterialBg(
-  c: _InternalRenderPipelineContext,
-  projection: GpuDrivenShadowBatchProjection,
-  recording?: ShadowBatchRecording,
-): BindGroup {
-  const shaderId =
-    projection.shadowArtifact.specializationKey ?? projection.shadowArtifact.material;
-  const fallback = c.pipelineState.skylightFallback;
-  if (fallback === null) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'skylight resources for custom shadow material binding',
-      hint: 'publish the custom material resource owner before recording the shadow lane',
-    });
-  }
   const sceneMaterialBuffer = c.gpuDrivenStandardPbrFrameResources?.sceneMaterialBuffer;
-  if (sceneMaterialBuffer === undefined) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'producer-owned scene material buffer for custom shadow ABI',
-      hint: 'publish the selected shadow MaterialProgramAbi scene-index resource before recording',
-    });
-  }
-  const skylightResources = skylightBindGroupResources(fallback);
-  const deps = shadowMaterialDeps(c, skylightResources, sceneMaterialBuffer, recording);
-  const bindGroup = buildPerSubmeshMaterialBg(
-    deps,
-    projection.material,
-    undefined,
-    c.resourceScopes ?? c.world,
-    shaderId,
-  );
-  return bindGroup;
-}
-
-/** Read current inputs in their ordinary order before reusing a native invocation's envelope. */
-function shadowMaterialDeps(
-  c: _InternalRenderPipelineContext,
-  skylightResources: SkylightBindGroupResources,
-  sceneMaterialBuffer: Buffer,
-  recording: ShadowBatchRecording | undefined,
-): PerSubmeshMaterialBgDeps {
-  const runtime = c.runtime;
-  const pipelineState = c.pipelineState;
-  const world = c.world;
-  const store = c.store;
-  const materialBgAssemblyCache = c.materialBgAssemblyCache;
-  const bindGroupCounts = c.bindGroupCounts;
-  const frameState = c.frameState;
-  const cached = recording?.reuseMaterialDeps === true ? recording.materialDeps : undefined;
-  if (
-    cached !== undefined &&
-    cached.runtime === runtime &&
-    cached.pipelineState === pipelineState &&
-    cached.world === world &&
-    cached.store === store &&
-    sameShadowSkylight(cached.skylightResources, skylightResources) &&
-    cached.materialBgAssemblyCache === materialBgAssemblyCache &&
-    cached.bindGroupCounts === bindGroupCounts &&
-    cached.frameState === frameState &&
-    cached.sceneMaterialBuffer === sceneMaterialBuffer
-  )
-    return cached;
-  const deps: PerSubmeshMaterialBgDeps = {
-    runtime,
-    pipelineState,
-    world,
-    store,
-    materialSlice: MATERIAL_UNIFORM_BYTES,
-    videoHighPerfAvailable: false,
-    skylightResources,
-    materialBgAssemblyCache,
+  if (sceneMaterialBuffer === undefined)
+    throw unavailable(
+      custom
+        ? 'producer-owned scene material buffer for custom shadow ABI'
+        : 'GPU Scene material buffer for alpha-mask shadow recording',
+      custom
+        ? 'publish the selected shadow MaterialProgramAbi scene-index resource before recording'
+        : 'publish the receipt-derived scene material table before the capable shadow pass',
+    );
+  if (fallback === null)
+    throw custom
+      ? unavailable(
+          'skylight resources for custom shadow material binding',
+          'publish the custom material resource owner before recording the shadow lane',
+        )
+      : RhiError.runtimeFailure(
+          'pipelineState.skylightFallback for alpha-mask shadow material layout',
+          'create the merged Standard PBR material resources before recording shadows',
+        );
+  const deps = resolveShadowMaterialDeps(
+    c,
+    skylightBindGroupResources(fallback),
     sceneMaterialBuffer,
-    bindGroupCounts,
-    frameState,
-  };
-  if (recording?.reuseMaterialDeps === true) recording.materialDeps = deps;
+    recording,
+  );
+  return buildPerSubmeshMaterialBg(
+    deps,
+    projection.material,
+    undefined,
+    c.resourceScopes ?? c.world,
+    custom
+      ? (projection.shadowArtifact.specializationKey ?? projection.shadowArtifact.material)
+      : 'forgeax::default-standard-pbr',
+  );
+}
+
+function resolveShadowMaterialDeps(
+  c: _InternalRenderPipelineContext,
+  skylight: SkylightBindGroupResources,
+  sceneMaterialBuffer: Buffer,
+  recording: ShadowBatchSession | undefined,
+) {
+  const cached = recording?.reuseMaterialDeps ? recording.materialDeps : undefined;
+  const deps =
+    cached !== undefined &&
+    cached.runtime === c.runtime &&
+    cached.pipelineState === c.pipelineState &&
+    cached.world === c.world &&
+    cached.store === c.store &&
+    sameSkylightBindings(cached.skylightResources, skylight) &&
+    cached.materialBgAssemblyCache === c.materialBgAssemblyCache &&
+    cached.bindGroupCounts === c.bindGroupCounts &&
+    cached.frameState === c.frameState &&
+    cached.sceneMaterialBuffer === sceneMaterialBuffer
+      ? cached
+      : createShadowMaterialDeps(c, skylight, { sceneMaterialBuffer });
+  if (recording?.reuseMaterialDeps) recording.materialDeps = deps;
   return deps;
 }
 
-function sameShadowSkylight(
-  left: SkylightBindGroupResources,
-  right: SkylightBindGroupResources,
-): boolean {
-  return (
-    left.skySh === right.skySh &&
-    left.irradianceSampler === right.irradianceSampler &&
-    left.prefilterView === right.prefilterView &&
-    left.prefilterSampler === right.prefilterSampler &&
-    left.brdfLutView === right.brdfLutView &&
-    left.intensityBuffer === right.intensityBuffer
-  );
+function createShadowMaterialDeps(
+  c: _InternalRenderPipelineContext,
+  skylightResources: SkylightBindGroupResources,
+  extra?: Partial<PerSubmeshMaterialBgDeps>,
+): PerSubmeshMaterialBgDeps {
+  return {
+    runtime: c.runtime,
+    pipelineState: c.pipelineState,
+    world: c.world,
+    store: c.store,
+    materialSlice: MATERIAL_UNIFORM_BYTES,
+    videoHighPerfAvailable: false,
+    skylightResources,
+    materialBgAssemblyCache: c.materialBgAssemblyCache,
+    bindGroupCounts: c.bindGroupCounts,
+    frameState: c.frameState,
+    ...extra,
+  };
 }

@@ -7,15 +7,17 @@
 
 import {
   type Component,
+  componentDefinition,
   defineComponent,
+  type EntityHandle,
   type SchemaOf,
   type ShapeOf,
   type World,
 } from '@forgeax/engine-ecs';
 import { TransformInterpolation } from '@forgeax/engine-scene';
 import type { RigidBodyType } from '@forgeax/engine-types';
+import { PhysicsError } from '@forgeax/engine-types';
 import type { PhysicsVector } from './derived-physics.js';
-import { PhysicsError } from './errors.js';
 
 export type { RigidBodyType };
 
@@ -213,6 +215,16 @@ export const CharacterController = defineComponent('CharacterController', {
 /** Read-side row of {@link CharacterController}; both Rapier adapters apply the same tuning. */
 export type CharacterControllerData = ShapeOf<SchemaOf<typeof CharacterController>>;
 
+export function readCharacterController(
+  world: World | undefined,
+  entity: number,
+): CharacterControllerData {
+  const read = world?.get(entity as EntityHandle, CharacterController);
+  return read?.ok
+    ? read.value
+    : (componentDefinition(CharacterController).defaults as unknown as CharacterControllerData);
+}
+
 /**
  * ECS Component: set of entities currently colliding with the holder entity.
  *
@@ -254,11 +266,10 @@ export function registerPhysicsComponents(world: World): () => void {
 /** Validate bounded authored solver precision before a backend mutates native state. */
 export function validateAdditionalSolverIterations(value: number): number {
   if (!Number.isInteger(value) || value < 0 || value > 32)
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: 'additionalSolverIterations is an integer in [0,32]',
-      hint: 'repair the authored RigidBody before synchronization',
-      detail: { code: 'invalid-body-config', field: 'additionalSolverIterations', value },
-    });
+    throw PhysicsError.fromDetail(
+      'additionalSolverIterations is an integer in [0,32]',
+      { code: 'invalid-body-config', field: 'additionalSolverIterations', value },
+      'repair the authored RigidBody before synchronization',
+    );
   return value;
 }

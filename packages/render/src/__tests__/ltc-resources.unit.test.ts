@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DeviceScope } from '../device/device-scope';
-import { deriveLtcResourcePlan } from '../prepare/extended-lighting/ltc-resources';
+import { deriveLtcResourcePlan } from '../prepare/extended-lighting/resources';
 
 describe('LTC extended-lighting resource admission', () => {
   it('omits Rect when LTC or required device facts are unavailable', () => {

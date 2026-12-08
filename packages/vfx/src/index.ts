@@ -6,18 +6,7 @@ export type {
   ParticleEffectProgramV3,
   ParticleEmitterDefinition,
 } from '@forgeax/engine-types';
-export type {
-  VfxAuthoringCapabilityDescriptor,
-  VfxAuthoringDependencyDescriptor,
-  VfxAuthoringDescriptor,
-  VfxAuthoringEmitterDescriptor,
-  VfxAuthoringFieldDescriptor,
-  VfxAuthoringNodeDescriptor,
-  VfxAuthoringNodeRole,
-  VfxAuthoringTimelineDescriptor,
-  VfxAuthoringValue,
-} from './authoring-descriptor.js';
-export { describeVfxGpuEffect, isVfxGpuEffectAsset } from './authoring-descriptor.js';
+export * from './authoring-descriptor.js';
 export type {
   ParticleBoundsSource,
   ParticleChannelOverflowPolicy,
@@ -98,35 +87,9 @@ export {
   validateVfxForceFields,
   vfxForceFieldFailure,
 } from './force-fields.js';
-export {
-  acquireVfxGpuEventChannel,
-  createVfxGpuEventOutput,
-  VFX_GPU_EVENT_OUTPUT,
-  VFX_GPU_OUTPUT_CHANNELS,
-  VFX_GPU_OUTPUT_HEADER_BYTES,
-  type VfxGpuEventOutput,
-  type VfxGpuOutputChannel,
-  type VfxGpuOutputEvent,
-} from './gpu-event-output';
-export type { VfxGpuAssetError } from './gpu-loader.js';
-export {
-  loadVfxGpuEffect,
-  particleEffectContribution,
-  prepareVfxGpuEffect,
-} from './gpu-loader.js';
-export type {
-  VfxGpuEffectAsset,
-  VfxGpuEmitterProgram,
-  VfxGpuInstanceComputeProgram,
-  VfxGpuProgram,
-  VfxGpuProgramReflection,
-  VfxGpuRendererReflection,
-  VfxGpuStageReflection,
-} from './gpu-program.js';
-export {
-  VFX_GPU_PROGRAM_ARTIFACT_KEY,
-  VFX_GPU_PROGRAM_FORMAT,
-} from './gpu-program.js';
+export * from './gpu-event-output';
+export * from './gpu-loader.js';
+export * from './gpu-program.js';
 export { VfxGpuUpdate } from './gpu-runtime';
 export type {
   VfxGpuEmitterInspectSnapshot,
@@ -144,26 +107,8 @@ export {
   VfxGpuRuntime,
   vfxGpuRuntimePlugin,
 } from './gpu-runtime.js';
-export {
-  type GpuSlotAllocatorSource,
-  type GpuSlotAllocatorSourceError,
-  parseGpuSlotAllocatorSource,
-} from './gpu-slot-allocator-source';
-export type {
-  VfxChannelCounters,
-  VfxChannelInput,
-  VfxChannelPayload,
-  VfxInstanceCommit,
-  VfxInstanceCommitOptions,
-  VfxInstanceError,
-  VfxInstanceOptions,
-  VfxInstanceParent,
-  VfxReplayInput,
-} from './instance.js';
-export {
-  createParticleEffectInstance,
-  ParticleEffectInstance,
-} from './instance.js';
+export * from './gpu-slot-allocator-source';
+export * from './instance.js';
 export type {
   VfxCustomLayout,
   VfxParticleCoreAttribute,
@@ -185,9 +130,4 @@ export {
   requiresExactVfxRecovery,
   type VfxGpuRecoveryError,
 } from './recovery-input-history.js';
-export type { VfxStructuredInputBank } from './structured-input.js';
-export {
-  createVfxStructuredInputBank,
-  isVfxStructuredInputData,
-  VFX_STRUCTURED_INPUT_BYTES_LIMIT,
-} from './structured-input.js';
+export * from './structured-input.js';

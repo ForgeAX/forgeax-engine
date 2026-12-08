@@ -13,17 +13,81 @@ import {
 } from '@forgeax/engine-ecs/projection';
 import { mat4 } from '@forgeax/engine-math';
 import { GlobalTransform } from '@forgeax/engine-scene';
-import { type AudioError, ok, type Result } from '@forgeax/engine-types';
-import {
-  type AcousticEnvironment,
-  type AcousticParameter,
-  type AcousticRoutes,
-  acousticFailure,
-  validateAcousticEnvironment,
-  validateAcousticRoutes,
-} from './acoustic-controls';
-import type { AudioBackend } from './audio-backend';
-import { AudioListener, AudioSource } from './components';
+import { AudioError, err, ok, type Result } from '@forgeax/engine-types';
+import { type AudioBackend, AudioListener, AudioSource } from './audio-backend';
+
+/** An automatic layer over the latest explicit source bus. */
+export interface AcousticRoutes {
+  readonly fallback: number;
+  readonly buses: readonly { readonly bus: string; readonly gain: number }[];
+}
+
+/** Blend an absolute parameter target with its latest explicit value. */
+export interface AcousticParameter {
+  readonly weight: number;
+  readonly value: number;
+}
+
+export interface AcousticEnvironment {
+  readonly bus: string;
+  readonly wet?: AcousticParameter;
+  readonly sends: readonly { readonly target: string; readonly gain: AcousticParameter }[];
+}
+
+export function acousticFailure(reason: string): Result<never, AudioError> {
+  return err(
+    AudioError.fromDetail(
+      'bounded valid acoustic regions and accepted bus/send references',
+      { code: 'control-failed', reason },
+      'repair the saved region shape/transform, use finite native-range gains, reduce capacity, or configure the referenced bus/send before activation',
+    ),
+  );
+}
+
+export function validateAcousticRoutes(routes: AcousticRoutes): Result<void, AudioError> {
+  if (
+    !Number.isFinite(routes.fallback) ||
+    routes.fallback < 0 ||
+    routes.fallback > 1 ||
+    routes.buses.length > 64 ||
+    new Set(routes.buses.map((r) => r.bus)).size !== routes.buses.length ||
+    routes.buses.some(
+      (r) => !r.bus || r.bus.length > 128 || !Number.isFinite(r.gain) || r.gain < 0,
+    ) ||
+    Math.abs(routes.fallback + routes.buses.reduce((sum, r) => sum + r.gain, 0) - 1) > 2e-5
+  )
+    return acousticFailure('route weights must be unique, finite, non-negative and sum to one');
+  return ok(undefined);
+}
+
+const validParam = (p: AcousticParameter, wet: boolean) =>
+  Number.isFinite(p.weight) &&
+  p.weight >= 0 &&
+  p.weight <= 1 + 2e-5 &&
+  Number.isFinite(p.value) &&
+  Number.isFinite(Math.fround(p.value)) &&
+  p.value >= 0 &&
+  (!wet || p.value <= 1);
+
+export function validateAcousticEnvironment(
+  environment: readonly AcousticEnvironment[],
+): Result<void, AudioError> {
+  if (
+    environment.length > 64 ||
+    new Set(environment.map((e) => e.bus)).size !== environment.length ||
+    environment.some(
+      (e) =>
+        !e.bus ||
+        e.bus.length > 128 ||
+        (e.wet && !validParam(e.wet, true)) ||
+        e.sends.length > 32 ||
+        new Set(e.sends.map((s) => s.target)).size !== e.sends.length ||
+        e.sends.some((s) => !s.target || s.target.length > 128 || !validParam(s.gain, false)),
+    )
+  )
+    return acousticFailure('invalid listener wet/send weights, native float range or capacity');
+  return ok(undefined);
+}
 
 /** Ordinary SceneAsset fields; no physics trigger or second asset registry. */
 export const AcousticShapeValue = { box: 0, sphere: 1 } as const;

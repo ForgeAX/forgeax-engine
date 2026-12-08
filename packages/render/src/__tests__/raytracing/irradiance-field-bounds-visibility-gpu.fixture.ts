@@ -7,6 +7,12 @@ export const canonicalRawAdmissionCases = [
   { name: 'unused-origin-subnormal', word: 24, bits: 1, valid: false },
   { name: 'unused-spacing-nan', word: 27, bits: 0x7fc00000, valid: false },
   { name: 'invalid-affine-w', word: 3, bits: 0x3f800000, valid: false },
+  { name: 'invalid-second-column-w', word: 7, bits: 0x3f800000, valid: false },
+  { name: 'invalid-third-column-w', word: 11, bits: 0x3f800000, valid: false },
+  { name: 'invalid-homogeneous-scale', word: 15, bits: 0x40000000, valid: false },
+  { name: 'nonfinite-extent', word: 28, bits: 0x7f800000, valid: false },
+  { name: 'subnormal-error', word: 32, bits: 0x80000001, valid: false },
+  { name: 'invalid-field-mode', word: 35, bits: 0x40400000, valid: false },
   { name: 'legal-affine-negative-zero', word: 3, bits: 0x80000000, valid: true },
 ] as const;
 

@@ -1,8 +1,8 @@
+import { encodeMipmapLevel } from '@forgeax/engine-assets-runtime';
 import { RenderGraphError } from '@forgeax/engine-render-graph';
 import { err, ok } from '@forgeax/engine-types';
 import {
-  addStandardClusterMembershipPass,
-  importStandardClusterBuffers,
+  addStandardClusters,
   standardClusterReadAccesses,
 } from '../pipeline/standard-lighting/graph';
 import type { CubeCaptureGraphState } from '../record/target-capture-graph';
@@ -28,6 +28,7 @@ export function captureViewCamera(camera: CameraSnapshot): CameraSnapshot {
     barrelDistortion: _barrelDistortion,
     lensEffects: _lensEffects,
     lensFlare: _lensFlare,
+    lightShafts: _lightShafts,
     outline: _outline,
     projectedDecals: _projectedDecals,
     ...capture
@@ -77,12 +78,8 @@ export function createCaptureViewPipeline(state: CubeCaptureGraphState): Capture
             },
           }),
         );
-      const buffers = importStandardClusterBuffers(graph, lighting);
+      const buffers = addStandardClusters(graph, lighting);
       if (!buffers.ok) return buffers;
-      if (buffers.value !== null) {
-        const membership = addStandardClusterMembershipPass(graph, lighting, buffers.value);
-        if (!membership.ok) return membership;
-      }
       const shadows = addTypedShadowPasses(graph, topology, {
         projectGpuDrivenShadow: context.projectGpuDrivenShadow,
         staticLayers: context.gpuDrivenShadowDepthLayers,
@@ -109,6 +106,12 @@ export function createCaptureViewPipeline(state: CubeCaptureGraphState): Capture
           accesses: buffers.value === null ? [] : standardClusterReadAccesses(buffers.value),
         },
         { gpuDriven: gpuDriven.value },
+        ({ pass, resources, source, format }) => {
+          const sourceView = resources.textureView(source);
+          if (!sourceView.ok) throw sourceView.error;
+          const encoded = encodeMipmapLevel(work.physical.device, pass, sourceView.value, format);
+          if (!encoded.ok) throw encoded.error;
+        },
       );
       if (!face.ok) return face;
       return ok(undefined);

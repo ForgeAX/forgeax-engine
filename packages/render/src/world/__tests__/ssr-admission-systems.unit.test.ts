@@ -1,10 +1,12 @@
 import type { EntityHandle } from '@forgeax/engine-ecs';
 import { describe, expect, it } from 'vitest';
 import { registeredSystem } from '../../__tests__/registered-system.fixture';
+import { MaterialResource } from '../../material-resource';
 import type { RenderSystemInternals } from '../../record/render-context';
 import type { RenderableSnapshot } from '../../render-system-extract';
-import { MaterialFrame } from '../../scene/material-dispatch';
-import type { SsrDependenciesInspection } from '../../ssr/admission';
+import { defaultMaterialSnapshot } from '../../render-system-extract';
+import { MaterialDispatch, MaterialFrame } from '../../scene/material-dispatch';
+import { describeSsrFallback, type SsrDependenciesInspection } from '../../ssr/admission';
 
 import {
   type PassPlanInput,
@@ -69,6 +71,27 @@ function setup(lighting: 'forward' | 'deferred' | 'none' = 'forward') {
   return { world, view, internals };
 }
 
+const reflecting = {
+  ...camera,
+  screenSpaceReflection: { maxDistance: 40, thickness: 0.35, maxRoughness: 0.45 },
+} as PassPlanInput['ssr']['camera'];
+const terrainShader = 'sha256:1310ed70c9576ad00396f4f0bbe54ce66745af51fb2fa94fa61f37c9562c4822';
+
+/** One renderable per material, with the accepted material frame that carries them. */
+function sceneOf(...materials: Partial<ReturnType<typeof defaultMaterialSnapshot>>[]) {
+  let frame = new MaterialDispatch().materials();
+  const renderables = materials.map((value, index) => {
+    const material = new MaterialResource({ ...defaultMaterialSnapshot(index + 1), ...value });
+    frame = frame.with(material);
+    return {
+      entityKey: 40 + index,
+      material,
+      materials: [material],
+    } as unknown as RenderableSnapshot;
+  });
+  return { renderables, materials: frame };
+}
+
 const stage = (world: ReturnType<typeof createRenderWorld>, view: EntityHandle, p: PassPlanInput) =>
   viewPassPlanQueue(world, view).stage(p);
 
@@ -130,6 +153,110 @@ describe('render-ssr-admission system', () => {
     expect(outcome).toMatchObject({ kind: 'failed', code: 'scene-input-rejected' });
     expect(() => consumeViewSsrAdmission(internals, camera)).toThrow('accepted material frame');
     expect(reflectionFallbackDemandOf(internals)).toBe(false);
+  });
+
+  it('admits Forward reflections with Terrain and a single-layer medium in the view', () => {
+    const { world, view, internals } = setup();
+    stage(
+      world,
+      view,
+      input(
+        { camera: reflecting, sampledTextureLimit: 64 },
+        sceneOf(
+          { surfaceModel: 'standard' },
+          { materialShaderId: terrainShader },
+          { surfaceModel: 'single-layer-medium' },
+        ),
+      ),
+    );
+    expect(world.run(RenderQueue).ok).toBe(true);
+    expect(viewSsrAdmissionOf(world, view)).toMatchObject({
+      kind: 'resolved',
+      admission: { status: 'admitted', lane: 'forward' },
+      // The inline trace reads the opaque depth pyramid in each receiver: no fallback MRT.
+      forwardInline: true,
+      reflectionFallbackDemand: false,
+    });
+    expect(reflectionFallbackDemandOf(internals)).toBe(false);
+  });
+
+  it('keeps Terrain out of the Forward fallback MRT when the reflections are not admitted', () => {
+    const { world, view } = setup();
+    // An orthographic camera is refused; a probe still asks for the fallback lane.
+    stage(
+      world,
+      view,
+      input(
+        {
+          camera: { ...reflecting, projection: 'orthographic' } as PassPlanInput['ssr']['camera'],
+          probeFallbackDemand: true,
+          sampledTextureLimit: 64,
+        },
+        sceneOf({ surfaceModel: 'standard' }, { materialShaderId: terrainShader }),
+      ),
+    );
+    expect(world.run(RenderQueue).ok).toBe(true);
+    expect(viewSsrAdmissionOf(world, view)).toMatchObject({
+      kind: 'resolved',
+      admission: { status: 'fallback-only' },
+      forwardInline: false,
+      reflectionFallbackCandidate: true,
+      reflectionFallbackDemand: false,
+    });
+  });
+
+  it('names the renderable that withholds the separate Forward trace', () => {
+    const { world, view } = setup();
+    const admitted = {
+      requested: true,
+      admission: { status: 'admitted' },
+      reflectionFallback: {},
+    } as unknown as SsrDependenciesInspection;
+    // No compute: the trace is a separate pass that every Forward writer must feed,
+    // which only the canonical Standard program does.
+    stage(
+      world,
+      view,
+      input(
+        {
+          camera: reflecting,
+          dependencies: admitted,
+          capabilities: { ...caps, compute: false },
+          sampledTextureLimit: 64,
+        },
+        sceneOf(
+          { surfaceModel: 'standard', materialShaderId: 'forgeax::default-standard-pbr' },
+          { materialShaderId: terrainShader },
+        ),
+      ),
+    );
+    expect(world.run(RenderQueue).ok).toBe(true);
+    const outcome = viewSsrAdmissionOf(world, view);
+    expect(outcome).toMatchObject({
+      kind: 'resolved',
+      admission: {
+        status: 'fallback-only',
+        failure: {
+          code: 'ssr-unavailable',
+          detail: {
+            reason: 'scene-input-unavailable',
+            actual: {
+              sceneInputs: false,
+              withheld: 'writer-without-reflection-outputs',
+              renderableIndex: 1,
+              entityKey: 41,
+              materialShader: terrainShader,
+            },
+          },
+        },
+      },
+      forwardInline: false,
+      reflectionFallbackDemand: false,
+    });
+    const admission = outcome?.kind === 'resolved' ? outcome.admission : undefined;
+    expect(admission === undefined ? undefined : describeSsrFallback(admission)).toContain(
+      `Withheld by renderable 1 (entity 41), material ${terrainShader}: writer-without-reflection-outputs.`,
+    );
   });
 
   it('leaves the recorded view without admission once the system is removed', () => {

@@ -1,5 +1,4 @@
-import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { defineResource, defineSystem } from '@forgeax/engine-ecs';
+import { defineResource, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import type { RecorderSession } from '@forgeax/engine-profiler';
 import type { CommandBuffer, RhiCommandEncoder } from '@forgeax/engine-rhi';
 import type { RecordedView } from '../assembly/frame-recording';
@@ -14,23 +13,22 @@ import {
   RenderViewRecordSettleOrder,
 } from '../system-order';
 import { sharedFeatureGraphEncoded, sharedFeatureGraphStaged } from './feature-graph-systems';
-import { ViewGraphSeal, type ViewGraphSealState } from './graph-seal-systems';
 import {
   closeFrameEncoder,
   RenderRecordInput,
   type RenderRecordInputState,
   renderFrameEncoder,
 } from './record-systems';
-import { ViewRecorder } from './render-views';
+import { RenderViewInput, ViewRecorder } from './render-views';
 import { publishRenderSubmission, RenderRecord, renderSubmission } from './render-world';
 import { surfaceUi } from './surface-ui';
 import { encodeSurfaceUi, RENDER_SURFACE_UI_ENCODE_SYSTEM } from './surface-ui-systems';
-import { readViewField, requireViewField } from './view-field';
+import { addSimpleSystem, readViewState, requireViewState } from './view-field';
 import { ViewFrame, type ViewFrameState } from './view-frame-systems';
 import { ViewOutputOwnerKey, viewComposition } from './view-output-systems';
+import { ViewRecordAttempt, type ViewRecordAttemptState } from './view-record-attempt';
 import { recordContext } from './view-record-context';
-import { ViewRecordAttempt, type ViewRecordAttemptState } from './view-record-systems';
-import { ownerOf, type ViewSettlementOwner } from './view-settlement';
+import { requireViewOwner, type ViewSettlementOwner } from './view-settlement';
 
 export const RENDER_COMPOSITE_ENCODE_SYSTEM = 'render-composite-encode';
 export const RENDER_FRAME_SUBMIT_SYSTEM = 'render-frame-submit';
@@ -109,7 +107,10 @@ function encodeComposite(
   }
   if (internals.context === null) return false;
   const output = internals.presentationOutput ?? internals.context.getCurrentTexture().unwrap();
-  if (!owner.compositor.encode(encoder, plan.pictures, output)) return false;
+  const display = world.hasResource(RenderViewInput)
+    ? world.getResource(RenderViewInput).opts.displayComposition
+    : undefined;
+  if (!owner.compositor.encode(encoder, plan.pictures, output, undefined, display)) return false;
   recordContext(internals).encodeRenderTargetReadbacks?.(encoder);
   return true;
 }
@@ -283,10 +284,8 @@ type ViewSubmitWork =
 
 /** Admit only this view's prepared barrier or actual encoded product to the shared submit. */
 function selectViewWork(
-  world: World,
   owner: ViewSettlementOwner,
   attempt: ViewRecordAttemptState,
-  seal: ViewGraphSealState | undefined,
   state: FrameSubmitState,
 ): ViewSubmitWork {
   const preparation = attempt.preparation;
@@ -296,17 +295,17 @@ function selectViewWork(
   }
   if (preparation?.kind === 'rejected' || preparation === undefined) return { kind: 'rejected' };
   if (preparation.kind === 'held') return { kind: 'held' };
-  if (preparation.kind === 'pending' || seal?.encoding?.kind === 'pending')
+  if (preparation.kind === 'pending' || attempt.encoding?.kind === 'pending')
     return { kind: 'ready', work: pendingViewWork(owner, attempt) };
-  if (seal?.frame === renderSubmission(world).frame && seal.encoding?.kind === 'encoded') {
-    const encoded = seal.encoding.value;
+  if (attempt.encoding?.kind === 'encoded') {
+    const encoded = attempt.encoding.value;
     return {
       kind: 'ready',
       work: encoded.kind === 'capture' ? encoded.work : encoded.encoded.work,
     };
   }
-  if (seal?.encoding?.kind === 'failed') state.failures.push(seal.encoding.cause);
-  else if (seal?.outcome?.kind === 'failed') state.failures.push(seal.outcome.error);
+  if (attempt.encoding?.kind === 'failed') state.failures.push(attempt.encoding.cause);
+  else if (attempt.outcome?.kind === 'failed') state.failures.push(attempt.outcome.error);
   return { kind: 'rejected' };
 }
 
@@ -330,17 +329,15 @@ export function encodeFramePresentation(
 function hasEncodedSurfaceView(world: World, primary: EntityHandle | undefined): boolean {
   const frame = renderSubmission(world).frame;
   const encodedDisplay = (entity: EntityHandle): boolean => {
-    const slot = readViewField(world, entity, ViewGraphSeal, 'state');
-    if (slot === undefined) return false;
-    const seal = world.resolveUniqueRef<ViewGraphSealState>(slot).unwrap();
+    const attempt = readViewState<ViewRecordAttemptState>(world, entity, ViewRecordAttempt);
     return (
-      seal.frame === frame &&
-      seal.encoding?.kind === 'encoded' &&
-      seal.encoding.value.kind === 'display'
+      attempt?.frame === frame &&
+      attempt.encoding?.kind === 'encoded' &&
+      attempt.encoding.value.kind === 'display'
     );
   };
   // Primary display recording is absent from the composed recorder list.
-  // Seals use Render World frame identity, not UI/public observation identity.
+  // Attempts use Render World frame identity, not UI/public observation identity.
   if (!viewComposition(world).active && primary !== undefined && encodedDisplay(primary))
     return true;
   for (const view of viewComposition(world).recorded) {
@@ -363,132 +360,95 @@ function frameOutputsReady(
 }
 
 export function registerFrameSubmitSystems(world: World): void {
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  const compositeToken = addSimpleSystem(world, RenderRecord, {
     name: RENDER_COMPOSITE_ENCODE_SYSTEM,
     after: [RenderViewGraphEncodeOrder],
-    queries: [{ read: [ViewGraphSeal] }],
-    fn: (world, [rows]) => {
-      const state = frameSubmitOutcome(world);
-      if (!world.hasResource(RenderRecordInput)) return;
-      const input = world.getResource(RenderRecordInput);
+    queries: [{ read: [ViewRecordAttempt] }],
+    fn: (w, [rows]) => {
+      const state = frameSubmitOutcome(w);
+      if (!w.hasResource(RenderRecordInput)) return;
+      const input = w.getResource(RenderRecordInput);
       if (input.composite !== true) return;
-      const frame = renderSubmission(world).frame;
+      const frame = renderSubmission(w).frame;
       for (const row of rows) {
-        const seal = world
-          .resolveUniqueRef<ViewGraphSealState>(
-            requireViewField(world, row.entity, ViewGraphSeal, 'state'),
-          )
-          .unwrap();
-        if (seal.frame === frame && seal.encoding?.kind === 'pending') {
+        const attempt = readViewState<ViewRecordAttemptState>(w, row.entity, ViewRecordAttempt);
+        if (attempt?.frame === frame && attempt.encoding?.kind === 'pending') {
           state.composite = 'pending';
           return;
         }
       }
-      const encoder = renderFrameEncoder(world);
+      const encoder = renderFrameEncoder(w);
       if (encoder.kind !== 'open') {
         state.composite = 'rejected';
         return;
       }
       try {
-        state.composite = encodeComposite(world, input, encoder.encoder) ? 'encoded' : 'rejected';
+        state.composite = encodeComposite(w, input, encoder.encoder) ? 'encoded' : 'rejected';
       } catch (cause) {
         state.composite = 'rejected';
         state.failures.push(cause);
       }
     },
   });
-  world.addSystem(RenderRecord, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    commands: 'none',
+  const uiToken = addSimpleSystem(world, RenderRecord, {
     name: RENDER_SURFACE_UI_ENCODE_SYSTEM,
-    after: [systemToken1],
-    queries: [],
-    fn: (world) => {
-      if (!world.hasResource(RenderRecordInput)) return;
-      const input = world.getResource(RenderRecordInput);
-      const encoder = renderFrameEncoder(world);
+    ...(compositeToken ? { after: [compositeToken] } : {}),
+    fn: (w) => {
+      if (!w.hasResource(RenderRecordInput)) return;
+      const input = w.getResource(RenderRecordInput);
+      const encoder = renderFrameEncoder(w);
       if (encoder.kind !== 'open') return;
-      const state = frameSubmitOutcome(world);
+      const state = frameSubmitOutcome(w);
       if (state.composite === 'pending') return;
       try {
         const sceneOutputEncoded =
           state.composite === 'encoded' ||
-          (renderSubmission(world).open &&
-            hasEncodedSurfaceView(world, input.rendererInternals?.viewEntity));
-        encodeFramePresentation(world, input, encoder.encoder, sceneOutputEncoded);
+          (renderSubmission(w).open &&
+            hasEncodedSurfaceView(w, input.rendererInternals?.viewEntity));
+        encodeFramePresentation(w, input, encoder.encoder, sceneOutputEncoded);
       } catch (cause) {
         state.failures.push(cause);
       }
     },
   });
-  world.addSystem(RenderRecord, systemToken2).unwrap();
-  const systemToken3 = defineSystem({
-    sets: [RenderFrameSubmitOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderRecord, {
+    set: RenderFrameSubmitOrder,
     name: RENDER_FRAME_SUBMIT_SYSTEM,
-    after: [systemToken2],
-    queries: [{ read: [ViewRecordAttempt, ViewFrame, ViewRecorder], optional: [ViewGraphSeal] }],
-    fn: (world, [rows]) => {
-      if (!world.hasResource(RenderRecordInput)) return;
-      const input = world.getResource(RenderRecordInput);
-      // Bare graph fixtures do not stage a renderer submission. They own their explicit harness.
+    ...(uiToken ? { after: [uiToken] } : {}),
+    queries: [{ read: [ViewRecordAttempt, ViewFrame, ViewRecorder] }],
+    fn: (w, [rows]) => {
+      if (!w.hasResource(RenderRecordInput)) return;
+      const input = w.getResource(RenderRecordInput);
       if (input.rendererInternals === undefined) return;
-      const state = frameSubmitOutcome(world);
-      if (!frameOutputsReady(world, input, state)) return;
-      // Presentation-only frames do not open a scene frame. Retained view attempts
-      // belong to the previous scene frame and cannot participate in this submit.
-      if (!renderSubmission(world).open) {
-        submitEncodedFrame(world, input, [], state);
+      const state = frameSubmitOutcome(w);
+      if (!frameOutputsReady(w, input, state)) return;
+      if (!renderSubmission(w).open) {
+        submitEncodedFrame(w, input, [], state);
         return;
       }
       const works: RecordedView[] = [];
-      const frame = renderSubmission(world).frame;
-
+      const frame = renderSubmission(w).frame;
       for (const row of rows) {
         const entity = row.entity;
-
-        const attempt = world
-          .resolveUniqueRef<ViewRecordAttemptState>(
-            requireViewField(world, entity, ViewRecordAttempt, 'state'),
-          )
-          .unwrap();
-        const staged = world
-          .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-          .unwrap();
+        const attempt = requireViewState<ViewRecordAttemptState>(w, entity, ViewRecordAttempt);
+        const staged = requireViewState<ViewFrameState>(w, entity, ViewFrame);
         if (staged.frame !== frame) continue;
         if (attempt.frame !== frame) return;
-        const slot = readViewField(world, entity, ViewGraphSeal, 'state');
-        const seal =
-          slot === undefined
-            ? undefined
-            : world.resolveUniqueRef<ViewGraphSealState>(slot).unwrap();
-        const selected = selectViewWork(
-          world,
-          ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
-          attempt,
-          seal,
-          state,
-        );
+        const selected = selectViewWork(requireViewOwner(w, entity), attempt, state);
         if (selected.kind === 'rejected') return;
         if (selected.kind === 'ready') works.push(selected.work);
       }
-      submitEncodedFrame(world, input, works, state);
+      submitEncodedFrame(w, input, works, state);
     },
   });
-  world.addSystem(RenderRecord, systemToken3).unwrap();
-  const systemToken4 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderRecord, {
     name: 'render-frame-submit-report',
     after: [RenderViewRecordSettleOrder],
-    queries: [],
-    fn: (world) => {
-      if (!world.hasResource(RenderRecordInput)) return;
-      const input = world.getResource(RenderRecordInput);
-      const encoder = renderFrameEncoder(world);
-      // Per-view settlement discarded candidate outputs before any error observer inspects them.
-      if (encoder.kind === 'failed') input.rendererInternals?.errorRegistry.fire(encoder.error);
+    fn: (w) => {
+      if (!w.hasResource(RenderRecordInput)) return;
+      const encoder = renderFrameEncoder(w);
+      if (encoder.kind === 'failed')
+        w.getResource(RenderRecordInput).rendererInternals?.errorRegistry.fire(encoder.error);
     },
   });
-  world.addSystem(RenderRecord, systemToken4).unwrap();
 }

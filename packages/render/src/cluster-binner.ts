@@ -535,9 +535,7 @@ function encodeLightSphere(
 ): number {
   const radius = viewSpaceBinningSphere(position, range, view, centre, scale);
   if (!Number.isFinite(radius)) return PRODUCER_FLAG_UNBOUNDED;
-  words[at + 8] = entry(centre, 0);
-  words[at + 9] = entry(centre, 1);
-  words[at + 10] = entry(centre, 2);
+  words.set(centre, at + 8);
   words[at + 11] = radius;
   return 0;
 }
@@ -992,87 +990,54 @@ function projectSphereAabb(
   viewScaleY: number,
   viewScaleZ: number,
 ): ClusterAabb {
-  const cx = center[0] ?? 0;
-  const cy = center[1] ?? 0;
-  const cz = center[2] ?? 0;
-
-  const v00 = view[0] ?? 0;
-  const v01 = view[1] ?? 0;
-  const v02 = view[2] ?? 0;
-  const v10 = view[4] ?? 0;
-  const v11 = view[5] ?? 0;
-  const v12 = view[6] ?? 0;
-  const v20 = view[8] ?? 0;
-  const v21 = view[9] ?? 0;
-  const v22 = view[10] ?? 0;
-  const v30 = view[12] ?? 0;
-  const v31 = view[13] ?? 0;
-  const v32 = view[14] ?? 0;
-
-  const vx = v00 * cx + v10 * cy + v20 * cz + v30;
-  const vy = v01 * cx + v11 * cy + v21 * cz + v31;
-  const vz = v02 * cx + v12 * cy + v22 * cz + v32;
-
-  const rx = radius * viewScaleX;
-  const ry = radius * viewScaleY;
-  const rz = radius * viewScaleZ;
-
-  const vMinX = vx - rx;
-  const vMaxX = vx + rx;
-  const vMinY = vy - ry;
-  const vMaxY = vy + ry;
-  // View-space camera looks down -Z, so view_z < 0 in front of camera. The
-  // sphere's view-space z-extent is [vMinZ, vMaxZ] with vMinZ <= vMaxZ in raw
-  // sign-order; vMinZ is the FARTHEST (most negative) edge, vMaxZ is the
-  // NEAREST edge (could be positive if the sphere crosses the near plane).
-  //
-  // M4.5-followup: previously we did `minViewZ = max(vMinZ, -1e-5)` which
-  // collapses the FAR edge of every visible light to view_z ~= 0, which the
-  // log-z slice mapping then bins as slice 0. Result: every light only ever
-  // wrote into slice 0/0/0 .. {gx-1}/{gy-1}/0 -- floor pixels at view_z=-3..-9
-  // (slice 13..17) found 0 lights and rendered black. The clamp must guard
-  // the NEAR edge (vMaxZ) instead so projectToNdc never receives a positive
-  // or zero view_z, while letting the far edge flow through to its real
-  // log-z slice.
-  const vMinZ = vz - rz;
-  const vMaxZ = vz + rz;
-
-  const minViewZ = vMinZ;
-  const maxViewZ = Math.min(vMaxZ, -1e-5);
+  const cx = entry(center, 0),
+    cy = entry(center, 1),
+    cz = entry(center, 2);
+  const vx = rotatedLane(view, cx, cy, cz, 0) + entry(view, 12);
+  const vy = rotatedLane(view, cx, cy, cz, 1) + entry(view, 13);
+  const vz = rotatedLane(view, cx, cy, cz, 2) + entry(view, 14);
+  const rx = radius * viewScaleX,
+    ry = radius * viewScaleY,
+    rz = radius * viewScaleZ;
+  const vMinX = vx - rx,
+    vMaxX = vx + rx,
+    vMinY = vy - ry,
+    vMaxY = vy + ry;
+  // View-space camera looks down -Z, so view_z < 0 in front of camera. Guard the
+  // NEAR edge (vz + rz) so projection never receives a positive/zero view_z, while
+  // letting the far edge (vz - rz) flow through to its real log-z slice.
+  const minViewZ = vz - rz;
+  const maxViewZ = Math.min(vz + rz, -1e-5);
 
   // If even the near edge of the sphere is behind the camera, the light
   // contributes nothing. Caller (calculateSphereClusterBounds) returns
   // min > max which the bin loop treats as cull.
   if (minViewZ > maxViewZ) {
-    result.min[0] = 1;
-    result.min[1] = 1;
-    result.min[2] = -1e-5;
-    result.max[0] = -1;
-    result.max[1] = -1;
-    result.max[2] = -1e-5;
+    result.min[0] = result.min[1] = 1;
+    result.max[0] = result.max[1] = -1;
+    result.min[2] = result.max[2] = -1e-5;
     return result;
   }
 
-  let ndcMinX = Infinity;
-  let ndcMaxX = -Infinity;
-  let ndcMinY = Infinity;
-  let ndcMaxY = -Infinity;
-
-  const p00 = proj[0] ?? 0;
-  const p10 = proj[4] ?? 0;
-  const p20 = proj[8] ?? 0;
-  const p30 = proj[12] ?? 0;
-  const p01 = proj[1] ?? 0;
-  const p11 = proj[5] ?? 0;
-  const p21 = proj[9] ?? 0;
-  const p31 = proj[13] ?? 0;
-  const p23 = proj[11] ?? 0;
+  let ndcMinX = Infinity,
+    ndcMaxX = -Infinity,
+    ndcMinY = Infinity,
+    ndcMaxY = -Infinity;
+  const p00 = entry(proj, 0),
+    p10 = entry(proj, 4),
+    p20 = entry(proj, 8),
+    p30 = entry(proj, 12);
+  const p01 = entry(proj, 1),
+    p11 = entry(proj, 5),
+    p21 = entry(proj, 9),
+    p31 = entry(proj, 13);
+  const p23 = entry(proj, 11);
 
   // In the engine's perspective matrices clip.w depends only on view-space z.
   // The XY extrema of each z face are therefore the interval of one linear
   // form, avoiding eight corner projections and their temporary tuples.
   const perspectiveWOnlyZ =
-    (proj[3] ?? 0) === 0 && (proj[7] ?? 0) === 0 && (proj[15] ?? 0) === 0 && Math.abs(p23) >= 1e-5;
+    entry(proj, 3) === 0 && entry(proj, 7) === 0 && entry(proj, 15) === 0 && Math.abs(p23) >= 1e-5;
 
   if (perspectiveWOnlyZ) {
     const xExtent = Math.abs(p00) * rx + Math.abs(p10) * ry;
@@ -1085,10 +1050,10 @@ function projectSphereAabb(
       const invW = 1 / (p23 * zTest);
       const xCenter = xCenterXY + p20 * zTest + p30;
       const yCenter = yCenterXY + p21 * zTest + p31;
-      const x0 = (xCenter - xExtent) * invW;
-      const x1 = (xCenter + xExtent) * invW;
-      const y0 = (yCenter - yExtent) * invW;
-      const y1 = (yCenter + yExtent) * invW;
+      const x0 = (xCenter - xExtent) * invW,
+        x1 = (xCenter + xExtent) * invW;
+      const y0 = (yCenter - yExtent) * invW,
+        y1 = (yCenter + yExtent) * invW;
       ndcMinX = Math.min(ndcMinX, x0, x1);
       ndcMaxX = Math.max(ndcMaxX, x0, x1);
       ndcMinY = Math.min(ndcMinY, y0, y1);
@@ -1097,9 +1062,9 @@ function projectSphereAabb(
   } else {
     let minW = Infinity,
       maxW = -Infinity;
-    const p03 = proj[3] ?? 0,
-      p13 = proj[7] ?? 0,
-      p33 = proj[15] ?? 0;
+    const p03 = entry(proj, 3),
+      p13 = entry(proj, 7),
+      p33 = entry(proj, 15);
     for (let face = 0; face < 2; face++) {
       const z = face === 0 ? minViewZ : maxViewZ;
       if (z > 0) continue;
@@ -1127,21 +1092,11 @@ function projectSphereAabb(
     }
   }
 
-  ndcMinX = Math.max(ndcMinX, -1);
-  ndcMinY = Math.max(ndcMinY, -1);
-  ndcMaxX = Math.min(ndcMaxX, 1);
-  ndcMaxY = Math.min(ndcMaxY, 1);
-
-  // M4.5-followup: aabb.min/max[2] now carries VIEW-SPACE z (negative), not
-  // projected-NDC z. calculateSphereClusterBounds + ndcPositionToCluster +
-  // viewZToZSlice all want view_z to do the log-z slice mapping; passing the
-  // projected NDC z (>= 0) collapsed every light to slice 0 so cube/floor
-  // fragments outside that slice received zero light.
-  result.min[0] = ndcMinX;
-  result.min[1] = ndcMinY;
+  result.min[0] = Math.max(ndcMinX, -1);
+  result.min[1] = Math.max(ndcMinY, -1);
   result.min[2] = minViewZ;
-  result.max[0] = ndcMaxX;
-  result.max[1] = ndcMaxY;
+  result.max[0] = Math.min(ndcMaxX, 1);
+  result.max[1] = Math.min(ndcMaxY, 1);
   result.max[2] = maxViewZ;
   return result;
 }
@@ -1422,6 +1377,24 @@ export function writeClusterMembershipFromGrid(
 type ClusterLights = ReadonlyArray<{ readonly position: Vec3; readonly range: number }>;
 type ClusterGridSize = { readonly x: number; readonly y: number; readonly z: number };
 
+function writeLightBox(
+  out: Int32Array,
+  at: number,
+  x0: number,
+  y0: number,
+  z0: number,
+  x1: number,
+  y1: number,
+  z1: number,
+): void {
+  out[at] = x0;
+  out[at + 1] = y0;
+  out[at + 2] = z0;
+  out[at + 3] = x1;
+  out[at + 4] = y1;
+  out[at + 5] = z1;
+}
+
 /** Project the current ordered light prefix. Each light writes exactly six grid coordinates. */
 export function projectClusterLightBounds(
   lights: ClusterLights,
@@ -1452,23 +1425,13 @@ export function projectClusterLightBounds(
     // A no-cutoff source illuminates every visible cluster, including
     // when the light itself is outside the camera frustum.
     if (light.range === Number.POSITIVE_INFINITY) {
-      lightBounds[boundsOffset] = 0;
-      lightBounds[boundsOffset + 1] = 0;
-      lightBounds[boundsOffset + 2] = 0;
-      lightBounds[boundsOffset + 3] = gridX - 1;
-      lightBounds[boundsOffset + 4] = gridY - 1;
-      lightBounds[boundsOffset + 5] = gridZ - 1;
+      writeLightBox(lightBounds, boundsOffset, 0, 0, 0, gridX - 1, gridY - 1, gridZ - 1);
       continue;
     }
-    const radius = light.range;
-
-    if (radius <= 0) {
-      continue;
-    }
-
+    if (light.range <= 0) continue;
     const aabb = projectSphereAabb(
       light.position,
-      radius,
+      light.range,
       view,
       proj,
       scratch.aabbOutput,
@@ -1476,7 +1439,6 @@ export function projectClusterLightBounds(
       scaleY,
       scaleZ,
     );
-
     const bounds = writeSphereCells(
       aabb,
       gridX,
@@ -1487,16 +1449,18 @@ export function projectClusterLightBounds(
       logFarOverNear,
       scratch.boundsOutput,
     );
-    if (bounds.min.x > bounds.max.x || bounds.min.y > bounds.max.y || bounds.min.z > bounds.max.z) {
+    if (bounds.min.x > bounds.max.x || bounds.min.y > bounds.max.y || bounds.min.z > bounds.max.z)
       continue;
-    }
-
-    lightBounds[boundsOffset] = bounds.min.x;
-    lightBounds[boundsOffset + 1] = bounds.min.y;
-    lightBounds[boundsOffset + 2] = bounds.min.z;
-    lightBounds[boundsOffset + 3] = bounds.max.x;
-    lightBounds[boundsOffset + 4] = bounds.max.y;
-    lightBounds[boundsOffset + 5] = bounds.max.z;
+    writeLightBox(
+      lightBounds,
+      boundsOffset,
+      bounds.min.x,
+      bounds.min.y,
+      bounds.min.z,
+      bounds.max.x,
+      bounds.max.y,
+      bounds.max.z,
+    );
   }
 }
 
@@ -1594,31 +1558,23 @@ function binProjected(
       const diffRow = diffX * diffY;
       clusterDeltas.fill(0, 0, diffRow * (gridZ + 1));
 
-      const addDifference = (x: number, y: number, z: number, delta: number): void => {
-        const index = z * diffRow + y * diffX + x;
-        clusterDeltas[index] = (clusterDeltas[index] ?? 0) + delta;
+      const addRow = (base: number, minX: number, endX: number, sign: number): void => {
+        clusterDeltas[base + minX] = (clusterDeltas[base + minX] ?? 0) + sign;
+        clusterDeltas[base + endX] = (clusterDeltas[base + endX] ?? 0) - sign;
       };
-
       for (let lightIdx = 0; lightIdx < lightCount; lightIdx++) {
-        const boundsOffset = lightIdx * 6;
-        if ((lightBounds[boundsOffset] ?? -1) < 0) continue;
-        const minX = lightBounds[boundsOffset] ?? 0;
-        const minY = lightBounds[boundsOffset + 1] ?? 0;
-        const minZ = lightBounds[boundsOffset + 2] ?? 0;
-        const maxX = lightBounds[boundsOffset + 3] ?? -1;
-        const maxY = lightBounds[boundsOffset + 4] ?? -1;
-        const maxZ = lightBounds[boundsOffset + 5] ?? -1;
-        const endX = maxX + 1;
-        const endY = maxY + 1;
-        const endZ = maxZ + 1;
-        addDifference(minX, minY, minZ, 1);
-        addDifference(endX, minY, minZ, -1);
-        addDifference(minX, endY, minZ, -1);
-        addDifference(minX, minY, endZ, -1);
-        addDifference(endX, endY, minZ, 1);
-        addDifference(endX, minY, endZ, 1);
-        addDifference(minX, endY, endZ, 1);
-        addDifference(endX, endY, endZ, -1);
+        const at = lightIdx * 6;
+        const minX = lightBounds[at] ?? -1;
+        if (minX < 0) continue;
+        const y0 = (lightBounds[at + 1] ?? 0) * diffX,
+          z0 = (lightBounds[at + 2] ?? 0) * diffRow;
+        const endX = (lightBounds[at + 3] ?? -1) + 1;
+        const y1 = ((lightBounds[at + 4] ?? -1) + 1) * diffX;
+        const z1 = ((lightBounds[at + 5] ?? -1) + 1) * diffRow;
+        addRow(z0 + y0, minX, endX, 1);
+        addRow(z0 + y1, minX, endX, -1);
+        addRow(z1 + y0, minX, endX, -1);
+        addRow(z1 + y1, minX, endX, 1);
       }
       // Sum raw X differences along this row. The previous Y and Z faces
       // already contain their full prefix; subtract their intersection once.

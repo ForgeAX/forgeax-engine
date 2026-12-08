@@ -6,7 +6,6 @@ const source = (name: string) => readFileSync(new URL(`../${name}.wgsl`, import.
 describe('Standard ambient occlusion consumer contract', () => {
   it.each([
     'default-standard-pbr',
-    'default-standard-pbr-skin',
     'standard-surface',
   ])('%s consumes the shared projected AO', (name) => {
     const code = source(name).replace(/\/\/[^\n]*/g, '');

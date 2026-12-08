@@ -165,8 +165,9 @@ class RecordingNullQueue extends RhiNullQueue {
       data instanceof ArrayBuffer
         ? new Uint8Array(data)
         : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    const start = dataOffset ?? 0;
-    const end = size === undefined ? source.byteLength : start + size;
+    const elementBytes = 'BYTES_PER_ELEMENT' in data ? Number(data.BYTES_PER_ELEMENT) : 1;
+    const start = (dataOffset ?? 0) * elementBytes;
+    const end = size === undefined ? source.byteLength : start + size * elementBytes;
     this.writes.push({ buffer, offset: bufferOffset, bytes: source.slice(start, end) });
     return super.writeBuffer(buffer, bufferOffset, data, dataOffset, size);
   }
@@ -1016,7 +1017,7 @@ describe('volumetric fog budget and recovery contract', () => {
     expect(compositeDescriptors?.length).toBeGreaterThan(0);
     expect(
       compositeDescriptors?.every(
-        (descriptor) => descriptor.fragment?.targets[0]?.format === 'rgba16float',
+        (descriptor) => descriptor.fragment?.targets[0]?.format === 'rg11b10ufloat',
       ),
     ).toBe(true);
     expect(

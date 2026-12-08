@@ -94,37 +94,36 @@ export interface StandardSceneDataMissingContributor {
   readonly omittedProgramCandidateCount: number;
 }
 
-export type StandardSceneSurfaceAdmission =
-  | {
-      readonly identity: string;
-      readonly viewIdentity: string;
-      readonly generation: number;
-      readonly deviceGeneration: number;
-      readonly lane: SceneDataLane;
-      readonly renderPath: 'forward' | 'deferred';
-      readonly status: 'available';
-      /** Full contributor proof, independent of diagnostic row retention. */
-      readonly deferredGBufferEmpty?: boolean;
-      readonly producer: StandardSceneSurfaceProducer;
-      readonly missingContributorIds: readonly [];
-    }
-  | {
-      readonly identity: string;
-      readonly viewIdentity: string;
-      readonly generation: number;
-      readonly deviceGeneration: number;
-      readonly lane: SceneDataLane;
-      readonly renderPath: 'forward' | 'deferred' | undefined;
-      readonly status: 'unavailable';
-      readonly deferredGBufferEmpty?: boolean;
-      readonly reason: 'producer-missing' | 'coverage-incomplete';
-      /** Stock Deferred AO precedes valid Forward-only opaque writers. This
-       * does not certify full-scene normal/depth coverage for feature consumers. */
-      readonly deferredAoCompatible?: boolean;
-      readonly missingContributorIds: readonly string[];
-      readonly missingContributors: readonly StandardSceneDataMissingContributor[];
-      readonly omittedMissingContributorCount: number;
-    };
+interface StandardSceneSurfaceAdmissionBase {
+  readonly identity: string;
+  readonly viewIdentity: string;
+  readonly generation: number;
+  readonly deviceGeneration: number;
+  readonly lane: SceneDataLane;
+  /** Full contributor proof, independent of diagnostic row retention. */
+  readonly deferredGBufferEmpty?: boolean;
+}
+
+export type StandardSceneSurfaceAdmission = StandardSceneSurfaceAdmissionBase &
+  (
+    | {
+        readonly renderPath: 'forward' | 'deferred';
+        readonly status: 'available';
+        readonly producer: StandardSceneSurfaceProducer;
+        readonly missingContributorIds: readonly [];
+      }
+    | {
+        readonly renderPath: 'forward' | 'deferred' | undefined;
+        readonly status: 'unavailable';
+        readonly reason: 'producer-missing' | 'coverage-incomplete';
+        /** Stock Deferred AO precedes valid Forward-only opaque writers. This
+         * does not certify full-scene normal/depth coverage for feature consumers. */
+        readonly deferredAoCompatible?: boolean;
+        readonly missingContributorIds: readonly string[];
+        readonly missingContributors: readonly StandardSceneDataMissingContributor[];
+        readonly omittedMissingContributorCount: number;
+      }
+  );
 
 export interface SceneDataTargetOwnerIdentity {
   readonly featureIdentity: string;
@@ -137,28 +136,11 @@ export interface SceneDataTargetOwnerIdentity {
 }
 
 export interface SceneDataSurfaceBinding {
-  readonly schema:
-    | typeof SCENE_DATA_TEMPORAL_V1_SCHEMA
-    | typeof SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_SCHEMA
-    | typeof SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_SCHEMA
-    | typeof SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA;
+  readonly schema: SceneDataSchemaId;
   readonly owners: readonly SceneDataTargetOwnerIdentity[];
 }
 
-export interface SceneDataTemporalV1Descriptor {
-  readonly schema: typeof SCENE_DATA_TEMPORAL_V1_SCHEMA;
-  readonly format: 'rgba16float';
-  readonly sampleCount: 1;
-  readonly extent: 'render-resolution';
-  readonly clearValue: readonly [0, 0, -1, 1];
-  readonly channels: Readonly<{
-    readonly motionUv: 'rg';
-    readonly viewDepth: 'b-log2-1-plus-depth';
-    readonly reactive: 'a';
-  }>;
-}
-
-export const SCENE_DATA_TEMPORAL_V1_DESCRIPTOR: SceneDataTemporalV1Descriptor = Object.freeze({
+export const SCENE_DATA_TEMPORAL_V1_DESCRIPTOR = Object.freeze({
   schema: SCENE_DATA_TEMPORAL_V1_SCHEMA,
   format: 'rgba16float',
   sampleCount: 1,
@@ -168,30 +150,22 @@ export const SCENE_DATA_TEMPORAL_V1_DESCRIPTOR: SceneDataTemporalV1Descriptor = 
     motionUv: 'rg',
     viewDepth: 'b-log2-1-plus-depth',
     reactive: 'a',
-  }),
-});
+  } as const),
+} as const);
+export type SceneDataTemporalV1Descriptor = typeof SCENE_DATA_TEMPORAL_V1_DESCRIPTOR;
 
 /** Current-view Standard surface normal retained for AO and material consumers. */
-export interface SceneDataStandardSurfaceNormalV1Descriptor {
-  readonly schema: typeof SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_SCHEMA;
-  readonly format: 'r32uint';
-  readonly sampleCount: 1;
-  readonly extent: 'render-resolution';
-  readonly space: 'world';
-  readonly encoding: 'octahedral-normal-x12-y12-roughness-u8';
-  readonly coverage: 'opaque-alpha-mask';
-}
-
-export const SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_DESCRIPTOR: SceneDataStandardSurfaceNormalV1Descriptor =
-  Object.freeze({
-    schema: SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_SCHEMA,
-    format: 'r32uint',
-    sampleCount: 1,
-    extent: 'render-resolution',
-    space: 'world',
-    encoding: 'octahedral-normal-x12-y12-roughness-u8',
-    coverage: 'opaque-alpha-mask',
-  });
+export const SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_DESCRIPTOR = Object.freeze({
+  schema: SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_SCHEMA,
+  format: 'r32uint',
+  sampleCount: 1,
+  extent: 'render-resolution',
+  space: 'world',
+  encoding: 'octahedral-normal-x12-y12-roughness-u8',
+  coverage: 'opaque-alpha-mask',
+} as const);
+export type SceneDataStandardSurfaceNormalV1Descriptor =
+  typeof SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_DESCRIPTOR;
 
 /** Complete Deferred normal/roughness/AO with explicit GBuffer coverage. */
 export const SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_DESCRIPTOR = Object.freeze({
@@ -208,28 +182,18 @@ export type SceneDataStandardGBufferNormalV2Descriptor =
   typeof SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_DESCRIPTOR;
 
 /** Current-view Standard device depth paired with the surface-normal schema. */
-export interface SceneDataStandardSurfaceDepthV1Descriptor {
-  readonly schema: typeof SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA;
-  readonly format: 'depth32float-stencil8';
-  readonly sampleCount: 1;
-  readonly extent: 'render-resolution';
-  readonly space: 'camera-device-depth';
-  readonly encoding: 'rhi-zero-to-one';
-  readonly reconstruction: 'current-camera-inverse-projection';
-  readonly coverage: 'opaque-alpha-mask';
-}
-
-export const SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR: SceneDataStandardSurfaceDepthV1Descriptor =
-  Object.freeze({
-    schema: SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA,
-    format: 'depth32float-stencil8',
-    sampleCount: 1,
-    extent: 'render-resolution',
-    space: 'camera-device-depth',
-    encoding: 'rhi-zero-to-one',
-    reconstruction: 'current-camera-inverse-projection',
-    coverage: 'opaque-alpha-mask',
-  });
+export const SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR = Object.freeze({
+  schema: SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA,
+  format: 'depth32float-stencil8',
+  sampleCount: 1,
+  extent: 'render-resolution',
+  space: 'camera-device-depth',
+  encoding: 'rhi-zero-to-one',
+  reconstruction: 'current-camera-inverse-projection',
+  coverage: 'opaque-alpha-mask',
+} as const);
+export type SceneDataStandardSurfaceDepthV1Descriptor =
+  typeof SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR;
 
 interface SceneDataTargetBase<Schema extends SceneDataSchemaId> {
   readonly kind: 'scene-data';
@@ -240,46 +204,27 @@ interface SceneDataTargetBase<Schema extends SceneDataSchemaId> {
   readonly __sceneDataTarget: unique symbol;
 }
 
+type DescriptorTargetFields<D> = Omit<
+  D,
+  'schema' | 'sampleCount' | 'extent' | 'clearValue' | 'channels'
+>;
+
+interface SceneDataDescriptorMap {
+  readonly [SCENE_DATA_TEMPORAL_V1_SCHEMA]: SceneDataTemporalV1Descriptor;
+  readonly [SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_SCHEMA]: SceneDataStandardGBufferNormalV2Descriptor;
+  readonly [SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_SCHEMA]: SceneDataStandardSurfaceNormalV1Descriptor;
+  readonly [SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA]: SceneDataStandardSurfaceDepthV1Descriptor;
+}
+
 /** Opaque, sampled-read-only semantic data token. */
 export type SceneDataTarget<Schema extends SceneDataSchemaId = SceneDataSchemaId> =
-  Schema extends typeof SCENE_DATA_TEMPORAL_V1_SCHEMA
-    ? SceneDataTargetBase<Schema> & { readonly format: 'rgba16float' }
-    : Schema extends typeof SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_SCHEMA
-      ? SceneDataTargetBase<Schema> & {
-          readonly format: 'rg32uint';
-          readonly space: SceneDataStandardGBufferNormalV2Descriptor['space'];
-          readonly encoding: SceneDataStandardGBufferNormalV2Descriptor['encoding'];
-          readonly coverage: SceneDataStandardGBufferNormalV2Descriptor['coverage'];
-          readonly validity: SceneDataStandardGBufferNormalV2Descriptor['validity'];
-        }
-      : Schema extends typeof SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_SCHEMA
-        ? SceneDataTargetBase<Schema> & {
-            readonly format: 'r32uint';
-            readonly space: SceneDataStandardSurfaceNormalV1Descriptor['space'];
-            readonly encoding: SceneDataStandardSurfaceNormalV1Descriptor['encoding'];
-            readonly coverage: SceneDataStandardSurfaceNormalV1Descriptor['coverage'];
-          }
-        : Schema extends typeof SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA
-          ? SceneDataTargetBase<Schema> & {
-              readonly format: 'depth32float-stencil8';
-              readonly space: SceneDataStandardSurfaceDepthV1Descriptor['space'];
-              readonly encoding: SceneDataStandardSurfaceDepthV1Descriptor['encoding'];
-              readonly reconstruction: SceneDataStandardSurfaceDepthV1Descriptor['reconstruction'];
-              readonly coverage: SceneDataStandardSurfaceDepthV1Descriptor['coverage'];
-            }
-          : never;
+  Schema extends SceneDataSchemaId
+    ? SceneDataTargetBase<Schema> & DescriptorTargetFields<SceneDataDescriptorMap[Schema]>
+    : never;
 
 const targetOwners = new WeakMap<object, SceneDataCatalogIdentity>();
 
-export interface SceneDataCatalogIdentity {
-  readonly featureIdentity: string;
-  readonly viewIdentity: string;
-  readonly planIdentity: string;
-  readonly generation: number;
-  readonly deviceGeneration: number;
-  readonly surfaceAdmissionIdentity?: string;
-  readonly surfaceAdmissionRevision?: number;
-}
+export type SceneDataCatalogIdentity = SceneDataTargetOwnerIdentity;
 
 export function registerSceneDataTarget(
   target: SceneDataTarget,
@@ -306,92 +251,70 @@ export function sceneDataTokenMismatch(
   owner: SceneDataCatalogIdentity,
   target: Partial<SceneDataTarget> | undefined,
 ): RenderFeaturePreparedStateMismatchError {
-  const detail =
-    reason === 'generation-mismatch'
-      ? {
-          featureIdentity: owner.featureIdentity,
-          order: -1,
-          stage: 'contribute' as const,
-          operation,
-          resourceKind: 'attachment' as const,
-          reason,
-          expectedGeneration: owner.generation,
-          actualGeneration: targetOwners.get(target as object)?.generation ?? -1,
-          recovery: 'renderer-recover' as const,
-        }
-      : reason === 'device-generation-mismatch'
-        ? {
-            featureIdentity: owner.featureIdentity,
-            order: -1,
-            stage: 'contribute' as const,
-            operation,
-            resourceKind: 'attachment' as const,
-            reason,
-            expectedGeneration: owner.deviceGeneration,
-            actualGeneration: targetOwners.get(target as object)?.deviceGeneration ?? -1,
-            recovery: 'renderer-recover' as const,
-          }
-        : reason === 'foreign-feature'
-          ? {
-              featureIdentity: owner.featureIdentity,
-              order: -1,
-              stage: 'contribute' as const,
-              operation,
-              resourceKind: 'attachment' as const,
-              reason,
-              expectedFeatureIdentity: owner.featureIdentity,
-              actualFeatureIdentity:
-                targetOwners.get(target as object)?.featureIdentity ?? 'unknown',
-              recovery: 'next-frame' as const,
-            }
-          : reason === 'foreign-view'
-            ? {
-                featureIdentity: owner.featureIdentity,
-                order: -1,
-                stage: 'contribute' as const,
-                operation,
-                resourceKind: 'attachment' as const,
-                reason,
-                expectedViewIdentity: owner.viewIdentity,
-                actualViewIdentity: targetOwners.get(target as object)?.viewIdentity ?? 'unknown',
-                recovery: 'next-frame' as const,
-              }
-            : reason === 'foreign-kind'
-              ? {
-                  featureIdentity: owner.featureIdentity,
-                  order: -1,
-                  stage: 'contribute' as const,
-                  operation,
-                  resourceKind: 'attachment' as const,
-                  reason,
-                  expectedKind: 'attachment' as const,
-                  actualKind: 'pipeline' as const,
-                  recovery: 'next-frame' as const,
-                }
-              : {
-                  featureIdentity: owner.featureIdentity,
-                  order: -1,
-                  stage: 'contribute' as const,
-                  operation,
-                  resourceKind: 'attachment' as const,
-                  reason,
-                  expectedLayout: 'sampled-read-temporal-v1',
-                  actualLayout: target?.access ?? 'unknown',
-                  recovery: 'next-frame' as const,
-                };
-  return new RenderFeaturePreparedStateMismatchError(detail);
+  const base = {
+    featureIdentity: owner.featureIdentity,
+    order: -1,
+    stage: 'contribute' as const,
+    operation,
+    resourceKind: 'attachment' as const,
+  };
+  const actual = targetOwners.get(target as object);
+  const details = {
+    'generation-mismatch': {
+      expectedGeneration: owner.generation,
+      actualGeneration: actual?.generation ?? -1,
+      recovery: 'renderer-recover' as const,
+    },
+    'device-generation-mismatch': {
+      expectedGeneration: owner.deviceGeneration,
+      actualGeneration: actual?.deviceGeneration ?? -1,
+      recovery: 'renderer-recover' as const,
+    },
+    'foreign-feature': {
+      expectedFeatureIdentity: owner.featureIdentity,
+      actualFeatureIdentity: actual?.featureIdentity ?? 'unknown',
+      recovery: 'next-frame' as const,
+    },
+    'foreign-view': {
+      expectedViewIdentity: owner.viewIdentity,
+      actualViewIdentity: actual?.viewIdentity ?? 'unknown',
+      recovery: 'next-frame' as const,
+    },
+    'foreign-kind': {
+      expectedKind: 'attachment' as const,
+      actualKind: 'pipeline' as const,
+      recovery: 'next-frame' as const,
+    },
+    'layout-mismatch': {
+      expectedLayout: 'sampled-read-temporal-v1',
+      actualLayout: target?.access ?? 'unknown',
+      recovery: 'next-frame' as const,
+    },
+  }[reason];
+  return new RenderFeaturePreparedStateMismatchError({
+    ...base,
+    reason,
+    ...details,
+  } as ConstructorParameters<typeof RenderFeaturePreparedStateMismatchError>[0]);
 }
 
-function hasSceneDataEncoding(
-  candidate: Record<string, unknown>,
-  descriptor: { readonly format: string; readonly space: string; readonly encoding: string },
-): boolean {
-  return (
-    candidate.format === descriptor.format &&
-    candidate.space === descriptor.space &&
-    candidate.encoding === descriptor.encoding
-  );
-}
+const SCENE_DATA_SCHEMA_FIELDS: Readonly<
+  Record<SceneDataSchemaId, readonly [Readonly<Record<string, unknown>>, readonly string[]]>
+> = {
+  [SCENE_DATA_TEMPORAL_V1_SCHEMA]: [SCENE_DATA_TEMPORAL_V1_DESCRIPTOR, ['format']],
+  [SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_SCHEMA]: [
+    SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_DESCRIPTOR,
+    ['format', 'space', 'encoding', 'coverage', 'validity'],
+  ],
+  [SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_SCHEMA]: [
+    SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_DESCRIPTOR,
+    ['format', 'space', 'encoding', 'coverage'],
+  ],
+  [SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA]: [
+    SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR,
+    ['format', 'space', 'encoding', 'reconstruction', 'coverage'],
+  ],
+};
 
 export function isSceneDataTarget(value: unknown): value is SceneDataTarget {
   if (value === null || typeof value !== 'object') return false;
@@ -404,28 +327,6 @@ export function isSceneDataTarget(value: unknown): value is SceneDataTarget {
     !targetOwners.has(value)
   )
     return false;
-  switch (candidate.schema) {
-    case SCENE_DATA_TEMPORAL_V1_SCHEMA:
-      return candidate.format === 'rgba16float';
-    case SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_SCHEMA:
-      return (
-        hasSceneDataEncoding(candidate, SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_DESCRIPTOR) &&
-        candidate.coverage === SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_DESCRIPTOR.coverage &&
-        candidate.validity === SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_DESCRIPTOR.validity
-      );
-    case SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_SCHEMA:
-      return (
-        hasSceneDataEncoding(candidate, SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_DESCRIPTOR) &&
-        candidate.coverage === SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_DESCRIPTOR.coverage
-      );
-    case SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA:
-      return (
-        hasSceneDataEncoding(candidate, SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR) &&
-        candidate.reconstruction ===
-          SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR.reconstruction &&
-        candidate.coverage === SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR.coverage
-      );
-    default:
-      return false;
-  }
+  const spec = SCENE_DATA_SCHEMA_FIELDS[candidate.schema as SceneDataSchemaId];
+  return spec?.[1].every((field) => candidate[field] === spec[0][field]) ?? false;
 }

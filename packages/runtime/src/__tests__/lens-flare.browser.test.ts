@@ -53,7 +53,7 @@ it.each([
           canvas.width = width;
           canvas.height = height;
         },
-        { backend, ...(webgl2 ? { replayCanvas, portable: true } : {}) },
+        { backend, ...(webgl2 ? { replayCanvas } : {}) },
       );
     } finally {
       renderValue(await renderer.dispose());

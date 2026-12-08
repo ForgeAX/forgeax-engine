@@ -14,8 +14,8 @@ composition, components, assets or camera settings select it.
 | Frame loop, input (keyboard, mouse, gamepad, pointer lock, action mapping), plugins, pause/resume | App host, `InputSnapshot`, Cordis plugins, `forge.json` roots | `forgeax-engine-app` |
 | Entities, components, queries, Update / FixedUpdate, game states | ECS world, schedules, deferred commands, `StateToken` | `forgeax-engine-ecs`, `forgeax-engine-state` |
 | Camera, sun and lights, shadows, sky, fog, HDR, tone mapping, bloom, AO, SSR, AA (MSAA/FXAA/SMAA/TAA), depth of field, motion blur, decals, reflections | Standard render pipeline, camera and light components, `Atmosphere` / `SkyboxBackground`, `Fog`, post effects on the camera entity | `forgeax-engine-render-pipeline` |
-| Programmable volumetric clouds, wind-driven cloud shadows, sky and horizon blending | `VolumetricCloudLayer`, cooked `cloud-material` and `cloud-material-instance` | [Render Pipeline → Volumetric clouds](../forgeax-engine-render-pipeline/SKILL.md#volumetric-clouds) |
-| Lakes with waves, surface queries, floating bodies | Water bodies and zones (`test-experimental`, explicit opt-in) | [Water](../forgeax-engine-render-pipeline/SKILL.md#water) |
+| Programmable volumetric clouds, wind-driven cloud shadows, sky and horizon blending | `VolumetricCloudLayer`, cooked `cloud-material` and `cloud-material-instance` | Mount or tune a cloud layer: [Render Pipeline](../forgeax-engine-render-pipeline/SKILL.md#volumetric-clouds). Make a new texture set: [Cloud Authoring](../forgeax-engine-cloud-authoring/SKILL.md) |
+| Lakes, rivers, oceans, waves, foam, underwater, surface queries, buoyancy, fluid, caustics, GPU WaterMesh | Water bodies, zones, Single-Layer Water material family, and water simulation (`test-experimental`, explicit opt-in) | [`forgeax-engine-water`](../forgeax-engine-water/SKILL.md) |
 | Materials, textures, custom surface shaders | `Materials.standard / unlit / lambert`, `surfaceModule` WGSL, shader variants | `forgeax-engine-material`, `forgeax-engine-shader` |
 | Primitive and procedural meshes, extrude / sweep / revolve, editable hard-surface parts | `createBoxGeometry` and siblings, `createMeshBuilder`, `createExtrusionGeometry`, modeling kernel | `forgeax-engine-modeling` |
 | glTF / FBX / textures / audio / fonts, GUID loading, packs | Importers, `*.pack.ts`, `AssetRegistry`, scene instantiation | `forgeax-engine-assets` |
@@ -24,7 +24,8 @@ composition, components, assets or camera settings select it.
 | Paths and navigation | Graph/grid navigation, static NavMesh, path following | `forgeax-engine-navigation` |
 | Particles, sparks, fire, smoke, trails, ribbons, beams | CPU `Points`/`Lines` fields; GPU VFX (burst, billboard, mesh, ribbon, trail, beam) | `forgeax-engine-vfx` |
 | BGM, SFX, 3D spatial audio, buses | `AudioSource`, `AudioListener`, host Web Audio backend | `forgeax-engine-audio` |
-| Sprites, tilemaps, world-space text, video texture, UI | Sprite / Tilemap / MSDF Text / UiAsset | `forgeax-engine-app`, `forgeax-engine-assets` |
+| HUD, menus, modals, settings panels, UI assets, offline localization | `UiAsset`, `mountUi`, `UI_AUTHORING_PROFILE`, `inspectUi` | `forgeax-engine-ui` |
+| Sprites, tilemaps, world-space text, video texture | Sprite / Tilemap / MSDF Text / Video | `forgeax-engine-app`, `forgeax-engine-assets` |
 | Debug lines and shapes, picking | Immediate-mode Debug Draw, screen-to-entity and triangle picking | `forgeax-engine-debug-draw` |
 | Black frame, wrong pixels, GPU problems | RHI frame tape, replay, per-draw inspect | `forgeax-engine-debug`, `forgeax-engine-rhi-debug` |
 | Build, look-dev, play-test, release | `forgeax project build / check / play`, `dev look`, scripted playthrough | `forgeax-engine-cli` |

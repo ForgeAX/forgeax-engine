@@ -1,5 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { type ModelingError, modelingError } from '../errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { invalidArgument, type ModelingError } from '../errors';
 
 /** ISO 286 clearance fits, hole basis: locating, sliding, precision running, loose running. */
 export type FitClass = 'H7/h6' | 'H7/g6' | 'H8/f7' | 'H11/c11';
@@ -34,18 +34,12 @@ const G = [-2, -4, -5, -6, -7, -9, -9, -10, -10, -12, -12, -14, -14, -14] as con
 export function isoFit(d: number, fit: FitClass): Result<IsoFit, ModelingError> {
   const mm = d * 1000;
   if (!Number.isFinite(mm) || mm < 1 || mm > 180) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a nominal diameter within the ISO 286 table, 0.001 to 0.18 m',
-        { d },
-      ),
-    );
+    return invalidArgument('a nominal diameter within the ISO 286 table, 0.001 to 0.18 m', { d });
   }
   if (!FIT_CLASSES.includes(fit)) {
-    return err(
-      modelingError('model-invalid-argument', `a fit class ${FIT_CLASSES.join(' | ')}`, { fit }),
-    );
+    return invalidArgument(`a fit class ${FIT_CLASSES.join(' | ')}`, {
+      fit,
+    });
   }
   const step = STEPS.findIndex((upper) => mm <= upper);
   const at = (row: readonly number[]) => (row[step] as number) / 1e6;

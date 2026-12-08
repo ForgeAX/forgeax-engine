@@ -200,6 +200,68 @@ export type WaterBodyGeometrySnapshot = Readonly<{
   collisionDescriptor: WaterBodyCollisionDescriptorV1 | WaterBodyCollisionDescriptorV2 | null;
 }>;
 
+// Water authoring and runtime admission use the same field/kind pairs. Load the
+// layout only when a Water consumer asks for it.
+function createWaterBodyReferenceLayout() {
+  const surface = ['surfaceMaterialGuid', 'material'] as const;
+  const zone = ['zoneGuid', 'water-zone'] as const;
+  const waves = ['waveSetGuid', 'water-wave-set'] as const;
+  const override = ['customMeshOverrideGuid', 'mesh'] as const;
+  const collision = ['collision.meshGuid', 'mesh'] as const;
+  const segments = ['riverSegmentMeshGuids', 'mesh'] as const;
+  const cookedMeshFields = [
+    'visibleMeshGuid',
+    'waterInfoMeshGuid',
+    'dilatedWaterInfoMeshGuid',
+    'brushShapeMeshGuid',
+    'collisionMeshGuid',
+  ] as const;
+  const meshOutputs = cookedMeshFields.map((field) => [field, 'mesh'] as const);
+  const materialSlots = (
+    [
+      'riverToLakeTransitionMaterialGuid',
+      'riverToOceanTransitionMaterialGuid',
+      'waterInfoMaterialGuid',
+      'lodMaterialGuid',
+      'underwaterPostProcessMaterialGuid',
+    ] as const
+  ).map((field) => [field, 'material'] as const);
+  const registry = [
+    surface,
+    zone,
+    waves,
+    override,
+    collision,
+    ...meshOutputs,
+    segments,
+    ...materialSlots,
+  ] as const;
+  const scene = [
+    surface,
+    segments,
+    override,
+    collision,
+    ...meshOutputs,
+    ...materialSlots,
+    zone,
+    waves,
+  ] as const;
+  for (const pair of registry) Object.freeze(pair);
+  return Object.freeze({
+    registry: Object.freeze(registry),
+    authored: Object.freeze([surface, zone, waves, override, collision, ...materialSlots] as const),
+    scene: Object.freeze(scene),
+    cookedMeshFields: Object.freeze(cookedMeshFields),
+    materialSlots: Object.freeze(materialSlots),
+  });
+}
+
+let bodyReferenceLayout: ReturnType<typeof createWaterBodyReferenceLayout> | undefined;
+export function waterBodyReferenceLayout(): ReturnType<typeof createWaterBodyReferenceLayout> {
+  bodyReferenceLayout ??= createWaterBodyReferenceLayout();
+  return bodyReferenceLayout;
+}
+
 /** Cooked output references and authoritative geometry facts owned by Pack. */
 export type WaterBodyAsset = WaterBodySource & {
   /** Pack-published mesh outputs, one for each authored River spline segment. */
@@ -374,12 +436,7 @@ export type WaterBrushIslandActor = {
   readonly fullName: string;
   readonly sourceKey: string;
   readonly heightOffsetM: number;
-  readonly spline: {
-    readonly closed: boolean;
-    readonly points: readonly WaterSplineSourcePoint[];
-    readonly metadataDefaults?: WaterSplineMetadataDefaults;
-    readonly interpolationVersion?: WaterSplineInterpolationVersion;
-  };
+  readonly spline: WaterBodySource['spline'];
   readonly rules: WaterBrushActorRules;
 };
 /** Legacy source-key actor accepted only by the v0 migration path. */
@@ -568,6 +625,7 @@ export type WaterVisualNormalDetailFftConfig = Readonly<{
   readonly domainLengthM: number;
   readonly normalDomainSizeM: number;
   readonly gravityMPerSec2: number;
+  /** Spectral amplitude in m squared; the source kernel's cm convention is internal. */
   readonly phillipsAmplitude: number;
   readonly windAngleDegrees: number;
   readonly windSpeedMPerSec: number;
@@ -740,27 +798,15 @@ type WaterAdvancedSimulationBase = {
   readonly materialGuids: readonly string[];
   readonly textureGuids: readonly string[];
 };
-type WaterSpectrumOceanConfig = Readonly<{
-  readonly algorithm: 'ocean-spectrum-fft/2';
-  readonly windAngleDegrees: number;
-  readonly windSpeedMPerSec: number;
-  readonly noiseTextureGuid: string;
-  readonly fftResolution: number;
-  readonly domainLengthM: number;
-  readonly normalDomainSizeM: number;
-  readonly gravityMPerSec2: number;
-  /** Spectral amplitude in m squared; the source kernel's cm convention is internal. */
-  readonly phillipsAmplitude: number;
-  readonly windAlignment: number;
-  readonly timeScale: number;
-  readonly slosh: number;
-  readonly chopHack: number;
-  readonly twiddle: 'positive';
-  readonly normalization: 'none';
-  readonly normalRtFormat: WaterAdvancedTextureFormat;
-  /** Flat centered grid producer only; the source vertex graph has no FFT height input. */
-  readonly gridMesh: { readonly extentM: WaterVec2 } | null;
-}>;
+type WaterSpectrumOceanConfig = WaterVisualNormalDetailFftConfig &
+  Readonly<{
+    readonly algorithm: 'ocean-spectrum-fft/2';
+    readonly chopHack: number;
+    readonly twiddle: 'positive';
+    readonly normalization: 'none';
+    /** Flat centered grid producer only; the source vertex graph has no FFT height input. */
+    readonly gridMesh: { readonly extentM: WaterVec2 } | null;
+  }>;
 /** Version 1 supports mode-projected residual waves and standalone spectral FFT. */
 export type WaterAdvancedSimulationV1Source = WaterAdvancedSimulationBase &
   Readonly<{

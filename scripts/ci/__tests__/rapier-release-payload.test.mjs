@@ -22,15 +22,15 @@ import {
   packRapierPayload,
   rapierAssetName,
 } from '../rapier-release-payload.mjs';
+import { nativeActionSteps } from './native-action.fixture.mjs';
 
 test('Rapier verifies local/release bytes before optional cache and preserves source fallback', () => {
-  const steps = parse(readFileSync('.github/actions/prepare-rapier-wasm/action.yml', 'utf8')).runs
-    .steps;
+  const steps = nativeActionSteps('rapier-wasm');
   const current = steps.findIndex((step) => step.id === 'current');
   const cache = steps.findIndex((step) => step.id === 'payload-cache');
   const verify = steps.findIndex((step) => step.id === 'payload');
   assert.ok(current >= 0 && current < cache && cache < verify);
-  assert.equal(steps[cache].if, "steps.current.outputs.ready != 'true'");
+  assert.ok(steps.findIndex((step) => step.id === 'fallback') < cache);
   // biome-ignore lint/suspicious/noTemplateCurlyInString: Assert the literal Actions token expression.
   assert.equal(steps[current].env.GITHUB_TOKEN, '${{ github.token }}');
   assert.match(steps[current].run, /--hydrate/);

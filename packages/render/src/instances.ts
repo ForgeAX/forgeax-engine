@@ -177,12 +177,12 @@ export function instancePreviousPairing(
 
 /** Resident facts of one instance GPU buffer (or chunk of it). */
 export interface InstanceResidentUpload {
-  readonly uploadedRevision?: number;
+  readonly uploadedRevision?: number | undefined;
   /**
    * Collection rows whose resident previous matrix may differ from the current
    * one; `undefined` when unknown. Lanes without previous matrices keep `[]`.
    */
-  readonly uploadedMotionRows?: readonly InstanceDirtyRange[];
+  readonly uploadedMotionRows?: readonly InstanceDirtyRange[] | undefined;
 }
 
 export interface InstanceUploadPlan {
@@ -195,14 +195,38 @@ export interface InstanceUploadPlan {
 function clipRanges(
   ranges: readonly { readonly start: number; readonly end: number }[],
   window: InstanceDirtyRange,
+  origin = 0,
 ): InstanceDirtyRange[] {
   const clipped: InstanceDirtyRange[] = [];
   for (const range of ranges) {
     const start = Math.max(window.start, range.start);
     const end = Math.min(window.end, range.end);
-    if (end > start) clipped.push({ start, end });
+    if (end > start) clipped.push({ start: start - origin, end: end - origin });
   }
   return clipped;
+}
+
+function canNarrowInstanceUpload(
+  revision: number | undefined,
+  resident: InstanceResidentUpload,
+  pairing: InstancePreviousPairing | 'no-previous-lane',
+  first: InstanceDirtyRange | undefined,
+  window: InstanceDirtyRange,
+): boolean {
+  // A dirty range covering the physical window subsumes its previous motion rows.
+  if (
+    window.end > window.start &&
+    first !== undefined &&
+    first.start <= window.start &&
+    first.end >= window.end
+  )
+    return false;
+  return (
+    revision !== undefined &&
+    resident.uploadedRevision === revision - 1 &&
+    pairing !== 'unpaired' &&
+    (pairing === 'no-previous-lane' || resident.uploadedMotionRows !== undefined)
+  );
 }
 
 /**
@@ -240,21 +264,16 @@ export function planInstanceUpload(input: {
     resident.uploadedMotionRows !== undefined
   ) {
     return {
-      ranges: clipRanges(resident.uploadedMotionRows, window).map(({ start, end }) => ({
-        start: start - window.start,
-        end: end - window.start,
-      })),
+      ranges: clipRanges(resident.uploadedMotionRows, window, window.start),
       motionRows,
     };
   }
-  const incremental =
-    !activeIsNew &&
-    dirty !== undefined &&
-    current.revision !== undefined &&
-    resident.uploadedRevision === current.revision - 1 &&
-    pairing !== 'unpaired' &&
-    (!previousLane || resident.uploadedMotionRows !== undefined);
-  if (!incremental) return { ranges: [{ start: 0, end: window.end - window.start }], motionRows };
+  if (
+    activeIsNew ||
+    dirty === undefined ||
+    !canNarrowInstanceUpload(current.revision, resident, pairing, dirty[0], window)
+  )
+    return { ranges: [{ start: 0, end: window.end - window.start }], motionRows };
   const rows = clipRanges(
     [...dirty, ...(previousLane ? (resident.uploadedMotionRows ?? []) : [])],
     window,
@@ -290,6 +309,12 @@ interface Residency
   extends Omit<InstanceCollectionInspection, keyof InstanceCollectionInfo | 'owner'> {
   readonly frameNumber: number;
 }
+type InstanceSnapshotRef = {
+  readonly collectionId?: InstanceCollectionId;
+  readonly revision?: number;
+  readonly transforms: Float32Array;
+  readonly generations?: Uint32Array;
+};
 
 /** Rebuildable renderer projection. All authoring and entity lifetime belong to World. */
 export class InstanceProjectionStore {
@@ -457,16 +482,7 @@ export class InstanceProjectionStore {
   }
 
   /** Called only after the owning RenderScene accepts its prepared changes. */
-  accept(
-    world: object,
-    entity: number,
-    snapshot: {
-      readonly collectionId?: InstanceCollectionId;
-      readonly revision?: number;
-      readonly transforms: Float32Array;
-      readonly generations?: Uint32Array;
-    },
-  ): void {
+  accept(world: object, entity: number, snapshot: InstanceSnapshotRef): void {
     const { collectionId, revision, transforms, generations } = snapshot;
     if (collectionId === undefined || revision === undefined || generations === undefined) return;
     let entities = this.identities.get(world);
@@ -536,16 +552,7 @@ export class InstanceProjectionStore {
     return { ...this.work };
   }
 
-  release(
-    world: object,
-    entity: number,
-    expected?: {
-      readonly collectionId?: InstanceCollectionId;
-      readonly revision?: number;
-      readonly transforms: Float32Array;
-      readonly generations?: Uint32Array;
-    },
-  ): void {
+  release(world: object, entity: number, expected?: InstanceSnapshotRef): void {
     const entities = this.identities.get(world);
     const id = entities?.get(entity);
     if (id === undefined) return;
@@ -566,16 +573,7 @@ export class InstanceProjectionStore {
     this.residency.delete(id);
   }
   /** Cancel only the exact detached producer result, including before its first accept. */
-  discardProjection(
-    world: object,
-    entity: number,
-    expected: {
-      readonly collectionId?: InstanceCollectionId;
-      readonly revision?: number;
-      readonly transforms: Float32Array;
-      readonly generations?: Uint32Array;
-    },
-  ): void {
+  discardProjection(world: object, entity: number, expected: InstanceSnapshotRef): void {
     const id = expected.collectionId;
     if (id === undefined) return;
     const candidate = this.candidates.get(id);
@@ -659,23 +657,33 @@ export class InstanceProjectionStore {
     });
   }
   _inspections(frameNumber: number): readonly InstanceCollectionInspection[] {
-    return [...this.records.values()].map((record) => {
+    const inspections: InstanceCollectionInspection[] = [];
+    for (const record of this.records.values()) {
       const resident = this.residency.get(record.collectionId);
       const current = resident?.frameNumber === frameNumber;
-      return {
-        collectionId: record.collectionId,
-        count: record.count,
-        revision: record.revision,
-        residentGeneration: resident?.residentGeneration,
-        lane: resident?.lane ?? 'unresident',
-        uploadRanges: current ? resident.uploadRanges.map((range) => ({ ...range })) : [],
-        uploadedBytes: current ? resident.uploadedBytes : 0,
-        requestedBytes: resident?.requestedBytes ?? record.transforms.byteLength,
-        supportedBytes: resident?.supportedBytes,
-        backend: resident?.backend ?? 'unknown',
-        owner: 'renderer.instances',
-        error: resident?.error,
-      };
-    });
+      const error = resident?.error;
+      inspections.push(
+        Object.freeze({
+          collectionId: record.collectionId,
+          count: record.count,
+          revision: record.revision,
+          residentGeneration: resident?.residentGeneration,
+          lane: resident?.lane ?? 'unresident',
+          uploadRanges: Object.freeze(
+            current ? resident.uploadRanges.map((range) => Object.freeze({ ...range })) : [],
+          ),
+          uploadedBytes: current ? resident.uploadedBytes : 0,
+          requestedBytes: resident?.requestedBytes ?? record.transforms.byteLength,
+          supportedBytes: resident?.supportedBytes,
+          backend: resident?.backend ?? 'unknown',
+          owner: 'renderer.instances',
+          error:
+            error === undefined
+              ? undefined
+              : Object.freeze({ ...error, detail: Object.freeze({ ...error.detail }) }),
+        }),
+      );
+    }
+    return Object.freeze(inspections);
   }
 }

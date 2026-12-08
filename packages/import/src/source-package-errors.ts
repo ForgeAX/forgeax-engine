@@ -1,5 +1,11 @@
 import type { DdcBrowserError, DdcCommitResult } from '@forgeax/engine-ddc';
-import { IMPORT_ERROR_HINTS, type ImportError } from '@forgeax/engine-types';
+import {
+  type ErrorFields,
+  hasErrorGuidance,
+  IMPORT_ERROR_HINTS,
+  type ImportError,
+} from '@forgeax/engine-types';
+import { errorMessage, isRecord } from './pack-value.js';
 
 const SOURCE_PACKAGE_ERROR_POLICY = {
   'source-package-meta-invalid': {
@@ -56,12 +62,8 @@ export interface SourcePackageErrorDetail extends SourcePackageErrorContext {
   readonly ddcCommitResult?: Exclude<DdcCommitResult['result'], 'current'>;
 }
 
-export interface SourcePackageError {
-  readonly code: SourcePackageErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: SourcePackageErrorDetail;
-}
+export interface SourcePackageError
+  extends ErrorFields<SourcePackageErrorCode, SourcePackageErrorDetail> {}
 
 export function sourcePackageError(
   code: SourcePackageErrorCode,
@@ -80,153 +82,82 @@ export function sourcePackageError(
 }
 
 function unknownReason(error: unknown): string {
-  if (error !== null && typeof error === 'object') {
-    const value = error as Record<string, unknown>;
-    if (typeof value.code === 'string') {
-      const detail = value.detail;
-      const reason =
-        detail !== null && typeof detail === 'object' && 'reason' in detail
-          ? (detail as { readonly reason?: unknown }).reason
-          : undefined;
-      const diagnostic =
-        detail !== null && typeof detail === 'object' && 'diagnostic' in detail
-          ? (detail as { readonly diagnostic?: unknown }).diagnostic
-          : undefined;
-      return `${value.code}: ${
-        typeof diagnostic === 'string'
-          ? diagnostic
-          : typeof reason === 'string'
-            ? reason
-            : String(value.expected ?? 'producer failure')
-      }`;
-    }
+  if (isRecord(error) && typeof error.code === 'string') {
+    const detail = isRecord(error.detail) ? error.detail : undefined;
+    const msg =
+      typeof detail?.diagnostic === 'string'
+        ? detail.diagnostic
+        : typeof detail?.reason === 'string'
+          ? detail.reason
+          : String(error.expected ?? 'producer failure');
+    return `${error.code}: ${msg}`;
   }
-  return error instanceof Error ? error.message : String(error);
+  return errorMessage(error);
 }
 
-function importFailureCode(error: ImportError): SourcePackageErrorCode {
-  switch (error.code) {
-    case 'importer-not-registered':
-      return 'source-package-importer-missing';
-    case 'import-produced-no-assets':
-    case 'guid-mismatch':
-    case 'source-validation-failed':
-      return 'source-package-guid-closure-mismatch';
-    case 'source-read-failed':
-    case 'import-internal-error':
-    case 'mesh-material-slot-topology-change':
-    case 'mesh-lod-contract-invalid':
-    case 'mesh-lod-topology-change':
-    case 'mesh-lod-authority-conflict':
-    case 'unknown-source-key':
-    case 'duplicate-source-key':
-    case 'invalid-source-overrides':
-    case 'invalid-source-override-payload':
-      return 'source-package-conversion-failed';
-  }
-}
+const CLOSURE_IMPORT_CODES = new Set([
+  'import-produced-no-assets',
+  'guid-mismatch',
+  'source-validation-failed',
+]);
 
-function findNormalizableCause(error: unknown, seen = new Set<unknown>()): unknown {
-  if (error === null || typeof error !== 'object' || seen.has(error)) return undefined;
-  seen.add(error);
-  if (isSourcePackageError(error) || isScriptablePackFailure(error) || isImportError(error)) {
-    return error;
+function findPackageCause(error: unknown, includeScriptable: boolean, seen: Set<unknown>): unknown {
+  while (error !== null && typeof error === 'object' && !seen.has(error)) {
+    seen.add(error);
+    if (
+      isSourcePackageError(error) ||
+      (includeScriptable && isScriptablePackFailure(error)) ||
+      isImportError(error)
+    )
+      return error;
+    error = (error as { readonly cause?: unknown }).cause;
   }
-  const cause = (error as { readonly cause?: unknown }).cause;
-  return cause === undefined ? undefined : findNormalizableCause(cause, seen);
+  return undefined;
 }
 
 /** Return whether an error chain contains a source-package/import contract error. */
 export function containsSourcePackageError(error: unknown, seen = new Set<unknown>()): boolean {
-  if (error === null || typeof error !== 'object' || seen.has(error)) return false;
-  seen.add(error);
-  if (isSourcePackageError(error) || isImportError(error)) return true;
-  const cause = (error as { readonly cause?: unknown }).cause;
-  return cause !== undefined && containsSourcePackageError(cause, seen);
+  return findPackageCause(error, false, seen) !== undefined;
 }
 
 export function normalizeSourcePackageError(
-  error: unknown,
+  cause: unknown,
   context: SourcePackageErrorContext,
 ): SourcePackageError {
-  const cause = findNormalizableCause(error);
-  if (cause !== undefined && cause !== error) return normalizeSourcePackageError(cause, context);
+  const error = findPackageCause(cause, true, new Set()) ?? cause;
   if (isSourcePackageError(error)) return error;
-  if (isScriptablePackFailure(error)) {
-    return sourcePackageError('source-package-conversion-failed', context, {
-      stage: 'conversion',
-      reason: unknownReason(error),
-    });
-  }
   if (isImportError(error)) {
-    const code = importFailureCode(error);
-    const detail: Omit<SourcePackageErrorDetail, keyof SourcePackageErrorContext> = {
+    const code: SourcePackageErrorCode =
+      error.code === 'importer-not-registered'
+        ? 'source-package-importer-missing'
+        : CLOSURE_IMPORT_CODES.has(error.code)
+          ? 'source-package-guid-closure-mismatch'
+          : 'source-package-conversion-failed';
+    return sourcePackageError(code, context, {
       stage: code === 'source-package-importer-missing' ? 'importer' : 'conversion',
       reason: unknownReason(error),
       ...(code === 'source-package-importer-missing' && 'registeredImporters' in error.detail
         ? { registeredImporters: error.detail.registeredImporters }
         : {}),
-    };
-    return sourcePackageError(code, context, detail);
+    });
   }
-  return sourcePackageError(contextErrorStage(error), context, {
-    stage: 'conversion',
-    reason: unknownReason(error),
-  });
-}
-
-function isSourcePackageError(error: unknown): error is SourcePackageError {
-  return (
-    error !== null &&
-    typeof error === 'object' &&
-    'code' in error &&
-    typeof error.code === 'string' &&
-    Object.hasOwn(SOURCE_PACKAGE_ERROR_POLICY, error.code) &&
-    'expected' in error &&
-    typeof error.expected === 'string' &&
-    'hint' in error &&
-    typeof error.hint === 'string' &&
-    'detail' in error &&
-    error.detail !== null &&
-    typeof error.detail === 'object'
+  return sourcePackageError(
+    !isScriptablePackFailure(error) && error instanceof SyntaxError
+      ? 'source-package-meta-invalid'
+      : 'source-package-conversion-failed',
+    context,
+    { stage: 'conversion', reason: unknownReason(error) },
   );
 }
 
-function contextErrorStage(error: unknown): SourcePackageErrorCode {
-  return error instanceof SyntaxError
-    ? 'source-package-meta-invalid'
-    : 'source-package-conversion-failed';
-}
+const isSourcePackageError = (error: unknown): error is SourcePackageError =>
+  hasErrorGuidance(error) &&
+  Object.hasOwn(SOURCE_PACKAGE_ERROR_POLICY, error.code) &&
+  'detail' in error &&
+  isRecord(error.detail);
 
-function isImportError(error: unknown): error is ImportError {
-  return (
-    error !== null &&
-    typeof error === 'object' &&
-    'code' in error &&
-    typeof error.code === 'string' &&
-    Object.hasOwn(IMPORT_ERROR_HINTS, error.code) &&
-    'expected' in error &&
-    'hint' in error &&
-    'detail' in error
-  );
-}
+const isImportError = (error: unknown): error is ImportError =>
+  hasErrorGuidance(error) && Object.hasOwn(IMPORT_ERROR_HINTS, error.code) && 'detail' in error;
 
-function isScriptablePackFailure(error: unknown): error is {
-  readonly code: string;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: unknown;
-} {
-  return (
-    error !== null &&
-    typeof error === 'object' &&
-    'code' in error &&
-    typeof error.code === 'string' &&
-    error.code.startsWith('pack-source-') &&
-    'expected' in error &&
-    typeof error.expected === 'string' &&
-    'hint' in error &&
-    typeof error.hint === 'string' &&
-    'detail' in error
-  );
-}
+const isScriptablePackFailure = (error: unknown): error is ErrorFields<string, unknown> =>
+  hasErrorGuidance(error) && error.code.startsWith('pack-source-') && 'detail' in error;

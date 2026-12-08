@@ -94,11 +94,7 @@ try {
   client = await connectViewWorkspace({ endpoint: bootstrap.endpoint, token: bootstrap.token, clientId: 'runtime-content-proof' });
   const browserEnv = Object.fromEntries(['PATH', 'HOME', 'XDG_RUNTIME_DIR', 'DISPLAY', 'XAUTHORITY'].flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
   browser = await chromium.launch({
-    ...(process.env.FORGEAX_BROWSER_EXECUTABLE
-      ? { executablePath: process.env.FORGEAX_BROWSER_EXECUTABLE }
-      : process.env.FORGEAX_CHROME_CHANNEL
-        ? { channel: process.env.FORGEAX_CHROME_CHANNEL }
-        : { executablePath: '/opt/google/chrome-beta/chrome' }),
+    ...(process.env.FORGEAX_BROWSER_EXECUTABLE ? { executablePath: process.env.FORGEAX_BROWSER_EXECUTABLE } : { channel: process.env.FORGEAX_CHROME_CHANNEL ?? 'chrome' }),
     headless: false, env: browserEnv,
     args: ['--enable-unsafe-webgpu', '--enable-features=Vulkan,UseSkiaRenderer,SharedArrayBuffer', '--use-angle=swiftshader', '--use-vulkan=swiftshader', '--enable-unsafe-swiftshader', '--disable-vulkan-surface', '--ignore-gpu-blocklist', '--disable-gpu-watchdog', '--disable-dawn-features=disallow_unsafe_apis,tiered_adapter_limits'], chromiumSandbox: true});
   page = await browser.newPage({ viewport: workload.runtimeViewport, acceptDownloads: true });
@@ -278,15 +274,12 @@ try {
   await page.waitForFunction(() => !!globalThis.__forgeaxViewReady?.mounted, undefined, { timeout: 90000 });
   const contentBrowser = page.getByTestId('panel-content-browser');
   const revealContentBrowser = async () => {
-    await contentBrowser.waitFor({ state: 'attached' });
-    if (!(await contentBrowser.isVisible())) {
-      const presentation = await client.call('presentation.get');
-      const panel = presentation.panels.find(panel => panel.title === 'Content Browser');
-      assert.ok(panel?.mounted, 'Content Browser must have a mounted native panel');
-      await client.call('presentation.panel.reveal', {
-        connectionId: presentation.connectionId, panelId: panel.id,
-      });
-    }
+    const presentation = await client.call('presentation.get');
+    const panel = presentation.panels.find(panel => panel.title === 'Content Browser');
+    assert.ok(panel?.mounted, 'Content Browser must have a mounted native panel');
+    await client.call('presentation.panel.reveal', {
+      connectionId: presentation.connectionId, panelId: panel.id,
+    });
     await contentBrowser.waitFor({ state: 'visible' });
   };
   let state = await client.getState();
@@ -337,6 +330,18 @@ try {
   assert.equal((await inspectUserContent()).packs.length, 0);
   const initialUrl = page.url();
   const sceneTab = page.getByRole('tab').filter({ hasText: /^Scene/ });
+  const returnToRuntimeTools = async () => {
+    await sceneTab.click();
+    await revealContentBrowser();
+    // Keep the drawer open while focus moves between the saved asset and the
+    // Scene. The edge tab exposes the same pin control as the normal workbench.
+    const pin = page.locator('[data-fx-edge-pin-panel="content-browser"]:visible');
+    if (await pin.getAttribute('aria-pressed') === 'false') {
+      await page.locator('.dv-tab').filter({ has: pin }).hover();
+      await pin.click();
+    }
+    if (!await page.getByTestId('runtime-content').isVisible()) await openRuntimeContent(page);
+  };
   const captureTarget = async (subject, name) => {
     captureSubject = subject;
     const value = await capturePreview(subject);
@@ -506,8 +511,7 @@ try {
     assert.deepEqual(binding.meta.aabb, [-1.5, -1, -1, 1.5, 1, 1]);
     assert.ok(Math.abs(capture.pixels.aspect - 1.5) < 0.05);
     await page.screenshot({ path: join(evidence, 'direct-original-ui.png') });
-    await sceneTab.click();
-    await revealContentBrowser();
+    await returnToRuntimeTools();
     const download = await saveRuntimeContent(page, panel);
     await download.saveAs(join(evidence, 'saved-content.json'));
     const snapshot = JSON.parse(await readFile(join(evidence, 'saved-content.json'), 'utf8'));
@@ -628,8 +632,7 @@ try {
     await page.screenshot({ path: join(evidence, 'generated.png') });
 
     phase = 'parameters';
-    await sceneTab.click();
-    await revealContentBrowser();
+    await returnToRuntimeTools();
     await panel.getByLabel('width', { exact: true }).fill('4');
     await panel.getByRole('button', { name: 'Generate', exact: true }).click();
     await page.waitForFunction(previous => {
@@ -671,8 +674,7 @@ try {
     await page.screenshot({ path: join(evidence, 'updated.png') });
 
     phase = 'persist';
-    await sceneTab.click();
-    await revealContentBrowser();
+    await returnToRuntimeTools();
     const download = await saveRuntimeContent(page, panel);
     await download.saveAs(join(evidence, 'saved-content.json'));
     const persistedBytes = await readFile(join(evidence, 'saved-content.json'));

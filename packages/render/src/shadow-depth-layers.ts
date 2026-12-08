@@ -120,11 +120,10 @@ export class ShadowDepthLayers {
   ): Generator<void, Texture> {
     this.requireCurrent(current);
     if (this.arrays.has(label) && this.residentTexture(label, size, layers) === undefined)
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'unchanged persistent shadow allocation while preparing off-frame',
-        hint: 'prepare a replacement generation before changing the active shadow shape',
-      });
+      throw RhiError.invalidDescriptor(
+        'unchanged persistent shadow allocation while preparing off-frame',
+        'prepare a replacement generation before changing the active shadow shape',
+      );
     const texture = this.texture(label, size, layers, 'depth32float', current);
     this.requireCurrent(current);
     yield;
@@ -139,14 +138,13 @@ export class ShadowDepthLayers {
   }
 
   private stalePreparation(): RhiError {
-    return new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected: 'the original live shadow depth owner and native preparation demand',
-      hint: 'discard stale preparation and retry from current shadow owners',
-    });
+    return RhiError.invalidDescriptor(
+      'the original live shadow depth owner and native preparation demand',
+      'discard stale preparation and retry from current shadow owners',
+    );
   }
   private requireCurrent(current?: () => boolean): void {
-    if (this.disposed || current?.() === false || this.disposed) throw this.stalePreparation();
+    if (this.disposed || current?.() === false) throw this.stalePreparation();
   }
 
   /** Views resolve after their imported array and share its lifetime. */
@@ -159,11 +157,10 @@ export class ShadowDepthLayers {
     this.requireCurrent(isCurrent);
     const array = this.arrays.get(label);
     if (array === undefined) {
-      throw new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: 'static shadow texture resolves before its views',
-        hint: 'import the static shadow array before resolving its views',
-      });
+      throw RhiError.runtimeFailure(
+        'static shadow texture resolves before its views',
+        'import the static shadow array before resolving its views',
+      );
     }
     const count = arrayLayerCount ?? (layer === undefined ? array.layers : 1);
     const key = `${layer ?? 'array'}:${count}`;
@@ -200,42 +197,31 @@ export class ShadowDepthLayers {
     carryRetained = true,
   ): Texture {
     this.requireCurrent(isCurrent);
+    const existing = this.residentTexture(label, size, layers, format);
+    if (existing !== undefined) return existing;
     const current = this.arrays.get(label);
-    if (
-      current !== undefined &&
-      current.size === size &&
-      current.layers === layers &&
-      current.format === format
-    ) {
-      return current.texture;
-    }
     const bytes = size * size * layers * 4;
     let memory: StaticShadowMemory | undefined;
     if (isStaticShadowProduct(label)) {
       this.staticMemory ??= new StaticShadowMemory(this.device);
       memory = this.staticMemory;
       if (!memory.acquire(label, bytes))
-        throw new RhiError({
-          code: 'rhi-not-available',
-          expected: 'admitted device bytes for optional static shadow depth',
-          hint: 'record the current combined shadow view when the device budget is occupied',
-        });
+        throw RhiError.unavailable(
+          'admitted device bytes for optional static shadow depth',
+          'record the current combined shadow view when the device budget is occupied',
+        );
     }
     let texture: Texture;
     try {
-      const created = this.device.createTexture({
-        label,
-        size: { width: size, height: size, depthOrArrayLayers: layers },
-        format,
-        dimension: '2d',
-        usage: SHADOW_DEPTH_LAYER_USAGE,
-        mipLevelCount: undefined,
-        sampleCount: undefined,
-        viewFormats: undefined,
-        textureBindingViewDimension: undefined,
-      });
-      if (!created.ok) throw created.error;
-      texture = created.value;
+      texture = this.device
+        .createTexture({
+          label,
+          size: { width: size, height: size, depthOrArrayLayers: layers },
+          format,
+          dimension: '2d',
+          usage: SHADOW_DEPTH_LAYER_USAGE,
+        })
+        .unwrap();
     } catch (cause) {
       memory?.rejectCreation(bytes);
       throw cause;
@@ -400,13 +386,17 @@ export class ShadowDepthLayers {
     this.destroyRetiring();
   }
 
+  private retireStagedShapes(): void {
+    for (const prior of this.stagedShapes.values())
+      if (prior !== undefined) this.retireTexture(prior.texture);
+    this.stagedShapes.clear();
+  }
+
   /** @internal Promote staged rasters after a successful submit. */
   _commit(): void {
     this.staticMemory?.cancel();
     this.stagingShapes = false;
-    for (const prior of this.stagedShapes.values())
-      if (prior !== undefined) this.retireTexture(prior.texture);
-    this.stagedShapes.clear();
+    this.retireStagedShapes();
     for (const array of this.arrays.values()) {
       for (const layer of array.pending) array.retained.add(layer);
       array.pending.clear();
@@ -433,9 +423,7 @@ export class ShadowDepthLayers {
   dispose(): void {
     this.staticMemory?.cancel();
     this.disposed = true;
-    for (const prior of this.stagedShapes.values())
-      if (prior !== undefined) this.retireTexture(prior.texture);
-    this.stagedShapes.clear();
+    this.retireStagedShapes();
     for (const array of this.arrays.values()) this.retireTexture(array.texture);
     this.arrays.clear();
     this.destroyRetiring();
@@ -480,10 +468,9 @@ export class ShadowDepthLayers {
     if (this.retirementFailure !== undefined) throw this.retirementFailure;
     for (const receipt of this.retiring.values())
       if (receipt.phase === 'destroying')
-        throw new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'the in-flight shadow retirement to finish',
-          hint: 'settle the original native operation before confirming disposal',
-        });
+        throw RhiError.invalidDescriptor(
+          'the in-flight shadow retirement to finish',
+          'settle the original native operation before confirming disposal',
+        );
   }
 }

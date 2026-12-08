@@ -72,6 +72,18 @@ export type ManagedPhysicsFailure = {
 export class ManagedPhysicsError<
   Code extends ManagedPhysicsErrorCode = ManagedPhysicsErrorCode,
 > extends Error {
+  static nativeFailure(cause: unknown) {
+    return err(
+      new ManagedPhysicsError('managed-physics-failed', {
+        reason: String(cause),
+        recovery: 'rebuild-required',
+      }),
+    );
+  }
+  static invalidMotion(reason: string) {
+    return err(new ManagedPhysicsError('managed-joint-invalid', { index: -1, reason }));
+  }
+
   override readonly name = 'ManagedPhysicsError';
   readonly expected = 'live ordinary physics bodies and bounded finite joint or motion input';
   readonly hint = 'inspect detail; repair the rig input or rebuild the PhysicsWorld when required';
@@ -84,15 +96,19 @@ export class ManagedPhysicsError<
 }
 
 export function finitePhysicsVector(value: readonly number[], size: number): boolean {
-  return (
-    Array.isArray(value) &&
-    value.length === size &&
-    value.every((n) => Number.isFinite(n) && Number.isFinite(Math.fround(n)))
-  );
+  if (!Array.isArray(value) || value.length !== size) return false;
+  for (let i = 0; i < size; i++) {
+    const component = value[i];
+    if (typeof component !== 'number' || !Number.isFinite(Math.fround(component))) return false;
+  }
+  return true;
 }
 
+const unitVector = (value: readonly number[], size: number): boolean =>
+  finitePhysicsVector(value, size) && Math.abs(Math.hypot(...value) - 1) <= 1e-4;
+
 export function unitPhysicsQuaternion(value: readonly number[]): boolean {
-  return finitePhysicsVector(value, 4) && Math.abs(Math.hypot(...value) - 1) <= 1e-4;
+  return unitVector(value, 4);
 }
 
 export function validateManagedJoints(
@@ -119,10 +135,8 @@ export function validateManagedJoints(
       (input.contactsEnabled === undefined || typeof input.contactsEnabled === 'boolean');
     const shape =
       input.kind === 'hinge'
-        ? finitePhysicsVector(input.axisA, 3) &&
-          finitePhysicsVector(input.axisB, 3) &&
-          Math.abs(Math.hypot(...input.axisA) - 1) < 1e-4 &&
-          Math.abs(Math.hypot(...input.axisB) - 1) < 1e-4 &&
+        ? unitVector(input.axisA, 3) &&
+          unitVector(input.axisB, 3) &&
           finitePhysicsVector(input.limits, 2) &&
           input.limits[0] >= -Math.PI &&
           input.limits[1] <= Math.PI &&

@@ -11,6 +11,22 @@ struct SdfSurfaceRay {
 }
 `;
 
+// Visit each distinct pair in the original low/low, low/high, high/low,
+// high/high order. A single call site keeps the exact arithmetic from being
+// inlined four times into every Vulkan compute stage that uses it.
+const foldIntervalEndpoints = (
+  endpoint: 'Product' | 'Quotient',
+) => ` let aCount=select(2u,1u,bitcast<u32>(a.lo)==bitcast<u32>(a.hi));
+ let bCount=select(2u,1u,bitcast<u32>(b.lo)==bitcast<u32>(b.hi));
+ var result:SdfRealInterval;
+ for(var i=0u;i<aCount;i++){for(var j=0u;j<bCount;j++){
+  let value=sdfInterval${endpoint}Endpoint(select(a.lo,a.hi,i!=0u),select(b.lo,b.hi,j!=0u));
+  if((i|j)==0u){result=value;}else{
+   result.lo=min(result.lo,value.lo);result.hi=max(result.hi,value.hi);result.valid&=value.valid;
+  }
+ }}
+ return result;`;
+
 export const SDF_INTERVAL_OPERATIONS_WGSL = `fn sdfIntervalInvalid() -> SdfRealInterval { return SdfRealInterval(0,0,0u); }
 fn sdfIntervalZero() -> SdfRealInterval { return SdfRealInterval(0,0,1u); }
 fn sdfSurfaceBitsUsable(bits:u32) -> bool {
@@ -104,8 +120,13 @@ fn sdfIntervalAdd(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u){return sdfIntervalInvalid();}
  if(a.lo==0 && a.hi==0){return b;}
  if(b.lo==0 && b.hi==0){return a;}
- let lo=sdfIntervalSumEndpoint(a.lo,b.lo);let hi=sdfIntervalSumEndpoint(a.hi,b.hi);
- return SdfRealInterval(lo.lo,hi.hi,lo.valid&hi.valid);
+ let count=select(2u,1u,bitcast<u32>(a.lo)==bitcast<u32>(a.hi) && bitcast<u32>(b.lo)==bitcast<u32>(b.hi));
+ var result:SdfRealInterval;
+ for(var i=0u;i<count;i++){
+  let value=sdfIntervalSumEndpoint(select(a.lo,a.hi,i!=0u),select(b.lo,b.hi,i!=0u));
+  if(i==0u){result=value;}else{result.hi=value.hi;result.valid&=value.valid;}
+ }
+ return result;
 }
 fn sdfIntervalSubtract(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u){return sdfIntervalInvalid();}
@@ -141,25 +162,13 @@ fn sdfIntervalQuotientEndpoint(a:f32,b:f32) -> SdfRealInterval {
  // Eight adjacent values cover 2.5 ULP even across a binade boundary.
  return sdfIntervalOutward(a/b,8u);
 }
-fn sdfIntervalEnvelope(a:SdfRealInterval,b:SdfRealInterval,c:SdfRealInterval,d:SdfRealInterval) -> SdfRealInterval {
- var result=a;
- // Preserve the original endpoint fold order without a by-value array.
- result.lo=min(result.lo,b.lo);result.hi=max(result.hi,b.hi);result.valid&=b.valid;
- result.lo=min(result.lo,c.lo);result.hi=max(result.hi,c.hi);result.valid&=c.valid;
- result.lo=min(result.lo,d.lo);result.hi=max(result.hi,d.hi);result.valid&=d.valid;
- return result;
-}
 fn sdfIntervalMultiply(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u){return sdfIntervalInvalid();}
- return sdfIntervalEnvelope(
-  sdfIntervalProductEndpoint(a.lo,b.lo),sdfIntervalProductEndpoint(a.lo,b.hi),
-  sdfIntervalProductEndpoint(a.hi,b.lo),sdfIntervalProductEndpoint(a.hi,b.hi));
+${foldIntervalEndpoints('Product')}
 }
 fn sdfIntervalDivide(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u || (b.lo<=0 && b.hi>=0)){return sdfIntervalInvalid();}
- return sdfIntervalEnvelope(
-  sdfIntervalQuotientEndpoint(a.lo,b.lo),sdfIntervalQuotientEndpoint(a.lo,b.hi),
-  sdfIntervalQuotientEndpoint(a.hi,b.lo),sdfIntervalQuotientEndpoint(a.hi,b.hi));
+${foldIntervalEndpoints('Quotient')}
 }
 fn sdfIntervalVector(lo:vec3u,hi:vec3u) -> SdfIntervalVector {
  var v:SdfIntervalVector;
@@ -183,8 +192,12 @@ fn sdfIntervalCross(a:SdfIntervalVector,b:SdfIntervalVector) -> SdfIntervalVecto
  return v;
 }
 fn sdfIntervalDot(a:SdfIntervalVector,b:SdfIntervalVector) -> SdfRealInterval {
- return sdfIntervalAdd(sdfIntervalAdd(sdfIntervalMultiply(a.axis[0],b.axis[0]),
-  sdfIntervalMultiply(a.axis[1],b.axis[1])),sdfIntervalMultiply(a.axis[2],b.axis[2]));
+ var sum:SdfRealInterval;
+ for(var axis=0u;axis<3u;axis++){
+  let product=sdfIntervalMultiply(a.axis[axis],b.axis[axis]);
+  if(axis==0u){sum=product;}else{sum=sdfIntervalAdd(sum,product);}
+ }
+ return sum;
 }
 `;
 
@@ -237,16 +250,21 @@ fn sdfSurfaceAffineEnvelope(value:SdfIntervalVector,certificate:vec2u,position:b
 fn sdfSurfaceLocalRay(world:SdfSurfaceRay,inverse:array<vec4u,4>,certificate:vec2u) -> SdfSurfaceRay {
  let empty=sdfSurfaceInvalidRay(world.tRange);
  if(world.valid!=1u || !sdfSurfaceAffineInputValid(inverse,certificate) || sdfIntervalRaw(world.tRange.x,world.tRange.y).valid==0u){return empty;}
- let origin=sdfIntervalVector(world.originLo,world.originHi);
- let direction=sdfIntervalVector(world.directionLo,world.directionHi);
- if(!sdfIntervalVectorValid(origin) || !sdfIntervalVectorValid(direction)){return empty;}
- let localOrigin=sdfSurfaceAffineEnvelope(sdfSurfaceAffineValue(inverse,origin,true),certificate,true);
- let localDirection=sdfSurfaceAffineEnvelope(sdfSurfaceAffineValue(inverse,direction,false),certificate,false);
- if(!sdfIntervalVectorValid(localOrigin) || !sdfIntervalVectorValid(localDirection)){return empty;}
+ // Keep one copy of certified affine arithmetic in the native program.
+ // Translation and its rounding certificate apply only to the origin.
  var result=empty;
- for(var axis=0u;axis<3u;axis++){
-  result.originLo[axis]=bitcast<u32>(localOrigin.axis[axis].lo);result.originHi[axis]=bitcast<u32>(localOrigin.axis[axis].hi);
-  result.directionLo[axis]=bitcast<u32>(localDirection.axis[axis].lo);result.directionHi[axis]=bitcast<u32>(localDirection.axis[axis].hi);
+ for(var part=0u;part<2u;part++){
+  let position=part==0u;
+  let input=sdfIntervalVector(select(world.directionLo,world.originLo,position),
+   select(world.directionHi,world.originHi,position));
+  if(!sdfIntervalVectorValid(input)){return empty;}
+  let local=sdfSurfaceAffineEnvelope(sdfSurfaceAffineValue(inverse,input,position),certificate,position);
+  if(!sdfIntervalVectorValid(local)){return empty;}
+  for(var axis=0u;axis<3u;axis++){
+   let lo=bitcast<u32>(local.axis[axis].lo);let hi=bitcast<u32>(local.axis[axis].hi);
+   if(position){result.originLo[axis]=lo;result.originHi[axis]=hi;}
+   else{result.directionLo[axis]=lo;result.directionHi[axis]=hi;}
+  }
  }
  result.valid=1u;return result;
 }

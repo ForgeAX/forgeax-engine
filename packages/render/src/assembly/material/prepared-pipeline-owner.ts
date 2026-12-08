@@ -11,6 +11,16 @@ import {
   type ShaderModule,
 } from '@forgeax/engine-rhi';
 import type { ShaderSource } from '@forgeax/engine-types';
+import { getOrInit } from '../bgl-helpers';
+
+function compileFailure(cause: unknown, verb: 'start' | 'complete'): RhiError {
+  return cause instanceof RhiError
+    ? cause
+    : RhiError.runtimeFailure(
+        `backend pipeline compilation to ${verb}`,
+        cause instanceof Error ? cause.message : String(cause),
+      );
+}
 
 type Flight = {
   readonly source: string | ShaderSource;
@@ -28,11 +38,10 @@ export class PreparedRenderPipelineOwner {
   #settled = 0;
   #pendingAnswers = 0;
   private readonly pending = err(
-    new RhiError({
-      code: 'rhi-not-available',
-      expected: 'render pipeline compilation to finish',
-      hint: 'retry the same generation-owned PSO request after backend completion',
-    }),
+    RhiError.unavailable(
+      'render pipeline compilation to finish',
+      'retry the same generation-owned PSO request after backend completion',
+    ),
   );
 
   constructor(
@@ -215,31 +224,13 @@ export class PreparedRenderPipelineOwner {
           return result.ok ? ok(undefined) : err(result.error);
         },
         (cause: unknown) => {
-          const result = err(
-            cause instanceof RhiError
-              ? cause
-              : new RhiError({
-                  code: 'webgpu-runtime-error',
-                  expected: 'backend pipeline compilation to complete',
-                  hint: cause instanceof Error ? cause.message : String(cause),
-                }),
-          );
+          const result = err(compileFailure(cause, 'complete'));
           complete(result);
           return result;
         },
       );
     } catch (cause) {
-      complete(
-        err(
-          cause instanceof RhiError
-            ? cause
-            : new RhiError({
-                code: 'webgpu-runtime-error',
-                expected: 'backend pipeline compilation to start',
-                hint: cause instanceof Error ? cause.message : String(cause),
-              }),
-        ),
-      );
+      complete(err(compileFailure(cause, 'start')));
     }
     return this.answerPending();
   }
@@ -252,10 +243,9 @@ export function preparedRenderPipelineOwner<State extends object>(
   scope: { isAlive(): boolean },
   onStart: () => void,
 ): PreparedRenderPipelineOwner {
-  let owner = owners.get(state);
-  if (owner === undefined) {
-    owner = new PreparedRenderPipelineOwner(device, () => scope.isAlive(), onStart);
-    owners.set(state, owner);
-  }
-  return owner;
+  return getOrInit(
+    owners,
+    state,
+    () => new PreparedRenderPipelineOwner(device, () => scope.isAlive(), onStart),
+  );
 }

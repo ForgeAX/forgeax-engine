@@ -15,55 +15,53 @@ describe('clearcoat physical shader layer', () => {
 
   it('keeps standard and skinned roots on one physical module contract', () => {
     const standard = readFileSync(new URL('../default-standard-pbr.wgsl', import.meta.url), 'utf8');
-    const skin = readFileSync(
-      new URL('../default-standard-pbr-skin.wgsl', import.meta.url),
-      'utf8',
-    );
+    expect(standard).toContain('#ifdef SKINNING_ENABLED');
     expect(standard).toContain('clearcoat');
-    expect(skin).toContain('clearcoat');
     expect(standard).toContain('#import forgeax_pbr::clearcoat');
-    expect(skin).toContain('#import forgeax_pbr::clearcoat');
     expect(standard).not.toMatch(/clearcoat[A-Za-z]*Shadow/);
-    expect(skin).not.toMatch(/clearcoat[A-Za-z]*Shadow/);
   });
 
   it('routes clearcoat direct and IBL through complete lighting facts', () => {
-    const roots = [
-      readFileSync(new URL('../default-standard-pbr.wgsl', import.meta.url), 'utf8'),
-      readFileSync(new URL('../default-standard-pbr-skin.wgsl', import.meta.url), 'utf8'),
-    ];
+    const root = readFileSync(new URL('../default-standard-pbr.wgsl', import.meta.url), 'utf8');
 
-    for (const root of roots) {
-      expect(root).toMatch(/let clearcoatDirect = directionalShadow \* evalDirectionalNoShadow\(/);
-      expect(root).toContain('clearcoatRoughnessValue * clearcoatRoughnessValue');
-      expect(root).toContain('evaluateStandardClearcoatReflection(');
-      expect(root).toContain(
-        'standardSpecularOcclusion(clearcoatNoV, ao * screenAo, clearcoatRoughnessValue)',
-      );
-      expect(root).not.toContain('clearcoatIbl * skylight.colorR');
-    }
+    expect(root).toMatch(/let clearcoatDirect = directionalShadow \* evalDirectionalNoShadow\(/);
+    expect(root).toContain('clearcoatRoughnessValue * clearcoatRoughnessValue');
+    expect(root).toContain('evaluateStandardClearcoatReflection(');
+    expect(root).toContain(
+      'standardSpecularOcclusion(clearcoatNoV, ao * screenAo, clearcoatRoughnessValue)',
+    );
+    expect(root).not.toContain('clearcoatIbl * skylight.colorR');
+  });
+
+  it('uses the sampled coat coverage and normal for all environment outputs', () => {
+    const root = readFileSync(new URL('../default-standard-pbr.wgsl', import.meta.url), 'utf8');
+    // Sampling and layer composition own the factor. A raw scalar read in
+    // the root darkens even a texel whose sampled coverage is zero.
+    expect(root).not.toMatch(/material\.clearcoat\b/);
+    expect(root).toContain('evaluateClearcoatFresnel(clearcoatNoV, clearcoatFactor)');
+    expect(root).toContain('reflectionFallback * baseAttenuation');
+    expect(root).toContain('reflectionResponse * baseAttenuation');
   });
 
   it('keeps rigid and skinned physical lighting on the same spot/transmission contract', () => {
-    const standard = readFileSync(new URL('../default-standard-pbr.wgsl', import.meta.url), 'utf8');
-    const skin = readFileSync(
-      new URL('../default-standard-pbr-skin.wgsl', import.meta.url),
-      'utf8',
-    );
+    const root = readFileSync(new URL('../default-standard-pbr.wgsl', import.meta.url), 'utf8');
 
-    for (const root of [standard, skin]) {
-      expect(root).toContain(
-        'var directRadiance = evaluateStandardDirect(standardPositionWS, standardFragmentNdc(in), standardViewZ(in), in.clip.xy,',
-      );
-      expect(root).toContain(
-        'physicalNormal, v, diffuseAlbedo, transmissionAlbedo, metallic, a, f0, directionalShadow',
-      );
-      expect(root).not.toMatch(/directRadiance\s*\*=.*screenAo/);
-      expect(root).toContain('color += directRadiance;');
-      expect(root).toContain('let safeIor = max(finiteScalar(material.ior, 1.5), 1.0);');
-      expect(root).toContain('transmissionBackdropTexture');
-      expect(root).toContain('let transmittedEnergy = select(');
-    }
+    expect(root).toContain(
+      'let directLighting = evaluateStandardDirect(standardPositionWS, standardFragmentNdc(in), standardViewZ(in), in.clip.xy,',
+    );
+    expect(root).toContain(
+      'n, v, diffuseAlbedo, transmissionAlbedo, metallic, a, f0, directionalShadow',
+    );
+    expect(root).not.toMatch(/directRadiance\s*\*=.*screenAo/);
+    expect(root).toContain('color += directRadiance;');
+    expect(root).toContain('let safeIor = max(finiteScalar(material.ior, 1.5), 1.0);');
+    expect(root).toContain('transmissionBackdropTexture');
+    expect(root).toContain('safeIor, dielectricF0, transmission.factor, metallic)');
+    expect(root).toContain('diffuseAlbedo = albedo * (1.0 - ray.energy)');
+    const lighting = readFileSync(new URL('../standard-lighting.wgsl', import.meta.url), 'utf8');
+    expect(lighting).toContain(
+      'select(0.0, factor * (1.0 - metallic) * (1.0 - fresnel), lengthSquared > 1e-6)',
+    );
     const physicalInputs = readFileSync(
       new URL('../material/standard-physical-inputs.wgsl', import.meta.url),
       'utf8',

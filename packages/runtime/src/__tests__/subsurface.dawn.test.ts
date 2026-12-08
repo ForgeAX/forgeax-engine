@@ -117,12 +117,10 @@ it.each([
               ),
             );
             const work = model.works.find((candidate) =>
-              candidate.pipeline.shaders.some(
-                (shader) => shader.entryPoint === 'cs_subsurface_vertical',
-              ),
+              candidate.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_subsurface'),
             );
             if (work === undefined) {
-              throw new Error(`captured SSS frame has no cs_subsurface_vertical work: ${prefix}`);
+              throw new Error(`captured SSS frame has no fs_subsurface work: ${prefix}`);
             }
             const adapter = renderValue(await webgpu.rhi.requestAdapter());
             const replayDevice = renderValue(
@@ -236,7 +234,7 @@ it.each([
                   digest: captureDigest,
                   workIndex: work.workIndex,
                   shader: work.pipeline.shaders.find(
-                    (shader) => shader.entryPoint === 'cs_subsurface_vertical',
+                    (shader) => shader.entryPoint === 'fs_subsurface',
                   )?.entryPoint,
                   readbacks,
                 }),

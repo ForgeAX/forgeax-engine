@@ -50,13 +50,13 @@ describe('one direct-light snapshot proof', () => {
       new URL('../record/frame-lighting.ts', import.meta.url),
       'utf8',
     );
-    const lightTable = await readFile(new URL('../record/light-table.ts', import.meta.url), 'utf8');
+    const lightTable = lighting;
     const shader = await readFile(
       new URL('../../../shader/src/standard-cluster.wgsl', import.meta.url),
       'utf8',
     );
 
-    expect(extract.match(/const spotLightQuery =/g)).toHaveLength(1);
+    expect(extract.match(/extractSpotLightsQuery\(world\)/g)).toHaveLength(1);
     expect(extract).toContain('direction: dirN');
     expect(lighting).toMatch(
       /lightTable\.write\(\s*prepared.local,\s*projectorLightSlotIndex,\s*channelMapping/,
@@ -114,6 +114,6 @@ describe('direct light snapshot consumers', () => {
 
     const packed = ordered.map((value) => packDirectLightSlot(value as never));
     expect(packed).toHaveLength(3);
-    expect(packed.every((slot) => slot.byteLength === 96)).toBe(true);
+    expect(packed.every((slot) => slot.byteLength === 112)).toBe(true);
   });
 });

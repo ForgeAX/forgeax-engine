@@ -38,36 +38,23 @@ function recoveryDeviceProbeFailure(expected: string, hint: string, cause?: unkn
           code: 'recovery-device-probe-failed',
           message: cause instanceof Error ? cause.message : String(cause ?? hint),
         };
-  return new RhiError({
-    code: 'webgpu-runtime-error',
-    expected,
-    hint,
-    detail: { error: inner },
-  });
+  return RhiError.runtimeFailure(expected, hint, { error: inner });
 }
 
-/**
- * Prove that a freshly acquired candidate device can execute and expose one
- * render attachment before recovery publishes it. Device creation and a
- * successful queue.submit are not sufficient evidence: a replacement device
- * can accept those operations while its first observable frame remains
- * empty. This probe intentionally has no shader, asset, graph, or surface
- * dependency, so its result cleanly separates backend readiness from renderer
- * graph publication.
- *
- * The null backend is structural-only and deliberately has no CPU readback
- * implementation; its contract is already exercised by command-shape tests.
- */
 export async function probeCandidateDeviceExecution(
   device: RhiDevice,
-): Promise<import('@forgeax/engine-types').Result<void, RhiError>> {
+): Promise<Result<void, RhiError>> {
   if (device.caps.backendKind === 'null') return ok(undefined);
 
   const format = device.caps.rgba16floatRenderable ? 'rgba16float' : 'rgba8unorm';
   let texture: Texture | undefined;
   let readback: Buffer | undefined;
   let mapped: MappedBuffer | undefined;
-  let outcome: import('@forgeax/engine-types').Result<void, RhiError> = err(
+  const fail = (expected: string, hint: string, cause?: unknown): Result<void, RhiError> => {
+    outcome = err(recoveryDeviceProbeFailure(expected, hint, cause));
+    return outcome;
+  };
+  let outcome: Result<void, RhiError> = err(
     recoveryDeviceProbeFailure(
       'candidate device probe completes with a mapped pixel',
       'discard the candidate and keep the renderer in device-lost until a usable device is acquired',
@@ -85,32 +72,24 @@ export async function probeCandidateDeviceExecution(
       viewFormats: undefined,
       textureBindingViewDimension: undefined,
     });
-    if (!textureResult.ok) {
-      outcome = err(
-        recoveryDeviceProbeFailure(
-          'candidate device creates a 1x1 probe texture',
-          'inspect the candidate device format/resource capability before publishing recovery',
-          textureResult.error,
-        ),
+    if (!textureResult.ok)
+      return fail(
+        'candidate device creates a 1x1 probe texture',
+        'inspect the candidate device format/resource capability before publishing recovery',
+        textureResult.error,
       );
-      return outcome;
-    }
     texture = textureResult.value;
 
     const viewResult = device.createTextureView(texture, {
       label: 'renderer-recovery-device-probe.view',
       dimension: '2d',
     });
-    if (!viewResult.ok) {
-      outcome = err(
-        recoveryDeviceProbeFailure(
-          'candidate device creates a view for the probe texture',
-          'inspect candidate texture-view creation before publishing recovery',
-          viewResult.error,
-        ),
+    if (!viewResult.ok)
+      return fail(
+        'candidate device creates a view for the probe texture',
+        'inspect candidate texture-view creation before publishing recovery',
+        viewResult.error,
       );
-      return outcome;
-    }
 
     const readbackResult = device.createBuffer({
       label: 'renderer-recovery-device-probe.readback',
@@ -118,31 +97,23 @@ export async function probeCandidateDeviceExecution(
       usage: PROBE_BUFFER_USAGE_MAP_READ | PROBE_BUFFER_USAGE_COPY_DST,
       mappedAtCreation: false,
     });
-    if (!readbackResult.ok) {
-      outcome = err(
-        recoveryDeviceProbeFailure(
-          'candidate device creates a mapped readback buffer',
-          'inspect candidate buffer creation before publishing recovery',
-          readbackResult.error,
-        ),
+    if (!readbackResult.ok)
+      return fail(
+        'candidate device creates a mapped readback buffer',
+        'inspect candidate buffer creation before publishing recovery',
+        readbackResult.error,
       );
-      return outcome;
-    }
     readback = readbackResult.value;
 
     const encoderResult = device.createCommandEncoder({
       label: 'renderer-recovery-device-probe.encoder',
     });
-    if (!encoderResult.ok) {
-      outcome = err(
-        recoveryDeviceProbeFailure(
-          'candidate device creates a probe command encoder',
-          'inspect candidate command encoding before publishing recovery',
-          encoderResult.error,
-        ),
+    if (!encoderResult.ok)
+      return fail(
+        'candidate device creates a probe command encoder',
+        'inspect candidate command encoding before publishing recovery',
+        encoderResult.error,
       );
-      return outcome;
-    }
     const encoder = encoderResult.value;
     const pass = encoder.beginRenderPass({
       label: 'renderer-recovery-device-probe.pass',
@@ -163,99 +134,67 @@ export async function probeCandidateDeviceExecution(
     pass.end();
     encoder.copyTextureToBuffer(
       { texture },
-      {
-        buffer: readback,
-        bytesPerRow: PROBE_READBACK_BYTES_PER_ROW,
-        rowsPerImage: 1,
-      },
+      { buffer: readback, bytesPerRow: PROBE_READBACK_BYTES_PER_ROW, rowsPerImage: 1 },
       { width: 1, height: 1, depthOrArrayLayers: 1 },
     );
     const commandResult = encoder.finish();
-    if (!commandResult.ok) {
-      outcome = err(
-        recoveryDeviceProbeFailure(
-          'candidate probe encoder finishes after render and copy commands',
-          'inspect candidate command encoding before publishing recovery',
-          commandResult.error,
-        ),
+    if (!commandResult.ok)
+      return fail(
+        'candidate probe encoder finishes after render and copy commands',
+        'inspect candidate command encoding before publishing recovery',
+        commandResult.error,
       );
-      return outcome;
-    }
     const submitted = device.queue.submit([commandResult.value]);
-    if (!submitted.ok) {
-      outcome = err(
-        recoveryDeviceProbeFailure(
-          'candidate probe command buffer submits successfully',
-          'inspect candidate queue submission before publishing recovery',
-          submitted.error,
-        ),
+    if (!submitted.ok)
+      return fail(
+        'candidate probe command buffer submits successfully',
+        'inspect candidate queue submission before publishing recovery',
+        submitted.error,
       );
-      return outcome;
-    }
     await device.queue.onSubmittedWorkDone();
     const mappedResult = await readback.mapAsync(PROBE_BUFFER_USAGE_MAP_READ);
-    if (!mappedResult.ok) {
-      outcome = err(
-        recoveryDeviceProbeFailure(
-          'candidate probe readback maps after queue completion',
-          'inspect candidate queue completion and readback mapping before publishing recovery',
-          mappedResult.error,
-        ),
+    if (!mappedResult.ok)
+      return fail(
+        'candidate probe readback maps after queue completion',
+        'inspect candidate queue completion and readback mapping before publishing recovery',
+        mappedResult.error,
       );
-      return outcome;
-    }
     mapped = mappedResult.value;
     const rangeResult = mapped.getMappedRange(0, textureFormatBlock(format).bytesPerBlock);
-    if (!rangeResult.ok) {
-      outcome = err(
-        recoveryDeviceProbeFailure(
-          'candidate probe readback exposes its mapped pixel',
-          'inspect candidate mapped-buffer state before publishing recovery',
-          rangeResult.error,
-        ),
+    if (!rangeResult.ok)
+      return fail(
+        'candidate probe readback exposes its mapped pixel',
+        'inspect candidate mapped-buffer state before publishing recovery',
+        rangeResult.error,
       );
-      return outcome;
-    }
     const view = new DataView(rangeResult.value);
     const actual =
       format === 'rgba16float'
         ? [0, 1, 2, 3].map((channel) => halfFloat.f16ToF32(view.getUint16(channel * 2, true)))
         : [0, 1, 2, 3].map((channel) => (view.getUint8(channel) ?? 0) / 255);
     const epsilon = format === 'rgba16float' ? 0.02 : 2 / 255;
-    const matches = actual.every(
-      (value, index) => Math.abs(value - (PROBE_CLEAR[index] ?? 0)) <= epsilon,
-    );
-    if (!matches) {
-      outcome = err(
-        recoveryDeviceProbeFailure(
-          'candidate probe readback preserves the cleared pixel',
-          `candidate device returned ${actual.map((value) => value.toFixed(4)).join(',')}; discard it instead of publishing alive`,
-        ),
+    if (!actual.every((value, index) => Math.abs(value - (PROBE_CLEAR[index] ?? 0)) <= epsilon))
+      return fail(
+        'candidate probe readback preserves the cleared pixel',
+        `candidate device returned ${actual.map((value) => value.toFixed(4)).join(',')}; discard it instead of publishing alive`,
       );
-      return outcome;
-    }
     outcome = ok(undefined);
   } catch (cause) {
-    outcome = err(
-      recoveryDeviceProbeFailure(
-        'candidate device executes the minimal render/readback probe',
-        `discard the candidate after the execution probe raised: ${String(cause)}`,
-        cause,
-      ),
+    fail(
+      'candidate device executes the minimal render/readback probe',
+      `discard the candidate after the execution probe raised: ${String(cause)}`,
+      cause,
     );
   } finally {
     try {
       mapped?.unmap();
     } catch (cause) {
-      if (outcome.ok) {
-        outcome = err(
-          recoveryDeviceProbeFailure(
-            'candidate probe mapping closes after readback',
-            `probe unmap raised: ${String(cause)}`,
-            cause,
-          ),
+      if (outcome.ok)
+        fail(
+          'candidate probe mapping closes after readback',
+          `probe unmap raised: ${String(cause)}`,
+          cause,
         );
-      }
     }
     if (readback !== undefined) {
       const destroyed = device.destroyBuffer(readback);
@@ -336,17 +275,16 @@ export async function runRecoveryStep<T, E>(
 }
 
 function timeoutError(phase: RecoveryPhase, elapsedMs: number): RhiError {
-  return new RhiError({
-    code: 'webgpu-runtime-error',
-    expected: `recovery ${phase} completes before its bounded deadline`,
-    hint: `recovery ${phase} exceeded its deadline after ${elapsedMs}ms; retry after the host observes the loss`,
-    detail: {
+  return RhiError.runtimeFailure(
+    `recovery ${phase} completes before its bounded deadline`,
+    `recovery ${phase} exceeded its deadline after ${elapsedMs}ms; retry after the host observes the loss`,
+    {
       error: {
         code: 'recovery-timeout',
         message: `${phase} exceeded its deadline after ${elapsedMs}ms`,
       },
     },
-  });
+  );
 }
 
 /** Acquire the same backend generation inputs for boot and recovery. */
@@ -400,11 +338,10 @@ export async function acquireDeviceGeneration(
   } catch (cause) {
     return err({
       stage: 'device',
-      error: new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: 'backend adapter.requestDevice resolves with a Result',
-        hint: `backend device acquisition raised: ${String(cause)}`,
-      }),
+      error: RhiError.runtimeFailure(
+        'backend adapter.requestDevice resolves with a Result',
+        `backend device acquisition raised: ${String(cause)}`,
+      ),
     });
   }
   if (deviceResult.ok) {
@@ -425,16 +362,15 @@ export async function acquireDeviceGeneration(
 
 function structuredStepError(cause: unknown, phase: RecoveryPhase): RhiError {
   if (cause instanceof RhiError) return cause;
-  return new RhiError({
-    code: 'webgpu-runtime-error',
-    expected: `recovery ${phase} operation rejects with a structured RhiError`,
-    hint: `inspect the structured cause from recovery ${phase} before retrying`,
-    detail: {
+  return RhiError.runtimeFailure(
+    `recovery ${phase} operation rejects with a structured RhiError`,
+    `inspect the structured cause from recovery ${phase} before retrying`,
+    {
       error: {
         code: 'recovery-operation-rejected',
         message: cause instanceof Error ? cause.message : String(cause),
         ...(cause instanceof Error ? { name: cause.name } : {}),
       },
     },
-  });
+  );
 }

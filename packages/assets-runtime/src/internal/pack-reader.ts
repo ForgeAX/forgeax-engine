@@ -9,7 +9,7 @@ import type {
   Result,
 } from '@forgeax/engine-types';
 import { err, isValidAssetGuidString, ok } from '@forgeax/engine-types';
-import { freezeRuntimePayload } from './immutable-payload.js';
+import { freezeRuntimePayload } from './asset-data.js';
 import { readDocumentJson } from './pack-json.js';
 import { readPackage } from './package-read.js';
 import { assetLoadCancelled, waitForAsset } from './wait-for-asset.js';
@@ -163,18 +163,16 @@ export function validatePackEnvelope(
 ): Result<void, AssetLoadError> {
   if (value === null || typeof value !== 'object') return invalid('', 'Pack is not an object');
   const pack = value as Partial<PackV2<unknown>>;
-  if (pack.schemaVersion !== '2.0.0' || pack.kind !== 'internal-text-package') {
+  if (pack.schemaVersion !== '2.0.0' || pack.kind !== 'internal-text-package')
     return invalid('', 'schemaVersion or kind');
-  }
   if (
     typeof pack.scopeId !== 'string' ||
     !Number.isSafeInteger(pack.generation) ||
     typeof pack.digest !== 'string' ||
     typeof pack.outputSetDigest !== 'string' ||
     !sameTuple(pack as AssetPublicationTuple, expected)
-  ) {
+  )
     return invalid('', 'publication tuple mismatch');
-  }
   return validatePackAssets(pack.assets);
 }
 

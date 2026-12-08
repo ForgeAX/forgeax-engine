@@ -1,3 +1,4 @@
+import { accumulateTriangleTangents } from '@forgeax/modeling-kernel';
 // @forgeax/engine-runtime - per-vertex tangent (vec4) helper (M4 / w20).
 //
 // Implements the path A formula (LearnOpenGL section 5.4 + glTF 2.0 vec4
@@ -27,7 +28,7 @@
 // faces; they retain the established deterministic frame until the material
 // admission layer has mesh-level tangent context.
 
-import { ASSET_ERROR_HINTS, AssetError, err, ok, type Result } from '@forgeax/engine-types';
+import { AssetError, err, ok, type Result } from '@forgeax/engine-types';
 
 const EPSILON = 1e-8;
 
@@ -54,13 +55,14 @@ export function writeNormalPlaneTangent(
   return true;
 }
 
-function tangentInputError(field: string, value: number, reason: string): AssetError {
-  return new AssetError({
-    code: 'asset-parse-failed',
-    expected: `valid tangent topology: ${reason}`,
-    hint: ASSET_ERROR_HINTS['asset-parse-failed'],
-    detail: { field, value, reason },
-  });
+function tangentInputError(field: string, value: number, reason: string) {
+  return err<AssetError>(
+    new AssetError({
+      code: 'asset-parse-failed',
+      expected: `valid tangent topology: ${reason}`,
+      detail: { field, value, reason },
+    }),
+  );
 }
 
 function fallbackTangent(
@@ -87,12 +89,10 @@ function fallbackTangent(
   const tz = nx * ry - ny * rx;
   const fallbackLength = Math.sqrt(tx * tx + ty * ty + tz * tz);
   if (fallbackLength < EPSILON) {
-    return err(
-      tangentInputError(
-        'tangent',
-        v,
-        'material-tangent-required: supplied normal cannot define a tangent frame',
-      ),
+    return tangentInputError(
+      'tangent',
+      v,
+      'material-tangent-required: supplied normal cannot define a tangent frame',
     );
   }
   return ok([tx / fallbackLength, ty / fallbackLength, tz / fallbackLength] as const);
@@ -105,82 +105,55 @@ function preflightTangentInput(
   indices: Uint16Array | Uint32Array | undefined,
 ): Result<number, AssetError> {
   if (positions.length % 3 !== 0) {
-    return err(
-      tangentInputError(
-        'positions',
-        positions.length,
-        'positions.length must be divisible by the position stride of 3',
-      ),
+    return tangentInputError(
+      'positions',
+      positions.length,
+      'positions.length must be divisible by the position stride of 3',
     );
   }
   const vertexCount = positions.length / 3;
   if (normals.length !== vertexCount * 3) {
-    return err(
-      tangentInputError(
-        'normals',
-        normals.length,
-        `normals.length must equal vertexCount * 3 (${vertexCount * 3})`,
-      ),
+    return tangentInputError(
+      'normals',
+      normals.length,
+      `normals.length must equal vertexCount * 3 (${vertexCount * 3})`,
     );
   }
   if (uvs.length !== vertexCount * 2) {
-    return err(
-      tangentInputError(
-        'uvs',
-        uvs.length,
-        `uvs.length must equal vertexCount * 2 (${vertexCount * 2})`,
-      ),
+    return tangentInputError(
+      'uvs',
+      uvs.length,
+      `uvs.length must equal vertexCount * 2 (${vertexCount * 2})`,
     );
   }
   if (indices === undefined) {
     if (vertexCount % 3 !== 0) {
-      return err(
-        tangentInputError(
-          'positions',
-          vertexCount,
-          'non-indexed vertexCount must be divisible by the triangle size of 3',
-        ),
+      return tangentInputError(
+        'positions',
+        vertexCount,
+        'non-indexed vertexCount must be divisible by the triangle size of 3',
       );
     }
     return ok(vertexCount);
   }
   if (indices.length % 3 !== 0) {
-    return err(
-      tangentInputError(
-        'indices',
-        indices.length,
-        'indices.length must be divisible by the triangle size of 3',
-      ),
+    return tangentInputError(
+      'indices',
+      indices.length,
+      'indices.length must be divisible by the triangle size of 3',
     );
   }
   for (let indexPosition = 0; indexPosition < indices.length; indexPosition++) {
     const index = indices[indexPosition];
     if (index === undefined || !Number.isInteger(index) || index < 0 || index >= vertexCount) {
-      return err(
-        tangentInputError(
-          'indices',
-          index ?? -1,
-          `indices[${indexPosition}] must be an integer in [0, ${vertexCount})`,
-        ),
+      return tangentInputError(
+        'indices',
+        index ?? -1,
+        `indices[${indexPosition}] must be an integer in [0, ${vertexCount})`,
       );
     }
   }
   return ok(vertexCount);
-}
-
-function accumulateCorner(
-  accumT: Float32Array,
-  accumSign: Float32Array,
-  vertex: number,
-  tx: number,
-  ty: number,
-  tz: number,
-  signedWeight: number,
-): void {
-  accumT[vertex * 3] = (accumT[vertex * 3] ?? 0) + tx;
-  accumT[vertex * 3 + 1] = (accumT[vertex * 3 + 1] ?? 0) + ty;
-  accumT[vertex * 3 + 2] = (accumT[vertex * 3 + 2] ?? 0) + tz;
-  accumSign[vertex] = (accumSign[vertex] ?? 0) + signedWeight;
 }
 
 /**
@@ -229,101 +202,13 @@ export function computeTangentVec4(
   // the running sum is the per-vertex .w handedness.
   const accumT = new Float32Array(vertexCount * 3);
   const accumSign = new Float32Array(vertexCount);
-  let validTriangleCount = 0;
-
-  const triangleCount = indices !== undefined ? indices.length / 3 : vertexCount / 3;
-
-  for (let tri = 0; tri < triangleCount; tri++) {
-    const i0 = indices !== undefined ? (indices[tri * 3] ?? 0) : tri * 3;
-    const i1 = indices !== undefined ? (indices[tri * 3 + 1] ?? 0) : tri * 3 + 1;
-    const i2 = indices !== undefined ? (indices[tri * 3 + 2] ?? 0) : tri * 3 + 2;
-
-    const p0x = positions[i0 * 3] ?? 0;
-    const p0y = positions[i0 * 3 + 1] ?? 0;
-    const p0z = positions[i0 * 3 + 2] ?? 0;
-    const p1x = positions[i1 * 3] ?? 0;
-    const p1y = positions[i1 * 3 + 1] ?? 0;
-    const p1z = positions[i1 * 3 + 2] ?? 0;
-    const p2x = positions[i2 * 3] ?? 0;
-    const p2y = positions[i2 * 3 + 1] ?? 0;
-    const p2z = positions[i2 * 3 + 2] ?? 0;
-
-    const u0 = uvs[i0 * 2] ?? 0;
-    const v0 = uvs[i0 * 2 + 1] ?? 0;
-    const u1 = uvs[i1 * 2] ?? 0;
-    const v1 = uvs[i1 * 2 + 1] ?? 0;
-    const u2 = uvs[i2 * 2] ?? 0;
-    const v2 = uvs[i2 * 2 + 1] ?? 0;
-
-    const dP1x = p1x - p0x;
-    const dP1y = p1y - p0y;
-    const dP1z = p1z - p0z;
-    const dP2x = p2x - p0x;
-    const dP2y = p2y - p0y;
-    const dP2z = p2z - p0z;
-
-    const dU1 = u1 - u0;
-    const dV1 = v1 - v0;
-    const dU2 = u2 - u0;
-    const dV2 = v2 - v0;
-
-    const det = dU1 * dV2 - dU2 * dV1;
-    if (Math.abs(det) < EPSILON) {
-      // degenerate UV (collinear / zero-area in UV space); skip
-      continue;
-    }
-    const invDet = 1 / det;
-    const tx = invDet * (dV2 * dP1x - dV1 * dP2x);
-    const ty = invDet * (dV2 * dP1y - dV1 * dP2y);
-    const tz = invDet * (dV2 * dP1z - dV1 * dP2z);
-
-    // Face area (cross product magnitude / 2). Used as accumulation weight.
-    const cx = dP1y * dP2z - dP1z * dP2y;
-    const cy = dP1z * dP2x - dP1x * dP2z;
-    const cz = dP1x * dP2y - dP1y * dP2x;
-    const faceArea = 0.5 * Math.sqrt(cx * cx + cy * cy + cz * cz);
-    if (faceArea < EPSILON) continue;
-    validTriangleCount += 1;
-
-    const signDet = det >= 0 ? 1 : -1;
-    const signedWeight = faceArea * signDet;
-
-    accumulateCorner(
-      accumT,
-      accumSign,
-      i0,
-      tx * faceArea,
-      ty * faceArea,
-      tz * faceArea,
-      signedWeight,
-    );
-    accumulateCorner(
-      accumT,
-      accumSign,
-      i1,
-      tx * faceArea,
-      ty * faceArea,
-      tz * faceArea,
-      signedWeight,
-    );
-    accumulateCorner(
-      accumT,
-      accumSign,
-      i2,
-      tx * faceArea,
-      ty * faceArea,
-      tz * faceArea,
-      signedWeight,
-    );
-  }
+  const validTriangleCount = accumulateTriangleTangents(positions, uvs, indices, accumT, accumSign);
 
   if (validTriangleCount === 0) {
-    return err(
-      tangentInputError(
-        'tangent',
-        0,
-        'material-tangent-required: no triangle has a valid UV-derived tangent',
-      ),
+    return tangentInputError(
+      'tangent',
+      0,
+      'material-tangent-required: no triangle has a valid UV-derived tangent',
     );
   }
 

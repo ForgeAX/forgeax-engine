@@ -28,12 +28,11 @@ export function prepareAudioBuses(
 ): Result<readonly AudioBus[], AudioError> {
   const fail = (reason: string) =>
     err(
-      new AudioError({
-        code: 'control-failed',
-        expected: 'a bounded acyclic audio graph with one output',
-        hint: 'use unique bus IDs, one null parent, valid references and finite non-negative gains',
-        detail: { code: 'control-failed', reason },
-      }),
+      AudioError.fromDetail(
+        'a bounded acyclic audio graph with one output',
+        { code: 'control-failed', reason },
+        'use unique bus IDs, one null parent, valid references and finite non-negative gains',
+      ),
     );
   if (input.length < 1 || input.length > 64) return fail('bus count must be 1..64');
   const buses: AudioBus[] = [];

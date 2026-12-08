@@ -1,9 +1,9 @@
 import { isValidAssetGuidString } from '@forgeax/engine-types';
+import { sha1 } from '@noble/hashes/legacy.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { uuidv7obj } from 'uuidv7';
 import { PackError } from './errors.js';
-import { uuidV5 } from './uuid-v5.js';
 
 /** Asset byte identity is declared by the realm-neutral Types contract. */
 export type AssetGuid = import('@forgeax/engine-types').AssetGuid;
@@ -83,9 +83,7 @@ export function packSourceKeyFailure(
 function dashFormToBytes(dashForm: string): Uint8Array {
   const hex = dashForm.replace(/-/g, '');
   const bytes = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
+  for (let i = 0; i < 16; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   return bytes;
 }
 
@@ -115,9 +113,8 @@ export const PackageId = {
 } as const;
 
 function derivedGuid(namespace: PackageId, sourceKey: string): AssetGuid {
-  if (!(namespace instanceof Uint8Array) || namespace.byteLength !== 16) {
+  if (!(namespace instanceof Uint8Array) || namespace.byteLength !== 16)
     throw new TypeError('AssetGuid.derive requires a 16-byte PackageId');
-  }
   if (!isValidPackSourceKey(sourceKey)) {
     // A thrown programmer error still carries the structured fields, so Pack
     // build and CLI boundaries forward it instead of reducing it to a message.
@@ -129,7 +126,15 @@ function derivedGuid(namespace: PackageId, sourceKey: string): AssetGuid {
       failure,
     );
   }
-  return brand(uuidV5(namespace, sourceKey));
+  const nameBytes = new TextEncoder().encode(sourceKey);
+  const input = new Uint8Array(namespace.byteLength + nameBytes.byteLength);
+  input.set(namespace, 0);
+  input.set(nameBytes, namespace.byteLength);
+  const result = sha1(input).slice(0, 16);
+  // RFC 4122: UUID version 5, RFC variant.
+  result[6] = ((result[6] ?? 0) & 0x0f) | 0x50;
+  result[8] = ((result[8] ?? 0) & 0x3f) | 0x80;
+  return brand(result);
 }
 
 /**
@@ -144,7 +149,7 @@ export const AssetGuid = {
    * Never throws for expected failures (requirements §4.2 / §14 / charter proposition 4).
    */
   parse(dashForm: string): GuidResult<AssetGuid, PackError> {
-    if (!isValidAssetGuidString(dashForm)) {
+    if (!isValidAssetGuidString(dashForm))
       return {
         ok: false,
         error: new PackError({
@@ -157,7 +162,6 @@ export const AssetGuid = {
           },
         }),
       };
-    }
     return { ok: true, value: brand(dashFormToBytes(dashForm)) };
   },
 

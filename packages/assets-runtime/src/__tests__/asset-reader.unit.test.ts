@@ -3,7 +3,7 @@ import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import type { MaterialAsset, MaterialRootAsset } from '@forgeax/engine-types';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { AssetRegistry } from '../asset-registry';
-import { readMaterialContent } from '../internal/resolve-asset';
+import { readMaterialContent } from '../internal';
 import { runtimeAssets } from '../internal/runtime-assets';
 import { prepareRuntimeAsset } from '../runtime-asset-prepare';
 import { publishRuntimeAssets } from './fixtures/runtime-publication';
@@ -105,7 +105,7 @@ describe('prepared material content', () => {
       mat({
         parameters: [
           { name: 'baseColor', type: 'color', default: [1, 1, 1, 1] },
-          { name: 'subsurfaceWeight', type: 'f32', default: 1 },
+          { name: 'scatterMask', type: 'f32', default: 1 },
           { name: 'baseColorTexture', type: 'texture' },
         ],
         values: { baseColorTexture: 'inactive' },

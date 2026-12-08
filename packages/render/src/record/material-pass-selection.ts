@@ -1,5 +1,6 @@
 import type { MaterialSurfacePassKind, PassSelector } from '@forgeax/engine-types';
 import type { MaterialSnapshot } from '../render-system-extract';
+import type { FrameList } from '../scene/frame-list';
 import type { AcceptedMaterial } from '../scene/material-dispatch';
 import { matchPass } from '../systems/pass-selector';
 import { standardTransmissionValue } from '../transmission/projection';
@@ -13,6 +14,18 @@ const WATER_RECORD_PASSES = {
   'water-forward-color': ['forward-color', 'fs_water_forward_color'],
   'water-forward-color-temporal': ['forward-color-temporal', 'fs_water_forward_color_temporal'],
   'water-forward-color-velocity': ['forward-color-velocity', 'fs_water_forward_color_velocity'],
+  'water-deferred-compact': ['deferred-compact', 'fs_water_deferred_compact'],
+  'water-deferred-compact-velocity': [
+    'deferred-compact-velocity',
+    'fs_water_deferred_compact_velocity',
+  ],
+  'water-deferred-compact-temporal': [
+    'deferred-compact-temporal',
+    'fs_water_deferred_compact_temporal',
+  ],
+  'water-deferred-full': ['deferred-full', 'fs_water_deferred_full'],
+  'water-deferred-full-velocity': ['deferred-full-velocity', 'fs_water_deferred_full_velocity'],
+  'water-deferred-full-temporal': ['deferred-full-temporal', 'fs_water_deferred_full_temporal'],
   'water-shadow': ['shadow', 'fs_water_shadow'],
   'water-velocity': ['velocity', 'fs_water_velocity'],
 } as const satisfies Record<string, readonly [MaterialSurfacePassKind, string]>;
@@ -87,24 +100,19 @@ export function materialMatchesPass(
 ): boolean {
   if (mode !== undefined && !matchesRecordMode(material.snapshot, mode)) return false;
   if (isSurfaceRecordMode(mode)) return true;
-  if (selector !== undefined) {
-    let selected = false;
-    for (const pass of material.passes) {
-      if (matchPass(pass.tags, selector)) {
-        selected = true;
-        break;
-      }
-    }
-    if (!selected) return false;
-  }
-  if (excludeSelector !== undefined)
-    for (const pass of material.passes) if (matchPass(pass.tags, excludeSelector)) return false;
+  if (selector !== undefined && !material.passes.some((pass) => matchPass(pass.tags, selector)))
+    return false;
+  if (
+    excludeSelector !== undefined &&
+    material.passes.some((pass) => matchPass(pass.tags, excludeSelector))
+  )
+    return false;
   return true;
 }
 
 /** FrameList.at also accepts negative and fractional indices. A draw address never does. */
 export function submittedMaterialRow(
-  slots: import('../scene/frame-list').FrameList<readonly number[]>,
+  slots: FrameList<readonly number[]>,
   row: number,
 ): readonly number[] | undefined {
   return Number.isInteger(row) && row >= 0 ? slots.at(row) : undefined;

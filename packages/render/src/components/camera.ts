@@ -196,43 +196,49 @@ export function validateCameraExposure(exposure: CameraExposure): CameraExposure
   );
 }
 
+function assertCameraRange(
+  code: CameraErrorCode,
+  field: string,
+  value: number,
+  min: number,
+  max: number,
+  hint = `set Camera.${field} to a finite value in [${min}, ${max}]`,
+): void {
+  if (!Number.isFinite(value) || value < min || value > max) {
+    throw cameraError(code, field, value, `a finite value in [${min}, ${max}]`, hint);
+  }
+}
+
 /** Validate the Camera-owned white-balance and LUT authoring fields. */
 export function validateCameraColorGrading(
   temperature: number,
   tint: number,
   colorLutStrength: number,
 ): void {
-  if (
-    !Number.isFinite(temperature) ||
-    temperature < CAMERA_TEMPERATURE_MIN ||
-    temperature > CAMERA_TEMPERATURE_MAX
-  ) {
-    throw cameraError(
-      'camera-color-grading-invalid',
+  for (const [field, value, min, max, hint] of [
+    [
       'temperature',
       temperature,
-      `a finite value in [${CAMERA_TEMPERATURE_MIN}, ${CAMERA_TEMPERATURE_MAX}]`,
+      CAMERA_TEMPERATURE_MIN,
+      CAMERA_TEMPERATURE_MAX,
       'set Camera.temperature to a supported Kelvin value',
-    );
-  }
-  if (!Number.isFinite(tint) || tint < CAMERA_TINT_MIN || tint > CAMERA_TINT_MAX) {
-    throw cameraError(
-      'camera-color-grading-invalid',
+    ],
+    [
       'tint',
       tint,
-      `a finite value in [${CAMERA_TINT_MIN}, ${CAMERA_TINT_MAX}]`,
+      CAMERA_TINT_MIN,
+      CAMERA_TINT_MAX,
       'set Camera.tint to a normalized value between -1 and 1',
-    );
-  }
-  if (!Number.isFinite(colorLutStrength) || colorLutStrength < 0 || colorLutStrength > 1) {
-    throw cameraError(
-      'camera-color-grading-invalid',
+    ],
+    [
       'colorLutStrength',
       colorLutStrength,
-      'a finite value in [0, 1]',
+      0,
+      1,
       'set Camera.colorLutStrength to zero to disable the LUT or a blend in [0, 1]',
-    );
-  }
+    ],
+  ] as const)
+    assertCameraRange('camera-color-grading-invalid', field, value, min, max, hint);
 }
 
 /**
@@ -299,31 +305,27 @@ export const TONEMAP_NEUTRAL = TONEMAP_SHADER_MODE.neutral;
 /** Numeric encoding of the Unreal Filmic tonemap path (Unreal default settings). */
 export const TONEMAP_UE_FILMIC = TONEMAP_SHADER_MODE.ueFilmic;
 
+const TONEMAP_TO_U32: Readonly<Record<Tonemap, number>> = {
+  none: TONEMAP_NONE,
+  'reinhard-extended': TONEMAP_REINHARD_EXTENDED,
+  reinhard: TONEMAP_REINHARD,
+  linear: TONEMAP_LINEAR,
+  cineon: TONEMAP_CINEON,
+  'aces-filmic': TONEMAP_ACES_FILMIC,
+  agx: TONEMAP_AGX,
+  neutral: TONEMAP_NEUTRAL,
+  'ue-filmic': TONEMAP_UE_FILMIC,
+};
+const U32_TO_TONEMAP = new Map<number, Tonemap>(
+  (Object.entries(TONEMAP_TO_U32) as [Tonemap, number][]).map(([mode, id]) => [id, mode]),
+);
+
 /**
  * Map a `camera.tonemap` numeric value to the closed `Tonemap` string-literal
  * union. Unknown values fall back to `'none'` for defensive schema decoding.
  */
 export function tonemapFromF32(value: number): Tonemap {
-  switch (value) {
-    case TONEMAP_REINHARD_EXTENDED:
-      return 'reinhard-extended';
-    case TONEMAP_REINHARD:
-      return 'reinhard';
-    case TONEMAP_LINEAR:
-      return 'linear';
-    case TONEMAP_CINEON:
-      return 'cineon';
-    case TONEMAP_ACES_FILMIC:
-      return 'aces-filmic';
-    case TONEMAP_AGX:
-      return 'agx';
-    case TONEMAP_NEUTRAL:
-      return 'neutral';
-    case TONEMAP_UE_FILMIC:
-      return 'ue-filmic';
-    default:
-      return 'none';
-  }
+  return U32_TO_TONEMAP.get(value) ?? 'none';
 }
 
 /**
@@ -335,26 +337,7 @@ export function tonemapFromF32(value: number): Tonemap {
  * on the LDR path, so 0 is only ever a placeholder).
  */
 export function tonemapToU32(mode: Tonemap): number {
-  switch (mode) {
-    case 'reinhard-extended':
-      return TONEMAP_REINHARD_EXTENDED;
-    case 'reinhard':
-      return TONEMAP_REINHARD;
-    case 'linear':
-      return TONEMAP_LINEAR;
-    case 'cineon':
-      return TONEMAP_CINEON;
-    case 'aces-filmic':
-      return TONEMAP_ACES_FILMIC;
-    case 'agx':
-      return TONEMAP_AGX;
-    case 'neutral':
-      return TONEMAP_NEUTRAL;
-    case 'ue-filmic':
-      return TONEMAP_UE_FILMIC;
-    case 'none':
-      return TONEMAP_NONE;
-  }
+  if (Object.hasOwn(TONEMAP_TO_U32, mode)) return TONEMAP_TO_U32[mode];
   throw cameraError(
     'camera-tonemap-invalid',
     'tonemap',
@@ -416,18 +399,23 @@ export function isTemporalAntialias(value: Antialias | undefined): value is 'taa
   return value === 'taa' || value === 'tsr';
 }
 
+const ANTIALIAS_BY_CODE: readonly Antialias[] = [
+  'none',
+  'fxaa',
+  'msaa',
+  'taa',
+  'smaa',
+  'tsr',
+  'msaa-fxaa',
+];
+
 /**
  * Map a `camera.antialias` numeric value to the closed `Antialias`
  * string-literal union. Invalid values fail-fast with structured error (charter P3).
  */
 export function antialiasFromF32(value: number): Antialias {
-  if (value === ANTIALIAS_NONE) return 'none';
-  if (value === ANTIALIAS_FXAA) return 'fxaa';
-  if (value === ANTIALIAS_MSAA) return 'msaa';
-  if (value === ANTIALIAS_MSAA_FXAA) return 'msaa-fxaa';
-  if (value === ANTIALIAS_TAA) return 'taa';
-  if (value === ANTIALIAS_SMAA) return 'smaa';
-  if (value === ANTIALIAS_TSR) return 'tsr';
+  const mode = Number.isInteger(value) ? ANTIALIAS_BY_CODE[value] : undefined;
+  if (mode !== undefined) return mode;
   throw cameraError(
     'camera-antialias-invalid',
     'antialias',
@@ -549,18 +537,6 @@ export function bloomEnabledFromF32(value: number): BloomEnabled {
   );
 }
 
-function validateBloomRange(field: string, value: number, min: number, max: number): void {
-  if (!Number.isFinite(value) || value < min || value > max) {
-    throw cameraError(
-      'camera-bloom-invalid',
-      field,
-      value,
-      `a finite value in [${min}, ${max}]`,
-      `set Camera.${field} to a finite value in [${min}, ${max}]`,
-    );
-  }
-}
-
 /** Validate the complete Camera-owned Bloom contract at the extract boundary. */
 export function validateCameraBloom(
   bloom: number,
@@ -570,25 +546,13 @@ export function validateCameraBloom(
   radius: number,
 ): BloomEnabled {
   const enabled = bloomEnabledFromF32(bloom);
-  validateBloomRange(
-    'bloomThreshold',
-    threshold,
-    CAMERA_BLOOM_THRESHOLD_MIN,
-    CAMERA_BLOOM_THRESHOLD_MAX,
-  );
-  validateBloomRange(
-    'bloomIntensity',
-    intensity,
-    CAMERA_BLOOM_INTENSITY_MIN,
-    CAMERA_BLOOM_INTENSITY_MAX,
-  );
-  validateBloomRange(
-    'bloomSmoothWidth',
-    smoothWidth,
-    CAMERA_BLOOM_SMOOTH_WIDTH_MIN,
-    CAMERA_BLOOM_SMOOTH_WIDTH_MAX,
-  );
-  validateBloomRange('bloomRadius', radius, CAMERA_BLOOM_RADIUS_MIN, CAMERA_BLOOM_RADIUS_MAX);
+  for (const [field, value, min, max] of [
+    ['bloomThreshold', threshold, CAMERA_BLOOM_THRESHOLD_MIN, CAMERA_BLOOM_THRESHOLD_MAX],
+    ['bloomIntensity', intensity, CAMERA_BLOOM_INTENSITY_MIN, CAMERA_BLOOM_INTENSITY_MAX],
+    ['bloomSmoothWidth', smoothWidth, CAMERA_BLOOM_SMOOTH_WIDTH_MIN, CAMERA_BLOOM_SMOOTH_WIDTH_MAX],
+    ['bloomRadius', radius, CAMERA_BLOOM_RADIUS_MIN, CAMERA_BLOOM_RADIUS_MAX],
+  ] as const)
+    assertCameraRange('camera-bloom-invalid', field, value, min, max);
   return enabled;
 }
 
@@ -690,6 +654,8 @@ export const Camera = defineComponent('Camera', {
   top: { type: 'f32', default: 1 },
   /** Optional view effects; configured tone/output transfer and raster MSAA remain active. */
   postProcessing: { type: 'bool', default: true },
+  /** Ordered material handles applied to this view after tone mapping. */
+  postEffects: { type: 'array<asset<material>>', default: [] },
   tonemap: { type: 'f32', default: 0 },
   exposure: { type: 'f32', default: 1.0 },
   exposureMode: { type: 'f32', default: CAMERA_EXPOSURE_MODE_MANUAL },
@@ -900,47 +866,26 @@ function cameraColorGradingColumns(
 // cannot express.  Per AC-07, the factories are kept; only the POD type
 // and default literals are derived from the Camera token (SSOT).
 
-interface CameraPerspectiveOpts {
-  /** Vertical angle in radians, strictly between 0 and Math.PI. */
-  fov: number;
-  aspect: number;
+interface CameraCommonOpts extends CameraColorGradingOpts {
   near?: number;
   far?: number;
   projectionOffset?: readonly [number, number];
-  /**
-   * feat-20260617-host-engine-contract-and-video-cutscene / M3: when true
-   * (the schema default), the aspect-sync sidecar on the createApp(canvas)
-   * path overwrites `aspect` with `canvas.width / canvas.height` every frame.
-   * Omit it for the default-correct behaviour; set `false` to opt out (the
-   * factory then leaves `aspect` under your control -- render-to-texture,
-   * split-screen). Cameras built on the bare `createRenderer` path never
-   * receive aspect-sync regardless of this flag.
-   */
-  autoAspect?: boolean;
   postProcessing?: boolean;
-  exposure?: CameraExposure;
-  temperature?: number;
-  tint?: number;
-  colorLut?: CameraPod['colorLut'];
-  generatedColorLut?: CameraPod['generatedColorLut'];
-  colorLutStrength?: number;
+  postEffects?: CameraPod['postEffects'];
 }
 
-interface CameraOrthographicOpts {
+interface CameraPerspectiveOpts extends CameraCommonOpts {
+  /** Vertical angle in radians, strictly between 0 and Math.PI. */
+  fov: number;
+  aspect: number;
+  autoAspect?: boolean;
+}
+
+interface CameraOrthographicOpts extends CameraCommonOpts {
   left: number;
   right: number;
   bottom: number;
   top: number;
-  near?: number;
-  far?: number;
-  projectionOffset?: readonly [number, number];
-  postProcessing?: boolean;
-  exposure?: CameraExposure;
-  temperature?: number;
-  tint?: number;
-  colorLut?: CameraPod['colorLut'];
-  generatedColorLut?: CameraPod['generatedColorLut'];
-  colorLutStrength?: number;
 }
 
 // The component schema supplies the factory defaults. Each product owns its
@@ -959,101 +904,38 @@ function cameraLensOffset(value: ArrayLike<number> | undefined): Float32Array {
   return new Float32Array(source);
 }
 
-/**
- * Convenience factory: perspective CameraData POD.
- *
- * `fov` and `aspect` are required (no sensible universal default).
- * `near` defaults to 0.1, `far` defaults to 2000.
- * Orthographic quartet defaults to [-1, 1]x[-1, 1]; tonemap defaults to
- * TONEMAP_NONE (0-overhead path).
- *
- * When `autoAspect` is `true` (the default once shipped in M3), the
- * aspect-sync sidecar on the `createApp(canvas)` path automatically writes
- * `canvas.width / canvas.height` into `Camera.aspect` every frame. Set
- * `autoAspect = false` to opt out (render-to-texture, split-screen).
- * Cameras on the `createRenderer` path do not receive aspect-sync.
- *
- * @see {@link https://github.com/ForgeAX/forgeax-engine/blob/main/docs/how-to/2026-06-18-host-engine-contract.md | Host-engine contract SSOT}
- *
- * @example
- * ```ts
- * import { Camera, perspective } from '@forgeax/engine-render';
- * world.spawn(
- *   { component: Camera, data: perspective({ fov: Math.PI / 3, aspect: 4 / 3 }) }
- * ).unwrap();
- * ```
- *
- * @example With explicit near/far:
- * ```ts
- * const camData = perspective({ fov: Math.PI / 4, aspect: 16 / 9, near: 0.01, far: 1000 });
- * world.spawn({ component: Camera, data: camData }).unwrap();
- * ```
- *
- * @example With non-default clear color (default is `[0, 0, 0, 0]`).
- * `clearColor` is an inline `array<f32,4>` field on `Camera`; spread the
- * factory then override:
- * ```ts
- * world.spawn({
- *   component: Camera,
- *   data: { ...perspective({ fov: Math.PI / 3, aspect: 4 / 3 }), clearColor: [0, 1, 0, 1] },
- * }).unwrap();
- * ```
- */
-export function perspective(opts: CameraPerspectiveOpts): CameraPod {
+function cameraBasePod(opts: CameraCommonOpts): CameraPod {
   return {
     ...cameraColumnDefaults,
+    postEffects: [...(opts.postEffects ?? [])],
     clearColor: new Float32Array(cameraColumnDefaults.clearColor),
-    fov: validateCameraPerspectiveFov(opts.fov),
-    aspect: opts.aspect,
     ...(opts.near === undefined ? {} : { near: opts.near }),
     ...(opts.far === undefined ? {} : { far: opts.far }),
-    projection: CAMERA_PROJECTION_PERSPECTIVE,
-    ...(opts.autoAspect !== undefined ? { autoAspect: opts.autoAspect } : {}),
     ...(opts.postProcessing === undefined ? {} : { postProcessing: opts.postProcessing }),
     projectionOffset: cameraLensOffset(opts.projectionOffset),
     ...cameraColorGradingColumns(opts),
   };
 }
 
-/**
- * Convenience factory: orthographic CameraData POD.
- *
- * All four ortho bounds (`left` / `right` / `bottom` / `top`) are required.
- * `near` defaults to 0.1, `far` defaults to 2000.
- * Perspective fields get sentinel defaults (fov=0, aspect=1) for column
- * alignment with the 12-field schema.
- *
- * @example
- * ```ts
- * import { Camera, orthographic } from '@forgeax/engine-render';
- * world.spawn(
- *   { component: Camera, data: orthographic({
- *     left: -10, right: 10, bottom: -10, top: 10,
- *   }) }
- * ).unwrap();
- * ```
- *
- * @example Screen-aligned orthographic for pixel-unit rendering:
- * ```ts
- * const camData = orthographic({ left: 0, right: 800, bottom: 600, top: 0 });
- * world.spawn({ component: Camera, data: camData }).unwrap();
- * ```
- */
+export function perspective(opts: CameraPerspectiveOpts): CameraPod {
+  return {
+    ...cameraBasePod(opts),
+    fov: validateCameraPerspectiveFov(opts.fov),
+    aspect: opts.aspect,
+    projection: CAMERA_PROJECTION_PERSPECTIVE,
+    ...(opts.autoAspect !== undefined ? { autoAspect: opts.autoAspect } : {}),
+  };
+}
+
 export function orthographic(opts: CameraOrthographicOpts): CameraPod {
   return {
-    ...cameraColumnDefaults,
-    clearColor: new Float32Array(cameraColumnDefaults.clearColor),
+    ...cameraBasePod(opts),
     fov: 0,
     aspect: 1,
-    ...(opts.near === undefined ? {} : { near: opts.near }),
-    ...(opts.far === undefined ? {} : { far: opts.far }),
     projection: CAMERA_PROJECTION_ORTHOGRAPHIC,
-    ...(opts.postProcessing === undefined ? {} : { postProcessing: opts.postProcessing }),
     left: opts.left,
     right: opts.right,
     bottom: opts.bottom,
     top: opts.top,
-    projectionOffset: cameraLensOffset(opts.projectionOffset),
-    ...cameraColorGradingColumns(opts),
   };
 }

@@ -1,4 +1,4 @@
-import { PhysicsError } from './errors.js';
+import { PhysicsError } from '@forgeax/engine-types';
 
 /** Startup configuration shared by the 2D and 3D physics plugins. */
 export interface PhysicsOptions {
@@ -10,36 +10,43 @@ export interface PhysicsOptions {
   readonly profileNativeStepTimings?: boolean;
 }
 
-export function validateAsyncResultsInterpolation(value = true): boolean {
+function validateBooleanOption(
+  field: 'asyncResultsInterpolation' | 'profileNativeStepTimings',
+  value: boolean,
+  hint: string,
+): boolean {
   if (typeof value !== 'boolean')
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: 'asyncResultsInterpolation is a boolean',
-      hint: 'set the physics results interpolation policy to true or false',
-      detail: { code: 'invalid-body-config', field: 'asyncResultsInterpolation', value },
-    });
+    throw PhysicsError.fromDetail(
+      `${field} is a boolean`,
+      { code: 'invalid-body-config', field, value },
+      hint,
+    );
   return value;
 }
 
+export function validateAsyncResultsInterpolation(value = true): boolean {
+  return validateBooleanOption(
+    'asyncResultsInterpolation',
+    value,
+    'set the physics results interpolation policy to true or false',
+  );
+}
+
 export function validateProfileNativeStepTimings(value = false): boolean {
-  if (typeof value !== 'boolean')
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: 'profileNativeStepTimings is a boolean',
-      hint: 'set profileNativeStepTimings to true or false',
-      detail: { code: 'invalid-body-config', field: 'profileNativeStepTimings', value },
-    });
-  return value;
+  return validateBooleanOption(
+    'profileNativeStepTimings',
+    value,
+    'set profileNativeStepTimings to true or false',
+  );
 }
 
 /** Validate before allocating a native World; never silently clamp authored precision. */
 export function validateSolverIterations(value = 4): number {
   if (!Number.isInteger(value) || value < 1 || value > 32)
-    throw new PhysicsError({
-      code: 'invalid-body-config',
-      expected: 'solverIterations is an integer in [1,32]',
-      hint: 'set physics plugin solverIterations to an integer in [1,32], or omit it for 4',
-      detail: { code: 'invalid-body-config', field: 'solverIterations', value },
-    });
+    throw PhysicsError.fromDetail(
+      'solverIterations is an integer in [1,32]',
+      { code: 'invalid-body-config', field: 'solverIterations', value },
+      'set physics plugin solverIterations to an integer in [1,32], or omit it for 4',
+    );
   return value;
 }

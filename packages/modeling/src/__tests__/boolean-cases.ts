@@ -1,6 +1,8 @@
+import { atan2, cos, sin } from '../dmath';
 import type { Tuple3 } from '../geom';
 import { type Model, model, type OpReport } from '../model';
 import { sel } from '../selectors';
+import { mulberry32 } from './support/fuzz';
 
 /**
  * Design 16 boolean spike gate set: parametric hard-surface parts (plate holes, slot
@@ -33,20 +35,11 @@ export interface IdentityCheck {
   readonly shared: number;
 }
 
-function rng(seed: number): () => number {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = s;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+export function prism(n: number, r: number, h: number): number {
+  return (n / 2) * r * r * sin((2 * Math.PI) / n) * h;
 }
 
-export function prism(n: number, r: number, h: number): number {
-  return (n / 2) * r * r * Math.sin((2 * Math.PI) / n) * h;
-}
+const asin = (x: number): number => atan2(x, Math.sqrt(1 - x * x));
 
 const round = (x: number, step = 0.001) => Math.round(x / step) * step;
 
@@ -71,7 +64,7 @@ function differenceWithIdentity(
 }
 
 function plateHoles(seed: number): SpikeCase {
-  const r = rng(seed);
+  const r = mulberry32(seed);
   const cols = 1 + Math.floor(r() * 6);
   const rows = 1 + Math.floor(r() * 4);
   const segments = 8 + 2 * Math.floor(r() * 9);
@@ -106,7 +99,7 @@ function plateHoles(seed: number): SpikeCase {
 }
 
 function slots(seed: number): SpikeCase {
-  const r = rng(seed);
+  const r = mulberry32(seed);
   const count = 1 + Math.floor(r() * 5);
   const rounded = r() < 0.6;
   const blind = r() < 0.4;
@@ -156,7 +149,7 @@ function slots(seed: number): SpikeCase {
 }
 
 function nested(seed: number): SpikeCase {
-  const r = rng(seed);
+  const r = mulberry32(seed);
   const t = round(0.015 + r() * 0.015);
   const L = round(0.12 + r() * 0.1);
   const W = round(0.1 + r() * 0.08);
@@ -223,7 +216,7 @@ function nested(seed: number): SpikeCase {
 }
 
 function coplanar(seed: number): SpikeCase {
-  const r = rng(seed);
+  const r = mulberry32(seed);
   const kind = Math.floor(r() * 5);
   const a = round(0.05 + r() * 0.1);
   const b = round(0.04 + r() * 0.08);
@@ -281,7 +274,7 @@ function coplanar(seed: number): SpikeCase {
 }
 
 function radial(seed: number): SpikeCase {
-  const r = rng(seed);
+  const r = mulberry32(seed);
   const count = 3 + Math.floor(r() * 6);
   const kind = Math.floor(r() * 3);
   const segments = 8 + 4 * Math.floor(r() * 3);
@@ -325,11 +318,7 @@ function radial(seed: number): SpikeCase {
       m.cylinder({ radiusTop: R, radiusBottom: R, height: t, radialSegments: 48, label: 'disk' });
       for (let i = 0; i < count; i++) {
         const angle = ((2 * Math.PI) / count) * i;
-        const center: [number, number, number] = [
-          Math.cos(angle) * R * 0.6,
-          0,
-          Math.sin(angle) * R * 0.6,
-        ];
+        const center: [number, number, number] = [cos(angle) * R * 0.6, 0, sin(angle) * R * 0.6];
         if (kind === 0) {
           tools.cylinder({
             radiusTop: hole,
@@ -377,7 +366,7 @@ function radial(seed: number): SpikeCase {
  * spoke plane meets the lip, so split planes graze long spoke-face triangle edges.
  */
 function radialWindows(seed: number): SpikeCase {
-  const r = rng(seed);
+  const r = mulberry32(seed);
   const spokes = 5 + Math.floor(r() * 8);
   const R = round(0.2 + r() * 0.1, 0.0005);
   const share = 0.35 + r() * 0.35;
@@ -410,11 +399,7 @@ function radialWindows(seed: number): SpikeCase {
       const step = (2 * Math.PI) / spokes;
       const front = sel.inBox([-1, t - 1e-6, -1], [1, t + 1e-6, 1]);
       for (let k = 0; k < spokes; k++) {
-        const normal = (a: number, sign: number): Tuple3 => [
-          sign * Math.cos(a),
-          0,
-          -sign * Math.sin(a),
-        ];
+        const normal = (a: number, sign: number): Tuple3 => [sign * cos(a), 0, -sign * sin(a)];
         const from = normal(k * step - step / 2, 1);
         const to = normal(k * step + step / 2, -1);
         const slack = (n: Tuple3): Tuple3 => [-n[0] * 1e-6, 0, -n[2] * 1e-6];
@@ -427,11 +412,10 @@ function radialWindows(seed: number): SpikeCase {
       }
       const half = (radius: number) => (share * step * radius) / 2;
       const at = (radius: number, angle: number): [number, number] => [
-        radius * Math.sin(angle),
-        -radius * Math.cos(angle),
+        radius * sin(angle),
+        -radius * cos(angle),
       ];
-      const side = (radius: number) =>
-        Math.asin(Math.min(0.45 * step * radius, half(radius)) / radius);
+      const side = (radius: number) => asin(Math.min(0.45 * step * radius, half(radius)) / radius);
       const ring: [number, number][] = [];
       const arc = (radius: number, from: number, to: number, n: number) => {
         for (let i = 0; i <= n; i++) ring.push(at(radius, from + ((to - from) * i) / n));
@@ -474,7 +458,7 @@ function radialWindows(seed: number): SpikeCase {
 }
 
 function freeform(seed: number): SpikeCase {
-  const r = rng(seed);
+  const r = mulberry32(seed);
   const count = 2 + Math.floor(r() * 5);
   const union = r() < 0.3;
   return {

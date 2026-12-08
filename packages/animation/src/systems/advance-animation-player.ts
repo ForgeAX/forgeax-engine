@@ -1,64 +1,26 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
-import { FixedTime, FixedUpdate, type ScheduleToken, Time, Update } from '@forgeax/engine-ecs';
-import { PropagateTransforms, TransformFixedSet, TransformSet } from '@forgeax/engine-scene';
-import { sampleChannel } from '../sample-channel';
-import { AnimationPlayback } from '../system-order';
-
-// @forgeax/engine-animation — advanceAnimationPlayer system (variable N-way blend).
-//
-// Per-tick: scans the variable-length SoA columns on each AnimationPlayer; for
-// each active slot (clips[i] != 0), advances times[i] += dt * speeds[i] (paused
-// gates the whole entity), samples the AnimationClip channels, and accumulates a
-// weighted pose into per-joint TRS accumulators. Once all slots are
-// folded in, each changed joint receives at most one `world.set(joint, Transform,
-// fullPose)` (research F-2 / F-7 / F-8 — single write per joint per tick).
-//
-// Variable N-slot (feat-20260713 M1 / w5): the fixed 4-slot cap is retired. The
-// four parallel columns (clips / times / weights / speeds) are variable
-// `array<T>` columns, so row queries expose them through each entity's resolved
-// component value; the flat-SoA row window used by the retired fixed schema no
-// longer applies. Each entity's columns are read back as
-// resolved TypedArrays via `world.get(entity, AnimationPlayer)` and the advanced
-// `times` column is written back via `world.set` (D-7: weights are never written
-// back; clamping is read-time only). The blend math (translation linear / scale
-// linear / rotation nlerp, per-channel sumW) is byte-for-byte unchanged from the
-// fixed schema — only the loop bound moved from a hard 4 to the column length.
-//
-// Blend math (plan-strategy D-1):
-//   - translation / scale: linear average — accumulator += w_i * v_i, then
-//     accumulator /= Σw_i (per-channel sumW).
-//   - rotation: nlerp — first valid quat fixes the sign reference; later
-//     quats negated when dot < 0 to take the short arc; accumulator += w * q;
-//     finalize = normalize(accumulator). nlerp (not slerp) per D-1 (research
-//     F-7: Three.js Normal-mode mathematical form).
-//   - per-channel sumW: a joint receiving translation from 2 slots and rotation
-//     from 1 slot normalizes each channel by its own sum. Slot weights need not
-//     be partitioned-by-1 (research F-2).
-//
-// Best-effort failure modes (AC-05, plan-strategy D-7 / D-9):
-//   - clips[i] == 0          : skip slot, no resolver call (AC-04)
-//   - resolver miss          : skip slot
-//   - weights[i] < 0         : clamped via max(0, w); not written back (D-7)
-//   - duration mismatch      : per-slot modulo on its own duration
-//   - channel target missing : skip channel
-//   - channel missing on slot: per-channel normalize covers it
-//
-// Structured diagnostic facts report these skips to subscribed observers
-// (channel-target-missing / channel-missing-on-some-slot), once per
-// (entity, channelKey, reason).
-//
-// Decision anchors:
-//   - requirements IS-2 / AC-03 / AC-04 / AC-05 (best-effort N-way blend)
-//   - plan-strategy D-1 (TRS accumulators + nlerp), D-3 (public Query, no
-//     query-backed lookup), D-7 (clamp without write-back), D-9 (negative speed
-//     natural reverse)
-//   - charter P4 (single Transform write per joint per tick)
-
-import type { EntityHandle, System, World } from '@forgeax/engine-ecs';
-import { defineSystem, defineSystemSet, ENTITY_NULL_RAW } from '@forgeax/engine-ecs';
+import {
+  defineSystem,
+  defineSystemSet,
+  ENTITY_NULL_RAW,
+  type EntityHandle,
+  FixedTime,
+  FixedUpdate,
+  type ScheduleToken,
+  type System,
+  Time,
+  Update,
+  type World,
+} from '@forgeax/engine-ecs';
 import { createStateProjection, type StateProjection } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
-import { MorphWeights, Transform } from '@forgeax/engine-scene';
+import {
+  MorphWeights,
+  PropagateTransforms,
+  Transform,
+  TransformFixedSet,
+  TransformSet,
+} from '@forgeax/engine-scene';
 import type { AnimationClip, AnimationTransformChannel } from '@forgeax/engine-types';
 import { err, ok } from '@forgeax/engine-types';
 import {
@@ -87,21 +49,14 @@ import {
   writeProperties,
 } from '../property-binding';
 import { AnimationRootMotion, prepareRootMotion, rootMotionPose } from '../root-motion';
+import { sampleChannel } from '../sample-channel';
+import { AnimationPlayback } from '../system-order';
 import { clearAnimationEvents, collectTimelineEvents, publishTimelineEvents } from '../timeline';
 
 /** The animation owner groups its installed simulation work. */
 export const AnimationSet = defineSystemSet({ name: 'animation' });
 
-/**
- * Advance all AnimationPlayer components by dt, blend the N active clips per
- * entity, and write one Transform per joint per tick. Returns void.
- *
- * Iteration walks every matching row through the injected Query (D-3). Variable
- * SoA columns are read through the row facade, so entity handles are collected first, then each
- * entity's columns are resolved to TypedArrays via `world.get` and the advanced
- * `times` written back via `world.set` (mutating the query bundle mid-walk would
- * be a compile error against the reader shape).
- */
+/** Advance all AnimationPlayer components by dt, blend N active clips, and write one Transform per joint. */
 export function advanceAnimationPlayer(world: World, dt: number): void {
   if (!world.frameArena.isActive) {
     world
@@ -143,11 +98,6 @@ export function advanceAnimationPlayer(world: World, dt: number): void {
   }
 }
 
-/**
- * Resolved per-entity AnimationPlayer columns (a `world.get` snapshot). Variable
- * columns alias the BufferPool slot bytes; the advanced `times` is written back
- * via `world.set`, never in place, so the snapshot is treated read-only here.
- */
 interface PlayerColumns {
   readonly clips: Uint32Array;
   readonly times: Float64Array;
@@ -159,17 +109,6 @@ interface PlayerColumns {
   readonly graph: number;
 }
 
-/**
- * Advance one entity's AnimationPlayer: validate the four parallel column
- * lengths at the evaluation entry (the single length chokepoint, D-5), walk the
- * N slots to collect the active set + advanced times, write the advanced `times`
- * column back, and fold the active slots into the joint pose.
- *
- * Length guard (AC-11 / D-5): variable columns are set field-by-field, so a
- * consumer that desyncs their lengths is rejected here with the structured
- * `animation-player-slot-length-mismatch` error rather than silently padded or
- * truncated.
- */
 function advanceOnePlayer(world: World, entityRaw: number, dt: number, scratch: PoseScratch): void {
   const entity = entityRaw as EntityHandle;
   const apRes = world.get(entity, AnimationPlayer);
@@ -228,12 +167,6 @@ function advanceOnePlayer(world: World, entityRaw: number, dt: number, scratch: 
       )
     : undefined;
 
-  // Persist the advanced times column (D-7: weights are never written back —
-  // negative-weight clamping is read-time only). Only `times` is set, so the
-  // clips / weights / speeds slots are left untouched.
-  // Externally sampled and paused players still evaluate their pose/events,
-  // but an unchanged clock is already validated World state. Avoid a managed
-  // array write and change publication when normalization did not alter it.
   let clockChanged = false;
   for (let index = 0; index < newTimes.length; index++) {
     if (!Object.is(newTimes[index], previousTimes[index])) {
@@ -248,17 +181,6 @@ function advanceOnePlayer(world: World, entityRaw: number, dt: number, scratch: 
   publishTimelineEvents(world, entity, events);
 }
 
-/**
- * Walk the N SoA slots for one entity: skip `clips[i]==0` (AC-04, no resolver
- * call), skip resolver miss, advance `times[i] += speeds[i]*dt` (paused gates
- * the entity per AC-05) into `newTimes`, wrap / clamp by clip duration based on
- * `looping`, and keep the slot if `max(0, weights[i]) > 0` (D-7 clamp without
- * write-back).
- *
- * The negative-speed reverse case (D-9) falls out naturally — `newTime`
- * goes negative, the looping branch's `+= duration` re-anchors it; the
- * looping=false branch clamps to 0.
- */
 function collectActiveSlotsAndAdvanceTimes(
   world: World,
   ap: PlayerColumns,
@@ -305,21 +227,6 @@ function collectActiveSlotsAndAdvanceTimes(
   return activeSlots;
 }
 
-/**
- * Target-write pass for one player: resolves its explicit target mirror and
- * folds every active-slot channel into a per-target TRS accumulator (linear
- * for translation/scale, nlerp with sign-fixed reference for rotation),
- * then writes one `world.set(joint, Transform, ...)` per touched joint.
- *
- * Diagnostic facts (D-2):
- *   - channel-target-missing: a clip channel ID does not resolve in this
- *     player's explicit target set. Once per (entityId, clip, chIdx).
- *   - channel-missing-on-some-slot: a (joint, kind) tuple is covered by
- *     some slot but missing on another. The warn is emitted once per
- *     (entityId, the-covering-slot's-clip, that-slot's-chIdx) so observers
- *     find the authoring point that has the channel; per-channel sumW
- *     normalize covers the runtime gap regardless.
- */
 interface ResolvedTarget {
   readonly entity: EntityHandle;
   readonly transform: boolean;
@@ -632,104 +539,74 @@ function resolveChannelTarget(
   expectedWeightCount: number | undefined,
   targetMap: TargetMap,
 ): ResolvedTarget | undefined {
+  const fail = (
+    reason:
+      | 'target-missing'
+      | 'transform-missing'
+      | 'target-id-duplicate'
+      | 'target-stale'
+      | 'morph-weights-missing'
+      | 'morph-weight-count-mismatch',
+    hint: string,
+    extra?: {
+      readonly target?: number;
+      readonly property?: AnimationTransformChannel['property'];
+      readonly expectedWeightCount?: number;
+      readonly actualWeightCount?: number;
+    },
+  ): undefined => {
+    emitAnimationDiagnostic(world, { player, clip, channel, targetId, reason, ...extra }, hint);
+  };
   const binding = targetMap.bindings.get(targetId);
-  if (binding === null) {
-    emitTargetDiagnostic(
-      world,
-      player,
-      clip,
-      channel,
-      targetId,
+  if (binding === null)
+    return fail(
       'target-id-duplicate',
       'assign a unique AnimationTargetId to each target owned by this player',
     );
-    return undefined;
-  }
-  if (binding !== undefined && !binding.transform) {
-    emitTargetDiagnostic(
-      world,
-      player,
-      clip,
-      channel,
-      targetId,
-      'transform-missing',
-      'attach Transform to the bound animation target',
-      binding.entity as number,
-    );
-    return undefined;
-  }
-  if (binding === undefined) {
-    emitTargetDiagnostic(
-      world,
-      player,
-      clip,
-      channel,
-      targetId,
+  if (binding !== undefined && !binding.transform)
+    return fail('transform-missing', 'attach Transform to the bound animation target', {
+      target: binding.entity as number,
+    });
+  if (binding === undefined)
+    return fail(
       targetMap.hasStaleTarget ? 'target-stale' : 'target-missing',
       targetMap.hasStaleTarget
         ? 'remove the stale target relation or bind a live replacement'
         : 'bind the matching AnimationTargetId to this player',
     );
-    return undefined;
-  }
   const target = binding.entity;
   if (property === 'weights') {
     const weights = world.get(target, MorphWeights);
-    if (!weights.ok) {
-      emitAnimationDiagnostic(
-        world,
+    if (!weights.ok)
+      return fail(
+        'morph-weights-missing',
+        'attach MorphWeights to the morph target entity before playing a weights channel',
         {
-          player,
-          clip,
-          channel,
-          targetId,
-          reason: 'morph-weights-missing',
           target: target as number,
           property,
           ...(expectedWeightCount === undefined ? {} : { expectedWeightCount }),
         },
-        'attach MorphWeights to the morph target entity before playing a weights channel',
       );
-      return undefined;
-    }
-    if (expectedWeightCount !== undefined && weights.value.weights.length !== expectedWeightCount) {
-      emitAnimationDiagnostic(
-        world,
+    if (expectedWeightCount !== undefined && weights.value.weights.length !== expectedWeightCount)
+      return fail(
+        'morph-weight-count-mismatch',
+        'make MorphWeights.length equal the animation channel output width',
         {
-          player,
-          clip,
-          channel,
-          targetId,
-          reason: 'morph-weight-count-mismatch',
           target: target as number,
           property,
           expectedWeightCount,
           actualWeightCount: weights.value.weights.length,
         },
-        'make MorphWeights.length equal the animation channel output width',
       );
-      return undefined;
-    }
     return binding;
   }
-  // Presence only; a full component read would materialize its array views.
-  if (!world.hasComponent(target, Transform)) {
-    emitTargetDiagnostic(
-      world,
-      player,
-      clip,
-      channel,
-      targetId,
-      'transform-missing',
-      'attach Transform to the bound animation target',
-      target as number,
-    );
-    return undefined;
-  }
+  if (!world.hasComponent(target, Transform))
+    return fail('transform-missing', 'attach Transform to the bound animation target', {
+      target: target as number,
+    });
   return binding;
 }
 
-/** Target/kind coverage retains each slot's first channel as a diagnostic anchor. */
 type SlotCoverage = Map<string, Map<AnimationTransformChannel['property'], Map<number, number>>>;
 
 function recordSlotCoverage(
@@ -750,30 +627,6 @@ function recordSlotCoverage(
     perTarget.set(kind, coveringSlots);
   }
   if (!coveringSlots.has(slot)) coveringSlots.set(slot, channel);
-}
-
-function emitTargetDiagnostic(
-  world: World,
-  entityRaw: number,
-  clipHandleRaw: number,
-  chIdx: number,
-  targetId: string,
-  reason: 'target-missing' | 'transform-missing' | 'target-id-duplicate' | 'target-stale',
-  hint: string,
-  target?: number,
-): void {
-  emitAnimationDiagnostic(
-    world,
-    {
-      player: entityRaw,
-      clip: clipHandleRaw,
-      channel: chIdx,
-      targetId,
-      reason,
-      ...(target === undefined ? {} : { target }),
-    },
-    hint,
-  );
 }
 
 /** Emit once at the first covering channel when any active slot lacks that kind. */
@@ -813,69 +666,56 @@ function emitMissingOnSomeSlotWarns(
   }
 }
 
-/**
- * Add a sampled (translation / rotation / scale) channel to the per-joint
- * accumulator, weighted by the slot's weight. Quat handling sign-fixes
- * against the first quat seen so the nlerp picks the short arc (research
- * F-7); per-channel sumW lets translation / rotation / scale normalize
- * independently when slot coverage differs (research F-2 / AC-05(b)).
- */
+// Flat Float64Array(17) lane layout: [pos(0..2), wPos(3), refQ(4..7), quat(8..11), wQuat(12), scale(13..15), wScale(16)]
 function foldChannelIntoAccumulator(
   acc: JointAccumulator,
   property: AnimationTransformChannel['property'],
   sampled: number[],
   weight: number,
 ): void {
-  if (property === 'weights') return;
+  const v = acc.v;
   if (property === 'translation' && sampled.length >= 3) {
-    acc.posX += weight * (sampled[0] ?? 0);
-    acc.posY += weight * (sampled[1] ?? 0);
-    acc.posZ += weight * (sampled[2] ?? 0);
-    acc.sumWPos += weight;
+    v[0] = (v[0] as number) + weight * (sampled[0] as number);
+    v[1] = (v[1] as number) + weight * (sampled[1] as number);
+    v[2] = (v[2] as number) + weight * (sampled[2] as number);
+    v[3] = (v[3] as number) + weight;
     return;
   }
   if (property === 'rotation' && sampled.length >= 4) {
-    const qx = sampled[0] ?? 0;
-    const qy = sampled[1] ?? 0;
-    const qz = sampled[2] ?? 0;
-    const qw = sampled[3] ?? 1;
-    if (acc.sumWQuat === 0) {
-      acc.refQX = qx;
-      acc.refQY = qy;
-      acc.refQZ = qz;
-      acc.refQW = qw;
-      acc.quatX = weight * qx;
-      acc.quatY = weight * qy;
-      acc.quatZ = weight * qz;
-      acc.quatW = weight * qw;
-    } else {
-      const dot = acc.refQX * qx + acc.refQY * qy + acc.refQZ * qz + acc.refQW * qw;
-      const sign = dot < 0 ? -1 : 1;
-      acc.quatX += weight * sign * qx;
-      acc.quatY += weight * sign * qy;
-      acc.quatZ += weight * sign * qz;
-      acc.quatW += weight * sign * qw;
+    const qx = sampled[0] as number,
+      qy = sampled[1] as number,
+      qz = sampled[2] as number,
+      qw = sampled[3] as number;
+    let s = weight;
+    if (v[12] === 0) {
+      v[4] = qx;
+      v[5] = qy;
+      v[6] = qz;
+      v[7] = qw;
+    } else if (
+      (v[4] as number) * qx +
+        (v[5] as number) * qy +
+        (v[6] as number) * qz +
+        (v[7] as number) * qw <
+      0
+    ) {
+      s = -weight;
     }
-    acc.sumWQuat += weight;
+    v[8] = (v[8] as number) + s * qx;
+    v[9] = (v[9] as number) + s * qy;
+    v[10] = (v[10] as number) + s * qz;
+    v[11] = (v[11] as number) + s * qw;
+    v[12] = (v[12] as number) + weight;
     return;
   }
   if (property === 'scale' && sampled.length >= 3) {
-    acc.scaleX += weight * (sampled[0] ?? 1);
-    acc.scaleY += weight * (sampled[1] ?? 1);
-    acc.scaleZ += weight * (sampled[2] ?? 1);
-    acc.sumWScale += weight;
+    v[13] = (v[13] as number) + weight * (sampled[0] as number);
+    v[14] = (v[14] as number) + weight * (sampled[1] as number);
+    v[15] = (v[15] as number) + weight * (sampled[2] as number);
+    v[16] = (v[16] as number) + weight;
   }
 }
 
-/**
- * Per-channel normalize: divide by per-channel sumW. Quat finalize
- * normalizes the resulting vec4 (nlerp). A channel with sumW=0 is silently
- * absent from the partial — `world.set` with a partial leaves untouched
- * fields at their existing values (AC-05(b) per-channel fallback). Channel
- * granularity maps 1:1 onto the Transform array columns (feat-20260709 M2):
- * an animated channel always covers its whole pos/quat/scale vector, so the
- * per-field partial write semantics are unchanged by the column migration.
- */
 function writeAccumulator(
   world: World,
   target: EntityHandle,
@@ -883,38 +723,36 @@ function writeAccumulator(
   scratch: PoseScratch,
 ): void {
   const { pos, quat, scale, stored } = scratch;
+  const v = acc.v;
   let fields = 0;
-  if (acc.sumWPos > 0) {
-    pos[0] = acc.posX / acc.sumWPos;
-    pos[1] = acc.posY / acc.sumWPos;
-    pos[2] = acc.posZ / acc.sumWPos;
-    if (transformValuesChanged(world, target, 'pos', pos, stored)) {
-      fields |= 1;
-    }
+  const wPos = v[3] as number;
+  if (wPos > 0) {
+    pos[0] = (v[0] as number) / wPos;
+    pos[1] = (v[1] as number) / wPos;
+    pos[2] = (v[2] as number) / wPos;
+    if (transformValuesChanged(world, target, 'pos', pos, stored)) fields |= 1;
   }
-  if (acc.sumWQuat > 0) {
-    const qx = acc.quatX / acc.sumWQuat;
-    const qy = acc.quatY / acc.sumWQuat;
-    const qz = acc.quatZ / acc.sumWQuat;
-    const qw = acc.quatW / acc.sumWQuat;
-    const len = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+  const wQuat = v[12] as number;
+  if (wQuat > 0) {
+    const qx = (v[8] as number) / wQuat,
+      qy = (v[9] as number) / wQuat,
+      qz = (v[10] as number) / wQuat,
+      qw = (v[11] as number) / wQuat;
+    const len = Math.hypot(qx, qy, qz, qw);
     if (len > 0) {
       quat[0] = qx / len;
       quat[1] = qy / len;
       quat[2] = qz / len;
       quat[3] = qw / len;
-      if (transformValuesChanged(world, target, 'quat', quat, stored)) {
-        fields |= 2;
-      }
+      if (transformValuesChanged(world, target, 'quat', quat, stored)) fields |= 2;
     }
   }
-  if (acc.sumWScale > 0) {
-    scale[0] = acc.scaleX / acc.sumWScale;
-    scale[1] = acc.scaleY / acc.sumWScale;
-    scale[2] = acc.scaleZ / acc.sumWScale;
-    if (transformValuesChanged(world, target, 'scale', scale, stored)) {
-      fields |= 4;
-    }
+  const wScale = v[16] as number;
+  if (wScale > 0) {
+    scale[0] = (v[13] as number) / wScale;
+    scale[1] = (v[14] as number) / wScale;
+    scale[2] = (v[15] as number) / wScale;
+    if (transformValuesChanged(world, target, 'scale', scale, stored)) fields |= 4;
   }
   // World consumes these numeric arrays synchronously; it owns the stored pose.
   if (fields !== 0) world.set(target, Transform as never, scratch.partials[fields] as never);
@@ -927,11 +765,7 @@ function transformValuesChanged(
   values: number[],
   stored: Float32Array,
 ): boolean {
-  // One column lookup per field; an absent array or a count other than
-  // `values.length` (including one too large for `stored`) reads as changed.
   if (world[worldRead].copyArray(target, Transform, field, stored) !== values.length) return true;
-  // Compare the f32 destination, including negative zero, so external author
-  // writes are restored even when clip time has not moved.
   for (let index = 0; index < values.length; index++) {
     const value = values[index] as number;
     if (Number.isNaN(value) || !Object.is(stored[index], Math.fround(value))) return true;
@@ -939,11 +773,6 @@ function transformValuesChanged(
   return false;
 }
 
-/**
- * Per-active-slot snapshot folded into the per-entity accumulator pass:
- * the resolved clip + the (advanced) sample time + the clamped weight, so
- * the channel loop never has to re-read the SoA columns.
- */
 interface ActiveSlot {
   readonly clip: AnimationClip;
   readonly clipHandleRaw: number;
@@ -957,25 +786,7 @@ interface ActiveSlot {
 interface JointAccumulator {
   generation: number;
   target: EntityHandle;
-  posX: number;
-  posY: number;
-  posZ: number;
-  sumWPos: number;
-  // Quat reference + accumulator. refQ* is the first sampled quat (sign-fixed)
-  // so subsequent quats with dot<0 are negated for short-arc nlerp.
-  refQX: number;
-  refQY: number;
-  refQZ: number;
-  refQW: number;
-  quatX: number;
-  quatY: number;
-  quatZ: number;
-  quatW: number;
-  sumWQuat: number;
-  scaleX: number;
-  scaleY: number;
-  scaleZ: number;
-  sumWScale: number;
+  readonly v: Float64Array;
 }
 
 interface MorphWeightAccumulator {
@@ -992,13 +803,10 @@ interface PoseScratch {
   readonly pos: number[];
   readonly quat: number[];
   readonly scale: number[];
-  /** Destination readback for `transformValuesChanged`; holds the largest Transform vector. */
   readonly stored: Float32Array;
   readonly partials: readonly { pos?: number[]; quat?: number[]; scale?: number[] }[];
 }
 
-// Only numeric work survives calls; no component or asset object is retained.
-// Nested evaluations borrow separate scratch instances.
 const poseScratchByWorld = new WeakMap<World, PoseScratch[]>();
 
 function createPoseScratch(): PoseScratch {
@@ -1028,53 +836,16 @@ function createPoseScratch(): PoseScratch {
   };
 }
 
-function resetAccumulator(acc: JointAccumulator): void {
-  acc.posX = 0;
-  acc.posY = 0;
-  acc.posZ = 0;
-  acc.sumWPos = 0;
-  acc.quatX = 0;
-  acc.quatY = 0;
-  acc.quatZ = 0;
-  acc.quatW = 0;
-  acc.sumWQuat = 0;
-  acc.scaleX = 0;
-  acc.scaleY = 0;
-  acc.scaleZ = 0;
-  acc.sumWScale = 0;
-}
+const resetAccumulator = (acc: JointAccumulator): void => {
+  acc.v.fill(0);
+};
 
-function createAccumulator(): JointAccumulator {
-  return {
-    generation: -1,
-    target: 0 as EntityHandle,
-    posX: 0,
-    posY: 0,
-    posZ: 0,
-    sumWPos: 0,
-    refQX: 0,
-    refQY: 0,
-    refQZ: 0,
-    refQW: 1,
-    quatX: 0,
-    quatY: 0,
-    quatZ: 0,
-    quatW: 0,
-    sumWQuat: 0,
-    scaleX: 0,
-    scaleY: 0,
-    scaleZ: 0,
-    sumWScale: 0,
-  };
-}
+const createAccumulator = (): JointAccumulator => ({
+  generation: -1,
+  target: 0 as EntityHandle,
+  v: new Float64Array(17),
+});
 
-/**
- * The `advanceAnimationPlayer` system token.
- *
- * Module-level `defineSystem` with the real fn body — no closure and no
- * feature-specific resolver resource. Handles resolve from the World passed
- * to the system, so invalid clips become structured animation failures.
- */
 export const AdvanceAnimationPlayer: System<readonly []> = defineSystem({
   name: 'advanceAnimationPlayer',
   sets: [AnimationPlayback],
@@ -1085,16 +856,7 @@ export const AdvanceAnimationPlayer: System<readonly []> = defineSystem({
   },
 });
 
-/**
- * Register `advanceAnimationPlayer` into the ECS schedule before
- * `propagateTransforms`. Animation clip handles are resolved from the running
- * World; callers only need to register the system once per World.
- *
- * @example Driver registers once per World:
- *   const world = new World();
- *   registerAdvanceAnimationPlayer(world);
- *   // ...system will run each world.update() before propagateTransforms...
- */
+/** Register `advanceAnimationPlayer` into the ECS schedule before `propagateTransforms`. */
 export function registerAdvanceAnimationPlayer(
   world: World,
   schedule: ScheduleToken = Update,

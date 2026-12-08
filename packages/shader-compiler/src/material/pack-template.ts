@@ -17,7 +17,7 @@ import {
   selectMaterialStaticContract,
 } from '@forgeax/engine-types';
 import { shaderImportClosure } from '../compile.js';
-import { composeSurfaceSource } from './compose.js';
+import { lowerSurfaceSource } from './compose.js';
 import { materialLightingSources } from './lighting-inputs.js';
 import type { MaterialSourceCatalog } from './source-catalog.js';
 import { deriveSurfaceShadowPasses } from './surface-shadow.js';
@@ -55,19 +55,22 @@ function materialSourceRecords(
         ? undefined
         : deriveMaterialDynamicInputLayout(surface.dynamicInput).unwrap();
     const choice = pass.program.moduleSlots?.surface ?? terrain?.surface ?? surface?.module;
-    const closure = composeSurfaceSource({
-      material: guid,
-      pass: pass.name,
-      templateModule: module,
-      sources: catalog,
-      ...(choice === undefined ? {} : { surfaceModule: choice }),
-      ...(surface?.model === undefined ? {} : { surfaceModel: surface.model }),
-      ...(surface?.abiVersion === undefined ? {} : { surfaceAbiVersion: surface.abiVersion }),
-      ...(surface?.deformation === undefined ? {} : { deformation: surface.deformation }),
-      ...(dynamicInput === undefined ? {} : { dynamicInput }),
-      ...(pass.program.sceneDepth === 'before-pass' ? { sceneDepth: 'before-pass' } : {}),
-    }).unwrap();
-    for (const imported of closure.sourceClosure) moduleRoots.add(imported);
+    const closure = lowerSurfaceSource(
+      {
+        material: guid,
+        pass: pass.name,
+        templateModule: module,
+        sources: catalog,
+        ...(choice === undefined ? {} : { surfaceModule: choice }),
+        ...(surface?.model === undefined ? {} : { surfaceModel: surface.model }),
+        ...(surface?.abiVersion === undefined ? {} : { surfaceAbiVersion: surface.abiVersion }),
+        ...(surface?.deformation === undefined ? {} : { deformation: surface.deformation }),
+        ...(dynamicInput === undefined ? {} : { dynamicInput }),
+        ...(pass.program.sceneDepth === 'before-pass' ? { sceneDepth: 'before-pass' } : {}),
+      },
+      'module-ids',
+    ).unwrap();
+    for (const imported of closure) moduleRoots.add(imported);
   }
   if (
     (['ray-hit', 'card-capture'] as const).some(

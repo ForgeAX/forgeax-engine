@@ -13,7 +13,7 @@ fn worldLocalBoundsInterval(origin: vec3f, direction: vec3f, lo: vec3f, hi: vec3
  return vec2f(near,far);
 }
 `;
-export const WORLD_SDF_CLEARANCE_WGSL = `${WORLD_LOCAL_BOUNDS_INTERVAL_WGSL}
+export const WORLD_SDF_CLEARANCE_WGSL = `
 fn worldMeshDistanceLowerBound(m: Instance, position: vec3f, arithmetic: f32) -> f32 {
  if(m.field.x==0xffffffffu||!(m.origin.w>0.0)){return 0.0;}
  // An inside indication remains an occluder; the unsigned certificate is not

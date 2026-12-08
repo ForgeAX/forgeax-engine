@@ -1,4 +1,6 @@
+import type { Asset } from '../asset-union-contracts.js';
 import { err, ok, type Result } from '../result.js';
+import { type SubsurfaceProfileAsset, subsurfaceProfileShape } from '../subsurface-profile.js';
 import {
   type MaterialAsset,
   type MaterialParameter,
@@ -12,7 +14,9 @@ import { STANDARD_DISPLACEMENT_MODES } from './standard-schema.js';
 
 const DISPLACEMENT_MODE_VALUES: readonly unknown[] = Object.values(STANDARD_DISPLACEMENT_MODES);
 
-export type MaterialTable = Readonly<Record<string, MaterialAsset>>;
+export type MaterialTable = Readonly<Record<string, MaterialAsset | SubsurfaceProfileAsset>>;
+
+type MaterialSource = MaterialTable | ((id: string) => Asset | undefined);
 
 export interface ResolvedMaterial {
   readonly leaf: string;
@@ -90,6 +94,35 @@ function parameterTypeMatches(parameter: MaterialParameter, value: MaterialValue
   }
 }
 
+function valueTypeMismatch(
+  material: string,
+  parameter: string,
+  expectedType: string,
+  actualType: string,
+): Result<never, MaterialError> {
+  return err(
+    createMaterialError('material-value-type-mismatch', {
+      code: 'material-value-type-mismatch',
+      material,
+      parameter,
+      expectedType,
+      actualType,
+    }),
+  );
+}
+
+function effectiveMaterialValues(
+  parameters: readonly MaterialParameter[] | undefined,
+  values: Readonly<Record<string, MaterialValue | null>> | undefined,
+): Record<string, MaterialValue | null> {
+  const defaults = Object.fromEntries(
+    (parameters ?? []).flatMap((parameter) =>
+      parameter.default === undefined ? [] : [[parameter.name, parameter.default]],
+    ),
+  );
+  return { ...defaults, ...values };
+}
+
 /** Validate only the supplied values against a prepared parameter index. */
 export function validateMaterialValues(
   material: string,
@@ -101,14 +134,11 @@ export function validateMaterialValues(
       (typeof value === 'number' && !Number.isFinite(Math.fround(value))) ||
       (Array.isArray(value) && !finiteVector(value))
     )
-      return err(
-        createMaterialError('material-value-type-mismatch', {
-          code: 'material-value-type-mismatch',
-          material,
-          parameter: name,
-          expectedType: 'finite GPU numeric values',
-          actualType: 'invalid numeric value',
-        }),
+      return valueTypeMismatch(
+        material,
+        name,
+        'finite GPU numeric values',
+        'invalid numeric value',
       );
   }
   if (declarations === undefined) return ok(true);
@@ -124,41 +154,13 @@ export function validateMaterialValues(
       );
     }
     if (value === null) {
-      if (!parameter.optional) {
-        return err(
-          createMaterialError('material-value-type-mismatch', {
-            code: 'material-value-type-mismatch',
-            material,
-            parameter: name,
-            expectedType: parameter.type,
-            actualType: 'null',
-          }),
-        );
-      }
+      if (!parameter.optional) return valueTypeMismatch(material, name, parameter.type, 'null');
       continue;
     }
-    if (!parameterTypeMatches(parameter, value)) {
-      return err(
-        createMaterialError('material-value-type-mismatch', {
-          code: 'material-value-type-mismatch',
-          material,
-          parameter: name,
-          expectedType: parameter.type,
-          actualType: valueType(value),
-        }),
-      );
-    }
-    if (name === 'displacementMode' && !DISPLACEMENT_MODE_VALUES.includes(value)) {
-      return err(
-        createMaterialError('material-value-type-mismatch', {
-          code: 'material-value-type-mismatch',
-          material,
-          parameter: name,
-          expectedType: 'u32 0 (vertex) | 1 (parallax)',
-          actualType: String(value),
-        }),
-      );
-    }
+    if (!parameterTypeMatches(parameter, value))
+      return valueTypeMismatch(material, name, parameter.type, valueType(value));
+    if (name === 'displacementMode' && !DISPLACEMENT_MODE_VALUES.includes(value))
+      return valueTypeMismatch(material, name, 'u32 0 (vertex) | 1 (parallax)', String(value));
   }
   return ok(true);
 }
@@ -210,11 +212,15 @@ function mergeMaterial(parent: MaterialAsset, child: MaterialAsset): MaterialAss
   const staticSwitches = { ...parent.staticSwitches, ...child.staticSwitches };
   return {
     kind: 'material',
+    ...((child.subsurfaceProfile ?? parent.subsurfaceProfile) === undefined
+      ? {}
+      : { subsurfaceProfile: child.subsurfaceProfile ?? parent.subsurfaceProfile }),
     ...(parent.colorSpace !== undefined ? { colorSpace: parent.colorSpace } : {}),
     ...(parent.passes !== undefined && parent.passes.length > 0 ? { passes: parent.passes } : {}),
     ...(parent.parameters !== undefined ? { parameters: parent.parameters } : {}),
     ...(Object.keys(staticSwitches).length === 0 ? {} : { staticSwitches }),
     ...(particleInputs === undefined ? {} : { particleInputs }),
+    ...(parent.domain === undefined ? {} : { domain: parent.domain }),
     ...(parent.surface === undefined ? {} : { surface: parent.surface }),
     ...(Object.keys(values).length > 0 ? { values } : {}),
   };
@@ -243,10 +249,19 @@ function validateChildParameters(
   );
 }
 
+function materialAt(table: MaterialSource, id: string): MaterialAsset | undefined {
+  const asset = typeof table === 'function' ? table(id) : table[id];
+  return asset?.kind === 'material' ? asset : undefined;
+}
+
+function missingMaterialPass(material: MaterialAsset): boolean {
+  return material.domain !== 'decal' && !material.passes?.length;
+}
+
 function resolveChain(
   id: string,
   leaf: string,
-  table: MaterialTable,
+  table: MaterialSource,
   stack: readonly string[],
 ): Result<ResolvedMaterial, MaterialError> {
   if (stack.includes(id)) {
@@ -258,7 +273,7 @@ function resolveChain(
       }),
     );
   }
-  const current = table[id];
+  const current = materialAt(table, id);
   if (current === undefined) {
     return err(
       createMaterialError('material-parent-not-found', {
@@ -271,7 +286,7 @@ function resolveChain(
   }
   const parent = current.parent === undefined ? undefined : materialGuidText(current.parent);
   if (parent === undefined) {
-    if (current.passes === undefined || current.passes.length === 0) {
+    if (missingMaterialPass(current)) {
       return err(
         createMaterialError('material-no-effective-pass', {
           code: 'material-no-effective-pass',
@@ -283,12 +298,7 @@ function resolveChain(
     for (const [name, value] of Object.entries(current.values ?? {})) {
       if (value !== null) values[name] = value;
     }
-    const defaults = Object.fromEntries(
-      (current.parameters ?? []).flatMap((parameter) =>
-        parameter.default === undefined ? [] : [[parameter.name, parameter.default]],
-      ),
-    );
-    const effective = { ...defaults, ...values };
+    const effective = effectiveMaterialValues(current.parameters, values);
     const valid = validateValues(id, effective, current.parameters);
     if (!valid.ok) return valid;
     const parallax = validateParallaxNormal(id, effective);
@@ -320,16 +330,12 @@ function resolveChain(
   const valid = validateValues(id, current.values ?? {}, parentResult.value.asset.parameters);
   if (!valid.ok) return valid;
   const merged = mergeMaterial(parentResult.value.asset, current);
-  const parallax = validateParallaxNormal(id, {
-    ...Object.fromEntries(
-      (merged.parameters ?? []).flatMap((parameter) =>
-        parameter.default === undefined ? [] : [[parameter.name, parameter.default]],
-      ),
-    ),
-    ...merged.values,
-  });
+  const parallax = validateParallaxNormal(
+    id,
+    effectiveMaterialValues(merged.parameters, merged.values),
+  );
   if (!parallax.ok) return parallax;
-  if (merged.passes === undefined || merged.passes.length === 0) {
+  if (missingMaterialPass(merged)) {
     return err(
       createMaterialError('material-no-effective-pass', {
         code: 'material-no-effective-pass',
@@ -342,7 +348,27 @@ function resolveChain(
 
 export function resolveMaterialAsset(
   leaf: string,
-  table: MaterialTable,
+  table: MaterialSource,
 ): Result<ResolvedMaterial, MaterialError> {
-  return resolveChain(leaf, leaf, table, []);
+  const result = resolveChain(leaf, leaf, table, []);
+  if (!result.ok) return result;
+  const asset = result.value.asset;
+  if (asset.subsurfaceProfile === undefined) return result;
+  const profile =
+    typeof table === 'function' ? table(asset.subsurfaceProfile) : table[asset.subsurfaceProfile];
+  const shape =
+    profile?.kind === 'subsurface-profile' ? subsurfaceProfileShape(profile) : undefined;
+  if (!shape || asset.staticSwitches?.subsurfaceDiffusion !== true)
+    return valueTypeMismatch(
+      leaf,
+      'subsurfaceProfile',
+      'valid subsurface-profile asset on a Subsurface Profile material',
+      profile?.kind ?? 'missing',
+    );
+  // A resolved shader input must be usable without the author's asset table.
+  const { subsurfaceProfile: _source, ...material } = asset;
+  return ok({
+    ...result.value,
+    asset: { ...material, values: { ...asset.values, profileShapeMm: shape } },
+  });
 }

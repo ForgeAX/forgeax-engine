@@ -1,17 +1,13 @@
-import { NetSessionResource } from '../src/session/session-plugin';
-
-import { defineSystem } from "@forgeax/engine-ecs";
+import { createWorldContext, defineComponent, defineSystem, FixedUpdate, World } from '@forgeax/engine-ecs';
 import { describe, expect, it } from 'vitest';
-import { createWorldContext, defineComponent, FixedUpdate, World } from '@forgeax/engine-ecs';
-import { createMemoryEndpointPair } from '../src/endpoint/memory';
 import type { PeerId } from '../src/endpoint/endpoint';
+import { createMemoryEndpointPair } from '../src/endpoint/memory';
 import { createAuthorityCoordinator } from '../src/replication/authority';
 import { encodeReplicationPacket } from '../src/replication/codec';
 import { defineReplication } from '../src/replication/profile';
 import { createReplicaCoordinator } from '../src/replication/replica';
-import { NetSession } from '../src/session/net-session';
+import { NetSession, NetSessionResource, netPlugin } from '../src/session/net-session';
 import { createSessionId } from '../src/session/recovery';
-import { netPlugin } from '../src/session/session-plugin';
 
 const NetworkedScheduled = defineComponent('NetworkedScheduled', { enabled: 'bool' });
 const PositionScheduled = defineComponent('PositionScheduled', { x: 'f32' });

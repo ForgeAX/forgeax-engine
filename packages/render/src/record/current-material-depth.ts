@@ -119,10 +119,8 @@ export class CurrentMaterialDepth {
 }
 
 function viewDepth(frame: _InternalRenderPipelineContext): CurrentMaterialDepth {
-  const state = frame.frameState;
-  if (state.ordinaryMaterialDepth !== undefined) return state.ordinaryMaterialDepth;
-  state.ordinaryMaterialDepth = new CurrentMaterialDepth(viewTargetTextures(frame));
-  return state.ordinaryMaterialDepth;
+  frame.frameState.ordinaryMaterialDepth ??= new CurrentMaterialDepth(viewTargetTextures(frame));
+  return frame.frameState.ordinaryMaterialDepth;
 }
 
 export interface MaterialDepthExtent {
@@ -171,8 +169,9 @@ export function addCurrentMaterialDepth(
       );
     },
   };
+  const pass = clear ? clearPass : copy;
   return graph.addSubgraphPass(`${label}.producer`, {
-    profilePasses: () => [clear ? clearPass : copy],
+    profilePasses: () => [pass],
     accesses: clear ? [] : [{ resource: depth.view, usage: 'copy-src' }],
     executeIf: cares,
     appendPassNames(frame, names) {
@@ -184,7 +183,7 @@ export function addCurrentMaterialDepth(
       source = clear ? undefined : resources.texture(depth.texture).unwrap();
       current = image;
       try {
-        issue(recording, clear ? clearPass : copy);
+        issue(recording, pass);
       } finally {
         current = source = undefined;
       }

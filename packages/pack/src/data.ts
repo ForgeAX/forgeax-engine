@@ -222,8 +222,34 @@ function assertSnapshotRoot(input: object): void {
 export function encodePackData<T extends object>(input: T): T & { binary?: PackBinary } {
   const { data, buffers, views } = capturePackData(input);
   return views.length
-    ? { ...data, binary: { byteOrder: 'little-endian', buffers: buffers.map(encodeBase64), views } }
+    ? {
+        ...data,
+        binary: {
+          byteOrder: 'little-endian',
+          buffers: buffers.map((buffer) => encodeBase64(copyVisibleBytes(buffer))),
+          views,
+        },
+      }
     : data;
+}
+
+/** A missing window list means a view exposes the whole backing. */
+interface CapturedBacking {
+  readonly storage: Uint8Array<ArrayBuffer>;
+  windows: { readonly byteOffset: number; readonly byteLength: number }[] | undefined;
+}
+
+function copyVisibleBytes(
+  { storage, windows }: CapturedBacking,
+  destination?: Uint8Array<ArrayBuffer>,
+): Uint8Array<ArrayBuffer> {
+  if (!windows && !destination) return storage;
+  const output = destination ?? new Uint8Array(storage.byteLength);
+  if (windows) {
+    for (const { byteOffset, byteLength } of windows)
+      output.set(storage.subarray(byteOffset, byteOffset + byteLength), byteOffset);
+  } else output.set(storage);
+  return output;
 }
 
 function capturePackData<T extends object>(input: T, maxBytes = Infinity) {
@@ -232,10 +258,17 @@ function capturePackData<T extends object>(input: T, maxBytes = Infinity) {
     throw new TypeError('snapshot root reserves the binary field');
   if (!littleEndian) throw new TypeError('runtime binary snapshots require a little-endian host');
   const ids = new Map<ArrayBuffer, number>();
-  const buffers: Uint8Array<ArrayBuffer>[] = [];
+  const buffers: CapturedBacking[] = [];
   const views: BinaryView[] = [];
   let capturedBytes = 0;
-  const visit = (value: unknown, path: string[]): unknown => {
+  const path: string[] = [];
+  const child = (key: string, value: unknown): unknown => {
+    path.push(key);
+    const captured = visit(value);
+    path.pop();
+    return captured;
+  };
+  const visit = (value: unknown): unknown => {
     if (ArrayBuffer.isView(value)) {
       const kind = packArrayKind(value);
       if (!kind) throw new TypeError('unsupported or shared snapshot array');
@@ -247,17 +280,14 @@ function capturePackData<T extends object>(input: T, maxBytes = Infinity) {
         if (capturedBytes > maxBytes) throw new RangeError('Pack binary data exceeds its budget');
         buffer = buffers.length;
         ids.set(storage.buffer, buffer);
-        buffers.push(new Uint8Array(length));
+        buffers.push({ storage: new Uint8Array(storage.buffer), windows: [] });
       }
-      // Preserve aliasing and offsets without exporting unrelated backing bytes.
-      const target = buffers[buffer];
-      if (!target) throw new TypeError('missing captured binary storage');
-      target.set(
-        new Uint8Array(storage.buffer, storage.byteOffset, storage.byteLength),
-        storage.byteOffset,
-      );
+      const backing = buffers[buffer];
+      if (!backing) throw new TypeError('missing captured binary storage');
+      if (storage.byteLength === backing.storage.byteLength) backing.windows = undefined;
+      else backing.windows?.push(storage);
       views.push({
-        path,
+        path: [...path],
         kind,
         buffer,
         offset: storage.byteOffset,
@@ -265,15 +295,14 @@ function capturePackData<T extends object>(input: T, maxBytes = Infinity) {
       });
       return null;
     }
-    if (Array.isArray(value))
-      return value.map((child, index) => visit(child, [...path, String(index)]));
+    if (Array.isArray(value)) return value.map((value, index) => child(String(index), value));
     if (value !== null && typeof value === 'object')
       return Object.fromEntries(
-        Object.entries(value).map(([key, child]) => [key, visit(child, [...path, key])]),
+        Object.entries(value).map(([key, value]) => [key, child(key, value)]),
       );
     return value;
   };
-  return { data: visit(input, []) as T, buffers, views };
+  return { data: visit(input) as T, buffers, views };
 }
 
 const recordHeaderBytes = 12;
@@ -283,7 +312,7 @@ const recordVersion = 1;
 /** Store a privately owned Pack data graph with raw binary blocks. */
 export function encodePackDataRecord(input: object, maxBytes: number): Uint8Array<ArrayBuffer> {
   const { data, buffers, views } = capturePackData(input, maxBytes);
-  const lengths = buffers.map((buffer) => buffer.byteLength);
+  const lengths = buffers.map((buffer) => buffer.storage.byteLength);
   const metadata = new TextEncoder().encode(JSON.stringify({ data, lengths, views }));
   const size =
     recordHeaderBytes + metadata.byteLength + lengths.reduce((sum, length) => sum + length, 0);
@@ -296,8 +325,9 @@ export function encodePackDataRecord(input: object, maxBytes: number): Uint8Arra
   record.set(metadata, recordHeaderBytes);
   let offset = recordHeaderBytes + metadata.byteLength;
   for (const buffer of buffers) {
-    record.set(buffer, offset);
-    offset += buffer.byteLength;
+    const end = offset + buffer.storage.byteLength;
+    copyVisibleBytes(buffer, record.subarray(offset, end));
+    offset = end;
   }
   return record;
 }

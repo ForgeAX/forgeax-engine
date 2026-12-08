@@ -479,9 +479,11 @@ const code =
  proofResults[65639u]=distributionQuery(proofPackets[0],vec3f(0,0,1)).weighted;
  var reserved=inputs[0];reserved.samples[3].y=0x40000000u;q=distributionQuery(reserved,vec3f(0,0,1));proofResults[65640u]=vec4f(q.weighted.xyz,q.support);
 }
+override proofFixedPhase:bool=false;
 @compute @workgroup_size(64) fn proofPhases(@builtin(global_invocation_id) gid:vec3u){
  let i=gid.x;if(i>=65536u){return;}var inputs:array<ProbeRadiance,9>;var weights:array<f32,9>;inputs[0]=proofPackets[0];inputs[1]=proofPackets[1];weights[0]=.37;weights[1]=.63;
- let p=distributionMerge(&inputs,&weights,2u,(f32(i)+.5)/65536.0,1.0,5.0,1u,22u);proofOutput[i]=p;proofResults[i]=distributionQuery(p,vec3f(0,0,1)).weighted;
+ let phase=select((f32(i)+.5)/65536.0,.5,proofFixedPhase);
+ let p=distributionMerge(&inputs,&weights,2u,phase,1.0,5.0,1u,22u);proofOutput[i]=p;proofResults[i]=distributionQuery(p,vec3f(0,0,1)).weighted;
 }
 @compute @workgroup_size(1) fn proofReuse(){
  var p=proofOutput[12345];proofPackets[2]=p;var inputs:array<ProbeRadiance,9>;var weights:array<f32,9>;weights[0]=1.0;
@@ -627,7 +629,11 @@ it('preserves mixed-radiance linear statistics and a bounded nonlinear residual'
         resource: { buffer },
       })),
     });
-  const pipeline = async (text: string, entryPoint: string) => {
+  const pipeline = async (
+    text: string,
+    entryPoint: string,
+    constants: Record<string, number> = {},
+  ) => {
     const compiled = (
       await compileShader(text, {
         id: 'private-cv40-proof',
@@ -641,7 +647,7 @@ it('preserves mixed-radiance linear statistics and a bounded nonlinear residual'
     );
     return device.createComputePipeline({
       layout: pipelineLayout,
-      compute: { module, entryPoint },
+      compute: { module, entryPoint, constants },
     });
   };
   const run = async (p: GPUComputePipeline, groups: number) => {
@@ -723,10 +729,8 @@ it('preserves mixed-radiance linear statistics and a bounded nonlinear residual'
       expect(
         Math.abs(requireProofValue(mean[c]) - requireProofValue(expected[c])),
       ).toBeLessThanOrEqual(requireProofValue(bounds[c]) + 1e-8);
-    const anchor = 'let position=phase*massSum;';
-    expect(code.split(anchor)).toHaveLength(2);
     const wrongBytes = await run(
-        await pipeline(code.replace(anchor, 'let position=0.5*massSum;'), 'proofPhases'),
+        await pipeline(code, 'proofPhases', { proofFixedPhase: 1 }),
         N / 64,
       ),
       wrong = new Float32Array(wrongBytes, packets.size, results.size / 4);

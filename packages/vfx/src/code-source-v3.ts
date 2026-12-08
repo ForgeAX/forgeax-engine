@@ -12,7 +12,18 @@ import {
   type GpuSlotAllocatorSource,
   parseGpuSlotAllocatorSource,
 } from './gpu-slot-allocator-source';
-import type { VfxParticleCoreAttribute } from './particle-layout.js';
+import { isParticleCoreAttribute, type VfxParticleCoreAttribute } from './particle-layout.js';
+import {
+  IDENTIFIER_PATTERN,
+  isFiniteF32,
+  isFiniteVec,
+  isNonEmptyText,
+  isNonNegInt,
+  isOrderedNonNegPair,
+  isPosInt,
+  isRecord,
+  unknownField,
+} from './validation.js';
 
 /** Renderer sorting modes in Program v3. Segment topology order is unaffected. */
 const PARTICLE_RENDERER_SORTING_MODES_V3 = Object.freeze([
@@ -187,16 +198,45 @@ export interface ParticleEffectSourceV3 {
 export const VFX_PARAMETER_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
 export const VFX_PARAMETER_MAX = 32;
 
-/** Material-style spellings `vec2`/`vec3`/`vec4` mean the f32 vectors. */
-function normalizeParameterType(type: string): string {
-  return /^vec[234]$/.test(type) ? `${type}<f32>` : type;
-}
+const normalizeParameterType = (type: string): string =>
+  /^vec[234]$/.test(type) ? `${type}<f32>` : type;
+
+const fail = (path: string, expected: string): Result<never, ParticleCodeSourceError> =>
+  err({
+    code: 'vfx-source-invalid',
+    expected,
+    hint: `repair ${path} and recook the Program v3 particle effect`,
+    detail: { path },
+  });
+
+const invalid = (
+  path: string,
+  expected: string,
+  emitterId?: string,
+  code: ParticleCodeSourceError['code'] = 'vfx-source-invalid',
+): Result<never, ParticleCodeSourceError> =>
+  err({
+    code,
+    expected,
+    hint: `repair ${path} and recook the particle effect`,
+    detail: emitterId === undefined ? { path } : { path, emitterId },
+  });
+
+const rendererInvalid = (path: string, expected: string, id: string) =>
+  invalid(path, expected, id, 'vfx-source-renderer-invalid');
+
+const eventInvalid = (
+  code: 'vfx-source-channel-invalid' | 'vfx-source-event-invalid',
+  path: string,
+  expected: string,
+  emitterId?: string,
+) => invalid(path, expected, emitterId, code);
 
 function parseParameters(
   value: unknown,
 ): Result<ParticleEffectSourceV3['parameters'], ParticleCodeSourceError> {
   if (value === undefined) return ok(undefined);
-  if (!record(value)) return fail('parameters', 'an object of name -> { type, default? }');
+  if (!isRecord(value)) return fail('parameters', 'an object of name -> { type, default? }');
   const names = Object.keys(value);
   if (names.length > VFX_PARAMETER_MAX)
     return fail('parameters', `at most ${VFX_PARAMETER_MAX} parameters`);
@@ -207,7 +247,7 @@ function parseParameters(
     if (!VFX_PARAMETER_NAME.test(name) || name.toLowerCase().startsWith('forgeax'))
       return fail(path, 'a WGSL identifier that does not start with forgeax');
     const entry = value[name];
-    if (!record(entry)) return fail(path, '{ type, default? }');
+    if (!isRecord(entry)) return fail(path, '{ type, default? }');
     const extra = unknownField(entry, ['type', 'default']);
     if (extra !== undefined) return fail(`${path}.${extra}`, 'type and default only');
     const type = typeof entry.type === 'string' ? normalizeParameterType(entry.type) : entry.type;
@@ -247,168 +287,147 @@ export const PARTICLE_RENDERER_SEMANTICS: Readonly<
   beam: Object.freeze(['position', 'endpoint', 'color', 'width'] as const),
 });
 
-function coreAttribute(name: VfxParticleCoreAttribute): ParticleAttributeRef {
-  return { source: 'core', name };
-}
+const coreAttr = (name: VfxParticleCoreAttribute): ParticleAttributeRef => ({
+  source: 'core',
+  name,
+});
+
+const DEFAULT_RENDERER_ATTRIBUTES: Readonly<
+  Record<ParticleRendererSourceV3['kind'], ParticleRendererSemanticMap>
+> = {
+  billboard: {
+    position: coreAttr('position'),
+    color: coreAttr('color'),
+    size: coreAttr('sprite_size'),
+    rotation: coreAttr('sprite_rotation'),
+    age: coreAttr('age'),
+    visibility: coreAttr('alive'),
+  },
+  mesh: {
+    position: coreAttr('position'),
+    color: coreAttr('color'),
+    orientation: coreAttr('mesh_orientation'),
+    scale: coreAttr('mesh_scale'),
+    visibility: coreAttr('alive'),
+  },
+  ribbon: { position: coreAttr('position'), color: coreAttr('color') },
+  trail: { position: coreAttr('position'), color: coreAttr('color') },
+  beam: {
+    position: coreAttr('position'),
+    endpoint: coreAttr('velocity'),
+    color: coreAttr('color'),
+  },
+};
 
 /** Default mapping for fields with implicit runtime behavior; overrides merge in the compiler. */
 export function defaultParticleRendererAttributes(
   kind: ParticleRendererSourceV3['kind'],
 ): ParticleRendererSemanticMap {
-  switch (kind) {
-    case 'billboard':
-      return {
-        position: coreAttribute('position'),
-        color: coreAttribute('color'),
-        size: coreAttribute('sprite_size'),
-        rotation: coreAttribute('sprite_rotation'),
-        age: coreAttribute('age'),
-        visibility: coreAttribute('alive'),
-      };
-    case 'mesh':
-      return {
-        position: coreAttribute('position'),
-        color: coreAttribute('color'),
-        orientation: coreAttribute('mesh_orientation'),
-        scale: coreAttribute('mesh_scale'),
-        visibility: coreAttribute('alive'),
-      };
-    case 'ribbon':
-      return {
-        position: coreAttribute('position'),
-        color: coreAttribute('color'),
-      };
-    case 'trail':
-      return {
-        position: coreAttribute('position'),
-        color: coreAttribute('color'),
-      };
-    case 'beam':
-      return {
-        position: coreAttribute('position'),
-        endpoint: coreAttribute('velocity'),
-        color: coreAttribute('color'),
-      };
-  }
+  return { ...DEFAULT_RENDERER_ATTRIBUTES[kind] };
 }
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+const COMMON_RENDERER_FIELDS = [
+  'kind',
+  'material',
+  'enabled',
+  'capacity',
+  'overflow',
+  'width',
+  'attributes',
+  'materialInputs',
+] as const;
 
-function fail(path: string, expected: string): Result<never, ParticleCodeSourceError> {
-  return err({
-    code: 'vfx-source-invalid',
-    expected,
-    hint: `repair ${path} and recook the Program v3 particle effect`,
-    detail: { path },
-  });
-}
+const RENDERER_ALLOWED_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  billboard: [
+    ...COMMON_RENDERER_FIELDS,
+    'blend',
+    'textureSheet',
+    'pivot',
+    'softParticle',
+    'sorting',
+    'shading',
+  ],
+  mesh: [
+    'kind',
+    'material',
+    'mesh',
+    'submesh',
+    'sorting',
+    'enabled',
+    'attributes',
+    'materialInputs',
+    'lighting',
+    'castShadows',
+    'receiveShadows',
+  ],
+  ribbon: [...COMMON_RENDERER_FIELDS, 'stripKey', 'twist', 'facing'],
+  trail: [...COMMON_RENDERER_FIELDS, 'historyLength', 'taper'],
+  beam: [...COMMON_RENDERER_FIELDS, 'endpointField', 'taper'],
+};
 
-function unknownField(
-  value: Record<string, unknown>,
-  allowed: readonly string[],
-): string | undefined {
-  const keys = new Set(allowed);
-  return Object.keys(value).find((key) => !keys.has(key));
-}
+const WATER_EMISSION_FIELDS = [
+  'scanCellCapacity',
+  'maxParticlesPerFrame',
+  'minimumWaterDepthM',
+  'minimumEmissionAmount',
+  'globalEmissionMultiplier',
+  'maximumEmissionPerCell',
+  'criteria',
+  'depthRestrictionRangeM',
+  'speedRestrictionRangeMPerSec',
+  'particle',
+] as const;
 
-const CORE_NAMES = new Set<VfxParticleCoreAttribute>([
-  'position',
-  'age',
-  'velocity',
-  'lifetime',
-  'color',
-  'sprite_size',
-  'sprite_rotation',
-  'sub_image',
-  'mesh_orientation',
-  'mesh_scale',
-  'material_random',
+const WATER_CRITERIA_NAMES = [
+  'curvature',
+  'vorticity',
+  'flowSpeed',
+  'velocityOffsetDepthDifference',
+] as const;
+
+const WATER_PARTICLE_FIELDS = [
+  'normalSpeedMPerSec',
+  'randomSpeedMPerSec',
+  'accelerationMPerSec2',
+  'lifetimeSeconds',
+  'initialSizeRangeM',
+  'uniformSizeMultiplier',
+  'alphaCurveSamples',
+  'sizeCurveSamples',
+] as const;
+
+const EMITTER_FIELDS = [
   'id',
-  'alive',
-]);
-
-function invalid(
-  path: string,
-  expected: string,
-  emitterId?: string,
-  code: ParticleCodeSourceError['code'] = 'vfx-source-invalid',
-): Result<never, ParticleCodeSourceError> {
-  return err({
-    code,
-    expected,
-    hint: `repair ${path} and recook the particle effect`,
-    detail: emitterId === undefined ? { path } : { path, emitterId },
-  });
-}
-
-function eventInvalid(
-  code: 'vfx-source-channel-invalid' | 'vfx-source-event-invalid',
-  path: string,
-  expected: string,
-  emitterId?: string,
-): Result<never, ParticleCodeSourceError> {
-  return invalid(path, expected, emitterId, code);
-}
-
-function finite(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(Math.fround(value));
-}
-
-function positiveInteger(value: unknown): value is number {
-  return finite(value) && Number.isInteger(value) && value > 0;
-}
-
-function nonNegativeInteger(value: unknown): value is number {
-  return finite(value) && Number.isInteger(value) && value >= 0;
-}
-
-function text(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
-}
-
-function vector(value: unknown, size: 2): value is readonly [number, number];
-function vector(value: unknown, size: 3): value is readonly [number, number, number];
-function vector(value: unknown, size: number): value is readonly number[];
-function vector(value: unknown, size: number): value is readonly number[] {
-  return Array.isArray(value) && value.length === size && value.every(finite);
-}
-
-function numericPair(value: unknown): readonly [number, number] | undefined {
-  return vector(value, 2) ? [value[0], value[1]] : undefined;
-}
-
-function numericTriple(value: unknown): readonly [number, number, number] | undefined {
-  return vector(value, 3) ? [value[0], value[1], value[2]] : undefined;
-}
-
-function numericSamples(value: unknown, size: number): readonly number[] | undefined {
-  return vector(value, size) ? value : undefined;
-}
+  'capacity',
+  'backend',
+  'space',
+  'bounds',
+  'schedule',
+  'program',
+  'renderers',
+  'channels',
+  'events',
+  'waterGridEmission',
+  'simulationWhenCulled',
+  'forceFields',
+  'pool',
+] as const;
 
 function validateAttributes(
   value: unknown,
   path: string,
 ): Result<ParticleRendererSemanticMap | undefined, ParticleCodeSourceError> {
   if (value === undefined) return ok(undefined);
-  if (!record(value)) return fail(path, 'a semantic-to-attribute object');
+  if (!isRecord(value)) return fail(path, 'a semantic-to-attribute object');
   for (const [semantic, reference] of Object.entries(value)) {
-    if (!record(reference) || (reference.source !== 'core' && reference.source !== 'custom')) {
+    if (!isRecord(reference) || (reference.source !== 'core' && reference.source !== 'custom'))
       return fail(`${path}.${semantic}`, "{ source: 'core' | 'custom', name: string }");
-    }
-    if (typeof reference.name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(reference.name)) {
+    if (typeof reference.name !== 'string' || !IDENTIFIER_PATTERN.test(reference.name))
       return fail(`${path}.${semantic}.name`, 'a non-empty identifier');
-    }
-    if (
-      reference.source === 'core' &&
-      !CORE_NAMES.has(reference.name as VfxParticleCoreAttribute)
-    ) {
+    if (reference.source === 'core' && !isParticleCoreAttribute(reference.name))
       return fail(`${path}.${semantic}.name`, 'a VfxParticle core attribute');
-    }
-    const referenceExtra = unknownField(reference, ['source', 'name']);
-    if (referenceExtra !== undefined)
-      return fail(`${path}.${semantic}.${referenceExtra}`, 'source and name only');
+    const extra = unknownField(reference, ['source', 'name']);
+    if (extra !== undefined) return fail(`${path}.${semantic}.${extra}`, 'source and name only');
   }
   return ok(value as ParticleRendererSemanticMap);
 }
@@ -421,51 +440,11 @@ function validateMaterialInputs(
   if (
     !Array.isArray(value) ||
     value.length > 4 ||
-    value.some((entry) => typeof entry !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(entry))
-  ) {
+    value.some((entry) => typeof entry !== 'string' || !IDENTIFIER_PATTERN.test(entry))
+  )
     return fail(path, 'at most four unique particle input names');
-  }
   if (new Set(value).size !== value.length) return fail(path, 'unique particle input names');
   return ok(Object.freeze([...value]));
-}
-
-function rendererAllowed(kind: string): readonly string[] {
-  const common = [
-    'kind',
-    'material',
-    'enabled',
-    'capacity',
-    'overflow',
-    'width',
-    'attributes',
-    'materialInputs',
-  ];
-  switch (kind) {
-    case 'billboard':
-      return [...common, 'blend', 'textureSheet', 'pivot', 'softParticle', 'sorting', 'shading'];
-    case 'mesh':
-      return [
-        'kind',
-        'material',
-        'mesh',
-        'submesh',
-        'sorting',
-        'enabled',
-        'attributes',
-        'materialInputs',
-        'lighting',
-        'castShadows',
-        'receiveShadows',
-      ];
-    case 'ribbon':
-      return [...common, 'stripKey', 'twist', 'facing'];
-    case 'trail':
-      return [...common, 'historyLength', 'taper'];
-    case 'beam':
-      return [...common, 'endpointField', 'taper'];
-    default:
-      return ['kind'];
-  }
 }
 
 /** Topology-independent option fields that any renderer kind may carry. */
@@ -475,17 +454,15 @@ function rendererOptionFailure(
 ): Result<never, ParticleCodeSourceError> | undefined {
   if (value.lighting !== undefined && value.lighting !== 'unlit' && value.lighting !== 'standard')
     return fail(`${path}.lighting`, 'unlit or standard');
-  for (const field of ['castShadows', 'receiveShadows'] as const) {
+  for (const field of ['castShadows', 'receiveShadows'] as const)
     if (value[field] !== undefined && typeof value[field] !== 'boolean')
       return fail(`${path}.${field}`, 'a boolean');
-  }
-  for (const field of ['twist', 'taper'] as const) {
+  for (const field of ['twist', 'taper'] as const)
     if (
       value[field] !== undefined &&
       (typeof value[field] !== 'number' || !Number.isFinite(value[field]))
     )
       return fail(`${path}.${field}`, 'a finite number');
-  }
   if (
     value.facing !== undefined &&
     value.facing !== 'camera' &&
@@ -509,18 +486,13 @@ function rendererSemanticFailure(
   path: string,
 ): Result<never, ParticleCodeSourceError> | undefined {
   if (attributes === undefined) return undefined;
-  for (const semantic of Object.keys(attributes)) {
-    if (
-      !PARTICLE_RENDERER_SEMANTICS[kind as ParticleRendererSourceV3['kind']]?.includes(
-        semantic as ParticleRendererSemantic,
-      )
-    ) {
+  const supported = PARTICLE_RENDERER_SEMANTICS[kind as ParticleRendererSourceV3['kind']];
+  for (const semantic of Object.keys(attributes))
+    if (!supported?.includes(semantic as ParticleRendererSemantic))
       return fail(
         `${path}.attributes.${semantic}`,
         'a semantic supported by this renderer topology',
       );
-    }
-  }
   return undefined;
 }
 
@@ -531,16 +503,17 @@ function meshRendererFailure(
   runtimeReferences: boolean,
 ): Result<never, ParticleCodeSourceError> | undefined {
   const playerMesh =
-    record(value.mesh) && value.mesh.source === 'player' && Object.keys(value.mesh).length === 1;
+    isRecord(value.mesh) && value.mesh.source === 'player' && Object.keys(value.mesh).length === 1;
   if (
-    (!text(value.mesh) && !playerMesh && !(runtimeReferences && typeof value.mesh === 'number')) ||
-    (value.submesh !== undefined && !nonNegativeInteger(value.submesh))
+    (!isNonEmptyText(value.mesh) &&
+      !playerMesh &&
+      !(runtimeReferences && typeof value.mesh === 'number')) ||
+    (value.submesh !== undefined && !isNonNegInt(value.submesh))
   )
-    return invalid(
+    return rendererInvalid(
       path,
       'a mesh GUID or { source: "player" }, with a non-negative submesh',
       id,
-      'vfx-source-renderer-invalid',
     );
   return undefined;
 }
@@ -552,41 +525,28 @@ function rendererBufferFailure(
   id: string,
 ): Result<never, ParticleCodeSourceError> | undefined {
   if (value.enabled !== undefined && typeof value.enabled !== 'boolean')
-    return invalid(`${path}.enabled`, 'a boolean enabled flag', id, 'vfx-source-renderer-invalid');
-  if (value.capacity !== undefined && (!positiveInteger(value.capacity) || value.capacity > 65536))
-    return invalid(
-      `${path}.capacity`,
-      'a positive capacity no greater than 65536',
-      id,
-      'vfx-source-renderer-invalid',
-    );
+    return rendererInvalid(`${path}.enabled`, 'a boolean enabled flag', id);
+  if (value.capacity !== undefined && !isPosInt(value.capacity, 65536))
+    return rendererInvalid(`${path}.capacity`, 'a positive capacity no greater than 65536', id);
   if (
     value.overflow !== undefined &&
     value.overflow !== 'drop-newest' &&
     value.overflow !== 'drop-oldest'
   )
-    return invalid(
-      `${path}.overflow`,
-      'drop-newest or drop-oldest',
-      id,
-      'vfx-source-renderer-invalid',
-    );
-  if (value.width !== undefined && (!finite(value.width) || value.width <= 0))
-    return invalid(`${path}.width`, 'a positive finite width', id, 'vfx-source-renderer-invalid');
+    return rendererInvalid(`${path}.overflow`, 'drop-newest or drop-oldest', id);
+  if (value.width !== undefined && (!isFiniteF32(value.width) || value.width <= 0))
+    return rendererInvalid(`${path}.width`, 'a positive finite width', id);
   return undefined;
 }
 
 function textureSheetValid(sheet: Record<string, unknown>): boolean {
   return (
     unknownField(sheet, ['columns', 'rows', 'frameRate', 'frameCount']) === undefined &&
-    positiveInteger(sheet.columns) &&
-    positiveInteger(sheet.rows) &&
-    sheet.columns <= 64 &&
-    sheet.rows <= 64 &&
-    finite(sheet.frameRate) &&
+    isPosInt(sheet.columns, 64) &&
+    isPosInt(sheet.rows, 64) &&
+    isFiniteF32(sheet.frameRate) &&
     sheet.frameRate >= 0 &&
-    (sheet.frameCount === undefined ||
-      (positiveInteger(sheet.frameCount) && sheet.frameCount <= sheet.columns * sheet.rows))
+    (sheet.frameCount === undefined || isPosInt(sheet.frameCount, sheet.columns * sheet.rows))
   );
 }
 
@@ -601,57 +561,27 @@ function billboardRendererFailure(
     value.blend !== 'alpha' &&
     value.blend !== 'opaque-cutout'
   )
-    return invalid(
-      `${path}.blend`,
-      'additive, alpha, or opaque-cutout',
-      id,
-      'vfx-source-renderer-invalid',
-    );
+    return rendererInvalid(`${path}.blend`, 'additive, alpha, or opaque-cutout', id);
   if (
     value.pivot !== undefined &&
-    (!vector(value.pivot, 2) || value.pivot.some((value) => value < -1 || value > 1))
+    (!isFiniteVec(value.pivot, 2) || value.pivot.some((v) => v < -1 || v > 1))
   )
-    return invalid(
-      `${path}.pivot`,
-      'two finite values in the -1..1 range',
-      id,
-      'vfx-source-renderer-invalid',
-    );
+    return rendererInvalid(`${path}.pivot`, 'two finite values in the -1..1 range', id);
   if (value.textureSheet !== undefined) {
-    if (!record(value.textureSheet))
-      return invalid(
-        `${path}.textureSheet`,
-        'a texture sheet object',
-        id,
-        'vfx-source-renderer-invalid',
-      );
+    if (!isRecord(value.textureSheet))
+      return rendererInvalid(`${path}.textureSheet`, 'a texture sheet object', id);
     if (!textureSheetValid(value.textureSheet))
-      return invalid(
-        `${path}.textureSheet`,
-        'a bounded texture sheet declaration',
-        id,
-        'vfx-source-renderer-invalid',
-      );
+      return rendererInvalid(`${path}.textureSheet`, 'a bounded texture sheet declaration', id);
   }
   if (value.softParticle !== undefined) {
-    if (!record(value.softParticle))
-      return invalid(
-        `${path}.softParticle`,
-        'a soft-particle object',
-        id,
-        'vfx-source-renderer-invalid',
-      );
+    if (!isRecord(value.softParticle))
+      return rendererInvalid(`${path}.softParticle`, 'a soft-particle object', id);
     if (
       unknownField(value.softParticle, ['fadeDistance']) !== undefined ||
-      !finite(value.softParticle.fadeDistance) ||
+      !isFiniteF32(value.softParticle.fadeDistance) ||
       value.softParticle.fadeDistance <= 0
     )
-      return invalid(
-        `${path}.softParticle`,
-        'a positive scene-depth fade distance',
-        id,
-        'vfx-source-renderer-invalid',
-      );
+      return rendererInvalid(`${path}.softParticle`, 'a positive scene-depth fade distance', id);
   }
   return undefined;
 }
@@ -663,42 +593,21 @@ function stripRendererFailure(
   id: string,
 ): Result<never, ParticleCodeSourceError> | undefined {
   if (value.kind === 'ribbon') {
-    if (value.stripKey !== 'alive-index' || !positiveInteger(value.capacity))
-      return invalid(
-        path,
-        "stripKey 'alive-index' and positive capacity",
-        id,
-        'vfx-source-renderer-invalid',
-      );
-  } else if (value.kind === 'trail') {
-    if (
-      !positiveInteger(value.historyLength) ||
-      value.historyLength > 256 ||
-      !positiveInteger(value.capacity)
-    )
-      return invalid(
-        path,
-        'a bounded trail historyLength and positive capacity',
-        id,
-        'vfx-source-renderer-invalid',
-      );
-  } else if (value.kind === 'beam') {
-    if (value.endpointField !== 'velocity' || !positiveInteger(value.capacity))
-      return invalid(
-        path,
-        "endpointField 'velocity' and positive capacity",
-        id,
-        'vfx-source-renderer-invalid',
-      );
-  } else {
-    return invalid(
-      path,
-      'billboard, mesh, ribbon, trail, or beam',
-      id,
-      'vfx-source-renderer-invalid',
-    );
+    if (value.stripKey !== 'alive-index' || !isPosInt(value.capacity))
+      return rendererInvalid(path, "stripKey 'alive-index' and positive capacity", id);
+    return undefined;
   }
-  return undefined;
+  if (value.kind === 'trail') {
+    if (!isPosInt(value.historyLength, 256) || !isPosInt(value.capacity))
+      return rendererInvalid(path, 'a bounded trail historyLength and positive capacity', id);
+    return undefined;
+  }
+  if (value.kind === 'beam') {
+    if (value.endpointField !== 'velocity' || !isPosInt(value.capacity))
+      return rendererInvalid(path, "endpointField 'velocity' and positive capacity", id);
+    return undefined;
+  }
+  return rendererInvalid(path, 'billboard, mesh, ribbon, trail, or beam', id);
 }
 
 /** Topology-specific declaration of a renderer whose common fields already validated. */
@@ -709,10 +618,32 @@ function rendererTopologyFailure(
   runtimeReferences: boolean,
 ): Result<never, ParticleCodeSourceError> | undefined {
   if (value.kind === 'mesh') return meshRendererFailure(value, path, id, runtimeReferences);
-  const buffer = rendererBufferFailure(value, path, id);
-  if (buffer !== undefined) return buffer;
-  if (value.kind === 'billboard') return billboardRendererFailure(value, path, id);
-  return stripRendererFailure(value, path, id);
+  return (
+    rendererBufferFailure(value, path, id) ??
+    (value.kind === 'billboard'
+      ? billboardRendererFailure(value, path, id)
+      : stripRendererFailure(value, path, id))
+  );
+}
+
+function rendererShadingAndTopologyFailure(
+  value: Record<string, unknown>,
+  path: string,
+  id: string,
+  runtimeReferences: boolean,
+): Result<never, ParticleCodeSourceError> | undefined {
+  if (
+    value.shading !== undefined &&
+    (!isRecord(value.shading) || value.shading.kind !== 'translucent-water-sphere')
+  )
+    return fail(`${path}.shading`, "{ kind: 'translucent-water-sphere' }");
+  if (
+    (!isNonEmptyText(value.material) &&
+      !(runtimeReferences && typeof value.material === 'number')) ||
+    !isNonEmptyText(value.kind)
+  )
+    return rendererInvalid(path, 'a supported renderer object', id);
+  return rendererTopologyFailure(value, path, id, runtimeReferences);
 }
 
 function validateRenderer(
@@ -724,14 +655,13 @@ function validateRenderer(
 ): Result<ParticleRendererSourceV3, ParticleCodeSourceError> {
   const path = `emitters[${emitterIndex}].renderers[${index}]`;
   if (
-    !record(value) ||
+    !isRecord(value) ||
     typeof value.kind !== 'string' ||
     (typeof value.material !== 'string' &&
       !(runtimeReferences && typeof value.material === 'number'))
-  ) {
+  )
     return fail(path, 'a Program v3 renderer object');
-  }
-  const unknown = unknownField(value, rendererAllowed(value.kind));
+  const unknown = unknownField(value, RENDERER_ALLOWED_FIELDS[value.kind] ?? ['kind']);
   if (unknown !== undefined)
     return fail(`${path}.${unknown}`, 'a supported Program v3 renderer field');
   const option = rendererOptionFailure(value, path);
@@ -742,23 +672,8 @@ function validateRenderer(
   if (semantic !== undefined) return semantic;
   const inputs = validateMaterialInputs(value.materialInputs, `${path}.materialInputs`);
   if (!inputs.ok) return inputs;
-  const validateRendererShadingAndTopology = (value: Record<string, unknown>) => {
-    if (
-      value.shading !== undefined &&
-      (!record(value.shading) || value.shading.kind !== 'translucent-water-sphere')
-    )
-      return fail(`${path}.shading`, "{ kind: 'translucent-water-sphere' }");
-    if (
-      (!text(value.material) && !(runtimeReferences && typeof value.material === 'number')) ||
-      !text(value.kind)
-    )
-      return invalid(path, 'a supported renderer object', id, 'vfx-source-renderer-invalid');
-    const topology = rendererTopologyFailure(value, path, id, runtimeReferences);
-    if (topology !== undefined) return topology;
-    return undefined;
-  };
-  const rendererFailure = validateRendererShadingAndTopology(value);
-  if (rendererFailure !== undefined) return rendererFailure;
+  const failure = rendererShadingAndTopologyFailure(value, path, id, runtimeReferences);
+  if (failure !== undefined) return failure;
   return ok({
     ...(value as unknown as ParticleRendererSourceV3),
     ...(attrs.value === undefined ? {} : { attributes: attrs.value }),
@@ -771,25 +686,61 @@ function emitterBoundsFailure(
   path: string,
   id: string,
 ): Result<never, ParticleCodeSourceError> | undefined {
-  if (!record(bounds)) return invalid(`${path}.bounds`, 'fixed aabb or sphere bounds', id);
-  const boundsExtra = unknownField(
-    bounds,
+  if (!isRecord(bounds)) return invalid(`${path}.bounds`, 'fixed aabb or sphere bounds', id);
+  const allowed =
     bounds.kind === 'aabb'
       ? ['kind', 'min', 'max']
       : bounds.kind === 'sphere'
         ? ['kind', 'center', 'radius']
-        : ['kind'],
-  );
-  if (boundsExtra !== undefined) {
-    return invalid(`${path}.bounds.${boundsExtra}`, 'a supported bounds field', id);
-  }
+        : ['kind'];
+  const extra = unknownField(bounds, allowed);
+  if (extra !== undefined)
+    return invalid(`${path}.bounds.${extra}`, 'a supported bounds field', id);
   const boundsOk =
-    (bounds.kind === 'aabb' && vector(bounds.min, 3) && vector(bounds.max, 3)) ||
+    (bounds.kind === 'aabb' && isFiniteVec(bounds.min, 3) && isFiniteVec(bounds.max, 3)) ||
     (bounds.kind === 'sphere' &&
-      vector(bounds.center, 3) &&
-      finite(bounds.radius) &&
+      isFiniteVec(bounds.center, 3) &&
+      isFiniteF32(bounds.radius) &&
       bounds.radius > 0);
-  if (!boundsOk) return invalid(`${path}.bounds`, 'valid fixed aabb or sphere bounds', id);
+  return boundsOk ? undefined : invalid(`${path}.bounds`, 'valid fixed aabb or sphere bounds', id);
+}
+
+function scheduleBurstsFailure(
+  bursts: unknown,
+  loopDuration: unknown,
+  path: string,
+  id: string,
+): Result<never, ParticleCodeSourceError> | undefined {
+  if (bursts === undefined) return undefined;
+  if (
+    !Array.isArray(bursts) ||
+    bursts.some(
+      (burst) =>
+        !isRecord(burst) || !isFiniteF32(burst.time) || burst.time < 0 || !isPosInt(burst.count),
+    )
+  )
+    return invalid(`${path}.schedule.bursts`, 'non-negative timed positive bursts', id);
+  for (const [burstIndex, burst] of bursts.entries()) {
+    if (!isRecord(burst)) continue;
+    const extra = unknownField(burst, ['time', 'count', 'spreadSeconds']);
+    if (extra !== undefined)
+      return invalid(
+        `${path}.schedule.bursts[${burstIndex}].${extra}`,
+        'a supported burst field',
+        id,
+      );
+    if (
+      burst.spreadSeconds !== undefined &&
+      (!isFiniteF32(burst.spreadSeconds) ||
+        burst.spreadSeconds < 0 ||
+        (isFiniteF32(loopDuration) && burst.spreadSeconds > loopDuration))
+    )
+      return invalid(
+        `${path}.schedule.bursts[${burstIndex}].spreadSeconds`,
+        'non-negative finite seconds, no longer than an authored loop',
+        id,
+      );
+  }
   return undefined;
 }
 
@@ -798,83 +749,117 @@ function emitterScheduleFailure(
   path: string,
   id: string,
 ): Result<never, ParticleCodeSourceError> | undefined {
-  if (!record(schedule) || !finite(schedule.rate) || schedule.rate < 0) {
+  if (!isRecord(schedule) || !isFiniteF32(schedule.rate) || schedule.rate < 0)
     return invalid(`${path}.schedule`, 'a non-negative spawn schedule', id);
-  }
-  const scheduleExtra = unknownField(schedule, [
+  const extra = unknownField(schedule, [
     'rate',
     'bursts',
     'loopDuration',
     'warmupSeconds',
     'randomness',
   ]);
-  if (scheduleExtra !== undefined) {
-    return invalid(`${path}.schedule.${scheduleExtra}`, 'a supported schedule field', id);
-  }
-  if (
-    schedule.bursts !== undefined &&
-    (!Array.isArray(schedule.bursts) ||
-      schedule.bursts.some(
-        (burst) =>
-          !record(burst) || !finite(burst.time) || burst.time < 0 || !positiveInteger(burst.count),
-      ))
-  ) {
-    return invalid(`${path}.schedule.bursts`, 'non-negative timed positive bursts', id);
-  }
-  const validateBurstWindows = () => {
-    if (Array.isArray(schedule.bursts)) {
-      for (const [burstIndex, burst] of schedule.bursts.entries()) {
-        if (!record(burst)) continue;
-        const burstExtra = unknownField(burst, ['time', 'count', 'spreadSeconds']);
-        if (burstExtra !== undefined) {
-          return invalid(
-            `${path}.schedule.bursts[${burstIndex}].${burstExtra}`,
-            'a supported burst field',
-            id,
-          );
-        }
-        if (
-          burst.spreadSeconds !== undefined &&
-          (!finite(burst.spreadSeconds) ||
-            burst.spreadSeconds < 0 ||
-            (finite(schedule.loopDuration) && burst.spreadSeconds > schedule.loopDuration))
-        ) {
-          return invalid(
-            `${path}.schedule.bursts[${burstIndex}].spreadSeconds`,
-            'non-negative finite seconds, no longer than an authored loop',
-            id,
-          );
-        }
-      }
-    }
-
-    return undefined;
-  };
-  const validateBurstWindowsFailure = validateBurstWindows();
-  if (validateBurstWindowsFailure !== undefined) return validateBurstWindowsFailure;
+  if (extra !== undefined)
+    return invalid(`${path}.schedule.${extra}`, 'a supported schedule field', id);
+  const burstsFailure = scheduleBurstsFailure(schedule.bursts, schedule.loopDuration, path, id);
+  if (burstsFailure !== undefined) return burstsFailure;
   if (
     schedule.loopDuration !== undefined &&
-    (!finite(schedule.loopDuration) || schedule.loopDuration <= 0)
-  ) {
+    (!isFiniteF32(schedule.loopDuration) || schedule.loopDuration <= 0)
+  )
     return invalid(`${path}.schedule.loopDuration`, 'a positive finite duration', id);
-  }
   if (
     schedule.warmupSeconds !== undefined &&
-    (!finite(schedule.warmupSeconds) || schedule.warmupSeconds < 0 || schedule.warmupSeconds > 10)
-  ) {
+    (!isFiniteF32(schedule.warmupSeconds) ||
+      schedule.warmupSeconds < 0 ||
+      schedule.warmupSeconds > 10)
+  )
     return invalid(`${path}.schedule.warmupSeconds`, 'finite seconds in [0,10]', id);
-  }
   if (
     schedule.randomness !== undefined &&
-    (!finite(schedule.randomness) || schedule.randomness < 0 || schedule.randomness > 1)
-  ) {
+    (!isFiniteF32(schedule.randomness) || schedule.randomness < 0 || schedule.randomness > 1)
+  )
     return invalid(
       `${path}.schedule.randomness`,
       'a finite scheduling jitter fraction in [0,1]',
       id,
     );
+  return undefined;
+}
+
+function waterEmissionCriteriaFailure(
+  criteria: Record<string, unknown>,
+  path: string,
+  id: string,
+): Result<never, ParticleCodeSourceError> | undefined {
+  const extra = unknownField(criteria, WATER_CRITERIA_NAMES);
+  if (extra !== undefined)
+    return invalid(`${path}.waterGridEmission.criteria.${extra}`, 'a supported criterion', id);
+  for (const name of WATER_CRITERIA_NAMES) {
+    const criterion = criteria[name];
+    if (
+      !isRecord(criterion) ||
+      unknownField(criterion, ['range', 'multiplier']) !== undefined ||
+      !isOrderedNonNegPair(criterion.range) ||
+      !isFiniteF32(criterion.multiplier) ||
+      criterion.multiplier < 0
+    )
+      return invalid(
+        `${path}.waterGridEmission.criteria.${name}`,
+        'a finite non-negative [minimum, maximum] range and multiplier',
+        id,
+      );
   }
   return undefined;
+}
+
+function waterEmissionParticleFailure(
+  particle: Record<string, unknown>,
+  path: string,
+  id: string,
+): Result<never, ParticleCodeSourceError> | undefined {
+  const nonNegCurve = (value: unknown, size: number) =>
+    isFiniteVec(value, size) && value.every((sample) => sample >= 0);
+  if (
+    unknownField(particle, WATER_PARTICLE_FIELDS) !== undefined ||
+    !isFiniteF32(particle.normalSpeedMPerSec) ||
+    particle.normalSpeedMPerSec < 0 ||
+    !isFiniteF32(particle.randomSpeedMPerSec) ||
+    particle.randomSpeedMPerSec < 0 ||
+    !isFiniteVec(particle.accelerationMPerSec2, 3) ||
+    !isFiniteF32(particle.lifetimeSeconds) ||
+    particle.lifetimeSeconds <= 0 ||
+    !isOrderedNonNegPair(particle.initialSizeRangeM) ||
+    !isFiniteF32(particle.uniformSizeMultiplier) ||
+    particle.uniformSizeMultiplier < 0 ||
+    !nonNegCurve(particle.alphaCurveSamples, 108) ||
+    !nonNegCurve(particle.sizeCurveSamples, 98)
+  )
+    return invalid(
+      `${path}.waterGridEmission.particle`,
+      'finite particle motion, a positive lifetime, ordered size range, and exact 108/98-sample LUTs',
+      id,
+    );
+  return undefined;
+}
+
+function waterEmissionAmountsValid(e: Record<string, unknown>, capacity: number): boolean {
+  return (
+    isPosInt(e.scanCellCapacity, 1_048_576) &&
+    typeof e.maxParticlesPerFrame === 'number' &&
+    Number.isSafeInteger(e.maxParticlesPerFrame) &&
+    e.maxParticlesPerFrame >= 0 &&
+    e.maxParticlesPerFrame <= capacity &&
+    isFiniteF32(e.minimumWaterDepthM) &&
+    e.minimumWaterDepthM >= 0 &&
+    isFiniteF32(e.minimumEmissionAmount) &&
+    e.minimumEmissionAmount >= 0 &&
+    e.minimumEmissionAmount <= 1 &&
+    isFiniteF32(e.globalEmissionMultiplier) &&
+    e.globalEmissionMultiplier >= 0 &&
+    isFiniteF32(e.maximumEmissionPerCell) &&
+    e.maximumEmissionPerCell > 0 &&
+    e.maximumEmissionPerCell <= 16
+  );
 }
 
 function waterGridEmissionFailure(
@@ -884,145 +869,23 @@ function waterGridEmissionFailure(
   capacity: number,
 ): Result<never, ParticleCodeSourceError> | undefined {
   if (emission === undefined) return undefined;
-  if (!record(emission))
+  if (!isRecord(emission))
     return invalid(`${path}.waterGridEmission`, 'a bounded Water grid-emission contract', id);
-  const extra = unknownField(emission, [
-    'scanCellCapacity',
-    'maxParticlesPerFrame',
-    'minimumWaterDepthM',
-    'minimumEmissionAmount',
-    'globalEmissionMultiplier',
-    'maximumEmissionPerCell',
-    'criteria',
-    'depthRestrictionRangeM',
-    'speedRestrictionRangeMPerSec',
-    'particle',
-  ]);
+  const extra = unknownField(emission, WATER_EMISSION_FIELDS);
   if (extra !== undefined)
     return invalid(`${path}.waterGridEmission.${extra}`, 'a supported Water emission field', id);
-  const scanCellCapacity = emission.scanCellCapacity;
-  const maxParticlesPerFrame = emission.maxParticlesPerFrame;
-  const minimumWaterDepthM = emission.minimumWaterDepthM;
-  const minimumEmissionAmount = emission.minimumEmissionAmount;
-  const globalEmissionMultiplier = emission.globalEmissionMultiplier;
-  const maximumEmissionPerCell = emission.maximumEmissionPerCell;
-  const depthRange = numericPair(emission.depthRestrictionRangeM);
-  const speedRange = numericPair(emission.speedRestrictionRangeMPerSec);
-  const criteria = emission.criteria;
-  const particle = emission.particle;
-  const invalidEmissionAmounts = () =>
-    !positiveInteger(scanCellCapacity) ||
-    scanCellCapacity > 1_048_576 ||
-    typeof maxParticlesPerFrame !== 'number' ||
-    !Number.isSafeInteger(maxParticlesPerFrame) ||
-    maxParticlesPerFrame < 0 ||
-    maxParticlesPerFrame > capacity ||
-    !finite(minimumWaterDepthM) ||
-    minimumWaterDepthM < 0 ||
-    !finite(minimumEmissionAmount) ||
-    minimumEmissionAmount < 0 ||
-    minimumEmissionAmount > 1 ||
-    !finite(globalEmissionMultiplier) ||
-    globalEmissionMultiplier < 0 ||
-    !finite(maximumEmissionPerCell) ||
-    maximumEmissionPerCell <= 0 ||
-    maximumEmissionPerCell > 16;
   if (
-    invalidEmissionAmounts() ||
-    depthRange === undefined ||
-    depthRange[0] > depthRange[1] ||
-    depthRange[0] < 0 ||
-    speedRange === undefined ||
-    speedRange[0] > speedRange[1] ||
-    speedRange[0] < 0 ||
-    !record(criteria) ||
-    !record(particle)
+    !waterEmissionAmountsValid(emission, capacity) ||
+    !isOrderedNonNegPair(emission.depthRestrictionRangeM) ||
+    !isOrderedNonNegPair(emission.speedRestrictionRangeMPerSec) ||
+    !isRecord(emission.criteria) ||
+    !isRecord(emission.particle)
   )
     return invalid(`${path}.waterGridEmission`, 'finite bounded Water emission settings', id);
-  const validateWaterEmissionCriteria = (criteria: Record<string, unknown>) => {
-    const criteriaExtra = unknownField(criteria, [
-      'curvature',
-      'vorticity',
-      'flowSpeed',
-      'velocityOffsetDepthDifference',
-    ]);
-    if (criteriaExtra !== undefined)
-      return invalid(
-        `${path}.waterGridEmission.criteria.${criteriaExtra}`,
-        'a supported criterion',
-        id,
-      );
-    for (const name of [
-      'curvature',
-      'vorticity',
-      'flowSpeed',
-      'velocityOffsetDepthDifference',
-    ] as const) {
-      const criterion = criteria[name];
-      const range = record(criterion) ? numericPair(criterion.range) : undefined;
-      if (
-        !record(criterion) ||
-        unknownField(criterion, ['range', 'multiplier']) !== undefined ||
-        range === undefined ||
-        range[0] > range[1] ||
-        range[0] < 0 ||
-        !finite(criterion.multiplier) ||
-        criterion.multiplier < 0
-      )
-        return invalid(
-          `${path}.waterGridEmission.criteria.${name}`,
-          'a finite non-negative [minimum, maximum] range and multiplier',
-          id,
-        );
-    }
-    return undefined;
-  };
-  const criteriaFailure = validateWaterEmissionCriteria(criteria);
-  if (criteriaFailure !== undefined) return criteriaFailure;
-  const validateWaterEmissionParticle = (particle: Record<string, unknown>) => {
-    const particleExtra = unknownField(particle, [
-      'normalSpeedMPerSec',
-      'randomSpeedMPerSec',
-      'accelerationMPerSec2',
-      'lifetimeSeconds',
-      'initialSizeRangeM',
-      'uniformSizeMultiplier',
-      'alphaCurveSamples',
-      'sizeCurveSamples',
-    ]);
-    const acceleration = numericTriple(particle.accelerationMPerSec2);
-    const initialSizeRange = numericPair(particle.initialSizeRangeM);
-    const alphaCurveSamples = numericSamples(particle.alphaCurveSamples, 108);
-    const sizeCurveSamples = numericSamples(particle.sizeCurveSamples, 98);
-    if (
-      particleExtra !== undefined ||
-      !finite(particle.normalSpeedMPerSec) ||
-      particle.normalSpeedMPerSec < 0 ||
-      !finite(particle.randomSpeedMPerSec) ||
-      particle.randomSpeedMPerSec < 0 ||
-      acceleration === undefined ||
-      !finite(particle.lifetimeSeconds) ||
-      particle.lifetimeSeconds <= 0 ||
-      initialSizeRange === undefined ||
-      initialSizeRange[0] < 0 ||
-      initialSizeRange[0] > initialSizeRange[1] ||
-      !finite(particle.uniformSizeMultiplier) ||
-      particle.uniformSizeMultiplier < 0 ||
-      alphaCurveSamples === undefined ||
-      !alphaCurveSamples.every((sample) => sample >= 0) ||
-      sizeCurveSamples === undefined ||
-      !sizeCurveSamples.every((sample) => sample >= 0)
-    )
-      return invalid(
-        `${path}.waterGridEmission.particle`,
-        'finite particle motion, a positive lifetime, ordered size range, and exact 108/98-sample LUTs',
-        id,
-      );
-    return undefined;
-  };
-  const particleFailure = validateWaterEmissionParticle(particle);
-  if (particleFailure !== undefined) return particleFailure;
-  return undefined;
+  return (
+    waterEmissionCriteriaFailure(emission.criteria, path, id) ??
+    waterEmissionParticleFailure(emission.particle, path, id)
+  );
 }
 
 /** The explicit GPU backend policy and WGSL program identity. */
@@ -1031,27 +894,22 @@ function emitterExecutionFailure(
   path: string,
   id: string,
 ): Result<never, ParticleCodeSourceError> | undefined {
-  if (!record(value.backend) || value.backend.required !== 'gpu') {
+  if (!isRecord(value.backend) || value.backend.required !== 'gpu')
     return invalid(`${path}.backend`, "the explicit policy { required: 'gpu' }", id);
-  }
   const backendExtra = unknownField(value.backend, ['required']);
-  if (backendExtra !== undefined) {
+  if (backendExtra !== undefined)
     return invalid(`${path}.backend.${backendExtra}`, 'the required GPU policy', id);
-  }
-  if (value.space !== 'local' && value.space !== 'world') {
+  if (value.space !== 'local' && value.space !== 'world')
     return invalid(`${path}.space`, 'local or world', id);
-  }
-  const bounds = emitterBoundsFailure(value.bounds, path, id);
-  if (bounds !== undefined) return bounds;
-  const schedule = emitterScheduleFailure(value.schedule, path, id);
-  if (schedule !== undefined) return schedule;
-  if (!record(value.program) || !text(value.program.module)) {
+  const sub =
+    emitterBoundsFailure(value.bounds, path, id) ??
+    emitterScheduleFailure(value.schedule, path, id);
+  if (sub !== undefined) return sub;
+  if (!isRecord(value.program) || !isNonEmptyText(value.program.module))
     return invalid(`${path}.program.module`, 'a WGSL module identity', id);
-  }
   const programExtra = unknownField(value.program, ['module']);
-  if (programExtra !== undefined) {
+  if (programExtra !== undefined)
     return invalid(`${path}.program.${programExtra}`, 'a supported program field', id);
-  }
   return undefined;
 }
 
@@ -1062,13 +920,12 @@ function parseEmitterRenderers(
   id: string,
   runtimeReferences: boolean,
 ): Result<ParticleRendererSourceV3[], ParticleCodeSourceError> {
-  if (!Array.isArray(value)) {
+  if (!Array.isArray(value))
     return invalid(
       `${path}.renderers`,
       'an explicit renderer array (empty for simulation only)',
       id,
     );
-  }
   const renderers: ParticleRendererSourceV3[] = [];
   for (const [rendererIndex, renderer] of value.entries()) {
     const parsed = validateRenderer(renderer, index, rendererIndex, id, runtimeReferences);
@@ -1084,50 +941,29 @@ function emitterChannelsFailure(
   id: string,
 ): Result<never, ParticleCodeSourceError> | undefined {
   if (channels === undefined) return undefined;
-  if (!Array.isArray(channels) || channels.length === 0) {
-    return eventInvalid(
-      'vfx-source-channel-invalid',
-      `${path}.channels`,
-      'a non-empty bounded channel list',
-      id,
-    );
-  }
+  const code = 'vfx-source-channel-invalid' as const;
+  if (!Array.isArray(channels) || channels.length === 0)
+    return eventInvalid(code, `${path}.channels`, 'a non-empty bounded channel list', id);
   const channelIds = new Set<string>();
-  for (const [channelIndex, channel] of channels.entries()) {
-    const channelPath = `${path}.channels[${channelIndex}]`;
-    if (!record(channel)) {
-      return eventInvalid('vfx-source-channel-invalid', channelPath, 'a channel object', id);
-    }
-    const channelExtra = unknownField(channel, ['id', 'payload', 'capacity', 'overflow']);
-    if (channelExtra !== undefined) {
-      return eventInvalid(
-        'vfx-source-channel-invalid',
-        `${channelPath}.${channelExtra}`,
-        'a supported channel field',
-        id,
-      );
-    }
-    if (!text(channel.id) || channelIds.has(channel.id)) {
-      return eventInvalid(
-        'vfx-source-channel-invalid',
-        `${channelPath}.id`,
-        'a unique non-empty channel id',
-        id,
-      );
-    }
+  for (const [index, channel] of channels.entries()) {
+    const channelPath = `${path}.channels[${index}]`;
+    if (!isRecord(channel)) return eventInvalid(code, channelPath, 'a channel object', id);
+    const extra = unknownField(channel, ['id', 'payload', 'capacity', 'overflow']);
+    if (extra !== undefined)
+      return eventInvalid(code, `${channelPath}.${extra}`, 'a supported channel field', id);
+    if (!isNonEmptyText(channel.id) || channelIds.has(channel.id))
+      return eventInvalid(code, `${channelPath}.id`, 'a unique non-empty channel id', id);
     if (
-      !positiveInteger(channel.capacity) ||
-      channel.capacity > 65536 ||
+      !isPosInt(channel.capacity, 65536) ||
       (channel.payload !== undefined && channel.payload !== 'impact') ||
       (channel.overflow !== 'drop-newest' && channel.overflow !== 'drop-oldest')
-    ) {
+    )
       return eventInvalid(
-        'vfx-source-channel-invalid',
+        code,
         channelPath,
         'an impact channel with capacity 1..65536 and explicit overflow policy',
         id,
       );
-    }
     channelIds.add(channel.id);
   }
   return undefined;
@@ -1139,48 +975,29 @@ function emitterEventsFailure(
   id: string,
 ): Result<never, ParticleCodeSourceError> | undefined {
   if (events === undefined) return undefined;
-  if (!Array.isArray(events)) {
-    return eventInvalid('vfx-source-event-invalid', `${path}.events`, 'an event list', id);
-  }
+  const code = 'vfx-source-event-invalid' as const;
+  if (!Array.isArray(events)) return eventInvalid(code, `${path}.events`, 'an event list', id);
   const eventIds = new Set<string>();
-  for (const [eventIndex, event] of events.entries()) {
-    const eventPath = `${path}.events[${eventIndex}]`;
-    if (!record(event)) {
-      return eventInvalid('vfx-source-event-invalid', eventPath, 'an event object', id);
-    }
-    const eventExtra = unknownField(event, [
-      'id',
-      'channel',
-      'subEmitter',
-      'fanOut',
-      'recursionDepth',
-    ]);
-    if (eventExtra !== undefined) {
-      return eventInvalid(
-        'vfx-source-event-invalid',
-        `${eventPath}.${eventExtra}`,
-        'a supported event field',
-        id,
-      );
-    }
-    if (!text(event.id) || eventIds.has(event.id)) {
-      return eventInvalid('vfx-source-event-invalid', `${eventPath}.id`, 'a unique event id', id);
-    }
+  for (const [index, event] of events.entries()) {
+    const eventPath = `${path}.events[${index}]`;
+    if (!isRecord(event)) return eventInvalid(code, eventPath, 'an event object', id);
+    const extra = unknownField(event, ['id', 'channel', 'subEmitter', 'fanOut', 'recursionDepth']);
+    if (extra !== undefined)
+      return eventInvalid(code, `${eventPath}.${extra}`, 'a supported event field', id);
+    if (!isNonEmptyText(event.id) || eventIds.has(event.id))
+      return eventInvalid(code, `${eventPath}.id`, 'a unique event id', id);
     if (
-      !text(event.channel) ||
-      !text(event.subEmitter) ||
-      !positiveInteger(event.fanOut) ||
-      event.fanOut > 16 ||
-      !positiveInteger(event.recursionDepth) ||
-      event.recursionDepth > 8
-    ) {
+      !isNonEmptyText(event.channel) ||
+      !isNonEmptyText(event.subEmitter) ||
+      !isPosInt(event.fanOut, 16) ||
+      !isPosInt(event.recursionDepth, 8)
+    )
       return eventInvalid(
-        'vfx-source-event-invalid',
+        code,
         eventPath,
         'an event with bounded fanOut 1..16 and recursionDepth 1..8',
         id,
       );
-    }
     eventIds.add(event.id);
   }
   return undefined;
@@ -1193,25 +1010,11 @@ function parseEmitter(
   runtimeReferences = false,
 ): Result<ParticleEmitterSourceV3, ParticleCodeSourceError> {
   const path = `emitters[${index}]`;
-  if (!record(value)) return invalid(path, 'a Program v3 emitter object');
-  const extra = unknownField(value, [
-    'id',
-    'capacity',
-    'backend',
-    'space',
-    'bounds',
-    'schedule',
-    'program',
-    'renderers',
-    'channels',
-    'events',
-    'waterGridEmission',
-    'simulationWhenCulled',
-    'forceFields',
-    'pool',
-  ]);
+  if (!isRecord(value)) return invalid(path, 'a Program v3 emitter object');
+  const extra = unknownField(value, EMITTER_FIELDS);
   if (extra !== undefined) return invalid(`${path}.${extra}`, 'a Program v3 emitter field');
-  if (!text(value.id) || ids.has(value.id)) return invalid(`${path}.id`, 'a unique non-empty id');
+  if (!isNonEmptyText(value.id) || ids.has(value.id))
+    return invalid(`${path}.id`, 'a unique non-empty id');
   const id = value.id;
   ids.add(id);
   if (value.forceFields !== undefined) {
@@ -1226,31 +1029,24 @@ function parseEmitter(
     const pool = parseGpuSlotAllocatorSource(value.pool);
     if (!pool.ok) return invalid(`${path}.${pool.error.path}`, pool.error.expected, id);
   }
-  if (!positiveInteger(value.capacity))
-    return invalid(`${path}.capacity`, 'a positive integer', id);
-  const execution = emitterExecutionFailure(value, path, id);
-  if (execution !== undefined) return execution;
-  const waterGridEmission = waterGridEmissionFailure(
-    value.waterGridEmission,
-    path,
-    id,
-    value.capacity,
-  );
-  if (waterGridEmission !== undefined) return waterGridEmission;
+  if (!isPosInt(value.capacity)) return invalid(`${path}.capacity`, 'a positive integer', id);
+  const failure =
+    emitterExecutionFailure(value, path, id) ??
+    waterGridEmissionFailure(value.waterGridEmission, path, id, value.capacity);
+  if (failure !== undefined) return failure;
   const renderers = parseEmitterRenderers(value.renderers, index, path, id, runtimeReferences);
   if (!renderers.ok) return renderers;
-  const channels = emitterChannelsFailure(value.channels, path, id);
-  if (channels !== undefined) return channels;
-  const events = emitterEventsFailure(value.events, path, id);
-  if (events !== undefined) return events;
+  const eventFailure =
+    emitterChannelsFailure(value.channels, path, id) ??
+    emitterEventsFailure(value.events, path, id);
+  if (eventFailure !== undefined) return eventFailure;
   if (
     value.simulationWhenCulled !== undefined &&
     value.simulationWhenCulled !== 'continue' &&
     value.simulationWhenCulled !== 'pause' &&
     value.simulationWhenCulled !== 'restart-on-visible'
-  ) {
+  )
     return invalid(`${path}.simulationWhenCulled`, 'continue, pause, or restart-on-visible', id);
-  }
   return ok({ ...(value as unknown as ParticleEmitterSourceV3), renderers: renderers.value });
 }
 
@@ -1259,15 +1055,14 @@ export function parseParticleEffectSourceV3(
   value: unknown,
   runtimeReferences = false,
 ): Result<ParticleEffectSourceV3, ParticleCodeSourceError> {
-  if (!record(value)) return fail('$', 'a Program v3 particle effect source object');
-  if (value.schemaVersion !== 3) {
+  if (!isRecord(value)) return fail('$', 'a Program v3 particle effect source object');
+  if (value.schemaVersion !== 3)
     return err({
       code: 'vfx-source-version-unsupported',
       expected: 'ParticleEffectSource schemaVersion 3',
       hint: 'cold-cook the source with the Program v3 compiler; older versions are not executable',
       detail: { path: 'schemaVersion' },
     });
-  }
   const rootExtra = unknownField(value, ['schemaVersion', 'parameters', 'emitters']);
   if (rootExtra !== undefined)
     return fail(rootExtra, 'schemaVersion, parameters and emitters only');
@@ -1285,22 +1080,20 @@ export function parseParticleEffectSourceV3(
   for (const [index, emitter] of emitters.entries()) {
     const channels = new Set((emitter.channels ?? []).map((channel) => channel.id));
     for (const event of emitter.events ?? []) {
-      if (!channels.has(event.channel)) {
+      if (!channels.has(event.channel))
         return eventInvalid(
           'vfx-source-event-invalid',
           `emitters[${index}].events.${event.id}.channel`,
           'the id of a channel declared on the same emitter',
           emitter.id,
         );
-      }
-      if (!ids.has(event.subEmitter)) {
+      if (!ids.has(event.subEmitter))
         return eventInvalid(
           'vfx-source-event-invalid',
           `emitters[${index}].events.${event.id}.subEmitter`,
           'the id of an emitter in the same cooked effect',
           emitter.id,
         );
-      }
     }
   }
   return ok(

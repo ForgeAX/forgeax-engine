@@ -80,3 +80,27 @@ it('rejects a View uniform inside a declared depth-only interface', () => {
     ),
   ).toMatchObject({ code: 'shader-compile-failed' });
 });
+
+it('matches the two fullscreen input declarations against reflected depth usage', async () => {
+  const { MATERIAL_POST_PROCESS_COLOR_LAYOUT, MATERIAL_POST_PROCESS_SCENE_LAYOUT } = await import(
+    '@forgeax/engine-types'
+  );
+  const color = { module: 'filters::grade', bindings: 'post-process-color' } as const;
+  const depth = {
+    module: 'filters::edges',
+    bindings: 'post-process',
+    sceneDepth: 'before-pass',
+  } as const;
+  expect(
+    validateMaterialProgramBindings(color, [MATERIAL_POST_PROCESS_COLOR_LAYOUT]),
+  ).toBeUndefined();
+  expect(
+    validateMaterialProgramBindings(depth, [MATERIAL_POST_PROCESS_SCENE_LAYOUT]),
+  ).toBeUndefined();
+  expect(validateMaterialProgramBindings(color, [MATERIAL_POST_PROCESS_SCENE_LAYOUT])?.code).toBe(
+    'shader-compile-failed',
+  );
+  expect(validateMaterialProgramBindings(depth, [MATERIAL_POST_PROCESS_COLOR_LAYOUT])?.code).toBe(
+    'shader-compile-failed',
+  );
+});

@@ -19,7 +19,6 @@ import type {
   RenderPassCpuIdentityCapture,
   RenderPipelineObservationCaptureOwner,
   SsrShaderSources,
-  VolumetricFogShaderSources,
 } from '../render-contract';
 import type { RhiBackendPack } from './backend-contract';
 import type { RendererHostBundlerOptions } from './bundler-contract';
@@ -55,7 +54,7 @@ export interface WebGPURendererInternals {
   meshSsboState?: MeshSsboState;
   featureHost?: RenderFeatureHost;
   debugOverlay?: RenderDebugOverlay;
-  volumetricFogShaders?: VolumetricFogShaderSources | undefined;
+  viewportOutput?: import('../viewport-output-contract').ViewportOutputExtension | undefined;
   ssrShaders?: SsrShaderSources | undefined;
   depthPyramidShaders?: DepthPyramidShaderSources | undefined;
   atmosphereShaders?: AtmosphereShaderSources | undefined;
@@ -77,6 +76,8 @@ export interface WebGPURendererInternals {
   gpuPassTimingBeginReason?: GpuPassTimingError | undefined;
   observationCaptureOwner?: RenderPipelineObservationCaptureOwner;
   observationCaptureDomains?: readonly FrameObservationDomain[] | undefined;
+  lodSelectionReadbackDemanded?: boolean | undefined;
+  linearObservationDemanded?: boolean | undefined;
   observationFrameId?: number | undefined;
   observationGraphGeneration?: number | undefined;
   renderPassCpuIdentityCapture?: RenderPassCpuIdentityCapture | undefined;

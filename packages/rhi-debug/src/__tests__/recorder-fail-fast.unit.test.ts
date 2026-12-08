@@ -17,6 +17,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { RhiDebugError } from '../errors';
 import { type DebugRhiInstance, wrap } from '../recorder';
 import type { HandleId } from '../types';
+import { recordedFrame } from './recorded-frame.fixture';
 
 // ---------------------------------------------------------------
 // Minimal Result helpers
@@ -172,19 +173,15 @@ describe('B2: getTape dangling handle fail-fast (AC-04)', () => {
   it('returns tape-invalid for orphan passHandleId in endRenderPass', async () => {
     const { debugInst } = await bootstrapWithRealDevice();
 
-    // Inject an endRenderPass event with a passHandleId that was
-    // never declared by any beginRenderPass in the frame, and is not
-    // in bootstrapCreates. This simulates a tape where a pass handle
-    // is referenced but undeclared — findDanglingHandleId would reject
-    // it. Before B2 convergence, _collectFrameReferencedHandleIds
-    // ignores passHandleId from endRenderPass (it's not in the switch),
-    // so getTape() would silently produce a tape that deserializeTape
-    // later rejects.
     debugInst.arm(1);
-
-    // Inject endRenderPass with an undeclared passHandleId directly
-    // into the event stream via pushExternalEvent.
     const orphanPassId = 'renderPass:orphan' as HandleId;
+    // A diagnostic must identify the actual handle read, even if a label mentions it first.
+    debugInst.pushExternalEvent({
+      kind: 'createCommandEncoder',
+      cmdHandleId: 'encoder:valid',
+      desc: { label: orphanPassId },
+    });
+    const referencingIndex = debugInst.getEvents().length;
     debugInst.pushExternalEvent({
       kind: 'endRenderPass',
       passHandleId: orphanPassId,
@@ -192,12 +189,12 @@ describe('B2: getTape dangling handle fail-fast (AC-04)', () => {
 
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape();
+    const tape = recordedFrame(debugInst);
     expect(tape).toHaveProperty('code', 'tape-invalid');
 
     const error = tape as RhiDebugError;
     expect(error.code).toBe('tape-invalid');
-    expect(error.detail).toMatchObject({ handleId: orphanPassId });
+    expect(error.detail).toMatchObject({ handleId: orphanPassId, eventIndex: referencingIndex });
   });
 
   it('returns tape-invalid for orphan passHandleId in draw', async () => {
@@ -217,7 +214,7 @@ describe('B2: getTape dangling handle fail-fast (AC-04)', () => {
 
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape();
+    const tape = recordedFrame(debugInst);
     expect(tape).toHaveProperty('code', 'tape-invalid');
     const error = tape as RhiDebugError;
     expect(error.code).toBe('tape-invalid');
@@ -237,7 +234,7 @@ describe('B2: getTape dangling handle fail-fast (AC-04)', () => {
 
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape();
+    const tape = recordedFrame(debugInst);
     expect(tape).toHaveProperty('code', 'tape-invalid');
     const error = tape as RhiDebugError;
     expect(error.code).toBe('tape-invalid');
@@ -257,7 +254,7 @@ describe('B2: getTape dangling handle fail-fast (AC-04)', () => {
 
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape();
+    const tape = recordedFrame(debugInst);
     expect(tape).toHaveProperty('code', 'tape-invalid');
     const error = tape as RhiDebugError;
     expect(error.code).toBe('tape-invalid');
@@ -280,7 +277,7 @@ describe('B2: getTape dangling handle fail-fast (AC-04)', () => {
 
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape();
+    const tape = recordedFrame(debugInst);
     expect(tape).toHaveProperty('code', 'tape-invalid');
     const error = tape as RhiDebugError;
     expect(error.code).toBe('tape-invalid');
@@ -302,7 +299,7 @@ describe('B2: getTape dangling handle fail-fast (AC-04)', () => {
 
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape();
+    const tape = recordedFrame(debugInst);
     expect(tape).toHaveProperty('code', 'tape-invalid');
     const error = tape as RhiDebugError;
     expect(error.code).toBe('tape-invalid');
@@ -322,7 +319,7 @@ describe('B2: getTape dangling handle fail-fast (AC-04)', () => {
 
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape();
+    const tape = recordedFrame(debugInst);
     expect(tape).toHaveProperty('code', 'tape-invalid');
     const error = tape as RhiDebugError;
     expect(error.code).toBe('tape-invalid');
@@ -347,7 +344,7 @@ describe('B2: legitimate tape production (known-good paths)', () => {
     proxyDevice.queue.writeBuffer(buf, 0, new Uint8Array([1]));
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape();
+    const tape = recordedFrame(debugInst);
     expect(tape).not.toHaveProperty('code');
     expect(tape).toHaveProperty('events');
   });
@@ -363,7 +360,7 @@ describe('B2: legitimate tape production (known-good paths)', () => {
     proxyDevice.queue.writeBuffer((bufRes as any).value, 0, new Uint8Array([1]));
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape();
+    const tape = recordedFrame(debugInst);
     expect(tape).not.toHaveProperty('code');
     expect(tape).toHaveProperty('events');
   });
@@ -401,7 +398,7 @@ describe('B2: R-3 in-frame transient handle exemption (anti-regression)', () => 
 
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape();
+    const tape = recordedFrame(debugInst);
     expect(tape).not.toHaveProperty('code');
     expect(tape).toHaveProperty('events');
   });
@@ -427,7 +424,7 @@ describe('B2: R-3 in-frame transient handle exemption (anti-regression)', () => 
 
     debugInst.onFrameEnd();
 
-    const tape = debugInst.getTape();
+    const tape = recordedFrame(debugInst);
     expect(tape).not.toHaveProperty('code');
     expect(tape).toHaveProperty('events');
   });

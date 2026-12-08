@@ -7,10 +7,6 @@ const standardSource = readFileSync(
   new URL('../default-standard-pbr.wgsl', import.meta.url),
   'utf8',
 );
-const skinSource = readFileSync(
-  new URL('../default-standard-pbr-skin.wgsl', import.meta.url),
-  'utf8',
-);
 
 describe('Standard reflection probe sampling contract', () => {
   it('uses one selected reflection slot for fallback environments and local box projection', () => {
@@ -25,17 +21,14 @@ describe('Standard reflection probe sampling contract', () => {
     expect(lightingSource).toContain(
       'sampleIblRadiance(reflectionDirection, roughness, sky.rotation, prefilterMap, prefilterSampler)',
     );
-    for (const root of [standardSource, skinSource]) {
-      expect(root).toContain('evaluateStandardEnvironment(');
-      expect(root).toContain('evaluateStandardClearcoatReflection(');
-      expect(root).not.toContain('@binding(47) var');
-    }
+    expect(standardSource).toContain('#ifdef SKINNING_ENABLED');
+    expect(standardSource).toContain('evaluateStandardEnvironment(');
+    expect(standardSource).toContain('evaluateStandardClearcoatReflection(');
+    expect(standardSource).not.toContain('@binding(47) var');
   });
 
   it('projects only the environment specular lobe for c=1 without removing diffuse light', () => {
-    expect(standardSource).toContain(
-      'var reflectionFallback = environment.specular * (vec3<f32>(1.0) - coatF) * specularAo;',
-    );
+    expect(standardSource).toContain('var reflectionFallback = environment.specular * specularAo;');
     expect(lightingSource).toContain('lowFrequency = diffuseWeight * irradiance.front');
     expect(lightingSource).toContain('let front = sampleSkylightDiffuse(sky, normal, skySh);');
     expect(lightingSource).toContain('* skylightHemisphereScale(sky, scale, normal);');

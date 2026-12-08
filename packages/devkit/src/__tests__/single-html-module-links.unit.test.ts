@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { linkSingleHtmlModules } from '../single-html-module-links.js';
+import { linkSingleHtmlModules } from '../single-html.js';
 
 it('keeps exact fetch bytes while relocating native module imports and metadata', () => {
   const source = Buffer.from(

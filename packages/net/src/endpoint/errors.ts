@@ -4,6 +4,7 @@
 // .hint, and per-code .detail. AI users exhaustively switch on .code without a
 // default branch (requirements AC-13).
 
+import { DomainError } from '@forgeax/engine-types';
 import type { PeerId } from './endpoint';
 
 // ---------------------------------------------------------------------------
@@ -64,32 +65,15 @@ export type EndpointErrorDetail = EndpointErrorDetailFor<EndpointErrorCode>;
 // Error class
 // ---------------------------------------------------------------------------
 
-class EndpointErrorClass extends Error {
-  readonly code: EndpointErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: EndpointErrorDetail;
+class EndpointErrorClass extends DomainError<EndpointErrorCode, EndpointErrorDetail> {
+  declare readonly detail: EndpointErrorDetail;
 
   constructor(args: EndpointErrorArgs) {
     const { expected, hint } = endpointErrorPolicy[args.code];
-    let suffix = '';
-    if (args.code === 'peer-not-found') {
-      suffix = ` (peerId=${args.detail.peerId})`;
-    } else if (args.code === 'connection-closed') {
-      suffix = ` (peerId=${args.detail.peerId})`;
-    } else if (args.code === 'send-failed') {
-      suffix = ` (peerId=${args.detail.peerId}, cause=${args.detail.cause})`;
-    } else if (args.code === 'already-closed') {
-      suffix = ` (cause=${args.detail.cause})`;
-    } else if (args.code === 'connection-failed') {
-      suffix = ` (address=${args.detail.address}, cause=${args.detail.cause})`;
-    }
-    super(`[EndpointError ${args.code}] expected: ${expected}; hint: ${hint}${suffix}`);
-    this.name = 'EndpointError';
-    this.code = args.code;
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = args.detail;
+    const suffix = ` (${Object.entries(args.detail)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(', ')})`;
+    super('EndpointError', args.code, expected, hint, args.detail, suffix);
   }
 }
 

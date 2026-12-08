@@ -41,7 +41,7 @@ import {
   waterInfoClearWgsl,
   waterInfoFinalizeWgsl,
   waterInfoMergeWgsl,
-} from '../water-info-producer';
+} from '../water-info-publication-work';
 
 function requiredFixtureValue<T>(value: T | null | undefined): T {
   if (value === undefined || value === null) throw new Error('Required fixture value is missing');
@@ -162,11 +162,11 @@ it('skips local GPU WaterMesh owner matching when every accepted zone lacks a GP
   });
   expect(result.ok).toBe(true);
   expect(result.ok ? (result.value.views[0]?.publication.gpuMeshes ?? []) : undefined).toEqual([]);
-  // The accepted proxy roster is still published once above. The four body
-  // snapshots belong to the existing WaterInfo passes; local GPU admission
-  // adds no fifth snapshot/filter walk.
   expect(roster).toHaveBeenCalledOnce();
-  expect(snapshots).toHaveBeenCalledTimes(4);
+  expect(snapshots).toHaveBeenCalledTimes(2);
+  expect(snapshots).toHaveBeenCalledWith(
+    expect.objectContaining({ guid: zoneGuid, generation: 1 }),
+  );
 });
 
 function requiredValue<T>(value: T | undefined, label: string): T {

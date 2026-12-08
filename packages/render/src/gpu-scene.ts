@@ -3,11 +3,17 @@ import { err, ok, RhiError } from '@forgeax/engine-rhi';
 import { createStandardPbrArtifactReceipt, type ShaderRegistry } from '@forgeax/engine-shader';
 import { derive, type ParamSchemaEntry } from '@forgeax/engine-types';
 import { dynamicCapacity, shouldShrinkCapacity } from './dynamic-capacity';
-import type { GpuInputArena } from './gpu-input-arena';
+import { FrameKeyRoster } from './frame-key-roster';
+import type { GpuInputArena, GpuInputDescriptorReservation } from './gpu-input-arena';
 import {
+  GpuScenePreviousRows,
+  type GpuSceneTemporalSnapshot,
+  instanceIdentityChanged,
   type PrimitiveAllocationResidency,
   PrimitiveAllocations,
-  type PrimitiveAllocation as SlotAllocation,
+  previousInstanceOrdinals,
+  primitiveTemporalFlags,
+  type SlotAllocation,
   SlotWrite,
 } from './gpu-scene-allocations';
 import { type CapacityTableDemand, GpuSceneCapacityPreparation } from './gpu-scene-capacity';
@@ -23,15 +29,18 @@ import {
   type GpuInputReadFrame,
   type GpuSceneInputPreparation,
   GpuSceneInputs,
+  type GpuSceneResourceReservation,
 } from './gpu-scene-inputs';
-import { GpuScenePreviousRows } from './gpu-scene-previous-rows';
 import {
+  clearRows,
   encodeMaterialSceneDescriptor,
   encodeMeshSceneDescriptor,
   encodeResetSceneTransform,
   encodeSceneInstance,
   encodeScenePrimitive,
   GPU_SCENE_PRIMITIVE_FLAGS,
+  writeChangedMat4,
+  writeMat4,
 } from './gpu-scene-row-encoding';
 import {
   GPU_SCENE_LAYOUTS,
@@ -39,43 +48,41 @@ import {
   gpuSceneFieldOffset,
 } from './gpu-scene-schema';
 import {
-  releaseSourceParts,
-  resourceHoldInvalid,
-  sourceResource,
-} from './gpu-scene-source-custody';
-import {
   type GpuSceneSourceMaterial,
   type GpuSceneSourceMesh,
   type GpuSceneSourceMeshInput,
+  type GpuSceneSourceResource,
   type GpuSceneSourceRow,
   GpuSceneSourceRows,
+  resourceHoldInvalid,
   SOURCE_ROWS_PER_RETIREMENT_STEP,
+  sourceResource,
 } from './gpu-scene-source-rows';
 import {
+  createGpuSceneTable,
   createTables,
+  destroyGpuSceneTable,
+  type GpuSceneTableBackend,
+  type GpuSceneTableBindings,
   type GpuSceneTableName,
+  type GpuSceneTableStorage,
   type GpuSceneTables,
   type GpuSceneTableTextures,
+  gpuSceneTableByteLimit,
   growGpuSceneTableCapacity,
   MATERIAL,
+  sceneTableBindings,
   TABLE_LAYOUTS,
   TABLE_NAMES,
   tableBuffer,
   textureTableViews,
-} from './gpu-scene-table-set';
-import {
-  createGpuSceneTable,
-  destroyGpuSceneTable,
-  type GpuSceneTableBackend,
-  type GpuSceneTableStorage,
-  gpuSceneTableByteLimit,
   writeGpuSceneTable,
 } from './gpu-scene-tables';
 import { GpuTableWrites } from './gpu-table-writes';
 import type { GpuSceneInspection } from './inspection-types';
-import { previousInstanceRows } from './instance-generations';
+import { previousInstanceOrdinal } from './instance-generations';
 
-import type { MaterialResource } from './material-resource';
+import { MaterialResource } from './material-resource';
 import { packMaterialProgramRow, packStandardPbrMaterialRow } from './material-row';
 import { isCanonicalStandardPbrMaterialShader } from './pbr-pipeline';
 import { getOpaqueResourceIdentity } from './record/frame-snapshot';
@@ -91,12 +98,76 @@ import type {
 } from './scene/render-scene-types';
 import { RowChangeLog } from './scene/row-change-log';
 import { sceneRowPublicationMatches } from './scene/scene-rows';
-import { StableRangeAllocator } from './stable-range-allocator';
+import { PublishedPoseRows } from './scene/scene-slots';
+import { StableRangeAllocator, type StableRangeReservation } from './stable-range-allocator';
 
 export type { GpuSceneInspection } from './inspection-types';
 
-type GpuSceneTemporalSnapshot = Readonly<import('./scene/render-scene-types').GpuSceneMotion>;
-type GpuSceneTemporalResolver = (slot: RenderSceneSlot) => GpuSceneTemporalSnapshot | undefined;
+/** One bounded-up-to-live-demand workspace per key domain. */
+class GpuResourcePinWorkspace<Key, Version> {
+  private idle: FrameKeyRoster<Key, Version> | undefined;
+  private created = 0;
+  private growths = 0;
+  constructor(private readonly address: (key: Key) => number) {}
+  borrow(source: FrameKeyRoster<Key, Version>): FrameKeyRoster<Key, Version> {
+    let roster = this.idle;
+    if (roster === undefined) {
+      this.created++;
+      roster = new FrameKeyRoster(this.address);
+    } else this.idle = undefined;
+    const capacity = roster.capacity;
+    roster.copy(source);
+    if (roster.capacity !== capacity) this.growths++;
+    return roster;
+  }
+  add(roster: FrameKeyRoster<Key, Version>, key: Key, version: Version): void {
+    const capacity = roster.capacity;
+    roster.add(key, version);
+    if (roster.capacity !== capacity) this.growths++;
+  }
+  release(roster: FrameKeyRoster<Key, Version>, live: number): void {
+    roster.clear();
+    if (live === 0 || shouldShrinkCapacity(live, roster.capacity)) return;
+    if (this.idle === undefined || this.idle.capacity < roster.capacity) this.idle = roster;
+  }
+  trim(live: number): void {
+    if (live === 0 || shouldShrinkCapacity(live, this.idle?.capacity ?? 0)) this.idle = undefined;
+  }
+  inspect() {
+    return { created: this.created, growths: this.growths, idleCapacity: this.idle?.capacity ?? 0 };
+  }
+}
+
+const internalRhiError = (expected: string, hint: string, cause: unknown): RhiError =>
+  Object.assign(new RhiError({ code: 'internal-error', expected, hint }), { cause });
+
+const appendFailure = (
+  current: AggregateError | undefined,
+  cause: unknown,
+  message: string,
+): AggregateError => {
+  if (current === undefined) return new AggregateError([cause], message, { cause });
+  current.errors.push(cause);
+  return current;
+};
+
+const runWithRollback = <T>(work: () => T, rollback: () => void, message: string): T => {
+  try {
+    return work();
+  } catch (cause) {
+    try {
+      rollback();
+    } catch (cleanup) {
+      throw new AggregateError([cause, cleanup], message, { cause });
+    }
+    throw cause;
+  }
+};
+
+type GpuSceneTemporalResolver = {
+  (slot: RenderSceneSlot): GpuSceneTemporalSnapshot | undefined;
+  readonly bySlot?: (slot: number) => GpuSceneTemporalSnapshot | undefined;
+};
 
 const PRIMITIVE = GPU_SCENE_LAYOUTS.primitive;
 const INSTANCE = GPU_SCENE_LAYOUTS.instance;
@@ -114,17 +185,9 @@ export const GPU_SCENE_PRIMITIVE_NO_SHADOW_RECEIVE = GPU_SCENE_PRIMITIVE_FLAGS.n
 const IDENTITY_MATRIX = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
 /** One exact Scene-issued native target; it does not authorize execution or Source Rows. */
-export interface GpuSceneTableBindingTarget {
+export interface GpuSceneTableBindingTarget extends GpuSceneTableBindings {
   readonly owner: GpuScene;
   readonly preparation: GpuSceneCapacityPreparation;
-  readonly identity: object;
-  readonly primitiveBuffer: Buffer;
-  readonly instanceBuffer: Buffer;
-  readonly transformBuffer: Buffer;
-  readonly materialBuffer: Buffer;
-  readonly rowCapacity: number;
-  readonly transformBytes: number;
-  readonly materialBytes: number;
 }
 interface CapacityScope {
   limits: Record<GpuSceneTableName, number>;
@@ -153,16 +216,20 @@ interface CapacityScope {
 }
 
 interface TableGeneration {
+  bindings?: GpuSceneTableBindings;
   readonly tables: GpuSceneTables;
   readers: number;
 }
 
-interface MaterialVersion {
+interface ResourceVersion {
   readonly descriptor: number;
+  references: number;
+}
+
+interface MaterialVersion extends ResourceVersion {
   start: number;
   count: number;
   readonly snapshot: MaterialSnapshot;
-  references: number;
   initialized: boolean;
   /** Schema actually used by the last payload pack; identity is producer-owned. */
   schema: readonly ParamSchemaEntry[] | undefined;
@@ -218,23 +285,74 @@ export interface GpuSceneResourcePins {
   readonly [sceneResourcePinsBrand]: void;
 }
 
-/** Published maps are shared until a recording resolves another resource. */
+type MaterialPins = FrameKeyRoster<MaterialResource, MaterialVersion>;
+type MeshPins = FrameKeyRoster<number, MeshVersion>;
+const meshPinAddress = (handle: number): number => handle;
+
+/** Published rosters are shared until a recording resolves another resource. */
 class ResourcePins implements GpuSceneResourcePins {
   declare readonly [sceneResourcePinsBrand]: void;
   constructor(
     readonly scene: GpuScene,
-    readonly materials: ReadonlyMap<MaterialResource, MaterialVersion>,
-    readonly meshes: ReadonlyMap<number, MeshVersion>,
+    readonly materials: MaterialPins,
+    readonly meshes: MeshPins,
   ) {}
 }
-const EMPTY_MATERIAL_PINS: ReadonlyMap<MaterialResource, MaterialVersion> = new Map();
-const EMPTY_MESH_PINS: ReadonlyMap<number, MeshVersion> = new Map();
+const EMPTY_MATERIAL_PINS = new FrameKeyRoster<MaterialResource, MaterialVersion>(
+  MaterialResource._frameAddress,
+);
+const EMPTY_MESH_PINS = new FrameKeyRoster<number, MeshVersion>(meshPinAddress);
 
-interface MeshVersion {
-  readonly descriptor: number;
+interface MeshVersion extends ResourceVersion {
   readonly words: number;
   readonly geometry: MeshGeometry;
-  references: number;
+}
+
+/** Validate every borrowed address before accepting any material or geometry pins. */
+function pinsMatchInputs<K, V extends ResourceVersion & { initialized?: boolean }>(
+  borrowed: FrameKeyRoster<K, V>,
+  retained: FrameKeyRoster<K, V>,
+  owners: ReadonlyMap<K, { logicalSlot: number; version: V }>,
+  inputs: GpuInputReadFrame,
+): boolean {
+  for (let row = 0; row < borrowed.size; row++) {
+    const key = borrowed.keyAt(row);
+    const version = borrowed.versionAt(row);
+    const held = retained.get(key);
+    if (held === version) continue;
+    const allocation = owners.get(key);
+    if (
+      allocation?.version !== version ||
+      version.initialized === false ||
+      held !== undefined ||
+      inputs.resource(allocation.logicalSlot) !== version.descriptor
+    )
+      return false;
+  }
+  return true;
+}
+
+/** An empty recording shares the entire admitted roster. Populated recordings retain only new keys. */
+function adoptResourcePins<K, V extends ResourceVersion>(
+  admitted: FrameKeyRoster<K, V>,
+  held: FrameKeyRoster<K, V>,
+  pinTables: () => void,
+  add: (key: K, version: V) => void,
+): boolean {
+  if (held.size === 0) {
+    if (admitted.size !== 0) pinTables();
+    for (let row = 0; row < admitted.size; row++) admitted.versionAt(row).references++;
+    return true;
+  }
+  for (let row = 0; row < admitted.size; row++) {
+    const key = admitted.keyAt(row);
+    const pin = admitted.versionAt(row);
+    if (held.get(key) === pin) continue;
+    pinTables();
+    pin.references++;
+    add(key, pin);
+  }
+  return false;
 }
 
 /** Header and shared envelope have one allocation and one frame lifetime. */
@@ -265,6 +383,28 @@ export interface MeshAllocation {
   holders: number;
 }
 
+type SourceFacts =
+  | Pick<GpuSceneSourceMaterial, 'resource' | 'snapshot'>
+  | Pick<GpuSceneSourceMesh, 'geometry'>;
+type SourceClaim<F, A> = F & { readonly allocation: A } & GpuSceneSourceResource;
+
+function versionMatchesSource(version: MaterialVersion | MeshVersion, facts: SourceFacts): boolean {
+  return 'snapshot' in version
+    ? 'snapshot' in facts && version.snapshot === facts.snapshot
+    : 'geometry' in facts && version.geometry === facts.geometry;
+}
+
+function requiredSourcePart<T>(value: T | undefined): T {
+  if (value === undefined) throw resourceHoldInvalid();
+  return value;
+}
+
+interface PrivateSourceReservations {
+  descriptor?: GpuInputDescriptorReservation;
+  mapping?: GpuSceneResourceReservation;
+  payload?: StableRangeReservation;
+}
+
 type PrimitiveAllocation = SlotAllocation<MeshAllocation, readonly MaterialAllocation[]>;
 const EMPTY_CPU_BYTES = new Uint8Array(0);
 const EMPTY_CPU_VIEW = new DataView(EMPTY_CPU_BYTES.buffer);
@@ -291,34 +431,6 @@ interface GpuSceneSyncResult {
 
 type GpuSceneAvailability = { readonly status: 'available'; readonly scene: GpuScene };
 
-function writeMat4(
-  view: DataView,
-  byteOffset: number,
-  value: Float32Array,
-  sourceOffset = 0,
-): void {
-  for (let lane = 0; lane < 16; lane += 1) {
-    view.setFloat32(byteOffset + lane * 4, value[sourceOffset + lane] ?? 0, true);
-  }
-}
-
-function writeChangedMat4(
-  view: DataView,
-  byteOffset: number,
-  matrix: Float32Array,
-  sourceOffset = 0,
-): boolean {
-  let changed = false;
-  for (let lane = 0; lane < 16; lane += 1) {
-    const at = byteOffset + lane * 4;
-    const value = matrix[sourceOffset + lane] ?? 0;
-    if (Object.is(view.getFloat32(at, true), value)) continue;
-    view.setFloat32(at, value, true);
-    changed = true;
-  }
-  return changed;
-}
-
 type GpuSceneWrites = Readonly<Record<GpuSceneTableName, GpuTableWrites>>;
 
 interface TableReduction {
@@ -329,82 +441,16 @@ interface TableReduction {
   readonly task: GpuSceneCapacityPreparation;
 }
 
-/** Zero `count` rows from `start` and mark them for upload. */
-function clearRows(
-  bytes: Uint8Array,
-  stride: number,
-  start: number,
-  count: number,
-  writes: GpuTableWrites,
-): void {
-  if (count <= 0) return;
-  bytes.fill(0, start * stride, (start + count) * stride);
-  writes.addRange(start, start + count);
-}
-
 function offset(layout: GpuSceneTableLayout, field: string): number {
   return gpuSceneFieldOffset(layout, field);
 }
 
-/**
- * Build a lookup from the current instance identity to its submitted ordinal.
- * The GPU table is physically compacted by ordinal, so this small CPU lookup
- * is the seam that keeps a stable logical instance from inheriting another
- * row's previous transform after reorder. A missing or duplicate generation
- * deliberately returns no proof and makes the caller seed the current pose.
- */
-function previousInstanceOrdinals(
-  current: NonNullable<RenderSceneSlot['snapshot']['instances']> | undefined,
-  temporal: GpuSceneTemporalSnapshot | undefined,
-): ((ordinal: number) => number | undefined) | undefined {
-  const previous = temporal?.previousInstances;
-  const currentGenerations = current?.generations;
-  const previousGenerations = previous?.generations;
-  if (
-    temporal?.motionValid !== true ||
-    current === undefined ||
-    previous === undefined ||
-    currentGenerations === undefined ||
-    previousGenerations === undefined ||
-    currentGenerations.length !== current.instanceCount ||
-    previousGenerations.length !== previous.instanceCount ||
-    current.transforms.length < current.instanceCount * 16 ||
-    previous.transforms.length < previous.instanceCount * 16
-  ) {
-    return undefined;
-  }
-  return previousInstanceRows(currentGenerations, previousGenerations);
-}
-
-/** Accepted instance collection revision mirrored by one slot's transform rows. */
-interface InstanceResidentRevision {
-  readonly collectionId: number;
-  readonly revision: number;
-}
-
-function instanceIdentityChanged(
-  resident: Uint32Array | undefined,
-  current: Uint32Array | undefined,
-  ordinal: number,
-): boolean {
-  if (resident === undefined || current === undefined) return resident !== current;
-  return resident[ordinal] !== current[ordinal];
-}
-
-/**
- * Temporal flags of a (re)written primitive, mirroring the resolved CPU
- * temporal snapshot. A reset allocation seeds previous = current, so it never
- * carries valid motion. Without temporal tracking no flag is published.
- */
-function primitiveTemporalFlags(
-  resetPrevious: boolean,
-  temporal: GpuSceneTemporalSnapshot | undefined,
-): number {
-  if (temporal === undefined) return 0;
-  return (
-    (temporal.reactive ? GPU_SCENE_PRIMITIVE_REACTIVE : 0) |
-    (resetPrevious || !temporal.motionValid ? GPU_SCENE_PRIMITIVE_MOTION_INVALID : 0)
-  );
+/** Identity and revision mirrored by one live instance allocation. */
+interface InstanceResident {
+  collectionId: number | undefined;
+  revision: number | undefined;
+  generations: Uint32Array | undefined;
+  observedSync: number;
 }
 
 /** Persistent GPU tables derived only from renderer projection slots. */
@@ -445,12 +491,16 @@ export class GpuScene {
   /** Physical storage referenced by replaced generations that still have readers. */
   private readonly oldTableOwners = new WeakMap<GpuSceneTableStorage, number>();
   private resourceFrames = 0;
+  private readonly materialPinWorkspace = new GpuResourcePinWorkspace<
+    MaterialResource,
+    MaterialVersion
+  >(MaterialResource._frameAddress);
+  private readonly meshPinWorkspace = new GpuResourcePinWorkspace<number, MeshVersion>(
+    meshPinAddress,
+  );
   private readonly resourceFrameTransfers = new WeakMap<
     GpuSceneResourceFrame,
-    {
-      versions(): Result<GpuSceneResourceHold, RhiError>;
-      materialRoots(): Result<GpuSceneMaterialRootHold, RhiError>;
-    }
+    (retainRoots: boolean) => Result<GpuSceneMaterialRootHold, RhiError>
   >();
   /** Failed retirement remains this Scene's responsibility until receiver recovery. */
   private readonly failedResourceFrames = new Map<
@@ -485,18 +535,17 @@ export class GpuScene {
   >();
   /** Equal material range lists are one shared interned array across rows. */
   private readonly rangeLists = new Map<
-    string,
+    string | MaterialAllocation,
     { readonly ranges: readonly MaterialAllocation[]; holders: number }
   >();
   /** Advances whenever any slot's row allocation (instance start/count) changes. */
   private allocationRevisionValue = 0;
-  /** Current stable instance identities retained beside compact GPU rows. */
-  private readonly instanceGenerations = new Map<number, Uint32Array>();
-  private readonly instanceResidents = new Map<number, InstanceResidentRevision>();
+  private readonly instanceResidents = new Map<number, InstanceResident>();
   /** Instance transform rows visited by instance-only updates (O(dirty) evidence). */
   private instanceRowsVisited = 0;
-  /** Instance transform ordinals each slot wrote in the latest sync. */
-  private readonly instanceUploads = new Map<number, { start: number; end: number }[]>();
+  /** Physical instance transform addresses written since the last accepted sync. */
+  private readonly instanceUploads = new GpuTableWrites();
+  private instanceUploadsReadable = false;
   private readonly records = new StableRangeAllocator();
   private readonly instances = new StableRangeAllocator();
   private readonly transforms = new StableRangeAllocator();
@@ -678,61 +727,25 @@ export class GpuScene {
     return version?.initialized === true ? version.descriptor : undefined;
   }
 
-  /** A failed adoption acquires no references and leaves ordinary reads available. */
-  private pinsMatchInputs(
-    pins: ResourcePins,
-    versions: ReadonlyMap<MaterialResource, MaterialVersion>,
-    meshes: ReadonlyMap<number, MeshVersion>,
-    inputs: GpuInputReadFrame,
-  ): boolean {
-    for (const resource of pins.materials.keys()) {
-      const version = pins.materials.get(resource) as MaterialVersion;
-      if (versions.get(resource) === version) continue;
-      const allocation = this.sharedMaterials.get(resource);
-      if (
-        allocation === undefined ||
-        allocation.version !== version ||
-        !version.initialized ||
-        versions.has(resource) ||
-        inputs.resource(allocation.logicalSlot) !== version.descriptor
-      )
-        return false;
-    }
-    for (const key of pins.meshes.keys()) {
-      const version = pins.meshes.get(key) as MeshVersion;
-      if (meshes.get(key) === version) continue;
-      const allocation = this.sharedMeshes.get(key);
-      if (
-        allocation === undefined ||
-        allocation.version !== version ||
-        meshes.has(key) ||
-        inputs.resource(allocation.logicalSlot) !== version.descriptor
-      )
-        return false;
-    }
-    return true;
-  }
-
   /** Transfer actual sealed references; this does not revalidate their source/currentness. */
   holdResources(frame: GpuSceneResourceFrame): Result<GpuSceneResourceHold, RhiError> {
     const transfer = this.resourceFrameTransfers.get(frame);
-    if (transfer !== undefined) return transfer.versions();
-    return err(resourceHoldInvalid());
+    if (transfer === undefined) return err(resourceHoldInvalid());
+    const moved = transfer(false);
+    return moved.ok ? ok(Object.freeze({ release: moved.value.release })) : moved;
   }
 
   /** Retain initialized allocations. Input-buffer upload and native bindings stay separate. */
   holdMaterialRoots(frame: GpuSceneResourceFrame): Result<GpuSceneMaterialRootHold, RhiError> {
     const transfer = this.resourceFrameTransfers.get(frame);
-    return transfer === undefined ? err(resourceHoldInvalid()) : transfer.materialRoots();
+    return transfer === undefined ? err(resourceHoldInvalid()) : transfer(true);
   }
 
-  private retainPinnedMaterialRoots(
-    versions: ReadonlyMap<MaterialResource, MaterialVersion>,
-  ): MaterialAllocation[] | undefined {
+  private retainPinnedMaterialRoots(versions: MaterialPins): MaterialAllocation[] | undefined {
     const roots: MaterialAllocation[] = [];
-    for (const resource of versions.keys()) {
-      const pin = versions.get(resource);
-      const allocation = this.sharedMaterials.get(resource);
+    for (let row = 0; row < versions.size; row++) {
+      const pin = versions.versionAt(row);
+      const allocation = this.sharedMaterials.get(versions.keyAt(row));
       if (allocation === undefined || allocation.version !== pin || !allocation.version.initialized)
         return undefined;
       roots.push(allocation);
@@ -761,7 +774,7 @@ export class GpuScene {
 
   private materialRootsCurrent(
     roots: readonly MaterialAllocation[],
-    versions: ReadonlyMap<MaterialResource, MaterialVersion>,
+    versions: MaterialPins,
   ): boolean {
     if (!this.live || this.cpuBusy) return false;
     const unchanged = this.inputs.captureGuard();
@@ -784,7 +797,13 @@ export class GpuScene {
     return this.tableGeneration.tables;
   }
 
-  private publishTables(tables: GpuSceneTables): void {
+  private publishTables(tables: GpuSceneTables, bytes: typeof this.tableBytes): void {
+    this.textureViews = textureTableViews(tables);
+    this.tableBytes = bytes;
+    this.capacity = bytes.primitive.byteLength / PRIMITIVE.stride;
+    this.transformCapacity = bytes.transform.byteLength / TRANSFORM.stride;
+    this.materialCapacity = bytes.material.byteLength / MATERIAL.stride;
+    this.refreshCpuViews();
     const previous = this.tableGeneration;
     if (previous.tables === tables) return;
     if (previous.readers !== 0) {
@@ -825,11 +844,10 @@ export class GpuScene {
     if (this.failure !== undefined) return err(this.failure);
     if (this.disposed || this.resourceFrames >= 128)
       return err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'a live GPU Scene with fewer than 128 retained resource frames',
-          hint: 'release abandoned preparations and complete submitted frames before preparing more',
-        }),
+        RhiError.invalidDescriptor(
+          'a live GPU Scene with fewer than 128 retained resource frames',
+          'release abandoned preparations and complete submitted frames before preparing more',
+        ),
       );
     this.resourceFrames++;
     const inputs = this.inputs.capture();
@@ -854,23 +872,23 @@ export class GpuScene {
       generation = next;
       next.readers++;
     };
-    let versions: ReadonlyMap<MaterialResource, MaterialVersion> = EMPTY_MATERIAL_PINS;
-    let meshes: ReadonlyMap<number, MeshVersion> = EMPTY_MESH_PINS;
+    let versions = EMPTY_MATERIAL_PINS;
+    let meshes = EMPTY_MESH_PINS;
     let materialsShared = true;
     let meshesShared = true;
     const addMaterial = (resource: MaterialResource, pin: MaterialVersion) => {
       if (materialsShared) {
-        versions = new Map(versions);
+        versions = this.materialPinWorkspace.borrow(versions);
         materialsShared = false;
       }
-      (versions as Map<MaterialResource, MaterialVersion>).set(resource, pin);
+      this.materialPinWorkspace.add(versions, resource, pin);
     };
     const addMesh = (key: number, pin: MeshVersion) => {
       if (meshesShared) {
-        meshes = new Map(meshes);
+        meshes = this.meshPinWorkspace.borrow(meshes);
         meshesShared = false;
       }
-      (meshes as Map<number, MeshVersion>).set(key, pin);
+      this.meshPinWorkspace.add(meshes, key, pin);
     };
     let state:
       | 'prepared'
@@ -903,13 +921,10 @@ export class GpuScene {
       state = 'failed';
       retirementFailure = failure;
       this.failedResourceFrames.set(frame, { failure, releaseInputs: () => inputs.release() });
-      this.failure ??= Object.assign(
-        new RhiError({
-          code: 'internal-error',
-          expected: 'confirmed retirement of every GPU resource-frame reference',
-          hint: 'retire this receiver and rebuild from its accepted source baseline',
-        }),
-        { cause: failure },
+      this.failure ??= internalRhiError(
+        'confirmed retirement of every GPU resource-frame reference',
+        'retire this receiver and rebuild from its accepted source baseline',
+        failure,
       );
       throw failure;
     };
@@ -920,9 +935,7 @@ export class GpuScene {
       this.resourceFrameTransfers.delete(frame);
       let failure = initialFailure;
       const record = (cause: unknown) => {
-        if (failure === undefined)
-          failure = new AggregateError([cause], 'GPU resource frame retirement failed', { cause });
-        else failure.errors.push(cause);
+        failure = appendFailure(failure, cause, 'GPU resource frame retirement failed');
       };
       if (physicalCompletion === undefined) closeReads(record);
       else {
@@ -935,78 +948,84 @@ export class GpuScene {
         void physicalCompletion.then(finish, finish);
       }
       if (materialRoots !== undefined) this.releasePinnedMaterialRoots(materialRoots, record);
-      for (const pin of versions.values())
+      for (let row = 0; row < versions.size; row++)
         try {
-          this.releaseMaterialVersion(pin, this.writesByTable);
+          this.releaseMaterialVersion(versions.versionAt(row), this.writesByTable);
         } catch (cause) {
           record(cause);
         }
-      for (const pin of meshes.values())
+      for (let row = 0; row < meshes.size; row++)
         try {
-          this.releaseMeshVersion(pin);
+          this.releaseMeshVersion(meshes.versionAt(row));
         } catch (cause) {
           record(cause);
         }
       if (failure !== undefined) failRetirement(failure);
+      if (!materialsShared)
+        this.materialPinWorkspace.release(versions, this.disposed ? 0 : this.sharedMaterials.size);
+      if (!meshesShared)
+        this.meshPinWorkspace.release(meshes, this.disposed ? 0 : this.sharedMeshes.size);
       versions = EMPTY_MATERIAL_PINS;
       meshes = EMPTY_MESH_PINS;
     };
     // A logical read proves the captured mapping; a physical read may still
     // use a pinned descriptor after the live owner has released its slot.
-    const materialAddress = (
-      resource: MaterialResource,
-      snapshot: MaterialSnapshot | undefined,
+    const resolveAddress = <K, V extends ResourceVersion & { initialized?: boolean }, T>(
+      key: K,
+      expected: T | undefined,
       logical: boolean,
+      pinned: FrameKeyRoster<K, V>,
+      owners: ReadonlyMap<K, { logicalSlot: number; version: V }>,
+      matches: (version: V, value: T) => boolean,
+      add: (k: K, v: V) => void,
     ): number | undefined => {
       if (state !== 'prepared' || this.disposed || this.failure !== undefined) return undefined;
-      const held = versions.get(resource);
+      const held = pinned.get(key);
       if (held !== undefined && !logical)
-        return snapshot === undefined || held.snapshot === snapshot ? held.descriptor : undefined;
-      const allocation = this.sharedMaterials.get(resource);
+        return expected === undefined || matches(held, expected) ? held.descriptor : undefined;
+      const allocation = owners.get(key);
       if (allocation === undefined) return undefined;
       const version = held ?? allocation.version;
       if (
-        (held === undefined && !version.initialized) ||
-        (snapshot !== undefined && version.snapshot !== snapshot) ||
+        (held === undefined && version.initialized === false) ||
+        (expected !== undefined && !matches(version, expected)) ||
         inputs.resource(allocation.logicalSlot) !== version.descriptor
       )
         return undefined;
       if (held === undefined) {
         pinTables();
         version.references++;
-        addMaterial(resource, version);
+        add(key, version);
       }
       return logical ? allocation.logicalSlot : version.descriptor;
     };
-    const meshAddress = (
-      handle: number,
-      geometry: MeshGeometry | undefined,
-      logical: boolean,
-    ): number | undefined => {
-      if (state !== 'prepared' || this.disposed || this.failure !== undefined) return undefined;
-      const held = meshes.get(handle);
-      if (held !== undefined && !logical)
-        return geometry === undefined || held.geometry === geometry ? held.descriptor : undefined;
-      const allocation = this.sharedMeshes.get(handle);
-      if (allocation === undefined) return undefined;
-      const version = held ?? allocation.version;
-      if (
-        (geometry !== undefined && version.geometry !== geometry) ||
-        inputs.resource(allocation.logicalSlot) !== version.descriptor
-      )
-        return undefined;
-      if (held === undefined) {
-        pinTables();
-        version.references++;
-        addMesh(handle, version);
-      }
-      return logical ? allocation.logicalSlot : version.descriptor;
-    };
+    const matchMat = (v: MaterialVersion, s: MaterialSnapshot) => v.snapshot === s;
+    const matchMesh = (v: MeshVersion, g: MeshGeometry) => v.geometry === g;
     const frame: GpuSceneResourceFrame = {
-      indexForResource: (resource, snapshot) => materialAddress(resource, snapshot, false),
-      logicalForResource: (resource, snapshot) => materialAddress(resource, snapshot, true),
-      indexForGeometry: (handle, geometry) => meshAddress(handle, geometry, false),
-      logicalForGeometry: (handle, geometry) => meshAddress(handle, geometry, true),
+      indexForResource: (resource, snapshot) =>
+        resolveAddress(
+          resource,
+          snapshot,
+          false,
+          versions,
+          this.sharedMaterials,
+          matchMat,
+          addMaterial,
+        ),
+      logicalForResource: (resource, snapshot) =>
+        resolveAddress(
+          resource,
+          snapshot,
+          true,
+          versions,
+          this.sharedMaterials,
+          matchMat,
+          addMaterial,
+        ),
+      indexForGeometry: (handle, geometry) =>
+        resolveAddress(handle, geometry, false, meshes, this.sharedMeshes, matchMesh, addMesh),
+      logicalForGeometry: (handle, geometry) =>
+        resolveAddress(handle, geometry, true, meshes, this.sharedMeshes, matchMesh, addMesh),
       pins: () => {
         materialsShared = true;
         meshesShared = true;
@@ -1022,37 +1041,19 @@ export class GpuScene {
         )
           return false;
         // Validate the whole roster before acquiring its version references.
-        if (!this.pinsMatchInputs(pins, versions, meshes, inputs)) return false;
-        if (versions.size === 0) {
-          for (const pin of pins.materials.values()) {
-            pinTables();
-            pin.references++;
-          }
+        if (
+          !pinsMatchInputs(pins.materials, versions, this.sharedMaterials, inputs) ||
+          !pinsMatchInputs(pins.meshes, meshes, this.sharedMeshes, inputs)
+        )
+          return false;
+        if (adoptResourcePins(pins.materials, versions, pinTables, addMaterial)) {
           versions = pins.materials;
           materialsShared = true;
-        } else
-          for (const resource of pins.materials.keys()) {
-            const pin = pins.materials.get(resource) as MaterialVersion;
-            if (versions.get(resource) === pin) continue;
-            pinTables();
-            pin.references++;
-            addMaterial(resource, pin);
-          }
-        if (meshes.size === 0) {
-          for (const pin of pins.meshes.values()) {
-            pinTables();
-            pin.references++;
-          }
+        }
+        if (adoptResourcePins(pins.meshes, meshes, pinTables, addMesh)) {
           meshes = pins.meshes;
           meshesShared = true;
-        } else
-          for (const key of pins.meshes.keys()) {
-            const pin = pins.meshes.get(key) as MeshVersion;
-            if (meshes.get(key) === pin) continue;
-            pinTables();
-            pin.references++;
-            addMesh(key, pin);
-          }
+        }
         return true;
       },
       inputReads: () => {
@@ -1104,11 +1105,7 @@ export class GpuScene {
       try {
         let failure: AggregateError | undefined;
         closeReads((cause) => {
-          if (failure === undefined)
-            failure = new AggregateError([cause], 'Resident read-domain retirement failed', {
-              cause,
-            });
-          else failure.errors.push(cause);
+          failure = appendFailure(failure, cause, 'Resident read-domain retirement failed');
         });
         if (failure !== undefined) release(failure);
         if (this.disposed || this.failure !== undefined) {
@@ -1137,13 +1134,7 @@ export class GpuScene {
         throw cause;
       }
     };
-    this.resourceFrameTransfers.set(frame, {
-      versions: () => {
-        const moved = transfer(false);
-        return moved.ok ? ok(Object.freeze({ release: moved.value.release })) : moved;
-      },
-      materialRoots: () => transfer(true),
-    });
+    this.resourceFrameTransfers.set(frame, transfer);
     return ok(frame);
   }
 
@@ -1174,11 +1165,30 @@ export class GpuScene {
     readonly ranges: readonly { readonly start: number; readonly end: number }[];
     readonly bytes: number;
   } {
-    const ranges = this.instanceUploads.get(slot);
-    if (ranges === undefined) return NO_INSTANCE_UPLOAD;
-    this.instanceUploads.delete(slot);
+    const resident = this.instanceResidents.get(slot);
+    if (
+      !this.instanceUploadsReadable ||
+      resident === undefined ||
+      resident.observedSync === this.syncRevisionValue
+    )
+      return NO_INSTANCE_UPLOAD;
+    const start = this.allocations.instanceTransformStart(slot);
+    if (start === undefined || start === 0) return NO_INSTANCE_UPLOAD;
+    const count = this.allocations.instanceCount(slot);
+    if (count === 0) return NO_INSTANCE_UPLOAD;
+    const writes = this.instanceUploads;
+    const limit = start + count;
+    let first = writes.next(start);
+    if (first < 0 || first >= limit) return NO_INSTANCE_UPLOAD;
+    resident.observedSync = this.syncRevisionValue;
+    const ranges: { start: number; end: number }[] = [];
     let rows = 0;
-    for (const range of ranges) rows += range.end - range.start;
+    do {
+      const end = Math.min(limit, writes.end(first));
+      ranges.push({ start: first - start, end: end - start });
+      rows += end - first;
+      first = writes.next(end);
+    } while (first >= 0 && first < limit);
     return { ranges, bytes: rows * TRANSFORM.stride };
   }
 
@@ -1200,6 +1210,11 @@ export class GpuScene {
   /** Bitmap address high-water mark, including primitive/instance holes, without native slack. */
   get rowAddressExtent(): number {
     return Math.max(this.records.requiredCapacity(), this.instances.requiredCapacity());
+  }
+
+  /** A prepared Level also owns View capacity until its native Source retires. */
+  get viewStorageReduction(): number {
+    return this.capacityPreparations.size === 0 ? this.reductions : 0;
   }
 
   get materialByteLength(): number {
@@ -1343,14 +1358,15 @@ export class GpuScene {
     )
       throw resourceHoldInvalid();
     delete scope.sourceInput;
-    const reservations = [];
-    for (const resource of [...source.materials.values(), ...source.meshes.values()])
-      if (resource.mapping !== undefined) reservations.push(resource.mapping);
+    const reservations: GpuSceneResourceReservation[] = [];
+    for (const material of source.materials.values())
+      if (material.mapping !== undefined) reservations.push(material.mapping);
+    for (const mesh of source.meshes.values())
+      if (mesh.mapping !== undefined) reservations.push(mesh.mapping);
     return yield* this.inputs.prepareResourceBuffer(
       reservations,
       () => current() && task.isValid() && source.resourcesCurrent(),
       (input) => {
-        if (scope === undefined) throw resourceHoldInvalid();
         scope.sourceInput = input;
         capture(input);
       },
@@ -1428,7 +1444,6 @@ export class GpuScene {
       instanceCount: row.instanceCount,
       transformStart: row.transformStart,
       instanceTransformStart: row.instanceTransformStart,
-      instanceTransformCount: row.snapshot.instances === undefined ? 0 : row.instanceCount,
       instanceCapacity: row.instanceCount,
       materialRanges,
     };
@@ -1454,12 +1469,8 @@ export class GpuScene {
     const expected = prepared.source.source;
     if (!sceneRowPublicationMatches(expected, record)) return err(resourceHoldInvalid());
     this.allocations.acceptPublication(record.slot, record.version);
-    this.rememberInstanceGenerations(
-      record.slot,
-      slotContent(record).instances?.generations,
-      prepared.allocation.instanceCount,
-    );
-    this.rememberInstanceResident(record);
+    // Source preparation uploads separately and owns its own completion evidence.
+    this.rememberInstanceResident(record.slot, slotContent(record).instances, true);
     return ok(undefined);
   }
 
@@ -1573,6 +1584,191 @@ export class GpuScene {
     );
   }
 
+  private releaseSourceAllocation(allocation: MaterialAllocation | MeshAllocation): void {
+    if ('resource' in allocation) this.releaseMaterial(allocation, this.writesByTable);
+    else this.releaseMeshAllocation(allocation);
+  }
+
+  private captureResidentSource<
+    K,
+    A extends MaterialAllocation | MeshAllocation,
+    Facts extends SourceFacts,
+  >(
+    key: K,
+    owners: Map<K, A>,
+    allocation: A,
+    facts: Facts,
+    schema: MaterialVersion['schema'],
+    capture: (claim: SourceClaim<Facts, A>) => void,
+  ) {
+    const version = allocation.version;
+    let retained = false;
+    const sameVersion = () =>
+      owners.get(key) === allocation &&
+      allocation.version === version &&
+      versionMatchesSource(version, facts) &&
+      (!('snapshot' in facts) || facts.resource.snapshot === facts.snapshot);
+    const valid = () =>
+      this.live &&
+      !this.cpuBusy &&
+      sameVersion() &&
+      ('snapshot' in version
+        ? version.schema === schema &&
+          this.materialProgramSchema(version.snapshot) === schema &&
+          version.initialized
+        : !this.pendingMeshes.has(version)) &&
+      this.inputs.resourceIsCurrent(allocation.logicalSlot, version.descriptor);
+    if (!valid()) throw resourceHoldInvalid();
+    const claim = sourceResource(
+      Object.assign(facts, {
+        allocation,
+        logicalSlot: allocation.logicalSlot,
+        descriptor: version.descriptor,
+      }),
+      () => retained && valid(),
+      () => {
+        if (!retained) return;
+        this.releaseSourceResources([
+          () => {
+            if (!this.disposed && owners.get(key) === allocation)
+              this.releaseSourceAllocation(allocation);
+          },
+          () => {
+            if ('snapshot' in version) this.releaseMaterialVersion(version, this.writesByTable);
+            else this.releaseMeshVersion(version);
+          },
+        ]);
+        retained = false;
+      },
+      () => {
+        if (
+          !retained ||
+          !sameVersion() ||
+          !this.inputs.resourceIsCurrent(allocation.logicalSlot, version.descriptor)
+        )
+          throw resourceHoldInvalid();
+      },
+    );
+    capture(claim);
+    if (!valid()) throw resourceHoldInvalid();
+    allocation.holders++;
+    version.references++;
+    retained = true;
+    return claim;
+  }
+
+  private capturePrivateSource<
+    K,
+    A extends MaterialAllocation | MeshAllocation,
+    Facts extends SourceFacts,
+  >(
+    key: K,
+    owners: Map<K, A>,
+    facts: Facts,
+    capture: (claim: SourceClaim<Facts, A>) => void,
+    schema: MaterialVersion['schema'],
+    reserve: (parts: PrivateSourceReservations) => A,
+  ) {
+    const parts: PrivateSourceReservations = {};
+    let allocation: A | undefined;
+    const claim = sourceResource(
+      // These accessors expose the exact private reservation even if its construction fails.
+      // Keep kind-specific facts on the same receipt, including the material payload accessor.
+      Object.defineProperties(facts, {
+        allocation: {
+          enumerable: true,
+          get: () => requiredSourcePart(allocation),
+        },
+        logicalSlot: {
+          enumerable: true,
+          get: () => requiredSourcePart(parts.mapping).logicalSlot,
+        },
+        descriptor: {
+          enumerable: true,
+          get: () => requiredSourcePart(parts.descriptor).address,
+        },
+        privateDescriptor: { enumerable: true, get: () => parts.descriptor },
+        mapping: { enumerable: true, get: () => parts.mapping },
+      }) as Facts & { allocation: A } & Pick<GpuSceneSourceResource, 'logicalSlot' | 'descriptor'>,
+      () => {
+        if (
+          allocation === undefined ||
+          !this.live ||
+          this.cpuBusy ||
+          ('snapshot' in facts &&
+            (facts.resource.snapshot !== facts.snapshot ||
+              this.materialProgramSchema(facts.snapshot) !== schema))
+        )
+          return false;
+        const owner = owners.get(key);
+        if (owner === allocation)
+          return (
+            versionMatchesSource(allocation.version, facts) &&
+            (!('snapshot' in allocation.version) || allocation.version.initialized) &&
+            this.inputs.resourceIsCurrent(allocation.logicalSlot, allocation.version.descriptor)
+          );
+        // A current logical reservation already verifies custody of this exact private descriptor.
+        return (
+          owner === undefined &&
+          (parts.payload?.isCurrent() ?? true) &&
+          parts.mapping?.isCurrent() === true
+        );
+      },
+      () => {
+        const held = allocation;
+        if (held !== undefined && owners.get(key) === held)
+          this.releaseSourceResources([() => this.releaseSourceAllocation(held)]);
+        else
+          this.releaseSourceResources([
+            () => parts.mapping?.release(),
+            () => parts.descriptor?.release(),
+            () => parts.payload?.release(),
+          ]);
+      },
+      () => {
+        const { descriptor, mapping } = parts;
+        if (allocation === undefined || mapping === undefined || descriptor === undefined)
+          throw resourceHoldInvalid();
+        if (owners.get(key) === allocation) return;
+        if (
+          owners.has(key) ||
+          descriptor.isCurrent() ||
+          mapping.isCurrent() ||
+          !this.inputs.resourceIsCurrent(mapping.logicalSlot, descriptor.address)
+        )
+          throw resourceHoldInvalid();
+        parts.payload?.accept();
+        owners.set(key, allocation);
+      },
+    );
+    capture(claim);
+    return runWithRollback(
+      () => {
+        allocation = reserve(parts);
+        if (!claim.isCurrent()) throw resourceHoldInvalid();
+        return claim;
+      },
+      () => claim.release(),
+      `Private ${'snapshot' in facts ? 'material' : 'Mesh'} capture and rollback failed`,
+    );
+  }
+
+  private reserveSourceAddress(
+    parts: PrivateSourceReservations,
+    words: number,
+    encode: Parameters<GpuInputArena['reserveDescriptor']>[1],
+  ): asserts parts is Required<Pick<PrivateSourceReservations, 'descriptor' | 'mapping'>> &
+    PrivateSourceReservations {
+    const descriptor = this.inputs.arena.reserveDescriptor(words, encode, (value) => {
+      parts.descriptor = value;
+    });
+    parts.descriptor = descriptor;
+    const mapping = this.inputs.reserveResource(descriptor, (value) => {
+      parts.mapping = value;
+    });
+    parts.mapping = mapping;
+  }
+
   private prepareSourceMaterial(
     resource: MaterialResource,
     capture: (claim: GpuSceneSourceMaterial) => void,
@@ -1586,186 +1782,62 @@ export class GpuScene {
     )
       throw resourceHoldInvalid();
     const existing = this.sharedMaterials.get(resource);
-    if (existing !== undefined) {
-      const version = existing.version;
-      let retained = false;
-      const valid = () =>
-        this.live &&
-        !this.cpuBusy &&
-        this.sharedMaterials.get(resource) === existing &&
-        existing.version === version &&
-        version.snapshot === snapshot &&
-        resource.snapshot === snapshot &&
-        version.schema === schema &&
-        this.materialProgramSchema(snapshot) === schema &&
-        version.initialized &&
-        this.inputs.resourceIsCurrent(existing.logicalSlot, version.descriptor);
-      if (!valid()) throw resourceHoldInvalid();
-      const claim = sourceResource(
-        {
-          resource,
-          snapshot,
-          allocation: existing,
-          logicalSlot: existing.logicalSlot,
-          descriptor: version.descriptor,
-        },
-        () => retained && valid(),
-        () => {
-          if (!retained) return;
-          this.releaseSourceResources([
-            () => {
-              if (!this.disposed && this.sharedMaterials.get(resource) === existing)
-                this.releaseMaterial(existing, this.writesByTable);
-            },
-            () => this.releaseMaterialVersion(version, this.writesByTable),
-          ]);
-          retained = false;
-        },
-        () => {
-          if (
-            !retained ||
-            this.sharedMaterials.get(resource) !== existing ||
-            existing.version !== version ||
-            resource.snapshot !== snapshot ||
-            !this.inputs.resourceIsCurrent(existing.logicalSlot, version.descriptor)
-          )
-            throw resourceHoldInvalid();
-        },
+    if (existing !== undefined)
+      return this.captureResidentSource(
+        resource,
+        this.sharedMaterials,
+        existing,
+        { resource, snapshot },
+        schema,
+        capture,
       );
-      capture(claim);
-      if (!valid()) throw resourceHoldInvalid();
-      existing.holders++;
-      version.references++;
-      retained = true;
-      return claim;
-    }
-    const count = this.materialUnits(snapshot);
+    const byteLength =
+      schema === undefined
+        ? GPU_SCENE_LAYOUTS.material.stride
+        : Math.max(16, derive(schema).totalBytes);
+    const count = byteLength / MATERIAL.stride;
     const bytes =
       schema === undefined
         ? packStandardPbrMaterialRow(STANDARD_PBR_RECEIPT, snapshot)
-        : packMaterialProgramRow(schema, snapshot, Math.max(16, derive(schema).totalBytes));
-    if (bytes === undefined || bytes.byteLength !== count * MATERIAL.stride)
-      throw resourceHoldInvalid();
-    let payload: ReturnType<StableRangeAllocator['reserve']> | undefined;
+        : packMaterialProgramRow(schema, snapshot, byteLength);
+    if (bytes === undefined || bytes.byteLength !== byteLength) throw resourceHoldInvalid();
     let body: GpuSceneSourceMaterial['payload'];
-    let descriptor: ReturnType<GpuSceneInputs['arena']['reserveDescriptor']> | undefined;
-    let mapping: ReturnType<GpuSceneInputs['reserveResource']> | undefined;
-    let allocation: MaterialAllocation | undefined;
-    let complete = false;
-    const claim: GpuSceneSourceMaterial = sourceResource(
+    return this.capturePrivateSource(
+      resource,
+      this.sharedMaterials,
       {
         resource,
         snapshot,
-        get allocation() {
-          if (allocation === undefined) throw resourceHoldInvalid();
-          return allocation;
-        },
-        get logicalSlot() {
-          if (mapping === undefined) throw resourceHoldInvalid();
-          return mapping.logicalSlot;
-        },
-        get descriptor() {
-          if (descriptor === undefined) throw resourceHoldInvalid();
-          return descriptor.address;
-        },
-        get privateDescriptor() {
-          return descriptor;
-        },
-        get mapping() {
-          return mapping;
-        },
         get payload() {
           return body;
         },
       },
-      () =>
-        complete &&
-        this.live &&
-        !this.cpuBusy &&
-        resource.snapshot === snapshot &&
-        this.materialProgramSchema(snapshot) === schema &&
-        (allocation !== undefined && this.sharedMaterials.get(resource) === allocation
-          ? allocation.version.snapshot === snapshot &&
-            allocation.version.initialized &&
-            this.inputs.resourceIsCurrent(allocation.logicalSlot, allocation.version.descriptor)
-          : this.sharedMaterials.get(resource) === undefined &&
-            payload?.isCurrent() === true &&
-            descriptor?.isCurrent() === true &&
-            mapping?.isCurrent() === true),
-      () => {
-        if (allocation !== undefined && this.sharedMaterials.get(resource) === allocation) {
-          const held = allocation;
-          this.releaseSourceResources([() => this.releaseMaterial(held, this.writesByTable)]);
-          return;
-        }
-        this.releaseSourceResources([
-          () => mapping?.release(),
-          () => descriptor?.release(),
-          () => payload?.release(),
-        ]);
-      },
-      () => {
-        if (
-          allocation === undefined ||
-          mapping === undefined ||
-          descriptor === undefined ||
-          payload === undefined
-        )
-          throw resourceHoldInvalid();
-        if (this.sharedMaterials.get(resource) === allocation) return;
-        if (
-          this.sharedMaterials.has(resource) ||
-          descriptor.isCurrent() ||
-          mapping.isCurrent() ||
-          !this.inputs.resourceIsCurrent(mapping.logicalSlot, descriptor.address)
-        )
-          throw resourceHoldInvalid();
-        payload.accept();
-        this.sharedMaterials.set(resource, allocation);
+      capture,
+      schema,
+      (parts) => {
+        const range = this.materials.reserve(count, count);
+        parts.payload = range;
+        const start = range.start;
+        body = { start, bytes };
+        this.reserveSourceAddress(parts, GPU_MATERIAL_DESCRIPTOR.words, (_address, target) =>
+          encodeMaterialSceneDescriptor(target, start, snapshot),
+        );
+        return {
+          logicalSlot: parts.mapping.logicalSlot,
+          resource,
+          holders: 1,
+          version: {
+            descriptor: parts.descriptor.address,
+            start,
+            count,
+            snapshot,
+            references: 1,
+            initialized: true,
+            schema,
+          },
+        };
       },
     );
-    capture(claim);
-    try {
-      payload = this.materials.reserve(count, count);
-      body = { start: payload.start, bytes };
-      const start = payload.start;
-      descriptor = this.inputs.arena.reserveDescriptor(
-        GPU_MATERIAL_DESCRIPTOR.words,
-        (_address, target) => encodeMaterialSceneDescriptor(target, start, snapshot),
-        (value) => {
-          descriptor = value;
-        },
-      );
-      mapping = this.inputs.reserveResource(descriptor, (value) => {
-        mapping = value;
-      });
-      allocation = {
-        resource,
-        logicalSlot: mapping.logicalSlot,
-        holders: 1,
-        version: {
-          descriptor: descriptor.address,
-          start,
-          count,
-          snapshot,
-          references: 1,
-          initialized: true,
-          schema,
-        },
-      };
-      complete = true;
-      if (!claim.isCurrent()) throw resourceHoldInvalid();
-      return claim;
-    } catch (cause) {
-      try {
-        claim.release();
-      } catch (cleanup) {
-        throw new AggregateError([cause, cleanup], 'Private material capture and rollback failed', {
-          cause,
-        });
-      }
-      throw cause;
-    }
   }
 
   private prepareSourceMesh(
@@ -1774,116 +1846,24 @@ export class GpuScene {
   ): GpuSceneSourceMesh {
     const key = geometry.handle;
     const existing = this.sharedMeshes.get(key);
-    if (existing !== undefined) {
-      const version = existing.version;
-      let retained = false;
-      const valid = () =>
-        this.live &&
-        !this.cpuBusy &&
-        this.sharedMeshes.get(key) === existing &&
-        existing.version === version &&
-        version.geometry === geometry &&
-        !this.pendingMeshes.has(version) &&
-        this.inputs.resourceIsCurrent(existing.logicalSlot, version.descriptor);
-      if (!valid()) throw resourceHoldInvalid();
-      const claim = sourceResource(
-        {
-          geometry,
-          allocation: existing,
-          logicalSlot: existing.logicalSlot,
-          descriptor: version.descriptor,
-        },
-        () => retained && valid(),
-        () => {
-          if (!retained) return;
-          this.releaseSourceResources([
-            () => {
-              if (!this.disposed && this.sharedMeshes.get(key) === existing)
-                this.releaseMeshAllocation(existing);
-            },
-            () => this.releaseMeshVersion(version),
-          ]);
-          retained = false;
-        },
-        () => {
-          if (
-            !retained ||
-            this.sharedMeshes.get(key) !== existing ||
-            existing.version !== version ||
-            version.geometry !== geometry ||
-            !this.inputs.resourceIsCurrent(existing.logicalSlot, version.descriptor)
-          )
-            throw resourceHoldInvalid();
-        },
+    if (existing !== undefined)
+      return this.captureResidentSource(
+        key,
+        this.sharedMeshes,
+        existing,
+        { geometry },
+        undefined,
+        capture,
       );
-      capture(claim);
-      if (!valid()) throw resourceHoldInvalid();
-      existing.holders++;
-      version.references++;
-      retained = true;
-      return claim;
-    }
-    let descriptor: ReturnType<GpuSceneInputs['arena']['reserveDescriptor']> | undefined;
-    let mapping: ReturnType<GpuSceneInputs['reserveResource']> | undefined;
-    let allocation: MeshAllocation | undefined;
-    let complete = false;
-    const claim: GpuSceneSourceMesh = sourceResource(
-      {
-        geometry,
-        get allocation() {
-          if (allocation === undefined) throw resourceHoldInvalid();
-          return allocation;
-        },
-        get logicalSlot() {
-          if (mapping === undefined) throw resourceHoldInvalid();
-          return mapping.logicalSlot;
-        },
-        get descriptor() {
-          if (descriptor === undefined) throw resourceHoldInvalid();
-          return descriptor.address;
-        },
-        get privateDescriptor() {
-          return descriptor;
-        },
-        get mapping() {
-          return mapping;
-        },
-      },
-      () =>
-        complete &&
-        this.live &&
-        !this.cpuBusy &&
-        (allocation !== undefined && this.sharedMeshes.get(key) === allocation
-          ? allocation.version.geometry === geometry &&
-            this.inputs.resourceIsCurrent(allocation.logicalSlot, allocation.version.descriptor)
-          : this.sharedMeshes.get(key) === undefined &&
-            descriptor?.isCurrent() === true &&
-            mapping?.isCurrent() === true),
-      () => {
-        if (allocation !== undefined && this.sharedMeshes.get(key) === allocation) {
-          const held = allocation;
-          this.releaseSourceResources([() => this.releaseMeshAllocation(held)]);
-        } else this.releaseSourceResources([() => mapping?.release(), () => descriptor?.release()]);
-      },
-      () => {
-        if (allocation === undefined || mapping === undefined || descriptor === undefined)
-          throw resourceHoldInvalid();
-        if (this.sharedMeshes.get(key) === allocation) return;
-        if (
-          this.sharedMeshes.has(key) ||
-          descriptor.isCurrent() ||
-          mapping.isCurrent() ||
-          !this.inputs.resourceIsCurrent(mapping.logicalSlot, descriptor.address)
-        )
-          throw resourceHoldInvalid();
-        this.sharedMeshes.set(key, allocation);
-      },
-    );
-    capture(claim);
-    try {
-      descriptor = this.inputs.arena.reserveDescriptor(
-        meshInputWords(geometry),
-        (address, target) => {
+    return this.capturePrivateSource(
+      key,
+      this.sharedMeshes,
+      { geometry },
+      capture,
+      undefined,
+      (parts) => {
+        const words = meshInputWords(geometry);
+        this.reserveSourceAddress(parts, words, (address, target) => {
           encodeMeshSceneDescriptor(target, address, geometry);
           const envelopes = geometry.skinEnvelopes;
           if (envelopes !== undefined)
@@ -1893,54 +1873,34 @@ export class GpuScene {
                 envelopes[index] ?? 0,
                 true,
               );
-        },
-        (value) => {
-          descriptor = value;
-        },
-      );
-      mapping = this.inputs.reserveResource(descriptor, (value) => {
-        mapping = value;
-      });
-      allocation = {
-        key,
-        logicalSlot: mapping.logicalSlot,
-        holders: 1,
-        version: {
-          descriptor: descriptor.address,
-          words: descriptor.wordCount,
-          geometry,
-          references: 1,
-        },
-      };
-      complete = true;
-      if (!claim.isCurrent()) throw resourceHoldInvalid();
-      return claim;
-    } catch (cause) {
-      try {
-        claim.release();
-      } catch (cleanup) {
-        throw new AggregateError([cause, cleanup], 'Private Mesh capture and rollback failed', {
-          cause,
         });
-      }
-      throw cause;
-    }
+        return {
+          key,
+          logicalSlot: parts.mapping.logicalSlot,
+          holders: 1,
+          version: { descriptor: parts.descriptor.address, words, geometry, references: 1 },
+        };
+      },
+    );
   }
 
   private releaseSourceResources(parts: readonly (() => void)[]): void {
-    try {
-      releaseSourceParts(parts);
-    } catch (cause) {
-      this.failure ??= Object.assign(
-        new RhiError({
-          code: 'internal-error',
-          expected: 'confirmed release of every Source-owned resource',
-          hint: 'retain the failed custody and retire this GPU Scene before rebuilding',
-        }),
-        { cause },
-      );
-      throw this.failure;
+    let failures: unknown[] | undefined;
+    for (const release of parts) {
+      try {
+        release();
+      } catch (cause) {
+        failures ??= [];
+        failures.push(cause);
+      }
     }
+    if (failures === undefined) return;
+    this.failure ??= internalRhiError(
+      'confirmed release of every Source-owned resource',
+      'retain the failed custody and retire this GPU Scene before rebuilding',
+      new AggregateError(failures, 'Source resource custody release failed'),
+    );
+    throw this.failure;
   }
 
   private *sourceStorageSizes(
@@ -2018,19 +1978,14 @@ export class GpuScene {
       sourceRows === undefined
         ? yield* this.sourceStorageSizes(rows, resourcesLive)
         : { instances: 0, transforms: 0, materials: 0 };
-    const primitives = sourceRows === undefined ? rows.length : 0;
-    const activeDemand = (name: GpuSceneTableName): number => {
-      switch (name) {
-        case 'primitive':
-          return this.records.requiredCapacity() + primitives;
-        case 'instance':
-          return this.instances.requiredCapacity() + addition.instances;
-        case 'transform':
-          return this.transforms.requiredCapacity() + addition.transforms;
-        case 'material':
-          return this.materials.requiredCapacity() + addition.materials;
-      }
+    const additions: Record<GpuSceneTableName, number> = {
+      primitive: sourceRows === undefined ? rows.length : 0,
+      instance: addition.instances,
+      transform: addition.transforms,
+      material: addition.materials,
     };
+    const activeDemand = (name: GpuSceneTableName) =>
+      this.allocatorFor(name).requiredCapacity() + additions[name];
     const scope: CapacityScope = {
       limits: { primitive: 0, instance: 0, transform: 0, material: 0 },
       current,
@@ -2099,13 +2054,10 @@ export class GpuScene {
   }
 
   failBindingPublication(cause: unknown): Result<never, RhiError> {
-    this.failure ??= Object.assign(
-      new RhiError({
-        code: 'internal-error',
-        expected: 'complete accepted Scene and consumer binding publication',
-        hint: 'stop execution and rebuild this owner while retaining accepted cleanup responsibility',
-      }),
-      { cause },
+    this.failure ??= internalRhiError(
+      'complete accepted Scene and consumer binding publication',
+      'stop execution and rebuild this owner while retaining accepted cleanup responsibility',
+      cause,
     );
     return err(this.failure);
   }
@@ -2114,6 +2066,20 @@ export class GpuScene {
     if (!this.inputs.ownsRead(reads)) return false;
     const roots = this.inputTableRoots.get(reads);
     return roots instanceof Map ? roots.has(identity) : roots?.tables === identity;
+  }
+
+  /** Views share a native binding snapshot until this generation is replaced. */
+  get tableBindings(): GpuSceneTableBindings {
+    const root = this.tableGeneration;
+    root.bindings ??= Object.freeze(
+      sceneTableBindings(
+        root.tables,
+        this.rowCapacity,
+        this.transformByteLength,
+        this.materialByteLength,
+      ),
+    );
+    return root.bindings;
   }
 
   get tableBindingIdentity(): object {
@@ -2129,28 +2095,59 @@ export class GpuScene {
     if (scope.target !== undefined) return ok(scope.target);
     const prepared = task.preparedTables();
     if (prepared === undefined) return err(resourceHoldInvalid());
-    const tables = { ...this.tables },
-      bytes = { ...this.tableBytes };
-    for (const value of prepared) {
-      tables[value.name] = value.resource;
-      bytes[value.name] = value.bytes;
-    }
-    const target = Object.freeze({
-      owner: this,
-      preparation: task,
-      identity: tables,
-      primitiveBuffer: tableBuffer(tables.primitive),
-      instanceBuffer: tableBuffer(tables.instance),
-      transformBuffer: tableBuffer(tables.transform),
-      materialBuffer: tableBuffer(tables.material),
-      rowCapacity: scope.limits.primitive,
-      transformBytes: bytes.transform.byteLength,
-      materialBytes: bytes.material.byteLength,
-    });
+    const { tables, bytes } = this.mergePreparedTables(prepared);
+    const target = Object.freeze(
+      Object.assign(
+        sceneTableBindings(
+          tables,
+          scope.limits.primitive,
+          bytes.transform.byteLength,
+          bytes.material.byteLength,
+        ),
+        { owner: this, preparation: task },
+      ),
+    );
     scope.tables = tables;
     scope.bytes = bytes;
     scope.target = target;
     return ok(target);
+  }
+
+  private mergePreparedTables(
+    prepared: NonNullable<ReturnType<GpuSceneCapacityPreparation['preparedTables']>>,
+  ): {
+    tables: GpuSceneTables;
+    bytes: Record<GpuSceneTableName, Uint8Array<ArrayBuffer>>;
+  } {
+    const tables = { ...this.tables };
+    const bytes = { ...this.tableBytes };
+    for (const value of prepared) {
+      tables[value.name] = value.resource;
+      bytes[value.name] = value.bytes;
+    }
+    return { tables, bytes };
+  }
+
+  private allocatorFor(name: GpuSceneTableName): StableRangeAllocator {
+    if (name === 'primitive') return this.records;
+    if (name === 'instance') return this.instances;
+    return name === 'transform' ? this.transforms : this.materials;
+  }
+
+  private withCpuUpdate<T>(
+    run: () => Result<T, RhiError>,
+    onFinally?: () => void,
+  ): Result<T, RhiError> {
+    if (this.failure !== undefined) return err(this.failure);
+    if (this.disposed || this.cpuBusy) return this.cpuUpdateUnavailable();
+    this.cpuBusy = true;
+    try {
+      return run();
+    } finally {
+      onFinally?.();
+      this.cpuBusy = false;
+      if (this.disposed) this.releaseCpuTables();
+    }
   }
 
   /** Pure ownership bookend for consumers; never refreshes Source or compiler facts. */
@@ -2162,7 +2159,7 @@ export class GpuScene {
       !this.cpuBusy &&
       (scope.published
         ? this.tables === scope.tables
-        : this.tables === scope.parent && target.preparation.preparedTables() !== undefined)
+        : this.tables === scope.parent && target.preparation.hasPreparedTables())
     );
   }
   capacityTargetCurrent(target: GpuSceneTableBindingTarget): boolean {
@@ -2244,13 +2241,7 @@ export class GpuScene {
     if (!taken.ok) return taken;
     this.cpuBusy = true;
     try {
-      this.publishTables(scope.tables);
-      this.textureViews = textureTableViews(scope.tables);
-      this.tableBytes = scope.bytes;
-      this.capacity = scope.limits.primitive;
-      this.transformCapacity = scope.limits.transform;
-      this.materialCapacity = scope.limits.material;
-      this.refreshCpuViews();
+      this.publishTables(scope.tables, scope.bytes);
       this.consumeSourceData(scope);
       scope.published = true;
       scope.parent = undefined;
@@ -2286,16 +2277,8 @@ export class GpuScene {
     for (const name of TABLE_NAMES) {
       const writes = this.writesByTable[name];
       writes.clear();
-      if (!this.tableRowsReleased || writes.storageBytes <= 256) continue;
-      const allocator =
-        name === 'primitive'
-          ? this.records
-          : name === 'instance'
-            ? this.instances
-            : name === 'transform'
-              ? this.transforms
-              : this.materials;
-      writes.trim(allocator.allocatedEnd());
+      if (this.tableRowsReleased && writes.storageBytes > 256)
+        writes.trim(this.allocatorFor(name).allocatedEnd());
     }
     this.reviewCapacity ||= this.tableRowsReleased;
     this.tableRowsReleased = false;
@@ -2310,77 +2293,79 @@ export class GpuScene {
     temporalResolver?: GpuSceneTemporalResolver,
     boundsOf?: GpuSceneSlotBounds,
   ): Result<GpuSceneSyncResult, RhiError> {
-    if (this.failure !== undefined) return err(this.failure);
-    if (this.disposed || this.cpuBusy) return this.cpuUpdateUnavailable();
-    this.cpuBusy = true;
     let notified = false;
-    try {
-      this.adoptMaterialFrame(delta);
-      this.adoptMeshFrame(delta);
-      this.instanceUploads.clear();
-      if (this.isUnchangedDelta(delta)) this.noChangeFrames++;
-      const writesByTable = this.writesByTable;
-      if (!this.identityUploaded) writesByTable.transform.add(0);
-      this.allocateDeltaSlots(delta, writesByTable);
-      const requiredCapacity = Math.max(
-        this.records.requiredCapacity(),
-        this.instances.requiredCapacity(),
-      );
-      const requiredTransformCapacity = this.transforms.requiredCapacity();
-      const requiredMaterialCapacity = this.materials.requiredCapacity();
-      const grew =
-        requiredCapacity > this.capacity ||
-        requiredTransformCapacity > this.transformCapacity ||
-        requiredMaterialCapacity > this.materialCapacity;
-      if (grew) {
-        const grown = this.grow(
-          requiredCapacity,
-          requiredTransformCapacity,
-          requiredMaterialCapacity,
-        );
-        if (!grown.ok) return grown;
-      }
-      for (const range of this.pendingMeshes) this.writeMeshDescriptor(range);
-      for (const allocation of this.pendingMaterialRoots)
-        this.writeMaterial(allocation.version, writesByTable, false);
-      this.writeSlotPublications(delta, writesByTable, temporalResolver);
-      if (this.disposed) return this.cpuUpdateUnavailable();
-      this.markPendingCapacityDirty(writesByTable);
-      notified = true;
-      const uploaded = this.uploadRows(writesByTable);
-      if (!uploaded.ok) return uploaded;
-      this.completeSync(delta, boundsOf);
-      if (this.disposed) return this.cpuUpdateUnavailable();
-      this.syncRevisionValue++;
-      return ok({
-        ranges: uploaded.value.ranges,
-        bytes: uploaded.value.bytes,
-        grew,
-        cleared: delta.removedSlots.length,
-      });
-    } catch (cause) {
-      // A failed numeric-map publication may follow CPU resource mutation.
-      // Retire this owner through the existing Scene failGpu/cold-baseline path;
-      // never consume another diff on a partially published map. Ordinary
-      // queue Result.err still takes the existing retry path above.
-      this.failure =
-        cause instanceof RhiError
-          ? cause
-          : Object.assign(
-              new RhiError({
-                code: 'internal-error',
-                expected: 'atomic GPU Scene resource publication',
-                hint: 'retire this GPU Scene and rebuild from its accepted source baseline',
-              }),
-              { cause },
+    return this.withCpuUpdate(
+      () => {
+        try {
+          this.adoptMaterialFrame(delta);
+          this.adoptMeshFrame(delta);
+          if (this.instanceUploadsReadable) {
+            this.instanceUploads.clear();
+            this.instanceUploads.trim(this.transforms.allocatedEnd());
+            this.instanceUploadsReadable = false;
+          }
+          if (this.isUnchangedDelta(delta)) this.noChangeFrames++;
+          const writesByTable = this.writesByTable;
+          if (!this.identityUploaded) writesByTable.transform.add(0);
+          this.allocateDeltaSlots(delta, writesByTable);
+          const requiredCapacity = Math.max(
+            this.records.requiredCapacity(),
+            this.instances.requiredCapacity(),
+          );
+          const requiredTransformCapacity = this.transforms.requiredCapacity();
+          const requiredMaterialCapacity = this.materials.requiredCapacity();
+          const grew =
+            requiredCapacity > this.capacity ||
+            requiredTransformCapacity > this.transformCapacity ||
+            requiredMaterialCapacity > this.materialCapacity;
+          if (grew) {
+            const grown = this.grow(
+              requiredCapacity,
+              requiredTransformCapacity,
+              requiredMaterialCapacity,
             );
-      return err(this.failure);
-    } finally {
-      this.packedMaterialRows = undefined;
-      if (!notified) this.markPendingCapacityDirty(this.writesByTable);
-      this.cpuBusy = false;
-      if (this.disposed) this.releaseCpuTables();
-    }
+            if (!grown.ok) return grown;
+          }
+          for (const range of this.pendingMeshes) this.writeMeshDescriptor(range);
+          for (const allocation of this.pendingMaterialRoots)
+            this.writeMaterial(allocation.version, writesByTable, false);
+          this.writeSlotPublications(delta, writesByTable, temporalResolver);
+          if (this.disposed) return this.cpuUpdateUnavailable();
+          this.markPendingCapacityDirty(writesByTable);
+          notified = true;
+          const uploaded = this.uploadRows(writesByTable);
+          if (!uploaded.ok) return uploaded;
+          this.completeSync(delta, boundsOf);
+          if (this.disposed) return this.cpuUpdateUnavailable();
+          this.syncRevisionValue++;
+          this.instanceUploadsReadable = true;
+          return ok({
+            ranges: uploaded.value.ranges,
+            bytes: uploaded.value.bytes,
+            grew,
+            cleared: delta.removedSlots.length,
+          });
+        } catch (cause) {
+          // A failed numeric-map publication may follow CPU resource mutation.
+          // Retire this owner through the existing Scene failGpu/cold-baseline path;
+          // never consume another diff on a partially published map. Ordinary
+          // queue Result.err still takes the existing retry path above.
+          this.failure =
+            cause instanceof RhiError
+              ? cause
+              : internalRhiError(
+                  'atomic GPU Scene resource publication',
+                  'retire this GPU Scene and rebuild from its accepted source baseline',
+                  cause,
+                );
+          return err(this.failure);
+        }
+      },
+      () => {
+        this.packedMaterialRows = undefined;
+        if (!notified) this.markPendingCapacityDirty(this.writesByTable);
+      },
+    );
   }
 
   /** Adopt the accepted shared-material frame: release, acquire or re-pack changed roots. */
@@ -2518,11 +2503,10 @@ export class GpuScene {
   private writeMeshDescriptor(range: MeshVersion): void {
     const envelopes = range.geometry.skinEnvelopes;
     if ((envelopes?.length ?? 0) !== range.words - GPU_MESH_DESCRIPTOR.words)
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'the complete admitted Skin Mesh envelope within its allocated extent',
-        hint: 'retain immutable Mesh facts until every recorded frame has retired',
-      });
+      throw RhiError.invalidDescriptor(
+        'the complete admitted Skin Mesh envelope within its allocated extent',
+        'retain immutable Mesh facts until every recorded frame has retired',
+      );
     encodeMeshSceneDescriptor(this.rowScratchView, range.descriptor, range.geometry);
     for (let word = 0; word < GPU_MESH_DESCRIPTOR.words; word++)
       this.inputs.arena.writeDescriptorWord(
@@ -2549,42 +2533,45 @@ export class GpuScene {
     writesByTable: GpuSceneWrites,
     temporalResolver: GpuSceneTemporalResolver | undefined,
   ): void {
-    // Preserve create/update/recreate order without concatenating the full row population.
-    for (let group = 0; group < 3; group++) {
-      const publications =
-        group === 0 ? delta.createdSlots : group === 1 ? delta.updatedSlots : delta.recreatedSlots;
-      for (const record of publications) {
-        if (this.allocations.publicationVersion(record.slot) === record.version) {
-          const temporal = temporalResolver?.(record);
-          if (temporal !== undefined) {
-            if (slotContent(record).instances !== undefined)
-              this.writeInstanceTransforms(record, writesByTable, temporal);
-            this.writeRootTransform(record, false, writesByTable);
-            this.writeTemporalFlags(
-              record.slot,
-              primitiveTemporalFlags(false, temporal),
-              writesByTable,
-            );
-          }
-          continue;
-        }
-        const kind = this.allocations.writeClass(record.slot);
-        const reset = kind === SlotWrite.reset;
-        if (kind >= SlotWrite.full) {
-          this.writeSlot(record, reset, writesByTable, temporalResolver?.(record));
-          continue;
-        }
-        const temporal = temporalResolver?.(record);
-        if (kind === SlotWrite.instances)
-          this.writeInstanceTransforms(record, writesByTable, temporal);
-        this.writeRootTransform(record, false, writesByTable);
-        this.writeTemporalFlags(
-          record.slot,
-          primitiveTemporalFlags(false, temporal),
-          writesByTable,
-        );
+    const write = (record: RenderSceneSlot) => {
+      const samePublication = this.allocations.publicationVersion(record.slot) === record.version;
+      const kind = samePublication ? SlotWrite.pose : this.allocations.writeClass(record.slot);
+      const temporal = temporalResolver?.(record);
+      if (samePublication && temporal === undefined) return;
+      if (kind >= SlotWrite.full) {
+        this.writeSlot(record, kind === SlotWrite.reset, writesByTable, temporal);
+        return;
       }
-    }
+      if (
+        samePublication ? slotContent(record).instances !== undefined : kind === SlotWrite.instances
+      )
+        this.writeInstanceTransforms(record, writesByTable, temporal);
+      this.writeRootTransform(record, false, writesByTable);
+      this.writeTemporalFlags(record.slot, primitiveTemporalFlags(false, temporal), writesByTable);
+    };
+    // Read the fixed write order without assembling a second record list.
+    delta.createdSlots.forEach(write);
+    const updated = delta.updatedSlots;
+    const bySlot = temporalResolver?.bySlot;
+    if (
+      updated instanceof PublishedPoseRows &&
+      (temporalResolver === undefined || bySlot !== undefined)
+    )
+      updated.visitWrites(write, (slot, version, content, column, offset, ordinal) => {
+        if (
+          content.instances !== undefined ||
+          this.allocations.writeClass(slot) !== SlotWrite.pose
+        ) {
+          write(updated.at(ordinal) as RenderSceneSlot);
+          return;
+        }
+        const temporal = bySlot?.(slot);
+        if (temporal === undefined && this.allocations.publicationVersion(slot) === version) return;
+        this.writeRootPose(slot, column, offset, false, writesByTable);
+        this.writeTemporalFlags(slot, primitiveTemporalFlags(false, temporal), writesByTable);
+      });
+    else updated.forEach(write);
+    delta.recreatedSlots.forEach(write);
   }
 
   /** Retire pending upload state after a successful row upload and record the content change. */
@@ -2616,10 +2603,7 @@ export class GpuScene {
    * keeps the stamp and later scratch writes behind work that still reads them.
    */
   commitFrame(): Result<void, RhiError> {
-    if (this.failure !== undefined) return err(this.failure);
-    if (this.disposed || this.cpuBusy) return this.cpuUpdateUnavailable();
-    this.cpuBusy = true;
-    try {
+    return this.withCpuUpdate(() => {
       this.frameStamp = this.frameStamp === 0xffffffff ? 1 : this.frameStamp + 1;
       this.transformView.setUint32(TRANSFORM_STAMP, this.frameStamp, true);
       this.markCapacityDirty('transform', TRANSFORM_STAMP, 4);
@@ -2640,12 +2624,9 @@ export class GpuScene {
       this.followTableReduction('transform', TRANSFORM_STAMP, 4);
       if (this.previousRows.submitted()) this.reviewCapacity = true;
       this.reduceSubmittedTables();
-      if (this.disposed) return this.cpuUpdateUnavailable();
-      return ok(undefined);
-    } finally {
-      this.cpuBusy = false;
-      if (this.disposed) this.releaseCpuTables();
-    }
+      this.inputs.reclaimSubmittedCapacity();
+      return this.disposed ? this.cpuUpdateUnavailable() : ok(undefined);
+    });
   }
 
   /** Previous pose = current pose for the frame being prepared. */
@@ -2777,6 +2758,10 @@ export class GpuScene {
       uploadRanges: this.uploadRanges,
       uploadBytes: this.uploadBytes,
       capacityGrows: this.capacityGrows,
+      pinWorkspaces: {
+        materials: this.materialPinWorkspace.inspect(),
+        meshes: this.meshPinWorkspace.inspect(),
+      },
       tableReclamation: {
         reductions: this.reductions,
         failures: this.reductionFailures,
@@ -2786,6 +2771,7 @@ export class GpuScene {
       clearedSlots: this.clearedSlots,
       noChangeFrames: this.noChangeFrames,
       instanceRowsVisited: this.instanceRowsVisited,
+      instanceUploadBackingBytes: this.instanceUploads.storageBytes,
     };
   }
 
@@ -2808,9 +2794,7 @@ export class GpuScene {
       try {
         operation();
       } catch (cause) {
-        if (failure === undefined)
-          failure = new AggregateError([cause], 'GPU Scene retirement failed', { cause });
-        else failure.errors.push(cause);
+        failure = appendFailure(failure, cause, 'GPU Scene retirement failed');
       }
     };
     for (const record of this.failedResourceFrames.values()) {
@@ -2832,6 +2816,8 @@ export class GpuScene {
     this.rangeLists.clear();
     this.sharedMeshes.clear();
     this.sharedMaterials.clear();
+    this.materialPinWorkspace.trim(0);
+    this.meshPinWorkspace.trim(0);
     this.pendingMeshes.clear();
     this.pendingMaterials.clear();
     this.pendingMaterialRoots.clear();
@@ -2884,13 +2870,13 @@ export class GpuScene {
     const previousInstances = temporal?.previousInstances;
     const previousOrdinals = previousInstanceOrdinals(instances, temporal);
     const currentGenerations = instances?.generations;
-    const residentGenerations = this.instanceGenerations.get(record.slot);
+    const residentGenerations = this.instanceResidents.get(record.slot)?.generations;
     const morphRow = this.writeMorphRow(record);
     for (let ordinal = 0; ordinal < allocation.instanceCount; ordinal += 1) {
       const instanceIndex = allocation.instanceStart + ordinal;
       const instanceOffset = instanceIndex * INSTANCE.stride;
       const transformIndex =
-        allocation.instanceTransformCount === 0 ? 0 : allocation.instanceTransformStart + ordinal;
+        allocation.instanceTransformStart === 0 ? 0 : allocation.instanceTransformStart + ordinal;
       const metadataChanged = encodeSceneInstance(
         instance,
         instanceOffset,
@@ -2899,7 +2885,7 @@ export class GpuScene {
         morphRow,
         PRIMITIVE_ACTIVE,
       );
-      if (allocation.instanceTransformCount > 0) {
+      if (allocation.instanceTransformStart !== 0) {
         const transforms = instances?.transforms;
         const hasLocal = transforms !== undefined && transforms.length >= (ordinal + 1) * 16;
         const local = hasLocal ? transforms : IDENTITY_MATRIX;
@@ -2910,13 +2896,11 @@ export class GpuScene {
           ordinal,
         );
         this.writeInstanceTransform(
-          record.slot,
-          ordinal,
           transformIndex,
           local,
           sourceOffset,
           resetPrevious || identityChanged,
-          previousOrdinals?.(ordinal),
+          previousInstanceOrdinal(previousOrdinals, currentGenerations?.[ordinal], ordinal),
           previousInstances,
           writes,
         );
@@ -2924,8 +2908,7 @@ export class GpuScene {
       if (metadataChanged || resetPrevious) writes.instance.add(instanceIndex);
     }
 
-    this.rememberInstanceGenerations(record.slot, currentGenerations, allocation.instanceCount);
-    this.rememberInstanceResident(record);
+    this.rememberInstanceResident(record.slot, instances);
 
     this.writeRootTransform(record, resetPrevious, writes);
     // Pulses hold only while the root row carries this frame's stamp.
@@ -2992,11 +2975,10 @@ export class GpuScene {
     if (this.pendingMaterials.has(range)) return;
     // Shared descriptors never consume primitive/instance/transform rows.
     if (!Number.isSafeInteger(range.start) || range.start < 0 || range.start > 0xffffffff)
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'material payload address fits u32',
-        hint: 'retain a checked material range before encoding its shared descriptor',
-      });
+      throw RhiError.invalidDescriptor(
+        'material payload address fits u32',
+        'retain a checked material range before encoding its shared descriptor',
+      );
     const snapshot = range.snapshot;
     const schema = this.materialProgramSchema(snapshot);
     encodeMaterialSceneDescriptor(this.rowScratchView, range.start, snapshot);
@@ -3019,11 +3001,10 @@ export class GpuScene {
     if (row.byteLength !== range.count * MATERIAL.stride)
       throw new RangeError('material payload differs from its retained allocation');
     if (this.materialProgramSchema(snapshot) !== schema)
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'the same material program schema through payload encoding',
-        hint: 'retain fixed compiler and material inputs until encoding completes',
-      });
+      throw RhiError.invalidDescriptor(
+        'the same material program schema through payload encoding',
+        'retain fixed compiler and material inputs until encoding completes',
+      );
     range.schema = schema;
     const destination = this.tableBytes.material;
     const start = range.start * MATERIAL.stride;
@@ -3054,86 +3035,86 @@ export class GpuScene {
     writes: GpuSceneWrites,
     temporal?: GpuSceneTemporalSnapshot,
   ): void {
-    const count = this.allocations.instanceTransformCount(record.slot);
     const start = this.allocations.instanceTransformStart(record.slot);
     const instances = slotContent(record).instances;
-    if (count === undefined || start === undefined || instances === undefined) {
+    if (start === undefined || instances === undefined) {
       throw new RangeError('GPU Scene instance update has no explicit allocation');
     }
+    const count = start === 0 ? 0 : this.allocations.instanceCount(record.slot);
     if (count !== instances.instanceCount) {
       throw new RangeError('GPU Scene instance update changed instance count');
     }
     const previousOrdinals = previousInstanceOrdinals(instances, temporal);
     const previousInstances = temporal?.previousInstances;
     const currentGenerations = instances.generations;
-    const residentGenerations = this.instanceGenerations.get(record.slot);
     // Rows outside the dirty ranges already mirror revision r - 1 == r and
     // keep their identity, so the full scan below would skip them anyway.
     const resident = this.instanceResidents.get(record.slot);
+    const residentGenerations = resident?.generations;
     const rowRanges =
       resident !== undefined &&
       instances.dirtyRanges !== undefined &&
+      instances.collectionId !== undefined &&
       instances.collectionId === resident.collectionId &&
+      resident.revision !== undefined &&
       instances.revision === resident.revision + 1 &&
       residentGenerations === currentGenerations
         ? instances.dirtyRanges
-        : [{ start: 0, end: count }];
-    for (const range of rowRanges) {
-      const end = Math.min(range.end, count);
-      this.instanceRowsVisited += Math.max(0, end - range.start);
-      for (let ordinal = range.start; ordinal < end; ordinal += 1) {
+        : undefined;
+    for (let range = 0; range < (rowRanges?.length ?? 1); range++) {
+      const rows = rowRanges?.[range];
+      const first = rows?.start ?? 0;
+      const end = Math.min(rows?.end ?? count, count);
+      this.instanceRowsVisited += Math.max(0, end - first);
+      for (let ordinal = first; ordinal < end; ordinal += 1) {
         this.writeInstanceTransform(
-          record.slot,
-          ordinal,
           start + ordinal,
           instances.transforms,
           ordinal * 16,
           instanceIdentityChanged(residentGenerations, currentGenerations, ordinal),
-          previousOrdinals?.(ordinal),
+          previousInstanceOrdinal(previousOrdinals, currentGenerations?.[ordinal], ordinal),
           previousInstances,
           writes,
         );
       }
     }
-    this.rememberInstanceGenerations(record.slot, currentGenerations, count);
-    this.rememberInstanceResident(record);
+    this.rememberInstanceResident(record.slot, instances);
   }
 
-  private rememberInstanceResident(record: RenderSceneSlot): void {
-    const instances = slotContent(record).instances;
-    if (instances?.collectionId === undefined || instances.revision === undefined) {
-      this.instanceResidents.delete(record.slot);
+  private rememberInstanceResident(
+    slot: number,
+    instances: RenderableSnapshot['instances'],
+    prepared = false,
+  ): void {
+    if (instances === undefined || instances.instanceCount === 0) {
+      this.instanceResidents.delete(slot);
       return;
     }
-    this.instanceResidents.set(record.slot, {
-      collectionId: instances.collectionId,
-      revision: instances.revision,
-    });
-  }
-
-  private rememberInstanceGenerations(
-    slot: number,
-    generations: Uint32Array | undefined,
-    instanceCount: number,
-  ): void {
-    if (generations === undefined || generations.length !== instanceCount) {
-      this.instanceGenerations.delete(slot);
-      return;
+    let resident = this.instanceResidents.get(slot);
+    if (resident === undefined) {
+      resident = {
+        collectionId: undefined,
+        revision: undefined,
+        generations: undefined,
+        observedSync: 0,
+      };
+      this.instanceResidents.set(slot, resident);
     }
     // Snapshot generation columns are immutable; retaining the reference lets
     // the next revision prove an unchanged identity set in O(1).
-    this.instanceGenerations.set(slot, generations);
+    resident.collectionId = instances.collectionId;
+    resident.revision = instances.revision;
+    if (prepared) resident.observedSync = this.syncRevisionValue;
+    resident.generations =
+      instances.generations?.length === instances.instanceCount ? instances.generations : undefined;
   }
 
   /**
    * One instance-local row. A row whose stable identity maps to a submitted
    * row borrows that row's pose as previous; a new, reset or unmapped row
    * seeds previous = current instead of inheriting another row's velocity.
-   * A written row is noted as uploaded for the slot's ordinal.
    */
   private writeInstanceTransform(
-    slot: number,
-    ordinal: number,
     index: number,
     local: Float32Array,
     sourceOffset: number,
@@ -3148,18 +3129,7 @@ export class GpuScene {
     if (previousOrdinal !== undefined && previousInstances !== undefined)
       this.writePrevious(index, previousInstances.transforms, previousOrdinal * 16, writes);
     else this.seedPrevious(index, writes);
-    this.noteInstanceUpload(slot, ordinal);
-  }
-
-  private noteInstanceUpload(slot: number, ordinal: number): void {
-    let ranges = this.instanceUploads.get(slot);
-    if (ranges === undefined) {
-      ranges = [];
-      this.instanceUploads.set(slot, ranges);
-    }
-    const last = ranges.at(-1);
-    if (last?.end === ordinal) last.end = ordinal + 1;
-    else ranges.push({ start: ordinal, end: ordinal + 1 });
+    this.instanceUploads.add(index);
   }
 
   private writeRootTransform(
@@ -3167,10 +3137,24 @@ export class GpuScene {
     resetPrevious: boolean,
     writes: GpuSceneWrites,
   ): void {
-    const index = this.allocations.transformStart(record.slot);
+    this.writeRootPose(
+      record.slot,
+      slotPoseColumn(record),
+      slotPoseOffset(record),
+      resetPrevious,
+      writes,
+    );
+  }
+
+  private writeRootPose(
+    slot: number,
+    world: Float32Array,
+    offset: number,
+    resetPrevious: boolean,
+    writes: GpuSceneWrites,
+  ): void {
+    const index = this.allocations.transformStart(slot);
     if (index === undefined) throw new RangeError('GPU Scene allocation unavailable');
-    const world = slotPoseColumn(record);
-    const offset = slotPoseOffset(record);
     if (resetPrevious) {
       encodeResetSceneTransform(
         this.transformView,
@@ -3297,7 +3281,6 @@ export class GpuScene {
     if (morphRow !== undefined) this.releaseMorphRow(slot, morphRow);
     const allocation = this.allocations.get(slot);
     if (allocation === undefined) return;
-    this.instanceGenerations.delete(slot);
     this.instanceResidents.delete(slot);
     this.clearAllocation(allocation, writes);
     this.releaseRanges(allocation.materialRanges);
@@ -3352,7 +3335,6 @@ export class GpuScene {
       explicitInstances === undefined
         ? 1
         : Math.max(0, Math.floor(explicitInstances.instanceCount));
-    const instanceTransformCount = explicitInstances === undefined ? 0 : instanceCount;
     const materialCount =
       this.materialFrame === undefined ? Math.max(1, content.materials.length) : 0;
     const geometry =
@@ -3366,15 +3348,7 @@ export class GpuScene {
     const reuse =
       existing === undefined
         ? undefined
-        : this.reuseAllocation(
-            record,
-            existing,
-            geometryKey,
-            materialCount,
-            instanceCount,
-            instanceTransformCount,
-            writes,
-          );
+        : this.reuseAllocation(record, existing, geometryKey, materialCount, instanceCount, writes);
     if (reuse !== undefined) return reuse;
     // A slot whose count changed is a dynamic collection: reserve headroom so
     // its next changes resize in place. First allocations stay exact.
@@ -3421,7 +3395,6 @@ export class GpuScene {
         explicitInstances === undefined || instanceCapacity === 0
           ? 0
           : this.transforms.allocate(instanceCapacity),
-      instanceTransformCount,
       instanceCapacity,
       materialRanges,
     };
@@ -3442,7 +3415,6 @@ export class GpuScene {
     geometryKey: number | undefined,
     materialCount: number,
     instanceCount: number,
-    instanceTransformCount: number,
     writes: GpuSceneWrites,
   ): boolean | undefined {
     const { materials, material, instances } = slotContent(record);
@@ -3453,26 +3425,34 @@ export class GpuScene {
         return undefined;
     const unchanged =
       existing.instanceCount === instanceCount &&
-      existing.instanceTransformCount === instanceTransformCount;
+      (instanceCount === 0 ||
+        (existing.instanceTransformStart !== 0) === (instances !== undefined));
     // An explicit collection that only changed its count keeps its rows when
     // the new count fits the reserved capacity: no clear, no new addresses, no
     // full reset. Rows past the count become unreferenced and keep their bytes.
     const resizable =
       instances !== undefined &&
-      existing.instanceTransformCount === existing.instanceCount &&
+      existing.instanceTransformStart !== 0 &&
       instanceCount <= existing.instanceCapacity &&
       !shouldShrinkCapacity(instanceCount, existing.instanceCapacity);
     if (!unchanged && !resizable) return undefined;
     for (const range of existing.materialRanges) this.adoptMaterial(range, writes);
     if (unchanged) return false;
-    this.allocations.resizeInstances(record.slot, instanceCount, instanceTransformCount);
+    this.allocations.resizeInstances(record.slot, instanceCount);
     this.allocationRevisionValue += 1;
     return true;
   }
 
-  private internRanges(ranges: MaterialAllocation[]): readonly MaterialAllocation[] {
+  private materialRangeKey(ranges: readonly MaterialAllocation[]): MaterialAllocation | string {
+    const first = ranges[0];
+    if (first !== undefined && ranges.length === 1) return first;
     let key = '';
     for (const range of ranges) key += `${getOpaqueResourceIdentity(range)},`;
+    return key;
+  }
+
+  private internRanges(ranges: MaterialAllocation[]): readonly MaterialAllocation[] {
+    const key = this.materialRangeKey(ranges);
     let shared = this.rangeLists.get(key);
     if (shared === undefined) {
       shared = { ranges: Object.freeze(ranges), holders: 0 };
@@ -3484,8 +3464,7 @@ export class GpuScene {
 
   private releaseRanges(ranges: readonly MaterialAllocation[]): void {
     if (ranges === NO_MATERIAL_RANGES) return;
-    let key = '';
-    for (const range of ranges) key += `${getOpaqueResourceIdentity(range)},`;
+    const key = this.materialRangeKey(ranges);
     const shared = this.rangeLists.get(key);
     if (shared?.ranges === ranges && --shared.holders === 0) this.rangeLists.delete(key);
   }
@@ -3499,19 +3478,11 @@ export class GpuScene {
     }
     const words = meshInputWords(geometry);
     const descriptor = this.inputs.arena.allocateDescriptor(words);
-    let logicalSlot: number;
-    try {
-      logicalSlot = this.inputs.allocateResource(descriptor);
-    } catch (cause) {
-      try {
-        this.inputs.arena.releaseDescriptor(descriptor, words);
-      } catch (cleanupCause) {
-        throw new AggregateError([cause, cleanupCause], 'Unpublished Mesh cleanup failed', {
-          cause,
-        });
-      }
-      throw cause;
-    }
+    const logicalSlot = runWithRollback(
+      () => this.inputs.allocateResource(descriptor),
+      () => this.inputs.arena.releaseDescriptor(descriptor, words),
+      'Unpublished Mesh cleanup failed',
+    );
     const range: MeshAllocation = {
       logicalSlot,
       key,
@@ -3527,6 +3498,7 @@ export class GpuScene {
     if (--range.holders !== 0) return;
     this.pendingMaterialRoots.delete(range);
     this.sharedMaterials.delete(range.resource);
+    this.materialPinWorkspace.trim(this.sharedMaterials.size);
     this.inputs.releaseResource(range.logicalSlot);
     this.releaseMaterialVersion(range.version, writes);
   }
@@ -3544,6 +3516,7 @@ export class GpuScene {
   private releaseMeshAllocation(mesh: MeshAllocation): void {
     if (--mesh.holders !== 0) return;
     this.sharedMeshes.delete(mesh.key);
+    this.meshPinWorkspace.trim(this.sharedMeshes.size);
     this.inputs.releaseResource(mesh.logicalSlot);
     this.releaseMeshVersion(mesh.version);
   }
@@ -3557,19 +3530,11 @@ export class GpuScene {
     }
     const snapshot = this.materialFrame?.get(resource)?.snapshot ?? resource.snapshot;
     const version = this.allocateMaterialVersion(snapshot, this.materialUnits(snapshot));
-    let logicalSlot: number;
-    try {
-      logicalSlot = this.inputs.allocateResource(version.descriptor);
-    } catch (cause) {
-      try {
-        this.releaseMaterialVersion(version, writes);
-      } catch (cleanupCause) {
-        throw new AggregateError([cause, cleanupCause], 'Unpublished Material cleanup failed', {
-          cause,
-        });
-      }
-      throw cause;
-    }
+    const logicalSlot = runWithRollback(
+      () => this.inputs.allocateResource(version.descriptor),
+      () => this.releaseMaterialVersion(version, writes),
+      'Unpublished Material cleanup failed',
+    );
     const range: MaterialAllocation = {
       logicalSlot,
       resource,
@@ -3673,10 +3638,7 @@ export class GpuScene {
     // a later owner of these addresses must start from zeroed rows.
     const instanceRows = allocation.instanceCapacity;
     // Explicit collections own one transform row per reserved instance row.
-    const transformRows =
-      allocation.instanceTransformCount === allocation.instanceCount
-        ? allocation.instanceCapacity
-        : 0;
+    const transformRows = allocation.instanceTransformStart === 0 ? 0 : allocation.instanceCapacity;
     clearRows(
       this.tableBytes.instance,
       INSTANCE.stride,
@@ -3713,19 +3675,15 @@ export class GpuScene {
   private tableRetirementFailed(table: GpuSceneTableStorage, cause: unknown): void {
     this.retiredTableStates.set(table, 'failed');
     this.retiredTables.add(table);
-    if (this.tableRetirementFailure === undefined)
-      this.tableRetirementFailure = new AggregateError(
-        [{ table, cause }],
-        'GPU table retirement remains unconfirmed',
-      );
-    else this.tableRetirementFailure.errors.push({ table, cause });
-    this.failure ??= Object.assign(
-      new RhiError({
-        code: 'internal-error',
-        expected: 'confirmed GPU table retirement',
-        hint: 'retain the exact failed allocation and rebuild this owner',
-      }),
-      { cause: this.tableRetirementFailure },
+    this.tableRetirementFailure = appendFailure(
+      this.tableRetirementFailure,
+      { table, cause },
+      'GPU table retirement remains unconfirmed',
+    );
+    this.failure ??= internalRhiError(
+      'confirmed GPU table retirement',
+      'retain the exact failed allocation and rebuild this owner',
+      this.tableRetirementFailure,
     );
   }
 
@@ -3865,10 +3823,7 @@ export class GpuScene {
     }
     if (++this.smallSubmissions < 16) return undefined;
     this.smallSubmissions = 0;
-    this.records.releaseTail();
-    this.instances.releaseTail();
-    this.transforms.releaseTail();
-    this.materials.releaseTail();
+    for (const name of TABLE_NAMES) this.allocatorFor(name).releaseTail();
     const reduced = (extent: number, capacity: number) =>
       shouldShrinkCapacity(extent, capacity) ? Math.max(1, dynamicCapacity(extent)) : capacity;
     const rowLimit = reduced(rows, this.capacity);
@@ -3903,24 +3858,13 @@ export class GpuScene {
   private publishTableReduction(pending: TableReduction): void {
     const completed = pending.task.preparedTables();
     if (completed === undefined) return;
-    const tables = { ...this.tables };
-    const bytes = { ...this.tableBytes };
-    for (const result of completed) {
-      tables[result.name] = result.resource;
-      bytes[result.name] = result.bytes;
-    }
+    const { tables, bytes } = this.mergePreparedTables(completed);
     if (!pending.task.transfer(() => this.tables === tables).ok) {
       this.failedTableReduction();
       return;
     }
     this.reduction = undefined;
-    this.publishTables(tables);
-    this.tableBytes = bytes;
-    this.textureViews = textureTableViews(tables);
-    this.capacity = pending.rows;
-    this.transformCapacity = pending.transforms;
-    this.materialCapacity = pending.materials;
-    this.refreshCpuViews();
+    this.publishTables(tables, bytes);
     this.reductions++;
     // Another table may have lost its tail since this copy started.
     this.reviewCapacity = true;
@@ -3933,32 +3877,22 @@ export class GpuScene {
     requiredMaterialCapacity: number,
   ): Result<void, RhiError> {
     const limit = gpuSceneTableByteLimit(this.device, this.backend);
-    const rows = growGpuSceneTableCapacity(
-      this.capacity,
-      requiredCapacity,
-      GPU_SCENE_ROW_TABLE_STRIDE,
-      limit,
-    );
-    if (!rows.ok) return rows;
-    const transforms = growGpuSceneTableCapacity(
-      this.transformCapacity,
-      requiredTransformCapacity,
-      TRANSFORM.stride,
-      limit,
-    );
-    if (!transforms.ok) return transforms;
-    const materials = growGpuSceneTableCapacity(
-      this.materialCapacity,
-      requiredMaterialCapacity,
-      MATERIAL.stride,
-      limit,
-    );
-    if (!materials.ok) return materials;
+    const grown: number[] = [];
+    for (const [current, required, stride] of [
+      [this.capacity, requiredCapacity, GPU_SCENE_ROW_TABLE_STRIDE],
+      [this.transformCapacity, requiredTransformCapacity, TRANSFORM.stride],
+      [this.materialCapacity, requiredMaterialCapacity, MATERIAL.stride],
+    ] as const) {
+      const cap = growGpuSceneTableCapacity(current, required, stride, limit);
+      if (!cap.ok) return cap;
+      grown.push(cap.value);
+    }
+    const [rowCap, transformCap, materialCap] = grown as [number, number, number];
     const next: Record<GpuSceneTableName, number> = {
-      primitive: rows.value,
-      instance: rows.value,
-      transform: transforms.value,
-      material: materials.value,
+      primitive: rowCap,
+      instance: rowCap,
+      transform: transformCap,
+      material: materialCap,
     };
     const nextResources = { ...this.tables };
     const nextTables = { ...this.tableBytes };
@@ -3999,14 +3933,8 @@ export class GpuScene {
       }
       if (this.disposed) this.cpuUpdateUnavailable().unwrap();
       if (this.failure !== undefined) throw this.failure;
-      this.publishTables(nextResources);
-      this.textureViews = textureTableViews(nextResources);
+      this.publishTables(nextResources, nextTables);
       published = true;
-      this.tableBytes = nextTables;
-      this.refreshCpuViews();
-      this.capacity = next.primitive;
-      this.transformCapacity = next.transform;
-      this.materialCapacity = next.material;
       this.capacityGrows += 1;
       this.uploadRanges += replacements.length;
       this.uploadBytes += uploadedBytes;
@@ -4026,11 +3954,10 @@ export class GpuScene {
 
   private cpuUpdateUnavailable(): Result<never, RhiError> {
     return err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'a live GPU Scene with no synchronous CPU update in progress',
-        hint: 'finish the current sync or frame commit before another CPU update; recreate a disposed Scene',
-      }),
+      RhiError.invalidDescriptor(
+        'a live GPU Scene with no synchronous CPU update in progress',
+        'finish the current sync or frame commit before another CPU update; recreate a disposed Scene',
+      ),
     );
   }
 
@@ -4039,6 +3966,8 @@ export class GpuScene {
     this.abandonTableReduction();
     this.previousRows.clear();
     for (const name of TABLE_NAMES) this.writesByTable[name].release();
+    this.instanceUploads.release();
+    this.instanceResidents.clear();
     this.contentBoxes.clear();
     this.tableBytes = EMPTY_CPU_TABLES;
     this.transformBytes = EMPTY_CPU_BYTES;
@@ -4075,4 +4004,9 @@ export class GpuScene {
   }
 }
 
-export { type GpuSceneTableTextures, growGpuSceneTableCapacity } from './gpu-scene-table-set';
+export {
+  type PrimitiveAllocationResidency,
+  PrimitiveAllocations,
+  SlotWrite,
+} from './gpu-scene-allocations';
+export { type GpuSceneTableTextures, growGpuSceneTableCapacity } from './gpu-scene-tables';

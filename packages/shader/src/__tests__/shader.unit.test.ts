@@ -402,7 +402,7 @@ import {
     it('pads ibl-prefilter PrefilterUniforms to a 16-byte block', () => {
       const src = readSource('ibl-prefilter.wgsl');
       expect(src).toMatch(
-        /struct\s+PrefilterUniforms\s*\{[\s\S]*?level:\s*f32,[\s\S]*?face:\s*f32,[\s\S]*?sourceIsCameraCube:\s*f32,[\s\S]*?_padding:\s*f32,/,
+        /struct\s+PrefilterUniforms\s*\{[\s\S]*?level:\s*f32,[\s\S]*?face:\s*f32,[\s\S]*?sourceIsCameraCube:\s*f32,[\s\S]*?baseBlurSigma:\s*f32,/,
       );
     });
 
@@ -901,7 +901,6 @@ import {
         'default-standard-pbr.wgsl',
         'unlit.wgsl',
         'sprite.wgsl',
-        'default-standard-pbr-skin.wgsl',
         'shadow_caster.wgsl',
       ];
       for (const file of shaderFilesWgsl) {
@@ -950,12 +949,11 @@ import {
         .join('\n');
     }
 
-    it('(a) all 5 vertex shaders import instances from common.wgsl', () => {
+    it('(a) all 4 vertex shaders import instances from common.wgsl', () => {
       const vertexShaderFiles = [
         'default-standard-pbr.wgsl',
         'unlit.wgsl',
         'sprite.wgsl',
-        'default-standard-pbr-skin.wgsl',
         'shadow_caster.wgsl',
       ];
       for (const file of vertexShaderFiles) {
@@ -972,7 +970,6 @@ import {
         'default-standard-pbr.wgsl',
         'unlit.wgsl',
         'sprite.wgsl',
-        'default-standard-pbr-skin.wgsl',
         'shadow_caster.wgsl',
       ];
       for (const file of vertexShaderFiles) {
@@ -1679,7 +1676,7 @@ import {
     {
       file: 'lighting-directional.wgsl',
       importPath: 'forgeax_pbr::lighting_directional',
-      exportedFns: ['evalDirectional', 'evalDirectionalNoShadow', 'evalDirectionalShadowFactor'],
+      exportedFns: ['evalDirectionalNoShadow', 'evalDirectionalShadowFactor'],
       // lighting-directional reads view + shadowMap from forgeax_view::common
       // via #import; the helper itself declares no @group/@binding so the
       // zero-binding invariant still holds at the file level.
@@ -1688,7 +1685,7 @@ import {
     {
       file: 'lighting-punctual.wgsl',
       importPath: 'forgeax_pbr::lighting_punctual',
-      exportedFns: ['evalPunctualBodyLobes', 'evalPoint', 'evalSpot'],
+      exportedFns: ['evalPunctualBodyLobes', 'evalPointLobes', 'evalSpotLobes'],
       zeroBinding: true,
     },
   ];
@@ -1746,13 +1743,11 @@ import {
     });
 
     it('built-in PBR shaders evaluate directional CSM for base and clearcoat contributions', () => {
-      for (const file of ['default-standard-pbr.wgsl', 'default-standard-pbr-skin.wgsl']) {
-        const codeOnly = stripComments(readSource(file));
-        expect(codeOnly.match(/evalDirectionalShadowFactorAtPixel\s*\(/g)).toHaveLength(1);
-        expect(codeOnly).not.toMatch(/evalDirectional\s*\(/);
-        expect(codeOnly.match(/evalDirectionalNoShadow\s*\(/g)).toHaveLength(1);
-        expect(codeOnly.match(/evaluateStandardDirect\s*\(/g)).toHaveLength(1);
-      }
+      const codeOnly = stripComments(readSource('default-standard-pbr.wgsl'));
+      expect(codeOnly.match(/evalDirectionalShadowFactorAtPixel\s*\(/g)).toHaveLength(1);
+      expect(codeOnly).not.toMatch(/evalDirectional\s*\(/);
+      expect(codeOnly.match(/evalDirectionalNoShadow\s*\(/g)).toHaveLength(1);
+      expect(codeOnly.match(/evaluateStandardDirect\s*\(/g)).toHaveLength(1);
     });
 
     it('directional CSM skips shadow projection and PCF beyond the authored shadow distance', () => {

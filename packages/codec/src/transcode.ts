@@ -79,49 +79,17 @@ export interface TranscodeSource {
 
 export type { TranscodeCaps } from '@forgeax/engine-types';
 
-function selectRgba(srgb: boolean, caps: TranscodeCaps): TranscodeTargetFormat {
-  // D-4: BC wins whenever present (before ASTC), guarding the Mesa/ANV trap.
-  if (caps.bc) return srgb ? 'bc7-rgba-unorm-srgb' : 'bc7-rgba-unorm';
-  if (caps.astc) return srgb ? 'astc-4x4-unorm-srgb' : 'astc-4x4-unorm';
-  if (caps.etc2) return srgb ? 'etc2-rgba8unorm-srgb' : 'etc2-rgba8unorm';
-  return srgb ? 'rgba8unorm-srgb' : 'rgba8unorm';
-}
-
-function selectRg(caps: TranscodeCaps): TranscodeTargetFormat {
-  // Data channels have no sRGB variant. ASTC is not in the RG chain.
-  if (caps.bc) return 'bc5-rg-unorm';
-  if (caps.etc2) return 'eac-rg11unorm';
-  return 'rg8unorm';
-}
-
-function selectR(caps: TranscodeCaps): TranscodeTargetFormat {
-  if (caps.bc) return 'bc4-r-unorm';
-  if (caps.etc2) return 'eac-r11unorm';
-  return 'r8unorm';
-}
-
-function selectHdr(caps: TranscodeCaps): TranscodeTargetFormat {
-  // ASTC-HDR is OOS; only BC6H, else uncompressed half-float.
-  if (caps.bc) return 'bc6h-rgb-ufloat';
-  return 'rgba16float';
-}
-
-/**
- * Select the transcode target `GPUTextureFormat` for a Basis source under the
- * given device caps. Pure, browser+node dual-safe, never returns an error --
- * a missing cap degrades to an uncompressed format, not a failure.
- */
 export function selectTranscodeTarget(
   source: TranscodeSource,
   caps: TranscodeCaps,
 ): TranscodeTargetFormat {
-  if (source.model === 'uastc-hdr') return selectHdr(caps);
-  switch (source.channels) {
-    case 'rgba':
-      return selectRgba(source.srgb, caps);
-    case 'rg':
-      return selectRg(caps);
-    case 'r':
-      return selectR(caps);
-  }
+  if (source.model === 'uastc-hdr') return caps.bc ? 'bc6h-rgb-ufloat' : 'rgba16float';
+  if (source.channels === 'rg')
+    return caps.bc ? 'bc5-rg-unorm' : caps.etc2 ? 'eac-rg11unorm' : 'rg8unorm';
+  if (source.channels === 'r')
+    return caps.bc ? 'bc4-r-unorm' : caps.etc2 ? 'eac-r11unorm' : 'r8unorm';
+  if (caps.bc) return source.srgb ? 'bc7-rgba-unorm-srgb' : 'bc7-rgba-unorm';
+  if (caps.astc) return source.srgb ? 'astc-4x4-unorm-srgb' : 'astc-4x4-unorm';
+  if (caps.etc2) return source.srgb ? 'etc2-rgba8unorm-srgb' : 'etc2-rgba8unorm';
+  return source.srgb ? 'rgba8unorm-srgb' : 'rgba8unorm';
 }

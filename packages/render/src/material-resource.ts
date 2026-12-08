@@ -48,28 +48,30 @@ function rasterFlags(snapshot: MaterialSnapshot): number {
   );
 }
 
+function snapshotMetadata(snapshot: MaterialSnapshot) {
+  const entry = resources.get(snapshot);
+  return entry === undefined || entry instanceof MaterialResource ? undefined : entry;
+}
+
 /** The numeric displacement interval belongs to the admitted value snapshot. */
 export function ownedMaterialBounds(
   snapshot: MaterialSnapshot,
 ): { displacementRadius?: number } | undefined {
-  const entry = resources.get(snapshot);
-  return entry !== undefined && !(entry instanceof MaterialResource) && entry.valuesOwned
-    ? entry
-    : undefined;
+  const entry = snapshotMetadata(snapshot);
+  return entry?.valuesOwned ? entry : undefined;
 }
 
 /** Only the producer of detached pass data and owned parameter values issues these flags. */
 export function ownedMaterialRasterFlags(snapshot: MaterialSnapshot): number | undefined {
-  const entry = resources.get(snapshot);
-  return entry === undefined || entry instanceof MaterialResource ? undefined : entry.rasterFlags;
+  return snapshotMetadata(snapshot)?.rasterFlags;
 }
 
 /** One declaration for a captured material and its producer-owned parameter projections. */
 export function ownedMaterialPassDeclaration(
   snapshot: MaterialSnapshot,
 ): MaterialPassDeclaration | undefined {
-  const entry = resources.get(snapshot);
-  if (entry === undefined || entry instanceof MaterialResource) return undefined;
+  const entry = snapshotMetadata(snapshot);
+  if (entry === undefined) return undefined;
   if (entry.dispatch !== undefined) return entry.dispatch;
   if (!entry.valuesOwned || entry.programDataCaptured !== true) return undefined;
   entry.dispatch = {};
@@ -84,12 +86,10 @@ export function prepareMaterialProgramSnapshot(
   snapshot: MaterialSnapshot,
   previous?: MaterialSnapshot,
 ): MaterialSnapshot {
-  const entry = previous === undefined ? undefined : resources.get(previous);
+  const entry = previous === undefined ? undefined : snapshotMetadata(previous);
   const unchanged =
     previous !== undefined &&
-    entry !== undefined &&
-    !(entry instanceof MaterialResource) &&
-    entry.programDataCaptured === true &&
+    entry?.programDataCaptured === true &&
     sameProgramData(snapshot, previous);
   const prepared = Object.freeze(
     Object.assign(snapshot, unchanged ? programData(previous) : captureProgramData(snapshot)),
@@ -111,26 +111,17 @@ export function captureMaterialSnapshot(
   snapshot: MaterialSnapshot,
   sourceAssets = snapshot.sourceAssets,
 ): MaterialSnapshot {
-  const entry = resources.get(snapshot);
-  const programs =
-    entry !== undefined &&
-    !(entry instanceof MaterialResource) &&
-    entry.programDataCaptured === true
-      ? undefined
-      : captureProgramData(snapshot);
+  const entry = snapshotMetadata(snapshot);
+  const programs = entry?.programDataCaptured === true ? undefined : captureProgramData(snapshot);
   return recordOwnedMaterialSnapshot(
     { ...snapshot, ...programs, ...(sourceAssets === undefined ? {} : { sourceAssets }) },
-    programs === undefined && !(entry instanceof MaterialResource) ? entry?.programs : undefined,
+    programs === undefined ? entry?.programs : undefined,
   );
 }
 
 /** Takes a fresh snapshot record whose value and program data are already detached. */
 export function ownDetachedMaterialSnapshot(snapshot: MaterialSnapshot): MaterialSnapshot {
-  freezeProgramData(snapshot.passes);
-  freezeProgramData(snapshot.materialContext);
-  freezeProgramData(snapshot.materialProgramKeys);
-  freezeProgramData(snapshot.materialProgramInputs);
-  freezeProgramData(snapshot.materialPublication);
+  for (const field of programFields) freezeProgramData(snapshot[field]);
   return recordOwnedMaterialSnapshot(snapshot);
 }
 
@@ -192,13 +183,7 @@ function captureProgramData(snapshot: MaterialSnapshot) {
 }
 
 function sameProgramData(current: MaterialSnapshot, previous: MaterialSnapshot): boolean {
-  return (
-    sameProgramValue(current.passes, previous.passes) &&
-    sameProgramValue(current.materialContext, previous.materialContext) &&
-    sameProgramValue(current.materialProgramKeys, previous.materialProgramKeys) &&
-    sameProgramValue(current.materialProgramInputs, previous.materialProgramInputs) &&
-    sameProgramValue(current.materialPublication, previous.materialPublication)
-  );
+  return programFields.every((field) => sameProgramValue(current[field], previous[field]));
 }
 
 /** Compare renderer-prepared program metadata against its detached JSON data. */
@@ -352,39 +337,15 @@ export class MaterialResource {
       this.fixedPrograms !== undefined && snapshot.passes.includes(pass)
         ? this.fixedPrograms
         : undefined;
-    const authoredShaderId = runtimeMaterialShaderId(pass.program.module, pass.name);
-    const selectedProgramKey = snapshot.materialProgramKeys?.[pass.name];
-    const program = snapshot.materialPublication?.programs.find(
-      (entry) => entry.pass === pass.name,
-    );
-    const fact: StandardSceneDataContributorProgramFact = Object.freeze({
-      pass: pass.name,
-      authoredModule: pass.program.module,
-      authoredShaderId,
-      selectedProgramKey,
-      registryLookupKey: selectedProgramKey ?? authoredShaderId,
-      fragmentEntryPoints: Object.freeze(
-        (snapshot.materialProgramInputs?.[pass.name]?.entryPoints ?? [])
-          .filter((entry) => entry.stage === 'fragment')
-          .map((entry) => entry.name),
-      ),
-      publicationIdentity: snapshot.materialPublication?.identity,
-      program:
-        program === undefined
-          ? undefined
-          : Object.freeze({
-              context: program.context,
-              address: program.address,
-              specializationKey: program.specializationKey,
-              artifactHash: program.artifactHash,
-            }),
-    });
+    const fact = buildMaterialProgramFact(snapshot, pass);
     const observation = Object.freeze({
       fact,
       candidates: Object.freeze([fact]),
       publication: JSON.stringify([
         snapshot.materialPublication?.identity ?? null,
-        snapshot.materialProgramKeys === undefined ? authoredShaderId : selectedProgramKey,
+        snapshot.materialProgramKeys === undefined
+          ? fact.authoredShaderId
+          : fact.selectedProgramKey,
       ]),
       selectedProgram: JSON.stringify(fact.program ?? null),
       identity: owner,
@@ -394,14 +355,45 @@ export class MaterialResource {
   }
 
   private recordSnapshot(snapshot: MaterialSnapshot, valuesOwned: boolean): boolean {
-    const entry = resources.get(snapshot);
-    if (entry !== undefined && !(entry instanceof MaterialResource)) {
+    const entry = snapshotMetadata(snapshot);
+    if (entry !== undefined) {
       entry.resource = this;
       return entry.valuesOwned;
     }
     resources.set(snapshot, valuesOwned ? { resource: this, valuesOwned: true } : this);
     return valuesOwned;
   }
+}
+
+export function buildMaterialProgramFact(
+  snapshot: MaterialSnapshot,
+  pass: MaterialPass,
+): StandardSceneDataContributorProgramFact {
+  const authoredShaderId = runtimeMaterialShaderId(pass.program.module, pass.name);
+  const selectedProgramKey = snapshot.materialProgramKeys?.[pass.name];
+  const program = snapshot.materialPublication?.programs.find((entry) => entry.pass === pass.name);
+  return Object.freeze({
+    pass: pass.name,
+    authoredModule: pass.program.module,
+    authoredShaderId,
+    selectedProgramKey,
+    registryLookupKey: selectedProgramKey ?? authoredShaderId,
+    fragmentEntryPoints: Object.freeze(
+      (snapshot.materialProgramInputs?.[pass.name]?.entryPoints ?? [])
+        .filter((entry) => entry.stage === 'fragment')
+        .map((entry) => entry.name),
+    ),
+    publicationIdentity: snapshot.materialPublication?.identity,
+    program:
+      program === undefined
+        ? undefined
+        : Object.freeze({
+            context: program.context,
+            address: program.address,
+            specializationKey: program.specializationKey,
+            artifactHash: program.artifactHash,
+          }),
+  });
 }
 
 /**
@@ -414,10 +406,9 @@ export function deriveOwnedMaterialParameters(
   paramSnapshot: MaterialSnapshot['paramSnapshot'],
 ): MaterialResource | undefined {
   if (source.snapshot !== sourceSnapshot || !source.ownsValues(sourceSnapshot)) return undefined;
-  const sourceEntry = resources.get(sourceSnapshot);
+  const sourceEntry = snapshotMetadata(sourceSnapshot);
   if (
     sourceEntry === undefined ||
-    sourceEntry instanceof MaterialResource ||
     sourceEntry.resource !== source ||
     !sourceEntry.valuesOwned ||
     sourceEntry.programs === undefined
@@ -458,11 +449,8 @@ function captureParameterValues(
 
 /** Temporal reactivity belongs to the chosen material version, including its texture bindings. */
 export function materialHasTemporalDisplacement(snapshot: MaterialSnapshot): boolean {
-  const entry = resources.get(snapshot);
-  const owned =
-    entry !== undefined && !(entry instanceof MaterialResource) && entry.valuesOwned
-      ? entry
-      : undefined;
+  const entry = snapshotMetadata(snapshot);
+  const owned = entry?.valuesOwned ? entry : undefined;
   if (owned?.temporalDisplacement !== undefined) return owned.temporalDisplacement;
   const active =
     (snapshot.paramSnapshot?.displacementScale ?? 0) !== 0 &&

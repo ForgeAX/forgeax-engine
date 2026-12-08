@@ -5,6 +5,17 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
+import { nativeActionSteps } from './native-action.fixture.mjs';
+
+test('verified native releases resolve external actions only inside the recovery branch', () => {
+  for (const owner of ['wgpu-wasm', 'ui-blitz', 'fbx-wasm', 'codec-wasm', 'rapier-wasm']) {
+    const steps = nativeActionSteps(owner);
+    const current = steps.findIndex((step) => step.id === 'current');
+    const fallback = steps.findIndex((step) => step.id === 'fallback');
+    assert.ok(current >= 0 && current < fallback);
+    assert.ok(steps.slice(fallback + 1).some((step) => step.uses?.startsWith('actions/cache')));
+  }
+});
 
 for (const [owner, label, files] of [
   ['fbx', 'FBX', ['fbx-wasm.mjs', 'fbx-wasm.wasm']],
@@ -19,14 +30,13 @@ for (const [owner, label, files] of [
     ],
   ],
 ]) {
-  const steps = parse(readFileSync(`.github/actions/prepare-${owner}-wasm/action.yml`, 'utf8')).runs
-    .steps;
+  const steps = nativeActionSteps(`${owner}-wasm`);
   const current = steps.findIndex((step) => step.id === 'current');
   const cache = steps.findIndex((step) => step.name === `Cache current ${label} payloads`);
   const hydrate = steps.findIndex((step) => step.id === 'hydrate');
   test(`${label} warm payloads bypass optional cache and retain final native execution`, () => {
     assert.ok(current >= 0 && current < cache && cache < hydrate);
-    assert.equal(steps[cache].if, "steps.current.outputs.ready != 'true'");
+    assert.ok(steps.findIndex((step) => step.id === 'fallback') < cache);
     assert.ok(steps[current].env.GITHUB_TOKEN.includes('github.token'));
     assert.doesNotMatch(steps[hydrate].run, /ensure-wasm\.mjs(?! --check)/);
     assert.match(

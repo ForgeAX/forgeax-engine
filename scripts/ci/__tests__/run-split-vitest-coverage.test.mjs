@@ -4,10 +4,16 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
+import { parseCLI } from 'vitest/node';
 import { parse } from 'yaml';
 import { DawnSequencer } from '../../../config/vitest-dawn-sequencer.ts';
 import { runGroups } from '../../lib/run-bounded-groups.mjs';
-import { coreDeferredCoverageFiles, localModelingShowcases } from '../core-validation.mjs';
+import {
+  coreDeferredCoverageFiles,
+  dailyModelingStressFiles,
+  localModelingShowcases,
+} from '../core-validation.mjs';
+import { createVitestProjectContext } from '../vitest-project-context.mjs';
 
 const coldCoverageFiles = [
   'packages/app/__tests__/builtin-systems.test.ts',
@@ -51,6 +57,11 @@ function restoreHistoricalSharedCoverage(groups) {
       ...group,
       excludes: group.excludes.filter((file) => !previouslySharedFiles.has(file)),
     }));
+}
+
+// Replay the profile declared by each fixture, independent of the calling CI job.
+function coverageGroups(projects, size, options) {
+  return planCoverageGroups(projects, size, { environment: {}, ...options });
 }
 
 function coverageGroupsForHistoricalReceipts(projects, size, options) {
@@ -336,11 +347,12 @@ test('GTAO publication admission shares the exclusive CPU contract batch exactly
     false,
     'the complete published profile is loaded, not cooked',
   );
-  assert.equal(owner.reservationWeight, 155, 'reserve all original case bounds and one startup');
+  assert.equal(owner.reservationWeight, 185, 'reserve all original case bounds and one startup');
   assert.deepEqual(
     owner.files.toSorted(),
     [
       ...coldCoverageFiles,
+      'packages/devkit/src/__tests__/physics-backend-closure.integration.test.ts',
       file,
       'packages/vite-plugin-shader/src/__tests__/standard-material-cold-cook.unit.test.ts',
     ].toSorted(),
@@ -390,6 +402,7 @@ test('cold source and TypeScript files drain neighboring instrumented children',
       owner.files.toSorted(),
       [
         ...coldCoverageFiles,
+        'packages/devkit/src/__tests__/physics-backend-closure.integration.test.ts',
         'packages/runtime/src/__tests__/gtao-deferred-admission.integration.test.ts',
         'packages/vite-plugin-shader/src/__tests__/standard-material-cold-cook.unit.test.ts',
       ].toSorted(),
@@ -413,7 +426,7 @@ test('cold source and TypeScript files drain neighboring instrumented children',
     assert.equal(owner.weight, 0, 'historical project receipts already contain this case work');
     assert.equal(
       owner.reservationWeight,
-      155,
+      185,
       'current admission retains one complete cold process',
     );
     const project = `@forgeax/engine-${file.split('/')[1]}`;
@@ -814,6 +827,25 @@ test('run 42156576858 retains setup headroom after the slow Modeling wave', (t) 
   t.diagnostic(`complete-child replay seconds: ${finishes.map((seconds) => seconds.toFixed(2))}`);
 });
 
+test('a pressure-bound pool drains its active work without blocking a lone group', async () => {
+  const active = new Set();
+  let overlap = true;
+  const results = await runGroups({
+    groups: ['long', 'short', 'late'],
+    concurrency: 2,
+    canOverlap: () => overlap,
+    runGroupImpl: async (group) => {
+      if (group === 'late') assert.equal(active.size, 0);
+      active.add(group);
+      if (group === 'short') overlap = false;
+      await new Promise((resolve) => setTimeout(resolve, group === 'long' ? 20 : 1));
+      active.delete(group);
+      return group;
+    },
+  });
+  assert.deepEqual(results, ['long', 'short', 'late']);
+});
+
 test('exclusive groups wait for active work and block neighboring launches', async () => {
   const groups = ['first', 'second', 'exclusive', 'fourth', 'fifth'];
   const active = new Set();
@@ -893,15 +925,34 @@ import {
   coverageGroupEnvironment,
   coverageGroupMaxWorkers,
   coverageGroupOrder,
-  coverageGroups,
   coveragePlacementSeed,
   isExclusiveCoverageGroup,
   parseArgs,
+  coverageGroups as planCoverageGroups,
   projectGroups,
   rerootCoverage,
+  retiredCoverageProjects,
   scheduledGroupOrder,
   validateShardManifests,
 } from '../run-split-vitest-coverage.mjs';
+
+test('retired packages keep their chunk identity but never reach a Vitest command', () => {
+  const projects = allProjectNames();
+  const groups = coverageGroups(projects, 8);
+  for (const retired of retiredCoverageProjects) {
+    assert.ok(projects.includes(retired), retired);
+    const group = groups.find((candidate) => candidate.projects.includes(retired));
+    assert.ok(group.label.split(':')[0].split(',').includes(retired), group.label);
+    const args = buildGroupArgs({ cliPath: 'vitest', group, maxWorkers: 1, coverage: false });
+    assert.equal(args.includes(retired), false, group.label);
+    assert.ok(args.includes('--project'), 'a retired package never empties its group');
+  }
+  const typecheck = buildTypecheckArgs({ cliPath: 'vitest', projects, maxWorkers: 1 });
+  assert.equal(
+    typecheck.some((arg) => retiredCoverageProjects.includes(arg)),
+    false,
+  );
+});
 
 test('complete Standard cold cooks share the existing exclusive source-contract child', () => {
   const file = 'packages/vite-plugin-shader/src/__tests__/standard-material-cold-cook.unit.test.ts';
@@ -915,7 +966,7 @@ test('complete Standard cold cooks share the existing exclusive source-contract 
       'packages/runtime/src/__tests__/gtao-deferred-admission.integration.test.ts',
     ),
   );
-  assert.equal(owner.reservationWeight, 155);
+  assert.equal(owner.reservationWeight, 185);
   assert.ok(isExclusiveCoverageGroup(owner));
   assert.equal(
     coverageGroupMaxWorkers(
@@ -1072,7 +1123,7 @@ test('real generated-game coverage drains compiler children before starting the 
   });
   assert.equal(
     browserRuns,
-    8,
+    9,
     'native, Vite build, bootstrap and live startup owners drain neighboring coverage work',
   );
   assert.equal(active.size, 0);
@@ -1393,6 +1444,7 @@ test('ordinary coverage workers share bounded CPU and memory while source owners
   assert.ok(exclusive.some((group) => group.files.length > 1));
   for (const group of ordinary) {
     assert.equal(coverageGroupMaxWorkers(group, options, resources, 2), 2, group.label);
+    assert.equal(coverageGroupMaxWorkers(group, options, resources, 2, 5 * 1024 ** 3), 1);
     assert.equal(coverageGroupMaxWorkers(group, options, { ...resources, cpus: 7 }, 2), 1);
     assert.equal(
       coverageGroupMaxWorkers(group, options, { ...resources, memoryBytes: 12_000_000_000 }, 2),
@@ -1551,25 +1603,40 @@ test('cold Render cooking stays complete in the existing exclusive owner', () =>
 test('fractional-sharpness subdivision oracle has one exclusive coverage owner', () => {
   const file = 'packages/modeling/src/__tests__/subd-crease.unit.test.ts';
   const sweepFile = 'packages/modeling/src/__tests__/sweep.unit.test.ts';
+  const cableFile = 'packages/modeling/src/__tests__/recipe-cable.unit.test.ts';
+  const nurbsFile = 'packages/modeling/src/brep/__tests__/ssi/nurbs-nurbs.unit.test.ts';
+  const fullGeometry = [
+    'packages/modeling/src/brep/__tests__/ssi/intersect-nurbs-analytic-hook.unit.test.ts',
+    'packages/modeling/src/__tests__/scan-motion-bound.unit.test.ts',
+    'packages/modeling/src/brep/__tests__/ssi/ssi-nurbs-analytic.unit.test.ts',
+    'packages/modeling/src/brep/__tests__/e1/e1-corpus.unit.test.ts',
+  ];
+  const daily = coverageGroups(['@forgeax/engine-modeling'], 4, {
+    environment: { FORGEAX_CI_CORE_VALIDATION: '1' },
+  });
+  assert.ok(daily.every((group) => fullGeometry.every((file) => !group.files.includes(file))));
+  assert.ok(
+    daily
+      .filter((group) => group.shard)
+      .every((group) => fullGeometry.every((file) => group.excludes.includes(file))),
+  );
   const groups = coverageGroups(['@forgeax/engine-modeling'], 4);
   const owner = groups.find((group) => group.files.includes(file));
   assert.ok(owner, 'the complete V8-instrumented file keeps an explicit owner');
-  assert.deepEqual(owner.files, [file, sweepFile]);
+  assert.deepEqual(owner.files, [file, sweepFile, cableFile, nurbsFile, ...fullGeometry]);
   assert.equal(owner.label, `@forgeax/engine-modeling:${file}`);
   assert.equal(owner.weight, 60, 'preserve the subd receipt identity and measured cost');
   assert.equal(
     owner.reservationWeight,
-    125,
-    'reserve both the subd and sweep costs for current runs',
+    826,
+    'reserve the full-profile geometry files including the measured E1 corpus',
   );
   assert.ok(isExclusiveCoverageGroup(owner), 'preserve the sharpness deadline isolation');
   const partitions = groups.filter((group) => group.shard);
   assert.equal(partitions.length, 16);
   assert.ok(
-    partitions.every(
-      (group) => group.excludes.includes(file) && group.excludes.includes(sweepFile),
-    ),
-    'neither file can overlap a native Modeling coverage partition',
+    partitions.every((group) => owner.files.every((selected) => group.excludes.includes(selected))),
+    'none of the geometry files can overlap a native Modeling coverage partition',
   );
 });
 
@@ -1742,6 +1809,39 @@ test('partial observations cannot optimize a current roster with stale samples',
   );
   assert.ok(worker.weight >= 150);
   assert.equal(worker.observedSeconds, undefined);
+});
+
+test('full coverage retains its complete cohort when a later worker times out', () => {
+  const ledger = JSON.parse(
+    readFileSync(new URL('../coverage-completed-child-seconds.json', import.meta.url), 'utf8'),
+  );
+  const runs = [46180097103, 46189104579].map((id) =>
+    ledger.replayRuns.find((r) => r.runId === id),
+  );
+  const [complete, partial] = runs;
+  const labels = Object.keys(complete.completedSeconds);
+  const projects = new Set(labels.flatMap((label) => label.split(':')[0].split(',')));
+  const groups = planCoverageGroups(
+    allProjectNames().filter((name) => projects.has(name)),
+    8,
+    {
+      completed: { ...ledger, replayRuns: runs },
+      environment: { FORGEAX_CI_CORE_VALIDATION: '0' },
+    },
+  );
+  assert.deepEqual(groups.map((group) => group.label).sort(), labels.sort());
+  for (const group of groups) {
+    assert.deepEqual(group.replaySeconds, [
+      complete.completedSeconds[group.label],
+      partial.completedSeconds[group.label] ?? partial.reservedSeconds[group.label],
+    ]);
+    assert.equal(group.observedSeconds, partial.completedSeconds[group.label]);
+  }
+  const assignment = assignCoverageShards(groups, 4, { typecheck: false });
+  for (const [index, run] of runs.entries()) {
+    const finish = coverageAssignmentLaneFinishes(groups, assignment, 4, false, true, index);
+    assert.ok(Math.max(...finish) <= run.budgetSeconds, JSON.stringify(finish));
+  }
 });
 
 test('current and retained complete coverage receipts bound all four replay forecasts', () => {
@@ -2043,15 +2143,14 @@ test('actual Vitest discovery conserves native coverage and the central type-tes
   const modeling = '@forgeax/engine-modeling';
   const render = '@forgeax/engine-render';
   const projects = [modeling, '@forgeax/engine-devkit', render];
-  const groups = coverageGroups(projects, 8);
+  const groups = coverageGroups(projects, 8, { environment: process.env });
   const owners = projects.map((project) => ({
     project,
     native: groups.filter((group) => group.shard && group.projects.includes(project)),
     explicit: groups.filter((group) => group.files.length > 0 && group.projects.includes(project)),
   }));
-  // One real root CLI discovery per mode. Project identities keep the three
-  // inventories independent while avoiding repeated Vite config resolution.
-  const discover = (args) => {
+  // Keep one independent root CLI inventory as the complete reference.
+  const discoverWorkspace = () => {
     const rows = JSON.parse(
       execFileSync(
         process.execPath,
@@ -2059,7 +2158,6 @@ test('actual Vitest discovery conserves native coverage and the central type-tes
           cli,
           'list',
           ...projects.map((project) => `--project=${project}`),
-          ...args,
           '--filesOnly',
           '--json',
         ],
@@ -2076,13 +2174,42 @@ test('actual Vitest discovery conserves native coverage and the central type-tes
     );
   };
   const typeTest = (file) => file.includes('.test-d.');
-  const all = discover([]);
+  const all = discoverWorkspace();
+  // Exercise the production Coverage context, including its resolved CLI
+  // exclusions and type modes, for every projected inventory.
+  const discover = async (args) => {
+    const { options, filter } = parseCLI([
+      'vitest',
+      'run',
+      '--coverage',
+      ...projects.map((name) => `--project=${name}`),
+      ...args,
+    ]);
+    const context = await createVitestProjectContext({ ...options, run: true, watch: false });
+    try {
+      assert.equal(path.basename(context.vite.config.configFile), 'vitest-shared.ts');
+      const specs = await context.globTestSpecifications(filter);
+      return new Map(
+        projects.map((name) => [
+          name,
+          specs
+            .filter((spec) => spec.project.name === name)
+            .map((spec) => path.resolve(spec.moduleId).replaceAll('\\', '/')),
+        ]),
+      );
+    } finally {
+      await context.close();
+    }
+  };
+  const exact = await discover([]);
+  for (const name of projects)
+    assert.deepEqual(exact.get(name).toSorted(), all.get(name).toSorted(), name);
   const typeTests = all.get(render).filter(typeTest);
   assert.ok(typeTests.length > 0, 'exercise the real package type-test declaration');
-  const preflight = discover(['--typecheck.only']);
+  const preflight = await discover(['--typecheck.only']);
   assert.deepEqual(preflight.get(render).filter(typeTest).toSorted(), typeTests.toSorted());
   const runtimeOnly = '--typecheck.enabled=false';
-  const runtime = discover([runtimeOnly]);
+  const runtime = await discover([runtimeOnly]);
   assert.deepEqual(
     runtime.get(render).toSorted(),
     all
@@ -2105,15 +2232,17 @@ test('actual Vitest discovery conserves native coverage and the central type-tes
     ...exclusions({ ...owners[0].native[0], excludes: [] }).map((arg) =>
       arg.slice('--exclude='.length),
     ),
-    ...[...coreDeferredCoverageFiles(), ...localModelingShowcases].map((file) =>
-      path.resolve(file).replaceAll('\\', '/'),
-    ),
+    ...[
+      ...coreDeferredCoverageFiles(),
+      ...localModelingShowcases,
+      ...(process.env.FORGEAX_CI_CORE_VALIDATION === '1' ? dailyModelingStressFiles : []),
+    ].map((file) => path.resolve(file).replaceAll('\\', '/')),
   ]);
-  const covered = discover([
+  const covered = await discover([
     runtimeOnly,
     ...new Set(owners.flatMap(({ native }) => exclusions(native[0]))),
   ]);
-  const selected = discover([
+  const selected = await discover([
     runtimeOnly,
     ...owners.flatMap(({ explicit }) => explicit.flatMap(({ files }) => files)),
   ]);
@@ -2524,6 +2653,8 @@ test('isolates a heavy test file into its own child and excludes it elsewhere', 
     'packages/devkit/src/__tests__/scene-bootstrap.e2e.test.ts',
     'packages/devkit/src/__tests__/live-dev-look.e2e.test.ts',
   ];
+  const physicsClosureFile =
+    'packages/devkit/src/__tests__/physics-backend-closure.integration.test.ts';
   const liveProcessFile = 'packages/devkit/src/__tests__/live-dev-process.integration.test.ts';
   const liveClientFile = 'packages/devkit/src/__tests__/live-dev-client.test.ts';
   const workerIdentityFile =
@@ -2542,6 +2673,7 @@ test('isolates a heavy test file into its own child and excludes it elsewhere', 
     devkitBootstrapCommandsFile,
     sceneFile,
     ...nativeFiles.slice(0, 2),
+    physicsClosureFile,
     liveProcessFile,
     liveClientFile,
     workerIdentityFile,
@@ -2583,6 +2715,12 @@ test('isolates a heavy test file into its own child and excludes it elsewhere', 
         files: [nativeFiles[1]],
         excludes: [],
         gpuLease: true,
+      },
+      {
+        projects: ['@forgeax/engine-devkit'],
+        files: [physicsClosureFile],
+        excludes: [],
+        gpuLease: false,
       },
       {
         projects: ['@forgeax/engine-devkit'],
@@ -3634,8 +3772,18 @@ test('registered Water Node apps share the existing bounded selector without rew
   assert.equal(legacy.slice(0, -1).length, 80);
   assert.deepEqual(projects.slice(-5), [...apps, 'unit']);
   assert.equal(new Set(projects).size, projects.length);
-  const current = coverageGroups(projects, 8);
-  const preceding = coverageGroups(legacy, 8);
+  const ledger = JSON.parse(
+    readFileSync(new URL('../coverage-completed-child-seconds.json', import.meta.url), 'utf8'),
+  );
+  // Replay the registration before the new Water child published its first full timing.
+  const completed = {
+    ...ledger,
+    replayRuns: ledger.replayRuns.filter(
+      (run) => !run.requiredProjects?.some((p) => apps.includes(p)),
+    ),
+  };
+  const current = coverageGroups(projects, 8, { completed });
+  const preceding = coverageGroups(legacy, 8, { completed });
   const newChild = current.find((group) => apps.every((name) => group.projects.includes(name)));
   assert.ok(newChild);
   assert.ok(newChild.weight > 0, 'unmeasured work retains a positive forecast');

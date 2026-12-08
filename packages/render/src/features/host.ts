@@ -7,7 +7,6 @@ import type { Buffer, RhiCaps, Sampler, TextureFormat, TextureView } from '@forg
 import { type Asset, err, ok, type Result } from '@forgeax/engine-types';
 
 import { featureRecordsInCapture } from '../capture/feature-policy';
-
 import {
   type RenderError,
   RenderFeatureCapabilityMissingError,
@@ -15,22 +14,16 @@ import {
   RenderFeatureRegistrationConflictError,
   RenderFeatureStageFailedError,
 } from '../errors/render';
-
 import { renderMaterialContext } from '../extract/material-context';
-
 import type { PostProcessShaderEntry } from '../fullscreen-post-process-pass';
-
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_COPY_SRC } from '../gpu-usage';
-
 import type { RenderFeatureHostInspection } from '../inspection-types';
-
 import type {
   PreparedGraphicsReference,
   PreparedGraphicsResolvedSnapshot,
   PreparedGraphicsResolver,
   PreparedGraphicsResourceLease,
 } from '../prepare/prepared-graphics-resolver';
-
 import type {
   CameraSnapshot,
   FrameDomainObservation,
@@ -38,14 +31,13 @@ import type {
   FrameReceipt,
   RenderResult,
 } from '../render-contract';
-
 import {
   isSceneDataTarget,
   type SceneDataTarget,
   type StandardSceneSurfaceAdmission,
 } from '../temporal/scene-data';
-
-import type { SceneDataCatalog } from '../temporal/scene-data-catalog';
+import { createSceneDataCatalog, type SceneDataCatalog } from '../temporal/scene-data-catalog';
+import { sameSceneSurfaceAdmission } from '../temporal/standard-scene-data-admission';
 import { releaseSharedFeatureGraphHistory } from '../world/feature-graph-systems';
 import {
   addRenderFeatureSystem,
@@ -73,8 +65,10 @@ import { isOwnedHiddenEntityReports, NO_HIDDEN_ENTITY_REPORTS } from './hidden-e
 import { sameRenderFeatureNativeExecutionTopology } from './native-execution-topology';
 import { coalesceNativeReadOnlyDepthPasses } from './native-read-only-depth-passes';
 import {
+  advanceNativeResourceScopes,
   createNativeResourceAdmission,
   createPreparedResourceMaps,
+  type NativePreparedResources,
   type PreparedPlanResources,
 } from './native-resource-admission';
 import {
@@ -109,14 +103,76 @@ import {
 } from './prepared-gpu-work';
 import type {
   RenderFeatureGraphicsPassDescriptor,
-  RenderFeatureGraphicsPrepare,
   RenderFeaturePreparedGraphicsState,
 } from './prepared-graphics';
 import {
   createPreparedGraphicsStore,
+  type PreparedGraphicsKind,
+  type PreparedGraphicsRequestByKind,
   type PreparedGraphicsTransaction,
 } from './prepared-graphics-store';
-import { FeatureSceneDataViews } from './scene-data-views';
+export class FeatureSceneDataView {
+  private readonly catalogs = new WeakMap<{ readonly identity: string }, SceneDataCatalog>();
+  constructor(
+    readonly identity: string,
+    readonly admission: StandardSceneSurfaceAdmission | undefined,
+    readonly revision: number,
+    readonly deviceGeneration: number,
+    readonly rgba16floatRenderable: boolean,
+  ) {}
+  catalog(feature: { readonly identity: string }, generation: number): SceneDataCatalog {
+    const current = this.catalogs.get(feature);
+    if (current?.generation === generation) return current;
+    const catalog = createSceneDataCatalog({
+      featureIdentity: feature.identity,
+      viewIdentity: this.identity,
+      deviceGeneration: this.deviceGeneration,
+      rgba16floatRenderable: this.rgba16floatRenderable,
+      generation,
+      planIdentity: `${feature.identity}:${this.identity}:${generation}`,
+      ...(this.admission === undefined
+        ? {}
+        : { surfaceAdmission: this.admission, surfaceAdmissionRevision: this.revision }),
+    });
+    this.catalogs.set(feature, catalog);
+    return catalog;
+  }
+}
+
+export class FeatureSceneDataViews {
+  private readonly active = new Map<string, FeatureSceneDataView>();
+  private revision = 0;
+  admit(
+    identity: string,
+    admission: StandardSceneSurfaceAdmission | undefined,
+    deviceGeneration: number,
+    rgba16floatRenderable: boolean,
+  ): FeatureSceneDataView {
+    const current = this.active.get(identity);
+    if (
+      current !== undefined &&
+      current.deviceGeneration === deviceGeneration &&
+      current.rgba16floatRenderable === rgba16floatRenderable &&
+      sameSceneSurfaceAdmission(current.admission, admission)
+    )
+      return current;
+    const view = new FeatureSceneDataView(
+      identity,
+      admission,
+      ++this.revision,
+      deviceGeneration,
+      rgba16floatRenderable,
+    );
+    this.active.set(identity, view);
+    return view;
+  }
+  retainViews(roster: ReadonlyMap<string, unknown>): void {
+    for (const id of this.active.keys()) if (!roster.has(id)) this.active.delete(id);
+  }
+  clear(): void {
+    this.active.clear();
+  }
+}
 
 import {
   captureRenderFeatureSource,
@@ -125,6 +181,7 @@ import {
 } from './source';
 
 import {
+  captureFeatureTargets,
   createRenderFeatureGraphTextureTarget,
   isRenderFeatureGraphTextureTarget,
   isRenderFeatureTargetHandle,
@@ -136,7 +193,6 @@ import type { RenderFeatureTextureReference } from './texture-source';
 import type {
   RenderFeature,
   RenderFeatureCapabilityKey,
-  RenderFeatureCleanupFailure,
   RenderFeatureDiagnostics,
   RenderFeatureErrorDescriptor,
   RenderFeatureExtractContext,
@@ -149,14 +205,18 @@ import type {
   RenderFeatureTargetHandle,
 } from './types';
 
-const submissionSensitivePlans = new WeakSet<RenderFeaturePlannedFrame>();
+function planHasFlag(plan: RenderFeaturePlannedFrame, flag: number): boolean {
+  return ((planExecutionProjections.get(plan)?.flags ?? 0) & flag) !== 0;
+}
 
 /** A cached command graph must not replay a producer's already-consumed intents. */
 export function hasSubmissionSensitiveFeatures(
   plans: readonly RenderFeaturePlannedFrame[],
 ): boolean {
-  return plans.some((plan) => submissionSensitivePlans.has(plan));
+  return plans.some((plan) => planHasFlag(plan, PLAN_SUBMISSION_SENSITIVE));
 }
+
+const EMPTY_TARGETS: readonly RenderFeatureTargetHandle[] = Object.freeze([]);
 
 /** Name routes belong to this exact Host projection, never to borrowed execution records. */
 class AcceptedRenderFeatureExecution implements RenderFeaturePlanExecution {
@@ -165,18 +225,35 @@ class AcceptedRenderFeatureExecution implements RenderFeaturePlanExecution {
   readonly featureIdentity: string;
   readonly order: number;
   readonly placement?: import('./types').RenderFeaturePlacement;
-  readonly materialTextureTargets: readonly RenderFeatureTargetHandle[];
+  readonly retainedTextureTargets: readonly RenderFeatureTargetHandle[];
   readonly passes: readonly RenderFeaturePlanExecutionPass[];
   #passesByName: Map<string, RenderFeaturePlanExecutionPass> | undefined;
 
-  constructor(execution: RenderFeaturePlanExecution, scope: string) {
-    if (execution.submission !== undefined) this.submission = execution.submission;
+  constructor(
+    slot: FeatureSlot,
+    plan: RenderFeatureWorkPlan,
+    passes: readonly RenderFeaturePlanExecutionPass[],
+    scope: string,
+    placement: RenderFeaturePlanExecution['placement'],
+    targets: readonly RenderFeatureTargetHandle[],
+  ) {
+    if (plan.submission !== undefined) this.submission = plan.submission;
     this.scope = scope;
-    this.featureIdentity = execution.featureIdentity;
-    this.order = execution.order;
-    if (execution.placement !== undefined) this.placement = execution.placement;
-    this.materialTextureTargets = Object.freeze([...(execution.materialTextureTargets ?? [])]);
-    this.passes = execution.passes;
+    this.featureIdentity = slot.feature.identity;
+    this.order = slot.order;
+    if (placement !== undefined) this.placement = placement;
+    let retained: RenderFeatureTargetHandle[] | undefined;
+    for (const target of targets) {
+      if (
+        isRenderFeatureGraphTextureTarget(target) &&
+        (target.materialSource === true || target.retainWhileUnused === true)
+      ) {
+        retained ??= [];
+        retained.push(target);
+      }
+    }
+    this.retainedTextureTargets = retained === undefined ? EMPTY_TARGETS : Object.freeze(retained);
+    this.passes = Object.freeze(passes);
     for (const pass of this.passes) Object.freeze(pass);
     Object.freeze(this);
   }
@@ -203,23 +280,26 @@ export function findRenderFeatureExecutionPass(
   return AcceptedRenderFeatureExecution.find(execution, name);
 }
 
-const preparedResourceKeyPlans = new WeakSet<RenderFeaturePlannedFrame>();
+export function isStandardCloudPlan(planned: RenderFeaturePlannedFrame): boolean {
+  return planHasFlag(planned, PLAN_CLOUD);
+}
+
+export function isStandardWaterPlan(planned: RenderFeaturePlannedFrame): boolean {
+  return planHasFlag(planned, PLAN_WATER);
+}
 
 /** Physical imports that cannot be retained by a graph across this plan replacement. */
 export function renderFeaturePlanRequiresPreparedResourceKey(
   plan: RenderFeaturePlannedFrame,
 ): boolean {
-  return preparedResourceKeyPlans.has(plan);
+  return planHasFlag(plan, PLAN_PREPARED_RESOURCE_KEY);
 }
 
 /** Native publication uses the same Host execution authority, never a raw-plan brand. */
 export function hasNativeRenderFeatureExecutionSignature(
   planned: RenderFeaturePlannedFrame,
 ): boolean {
-  const publication = planExecutionProjections.get(planned);
-  return (
-    publication?.nativeSignature !== undefined && publication.nativeSignature === planned.signature
-  );
+  return planHasFlag(planned, PLAN_NATIVE);
 }
 
 export interface RenderFeatureFrameInput {
@@ -471,16 +551,21 @@ function signatureInspection(slot: FeatureSlot): SignatureInspection {
 }
 
 function freezeError(error: RenderFeatureErrorDescriptor): RenderFeatureErrorDescriptor {
-  const detail = { ...error.detail } as RenderFeatureErrorDescriptor['detail'];
-  if ('cleanupFailures' in detail && detail.cleanupFailures !== undefined) {
-    (detail as { cleanupFailures: readonly RenderFeatureCleanupFailure[] }).cleanupFailures =
-      Object.freeze([...detail.cleanupFailures]);
-  }
+  const detail = error.detail;
+  const frozen =
+    'cleanupFailures' in detail && detail.cleanupFailures !== undefined
+      ? Object.freeze({
+          ...detail,
+          cleanupFailures: Object.freeze(
+            detail.cleanupFailures.map((failure) => Object.freeze({ ...failure })),
+          ),
+        })
+      : Object.freeze({ ...detail });
   return Object.freeze({
     code: error.code,
     expected: error.expected,
     hint: error.hint,
-    detail: Object.freeze(detail),
+    detail: frozen,
   }) as RenderFeatureErrorDescriptor;
 }
 
@@ -489,7 +574,7 @@ function freezeDiagnostics(slot: FeatureSlot): RenderFeatureDiagnostics {
     identity: slot.feature.identity,
     order: slot.order,
     status: slot.status,
-    latestError: slot.latestError === undefined ? undefined : freezeError(slot.latestError),
+    latestError: slot.latestError,
     ...(slot.latestInspection === undefined ? {} : { inspection: slot.latestInspection }),
   });
 }
@@ -530,22 +615,6 @@ function hasActivePlan(plan: RenderFeatureWorkPlan): boolean {
   return plan.resources.length > 0 || plan.passes.length > 0;
 }
 
-function createPreparedGraphicsPrepare(
-  transaction: PreparedGraphicsTransaction,
-  native?: true,
-): RenderFeatureGraphicsPrepare {
-  return {
-    preparePipeline: (name, descriptor) =>
-      transaction.prepare('pipeline', name, descriptor, native),
-    prepareBindings: (name, descriptor) =>
-      transaction.prepare('bindings', name, descriptor, native),
-    prepareVertexData: (name, descriptor) =>
-      transaction.prepare('vertex-data', name, descriptor, native),
-    prepareIndexData: (name, descriptor) =>
-      transaction.prepare('index-data', name, descriptor, native),
-  };
-}
-
 function asFeatureError(
   error: unknown,
   identity: string,
@@ -558,7 +627,12 @@ function asFeatureError(
   return new RenderFeatureStageFailedError(identity, order, stage, 'next-frame', error);
 }
 
-function featureErrorForSlot(slot: FeatureSlot, error: RenderError): RenderError {
+type SlotFeatureError = Extract<
+  RenderError,
+  { code: `render-feature-${string}`; detail: { featureIdentity: string } }
+>;
+
+function isSlotFeatureError(error: RenderError): error is SlotFeatureError {
   switch (error.code) {
     case 'render-feature-registration-conflict':
     case 'render-feature-stage-failed':
@@ -567,55 +641,38 @@ function featureErrorForSlot(slot: FeatureSlot, error: RenderError): RenderError
     case 'render-feature-preparation-failed':
     case 'render-feature-prepared-state-mismatch':
     case 'render-feature-draw-recording-failed':
-      return error.detail.featureIdentity === slot.feature.identity
-        ? error
-        : new RenderFeatureStageFailedError(
-            slot.feature.identity,
-            slot.order,
-            'plan',
-            'next-frame',
-            error,
-          );
+      return true;
     default:
-      return new RenderFeatureStageFailedError(
+      return false;
+  }
+}
+
+function featureErrorForSlot(slot: FeatureSlot, error: RenderError): RenderError {
+  return isSlotFeatureError(error) && error.detail.featureIdentity === slot.feature.identity
+    ? error
+    : new RenderFeatureStageFailedError(
         slot.feature.identity,
         slot.order,
         'plan',
         'next-frame',
         error,
       );
-  }
 }
 
 function errorDescriptor(error: RenderError): RenderFeatureErrorDescriptor {
-  switch (error.code) {
-    case 'render-feature-registration-conflict':
-    case 'render-feature-stage-failed':
-    case 'render-feature-capability-missing':
-    case 'render-feature-pass-order-conflict':
-    case 'render-feature-preparation-failed':
-    case 'render-feature-prepared-state-mismatch':
-    case 'render-feature-draw-recording-failed':
-      return {
-        code: error.code,
-        expected: error.expected,
-        hint: error.hint,
-        detail: { ...error.detail },
-      } as RenderFeatureErrorDescriptor;
-    default:
-      return {
-        code: 'render-feature-stage-failed',
-        expected: error.expected,
-        hint: error.hint,
-        detail: {
-          featureIdentity: 'unknown',
-          order: -1,
-          stage: 'plan',
-          recovery: 'next-frame',
-          cause: error,
-        },
-      };
-  }
+  if (isSlotFeatureError(error)) return freezeError(error);
+  return Object.freeze({
+    code: 'render-feature-stage-failed',
+    expected: error.expected,
+    hint: error.hint,
+    detail: Object.freeze({
+      featureIdentity: 'unknown',
+      order: -1,
+      stage: 'plan',
+      recovery: 'next-frame',
+      cause: error,
+    } as const),
+  });
 }
 
 function recordFailure(
@@ -697,131 +754,10 @@ type ResourceOfKind<Kind extends RenderFeatureResourceDeclaration['kind']> = Ext
   { readonly kind: Kind }
 >;
 
-function preparePlanResources(
-  slot: FeatureSlot,
-  plan: RenderFeatureWorkPlan,
-  transaction: PreparedGraphicsTransaction,
-  gpu: RenderFeatureGpuPrepareSession | undefined,
-  targetsForResource: (name: string) => readonly RenderFeatureTargetHandle[],
-  sceneResources: RenderFeatureFrameInput['sceneResources'],
-  native?: {
-    readonly keys: ReadonlyMap<string, string>;
-    readonly shared?: PreparedPlanResources;
-    readonly admission?: PreparedPlanResources;
-  },
-): Result<PreparedPlanResources, RenderError> {
-  if (plan.resources.length === 0 && native?.admission === undefined)
-    return ok(native?.shared ?? EMPTY_PREPARED_RESOURCES);
-  const graphics = createPreparedGraphicsPrepare(
-    transaction,
-    native === undefined ? undefined : true,
-  );
-  const maps = createPreparedResourceMaps(
-    native?.admission ?? native?.shared,
-    native?.admission === undefined ? undefined : native.shared,
-    native?.admission !== undefined,
-  );
-  const ownerName = (name: string): string => native?.keys.get(name) ?? name;
-  const buckets = bucketResourcesByKind(plan.resources);
-  const byKind = <Kind extends RenderFeatureResourceDeclaration['kind']>(
-    kind: Kind,
-  ): readonly ResourceOfKind<Kind>[] =>
-    (buckets.get(kind) ?? NO_RESOURCES) as readonly ResourceOfKind<Kind>[];
-
-  if (gpu === undefined && planRequiresGpuSession(plan)) return err(planFailure(slot));
-  // Lanes run in dependency order: bindings and geometry read the programs,
-  // buffers and prepared resources admitted by earlier lanes.
-  let failure = prepareComputePrograms(slot, byKind('compute-program'), gpu, ownerName, maps);
-  if (failure !== undefined) return err(failure);
-  failure = prepareGraphicsPrograms(byKind('graphics-program'), graphics, ownerName, maps);
-  if (failure !== undefined) return err(failure);
-  failure = prepareBuffers(slot, byKind('buffer'), gpu, ownerName, maps);
-  if (failure !== undefined) return err(failure);
-  const prepareTextures = (): Result<void, RenderError> => {
-    for (const resource of byKind('texture')) {
-      const prepared = gpu?.prepareOwnedTexture(ownerName(resource.name), resource);
-      if (prepared === undefined) return err(planFailure(slot));
-      if (!prepared.ok) return prepared;
-      maps.preparedGpuResources.set(resource.name, {
-        kind: 'texture-view',
-        reference: prepared.value,
-      });
-    }
-    for (const resource of byKind('sampler')) {
-      const prepared = gpu?.prepareOwnedSampler(ownerName(resource.name), resource.descriptor);
-      if (prepared === undefined) return err(planFailure(slot));
-      if (!prepared.ok) return prepared;
-      maps.preparedGpuResources.set(resource.name, { kind: 'sampler', reference: prepared.value });
-    }
-    for (const resource of byKind('feature-texture-reference')) {
-      const prepared = gpu?.prepareFeatureTextureReference(
-        ownerName(resource.name),
-        resource.source,
-      );
-      if (!prepared) return err(planFailure(slot));
-      if (!prepared.ok) return prepared;
-      maps.preparedGpuResources.set(resource.name, {
-        kind: 'texture-view',
-        reference: prepared.value,
-      });
-    }
-    for (const resource of byKind('texture-alias')) {
-      const source = maps.preparedGpuResources.get(resource.resource);
-      if (!gpu || source?.kind !== 'texture-view') return err(planFailure(slot));
-      const prepared = gpu.prepareTextureAlias(ownerName(resource.name), source.reference);
-      if (!prepared.ok) return prepared;
-      maps.preparedGpuResources.set(resource.name, {
-        kind: 'texture-view',
-        reference: prepared.value,
-      });
-    }
-    return ok(undefined);
-  };
-  const texturesReady = prepareTextures();
-  if (!texturesReady.ok) return texturesReady;
-  failure = preparePreparedGpuResources(
-    slot,
-    byKind('prepared-gpu-resource'),
-    gpu,
-    ownerName,
-    targetsForResource,
-    maps,
-  );
-  if (failure !== undefined) return err(failure);
-  failure = prepareSceneResources(slot, plan.resources, gpu, sceneResources, ownerName, maps);
-  if (failure !== undefined) return err(failure);
-  failure = prepareComputeBindings(
-    slot,
-    byKind('compute-bindings'),
-    gpu,
-    ownerName,
-    native === undefined,
-    maps,
-  );
-  if (failure !== undefined) return err(failure);
-  failure = prepareGraphicsBindings(
-    slot,
-    byKind('graphics-bindings'),
-    graphics,
-    ownerName,
-    targetsForResource,
-    maps,
-  );
-  if (failure !== undefined) return err(failure);
-  failure = prepareVertexData(slot, byKind('vertex-data'), graphics, ownerName, maps);
-  if (failure !== undefined) return err(failure);
-  failure = prepareIndexData(slot, byKind('index-data'), graphics, ownerName, maps);
-  if (failure !== undefined) return err(failure);
-  return ok({
-    computePrograms: maps.computePrograms,
-    graphicsPrograms: maps.graphicsPrograms,
-    buffers: maps.buffers,
-    preparedGpuResources: maps.preparedGpuResources,
-    computeBindings: maps.computeBindings,
-    graphicsBindings: maps.graphicsBindings,
-    vertexData: maps.vertexData,
-    indexData: maps.indexData,
-  });
+interface NativePlanResourceScope {
+  readonly keys: ReadonlyMap<string, string>;
+  readonly shared?: PreparedPlanResources;
+  readonly admission?: NativePreparedResources;
 }
 
 function bucketResourcesByKind(
@@ -829,8 +765,10 @@ function bucketResourcesByKind(
 ): Map<string, RenderFeatureResourceDeclaration[]> {
   const buckets = new Map<string, RenderFeatureResourceDeclaration[]>();
   for (const resource of resources) {
-    const bucket = buckets.get(resource.kind);
-    if (bucket === undefined) buckets.set(resource.kind, [resource]);
+    if (resource.kind === 'graph-texture' || resource.kind === 'fullscreen-program') continue;
+    const kind = isRenderFeatureSceneResource(resource) ? 'scene' : resource.kind;
+    const bucket = buckets.get(kind);
+    if (bucket === undefined) buckets.set(kind, [resource]);
     else bucket.push(resource);
   }
   return buckets;
@@ -855,15 +793,15 @@ const NO_WORK_TARGET_ROSTERS: FeatureWorkTargetRosters = {
   byResource: new Map(),
 };
 
-function graphTextureTargets(
+function workTargetRoster(
   identity: string,
   row: FeatureWorkResources,
-): readonly {
-  readonly alias: RenderFeatureTargetHandle;
-  readonly canonical: RenderFeatureTargetHandle;
-}[] {
-  return row.closure.resources.flatMap((resource) => {
-    if (resource.kind !== 'graph-texture') return [];
+  view: RenderFeatureFrameInput | undefined,
+): FeatureWorkTargetRoster {
+  let projected: RenderFeatureTargetHandle[] | undefined;
+  let prepared: RenderFeatureTargetHandle[] | undefined;
+  for (const resource of row.closure.resources) {
+    if (resource.kind !== 'graph-texture') continue;
     const canonicalName = row.keys.get(resource.name);
     if (canonicalName === undefined) throw new Error('Missing graph texture resource route');
     const ownerScope = row.resourceScopes.get(resource.name);
@@ -875,359 +813,364 @@ function graphTextureTargets(
       sampleCount: (resource.descriptor.sampleCount ?? 1) as 1 | 4,
       allocationKey: resource.allocationKey,
       ...(resource.materialSource === undefined ? {} : { materialSource: resource.materialSource }),
+      ...(resource.retainWhileUnused ? { retainWhileUnused: true as const } : {}),
       allocationScope: featureResourceAllocationScope(identity, ownerScope),
       descriptor: resource.descriptor,
       ...(resource.view === undefined ? {} : { view: resource.view }),
     };
-    return [
-      {
-        alias: createRenderFeatureGraphTextureTarget({ ...input, name: resource.name }),
-        canonical: createRenderFeatureGraphTextureTarget({ ...input, name: canonicalName }),
-      },
-    ];
-  });
-}
-
-/** Does any declaration need the GPU work session rather than graphics preparation alone? */
-function planRequiresGpuSession(plan: RenderFeatureWorkPlan): boolean {
-  return plan.resources.some(
-    (resource) =>
-      isRenderFeatureSceneResource(resource) ||
-      [
-        'compute-program',
-        'buffer',
-        'texture',
-        'texture-alias',
-        'sampler',
-        'prepared-gpu-resource',
-        'compute-bindings',
-      ].includes(resource.kind),
-  );
-}
-
-function prepareComputePrograms(
-  slot: FeatureSlot,
-  resources: readonly ResourceOfKind<'compute-program'>[],
-  gpu: RenderFeatureGpuPrepareSession | undefined,
-  ownerName: (name: string) => string,
-  maps: PreparedResourceMaps,
-): RenderError | undefined {
-  let pending: RenderError | undefined;
-  for (const resource of resources) {
-    const prepared = gpu?.prepareProgram(
-      ownerName(resource.name),
-      resource.program,
-      resource.preparePipelines,
-    );
-    if (prepared === undefined) return planFailure(slot);
-    if (!prepared.ok) {
-      if (!isRetryableGpuPreparationFailure(prepared.error)) return prepared.error;
-      // Compute recipes are independent. Queue later recipes before withholding
-      // this plan from the lanes that need all of its programs.
-      pending ??= prepared.error;
-      continue;
-    }
-    maps.computePrograms.set(resource.name, prepared.value);
+    const alias = createRenderFeatureGraphTextureTarget({ ...input, name: resource.name });
+    const canonical = createRenderFeatureGraphTextureTarget({ ...input, name: canonicalName });
+    projected ??= [];
+    prepared ??= [];
+    projected.push(alias);
+    prepared.push(alias, canonical);
   }
-  return pending;
-}
-
-function prepareGraphicsPrograms(
-  resources: readonly ResourceOfKind<'graphics-program'>[],
-  graphics: RenderFeatureGraphicsPrepare,
-  ownerName: (name: string) => string,
-  maps: PreparedResourceMaps,
-): RenderError | undefined {
-  for (const resource of resources) {
-    const prepared = graphics.preparePipeline(ownerName(resource.name), resource.program);
-    if (!prepared.ok) return prepared.error;
-    maps.graphicsPrograms.set(resource.name, prepared.value);
-  }
-  return undefined;
-}
-
-function prepareBuffers(
-  slot: FeatureSlot,
-  resources: readonly ResourceOfKind<'buffer'>[],
-  gpu: RenderFeatureGpuPrepareSession | undefined,
-  ownerName: (name: string) => string,
-  maps: PreparedResourceMaps,
-): RenderError | undefined {
-  for (const resource of resources) {
-    // The declaration is the descriptor: size, usage, data and uploads are read
-    // in place, so a steady plan allocates no per-buffer descriptor.
-    const prepared = gpu?.prepareBuffer(ownerName(resource.name), resource);
-    if (prepared === undefined) return planFailure(slot);
-    if (!prepared.ok) return prepared.error;
-    maps.buffers.set(resource.name, prepared.value);
-  }
-  return undefined;
-}
-
-function preparePreparedGpuResources(
-  slot: FeatureSlot,
-  resources: readonly ResourceOfKind<'prepared-gpu-resource'>[],
-  gpu: RenderFeatureGpuPrepareSession | undefined,
-  ownerName: (name: string) => string,
-  targetsForResource: (name: string) => readonly RenderFeatureTargetHandle[],
-  maps: PreparedResourceMaps,
-): RenderError | undefined {
-  for (const resource of resources) {
-    if (gpu === undefined) return planFailure(slot);
-    if (resource.resource.kind === 'buffer') {
-      const prepared = gpu.prepareBufferResource(
-        ownerName(resource.name),
-        resource.resource.value as Buffer,
-        {
-          size: resource.resource.size,
-          usage: resource.resource.usage ?? ['uniform'],
-        },
-      );
-      if (!prepared.ok) return prepared.error;
-      maps.preparedGpuResources.set(resource.name, { kind: 'buffer', reference: prepared.value });
-      continue;
-    }
-    if (resource.resource.kind === 'texture-view') {
-      const failure = preparePreparedTextureView(
-        slot,
-        resource,
-        resource.resource.value as TextureView | undefined,
-        gpu,
-        ownerName(resource.name),
-        targetsForResource,
-        maps,
-      );
-      if (failure !== undefined) return failure;
-      continue;
-    }
-    const prepared = gpu.prepareSampler(
-      ownerName(resource.name),
-      resource.resource.value as Sampler,
-    );
-    if (!prepared.ok) return prepared.error;
-    maps.preparedGpuResources.set(resource.name, { kind: 'sampler', reference: prepared.value });
-  }
-  return undefined;
-}
-
-/** Resolve a prepared texture view's optional logical target, then admit the view. */
-function preparePreparedTextureView(
-  slot: FeatureSlot,
-  resource: ResourceOfKind<'prepared-gpu-resource'>,
-  view: TextureView | undefined,
-  gpu: RenderFeatureGpuPrepareSession,
-  owner: string,
-  targetsForResource: (name: string) => readonly RenderFeatureTargetHandle[],
-  maps: PreparedResourceMaps,
-): RenderError | undefined {
-  const logical =
-    resource.logicalTarget === undefined
-      ? undefined
-      : typeof resource.logicalTarget === 'object' &&
-          resource.logicalTarget.kind === 'feature-texture'
-        ? resource.logicalTarget
-        : targetHandle(resource.logicalTarget, targetsForResource(owner));
-  if (
-    resource.logicalTarget !== undefined &&
-    (logical === undefined ||
-      (typeof logical !== 'string' &&
-        !isRenderFeatureTargetHandle(logical) &&
-        logical.kind !== 'feature-texture' &&
-        !isSceneDataTarget(logical)))
-  ) {
-    return planFailure(slot);
-  }
-  const prepared = gpu.prepareTextureView(
-    owner,
-    view,
-    logical === undefined ? undefined : logical,
-    resource.acquireResidencyLease,
-  );
-  if (!prepared.ok) return prepared.error;
-  maps.preparedGpuResources.set(resource.name, {
-    kind: 'texture-view',
-    reference: prepared.value,
-  });
-  return undefined;
-}
-
-function prepareSceneResources(
-  slot: FeatureSlot,
-  resources: readonly RenderFeatureResourceDeclaration[],
-  gpu: RenderFeatureGpuPrepareSession | undefined,
-  sceneResources: RenderFeatureFrameInput['sceneResources'],
-  ownerName: (name: string) => string,
-  maps: PreparedResourceMaps,
-): RenderError | undefined {
-  for (const resource of resources) {
-    if (!isRenderFeatureSceneResource(resource)) continue;
-    if (gpu === undefined || sceneResources === undefined) return planFailure(slot);
-    const scene = sceneResources.prepare(slot.feature.identity, resource);
-    if ('buffer' in scene) {
-      const prepared = gpu.prepareBufferResource(ownerName(resource.name), scene.buffer, {
-        size: scene.size,
-        usage: ['storage'],
-      });
-      if (!prepared.ok) return prepared.error;
-      maps.preparedGpuResources.set(resource.name, { kind: 'buffer', reference: prepared.value });
-      continue;
-    }
-    const prepared = gpu.prepareTextureView(ownerName(resource.name), scene.view, scene.target);
-    if (!prepared.ok) return prepared.error;
-    maps.preparedGpuResources.set(resource.name, {
-      kind: 'texture-view',
-      reference: prepared.value,
-    });
-  }
-  return undefined;
-}
-
-function prepareComputeBindings(
-  slot: FeatureSlot,
-  resources: readonly ResourceOfKind<'compute-bindings'>[],
-  gpu: RenderFeatureGpuPrepareSession | undefined,
-  ownerName: (name: string) => string,
-  resolveEntries: boolean,
-  maps: PreparedResourceMaps,
-): RenderError | undefined {
-  const namedBindingResources = resolveEntries
-    ? undefined
-    : { buffers: maps.buffers, resources: maps.preparedGpuResources };
-  for (const resource of resources) {
-    const program = maps.computePrograms.get(resource.program);
-    if (namedBindingResources !== undefined) {
-      if (program === undefined || gpu === undefined) return planFailure(slot);
-      const prepared = gpu.prepareNamedBindings(
-        ownerName(resource.name),
-        {
-          program,
-          entries: resource.entries,
-        },
-        namedBindingResources,
-      );
-      if (!prepared.ok) return prepared.error;
-      maps.computeBindings.set(resource.name, prepared.value);
-      continue;
-    }
-    const entries = resource.entries.map((entry) => resolveComputeBindingEntry(entry, maps));
-    if (program === undefined || entries.some((entry) => entry === undefined)) {
-      return planFailure(slot);
-    }
-    const prepared = gpu?.prepareBindings(ownerName(resource.name), {
-      program,
-      entries: entries as NonNullable<(typeof entries)[number]>[],
-    });
-    if (prepared === undefined) return planFailure(slot);
-    if (!prepared.ok) return prepared.error;
-    maps.computeBindings.set(resource.name, prepared.value);
-  }
-  return undefined;
-}
-
-/** Bind an entry to a declared buffer first, else to a prepared GPU resource. */
-function resolveComputeBindingEntry(
-  entry: ResourceOfKind<'compute-bindings'>['entries'][number],
-  maps: PreparedResourceMaps,
-) {
-  const buffer = maps.buffers.get(entry.resource);
-  const range = {
-    ...(entry.offset === undefined ? {} : { offset: entry.offset }),
-    ...(entry.size === undefined ? {} : { size: entry.size }),
+  return {
+    projected: captureFeatureTargets(view?.targets, projected),
+    prepared: captureFeatureTargets(view?.targets, prepared),
   };
-  if (buffer !== undefined) return { binding: entry.binding, buffer, ...range } as const;
-  const prepared = maps.preparedGpuResources.get(entry.resource);
-  return prepared === undefined
-    ? undefined
-    : ({ binding: entry.binding, resource: prepared, ...range } as const);
 }
 
-function prepareGraphicsBindings(
-  slot: FeatureSlot,
-  resources: readonly ResourceOfKind<'graphics-bindings'>[],
-  graphics: RenderFeatureGraphicsPrepare,
-  ownerName: (name: string) => string,
-  targetsForResource: (name: string) => readonly RenderFeatureTargetHandle[],
-  maps: PreparedResourceMaps,
-): RenderError | undefined {
-  for (const resource of resources) {
-    const program = maps.graphicsPrograms.get(resource.program);
-    if (program === undefined) return planFailure(slot);
-    // Values pass through unchanged unless logical targets must be bound;
-    // a producer's stable values object then stays provable by identity.
-    let values: Readonly<Record<string, unknown>> = resource.values;
-    if (resource.logicalTargets !== undefined) {
-      const bound: Record<string, unknown> = { ...resource.values };
-      for (const [key, targetName] of Object.entries(resource.logicalTargets)) {
-        const target = targetHandle(targetName, targetsForResource(ownerName(resource.name)));
-        if (target === undefined || typeof target === 'string') return planFailure(slot);
-        bound[key] = target;
-      }
-      values = bound;
+const GPU_SESSION_BUCKETS = [
+  'scene',
+  'compute-program',
+  'buffer',
+  'texture',
+  'texture-alias',
+  'sampler',
+  'prepared-gpu-resource',
+  'compute-bindings',
+] as const;
+
+class PlanResourcePreparation {
+  private readonly maps: PreparedResourceMaps;
+  constructor(
+    private readonly slot: FeatureSlot,
+    private readonly transaction: PreparedGraphicsTransaction,
+    private readonly gpu: RenderFeatureGpuPrepareSession | undefined,
+    private readonly targetsForResource: (name: string) => readonly RenderFeatureTargetHandle[],
+    private readonly sceneResources: RenderFeatureFrameInput['sceneResources'],
+    private readonly native?: NativePlanResourceScope,
+  ) {
+    this.maps = createPreparedResourceMaps(
+      native?.admission ?? native?.shared,
+      native?.admission === undefined ? undefined : native.shared,
+      native?.admission !== undefined,
+    );
+  }
+
+  private owner(name: string) {
+    return this.native?.keys.get(name) ?? name;
+  }
+
+  private get deviceResources() {
+    if (this.gpu === undefined) throw planFailure(this.slot);
+    return this.gpu;
+  }
+
+  private graphics<K extends PreparedGraphicsKind>(
+    kind: K,
+    name: string,
+    descriptor: PreparedGraphicsRequestByKind[K],
+  ) {
+    return this.transaction
+      .prepare(kind, this.owner(name), descriptor, this.native === undefined ? undefined : true)
+      .unwrap();
+  }
+
+  prepare(resources: readonly RenderFeatureResourceDeclaration[]): PreparedPlanResources {
+    const buckets = bucketResourcesByKind(resources);
+    const byKind = <Kind extends RenderFeatureResourceDeclaration['kind']>(
+      kind: Kind,
+    ): readonly ResourceOfKind<Kind>[] =>
+      (buckets.get(kind) ?? NO_RESOURCES) as readonly ResourceOfKind<Kind>[];
+    if (this.gpu === undefined && GPU_SESSION_BUCKETS.some((kind) => buckets.has(kind)))
+      throw planFailure(this.slot);
+    // Programs and physical resources must be admitted before dependent bindings and geometry.
+    this.prepareComputePrograms(byKind('compute-program'));
+    for (const r of byKind('graphics-program'))
+      this.maps.graphicsPrograms.set(r.name, this.graphics('pipeline', r.name, r.program));
+    for (const r of byKind('buffer'))
+      this.maps.buffers.set(
+        r.name,
+        this.deviceResources.prepareBuffer(this.owner(r.name), r).unwrap(),
+      );
+    const setPrepared = (
+      name: string,
+      entry: Parameters<typeof this.maps.preparedGpuResources.set>[1],
+    ) => this.maps.preparedGpuResources.set(name, entry);
+    for (const r of byKind('texture'))
+      setPrepared(r.name, {
+        kind: 'texture-view',
+        reference: this.deviceResources.prepareOwnedTexture(this.owner(r.name), r).unwrap(),
+      });
+    for (const r of byKind('sampler'))
+      setPrepared(r.name, {
+        kind: 'sampler',
+        reference: this.deviceResources
+          .prepareOwnedSampler(this.owner(r.name), r.descriptor)
+          .unwrap(),
+      });
+    for (const r of byKind('feature-texture-reference'))
+      setPrepared(r.name, {
+        kind: 'texture-view',
+        reference: this.deviceResources
+          .prepareFeatureTextureReference(this.owner(r.name), r.source)
+          .unwrap(),
+      });
+    for (const r of byKind('texture-alias')) {
+      const source = this.maps.preparedGpuResources.get(r.resource);
+      if (source?.kind !== 'texture-view') throw planFailure(this.slot);
+      setPrepared(r.name, {
+        kind: 'texture-view',
+        reference: this.deviceResources
+          .prepareTextureAlias(this.owner(r.name), source.reference)
+          .unwrap(),
+      });
     }
-    const prepared = graphics.prepareBindings(ownerName(resource.name), {
-      pipeline: program,
-      values,
+    this.preparePreparedGpuResources(byKind('prepared-gpu-resource'));
+    this.prepareSceneResources(
+      (buckets.get('scene') ?? NO_RESOURCES) as readonly RenderFeatureSceneResource[],
+    );
+    this.prepareComputeBindings(byKind('compute-bindings'));
+    this.prepareGraphicsBindings(byKind('graphics-bindings'));
+    for (const r of byKind('vertex-data'))
+      this.maps.vertexData.set(
+        r.name,
+        this.graphics(
+          'vertex-data',
+          r.name,
+          r.buffer === undefined
+            ? { layout: r.layout, data: r.data }
+            : this.bufferDescriptor({ layout: r.layout }, r),
+        ),
+      );
+    for (const r of byKind('index-data'))
+      this.maps.indexData.set(
+        r.name,
+        this.graphics(
+          'index-data',
+          r.name,
+          r.buffer === undefined
+            ? { format: r.format, data: r.data }
+            : this.bufferDescriptor({ format: r.format }, r),
+        ),
+      );
+    return this.maps;
+  }
+
+  /** Extend the fresh stream descriptor with its resolved physical buffer range. */
+  private bufferDescriptor<
+    T extends { readonly layout: string } | { readonly format: 'uint16' | 'uint32' },
+  >(
+    identity: T,
+    range: { readonly buffer: string; readonly offset?: number; readonly size?: number },
+  ) {
+    const buffer = this.maps.buffers.get(range.buffer);
+    if (buffer === undefined) throw planFailure(this.slot);
+    const descriptor = identity as T & { buffer: typeof buffer; offset?: number; size?: number };
+    descriptor.buffer = buffer;
+    if (range.offset !== undefined) descriptor.offset = range.offset;
+    if (range.size !== undefined) descriptor.size = range.size;
+    return descriptor;
+  }
+
+  private prepareComputePrograms(resources: readonly ResourceOfKind<'compute-program'>[]): void {
+    let pending: RenderError | undefined;
+    for (const resource of resources) {
+      const prepared = this.deviceResources.prepareProgram(
+        this.owner(resource.name),
+        resource.program,
+        resource.preparePipelines,
+      );
+      if (!prepared.ok) {
+        if (!isRetryableGpuPreparationFailure(prepared.error)) throw prepared.error;
+        // Compute recipes are independent. Queue later recipes before withholding
+        // this plan from the lanes that need all of its programs.
+        pending ??= prepared.error;
+        continue;
+      }
+      this.maps.computePrograms.set(resource.name, prepared.value);
+    }
+    if (pending !== undefined) throw pending;
+  }
+
+  private admitPreparedBuffer(
+    name: string,
+    buffer: Buffer,
+    size: number,
+    usage: Parameters<RenderFeatureGpuPrepareSession['prepareBufferResource']>[2]['usage'],
+  ): void {
+    const prepared = this.deviceResources.prepareBufferResource(this.owner(name), buffer, {
+      size,
+      usage,
     });
-    if (!prepared.ok) return prepared.error;
-    maps.graphicsBindings.set(resource.name, prepared.value);
+    this.maps.preparedGpuResources.set(name, { kind: 'buffer', reference: prepared.unwrap() });
   }
-  return undefined;
+
+  private preparePreparedGpuResources(
+    resources: readonly ResourceOfKind<'prepared-gpu-resource'>[],
+  ): void {
+    for (const resource of resources) {
+      if (resource.resource.kind === 'buffer') {
+        this.admitPreparedBuffer(
+          resource.name,
+          resource.resource.value as Buffer,
+          resource.resource.size,
+          resource.resource.usage ?? ['uniform'],
+        );
+        continue;
+      }
+      if (resource.resource.kind === 'texture-view') {
+        this.maps.preparedGpuResources.set(resource.name, {
+          kind: 'texture-view',
+          reference: this.preparedTextureView(resource),
+        });
+        continue;
+      }
+      const prepared = this.deviceResources.prepareSampler(
+        this.owner(resource.name),
+        resource.resource.value as Sampler,
+      );
+      this.maps.preparedGpuResources.set(resource.name, {
+        kind: 'sampler',
+        reference: prepared.unwrap(),
+      });
+    }
+  }
+
+  private prepareSceneResources(resources: readonly RenderFeatureSceneResource[]): void {
+    for (const resource of resources) {
+      if (this.sceneResources === undefined) throw planFailure(this.slot);
+      const scene = this.sceneResources.prepare(this.slot.feature.identity, resource);
+      if ('buffer' in scene) {
+        this.admitPreparedBuffer(resource.name, scene.buffer, scene.size, ['storage']);
+        continue;
+      }
+      const prepared = this.deviceResources.prepareTextureView(
+        this.owner(resource.name),
+        scene.view,
+        scene.target,
+      );
+      this.maps.preparedGpuResources.set(resource.name, {
+        kind: 'texture-view',
+        reference: prepared.unwrap(),
+      });
+    }
+  }
+
+  private prepareComputeBindings(resources: readonly ResourceOfKind<'compute-bindings'>[]): void {
+    const namedBindingResources =
+      this.native === undefined
+        ? undefined
+        : { buffers: this.maps.buffers, resources: this.maps.preparedGpuResources };
+    for (const resource of resources) {
+      const program = this.maps.computePrograms.get(resource.program);
+      if (namedBindingResources !== undefined) {
+        if (program === undefined) throw planFailure(this.slot);
+        const prepared = this.deviceResources.prepareNamedBindings(
+          this.owner(resource.name),
+          {
+            program,
+            entries: resource.entries,
+          },
+          namedBindingResources,
+        );
+        this.maps.computeBindings.set(resource.name, prepared.unwrap());
+        continue;
+      }
+      const entries = resource.entries.map((entry) => this.resolveComputeBindingEntry(entry));
+      if (program === undefined || entries.some((entry) => entry === undefined)) {
+        throw planFailure(this.slot);
+      }
+      const prepared = this.deviceResources.prepareBindings(this.owner(resource.name), {
+        program,
+        entries: entries as NonNullable<(typeof entries)[number]>[],
+      });
+      this.maps.computeBindings.set(resource.name, prepared.unwrap());
+    }
+  }
+
+  private prepareGraphicsBindings(resources: readonly ResourceOfKind<'graphics-bindings'>[]): void {
+    for (const resource of resources) {
+      const program = this.maps.graphicsPrograms.get(resource.program);
+      if (program === undefined) throw planFailure(this.slot);
+      // Values pass through unchanged unless logical targets must be bound;
+      // a producer's stable values object then stays provable by identity.
+      let values: Readonly<Record<string, unknown>> = resource.values;
+      if (resource.logicalTargets !== undefined) {
+        const bound: Record<string, unknown> = { ...resource.values };
+        for (const [key, targetName] of Object.entries(resource.logicalTargets)) {
+          const target = targetHandle(
+            targetName,
+            this.targetsForResource(this.owner(resource.name)),
+          );
+          if (target === undefined || typeof target === 'string') throw planFailure(this.slot);
+          bound[key] = target;
+        }
+        values = bound;
+      }
+      this.maps.graphicsBindings.set(
+        resource.name,
+        this.graphics('bindings', resource.name, { pipeline: program, values }),
+      );
+    }
+  }
+
+  private preparedTextureView(resource: ResourceOfKind<'prepared-gpu-resource'>) {
+    const owner = this.owner(resource.name);
+    const logical =
+      resource.logicalTarget === undefined
+        ? undefined
+        : typeof resource.logicalTarget === 'object' &&
+            resource.logicalTarget.kind === 'feature-texture'
+          ? resource.logicalTarget
+          : targetHandle(resource.logicalTarget, this.targetsForResource(owner));
+    if (
+      resource.logicalTarget !== undefined &&
+      (logical === undefined ||
+        (typeof logical !== 'string' &&
+          !isRenderFeatureTargetHandle(logical) &&
+          logical.kind !== 'feature-texture' &&
+          !isSceneDataTarget(logical)))
+    ) {
+      throw planFailure(this.slot);
+    }
+    return this.deviceResources
+      .prepareTextureView(
+        owner,
+        resource.resource.value as TextureView | undefined,
+        logical,
+        resource.acquireResidencyLease,
+      )
+      .unwrap();
+  }
+
+  private resolveComputeBindingEntry(entry: ResourceOfKind<'compute-bindings'>['entries'][number]) {
+    const buffer = this.maps.buffers.get(entry.resource);
+    const range = {
+      ...(entry.offset === undefined ? {} : { offset: entry.offset }),
+      ...(entry.size === undefined ? {} : { size: entry.size }),
+    };
+    if (buffer !== undefined) return { binding: entry.binding, buffer, ...range } as const;
+    const prepared = this.maps.preparedGpuResources.get(entry.resource);
+    return prepared === undefined
+      ? undefined
+      : ({ binding: entry.binding, resource: prepared, ...range } as const);
+  }
 }
 
-function prepareVertexData(
+function executionPassHeader(
   slot: FeatureSlot,
-  resources: readonly ResourceOfKind<'vertex-data'>[],
-  graphics: RenderFeatureGraphicsPrepare,
-  ownerName: (name: string) => string,
-  maps: PreparedResourceMaps,
-): RenderError | undefined {
-  for (const resource of resources) {
-    const descriptor =
-      resource.buffer === undefined
-        ? { layout: resource.layout, data: resource.data }
-        : {
-            layout: resource.layout,
-            buffer: maps.buffers.get(resource.buffer),
-            ...(resource.offset === undefined ? {} : { offset: resource.offset }),
-            ...(resource.size === undefined ? {} : { size: resource.size }),
-          };
-    if ('buffer' in descriptor && descriptor.buffer === undefined) return planFailure(slot);
-    const prepared = graphics.prepareVertexData(
-      ownerName(resource.name),
-      descriptor as import('./prepared-graphics').RenderFeatureVertexDataDescriptor,
-    );
-    if (!prepared.ok) return prepared.error;
-    maps.vertexData.set(resource.name, prepared.value);
-  }
-  return undefined;
-}
-
-function prepareIndexData(
-  slot: FeatureSlot,
-  resources: readonly ResourceOfKind<'index-data'>[],
-  graphics: RenderFeatureGraphicsPrepare,
-  ownerName: (name: string) => string,
-  maps: PreparedResourceMaps,
-): RenderError | undefined {
-  for (const resource of resources) {
-    const descriptor =
-      resource.buffer === undefined
-        ? { format: resource.format, data: resource.data }
-        : {
-            format: resource.format,
-            buffer: maps.buffers.get(resource.buffer),
-            ...(resource.offset === undefined ? {} : { offset: resource.offset }),
-            ...(resource.size === undefined ? {} : { size: resource.size }),
-          };
-    if ('buffer' in descriptor && descriptor.buffer === undefined) return planFailure(slot);
-    const prepared = graphics.prepareIndexData(
-      ownerName(resource.name),
-      descriptor as import('./prepared-graphics').RenderFeatureIndexDataDescriptor,
-    );
-    if (!prepared.ok) return prepared.error;
-    maps.indexData.set(resource.name, prepared.value);
-  }
-  return undefined;
+  pass: Pick<RenderFeatureWorkPlan['passes'][number], 'enabled' | 'temporal' | 'name'>,
+) {
+  return {
+    enabled: pass.enabled,
+    temporal: pass.temporal,
+    featureIdentity: slot.feature.identity,
+    order: slot.order,
+    name: pass.name,
+  };
 }
 
 function projectPlanCopyPass(
@@ -1269,11 +1212,7 @@ function projectPlanCopyPass(
     });
   }
   return ok({
-    enabled: pass.enabled,
-    temporal: pass.temporal,
-    featureIdentity: slot.feature.identity,
-    order: slot.order,
-    name: pass.name,
+    ...executionPassHeader(slot, pass),
     resolvedGpuCopies: copies,
     ...(pass.textureReadbacks === undefined
       ? {}
@@ -1284,6 +1223,97 @@ function projectPlanCopyPass(
           })),
         }),
   });
+}
+
+function isBufferPass(
+  pass: RenderFeatureWorkPlan['passes'][number],
+): pass is Extract<typeof pass, { kind: 'copy' | 'deformation-texture' }> {
+  return pass.kind === 'copy' || pass.kind === 'deformation-texture';
+}
+
+function projectBufferPass(
+  slot: FeatureSlot,
+  pass: Extract<RenderFeatureWorkPlan['passes'][number], { kind: 'copy' | 'deformation-texture' }>,
+  prepared: PreparedPlanResources,
+  gpu: RenderFeatureGpuPrepareSession | undefined,
+  targets: readonly RenderFeatureTargetHandle[],
+): Result<RenderFeaturePlanExecutionPass, RenderError> {
+  if (pass.kind === 'copy') return projectPlanCopyPass(slot, pass, prepared, gpu, targets);
+  const resolve = (name: string) => {
+    const ref = prepared.buffers.get(name);
+    return ref === undefined ? undefined : gpu?.resolveBuffer(ref);
+  };
+  const bindings = resolve(pass.bindings),
+    destination = resolve(pass.destination);
+  if (!bindings || !destination) return err(planFailure(slot));
+  return ok({
+    name: pass.name,
+    featureIdentity: slot.feature.identity,
+    order: slot.order,
+    enabled: pass.pose !== undefined,
+    deformationTexture: {
+      bindings,
+      destination,
+      vertexCount: pass.vertexCount,
+      width: pass.width,
+      height: pass.height,
+      volume: pass.volume,
+      pose: pass.pose,
+    },
+  });
+}
+
+function projectComputePass(
+  slot: FeatureSlot,
+  pass: Extract<RenderFeatureWorkPlan['passes'][number], { kind: 'compute' }>,
+  prepared: PreparedPlanResources,
+  gpu: RenderFeatureGpuPrepareSession | undefined,
+  projected: RenderFeaturePlanExecutionPass[],
+): Result<never, RenderError> | undefined {
+  const program = prepared.computePrograms.get(pass.program);
+  const bindings = prepared.computeBindings.get(pass.bindings);
+  if (program === undefined || bindings === undefined) return err(planFailure(slot));
+  let missingBindings = false;
+  const descriptor: RenderFeatureGpuComputePassDescriptor = {
+    program,
+    bindings,
+    dispatches: pass.dispatches.map((dispatch) => {
+      const name = dispatch.bindings;
+      const dispatchBindings = name === undefined ? bindings : prepared.computeBindings.get(name);
+      if (dispatchBindings === undefined) missingBindings = true;
+      return dispatch.kind === 'direct'
+        ? {
+            entryPoint: dispatch.entryPoint,
+            bindings: dispatchBindings ?? bindings,
+            workgroups: dispatch.workgroups,
+          }
+        : {
+            entryPoint: dispatch.entryPoint,
+            bindings: dispatchBindings ?? bindings,
+            indirect: {
+              buffer: prepared.buffers.get(dispatch.resource) as RenderFeatureGpuBufferRef,
+              offset: dispatch.offset,
+            },
+          };
+    }),
+  };
+  if (
+    missingBindings ||
+    descriptor.dispatches.some(
+      (dispatch) => dispatch.indirect !== undefined && dispatch.indirect.buffer === undefined,
+    )
+  ) {
+    return err(planFailure(slot));
+  }
+  const resolved = gpu?.resolveComputePass(slot.feature.identity, descriptor);
+  if (resolved === undefined) return err(planFailure(slot));
+  if (!resolved.ok) return resolved;
+  projected.push({
+    ...executionPassHeader(slot, pass),
+    gpuCompute: descriptor,
+    resolvedGpuCompute: resolved.value,
+  });
+  return undefined;
 }
 
 function projectPlanPasses(
@@ -1300,8 +1330,8 @@ function projectPlanPasses(
     descriptor: RenderFeatureGraphicsPassDescriptor,
     passName: string,
   ) => Result<PreparedGraphicsResolvedSnapshot, RenderError> | undefined,
-): Result<RenderFeaturePlanExecution, RenderError> {
-  const logical = logicalRenderFeatureTargets(targets);
+): Result<readonly RenderFeaturePlanExecutionPass[], RenderError> {
+  let logical: readonly RenderFeatureLogicalTarget[] | undefined;
   const projected: RenderFeaturePlanExecutionPass[] = [];
   // First declared color format per prepared program, indexed once per plan
   // and only when a pass target lacks its own format.
@@ -1319,81 +1349,32 @@ function projectPlanPasses(
     return programFormats.get(program);
   };
   for (const pass of plan.passes) {
-    if (pass.kind === 'copy') {
-      const copy = projectPlanCopyPass(slot, pass, prepared, gpu, targets);
-      if (!copy.ok) return copy;
-      projected.push(copy.value);
+    if (isBufferPass(pass)) {
+      const result = projectBufferPass(slot, pass, prepared, gpu, targets);
+      if (!result.ok) return result;
+      projected.push(result.value);
       continue;
     }
     if (pass.kind === 'compute') {
-      const projectComputePass = () => {
-        const program = prepared.computePrograms.get(pass.program);
-        const bindings = prepared.computeBindings.get(pass.bindings);
-        if (program === undefined || bindings === undefined) return err(planFailure(slot));
-        let missingBindings = false;
-        const descriptor: RenderFeatureGpuComputePassDescriptor = {
-          program,
-          bindings,
-          dispatches: pass.dispatches.map((dispatch) => {
-            const name = dispatch.bindings;
-            const dispatchBindings =
-              name === undefined ? bindings : prepared.computeBindings.get(name);
-            if (dispatchBindings === undefined) missingBindings = true;
-            return dispatch.kind === 'direct'
-              ? {
-                  entryPoint: dispatch.entryPoint,
-                  bindings: dispatchBindings ?? bindings,
-                  workgroups: dispatch.workgroups,
-                }
-              : {
-                  entryPoint: dispatch.entryPoint,
-                  bindings: dispatchBindings ?? bindings,
-                  indirect: {
-                    buffer: prepared.buffers.get(dispatch.resource) as RenderFeatureGpuBufferRef,
-                    offset: dispatch.offset,
-                  },
-                };
-          }),
-        };
-        if (
-          missingBindings ||
-          descriptor.dispatches.some(
-            (dispatch) => dispatch.indirect !== undefined && dispatch.indirect.buffer === undefined,
-          )
-        ) {
-          return err(planFailure(slot));
-        }
-        const resolved = gpu?.resolveComputePass(slot.feature.identity, descriptor);
-        if (resolved === undefined) return err(planFailure(slot));
-        if (!resolved.ok) return resolved;
-        projected.push({
-          enabled: pass.enabled,
-          temporal: pass.temporal,
-          featureIdentity: slot.feature.identity,
-          order: slot.order,
-          name: pass.name,
-          gpuCompute: descriptor,
-          resolvedGpuCompute: resolved.value,
-        });
-        return undefined;
-      };
-      const projectComputePassFailure = projectComputePass();
-      if (projectComputePassFailure !== undefined) return projectComputePassFailure;
+      const failure = projectComputePass(slot, pass, prepared, gpu, projected);
+      if (failure !== undefined) return failure;
       continue;
     }
-
     const draws: import('./prepared-graphics').RenderFeatureDrawRecord[] = [];
     for (const draw of pass.draws) {
       const projected = projectDraw(slot, draw, prepared);
       if (!projected.ok) return projected;
       draws.push(projected.value);
     }
+    logical ??= logicalRenderFeatureTargets(targets);
+    const attachmentTargets = logical;
     const fallbackFormat = () =>
       programFormat(prepared.graphicsPrograms.get(pass.draws[0]?.program ?? ''));
     const colors = (pass.kind === 'raster' ? pass.colorAttachments : []).map((attachment) => ({
       resource: targetHandle(attachment.target, targets),
-      format: targetFormat(attachment.target, logical, fallbackFormat),
+      format: targetFormat(attachment.target, attachmentTargets, fallbackFormat),
       loadOp: attachment.loadOp,
+      ...(attachment.clearValue === undefined ? {} : { clearValue: attachment.clearValue }),
       storeOp: attachment.storeOp,
     }));
     const depth =
@@ -1401,7 +1382,7 @@ function projectPlanPasses(
         ? undefined
         : {
             resource: targetHandle(pass.depthStencilAttachment.target, targets),
-            format: targetFormat(pass.depthStencilAttachment.target, logical, undefined),
+            format: targetFormat(pass.depthStencilAttachment.target, attachmentTargets, undefined),
             ...(pass.depthStencilAttachment.depthClearValue === undefined
               ? {}
               : { depthClearValue: pass.depthStencilAttachment.depthClearValue }),
@@ -1444,43 +1425,23 @@ function projectPlanPasses(
     const graphicsState = validateGraphics(descriptor, []);
     if (!graphicsState.ok) return graphicsState;
     const resolved = resolveGraphics?.(descriptor, pass.name);
-    if (
-      resolved !== undefined &&
-      !resolved.ok &&
-      resolved.error instanceof RenderFeaturePreparationFailedError &&
-      resolved.error.detail.reason === 'pipeline-pending'
-    ) {
-      continue;
+    if (resolved !== undefined && !resolved.ok) {
+      if (
+        resolved.error instanceof RenderFeaturePreparationFailedError &&
+        resolved.error.detail.reason === 'pipeline-pending'
+      )
+        continue;
+      return resolved;
     }
-    if (resolved !== undefined && !resolved.ok) return resolved;
     projected.push({
-      enabled: pass.enabled,
-      temporal: pass.temporal,
-      featureIdentity: slot.feature.identity,
-      order: slot.order,
-      name: pass.name,
+      ...executionPassHeader(slot, pass),
       graphics: descriptor,
       ...(pass.kind === 'shadow-caster' ? { shadowCaster: true as const } : {}),
       graphicsState: graphicsState.value,
-      ...(resolved?.ok === true ? { resolvedGraphics: resolved.value } : {}),
+      ...(resolved === undefined ? {} : { resolvedGraphics: resolved.value }),
     });
   }
-  return ok(finalizePlanExecution(slot, plan, projected));
-}
-
-function finalizePlanExecution(
-  slot: FeatureSlot,
-  plan: RenderFeatureWorkPlan,
-  passes: readonly RenderFeaturePlanExecutionPass[],
-): RenderFeaturePlanExecution {
-  const placement = plan.placement ?? slot.feature.placement;
-  return {
-    featureIdentity: slot.feature.identity,
-    order: slot.order,
-    ...(placement === undefined ? {} : { placement }),
-    ...(plan.submission === undefined ? {} : { submission: plan.submission }),
-    passes: Object.freeze(passes),
-  };
+  return ok(projected);
 }
 
 function invokeStage<T, Owner, Input>(
@@ -2049,13 +2010,7 @@ class FeatureHostImpl implements RenderFeatureHost {
   recoverPreparedGraphics(
     batches: readonly RenderFeaturePreparedResourceBatch[],
   ): Result<void, RenderError> {
-    let firstError: RenderError | undefined;
-    for (const batch of batches) {
-      if (this.preparedBatchStates.get(batch) !== 'submitted') continue;
-      const result = batch.release();
-      if (!result.ok && firstError === undefined) firstError = result.error;
-    }
-    return firstError === undefined ? ok(undefined) : err(firstError);
+    return this.retirePreparedGraphics(batches);
   }
 
   recover(input: RenderFeatureRecoverInput): Result<void, RenderError> {
@@ -2224,10 +2179,6 @@ class FeatureFrameBatchBuilder implements RenderFeatureFrameOpen {
     this.heldResourcePrefixes = inputs
       .filter((view) => !view.render)
       .map((view) => `${JSON.stringify([featureScopeKey({ view: view.identity })]).slice(0, -1)},`);
-  }
-
-  viewLogicalTargets(view: RenderFeatureFrameInput): readonly RenderFeatureLogicalTarget[] {
-    return (this.planViews[this.inputs.indexOf(view)] as (typeof this.planViews)[number]).targets;
   }
 
   readonly belongsToHeldView = (name: string): boolean => {
@@ -2425,6 +2376,7 @@ class FeatureFramePreparation {
       this.input.generation ?? 0,
       feature.shaderModuleMode,
     );
+    if (this.gpu !== undefined) advanceNativeResourceScopes(this.gpu, this.input.frameNumber);
   }
 
   run(): void {
@@ -2723,7 +2675,8 @@ class FeatureFramePreparation {
     const planned: RenderFeaturePlanView[] = [];
     const feature = this.feature;
     const generation = this.transaction.generation;
-    const scenePlacement = this.feature.placement === 'scene';
+    const scenePlacement =
+      this.feature.placement === 'scene' || this.feature.placement === 'before-medium';
     for (let index = 0; index < views.length; index++) {
       // The batch constructs plan views from these same indexed input rows.
       const input = inputs[index] as RenderFeatureFrameInput;
@@ -2751,7 +2704,8 @@ class FeatureFramePreparation {
   }
 
   private postScopeEnabled(scope: RenderFeatureWorkScope): boolean {
-    if (this.feature.placement === 'scene') return true;
+    if (this.feature.placement === 'scene' || this.feature.placement === 'before-medium')
+      return true;
     if (scope === 'frame')
       return this.batch.inputs.some(
         (view) => view.render && view.selectedCamera?.postProcessing !== false,
@@ -2762,7 +2716,11 @@ class FeatureFramePreparation {
 
   /** Drop a view's complete GPU chain while retaining its source-selection receipt. */
   private admittedPostWork(work: readonly RenderFeatureWork[]): readonly RenderFeatureWork[] {
-    if (this.feature.placement === 'scene' || work.every((row) => this.postScopeEnabled(row.scope)))
+    if (
+      this.feature.placement === 'scene' ||
+      this.feature.placement === 'before-medium' ||
+      work.every((row) => this.postScopeEnabled(row.scope))
+    )
       return work;
     return work.flatMap((row): readonly RenderFeatureWork[] =>
       this.postScopeEnabled(row.scope)
@@ -2809,18 +2767,28 @@ class FeatureFramePreparation {
     }
   }
 
-  /** A declared readiness guard cannot fail open before plan resources exist. */
-  private failSourceGuard(cause: unknown): void {
-    this.batch.markPreparationPending(this.identity, 'source-guard');
-    recordFailure(this.slot, 'plan', cause, this.batch.errors);
+  private abortPlan(includeResolvers = false): void {
     this.cleanupPreparation(
       [
         () => this.input.sceneResources?.abortFeature(this.identity),
         () => this.abortResources(),
+        ...(includeResolvers
+          ? this.resolvers.map((resolver) => () => {
+              const released = resolver.release();
+              if (!released.ok) throw released.error;
+            })
+          : []),
         () => this.abortProducerFrame(),
       ],
       'plan',
     );
+  }
+
+  /** A declared readiness guard cannot fail open before plan resources exist. */
+  private failSourceGuard(cause: unknown): void {
+    this.batch.markPreparationPending(this.identity, 'source-guard');
+    recordFailure(this.slot, 'plan', cause, this.batch.errors);
+    this.abortPlan();
     this.batch.host.setStatus(this.identity, 'failed', this.slot.latestError);
   }
 
@@ -2850,16 +2818,7 @@ class FeatureFramePreparation {
     if (this.disableForMissingCapability([], true)) return;
     this.publishInspection();
     this.batch.markSourcePreparationPending(this.identity, pending);
-    this.batch.preparationFinalizers.push(() =>
-      this.cleanupPreparation(
-        [
-          () => this.input.sceneResources?.abortFeature(this.identity),
-          () => this.abortResources(),
-          () => this.abortProducerFrame(),
-        ],
-        'plan',
-      ),
-    );
+    this.batch.preparationFinalizers.push(() => this.abortPlan());
     this.batch.host.setStatus(this.identity, 'active');
   }
 
@@ -2886,23 +2845,8 @@ class FeatureFramePreparation {
       this.batch.markPreparationPending(this.identity, stage, pendingError);
     if (error !== undefined && !retryablePreparation)
       recordFailure(this.slot, 'plan', error, this.batch.errors);
-    const abort = () =>
-      this.cleanupPreparation(
-        [
-          () => this.input.sceneResources?.abortFeature(this.identity),
-          () => this.abortResources(),
-          ...this.resolvers.map((resolver) => () => {
-            const released = resolver.release();
-            if (!released.ok) throw released.error;
-          }),
-          () => this.abortProducerFrame(),
-        ],
-        'plan',
-      );
-    // Later consumers still inspect this frame's producer inputs while preparing.
-    // Settle its complete transaction before the pending frame can reach recording.
-    if (retryablePreparation) this.batch.preparationFinalizers.push(abort);
-    else abort();
+    if (retryablePreparation) this.batch.preparationFinalizers.push(() => this.abortPlan(true));
+    else this.abortPlan(true);
     this.batch.host.setStatus(
       this.identity,
       retryablePreparation ? 'active' : 'failed',
@@ -2991,16 +2935,7 @@ class FeatureFramePreparation {
               frame: this.input.frameNumber,
               isActive: () => this.nativePlanningOpen,
               isScopeActive: (scope) => this.postScopeEnabled(scope),
-              prepare: (resources, keys, inherited) =>
-                preparePlanResources(
-                  this.slot,
-                  { resources, passes: [] },
-                  this.transaction,
-                  gpu,
-                  () => [],
-                  this.input.sceneResources,
-                  { keys, admission: inherited },
-                ),
+              planFailure: () => planFailure(this.slot),
             });
             this.nativeAdmissions ??= new Map();
             this.nativeAdmissions.set(retained.admission, retained);
@@ -3075,20 +3010,15 @@ class FeatureFramePreparation {
     if (this.disableForMissingCapability(workResources)) return;
     const prepared =
       this.nativeWork === undefined
-        ? preparePlanResources(
-            this.slot,
-            { resources: workResources.flatMap((row) => row.resources), passes: [] },
-            this.transaction,
-            this.gpu,
+        ? this.preparePlanResources(
+            workResources.flatMap((row) => row.resources),
             (name) => targetRosters.byResource.get(name) ?? [],
-            this.input.sceneResources,
           )
         : undefined;
-    if (prepared !== undefined && !prepared.ok) throw prepared.error;
     for (const row of workResources) {
       const targets = targetRosters.byRow.get(row);
       if (targets === undefined) throw new Error('Missing Feature work target roster');
-      this.projectWorkRow(plan, row, prepared?.value, targets);
+      this.projectWorkRow(plan, row, prepared, targets);
     }
     this.retainFrameResources();
     this.admitRequiredPostProcesses();
@@ -3108,21 +3038,16 @@ class FeatureFramePreparation {
     const byResource = new Map<string, readonly RenderFeatureTargetHandle[]>();
     for (const row of workResources) {
       const view = this.workView(row.work);
-      const graphTargets = graphTextureTargets(this.identity, row);
-      const projected = [...(view?.targets ?? []), ...graphTargets.map((targets) => targets.alias)];
-      const prepared = [
-        ...(view?.targets ?? []),
-        ...graphTargets.flatMap(({ alias, canonical }) => [alias, canonical]),
-      ];
-      byRow.set(row, { prepared, projected });
+      const roster = workTargetRoster(this.identity, row, view);
+      byRow.set(row, roster);
       if (this.nativeWork === undefined) {
         const valid = validateRenderFeaturePlan(
           this.identity,
           row.closure,
-          logicalRenderFeatureTargets(projected),
+          logicalRenderFeatureTargets(roster.projected),
         );
         if (!valid.ok) throw valid.error;
-        for (const resource of row.resources) byResource.set(resource.name, prepared);
+        for (const resource of row.resources) byResource.set(resource.name, roster.prepared);
       }
     }
     return { byRow, byResource };
@@ -3174,28 +3099,16 @@ class FeatureFramePreparation {
     });
     if (!reported) this.batch.errors.push(failure);
     this.cleanupPreparation([() => this.abortResources(), () => this.abortProducerFrame()], 'plan');
-    this.batch.host.setStatus(this.identity, 'disabled', errorDescriptor(failure));
+    this.batch.host.setStatus(this.identity, 'disabled', failure);
     return true;
   }
 
-  private projectWorkRow(
-    plan: RenderFeaturePlan,
+  private workGraphicsResolver(
     row: FeatureWorkResources,
-    rawPrepared: PreparedPlanResources | undefined,
-    targetRoster: FeatureWorkTargetRoster,
-  ): void {
-    const scope = row.work.scope;
-    const viewInput =
-      scope === 'frame'
-        ? undefined
-        : this.batch.inputs.find((view) => view.identity === scope.view);
-    const result = scope === 'frame' ? this.batch.shared : this.batch.views.get(scope.view);
-    if (result === undefined) throw new Error('unregistered Feature work scope');
-    const effects = fullscreenProgramEffects(
-      row.closure,
-      fullscreenRenderFeatureDeclaration(this.feature)?.identity,
-    );
-    const scoped = this.scopedResources(row, targetRoster.prepared, rawPrepared);
+    scoped: PreparedPlanResources,
+    viewInput: RenderFeatureFrameInput | undefined,
+    effects: ReadonlyMap<string, PostProcessShaderEntry>,
+  ): PreparedGraphicsResolver | undefined {
     const resolveGraphics =
       row.native !== true ||
       row.closure.passes.some((pass) => pass.kind === 'raster' || pass.kind === 'shadow-caster')
@@ -3219,6 +3132,28 @@ class FeatureFramePreparation {
         this.assetVersions.get(`${worldIndex}:${handle}:${revision}`)?.value,
     });
     if (resolver !== undefined) this.resolvers.push(resolver);
+    return resolver;
+  }
+
+  private projectWorkRow(
+    plan: RenderFeaturePlan,
+    row: FeatureWorkResources,
+    rawPrepared: PreparedPlanResources | undefined,
+    targetRoster: FeatureWorkTargetRoster,
+  ): void {
+    const scope = row.work.scope;
+    const viewInput =
+      scope === 'frame'
+        ? undefined
+        : this.batch.inputs.find((view) => view.identity === scope.view);
+    const result = scope === 'frame' ? this.batch.shared : this.batch.views.get(scope.view);
+    if (result === undefined) throw new Error('unregistered Feature work scope');
+    const effects = fullscreenProgramEffects(
+      row.closure,
+      fullscreenRenderFeatureDeclaration(this.feature)?.identity,
+    );
+    const scoped = this.scopedResources(row, targetRoster.prepared, rawPrepared);
+    const resolver = this.workGraphicsResolver(row, scoped, viewInput, effects);
     const batchesDepth =
       row.native === true &&
       scope !== 'frame' &&
@@ -3238,40 +3173,33 @@ class FeatureFramePreparation {
       this.batch.host.recordDepthBatchInspection(
         row.closure.passes.length,
         projectionPlan.passes.length,
-        projected.value.passes.length,
+        projected.value.length,
       );
     this.checkProjectedPasses(row, projectionPlan, projected.value);
     // A pipeline may still be warming while a drawless clear is already
     // resolvable. Never expose that partial atomic work to graph admission.
     if (
       projectionPlan.submission === 'atomic' &&
-      projected.value.passes.length !== projectionPlan.passes.length
+      projected.value.length !== projectionPlan.passes.length
     )
       return;
-    const publishProjectedWork = () => {
-      const scopeKey = featureScopeKey(scope);
-      const execution = new AcceptedRenderFeatureExecution(
-        {
-          ...projected.value,
-          materialTextureTargets: targetRoster.projected.filter(
-            (target) => isRenderFeatureGraphTextureTarget(target) && target.materialSource === true,
-          ),
-          ...((row.work.placement ?? this.feature.placement) === undefined
-            ? {}
-            : { placement: row.work.placement ?? this.feature.placement }),
-        },
-        scopeKey,
-      );
-      const planned = this.plannedFrame(row, projectionPlan, execution, scopeKey);
-      this.projections.push({
-        planned,
-        projected: execution,
-        result,
-        effects,
-        requiresGraphRebuild: this.requiresGraphRebuild(row, projectionPlan, execution, resolver),
-      });
-    };
-    publishProjectedWork();
+    const scopeKey = featureScopeKey(scope);
+    const execution = new AcceptedRenderFeatureExecution(
+      this.slot,
+      projectionPlan,
+      projected.value,
+      scopeKey,
+      row.work.placement ?? this.feature.placement ?? projectionPlan.placement,
+      targetRoster.projected,
+    );
+    const planned = this.plannedFrame(row, projectionPlan, execution);
+    this.projections.push({
+      planned,
+      projected: execution,
+      result,
+      effects,
+      requiresGraphRebuild: this.requiresGraphRebuild(row, projectionPlan, execution, resolver),
+    });
   }
 
   private batchDepthPlan(
@@ -3308,22 +3236,36 @@ class FeatureFramePreparation {
       return this.scopeResources(row.keys);
     }
     const admission = this.admittedResources?.prepared(scope);
-    const localPrepared = preparePlanResources(
+    const localPrepared = this.preparePlanResources(row.resources, () => rowTargets, {
+      keys: row.keys,
+      ...(this.sharedPrepared === undefined ? {} : { shared: this.sharedPrepared }),
+      ...(admission === undefined ? {} : { admission }),
+    });
+    if (scope === 'frame') this.sharedPrepared = localPrepared;
+    return localPrepared;
+  }
+
+  private preparePlanResources(
+    resources: readonly RenderFeatureResourceDeclaration[],
+    targets: (name: string) => readonly RenderFeatureTargetHandle[],
+    native?: NativePlanResourceScope,
+  ) {
+    if (resources.length === 0) {
+      if (native?.admission === undefined) return native?.shared ?? EMPTY_PREPARED_RESOURCES;
+      // Already-admitted compute names are live. Only a scope with a separate
+      // shared declaration namespace needs lookup fallbacks.
+      return native.shared === undefined
+        ? { ...EMPTY_PREPARED_RESOURCES, ...native.admission }
+        : createPreparedResourceMaps(native.admission, native.shared);
+    }
+    return new PlanResourcePreparation(
       this.slot,
-      { resources: row.resources, passes: [] },
       this.transaction,
       this.gpu,
-      () => rowTargets,
+      targets,
       this.input.sceneResources,
-      {
-        keys: row.keys,
-        ...(this.sharedPrepared === undefined ? {} : { shared: this.sharedPrepared }),
-        ...(admission === undefined ? {} : { admission }),
-      },
-    );
-    if (!localPrepared.ok) throw localPrepared.error;
-    if (scope === 'frame') this.sharedPrepared = localPrepared.value;
-    return localPrepared.value;
+      native,
+    ).prepare(resources);
   }
 
   private graphicsSnapshotResolver(
@@ -3380,9 +3322,9 @@ class FeatureFramePreparation {
   private checkProjectedPasses(
     row: FeatureWorkResources,
     projectionPlan: RenderFeatureWorkPlan,
-    projected: RenderFeaturePlanExecution,
+    projected: readonly RenderFeaturePlanExecutionPass[],
   ): void {
-    if (this.requiresPreparation && projected.passes.length !== projectionPlan.passes.length) {
+    if (this.requiresPreparation && projected.length !== projectionPlan.passes.length) {
       const pending =
         this.pendingGraphicsPipelineError ??
         new RenderFeaturePreparationFailedError(
@@ -3391,7 +3333,7 @@ class FeatureFramePreparation {
           'resolve',
           'pipeline',
           row.work.passes.find(
-            (pass) => !projected.passes.some((candidate) => candidate.name === pass.name),
+            (pass) => !projected.some((candidate) => candidate.name === pass.name),
           )?.name ?? 'projected-work',
           'pipeline-pending',
           'next-frame',
@@ -3399,7 +3341,7 @@ class FeatureFramePreparation {
       this.batch.markPreparationPending(this.identity, 'graphics-pipeline', pending);
       throw pending;
     }
-    if (row.work.scope === 'frame' && projected.passes.length !== row.work.passes.length)
+    if (row.work.scope === 'frame' && projected.length !== row.work.passes.length)
       throw new RenderFeaturePreparationFailedError(
         this.identity,
         this.slot.order,
@@ -3414,8 +3356,7 @@ class FeatureFramePreparation {
   private plannedFrame(
     row: FeatureWorkResources,
     projectionPlan: RenderFeatureWorkPlan,
-    projected: RenderFeaturePlanExecution,
-    scopeKey: string,
+    projected: AcceptedRenderFeatureExecution,
   ): RenderFeaturePlannedFrame {
     const host = this.batch.host;
     const feature = this.feature;
@@ -3424,8 +3365,8 @@ class FeatureFramePreparation {
       scope: row.work.scope,
       generation: this.transaction.generation,
       signature: row.native
-        ? host.nativeExecutionSignature(this.slot, { ...projected, scope: scopeKey }, scopeKey)
-        : host.planSignature(this.slot, row.closure, scopeKey),
+        ? host.nativeExecutionSignature(this.slot, projected, projected.scope)
+        : host.planSignature(this.slot, row.closure, projected.scope),
       plan: projectionPlan,
       ...((row.work.placement ?? feature.placement) === undefined
         ? {}
@@ -3489,13 +3430,19 @@ class FeatureFramePreparation {
   }
 
   private publishProjections(sourcePlan: RenderFeaturePlan): void {
+    const commonFlags =
+      (standardFeatureStages.get(this.feature) ?? 0) |
+      (this.nativeWork === undefined ? 0 : PLAN_NATIVE);
     for (const { planned, projected, result, effects, requiresGraphRebuild } of this.projections) {
       planExecutionProjections.set(planned, {
         execution: projected,
-        ...(this.nativeWork === undefined ? {} : { nativeSignature: planned.signature }),
+        flags:
+          commonFlags |
+          (isSubmissionSensitive(this.feature, planned, sourcePlan)
+            ? PLAN_SUBMISSION_SENSITIVE
+            : 0) |
+          (requiresGraphRebuild ? PLAN_PREPARED_RESOURCE_KEY : 0),
       });
-      if (isSubmissionSensitive(this.feature, planned, sourcePlan))
-        submissionSensitivePlans.add(planned);
       (result.plans as RenderFeaturePlannedFrame[]).push(planned);
       if (
         isFeatureGraphConformanceEnabled(this.input.featureGraphConformanceTrace, this.identity)
@@ -3516,7 +3463,6 @@ class FeatureFramePreparation {
       for (const [key, entry] of effects)
         (result.fullscreenEffects as Map<string, PostProcessShaderEntry>).set(key, entry);
       if (requiresGraphRebuild) {
-        preparedResourceKeyPlans.add(planned);
         Object.assign(result, { requiresPreparedResourceKey: true });
       }
     }
@@ -3597,13 +3543,7 @@ class FeatureFramePreparation {
   }
 
   private acknowledgeAcceptedSource(accepted: readonly FeatureWorkProjection[]): void {
-    if (accepted.length > 0) this.acknowledgeSourceFrame(this.plan, sourceSubmission(accepted));
-  }
-
-  private acknowledgeSourceFrame(
-    plan: RenderFeaturePlan,
-    submission: RenderFeatureSubmission,
-  ): void {
+    const plan = this.plan;
     for (const request of plan.readbacks ?? []) {
       const read = this.gpu?.readMappedBuffer(request.resource);
       if (!read) continue;
@@ -3617,8 +3557,17 @@ class FeatureFramePreparation {
       );
     }
     if (this.input.publishedFeatures?.some((row) => row.identity === this.identity))
-      this.input.onFeatureSourceSubmitted?.(this.identity, plan.sourceFeedback, submission);
-    else this.feature.onSourceFrameSubmitted?.(this.source, plan.sourceFeedback, submission);
+      this.input.onFeatureSourceSubmitted?.(
+        this.identity,
+        plan.sourceFeedback,
+        sourceSubmission(accepted),
+      );
+    else
+      this.feature.onSourceFrameSubmitted?.(
+        this.source,
+        plan.sourceFeedback,
+        sourceSubmission(accepted),
+      );
   }
 }
 
@@ -3864,6 +3813,11 @@ import {
   type FeatureSlot,
   frameFeatureTextureReadbacks,
   graphicsValidator,
+  PLAN_CLOUD,
+  PLAN_NATIVE,
+  PLAN_PREPARED_RESOURCE_KEY,
+  PLAN_SUBMISSION_SENSITIVE,
+  PLAN_WATER,
   planExecutionProjections,
   planFailure,
   projectDraw,
@@ -3874,6 +3828,7 @@ import {
   type RenderFeatureStageEvent,
   resolveGraphicsSnapshot,
   type SignatureInspection,
+  standardFeatureStages,
 } from './graphics-projection';
 
 export {

@@ -23,19 +23,12 @@ it.each([
   'guide',
   'settings',
 ] as const)('keeps slow and fatal Reload reachable above the %s UI in a short viewport', async (consumer) => {
-  const source = (await import(
-    /* @vite-ignore */
-    new URL('../../../devkit/src/host/startup-source.ts', import.meta.url).href
-  )) as {
-    hostStartupDocument(title: string): string;
-    hostStartupScript(enabled: boolean, host: string): string;
-  };
+  const { html, script } = await commands.originalStartupDocument('Ordinary game startup');
   const width = 600,
     height = 240;
   let now = 0;
   await page.viewport(width * 2 + 12, height);
   await cdp().send('Emulation.setScrollbarsHidden', { hidden: true });
-  const html = source.hostStartupDocument('Ordinary game startup');
   const stage = document.createElement('section');
   stage.style.cssText = `position:absolute;inset:0;width:${width * 2 + 12}px;height:${height}px`;
   const iframe = document.createElement('iframe');
@@ -85,10 +78,7 @@ it.each([
       const surface = required(document.querySelector<HTMLElement>('#app'));
       let reloads = 0,
         enabled = false;
-      const startup = new Function(
-        'host',
-        `return ${source.hostStartupScript(true, 'host').trim()}`,
-      )({
+      const startup = new Function('host', `return ${script.trim()}`)({
         document,
         events: document,
         surface: () => surface,

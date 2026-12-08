@@ -15,18 +15,27 @@ fn sdfInstanceFloatUsable(word:u32) -> bool {
  let magnitude=word&0x7fffffffu;
  return magnitude==0u || (magnitude>=0x00800000u && magnitude<=0x7f7fffffu);
 }
+fn sdfInstanceQuad(row:u32,quad:u32)->vec4u {
+ let word=quad*4u;
+ return vec4u(sdfInstanceWord(row,word),sdfInstanceWord(row,word+1u),
+  sdfInstanceWord(row,word+2u),sdfInstanceWord(row,word+3u));
+}
+fn sdfInstanceWordsUsable(words:vec4u)->bool {
+ let m=words&vec4u(0x7fffffffu);
+ return all((m==vec4u(0u))|((m>=vec4u(0x00800000u))&(m<=vec4u(0x7f7fffffu))));
+}
 fn sdfInstanceValid(row:u32) -> bool {
- if(row>=sdfInstanceRowCount() || sdfInstanceRowCount()>1024u){return false;}
- if(sdfInstanceMask(row)>255u){return false;}
- for(var word=0u;word<36u;word++){
-  if(word>=16u && word<24u){continue;}
-  if(!sdfInstanceFloatUsable(sdfInstanceWord(row,word))){return false;}
- }
- if((sdfInstanceWord(row,3u)&0x7fffffffu)!=0u ||
-    (sdfInstanceWord(row,7u)&0x7fffffffu)!=0u ||
-    (sdfInstanceWord(row,11u)&0x7fffffffu)!=0u || sdfInstanceWord(row,15u)!=0x3f800000u){return false;}
- let mode=sdfInstanceWord(row,35u);
- return mode==0u || mode==0x3f800000u || mode==0x40000000u;
+ if(row>=sdfInstanceRowCount() || sdfInstanceRowCount()>1024u || sdfInstanceMask(row)>255u){return false;}
+ let a=sdfInstanceQuad(row,0u);let b=sdfInstanceQuad(row,1u);
+ let c=sdfInstanceQuad(row,2u);let d=sdfInstanceQuad(row,3u);
+ let last=sdfInstanceQuad(row,8u);
+ // The inverse occupies four quads. Quads four and five carry integer metadata.
+ if(((a.w|b.w|c.w)&0x7fffffffu)!=0u || d.w!=0x3f800000u){return false;}
+ if(last.w!=0u && last.w!=0x3f800000u && last.w!=0x40000000u){return false;}
+ return sdfInstanceWordsUsable(a) && sdfInstanceWordsUsable(b) &&
+  sdfInstanceWordsUsable(c) && sdfInstanceWordsUsable(d) &&
+  sdfInstanceWordsUsable(sdfInstanceQuad(row,6u)) && sdfInstanceWordsUsable(sdfInstanceQuad(row,7u)) &&
+  sdfInstanceWordsUsable(last);
 }
 
 fn sdfInstanceAt(row:u32) -> Instance {
@@ -229,8 +238,13 @@ fn sdfIntervalAdd(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u){return sdfIntervalInvalid();}
  if(a.lo==0 && a.hi==0){return b;}
  if(b.lo==0 && b.hi==0){return a;}
- let lo=sdfIntervalSumEndpoint(a.lo,b.lo);let hi=sdfIntervalSumEndpoint(a.hi,b.hi);
- return SdfRealInterval(lo.lo,hi.hi,lo.valid&hi.valid);
+ let count=select(2u,1u,bitcast<u32>(a.lo)==bitcast<u32>(a.hi) && bitcast<u32>(b.lo)==bitcast<u32>(b.hi));
+ var result:SdfRealInterval;
+ for(var i=0u;i<count;i++){
+  let value=sdfIntervalSumEndpoint(select(a.lo,a.hi,i!=0u),select(b.lo,b.hi,i!=0u));
+  if(i==0u){result=value;}else{result.hi=value.hi;result.valid&=value.valid;}
+ }
+ return result;
 }
 fn sdfIntervalSubtract(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u){return sdfIntervalInvalid();}
@@ -266,25 +280,31 @@ fn sdfIntervalQuotientEndpoint(a:f32,b:f32) -> SdfRealInterval {
  // Eight adjacent values cover 2.5 ULP even across a binade boundary.
  return sdfIntervalOutward(a/b,8u);
 }
-fn sdfIntervalEnvelope(a:SdfRealInterval,b:SdfRealInterval,c:SdfRealInterval,d:SdfRealInterval) -> SdfRealInterval {
- var result=a;
- // Preserve the original endpoint fold order without a by-value array.
- result.lo=min(result.lo,b.lo);result.hi=max(result.hi,b.hi);result.valid&=b.valid;
- result.lo=min(result.lo,c.lo);result.hi=max(result.hi,c.hi);result.valid&=c.valid;
- result.lo=min(result.lo,d.lo);result.hi=max(result.hi,d.hi);result.valid&=d.valid;
- return result;
-}
 fn sdfIntervalMultiply(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u){return sdfIntervalInvalid();}
- return sdfIntervalEnvelope(
-  sdfIntervalProductEndpoint(a.lo,b.lo),sdfIntervalProductEndpoint(a.lo,b.hi),
-  sdfIntervalProductEndpoint(a.hi,b.lo),sdfIntervalProductEndpoint(a.hi,b.hi));
+ let aCount=select(2u,1u,bitcast<u32>(a.lo)==bitcast<u32>(a.hi));
+ let bCount=select(2u,1u,bitcast<u32>(b.lo)==bitcast<u32>(b.hi));
+ var result:SdfRealInterval;
+ for(var i=0u;i<aCount;i++){for(var j=0u;j<bCount;j++){
+  let value=sdfIntervalProductEndpoint(select(a.lo,a.hi,i!=0u),select(b.lo,b.hi,j!=0u));
+  if((i|j)==0u){result=value;}else{
+   result.lo=min(result.lo,value.lo);result.hi=max(result.hi,value.hi);result.valid&=value.valid;
+  }
+ }}
+ return result;
 }
 fn sdfIntervalDivide(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u || (b.lo<=0 && b.hi>=0)){return sdfIntervalInvalid();}
- return sdfIntervalEnvelope(
-  sdfIntervalQuotientEndpoint(a.lo,b.lo),sdfIntervalQuotientEndpoint(a.lo,b.hi),
-  sdfIntervalQuotientEndpoint(a.hi,b.lo),sdfIntervalQuotientEndpoint(a.hi,b.hi));
+ let aCount=select(2u,1u,bitcast<u32>(a.lo)==bitcast<u32>(a.hi));
+ let bCount=select(2u,1u,bitcast<u32>(b.lo)==bitcast<u32>(b.hi));
+ var result:SdfRealInterval;
+ for(var i=0u;i<aCount;i++){for(var j=0u;j<bCount;j++){
+  let value=sdfIntervalQuotientEndpoint(select(a.lo,a.hi,i!=0u),select(b.lo,b.hi,j!=0u));
+  if((i|j)==0u){result=value;}else{
+   result.lo=min(result.lo,value.lo);result.hi=max(result.hi,value.hi);result.valid&=value.valid;
+  }
+ }}
+ return result;
 }
 fn sdfIntervalVector(lo:vec3u,hi:vec3u) -> SdfIntervalVector {
  var v:SdfIntervalVector;
@@ -308,14 +328,38 @@ fn sdfIntervalCross(a:SdfIntervalVector,b:SdfIntervalVector) -> SdfIntervalVecto
  return v;
 }
 fn sdfIntervalDot(a:SdfIntervalVector,b:SdfIntervalVector) -> SdfRealInterval {
- return sdfIntervalAdd(sdfIntervalAdd(sdfIntervalMultiply(a.axis[0],b.axis[0]),
-  sdfIntervalMultiply(a.axis[1],b.axis[1])),sdfIntervalMultiply(a.axis[2],b.axis[2]));
+ var sum:SdfRealInterval;
+ for(var axis=0u;axis<3u;axis++){
+  let product=sdfIntervalMultiply(a.axis[axis],b.axis[axis]);
+  if(axis==0u){sum=product;}else{sum=sdfIntervalAdd(sum,product);}
+ }
+ return sum;
 }
 fn sdfSurfaceTriangleTighten(a:SdfRealInterval,b:SdfRealInterval) -> SdfRealInterval {
  if(a.valid==0u || b.valid==0u){return sdfIntervalInvalid();}
  let lo=max(a.lo,b.lo);let hi=min(a.hi,b.hi);
  if(lo>hi){return sdfIntervalInvalid();}
  return SdfRealInterval(lo,hi,1u);
+}
+// Test exact coordinate symmetries in primitive space. If both edge vertices,
+ // the ray origin and its direction satisfy x=y (or x=-y), the ray intersects
+ // the triangle on that edge's line. The nonzero determinant excludes coplanarity.
+fn sdfSurfaceSignedEqual(x:u32,y:u32,sign:u32)->bool {
+ return (x^y)==sign || ((x|y)&0x7fffffffu)==0u;
+}
+fn sdfSurfaceProjectedEdge(ray:SdfSurfaceRay,a:vec3u,b:vec3u)->bool {
+ for(var i=0u;i<3u;i++){
+  let j=(i+1u)%3u;
+  if(!sdfSurfaceSignedEqual(ray.originLo[i],ray.originHi[i],0u) || !sdfSurfaceSignedEqual(ray.originLo[j],ray.originHi[j],0u) ||
+     !sdfSurfaceSignedEqual(ray.directionLo[i],ray.directionHi[i],0u) || !sdfSurfaceSignedEqual(ray.directionLo[j],ray.directionHi[j],0u)){continue;}
+  for(var sign=0u;sign<2u;sign++){
+   let flip=sign<<31u;
+   if(sdfSurfaceSignedEqual(a[i],a[j],flip) && sdfSurfaceSignedEqual(b[i],b[j],flip) &&
+      sdfSurfaceSignedEqual(ray.originLo[i],ray.originLo[j],flip) &&
+      sdfSurfaceSignedEqual(ray.directionLo[i],ray.directionLo[j],flip)){return true;}
+  }
+ }
+ return false;
 }
 fn sdfSurfaceTriangle(ray:SdfSurfaceRay,aBits:vec3u,bBits:vec3u,cBits:vec3u) -> SdfSurfaceIntersection {
  let unknown=SdfSurfaceIntersection(2u,0,0,0u);
@@ -329,7 +373,14 @@ fn sdfSurfaceTriangle(ray:SdfSurfaceRay,aBits:vec3u,bBits:vec3u,cBits:vec3u) -> 
  let p=sdfIntervalCross(d,e2);var det=sdfIntervalDot(e1,p);
  if(det.valid==0u || (det.lo<=0 && det.hi>=0)){return unknown;}
  let s=sdfIntervalVectorSubtract(o,a);let q=sdfIntervalCross(s,e1);
- var u=sdfIntervalDot(s,p);var v=sdfIntervalDot(d,q);var t=sdfIntervalDot(e2,q);
+ // Evaluate the three barycentric/time numerators with one interval dot kernel.
+ var numerators:array<SdfRealInterval,3>;
+ for(var i=0u;i<3u;i++){
+  var lhs=s;var rhs=p;
+  if(i!=0u){rhs=q;if(i==1u){lhs=d;}else{lhs=e2;}}
+  numerators[i]=sdfIntervalDot(lhs,rhs);
+ }
+ var u=numerators[0];var v=numerators[1];var t=numerators[2];
  let frontFace=select(0u,1u,det.lo>0);
  if(det.hi<0){det=sdfIntervalNegate(det);u=sdfIntervalNegate(u);v=sdfIntervalNegate(v);t=sdfIntervalNegate(t);}
  let sum=sdfIntervalAdd(u,v);
@@ -345,13 +396,29 @@ fn sdfSurfaceTriangle(ray:SdfSurfaceRay,aBits:vec3u,bBits:vec3u,cBits:vec3u) -> 
  // Only refine the unresolved path. The cyclic W numerator retains the shared
  // origin dependence lost by adding independently bounded U and V.
  let b=sdfIntervalVector(bBits,bBits);let c=sdfIntervalVector(cBits,cBits);
- var affineV=sdfIntervalDot(s,sdfIntervalCross(e1,d));
- var affineT=sdfIntervalDot(s,sdfIntervalCross(e1,e2));
- var affineW=sdfIntervalDot(sdfIntervalVectorSubtract(b,o),sdfIntervalCross(d,sdfIntervalVectorSubtract(c,b)));
- if(frontFace==0u){affineV=sdfIntervalNegate(affineV);affineT=sdfIntervalNegate(affineT);affineW=sdfIntervalNegate(affineW);}
- let refinedV=sdfSurfaceTriangleTighten(v,affineV);
+ // Each refinement is a scalar triple product in the same operand order as
+ // its independent interval certificate. Share the native cross/dot body.
+ var affine:array<SdfRealInterval,3>;
+ for(var i=0u;i<3u;i++){
+  var lhs=s;var first=e1;var second=d;
+  if(i==1u){second=e2;}
+  if(i==2u){lhs=sdfIntervalVectorSubtract(b,o);first=d;second=sdfIntervalVectorSubtract(c,b);}
+  let value=sdfIntervalDot(lhs,sdfIntervalCross(first,second));
+  if(frontFace==0u){affine[i]=sdfIntervalNegate(value);}else{affine[i]=value;}
+ }
+ let affineV=affine[0];let affineT=affine[1];let affineW=affine[2];
+ var refinedV=sdfSurfaceTriangleTighten(v,affineV);
  let refinedT=sdfSurfaceTriangleTighten(t,affineT);
- let refinedW=sdfSurfaceTriangleTighten(sdfIntervalSubtract(det,sum),affineW);
+ var refinedW=sdfSurfaceTriangleTighten(sdfIntervalSubtract(det,sum),affineW);
+ var bounds=array<SdfRealInterval,3>(u,refinedV,refinedW);
+ let starts=array<vec3u,3>(aBits,aBits,bBits);let ends=array<vec3u,3>(cBits,bBits,cBits);
+ for(var edge=0u;edge<3u;edge++){
+  let bound=bounds[edge];
+  if(bound.valid==1u && bound.lo<0.0 && bound.hi>=0.0 && sdfSurfaceProjectedEdge(ray,starts[edge],ends[edge])){
+   bounds[edge]=sdfIntervalZero();
+  }
+ }
+ u=bounds[0];refinedV=bounds[1];refinedW=bounds[2];
  let refinedTime=sdfIntervalDivide(refinedT,det);
  if(refinedV.valid==1u && refinedW.valid==1u && refinedTime.valid==1u){
   if(refinedV.hi<0 || refinedW.hi<0 || refinedTime.hi<range.lo || refinedTime.lo>range.hi){
@@ -380,10 +447,22 @@ fn sdfSurfaceSlab(ray:SdfSurfaceRay,loBits:vec3u,hiBits:vec3u) -> SdfSurfaceBoun
    continue;
   }
   if(d.lo<=0 && d.hi>=0){return unknown;}
-  let first=sdfIntervalDivide(sdfIntervalSubtract(SdfRealInterval(box.lo,box.lo,1u),o),d);
-  let last=sdfIntervalDivide(sdfIntervalSubtract(SdfRealInterval(box.hi,box.hi,1u),o),d);
-  if(first.valid==0u || last.valid==0u){return unknown;}
-  near=max(near,min(first.lo,last.lo));far=min(far,max(first.hi,last.hi));
+  // On a sign-stable direction interval, the two outer slab times are
+  // monotone in the plane and origin. The numerator sign selects the divisor.
+  if(max(abs(d.lo),abs(d.hi))>bitcast<f32>(0x7e800000u)){return unknown;}
+  for(var side=0u;side<2u;side++){
+   let upper=side!=0u;let highPlane=upper==(d.lo>0.0);
+   let edge=select(box.lo,box.hi,highPlane);
+   let coordinate=select(o.hi,o.lo,highPlane);
+   var delta=sdfIntervalZero();
+   if(edge!=coordinate){delta=sdfIntervalSumEndpoint(edge,-coordinate);}
+   if(delta.valid==0u){return unknown;}
+   let numerator=select(delta.lo,delta.hi,highPlane);
+   let divisor=select(d.lo,d.hi,upper==(numerator<0.0));
+   let time=sdfIntervalQuotientEndpoint(numerator,divisor);
+   if(time.valid==0u){return unknown;}
+   if(upper){far=min(far,time.hi);}else{near=max(near,time.lo);}
+  }
   if(near>far){return SdfSurfaceBounds(0u,1u,near,far);}
  }
  return SdfSurfaceBounds(1u,1u,near,far);
@@ -437,16 +516,21 @@ fn sdfSurfaceAffineEnvelope(value:SdfIntervalVector,certificate:vec2u,position:b
 fn sdfSurfaceLocalRay(world:SdfSurfaceRay,inverse:array<vec4u,4>,certificate:vec2u) -> SdfSurfaceRay {
  let empty=sdfSurfaceInvalidRay(world.tRange);
  if(world.valid!=1u || !sdfSurfaceAffineInputValid(inverse,certificate) || sdfIntervalRaw(world.tRange.x,world.tRange.y).valid==0u){return empty;}
- let origin=sdfIntervalVector(world.originLo,world.originHi);
- let direction=sdfIntervalVector(world.directionLo,world.directionHi);
- if(!sdfIntervalVectorValid(origin) || !sdfIntervalVectorValid(direction)){return empty;}
- let localOrigin=sdfSurfaceAffineEnvelope(sdfSurfaceAffineValue(inverse,origin,true),certificate,true);
- let localDirection=sdfSurfaceAffineEnvelope(sdfSurfaceAffineValue(inverse,direction,false),certificate,false);
- if(!sdfIntervalVectorValid(localOrigin) || !sdfIntervalVectorValid(localDirection)){return empty;}
+ // Keep one copy of certified affine arithmetic in the native program.
+ // Translation and its rounding certificate apply only to the origin.
  var result=empty;
- for(var axis=0u;axis<3u;axis++){
-  result.originLo[axis]=bitcast<u32>(localOrigin.axis[axis].lo);result.originHi[axis]=bitcast<u32>(localOrigin.axis[axis].hi);
-  result.directionLo[axis]=bitcast<u32>(localDirection.axis[axis].lo);result.directionHi[axis]=bitcast<u32>(localDirection.axis[axis].hi);
+ for(var part=0u;part<2u;part++){
+  let position=part==0u;
+  let input=sdfIntervalVector(select(world.directionLo,world.originLo,position),
+   select(world.directionHi,world.originHi,position));
+  if(!sdfIntervalVectorValid(input)){return empty;}
+  let local=sdfSurfaceAffineEnvelope(sdfSurfaceAffineValue(inverse,input,position),certificate,position);
+  if(!sdfIntervalVectorValid(local)){return empty;}
+  for(var axis=0u;axis<3u;axis++){
+   let lo=bitcast<u32>(local.axis[axis].lo);let hi=bitcast<u32>(local.axis[axis].hi);
+   if(position){result.originLo[axis]=lo;result.originHi[axis]=hi;}
+   else{result.directionLo[axis]=lo;result.directionHi[axis]=hi;}
+  }
  }
  result.valid=1u;return result;
 }
@@ -1277,6 +1361,9 @@ fn traceWorld(ray: Ray, maxSteps: u32, minStepFactor: f32) -> Hit {
  }
  return Hit(state,surface.metrics,surface.position,surface.normal);
 }
+fn traceWorldVisibility(ray: Ray, maxSteps: u32, minStepFactor: f32) -> Hit {
+ return traceWorld(ray,maxSteps,minStepFactor);
+}
 fn worldHitCandidates(hit: Hit) -> Candidates {
  if(hit.state.x==1u && (hit.state.y&0x80000000u)!=0u){return Candidates(vec4u(1u,0u,hit.state.x,1u),vec4u(hit.state.w,0xffffffffu,0xffffffffu,0xffffffffu));}
  return findCandidates(SdfHit(hit.state,hit.metrics,hit.position,hit.normal));
@@ -1299,9 +1386,26 @@ fn worldCandidateOnRay(id: u32, ray: Ray) -> bool {
 }
 
 fn worldSurfaceOrigin(position: vec3f, normal: vec3f, fieldBias: f32) -> vec3f {
- // Positive coarse interpolation does not certify an exact receiver start.
- // Retain software field clearance instead of borrowing a hardware precision
- // offset that can skip unresolved near-surface geometry.
+ let shortBias=min(fieldBias,max(1e-4,max(max(abs(position.x),abs(position.y)),abs(position.z))*1e-5));
+ let count=grid.dimensionsCount.w;
+ if(fieldBias<=shortBias || !worldBoundsValid(count)){return position+normal*fieldBias;}
+ // A field-sized offset may leave the receiver and cross a second thin object.
+ // Keep the ordinary field clearance inside a single enclosing receiver.
+ let radius=grid.originSpacing.w*1.5;
+ var cursor=vec4u(0u,0u,count,0u);
+ if(length(normal)*fieldBias<=radius){cursor=worldBoundsCursor(position,count,radius);}
+ let rows=worldBoundsCursorCount(cursor);
+ var enclosed=false;
+ for(var k=0u;k<rows;k++){
+  let row=worldBoundsCursorRow(&cursor);
+  if(sdfInstanceMask(row)==0u || !sdfInstanceValid(row)){continue;}
+  let m=sdfInstanceAt(row);let b=worldBoundsAt(row);
+  let p=(m.inverse*vec4f(position,1)).xyz;let n=(m.inverse*vec4f(normal,0)).xyz;
+  let span=worldLocalBoundsInterval(p,n,b.lo.xyz,b.hi.xyz,shortBias,fieldBias);
+  if(span.x>span.y){continue;}
+  if(enclosed || !all(p>b.lo.xyz) || !all(p<b.hi.xyz)){return position+normal*shortBias;}
+  enclosed=true;
+ }
  return position + normal * fieldBias;
 }
 
@@ -1326,69 +1430,222 @@ fn decodeCardNormal(p: vec2f) -> vec3f {
  if(n.z<0.0){n=vec3f((vec2f(1)-abs(n.yx))*select(vec2f(-1),vec2f(1),n.xy>=vec2f(0)),n.z);}
  return normalize(n);
 }
+fn cardGeoAligned(frame: vec4f, hitNormal: vec3f) -> bool {
+ return dot(decodeCardNormal(frame.zw),hitNormal)>=0.5;
+}
 struct Card { origin: vec4f, u: vec4f, v: vec4f, n: vec4f, ids: vec4u }
 struct Lookup { state: vec4u, albedoRoughness: vec4f, normalDepth: vec4f, emissionMetallic: vec4f, f0: vec4f, texels: vec4u, weights: vec4f }
+struct CardTexelLookup { state: vec4u, texels: vec4u, weights: vec4f }
 
-fn firstOwnerCard(instanceId: u32, count: u32) -> u32 {
+fn firstOwnerCardRank(instanceId: u32, count: u32) -> u32 {
  var lo=0u;var hi=count;
  while(lo<hi){
   let mid=lo+(hi-lo)/2u;let head=cards[mid].ids.z;
   if(head==0u){hi=mid;continue;}
-  if(head>count){return 0u;}
+  if(head>count){return 0xffffffffu;}
   if(cards[head-1u].ids.x<instanceId){lo=mid+1u;}else{hi=mid;}
  }
- if(lo>=count){return 0u;}
+ if(lo>=count){return 0xffffffffu;}
  let head=cards[lo].ids.z;
- if(head==0u||head>count){return 0u;}
- return select(0u,head,cards[head-1u].ids.x==instanceId&&instanceId!=0xffffffffu);
+ if(head==0u||head>count){return 0xffffffffu;}
+ return select(0xffffffffu,lo,cards[head-1u].ids.x==instanceId&&instanceId!=0xffffffffu);
+}
+fn firstOwnerCard(instanceId: u32, count: u32) -> u32 {
+ let rank=firstOwnerCardRank(instanceId,count);
+ return select(cards[rank].ids.z,0u,rank==0xffffffffu);
 }
 
-fn lookupCardPoint(position: vec3f, hitNormal: vec3f, instanceId: u32, projectionMargin: f32, queryStatus: u32, cardCount: u32, resolution: u32) -> Lookup {
- var out=Lookup(vec4u(2u,queryStatus,0xffffffffu,instanceId),vec4f(0),vec4f(0),vec4f(0),vec4f(0),vec4u(0xffffffffu),vec4f(0));
+// Evaluate one candidate Card tile against a surface point; depth-box culling
+// skips texture loads whenever the projected depth falls outside [0, 1] +- tol.
+fn evalCardCandidate(
+ i: u32, card: Card, position: vec3f, hitNormal: vec3f, projectionMargin: f32,
+ queryStatus: u32, resolution: u32, atlasWidth: u32, tilesPerRow: u32, maxLocal: vec2u,
+ best: ptr<function, f32>, out: ptr<function, CardTexelLookup>,
+) {
+ if(card.ids.y!=1u){(*out).state.x=3u;return;}
+ let alignment=dot(hitNormal,card.n.xyz);if(alignment<0.5||alignment<*best){return;}
+ let rel=position-card.origin.xyz;
+ let depth=-dot(rel,card.n.xyz)/card.n.w;
+ let pixelRadius=0.5*length(vec2f(card.u.w,card.v.w))/f32(resolution);
+ let tolerance=projectionMargin+pixelRadius+card.n.w/1024.0;
+ let depthMargin=tolerance/max(card.n.w,1e-8);
+ if(depth<-depthMargin||depth>1.0+depthMargin){return;}
+ let uv=vec2f(dot(rel,card.u.xyz)/card.u.w,dot(rel,card.v.xyz)/card.v.w);
+ if(any(uv<vec2f(0))||any(uv>vec2f(1))){
+  let edge=clamp(uv,vec2f(0),vec2f(1));
+  if(length((uv-edge)*vec2f(card.u.w,card.v.w))>projectionMargin){return;}
+ }
+ let xy=clamp(uv*f32(resolution)-vec2f(0.5),vec2f(0),vec2f(f32(resolution-1u)));
+ let base=vec2u(floor(xy));let fraction=fract(xy);let invFrac=vec2f(1)-fraction;
+ let tile=vec2u(i%tilesPerRow,i/tilesPerRow)*resolution;
+ var tx0=0xffffffffu;var tx1=0xffffffffu;var tx2=0xffffffffu;var tx3=0xffffffffu;
+ var tw0=0.0;var tw1=0.0;var tw2=0.0;var tw3=0.0;
+ var n=vec3f(0);var error=0.0;
+ {
+  let weight=invFrac.x*invFrac.y;
+  if(weight>0.0){
+   let pixel=vec2i(tile+min(base,maxLocal));
+   let material=textureLoad(f0,pixel,0);
+   if((u32(material.w)&3u)==1u){
+    let frame=textureLoad(normal,pixel,0);
+    if(cardGeoAligned(frame,hitNormal)){
+     let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
+     if(delta<=tolerance){
+      tx0=u32(pixel.y)*atlasWidth+u32(pixel.x);tw0=weight;
+      n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
+     }
+    }
+   }
+  }
+ }
+ {
+  let weight=fraction.x*invFrac.y;
+  if(weight>0.0){
+   let pixel=vec2i(tile+min(base+vec2u(1u,0u),maxLocal));
+   let material=textureLoad(f0,pixel,0);
+   if((u32(material.w)&3u)==1u){
+    let frame=textureLoad(normal,pixel,0);
+    if(cardGeoAligned(frame,hitNormal)){
+     let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
+     if(delta<=tolerance){
+      tx1=u32(pixel.y)*atlasWidth+u32(pixel.x);tw1=weight;
+      n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
+     }
+    }
+   }
+  }
+ }
+ {
+  let weight=invFrac.x*fraction.y;
+  if(weight>0.0){
+   let pixel=vec2i(tile+min(base+vec2u(0u,1u),maxLocal));
+   let material=textureLoad(f0,pixel,0);
+   if((u32(material.w)&3u)==1u){
+    let frame=textureLoad(normal,pixel,0);
+    if(cardGeoAligned(frame,hitNormal)){
+     let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
+     if(delta<=tolerance){
+      tx2=u32(pixel.y)*atlasWidth+u32(pixel.x);tw2=weight;
+      n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
+     }
+    }
+   }
+  }
+ }
+ {
+  let weight=fraction.x*fraction.y;
+  if(weight>0.0){
+   let pixel=vec2i(tile+min(base+vec2u(1u,1u),maxLocal));
+   let material=textureLoad(f0,pixel,0);
+   if((u32(material.w)&3u)==1u){
+    let frame=textureLoad(normal,pixel,0);
+    if(cardGeoAligned(frame,hitNormal)){
+     let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
+     if(delta<=tolerance){
+      tx3=u32(pixel.y)*atlasWidth+u32(pixel.x);tw3=weight;
+      n+=decodeCardNormal(frame.xy)*weight;error+=delta*weight;
+     }
+    }
+   }
+  }
+ }
+ let support=tw0+tw1+tw2+tw3;if(support<=0.0||length(n)<1e-10){return;}
+ let score=alignment-error/support/max(tolerance,1e-8)*0.1;
+ if(score>*best||(score==*best&&i<(*out).state.z)){
+  *best=score;
+  *out=CardTexelLookup(vec4u(1u,queryStatus,i,card.ids.x),vec4u(tx0,tx1,tx2,tx3),vec4f(tw0,tw1,tw2,tw3)/support);
+ }
+}
+// Radiance-only card lookup: uses the self-validating trailing per-owner BVH
+// when present, falling back to the physical owner linked list otherwise.
+fn lookupCardTexels(position: vec3f, hitNormal: vec3f, instanceId: u32, projectionMargin: f32, queryStatus: u32, cardCount: u32, resolution: u32) -> CardTexelLookup {
+ var out=CardTexelLookup(vec4u(2u,queryStatus,0xffffffffu,instanceId),vec4u(0xffffffffu),vec4f(0));
  var best=-1.0;
- let count=min(cardCount,arrayLength(&cards));
- var cursor=firstOwnerCard(instanceId,count);var previous=0u;
+ let totalSlots=arrayLength(&cards);
+ let count=min(cardCount,totalSlots);
+ let atlasWidth=textureDimensions(f0).x;
+ if((atlasWidth|textureDimensions(albedo).x|textureDimensions(emission).x)==0u){return out;}
+ let tilesPerRow=atlasWidth/resolution;
+ let maxLocal=vec2u(resolution-1u);
+ let rank=firstOwnerCardRank(instanceId,count);
+ if(rank==0xffffffffu){return out;}
+ if(totalSlots>=5u&&((totalSlots-1u)&3u)==0u){
+  let cap=(totalSlots-1u)>>2u;
+  let trailer=cards[totalSlots-1u].ids;
+  if(trailer.x==1128420936u&&trailer.y==cap&&trailer.w==count){
+   let ownerEntry=cards[cap+rank].ids;
+   if(ownerEntry.x>=cap*2u&&ownerEntry.x<totalSlots-1u){
+    var stack:array<u32,16>;
+    var sp=1u;
+    stack[0]=ownerEntry.x;
+    let invRes=1.0/f32(resolution);
+    while(sp>0u){
+     sp-=1u;
+     let node=cards[stack[sp]];
+     let pad=projectionMargin+node.origin.w*invRes+node.u.w;
+     if(any(position<node.origin.xyz-vec3f(pad))||any(position>node.u.xyz+vec3f(pad))){continue;}
+     let maxAlign=max(hitNormal.x*node.v.x,hitNormal.x*node.n.x)
+      +max(hitNormal.y*node.v.y,hitNormal.y*node.n.y)
+      +max(hitNormal.z*node.v.z,hitNormal.z*node.n.z);
+     if(maxAlign<0.5||maxAlign<best){continue;}
+     if(node.ids.w!=0u){
+      let c0=node.ids.y;
+      if(c0<count){evalCardCandidate(c0,cards[c0],position,hitNormal,projectionMargin,queryStatus,resolution,atlasWidth,tilesPerRow,maxLocal,&best,&out);}
+      let c1=u32(node.n.w);
+      if(node.ids.w>=2u&&c1<count){evalCardCandidate(c1,cards[c1],position,hitNormal,projectionMargin,queryStatus,resolution,atlasWidth,tilesPerRow,maxLocal,&best,&out);}
+     }else if(sp+2u<=16u){
+      stack[sp]=u32(node.n.w);sp+=1u;
+      stack[sp]=node.ids.y;sp+=1u;
+     }
+    }
+    if(ownerEntry.y!=0u&&(out.state.x==2u||(out.state.x==1u&&ownerEntry.y>out.state.z+1u))){out.state.x=3u;}
+    return out;
+   }
+  }
+ }
+ var cursor=cards[rank].ids.z;var previous=0u;
  while(cursor!=0u){
   let i=cursor-1u;if(i>=count||cursor<=previous){break;}previous=cursor;
   let card=cards[i];cursor=card.ids.w;if(card.ids.x!=instanceId){break;}
-  if(card.ids.y!=1u){out.state.x=3u;continue;}
-  let alignment=dot(hitNormal,card.n.xyz);if(alignment<0.5){continue;}
-  let rel=position-card.origin.xyz;let uv=vec2f(dot(rel,card.u.xyz)/card.u.w,dot(rel,card.v.xyz)/card.v.w);
-  // The caller owns the world-space projection margin and its approximation.
-  // Preserve depth/orientation tests when admitting a point outside the silhouette.
-  // Interior points have exact zero edge distance. Keep that decision separate
-  // from GPU distance arithmetic, especially for zero-allowance visibility hits.
-  if(any(uv<vec2f(0))||any(uv>vec2f(1))){
-   let edge=clamp(uv,vec2f(0),vec2f(1));
-   if(length((uv-edge)*vec2f(card.u.w,card.v.w))>projectionMargin){continue;}
-  }
-  let depth=-dot(rel,card.n.xyz)/card.n.w;
-  let pixelRadius=0.5*length(vec2f(card.u.w,card.v.w))/f32(resolution);
-  let tolerance=projectionMargin+pixelRadius+card.n.w/1024.0;
-  let xy=clamp(uv*f32(resolution)-vec2f(0.5),vec2f(0),vec2f(f32(resolution-1u)));
-  let base=vec2u(floor(xy));let fraction=fract(xy);
-  let tile=vec2u(i%(textureDimensions(f0).x/resolution),i/(textureDimensions(f0).x/resolution))*resolution;
-  var texels=vec4u(0xffffffffu);var weights=vec4f(0);
-  var a=vec4f(0);var e=vec4f(0);var specular=vec3f(0);var n=vec3f(0);var z=0.0;var error=0.0;var materialFlags=0u;var materialWeight=-1.0;
-  for(var tap=0u;tap<4u;tap++){
-   let offset=vec2u(tap&1u,tap>>1u);
-   let axisWeight=select(vec2f(1)-fraction,fraction,offset>vec2u(0));let weight=axisWeight.x*axisWeight.y;
-   if(weight<=0.0){continue;}
-   let pixel=vec2i(tile+min(base+offset,vec2u(resolution-1u)));
-   let material=textureLoad(f0,pixel,0);if((u32(material.w)&3u)!=1u){continue;}
-   let frame=textureLoad(normal,pixel,0);if(dot(decodeCardNormal(frame.zw),hitNormal)<0.5){continue;}
-   let sampleDepth=textureLoad(cardDepth,pixel,0);let delta=abs(depth-sampleDepth)*card.n.w;
-   if(delta>tolerance){continue;}
-   // Discrete material metadata follows the strongest accepted sample.
-   if(weight>materialWeight){materialFlags=u32(material.w);materialWeight=weight;}
-   texels[tap]=u32(pixel.y)*textureDimensions(f0).x+u32(pixel.x);weights[tap]=weight;
-   a+=textureLoad(albedo,pixel,0)*weight;e+=textureLoad(emission,pixel,0)*weight;specular+=material.xyz*weight;
-   n+=decodeCardNormal(frame.xy)*weight;z+=sampleDepth*weight;error+=delta*weight;
-  }
-  let support=dot(weights,vec4f(1));if(support<=0.0||length(n)<1e-10){continue;}
-  let score=alignment-error/support/max(tolerance,1e-8)*0.1;
-  if(score>best){best=score;out=Lookup(vec4u(1u,queryStatus,i,instanceId),a/support,vec4f(normalize(n),z/support),e/support,vec4f(specular/support,f32(materialFlags)),texels,weights/support);}
+  evalCardCandidate(i,card,position,hitNormal,projectionMargin,queryStatus,resolution,atlasWidth,tilesPerRow,maxLocal,&best,&out);
  }
+ return out;
+}
+fn lookupCardPoint(position: vec3f, hitNormal: vec3f, instanceId: u32, projectionMargin: f32, queryStatus: u32, cardCount: u32, resolution: u32) -> Lookup {
+ let tex=lookupCardTexels(position,hitNormal,instanceId,projectionMargin,queryStatus,cardCount,resolution);
+ var out=Lookup(tex.state,vec4f(0),vec4f(0),vec4f(0),vec4f(0),tex.texels,tex.weights);
+ if(tex.state.x!=1u){return out;}
+ let atlasWidth=textureDimensions(f0).x;
+ var a=vec4f(0);var e=vec4f(0);var specular=vec3f(0);var n=vec3f(0);var z=0.0;var materialFlags=0u;var materialWeight=-1.0;
+ if(tex.weights.x>0.0&&tex.texels.x!=0xffffffffu){
+  let pixel=vec2i(i32(tex.texels.x%atlasWidth),i32(tex.texels.x/atlasWidth));
+  let w=tex.weights.x;let material=textureLoad(f0,pixel,0);let frame=textureLoad(normal,pixel,0);
+  if(w>materialWeight){materialFlags=u32(material.w);materialWeight=w;}
+  a+=textureLoad(albedo,pixel,0)*w;e+=textureLoad(emission,pixel,0)*w;specular+=material.xyz*w;
+  n+=decodeCardNormal(frame.xy)*w;z+=textureLoad(cardDepth,pixel,0)*w;
+ }
+ if(tex.weights.y>0.0&&tex.texels.y!=0xffffffffu){
+  let pixel=vec2i(i32(tex.texels.y%atlasWidth),i32(tex.texels.y/atlasWidth));
+  let w=tex.weights.y;let material=textureLoad(f0,pixel,0);let frame=textureLoad(normal,pixel,0);
+  if(w>materialWeight){materialFlags=u32(material.w);materialWeight=w;}
+  a+=textureLoad(albedo,pixel,0)*w;e+=textureLoad(emission,pixel,0)*w;specular+=material.xyz*w;
+  n+=decodeCardNormal(frame.xy)*w;z+=textureLoad(cardDepth,pixel,0)*w;
+ }
+ if(tex.weights.z>0.0&&tex.texels.z!=0xffffffffu){
+  let pixel=vec2i(i32(tex.texels.z%atlasWidth),i32(tex.texels.z/atlasWidth));
+  let w=tex.weights.z;let material=textureLoad(f0,pixel,0);let frame=textureLoad(normal,pixel,0);
+  if(w>materialWeight){materialFlags=u32(material.w);materialWeight=w;}
+  a+=textureLoad(albedo,pixel,0)*w;e+=textureLoad(emission,pixel,0)*w;specular+=material.xyz*w;
+  n+=decodeCardNormal(frame.xy)*w;z+=textureLoad(cardDepth,pixel,0)*w;
+ }
+ if(tex.weights.w>0.0&&tex.texels.w!=0xffffffffu){
+  let pixel=vec2i(i32(tex.texels.w%atlasWidth),i32(tex.texels.w/atlasWidth));
+  let w=tex.weights.w;let material=textureLoad(f0,pixel,0);let frame=textureLoad(normal,pixel,0);
+  if(w>materialWeight){materialFlags=u32(material.w);materialWeight=w;}
+  a+=textureLoad(albedo,pixel,0)*w;e+=textureLoad(emission,pixel,0)*w;specular+=material.xyz*w;
+  n+=decodeCardNormal(frame.xy)*w;z+=textureLoad(cardDepth,pixel,0)*w;
+ }
+ out.albedoRoughness=a;out.normalDepth=vec4f(normalize(n),z);out.emissionMetallic=e;out.f0=vec4f(specular,f32(materialFlags));
  return out;
 }
 
@@ -1408,30 +1665,28 @@ fn worldCardRadiance(hit: Hit, projectionMargin: f32, pointSample: bool, ray: Ra
   // Approximate DF geometry keeps its uncertainty at the Card projection seam;
   // it never borrows the exact-triangle facing or primitive qualification.
   let margin=select(projectionMargin,max(projectionMargin,hit.metrics.y),(hit.state.y&0x20000000u)!=0u);
-  let lookup=lookupCardPoint(hit.position.xyz,hit.normal.xyz,candidates.ids[k],margin,hit.state.x,settings.x,settings.y);
+  let lookup=lookupCardTexels(hit.position.xyz,hit.normal.xyz,candidates.ids[k],margin,hit.state.x,settings.x,settings.y);
   if(lookup.state.x!=1u){continue;}
-  var radiance=vec3f(0);var nearest=0u;
-  for(var t=0u;t<4u;t++){
-   if(lookup.texels[t]==0xffffffffu){continue;}
-   if(lookup.weights[t]>lookup.weights[nearest]){nearest=t;}
-  }
+  var nearestTexel=lookup.texels.x;var nearestW=select(-1.0,lookup.weights.x,lookup.texels.x!=0xffffffffu);
+  if(lookup.texels.y!=0xffffffffu&&lookup.weights.y>nearestW){nearestTexel=lookup.texels.y;nearestW=lookup.weights.y;}
+  if(lookup.texels.z!=0xffffffffu&&lookup.weights.z>nearestW){nearestTexel=lookup.texels.z;nearestW=lookup.weights.z;}
+  if(lookup.texels.w!=0xffffffffu&&lookup.weights.w>nearestW){nearestTexel=lookup.texels.w;nearestW=lookup.weights.w;}
   if(!WORLD_HIT_NORMAL_EXACT && (hit.state.y&0x80000000u)==0u){
-   let texel=lookup.texels[nearest];let width=textureDimensions(normal).x;
-   let pixel=vec2i(i32(texel%width),i32(texel/width));
+   let width=textureDimensions(normal).x;
+   let pixel=vec2i(i32(nearestTexel%width),i32(nearestTexel/width));
    let geometric=decodeCardNormal(textureLoad(normal,pixel,0).zw);
    if(dot(ray.direction,geometric)>0.0){return vec4f(0,0,0,2.0);}
   }
+  var radiance=vec3f(0);
   if(pointSample){
-   let value=cardLit[lookup.texels[nearest]];
+   let value=cardLit[nearestTexel];
    if(!(value.w>0.0)){return vec4f(0,0,0,-1);}
    radiance=value.xyz;
   }else{
-   for(var t=0u;t<4u;t++){
-    if(lookup.texels[t]==0xffffffffu||!(lookup.weights[t]>0.0)){continue;}
-    let value=cardLit[lookup.texels[t]];
-    if(!(value.w>0.0)){return vec4f(0,0,0,-1);}
-    radiance+=value.xyz*lookup.weights[t];
-   }
+   if(lookup.texels.x!=0xffffffffu&&lookup.weights.x>0.0){let v=cardLit[lookup.texels.x];if(!(v.w>0.0)){return vec4f(0,0,0,-1);}radiance+=v.xyz*lookup.weights.x;}
+   if(lookup.texels.y!=0xffffffffu&&lookup.weights.y>0.0){let v=cardLit[lookup.texels.y];if(!(v.w>0.0)){return vec4f(0,0,0,-1);}radiance+=v.xyz*lookup.weights.y;}
+   if(lookup.texels.z!=0xffffffffu&&lookup.weights.z>0.0){let v=cardLit[lookup.texels.z];if(!(v.w>0.0)){return vec4f(0,0,0,-1);}radiance+=v.xyz*lookup.weights.z;}
+   if(lookup.texels.w!=0xffffffffu&&lookup.weights.w>0.0){let v=cardLit[lookup.texels.w];if(!(v.w>0.0)){return vec4f(0,0,0,-1);}radiance+=v.xyz*lookup.weights.w;}
   }
   return vec4f(radiance,1.0);
  }

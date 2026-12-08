@@ -23,7 +23,7 @@
 // `EXTENSION_ALLOWLIST` in place; each addition lands under its own feat-*
 // loop with breaking-change registry entry.
 
-import { err, type GltfError, gltfErr, ok, type Result } from './errors.js';
+import { type GltfError, gltfFailure, ok, type Result } from './errors.js';
 
 /** Public supported extension list used by the required/used declaration gate. */
 export const EXTENSION_ALLOWLIST: readonly string[] = [
@@ -84,12 +84,10 @@ export function checkExtensions(
   const required = json.extensionsRequired ?? [];
   for (const ext of required) {
     if (!SUPPORTED_EXTENSIONS.includes(ext)) {
-      return err(
-        gltfErr('gltf-extension-unsupported', {
-          extension: ext,
-          source: 'extensionsRequired',
-        }),
-      );
+      return gltfFailure('gltf-extension-unsupported', {
+        extension: ext,
+        source: 'extensionsRequired',
+      });
     }
   }
 

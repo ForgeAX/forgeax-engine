@@ -140,9 +140,7 @@ afterEach(() => vi.restoreAllMocks());
       defaultNormalTextureView: { __label: 'default-normal-view' },
       perPassResources: {
         configured: true,
-        fxaaPipeline: null,
-        fxaaBindGroupLayout: null,
-        fxaaSampler: null,
+        getFxaaResources: undefined,
         shadowTexture: null,
         shadowMapSize: 0,
         shadowCascadeCount: 0,

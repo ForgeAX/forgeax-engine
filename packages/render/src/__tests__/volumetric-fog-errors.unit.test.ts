@@ -33,12 +33,12 @@ describe('VolumetricFog structured error contract', () => {
     }
   });
 
-  it('keeps volume budget overflow as a closed error', () => {
-    const result = extractVolumetricFog(Array.from({ length: 12 }, () => base));
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.error.code).toBe('volume-owner-conflict');
-      expect(result.error.detail).toMatchObject({ ownerCount: 12 });
+  it('reports volume budget overflow as a closed warning beside the kept owners', () => {
+    const result = extractVolumetricFog(Array.from({ length: 12 }, () => base)).unwrap();
+    expect(result.status === 'available' && result.fogs.length).toBe(11);
+    if (result.status === 'available') {
+      expect(result.budget?.code).toBe('volume-owner-budget-exceeded');
+      expect(result.budget?.detail).toMatchObject({ ownerCount: 12, budget: 11, dropped: [11] });
     }
   });
 

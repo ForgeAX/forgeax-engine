@@ -12,8 +12,19 @@ import type {
   WaterBodyAsset,
   WaterExclusionVolumeSnapshot,
 } from './contracts.js';
+import {
+  vecAdd as add,
+  vecCross as cross,
+  vecDot as dot,
+  inverseTransformPoint,
+  pointBoundsXZ,
+  vecScale as scale,
+  vecSub as subtract,
+  transformPoint,
+} from './mesh-transforms.js';
 import { requireWaterValue } from './required-value.js';
 import { validateWaterRuntimeBody } from './validate.js';
+import { finite, finiteVec, positive, safeInt } from './validation-schema.js';
 
 type Face = Vec3[];
 type Convex = Face[];
@@ -44,27 +55,32 @@ const failure = (expected: string, detail: unknown): Result<never, AssetError> =
       detail: { field: 'water-physics-candidate', got: detail },
     }),
   );
-const add = (a: Vec3, b: Vec3): Vec3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-const subtract = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const scale = (a: Vec3, value: number): Vec3 => [a[0] * value, a[1] * value, a[2] * value];
-const dot = (a: Vec3, b: Vec3): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: Vec3, b: Vec3): Vec3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
 const length = (a: Vec3): number => Math.hypot(...a);
 const normalize = (a: Vec3): Vec3 => scale(a, 1 / (length(a) || 1));
 const key = (point: Vec3): string => point.map((value) => Math.round(value * 1e7) / 1e7).join(',');
 const uniquePoints = (faces: readonly Face[]): Vec3[] => [
   ...new Map(faces.flat().map((point) => [key(point), point])).values(),
 ];
+const BOX_FACES = [
+  [0, 1, 3, 2],
+  [4, 6, 7, 5],
+  [0, 4, 5, 1],
+  [2, 3, 7, 6],
+  [0, 2, 6, 4],
+  [1, 5, 7, 3],
+] as const;
+const sortCoplanar = (points: Vec3[], center: Vec3, u: Vec3, v: Vec3): Vec3[] =>
+  points.sort(
+    (a, b) =>
+      Math.atan2(dot(subtract(a, center), v), dot(subtract(a, center), u)) -
+      Math.atan2(dot(subtract(b, center), v), dot(subtract(b, center), u)),
+  );
 const positiveVolume = (points: readonly Vec3[]): boolean => {
   if (points.length < 4) return false;
   const origin = requireWaterValue(points[0]);
   for (let a = 1; a < points.length - 2; a++)
     for (let b = a + 1; b < points.length - 1; b++)
-      for (let c = b + 1; c < points.length; c++) {
+      for (let c = b + 1; c < points.length; c++)
         if (
           Math.abs(
             dot(
@@ -77,30 +93,8 @@ const positiveVolume = (points: readonly Vec3[]): boolean => {
           ) > 1e-10
         )
           return true;
-      }
   return false;
 };
-
-function boxPoly(min: Vec3, max: Vec3): Convex {
-  const p: readonly [Vec3, Vec3, Vec3, Vec3, Vec3, Vec3, Vec3, Vec3] = [
-    [min[0], min[1], min[2]],
-    [min[0], min[1], max[2]],
-    [min[0], max[1], min[2]],
-    [min[0], max[1], max[2]],
-    [max[0], min[1], min[2]],
-    [max[0], min[1], max[2]],
-    [max[0], max[1], min[2]],
-    [max[0], max[1], max[2]],
-  ];
-  return [
-    [p[0], p[1], p[3], p[2]],
-    [p[4], p[6], p[7], p[5]],
-    [p[0], p[4], p[5], p[1]],
-    [p[2], p[3], p[7], p[6]],
-    [p[0], p[2], p[6], p[4]],
-    [p[1], p[5], p[7], p[3]],
-  ];
-}
 
 function boxCorners(min: Vec3, max: Vec3): Vec3[] {
   return [
@@ -113,6 +107,11 @@ function boxCorners(min: Vec3, max: Vec3): Vec3[] {
     [max[0], max[1], min[2]],
     [max[0], max[1], max[2]],
   ];
+}
+
+function boxPoly(min: Vec3, max: Vec3): Convex {
+  const p = boxCorners(min, max);
+  return BOX_FACES.map((face) => face.map((idx) => requireWaterValue(p[idx])));
 }
 
 function trianglePrism(
@@ -170,14 +169,7 @@ function bodyConvexes(
     return descriptor.version === 1 && descriptor.customMesh
       ? ok([])
       : failure('Cooked Custom trimesh payload', body.collision.meshGuid);
-  const [minX, maxX] = [
-    Math.min(...descriptor.footprint.outer.map((point) => point[0])),
-    Math.max(...descriptor.footprint.outer.map((point) => point[0])),
-  ];
-  const [minZ, maxZ] = [
-    Math.min(...descriptor.footprint.outer.map((point) => point[1])),
-    Math.max(...descriptor.footprint.outer.map((point) => point[1])),
-  ];
+  const [minX, minZ, maxX, maxZ] = pointBoundsXZ(descriptor.footprint.outer, 1);
   const minY = descriptor.minimumYM,
     maxY = descriptor.maximumYM;
   if (!(maxX > minX && maxZ > minZ && maxY > minY))
@@ -210,17 +202,16 @@ function bodyConvexes(
         )
       : failure('Custom collision polygon triangulates into convex prisms', points);
   }
-  if (body.type === 'ocean') {
+  if (body.type === 'ocean')
     return oceanCollisionConvex(bodyWorldMatrixM, [minX, minY, minZ], [maxX, maxY, maxZ]);
-  }
   if (body.type === 'lake') {
-    const worldBoundsForLake = worldBounds(
-      boxCorners([minX, minY, minZ], [maxX, maxY, maxZ]),
-      bodyWorldMatrixM,
+    const frame = unscaledBodyFrame(bodyWorldMatrixM);
+    const bounds = pointBounds(
+      boxCorners([minX, minY, minZ], [maxX, maxY, maxZ]).map((point) =>
+        transformPoint(bodyWorldMatrixM, point),
+      ),
     );
-    const localPoints = boxCorners(worldBoundsForLake.min, worldBoundsForLake.max).map((point) =>
-      inverseTransformPositionNoScale(bodyWorldMatrixM, point),
-    );
+    const localPoints = boxCorners(bounds.min, bounds.max).map(frame.toLocal);
     if (!localPoints.every((point): point is Vec3 => point !== undefined))
       return failure(
         'invertible Body transform for world-AABB Lake collision box',
@@ -237,24 +228,15 @@ function oceanCollisionConvex(
   [maxX, maxY, maxZ]: Vec3,
 ): Result<Convex[], AssetError> {
   const localCenter: Vec3 = [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2];
-  const worldCenter = transformPositionNoScale(bodyWorldMatrixM, localCenter);
-  const halfExtents: Vec3 = [(maxX - minX) / 2, (maxY - minY) / 2, (maxZ - minZ) / 2];
-  const points: Vec3[] = [];
-  for (const x of [-halfExtents[0], halfExtents[0]])
-    for (const y of [-halfExtents[1], halfExtents[1]])
-      for (const z of [-halfExtents[2], halfExtents[2]]) {
-        const local = inverseTransformPositionNoScale(bodyWorldMatrixM, [
-          worldCenter[0] + x,
-          worldCenter[1] + y,
-          worldCenter[2] + z,
-        ]);
-        if (!local)
-          return failure(
-            'invertible Body transform for world-space Ocean collision box',
-            bodyWorldMatrixM,
-          );
-        points.push(local);
-      }
+  const frame = unscaledBodyFrame(bodyWorldMatrixM);
+  const center = frame.toWorld(localCenter);
+  const half: Vec3 = [(maxX - minX) / 2, (maxY - minY) / 2, (maxZ - minZ) / 2];
+  const points = boxCorners(subtract(center, half), add(center, half)).map(frame.toLocal);
+  if (!points.every((point): point is Vec3 => point !== undefined))
+    return failure(
+      'invertible Body transform for world-space Ocean collision box',
+      bodyWorldMatrixM,
+    );
   return ok([convexHullFaces(points)]);
 }
 
@@ -278,80 +260,43 @@ function convexHullFaces(points: readonly Vec3[]): Convex {
           (_, index) => Math.abs(requireWaterValue(offsets[index])) <= 1e-8,
         );
         const center = scale(coplanar.reduce(add, [0, 0, 0]), 1 / coplanar.length);
-        const n = normalize(normal);
         const u = normalize(subtract(requireWaterValue(coplanar[0]), center));
-        const v = cross(n, u);
-        coplanar.sort(
-          (a, b) =>
-            Math.atan2(dot(subtract(a, center), v), dot(subtract(a, center), u)) -
-            Math.atan2(dot(subtract(b, center), v), dot(subtract(b, center), u)),
-        );
-        const faceKey = coplanar.map(key).sort().join('|');
-        faces.set(faceKey, coplanar);
+        sortCoplanar(coplanar, center, u, cross(normalize(normal), u));
+        faces.set(coplanar.map(key).sort().join('|'), coplanar);
       }
   return [...faces.values()];
 }
 
-function transformPoint(matrix: readonly number[], point: Vec3): Vec3 {
-  return [
-    requireWaterValue(matrix[0]) * point[0] +
-      requireWaterValue(matrix[4]) * point[1] +
-      requireWaterValue(matrix[8]) * point[2] +
-      requireWaterValue(matrix[12]),
-    requireWaterValue(matrix[1]) * point[0] +
-      requireWaterValue(matrix[5]) * point[1] +
-      requireWaterValue(matrix[9]) * point[2] +
-      requireWaterValue(matrix[13]),
-    requireWaterValue(matrix[2]) * point[0] +
-      requireWaterValue(matrix[6]) * point[1] +
-      requireWaterValue(matrix[10]) * point[2] +
-      requireWaterValue(matrix[14]),
+function unscaledBodyFrame(matrix: readonly number[]) {
+  const axis = (offset: number): Vec3 =>
+    normalize([
+      requireWaterValue(matrix[offset]),
+      requireWaterValue(matrix[offset + 1]),
+      requireWaterValue(matrix[offset + 2]),
+    ]);
+  const x = axis(0),
+    y = axis(4),
+    z = axis(8);
+  const origin: Vec3 = [
+    requireWaterValue(matrix[12]),
+    requireWaterValue(matrix[13]),
+    requireWaterValue(matrix[14]),
   ];
-}
-
-function transformPositionNoScale(matrix: readonly number[], point: Vec3): Vec3 {
-  const axes: Vec3[] = [
-    [requireWaterValue(matrix[0]), requireWaterValue(matrix[1]), requireWaterValue(matrix[2])],
-    [requireWaterValue(matrix[4]), requireWaterValue(matrix[5]), requireWaterValue(matrix[6])],
-    [requireWaterValue(matrix[8]), requireWaterValue(matrix[9]), requireWaterValue(matrix[10])],
-  ];
-  const normalizedAxes = axes.map((axis) => normalize(axis));
-  const coordinate = (row: 0 | 1 | 2) =>
-    requireWaterValue(requireWaterValue(normalizedAxes[0])[row]) * point[0] +
-    requireWaterValue(requireWaterValue(normalizedAxes[1])[row]) * point[1] +
-    requireWaterValue(requireWaterValue(normalizedAxes[2])[row]) * point[2] +
-    requireWaterValue(matrix[12 + row]);
-  return [coordinate(0), coordinate(1), coordinate(2)];
-}
-
-function inverseTransformPoint(matrix: readonly number[], point: Vec3): Vec3 | undefined {
-  const c0: Vec3 = [
-      requireWaterValue(matrix[0]),
-      requireWaterValue(matrix[1]),
-      requireWaterValue(matrix[2]),
-    ],
-    c1: Vec3 = [
-      requireWaterValue(matrix[4]),
-      requireWaterValue(matrix[5]),
-      requireWaterValue(matrix[6]),
-    ],
-    c2: Vec3 = [
-      requireWaterValue(matrix[8]),
-      requireWaterValue(matrix[9]),
-      requireWaterValue(matrix[10]),
-    ];
-  const det = dot(c0, cross(c1, c2));
-  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return undefined;
-  const relative: Vec3 = [
-    point[0] - requireWaterValue(matrix[12]),
-    point[1] - requireWaterValue(matrix[13]),
-    point[2] - requireWaterValue(matrix[14]),
-  ];
-  return [
-    dot(relative, cross(c1, c2)) / det,
-    dot(relative, cross(c2, c0)) / det,
-    dot(relative, cross(c0, c1)) / det,
-  ];
+  const invertible = !(length(x) < 1e-9 || length(y) < 1e-9 || length(z) < 1e-9);
+  return {
+    toWorld(point: Vec3): Vec3 {
+      return [
+        x[0] * point[0] + y[0] * point[1] + z[0] * point[2] + origin[0],
+        x[1] * point[0] + y[1] * point[1] + z[1] * point[2] + origin[1],
+        x[2] * point[0] + y[2] * point[1] + z[2] * point[2] + origin[2],
+      ];
+    },
+    toLocal(point: Vec3): Vec3 | undefined {
+      if (!invertible) return undefined;
+      const relative = subtract(point, origin);
+      return [dot(relative, x), dot(relative, y), dot(relative, z)];
+    },
+  };
 }
 
 function bakedSurfaceInBounds(
@@ -431,10 +376,7 @@ function riverConvexesWithBake(
             segmentIndex,
             hullIndex,
           });
-        const minX = Math.min(...worldPoints.map((point) => point[0])),
-          maxX = Math.max(...worldPoints.map((point) => point[0]));
-        const minZ = Math.min(...worldPoints.map((point) => point[2])),
-          maxZ = Math.max(...worldPoints.map((point) => point[2]));
+        const [minX, minZ, maxX, maxZ] = pointBoundsXZ(worldPoints, 2);
         const maximumSurface = bakedSurfaceInBounds(grid, minX, maxX, minZ, maxZ);
         if (maximumSurface === undefined) {
           pieces.push(convexHullFaces(localPoints));
@@ -463,79 +405,25 @@ function riverConvexesWithBake(
 
 function validateRiverBakeCollisionGrid(grid: WaterBakedQueryGrid): Result<void, AssetError> {
   if (
-    !Number.isSafeInteger(grid.width) ||
-    !Number.isSafeInteger(grid.height) ||
-    grid.width < 3 ||
-    grid.height < 3 ||
-    !Number.isFinite(grid.originY) ||
-    !grid.originXZ.every(Number.isFinite) ||
-    !grid.spacingXZ.every((value) => Number.isFinite(value) && value > 0) ||
+    !safeInt(3)(grid.width) ||
+    !safeInt(3)(grid.height) ||
+    !finite(grid.originY) ||
+    !finiteVec(grid.originXZ, 2) ||
+    !grid.spacingXZ.every(positive) ||
     grid.samples.length !== grid.width * grid.height * 4 ||
-    !grid.samples.every(Number.isFinite) ||
+    !grid.samples.every(finite) ||
     grid.samples.some((value, index) => index % 4 === 1 && value < 0)
   )
     return failure('finite RGBA River Bake grid on its accepted world lattice', grid);
   return ok(undefined);
 }
 
-function inverseTransformPositionNoScale(matrix: readonly number[], point: Vec3): Vec3 | undefined {
-  const axes: Vec3[] = [
-    [requireWaterValue(matrix[0]), requireWaterValue(matrix[1]), requireWaterValue(matrix[2])],
-    [requireWaterValue(matrix[4]), requireWaterValue(matrix[5]), requireWaterValue(matrix[6])],
-    [requireWaterValue(matrix[8]), requireWaterValue(matrix[9]), requireWaterValue(matrix[10])],
-  ];
-  const normalizedAxes = axes.map((axis) => normalize(axis));
-  if (normalizedAxes.some((axis) => length(axis) < 1e-9)) return undefined;
-  const relative: Vec3 = [
-    point[0] - requireWaterValue(matrix[12]),
-    point[1] - requireWaterValue(matrix[13]),
-    point[2] - requireWaterValue(matrix[14]),
-  ];
-  return [
-    dot(relative, requireWaterValue(normalizedAxes[0])),
-    dot(relative, requireWaterValue(normalizedAxes[1])),
-    dot(relative, requireWaterValue(normalizedAxes[2])),
-  ];
-}
-
-function exclusionCornersInBody(
-  exclusion: WaterExclusionVolumeSnapshot,
-  bodyWorldMatrixM: readonly number[],
-  noScale = false,
-): Vec3[] | undefined {
-  const points: Vec3[] = [];
-  for (const x of [-exclusion.halfExtentsM[0], exclusion.halfExtentsM[0]])
-    for (const y of [-exclusion.halfExtentsM[1], exclusion.halfExtentsM[1]])
-      for (const z of [-exclusion.halfExtentsM[2], exclusion.halfExtentsM[2]]) {
-        const localExclusionPoint: Vec3 = [
-          exclusion.centerM[0] + x,
-          exclusion.centerM[1] + y,
-          exclusion.centerM[2] + z,
-        ];
-        const worldPoint = transformPoint(exclusion.worldMatrixM, localExclusionPoint);
-        const bodyPoint = noScale
-          ? inverseTransformPositionNoScale(bodyWorldMatrixM, worldPoint)
-          : inverseTransformPoint(bodyWorldMatrixM, worldPoint);
-        if (!bodyPoint) return undefined;
-        points.push(bodyPoint);
-      }
-  return points;
-}
-
 function cutterPlanes(corners: readonly Vec3[]): Plane[] {
   const center = scale(corners.reduce(add, [0, 0, 0]), 1 / corners.length);
-  const faces = [
-    [0, 1, 3, 2],
-    [4, 6, 7, 5],
-    [0, 4, 5, 1],
-    [2, 3, 7, 6],
-    [0, 2, 6, 4],
-    [1, 5, 7, 3],
-  ];
-  return faces.map((indices) => {
-    const p0 = requireWaterValue(corners[requireWaterValue(indices[0])]),
-      p1 = requireWaterValue(corners[requireWaterValue(indices[1])]),
-      p2 = requireWaterValue(corners[requireWaterValue(indices[2])]);
+  return BOX_FACES.map(([i0, i1, i2]) => {
+    const p0 = requireWaterValue(corners[i0]),
+      p1 = requireWaterValue(corners[i1]),
+      p2 = requireWaterValue(corners[i2]);
     let normal = normalize(cross(subtract(p1, p0), subtract(p2, p0)));
     if (dot(normal, subtract(p0, center)) < 0) normal = scale(normal, -1);
     return { normal, distance: dot(normal, p0) };
@@ -579,14 +467,8 @@ function clip(poly: Convex, plane: Plane, keepInside: boolean): Convex {
       center = scale(points.reduce(add, [0, 0, 0]), 1 / points.length);
     const reference =
       Math.abs(plane.normal[0]) < 0.8 ? ([1, 0, 0] satisfies Vec3) : ([0, 1, 0] satisfies Vec3);
-    const u = normalize(cross(plane.normal, reference)),
-      v = cross(plane.normal, u);
-    points.sort(
-      (a, b) =>
-        Math.atan2(dot(subtract(a, center), v), dot(subtract(a, center), u)) -
-        Math.atan2(dot(subtract(b, center), v), dot(subtract(b, center), u)),
-    );
-    clippedFaces.push(points);
+    const u = normalize(cross(plane.normal, reference));
+    clippedFaces.push(sortCoplanar(points, center, u, cross(plane.normal, u)));
   }
   return clippedFaces;
 }
@@ -603,43 +485,18 @@ function subtractBox(poly: Convex, planes: readonly Plane[]): Convex[] {
   return outside;
 }
 
-function worldBounds(
-  points: readonly Vec3[],
-  matrix: readonly number[],
-  noScale = false,
-): Readonly<{ min: Vec3; max: Vec3 }> {
-  const world = points.map((point) =>
-    noScale ? transformPositionNoScale(matrix, point) : transformPoint(matrix, point),
-  );
-  const minimum = (axis: 0 | 1 | 2) =>
-    Math.min(...world.map((point) => requireWaterValue(point[axis])));
-  const maximum = (axis: 0 | 1 | 2) =>
-    Math.max(...world.map((point) => requireWaterValue(point[axis])));
-  return {
-    min: [minimum(0), minimum(1), minimum(2)],
-    max: [maximum(0), maximum(1), maximum(2)],
-  };
-}
-
-function exclusionBounds(
-  exclusion: WaterExclusionVolumeSnapshot,
-): Readonly<{ min: Vec3; max: Vec3 }> {
-  const corners: Vec3[] = [];
-  for (const x of [-exclusion.halfExtentsM[0], exclusion.halfExtentsM[0]])
-    for (const y of [-exclusion.halfExtentsM[1], exclusion.halfExtentsM[1]])
-      for (const z of [-exclusion.halfExtentsM[2], exclusion.halfExtentsM[2]])
-        corners.push(
-          transformPoint(exclusion.worldMatrixM, [
-            exclusion.centerM[0] + x,
-            exclusion.centerM[1] + y,
-            exclusion.centerM[2] + z,
-          ]),
-        );
-  const minimum = (axis: 0 | 1 | 2) =>
-    Math.min(...corners.map((point) => requireWaterValue(point[axis])));
-  const maximum = (axis: 0 | 1 | 2) =>
-    Math.max(...corners.map((point) => requireWaterValue(point[axis])));
-  return { min: [minimum(0), minimum(1), minimum(2)], max: [maximum(0), maximum(1), maximum(2)] };
+function pointBounds(points: readonly Vec3[]): { min: Vec3; max: Vec3 } {
+  const min: [number, number, number] = [Infinity, Infinity, Infinity];
+  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  for (const [x, y, z] of points) {
+    min[0] = Math.min(min[0], x);
+    min[1] = Math.min(min[1], y);
+    min[2] = Math.min(min[2], z);
+    max[0] = Math.max(max[0], x);
+    max[1] = Math.max(max[1], y);
+    max[2] = Math.max(max[2], z);
+  }
+  return { min, max };
 }
 
 function overlaps(a: { min: Vec3; max: Vec3 }, b: { min: Vec3; max: Vec3 }): boolean {
@@ -656,18 +513,17 @@ function subtractWaterCollisionExclusions(
   },
   pieces: Convex[],
 ): Result<Convex[], AssetError> {
-  const bodyPoints = pieces.flatMap(uniquePoints);
-  const bodyBounds = worldBounds(bodyPoints, input.bodyWorldMatrixM, input.body.type === 'ocean');
+  if (input.body.type !== 'ocean' || input.exclusionVolumes.length === 0) return ok(pieces);
+  const frame = unscaledBodyFrame(input.bodyWorldMatrixM);
+  const bodyBounds = pointBounds(pieces.flatMap(uniquePoints).map(frame.toWorld));
   for (const exclusion of input.exclusionVolumes) {
-    if (input.body.type !== 'ocean') break;
-    const bounds = exclusionBounds(exclusion);
-    if (!overlaps(bodyBounds, bounds)) continue;
-    const corners = exclusionCornersInBody(
-      exclusion,
-      input.bodyWorldMatrixM,
-      input.body.type === 'ocean',
-    );
-    if (!corners)
+    const worldCorners = boxCorners(
+      subtract(exclusion.centerM, exclusion.halfExtentsM),
+      add(exclusion.centerM, exclusion.halfExtentsM),
+    ).map((point) => transformPoint(exclusion.worldMatrixM, point));
+    if (!overlaps(bodyBounds, pointBounds(worldCorners))) continue;
+    const corners = worldCorners.map(frame.toLocal);
+    if (!corners.every((point): point is Vec3 => point !== undefined))
       return failure(
         'invertible Body transform for exclusion collision cooking',
         input.bodyWorldMatrixM,
@@ -714,7 +570,7 @@ function waterCandidateSourceTransform(
 /** Build a single Physics-owned candidate, with exclusions applied as exact convex half-space differences. */
 export function buildWaterPhysicsCandidateInput(
   input: WaterPhysicsCandidateInput,
-): Result<DerivedPhysicsCandidateInput, AssetError> {
+): Result<DerivedPhysicsCandidateInput & { readonly inputDigest: string }, AssetError> {
   const projection = waterBorrowedWorldToBody(input);
   if (!projection.ok) return projection;
   const borrowedWorldToBody = projection.value;

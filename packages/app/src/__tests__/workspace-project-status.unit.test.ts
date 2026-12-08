@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import type { EngineWorkspaceProjectLifecycle } from '../workspace';
-import { snapshotEngineWorkspaceProjectStatus } from '../workspace-project-status';
+import { snapshotEngineWorkspaceProjectStatus } from '../workspace';
 
 it('detaches preparation snapshots without changing lifecycle readiness', () => {
   const lifecycle: EngineWorkspaceProjectLifecycle = {

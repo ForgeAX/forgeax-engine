@@ -8,6 +8,12 @@ import { resolve as resolveImport } from 'import-meta-resolve';
 import { localEnginePackageRoot } from '../engine-binding.js';
 import { nativeModuleIdentity, resolveNativeModuleKey } from './native-module-identity.js';
 
+export function packProgramImportIdentities(imports: Readonly<Record<string, PackProgramImport>>) {
+  return Object.fromEntries(
+    Object.entries(imports).map(([name, binding]) => [name, binding.identity]),
+  );
+}
+
 export const PACK_PROGRAM_ENGINE_IMPORTS = [
   '@forgeax/engine/ecs',
   '@forgeax/engine/scene',
@@ -20,16 +26,19 @@ export const PACK_PROGRAM_ENGINE_IMPORTS = [
 /** One code identity for the delivered Engine closure, independent of checkout location. */
 export async function runtimeProgramIdentity(manifestPath: string): Promise<string> {
   const require = createRequire(manifestPath);
-  const seen = new Set<string>();
+  const visitedManifests = new Set<string>();
+  const includedPackages = new Set<string>();
   const hash = createHash('sha256');
   const visit = async (manifestPath: string): Promise<void> => {
+    if (visitedManifests.has(manifestPath)) return;
+    visitedManifests.add(manifestPath);
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
       name: string;
       version: string;
       dependencies?: Record<string, string>;
     };
-    if (seen.has(manifest.name)) return;
-    seen.add(manifest.name);
+    if (includedPackages.has(manifest.name)) return;
+    includedPackages.add(manifest.name);
     hash.update(
       JSON.stringify({
         name: manifest.name,
@@ -47,9 +56,8 @@ export async function runtimeProgramIdentity(manifestPath: string): Promise<stri
     }
     for (const name of Object.keys(manifest.dependencies ?? {})
       .filter((name) => name.startsWith('@forgeax/engine-'))
-      .sort()) {
+      .sort())
       await visit(require.resolve(`${name}/package.json`, { paths: [dirname(manifestPath)] }));
-    }
   };
   await visit(manifestPath);
   return `sha256:${hash.digest('hex')}`;
@@ -75,12 +83,8 @@ async function selectProgramEngine(root: string, projectManifest: string) {
       ? createRequire(projectManifest).resolve('@forgeax/engine/package.json')
       : resolve(packageRoot, 'package.json');
   const parent = pathToFileURL(manifest).href;
-  if (
-    packageRoot !== undefined &&
-    resolveImport('@forgeax/engine/package.json', parent) !== parent
-  ) {
+  if (packageRoot !== undefined && resolveImport('@forgeax/engine/package.json', parent) !== parent)
     throw new TypeError(`engine-local-package-invalid: ${manifest}`);
-  }
   return {
     parent,
     local: packageRoot !== undefined,

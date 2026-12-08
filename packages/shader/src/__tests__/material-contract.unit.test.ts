@@ -489,7 +489,6 @@ describe('standard PBR transmission material contract', () => {
       STORAGE_BUFFER_AVAILABLE: true,
       CLUSTER_FORWARD_AVAILABLE: false,
       EXTENDED_LIGHTING_AVAILABLE: false,
-      PROBE_BLEND_AVAILABLE: false,
       VERTEX_COLOR_AVAILABLE: false,
     });
     expect(sceneIndex).toBeDefined();

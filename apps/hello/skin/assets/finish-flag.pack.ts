@@ -164,17 +164,9 @@ export default definePack({
       cloth: bakeClothSurface(flagGuid('panel'), mesh, control.positions, control.indices, {
         pinnedNodes: hoistPins,
         anchors: { hoist: hoistPins },
-        physics: {
-          stretch: { naturalFrequency: 24, dampingRatio: 0.5 },
-          bend: { naturalFrequency: 7, dampingRatio: 0.45 },
-          particleMass: 0.02,
-          particleRadius: 0.015,
-          linearDamping: 1.1,
-          friction: 0.4,
-          restitution: 0.02,
-          selfContacts: false,
-          tensionOnly: true,
-        },
+        // Cotton supplies mass, stiffness and friction; the extra drag suits the demo's wind.
+        // A flag should fold and stream, so it resists stretching only.
+        physics: { preset: 'cotton', linearDamping: 1.1, tensionOnly: true },
       }).unwrap(),
       pole: createCylinderGeometry(0.025, 0.025, 1.82, 24).unwrap(),
       ground: createBoxGeometry(18, 0.08, 18).unwrap(),

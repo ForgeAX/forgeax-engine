@@ -14,7 +14,6 @@ export { Layer } from './layer';
 export * from './lens-effects';
 export * from './light-function';
 export * from './light-helpers';
-export { LightProbe } from './light-probe';
 export * from './lines';
 export * from './mesh-filter';
 export * from './mesh-renderer';

@@ -4,16 +4,9 @@ import {
   STANDARD_MAX_LIGHT_COUNT,
   STANDARD_PIPELINE_ID,
   STANDARD_POST_STAGE_NAMES,
+  type StandardGiProfile,
 } from '../pipeline/standard-profile';
 import { validateRenderQualityBudgets } from '../quality';
-import {
-  freezeDiffuseGi,
-  freezeGlobalSdfGrid,
-  validateCardCapture,
-  validateDiffuseGi,
-  validateGlobalSdfRegion,
-} from '../raytracing/irradiance-field-plan';
-import { RAY_REFERENCE_LIMIT } from '../raytracing/scene';
 import type { RenderProfile } from '../render-contract';
 import { hasStandardAoKeys, resolveSsaoParameters } from '../ssao-config';
 
@@ -40,8 +33,7 @@ const RENDER_PROFILE_KEYS = new Set([
   'forwardShadowSpotFilter',
   'subsurfaceQuality',
   'visibleSurface',
-  'diffuseGi',
-  'probePlacement',
+  'gi',
   'pbr',
   'contactShadows',
   'ibl',
@@ -94,8 +86,7 @@ export function validateRenderProfile(profile: RenderProfile): string | undefine
       profile.visibleSurface === true && profile.renderPath !== 'deferred'
         ? 'Visible surfaces require the Standard deferred path'
         : undefined,
-    () => validateProbePlacementProfile(profile),
-    () => validateDiffuseGiProfile(profile),
+    () => validateGiProfile(profile.gi),
     () => {
       for (const field of ['pbr', 'ibl'] as const)
         if (typeof profile[field] !== 'boolean') return `RenderProfile.${field} must be boolean`;
@@ -269,79 +260,102 @@ function validateGbufferBatchOrderDiagnostic(
   return undefined;
 }
 
-function validateProbePlacementProfile(profile: RenderProfile): string | undefined {
-  const placement = profile.probePlacement;
-  if (placement === undefined) return undefined;
-  if (
-    !isPlainRecord(placement) ||
-    Object.keys(placement).some((key) => !['seeds', 'global'].includes(key))
-  )
-    return 'Probe placement requires one seeds/global configuration object';
-  const seeds = placement.seeds;
-  if (profile.renderPath !== 'deferred') return 'Probe placement requires Standard deferred';
-  if (
-    !Array.isArray(seeds) ||
-    seeds.length < 1 ||
-    seeds.length > 4096 ||
-    new Set(seeds.map((seed) => seed?.id)).size !== seeds.length ||
-    !seeds.every(validProbeSeed)
-  )
-    return 'Probe placement requires 1..4096 unique nonzero u32 seed identities/generations, finite positions, bounded positive cells and explicit traced eligibility';
-  return validateGlobalProbes(placement.global, seeds);
+const LUMEN_GI_KEYS = new Set([
+  'mode',
+  'gather',
+  'reflectionsEnabled',
+  'giIntensity',
+  'reflectionsIntensity',
+  'raysPerProbe',
+  'maxDistance',
+  'maxReflectionRoughness',
+  'temporalAlpha',
+  'bounceFill',
+  'aoRadius',
+  'aoIntensity',
+  'skyColor',
+  'skyIntensity',
+]);
+
+function isFiniteInRange(value: unknown, min: number, max: number): boolean {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
 }
 
-/** Is a seed a closed record with u32 identity, finite position, bounded cell and traced flag? */
-function validProbeSeed(
-  seed: NonNullable<RenderProfile['probePlacement']>['seeds'][number],
-): boolean {
-  return !(
-    typeof seed !== 'object' ||
-    seed === null ||
-    Object.keys(seed).some(
-      (key) => !['id', 'generation', 'position', 'cellSize', 'traced'].includes(key),
-    ) ||
-    ![seed.id, seed.generation].every((v) => Number.isInteger(v) && v > 0 && v <= 0xffffffff) ||
-    typeof seed.traced !== 'boolean' ||
-    !Array.isArray(seed.position) ||
-    seed.position.length !== 3 ||
-    !seed.position.every(
-      (v: unknown) =>
-        typeof v === 'number' && Number.isFinite(Math.fround(v)) && Math.abs(v) < 1e30,
-    ) ||
-    typeof seed.cellSize !== 'number' ||
-    !(Math.fround(seed.cellSize) > 1e-20 && Math.fround(seed.cellSize) < 1e20)
-  );
+function validLumenGiScalarRange(key: string, value: unknown): boolean | undefined {
+  switch (key) {
+    case 'giIntensity':
+    case 'reflectionsIntensity':
+    case 'skyIntensity':
+      return isFiniteInRange(value, 0, 100);
+    case 'maxDistance':
+      return isFiniteInRange(value, 0.5, 10_000);
+    case 'maxReflectionRoughness':
+    case 'bounceFill':
+      return isFiniteInRange(value, 0, 1);
+    case 'temporalAlpha':
+      return isFiniteInRange(value, 1e-4, 1);
+    case 'aoRadius':
+      return isFiniteInRange(value, 0, 64);
+    case 'aoIntensity':
+      return isFiniteInRange(value, 0, 8);
+    default:
+      return undefined;
+  }
 }
 
-function validateGlobalProbes(
-  global: NonNullable<RenderProfile['probePlacement']>['global'],
-  seeds: NonNullable<RenderProfile['probePlacement']>['seeds'],
-): string | undefined {
-  if (global === undefined) return undefined;
-  const region = validateGlobalSdfRegion(global, ['rayResolution', 'tMax', 'cards']);
-  if (!region.ok) return region.error.detail.cause;
-  if (
-    !Number.isInteger(global.rayResolution) ||
-    global.rayResolution < 1 ||
-    global.rayResolution > 256 ||
-    seeds.length * global.rayResolution ** 2 > RAY_REFERENCE_LIMIT ||
-    !(Math.fround(global.tMax) >= 2 ** -126 && Math.fround(global.tMax) < 1e30) ||
-    seeds.some((seed) => seed.position.some((v: number) => Math.abs(v) + global.tMax >= 1e30))
-  )
-    return 'Global probes require 1..256 ray texels/axis within the query ray limit and finite normal f32 endpoints';
-  if (global.cards !== undefined) {
-    const cards = validateCardCapture(global.cards);
-    if (!cards.ok) return cards.error.detail.cause;
+function validLumenGiOption(key: string, value: unknown): boolean {
+  if (value === undefined) return true;
+  const scalarOk = validLumenGiScalarRange(key, value);
+  if (scalarOk !== undefined) return scalarOk;
+  switch (key) {
+    case 'mode':
+      return value === 'lumen-hwrt';
+    case 'gather':
+      return value === 'screen-probe' || value === 'irradiance-field';
+    case 'reflectionsEnabled':
+      return typeof value === 'boolean';
+    case 'raysPerProbe':
+      return value === 1 || value === 2 || value === 3 || value === 4;
+    case 'skyColor':
+      return (
+        Array.isArray(value) &&
+        value.length === 3 &&
+        value.every((c) => isFiniteInRange(c, 0, 1000))
+      );
+    default:
+      return false;
+  }
+}
+
+function validateGiProfile(gi: RenderProfile['gi']): string | undefined {
+  if (gi === undefined) return undefined;
+  if (!isPlainRecord(gi)) return 'RenderProfile.gi must be an object';
+  const raw: Record<string, unknown> = gi;
+  const mode = raw.mode;
+  if (mode === 'off') {
+    const extra = Object.keys(raw).find((key) => key !== 'mode');
+    return extra === undefined
+      ? undefined
+      : `RenderProfile.gi mode 'off' does not accept '${extra}'`;
+  }
+  if (mode !== 'lumen-hwrt') {
+    return "RenderProfile.gi.mode must be 'off' or 'lumen-hwrt'";
+  }
+  for (const [key, value] of Object.entries(raw)) {
+    if (!LUMEN_GI_KEYS.has(key)) return `RenderProfile.gi contains unsupported field '${key}'`;
+    if (!validLumenGiOption(key, value)) return `RenderProfile.gi.${key} is invalid`;
   }
   return undefined;
 }
 
-function validateDiffuseGiProfile(profile: RenderProfile): string | undefined {
-  if (profile.diffuseGi === undefined) return undefined;
-  const gi = validateDiffuseGi(profile.diffuseGi);
-  if (!gi.ok) return gi.error.detail.cause;
-  if (profile.renderPath !== 'deferred' || !profile.pbr) return 'Diffuse GI requires deferred PBR';
-  return undefined;
+function freezeGiProfile(gi: StandardGiProfile): StandardGiProfile {
+  if (gi.mode === 'off') return Object.freeze({ mode: 'off' });
+  return Object.freeze({
+    ...gi,
+    ...(gi.skyColor === undefined
+      ? {}
+      : { skyColor: Object.freeze([...gi.skyColor]) as readonly [number, number, number] }),
+  });
 }
 
 function validateSsaoProfile(profile: RenderProfile): string | undefined {
@@ -358,12 +372,8 @@ function validateSsaoProfile(profile: RenderProfile): string | undefined {
 }
 
 export function freezeRenderProfile(profile: RenderProfile): RenderProfile {
-  const { atmosphere, quality, gbufferBatchOrderDiagnostic: batchOrder, probePlacement } = profile;
-  const { diffuseGi, ambientOcclusion, volumetricFog } = profile;
-  const forceVisibleSurface =
-    probePlacement !== undefined ||
-    diffuseGi?.gather === 'exact' ||
-    (diffuseGi?.gather === 'screen-probe' && diffuseGi.field.hardwareRayTracing === false);
+  const { atmosphere, quality, gbufferBatchOrderDiagnostic: batchOrder } = profile;
+  const { gi, ambientOcclusion, volumetricFog } = profile;
   return Object.freeze({
     ...profile,
     ...(atmosphere === undefined ? {} : { atmosphere: freezeOpt(atmosphere) }),
@@ -384,33 +394,7 @@ export function freezeRenderProfile(profile: RenderProfile): RenderProfile {
             programDigests: Object.freeze([...batchOrder.programDigests]),
           }),
         }),
-    ...(probePlacement === undefined
-      ? {}
-      : {
-          probePlacement: Object.freeze({
-            seeds: Object.freeze(
-              probePlacement.seeds.map((seed) =>
-                Object.freeze({
-                  ...seed,
-                  position: Object.freeze([...seed.position]) as readonly [number, number, number],
-                }),
-              ),
-            ),
-            ...(probePlacement.global === undefined
-              ? {}
-              : {
-                  global: Object.freeze({
-                    ...probePlacement.global,
-                    ...(probePlacement.global.cards === undefined
-                      ? {}
-                      : { cards: freezeOpt(probePlacement.global.cards) }),
-                    grid: freezeGlobalSdfGrid(probePlacement.global.grid),
-                  }),
-                }),
-          }),
-        }),
-    ...(forceVisibleSurface ? { visibleSurface: true } : {}),
-    ...(diffuseGi === undefined ? {} : { diffuseGi: freezeDiffuseGi(diffuseGi) }),
+    ...(gi === undefined ? {} : { gi: freezeGiProfile(gi) }),
     ambientOcclusion: Object.freeze({
       ...ambientOcclusion,
       ...(ambientOcclusion.gtao === undefined ? {} : { gtao: freezeOpt(ambientOcclusion.gtao) }),

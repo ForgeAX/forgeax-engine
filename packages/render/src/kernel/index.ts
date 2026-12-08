@@ -8,4 +8,10 @@ export {
 } from './ecs-extract';
 export * from './ecs-scene-source';
 export * from './feature-bridge';
+export {
+  type HardwareRayQueryCapabilityResult,
+  lumenOptionsFromStandardGi,
+  resolveKernelHwrtCapability,
+  standardGiFromLumenConfig,
+} from './gi-controller';
 export * from './kernel-render-host';

@@ -210,7 +210,7 @@ export async function testStandardTransmissionOutputs(
     }));
   expect(rows.filter(({ defines }) => !defines.FORWARD_INLINE_SSR)).toHaveLength(expectedRows);
   expect(rows.filter(({ defines }) => defines.FORWARD_INLINE_SSR)).toHaveLength(
-    !waves ? (rgba16 ? 96 : 608) : 544,
+    !waves ? (rgba16 ? 56 : 360) : 296,
   );
   const dry = !waves && !rgba16;
   const coreDry = dry && process.env.FORGEAX_CI_CORE_VALIDATION === '1';
@@ -249,15 +249,15 @@ export async function testStandardTransmissionOutputs(
       if (!waves && !rgba16) {
         if (coreDry) {
           // Portable inline SSR adds thirteen witnesses and twelve distinct programs.
-          expect(compiled.size).toBe(160);
-          expect(choices.size).toBe(134);
+          expect(compiled.size).toBe(153);
+          expect(choices.size).toBe(128);
           return;
         }
         // The complete identity oracle skips the full-shadow lean rows and admits
         // unused projector aliases in both the baseline and portable inline SSR rows.
         const fullShadowLeanRows = 96 + 24;
         const unusedProjectorPairs = 16 + 8;
-        const unusedExtendedLightingPairs = 420;
+        const unusedExtendedLightingPairs = 210;
         expect(choices.size).toBe(
           rows.length - fullShadowLeanRows - unusedProjectorPairs - unusedExtendedLightingPairs,
         );

@@ -589,15 +589,6 @@ export interface SkylightSnapshot extends EnvironmentEntitySnapshot {
   readonly intensity: number;
 }
 
-/** Local diffuse probe facts; specular remains owned by Skylight/ReflectionProbe. */
-export interface LightProbeSnapshot {
-  readonly identity: string;
-  readonly position: readonly [number, number, number];
-  readonly radius: number;
-  readonly irradiance: Float32Array;
-  readonly admitted: boolean;
-}
-
 export interface SkyboxSnapshot extends EnvironmentEntitySnapshot {
   readonly mode: number;
 }
@@ -819,8 +810,6 @@ export interface RenderableSnapshot {
   readonly temporal?: RenderableTemporalSnapshot;
   /** Detached M2 authoring facts for the optional Points/Lines projection. */
   readonly pointsLines?: PointsLinesRetainedSnapshot;
-  /** Renderer-owned per-object probe record uploaded at group(3) binding(1). */
-  readonly probeBlendRecord?: import('./scene/probe-blend-record').ProbeBlendRecord;
 }
 
 export type RenderablePreviousSource = 'last-submitted' | 'current-seed';
@@ -1315,8 +1304,6 @@ export interface ExtractedFrame {
   readonly dispatch: DispatchList;
   readonly skylight: SkylightSnapshot | undefined;
   readonly skylightCount: number;
-  /** World-local diffuse probe candidates; never a direct-light slot. */
-  readonly lightProbes?: readonly LightProbeSnapshot[];
   readonly skybox: SkyboxSnapshot | undefined;
   readonly skyboxCount: number;
   /** Resource-owner Fog facts selected once at the frame boundary. */

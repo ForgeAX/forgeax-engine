@@ -51,9 +51,9 @@ Render 把 World 的场景与资产事实投影为持久渲染场景，通过 Re
 | 接触与角色阴影 | [屏幕空间接触阴影](README.md#screen-space-contact-shadows)、[胶囊角色阴影](README.md#capsule-character-shadows) |
 | 大气、雾与云 | [大气与空气透视](README.md#atmosphere-and-aerial-perspective)、[体积雾](README.md#volumetricfog-authoring-world-time-and-recovery)、[体积云](README.md#volumetric-cloud-authoring-and-transport) |
 | 环境项 | [恒定环境辐照](README.md#constant-ambient-irradiance)、[半球环境光](README.md#hemisphere-ambient) |
-| 全局光照 | [辐照场漫反射 GI](README.md#irradiance-field-diffuse-gi-lumen-lite)、[烘焙辐照体积](README.md#baked-irradiance-volume-build-time-light-bake)、[屏幕探针 GI](README.md#screen-probe-diffuse-gi) |
-| 反射 | [SSR 准入与检查](README.md#ssr-admission-and-bounded-inspection)、[动态反射探针](README.md#dynamic-reflection-probes)、[平面反射](README.md#planar-reflection-capture)、[轻量世界反射](README.md#lite-reflections-world-traced-specular-indirect) |
-| 距离场与光线查询 | [世界遍历](README.md#world-traversal-seam-global-sdf-or-hardware-ray-query)、[有界距离场组合](README.md#bounded-world-distance-field-composition) |
+| 全局光照 | [全局光照（Lumen HWRT）](README.md#global-illumination-lumen-hwrt) |
+| 反射 | [SSR 准入与检查](README.md#ssr-admission-and-bounded-inspection)、[动态反射探针](README.md#dynamic-reflection-probes)、[平面反射](README.md#planar-reflection-capture)、[Lumen HWRT 反射](README.md#global-illumination-lumen-hwrt) |
+| 距离场与光线查询 | [有界距离场组合](README.md#bounded-world-distance-field-composition) |
 
 局部、屏幕空间、世界空间与烘焙技术各有准入和回退边界。不能从某条参考路径的通过推断另一条路径已完成；优先读取所选功能的检查结果和对应真实帧证据。
 

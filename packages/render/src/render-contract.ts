@@ -1469,10 +1469,8 @@ export interface RenderInspection {
   readonly environment: EnvironmentInspection;
   readonly temporal: TemporalInspection;
   readonly dynamicResolution?: import('./pipeline/dynamic-resolution').DynamicResolutionInspection;
-  readonly diffuseGi?:
-    | import('./raytracing/renderer-baked-field').BakedFieldInspection
-    | Readonly<Record<string, unknown>>;
-  readonly probePlacement?: Readonly<Record<string, unknown>>;
+  /** Detached, structured Global Illumination status (`LumenHwrt` or `'off'`). */
+  readonly gi: import('./inspection-types').GiDiagnostics;
   readonly bloom: BloomInspection;
   /** Candidate/accepted/LKG facts for the single extendedLighting topology. */
   readonly extendedLighting: LightInspection;
@@ -1487,6 +1485,8 @@ export interface RenderInspection {
   readonly depthOfField?: DepthOfFieldInspection;
   /** Bounded renderer-owned LOD/occlusion facts; absent before a candidate frame. */
   readonly lodOcclusion?: LodOcclusionInspection;
+  /** Cloth and flesh pose drawing; absent when no such entity has been seen. */
+  readonly deformation?: import('./inspection-types').DeformationInspection;
 }
 
 export interface RasterPassRequestInspection {

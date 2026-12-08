@@ -25,10 +25,10 @@ describe('single-layer medium shader model', () => {
     expect(template).toContain('return surfaceDirectAddress.frameBase + instanceIndex;');
     const vertexSource = template.replace(/\s+/g, ' ');
     expect(vertexSource).toContain(
-      'return surfaceVertex(vertex, meshes[0u].worldFromLocal, instances[transformIndex].localFromInstance, meshes[0u].previousWorldFromLocal, instances[transformIndex].previousLocalFromInstance, view.worldViewProj, view.cameraPos, view.inverseViewProj, view.temporalProjection.z >= 0.5, surfaceInstanceIndex, 0u, vec2<u32>(0u), meshMotionValid(meshes[0u].temporal.y));',
+      'return surfaceVertex(vertex, meshes[0u].worldFromLocal, instances[transformIndex].localFromInstance, meshes[0u].previousWorldFromLocal, instances[transformIndex].previousLocalFromInstance, view.worldViewProj, view.cameraPos, view.inverseViewProj, view.temporalProjection.z >= 0.5, surfaceInstanceIndex, 0u, meshMotionValid(meshes[0u].temporal.y));',
     );
     expect(vertexSource).toContain(
-      'return surfaceVertex(vertex, draw.world, SCENE_INDEX_LOCAL_IDENTITY, draw.previousWorld, SCENE_INDEX_LOCAL_IDENTITY, view.worldViewProj, view.cameraPos, view.inverseViewProj, view.temporalProjection.z >= 0.5, visibleItem.z, visibleItem.y, draw.probe, meshMotionValid(draw.temporal.y));',
+      'return surfaceVertex(vertex, draw.world, SCENE_INDEX_LOCAL_IDENTITY, draw.previousWorld, SCENE_INDEX_LOCAL_IDENTITY, view.worldViewProj, view.cameraPos, view.inverseViewProj, view.temporalProjection.z >= 0.5, visibleItem.z, visibleItem.y, meshMotionValid(draw.temporal.y));',
     );
     expect(template).toContain(
       'return select(cameraPos - worldPosition, nearWorld - farWorld, orthographic);',
@@ -76,12 +76,6 @@ describe('single-layer medium shader model', () => {
     expect(source('standard-lighting.wgsl')).toContain(
       'return evaluateSkyPolynomial(skySh, inverseRotateEnvironment(normal, rotation))',
     );
-    expect(template).toContain('evaluateProbeDiffuse');
-    expect(template).toContain('u32(probeHeader.x) + 1u == probeIdentity.x');
-    expect(template).toContain('u32(probeHeader.y) == probeIdentity.y');
-    expect(template).toContain('let requestedProbeBase = probeIdentity.x * 16u');
-    expect(template).toContain('requestedProbeBase + 9u < arrayLength(&probeBlendRecords)');
-    expect(template).toContain('let probeBase = select(0u, requestedProbeBase, probeInBounds)');
     expect(template).toContain('evalDirectionalShadowFactor');
     expect(template).toContain('forgeax_view::common::{forwardScreenSurface}');
     expect(template).toContain('get_ssao_intensity()');

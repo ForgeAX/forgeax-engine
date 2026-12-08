@@ -31,7 +31,6 @@ export {
   SHADER_MANIFEST_PUBLICATION_VERSION,
   shaderSourceDigestInput,
 } from './manifest-publication.js';
-export * from './screen-probe-reconstruction';
 export { SDF_INSTANCE_WORD_GUARDS_WGSL } from './sdf-instance-word-guards-wgsl.js';
 export { SDF_MESH_MARCH_STATE, SDF_MESH_MARCH_WGSL } from './sdf-mesh-march-wgsl.js';
 export { SDF_SCENE_TEXTURE_LAYOUT, SDF_SCENE_TEXTURE_READ_WGSL } from './sdf-scene-texture-wgsl.js';
@@ -311,7 +310,6 @@ export function createBuiltinMaterialAsset(kind: BuiltinMaterialKind): MaterialA
  */
 export const TONEMAP_LUMINANCE_EPSILON = 1e-5;
 
-export { FIELD_VISIBILITY_BOUNDS_WGSL } from './field-visibility-wgsl';
 export { manifestShaderSource } from './manifest-publication';
 export { materialShaderSource } from './manifest-publication.js';
 export {

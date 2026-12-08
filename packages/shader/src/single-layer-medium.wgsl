@@ -30,7 +30,6 @@
 #ifdef EXTENDED_LIGHTING_AVAILABLE
 #import forgeax_ssr::forward::{forwardSsrMedium}
 #endif
-#import forgeax_pbr::lighting_probe::{evaluateProbeDiffuse}
 #import forgeax_pbr::lighting_directional::{evalDirectionalShadowFactorAtPixel}
 #import forgeax_pbr::lighting_light_function::{evaluatePrimaryLightFunctionAtlas}
 #ifdef CLUSTER_FORWARD_AVAILABLE
@@ -59,12 +58,11 @@ struct VsOut {
   @location(5) viewDirectionWS: vec3<f32>,
   @location(6) @interpolate(flat) materialIndex: u32,
   @location(7) @interpolate(flat) surfaceInstanceIndex: u32,
-  @location(8) @interpolate(flat) probeIdentity: vec2<u32>,
-  @location(9) waterCoverageXZ: vec2<f32>,
-  @location(10) @interpolate(flat) waterTileIndex: u32,
-  @location(11) currentClip: vec4<f32>,
-  @location(12) previousClip: vec4<f32>,
-  @location(13) @interpolate(flat) motionValid: u32,
+  @location(8) waterCoverageXZ: vec2<f32>,
+  @location(9) @interpolate(flat) waterTileIndex: u32,
+  @location(10) currentClip: vec4<f32>,
+  @location(11) previousClip: vec4<f32>,
+  @location(12) @interpolate(flat) motionValid: u32,
 };
 
 #ifdef STORAGE_BUFFER_AVAILABLE
@@ -128,13 +126,6 @@ struct SingleLayerMediumSceneMaterialRow {
 #endif
 @group(1) @binding(15) var planarReflectionTexture: texture_2d<f32>;
 @group(1) @binding(16) var<uniform> planarReflection: PlanarReflectionUniform;
-
-// Direct draws and the GPU-driven lane consume the renderer's retained SH9
-// projection. The scene/visible/dynamic-input group keeps one ABI while the
-// optional object Probe page contributes the local diffuse response.
-#ifdef PROBE_BLEND_AVAILABLE
-@group(3) @binding(1) var<storage, read> probeBlendRecords: array<vec4<f32>>;
-#endif
 
 #ifdef CLUSTER_FORWARD_AVAILABLE
 #endif
@@ -226,7 +217,6 @@ fn surfaceVertex(
   orthographic: bool,
   surfaceInstanceIndex: u32,
   materialIndex: u32,
-  probeIdentity: vec2<u32>,
   motionValid: bool,
 ) -> VsOut {
   let localFromWorld = entityWorld * localFromInstance;
@@ -273,7 +263,6 @@ fn surfaceVertex(
   );
   output.materialIndex = materialIndex;
   output.surfaceInstanceIndex = surfaceInstanceIndex;
-  output.probeIdentity = probeIdentity;
   output.currentClip = view.temporalCurrentViewProj * vec4<f32>(worldPosition, 1.0);
   output.previousClip = view.temporalPreviousViewProj * vec4<f32>(previousWorldPosition, 1.0);
   output.motionValid = select(0u, 1u, motionValid);
@@ -292,7 +281,7 @@ fn sceneIndexVertex(vertex: VsIn, drawIndex: u32) -> VsOut {
   let draw = sceneIndexDraw(visibleItem.x);
   return surfaceVertex(vertex, draw.world, SCENE_INDEX_LOCAL_IDENTITY, draw.previousWorld, SCENE_INDEX_LOCAL_IDENTITY,
     view.worldViewProj, view.cameraPos, view.inverseViewProj, view.temporalProjection.z >= 0.5,
-    visibleItem.z, visibleItem.y, draw.probe, meshMotionValid(draw.temporal.y));
+    visibleItem.z, visibleItem.y, meshMotionValid(draw.temporal.y));
 }
 #endif
 
@@ -310,7 +299,7 @@ fn mediumVertex(vertex: VsIn, instanceIndex: u32) -> VsOut {
   return surfaceVertex(vertex, meshes[0u].worldFromLocal, instances[transformIndex].localFromInstance,
     meshes[0u].previousWorldFromLocal, instances[transformIndex].previousLocalFromInstance,
     view.worldViewProj, view.cameraPos, view.inverseViewProj, view.temporalProjection.z >= 0.5,
-    surfaceInstanceIndex, 0u, vec2<u32>(0u), meshMotionValid(meshes[0u].temporal.y));
+    surfaceInstanceIndex, 0u, meshMotionValid(meshes[0u].temporal.y));
 #endif
 }
 
@@ -543,43 +532,11 @@ fn sampleSkyReflection(normal: vec3<f32>, viewDirection: vec3<f32>, roughness: f
 fn sampleMediumDiffuse(
   normal: vec3<f32>,
   pixelPosition: vec4<f32>,
-  probeIdentity: vec2<u32>,
 ) -> vec3<f32> {
   let skyIrradiance = sampleSkylightDiffuse(
     mediumSkylight, normal, mediumSkySh,
   );
   var diffuse = skyIrradiance;
-#ifdef PROBE_BLEND_AVAILABLE
-#ifdef GPU_DRIVEN_SCENE_INDEX_AVAILABLE
-  let requestedProbeBase = probeIdentity.x * 16u;
-  let probeInBounds = requestedProbeBase + 9u < arrayLength(&probeBlendRecords);
-  let probeBase = select(0u, requestedProbeBase, probeInBounds);
-  let probeHeader = probeBlendRecords[probeBase];
-  let probeIdentityValid =
-    probeInBounds &&
-    u32(probeHeader.x) + 1u == probeIdentity.x &&
-    u32(probeHeader.y) == probeIdentity.y;
-#else
-  let probeBase = 0u;
-  let probeIdentityValid = true;
-#endif
-  let probeShPreblend = array<vec4<f32>, 9>(
-    probeBlendRecords[probeBase + 1u], probeBlendRecords[probeBase + 2u], probeBlendRecords[probeBase + 3u],
-    probeBlendRecords[probeBase + 4u], probeBlendRecords[probeBase + 5u], probeBlendRecords[probeBase + 6u],
-    probeBlendRecords[probeBase + 7u], probeBlendRecords[probeBase + 8u], probeBlendRecords[probeBase + 9u],
-  );
-  if (probeIdentityValid) {
-    diffuse = evaluateProbeDiffuse(
-      probeShPreblend,
-      probeBlendRecords[probeBase].z,
-      normal,
-      skyIrradiance,
-      vec3<f32>(1.0),
-      vec3<f32>(1.0),
-      0.0,
-    );
-  }
-#endif
   diffuse += mediumSkylight.ambientIrradiance.xyz * 0.3183098861837907;
 #ifdef CLUSTER_FORWARD_AVAILABLE
   let dimensions = vec2<f32>(textureDimensions(surfaceBackdropTexture));
@@ -671,7 +628,7 @@ fn mediumColorVisible(input: VsOut, surface: SingleLayerMediumSurfaceData, frame
   return !(nearestLayer.y > 0.0 && clipDepth(input) < nearestLayer.x * (1.0 - SURFACE_NEAREST_DEPTH_EPSILON));
 }
 
-fn composeColor(input: SingleLayerMediumSurfaceInput, surface: SingleLayerMediumSurfaceData, frame: SurfaceFrameFacts, frontFacing: bool, pixelPosition: vec4<f32>, probeIdentity: vec2<u32>) -> vec4<f32> {
+fn composeColor(input: SingleLayerMediumSurfaceInput, surface: SingleLayerMediumSurfaceData, frame: SurfaceFrameFacts, frontFacing: bool, pixelPosition: vec4<f32>) -> vec4<f32> {
   // The authored/ripple normal controls optical shading, while the immutable
   // interpolated geometry normal owns the water-volume half-space. A strong
   // wave must never move the shoreline plane used to admit a background end.
@@ -743,7 +700,7 @@ fn composeColor(input: SingleLayerMediumSurfaceInput, surface: SingleLayerMedium
   let sunLightFunction = evaluatePrimaryLightFunctionAtlas(input.positionWS);
   let directSunColor = view.lightColor * sunLightFunction;
   let directLight = directionalShadow * max(dot(orientedNormal, lightDirection), 0.0) * directSunColor;
-  let light = directLight + sampleMediumDiffuse(orientedNormal, pixelPosition, probeIdentity);
+  let light = directLight + sampleMediumDiffuse(orientedNormal, pixelPosition);
   var transmissionColor = background * transmittance + inScatter * light;
 #ifdef SURFACE_MEDIUM_V2
   transmissionColor=mix(transmissionColor+surface.transmissionEmission,surface.transmissionTint,clamp(surface.transmissionTintWeight,0.0,1.0));
@@ -769,7 +726,7 @@ fn composeColor(input: SingleLayerMediumSurfaceInput, surface: SingleLayerMedium
   let foam = clamp(surface.foam, 0.0, 1.0);
   var foamTint=vec3<f32>(0.9,0.95,1.0);
 #ifdef SURFACE_MEDIUM_V2
-  let foamLight=sampleMediumDiffuse(orientedNormal,pixelPosition,probeIdentity)+(0.5*max(dot(orientedNormal,lightDirection),0.0)+0.3)*directSunColor*directionalShadow;
+  let foamLight=sampleMediumDiffuse(orientedNormal,pixelPosition)+(0.5*max(dot(orientedNormal,lightDirection),0.0)+0.3)*directSunColor*directionalShadow;
   foamTint=surface.foamColor*foamLight;
 #endif
   let foamColor = mix(transmissionColor,foamTint,foam);
@@ -841,7 +798,7 @@ fn fs_color(input: VsOut, @builtin(front_facing) frontFacing: bool) -> @location
   if (!mediumColorVisible(input, surface, frame)) {
     discard;
   }
-  return composeColor(surfaceInput, surface, frame, frontFacing, input.clipPosition, input.probeIdentity);
+  return composeColor(surfaceInput, surface, frame, frontFacing, input.clipPosition);
 }
 
 // Keep the Engine material's default publication usable by callers that do
@@ -857,5 +814,5 @@ fn fs_main(input: VsOut, @builtin(front_facing) frontFacing: bool) -> @location(
   if (!mediumColorVisible(input, surface, frame)) {
     discard;
   }
-  return composeColor(surfaceInput, surface, frame, frontFacing, input.clipPosition, input.probeIdentity);
+  return composeColor(surfaceInput, surface, frame, frontFacing, input.clipPosition);
 }

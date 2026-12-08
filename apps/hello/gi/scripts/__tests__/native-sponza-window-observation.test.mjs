@@ -15,7 +15,7 @@ test('completed frames retain initial Surface identity and publish fresh current
   // Execute the actual main-loop statements. No Renderer/GPU emulation or copy
   // of the assignment policy: only the already-produced observation is supplied.
   const script = new vm.Script(
-    statements('    if (observedSurface !== undefined) {', '    const frameReadiness ='),
+    statements('    if (observedSurface !== undefined) {', '    return observedSurface;'),
   );
   const context = vm.createContext({
     report: { adapter: {}, renderer: {} },

@@ -14,6 +14,7 @@
     "smoke:recovery": "node scripts/smoke-dawn.mjs --m22-recovery",
     "smoke:writeback": "node scripts/smoke-writeback-dawn.mjs",
     "smoke:browser": "node scripts/smoke-browser.mjs",
+    "smoke:deformables:browser": "node scripts/smoke-deformables-browser.mjs",
     "smoke:recovery:browser": "node scripts/smoke-browser.mjs --m22-recovery"
   },
   "forgeax": {

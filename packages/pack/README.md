@@ -298,7 +298,7 @@ and validated Pack/artifact evidence respectively.
 
 Three direct entry points:
 
-1. Scene Packs retain authored `RectAreaLight`, `SpotLight` and `LightProbe` fields and put `iesProfile`/`cookie` into `refs`.
+1. Scene Packs retain authored `RectAreaLight` and `SpotLight` fields and put `iesProfile`/`cookie` into `refs`.
 2. `iesImporter` produces a fixed cooked `IesProfileAsset` payload at build time; `SpotLight.cookie` remains an ordinary `TextureAsset`.
 3. Runtime reads Catalog/Pack records by GUID. Check `current`, `accepted`, `lastKnownGood` and `verified` separately; return to the producer to rebuild missing evidence.
 

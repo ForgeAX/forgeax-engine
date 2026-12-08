@@ -6,7 +6,6 @@ import {
   Camera,
   DirectionalLight,
   Instances,
-  LightProbe,
   Materials,
   MeshFilter,
   MeshRenderer,
@@ -275,12 +274,6 @@ export async function verifyStandardGBufferReplay(
     .unwrap();
   const sh = new Float32Array(27);
   sh.set([4, 8, 12]);
-  const probe = world
-    .spawn(
-      { component: Transform, data: { pos: [0, 0, -6] } },
-      { component: LightProbe, data: { irradiance: sh, radius: 10 } },
-    )
-    .unwrap();
   const lease = renderValue(renderer.attach(world));
   const evidence: unknown[] = [];
   let litReference: number[] | undefined;
@@ -291,7 +284,6 @@ export async function verifyStandardGBufferReplay(
       if (mode === 'emissive-only') {
         world.set(sun, DirectionalLight, { intensity: 0 }).unwrap();
         world.set(sky, Skylight, { intensity: 0 }).unwrap();
-        world.set(probe, LightProbe, { irradiance: new Float32Array(27) }).unwrap();
       }
       if (effects) {
         // Keep the effects control's original geometry: the same rotation
@@ -303,7 +295,6 @@ export async function verifyStandardGBufferReplay(
           .unwrap();
         world.set(sun, DirectionalLight, { intensity: 3 }).unwrap();
         world.set(sky, Skylight, { intensity: 0.4 }).unwrap();
-        world.set(probe, LightProbe, { irradiance: sh }).unwrap();
         world
           .set(receiver, Transform, { quat: [0, Math.sin(Math.PI / 8), 0, Math.cos(Math.PI / 8)] })
           .unwrap();

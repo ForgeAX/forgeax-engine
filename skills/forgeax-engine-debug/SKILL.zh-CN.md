@@ -423,7 +423,7 @@ GI load 使用共享 ray budget 与较小 two-level multi-view grid；edit/rebui
 
 Dawn 时长须区分 static setup 与 temporal acceptance。未改 material/color fixture 复用 render-quality.json 的 static frame count；Surface optical/MSAA、Forward/Deferred parity、clipping、lighting-channel baseline、material MRT、framebuffer preparation 共用该预算。shadow-field 比较共用 map size 并保留不同 half/twice-size pair、全部十二断言、fresh host、varied/held pixel control。保留 cube-face completion、recovery window、pixel/replay falsifier。Lens sample 显式六帧并保持 composition window，维持 60 帧 fixture lifetime；convergence、async readiness、canonical 60 帧 smoke 不变。
 
-移除无成本界的 report-only GPU benchmark。GI pass-presence 复用 renderer-irradiance-field.fixture.ts 的连续帧观察，保留逐帧 absence、数值阈值、replay、falsifier。Direct-light regression 与 HDRP producer 范围独立：pnpm test:dawn 拥有 regression，required color-lighting metrics 拥有与 Browser URP 联合的四份 native capture。producer 失败执行 `FORGEAX_DAWN_PARTITION_SCOPE=producer node scripts/ci/run-direct-light-dawn.mjs`，每份 live capture 直接复用于 artifact 检查，不重渲染。
+移除无成本界的 report-only GPU benchmark。GI 诊断与 pass-presence 通过 `renderer.inspect().gi` 与 `host.getFeatureDiagnostics().gi` 检查，保留逐帧 absence、数值阈值、replay、falsifier。Direct-light regression 与 HDRP producer 范围独立：pnpm test:dawn 拥有 regression，required color-lighting metrics 拥有与 Browser URP 联合的四份 native capture。producer 失败执行 `FORGEAX_DAWN_PARTITION_SCOPE=producer node scripts/ci/run-direct-light-dawn.mjs`，每份 live capture 直接复用于 artifact 检查，不重渲染。
 
 Mesh interchange 保留不同 format/material/camera/skin route；重复 OBJ/GLB 性能 sample 归 opt-in fidelity benchmark。可选 Mesh、lighting-channel/GI、Wave 1 capture 仅失败上传；成功查看 check log，不能将可选 artifact 缺席视为缺验收，required producer artifact/receipt 仍必需。
 

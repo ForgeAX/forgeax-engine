@@ -8,11 +8,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { execFileSync } from "node:child_process";
 
 import { Transform } from "@forgeax/engine-scene";
-import {
-  DIFFUSE_GI_TIER_BUDGETS,
-  resolveDiffuseGiTier,
-  skyEnvironmentFromSun,
-} from "@forgeax/engine-render";
 import { summarizeGpuPassTimingIntervals } from "@forgeax/engine-render/internal";
 import { attachRecorder } from "@forgeax/engine-rhi-debug";
 import {
@@ -92,17 +87,6 @@ if (!(antialiasOption in antialiasModes))
 const screenProbeTier = option("screen-probe-tier", "high");
 if (screenProbeTier !== "high" && screenProbeTier !== "epic")
   throw new Error(`invalid --screen-probe-tier ${screenProbeTier}; choose high or epic`);
-const presetProbes = DIFFUSE_GI_TIER_BUDGETS[screenProbeTier].probes;
-const probeIrradiance = option("probe-irradiance", presetProbes?.irradiance ?? "directional");
-if (!["directional", "probe-octahedral", "probe-sh3"].includes(probeIrradiance))
-  throw new Error(`invalid --probe-irradiance ${probeIrradiance}`);
-const probeIntegration = option(
-  "probe-integration",
-  probeIrradiance === "directional" ? "full" : presetProbes?.integration ?? "full",
-);
-if (probeIntegration !== "full" &&
-    (probeIntegration !== "screen-space" || probeIrradiance === "directional"))
-  throw new Error("--probe-integration supports full, or screen-space with preintegrated irradiance");
 const out = resolve(
   option(
     "out",
@@ -188,7 +172,7 @@ for (const path of [
     if (error?.code !== "ENOENT") throw error;
   }
 }
-const { SPONZA, tierSceneFor } = await import("../src/scenes.ts");
+const { SPONZA, giProfileFor } = await import("../src/scenes.ts");
 const { Camera: CameraComponent, perspective, TONEMAP_UE_FILMIC } = await import("@forgeax/engine-render");
 const { propagateTransforms } = await import("@forgeax/engine-scene");
 const { cameraTransform, spawnSponzaSky } = await import("../src/build-scene.ts");
@@ -244,8 +228,6 @@ const report = {
   requestedSkyEnvironment,
   requestedSoftwareTracing: softwareTracing,
   requestedScreenProbeTier: screenProbeTier,
-  requestedProbeIrradiance: probeIrradiance,
-  requestedProbeIntegration: probeIntegration,
   timeLimit: { durationSeconds, maxFrames },
   timingCollection: collectTiming ? 'enabled' : 'disabled-interactive-preview',
   ...(gpuTiming === undefined ? {} : { gpuPassTiming: gpuTiming }),
@@ -518,47 +500,15 @@ try {
   let mode = requestedMode;
   let hardwareRayTracing = requestedHardwareRayTracing;
   let reflectionsEnabled = requestedReflections;
-  const sponzaEnvironment =
-    requestedSkyEnvironment === 'sun'
-      ? skyEnvironmentFromSun(SPONZA.light.direction, SPONZA.light.color, SPONZA.light.intensity)
-      : SPONZA.environment;
   const profileFor = (next) => {
-    if (next === 'off') return baseProfile;
-    const tier = next === 'screen-probe' ? screenProbeTier : 'medium';
-    const tierScene = {
-      ...tierSceneFor(SPONZA),
-      environment: sponzaEnvironment,
-      ...(reflectionsEnabled ? { reflections: true } : {}),
+    if (next === 'off' || !hardwareRayTracing) return { ...baseProfile, gi: { mode: 'off' } };
+    return {
+      ...baseProfile,
+      gi: giProfileFor(next, SPONZA, {
+        reflections: reflectionsEnabled,
+        raysPerProbe: screenProbeTier === 'epic' ? 4 : 2,
+      }),
     };
-    const resolved = resolveDiffuseGiTier(tier, tierScene, rendererCapabilities).unwrap();
-    const diffuseGi = resolved.profile.diffuseGi;
-    const profile = { ...baseProfile, ...resolved.profile };
-    if (diffuseGi === undefined || !('field' in diffuseGi)) return profile;
-    const selected = { ...diffuseGi, field: { ...diffuseGi.field, hardwareRayTracing } };
-    if (selected.gather !== 'screen-probe') return { ...profile, diffuseGi: selected };
-    const {
-      irradiance: _irradiance, integration: _integration, interpolation, shortRangeAoMode, ...probeDefaults
-    } = selected.probes;
-    return { ...profile, diffuseGi: {
-      ...selected,
-      probes: {
-        ...probeDefaults,
-        ...(probeIrradiance !== 'directional' ? { irradiance: probeIrradiance } : {}),
-        ...(probeIntegration === 'screen-space'
-          ? {
-              integration: probeIntegration,
-              ...(interpolation === undefined ? {} : { interpolation }),
-              ...(shortRangeAoMode === undefined ? {} : { shortRangeAoMode }),
-            }
-          : {}),
-      },
-      ...(softwareTracing === 'mesh-df' ? { softwareTracing: {
-        nearDistance: 2,
-        receiverBiasVoxels: 1,
-        expansionVoxels: 0.5,
-        maxErrorVoxels: 4,
-      } } : {}),
-    } };
   };
   const modeWarmupFrames = warmupFrames;
   let lastFrameId;
@@ -583,19 +533,15 @@ try {
   let nextFrameAt = performance.now();
   let nextUiUpdateAt = 0;
 
-  const inspectGi = () => inspectNativeSponzaGi(renderer.inspect().diffuseGi);
+  const inspectGi = () => inspectNativeSponzaGi(renderer.inspect().gi);
   const recordFrameReadiness = (receipt, surfaceConfigured) => {
-    const diffuseGi = inspectGi();
+    const giState = inspectGi();
     const surfacePresentation = evaluateNativeSurfacePresentation(
       receipt.presentation,
       surfaceConfigured,
     );
     const presentationReady = surfacePresentation.ready;
-    const giReady =
-      mode === "off" ||
-      (diffuseGi.state === "ready" &&
-        diffuseGi.submittedFrames > 0 &&
-        (!reflectionsEnabled || diffuseGi.fieldState === "ready"));
+    const giReady = mode === "off" || !hardwareRayTracing || giState.active;
     const qualified = presentationReady && giReady;
     const byMode = (report.frameReadiness.byMode[mode] ??= {
       completed: 0,
@@ -611,20 +557,20 @@ try {
     if (giReady) byMode.giReady++;
     if (qualified) byMode.qualified++;
     else byMode.unqualified++;
-    const readinessKey = `${mode}|${receipt.presentation}|${surfaceConfigured}|${diffuseGi.state}|${giReady}`;
+    const readinessKey = `${mode}|${receipt.presentation}|${surfaceConfigured}|${giState.state}|${giReady}`;
     if (readinessKey !== lastReadinessKey) {
       report.frameReadiness.transitions.push({
         frameId: receipt.frameId,
         mode,
         presentation: receipt.presentation,
         surfaceConfigured,
-        diffuseGi,
+        gi: giState,
         qualified,
       });
       lastReadinessKey = readinessKey;
     }
     return {
-      diffuseGi,
+      gi: giState,
       presentationReady,
       invalidReadySurface: surfacePresentation.invalid,
       qualified,
@@ -648,16 +594,16 @@ try {
       phase.firstFrameId = undefined;
       phase.lastFrameId = undefined;
     }
-    const diffuseGiState = inspectGi();
+    const giState = inspectGi();
     report.modeChanges.push({
       at: new Date().toISOString(),
       frameId: lastFrameId,
       mode,
       source,
       hardwareRayTracing,
-      diffuseGi: diffuseGiState,
+      gi: giState,
     });
-    console.log(`[native-sponza] GI ${mode}; ${JSON.stringify(diffuseGiState)}`);
+    console.log(`[native-sponza] GI ${mode}; ${JSON.stringify(giState)}`);
   };
   const profileResult = renderer.setProfile(profileFor(mode));
   if (profileResult.ok === false)
@@ -696,7 +642,7 @@ try {
     at: new Date().toISOString(),
     mode,
     source: "startup",
-    diffuseGi: inspectGi(),
+    gi: inspectGi(),
   });
   await flushReport();
   console.log(
@@ -743,8 +689,8 @@ try {
         presentation: "ready",
         surfaceConfigured: true,
         surfaceConfiguredFrameId: report.renderer.surfaceConfiguredFrameId,
-        diffuseGiState: mode === "off" ? "off" : "ready",
-        diffuseGiSubmittedFrames: {
+        giState: mode === "off" ? "off" : "ready",
+        giSubmittedFrames: {
           first: submittedFrames[0],
           last: submittedFrames.at(-1),
           minimum: Math.min(...submittedFrames),
@@ -815,7 +761,7 @@ try {
       frameId: receipt.frameId,
       deviceGeneration: receipt.deviceGeneration,
       mode: frameMode,
-      traversal: frameReadiness.diffuseGi.traversal,
+      traversal: frameReadiness.gi.traversal,
       sameFrame,
       ...(observed.ok === false ? { error: observed.error } : { timings }),
       intervals,
@@ -843,7 +789,7 @@ try {
     samples.firstFrameId ??= receipt.frameId;
     samples.lastFrameId = receipt.frameId;
     if (collectTiming) samples.work.push(workMs);
-    samples.giSubmittedFrames.push(frameReadiness.diffuseGi.submittedFrames);
+    samples.giSubmittedFrames.push(frameReadiness.gi.active ? 1 : 0);
     if (qualifiedIntervalMs !== null) samples.intervals.push(qualifiedIntervalMs);
     if (samples.work.length >= BLOCK_FRAMES) flushBlock(phaseName);
   };
@@ -862,7 +808,7 @@ try {
       surfaceConfigured: observedSurface !== undefined,
       presentationReady: frameReadiness.presentationReady,
       completedReadyFrames: report.completedReadyFrames,
-      diffuseGi: frameReadiness.diffuseGi,
+      gi: frameReadiness.gi,
       qualifiedForTiming: collectTiming && frameReadiness.qualified,
     };
     if (report.camera !== undefined) {
@@ -924,7 +870,7 @@ try {
       surfaceConfigured: observedSurface !== undefined,
       surfaceConfiguredFrameId: report.renderer.surfaceConfiguredFrameId,
       presentationReady: frameReadiness.presentationReady,
-      diffuseGi: frameReadiness.diffuseGi,
+      gi: frameReadiness.gi,
       qualifiedForTiming: collectTiming && frameReadiness.qualified,
       workMs,
       drawMs: collectTiming ? drawMs : undefined,
@@ -1070,9 +1016,9 @@ try {
     if (now >= nextUiUpdateAt) {
       if (startup.loading) debugUi.updateStartup(startup.snapshot());
       const inspection = renderer.inspect();
-      const gi = inspectNativeSponzaGi(inspection.diffuseGi);
+      const gi = inspectNativeSponzaGi(inspection.gi);
       debugUi.update({ mode, automatic: automaticExposure, ev: exposureEv,
-        giState: gi.state, fieldState: gi.fieldState,
+        giState: gi.state,
         hardwareRayTracing, traversal: gi.traversal, traversalFallback: gi.traversalFallback,
         exposureState: automaticExposure ? (inspection.output.autoExposure?.actualState ?? 'preparing') : 'manual' });
       nextUiUpdateAt = now + 250;

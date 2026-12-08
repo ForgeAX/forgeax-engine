@@ -44,7 +44,7 @@ function triangleFrame(rest: ArrayLike<number>, indices: ArrayLike<number>, offs
       dot(delta, normal),
     ];
   }
-  return { a, normal, project };
+  return { a, normal, project, edge: Math.sqrt(length) };
 }
 
 function clothFrames(rest: readonly number[], triangles: readonly number[]) {
@@ -91,13 +91,18 @@ export function bakeClothSurface(
   if (options?.physics !== undefined && !isValidClothPhysics(options.physics))
     return err(invalid('valid cloth physics properties'));
   const frames = control.value;
+  // Display positions are 32-bit. A vertex authored on a control edge can land outside it by one
+  // rounding step, which grows in barycentric units as triangles shrink.
+  let extent = 0;
+  for (const value of rest) extent = Math.max(extent, Math.abs(value));
+  const rounding = 4 * 2 ** -23 * extent;
   const bindings: number[] = [];
   for (let v = 0; v < pos.length / 3; v++) {
     const p = point(pos, v * 3);
     let bound = false;
     for (const [t, frame] of frames.entries()) {
       const [b, c, d] = frame.project(sub(p, frame.a));
-      if (Math.abs(d) > 1e-5 || Math.min(b, c, 1 - b - c) < -1e-6) continue;
+      if (Math.abs(d) > 1e-5 || Math.min(b, c, 1 - b - c) < -1e-6 - rounding / frame.edge) continue;
       if (bound && Math.min(b, c, 1 - b - c) > 1e-6)
         return err(invalid(`unique cloth face for display vertex ${v}`));
       if (bound) continue;

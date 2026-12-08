@@ -21,7 +21,6 @@ const imports = Object.fromEntries(
     'lighting-directional',
     'lighting-ies-profile',
     'lighting-light-function',
-    'lighting-probe',
     'lighting-punctual',
     'lighting-rect-area',
     'lighting-spot-modifiers',
@@ -86,7 +85,7 @@ it.each([
     if (water && (blockStart < 0 || blockEnd <= blockStart))
       throw new Error('Missing Water Skylight diffuse block');
     const body = water
-      ? `fn sampleMediumDiffuse(normal: vec3<f32>, pixel: vec4<f32>, probe: vec2<u32>) -> vec3<f32> {
+      ? `fn sampleMediumDiffuse(normal: vec3<f32>, pixel: vec4<f32>) -> vec3<f32> {
 ${source.slice(blockStart, blockEnd)}
   return skyDiffuse;
 }`
@@ -134,7 +133,7 @@ ${capture}
   let normals = array<vec3<f32>, 3>(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0));
   let center = vec3<f32>(mediumSkylight.colorR, mediumSkylight.colorG, mediumSkylight.colorB);
   let offset = select(select(0.0, 3.0, id.x == 1u), 1.9, id.x == 2u);
-  result[id.x * 2u] = vec4<f32>(sampleMediumDiffuse(normals[id.x], vec4<f32>(0.0), vec2<u32>(0u)), 1.0);
+  result[id.x * 2u] = vec4<f32>(sampleMediumDiffuse(normals[id.x], vec4<f32>(0.0)), 1.0);
   result[id.x * 2u + 1u] = vec4<f32>(capture(normals[id.x], normals[id.x], 0.1, center + vec3<f32>(offset, 0.0, 0.0)), 1.0);
 }`,
     {
@@ -143,7 +142,6 @@ ${capture}
       defines: {
         STORAGE_BUFFER_AVAILABLE: true,
         CLUSTER_FORWARD_AVAILABLE: false,
-        PROBE_BLEND_AVAILABLE: false,
         WATER_USE_REFLECTIONS: true,
         WATER_USE_SSR: false,
       },

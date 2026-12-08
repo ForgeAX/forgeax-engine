@@ -1,6 +1,7 @@
 import { FixedTime, type World } from '@forgeax/engine-ecs';
 import { quat, type Vec3, vec3 } from '@forgeax/engine-math';
 import {
+  type ClosestPointHit,
   DerivedPhysicsError,
   finitePhysicsVector,
   type PhysicsBodyDynamics,
@@ -8,10 +9,15 @@ import {
   type PhysicsColliderPrimitive,
   type PhysicsColliderPrimitives,
   PhysicsFixedError,
+  type PhysicsQueryResult,
   type PhysicsSensorOverlap,
   type PhysicsSensorOverlaps,
   type PhysicsSweepError,
   type PhysicsVector,
+  type QueryFilter,
+  type QueryHit,
+  type QueryPose,
+  type QueryShape,
   type RaycastHit,
   type RaycastOptions,
   type SphereSweepHit,
@@ -331,6 +337,37 @@ export function publishSensorExits(
 }
 
 /** Queries read the current backend directly, including after a Worker world replacement. */
+type QueryVector = Vec3 | readonly [number, number, number];
+
+function finiteTriple(value: unknown): value is QueryVector {
+  const v = value as ArrayLike<unknown> | null | undefined;
+  return (
+    v !== null &&
+    v !== undefined &&
+    v.length >= 3 &&
+    Number.isFinite(v[0]) &&
+    Number.isFinite(v[1]) &&
+    Number.isFinite(v[2])
+  );
+}
+
+function unitDirection(direction: unknown): { x: number; y: number; z: number } | undefined {
+  if (!finiteTriple(direction)) return undefined;
+  const length = Math.hypot(direction[0], direction[1], direction[2]);
+  if (!(length > 1e-9)) return undefined;
+  return { x: direction[0] / length, y: direction[1] / length, z: direction[2] / length };
+}
+
+function invalidQuery(field: string, actual?: unknown): PhysicsQueryResult<never> {
+  return err({
+    code: 'query-input-invalid',
+    expected:
+      'finite vectors, a nonzero direction, a positive distance, a box, sphere or capsule with positive size, a unit rotation and a packed u32 group mask',
+    hint: 'repair the named query input and retry',
+    detail: { field, ...(actual === undefined ? {} : { actual }) },
+  });
+}
+
 export abstract class RapierNativeQueries {
   protected abstract readonly rapierModule: Rapier3DModule;
   abstract readonly raw: RapierWorld;
@@ -386,6 +423,250 @@ export abstract class RapierNativeQueries {
           }
         : undefined,
     );
+  }
+
+  private queryState(): PhysicsQueryResult<never> | undefined {
+    if (
+      this.disposed ||
+      this.recoveryBlocked() ||
+      (this.nativeExecuting && !this.solverPending) ||
+      this.activeDerivedAdmission !== undefined
+    )
+      return err({
+        code: 'query-unavailable',
+        expected: 'a complete healthy physics state outside native execution and admission',
+        hint: 'query after physics synchronization or rebuild a recovery-blocked PhysicsWorld',
+        detail: { field: 'physicsState' },
+      });
+    return undefined;
+  }
+
+  /** Validates a filter and returns its native form, or the invalid field. */
+  private queryFilter(filter: QueryFilter | undefined):
+    | {
+        readonly flags: number;
+        readonly groups: number | undefined;
+        readonly predicate: ((collider: RapierCollider) => boolean) | undefined;
+      }
+    | string {
+    if (filter?.groups !== undefined && !isValidU32Mask(filter.groups)) return 'filter.groups';
+    const excluded = filter?.excludeEntities;
+    if (excluded !== undefined && !Array.isArray(excluded)) return 'filter.excludeEntities';
+    const set = excluded !== undefined && excluded.length > 0 ? new Set(excluded) : undefined;
+    return {
+      // QueryFilterFlags.EXCLUDE_SENSORS
+      flags: filter?.includeSensors === true ? 0 : 8,
+      groups: filter?.groups,
+      // Colliders without an owning entity (internal or retired) are never reported.
+      predicate: (collider) => {
+        const owner = collider.parent()?.userData;
+        return typeof owner === 'number' && set?.has(owner) !== true;
+      },
+    };
+  }
+
+  private queryShape(shape: QueryShape): RapierWorld | string {
+    const positive = (value: unknown) =>
+      typeof value === 'number' && Number.isFinite(value) && value > 0;
+    if (shape === null || typeof shape !== 'object') return 'shape';
+    if (shape.kind === 'sphere')
+      return positive(shape.radius) ? new this.rapierModule.Ball(shape.radius) : 'shape.radius';
+    if (shape.kind === 'capsule') {
+      if (!positive(shape.radius)) return 'shape.radius';
+      if (!positive(shape.halfHeight)) return 'shape.halfHeight';
+      return new this.rapierModule.Capsule(shape.halfHeight, shape.radius);
+    }
+    if (shape.kind === 'box') {
+      const h = shape.halfExtents;
+      if (!h || h.length < 3 || !positive(h[0]) || !positive(h[1]) || !positive(h[2]))
+        return 'shape.halfExtents';
+      return new this.rapierModule.Cuboid(h[0] as number, h[1] as number, h[2] as number);
+    }
+    return 'shape.kind';
+  }
+
+  private queryPose(pose: QueryPose):
+    | {
+        readonly position: { x: number; y: number; z: number };
+        readonly rotation: { x: number; y: number; z: number; w: number };
+      }
+    | string {
+    if (pose === null || typeof pose !== 'object' || !finiteTriple(pose.position))
+      return 'pose.position';
+    const r = pose.rotation;
+    if (r === undefined)
+      return { position: toRapierVec3(pose.position), rotation: { x: 0, y: 0, z: 0, w: 1 } };
+    const length = r.length === 4 ? Math.hypot(r[0], r[1], r[2], r[3]) : Number.NaN;
+    if (!Number.isFinite(length) || Math.abs(length - 1) > 1e-3) return 'pose.rotation';
+    return {
+      position: toRapierVec3(pose.position),
+      rotation: { x: r[0] / length, y: r[1] / length, z: r[2] / length, w: r[3] / length },
+    };
+  }
+
+  raycastAll(
+    origin: QueryVector,
+    direction: QueryVector,
+    maxDistance: number,
+    filter?: QueryFilter,
+  ): PhysicsQueryResult<readonly QueryHit[]> {
+    const unit = unitDirection(direction);
+    if (!finiteTriple(origin)) return invalidQuery('origin', origin);
+    if (unit === undefined) return invalidQuery('direction', direction);
+    if (!(Number.isFinite(maxDistance) && maxDistance > 0))
+      return invalidQuery('maxDistance', maxDistance);
+    const native = this.queryFilter(filter);
+    if (typeof native === 'string') return invalidQuery(native);
+    const blocked = this.queryState();
+    if (blocked) return blocked;
+    const ray = new this.rapierModule.Ray(toRapierVec3(origin), unit);
+    const hits: QueryHit[] = [];
+    this.raw.intersectionsWithRay(
+      ray,
+      maxDistance,
+      true,
+      (hit: {
+        collider: RapierCollider;
+        timeOfImpact: number;
+        normal: { x: number; y: number; z: number };
+      }) => {
+        const point = ray.pointAt(hit.timeOfImpact);
+        hits.push({
+          entity: hit.collider.parent()?.userData as number,
+          point: vec3.create(point.x, point.y, point.z),
+          normal: vec3.create(hit.normal.x, hit.normal.y, hit.normal.z),
+          distance: hit.timeOfImpact,
+        });
+        return true;
+      },
+      native.flags,
+      native.groups,
+      undefined,
+      undefined,
+      native.predicate,
+    );
+    hits.sort((a, b) => a.distance - b.distance || a.entity - b.entity);
+    return ok(hits);
+  }
+
+  castShape(
+    shape: QueryShape,
+    pose: QueryPose,
+    direction: QueryVector,
+    maxDistance: number,
+    filter?: QueryFilter,
+  ): PhysicsQueryResult<QueryHit | undefined> {
+    const nativeShape = this.queryShape(shape);
+    if (typeof nativeShape === 'string') return invalidQuery(nativeShape);
+    const nativePose = this.queryPose(pose);
+    if (typeof nativePose === 'string') return invalidQuery(nativePose);
+    const unit = unitDirection(direction);
+    if (unit === undefined) return invalidQuery('direction', direction);
+    if (!(Number.isFinite(maxDistance) && maxDistance > 0))
+      return invalidQuery('maxDistance', maxDistance);
+    const native = this.queryFilter(filter);
+    if (typeof native === 'string') return invalidQuery(native);
+    const blocked = this.queryState();
+    if (blocked) return blocked;
+    const hit = this.raw.castShape(
+      nativePose.position,
+      nativePose.rotation,
+      unit,
+      nativeShape,
+      0,
+      maxDistance,
+      true,
+      native.flags,
+      native.groups,
+      undefined,
+      undefined,
+      native.predicate,
+    ) as {
+      collider: RapierCollider;
+      time_of_impact: number;
+      witness1: { x: number; y: number; z: number };
+      normal1: { x: number; y: number; z: number };
+    } | null;
+    if (hit === null) return ok(undefined);
+    // Witness and normal are world-space, on the hit collider.
+    return ok({
+      entity: hit.collider.parent()?.userData as number,
+      point: vec3.create(hit.witness1.x, hit.witness1.y, hit.witness1.z),
+      normal: vec3.create(hit.normal1.x, hit.normal1.y, hit.normal1.z),
+      distance: hit.time_of_impact,
+    });
+  }
+
+  overlapShape(
+    shape: QueryShape,
+    pose: QueryPose,
+    filter?: QueryFilter,
+  ): PhysicsQueryResult<readonly number[]> {
+    const nativeShape = this.queryShape(shape);
+    if (typeof nativeShape === 'string') return invalidQuery(nativeShape);
+    const nativePose = this.queryPose(pose);
+    if (typeof nativePose === 'string') return invalidQuery(nativePose);
+    const native = this.queryFilter(filter);
+    if (typeof native === 'string') return invalidQuery(native);
+    const blocked = this.queryState();
+    if (blocked) return blocked;
+    const entities = new Set<number>();
+    this.raw.intersectionsWithShape(
+      nativePose.position,
+      nativePose.rotation,
+      nativeShape,
+      (collider: RapierCollider) => {
+        entities.add(collider.parent()?.userData as number);
+        return true;
+      },
+      native.flags,
+      native.groups,
+      undefined,
+      undefined,
+      native.predicate,
+    );
+    return ok(Array.from(entities).sort((a, b) => a - b));
+  }
+
+  closestPoint(
+    point: QueryVector,
+    maxDistance: number,
+    filter?: QueryFilter,
+  ): PhysicsQueryResult<ClosestPointHit | undefined> {
+    if (!finiteTriple(point)) return invalidQuery('point', point);
+    if (!(Number.isFinite(maxDistance) && maxDistance >= 0))
+      return invalidQuery('maxDistance', maxDistance);
+    const native = this.queryFilter(filter);
+    if (typeof native === 'string') return invalidQuery(native);
+    const blocked = this.queryState();
+    if (blocked) return blocked;
+    const projection = this.raw.projectPoint(
+      toRapierVec3(point),
+      true,
+      native.flags,
+      native.groups,
+      undefined,
+      undefined,
+      native.predicate,
+    ) as {
+      collider: RapierCollider;
+      point: { x: number; y: number; z: number };
+      isInside: boolean;
+    } | null;
+    if (projection === null) return ok(undefined);
+    const p = projection.point;
+    const distance = Math.hypot(
+      p.x - (point[0] as number),
+      p.y - (point[1] as number),
+      p.z - (point[2] as number),
+    );
+    if (distance > maxDistance) return ok(undefined);
+    return ok({
+      entity: projection.collider.parent()?.userData as number,
+      point: vec3.create(p.x, p.y, p.z),
+      distance,
+      inside: projection.isInside,
+    });
   }
 
   sweepSphereAll(

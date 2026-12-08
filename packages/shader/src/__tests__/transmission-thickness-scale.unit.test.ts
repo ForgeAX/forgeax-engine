@@ -15,12 +15,11 @@ describe('standard transmission thickness scale contract', () => {
     expect(shader).toContain('#ifdef SKINNING_ENABLED');
     expect(shader).toContain('@location(4) @interpolate(flat) objectBasis0 : vec4<f32>');
     expect(shader).toContain('@location(13) @interpolate(flat) objectBasis1 : vec4<f32>');
-    // Scene-index Standard uses location 15 for its flat material row (and
-    // probe slot/generation under PROBE_BLEND_AVAILABLE).  Keep this assertion scoped to the
+    // Scene-index Standard uses location 15 for its flat material row. Keep this assertion scoped to the
     // transmission ABI: it must not claim that the unrelated scene-index
     // varying is absent from the shared source template.
     expect(shader).toMatch(
-      /@location\(15\)\s+@interpolate\(flat\)\s+materialAddress\s+:\s+(?:vec3<u32>|u32)/,
+      /@location\(15\)\s+@interpolate\(flat\)\s+materialAddress\s+:\s+(?:vec2<u32>|u32)/,
     );
     expect(shader).not.toMatch(/@location\(15\)[^\n]*thickness/i);
     expect(shader).toContain(

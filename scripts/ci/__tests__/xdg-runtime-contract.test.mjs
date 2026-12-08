@@ -16,14 +16,12 @@ const workflowJobs = new Map([
     '.github/workflows/ci.yml',
     [
       'primary-pnpm',
-      'coverage-pnpm-shard',
+      'unit-tests-shard',
+      'view-integration-shards',
       'vitest-browser-shard',
-      'shared-inputs-browser',
+      'shared-inputs-browser-lane',
       'smoke-fleet',
       'vitest-dawn',
-      'webkit-fallback',
-      'metrics-validate-browser',
-      'metrics-validate-runtime',
     ],
   ],
   ['.github/workflows/nightly.yml', ['smoke-browser-dawn']],
@@ -45,6 +43,8 @@ test('shared XDG runtime action creates a private Linux directory and exports it
   assert.match(action, /chmod 700/);
   assert.match(action, /test -w/);
   assert.match(action, /XDG_RUNTIME_DIR=%s\\n.*GITHUB_ENV/);
+  assert.match(action, /FORGEAX_DATA_HOME=%s\\n.*GITHUB_ENV/);
+  assert.match(action, /FORGEAX_HISTORY_DIR=%s\\n.*GITHUB_ENV/);
 });
 
 test('job runtime setup routes real Node staging away from an unusable system temp root', {

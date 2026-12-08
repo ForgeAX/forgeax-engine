@@ -211,7 +211,6 @@ describe('vite-plugin-shader public engine input surface', () => {
     );
     const entries = await loadEngineShaderEntries();
     expect(entries.imports['forgeax_view::common']).toContain('struct View');
-    expect(entries.imports['forgeax_pbr::lighting_probe']).toContain('evaluateProbeDiffuse');
     expect(entries.imports['forgeax_pbr::lighting_spot_projector']).toContain(
       'fn sampleStandardSpotProjector',
     );
@@ -233,13 +232,6 @@ describe('vite-plugin-shader public engine input surface', () => {
       entries.ssrTraceFragment,
       entries.ssrComposeFragment,
       entries.rayRasterSource,
-      entries.rayProbePlacement,
-      entries.rayDiffuseComposite,
-      entries.rayDiffuseReconstruct,
-      entries.rayIrradianceField,
-      entries.rayBakedField,
-      entries.rayScreenProbe,
-      entries.rayReflectionComposite,
       entries.standardDeferred,
       entries.decalProject,
       entries.decalApply,

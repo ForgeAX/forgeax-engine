@@ -2,7 +2,11 @@
 // and closed-level row preparation onto unified `KernelRenderHost` via a
 // worker-local replica `World` of the render components, bound to the renderer's assets.
 
-import { type AssetRegistry, defineAssetKind } from '@forgeax/engine-assets-runtime';
+import {
+  type AssetRegistry,
+  defineAssetKind,
+  type MaterialRenderProjection,
+} from '@forgeax/engine-assets-runtime';
 import { Disabled, type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createWorldReplica } from '@forgeax/engine-ecs/replica';
 import { meshAttributeWindow } from '@forgeax/engine-geometry';
@@ -427,7 +431,19 @@ export function createKernelPublishedRendererAdapter(
     if (guidToLocalHandle.get(guid) === local) guidToLocalHandle.delete(guid);
   };
 
+  /** The program contract accepted for each source material; a row that omits it keeps it. */
+  const sourceMaterialProjections = new Map<number, MaterialRenderProjection>();
+  const acceptMaterialProjection = (row: RenderPublication['assets'][number]): void => {
+    const holder = row.materialProjectionSource;
+    const projection =
+      holder === undefined ? row.materialProjection : sourceMaterialProjections.get(holder);
+    if (projection === undefined && holder === undefined) return;
+    if (projection == null) sourceMaterialProjections.delete(row.handle);
+    else sourceMaterialProjections.set(row.handle, projection);
+  };
+
   const releaseSourceAsset = (sourceHandle: number): void => {
+    sourceMaterialProjections.delete(sourceHandle);
     gpuHit?.invalidateMesh(sourceHandle);
     const local = sourceAssetHandles.get(sourceHandle);
     if (local !== undefined) {
@@ -446,6 +462,12 @@ export function createKernelPublishedRendererAdapter(
     if (samplesReceivedTarget(rawValue)) targetMaterials.set(sourceHandle, rawValue);
     else targetMaterials.delete(sourceHandle);
     gpuHit?.invalidateMesh(sourceHandle);
+    // The registry reads a material's program contract from the payload it is given.
+    const projection = sourceMaterialProjections.get(sourceHandle);
+    if (projection !== undefined && (value as { readonly kind?: string }).kind === 'material') {
+      assets.bindReceivedMaterialTemplate(projection);
+      assets.materialPayloadProjections.set(value, projection);
+    }
     const existingLocal = sourceAssetHandles.get(sourceHandle);
     let local: AssetHandle | undefined;
     if (existingLocal !== undefined) {
@@ -536,7 +558,10 @@ export function createKernelPublishedRendererAdapter(
       readonly value: Asset;
       readonly guid?: string | undefined;
     }[] = [];
-    for (const row of packet.assets) rows.push(row);
+    for (const row of packet.assets) {
+      acceptMaterialProjection(row);
+      rows.push(row);
+    }
     for (const versionRow of packet.assetVersions ?? []) {
       const value =
         versionRow.value ??

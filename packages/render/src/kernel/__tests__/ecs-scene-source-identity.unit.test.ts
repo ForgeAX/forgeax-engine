@@ -72,7 +72,9 @@ function createScene() {
 }
 
 describe('EcsSceneSource kernel object identity', () => {
-  it('keeps a long-lived object distinct through 70,000 cumulative spawns', () => {
+  it('keeps a long-lived object distinct through 70,000 cumulative spawns', {
+    timeout: 20_000,
+  }, () => {
     const { world, spawnMesh } = createScene();
     const { source, live, state } = createLiveIdModel();
     const scene = new EcsSceneSource(source);

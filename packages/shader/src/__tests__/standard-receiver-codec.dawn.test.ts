@@ -64,7 +64,7 @@ struct Result { normal: vec4f, failures: vec4u }
       // any of the receiver's independent 32-bit channel mask to DFG.
       let channels = select(0xffffffffu ^ (1u << (layer % 32u)), 1u << (layer % 32u), mode == 1u);
       var g = encodeStandardGBuffer(n, n, 0.625, vec3f(0.5), 0.0,
-        vec4f(0.04, 0.04, 0.04, 1.0), 1.0, vec3f(0), 1.0, 255u, 0x7fffffu,
+        vec4f(0.04, 0.04, 0.04, 1.0), 1.0, vec3f(0), 1.0, 255u,
         true, channels, vec4f(0), mode != 0u, vec4f(0));
       // The terrain producer owns the existing complete upper byte.
       g.receiver_geometry.x = (g.receiver_geometry.x & 0x00ffffffu) | (layer << 24u);
@@ -74,7 +74,7 @@ struct Result { normal: vec4f, failures: vec4u }
       failures.z += select(0u, 1u, g.receiver_geometry.y != channels || (packed & 0x7fffffu) != pureNormal);
       failures.w += select(0u, 1u, any(decodeStandardReceiverNormal(packed) != decodeStandardReceiverNormal(pureNormal))
         || any(g.normal_roughness != (encodeStandardGBufferNormal(n, 0.625, 1.0, mode != 0u) | vec2u(0u, 0x10000u)))
-        || g.lighting_context.x != 0xff7fffffu);
+        || g.lighting_context.x != 0xff000000u);
     }
   }
   output[id.x] = Result(vec4f(decodeStandardReceiverNormal(pureNormal), 1), failures);

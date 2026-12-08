@@ -6,8 +6,8 @@ import type { createNativeSponzaRendererHost } from '../native-sponza-renderer.m
 import { inspectNativeSponzaGi } from '../native-sponza-renderer.mjs';
 
 export function nativeGiInspectionUsesPublicUnion(
-  inspection: ReturnType<Renderer['inspect']>['diffuseGi'],
-): 'ray-query' | 'global-sdf' | undefined {
+  inspection: ReturnType<Renderer['inspect']>['gi'],
+): 'ray-query' | 'off' {
   return inspectNativeSponzaGi(inspection).traversal;
 }
 

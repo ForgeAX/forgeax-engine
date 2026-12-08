@@ -8,9 +8,9 @@ import type { SceneCase } from '../../../src/contracts/types';
 
 function phaseClock() {
   try {
-    return { status: 'available' as const, now: performance.now(), timeOrigin: performance.timeOrigin };
+    return { available: true as const, now: performance.now(), timeOrigin: performance.timeOrigin };
   } catch {
-    return { status: 'unavailable' as const };
+    return { available: false as const };
   }
 }
 

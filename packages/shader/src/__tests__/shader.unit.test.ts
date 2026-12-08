@@ -844,7 +844,6 @@ import {
         '#pragma variant_axis ATMOSPHERE_AVAILABLE',
         '#pragma variant_axis CLUSTER_FORWARD_AVAILABLE',
         '#pragma variant_axis VERTEX_COLOR_AVAILABLE',
-        '#pragma variant_axis PROBE_BLEND_AVAILABLE',
         '#pragma variant_axis EXTENDED_LIGHTING_AVAILABLE',
         '#pragma variant_axis TRANSMISSION_AVAILABLE',
         '#pragma variant_axis PROJECTOR_AVAILABLE',

@@ -35,6 +35,10 @@ export {
   createTorusGeometry,
 } from './cylinder';
 export { createDecalGeometry, type DecalGeometryOptions } from './decal';
+export {
+  createDeformationEvaluator,
+  type DeformationEvaluator,
+} from './deformation-evaluate';
 export * from './dim2';
 export type {
   DistanceFieldError,

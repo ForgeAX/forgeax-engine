@@ -363,17 +363,6 @@ fn directionalShadowCasterBias(cosine: f32, worldTexel: f32, depthSpan: f32) -> 
   return min(0.1, (0.5 + 2.0 * slope) * worldTexel / max(depthSpan, 0.00001));
 }
 
-// Retained CPU ProbeBlendRecord ABI: 4 scalar lanes plus 9 vec4 lanes = 160 B.
-// The last lane carries padding for the 27 f32 SH coefficients. Sky residual
-// is derived in lighting-probe.wgsl, never stored as a second fraction.
-struct ProbeBlendRecord {
-  objectKey         : f32,
-  generation        : f32,
-  localBlendFraction : f32,
-  flags             : f32,
-  shPreblend        : array<vec4<f32>, 9>,
-};
-
 // Punctual-light storage uses this WGSL record as its type/layout authority.
 // Naga reflection on Standard PBR publishes the immutable offsets and stride
 // consumed by host packers and transport allocators.
@@ -745,8 +734,6 @@ struct SceneIndexDraw {
   previousWorld : mat4x4<f32>,
   // x = color-history reactive mask, y = current-frame motion validity.
   temporal : vec2<f32>,
-  // Retained ProbeBlendRecord identity: (primitive + 1, generation).
-  probe : vec2<u32>,
   receivesShadows : bool,
   gbufferObjectFlags : u32,
   lightingChannels : u32,
@@ -792,7 +779,6 @@ fn sceneIndexDraw(instanceRow : u32) -> SceneIndexDraw {
     select(0.0, 1.0, (pulses & GPU_SCENE_PRIMITIVE_REACTIVE) != 0u),
     select(1.0, 0.0, (pulses & GPU_SCENE_PRIMITIVE_MOTION_INVALID) != 0u),
   );
-  draw.probe = vec2<u32>(primitive.sourceIndex + 1u, primitive.generation);
   draw.lightingChannels = primitive.lightingChannels;
   draw.receivesShadows = (primitive.flags & GPU_SCENE_PRIMITIVE_NO_SHADOW_RECEIVE) == 0u;
   draw.gbufferObjectFlags = select(1u, 0u, (primitive.flags & GPU_SCENE_PRIMITIVE_NO_SHADOW_CAST) != 0u) |

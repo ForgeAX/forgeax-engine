@@ -234,7 +234,7 @@ runtime reflection admission to hide a producer mismatch.
 
 The closed material context retains local-light membership for both Forward and
 Deferred: storage-buffer contexts use buffers and uniform fallback uses the
-same records through an integer texture. ProbeBlend requires storage. Custom Standard
+same records through an integer texture. Custom Standard
 Surface programs retain the same lighting modules as built-in Standard before
 WGSL publication; runtime binding layouts follow the published program, without
 reconstructing a missing lazy variant key. Standard Surface scene-index programs and their GPU Scene

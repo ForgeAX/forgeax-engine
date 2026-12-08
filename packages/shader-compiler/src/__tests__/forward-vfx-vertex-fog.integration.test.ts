@@ -34,7 +34,6 @@ it.each(colors)('compiles and certifies the actual VFX vertex fog writer $module
         CLUSTER_FORWARD_AVAILABLE: false,
         EXTENDED_LIGHTING_AVAILABLE: false,
         PROJECTOR_AVAILABLE: false,
-        PROBE_BLEND_AVAILABLE: false,
         TRANSMISSION_AVAILABLE: false,
         REFLECTION_FALLBACK_AVAILABLE: false,
         ALPHA_MASK: false,

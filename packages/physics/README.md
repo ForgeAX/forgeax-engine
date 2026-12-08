@@ -259,8 +259,8 @@ for ECS `Deformable` simulation (`Transform + Cloth|Flesh + Deformable`).
 
 | Capability | Contract |
 |:--|:--|
-| `Deformable` component | Opt-in ECS physics driver paired with `Transform` and either `Cloth` or `Flesh` (from `@forgeax/engine/scene`). Asset `pinnedNodes`, `anchors` and `physics` (`ClothPhysics`/`FleshPhysics`) provide authoritative defaults; per-instance `enabled`, `useAssetPins`, `gravityScale`, `volumeFactor`, `stiffnessScale`, `dampingScale`, `collisionGroups`, and `solverGroups` configure each instance. Mutually exclusive with `RigidBody` and with simultaneous `Cloth` + `Flesh`. |
-| `*Deformable*` entity methods (`hasDeformable`, `getDeformableParticles`, `pickDeformableParticles`, `setDeformableKinematicTargets`, `clearDeformableKinematicTargets`, `applyDeformableImpulse`, `attachDeformableAnchor`, `detachDeformableAnchor`, `resetDeformable`) | Entity-keyed runtime interaction for ECS-managed deformables. Native Rapier handles remain private to the backend. |
+| `Deformable` component | Opt-in ECS physics driver paired with `Transform` and either `Cloth` or `Flesh` (from `@forgeax/engine/scene`). Asset `pinnedNodes`, `anchors` and `physics` (`ClothPhysics`/`FleshPhysics`) provide authoritative defaults. A cloth needs no physics block: the default `cotton` hangs at its authored size, comes to rest and carries rigid bodies at any control-mesh resolution, and `ClothPhysics.preset` (`silk`, `cotton`, `denim`, `leather`, `rubber`) with `arealDensity` (kg/m²) are the ordinary controls; `stretch`, `bend` and `particleMass` are per-node overrides. A raycast, sweep or collision event that touches a deformable reports its entity. Per-instance `enabled`, `useAssetPins`, `gravityScale`, `volumeFactor`, `stiffnessScale`, `dampingScale`, `collisionGroups`, and `solverGroups` configure each instance. Mutually exclusive with `RigidBody` and with simultaneous `Cloth` + `Flesh`. |
+| `*Deformable*` entity methods (`hasDeformable`, `getDeformableParticles`, `pickDeformableParticles`, `setDeformableKinematicTargets`, `clearDeformableKinematicTargets`, `applyDeformableImpulse`, `attachDeformableAnchor`, `detachDeformableAnchor`, `resetDeformableToRest`, `resetDeformablePlasticity`) | Entity-keyed runtime interaction for ECS-managed deformables. Native Rapier handles remain private to the backend. |
 | `createClothSoftBody(desc)` / `createTetrahedraSoftBody(desc)` | Optional Rapier 0.36+ direct SoftBody constructors. Returns a handle Result; soft-contact snapshots are not used for deterministic rigid rollback. |
 | `getSoftBodyParticles(body)` / `removeSoftBody(body)` / `drainSoftBodyTearEvents()` | Optional direct SoftBody particle readout, retirement, and tear-event drain. |
 | `createManagedJoints(inputs)` | Validate an entire array of at most 256 fixed/hinge joint objects and every body endpoint before native allocation; malformed JSON returns a structured failure. Distinct nonnegative body pairs, finite local anchors, normalized frames/axes, ordered [-π,π] hinge limits and an optional boolean contact flag are required. Default connected-body contacts are disabled. |
@@ -280,6 +280,104 @@ rolls back all newly allocated handles after a partial native failure. Recovery 
 `rebuild-required`. An unavailable capability or missing body is data, not a reason
 to reach into raw native APIs. See [managed skeletal motion](../animation/README.md#managed-spring-and-physical-bone-motion)
 for animation-owned resource and bone conversion policy.
+
+## Joints
+
+Add a `Joint` component to connect two `RigidBody` entities. Put it on the first body and
+name the second in `connectedTo`; a static body there anchors the joint to the world. Author
+only the first body's side: with `autoConnect` (the default) the second body's anchor, axis
+and frame come from the two bodies' poses when the joint is created.
+
+```ts
+// A door on a frame, hinged 0.5 m to its left, opened by a motor.
+world.addComponent(door, {
+  component: Joint,
+  data: {
+    kind: JointKindValue.hinge,
+    connectedTo: frame,
+    anchor: [-0.5, 0, 0],
+    axis: [0, 1, 0],
+    limited: true, limitMin: 0, limitMax: 1.6,
+    drive: JointDriveValue.position, driveTarget: 1.5,
+  },
+});
+world.set(door, Joint, { driveTarget: 0 }); // close it; the joint is not rebuilt
+```
+
+| Kind | Constrains | Limits | Drive |
+|:--|:--|:--|:--|
+| `fixed` | everything; welds at the current relative pose | no | no |
+| `hinge` | all but rotation about `axis` | radians within ±π | radians, N·m |
+| `slider` | all but translation along `axis` | metres | metres, N |
+| `ball` | the anchor position only | no | no |
+| `distance` | anchors at most `length` apart | no | no |
+| `spring` | pulls anchors toward `length` with `stiffness`, `damping` | no | no |
+
+A `position` drive is a spring toward `driveTarget`; a `velocity` drive holds
+`driveTarget` per second using `driveDamping` as its gain; `driveMaxForce` 0 is unlimited.
+A `length` of 0 uses the distance between the anchors at creation. The two bodies do not
+collide with each other unless `contactsEnabled`. A joint may also live on its own entity and
+name both ends with `body` and `connectedTo`.
+
+`PhysicsWorld.getJointStatus(entity)` returns `active`, `pending` or `failed` with a
+`JointError` (`joint-body-missing` with the missing `end`, `joint-same-body`,
+`joint-invalid`, `joint-create-failed`); `getJointErrors()` lists every failure of the
+last sync. A failed joint is retried each sync, so repairing the data or spawning the missing
+body is enough. `createManagedJoints` accepts the same six kinds for code that manages
+joint groups itself.
+
+## Scene queries
+
+Probe `inspectPhysicsCapabilities(world).sceneQueries`. Every query takes an optional
+`QueryFilter` (`groups`, `excludeEntities`, `includeSensors`) and returns a `Result`;
+hits carry the owning entity, including deformables.
+
+| Method | Answers |
+|:--|:--|
+| `raycastAll(origin, direction, maxDistance, filter?)` | every collider along a ray, nearest first |
+| `castShape(shape, pose, direction, maxDistance, filter?)` | first thing a moving sphere, box or capsule touches |
+| `overlapShape(shape, pose, filter?)` | entities inside a volume: triggers, explosions, placement checks |
+| `closestPoint(point, maxDistance, filter?)` | nearest surface point and its entity |
+
+`collisionLayers(['world', 'player', 'enemy'])` names up to 16 layers once:
+`layers.groups('player', ['world', 'enemy'])` is the value for `Collider.collisionGroups`,
+and `layers.query(['enemy'])` is the `groups` filter that only sees enemies.
+
+## Debug draw
+
+Insert the resource `PhysicsDebugLines` with `{ enabled: true }` to see colliders, joints
+and deformables as lines over the scene; set it to false to remove them. The backend
+publishes the `physics` layer of the World's `DebugLines` (`@forgeax/engine/scene`), which
+the renderer draws. Game code may publish its own layers with
+`debugLines(world).replace(name, vertices)`, seven floats per vertex (position, RGBA), two
+vertices per line.
+
+## Moving a deformable, and wind
+
+A deformable follows its entity. Ordinary `Transform` motion drags it by its pinned nodes, so
+a cape swings behind a walking character. A jump of more than 3 m or a turn of more than 60
+degrees in one step, and any move of a body with nothing pinned, carries every particle
+rigidly instead: no whip, velocities kept. For a shorter jump that is still a teleport, say so:
+
+```ts
+world.set(entity, Transform, { pos: spawnPoint });
+pw.teleportDeformable?.(entity, 'keep');  // same shape and motion at the new place
+pw.teleportDeformable?.(entity, 'reset'); // or: rest shape, no velocity
+```
+
+Insert the `Wind` resource to blow every simulated `Cloth`:
+`world.insertResource(Wind, { velocity: [6, 0, 1.5], turbulence: 0.3 })`. Each triangle
+gets drag and lift from the air moving past it, so cloth also slows in still air
+(`velocity` zero) and a flag edge-on to the wind still starts to stream. Change the
+resource's fields at any time; remove it for no air at all. `Deformable.windScale` scales
+the wind per cloth, and 0 shelters it. No game-side force loop is needed.
+
+## Deformable status
+
+`PhysicsWorld.getDeformableStatus(entity)` reports why an enabled `Deformable` is or is not
+simulated, and `getDeformableErrors()` lists every failure of the last sync. `DeformableError`
+is closed: `deformable-conflict`, `deformable-asset-unavailable`,
+`deformable-transform-invalid`, `deformable-instance-invalid` and `deformable-create-failed`.
 
 ## Enum Constants and Narrowing Helpers
 

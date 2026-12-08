@@ -10,46 +10,67 @@ import {
   type SoftBodyVoidResult,
 } from '@forgeax/engine-physics';
 import { err, ok } from '@forgeax/engine-types';
-import type { RapierRigidBody, RapierWorld } from './physics-entity-records.js';
+import type * as Native from '../pkg/rapier.mjs';
+import type { RapierRigidBody } from './physics-entity-records.js';
 import type { Rapier3DModule } from './wasm-loader.js';
 
-// biome-ignore lint/suspicious/noExplicitAny: Rapier SoftBody tip API spans dynamic WASM bindings
-type NativeSoftBody = any;
-// biome-ignore lint/suspicious/noExplicitAny: Rapier SoftBodyDesc builder spans dynamic WASM bindings
-type NativeSoftBodyBuilder = any;
+type RapierWorld = Native.World;
+export type NativeSoftBody = Native.SoftBody;
+type NativeSoftBodyBuilder = Native.SoftBodyDesc;
+type NativeSoftBodyMaterial = Native.SoftBodyMaterial;
+
+/** The loaded module with the soft-body API of the pinned Rapier payload. */
+function nativeModule(rapierModule: Rapier3DModule): typeof Native {
+  return rapierModule as unknown as typeof Native;
+}
 
 export function getNativeSoftBody(raw: RapierWorld, handle: number): NativeSoftBody | undefined {
-  const soft = raw.getSoftBody?.(handle) ?? raw.softBodies?.get?.(handle);
-  if (!soft || soft.isValid?.() === false) return undefined;
+  const soft = raw.getSoftBody(handle);
+  if (!soft?.isValid()) return undefined;
   return soft;
 }
 
+/**
+ * Stamp the ECS owner on every rigid proxy of a soft body. Queries and collision events resolve
+ * a collider to its entity through its parent body, exactly as they do for rigid bodies.
+ */
+export function setSoftBodyOwner(raw: RapierWorld, handle: number, entity: number): boolean {
+  const soft = getNativeSoftBody(raw, handle);
+  if (!soft) return false;
+  soft.rootBody().userData = entity;
+  const clusters = soft.numClusters() as number;
+  for (let i = 0; i < clusters; i++) {
+    const proxy = soft.clusterProxy(i);
+    if (proxy) proxy.userData = entity;
+  }
+  return true;
+}
+
 function createSoftBodyMaterialInstance(
-  // biome-ignore lint/suspicious/noExplicitAny: SoftBodyMaterial constructor from tip Rapier module
-  MatCtor: any,
+  MatCtor: typeof Native.SoftBodyMaterial,
   mat: SoftBodyMaterialDesc,
   baseFreq?: number,
   baseDamp?: number,
-): NativeSoftBody {
+): NativeSoftBodyMaterial {
   // When continuum elasticity (`youngModulus`) is configured, start from `new SoftBodyMaterial()`
   // rather than `uniform(freq, damp)` so non-plastic spring/shape-matching constraints don't
   // override continuum cell plasticity & hyperelasticity.
   const useUniformBase =
-    mat.youngModulus === undefined &&
-    baseFreq !== undefined &&
-    baseDamp !== undefined &&
-    typeof MatCtor?.uniform === 'function';
+    mat.youngModulus === undefined && baseFreq !== undefined && baseDamp !== undefined;
   return useUniformBase ? MatCtor.uniform(baseFreq, baseDamp) : new MatCtor();
 }
 
-function assignSoftBodyConstraintSoftness(out: NativeSoftBody, mat: SoftBodyMaterialDesc): void {
+function assignSoftBodyConstraintSoftness(
+  out: NativeSoftBodyMaterial,
+  mat: SoftBodyMaterialDesc,
+): void {
   if (mat.edgeSoftness) out.edgeSoftness = { ...mat.edgeSoftness };
   if (mat.bendSoftness) out.bendSoftness = { ...mat.bendSoftness };
   if (mat.volumeSoftness) out.volumeSoftness = { ...mat.volumeSoftness };
   if (mat.shapeMatchingSoftness) out.shapeMatchingSoftness = { ...mat.shapeMatchingSoftness };
 }
 
-function assignSoftBodyContinuum(out: NativeSoftBody, mat: SoftBodyMaterialDesc): void {
+function assignSoftBodyContinuum(out: NativeSoftBodyMaterial, mat: SoftBodyMaterialDesc): void {
   if (mat.youngModulus !== undefined && Number.isFinite(mat.youngModulus))
     out.youngModulus = mat.youngModulus;
   if (mat.poissonRatio !== undefined && Number.isFinite(mat.poissonRatio))
@@ -66,7 +87,7 @@ function assignSoftBodyContinuum(out: NativeSoftBody, mat: SoftBodyMaterialDesc)
     out.deformationDamping = mat.deformationDamping;
 }
 
-function assignSoftBodyTear(out: NativeSoftBody, mat: SoftBodyMaterialDesc): void {
+function assignSoftBodyTear(out: NativeSoftBodyMaterial, mat: SoftBodyMaterialDesc): void {
   if (mat.tearStrain !== undefined) out.tearStrain = mat.tearStrain;
   if (mat.tearForce !== undefined) out.tearForce = mat.tearForce;
   if (mat.tearSmoothing !== undefined && Number.isFinite(mat.tearSmoothing))
@@ -80,10 +101,9 @@ export function buildSoftBodyMaterial(
   mat: SoftBodyMaterialDesc,
   baseFreq?: number,
   baseDamp?: number,
-  existing?: NativeSoftBody,
-): unknown {
-  // biome-ignore lint/suspicious/noExplicitAny: SoftBodyMaterial constructor from tip Rapier module
-  const MatCtor = (rapierModule as any).SoftBodyMaterial;
+  existing?: NativeSoftBodyMaterial,
+): NativeSoftBodyMaterial {
+  const MatCtor = nativeModule(rapierModule).SoftBodyMaterial;
   const out = existing ?? createSoftBodyMaterialInstance(MatCtor, mat, baseFreq, baseDamp);
   assignSoftBodyConstraintSoftness(out, mat);
   assignSoftBodyContinuum(out, mat);
@@ -127,7 +147,7 @@ function applySoftBodyMaterialChoice(
       desc.naturalFrequency,
       desc.dampingRatio,
     );
-    builder.setMaterial?.(mat);
+    builder.setMaterial(mat);
     return;
   }
   if (
@@ -136,7 +156,7 @@ function applySoftBodyMaterialChoice(
     Number.isFinite(desc.naturalFrequency) &&
     Number.isFinite(desc.dampingRatio)
   ) {
-    builder.setSoftness?.(desc.naturalFrequency, desc.dampingRatio);
+    builder.setSoftness(desc.naturalFrequency, desc.dampingRatio);
   }
 }
 
@@ -149,34 +169,34 @@ function applySoftBodyParticleScalars(
     Number.isFinite(desc.particleMass) &&
     desc.particleMass > 0
   )
-    builder.setParticleMass?.(desc.particleMass);
+    builder.setParticleMass(desc.particleMass);
   if (
     desc.particleRadius !== undefined &&
     Number.isFinite(desc.particleRadius) &&
     desc.particleRadius > 0
   )
-    builder.setParticleRadius?.(desc.particleRadius);
+    builder.setParticleRadius(desc.particleRadius);
   if (
     desc.linearDamping !== undefined &&
     Number.isFinite(desc.linearDamping) &&
     desc.linearDamping >= 0
   )
-    builder.setLinearDamping?.(desc.linearDamping);
+    builder.setLinearDamping(desc.linearDamping);
   if (desc.gravityScale !== undefined && Number.isFinite(desc.gravityScale))
-    builder.setGravityScale?.(desc.gravityScale);
+    builder.setGravityScale(desc.gravityScale);
 }
 
 function applySoftBodyVolume(builder: NativeSoftBodyBuilder, desc: SoftBodyBuilderDesc): void {
-  if (desc.volumePreservation === true) builder.setVolumePreservation?.(true);
+  if (desc.volumePreservation === true) builder.setVolumePreservation(true);
   if (
     desc.volumeFactor !== undefined &&
     Number.isFinite(desc.volumeFactor) &&
     desc.volumeFactor > 0
   )
-    builder.setVolumeFactor?.(desc.volumeFactor);
-  if (desc.shapeMatching !== undefined) builder.setShapeMatching?.(desc.shapeMatching);
-  if (desc.selfContacts !== undefined) builder.setSelfContacts?.(desc.selfContacts);
-  if (desc.tensionOnly === true) builder.setTensionOnly?.();
+    builder.setVolumeFactor(desc.volumeFactor);
+  if (desc.shapeMatching !== undefined) builder.setShapeMatching(desc.shapeMatching);
+  if (desc.selfContacts !== undefined) builder.setSelfContacts(desc.selfContacts);
+  if (desc.tensionOnly === true) builder.setTensionOnly();
 }
 
 function applySoftBodyCellModel(
@@ -185,16 +205,14 @@ function applySoftBodyCellModel(
   desc: SoftBodyBuilderDesc,
 ): void {
   if (desc.cellModel === undefined) return;
-  // biome-ignore lint/suspicious/noExplicitAny: SoftBodyCellModel enum from tip Rapier module
-  const CellModel = (rapierModule as any).SoftBodyCellModel;
-  if (!CellModel) return;
+  const CellModel = nativeModule(rapierModule).SoftBodyCellModel;
   const val =
     desc.cellModel === 'neohookean'
       ? CellModel.NeoHookean
       : desc.cellModel === 'corotational'
         ? CellModel.Corotational
         : CellModel.Volume;
-  if (val !== undefined) builder.setCellModel?.(val);
+  builder.setCellModel(val);
 }
 
 function applySoftBodySolver(
@@ -203,11 +221,8 @@ function applySoftBodySolver(
   desc: SoftBodyBuilderDesc,
 ): void {
   if (desc.solver === undefined) return;
-  // biome-ignore lint/suspicious/noExplicitAny: SoftBodySolver enum from tip Rapier module
-  const Solver = (rapierModule as any).SoftBodySolver;
-  if (!Solver) return;
-  const val = desc.solver === 'fem' ? Solver.Fem : Solver.Constraints;
-  if (val !== undefined) builder.setSolver?.(val);
+  const Solver = nativeModule(rapierModule).SoftBodySolver;
+  builder.setSolver(desc.solver === 'fem' ? Solver.Fem : Solver.Constraints);
 }
 
 function applySoftBodySurfaceCollider(
@@ -222,16 +237,14 @@ function applySoftBodySurfaceCollider(
     desc.solverGroups === undefined
   )
     return;
-  // biome-ignore lint/suspicious/noExplicitAny: ColliderDesc template for soft-body surface
-  const template = (rapierModule as any).ColliderDesc?.ball?.(0.05);
-  if (!template) return;
+  const template = nativeModule(rapierModule).ColliderDesc.ball(0.05);
   if (desc.friction !== undefined && Number.isFinite(desc.friction))
     template.setFriction(desc.friction);
   if (desc.restitution !== undefined && Number.isFinite(desc.restitution))
     template.setRestitution(desc.restitution);
   if (desc.collisionGroups !== undefined) template.setCollisionGroups(desc.collisionGroups >>> 0);
   if (desc.solverGroups !== undefined) template.setSolverGroups(desc.solverGroups >>> 0);
-  builder.setSurfaceCollider?.(template);
+  builder.setSurfaceCollider(template);
 }
 
 export function applyCommonSoftBodyBuilderOptions(
@@ -332,9 +345,9 @@ export function runSetSoftBodyVolumeFactor(
   const soft = getNativeSoftBody(raw, body.handle);
   if (!soft) return err(new ManagedPhysicsError('managed-body-missing', { entity: body.handle }));
   try {
-    soft.enableVolumePreservation?.(true);
-    soft.setVolumeFactor?.(factor);
-    soft.wakeUp?.();
+    soft.enableVolumePreservation(true);
+    soft.setVolumeFactor(factor);
+    soft.wakeUp();
     return ok(undefined);
   } catch (cause) {
     return err(
@@ -353,8 +366,8 @@ export function runResetSoftBodyPlasticity(
   const soft = getNativeSoftBody(raw, body.handle);
   if (!soft) return err(new ManagedPhysicsError('managed-body-missing', { entity: body.handle }));
   try {
-    soft.resetPlasticity?.();
-    soft.wakeUp?.();
+    soft.resetPlasticity();
+    soft.wakeUp();
     return ok(undefined);
   } catch (cause) {
     return err(
@@ -375,10 +388,10 @@ export function runSetSoftBodyMaterial(
   const soft = getNativeSoftBody(raw, body.handle);
   if (!soft) return err(new ManagedPhysicsError('managed-body-missing', { entity: body.handle }));
   try {
-    const existing = soft.material?.();
+    const existing = soft.material();
     const updated = buildSoftBodyMaterial(rapierModule, material, undefined, undefined, existing);
-    soft.setMaterial?.(updated);
-    soft.wakeUp?.();
+    soft.setMaterial(updated);
+    soft.wakeUp();
     return ok(undefined);
   } catch (cause) {
     return err(
@@ -402,7 +415,7 @@ export function runAttachSoftBodyParticle(
   if (!rigidBody) return err(new ManagedPhysicsError('managed-body-missing', { entity }));
   try {
     soft.attachParticle(particleIndex | 0, rigidBody);
-    soft.wakeUp?.();
+    soft.wakeUp();
     return ok(undefined);
   } catch (cause) {
     return err(
@@ -422,8 +435,8 @@ export function runDetachSoftBodyParticle(
   const soft = getNativeSoftBody(raw, body.handle);
   if (!soft) return err(new ManagedPhysicsError('managed-body-missing', { entity: body.handle }));
   try {
-    soft.detachParticle?.(particleIndex | 0);
-    soft.wakeUp?.();
+    soft.detachParticle(particleIndex | 0);
+    soft.wakeUp();
     return ok(undefined);
   } catch (cause) {
     return err(
@@ -443,8 +456,8 @@ export function runTearSoftBodyEdge(
   const soft = getNativeSoftBody(raw, body.handle);
   if (!soft) return err(new ManagedPhysicsError('managed-body-missing', { entity: body.handle }));
   try {
-    soft.tearEdge?.(edgeIndex | 0);
-    soft.wakeUp?.();
+    soft.tearEdge(edgeIndex | 0);
+    soft.wakeUp();
     return ok(undefined);
   } catch (cause) {
     return err(
@@ -463,10 +476,10 @@ export function runGetSoftBodyTopology(
   const soft = getNativeSoftBody(raw, body.handle);
   if (!soft) return err(new ManagedPhysicsError('managed-body-missing', { entity: body.handle }));
   try {
-    const topologyVersion = Number(soft.topologyVersion?.() ?? 0);
-    const boundary = Uint32Array.from(soft.boundary?.() ?? []);
-    const edges = Uint32Array.from(soft.edges?.() ?? []);
-    const numEdges = Number(soft.numEdges?.() ?? Math.floor(edges.length / 2));
+    const topologyVersion = Number(soft.topologyVersion() ?? 0);
+    const boundary = Uint32Array.from(soft.boundary() ?? []);
+    const edges = Uint32Array.from(soft.edges() ?? []);
+    const numEdges = Number(soft.numEdges() ?? Math.floor(edges.length / 2));
     const edgeStress = new Float32Array(numEdges);
     if (typeof soft.edgeStress === 'function') {
       for (let i = 0; i < numEdges; i++) {
@@ -474,8 +487,8 @@ export function runGetSoftBodyTopology(
         edgeStress[i] = Number.isFinite(s) ? s : 0;
       }
     }
-    const cells = Uint32Array.from(soft.cells?.() ?? []);
-    const numCells = Number(soft.numCells?.() ?? Math.floor(cells.length / 4));
+    const cells = Uint32Array.from(soft.cells() ?? []);
+    const numCells = Number(soft.numCells() ?? Math.floor(cells.length / 4));
     const cellStress = new Float32Array(numCells);
     if (typeof soft.cellStress === 'function') {
       for (let i = 0; i < numCells; i++) {
@@ -483,7 +496,7 @@ export function runGetSoftBodyTopology(
         cellStress[i] = Number.isFinite(s) ? s : 0;
       }
     }
-    const pieces = Array.isArray(soft.pieces?.())
+    const pieces = Array.isArray(soft.pieces())
       ? (soft.pieces() as number[]).filter((h) => typeof h === 'number' && Number.isFinite(h))
       : [];
     return ok({

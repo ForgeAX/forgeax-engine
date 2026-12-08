@@ -2056,7 +2056,7 @@ device-owned modules through the same preparation boundary.
 Material graph projection and command recording consume the immutable
 `MaterialShaderArtifact.program` published by ShaderRegistry. Camera motion,
 graph replacement and material pass selection do not rescan shader source for
-group-2 or ProbeBlend bindings and do not recompute program identity. Replacing
+group-2 bindings and do not recompute program identity. Replacing
 source replaces the complete program description; GPU recovery preserves the
 CPU description through the registry fork.
 
@@ -2315,8 +2315,8 @@ survives the encode invocation.
 Each live Main batch retains its resolved visible-window bind groups by LOD and
 early/late phase. Recording resolves only windows that actually draw, then reads
 those handles directly across passes and unchanged frames. The existing batch
-owner drops affected bindings when its visible buffer, scene tables, ProbeBlend
-page or Surface buffers change; content-only writes preserve them. Graph reuse
+owner drops affected bindings when its visible buffer, scene tables,
+or Surface buffers change; content-only writes preserve them. Graph reuse
 still reads the current live batches after split/rejoin, and unused late windows
 allocate no bind groups.
 
@@ -2585,28 +2585,19 @@ renderer-selected projector contract; only its selected light samples the map.
 
 ## Lighting Entry Points
 
-Three direct entry points:
+Two direct entry points:
 
 1. `RectAreaLight`: declare a one-sided rectangular emitter on an existing `Transform`, with `width` and `height` owning its dimensions. Optional `sourceTexture` accepts any-sized 2D `TextureAsset`: rgba8/bgra8 sRGB or linear, r8 grayscale, and rgba16float/rgba32float clamped to [0,1] use CPU projection. KTX2 BC/ETC2/ASTC block compression uses one compute submission to resample level 0 into a shared slice, requiring compute and the device's compression feature; otherwise one `feature-not-enabled` error is reported and a white slice is used. Like Unreal SourceTexture, it modulates diffuse/specular lighting by projecting the LTC mean direction onto the light plane for UVs and choosing mip by footprint. It shares the light-texture array with Spot `cookie`, deduplicated by handle. Unsupported formats report structured errors and fall back to uniform emission.
 2. `PointLight`, `SpotLight` and `RectAreaLight`: bind photometric assets with `iesProfile`. Spot also has `cookie` and `rollDeg`; absent handles act as multiplicative identities.
-3. `LightProbe`: declare 27 `irradiance` values and one `radius`; position and orientation still come from `Transform`.
 
-These are authored/render inputs, not GPU slots, LTC, probe assets or a second Renderer API. Dimensions, radius and `rollDeg` survive scene serialization. Asset GUIDs round-trip through Pack/Catalog `refs`; never infer identity from URLs or array positions.
+These are authored/render inputs, not GPU slots, LTC, or a second Renderer API. Dimensions and `rollDeg` survive scene serialization. Asset GUIDs round-trip through Pack/Catalog `refs`; never infer identity from URLs or array positions.
 
 ### Extended-lighting consumer route
 
 Small public examples are `RectAreaLight(width, height, sourceTexture?, iesProfile?)`,
-`PointLight(iesProfile?)`, `SpotLight(iesProfile, cookie, rollDeg)`, and
-`LightProbe(irradiance, radius)`.
-Probe diffuse uses `A={admitted && d<r}`, `c=1-(d/r)^2`, scaled finite `qhat`,
-`alpha=q/Q`, `C=1-prod(1-c)`, and `S=1-C`; Sky is only
-`S*E_sky(N)`. It never enters probe admission, `Q`, `alpha`, specular, or
-`DirectLightSlot`. `recordByteLength=160` is the per-object ABI receipt.
-The persistent scene materializes object positions only when local probes exist.
-Without them, every surface reads Sky directly; cooked programs with an
-always-present probe binding share its zero lane. Material edits never change
-probe membership or allocate per-object sky residual records. The retained roster
-follows scene revision and probe presence, including transitions without geometry changes.
+`PointLight(iesProfile?)`, and `SpotLight(iesProfile, cookie, rollDeg)`.
+Diffuse environment lighting comes from `Skylight` (direct/ambient IBL) and, when
+enabled on HWRT-capable native backends, `LumenHwrt` (`StandardProfile.gi`).
 
 Recovery is inspected as data: read `code`, `expected`, `hint`, and typed
 `detail`; keep the current LKG until the replacement generation is accepted.
@@ -3395,9 +3386,6 @@ fn evaluate_surface(input: SingleLayerMediumSurfaceInput) -> SingleLayerMediumSu
 Cook validates this accessor against `parameters`, the Pack transport writes
 the cooked material through JSON while preserving its GUID, and runtime loads
 that GUID before allocating the `MaterialAsset` handle used by `MeshRenderer`.
-The executable [LightProbe to ProbeBlend to Surface example](#lightprobe-to-probeblend-to-surface-example)
-shows the `assets.load(guid, 'material')` → World → `MeshRenderer` → `draw` half of
-the same route.
 
 The generated dynamic page is a bounded, read-only storage record. Create one
 `ReadonlyDynamicInputPage`, write only changed records, then reserve an explicit
@@ -3432,196 +3420,13 @@ the retained validation and consumption projection.
 Range order is irrelevant: Render joins each range to the admitted candidate by
 `member` and rejects missing, duplicate, or non-admitted identities.
 
-#### Sea sun and sky
+#### Surface dynamic-input water consumer example
 
-A Surface only defines material properties; it receives no sun, sky or camera data
-(`SurfaceInput` has no `light`). Sun glint, sky reflection and fog belong to the material
-model. The stock `model: 'single-layer-medium'` water adds the main `DirectionalLight`
-glint (Three.js `Water` specular, widened by the wave-normal footprint), samples the
-Skylight prefiltered environment along the reflection direction, and fogs its own light.
-When the camera's `ScreenSpaceReflection` is admitted, on either render path, the colour
-pass first traces the opaque depth pyramid along the mirror direction and reads the hit from
-the opaque colour of the same frame; a miss keeps the sky and a planar capture still wins.
-Bind the same generated HDR equirect asset to `SkyboxBackground` and `Skylight` so
-the visible sky and water reflection share one source.
-Generate a fixed sky in a build-time Pack; use `Atmosphere` for a physical sky that changes
-with the sun, as the Game 3D template does. `GradientSky` and its presets have been removed. A solid fallback
-uses `Camera.clearColor` and passes through exposure and tone mapping.
-
-#### Visible surface observation
-
-Visible-surface demand uses the same submit-fenced scene history as temporal
-camera effects. Instance replacement and material edits invalidate motion;
-instance storage retains both current and previous revisions so stopping
-settles velocity on the following accepted frame. Device recovery uses the
-active profile to select the same material ABI as normal preparation.
-
-`StandardProfile.visibleSurface: true` enables the deferred rigid-surface
-attachment. The device must expose `primitive-index`, seven color attachments and
-48 aligned attachment bytes/sample; this path is single-sample. It preserves
-the ordinary color output and uses the same authored Standard material coverage.
-The four unsigned words are a frame-local row, draw-local primitive, packed
-geometric normal and coverage/front-face flags. Shading normals stay in the
-existing packed G-buffer and motion stays with the shared temporal producer.
-Skinned, morphed and LOD draws publish no rows yet: they write row 0 (uncovered)
-and the projection skips their slots instead of failing the frame.
-
-GPU-driven rigid draws keep transforms in the shared GPU Scene tables. An
-optional view-owned `u32` table maps each candidate to its submitted receiver
-row at group 3 binding 7; buffer replacement reseeds both topology and rows.
-Disabling visible surfaces removes this allocation. Color and shadow vertices
-share the visible stream at binding 2, leaving ProbeBlend binding 1
-fragment-only so the complete skin layout fits the portable storage limit.
-
-Arm `renderer.requestObservation(['visible-surface'])` before `draw`, then read
-`renderer.observe(receipt, { include: ['visible-surface'] })` after completion.
-The returned observation includes padded `rgba32uint` bytes and detached
-`records`; `resolveVisibleSurface(observation, row, primitive)` resolves the
-matching entity, instance generation, material and source element range. A row
-is only meaningful with its own observation, never with the current scene.
-`row === 0` is uncovered; the primitive starts at zero for each draw, including
-nonzero source ranges. Background and MASK-discarded fragments remain invalid.
-
-At most four unread frame observations are admitted. Read their receipts before
-arming more; observing the receipt releases its admission credit. Automatic
-feature completion may retire physical readbacks first, while explicit captures
-retain their bounded credit and detached bytes until observed. Resize and later scene edits
-do not reinterpret earlier copies. Armed receipts expose `observationDomains`,
-the domains actually captured by that submission. A preparation barrier can
-report an empty list; a pending partial frame can contain fewer domains than
-requested. Retry drivers consume these actual pending captures before retrying,
-while the ready receipt still requires the caller's complete requested domains.
-Device loss, replacement and disposal reject old
-receipts, including an observation whose asynchronous read crosses retirement. With no observation request there is no readback allocation, map or
-copy; turning off the profile removes the extra attachment and temporal demand.
-Current qualification is rigid base-LOD Standard geometry with unchunked
-instances and local World leases. Skin/morph/LOD, storage-split instances,
-shared publications and reflection-fallback combinations remain unqualified.
-
-#### Linear HDR optical oracle
-
-The physical oracle observes the real Pack → GUID → World → medium nearest/color
-path before exposure, tone mapping, and anti-aliasing. Arm the next successful
-submit with `renderer.requestObservation(['linear-hdr'])`, keep its `FrameReceipt`,
-then call `renderer.observe(receipt, { include: ['linear-hdr'] })`. The returned
-bytes are padded-row `rgba16float`; `frameId`, device and graph generations,
-texture identity, and readback identity bind them to that exact completed frame.
-When no observation is requested, the renderer does not copy, map, or synchronously
-read this attachment.
-
-> [!IMPORTANT]
-> Compare optical math in this linear attachment. A canvas screenshot is an
-> exposed, tone-mapped, anti-aliased presentation artifact and cannot prove the
-> Beer-Lambert, scatter, or Fresnel contract.
-
-The permanent fixture loads authored water through the Preview Pack, freezes the
-camera, medium parameters, paired background, light, event time, and fixed ROI,
-then compares the observed half-floats with an independent double-precision
-screen-space reference. Its evidence also carries the actual nearest/color
-program and resource generations plus the completed submission receipt.
-
-Author 4x coverage through the Camera component. ECS fields retain their numeric
-schema representation; `ANTIALIAS_MSAA` extracts to the public closed
-`antialias: 'msaa'` render fact:
-
-```ts
-import { ANTIALIAS_MSAA, Camera, orthographic } from '@forgeax/engine/render';
-
-world.spawn({
-  component: Camera,
-  data: {
-    ...orthographic({ left: -3, right: 3, bottom: -2, top: 2 }),
-    antialias: ANTIALIAS_MSAA,
-  },
-});
-```
-
-The edge oracle independently projects the authored rod, wall, shoreline, and
-rough-water rectangles onto the canonical four sample positions. Fully covered
-control regions calibrate each authored linear-HDR endpoint. For opaque edges,
-the nearest depth sample selects its matching color before the full-coverage
-water pass. For partial water coverage, the final hardware resolve averages the
-independently predicted covered samples. The oracle rejects the opposite policy,
-checks a small moving-camera interval, repeats after an 800-by-450 backing resize,
-and keeps the physical maximum per-channel error at `0.05`. Its pure four-sample
-counterexample separately proves why averaging color and then choosing the
-nearest depth loses the color/depth pair.
-
-```sh
-FORGEAX_SURFACE_LANE_PARITY=1 pnpm exec vitest run --project=dawn --retry=0 \
-  --maxWorkers=1 --no-file-parallelism \
-  packages/runtime/src/__tests__/surface-standard-pipeline.dawn.test.ts
-
-FORGEAX_SURFACE_LANE_PARITY=1 pnpm exec vitest run \
-  --config vitest.browser.config.ts --project=browser --retry=0 \
-  --maxWorkers=1 --no-file-parallelism \
-  packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts
-
-FORGEAX_SURFACE_MSAA4X=1 FORGEAX_SURFACE_LANE_PARITY=1 \
-  pnpm exec vitest run --project=dawn --retry=0 --maxWorkers=1 \
-  --no-file-parallelism \
-  packages/runtime/src/__tests__/surface-standard-pipeline.dawn.test.ts
-
-VITE_FORGEAX_SURFACE_MSAA4X=1 FORGEAX_SURFACE_LANE_PARITY=1 \
-  pnpm exec vitest run --project=browser --retry=0 --maxWorkers=1 \
-  --no-file-parallelism \
-  packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts
-
-# Public App lifecycle: World-time water events plus a cooked GPU splash.
-VITE_FORGEAX_SURFACE_APP_LIFECYCLE_ONLY=1 pnpm exec vitest run --project=browser \
-  --retry=0 --maxWorkers=1 --no-file-parallelism \
-  packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts
-```
-
-The Dawn Surface gate also compares every output pixel between Forward and
-Deferred, then toggles SH irradiance on base and Physical materials to reject a
-shared missing-lighting implementation. Native WebGPU validation errors fail
-the gate. Set `FORGEAX_SURFACE_RHI_CAPTURE_DIR=artifacts/surface-rhi` on the same
-command to retain each paired `.rhitape` and its original `live.rgba8`. The
-recorder follows device loss before recovery, so captures never mix generations.
-
-The lifecycle gate enqueues two deduplicated impacts into one attached World.
-Its Update system takes one `Time.elapsed` snapshot, stamps both Surface records,
-and starts the matching `ParticleEffectPlayer` edges. The splash is the authored
-`surface-water-splash.pack.json` asset: the Pack transport resolves its GUID,
-`loadVfxGpuEffect` loads its cooked program, and `createVfxRuntimeHost` contributes
-the production renderer feature. The gate rejects an effect without a renderer;
-an intent-only program is not visible evidence.
-
-Before each target submit, the gate arms the existing `linear-hdr` observation.
-It reads pre-frozen 16-by-16 water-A, water-B, and above-water splash ROIs from
-that completed receipt, and compares every pixel. The mask never depends on
-brightness, medians, or observed error. Evidence carries the frame, device,
-graph, texture, and readback identities. The active splash ROI must change and
-return to its baseline after the effect expires; the VFX host must also retire
-both players. `rgba16float` samples remain unclamped linear values, including
-values above 1, and use the same maximum per-channel error of `0.05` at every
-lifecycle stage. The oracle does not round them through an 8-bit domain.
-
-A real wait while paused preserves World time, committed VFX state, receipt
-count, and the exact active completed image: `paused` reuses the active receipt
-and does not submit a zero-delta frame. `resume()` continues from retained World
-time without adding the paused host interval or replaying either splash. The
-later `stepFrame(0.05)` calls are explicit deterministic simulation steps used
-to reach camera coverage and expiry; they advance World time and therefore are
-not evidence that a paused App remains frozen. In Dawn only, a timer supplies
-the missing host scheduling primitive; the same App remains the sole owner of
-World update and Renderer draw.
-
-### LightProbe to ProbeBlend to Surface example
-
-The following scene uses one authored water material for two entities. Each
-entity selects a different local `LightProbe` domain, while both consume the
-same bounded dynamic-input page. The renderer derives `ProbeBlendRecord`, slot,
-generation, and the direct or scene-index consumer lane from the attached
-World; application code does not build a second probe table.
-
-`drawProbeLitWater` receives an already-constructed Runtime `Renderer`.
-Construct it at the Runtime boundary with `await createRenderer(canvas)`, check
-the returned `Result` (`if (!result.ok) throw result.error`), and pass
-`result.value` to this helper. Runtime completes renderer initialization before
-returning that value, so the render helper does not own a second initialization
-promise.
+`drawLitWater` receives an already-constructed Runtime `Renderer`. Construct it at
+the Runtime boundary with `await createRenderer(canvas)`, check the returned
+`Result` (`if (!result.ok) throw result.error`), and pass `result.value` to this
+helper. Runtime completes renderer initialization before returning that value, so
+the render helper does not own a second initialization promise.
 
 ```ts
 import { Time, World } from '@forgeax/engine-ecs';
@@ -3629,17 +3434,17 @@ import { createPlaneGeometry } from '@forgeax/engine-geometry';
 import {
   Camera,
   DirectionalLight,
-  LightProbe,
   MeshFilter,
   MeshRenderer,
   ReadonlyDynamicInputPage,
   type Renderer,
+  Skylight,
 } from '@forgeax/engine/render';
 import { Transform } from '@forgeax/engine/scene';
 import { type AssetRegistry } from '@forgeax/engine/assets-runtime';
-import type { AssetGuid, MaterialAsset } from '@forgeax/engine/types';
+import type { AssetGuid } from '@forgeax/engine/types';
 
-export async function drawProbeLitWater(
+export async function drawLitWater(
   renderer: Renderer,
   assets: AssetRegistry,
   waterGuid: AssetGuid,
@@ -3668,18 +3473,6 @@ export async function drawProbeLitWater(
       .unwrap(),
   );
 
-  const red = new Float32Array(27);
-  red[0] = 1.8;
-  const blue = new Float32Array(27);
-  blue[2] = 1.8;
-  world.spawn(
-    { component: Transform, data: { pos: [-1.2, 0, 0] } },
-    { component: LightProbe, data: { irradiance: red, radius: 1 } },
-  );
-  world.spawn(
-    { component: Transform, data: { pos: [1.2, 0, 0] } },
-    { component: LightProbe, data: { irradiance: blue, radius: 1 } },
-  );
   world.spawn(
     { component: Transform, data: { pos: [0, 0, 6] } },
     {
@@ -3690,6 +3483,10 @@ export async function drawProbeLitWater(
   world.spawn({
     component: DirectionalLight,
     data: { direction: [0, 0, -1], color: [1, 1, 1], intensity: 1 },
+  });
+  world.spawn({
+    component: Skylight,
+    data: { color: [0.5, 0.65, 0.85], intensity: 1 },
   });
 
   const page = ReadonlyDynamicInputPage.create({
@@ -3831,29 +3628,181 @@ export async function drawProbeLitWater(
 }
 ```
 
-The repository exercises this route through real Pack/GUID publication and a
-physical texture or compositor readback:
+#### Sea sun and sky
 
-```bash
-pnpm exec vitest run --project=dawn \
-  packages/runtime/src/__tests__/surface-standard-pipeline.dawn.test.ts --retry=0
-pnpm exec vitest run --config vitest.browser.config.ts --project=browser \
-  packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts --retry=0
+A Surface only defines material properties; it receives no sun, sky or camera data
+(`SurfaceInput` has no `light`). Sun glint, sky reflection and fog belong to the material
+model. The stock `model: 'single-layer-medium'` water adds the main `DirectionalLight`
+glint (Three.js `Water` specular, widened by the wave-normal footprint), samples the
+Skylight prefiltered environment along the reflection direction, and fogs its own light.
+When the camera's `ScreenSpaceReflection` is admitted, on either render path, the colour
+pass first traces the opaque depth pyramid along the mirror direction and reads the hit from
+the opaque colour of the same frame; a miss keeps the sky and a planar capture still wins.
+Bind the same generated HDR equirect asset to `SkyboxBackground` and `Skylight` so
+the visible sky and water reflection share one source.
+Generate a fixed sky in a build-time Pack; use `Atmosphere` for a physical sky that changes
+with the sun, as the Game 3D template does. `GradientSky` and its presets have been removed. A solid fallback
+uses `Camera.clearColor` and passes through exposure and tone mapping.
 
-# Same material, scene, time, events, ProbeBlend domains, exposure, and ROI;
-# cold direct -> GPU -> direct. The original 0.05 RGB oracle remains active.
-FORGEAX_SURFACE_LANE_PARITY=1 FORGEAX_DAWN_LIGHTWEIGHT=1 \
-  pnpm exec vitest run --project=dawn \
-  packages/runtime/src/__tests__/surface-standard-pipeline.dawn.test.ts --retry=0
+#### Visible surface observation
+
+Visible-surface demand uses the same submit-fenced scene history as temporal
+camera effects. Instance replacement and material edits invalidate motion;
+instance storage retains both current and previous revisions so stopping
+settles velocity on the following accepted frame. Device recovery uses the
+active profile to select the same material ABI as normal preparation.
+
+`StandardProfile.visibleSurface: true` enables the deferred rigid-surface
+attachment. The device must expose `primitive-index`, seven color attachments and
+48 aligned attachment bytes/sample; this path is single-sample. It preserves
+the ordinary color output and uses the same authored Standard material coverage.
+The four unsigned words are a frame-local row, draw-local primitive, packed
+geometric normal and coverage/front-face flags. Shading normals stay in the
+existing packed G-buffer and motion stays with the shared temporal producer.
+Skinned, morphed and LOD draws publish no rows yet: they write row 0 (uncovered)
+and the projection skips their slots instead of failing the frame.
+
+GPU-driven rigid draws keep transforms in the shared GPU Scene tables. An
+optional view-owned `u32` table maps each candidate to its submitted receiver
+row at group 3 binding 7; buffer replacement reseeds both topology and rows.
+Disabling visible surfaces removes this allocation. Color and shadow vertices
+share the visible stream at binding 2 so the complete skin layout fits the
+portable storage limit.
+
+Arm `renderer.requestObservation(['visible-surface'])` before `draw`, then read
+`renderer.observe(receipt, { include: ['visible-surface'] })` after completion.
+The returned observation includes padded `rgba32uint` bytes and detached
+`records`; `resolveVisibleSurface(observation, row, primitive)` resolves the
+matching entity, instance generation, material and source element range. A row
+is only meaningful with its own observation, never with the current scene.
+`row === 0` is uncovered; the primitive starts at zero for each draw, including
+nonzero source ranges. Background and MASK-discarded fragments remain invalid.
+
+At most four unread frame observations are admitted. Read their receipts before
+arming more; observing the receipt releases its admission credit. Automatic
+feature completion may retire physical readbacks first, while explicit captures
+retain their bounded credit and detached bytes until observed. Resize and later scene edits
+do not reinterpret earlier copies. Armed receipts expose `observationDomains`,
+the domains actually captured by that submission. A preparation barrier can
+report an empty list; a pending partial frame can contain fewer domains than
+requested. Retry drivers consume these actual pending captures before retrying,
+while the ready receipt still requires the caller's complete requested domains.
+Device loss, replacement and disposal reject old
+receipts, including an observation whose asynchronous read crosses retirement. With no observation request there is no readback allocation, map or
+copy; turning off the profile removes the extra attachment and temporal demand.
+Current qualification is rigid base-LOD Standard geometry with unchunked
+instances and local World leases. Skin/morph/LOD, storage-split instances,
+shared publications and reflection-fallback combinations remain unqualified.
+
+#### Linear HDR optical oracle
+
+The physical oracle observes the real Pack → GUID → World → medium nearest/color
+path before exposure, tone mapping, and anti-aliasing. Arm the next successful
+submit with `renderer.requestObservation(['linear-hdr'])`, keep its `FrameReceipt`,
+then call `renderer.observe(receipt, { include: ['linear-hdr'] })`. The returned
+bytes are padded-row `rgba16float`; `frameId`, device and graph generations,
+texture identity, and readback identity bind them to that exact completed frame.
+When no observation is requested, the renderer does not copy, map, or synchronously
+read this attachment.
+
+> [!IMPORTANT]
+> Compare optical math in this linear attachment. A canvas screenshot is an
+> exposed, tone-mapped, anti-aliased presentation artifact and cannot prove the
+> Beer-Lambert, scatter, or Fresnel contract.
+
+The permanent fixture loads authored water through the Preview Pack, freezes the
+camera, medium parameters, paired background, light, event time, and fixed ROI,
+then compares the observed half-floats with an independent double-precision
+screen-space reference. Its evidence also carries the actual nearest/color
+program and resource generations plus the completed submission receipt.
+
+Author 4x coverage through the Camera component. ECS fields retain their numeric
+schema representation; `ANTIALIAS_MSAA` extracts to the public closed
+`antialias: 'msaa'` render fact:
+
+```ts
+import { ANTIALIAS_MSAA, Camera, orthographic } from '@forgeax/engine/render';
+
+world.spawn({
+  component: Camera,
+  data: {
+    ...orthographic({ left: -3, right: 3, bottom: -2, top: 2 }),
+    antialias: ANTIALIAS_MSAA,
+  },
+});
 ```
 
-Direct medium draws use a dedicated group(3): ordinary instance transforms,
-the retained ProbeBlend record, dynamic page, per-member frame rows, shared
-frame time, and a producer-owned per-draw frame-base uniform. The vertex shader
-addresses `frameBase + instance_index`; neither GUID order nor a scene-index
-visible slot is used to infer that address. Missing member identity, page,
-generation, or frame-base publication fails the draw through the structured
-Render error path.
+The edge oracle independently projects the authored rod, wall, shoreline, and
+rough-water rectangles onto the canonical four sample positions. Fully covered
+control regions calibrate each authored linear-HDR endpoint. For opaque edges,
+the nearest depth sample selects its matching color before the full-coverage
+water pass. For partial water coverage, the final hardware resolve averages the
+independently predicted covered samples. The oracle rejects the opposite policy,
+checks a small moving-camera interval, repeats after an 800-by-450 backing resize,
+and keeps the physical maximum per-channel error at `0.05`. Its pure four-sample
+counterexample separately proves why averaging color and then choosing the
+nearest depth loses the color/depth pair.
+
+```sh
+FORGEAX_SURFACE_LANE_PARITY=1 pnpm exec vitest run --project=dawn --retry=0 \
+  --maxWorkers=1 --no-file-parallelism \
+  packages/runtime/src/__tests__/surface-standard-pipeline.dawn.test.ts
+
+FORGEAX_SURFACE_LANE_PARITY=1 pnpm exec vitest run \
+  --config vitest.browser.config.ts --project=browser --retry=0 \
+  --maxWorkers=1 --no-file-parallelism \
+  packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts
+
+FORGEAX_SURFACE_MSAA4X=1 FORGEAX_SURFACE_LANE_PARITY=1 \
+  pnpm exec vitest run --project=dawn --retry=0 --maxWorkers=1 \
+  --no-file-parallelism \
+  packages/runtime/src/__tests__/surface-standard-pipeline.dawn.test.ts
+
+VITE_FORGEAX_SURFACE_MSAA4X=1 FORGEAX_SURFACE_LANE_PARITY=1 \
+  pnpm exec vitest run --project=browser --retry=0 --maxWorkers=1 \
+  --no-file-parallelism \
+  packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts
+
+# Public App lifecycle: World-time water events plus a cooked GPU splash.
+VITE_FORGEAX_SURFACE_APP_LIFECYCLE_ONLY=1 pnpm exec vitest run --project=browser \
+  --retry=0 --maxWorkers=1 --no-file-parallelism \
+  packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts
+```
+
+The Dawn Surface gate also compares every output pixel between Forward and
+Deferred, then toggles SH irradiance on base and Physical materials to reject a
+shared missing-lighting implementation. Native WebGPU validation errors fail
+the gate. Set `FORGEAX_SURFACE_RHI_CAPTURE_DIR=artifacts/surface-rhi` on the same
+command to retain each paired `.rhitape` and its original `live.rgba8`. The
+recorder follows device loss before recovery, so captures never mix generations.
+
+The lifecycle gate enqueues two deduplicated impacts into one attached World.
+Its Update system takes one `Time.elapsed` snapshot, stamps both Surface records,
+and starts the matching `ParticleEffectPlayer` edges. The splash is the authored
+`surface-water-splash.pack.json` asset: the Pack transport resolves its GUID,
+`loadVfxGpuEffect` loads its cooked program, and `createVfxRuntimeHost` contributes
+the production renderer feature. The gate rejects an effect without a renderer;
+an intent-only program is not visible evidence.
+
+Before each target submit, the gate arms the existing `linear-hdr` observation.
+It reads pre-frozen 16-by-16 water-A, water-B, and above-water splash ROIs from
+that completed receipt, and compares every pixel. The mask never depends on
+brightness, medians, or observed error. Evidence carries the frame, device,
+graph, texture, and readback identities. The active splash ROI must change and
+return to its baseline after the effect expires; the VFX host must also retire
+both players. `rgba16float` samples remain unclamped linear values, including
+values above 1, and use the same maximum per-channel error of `0.05` at every
+lifecycle stage. The oracle does not round them through an 8-bit domain.
+
+A real wait while paused preserves World time, committed VFX state, receipt
+count, and the exact active completed image: `paused` reuses the active receipt
+and does not submit a zero-delta frame. `resume()` continues from retained World
+time without adding the paused host interval or replaying either splash. The
+later `stepFrame(0.05)` calls are explicit deterministic simulation steps used
+to reach camera coverage and expiry; they advance World time and therefore are
+not evidence that a paused App remains frozen. In Dawn only, a timer supplies
+the missing host scheduling primitive; the same App remains the sole owner of
+World update and Renderer draw.
 
 After a successful submission, `renderer.inspect().renderScene.gpuDriven.surfaceArtifact`
 exposes the selected direct/scene-index entries and artifact/resource
@@ -8575,9 +8524,6 @@ Within a collection, the selected program request and entry projection are
 resolved once across the visible and shadow receiver lists. Pass, skin,
 vertex-color, logical material, scene-index program and entry selection remain
 distinct; receipt and vertex-input admission still run for every receiver.
-ProbeBlend binding decisions are reused only while their published source
-matches the selected WGSL. Direct rendering, GPU Scene and recovery use this
-same source check.
 
 Fullscreen graph and pipeline signatures retain a content digest for each
 unchanged source instead of serializing WGSL every frame. Parameters, default
@@ -12131,954 +12077,36 @@ async shader preparation, exercises eviction and partial failure, toggles MASK,
 and compares fresh-device replay after texture retirement. The Renderer lane also
 checks this generation at its shared submission barrier.
 
-### Ordinary Renderer raster probe placement
+## Global Illumination (Lumen HWRT)
 
-`renderer.setProfile({ ...profile, renderPath: 'deferred', probePlacement: { seeds: [
-{ id: 1, generation: 1, position: [0, 0, -3], cellSize: 2, traced: true }
-] } })` enables the existing 64-lane raster placement primitive and derives
-`visibleSurface: true`. Omission performs no placement allocation or work.
-
-> [!IMPORTANT]
-> Seeds alone produce offsets and placement status. `traced` is caller-supplied
-> eligibility. The optional `global` settings append fresh candidate rays, frozen-region
-> Global SDF queries and origin/support diagnostics. Both modes preserve direct
-> lighting and final color; neither gathers radiance or provides GI lighting.
-
-| Boundary | Contract |
-|:--|:--|
-| Inputs | 1..4096 seeds, unique nonzero u32 IDs and generations, finite positions, cell size strictly between 1e-20 and 1e20; actual native Standard GBuffer, current View and the same 64-byte visible-surface rows used by raster |
-| Admission | One perspective display view, rigid native Standard rows proven by the matching accepted material publication or native built-in source passes, with the built-in Standard Surface; multiple enabled CameraViews, Cube/reflection/auxiliary and scene-input capture views are rejected |
-| State | RenderSystem owns accepted/candidate storage; each attempted graph execution resolves its current A/B roles; only successfully encoded, submitted and current work publishes |
-| Reset | Seed identity/generation/geometry or camera identity changes stage a fresh zero-offset pair; failed replacements preserve published history. Extent/graph changes invalidate old attempts and retain offsets. Disable and device recovery retire the owner |
-| Retirement | Physical queue completion is tracked before publication callbacks or generation rejection can retire storage; all allocations wait for their last submission |
-| Diagnostics | `renderer.inspect().probePlacement` exposes preparation state, accepted generation, submitted frame count and requested seed count; `ready` requires the current pair to have published. RHI Debug sees `probe-placement.update` and native offsets/status buffers |
-
-### Ordinary Renderer Global probe diagnostics
-
-`probePlacement: { seeds, global: { grid, maxInstances, maxFieldBytes,
-rayResolution, tMax, maxSteps?, minStepFactor?, cards? } }` adds one bounded diagnostic
-chain to the same Renderer transaction:
-
-```mermaid
-flowchart LR
-  F[Complete retained fields] --> C[One frozen Global region]
-  G[Actual Standard GBuffer] --> P[Raster candidate]
-  P --> E[Fresh rays]
-  C --> Q[Global SDF query]
-  E --> Q
-  Q --> D[Raw origin and support diagnostics]
-  P --> D
-```
-
-| Boundary | Contract |
-|:--|:--|
-| Region | `grid.maxDistance` bounds composition influence; `tMax` bounds each ray. No clipmaps or radiance gather. Rigid native Standard meshes need complete retained distance fields, including offscreen geometry; unsupported source content rejects the whole region |
-| Reuse | Retained content plus mesh/field/material/publication identities key region preparation. Time/camera updates alone do not rebuild it. An explicit `setProfile` installs a new pipeline epoch and re-prepares the retained region. Producer-owned payload or field replacement invalidates it; arbitrary in-place array edits are not a publication contract |
-| Freshness | Extracted World lease versions or the receiver's accepted revision fence each attempt. A mutation after extraction cannot bless stale geometry merely by capturing a newer lease before preparation |
-| Publication | Placement, optional composition, emission, query and diagnostics must all encode, submit and remain current. Failed replacement preserves the accepted region; physically submitted allocations retire only after completion, even if publication rejects |
-| Inspection | `renderer.inspect().probePlacement.global` reports source revision/count, voxel count, composition builds and physical composition state. RHI Debug exposes each pass and exact borrowed ranges |
-| Output | Each 96-byte support row stores origin/raw distance; coverage/spacing/spacing-quarter/clearance; identity/emission; sample availability/safe-region flag; six separate query counts, masked count and unknown count. Unavailable zero distance is not a usable sample. Clearance is sampled SWRT evidence, never solid-exterior truth |
-
-The same candidate GraphBuffer feeds emission and diagnostics. The query and
-origin sampling share one WGSL sampling rule. Regression evidence includes
-raster-first writers, cold/retained/reset frames, exact live/replay buffer equality
-after device destruction, publication failures and unchanged direct HDR.
-
-### Native Card support for Global probe hits
-
-Card direct-light visibility shares the world traversal's `worldSurfaceOrigin` policy. Ray Query uses exact receiver precision rather than the field voxel clearance, preserving nearby blockers; Global SDF keeps its authored field bias within a single receiver volume. When the offset segment enters another instance bound or crosses overlapping bounds, it uses the shorter precision offset to preserve nearby occluders. Point-light endpoint clearance derives from the actual origin displacement. Both ordinary probe lanes consume this same Card producer.
-
-Global SDF Card radiance admits an associated instance only when the traced ray
-enters its retained local mesh bounds within `[tMin, tMax]`. The inverse instance
-transform preserves rotated and nonuniformly scaled bounds, including parallel
-rays. Conservative field expansion may occlude space outside a silhouette; it
-cannot assign that space the radiance of an instance the ray never enters. Such
-rejected candidates also cannot retain history as a pending Card. Ray Query
-already supplies the exact intersected instance. This necessary bounds test
-retains the remaining sampled-field, Card and probe approximation limits.
-If an expanded Global SDF hit's finite ray misses every active mesh bound in the
-retained scene roster, world traversal reports a miss so environment transport
-is not replaced by black. A different intersected bound, unavailable field,
-negative start or exhausted query does not establish that exclusion. Thin-wall
-retrace and Card admission consume the same actual shifted ray.
-The retained instance/bounds rows are the complete population used for Global
-SDF composition, including instances without resident Cards; a nonempty field
-paired with an empty or partial population is not a valid world-trace input.
-
-Set `global.cards: { resolution, maxCaptureBytes, budget }` to append unlit material
-capture, bounded object association, Card sampling and support diagnostics. Resolution
-is 8..512; the complete capture budget is positive and at most 256 MiB; `budget` is the
-positive number of atlas tiles captured per frame. The setting is opt-in and leaves
-scene color unchanged.
-
-| Boundary | Contract |
-|:--|:--|
-| Sources | The complete retained whole-Mesh roster supplies cooked `cardLayout`, original triangle sections, actual material slots, UV/normal/tangent attributes and every instance transform, including offscreen contributors. Missing layouts or accepted `materialSurfacePrograms['card-capture']` reject region preparation |
-| Material | The accepted Card artifact schema and linear `MaterialSnapshot` feed the same capture preparation and draw loop as the reference path. Static 2D texture and authored sampler payloads must remain current. Dynamic Canvas/video/target textures, unsupported shading and mismatched geometry/sidedness fail admission |
-| Capture | Four rgba16float material attachments, depth32float and an independent r32uint original-Mesh primitive plane. The integer phase rebuilds only the selected tiles' depth with the same invariant vertex, coverage and draw order; both phases share one submission before publication. Complete texture accounting is 40 bytes/texel plus owned buffers, within the unchanged byte budget. Actual section draws and local clear quads across both phases share the 65536 draw ceiling; `budget` still counts complete logical tiles. Graph declares the borrowed geometry/material resources. Cold generated texture mips remain graph raster writers |
-| Progress | The atlas is captured progressively by the same `CardCaptureScheduler` the irradiance field uses: the first frame clears the atlas and captures tiles `[0, budget)`, later frames load it and capture the next slice. Probes publish every frame; tiles not yet captured stay cleared (no support). `inspect().probePlacement.global.cards.captured` turns true once every tile is submitted |
-| Reuse | A retained region reuses its physically captured atlas. Mesh, publication, material, texture or sampler payload replacement invalidates its source fence. Capture keys include geometry/pose, attribute content, accepted program/values/UVs and residency/sampler facts |
-| Transaction | Capture, selection, sampling and support must all encode, physically submit and remain current before the candidate publishes. Failed finish/submit, source mutation and missing writers preserve accepted state; old atlases and texture leases wait for their last GPU use |
-| Tooling | Graph names include `probe-card.capture`, `probe-card.capture-identity`, optional `probe-card.material.*.mip-*`, selection, sampling and support. `vs_card` feeds both `fs_card` and `fs_card_identity`. Identity is paired with the selected tile's instance, never stored in f16; `0xffffffff` remains unavailable for clear, unsupported or alpha-proxy texels. Card context v4 requires recooking older v3 publications. Integer identity alone does not certify contact or physical visibility |
-
-Selection and sampling borrow the original Global hit buffers and retained field
-inputs. The final 32-byte per-ray support record stores
-`[kind, originalQueryStatus, candidateFlags, mappedCandidateMask]` followed by
-`[hitT, TMin, TMax, firstSampleDistance]`. Masked rays stay masked; negative-start
-and hits at/before TMin stay blocked; other hits require a mapped sample and no
-association refusal flags. Unmapped opaque hits remain unsupported, true misses
-remain environment-eligible, and budget/missing/outside outcomes remain unresolved.
-Support does not inspect RGB: a valid black Surface is supported. This stage
-neither evaluates environment radiance nor lights the Surface Cache.
-
-### Rays from current probe candidates
-
-`render/internal.createProbeRayRecorder(device, module)` records `PROBE_RAYS_WGSL`
-into a caller-owned compute pass. It borrows exact 32-byte probe/current-candidate
-rows, a 16-byte settings range (`tMax`, three reserved zeros), 48-byte ray output
-rows and 16-byte emission diagnostics. It reads no accepted-history buffer and
-owns no allocation, submission or Renderer publication.
-
-Each probe emits a fixed row-major square of texel-center directions using the
-Clarberg equal-area sphere mapping also used by UE Lumen. Resolution is 1..256;
-`probeCount * resolution²` must fit 65,536 rays. Origins are base plus this attempt's
-candidate offset, with zero TMin and mask 255. Reserved mask words stay zero.
-
-Invalid identity, generation or numerical input and untraced eligibility overwrite
-the whole probe interval with safe mask-zero rays. Diagnostics retain ID, generation,
-emission status and count; these lanes must not be interpreted as traced misses.
-No Global-field clearance or inside/coverage test prefilters rays: downstream query
-keeps `negativeStart`, `missingField`, `outsideRegion` and step-budget results distinct.
-
-The caller must order placement before emission and emission before query, using
-the same candidate graph resource. The standalone recorder and its real GPU replay
-tests do not yet connect this chain to ordinary Renderer or produce indirect light.
-
-### Ordinary Renderer diffuse GI reference lane
-
-Opt in through `renderer.setProfile({ ...profile, renderPath: 'deferred',
-ibl: false, diffuseGi: { gather: 'exact', maxBounces: 1, maxDistance: 100,
-environment: [0.25, 0.3, 0.4], seed: 47 } })`. Deferred PBR is required;
-`visibleSurface` is derived on. Omit `diffuseGi` to disable and retire its resources.
-This is an exact compute-query reference, not Lumen gather or a qualified hardware
-Ray Query implementation. Its explicit constant environment does not consume or
-replace Skylight/probe lighting. IBL must stay disabled to avoid double counting.
-
-| Boundary | Contract |
-|:--|:--|
-| Inputs | Complete retained rigid scene and accepted material publication/texture residency; current view supplies G-buffer, surface identities and View uniform |
-| Per frame | One cosine sample per internal texel, reset raw D, shared receiver response, additive RGB to existing direct/emissive HDR; destination alpha preserved |
-| Lifetime | Preparation keyed by scene/material/resource/device/profile/extents; async and pre-submit fences reject stale content; failed submits do not advance sample count; old buffers/textures wait for GPU completion |
-| Limits | 1..262144 internal texels; 1..8 bounces; positive finite f32 distance; nonnegative linear RGB; u32 seed; existing rigid/material/MASK/scene bounds apply |
-| Diagnostics | `renderer.inspect().diffuseGi`: preparation state, generation, submitted frame count, pixel count and structured producer error; RHI Debug sees generate/transport/composite work and exact inputs |
-
-The optional `diffuseGi.reconstruction` selects `spatial`, `temporal` or `combined`;
-omission preserves raw output. Reconstruction consumes linear receiver-independent
-D and existing visible-surface/motion/View inputs. Per-tap stable identity, normal,
-plane and previous-view depth admission precedes bilinear weight normalization.
-The temporal result alone enters next-frame history; spatial output is display-only.
-Effective history weight (bounded to 16) never changes raw ray counts or errors.
-Current invalid transport remains invalid and supplies no filter support.
-Valid zero estimates participate normally. Static history is not clamped to a
-noisy current neighborhood; known lighting/content changes reset its generation.
-
-Reconstruction owns two 96-byte-per-texel histories, a 16-byte signal, 16-byte
-diagnostics and one 48-byte uniform. The existing accepted-sample counter selects
-ping-pong allocations. Content replacement, view/projection changes, cuts and
-recovery reset history; only accepted submission publishes reuse/reset inspection.
-RHI Debug reads raw/temporal/spatial values, moments, weights and rejection bits at
-their actual work indices. This is a minimal pixel reconstruction reference, not
-Screen Probe filtering or a claim of UE denoiser parity; quality and hardware cost
-qualification remain in the iteration report.
-
-A pending or failed preparation submits the normal direct frame without GI and exposes its state;
-missing scene representation never becomes sky radiance. Runtime source textures,
-shape deformation and LOD changes require their separately qualified representation.
-A preparation rebuilds the frozen query scene; it is not a performance guarantee
-for full-resolution production content. The [ordinary-frame tests and diagnostic
-commands](../../scripts/raytracing/README.md#ordinary-renderer-diffuse-gi) distinguish
-software GPU checks, actual hardware measurements and remaining limits.
-
-### Irradiance-field diffuse GI (Lumen-Lite)
-
-`diffuseGi.gather` is a closed union: `'exact'` (the reference lane above),
-`'irradiance-field'`, the production lane, `'screen-probe'` and `'baked'` (a cooked volume, see
-[Baked irradiance volume](#baked-irradiance-volume-build-time-light-bake)). Both feed the same additive
-`fs_ray_diffuse_reconstructed` composite (`D * albedo * ao`, D = E/π), so the two lanes
-never double count and never coexist.
+Global Illumination has a single authoritative runtime path: the RenderKernel `LumenHwrt` feature
+configured through `StandardProfile.gi` (and `EngineConfiguration.settings.rendering.gi`,
+`createRenderer({ standardProfile })`, `renderer.setProfile(...)`, or `createKernelRenderer({ gi })`).
 
 ```ts
-renderer.setProfile({ ...profile, renderPath: 'deferred', ibl: false, diffuseGi: {
-  gather: 'irradiance-field', maxDistance: 100, environment: [0.25, 0.3, 0.4],
-  field: {
-    region: { grid: { origin, dimensions, spacing, maxDistance, coverageDistance },
-              maxInstances: 64, maxFieldBytes: 16 << 20 },
-    probeSpacing: 1, raysPerProbe: 64, probeBudget: 64, hysteresis: 0.9,
-    cards: { resolution: 32, maxCaptureBytes: 8 << 20, budget: 64 },
-    resolution: 'half', radiosity: true,
-  } } });
+// Enable Hardware Ray-Traced Lumen GI + Reflections on the same scene:
+renderer.setProfile({
+  ...renderer.inspect().profile,
+  gi: { mode: 'lumen-hwrt', gather: 'screen-probe', reflectionsEnabled: true },
+}).unwrap();
+
+// Disable GI on the same scene without modifying scene content:
+renderer.setProfile({
+  ...renderer.inspect().profile,
+  gi: { mode: 'off' },
+}).unwrap();
 ```
 
-Meshes need the cooked distance field and Card layout (`MeshAsset.distanceField`,
-`cardLayout`); the region and Cards reuse the probe-placement Global SDF owner.
-
-| Graph pass (label) | Work |
-|:--|:--|
-| `irradiance-field.compose` | Global SDF composition: the whole grid once per generation, then only the voxel box an in-place edit touches |
-| `irradiance-field.visibility` | Derive an `rg32float` 3D sampling texture from the composed distance/status buffer before live-field consumers; runs after each composition, including edits and failed-submit recovery |
-| `irradiance-field.card.*` | Progressive Card atlas capture (albedo, normals, emission, validity, depth): up to `cards.budget` tiles per accepted frame into the retained atlas; material mips are built once on the first slice |
-| `irradiance-field.card-surface` | Stale Card tiles only (a capture slice, or every tile after a light change or edit): texel world position plus world-traversal shadow mask for up to 32 lights. Skipped while captures, lights and scene are unchanged |
-| `irradiance-field.card-lighting` | `albedo/π · Σ visible lights + emission` per texel, on the same frames as `card-surface` |
-| `irradiance-field.place-probes` | Expands the scheduled probe list (exposed clipmap slabs, edit sweeps, per-level round-robin) into one trace origin per entry: lattice point plus the probe's relocation offset (zero for a FRESH clipmap slot). A separate pass keeps the trace kernel within WebGPU's 8 storage buffers per stage |
-| `irradiance-field.trace-probes` | Traces `raysPerProbe` rotated spherical-Fibonacci rays from each placed origin through the world traversal; hits read Card radiance, misses read `environment`, backfaces record distance only, and a Global SDF negative start records its escape displacement (distance × gradient). The Global SDF trace's self-hit expansion shrinks with the start distance, so an origin closer than one SDF voxel to a surface steps through a sub-voxel wall behind it; a ray into that surface whose hit lies beyond the planar estimate plus one voxel (or misses) is retraced once from one voxel off the surface along the SDF gradient, with its distance referred back to the probe |
-| `irradiance-field.update-probes` | `updateProbes`: one 8-thread workgroup per probe, each thread owning 8 texels, splats rays branch-free into the 8x8 octahedral radiance level (hysteresis authority) and distance moments; relocation and classification (see Probe placement). `deriveProbes` (same pass, same thread layout): the solid-angle-weighted cosine convolution of that radiance into the irradiance level, and the 4x4 radiance prefilter |
-| `irradiance-field.radiosity` | Card texels add `albedo · field(n)` (one more bounce per frame) over the frame's tile range, one invocation per texel. With static lights and scene it re-gathers `1 / irradianceFieldRadiosityPeriod(plan)` of the tiles per frame (UE Lumen's radiosity fraction): 4, shortened so every tile re-gathers at least once per probe sweep; for four probe sweeps after any Card relight (capture, light change or edit) it re-gathers every budgeted tile, so multi-bounce light settles at full rate and a removed source leaves no ghost. Sharing one field sample across a 2x2 texel block was rejected: coplanar floor texels on both sides of a thin divider share the sample and leak light (hello-gi dark room 1.24 → 1.34 of the reference) |
-| `irradiance-field.gather` / `.upsample` | Full or half-resolution field sample per pixel; half uses a depth/normal-aware upsample |
-| `irradiance-field.composite` | The shared additive diffuse composite |
-
-| Boundary | Contract |
-|:--|:--|
-| Lifetime | Generation keyed by device, catalog/material residency, World identities and the profile; a new generation allocates zeroed history (reset), lights and extent never discard the field. Scene content revisions are diffed against the field's owned rows instead (see Dynamic content) |
-| Schedule | While capturing, card-surface/lighting/radiosity process exactly the fresh slice; after the last slice every tile is relit once. Afterwards Card direct light is a pure function of unchanged captures, lights and scene, so it is skipped until the next slice, light change or edit relights every tile in one frame, while radiosity keeps rotating over `min(cards.budget, ceil(tiles / period))` tiles per frame (every budgeted tile for four probe sweeps after a relight). Probe, tile, capture and frame offsets advance only after an accepted physical submit; any Card relight (capture, light change or edit) restarts the shared settling counter and blends the next four lattice sweeps with hysteresis `min(hysteresis, h)` for `h` in `IRRADIANCE_FIELD_RELIGHT_SWEEPS` (`[0.25, 0.25, 0.5, 0.5]`), so stale indirect light halves in about one sweep instead of two and reaches 90 % in about four instead of seven; steady-state hysteresis and noise are unchanged; a continuously relit Card keeps restarting the first sweep |
-| Probe placement | DDGI-style relocation from the probe's own rays, bounded per update: inside (more than 25 % backface rays) with a Global SDF escape steps out along it plus `clearance`; inside with a measured backface steps through the closest one plus `clearance`; open-space probes keep their lattice point. The offset stays within `limit` per axis of the lattice point (`IRRADIANCE_FIELD_RELOCATION`: clearance 0.25, limit 0.45, restart 0.1 spacings, so a probe never crosses into a neighbor's cell). A move beyond `restart` restarts the probe's history from the new origin. Geometry thinner than a Global SDF voxel has no negative interior, so a probe centered inside it is not detected (Ray Query traversal sees its backfaces) |
-| Angular sampling | D, 8x8 radiance, 4x4 prefilter and depth moments share four bilinear taps. Taps outside the interior reflect across octahedral edges, providing seam-continuous filtering without a stored border. Unsupported radiance taps provide neither color nor denominator; supported black taps participate normally. The mapping changes no probe allocation or trace/update budget |
-| Validity | `IrradianceFieldProbeState` in meta: `untraced`, `active`, `inside` (still more than 25 % backfaces after relocation reached `limit`) and `relocated` (moved this update; history restarts). Only `active` probes contribute; probes behind the receiver plane never contribute; the side test and Chebyshev visibility (cubed) use the relocated position while trilinear weights stay on the lattice |
-| Distance moments | The depth clamp encloses the biased receiver's cell corners including each probe's per-axis relocation: `ceil(sqrt(3) · (1 + limit))` spacings, scaled by the clipmap level. With the current relocation limit it is 3 spacings; a 2-spacing clamp wrongly rejects an open-space far corner. Diffuse and radiance-cache consumers share these moments and geometric weighting, admitting their queried angular support |
-| Diagnostics | `renderer.inspect().diffuseGi` (`gather: 'irradiance-field'`): state, generation, submitted frames, pixel count, probe lattice/budget, Card `tiles`/`captured`/`perFrame` plus the last submitted frame's `relit` (direct-lit) and `radiated` tiles, `edits` (`IrradianceFieldEditStats`), `residency` (`resident`/`pending`/`evicted`, only when the scene exceeds the Card ceilings), `share` (this frame's `views`, `probes`, `captureTiles`, `relightTiles`), structured error; with CameraViews each view reports its own field under `inspect().views[i].diffuseGi`; GPU pass timings use the labels above |
-| Recovery | Device loss rebuilds the field from zero history; disable retires buffers after submitted work completes |
-| Diffuse pipeline demand | Full-resolution fields omit the upsample pipeline. With radiosity off, Card direct light still copies to lit radiance through a closed entry that reads no field; its alpha remains `f32(surface.valid)`, independent of direct-light alpha. Half resolution and radiosity on retain their upsample and feedback paths. These profile changes keep the existing field generation/reset contract |
-| Pipeline completion | Field/Screen compute preparation and their composites await advertised RHI async pipeline APIs; backends without them retain the synchronous fallback. Pending pipelines are never graph-ready. A demanded gather pair publishes atomically for its current generation; a failed optional gather stays isolated from Screen's shared probe/Card state and does not retry each frame |
-| Optional reflections | The field prepares reflection trace, view and composite pipelines only when requested. They share the field's sample layout and generation fence. Turning reflections off leaves diffuse probe history intact; a pending or failed optional preparation does not replace that history. Reflections publish only after their current-generation pipelines are ready |
-| Sizing | Size `probeSpacing` from the region's geometric-mean extent (hello-gi: `cbrt(x·y·z) / 12`), not its longest axis: a longest-axis rule leaves flat rooms and tall atria only a few probe layers thick, which leaks light through thin dividers and under-represents bounce light (Sponza 0.82 → 0.96 of the path-traced indirect). Card texels must stay well below wall thickness plus the surface bias; 16-texel Cards bleed lit texels across a 4 cm divider, 32-texel Cards do not. `cards.maxCaptureBytes` is a ceiling, not an allocation (the tier default is the 256 MiB maximum); above it the field streams Card residency on either world traversal (see Card residency) |
-
-Deliberate deviations from UE5 Lumen: an 8x8 interior octahedral map per probe
-without the 1-texel border (bilinear fetch clamps at the edge), a single regular
-world lattice instead of screen probes plus clipmapped world probes, linear
-hysteresis blending of irradiance instead of UE's perceptual sqrt-space blend, Card
-radiosity reads the probe field instead of tracing per-texel hemispheres, and a strict
-backface rejection instead of a smooth normal bias weight. Probe relocation and
-classification follow DDGI (per-probe offset from its own ray hits) rather than UE's
-screen-probe placement, which has no persistent world probes to move. The world radiance
-cache shares the probe lattice (and its clipmap) instead of UE's separate
-clipmapped radiance-cache probes.
-
-#### Dynamic content
-
-A scene content revision does not rebuild the field. `SceneFieldRows` re-admits only
-rows named by retained slot, Mesh, Material and asset evidence. Changed admitted
-sources assemble a delta; `diffFieldEdit` compares only those sources against owned
-rows, and adoption updates their exact identities without enumerating clean rows.
-Identity is World, entity, slot, slot generation and instance generation; geometry
-content is scope, mesh handle and asset revision, while material bindings retain
-the accepted material resource/handle facts. Shared material values stay in their
-existing root owner.
-
-A source remains pending until its edit actually applies: asynchronous Card
-preparation cannot discard an earlier move, removal or replacement. Slot reuse
-removes the old identities and adds the new generation. Instance totals and unique
-field-byte charges update from the same before/after receipt, and detached field
-snapshots remain shared per asset version. Unchanged sources neither assemble nor
-rebuild the adopted instance index. The SDF exterior proof counts adopted bounds
-outside the region and updates only edited rows after its initial cold check.
-Cold construction, recovery, unavailable row history and invalid/over-budget input
-retain a complete projection; the original ordered validation failures still apply.
-The explicit 1024-instance budget bounds admission, independently of incremental
-maintenance. `edits.skippedProjections` reports revisions with no admitted change.
-
-| Delta | Field response |
-|:--|:--|
-| Move of an owned instance | Preflight the complete 144-byte instance, bounds and independent 20-word surface header; invalidate before physical writes and publish ready after Card/adoption/edit-box work. Re-project and recapture **only its tiles**, recompose the old + new voxel box plus `maxDistance + spacing`, relight every tile once, then sweep nearby probes three times with `min(hysteresis, 0.5)` |
-| Removal of an owned instance | Preflight its identity and pose, then retain its canonical row as a zero-mask tombstone, disable its surface header and clear its Card projections and tiles. Surviving rows and probe history keep their generation; the old bounds trigger the existing composition, relight and probe edit sweep. A removal keeps the spatial index as a safe superset; a simultaneous move still invalidates it. Row and Mesh addresses remain reserved until a cold rebuild; a later addition still rebuilds |
-| Addition (new identity), mesh or distance-field change, LOD | Rebuild before mutation; spare allocation does not qualify the old append layout for the versioned surface pool |
-| Material-only change | Require prior Card admission and an unchanged pose (or a matching explicit move), replace its Card draws and per-instance coverage qualification, then recapture. Unavailable coverage remains unknown; it cannot borrow another instance's opaque qualification |
-| Flip of handedness, capacity overflow, a texture or scope not yet resident | New generation (reset + progressive full capture) |
-| Light change | Never touches Cards or the SDF; every tile relights on the next frame |
-| Skinned / morph source (`skin`, `skinPose`, `morph`, morph targets) | Excluded from the field: no SDF, no Cards, so it never occludes or bounces GI; it still receives GI and screen traces. Its animation is a no-op edit. Its deferred draw writes visible-surface row 0 (uncovered) through the skinned `fs_gbuffer_uncovered` entry, so the forced visible-surface target never invalidates its pipeline |
-
-The field reserves spare capacity when it is built: atlas tiles `max(64, cardCount)`
-(at most half the capture byte budget, 4096 tiles and an 8192-texel extent), Global SDF
-rows `min(1024, maxInstances)`, field words up to `maxFieldBytes / 4` and Card
-projection rows for every spare tile. Canonical Mesh regions share one geometry
-payload; each instance retains its own transform certificate and coverage header.
-The Region owns a copy-on-write current image: at most `16 + 80 * capacity` CPU
-header bytes and `144 * capacity` instance bytes, plus row/Map metadata. It does not
-retain another complete geometry pool; held cold-pack/current snapshots stay unchanged.
-Preparing a new Card program is asynchronous: the edit reports
-`'deferred'` and keeps the current field until it is ready. Overflow or a failed
-preparation rebuilds before anything is written. Any failure after invalidation,
-including adoption or final ready publication, retires the generation and cold-rebuilds.
-The Ray Query lane applies admitted moves to its TLAS; membership changes rebuild
-the complete field, and a material-only change performs no acceleration work.
-
-Card capture is one progressive scheduler (`CardCaptureScheduler`) shared with the
-exact lane: each frame captures at most `cards.budget` tiles, the never-captured
-frontier first and then edited tile runs, which clear their slice before recapture.
-It advances only once the slice is submitted.
-
-Admitted moves and material edits preserve the probe field; the old lighting fades with fast
-hysteresis while the edited Cards are relit. `edits` reports `applied`,
-`movedInstances`, `removedInstances`, `addedInstances`, `rematerializedInstances`,
-cumulative `recapturedTiles`, `pendingTiles`, `composedVoxels` of the last edit,
-`priorityProbes` / `pendingPriorityUpdates` and `skippedProjections`.
-
-#### Camera-following probe clipmap
-
-`field.clipmap: { levels: 1..4, dimensions: [x, y, z] }` replaces the fixed lattice
-with nested probe windows centred on the view camera (UE Lumen radiance-cache
-clipmaps). Level `l` spaces probes `probeSpacing * 2^l` on a lattice anchored at
-`region.origin + region.spacing`; each window snaps to its own spacing.
-
-| Concern | Contract |
-|:--|:--|
-| Addressing | Toroidal: probe slot = `level * dims³ + (cell mod dims)`. A scroll never moves a still-covered probe; only the newly exposed slabs (at most two per axis) re-trace, flagged FRESH so their history restarts (meta count 1) |
-| Schedule | One `ProbeClipmapScheduler` per field writes the per-frame probe list (`probe-list` storage buffer, flags in bits 31 FRESH / 30 FAST): exposed slab heads first, then one edit sweep at `min(hysteresis, 0.5)`, then per-level round-robin. Entries are unique per dispatch; the list advances only on an accepted submit |
-| Budget | `probeBudget` is the frame total and splits over levels by `2^-l` (`levelBudgets`, each level at least 1); exposed slabs borrow it first, so a large jump spreads over several frames. Quality tiers own the level count (medium 2, high 3, epic 4) when the scene passes `clipmapDimensions` |
-| Sampling | The finest level whose traced box holds the receiver, cross-faded over 2 cells at the box edge to the next coarser level (16 corners, shared by irradiance and radiance-cache lookups). Corners outside the traced (valid) box never contribute, so an untraced slab is invisible until it completes |
-| Diagnostics | `inspect().diffuseGi.probes.clipmap`: `levels`, `levelBudgets`, `windows`, `valid` boxes, per-level `scrolls`, cumulative `exposedProbes`, `pendingExposedProbes` |
-
-The Global SDF region and Cards stay fixed while the probes scroll: probes outside
-the region trace only `environment`. Without `clipmap` the lattice is the single fixed
-region and the output is unchanged.
-
-#### Card residency
-
-A field whose Cards exceed the atlas tiles or `cards.maxCaptureBytes` keeps the
-highest-priority instances resident instead of failing. One `CardResidency` owner per
-field serves both world traversals: residency writes only the Card lookup rows and the
-`settings.z` pending flag that `worldCardRadiance` reads, so a Global SDF hit (instances
-associated by distance) and a Ray Query hit (the committed triangle's instance, the only
-candidate) shade pending instances identically. Non-resident instances stay in the Global
-SDF and the TLAS, so they still occlude:
-
-| Concern | Contract |
-|:--|:--|
-| Priority | `radius / max(distance, radius)` of the instance's world bounds from the nearest active view focus (every CameraView running a field); ties by ascending Global row, so the resident set is a pure function of the scene and the views |
-| Streaming | Up to the frame's capture share of new tiles installs per frame; a resident is evicted only for a candidate that outranks it by `CARD_RESIDENCY_HYSTERESIS` (1.5), at most 8 per frame. Evicted lookup rows invalidate immediately and their buffers retire after the next tracked submission |
-| No flicker | Installed rows stay pending until the scheduler covers their tiles with a submitted capture. While anything is pending, a probe ray hitting an instance without captured Cards returns ray status `unlit` (4) on either traversal: it shapes depth moments but adds no radiance, so probes keep their radiance history instead of reading black |
-| Diagnostics | `diffuseGi.residency`: `resident`, `pending` (`resident + pending` = every Card instance), cumulative `evicted` |
-| Evidence | `renderer-irradiance-field-residency.dawn.test.ts` streams under a byte ceiling on Dawn (Global SDF) and, under `FORGEAX_WEBGPU_NODE=wgpu-native`, on Ray Query; `world_traversal_parity.rs` (`pending_cards_are_unlit_on_ray_query_and_global_sdf`) proves pending hits read unlit on both traversals natively, with a black-without-flag falsifier |
-| Limits | An instance whose own Cards exceed the atlas never installs |
-
-#### Multi-view budgets
-
-CameraViews that enable `diffuseGi` share one Renderer budget (`DiffuseGiBudget`).
-Each view's field claims the Renderer frame before scheduling; the active roster is
-every field that claimed this or the previous frame. `probeBudget`, the Card capture
-budget and the Card relight budget each split as `floor(B / N)` per view, the
-remainder rotating by frame, never below 1, so the frame total stays `B` (up to one per
-view for a tiny budget) and no view starves. Residency ranks against every view's
-focus. Each view still owns its field memory (probes, atlas, Global SDF); sharing one
-field across views is not implemented.
-
-Probe ray rotations advance with the existing per-probe accepted-update count,
-not the Renderer frame number. A reduced budget therefore preserves each probe's
-ray sequence instead of sampling a different subsequence. Fresh clipmap cells and
-relocated probes restart that count with their lighting history.
-The rotation parameters use a base-2/3/5 Halton sequence indexed by that count,
-with a stable hashed shift per probe. This spreads early updates across rotation
-space and avoids synchronizing neighbouring probes with equal update counts.
-Placement carries the derived count beside the origin in one 32-byte transient
-record; tracing retains the default eight-storage-buffer limit without another
-metadata binding.
-
-The two-room GPU regression records a 480-frame solo baseline first, then measures both
-views through the entire permitted sharing deadline: at most 2.5 times the solo
-settling frame, or 32 extra frames, whichever is larger. Both use the same solo
-steady-energy target with 10% relative tolerance; their independent future means
-must also agree within the original absolute tolerance. The test retains the
-96-probe/32-Card budget checks and RHI Debug dispatch evidence.
-
-#### Quality tiers
-
-`resolveDiffuseGiTier(tier, scene, caps)` maps the closed ladder
-`'low' | 'medium' | 'high' | 'epic'` (`DIFFUSE_GI_TIERS`, `parseDiffuseGiTier`) to the
-profile fields a tier owns (`renderPath`, `pbr`, `ibl`, `ssao`, `diffuseGi`); the
-caller owns the region framing (`DiffuseGiTierScene`). Budgets are the data in
-`DIFFUSE_GI_TIER_BUDGETS`:
-
-| Tier | Lane | Field rays / probes per frame / Card budget / resolution | Screen probes |
-|:--|:--|:--|:--|
-| `low` | `direct-ibl-ssao` (GI off) | - | - |
-| `medium` | `irradiance-field` | 32 / 100 / 128 / half; 2 clipmap levels | - |
-| `high` | `screen-probe` | 64 / 100 / 256 / half; 3 clipmap levels | 32 px, 8 × 8 ray slots, 3 filter passes, octahedral irradiance |
-| `epic` | `screen-probe` | 128 / 150 / 512 / full; 4 clipmap levels | 16 px, 8 × 8 ray slots, 3 filter passes |
-
-Card radiosity uses spacing / hemisphere resolution / update factor of
-`4 / 3 / 128` at Medium, `8 / 3 / 128` at High and `4 / 4 / 64` at Epic.
-The scene may supply its authored per-Card capture resolution independently.
-The probe update caps follow the corresponding UE 5.8.1 gather settings.
-The field uses ForgeaX's fixed Fibonacci ray counts and lattice.
-
-Without compute storage buffers or on the WebGL2 backend a GI tier resolves to
-`lane: 'direct-ibl'` with `fallback: { reason, hint }`
-(`'compute-unavailable' | 'storage-buffer-unavailable' | 'webgl2-backend'`); capability
-absence is data, never an exception. Measured per-tier GPU time is produced by
-`apps/hello/gi/scripts/gi-budget.mjs` (see the hello-gi README).
-
-Other consumers sample the field through the WGSL module
-`forgeax_ray::irradiance_field_sample`: bind `@group(1)` b0 `IrradianceField` uniform
-(256 bytes: origin+spacing, dimensions+count, biases+blend band, levels+per-level
-count, then per level the window and traced `[validMin, validMax)` cell boxes), b1
-probe block `array<vec4f>`,
-b2 moments `array<vec2f>`, b3 probe meta `array<vec4u>` (x update count, y
-`IrradianceFieldProbeState`, zw relocation offset divided by the probe level's
-spacing, packed as f16 xyz). Decoders multiply by that same level spacing. The
-internal meta encoding identity participates in the field generation key: an
-encoding change retires the old buffers and allocates zero history. Old words
-must never enter a new decoder; a captured tape retains its matching shader
-bytes and may still replay its original encoding. Each probe owns one
-144-texel (2304-byte) block in b1:
-
-> [!IMPORTANT]
-> Live-field utility artifacts enable the private `IRRADIANCE_FIELD_VISIBILITY`
-> definition and additionally bind b4 (the existing 48-byte Global SDF grid uniform)
-> and b5 (its derived, unfilterable `rg32float` 3D distance/status texture). Every
-> positive-weight candidate must pass a bounded receiver-to-relocated-probe segment
-> query after the existing bias. Occluded corners contribute exactly zero. Missing
-> coverage, an unproven region exit, or exhausted traversal returns `w = -1` for the whole
-> query; known corners cannot normalize an incomplete subset into valid cache or
-> Screen Probe history. `w = 0` remains absent support and `w = 1` includes resolved
-> black. Numeric f32 status avoids subnormal flushing. This projection adds no
-> storage-buffer binding and is retired with the field generation. Baked-volume
-> artifacts compile the same source without live visibility and keep four bindings;
-> their entry points are `gatherBakedField` / `upsampleBakedField`.
-
-Live sampling uses the full stored SDF sample box: distance interpolation needs no
-gradient border. Each frame derives `IrradianceField.levels.w` from the adopted
-scene's transformed trace bounds, including sources without field data. Only
-when all those bounds fit the sample box may a segment clip to that box and treat
-its exterior as empty. Moves, adds and removals change the proof through the
-existing edit authority; there is no separate coverage history. Missing voxels
-inside the box still invalidate the query. Screen Probe reuses the field's sample
-bind group directly, so both consumers share the live binding contract.
-
-| Texels | Level | Content |
-|:--|:--|:--|
-| `[0, 64)` | Irradiance 8x8 | `D = E/π`: the normalized cosine convolution of the written radiance texels, each weighted by its octahedral solid angle (∝ `1/|v|³`); derived every update, never blended |
-| `[64, 128)` | Radiance 8x8 | Incident radiance `L`; the only hysteresis-blended level, `w = 1` once a ray wrote the texel |
-| `[128, 144)` | Radiance 4x4 | Solid-angle-weighted 2x2 prefilter of the radiance level |
-
-Moments stay 512 bytes and meta 16 bytes per probe (2832 bytes per probe in total,
-previously 1552). Two entry points share one geometric weighting rule (trilinear,
-normal-side test and Chebyshev visibility cubed at the relocated probe position,
-active-state only), admitting only probes with support for the queried angular level:
-
-- `sampleIrradianceField(position, normal, viewDir) -> vec4f`: rgb = D.
-- `sampleRadianceCache(position, direction, coneAngle) -> vec4f`: rgb = radiance
-  arriving along `direction`, prefiltered to a cone of half-angle `coneAngle` by
-  interpolating the 8x8 level (≤ 0.25 rad), the 4x4 level (0.5 rad) and the
-  cosine lobe (≥ 1.05 rad; irradiance level, `E/π`). `sampleRadianceCacheAt` adds the
-  receiver normal/view for the same receiver-side weights;
-  `radianceCacheConeAngle(roughness)` maps GGX roughness to a cone.
-
-Both return w = 0 when no supported probe contributes or the current native
-scene still has pending instances. A classified active probe
-can still lack lit radiance directions while its non-resident Card hits have
-updated depth moments. Bilinear taps exclude `w = 0` color and denominator,
-renormalize the supported taps, and retain a physically resolved zero. Angular
-interpolation requires every endpoint with positive blend weight to have support;
-an endpoint with zero weight needs no data. If the finer neighborhood has no
-support for that query, sampling falls back to the supported coarser level rather
-than promoting unwritten or stale bytes to radiance. Diffuse and a wide-cone cache
-lookup retain identical values and support for the same receiver.
-
-A pending relocation never contributes old-position lighting. When the ordinary
-live-field stencil is empty, a normal-clearance alternative may contribute only
-after the biased receiver-to-anchor segment is proven clear and all positive
-geometric candidates have known classification and angular support. Each accepted
-candidate also needs clear receiver-to-probe and anchor-to-probe segments. Known
-occlusion excludes a candidate; unavailable transport invalidates the query.
-Untraced or pending candidates in the alternative cannot be normalized away.
-This path adds no probe trace budget and is absent from baked sampling.
-
-The real-GPU `irradiance-field-sampling.dawn.test.ts` gate uses one retained
-fine/coarse buffer set. It checks absent support, coarse fallback, resolved black,
-individual angular-level absence, endpoint weights and partially supported taps
-at seven cone half-angles, alongside the original convex seam, classification and
-relocated-corner controls. These support checks do not establish segment visibility
-through geometry or close the separate native wall-leak gate.
-
-Live receiver-to-probe visibility samples the final covered point before
-publishing a clear segment, including its distance and availability status.
-A march step that crosses the endpoint clamps to it; it cannot infer transport
-from the preceding sample. Otherwise a near-surface probe's admission alternates
-with receiver position and creates ring artifacts. The real GPU
-`irradiance-field-segment.dawn.test.ts` varies 33 receiver positions around one
-endpoint, retains clear free-space controls and rejects unavailable endpoint
-coverage. The bounded step count and conservative distance expansion remain
-the same; the separate wall and whole-scene leak gates still apply.
-
-MASK uses the shared Standard opacity/cutoff rule for primary, secondary and shadow rays.
-A bounded 64-candidate `(distance, triangle)` cursor preserves coplanar and close-layer
-hits; exhaustion flags an invalid sample. The exact lane resolves those candidates
-in `RAY_COVERAGE_ROUNDS` (3) GPU-driven rounds per primary or shadow query, so its
-dispatch count is independent of candidate depth: each round gathers the ordered
-masked candidates of every pending ray (a cumulative window of 16/32/64) into one
-shared pool of `rayCoveragePoolCapacity(pixels)` slots, runs only the masked
-Surface programs over the pooled range, and resolves each chain nearest first.
-Single-thread producers write the pooled and deferred counts into
-`ray-path.dispatch-args`, and later rounds use `dispatchWorkgroupsIndirect`
-(direct full-size dispatches when `caps.indirectDrawing` is false). A ray the full
-pool turned away retries next round; one still pending after the last round is an
-invalid sample counted in the coverage header `overflow` (u32 at byte 12), never an
-unoccluded approximation. Exact `kind: 'view'` captures use the
-same MASK discard. Material `kind: 'cards'` captures retain valid geometric proxy
-texels, including cutout regions, from that same evaluated Surface; their validity
-is cache data availability, not exact opacity. SDF geometry retains its separate
-signed-solid/two-sided surface policy and does not evaluate MASK opacity.
-The shared Surface preserves finite
-unit shading normals even across the geometric hemisphere; BSDF direction tests
-retain null events instead of rejecting those materials.
-
-Geometric normals own culling, ray offsets and card matching; interpolated vertex
-normals/tangents supply the Standard shading basis. The opaque radiance estimator
-uses shading cosine and rejects either direction below either hemisphere. Rejected
-samples remain null mass, without PDF renormalization. Adjoint/importance transport
-and transmission are not qualified.
-
-The existing Standard additive diffuse/specular energy convention is preserved;
-this is not a new energy-conserving raster model. No denoiser, emitter NEE,
-production retained-scene integration, native AS command consumer or Lumen gather
-is delivered by this path reference. Eligible Standard ray programs use ordinary
-Pack publication, but Renderer transport-scene preparation remains unfinished. This compute
-reference running on a physical GPU is **not hardware Ray Query**.
-
-RHI Debug uses ordinary named buffers in the existing v7 tape. Each sample has
-`generate → trace/material(s)/shade per bounce → accumulate` works. Inspect an
-explicit workIndex; later bounces overwrite hit/Surface buffers. See the
-[reproduction and buffer layouts](../../scripts/raytracing/README.md#shared-material-and-path-reference).
-
-### Baked irradiance volume (build-time light bake)
-
-`diffuseGi: { gather: 'baked', volume: '<guid>', resolution: 'full' | 'half' }` gathers
-a cooked `irradiance-volume` Catalog asset through the irradiance-field sampler, and
-the frame traces nothing: no Card capture, Global SDF, probe trace or probe update ever
-runs. Every receiver, static or dynamic (skinned, moving), samples the same baked
-`D = E/π` through the shared `fs_ray_diffuse_reconstructed` composite, so `'baked'`,
-`'exact'` and `'irradiance-field'` are mutually exclusive lanes of one closed union. The
-equivalent UE feature is the precomputed volumetric lightmap gathered like
-`r.Lumen.IrradianceFieldGather`; live-field blending is not part of this lane.
-
-```ts
-renderer.setProfile({ ...profile, renderPath: 'deferred', ibl: false,
-  diffuseGi: { gather: 'baked', volume: '5b0e7c2a-9d14-4f3b-8a61-2c7e0d9f4b18', resolution: 'half' } });
-```
-
-**Bake (build time only).** `createIrradianceVolumeCooker()` (`@forgeax/engine-render/internal`)
-is an explicit `NativeCooker` keyed `IRRADIANCE_VOLUME_KIND`. Its input is the exact ray
-scene (`buildRaySurfaceScene`), its `RayPathMaterial`s, light snapshots, the probe
-lattice and `{ raysPerProbe, samples, maxBounces = 7, seed, environment, maxDistance }`.
-`bakeIrradianceVolume` traces each probe's spherical-Fibonacci directions through the
-reference path integrator (`samples` converged paths, material face culling, the given
-environment), then a two-sided first-hit pass for distance and backface status, and
-integrates them on the CPU into the field layout: 8x8 octahedral `D` levels, a cos^16
-distance-moment splat clamped at `2·spacing`, and per-probe meta
-`[updates, valid, backfaces, traced]` (valid when `backfaces · 4 <= traced`). The
-volume owner's render-meta projection preserves these format-1 diagnostic counts
-in the asset and supplies validity with zero relocation to sampling, because the
-bake traced the fixed lattice. Use
-the live field's lattice (`origin = grid.origin + grid.spacing`, `probeSpacing`) so baked
-and live lanes sample one grid; bake `maxBounces` equals the reference's bounces after
-the receiver's first vertex.
-
-| Boundary | Contract |
-|:--|:--|
-| Identity | The GUID is caller-owned author identity; every rebake publishes under it (`runTransaction` generation advances), and a failed rebake keeps the last-known-good volume |
-| Determinism | Equal inputs give byte-identical `.fxiv` bytes and digest; `irradianceBakeFingerprint` (geometry bytes, material contracts and values, lights, lattice, settings, kernel, format) is the cook's `inputFingerprint` |
-| Artifact | One `volume` artifact, media type `IRRADIANCE_VOLUME_MEDIA_TYPE`, format `FXIV` v1 (64 B header, `D` levels, moments, meta); payload `{ artifact, digest, dimensions }`. Corrupt or truncated bytes fail with `irradiance-volume-corrupt` |
-| Errors | `IrradianceVolumeErrorCode`: `irradiance-volume-invalid-lattice`, `-invalid-rays`, `-corrupt`; renderer preparation failures surface as `rhi-not-available` with `detail.error.code: 'baked-field-preparation'` |
-| Residency | Runtime assembly installs `irradianceVolumeContribution`; the renderer holds the selected typed runtime handle and fixed content, uploads 2832 B per probe (field-stride `D` blocks, moments, meta), and retires them after submitted work. The generation follows device, selected volume content, GUID and resolution |
-| Passes | `baked-field.gather`, `baked-field.upsample` (half), `baked-field.composite` |
-| Diagnostics | `renderer.inspect().diffuseGi` (`gather: 'baked'`): state, generation, submitted frames, pixel count, `volume` `{ guid, digest, dimensions, probes, bytes }`, structured error |
-
-Measured on hello-gi at 128 px against the 7-bounce, 1024-sample path-traced reference
-(lavapipe; bake 128 rays x 256 paths per probe, 7 bounces):
-
-| Scene | Probes | Bake | Artifact | Resident | Baked indirect ratio (relRMSE) | Live field ratio (relRMSE) | Baked GI GPU | Live field GI GPU |
-|:--|--:|--:|--:|--:|--:|--:|--:|--:|
-| cornell | 2197 | 180 s | 3.25 MiB | 5.9 MiB | 0.998 (0.209) | 1.008 (0.191) | 3.25 ms | 30.9 ms |
-| leak | 2496 | 204 s | 3.69 MiB | 6.7 MiB | 1.005 (0.148) | 0.938 (0.231) | 2.12 ms | 35.6 ms |
-| leak dark room | | | | | 1.019 | 1.118 | | |
-| courtyard | 2527 | 198 s | 3.74 MiB | 6.8 MiB | 1.015 (0.071) | 0.963 (0.099) | 3.37 ms | 34.6 ms |
-
-The baked GI GPU time is the half-resolution gather, upsample and composite only; the
-lavapipe figures are relative, not hardware budgets. The [hello-gi smoke](../../apps/hello/gi/README.md#smoke)
-gates bake determinism, Catalog-by-GUID loading, the absence of trace passes and the leak
-accuracy band.
-
-### Screen-probe diffuse GI
-
-`gather: 'screen-probe'` is the screen-space probe final gather. It places probes on the
-G-buffer and traces each probe through the previous frame's lit scene first and
-the world second. It feeds the same additive `fs_ray_diffuse_reconstructed`
-composite as the other lanes, so it never stacks with them. It consumes the
-Renderer's single shared irradiance field (`field`, same contract as
-`gather: 'irradiance-field'`) through `forgeax_ray::irradiance_field_sample`;
-switching between the two lanes with an identical `field`, `maxDistance` and
-`environment` keeps the field generation and its probe history. That field lights the Cards world rays read, and it is the fallback for every
-direction and pixel the probes cannot resolve. Deferred PBR, IBL off and
-compute are required. WebGL2 reports a structured `screen-probe-preparation`
-failure and renders the direct frame.
-
-```ts
-diffuseGi: { gather: 'screen-probe', maxDistance: 100, environment, field,
-  probes: { downsample: 16, adaptiveFraction: 0.5, importance: 'brdf',
-    screenTrace: { maxSteps: 32, thickness: 0.02 }, filterPasses: 2,
-    shortRangeAo: 0.5, maxFrames: 10 } }
-```
-
-Software canonical receivers currently keep the requested Screen quality configuration but upload `control.steps=0`: an unqualified biased HZB endpoint cannot finish a ray before exact World tracing. All 64 rays and their original World budget remain. Hardware tracing retains its existing Screen shortcut. Restoring qualified software screen radiance requires a canonical endpoint and certified segment; this transition does not qualify that acceleration path.
-
-| Pass (`screen-probe.*`) | Work |
-|:--|:--|
-| `place-uniform` / `place-adaptive` / `compact-adaptive` | One per-frame jittered probe per `downsample` tile on valid depth; half-tile candidates retain the original plane/normal agreement below 0.25. Per-workgroup counts and a bounded compaction pass assign pixel-order slots, admitting the earliest eligible receivers when the unchanged `adaptiveFraction` capacity is exhausted. GPU scheduling cannot change the admitted set or physical order |
-| `generate-rays` | 8×8 world-space octahedron per probe; jitter is keyed by packed receiver pixel and frame, so adaptive allocation order cannot change the receiver's samples. `brdf` retains one ray for every positive-cosine texel, including small contributions from decoded normals, and spends the back-facing capacity on the highest cosine-times-luminance estimate from the covered shared radiance cache within the same 64-ray budget. Missing cache coverage keeps the original cosine rank. Supported black still retains its actual base ray; cached light guides refinement rather than replacing traced radiance |
-| `trace-screen` | Closest-depth HZB march on the shared view pyramid; a hit returns the previous frame's lit HDR scene, reprojected through the previous view. A cell is free only when the whole ray segment is in front of its closest depth, and once the ray passes behind a surface the depth buffer proves nothing further: the march stops and rejects a later screen hit. A surface with no depth sample (thinner than a pixel, or edge-on to the view) is invisible to this march, so reuse also requires a fully covered clear segment from the shared live field between normal-biased endpoints. A blocked or unavailable segment leaves the original ray for world tracing |
-| `prepare-receivers` | Software Screen reads the actual same-frame visible-surface row and original primitive. The accepted receiver projection transports the independently admitted source tuple, revision and forward matrix in one derived `rgba32uint` texture. The existing jittered View matrix and exact canonical triangle construct one enclosure per probe, not per ray. Unsupported material/geometry, missing lineage, non-interior or singular reconstruction remains unavailable |
-| `trace-world` | Software rays start at the canonical constructed point. The complete origin enclosure flows through candidate bounds, local transforms, prefix tests and triangle traversal. Only the selected original primitive with a proven unique nonparallel t=0 contact is excluded; other faces of the same instance and thin blockers remain charged and queried. Missing proof is incomplete, never MISS. This is canonical construction, not a certificate enclosing the old depth point (`rasterQualified` remains zero). Ray Query retains its existing receiver precision bias and is not qualified by this software change. Shared field visibility retains its own clearance |
-| `resolve` | Retains up to four actual refined-ray directions and radiances per texel, with angular-area weights and the closest used, resolved endpoint. Identical directions keep an exact f32 point packet. A texel with no resolved ray queries the directional world cache with an unknown endpoint; incomplete world transport does not become available cache light |
-| `probe-temporal` | Reprojects each receiver into four previous uniform probes before filtering, including a bounded one-tile border outside the old viewport through the same geometry, covered visibility and endpoint checks. Plane/normal agreement, covered live-field visibility and directional hit parallax reject incompatible transport; supported unfiltered radiance is normalized and accumulated within its share of `maxFrames`. Each directional texel keeps its effective age; black radiance remains supported and missing current transport clears its retained age. Adaptive receivers read geometry-compatible uniform history instead of assuming adaptive slot identity |
-| `filter-N` | `filterPasses` probe-space passes gather the same texel from neighbour probes, weighted by plane/normal agreement, covered live-field visibility and directional hit parallax. The neighbor hit distance is clamped to the receiver's closest resolved hit; its angular shift must fit the octahedral texel's solid-angle cone. Eight lanes evaluate geometry and visibility once per probe; all lanes consume the resolve-owned endpoint records without reading or reducing rays again. Neighbour visibility queries stay bounded at eight per pass; physical timing is measured separately |
-| `integrate` | Per pixel: solid-angle-weighted cosine convolution of filtered radiance at the actual short-range bent normal, then bilinear uniform probes plus the tile's adaptive probe, multiplied once by short-range AO; with no admissible probe the irradiance field is sampled. Reuses the filtered radiance binding without a converted octahedron allocation or pass |
-| `temporal` | Reprojects the previous accumulation through the last accepted view geometry; each of four bilinear taps is rejected on absent support, view-distance (2%) or normal (45°) disagreement, then valid tap weights are normalized. No valid tap cold-starts from the current estimate. The youngest contributing tap bounds effective history age; its share of `maxFrames` caps the count |
-| `composite` | The shared additive diffuse composite |
-| `scene-history` | Copies the lit HDR scene, including this frame's GI, as the next frame's screen-trace radiance, giving multi-bounce |
-
-| Boundary | Contract |
-|:--|:--|
-| Lifetime | Probe/pixel history resets on device, profile, field generation and extent, and reprojection rejects every pixel and every screen-trace hit after a geometric temporal reset (camera cut, view switch, history version); a Transform teleport without a `Camera.historyVersion` bump is continuous motion and reprojects whatever the old view estimated. Probe and pixel history also restart while an in-place field edit (Card recapture or probe sweeps) is pending, so world lighting changes are not smeared over `maxFrames`; a sun, environment or fog change keeps the reprojection and converges through `maxFrames` instead of restarting. Resize replaces only per-extent buffers and keeps the field. A rejected submit neither flips ping-pong parity nor counts a frame. Disable retires the field after its submitted work completes. |
-| Support | A resolved zero has directional support; an unresolved direction without an admissible retained cache does not. Probe filtering excludes missing neighbors and never fills a missing center. Cosine convolution rejects the actual receiver direction if any positively weighted input lacks support; directions outside that cosine lobe do not participate. Spatial probe interpolation retains that validity. Pixel integration falls back to the field, and without either source it clears pixel history and effective weight. Ray status retains the distinction between actual resolved rays and retained-cache reconstruction; the temporal count is an effective frame weight, not a ray sample count |
-| Spatial transport | Normal/plane agreement cannot connect coplanar surfaces across a partition. Live-field spatial filtering and pixel interpolation also require a fully covered clear segment between normal-biased endpoints through the shared scene visibility projection. Occluded or unavailable segments contribute no interpolation weight; an unsupported pixel uses the existing field fallback. Placement remains a geometric decision. |
-| Directional hit geometry | The existing 32-byte ray record carries resolved hit distance in its final 4 bytes. Screen hits measure their accepted world endpoint from the receiver; world hits measure the traced endpoint, misses use `maxDistance`, and an immediate blocker is zero. Negative means unavailable, including unresolved, incomplete or cache-only transport. Resolve reduces only used, resolved rays and keeps the minimum across sub-rays. Its private 40-byte directional record carries a closed point/sample/moment payload, exact f32 support/age and exact f32 hit distance; the two radiance buffers and two probe histories use this record. History keeps effective age in place of support and retains the current resolved endpoint. Temporal reuse scales the youngest retained effective count by the fraction of geometrically supported weight surviving directional parallax before adding the one current resolved sample; RGB normalization cannot turn a small transport overlap into full historical confidence. Coincident or unknown endpoints retain the original age, support and cap. Both temporal reuse and spatial filtering share one parallax kernel. A known distance on either receiver constrains parallax; two unknown distances retain the existing geometric/support test. Supported black remains valid and unknown endpoints are never invented. The filter stage removes its ray-buffer read and 1,280-byte atomic workgroup reduction. No additional storage binding, buffer or author parameter is introduced, but the four existing radiance/history buffers now hold 40 bytes per directional texel (2,656 bytes per probe history including its 96-byte receiver record), adding 2,048 bytes per probe over the previous 32-byte directional layout; allocation still checks every buffer against the device limit. Temporal still uses at most eight storage buffers with the complete field group, and filtering uses seven. |
-| Probe interpolation | One shared eight-phase Hammersley offset places interior probes. Outermost rows and columns anchor to valid viewport-edge pixel centers, including partial final tiles, so jitter does not leave a screen border uncovered. Tap selection inverts these boundary intervals and uses the previous phase for history. Nominal tiles select the same four taps; supported, compatible taps use their actual placed world positions to derive nonnegative bilinear weights. A bounded six-step inverse solves a four-position patch; one-row/column grids project onto their edge. Incompatible, degenerate or unconverged patches retain covered nominal weights. Probe history uses the same position reconstruction before directional support and live visibility rejection. No missing support or dark radiance is invented. |
-| Limits | `downsample` 4/8/16/32; `adaptiveFraction` and `shortRangeAo ≥ 0` finite; `screenTrace.maxSteps` 0..128 (0 = world only), `thickness` (0, 1]; `filterPasses` 0..4; `maxFrames ≥ 1`; every per-extent buffer within `maxStorageBufferBindingSize` |
-| Reconstruction response | `maxFrames` is one response budget across probe and pixel history. With both enabled, probe cap is `max(1, floor(maxFrames / 2))` and pixel cap is `maxFrames - probeCap + 1`; their steady EMA mean ages sum to `maxFrames - 1`. A single enabled lane uses the full cap. Effective ages may be younger when geometric support is rejected; this bounds mean delay rather than promising a particular whole-scene convergence rate or counting ray samples |
-| Independent controls | `probes.history` accepts optional `probe`, `pixel`, and `screen` booleans, each defaulting to true. Disable a lane to measure it independently; switching the profile retires and resets its histories. `maxFrames: 1` disables probe/pixel accumulation while leaving screen feedback independently selectable |
-| Diagnostics | `renderer.inspect().diffuseGi` (`gather: 'screen-probe'`): state, generation, submitted frames, probe tiles/uniform/adaptive capacity and the shared field inspection; RHI Debug sees every kernel by entry point |
-
-Screen feedback follows the field's authored `radiosity` contract: false keeps
-one-bounce diffuse transport and copies the current direct scene after all old
-scene reads, before the diffuse composite. True retains the existing post-GI
-scene feedback. Both paths use one history dispatch and the same buffers;
-profile changes retire histories, and retained graph identity includes this
-ordering choice. High and epic continue to enable radiosity. This transport
-order is separate from convergence, missing support and physical GI acceptance.
-
-Deviations from UE: radiance is RGB octahedra in storage buffers, not atlases.
-The shared field's radiance level stands in for UE's world probe radiance cache
-and the Lumen scene fallback. Adaptive placement is one pass with four sub-tile
-slots per uniform tile. Probe radiance history is retained before spatial filtering,
-then per-pixel history follows integration; both use the same submission transaction. In this lane the shared field allocates no per-pixel diffuse gather; its
-view extent holds only the Lite reflection records when `reflections` is set.
-
-Angular jitter uses an eight-phase Hammersley sequence seeded by the receiver's
-screen tile. Uniform rays apply a digital shift per angular cell. BRDF-guided
-rays use a shared subcell offset on triangle Ray Query and mirror adjacent cells
-when tracing the software distance field's voxel lattice. Generation and scatter
-derive the same offset from the ray's angular cell. The ray budget stays at 64
-and each angular coordinate visits all eight strata per aligned cycle.
-`screen-probe-ray-sequence.dawn.test.ts` checks the eight-frame repeat and
-adaptive slot invariance. The complete renderer compares motion recovery and
-compact-source energy against its reference images.
-
-Card radiosity places probes on captured texels. For an even-sized cell the
-point-sampled Global SDF path uses the texel containing its midpoint. Exact
-triangle traversal rounds midpoint ties toward opposite edges on mirrored
-halves of the Card, avoiding a systematic shift of compact light sources.
-Both paths derive interpolation weights and visibility links from the selected
-texels, including partial edge cells.
-
-Software world tracing retains the authored field-clearance origin for both
-Cards and G-buffer receivers. A positive coarse interpolated distance does not
-certify a precision receiver start: ordinary minimum steps can still cross
-nearby triangles. Hardware Ray Query retains its separate precision-origin
-policy. Origin-policy controls do not establish general thin-geometry accuracy
-for the approximate software field.
-
-The Field retains signed corrected angular samples through its cosine convolution
-and angular, spatial and clipmap reconstruction. They are intermediate values;
-public diffuse and radiance-cache queries clamp the completed result to
-nonnegative radiance. Clamping each intermediate texel injects energy and breaks
-constant-shift invariance. The owning convolution and sampling GPU gates cover
-that invariant, signed fine/coarse blends and supported black independently.
-
-Directional records are 40 bytes: a 32-byte closed point/refined/residual payload,
-followed by full f32 support (or effective history age) and closest hit distance.
-A point retains weighted RGB and angular measure as f32; a refined cell retains
-up to four RGBE/weighted-direction samples. Temporal and spatial mixtures retain
-four linear moment vectors and one sample selected in proportion to angular
-mass. The mass remains a convex mean, independent of reservoir reuse count.
-Support is independent of
-radiance, so black remains available and unknown RGB cannot become supported light.
-
-A first moment alone cannot answer a clipped cosine query. For each channel,
-a nonnegative linear projection receives the sampled negative-half correction;
-a negative projection uses the sampled positive half. Both choices are
-nonnegative and preserve the clipped expectation up to the encoded vector and
-direction errors. Never clamp a signed stochastic estimate to zero. The GPU
-proof checks explicit HDR vector-codec bounds, an independent PPS phase integral,
-a biased fixed-phase mutation, full-f32 metadata and exact self reuse. A weighted
-expectation proof does not establish an unbiased normalized ratio or an exact
-per-frame mixture. No whole-cell corner scan is required for this estimator.
-The finite-source curved-receiver and complete motion scenes remain required.
-
-Software world traversal continues a Global SDF `outsideRegion` suffix through
-the complete Mesh SDF roster when expanded bounds cannot certify that suffix
-empty. Missing fields and exhausted budgets remain incomplete. A zero-distance
-sample is contact even before clearance expansion has accumulated; closed ray
-endpoints cannot turn such a contact into a miss. `world-mesh-suffix.dawn.test.ts`
-checks real produced fields beyond the grid, finite endpoints and nonunit rays.
-
-Refinement reads the field group already supplied to every probe kernel. Its
-0.25-radian radiance query uses the same directional cache contract as unresolved
-transport. `screen-probe-support.dawn.test.ts` checks real emitted rays with
-untraced, constant, black and bright off-axis cache controls: every positive-cosine
-direction survives, constant light preserves the original rank, and the bright
-lobe receives four actual sub-rays. This allocation regression does not qualify
-whole-scene motion, Sponza quality or physical cost.
-
-The controlled production-kernel gate
-`screen-probe-radiance-history.dawn.test.ts` covers supported bilinear history,
-plane/normal/empty-tap rejection, black and constant radiance, missing and incomplete
-current transport, youngest age, disabled history, shared response budget, geometric reset, out-of-view, four-edge/corner border reuse, beyond-border rejection,
-one-frame accumulation, cross-wall visibility, unavailable coverage, near/far endpoint parallax, supported black, zero-distance blockers and coincident receivers. The support suite independently verifies closest-endpoint reduction from actual packed/refined, unused, unresolved, unknown and incomplete rays. It requests
-no elevated device limits. `screen-probe-reconstruction.dawn.test.ts` independently checks affine pixel and prior-probe reconstruction over all jitter phases, flat and tilted planes, the full viewport and non-square partial final tiles. Full-scene motion, thin-wall, Sponza and physical
-performance acceptance are separate and remain required.
-
-Dawn/lavapipe evidence at 32×32, downsample 8, 64 rays per probe
-(`packages/runtime/src/__tests__/renderer-screen-probe.dawn.test.ts`,
-artifacts in `artifacts/screen-probe/dawn/`):
-
-| Check | Result |
-|:--|:--|
-| Lights off | Bit-identical to GI disabled |
-| White furnace (albedo 1, L = 0.5) | mean 0.4977 (99.5%), max 0.4995; world-only trace 0.4992, screen vs world mean abs 0.0015 |
-| Leak falsifier (emitter behind a wall) | field max 4.0 behind the wall; visible face 0.0024 = 0.19% of the unblocked 1.292, a flat radiance-cache floor (max = center) |
-| Temporal | frame-to-frame change 0.0019 without history, 0.00024 converged, 0.00019 while the sun changes every frame |
-| Camera motion | stale image error 0.062; first moved frame 0.031 on reprojected pixels (ideal warp of the old image 0.035) and 0.030 on disoccluded ones (stale 0.102); 0.014 after 8 frames |
-| vs 4-bounce exact lane (indirect term) | mean abs 0.020 (6.7% relative), bias -0.014, max 0.16 |
-| Emitter energy (sun off, emissive only) | 1.21× the 4-bounce exact lane; the irradiance-field lane reads 1.10× through the same world trace |
-| Irradiance-field lane vs 1-bounce exact | mean abs 0.043 (18%) |
-| hello-gi `leak` (128 px, vs 7-bounce path tracer, lavapipe) | lit-room indirect 0.94× (was 0.24× while the march extended free space behind occluders), whole-image indirect 1.01× (was 0.29×), relRMSE 0.48 (was 1.24); the dark room measures 0.0838 against a 0.0076 reference (11.1×; it was 4.06× while the broken march resolved almost nothing on screen). That excess is screen hits: the camera sits in the separator's plane, so the 4 cm wall covers about 0.4 px and has no depth sample, and screen rays from the dark room reach the lit room's pixels. With the screen trace off (`maxSteps: 0`) the same view measures 4.1×. With the camera moved 1.5 m sideways the wall rasterizes and the dark room measures 1.95× (2.97× while hits behind a surface were accepted; world only 1.72×). The hello-gi smoke gates the 64 px lit room in [0.7, 1.3] (measured 0.87, 0.30 before), the edge-on dark room below 0.22× of the lit room (measured 0.17–0.18×), and the sideways dark room at most 4.4× its reference (measured 3.84–3.95×, 4.99× with hits behind a surface accepted) |
-| hello-gi `leak` camera cut into the dark room (128 px, mean over converged, lavapipe) | with `historyVersion` bumped: 0.98× on the first frame and 0.98× at frame 8 (cornell 0.98×, courtyard 0.996×). Teleported without it: 1.37× first, 1.19× at frame 8, 1.02× at frame 30, because the old view over-lights the dark room through the edge-on separator and that history passes the distance/normal test. The hello-gi smoke gates the cut at 128 px: first frame and frame 8 within 10% (measured 0.99× and 1.00×; the same move without the bump measures 1.40× and 1.22×). UE would not auto-cut this move either: `bIsLargeCameraMovement` needs 75° or 100 m, and the move turns about 4° over 5.6 m |
-| RHI Debug | composite replayed on a fresh device is byte-equal, 29 works |
-
-Median lavapipe GPU time per pass (microseconds, software rasterizer, not a hardware budget):
-place 144+144, generate-rays 743, trace-screen 284, trace-world 916, resolve 488,
-filter 181+188, convert 391, integrate 216, temporal 181, composite 223,
-scene-history 173; the shared field adds trace-probes 22935 and update-probes 6508
-(the pre-derivation kernel; see the reflection section for the current update cost)
-at the test's `probeBudget: 512` (every probe every frame). Field cost scales
-linearly with `probeBudget`: probes update round-robin, so `probeBudget: 64` on
-the same 512-probe lattice dispatches one eighth of those rays per frame and
-refreshes every probe each 8 submitted frames.
-
-### Lite reflections (world-traced specular indirect)
-
-Opt in on the same GI profile: `diffuseGi: { gather: 'exact', ..., reflections:
-{ maxRoughnessToTrace: 0.4, roughnessFadeLength: 0.1 } }`. The field lives on the GI
-lane because it consumes that lane's world radiance and lifetime (one profile field,
-no second component). Defaults are UE `r.Lumen.Reflections.MaxRoughnessToTrace` /
-`RoughnessFadeLength`. Omission keeps diffuse-only output. Every gather accepts
-`reflections`; the lane is chosen by the gather:
-
-| Gather | Rough (`alpha = 0`) | Traced (`alpha > 0`) | Smooth |
-|:--|:--|:--|:--|
-| `'exact'` | Cosine lobe through the exact transport | GGX lobe through the exact transport | SSR first, exact transport fills misses |
-| `'irradiance-field'` / `'screen-probe'` | Radiance cache cosine lobe at the dominant direction (`E/π`, the same quantity the exact rough lobe estimates) | One GGX lobe sample per pixel and frame (`frameIndex`-seeded) through the Global SDF to lit Card radiance; misses/region exits read `environment`, backfaces/unmapped hits/step exhaustion read the cache at `radianceCacheConeAngle(r)` | SSR first, the traced field value fills misses; no exact transport |
-
-`alpha = saturate((maxRoughnessToTrace - r) / roughnessFadeLength)` blends the two
-columns, so each pixel's signal is `(1 - alpha)·rough + alpha·traced` once. The field
-lanes add passes `irradiance-field.reflection-generate` (`generateFieldReflections`),
-`.reflection-trace` (`traceReflections`) and `.reflection-composite`
-(`fs_ray_reflection_field`), with the denoiser passes `.reflection-temporal`
-(`accumulateFieldReflections`) and `.reflection-denoise` (`filterFieldReflections`)
-between trace and composite. The composite reads the denoised signal and writes the
-same `L × response` into scene color and the SSR fallback, as below.
-
-| Denoiser stage | Contract |
-|:--|:--|
-| Hit distance | `traceReflections` returns the ray's hit distance in the ray record (`fallback.w`: > 0 hit, -1 miss/region exit, 0 unresolved) |
-| Reprojection | Traced lobe (UE hit-distance reprojection): the virtual point `position + viewRay · d` with `d` the closest hit in the 3x3 neighborhood (UE ClosestHitDistance; a lone 1 spp miss beside a reflected object would otherwise reproject at infinity onto its stale image), or the view direction at infinity when the neighborhood only misses, through `temporalPreviousViewProj`. Rough lobe: the G-buffer motion vector. The two uvs blend by `alpha` |
-| History rejection | Bilinear taps are admitted only on the same reflector: plane distance below `max(1e-3, 0.02 · viewDistance)`, normal dot > 0.9, roughness within 0.1. Rejected or off-screen pixels restart at 1 frame |
-| Variance clamp | Admitted history is clamped to the current 3x3 `mean ± 1.5σ` |
-| Accumulation | Running mean, at most 8 frames; near-mirror receivers (`r < 0.15`, smooth step from 0.05) keep the raw ray, as the exact lane does. The history limit and the spatial filter are scaled by `alpha`, so only the traced share is denoised and the deterministic rough column passes through unfiltered |
-| Spatial filter | Edge-stopping tent on the same reflector test: 3x3, widened to 5x5 while history is younger than 4 frames |
-| Memory | 48 B ray record + 16 B signal + 2 × 48 B history (ping-pong: radiance + age, normal + roughness, position + valid) + 16 B denoised = 176 B per pixel |
-
-Moving reflectors and moving reflected objects reproject only through the static
-virtual point; the clamp bounds the resulting lag.
-
-Dawn/lavapipe evidence at 32×32 with `{ maxRoughnessToTrace: 0.4, roughnessFadeLength:
-0.1 }`, IBL off (`packages/runtime/src/__tests__/renderer-radiance-cache.dawn.test.ts`,
-`artifacts/radiance-cache/dawn/result.json`):
-
-| Check | Result |
-|:--|:--|
-| Furnace, `environment` 0.5, metal r = 0.7 | GI without `reflections` adds exactly 0; field center 0.485 vs exact 0.500 (single-scatter GGX would be 0.349), no block above `L` |
-| Metal wall facing a 4-intensity emissive slab, mean relative 8×8-block error vs exact (48 frames) | rough r = 0.7 cache 0.075 (gate 0.25); glossy r = 0.3 trace 0.246 after the test's 16-frame settle (gate 0.35) |
-| Screen Probes vs irradiance field directional reflections | identical denoised radiance (gate 0.02); broad multiple scattering follows each gather's diffuse signal |
-| Emitter moved behind the 0.25 m wall, probes behind it lit (max 4.0) | worst front block 0 for both roughnesses (gate 0.02 × visible mean) |
-| RHI Debug | replayed `fs_ray_reflection_field` equals the captured frame bytes; scene equals the broad term plus directional fallback within 0.002; omitting both composites reproduces the unreflected frame |
-| Historical GPU time (median, 16 frames, before separating GI multiple scattering) | generate 253 µs, trace 150 µs, composite 161 µs (exact lane `ray-reflection.*` ≈ 2.0 ms); not a measurement of the updated diffuse composite |
-| Denoiser (`renderer-reflection-denoise.dawn.test.ts`, `artifacts/radiance-cache/denoise/result.json`) | per-pixel temporal stddev of the glossy traced lane over 16 static frames 1.103 raw vs 0.102 denoised (10.9x; means 1.328 / 1.294); a 1 m camera move gives a first-frame error of 0.107 against the converged view vs 0.440 for blending stale history without reprojection (9 restarted, 1015 reused pixels) |
-| RHI Debug (denoiser) | replayed `.reflection-denoise` output equals the captured bytes, history age 8; replay timePasses (single sample, lavapipe) temporal 293 µs, denoise 1157 µs, trace 804 µs |
-| Memory | probe block 1,179,648 B for 512 probes (was 524,288); reflection 176 B/px with the denoiser (64 B/px without) |
-
-`update-probes` also derives the irradiance level and the prefilter (`deriveProbes`). With
-8-thread workgroups owning 8 texels each, the pass costs a median 4.6 ms vs 28.0 ms for the
-previous 64-thread splat + 64x64 convolution kernel (lavapipe, 512 probes per frame, 5
-interleaved runs per arm on a shared host; the pre-derivation kernel was 6.5 ms; no hardware
-measurement). The exact solid-angle convolution is kept: an order-2 SH projection was equally
-fast but raised the rough block error from 0.113 to 0.139.
-
-| Boundary | Contract |
-|:--|:--|
-| Rays | One dedicated ray per internal texel. With `alpha = saturate((maxRoughnessToTrace - r) / roughnessFadeLength)` it samples the GGX-reflected lobe, otherwise a cosine lobe around the dominant specular direction (rough fallback). Up to 4 attempts stay above the geometric hemisphere. |
-| Transport | A second ordinary exact path transport (seed `seed ^ 0x9e3779b9`) traces the world scene, so off-screen and occluded emitters are resolved; there is no screen-space or probe interpolation leak. |
-| Denoise | `diffuseGi.reconstruction` also reconstructs the reflection signal (`ray-reflection.temporal/spatial`, separate history). Near-mirror receivers (`r < 0.15`, smooth step from 0.05) keep the raw dedicated ray. |
-| Composite | `ray-reflection.composite` adds directional single scattering times world radiance; the diffuse composite independently adds multiple scattering times cosine-weighted GI and removes the corresponding diffuse energy. Both share Deferred's DFG response and material AO. IBL stays disabled under GI, so no IBL specular is counted twice. |
-| SSR | The same value is written to `reflection-fallback-linear-hdr`. SSR composition then replaces it by confidence (`c·ssr + (1-c)·world`), so a hit is used first and a miss keeps the world specular exactly once. Deferred SSR keeps the GPU-driven G-buffer lane, since only the lighting pass writes the fallback, and its scene-input admission accepts any opaque deferred-pass row (including cooked Standard programs, which exact GI requires). Forward SSR still requires the built-in Standard MRT program. |
-| Diagnostics | `renderer.inspect().diffuseGi.reflectionReconstruction`; passes `ray-reflection.generate`, `ray-reflection.transport.*`, `ray-reflection.composite`; RHI Debug entry points `fs_ray_reflection` / `fs_ray_reflection_reconstructed`. |
-
-Limits (exact gather): full internal resolution at 1 spp; the second transport duplicates the
-frozen BVH/material buffers; temporal reprojection uses surface motion, not hit
-parallax. Limits (field gathers): the traced lane is 1 spp; its denoiser trades
-up to 8 frames of lag on moving reflectors for the noise drop above, and
-near-mirror receivers stay raw; the cache resolves direction
-only to its 8x8 octahedral texel per 1 m-class probe, so rough reflections of small
-emitters are blurred; Card radiance is diffuse-only, so glossy-in-glossy
-interreflection is missing.
-
-### World traversal seam (Global SDF or hardware Ray Query)
-
-The world-trace kernels (`irradiance-field.trace-probes`, the lite reflection trace
-`.trace-reflections`, and the screen-probe `trace-world` pass) compose one traversal
-module from `worldTraversalWgsl(traversal)` (`raytracing/world-traversal.ts`) and never
-branch on the backend. Both kinds define the same WGSL seam in group-0 slots 0..4:
-`traceWorld(ray, maxSteps, minStepFactor) -> Hit` (Global SDF `Hit` layout and
-`GlobalSdfQueryStatus` codes) and `worldHitCandidates(hit) -> Candidates`; hit shading
-is always `worldCardRadiance` (Card radiance only). `WORLD_TRAVERSAL_ROSTER` names the
-slots each kind binds. Irradiance Field and Screen Probe world rays point-sample the lookup: they read only
-the nearest supported texel, not the bilinear blend. A Card captures one instance, so a
-bilinear footprint at a wall foot can straddle the wall and blend a sunlit texel behind it
-into a shadowed hit; exact ray-query hits at the foot turned that into a measurable leak
-(leak-scene excess 0.0025 -> -0.0004 against the 7-bounce reference). Probes integrate many
-rotated rays over time, so the per-hit filter adds no quality there. Direct ray lookup and reflection, which view the hit directly, keep the bilinear filter.
-
-| `WorldTraversal` | Slots | Hit |
-|:--|:--|:--|
-| `'global-sdf'` | voxels, grid, instances, fields, bounds | Sphere-traced Global SDF; instances associated by distance (approximate) |
-| `'ray-query'` | `tlas`, `traversalInstances`, `faceNormals` | Closest known opaque triangle; an intersecting unknown before or tied with it reports `missingField`; pending geometry also reports `missingField` |
-
-`'ray-query'` requires `caps.rayQuery.supported`: `createIrradianceFieldKernel` /
-`createScreenProbeWorldKernel` and `createWorldAcceleration` return
-`feature-not-enabled` otherwise (capability absence is data). `createWorldAcceleration(device,
-{ maxInstances, maxTriangles, maxBlasBuildsPerFrame })` owns the TLAS, one BLAS per
-`geometryId` built once (at most `maxBlasBuildsPerFrame` per `update`; instances of
-pending geometry stay out of the TLAS and are counted in `pending`), the object-space
-per-triangle `faceNormals` table, and rebuilds the TLAS only when the instance roster or a
-transform changes (wgpu 30 has no true refit).
-
-The fourth `faceNormals` word marks triangles that have exactly coincident
-opposite windings in the same geometry. Their geometric coverage is two-sided;
-the world-space normal faces the incoming ray independently of which tied
-triangle the backend commits. This keeps triangle and AS identities intact and
-uses no extra GPU table. Ordinary one-sided backs, same-winding duplicates,
-degenerate triangles and any nonzero plane separation retain their original
-normal semantics. No epsilon welding or global backface flip applies.
-
-Lane selection is automatic and has no user knob. When a field generation is built, the
-renderer derives one BLAS geometry per projected `geometryId` (static float32 triangle
-meshes) and selects `'ray-query'` iff `caps.rayQuery.supported` and the scene fits
-`maxTlasInstanceCount` / `maxBlasPrimitiveCount`; otherwise `'global-sdf'` with a closed
-`traversalFallback` (`backend-has-no-ray-query`, `adapter-lacks-feature` or
-`scene-exceeds-ray-query-limits`). The irradiance field then owns that generation's
-`createWorldAcceleration`, sized from the projection plus the field's edit headroom
-(TLAS instances up to the Global SDF row capacity, clamped to `maxTlasInstanceCount`;
-`WORLD_ACCELERATION_TRIANGLE_HEADROOM` spare `faceNormals` rows). Its graph imports the TLAS
-(`irradiance-field.world.tlas`) plus the `traversal-instances` / `face-normals` tables and
-adds the copy pass `irradiance-field.world-acceleration` (an
-`acceleration-structure-build`), so every trace (`card-surface`, `trace-probes`,
-`trace-reflections`, screen-probe `trace-world`) orders after it. The pass builds at most
-`WORLD_ACCELERATION_BLAS_BUILDS_PER_FRAME` (4) BLASes per frame and stops (`executeIf`)
-once a physically submitted update left nothing pending. An encoded update whose submit
-failed recreates the acceleration and retires the old one after in-flight work.
-The owner recovers during frame-import resolution, before the Graph freezes the
-TLAS and traversal-table handles; recovery during pass encoding is too late.
-Screen-probe world kernels follow the field's traversal.
-
-Row 0 of `traversalInstances` carries the encoded roster's pending instance count;
-TLAS custom indices address instance rows starting at 1. Incomplete coverage
-rejects both hit and miss estimates. The Graph's `world-coverage` copy derives
-`IrradianceField.levels.z` from that same row before any field sample, so retained
-bright probes cannot replace absent geometry. No extra binding or CPU coverage
-ledger is added. Screen Probe rays keep an explicit `incomplete` status distinct
-from cache fallback: any such required ray rejects the texel rather than
-normalizing the successful subset. Scratch support carries missing geometry as
-`-1` through directional filtering, convolution and spatial integration; this
-rejects even an otherwise valid retained-cache fallback. Missing radiance remains
-`0`, and complete transport (including resolved black) remains `1`. Without
-complete probe or field support, pixel history is cleared. The real-native `world-acceleration-support` gate
-checks budgeted cold builds, moves, additions, removal and failed-submit recovery
-through the production Graph and traversal seam. Its real-GPU FALSIFY removes
-only the coverage guard and must expose partial-world hits/misses on the same
-scene. This coverage gate does not
-prove receiver-to-probe segment visibility or close the native wall-leak gate.
-
-Hardware BLAS geometry remains shared by Mesh payload version and is declared
-non-opaque. When every placement is opaque, a `FORCE_OPAQUE` query retains the
-native closest-hit path. An auto-commit outside the original range restarts once
-without that flag, so only in-range candidates can confirm and an outer near face
-cannot hide an inner surface. Otherwise the first query confirms only admitted opaque
-primitives; a second non-committing query checks unknown candidates in its closed
-prefix. Both consume the same `maxSteps`; exhaustion remains unavailable. Positive
-endpoints use one representable broadphase step and an original-range filter.
-The native open-zero endpoint is not a canonical contact certificate, and MASK
-texture alpha is not evaluated by this conservative coverage gate.
-
-Placement records retain count/mode and a word offset into the same buffer's
-bitmap tail. Same-Mesh equal patterns share immutable payloads; opaque and unknown
-constants require none. The tail capacity is `maxTriangles` u32 words, aligned to
-16 bytes, in addition to the `(maxInstances + 1) * 16` record bytes. Its full CPU
-image has the same size; only changed records and fresh payloads upload.
-`traversalTableBytes`, `coverageWords` and `coverageBytesUploaded` report that cost.
-
-Scene edits apply in place on both lanes (same generation, same Card capture schedule,
-dirty SDF box and probe sweep; see Dynamic content). On the Ray Query lane the field also
-  hands each applied edit to `PreparedWorldAcceleration.edit({ moved, removed, added, coverage })`: a
-move or removal replaces the roster and rebuilds only the TLAS, reusing every BLAS; an add
-builds a BLAS only for a mesh not yet resident (BLASes are cached by mesh identity for the
-generation, also across removals) and rebuilds the TLAS; a material-only change does no
-  BLAS/TLAS work; a qualification change updates only placement records and shared
-  bitmaps. An edit past the instance/triangle/coverage headroom or `maxBlasPrimitiveCount`
-returns `ray-reference-limit` and the field rebuilds.
-
-`inspect().diffuseGi` reports `traversal`, `traversalFallback`, and on the Ray Query lane
-`acceleration: { instances, geometries, pending, settled, blasBuilt, tlasBuilt, bytesBuilt }`
-(Screen Probe GI nests it under `diffuseGi.field`). The build counters accumulate over the
-generation and count only physically submitted builds; `bytesBuilt` is build input bytes
-(positions + uint32 indices per BLAS, 64 B per TLAS instance), not driver AS memory, which
-wgpu 30 does not expose. Card light visibility (`irradiance-field.card-surface`) traces the
-same `traceWorld` seam.
-
-Status: browser and Dawn devices report `backend-has-no-ray-query`, so they always run
-`'global-sdf'`. The Ray Query lane is exercised structurally on RhiNull
-(`world-acceleration-lane.unit.test.ts`: selection, budget/settle, failed-submit
-recovery, graph ordering) and on GPU natively: `packages/rhi-wgpu-native` runs the
-generated kernels, including `card-surface` (fixtures kept in sync by
-`world-traversal.unit.test.ts`; regenerate with
-`FORGEAX_UPDATE_WORLD_TRAVERSAL_FIXTURES=1`), against a CPU oracle and the Global SDF on
-Lavapipe Vulkan. Under `FORGEAX_WEBGPU_NODE=wgpu-native` the irradiance-field Dawn tests
-(`renderer-irradiance-field{,-edit,-add,-residency}.dawn.test.ts`) select `'ray-query'` and assert
-the in-place edit counters and Card residency streaming, including a bit-exact RHI Debug replay of the move frame
-(its TLAS build in-frame, the reused BLASes as bootstrap builds);
-`renderer-gi-coverage.dawn.test.ts` holds the in-place material edit (same generation,
-one rematerialized instance, Card-only recapture) on the same lane. Remaining gaps: on the Ray Query lane the Global SDF compose still runs
-(Cards and fallback queries consume it); Ray Query reports only `miss`/`hit` (a
-backface start is a hit); wgpu 30 implements neither TLAS nor BLAS refit
-(`PreferUpdate` rebuilds) and uploads TLAS instances from the CPU on every build, so a
-move costs one full TLAS build of the roster; the exact `RayDiffuse` lane is not routed through the seam.
+- **Closed union**: `StandardGiProfile = { mode: 'off' } | { mode: 'lumen-hwrt', gather?: 'screen-probe' | 'irradiance-field', reflectionsEnabled?, giIntensity?, reflectionsIntensity?, raysPerProbe?, maxDistance?, maxReflectionRoughness?, temporalAlpha?, bounceFill?, aoRadius?, aoIntensity?, skyColor?, skyIntensity? }`.
+- **Hardware prerequisite**: `LumenHwrt` requires the native Rust wgpu backend (`rust-wgpu-native`) with `EXPERIMENTAL_RAY_QUERY` and a scene TLAS (`supportsSceneAccel === true`).
+- **Honest no-HWRT fallback**: Before compiling or mounting any ray-query shader, `KernelRenderHost` checks `device.caps.rayQuery` and native scene-TLAS support. On Browser WebGPU, WebGL2, Dawn, or adapters lacking `EXPERIMENTAL_RAY_QUERY`, GI explicitly falls back to `effectiveMode: 'off'` (direct lighting + ambient/IBL continues rendering normally with zero shader compile errors and no fake HWRT approximation).
+- **Structured diagnostics**: Both `renderer.inspect().gi` and `host.getFeatureDiagnostics().gi` (as well as the `kernel.lumen-hwrt` entry in `featureDiagnostics`) expose:
+  - `requestedMode`: `'off' | 'lumen-hwrt'`
+  - `effectiveMode`: `'off' | 'lumen-hwrt'`
+  - `gather`: `'screen-probe' | 'irradiance-field' | null`
+  - `fallbackReason`: `'disabled-by-config' | 'backend-has-no-ray-query' | 'adapter-lacks-feature' | 'native-tlas-unavailable' | 'feature-init-failed' | null`
+  - `active`: `boolean`
+  - `activePasses`: `readonly string[]` (compiled `kernel.lumen-hwrt.*` passes when active, empty otherwise)
 
 ## Bounded SDF queries and unlit material cards
 
@@ -13331,63 +12359,6 @@ stale candidates, or supply Surface Cache lighting. It scans at most the existin
 1,024-object roster; it is not UE's spatial object grid or a production clipmap.
 The caller must inspect every candidate/refusal before any future lighting resolve.
 
-## Raster-driven probe placement
-
-`render/internal.createRasterProbePlacement` records a perspective-camera
-placement dispatch from borrowed native Standard depth, packed shading normals,
-visible identities, exact row range and the matching View buffer range. The
-caller must qualify the rows as lit Standard surfaces; coverage identity is not
-a generic material eligibility test. No ordinary Renderer profile installs this
-primitive yet.
-
-Each identified probe supplies a base position, cell size and selected-for-update
-flag. One 64-lane group samples a 16-pixel neighborhood, rejects invalid rows and
-out-of-range candidates, then averages individually quantized offsets. The
-viewport is explicit and can occupy a subrectangle of the attachments.
-
-| Buffer | Ownership and result |
-|:--|:--|
-| Accepted offsets | Borrowed read-only state. The primitive never modifies it. The caller initializes or resets identities and offsets. |
-| Candidate offsets | Separate borrowed output. Successful placement replaces the offset relative to the base; absent samples or rejected inputs copy the accepted bytes. |
-| Diagnostics | One 16-byte record per probe retains identity, outcome and sample count. Inspect rejected outcomes before publishing a candidate. This is placement evidence, not field or lighting validity. |
-
-The caller records graph dependencies, submits work, and publishes candidates
-only after its submission transaction succeeds. Discarding recorded work leaves
-accepted state unchanged. Field availability, destination revalidation, new
-probe rays, persistent scene residency and GI gathering remain separate owners.
-Source layouts and the closed diagnostic values are documented alongside
-`RasterProbePlacementInputs`; the actual GPU tests cover raster attachment
-lineage, nonzero View offsets, exact row bounds and fresh-device replay.
-
-## Bounded diffuse GI experiment
-
-`render/internal.createDiffuseGi` explicitly allocates one frozen GI generation;
-ordinary Renderer construction does not install it. It rasterizes real primary
-geometry through shared Standard Surface, seeds analytic/emissive surface lighting,
-optionally applies 0–2 finite feedback iterations, traces world probes through the
-shared mesh SDF, and writes IF and per-pixel cosine-gather outputs. Caller owns
-record/submit/completion and destroys the batch only after its final GPU use.
-
-| Signal | Contract |
-|:--|:--|
-| Surface lighting | Outgoing linear radiance; a hit never multiplies reflectance again. A bounded quadrature of the shared BSDF supplies the transport proxy, including metals. |
-| Gather | Unit-reflectance `D=E/pi`; constant incident radiance remains constant. Visible Standard applies `Rd` once and excludes its analytic direct connection and own emission from D. |
-| IF support | Fixed 2–4 probes per axis; cosine convolution, directional depth moments and strict local SDF segment rejection. Unavailable support falls back to local cosine tracing. Unresolved SDF/card/material data remains incomplete. |
-| Outputs | Raw direct, D, receiver response, beauty and closed status per pixel; surface generation, directional probe distances and status remain inspectable. |
-| Updates | New geometry/material/texture-key/light/view inputs require a new frozen generation. No temporal reuse, incremental scheduler, default-frame allocation or compiler enters the runtime. |
-
-The initial limit is eight closed instances, 8–32 card pixels per side, an
-8–512 square orthographic or perspective view, 16–256 directional samples and four analytic
-lights. `diagnostics.bytes` counts owned buffers and textures, including capture
-and double lighting buffers; borrowed textures and driver/pipeline storage are excluded.
-The scene-derived SDF bias and trace interval are reported. Thin/contact geometry
-and enclosed feedback can remain incomplete and require representation work.
-
-This is an IF foundation with a per-pixel scene-gather diagnostic, not ordinary
-Screen Probe Gather or UE Medium. Screen/HZB reuse, dedicated reflections,
-hardware GI dispatch, persistent Renderer/RenderGraph integration and general
-production content remain open. See [commands and AOV layouts](../../scripts/raytracing/README.md#diffuse-gi).
-
 `render/internal.createGlobalSdfCardLookupRecorder(device, module)` records the
 same `GLOBAL_SDF_CARD_LOOKUP_WGSL` kernels into caller-owned compute passes.
 Call `record(pass, inputs, rayCount, 'selectCandidates')` after query, then
@@ -13407,23 +12378,6 @@ reference helper's `record` returns `RayReferenceError | RhiError` and closes it
 passes on failure. It delegates both stages to this recorder while retaining its
 existing four owned buffers, output bytes and disposal behavior. This seam does
 not connect Cards to ordinary Renderer execution or accept GI transport.
-
-### Runnable diffuse GI scene
-
-The [scene lab](../../scripts/raytracing/README.md#runnable-gi-scene) presents
-direct-only, GI and independent two-bounce PT under one camera, exposure and
-Reinhard/sRGB transform. `createRayDisplay` records the shared display pass over
-raw buffers; its target is a same-size `rgba8unorm` attachment. Coverage has its
-own view and never changes beauty colors. This opt-in snapshot lab rebuilds a
-complete generation for light/material/camera edits; it does not install a
-retained Renderer feature or qualify Sponza, hardware tracing or performance.
-
-Perspective capture accepts `{ camera: RayPathCamera, near, far }`; orthographic
-cards keep their existing projection. Both capture and reconstruction derive
-from one matrix, with per-pixel outgoing direction for perspective shading.
-`field.state.y` reports the actual gather: 1 uses probes, 0 traces locally. A
-successful local fallback is complete only when its own required data is valid;
-failed cache RGB is not mixed in or promoted. This fallback can be expensive.
 
 ### Shadow configuration authority
 

@@ -11,44 +11,60 @@ import {
   inspectNativeSponzaGi,
 } from '../native-sponza-renderer.mjs';
 
-for (const traversal of ['ray-query', 'global-sdf']) {
-  test(`native Screen Probe inspection reads its shared ${traversal} field`, () => {
-    const acceleration = traversal === 'ray-query'
-      ? { blasBuilt: 1, tlasBuilt: 1, bytesBuilt: 48 } : undefined;
-    const actual = inspectNativeSponzaGi({
-      gather: 'screen-probe', state: 'ready', submittedFrames: 23, generation: 7,
-      field: { gather: 'irradiance-field', state: 'ready', traversal, generation: 3, acceleration,
-        traversalFallback: traversal === 'global-sdf' ? 'hardware-ray-query-disabled' : undefined },
-    });
-    assert.equal(actual.state, 'ready');
-    assert.equal(actual.fieldState, 'ready');
-    assert.equal(actual.traversal, traversal);
-    assert.equal(actual.traversalFallback,
-      traversal === 'global-sdf' ? 'hardware-ray-query-disabled' : undefined);
-    assert.deepEqual([actual.generation, actual.fieldGeneration], [7, 3]);
-    assert.equal(actual.fieldAcceleration, acceleration ?? null);
+test('native GI inspection maps active Lumen HWRT diagnostics cleanly', () => {
+  const active = inspectNativeSponzaGi({
+    requestedMode: 'lumen-hwrt',
+    effectiveMode: 'lumen-hwrt',
+    gather: 'screen-probe',
+    fallbackReason: null,
+    active: true,
+    activePasses: ['lumen.hwrt.trace', 'lumen.hwrt.spatial', 'lumen.hwrt.composite'],
   });
-}
+  assert.equal(active.state, 'ready');
+  assert.equal(active.traversal, 'ray-query');
+  assert.equal(active.traversalFallback, null);
+  assert.equal(active.active, true);
+  assert.equal(active.gather, 'screen-probe');
+  assert.equal(active.failed, false);
+});
 
-test('native GI inspection keeps gather state distinct from pending or absent field facts', () => {
-  const pending = inspectNativeSponzaGi({ gather: 'screen-probe', state: 'ready', submittedFrames: 3,
-    field: { gather: 'irradiance-field', state: 'preparing' } });
-  assert.equal(pending.state, 'ready');
-  assert.equal(pending.fieldState, 'preparing');
-  assert.equal(pending.traversal, undefined);
-  const absent = inspectNativeSponzaGi({ gather: 'screen-probe', state: 'ready', submittedFrames: 3 });
-  assert.equal(absent.state, 'ready');
-  assert.equal(absent.fieldState, undefined);
-  assert.equal(absent.traversal, undefined);
-  const field = inspectNativeSponzaGi({ gather: 'irradiance-field', state: 'ready', submittedFrames: 7,
-    traversal: 'global-sdf', traversalFallback: 'hardware-ray-query-disabled' });
-  assert.equal(field.traversal, 'global-sdf');
-  assert.equal(field.fieldState, 'ready');
-  const exact = inspectNativeSponzaGi({ state: 'ready', submittedFrames: 7 });
-  assert.equal(exact.traversal, undefined);
-  assert.equal(exact.state, 'ready');
-  assert.deepEqual(inspectNativeSponzaGi(undefined), { state: 'off', submittedFrames: 0, failed: false,
-    generation: null, fieldGeneration: null, fieldAcceleration: null });
+test('native GI inspection maps honest no-HWRT fallback, failure, and off states', () => {
+  const fallback = inspectNativeSponzaGi({
+    requestedMode: 'lumen-hwrt',
+    effectiveMode: 'off',
+    gather: 'irradiance-field',
+    fallbackReason: 'backend-has-no-ray-query',
+    active: false,
+    activePasses: [],
+  });
+  assert.equal(fallback.state, 'off');
+  assert.equal(fallback.traversal, 'off');
+  assert.equal(fallback.traversalFallback, 'backend-has-no-ray-query');
+  assert.equal(fallback.failed, false);
+
+  const failed = inspectNativeSponzaGi({
+    requestedMode: 'lumen-hwrt',
+    effectiveMode: 'off',
+    gather: 'screen-probe',
+    fallbackReason: 'feature-init-failed',
+    active: false,
+    activePasses: [],
+    error: 'shader compile failed',
+  });
+  assert.equal(failed.state, 'failed');
+  assert.equal(failed.failed, true);
+
+  assert.deepEqual(inspectNativeSponzaGi(undefined), {
+    state: 'off',
+    requestedMode: 'off',
+    effectiveMode: 'off',
+    gather: null,
+    active: false,
+    activePasses: [],
+    failed: false,
+    traversal: 'off',
+    traversalFallback: 'disabled-by-config',
+  });
 });
 
 test('native Sponza builds its World from the Runtime assembly asset owner', () => {

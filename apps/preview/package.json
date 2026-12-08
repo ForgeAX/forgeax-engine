@@ -7,6 +7,10 @@
   "description": "Vite host that mounts an asset-resident Cordis gameplay plugin into createApp. Local smoke host for engine/templates.",
   "scripts": {
     "dev": "vite",
+    "dev:skin-study": "FORGEAX_SHADING_MODEL_STUDIO=1 FORGEAX_SURFACE_PROBE=1 vite --open '/?shadingModel=head-preintegrated&lights=side&distance=portrait'",
+    "dev:eye-study": "FORGEAX_SHADING_MODEL_STUDIO=1 FORGEAX_SURFACE_PROBE=1 vite --open '/?shadingModel=eye-study&lights=side&angle=profile'",
+    "dev:hair-study": "FORGEAX_SHADING_MODEL_STUDIO=1 FORGEAX_SURFACE_PROBE=1 vite --open '/?shadingModel=hair-study&lights=side'",
+    "dev:shading-models": "FORGEAX_SHADING_MODEL_STUDIO=1 FORGEAX_SURFACE_PROBE=1 vite --open '/?shadingModel=clear-coat'",
     "dev:water": "FORGEAX_SURFACE_ONLY=1 FORGEAX_WATER_DEMO=1 vite --open /water.html",
     "test:preview-port": "pnpm build && node scripts/preview-port.integration.mjs",
     "test:catalog-refresh": "pnpm --dir ../.. build:app preview && node scripts/catalog-host-refresh.browser.mjs",

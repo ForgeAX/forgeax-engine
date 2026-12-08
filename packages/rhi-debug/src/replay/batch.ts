@@ -1,5 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from '../errors';
 import type { WorkEntry } from '../frame-model';
 import { handleAccess } from '../protocol/event-semantics';
 import type { TapeIndex, TapeWorkEntry } from '../protocol/tape-index';
@@ -13,6 +13,7 @@ import {
   isCommandClosureEvent,
   isRetainedCreate,
   openDebugGroups,
+  replayPendingUploads,
   replayThroughWork,
 } from './prefix';
 import {
@@ -43,12 +44,10 @@ export function bindingReadRequest(
     (candidate) => candidate.groupIndex === group && candidate.binding === binding,
   );
   if (bound?.resourceId == null)
-    return err(
-      createRhiDebugError('readback-failed', {
-        stage: 'readback',
-        cause: `work ${work.workIndex} binds no readable resource at group ${group} binding ${binding}`,
-      }),
-    );
+    return debugFailure('readback-failed', {
+      stage: 'readback',
+      cause: `work ${work.workIndex} binds no readable resource at group ${group} binding ${binding}`,
+    });
   const base = { resourceId: bound.resourceId, workIndex: work.workIndex };
   if (bound.bufferOffset === null && bound.bufferSize === null && bound.dynamicOffset === null)
     return ok(base);
@@ -112,12 +111,10 @@ export async function readAtWorks(
     if (request.workIndex === undefined) {
       bootstrap.push(slot);
     } else if (host.index.works[request.workIndex] === undefined) {
-      results[slot] = err(
-        createRhiDebugError('replay-position-invalid', {
-          requested: request.workIndex,
-          available: host.index.works.length,
-        }),
-      );
+      results[slot] = debugFailure('replay-position-invalid', {
+        requested: request.workIndex,
+        available: host.index.works.length,
+      });
     } else {
       const slots = byWork.get(request.workIndex) ?? [];
       slots.push(slot);
@@ -320,19 +317,13 @@ async function submitSegment(
   if (!groups.ok) return groups;
   const finished = command.finish();
   if (!finished.ok) return eventFailure(work.eventIndex, begin, 'finish', finished.error);
-  // Queue uploads before the recorded submission precede every command of
-  // this encoder; apply them now and skip them when the stream reaches them.
-  for (let index = work.eventIndex + 1; index < split.submitEventIndex; index++) {
-    const event = context.tape.events[index];
-    if (event?.kind !== 'writeBuffer' && event?.kind !== 'writeTexture') continue;
-    if (earlyWrites.has(index)) continue;
-    const target =
-      event.kind === 'writeBuffer' ? event.handleId : event.destination.textureHandleId;
-    if (context.table.get(target) === undefined) continue;
-    const uploaded = await executeEvent(context, event, index);
-    if (!uploaded.ok) return uploaded;
-    earlyWrites.add(index);
-  }
+  const uploads = await replayPendingUploads(
+    context,
+    work.eventIndex + 1,
+    split.submitEventIndex,
+    earlyWrites,
+  );
+  if (!uploads.ok) return uploads;
   const submitted = context.queue.submit([finished.value]);
   if (!submitted.ok) return eventFailure(work.eventIndex, begin, 'submit', submitted.error);
   await context.queue.onSubmittedWorkDone();
@@ -450,7 +441,5 @@ function viewSource(host: BatchHost, id: string): string | undefined {
 }
 
 function aborted(): Result<never, RhiDebugError> {
-  return err(
-    createRhiDebugError('readback-failed', { stage: 'readback', cause: 'readback was aborted' }),
-  );
+  return debugFailure('readback-failed', { stage: 'readback', cause: 'readback was aborted' });
 }

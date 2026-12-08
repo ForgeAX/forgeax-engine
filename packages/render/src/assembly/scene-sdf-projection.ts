@@ -5,7 +5,7 @@ import {
 import { mat4 } from '@forgeax/engine-math';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { SceneSdfUnavailableError } from '../errors/scene-sdf';
-import type { RenderFeatureSceneSdfDescriptor } from '../features/scene-sdf';
+import type { RenderFeatureSceneSdfDescriptor } from '../features/plan';
 import type { RenderResourceScope } from '../publication/resource-scope';
 import type { SdfMeshInstance } from '../raytracing/sdf-query';
 import type { MaterialSnapshot } from '../render-system-extract';

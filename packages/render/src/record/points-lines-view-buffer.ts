@@ -28,11 +28,10 @@ export function createPointsLinesViewBuffer(device: RhiDevice, scope?: DeviceSco
       const next = 2 ** Math.ceil(Math.log2(slots));
       const size = next * POINTS_LINES_VIEW_SLOT_STRIDE;
       if (!Number.isSafeInteger(size) || size > device.limits.maxBufferSize)
-        throw new RhiError({
-          code: 'rhi-not-available',
-          expected: 'capacity for all submitted Points/Lines parameters',
-          hint: 'reduce visible point/line work or use a device with a larger buffer limit',
-        });
+        throw RhiError.unavailable(
+          'capacity for all submitted Points/Lines parameters',
+          'reduce visible point/line work or use a device with a larger buffer limit',
+        );
       const result = device.createBuffer({
         label: 'points-lines-view-ubo',
         size,

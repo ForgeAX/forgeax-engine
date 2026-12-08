@@ -4,21 +4,9 @@ import {
   type RenderGraphBuilder,
   RenderGraphError,
 } from '@forgeax/engine-render-graph';
-import {
-  type BindGroup,
-  type BindGroupEntry,
-  type BindGroupLayout,
-  type BindGroupLayoutEntry,
-  type Buffer,
-  type RenderPipeline,
-  type RhiDevice,
-  RhiError,
-  type Sampler,
-  type ShaderModule,
-  type TextureView,
-} from '@forgeax/engine-rhi';
+import { RhiError } from '@forgeax/engine-rhi';
 import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '@forgeax/engine-shader';
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { err, type Result } from '@forgeax/engine-types';
 import type { DeviceScope } from '../../device/device-scope';
 import { postProcessShaderModuleLabel } from '../../fullscreen-post-process-pass';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from '../../gpu-usage';
@@ -36,62 +24,20 @@ import { markPipelinePreparationPending } from '../../render-system-presentation
 import { recordContext } from '../../world/view-record-context';
 import type { StandardLutGraphProjection } from './lut-gpu';
 import { createStandardOutputV2ParameterWriter, type GradeParameters } from './native-params';
+import {
+  getOrCreateOutputProgram,
+  OutputSourceBinding,
+  programsForScope,
+  type StandardOutputProgram,
+} from './program-cache';
 import { ensureStandardOutputParameters } from './resources';
 
-interface NativeOutputProgram {
-  readonly device: RhiDevice;
-  readonly factory: object;
-  readonly createModule: unknown;
-  readonly module: ShaderModule;
-  readonly source: string;
-  readonly fragment: string;
-  readonly format: string;
-  readonly lutLayout: BindGroupLayout | undefined;
-  readonly layout: BindGroupLayout;
-  readonly sampler: Sampler;
-  readonly pipeline: RenderPipeline;
-}
-
-interface NativeOutputBindings {
-  readonly program: NativeOutputProgram;
-  readonly input: TextureView;
-  readonly parameters: Buffer;
-  readonly exposure: Buffer;
-  readonly secondary: TextureView | undefined;
-  readonly group: BindGroup;
-}
-
-function nativeOutputBindingsChanged(
-  retained: NativeOutputBindings | undefined,
-  program: NativeOutputProgram,
-  input: TextureView,
-  parameters: Buffer,
-  exposure: Buffer,
-  secondary: TextureView | undefined,
-): boolean {
-  return (
-    retained?.program !== program ||
-    retained.input !== input ||
-    retained.parameters !== parameters ||
-    retained.exposure !== exposure ||
-    retained.secondary !== secondary
-  );
-}
-
-const programsByScope = new WeakMap<DeviceScope, NativeOutputProgram[]>();
-function programsFor(scope: DeviceScope): NativeOutputProgram[] {
-  let programs = programsByScope.get(scope);
-  if (programs === undefined) {
-    programs = [];
-    programsByScope.set(scope, programs);
-    const owned = programs;
-    scope._adopt('post-effect', owned, () => {
-      programsByScope.delete(scope);
-      owned.length = 0;
-    });
-  }
-  return programs;
-}
+const OUTPUT_INPUT = {
+  auxiliary: 4,
+  parameterBytes: STANDARD_OUTPUT_V2_PARAMS_LAYOUT.byteSize,
+} as const;
+const GRADE_INPUT = { ...OUTPUT_INPUT, exposureBytes: 16 } as const;
+const programsByScope = new WeakMap<DeviceScope, StandardOutputProgram[]>();
 
 /** The one physical stage being declared, not a secondary shader assembly language. */
 export type NativeOutputStage =
@@ -163,7 +109,7 @@ export function addNativeOutputPass(
   parameters: GraphBuffer,
   stage: NativeOutputStage,
 ): Result<void, RenderGraphError> {
-  const grade = stage.kind === 'grade';
+  const inputs = stage.kind === 'grade' ? GRADE_INPUT : OUTPUT_INPUT;
   const bloom = stage.kind === 'grade' ? stage.bloom : undefined;
   const smaaWeights = stage.kind === 'encode' ? stage.smaaWeights : undefined;
   const secondary = bloom ?? smaaWeights;
@@ -194,7 +140,7 @@ export function addNativeOutputPass(
     ...(lut === undefined ? [] : [{ resource: lut.view, usage: 'sampled-read' as const }]),
     { resource: output.view, usage: 'color-attachment' },
   ];
-  const localPrograms: NativeOutputProgram[] = [];
+  const localPrograms: StandardOutputProgram[] = [];
   const prepareModule = (context: _InternalRenderPipelineContext) => {
     const { runtime } = context;
     const factory = runtime.immediateShaderModuleFactory ?? runtime.shaderModuleFactory;
@@ -216,67 +162,6 @@ export function addNativeOutputPass(
     }
     return { factory, entry, module: module.value };
   };
-  const createProgram = (
-    device: RhiDevice,
-    prepared: NonNullable<ReturnType<typeof prepareModule>>,
-    lutLayout: BindGroupLayout | undefined,
-  ): NativeOutputProgram => {
-    const { factory, entry, module } = prepared;
-    const entries: BindGroupLayoutEntry[] = [
-      { binding: 0, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
-      { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
-      {
-        binding: 2,
-        visibility: 2,
-        buffer: { type: 'uniform', minBindingSize: STANDARD_OUTPUT_V2_PARAMS_LAYOUT.byteSize },
-      },
-    ];
-    if (grade)
-      entries.push({
-        binding: 3,
-        visibility: 2,
-        buffer: { type: 'uniform', minBindingSize: 16 },
-      });
-    if (secondary !== undefined)
-      entries.push({
-        binding: 4,
-        visibility: 2,
-        texture: { sampleType: 'float', viewDimension: '2d' },
-      });
-    const layout = device.createBindGroupLayout({ entries }).unwrap();
-    const pipelineLayout = device
-      .createPipelineLayout({
-        bindGroupLayouts: lutLayout === undefined ? [layout] : [layout, lutLayout],
-      })
-      .unwrap();
-    const sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' }).unwrap();
-    const pipeline = device
-      .createRenderPipeline({
-        label: name,
-        layout: pipelineLayout,
-        vertex: { module, entryPoint: 'vs_main', buffers: [] },
-        fragment: {
-          module,
-          entryPoint: fragment,
-          targets: [{ format: output.format as GPUTextureFormat }],
-        },
-        primitive: { topology: 'triangle-list' },
-      })
-      .unwrap();
-    return {
-      device,
-      factory,
-      createModule: factory.createShaderModule,
-      module,
-      source: entry.source,
-      fragment,
-      format: output.format,
-      lutLayout,
-      layout,
-      sampler,
-      pipeline,
-    };
-  };
   registerScenePipelinePreparation(
     graph,
     (context) => {
@@ -286,8 +171,8 @@ export function addNativeOutputPass(
     'utility',
   );
   // Resolver identities may change after resize or history rotation; reuse the comparison scratch.
-  let retained: NativeOutputBindings | undefined;
-  const added = graph.addRasterPass(name, {
+  let sourceBinding: OutputSourceBinding | undefined;
+  return graph.addRasterPass(name, {
     accesses,
     colorAttachments: [
       {
@@ -302,69 +187,41 @@ export function addNativeOutputPass(
       const device = runtime.device;
       const prepared = prepareModule(frame as _InternalRenderPipelineContext);
       if (prepared === undefined)
-        throw new RhiError({
-          code: 'rhi-not-available',
-          expected: 'native output module preparation completes before encoding',
-          hint: 'retry the complete physical frame after preparation',
-        });
+        throw RhiError.unavailable(
+          'native output module preparation completes before encoding',
+          'retry the complete physical frame after preparation',
+        );
       const { factory, entry, module } = prepared;
       const binding = lut?.bind(frame);
       const scope = recordContext(runtime).deviceScope;
-      const programs =
-        scope === undefined ? localPrograms : scope.isAlive() ? programsFor(scope) : undefined;
-      let program = programs?.find(
-        (cached) =>
-          cached.device === device &&
-          cached.factory === factory &&
-          cached.createModule === factory.createShaderModule &&
-          cached.module === module &&
-          cached.source === entry.source &&
-          cached.fragment === fragment &&
-          cached.format === output.format &&
-          cached.lutLayout === binding?.bindGroupLayout,
-      );
-      if (program === undefined) {
-        program = createProgram(device, prepared, binding?.bindGroupLayout);
-        if (programs !== undefined && (scope === undefined || scope.isAlive())) {
-          if (programs.length === 16) programs.shift();
-          programs.push(program);
-        }
-      }
+      const program = getOrCreateOutputProgram({
+        programs: programsForScope(programsByScope, scope, localPrograms),
+        scope,
+        capacity: 16,
+        device,
+        factory,
+        module,
+        source: entry.source,
+        variant: fragment,
+        label: name,
+        inputs,
+        auxiliary: secondary !== undefined,
+        target: output,
+        vertex: 'vs_main',
+        fragment,
+        stageLayout: binding?.bindGroupLayout,
+      });
       const source = resources.textureView(input.view).unwrap();
       const buffer = resources.buffer(parameters).unwrap();
-      const candidate = exposure === undefined ? buffer : resources.buffer(exposure).unwrap();
+      const candidate = exposure === undefined ? undefined : resources.buffer(exposure).unwrap();
       const auxiliaryView =
         secondary === undefined ? undefined : resources.textureView(secondary.view).unwrap();
-      if (
-        retained === undefined ||
-        nativeOutputBindingsChanged(retained, program, source, buffer, candidate, auxiliaryView)
-      ) {
-        const entries: BindGroupEntry[] = [
-          { binding: 0, resource: { kind: 'textureView', value: source } },
-          { binding: 1, resource: { kind: 'sampler', value: program.sampler } },
-          { binding: 2, resource: { kind: 'buffer', value: { buffer } } },
-        ];
-        if (grade)
-          entries.push({
-            binding: 3,
-            resource: { kind: 'buffer', value: { buffer: candidate, size: 16 } },
-          });
-        if (auxiliaryView !== undefined)
-          entries.push({ binding: 4, resource: { kind: 'textureView', value: auxiliaryView } });
-        retained = {
-          program,
-          input: source,
-          parameters: buffer,
-          exposure: candidate,
-          secondary: auxiliaryView,
-          group: device.createBindGroup({ layout: program.layout, entries }).unwrap(),
-        };
-      }
+      sourceBinding ??= new OutputSourceBinding();
+      const group = sourceBinding.bind(program, source, buffer, auxiliaryView, candidate);
       pass.setPipeline(program.pipeline);
-      pass.setBindGroup(0, retained.group);
+      pass.setBindGroup(0, group);
       if (binding !== undefined) pass.setBindGroup(1, binding.bindGroup);
       pass.draw(3, 1, 0, 0);
     },
   });
-  return added.ok ? ok(undefined) : added;
 }

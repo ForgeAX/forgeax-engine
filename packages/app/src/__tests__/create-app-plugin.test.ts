@@ -36,8 +36,8 @@ import type { Renderer } from '@forgeax/engine-render';
 import { scenePlugin } from '@forgeax/engine-scene';
 import { statePlugin } from '@forgeax/engine-state';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { createApp } from '../create-app';
-import { inputPlugin } from '../plugin-factories';
+import { createAppFromAssemble as createApp } from '../app-assembly';
+import { inputPlugin } from '../input-plugin';
 
 function makeRendererStub(): Renderer {
   const ready: Promise<{ ok: true; value: undefined }> = Promise.resolve({

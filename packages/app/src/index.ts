@@ -10,13 +10,22 @@ export {
   projectEngineStartup,
 } from './configuration-host';
 export { createEngineConfigurationStore } from './configuration-store';
-export { renderStartupCover, STARTUP_COVER_STYLES } from './startup-cover';
+export {
+  renderStartupCover,
+  STARTUP_COVER_STYLES,
+} from './startup-cover';
 export type {
   PackDraftField,
   PackDraftReply,
   PackDraftRequest,
   PackDraftSnapshot,
 } from './workspace';
+export type {
+  ScenePreviewLightingSettings,
+  ScenePreviewLightingState,
+  ScenePreviewLightingUpdate,
+  ScenePreviewLightingVector,
+} from './workspace-scene-preview';
 // App owns frame progress; callers supply native host facts.
 // Browser construction is the explicit @forgeax/engine/app/browser entry.
 
@@ -61,6 +70,7 @@ export {
   resolveLoadProgressLabels,
   subscribeLoadProgress,
 } from '@forgeax/engine-types';
+export { createAppFromAssemble as createApp } from './app-assembly';
 export type {
   AssetDecoderContributionRef,
   AssetRuntimeAssembly,
@@ -87,7 +97,6 @@ export {
   subscribeBrowserFrameSubmitted,
 } from './browser-frame-signal';
 export { canvasAspectPlugin } from './canvas-policy';
-export { createApp } from './create-app';
 export type {
   AppDetailCanvasDetached,
   AppDetailEmpty,
@@ -160,24 +169,9 @@ export {
   validateExecutionBootstrapData,
 } from './execution';
 export { ensureFallbackCamera } from './fallback-camera';
-export type {
-  GameActionArgsSchema,
-  GameActionDef,
-  GameHost,
-  GameProjectionRegistrar,
-  GameProjectionValue,
-  GameReadDef,
-} from './game-context';
-export { gameHostPlugin } from './game-context';
-export {
-  createBrowserGameSaves,
-  createGameSaves,
-  createRecordGameSaves,
-  type GameSave,
-  type GameSaveFailure,
-  type GameSaveStorage,
-  type GameSaves,
-} from './game-saves';
+export * from './game-context';
+export * from './game-saves';
+export { inputPlugin } from './input-plugin';
 export {
   type Level,
   LevelError,
@@ -190,7 +184,6 @@ export {
   type LevelVisualExchange,
 } from './levels/level-service';
 export { type AppObservation, createAppObservation } from './observation';
-export { inputPlugin } from './plugin-factories';
 export type {
   PointShadowCapability,
   PointShadowCapabilityRequirement,
@@ -294,6 +287,15 @@ export {
   type RhiCapture,
   type RhiTapeArtifactRef,
 } from './internal/rhi-capture';
+export {
+  type CreateKernelAppOptions,
+  createKernelApp,
+  KERNEL_RENDER_HOST_PLUGIN_ID,
+  type KernelApp,
+  type KernelAppRenderOptions,
+  type KernelRenderHostPluginOptions,
+  kernelRenderHostPlugin,
+} from './kernel-render-plugin';
 export type { GamePluginResolver } from './load-game';
 export { loadGame } from './load-game';
 export type {
@@ -304,12 +306,7 @@ export type {
   LoadGameErrorDetail,
   LoadGameErrorDetailFor,
 } from './load-game-errors';
-export {
-  type AuthoredRuntimePack,
-  assembleRuntimePacks,
-  type RuntimePackAssembly,
-  type RuntimePackOptions,
-} from './runtime-packs.js';
+export * from './runtime-packs.js';
 export type { StreamingScenePlacement, StreamingSceneSource } from './streaming/streaming-scene';
 export {
   type StreamingBounds,
@@ -339,19 +336,8 @@ export {
   type ToolPreviewRunResult,
   toolPreviewSubjectDrawn,
 } from './tool-preview/bootstrap';
-export {
-  fitToolPreviewCameraToAabb,
-  type ToolPreviewCameraFrame,
-} from './tool-preview/framing';
-export {
-  createToolPreviewRecipe,
-  type ToolPreviewAction,
-  type ToolPreviewPresentation,
-  type ToolPreviewRecipe,
-  type ToolPreviewRecipeOptions,
-  type ToolPreviewTrace,
-  type ToolPreviewTraceEvent,
-} from './tool-preview/recipe';
+export * from './tool-preview/framing';
+export * from './tool-preview/recipe';
 export type {
   App,
   AppAssembleArgs,
@@ -367,11 +353,7 @@ export type {
   SceneAdmission,
 } from './types';
 export { APP_PHASE_CATALOG } from './types';
-export {
-  type EngineWorkspaceBrowserOptions,
-  engineWorkspaceBrowserPlugin,
-  engineWorkspaceInputPlugin,
-} from './workspace-browser';
+export * from './workspace-browser';
 export type { WorkspaceCloudMaterialInspection } from './workspace-cloud-material';
 export type {
   EngineWorkspaceAssistanceIntent,
@@ -379,19 +361,6 @@ export type {
   EngineWorkspaceAssistanceSnapshot,
   WorkspaceDisplayPick,
 } from './workspace-editor-assistance';
-export type {
-  MaterialPreviewControl,
-  MaterialPreviewMesh,
-  MaterialPreviewState,
-} from './workspace-material-preview';
-export {
-  createWorkspaceMaterialPreview,
-  workspaceMaterialPreviewPlugin,
-} from './workspace-material-preview';
-export {
-  createEngineWorkspaceTools,
-  ENGINE_WORKSPACE_STATE_TOPIC,
-  ENGINE_WORKSPACE_TOOL_SOURCE,
-  snapshotEngineWorkspace,
-} from './workspace-tools';
+export * from './workspace-material-preview';
+export * from './workspace-tools';
 export { isLoadGameError, LOAD_GAME_ERROR_HINTS, LOAD_GAME_EXPECTED, LoadGameError };

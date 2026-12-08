@@ -1,12 +1,26 @@
 import { cloudHistoryExtent } from '../cloud/reconstruction/history';
 import { type Antialias, isTemporalAntialias } from '../components/camera';
+import type { DeviceScope, ResourceRef } from '../device/device-scope';
 import { ssrColorExtent } from '../ssr/scene-color-input';
-import { TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL } from '../tsr/layout';
-import { createTemporalCoverage } from './coverage';
+import {
+  TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL,
+  TSR_DILATED_HISTORY_BYTES_PER_PIXEL,
+} from '../tsr/layout';
+import {
+  TSR_RESURRECTION_GUIDE_BYTES,
+  TSR_RESURRECTION_OUTPUT_BYTES,
+  TSR_RESURRECTION_SLOTS,
+} from '../tsr/resurrection';
+import { createTemporalCoverage, type TemporalCoverage } from './coverage';
 import type { TemporalGpuState } from './gpu';
-import type { TemporalHistory } from './history';
 import type { TemporalAttemptState } from './taa-history-store';
 import type { TemporalView } from './view';
+
+export type TemporalInspectionStatus =
+  | 'authored-off'
+  | 'available'
+  | 'capability-unavailable'
+  | 'temporal-degraded';
 
 export interface TemporalResourceInspection {
   readonly active: number;
@@ -33,7 +47,7 @@ export interface TemporalInspection {
   readonly resources: TemporalResourceInspection;
   readonly tsr?: {
     readonly historyScale: 1;
-    readonly layout: 'rgba8-guide-fp16-moire-separate-support';
+    readonly layout: 'fp16-guide-fp16-moire-separate-support';
     readonly analysisCapacity: { readonly width: number; readonly height: number };
     readonly committedInput: { readonly width: number; readonly height: number };
     readonly analysisValid: boolean;
@@ -49,12 +63,21 @@ function gpuBytes(state: TemporalGpuState | undefined): number {
       : state.tsr === undefined
         ? createTemporalCoverage(state.width, state.height).bytes
         : 40 * state.width * state.height +
-          TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL * state.tsr.width * state.tsr.height;
+          (TSR_ANALYSIS_HISTORY_BYTES_PER_PIXEL +
+            (state.tsr.dilated !== undefined ? TSR_DILATED_HISTORY_BYTES_PER_PIXEL : 0)) *
+            state.tsr.width *
+            state.tsr.height +
+          TSR_RESURRECTION_SLOTS *
+            (TSR_RESURRECTION_GUIDE_BYTES * state.tsr.width * state.tsr.height +
+              TSR_RESURRECTION_OUTPUT_BYTES * state.width * state.height);
   const extent = cloudHistoryExtent(state.width, state.height);
-  // Two half-resolution slots, each with far/near transport and RGBA32F meter depth.
+  // Two half-resolution slots, each with far/near transport and depth.
   const transportBytes = state.cloudHistoryFormat === 'rgba32float' ? 16 : 8;
   const cloudBytes = state.cloudHistoryEnabled
-    ? extent.width * extent.height * 2 * (2 * transportBytes + 16)
+    ? extent.width *
+      extent.height *
+      2 *
+      (2 * transportBytes + (state.cloudHistoryDepthFormat === 'rgba16float' ? 8 : 16))
     : 0;
   return taaBytes + cloudBytes;
 }
@@ -71,7 +94,7 @@ function inspectTsr(
   return {
     tsr: Object.freeze({
       historyScale: 1 as const,
-      layout: 'rgba8-guide-fp16-moire-separate-support' as const,
+      layout: 'fp16-guide-fp16-moire-separate-support' as const,
       analysisCapacity: Object.freeze({ width: active.tsr.width, height: active.tsr.height }),
       committedInput: Object.freeze({
         width: active.tsr.inputWidth,
@@ -153,4 +176,99 @@ export function inspectTemporal(
       retiringBytes,
     }),
   });
+}
+
+type TemporalProducer = 'rigid' | 'instance' | 'skin' | 'morph' | 'transparent' | 'vfx';
+type TemporalProducerState = Partial<Record<TemporalProducer, string>>;
+
+interface TemporalHistorySnapshot {
+  readonly historyValid: boolean;
+  readonly frameIndex: number;
+  readonly previous: TemporalProducerState;
+  readonly coverage: TemporalCoverage;
+  readonly resetReason: string | undefined;
+}
+
+export class TemporalHistory {
+  readonly childScope: DeviceScope | undefined;
+  readonly coverage: TemporalCoverage;
+  readonly historyCount: number;
+  readonly historyBytes: number;
+  private readonly resources: readonly ResourceRef<object>[];
+  private current: TemporalProducerState = {};
+  private pending: TemporalProducerState | undefined;
+  private valid = false;
+  private index = 0;
+  private resetReason: string | undefined;
+
+  constructor(
+    scope: DeviceScope,
+    options: {
+      readonly width: number;
+      readonly height: number;
+      readonly mode: 'off' | 'taa' | 'tsr';
+    },
+  ) {
+    const taa = options.mode !== 'off';
+    this.coverage = taa
+      ? createTemporalCoverage(options.width, options.height, options.mode === 'taa')
+      : Object.freeze({
+          width: options.width,
+          height: options.height,
+          bytes: 0,
+          fullScreen: true as const,
+        });
+    this.historyCount = options.mode === 'taa' ? 8 : taa ? 6 : 0;
+    this.historyBytes = this.coverage.bytes;
+    if (!taa) {
+      this.resources = [];
+      return;
+    }
+    const child = scope.createChild(`${scope.owner}:temporal-history`);
+    this.childScope = child;
+    const families = [
+      'color',
+      'temporal',
+      'stability',
+      ...(options.mode === 'taa' ? ['flicker'] : []),
+    ];
+    this.resources = Object.freeze(
+      families.flatMap((name) =>
+        ['a', 'b'].map((side) => child.ref('texture', Object.freeze({ slot: `${name}-${side}` }))),
+      ),
+    );
+  }
+
+  stage(view: TemporalView, producers: TemporalProducerState): void {
+    if (view.mode === 'off' || this.historyCount === 0) return;
+    this.pending = { ...producers };
+    this.resetReason = undefined;
+  }
+
+  commit(): void {
+    if (this.pending === undefined) return;
+    this.current = Object.freeze({ ...this.pending });
+    this.pending = undefined;
+    this.valid = true;
+    this.index += 1;
+  }
+
+  abort(reason: string = 'submit-failure'): void {
+    this.pending = undefined;
+    this.resetReason = reason;
+  }
+
+  snapshot(): TemporalHistorySnapshot {
+    return Object.freeze({
+      historyValid: this.valid,
+      frameIndex: this.index,
+      previous: Object.freeze({ ...this.current }),
+      coverage: this.coverage,
+      resetReason: this.resetReason,
+    });
+  }
+
+  get resourceRefs(): readonly ResourceRef<object>[] {
+    return this.resources;
+  }
 }

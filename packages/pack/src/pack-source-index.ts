@@ -21,19 +21,24 @@ export interface PackSourceIndexRow {
   readonly diagnostic?: { code: string; hint: string };
 }
 
+type PackSourceVisitor = (sourcePath: string, source: string, declaration?: ParsedPackJson) => void;
+
 /** Bounded source listing with an optional static reader of the same captured bytes. */
 export async function listPackSources(
   projectRoot: string,
   limit = 200,
   assetRoots?: readonly string[],
-  visit?: (sourcePath: string, source: string, declaration?: ParsedPackJson) => void,
+  visit?: PackSourceVisitor,
 ): Promise<{
   sources: readonly PackSourceIndexRow[];
   hasMore: boolean;
 }> {
-  if (!Number.isInteger(limit) || limit < 1 || limit > 200)
-    throw new RangeError('Pack source limit must be 1..200');
-  const root = await realpath(projectRoot);
+  const sources: PackSourceIndexRow[] = [];
+  const hasMore = await readPackSources(projectRoot, limit, assetRoots, visit, sources);
+  return { sources, hasMore };
+}
+
+async function packSourceDirectories(root: string, assetRoots: readonly string[] | undefined) {
   const directories: string[] = [];
   for (const directory of assetRoots ?? ['']) {
     const path = resolve(root, directory);
@@ -46,48 +51,51 @@ export async function listPackSources(
     });
     if (entry?.isDirectory() && (await realpath(path)) === path) directories.push(path);
   }
+  return directories;
+}
+
+async function readPackSources(
+  projectRoot: string,
+  limit: number,
+  assetRoots: readonly string[] | undefined,
+  visit: PackSourceVisitor | undefined,
+  sources?: PackSourceIndexRow[],
+): Promise<boolean> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200)
+    throw new RangeError('Pack source limit must be 1..200');
+  const root = await realpath(projectRoot);
+  const directories = await packSourceDirectories(root, assetRoots);
   const { paths, hasMore } = await enumeratePackSourcePaths(directories, { sourceLimit: limit });
-  const selected = paths.slice(0, limit);
-  const sources: PackSourceIndexRow[] = [];
-  for (const path of selected) {
+  for (const path of paths.slice(0, limit)) {
     const canonical = await realpath(path).catch(() => undefined);
     const sourcePath = relative(root, path).split(sep).join('/');
     const format = path.endsWith('.pack.ts') ? 'pack.ts' : 'pack.json';
-    if (!canonical || canonical !== path) {
-      sources.push({
+    let revision: string | undefined;
+    const report = (code: string, hint: string) =>
+      sources?.push({
         sourcePath,
+        ...(revision === undefined ? {} : { revision }),
         format,
         outputs: [],
-        diagnostic: { code: 'pack-source-changed', hint: 'Source changed during enumeration.' },
+        diagnostic: { code, hint },
       });
+    if (!canonical || canonical !== path) {
+      report('pack-source-changed', 'Source changed during enumeration.');
       continue;
     }
     const bytes = await readFile(path).catch(() => undefined);
     if (!bytes || bytes.byteLength > 1024 * 1024) {
-      sources.push({
-        sourcePath,
-        format,
-        outputs: [],
-        diagnostic: {
-          code: 'pack-source-unreadable',
-          hint: 'Source cannot be read within the 1 MiB limit.',
-        },
-      });
+      report('pack-source-unreadable', 'Source cannot be read within the 1 MiB limit.');
       continue;
     }
-    const revision = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+    if (sources !== undefined)
+      revision = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
     if (format === 'pack.ts') {
       visit?.(sourcePath, bytes.toString('utf8'));
-      sources.push({
-        sourcePath,
-        revision,
-        format,
-        outputs: [],
-        diagnostic: {
-          code: 'pack-source-unmaterialized',
-          hint: 'Scriptable Pack metadata is resolved by an explicit Pack inspect.',
-        },
-      });
+      report(
+        'pack-source-unmaterialized',
+        'Scriptable Pack metadata is resolved by an explicit Pack inspect.',
+      );
       continue;
     }
     const source = bytes.toString('utf8');
@@ -95,30 +103,18 @@ export async function listPackSources(
     try {
       document = JSON.parse(source);
     } catch {
-      sources.push({
-        sourcePath,
-        revision,
-        format,
-        outputs: [],
-        diagnostic: { code: 'pack-malformed-pack', hint: 'Pack source is not valid JSON.' },
-      });
+      report('pack-malformed-pack', 'Pack source is not valid JSON.');
       continue;
     }
     const parsed = parsePackSourceJson(document);
-    if (parsed.ok) {
-      visit?.(sourcePath, source, parsed.value);
-      sources.push(sourceIndexRow(sourcePath, revision, parsed.value));
-    } else {
-      sources.push({
-        sourcePath,
-        revision,
-        format,
-        outputs: [],
-        diagnostic: { code: parsed.error.code, hint: parsed.error.hint },
-      });
+    if (!parsed.ok) {
+      report(parsed.error.code, parsed.error.hint);
+      continue;
     }
+    visit?.(sourcePath, source, parsed.value);
+    if (revision !== undefined) sources?.push(sourceIndexRow(sourcePath, revision, parsed.value));
   }
-  return { sources, hasMore };
+  return hasMore;
 }
 
 function sourceIndexRow(
@@ -160,7 +156,7 @@ export async function readPackAuthoringParent(
       subject: PackParameterInheritanceSubject;
     }
   >();
-  const inventory = await listPackSources(
+  const hasMore = await readPackSources(
     root,
     200,
     sourceRoots,
@@ -184,7 +180,7 @@ export async function readPackAuthoringParent(
       sources.set(key, { sourcePath, source, subject });
     },
   );
-  if (inventory.hasMore)
+  if (hasMore)
     throw packSourceFailure(
       parent,
       'static parent inventory is incomplete; use the existing instance authoring entry',

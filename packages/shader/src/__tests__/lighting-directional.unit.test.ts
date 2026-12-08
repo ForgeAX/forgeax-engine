@@ -110,13 +110,16 @@ describe('direct-lighting roughness floor (Unreal View.MinRoughness)', () => {
   });
 
   it('applies to every direct-light evaluator and not to the ray BSDF or environment', () => {
-    expect(source).toContain('standardOpaqueSpecularEnergy(directAlpha,');
+    expect(source).toContain('standardOpaqueSpecularWithDv(directAlpha,');
     for (const shader of [source, punctual]) {
-      expect(shader).toContain('directLightingAlpha(alphaSq)');
-      expect(shader).toMatch(/standardOpaqueSpecular(Energy|FromView)\(directAlpha,/);
+      expect(shader).toMatch(/directLightingAlpha\((?:surface\.)?alphaSq\)/);
+      expect(shader).toMatch(/standardOpaqueSpecular(WithDv|FromView)\(directAlpha,/);
       expect(shader).not.toContain('standardOpaqueBrdf(baseColor, metallic, alphaSq,');
     }
-    expect(punctual.match(/directLightingAlpha\(alphaSq\)/g)).toHaveLength(2);
+    // One BRDF body plus the extended-source widening (punctualSpecularSource);
+    // the directional slot reuses the body with a point source.
+    expect(punctual.match(/directLightingAlpha\((?:surface\.)?alphaSq\)/g)).toHaveLength(2);
+    expect(punctual).toContain('return evalPunctualBodyLobes(l, PunctualSpecularSource(l, 1.0),');
     expect(rectArea).toContain('ltcUv(n, v, sqrt(directAlpha))');
     expect(rayBsdf).not.toContain('directLightingAlpha');
   });

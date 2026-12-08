@@ -36,6 +36,17 @@ it('retains the same IEEE maximum with a portable exact decimal, including unary
   expect(maximum.toString()).toBe('340282346638528859811704183484516925440');
 });
 
+it('recognizes the finite maximum at every decimal point position', () => {
+  const digits = '34028235';
+  for (let split = 0; split <= digits.length; split++) {
+    const mantissa = `${digits.slice(0, split)}.${digits.slice(split)}`;
+    const literal = `${mantissa}e${39 - split}f`;
+    expect(canonicalizePortableWgsl(`let maximum = ${literal};`)).toBe(
+      `let maximum = ${EXACT_F32_MAX};`,
+    );
+  }
+});
+
 it('does not admit the overflow midpoint, alter non-f32 families, comments or identifiers', () => {
   const source = `let boundary=3.40282356779733661637539395458142568448e38f;
 let above=3.4028236e38f;let lower=3.402823466e38f;let abstract=3.4028235e38;

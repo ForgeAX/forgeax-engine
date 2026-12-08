@@ -6,12 +6,7 @@ import {
   samePrimitiveReflection,
 } from '../reflection/primitive-bindings';
 import { publishReadonlyMap } from './shadow-projection-publication';
-
-export interface RetainedRasterInputPreparation {
-  isCurrent(): boolean;
-  publish(): Result<void, RhiError>;
-  release(): void;
-}
+import { bindingPublication, type GpuViewInputPreparation } from './view-input-bindings.js';
 
 interface RetainedPassInputs {
   readonly identities: readonly unknown[];
@@ -25,11 +20,10 @@ interface RetainedPassState {
 }
 
 function stalePreparation(): RhiError {
-  return new RhiError({
-    code: 'rhi-descriptor-invalid',
-    expected: 'unchanged retained raster facts and their input preparation',
-    hint: 'release this private retained projection and prepare at an idle recording boundary',
-  });
+  return RhiError.invalidDescriptor(
+    'unchanged retained raster facts and their input preparation',
+    'release this private retained projection and prepare at an idle recording boundary',
+  );
 }
 
 type MaterialOwner = {
@@ -331,7 +325,7 @@ export class RetainedPassEncode {
  */
 export class RetainedRasterEncodes {
   #passes = new Map<object, RetainedPassState>();
-  #preparingInputs: RetainedRasterInputPreparation | undefined;
+  #preparingInputs: GpuViewInputPreparation | undefined;
   #frame = 0;
 
   /** Capture in the caller's idle Production boundary; preserves unchanged ordinary replays. */
@@ -340,74 +334,39 @@ export class RetainedRasterEncodes {
     replaceBundle: (bundle: RenderBundle) => RenderBundle | undefined,
     current: () => boolean,
     replacePass: (values: readonly unknown[]) => readonly unknown[] = (values) => values,
-  ): Result<RetainedRasterInputPreparation, RhiError> {
+  ): Result<GpuViewInputPreparation, RhiError> {
     if (this.#preparingInputs !== undefined) return err(stalePreparation());
-    let before: Map<object, RetainedPassState> | undefined = new Map(this.#passes);
-    let next: Map<object, RetainedPassState> | undefined = new Map();
-    let owner: RetainedRasterEncodes | undefined = this;
-    let observe: (() => boolean) | undefined = current;
-    let mapPass: typeof replacePass | undefined = replacePass;
-    let mapBundle: ((bundle: RenderBundle) => RenderBundle | undefined) | undefined = replaceBundle;
+    const before = new Map(this.#passes);
+    const next = new Map<object, RetainedPassState>();
     let ready = false;
-    let closed = false;
-    let observing = false;
-    const live = () => {
-      const active = owner;
-      if (closed || active === undefined || active.#preparingInputs !== api || observe?.() !== true)
-        return false;
-      return (
-        !closed &&
-        active.#preparingInputs === api &&
-        before !== undefined &&
-        samePasses(active.#passes, before)
-      );
-    };
+    const live = () =>
+      this.#preparingInputs === api &&
+      current() &&
+      this.#preparingInputs === api &&
+      samePasses(this.#passes, before);
     const check = () => {
       if (!live()) throw stalePreparation();
     };
-    const release = () => {
-      closed = true;
-      ready = false;
-      before = undefined;
-      next = undefined;
-      observe = undefined;
-      mapPass = undefined;
-      mapBundle = undefined;
-      if (owner !== undefined && owner.#preparingInputs === api) owner.#preparingInputs = undefined;
-      owner = undefined;
-    };
-    const api: RetainedRasterInputPreparation = Object.freeze({
-      isCurrent: () => {
-        if (observing) return false;
-        observing = true;
-        try {
-          return ready && live();
-        } finally {
-          observing = false;
-        }
-      },
-      publish: () => {
-        if (observing) return err(stalePreparation());
-        observing = true;
-        try {
-          if (!ready || !live() || next === undefined || owner === undefined)
-            return err(stalePreparation());
-          const active = owner;
-          // Unchanged frames may have refreshed the age of a retained pass.
+    const api: GpuViewInputPreparation = bindingPublication(
+      {
+        isCurrent: () => ready && live(),
+        publish: () => {
+          if (!ready || !live()) return err(stalePreparation());
+          // Unchanged frames can refresh an entry's age during preparation.
           for (const [key, entry] of next) {
-            const entryState = active.#passes.get(key);
-            if (entryState === undefined) return err(stalePreparation());
-            entry.frame = entryState.frame;
+            const current = this.#passes.get(key);
+            if (current === undefined) return err(stalePreparation());
+            entry.frame = current.frame;
           }
-          active.#passes = next;
-          release();
+          this.#passes = next;
           return ok(undefined);
-        } finally {
-          observing = false;
-        }
+        },
+        release: () => {
+          if (this.#preparingInputs === api) this.#preparingInputs = undefined;
+        },
       },
-      release,
-    });
+      stalePreparation,
+    );
     this.#preparingInputs = api;
     let accepted = false;
     try {
@@ -419,7 +378,7 @@ export class RetainedRasterEncodes {
       check();
       for (const [key, { inputs: entry, frame }] of before) {
         const blocks = new Map<object, RetainedRasterBlock>();
-        const pass = Array.from(mapPass?.(entry.identities) ?? entry.identities);
+        const pass = Array.from(replacePass(entry.identities));
         check();
         const identities = Object.freeze(pass.map(identity));
         for (const [command, block] of entry.blocks) {
@@ -427,7 +386,7 @@ export class RetainedRasterEncodes {
           let replacement: RenderBundle | undefined;
           if (block.bundle !== undefined) {
             check();
-            replacement = mapBundle?.(block.bundle);
+            replacement = replaceBundle(block.bundle);
             check();
           }
           // Changed facts cannot certify an unmapped native command. A caller
@@ -466,7 +425,7 @@ export class RetainedRasterEncodes {
       if (cause instanceof RhiError) return err(cause);
       throw cause;
     } finally {
-      if (!accepted) release();
+      if (!accepted) api.release();
     }
   }
 

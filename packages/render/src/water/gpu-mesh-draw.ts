@@ -60,11 +60,10 @@ export function waterGpuMeshDrawBuffers(
     draw.viewIndex >= draw.viewCount ||
     draw.materialBucket >= draw.materialCount
   )
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'the same-frame admitted Water GPU tile and indirect buffers',
-      hint: 'retain the GPU Water Feature plan through all selected Water passes',
-    });
+    throw RhiError.unavailable(
+      'the same-frame admitted Water GPU tile and indirect buffers',
+      'retain the GPU Water Feature plan through all selected Water passes',
+    );
   const row = draw.materialBucket;
   return {
     tiles,

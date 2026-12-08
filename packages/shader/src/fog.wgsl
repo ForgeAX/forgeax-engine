@@ -29,12 +29,35 @@ fn fogOpticalDepth(params: FogViewParams, ray: FogRay) -> f32 {
 //   exp2:   fogColorDensity.w = -density
 fn three_fog_opacity(v: View, worldPos: vec3<f32>, rayLength: f32) -> f32 {
   var depth = rayLength;
-  if v.temporalProjection.z < 0.5 { depth = (v.worldViewProj * vec4<f32>(worldPos, 1.0)).w; }
+  if v.temporalProjection.z < 0.5 && !view_fog_starts_at_mirror(v) {
+    depth = (v.worldViewProj * vec4<f32>(worldPos, 1.0)).w;
+  }
   if v.fogHeightOpacity.y < 0.0 {
     return -v.fogHeightOpacity.y * smoothstep(v.fogHeightOpacity.x, v.fogColorDensity.w, depth);
   }
   let scaled = v.fogColorDensity.w * depth;
   return v.fogHeightOpacity.y * (1.0 - exp(-scaled * scaled));
+}
+
+// A planar reflection capture renders from the mirrored eye under the
+// mirror, but its pixels hold the light arriving at the mirror: the display
+// view fogs the mirror surface itself (eye to mirror). The capture therefore
+// fogs only the segment from the mirror to the surface, which lies on the
+// real reflected ray, never the mirrored eye's path through the medium on
+// the far side of the plane. The host flags the capture View
+// (surfaceMipBias.w); its oblique near plane is the mirror (planar-view.ts).
+fn view_fog_starts_at_mirror(v: View) -> bool { return v.surfaceMipBias.w > 0.5; }
+
+// Where the segment from the mirrored eye to worldPos leaves the near plane.
+// Reverse-Z: clip z = w on the near plane, z < w in front of it.
+fn mirror_fog_origin(v: View, worldPos: vec3<f32>) -> vec3<f32> {
+  let m = v.worldViewProj;
+  let plane = vec4<f32>(m[0].w - m[0].z, m[1].w - m[1].z, m[2].w - m[2].z, m[3].w - m[3].z);
+  let eye = dot(plane, vec4<f32>(v.cameraPos, 1.0));
+  let surface = dot(plane, vec4<f32>(worldPos, 1.0));
+  // The mirrored eye lies behind the plane (eye < 0) and a drawn surface in front.
+  let t = clamp(eye / min(eye - surface, -1e-20), 0.0, 1.0);
+  return mix(v.cameraPos, worldPos, t);
 }
 
 // Every fog consumer (the opaque fog pass and each translucent writer) samples
@@ -48,6 +71,8 @@ fn height_fog_with_source(v: View, worldPos: vec3<f32>, source:vec3<f32>) -> Fog
     // grows toward the camera under reversed-Z, so -grad(z) is forward.
     let forward = -normalize(vec3<f32>(v.worldViewProj[0].z, v.worldViewProj[1].z, v.worldViewProj[2].z));
     origin = worldPos - forward * dot(worldPos - v.cameraPos, forward);
+  } else if view_fog_starts_at_mirror(v) {
+    origin = mirror_fog_origin(v, worldPos);
   }
   let delta = worldPos - origin;
   let distance = length(delta);
@@ -133,6 +158,14 @@ fn translucent_fog(v: View, worldPos: vec3<f32>, color: vec3<f32>, alpha: f32) -
   return translucent_fog_transmission(v,worldPos,color,alpha,vec3<f32>(0.0),vec3<f32>(0.0));
 }
 
+fn thin_sheet_fog(v: View, worldPos: vec3f, vertexT: f32) -> AtmosphereFogSample {
+  if v.fogSky.y >= 0.5 {
+    return AtmosphereFogSample(v.fogColorDensity.xyz * (1.0 - vertexT), vec3f(vertexT));
+  }
+  if v.fogHeightOpacity.z < 0.5 { return AtmosphereFogSample(vec3f(0.0), vec3f(1.0)); }
+  return view_fog(v, worldPos);
+}
+
 fn forward_fog_transmission(v: View, worldPos: vec3<f32>, transmittance: f32,
   color: vec3<f32>, alpha: f32, backdrop: vec3<f32>, transmission: vec3<f32>) -> vec3<f32> {
   if v.fogSky.y < 0.5 {
@@ -152,6 +185,12 @@ fn forward_vertex_fog_transmission(v: View, transmittance: f32, color: vec3<f32>
 
 fn forward_vertex_fog(v: View, transmittance: f32, color: vec3<f32>, alpha: f32) -> vec3<f32> {
   return forward_vertex_fog_transmission(v,transmittance,color,alpha,vec3<f32>(0.0),vec3<f32>(0.0));
+}
+
+// Opaque passes apply fog here only when the View selected vertex height fog.
+fn opaque_vertex_fog(v: View, transmittance: f32, color: vec3<f32>, alpha: f32) -> vec3<f32> {
+  if v.fogSky.y > 0.5 { return forward_vertex_fog(v, transmittance, color, alpha); }
+  return color;
 }
 
 fn forward_fog(v: View, worldPos: vec3<f32>, transmittance: f32,

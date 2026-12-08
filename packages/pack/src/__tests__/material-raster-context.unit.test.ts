@@ -46,9 +46,24 @@ it('selects the same visible ABI for both color routes and leaves shadow/depth u
   }
 });
 
+it('keeps inline reflections on the forward colour program only', () => {
+  const reflecting = { ...base, inlineReflection: true } as const;
+  expect(validateMaterialCookProgramContext(reflecting).ok).toBe(true);
+  expect(materialProgramContextKey(reflecting)).not.toBe(materialProgramContextKey(base));
+  expect(materialProgramContextForPass(reflecting, 'Forward').inlineReflection).toBe(true);
+  for (const mode of ['Deferred', 'GBuffer', 'ShadowCaster', 'Depth'])
+    expect(materialProgramContextForPass(reflecting, mode)).toEqual(
+      materialProgramContextForPass(base, mode),
+    );
+  // The visible-surface ABI has its own outputs; the two never combine.
+  const visible = materialProgramContextForPass({ ...reflecting, visibleSurface: true }, 'Forward');
+  expect(visible.visibleSurface).toBe(true);
+  expect('inlineReflection' in visible).toBe(false);
+});
+
 it('requires explicit raster axes and rejects raw compiler flags', () => {
   expect(validateMaterialCookProgramContext(base).ok).toBe(true);
-  for (const axis of ['lodCoverage', 'viewClipping']) {
+  for (const axis of ['lodCoverage', 'viewClipping', 'inlineReflection']) {
     for (const value of [false, 0, 1, 'true', null])
       expect(validateMaterialCookProgramContext({ ...base, [axis]: value }).ok).toBe(false);
   }

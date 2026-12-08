@@ -24,6 +24,7 @@ import type {
 } from '../prepare/prepared-graphics-resolver';
 import { addBeforePassDepthSnapshot } from '../record/scene-depth-snapshot';
 import type { SceneDataTarget } from '../temporal/scene-data';
+import { throwFeatureRecordingFailure } from './error-reporting';
 import { currentRenderFeaturePass } from './frame-execution';
 import type { RenderFeatureResolvedGpuBuffer } from './prepared-gpu-work';
 import type {
@@ -32,7 +33,6 @@ import type {
   RenderFeaturePreparedRef,
 } from './prepared-graphics';
 import { validateOwnedRenderFeatureGraphicsPass } from './prepared-graphics';
-import { throwFeatureRecordingFailure } from './recording-failure';
 import {
   createRenderFeatureGraphBufferState,
   importRenderFeatureGraphBuffer,
@@ -42,6 +42,8 @@ import type { RenderFeatureTargetHandle } from './targets';
 import type { RenderFeatureTextureReference } from './texture-source';
 
 export interface RenderFeatureGraphTarget {
+  /** Present on Standard's concrete feature ports, including string-authored depth aliases. */
+  readonly kind?: import('./targets').RenderFeatureTargetKind;
   readonly texture: GraphTexture;
   readonly view: GraphTextureView;
   readonly resolveTarget?: GraphTextureView | undefined;
@@ -64,7 +66,20 @@ export type RenderFeatureGraphBindingsResolver<FrameCtx extends RenderGraphFrame
   readonly resources: GraphResourceResolver;
   readonly resolveTarget: RenderFeatureGraphTargetResolver;
   readonly resolveGpuResource?: (name: string) => RenderFeatureResolvedGpuBuffer | undefined;
+  readonly sampledDepthViews?: ReadonlyMap<GraphTexture, GraphTextureView> | undefined;
 }) => RenderFeatureGraphBindingsResolution | undefined;
+
+function resolveWithDepthSnapshot(
+  resolve: RenderFeatureGraphTargetResolver,
+  source: RenderFeatureGraphTarget | undefined,
+  sampled: RenderFeatureGraphTarget | undefined,
+): RenderFeatureGraphTargetResolver {
+  if (source === undefined || sampled === undefined) return resolve;
+  return (resource) => {
+    const target = resolve(resource);
+    return target?.texture === source.texture ? sampled : target;
+  };
+}
 
 /** Prepared draws embedded by the owning pipeline into its light-view passes. */
 export interface RenderFeatureShadowDraws<FrameCtx extends RenderGraphFrame> {
@@ -123,6 +138,48 @@ function hasStencilAspect(format: TextureFormat): boolean {
   );
 }
 
+function depthSnapshotError(
+  resourceLabel: string,
+  field: string,
+  expected: string,
+  hint: string,
+  expectedValue: string,
+  actual: string,
+): RenderGraphError {
+  return new RenderGraphError({
+    code: 'resource-descriptor-invalid',
+    expected,
+    hint,
+    detail: { resourceLabel, field, expected: expectedValue, actual },
+  });
+}
+
+function depthSnapshotFailure(
+  name: string,
+  descriptor: RenderFeatureGraphicsPassDescriptor,
+  sampledTarget: { readonly sampleCount: number },
+): RenderGraphError | undefined {
+  if (descriptor.sceneDepth !== 'before-pass')
+    return depthSnapshotError(
+      name,
+      'sceneDepth',
+      'an explicit before-pass depth snapshot for a sampled depth writer',
+      'declare sceneDepth: before-pass or disable depth writes in the authored material',
+      'before-pass',
+      descriptor.sceneDepth ?? 'undeclared',
+    );
+  if (sampledTarget.sampleCount !== 1)
+    return depthSnapshotError(
+      name,
+      'sampleCount',
+      'a single-sample depth snapshot for sampled depth-writing materials',
+      'use a single-sample scene target; multisampled depth needs an independent snapshot producer',
+      '1',
+      String(sampledTarget.sampleCount),
+    );
+  return undefined;
+}
+
 function depthStencilOperations(
   depth: NonNullable<RenderFeatureGraphicsPassDescriptor['attachments']['depthStencil']>,
   readOnly: boolean,
@@ -155,6 +212,16 @@ type DrawGpuBuffer = RenderFeatureResolvedGpuBuffer & {
   readonly byteLength?: number;
 };
 
+const toDrawGpuBuffer = (
+  resource: Extract<PreparedGraphicsResolvedResource, { kind: 'vertex-data' | 'index-data' }>,
+): DrawGpuBuffer => ({
+  buffer: resource.handle,
+  size: resource.size,
+  physicalUsage: resource.physicalUsage,
+  ...(resource.byteOffset === undefined ? {} : { byteOffset: resource.byteOffset }),
+  ...(resource.byteLength === undefined ? {} : { byteLength: resource.byteLength }),
+});
+
 /** Physical draw inputs shared by readiness ordering and graph imports. */
 export function resolveRenderFeatureDrawBuffers(
   featureIdentity: string,
@@ -176,24 +243,12 @@ export function resolveRenderFeatureDrawBuffers(
     for (const binding of draw.vertexData) {
       const resource = resolved(snapshot, binding.resource);
       if (resource?.kind !== 'vertex-data') return err(missing(featureIdentity, order));
-      vertex.set(binding.resource, {
-        buffer: resource.handle,
-        size: resource.size,
-        physicalUsage: resource.physicalUsage,
-        ...(resource.byteOffset === undefined ? {} : { byteOffset: resource.byteOffset }),
-        ...(resource.byteLength === undefined ? {} : { byteLength: resource.byteLength }),
-      });
+      vertex.set(binding.resource, toDrawGpuBuffer(resource));
     }
     if (draw.indexData !== undefined) {
       const resource = resolved(snapshot, draw.indexData.resource);
       if (resource?.kind !== 'index-data') return err(missing(featureIdentity, order));
-      index.set(draw.indexData.resource, {
-        buffer: resource.handle,
-        size: resource.size,
-        physicalUsage: resource.physicalUsage,
-        ...(resource.byteOffset === undefined ? {} : { byteOffset: resource.byteOffset }),
-        ...(resource.byteLength === undefined ? {} : { byteLength: resource.byteLength }),
-      });
+      index.set(draw.indexData.resource, toDrawGpuBuffer(resource));
     }
     if (draw.kind === 'draw-indirect' || draw.kind === 'draw-indexed-indirect') {
       const resource = snapshot.resolveGpuBuffer?.(draw.command.buffer);
@@ -204,8 +259,49 @@ export function resolveRenderFeatureDrawBuffers(
   return ok({ vertex, index, indirect });
 }
 
+function drawBufferAccesses(buffers: ResolvedDrawBuffers): GraphAccess[] {
+  return [
+    ...[...buffers.vertex.values()].map((resource) => ({
+      resource,
+      usage: 'vertex-read' as const,
+    })),
+    ...[...buffers.index.values()].map((resource) => ({ resource, usage: 'index-read' as const })),
+    ...[...buffers.indirect.values()].map((resource) => ({
+      resource,
+      usage: 'indirect-read' as const,
+    })),
+  ];
+}
+
 export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFrame> {
   private readonly buffers: RenderFeatureGraphBufferState;
+  private sampledDepthViews?: Map<GraphTexture, GraphTextureView>;
+
+  private sampledView(
+    target: RenderFeatureGraphTarget,
+    depthSnapshot: boolean,
+  ): Result<GraphTextureView, RenderGraphError> {
+    if (!depthSnapshot && target.kind !== 'scene-depth') return ok(target.view);
+    const known = this.sampledDepthViews?.get(target.texture);
+    if (known !== undefined) return ok(known);
+    const view = depthSnapshot
+      ? ok(target.view)
+      : this.builder.view(target.texture, { aspect: 'depth-only', dimension: '2d' });
+    if (!view.ok) {
+      // An owner-sized imported image supplies its own view. Its physical depth
+      // sample is resolved by the owner at execution, as with other imported slices.
+      const { code, detail } = view.error;
+      return code === 'resource-descriptor-invalid' &&
+        detail &&
+        'field' in detail &&
+        detail.field === 'view'
+        ? ok(target.view)
+        : view;
+    }
+    this.sampledDepthViews ??= new Map();
+    this.sampledDepthViews.set(target.texture, view.value);
+    return view;
+  }
 
   constructor(
     private readonly builder: RenderGraphBuilder<FrameCtx>,
@@ -232,22 +328,8 @@ export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFram
     if (!validated.ok) return validated;
     const imported = this.importDrawBuffers(name, featureIdentity, order, descriptor, snapshot);
     if (!imported.ok) return imported;
-    const accesses: GraphAccess[] = [
-      ...[...imported.value.vertex.values()].map((resource) => ({
-        resource,
-        usage: 'vertex-read' as const,
-      })),
-      ...[...imported.value.index.values()].map((resource) => ({
-        resource,
-        usage: 'index-read' as const,
-      })),
-      ...[...imported.value.indirect.values()].map((resource) => ({
-        resource,
-        usage: 'indirect-read' as const,
-      })),
-    ];
     return ok({
-      accesses,
+      accesses: drawBufferAccesses(imported.value),
       encode: (pass, frame, resources, view) =>
         this.encode(
           name,
@@ -263,6 +345,89 @@ export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFram
           scope,
         ),
     });
+  }
+
+  private projectColorAttachments(
+    name: string,
+    featureIdentity: string,
+    order: number,
+    descriptor: RenderFeatureGraphicsPassDescriptor,
+    accesses: GraphAccess[],
+  ) {
+    const colors = [];
+    for (const attachment of descriptor.attachments.colors) {
+      const target = this.resolveTarget(attachment.resource);
+      if (target === undefined)
+        return err(
+          missingTarget(featureIdentity, order, name, 'color attachment', attachment.resource),
+        );
+      accesses.push({ resource: target.view, usage: 'color-attachment' } as const);
+      if (target.resolveTarget !== undefined) {
+        accesses.push({ resource: target.resolveTarget, usage: 'color-attachment' } as const);
+      }
+      colors.push({
+        view: target.view,
+        ...(target.resolveTarget === undefined ? {} : { resolveTarget: target.resolveTarget }),
+        loadOp: attachment.loadOp,
+        ...(attachment.clearValue === undefined ? {} : { clearValue: attachment.clearValue }),
+        storeOp: attachment.storeOp,
+      });
+    }
+
+    return ok(colors);
+  }
+
+  private importBindingAccesses(
+    featureIdentity: string,
+    order: number,
+    descriptor: RenderFeatureGraphicsPassDescriptor,
+    snapshot: PreparedGraphicsResolvedSnapshot,
+    accesses: GraphAccess[],
+  ): Result<never, RenderGraphError | RenderError> | undefined {
+    // Import explicit and named storage/uniform buffers into the same graph so
+    // compute producers order before raster consumers and leases follow retirement.
+    for (const draw of descriptor.draws) {
+      for (const reference of draw.bindings) {
+        const binding = resolved(snapshot, reference);
+        if (binding?.kind !== 'bindings') continue;
+        for (const storage of binding.descriptor?.values.bufferBindings ?? []) {
+          const buffer = snapshot.resolveGpuResource?.(storage.resource);
+          if (buffer === undefined) return err(missing(featureIdentity, order));
+          const imported = importRenderFeatureGraphBuffer(
+            this.builder,
+            this.buffers,
+            storage.resource,
+            buffer,
+          );
+          if (!imported.ok) return imported;
+          accesses.push({
+            resource: imported.value,
+            usage: storage.access === 'read' ? 'storage-read' : 'storage-read-write',
+          });
+        }
+        for (const [field, usage] of [
+          ['storageBuffers', 'storage-read'],
+          ['uniformBuffers', 'uniform-read'],
+        ] as const) {
+          const names = binding.descriptor?.values[field];
+          if (!Array.isArray(names)) continue;
+          for (const name of names) {
+            if (typeof name !== 'string') continue;
+            const physical = snapshot.resolveGpuResource?.(name);
+            if (physical === undefined) continue;
+            const imported = importRenderFeatureGraphBuffer(
+              this.builder,
+              this.buffers,
+              `${name}.${featureIdentity}.${order}`,
+              physical,
+            );
+            if (!imported.ok) return imported;
+            accesses.push({ resource: imported.value, usage });
+          }
+        }
+      }
+    }
+    return undefined;
   }
 
   addPass(
@@ -287,24 +452,8 @@ export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFram
       })
     )
       accesses.push(...this.standardSurfaceAccesses);
-    const colors = [];
-    for (const attachment of descriptor.attachments.colors) {
-      const target = this.resolveTarget(attachment.resource);
-      if (target === undefined)
-        return err(
-          missingTarget(featureIdentity, order, name, 'color attachment', attachment.resource),
-        );
-      accesses.push({ resource: target.view, usage: 'color-attachment' } as const);
-      if (target.resolveTarget !== undefined) {
-        accesses.push({ resource: target.resolveTarget, usage: 'color-attachment' } as const);
-      }
-      colors.push({
-        view: target.view,
-        ...(target.resolveTarget === undefined ? {} : { resolveTarget: target.resolveTarget }),
-        loadOp: attachment.loadOp,
-        storeOp: attachment.storeOp,
-      });
-    }
+    const colors = this.projectColorAttachments(name, featureIdentity, order, descriptor, accesses);
+    if (!colors.ok) return colors;
 
     let depthStencilAttachment: RasterDepthStencilAttachment | undefined;
     let sampledDepth: RenderFeatureGraphTarget | undefined;
@@ -323,34 +472,8 @@ export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFram
         return pipeline?.kind === 'pipeline' && pipeline.writesDepth === true;
       });
       if (sampled && writesDepth) {
-        if (descriptor.sceneDepth !== 'before-pass')
-          return err(
-            new RenderGraphError({
-              code: 'resource-descriptor-invalid',
-              expected: 'an explicit before-pass depth snapshot for a sampled depth writer',
-              hint: 'declare sceneDepth: before-pass or disable depth writes in the authored material',
-              detail: {
-                resourceLabel: name,
-                field: 'sceneDepth',
-                expected: 'before-pass',
-                actual: descriptor.sceneDepth ?? 'undeclared',
-              },
-            }),
-          );
-        if (sampledTarget.sampleCount !== 1)
-          return err(
-            new RenderGraphError({
-              code: 'resource-descriptor-invalid',
-              expected: 'a single-sample depth snapshot for sampled depth-writing materials',
-              hint: 'use a single-sample scene target; multisampled depth needs an independent snapshot producer',
-              detail: {
-                resourceLabel: name,
-                field: 'sampleCount',
-                expected: '1',
-                actual: String(sampledTarget.sampleCount),
-              },
-            }),
-          );
+        const failure = depthSnapshotFailure(name, descriptor, sampledTarget);
+        if (failure !== undefined) return err(failure);
         // A material may sample existing scene depth and still write its own
         // depth. Keep both author facts without a same-pass texture feedback loop.
         const copied = addBeforePassDepthSnapshot(
@@ -369,106 +492,39 @@ export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFram
         resource: target.view,
         usage: readOnly ? ('depth-stencil-read' as const) : ('depth-stencil-write' as const),
       });
-      depthStencilAttachment = readOnly
-        ? { view: target.view, ...depthStencilOperations(depth, true) }
-        : {
-            view: target.view,
-            ...depthStencilOperations(depth, false),
-          };
+      depthStencilAttachment = { view: target.view, ...depthStencilOperations(depth, readOnly) };
     }
 
-    const projectRasterSampledTargets = () => {
-      for (const sampled of descriptor.sampledTargets ?? []) {
-        const source = this.resolveTarget(sampled);
-        const target = source?.texture === originalDepth?.texture ? sampledDepth : source;
-        if (target === undefined)
-          return err(missingTarget(featureIdentity, order, name, 'sampled', sampled));
-        accesses.push({ resource: target.view, usage: 'sampled-read' } as const);
-      }
-
-      return undefined;
-    };
-    const sampledTargetFailure = projectRasterSampledTargets();
-    if (sampledTargetFailure !== undefined) return sampledTargetFailure;
+    const resolveSampled = resolveWithDepthSnapshot(
+      this.resolveTarget,
+      originalDepth,
+      sampledDepth,
+    );
+    for (const sampled of descriptor.sampledTargets ?? []) {
+      const target = resolveSampled(sampled);
+      if (target === undefined)
+        return err(missingTarget(featureIdentity, order, name, 'sampled', sampled));
+      const view = this.sampledView(target, target === sampledDepth);
+      if (!view.ok) return view;
+      accesses.push({ resource: view.value, usage: 'sampled-read' });
+    }
     const drawBuffers = this.importDrawBuffers(name, featureIdentity, order, descriptor, snapshot);
     if (!drawBuffers.ok) return drawBuffers;
-    for (const handle of drawBuffers.value.vertex.values()) {
-      accesses.push({ resource: handle, usage: 'vertex-read' } as const);
-    }
-    for (const handle of drawBuffers.value.index.values()) {
-      accesses.push({ resource: handle, usage: 'index-read' } as const);
-    }
-    for (const handle of drawBuffers.value.indirect.values()) {
-      accesses.push({ resource: handle, usage: 'indirect-read' } as const);
-    }
+    accesses.push(...drawBufferAccesses(drawBuffers.value));
 
-    const importRasterExplicitBindingBuffers = () => {
-      for (const draw of descriptor.draws)
-        for (const reference of draw.bindings) {
-          const binding = resolved(snapshot, reference);
-          if (binding?.kind !== 'bindings') continue;
-          for (const storage of binding.descriptor?.values.bufferBindings ?? []) {
-            const buffer = snapshot.resolveGpuResource?.(storage.resource);
-            if (buffer === undefined) return err(missing(featureIdentity, order));
-            const imported = importRenderFeatureGraphBuffer(
-              this.builder,
-              this.buffers,
-              storage.resource,
-              buffer,
-            );
-            if (!imported.ok) return imported;
-            accesses.push({
-              resource: imported.value,
-              usage: storage.access === 'read' ? 'storage-read' : 'storage-read-write',
-            });
-          }
-        }
-
-      return undefined;
-    };
-    const explicitBindingFailure = importRasterExplicitBindingBuffers();
-    if (explicitBindingFailure !== undefined) return explicitBindingFailure;
-    // Feature-owned fullscreen/material bind groups may carry a read-only
-    // storage buffer (for example the bounded procedural cloud cache). Import
-    // it into the same graph so the compute producer is ordered before the
-    // raster consumer and the buffer lease follows queue retirement.
-    const importRasterNamedBindingBuffers = () => {
-      for (const draw of descriptor.draws) {
-        for (const reference of draw.bindings) {
-          const binding = resolved(snapshot, reference);
-          if (binding?.kind !== 'bindings') continue;
-          for (const [field, usage] of [
-            ['storageBuffers', 'storage-read'],
-            ['uniformBuffers', 'uniform-read'],
-          ] as const) {
-            const names = binding.descriptor?.values[field];
-            if (!Array.isArray(names)) continue;
-            for (const name of names) {
-              if (typeof name !== 'string') continue;
-              const physical = snapshot.resolveGpuResource?.(name);
-              if (physical === undefined) continue;
-              const imported = importRenderFeatureGraphBuffer(
-                this.builder,
-                this.buffers,
-                `${name}.${featureIdentity}.${order}`,
-                physical,
-              );
-              if (!imported.ok) return imported;
-              accesses.push({ resource: imported.value, usage });
-            }
-          }
-        }
-      }
-
-      return undefined;
-    };
-    const namedBindingFailure = importRasterNamedBindingBuffers();
-    if (namedBindingFailure !== undefined) return namedBindingFailure;
+    const bindings = this.importBindingAccesses(
+      featureIdentity,
+      order,
+      descriptor,
+      snapshot,
+      accesses,
+    );
+    if (bindings !== undefined) return bindings;
     return this.builder.addRasterPass(graphName, {
       accesses,
       executeIf: (frame) =>
         currentRenderFeaturePass(frame, featureIdentity, name, scope)?.enabled ?? enabled,
-      colorAttachments: colors,
+      colorAttachments: colors.value,
       ...(depthStencilAttachment === undefined ? {} : { depthStencilAttachment }),
       encodeDirect: (pass, frame, resources) => {
         try {
@@ -484,12 +540,7 @@ export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFram
             resources,
             undefined,
             scope,
-            sampledDepth === undefined || originalDepth === undefined
-              ? this.resolveTarget
-              : (resource) => {
-                  const target = this.resolveTarget(resource);
-                  return target?.texture === originalDepth.texture ? sampledDepth : target;
-                },
+            resolveSampled,
           );
         } catch (failure) {
           throwFeatureRecordingFailure(
@@ -525,6 +576,7 @@ export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFram
           ? {}
           : { resolveTarget: resources.textureView(target.resolveTarget).unwrap() }),
         loadOp: attachment.loadOp,
+        ...(attachment.clearValue === undefined ? {} : { clearValue: attachment.clearValue }),
         storeOp: attachment.storeOp,
       };
     });
@@ -541,15 +593,10 @@ export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFram
         return pipeline?.kind === 'pipeline' && pipeline.writesDepth === true;
       });
       if (sampled && writes) throw missing(work.featureIdentity, work.order);
-      depthStencilAttachment = sampled
-        ? {
-            view: resources.textureView(target.view).unwrap(),
-            ...depthStencilOperations(depth, true),
-          }
-        : {
-            view: resources.textureView(target.view).unwrap(),
-            ...depthStencilOperations(depth, false),
-          };
+      depthStencilAttachment = {
+        view: resources.textureView(target.view).unwrap(),
+        ...depthStencilOperations(depth, sampled),
+      };
     }
     return {
       name: work.name,
@@ -685,6 +732,7 @@ export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFram
               binding,
               resources,
               resolveTarget,
+              sampledDepthViews: this.sampledDepthViews,
               ...(activeSnapshot.resolveGpuResource === undefined
                 ? {}
                 : { resolveGpuResource: activeSnapshot.resolveGpuResource }),
@@ -722,28 +770,40 @@ export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFram
             : binding.dynamicOffsets;
         pass.setBindGroup(targetGroup, handle, dynamicOffsets);
       }
-      for (const vertex of activeDraw.vertexData) {
-        const original = draw.vertexData.find((binding) => binding.slot === vertex.slot);
-        const currentVertex = resolved(activeSnapshot, vertex.resource);
-        if (currentVertex?.kind !== 'vertex-data') throw missing(featureIdentity, order);
-        const handle = original === undefined ? undefined : buffers?.vertex.get(original.resource);
+      const resolveDrawBuffer = (
+        handle: GraphBuffer | undefined,
+        fallback: import('@forgeax/engine-rhi').Buffer | undefined,
+        mustMatch?: import('@forgeax/engine-rhi').Buffer,
+      ) => {
         const physical =
           buffers === undefined
-            ? ok(currentVertex.handle)
+            ? fallback === undefined
+              ? undefined
+              : ok(fallback)
             : handle === undefined
               ? undefined
               : resources.buffer(handle);
         if (physical === undefined) throw missing(featureIdentity, order);
         if (!physical.ok) throw physical.error;
-        if (currentVertex.handle !== physical.value) throw missing(featureIdentity, order);
-        // Graph imports describe the complete physical dependency. The current
-        // prepared reference owns the range, including on a retained graph.
+        if (mustMatch !== undefined && mustMatch !== physical.value)
+          throw missing(featureIdentity, order);
+        return physical.value;
+      };
+      for (const vertex of activeDraw.vertexData) {
+        const original = draw.vertexData.find((binding) => binding.slot === vertex.slot);
+        const currentVertex = resolved(activeSnapshot, vertex.resource);
+        if (currentVertex?.kind !== 'vertex-data') throw missing(featureIdentity, order);
+        const buf = resolveDrawBuffer(
+          original === undefined ? undefined : buffers?.vertex.get(original.resource),
+          currentVertex.handle,
+          currentVertex.handle,
+        );
         if (currentVertex.byteOffset === undefined && currentVertex.byteLength === undefined)
-          pass.setVertexBuffer(vertex.slot, physical.value);
+          pass.setVertexBuffer(vertex.slot, buf);
         else
           pass.setVertexBuffer(
             vertex.slot,
-            physical.value,
+            buf,
             currentVertex.byteOffset ?? 0,
             currentVertex.byteLength,
           );
@@ -751,22 +811,16 @@ export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFram
       if (activeDraw.indexData !== undefined) {
         const currentIndex = resolved(activeSnapshot, activeDraw.indexData.resource);
         if (currentIndex?.kind !== 'index-data') throw missing(featureIdentity, order);
-        const handle =
-          draw.indexData === undefined ? undefined : buffers?.index.get(draw.indexData.resource);
-        const physical =
-          buffers === undefined
-            ? ok(currentIndex.handle)
-            : handle === undefined
-              ? undefined
-              : resources.buffer(handle);
-        if (physical === undefined) throw missing(featureIdentity, order);
-        if (!physical.ok) throw physical.error;
-        if (currentIndex.handle !== physical.value) throw missing(featureIdentity, order);
+        const buf = resolveDrawBuffer(
+          draw.indexData === undefined ? undefined : buffers?.index.get(draw.indexData.resource),
+          currentIndex.handle,
+          currentIndex.handle,
+        );
         if (currentIndex.byteOffset === undefined && currentIndex.byteLength === undefined)
-          pass.setIndexBuffer(physical.value, activeDraw.indexData.format);
+          pass.setIndexBuffer(buf, activeDraw.indexData.format);
         else
           pass.setIndexBuffer(
-            physical.value,
+            buf,
             activeDraw.indexData.format,
             currentIndex.byteOffset ?? 0,
             currentIndex.byteLength,
@@ -792,23 +846,13 @@ export class RenderFeatureRasterGraphProjection<FrameCtx extends RenderGraphFram
           break;
         case 'draw-indirect':
         case 'draw-indexed-indirect': {
-          const handle = buffers?.indirect.get(activeDraw.command.buffer as object);
-          const currentBuffer = activeSnapshot.resolveGpuBuffer?.(activeDraw.command.buffer);
-          const physical =
-            buffers === undefined
-              ? currentBuffer === undefined
-                ? undefined
-                : ok(currentBuffer.buffer)
-              : handle === undefined
-                ? undefined
-                : resources.buffer(handle);
-          if (physical === undefined) throw missing(featureIdentity, order);
-          if (!physical.ok) throw physical.error;
-          if (activeDraw.kind === 'draw-indirect') {
-            pass.drawIndirect(physical.value, activeDraw.command.offset ?? 0);
-          } else {
-            pass.drawIndexedIndirect(physical.value, activeDraw.command.offset ?? 0);
-          }
+          const buf = resolveDrawBuffer(
+            buffers?.indirect.get(activeDraw.command.buffer as object),
+            activeSnapshot.resolveGpuBuffer?.(activeDraw.command.buffer)?.buffer,
+          );
+          if (activeDraw.kind === 'draw-indirect')
+            pass.drawIndirect(buf, activeDraw.command.offset ?? 0);
+          else pass.drawIndexedIndirect(buf, activeDraw.command.offset ?? 0);
           break;
         }
       }

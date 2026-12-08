@@ -1,8 +1,9 @@
-import { defineComponent, defineSystem, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import type { RhiError } from '@forgeax/engine-rhi';
 import type { GpuDrivenPreparationError } from '../errors/gpu-driven';
 import type { PreparedGpuDrivenFrame } from '../gpu-driven/production-raster';
 import type { GpuDrivenLaneReason } from '../inspection-types';
+import { sceneIndexProgramsDeferred } from '../material-program-selection';
 import {
   buildFrameGpuDrivenInput,
   type FrameGpuDrivenInput,
@@ -21,7 +22,15 @@ import { type ViewPassPlanQueue, ViewPassPlans } from './pass-plan-systems';
 import { RenderQueue, renderSubmission, renderWorldFor } from './render-world';
 import { ViewSsrAdmission, viewSsrAdmissionOf } from './ssr-admission-systems';
 import { ViewStandardLighting, viewStandardLightingOf } from './standard-lighting-systems';
-import { readViewField, readViewState, requireViewField } from './view-field';
+import {
+  attachViewState,
+  defineViewStateComponent,
+  registerViewOutcomeSystem,
+  requireViewState,
+  SKIP_VIEW_OUTCOME,
+  type ViewFrameOutcome,
+} from './view-field';
+import { currentViewState } from './view-frame-systems';
 
 /** RenderQueue: the view's GPU-driven frame selection and its executed GPU Scene query. */
 export const RENDER_GPU_DRIVEN_PREPARE_SYSTEM = 'render-gpu-driven-prepare';
@@ -45,6 +54,12 @@ export type ViewGpuDrivenOutcome =
   | {
       readonly kind: 'selected';
       readonly gpuLane: boolean;
+      /**
+       * A view that gave up the GPU raster still draws a single-layer medium: the owner
+       * prepares in its direct geometry lane, because the medium's direct draws address
+       * the retained Surface frame that only this owner publishes.
+       */
+      readonly directSurface?: true;
       readonly laneReason: GpuDrivenLaneReason | undefined;
       readonly scene: ViewGpuDrivenScene | undefined;
       readonly preparation?: ViewGpuDrivenPreparation;
@@ -75,9 +90,7 @@ interface ViewGpuDrivenPrepareState {
   sources: FrameGpuDrivenSources;
 }
 
-export const ViewGpuDrivenPrepareInput = defineComponent('ViewGpuDrivenPrepareInput', {
-  state: 'unique<ViewGpuDrivenPrepareInput>',
-});
+export const ViewGpuDrivenPrepareInput = defineViewStateComponent('ViewGpuDrivenPrepareInput');
 
 /** Stage this attempt's producer facts before the shared Queue barrier. */
 export function stageViewGpuDrivenPrepareInput(
@@ -87,14 +100,13 @@ export function stageViewGpuDrivenPrepareInput(
 ): void {
   const frame = renderSubmission(world).frame;
   if (!world.hasComponent(entity, ViewGpuDrivenPrepareInput)) {
-    const state = world.allocUniqueRef('ViewGpuDrivenPrepareInput', { frame, sources });
-    world.addComponent(entity, { component: ViewGpuDrivenPrepareInput, data: { state } }).unwrap();
+    attachViewState(world, entity, ViewGpuDrivenPrepareInput, { frame, sources });
   } else {
-    const state = world
-      .resolveUniqueRef<ViewGpuDrivenPrepareState>(
-        requireViewField(world, entity, ViewGpuDrivenPrepareInput, 'state'),
-      )
-      .unwrap();
+    const state = requireViewState<ViewGpuDrivenPrepareState>(
+      world,
+      entity,
+      ViewGpuDrivenPrepareInput,
+    );
     state.frame = frame;
     state.sources = sources;
   }
@@ -105,9 +117,8 @@ export function viewGpuDrivenSourcesOf(
   world: World,
   entity: EntityHandle,
 ): FrameGpuDrivenSources | undefined {
-  const state = readViewState<ViewGpuDrivenPrepareState>(world, entity, ViewGpuDrivenPrepareInput);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state.sources : undefined;
+  return currentViewState<ViewGpuDrivenPrepareState>(world, entity, ViewGpuDrivenPrepareInput)
+    ?.sources;
 }
 
 /** Replace the current outcome with the raster system's product or failure. */
@@ -116,11 +127,40 @@ export function storeViewGpuDrivenOutcome(
   entity: EntityHandle,
   outcome: ViewGpuDrivenOutcome,
 ): void {
-  const state = world
-    .resolveUniqueRef<ViewGpuDrivenState>(requireViewField(world, entity, ViewGpuDriven, 'state'))
-    .unwrap();
+  const state = requireViewState<ViewFrameOutcome<ViewGpuDrivenOutcome>>(
+    world,
+    entity,
+    ViewGpuDriven,
+  );
   state.frame = renderSubmission(world).frame;
   state.outcome = outcome;
+}
+
+function requestSourceSceneIndex(
+  sources: FrameGpuDrivenSources,
+  frame: FrameGpuDrivenSources['gpuDriven'] | undefined,
+): void {
+  const onDemand = sources.onSourceSceneIndexDemand;
+  const scene = frame?.scene;
+  if (
+    onDemand === undefined ||
+    scene === undefined ||
+    !(scene.plan.candidateCount > 0) ||
+    frame?.geometryLane === 'direct'
+  )
+    return;
+  onDemand();
+  // The source widens its next publication. Only views with missing
+  // programs hold their current picture while that publication arrives.
+  const materialPrograms =
+    scene.materialPrograms ?? sources.shadowCasterProjection?.materialPrograms;
+  for (const { binding } of scene.plan.batches) {
+    if (binding === undefined) continue;
+    const snapshot = materialPrograms?.get(binding.material)?.snapshot;
+    if (snapshot === undefined || !sceneIndexProgramsDeferred(snapshot)) continue;
+    markPipelinePreparationPending(sources.frameState, { code: 'material-residency' });
+    return;
+  }
 }
 
 /** Prepare only from this frame's staged facts; all failures remain view data. */
@@ -131,11 +171,11 @@ function prepareViewGpuDriven(
 ): ViewGpuDrivenOutcome {
   if (outcome.kind !== 'selected' || !world.hasComponent(entity, ViewGpuDrivenPrepareInput))
     return outcome;
-  const staged = world
-    .resolveUniqueRef<ViewGpuDrivenPrepareState>(
-      requireViewField(world, entity, ViewGpuDrivenPrepareInput, 'state'),
-    )
-    .unwrap();
+  const staged = requireViewState<ViewGpuDrivenPrepareState>(
+    world,
+    entity,
+    ViewGpuDrivenPrepareInput,
+  );
   if (staged.frame !== renderSubmission(world).frame) return outcome;
   try {
     const { sources } = staged;
@@ -147,7 +187,8 @@ function prepareViewGpuDriven(
     )
       return { kind: 'unavailable', code: 'ssr-admission-unavailable' };
     const gpuDriven = withScene(sources.gpuDriven, outcome.scene?.queried);
-    const frame = outcome.gpuLane ? gpuDriven : undefined;
+    const frame = selectedGpuDrivenFrame(outcome, gpuDriven);
+    requestSourceSceneIndex(sources, frame);
     const input = buildFrameGpuDrivenInput(
       sources,
       gpuDriven,
@@ -176,24 +217,16 @@ function prepareViewGpuDriven(
   }
 }
 
-interface ViewGpuDrivenState {
-  frame: number;
-  outcome: ViewGpuDrivenOutcome;
-}
-
 /** A view's GPU preparation and raster outcome; shadow rejection may settle it during recording. */
-export const ViewGpuDriven = defineComponent('ViewGpuDriven', {
-  state: 'unique<ViewGpuDriven>',
-});
+export const ViewGpuDriven = defineViewStateComponent('ViewGpuDriven');
 
 /** The view's selection written this renderer frame; undefined when the system did not run for it. */
 export function viewGpuDrivenOf(
   world: World,
   entity: EntityHandle | undefined,
 ): ViewGpuDrivenOutcome | undefined {
-  const state = readViewState<ViewGpuDrivenState>(world, entity, ViewGpuDriven);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state.outcome : undefined;
+  return currentViewState<ViewFrameOutcome<ViewGpuDrivenOutcome>>(world, entity, ViewGpuDriven)
+    ?.outcome;
 }
 
 /**
@@ -209,6 +242,7 @@ function selectViewGpuDriven(
   world: World,
   entity: EntityHandle,
   source: PersistentGpuDrivenState | undefined,
+  singleLayerMedium: boolean,
 ): ViewGpuDrivenOutcome {
   const ssr = viewSsrAdmissionOf(world, entity);
   const lighting = viewStandardLightingOf(world, entity);
@@ -216,7 +250,7 @@ function selectViewGpuDriven(
     return { kind: 'unavailable', code: 'ssr-admission-unavailable' };
   const fallbackLaneLimit = !gpuDrivenPipelineLane(
     lighting.lighting.value.standard.prepared.renderPath === 'deferred' ? 'deferred' : 'forward',
-    ssr.reflectionFallbackCandidate,
+    ssr,
   );
   let scene: ViewGpuDrivenScene | undefined;
   try {
@@ -228,14 +262,28 @@ function selectViewGpuDriven(
   return {
     kind: 'selected',
     gpuLane: !fallbackLaneLimit,
+    ...(fallbackLaneLimit && singleLayerMedium ? { directSurface: true as const } : {}),
     laneReason: fallbackLaneLimit ? 'reflection-fallback-mrt' : undefined,
     scene,
   };
 }
 
+/**
+ * The input a selected view prepares and records with: the GPU-driven lane, the direct
+ * geometry lane of the same owner when only its Surface frame is needed, or nothing.
+ */
+export function selectedGpuDrivenFrame<T extends GpuDrivenSceneInput>(
+  outcome: Extract<ViewGpuDrivenOutcome, { kind: 'selected' }>,
+  input: T,
+): T | undefined {
+  if (outcome.gpuLane) return input;
+  return outcome.directSurface === true ? { ...input, geometryLane: 'direct' } : undefined;
+}
+
 /** The input a recording draws its GPU-driven work from. */
 export interface GpuDrivenSceneInput {
   readonly scene: PersistentGpuDrivenState | undefined;
+  readonly geometryLane?: 'automatic' | 'direct';
 }
 
 /** A recording's GPU-driven input with its scene queried, and the lane this frame draws with. */
@@ -300,7 +348,7 @@ export function consumeViewGpuDriven<T extends GpuDrivenSceneInput>(
   const input = gpuDriven === undefined ? undefined : withScene(gpuDriven, outcome.scene?.queried);
   return {
     input,
-    frame: outcome.gpuLane ? input : undefined,
+    frame: input === undefined ? undefined : selectedGpuDrivenFrame(outcome, input),
     ...(outcome.preparation === undefined ? {} : { preparation: outcome.preparation }),
   };
 }
@@ -334,66 +382,31 @@ export function consumeRecordingGpuDriven(
   return { kind: 'ready' as const, ...consumed, gpuInput: input, prepared: preparation?.prepared };
 }
 
-/**
- * Register `render-gpu-driven-prepare` (RenderQueue, after
- * `render-ssr-admission`): each view admitted this frame selects whether its
- * frame keeps the GPU-driven lane, queries the execution plan of the GPU
- * Scene it staged, and stores a frame-stamped outcome. A view without an
- * admission stores `unavailable` and a rejected query `failed`; the system
- * never throws.
- */
 export function registerGpuDrivenPrepareSystem(world: World): void {
-  const systemToken1 = defineSystem({
-    sets: [RenderGpuDrivenPrepareOrder],
-    commands: 'none',
+  registerViewOutcomeSystem<ViewGpuDrivenOutcome, 'ViewGpuDriven'>(world, {
+    schedule: RenderQueue,
     name: RENDER_GPU_DRIVEN_PREPARE_SYSTEM,
+    set: RenderGpuDrivenPrepareOrder,
     after: [RenderSsrAdmissionOrder],
-    queries: [
-      {
-        read: [ViewPassPlans, ViewSsrAdmission],
-        optional: [ViewStandardLighting, ViewGpuDrivenPrepareInput, ViewGpuDriven],
-      },
-    ],
-    fn: (world, [views]) => {
-      const frame = renderSubmission(world).frame;
-      const first: { entity: EntityHandle; state: ViewGpuDrivenState }[] = [];
-
-      views.forEach((row) => {
-        const entity = row.entity;
-
-        if (viewSsrAdmissionOf(world, entity) === undefined) return;
-        const stored = readViewField(world, entity, ViewGpuDriven, 'state');
-        const previous =
-          stored === undefined
-            ? undefined
-            : world.resolveUniqueRef<ViewGpuDrivenState>(stored).unwrap();
-        if (previous?.frame === frame) return;
-        const staged = world
-          .resolveUniqueRef<ViewPassPlanQueue>(
-            requireViewField(world, entity, ViewPassPlans, 'state'),
-          )
-          .unwrap().staged;
-        const outcome = prepareViewGpuDriven(
-          world,
+    read: [ViewPassPlans, ViewSsrAdmission],
+    optional: [ViewStandardLighting, ViewGpuDrivenPrepareInput],
+    component: ViewGpuDriven,
+    frameOf: (w) => renderSubmission(w).frame,
+    skipCurrent: true,
+    evaluate: (w, entity) => {
+      if (viewSsrAdmissionOf(w, entity) === undefined) return SKIP_VIEW_OUTCOME;
+      const staged = requireViewState<ViewPassPlanQueue>(w, entity, ViewPassPlans).staged;
+      return prepareViewGpuDriven(
+        w,
+        entity,
+        selectViewGpuDriven(
+          w,
           entity,
-          selectViewGpuDriven(world, entity, staged?.gpuDrivenScene),
-        );
-        if (previous === undefined) {
-          first.push({ entity: entity, state: { frame, outcome } });
-          return;
-        }
-        previous.frame = frame;
-        previous.outcome = outcome;
-      });
-      // A view's first selection attaches its component after the iteration.
-      for (const { entity, state } of first)
-        world
-          .addComponent(entity, {
-            component: ViewGpuDriven,
-            data: { state: world.allocUniqueRef('ViewGpuDriven', state) },
-          })
-          .unwrap();
+          staged?.gpuDrivenScene,
+          staged !== undefined &&
+            (staged.materials.hasMedium || staged.preparation?.hasMedium === true),
+        ),
+      );
     },
   });
-  world.addSystem(RenderQueue, systemToken1).unwrap();
 }

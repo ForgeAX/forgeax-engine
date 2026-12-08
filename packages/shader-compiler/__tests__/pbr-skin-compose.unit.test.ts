@@ -56,9 +56,18 @@ function loadEngineImports(): Record<string, string> {
     'forgeax_cloud::shadow': read('cloud/shadow.wgsl'),
     'forgeax_standard::cluster_texture_data': read('cluster-texture-data.wgsl'),
     'forgeax_standard::cluster': read('standard-cluster.wgsl'),
+    'forgeax_standard::cluster_layout': read('standard-cluster-layout.wgsl'),
     'forgeax_pbr::brdf': read('brdf.wgsl'),
     'forgeax_pbr::specular_aa': read('specular-aa.wgsl'),
+    'forgeax_material::fragment_output': read('material/fragment-output.wgsl'),
+    'forgeax_view::tone_mapping': read('tone-mapping.wgsl'),
+    'forgeax_view::output_encoding': read('output-encoding.wgsl'),
     'forgeax_material::alpha_hash': read('alpha-hash.wgsl'),
+    'forgeax_material::fragment_output': read('material/fragment-output.wgsl'),
+    'forgeax_view::tone_mapping': read('tone-mapping.wgsl'),
+    'forgeax_view::output_encoding': read('output-encoding.wgsl'),
+    'forgeax_scene_temporal': read('scene-temporal.wgsl'),
+    'forgeax_pbr::planar_reflection': read('planar-reflection.wgsl'),
     'forgeax_material::oit': read('oit.wgsl'),
     'forgeax_pbr::temporal': read('pbr-temporal.wgsl'),
     'forgeax_pbr::ibl_shared': read('ibl-shared.wgsl'),
@@ -87,11 +96,13 @@ function loadEngineImports(): Record<string, string> {
     'forgeax_pbr::clearcoat': read('material/physical/clearcoat.wgsl'),
     'forgeax_pbr::anisotropy': read('material/physical/anisotropy.wgsl'),
     'forgeax_pbr::sheen': read('material/physical/sheen.wgsl'),
+    'forgeax_material::thin_translucent': read('thin-translucent.wgsl'),
     'forgeax_pbr::iridescence': read('material/physical/iridescence.wgsl'),
     'forgeax_material::surface_v1': read('surface_v1.wgsl'),
     'forgeax_material::surface_sampling': read('surface-sampling.wgsl'),
     'forgeax_material::default_standard_surface': read('default_standard_surface.wgsl'),
     'forgeax_material::standard_physical_inputs': read('material/standard-physical-inputs.wgsl'),
+    'forgeax_material::standard_raster_surface': read('material/standard-raster-surface.wgsl'),
     'forgeax_material::standard_surface_maps': read('material/standard-surface-maps.wgsl'),
     'forgeax_material::slot::surface': read('default_standard_surface.wgsl').replace(
       /^\s*#define_import_path\s+[^\n]+/m,
@@ -106,9 +117,14 @@ describe('T-32 — default-standard-pbr-skin.wgsl compose test', () => {
   let composedWgsl: string;
 
   beforeAll(async () => {
+    const basePath = join(import.meta.dirname, '..', '..', 'shader', 'src', 'default-standard-pbr.wgsl');
     const srcPath = join(import.meta.dirname, '..', '..', 'shader', 'src', 'default-standard-pbr-skin.wgsl');
-    let source = readFileSync(srcPath, 'utf8');
-    source = source.replace(/^\s*#pragma\s+(?!material_slot\b).*$/gm, '');
+    const { stockShaderVariants } = await import('../src/stock-shader-families.js');
+    const skinSource = stockShaderVariants('default-standard-pbr.wgsl', readFileSync(basePath, 'utf8'))?.find(
+      (variant) => variant.fileName === 'default-standard-pbr-skin.wgsl',
+    )?.source;
+    if (skinSource === undefined) throw new Error('Missing stock default-standard-pbr-skin.wgsl variant');
+    const source = skinSource.replace(/^\s*#pragma\s+(?!material_slot\b).*$/gm, '');
     const r = await compileShader(source, {
       id: srcPath,
       imports: engineImports,

@@ -12,6 +12,7 @@ import type { MaterialFrame } from '../scene/material-dispatch';
 import { recordContext } from '../world/view-record-context';
 import { CardCaptureScheduler } from './card-capture-schedule';
 import { packCardLookupProjections } from './card-lookup';
+import { cardProjectionBufferBytes, rebuildCardOwnerIndex } from './card-owner-index';
 import { CardReceiverGeometry } from './card-receiver';
 import { type CardResidencyFocus, cardResidencyScore, rankCardResidency } from './card-residency';
 import { fieldLocalBounds, worldBounds } from './field-edit';
@@ -19,7 +20,8 @@ import {
   createGlobalSdfCardLookupRecorder,
   GLOBAL_SDF_CARD_LOOKUP_WGSL,
 } from './global-card-lookup';
-import type { packGlobalSdfComposition } from './global-sdf';
+import type { planGlobalSdfComposition } from './global-sdf';
+import { createRayBuffer } from './global-sdf-buffers.js';
 import { IRRADIANCE_FIELD_SURFACE_BYTES } from './irradiance-field';
 import { prepareSurfaceMaterialTextures } from './material-residency';
 import { createProbeCardSupportRecorder, PROBE_CARD_SUPPORT_WGSL } from './probe-card-support';
@@ -31,8 +33,6 @@ import {
   type SurfaceCapture,
   type SurfaceCaptureSource,
 } from './surface-cards';
-
-const CARD_PROJECTION_BYTES = 80;
 
 type TexturePreparation = Extract<
   ReturnType<GpuResidencyCache['prepareTextureResidencyForGraph']>,
@@ -86,7 +86,7 @@ export async function prepareProbeCards(
   sources: readonly SceneFieldSource[],
   instances: readonly SdfMeshInstance[],
   globalSources: Extract<
-    ReturnType<typeof packGlobalSdfComposition>,
+    ReturnType<typeof planGlobalSdfComposition>,
     { ok: true }
   >['value']['sources'],
   profile: NonNullable<StandardProbeGlobal['cards']>,
@@ -471,22 +471,14 @@ export async function prepareProbeCards(
       globalSources.map((s) => ({ instanceId: s.instanceId, key: s.geometryKey })),
       prepared,
     );
-    let projectionBytes = packedProjections.bytes;
-    if (editable) {
-      // Spare lookup rows match no instance until an add claims their tiles.
-      projectionBytes = new Uint8Array(Math.max(1, capture.capacity) * CARD_PROJECTION_BYTES);
-      projectionBytes.set(packedProjections.bytes.subarray(0, packedProjections.count * 80));
-      const view = new DataView(projectionBytes.buffer);
-      for (let row = packedProjections.count; row < capture.capacity; row++)
-        view.setUint32(row * CARD_PROJECTION_BYTES + 64, 0xffffffff, true);
-    }
+    const cardCapacity = Math.max(1, editable ? capture.capacity : packedProjections.count);
+    const projectionBytes = cardProjectionBufferBytes(cardCapacity);
+    projectionBytes.set(packedProjections.bytes.subarray(0, packedProjections.count * 80));
+    rebuildCardOwnerIndex(projectionBytes, packedProjections.count);
     const projections = { bytes: projectionBytes, count: packedProjections.count };
     const buffer = (label: string, data: Uint8Array, uniform = false) => {
-      const value = device
-        .createBuffer({ label, size: data.byteLength, usage: (uniform ? 64 : 128) | 12 })
-        .unwrap();
+      const value = createRayBuffer(device, label, data, (uniform ? 64 : 128) | 12).unwrap();
       owned.push(value);
-      device.queue.writeBuffer(value, 0, data).unwrap();
       return { buffer: value, size: data.byteLength };
     };
     const cards = {

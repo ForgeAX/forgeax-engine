@@ -157,9 +157,9 @@ const groups = [...new Set(steps.map(([owner]) => owner).filter((owner) => owner
 // Keep the long plugin journey away from both POINT browser tails. Modeling
 // is the last GPU owner on its lane.
 const shards = [
-  ['contracts', 'engine-only', 'workspace-resources'],
-  ['game3d', 'lifecycle', 'diagnostic-pack-save', 'diagnostic-gpu-array'],
-  ['plugin', 'workspace', 'runtime-js'],
+  ['contracts', 'engine-only', 'workspace-resources', 'runtime-js'],
+  ['game3d'],
+  ['plugin', 'workspace', 'lifecycle', 'diagnostic-pack-save', 'diagnostic-gpu-array'],
   ['diagnostic-pages', 'modeling'],
 ];
 if (process.argv.includes('--list-shards')) {

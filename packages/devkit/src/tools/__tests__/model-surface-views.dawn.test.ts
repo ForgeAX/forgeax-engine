@@ -2,7 +2,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promi
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createModelRenderTool } from '../model-render.js';
+import { createModelRenderTool } from '../model-image-commands.js';
 
 /**
  * Surface-quality views of model.render on the real Renderer: zebra stripes, curvature

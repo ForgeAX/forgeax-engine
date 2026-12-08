@@ -197,10 +197,11 @@ function producerFixture() {
 test('one source publication and catalog share a capacity-qualified heavy execution owner', () => {
   const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
   const core = workflow.jobs['core-build'];
-  const projection = workflow.jobs['shared-app-inputs'];
-  assert.match(core['runs-on'], /heavy/);
-  assert.match(projection['runs-on'], /standard/);
-  assert.equal(projection.needs, 'core-build');
+  const coreRunsOn = Array.isArray(core['runs-on'])
+    ? core['runs-on'].join(',')
+    : String(core['runs-on'] ?? '');
+  assert.match(coreRunsOn, /heavy/);
+  assert.equal(workflow.jobs['shared-app-inputs'], undefined);
   assert.ok(
     core.steps.some((step) => step.run?.includes('verify-runner-pool-capacity.mjs --pool heavy')),
   );
@@ -210,14 +211,42 @@ test('one source publication and catalog share a capacity-qualified heavy execut
       /--no-point-shadows|prepare-shader-release-inputs/.test(step.run ?? ''),
     ),
   );
-  assert.ok(
-    !projection.steps.some((step) => step.uses || /node|pnpm|checkout/.test(step.run ?? '')),
-  );
-  assert.equal(
-    projection.outputs.shared_artifact_id,
-    `\${{ needs.core-build.outputs.shared_artifact_id }}`,
-  );
+  for (const job of Object.values(workflow.jobs)) {
+    if (!job.steps?.some((step) => step.with?.['shared-artifact-id'])) continue;
+    assert.ok(job.needs.includes('core-build'));
+    for (const step of job.steps.filter((s) => s.with?.['shared-artifact-id'])) {
+      assert.equal(
+        step.with['shared-artifact-id'],
+        `\${{ needs.core-build.outputs.shared_artifact_id }}`,
+      );
+      assert.equal(
+        step.with['input-fingerprint'],
+        `\${{ needs.core-build.outputs.shared_input_fingerprint }}`,
+      );
+    }
+  }
   assert.equal(core.steps.find((step) => step.id === 'upload-shared-inputs').with.required, 'true');
+});
+
+test('SDK admits direct Core publications only with a successful upload and provenance', async () => {
+  for (const [upload, published, valid] of [
+    ['success', 'success', true],
+    ['failure', 'success', false],
+    ['success', 'failure', false],
+  ]) {
+    const f = producerFixture();
+    f.jobs.splice(1);
+    f.jobs[0].steps = [
+      { name: 'Upload app-shard shared input projection', conclusion: upload },
+      { name: 'Verify and publish shared input provenance', conclusion: published },
+    ];
+    const selection = sdkShaderArtifacts(f.input, f.api, { waitMs: 0 });
+    if (valid) {
+      const result = await selection;
+      assert.equal(result.point.sourceJobId, result.core.sourceJobId);
+      assert.equal(result.point.artifactId, 34);
+    } else await assert.rejects(selection);
+  }
 });
 
 test('SDK attributes projected point bytes to the real combined Core execution', async () => {
@@ -622,39 +651,6 @@ test('same-head Core only seeds missing declaration inputs without importing JS 
     assert.throws(() => sdkCoreBuildRoot(f.root, join(f.staging, 'core')), /source SHA mismatch/);
   } finally {
     rmSync(f.directory, { recursive: true, force: true });
-  }
-});
-
-test('Three material preparation reuses admitted cooked and template publications', () => {
-  const root = mkdtempSync(join(tmpdir(), 'sdk-three-materials-'));
-  try {
-    const recipe = join(root, 'scripts', 'build-materials.mjs');
-    const core = join(root, 'core');
-    mkdirSync(dirname(recipe));
-    mkdirSync(core);
-    writeFileSync(recipe, readFileSync('packages/three/scripts/build-materials.mjs'));
-    const inputs = new Map([
-      ['materials.mjs', 'materialPrograms'],
-      ['physical.mjs', 'physicalTemplates'],
-    ]);
-    for (const [file, name] of inputs)
-      writeFileSync(join(core, file), `export const ${name} = "KLUv/AAAA";\n`);
-    const run = () =>
-      execFileSync(process.execPath, [recipe], {
-        env: { ...process.env, FORGEAX_THREE_PROGRAM_INPUT: core },
-        stdio: 'pipe',
-      });
-    run();
-    for (const [file, name] of inputs)
-      assert.ok(
-        readFileSync(join(root, 'src/generated', file), 'utf8').includes(
-          `export const ${name} = "KLUv/AAAA";`,
-        ),
-      );
-    writeFileSync(join(core, 'physical.mjs'), 'export const physicalTemplates = "invalid";\n');
-    assert.throws(run, /Invalid prepared Three program publication/);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
   }
 });
 

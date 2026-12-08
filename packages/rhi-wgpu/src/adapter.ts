@@ -1,5 +1,5 @@
-import type { RhiCanvasTarget } from '@forgeax/engine-rhi';
-import { projectAdapterCapabilities } from '@forgeax/engine-rhi';
+import type { RawAdapterInfoSource, RhiCanvasTarget } from '@forgeax/engine-rhi';
+import { projectAdapterCapabilities, projectAdapterInfo } from '@forgeax/engine-rhi';
 // packages/rhi-wgpu/src/adapter.ts — RhiAdapter / RhiCanvasContext shim
 // (w16 of feat-20260511-rhi-wgpu-impl).
 //
@@ -40,9 +40,9 @@ import {
   type RhiError,
   type Texture,
 } from '@forgeax/engine-rhi';
+import { probeFloatTextureCapabilities } from '@forgeax/engine-rhi/float-texture-capabilities';
 import { makeRhiDevice, type RawDeviceLike } from './device';
 import { adapterUnavailable, webgpuRuntimeError } from './errors';
-import { probeFloatTextureCapabilities } from './internal/float-texture-capabilities';
 
 /**
  * Minimal shape of a wgpu-wasm or navigator.gpu adapter that the TS shim
@@ -55,7 +55,7 @@ import { probeFloatTextureCapabilities } from './internal/float-texture-capabili
  * 2. The `RhiWgpuAdapter` wasm-bindgen handle (when the lazy-loaded wgpu
  *    wasm bundle drives the device request path).
  */
-interface RawAdapterLike {
+interface RawAdapterLike extends RawAdapterInfoSource {
   readonly features?: ReadonlySet<string> | { has(name: string): boolean } | undefined;
   readonly limits?: Readonly<Record<string, number>> | undefined;
   // forgeax-async-whitelist: wasm-bindgen — wgpu-wasm `Adapter.requestDevice()` raw entry
@@ -73,7 +73,9 @@ interface RawAdapterLike {
  *     RhiError factories (charter proposition 4 explicit failure).
  */
 export function makeRhiAdapter(rawAdapter: RawAdapterLike): RhiAdapter {
+  const info = projectAdapterInfo(rawAdapter);
   return {
+    ...(info === undefined ? {} : { info }),
     ...projectAdapterCapabilities(
       rawAdapter.features as unknown as ReadonlySet<GPUFeatureName> | undefined,
       rawAdapter.limits as unknown as Record<string, unknown> | undefined,
@@ -99,7 +101,7 @@ export function makeRhiAdapter(rawAdapter: RawAdapterLike): RhiAdapter {
         const floatTextureCapabilities = hasValidationScopes
           ? await probeFloatTextureCapabilities(rawDevice as unknown as GPUDevice)
           : undefined;
-        const { device } = makeRhiDevice(rawDevice, floatTextureCapabilities);
+        const { device } = makeRhiDevice(rawDevice, floatTextureCapabilities, info);
         return ok(device);
       } catch (e) {
         return webgpuRuntimeError(e);

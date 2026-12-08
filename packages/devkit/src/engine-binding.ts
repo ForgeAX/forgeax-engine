@@ -5,7 +5,9 @@ import type { LoadScriptablePackOptions } from '@forgeax/engine-pack/source-node
 import { sha256 } from '@forgeax/engine-types';
 import {
   filesystemPathRelative,
+  hashFile,
   isMissingPathError,
+  mapFileHashes,
   pathExists,
   writeFileAtomic,
 } from './filesystem-path.js';
@@ -88,34 +90,31 @@ interface PackageManifest extends Readonly<Record<string, unknown>> {
 const bindingFile = (root: string): string => resolve(root, '.forgeax', 'engine-binding.json');
 
 function parseBinding(value: unknown, path: string): CommandResult<EngineBinding> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
     return failCommand(
       'engine-binding-invalid',
       'engine-binding.json to contain one object',
       'Run forgeax project engine unlink, then select a binding again.',
       { path },
     );
-  }
   const candidate = value as {
     readonly schemaVersion?: unknown;
     readonly path?: unknown;
   };
-  if (candidate.schemaVersion !== ENGINE_BINDING_SCHEMA_VERSION) {
+  if (candidate.schemaVersion !== ENGINE_BINDING_SCHEMA_VERSION)
     return failCommand(
       'engine-binding-version-unsupported',
       `engine-binding.json schemaVersion ${ENGINE_BINDING_SCHEMA_VERSION}`,
       'Upgrade the SDK or remove the stale binding with forgeax project engine unlink.',
       { path, schemaVersion: candidate.schemaVersion ?? null },
     );
-  }
-  if (typeof candidate.path !== 'string' || candidate.path.length === 0) {
+  if (typeof candidate.path !== 'string' || candidate.path.length === 0)
     return failCommand(
       'engine-binding-path-missing',
       'engine-binding.json to contain one non-empty local Engine path',
       'Run forgeax project engine use-local <engine-directory>.',
       { path },
     );
-  }
   return completeCommand({
     schemaVersion: ENGINE_BINDING_SCHEMA_VERSION,
     path: resolve(candidate.path),
@@ -276,11 +275,10 @@ async function collectRuntimeFiles(
     if (info?.isFile()) paths.add(path);
   }
 
-  const result: EngineRuntimeFile[] = [];
-  for (const path of [...paths].sort()) {
-    result.push({ path, digest: digestValue(await readFile(resolve(packageRoot, path))) });
-  }
-  return result;
+  return mapFileHashes(packageRoot, [...paths].sort(), (path, { sha256 }) => ({
+    path,
+    digest: `sha256:${sha256}`,
+  }));
 }
 
 function runtimeDigest(files: readonly EngineRuntimeFile[]): string {
@@ -326,9 +324,8 @@ function packageEntry(manifest: PackageManifest): string | undefined {
 
 async function readManifest(path: string): Promise<PackageManifest> {
   const value = JSON.parse(await readFile(path, 'utf8')) as unknown;
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
     throw new Error(`engine-package-manifest-invalid: ${path}`);
-  }
   return value as PackageManifest;
 }
 
@@ -352,23 +349,38 @@ export async function enginePackageRuntimeIdentity(packageRoot: string): Promise
   );
 }
 
-export async function inspectEngineWorkspace(
+export interface EngineWorkspacePackage {
+  readonly root: string;
+  readonly manifest: Readonly<Record<string, unknown>>;
+}
+
+/** A resolver retains only the manifests which passed inspection. */
+export async function inspectedEnginePackages(workspaceInput: string) {
+  const result = await inspectEnginePackages(
+    workspaceInput,
+    (manifest, { name, root }) => [name, { root, manifest }] as const,
+  );
+  if (!result.ok) throw new Error(`${result.error.code}: ${result.error.hint}`);
+  return new Map(result.value);
+}
+
+async function inspectEnginePackages<T>(
   workspaceInput: string,
-): Promise<CommandResult<EngineWorkspaceStatus>> {
+  project: (manifest: PackageManifest, status: EnginePackageStatus) => T,
+): Promise<CommandResult<T[]>> {
   const root = resolve(workspaceInput);
   const packageRoot = resolve(root, 'packages');
   try {
     await access(resolve(root, 'pnpm-workspace.yaml'));
-    const packages: EnginePackageStatus[] = [];
+    const packages: T[] = [];
     for await (const { name, root: packagePath, manifest } of enginePackageManifests(packageRoot)) {
-      if (typeof manifest.version !== 'string') {
+      if (typeof manifest.version !== 'string')
         return failCommand(
           'engine-package-version-missing',
           'every local Engine package to declare a version',
           'Restore the package manifest version before selecting a local Engine.',
           { package: name, root: packagePath },
         );
-      }
       const target = packageEntry(manifest);
       const entryPath = target === undefined ? undefined : resolve(packagePath, target);
       const runtimeFiles = await collectRuntimeFiles(packagePath, manifest);
@@ -378,59 +390,35 @@ export async function inspectEngineWorkspace(
         const entryRelative = packageRelativePath(packagePath, entryPath);
         const runtimeEntry = runtimeFiles.find((file) => file.path === entryRelative);
         const [digest, metadata] = await Promise.all([
-          runtimeEntry?.digest ?? readFile(entryPath).then(digestValue),
+          runtimeEntry?.digest ?? hashFile(entryPath).then((hash) => `sha256:${hash.sha256}`),
           stat(entryPath),
         ]);
         entryDigest = digest;
         builtAt = metadata.mtime.toISOString();
       }
-      packages.push({
-        name,
-        root: packagePath,
-        version: manifest.version,
-        entry: entryPath ?? null,
-        built: entryDigest !== null,
-        entryDigest,
-        manifestDigest: manifestDigest(manifest),
-        runtimeDigest: runtimeDigest(runtimeFiles),
-        runtimeFiles,
-        builtAt,
-      });
+      packages.push(
+        project(manifest, {
+          name,
+          root: packagePath,
+          version: manifest.version,
+          entry: entryPath ?? null,
+          built: entryDigest !== null,
+          entryDigest,
+          manifestDigest: manifestDigest(manifest),
+          runtimeDigest: runtimeDigest(runtimeFiles),
+          runtimeFiles,
+          builtAt,
+        }),
+      );
     }
-    packages.sort((a, b) => a.name.localeCompare(b.name));
-    if (packages.length === 0) {
+    if (packages.length === 0)
       return failCommand(
         'engine-workspace-empty',
         'the local Engine workspace to contain @forgeax/engine packages',
         'Pass the Engine repository or its source/engine SDK directory.',
         { root, packageRoot },
       );
-    }
-    const versions = [...new Set(packages.map((item) => item.version))].sort();
-    const missingBuilds = packages.filter((item) => !item.built).map((item) => item.name);
-    const builtAt =
-      packages
-        .flatMap((item) => (item.builtAt === null ? [] : [item.builtAt]))
-        .sort()
-        .at(-1) ?? null;
-    const digest = digestValue(
-      packages
-        .map(
-          ({ name, version, entryDigest, manifestDigest, runtimeDigest, runtimeFiles }) =>
-            `${name}\0${version}\0${entryDigest ?? 'unbuilt'}\0${manifestDigest}\0${runtimeDigest}\0${runtimeFiles.map((file) => `${file.path}\0${file.digest}`).join('\0')}`,
-        )
-        .join('\n'),
-    );
-    return completeCommand({
-      root,
-      packageCount: packages.length,
-      builtPackages: packages.length - missingBuilds.length,
-      missingBuilds,
-      versions,
-      packages,
-      digest,
-      builtAt,
-    });
+    return completeCommand(packages);
   } catch (cause) {
     return failCommand(
       isMissingPathError(cause) ? 'engine-workspace-missing' : 'engine-workspace-unreadable',
@@ -439,6 +427,39 @@ export async function inspectEngineWorkspace(
       { root, packageRoot, reason: cause instanceof Error ? cause.message : String(cause) },
     );
   }
+}
+
+export async function inspectEngineWorkspace(
+  workspaceInput: string,
+): Promise<CommandResult<EngineWorkspaceStatus>> {
+  const result = await inspectEnginePackages(workspaceInput, (_, status) => status);
+  if (!result.ok) return result;
+  const packages = result.value.sort((a, b) => a.name.localeCompare(b.name));
+  const versions = [...new Set(packages.map((item) => item.version))].sort();
+  const missingBuilds = packages.filter((item) => !item.built).map((item) => item.name);
+  const builtAt =
+    packages
+      .flatMap((item) => (item.builtAt === null ? [] : [item.builtAt]))
+      .sort()
+      .at(-1) ?? null;
+  const digest = digestValue(
+    packages
+      .map(
+        ({ name, version, entryDigest, manifestDigest, runtimeDigest, runtimeFiles }) =>
+          `${name}\0${version}\0${entryDigest ?? 'unbuilt'}\0${manifestDigest}\0${runtimeDigest}\0${runtimeFiles.map((file) => `${file.path}\0${file.digest}`).join('\0')}`,
+      )
+      .join('\n'),
+  );
+  return completeCommand({
+    root: resolve(workspaceInput),
+    packageCount: packages.length,
+    builtPackages: packages.length - missingBuilds.length,
+    missingBuilds,
+    versions,
+    packages,
+    digest,
+    builtAt,
+  });
 }
 
 function projectDependencyMode(
@@ -551,13 +572,12 @@ export async function engineUseLocalCommand(
   options: EngineBindingCommandOptions,
 ): Promise<CommandResult<EngineStatusReport>> {
   const root = resolve(options.root ?? process.cwd());
-  if (options.path === undefined || options.path.trim().length === 0) {
+  if (options.path === undefined || options.path.trim().length === 0)
     return failCommand(
       'engine-binding-path-missing',
       'forgeax project engine use-local <engine-directory>',
       'Pass the local Engine repository or SDK source directory.',
     );
-  }
   let localPath: string;
   try {
     localPath = await realpath(resolve(root, options.path));
@@ -604,7 +624,7 @@ export async function engineDoctorCommand(
   const status = await engineStatusCommand(options);
   if (!status.ok) return status;
   if (status.value.diagnostic !== undefined) return { ok: false, error: status.value.diagnostic };
-  if (!status.value.healthy) {
+  if (!status.value.healthy)
     return failCommand(
       status.value.mode === 'local' ? 'engine-local-build-missing' : 'engine-sdk-unresolved',
       'the selected Engine binding to resolve to built packages',
@@ -613,6 +633,5 @@ export async function engineDoctorCommand(
         : 'Run pnpm install in the game project or select a valid local Engine checkout.',
       { status: status.value },
     );
-  }
   return status;
 }

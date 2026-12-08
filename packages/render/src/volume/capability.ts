@@ -4,6 +4,8 @@ import { Transform } from '@forgeax/engine-scene';
 import { DirectionalLight } from '../components/directional-light';
 import { PointLight } from '../components/point-light';
 import { SpotLight } from '../components/spot-light';
+import type { ExtractedVolumetricFog } from '../render-system-extract';
+import type { ViewLights } from '../world/render-lights';
 
 /**
  * The single capability predicate for the authored volumetric-fog producer.
@@ -15,6 +17,27 @@ export function hasVolumetricFogCapability(
   shaders: unknown,
 ): boolean {
   return caps.compute && caps.storageTexture && shaders !== undefined;
+}
+
+/** The selected light must be admitted by the current view. */
+export function hasSelectedVolumeLight(
+  lights: ViewLights,
+  volumetricFog: ExtractedVolumetricFog,
+): boolean {
+  switch (volumetricFog.lightKind) {
+    case undefined:
+      return lights.directional !== undefined;
+    case 'spot':
+      return lights.spot.some((light) => light.entity === volumetricFog.lightEntity);
+    case 'point':
+      return lights.point.some((light) => light.entity === volumetricFog.lightEntity);
+    case 'directional':
+      return (
+        lights.directional !== undefined && lights.directional.entity === volumetricFog.lightEntity
+      );
+    default:
+      return false;
+  }
 }
 
 export type VolumetricFogLightKind = 'directional' | 'point' | 'spot';
@@ -58,42 +81,39 @@ export function resolveVolumetricFogLightPair(
   point: EntityHandle,
   spot: EntityHandle,
 ): VolumetricFogLightPairResolution {
-  const expected = 'PointLight + SpotLight in the same World' as const;
-  if (!world.get(point, Entity).ok || !world.get(spot, Entity).ok) {
-    return {
-      status: 'unresolved',
-      reason: 'missing-entity',
-      point,
-      spot,
-      expected,
-      actual: 'point or spot entity is absent from this World',
-      hint: 'assign two live entities from the same World and retry',
-    };
-  }
-  if (point === spot) {
-    return {
-      status: 'unresolved',
-      reason: 'same-entity',
-      point,
-      spot,
-      expected,
-      actual: 'PointLight and SpotLight share one EntityHandle',
-      hint: 'spawn PointLight and SpotLight on two different entities',
-    };
-  }
+  const unresolved = (
+    reason: 'missing-entity' | 'same-entity' | 'wrong-component',
+    actual: string,
+    hint: string,
+  ): VolumetricFogLightPairResolution => ({
+    status: 'unresolved',
+    reason,
+    point,
+    spot,
+    expected: 'PointLight + SpotLight in the same World',
+    actual,
+    hint,
+  });
+  if (!world.get(point, Entity).ok || !world.get(spot, Entity).ok)
+    return unresolved(
+      'missing-entity',
+      'point or spot entity is absent from this World',
+      'assign two live entities from the same World and retry',
+    );
+  if (point === spot)
+    return unresolved(
+      'same-entity',
+      'PointLight and SpotLight share one EntityHandle',
+      'spawn PointLight and SpotLight on two different entities',
+    );
   const pointValid = world.hasComponent(point, PointLight) && world.hasComponent(point, Transform);
   const spotValid = world.hasComponent(spot, SpotLight) && world.hasComponent(spot, Transform);
-  if (!pointValid || !spotValid) {
-    return {
-      status: 'unresolved',
-      reason: 'wrong-component',
-      point,
-      spot,
-      expected,
-      actual: `pointValid=${pointValid}; spotValid=${spotValid}`,
-      hint: 'attach PointLight and SpotLight with Transform to separate same-World entities',
-    };
-  }
+  if (!pointValid || !spotValid)
+    return unresolved(
+      'wrong-component',
+      `pointValid=${pointValid}; spotValid=${spotValid}`,
+      'attach PointLight and SpotLight with Transform to separate same-World entities',
+    );
   return { status: 'available', mode: 'point-spot', point, spot };
 }
 
@@ -102,55 +122,53 @@ export function resolveVolumetricFogLightPair(
  * PointLight is a valid primary selection for the exact Point+Spot pair.
  * EntityHandle has no portable world tag, so a handle absent from this World
  * (the same World contract) is reported as missing-entity;
- * is reported as missing-entity; callers must not manufacture a light.
+ * callers must not manufacture a light.
  */
 export function resolveSelectedVolumetricLight(
   world: World,
   entity: EntityHandle,
 ): VolumetricFogLightResolution {
-  const expected = 'DirectionalLight | PointLight | SpotLight' as const;
-  if (!world.get(entity, Entity).ok) {
-    return {
-      status: 'unresolved',
-      reason: 'missing-entity',
-      entity,
-      expected,
-      actual: 'missing or foreign World entity',
-      hint: 'assign VolumetricFog.light to a live DirectionalLight or SpotLight in this World',
-    };
-  }
+  const unresolved = (
+    reason: 'missing-entity' | 'wrong-component' | 'ambiguous',
+    actual: string,
+    hint: string,
+  ): VolumetricFogLightResolution => ({
+    status: 'unresolved',
+    reason,
+    entity,
+    expected: 'DirectionalLight | PointLight | SpotLight',
+    actual,
+    hint,
+  });
+  if (!world.get(entity, Entity).ok)
+    return unresolved(
+      'missing-entity',
+      'missing or foreign World entity',
+      'assign VolumetricFog.light to a live DirectionalLight or SpotLight in this World',
+    );
   const hasDirectional = world.hasComponent(entity, DirectionalLight);
   const hasSpot = world.hasComponent(entity, SpotLight);
-  if (hasDirectional && hasSpot) {
-    return {
-      status: 'unresolved',
-      reason: 'ambiguous',
-      entity,
-      expected,
-      actual: 'DirectionalLight + SpotLight',
-      hint: 'remove one mutually exclusive light component from the selected entity',
-    };
-  }
+  if (hasDirectional && hasSpot)
+    return unresolved(
+      'ambiguous',
+      'DirectionalLight + SpotLight',
+      'remove one mutually exclusive light component from the selected entity',
+    );
   if (hasDirectional) return { status: 'available', entity, kind: 'directional' };
-  if (world.hasComponent(entity, PointLight) && world.hasComponent(entity, Transform)) {
+  if (world.hasComponent(entity, PointLight) && world.hasComponent(entity, Transform))
     return { status: 'available', entity, kind: 'point' };
-  }
-  if (hasSpot && world.hasComponent(entity, Transform)) {
+  if (hasSpot && world.hasComponent(entity, Transform))
     return { status: 'available', entity, kind: 'spot' };
-  }
   const actual = hasSpot
     ? 'SpotLight without Transform'
     : world.hasComponent(entity, PointLight)
       ? 'PointLight'
       : 'other component';
-  return {
-    status: 'unresolved',
-    reason: 'wrong-component',
-    entity,
-    expected,
+  return unresolved(
+    'wrong-component',
     actual,
-    hint: 'add exactly one supported light component and a Transform for PointLight or SpotLight in the same World',
-  };
+    'add exactly one supported light component and a Transform for PointLight or SpotLight in the same World',
+  );
 }
 
 export interface IntegratedVolumeResource {

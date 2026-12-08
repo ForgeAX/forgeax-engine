@@ -5,7 +5,6 @@ import { GPU_SCENE_LAYOUTS, gpuSceneWgsl } from '../gpu-scene-schema';
 import { SKIN_INPUT_WGSL } from '../scene/skin-inputs.wgsl';
 import { LOD_PROJECTION_WGSL } from './lod-projection.wgsl';
 import { SHADOW_LOD_COARSEST } from './production-raster-lod';
-import { shadowCameraCullWgsl } from './shadow-camera-cull.wgsl';
 import { SKIN_BOUNDS_WGSL } from './skin-bounds.wgsl';
 import { SKIN_DEMAND_WGSL } from './skin-demand.wgsl';
 import {
@@ -405,14 +404,16 @@ fn belowMinDiameter(primitive: PrimitiveRecord, world: mat4x4<f32>) -> bool {
   return across * 2.0 < view.minCasterDiameter;
 }
 
-// One height per primitive from its root transform: every instance of a
-// primitive shares the root's LOD level, as on the CPU reference.
-fn primitiveHeight(primitive: PrimitiveRecord, rootWorld: mat4x4<f32>) -> f32 {
+// One height per candidate from its composed instance transform (root *
+// instance row), the same matrix the frustum and occlusion tests use. Every
+// Instances row therefore selects its own level, as the CPU lane does; a
+// plain entity's instance row is identity, so its height is unchanged.
+fn candidateHeight(primitive: PrimitiveRecord, world: mat4x4<f32>) -> f32 {
   if ((primitive.flags & 2u) == 0u) { return LOD_INVALID_HEIGHT; }
   return projectedHeight(
     primitive.localBoundsMin.xyz,
     primitive.localBoundsMax.xyz,
-    rootWorld,
+    world,
     view.lod,
   );
 }
@@ -471,13 +472,13 @@ fn resetView(@builtin(global_invocation_id) id: vec3<u32>) {
 fn candidateLod(
   candidate: CandidateRecord,
   primitive: PrimitiveRecord,
-  rootWorld: mat4x4<f32>,
+  world: mat4x4<f32>,
 ) -> LodCrossfade {
   let lodCount = (batchWord(candidate.batchIndex, 6u) >> 1u) & 15u;
   if (lodCount <= 1u) { return LodCrossfade(0u, 0.0, false); }
   let rows = batchLods(candidate.batchIndex, lodCount);
   let crossfade = batchWord(candidate.batchIndex, 9u) != 0u;
-  var height = primitiveHeight(primitive, rootWorld);
+  var height = candidateHeight(primitive, world);
   if (view.lod.clamp != 0u && height >= 0.0) {
     height = max(height, lodCoarsestHeight(${SHADOW_LOD_COARSEST}u, rows, lodCount));
   }
@@ -549,7 +550,7 @@ fn admitEarly(candidateIndex: u32, out: ptr<function, EarlyCandidate>) -> bool {
   let instance = instances[instanceIndex];
   let rootWorld = candidateRootWorld(candidate, primitive);
   let world = rootWorld * transforms[instance.transformIndex].currentWorld;
-  let lod = candidateLod(candidate, primitive, rootWorld);
+  let lod = candidateLod(candidate, primitive, world);
   // Selector counters describe the complete LOD population, including
   // candidates outside the frustum and candidates suppressed by the
   // per-view bitmap. Submission counters below remain compacted draw facts.
@@ -714,7 +715,7 @@ fn cullViewLate(@builtin(global_invocation_id) id: vec3<u32>) {
     candidateIndex,
     candidate,
     instanceIndex,
-    candidateLod(candidate, primitive, rootWorld),
+    candidateLod(candidate, primitive, world),
   );
 }
 
@@ -855,6 +856,22 @@ fn placeVisibleOrderLate(
 
 override INDIRECT_FIRST_INSTANCE: bool = false;
 
+fn writeIndirectArgs(
+  args: u32,
+  drawCount: u32,
+  instanceCount: u32,
+  drawFirst: u32,
+  drawBaseVertex: i32,
+  firstInstance: u32,
+  indexed: bool,
+) {
+  indirectArgs[args] = drawCount;
+  indirectArgs[args + 1u] = instanceCount;
+  indirectArgs[args + 2u] = drawFirst;
+  indirectArgs[args + 3u] = select(firstInstance, bitcast<u32>(drawBaseVertex), indexed);
+  indirectArgs[args + 4u] = select(0u, firstInstance, indexed);
+}
+
 fn finalizeBatch(batchIndex: u32, late: bool) {
   if (batchIndex >= view.batchCount) { return; }
   // Overflow is a failed generation, never a partially valid draw. Keep the
@@ -882,25 +899,30 @@ fn finalizeBatch(batchIndex: u32, late: bool) {
     } else if (indexed) {
       drawBaseVertex = bitcast<i32>(batchWord(batchIndex, 4u));
     }
-    indirectArgs[args] = drawCount;
-    indirectArgs[args + 1u] = visibleCount;
-    indirectArgs[args + 2u] = drawFirst;
     let segmentBase = batchWord(batchIndex, 0u) + level * batchWord(batchIndex, 8u);
-    let firstInstance = select(0u, segmentBase, INDIRECT_FIRST_INSTANCE);
-    indirectArgs[args + 3u] = select(firstInstance, bitcast<u32>(drawBaseVertex), indexed);
-    indirectArgs[args + 4u] = select(0u, firstInstance, indexed);
+    writeIndirectArgs(
+      args,
+      drawCount,
+      visibleCount,
+      drawFirst,
+      drawBaseVertex,
+      select(0u, segmentBase, INDIRECT_FIRST_INSTANCE),
+      indexed,
+    );
     if (late) {
       // Late items were appended after the early prefix of the same segment
       // and mirrored from the segment start of the late region: the late
       // command draws that mirror, the main command the union.
       let early = min(atomicLoad(&counters[earlyVisibleIndex(batchIndex, level)]), visibleCount);
-      let lateArgs = view.occlusion.lateArgsBase + args;
-      indirectArgs[lateArgs] = drawCount;
-      indirectArgs[lateArgs + 1u] = visibleCount - early;
-      indirectArgs[lateArgs + 2u] = drawFirst;
-      let lateFirstInstance = select(0u, view.occlusion.lateVisibleBase + segmentBase, INDIRECT_FIRST_INSTANCE);
-      indirectArgs[lateArgs + 3u] = select(lateFirstInstance, bitcast<u32>(drawBaseVertex), indexed);
-      indirectArgs[lateArgs + 4u] = select(0u, lateFirstInstance, indexed);
+      writeIndirectArgs(
+        view.occlusion.lateArgsBase + args,
+        drawCount,
+        visibleCount - early,
+        drawFirst,
+        drawBaseVertex,
+        select(0u, view.occlusion.lateVisibleBase + segmentBase, INDIRECT_FIRST_INSTANCE),
+        indexed,
+      );
     } else {
       atomicStore(&counters[earlyVisibleIndex(batchIndex, level)], visibleCount);
     }
@@ -922,9 +944,141 @@ fn finalizeViewLate(@builtin(global_invocation_id) id: vec3<u32>) {
  * The main-camera shadow caster cull. Only views that receive a camera cull
  * input compile it, so every other view keeps the smaller module.
  */
-export const GPU_DRIVEN_VIEW_SHADOW_CAMERA_WGSL = shadowCameraCullWgsl(
-  GPU_DRIVEN_VIEW_WGSL,
-  WORKGROUP_SIZE,
-  SHADOW_CAMERA_CULL_SLABS,
-  CAMERA_CULLED_COUNTER_OFFSET,
-);
+export const GPU_DRIVEN_VIEW_SHADOW_CAMERA_WGSL = /* wgsl */ `${GPU_DRIVEN_VIEW_WGSL}
+fn boxCorner(lo: vec3<f32>, hi: vec3<f32>, corner: u32) -> vec3<f32> {
+  return vec3<f32>(
+    select(lo.x, hi.x, (corner & 1u) != 0u),
+    select(lo.y, hi.y, (corner & 2u) != 0u),
+    select(lo.z, hi.z, (corner & 4u) != 0u),
+  );
+}
+
+fn ndcToUv(ndc: vec2<f32>) -> vec2<f32> {
+  return vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+}
+
+fn includeClipUv(
+  clip: vec4<f32>,
+  uvMin: ptr<function, vec2<f32>>,
+  uvMax: ptr<function, vec2<f32>>,
+  nearestDepth: ptr<function, f32>,
+) {
+  let ndc = clip.xyz / clip.w;
+  let uv = ndcToUv(ndc.xy);
+  *uvMin = min(*uvMin, uv);
+  *uvMax = max(*uvMax, uv);
+  *nearestDepth = max(*nearestDepth, ndc.z);
+}
+
+// Shadow maps use reversed Z with a zero clear, and a receiver is shadowed only
+// by stored depth > its own. Every receiver this caster can darken lies in its
+// dilated light-space rectangle between depth 0 (far) and its nearest light depth.
+fn shadowReceiversHidden(primitive: PrimitiveRecord, world: mat4x4<f32>) -> bool {
+  let cull = view.shadowCamera;
+  if (cull.enabled == 0u) { return false; }
+  var worldMin = vec3<f32>(3.0e38);
+  var worldMax = vec3<f32>(-3.0e38);
+  for (var corner = 0u; corner < 8u; corner += 1u) {
+    let point = (world * vec4<f32>(boundsCorner(primitive, corner), 1.0)).xyz;
+    worldMin = min(worldMin, point);
+    worldMax = max(worldMax, point);
+  }
+  if (casterBoxVisible(cull.camera, worldMin, worldMax)) { return false; }
+  worldMin -= vec3<f32>(cull.worldDilation);
+  worldMax += vec3<f32>(cull.worldDilation);
+  var lightMin = vec2<f32>(3.0e38);
+  var lightMax = vec2<f32>(-3.0e38);
+  var lightNearest = 0.0;
+  for (var corner = 0u; corner < 8u; corner += 1u) {
+    let clip = cull.lightViewProjection * vec4<f32>(boxCorner(worldMin, worldMax, corner), 1.0);
+    if (clip.w <= 1e-6) { return false; }
+    let ndc = clip.xyz / clip.w;
+    lightMin = min(lightMin, ndc.xy);
+    lightMax = max(lightMax, ndc.xy);
+    lightNearest = max(lightNearest, ndc.z);
+  }
+  lightMin = max(lightMin - vec2<f32>(cull.ndcDilation), vec2<f32>(-1.0));
+  lightMax = min(lightMax + vec2<f32>(cull.ndcDilation), vec2<f32>(1.0));
+  if (!all(lightMin < lightMax)) { return false; }
+  let lightTop = clamp(lightNearest, 0.0, 1.0);
+  for (var step = 0u; step < ${SHADOW_CAMERA_CULL_SLABS}u; step += 1u) {
+    let slab = ${SHADOW_CAMERA_CULL_SLABS}u - 1u - step;
+    let slabFar = lightTop * f32(slab) / ${SHADOW_CAMERA_CULL_SLABS}.0;
+    let slabNear = lightTop * f32(slab + 1u) / ${SHADOW_CAMERA_CULL_SLABS}.0;
+    if (!lightSlabHidden(cull, lightMin, lightMax, slabFar, slabNear)) { return false; }
+  }
+  return true;
+}
+
+fn casterBoxVisible(camera: PyramidCamera, worldMin: vec3<f32>, worldMax: vec3<f32>) -> bool {
+  var uvMin = vec2<f32>(3.0e38);
+  var uvMax = vec2<f32>(-3.0e38);
+  var nearestDepth = -3.0e38;
+  for (var corner = 0u; corner < 8u; corner += 1u) {
+    let clip = camera.viewProjection * vec4<f32>(boxCorner(worldMin, worldMax, corner), 1.0);
+    if (clip.w <= 1e-6) { return false; }
+    includeClipUv(clip, &uvMin, &uvMax, &nearestDepth);
+  }
+  if (any(uvMax <= vec2<f32>(0.0)) || any(uvMin >= vec2<f32>(1.0)) || nearestDepth < 0.0) {
+    return false;
+  }
+  return !screenRectOccluded(camera, uvMin, uvMax, nearestDepth, 3u);
+}
+
+fn lightSlabHidden(
+  cull: ShadowCameraCull,
+  lightMin: vec2<f32>,
+  lightMax: vec2<f32>,
+  slabFar: f32,
+  slabNear: f32,
+) -> bool {
+  let camera = cull.camera;
+  let nearW = select(camera.near, 1e-6, camera.orthographic != 0u);
+  let slabMin = vec3<f32>(lightMin, slabFar);
+  let slabMax = vec3<f32>(lightMax, slabNear);
+  var clips: array<vec4<f32>, 8>;
+  for (var corner = 0u; corner < 8u; corner += 1u) {
+    let worldPoint = cull.lightInverse * vec4<f32>(boxCorner(slabMin, slabMax, corner), 1.0);
+    if (!(abs(worldPoint.w) > 1e-12)) { return false; }
+    clips[corner] = camera.viewProjection * vec4<f32>(worldPoint.xyz / worldPoint.w, 1.0);
+  }
+  var uvMin = vec2<f32>(3.0e38);
+  var uvMax = vec2<f32>(-3.0e38);
+  var nearestDepth = -3.0e38;
+  var inFront = 0u;
+  for (var corner = 0u; corner < 8u; corner += 1u) {
+    let clip = clips[corner];
+    if (clip.w < nearW) { continue; }
+    inFront += 1u;
+    includeClipUv(clip, &uvMin, &uvMax, &nearestDepth);
+  }
+  if (inFront == 0u) { return true; }
+  if (inFront < 8u) {
+    for (var edge = 0u; edge < 12u; edge += 1u) {
+      let axis = 1u << (edge / 4u);
+      let rest = edge % 4u;
+      let below = rest & (axis - 1u);
+      let start = below | ((rest - below) << 1u);
+      let p = clips[start];
+      let q = clips[start | axis];
+      if ((p.w < nearW) == (q.w < nearW)) { continue; }
+      includeClipUv(mix(p, q, (nearW - p.w) / (q.w - p.w)), &uvMin, &uvMax, &nearestDepth);
+    }
+  }
+  let pad = pyramidTexelUv();
+  if (any(uvMax < -pad) || any(uvMin > 1.0 + pad) || nearestDepth < 0.0) { return true; }
+  return screenRectOccluded(camera, uvMin, uvMax, nearestDepth, 3u);
+}
+
+@compute @workgroup_size(${WORKGROUP_SIZE})
+fn cullViewShadowCamera(@builtin(global_invocation_id) id: vec3<u32>) {
+  clearOrderRecord(id.x);
+  var early: EarlyCandidate;
+  if (!admitEarly(id.x, &early)) { return; }
+  if (shadowReceiversHidden(early.primitive, early.world)) {
+    atomicAdd(&counters[counterIndex(early.candidate.batchIndex) + ${CAMERA_CULLED_COUNTER_OFFSET}u], 1u);
+    return;
+  }
+  appendEarly(id.x, early);
+}
+`;

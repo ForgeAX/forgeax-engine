@@ -32,7 +32,7 @@ import {
   projectPluginRuntimeSource,
 } from '../build/plugin-programs.js';
 import { compileNodePluginPrograms } from '../build/plugin-programs-node.js';
-import { projectToolProjection } from '../tools/project-tools.js';
+import { readProjectToolContracts } from '../tools/project-tools.js';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -307,7 +307,7 @@ describe('plugin program projection', () => {
   ])('keeps declared dist %s frozen across repeated tool projection and compilation', async (name) => {
     const { root, facts, temporary } = await distHostFixture();
     const inventory = await discoverPluginAssets(facts);
-    await projectToolProjection(root, inventory);
+    await readProjectToolContracts(root, inventory);
     await compileNodePluginPrograms(facts, 'host', inventory, temporary);
     const path = resolve(root, 'dist', name);
     const frozen = inventory.sourceInputs.get(path);
@@ -317,6 +317,25 @@ describe('plugin program projection', () => {
       compileNodePluginPrograms(facts, 'host', inventory, temporary),
     ).rejects.toMatchObject({ code: 'plugin-bootstrap-failed' });
     expect(inventory.sourceInputs.get(path)).toBe(frozen);
+  });
+
+  it('reuses the admitted commands for a Node program while fencing the source revision', async () => {
+    const { root, facts, temporary } = await distHostFixture();
+    const witness = resolve(temporary, 'contract-loads');
+    await appendFile(
+      resolve(root, 'dist/commands.mjs'),
+      `
+import { appendFileSync } from 'node:fs';
+      appendFileSync(${JSON.stringify(witness)}, 'x');`,
+    );
+    const inventory = await discoverPluginAssets(facts);
+    const tools = await readProjectToolContracts(root, inventory);
+    await compileNodePluginPrograms(facts, 'host', inventory, temporary, { tools });
+    expect(await readFile(witness, 'utf8')).toBe('x');
+    await writeFile(resolve(root, 'dist/command-title.mjs'), 'export const title = "Changed";');
+    await expect(
+      compileNodePluginPrograms(facts, 'host', inventory, temporary, { tools }),
+    ).rejects.toMatchObject({ code: 'plugin-bootstrap-failed' });
   });
 
   it('captures declared dist programs for plugins first discovered in ordinary publication', async () => {
@@ -334,7 +353,7 @@ describe('plugin program projection', () => {
           refs,
         })),
     });
-    await projectToolProjection(root, published);
+    await readProjectToolContracts(root, published);
     await compileNodePluginPrograms(facts, 'host', published, temporary);
     expect(published.sourceInputs.has(resolve(root, 'dist/plugin.mjs'))).toBe(true);
     expect(published.sourceInputs.has(resolve(root, 'dist/shared.mjs'))).toBe(true);

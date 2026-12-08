@@ -17,7 +17,7 @@ import type { GBufferOrderDiagnosticInspection } from './gpu-driven/gbuffer-orde
 import type { ShadowCasterClassInspection } from './gpu-driven/shadow-caster-classes';
 import type { ShadowViewInspection } from './gpu-driven/shadow-views';
 import type { PointsLinesInspection } from './points-lines/inspection';
-import type { SsrAdmissionIdentity } from './ssr/identity';
+import type { SsrAdmissionIdentity } from './ssr/admission';
 import type { SsrSpatialInspection } from './ssr/inspection';
 import type { SurfaceGpuIndirectParameters } from './surface/submission-observation';
 
@@ -87,6 +87,7 @@ export type LodOcclusionReceiptObservation =
  */
 export type {
   SsrAdmissionBudget,
+  SsrAdmissionIdentity,
   SsrAdmissionResult,
   SsrAdmissionWork,
   SsrDependenciesInspection,
@@ -95,7 +96,6 @@ export type {
   SsrTemporalReceipt,
 } from './ssr/admission';
 export type { SsrOwnerRecoveryAction } from './ssr/errors';
-export type { SsrAdmissionIdentity } from './ssr/identity';
 export type {
   SsrSpatialHistoryInspection,
   SsrSpatialInspection,
@@ -116,17 +116,32 @@ export interface LightInspectionInput {
 
 export type LightInspection = Readonly<LightInspectionInput>;
 
+interface Extent2D {
+  readonly width: number;
+  readonly height: number;
+}
+
+interface FrameGenerationStamp {
+  readonly frameId: number;
+  readonly deviceGeneration: number;
+  readonly graphGeneration: number;
+}
+
+interface ResourceClassSplitFields {
+  /** Distinct resource classes represented by this topology. */
+  readonly resourceClassCount?: number;
+  /** Resource-class groups; range/page changes do not create a new class. */
+  readonly resourceClassSplits?: readonly {
+    readonly resourceIdentity: string;
+    readonly batchIds: readonly number[];
+    readonly candidateCount: number;
+  }[];
+  /** Reasons emitted only when more than one resource class is present. */
+  readonly resourceClassSplitReasons?: readonly string[];
+}
+
 export function projectLightInspection(input: LightInspectionInput): LightInspection {
-  return Object.freeze({
-    generation: input.generation,
-    candidate: input.candidate,
-    accepted: input.accepted,
-    lastKnownGood: input.lastKnownGood,
-    failure: input.failure,
-    failureKeys: [...input.failureKeys],
-    resourceCount: input.resourceCount,
-    uploadBytes: input.uploadBytes,
-  });
+  return Object.freeze({ ...input, failureKeys: [...input.failureKeys] });
 }
 
 export function lightInspectionIdentity(topology: string, generation: number): string {
@@ -139,7 +154,7 @@ export interface BloomInspection {
   readonly graphStatus: BloomGraphStatus;
   readonly enabled: boolean;
   readonly levelCount: number;
-  readonly levelDimensions: readonly { readonly width: number; readonly height: number }[];
+  readonly levelDimensions: readonly Extent2D[];
   readonly horizontalPassCount: number;
   readonly verticalPassCount: number;
   readonly targetCount: number;
@@ -175,7 +190,7 @@ export const emptyBloomInspection = (): BloomInspection => ({
 });
 export type { TransmissionInspection } from './transmission/inspection';
 
-export interface BatchTopologyInspection {
+export interface BatchTopologyInspection extends ResourceClassSplitFields {
   readonly windowCompactions?: number;
   readonly windowRelocations?: number;
   readonly revision: number;
@@ -196,16 +211,6 @@ export interface BatchTopologyInspection {
   readonly membershipAllocations?: number;
   readonly candidateAdds?: number;
   readonly candidateRemoves?: number;
-  /** Distinct resource classes represented by this topology. */
-  readonly resourceClassCount?: number;
-  /** Resource-class groups; range/page changes do not create a new class. */
-  readonly resourceClassSplits?: readonly {
-    readonly resourceIdentity: string;
-    readonly batchIds: readonly number[];
-    readonly candidateCount: number;
-  }[];
-  /** Reasons emitted only when more than one resource class is present. */
-  readonly resourceClassSplitReasons?: readonly string[];
 }
 
 /**
@@ -333,22 +338,13 @@ export interface RenderFeatureGraphInspection {
  * The mapping, extent, and generation fields are one context; consumers must
  * discard the whole projection when its device or frame is retired.
  */
-export interface BarrelDistortionInspection {
+export interface BarrelDistortionInspection extends FrameGenerationStamp {
   readonly effectiveMapping: BarrelDistortionMapping | undefined;
-  readonly extent: { readonly width: number; readonly height: number } | undefined;
-  readonly frameId: number;
-  readonly deviceGeneration: number;
-  readonly graphGeneration: number;
+  readonly extent: Extent2D | undefined;
   readonly lastKnownGood: boolean;
 }
 
-export interface BarrelDistortionInspectionInput {
-  readonly effectiveMapping: BarrelDistortionMapping | undefined;
-  readonly frameId: number;
-  readonly deviceGeneration: number;
-  readonly graphGeneration: number;
-  readonly lastKnownGood: boolean;
-}
+export type BarrelDistortionInspectionInput = Omit<BarrelDistortionInspection, 'extent'>;
 
 /** Project one immutable, public barrel frame context. */
 export function projectBarrelDistortionInspection(
@@ -359,15 +355,12 @@ export function projectBarrelDistortionInspection(
       ? undefined
       : freezeBarrelDistortionMapping(input.effectiveMapping);
   return Object.freeze({
+    ...input,
     effectiveMapping,
     extent:
       effectiveMapping === undefined
         ? undefined
         : Object.freeze({ width: effectiveMapping.width, height: effectiveMapping.height }),
-    frameId: input.frameId,
-    deviceGeneration: input.deviceGeneration,
-    graphGeneration: input.graphGeneration,
-    lastKnownGood: input.lastKnownGood,
   });
 }
 
@@ -440,12 +433,25 @@ export interface GpuSceneTableInspection {
 
 type GpuSceneTableName = 'primitive' | 'instance' | 'transform' | 'material';
 
+export interface GpuScenePinWorkspaceInspection {
+  /** Roster objects acquired when no retired workspace was available. */
+  readonly created: number;
+  /** New typed index backing allocations, including the first reservation. */
+  readonly growths: number;
+  /** Empty slots the Scene can reuse without creating a new backing. */
+  readonly idleCapacity: number;
+}
+
 export interface GpuSceneInspection {
   readonly capacity: number;
   readonly tables: Readonly<Record<GpuSceneTableName, GpuSceneTableInspection>>;
   readonly uploadRanges: number;
   readonly uploadBytes: number;
   readonly capacityGrows: number;
+  readonly pinWorkspaces?: {
+    readonly materials: GpuScenePinWorkspaceInspection;
+    readonly meshes: GpuScenePinWorkspaceInspection;
+  };
   /** Successful reductions, failed private copies and bytes in the current staging copy. */
   readonly tableReclamation?: {
     readonly reductions: number;
@@ -457,6 +463,8 @@ export interface GpuSceneInspection {
   readonly noChangeFrames: number;
   /** Instance transform rows visited by instance-only updates; O(dirty rows) on the range path. */
   readonly instanceRowsVisited: number;
+  /** Reusable physical address journal for the latest instance upload. */
+  readonly instanceUploadBackingBytes?: number;
 }
 
 /**
@@ -529,7 +537,9 @@ export interface GpuDrivenStructureMetrics {
   readonly sceneTableUploadBytes: number;
 }
 
-export interface GpuDrivenProductionInspection {
+export interface GpuDrivenProductionInspection
+  extends GpuDrivenStructureMetrics,
+    ResourceClassSplitFields {
   /** Diagnostic: inputs that replaced the GPU-driven raster graph identity. */
   readonly graphIdentityChanges?: Readonly<Record<string, number>>;
   /** Requested diagnostic and reference-order changes, never GPU execution counts. */
@@ -557,10 +567,6 @@ export interface GpuDrivenProductionInspection {
   readonly cpuValidationScans: number;
   /** Lifetime count of CPU fallback telemetry cache hits. */
   readonly cpuValidationCacheHits: number;
-  /** RenderScene candidate traversal performed for the last prepared frame. */
-  readonly worldEntitiesScanned: number;
-  /** GPU Scene table bytes uploaded for the last prepared frame. */
-  readonly sceneTableUploadBytes: number;
   /** Successful CPU current/previous Skin matrix upload bytes for the last recording, including writes before failure; excludes task headers. GPU compute output is not a CPU upload. */
   readonly paletteUploadBytes: number;
   /** Scene snapshots prepared for admission; unchanged scenes report zero even when views move. */
@@ -654,14 +660,6 @@ export interface GpuDrivenProductionInspection {
     readonly materialRaster?: GpuResourceAllocationInspection;
     readonly skinRaster?: GpuResourceAllocationInspection;
   };
-  /** Resource-class split facts derived from batch.key.resourceIdentity. */
-  readonly resourceClassCount?: number;
-  readonly resourceClassSplitReasons?: readonly string[];
-  readonly resourceClassSplits?: readonly {
-    readonly resourceIdentity: string;
-    readonly batchIds: readonly number[];
-    readonly candidateCount: number;
-  }[];
 }
 
 export type DirectionalShadowEffectiveProfile =
@@ -801,12 +799,16 @@ export interface ShadowWorkloadCommands {
   readonly directIndexInstances: number | null;
 }
 
-export interface ShadowWorkloadPass {
+interface ShadowViewDecisionBase {
   readonly identity: ShadowViewIdentity;
+  readonly cache: 'hit' | 'miss';
+  /** Present exactly when `cache === 'miss'`. */
+  readonly invalidationReason?: ShadowViewInvalidationReason;
+}
+
+export interface ShadowWorkloadPass extends ShadowViewDecisionBase {
   /** Null on a cache hit: no physical raster pass executed. */
   readonly passName: string | null;
-  readonly cache: 'hit' | 'miss';
-  readonly invalidationReason?: ShadowViewInvalidationReason;
   readonly commands: ShadowWorkloadCommands;
   readonly indirectActual: 'unobserved';
   readonly bundleContents: 'unobserved';
@@ -815,14 +817,10 @@ export interface ShadowWorkloadPass {
 }
 
 /** Frozen at successful submission, never reconstructed from latest inspection. */
-export interface ShadowWorkloadObservation {
+export interface ShadowWorkloadObservation extends FrameGenerationStamp {
   readonly status: 'complete' | 'unavailable';
   readonly reason?: 'ui-only' | 'view-not-captured' | 'held-view' | 'observation-budget';
   readonly scope: 'display-views';
-  /** Independent Renderer receipt identity, not the Source frame ID. */
-  readonly frameId: number;
-  readonly deviceGeneration: number;
-  readonly graphGeneration: number;
   readonly views: readonly {
     readonly viewKey: string;
     readonly viewId: number;
@@ -836,12 +834,8 @@ export interface ShadowWorkloadObservation {
 }
 
 /** One shadow view decision of the last submitted frame. */
-export interface ShadowRasterViewInspection {
-  readonly identity: ShadowViewIdentity;
-  readonly cache: 'hit' | 'miss';
+export interface ShadowRasterViewInspection extends ShadowViewDecisionBase {
   readonly statistics: ShadowCacheStatistics;
-  /** Present exactly when `cache === 'miss'`. */
-  readonly invalidationReason?: ShadowViewInvalidationReason;
   /** Draw commands recorded by this view's raster pass; 0 on a hit. */
   readonly drawCount: number;
   /**
@@ -915,15 +909,12 @@ export interface ReflectionFallbackReceipt {
  * receipts deliberately carry source/coverage identity only, so one pixel
  * cannot be mistaken for every renderable's BRDF result.
  */
-export interface ReflectionFallbackReadbackReceipt {
+export interface ReflectionFallbackReadbackReceipt extends FrameGenerationStamp {
   readonly rendererId: string;
   readonly producerId: string;
-  readonly frameId: number;
-  readonly deviceGeneration: number;
-  readonly graphGeneration: number;
   readonly textureIdentity: number;
   readonly format: string;
-  readonly size: { readonly width: number; readonly height: number };
+  readonly size: Extent2D;
   readonly linearHdr: readonly [number, number, number, number];
   readonly readbackHash: string;
   readonly readbackStatus: 'complete';
@@ -1023,10 +1014,7 @@ export interface MotionBlurExecutionPass {
   readonly workgroups: readonly [number, number, number];
 }
 
-export interface MotionBlurExecutionReceipt {
-  readonly frameId: number;
-  readonly deviceGeneration: number;
-  readonly graphGeneration: number;
+export interface MotionBlurExecutionReceipt extends FrameGenerationStamp {
   readonly program: 'motion-blur-compute';
   readonly outputFormat: 'rgba16float';
   readonly passes: readonly [MotionBlurExecutionPass, MotionBlurExecutionPass];
@@ -1048,8 +1036,8 @@ export interface DepthOfFieldInspection {
   };
   readonly effective?: DepthOfFieldInspection['requested'];
   readonly focalLength: number;
-  readonly outputExtent: { readonly width: number; readonly height: number };
-  readonly workExtent: { readonly width: number; readonly height: number };
+  readonly outputExtent: Extent2D;
+  readonly workExtent: Extent2D;
   readonly tapCount: 0 | 16 | 32 | 64;
   readonly passCount: number;
   readonly textureBytes: number;
@@ -1102,6 +1090,8 @@ export type RenderSceneResyncReason =
   | 'explicit-invalidate';
 
 export interface PersistentRenderSceneInspection {
+  /** Numeric backing of this Scene's retained row and GPU content history. */
+  readonly changeJournalBackingBytes?: number;
   /** Numeric backing of active culling bounds pages in this Scene. */
   readonly cullingBoundsBackingBytes?: number;
   readonly worldEntitiesScanned: number;
@@ -1158,7 +1148,12 @@ export interface PersistentRenderSceneInspection {
       readonly memberIds?: readonly string[];
       /** Decoded GPU command words bound to this submission/readback fence. */
       readonly indirectParameters?: readonly SurfaceGpuIndirectParameters[];
-      readonly commands: readonly (
+      readonly commands: readonly ({
+        readonly pipelineIdentity: number;
+        readonly programEvidence: 'producer-receipt' | 'missing';
+        readonly receiptIdentity?: string;
+        readonly receiptGeneration?: number;
+      } & (
         | {
             readonly kind: 'draw' | 'draw-indexed';
             readonly count: number;
@@ -1167,22 +1162,14 @@ export interface PersistentRenderSceneInspection {
             readonly firstInstance: number;
             readonly surfaceFrameBase: number;
             readonly memberIds: readonly string[];
-            readonly pipelineIdentity: number;
             readonly materialProgramKey?: string;
-            readonly programEvidence: 'producer-receipt' | 'missing';
-            readonly receiptIdentity?: string;
-            readonly receiptGeneration?: number;
           }
         | {
             readonly kind: 'draw-indirect' | 'draw-indexed-indirect';
             readonly indirectBufferIdentity: number;
             readonly indirectOffset: number;
-            readonly pipelineIdentity: number;
-            readonly programEvidence: 'producer-receipt' | 'missing';
-            readonly receiptIdentity?: string;
-            readonly receiptGeneration?: number;
           }
-      )[];
+      ))[];
     }[];
   };
 }

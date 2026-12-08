@@ -1,4 +1,4 @@
-import { type PlatformError, platformError } from '@forgeax/engine-platform';
+import { createPlatformClock, type PlatformError, platformError } from '@forgeax/engine-platform';
 import { ok, type Result } from '@forgeax/engine-types';
 import type {
   NativeWgpuCanvas,
@@ -6,8 +6,64 @@ import type {
   NativeWgpuImports,
   NativeWgpuInstance,
 } from '@forgeax/engine-wgpu-wasm/native-host';
-import { createWechatClock, type WechatClockSource } from './clock.js';
-import type { WechatPackageSource } from './package-fetch.js';
+import type { WechatPackageSource } from './remote-fetch.js';
+
+/** Only the native Mini Game operations consumed by the platform owner. */
+export interface WechatCanvas {
+  width: number;
+  height: number;
+}
+
+export interface WechatWindowInfo {
+  readonly windowWidth: number;
+  readonly windowHeight: number;
+  readonly pixelRatio: number;
+  readonly safeArea?: {
+    readonly left: number;
+    readonly top: number;
+    readonly width: number;
+    readonly height: number;
+  };
+}
+
+export interface WechatHost {
+  readonly wx: {
+    createCanvas(): WechatCanvas;
+    getPerformance(): { now(): number };
+    getDeviceInfo(): { readonly platform: string };
+    getWindowInfo(): WechatWindowInfo;
+    onShow(listener: () => void): void;
+    offShow(listener: () => void): void;
+    onHide(listener: () => void): void;
+    offHide(listener: () => void): void;
+    onWindowResize(listener: () => void): void;
+    offWindowResize(listener: () => void): void;
+    onDeviceOrientationChange(listener: () => void): void;
+    offDeviceOrientationChange(listener: () => void): void;
+    onMemoryWarning?(listener: (event: { readonly level: number }) => void): void;
+    offMemoryWarning?(listener: (event: { readonly level: number }) => void): void;
+  };
+  requestAnimationFrame(callback: () => void): unknown;
+  cancelAnimationFrame(id: unknown): void;
+}
+
+export type WechatClockSource = Pick<WechatHost['wx'], 'getPerformance' | 'getDeviceInfo'>;
+
+/** Both Platform and native WASM use the same qualified unit and monotonic checks. */
+export function createWechatClock(source: WechatClockSource) {
+  if (typeof source?.getPerformance !== 'function' || typeof source?.getDeviceInfo !== 'function')
+    return platformError('platform-unavailable', { operation: 'wx.getPerformance/getDeviceInfo' });
+  try {
+    const native = source.getPerformance();
+    // Device API uses microseconds; the qualified DevTools runtime uses milliseconds.
+    const unit = source.getDeviceInfo().platform === 'devtools' ? 'milliseconds' : 'microseconds';
+    const clock = createPlatformClock(() => native.now(), unit);
+    const initial = clock.now();
+    return initial.ok ? ok(clock) : initial;
+  } catch (cause) {
+    return platformError('platform-operation-failed', { operation: 'clock.initialize', cause });
+  }
+}
 
 export interface WechatWasmSource {
   readonly wx: WechatPackageSource & WechatClockSource;

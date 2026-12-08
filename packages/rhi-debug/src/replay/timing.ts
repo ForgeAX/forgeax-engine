@@ -1,21 +1,69 @@
-import type { Buffer, QuerySet, RhiCommandEncoder } from '@forgeax/engine-rhi';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import type { Buffer, CommandBuffer, QuerySet, RhiCommandEncoder } from '@forgeax/engine-rhi';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from '../errors';
 import type { TapeIndex } from '../protocol/tape-index';
 import type { RhiCallEvent } from '../protocol/types';
 import { eventFailure, executeEvent, type ReplayExecutionContext } from './execute';
 import { isRetainedCreate } from './prefix';
 import { readReplayResource } from './readback';
-import {
-  createIsolation,
-  isEncoderDebugEvent,
-  type ReplayIsolation,
-  splitEncoder,
-  submitIsolated,
-} from './timing-isolate';
 import { passLabel, type ReplaySkipPlan } from './timing-plan';
 import type { TimedInterval } from './timing-stats';
 import type { SteadyRestoreSummary } from './timing-steady';
+
+interface ReplayIsolation {
+  readonly segments: Map<string, CommandBuffer[]>;
+}
+
+function isEncoderDebugEvent(event: RhiCallEvent): boolean {
+  return (
+    event.kind === 'pushDebugGroup' ||
+    event.kind === 'popDebugGroup' ||
+    event.kind === 'insertDebugMarker'
+  );
+}
+
+function splitEncoder(
+  context: ReplayExecutionContext,
+  isolation: ReplayIsolation,
+  cmdHandleId: string,
+  event: RhiCallEvent,
+  eventIndex: number,
+): Result<void, RhiDebugError> {
+  const encoder = context.table.require(cmdHandleId, 'command', eventIndex, event.kind);
+  if (!encoder.ok) return encoder;
+  const finished = encoder.value.finish();
+  if (!finished.ok) return eventFailure(eventIndex, event, 'finish', finished.error);
+  const next = context.device.createCommandEncoder({});
+  if (!next.ok) return eventFailure(eventIndex, event, 'encode', next.error);
+  const segments = isolation.segments.get(cmdHandleId) ?? [];
+  segments.push(finished.value);
+  isolation.segments.set(cmdHandleId, segments);
+  return context.table.set(
+    cmdHandleId,
+    { kind: 'command', value: next.value },
+    context.table.get(cmdHandleId)?.descriptor,
+  );
+}
+
+async function submitIsolated(
+  context: ReplayExecutionContext,
+  isolation: ReplayIsolation,
+  event: Extract<RhiCallEvent, { kind: 'submit' }>,
+  eventIndex: number,
+): Promise<Result<void, RhiDebugError>> {
+  for (const id of event.cmdHandleIds) {
+    const last = context.table.require(id, 'command-buffer', eventIndex, event.kind);
+    if (!last.ok) return last;
+    const buffers = [...(isolation.segments.get(id) ?? []), last.value];
+    isolation.segments.delete(id);
+    for (const buffer of buffers) {
+      const submitted = context.queue.submit([buffer]);
+      if (!submitted.ok) return eventFailure(eventIndex, event, 'submit', submitted.error);
+      await context.queue.onSubmittedWorkDone();
+    }
+  }
+  return ok(undefined);
+}
 
 export interface PassTiming {
   readonly passIndex: number;
@@ -174,12 +222,10 @@ export function timedReplay(
 export function timestampPeriod(context: ReplayExecutionContext): Result<number, RhiDebugError> {
   const period = context.device.caps.timestampPeriodNanoseconds;
   if (!context.device.caps.timestampQuery || period === null)
-    return err(
-      createRhiDebugError('replay-capability-mismatch', {
-        stage: 'replay',
-        cause: 'per-pass timing needs a replay device with the timestamp-query feature',
-      }),
-    );
+    return debugFailure('replay-capability-mismatch', {
+      stage: 'replay',
+      cause: 'per-pass timing needs a replay device with the timestamp-query feature',
+    });
   return ok(period);
 }
 
@@ -222,7 +268,7 @@ function eventPlan(
   return {
     slotByBegin: new Map(passes.map((pass, slot) => [pass.beginEventIndex, slot])),
     skip: options.skip?.events ?? new Set(),
-    isolation: options.isolate ? createIsolation() : undefined,
+    isolation: options.isolate ? { segments: new Map() } : undefined,
     splitBefore,
     splitAfter,
   };
@@ -316,6 +362,40 @@ function timedBegin(begin: PassBegin, sets: readonly string[], slot: number): Pa
   } as PassBegin;
 }
 
+/** @internal Encode and submit query-set resolution into `destination` at `baseOffset`. */
+export function resolveQuerySetsToBuffer(
+  context: ReplayExecutionContext,
+  sets: readonly string[],
+  queryCount: number,
+  destination: Buffer,
+  baseOffset = 0,
+  label?: string,
+): Result<void, RhiDebugError> {
+  const { device, table } = context;
+  const encoder = device.createCommandEncoder(label === undefined ? {} : { label });
+  if (!encoder.ok) return timingFailure(`timestamp resolve encoder: ${encoder.error.hint}`);
+  const command: RhiCommandEncoder = encoder.value;
+  for (const [setIndex, id] of sets.entries()) {
+    const first = setIndex * QUERIES_PER_SET;
+    const count = Math.min(QUERIES_PER_SET, queryCount - first);
+    const querySet = table.get(id)?.resource.value as QuerySet;
+    const resolved = command.resolveQuerySet(
+      querySet,
+      0,
+      count,
+      destination,
+      baseOffset + first * 8,
+    );
+    if (!resolved.ok) return timingFailure(`timestamp resolve: ${resolved.error.hint}`);
+  }
+  const finished = command.finish();
+  if (!finished.ok) return timingFailure(`timestamp resolve finish: ${finished.error.hint}`);
+  const submitted = device.queue.submit([finished.value]);
+  return submitted.ok
+    ? ok(undefined)
+    : timingFailure(`timestamp resolve submit: ${submitted.error.hint}`);
+}
+
 async function resolveTicks(
   context: ReplayExecutionContext,
   sets: readonly string[],
@@ -329,25 +409,11 @@ async function resolveTicks(
   const registered = table.set(
     bufferId,
     { kind: 'buffer', value: buffer.value as Buffer },
-    {
-      desc: { size },
-    },
+    { desc: { size } },
   );
   if (!registered.ok) return registered;
-  const encoder = device.createCommandEncoder({});
-  if (!encoder.ok) return timingFailure(`timestamp resolve encoder: ${encoder.error.hint}`);
-  const command: RhiCommandEncoder = encoder.value;
-  for (const [setIndex, id] of sets.entries()) {
-    const first = setIndex * QUERIES_PER_SET;
-    const count = Math.min(QUERIES_PER_SET, queryCount - first);
-    const querySet = table.get(id)?.resource.value as QuerySet;
-    const resolved = command.resolveQuerySet(querySet, 0, count, buffer.value, first * 8);
-    if (!resolved.ok) return timingFailure(`timestamp resolve: ${resolved.error.hint}`);
-  }
-  const finished = command.finish();
-  if (!finished.ok) return timingFailure(`timestamp resolve finish: ${finished.error.hint}`);
-  const submitted = device.queue.submit([finished.value]);
-  if (!submitted.ok) return timingFailure(`timestamp resolve submit: ${submitted.error.hint}`);
+  const resolved = resolveQuerySetsToBuffer(context, sets, queryCount, buffer.value);
+  if (!resolved.ok) return resolved;
   const read = await readReplayResource(
     device,
     table,
@@ -361,5 +427,5 @@ async function resolveTicks(
 
 /** @internal */
 export function timingFailure(cause: string): Result<never, RhiDebugError> {
-  return err(createRhiDebugError('readback-failed', { stage: 'readback', cause }));
+  return debugFailure('readback-failed', { stage: 'readback', cause });
 }

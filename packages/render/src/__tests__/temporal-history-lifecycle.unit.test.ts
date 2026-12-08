@@ -19,8 +19,7 @@ import {
   stageTemporalGpuSubmit,
   stageTemporalGpuWrite,
 } from '../temporal/gpu';
-import { TemporalHistory } from '../temporal/history';
-import { inspectTemporal } from '../temporal/inspection';
+import { inspectTemporal, TemporalHistory } from '../temporal/inspection';
 import { createTemporalView } from '../temporal/view';
 
 describe('TAA history lifecycle', () => {

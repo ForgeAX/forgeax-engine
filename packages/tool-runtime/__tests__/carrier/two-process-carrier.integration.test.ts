@@ -4,10 +4,10 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import {
-  createAuthenticatedCarrierTransport,
   type CarrierExecutionRequest,
-} from '../../src/transport.js';
-import { createCarrierStateMachine } from '../../src/carrier.js';
+  createAuthenticatedCarrierTransport,
+  createCarrierStateMachine,
+} from '../../src/carrier.js';
 import { createCarrierProviderService } from '../../../devkit/src/tools/carrier-provider.js';
 
 const descriptorDigest = 'sha256:carrier-descriptor';

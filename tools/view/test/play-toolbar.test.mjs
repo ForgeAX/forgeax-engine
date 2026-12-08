@@ -187,3 +187,84 @@ it('keeps an actionable Play failure visible while idle labels stay hidden', asy
   assert.equal(view.button('Play').disabled, false);
   view.mounted.dispose();
 });
+
+it('switches viewport output mode for both Edit scene and Play targets and surfaces caveats', async () => {
+  setLocale('en');
+  const calls = [];
+  const createElement = () => ({
+    children: [], style: {}, dataset: {}, listeners: {}, attributes: {}, value: '',
+    append(...children) { this.children.push(...children); },
+    setAttribute(name, value) { this.attributes[name] = value; },
+    getAttribute(name) { return this.attributes[name] ?? null; },
+    addEventListener(name, listener) { this.listeners[name] = listener; },
+    remove() {},
+  });
+  const body = createElement();
+  let state = {
+    project: { id: 'project' },
+    scenePreview: { target: { targetId: 'scene-target', generation: 2 } },
+    play: null,
+    targetBinding: 'scene',
+  };
+  let publish;
+  const element = createElement();
+  const mounted = mountPlayToolbar({
+    document: { createElement, body },
+    element,
+    client: {
+      subscribe(listener) { publish = listener; listener(state); return () => {}; },
+      getState: async () => state,
+      async getViewportOutput(args) {
+        calls.push({ op: 'get', targetId: args.targetId, targetGeneration: args.targetGeneration });
+        return { enabled: true, requestedMode: 'lit', effectiveMode: 'lit', activePath: 'native', caveats: [] };
+      },
+      async call(op, args) {
+        calls.push({ op, ...args });
+        return {
+          enabled: true,
+          requestedMode: args.mode,
+          effectiveMode: args.mode,
+          activePath: 'gbuffer-visualizer',
+          caveats: ['msaa-suspended-for-gbuffer'],
+        };
+      },
+    },
+  });
+  await Promise.resolve();
+  const outputBtn = element.children[0].children.find(child => child.attributes['data-action'] === 'viewport.output');
+  assert.ok(outputBtn, 'viewport output toolbar button is mounted');
+  assert.equal(outputBtn.style.display, '');
+  assert.equal(outputBtn.attributes['data-mode'], 'lit');
+  assert.deepEqual(calls[0], { op: 'get', targetId: 'scene-target', targetGeneration: 2 });
+
+  // Open menu and switch Edit scene to base-color
+  outputBtn.listeners.click();
+  const menu = body.children[0].children[0];
+  const baseColorItem = menu.children.find(child => child.attributes['data-output-mode'] === 'base-color');
+  assert.ok(baseColorItem, 'base-color menu item exists');
+  baseColorItem.listeners.click();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls[1], { op: 'viewport.output.set', targetId: 'scene-target', targetGeneration: 2, mode: 'base-color' });
+  assert.equal(outputBtn.attributes['data-mode'], 'base-color');
+  assert.match(outputBtn.title, /msaa-suspended-for-gbuffer/);
+
+  // Switch to Play target and change mode to overview
+  state = {
+    project: { id: 'project' },
+    scenePreview: { target: { targetId: 'scene-target', generation: 2 } },
+    play: { phase: 'running', target: { targetId: 'play-target', generation: 9 } },
+    targetBinding: 'play',
+  };
+  publish(state);
+  await Promise.resolve();
+  assert.deepEqual(calls[2], { op: 'get', targetId: 'play-target', targetGeneration: 9 });
+  outputBtn.listeners.click();
+  const overviewItem = menu.children.find(child => child.attributes['data-output-mode'] === 'overview');
+  overviewItem.listeners.click();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls[3], { op: 'viewport.output.set', targetId: 'play-target', targetGeneration: 9, mode: 'overview' });
+  assert.equal(outputBtn.attributes['data-mode'], 'overview');
+  mounted.dispose();
+});

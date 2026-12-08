@@ -1295,6 +1295,13 @@ admit content, generate parameter instances, save snapshots or restore them.
 Frontend's five-action reader consumes that provider's combined Catalog and
 fetcher. The frontend and Engine producers remain independent.
 
+Published browser projects load a shipped Runtime Pack generator from its
+build's module graph when the module bytes, selected entry and declared Engine
+bindings match. Generation and publication still run on demand. Programs
+admitted from new source use the browser Pack Service Worker. A Task Worker
+that began loading before that service worker took control can request a claim
+before it first imports a dynamically published module.
+
 An embedded frontend may lend `FrontendPlatform.createPackProgramHost`, typed by
 DevKit's `PackProgramHostFactory` augmentation. Generated document providers use
 that native host before browser ServiceWorker delivery and pass lazy imports from
@@ -1474,7 +1481,7 @@ and peer edges; source-project `node_modules` remains excluded from the author t
 Two closure scans and per-file
 metadata checks reject concurrent input changes. Small files use bounded 64 KiB
 buffers and larger payloads stream without changing content versions, readonly
-permissions, dependency links or cancellation cleanup. Serving admits the resolved App output directory for its
+permissions, dependency links or cancellation cleanup. A ready independent run reloads its App realm and bridge on the live server for those same sealed inputs. A failed run rebuilds the server on reload. Serving admits the resolved App output directory for its
 Worker constructor URLs while preserving the surrounding filesystem boundary.
 The bootstrap entry is
 `dist/assets/execution-bootstrap-<content-hash>.js`. The build links the generated
@@ -1846,8 +1853,10 @@ current step, including while waiting for the lock; `--progress false` silences 
 A harness that returns before the command ends should wait at least 30 s between
 polls; a shorter poll returns nothing new. A typical play takes 1-3 minutes. Each
 phase has a deadline: opening (catalog, navigation, first frame) and open input each
-up to the startup budget, the script `--timeout-ms`, and verification about a minute
-(15 s per gated frame). At defaults (120 s startup, 300 s script) one play is bounded
+up to the startup budget, and the script `--timeout-ms`. Final and additional
+viewport captures each get 15 seconds by default. An explicit numeric
+`package.json#forgeax.frameTimeoutMs` above 15 seconds extends that budget to at
+most 120 seconds. At defaults (120 s startup, 300 s script) one play is bounded
 by about 14 min and a queued one by about 21 min, so set a harness timeout of at
 least that, or lower `--timeout-ms` and `package.json#forgeax.startupTimeoutMs`;
 otherwise run it in the background and poll at least 30 s apart. The
@@ -2646,7 +2655,7 @@ smoke gates.
 On a Linux host with software WebGPU, run under a task-owned display:
 
 ```bash
-FORGEAX_BROWSER_EXECUTABLE=/opt/google/chrome-beta/chrome \
+FORGEAX_BROWSER_EXECUTABLE=/opt/google/chrome/chrome \
 FORGEAX_RUNTIME_PACK_EVIDENCE=/tmp/runtime-pack-worker-evidence \
 xvfb-run -a pnpm --dir packages/devkit test:runtime-browser
 ```
@@ -2899,6 +2908,11 @@ They are available through the same ToolApi and `forgeax engine run ...` CLI.
 | Observation | `observe` reads cached status, latest timestamped PNG and at most 100 log entries of 4096 characters. Sequence bounds and `droppedLogs` expose gaps. One producer per run samples at most once every five seconds, with a 4 MiB PNG limit. |
 | Authorization | Private control token stays in the mode-0600 session file. `runAccess: 'observe'` rejects every run operation except observe through both ToolApi and transport, regardless of caller-supplied arguments. Frontend callers are also observe-only. |
 | Cleanup | Stop closes execution and deletes its input snapshot; capture artifacts remain in the existing artifact directory. Failed startup is inspectable and explicitly stoppable. Concurrent daemons cannot claim the same run. |
+
+The Vite development host sends complete responses for large external JavaScript
+chunks under `dist/` that page and Worker realms import together. Chromium can
+fail partway through a revalidated cached body. Vite retains its transform and
+serves the source map on demand.
 
 Runtime state lives under `FORGEAX_RUNS_DIR` or `~/.local/share/ForgeaX/runs`,
 outside the authored project. Snapshot inputs omit Git metadata, `node_modules`

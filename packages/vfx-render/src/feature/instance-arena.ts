@@ -174,6 +174,49 @@ export function createVfxInstanceArena() {
       dropLease(lease);
     });
   };
+  const allocateRange = (
+    layoutKey: string,
+    instance: VfxArenaInstance,
+    source: string,
+    scope: string,
+    lease: string,
+    size: number,
+    stride: number,
+    capacity: number,
+    usage: BufferResource['usage'],
+  ): Range => {
+    let layout = layouts.get(layoutKey);
+    if (layout === undefined) {
+      layout = {
+        id: nextId++,
+        size,
+        stride,
+        capacity,
+        usage: [...usage],
+        slots: [],
+        lastUsed: serial,
+      };
+      layouts.set(layoutKey, layout);
+    }
+    let slot = layout.slots.indexOf(undefined);
+    if (slot < 0) slot = layout.slots.length;
+    const range: Range = {
+      name: `vfx.arena-${layout.id}.slab-${Math.floor(slot / layout.capacity)}`,
+      offset: (slot % layout.capacity) * layout.stride,
+      size,
+      owner: instance.owner,
+      source,
+      scope,
+      layout,
+      slot,
+      lease,
+      released: false,
+      retained: -1,
+    };
+    layout.slots[slot] = range;
+    addLease(range);
+    return range;
+  };
   const pack = (input: {
     readonly work: readonly RenderFeatureWork[];
     readonly instances: readonly VfxArenaInstance[];
@@ -276,45 +319,24 @@ export function createVfxInstanceArena() {
           range = undefined;
         }
         if (range === undefined) {
-          const leaseKey = `${scope}:${resource.name}`;
-          const role = resource.name.slice(instance.prefix.length);
           const layoutKey = JSON.stringify([
             instance.program,
             scope,
-            role,
+            resource.name.slice(instance.prefix.length),
             resource.size,
             resource.usage,
           ]);
-          let layout = layouts.get(layoutKey);
-          if (layout === undefined) {
-            layout = {
-              id: nextId++,
-              size: resource.size,
-              stride,
-              capacity,
-              usage: [...resource.usage],
-              slots: [],
-              lastUsed: serial,
-            };
-            layouts.set(layoutKey, layout);
-          }
-          let slot = layout.slots.indexOf(undefined);
-          if (slot < 0) slot = layout.slots.length;
-          range = {
-            name: `vfx.arena-${layout.id}.slab-${Math.floor(slot / layout.capacity)}`,
-            offset: (slot % layout.capacity) * layout.stride,
-            size: resource.size,
-            owner: instance.owner,
-            source: resource.name,
+          range = allocateRange(
+            layoutKey,
+            instance,
+            resource.name,
             scope,
-            layout,
-            slot,
-            lease: leaseKey,
-            released: false,
-            retained: -1,
-          };
-          layout.slots[slot] = range;
-          addLease(range);
+            `${scope}:${resource.name}`,
+            resource.size,
+            stride,
+            capacity,
+            resource.usage,
+          );
         }
         range.layout.lastUsed = serial;
         local.set(resource.name, range);
@@ -492,6 +514,7 @@ export function createVfxInstanceArena() {
           });
           return dispatches === pass.dispatches ? pass : { ...pass, dispatches };
         }
+        if (pass.kind !== 'raster' && pass.kind !== 'shadow-caster') return pass;
         const draws = remapEntries(pass.draws, (draw) => {
           if (draw.draw.kind !== 'draw-indirect' && draw.draw.kind !== 'draw-indexed-indirect')
             return draw;
@@ -627,36 +650,17 @@ export function createVfxInstanceArena() {
             stride,
             usage,
           ]);
-          let layout = layouts.get(layoutKey);
-          if (layout === undefined) {
-            layout = {
-              id: nextId++,
-              size,
-              stride,
-              capacity,
-              usage: [...usage],
-              slots: [],
-              lastUsed: serial,
-            };
-            layouts.set(layoutKey, layout);
-          }
-          let slot = layout.slots.indexOf(undefined);
-          if (slot < 0) slot = layout.slots.length;
-          range = {
-            name: `vfx.arena-${layout.id}.slab-${Math.floor(slot / layout.capacity)}`,
-            offset: (slot % layout.capacity) * stride,
-            size,
-            owner: instance.owner,
-            source: name,
+          range = allocateRange(
+            layoutKey,
+            instance,
+            name,
             scope,
-            layout,
-            slot,
-            lease: key,
-            released: false,
-            retained: -1,
-          };
-          layout.slots[slot] = range;
-          addLease(range);
+            key,
+            size,
+            stride,
+            capacity,
+            usage,
+          );
           retain([range]);
           return range;
         },

@@ -25,11 +25,16 @@ import {
   type ViewCameraState,
 } from '../world/render-views';
 import { renderWorldFor } from '../world/render-world';
-import { admitSsrPipelineDemand, readSsrSceneInputDemand } from '../world/ssr-admission-systems';
+import {
+  admitSsrPipelineDemand,
+  forwardInlineSsrCapable,
+  readSsrSceneInputDemand,
+  ssrSceneInputsRequested,
+} from '../world/ssr-admission-systems';
 import { recordContext } from '../world/view-record-context';
 import type { ViewSettlementOwner } from '../world/view-settlement';
 import type { GeometryPipelineRequestContext } from './geometry-pipeline-requests';
-import { hasSsrSceneInputs } from './main-pass';
+import { ssrSceneInputs } from './main-pass';
 import { matchesRecordMode } from './material-pass-selection';
 import type { ScenePassSelectionCamera } from './scene-pass-selection';
 import {
@@ -69,6 +74,32 @@ export interface CandidateViewDemandInput {
   readonly preparation: MeshPipelinePreparation;
   readonly view?: EntityHandle;
 }
+export function materializeCandidateSnapshot(
+  preparation: MeshPipelinePreparation,
+  resources: ReadonlyMap<number, MaterialResource>,
+): RenderableSnapshot {
+  const resourceFor = (id: number): MaterialResource => {
+    const resource = resources.get(id);
+    if (resource === undefined) throw new Error(`candidate material ${id} is absent`);
+    return resource;
+  };
+  const { material, materials, materialOverrides, ...snapshot } = preparation.template.snapshot;
+  return {
+    ...snapshot,
+    material: resourceFor(material),
+    materials: materials.map(resourceFor),
+    ...(materialOverrides === undefined
+      ? {}
+      : {
+          materialOverrides: materialOverrides.map((id) =>
+            id === 0 ? undefined : resourceFor(id),
+          ),
+        }),
+    entityKey: preparation.entity,
+    transform: preparation.transform,
+  };
+}
+
 function candidateSceneInput(input: CandidateViewDemandInput) {
   // Novel pass families require the ordinary graph producer. Candidate ids are local to this recipe.
   if (
@@ -89,29 +120,8 @@ function candidateSceneInput(input: CandidateViewDemandInput) {
     if (resource === undefined || !matchesRecordMode(row.value, 'opaque')) return undefined;
     resources.set(row.id, resource);
   }
-  const resourceFor = (id: number) => {
-    const resource = resources.get(id);
-    if (resource === undefined) throw new Error('Candidate preparation has no accepted material');
-    return resource;
-  };
-  const { material, materials, materialOverrides, ...snapshot } =
-    input.preparation.template.snapshot;
-  const source: RenderableSnapshot = {
-    ...snapshot,
-    material: resourceFor(material),
-    materials: materials.map(resourceFor),
-    ...(materialOverrides === undefined
-      ? {}
-      : {
-          materialOverrides: materialOverrides.map((id) =>
-            id === 0 ? undefined : resourceFor(id),
-          ),
-        }),
-    entityKey: input.preparation.entity,
-    transform: input.preparation.transform,
-  };
   return {
-    renderables: [source],
+    renderables: [materializeCandidateSnapshot(input.preparation, resources)],
     materialFrame: input.materials,
     dispatch: input.preparation.template.dispatch.map((pass) => ({
       ...pass,
@@ -204,28 +214,32 @@ function readLightingDemand(
     maxColorAttachments: caps.maxColorAttachments,
     maxColorAttachmentBytesPerSample: internals.device.limits.maxColorAttachmentBytesPerSample,
   };
-  let configuration = deriveCameraStandardConfiguration(
-    internals.standardProfile,
-    frameState.standardInstall.configured,
-    camera,
-    lane,
-    false,
-    internals.requestedStandardProfile?.renderPath,
-  );
-  if (!configuration.ok && configuration.error.code === 'resource-descriptor-invalid')
-    return undefined;
-  if (!configuration.ok)
-    configuration = deriveCameraStandardConfiguration(
+  const derive = (
+    target: Pick<CameraSnapshot, 'antialias' | 'screenSpaceReflection'> | CameraSnapshot,
+  ) =>
+    deriveCameraStandardConfiguration(
       internals.standardProfile,
       frameState.standardInstall.configured,
-      { antialias: camera.antialias, screenSpaceReflection: camera.screenSpaceReflection },
+      target,
       lane,
       false,
       internals.requestedStandardProfile?.renderPath,
     );
+  let configuration = derive(camera);
+  if (!configuration.ok && configuration.error.code === 'resource-descriptor-invalid')
+    return undefined;
+  if (!configuration.ok)
+    configuration = derive({
+      antialias: camera.antialias,
+      ...(camera.screenSpaceReflection === undefined
+        ? {}
+        : { screenSpaceReflection: camera.screenSpaceReflection }),
+    });
   if (!configuration.ok) return undefined;
-  const renderPath = (configuration.value.profile ?? DEFAULT_STANDARD_PROFILE).renderPath;
+  const profile = configuration.value.profile ?? DEFAULT_STANDARD_PROFILE;
+  const { renderPath, forwardPrepass, directOutput } = profile;
   const ssao =
+    !(renderPath === 'forward' && (forwardPrepass === false || directOutput === true)) &&
     ssaoUsesLighting(configuration.value.config?.ambientOcclusion) &&
     hasScreenAoPrograms(pipelineState, internals.depthPyramidShaders);
   const reflectedAbi = pipelineState.standardClusterAbi ?? internals.standardClusterAbi;
@@ -238,7 +252,7 @@ function readLightingDemand(
     reflectedAbi !== undefined,
   );
   if (lighting.lightingKind === 'clustered' && reflectedAbi === undefined) return undefined;
-  return { pipelineState, renderPath, ssao, lighting };
+  return { pipelineState, renderPath, forwardPrepass, directOutput, ssao, lighting };
 }
 
 function readReflectionDemand(
@@ -247,6 +261,8 @@ function readReflectionDemand(
   view: EntityHandle,
   camera: CameraSnapshot,
   renderPath: 'forward' | 'deferred',
+  forwardPrepass: boolean | undefined,
+  directOutput: boolean | undefined,
   candidate: NonNullable<ReturnType<typeof candidateSceneInput>>,
 ) {
   const { internals, scene } = owner;
@@ -267,10 +283,18 @@ function readReflectionDemand(
     owner,
     camera.screenSpaceReflection !== undefined,
   );
-  const requested =
-    probeDemand ||
-    (dependencies.requested && dependencies.reflectionFallback !== undefined) ||
-    camera.screenSpaceReflection !== undefined;
+  const input = {
+    camera,
+    dependencies,
+    probeFallbackDemand: probeDemand,
+    forwardPrepass,
+    directOutput,
+    capabilities: caps,
+    extendedLightingAvailable:
+      recordContext(internals).getPipelineState()?.extendedLightingAvailable === true,
+    sampledTextureLimit: internals.device.limits.maxSampledTexturesPerShaderStage,
+  };
+  const requested = ssrSceneInputsRequested(input, renderPath);
   const sceneInputs = readSsrSceneInputDemand(
     world,
     view,
@@ -282,18 +306,17 @@ function readReflectionDemand(
   if (sceneInputs === undefined) return undefined;
   // Use the normal classifier on the actual candidate recipe, including its selected passes.
   // A newly visible receiver (or an incompatible receiver) cannot borrow the scene's old result.
-  if (requested && hasSsrSceneInputs(candidate, renderPath) !== sceneInputs) return undefined;
-  return admitSsrPipelineDemand(
-    {
-      camera,
-      dependencies,
-      probeFallbackDemand: probeDemand,
-      capabilities: caps,
-      sampledTextureLimit: internals.device.limits.maxSampledTexturesPerShaderStage,
-    },
-    renderPath,
-    sceneInputs,
-  );
+  if (requested) {
+    const current = ssrSceneInputs(candidate, renderPath, {
+      forwardInline: forwardInlineSsrCapable(input, renderPath),
+    });
+    if (
+      current.available !== sceneInputs.available ||
+      current.fallbackWriters !== sceneInputs.fallbackWriters
+    )
+      return undefined;
+  }
+  return admitSsrPipelineDemand(input, renderPath, sceneInputs);
 }
 
 function currentAcceptedScene(owner: ViewSettlementOwner, accepted: AcceptedViewDemandSource) {
@@ -330,14 +353,23 @@ export function readCandidateViewDemand(
   const lightingDemand = readLightingDemand(owner, lights, camera);
   if (lightingDemand === undefined) return undefined;
   const { pipelineState, renderPath, ssao, lighting } = lightingDemand;
-  const ssr = readReflectionDemand(owner, accepted, input.view, camera, renderPath, candidate);
+  const ssr = readReflectionDemand(
+    owner,
+    accepted,
+    input.view,
+    camera,
+    renderPath,
+    lightingDemand.forwardPrepass,
+    lightingDemand.directOutput,
+    candidate,
+  );
   if (ssr === undefined) return undefined;
   const context = recordContext(internals);
   const source = world.hasResource(RenderViewInput)
     ? world.getResource(RenderViewInput)
     : undefined;
   if (source === undefined) return undefined;
-  const gpuLane = gpuDrivenPipelineLane(renderPath, ssr.reflectionFallbackCandidate);
+  const gpuLane = gpuDrivenPipelineLane(renderPath, ssr);
   const gpuScene = scene.compositionGpuDrivenState();
   const visibleSurface = visibleSurfacePipelineDemand(internals.standardProfile);
   if (visibleSurface && gpuScene === undefined) return undefined;

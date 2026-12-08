@@ -2,6 +2,11 @@ import { mat4, quat, type Vec3, vec3 } from '@forgeax/engine-math';
 import type { SpringBoneChain } from './skeletal-motion-definition';
 import type { SkeletonPose } from './skeleton-pose';
 
+const X_AXIS = [1, 0, 0] as const;
+const Y_AXIS = [0, 1, 0] as const;
+const matrixScale = (m: Float32Array): number =>
+  Math.hypot(m[0] as number, m[1] as number, m[2] as number);
+
 interface SpringSegment {
   readonly joint: number;
   readonly tail: number;
@@ -112,24 +117,19 @@ export class SpringBoneSimulation {
       }
       this.constrain(segment.point, length, def.maxAngle);
       if (def.collisions !== undefined && def.collisions.length > 0) {
-        // The bone matrix stays fixed until the rotation commit below.
-        const boneScale = Math.hypot(matrix[0] as number, matrix[1] as number, matrix[2] as number);
+        const boneScale = matrixScale(matrix);
         for (let index = 0; index < def.collisions.length; index++) {
           const collision = def.collisions[index] as (typeof def.collisions)[number];
           const collisionMatrix = pose.matrices[
             this.collisionIndices[index] as number
           ] as Float32Array;
           mat4.transformPoint(this.center, collisionMatrix, collision.center);
-          const scale = Math.hypot(
-            collisionMatrix[0] as number,
-            collisionMatrix[1] as number,
-            collisionMatrix[2] as number,
-          );
           const offset = index * 4;
           this.collisionSpheres[offset] = this.center[0] as number;
           this.collisionSpheres[offset + 1] = this.center[1] as number;
           this.collisionSpheres[offset + 2] = this.center[2] as number;
-          this.collisionSpheres[offset + 3] = collision.radius * scale + def.radius * boneScale;
+          this.collisionSpheres[offset + 3] =
+            collision.radius * matrixScale(collisionMatrix) + def.radius * boneScale;
         }
         for (let iteration = 0; iteration < (def.iterations ?? 8); iteration++) {
           for (let index = 0; index < def.collisions.length; index++) {
@@ -207,9 +207,7 @@ export class SpringBoneSimulation {
           const collision = def.collisions[index] as (typeof def.collisions)[number];
           const m = pose.matrices[this.collisionIndices[index] as number] as Float32Array;
           mat4.transformPoint(this.center, m, collision.center);
-          const radius =
-            collision.radius * Math.hypot(m[0] as number, m[1] as number, m[2] as number) +
-            def.radius * Math.hypot(matrix[0] as number, matrix[1] as number, matrix[2] as number);
+          const radius = collision.radius * matrixScale(m) + def.radius * matrixScale(matrix);
           this.maxPenetration = Math.max(
             this.maxPenetration,
             radius - vec3.distance(this.target, this.center),
@@ -219,23 +217,22 @@ export class SpringBoneSimulation {
     this.needsReset = false;
   }
 
-  /** Project onto the bone-length sphere outside the collision sphere, including axial contact. */
+  private unitTangent(reference: Vec3): void {
+    vec3.scale(this.tangent, reference, vec3.dot(this.direction, reference));
+    vec3.sub(this.tangent, this.direction, this.tangent);
+    if (vec3.lengthSq(this.tangent) < 1e-12)
+      vec3.cross(this.tangent, reference, Math.abs(reference[0] as number) < 0.9 ? X_AXIS : Y_AXIS);
+    vec3.normalize(this.tangent, this.tangent);
+  }
+
   private contact(point: Vec3, length: number, radius: number): void {
     vec3.sub(this.offset, this.center, this.origin);
     const distance = vec3.length(this.offset);
-    if (distance < 1e-8) return; // Concentric impossible contact is measured, never iterated forever.
+    if (distance < 1e-8) return;
     vec3.scale(this.offset, this.offset, 1 / distance);
     vec3.sub(this.direction, point, this.origin);
     vec3.normalize(this.direction, this.direction);
-    const along = vec3.dot(this.direction, this.offset);
-    vec3.scale(this.tangent, this.offset, along);
-    vec3.sub(this.tangent, this.direction, this.tangent);
-    if (vec3.lengthSq(this.tangent) < 1e-12) {
-      // A deterministic tangent when the two centers and endpoint are collinear.
-      const axis = Math.abs(this.offset[0] as number) < 0.9 ? [1, 0, 0] : [0, 1, 0];
-      vec3.cross(this.tangent, this.offset, axis);
-    }
-    vec3.normalize(this.tangent, this.tangent);
+    this.unitTangent(this.offset);
     const cosine = Math.max(
       -1,
       Math.min(
@@ -258,13 +255,7 @@ export class SpringBoneSimulation {
       Math.max(-1, Math.min(1, vec3.dot(this.direction, this.restDirection))),
     );
     if (angle > maxAngle) {
-      vec3.scale(this.tangent, this.restDirection, vec3.dot(this.direction, this.restDirection));
-      vec3.sub(this.tangent, this.direction, this.tangent);
-      if (vec3.lengthSq(this.tangent) < 1e-12) {
-        const axis = Math.abs(this.restDirection[0] as number) < 0.9 ? [1, 0, 0] : [0, 1, 0];
-        vec3.cross(this.tangent, this.restDirection, axis);
-      }
-      vec3.normalize(this.tangent, this.tangent);
+      this.unitTangent(this.restDirection);
       const cosine = Math.cos(maxAngle),
         sine = Math.sin(maxAngle);
       for (let axis = 0; axis < 3; axis++)

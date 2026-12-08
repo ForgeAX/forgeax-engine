@@ -4,6 +4,17 @@ import { compileShader } from '../../../../shader-compiler/src/index';
 import { loadEngineShaderEntries } from '../../../../vite-plugin-shader/src/engine-inputs/load-engine-shader-entries';
 import { IRRADIANCE_FIELD_PROBE_STRIDE } from '../../raytracing/irradiance-field-plan';
 
+function expectConstantRadiance(atlasCone: number[], baseline: number[], row: number) {
+  // The RGBA16F tile contains a constant exactly representable in binary16.
+  // The buffer normalizes four weighted f32 taps and can round by one ULP.
+  const constant = [3, 17, 5, 1] as const;
+  expect(atlasCone, `constant atlas light at row ${row}`).toEqual(constant);
+  for (const [channel, expected] of constant.entries()) {
+    const ulp = 2 ** (Math.floor(Math.log2(expected)) - 23);
+    expect(Math.abs((baseline[channel] ?? NaN) - expected)).toBeLessThanOrEqual(ulp);
+  }
+}
+
 async function assertRadianceAtlas(displaced: boolean) {
   const builtin = await loadEngineShaderEntries();
   // The stage and the coverage witness consume the same source in this checkout.
@@ -208,6 +219,8 @@ async function assertRadianceAtlas(displaced: boolean) {
         for (let c = 0; c < 3; c++)
           expect(Math.abs((atlasCone[c] ?? NaN) - (baseline[c] ?? NaN))).toBeLessThan(0.008);
         atlasSamples++;
+      } else if (probe === 5) {
+        expectConstantRadiance(atlasCone, baseline, i);
       } else {
         expect(atlasCone, `light at row ${i}`).toEqual(baseline);
       }

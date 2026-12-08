@@ -6,7 +6,7 @@ import {
 } from '@forgeax/engine-ecs';
 import { createEntityLookup } from '@forgeax/engine-ecs/internal';
 import { createComponentPresenceReader } from '@forgeax/engine-ecs/projection';
-import { ChildOf } from './child-of';
+import { ChildOf } from './children';
 
 /**
  * Author commitment about whether an entity moves.

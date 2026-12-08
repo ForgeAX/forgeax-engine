@@ -207,7 +207,7 @@ describe('real FBX LodGroup importer closure', () => {
     const root = meshes.find((asset) => asset.guid.endsWith('000000000001'));
     if (!root) throw new Error('missing root Mesh');
     const rootLod = importedMesh(root).lods?.[0];
-    expect(rootLod?.screenCoverage).toBe(0.5);
+    expect(rootLod?.screenSize).toBe(0.25);
     expect(rootLod === undefined ? undefined : AssetGuid.format(rootLod.mesh as never)).toBe(
       '00000000-0000-7000-8000-000000000002',
     );

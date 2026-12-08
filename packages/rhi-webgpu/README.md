@@ -216,9 +216,13 @@ counts, not GPU cost.
 | `readRhiCommandCounts()` | Snapshot (`RhiCommandCounts`) since the realm loaded the package. |
 | `subtractRhiCommandCounts(after, before)` | Counts encoded between two snapshots. |
 | `RHI_COMMAND_COUNT_KEYS` | Field list, in report order. |
+| `RHI_COMMAND_COUNTS` | The live counts, for a reader that samples a few fields every frame without a snapshot. |
 
 Pass fields (`draws`, `pipelineSets`, `bindGroupSets`, `vertexBufferSets`,
-`dispatches`) count commands encoded into render and compute passes. `bundle*`
+`dispatches`) count commands encoded into render and compute passes.
+`drawVertices` adds each direct draw's vertex or index count times its
+instance count, a third of which is its triangles for a triangle list; an
+indirect draw adds nothing, because only the GPU knows its count. `bundle*`
 fields count commands recorded into render bundles; replays count only as
 `bundlesExecuted`. `bufferWrites`/`bufferWriteBytes` and
 `textureWrites`/`textureWriteBytes` count queue writes and their copied source

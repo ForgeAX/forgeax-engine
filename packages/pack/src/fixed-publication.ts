@@ -35,6 +35,16 @@ function record(value: unknown): boolean {
 
 type FixedAsset = FixedPackPublication['pack']['assets'][number];
 
+/** Verified siblings have unique GUIDs. Producers usually emit rows, envelopes and outputs in lockstep. */
+export function findPublicationSibling<T extends { readonly guid: string }>(
+  siblings: readonly T[],
+  guid: string,
+  ordinal: number,
+): T | undefined {
+  const sibling = siblings[ordinal];
+  return sibling?.guid === guid ? sibling : siblings.find((entry) => entry.guid === guid);
+}
+
 function assertFixedEnvelope(input: FixedPackPublication): void {
   const { pack, executions = {} } = input;
   if (!record(executions)) throw new TypeError('invalid fixed executions');
@@ -278,11 +288,11 @@ export function validateFixedPackPublication(
     assertFixedEnvelope(input);
     if (!validateCatalogDelta({ added: rows, changed: [], removed: [] }).ok)
       throw new TypeError('invalid fixed Catalog rows');
-    if (
-      selected &&
-      canonicalJson(selected) !== canonicalJson(rows.find((row) => row.guid === selected.guid))
-    )
-      throw new TypeError('selected fixed row differs from the captured Catalog');
+    if (selected) {
+      const captured = rows.find((row) => row.guid === selected.guid);
+      if (captured !== selected && canonicalJson(selected) !== canonicalJson(captured))
+        throw new TypeError('selected fixed row differs from the captured Catalog');
+    }
     const first = rows[0];
     if (!first) throw new TypeError('missing current publication evidence');
     const publication = currentPublicationOf(first);

@@ -255,6 +255,10 @@ export function meshDfCardControl(flags = 0x60000000, uncertainty = 0.5, margin 
         observed.push(value);
         return { state: vector(2) };
       },
+      lookupCardTexels: (_p: unknown, _n: unknown, _id: unknown, value: number) => {
+        observed.push(value);
+        return { state: vector(2) };
+      },
       textureDimensions: () => {
         throw Error('Unmapped Card must not read texture');
       },

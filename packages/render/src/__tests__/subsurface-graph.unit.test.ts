@@ -7,7 +7,7 @@ import { addSubsurfaceDiffusion } from '../subsurface/graph';
 
 it.each([
   17, 129, 2161,
-])('owns the same four diffusion stages and indirect arguments at height %i', async (height) => {
+])('owns a single full-resolution Burley pass at height %i', async (height) => {
   const adapter = (await rhi.requestAdapter()).unwrap();
   const device = (await adapter.requestDevice()).unwrap();
   const graph = new RenderGraphBuilder<RenderPipelineFrame>();
@@ -35,10 +35,11 @@ it.each([
     scene,
     diffuse,
     profiles: profiles.view,
+    material: profiles.view,
     normal: normal.view,
     depth: depth.view,
     size,
-    scale: [1, 1],
+    albedo: profiles.view,
     quality: 'high',
   }).unwrap();
   const compiled = graph.compile({ device, surfaceSize: size }).unwrap();
@@ -46,24 +47,15 @@ it.each([
     const inspection = compiled.inspect();
     expect(inspection.passes.map(({ name }) => name)).toEqual([
       'subsurface-prepare',
-      'subsurface-setup',
-      'subsurface-horizontal',
-      'subsurface-vertical',
       'subsurface-compose',
     ]);
-    const ordered = inspection.passes.slice(2);
-    for (const pass of ordered)
-      expect(pass.accesses).toContainEqual({
-        resource: 'subsurface-indirect',
-        usage: 'indirect-read',
-      });
-    expect(ordered[2]?.accesses).toContainEqual({
+    expect(inspection.passes[1]?.accesses).toContainEqual({
       resource: 'scene',
       usage: 'color-attachment',
     });
     expect(
-      ordered.flatMap((pass) => pass.accesses).filter(({ resource }) => resource === 'scene'),
-    ).toEqual([{ resource: 'scene', usage: 'color-attachment' }]);
+      inspection.passes.flatMap((p) => p.accesses).filter((a) => a.resource === 'scene'),
+    ).toHaveLength(1);
   } finally {
     (await compiled.retire()).unwrap();
     for (const texture of textures) device.destroyTexture(texture).unwrap();

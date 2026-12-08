@@ -4,6 +4,7 @@ import { decodeMeshBinary, meshAssetContribution } from '@forgeax/engine-geometr
 import { createRuntimePackPublication } from '@forgeax/engine-pack/runtime';
 import type { AssetRef, ImportedArtifactBody } from '@forgeax/engine-types';
 import type { DdcPack } from '../../import-runner';
+import { projectMaterialPayloadTransport } from '../../material-pack-transport';
 
 /** Read the producer's sole geometry source, including its source reference table. */
 export function importedMesh(row: {
@@ -29,6 +30,10 @@ export function importedSource(
   const bodies = new Map<string, string | Uint8Array>();
   const rows = pack.assets.map((row) => ({
     ...row,
+    payload:
+      row.kind === 'material'
+        ? (projectMaterialPayloadTransport(row.payload, row.artifacts) as Record<string, unknown>)
+        : row.payload,
     artifacts: Object.fromEntries(
       Object.entries(row.artifacts).map(([name, artifact]) => {
         const path = `${row.guid}/${name}`;

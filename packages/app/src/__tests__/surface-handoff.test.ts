@@ -2,7 +2,7 @@ import { defineSystem, Update, World } from '@forgeax/engine-ecs';
 import type { FrameReceipt, Renderer } from '@forgeax/engine-render';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { createApp } from '../create-app';
+import { createAppFromAssemble as createApp } from '../app-assembly';
 import type { App } from '../types';
 import { testPlatform } from './platform-fixture';
 

@@ -26,6 +26,7 @@ import {
 } from '@forgeax/engine-assets-runtime/internal';
 import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
 import type { AssetHandle, MeshAsset, SampledTextureAsset } from '@forgeax/engine-types';
+import { compareBufferBytes } from './buffer-bytes';
 import { planarCaptureDemanded, planarRoutedPasses } from './capture/planar-material';
 import { buildPlanarReflectionView } from './capture/planar-view';
 import {
@@ -35,6 +36,7 @@ import {
   materialSceneIndexProgramsForProjection,
   materialSurfaceModel,
   materialSurfaceProgramsForProjection,
+  type SourceMaterialProgramDemand,
   skinnedPositionProof,
 } from './material-program-selection';
 import {
@@ -46,9 +48,6 @@ import {
 } from './material-resource';
 import type { LightTextureSource } from './prepare/extended-lighting/spot-modifiers';
 import { computeProjectionMatrix } from './record/helpers';
-import { textureDigest } from './texture-digest';
-
-export { textureDigest } from './texture-digest';
 
 // @forgeax/engine-runtime - RenderSystem Extract stage (D-S2 + plan-strategy R-15
 // fallback split). Pure ECS query phase: walks Camera / DirectionalLight /
@@ -185,8 +184,10 @@ import type {
 import {
   compileMaterialColorProjection,
   derive,
+  fnv1a32,
   freezeJson,
   isDeepFrozenJson,
+  resolveMaterialTextureCoordinates,
   toShared,
 } from '@forgeax/engine-types';
 import { packedPointShadowMatrices } from './capture/cube-views';
@@ -209,11 +210,7 @@ import {
 import type { LightValidationError } from './components/light-helpers';
 import { stereoEyeCamera } from './components/stereo-camera';
 import { selectFog } from './environment/frame';
-import { ShadowInvalidConfigError } from './errors/render';
-import {
-  type DirectionalShadowCascadeFit,
-  projectDirectionalShadow,
-} from './extract/directional-shadow-projection';
+import { ShadowInvalidConfigError, type VolumeOwnerBudgetExceededError } from './errors/render';
 import type {
   EnvironmentFrame,
   FogCandidate,
@@ -230,6 +227,7 @@ import type { GpuDrivenDrawSnapshot } from './extract/gpu-driven';
 import { resolveVisibility, type VisibilitySnapshot } from './extract/visibility';
 import type { RenderFeatureHiddenEntityReport } from './features/types';
 import type { InstanceCollectionId, InstanceProjectionStore } from './instances';
+import { reportUnsupportedStandardLayers } from './material-layer-support';
 import type {
   MeshMaterialBindingDiagnostic,
   MeshMaterialBindingSource,
@@ -305,178 +303,93 @@ export interface IesProfileSnapshot {
   readonly iesProfileData?: Uint8Array;
 }
 
+interface PunctualLightBase extends IesProfileSnapshot {
+  /** Validated u32 surface direct-light channels. */
+  readonly lightingChannels?: number;
+  readonly entity?: EntityHandle | number;
+  readonly position: Vec3;
+  readonly color: Vec3;
+  readonly intensity: number;
+  readonly invRangeSquared: number;
+}
+
+interface PunctualShadowCommon {
+  readonly staticShadowCache?: true;
+  readonly shadowCasterChannels?: number;
+  readonly shadowAutoUpdate?: boolean;
+  readonly shadowRevision?: number;
+  readonly mapSize: number;
+  readonly nearPlane: number;
+  readonly farPlane: number;
+  readonly pcfKernelSize?: number;
+  readonly shadowFilter?: number;
+  readonly shadowBiasMode?: number;
+  readonly shadowIntensity?: number;
+}
+
 /**
  * PointLightSnapshot — omnidirectional point variant. `position` from the
  * companion Transform; `invRangeSquared = 1 / range^2` host-folded via
  * `computeInvRangeSquared` (range = +Infinity -> 0; range = 0 -> 1e8 NaN
  * protection per D-S5).
  */
-export interface PointLightSnapshot extends IesProfileSnapshot {
+export interface PointLightSnapshot extends PunctualLightBase {
   /** Distance exponent; omitted authoring snapshots use the default 2. */
   readonly decay?: number;
   readonly kind: 'point';
-  /** Validated u32 surface direct-light channels. */
-  readonly lightingChannels?: number;
-  readonly entity?: EntityHandle | number;
-  readonly position: Vec3;
-  readonly color: Vec3;
-  readonly intensity: number;
-  readonly invRangeSquared: number;
+  /** Specular sphere radius in metres (`PointLight.sourceRadius`); absent is 0. */
+  readonly sourceRadius?: number;
+  /** Specular tube length in metres along `sourceAxis`; absent is 0. */
+  readonly sourceLength?: number;
+  /** Unit world Transform +Y axis carrying the tube; present when `sourceLength > 0`. */
+  readonly sourceAxis?: Vec3;
   /** Transform axes used only by an authored IES profile; scale is discarded. */
   readonly axisX?: Vec3;
   readonly axisY?: Vec3;
-  /**
-   * feat-20260612-point-light-shadows-urp-hdrp M1 / T-M1-8 + M4 / T-M4-4:
-   * cube_array atlas layer index for this light's shadow map (0..capacity-1
-   * for admitted shadow casters; sentinel `-1` for non-admitted lights).
-   * Default `-1` per
-   * plan-strategy §D-2 — record stage / shader skips shadow sampling when the
-   * lane equals the sentinel. Joined with `pointShadow[]` by entity at the
-   * end of extract; HDRP record stage threads `shadowAtlasLayer + shadowNear +
-   * shadowFar` through the unified direct-light metadata payload.
-   */
   readonly shadowAtlasLayer?: number;
-  /**
-   * Per-face perspective near plane (matches `PointLightShadow.nearPlane`).
-   * Used by HDRP `evalPointShadowed` for depth-ref reconstruction; URP keeps
-   * the projection constants in its dedicated shadow-parameter buffer.
-   */
   readonly shadowNear?: number;
-  /**
-   * Per-face perspective far plane (matches `PointLightShadow.farPlane`).
-   * It is consumed with the shadow atlas layer through the shared
-   * shadow-parameter buffer; DirectLightSlot carries only the layer identity.
-   */
   readonly shadowFar?: number;
   readonly shadowIntensity?: number;
   /** Vogel footprint diameter; 1 selects hardware PCF, 3 defaults to radius 1. */
   readonly pcfKernelSize?: number;
 }
 
-/**
- * PointShadowSnapshot — extract-stage view of one shadow-casting point light
- * (feat-20260612-point-light-shadows-urp-hdrp M1 / T-M1-7).
- *
- * `entity` is the spawning entity (joins PointLight + PointLightShadow on the
- * same archetype); `position` is the light world-space position resolved from
- * the companion Transform (mirrors PointLightSnapshot.position).
- * `shadowMatrices` is the 96-float packed mat4[6] table (column-major,
- * 6 mat4 * 16 floats = 384 bytes) ready for UBO upload.
- *
- * Plan-strategy §D-3: the record stage allocates a dynamic-offset uniform
- * buffer (384 B per-light, aligned to minUniformBufferOffsetAlignment, WebGPU
- * min 256 -> 512 B stride). Extract owns the host-side `Float32Array(96)`;
- * record owns the GPU `RhiBuffer` lifetime.
- *
- * `mapSize` / `nearPlane` / `farPlane` ride here so record stage can size the
- * cube atlas faces and feed shader the proj constants without re-querying ECS.
- * `shadowAtlasLayer` is assigned by extract in spawn order up to the renderer
- * atlas capacity; over-budget requests retain the sentinel `-1` so the
- * downstream DirectLightSlot packing carries no invalid layer identity.
- */
-export interface PointShadowSnapshot {
-  readonly staticShadowCache?: true;
-  readonly shadowCasterChannels?: number;
-  readonly shadowAutoUpdate?: boolean;
-  readonly shadowRevision?: number;
+export interface PointShadowSnapshot extends PunctualShadowCommon {
   /** Spawning entity index (joins PointLight + PointLightShadow + Transform). */
   readonly entity: number;
   /** World-space light position (sourced from companion Transform). */
   readonly position: Vec3;
-  /** PointLightShadow.mapSize (per-face cube square dimension; 512 default). */
-  readonly mapSize: number;
-  readonly nearPlane: number;
-  readonly farPlane: number;
   readonly depthBias: number;
   readonly normalBias: number;
-  readonly pcfKernelSize?: number;
-  readonly shadowFilter?: number;
-  readonly shadowBiasMode?: number;
-  readonly shadowIntensity?: number;
-  /**
-   * Atlas layer assigned by extract in spawn order while capacity remains.
-   * Sentinel -1 is used for a request that cannot be admitted and is
-   * reserved by the shader-side DirectLightSlot metadata for no-shadow lights.
-   */
   readonly shadowAtlasLayer: number;
-  /**
-   * 6 view-proj mat4 in face order [+X, -X, +Y, -Y, +Z, -Z] packed into one
-   * Float32Array(96). 16 floats per face = 64 B; 6 * 64 = 384 B raw. The
-   * record stage pads each slot to 512 B (256 alignment) when packing into
-   * the per-light dynamic-offset UBO (plan-strategy §D-3).
-   */
   readonly shadowMatrices: Float32Array;
 }
 
-/**
- * SpotLightSnapshot — cone-restricted variant. `position` from companion
- * Transform; `direction` raw outgoing-vector; `cosInner` / `cosOuter` host
- * pre-converted via `degToCos` so the shader sees only cosines (D-S2).
- *
- * feat-20260625-spot-light-shadow-mapping M1 w5: added shadow fields.
- * castShadow (bool) gates shadow projection; lightViewProj is the perspective
- * light-view-projection matrix computed in extract (undefined when castShadow
- * is false, dir degenerates, or the light is clipped). shadowAtlasTile
- * (i32 sentinel -1) is the allocated tile index 0..3 or -1 for unassigned
- * (plan-strategy D-4). mapSize / nearPlane / farPlane are the source
- * component shadow parameters carried through to the record stage. The
- * author-facing `shadowIntensity` remains in [0,1] and is copied unchanged;
- * shader consumers apply it only to shadow visibility, never to candela
- * radiance.
- */
-export interface SpotLightSnapshot extends IesProfileSnapshot {
+export interface SpotLightSnapshot extends PunctualLightBase, PunctualShadowCommon {
   readonly shadowMapAspect?: number;
-  readonly staticShadowCache?: true;
-  readonly shadowCasterChannels?: number;
-  readonly shadowAutoUpdate?: boolean;
-  readonly shadowRevision?: number;
   readonly kind: 'spot';
-  /** Validated u32 surface direct-light channels. */
-  readonly lightingChannels?: number;
-  /** Entity identity is branded in extracted frames; numeric fixtures remain compatible. */
-  readonly entity?: EntityHandle | number;
-  readonly position: Vec3;
+  /** Specular sphere radius in metres (`SpotLight.sourceRadius`); absent is 0. */
+  readonly sourceRadius?: number;
+  /** Specular tube length in metres along `direction`; absent is 0. */
+  readonly sourceLength?: number;
   readonly direction: Vec3;
-  readonly color: Vec3;
-  readonly intensity: number;
-  readonly invRangeSquared: number;
   readonly decay?: number;
   readonly cosInner: number;
   readonly cosOuter: number;
-  /** Shared asset identities projected from the authored modifier fields. */
   readonly cookieHandle?: number;
-  /** Resource-array slice identities; absent means the modifier falls back. */
   readonly cookieSlice?: number;
-  /** Resolved authored payloads; absent means the renderer keeps identity LKG. */
   readonly cookieSource?: LightTextureSource;
-  /** Aspect-only UV matrix paired with `cookieSlice`; upload is dirty-ranged. */
   readonly cookieMatrix?: Float32Array;
-  /**
-   * Legacy projector payload projected into the shared Cookie array lane when
-   * the adapter exposes the extended-lighting topology. The projector keeps
-   * its lightViewProj sampling semantics; only the texture transport is
-   * shared with authored Cookie resources.
-   */
   readonly projectorSlice?: number;
   readonly projectorSource?: LightTextureSource;
   readonly projectorMatrix?: Float32Array;
   readonly rollDeg?: number;
-  // ── shadow fields (feat-20260625-spot-light-shadow-mapping M1) ──
   readonly castShadow: boolean;
   readonly lightViewProj: Float32Array | undefined;
   readonly authoredShadowMatrix?: true;
-  readonly mapSize: number;
-  readonly nearPlane: number;
-  readonly farPlane: number;
   readonly shadowAtlasTile: number;
-  /** Fraction of sampled shadow visibility to retain; 1 = fully opaque shadow. */
-  readonly shadowIntensity?: number;
   readonly depthBias?: number;
   readonly normalBias?: number;
-  readonly pcfKernelSize?: number;
-  readonly shadowFilter?: number;
-  readonly shadowBiasMode?: number;
-  /** Authoritative TextureAsset projector resolved from the SpotLight handle. */
   readonly projectorHandle?: AssetHandle<'texture'>;
   readonly projectorAsset?: TextureAsset;
   readonly projectorGuid?: string;
@@ -485,15 +398,8 @@ export interface SpotLightSnapshot extends IesProfileSnapshot {
 }
 
 /** RectArea direct-light snapshot carried by the unified slot contract. */
-export interface RectAreaDirectLightSnapshot extends IesProfileSnapshot {
+export interface RectAreaDirectLightSnapshot extends PunctualLightBase {
   readonly kind: 'rect-area';
-  readonly entity?: EntityHandle | number;
-  /** Validated u32 surface direct-light channels. */
-  readonly lightingChannels?: number;
-  readonly position: Vec3;
-  readonly color: Vec3;
-  readonly intensity: number;
-  readonly invRangeSquared: number;
   readonly halfWidth: number;
   readonly halfHeight: number;
   readonly axisX: Vec3;
@@ -501,11 +407,6 @@ export interface RectAreaDirectLightSnapshot extends IesProfileSnapshot {
   readonly shadowAtlasTile?: number;
   /** Slot of the authored `RectAreaLight.sourceTexture` handle. */
   readonly sourceTextureHandle?: number;
-  /**
-   * Light-texture array slice and the source that fills it (CPU mip chain or
-   * GPU resample). The slice is shared with Spot Cookies and projectors of
-   * the same asset; absent means the emitter is uniform (texture factor 1).
-   */
   readonly cookieSlice?: number;
   readonly cookieSource?: LightTextureSource;
 }
@@ -655,27 +556,24 @@ export interface LightRoster {
  * (plan-strategy D-6: Skylight data flows through existing extract->record
  * pipeline; no independent ECS system).
  */
-export interface SkylightSnapshot {
-  readonly targetEnvironment?: import('./components/render-target-environment').RenderTargetEnvironmentSource;
+interface EnvironmentEntitySnapshot {
   readonly featureEnvironment?: import('./components/render-feature-environment').RenderFeatureEnvironmentSource;
+  readonly equirectHandle: number;
+  /** Environment-space quaternion [x, y, z, w], identity by default. */
+  readonly rotation: readonly [number, number, number, number];
+  readonly entityHandle: number;
+}
+
+export interface SkylightSnapshot extends EnvironmentEntitySnapshot {
+  readonly targetEnvironment?: import('./components/render-target-environment').RenderTargetEnvironmentSource;
   /** Direction-independent diffuse irradiance; independent of IBL color/intensity. */
   readonly ambientIrradiance?: readonly [number, number, number];
   /** Fixed world-space environment capture origin from the Skylight Transform. */
   readonly capturePosition?: readonly [number, number, number];
-  // 0 = no equirect supplied -> solid-color ambient via the white fallback
-  // cube (record falls to fallback resources when no IBL views are cached).
-  readonly equirectHandle: number;
   readonly color: readonly [number, number, number];
   /** World-space downward diffuse tint; absent or all-zero keeps uniform `color`. */
   readonly groundColor?: readonly [number, number, number];
   readonly intensity: number;
-  /** Environment-space quaternion [x, y, z, w], identity by default. */
-  readonly rotation: readonly [number, number, number, number];
-  // feat-20260630 M3 / w19: the WINNING Skylight entity's packed handle (first
-  // archetype hit). Carried so the multi-Skylight once-warn can name which
-  // entity is used and which is ignored (F-8: warn carries conflicting entity
-  // info). 0 only if the bundle had no live entity (never happens for a hit).
-  readonly entityHandle: number;
 }
 
 /** Local diffuse probe facts; specular remains owned by Skylight/ReflectionProbe. */
@@ -687,27 +585,8 @@ export interface LightProbeSnapshot {
   readonly admitted: boolean;
 }
 
-/**
- * SkyboxSnapshot -- extract-stage view of one SkyboxBackground entity
- * (feat-20260531-skybox-env-background M2 / w5).
- *
- * `equirectHandle` carries the packed u32 handle for
- * `Handle<EquirectAsset, 'shared'>`; the record stage resolves the projected
- * GPU cubemap via `GpuResidencyCache.getCubemapGpuView(...)`.
- *
- * `mode` carries the raw `f32` column value (`SKYBOX_MODE_CUBEMAP = 0`).
- * First hit wins per plan-strategy D-6; multi-entity once-warn in record stage.
- */
-export interface SkyboxSnapshot {
-  readonly featureEnvironment?: import('./components/render-feature-environment').RenderFeatureEnvironmentSource;
-  readonly equirectHandle: number;
+export interface SkyboxSnapshot extends EnvironmentEntitySnapshot {
   readonly mode: number;
-  /** Environment-space quaternion [x, y, z, w], identity by default. */
-  readonly rotation: readonly [number, number, number, number];
-  // feat-20260630 M3 / w19: the WINNING SkyboxBackground entity's packed handle
-  // (first archetype hit), so the multi-SkyboxBackground once-warn can name the
-  // used entity (F-8 parity with the Skylight warn).
-  readonly entityHandle: number;
 }
 
 /**
@@ -743,70 +622,71 @@ export interface ExtractedVolumetricFog {
   readonly projectorAsset?: TextureAsset;
 }
 
+interface WaterOwnerIdentity {
+  readonly guid: string;
+  readonly generation: number;
+  readonly worldIdentity: string;
+  readonly zoneGeneration: number;
+}
+
+interface WaterMeshTilePayload {
+  readonly drawKey: string;
+  readonly bytes: Uint8Array;
+  readonly coverageBytes: Uint8Array;
+  readonly layout: import('@forgeax/engine-water').WaterMeshLayoutReceipt;
+  readonly transitionTargets: readonly Readonly<{
+    readonly instanceIndex: number;
+    readonly bodyGuid: string;
+    readonly bodyGeneration: number;
+  }>[];
+}
+
 export interface RenderableSnapshot {
   readonly renderLayers?: number;
   /** Omitted for the usual bounds-tested draw. */
   readonly frustumCulled?: false;
   /** Generation-bound WaterBody identity used by per-view water material bindings. */
-  readonly waterOwner?: Readonly<{
-    readonly guid: string;
-    readonly generation: number;
-    readonly worldIdentity: string;
-    readonly zoneGuid?: string;
-    readonly zoneGeneration: number;
-    readonly targetFormat?: 'rgba16float' | 'rgba32float';
-    readonly viewIdentity?: string;
-    readonly drawKey?: string;
-  }>;
+  readonly waterOwner?: Readonly<
+    WaterOwnerIdentity & {
+      readonly zoneGuid?: string;
+      readonly targetFormat?: 'rgba16float' | 'rgba32float';
+      readonly viewIdentity?: string;
+      readonly drawKey?: string;
+    }
+  >;
   /** Per-draw packed WaterMesh tile records consumed by group4 binding 6. */
-  readonly waterMeshTiles?: Readonly<{
-    readonly drawKey: string;
-    readonly bodyGuid: string;
-    readonly bodyGeneration: number;
-    readonly worldIdentity: string;
-    readonly zoneGeneration: number;
-    readonly viewIdentity: string;
-    readonly bytes: Uint8Array;
-    readonly coverageBytes: Uint8Array;
-    readonly layout: import('@forgeax/engine-water').WaterMeshLayoutReceipt;
-    readonly transitionTargets: readonly Readonly<{
-      instanceIndex: number;
-      bodyGuid: string;
-      bodyGeneration: number;
-    }>[];
-  }>;
+  readonly waterMeshTiles?: Readonly<
+    WaterMeshTilePayload & {
+      readonly bodyGuid: string;
+      readonly bodyGeneration: number;
+      readonly worldIdentity: string;
+      readonly zoneGeneration: number;
+      readonly viewIdentity: string;
+    }
+  >;
   /** GPU-only tile and indirect outputs owned by the same-frame Water Feature. */
   readonly waterGpuMesh?: import('./water/gpu-mesh-source').WaterGpuMeshDraw;
   /** Receiver-owned WaterMesh draw roster carried by its single ECS owner row. */
-  readonly waterMeshSource?: Readonly<{
-    readonly guid: string;
-    readonly generation: number;
-    readonly worldIdentity: string;
-    readonly zoneGuid: string;
-    readonly zoneGeneration: number;
-    readonly targetFormat: 'rgba16float' | 'rgba32float';
-    /** First material slot owned by the WaterMesh draws in the owner's material table. */
-    readonly materialStartIndex: number;
-    readonly views: readonly Readonly<{
-      readonly viewIdentity: string;
-      readonly draws: readonly Readonly<{
-        readonly drawKey: string;
-        readonly materialIndex: number;
-        readonly mesh: MeshAsset;
-        readonly localAabb: Float32Array;
-        readonly instanceCount: number;
-        readonly gpu?: import('./water/gpu-mesh-source').WaterGpuMeshDraw;
-        readonly bytes: Uint8Array;
-        readonly coverageBytes: Uint8Array;
-        readonly layout: import('@forgeax/engine-water').WaterMeshLayoutReceipt;
-        readonly transitionTargets: readonly Readonly<{
-          readonly instanceIndex: number;
-          readonly bodyGuid: string;
-          readonly bodyGeneration: number;
-        }>[];
+  readonly waterMeshSource?: Readonly<
+    WaterOwnerIdentity & {
+      readonly zoneGuid: string;
+      readonly targetFormat: 'rgba16float' | 'rgba32float';
+      /** First material slot owned by the WaterMesh draws in the owner's material table. */
+      readonly materialStartIndex: number;
+      readonly views: readonly Readonly<{
+        readonly viewIdentity: string;
+        readonly draws: readonly Readonly<
+          WaterMeshTilePayload & {
+            readonly materialIndex: number;
+            readonly mesh: MeshAsset;
+            readonly localAabb: Float32Array;
+            readonly instanceCount: number;
+            readonly gpu?: import('./water/gpu-mesh-source').WaterGpuMeshDraw;
+          }
+        >[];
       }>[];
-    }>[];
-  }>;
+    }
+  >;
   readonly glyph?: import('./glyph-source').GlyphRenderSource;
   readonly tilemap?: import('./tilemap-geometry').TilemapRenderSource;
   /** Source-local identity for an actual native child draw, without a derived entity. */
@@ -959,17 +839,24 @@ export interface MorphSnapshot {
 
 export type { GpuDrivenDrawSnapshot } from './extract/gpu-driven';
 
-export interface InstancesSnapshot {
+interface InstancesSnapshotBase {
+  /** Packed column-major mat4 transforms (16 f32 per instance). */
+  readonly transforms: Float32Array;
+  /** Number of instances (transforms.length / 16). */
+  readonly instanceCount: number;
+  /** Stable per-entity GPU buffer cache key (the packed Entity u32). */
+  readonly cacheKey: number;
+  /** Archetype version stamp at snapshot time (cache invalidation fingerprint). */
+  readonly archVersion: number;
+}
+
+export interface InstancesSnapshot extends InstancesSnapshotBase {
   /** Renderer-owned collection identity. */
   readonly collectionId?: InstanceCollectionId;
   /** Stable source identity for generated collections without a projection-store ID. */
   readonly cacheIdentity?: string;
-  /** Packed column-major mat4 transforms (16 f32 per instance). */
-  readonly transforms: Float32Array;
   /** Monotonic per-ordinal identity generations, when the collection owns them. */
   readonly generations?: Uint32Array;
-  /** Number of instances (transforms.length / 16). */
-  readonly instanceCount: number;
   /** Collection revision captured by this detached frame snapshot. */
   readonly revision?: number;
   /** Coalesced matrix ordinals dirtied since the previous authoring update. */
@@ -977,46 +864,11 @@ export interface InstancesSnapshot {
     readonly start: number;
     readonly end: number;
   }[];
-  /** Stable per-entity GPU buffer cache key (the packed Entity u32). */
-  readonly cacheKey: number;
-  /**
-   * Archetype version stamp at snapshot time. The record stage compares this
-   * against its cached version per cacheKey; a bump means the underlying
-   * BufferPool slot may have grown / been reallocated, forcing a fresh
-   * `device.createBuffer + queue.writeBuffer` round.
-   */
-  readonly archVersion: number;
 }
 
-/**
- * feat-20260625-sprite-instances-and-tilemap-terrain-static-batch M3 / w10:
- * extract-stage view of a `SpriteInstances` carrier (2D peer of
- * `InstancesSnapshot`).
- *
- * Field shapes mirror `InstancesSnapshot` so the record-stage cache protocol
- * (`(cacheKey, archVersion, byteLength)` fingerprint triple) is reused
- * verbatim. The byte length consumed at upload time is the sum
- * `transforms.byteLength + regions.byteLength` (= 80*N for N instances,
- * plan-strategy D-1 interleaved single-buffer); the record stage builds the
- * 80B/instance interleaved buffer once per (entity, archVersion, byteLength)
- * fingerprint change.
- */
-export interface SpriteInstancesSnapshot {
-  /** Packed column-major mat4 transforms (16 f32 per instance, stride 16). */
-  readonly transforms: Float32Array;
+export interface SpriteInstancesSnapshot extends InstancesSnapshotBase {
   /** Per-instance UV vec4 regions (4 f32 per instance, stride 4). */
   readonly regions: Float32Array;
-  /**
-   * Number of instances. Derived from `transforms.length / 16` (equivalently
-   * `regions.length / 4`); the extract-entry validator guarantees the two
-   * derivations agree, otherwise it fires
-   * `'sprite-instances-count-mismatch'` and skips the renderable.
-   */
-  readonly instanceCount: number;
-  /** Stable per-entity GPU buffer cache key (the packed Entity u32, D-9). */
-  readonly cacheKey: number;
-  /** Archetype version stamp at snapshot time (cache invalidation fingerprint). */
-  readonly archVersion: number;
 }
 
 /**
@@ -1757,6 +1609,23 @@ export function collectAuthoredMaterialSamplerFields(
 
 export { runtimeMaterialShaderId } from '@forgeax/engine-assets-runtime';
 
+const PIPELINE_RENDER_STATE_KEYS = [
+  'cullMode',
+  'depthCompare',
+  'depthWriteEnabled',
+  'colorWriteMask',
+  'depthBias',
+  'depthBiasSlopeScale',
+  'depthBiasClamp',
+  'blend',
+  'alphaToCoverageEnabled',
+  'stencil',
+  'stencilReadMask',
+  'stencilWriteMask',
+  'frontFace',
+  'fog',
+] as const satisfies readonly (keyof MaterialRenderState)[];
+
 export function pipelineRenderState(
   renderState:
     | (MaterialRenderState & {
@@ -1768,42 +1637,17 @@ export function pipelineRenderState(
   outputs?: MaterialPass['outputs'],
 ): MaterialRenderState | undefined {
   if (renderState === undefined && outputs === undefined) return undefined;
-  const {
-    cullMode,
-    depthCompare,
-    depthWriteEnabled,
-    colorWriteMask,
-    depthBias,
-    depthBiasSlopeScale,
-    depthBiasClamp,
-    blend,
-    alphaToCoverageEnabled,
-    stencil,
-    stencilReadMask,
-    stencilWriteMask,
-    frontFace,
-    fog,
-  } = renderState ?? {};
-  const projected: MaterialRenderState = {
-    ...(outputs !== undefined && { outputs }),
-    ...(cullMode !== undefined && { cullMode }),
-    ...(depthCompare !== undefined && { depthCompare }),
-    ...(depthWriteEnabled !== undefined && { depthWriteEnabled }),
-    ...(colorWriteMask !== undefined && { colorWriteMask }),
-    ...(depthBias !== undefined && { depthBias }),
-    ...(depthBiasSlopeScale !== undefined && { depthBiasSlopeScale }),
-    ...(depthBiasClamp !== undefined && { depthBiasClamp }),
-    ...(blend !== undefined && { blend }),
-    ...(alphaToCoverageEnabled !== undefined && { alphaToCoverageEnabled }),
-    ...(stencil !== undefined && { stencil }),
-    ...(stencilReadMask !== undefined && { stencilReadMask }),
-    ...(stencilWriteMask !== undefined && { stencilWriteMask }),
-    ...(frontFace !== undefined && { frontFace }),
-    ...(fog !== undefined && { fog }),
-  };
+  const projected: Record<string, unknown> = outputs === undefined ? {} : { outputs };
+  if (renderState !== undefined) {
+    for (const key of PIPELINE_RENDER_STATE_KEYS) {
+      if (renderState[key] !== undefined) projected[key] = renderState[key];
+    }
+  }
   // This root is our accepted projection. Borrowed nested author values keep
   // their own mutability; do not freeze the input or its children.
-  return Object.keys(projected).length === 0 ? undefined : Object.freeze(projected);
+  return Object.keys(projected).length === 0
+    ? undefined
+    : Object.freeze(projected as MaterialRenderState);
 }
 
 export function resolveRuntimeAssetReference<K extends string>(
@@ -1990,9 +1834,9 @@ function materialAssetHandle(world: RenderResourceScope, reference: unknown): nu
 }
 
 /** Asset values own sampler, source and coordinate order. The shader owns physical slot order. */
-function captureMaterialBindings(
+export function captureMaterialBindings(
   values: Readonly<Record<string, unknown>>,
-  { sourceFields, fields }: MaterialDeclarationLayout,
+  { sourceFields, fields }: Pick<MaterialDeclarationLayout, 'sourceFields' | 'fields'>,
   world: RenderResourceScope,
   stats: MaterialTextureSourceStats | undefined,
 ) {
@@ -2077,19 +1921,23 @@ interface StandardSampleInputs {
   readonly textureCoordinates: ReadonlyMap<string, MaterialTextureCoordinates> | undefined;
 }
 
+function samePair(a: readonly [number, number], b: readonly [number, number]): boolean {
+  return a[0] === b[0] && a[1] === b[1];
+}
+
 function sameSampleCoordinates(
   a: MaterialTextureCoordinates | undefined,
   b: MaterialTextureCoordinates | undefined,
 ): boolean {
+  const left = resolveMaterialTextureCoordinates(a);
+  const right = resolveMaterialTextureCoordinates(b);
   return (
-    (a?.set ?? 0) === (b?.set ?? 0) &&
-    (a?.transform?.offset?.[0] ?? 0) === (b?.transform?.offset?.[0] ?? 0) &&
-    (a?.transform?.offset?.[1] ?? 0) === (b?.transform?.offset?.[1] ?? 0) &&
-    (a?.transform?.scale?.[0] ?? 1) === (b?.transform?.scale?.[0] ?? 1) &&
-    (a?.transform?.scale?.[1] ?? 1) === (b?.transform?.scale?.[1] ?? 1) &&
-    (a?.transform?.rotation ?? 0) === (b?.transform?.rotation ?? 0) &&
-    (a?.physicalUvScale?.[0] ?? 1) === (b?.physicalUvScale?.[0] ?? 1) &&
-    (a?.physicalUvScale?.[1] ?? 1) === (b?.physicalUvScale?.[1] ?? 1)
+    left.set === right.set &&
+    samePair(left.transform.offset, right.transform.offset) &&
+    samePair(left.transform.scale, right.transform.scale) &&
+    left.transform.rotation === right.transform.rotation &&
+    samePair(left.transform.scroll ?? [0, 0], right.transform.scroll ?? [0, 0]) &&
+    samePair(a?.physicalUvScale ?? [1, 1], b?.physicalUvScale ?? [1, 1])
   );
 }
 
@@ -2237,17 +2085,6 @@ export function materialColorParameterSchema(
   return [...byName.values()];
 }
 
-export function isDeepFrozen(value: unknown, seen = new Set<object>()): boolean {
-  if (typeof value !== 'object' || value === null) return true;
-  if (seen.has(value)) return true;
-  if (!Object.isFrozen(value)) return false;
-  seen.add(value);
-  for (const child of Object.values(value)) {
-    if (!isDeepFrozen(child, seen)) return false;
-  }
-  return true;
-}
-
 /** Asset revisions validate the complete shared material without resolving its contents again. */
 export function readPersistentMaterialSnapshot(
   cache: MaterialSnapshotCache | undefined,
@@ -2347,6 +2184,7 @@ function resolveDeclarationLayout(
   keys: Readonly<Record<string, string>> | undefined,
   world: World | undefined,
   slot: MaterialDeclarationSlot | undefined,
+  requestedPasses: readonly MaterialPass[],
 ): MaterialDeclarationLayout {
   const declaration = runtimeMaterialDeclaration(assets, material);
   const previous = slot?.current;
@@ -2359,7 +2197,7 @@ function resolveDeclarationLayout(
     previous.declaration === declaration &&
     (previous.routed === undefined || previous.routed === planarCaptureDemanded(world))
       ? previous
-      : planarRoutedPasses(material.passes ?? [], parameters, world);
+      : planarRoutedPasses(requestedPasses, parameters, world);
   const shader = runtimeMaterialShaderIdForMaterial(route.passes, keys);
   const publication =
     shader === undefined ? undefined : assets.shaderRegistry.materialParamSchemaProjection(shader);
@@ -2412,6 +2250,34 @@ function resolveDeclarationLayout(
   return layout;
 }
 
+function projectSourceProgramDemand(
+  material: MaterialAsset,
+  raster: MaterialRasterPrograms,
+  context: MaterialCookRasterContext | undefined,
+  vertexColorAvailable: boolean,
+  effective: Parameters<typeof materialSurfaceProgramsForProjection>[3] & {
+    readonly passes: readonly MaterialPass[];
+  },
+  demand: SourceMaterialProgramDemand | undefined,
+) {
+  const projectedPasses = raster.passes ?? effective.passes;
+  return {
+    projectedPasses,
+    materialSceneIndexProgramKeys: materialSceneIndexProgramsForProjection(
+      material,
+      raster.projection,
+      context,
+      vertexColorAvailable,
+      projectedPasses,
+      demand?.sceneIndex !== false,
+    ),
+    materialSurfacePrograms:
+      demand?.ray === false && raster.projection?.sourceTemplate !== undefined
+        ? undefined
+        : materialSurfaceProgramsForProjection(material, raster.projection, context, effective),
+  };
+}
+
 /** Shared preparation for first use, submesh bindings and asset-only adoption. */
 export function prepareMaterialSnapshot({
   handle: handleRaw,
@@ -2426,6 +2292,7 @@ export function prepareMaterialSnapshot({
   geometry = materialContext?.geometry ?? 'mesh',
   previousProgramSnapshot,
   declarationLayout,
+  materialProgramDemand,
 }: {
   readonly handle: number;
   readonly world: RenderResourceScope;
@@ -2439,6 +2306,7 @@ export function prepareMaterialSnapshot({
   readonly geometry?: MaterialCookRasterContext['geometry'];
   readonly previousProgramSnapshot?: MaterialSnapshot | undefined;
   readonly declarationLayout?: MaterialDeclarationSlot | undefined;
+  readonly materialProgramDemand?: SourceMaterialProgramDemand | undefined;
 }): MaterialSnapshot {
   const resolved = {
     passes: programOwner.passes ?? [],
@@ -2449,28 +2317,39 @@ export function prepareMaterialSnapshot({
   };
   const raster =
     programs ??
-    captureMaterialRasterPrograms(programOwner, assetsRef, materialContext, vertexColorAvailable);
+    captureMaterialRasterPrograms(
+      programOwner,
+      assetsRef,
+      materialContext,
+      vertexColorAvailable,
+      materialProgramDemand?.deferred === false,
+    );
   const materialProgramKeys = raster.keys;
-  const materialSceneIndexProgramKeys = materialSceneIndexProgramsForProjection(
-    programOwner,
-    raster.projection,
-    materialContext,
-    vertexColorAvailable,
-  );
-  const materialSurfacePrograms = materialSurfaceProgramsForProjection(
-    programOwner,
-    raster.projection,
-    materialContext,
-    resolved,
-  );
+  const { projectedPasses, materialSceneIndexProgramKeys, materialSurfacePrograms } =
+    projectSourceProgramDemand(
+      programOwner,
+      raster,
+      materialContext,
+      vertexColorAvailable,
+      resolved,
+      materialProgramDemand,
+    );
   const layout = resolveDeclarationLayout(
     programOwner,
     assetsRef,
     materialProgramKeys,
     world.world,
     declarationLayout,
+    projectedPasses,
   );
   const { shader: firstPassShader, authoredShader, passes: allPasses, surfaceModel } = layout;
+  reportUnsupportedStandardLayers(
+    world.world,
+    programOwner,
+    firstPassShader,
+    layout.deferredPass,
+    () => assetsRef.guidOf(handleRaw as AssetHandle<'material'>) ?? `handle:${handleRaw}`,
+  );
   const materialParamSchema = layout.schema;
   const pv = layout.colors(resolved.values) as Readonly<Record<string, unknown>>;
   const bindings = captureMaterialBindings(pv, layout, world, materialTextureSourceStats);
@@ -2607,6 +2486,7 @@ export function resolveMaterialSnapshot(
   materialTextureSourceStats?: MaterialTextureSourceStats,
   vertexColorAvailable = false,
   geometry: MaterialCookRasterContext['geometry'] = materialContext?.geometry ?? 'mesh',
+  materialProgramDemand?: SourceMaterialProgramDemand,
 ): MaterialSnapshot {
   // Source assets own author values; recorded program facts come from the receiver.
   const shaderRegistry = assetsRef.shaderRegistry;
@@ -2633,6 +2513,7 @@ export function resolveMaterialSnapshot(
     assetsRef,
     materialContext,
     vertexColorAvailable,
+    materialProgramDemand?.deferred === false,
   );
   const cache = persistentMaterialSnapshotCache ?? materialSnapshotCache;
   const declarationLayout =
@@ -2650,6 +2531,7 @@ export function resolveMaterialSnapshot(
     vertexColorAvailable,
     geometry,
     previousProgramSnapshot: persistentMaterialSnapshotCache?.get(handleRaw)?.snapshot,
+    materialProgramDemand,
   });
   const cacheEntry =
     cache === undefined
@@ -2816,6 +2698,13 @@ export interface DirectionalCsmResult {
 
 /** Pages per directional cascade edge; a cascade center snaps to whole pages. */
 const DIRECTIONAL_SHADOW_PAGES = 16;
+
+/** Exact integer texel stride per page so every page jump stays texel-aligned. */
+function directionalShadowPageTexels(mapSize: number): number {
+  return mapSize >= DIRECTIONAL_SHADOW_PAGES
+    ? Math.floor(mapSize / DIRECTIONAL_SHADOW_PAGES)
+    : mapSize / DIRECTIONAL_SHADOW_PAGES;
+}
 
 /** Five matrices and eleven vectors share one private, invocation-owned backing. */
 function createCsmScratch() {
@@ -3064,7 +2953,6 @@ function computeDirectionalCsmWithScratch(
   // NOT zero matrices (which read as NaN in the shadow shader → no shadow).
   if (cameraData === undefined) return null;
   const resultLightViewProjs: Float32Array[] = [];
-  const cascadeFits: DirectionalShadowCascadeFit[] = [];
   prepareCsmCameraBasis(cameraData, scratch.slice);
   const fullRadius = computeSliceSphere(
     cameraData,
@@ -3073,11 +2961,13 @@ function computeDirectionalCsmWithScratch(
     scratch.slice,
     scratch.sphere,
   ).radius;
-  const pageTexels = config.mapSize / DIRECTIONAL_SHADOW_PAGES;
+  const pageTexels = directionalShadowPageTexels(config.mapSize);
   const usableTexels = config.mapSize - 2 * pageTexels;
   const center = scratch.center;
   const orthoProj = scratch.ortho;
 
+  const splitPlanes = new Float32Array(16);
+  if (!Number.isFinite(config.mapSize) || config.mapSize < 1) return null;
   for (let cIdx = 0; cIdx < 4; cIdx++) {
     if (cIdx >= cascadeCount) {
       resultLightViewProjs.push(new Float32Array(16));
@@ -3119,18 +3009,13 @@ function computeDirectionalCsmWithScratch(
     // blockers beyond it use five-plane culling and VS near pancaking.
     const nearZ = centerZ + half + 2 * fullRadius;
     mat4.orthographicReverseZ(orthoProj, minX, maxX, maxY, minY, -nearZ, -minZ);
-    // lightViewProj = orthoProj * lightView — pure clip-space [-1,1]. Atlas
-    // tile placement is handled by the per-cascade viewport + fragment-side UV
-    // math (evalDirectional), so shadow_caster.gl_Position stays clip-space.
-    cascadeFits.push({
-      split: splits[cIdx] ?? sFar,
-      minX,
-      maxX,
-      minY,
-      maxY,
-      minZ,
-      maxZ: nearZ,
-    });
+    const worldUnitsPerTexel = Math.max(2 * half, Number.EPSILON) / config.mapSize;
+    const lightDepthWorldSpan = Math.max(Math.abs(nearZ - minZ), Number.EPSILON);
+    if (!Number.isFinite(worldUnitsPerTexel) || !Number.isFinite(lightDepthWorldSpan)) return null;
+    const lane = cIdx * 4;
+    splitPlanes[lane] = splits[cIdx] ?? sFar;
+    splitPlanes[lane + 1] = worldUnitsPerTexel;
+    splitPlanes[lane + 2] = lightDepthWorldSpan;
     const matrix = mat4.multiply(scratch.candidate, orthoProj, lightView);
     const retained = retainedMatrices?.[cIdx];
     resultLightViewProjs.push(
@@ -3149,27 +3034,19 @@ function computeDirectionalCsmWithScratch(
     );
   }
 
-  const projection = projectDirectionalShadow(
-    cascadeFits,
-    config.mapSize,
-    config.shadowFilter ?? (DirectionalLight.fields.shadowFilter.default as number),
-    config.shadowAngularRadius ?? (DirectionalLight.fields.shadowAngularRadius.default as number),
-    config.maxPenumbraTexels ?? (DirectionalLight.fields.maxPenumbraTexels.default as number),
-  );
-  if (projection === undefined) return null;
-
   return {
     lightViewProj: resultLightViewProjs,
-    splitPlanes: projection.splitPlanes,
+    splitPlanes,
     cascadeCount,
     cascadeBlend: config.cascadeBlend,
     shadowMapSize: config.mapSize,
-    directionalShadowQuality: projection.directionalShadowQuality,
+    directionalShadowQuality: quality,
   };
 }
 /** Extract the camera and singleton resources from the same source World. */
 export interface PreparedExtractContext {
   readonly materialContext?: MaterialCookRasterContext | undefined;
+  readonly materialProgramDemand?: SourceMaterialProgramDemand | undefined;
   readonly assets: AssetRegistry | null | undefined;
   readonly materialSnapshotContexts: MaterialSnapshotContexts;
   /** `undefined` keeps direct extractFrame's local Fog semantics; `null` means
@@ -3227,102 +3104,82 @@ const ALL_VISIBLE: VisibilitySnapshot = {
   effective: () => 'visible',
 };
 
+function readNum<N extends string, S extends ComponentSchema>(
+  world: World,
+  entity: EntityHandle,
+  comp: Component<N, S>,
+  field: keyof S & string,
+): number {
+  return world[worldRead].getFieldValue(entity, comp, field) as number;
+}
+
+function readTuple3<N extends string, S extends ComponentSchema>(
+  world: World,
+  entity: EntityHandle,
+  comp: Component<N, S>,
+  field: keyof S & string,
+): [number, number, number] {
+  const r = world[worldRead];
+  return [
+    r.getArrayElement(entity, comp, field, 0) as number,
+    r.getArrayElement(entity, comp, field, 1) as number,
+    r.getArrayElement(entity, comp, field, 2) as number,
+  ];
+}
+
 export function collectCubeCameraSnapshots(world: World): CubeCameraSnapshot[] {
   const snapshots: CubeCameraSnapshot[] = [];
-  const query = collectCubeCameraSnapshotsQuery(world).unwrap();
-  query.forEach((row) => {
-    const cameraTarget = world[worldRead].getFieldValue(
-      row.entity,
-      CubeCamera,
-      'target',
-    ) as ShapeOf<SchemaOf<typeof CubeCamera>>['target'];
-    const cameraNear = world[worldRead].getFieldValue(row.entity, CubeCamera, 'near') as number;
-    const cameraFar = world[worldRead].getFieldValue(row.entity, CubeCamera, 'far') as number;
-    const cameraUpdateIntent = world[worldRead].getFieldValue(
-      row.entity,
-      CubeCamera,
-      'updateIntent',
-    ) as number;
-    const cameraRequestVersion = world[worldRead].getFieldValue(
-      row.entity,
-      CubeCamera,
-      'requestVersion',
-    ) as number;
-    const cameraFaceBudget = world[worldRead].getFieldValue(
-      row.entity,
-      CubeCamera,
-      'faceBudget',
-    ) as number;
-    const target = resolveCameraTarget(world, cameraTarget);
-    if (target === undefined) return;
-    const view = readEnvironmentPose(world, row.entity);
-    if (view === undefined) return;
-    snapshots.push({
-      entityKey: row.entity as number,
-      target,
-      position: [view[12] ?? 0, view[13] ?? 0, view[14] ?? 0],
-      near: cameraNear,
-      far: cameraFar,
-      updateIntent: cubeCameraUpdateIntentFromF32(cameraUpdateIntent),
-      requestVersion: cameraRequestVersion,
-      faceBudget: cameraFaceBudget,
+  collectCubeCameraSnapshotsQuery(world)
+    .unwrap()
+    .forEach(({ entity }) => {
+      const target = resolveCameraTarget(
+        world,
+        world[worldRead].getFieldValue(entity, CubeCamera, 'target') as ShapeOf<
+          SchemaOf<typeof CubeCamera>
+        >['target'],
+      );
+      if (target === undefined) return;
+      const view = readEnvironmentPose(world, entity);
+      if (view === undefined) return;
+      snapshots.push({
+        entityKey: entity as number,
+        target,
+        position: [view[12] ?? 0, view[13] ?? 0, view[14] ?? 0],
+        near: readNum(world, entity, CubeCamera, 'near'),
+        far: readNum(world, entity, CubeCamera, 'far'),
+        updateIntent: cubeCameraUpdateIntentFromF32(
+          readNum(world, entity, CubeCamera, 'updateIntent'),
+        ),
+        requestVersion: readNum(world, entity, CubeCamera, 'requestVersion'),
+        faceBudget: readNum(world, entity, CubeCamera, 'faceBudget'),
+      });
     });
-  });
   return snapshots;
 }
 
 export function collectReflectionProbeFacts(world: World): ReflectionProbeFact[] {
   const facts: ReflectionProbeFact[] = [];
-  const query = collectReflectionProbeFactsQuery(world).unwrap();
-  query.forEach((row) => {
-    const probePriority = world[worldRead].getFieldValue(
-      row.entity,
-      ReflectionProbe,
-      'priority',
-    ) as number;
-    const probeIntensity = world[worldRead].getFieldValue(
-      row.entity,
-      ReflectionProbe,
-      'intensity',
-    ) as number;
-    const probeResolution = world[worldRead].getFieldValue(
-      row.entity,
-      ReflectionProbe,
-      'resolution',
-    ) as number;
-    const probeBoxProjection =
-      world[worldRead].getFieldValue(row.entity, ReflectionProbe, 'boxProjection') === 1;
-    const probeInvalidationVersion = world[worldRead].getFieldValue(
-      row.entity,
-      ReflectionProbe,
-      'invalidationVersion',
-    ) as number;
-    const probeUpdateIntent = world[worldRead].getFieldValue(
-      row.entity,
-      ReflectionProbe,
-      'updateIntent',
-    ) as number;
-    const view = readEnvironmentPose(world, row.entity);
-    if (view === undefined) {
-      return;
-    }
-    facts.push({
-      entityKey: row.entity as number,
-      center: [view[12] ?? 0, view[13] ?? 0, view[14] ?? 0],
-      halfExtents: [
-        world[worldRead].getArrayElement(row.entity, ReflectionProbe, 'halfExtents', 0) as number,
-        world[worldRead].getArrayElement(row.entity, ReflectionProbe, 'halfExtents', 1) as number,
-        world[worldRead].getArrayElement(row.entity, ReflectionProbe, 'halfExtents', 2) as number,
-      ],
-      priority: probePriority,
-      intensity: probeIntensity,
-      resolution: probeResolution,
-      boxProjection: probeBoxProjection,
-      revision: probeInvalidationVersion,
-      updateIntent: reflectionProbeUpdateIntentFromF32(probeUpdateIntent),
-      invalidationVersion: probeInvalidationVersion,
+  collectReflectionProbeFactsQuery(world)
+    .unwrap()
+    .forEach(({ entity }) => {
+      const view = readEnvironmentPose(world, entity);
+      if (view === undefined) return;
+      const invalidationVersion = readNum(world, entity, ReflectionProbe, 'invalidationVersion');
+      facts.push({
+        entityKey: entity as number,
+        center: [view[12] ?? 0, view[13] ?? 0, view[14] ?? 0],
+        halfExtents: readTuple3(world, entity, ReflectionProbe, 'halfExtents'),
+        priority: readNum(world, entity, ReflectionProbe, 'priority'),
+        intensity: readNum(world, entity, ReflectionProbe, 'intensity'),
+        resolution: readNum(world, entity, ReflectionProbe, 'resolution'),
+        boxProjection: readNum(world, entity, ReflectionProbe, 'boxProjection') === 1,
+        revision: invalidationVersion,
+        updateIntent: reflectionProbeUpdateIntentFromF32(
+          readNum(world, entity, ReflectionProbe, 'updateIntent'),
+        ),
+        invalidationVersion,
+      });
     });
-  });
   return facts;
 }
 
@@ -3472,46 +3329,37 @@ export function tonemapParams(camera: CameraSnapshot): Uint8Array {
   return bytes;
 }
 
+export type ExtractContextOptions = {
+  readonly [K in Exclude<keyof PreparedExtractContext, 'visibility'>]?: Exclude<
+    PreparedExtractContext[K],
+    undefined
+  >;
+};
+
+type ExtractControl =
+  | 'assets'
+  | 'materialSnapshotContexts'
+  | 'cull'
+  | 'cullCameras'
+  | 'renderables'
+  | 'renderableEntities'
+  | 'preparationMesh'
+  | 'retainHidden'
+  | 'waterMeshCameraRosterResolved';
+export type SharedExtractOptions = Omit<
+  ExtractContextOptions,
+  ExtractControl | 'materialProgramDemand'
+> &
+  Pick<PreparedExtractContext, 'materialProgramDemand'>;
+
 export function prepareExtractContext(
   world: World,
-  options: {
-    readonly materialContext?: MaterialCookRasterContext;
-    readonly assets?: AssetRegistry | null;
-    readonly materialSnapshotContexts?: MaterialSnapshotContexts;
-    readonly cull?: 'self' | 'none' | 'external';
-    readonly cullCameras?: readonly CameraSnapshot[];
-    readonly cameraEntityKey?: number;
-    readonly view?: ResolvedViewCamera;
-    readonly waterMeshCameraRosterResolved?: boolean;
-    readonly waterMeshViewFacts?: WaterMeshViewFacts;
-    readonly waterMeshSourceState?: WaterMeshSourceState;
-    readonly renderables?: 'full' | 'none';
-    readonly renderableEntities?: ReadonlySet<number>;
-    readonly retainHidden?: boolean;
-    readonly preparationMesh?: {
-      readonly entity: number;
-      readonly meshHandle: AssetHandle<'mesh'>;
-      readonly mesh: MeshAsset;
-    };
-    readonly getMaterialShaderArtifact?: (
-      materialShaderId: string,
-      request?: {
-        readonly vertexColorAvailable?: boolean;
-        readonly deformation?: 'rigid' | 'skin';
-        readonly variantSet?: string;
-        readonly pass?: 'forward' | 'shadow' | 'depth';
-        readonly address?: 'direct' | 'scene-index';
-      },
-    ) => MaterialShaderArtifact | undefined;
-    readonly instanceCollections?: InstanceProjectionStore;
-    readonly environmentGate?: EnvironmentFrameGate;
-    readonly environmentLightingOnly?: boolean;
-    readonly cameraSource?: EnvironmentCameraReader;
-  } = {},
+  options: ExtractContextOptions = {},
 ): PreparedExtractContext {
   const renderables = options.renderables ?? 'full';
   return {
     materialContext: options.materialContext,
+    materialProgramDemand: options.materialProgramDemand,
     assets: options.assets,
     materialSnapshotContexts: options.materialSnapshotContexts ?? new Map(),
     cull: options.cull ?? 'self',
@@ -3568,33 +3416,18 @@ export function selectFogFrame(world: World): FogFrame | undefined {
     fogQuery = queryEnvironment(world, { read: [Fog] }).unwrap();
     fogQueries.set(world, fogQuery);
   }
-  fogQuery.forEach((row) => {
-    const valueDensity = world[worldRead].getFieldValue(row.entity, Fog, 'density') as number;
-    const valueHeightFalloff = world[worldRead].getFieldValue(
-      row.entity,
-      Fog,
-      'heightFalloff',
-    ) as number;
-    const valueMaxOpacity = world[worldRead].getFieldValue(row.entity, Fog, 'maxOpacity') as number;
-    const valueMode = world[worldRead].getFieldValue(row.entity, Fog, 'mode') as number;
-    const valueNear = world[worldRead].getFieldValue(row.entity, Fog, 'near') as number;
-    const valueFar = world[worldRead].getFieldValue(row.entity, Fog, 'far') as number;
-    const valueSkyOpacity = world[worldRead].getFieldValue(row.entity, Fog, 'skyOpacity') as number;
+  fogQuery.forEach(({ entity }) => {
     fogCandidates.push({
-      entityKey: row.entity,
-      color: [
-        world[worldRead].getArrayElement(row.entity, Fog, 'color', 0) as number,
-        world[worldRead].getArrayElement(row.entity, Fog, 'color', 1) as number,
-        world[worldRead].getArrayElement(row.entity, Fog, 'color', 2) as number,
-      ],
-      density: valueDensity,
-      heightFalloff: valueHeightFalloff,
-      maxOpacity: valueMaxOpacity,
-      mode: fogModeFromU32(valueMode),
-      near: valueNear,
-      far: valueFar,
-      skyOpacity: valueSkyOpacity,
-      sunScatter: world[worldRead].getFieldValue(row.entity, Fog, 'sunScatter') as number,
+      entityKey: entity,
+      color: readTuple3(world, entity, Fog, 'color'),
+      density: readNum(world, entity, Fog, 'density'),
+      heightFalloff: readNum(world, entity, Fog, 'heightFalloff'),
+      maxOpacity: readNum(world, entity, Fog, 'maxOpacity'),
+      mode: fogModeFromU32(readNum(world, entity, Fog, 'mode')),
+      near: readNum(world, entity, Fog, 'near'),
+      far: readNum(world, entity, Fog, 'far'),
+      skyOpacity: readNum(world, entity, Fog, 'skyOpacity'),
+      sunScatter: readNum(world, entity, Fog, 'sunScatter'),
     });
   });
   const fogSelection = selectFog(fogCandidates);
@@ -3620,18 +3453,11 @@ export function selectFogFrame(world: World): FogFrame | undefined {
 /** Stable candidate identity of a texture-free uniform medium (history and LKG keys). */
 const UNIFORM_VOLUME_DENSITY_IDENTITY = 'forgeax:volumetric-fog/uniform';
 
-function volumetricFogSamplingOf(value: number): VolumetricFogSampling {
-  switch (value) {
-    case VolumetricFogSamplingValue.uniform:
-      return 'uniform';
-    case VolumetricFogSamplingValue.densityAlbedo:
-      return 'density-albedo';
-    case VolumetricFogSamplingValue.density:
-      return 'density';
-    default:
-      return 'noise';
-  }
-}
+const VOLUMETRIC_FOG_SAMPLING: Readonly<Record<number, VolumetricFogSampling>> = {
+  [VolumetricFogSamplingValue.uniform]: 'uniform',
+  [VolumetricFogSamplingValue.densityAlbedo]: 'density-albedo',
+  [VolumetricFogSamplingValue.density]: 'density',
+};
 
 /** Resolve a texture-sampled VolumetricFog density; `null` after routing the failure. */
 function resolveVolumeDensity(
@@ -3646,8 +3472,8 @@ function resolveVolumeDensity(
   readonly digest: string;
 } | null {
   const sourceDensity =
-    Number(world[worldRead].getFieldValue(entity, VolumetricFog, 'generatedDensity')) ||
-    Number(world[worldRead].getFieldValue(entity, VolumetricFog, 'density'));
+    Number(readNum(world, entity, VolumetricFog, 'generatedDensity')) ||
+    Number(readNum(world, entity, VolumetricFog, 'density'));
   const densityHandle = Math.round(sourceDensity) as AssetHandle<'texture' | 'gpu-texture'>;
   const records = runtimeAssets(world.assets);
   const resolved = records.resolveAsset<SampledTextureAsset>(densityHandle);
@@ -3672,40 +3498,26 @@ function resolveVolumeDensity(
   const guid = assets?.guidOf(densityHandle) ?? `handle:${Number(densityHandle)}`;
   const revision = densityAsset.kind === 'gpu-texture' ? records.version(densityHandle) : undefined;
   const generation = revision?.ok ? revision.value : 1;
-  const shape = densityAsset.shape;
-  const density: VolumeDensityBinding =
-    shape.viewDimension === '3d'
-      ? {
-          guid,
-          generation,
-          shape: {
+  const { viewDimension, extent } = densityAsset.shape;
+  const density: VolumeDensityBinding = {
+    guid,
+    generation,
+    shape:
+      viewDimension === '3d'
+        ? {
             viewDimension: '3d',
-            extent: {
-              width: shape.extent.width,
-              height: shape.extent.height,
-              depth: shape.extent.depth,
-            },
-          },
-          format: densityAsset.format,
-          colorSpace: densityAsset.colorSpace,
-        }
-      : {
-          guid,
-          generation,
-          shape: {
-            viewDimension: shape.viewDimension,
+            extent: { width: extent.width, height: extent.height, depth: extent.depth },
+          }
+        : {
+            viewDimension,
             extent:
-              shape.viewDimension === '2d-array'
-                ? {
-                    width: shape.extent.width,
-                    height: shape.extent.height,
-                    layers: shape.extent.layers,
-                  }
-                : { width: shape.extent.width, height: shape.extent.height },
+              viewDimension === '2d-array'
+                ? { width: extent.width, height: extent.height, layers: extent.layers }
+                : { width: extent.width, height: extent.height },
           },
-          format: densityAsset.format,
-          colorSpace: densityAsset.colorSpace,
-        };
+    format: densityAsset.format,
+    colorSpace: densityAsset.colorSpace,
+  };
   const digest =
     densityAsset.kind === 'texture'
       ? textureDigest(densityAsset)
@@ -3713,108 +3525,79 @@ function resolveVolumeDensity(
   return { handle: densityHandle, asset: densityAsset, density, digest };
 }
 
-export function extractVolumeSnapshot(
+/** Worlds whose last extraction exceeded the owner budget; the warning fires on entry. */
+const volumeBudgetExceeded = new WeakSet<World>();
+
+/** Route the budget warning once per transition into an over-budget World. */
+function reportVolumeBudget(
+  world: World,
+  worldInternal: WorldInternalView,
+  budget: VolumeOwnerBudgetExceededError | undefined,
+): void {
+  if (budget === undefined) {
+    volumeBudgetExceeded.delete(world);
+    return;
+  }
+  if (volumeBudgetExceeded.has(world)) return;
+  volumeBudgetExceeded.add(world);
+  worldInternal._routeError(budget, {
+    severity: Severity.Warning,
+    systemName: 'RenderSystem.extract (volumetric-fog)',
+  });
+}
+
+/**
+ * `eye` (the primary display camera) ranks owners when there are more than
+ * `MAX_VOLUMETRIC_FOG_OWNERS`; see {@link extractVolumetricFog}.
+ */
+function extractVolumeEntity(
   world: World,
   assets: AssetRegistry | null | undefined,
   worldInternal: WorldInternalView,
-): ExtractedVolumetricFog | undefined {
-  const elapsed = world.getResource(Time).elapsed;
-  const worldTimeSeconds = Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
-  const query = extractVolumeSnapshotQuery(world).unwrap();
-  const authorings: VolumetricFogAuthoring[] = [];
-  const members: ExtractedVolumetricFog[] = [];
-  let selectedLight:
-    | {
-        readonly entity: EntityHandle;
-        readonly kind: VolumetricFogLightKind;
-        readonly pointLightEntity?: EntityHandle;
-        readonly spotLightEntity?: EntityHandle;
-      }
-    | undefined;
-
-  for (const row of query) {
-    selectedLight = undefined;
-    const sourceLightRaw = world[worldRead].getFieldValue(
-      row.entity,
-      VolumetricFog,
-      'light',
-    ) as number;
-    const sourceLight =
-      sourceLightRaw === ENTITY_NULL_RAW ? null : (sourceLightRaw as EntityHandle);
-    const sourceSpotLightRaw = world[worldRead].getFieldValue(
-      row.entity,
-      VolumetricFog,
-      'spotLight',
-    ) as number;
-    const sourceSpotLight =
-      sourceSpotLightRaw === ENTITY_NULL_RAW ? null : (sourceSpotLightRaw as EntityHandle);
-    const sourceAnisotropy = world[worldRead].getFieldValue(
-      row.entity,
-      VolumetricFog,
-      'anisotropy',
-    ) as number;
-    const sourceMaxDistance = world[worldRead].getFieldValue(
-      row.entity,
-      VolumetricFog,
-      'maxDistance',
-    ) as number;
-    const sourceSampling = world[worldRead].getFieldValue(
-      row.entity,
-      VolumetricFog,
-      'sampling',
-    ) as number;
-    if (sourceLight === null) continue;
-    const selected = resolveSelectedVolumetricLight(world, sourceLight);
-    if (selected.status === 'available') {
-      const pairSpot = sourceSpotLight === null ? undefined : sourceSpotLight;
-      selectedLight ??= {
-        entity: selected.entity,
-        kind: selected.kind,
-        ...(selected.kind === 'point' ? { pointLightEntity: selected.entity } : {}),
-        ...(pairSpot === undefined ? {} : { spotLightEntity: pairSpot }),
-      };
-    }
-    const uniform = sourceSampling === VolumetricFogSamplingValue.uniform;
-    const densitySource = uniform
+  entity: EntityHandle,
+  worldTimeSeconds: number,
+):
+  | { readonly authoring: VolumetricFogAuthoring; readonly member: ExtractedVolumetricFog }
+  | 'skip'
+  | 'degraded' {
+  const sourceLightRaw = readNum(world, entity, VolumetricFog, 'light');
+  if (sourceLightRaw === ENTITY_NULL_RAW) return 'skip';
+  const sourceLight = sourceLightRaw as EntityHandle;
+  const sourceSpotLightRaw = readNum(world, entity, VolumetricFog, 'spotLight');
+  const sourceSampling = readNum(world, entity, VolumetricFog, 'sampling');
+  const selected = resolveSelectedVolumetricLight(world, sourceLight);
+  const pairSpot =
+    sourceSpotLightRaw === ENTITY_NULL_RAW ? undefined : (sourceSpotLightRaw as EntityHandle);
+  const selectedLight =
+    selected.status === 'available'
+      ? {
+          entity: selected.entity,
+          kind: selected.kind,
+          ...(selected.kind === 'point' ? { pointLightEntity: selected.entity } : {}),
+          ...(pairSpot === undefined ? {} : { spotLightEntity: pairSpot }),
+        }
+      : undefined;
+  const densitySource =
+    sourceSampling === VolumetricFogSamplingValue.uniform
       ? undefined
-      : resolveVolumeDensity(world, assets, worldInternal, row.entity);
-    if (densitySource === null) return { status: 'degraded', worldTimeSeconds };
-    const authoring: VolumetricFogAuthoring = {
+      : resolveVolumeDensity(world, assets, worldInternal, entity);
+  if (densitySource === null) return 'degraded';
+  return {
+    authoring: {
       light: sourceLight,
       ...(densitySource === undefined ? {} : { density: densitySource.density }),
       bounds: {
-        min: [
-          world[worldRead].getArrayElement(row.entity, VolumetricFog, 'boundsMin', 0) as number,
-          world[worldRead].getArrayElement(row.entity, VolumetricFog, 'boundsMin', 1) as number,
-          world[worldRead].getArrayElement(row.entity, VolumetricFog, 'boundsMin', 2) as number,
-        ],
-        max: [
-          world[worldRead].getArrayElement(row.entity, VolumetricFog, 'boundsMax', 0) as number,
-          world[worldRead].getArrayElement(row.entity, VolumetricFog, 'boundsMax', 1) as number,
-          world[worldRead].getArrayElement(row.entity, VolumetricFog, 'boundsMax', 2) as number,
-        ],
+        min: readTuple3(world, entity, VolumetricFog, 'boundsMin'),
+        max: readTuple3(world, entity, VolumetricFog, 'boundsMax'),
       },
-      extinction: [
-        world[worldRead].getArrayElement(row.entity, VolumetricFog, 'extinction', 0) as number,
-        world[worldRead].getArrayElement(row.entity, VolumetricFog, 'extinction', 1) as number,
-        world[worldRead].getArrayElement(row.entity, VolumetricFog, 'extinction', 2) as number,
-      ],
-      albedo: [
-        world[worldRead].getArrayElement(row.entity, VolumetricFog, 'albedo', 0) as number,
-        world[worldRead].getArrayElement(row.entity, VolumetricFog, 'albedo', 1) as number,
-        world[worldRead].getArrayElement(row.entity, VolumetricFog, 'albedo', 2) as number,
-      ],
-      emission: [
-        world[worldRead].getArrayElement(row.entity, VolumetricFog, 'emission', 0) as number,
-        world[worldRead].getArrayElement(row.entity, VolumetricFog, 'emission', 1) as number,
-        world[worldRead].getArrayElement(row.entity, VolumetricFog, 'emission', 2) as number,
-      ],
-      anisotropy: sourceAnisotropy,
-      maxDistance: sourceMaxDistance,
-      sampling: volumetricFogSamplingOf(sourceSampling),
-    };
-    authorings.push(authoring);
-    members.push({
+      extinction: readTuple3(world, entity, VolumetricFog, 'extinction'),
+      albedo: readTuple3(world, entity, VolumetricFog, 'albedo'),
+      emission: readTuple3(world, entity, VolumetricFog, 'emission'),
+      anisotropy: readNum(world, entity, VolumetricFog, 'anisotropy'),
+      maxDistance: readNum(world, entity, VolumetricFog, 'maxDistance'),
+      sampling: VOLUMETRIC_FOG_SAMPLING[sourceSampling] ?? 'noise',
+    },
+    member: {
       status: 'available',
       worldTimeSeconds,
       ...(densitySource === undefined
@@ -3838,11 +3621,43 @@ export function extractVolumeSnapshot(
               ? {}
               : { spotLightEntity: selectedLight.spotLightEntity }),
           }),
-    });
+    },
+  };
+}
+
+export function extractVolumeSnapshot(
+  world: World,
+  assets: AssetRegistry | null | undefined,
+  worldInternal: WorldInternalView,
+  eye?: ArrayLike<number>,
+): ExtractedVolumetricFog | undefined {
+  const elapsed = world.getResource(Time).elapsed;
+  const worldTimeSeconds = Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
+  const query = extractVolumeSnapshotQuery(world).unwrap();
+  const authorings: VolumetricFogAuthoring[] = [];
+  const members: ExtractedVolumetricFog[] = [];
+
+  for (const batch of query.batches().unwrap()) {
+    const entities = batch.entities;
+    const rows = batch.kind === 'indexed' ? batch.rows : undefined;
+    const first = batch.kind === 'range' ? batch.start : 0;
+    for (let ordinal = 0; ordinal < batch.count; ordinal++) {
+      const entity = entities[
+        rows === undefined ? first + ordinal : (rows[ordinal] as number)
+      ] as EntityHandle;
+      const entry = extractVolumeEntity(world, assets, worldInternal, entity, worldTimeSeconds);
+      if (entry === 'skip') continue;
+      if (entry === 'degraded') return { status: 'degraded', worldTimeSeconds };
+      authorings.push(entry.authoring);
+      members.push(entry.member);
+    }
   }
 
-  if (authorings.length === 0) return undefined;
-  const extracted = extractVolumetricFog(authorings);
+  if (authorings.length === 0) {
+    reportVolumeBudget(world, worldInternal, undefined);
+    return undefined;
+  }
+  const extracted = extractVolumetricFog(authorings, eye);
   if (!extracted.ok) {
     worldInternal._routeError(extracted.error, {
       severity: Severity.Error,
@@ -3851,8 +3666,10 @@ export function extractVolumeSnapshot(
     return { ...members[0], status: 'degraded' };
   }
   if (extracted.value.status === 'off') return { status: 'off' };
+  const { kept, budget } = extracted.value;
+  reportVolumeBudget(world, worldInternal, budget);
   const validatedMembers = extracted.value.fogs.map((fog, index) => ({
-    ...members[index],
+    ...members[kept[index] as number],
     status: 'available' as const,
     fog,
   }));
@@ -3888,4 +3705,78 @@ export function defaultMaterialSnapshot(materialHandle = 0): MaterialSnapshot {
   return materialHandle === 0
     ? DEFAULT_MATERIAL_SNAPSHOT
     : { ...DEFAULT_MATERIAL_SNAPSHOT, materialHandle };
+}
+
+const TEXTURE_DIGEST_MAX_BYTES = 1_048_576;
+const TEXTURE_DIGEST_MAX_ENTRIES = 4;
+const textureDigestEntries = new Map<
+  TextureAsset,
+  { readonly bytes: Uint8Array; readonly digest: string }
+>();
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const bufferOf = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'buffer')?.get;
+const offsetOf = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'byteOffset')?.get;
+const lengthOf = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'byteLength')?.get;
+const typedArrayIterator = Object.getOwnPropertyDescriptor(
+  typedArrayPrototype,
+  Symbol.iterator,
+)?.value;
+
+function ordinaryTextureBytes(data: Uint8Array): Uint8Array<ArrayBuffer> | undefined {
+  if (!ArrayBuffer.isView(data)) return undefined;
+  try {
+    if (
+      Object.getPrototypeOf(data) !== Uint8Array.prototype ||
+      Object.getOwnPropertyDescriptor(data, Symbol.iterator) !== undefined ||
+      Object.getOwnPropertyDescriptor(Uint8Array.prototype, Symbol.iterator) !== undefined ||
+      Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.iterator)?.value !==
+        typedArrayIterator
+    )
+      return undefined;
+    const buffer = bufferOf?.call(data);
+    const byteLength = lengthOf?.call(data) as number;
+    if (
+      !(buffer instanceof ArrayBuffer) ||
+      byteLength < 4096 ||
+      byteLength > TEXTURE_DIGEST_MAX_BYTES
+    )
+      return undefined;
+    return new Uint8Array(buffer, offsetOf?.call(data) as number, byteLength);
+  } catch {
+    return undefined;
+  }
+}
+
+function equalTextureBytes(first: Uint8Array<ArrayBuffer>, second: Uint8Array): boolean {
+  if (first.byteLength !== second.byteLength) return false;
+  const compared = compareBufferBytes(
+    first.buffer,
+    first.byteOffset,
+    second.buffer as ArrayBuffer,
+    second.byteOffset,
+    first.byteLength,
+  );
+  if (compared !== undefined) return compared;
+  for (let index = 0; index < first.byteLength; index++)
+    if (first[index] !== second[index]) return false;
+  return true;
+}
+
+/** Exact live-byte FNV-1a identity; at most four bounded owned comparisons. */
+export function textureDigest(texture: TextureAsset): string {
+  const data = texture.data;
+  const bytes = ordinaryTextureBytes(data);
+  const previous = bytes === undefined ? undefined : textureDigestEntries.get(texture);
+  if (bytes !== undefined && previous !== undefined && equalTextureBytes(bytes, previous.bytes))
+    return previous.digest;
+  const digest = `fnv1a:${fnv1a32(data).toString(16).padStart(8, '0')}`;
+  if (bytes !== undefined) {
+    if (
+      !textureDigestEntries.has(texture) &&
+      textureDigestEntries.size === TEXTURE_DIGEST_MAX_ENTRIES
+    )
+      textureDigestEntries.delete(textureDigestEntries.keys().next().value as TextureAsset);
+    textureDigestEntries.set(texture, { bytes: new Uint8Array(bytes), digest });
+  } else textureDigestEntries.delete(texture);
+  return digest;
 }

@@ -138,7 +138,9 @@ describe('translucent fog composition', () => {
     expect(main?.[321]).toBe(admitted ? 1 : 0);
     expect(main?.[322]).toBeCloseTo(admitted ? 0.2 * Math.exp(-0.1 * CAMERA_HEIGHT) : 0, 6);
     const disabled = slotAt(writes, UNFOGGED_VIEW_UNIFORM_OFFSET);
-    if (!admitted) {
+    // A view whose base slot fogs opaque surfaces inline keeps the identity copy:
+    // the admitted display route, and every raw scene capture.
+    if (!admitted && !capture) {
       expect(disabled).toBeUndefined();
       return;
     }
@@ -150,6 +152,7 @@ describe('translucent fog composition', () => {
     expected[321] = 0;
     expect(disabled).toEqual(expected);
     expect(disabled[291]).toBe(12.5);
+    if (capture) return;
     for (const composition of ['straight', 'premultiplied', 'additive'] as const) {
       const blended = slotAt(writes, translucentViewOffset(composition));
       expect(blended?.[321]).toBe(1);
@@ -158,6 +161,54 @@ describe('translucent fog composition', () => {
     expect(UNFOGGED_VIEW_UNIFORM_OFFSET + VIEW_UNIFORM_BYTES).toBeLessThanOrEqual(
       PLANAR_REFLECTION_UNIFORM_OFFSET,
     );
+  });
+
+  it('keeps fast aerial perspective separate from the UE5 route in the View flags', () => {
+    const flags = (profile: Parameters<typeof writeViewUbo>[18], ue5 = false) => {
+      const writes: Float32Array[] = [];
+      const queue = {
+        writeBuffer: (_buffer: Buffer, _offset: number, data: Float32Array) => {
+          writes.push(data.slice());
+          return { ok: true, value: undefined } as const;
+        },
+      } as unknown as RhiQueue;
+      const light = {
+        kind: 'directional' as const,
+        direction: vec3.create(0, -1, 0),
+        color: vec3.create(1, 1, 1),
+        intensity: 1,
+        contactShadowLength: 0,
+      } as never;
+      writeViewUbo(
+        queue,
+        {} as Buffer,
+        camera(),
+        light,
+        { point: [], spot: [], directional: light } as never,
+        [],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        earthAtmosphere,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        profile,
+        false,
+        false,
+        false,
+        ue5,
+      );
+      return writes[0]?.[319];
+    };
+
+    expect(flags({ aerialPerspectiveQuality: 'fast' })).toBe(19);
+    expect(flags(undefined, true)).toBe(7);
   });
 
   it('keeps local lights in the Cluster transport without changing the shared View payload', () => {

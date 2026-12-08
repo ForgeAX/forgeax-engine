@@ -753,6 +753,7 @@ mod tests {
     fn filter_data_height_must_fit_resource_texture_limit() {
         let context = FilterContext {
             filters: alloc::vec![gpu_offset()],
+            color_matrices: Vec::new(),
         };
 
         let _ = context.required_filter_data_height(1);

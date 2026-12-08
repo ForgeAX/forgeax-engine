@@ -20,7 +20,11 @@ import {
 } from '../components';
 import * as execution from '../gpu-driven/material-artifacts';
 import { Materials } from '../materials';
-import { renderLifecycleManifestUrl } from './shader-manifest-fixture';
+import {
+  fixtureManifestUrl,
+  renderLifecycleManifestJson,
+  renderLifecycleManifestUrl,
+} from './shader-manifest-fixture';
 
 function result<T>(
   value: { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown },
@@ -29,9 +33,8 @@ function result<T>(
   return value.value;
 }
 
-function recordingFixtureManifest(): string {
-  const source = renderLifecycleManifestUrl();
-  const manifest = JSON.parse(decodeURIComponent(source.slice(source.indexOf(',') + 1)));
+const recordingFixtureManifest = fixtureManifestUrl(() => {
+  const manifest = JSON.parse(renderLifecycleManifestJson());
   for (const entry of manifest.materialShaders) {
     if (entry.identifier === 'forgeax::default-shadow-caster') {
       entry.receipt = createMaterialProgramArtifactReceipt({
@@ -51,8 +54,8 @@ function recordingFixtureManifest(): string {
         variant.defines.VERTEX_COLOR_AVAILABLE === true,
       );
   }
-  return `data:application/json,${encodeURIComponent(JSON.stringify(manifest))}`;
-}
+  return JSON.stringify(manifest);
+});
 
 function expectRecordingFrame(
   passes: readonly { pass: string; count: number }[],

@@ -1,6 +1,6 @@
 import type { World } from '@forgeax/engine-ecs';
 import { defineSystem } from '@forgeax/engine-ecs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { registeredSystem } from '../../__tests__/registered-system.fixture';
 import { dependencyNames } from '../../__tests__/schedule-graph.fixture';
 import { viewSourceFixture } from '../../__tests__/view-source.fixture';
@@ -38,6 +38,7 @@ import {
 } from '../render-world';
 import { RENDER_RECORD_COMMIT_SYSTEM } from '../submission-systems';
 import { RENDER_TEMPORAL_COMMIT_SYSTEMS } from '../temporal-systems';
+import { attachViewStates } from '../view-field';
 import { RENDER_SETTLEMENT_COMMIT_SYSTEMS } from '../view-settlement';
 import { withInertTemporal } from './temporal-owner-fixture';
 
@@ -303,4 +304,18 @@ describe('Render World frame', () => {
     publishSurfaceDynamicInput(world, undefined);
     expect(surfaceDynamicInputOf(world)).toBeUndefined();
   });
+});
+
+it('releases the pending view state if its entity retires before attachment', () => {
+  const world = createRenderWorld();
+  const view = world.spawn().unwrap();
+  world.despawn(view).unwrap();
+  const allocations = vi.spyOn(world, 'allocUniqueRef');
+  expect(() =>
+    attachViewStates(world, ViewRecorder, [{ entity: view, state: { value: 1 } }]),
+  ).toThrow();
+  const allocated = allocations.mock.results[0];
+  expect(allocated?.type).toBe('return');
+  if (allocated?.type !== 'return') throw new Error('Missing view allocation');
+  expect(world.resolveUniqueRef(allocated.value).ok).toBe(false);
 });

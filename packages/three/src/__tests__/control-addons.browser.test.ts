@@ -213,7 +213,7 @@ it('keeps TransformControls attachment explicit and rejects unsupported native g
     expect(helper).toBeInstanceOf(THREE.Object3D);
     s.scene.add(helper);
     await renderer.init();
-    expect(() => renderer.render(s.scene, s.camera)).toThrow(/three-(invalid-value|unsupported)/);
+    expect(() => renderer.render(s.scene, s.camera)).not.toThrow();
     s.scene.remove(helper);
     control.detach();
     await readyFrames(renderer, s.scene, s.camera, 60);

@@ -1,290 +1,128 @@
-// @forgeax/engine-runtime -- skin cluster error classes.
-//
-// feat-20260704-runtime-tier1-decomposition M2 / w8 (D-3): skin / skeleton
-// animation cluster -- joint path / coexistence and
-// extract-stage binding failures. Palette/material/GPU failures stay in the
-// render error union because render owns the emitting frame stages. Binding
-// class names, .code literals, and .detail shapes are preserved byte-for-byte
-// (OOS-4).
-//
-// SkinExtractErrorCode (the 3-member extract-stage subset union) is kept as a
-// named export and folded into SkinErrorCode, preserving the pre-existing
-// public symbol (OOS-4).
+// @forgeax/engine-skinning -- skin cluster error classes.
 
-// ── SkinExtractErrorCode subset union ───────────────────────────────────────
-
-/**
- * feat-20260612-skin-palette-per-frame-upload M2 / m2-5 subset union.
- *
- * Covers the three new fail-fast extract-stage errors that fire from
- * `render-system-extract.ts` `hasSkin` segment when the per-frame palette
- * upload pipeline cannot resolve a slice for an entity. Single-entity
- * `continue` semantics: the entity is skipped, sibling entities in the
- * same frame keep extracting (plan-strategy D-5).
- *
- * | code | class | trigger |
- * |:--|:--|:--|
- * | `'skeleton-resolve-failed'` | `SkeletonResolveFailedError` | `assets.get<SkeletonAsset>(skin.skeleton)` returns null/undefined |
- * | `'joint-count-mismatch'` | `JointCountMismatchError` | `Skin.joints.length !== SkeletonAsset.jointCount` |
- * | `'joint-entity-dangling'` | `JointEntityDanglingError` | `Skin.joints[i]` Entity is despawned (GlobalTransform.world view undefined) |
- *
- * AI users discriminate via `switch (err.code)` over `SkinErrorCode`;
- * each member narrows to its `*Error` class with structured `.detail`.
- *
- * NOTE: distinct from `'skin-joint-path-unresolved'` (post-spawn jointPath
- * resolution); plan-strategy D-4 forbids reusing that code for the
- * extract-stage triggers.
- */
 export type SkinExtractErrorCode =
   | 'skeleton-resolve-failed'
   | 'joint-count-mismatch'
   | 'joint-entity-dangling';
 
-// ── SkinJointPathUnresolvedError ────────────────────────────────────────
+class SkinBaseError<C extends string, D> extends Error {
+  readonly code: C;
+  readonly expected: string;
+  readonly hint: string;
+  readonly detail: D;
+  constructor(name: string, code: C, message: string, expected: string, hint: string, detail: D) {
+    super(message);
+    this.name = name;
+    this.code = code;
+    this.expected = expected;
+    this.hint = hint;
+    this.detail = detail;
+  }
+}
 
-/**
- * Detail for `SkinErrorCode 'skin-joint-path-unresolved'`.
- *
- * Emitted at post-spawn time when a jointPath leaf name cannot be found.
- */
-export interface SkinJointPathUnresolvedDetail {
+type UnresolvedDetail = {
   readonly skinEntity: number;
   readonly path: readonly string[];
   readonly failedAtIndex: number;
-}
-
-/**
- * Structured error for unresolved jointPath post-spawn.
- *
- * Emitted by resolveSkinJoints when Name lookup fails.
- *   - `.code = 'skin-joint-path-unresolved'`
- *   - `.expected` — Name-bearing entity exists for each jointPath leaf
- *   - `.hint` — verify glTF node Name preservation in the importer
- *   - `.detail = { skinEntity, path, failedAtIndex }`
- */
-export class SkinJointPathUnresolvedError extends Error {
-  readonly code = 'skin-joint-path-unresolved' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: SkinJointPathUnresolvedDetail;
-
+};
+export class SkinJointPathUnresolvedError extends SkinBaseError<
+  'skin-joint-path-unresolved',
+  UnresolvedDetail
+> {
   constructor(skinEntity: number, path: readonly string[], failedAtIndex: number) {
-    const leafName = path[failedAtIndex] ?? '<unknown>';
-    const expected = `joint entity with Name="${leafName}" exists in the world`;
-    const hint = `joint path "${path.join('/')}" for skin entity ${skinEntity} could not be resolved; verify glTF node names are preserved`;
+    const p = path.join('/');
     super(
-      `joint path "${path.join('/')}" unresolved at index ${failedAtIndex} for entity ${skinEntity}`,
+      'SkinJointPathUnresolvedError',
+      'skin-joint-path-unresolved',
+      `joint path "${p}" unresolved at index ${failedAtIndex} for entity ${skinEntity}`,
+      `joint entity with Name="${path[failedAtIndex] ?? '<unknown>'}" exists in the world`,
+      `joint path "${p}" for skin entity ${skinEntity} could not be resolved; verify glTF node names are preserved`,
+      { skinEntity, path, failedAtIndex },
     );
-    this.name = 'SkinJointPathUnresolvedError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { skinEntity, path, failedAtIndex };
   }
 }
 
-// ── SkinInstancesCoexistForbiddenError ──────────────────────────────────
-
-/**
- * Detail for `SkinErrorCode 'skin-instances-coexist-forbidden'`.
- *
- * Emitted at extract time when Skin + Instances coexist on the same entity.
- */
-export interface SkinInstancesCoexistForbiddenDetail {
-  readonly entity: number;
-}
-
-/**
- * Structured error for Skin + Instances coexistence on same entity.
- *
- * Emitted at extract time; the entity draw is skipped.
- *   - `.code = 'skin-instances-coexist-forbidden'`
- *   - `.expected` — Skin and Instances on separate entities
- *   - `.hint` — split skinned meshes from instanced meshes into separate entities (OOS-skin-instances-coexist)
- *   - `.detail = { entity }`
- */
-export class SkinInstancesCoexistForbiddenError extends Error {
-  readonly code = 'skin-instances-coexist-forbidden' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: SkinInstancesCoexistForbiddenDetail;
-
+export class SkinInstancesCoexistForbiddenError extends SkinBaseError<
+  'skin-instances-coexist-forbidden',
+  { readonly entity: number }
+> {
   constructor(entity: number) {
-    const expected = 'Skin and Instances must not coexist on the same entity';
-    const hint = `entity ${entity} has both Skin and Instances; split skinned meshes from instanced meshes into separate entities (OOS-skin-instances-coexist)`;
-    super(`Skin + Instances coexistence forbidden on entity ${entity}`);
-    this.name = 'SkinInstancesCoexistForbiddenError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { entity };
-  }
-}
-
-// ── SkeletonResolveFailedError ─────────────────────────────────────────────
-
-/**
- * Detail for `SkinErrorCode 'skeleton-resolve-failed'`.
- *
- * Emitted at extract time when `assets.get<SkeletonAsset>(skin.skeleton)`
- * returns `null` / `undefined`. The skeleton handle is non-zero (the entity
- * declared a Skin) but the asset is not registered (importer drift /
- * AssetRegistry not warmed).
- */
-export interface SkeletonResolveFailedDetail {
-  readonly entity: number;
-  readonly skeletonHandle: number;
-}
-
-/**
- * Structured error for unresolved SkeletonAsset handle at extract time
- * (feat-20260612-skin-palette-per-frame-upload M2 / m2-5).
- *
- * Emitted at extract time; the entity draw is skipped (continue), other
- * entities in the same frame keep extracting.
- *   - `.code = 'skeleton-resolve-failed'`
- *   - `.expected` — Skin.skeleton handle resolves to a registered SkeletonAsset
- *   - `.hint` — verify SkeletonAsset is imported into pack-index AND registered
- *     via AssetRegistry.register(handle, asset) before extractFrame
- *   - `.detail = { entity, skeletonHandle }`
- */
-export class SkeletonResolveFailedError extends Error {
-  readonly code = 'skeleton-resolve-failed' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: SkeletonResolveFailedDetail;
-
-  constructor(entity: number, skeletonHandle: number) {
-    const expected = `Skin.skeleton handle ${skeletonHandle} resolves to a registered SkeletonAsset`;
-    const hint = `entity ${entity} Skin.skeleton handle ${skeletonHandle} is not registered; check that the SkeletonAsset went through the gltf importer into pack-index AND that AssetRegistry.register was called for the handle before extractFrame runs`;
-    super(`Skin skeleton resolve failed on entity ${entity}: handle ${skeletonHandle}`);
-    this.name = 'SkeletonResolveFailedError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { entity, skeletonHandle };
-  }
-}
-
-// ── JointCountMismatchError ────────────────────────────────────────────────
-
-/**
- * Detail for `SkinErrorCode 'joint-count-mismatch'`.
- *
- * Emitted at extract time when `Skin.joints.length !== SkeletonAsset.jointCount`.
- * `expected` is the SkeletonAsset's jointCount (the source of truth);
- * `actual` is the entity's `Skin.joints.length` (the runtime entity reference
- * list materialized at post-spawn time).
- */
-export interface JointCountMismatchDetail {
-  readonly entity: number;
-  readonly expected: number;
-  readonly actual: number;
-}
-
-/**
- * Structured error for SkinAsset.joints[] vs SkeletonAsset.jointCount disagreement
- * (feat-20260612-skin-palette-per-frame-upload M2 / m2-5).
- *
- * Emitted at extract time; the entity draw is skipped (continue).
- *   - `.code = 'joint-count-mismatch'`
- *   - `.expected` — Skin.joints.length === SkeletonAsset.jointCount
- *   - `.hint` — verify SkinAsset.joints[] and SkeletonAsset jointPaths[]
- *     come from the same glTF skin node
- *   - `.detail = { entity, expected, actual }`
- */
-export class JointCountMismatchError extends Error {
-  readonly code = 'joint-count-mismatch' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: JointCountMismatchDetail;
-
-  constructor(entity: number, expected: number, actual: number) {
-    const expectedStr = `Skin.joints.length === SkeletonAsset.jointCount (=${expected})`;
-    const hint = `entity ${entity}: Skin.joints.length=${actual} disagrees with SkeletonAsset.jointCount=${expected}; verify SkinAsset.joints[] and SkeletonAsset jointPaths[] come from the same glTF skin node`;
     super(
-      `joint count mismatch on entity ${entity}: SkeletonAsset.jointCount=${expected}, Skin.joints.length=${actual}`,
+      'SkinInstancesCoexistForbiddenError',
+      'skin-instances-coexist-forbidden',
+      `Skin + Instances coexistence forbidden on entity ${entity}`,
+      'Skin and Instances must not coexist on the same entity',
+      `entity ${entity} has both Skin and Instances; split skinned meshes from instanced meshes into separate entities (OOS-skin-instances-coexist)`,
+      { entity },
     );
-    this.name = 'JointCountMismatchError';
-    this.expected = expectedStr;
-    this.hint = hint;
-    this.detail = { entity, expected, actual };
   }
 }
 
-// ── JointEntityDanglingError ──────────────────────────────────────────────
-
-/**
- * Detail for `SkinErrorCode 'joint-entity-dangling'`.
- *
- * Emitted at extract time when `Skin.joints[i]` points at an Entity that has
- * been despawned (or lost its Transform component) so
- * `worldInternal._getArrayView(jointEntity, GlobalTransform, 'world')` returns
- * undefined. `jointIndex` is the position within `Skin.joints[]`.
- */
-export interface JointEntityDanglingDetail {
-  readonly entity: number;
-  readonly jointIndex: number;
+export class SkeletonResolveFailedError extends SkinBaseError<
+  'skeleton-resolve-failed',
+  { readonly entity: number; readonly skeletonHandle: number }
+> {
+  constructor(entity: number, skeletonHandle: number) {
+    super(
+      'SkeletonResolveFailedError',
+      'skeleton-resolve-failed',
+      `Skin skeleton resolve failed on entity ${entity}: handle ${skeletonHandle}`,
+      `Skin.skeleton handle ${skeletonHandle} resolves to a registered SkeletonAsset`,
+      `entity ${entity} Skin.skeleton handle ${skeletonHandle} is not registered; check that the SkeletonAsset went through the gltf importer into pack-index AND that AssetRegistry.register was called for the handle before extractFrame runs`,
+      { entity, skeletonHandle },
+    );
+  }
 }
 
-/**
- * Structured error for despawned (or Transform-less) joint Entity at extract
- * time (feat-20260612-skin-palette-per-frame-upload M2 / m2-5).
- *
- * Fires from extractFrame (palette-upload stage) when the per-joint world
- * mat4 view is missing.
- *
- * Emitted at extract time; the entity draw is skipped (continue).
- *   - `.code = 'joint-entity-dangling'`
- *   - `.expected` — Skin.joints[i] references a live Entity with Transform
- *   - `.hint` — sync Skin.joints[] when joint entities are despawned, or
- *     re-import the scene through the gltf importer to refresh Entity refs
- *   - `.detail = { entity, jointIndex }`
- */
-export class JointEntityDanglingError extends Error {
-  readonly code = 'joint-entity-dangling' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: JointEntityDanglingDetail;
+export class JointCountMismatchError extends SkinBaseError<
+  'joint-count-mismatch',
+  { readonly entity: number; readonly expected: number; readonly actual: number }
+> {
+  constructor(entity: number, expected: number, actual: number) {
+    super(
+      'JointCountMismatchError',
+      'joint-count-mismatch',
+      `joint count mismatch on entity ${entity}: SkeletonAsset.jointCount=${expected}, Skin.joints.length=${actual}`,
+      `Skin.joints.length === SkeletonAsset.jointCount (=${expected})`,
+      `entity ${entity}: Skin.joints.length=${actual} disagrees with SkeletonAsset.jointCount=${expected}; verify SkinAsset.joints[] and SkeletonAsset jointPaths[] come from the same glTF skin node`,
+      { entity, expected, actual },
+    );
+  }
+}
 
+export class JointEntityDanglingError extends SkinBaseError<
+  'joint-entity-dangling',
+  { readonly entity: number; readonly jointIndex: number }
+> {
   constructor(entity: number, jointIndex: number) {
-    const expected = `Skin.joints[${jointIndex}] references a live Entity with Transform`;
-    const hint = `entity ${entity} Skin.joints[${jointIndex}] points at a despawned (or Transform-less) Entity; sync Skin.joints[] when joint entities are despawned, or re-import the scene through the gltf importer to refresh Entity references`;
-    super(`joint entity dangling on entity ${entity} at jointIndex ${jointIndex}`);
-    this.name = 'JointEntityDanglingError';
-    this.expected = expected;
-    this.hint = hint;
-    this.detail = { entity, jointIndex };
+    super(
+      'JointEntityDanglingError',
+      'joint-entity-dangling',
+      `joint entity dangling on entity ${entity} at jointIndex ${jointIndex}`,
+      `Skin.joints[${jointIndex}] references a live Entity with Transform`,
+      `entity ${entity} Skin.joints[${jointIndex}] points at a despawned (or Transform-less) Entity; sync Skin.joints[] when joint entities are despawned, or re-import the scene through the gltf importer to refresh Entity references`,
+      { entity, jointIndex },
+    );
   }
 }
 
-/** Missing automatic SkinAsset metadata during ordinary Scene instantiation. */
-export class SkinAssetUnresolvedError extends Error {
-  readonly code = 'skin-asset-unresolved' as const;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: { readonly skinEntity: number; readonly skeletonHandle: number };
-
+export class SkinAssetUnresolvedError extends SkinBaseError<
+  'skin-asset-unresolved',
+  { readonly skinEntity: number; readonly skeletonHandle: number }
+> {
   constructor(skinEntity: number, skeletonHandle: number) {
-    super(`SkinAsset unresolved for entity ${skinEntity}: skeleton handle ${skeletonHandle}`);
-    this.name = 'SkinAssetUnresolvedError';
-    this.expected = `SkinAsset registered for skeleton handle ${skeletonHandle} during Scene instantiation`;
-    this.hint =
-      'verify the SceneAsset.skinGuids cross-edge and load its SkinAssets before instantiation';
-    this.detail = { skinEntity, skeletonHandle };
+    super(
+      'SkinAssetUnresolvedError',
+      'skin-asset-unresolved',
+      `SkinAsset unresolved for entity ${skinEntity}: skeleton handle ${skeletonHandle}`,
+      `SkinAsset registered for skeleton handle ${skeletonHandle} during Scene instantiation`,
+      'verify the SceneAsset.skinGuids cross-edge and load its SkinAssets before instantiation',
+      { skinEntity, skeletonHandle },
+    );
   }
 }
 
-// -- SkinErrorCode / SkinError closed unions ------------------------------------
-
-/**
- * Closed union of skin-cluster error codes derived from the correlated error
- * union. AI users perform exhaustive `switch (err.code)` without default; TS
- * guards completeness.
- */
 export type SkinErrorCode = SkinError['code'];
-
-/**
- * Closed union of the skin-cluster structured error classes, each carrying a
- * `SkinErrorCode` discriminant on `.code`.
- */
 export type SkinError =
   | SkinAssetUnresolvedError
   | SkinJointPathUnresolvedError

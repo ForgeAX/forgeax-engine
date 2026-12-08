@@ -5,6 +5,11 @@ import {
 } from '@forgeax/engine-geometry';
 import type { AssetHandle, MeshAsset } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import {
+  DEFAULT_DYNAMIC_GEOMETRY_MESH_BUDGET_BYTES,
+  validateDynamicGeometryMeshBudget,
+} from './dynamic-geometry-budget';
+import { definedProps } from './gpu-resource';
 import { attributeChannelBytes, packedRowsEligible } from './publication/packed-rows-mesh';
 
 /** A standard MeshAsset candidate prepared for one attached World generation. */
@@ -136,18 +141,14 @@ export type MeshResidencyErrorCode =
   | 'mesh-residency-gpu-not-ready';
 
 export class MeshResidencyError extends Error {
-  readonly code: MeshResidencyErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly actual: unknown;
-
-  constructor(code: MeshResidencyErrorCode, expected: string, hint: string, actual?: unknown) {
+  constructor(
+    readonly code: MeshResidencyErrorCode,
+    readonly expected: string,
+    readonly hint: string,
+    readonly actual?: unknown,
+  ) {
     super(`${code}: ${expected}`);
     this.name = 'MeshResidencyError';
-    this.code = code;
-    this.expected = expected;
-    this.hint = hint;
-    this.actual = actual;
   }
 }
 
@@ -198,42 +199,56 @@ export interface DynamicGeometryErrorDetail {
 }
 
 export class DynamicGeometryError extends Error {
-  readonly code: DynamicGeometryErrorCode;
-  readonly expected: string;
-  readonly hint: string;
   readonly detail: DynamicGeometryErrorDetail;
 
   constructor(
-    code: DynamicGeometryErrorCode,
-    expected: string,
-    hint: string,
+    readonly code: DynamicGeometryErrorCode,
+    readonly expected: string,
+    readonly hint: string,
     detail: Omit<DynamicGeometryErrorDetail, 'code'> = {},
   ) {
     super(`${code}: ${expected}`);
     this.name = 'DynamicGeometryError';
-    this.code = code;
-    this.expected = expected;
-    this.hint = hint;
     this.detail = Object.freeze({ code, ...detail });
   }
 }
 
+/** Preserve the geometry diagnostic on Result-returning admission paths. */
+export function dynamicGeometryFailure(
+  code: DynamicGeometryErrorCode,
+  expected: string,
+  hint: string,
+  detail?: Omit<DynamicGeometryErrorDetail, 'code'>,
+): Result<never, DynamicGeometryError> {
+  return err(new DynamicGeometryError(code, expected, hint, detail));
+}
+
+export function cancelledDynamicGeometryPreparation(): Result<never, DynamicGeometryError> {
+  return dynamicGeometryFailure(
+    'dynamic-geometry-candidate-state',
+    'preparation has not been cancelled',
+    'discard the cancelled preparation',
+  );
+}
+
+interface PreparationBatch {
+  size: number;
+  retained: number;
+}
+
 interface CandidateRecord {
   /** Complete preparation roster; one transient slot while any member needs preparation/release. */
-  readonly batch?: readonly string[];
+  readonly batch?: PreparationBatch;
   readonly world: object;
   candidate: DynamicGeometryCandidate;
   /** Published history remains queryable for its completion fence, but a
    * newer topology must prevent that history from being consumed again. */
   historyInvalidated: boolean;
-  acceptedFrame?: { readonly frameId: number; readonly deviceGeneration: number };
 }
 
 interface CandidateAcceptancePlan {
-  readonly record: CandidateRecord;
+  readonly history: EntityHistory;
   readonly accepted: DynamicGeometryCandidate;
-  readonly historyRecords: readonly CandidateRecord[];
-  readonly invalidatesHistory: boolean;
 }
 
 /** One admission input resolved to its current lifecycle record. */
@@ -243,21 +258,60 @@ interface ResolvedCandidate {
   readonly inputIndex: number;
 }
 
-/** Revision watermarks and records of one World's entities outside an admission batch. */
+/** Only the history of an entity named by the current admission is relevant. */
 interface EntityHistory {
-  readonly newestRevision: Map<number | undefined, number>;
-  readonly newestTopology: Map<number | undefined, number>;
-  readonly records: Map<number | undefined, CandidateRecord[]>;
+  readonly record: CandidateRecord;
+  newestRevision: number | undefined;
+  newestTopology: number | undefined;
+  firstOlder?: CandidateRecord;
+  otherOlder?: CandidateRecord[];
 }
 
-function keepNewest(
-  watermarks: Map<number | undefined, number>,
-  entity: number | undefined,
-  revision: number,
+function observeEntityHistory(
+  history: EntityHistory,
+  previous: CandidateRecord,
+  collectInvalidations: boolean,
 ): void {
-  const previous = watermarks.get(entity);
-  if (previous === undefined || revision > previous) watermarks.set(entity, revision);
+  if (previous === history.record) return;
+  const { revision, topologyRevision, state } = previous.candidate;
+  if (
+    (state === 'prepared' || state === 'accepted') &&
+    (history.newestRevision === undefined || revision > history.newestRevision)
+  ) {
+    history.newestRevision = revision;
+  }
+  if (history.newestTopology === undefined || topologyRevision > history.newestTopology)
+    history.newestTopology = topologyRevision;
+  if (
+    collectInvalidations &&
+    topologyRevision < history.record.candidate.topologyRevision &&
+    !previous.historyInvalidated
+  ) {
+    if (history.firstOlder === undefined) history.firstOlder = previous;
+    else {
+      history.otherOlder ??= [];
+      history.otherOlder.push(previous);
+    }
+  }
 }
+
+const CANDIDATE_CREDENTIAL_FIELDS = [
+  'candidateId',
+  'owner',
+  'world',
+  'generation',
+  'entity',
+  'physicsEntity',
+  'gpuReady',
+  'meshBytes',
+  'revision',
+  'topologyRevision',
+  'materialIdentity',
+  'meshHandle',
+  'fixedStep',
+] as const;
+
+const isNonNegativeInt = (value: number): boolean => Number.isInteger(value) && value >= 0;
 
 /** Admission ordering names an object World and a non-negative integer fixed step. */
 function isOrdering(ordering: DynamicGeometryOrdering): boolean {
@@ -266,8 +320,7 @@ function isOrdering(ordering: DynamicGeometryOrdering): boolean {
     typeof ordering === 'object' &&
     ordering.world !== null &&
     typeof ordering.world === 'object' &&
-    Number.isInteger(ordering.fixedStep) &&
-    ordering.fixedStep >= 0
+    isNonNegativeInt(ordering.fixedStep)
   );
 }
 
@@ -282,21 +335,7 @@ export function sameCandidateCredential(
   candidate: DynamicGeometryCandidate,
   committed: DynamicGeometryCandidate,
 ): boolean {
-  return (
-    candidate.candidateId === committed.candidateId &&
-    candidate.owner === committed.owner &&
-    candidate.world === committed.world &&
-    candidate.generation === committed.generation &&
-    candidate.entity === committed.entity &&
-    candidate.physicsEntity === committed.physicsEntity &&
-    candidate.gpuReady === committed.gpuReady &&
-    candidate.meshBytes === committed.meshBytes &&
-    candidate.revision === committed.revision &&
-    candidate.topologyRevision === committed.topologyRevision &&
-    candidate.materialIdentity === committed.materialIdentity &&
-    candidate.meshHandle === committed.meshHandle &&
-    candidate.fixedStep === committed.fixedStep
-  );
+  return CANDIDATE_CREDENTIAL_FIELDS.every((field) => candidate[field] === committed[field]);
 }
 
 function validateMesh(mesh: MeshAsset, admitted: boolean): string | undefined {
@@ -386,11 +425,7 @@ export interface DynamicGeometryLifecycle {
   finalizeRetirement(candidate: DynamicGeometryCandidate): Result<void, DynamicGeometryError>;
   receipt(candidate: DynamicGeometryCandidate): DynamicGeometryReceipt | undefined;
   publishFrame(
-    frame: {
-      readonly frameId: number;
-      readonly deviceGeneration: number;
-      readonly completed?: Promise<unknown>;
-    },
+    frame: DynamicGeometryReceipt['frame'],
     world: object,
     fixedStep?: number,
     canPublish?: (candidate: DynamicGeometryCandidate) => boolean,
@@ -404,17 +439,151 @@ export interface DynamicGeometryLifecycle {
   dispose(): void;
 }
 
-export const DEFAULT_DYNAMIC_GEOMETRY_MESH_BUDGET_BYTES = 64 * 1024 * 1024;
+const disposedFailure = (): Result<never, DynamicGeometryError> =>
+  dynamicGeometryFailure('dynamic-geometry-disposed', 'renderer is alive', 'rebuild the Renderer');
 
-/** Shared admission check for lifecycle and renderer construction, before backend allocation. */
-export function validateDynamicGeometryMeshBudget(maxMeshBytes: number): void {
-  const maxMeshByteLimit = 512 * 1024 * 1024;
-  if (!Number.isSafeInteger(maxMeshBytes) || maxMeshBytes < 1 || maxMeshBytes > maxMeshByteLimit) {
-    throw new RangeError(
-      `maxMeshBytes must be a positive safe integer no greater than ${maxMeshByteLimit}`,
-    );
+const setWorldEntityMetric = (
+  byWorld: WeakMap<object, Map<number | undefined, number>>,
+  world: object,
+  entity: number | undefined,
+  value: number,
+): void => {
+  let map = byWorld.get(world);
+  if (map === undefined) {
+    map = new Map();
+    byWorld.set(world, map);
   }
-}
+  map.set(entity, value);
+};
+
+const batchFailure = (
+  code: DynamicGeometryErrorCode,
+  phase: string,
+  inputIndex?: number,
+  candidate?: DynamicGeometryCandidate,
+  detail?: unknown,
+): Result<never, DynamicGeometryError> =>
+  dynamicGeometryFailure(
+    code,
+    'all candidates satisfy the current CPU admission contract',
+    'fix the item or retain its credential for owner cleanup',
+    definedProps({
+      candidateId: candidate?.candidateId,
+      revision: candidate?.revision,
+      actual: definedProps({ phase, inputIndex, candidateId: candidate?.candidateId, detail }),
+    }),
+  );
+
+const planAcceptance = (
+  history: EntityHistory,
+  ordering?: DynamicGeometryOrdering,
+): CandidateAcceptancePlan => ({
+  history,
+  accepted: Object.freeze({
+    ...history.record.candidate,
+    ...definedProps({ fixedStep: ordering?.fixedStep, state: 'accepted' as const }),
+  }),
+});
+
+/**
+ * A prepared transaction cannot be split or combined after its budget is
+ * reserved, and one admission names each candidate and entity once.
+ */
+const batchMembershipFailure = (
+  resolved: readonly ResolvedCandidate[],
+  completeDeclaredBatch: boolean,
+): Result<never, DynamicGeometryError> | undefined => {
+  if (resolved.some((entry) => entry.record.batch !== undefined) && !completeDeclaredBatch) {
+    return batchFailure('dynamic-geometry-invalid', 'input', undefined, undefined, {
+      reason: 'admission must contain the complete declared preparation batch',
+    });
+  }
+  const candidateIndexes = new Map<string, number>();
+  const entityIndexes = new Map<object, Map<number | undefined, number>>();
+  for (const entry of resolved) {
+    const candidateIdIndex = candidateIndexes.get(entry.candidate.candidateId);
+    if (candidateIdIndex !== undefined) {
+      return batchFailure(
+        'dynamic-geometry-invalid',
+        'duplicate-item',
+        entry.inputIndex,
+        entry.candidate,
+        { firstInputIndex: candidateIdIndex },
+      );
+    }
+    candidateIndexes.set(entry.candidate.candidateId, entry.inputIndex);
+    let indexesByEntity = entityIndexes.get(entry.record.world);
+    if (indexesByEntity === undefined) {
+      indexesByEntity = new Map<number | undefined, number>();
+      entityIndexes.set(entry.record.world, indexesByEntity);
+    }
+    const entityIndex = indexesByEntity.get(entry.record.candidate.entity);
+    if (entityIndex !== undefined) {
+      return batchFailure(
+        'dynamic-geometry-invalid',
+        'duplicate-item',
+        entry.inputIndex,
+        entry.candidate,
+        { firstInputIndex: entityIndex, entity: entry.record.candidate.entity },
+      );
+    }
+    indexesByEntity.set(entry.record.candidate.entity, entry.inputIndex);
+  }
+  return undefined;
+};
+
+/** Members belong to the ordering World and were prepared no later than its fixed step. */
+const orderingFailure = (
+  resolved: readonly ResolvedCandidate[],
+  ordering: DynamicGeometryOrdering,
+): Result<never, DynamicGeometryError> | undefined => {
+  for (const entry of resolved) {
+    if (entry.record.world !== ordering.world) {
+      return batchFailure(
+        'dynamic-geometry-ordering-required',
+        'ordering',
+        entry.inputIndex,
+        entry.candidate,
+        { expectedWorld: entry.record.world, actualWorld: ordering.world },
+      );
+    }
+    const preparedFixedStep = entry.record.candidate.fixedStep;
+    if (
+      preparedFixedStep !== undefined &&
+      (!isNonNegativeInt(preparedFixedStep) || preparedFixedStep > ordering.fixedStep)
+    ) {
+      return batchFailure(
+        'dynamic-geometry-ordering-required',
+        'ordering',
+        entry.inputIndex,
+        entry.candidate,
+        { preparedFixedStep, orderingFixedStep: ordering.fixedStep },
+      );
+    }
+  }
+  return undefined;
+};
+
+/** Revisions must advance past the entity's newest; topology may not regress. */
+const revisionFailure = (
+  entry: ResolvedCandidate,
+  history: EntityHistory,
+): Result<never, DynamicGeometryError> | undefined => {
+  const { revision, topologyRevision } = entry.record.candidate;
+  const fail = (code: 'dynamic-geometry-invalid' | 'dynamic-geometry-stale', detail: unknown) =>
+    batchFailure(code, 'revision-topology', entry.inputIndex, entry.candidate, detail);
+  if (!isNonNegativeInt(revision)) return fail('dynamic-geometry-invalid', { revision });
+  if (history.newestRevision !== undefined && revision <= history.newestRevision)
+    return fail('dynamic-geometry-stale', { revision, newestRevision: history.newestRevision });
+  if (!isNonNegativeInt(topologyRevision))
+    return fail('dynamic-geometry-invalid', { topologyRevision });
+  if (history.newestTopology !== undefined && topologyRevision < history.newestTopology)
+    return fail('dynamic-geometry-stale', {
+      topologyRevision,
+      newestTopology: history.newestTopology,
+    });
+  return undefined;
+};
 
 export function createDynamicGeometryLifecycle(
   maxCandidates = 32,
@@ -457,42 +626,6 @@ export function createDynamicGeometryLifecycle(
   const latestTopologyRevisionByWorld = new WeakMap<object, Map<number | undefined, number>>();
   const publishedReceipts = new Map<string, DynamicGeometryReceipt>();
 
-  const failure = (
-    code: DynamicGeometryErrorCode,
-    expected: string,
-    hint: string,
-    detail: Omit<DynamicGeometryErrorDetail, 'code'> = {},
-  ): Result<never, DynamicGeometryError> =>
-    err(new DynamicGeometryError(code, expected, hint, detail));
-  const batchFailure = (
-    code: DynamicGeometryErrorCode,
-    phase: string,
-    inputIndex?: number,
-    candidate?: DynamicGeometryCandidate,
-    detail?: unknown,
-  ): Result<never, DynamicGeometryError> =>
-    failure(
-      code,
-      'all candidates satisfy the current CPU admission contract',
-      'fix the item or retain its credential for owner cleanup',
-      {
-        ...(candidate === undefined
-          ? {}
-          : {
-              ...(candidate.candidateId === undefined
-                ? {}
-                : { candidateId: candidate.candidateId }),
-              ...(candidate.revision === undefined ? {} : { revision: candidate.revision }),
-            }),
-        actual: {
-          phase,
-          ...(inputIndex === undefined ? {} : { inputIndex }),
-          ...(candidate?.candidateId === undefined ? {} : { candidateId: candidate.candidateId }),
-          ...(detail === undefined ? {} : { detail }),
-        },
-      },
-    );
-
   const current = (candidate: DynamicGeometryCandidate): CandidateRecord | undefined => {
     const record = records.get(candidate.candidateId);
     if (
@@ -505,33 +638,84 @@ export function createDynamicGeometryLifecycle(
       return undefined;
     return record;
   };
-  const planAcceptance = (
-    record: CandidateRecord,
-    accepted: DynamicGeometryCandidate,
-    historyRecords: readonly CandidateRecord[],
-    invalidatesHistory: boolean,
-  ): CandidateAcceptancePlan => ({
+  const initialHistory = (record: CandidateRecord): EntityHistory => ({
     record,
-    accepted,
-    historyRecords,
-    invalidatesHistory,
+    newestRevision: latestRevisionByWorld.get(record.world)?.get(record.candidate.entity),
+    newestTopology: latestTopologyRevisionByWorld.get(record.world)?.get(record.candidate.entity),
   });
-  const commitAcceptancePlans = (plans: readonly CandidateAcceptancePlan[]): void => {
-    for (const plan of plans) plan.record.candidate = plan.accepted;
-    for (const plan of plans) {
-      if (plan.invalidatesHistory) historyInvalidations += 1;
-      for (const previous of plan.historyRecords) {
-        if (previous.historyInvalidated) continue;
-        previous.historyInvalidated = true;
-        invalidated += 1;
-      }
+  const singleHistory = (record: CandidateRecord, collectInvalidations: boolean): EntityHistory => {
+    const history = initialHistory(record);
+    const {
+      world,
+      candidate: { entity },
+    } = record;
+    for (const previous of records.values()) {
+      if (previous.world === world && previous.candidate.entity === entity)
+        observeEntityHistory(history, previous, collectInvalidations);
     }
+    return history;
+  };
+  const counts: Record<DynamicGeometryCandidateState, number> = {
+    prepared: 0,
+    accepted: 0,
+    published: 0,
+    retired: 0,
+    cancelled: 0,
+  };
+  let retainedCandidates = 0;
+  const accountState = (
+    record: CandidateRecord,
+    state: DynamicGeometryCandidateState,
+    delta: 1 | -1,
+  ): void => {
+    counts[state] += delta;
+    // All members of a prepared or fence-bound batch share one transient slot.
+    if (state === 'accepted' || state === 'published') return;
+    if (record.batch === undefined) {
+      retainedCandidates += delta;
+    } else {
+      const previous = record.batch.retained;
+      record.batch.retained += delta;
+      if (previous === 0 || record.batch.retained === 0) retainedCandidates += delta;
+    }
+  };
+  const transition = (record: CandidateRecord, next: DynamicGeometryCandidate): void => {
+    accountState(record, record.candidate.state, -1);
+    accountState(record, next.state, 1);
+    record.candidate = next;
+  };
+  const invalidateRecord = (previous: CandidateRecord): void => {
+    if (previous.historyInvalidated) return;
+    previous.historyInvalidated = true;
+    invalidated++;
+  };
+  const commitAcceptancePlans = (plans: readonly CandidateAcceptancePlan[]): void => {
+    for (const plan of plans) transition(plan.history.record, plan.accepted);
+    for (const { history, accepted } of plans) {
+      if (
+        history.newestTopology === undefined ||
+        accepted.topologyRevision <= history.newestTopology
+      )
+        continue;
+      historyInvalidations++;
+      if (history.firstOlder !== undefined) invalidateRecord(history.firstOlder);
+      if (history.otherOlder !== undefined)
+        for (const previous of history.otherOlder) invalidateRecord(previous);
+    }
+  };
+  const reserve = (record: CandidateRecord): void => {
+    const { candidate, batch } = record;
+    records.set(candidate.candidateId, record);
+    if (batch !== undefined) batch.size++;
+    accountState(record, candidate.state, 1);
+    meshBytes += candidate.meshBytes;
   };
   // The reservation (record + mesh bytes) ends here. A deferred release must
   // not drop a newer record that reused the id after its fence was scheduled.
   const release = (id: string, record: CandidateRecord): void => {
     if (records.get(id) !== record) return;
     records.delete(id);
+    accountState(record, record.candidate.state, -1);
     meshBytes = Math.max(0, meshBytes - record.candidate.meshBytes);
   };
   const cancelRecord = (
@@ -539,32 +723,13 @@ export function createDynamicGeometryLifecycle(
     record: CandidateRecord,
     completion: Promise<unknown> | undefined,
   ): void => {
-    record.candidate = Object.freeze({ ...record.candidate, state: 'cancelled' as const });
+    transition(record, Object.freeze({ ...record.candidate, state: 'cancelled' as const }));
     if (completion === undefined) release(id, record);
     else {
       const settle = (): void => release(id, record);
       void completion.then(settle, settle);
     }
   };
-  const retainedCandidateCount = (): number => {
-    const retained = new Set<object>();
-    for (const record of records.values()) {
-      const state = record.candidate.state;
-      // Acceptance transfers a mesh to the live World even before a visible
-      // draw. Both resident states retain bytes, but neither blocks new work.
-      if (state === 'prepared' || state === 'cancelled' || state === 'retired')
-        retained.add(record.batch ?? record);
-    }
-    return retained.size;
-  };
-  const pendingFenceCandidateCount = (): number =>
-    [...records.values()].reduce(
-      (count, record) =>
-        count +
-        (record.candidate.state === 'cancelled' || record.candidate.state === 'retired' ? 1 : 0),
-      0,
-    );
-
   /**
    * Complete declared preparation batches may exceed the per-call candidate
    * budget. One admission may name several of them, so a producer can prepare
@@ -574,7 +739,7 @@ export function createDynamicGeometryLifecycle(
    */
   const isCompleteDeclaredBatch = (candidates: readonly DynamicGeometryCandidate[]): boolean => {
     if (candidates.length === 0 || candidates.length > maxCandidateLimit) return false;
-    const members = new Map<readonly string[], number>();
+    const members = new Map<PreparationBatch, number>();
     for (const candidate of candidates) {
       const declared =
         candidate?.candidateId === undefined
@@ -583,27 +748,51 @@ export function createDynamicGeometryLifecycle(
       if (declared === undefined) return false;
       members.set(declared, (members.get(declared) ?? 0) + 1);
     }
-    for (const [declared, count] of members) if (declared.length !== count) return false;
+    for (const [declared, count] of members) if (declared.size !== count) return false;
     return true;
   };
-  const batchCountFailure = (candidateCount: number): Result<never, DynamicGeometryError> =>
-    failure(
-      'dynamic-geometry-budget-exceeded',
-      'candidate batch remains within the bounded renderer budget',
-      'split the batch before preparing its candidates',
-      {
-        reason: 'batch-count',
-        requested: candidateCount,
-        used: candidateCount,
-        limit: maxCandidates,
-        pendingFenceCandidates: pendingFenceCandidateCount(),
-        actual: {
-          candidateCount,
-          maxCandidates,
-          retainedCandidates: retainedCandidateCount(),
-        },
-      },
-    );
+  const budgetFailure = (
+    reason: NonNullable<DynamicGeometryErrorDetail['reason']>,
+    expected: string,
+    hint: string,
+    requested: number,
+    used: number,
+    limit: number,
+    actual: unknown,
+  ): Result<never, DynamicGeometryError> =>
+    dynamicGeometryFailure('dynamic-geometry-budget-exceeded', expected, hint, {
+      reason,
+      requested,
+      used,
+      limit,
+      pendingFenceCandidates: counts.cancelled + counts.retired,
+      actual,
+    });
+  const resolveOwnedRecord = (
+    candidate: DynamicGeometryCandidate,
+    notFoundExpected: string,
+    notFoundHint: string,
+    mismatchExpected: string,
+    mismatchHint: string,
+    includeCandidateIdOnNotFound = false,
+  ): Result<CandidateRecord, DynamicGeometryError> => {
+    const record = current(candidate);
+    if (record === undefined)
+      return dynamicGeometryFailure(
+        'dynamic-geometry-candidate-not-found',
+        notFoundExpected,
+        notFoundHint,
+        includeCandidateIdOnNotFound ? { candidateId: candidate.candidateId } : undefined,
+      );
+    if (!sameCandidateCredential(candidate, record.candidate))
+      return dynamicGeometryFailure(
+        'dynamic-geometry-receipt-mismatch',
+        mismatchExpected,
+        mismatchHint,
+        { candidateId: candidate.candidateId },
+      );
+    return ok(record);
+  };
   /** Each input must be this lifecycle's current credential for its record. */
   const resolveCredentials = (
     candidates: readonly DynamicGeometryCandidate[],
@@ -611,75 +800,26 @@ export function createDynamicGeometryLifecycle(
     const resolved: ResolvedCandidate[] = [];
     for (let inputIndex = 0; inputIndex < candidates.length; inputIndex += 1) {
       const candidate = candidates[inputIndex];
-      if (candidate === undefined || candidate === null || typeof candidate !== 'object') {
+      if (candidate === undefined || candidate === null || typeof candidate !== 'object')
         return batchFailure('dynamic-geometry-candidate-not-found', 'credential', inputIndex);
-      }
       const record = current(candidate);
-      if (record === undefined) {
+      if (record === undefined)
         return batchFailure(
           'dynamic-geometry-candidate-not-found',
           'credential',
           inputIndex,
           candidate,
         );
-      }
-      if (!sameCandidateCredential(candidate, record.candidate)) {
+      if (!sameCandidateCredential(candidate, record.candidate))
         return batchFailure(
           'dynamic-geometry-receipt-mismatch',
           'credential',
           inputIndex,
           candidate,
         );
-      }
       resolved.push({ candidate, record, inputIndex });
     }
     return ok(resolved);
-  };
-  /**
-   * A prepared transaction cannot be split or combined after its budget is
-   * reserved, and one admission names each candidate and entity once.
-   */
-  const batchMembershipFailure = (
-    resolved: readonly ResolvedCandidate[],
-    completeDeclaredBatch: boolean,
-  ): Result<never, DynamicGeometryError> | undefined => {
-    if (resolved.some((entry) => entry.record.batch !== undefined) && !completeDeclaredBatch) {
-      return batchFailure('dynamic-geometry-invalid', 'input', undefined, undefined, {
-        reason: 'admission must contain the complete declared preparation batch',
-      });
-    }
-    const candidateIndexes = new Map<string, number>();
-    const entityIndexes = new Map<object, Map<number | undefined, number>>();
-    for (const entry of resolved) {
-      const candidateIdIndex = candidateIndexes.get(entry.candidate.candidateId);
-      if (candidateIdIndex !== undefined) {
-        return batchFailure(
-          'dynamic-geometry-invalid',
-          'duplicate-item',
-          entry.inputIndex,
-          entry.candidate,
-          { firstInputIndex: candidateIdIndex },
-        );
-      }
-      candidateIndexes.set(entry.candidate.candidateId, entry.inputIndex);
-      let indexesByEntity = entityIndexes.get(entry.record.world);
-      if (indexesByEntity === undefined) {
-        indexesByEntity = new Map<number | undefined, number>();
-        entityIndexes.set(entry.record.world, indexesByEntity);
-      }
-      const entityIndex = indexesByEntity.get(entry.record.candidate.entity);
-      if (entityIndex !== undefined) {
-        return batchFailure(
-          'dynamic-geometry-invalid',
-          'duplicate-item',
-          entry.inputIndex,
-          entry.candidate,
-          { firstInputIndex: entityIndex, entity: entry.record.candidate.entity },
-        );
-      }
-      indexesByEntity.set(entry.record.candidate.entity, entry.inputIndex);
-    }
-    return undefined;
   };
   /** Every member must be a current-generation, prepared, non-stale record. */
   const preparedStateFailure = (
@@ -714,135 +854,36 @@ export function createDynamicGeometryLifecycle(
     }
     return undefined;
   };
-  /** Members belong to the ordering World and were prepared no later than its fixed step. */
-  const orderingFailure = (
-    resolved: readonly ResolvedCandidate[],
-    ordering: DynamicGeometryOrdering,
-  ): Result<never, DynamicGeometryError> | undefined => {
-    for (const entry of resolved) {
-      if (entry.record.world !== ordering.world) {
-        return batchFailure(
-          'dynamic-geometry-ordering-required',
-          'ordering',
-          entry.inputIndex,
-          entry.candidate,
-          { expectedWorld: entry.record.world, actualWorld: ordering.world },
-        );
-      }
-      const preparedFixedStep = entry.record.candidate.fixedStep;
-      if (
-        preparedFixedStep !== undefined &&
-        (!Number.isInteger(preparedFixedStep) ||
-          preparedFixedStep < 0 ||
-          preparedFixedStep > ordering.fixedStep)
-      ) {
-        return batchFailure(
-          'dynamic-geometry-ordering-required',
-          'ordering',
-          entry.inputIndex,
-          entry.candidate,
-          { preparedFixedStep, orderingFixedStep: ordering.fixedStep },
-        );
-      }
-    }
-    return undefined;
-  };
-  /** Newest revision watermarks and same-entity records of this World outside the batch. */
-  const entityHistory = (world: object, resolved: readonly ResolvedCandidate[]): EntityHistory => {
-    const batchIds = new Set(resolved.map((entry) => entry.candidate.candidateId));
-    const history: EntityHistory = {
-      newestRevision: new Map<number | undefined, number>(latestRevisionByWorld.get(world)),
-      newestTopology: new Map<number | undefined, number>(latestTopologyRevisionByWorld.get(world)),
-      records: new Map<number | undefined, CandidateRecord[]>(),
-    };
-    for (const [candidateId, record] of records) {
-      if (record.world !== world || batchIds.has(candidateId)) continue;
-      const candidate = record.candidate;
-      if (candidate.state === 'prepared' || candidate.state === 'accepted') {
-        keepNewest(history.newestRevision, candidate.entity, candidate.revision);
-      }
-      keepNewest(history.newestTopology, candidate.entity, candidate.topologyRevision);
-      const sameEntity = history.records.get(candidate.entity) ?? [];
-      sameEntity.push(record);
-      history.records.set(candidate.entity, sameEntity);
-    }
-    return history;
-  };
-  /** Revisions must advance past the entity's newest; topology may not regress. */
-  const revisionFailure = (
-    entry: ResolvedCandidate,
-    history: EntityHistory,
-  ): Result<never, DynamicGeometryError> | undefined => {
-    const candidate = entry.record.candidate;
-    if (!Number.isInteger(candidate.revision) || candidate.revision < 0) {
-      return batchFailure(
-        'dynamic-geometry-invalid',
-        'revision-topology',
-        entry.inputIndex,
-        entry.candidate,
-        { revision: candidate.revision },
-      );
-    }
-    const newestRevision = history.newestRevision.get(candidate.entity);
-    if (newestRevision !== undefined && candidate.revision <= newestRevision) {
-      return batchFailure(
-        'dynamic-geometry-stale',
-        'revision-topology',
-        entry.inputIndex,
-        entry.candidate,
-        { revision: candidate.revision, newestRevision },
-      );
-    }
-    if (!Number.isInteger(candidate.topologyRevision) || candidate.topologyRevision < 0) {
-      return batchFailure(
-        'dynamic-geometry-invalid',
-        'revision-topology',
-        entry.inputIndex,
-        entry.candidate,
-        { topologyRevision: candidate.topologyRevision },
-      );
-    }
-    const newestTopology = history.newestTopology.get(candidate.entity);
-    if (newestTopology !== undefined && candidate.topologyRevision < newestTopology) {
-      return batchFailure(
-        'dynamic-geometry-stale',
-        'revision-topology',
-        entry.inputIndex,
-        entry.candidate,
-        { topologyRevision: candidate.topologyRevision, newestTopology },
-      );
-    }
-    return undefined;
-  };
   /** Plan each member's acceptance; a newer topology invalidates older entity history. */
   const planAcceptances = (
     resolved: readonly ResolvedCandidate[],
     ordering: DynamicGeometryOrdering,
-  ): Result<readonly CandidateAcceptancePlan[], DynamicGeometryError> => {
-    const history = entityHistory(ordering.world, resolved);
-    const plans: CandidateAcceptancePlan[] = [];
+    plans?: CandidateAcceptancePlan[],
+  ): Result<void, DynamicGeometryError> => {
+    const single = resolved.length === 1 ? resolved[0] : undefined;
+    if (single !== undefined) {
+      const history = singleHistory(single.record, plans !== undefined);
+      const revision = revisionFailure(single, history);
+      if (revision !== undefined) return revision;
+      plans?.push(planAcceptance(history, ordering));
+      return ok(undefined);
+    }
+    const world = ordering.world;
+    const histories = new Map<number | undefined, EntityHistory>();
+    for (const { record } of resolved)
+      histories.set(record.candidate.entity, initialHistory(record));
+    for (const previous of records.values()) {
+      if (previous.world !== world) continue;
+      const history = histories.get(previous.candidate.entity);
+      if (history !== undefined) observeEntityHistory(history, previous, plans !== undefined);
+    }
     for (const entry of resolved) {
+      const history = histories.get(entry.record.candidate.entity) as EntityHistory;
       const revision = revisionFailure(entry, history);
       if (revision !== undefined) return revision;
-      const candidate = entry.record.candidate;
-      const newestTopology = history.newestTopology.get(candidate.entity);
-      const invalidatesHistory =
-        newestTopology !== undefined && candidate.topologyRevision > newestTopology;
-      const historyRecords = invalidatesHistory
-        ? (history.records.get(candidate.entity) ?? []).filter(
-            (record) =>
-              record.candidate.topologyRevision < candidate.topologyRevision &&
-              !record.historyInvalidated,
-          )
-        : [];
-      const accepted = Object.freeze({
-        ...candidate,
-        fixedStep: ordering.fixedStep,
-        state: 'accepted' as const,
-      });
-      plans.push(planAcceptance(entry.record, accepted, historyRecords, invalidatesHistory));
+      plans?.push(planAcceptance(history, ordering));
     }
-    return ok(plans);
+    return ok(undefined);
   };
   /** Retained count and reserved mesh bytes must still fit and match the running total. */
   const reservedBudgetFailure = (): Result<never, DynamicGeometryError> | undefined => {
@@ -850,14 +891,13 @@ export function createDynamicGeometryLifecycle(
     for (const record of records.values()) {
       reservedBytes += record.candidate.meshBytes;
     }
-    const reservedCount = retainedCandidateCount();
-    if (reservedCount > maxRetainedCandidates) {
+    if (retainedCandidates > maxRetainedCandidates) {
       return batchFailure('dynamic-geometry-budget-exceeded', 'budget', undefined, undefined, {
         reason: 'retained-count',
         requested: 0,
-        used: reservedCount,
+        used: retainedCandidates,
         limit: maxRetainedCandidates,
-        pendingFenceCandidates: pendingFenceCandidateCount(),
+        pendingFenceCandidates: counts.cancelled + counts.retired,
       });
     }
     if (
@@ -866,7 +906,7 @@ export function createDynamicGeometryLifecycle(
       reservedBytes > maxMeshBytes
     ) {
       return batchFailure('dynamic-geometry-budget-exceeded', 'budget', undefined, undefined, {
-        reservedCount,
+        reservedCount: retainedCandidates,
         reservedBytes,
         meshBytes,
         maxCandidates,
@@ -879,19 +919,25 @@ export function createDynamicGeometryLifecycle(
   const planCandidates = (
     candidates: readonly DynamicGeometryCandidate[],
     ordering: DynamicGeometryOrdering,
-  ): Result<readonly CandidateAcceptancePlan[], DynamicGeometryError> => {
-    if (disposed)
-      return failure('dynamic-geometry-disposed', 'renderer is alive', 'rebuild the Renderer');
-    if (!Array.isArray(candidates) || candidates.length === 0) {
+    plans?: CandidateAcceptancePlan[],
+  ): Result<void, DynamicGeometryError> => {
+    if (disposed) return disposedFailure();
+    if (!Array.isArray(candidates) || candidates.length === 0)
       return batchFailure('dynamic-geometry-invalid', 'input', undefined, undefined, {
         candidateCount: Array.isArray(candidates) ? candidates.length : undefined,
       });
-    }
     const completeDeclaredBatch = isCompleteDeclaredBatch(candidates);
-    if (candidates.length > maxCandidates && !completeDeclaredBatch) {
-      return batchCountFailure(candidates.length);
-    }
-    if (!isOrdering(ordering)) {
+    if (candidates.length > maxCandidates && !completeDeclaredBatch)
+      return budgetFailure(
+        'batch-count',
+        'candidate batch remains within the bounded renderer budget',
+        'split the batch before preparing its candidates',
+        candidates.length,
+        candidates.length,
+        maxCandidates,
+        { candidateCount: candidates.length, maxCandidates, retainedCandidates },
+      );
+    if (!isOrdering(ordering))
       return batchFailure(
         'dynamic-geometry-ordering-required',
         'ordering',
@@ -899,7 +945,6 @@ export function createDynamicGeometryLifecycle(
         undefined,
         ordering,
       );
-    }
     const resolved = resolveCredentials(candidates);
     if (!resolved.ok) return resolved;
     const rejected =
@@ -907,71 +952,57 @@ export function createDynamicGeometryLifecycle(
       preparedStateFailure(resolved.value) ??
       orderingFailure(resolved.value, ordering);
     if (rejected !== undefined) return rejected;
-    const plans = planAcceptances(resolved.value, ordering);
-    if (!plans.ok) return plans;
-    return reservedBudgetFailure() ?? plans;
+    const checked = planAcceptances(resolved.value, ordering, plans);
+    return checked.ok ? (reservedBudgetFailure() ?? checked) : checked;
   };
 
   const prepare = (
     input: DynamicGeometryContentInput,
     generation: number,
-    batch?: string[],
+    batch?: PreparationBatch,
   ): Result<DynamicGeometryCandidate, DynamicGeometryError> => {
-    if (disposed)
-      return failure('dynamic-geometry-disposed', 'renderer is alive', 'rebuild the Renderer');
-    if (input.world === null || typeof input.world !== 'object') {
-      return failure(
+    if (disposed) return disposedFailure();
+    if (input.world === null || typeof input.world !== 'object')
+      return dynamicGeometryFailure(
         'dynamic-geometry-world-not-attached',
         'candidate belongs to an attached World',
         'attach the World before preparing geometry',
       );
-    }
-    if (!Number.isInteger(input.revision) || input.revision < 0) {
-      return failure(
+    if (!isNonNegativeInt(input.revision))
+      return dynamicGeometryFailure(
         'dynamic-geometry-invalid',
         'geometry revision is a non-negative integer',
         'advance the consumer revision monotonically',
         { revision: input.revision },
       );
-    }
     const topologyRevision = input.topologyRevision ?? input.revision;
-    if (!Number.isInteger(topologyRevision) || topologyRevision < 0) {
-      return failure(
+    if (!isNonNegativeInt(topologyRevision))
+      return dynamicGeometryFailure(
         'dynamic-geometry-invalid',
         'topology revision is a non-negative integer',
         'correct the topology revision and prepare geometry again',
         { revision: input.revision, actual: { topologyRevision } },
       );
-    }
-    if (generation !== currentGeneration && currentGeneration !== 0) {
-      return failure(
+    if (generation !== currentGeneration && currentGeneration !== 0)
+      return dynamicGeometryFailure(
         'dynamic-geometry-generation-mismatch',
         'candidate uses the active renderer generation',
         'discard stale generation work and prepare again',
         { generation, actual: currentGeneration },
       );
-    }
-    if (batch === undefined || batch.length === 0) {
-      const inFlight = retainedCandidateCount();
-      if (inFlight >= maxRetainedCandidates) {
-        return failure(
-          'dynamic-geometry-budget-exceeded',
-          'candidate count remains within the bounded renderer budget',
-          'cancel or retire an earlier candidate before retrying',
-          {
-            reason: 'retained-count',
-            requested: 1,
-            used: inFlight,
-            limit: maxRetainedCandidates,
-            pendingFenceCandidates: pendingFenceCandidateCount(),
-            actual: inFlight,
-          },
-        );
-      }
-    }
+    if ((batch === undefined || batch.size === 0) && retainedCandidates >= maxRetainedCandidates)
+      return budgetFailure(
+        'retained-count',
+        'candidate count remains within the bounded renderer budget',
+        'cancel or retire an earlier candidate before retrying',
+        1,
+        retainedCandidates,
+        maxRetainedCandidates,
+        retainedCandidates,
+      );
     const invalid = validateMesh(input.mesh, input.admittedMesh === true);
     if (invalid !== undefined)
-      return failure(
+      return dynamicGeometryFailure(
         'dynamic-geometry-invalid',
         'MeshAsset satisfies the standard geometry contract',
         invalid,
@@ -981,55 +1012,50 @@ export function createDynamicGeometryLifecycle(
       !Number.isSafeInteger(candidateBytes) ||
       candidateBytes < 0 ||
       meshBytes > maxMeshBytes - candidateBytes
-    ) {
-      return failure(
-        'dynamic-geometry-budget-exceeded',
+    )
+      return budgetFailure(
+        'mesh-bytes',
         'candidate mesh bytes remain within the bounded renderer resource budget',
         'cancel or retire an earlier candidate before retrying',
-        {
-          reason: 'mesh-bytes',
-          requested: candidateBytes,
-          used: meshBytes,
-          limit: maxMeshBytes,
-          pendingFenceCandidates: pendingFenceCandidateCount(),
-          actual: { meshBytes, candidateBytes, maxMeshBytes },
-        },
+        candidateBytes,
+        meshBytes,
+        maxMeshBytes,
+        { meshBytes, candidateBytes, maxMeshBytes },
       );
-    }
     const candidateId = `mesh:${generation}:${++sequence}:${input.revision}`;
-    const candidate: DynamicGeometryCandidate = Object.freeze({
-      candidateId,
-      generation,
-      owner,
-      world: input.world,
-      ...(input.entity === undefined ? {} : { entity: input.entity }),
-      ...(input.physicsEntity === undefined ? {} : { physicsEntity: input.physicsEntity }),
-      gpuReady: input.meshHandle !== undefined,
-      meshBytes: candidateBytes,
-      revision: input.revision,
-      topologyRevision,
-      ...(input.materialIdentity === undefined ? {} : { materialIdentity: input.materialIdentity }),
-      ...(input.meshHandle === undefined ? {} : { meshHandle: input.meshHandle }),
-      ...(input.fixedStep === undefined ? {} : { fixedStep: input.fixedStep }),
-      state: 'prepared',
-    });
-    const record: CandidateRecord = {
+    const candidate: DynamicGeometryCandidate = Object.freeze(
+      definedProps({
+        candidateId,
+        generation,
+        owner,
+        world: input.world,
+        entity: input.entity,
+        physicsEntity: input.physicsEntity,
+        gpuReady: input.meshHandle !== undefined,
+        meshBytes: candidateBytes,
+        revision: input.revision,
+        topologyRevision,
+        materialIdentity: input.materialIdentity,
+        meshHandle: input.meshHandle,
+        fixedStep: input.fixedStep,
+        state: 'prepared' as const,
+      }),
+    );
+    const record: CandidateRecord = definedProps({
       world: input.world,
       candidate,
       historyInvalidated: false,
-      ...(batch === undefined ? {} : { batch }),
-    };
-    records.set(candidateId, record);
-    batch?.push(candidateId);
-    meshBytes += candidateBytes;
+      batch,
+    });
+    reserve(record);
     currentGeneration = generation;
     return ok(candidate);
   };
   return {
     prepare,
     prepareCandidates(inputs, generation) {
-      if (!Array.isArray(inputs) || inputs.length === 0 || inputs.length > maxCandidateLimit) {
-        return failure(
+      if (!Array.isArray(inputs) || inputs.length === 0 || inputs.length > maxCandidateLimit)
+        return dynamicGeometryFailure(
           'dynamic-geometry-budget-exceeded',
           `one declared preparation has from 1 through ${maxCandidateLimit} members`,
           'submit a complete bounded roster',
@@ -1039,26 +1065,24 @@ export function createDynamicGeometryLifecycle(
             limit: maxCandidateLimit,
           },
         );
-      }
       const world = inputs[0]?.world;
       const entities = new Set<number | undefined>();
       for (const input of inputs) {
-        if (input.world !== world || entities.has(input.entity)) {
-          return failure(
+        if (input.world !== world || entities.has(input.entity))
+          return dynamicGeometryFailure(
             'dynamic-geometry-invalid',
             'one declared preparation has distinct entities in one World',
             'submit each entity exactly once in the complete World transaction',
           );
-        }
         entities.add(input.entity);
       }
-      const batch: string[] = [];
+      const batch: PreparationBatch = { size: 0, retained: 0 };
       const candidates: DynamicGeometryCandidate[] = [];
       const previousGeneration = currentGeneration;
       for (const input of inputs) {
         const result = prepare(input, generation, batch);
         if (!result.ok) {
-          for (const id of batch) {
+          for (const { candidateId: id } of candidates) {
             const record = records.get(id);
             if (record !== undefined) release(id, record);
           }
@@ -1067,218 +1091,141 @@ export function createDynamicGeometryLifecycle(
         }
         candidates.push(result.value);
       }
-      Object.freeze(batch);
       return ok(Object.freeze(candidates));
     },
-    validateCandidates(candidates, ordering) {
-      const planned = planCandidates(candidates, ordering);
-      return planned.ok ? ok(undefined) : err(planned.error);
-    },
+    validateCandidates: (candidates, ordering) => planCandidates(candidates, ordering),
     acceptCandidates(candidates, ordering) {
-      const planned = planCandidates(candidates, ordering);
-      if (!planned.ok) return err(planned.error);
-      const accepted = Object.freeze(planned.value.map((plan) => plan.accepted));
-      commitAcceptancePlans(planned.value);
+      const plans: CandidateAcceptancePlan[] = [];
+      const checked = planCandidates(candidates, ordering, plans);
+      if (!checked.ok) return err(checked.error);
+      const accepted = Object.freeze(plans.map((plan) => plan.accepted));
+      commitAcceptancePlans(plans);
       return ok(accepted);
     },
     accept(candidate, ordering) {
-      if (disposed)
-        return failure('dynamic-geometry-disposed', 'renderer is alive', 'rebuild the Renderer');
+      if (disposed) return disposedFailure();
+      const idDetail = { candidateId: candidate.candidateId };
       const record = current(candidate);
       if (record === undefined)
-        return failure(
+        return dynamicGeometryFailure(
           'dynamic-geometry-candidate-not-found',
           'candidate is owned by this renderer',
           'discard the stale credential',
         );
-      if (record.batch !== undefined && record.batch.length !== 1) {
-        return failure(
+      if (record.batch !== undefined && record.batch.size !== 1)
+        return dynamicGeometryFailure(
           'dynamic-geometry-invalid',
           'admission contains the complete declared preparation batch',
           'accept every prepared member together',
         );
-      }
-      if (candidate.generation !== currentGeneration) {
-        return failure(
+      if (candidate.generation !== currentGeneration)
+        return dynamicGeometryFailure(
           'dynamic-geometry-generation-mismatch',
           'candidate generation matches the active renderer generation',
           'prepare against the current renderer generation',
-          { candidateId: candidate.candidateId },
+          idDetail,
         );
-      }
-      if (record.candidate.state !== 'prepared') {
-        return failure(
+      if (record.candidate.state !== 'prepared')
+        return dynamicGeometryFailure(
           'dynamic-geometry-candidate-state',
           'candidate is prepared exactly once before acceptance',
           'retain the accepted or published receipt',
-          { candidateId: candidate.candidateId },
+          idDetail,
         );
-      }
-      if (!sameCandidateCredential(candidate, record.candidate)) {
-        return failure(
+      if (!sameCandidateCredential(candidate, record.candidate))
+        return dynamicGeometryFailure(
           'dynamic-geometry-receipt-mismatch',
           'acceptance uses the exact prepared candidate credential',
           'discard the altered credential and use the value returned by prepare',
-          { candidateId: candidate.candidateId },
+          idDetail,
         );
-      }
-      if (ordering !== undefined) {
-        if (
-          ordering.world !== record.world ||
-          !Number.isInteger(ordering.fixedStep) ||
-          ordering.fixedStep < 0
-        ) {
-          return failure(
-            'dynamic-geometry-ordering-required',
-            'acceptance ordering names the candidate World and a non-negative fixed step',
-            'submit the PhysicsWorld publication ordering for the same attached World',
-            { candidateId: candidate.candidateId, actual: ordering },
-          );
-        }
-      }
-      const newest = [...records.values()]
-        .filter(
-          (entry) =>
-            entry.candidate.candidateId !== candidate.candidateId &&
-            entry.world === record.world &&
-            entry.candidate.entity === record.candidate.entity &&
-            (entry.candidate.state === 'prepared' || entry.candidate.state === 'accepted'),
-        )
-        .map((entry) => entry.candidate.revision)
-        .concat(latestRevisionByWorld.get(record.world)?.get(record.candidate.entity) ?? -1)
-        .sort((a, b) => b - a)[0];
-      if (newest !== undefined && record.candidate.revision <= newest) {
-        return failure(
-          'dynamic-geometry-stale',
-          'accepted geometry revision is newer than the active candidate',
-          'advance topology revision before accepting',
-          { candidateId: candidate.candidateId },
+      if (
+        ordering !== undefined &&
+        (ordering.world !== record.world || !isNonNegativeInt(ordering.fixedStep))
+      )
+        return dynamicGeometryFailure(
+          'dynamic-geometry-ordering-required',
+          'acceptance ordering names the candidate World and a non-negative fixed step',
+          'submit the PhysicsWorld publication ordering for the same attached World',
+          { ...idDetail, actual: ordering },
         );
-      }
-      const accepted = Object.freeze({
-        ...record.candidate,
-        ...(ordering === undefined ? {} : { fixedStep: ordering.fixedStep }),
-        state: 'accepted' as const,
-      });
-      const previousTopologies = [...records.values()]
-        .filter(
-          (entry) =>
-            entry.candidate.candidateId !== candidate.candidateId &&
-            entry.world === record.world &&
-            entry.candidate.entity === record.candidate.entity,
-        )
-        .map((entry) => entry.candidate.topologyRevision);
-      const previousLatestTopology = latestTopologyRevisionByWorld
-        .get(record.world)
-        ?.get(record.candidate.entity);
-      const newestTopology = previousTopologies
-        .concat(previousLatestTopology === undefined ? [] : [previousLatestTopology])
-        .sort((a, b) => b - a)[0];
-      if (newestTopology !== undefined && accepted.topologyRevision < newestTopology) {
-        return failure(
+      const history = singleHistory(record, true);
+      if (
+        (history.newestRevision !== undefined &&
+          record.candidate.revision <= history.newestRevision) ||
+        (history.newestTopology !== undefined &&
+          record.candidate.topologyRevision < history.newestTopology)
+      )
+        return dynamicGeometryFailure(
           'dynamic-geometry-stale',
-          'accepted topology revision is not older than the active geometry history',
+          'accepted revision and topology are not older than active geometry history',
           'advance topology revision before accepting a replacement candidate',
-          { candidateId: candidate.candidateId },
+          idDetail,
         );
-      }
-      const invalidatesHistory =
-        newestTopology !== undefined && accepted.topologyRevision > newestTopology;
-      const historyRecords = invalidatesHistory
-        ? [...records.values()].filter(
-            (previous) =>
-              previous.world === record.world &&
-              previous.candidate.entity === record.candidate.entity &&
-              previous.candidate.candidateId !== candidate.candidateId &&
-              previous.candidate.topologyRevision < accepted.topologyRevision &&
-              !previous.historyInvalidated,
-          )
-        : [];
-      const plan = planAcceptance(record, accepted, historyRecords, invalidatesHistory);
-      const result = ok(plan.accepted);
+      const plan = planAcceptance(history, ordering);
       commitAcceptancePlans([plan]);
-      return result;
+      return ok(plan.accepted);
     },
     cancel(candidate, completion) {
-      const record = current(candidate);
-      if (record === undefined)
-        return failure(
-          'dynamic-geometry-candidate-not-found',
-          'candidate is owned by this renderer',
-          'discard the stale credential',
-        );
-      if (!sameCandidateCredential(candidate, record.candidate))
-        return failure(
-          'dynamic-geometry-receipt-mismatch',
-          'cancellation uses the exact prepared candidate credential',
-          'discard the altered credential and use the value returned by prepare',
-          { candidateId: candidate.candidateId },
-        );
-      if (record.candidate.state !== 'prepared' && record.candidate.state !== 'accepted') {
-        return failure(
+      const owned = resolveOwnedRecord(
+        candidate,
+        'candidate is owned by this renderer',
+        'discard the stale credential',
+        'cancellation uses the exact prepared candidate credential',
+        'discard the altered credential and use the value returned by prepare',
+      );
+      if (!owned.ok) return owned;
+      const { state } = owned.value.candidate;
+      if (state !== 'prepared' && state !== 'accepted')
+        return dynamicGeometryFailure(
           'dynamic-geometry-candidate-state',
           'only prepared or accepted geometry can be cancelled once',
           'retire published geometry or await the existing terminal cleanup',
         );
-      }
-      cancelRecord(candidate.candidateId, record, completion);
+      cancelRecord(candidate.candidateId, owned.value, completion);
       return ok(undefined);
     },
     retire(candidate) {
-      const record = current(candidate);
-      if (record === undefined)
-        return failure(
-          'dynamic-geometry-candidate-not-found',
-          'retirement uses a published candidate owned by this renderer',
-          'discard the stale credential and do not evict any unrelated mesh',
-          { candidateId: candidate.candidateId },
-        );
-      if (!sameCandidateCredential(candidate, record.candidate))
-        return failure(
-          'dynamic-geometry-receipt-mismatch',
-          'retirement uses the exact published candidate credential',
-          'discard the altered credential and use the value returned by publish',
-          { candidateId: candidate.candidateId },
-        );
-      if (record.candidate.state !== 'published') {
-        return failure(
+      const owned = resolveOwnedRecord(
+        candidate,
+        'retirement uses a published candidate owned by this renderer',
+        'discard the stale credential and do not evict any unrelated mesh',
+        'retirement uses the exact published candidate credential',
+        'discard the altered credential and use the value returned by publish',
+        true,
+      );
+      if (!owned.ok) return owned;
+      if (owned.value.candidate.state !== 'published')
+        return dynamicGeometryFailure(
           'dynamic-geometry-candidate-state',
           'only published geometry can enter receipt-bound retirement',
           'publish the candidate from a submitted frame first',
         );
-      }
-      record.candidate = Object.freeze({ ...record.candidate, state: 'retired' as const });
+      transition(
+        owned.value,
+        Object.freeze({ ...owned.value.candidate, state: 'retired' as const }),
+      );
       publishedReceipts.delete(candidate.candidateId);
       retired += 1;
-      // Retiring is the logical state transition. Keep the candidate record
-      // and its typed bytes until the owner calls `finalizeRetirement` after
-      // every record-stage completion fence and GPU lease are gone. This is
-      // what makes the transient count and total byte budgets include this work.
       return ok(undefined);
     },
     finalizeRetirement(candidate) {
-      const record = current(candidate);
-      if (record === undefined)
-        return failure(
-          'dynamic-geometry-candidate-not-found',
-          'retirement finalization uses a candidate retained by this lifecycle',
-          'discard the stale credential or finish the current receipt-bound retirement',
-        );
-      if (!sameCandidateCredential(candidate, record.candidate))
-        return failure(
-          'dynamic-geometry-receipt-mismatch',
-          'retirement finalization uses the exact published candidate credential',
-          'discard the altered credential and use the value returned by publication',
-          { candidateId: candidate.candidateId },
-        );
-      if (record.candidate.state !== 'retired')
-        return failure(
+      const owned = resolveOwnedRecord(
+        candidate,
+        'retirement finalization uses a candidate retained by this lifecycle',
+        'discard the stale credential or finish the current receipt-bound retirement',
+        'retirement finalization uses the exact published candidate credential',
+        'discard the altered credential and use the value returned by publication',
+      );
+      if (!owned.ok) return owned;
+      if (owned.value.candidate.state !== 'retired')
+        return dynamicGeometryFailure(
           'dynamic-geometry-candidate-state',
           'only a retired candidate can release its deferred budget',
           'retire the published candidate before finalizing its receipt-bound cleanup',
           { candidateId: candidate.candidateId },
         );
-      release(candidate.candidateId, record);
+      release(candidate.candidateId, owned.value);
       return ok(undefined);
     },
     publishFrame(frame, world, fixedStep, canPublish, recordStageLane) {
@@ -1299,9 +1246,8 @@ export function createDynamicGeometryLifecycle(
         if (
           record.candidate.fixedStep !== undefined &&
           (fixedStep === undefined || record.candidate.fixedStep > fixedStep)
-        ) {
+        )
           continue;
-        }
         if (canPublish !== undefined && !canPublish(record.candidate)) continue;
         const consumedLane =
           canPublish === undefined ? undefined : recordStageLane?.(record.candidate);
@@ -1310,36 +1256,38 @@ export function createDynamicGeometryLifecycle(
           frameChecked = true;
         }
         if (record.candidate.state !== 'published')
-          record.candidate = Object.freeze({ ...record.candidate, state: 'published' as const });
-        const receipt = Object.freeze({
-          candidateId: record.candidate.candidateId,
-          generation: record.candidate.generation,
-          revision: record.candidate.revision,
-          topologyRevision: record.candidate.topologyRevision,
-          ...(record.candidate.fixedStep === undefined
-            ? {}
-            : { fixedStep: record.candidate.fixedStep }),
-          frameId: frame.frameId,
-          deviceGeneration: frame.deviceGeneration,
-          recordStageConsumed: canPublish !== undefined,
-          ...(consumedLane === undefined ? {} : { recordStageLane: consumedLane }),
-          ...(fixedStep === undefined ? {} : { publicationFixedStep: fixedStep }),
-          frame: sharedFrame ?? Object.freeze({ ...frame }),
-        });
+          transition(record, Object.freeze({ ...record.candidate, state: 'published' as const }));
+        const receipt = Object.freeze(
+          definedProps({
+            candidateId: record.candidate.candidateId,
+            generation: record.candidate.generation,
+            revision: record.candidate.revision,
+            topologyRevision: record.candidate.topologyRevision,
+            fixedStep: record.candidate.fixedStep,
+            frameId: frame.frameId,
+            deviceGeneration: frame.deviceGeneration,
+            recordStageConsumed: canPublish !== undefined,
+            recordStageLane: consumedLane,
+            publicationFixedStep: fixedStep,
+            frame: sharedFrame ?? Object.freeze({ ...frame }),
+          }),
+        );
         receipts.push(receipt);
         publishedReceipts.set(record.candidate.candidateId, receipt);
         latestRevision = record.candidate.revision;
         latestFrameId = frame.frameId;
-        if (!latestRevisionByWorld.has(record.world))
-          latestRevisionByWorld.set(record.world, new Map());
-        latestRevisionByWorld
-          .get(record.world)
-          ?.set(record.candidate.entity, record.candidate.revision);
-        if (!latestTopologyRevisionByWorld.has(record.world))
-          latestTopologyRevisionByWorld.set(record.world, new Map());
-        latestTopologyRevisionByWorld
-          .get(record.world)
-          ?.set(record.candidate.entity, record.candidate.topologyRevision);
+        setWorldEntityMetric(
+          latestRevisionByWorld,
+          record.world,
+          record.candidate.entity,
+          record.candidate.revision,
+        );
+        setWorldEntityMetric(
+          latestTopologyRevisionByWorld,
+          record.world,
+          record.candidate.entity,
+          record.candidate.topologyRevision,
+        );
       }
       return receipts;
     },
@@ -1382,19 +1330,11 @@ export function createDynamicGeometryLifecycle(
       return receipt?.generation === candidate.generation ? receipt : undefined;
     },
     inspect() {
-      let prepared = 0;
-      let accepted = 0;
-      let published = 0;
-      for (const record of records.values()) {
-        if (record.candidate.state === 'prepared') prepared += 1;
-        else if (record.candidate.state === 'accepted') accepted += 1;
-        else if (record.candidate.state === 'published') published += 1;
-      }
       return Object.freeze({
         generation: currentGeneration,
-        prepared,
-        accepted,
-        published,
+        prepared: counts.prepared,
+        accepted: counts.accepted,
+        published: counts.published,
         retired,
         ...(latestRevision === undefined ? {} : { latestRevision }),
         ...(latestFrameId === undefined ? {} : { latestFrameId }),
@@ -1407,6 +1347,8 @@ export function createDynamicGeometryLifecycle(
     dispose() {
       disposed = true;
       records.clear();
+      for (const state of Object.keys(counts) as DynamicGeometryCandidateState[]) counts[state] = 0;
+      retainedCandidates = 0;
       publishedReceipts.clear();
       meshBytes = 0;
     },

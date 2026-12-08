@@ -12,9 +12,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+type CaseResults = BTreeMap<&'static str, CaseResult>;
 type CandidateExpectation = (usize, u32, u32);
 type ValidationExecution = fn(&GpuHarness) -> Result<String, String>;
 
@@ -32,38 +33,24 @@ impl RequestedProfile {
     pub fn parse(value: &str) -> Result<BTreeSet<Self>, String> {
         let mut profiles = BTreeSet::new();
         for item in value.split(',') {
-            match item.trim() {
-                "contract" => {
-                    profiles.insert(Self::Contract);
-                }
-                "core" => {
-                    profiles.insert(Self::Contract);
-                    profiles.insert(Self::Core);
-                }
-                "extended" => {
-                    profiles.insert(Self::Extended);
-                }
-                "stability" => {
-                    profiles.insert(Self::Contract);
-                    profiles.insert(Self::Core);
-                    profiles.insert(Self::Stability);
-                }
-                "performance" => {
-                    profiles.insert(Self::Performance);
-                }
-                "upstream" => {
-                    profiles.insert(Self::Upstream);
-                }
-                "full" => profiles.extend([
+            let group: &[Self] = match item.trim() {
+                "contract" => &[Self::Contract],
+                "core" => &[Self::Contract, Self::Core],
+                "extended" => &[Self::Extended],
+                "stability" => &[Self::Contract, Self::Core, Self::Stability],
+                "performance" => &[Self::Performance],
+                "upstream" => &[Self::Upstream],
+                "full" => &[
                     Self::Contract,
                     Self::Core,
                     Self::Extended,
                     Self::Stability,
                     Self::Performance,
                     Self::Upstream,
-                ]),
+                ],
                 other => return Err(format!("unknown profile '{other}'")),
-            }
+            };
+            profiles.extend(group.iter().copied());
         }
         if profiles.is_empty() {
             return Err("at least one profile is required".to_string());
@@ -113,23 +100,30 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
         .as_millis();
     let run_id = format!("{}-{}", started_at_unix_ms, std::process::id());
     let output_dir = config.output_root.join(&run_id);
-    fs::create_dir_all(output_dir.join("frames"))
-        .map_err(|error| format!("failed to create report directory: {error}"))?;
-    fs::create_dir_all(output_dir.join("benchmarks"))
-        .map_err(|error| format!("failed to create benchmark directory: {error}"))?;
+    for sub in ["frames", "benchmarks"] {
+        fs::create_dir_all(output_dir.join(sub))
+            .map_err(|error| format!("failed to create {sub} directory: {error}"))?;
+    }
 
     let mut log = BufWriter::new(
         File::create(output_dir.join("runner.log"))
             .map_err(|error| format!("failed to create runner log: {error}"))?,
     );
-    writeln!(log, "backend-policy={}", backend_name()).map_err(io_error)?;
-    writeln!(log, "sync-iterations={}", config.sync_iterations).map_err(io_error)?;
-    writeln!(log, "soak-frames={}", config.soak_frames).map_err(io_error)?;
-    if let Some(path) = &config.tauri_report {
-        writeln!(log, "tauri-report={}", path.display()).map_err(io_error)?;
-    }
-    if let Some(path) = &config.upstream_report {
-        writeln!(log, "upstream-report={}", path.display()).map_err(io_error)?;
+    writeln!(
+        log,
+        "backend-policy={}\nsync-iterations={}\nsoak-frames={}",
+        backend_name(),
+        config.sync_iterations,
+        config.soak_frames
+    )
+    .map_err(io_error)?;
+    for (label, path) in [
+        ("tauri-report", &config.tauri_report),
+        ("upstream-report", &config.upstream_report),
+    ] {
+        if let Some(path) = path {
+            writeln!(log, "{label}={}", path.display()).map_err(io_error)?;
+        }
     }
 
     let mut harness = Some(
@@ -146,10 +140,10 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
         .iter()
         .map(|profile| profile.registry_profile())
         .collect();
-    let mut results: BTreeMap<&'static str, CaseResult> = CASE_REGISTRY
+    let mut results: CaseResults = CASE_REGISTRY
         .iter()
         .map(|definition| {
-            let result = if !selected_profiles.contains(&definition.profile) {
+            let entry = if !selected_profiles.contains(&definition.profile) {
                 result(
                     definition,
                     CaseStatus::NotRun,
@@ -157,17 +151,17 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
                     "profile was not requested",
                 )
             } else if let Some(feature) = missing_feature(definition, &environment.features) {
-                let mut result = result(
+                let mut entry = result(
                     definition,
                     CaseStatus::Unsupported,
                     0,
                     &format!("adapter does not expose {}", feature.wgpu_name()),
                 );
-                result.observations.insert(
+                entry.observations.insert(
                     "missingFeature".to_string(),
                     Value::String(feature.wgpu_name().to_string()),
                 );
-                result
+                entry
             } else {
                 result(
                     definition,
@@ -176,7 +170,7 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
                     "selected but no executor produced a terminal observation",
                 )
             };
-            (definition.id, result)
+            (definition.id, entry)
         })
         .collect();
 
@@ -200,51 +194,28 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
                 "limits": environment.limits,
             }),
         );
-        let started = Instant::now();
-        match pollster::block_on(
-            harness
-                .as_ref()
-                .expect("harness is present")
-                .validate_feature_disabled_boundary(),
-        ) {
-            Ok(detail) => terminal(
-                &mut results,
-                "CAP-03",
-                CaseStatus::Pass,
-                started.elapsed().as_millis() as u64,
-                &detail,
-                None,
-            ),
-            Err(detail) => terminal(
-                &mut results,
-                "CAP-03",
-                CaseStatus::Fail,
-                started.elapsed().as_millis() as u64,
-                &detail,
-                Some("validation-boundary"),
-            ),
-        }
+        let h = harness.as_ref().expect("harness is present");
+        record_status(&mut results, "CAP-03", "validation-boundary", || {
+            pollster::block_on(h.validate_feature_disabled_boundary())
+        });
     }
 
     let core_requested = selected_profiles.contains(&CaseProfile::Core);
     let stability_requested = selected_profiles.contains(&CaseProfile::Stability);
     if core_requested || stability_requested {
+        let h = harness.as_ref().expect("harness is present");
         let mut schedule_evidence = Vec::new();
         let iterations = if stability_requested {
             config.sync_iterations.max(1)
         } else {
             1
         };
-        for schedule in [
-            BuildSchedule::OneEncoder,
-            BuildSchedule::OrderedCommandBuffers,
-            BuildSchedule::SeparateSubmitAndPoll,
+        for (id, schedule) in [
+            ("BUILD-01", BuildSchedule::OneEncoder),
+            ("BUILD-02", BuildSchedule::OrderedCommandBuffers),
+            ("BUILD-03", BuildSchedule::SeparateSubmitAndPoll),
         ] {
-            let evidence = harness
-                .as_ref()
-                .expect("harness is present")
-                .run_core_schedule(schedule, iterations);
-            match evidence {
+            match h.run_core_schedule(schedule, iterations) {
                 Ok(evidence) => {
                     writeln!(
                         log,
@@ -256,61 +227,36 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
                     .map_err(io_error)?;
                     schedule_evidence.push(evidence);
                 }
-                Err(detail) => {
-                    let id = match schedule {
-                        BuildSchedule::OneEncoder => "BUILD-01",
-                        BuildSchedule::OrderedCommandBuffers => "BUILD-02",
-                        BuildSchedule::SeparateSubmitAndPoll => "BUILD-03",
-                    };
-                    terminal(
-                        &mut results,
-                        id,
-                        CaseStatus::Fail,
-                        0,
-                        &detail,
-                        Some("gpu-oracle"),
-                    );
-                }
+                Err(detail) => terminal(
+                    &mut results,
+                    id,
+                    CaseStatus::Fail,
+                    0,
+                    &detail,
+                    Some("gpu-oracle"),
+                ),
             }
         }
         if schedule_evidence.len() == 3 {
             record_core_evidence(&mut results, &schedule_evidence);
             if stability_requested {
-                let started = Instant::now();
                 let replacement_iterations = config.sync_iterations.clamp(1, 100);
-                let replacement_result = (0..replacement_iterations).try_for_each(|_| {
-                    harness
-                        .as_ref()
-                        .expect("harness is present")
-                        .run_tlas_replacement()
-                        .map(|_| ())
+                record_timed(&mut results, "STAB-02", "lifecycle", || {
+                    let started = Instant::now();
+                    (0..replacement_iterations)
+                        .try_for_each(|_| h.run_tlas_replacement().map(|_| ()))?;
+                    Ok((
+                        "every BLAS replacement referenced only the current BLAS".to_string(),
+                        json!({"iterations": replacement_iterations, "durationMs": started.elapsed().as_millis()}),
+                    ))
                 });
-                match replacement_result {
-                    Ok(()) => pass_with(
-                        &mut results,
-                        "STAB-02",
-                        "every BLAS replacement referenced only the current BLAS",
-                        json!({
-                            "iterations": replacement_iterations,
-                            "durationMs": started.elapsed().as_millis(),
-                        }),
-                    ),
-                    Err(detail) => terminal(
-                        &mut results,
-                        "STAB-02",
-                        CaseStatus::Fail,
-                        started.elapsed().as_millis() as u64,
-                        &detail,
-                        Some("lifecycle"),
-                    ),
-                }
             }
         }
         if core_requested {
-            record_validation_cases(&mut results, harness.as_ref().expect("harness is present"));
-            record_triangle_variants(&mut results, harness.as_ref().expect("harness is present"));
-            record_candidate_semantics(&mut results, harness.as_ref().expect("harness is present"));
-            record_rebuild_semantics(&mut results, harness.as_ref().expect("harness is present"));
+            record_validation_cases(&mut results, h);
+            record_triangle_variants(&mut results, h);
+            record_candidate_semantics(&mut results, h);
+            record_rebuild_semantics(&mut results, h);
         }
     }
 
@@ -319,6 +265,12 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
     }
 
     if selected_profiles.contains(&CaseProfile::Performance) {
+        let has_timestamps = environment
+            .features
+            .names
+            .iter()
+            .any(|feature| feature == "TIMESTAMP_QUERY_INSIDE_ENCODERS");
+        let h = harness.as_ref().expect("harness is present");
         for (id, side, rays, compact) in [
             ("PERF-01", 8, 4096, false),
             ("PERF-02", 64, 65536, false),
@@ -328,12 +280,7 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
             if results[id].status == CaseStatus::Unsupported {
                 continue;
             }
-            if !environment
-                .features
-                .names
-                .iter()
-                .any(|feature| feature == "TIMESTAMP_QUERY_INSIDE_ENCODERS")
-            {
+            if !has_timestamps {
                 terminal(
                     &mut results,
                     id,
@@ -344,33 +291,22 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
                 );
                 continue;
             }
-            let started = Instant::now();
-            match harness
-                .as_ref()
-                .expect("harness is present")
-                .run_performance(side, rays, compact, &output_dir.join("benchmarks").join(id))
-            {
-                Ok(evidence) => {
-                    fs::write(
-                        output_dir.join("benchmarks").join(format!("{id}.json")),
-                        serde_json::to_vec_pretty(&evidence).map_err(|error| error.to_string())?,
-                    )
-                    .map_err(io_error)?;
-                    pass_with(
-                        &mut results,
-                        id,
-                        "same-input GPU timings and every-ray oracle retained",
-                        evidence,
-                    );
+            let bench_dir = output_dir.join("benchmarks");
+            let mut write_err = None;
+            record_timed(&mut results, id, "performance-observation", || {
+                let evidence = h.run_performance(side, rays, compact, &bench_dir.join(id))?;
+                let bytes =
+                    serde_json::to_vec_pretty(&evidence).map_err(|error| error.to_string())?;
+                if let Err(error) = fs::write(bench_dir.join(format!("{id}.json")), bytes) {
+                    write_err = Some(io_error(error));
                 }
-                Err(detail) => terminal(
-                    &mut results,
-                    id,
-                    CaseStatus::Fail,
-                    started.elapsed().as_millis() as u64,
-                    &detail,
-                    Some("performance-observation"),
-                ),
+                Ok((
+                    "same-input GPU timings and every-ray oracle retained".to_string(),
+                    evidence,
+                ))
+            });
+            if let Some(error) = write_err {
+                return Err(error);
             }
         }
     }
@@ -384,16 +320,13 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
             if let Err(detail) =
                 import_upstream_report(path, &environment.wgpu_source_commit, &mut results)
             {
-                for id in ["UPSTREAM-01", "UPSTREAM-02", "UPSTREAM-03"] {
-                    terminal(
-                        &mut results,
-                        id,
-                        CaseStatus::Fail,
-                        0,
-                        &detail,
-                        Some("upstream-report"),
-                    );
-                }
+                fail_all(
+                    &mut results,
+                    &["UPSTREAM-01", "UPSTREAM-02", "UPSTREAM-03"],
+                    0,
+                    &detail,
+                    "upstream-report",
+                );
             }
         }
     }
@@ -403,51 +336,30 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
         if let Some(path) = &config.tauri_report {
             match import_tauri_report(path, &environment.capabilities.backend, &mut results) {
                 Ok(identity) => packaged_executable_identity = Some(identity),
-                Err(detail) => {
-                    for id in ["STAB-03", "STAB-04"] {
-                        terminal(
-                            &mut results,
-                            id,
-                            CaseStatus::Fail,
-                            0,
-                            &detail,
-                            Some("packaged-tauri-report"),
-                        );
-                    }
-                }
+                Err(detail) => fail_all(
+                    &mut results,
+                    &["STAB-03", "STAB-04"],
+                    0,
+                    &detail,
+                    "packaged-tauri-report",
+                ),
             }
         }
     }
 
     if stability_requested && config.soak_frames > 0 {
-        let started = Instant::now();
-        match harness
-            .take()
-            .expect("harness is present")
-            .run_core_schedule(BuildSchedule::SeparateSubmitAndPoll, config.soak_frames)
-        {
-            Ok(evidence) => {
-                let case = results.get_mut("SOAK-01").expect("registered SOAK-01");
-                case.status = CaseStatus::Pass;
-                case.duration_ms = started.elapsed().as_millis() as u64;
-                case.detail = format!(
+        let h = harness.take().expect("harness is present");
+        record_timed(&mut results, "SOAK-01", "soak", || {
+            let evidence =
+                h.run_core_schedule(BuildSchedule::SeparateSubmitAndPoll, config.soak_frames)?;
+            Ok((
+                format!(
                     "{} frames completed with stable hash {}",
                     evidence.iterations, evidence.observation_hash
-                );
-                case.observations
-                    .insert("frames".to_string(), json!(evidence.iterations));
-                case.observations
-                    .insert("hash".to_string(), json!(evidence.observation_hash));
-            }
-            Err(detail) => terminal(
-                &mut results,
-                "SOAK-01",
-                CaseStatus::Fail,
-                started.elapsed().as_millis() as u64,
-                &detail,
-                Some("soak"),
-            ),
-        }
+                ),
+                json!({"frames": evidence.iterations, "hash": evidence.observation_hash}),
+            ))
+        });
     }
 
     let ordered_results: Vec<_> = CASE_REGISTRY
@@ -466,18 +378,18 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
             .len()
             == CASE_REGISTRY.len();
     let mut counts_by_profile = BTreeMap::new();
-    for result in &ordered_results {
+    for entry in &ordered_results {
         counts_by_profile
-            .entry(result.profile)
+            .entry(entry.profile)
             .or_insert_with(StatusCounts::default)
-            .add(result.status);
+            .add(entry.status);
     }
     let first_failure = ordered_results
         .iter()
-        .find(|result| result.status == CaseStatus::Fail)
-        .map(|result| FirstFailure {
-            case_id: result.id.clone(),
-            detail: result.detail.clone(),
+        .find(|entry| entry.status == CaseStatus::Fail)
+        .map(|entry| FirstFailure {
+            case_id: entry.id.clone(),
+            detail: entry.detail.clone(),
         });
     let selected_failure = ordered_results
         .iter()
@@ -490,7 +402,7 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
         schema_version: 1,
         run_id,
         started_at_unix_ms,
-        duration_ms: run_started.elapsed().as_millis() as u64,
+        duration_ms: elapsed_ms(run_started),
         requested_profiles: config
             .profiles
             .iter()
@@ -523,10 +435,112 @@ pub fn run(config: ConformanceConfig) -> Result<PathBuf, String> {
     Ok(output_dir)
 }
 
-fn record_core_evidence(
-    results: &mut BTreeMap<&'static str, CaseResult>,
-    evidence: &[CoreRunEvidence],
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis() as u64
+}
+
+fn fail_all(
+    results: &mut CaseResults,
+    ids: &[&'static str],
+    duration_ms: u64,
+    detail: &str,
+    error_class: &str,
 ) {
+    for &id in ids {
+        terminal(
+            results,
+            id,
+            CaseStatus::Fail,
+            duration_ms,
+            detail,
+            Some(error_class),
+        );
+    }
+}
+
+fn record_status(
+    results: &mut CaseResults,
+    id: &'static str,
+    error_class: &str,
+    run: impl FnOnce() -> Result<String, String>,
+) {
+    let started = Instant::now();
+    match run() {
+        Ok(detail) => terminal(
+            results,
+            id,
+            CaseStatus::Pass,
+            elapsed_ms(started),
+            &detail,
+            None,
+        ),
+        Err(detail) => terminal(
+            results,
+            id,
+            CaseStatus::Fail,
+            elapsed_ms(started),
+            &detail,
+            Some(error_class),
+        ),
+    }
+}
+
+fn record_timed(
+    results: &mut CaseResults,
+    id: &'static str,
+    error_class: &str,
+    run: impl FnOnce() -> Result<(String, Value), String>,
+) {
+    let started = Instant::now();
+    match run() {
+        Ok((detail, observations)) => {
+            pass_with(results, id, &detail, observations);
+            results
+                .get_mut(id)
+                .expect("case id is registered")
+                .duration_ms = elapsed_ms(started);
+        }
+        Err(detail) => terminal(
+            results,
+            id,
+            CaseStatus::Fail,
+            elapsed_ms(started),
+            &detail,
+            Some(error_class),
+        ),
+    }
+}
+
+fn record_obs(
+    results: &mut CaseResults,
+    id: &'static str,
+    detail: &str,
+    run: impl FnOnce() -> Result<GpuObservation, String>,
+) {
+    record_timed(results, id, "gpu-oracle", || {
+        Ok((
+            detail.to_string(),
+            json!({"observation": observation_json(&run()?)}),
+        ))
+    });
+}
+
+fn record_rays(
+    results: &mut CaseResults,
+    id: &'static str,
+    detail: &str,
+    run: impl FnOnce() -> Result<Vec<GpuObservation>, String>,
+) {
+    record_timed(results, id, "gpu-oracle", || {
+        let observations = run()?;
+        Ok((
+            detail.to_string(),
+            json!({"rays": observations.iter().map(observation_json).collect::<Vec<_>>()}),
+        ))
+    });
+}
+
+fn record_core_evidence(results: &mut CaseResults, evidence: &[CoreRunEvidence]) {
     let observations = &evidence[0].first_observations;
     let shared = json!({
         "schedules": schedule_json(evidence),
@@ -570,83 +584,67 @@ fn record_core_evidence(
     }
 }
 
-fn record_extended_semantics(
-    results: &mut BTreeMap<&'static str, CaseResult>,
-    harness: &GpuHarness,
+fn record_if_supported(
+    results: &mut CaseResults,
+    id: &'static str,
+    run: impl FnOnce() -> Result<(String, Value), String>,
 ) {
-    if results["RQ-08"].status != CaseStatus::Unsupported {
-        let started = Instant::now();
-        match harness
-            .run_hit_vertex_return(false)
-            .and_then(|non_indexed| {
-                harness
-                    .run_hit_vertex_return(true)
-                    .map(|indexed| (non_indexed, indexed))
-            }) {
-            Ok((non_indexed, indexed)) => {
-                pass_with(results, "RQ-08", "candidate and committed vertices preserve source/index order and object space; miss is zero", json!({"nonIndexed": non_indexed, "indexed": indexed}));
-                results.get_mut("RQ-08").unwrap().duration_ms =
-                    started.elapsed().as_millis() as u64;
-            }
-            Err(detail) => terminal(
-                results,
-                "RQ-08",
-                CaseStatus::Fail,
-                started.elapsed().as_millis() as u64,
-                &detail,
-                Some("gpu-oracle"),
-            ),
-        }
+    if results[id].status != CaseStatus::Unsupported {
+        record_timed(results, id, "gpu-oracle", run);
     }
-    if results["TRI-07"].status != CaseStatus::Unsupported {
-        let started = Instant::now();
-        match harness.run_triangle_variant(TriangleVariant::Float16x4) {
-            Ok(observation) => {
-                pass_with(
-                    results,
-                    "TRI-07",
-                    "Float16x4 hit matches the Float32x3 triangle oracle",
-                    observation_json(&observation),
-                );
-                results.get_mut("TRI-07").unwrap().duration_ms =
-                    started.elapsed().as_millis() as u64;
-            }
-            Err(detail) => terminal(
-                results,
-                "TRI-07",
-                CaseStatus::Fail,
-                started.elapsed().as_millis() as u64,
-                &detail,
-                Some("gpu-oracle"),
-            ),
-        }
-    }
-    if results["RQ-09"].status != CaseStatus::Unsupported {
-        let started = Instant::now();
-        match harness.run_tlas_binding_array() {
-            Ok(observations) => {
-                pass_with(
-                    results,
-                    "RQ-09",
-                    "both TLAS array elements preserve their own identity and hit distance",
-                    json!({"elements": observations
-                          .iter()
-                          .map(observation_json)
-                          .collect::<Vec<_>>()}),
-                );
-                results.get_mut("RQ-09").unwrap().duration_ms =
-                    started.elapsed().as_millis() as u64;
-            }
-            Err(detail) => terminal(
-                results,
-                "RQ-09",
-                CaseStatus::Fail,
-                started.elapsed().as_millis() as u64,
-                &detail,
-                Some("gpu-oracle"),
-            ),
-        }
-    }
+}
+
+fn record_verdict(
+    results: &mut CaseResults,
+    id: &'static str,
+    passed: bool,
+    duration_ms: u64,
+    detail: &str,
+    error_class: &str,
+    (obs_key, obs_value): (&str, Value),
+) {
+    terminal(
+        results,
+        id,
+        if passed {
+            CaseStatus::Pass
+        } else {
+            CaseStatus::Fail
+        },
+        duration_ms,
+        detail,
+        (!passed).then_some(error_class),
+    );
+    results
+        .get_mut(id)
+        .expect("case id is registered")
+        .observations
+        .insert(obs_key.to_string(), obs_value);
+}
+
+fn record_extended_semantics(results: &mut CaseResults, harness: &GpuHarness) {
+    record_if_supported(results, "RQ-08", || {
+        Ok((
+            "candidate and committed vertices preserve source/index order and object space; miss is zero".to_string(),
+            json!({
+                "nonIndexed": harness.run_hit_vertex_return(false)?,
+                "indexed": harness.run_hit_vertex_return(true)?,
+            }),
+        ))
+    });
+    record_if_supported(results, "TRI-07", || {
+        Ok((
+            "Float16x4 hit matches the Float32x3 triangle oracle".to_string(),
+            observation_json(&harness.run_triangle_variant(TriangleVariant::Float16x4)?),
+        ))
+    });
+    record_if_supported(results, "RQ-09", || {
+        let observations = harness.run_tlas_binding_array()?;
+        Ok((
+            "both TLAS array elements preserve their own identity and hit distance".to_string(),
+            json!({"elements": observations.iter().map(observation_json).collect::<Vec<_>>()}),
+        ))
+    });
     let started = Instant::now();
     match harness.run_aabb_candidate() {
         Ok(observation) => {
@@ -667,289 +665,106 @@ fn record_extended_semantics(
                     "generated intersection kind and t matched the oracle",
                 ),
             ] {
-                let case = results.get_mut(id).expect("AABB case is registered");
-                case.status = if passed {
-                    CaseStatus::Pass
-                } else {
-                    CaseStatus::Fail
-                };
-                case.duration_ms = started.elapsed().as_millis() as u64;
-                case.detail = if passed {
+                let text = if passed {
                     detail.to_string()
                 } else {
                     format!("{detail}; actual={observation:?}")
                 };
-                case.observations
-                    .insert("observation".to_string(), evidence.clone());
-                if !passed {
-                    case.error_class = Some("gpu-oracle".to_string());
-                }
-            }
-        }
-        Err(detail) => {
-            for id in ["AABB-01", "AABB-02"] {
-                terminal(
+                record_verdict(
                     results,
                     id,
-                    CaseStatus::Fail,
-                    started.elapsed().as_millis() as u64,
-                    &detail,
-                    Some("gpu-oracle"),
+                    passed,
+                    elapsed_ms(started),
+                    &text,
+                    "gpu-oracle",
+                    ("observation", evidence.clone()),
                 );
             }
         }
+        Err(detail) => fail_all(
+            results,
+            &["AABB-01", "AABB-02"],
+            elapsed_ms(started),
+            &detail,
+            "gpu-oracle",
+        ),
     }
-    let started = Instant::now();
-    match harness.run_multiple_aabb_stride() {
-        Ok(observation) if observation.kind == 2 && observation.primitive_index == 1 => {
-            let case = results.get_mut("AABB-03").expect("AABB-03 is registered");
-            case.status = CaseStatus::Pass;
-            case.duration_ms = started.elapsed().as_millis() as u64;
-            case.detail = "offset and padded stride selected the second AABB primitive".to_string();
-            case.observations
-                .insert("observation".to_string(), observation_json(&observation));
+    record_timed(results, "AABB-03", "gpu-oracle", || {
+        let observation = harness.run_multiple_aabb_stride()?;
+        if observation.kind == 2 && observation.primitive_index == 1 {
+            Ok((
+                "offset and padded stride selected the second AABB primitive".to_string(),
+                json!({"observation": observation_json(&observation)}),
+            ))
+        } else {
+            Err(format!(
+                "multiple AABB observation mismatch: {observation:?}"
+            ))
         }
-        Ok(observation) => terminal(
-            results,
-            "AABB-03",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &format!("multiple AABB observation mismatch: {observation:?}"),
-            Some("gpu-oracle"),
-        ),
-        Err(detail) => terminal(
-            results,
-            "AABB-03",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            Some("gpu-oracle"),
-        ),
-    }
-    let started = Instant::now();
-    match harness.validate_invalid_aabb() {
-        Ok(detail) => terminal(
-            results,
-            "AABB-04",
-            CaseStatus::Pass,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            None,
-        ),
-        Err(detail) => terminal(
-            results,
-            "AABB-04",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            Some("validation-boundary"),
-        ),
-    }
-    let started = Instant::now();
-    match harness.run_skip_aabb_mixed_scene() {
-        Ok(observation) => {
-            let case = results.get_mut("AABB-05").expect("AABB-05 is registered");
-            case.status = CaseStatus::Pass;
-            case.duration_ms = started.elapsed().as_millis() as u64;
-            case.detail = "SKIP_AABBS excluded the procedural instance and preserved the triangle"
-                .to_string();
-            case.observations
-                .insert("observation".to_string(), observation_json(&observation));
-        }
-        Err(detail) => terminal(
-            results,
-            "AABB-05",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            Some("gpu-oracle"),
-        ),
-    }
-    let started = Instant::now();
-    match harness.run_compaction() {
-        Ok(observation) => {
-            let case = results
-                .get_mut("COMPACT-01")
-                .expect("COMPACT-01 is registered");
-            case.status = CaseStatus::Pass;
-            case.duration_ms = started.elapsed().as_millis() as u64;
-            case.detail = "prepared compacted BLAS retained the reference intersection".to_string();
-            case.observations
-                .insert("observation".to_string(), observation_json(&observation));
-        }
-        Err(detail) => terminal(
-            results,
-            "COMPACT-01",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            Some("gpu-oracle"),
-        ),
-    }
-    let started = Instant::now();
-    match harness.validate_invalid_compaction() {
-        Ok(detail) => terminal(
-            results,
-            "COMPACT-02",
-            CaseStatus::Pass,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            None,
-        ),
-        Err(detail) => terminal(
-            results,
-            "COMPACT-02",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            Some("validation-boundary"),
-        ),
-    }
-    let started = Instant::now();
-    match harness.run_invalid_ray_robustness() {
-        Ok(detail) => terminal(
-            results,
-            "RQ-10",
-            CaseStatus::Pass,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            None,
-        ),
-        Err(detail) => terminal(
-            results,
-            "RQ-10",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            Some("gpu-robustness"),
-        ),
-    }
+    });
+    record_status(results, "AABB-04", "validation-boundary", || {
+        harness.validate_invalid_aabb()
+    });
+    record_obs(
+        results,
+        "AABB-05",
+        "SKIP_AABBS excluded the procedural instance and preserved the triangle",
+        || harness.run_skip_aabb_mixed_scene(),
+    );
+    record_obs(
+        results,
+        "COMPACT-01",
+        "prepared compacted BLAS retained the reference intersection",
+        || harness.run_compaction(),
+    );
+    record_status(results, "COMPACT-02", "validation-boundary", || {
+        harness.validate_invalid_compaction()
+    });
+    record_status(results, "RQ-10", "gpu-robustness", || {
+        harness.run_invalid_ray_robustness()
+    });
 }
 
-fn record_rebuild_semantics(
-    results: &mut BTreeMap<&'static str, CaseResult>,
-    harness: &GpuHarness,
-) {
-    let started = Instant::now();
-    match harness.run_tlas_replacement() {
-        Ok(observations) => {
-            let case = results.get_mut("TLAS-05").expect("TLAS-05 is registered");
-            case.status = CaseStatus::Pass;
-            case.duration_ms = started.elapsed().as_millis() as u64;
-            case.detail = "set_blas replacement removed the old geometry and exposed the new BLAS"
-                .to_string();
-            case.observations.insert(
-                "rays".to_string(),
-                Value::Array(observations.iter().map(observation_json).collect()),
-            );
-        }
-        Err(detail) => terminal(
-            results,
-            "TLAS-05",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            Some("gpu-oracle"),
-        ),
-    }
-    let started = Instant::now();
-    match harness.run_synchronized_blas_rebuild() {
-        Ok(observations) => {
-            let case = results.get_mut("BUILD-04").expect("BUILD-04 is registered");
-            case.status = CaseStatus::Pass;
-            case.duration_ms = started.elapsed().as_millis() as u64;
-            case.detail =
-                "BLAS and TLAS synchronized rebuild exposed only the updated geometry".to_string();
-            case.observations.insert(
-                "rays".to_string(),
-                Value::Array(observations.iter().map(observation_json).collect()),
-            );
-        }
-        Err(detail) => terminal(
-            results,
-            "BUILD-04",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            Some("gpu-oracle"),
-        ),
-    }
-    let started = Instant::now();
-    match harness.validate_unsynchronized_blas_rebuild() {
-        Ok(detail) => terminal(
-            results,
-            "BUILD-05",
-            CaseStatus::Pass,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            None,
-        ),
-        Err(detail) => terminal(
-            results,
-            "BUILD-05",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            Some("validation-boundary"),
-        ),
-    }
-    let started = Instant::now();
-    match harness.run_triangle_variant(TriangleVariant::PreferUpdate) {
-        Ok(observation) => {
-            let case = results.get_mut("BUILD-06").expect("BUILD-06 is registered");
-            case.status = CaseStatus::Pass;
-            case.duration_ms = started.elapsed().as_millis() as u64;
-            case.detail = "PreferUpdate produced the same triangle oracle as Build".to_string();
-            case.observations
-                .insert("observation".to_string(), observation_json(&observation));
-        }
-        Err(detail) => terminal(
-            results,
-            "BUILD-06",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            Some("gpu-oracle"),
-        ),
-    }
-    let started = Instant::now();
-    match harness.run_fragment_query() {
-        Ok(words) if words == [1, 0x00_a1_b2, 0, 2.0_f32.to_bits()] => {
-            let case = results.get_mut("RQ-07").expect("RQ-07 is registered");
-            case.status = CaseStatus::Pass;
-            case.duration_ms = started.elapsed().as_millis() as u64;
-            case.detail =
-                "fragment and compute stages returned the same committed hit facts".to_string();
-            case.observations
-                .insert("fragmentWords".to_string(), json!(words));
-        }
-        Ok(words) => terminal(
-            results,
-            "RQ-07",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &format!(
+fn record_rebuild_semantics(results: &mut CaseResults, harness: &GpuHarness) {
+    record_rays(
+        results,
+        "TLAS-05",
+        "set_blas replacement removed the old geometry and exposed the new BLAS",
+        || harness.run_tlas_replacement(),
+    );
+    record_rays(
+        results,
+        "BUILD-04",
+        "BLAS and TLAS synchronized rebuild exposed only the updated geometry",
+        || harness.run_synchronized_blas_rebuild(),
+    );
+    record_status(results, "BUILD-05", "validation-boundary", || {
+        harness.validate_unsynchronized_blas_rebuild()
+    });
+    record_obs(
+        results,
+        "BUILD-06",
+        "PreferUpdate produced the same triangle oracle as Build",
+        || harness.run_triangle_variant(TriangleVariant::PreferUpdate),
+    );
+    record_timed(results, "RQ-07", "gpu-oracle", || {
+        let words = harness.run_fragment_query()?;
+        if words == [1, 0x00_a1_b2, 0, 2.0_f32.to_bits()] {
+            Ok((
+                "fragment and compute stages returned the same committed hit facts".to_string(),
+                json!({"fragmentWords": words}),
+            ))
+        } else {
+            Err(format!(
                 "fragment words {words:?} did not match [1, {}, 0, {}]",
                 0x00_a1_b2,
                 2.0_f32.to_bits()
-            ),
-            Some("gpu-oracle"),
-        ),
-        Err(detail) => terminal(
-            results,
-            "RQ-07",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &detail,
-            Some("gpu-oracle"),
-        ),
-    }
+            ))
+        }
+    });
 }
 
-fn record_candidate_semantics(
-    results: &mut BTreeMap<&'static str, CaseResult>,
-    harness: &GpuHarness,
-) {
+fn record_candidate_semantics(results: &mut CaseResults, harness: &GpuHarness) {
     let started = Instant::now();
     match harness.run_candidate_semantics() {
         Ok(observations) => {
@@ -974,8 +789,6 @@ fn record_candidate_semantics(
                 ("RQ-05", &[(5, 0, 0), (8, 1, 1)]),
             ];
             for (id, expectations) in cases {
-                let case = results.get_mut(id).expect("candidate case is registered");
-                case.duration_ms = started.elapsed().as_millis() as u64;
                 let mismatch = expectations.iter().find_map(|(index, kind, candidates)| {
                     let actual = &observations[*index];
                     (actual.kind != *kind || actual.sbt_record_offset != *candidates).then(|| {
@@ -984,144 +797,87 @@ fn record_candidate_semantics(
                         )
                     })
                 });
-                if let Some(detail) = mismatch {
-                    case.status = CaseStatus::Fail;
-                    case.detail = detail;
-                    case.error_class = Some("gpu-oracle".to_string());
-                } else {
-                    case.status = CaseStatus::Pass;
-                    case.detail = "candidate and ray-flag semantics matched".to_string();
-                }
-                case.observations
-                    .insert("rays".to_string(), evidence.clone());
-            }
-        }
-        Err(detail) => {
-            for id in ["TRI-06", "RQ-02", "RQ-03", "RQ-04", "RQ-05"] {
-                terminal(
+                let (passed, detail) = match mismatch {
+                    Some(detail) => (false, detail),
+                    None => (true, "candidate and ray-flag semantics matched".to_string()),
+                };
+                record_verdict(
                     results,
                     id,
-                    CaseStatus::Fail,
-                    started.elapsed().as_millis() as u64,
+                    passed,
+                    elapsed_ms(started),
                     &detail,
-                    Some("gpu-oracle"),
+                    "gpu-oracle",
+                    ("rays", evidence.clone()),
                 );
             }
         }
+        Err(detail) => fail_all(
+            results,
+            &["TRI-06", "RQ-02", "RQ-03", "RQ-04", "RQ-05"],
+            elapsed_ms(started),
+            &detail,
+            "gpu-oracle",
+        ),
     }
 }
 
-fn record_validation_cases(results: &mut BTreeMap<&'static str, CaseResult>, harness: &GpuHarness) {
+fn record_validation_cases(results: &mut CaseResults, harness: &GpuHarness) {
     let executions: [(&str, ValidationExecution); 2] = [
         ("CREATE-02", GpuHarness::validate_descriptor_mismatch),
         ("CREATE-03", GpuHarness::validate_limit_overflow),
     ];
     for (id, execution) in executions {
-        let started = Instant::now();
-        match execution(harness) {
-            Ok(detail) => terminal(
-                results,
-                id,
-                CaseStatus::Pass,
-                started.elapsed().as_millis() as u64,
-                &detail,
-                None,
-            ),
-            Err(detail) => terminal(
-                results,
-                id,
-                CaseStatus::Fail,
-                started.elapsed().as_millis() as u64,
-                &detail,
-                Some("validation-boundary"),
-            ),
-        }
+        record_status(results, id, "validation-boundary", || execution(harness));
     }
 }
 
-fn record_triangle_variants(
-    results: &mut BTreeMap<&'static str, CaseResult>,
-    harness: &GpuHarness,
-) {
-    let cases = [
-        ("TRI-01", vec![TriangleVariant::NonIndexed]),
+fn record_triangle_variants(results: &mut CaseResults, harness: &GpuHarness) {
+    let cases: [(&str, &[TriangleVariant]); 4] = [
+        ("TRI-01", &[TriangleVariant::NonIndexed]),
         (
             "TRI-02",
-            vec![
+            &[
                 TriangleVariant::Uint16Indexed,
                 TriangleVariant::Uint32Indexed,
             ],
         ),
-        ("TRI-03", vec![TriangleVariant::Prefixed]),
-        ("TRI-05", vec![TriangleVariant::BlasTransform]),
+        ("TRI-03", &[TriangleVariant::Prefixed]),
+        ("TRI-05", &[TriangleVariant::BlasTransform]),
     ];
     for (id, variants) in cases {
-        let started = Instant::now();
-        let mut evidence = Vec::new();
-        let mut failure = None;
-        for variant in variants {
-            match harness.run_triangle_variant(variant) {
-                Ok(observation) => evidence.push((variant, observation)),
-                Err(detail) => {
-                    failure = Some(detail);
-                    break;
-                }
+        record_timed(results, id, "gpu-oracle", || {
+            let mut evidence = Vec::new();
+            for &variant in variants {
+                let observation = harness.run_triangle_variant(variant)?;
+                evidence.push(json!({
+                    "variant": variant.name(),
+                    "observation": observation_json(&observation),
+                }));
             }
-        }
-        if let Some(detail) = failure {
-            terminal(
-                results,
-                id,
-                CaseStatus::Fail,
-                started.elapsed().as_millis() as u64,
-                &detail,
-                Some("gpu-oracle"),
-            );
-        } else {
-            let case = results.get_mut(id).expect("triangle case is registered");
-            case.status = CaseStatus::Pass;
-            case.duration_ms = started.elapsed().as_millis() as u64;
-            case.detail = "triangle variant matched the structured CPU/GPU oracle".to_string();
-            case.observations.insert(
-                "variants".to_string(),
-                Value::Array(
-                    evidence
-                        .iter()
-                        .map(|(variant, observation)| {
-                            json!({
-                                "variant": variant.name(),
-                                "observation": observation_json(observation),
-                            })
-                        })
-                        .collect(),
-                ),
-            );
-        }
+            Ok((
+                "triangle variant matched the structured CPU/GPU oracle".to_string(),
+                json!({"variants": evidence}),
+            ))
+        });
     }
-    let started = Instant::now();
-    match (
-        harness.run_triangle_variant(TriangleVariant::PaddedStride),
-        harness.run_multi_geometry(),
-    ) {
-        (Ok(padded), Ok(multi)) => {
-            let case = results.get_mut("TRI-04").expect("TRI-04 is registered");
-            case.status = CaseStatus::Pass;
-            case.duration_ms = started.elapsed().as_millis() as u64;
-            case.detail = "padded stride and multi-geometry observations matched".to_string();
-            case.observations
-                .insert("paddedStride".to_string(), observation_json(&padded));
-            case.observations
-                .insert("multiGeometry".to_string(), observation_json(&multi));
+    record_timed(results, "TRI-04", "gpu-oracle", || {
+        match (
+            harness.run_triangle_variant(TriangleVariant::PaddedStride),
+            harness.run_multi_geometry(),
+        ) {
+            (Ok(padded), Ok(multi)) => Ok((
+                "padded stride and multi-geometry observations matched".to_string(),
+                json!({
+                    "paddedStride": observation_json(&padded),
+                    "multiGeometry": observation_json(&multi),
+                }),
+            )),
+            (padded, multi) => Err(format!(
+                "padded-stride={padded:?}; multi-geometry={multi:?}"
+            )),
         }
-        (padded, multi) => terminal(
-            results,
-            "TRI-04",
-            CaseStatus::Fail,
-            started.elapsed().as_millis() as u64,
-            &format!("padded-stride={padded:?}; multi-geometry={multi:?}"),
-            Some("gpu-oracle"),
-        ),
-    }
+    });
 }
 
 fn schedule_json(evidence: &[CoreRunEvidence]) -> Value {
@@ -1176,12 +932,7 @@ fn missing_feature(
         })
 }
 
-fn pass_with(
-    results: &mut BTreeMap<&'static str, CaseResult>,
-    id: &'static str,
-    detail: &str,
-    observations: Value,
-) {
+fn pass_with(results: &mut CaseResults, id: &'static str, detail: &str, observations: Value) {
     let case = results.get_mut(id).expect("case id is registered");
     case.status = CaseStatus::Pass;
     case.detail = detail.to_string();
@@ -1195,7 +946,7 @@ fn pass_with(
 }
 
 fn terminal(
-    results: &mut BTreeMap<&'static str, CaseResult>,
+    results: &mut CaseResults,
     id: &'static str,
     status: CaseStatus,
     duration_ms: u64,
@@ -1243,17 +994,17 @@ fn route_verdict(
     ];
     let route_cases: Vec<_> = results
         .iter()
-        .filter(|result| PRODUCT_ROUTE_CASES.contains(&result.id.as_str()))
+        .filter(|entry| PRODUCT_ROUTE_CASES.contains(&entry.id.as_str()))
         .collect();
     if route_cases
         .iter()
-        .any(|result| result.status == CaseStatus::Fail)
+        .any(|entry| entry.status == CaseStatus::Fail)
     {
         RouteVerdict::Failed
     } else if packaged_executable_identity.is_none()
         || route_cases
             .iter()
-            .any(|result| result.status != CaseStatus::Pass)
+            .any(|entry| entry.status != CaseStatus::Pass)
     {
         RouteVerdict::Incomplete
     } else {
@@ -1261,55 +1012,48 @@ fn route_verdict(
     }
 }
 
-fn record_create_drop_stability(results: &mut BTreeMap<&'static str, CaseResult>, iterations: u32) {
-    let started = Instant::now();
-    for iteration in 0..iterations {
-        match pollster::block_on(GpuHarness::create()) {
-            Ok(harness) => drop(harness),
-            Err(error) => {
-                terminal(
-                    results,
-                    "STAB-01",
-                    CaseStatus::Fail,
-                    started.elapsed().as_millis() as u64,
-                    &format!("create/drop iteration {iteration} failed: {error}"),
-                    Some("lifecycle"),
-                );
-                return;
-            }
+fn record_create_drop_stability(results: &mut CaseResults, iterations: u32) {
+    record_timed(results, "STAB-01", "lifecycle", || {
+        let started = Instant::now();
+        for iteration in 0..iterations {
+            pollster::block_on(GpuHarness::create())
+                .map(drop)
+                .map_err(|error| format!("create/drop iteration {iteration} failed: {error}"))?;
+        }
+        Ok((
+            "every native Ray Query device completed create and drop".to_string(),
+            json!({"iterations": iterations, "durationMs": started.elapsed().as_millis()}),
+        ))
+    });
+}
+
+fn read_json_report(path: &Path, label: &str, required: &[(&str, Value)]) -> Result<Value, String> {
+    let bytes = fs::read(path)
+        .map_err(|error| format!("failed to read {label} report {}: {error}", path.display()))?;
+    let report: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("failed to parse {label} report {}: {error}", path.display()))?;
+    for (field, expected) in required {
+        if report.get(*field) != Some(expected) {
+            return Err(format!("{label} report {field} did not equal {expected}"));
         }
     }
-    pass_with(
-        results,
-        "STAB-01",
-        "every native Ray Query device completed create and drop",
-        json!({
-            "iterations": iterations,
-            "durationMs": started.elapsed().as_millis(),
-        }),
-    );
+    Ok(report)
 }
 
 fn import_tauri_report(
-    path: &PathBuf,
+    path: &Path,
     expected_backend: &str,
-    results: &mut BTreeMap<&'static str, CaseResult>,
+    results: &mut CaseResults,
 ) -> Result<String, String> {
-    let report: Value = serde_json::from_slice(
-        &fs::read(path)
-            .map_err(|error| format!("failed to read Tauri report {}: {error}", path.display()))?,
-    )
-    .map_err(|error| format!("failed to parse Tauri report {}: {error}", path.display()))?;
-    let required = [
-        ("schemaVersion", json!(2)),
-        ("verdict", json!("ok")),
-        ("wgpuVersion", json!("30.0.1")),
-    ];
-    for (field, expected) in required {
-        if report.get(field) != Some(&expected) {
-            return Err(format!("Tauri report {field} did not equal {expected}"));
-        }
-    }
+    let report = read_json_report(
+        path,
+        "Tauri",
+        &[
+            ("schemaVersion", json!(2)),
+            ("verdict", json!("ok")),
+            ("wgpuVersion", json!("30.0.1")),
+        ],
+    )?;
     if report
         .pointer("/capabilities/backend")
         .and_then(Value::as_str)
@@ -1351,34 +1095,24 @@ fn import_tauri_report(
 }
 
 fn import_upstream_report(
-    path: &PathBuf,
+    path: &Path,
     expected_source_commit: &str,
-    results: &mut BTreeMap<&'static str, CaseResult>,
+    results: &mut CaseResults,
 ) -> Result<(), String> {
-    let report: Value =
-        serde_json::from_slice(&fs::read(path).map_err(|error| {
-            format!("failed to read upstream report {}: {error}", path.display())
-        })?)
-        .map_err(|error| {
-            format!(
-                "failed to parse upstream report {}: {error}",
-                path.display()
-            )
-        })?;
-    for (field, expected) in [
-        ("schemaVersion", json!(1)),
-        ("wgpuSourceCommit", json!(expected_source_commit)),
-        ("wgpuVersion", json!("30.0.1")),
-        ("wgpuTag", json!("v30.0.1")),
-        (
-            "wgpuTagCommit",
-            json!("40f4a34ebaf56f9a046231f54125ad046239d3f3"),
-        ),
-    ] {
-        if report.get(field) != Some(&expected) {
-            return Err(format!("upstream report {field} did not equal {expected}"));
-        }
-    }
+    let report = read_json_report(
+        path,
+        "upstream",
+        &[
+            ("schemaVersion", json!(1)),
+            ("wgpuSourceCommit", json!(expected_source_commit)),
+            ("wgpuVersion", json!("30.0.1")),
+            ("wgpuTag", json!("v30.0.1")),
+            (
+                "wgpuTagCommit",
+                json!("40f4a34ebaf56f9a046231f54125ad046239d3f3"),
+            ),
+        ],
+    )?;
     let suites = report
         .get("suites")
         .and_then(Value::as_array)
@@ -1404,40 +1138,34 @@ fn import_upstream_report(
                     Some("pass" | "unsupported")
                 )
             });
-        let status = if passed {
-            CaseStatus::Pass
-        } else {
-            CaseStatus::Fail
-        };
-        terminal(
+        record_verdict(
             results,
             id,
-            status,
+            passed,
             0,
             if passed {
                 "pinned wgpu v30 upstream suite retained every named terminal result"
             } else {
                 "pinned wgpu v30 upstream suite failed or was incomplete"
             },
-            (!passed).then_some("upstream-suite"),
+            "upstream-suite",
+            ("cases", Value::Array(cases.clone())),
         );
-        results
-            .get_mut(id)
-            .expect("upstream case is registered")
-            .observations
-            .insert("cases".to_string(), Value::Array(cases.clone()));
     }
     Ok(())
 }
 
 fn api_verdict(results: &[CaseResult]) -> ApiConformanceVerdict {
-    let api_cases = results.iter().filter(|result| {
-        !matches!(
-            result.profile,
-            CaseProfile::Performance | CaseProfile::Stability
-        )
-    });
-    let statuses: Vec<_> = api_cases.map(|result| result.status).collect();
+    let statuses: Vec<_> = results
+        .iter()
+        .filter(|entry| {
+            !matches!(
+                entry.profile,
+                CaseProfile::Performance | CaseProfile::Stability
+            )
+        })
+        .map(|entry| entry.status)
+        .collect();
     if statuses.contains(&CaseStatus::Fail) {
         ApiConformanceVerdict::Failed
     } else if statuses.contains(&CaseStatus::NotRun) {
@@ -1450,8 +1178,8 @@ fn api_verdict(results: &[CaseResult]) -> ApiConformanceVerdict {
 fn performance_verdict(results: &[CaseResult]) -> PerformanceVerdict {
     let statuses: Vec<_> = results
         .iter()
-        .filter(|result| result.profile == CaseProfile::Performance)
-        .map(|result| result.status)
+        .filter(|entry| entry.profile == CaseProfile::Performance)
+        .map(|entry| entry.status)
         .collect();
     if statuses.contains(&CaseStatus::Fail) {
         PerformanceVerdict::Failed
@@ -1471,9 +1199,9 @@ fn write_jsonl(path: PathBuf, results: &[CaseResult]) -> Result<(), String> {
     let mut writer = BufWriter::new(
         File::create(path).map_err(|error| format!("failed to create cases.jsonl: {error}"))?,
     );
-    for result in results {
-        serde_json::to_writer(&mut writer, result)
-            .map_err(|error| format!("failed to serialize case {}: {error}", result.id))?;
+    for entry in results {
+        serde_json::to_writer(&mut writer, entry)
+            .map_err(|error| format!("failed to serialize case {}: {error}", entry.id))?;
         writer.write_all(b"\n").map_err(io_error)?;
     }
     writer.flush().map_err(io_error)

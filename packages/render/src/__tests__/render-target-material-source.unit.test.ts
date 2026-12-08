@@ -4,6 +4,7 @@ import type { MaterialSnapshot } from '../render-system-extract';
 import type { RenderTargetDescriptor } from '../targets/contracts';
 import {
   createRenderTargetMaterialSource,
+  renderTargetMaterialSourceIdentity,
   validateRenderTargetMaterialSource,
 } from '../targets/material-source';
 import { createRenderTargetOwner } from '../targets/owner';
@@ -111,5 +112,105 @@ describe('RenderTarget material source', () => {
       textureView: physicalView,
     }));
     expect(resolved?.textureView).toBe(physicalView);
+  });
+
+  it('sources the depth of a single-sample 2D target with a depth attachment', () => {
+    const owner = crypto.randomUUID();
+    const options = { aspect: 'depth', dimension: '2d', mipLevel: 0, generation: 4 } as const;
+    const token = (id: number) =>
+      ({ kind: 'render-texture-source', owner, id, source: 'target' }) as const;
+    const logical = target();
+    const depth = { ...descriptor, depth: 'depth32float' } as const;
+    const source = createRenderTargetMaterialSource(logical, depth, {
+      ...options,
+      source: token(1),
+    });
+    expect(source.ok && source.value.aspect).toBe('depth');
+    const color = createRenderTargetMaterialSource(logical, depth, {
+      ...options,
+      aspect: 'color',
+      source: token(2),
+    });
+    // Two views of one target never share a bind group.
+    expect(renderTargetMaterialSourceIdentity(token(1))).not.toBe(
+      color.ok ? renderTargetMaterialSourceIdentity(token(2)) : undefined,
+    );
+    for (const rejected of [descriptor, { ...depth, shape: 'cube' }] as const) {
+      const result = createRenderTargetMaterialSource(logical, rejected, {
+        ...options,
+        dimension: rejected.shape,
+        source: token(3),
+      });
+      expect(result.ok).toBe(false);
+    }
+    // A multisampled depth is sampled through a resolve its target declares.
+    const multisampled = { ...depth, sampleCount: 4 } as const;
+    expect(
+      createRenderTargetMaterialSource(logical, multisampled, { ...options, source: token(4) }).ok,
+    ).toBe(false);
+    expect(
+      createRenderTargetMaterialSource(
+        logical,
+        { ...multisampled, sampledDepth: true },
+        { ...options, source: token(5) },
+      ).ok,
+    ).toBe(true);
+  });
+
+  it('binds a whole 2D chain as a view distinct from its level-0 source', () => {
+    const owner = crypto.randomUUID();
+    const token = (id: number) =>
+      ({ kind: 'render-texture-source', owner, id, source: 'target' }) as const;
+    const logical = target();
+    const options = { aspect: 'color', dimension: '2d', mipLevel: 0, generation: 4 } as const;
+    const single = createRenderTargetMaterialSource(logical, descriptor, {
+      ...options,
+      source: token(1),
+    });
+    const chain = createRenderTargetMaterialSource(logical, descriptor, {
+      ...options,
+      mipLevels: 'chain',
+      source: token(2),
+    });
+    expect(single.ok && chain.ok).toBe(true);
+    if (!single.ok || !chain.ok) return;
+    expect(single.value.view.mipChain).toBe(false);
+    expect(chain.value.view.mipChain).toBe(true);
+    expect(renderTargetMaterialSourceIdentity(chain.value.source)).not.toBe(
+      renderTargetMaterialSourceIdentity(single.value.source),
+    );
+  });
+
+  it('rejects a chain that does not start at level 0 of a 2D target', () => {
+    const source = {
+      kind: 'render-texture-source',
+      owner: crypto.randomUUID(),
+      id: 1,
+      source: 'target',
+    } as const;
+    const offset = createRenderTargetMaterialSource(target(), descriptor, {
+      source,
+      aspect: 'color',
+      dimension: '2d',
+      mipLevel: 1,
+      mipLevels: 'chain',
+      generation: 4,
+    });
+    const cube = createRenderTargetMaterialSource(
+      target(),
+      { ...descriptor, shape: 'cube', height: 32 },
+      {
+        source,
+        aspect: 'color',
+        dimension: 'cube',
+        mipLevel: 0,
+        mipLevels: 'chain',
+        generation: 4,
+      },
+    );
+    for (const result of [offset, cube]) {
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error.code).toBe('render-target-descriptor-invalid');
+    }
   });
 });

@@ -88,6 +88,7 @@ pub struct RenderTargetConfig {
 #[derive(Debug, Default, Clone)]
 pub struct TextureBindings {
     views: HashMap<TextureId, TextureView>,
+    backdrop_is_empty: bool,
 }
 
 impl TextureBindings {
@@ -95,6 +96,22 @@ impl TextureBindings {
     #[inline]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Mark [`crate::FRAME_BACKDROP_TEXTURE`] as an all-transparent `(0, 0, 0, 0)` fallback.
+    ///
+    /// When `true`, the scheduler skips redundant backdrop draws and zero-preserving backdrop
+    /// filter passes whose capture region has no intersecting prior UI content, while preserving
+    /// full backdrop filtering for overlapping UI layers and non-zero-preserving filters.
+    #[inline]
+    pub fn set_backdrop_empty(&mut self, empty: bool) {
+        self.backdrop_is_empty = empty;
+    }
+
+    /// Return whether [`crate::FRAME_BACKDROP_TEXTURE`] is known to be all-transparent.
+    #[inline]
+    pub fn is_backdrop_empty(&self) -> bool {
+        self.backdrop_is_empty
     }
 
     /// Insert or replace a texture binding.
@@ -152,11 +169,18 @@ pub struct Renderer {
     schedule_storage: ScheduleStorage,
     scratch_buffers: ScratchBuffers,
     layers_config: LayersConfig,
+    image_atlas_config: AtlasConfig,
     #[cfg(feature = "text")]
     atlas_clear_scratch: Vec<u8>,
 }
 
 impl Renderer {
+    /// Creates another recording context for this renderer. Callers that use the shared
+    /// glyph and image atlases must coordinate their allocation through one context.
+    pub fn create_recording_resources(&self) -> Resources {
+        Resources::new(self.image_atlas_config)
+    }
+
     /// Creates a new renderer and its persistent resources.
     pub fn new(device: &Device, render_target_config: &RenderTargetConfig) -> (Self, Resources) {
         Self::new_with(device, render_target_config, RenderSettings::default())
@@ -187,6 +211,7 @@ impl Renderer {
         let layer_config = settings.memory_settings.layers_config;
 
         let renderer = Self {
+            image_atlas_config: settings.memory_settings.image_atlas_config,
             programs: Programs::new(
                 device,
                 &resources.image_cache,
@@ -318,6 +343,19 @@ impl Renderer {
         result
     }
 
+    /// Return the number of GPU filter operations scheduled during the most recent render call.
+    #[inline]
+    pub fn last_scheduled_filter_op_count(&self) -> usize {
+        self.schedule_storage.buffers.filter_ops.len()
+    }
+
+    /// Return the number of GPU buffer allocations performed by the per-frame instance arena
+    /// during the most recent render call (steady-state frames should be `0`).
+    #[inline]
+    pub fn last_instance_arena_alloc_count(&self) -> usize {
+        self.programs.instance_arena.frame_allocs
+    }
+
     /// Render a `scene` directly into an atlas layer.
     ///
     /// This renders the scene's content into the specified atlas layer, which can then
@@ -440,7 +478,7 @@ impl Renderer {
         let current_allocations = self.current_allocations();
         let paint_resolver =
             PaintResolver::new(encoded_paints, &self.paint_idxs).with_image_cache(image_cache);
-        let schedule = Schedule::try_new(
+        let schedule = Schedule::try_new_with_backdrop_empty(
             &mut self.schedule_storage,
             scene,
             root_output_target,
@@ -449,6 +487,7 @@ impl Renderer {
             texture_size,
             current_allocations,
             self.layers_config.max_textures,
+            texture_bindings.is_backdrop_empty(),
         )?;
         self.programs
             .prepare_intermediate_textures(device, &schedule);
@@ -477,6 +516,7 @@ impl Renderer {
         self.programs
             .strips_arena
             .begin_frame(device, (strip_count * size_of::<GpuStrip>()) as u64);
+        self.programs.instance_arena.begin_frame(device);
 
         let mut ctx = RendererContext {
             programs: &mut self.programs,
@@ -942,6 +982,8 @@ struct Programs {
     resources: GpuResources,
     /// Arena holding all [`GpuStrip`] data.
     strips_arena: StripBufferArena,
+    /// Reusable per-frame vertex arena for Blend / Clear / Copy / Filter instance data.
+    instance_arena: InstanceBufferArena,
     /// Dimensions of the rendering target
     render_size: RenderSize,
     /// Scratch buffer for staging encoded paints texture data.
@@ -990,6 +1032,114 @@ impl StripBufferArena {
         let offset = self.cursor.next_multiple_of(COPY_BUFFER_ALIGNMENT);
         self.cursor = offset + len;
         offset
+    }
+}
+
+/// Reusable per-frame vertex arena for Blend / Clear / Copy / Filter instance buffers.
+///
+/// Replaces per-pass `device.create_buffer_init(...)` allocations (which become expensive DX12
+/// `CreateCommittedResource` / Metal buffer allocations when scenes contain many filter/clear
+/// passes) with sub-allocated slices uploaded via `queue.write_buffer_with(...)`.
+#[derive(Debug)]
+struct InstanceBufferArena {
+    slabs: Vec<(Buffer, u64)>,
+    active: usize,
+    cursor: u64,
+    total_used: u64,
+    frame_allocs: usize,
+}
+
+const INITIAL_INSTANCE_ARENA_CAPACITY: u64 = 16 * 1024;
+const INSTANCE_ARENA_ALIGNMENT: u64 = 16;
+
+fn create_instance_arena_buffer(device: &Device, size: u64) -> Buffer {
+    device.create_buffer(&BufferDescriptor {
+        label: Some("Instances Arena"),
+        size,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+impl InstanceBufferArena {
+    fn new() -> Self {
+        Self {
+            slabs: Vec::new(),
+            active: 0,
+            cursor: 0,
+            total_used: 0,
+            frame_allocs: 0,
+        }
+    }
+
+    fn begin_frame(&mut self, device: &Device) {
+        self.frame_allocs = 0;
+        if self.slabs.len() > 1 {
+            let max_buf = device.limits().max_buffer_size;
+            let coalesced = self
+                .total_used
+                .next_power_of_two()
+                .max(INITIAL_INSTANCE_ARENA_CAPACITY)
+                .min(max_buf);
+            self.slabs.clear();
+            self.slabs
+                .push((create_instance_arena_buffer(device, coalesced), coalesced));
+            self.frame_allocs += 1;
+        }
+        self.active = 0;
+        self.cursor = 0;
+        self.total_used = 0;
+    }
+
+    fn upload(&mut self, device: &Device, queue: &Queue, bytes: &[u8]) -> (usize, Range<u64>) {
+        debug_assert!(!bytes.is_empty());
+        let raw_len = bytes.len() as u64;
+        let padded_len = raw_len.next_multiple_of(COPY_BUFFER_ALIGNMENT);
+        let mut offset = self.cursor.next_multiple_of(INSTANCE_ARENA_ALIGNMENT);
+
+        if self.slabs.is_empty() || offset + padded_len > self.slabs[self.active].1 {
+            let mut found = None;
+            for idx in (self.active + 1)..self.slabs.len() {
+                if padded_len <= self.slabs[idx].1 {
+                    found = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = found {
+                self.active = idx;
+            } else {
+                let prev_cap = self.slabs.last().map_or(0, |(_, cap)| *cap);
+                let max_buf = device.limits().max_buffer_size;
+                let new_cap = padded_len
+                    .max(prev_cap.saturating_mul(2))
+                    .max(INITIAL_INSTANCE_ARENA_CAPACITY)
+                    .min(max_buf);
+                self.slabs
+                    .push((create_instance_arena_buffer(device, new_cap), new_cap));
+                self.frame_allocs += 1;
+                self.active = self.slabs.len() - 1;
+            }
+            offset = 0;
+        }
+
+        let buf = &self.slabs[self.active].0;
+        let size = NonZeroU64::new(padded_len).expect("instance payload is non-empty");
+        let mut view = queue
+            .write_buffer_with(buf, offset, size)
+            .expect("instance arena capacity handled before upload");
+        view.slice(..bytes.len()).copy_from_slice(bytes);
+        if padded_len > raw_len {
+            view.slice(bytes.len()..).fill(0);
+        }
+
+        self.cursor = offset + padded_len;
+        self.total_used += padded_len;
+        (self.active, offset..offset + raw_len)
+    }
+
+    #[inline]
+    fn slice(&self, slab_idx: usize, range: Range<u64>) -> wgpu::BufferSlice<'_> {
+        self.slabs[slab_idx].0.slice(range)
     }
 }
 
@@ -1752,6 +1902,7 @@ impl Programs {
             copy_pipeline,
             resources,
             strips_arena: StripBufferArena::new(device),
+            instance_arena: InstanceBufferArena::new(),
             encoded_paints_data,
             filter_data,
             render_size: RenderSize {
@@ -2892,13 +3043,14 @@ impl RendererContext<'_> {
         }
 
         let instance_count = u32::try_from(self.scratch_buffers.blend_instances.len()).unwrap();
-        let instance_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Blend Instances Buffer"),
-                contents: bytemuck::cast_slice(&self.scratch_buffers.blend_instances),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+        if instance_count == 0 {
+            return;
+        }
+        let (slab_idx, instance_range) = self.programs.instance_arena.upload(
+            self.device,
+            self.queue,
+            bytemuck::cast_slice(&self.scratch_buffers.blend_instances),
+        );
 
         {
             let mut render_pass = self.encoder.begin_render_pass(&RenderPassDescriptor {
@@ -2919,7 +3071,10 @@ impl RendererContext<'_> {
             });
             render_pass.set_pipeline(&self.programs.blend_pipeline);
             render_pass.set_bind_group(0, &*blend_layer_bind_group, &[]);
-            render_pass.set_vertex_buffer(0, instance_buffer.slice(..));
+            render_pass.set_vertex_buffer(
+                0,
+                self.programs.instance_arena.slice(slab_idx, instance_range),
+            );
             render_pass.draw(0..4, 0..instance_count);
         }
 
@@ -2933,7 +3088,9 @@ impl RendererContext<'_> {
         );
         encode_copy_pass(
             self.device,
+            self.queue,
             self.encoder,
+            &mut self.programs.instance_arena,
             &self.programs.copy_pipeline,
             &self.scratch_buffers.copy_instances,
             &self.programs.resources.scratch_copy_bind_group,
@@ -2982,7 +3139,9 @@ impl RendererContext<'_> {
         if let Some(copy_pass) = plan.copy_pass() {
             encode_copy_pass(
                 self.device,
+                self.queue,
                 self.encoder,
+                &mut self.programs.instance_arena,
                 &self.programs.copy_pipeline,
                 copy_pass,
                 &filter_pair_bind_groups.copy_source,
@@ -2996,7 +3155,9 @@ impl RendererContext<'_> {
             let output = bindings.output(step_index);
             encode_filter_pass(
                 self.device,
+                self.queue,
                 self.encoder,
+                &mut self.programs.instance_arena,
                 resources,
                 &self.programs.filter_pipeline,
                 instances,
@@ -3060,13 +3221,11 @@ impl RendererContext<'_> {
             return;
         }
 
-        let clear_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Clear Buffer"),
-                contents: bytemuck::cast_slice(&self.scratch_buffers.clear_instances),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+        let (slab_idx, clear_range) = self.programs.instance_arena.upload(
+            self.device,
+            self.queue,
+            bytemuck::cast_slice(&self.scratch_buffers.clear_instances),
+        );
         let mut render_pass = self.encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("Clear Rects"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -3084,7 +3243,10 @@ impl RendererContext<'_> {
             multiview_mask: None,
         });
         render_pass.set_pipeline(pipeline);
-        render_pass.set_vertex_buffer(0, clear_buffer.slice(..));
+        render_pass.set_vertex_buffer(
+            0,
+            self.programs.instance_arena.slice(slab_idx, clear_range),
+        );
         render_pass.draw(
             0..4,
             0..u32::try_from(self.scratch_buffers.clear_instances.len()).unwrap(),
@@ -3164,18 +3326,20 @@ impl Backend for RendererContext<'_> {
 
 fn encode_copy_pass(
     device: &Device,
+    queue: &Queue,
     encoder: &mut CommandEncoder,
+    instance_arena: &mut InstanceBufferArena,
     copy_pipeline: &RenderPipeline,
     instances: &[GpuCopyInstance],
     source_bind_group: &BindGroup,
     output_view: &TextureView,
     label: &'static str,
 ) {
-    let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents: bytemuck::cast_slice(instances),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
+    if instances.is_empty() {
+        return;
+    }
+    let (slab_idx, instance_range) =
+        instance_arena.upload(device, queue, bytemuck::cast_slice(instances));
     let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -3194,13 +3358,15 @@ fn encode_copy_pass(
     });
     render_pass.set_pipeline(copy_pipeline);
     render_pass.set_bind_group(0, source_bind_group, &[]);
-    render_pass.set_vertex_buffer(0, instance_buffer.slice(..));
+    render_pass.set_vertex_buffer(0, instance_arena.slice(slab_idx, instance_range));
     render_pass.draw(0..4, 0..u32::try_from(instances.len()).unwrap());
 }
 
 fn encode_filter_pass(
     device: &Device,
+    queue: &Queue,
     encoder: &mut CommandEncoder,
+    instance_arena: &mut InstanceBufferArena,
     resources: &GpuResources,
     filter_pipeline: &RenderPipeline,
     instances: &[FilterInstanceData],
@@ -3208,13 +3374,13 @@ fn encode_filter_pass(
     original_texture_bind_group: &BindGroup,
     output: LayerTextureId,
 ) {
+    if instances.is_empty() {
+        return;
+    }
     let output_view = resources.layer_view(output);
     let instance_count = u32::try_from(instances.len()).unwrap();
-    let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Filter Instances Buffer"),
-        contents: bytemuck::cast_slice(instances),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
+    let (slab_idx, instance_range) =
+        instance_arena.upload(device, queue, bytemuck::cast_slice(instances));
 
     let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some("Apply Filter Pass"),
@@ -3236,7 +3402,7 @@ fn encode_filter_pass(
     render_pass.set_bind_group(0, &resources.filter_base_bind_group, &[]);
     render_pass.set_bind_group(1, input_bind_group, &[]);
     render_pass.set_bind_group(2, original_texture_bind_group, &[]);
-    render_pass.set_vertex_buffer(0, instance_buffer.slice(..));
+    render_pass.set_vertex_buffer(0, instance_arena.slice(slab_idx, instance_range));
     render_pass.draw(0..4, 0..instance_count);
 }
 
@@ -3428,5 +3594,438 @@ fn clear_color(color: AlphaColor<Srgb>) -> wgpu::Color {
         g: f64::from(g),
         b: f64::from(b),
         a: f64::from(a),
+    }
+}
+
+#[cfg(all(test, feature = "std", feature = "wgpu_default", not(target_arch = "wasm32")))]
+mod wgpu_backdrop_tests {
+    extern crate std;
+    use super::*;
+    use crate::schedule::BackdropOverlapMode;
+    use alloc::vec;
+    use vello_common::filter_effects::{EdgeMode, Filter, FilterPrimitive};
+    use vello_common::kurbo::{Rect, RoundedRect, Shape};
+    use vello_common::peniko::BlendMode;
+    use vello_common::peniko::color::{AlphaColor, Srgb};
+
+    fn create_test_device() -> Option<(Device, Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }
+
+    fn build_hud_bar_scene(width: u16, height: u16) -> Scene {
+        let mut scene = Scene::new(width, height);
+        let blur = Filter::from_primitive(FilterPrimitive::GaussianBlur {
+            std_deviation: 6.666666,
+            edge_mode: EdgeMode::Duplicate,
+        });
+        // Exact 14 .hud-bar slots shifted into a 480x120 viewport (x_off=808, y_off=604):
+        // 2 weapon slots (.wpn: 91x36 .cell + 15x15 <kbd>) + 5 quick slots (.qs: 36x36 .cell + 15x15 <kbd>)
+        let slots: [(f64, f64, f64, f64); 14] = [
+            // Slot 1 (wpn 1): <kbd> + .cell
+            (80.0, 72.0, 95.0, 87.0),
+            (40.0, 32.0, 131.0, 68.0),
+            // Slot 2 (wpn 2): <kbd> + .cell
+            (176.0, 72.0, 191.0, 87.0),
+            (136.0, 32.0, 227.0, 68.0),
+            // Slot 3..7 (5 quick slots): <kbd> + .cell
+            (250.0, 72.0, 265.0, 87.0),
+            (239.0, 32.0, 275.0, 68.0),
+            (292.0, 72.0, 307.0, 87.0),
+            (281.0, 32.0, 317.0, 68.0),
+            (334.0, 72.0, 349.0, 87.0),
+            (323.0, 32.0, 359.0, 68.0),
+            (376.0, 72.0, 391.0, 87.0),
+            (365.0, 32.0, 401.0, 68.0),
+            (418.0, 72.0, 433.0, 87.0),
+            (407.0, 32.0, 443.0, 68.0),
+        ];
+        for (i, &(x0, y0, x1, y1)) in slots.iter().enumerate() {
+            let rrect = RoundedRect::new(x0, y0, x1, y1, 4.0);
+            let clip = rrect.to_path(0.1);
+            scene.push_clip_path(&clip);
+            scene.push_backdrop_layer(&clip, BlendMode::default(), 1.0, None, blur.clone());
+            // Authentic ui.css .hud-bar .cell / kbd styling: rgba(8,8,8,0.4) + subtle border
+            let bg = if i == 1 {
+                // Selected weapon slot accent tint
+                AlphaColor::<Srgb>::from_rgba8(62, 34, 18, 128)
+            } else {
+                AlphaColor::<Srgb>::from_rgba8(8, 8, 8, 102)
+            };
+            scene.set_paint(bg);
+            scene.fill_rect(&Rect::new(x0, y0, x1, y1));
+            scene.set_paint(AlphaColor::<Srgb>::from_rgba8(180, 180, 180, 48));
+            scene.stroke_path(&clip);
+            scene.pop_layer();
+            scene.pop_clip();
+        }
+        scene.prepend_backdrop_image(crate::FRAME_BACKDROP_TEXTURE);
+        scene
+    }
+
+    fn make_high_contrast_backdrop(
+        device: &Device,
+        queue: &Queue,
+        width: u32,
+        height: u32,
+    ) -> TextureView {
+        // Realistic high-contrast diagonal sky/sun/building/neon backdrop to stress blur halos.
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                let stripe = ((x / 32) + (y / 24)) % 2 == 0;
+                let r = if stripe {
+                    (220u32.saturating_sub(y / 2)) as u8
+                } else {
+                    (40 + (x * 160 / width)) as u8
+                };
+                let g = if (x % 64) < 8 {
+                    240
+                } else {
+                    (70 + (y * 120 / height)) as u8
+                };
+                let b = if stripe { 190 } else { 95 };
+                rgba[idx] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Test Backdrop"),
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        tex.create_view(&TextureViewDescriptor::default())
+    }
+
+    fn render_with_mode(
+        device: &Device,
+        queue: &Queue,
+        scene: &Scene,
+        backdrop_view: &TextureView,
+        width: u16,
+        height: u16,
+        mode: BackdropOverlapMode,
+    ) -> (Vec<u8>, usize, usize) {
+        let render_size = RenderSize { width, height };
+        let cfg = RenderTargetConfig {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width,
+            height,
+        };
+        let (mut renderer, resources) = Renderer::new(device, &cfg);
+        let depth_view = Renderer::create_depth_texture_view(device, &render_size);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Test UI Target"),
+            size: Extent3d {
+                width: u32::from(width),
+                height: u32::from(height),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&TextureViewDescriptor::default());
+        let mut bindings = TextureBindings::new();
+        bindings.insert(crate::FRAME_BACKDROP_TEXTURE, backdrop_view.clone());
+
+        // Run 2 consecutive frames to verify steady-state 0 arena allocations on frame 2.
+        let mut frame1_allocs = 0;
+        let mut frame2_allocs = 0;
+        for f in 0..2 {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Test Encoder"),
+            });
+            renderer.programs.depth_cleared_this_frame = false;
+            renderer
+                .prepare_gpu_encoded_paints(
+                    &scene.encoded_paints,
+                    &resources.image_cache,
+                    &bindings,
+                    target_view.texture(),
+                )
+                .unwrap();
+            let req_size = renderer
+                .layers_config
+                .required_intermediate_texture_size(&scene.recorder)
+                .unwrap();
+            let tex_size = renderer.programs.resources.texture_size.max(req_size);
+            let cur_allocs = renderer.current_allocations();
+            let paint_resolver = PaintResolver::new(&scene.encoded_paints, &renderer.paint_idxs)
+                .with_image_cache(&resources.image_cache);
+            let schedule = Schedule::try_new_with_options(
+                &mut renderer.schedule_storage,
+                scene,
+                RootTarget::UserSurface,
+                true,
+                paint_resolver,
+                tex_size,
+                cur_allocs,
+                renderer.layers_config.max_textures,
+                false,
+                mode,
+            )
+            .unwrap();
+            renderer
+                .programs
+                .prepare_intermediate_textures(device, &schedule);
+            renderer.programs.prepare(
+                device,
+                queue,
+                &mut renderer.gradient_cache,
+                &renderer.encoded_paints,
+                &mut scene.strip_storage.borrow_mut().alphas,
+                &render_size,
+                &renderer.paint_idxs,
+                &renderer.schedule_storage.filter_context,
+            );
+            let strip_count = renderer
+                .schedule_storage
+                .buffers
+                .draw_buffers
+                .opaque
+                .strips()
+                .len()
+                + renderer.schedule_storage.buffers.draw_buffers.strips.len();
+            renderer
+                .programs
+                .strips_arena
+                .begin_frame(device, (strip_count * size_of::<GpuStrip>()) as u64);
+            renderer.programs.instance_arena.begin_frame(device);
+            let mut ctx = RendererContext {
+                programs: &mut renderer.programs,
+                device,
+                queue,
+                encoder: &mut encoder,
+                view: &target_view,
+                depth_view: Some(&depth_view),
+                texture_bindings: &bindings,
+                external_texture_bind_groups: HashMap::new(),
+                scratch_buffers: &mut renderer.scratch_buffers,
+                root_load_op: wgpu::LoadOp::Load,
+            };
+            ctx.init_root_clear(
+                TargetInit::Clear(ClearSettings::Viewport {
+                    color: AlphaColor::TRANSPARENT,
+                }),
+                RootTarget::UserSurface,
+            );
+            crate::schedule::execute(
+                &mut ctx,
+                &mut renderer.schedule_storage,
+                schedule,
+                RootTarget::UserSurface,
+            )
+            .unwrap();
+            queue.submit(core::iter::once(encoder.finish()));
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            if f == 0 {
+                frame1_allocs = renderer.last_instance_arena_alloc_count();
+            } else {
+                frame2_allocs = renderer.last_instance_arena_alloc_count();
+            }
+        }
+
+        // Read back rendered RGBA pixels
+        let w = u32::from(width);
+        let h = u32::from(height);
+        let padded_row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = device.create_buffer(&BufferDescriptor {
+            label: Some("Readback"),
+            size: u64::from(padded_row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(core::iter::once(encoder.finish()));
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let mapped = slice.get_mapped_range().unwrap();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            let src = y * padded_row as usize;
+            let dst = y * (w as usize) * 4;
+            out[dst..dst + (w as usize) * 4].copy_from_slice(&mapped[src..src + (w as usize) * 4]);
+        }
+        drop(mapped);
+        staging.unmap();
+        (out, frame1_allocs, frame2_allocs)
+    }
+
+    #[test]
+    fn instance_arena_steady_state_zero_allocs_and_hud_bar_strict_vs_visible_audit() {
+        let Some((device, queue)) = create_test_device() else {
+            return;
+        };
+        let (w, h) = (480u16, 120u16);
+        let scene = build_hud_bar_scene(w, h);
+        let backdrop = make_high_contrast_backdrop(&device, &queue, u32::from(w), u32::from(h));
+
+        let (px_strict, f1_s, f2_s) = render_with_mode(
+            &device,
+            &queue,
+            &scene,
+            &backdrop,
+            w,
+            h,
+            BackdropOverlapMode::StrictPixmapBbox,
+        );
+        let (px_visible, f1_v, f2_v) = render_with_mode(
+            &device,
+            &queue,
+            &scene,
+            &backdrop,
+            w,
+            h,
+            BackdropOverlapMode::VisibleChildBbox,
+        );
+
+        assert!(f1_s >= 1 && f1_v >= 1, "first frame must allocate arena slab");
+        assert_eq!(f2_s, 0, "steady-state frame 2 must perform 0 arena buffer allocs (strict)");
+        assert_eq!(f2_v, 0, "steady-state frame 2 must perform 0 arena buffer allocs (visible)");
+
+        let n_px = usize::from(w) * usize::from(h);
+        let mut max_d = 0u8;
+        let mut sum_d = 0u64;
+        let mut exact = 0usize;
+        let mut gt1 = 0usize;
+        let mut gt4 = 0usize;
+        let mut gt10 = 0usize;
+        for i in 0..n_px {
+            let o = i * 4;
+            let dr = px_strict[o].abs_diff(px_visible[o]);
+            let dg = px_strict[o + 1].abs_diff(px_visible[o + 1]);
+            let db = px_strict[o + 2].abs_diff(px_visible[o + 2]);
+            let m = dr.max(dg).max(db);
+            max_d = max_d.max(m);
+            sum_d += u64::from(dr) + u64::from(dg) + u64::from(db);
+            if m == 0 {
+                exact += 1;
+            }
+            if m > 1 {
+                gt1 += 1;
+            }
+            if m > 4 {
+                gt4 += 1;
+            }
+            if m > 10 {
+                gt10 += 1;
+            }
+        }
+        let mae = (sum_d as f64) / ((n_px * 3) as f64);
+        std::eprintln!(
+            "[HUD_BAR_DIFF] pixels={} max_ch_diff={} mae_rgb={:.4} exact={:.3}% gt1={:.3}% gt4={:.3}% gt10={:.3}%",
+            n_px,
+            max_d,
+            mae,
+            100.0 * (exact as f64) / (n_px as f64),
+            100.0 * (gt1 as f64) / (n_px as f64),
+            100.0 * (gt4 as f64) / (n_px as f64),
+            100.0 * (gt10 as f64) / (n_px as f64),
+        );
+        // Optional magnified PNG dump when VELLO_DUMP_HUD_DIFF_PNG is set for visual inspection.
+        if let Ok(out_path) = std::env::var("VELLO_DUMP_HUD_DIFF_PNG") {
+            let scale = 2usize;
+            let gap = 6usize;
+            let sw = usize::from(w) * scale;
+            let sh = usize::from(h) * scale;
+            let total_h = sh * 3 + gap * 2;
+            let mut buf = vec![36u8; sw * total_h * 4];
+            let mut blit = |y_off: usize, src: &[u8], diff_base: Option<&[u8]>| {
+                for y in 0..usize::from(h) {
+                    for x in 0..usize::from(w) {
+                        let o = (y * usize::from(w) + x) * 4;
+                        let px = if let Some(base) = diff_base {
+                            [
+                                base[o].abs_diff(src[o]).saturating_mul(10),
+                                base[o + 1].abs_diff(src[o + 1]).saturating_mul(10),
+                                base[o + 2].abs_diff(src[o + 2]).saturating_mul(10),
+                                255,
+                            ]
+                        } else {
+                            [src[o], src[o + 1], src[o + 2], 255]
+                        };
+                        for dy in 0..scale {
+                            for dx in 0..scale {
+                                let dst = ((y_off + y * scale + dy) * sw + (x * scale + dx)) * 4;
+                                buf[dst..dst + 4].copy_from_slice(&px);
+                            }
+                        }
+                    }
+                }
+            };
+            blit(0, &px_strict, None);
+            blit(sh + gap, &px_visible, None);
+            blit((sh + gap) * 2, &px_visible, Some(&px_strict));
+            let file = std::fs::File::create(&out_path).unwrap();
+            let mut enc = png::Encoder::new(file, sw as u32, total_h as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&buf).unwrap();
+        }
     }
 }

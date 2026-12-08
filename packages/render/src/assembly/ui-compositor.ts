@@ -20,6 +20,7 @@ import type {
   SurfaceUiFailureCode,
   SurfaceUiOutcome,
 } from '../world/surface-ui';
+import { bglTex, bgView, createFullscreenRenderPipeline, getOrInit, STAGE_F } from './bgl-helpers';
 import { createGpuUiRaster, type UiRetire } from './gpu-ui-raster';
 
 const SOURCE = `
@@ -42,11 +43,6 @@ fn pixel(input: Vertex) -> vec4f {
   let encoded = select(1.055 * pow(p3, vec3f(1.0 / 2.4)) - 0.055, 12.92 * p3, p3 <= vec3f(0.0031308));
   return vec4f(encoded * premultiplied.a, premultiplied.a);
 }`;
-
-function value<T>(result: { ok: true; value: T } | { ok: false; error: unknown }): T {
-  if (!result.ok) throw result.error;
-  return result.value;
-}
 
 function failureDetail(cause: unknown): string {
   if (cause instanceof RendererContractFailureError) return cause.detail.cause;
@@ -94,12 +90,8 @@ export async function createUiCompositor(options: {
     const owner = device;
     texture = undefined;
     binding = undefined;
-    if (retired !== undefined && raster === undefined) {
-      const release = () => {
-        value(owner.destroyTexture(retired));
-      };
-      options.retire(owner, release);
-    }
+    if (retired !== undefined && raster === undefined)
+      options.retire(owner, () => owner.destroyTexture(retired).unwrap());
   }
 
   function retireOutput(): void {
@@ -107,7 +99,7 @@ export async function createUiCompositor(options: {
     const owner = device;
     output = undefined;
     if (retired !== undefined)
-      options.retire(owner, () => value(owner.destroyTexture(retired.texture)));
+      options.retire(owner, () => owner.destroyTexture(retired.texture).unwrap());
   }
 
   function resize(nextWidth: number, nextHeight: number): void {
@@ -191,25 +183,23 @@ export async function createUiCompositor(options: {
         uploaded = false;
       }
       if (pixels !== undefined && !uploaded) {
-        if (texture === undefined) {
-          texture = value(
-            device.createTexture({
-              label: 'screen-ui-pixels',
-              size: { width, height, depthOrArrayLayers: 1 },
-              format: 'rgba8unorm',
-              usage: 0x02 | 0x04,
-              textureBindingViewDimension: '2d',
-            }),
-          );
-        }
-        value(
-          device.queue.writeTexture(
+        texture ??= device
+          .createTexture({
+            label: 'screen-ui-pixels',
+            size: { width, height, depthOrArrayLayers: 1 },
+            format: 'rgba8unorm',
+            usage: 0x02 | 0x04,
+            textureBindingViewDimension: '2d',
+          })
+          .unwrap();
+        device.queue
+          .writeTexture(
             { texture },
             pixels,
             { bytesPerRow: width * 4, rowsPerImage: height },
             { width, height, depthOrArrayLayers: 1 },
-          ),
-        );
+          )
+          .unwrap();
         uploaded = true;
       }
     } catch (cause) {
@@ -219,23 +209,12 @@ export async function createUiCompositor(options: {
   }
 
   function pictureLayout(): BindGroupLayout {
-    layout ??= value(
-      device.createBindGroupLayout({
-        entries: [
-          { binding: 0, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
-        ],
-      }),
-    );
+    layout ??= device.createBindGroupLayout({ entries: [bglTex(0, STAGE_F)] }).unwrap();
     return layout;
   }
 
   function pictureBinding(view: TextureView): BindGroup {
-    return value(
-      device.createBindGroup({
-        layout: pictureLayout(),
-        entries: [{ binding: 0, resource: { kind: 'textureView', value: view } }],
-      }),
-    );
+    return device.createBindGroup({ layout: pictureLayout(), entries: [bgView(0, view)] }).unwrap();
   }
 
   function createPipeline(colorSpace: OutputColorSpace, blend: boolean): RenderPipeline {
@@ -244,35 +223,26 @@ export async function createUiCompositor(options: {
       srcFactor: 'one',
       dstFactor: 'one-minus-src-alpha',
     } as const;
-    return value(
-      device.createRenderPipeline({
-        label: blend ? 'screen-ui-composite' : 'screen-ui-present',
-        layout: value(device.createPipelineLayout({ bindGroupLayouts: [pictureLayout()] })),
-        vertex: { module, entryPoint: 'vertex', buffers: [] },
-        fragment: {
-          module,
-          entryPoint: colorSpace === 'srgb' ? 'srgb' : 'display_p3',
-          targets: [
-            {
-              format: options.format,
-              ...(blend ? { blend: { color: factor, alpha: factor } } : {}),
-            },
-          ],
+    return createFullscreenRenderPipeline(device, {
+      label: blend ? 'screen-ui-composite' : 'screen-ui-present',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [pictureLayout()] }).unwrap(),
+      module,
+      vertexEntry: 'vertex',
+      fragmentEntry: colorSpace === 'srgb' ? 'srgb' : 'display_p3',
+      targets: [
+        {
+          format: options.format,
+          ...(blend ? { blend: { color: factor, alpha: factor } } : {}),
         },
-        primitive: { topology: 'triangle-list', cullMode: 'none' },
-      }),
-    );
+      ],
+    }).unwrap();
   }
 
   function prepareCommands(colorSpace: OutputColorSpace, capture: boolean): void {
     if (texture !== undefined) {
-      layerPipeline = pipelines.get(colorSpace);
-      if (layerPipeline === undefined) {
-        layerPipeline = createPipeline(colorSpace, true);
-        pipelines.set(colorSpace, layerPipeline);
-      }
+      layerPipeline = getOrInit(pipelines, colorSpace, () => createPipeline(colorSpace, true));
       binding ??= pictureBinding(
-        value(device.createTextureView(texture, { format: 'rgba8unorm' })),
+        device.createTextureView(texture, { format: 'rgba8unorm' }).unwrap(),
       );
     } else {
       layerPipeline = undefined;
@@ -280,17 +250,17 @@ export async function createUiCompositor(options: {
     const changeOutput = capture !== (output !== undefined);
     if (capture && output === undefined) {
       presentPipeline ??= createPipeline('srgb', false);
-      const allocated = value(
-        device.createTexture({
+      const allocated = device
+        .createTexture({
           label: 'screen-ui-output',
           format: options.format,
           size: { width, height, depthOrArrayLayers: 1 },
           usage: 0x10 | 0x04 | 0x01,
           textureBindingViewDimension: '2d',
-        }),
-      );
+        })
+        .unwrap();
       try {
-        const view = value(device.createTextureView(allocated, { format: options.format }));
+        const view = device.createTextureView(allocated, { format: options.format }).unwrap();
         output = { texture: allocated, view, binding: pictureBinding(view) };
       } catch (cause) {
         device.destroyTexture(allocated);
@@ -382,7 +352,7 @@ export async function createUiCompositor(options: {
       const first = nativePassNames?.length ?? 0;
       try {
         raster?.encode(encoder);
-        const surfaceView = value(device.createTextureView(surface, { format: options.format }));
+        const surfaceView = device.createTextureView(surface, { format: options.format }).unwrap();
         const context = { encoder, nativePassNames };
         encodeNativeRenderPass(
           context,

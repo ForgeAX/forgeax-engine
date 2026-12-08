@@ -6,6 +6,7 @@ import { temporaryDirectories } from '../../../../scripts/test/temporary-directo
 import { AssetGuid, PackageId } from '../guid.js';
 import { definePack, projectScriptablePackMeta } from '../pack-authoring.js';
 import { createFileSystemPackAuthoringGateway } from '../pack-authoring-node.js';
+import { scanInventory } from '../scanner.js';
 import { installPackProjectDependencies } from './support/pack-project-dependencies.js';
 
 const DIRECT_PACKAGE = '01900000-0000-7000-8000-000000000070';
@@ -23,6 +24,38 @@ const scratch = temporaryDirectories();
 afterEach(scratch.clear);
 
 describe('Pack authoring gateway', () => {
+  it('resolves current host-owned declarations independently of an earlier inventory row', async () => {
+    const root = await scratch.make('forgeax-pack-retained-identity-');
+    const path = join(root, 'asset.pack.json');
+    await writeFile(
+      path,
+      JSON.stringify({
+        schemaVersion: '3.0.0',
+        packageId: DIRECT_PACKAGE,
+        assets: { 'mesh/main': { kind: 'mesh', refs: [], payload: {} } },
+      }),
+    );
+    const captured = await scanInventory([root]);
+    if (!captured.ok) throw captured.error;
+    const declaration = captured.value.declarations.get(path);
+    if (declaration?.format !== 'pack.json' || declaration.value.format !== 'direct')
+      throw new Error('expected a direct Pack');
+    declaration.value.packageId.set(packageId(CLONE_PACKAGE));
+    const retained = createFileSystemPackAuthoringGateway({
+      gameRoot: root,
+      inventory: async () => captured,
+    });
+    const fresh = createFileSystemPackAuthoringGateway({ gameRoot: root });
+    const request = { operation: 'asset.list', requestId: 'current-output' } as const;
+    const row = (id: string) => ({
+      packageId: id,
+      guid: AssetGuid.format(AssetGuid.derive(packageId(id), 'mesh/main')),
+      sourceKey: 'mesh/main',
+    });
+    expect((await retained.execute(request)).unwrap().assets).toMatchObject([row(CLONE_PACKAGE)]);
+    expect((await fresh.execute(request)).unwrap().assets).toMatchObject([row(DIRECT_PACKAGE)]);
+  });
+
   it('detaches vector defaults when the host retains its source inventory', async () => {
     const root = await scratch.make('forgeax-pack-parameter-inventory-');
     const sourcePath = join(root, 'scene.pack.ts');

@@ -250,12 +250,8 @@ impl LayoutPassState<'_> {
             height: rounded_end.y - rounded_pos.y,
         };
         layout.scrollbar_size = unrounded.scrollbar_size.map(f32::round);
-        layout.border = taffy::Rect {
-            left: from_left(unrounded.border.left),
-            right: from_right(unrounded.border.right),
-            top: from_top(unrounded.border.top),
-            bottom: from_bottom(unrounded.border.bottom),
-        };
+        // A border is a CSS paint thickness. Keep it fractional until the renderer
+        // converts it to device pixels, even when the surrounding box is snapped.
         layout.padding = taffy::Rect {
             left: from_left(unrounded.padding.left),
             right: from_right(unrounded.padding.right),

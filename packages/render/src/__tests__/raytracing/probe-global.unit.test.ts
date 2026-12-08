@@ -217,7 +217,11 @@ async function fixture(nativeCards = false, cardBudget = 4096, rayQuery?: RhiRay
   if (nativeCards) {
     const guid = '01900000-0000-7000-8000-000000000abc';
     nativeCardPublication ??= (async () => {
-      const cooked = await createMaterialPackCooker().cook({ guid, source: materialAsset });
+      // Native Card capture consumes the storage WebGPU ray publication.
+      const cooked = await createMaterialPackCooker([], { profile: 'webgpu-storage-ray' }).cook({
+        guid,
+        source: materialAsset,
+      });
       const record = validateCookedMaterialRecord(
         (cooked.payload as { cooked: unknown }).cooked,
       ).unwrap();
@@ -1789,6 +1793,8 @@ for (const outcome of [
       await vi.waitFor(() => expect(finish).toBeDefined());
       expect(f.owner.ready).toBeUndefined();
       expect(f.owner.inspect().state).toBe('preparing');
+      const preparation = f.owner.pendingCompletion();
+      expect(preparation).toBeDefined();
       const count = asyncCreate.mock.calls.length;
       f.prepare();
       f.prepare();
@@ -1808,6 +1814,7 @@ for (const outcome of [
       });
       finish(outcome === 'failure' || outcome === 'source-change' ? err(cause) : result);
       finish = undefined;
+      expect((await preparation)?.ok).toBe(outcome !== 'failure');
       if (outcome === 'complete') {
         const field = await f.ready();
         expect(field.view.gatherField).toBeUndefined();
@@ -2366,6 +2373,9 @@ it('binds the actual base sample group in the demanded reflection kernel', {
           { buffer: view },
           { buffer: extent.rays },
           { buffer: extent.signal },
+          { buffer: extent.rough },
+          { buffer: extent.args },
+          { buffer: extent.lists },
         ],
         base.sample,
         1024,
@@ -2677,14 +2687,7 @@ function actualFieldSubmission(
   assert(encoder.kind === 'open');
   const attempt = { lightTextureResamples: [] } as never;
   const scene = f.source().scene;
-  const capture = encodeCaptureOnlyFrame(
-    f.runtime,
-    {} as never,
-    attempt,
-    encoder.encoder,
-    [],
-    scene,
-  );
+  const capture = encodeCaptureOnlyFrame(f.runtime, attempt, encoder.encoder, scene);
   const hooks = frameSubmissionHooks(
     f.runtime,
     {} as never,

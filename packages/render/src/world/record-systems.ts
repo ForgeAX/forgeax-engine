@@ -1,11 +1,11 @@
-import type { World } from '@forgeax/engine-ecs';
-import { defineResource, defineSystem } from '@forgeax/engine-ecs';
+import { defineResource, type World } from '@forgeax/engine-ecs';
 import type { RhiCommandEncoder, RhiDevice } from '@forgeax/engine-rhi';
 import { type RendererOperationCause, RendererOperationError } from '../errors/render';
 import type { GpuTimingCapture } from '../record/gpu-timing';
 import type { RenderSystemInternals } from '../record/render-context';
 import { RenderEncoderOpenOrder } from '../system-order';
 import { RenderRecord } from './render-world';
+import { addSimpleSystem } from './view-field';
 
 /*
  * RenderRecord is the only phase that owns the frame's command encoder:
@@ -114,16 +114,12 @@ function openFrameEncoder(input: RenderRecordInputState): RenderFrameEncoderStat
 }
 
 export function registerRecordSystems(world: World): void {
-  const systemToken1 = defineSystem({
-    sets: [RenderEncoderOpenOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderRecord, {
+    set: RenderEncoderOpenOrder,
     name: RENDER_ENCODER_OPEN_SYSTEM,
-    queries: [],
-    fn: (world) => {
-      const input = world.hasResource(RenderRecordInput)
-        ? world.getResource(RenderRecordInput)
-        : undefined;
-      world.insertResource<RenderFrameEncoderState>(
+    fn: (w) => {
+      const input = w.hasResource(RenderRecordInput) ? w.getResource(RenderRecordInput) : undefined;
+      w.insertResource<RenderFrameEncoderState>(
         RenderFrameEncoder,
         input === undefined
           ? {
@@ -134,5 +130,4 @@ export function registerRecordSystems(world: World): void {
       );
     },
   });
-  world.addSystem(RenderRecord, systemToken1).unwrap();
 }

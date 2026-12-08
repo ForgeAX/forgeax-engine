@@ -1,13 +1,49 @@
+import type { ShaderModule } from '@forgeax/engine-rhi';
 import { rhi } from '@forgeax/engine-rhi-null';
 import { expect, it, vi } from 'vitest';
 import { createPostProcessParamsOwner } from '../assembly/post-process-params';
 import {
   collectRequiredFullscreenPostProcesses,
+  isStandardPostProcessSource,
   registerStandardPostProcessBuiltins,
 } from '../assembly/render-feature-post-processes';
+import {
+  type CompileShaderModule,
+  prewarmFullscreenPostProcesses,
+} from '../assembly/webgpu-ready-shaders';
 import { withBuiltinRenderFeatures } from '../features/builtins';
+import { createFullscreenRenderFeature } from '../features/fullscreen';
 import { entryHasDepthRead, type PostProcessShaderEntry } from '../fullscreen-post-process-pass';
 import { RhiErrorListenerRegistry } from '../lifecycle';
+
+it('prepares standard programs at the native pass and honors explicit feature requirements', async () => {
+  const programs = collectRequiredFullscreenPostProcesses([]);
+  const [aliased, unused] = programs;
+  if (aliased === undefined || unused === undefined) throw new Error('Expected Standard programs');
+  const custom = { identity: 'custom-effect', source: 'custom WGSL' };
+  const requirements = collectRequiredFullscreenPostProcesses([
+    createFullscreenRenderFeature(aliased),
+    createFullscreenRenderFeature(custom),
+  ]);
+  expect(isStandardPostProcessSource(aliased.source)).toBe(true);
+  expect(isStandardPostProcessSource(custom.source)).toBe(false);
+  expect(() =>
+    collectRequiredFullscreenPostProcesses([
+      createFullscreenRenderFeature({ ...custom, identity: aliased.identity }),
+    ]),
+  ).toThrow();
+
+  const module = {} as ShaderModule;
+  const compile = vi.fn<CompileShaderModule>().mockResolvedValue(module);
+  const seed = vi.fn();
+  await prewarmFullscreenPostProcesses(requirements, compile, seed, true);
+  expect(compile.mock.calls.map(([source]) => source)).toEqual([aliased.source, custom.source]);
+  expect(seed).toHaveBeenCalledTimes(2);
+  compile.mockClear();
+  await prewarmFullscreenPostProcesses(requirements, compile, seed, false);
+  expect(compile.mock.calls.map(([source]) => source)).toContain(unused.source);
+  expect(compile).toHaveBeenCalledTimes(requirements.length);
+});
 
 it('retains Standard shader parameters across empty Feature frames and device recovery', async () => {
   const adapter = (await rhi.requestAdapter()).unwrap();
@@ -255,4 +291,24 @@ it('keeps simultaneous draws distinct, reuses their slots after submission and r
   expect(destroy).toHaveBeenCalledExactlyOnceWith(duplicate);
   unregister();
   owner.dispose();
+});
+
+it('allocates one recovery buffer when a feature also declares a builtin effect', async () => {
+  const adapter = (await rhi.requestAdapter()).unwrap();
+  const device = (await adapter.requestDevice()).unwrap();
+  const replacement = (await adapter.requestDevice()).unwrap();
+  const owner = createPostProcessParamsOwner(
+    { device, errorRegistry: new RhiErrorListenerRegistry() },
+    vi.fn(),
+  );
+  const effect = { source: 'shared', params: { byteSize: 32, defaultValue: new Uint8Array(32) } };
+  owner.registerBuiltinPostProcess('shared', effect);
+  owner.featureEntries = new Map([['shared', effect]]);
+  const create = vi.spyOn(replacement, 'createBuffer');
+  const destroy = vi.spyOn(replacement, 'destroyBuffer');
+  const recovery = owner.prepareRecovery(replacement).unwrap();
+  owner.discardRecovery(recovery);
+  owner.dispose();
+  expect(create).toHaveBeenCalledTimes(1);
+  expect(destroy).toHaveBeenCalledExactlyOnceWith(create.mock.results[0]?.value.unwrap());
 });

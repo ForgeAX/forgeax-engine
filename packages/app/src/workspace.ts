@@ -42,8 +42,11 @@ import {
   workspaceAssetKind,
 } from './workspace-asset-facts';
 import { inspectWorkspaceCloudMaterial } from './workspace-cloud-material';
-import { snapshotEngineWorkspaceProjectStatus } from './workspace-project-status';
 import type { EngineWorkspaceRuntimePackRequest } from './workspace-runtime-pack';
+import type {
+  OpenWorkspaceScenePreview,
+  ScenePreviewLightingControl,
+} from './workspace-scene-preview';
 import type { EngineWorkspaceTargetTools } from './workspace-target-tools';
 
 /**
@@ -81,6 +84,16 @@ export class EngineWorkspaceError extends Error {
     super(expected);
     this.name = 'EngineWorkspaceError';
   }
+}
+
+/** Fail at the operation that requires an optional workspace provider. */
+export function requireWorkspaceCapability<T>(
+  value: T,
+  expected: string,
+  hint?: string,
+): asserts value {
+  if (!value)
+    throw new EngineWorkspaceError('engine-workspace-capability-unavailable', expected, hint);
 }
 
 export interface EngineWorkspaceProject {
@@ -241,6 +254,7 @@ export interface EngineWorkspacePreviewDisplay {
 }
 
 export interface EngineWorkspacePreview {
+  readonly lighting?: ScenePreviewLightingControl;
   readonly material?: import('./workspace-material-preview').MaterialPreviewControl;
   readonly writeAssetField?: (input: WorkspaceAssetFieldWrite) => Promise<void>;
   readonly prepareAssetContent?: (
@@ -327,6 +341,8 @@ export interface EngineWorkspacePlay extends Omit<EngineWorkspacePreview, 'targe
  * workspace preview below.
  */
 export interface EngineWorkspaceResourcePreviewOwner {
+  readonly lighting?: ScenePreviewLightingControl;
+  readonly initialCameraPivot?: readonly [number, number, number];
   readonly refreshContent?: () => void;
   readonly material?: EngineWorkspacePreview['material'];
   readonly texture?: TextureViewControl;
@@ -397,39 +413,34 @@ export interface EngineWorkspaceProjectPreparation {
   readonly recent: readonly { readonly source: string; readonly cacheHit: boolean }[];
 }
 
-interface EngineWorkspaceProjectPreparationStatus {
+type WorkspaceProjectState<Target, Failure> = {
   readonly preparation?: EngineWorkspaceProjectPreparation;
-}
+  readonly sessionId: string;
+  readonly generation: number;
+} & (
+  | { readonly phase: 'preparing' }
+  | {
+      readonly phase: 'starting';
+      readonly document: EngineWorkspaceProjectDocument;
+      readonly target?: Target;
+      readonly browserGeneration: number;
+    }
+  | {
+      readonly phase: 'running';
+      readonly document: EngineWorkspaceProjectDocument;
+      readonly target: Target;
+      readonly browserGeneration: number;
+    }
+  | {
+      readonly phase: 'failed';
+      readonly document?: EngineWorkspaceProjectDocument;
+      readonly target?: Target;
+      readonly failure: Failure;
+      readonly browserGeneration?: number;
+    }
+);
 
-export type EngineWorkspaceProjectLifecycle = EngineWorkspaceProjectPreparationStatus &
-  (
-    | { readonly phase: 'preparing'; readonly sessionId: string; readonly generation: number }
-    | {
-        readonly phase: 'starting';
-        readonly sessionId: string;
-        readonly generation: number;
-        readonly document: EngineWorkspaceProjectDocument;
-        readonly target?: EngineWorkspaceTarget;
-        readonly browserGeneration: number;
-      }
-    | {
-        readonly phase: 'running';
-        readonly sessionId: string;
-        readonly generation: number;
-        readonly document: EngineWorkspaceProjectDocument;
-        readonly target: EngineWorkspaceTarget;
-        readonly browserGeneration: number;
-      }
-    | {
-        readonly phase: 'failed';
-        readonly sessionId: string;
-        readonly generation: number;
-        readonly document?: EngineWorkspaceProjectDocument;
-        readonly target?: EngineWorkspaceTarget;
-        readonly failure: unknown;
-        readonly browserGeneration?: number;
-      }
-  );
+export type EngineWorkspaceProjectLifecycle = WorkspaceProjectState<EngineWorkspaceTarget, unknown>;
 
 export interface EngineWorkspaceProjectDocument {
   readonly sessionId: string;
@@ -451,35 +462,10 @@ export interface EngineWorkspaceProjectFailure {
   };
 }
 /** Closed, serializable projection of an owner lifecycle snapshot. */
-export type EngineWorkspaceProjectStatus = EngineWorkspaceProjectPreparationStatus &
-  (
-    | { readonly phase: 'preparing'; readonly sessionId: string; readonly generation: number }
-    | {
-        readonly phase: 'starting';
-        readonly sessionId: string;
-        readonly generation: number;
-        readonly document: EngineWorkspaceProjectDocument;
-        readonly target?: EngineWorkspaceProjectTargetIdentity;
-        readonly browserGeneration: number;
-      }
-    | {
-        readonly phase: 'running';
-        readonly sessionId: string;
-        readonly generation: number;
-        readonly document: EngineWorkspaceProjectDocument;
-        readonly target: EngineWorkspaceProjectTargetIdentity;
-        readonly browserGeneration: number;
-      }
-    | {
-        readonly phase: 'failed';
-        readonly sessionId: string;
-        readonly generation: number;
-        readonly document?: EngineWorkspaceProjectDocument;
-        readonly target?: EngineWorkspaceProjectTargetIdentity;
-        readonly failure: EngineWorkspaceProjectFailure;
-        readonly browserGeneration?: number;
-      }
-  );
+export type EngineWorkspaceProjectStatus = WorkspaceProjectState<
+  EngineWorkspaceProjectTargetIdentity,
+  EngineWorkspaceProjectFailure
+>;
 
 export interface EngineWorkspaceProjectHandle {
   readonly project: EngineWorkspaceProject;
@@ -631,12 +617,32 @@ export interface EngineWorkspaceProvider {
  * only boundary that knows how a project becomes a long-lived headed App
  * target. Every query and preview operation after that point is Engine-owned.
  */
+function wsErr(
+  code: string,
+  expected: string,
+  hint?: string,
+  detail?: Readonly<Record<string, unknown>>,
+): EngineWorkspaceError {
+  return new EngineWorkspaceError(code, expected, hint, detail);
+}
+
+async function runCleanupSteps(steps: readonly (() => Promise<void> | void)[]): Promise<void> {
+  let failure: unknown;
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      failure ??= error;
+    }
+  }
+  if (failure !== undefined) throw failure;
+}
+
 export function createEngineWorkspaceProvider(
   factory: EngineWorkspaceProjectSessionFactory,
 ): EngineWorkspaceProvider {
-  if (!factory || typeof factory.openProjectSession !== 'function') {
+  if (!factory || typeof factory.openProjectSession !== 'function')
     throw new TypeError('Engine workspace provider requires openProjectSession');
-  }
   const sessionFor = (handle: unknown): EngineWorkspaceProjectSession => {
     if (
       handle === null ||
@@ -645,88 +651,65 @@ export function createEngineWorkspaceProvider(
       (typeof (handle as { readonly openPreview?: unknown }).openPreview !== 'function' &&
         typeof (handle as { readonly listAssets?: unknown }).listAssets !== 'function' &&
         !('app' in handle && 'assets' in handle))
-    ) {
+    )
       throw new TypeError('Engine workspace project handle is not a project session');
-    }
     return handle as EngineWorkspaceProjectSession;
+  };
+  const matchedSession = (handle: unknown, projectId: string): EngineWorkspaceProjectSession => {
+    const session = sessionFor(handle);
+    if (session.project.id !== projectId)
+      throw wsErr('engine-workspace-project-mismatch', 'The current project session');
+    return session;
   };
   return {
     async inspectAsset(input) {
-      const session = sessionFor(input.handle);
-      if (session.project.id !== input.project.id)
-        throw new EngineWorkspaceError(
-          'engine-workspace-project-mismatch',
-          'The current project session',
-        );
+      const session = matchedSession(input.handle, input.project.id);
       input.signal?.throwIfAborted();
       if (session.inspectAsset) return session.inspectAsset(input);
-      if (!session.assets)
-        throw new EngineWorkspaceError(
-          'engine-workspace-capability-unavailable',
-          'Asset inspection in the project session',
-        );
+      requireWorkspaceCapability(session.assets, 'Asset inspection in the project session');
       return inspectEngineWorkspaceAsset(session.assets, input.guid, input.signal);
     },
     async authorPack(input) {
       const session = sessionFor(input.handle);
       if (session.project.id !== input.project.id || !session.authorPack)
-        throw new EngineWorkspaceError(
+        throw wsErr(
           'engine-workspace-capability-unavailable',
           'Pack authoring for this project session',
         );
       return session.authorPack(input);
     },
     async runtimePack(input) {
-      const session = sessionFor(input.handle);
-      if (session.project.id !== input.project.id)
-        throw new EngineWorkspaceError(
-          'engine-workspace-project-mismatch',
-          'The current project session',
-        );
-      if (!session.runtimePack)
-        throw new EngineWorkspaceError(
-          'engine-workspace-capability-unavailable',
-          'A runtime Pack project session',
-        );
+      const session = matchedSession(input.handle, input.project.id);
+      requireWorkspaceCapability(session.runtimePack, 'A runtime Pack project session');
       return session.runtimePack(input);
     },
     async startPlay(input) {
       const session = sessionFor(input.handle);
-      if (!session.startPlay)
-        throw new EngineWorkspaceError(
-          'engine-workspace-capability-unavailable',
-          'An Engine Play provider',
-        );
+      requireWorkspaceCapability(session.startPlay, 'An Engine Play provider');
       return session.startPlay(input.signal ? { signal: input.signal } : {});
     },
     async openProject(input) {
       const session = await factory.openProjectSession(input);
-      if (!session || typeof session !== 'object') {
+      if (!session || typeof session !== 'object')
         throw new TypeError('Engine workspace session factory must return a session');
-      }
       const admittedStatus = session.status;
       try {
         assertProjectLifecycle(admittedStatus);
         if (
           admittedStatus.generation !== input.generation ||
           typeof session.subscribeStatus !== 'function'
-        ) {
-          throw new EngineWorkspaceError(
+        )
+          throw wsErr(
             'engine-workspace-project-invalid',
             'A project session with the requested generation and owner notifications',
           );
-        }
         if (
           typeof session.project.id !== 'string' ||
           !session.project.id ||
           typeof session.project.root !== 'string' ||
           !session.project.root
-        ) {
-          throw new EngineWorkspaceError(
-            'engine-workspace-project-invalid',
-            'Validated project facts',
-          );
-        }
+        )
+          throw wsErr('engine-workspace-project-invalid', 'Validated project facts');
       } catch (error) {
         try {
           await Promise.resolve(session.close?.());
@@ -744,13 +727,12 @@ export function createEngineWorkspaceProvider(
         if (
           current.sessionId !== admittedStatus.sessionId ||
           current.generation !== admittedStatus.generation
-        ) {
-          throw new EngineWorkspaceError(
+        )
+          throw wsErr(
             'engine-workspace-project-status-invalid',
             'The admitted project session identity to remain stable',
             'Retire the project session whose lifecycle owner changed identity.',
           );
-        }
         return current;
       };
       return {
@@ -767,28 +749,24 @@ export function createEngineWorkspaceProvider(
       };
     },
     async closeProject(input) {
-      const session = sessionFor(input.handle);
-      await Promise.resolve(session.close?.());
+      await Promise.resolve(sessionFor(input.handle).close?.());
     },
     async listAssets(input) {
       const session = sessionFor(input.handle);
-      if (session.listAssets !== undefined) {
+      if (session.listAssets !== undefined)
         return session.listAssets(input.signal === undefined ? {} : { signal: input.signal });
-      }
-      if (session.assets === undefined) {
+      if (session.assets === undefined)
         throw new TypeError('Engine workspace session must expose listAssets or an AssetRegistry');
-      }
       return projectEngineWorkspaceAssets(session.assets.catalogSnapshot()?.entries ?? []);
     },
     async openPreview(input) {
       const session = sessionFor(input.projectHandle);
-      if (session.project.id !== input.project.id) {
+      if (session.project.id !== input.project.id)
         throw new Error('Engine workspace project session identity mismatch');
-      }
       const status = session.status;
       const admittedTarget = status.phase === 'running' ? status.target : undefined;
-      if (admittedTarget === undefined) {
-        throw new EngineWorkspaceError(
+      if (admittedTarget === undefined)
+        throw wsErr(
           'engine-workspace-capability-unavailable',
           'A prepared Engine target',
           'Wait for the project session to publish its target or inspect its preparation failure.',
@@ -798,13 +776,8 @@ export function createEngineWorkspaceProvider(
             ...(status.phase === 'failed' ? { failure: status.failure } : {}),
           },
         );
-      }
-      const target = {
-        ...admittedTarget,
-        width: input.width,
-        height: input.height,
-      };
-      if (typeof session.openPreview === 'function') {
+      const target = { ...admittedTarget, width: input.width, height: input.height };
+      if (typeof session.openPreview === 'function')
         return session.openPreview({
           project: input.project,
           asset: input.asset,
@@ -813,17 +786,14 @@ export function createEngineWorkspaceProvider(
           height: input.height,
           ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
-      }
-      if (session.app === undefined || session.assets === undefined) {
+      if (session.app === undefined || session.assets === undefined)
         throw new TypeError(
           'Engine workspace session must expose openPreview or a local App and AssetRegistry',
         );
-      }
-      if (input.asset.kind !== 'scene') {
+      if (input.asset.kind !== 'scene')
         throw new Error(
           `Engine workspace preview does not support asset kind ${input.asset.kind}; provide the Engine type-preview capability on the project session`,
         );
-      }
       return createEngineWorkspaceAppPreview({
         app: session.app,
         assets: session.assets,
@@ -915,71 +885,27 @@ function assertTarget(target: EngineWorkspaceTarget): void {
     target.width < 1 ||
     !Number.isSafeInteger(target.height) ||
     target.height < 1
-  ) {
+  )
     throw new TypeError(
       'Engine workspace preview must return a stable target with session, World, extent, and headed identities',
     );
-  }
 }
 
-function assertStartingProject(
-  status: Extract<EngineWorkspaceProjectLifecycle, { phase: 'starting' }>,
+function assertLifecycleDocument(
+  status: Exclude<EngineWorkspaceProjectLifecycle, { readonly phase: 'preparing' }>,
 ): void {
-  if (!Number.isSafeInteger(status.browserGeneration) || status.browserGeneration < 0)
-    throw new TypeError('Starting Engine workspace lifecycle requires a valid browser generation');
-  const target = status.target;
-  if (!status.document?.targetId.trim() || !status.document.url.trim())
-    throw new TypeError(
-      'Starting Engine workspace lifecycle requires a Host-published presentation',
-    );
-  if (
-    status.document.sessionId !== status.sessionId ||
-    status.document.browserGeneration !== status.browserGeneration
-  )
-    throw new TypeError('Starting project document identity must match its lifecycle owner');
-  if (target !== undefined) assertTarget(target);
-  if (target !== undefined && status.document.targetId !== target.targetId)
-    throw new TypeError('Starting project document identity must match its retained Engine target');
-}
-
-function assertRunningProject(
-  status: Extract<EngineWorkspaceProjectLifecycle, { phase: 'running' }>,
-): void {
-  if (!Number.isSafeInteger(status.browserGeneration) || status.browserGeneration < 1)
-    throw new TypeError(
-      'Running Engine workspace lifecycle requires an admitted browser generation',
-    );
-  assertTarget(status.target);
-  if (!status.document?.targetId.trim() || !status.document.url.trim())
-    throw new TypeError(
-      'Running Engine workspace lifecycle requires its Host-published presentation',
-    );
-  if (
-    status.document.sessionId !== status.sessionId ||
-    status.document.targetId !== status.target.targetId ||
-    status.document.browserGeneration !== status.browserGeneration
-  )
-    throw new TypeError('Running project document identity must match its real Engine target');
-}
-
-function assertFailedProject(
-  status: Extract<EngineWorkspaceProjectLifecycle, { phase: 'failed' }>,
-): void {
-  if (
-    status.browserGeneration !== undefined &&
-    (!Number.isSafeInteger(status.browserGeneration) || status.browserGeneration < 0)
-  )
-    throw new TypeError('Failed Engine workspace lifecycle has an invalid browser generation');
-  if (status.target !== undefined) assertTarget(status.target);
-  if (
-    status.document !== undefined &&
-    (!status.document.targetId.trim() || !status.document.url.trim())
-  )
-    throw new TypeError('Failed Engine workspace lifecycle has an invalid presentation descriptor');
-  if (status.document !== undefined && status.document.sessionId !== status.sessionId)
-    throw new TypeError('Failed project document identity must match its lifecycle owner');
-  if (status.failure === undefined)
-    throw new TypeError('Failed Engine workspace lifecycle must retain its owner failure');
+  const doc = status.document;
+  if (status.phase === 'failed' && doc === undefined) return;
+  if (!doc?.targetId.trim() || !doc.url.trim())
+    throw new TypeError(`Engine workspace ${status.phase} lifecycle requires a valid presentation`);
+  const identityMismatch =
+    doc.sessionId !== status.sessionId ||
+    (status.phase !== 'failed' && doc.browserGeneration !== status.browserGeneration) ||
+    (status.target !== undefined &&
+      status.phase !== 'failed' &&
+      doc.targetId !== status.target.targetId);
+  if (identityMismatch)
+    throw new TypeError(`${status.phase} project document identity must match its lifecycle owner`);
 }
 
 function assertProjectLifecycle(status: EngineWorkspaceProjectLifecycle): void {
@@ -988,43 +914,33 @@ function assertProjectLifecycle(status: EngineWorkspaceProjectLifecycle): void {
     !status.sessionId ||
     !Number.isSafeInteger(status.generation) ||
     status.generation < 1
-  ) {
+  )
     throw new TypeError('Engine workspace lifecycle must identify its session and generation');
-  }
-  let target: EngineWorkspaceTarget | undefined;
-  switch (status.phase) {
-    case 'preparing':
-      break;
-    case 'starting':
-      assertStartingProject(status);
-      target = status.target;
-      break;
-    case 'running':
-      assertRunningProject(status);
-      target = status.target;
-      break;
-    case 'failed':
-      assertFailedProject(status);
-      target = status.target;
-      break;
-    default:
-      throw new TypeError('Engine workspace lifecycle phase is unsupported');
-  }
-  if (target !== undefined) {
-    if (target.sessionId !== status.sessionId) {
-      throw new TypeError('Engine workspace lifecycle target must belong to its session');
-    }
-  }
+  if (status.phase === 'preparing') return;
+  if (status.phase !== 'starting' && status.phase !== 'running' && status.phase !== 'failed')
+    throw new TypeError('Engine workspace lifecycle phase is unsupported');
+  const minGen = status.phase === 'running' ? 1 : 0;
+  if (
+    (status.phase !== 'failed' || status.browserGeneration !== undefined) &&
+    (!Number.isSafeInteger(status.browserGeneration) || (status.browserGeneration ?? -1) < minGen)
+  )
+    throw new TypeError(
+      `Engine workspace ${status.phase} lifecycle has an invalid browser generation`,
+    );
+  if (status.target !== undefined) assertTarget(status.target);
+  assertLifecycleDocument(status);
+  if (status.phase === 'failed' && status.failure === undefined)
+    throw new TypeError('Failed Engine workspace lifecycle must retain its owner failure');
+  if (status.target !== undefined && status.target.sessionId !== status.sessionId)
+    throw new TypeError('Engine workspace lifecycle target must belong to its session');
 }
 
 function normalizePreview(preview: EngineWorkspacePreview): EngineWorkspacePreview {
-  if (preview === null || typeof preview !== 'object') {
+  if (preview === null || typeof preview !== 'object')
     throw new TypeError('Engine workspace preview must be an object');
-  }
   assertTarget(preview.target);
-  if (typeof preview.getCamera !== 'function') {
+  if (typeof preview.getCamera !== 'function')
     throw new TypeError('Engine workspace preview must expose the Engine observation camera');
-  }
   return preview;
 }
 
@@ -1052,9 +968,8 @@ function finiteVector3(value: unknown): [number, number, number] | undefined {
     !('length' in value) ||
     typeof value.length !== 'number' ||
     value.length < 3
-  ) {
+  )
     return undefined;
-  }
   const sequence = value as ArrayLike<unknown>;
   const vector = [Number(sequence[0]), Number(sequence[1]), Number(sequence[2])] as [
     number,
@@ -1089,6 +1004,13 @@ function rotateWorkspaceVector(
  * motion in the Engine realm. World Update integrates the requested velocity;
  * input adapters own key bindings, sensitivity, speed curves and pitch limits.
  */
+function readQuaternion(value: unknown): ArrayLike<number> | undefined {
+  if (Array.isArray(value)) return value.length >= 4 ? value : undefined;
+  if (ArrayBuffer.isView(value) && 'length' in value && typeof value.length === 'number')
+    return value.length >= 4 ? (value as unknown as ArrayLike<number>) : undefined;
+  return undefined;
+}
+
 function createDefaultWorkspaceCameraInputController(
   observation: NonNullable<App['observation']>,
   isActive: () => boolean,
@@ -1097,6 +1019,14 @@ function createDefaultWorkspaceCameraInputController(
 ): WorkspaceCameraInputController {
   let velocity: [number, number, number] = [0, 0, 0];
   let pivot: [number, number, number] | undefined;
+  const readPose = () => {
+    const state = record(observation.camera.get());
+    const transform = record(state?.transform);
+    const entity = state?.entity;
+    const position = finiteVector3(transform?.pos);
+    if (!Number.isSafeInteger(entity) || !position) return undefined;
+    return { state, transform, entity, position, quat: readQuaternion(transform?.quat) };
+  };
   const apply: NonNullable<EngineWorkspaceProjectSession['applyInput']> = ({ input }) => {
     const sample = record(input);
     if (sample === undefined) return;
@@ -1106,27 +1036,9 @@ function createDefaultWorkspaceCameraInputController(
     }
     if (!['look', 'orbit', 'pan', 'dolly'].includes(String(sample.type)))
       throw new TypeError('Workspace camera input requires a semantic motion');
-
-    const state = record(observation.camera.get());
-    const transform = record(state?.transform);
-    const entity = state?.entity;
-    const quaternion = transform?.quat;
-    const quaternionValues: ArrayLike<number> | undefined = Array.isArray(quaternion)
-      ? quaternion
-      : ArrayBuffer.isView(quaternion) &&
-          'length' in quaternion &&
-          typeof quaternion.length === 'number'
-        ? (quaternion as unknown as ArrayLike<number>)
-        : undefined;
-    if (
-      !Number.isSafeInteger(entity) ||
-      quaternionValues === undefined ||
-      quaternionValues.length < 4
-    ) {
-      return;
-    }
-    const position = finiteVector3(transform?.pos);
-    if (!position) return;
+    const pose = readPose();
+    if (!pose?.quat) return;
+    const { state, transform, entity, position, quat: quaternionValues } = pose;
     const dx = finiteInputNumber(sample.x);
     const dy = finiteInputNumber(sample.y);
     const forward = rotateWorkspaceVector(quaternionValues, [0, 0, -1]);
@@ -1139,18 +1051,10 @@ function createDefaultWorkspaceCameraInputController(
     if (sample.type === 'pan') {
       const right = rotateWorkspaceVector(quaternionValues, [1, 0, 0]);
       const up = rotateWorkspaceVector(quaternionValues, [0, 1, 0]);
-      pivot = origin.map((v, i) => v + (dx * (right[i] ?? 0) + dy * (up[i] ?? 0)) * distance) as [
-        number,
-        number,
-        number,
-      ];
-      observation.camera.set({
-        entity,
-        transform: {
-          ...transform,
-          pos: position.map((v, i) => v + (dx * (right[i] ?? 0) + dy * (up[i] ?? 0)) * distance),
-        },
-      });
+      const shift = (vec: readonly number[]) =>
+        vec.map((v, i) => v + (dx * (right[i] ?? 0) + dy * (up[i] ?? 0)) * distance);
+      pivot = shift(origin) as [number, number, number];
+      observation.camera.set({ entity, transform: { ...transform, pos: shift(position) } });
       return;
     }
     if (sample.type === 'dolly') {
@@ -1215,39 +1119,22 @@ function createDefaultWorkspaceCameraInputController(
   const tick = (): void => {
     const deltaSeconds = Math.min(0.05, world.getResource(Time).delta);
     if (!isActive() || velocity.every((value) => value === 0) || deltaSeconds === 0) return;
-    const state = record(observation.camera.get());
-    const transform = record(state?.transform);
-    const entity = state?.entity;
-    const position = finiteVector3(transform?.pos);
-    if (!Number.isSafeInteger(entity) || position === undefined) return;
-    const quaternion = transform?.quat;
-    const quaternionValues: ArrayLike<number> | undefined = Array.isArray(quaternion)
-      ? quaternion
-      : ArrayBuffer.isView(quaternion) &&
-          'length' in quaternion &&
-          typeof quaternion.length === 'number'
-        ? (quaternion as unknown as ArrayLike<number>)
-        : undefined;
-    const forward: [number, number, number] =
-      quaternionValues !== undefined && quaternionValues.length >= 4
-        ? rotateWorkspaceVector(quaternionValues, [0, 0, -1])
-        : [0, 0, -1];
-    const right: [number, number, number] =
-      quaternionValues !== undefined && quaternionValues.length >= 4
-        ? rotateWorkspaceVector(quaternionValues, [1, 0, 0])
-        : [1, 0, 0];
+    const pose = readPose();
+    if (!pose) return;
+    const forward: [number, number, number] = pose.quat
+      ? rotateWorkspaceVector(pose.quat, [0, 0, -1])
+      : [0, 0, -1];
+    const right: [number, number, number] = pose.quat
+      ? rotateWorkspaceVector(pose.quat, [1, 0, 0])
+      : [1, 0, 0];
     const direction = right.map(
       (v, i) => v * velocity[0] + (i === 1 ? velocity[1] : 0) - (forward[i] ?? 0) * velocity[2],
     );
     observation.camera.set({
-      entity,
+      entity: pose.entity,
       transform: {
-        ...transform,
-        pos: [
-          position[0] + (direction[0] ?? 0) * deltaSeconds,
-          position[1] + (direction[1] ?? 0) * deltaSeconds,
-          position[2] + (direction[2] ?? 0) * deltaSeconds,
-        ],
+        ...pose.transform,
+        pos: pose.position.map((v, i) => v + (direction[i] ?? 0) * deltaSeconds),
       },
     });
   };
@@ -1280,15 +1167,12 @@ function createDefaultWorkspaceCameraInputController(
 export function createEngineWorkspaceRuntime(
   provider: EngineWorkspaceProvider,
 ): EngineWorkspaceRuntime {
-  if (!provider || typeof provider.openProject !== 'function') {
+  if (!provider || typeof provider.openProject !== 'function')
     throw new TypeError('Engine workspace provider requires openProject');
-  }
-  if (typeof provider.closeProject !== 'function' || typeof provider.listAssets !== 'function') {
+  if (typeof provider.closeProject !== 'function' || typeof provider.listAssets !== 'function')
     throw new TypeError('Engine workspace provider requires closeProject and listAssets');
-  }
-  if (typeof provider.openPreview !== 'function') {
+  if (typeof provider.openPreview !== 'function')
     throw new TypeError('Engine workspace provider requires openPreview');
-  }
   const state: RuntimeState = {
     previews: new Map(),
     generation: 0,
@@ -1357,28 +1241,23 @@ export function createEngineWorkspaceRuntime(
     if (state.play === play) state.play = undefined;
   };
 
-  const assertRetirementAvailable = (): void => {
-    const failure =
-      state.project?.status.phase === 'failed' ? record(state.project.status.failure) : undefined;
-    if (
+  const lostWithoutCleanup = (project: EngineWorkspaceProjectHandle | undefined) => {
+    const status = project?.status;
+    const failure = status?.phase === 'failed' ? record(status.failure) : undefined;
+    return (
       failure?.code === 'engine-workspace-page-lost' &&
       record(failure.detail)?.cleanup === 'unconfirmed'
-    )
-      retirementFailure = undefined;
+    );
+  };
+  const assertRetirementAvailable = (): void => {
+    if (lostWithoutCleanup(state.project)) retirementFailure = undefined;
     if (retirementFailure && retirementFailure.project === state.project)
       throw retirementFailure.cause;
   };
   const retireProjectResources = async (): Promise<void> => {
     assertRetirementAvailable();
     const project = state.project;
-    if (project?.status.phase === 'failed') {
-      const failure = record(project.status.failure);
-      if (
-        failure?.code === 'engine-workspace-page-lost' &&
-        record(failure.detail)?.cleanup === 'unconfirmed'
-      )
-        return;
-    }
+    if (lostWithoutCleanup(project)) return;
     try {
       if (state.play) await stopPlay(state.play);
       await closePreviews();
@@ -1391,63 +1270,56 @@ export function createEngineWorkspaceRuntime(
     }
   };
 
+  // Both Pack operations capture a project and only return results to that same session.
+  const withProject =
+    <Input extends EngineWorkspaceProjectReference & { readonly signal?: AbortSignal }>(
+      operation: (input: Input) => unknown,
+      expected: string,
+    ) =>
+    async (input: Input) => {
+      const project = state.project;
+      if (
+        state.disposed ||
+        !project ||
+        project.project.id !== input.project.id ||
+        project.handle !== input.handle
+      )
+        throw new EngineWorkspaceError(
+          'engine-workspace-project-stale',
+          'The current project handle',
+        );
+      abortError(input.signal);
+      const result = await operation(input);
+      abortError(input.signal);
+      if (state.project !== project || state.disposed)
+        throw new EngineWorkspaceError('engine-workspace-project-stale', expected);
+      return result;
+    };
+  const retireAndClearProject = async () => {
+    await retireProjectResources();
+    if (state.project !== undefined) {
+      state.projectStatusDisposer?.();
+      state.projectStatusDisposer = undefined;
+      state.project = undefined;
+      notifyProjectStatus();
+    }
+  };
   const startPlay = provider.startPlay?.bind(provider);
   const runtime: EngineWorkspaceRuntime = {
     apiVersion: ENGINE_WORKSPACE_API_VERSION,
-    ...(provider.runtimePack === undefined
-      ? {}
-      : {
-          async runtimePack(input: EngineWorkspaceRuntimePackInput) {
-            const project = state.project;
-            if (
-              state.disposed ||
-              !project ||
-              project.project.id !== input.project.id ||
-              project.handle !== input.handle
-            )
-              throw new EngineWorkspaceError(
-                'engine-workspace-project-stale',
-                'The current project handle',
-              );
-            abortError(input.signal);
-            const result = await provider.runtimePack?.(input);
-            abortError(input.signal);
-            if (state.project !== project || state.disposed)
-              throw new EngineWorkspaceError(
-                'engine-workspace-project-stale',
-                'The same project after the operation',
-              );
-            return result;
-          },
-        }),
-    ...(provider.prepareRuntimePackProgram === undefined
-      ? {}
-      : {
-          async prepareRuntimePackProgram(
-            input: Parameters<NonNullable<EngineWorkspaceProvider['prepareRuntimePackProgram']>>[0],
-          ) {
-            const project = state.project;
-            if (
-              state.disposed ||
-              !project ||
-              project.project.id !== input.project.id ||
-              project.handle !== input.handle
-            )
-              throw new EngineWorkspaceError(
-                'engine-workspace-project-stale',
-                'The current project handle',
-              );
-            abortError(input.signal);
-            const result = await provider.prepareRuntimePackProgram?.(input);
-            abortError(input.signal);
-            if (state.project !== project || state.disposed)
-              throw new EngineWorkspaceError(
-                'engine-workspace-project-stale',
-                'The same project after program preparation',
-              );
-            return result;
-          },
-        }),
+    ...(provider.runtimePack && {
+      runtimePack: withProject(
+        (input: EngineWorkspaceRuntimePackInput) => provider.runtimePack?.(input),
+        'The same project after the operation',
+      ),
+    }),
+    ...(provider.prepareRuntimePackProgram && {
+      prepareRuntimePackProgram: withProject(
+        (input: Parameters<NonNullable<EngineWorkspaceProvider['prepareRuntimePackProgram']>>[0]) =>
+          provider.prepareRuntimePackProgram?.(input),
+        'The same project after program preparation',
+      ),
+    }),
     ...(provider.inspectAsset === undefined
       ? {}
       : { inspectAsset: provider.inspectAsset.bind(provider) }),
@@ -1586,27 +1458,24 @@ export function createEngineWorkspaceRuntime(
           if (
             opened !== undefined &&
             (input.signal?.aborted || admission !== state.admissionGeneration || state.disposed)
-          ) {
+          )
             await discardOpened(error, 'Stale project admission cleanup failed');
-          }
           throw error;
         }
         try {
           assertProjectLifecycle(opened.status);
-          if (opened.status.generation !== generation) {
+          if (opened.status.generation !== generation)
             throw new TypeError(
               'Engine workspace admission must expose the requested session generation',
             );
-          }
         } catch (error) {
           await discardOpened(error, 'Invalid project admission cleanup failed');
         }
-        if (admission !== state.admissionGeneration || state.disposed) {
+        if (admission !== state.admissionGeneration || state.disposed)
           await discardOpened(
             new Error('engine workspace project open became stale'),
             'Stale project admission cleanup failed',
           );
-        }
         try {
           await retireProjectResources();
         } catch (cause) {
@@ -1621,14 +1490,10 @@ export function createEngineWorkspaceRuntime(
           if (state.project !== opened) return;
           const current = opened.status;
           assertProjectLifecycle(current);
-          if (
-            current.sessionId !== admittedSessionId ||
-            current.generation !== admittedGeneration
-          ) {
+          if (current.sessionId !== admittedSessionId || current.generation !== admittedGeneration)
             throw new TypeError(
               'Project status notification changed its admitted session identity',
             );
-          }
           notifyProjectStatus();
         });
         notifyProjectStatus();
@@ -1636,34 +1501,23 @@ export function createEngineWorkspaceRuntime(
       });
     },
     async closeProject(input) {
-      if (state.project !== undefined && input.project.id !== state.project.project.id) {
+      if (state.project !== undefined && input.project.id !== state.project.project.id)
         throw new Error('engine workspace close targets a different project');
-      }
-      if (input.handle !== undefined && state.project?.handle !== input.handle) {
+      if (input.handle !== undefined && state.project?.handle !== input.handle)
         throw new EngineWorkspaceError(
           'engine-workspace-project-stale',
           'the active project handle',
           'Discard the stale project handle and refresh the workspace identity.',
         );
-      }
       ++state.generation;
       ++state.admissionGeneration;
-      await enqueue(async () => {
-        await retireProjectResources();
-        if (state.project !== undefined) {
-          state.projectStatusDisposer?.();
-          state.projectStatusDisposer = undefined;
-          state.project = undefined;
-          notifyProjectStatus();
-        }
-      });
+      await enqueue(retireAndClearProject);
     },
     async listAssets(input) {
       if (state.disposed) throw new Error('engine workspace is disposed');
       const project = state.project?.project ?? input.project;
-      if (state.project !== undefined && state.project.project.id !== input.project.id) {
+      if (state.project !== undefined && state.project.project.id !== input.project.id)
         throw new Error('engine workspace asset request targets a different project');
-      }
       const result = await provider.listAssets({
         ...input,
         project,
@@ -1674,9 +1528,8 @@ export function createEngineWorkspaceRuntime(
     async openPreview(input) {
       abortError(input.signal);
       if (state.disposed) throw new Error('engine workspace is disposed');
-      if (state.project !== undefined && state.project.project.id !== input.project.id) {
+      if (state.project !== undefined && state.project.project.id !== input.project.id)
         throw new Error('engine workspace preview targets a different project');
-      }
       const epoch = state.generation;
       return enqueue(async () => {
         abortError(input.signal);
@@ -1722,15 +1575,7 @@ export function createEngineWorkspaceRuntime(
       disposal = (async () => {
         const failures: unknown[] = [];
         try {
-          await enqueue(async () => {
-            await retireProjectResources();
-            if (state.project !== undefined) {
-              state.projectStatusDisposer?.();
-              state.projectStatusDisposer = undefined;
-              state.project = undefined;
-              notifyProjectStatus();
-            }
-          });
+          await enqueue(retireAndClearProject);
         } catch (cause) {
           failures.push(cause);
         }
@@ -1771,12 +1616,56 @@ export interface EngineWorkspaceAppTargetOptions {
 
 function resourcePreviewControls(
   owner: EngineWorkspaceResourcePreviewOwner | undefined,
-): Pick<EngineWorkspacePreview, 'texture' | 'material' | 'display'> {
+): Pick<EngineWorkspacePreview, 'texture' | 'material' | 'display' | 'lighting'> {
   return {
+    ...(owner?.lighting === undefined ? {} : { lighting: owner.lighting }),
     ...(owner?.texture === undefined ? {} : { texture: owner.texture }),
     ...(owner?.material === undefined ? {} : { material: owner.material }),
     ...(owner?.display === undefined ? {} : { display: owner.display }),
   };
+}
+
+async function loadWorkspaceScenePreview(
+  assets: AssetRegistry,
+  world: World,
+  guid: EngineWorkspaceAsset['guid'],
+  aspect: number,
+) {
+  (await assets.reconcileCatalog()).unwrap();
+  let loaded = await assets.load(guid, 'scene');
+  // A producer can finish publishing while the first load is awaiting bytes.
+  // Nothing has been instantiated, so retry that superseded read once.
+  if (!loaded.ok && loaded.error.code === 'asset-superseded')
+    loaded = await assets.load(guid, 'scene');
+  if (!loaded.ok) throw loaded.error;
+  const handle = loaded.value;
+  let scene: SceneAsset;
+  let root: EntityHandle;
+  let assetBinding: EngineWorkspaceAssetBinding;
+  try {
+    // load() deliberately retains runtime edits. An explicit reopen adopts a
+    // newer saved publication before instantiating that retained identity.
+    const adopted = assets.source(handle).unwrap()?.publication;
+    const published = assets.catalogEntry(guid)?.publication;
+    if (adopted && published && adopted.digest !== published.digest)
+      (await assets.reload(handle, { conflict: 'overwrite' })).unwrap();
+    assetBinding = captureEngineWorkspaceAssetBinding(assets, handle);
+    scene = assets.read(handle).unwrap();
+    root = assets.instantiate(handle, world).unwrap();
+  } finally {
+    // SceneInstance owns its hold after successful instantiation.
+    assets.release(handle);
+  }
+  // A SceneAsset is also a valid standalone preview when it has no authored
+  // Camera. Reuse the host fallback-camera owner so the observation API and
+  // renderer share the same neutral projection; the temporary entity is
+  // released with this preview.
+  const fallback = ensureFallbackCamera(world, aspect);
+  if (fallback?.ok === false) {
+    worldDespawnScene(world, root).unwrap();
+    throw fallback.error;
+  }
+  return { scene, root, assetBinding, camera: fallback?.value };
 }
 
 export async function createEngineWorkspaceAppPreview(
@@ -1784,6 +1673,7 @@ export async function createEngineWorkspaceAppPreview(
     readonly assets: AssetRegistry;
     readonly asset: EngineWorkspaceAsset;
     readonly project?: EngineWorkspaceProject;
+    readonly openScenePreview?: OpenWorkspaceScenePreview;
     readonly openResourcePreview?: (input: {
       readonly app: App;
       readonly assets: AssetRegistry;
@@ -1802,50 +1692,39 @@ export async function createEngineWorkspaceAppPreview(
   let resourceOwner: EngineWorkspaceResourcePreviewOwner | undefined;
   let assetBinding: EngineWorkspaceAssetBinding | undefined;
   if (input.asset.kind === 'scene') {
-    (await input.assets.reconcileCatalog()).unwrap();
-    let loaded = await input.assets.load(input.asset.guid, 'scene');
-    // A producer can finish publishing while the first load is awaiting bytes.
-    // Nothing has been instantiated, so retry that superseded read once.
-    if (!loaded.ok && loaded.error.code === 'asset-superseded')
-      loaded = await input.assets.load(input.asset.guid, 'scene');
-    if (!loaded.ok) throw loaded.error;
-    const handle = loaded.value;
-    try {
-      // load() deliberately retains runtime edits. An explicit reopen adopts a
-      // newer saved publication before instantiating that retained identity.
-      const adopted = input.assets.source(handle).unwrap()?.publication;
-      const published = input.assets.catalogEntry(input.asset.guid)?.publication;
-      if (adopted && published && adopted.digest !== published.digest)
-        (await input.assets.reload(handle, { conflict: 'overwrite' })).unwrap();
-      assetBinding = captureEngineWorkspaceAssetBinding(input.assets, handle);
-      loadedScene = input.assets.read(handle).unwrap();
-      sceneRoot = input.assets.instantiate(handle, input.app.world).unwrap();
-    } finally {
-      // SceneInstance owns its hold after successful instantiation.
-      input.assets.release(handle);
-    }
-    // A SceneAsset is also a valid standalone preview when it has no authored
-    // Camera. Reuse the host fallback-camera owner so the observation API and
-    // renderer share the same neutral projection; the temporary entity is
-    // released with this preview.
-    const fallback = ensureFallbackCamera(
+    const scene = await loadWorkspaceScenePreview(
+      input.assets,
       input.app.world,
+      input.asset.guid,
       input.target.width / Math.max(1, input.target.height),
     );
-    if (fallback !== undefined) {
-      if (!fallback.ok) {
-        const despawned = worldDespawnScene(input.app.world, sceneRoot);
-        if (!despawned.ok) throw despawned.error;
-        throw fallback.error;
+    loadedScene = scene.scene;
+    sceneRoot = scene.root;
+    fallbackCamera = scene.camera;
+    assetBinding = scene.assetBinding;
+    if (input.openScenePreview) {
+      try {
+        resourceOwner = input.openScenePreview({
+          app: input.app,
+          assets: input.assets,
+          asset: input.asset,
+          ...(fallbackCamera === undefined ? {} : { fallbackCamera }),
+          sceneRoot: () => {
+            if (sceneRoot === undefined) throw new Error('Scene preview has retired');
+            return sceneRoot;
+          },
+        });
+      } catch (error) {
+        worldDespawnScene(input.app.world, sceneRoot).unwrap();
+        if (fallbackCamera !== undefined) input.app.world.despawn(fallbackCamera).unwrap();
+        throw error;
       }
-      fallbackCamera = fallback.value;
     }
   } else {
-    if (input.openResourcePreview === undefined) {
+    if (input.openResourcePreview === undefined)
       throw new Error(
         `Engine App workspace preview does not support asset kind ${input.asset.kind}; provide the Engine type-preview capability on the project session`,
       );
-    }
     resourceOwner = await input.openResourcePreview({
       app: input.app,
       assets: input.assets,
@@ -1853,9 +1732,8 @@ export async function createEngineWorkspaceAppPreview(
       ...(input.project === undefined ? {} : { project: input.project }),
       target: input.target,
     });
-    if (resourceOwner === null || typeof resourceOwner !== 'object') {
+    if (resourceOwner === null || typeof resourceOwner !== 'object')
       throw new TypeError('Engine workspace type-preview owner must return a resource owner');
-    }
     assetBinding = resourceOwner.assetBinding;
   }
   const authoring = createWorkspaceAssetAuthoring({
@@ -1880,37 +1758,32 @@ export async function createEngineWorkspaceAppPreview(
   });
   const target = createEngineWorkspaceAppTarget({
     ...input,
+    ...(resourceOwner?.initialCameraPivot === undefined
+      ? {}
+      : { initialCameraPivot: resourceOwner.initialCameraPivot }),
     async close(value) {
-      let failure: unknown;
       authoring.close();
-      try {
-        if (sceneRoot !== undefined) {
-          worldDespawnScene(input.app.world, sceneRoot).unwrap();
-          sceneRoot = undefined;
-        }
-      } catch (error) {
-        failure = error;
-      }
-      try {
-        if (fallbackCamera !== undefined) {
-          input.app.world.despawn(fallbackCamera).unwrap();
-          fallbackCamera = undefined;
-        }
-      } catch (error) {
-        failure ??= error;
-      }
-      try {
-        await resourceOwner?.close?.();
-        resourceOwner = undefined;
-      } catch (error) {
-        failure ??= error;
-      }
-      try {
-        await input.close?.(value);
-      } catch (error) {
-        failure ??= error;
-      }
-      if (failure !== undefined) throw failure;
+      await runCleanupSteps([
+        () => {
+          if (sceneRoot !== undefined) {
+            worldDespawnScene(input.app.world, sceneRoot).unwrap();
+            sceneRoot = undefined;
+          }
+        },
+        () => {
+          if (fallbackCamera !== undefined) {
+            input.app.world.despawn(fallbackCamera).unwrap();
+            fallbackCamera = undefined;
+          }
+        },
+        async () => {
+          await resourceOwner?.close?.();
+          resourceOwner = undefined;
+        },
+        async () => {
+          await input.close?.(value);
+        },
+      ]);
     },
   });
   const targetTools = target.tools;
@@ -2042,7 +1915,9 @@ export async function createEngineWorkspaceAppPreview(
 
 /** Camera transactions and tool access for an existing App; never instantiates a second scene. */
 export function createEngineWorkspaceAppTarget(
-  input: EngineWorkspaceAppTargetOptions,
+  input: EngineWorkspaceAppTargetOptions & {
+    readonly initialCameraPivot?: readonly [number, number, number];
+  },
 ): EngineWorkspacePreview {
   assertTarget(input.target);
   if (!input.app.observation)
@@ -2073,32 +1948,50 @@ export function createEngineWorkspaceAppTarget(
           `workspace-camera:${input.target.targetId}`,
         )
       : undefined;
+  if (input.initialCameraPivot !== undefined) defaultInput?.setPivot(input.initialCameraPivot);
   let cleanupPromise: Promise<void> | undefined;
   const assertOpen = (): void => {
     if (closed)
-      throw new EngineWorkspaceError(
-        'engine-workspace-preview-required',
-        'Engine workspace preview is closed',
-      );
+      throw wsErr('engine-workspace-preview-required', 'Engine workspace preview is closed');
   };
+  const assertIdle = (message: string): void => {
+    if (active !== undefined) throw wsErr('engine-workspace-target-busy', message);
+  };
+  const guardMethod = <T extends object, K extends keyof T>(target: T, key: K): NonNullable<T[K]> =>
+    ((...args: unknown[]) => {
+      assertOpen();
+      return (target[key] as (...a: unknown[]) => unknown)(...args);
+    }) as NonNullable<T[K]>;
   const assertTargetInput = (value: { readonly targetId?: unknown }): void => {
     assertOpen();
-    if (value.targetId !== input.target.targetId) {
+    if (value.targetId !== input.target.targetId)
       throw new Error(
         `Engine workspace target mismatch: expected ${input.target.targetId}, received ${String(value.targetId)}`,
       );
-    }
   };
   const clientId = (value: EngineWorkspaceCameraInput): string => {
-    if (typeof value.clientId !== 'string' || value.clientId.trim() === '') {
+    if (typeof value.clientId !== 'string' || value.clientId.trim() === '')
       throw new TypeError('Engine workspace camera interaction requires clientId');
-    }
     return value.clientId;
   };
   const ownsInteraction = (value: EngineWorkspaceCameraInput): boolean =>
     active?.connectionId === undefined
       ? value.connectionId === undefined && active?.clientId === value.clientId
       : active.connectionId === value.connectionId;
+  const requireOwnedInteraction = (value: EngineWorkspaceCameraInput) => {
+    const interaction = active;
+    if (interaction === undefined || interaction.interactionId !== value.interactionId)
+      throw wsErr(
+        'engine-workspace-camera-interaction-missing',
+        'Engine workspace camera interaction is missing',
+      );
+    if (!ownsInteraction(value))
+      throw wsErr(
+        'engine-workspace-unauthorized',
+        'Engine workspace camera interaction owner mismatch',
+      );
+    return interaction;
+  };
   const cameraState = (): unknown => ({
     ...record(observation.camera.get()),
     ...(defaultInput ? { pivot: defaultInput.pivot ?? null } : {}),
@@ -2124,44 +2017,27 @@ export function createEngineWorkspaceAppTarget(
     };
   };
   const close = async (value: { readonly targetId?: string } = {}): Promise<void> => {
-    if (value.targetId !== undefined && value.targetId !== input.target.targetId) {
+    if (value.targetId !== undefined && value.targetId !== input.target.targetId)
       throw new Error(
         `Engine workspace target mismatch: expected ${input.target.targetId}, received ${value.targetId}`,
       );
-    }
     if (cleanupPromise !== undefined) return cleanupPromise;
     closed = true;
     active = undefined;
-    cleanupPromise = (async () => {
-      let failure: unknown;
-      try {
-        defaultInput?.dispose();
-      } catch (error) {
-        failure = error;
-      }
-      try {
-        observation.release?.();
-      } catch (error) {
-        failure ??= error;
-      }
-      try {
+    cleanupPromise = runCleanupSteps([
+      () => defaultInput?.dispose(),
+      () => observation.release?.(),
+      async () => {
         await Promise.resolve(input.close?.({ targetId: input.target.targetId }));
-      } catch (error) {
-        failure ??= error;
-      }
-      if (failure !== undefined) throw failure;
-    })().catch((error) => {
+      },
+    ]).catch((error) => {
       cleanupPromise = undefined;
       throw error;
     });
     return cleanupPromise;
   };
-  const resize = input.resize;
-  const tools = input.tools;
+  const { resize, tools } = input;
   const control = tools?.control;
-  const pick = tools?.pick;
-  const highlight = tools?.highlight;
-  const assistance = tools?.assistance;
   const preview: EngineWorkspacePreview = {
     get target() {
       return currentTarget;
@@ -2175,11 +2051,7 @@ export function createEngineWorkspaceAppTarget(
               ![value.width, value.height].every((size) => Number.isSafeInteger(size) && size > 0)
             )
               throw new TypeError('Workspace resize requires positive integer output pixels');
-            if (active)
-              throw new EngineWorkspaceError(
-                'engine-workspace-target-busy',
-                'Finish the camera interaction before resizing',
-              );
+            assertIdle('Finish the camera interaction before resizing');
             await resize(value);
             assertOpen();
             currentTarget = { ...currentTarget, width: value.width, height: value.height };
@@ -2191,11 +2063,7 @@ export function createEngineWorkspaceAppTarget(
       ? {
           setControl(value: EngineWorkspaceCameraInput & { mode: 'player' | 'observer' }) {
             assertTargetInput(value);
-            if (active)
-              throw new EngineWorkspaceError(
-                'engine-workspace-target-busy',
-                'Finish the camera interaction before changing control',
-              );
+            assertIdle('Finish the camera interaction before changing control');
             defaultInput?.reset();
             const result = control.set(value);
             version += 1;
@@ -2207,47 +2075,22 @@ export function createEngineWorkspaceAppTarget(
       ? {}
       : {
           tools: {
-            ...(assistance
+            ...(tools.assistance ? { assistance: guardMethod(tools, 'assistance') } : {}),
+            ...(tools.pick ? { pick: guardMethod(tools, 'pick') } : {}),
+            ...(tools.highlight ? { highlight: guardMethod(tools, 'highlight') } : {}),
+            ...(tools.viewportOutput
               ? {
-                  assistance: (
-                    value: import('./workspace-editor-assistance').EngineWorkspaceAssistanceRequest,
-                  ) => {
-                    assertOpen();
-                    return assistance(value);
+                  viewportOutput: {
+                    get: guardMethod(tools.viewportOutput, 'get'),
+                    set: guardMethod(tools.viewportOutput, 'set'),
                   },
                 }
               : {}),
-            ...(pick
-              ? {
-                  pick: (value: Parameters<NonNullable<EngineWorkspaceTargetTools['pick']>>[0]) => {
-                    assertOpen();
-                    return pick(value);
-                  },
-                }
-              : {}),
-            ...(highlight
-              ? {
-                  highlight: (value: { entityId?: string }) => {
-                    assertOpen();
-                    return highlight(value);
-                  },
-                }
-              : {}),
-            tree: (value) => {
-              assertOpen();
-              return tools.tree(value);
-            },
-            inspect: (value) => {
-              assertOpen();
-              return tools.inspect(value);
-            },
+            tree: guardMethod(tools, 'tree'),
+            inspect: guardMethod(tools, 'inspect'),
             async focus(value) {
               assertOpen();
-              if (active !== undefined)
-                throw new EngineWorkspaceError(
-                  'engine-workspace-target-busy',
-                  'The camera interaction must finish before focus',
-                );
+              assertIdle('The camera interaction must finish before focus');
               const result = await tools.focus(value);
               assertOpen();
               defaultInput?.setPivot(record(result)?.pivot);
@@ -2257,12 +2100,7 @@ export function createEngineWorkspaceAppTarget(
           },
         }),
     ...(input.presentation === undefined ? {} : { presentation: input.presentation }),
-    // Public operations live on `preview`; this is only the opaque resource
-    // bundle a host may retain for diagnostics or renderer integration.
-    handle: {
-      app: input.app,
-      world: input.app.world,
-    },
+    handle: { app: input.app, world: input.app.world },
     ...(input.capture === undefined
       ? {}
       : {
@@ -2273,11 +2111,7 @@ export function createEngineWorkspaceAppTarget(
             readonly height?: number;
           }) => {
             assertTargetInput(value);
-            if (active !== undefined)
-              throw new EngineWorkspaceError(
-                'engine-workspace-target-busy',
-                'Engine workspace preview capture is busy',
-              );
+            assertIdle('Engine workspace preview capture is busy');
             return input.capture?.(value);
           },
         }),
@@ -2290,63 +2124,37 @@ export function createEngineWorkspaceAppTarget(
       assertTargetInput(value);
       abortError(value.signal);
       if (tools?.control?.mode() === 'player')
-        throw new EngineWorkspaceError(
+        throw wsErr(
           'engine-workspace-control-required',
           'Eject before controlling the game camera',
         );
       const id = clientId(value);
-      if (active !== undefined)
-        throw new EngineWorkspaceError(
-          'engine-workspace-target-busy',
-          'Engine workspace camera interaction is busy',
-        );
-      if (value.baseVersion !== undefined && value.baseVersion !== version) {
-        throw new EngineWorkspaceError(
-          'engine-workspace-camera-conflict',
-          'Engine workspace camera version conflict',
-        );
-      }
+      assertIdle('Engine workspace camera interaction is busy');
+      if (value.baseVersion !== undefined && value.baseVersion !== version)
+        throw wsErr('engine-workspace-camera-conflict', 'Engine workspace camera version conflict');
       const interactionId = value.interactionId;
-      if (typeof interactionId !== 'string' || interactionId.trim() === '') {
+      if (typeof interactionId !== 'string' || interactionId.trim() === '')
         throw new TypeError('Engine workspace camera interaction requires interactionId');
-      }
-      const nextInteraction = {
+      active = {
         interactionId,
         baseVersion: version,
         camera: cameraState(),
         clientId: id,
         ...(value.connectionId === undefined ? {} : { connectionId: value.connectionId }),
       };
-      active = nextInteraction;
       return { ...camera(), interactionId };
     },
     async updateCameraDraft(value) {
       assertTargetInput(value);
       abortError(value.signal);
       clientId(value);
-      const interaction = active;
-      if (interaction === undefined || interaction.interactionId !== value.interactionId) {
-        throw new EngineWorkspaceError(
-          'engine-workspace-camera-interaction-missing',
-          'Engine workspace camera interaction is missing',
-        );
-      }
-      if (!ownsInteraction(value))
-        throw new EngineWorkspaceError(
-          'engine-workspace-unauthorized',
-          'Engine workspace camera interaction owner mismatch',
-        );
+      requireOwnedInteraction(value);
       if (value.camera !== undefined) setCamera(value.camera);
       else if (value.input !== undefined) {
         const applyInput = input.applyInput ?? defaultInput?.apply;
-        if (applyInput === undefined) {
+        if (applyInput === undefined)
           throw new Error('Engine workspace preview does not provide camera input');
-        }
-        await applyInput({
-          ...value,
-          world: input.app.world,
-          app: input.app,
-        });
+        await applyInput({ ...value, world: input.app.world, app: input.app });
       }
       return camera();
     },
@@ -2354,17 +2162,15 @@ export function createEngineWorkspaceAppTarget(
       assertTargetInput(value);
       abortError(value.signal);
       const id = clientId(value);
-      if (typeof value.operationId !== 'string' || value.operationId.trim() === '') {
+      if (typeof value.operationId !== 'string' || value.operationId.trim() === '')
         throw new TypeError('Engine workspace camera commit requires operationId');
-      }
       const expectedVersion = value.expectedVersion;
       if (
         typeof expectedVersion !== 'number' ||
         !Number.isSafeInteger(expectedVersion) ||
         expectedVersion < 0
-      ) {
+      )
         throw new TypeError('Engine workspace camera commit requires expectedVersion');
-      }
       const operationKey = JSON.stringify([
         value.connectionId ?? null,
         id,
@@ -2379,31 +2185,16 @@ export function createEngineWorkspaceAppTarget(
       });
       const previous = committedOperations.get(operationKey);
       if (previous !== undefined) {
-        if (previous.fingerprint !== fingerprint) {
-          throw new EngineWorkspaceError(
+        if (previous.fingerprint !== fingerprint)
+          throw wsErr(
             'engine-workspace-operation-conflict',
             'Engine workspace camera operation payload conflict',
           );
-        }
         return structuredClone(previous.result);
       }
-      const interaction = active;
-      if (interaction === undefined || interaction.interactionId !== value.interactionId) {
-        throw new EngineWorkspaceError(
-          'engine-workspace-camera-interaction-missing',
-          'Engine workspace camera interaction is missing',
-        );
-      }
-      if (!ownsInteraction(value))
-        throw new EngineWorkspaceError(
-          'engine-workspace-unauthorized',
-          'Engine workspace camera interaction owner mismatch',
-        );
+      requireOwnedInteraction(value);
       if (expectedVersion !== version)
-        throw new EngineWorkspaceError(
-          'engine-workspace-camera-conflict',
-          'Engine workspace camera version conflict',
-        );
+        throw wsErr('engine-workspace-camera-conflict', 'Engine workspace camera version conflict');
       if (value.camera !== undefined) setCamera(value.camera);
       version += 1;
       defaultInput?.reset();
@@ -2418,11 +2209,7 @@ export function createEngineWorkspaceAppTarget(
       const interaction = active;
       if (interaction === undefined || interaction.interactionId !== value.interactionId)
         return camera();
-      if (!ownsInteraction(value))
-        throw new EngineWorkspaceError(
-          'engine-workspace-unauthorized',
-          'Engine workspace camera interaction owner mismatch',
-        );
+      requireOwnedInteraction(value);
       setCamera(interaction.camera);
       defaultInput?.reset();
       active = undefined;
@@ -2452,9 +2239,8 @@ export function createEngineWorkspaceAppTarget(
  * consumers; no global registry or second lifecycle is introduced.
  */
 export function engineWorkspacePlugin(runtime: EngineWorkspaceRuntime): Plugin {
-  if (!runtime || runtime.apiVersion !== ENGINE_WORKSPACE_API_VERSION) {
+  if (!runtime || runtime.apiVersion !== ENGINE_WORKSPACE_API_VERSION)
     throw new TypeError('engine workspace plugin requires a matching runtime');
-  }
   return {
     name: ENGINE_WORKSPACE_PLUGIN_ID,
     provide: ['engineWorkspace'],
@@ -2495,9 +2281,8 @@ export async function inspectEngineWorkspaceAsset(
     : undefined;
   // Neutral catalog kinds remain inspectable even without a runtime loader.
   const kind = entry?.kind ?? 'mesh';
-  if (kind === 'cloud-material' || kind === 'cloud-material-instance') {
+  if (kind === 'cloud-material' || kind === 'cloud-material-instance')
     return { ...identity, ...(await inspectWorkspaceCloudMaterial(assets, guid, kind, signal)) };
-  }
   if (
     kind !== 'mesh' &&
     kind !== 'material' &&
@@ -2552,4 +2337,130 @@ export function projectEngineWorkspaceAssets(
       previewable: (ENGINE_WORKSPACE_PREVIEWABLE_KINDS as readonly string[]).includes(kind),
     };
   });
+}
+
+function workspaceFailureDetail(
+  value: unknown,
+): Pick<EngineWorkspaceProjectFailure, 'detail' | 'detailOmitted'> | Record<string, never> {
+  if (value === undefined) return {};
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    return {
+      detailOmitted: {
+        reason: 'not-a-record',
+        summary: 'The original failure detail remains available from its owning project session.',
+      },
+    };
+  const seen = new Set<object>();
+  const jsonCompatible = (current: unknown): boolean => {
+    if (current === null || typeof current === 'string' || typeof current === 'boolean')
+      return true;
+    if (typeof current === 'number') return Number.isFinite(current);
+    if (typeof current !== 'object' || seen.has(current)) return false;
+    const proto = Object.getPrototypeOf(current);
+    if (!Array.isArray(current) && proto !== Object.prototype && proto !== null) return false;
+    seen.add(current);
+    return (Array.isArray(current) ? current : Object.values(current)).every(jsonCompatible);
+  };
+  if (!jsonCompatible(value))
+    return {
+      detailOmitted: {
+        reason: 'non-json-value',
+        summary:
+          'The original failure detail contains non-JSON values and remains available from its owning project session.',
+      },
+    };
+  try {
+    return { detail: JSON.parse(JSON.stringify(value)) as Record<string, unknown> };
+  } catch {
+    return {
+      detailOmitted: {
+        reason: 'non-json-value',
+        summary:
+          'The original failure detail could not be serialized and remains available from its owning project session.',
+      },
+    };
+  }
+}
+
+function workspaceFailureSnapshot(value: unknown): EngineWorkspaceProjectFailure {
+  if (value && typeof value === 'object') {
+    const details = value as Record<string, unknown>;
+    const fallback = value instanceof Error ? value.message : undefined;
+    return {
+      code: typeof details.code === 'string' ? details.code : 'engine-workspace-project-failed',
+      expected:
+        typeof details.expected === 'string'
+          ? details.expected
+          : (fallback ?? 'Project startup to succeed'),
+      hint: typeof details.hint === 'string' ? details.hint : (fallback ?? String(value)),
+      ...workspaceFailureDetail(details.detail),
+    };
+  }
+  return {
+    code: 'engine-workspace-project-failed',
+    expected: 'Project startup to succeed',
+    hint: String(value),
+  };
+}
+
+export function snapshotEngineWorkspaceProjectStatus(
+  lifecycle: EngineWorkspaceProjectLifecycle | undefined,
+): EngineWorkspaceProjectStatus | undefined {
+  if (lifecycle === undefined) return undefined;
+  const prep = lifecycle.preparation;
+  const base = {
+    ...(prep === undefined
+      ? {}
+      : {
+          preparation: {
+            generation: prep.generation,
+            stage: prep.stage,
+            ...(prep.operation === undefined ? {} : { operation: prep.operation }),
+            startedAt: prep.startedAt,
+            updatedAt: prep.updatedAt,
+            activeCount: prep.activeCount,
+            active: prep.active.map(({ source, phase, startedAt, progress }) => ({
+              source,
+              phase,
+              startedAt,
+              ...(progress === undefined ? {} : { progress: { ...progress } }),
+            })),
+            recent: prep.recent.map(({ source, cacheHit }) => ({ source, cacheHit })),
+          },
+        }),
+    sessionId: lifecycle.sessionId,
+    generation: lifecycle.generation,
+  };
+  const targetIdentity = ({ surface: _surface, ...identity }: EngineWorkspaceTarget) => identity;
+  switch (lifecycle.phase) {
+    case 'preparing':
+      return { phase: 'preparing', ...base };
+    case 'starting':
+      return {
+        phase: 'starting',
+        ...base,
+        document: { ...lifecycle.document },
+        ...(lifecycle.target === undefined ? {} : { target: targetIdentity(lifecycle.target) }),
+        browserGeneration: lifecycle.browserGeneration,
+      };
+    case 'running':
+      return {
+        phase: 'running',
+        ...base,
+        document: { ...lifecycle.document },
+        target: targetIdentity(lifecycle.target),
+        browserGeneration: lifecycle.browserGeneration,
+      };
+    case 'failed':
+      return {
+        phase: 'failed',
+        ...base,
+        ...(lifecycle.document === undefined ? {} : { document: { ...lifecycle.document } }),
+        ...(lifecycle.target === undefined ? {} : { target: targetIdentity(lifecycle.target) }),
+        failure: workspaceFailureSnapshot(lifecycle.failure),
+        ...(lifecycle.browserGeneration === undefined
+          ? {}
+          : { browserGeneration: lifecycle.browserGeneration }),
+      };
+  }
 }

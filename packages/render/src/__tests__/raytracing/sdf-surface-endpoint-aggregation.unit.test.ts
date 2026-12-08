@@ -22,7 +22,7 @@ import {
 
 it('independently proves the f32 endpoint edge and all authored nearest/miss controls', () => {
   const cases = endpointCases();
-  expect(cases).toHaveLength(10);
+  expect(cases).toHaveLength(17);
   for (const row of cases) {
     const hits = endpointOracle(row),
       first = hits[0];
@@ -39,13 +39,15 @@ it('independently proves the f32 endpoint edge and all authored nearest/miss con
   if (!first) throw new Error('Required exact endpoint hit missing');
   expect(first.u + first.v).toBe(first.det);
   expect(first.time).toBe(first.det);
-  expect(new Uint32Array(Float32Array.of(firstCase.origin[0]).buffer)[0]).toBe(0x3dcccccd);
+  const axisEdge = cases.find((row) => row.name === 'edge-at-closed-end');
+  if (!axisEdge) throw new Error('Required axis-aligned edge missing');
+  expect(new Uint32Array(Float32Array.of(axisEdge.origin[0]).buffer)[0]).toBe(0x3dcccccd);
 });
 
 it('uses exact owning Row/Scene source and only canonical public builder/packer input', async () => {
   expect(publishedLayout).toEqual(sourceLayout);
   const prepared = await prepareEndpointAggregation();
-  expect(prepared.cases).toHaveLength(10);
+  expect(prepared.cases).toHaveLength(17);
   expect(prepared.input.byteLength).toBeGreaterThan(10 * 16 * 4);
   for (const source of endpointOwningFunctions) expect(endpointAggregationKernel).toContain(source);
   const result = await compileShader(prepared.code, { id: 'sdf-surface-endpoint-aggregation' });
@@ -106,9 +108,9 @@ it('requires the recorded physical adapter getter tuple before device creation',
 
 it('maps original endpoint geometry and opaque GPU tuples into exact source aggregation components', async () => {
   const prepared = prepareEndpointComposition(endpointCompositionSource());
-  expect(prepared.cases).toHaveLength(10);
-  expect(prepared.primitives).toHaveLength(16);
-  expect(prepared.rows).toHaveLength(13);
+  expect(prepared.cases).toHaveLength(17);
+  expect(prepared.primitives).toHaveLength(29);
+  expect(prepared.rows).toHaveLength(23);
   expect([9, 10]).toContain(prepared.parts.members.length);
   for (const [i, row] of prepared.rows.entries()) {
     expect(row.first).toBe(prepared.rows.slice(0, i).reduce((sum, value) => sum + value.count, 0));
@@ -116,17 +118,25 @@ it('maps original endpoint geometry and opaque GPU tuples into exact source aggr
   }
   // These arbitrary words test only lossless framing; they are never asserted
   // to be primitive outcomes or uploaded by the GPU correctness test.
-  const opaquePrimitive = Uint32Array.from({ length: 16 * 8 }, (_, i) => (0x80000000 + i) >>> 0);
+  const opaquePrimitive = Uint32Array.from(
+    { length: prepared.primitives.length * 8 },
+    (_, i) => (0x80000000 + i) >>> 0,
+  );
   const rowInput = endpointRowCompositionInput(prepared.rows, opaquePrimitive);
   expect(
-    new Uint32Array(rowInput.buffer).slice(4 + 13 * 12, 4 + 13 * 12 + opaquePrimitive.length),
+    new Uint32Array(rowInput.buffer).slice(
+      4 + prepared.rows.length * 12,
+      4 + prepared.rows.length * 12 + opaquePrimitive.length,
+    ),
   ).toEqual(opaquePrimitive);
   const opaqueRows = Uint32Array.from(
-    { length: 13 * prepared.parts.members.length },
+    { length: prepared.rows.length * prepared.parts.members.length },
     (_, i) => (0xf0000000 + i) >>> 0,
   );
   const sceneInput = endpointSceneCompositionInput(prepared, opaqueRows);
-  expect(new Uint32Array(sceneInput.buffer).slice(4 + 10 * 16)).toEqual(opaqueRows);
+  expect(new Uint32Array(sceneInput.buffer).slice(4 + prepared.cases.length * 16)).toEqual(
+    opaqueRows,
+  );
   const rowCode = endpointRowCompositionCode(prepared.parts),
     sceneCode = endpointSceneCompositionCode(prepared.parts);
   expect(rowCode).toContain(prepared.parts.accept);

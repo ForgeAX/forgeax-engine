@@ -1,11 +1,5 @@
-import type { DrawRows } from './frame-snapshot';
-// Display-frame submission: the optional parts of the pass context grouped by
-// their owner, the submission hooks that fence/track/commit every prepared
-// owner, capture-only submission, and the post-submission promotions.
-
 import type { RhiCommandEncoder, RhiError } from '@forgeax/engine-rhi';
 import type { MaterialShaderArtifact } from '@forgeax/engine-shader';
-import type { RenderTargetLayerWrite } from '../assembly/render-target-host';
 import type { PlanarCaptureState } from '../capture/planar-state';
 import type { RendererOperationCause } from '../errors/render';
 import type { GpuDrawSelection } from '../gpu-driven/draw-selection';
@@ -36,74 +30,27 @@ import {
   hasDiffuseGiWork,
   trackDiffuseGi,
 } from './frame-diffuse-gi';
-import type { RenderFrameState } from './frame-snapshot';
+import type { DrawRows, RenderFrameState } from './frame-snapshot';
+import { pickDefined } from './helpers';
 import type { _InternalRenderPipelineContext, RenderSystemInternals } from './render-context';
 
 type ShadowPublication = ReturnType<typeof currentDirectionalShadowPublication>;
 type CascadeCadence = ReturnType<typeof prepareDirectionalCascadeCadence>;
 
 /** Frame-owned inputs that the scene passes consume beside the shared roster. */
-export function scenePassInputs(
+export const scenePassInputs = (
   scenePassWork: _InternalRenderPipelineContext['scenePassWork'],
   visibleSurface: VisibleSurfaceProjection | undefined,
   probePlacement: FrameDiffuseGi['probePlacement'],
-) {
-  return {
-    ...(scenePassWork === undefined ? {} : { scenePassWork }),
-    ...(visibleSurface === undefined ? {} : { visibleSurface }),
-    ...(probePlacement === undefined ? {} : { probePlacement }),
-  };
-}
+) => pickDefined({ scenePassWork, visibleSurface, probePlacement });
 
-export function shaderSourcePassContext(internals: RenderSystemInternals) {
-  return {
-    ...(internals.volumetricFogShaders === undefined
-      ? {}
-      : { volumetricFogShaders: internals.volumetricFogShaders }),
-    ...(internals.ssrShaders === undefined ? {} : { ssrShaders: internals.ssrShaders }),
-    ...(internals.depthPyramidShaders === undefined
-      ? {}
-      : { depthPyramidShaders: internals.depthPyramidShaders }),
-    ...(internals.atmosphereShaders === undefined
-      ? {}
-      : { atmosphereShaders: internals.atmosphereShaders }),
-  };
-}
-
-function rasterShadowPassResources(
-  raster: PreparedGpuDrivenFrame | undefined,
-  selection: GpuDrawSelection,
-  shadowArtifacts: ReadonlyMap<string, MaterialShaderArtifact> | undefined,
-) {
-  if (raster === undefined) return {};
-  return {
-    gpuDrivenSelection: selection,
-    ...(shadowArtifacts === undefined
-      ? {}
-      : { gpuDrivenShadowPreparationArtifacts: shadowArtifacts }),
-    gpuDrivenShadowViews: raster.shadowViewPool,
-    shadowDirectRequired: raster.shadowDirectRequired,
-    gpuDrivenShadowBatchProjections: raster.shadowBatchProjections?.(),
-  };
-}
-
-function preparedGpuDrivenPassResources(
-  frameState: RenderFrameState,
-  prepared: PreparedGpuDrivenFrame | undefined,
-  raster: PreparedGpuDrivenFrame | undefined,
-  selection: GpuDrawSelection,
-  shadowArtifacts: ReadonlyMap<string, MaterialShaderArtifact> | undefined,
-) {
-  if (prepared === undefined) return {};
-  const observation = frameState.surfaceSubmissionObservation;
-  return {
-    gpuDrivenStandardPbrFrameResources: {
-      ...prepared.standardPbrFrameResources,
-      ...(observation === undefined ? {} : { surfaceSubmissionObservation: observation }),
-    },
-    ...rasterShadowPassResources(raster, selection, shadowArtifacts),
-  };
-}
+export const shaderSourcePassContext = (internals: RenderSystemInternals) =>
+  pickDefined({
+    volumetricFogShaders: internals.volumetricFogShaders,
+    ssrShaders: internals.ssrShaders,
+    depthPyramidShaders: internals.depthPyramidShaders,
+    atmosphereShaders: internals.atmosphereShaders,
+  });
 
 /** GPU-driven lane, prepared frame resources and retained scene tables. */
 export function gpuDrivenPassContext(
@@ -115,48 +62,34 @@ export function gpuDrivenPassContext(
   shadowArtifacts: ReadonlyMap<string, MaterialShaderArtifact> | undefined,
 ) {
   const scene = frameGpuDriven?.scene;
-  return {
-    ...(frameGpuDriven === undefined
-      ? {}
-      : { gpuDrivenGeometryLane: frameGpuDriven.geometryLane ?? 'automatic' }),
-    ...preparedGpuDrivenPassResources(frameState, prepared, raster, selection, shadowArtifacts),
-    ...(scene?.slotForEntity === undefined ? {} : { shadowSlotForEntity: scene.slotForEntity }),
-    ...(scene === undefined
-      ? frameGpuDriven?.sceneTextureTables === undefined
-        ? {}
+  const observation = frameState.surfaceSubmissionObservation;
+  const textures = scene === undefined ? frameGpuDriven?.sceneTextureTables : undefined;
+  return pickDefined({
+    gpuDrivenGeometryLane:
+      frameGpuDriven === undefined ? undefined : (frameGpuDriven.geometryLane ?? 'automatic'),
+    gpuDrivenStandardPbrFrameResources:
+      prepared === undefined
+        ? undefined
         : {
-            gpuDrivenScene: frameGpuDriven.sceneTextureTables.scene,
-            gpuDrivenSceneSlotForEntity: frameGpuDriven.sceneTextureTables.slotForEntity,
-          }
-      : { gpuDrivenSceneMaterialBuffer: scene.scene.materialBuffer, gpuDrivenScene: scene.scene }),
-  };
-}
-
-/** Display-only composite scissor over every available volume member. */
-function compositeVolumeBounds(
-  camera: CameraSnapshot,
-  graphFog: ExtractedVolumetricFog | undefined,
-  viewProjection: Float32Array,
-) {
-  if (
-    camera.captureProjection !== undefined ||
-    camera.target !== undefined ||
-    camera.view !== undefined
-  ) {
-    return undefined;
-  }
-  if (graphFog?.status !== 'available' || graphFog.fog === undefined) return undefined;
-  const additional = graphFog.additional ?? [];
-  if (!additional.every((member) => member.status === 'available' && member.fog !== undefined))
-    return undefined;
-  return projectVolumeCompositeBounds(
-    [
-      graphFog.fog.bounds,
-      ...additional.flatMap((member) => (member.fog === undefined ? [] : [member.fog.bounds])),
-    ],
-    viewProjection,
-    camera.position,
-  );
+            ...prepared.standardPbrFrameResources,
+            ...(observation === undefined ? {} : { surfaceSubmissionObservation: observation }),
+          },
+    gpuDrivenSelection: prepared !== undefined && raster !== undefined ? selection : undefined,
+    gpuDrivenShadowPreparationArtifacts:
+      prepared !== undefined && raster !== undefined ? shadowArtifacts : undefined,
+    gpuDrivenShadowViews:
+      prepared !== undefined && raster !== undefined ? raster.shadowViewPool : undefined,
+    shadowDirectRequired:
+      prepared !== undefined && raster !== undefined ? raster.shadowDirectRequired : undefined,
+    gpuDrivenShadowBatchProjections:
+      prepared !== undefined && raster !== undefined
+        ? raster.shadowBatchProjections?.()
+        : undefined,
+    shadowSlotForEntity: scene?.slotForEntity,
+    gpuDrivenSceneMaterialBuffer: scene?.scene.materialBuffer,
+    gpuDrivenScene: scene?.scene ?? textures?.scene,
+    gpuDrivenSceneSlotForEntity: textures?.slotForEntity,
+  });
 }
 
 export function volumetricFogPassContext(
@@ -166,58 +99,66 @@ export function volumetricFogPassContext(
   viewProjection: Float32Array,
 ) {
   if (active === undefined) return {};
-  return {
-    volumetricFog: {
-      ...active,
-      compositeProjectedBounds: compositeVolumeBounds(camera, graphFog, viewProjection),
-    },
-  };
+  const additional = graphFog?.additional ?? [];
+  const compositeProjectedBounds =
+    camera.captureProjection === undefined &&
+    camera.target === undefined &&
+    camera.view === undefined &&
+    graphFog?.status === 'available' &&
+    graphFog.fog !== undefined &&
+    additional.every((m) => m.status === 'available' && m.fog !== undefined)
+      ? projectVolumeCompositeBounds(
+          [
+            graphFog.fog.bounds,
+            ...additional.flatMap((m) => (m.fog === undefined ? [] : [m.fog.bounds])),
+          ],
+          viewProjection,
+          camera.position,
+        )
+      : undefined;
+  return { volumetricFog: { ...active, compositeProjectedBounds } };
 }
 
-export function capturePassContext(
+export const capturePassContext = (
   cubeCapture: CubeCaptureFrameInput | undefined,
   planarCapture: ReturnType<PlanarCaptureState['current']>,
-) {
-  return {
-    ...(cubeCapture?.reflectionProbes === undefined
-      ? {}
-      : { reflectionProbes: cubeCapture.reflectionProbes }),
-    ...(cubeCapture?.captureDispatch === undefined
-      ? {}
-      : { captureDispatch: cubeCapture.captureDispatch }),
-    ...(planarCapture === undefined
-      ? {}
-      : { planarReflectionView: planarCapture.physical.resolveView }),
-  };
-}
+) =>
+  pickDefined({
+    reflectionProbes: cubeCapture?.reflectionProbes,
+    captureDispatch: cubeCapture?.captureDispatch,
+    planarReflectionView: planarCapture?.physical.resolveView,
+    planarReflectionPhysical: planarCapture?.physical,
+  });
 
 /** Shadow caster rows, cadence and capsule inputs consumed by the shadow passes. */
-export function shadowPassContext(
+export const shadowPassContext = (
   projection: PersistentShadowCasterProjection | undefined,
   cascadeCadence: CascadeCadence | undefined,
   capsuleShadowLight: _InternalRenderPipelineContext['capsuleShadowLight'],
   publishShadowRows: boolean,
   shadowValidatedOrdered: DrawRows,
   shadowMaterialRowBase: number,
-): Pick<
-  Partial<_InternalRenderPipelineContext>,
-  | 'shadowCasterBounds'
-  | 'directionalShadowCascadeMiss'
-  | 'capsuleShadowLight'
-  | 'shadowValidatedOrdered'
-  | 'shadowMaterialRowBase'
-  | 'shadowDispatch'
-> {
-  return {
-    ...(projection === undefined ? {} : { shadowCasterBounds: projection.worldBoundsOf }),
-    ...(cascadeCadence?.cascadeMiss === undefined
-      ? {}
-      : { directionalShadowCascadeMiss: cascadeCadence.cascadeMiss }),
-    ...(capsuleShadowLight === undefined ? {} : { capsuleShadowLight }),
-    ...(publishShadowRows ? { shadowValidatedOrdered, shadowMaterialRowBase } : {}),
-    ...(projection?.dispatch === undefined ? {} : { shadowDispatch: projection.dispatch }),
-  };
-}
+): Partial<
+  Pick<
+    _InternalRenderPipelineContext,
+    | 'shadowCasterBounds'
+    | 'shadowCasterRecordingBounds'
+    | 'directionalShadowCascadeMiss'
+    | 'capsuleShadowLight'
+    | 'shadowValidatedOrdered'
+    | 'shadowMaterialRowBase'
+    | 'shadowDispatch'
+  >
+> =>
+  pickDefined({
+    shadowCasterBounds: projection?.worldBoundsOf,
+    shadowCasterRecordingBounds: projection?.recordingWorldBoundsOf,
+    directionalShadowCascadeMiss: cascadeCadence?.cascadeMiss,
+    capsuleShadowLight,
+    shadowValidatedOrdered: publishShadowRows ? shadowValidatedOrdered : undefined,
+    shadowMaterialRowBase: publishShadowRows ? shadowMaterialRowBase : undefined,
+    shadowDispatch: projection?.dispatch,
+  });
 
 function submissionInputFailure(
   frameState: RenderFrameState,
@@ -227,19 +168,18 @@ function submissionInputFailure(
   shadowMeshInput: ShadowMeshInput | undefined,
   shadowLodToken: object | undefined,
 ): RendererOperationCause | undefined {
-  let code: string | undefined;
-  if (!diffuseGiFencesCurrent(gi)) code = 'frame-gi-input-stale';
-  else if (shadowPublication !== undefined && !shadowPublication.isCurrent())
-    code = 'frame-shadow-publication-stale';
-  else if (nativeScene?.retained !== undefined && !nativeScene.retained.isSourceCurrent())
-    code = 'frame-scene-source-stale';
-  else if (shadowMeshInput !== undefined && !shadowMeshInputCurrent(shadowMeshInput))
-    code = 'frame-shadow-mesh-stale';
-  else if (
-    shadowMeshInput !== undefined &&
-    frameState.directionalShadowLod?.token !== shadowLodToken
-  )
-    code = 'frame-shadow-lod-stale';
+  const code = !diffuseGiFencesCurrent(gi)
+    ? 'frame-gi-input-stale'
+    : shadowPublication !== undefined && !shadowPublication.isCurrent()
+      ? 'frame-shadow-publication-stale'
+      : nativeScene?.retained !== undefined && !nativeScene.retained.isSourceCurrent()
+        ? 'frame-scene-source-stale'
+        : shadowMeshInput !== undefined && !shadowMeshInputCurrent(shadowMeshInput)
+          ? 'frame-shadow-mesh-stale'
+          : shadowMeshInput !== undefined &&
+              frameState.directionalShadowLod?.token !== shadowLodToken
+            ? 'frame-shadow-lod-stale'
+            : undefined;
   return code === undefined
     ? undefined
     : {
@@ -249,11 +189,22 @@ function submissionInputFailure(
       };
 }
 
-/**
- * Stage what an accepted display submission commits for the prepared
- * GPU-driven frame. The Render World scene-row systems apply it in
- * RenderCommit; RenderCleanup aborts the frame otherwise.
- */
+function trackSubmittedResamples(
+  internals: RenderSystemInternals,
+  attempt: FrameRecordingAttempt,
+  done: Promise<void>,
+): void {
+  attempt.preparedGpuDriven?._trackSubmittedWork(done);
+  for (const pending of attempt.lightTextureResamples)
+    pending.work.submitted(done, (error) => internals.errorRegistry.fire(error));
+}
+
+function commitSubmittedResamples(attempt: FrameRecordingAttempt): void {
+  for (const pending of attempt.lightTextureResamples) pending.onSubmitted();
+  attempt.lightTextureResamples.length = 0;
+}
+
+/** Stage what an accepted display submission commits for the prepared GPU-driven frame. */
 export function stageGpuDrivenCommit(
   frameState: RenderFrameState,
   attempt: FrameRecordingAttempt,
@@ -266,10 +217,7 @@ export function stageGpuDrivenCommit(
   };
 }
 
-/**
- * Skin history/task buffers track accepted submissions independently of other
- * owners. Frames without any submission-sensitive owner submit without hooks.
- */
+/** Skin history/task buffers track accepted submissions independently of other owners. */
 export function frameSubmissionHooks(
   internals: RenderSystemInternals,
   frameState: RenderFrameState,
@@ -287,9 +235,8 @@ export function frameSubmissionHooks(
     shadowPublication === undefined &&
     nativeScene?.retained === undefined &&
     shadowMeshInput === undefined
-  ) {
+  )
     return undefined;
-  }
   if (hasDiffuseGiWork(gi)) requireGiSubmissions(internals);
   let rejection: RendererOperationCause | undefined;
   return {
@@ -309,15 +256,10 @@ export function frameSubmissionHooks(
       },
     },
     onSubmittedWork: (done: Promise<void>) => {
-      attempt.preparedGpuDriven?._trackSubmittedWork(done);
+      trackSubmittedResamples(internals, attempt, done);
       trackDiffuseGi(gi, done);
-      for (const pending of attempt.lightTextureResamples)
-        pending.work.submitted(done, (error) => internals.errorRegistry.fire(error));
     },
-    onSubmitted: () => {
-      for (const pending of attempt.lightTextureResamples) pending.onSubmitted();
-      attempt.lightTextureResamples.length = 0;
-    },
+    onSubmitted: () => commitSubmittedResamples(attempt),
     ...(hasDiffuseGiWork(gi) ? { gi } : {}),
   };
 }
@@ -325,25 +267,17 @@ export function frameSubmissionHooks(
 /** Capture-only frames submit their capture graphs and readbacks, never a display picture. */
 export function encodeCaptureOnlyFrame(
   internals: RenderSystemInternals,
-  _frameState: RenderFrameState,
   attempt: FrameRecordingAttempt,
   encoder: RhiCommandEncoder,
-  readbackLayers: readonly RenderTargetLayerWrite[],
   nativeScene: PersistentGpuDrivenState | undefined,
 ): import('../assembly/frame-recording').RecordedView {
-  recordContext(internals).encodeRenderTargetReadbacks?.(encoder, readbackLayers);
+  recordContext(internals).encodeRenderTargetReadbacks?.(encoder);
   return {
     beforeSubmit: internals.beforeSubmit,
     ...(nativeScene?.retained === undefined
       ? {}
-      : {
-          isCurrent: () => nativeScene.retained?.isSourceCurrent() === true,
-        }),
-    onSubmittedWork: (done: Promise<void>) => {
-      attempt.preparedGpuDriven?._trackSubmittedWork(done);
-      for (const pending of attempt.lightTextureResamples)
-        pending.work.submitted(done, (error) => internals.errorRegistry.fire(error));
-    },
+      : { isCurrent: () => nativeScene.retained?.isSourceCurrent() === true }),
+    onSubmittedWork: (done: Promise<void>) => trackSubmittedResamples(internals, attempt, done),
     reportError: (error: RhiError) => internals.errorRegistry.fire(error),
   };
 }
@@ -355,24 +289,18 @@ export function settleCaptureOnlyFrame(
   result: import('../assembly/renderer-frame-transaction').RendererFrameStageResult<void>,
 ): boolean {
   attempt.submitted = result.ok;
-  const captured = attempt.captureFrames.length > 0 || attempt.probeCaptureFrames.length > 0;
+  const batch = attempt.captureBatch;
+  const captured = batch !== undefined && (batch.cube.length > 0 || batch.probes.length > 0);
   frameState.frameOutputs.sceneSubmitted = attempt.submitted && captured;
   if (!attempt.submitted) return false;
-  for (const pending of attempt.lightTextureResamples) pending.onSubmitted();
-  attempt.lightTextureResamples.length = 0;
-  for (const capture of attempt.captureFrames)
-    internals.markRenderTargetSubmitted?.(capture.work.target, capture.work.physical);
+  commitSubmittedResamples(attempt);
   if (captured)
     attempt.captureCompletion =
       internals.gpuPassTimingSubmittedWork ?? internals.device.queue.onSubmittedWorkDone();
   return true;
 }
 
-/**
- * Stage the submitted shadow candidate. The Render World light systems promote
- * it in RenderCommit for an accepted scene submission, or release it in
- * RenderCleanup; recording never advances shadow history itself.
- */
+/** Stage the submitted shadow candidate for RenderCommit promotion or RenderCleanup release. */
 export function stageSubmittedShadows(
   frameState: RenderFrameState,
   cascadeCadence: CascadeCadence | undefined,
@@ -390,6 +318,5 @@ export function stageShadowMeshLease(
   frameState: RenderFrameState,
   lease: ShadowMeshInput | undefined,
 ): void {
-  if (lease === undefined) return;
-  frameState.shadowCandidate = { ...frameState.shadowCandidate, lease };
+  if (lease !== undefined) frameState.shadowCandidate = { ...frameState.shadowCandidate, lease };
 }

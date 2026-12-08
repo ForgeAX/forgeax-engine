@@ -3,6 +3,7 @@ import { buildVisibilityDistanceField, createBoxGeometry } from '@forgeax/engine
 import { expect, it } from 'vitest';
 import { packSdfScene, type SdfMeshInstance } from '../../raytracing/sdf-query';
 import { packWorldBoundsPool, WORLD_BOUNDS_HEADER_BYTES } from '../../raytracing/world-bounds-pool';
+import { WORLD_SDF_CLEARANCE_WGSL } from '../../raytracing/world-clearance';
 import { worldTraversalWgsl } from '../../raytracing/world-traversal';
 import { createProbeGlobalMesh } from './probe-global.fixture';
 
@@ -205,6 +206,7 @@ it('never certifies past authored geometry across hole phases, transforms, thin 
     const module = device.createShaderModule({
       code:
         worldTraversalWgsl('global-sdf') +
+        WORLD_SDF_CLEARANCE_WGSL +
         `
 @group(0) @binding(7) var<storage,read> tests: array<Ray>;
 // The clearance diagnostic does not invoke the software World trace.

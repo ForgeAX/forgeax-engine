@@ -3,7 +3,7 @@ import { World } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { Camera, perspective, type Renderer } from '@forgeax/engine-render';
 import { createRenderer } from '@forgeax/engine-runtime';
-import { createApp } from '../create-app';
+import { createAppFromAssemble as createApp } from '../app-assembly';
 import { testPlatform } from './platform-fixture';
 
 const plugin: Plugin = animationPlugin();

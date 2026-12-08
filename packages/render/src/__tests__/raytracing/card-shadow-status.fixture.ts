@@ -28,7 +28,7 @@ export function frozenCardStatusQuery(source: string) {
  if(receiverCase.control.z!=1u||receiverCase.control.w!=${CONTROLLED_CARD_RECEIVER_TAG}u||receiverCase.control.x!=cards[tile].ids.x||frame.expectedSource.w!=1u){return none;}
  let point=sdfIntervalVector(receiverCase.originLo.xyz,receiverCase.originHi.xyz);
  if(!sdfIntervalVectorValid(point)){return none;}
- return CardCanonicalReceiver(point,receiverCase.control.x,receiverCase.control.y,1u);`,
+ return CardCanonicalReceiver(point,receiverCase.control.x,receiverCase.control.y,1u,0u);`,
   );
   const contact = replaceBody(
     receiver,

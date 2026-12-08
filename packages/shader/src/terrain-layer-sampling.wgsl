@@ -7,13 +7,15 @@ struct TerrainLayerSample {
   orm: vec3<f32>,
   emission: vec3<f32>,
 }
-fn terrain_layer(index: i32, input: SurfaceInput) -> TerrainLayerSample {
+// Layers repeat in Terrain-local metres, continuous across sections. The caller takes
+// the position derivatives once, in uniform control flow, and scales them per layer.
+fn terrain_layer(index: i32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> TerrainLayerSample {
   // The admitted roster uses -1 for the neutral layer; author indices start at 0.
   let layer = index + 1;
   return TerrainLayerSample(
-    textureSampleLevel(terrainColorLayers, terrainColorLayers_sampler, input.uv0, layer, 0.0),
-    textureSampleLevel(terrainNormalHeightLayers, terrainNormalHeightLayers_sampler, input.uv0, layer, 0.0),
-    textureSampleLevel(terrainOrmLayers, terrainOrmLayers_sampler, input.uv0, layer, 0.0).xyz,
-    textureSampleLevel(terrainEmissionLayers, terrainEmissionLayers_sampler, input.uv0, layer, 0.0).xyz,
+    textureSampleGrad(terrainColorLayers, terrainColorLayers_sampler, uv, layer, ddx, ddy),
+    textureSampleGrad(terrainNormalHeightLayers, terrainNormalHeightLayers_sampler, uv, layer, ddx, ddy),
+    textureSampleGrad(terrainOrmLayers, terrainOrmLayers_sampler, uv, layer, ddx, ddy).xyz,
+    textureSampleGrad(terrainEmissionLayers, terrainEmissionLayers_sampler, uv, layer, ddx, ddy).xyz,
   );
 }

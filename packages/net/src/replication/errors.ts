@@ -1,3 +1,4 @@
+import { DomainError, type ErrorFields } from '@forgeax/engine-types';
 export type NetErrorDetailByCode = {
   'handshake-profile-mismatch': {
     readonly localFingerprint: string;
@@ -51,23 +52,10 @@ export type NetErrorCode = keyof NetErrorDetailByCode;
 export type NetErrorDetailFor<C extends NetErrorCode> = NetErrorDetailByCode[C];
 export type NetErrorDetail = NetErrorDetailFor<NetErrorCode>;
 
-class NetErrorClass extends Error {
-  readonly code: NetErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: NetErrorDetail;
-  constructor(args: {
-    code: NetErrorCode;
-    expected: string;
-    hint: string;
-    detail: NetErrorDetail;
-  }) {
-    super(`[NetError ${args.code}] expected: ${args.expected}; hint: ${args.hint}`);
-    this.name = 'NetError';
-    this.code = args.code;
-    this.expected = args.expected;
-    this.hint = args.hint;
-    this.detail = args.detail;
+class NetErrorClass extends DomainError<NetErrorCode, NetErrorDetail> {
+  declare readonly detail: NetErrorDetail;
+  constructor(args: ErrorFields<NetErrorCode, NetErrorDetail>) {
+    super('NetError', args.code, args.expected, args.hint, args.detail);
   }
 }
 

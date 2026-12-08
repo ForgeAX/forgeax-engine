@@ -14,6 +14,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { availableRunnerMemory } from '../lib/available-runner-memory.mjs';
 
 import { runGroups } from '../lib/run-bounded-groups.mjs';
 import {
@@ -23,7 +24,11 @@ import {
   shaderProducerHeapSize,
   shaderSourceCompileWorkers,
 } from '../lib/runner-resources.mjs';
-import { coreDeferredCoverageFiles, localModelingShowcases } from './core-validation.mjs';
+import {
+  coreDeferredCoverageFiles,
+  dailyModelingStressFiles,
+  localModelingShowcases,
+} from './core-validation.mjs';
 import {
   baselineGroupResult,
   loadCoverageBaseline,
@@ -216,16 +221,28 @@ const isolatedCoverageFileSets = [
     // Run 41703381180 crossed the unchanged 30 s fractional-sharpness oracle
     // while ordinary coverage children shared its lane. Run 41959265373 also
     // crossed the unchanged 30 s near-coil case under the 16-way Modeling load.
-    // Keep both files sequential in this exclusive single-worker child; retain
-    // the measured 60 s subd cost plus the conservative 65 s sweep reservation.
+    // Run 46131584275 also reached 80.8 s in the 60 s wrapped-cable case.
+    // Reserve the complete isolated cable file (57.5 s) beside both sweep owners.
     project: '@forgeax/engine-modeling',
     files: [
       'packages/modeling/src/__tests__/subd-crease.unit.test.ts',
       'packages/modeling/src/__tests__/sweep.unit.test.ts',
+      'packages/modeling/src/__tests__/recipe-cable.unit.test.ts',
+      // The tube/plate march crossed its 60 s limit in a parallel coverage child.
+      'packages/modeling/src/brep/__tests__/ssi/nurbs-nurbs.unit.test.ts',
+    ],
+    // The daily perf step owns the analytic hook. Full coverage instruments it
+    // beside the serial geometry cases under its original 120-second limits.
+    fullModelingFiles: [
+      'packages/modeling/src/brep/__tests__/ssi/intersect-nurbs-analytic-hook.unit.test.ts',
+      'packages/modeling/src/__tests__/scan-motion-bound.unit.test.ts',
+      'packages/modeling/src/brep/__tests__/ssi/ssi-nurbs-analytic.unit.test.ts',
+      // The hood-linkage example overlapped the entire E1 corpus in run 46250969658.
+      'packages/modeling/src/brep/__tests__/e1/e1-corpus.unit.test.ts',
     ],
     receiptLabel: 'packages/modeling/src/__tests__/subd-crease.unit.test.ts',
     weight: 60,
-    reservationWeight: 125,
+    reservationWeight: 245,
     packagesOnly: true,
   },
   {
@@ -488,6 +505,14 @@ const isolatedCoverageFileSets = [
   },
   devkitNativeWorkers,
   devkitNativeScene,
+  {
+    // All four production Rollup module graphs must finish within their original
+    // 15 s case limits. The cold 3D graph exceeded that bound in shared coverage.
+    project: '@forgeax/engine-devkit',
+    files: ['packages/devkit/src/__tests__/physics-backend-closure.integration.test.ts'],
+    batch: 'source-contracts',
+    weight: 30,
+  },
   {
     project: '@forgeax/engine-devkit',
     // Keep the Vite process-owner fixture exclusive without GPU admission.
@@ -781,11 +806,11 @@ export function parseArgs(argv) {
       `--shard-index must be below --shard-count ${options.shardCount}, got ${options.shardIndex}`,
     );
   }
-  if (!options.coverage && (options.shardCount > 1 || options.mergeShards !== null)) {
-    throw new Error('coverage shards and --merge-shards require coverage mode');
+  if (!options.coverage && options.mergeShards !== null) {
+    throw new Error('--merge-shards requires coverage mode');
   }
   validateTypecheckOnlyOptions(options);
-  if (options.shardCount > 1 && options.shardOutputDir === null) {
+  if (options.coverage && options.shardCount > 1 && options.shardOutputDir === null) {
     throw new Error('--shard-count above 1 requires --shard-output-dir');
   }
   if (options.mergeShards !== null && (options.shardCount > 1 || options.shardOutputDir !== null)) {
@@ -803,14 +828,38 @@ function validateTypecheckOnlyOptions(options) {
   }
 }
 
+// Packages removed after the recorded Coverage receipts keep their roster slot,
+// so the chunks and timing identities of the eighty-project prefix stay stable.
+// They have no Vitest project and are dropped from every command line.
+export const retiredCoverageProjects = Object.freeze([
+  '@forgeax/engine-dsh',
+  '@forgeax/engine-intelligence',
+  '@forgeax/engine-intelligence-dsh',
+  '@forgeax/engine-intelligence-fake',
+  '@forgeax/engine-interaction',
+  '@forgeax/engine-npc',
+]);
+
+/** Roster names that still own a Vitest project. */
+export function runnableProjects(projects) {
+  return projects.filter((project) => !retiredCoverageProjects.includes(project));
+}
+
 function packageProjectNames() {
-  return readdirSync(path.join(rootDir, 'packages'), { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => path.join(rootDir, 'packages', entry.name, 'package.json'))
-    .filter((manifestPath) => existsSync(manifestPath))
-    .map((manifestPath) => JSON.parse(readFileSync(manifestPath, 'utf8')).name)
-    .filter((name) => typeof name === 'string' && name.startsWith('@forgeax/'))
-    .sort();
+  return [
+    ...readdirSync(path.join(rootDir, 'packages'), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(rootDir, 'packages', entry.name, 'package.json'))
+      .filter((manifestPath) => existsSync(manifestPath))
+      .map((manifestPath) => JSON.parse(readFileSync(manifestPath, 'utf8')).name)
+      .filter(
+        (name) =>
+          typeof name === 'string' &&
+          name !== '@forgeax/engine-render-kernel' &&
+          (name === '@forgeax/engine' || name.startsWith('@forgeax/engine-')),
+      ),
+    ...retiredCoverageProjects,
+  ].sort();
 }
 
 // These registered Node app projects cook ordinary CPU assets or exercise DOM
@@ -921,11 +970,11 @@ function coalesceCoverageBatches(groups) {
 
 function currentCoverageReplays(applicableRuns, currentCohort) {
   if (!currentCohort) return applicableRuns;
-  if (currentCohort.validationProfile !== 'core') return [currentCohort];
-  // Daily cohorts share one execution profile. A fresh observation may change
-  // the preferred layout, but it cannot erase an earlier daily replay window.
+  if (currentCohort.validationProfile === undefined) return [currentCohort];
+  // A partial run cannot erase an earlier complete cohort for the same profile.
   return applicableRuns.filter(
-    (run) => run.validationProfile === 'core' && run.requiredProjects?.length,
+    (run) =>
+      run.validationProfile === currentCohort.validationProfile && run.requiredProjects?.length,
   );
 }
 
@@ -971,6 +1020,22 @@ export function coverageGroups(
   );
   const fileSets = (isolateFiles ? isolatedCoverageFileSets : unitNativeFileSets)
     .filter(({ project }) => projects.includes(project))
+    .map((group) => {
+      if (
+        !group.fullModelingFiles ||
+        historicalModeling ||
+        environment.FORGEAX_CI_CORE_VALIDATION === '1'
+      )
+        return group;
+      return {
+        ...group,
+        files: [...group.files, ...group.fullModelingFiles],
+        reservationWeight: group.fullModelingFiles.reduce(
+          (seconds, file) => seconds + Math.ceil(modelingTimings.fullProfile.files[file]),
+          group.reservationWeight,
+        ),
+      };
+    })
     .filter(({ files }) => !files.every((file) => deferredCoverage.has(file)))
     .flatMap((group) => {
       if (
@@ -1056,15 +1121,19 @@ export function coverageGroups(
       // measurements and baseline reuse for the compact roster.
       const compact = modeling && compactModeling;
       const count = compact ? coreModelingPartitions : partition.count;
+      const partitionExcludes = compact
+        ? [...group.excludes, ...dailyModelingStressFiles]
+        : group.excludes;
       const weight = modeling
         ? modelingPartitionWeight(
             count,
-            [...group.excludes, ...(isolateFiles ? uninstrumentedFiles : [])],
+            [...partitionExcludes, ...(isolateFiles ? uninstrumentedFiles : [])],
             compact,
           )
         : 0;
       return Array.from({ length: count }, (_value, index) => ({
         ...group,
+        excludes: partitionExcludes,
         label: `${group.label}:shard-${index + 1}-of-${count}`,
         shard: `${index + 1}/${count}`,
         // Admit the unsplit broad imports before fine-partition backfill. A
@@ -1170,9 +1239,10 @@ export function scheduledGroupOrder(
   groups,
   { coverage, localGpuLease, typecheck = false, coverageOrder },
 ) {
-  const order = coverage
-    ? [...(coverageOrder ?? coverageGroupOrder(groups, typecheck))]
-    : groups.map((_group, index) => index);
+  const order =
+    coverage || coverageOrder
+      ? [...(coverageOrder ?? coverageGroupOrder(groups, typecheck))]
+      : groups.map((_group, index) => index);
   const isNative = (index) =>
     groups[index].gpuLease === true ||
     groups[index].files?.some((file) => devkitNativeUnitFiles.includes(file));
@@ -1254,21 +1324,51 @@ function coverageModel(groups, shardCount, typecheck) {
     exclusive: groups.map(isExclusiveCoverageGroup),
     shardCount,
     typecheck,
+    groupCount: groups.length,
+    parallelGroups: new Int32Array(shardCount * groups.length),
+    exclusiveGroups: new Int32Array(shardCount * groups.length),
+    parallelCounts: new Int32Array(shardCount),
+    exclusiveCounts: new Int32Array(shardCount),
     scratch: new Float64Array(shardCount * 3),
   };
 }
 
-// Synchronous call-local scratch; neither assignment nor recorded costs change.
-function evaluateCoverageLanes(model, assignment, weights) {
-  const lanes = model.scratch;
-  lanes.fill(0);
-  if (model.typecheck && model.shardCount > 1) lanes[0] = lanes[1] = typecheckSeconds;
+// All retained timing scenarios use the same ordered children for this candidate.
+function orderCoverageLanes(model, assignment) {
+  model.parallelCounts.fill(0);
+  model.exclusiveCounts.fill(0);
   for (const index of model.order) {
     const shard = assignment[index];
     if (shard < 0) continue;
+    const laneStart = shard * model.groupCount;
+    if (model.exclusive[index]) {
+      model.exclusiveGroups[laneStart + model.exclusiveCounts[shard]++] = index;
+    } else {
+      model.parallelGroups[laneStart + model.parallelCounts[shard]++] = index;
+    }
+  }
+}
+
+function evaluateCoverageLanes(model, weights) {
+  const lanes = model.scratch;
+  for (let shard = 0; shard < model.shardCount; shard++) {
+    const start = shard * model.groupCount;
+    const preflight = shard === 0 && model.typecheck && model.shardCount > 1 ? typecheckSeconds : 0;
+    let first = preflight;
+    let second = preflight;
+    let exclusive = 0;
+    for (let slot = start; slot < start + model.parallelCounts[shard]; slot++) {
+      const seconds = weights[model.parallelGroups[slot]];
+      if (first <= second) first += seconds;
+      else second += seconds;
+    }
+    for (let slot = start; slot < start + model.exclusiveCounts[shard]; slot++) {
+      exclusive += weights[model.exclusiveGroups[slot]];
+    }
     const base = shard * 3;
-    const slot = model.exclusive[index] ? 2 : lanes[base] <= lanes[base + 1] ? 0 : 1;
-    lanes[base + slot] += weights[index];
+    lanes[base] = first;
+    lanes[base + 1] = second;
+    lanes[base + 2] = exclusive;
   }
   return lanes;
 }
@@ -1296,7 +1396,8 @@ export function coverageAssignmentLaneFinishes(
     useReservation,
     reservationMode,
   );
-  const lanes = evaluateCoverageLanes(model, assignment, weights);
+  orderCoverageLanes(model, assignment);
+  const lanes = evaluateCoverageLanes(model, weights);
   return Array.from({ length: shardCount }, (_, shard) => coverageModelFinish(lanes, shard));
 }
 
@@ -1634,8 +1735,9 @@ function coverageAssignmentMetrics(groups, assignment, shardCount, typecheck) {
   let finish = 0,
     spread = 0;
   const violations = [];
+  orderCoverageLanes(model, assignment);
   for (const scenario of inputs.scenarios) {
-    const lanes = evaluateCoverageLanes(model, assignment, scenario.weights);
+    const lanes = evaluateCoverageLanes(model, scenario.weights);
     for (let shard = 0; shard < shardCount; shard++) {
       const seconds = coverageModelFinish(lanes, shard) * scenario.scale;
       finish = Math.max(finish, seconds);
@@ -1643,7 +1745,7 @@ function coverageAssignmentMetrics(groups, assignment, shardCount, typecheck) {
       if (seconds > 2300) violations.push(seconds - 2300);
     }
   }
-  const reserved = evaluateCoverageLanes(model, assignment, inputs.reservation);
+  const reserved = evaluateCoverageLanes(model, inputs.reservation);
   const reservation = Math.max(
     ...Array.from({ length: shardCount }, (_, shard) => coverageModelFinish(reserved, shard)),
   );
@@ -2295,7 +2397,7 @@ export function buildTypecheckArgs({ cliPath, projects, maxWorkers }) {
   return [
     cliPath,
     'run',
-    ...projects.flatMap((project) => ['--project', project]),
+    ...runnableProjects(projects).flatMap((project) => ['--project', project]),
     `--maxWorkers=${maxWorkers}`,
     '--typecheck.only',
     '--reporter=default',
@@ -2348,7 +2450,13 @@ async function runSerialCoveragePreflights({ cliPath, projects }) {
 
 // Ordinary files retain isolation and share the same bounded worker budget.
 // Explicit source owners stay serial, including multi-file cold publications.
-export function coverageGroupMaxWorkers(group, options, resources, groupConcurrency) {
+export function coverageGroupMaxWorkers(
+  group,
+  options,
+  resources,
+  groupConcurrency,
+  availableBytes = resources.memoryBytes,
+) {
   if (!options.coverage) return options.maxWorkers;
   if (isExclusiveCoverageGroup(group)) return 1;
   const requested =
@@ -2359,7 +2467,8 @@ export function coverageGroupMaxWorkers(group, options, resources, groupConcurre
   const memoryBudget = Math.floor(
     ((resources.memoryBytes / 1024 ** 3 - 3) / groupConcurrency - 1) / 2,
   );
-  return Math.max(1, Math.min(requested, cpuBudget, memoryBudget));
+  const liveBudget = Math.floor((availableBytes / 1024 ** 3 - 2) / 2);
+  return Math.max(1, Math.min(requested, cpuBudget, memoryBudget, liveBudget));
 }
 
 function coverageSourceCompilerBudget(group, resources, requested) {
@@ -2389,6 +2498,12 @@ export function coverageGroupEnvironment(
 ) {
   const childEnvironment = { ...environment };
   delete childEnvironment.FORGEAX_SHADER_COMPILE_DIAGNOSTICS;
+  if (
+    environment.GITHUB_ACTIONS === 'true' &&
+    environment.DISPLAY &&
+    group.files?.includes(devkitNativeWorkers.files[0])
+  )
+    childEnvironment.FORGEAX_BROWSER_HEADLESS ??= '0';
   if (!group.sourceCompilation)
     return { ...childEnvironment, FORGEAX_SHADER_COMPILE_WORKERS: String(shaderWorkers) };
   if (!isExclusiveCoverageGroup(group))
@@ -2409,6 +2524,7 @@ export function buildGroupArgs({
   group,
   maxWorkers,
   coverage,
+  typecheck = true,
   vitestArgs = [],
   coverageDir,
   reportPath,
@@ -2416,7 +2532,7 @@ export function buildGroupArgs({
   const args = [
     cliPath,
     'run',
-    ...group.projects.flatMap((project) => ['--project', project]),
+    ...runnableProjects(group.projects).flatMap((project) => ['--project', project]),
     ...group.files,
     ...(group.shard ? [`--shard=${group.shard}`] : []),
     `--maxWorkers=${maxWorkers}`,
@@ -2424,6 +2540,7 @@ export function buildGroupArgs({
   if (!coverage) {
     return [
       ...args,
+      ...(!typecheck ? ['--typecheck.enabled=false'] : []),
       ...group.excludes.map(
         (file) => `--exclude=${path.resolve(rootDir, file).replaceAll('\\', '/')}`,
       ),
@@ -2466,6 +2583,7 @@ async function runGroup({
   groupIndex,
   maxWorkers,
   coverage,
+  typecheck = true,
   vitestArgs,
   runChildImpl = runChild,
 }) {
@@ -2479,11 +2597,12 @@ async function runGroup({
     group,
     maxWorkers,
     coverage,
+    typecheck,
     vitestArgs,
     coverageDir,
     reportPath,
   });
-  const child = await runChildImpl(args);
+  const child = await runChildImpl(args, tempDir);
   const stdout = child.stdout ? Buffer.concat(child.stdout).toString('utf8') : '';
   const stderr = child.stderr ? Buffer.concat(child.stderr).toString('utf8') : '';
   const log = child.output ?? `${stdout}${stderr}`;
@@ -2745,7 +2864,7 @@ function groupExecutionConcurrency(options, resources) {
     options.groupConcurrency === 'auto'
       ? coverageGroupConcurrency(resources)
       : options.groupConcurrency;
-  if (!options.coverage && concurrency > 1 && options.maxWorkers > 1) {
+  if (options.coverage && concurrency > 1 && options.maxWorkers > 1) {
     throw new Error(
       'concurrent groups require --max-workers=1 to preserve the isolated coverage memory bound',
     );
@@ -2766,7 +2885,9 @@ async function coverageShardBaseline(options, groups) {
 
 async function main(options) {
   const projects = resolveProjects(options);
-  const groups = coverageGroups(projects, options.groupSize, { isolateFiles: options.coverage });
+  const groups = coverageGroups(projects, options.groupSize, {
+    isolateFiles: options.coverage || options.shardCount > 1,
+  });
   if (options.mergeShards !== null) {
     mergeShards({ options, groups });
     return;
@@ -2840,6 +2961,15 @@ async function main(options) {
       concurrency: groupConcurrency,
       order: groupOrder,
       isExclusive: isExclusiveCoverageGroup,
+      canOverlap: (group) => {
+        if (!options.coverage) return true;
+        const available = availableRunnerMemory(resources);
+        if (available >= 4 * 1024 ** 3) return true;
+        process.stderr.write(
+          `[vitest] waiting for the active group before ${group.label}: ${available} bytes available\n`,
+        );
+        return false;
+      },
       runGroupImpl: async (group, index) => {
         const startedAt = Date.now();
         const label = `Vitest group ${group.label}`;
@@ -2860,7 +2990,13 @@ async function main(options) {
             return { ...cached, inherited: { group: group.label, source, run, job, artifact } };
           }
         }
-        const maxWorkers = coverageGroupMaxWorkers(group, options, resources, groupConcurrency);
+        const maxWorkers = coverageGroupMaxWorkers(
+          group,
+          options,
+          resources,
+          groupConcurrency,
+          availableRunnerMemory(resources),
+        );
         const shaderWorkers = group.sourceCompilation
           ? coverageSourceCompilerBudget(
               group,
@@ -2886,11 +3022,15 @@ async function main(options) {
             groupIndex: index + 1,
             maxWorkers,
             coverage: options.coverage,
+            typecheck: options.typecheck,
             vitestArgs: options.vitestArgs,
-            runChildImpl: (args) => {
+            runChildImpl: (args, tempDir) => {
               // Copy after local GPU admission so the child inherits its held lease.
               const env = coverageGroupEnvironment(group, resources, shaderWorkers);
-              if (options.coverage) env.NODE_DISABLE_COMPILE_CACHE = '1';
+              if (tempDir !== null) {
+                env.NODE_DISABLE_COMPILE_CACHE = '1';
+                env.FORGEAX_RENDER_FIXTURE_DIR = tempDir;
+              }
               return runBrowserCommandImpl
                 ? runBrowserCommandImpl([process.execPath, ...args], { label, env })
                 : runChild(args, {

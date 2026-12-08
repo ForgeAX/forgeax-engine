@@ -74,7 +74,6 @@ export function estimateSsrSpatialMemory(
     readonly execution?: 'compute' | 'fragment';
     readonly forward?: boolean;
     readonly water?: boolean;
-    readonly forwardSampleCount?: 1 | 4;
     readonly depthPyramidBytes?: number | undefined;
     readonly resolutionScale?: number | undefined;
   } = {},
@@ -96,14 +95,9 @@ export function estimateSsrSpatialMemory(
     SSR_RGBA16FLOAT_BYTES_PER_PIXEL,
   );
   const fragmentScratchBytes = options.execution === 'fragment' ? depthPyramidBytes + 16 : 0;
-  // Conservative incremental Forward demand: center depth (8), packed
-  // normal/roughness (4), temporal-v1 (8), BRDF response (8), and Base Pass
-  // surface attributes (8). MSAA retains all three source attachments until resolve.
-  // Count all inputs even when another consumer already demanded them.
+  // Conservative incremental demand for portable non-deferred callers.
   const forwardInputsBytes =
-    options.forward === true
-      ? byteCount(extent.width, extent.height, 36 + (options.forwardSampleCount === 4 ? 96 : 0))
-      : 0;
+    options.forward === true ? byteCount(extent.width, extent.height, 36) : 0;
   const ssrOwnedBytes =
     fragmentScratchBytes +
     sceneColorBytes +
@@ -130,16 +124,29 @@ export function estimateSsrSpatialMemory(
   });
 }
 
-function texture<FrameCtx extends RenderGraphFrame>(
+function create2dTarget<
+  FrameCtx extends RenderGraphFrame,
+  Format extends typeof SSR_TRACE_FORMAT | 'r32float',
+>(
   graph: RenderGraphBuilder<FrameCtx>,
   label: string,
-  format: typeof SSR_TRACE_FORMAT,
+  format: Format,
   extent: DepthPyramidExtent,
-): Result<SsrSpatialTexture, RenderGraphError> {
+  domain?: 'linear-hdr',
+): Result<
+  {
+    readonly texture: GraphTexture;
+    readonly view: GraphTextureView;
+    readonly width: number;
+    readonly height: number;
+    readonly format: Format;
+  },
+  RenderGraphError
+> {
   const created = graph.createTexture(label, {
     format,
     size: { width: extent.width, height: extent.height },
-    domain: 'linear-hdr',
+    ...(domain === undefined ? {} : { domain }),
   });
   if (!created.ok) return created;
   const view = graph.view(created.value, { label: `${label}.view`, dimension: '2d' });
@@ -162,18 +169,16 @@ export function createSsrSpatialResources<FrameCtx extends RenderGraphFrame>(
   water = false,
 ): Result<SsrSpatialResources, RenderGraphError> {
   const traceExtent = ssrTraceExtent(extent, resolutionScale);
-  const trace = texture(graph, `${label}-trace`, SSR_TRACE_FORMAT, traceExtent);
+  const trace = create2dTarget(
+    graph,
+    `${label}-trace`,
+    SSR_TRACE_FORMAT,
+    traceExtent,
+    'linear-hdr',
+  );
   if (!trace.ok) return trace;
   if (water) return ok({ trace: trace.value });
-  const hitTexture = graph.createTexture(`${label}-hit-reactivity`, {
-    format: 'r32float',
-    size: traceExtent,
-  });
-  if (!hitTexture.ok) return hitTexture;
-  const hitReactivity = graph.view(hitTexture.value, {
-    label: `${label}-hit-reactivity.view`,
-    dimension: '2d',
-  });
+  const hitReactivity = create2dTarget(graph, `${label}-hit-reactivity`, 'r32float', traceExtent);
   if (!hitReactivity.ok) return hitReactivity;
-  return ok({ trace: trace.value, hitReactivity: hitReactivity.value });
+  return ok({ trace: trace.value, hitReactivity: hitReactivity.value.view });
 }

@@ -13,7 +13,7 @@ Do this once per game, before the first edit under `assets/` (a page, minutes no
 1. Read the [engine overview](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md) (capabilities, boundaries, gaps),
    skim the [capability catalog](skills/forgeax-engine-authoring/references/feature-catalog.md) and the [API index](skills/forgeax-engine-authoring/references/api-index.md)
    (both are generated for the installed Engine version), then the Quick contract of each skill the game touches (frame loop and input: `forgeax-engine-app`;
-   camera, lights, sky and post: `forgeax-engine-render-pipeline`; physics; vfx; audio; modeling).
+   camera, lights, sky and post: `forgeax-engine-render-pipeline`; water: `forgeax-engine-water`; physics; vfx; audio; modeling).
 2. Write `docs/engine-plan.md`: one row per feature the game needs, as
    need -> engine capability (skill or API) -> entry point -> limit or gap.
 3. Build every feature on the capability named in its row. Before writing a helper, mesh builder,

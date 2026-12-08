@@ -1,3 +1,4 @@
+import { err } from '@forgeax/engine-types';
 // @forgeax/engine-render-graph/src/errors.ts — RenderGraphError closed-union
 // error model + Result<T, E>.
 //
@@ -209,6 +210,10 @@ export interface LifecycleDetail {
  * - `.detail` — narrowed payload per code variant.
  */
 export class RenderGraphError extends Error {
+  static failure(args: RenderGraphErrorConstructorArgs, options?: ErrorOptions) {
+    return err(new RenderGraphError(args, options));
+  }
+
   readonly code: RenderGraphErrorCode;
   readonly expected: string;
   readonly hint: string;

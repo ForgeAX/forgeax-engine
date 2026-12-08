@@ -9,7 +9,7 @@ struct PrefilterUniforms {
   level: f32,
   face: f32,
   sourceIsCameraCube: f32,
-  _padding: f32,
+  baseBlurSigma: f32,
 };
 @group(0) @binding(1) var<uniform> params: PrefilterUniforms;
 @group(1) @binding(0) var envCube: texture_cube<f32>;
@@ -37,7 +37,27 @@ fn prefilterEnv_fs(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32
       if (abs(N.x) >= max(abs(N.y), abs(N.z))) { sourceDirection.z = -sourceDirection.z; }
       else { sourceDirection.x = -sourceDirection.x; }
     }
-    return vec4<f32>(textureSampleLevel(envCube, envSampler, sourceDirection, 0.0).rgb, 1.0);
+    if (params.baseBlurSigma <= 0.0) {
+      return vec4<f32>(textureSampleLevel(envCube, envSampler, sourceDirection, 0.0).rgb, 1.0);
+    }
+    let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(sourceDirection.y) < 0.99);
+    let tangent = normalize(cross(up, sourceDirection));
+    let bitangent = cross(sourceDirection, tangent);
+    let sigma = clamp(params.baseBlurSigma, 0.0, 0.5);
+    let step = sigma * 0.75;
+    let invTwoSigmaSq = 0.5 / max(sigma * sigma, 1e-6);
+    var blurSum = vec3<f32>(0.0);
+    var blurWeight = 0.0;
+    for (var dy = -2; dy <= 2; dy++) {
+      for (var dx = -2; dx <= 2; dx++) {
+        let off = vec2<f32>(f32(dx), f32(dy)) * step;
+        let w = exp(-dot(off, off) * invTwoSigmaSq);
+        let dir = normalize(sourceDirection + tangent * off.x + bitangent * off.y);
+        blurSum += textureSampleLevel(envCube, envSampler, dir, 0.0).rgb * w;
+        blurWeight += w;
+      }
+    }
+    return vec4<f32>(blurSum / max(blurWeight, 1e-6), 1.0);
   }
   let targetRoughness = params.level / (maxMip + 2.0);
   let previous = (params.level - 1.0) / (maxMip + 2.0);

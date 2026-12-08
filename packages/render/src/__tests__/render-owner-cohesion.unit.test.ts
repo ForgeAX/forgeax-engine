@@ -44,9 +44,10 @@ describe('render owner cohesion', () => {
     expect(webgpuPbrReady).toContain('buildGpuDrivenPbrReadyModules');
     expect(webgpuPbrReady).toContain('buildGpuDrivenPbrReadyLayouts');
     expect(webgpuReady).toContain('buildGpuDrivenPbrReadyModules({');
-    expect(webgpuReady).toContain('buildGpuDrivenPbrReadyLayouts(rhiDevice');
+    expect(webgpuReady).toMatch(/buildGpuDrivenPbrReadyLayouts\(\s*rhiDevice,/);
     expect(webgpuReady).toContain('gpuDrivenPbrPrograms:');
-    expect(webgpuReady).toContain('gpuDrivenPbrPipelineLayout:');
+    expect(webgpuPbrReady).toContain('gpuDrivenPbrPipelineLayout:');
+    expect(webgpuReady).toContain('...geometryLayouts,');
     expect(rendererSystem).toContain('createGpuDrivenOwner(');
     expect(productionRaster).not.toContain('ownsAllRenderables');
     expect(productionRaster).not.toContain('gpuOwnedEntityKeys');

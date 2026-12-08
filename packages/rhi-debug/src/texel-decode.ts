@@ -47,6 +47,47 @@ function toByte(v: number, channelType: FormatInfo['channelType']): number {
   return Math.round(clamp01(v) * 255);
 }
 
+function readUnsigned(view: DataView, off: number, bytes: number): number {
+  return bytes === 1
+    ? view.getUint8(off)
+    : bytes === 2
+      ? view.getUint16(off, true)
+      : view.getUint32(off, true);
+}
+
+function readSigned(view: DataView, off: number, bytes: number): number {
+  return bytes === 1
+    ? view.getInt8(off)
+    : bytes === 2
+      ? view.getInt16(off, true)
+      : view.getInt32(off, true);
+}
+
+function readChannel(
+  view: DataView,
+  co: number,
+  channelType: FormatInfo['channelType'],
+  bytes: number,
+): number {
+  switch (channelType) {
+    case 'float':
+      return bytes === 2 ? halfFloat.f16ToF32(view.getUint16(co, true)) : view.getFloat32(co, true);
+    case 'unorm':
+      return readUnsigned(view, co, bytes) / (bytes === 1 ? 255 : bytes === 2 ? 65535 : 4294967295);
+    case 'snorm':
+      return Math.max(
+        -1,
+        readSigned(view, co, bytes) / (bytes === 1 ? 127 : bytes === 2 ? 32767 : 2147483647),
+      );
+    case 'uint':
+      return readUnsigned(view, co, bytes);
+    case 'sint':
+      return readSigned(view, co, bytes);
+    default:
+      return 0;
+  }
+}
+
 /**
  * Read the `channels` raw channel values of one texel at byte offset `off`.
  * Plain formats read each channel at a uniform per-channel byte width; packed
@@ -59,82 +100,32 @@ function readTexel(
   info: FormatInfo,
   channelBytes: number,
 ): [number, number, number, number] {
-  const out: [number, number, number, number] = [0, 0, 0, 1];
-
   if (info.packed === 'rgb10a2unorm') {
-    const word = view.getUint32(off, true);
-    out[0] = (word & 0x3ff) / 1023;
-    out[1] = ((word >> 10) & 0x3ff) / 1023;
-    out[2] = ((word >> 20) & 0x3ff) / 1023;
-    out[3] = ((word >> 30) & 0x3) / 3;
-    return out;
+    const w = view.getUint32(off, true);
+    return [
+      (w & 0x3ff) / 1023,
+      ((w >> 10) & 0x3ff) / 1023,
+      ((w >> 20) & 0x3ff) / 1023,
+      ((w >> 30) & 0x3) / 3,
+    ];
   }
   if (info.packed === 'rgb9e5ufloat') {
-    const word = view.getUint32(off, true);
-    const scale = 2 ** ((word >>> 27) - 15 - 9);
-    out[0] = (word & 0x1ff) * scale;
-    out[1] = ((word >>> 9) & 0x1ff) * scale;
-    out[2] = ((word >>> 18) & 0x1ff) * scale;
-    return out;
+    const w = view.getUint32(off, true);
+    const scale = 2 ** ((w >>> 27) - 24);
+    return [(w & 0x1ff) * scale, ((w >>> 9) & 0x1ff) * scale, ((w >>> 18) & 0x1ff) * scale, 1];
   }
   if (info.packed === 'rg11b10ufloat') {
-    const word = view.getUint32(off, true);
-    out[0] = smallUFloatToFloat(word & 0x7ff, 6);
-    out[1] = smallUFloatToFloat((word >> 11) & 0x7ff, 6);
-    out[2] = smallUFloatToFloat((word >> 22) & 0x3ff, 5);
-    out[3] = 1;
-    return out;
+    const w = view.getUint32(off, true);
+    return [
+      smallUFloatToFloat(w & 0x7ff, 6),
+      smallUFloatToFloat((w >> 11) & 0x7ff, 6),
+      smallUFloatToFloat((w >> 22) & 0x3ff, 5),
+      1,
+    ];
   }
-
+  const out: [number, number, number, number] = [0, 0, 0, 1];
   for (let c = 0; c < info.channels; c++) {
-    const co = off + c * channelBytes;
-    let v: number;
-    switch (info.channelType) {
-      case 'float':
-        v =
-          channelBytes === 2
-            ? halfFloat.f16ToF32(view.getUint16(co, true))
-            : view.getFloat32(co, true);
-        break;
-      case 'unorm':
-        v =
-          channelBytes === 1
-            ? view.getUint8(co) / 255
-            : channelBytes === 2
-              ? view.getUint16(co, true) / 65535
-              : view.getUint32(co, true) / 4294967295;
-        break;
-      case 'snorm': {
-        const raw =
-          channelBytes === 1
-            ? view.getInt8(co)
-            : channelBytes === 2
-              ? view.getInt16(co, true)
-              : view.getInt32(co, true);
-        const denom = channelBytes === 1 ? 127 : channelBytes === 2 ? 32767 : 2147483647;
-        v = Math.max(-1, raw / denom);
-        break;
-      }
-      case 'uint':
-        v =
-          channelBytes === 1
-            ? view.getUint8(co)
-            : channelBytes === 2
-              ? view.getUint16(co, true)
-              : view.getUint32(co, true);
-        break;
-      case 'sint':
-        v =
-          channelBytes === 1
-            ? view.getInt8(co)
-            : channelBytes === 2
-              ? view.getInt16(co, true)
-              : view.getInt32(co, true);
-        break;
-      default:
-        v = 0;
-    }
-    out[c] = v;
+    out[c] = readChannel(view, off + c * channelBytes, info.channelType, channelBytes);
   }
   return out;
 }

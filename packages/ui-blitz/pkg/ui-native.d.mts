@@ -4,6 +4,7 @@
 export class UiDocument {
     free(): void;
     [Symbol.dispose](): void;
+    add_font(font: Uint8Array, family_name?: string | null): void;
     attach_shadow(id: bigint): bigint;
     attribute(id: bigint, attr: string): string | undefined;
     attribute_names(id: bigint): string[];
@@ -17,12 +18,19 @@ export class UiDocument {
     collect_detached(retained: BigUint64Array): number;
     computed_style(id: bigint, property: string): string;
     create_element(tag: string): bigint;
+    create_element_ns(namespace: string | null | undefined, tag: string): bigint;
     create_fragment(): bigint;
     create_text(text: string): bigint;
     document_element(): bigint;
+    /**
+     * Returns the promoted layer's physical box and corner radius, followed by the
+     * physical width and height of the UI viewport that owns that box.
+     */
+    element_layer_rect(id: bigint): Float64Array;
     focus(id: bigint, by_pointer: boolean): void;
     focused(): bigint;
     form_owner(id: bigint): bigint;
+    has_detached_candidates(): boolean;
     hit(x: number, y: number): bigint;
     inner_html(id: bigint): string;
     input_bad_input(id: bigint): boolean;
@@ -35,8 +43,11 @@ export class UiDocument {
     input_text(id: bigint): string;
     input_value(id: bigint): string;
     insert(parent: bigint, child: bigint, before: bigint): void;
+    is_dirty(): boolean;
     keyboard_focus(): void;
+    layout_version(): number;
     matches(id: bigint, selector: string): boolean;
+    namespace_uri(id: bigint): string | undefined;
     constructor(html: string, width: number, height: number, scale: number, font: Uint8Array);
     node_type(id: bigint): number;
     /**
@@ -69,6 +80,11 @@ export class UiDocument {
     remove(id: bigint): void;
     reset_form(id: bigint): void;
     /**
+     * Returns `[padLeft, padTop, contentWidth, contentHeight, borderWidth, borderHeight, isVertical]`
+     * in one native call after resolving layout at most once per dirty revision.
+     */
+    resize_box_metrics(id: bigint): Float64Array;
+    /**
      * Alternating URL/message pairs, drained after each transport batch.
      */
     resource_errors(): string[];
@@ -94,7 +110,19 @@ export class UiDocument {
     sequential_focus_target(reverse: boolean): bigint;
     set_active(id: bigint): void;
     set_attribute(id: bigint, attr: string, value?: string | null): void;
+    /**
+     * Directly binds straight RGBA8 pixel data to a `<canvas>` (or image) DOM element without
+     * PNG encoding, base64 data URLs, or CSS stylesheet re-parsing.
+     */
+    set_canvas_image(id: bigint, width: number, height: number, rgba: Uint8Array): void;
+    /**
+     * Marks a `<canvas>` element as an independently composited GPU layer.
+     * Clears any inline `SpecialElementData::Image` once so Blitz keeps its CSS layout box
+     * transparent without dirtying or triggering full-document Stylo/Taffy/`vello_gpu` repaints.
+     */
+    set_canvas_layer_promoted(id: bigint, promoted: boolean): void;
     set_hover(id: bigint): void;
+    set_hover_at(id: bigint, x: number, y: number): void;
     set_inner_html(id: bigint, html: string): void;
     set_input_checked(id: bigint, checked: boolean): void;
     set_input_selection(id: bigint, anchor: number, caret: number): void;
@@ -102,6 +130,7 @@ export class UiDocument {
     set_input_value(id: bigint, value: string): void;
     set_option_selected(id: bigint, selected: boolean): void;
     set_reduced_motion(reduce: boolean): void;
+    set_safe_area_insets(top: number, right: number, bottom: number, left: number): void;
     set_select_index(id: bigint, index: number): void;
     set_style(id: bigint, property: string, value: string, priority: string): void;
     set_text_content(id: bigint, text: string): void;
@@ -119,6 +148,8 @@ export class UiDocument {
      * bit 1 is Y. Wheel/programmatic scrolling has independent semantics.
      */
     touch_pan_axes(id: bigint): number;
+    viewport_height(): number;
+    viewport_width(): number;
     static with_resources(html: string, width: number, height: number, scale: number, font: Uint8Array, font_family?: string | null, base_url?: string | null): UiDocument;
 }
 

@@ -182,3 +182,136 @@ impl NativeContext {
         self.surface.configure(&self.device, &self.surface_config);
     }
 }
+
+pub(crate) fn create_readback_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })
+}
+
+#[cfg_attr(
+    not(any(test, feature = "conformance", feature = "reference")),
+    allow(dead_code)
+)]
+pub(crate) fn create_storage_and_readback(
+    device: &wgpu::Device,
+    output_label: &str,
+    readback_label: &str,
+    size: u64,
+) -> (wgpu::Buffer, wgpu::Buffer) {
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(output_label),
+        size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    (output, create_readback_buffer(device, readback_label, size))
+}
+
+#[cfg_attr(
+    not(any(test, feature = "conformance", feature = "reference")),
+    allow(dead_code)
+)]
+pub(crate) fn create_compute_pipeline_wgsl(
+    device: &wgpu::Device,
+    label: &str,
+    source: &str,
+    entry_point: &str,
+) -> wgpu::ComputePipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: None,
+        module: &module,
+        entry_point: Some(entry_point),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+pub(crate) fn create_bind_group_entries(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    entries: &[(u32, wgpu::BindingResource<'_>)],
+) -> wgpu::BindGroup {
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(binding, resource)| wgpu::BindGroupEntry {
+            binding: *binding,
+            resource: resource.clone(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &entries,
+    })
+}
+
+pub(crate) fn map_readback_pod<T: bytemuck::Pod>(
+    device: &wgpu::Device,
+    readback: &wgpu::Buffer,
+    label: &str,
+    byte_limit: Option<u64>,
+    timeout: std::time::Duration,
+) -> Result<Vec<T>, String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    readback.map_async(wgpu::MapMode::Read, .., move |result| {
+        let _ = sender.send(result);
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|error| format!("{label} map poll failed: {error}"))?;
+    receiver
+        .recv_timeout(timeout)
+        .map_err(|error| format!("{label} map callback timed out: {error}"))?
+        .map_err(|error| format!("{label} map failed: {error}"))?;
+    let mapped = match byte_limit {
+        Some(limit) => readback.get_mapped_range(..limit),
+        None => readback.get_mapped_range(..),
+    }
+    .map_err(|error| format!("{label} mapped range failed: {error}"))?;
+    let values = bytemuck::cast_slice::<u8, T>(&mapped).to_vec();
+    drop(mapped);
+    readback.unmap();
+    Ok(values)
+}
+
+#[cfg(feature = "conformance")]
+pub(crate) fn compact_blas_blocking(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    blas: &wgpu::Blas,
+) -> Result<(wgpu::Blas, f64), String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    blas.prepare_compaction_async(move |result| {
+        let _ = sender.send(result.map_err(|error| error.to_string()));
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|error| format!("compaction preparation poll failed: {error}"))?;
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .map_err(|error| format!("compaction callback timed out: {error}"))??;
+    if !blas.ready_for_compaction() {
+        return Err("BLAS callback completed but ready_for_compaction is false".to_string());
+    }
+    let started = std::time::Instant::now();
+    let compacted = queue.compact_blas(blas);
+    queue.submit([]);
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|error| format!("compaction execution poll failed: {error}"))?;
+    Ok((compacted, started.elapsed().as_secs_f64() * 1000.0))
+}

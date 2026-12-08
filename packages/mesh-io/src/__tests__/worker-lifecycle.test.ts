@@ -1,6 +1,6 @@
 import { Worker } from 'node:worker_threads';
 import { expect, it } from 'vitest';
-import { runMeshWorker } from '../worker.js';
+import { runMeshWorker } from '../geometry.js';
 
 it.each([
   [

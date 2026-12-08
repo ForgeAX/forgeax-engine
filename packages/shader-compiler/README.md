@@ -660,6 +660,9 @@ Surface helper imports are hoisted ahead of template declarations. Active group
 imports from the same module are combined after conditional specialization, so
 a Surface and its template can share normal helpers without replacing each
 other's imported symbols. Disabled imports do not add required symbols.
+The global directives a Surface opens with, such as
+`diagnostic(off, derivative_uniformity);`, move to the top of the composed entry,
+the only place WGSL admits them.
 
 Standard's optional `directMultiscatteringLut: u32` declaration derives
 `DIRECT_DFG_LUT_AVAILABLE` through the same lowering used by raster and ray

@@ -39,7 +39,6 @@ it.each([
       }[kind],
     );
     const archive = new BrowserPluginProgramArchive();
-    archive.entries.set('plugin', resolve(root, 'plugin.js'));
     let captured: unknown;
     let failure: unknown;
     await build({
@@ -49,8 +48,8 @@ it.each([
       plugins: [
         {
           name: 'archive-probe',
-          moduleParsed() {
-            archive.preserveModules(this);
+          buildStart() {
+            archive.select(this, 'plugin', resolve(root, 'plugin.js'));
           },
           generateBundle: {
             order: 'post',
@@ -118,10 +117,7 @@ it('groups static closures without evaluating a sibling plugin or a lazy import'
           },
           load(id) {
             for (const [key, entry] of selections)
-              if (normalizePath(id) === normalizePath(entry)) archive.entries.set(key, entry);
-          },
-          moduleParsed() {
-            archive.preserveModules(this);
+              if (normalizePath(id) === normalizePath(entry)) archive.select(this, key, entry);
           },
           buildEnd() {
             archive.prepareGroups(this);
@@ -196,7 +192,6 @@ it('keeps single-chunk and non-ES build output policies intact', () => {
   expect(archive.groupedOutput(normal).codeSplitting).toMatchObject({
     includeDependenciesRecursively: false,
   });
-  archive.entries.set('entry', '/entry.js');
   for (const output of [
     { format: 'iife' as const },
     { format: 'cjs' as const },
@@ -206,7 +201,7 @@ it('keeps single-chunk and non-ES build output policies intact', () => {
     expect(archive.groupedOutput(output)).toBe(output);
 });
 
-it('walks each parsed module once and archives the same programs as a full walk per parse', async () => {
+it('archives the same programs as repeated graph traversal using only final module facts', async () => {
   const root = await realpath(await mkdtemp(resolve(tmpdir(), 'forgeax-plugin-incremental-')));
   try {
     const width = 24;
@@ -229,9 +224,19 @@ it('walks each parsed module once and archives the same programs as a full walk 
       ['a', resolve(root, 'a.js')],
       ['b', resolve(root, 'b.js')],
     ]);
-    const run = async (mode: 'full' | 'incremental') => {
+    const run = async (mode: 'full' | 'final') => {
       const archive = new BrowserPluginProgramArchive();
       let lookups = 0;
+      const counted = (context: import('vite').Rolldown.PluginContext) =>
+        new Proxy(context, {
+          get: (target, key) =>
+            key === 'getModuleInfo'
+              ? (id: string) => {
+                  lookups++;
+                  return target.getModuleInfo(id);
+                }
+              : Reflect.get(target, key),
+        });
       let programs: unknown;
       const result = await build({
         root,
@@ -246,24 +251,13 @@ it('walks each parsed module once and archives the same programs as a full walk 
             },
             load(id) {
               for (const [key, entry] of selections)
-                if (normalizePath(id) === normalizePath(entry)) archive.entries.set(key, entry);
+                if (normalizePath(id) === normalizePath(entry)) archive.select(this, key, entry);
             },
-            moduleParsed(info) {
-              const counted = new Proxy(this, {
-                get: (target, key) =>
-                  key === 'getModuleInfo'
-                    ? (id: string) => {
-                        lookups++;
-                        return target.getModuleInfo(id);
-                      }
-                    : Reflect.get(target, key),
-              });
-              if (mode === 'full') archive.preserveModules(counted);
-              else archive.preserveParsedModule(counted, info.id);
+            moduleParsed() {
+              if (mode === 'full') archive.prepareGroups(counted(this));
             },
             buildEnd() {
-              if (mode === 'incremental') archive.preserveModules(this);
-              archive.prepareGroups(this);
+              archive.prepareGroups(counted(this));
             },
             outputOptions(output) {
               return archive.groupedOutput(output);
@@ -295,11 +289,11 @@ it('walks each parsed module once and archives the same programs as a full walk 
       return { lookups, programs, files };
     };
     const full = await run('full');
-    const incremental = await run('incremental');
-    expect(incremental.programs).toEqual(full.programs);
-    expect(incremental.files).toEqual(full.files);
-    // The full walk repeats per parsed module; the incremental walk does not.
-    expect(incremental.lookups).toBeLessThan(full.lookups / 4);
+    const final = await run('final');
+    expect(final.programs).toEqual(full.programs);
+    expect(final.files).toEqual(full.files);
+    // The full walk repeats per parsed module; the producer consumes the final graph once.
+    expect(final.lookups).toBeLessThan(full.lookups / 4);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

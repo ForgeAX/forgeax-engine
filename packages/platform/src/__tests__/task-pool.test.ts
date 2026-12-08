@@ -1,10 +1,13 @@
 import type { TaskModule, TaskRegistry } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
-import { createSliceControl, drainSlices, SLICE_CALLER, SLICE_STATE } from '../slices.js';
 import {
+  createSliceControl,
   createTaskClient,
   createTaskPool,
   defaultTaskWorkerCount,
+  drainSlices,
+  SLICE_CALLER,
+  SLICE_STATE,
   serveTaskClient,
   serveTaskWorker,
   type TaskPoolToWorkerMessage,

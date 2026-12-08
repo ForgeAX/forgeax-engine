@@ -1,7 +1,7 @@
 import { runtimeAssetReference, runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
 import type { Asset, AssetHandle, Result } from '@forgeax/engine-types';
-import { err, ok } from '@forgeax/engine-types';
+import { DomainError, type ErrorFields, err, ok } from '@forgeax/engine-types';
 
 /** Closed animation-domain failure codes for durable GUID projection. */
 export type AnimationAssetErrorCode =
@@ -17,24 +17,14 @@ export interface AnimationAssetErrorDetail {
 }
 
 /** Structured failure at the animation consumer boundary. */
-export class AnimationAssetError extends Error {
-  readonly code: AnimationAssetErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: AnimationAssetErrorDetail;
+export class AnimationAssetError extends DomainError<
+  AnimationAssetErrorCode,
+  AnimationAssetErrorDetail
+> {
+  declare readonly detail: AnimationAssetErrorDetail;
 
-  constructor(args: {
-    code: AnimationAssetErrorCode;
-    expected: string;
-    hint: string;
-    detail: AnimationAssetErrorDetail;
-  }) {
-    super(`[AnimationAssetError ${args.code}] expected: ${args.expected}; hint: ${args.hint}`);
-    this.name = 'AnimationAssetError';
-    this.code = args.code;
-    this.expected = args.expected;
-    this.hint = args.hint;
-    this.detail = args.detail;
+  constructor(args: ErrorFields<AnimationAssetErrorCode, AnimationAssetErrorDetail>) {
+    super('AnimationAssetError', args.code, args.expected, args.hint, args.detail);
   }
 }
 

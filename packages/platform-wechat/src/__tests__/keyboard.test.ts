@@ -4,7 +4,7 @@ import {
   attachWechatKeyboard,
   type WechatKeyboardEvent,
   type WechatKeyboardSource,
-} from '../keyboard.js';
+} from '../input.js';
 
 function fixture() {
   const listeners = new Set<() => void>();

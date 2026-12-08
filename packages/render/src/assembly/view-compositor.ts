@@ -7,10 +7,8 @@ import type {
   BindGroup,
   BindGroupLayout,
   RenderPipeline,
-  Result,
   RhiCommandEncoder,
   RhiDevice,
-  RhiError,
   RhiRenderPassEncoder,
   Texture,
   TextureFormat,
@@ -23,9 +21,18 @@ import {
 } from '../record/frame-targets';
 import { encodeFrameObservationCapture } from '../record/observation-capture';
 import type { RenderSystemInternals } from '../record/render-context';
+import type { DisplayComposition } from '../render-contract';
 import type { RenderTargetPhysical } from '../targets/physical';
 import { renderWorldFor } from '../world/render-world';
 import { retireAfterSubmission } from '../world/submission-systems';
+import {
+  bglSamp,
+  bglTex,
+  bgSamp,
+  bgView,
+  createFullscreenRenderPipeline,
+  STAGE_F,
+} from './bgl-helpers';
 
 const SOURCE = `
 struct Vertex { @builtin(position) position: vec4f, @location(0) uv: vec2f }
@@ -71,11 +78,6 @@ interface CompositeView {
   readonly channels: CompositeChannels;
 }
 
-function value<T>(result: Result<T, RhiError>): T {
-  if (!result.ok) throw result.error;
-  return result.value;
-}
-
 function createCompositePrograms(
   internals: RenderSystemInternals,
   device: RhiDevice,
@@ -84,19 +86,14 @@ function createCompositePrograms(
 ) {
   const factory = internals.immediateShaderModuleFactory;
   if (factory === undefined) return undefined;
-  const module = value(
-    factory.createShaderModule({ code: SOURCE, label: 'camera-view-composite' }),
-  );
-  const layout = value(
-    device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
-        { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
-      ],
-    }),
-  );
-  const pipelineLayout = value(device.createPipelineLayout({ bindGroupLayouts: [layout] }));
-  const sampler = value(device.createSampler({ minFilter: 'linear', magFilter: 'linear' }));
+  const module = factory
+    .createShaderModule({ code: SOURCE, label: 'camera-view-composite' })
+    .unwrap();
+  const layout = device
+    .createBindGroupLayout({ entries: [bglTex(0, STAGE_F), bglSamp(1, STAGE_F)] })
+    .unwrap();
+  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap();
+  const sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' }).unwrap();
   const pipelines: Partial<Record<CompositeChannels, RenderPipeline>> = {};
   return {
     device,
@@ -105,19 +102,14 @@ function createCompositePrograms(
     layout,
     sampler,
     pipeline(channels: CompositeChannels): RenderPipeline {
-      pipelines[channels] ??= value(
-        device.createRenderPipeline({
-          label: `camera-view-composite:${channels}`,
-          layout: pipelineLayout,
-          vertex: { module, entryPoint: 'vertex', buffers: [] },
-          fragment: {
-            module,
-            entryPoint: linear ? 'linear_fragment' : 'fragment',
-            targets: [{ format, writeMask: CHANNEL_WRITE_MASK[channels] }],
-          },
-          primitive: { topology: 'triangle-list', cullMode: 'none' },
-        }),
-      );
+      pipelines[channels] ??= createFullscreenRenderPipeline(device, {
+        label: `camera-view-composite:${channels}`,
+        layout: pipelineLayout,
+        module,
+        vertexEntry: 'vertex',
+        fragmentEntry: linear ? 'linear_fragment' : 'fragment',
+        targets: [{ format, writeMask: CHANNEL_WRITE_MASK[channels] }],
+      }).unwrap();
       return pipelines[channels];
     },
   };
@@ -133,16 +125,13 @@ function pictureBinding(
 ): BindGroup {
   const previous = source.binding;
   if (previous?.layout === programs.layout && previous.format === format) return previous.group;
-  const sampled = view ?? value(programs.device.createTextureView(source.texture, { format }));
-  const group = value(
-    programs.device.createBindGroup({
+  const sampled = view ?? programs.device.createTextureView(source.texture, { format }).unwrap();
+  const group = programs.device
+    .createBindGroup({
       layout: programs.layout,
-      entries: [
-        { binding: 0, resource: { kind: 'textureView', value: sampled } },
-        { binding: 1, resource: { kind: 'sampler', value: programs.sampler } },
-      ],
-    }),
-  );
+      entries: [bgView(0, sampled), bgSamp(1, programs.sampler)],
+    })
+    .unwrap();
   source.binding = { layout: programs.layout, format, group };
   return group;
 }
@@ -170,12 +159,66 @@ function drawPicture(
   y: number,
   width: number,
   height: number,
+  scissor?: DisplayComposition['scissor'],
 ): void {
+  // The rectangle the picture may write: its own, within the frame's scissor.
+  const left = Math.max(x, scissor?.[0] ?? x);
+  const top = Math.max(y, scissor?.[1] ?? y);
+  const right = Math.min(x + width, scissor === undefined ? x + width : scissor[0] + scissor[2]);
+  const bottom = Math.min(y + height, scissor === undefined ? y + height : scissor[1] + scissor[3]);
+  if (right <= left || bottom <= top) return;
   pass.setPipeline(pipeline);
   pass.setViewport(x, y, width, height, 0, 1);
-  pass.setScissorRect(x, y, width, height);
+  pass.setScissorRect(left, top, right - left, bottom - top);
   pass.setBindGroup(0, group);
   pass.draw(3);
+}
+
+/**
+ * The clear value of a display-referred color: an sRGB view encodes what it
+ * stores, so it is given the linear value that encodes to the color.
+ */
+function displayClearValue(
+  color: DisplayComposition['clearColor'],
+  format: TextureFormat,
+): { r: number; g: number; b: number; a: number } {
+  if (color === undefined) return { r: 0, g: 0, b: 0, a: 1 };
+  const decode = (value: number) =>
+    !format.endsWith('-srgb')
+      ? value
+      : value <= 0.04045
+        ? value / 12.92
+        : ((value + 0.055) / 1.055) ** 2.4;
+  return { r: decode(color[0]), g: decode(color[1]), b: decode(color[2]), a: color[3] };
+}
+
+/**
+ * The composite draws into a retained copy for a raw readback, or for a
+ * display composition over the swapchain: a raw swapchain texture cannot be
+ * loaded from or read back.
+ */
+function needsObservedOutput(
+  observeRaw: boolean,
+  display: DisplayComposition | undefined,
+  target: RenderTargetPhysical | undefined,
+): boolean {
+  return observeRaw || (display !== undefined && target === undefined);
+}
+
+/** The composite's color: kept when a display composition sets no clear color, else cleared. */
+function compositeColorAttachment(
+  view: TextureView,
+  display: DisplayComposition | undefined,
+  format: TextureFormat,
+) {
+  if (display !== undefined && display.clearColor === undefined)
+    return { view, loadOp: 'load', storeOp: 'store' } as const;
+  return {
+    view,
+    loadOp: 'clear',
+    storeOp: 'store',
+    clearValue: displayClearValue(display?.clearColor, format),
+  } as const;
 }
 
 interface ObservedOutput extends CompositeSource {
@@ -193,16 +236,16 @@ function createObservedOutput(
   format: TextureFormat,
 ): ObservedOutput {
   const device = internals.device;
-  const texture = value(
-    device.createTexture({
+  const texture = device
+    .createTexture({
       label: 'observed-display',
       size: { width, height },
       format,
       usage: 0x10 | 0x04 | 0x01,
-    }),
-  );
+    })
+    .unwrap();
   try {
-    const view = value(device.createTextureView(texture, { format }));
+    const view = device.createTextureView(texture, { format }).unwrap();
     return {
       device,
       texture,
@@ -249,6 +292,7 @@ export function createViewCompositor(internals: RenderSystemInternals) {
       pictures: readonly CompositeView[] | CompositeSource,
       output: Texture,
       target?: RenderTargetPhysical,
+      display?: DisplayComposition,
     ): boolean {
       const device = internals.device;
       const base = internals.getPipelineState();
@@ -278,10 +322,13 @@ export function createViewCompositor(internals: RenderSystemInternals) {
       }
       // The composition procedure owns generation. A raw-only readback borrows
       // a per-request physical endpoint without changing the procedure identity.
-      if (observeRaw) observed ??= createObservedOutput(internals, width, height, format);
+      // A composition that keeps the display reads it back from a retained copy:
+      // a raw swapchain texture cannot be loaded from or read.
+      if (needsObservedOutput(observeRaw, display, target))
+        observed ??= createObservedOutput(internals, width, height, format);
       else releaseObserved();
       const endpoint = observed;
-      const outputView = target?.view ?? value(device.createTextureView(output, { format }));
+      const outputView = target?.view ?? device.createTextureView(output, { format }).unwrap();
       const destination = endpoint?.texture ?? output;
       if ('texture' in pictures) checkSource(pictures, destination);
       else for (const picture of pictures) checkSource(picture.source, destination);
@@ -302,12 +349,7 @@ export function createViewCompositor(internals: RenderSystemInternals) {
             descriptor: {
               label: 'camera-view-composite',
               colorAttachments: [
-                {
-                  view: endpoint?.view ?? outputView,
-                  loadOp: 'clear',
-                  storeOp: 'store',
-                  clearValue: { r: 0, g: 0, b: 0, a: 1 },
-                },
+                compositeColorAttachment(endpoint?.view ?? outputView, display, format),
               ],
             },
             encode(pass) {
@@ -334,6 +376,7 @@ export function createViewCompositor(internals: RenderSystemInternals) {
                     v.y,
                     v.width,
                     v.height,
+                    display?.scissor,
                   );
                 }
               }

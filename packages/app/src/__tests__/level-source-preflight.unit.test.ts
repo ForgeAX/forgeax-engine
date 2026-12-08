@@ -352,9 +352,7 @@ describe('static level source preflight', () => {
           materialSlots: [{ slotName: 'surface', defaultMaterial: transparent }],
         })
         .unwrap();
-      const root = assets
-        .create({ ...geometry, lods: [{ mesh: lod, screenCoverage: 0.1 }] })
-        .unwrap();
+      const root = assets.create({ ...geometry, lods: [{ mesh: lod, screenSize: 0.1 }] }).unwrap();
       return { MeshFilter: { assetHandle: root } };
     });
     f.materialize();

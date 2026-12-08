@@ -1,3 +1,5 @@
+import { err } from '@forgeax/engine-types';
+
 /** Closed failure vocabulary of the modeling kernel. */
 export type ModelingErrorCode =
   | 'model-selection-empty'
@@ -71,16 +73,39 @@ export class ModelingError extends Error {
   }
 }
 
+function errorArguments(
+  code: ModelingErrorCode,
+  expected: string,
+  detail?: Readonly<ModelingErrorDetail>,
+  hint?: string,
+) {
+  return {
+    code,
+    expected,
+    ...(detail === undefined ? {} : { detail }),
+    ...(hint === undefined ? {} : { hint }),
+  };
+}
+
 export function modelingError(
   code: ModelingErrorCode,
   expected: string,
   detail?: Readonly<ModelingErrorDetail>,
   hint?: string,
 ): ModelingError {
-  return new ModelingError({
-    code,
-    expected,
-    ...(detail === undefined ? {} : { detail }),
-    ...(hint === undefined ? {} : { hint }),
-  });
+  return new ModelingError(errorArguments(code, expected, detail, hint));
 }
+
+export function modelingFailure(
+  code: ModelingErrorCode,
+  expected: string,
+  detail?: Readonly<ModelingErrorDetail>,
+  hint?: string,
+) {
+  return err(new ModelingError(errorArguments(code, expected, detail, hint)));
+}
+
+// Bind each common code once so capturing an Error does not add a wrapper stack frame.
+export const invalidArgument = modelingFailure.bind(undefined, 'model-invalid-argument');
+export const failedPrecondition = modelingFailure.bind(undefined, 'model-precondition');
+export const degenerateGeometry = modelingFailure.bind(undefined, 'model-degenerate');

@@ -1,6 +1,6 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { World } from '@forgeax/engine-ecs';
-import { defineResource, defineSystem } from '@forgeax/engine-ecs';
+import { defineResource } from '@forgeax/engine-ecs';
 import type { RenderReadLease } from '@forgeax/engine-ecs/projection';
 import type { RenderFeatureSource } from '../features/source';
 import type { PreparedRenderPublication } from '../publication/receiver';
@@ -15,7 +15,43 @@ import type {
 } from '../scene/scene-composition';
 import { RenderSceneOrder, RenderScenePublishOrder } from '../system-order';
 import { RenderExtract, RenderPrepare } from './render-world';
-import { RenderSceneRowStore } from './scene-row-store';
+import { addSimpleSystem } from './view-field';
+
+/** One row-step consumer's position in the {@link RenderSceneRowStore} journal. */
+export interface RowStepCursor {
+  position: number;
+}
+
+/** Shared composition row store and applied-step journal for RenderPrepare row systems. */
+export class RenderSceneRowStore {
+  private head: SceneStage | undefined;
+  private position = 0;
+
+  constructor(readonly composition: SceneComposition) {}
+
+  cursor(): RowStepCursor {
+    return { position: this.position };
+  }
+
+  append(step: SceneStage | undefined): void {
+    this.head = undefined;
+    if (step === undefined) return;
+    this.head = step;
+    this.position += 1;
+  }
+
+  next(cursor: RowStepCursor, adoption: { readonly failure: unknown }): SceneStage | undefined {
+    const behind = this.position - cursor.position;
+    if (behind === 0) return undefined;
+    cursor.position = this.position;
+    if (adoption.failure !== undefined) return undefined;
+    if (behind === 1 && this.head !== undefined) return this.head;
+    this.composition.invalidate();
+    throw new Error(
+      'A scene row consumer missed an applied step; the composition re-derives from its sources',
+    );
+  }
+}
 
 /** System name other Render World systems order against. */
 export const RENDER_SCENE_SYSTEM = 'render-scene';
@@ -104,21 +140,17 @@ export function registerSceneSystem(
   world.insertResource(RenderSceneRows, rows);
   world.insertResource(RenderLightInput, { roster: undefined });
   world.insertResource<RenderProbeSource>(RenderProbeInput, { facts: [] });
-  const systemToken1 = defineSystem({
-    sets: [RenderSceneOrder],
+  addSimpleSystem(world, RenderExtract, {
+    set: RenderSceneOrder,
     name: RENDER_SCENE_SYSTEM,
-    queries: [],
     fn: adoptScene,
   });
-  world.addSystem(RenderExtract, systemToken1).unwrap();
   registerAdoptionSystems(world, composition);
-  const systemToken2 = defineSystem({
-    sets: [RenderScenePublishOrder],
+  addSimpleSystem(world, RenderPrepare, {
+    set: RenderScenePublishOrder,
     name: RENDER_SCENE_PUBLISH_SYSTEM,
-    queries: [],
     fn: sceneRowStep(world, (stage, scene) => scene.publishStage(stage)),
   });
-  world.addSystem(RenderPrepare, systemToken2).unwrap();
   return source;
 }
 
@@ -198,38 +230,25 @@ export const INSTANCE_COLLECTIONS_SYSTEM = 'instance-collections';
  * so each view's extraction rethrows it.
  */
 export function registerAdoptionSystems(world: World, composition: SceneComposition): void {
-  const systemToken3 = defineSystem({
-    commands: 'none',
+  const adopt = (step: () => void) => (w: World) => {
+    const adoption = w.getResource(RenderSceneDelta);
+    if (adoption.failure !== undefined) return composition.discardAdoption();
+    try {
+      step();
+    } catch (cause) {
+      adoption.failure = cause;
+    }
+  };
+  const skinSystem = addSimpleSystem(world, RenderExtract, {
     name: SKIN_INPUTS_SYSTEM,
-    queries: [],
     after: [RenderSceneOrder],
-    fn: (world) => {
-      const adoption = world.getResource(RenderSceneDelta);
-      if (adoption.failure !== undefined) return composition.discardAdoption();
-      try {
-        composition.adoptSkinInputs();
-      } catch (cause) {
-        adoption.failure = cause;
-      }
-    },
+    fn: adopt(() => composition.adoptSkinInputs()),
   });
-  world.addSystem(RenderExtract, systemToken3).unwrap();
-  const systemToken4 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderExtract, {
     name: INSTANCE_COLLECTIONS_SYSTEM,
-    queries: [],
-    after: [RenderSceneOrder, systemToken3],
-    fn: (world) => {
-      const adoption = world.getResource(RenderSceneDelta);
-      if (adoption.failure !== undefined) return composition.discardAdoption();
-      try {
-        composition.adoptInstanceCollections();
-      } catch (cause) {
-        adoption.failure = cause;
-      }
-    },
+    after: skinSystem ? [RenderSceneOrder, skinSystem] : [RenderSceneOrder],
+    fn: adopt(() => composition.adoptInstanceCollections()),
   });
-  world.addSystem(RenderExtract, systemToken4).unwrap();
 }
 
 /** Unchanged immutable lighting facts retain their quality projection without per-frame light copies. */

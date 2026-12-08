@@ -80,7 +80,7 @@ it('exposes separately launchable prospective pipeline requests from the actual 
     (batch) =>
       ({
         artifact: { material: 'forgeax::default-unlit' },
-        pipelines: { pipelineFor: batch === first ? left : right },
+        pipelines: () => (batch === first ? left : right),
       }) as unknown as ProjectedRasterClass,
   );
   const [job] = jobs.values();

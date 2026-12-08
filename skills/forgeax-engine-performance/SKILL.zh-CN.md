@@ -276,10 +276,10 @@ many-static-light 每帧多为重建未变 snapshot；componentmutationepoch per
 | sparse/local 贡献 | 原 view/compositefootprint | jitter/upscale/filterAA/border/history，pixels+actualraster |
 | batching/welding | author/publication | CPUrow/retainedgeometry/topologycandidate/draw 分计；完整 attribute、primitive-material-corner 序 |
 | shadowprepare/retention | scene/view/physicalowner | 同 bounds 内容变/lightmaterial/perviewfrustum/receiverfilterbiasguard/newgraphdevice |
-| GPUteststartup 重复 | 共 initrenderer/device，freshWorld/asset | requestbudget/leasecleanup，独立 constrained/publication/coldtemporal/freshreplayfalsifier，framespixels 不变；[预算](../../scripts/ci/README.md#native-fixture-workload-budgets) |
+| GPUteststartup 重复 | 共 initrenderer/device，freshWorld/asset | requestbudget/leasecleanup，独立 constrained/publication/coldtemporal/freshreplayfalsifier，framespixels 不变；[预算](../../scripts/ci/README.md) |
 | testreadback/逐 texelassert | harness 复用 unmappedstaging，aggregate exactpredicate 失败 | 每 read/frame/predicate 保，unmap 前 copyownedbytes，extent/device 换，拒 restoreallocation/损坏 finitecoverage |
 | replayprefix | 原 FrameModelmetadata 投影，batch 选 workread | exactpixel-param-depth/provenance/原 framewindow/独立 falsifierdevice/nativebudget |
-| snapshot/referenceassert | sharedbytehelper 全 payload，reference 用 identityoracle | 所有 byte/metadata/provenance/negative，realmatcherguard/fullnative；[工作](../../scripts/ci/README.md#native-payload-and-startup-work) |
+| snapshot/referenceassert | sharedbytehelper 全 payload，reference 用 identityoracle | 所有 byte/metadata/provenance/negative，realmatcherguard/fullnative；[工作](../../scripts/ci/README.md) |
 | materialwirekey | 全 canonicalartifactbyteview+不变 JSONmetadata | realenumeration/serializer/differentbytes 同 claim/subview/metadatacollision/source-decode-adopt；[传输](../../packages/pack/README.md#shared-material-program-transport) |
 | fixturecook | 仅真实 backend 契约 fixture 声明 storageWebGPU 或+rays | 全 programbyte-selectionparity/rayCard/producerID/outputcontextguard/原 portable constrained fallback，digest-wire 后 normalizeview 一次 |
 | gziptransport | Node 包 nativecodec、browserWorkerportable | 全 payload/stored digest/corruption/replay/conditionalpackage/Nodecodeccallbudget 后完整 timing |

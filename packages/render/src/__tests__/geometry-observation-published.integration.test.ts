@@ -11,13 +11,10 @@ import { GpuDrivenView } from '../gpu-driven/view-gpu';
 import { Materials } from '../materials';
 import { createRenderPublisher } from '../publication/publisher';
 import { encodeRenderPublication, renderPublicationTransfers } from '../publication/record';
-import { renderLifecycleManifestUrl } from './shader-manifest-fixture';
+import { renderLifecycleManifestJson } from './shader-manifest-fixture';
 
 it('keeps the published command source World distinct from its transport namespace', async () => {
-  const sourceManifest = renderLifecycleManifestUrl();
-  const body = JSON.parse(
-    decodeURIComponent(sourceManifest.slice(sourceManifest.indexOf(',') + 1)),
-  );
+  const body = JSON.parse(renderLifecycleManifestJson());
   for (const entry of body.materialShaders) {
     if (entry.identifier !== 'forgeax::default-standard-pbr') continue;
     entry.receipt = createStandardPbrArtifactReceipt();

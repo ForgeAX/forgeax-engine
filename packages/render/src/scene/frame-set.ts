@@ -1,7 +1,13 @@
-import { changes, type Node, nodes, OrderedPageTree, put, remove } from './frame-tree';
+import { getOrSet, normalizeIndex, ReusableIterator } from './frame-list';
+import { changes, findNode, type Node, nodes, OrderedPageTree, put, remove } from './frame-tree';
 
 const PAGE_BITS = 1024;
 const PAGE_WORDS = PAGE_BITS / 32;
+
+const assertKey = (key: number): void => {
+  if (!Number.isSafeInteger(key) || key < 0)
+    throw new RangeError('FrameSet keys are non-negative safe integers');
+};
 
 const EMPTY_KEY_RESULT = Object.freeze({ value: undefined, done: true as const });
 const EMPTY_KEYS: IterableIterator<number> = Object.freeze({
@@ -64,14 +70,9 @@ export class FrameSet implements ReadonlySet<number> {
     try {
       visit((key) => {
         if (writable === undefined) throw new TypeError('FrameSet collection has ended');
-        if (!Number.isSafeInteger(key) || key < 0)
-          throw new RangeError('FrameSet keys are non-negative safe integers');
+        assertKey(key);
         const page = Math.floor(key / PAGE_BITS);
-        let bits = writable.get(page);
-        if (bits === undefined) {
-          bits = new Int32Array(PAGE_WORDS);
-          writable.set(page, bits);
-        }
+        const bits = getOrSet(writable, page, () => new Int32Array(PAGE_WORDS));
         const lane = key - page * PAGE_BITS;
         bits[lane >>> 5] = (bits[lane >>> 5] as number) | (1 << (lane & 31));
       });
@@ -127,12 +128,7 @@ export class FrameSet implements ReadonlySet<number> {
     return FrameSet.#from(tree.finish());
   }
   #page(page: number): Node<Int32Array> | undefined {
-    let node = this.#root;
-    while (node !== undefined) {
-      if (node.key === page) return node;
-      node = page < node.key ? node.left : node.right;
-    }
-    return undefined;
+    return findNode(this.#root, page);
   }
   get size(): number {
     return this.#root?.count ?? 0;
@@ -157,26 +153,25 @@ export class FrameSet implements ReadonlySet<number> {
   }
   /** The key at its ascending rank, without materializing a dense key array. */
   at(index: number): number | undefined {
-    index = Math.trunc(index) || 0;
-    if (index < 0) index += this.size;
-    if (index < 0 || index >= this.size) return undefined;
+    let i = normalizeIndex(index, this.size);
+    if (i < 0) return undefined;
     let node = this.#root;
     while (node !== undefined) {
       const left = node.left?.count ?? 0;
-      if (index < left) node = node.left;
-      else if (index >= left + node.weight) {
-        index -= left + node.weight;
+      if (i < left) node = node.left;
+      else if (i >= left + node.weight) {
+        i -= left + node.weight;
         node = node.right;
       } else {
-        index -= left;
+        i -= left;
         for (let word = 0; word < PAGE_WORDS; word++) {
           let bits = node.value[word] as number;
           const count = popcount(bits);
-          if (index >= count) {
-            index -= count;
+          if (i >= count) {
+            i -= count;
             continue;
           }
-          while (index-- > 0) bits &= bits - 1;
+          while (i-- > 0) bits &= bits - 1;
           return node.key * PAGE_BITS + word * 32 + 31 - Math.clz32(bits & -bits);
         }
         return undefined;
@@ -233,8 +228,7 @@ export class FrameSet implements ReadonlySet<number> {
     );
   }
   with(key: number): FrameSet {
-    if (!Number.isSafeInteger(key) || key < 0)
-      throw new RangeError('FrameSet keys are non-negative safe integers');
+    assertKey(key);
     return this.has(key) ? this : this.#flip(key, true);
   }
   without(key: number): FrameSet {
@@ -245,31 +239,31 @@ export class FrameSet implements ReadonlySet<number> {
    * bitmap page and its path are copied once, not once per key.
    */
   edit(edits: ReadonlyMap<number, boolean>): FrameSet {
-    const pages = new Map<number, { bits: Int32Array; weight: number }>();
+    let pages: Map<number, { bits: Int32Array; weight: number }> | undefined;
     edits.forEach((present, key) => {
-      if (!Number.isSafeInteger(key) || key < 0)
-        throw new RangeError('FrameSet keys are non-negative safe integers');
+      assertKey(key);
       const page = Math.floor(key / PAGE_BITS);
-      let edited = pages.get(page);
+      const lane = key - page * PAGE_BITS;
+      const word = lane >>> 5;
+      const mask = 1 << (lane & 31);
+      let edited = pages?.get(page);
+      const node = edited === undefined ? this.#page(page) : undefined;
+      const before = edited?.bits[word] ?? node?.value[word] ?? 0;
+      const after = present ? before | mask : before & ~mask;
+      if (after === before) return;
       if (edited === undefined) {
-        const node = this.#page(page);
+        pages ??= new Map();
         edited = {
           bits: node === undefined ? new Int32Array(PAGE_WORDS) : node.value.slice(),
           weight: node?.weight ?? 0,
         };
         pages.set(page, edited);
       }
-      const lane = key - page * PAGE_BITS;
-      const word = lane >>> 5;
-      const mask = 1 << (lane & 31);
-      const before = edited.bits[word] as number;
-      const after = present ? before | mask : before & ~mask;
-      if (after === before) return;
       edited.bits[word] = after;
       edited.weight += present ? 1 : -1;
     });
     let root = this.#root;
-    pages.forEach(({ bits, weight }, page) => {
+    pages?.forEach(({ bits, weight }, page) => {
       const node = this.#page(page);
       if (node !== undefined && node.weight === weight) {
         let same = true;
@@ -350,60 +344,44 @@ export class FrameSet implements ReadonlySet<number> {
 }
 
 /** One bitmap walk; row consumers need no generator result for each key. */
-class FrameSetKeyCursor implements IterableIterator<number> {
+class FrameSetKeyCursor extends ReusableIterator<number> {
   #root: Node<Int32Array> | undefined;
   readonly #pending: Node<Int32Array>[] = [];
   #page: Int32Array | undefined;
   #word = PAGE_WORDS;
   #bits = 0;
   #base = 0;
-  readonly #result: { value: number | undefined; done: boolean } = {
-    value: undefined,
-    done: false,
-  };
   constructor(root: Node<Int32Array> | undefined) {
+    super();
     this.#root = root;
   }
   next(): IteratorResult<number> {
-    if (this.#result.done) return this.#result as IteratorResult<number>;
+    if (this.result.done) return this.result as IteratorResult<number>;
     while (this.#bits === 0) {
       if (this.#word === PAGE_WORDS) {
-        const page = this.nextPage();
+        let node = this.#root;
+        while (node !== undefined) {
+          this.#pending.push(node);
+          node = node.left;
+        }
+        const page = this.#pending.pop();
+        this.#root = page?.right;
         if (page === undefined) return this.return();
         this.#page = page.value;
         this.#base = page.key * PAGE_BITS;
         this.#word = 0;
       }
-      const page = this.#page;
-      if (page === undefined) throw new Error('A live key cursor must hold its bitmap page');
-      this.#bits = page[this.#word++] as number;
+      if (this.#page === undefined) throw new Error('A live key cursor must hold its bitmap page');
+      this.#bits = this.#page[this.#word++] as number;
     }
     const low = this.#bits & -this.#bits;
     this.#bits ^= low;
-    this.#result.value = this.#base + (this.#word - 1) * 32 + 31 - Math.clz32(low);
-    return this.#result as IteratorResult<number>;
+    return this.yieldValue(this.#base + (this.#word - 1) * 32 + 31 - Math.clz32(low));
   }
-  private nextPage(): Node<Int32Array> | undefined {
-    let node = this.#root;
-    while (node !== undefined) {
-      this.#pending.push(node);
-      node = node.left;
-    }
-    const page = this.#pending.pop();
-    this.#root = page?.right;
-    return page;
-  }
-  return(): IteratorResult<number> {
-    this.#root = undefined;
-    this.#pending.length = 0;
-    this.#page = undefined;
-    this.#bits = 0;
-    this.#result.value = undefined;
-    this.#result.done = true;
-    return this.#result as IteratorResult<number>;
-  }
-  [Symbol.iterator](): IterableIterator<number> {
-    return this;
+  override return(): IteratorResult<number> {
+    this.#root = this.#page = undefined;
+    this.#pending.length = this.#bits = 0;
+    return this.finish();
   }
 }
 
@@ -420,11 +398,9 @@ export class FrameIntersection {
     if (before === undefined) {
       const smaller = left.size <= right.size ? left : right;
       const other = smaller === left ? right : left;
-      value = FrameSet.from(
-        (function* () {
-          for (const key of smaller.borrowKeys()) if (other.has(key)) yield key;
-        })(),
-      );
+      value = FrameSet.collect((add) => {
+        for (const key of smaller.borrowKeys()) if (other.has(key)) add(key);
+      });
     } else {
       const edits = new Map<number, boolean>();
       const changed = (key: number) => edits.set(key, left.has(key) && right.has(key));

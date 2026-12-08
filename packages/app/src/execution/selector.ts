@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { APP_ERROR_HINTS, APP_EXPECTED, AppError, type AppError as AppErrorType } from '../errors';
+import { type AppError as AppErrorType, makeAppError } from '../errors';
 import { missingExecutionCapabilities } from './capabilities';
 import {
   EXECUTION_WORKERS,
@@ -38,19 +38,10 @@ export function selectExecutionWorkers(
           : missingCapabilities.length > 0
             ? 'capability-unavailable'
             : 'enabled';
-    if (
-      requested === true &&
-      (reason === 'engine-disabled' || reason === 'capability-unavailable')
-    ) {
+    if (requested === true && (reason === 'engine-disabled' || reason === 'capability-unavailable'))
       return err(
-        new AppError({
-          code: 'app-execution-worker-unavailable',
-          expected: APP_EXPECTED['app-execution-worker-unavailable'],
-          hint: APP_ERROR_HINTS['app-execution-worker-unavailable'],
-          detail: { worker, reason, missingCapabilities },
-        }),
+        makeAppError('app-execution-worker-unavailable', { worker, reason, missingCapabilities }),
       );
-    }
     decisions[worker] = {
       requested,
       enabled: reason === 'enabled',

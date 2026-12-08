@@ -1,7 +1,7 @@
 import type { GraphAccess, RenderGraphBuilder } from '@forgeax/engine-render-graph';
 import type { TextureFormat } from '@forgeax/engine-rhi';
 import { err, ok } from '@forgeax/engine-types';
-import { atmosphereTextures } from '../environment/luts';
+import { atmosphereAccesses } from '../environment/luts';
 import { type RenderError, RenderFeatureStageFailedError } from '../errors/render';
 import {
   type FeatureGraphConformanceEvent,
@@ -11,7 +11,6 @@ import type { RenderFeaturePlanExecution } from '../features/host';
 import type { createRenderFeatureProjectionState } from '../features/render-graph-contribution';
 import { isRenderFeatureTargetHandle, POST_PROCESS_OUTPUT_DEPTH } from '../features/targets';
 import { projectTransientViewPlans } from '../features/transient-view-graph';
-import type { PostProcessShaderEntry } from '../fullscreen-post-process-pass';
 import type {
   RenderPipelineBuildContext,
   RenderPipelineFrame,
@@ -20,6 +19,7 @@ import type {
 import type { RenderFrameState } from './frame-snapshot';
 import type { RenderSystemInternals } from './render-context';
 import {
+  type FeatureBindingSources,
   projectSceneDataSampledViews,
   resolveTargetBindings,
   targetResolver,
@@ -36,12 +36,10 @@ type FeatureSceneInputs = NonNullable<
 >;
 type ProjectionState = ReturnType<typeof createRenderFeatureProjectionState>;
 
-interface StandardFeatureContributionContext {
-  readonly internals: RenderSystemInternals;
+interface StandardFeatureContributionContext extends FeatureBindingSources {
   readonly frameState: RenderFrameState;
   readonly builder: RenderGraphBuilder<RenderPipelineFrame>;
   readonly projectedFeaturePlans: readonly RenderFeaturePlanExecution[];
-  readonly featurePostProcessEntries: ReadonlyMap<string, PostProcessShaderEntry>;
   readonly fullscreenFeatureIds: ReadonlySet<string>;
   readonly featureProjection: ProjectionState;
   readonly sceneDataDepthViews: Map<RenderPipelineTarget['texture'], RenderPipelineTarget['view']>;
@@ -187,12 +185,7 @@ function resolveFeatureTargets(
       ? context.sceneInputs?.get(target as import('../features/targets').RenderFeatureTargetHandle)
       : undefined) ?? resolveDisplayTarget(target);
   const viewAccesses: GraphAccess[] =
-    request.atmosphere === undefined
-      ? []
-      : atmosphereTextures(request.atmosphere).map((resource) => ({
-          resource,
-          usage: 'sampled-read' as const,
-        }));
+    request.atmosphere === undefined ? [] : atmosphereAccesses(request.atmosphere);
   for (const target of request.waterInfoTargets?.values() ?? [])
     viewAccesses.push({ resource: target.view, usage: 'sampled-read' });
   return { ok: true, resolveTarget, viewAccesses };
@@ -222,7 +215,7 @@ function projectSelectedExecutions(
       resolveBindings: (input) =>
         resolveTargetBindings(
           input,
-          context.featurePostProcessEntries,
+          context,
           request.atmosphere,
           request.waterInfoTargets,
           request.unjitteredDepth,

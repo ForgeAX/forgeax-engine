@@ -1,6 +1,6 @@
 import type { BufferViewJson } from './accessor/decode-accessor.js';
 import { dataUriBase64Payload, decodeBase64 } from './data-uri.js';
-import { err, type GltfError, gltfErr, ok, type Result } from './errors.js';
+import { err, type GltfError, gltfFailure, ok, type Result } from './errors.js';
 
 export interface GltfImageJson {
   readonly name?: string;
@@ -94,7 +94,7 @@ export async function parseGltfImages(
   for (const image of images) {
     const mimeType = image.mimeType;
     if (mimeType !== undefined && !ADMITTED_IMAGE_MIME_TYPES.includes(mimeType))
-      return err(gltfErr('gltf-image-mime-unsupported', { mimeType }));
+      return gltfFailure('gltf-image-mime-unsupported', { mimeType });
   }
   const result: GltfImageIr[] = [];
   for (const image of images) {
@@ -115,7 +115,7 @@ export async function parseGltfImages(
             bytes: new Uint8Array(await externalLoader(image.uri)),
           };
         } catch {
-          return err(gltfErr('gltf-texture-load-failed', { uri: image.uri }));
+          return gltfFailure('gltf-texture-load-failed', { uri: image.uri });
         }
       }
     } else source = { kind: 'bufferView', bytes: err('image row has neither bufferView nor uri') };

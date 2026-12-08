@@ -251,10 +251,10 @@ describe('skin parented double transform (AC-01)', () => {
   // shader source contains the spec-correct form and does NOT contain the
   // pre-M1 buggy left-multiply chain. Same pattern as
   // skin-extract-getarrayview-count.unit.test.ts (M2's grep gate for AC-03).
-  it('default-standard-pbr-skin.wgsl encodes spec-correct skin math (AC-01 source gate)', () => {
+  it('default-standard-pbr.wgsl encodes spec-correct skin math (AC-01 source gate)', () => {
     const shaderPath = resolve(
       dirname(fileURLToPath(import.meta.url)),
-      '../../../shader/src/default-standard-pbr-skin.wgsl',
+      '../../../shader/src/default-standard-pbr.wgsl',
     );
     const src = readFileSync(shaderPath, 'utf8');
 

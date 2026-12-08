@@ -43,7 +43,7 @@ function receiverFixture(leanLighting: boolean, simpleReceiver = true) {
     directionalShadowSimple: simpleReceiver,
     leanLighting,
   } as unknown as RasterPipelineShape;
-  const { pipelineFor } = createRasterPipelines(shape);
+  const pipelineFor = createRasterPipelines(shape)();
   return {
     general,
     simple,

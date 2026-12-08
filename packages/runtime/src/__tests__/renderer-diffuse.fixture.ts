@@ -169,7 +169,7 @@ export async function verifyRendererDiffuse(
         ),
       }),
     }).load({ guid: record.guid, specializationKey: record.specializationKey ?? '' });
-    assert(ready.status === 'Ready', JSON.stringify(ready));
+    if (ready.status !== 'Ready') assert.fail(JSON.stringify(ready));
     return (await loadMaterialFixture(assets, ready.record)).unwrap().handle;
   };
   const matte = await load('matte');

@@ -10,7 +10,7 @@ import { disposePluginFiber, type Plugin } from '@forgeax/engine-plugin';
 import { MeshFilter } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import type { App } from './types';
-import { EngineWorkspaceError } from './workspace';
+import { EngineWorkspaceError, requireWorkspaceCapability } from './workspace';
 
 export type MaterialPreviewMesh = 'sphere' | 'cylinder' | 'plane' | 'cube';
 export interface MaterialPreviewState {
@@ -75,11 +75,7 @@ export const workspaceMaterialPreviewPlugin: Plugin.Object<{ readonly entity: En
     });
     world.set(entity, MeshFilter, { assetHandle: handle }).unwrap();
     const get = (): MaterialPreviewState => {
-      if (!available)
-        throw new EngineWorkspaceError(
-          'engine-workspace-capability-unavailable',
-          'A live material preview plugin',
-        );
+      requireWorkspaceCapability(available, 'A live material preview plugin');
       return {
         mesh,
         rotation: Array.from(world.get(entity, Transform).unwrap().quat),
@@ -121,11 +117,7 @@ export async function createWorkspaceMaterialPreview(app: App, entity: EntityHan
   const fiber = scope.plugin(workspaceMaterialPreviewPlugin, { entity });
   await fiber.await();
   const material = fiber.ctx.get('engineWorkspaceMaterialPreview');
-  if (!material)
-    throw new EngineWorkspaceError(
-      'engine-workspace-capability-unavailable',
-      'The material preview service',
-    );
+  requireWorkspaceCapability(material, 'The material preview service');
   return {
     material,
     async close() {

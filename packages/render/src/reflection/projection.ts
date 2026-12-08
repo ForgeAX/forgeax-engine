@@ -52,60 +52,37 @@ export type ReflectionProbeAdmission =
   | { readonly ok: true; readonly acceptedBytes: number }
   | { readonly ok: false; readonly error: ReflectionProbeBudgetFailure };
 
+const invalidProbeInput = (field: string, value: unknown, expected: string) => ({
+  ok: false as const,
+  error: { code: 'reflection-probe-input-invalid' as const, field, value, expected },
+});
+
 export function validateReflectionProbeInput(
   input: ReflectionProbeInput,
 ): { readonly ok: true } | { readonly ok: false; readonly error: ReflectionProbeInvalidInput } {
   for (let index = 0; index < input.halfExtents.length; index += 1) {
     const value = input.halfExtents[index];
-    if (value === undefined || !Number.isFinite(value) || value <= 0) {
-      return {
-        ok: false,
-        error: {
-          code: 'reflection-probe-input-invalid',
-          field: `halfExtents[${index}]`,
-          value,
-          expected: 'a finite number greater than zero',
-        },
-      };
-    }
+    if (value === undefined || !Number.isFinite(value) || value <= 0)
+      return invalidProbeInput(`halfExtents[${index}]`, value, 'a finite number greater than zero');
   }
-  if (!Number.isFinite(input.priority)) {
-    return {
-      ok: false,
-      error: {
-        code: 'reflection-probe-input-invalid',
-        field: 'priority',
-        value: input.priority,
-        expected: 'a finite number',
-      },
-    };
-  }
-  if (!Number.isFinite(input.intensity) || input.intensity < 0) {
-    return {
-      ok: false,
-      error: {
-        code: 'reflection-probe-input-invalid',
-        field: 'intensity',
-        value: input.intensity,
-        expected: 'a finite number greater than or equal to zero',
-      },
-    };
-  }
+  if (!Number.isFinite(input.priority))
+    return invalidProbeInput('priority', input.priority, 'a finite number');
+  if (!Number.isFinite(input.intensity) || input.intensity < 0)
+    return invalidProbeInput(
+      'intensity',
+      input.intensity,
+      'a finite number greater than or equal to zero',
+    );
   if (
     !Number.isInteger(input.resolution) ||
     input.resolution < 16 ||
     (input.resolution & (input.resolution - 1)) !== 0
-  ) {
-    return {
-      ok: false,
-      error: {
-        code: 'reflection-probe-input-invalid',
-        field: 'resolution',
-        value: input.resolution,
-        expected: 'a power of two of at least 16 pixels',
-      },
-    };
-  }
+  )
+    return invalidProbeInput(
+      'resolution',
+      input.resolution,
+      'a power of two of at least 16 pixels',
+    );
   return { ok: true };
 }
 
@@ -246,49 +223,25 @@ export function reflectionFallbackProjectionSignature(
   });
 }
 
+const invalidFallbackInput = (
+  field: string,
+  expected: string,
+): ReflectionFallbackProjectionResult => ({
+  ok: false,
+  error: { code: 'reflection-fallback-input-invalid', field, expected },
+});
+
 export function deriveReflectionFallbackProjection(
   input: ReflectionFallbackProjectionInput,
 ): ReflectionFallbackProjectionResult {
-  if (!Number.isFinite(input.coverage) || input.coverage < 0 || input.coverage > 1) {
-    return {
-      ok: false,
-      error: {
-        code: 'reflection-fallback-input-invalid',
-        field: 'coverage',
-        expected: 'a finite number between zero and one',
-      },
-    };
-  }
-  if (input.extent?.some((value) => !Number.isFinite(value) || value <= 0)) {
-    return {
-      ok: false,
-      error: {
-        code: 'reflection-fallback-input-invalid',
-        field: 'extent',
-        expected: 'three finite numbers greater than zero',
-      },
-    };
-  }
-  if (input.linearHdr.some((value) => !Number.isFinite(value))) {
-    return {
-      ok: false,
-      error: {
-        code: 'reflection-fallback-input-invalid',
-        field: 'linearHdr',
-        expected: 'four finite linear HDR values',
-      },
-    };
-  }
-  if (input.brdfSignature.length === 0) {
-    return {
-      ok: false,
-      error: {
-        code: 'reflection-fallback-input-invalid',
-        field: 'brdfSignature',
-        expected: 'a non-empty BRDF signature',
-      },
-    };
-  }
+  if (!Number.isFinite(input.coverage) || input.coverage < 0 || input.coverage > 1)
+    return invalidFallbackInput('coverage', 'a finite number between zero and one');
+  if (input.extent?.some((value) => !Number.isFinite(value) || value <= 0))
+    return invalidFallbackInput('extent', 'three finite numbers greater than zero');
+  if (input.linearHdr.some((value) => !Number.isFinite(value)))
+    return invalidFallbackInput('linearHdr', 'four finite linear HDR values');
+  if (input.brdfSignature.length === 0)
+    return invalidFallbackInput('brdfSignature', 'a non-empty BRDF signature');
   const linearHdr = input.source === 'neutral' ? ([0, 0, 0, 0] as const) : [...input.linearHdr];
   return {
     ok: true,

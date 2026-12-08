@@ -1,7 +1,5 @@
-import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import type { AuthoredRuntimePack } from '@forgeax/engine-app';
-import { inventoryScriptablePackSource } from '@forgeax/engine-pack/source-node';
 import { normalizePath } from 'vite';
 import type { ProjectFacts } from '../types.js';
 import {
@@ -26,30 +24,54 @@ export async function staticPackProgramsSource(
     ...pluginAssetClosure(inventory, facts.roots.engine),
     ...pluginAssetClosure(inventory, facts.roots.frontend),
   ];
-  const programPaths = [
-    ...new Set(
-      (
-        await Promise.all(
-          records
-            .filter((record) => inventory.sourceInputs.has(record.module))
-            .map(async (record) =>
-              (await inventoryScriptablePackSource(record.module)).map((entry) => entry.path),
-            ),
-        )
-      )
-        .flat()
-        .filter((path) => path.endsWith('.program.mjs')),
-    ),
-  ].sort();
+  const roots = new Set(records.map((record) => record.module));
+  const closures = await Promise.all(
+    [...roots]
+      .filter((path) => inventory.sourceInputs.has(path))
+      .map((path) => inventory.sourceSnapshot.inventory(path)),
+  );
+  const programPaths = new Set<string>();
+  for (const entries of closures) {
+    for (const { path } of entries) if (path.endsWith('.program.mjs')) programPaths.add(path);
+  }
   const programs: StaticProgramEntry[] = await Promise.all(
-    programPaths.map(async (path) => {
+    [...programPaths].sort().map(async (path) => {
       const entry = basename(path);
-      return { path, entry, modules: { [entry]: await readFile(path, 'utf8') } };
+      return { path, entry, modules: { [entry]: await inventory.sourceSnapshot.readText(path) } };
     }),
   );
   if (runtime !== undefined)
     programs.push(...(await authoredStaticPackPrograms(runtime.packs, runtime.generatedRoot)));
   const localOnly = runtime?.localOnly === true;
+  const { taskUrls, entries } = staticProgramEntries(programs, localOnly);
+  return `import { createStaticPackProgramHost } from '@forgeax/engine/pack/runtime';
+import imports from 'virtual:forgeax/pack-program-imports';
+${taskUrls}
+export { imports };
+${authoredRuntimePackDeclarations(runtime?.packs ?? [])}
+export const programHost = createStaticPackProgramHost(${entries}, imports);`;
+}
+
+export async function shippedBrowserPackProgramsSource(
+  packs: readonly AuthoredRuntimePack[],
+  generatedRoot: string,
+): Promise<string> {
+  const programs = await authoredStaticPackPrograms(packs, generatedRoot);
+  const { taskUrls, entries } = staticProgramEntries(
+    programs,
+    false,
+    (_program, index) => `authored[${index}].program.modules`,
+  );
+  return `${taskUrls}
+const shippedPrograms = ${entries};`;
+}
+
+function staticProgramEntries(
+  programs: readonly StaticProgramEntry[],
+  localOnly: boolean,
+  moduleExpression = (program: StaticProgramEntry, _index: number) =>
+    JSON.stringify(program.modules),
+) {
   const taskUrls = localOnly
     ? ''
     : programs
@@ -58,19 +80,18 @@ export async function staticPackProgramsSource(
             `import taskUrl${index} from ${JSON.stringify(staticPackTaskUrlSpecifier(path))};`,
         )
         .join('\n');
-  const entries = programs.map(({ path, entry, modules }, index) => {
+  const entries = programs.map((program, index) => {
+    const { path, entry } = program;
     const locator = localOnly
       ? JSON.stringify(normalizePath(path))
       : `/* @vite-ignore */ taskUrl${index}`;
     const taskUrl = localOnly ? '' : `, taskUrl: () => taskUrl${index}`;
-    return `{ modules: ${JSON.stringify(modules)}, load: async entry => { if (entry !== ${JSON.stringify(entry)}) throw new Error('Unknown static program entry'); return import(${locator}); }${taskUrl} }`;
+    return `{ entry: ${JSON.stringify(entry)}, modules: ${moduleExpression(program, index)}, load: async entry => { if (entry !== ${JSON.stringify(entry)}) throw new Error('Unknown static program entry'); return import(${locator}); }${taskUrl} }`;
   });
-  return `import { createStaticPackProgramHost } from '@forgeax/engine/pack/runtime';
-import imports from 'virtual:forgeax/pack-program-imports';
-${taskUrls}
-export { imports };
-${authoredRuntimePackDeclarations(runtime?.packs ?? [])}
-export const programHost = createStaticPackProgramHost([
+  return {
+    taskUrls,
+    entries: `[
 ${entries.join(',\n')}
-], imports);`;
+]`,
+  };
 }

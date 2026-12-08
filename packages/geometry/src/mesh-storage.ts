@@ -1,4 +1,4 @@
-import type { MeshAsset, VertexAttributeMap } from '@forgeax/engine-types';
+import { type MeshAsset, sha256, type VertexAttributeMap } from '@forgeax/engine-types';
 import { decodeTangentFrame32 } from './tangent-frame32';
 import {
   deriveVertexLayoutProjection,
@@ -216,15 +216,12 @@ export function copyMeshAttribute(
     const { data, count, stride, offset, components } = window;
     const scale = skinWeightDenominator(data);
     if (scale !== 1) {
-      const out = output ?? new Float32Array(count * components);
-      if (
-        !(out instanceof Float32Array) ||
-        out.length !== count * components ||
-        out.buffer === data.buffer
-      )
-        throw new RangeError(
-          'Decoded skin weight output must be an independent matching float channel',
-        );
+      const out = ensureFloatOutput(
+        output,
+        count * components,
+        data.buffer,
+        'Decoded skin weight output must be an independent matching float channel',
+      );
       for (let row = 0; row < count; row++)
         for (let lane = 0; lane < components; lane++)
           out[row * components + lane] = (data[offset + row * stride + lane] as number) / scale;
@@ -236,6 +233,18 @@ export function copyMeshAttribute(
     | Uint16Array
     | Uint32Array
     | undefined;
+}
+
+function ensureFloatOutput(
+  output: Float32Array | Uint16Array | Uint32Array | undefined,
+  length: number,
+  sourceBuffer: ArrayBufferLike,
+  message: string,
+): Float32Array {
+  const out = output ?? new Float32Array(length);
+  if (!(out instanceof Float32Array) || out.length !== length || out.buffer === sourceBuffer)
+    throw new RangeError(message);
+  return out;
 }
 
 export function skinWeightDenominator(data: VertexAttributeArray): 1 | 255 | 65535 {
@@ -286,15 +295,12 @@ function copyDecodedTangentFrame(
   if (!frame) return undefined;
   const components = key === 'normal' ? 3 : 4;
   const first = key === 'normal' ? 0 : 3;
-  const out = output ?? new Float32Array(frame.count * components);
-  if (
-    !(out instanceof Float32Array) ||
-    out.length !== frame.count * components ||
-    out.buffer === frame.data.buffer
-  )
-    throw new RangeError(
-      'Decoded tangent frame output must be an independent matching float channel',
-    );
+  const out = ensureFloatOutput(
+    output,
+    frame.count * components,
+    frame.data.buffer,
+    'Decoded tangent frame output must be an independent matching float channel',
+  );
   const scratch = new Float32Array(7);
   for (let row = 0; row < frame.count; row++) {
     decodeTangentFrame32(frame.data[frame.offset + row * frame.stride] as number, scratch);
@@ -319,4 +325,56 @@ export function meshAttributeChannels(mesh: MeshAsset): VertexAttributeMap {
     result.tangent = tangent;
   }
   return result;
+}
+
+export function staticFloat32Positions(
+  mesh: MeshAsset,
+  allowEmptyMorphs = false,
+): Float32Array | undefined {
+  const source =
+    mesh.attributeStorage === 'interleaved'
+      ? copyMeshAttribute(mesh, 'position')
+      : mesh.attributes?.position;
+  if (
+    !(source instanceof Float32Array) ||
+    source.length < 9 ||
+    source.length % 3 !== 0 ||
+    (allowEmptyMorphs ? Boolean(mesh.morphTargets?.length) : mesh.morphTargets !== undefined) ||
+    mesh.attributes.skinIndex !== undefined ||
+    mesh.attributes.skinWeight !== undefined
+  )
+    return undefined;
+  return source;
+}
+
+export function extractFiniteDisplayTangentFrame(mesh: MeshAsset):
+  | {
+      readonly position: Float32Array;
+      readonly normal: Float32Array;
+      readonly tangent: Float32Array;
+    }
+  | undefined {
+  const position = copyMeshAttribute(mesh, 'position');
+  const normal = copyMeshAttribute(mesh, 'normal');
+  const tangent = copyMeshAttribute(mesh, 'tangent');
+  if (
+    !position ||
+    !normal ||
+    !tangent ||
+    !position.every(Number.isFinite) ||
+    !normal.every(Number.isFinite) ||
+    !tangent.every(Number.isFinite)
+  )
+    return undefined;
+  return { position, normal, tangent };
+}
+
+export function deformationMeshSignature(mesh: MeshAsset): string {
+  const parts: Uint8Array[] = [];
+  for (const key of ['position', 'normal', 'tangent'] as const) {
+    const channel = copyMeshAttribute(mesh, key);
+    if (channel) parts.push(new Uint8Array(channel.buffer, channel.byteOffset, channel.byteLength));
+  }
+  if (mesh.indices) parts.push(new Uint8Array(Uint32Array.from(mesh.indices).buffer));
+  return sha256(parts);
 }

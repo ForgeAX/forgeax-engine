@@ -441,19 +441,13 @@ export function buildPipelineDescriptor(
 
   // A supplied projection is the geometry owner's immutable GPU descriptor.
   // Do not re-derive it from a possibly stale attribute map.
+  const uvOpts =
+    geometry.shaderUvSetCount === undefined ? {} : { shaderUvSetCount: geometry.shaderUvSetCount };
   const vertexBuffers =
     geometry.vertexBuffers ??
     (geometry.vertexLayoutProjection === undefined
-      ? deriveVertexBufferLayout(geometry.vertexLayout, {
-          ...(geometry.shaderUvSetCount !== undefined
-            ? { shaderUvSetCount: geometry.shaderUvSetCount }
-            : {}),
-        })
-      : deriveVertexBufferLayoutFromProjection(geometry.vertexLayoutProjection, {
-          ...(geometry.shaderUvSetCount !== undefined
-            ? { shaderUvSetCount: geometry.shaderUvSetCount }
-            : {}),
-        }));
+      ? deriveVertexBufferLayout(geometry.vertexLayout, uvOpts)
+      : deriveVertexBufferLayoutFromProjection(geometry.vertexLayoutProjection, uvOpts));
 
   const vertexConstants = pipelineVertexConstants(spec.shader);
   const descriptor: Record<string, unknown> = {
@@ -776,59 +770,50 @@ export function validateSpec(
 ):
   | { ok: true }
   | { ok: false; code: PipelineSpecErrorCode; detail: Record<string, unknown>; hint?: string } {
+  const fail = (code: PipelineSpecErrorCode, detail: Record<string, unknown>, hint?: string) => ({
+    ok: false as const,
+    code,
+    detail,
+    ...(hint === undefined ? {} : { hint }),
+  });
   const outputs = spec.renderState?.outputs;
   if (
     outputs !== undefined &&
     (outputs.length !== spec.attachments.colorFormats.length ||
       outputs.some((output, index) => output.format !== spec.attachments.colorFormats[index]))
-  ) {
-    return {
-      ok: false,
-      code: 'attachment-format-incompatible',
-      detail: {
-        expected: outputs.map((output) => output.format),
-        actual: spec.attachments.colorFormats,
-      },
-      hint: 'bind graph color attachments in the declared material output location order',
-    };
-  }
+  )
+    return fail(
+      'attachment-format-incompatible',
+      { expected: outputs.map((output) => output.format), actual: spec.attachments.colorFormats },
+      'bind graph color attachments in the declared material output location order',
+    );
   // Check 1: sampleCount=4 with empty colorFormats is inconsistent —
   // multisample requires a colour target to resolve to.
-  if (spec.attachments.sampleCount === 4 && spec.attachments.colorFormats.length === 0) {
-    return {
-      ok: false,
-      code: 'spec-inconsistent',
-      detail: { reason: 'sample-count-format-incompatible' },
-      hint: 'sampleCount=4 requires at least one colorFormat; shadow-caster (depth-only) passes should use sampleCount=1',
-    };
-  }
-
+  if (spec.attachments.sampleCount === 4 && spec.attachments.colorFormats.length === 0)
+    return fail(
+      'spec-inconsistent',
+      { reason: 'sample-count-format-incompatible' },
+      'sampleCount=4 requires at least one colorFormat; shadow-caster (depth-only) passes should use sampleCount=1',
+    );
   // Check 2: unknown pass kind
-  if (!KNOWN_PASS_KINDS.includes(spec.shader.passKind)) {
-    return {
-      ok: false,
-      code: 'unknown-pass-kind',
-      detail: { expected: KNOWN_PASS_KINDS, actual: spec.shader.passKind },
-      hint: `passKind '${spec.shader.passKind}' is not in KNOWN_PASS_KINDS; register custom pass kinds via ShaderCatalog`,
-    };
-  }
-
+  if (!KNOWN_PASS_KINDS.includes(spec.shader.passKind))
+    return fail(
+      'unknown-pass-kind',
+      { expected: KNOWN_PASS_KINDS, actual: spec.shader.passKind },
+      `passKind '${spec.shader.passKind}' is not in KNOWN_PASS_KINDS; register custom pass kinds via ShaderCatalog`,
+    );
   // Check 3: depth-testing renderState without a depthFormat
   const depthOnly = passKindPolicyTable[spec.shader.passKind]?.shape === 'depth-only';
-  const depthRequired = !!spec.renderState?.depthCompare || depthOnly;
-  if (!spec.attachments.depthFormat && depthRequired) {
-    return {
-      ok: false,
-      code: 'attachment-format-incompatible',
-      detail: {
+  if (!spec.attachments.depthFormat && (!!spec.renderState?.depthCompare || depthOnly))
+    return fail(
+      'attachment-format-incompatible',
+      {
         reason: 'depth-requirement-without-depth-format',
         expected: 'depthFormat must be set when depth testing or a depth-only pass is requested',
         actual: `depthFormat=${String(spec.attachments.depthFormat)}, depthCompare=${spec.renderState?.depthCompare}`,
       },
-      hint: 'set attachments.depthFormat (e.g. depth32float-stencil8 or depth32float) when renderState specifies depthCompare',
-    };
-  }
-
+      'set attachments.depthFormat (e.g. depth32float-stencil8 or depth32float) when renderState specifies depthCompare',
+    );
   return { ok: true };
 }
 
@@ -1011,140 +996,44 @@ const TRI_GEOMETRY = {
  * @see plan-strategy D-4 · research R-D4 · requirements AC-16
  * @see bug-20260612-webgpu-canvas-format-prefer-bgra-shipped (same trap shape)
  */
+const FULLSCREEN_GEOMETRY = {
+  topology: 'triangle-list' as PrimitiveTopology,
+  stripIndexFormat: undefined,
+  vertexLayout: {},
+};
+
 export function buildSpecConstTable(
   ldrViewFormat: GPUTextureFormat,
 ): readonly Readonly<PipelineSpec>[] {
-  const TRI_ATTACHMENTS_LDR_S1 = {
-    colorFormats: [ldrViewFormat],
-    depthFormat: DEPTH_DS,
-    sampleCount: 1 as const,
-  };
-
-  const TRI_ATTACHMENTS_LDR_S4 = {
-    colorFormats: [ldrViewFormat],
-    depthFormat: DEPTH_DS,
-    sampleCount: 4 as const,
-  };
-
-  // feat-20260625-refactor-sprite-as-transparent-mesh M3 / w14 (AC-12 / D-7):
-  // SPRITE_ATTACHMENTS_LDR_S1 / S4 (the dedicated non-srgb storage-format
-  // attachments the sprite spec entries consumed) were deleted alongside the
-  // four `forgeax::default-sprite` SPEC_CONST entries. The bgra8unorm storage
-  // format itself is still enforced at the LDR sprite sub-pass attachment
-  // level (the WebGPU pipeline `colorFormats` derive from the actual render
-  // pass attachment view, which is built off `pipelineState.format` =
-  // swap-chain storage format — see `render-system-record.ts` LDR split
-  // beginRenderPass call). The triggering source migrated from the
-  // spec-table id to `material.transparent` (derived by the extract stage
-  // from `passes[0].renderState.blend !== undefined`, the
-  // post-feat-20260626-collapse SSOT; w7 onwards).
-
-  const TRI_ATTACHMENTS_HDR_S1 = {
-    colorFormats: [HDR_FORMAT],
-    depthFormat: DEPTH_DS,
-    sampleCount: 1 as const,
-  };
-
-  const TRI_ATTACHMENTS_HDR_S4 = {
-    colorFormats: [HDR_FORMAT],
-    depthFormat: DEPTH_DS,
-    sampleCount: 4 as const,
-  };
+  const unlitSpec = (
+    colorFormat: GPUTextureFormat,
+    sampleCount: 1 | 4,
+  ): Readonly<PipelineSpec> => ({
+    shader: { id: 'forgeax::default-unlit', passKind: 'forward', variantSet: undefined },
+    attachments: { colorFormats: [colorFormat], depthFormat: DEPTH_DS, sampleCount },
+    geometry: TRI_GEOMETRY,
+    renderState: undefined,
+  });
+  const fullscreenSpec = (
+    id: string,
+    passKind: 'post-process' | 'skybox',
+    colorFormat: GPUTextureFormat,
+    sampleCount: 1 | 4,
+  ): Readonly<PipelineSpec> => ({
+    shader: { id, passKind, variantSet: undefined },
+    attachments: { colorFormats: [colorFormat], depthFormat: undefined, sampleCount },
+    geometry: FULLSCREEN_GEOMETRY,
+    renderState: { cullMode: 'none' },
+  });
 
   return [
-    // unlit LDR S1
-    {
-      shader: { id: 'forgeax::default-unlit', passKind: 'forward', variantSet: undefined },
-      attachments: TRI_ATTACHMENTS_LDR_S1,
-      geometry: TRI_GEOMETRY,
-      renderState: undefined,
-    },
-    // unlit LDR S4
-    {
-      shader: { id: 'forgeax::default-unlit', passKind: 'forward', variantSet: undefined },
-      attachments: TRI_ATTACHMENTS_LDR_S4,
-      geometry: TRI_GEOMETRY,
-      renderState: undefined,
-    },
-    // unlit HDR S1
-    {
-      shader: { id: 'forgeax::default-unlit', passKind: 'forward', variantSet: undefined },
-      attachments: TRI_ATTACHMENTS_HDR_S1,
-      geometry: TRI_GEOMETRY,
-      renderState: undefined,
-    },
-    // unlit HDR S4
-    {
-      shader: { id: 'forgeax::default-unlit', passKind: 'forward', variantSet: undefined },
-      attachments: TRI_ATTACHMENTS_HDR_S4,
-      geometry: TRI_GEOMETRY,
-      renderState: undefined,
-    },
-    // ── M2-T4: fullscreen-post boot-time pre-warm (tonemap + skybox) ──────────
-    //
-    // Tonemap (LDR S1): fullscreen triangle writes to swap-chain LDR view format
-    // (parameterised — `ldrViewFormat`; see buildSpecConstTable jsdoc + bug-20260615).
-    // Skybox (HDR S1 + S4): fullscreen triangle writes to rgba16float; MSAA variant
-    // has sampleCount=4. Both use empty vertexLayout (fullscreen triangle, no
-    // attributes) and cullMode='none' (forward cull for fullscreen-quad passthrough).
-    //
-    // Shadow-probe / fxaa / Bloom 10-pass / SSAO 2-stage are lazy-build — not in
-    // SPEC_CONST_TABLE (R-D4 decision: only entries that are always-present on
-    // every boot).
-
-    // tonemap LDR S1 (writes to runtime-resolved swap-chain LDR view format)
-    {
-      shader: { id: 'forgeax::post::tonemap', passKind: 'post-process', variantSet: undefined },
-      attachments: {
-        colorFormats: [ldrViewFormat],
-        depthFormat: undefined,
-        sampleCount: 1 as const,
-      },
-      geometry: {
-        topology: 'triangle-list' as PrimitiveTopology,
-        stripIndexFormat: undefined,
-        vertexLayout: {},
-      },
-      renderState: {
-        cullMode: 'none',
-      },
-    },
-
-    // skybox HDR S1 (writes to rgba16float, no depth)
-    {
-      shader: { id: 'forgeax::skybox::cube', passKind: 'skybox', variantSet: undefined },
-      attachments: {
-        colorFormats: [HDR_FORMAT],
-        depthFormat: undefined,
-        sampleCount: 1 as const,
-      },
-      geometry: {
-        topology: 'triangle-list' as PrimitiveTopology,
-        stripIndexFormat: undefined,
-        vertexLayout: {},
-      },
-      renderState: {
-        cullMode: 'none',
-      },
-    },
-
-    // skybox HDR S4 (MSAA variant)
-    {
-      shader: { id: 'forgeax::skybox::cube', passKind: 'skybox', variantSet: undefined },
-      attachments: {
-        colorFormats: [HDR_FORMAT],
-        depthFormat: undefined,
-        sampleCount: 4 as const,
-      },
-      geometry: {
-        topology: 'triangle-list' as PrimitiveTopology,
-        stripIndexFormat: undefined,
-        vertexLayout: {},
-      },
-      renderState: {
-        cullMode: 'none',
-      },
-    },
+    unlitSpec(ldrViewFormat, 1),
+    unlitSpec(ldrViewFormat, 4),
+    unlitSpec(HDR_FORMAT, 1),
+    unlitSpec(HDR_FORMAT, 4),
+    fullscreenSpec('forgeax::post::tonemap', 'post-process', ldrViewFormat, 1),
+    fullscreenSpec('forgeax::skybox::cube', 'skybox', HDR_FORMAT, 1),
+    fullscreenSpec('forgeax::skybox::cube', 'skybox', HDR_FORMAT, 4),
   ];
 }
 

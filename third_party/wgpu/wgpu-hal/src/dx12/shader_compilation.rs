@@ -22,6 +22,7 @@ pub(super) struct CompilerFxc {
 
 pub(super) struct CompilerDynamicDxc {
     max_shader_model: wgt::DxcShaderModel,
+    dxc_version: (u32, u32),
     compiler: Dxc::IDxcCompiler3,
     // Has to be held onto for the lifetime of the device otherwise shaders will fail to compile.
     // Only needed when using dynamic linking.
@@ -62,6 +63,7 @@ impl CompilerContainer {
 
         Ok(Self::DynamicDxc(CompilerDynamicDxc {
             max_shader_model: wgt::DxcShaderModel::from_dxc_version(major, minor),
+            dxc_version: (major, minor),
             compiler,
             _dxc: dxc,
         }))
@@ -102,6 +104,79 @@ impl CompilerContainer {
                 max_shader_model, ..
             }) => Some(max_shader_model.clone()),
         }
+    }
+
+    pub(super) fn cache_identity(&self) -> (&'static str, (u32, u32)) {
+        match self {
+            CompilerContainer::Fxc(..) => ("fxc", (0, 0)),
+            CompilerContainer::DynamicDxc(CompilerDynamicDxc { dxc_version, .. }) => {
+                ("dxc-dynamic", *dxc_version)
+            }
+            CompilerContainer::StaticDxc(..) => ("dxc-static", (6, 7)),
+        }
+    }
+
+    /// Returns the exact ordered compile flags affecting bytecode generation for cache keying.
+    pub(super) fn cache_compile_args(
+        &self,
+        device: &super::Device,
+        source_name: Option<&CStr>,
+    ) -> Vec<String> {
+        let mut args = Vec::new();
+        match self {
+            CompilerContainer::Fxc(..) => {
+                args.push(String::from("strictness"));
+                if device
+                    .shared
+                    .private_caps
+                    .instance_flags
+                    .contains(wgt::InstanceFlags::DEBUG)
+                {
+                    args.push(String::from("debug"));
+                    args.push(String::from("skip-opt"));
+                    if let Some(name) = source_name.and_then(|c| c.to_str().ok()) {
+                        args.push(String::from(name));
+                    }
+                }
+            }
+            CompilerContainer::DynamicDxc(..) | CompilerContainer::StaticDxc(..) => {
+                args.push(String::from("-HV"));
+                args.push(String::from("2018"));
+                args.push(String::from("-no-warnings"));
+                args.push(String::from("-Ges"));
+                if device
+                    .shared
+                    .private_caps
+                    .instance_flags
+                    .contains(wgt::InstanceFlags::DEBUG)
+                    && !device
+                        .shared
+                        .private_caps
+                        .workarounds
+                        .avoid_shader_debug_info
+                {
+                    args.push(String::from("-Zi"));
+                    if device
+                        .features
+                        .contains(wgt::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)
+                    {
+                        args.push(String::from("-O1"));
+                    } else {
+                        args.push(String::from("-Od"));
+                    }
+                    if let Some(name) = source_name.and_then(|c| c.to_str().ok()) {
+                        args.push(String::from(name));
+                    }
+                }
+                if device
+                    .features
+                    .intersects(wgt::Features::SHADER_F16 | wgt::Features::SHADER_I16)
+                {
+                    args.push(String::from("-enable-16bit-types"));
+                }
+            }
+        }
+        args
     }
 
     pub(super) fn compile(

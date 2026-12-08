@@ -4,7 +4,7 @@ import {
   cloudDoubleHenyeyGreenstein,
   cloudHenyeyGreenstein,
   cloudOpticalOctaves,
-} from '../optics';
+} from '../../__tests__/helpers/optics';
 
 describe('cloud Henyey-Greenstein', () => {
   it('integrates to one over the sphere even for near-end anisotropy', () => {

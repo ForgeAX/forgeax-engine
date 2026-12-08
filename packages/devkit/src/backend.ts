@@ -52,6 +52,7 @@ declare module '@forgeax/engine-plugin' {
     /** Optional native presentation plugin; sampled when explicitly opening a workspace. */
     devkitWorkspaceFrontend: {
       readonly assembly: HostAssembly;
+      readonly scenePreviewLighting?: true;
       readonly module: NonNullable<import('./host-binding.js').DevKitHostBinding['frontendModule']>;
     };
   }
@@ -130,6 +131,9 @@ export async function createDevKitBackend(
           backend: host,
           get frontendAssembly() {
             return host.context.get('devkitWorkspaceFrontend')?.assembly;
+          },
+          get scenePreviewLighting() {
+            return host.context.get('devkitWorkspaceFrontend')?.scenePreviewLighting;
           },
           get frontendModule() {
             return host.context.get('devkitWorkspaceFrontend')?.module;
@@ -292,13 +296,17 @@ export const devKitBackendServerPlugin = {
     });
     const listTools = host.transport.register('engine.backend.tool.list', () => {
       const records = api.list().filter((record) => record.callable);
+      const ids = new Set<string>();
+      const ambiguous = new Set<string>();
+      for (const {
+        descriptor: { id },
+      } of records) {
+        if (ids.has(id)) ambiguous.add(id);
+        ids.add(id);
+      }
       return defineToolCommandContract(
         records
-          .filter(
-            (record) =>
-              records.filter((candidate) => candidate.descriptor.id === record.descriptor.id)
-                .length === 1,
-          )
+          .filter(({ descriptor }) => !ambiguous.has(descriptor.id))
           .map(({ descriptor }) => ({
             id: descriptor.id,
             path: operationCommandPath(descriptor.id),
@@ -321,9 +329,7 @@ export const devKitBackendServerPlugin = {
         const input = payload as { operation?: unknown; args?: unknown };
         if (typeof input?.operation !== 'string')
           throw new TypeError('Backend call requires an operation');
-        const owners = api
-          .list()
-          .filter((record) => record.callable && record.descriptor.id === input.operation);
+        const owners = api.describe(input.operation).filter((record) => record.callable);
         const owner = owners.length === 1 ? owners[0]?.owner : undefined;
         if (!owner)
           return {

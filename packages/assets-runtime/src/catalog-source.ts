@@ -1,7 +1,6 @@
 import { err, ok, type Result } from '@forgeax/engine-rhi';
 import type { PackageFetcher } from '@forgeax/engine-types';
 import {
-  ASSET_ERROR_HINTS,
   AssetError,
   type CatalogDelta,
   type CatalogEntry,
@@ -78,15 +77,13 @@ export function createCatalogSource(options: {
         const error = checkExpectedRevision(entries, options.expectedRevision, true);
         return error ? err(error) : ok(entries);
       }
-      if (options.url === undefined) {
+      if (options.url === undefined)
         return err(
           new AssetError({
             code: 'catalog-source-unconfigured',
             expected: 'a configured catalog source',
-            hint: ASSET_ERROR_HINTS['catalog-source-unconfigured'],
           }),
         );
-      }
       if (pending !== undefined) return pending;
       const url = options.url;
       const fetcher = options.fetch ?? globalThis.fetch;
@@ -126,7 +123,7 @@ export function createCatalogSource(options: {
               guid,
               expectedScope === undefined ? undefined : { ...expectedScope, status: 'ready' },
             );
-            if (!imported.ok || imported.entries === undefined) {
+            if (!imported.ok || imported.entries === undefined)
               return err(
                 new AssetError({
                   code: 'asset-not-imported',
@@ -134,7 +131,6 @@ export function createCatalogSource(options: {
                   hint: `repair the owning Pack and retry GUID ${guid}`,
                 }),
               );
-            }
             const validated = validateCatalogDelta({
               added: imported.entries,
               changed: [],

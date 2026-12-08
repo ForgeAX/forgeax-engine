@@ -10,7 +10,7 @@
 // `hint` fields stay aligned with the GLTF_ERROR_HINTS table.
 
 import type { GltfError } from './errors.js';
-import { err, gltfErr, ok, type Result } from './errors.js';
+import { gltfFailure, malformedHeader, ok, type Result } from './errors.js';
 
 /** Minimal JSON shape touched by the version gate. */
 export interface GltfHeaderJson {
@@ -30,29 +30,17 @@ export function parseGltfHeader(
   filePath: string,
 ): Result<GltfHeaderJson, GltfError> {
   if (json === null || typeof json !== 'object' || !('asset' in json)) {
-    return err(
-      gltfErr('gltf-malformed-header', {
-        filePath,
-        byteOffset: 0,
-      }),
-    );
+    return malformedHeader(filePath, 0);
   }
   const asset = (json as GltfHeaderJson).asset;
   if (!asset || typeof asset !== 'object' || typeof asset.version !== 'string') {
-    return err(
-      gltfErr('gltf-malformed-header', {
-        filePath,
-        byteOffset: 0,
-      }),
-    );
+    return malformedHeader(filePath, 0);
   }
   if (asset.version !== '2.0') {
-    return err(
-      gltfErr('gltf-version-unsupported', {
-        filePath,
-        actualVersion: asset.version,
-      }),
-    );
+    return gltfFailure('gltf-version-unsupported', {
+      filePath,
+      actualVersion: asset.version,
+    });
   }
   return ok(json as GltfHeaderJson);
 }

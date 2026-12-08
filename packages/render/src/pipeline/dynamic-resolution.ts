@@ -135,6 +135,15 @@ export class DynamicResolutionController {
     return this.#extent;
   }
 
+  #resetWindow(clearEma = false): void {
+    this.#samples = 0;
+    this.#budgetOverruns = 0;
+    this.#windowMinimumMs = undefined;
+    this.#windowMaximumMs = 0;
+    this.#windowSecondMaximumMs = 0;
+    if (clearEma) this.#gpuMs = undefined;
+  }
+
   commit(extent: RenderExtent | undefined, rows: number | (() => number)): void {
     const parameters = this.#parameters;
     if (parameters === undefined) {
@@ -144,23 +153,14 @@ export class DynamicResolutionController {
     }
     const rasterRows = typeof rows === 'function' ? rows() : rows;
     if (
-      parameters !== undefined &&
       parameters.minScale < parameters.maxScale &&
       this.#status !== 'unavailable' &&
       this.#rasterRows !== undefined &&
       rasterRows < this.#rasterRows &&
       this.#scale < parameters.maxScale
     ) {
-      // Fewer submitted raster rows are a workload-change hint, not a cost
-      // estimate. Remeasure authored maximum quality once; GPU feedback owns
-      // its acceptance or rollback, including non-monotonic sparse views.
       this.#revision++;
-      this.#samples = 0;
-      this.#budgetOverruns = 0;
-      this.#gpuMs = undefined;
-      this.#windowMinimumMs = undefined;
-      this.#windowMaximumMs = 0;
-      this.#windowSecondMaximumMs = 0;
+      this.#resetWindow(true);
       this.#status = 'warming';
       this.#headroomProbe = { scale: this.#scale, gpuMs: undefined, state: 'probing' };
     }
@@ -181,13 +181,7 @@ export class DynamicResolutionController {
         const parameters = this.#parameters;
         if (parameters === undefined) return;
         if (milliseconds === undefined || !Number.isFinite(milliseconds) || milliseconds <= 0) {
-          // A failed/partial sample is not headroom. Retry on a later submitted frame.
-          this.#samples = 0;
-          this.#budgetOverruns = 0;
-          this.#gpuMs = undefined;
-          this.#windowMinimumMs = undefined;
-          this.#windowMaximumMs = 0;
-          this.#windowSecondMaximumMs = 0;
+          this.#resetWindow(true);
           this.#status = 'warming';
           return;
         }
@@ -204,21 +198,12 @@ export class DynamicResolutionController {
         if (milliseconds > parameters.targetGpuMs * 1.05) this.#budgetOverruns++;
         if (++this.#samples < 8) return;
         const minimumMs = this.#windowMinimumMs;
-        // Repeated expensive frames must not disappear when a window ends
-        // cheaply. A trimmed midrange ignores one isolated high outlier and
-        // symmetric near-budget noise, without retaining sample arrays.
         const decisionMs = Math.max(
           this.#gpuMs,
           (minimumMs + this.#windowSecondMaximumMs) / 2,
-          // A range midpoint can understate a skewed cost cycle. Five actual
-          // budget misses in eight samples cannot be treated as fitting noise.
           this.#budgetOverruns > 4 ? this.#windowSecondMaximumMs : 0,
         );
-        this.#windowMinimumMs = undefined;
-        this.#windowMaximumMs = 0;
-        this.#windowSecondMaximumMs = 0;
-        this.#samples = 0;
-        this.#budgetOverruns = 0;
+        this.#resetWindow();
         const ratio = decisionMs / parameters.targetGpuMs;
         const probe = this.#headroomProbe;
         if (probe?.state === 'probing' && this.#scale === probe.scale) {
@@ -227,17 +212,12 @@ export class DynamicResolutionController {
           this.#gpuMs = undefined;
           return;
         }
-        // GPU cost need not be smooth in pixel area. If a quality probe crosses
-        // a costly boundary, keep the measured feasible scale until its workload
-        // actually becomes cheaper, rather than repeating the same failed probe.
         if (probe?.state === 'probing' && this.#scale > probe.scale && ratio > 1.05) {
           this.#scale = probe.scale;
           this.#headroomProbe = { ...probe, gpuMs: undefined, state: 'blocked' };
           this.#gpuMs = undefined;
           return;
         }
-        // One fitting window is not settled headroom if the probe's minimum
-        // is still growing materially. Recheck it before raising quality again.
         if (
           probe?.state === 'probing' &&
           this.#scale > probe.scale &&
@@ -251,8 +231,6 @@ export class DynamicResolutionController {
           if (probe.gpuMs !== undefined && this.#gpuMs < probe.gpuMs * 0.85) {
             this.#headroomProbe = undefined;
           } else {
-            // A resize tail can inflate the feasible EMA. Lower its baseline
-            // as unchanged-scale work settles; settling alone is not recovery.
             this.#headroomProbe = {
               ...probe,
               gpuMs: Math.min(probe.gpuMs ?? minimumMs, this.#gpuMs),
@@ -260,17 +238,11 @@ export class DynamicResolutionController {
             if (this.#scale >= probe.scale && ratio < 0.85) return;
           }
         }
-        if (ratio >= 0.85 && ratio <= 1.05) {
-          // A probe can fit its first window and overload after caches settle.
-          // Retain the preceding feasible scale until another quality increase.
-          return;
-        }
+        if (ratio >= 0.85 && ratio <= 1.05) return;
         const desired = this.#scale * Math.sqrt(0.95 / ratio);
         const step = ratio > 1.05 ? -1 / 16 : 1 / 32;
         const limited =
           step < 0 ? Math.max(desired, this.#scale + step) : Math.min(desired, this.#scale + step);
-        // Smaller targets are cheaper without a workload change. Retain the
-        // failed upper boundary even if overloaded rollback samples reduce further.
         const maxScale =
           this.#headroomProbe?.state === 'blocked'
             ? Math.min(parameters.maxScale, this.#headroomProbe.scale)
@@ -281,12 +253,8 @@ export class DynamicResolutionController {
         );
         if (scale !== this.#scale) {
           if (this.#headroomProbe?.state === 'blocked')
-            // Savings at a new extent cannot prove a workload change. Its first
-            // completed window establishes a baseline before recovery can unlock.
             this.#headroomProbe = {
               ...this.#headroomProbe,
-              // The old feasible extent has itself overloaded. Returning to it
-              // would repeat that observed overload, even without another probe.
               scale: step < 0 ? scale : this.#headroomProbe.scale,
               gpuMs: undefined,
             };
@@ -304,12 +272,7 @@ export class DynamicResolutionController {
     this.#key = '';
     this.#owner = undefined;
     this.#parameters = undefined;
-    this.#samples = 0;
-    this.#budgetOverruns = 0;
-    this.#gpuMs = undefined;
-    this.#windowMinimumMs = undefined;
-    this.#windowMaximumMs = 0;
-    this.#windowSecondMaximumMs = 0;
+    this.#resetWindow(true);
     this.#headroomProbe = undefined;
     this.#extent = undefined;
     this.#rasterRows = undefined;

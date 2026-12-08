@@ -42,6 +42,7 @@ import {
   resolveFloatingMenuPosition,
   resolveMenuDropdownPosition,
   type AnchorRect,
+  type MenuDropdownAlign,
 } from './menuPlacement';
 
 const OverlayRootContext = createContext<HTMLElement | null>(null);
@@ -755,6 +756,8 @@ export function Menu({
 export type FloatingMenuProps = {
   open: boolean;
   anchorRect: AnchorRect | null;
+  /** Align vertically to the trigger using the dropdown placement rules. */
+  align?: MenuDropdownAlign;
   onClose?: () => void;
   gap?: number;
   className?: string;
@@ -766,6 +769,7 @@ export type FloatingMenuProps = {
 export function FloatingMenu({
   open,
   anchorRect,
+  align,
   onClose,
   gap = 8,
   className,
@@ -781,10 +785,12 @@ export function FloatingMenu({
   const updatePosition = useCallback(() => {
     if (!open || !anchorRect || !menuRef.current) return;
     const { width, height } = menuRef.current.getBoundingClientRect();
-    const resolved = resolveFloatingMenuPosition(anchorRect, width, height, { gap });
+    const resolved = align
+      ? resolveMenuDropdownPosition(anchorRect, width, height, align, { gap })
+      : resolveFloatingMenuPosition(anchorRect, width, height, { gap });
     setPosition({ x: resolved.x, y: resolved.y });
     setVisible(true);
-  }, [anchorRect, gap, open]);
+  }, [align, anchorRect, gap, open]);
 
   useLayoutEffect(() => {
     if (!open) {

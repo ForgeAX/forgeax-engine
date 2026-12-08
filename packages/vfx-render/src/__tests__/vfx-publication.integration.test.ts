@@ -1106,6 +1106,28 @@ it.each([
   }
 });
 
+it('keeps a retired device submission from acknowledging ticks on its replacement', async () => {
+  const f = await publicationFixture();
+  try {
+    f.world.update(1 / 60).unwrap();
+    const first = f.seal();
+    f.plan(first, 0).unwrap();
+    const second = f.seal();
+    expect(f.data(second).frameNumber).not.toBe(f.data(first).frameNumber);
+    const replacement = f.plan(second, 1).unwrap();
+    expect(planPasses(replacement).some((pass) => pass.name.endsWith('.simulate'))).toBe(true);
+    expect(replacement.sourceFeedback).toEqual([
+      expect.objectContaining({
+        acknowledged: expect.arrayContaining([required(f.runtime.snapshot()[0]).sequence]),
+      }),
+    ]);
+    f.consumer.onFrameSubmitted?.(f.data(first));
+    expect(f.plan(second, 1).unwrap().sourceFeedback).toEqual(replacement.sourceFeedback);
+  } finally {
+    await f.close();
+  }
+});
+
 it('plans exact old/new effects with one GUID across two sealed frames, abort, ACK and recovery', async () => {
   const f = await publicationFixture();
   try {

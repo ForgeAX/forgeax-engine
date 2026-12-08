@@ -18,7 +18,7 @@ const meta = {
     docs: {
       description: {
         component:
-          'Anchored floating shell for Menu panels. Measures the menu, then places it with `resolveFloatingMenuPosition`: preferred order right → left → bottom → top, 8px gap from the anchor, top-aligned for horizontal placements and horizontally centered for vertical placements. Viewport overflow picks the next side instead of sliding the menu over the anchor.',
+          'Anchored floating shell for panels and menus. By default, it tries the right, left, bottom, and top sides in order. Set align to start or end to align the panel below the trigger and allow it to open above when there is more room there.',
       },
     },
   },
@@ -124,7 +124,7 @@ function CardAnchorDemo() {
   );
 }
 
-function EdgeFlipDemo() {
+function EdgeFlipDemo({ align }: { align?: 'end' }) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
@@ -149,6 +149,7 @@ function EdgeFlipDemo() {
       <FloatingMenu
         open={open}
         anchorRect={anchor}
+        align={align}
         onClose={() => setOpen(false)}
         ignorePointerWithin={[triggerRef]}
       >
@@ -189,4 +190,9 @@ export const CardContextAnchor: Story = {
 export const ViewportFlip: Story = {
   name: '贴边自动换向',
   render: () => <EdgeFlipDemo />,
+};
+
+export const EndAligned: Story = {
+  name: 'End-aligned toolbar panel',
+  render: () => <EdgeFlipDemo align="end" />,
 };

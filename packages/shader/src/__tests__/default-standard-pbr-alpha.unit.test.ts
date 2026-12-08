@@ -27,8 +27,12 @@ describe('standard PBR MASK alpha contract', () => {
   });
 
   it('matches Three r184 alphaTest by discarding values equal to or below cutoff', () => {
-    expect(shader).toContain('surface.opacity <= surface.alphaClipThreshold');
-    expect(shader).not.toContain('surface.opacity < surface.alphaClipThreshold');
+    expect(shader).toContain(
+      'surfaceAlphaRejected(prepared.surface.opacity, prepared.surface.alphaClipThreshold)',
+    );
+    const alphaCoverage = readFileSync(new URL('../alpha-hash.wgsl', import.meta.url), 'utf8');
+    expect(alphaCoverage).toContain('opacity <= threshold');
+    expect(alphaCoverage).not.toContain('opacity < threshold');
   });
 
   it('keeps alpha PBR on the shared Directional factor path', () => {

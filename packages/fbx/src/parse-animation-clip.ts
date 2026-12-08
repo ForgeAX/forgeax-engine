@@ -29,8 +29,8 @@ export interface FbxRawAnimDoc {
 function buildChannel(ch: FbxRawAnimChannel): AnimationTransformChannel {
   const stride =
     ch.property === 'rotation' ? 4 : ch.property === 'weights' ? (ch.weightCount ?? 0) : 3;
-  const input = Float32Array.from(ch.keyTimes ?? []),
-    output = Float32Array.from(ch.keyValues ?? []);
+  const input = Float32Array.from(ch.keyTimes ?? []);
+  const output = Float32Array.from(ch.keyValues ?? []);
   if (
     !Number.isInteger(stride) ||
     stride < 1 ||
@@ -38,16 +38,24 @@ function buildChannel(ch: FbxRawAnimChannel): AnimationTransformChannel {
     output.length !== input.length * stride ||
     input.some((t, i) => !Number.isFinite(t) || t < 0 || (i > 0 && t <= (input[i - 1] ?? NaN))) ||
     output.some((value) => !Number.isFinite(value))
-  )
+  ) {
     throw new Error(
       'fbx-animation-invalid: expected finite, strictly increasing times and matching values',
     );
+  }
   if (ch.property === 'rotation') {
     for (let key = 0; key < input.length; key++) {
-      const base = key * 4,
-        length = Math.hypot(...output.subarray(base, base + 4));
+      const base = key * 4;
+      const x = output[base] ?? 0;
+      const y = output[base + 1] ?? 0;
+      const z = output[base + 2] ?? 0;
+      const w = output[base + 3] ?? 0;
+      const length = Math.hypot(x, y, z, w);
       if (!(length > 0)) throw new Error('fbx-animation-invalid: zero quaternion');
-      for (let c = 0; c < 4; c++) output[base + c] = (output[base + c] ?? NaN) / length;
+      output[base] = x / length;
+      output[base + 1] = y / length;
+      output[base + 2] = z / length;
+      output[base + 3] = w / length;
     }
   }
   return {
@@ -80,7 +88,7 @@ export function resolveAnimationTargetIds(
   const hasAmbiguousName = nodePaths.some((path) => !path.ok);
   for (let index = 0; index < nodePaths.length; index++) {
     const result = nodePaths[index];
-    if (result === undefined || !result.ok) continue;
+    if (!result?.ok) continue;
     const path = result.value.join('/');
     const matches = nodesByPath.get(path) ?? [];
     matches.push(index);
@@ -94,49 +102,32 @@ export function resolveAnimationTargetIds(
     for (let channelIndex = 0; channelIndex < clip.channels.length; channelIndex++) {
       const channel = clip.channels[channelIndex];
       if (channel === undefined) continue;
+      const targetFail = (
+        reason:
+          | 'path-invalid'
+          | 'name-missing'
+          | 'path-not-found'
+          | 'path-duplicate'
+          | 'id-collision',
+      ) =>
+        err(
+          fbxErr('fbx-animation-target-invalid', {
+            reason,
+            clipIndex,
+            channelIndex,
+            targetNode: channel.targetNode,
+          }),
+        );
       const segments = channel.targetNode.split('/');
-      if (segments.some((segment) => segment.length === 0)) {
-        return err(
-          fbxErr('fbx-animation-target-invalid', {
-            reason: 'path-invalid',
-            clipIndex,
-            channelIndex,
-            targetNode: channel.targetNode,
-          }),
-        );
-      }
+      if (segments.some((segment) => segment.length === 0)) return targetFail('path-invalid');
       const matches = nodesByPath.get(channel.targetNode);
-      if (matches === undefined) {
-        return err(
-          fbxErr('fbx-animation-target-invalid', {
-            reason: hasAmbiguousName ? 'name-missing' : 'path-not-found',
-            clipIndex,
-            channelIndex,
-            targetNode: channel.targetNode,
-          }),
-        );
-      }
-      if (matches.length !== 1) {
-        return err(
-          fbxErr('fbx-animation-target-invalid', {
-            reason: 'path-duplicate',
-            clipIndex,
-            channelIndex,
-            targetNode: channel.targetNode,
-          }),
-        );
-      }
+      if (matches === undefined)
+        return targetFail(hasAmbiguousName ? 'name-missing' : 'path-not-found');
+      if (matches.length !== 1) return targetFail('path-duplicate');
       const id = deriveAnimationTargetId(segments);
       const previous = pathById.get(id);
       if (previous !== undefined && previous !== channel.targetNode) {
-        return err(
-          fbxErr('fbx-animation-target-invalid', {
-            reason: 'id-collision',
-            clipIndex,
-            channelIndex,
-            targetNode: channel.targetNode,
-          }),
-        );
+        return targetFail('id-collision');
       }
       pathById.set(id, channel.targetNode);
     }
@@ -147,18 +138,11 @@ export function resolveAnimationTargetIds(
 /**
  * Parse animation clips from a C++ JSON POD document.
  * Retains the bounded native source-evaluated timeline as Float32 LINEAR POD.
- *
- * Returns an empty array when the document has no clip data.
  */
 export function parseAnimationClips(doc: FbxRawAnimDoc): AnimationClipPod[] {
-  const clips = doc.clips;
-  if (!clips || clips.length === 0) return [];
-
-  return clips.map((clip): AnimationClipPod => {
-    return {
-      ...(clip.name !== undefined && { name: clip.name }),
-      duration: clip.duration,
-      channels: clip.channels.map((ch) => buildChannel(ch)),
-    };
-  });
+  return (doc.clips ?? []).map((clip) => ({
+    ...(clip.name !== undefined && { name: clip.name }),
+    duration: clip.duration,
+    channels: clip.channels.map(buildChannel),
+  }));
 }

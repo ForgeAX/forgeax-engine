@@ -1,4 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { IDENTIFIER_PATTERN } from './validation.js';
 
 /** Engine-owned seed module used by newly-authored particle effects. */
 export const PARTICLE_CODE_DEFAULT_MODULE_ID = 'forgeax_vfx::default' as const;
@@ -190,7 +191,12 @@ export function parseVfxStageDeclarations(
   for (const match of source.matchAll(pattern)) {
     const id = match[1];
     const fieldsText = match[2];
-    if (id === undefined || fieldsText === undefined || !/^[A-Za-z_]\w*$/.test(id) || ids.has(id)) {
+    if (
+      id === undefined ||
+      fieldsText === undefined ||
+      !IDENTIFIER_PATTERN.test(id) ||
+      ids.has(id)
+    ) {
       return stageInvalid(
         `stage.${id ?? 'unknown'}`,
         'a unique stage id and supported stage declaration',
@@ -216,14 +222,16 @@ export function parseVfxStageDeclarations(
       }
       fields[key] = value;
     }
-    const entry = fields.entry;
-    const domain = fields.domain;
-    const resourcesValue = fields.resources;
-    const dependsOnValue = fields.dependsOn;
-    const budgetValue = fields.iterationBudget;
+    const {
+      entry,
+      domain,
+      resources: resourcesValue,
+      dependsOn: dependsOnValue,
+      iterationBudget: budgetValue,
+    } = fields;
     if (
       entry === undefined ||
-      !/^[A-Za-z_]\w*$/.test(entry) ||
+      !IDENTIFIER_PATTERN.test(entry) ||
       entry.startsWith('forgeax_vfx_') ||
       domain !== 'particle' ||
       resourcesValue === undefined ||
@@ -250,7 +258,7 @@ export function parseVfxStageDeclarations(
       dependsOnValue === 'none'
         ? []
         : dependsOnValue.split(',').filter((dependency) => dependency.length > 0);
-    if (dependsOn.some((dependency) => !/^[A-Za-z_]\w*$/.test(dependency))) {
+    if (dependsOn.some((dependency) => !IDENTIFIER_PATTERN.test(dependency))) {
       return stageInvalid(`stage.${id}.dependsOn`, 'stage identifiers or none', id);
     }
     ids.add(id);

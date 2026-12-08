@@ -1,8 +1,10 @@
+import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { NetEndpoint } from '@forgeax/engine-net';
 import { connectWebSocketClientEndpoint, listenWebSocketEndpoint } from '@forgeax/engine-net-websocket/node';
 import { expect, test } from 'vitest';
+import WebSocket from 'ws';
 
 async function reservePort(): Promise<number> {
   const server = createServer();
@@ -79,3 +81,37 @@ test('retirement is single-shot, new peers recover, and listener churn frees its
     listener.close();
   }
 });
+
+test('poll delivers large configured batches behind an already active peer', async () => {
+  const count = 150_000;
+  const port = await reservePort();
+  const url = `ws://127.0.0.1:${port}`;
+  const listener = (await listenWebSocketEndpoint({ port, maxQueuedEvents: count + 1 })).unwrap();
+  const first = new WebSocket(url);
+  let second: WebSocket | undefined;
+  try {
+    await once(first, 'open');
+    second = new WebSocket(url);
+    await once(second, 'open');
+    const frame = Buffer.alloc(0);
+    for (let i = 0; i < count; i++) second.send(frame);
+    const received = once(second, 'pong');
+    second.ping();
+    await received;
+
+    const events = listener.poll();
+    expect(events.length).toBe(count + 2);
+    expect(events[0]?.kind).toBe('peer-connected');
+    expect(events[1]?.kind).toBe('peer-connected');
+    for (let i = 2; i < events.length; i++) {
+      const event = events[i];
+      if (event?.kind !== 'message' || event.peerId !== events[1]?.peerId || event.data.byteLength !== 0)
+        throw new Error(`Unexpected WebSocket event at index ${i}`);
+    }
+    expect(listener.poll()).toEqual([]);
+  } finally {
+    second?.terminate();
+    first.terminate();
+    listener.close();
+  }
+}, 30_000);

@@ -1,14 +1,13 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { atan2, cos, sin } from '../dmath';
-import { type ModelingError, modelingError } from '../errors';
+import { invalidArgument, type ModelingError } from '../errors';
 import { model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import {
-  checkAll,
+  checkRanges,
   degrees,
   finishPart,
-  inRange,
   type Range,
   type RecipeNaming,
   type RecipePart,
@@ -48,7 +47,7 @@ export const BUSHING_RANGES = {
 export function bushing(options: BushingOptions): Result<RecipePart, ModelingError> {
   const name = options.name ?? 'bushing';
   const { d } = options;
-  const checked = checkAll([() => inRange('d', d, BUSHING_RANGES.d)]);
+  const checked = checkRanges([['d', d, BUSHING_RANGES.d]]);
   if (!checked.ok) return checked;
   const fit = isoFit(d, options.fit ?? 'H8/f7');
   if (!fit.ok) return fit;
@@ -56,24 +55,20 @@ export function bushing(options: BushingOptions): Result<RecipePart, ModelingErr
   const length = options.length ?? d;
   const least = fitSegments(fit.value.shaftMid / 2, fit.value.clearanceMid / 2);
   const n = options.segments ?? least;
-  const ranges = checkAll([
-    () => inRange('outer', outer, [1.05 * d, 2 * d]),
-    () => inRange('length', length, [0.25 * d, 2 * d]),
-    () => inRange('segments', n, [least, BUSHING_RANGES.segments[1]], true),
-    ...(options.flange === undefined
-      ? []
-      : [
-          () =>
-            inRange('flange.diameter', options.flange?.diameter as number, [
-              outer * 1.1,
-              outer * 2,
-            ]),
-          () =>
-            inRange('flange.thickness', options.flange?.thickness as number, [
-              0.05 * d,
-              length / 2,
-            ]),
-        ]),
+  const ranges = checkRanges([
+    ['outer', outer, [1.05 * d, 2 * d]],
+    ['length', length, [0.25 * d, 2 * d]],
+    ['segments', n, [least, BUSHING_RANGES.segments[1]], true],
+    options.flange !== undefined && [
+      'flange.diameter',
+      options.flange.diameter,
+      [outer * 1.1, outer * 2],
+    ],
+    options.flange !== undefined && [
+      'flange.thickness',
+      options.flange.thickness,
+      [0.05 * d, length / 2],
+    ],
   ]);
   if (!ranges.ok) return ranges;
   const bore = vertexRadius(fit.value.holeMid / 2, n);
@@ -161,10 +156,10 @@ export function rodEnd(options: RodEndOptions): Result<RecipePart, ModelingError
   const { d } = options;
   const c = options.clearance ?? 0.00005;
   const shank = options.shank ?? 2 * d;
-  const checked = checkAll([
-    () => inRange('d', d, ROD_END_RANGES.d),
-    () => inRange('clearance', c, ROD_END_RANGES.clearance),
-    () => inRange('shank', shank, [0.5 * d, 10 * d]),
+  const checked = checkRanges([
+    ['d', d, ROD_END_RANGES.d],
+    ['clearance', c, ROD_END_RANGES.clearance],
+    ['shank', shank, [0.5 * d, 10 * d]],
   ]);
   if (!checked.ok) return checked;
   const fit = isoFit(d, options.fit ?? 'H7/g6');
@@ -178,13 +173,10 @@ export function rodEnd(options: RodEndOptions): Result<RecipePart, ModelingError
   const ballTop = atan2(ballHalf, Math.sqrt(rb * rb - ballHalf * ballHalf));
   while (steps < 256 && rb * (1 - facetFactor(0, ballTop / steps, n)) > c / 2) steps += 2;
   if (rb * (1 - facetFactor(0, ballTop / steps, n)) > c / 2) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a ball clearance the faceting can keep',
-        { clearance: c },
-        'raise clearance',
-      ),
+    return invalidArgument(
+      'a ball clearance the faceting can keep',
+      { clearance: c },
+      'raise clearance',
     );
   }
   n = Math.max(n, fitSegments(fit.value.shaftMid / 2, fit.value.clearanceMid / 2));

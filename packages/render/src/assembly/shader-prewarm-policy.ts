@@ -12,28 +12,39 @@ import type { SeedShaderModule } from './material-shader-policy';
 /** Minimum sampled-texture limit needed by Standard transmission variants. */
 export const STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES = 21;
 
-export function isOrdinaryMaterialVariant(
-  variant: MaterialShaderManifestEntry['variants'][number],
-): boolean {
+type ManifestVariant = MaterialShaderManifestEntry['variants'][number];
+type VariantDefines = ManifestVariant['defines'];
+
+const matchesIfPresent = (defines: VariantDefines, key: string, expected: boolean): boolean =>
+  !(key in defines) || defines[key] === expected;
+
+const matchesLightingCapabilityAxes = (
+  defines: VariantDefines,
+  extendedLighting: boolean,
+  directionalPcss: boolean,
+  projector: boolean,
+  atmosphere: boolean,
+): boolean =>
+  (defines.ATMOSPHERE_AVAILABLE ?? false) === atmosphere &&
+  matchesIfPresent(defines, 'EXTENDED_LIGHTING_AVAILABLE', extendedLighting) &&
+  matchesIfPresent(defines, 'DIRECTIONAL_PCSS_AVAILABLE', directionalPcss) &&
+  matchesIfPresent(defines, 'PROJECTOR_AVAILABLE', projector);
+
+export function isOrdinaryMaterialVariant(variant: ManifestVariant): boolean {
+  const { defines } = variant;
   return (
-    variant.defines.COVERAGE_ONLY !== true &&
-    variant.defines.VISIBLE_SURFACE_AVAILABLE !== true &&
-    // Opaque is the default program; alpha-mask variants compile on first
-    // use by an alpha-cutout material, so they add no boot pipelines.
-    variant.defines.ALPHA_MASK !== true &&
-    variant.defines.DIRECTIONAL_SHADOW_SIMPLE !== true &&
-    variant.defines.LEAN_LIGHTING !== true &&
-    variant.defines.WATER_WAVES_AVAILABLE !== true &&
-    variant.defines.WATER_INFO_RGBA16 !== true &&
-    variant.defines.STANDARD_LEAN_INPUTS !== true
+    defines.COVERAGE_ONLY !== true &&
+    defines.VISIBLE_SURFACE_AVAILABLE !== true &&
+    defines.ALPHA_MASK !== true &&
+    defines.DIRECTIONAL_SHADOW_SIMPLE !== true &&
+    defines.LEAN_LIGHTING !== true &&
+    defines.WATER_WAVES_AVAILABLE !== true &&
+    defines.WATER_INFO_RGBA16 !== true &&
+    defines.STANDARD_LEAN_INPUTS !== true
   );
 }
 
-/**
- * Seed every reachable clustered draw, including scene-index addressing.
- * The dedicated GPU program covers only non-clustered draws; a backend may
- * omit immediate shader creation, so those draws cannot rely on lazy warmup.
- */
+/** Seed every reachable clustered draw, including scene-index addressing. */
 export function selectHdrpPbrPrewarmVariants(
   manifestEntry: MaterialShaderManifestEntry | undefined,
   storageBufferCapable: boolean,
@@ -42,34 +53,30 @@ export function selectHdrpPbrPrewarmVariants(
   directionalPcssAvailable = true,
   projectorAvailable: boolean = true,
   atmosphereAvailable = false,
-): readonly MaterialShaderManifestEntry['variants'][number][] {
+): readonly ManifestVariant[] {
   const variants = manifestEntry?.variants ?? [];
-  const hasExtendedLightingAxis = variants.some(
-    (variant) => 'EXTENDED_LIGHTING_AVAILABLE' in variant.defines,
-  );
-  const extendedLightingShaderAvailable = hasExtendedLightingAxis
+  const hasExtendedLightingAxis = variants.some((v) => 'EXTENDED_LIGHTING_AVAILABLE' in v.defines);
+  const extendedLighting = hasExtendedLightingAxis
     ? extendedLightingShaderAvailableOrTransmissionCapable
     : true;
-  const effectiveTransmissionCapable = hasExtendedLightingAxis
+  const effectiveTransmission = hasExtendedLightingAxis
     ? transmissionCapable
     : extendedLightingShaderAvailableOrTransmissionCapable;
   if (!storageBufferCapable) return [];
-  return (
-    variants.filter(
-      (variant) =>
-        isOrdinaryMaterialVariant(variant) &&
-        (variant.defines.ATMOSPHERE_AVAILABLE ?? false) === atmosphereAvailable &&
-        variant.defines.STORAGE_BUFFER_AVAILABLE === storageBufferCapable &&
-        (!('EXTENDED_LIGHTING_AVAILABLE' in variant.defines) ||
-          variant.defines.EXTENDED_LIGHTING_AVAILABLE === extendedLightingShaderAvailable) &&
-        variant.defines.CLUSTER_FORWARD_AVAILABLE === true &&
-        (!('DIRECTIONAL_PCSS_AVAILABLE' in variant.defines) ||
-          variant.defines.DIRECTIONAL_PCSS_AVAILABLE === directionalPcssAvailable) &&
-        (!('PROJECTOR_AVAILABLE' in variant.defines) ||
-          variant.defines.PROJECTOR_AVAILABLE === projectorAvailable) &&
-        variant.defines.PROBE_BLEND_AVAILABLE !== true &&
-        (effectiveTransmissionCapable || variant.defines.TRANSMISSION_AVAILABLE !== true),
-    ) ?? []
+  return variants.filter(
+    (variant) =>
+      isOrdinaryMaterialVariant(variant) &&
+      matchesLightingCapabilityAxes(
+        variant.defines,
+        extendedLighting,
+        directionalPcssAvailable,
+        projectorAvailable,
+        atmosphereAvailable,
+      ) &&
+      variant.defines.STORAGE_BUFFER_AVAILABLE === storageBufferCapable &&
+      variant.defines.CLUSTER_FORWARD_AVAILABLE === true &&
+      variant.defines.PROBE_BLEND_AVAILABLE !== true &&
+      (effectiveTransmission || variant.defines.TRANSMISSION_AVAILABLE !== true),
   );
 }
 
@@ -82,7 +89,7 @@ export function selectSkinPrewarmVariants(
   projectorAvailable = true,
   transmissionCapable = true,
   atmosphereAvailable = false,
-): readonly MaterialShaderManifestEntry['variants'][number][] {
+): readonly ManifestVariant[] {
   return (
     manifestEntry?.variants.filter(
       ({ defines }) =>
@@ -92,43 +99,21 @@ export function selectSkinPrewarmVariants(
         defines.WATER_WAVES_AVAILABLE !== true &&
         defines.WATER_INFO_RGBA16 !== true &&
         defines.STANDARD_LEAN_INPUTS !== true &&
-        (defines.ATMOSPHERE_AVAILABLE ?? false) === atmosphereAvailable &&
+        matchesLightingCapabilityAxes(
+          defines,
+          extendedLightingAvailable,
+          directionalPcssAvailable,
+          projectorAvailable,
+          atmosphereAvailable,
+        ) &&
         defines.STORAGE_BUFFER_AVAILABLE === storageBufferCapable &&
         defines.PROBE_BLEND_AVAILABLE !== true &&
-        (!('EXTENDED_LIGHTING_AVAILABLE' in defines) ||
-          defines.EXTENDED_LIGHTING_AVAILABLE === extendedLightingAvailable) &&
-        (!('DIRECTIONAL_PCSS_AVAILABLE' in defines) ||
-          defines.DIRECTIONAL_PCSS_AVAILABLE === directionalPcssAvailable) &&
-        (!('PROJECTOR_AVAILABLE' in defines) ||
-          defines.PROJECTOR_AVAILABLE === projectorAvailable) &&
         (transmissionCapable || defines.TRANSMISSION_AVAILABLE !== true),
     ) ?? []
   );
 }
 
-function isOrdinarySceneIndexVariant(
-  variant: MaterialShaderManifestEntry['variants'][number],
-  vertexColorAvailable: boolean,
-  atmosphereAvailable: boolean,
-): boolean {
-  const { defines } = variant;
-  return (
-    isOrdinaryMaterialVariant(variant) &&
-    defines.CLIPPING_PLANES !== true &&
-    defines.LOD_DITHER !== true &&
-    defines.STORAGE_BUFFER_AVAILABLE === true &&
-    defines.GPU_DRIVEN_SCENE_INDEX_AVAILABLE === true &&
-    (defines.ATMOSPHERE_AVAILABLE ?? false) === atmosphereAvailable &&
-    (!('CLUSTER_FORWARD_AVAILABLE' in defines) || defines.CLUSTER_FORWARD_AVAILABLE === false) &&
-    (defines.VERTEX_COLOR_AVAILABLE === true) === vertexColorAvailable
-  );
-}
-
-/**
- * Select the explicit storage-backed, non-clustered GPU scene-index variant.
- * The GPU raster adapter owns a dedicated slot-3 BGL, so this source must not
- * be reused by direct, probe, clustered, or transmission material draws.
- */
+/** Select the explicit storage-backed, non-clustered GPU scene-index variant. */
 export function selectGpuDrivenSceneIndexVariant(
   manifestEntry: MaterialShaderManifestEntry | undefined,
   extendedLightingAvailable: boolean,
@@ -136,7 +121,7 @@ export function selectGpuDrivenSceneIndexVariant(
   projectorAvailable: boolean,
   vertexColorAvailable = false,
   atmosphereAvailable = false,
-): MaterialShaderManifestEntry['variants'][number] | undefined {
+): ManifestVariant | undefined {
   if (manifestEntry !== undefined && isShaderTemplateManifestRow(manifestEntry)) {
     const axes = materialShaderAxes(manifestEntry);
     const capabilities: Readonly<Record<string, boolean>> = {
@@ -145,8 +130,6 @@ export function selectGpuDrivenSceneIndexVariant(
       PROJECTOR_AVAILABLE: projectorAvailable,
     };
     return findVariantByDefines(manifestEntry, {
-      // Boot recipes admit explicitly selected device capabilities. Future
-      // scene axes default off as part of the complete selection.
       ...Object.fromEntries(axes.map((axis) => [axis, capabilities[axis] === true])),
       STORAGE_BUFFER_AVAILABLE: true,
       GPU_DRIVEN_SCENE_INDEX_AVAILABLE: true,
@@ -156,19 +139,23 @@ export function selectGpuDrivenSceneIndexVariant(
   }
   return manifestEntry?.variants.find(
     (variant) =>
-      isOrdinarySceneIndexVariant(variant, vertexColorAvailable, atmosphereAvailable) &&
-      (!('PROBE_BLEND_AVAILABLE' in variant.defines) ||
-        variant.defines.PROBE_BLEND_AVAILABLE === false) &&
-      (!('EXTENDED_LIGHTING_AVAILABLE' in variant.defines) ||
-        variant.defines.EXTENDED_LIGHTING_AVAILABLE === extendedLightingAvailable) &&
-      (!('DIRECTIONAL_PCSS_AVAILABLE' in variant.defines) ||
-        variant.defines.DIRECTIONAL_PCSS_AVAILABLE === directionalPcssAvailable) &&
-      (!('PROJECTOR_AVAILABLE' in variant.defines) ||
-        variant.defines.PROJECTOR_AVAILABLE === projectorAvailable) &&
-      (!('REFLECTION_FALLBACK_AVAILABLE' in variant.defines) ||
-        variant.defines.REFLECTION_FALLBACK_AVAILABLE === false) &&
-      (!('TRANSMISSION_AVAILABLE' in variant.defines) ||
-        variant.defines.TRANSMISSION_AVAILABLE === false),
+      isOrdinaryMaterialVariant(variant) &&
+      variant.defines.CLIPPING_PLANES !== true &&
+      variant.defines.LOD_DITHER !== true &&
+      variant.defines.STORAGE_BUFFER_AVAILABLE === true &&
+      variant.defines.GPU_DRIVEN_SCENE_INDEX_AVAILABLE === true &&
+      matchesIfPresent(variant.defines, 'CLUSTER_FORWARD_AVAILABLE', false) &&
+      (variant.defines.VERTEX_COLOR_AVAILABLE === true) === vertexColorAvailable &&
+      matchesLightingCapabilityAxes(
+        variant.defines,
+        extendedLightingAvailable,
+        directionalPcssAvailable,
+        projectorAvailable,
+        atmosphereAvailable,
+      ) &&
+      matchesIfPresent(variant.defines, 'PROBE_BLEND_AVAILABLE', false) &&
+      matchesIfPresent(variant.defines, 'REFLECTION_FALLBACK_AVAILABLE', false) &&
+      matchesIfPresent(variant.defines, 'TRANSMISSION_AVAILABLE', false),
   );
 }
 
@@ -182,26 +169,24 @@ export function selectProbePrewarmVariants(
   projectorAvailable: boolean = true,
   webgl2Downlevel = false,
   atmosphereAvailable = false,
-): readonly MaterialShaderManifestEntry['variants'][number][] {
+): readonly ManifestVariant[] {
   if (!storageBufferCapable) return [];
   return (
-    manifestEntry?.variants.filter((variant) => {
-      const defines = variant.defines;
-      return (
+    manifestEntry?.variants.filter(
+      (variant) =>
         isOrdinaryMaterialVariant(variant) &&
-        (defines.ATMOSPHERE_AVAILABLE ?? false) === atmosphereAvailable &&
-        defines.PROBE_BLEND_AVAILABLE === true &&
-        defines.STORAGE_BUFFER_AVAILABLE === storageBufferCapable &&
-        (!('WEBGL2_COMPAT' in defines) || defines.WEBGL2_COMPAT === webgl2Downlevel) &&
-        (!('EXTENDED_LIGHTING_AVAILABLE' in defines) ||
-          defines.EXTENDED_LIGHTING_AVAILABLE === extendedLightingShaderAvailable) &&
-        (!('DIRECTIONAL_PCSS_AVAILABLE' in defines) ||
-          defines.DIRECTIONAL_PCSS_AVAILABLE === directionalPcssAvailable) &&
-        (!('PROJECTOR_AVAILABLE' in defines) ||
-          defines.PROJECTOR_AVAILABLE === projectorAvailable) &&
-        (transmissionCapable || defines.TRANSMISSION_AVAILABLE !== true)
-      );
-    }) ?? []
+        matchesLightingCapabilityAxes(
+          variant.defines,
+          extendedLightingShaderAvailable,
+          directionalPcssAvailable,
+          projectorAvailable,
+          atmosphereAvailable,
+        ) &&
+        variant.defines.PROBE_BLEND_AVAILABLE === true &&
+        variant.defines.STORAGE_BUFFER_AVAILABLE === storageBufferCapable &&
+        matchesIfPresent(variant.defines, 'WEBGL2_COMPAT', webgl2Downlevel) &&
+        (transmissionCapable || variant.defines.TRANSMISSION_AVAILABLE !== true),
+    ) ?? []
   );
 }
 
@@ -282,7 +267,6 @@ export async function prewarmMaterialShaderVariants(
   }
 }
 
-/** Select the declared Standard URP transmission variants for exact prewarm. */
 export function selectStandardPbrTransmissionPrewarmVariants(
   manifestEntry: MaterialShaderManifestEntry | undefined,
   storageBufferCapable: boolean,
@@ -290,45 +274,37 @@ export function selectStandardPbrTransmissionPrewarmVariants(
   projectorAvailable: boolean = true,
   extendedLightingShaderAvailable = true,
   atmosphereAvailable = false,
-): readonly MaterialShaderManifestEntry['variants'][number][] {
-  // Like the sibling selections, an absent Standard row has nothing to prewarm;
-  // a declared row must still carry both exact transmission variants.
+): readonly ManifestVariant[] {
   if (manifestEntry === undefined) return [];
-  const selected: MaterialShaderManifestEntry['variants'][number][] = [];
+  const selected: ManifestVariant[] = [];
   for (const transmissionAvailable of [false, true]) {
     const declared = manifestEntry.variants.find(
       (variant) =>
         isOrdinaryMaterialVariant(variant) &&
-        (variant.defines.ATMOSPHERE_AVAILABLE ?? false) === atmosphereAvailable &&
+        matchesLightingCapabilityAxes(
+          variant.defines,
+          extendedLightingShaderAvailable,
+          directionalPcssAvailable,
+          projectorAvailable,
+          atmosphereAvailable,
+        ) &&
         variant.defines.GPU_DRIVEN_SCENE_INDEX_AVAILABLE !== true &&
         variant.defines.STORAGE_BUFFER_AVAILABLE === storageBufferCapable &&
-        variant.defines.CLUSTER_FORWARD_AVAILABLE === standardBootClusterAxis() &&
+        variant.defines.CLUSTER_FORWARD_AVAILABLE === false &&
         variant.defines.VERTEX_COLOR_AVAILABLE === false &&
-        (!('DIRECTIONAL_PCSS_AVAILABLE' in variant.defines) ||
-          variant.defines.DIRECTIONAL_PCSS_AVAILABLE === directionalPcssAvailable) &&
-        (!('PROJECTOR_AVAILABLE' in variant.defines) ||
-          variant.defines.PROJECTOR_AVAILABLE === projectorAvailable) &&
-        (!('EXTENDED_LIGHTING_AVAILABLE' in variant.defines) ||
-          variant.defines.EXTENDED_LIGHTING_AVAILABLE === extendedLightingShaderAvailable) &&
         variant.defines.PROBE_BLEND_AVAILABLE !== true &&
         variant.defines.TRANSMISSION_AVAILABLE === transmissionAvailable,
     );
-    if (declared === undefined) {
+    if (declared === undefined)
       throw new Error(
         `Standard material shader manifest lacks exact TRANSMISSION_AVAILABLE=${transmissionAvailable} prewarm variant`,
       );
-    }
     const exact = findVariantByKey(manifestEntry, declared.definesKey);
-    if (exact === undefined) {
+    if (exact === undefined)
       throw new Error(
         `Standard material shader manifest exact lookup failed for TRANSMISSION_AVAILABLE=${transmissionAvailable}`,
       );
-    }
     selected.push(exact);
   }
   return selected;
-}
-
-function standardBootClusterAxis(): boolean {
-  return false;
 }

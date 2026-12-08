@@ -75,11 +75,14 @@ test('the Preview probe admits the main CI Catalog startup allowance', () => {
   assert.equal(applied(undefined), 90_000);
   assert.equal(applied('180000'), 180_000);
   assert.equal(applied(configured), Number(configured));
+  assert.equal(applied('999999'), 240_000);
+  assert.equal(applied('0'), 90_000);
 });
 
 test('template readiness bounds startup and GPU completion independently and rejects stalls', async () => {
   for (const outcome of ['completed', 'startup-stalled', 'gpu-stalled']) {
     const waits = [];
+    let now = 0;
     const canvas = {
       width: 320,
       height: 180,
@@ -87,6 +90,7 @@ test('template readiness bounds startup and GPU completion independently and rej
     };
     const scope = {
       TEMPLATE_SETTLE_FRAMES: 1,
+      Date: { now: () => now },
       document: {
         querySelector: () => canvas,
       },
@@ -100,10 +104,14 @@ test('template readiness bounds startup and GPU completion independently and rej
       page: {
         waitForFunction: async (predicate, argument, options) => {
           waits.push({ argument, options });
+          now = argument.requireCompletedFrame ? 25 : 10;
           if (argument.requireCompletedFrame && outcome === 'completed')
             canvas.forgeaxFrameProgress = {
               ...canvas.forgeaxFrameProgress,
-              completed: { frameId: 1 },
+              completed: {
+                frameId: 1,
+                presentation: 'pending',
+              },
             };
           if (!predicate(argument)) throw new Error('bounded readiness timeout');
         },
@@ -121,7 +129,38 @@ test('template readiness bounds startup and GPU completion independently and rej
       outcome === 'startup-stalled' ? [false] : [false, true],
     );
     for (const { options } of waits) assert.equal(options.timeout, 30_000);
+    const timing = scope.__forgeaxTemplateReadinessTiming;
+    assert.equal(timing.frameSubmittedMs, 10);
+    assert.equal(timing.readyMs, outcome === 'completed' ? 25 : undefined);
   }
+});
+
+test('the collision renderer check waits for the completed scene before movement', async () => {
+  const completed = { frameId: 1, presentation: 'pending' };
+  const health = { reason: 'alive', frame: { frameId: 4 } };
+  const scope = {
+    __forgeaxPreviewInspection: { renderer: { health: () => health } },
+    document: { querySelector: () => ({ forgeaxFrameProgress: { completed } }) },
+    page: {
+      waitForFunction: async (predicate, requireReadyPresentation, options) => {
+        assert.equal(options.timeout, 120_000);
+        assert.equal(predicate(requireReadyPresentation), !requireReadyPresentation);
+        if (!requireReadyPresentation) return;
+        completed.presentation = 'ready';
+        completed.frameId = 0;
+        assert.equal(predicate(true), false);
+        completed.frameId = 4;
+        assert.equal(predicate(true), true);
+      },
+      evaluate: async (operation) => operation(),
+    },
+  };
+  const wait = runInNewContext(
+    `${functionSource('async function waitForSubmittedRendererFrame(', 'async function probeFreshGame3dRendererViability(')}; waitForSubmittedRendererFrame;`,
+    scope,
+  );
+  assert.equal(await wait('submitted'), health);
+  assert.equal(await wait('collision', { requireReadyPresentation: true }), health);
 });
 
 test('Preview prepares outside admission and retires each native browser before release', async () => {
@@ -887,6 +926,30 @@ test('Preview reports success only after browser and owned server cleanup', () =
   assert.match(collision, /collisionLateStep > 0\.45/);
 });
 
+test('collision admits a completed preparation frame before waiting for the scene presentation', async () => {
+  const sceneGate = new Error('reached scene presentation gate');
+  const waits = [];
+  const collision = runInNewContext(
+    `${functionSource('async function smokeGame3dCollision(', 'async function smokeGame3d(evidence)')} smokeGame3dCollision;`,
+    {
+      ORIGIN: 'http://localhost',
+      restartSmokeBrowser: async () => {},
+      page: { goto: async () => {} },
+      waitForTemplateReady: async (options) => {
+        assert.equal(options?.requiredPresentation, undefined);
+        waits.push('completed');
+      },
+      waitForSubmittedRendererFrame: async (_label, options) => {
+        assert.equal(options.requireReadyPresentation, true);
+        waits.push('ready');
+        throw sceneGate;
+      },
+    },
+  );
+  await assert.rejects(collision({}), (error) => error === sceneGate);
+  assert.deepEqual(waits, ['completed', 'ready']);
+});
+
 test('the complete template roster scopes and drains each server serially', () => {
   const loop = source.slice(source.indexOf('for (const template of templates)'));
   assert.match(
@@ -925,11 +988,21 @@ test('each template retains its complete catalog without foreign resource produc
     config.indexOf('const templatePackRoots ='),
     config.indexOf('const particleSourceRoots ='),
   );
-  const rootsFor = (selectedTemplateSlugs) =>
+  const rootsFor = (
+    selectedTemplateSlugs,
+    studioOnly = false,
+    scanPresent = true,
+    researchPresent = false,
+  ) =>
     JSON.parse(
       JSON.stringify(
         runInNewContext(`${declaration}; packRoots`, {
-          surfaceOnly: false,
+          studioOnly,
+          studioPack: 'shading-studio',
+          headStudyPack: 'scanned-head',
+          headStudyMesh: 'scan.glb',
+          here: '/preview',
+          surfaceOnly: studioOnly,
           selectedTemplateSlugs,
           selectTemplateAssetRoots,
           collectAssetDeclarationRoots: (root) => [
@@ -950,7 +1023,11 @@ test('each template retains its complete catalog without foreign resource produc
           process: {
             env: { FORGEAX_TEMPLATE_SMOKE: selectedTemplateSlugs.length > 0 ? '1' : undefined },
           },
-          existsSync: () => true,
+          existsSync: (path) => {
+            if (path === 'scan.glb') return scanPresent;
+            if (path.endsWith('/eye.glb') || path.endsWith('/hair.glb')) return researchPresent;
+            return true;
+          },
         }),
       ),
     );
@@ -972,18 +1049,53 @@ test('each template retains its complete catalog without foreign resource produc
       '/brotato/assets/ui/hud.pack.json',
     ].map((file) => resolve(file)),
   ];
+  assert.deepEqual(rootsFor([], true), ['shading-studio', 'scanned-head']);
+  assert.deepEqual(rootsFor([], true, false), ['shading-studio']);
+  assert.deepEqual(rootsFor([], true, false, true), [
+    'shading-studio',
+    resolve('/preview', 'research-eye/eye-study.pack.ts'),
+    resolve('/preview', 'research-hair/wavy-study.pack.ts'),
+  ]);
   assert.deepEqual(rootsFor(['empty']), empty);
   assert.deepEqual(rootsFor(['game-3d']), game3d);
+  assert.deepEqual(rootsFor(['game-3d'], false, true, true), game3d);
   assert.deepEqual(rootsFor(['game-capability-lab']), capability);
   assert.deepEqual(rootsFor(['brotato-3d']), brotato);
   assert.deepEqual(rootsFor(['empty', 'game-3d']), [...empty, ...game3d]);
   assert.deepEqual(rootsFor([]), [
     ...new Set([...capability, ...empty, ...game3d, ...brotato]),
     'surface',
+    'shading-studio',
+    'scanned-head',
     'water-recipes',
     'water-terrain',
     'ui-authoring',
   ]);
+});
+
+test('Preview build uses discovered plugin inputs even when the template is excluded', async () => {
+  const config = readFileSync(
+    new URL('../../../apps/preview/vite.config.ts', import.meta.url),
+    'utf8',
+  );
+  const binding = config.slice(
+    config.indexOf('    const inventory ='),
+    config.indexOf('    return pluginProgramsBuild'),
+  );
+  const projectRoot = '/templates/game-3d';
+  for (const selected of [false, true]) {
+    const inventory = { sourceSnapshot: {} };
+    const result = await runInNewContext(`(async () => { ${binding} return inventory; })()`, {
+      projectRoot,
+      selected,
+      discoverPluginAssets: async ({ root, assetRoots }) => {
+        assert.equal(root, projectRoot);
+        assert.deepEqual(Array.from(assetRoots), selected ? ['assets'] : []);
+        return inventory;
+      },
+    });
+    assert.equal(result, inventory);
+  }
 });
 
 test('Preview closing evidence is bounded, separate and cannot hide an owned cleanup failure', async () => {

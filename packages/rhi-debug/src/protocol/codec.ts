@@ -1,8 +1,8 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { gzip, ungzip } from '#tape-gzip';
-import { createRhiDebugError } from '../errors';
+import { type createRhiDebugError, debugFailure, invalidTape } from '../errors';
 import {
   type RhiCallEvent,
   TAPE_FORMAT_VERSION,
@@ -162,27 +162,21 @@ export function readTapePreamble(
   preamble: Uint8Array,
 ): Result<{ readonly indexEnd: number; readonly byteLength: number }, TapeDecodeError> {
   if (preamble.byteLength < TAPE_PREAMBLE_BYTES)
-    return err(
-      createRhiDebugError('tape-invalid', { stage: 'decode', cause: 'container is truncated' }),
-    );
+    return debugFailure('tape-invalid', { stage: 'decode', cause: 'container is truncated' });
   for (let i = 0; i < MAGIC_BYTES.byteLength; i++) {
     if (preamble[i] !== MAGIC_BYTES[i])
-      return err(
-        createRhiDebugError('tape-invalid', {
-          stage: 'decode',
-          cause: 'magic does not match RHITAPE',
-        }),
-      );
+      return debugFailure('tape-invalid', {
+        stage: 'decode',
+        cause: 'magic does not match RHITAPE',
+      });
   }
   const view = new DataView(preamble.buffer, preamble.byteOffset, TAPE_PREAMBLE_BYTES);
   const version = view.getUint32(MAGIC_BYTES.byteLength, true);
   if (version !== TAPE_FORMAT_VERSION)
-    return err(
-      createRhiDebugError('tape-version-unsupported', {
-        foundVersion: version,
-        expectedVersion: 7,
-      }),
-    );
+    return debugFailure('tape-version-unsupported', {
+      foundVersion: version,
+      expectedVersion: 7,
+    });
   const indexEnd = TAPE_PREAMBLE_BYTES + view.getUint32(MAGIC_BYTES.byteLength + 4, true);
   const payloadLength = view.getUint32(MAGIC_BYTES.byteLength + 8, true);
   return ok({ indexEnd, byteLength: indexEnd + payloadLength });
@@ -200,31 +194,22 @@ export function decodeTapeContainerIndex(
   if (!preamble.ok) return preamble;
   const { indexEnd } = preamble.value;
   if (indexEnd > prefix.byteLength || preamble.value.byteLength !== byteLength)
-    return err(
-      createRhiDebugError('tape-invalid', {
-        stage: 'decode',
-        cause: 'container length is out of bounds',
-      }),
-    );
+    return debugFailure('tape-invalid', {
+      stage: 'decode',
+      cause: 'container length is out of bounds',
+    });
   let wire: Omit<TapeContainerIndex, 'payloadStart' | 'byteLength'>;
   try {
     wire = JSON.parse(new TextDecoder().decode(prefix.subarray(TAPE_PREAMBLE_BYTES, indexEnd)));
   } catch {
-    return err(
-      createRhiDebugError('tape-invalid', { stage: 'decode', cause: 'canonical JSON is invalid' }),
-    );
+    return debugFailure('tape-invalid', { stage: 'decode', cause: 'canonical JSON is invalid' });
   }
   if (
     wire?.header?.formatVersion !== TAPE_FORMAT_VERSION ||
     !Array.isArray(wire.events) ||
     !Array.isArray(wire.blobs)
   )
-    return err(
-      createRhiDebugError('tape-invalid', {
-        stage: 'validate',
-        cause: 'required v7 fields are missing',
-      }),
-    );
+    return invalidTape('required v7 fields are missing');
   const payloadLength = byteLength - indexEnd;
   for (const blob of wire.blobs) {
     if (
@@ -237,12 +222,7 @@ export function decodeTapeContainerIndex(
       blob.length < 0 ||
       blob.offset + blob.length > payloadLength
     )
-      return err(
-        createRhiDebugError('tape-invalid', {
-          stage: 'validate',
-          cause: 'blob table entry is out of bounds',
-        }),
-      );
+      return invalidTape('blob table entry is out of bounds');
   }
   const index: TapeContainerIndex = {
     header: wire.header,
@@ -258,9 +238,7 @@ export function decodeTapeContainerIndex(
 export function decodeTape(bytes: Uint8Array): Result<Tape, TapeDecodeError> {
   const legacy = decodeLegacyVersion(bytes);
   if (legacy !== undefined)
-    return err(
-      createRhiDebugError('tape-version-unsupported', { foundVersion: legacy, expectedVersion: 7 }),
-    );
+    return debugFailure('tape-version-unsupported', { foundVersion: legacy, expectedVersion: 7 });
   const decoded = decodeTapeContainerIndex(bytes, bytes.byteLength);
   if (!decoded.ok) return decoded;
   const index = decoded.value;
@@ -271,22 +249,15 @@ export function decodeTape(bytes: Uint8Array): Result<Tape, TapeDecodeError> {
     // half-gigabyte tapes. Uncompressed blobs alias the caller's buffer.
     const stored = payload.subarray(blob.offset, blob.offset + blob.length);
     if (digestBytes(stored) !== blob.digest)
-      return err(
-        createRhiDebugError('tape-invalid', {
-          stage: 'validate',
-          cause: `blob digest mismatch for ${blob.hash}`,
-        }),
-      );
+      return invalidTape(`blob digest mismatch for ${blob.hash}`);
     let raw: Uint8Array;
     try {
       raw = blob.compression === 'gzip' ? new Uint8Array(ungzip(stored)) : stored;
     } catch {
-      return err(
-        createRhiDebugError('tape-invalid', {
-          stage: 'decode',
-          cause: `blob decompression failed for ${blob.hash}`,
-        }),
-      );
+      return debugFailure('tape-invalid', {
+        stage: 'decode',
+        cause: `blob decompression failed for ${blob.hash}`,
+      });
     }
     blobs.push({ hash: blob.hash, bytes: raw, compression: blob.compression });
   }
@@ -305,14 +276,21 @@ function decodeLegacyVersion(bytes: Uint8Array): number | undefined {
   }
 }
 
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+function canonicalJson(value: unknown): string | undefined {
+  if (value === null || typeof value !== 'object' || value instanceof Date)
+    return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    const items: string[] = [];
+    for (const item of value) items.push(canonicalJson(item) ?? 'null');
+    return `[${items.join(',')}]`;
+  }
   const object = value as Record<string, unknown>;
-  return `{${Object.keys(object)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`)
-    .join(',')}}`;
+  const fields: string[] = [];
+  for (const key of Object.keys(object).sort()) {
+    const field = canonicalJson(object[key]);
+    if (field !== undefined) fields.push(`${JSON.stringify(key)}:${field}`);
+  }
+  return `{${fields.join(',')}}`;
 }
 
 interface NodeHash {

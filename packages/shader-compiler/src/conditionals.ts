@@ -1,4 +1,4 @@
-import { stripWgslComments } from '@forgeax/engine-types';
+import { type ShaderDefineConflictDetail, stripWgslComments } from '@forgeax/engine-types';
 
 /**
  * Project the boolean conditional surface that naga_oil resolves too late for
@@ -12,9 +12,13 @@ import { stripWgslComments } from '@forgeax/engine-types';
 /** Return real directive lines without allocating the rest of the WGSL body. */
 export function shaderDirectiveLines(source: string): string[] {
   if (!source.includes('#')) return [];
-  const uncommented = stripWgslComments(source);
+  // Only block comments and a bare carriage return can move a directive past
+  // a comment on the same LF-delimited line.
+  const uncommented =
+    source.includes('/*') || source.includes('\r') ? stripWgslComments(source) : source;
   return Array.from(uncommented.matchAll(/(?:^|\n)([^\S\n]*#[^\n]*)/g), (match) => {
-    const line = match[1] ?? '';
+    const raw = match[1] ?? '';
+    const line = raw.includes('//') ? stripWgslComments(raw) : raw;
     // Match split(/\r?\n/): remove CR only before an actual LF.
     return line.endsWith('\r') && uncommented[match.index + match[0].length] === '\n'
       ? line.slice(0, -1)
@@ -34,6 +38,7 @@ type FlattenedAxes = readonly string[] | 'all';
 interface ConditionalProjection {
   readonly defines: Readonly<Record<string, boolean>>;
   readonly flattenTrueAxes: FlattenedAxes;
+  readonly onlyDefined: boolean;
   readonly stack: ConditionalFrame[];
   readonly output: string[];
 }
@@ -43,7 +48,7 @@ function isFlattenedAxis(axis: string, axes: FlattenedAxes): boolean {
 }
 
 function hasDisabledParent(stack: readonly ConditionalFrame[]): boolean {
-  return stack.some((frame) => frame.disabled);
+  return stack[stack.length - 1]?.disabled === true;
 }
 
 function knownIfCondition(
@@ -71,9 +76,13 @@ function openKnownConditional(
 ): boolean {
   const ifdefMatch = /^\s*#ifdef\s+(\w+)/.exec(directiveLine);
   const ifndefMatch = /^\s*#ifndef\s+(\w+)/.exec(directiveLine);
+  const ifdefName = ifdefMatch?.[1] ?? ifndefMatch?.[1];
+  if (state.onlyDefined && ifdefName !== undefined && !Object.hasOwn(state.defines, ifdefName)) {
+    return false;
+  }
   const condition = knownIfCondition(directiveLine, state.defines, state.flattenTrueAxes);
-  if (ifdefMatch === null && ifndefMatch === null && condition === undefined) return false;
-  const name = ifdefMatch?.[1] ?? ifndefMatch?.[1] ?? condition?.name;
+  if (ifdefName === undefined && condition === undefined) return false;
+  const name = ifdefName ?? condition?.name;
   const enabled =
     condition?.enabled ??
     (name === undefined
@@ -106,7 +115,7 @@ function processElse(line: string, state: ConditionalProjection): void {
     if (!top.removed && !hasDisabledParent(state.stack)) state.output.push(line);
     return;
   }
-  if (state.stack.slice(0, -1).every((frame) => !frame.disabled)) top.disabled = !top.disabled;
+  if (!state.stack[state.stack.length - 2]?.disabled) top.disabled = !top.disabled;
   // A removed known branch has no matching directive in the projected source;
   // its else-body is now the active body and must flow through.
   if (!top.removed) state.output.push(line);
@@ -143,7 +152,7 @@ function projectConditionalLine(
     return;
   }
   if (openKnownConditional(line, directiveLine, state)) return;
-  if (/^\s*#if\s+/.test(directiveLine)) {
+  if (/^\s*#if(?:n?def)?\s+/.test(directiveLine)) {
     openOpaqueConditional(line, state);
     return;
   }
@@ -162,6 +171,7 @@ export function projectShaderConditionals(
   source: string,
   defines: Readonly<Record<string, boolean>> = {},
   flattenTrueAxes: FlattenedAxes = [],
+  onlyDefined = false,
 ): string {
   if (flattenTrueAxes !== 'all' && Object.keys(defines).length === 0) return source;
   // Import-path / define-only helpers have no conditional state to interpret.
@@ -171,13 +181,50 @@ export function projectShaderConditionals(
   const state: ConditionalProjection = {
     defines,
     flattenTrueAxes,
+    onlyDefined,
     stack: [],
     output: [],
   };
   const lines = source.split(/\r?\n/);
-  const directiveLines = stripWgslComments(source).split(/\r?\n/);
+  const uncommented = stripWgslComments(source);
+  const directiveLines = uncommented === source ? lines : uncommented.split(/\r?\n/);
   for (const [index, line] of lines.entries()) {
     projectConditionalLine(line, directiveLines[index] ?? line, state);
   }
   return state.output.join('\n');
+}
+
+const DEFINE_RE = /^\s*#\s*define\s+(\w+)/;
+
+export function scanDefineConflicts(
+  modules: Readonly<Record<string, readonly string[]>>,
+): ShaderDefineConflictDetail[] {
+  // Per-define aggregate: set of moduleIds that declared it.
+  const perDefine = new Map<string, Set<string>>();
+
+  for (const [moduleId, directives] of Object.entries(modules)) {
+    for (const line of directives) {
+      const match = DEFINE_RE.exec(line);
+      if (!match) continue;
+      const name = match[1];
+      if (name === undefined) continue;
+      let sites = perDefine.get(name);
+      if (!sites) {
+        sites = new Set<string>();
+        perDefine.set(name, sites);
+      }
+      sites.add(moduleId);
+    }
+  }
+
+  const conflicts: ShaderDefineConflictDetail[] = [];
+  for (const [defineName, sites] of perDefine) {
+    if (sites.size < 2) continue;
+    conflicts.push({
+      code: 'shader-define-conflict',
+      defineName,
+      sites: [...sites].map((moduleId) => ({ moduleId })),
+    });
+  }
+  return conflicts;
 }

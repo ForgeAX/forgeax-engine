@@ -89,7 +89,7 @@ describe('GPU-driven scaling contract', () => {
     lodProjection.reset(
       Array.from({ length: ENTITY_COUNT }, (_, index) => ({
         ...snapshot(index),
-        lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenCoverage: 0.5 }],
+        lods: [{ mesh: '00000000-0000-7000-8000-000000000001' as never, screenSize: 0.5 }],
       })),
     );
     const lodTopology = new BatchTopology();

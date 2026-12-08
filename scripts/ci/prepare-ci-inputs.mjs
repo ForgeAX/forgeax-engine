@@ -149,7 +149,7 @@ export async function main(
   let coreRetained = false;
   let sharedRestored = false;
   let sharedRetained = false;
-  const publishOutputs = (families) => {
+  const publishOutputs = async (families) => {
     // Only generated output roots cross the staging boundary; never overlay source.
     const copyOutputs = (directory) => {
       for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -158,7 +158,6 @@ export async function main(
         if (
           entry.name === 'dist' ||
           entry.name === 'pkg' ||
-          path === join(stage, 'packages/dsh/lib') ||
           path === join(stage, 'packages/preview/assets/canonical-kit')
         ) {
           const destination = join(root, path.slice(stage.length + 1));
@@ -221,10 +220,10 @@ export async function main(
           ...process.env,
           FORGEAX_ARTIFACT_EXPECTED_SHA: process.env.EXPECTED_PRODUCT_SHA,
         };
-        // Independent archives use disjoint staging paths. Start both within
-        // the upstream 120-second bound: serial transfer consumed the shared
-        // archive's budget and forced a full app rebuild in run 37078788317.
-        const deadline = Date.now() + 120_000;
+        // Independent archives use disjoint staging paths. Give transient
+        // self-hosted Azure download contention enough headroom (240s) before
+        // falling back to a 450-600s full source rebuild.
+        const deadline = Date.now() + 240_000;
         const transfers = await Promise.allSettled(
           [
             ...(options['artifact-ids'] ? [[options['artifact-ids'], stage]] : []),
@@ -244,8 +243,6 @@ export async function main(
                 // Leave time for a fresh route inside the shared wall deadline.
                 '--idle-timeout-ms',
                 '25000',
-                '--range-minimum-bytes',
-                String(32 * 1024 * 1024),
               ],
               { timeoutMs, env },
             );
@@ -279,7 +276,7 @@ export async function main(
         ]);
       },
       publish: async () => {
-        publishOutputs(['packages', ...(needsApps ? ['apps'] : [])]);
+        await publishOutputs(['packages', ...(needsApps ? ['apps'] : [])]);
         if (needsShared) await publishSharedInput();
       },
       recover: async () => {
@@ -307,7 +304,7 @@ export async function main(
           // Preserve the exact-source Core transfer when only shared inputs fail.
           try {
             await verifyCore(stage);
-            publishOutputs(['packages']);
+            await publishOutputs(['packages']);
             coreRetained = !needsApps;
           } catch (error) {
             if (error.cancelled) throw error;

@@ -86,7 +86,18 @@ const declared = (source: string) =>
   new Map(
     [
       ...source.matchAll(/@group\(0\) @binding\((\d+)\) var(?:<([^>]+)>)? (\w+)\s*:\s*([^;]+);/g),
-    ].map((m) => [Number(m[1]), m[4]?.trim() === 'acceleration_structure' ? 'tlas' : (m[2] ?? '')]),
+    ].map((m) => {
+      const type = m[4]?.trim();
+      const space =
+        type === 'acceleration_structure'
+          ? 'tlas'
+          : type === 'texture_2d<u32>'
+            ? 'uint'
+            : type === 'texture_2d<f32>'
+              ? 'float'
+              : (m[2] ?? '');
+      return [Number(m[1]), space];
+    }),
   );
 
 describe('world traversal seam', () => {
@@ -99,19 +110,28 @@ describe('world traversal seam', () => {
         const space = slots.get(binding);
         expect(space, `${traversal}:${binding}`).toBeDefined();
         expect(
-          kind === 'tlas'
-            ? space === 'tlas'
-            : kind === 'uniform'
-              ? space === 'uniform'
-              : space === 'storage,read',
+          kind === 'tlas' || kind === 'uniform' || kind === 'uint' || kind === 'float'
+            ? space === kind
+            : space === 'storage,read',
           `${traversal}:${binding}`,
         ).toBe(true);
       }
       expect(source.includes(RAY_QUERY_WGSL_ENABLE), traversal).toBe(traversal === 'ray-query');
       if (traversal === 'ray-query')
         expect(source.trimStart().startsWith(RAY_QUERY_WGSL_ENABLE)).toBe(true);
-      for (const seam of ['fn traceWorld(ray: Ray', 'fn worldHitCandidates(hit: Hit)'])
+      for (const seam of [
+        'fn traceWorld(ray: Ray',
+        'fn traceWorldVisibility(ray: Ray',
+        'fn worldHitCandidates(hit: Hit)',
+      ])
         expect(source, traversal).toContain(seam);
+      if (traversal === 'ray-query') {
+        expect(source).toContain('RAY_FLAG_TERMINATE_ON_FIRST_HIT');
+        expect(source).toContain('rayQueryTerminate(&query);');
+        expect(source).not.toContain('rayQueryTerminate(&query);break;');
+        expect(source).toContain('result.state.z=steps;');
+        expect(source).toContain('result.state=vec4u(1u,0u,steps,row.x);');
+      }
     }
   });
 

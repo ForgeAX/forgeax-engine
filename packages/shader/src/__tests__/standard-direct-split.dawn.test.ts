@@ -8,6 +8,7 @@ import {
   validate,
 } from '../../../naga/src/index';
 import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals';
+import { brdfShaderImports } from './shader-library.fixture';
 
 const source = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
 
@@ -134,9 +135,10 @@ function directSplitOracleSource(
   projected: boolean,
 ): string {
   return `
-#import forgeax_standard::cluster::{clusterLookupCount, cluster_uniform}
+#import forgeax_standard::cluster::{clusterLookupCount}
+#import forgeax_standard::cluster_layout::{cluster_uniform}
 #import test::direct_split::{evaluateStandardDirectSplit, evaluateStandardDirect}
-#import forgeax_pbr::brdf::{standardOpaqueBrdfFromView, prepareDirectMultiScatterView, halfVectorTerms, directLightingAlpha}
+#import forgeax_pbr::brdf::{d_ggx, v_smith, f_schlick, directMultiScatterFromView, prepareDirectSpecularView, halfVectorTerms, directLightingAlpha}
 #import forgeax_pbr::lighting_attenuation::{evalDistanceAttenuation}
 #import forgeax_view::common::{view}
 // Independent former combined-BRDF expression, retaining its operation order.
@@ -148,8 +150,11 @@ fn referencePoint(lightPos: vec3<f32>, radiance: vec3<f32>, worldPos: vec3<f32>,
   let nv = dot(normal, direction);
   let terms = halfVectorTerms(nl, nv, dot(direction, l));
   let alpha = directLightingAlpha(0.25);
-  let brdf = standardOpaqueBrdfFromView(baseColor, 0.3, alpha, f0,
-    prepareDirectMultiScatterView(alpha, max(nv, 1e-5), f0, false), max(nl, 0.0), terms.x, terms.y, false);
+  let ms = prepareDirectSpecularView(alpha, max(nv, 1e-5), f0, false);
+  let positiveNL = max(nl, 0.0);
+  let specular = d_ggx(terms.x, alpha) * v_smith(ms.nDotV, positiveNL, alpha) * f_schlick(terms.y, f0)
+    + directMultiScatterFromView(ms, positiveNL, f0, false);
+  let brdf = (1.0 - 0.3) * baseColor / 3.14159265 + specular;
   return brdf * radiance * max(nl, 0.0) * evalDistanceAttenuation(dSquared, 0.01, 2.0, 1e-4);
 }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -275,13 +280,14 @@ fn view_apply_direct_solar(v: View, radiance: vec3<f32>, position: vec3<f32>) ->
             'forgeax_pbr::lighting_directional': source('lighting-directional.wgsl'),
             'forgeax_standard::cluster_texture_data': source('cluster-texture-data.wgsl'),
             'forgeax_standard::cluster': countedCluster(),
+            'forgeax_standard::cluster_layout': source('standard-cluster-layout.wgsl'),
             'forgeax_pbr::lighting_punctual': source('lighting-punctual.wgsl'),
             'forgeax_pbr::lighting_spot_modifiers': source('lighting-spot-modifiers.wgsl'),
             'forgeax_pbr::lighting_spot_projector': source('lighting-spot-projector.wgsl'),
             'forgeax_pbr::lighting_ies_profile': source('lighting-ies-profile.wgsl'),
             'forgeax_pbr::lighting_rect_area': source('lighting-rect-area.wgsl'),
             'forgeax_pbr::lighting_attenuation': source('lighting-attenuation.wgsl'),
-            'forgeax_pbr::brdf': source('brdf.wgsl'),
+            ...brdfShaderImports,
             'forgeax_pbr::shadow_pcf': source('shadow-pcf.wgsl'),
           }).map(([id, text]) => [id, projectShaderConditionals(text, defines, 'all')]),
         ),
@@ -319,12 +325,12 @@ fn view_apply_direct_solar(v: View, radiance: vec3<f32>, position: vec3<f32>) ->
     const readback = buffer(2048, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
     // Match all six reflected vec4 rows in the 96-byte Standard Cluster uniform ABI.
     const uniform = buffer(96, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-    // Match the renderer's 96-byte DirectLightSlot and grid.w admitted-count ABI.
-    const lightData = new ArrayBuffer(storage ? await storageLightDataBytes(code) : 256 * 96);
+    // Match the renderer's 112-byte DirectLightSlot and grid.w admitted-count ABI.
+    const lightData = new ArrayBuffer(storage ? await storageLightDataBytes(code) : 256 * 112);
     const lightFloats = new Float32Array(lightData);
     const lightWords = new Uint32Array(lightData);
     lightFloats.set([-0.5, 0, 2, 0.01, 4, 2, 1, 2]);
-    lightFloats.set([0.5, 0, 3, 0.01, 1, 3, 5, 2], 24);
+    lightFloats.set([0.5, 0, 3, 0.01, 1, 3, 5, 2], 28);
     for (let i = 0; i < 2; i++) {
       // Poison the raw mask when exercising the projected slot lane.
       lightWords.set(
@@ -338,7 +344,7 @@ fn view_apply_direct_solar(v: View, radiance: vec3<f32>, position: vec3<f32>) ->
           projected ? 1 << i : 0,
           0,
         ],
-        i * 24 + 16,
+        i * 28 + 16,
       );
     }
     const indices = new Uint32Array([0, 1, 0, 1]);
@@ -378,8 +384,8 @@ fn view_apply_direct_solar(v: View, radiance: vec3<f32>, position: vec3<f32>) ->
       const u32 = new Uint32Array(payload);
       u32.set([2, 1, 2, lightCount], 0);
       new Float32Array(payload).set([1, 16, Math.log(16), 0], 4);
-      // Six slot vec4s, grid at 256 slots, then the four-cell index list.
-      u32.set([6, 256 * 24, 256 * 24 + 8, 1024], 16);
+      // Seven slot vec4s, grid at 256 slots, then the four-cell index list.
+      u32.set([7, 256 * 28, 256 * 28 + 8, 1024], 16);
       u32.set([2, 1, 0, 0], 20);
       device.queue.writeBuffer(uniform, 0, payload);
       // Four cells: empty, first light, second light, both lights.
@@ -389,8 +395,8 @@ fn view_apply_direct_solar(v: View, radiance: vec3<f32>, position: vec3<f32>) ->
       if (dataTexture) {
         const words = new Uint32Array(1024 * 2 * 4);
         words.set(lightWords);
-        words.set(grid, 256 * 24);
-        words.set(indices, 256 * 24 + 8);
+        words.set(grid, 256 * 28);
+        words.set(indices, 256 * 28 + 8);
         device.queue.writeTexture(
           { texture: dataTexture },
           words,

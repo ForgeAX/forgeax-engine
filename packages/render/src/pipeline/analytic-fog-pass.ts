@@ -13,10 +13,17 @@ import type {
 } from '@forgeax/engine-rhi';
 import { RhiError } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import {
+  bgBuf,
+  bglBuf,
+  bglTex,
+  bgView,
+  createFullscreenRenderPipeline,
+  STAGE_F,
+} from '../assembly/bgl-helpers';
 import { addAtmosphereComposition } from '../environment/compose';
 import type { GraphAtmosphere } from '../environment/luts';
 import { postProcessShaderModuleLabel } from '../fullscreen-post-process-pass';
-import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
 import {
   GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
@@ -36,17 +43,22 @@ import { addAuthoredVolumetricFogPasses } from '../volume/passes';
 import { renderInternalCopySize } from './render-extent';
 import type { StandardClusterGraphBuffers } from './standard-lighting/graph';
 
+export const forwardOpaqueFogSplit = (topology: RenderPipelineTopology): boolean =>
+  topology.opaque.lane === 'forward' &&
+  topology.atmosphere === true &&
+  topology.atmosphereBackgroundOnly !== true &&
+  topology.unfoggedOpaque === true &&
+  topology.analyticFog === true;
+
 export const ANALYTIC_FOG_POST_PROCESS_ID = 'forgeax.analytic-fog';
 
-/** Full atmosphere composition still requires single-sample scene depth. */
-export function analyticFogSampleCountError(): RenderGraphError {
-  return new RenderGraphError({
+export const analyticFogSampleCountError = (): RenderGraphError =>
+  new RenderGraphError({
     code: 'resource-resolution-failed',
     expected: 'full atmosphere composition receives single-sample scene depth',
     hint: 'select single-sample rendering for full Atmosphere; standalone Fog supports native MSAA',
     detail: { resourceLabel: 'scene-depth' },
   });
-}
 
 function analyticFogModule(frame: RenderPipelineFrame): Result<ShaderModule, RhiError> {
   const source = frame.runtime.lookupPostProcess?.(ANALYTIC_FOG_POST_PROCESS_ID)?.source;
@@ -62,13 +74,6 @@ function analyticFogModule(frame: RenderPipelineFrame): Result<ShaderModule, Rhi
   return factory.createShaderModule({ code: source, label: postProcessShaderModuleLabel(source) });
 }
 
-/**
- * Fog the opaque scene in place before transmission copies and translucent
- * draws. Translucent writers fog themselves at their own depth through the
- * shared View fog lanes (UE `CalculateHeightFog` per translucent vertex/pixel),
- * so blending them afterwards composites fog depth-correctly instead of
- * applying the opaque surface's fog to everything in front of it.
- */
 export function addAnalyticFogPass(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   input: {
@@ -84,62 +89,51 @@ export function addAnalyticFogPass(
     (frame) => frame.pipelineState.viewUniformBuffer,
   );
   if (!view.ok) return view;
-  let pipeline: RenderPipeline | undefined;
-  let layout: BindGroupLayout | undefined;
+  let state: { readonly pipeline: RenderPipeline; readonly layout: BindGroupLayout } | undefined;
   let bindings:
     | { readonly depth: TextureView; readonly uniform: Buffer; readonly group: BindGroup }
     | undefined;
   const prepare = (frame: RenderPipelineFrame) => {
-    if (pipeline === undefined || layout === undefined) {
+    if (state === undefined) {
       const result = analyticFogModule(frame);
       if (!result.ok) {
         if (result.error.code !== 'rhi-not-available') throw result.error;
         return undefined;
       }
-      const module = result.value;
       const device = frame.runtime.device;
-      layout = device
+      const layout = device
         .createBindGroupLayout({
           label: 'analytic-fog.bind-group-layout',
           entries: [
-            { binding: 0, visibility: GPU_SHADER_STAGE_FRAGMENT, buffer: { type: 'uniform' } },
-            {
-              binding: multisampled ? 2 : 1,
-              visibility: GPU_SHADER_STAGE_FRAGMENT,
-              texture: { sampleType: 'depth', viewDimension: '2d', multisampled },
-            },
+            bglBuf(0, STAGE_F),
+            bglTex(multisampled ? 2 : 1, STAGE_F, 'depth', '2d', multisampled),
           ],
         })
         .unwrap();
       const pipelineLayout = device
         .createPipelineLayout({ label: 'analytic-fog.layout', bindGroupLayouts: [layout] })
         .unwrap();
-      pipeline = device
-        .createRenderPipeline({
+      state = {
+        layout,
+        pipeline: createFullscreenRenderPipeline(device, {
           label: 'analytic-fog',
           layout: pipelineLayout,
-          vertex: { module, entryPoint: 'vs_main', buffers: [] },
-          fragment: {
-            module,
-            entryPoint: multisampled ? 'fs_msaa' : 'fs_main',
-            targets: [
-              {
-                format: input.color.format,
-                // Premultiplied fog over the opaque scene: rgb = scene * T + inscatter.
-                // Alpha keeps the scene's coverage lane untouched.
-                blend: {
-                  color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-                  alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
-                },
+          module: result.value,
+          fragmentEntry: multisampled ? 'fs_msaa' : 'fs_main',
+          targets: [
+            {
+              format: input.color.format,
+              blend: {
+                color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+                alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
               },
-            ],
-          },
-          primitive: { topology: 'triangle-list' },
-          multisample: { count: input.color.sampleCount },
-        })
-        .unwrap();
+            },
+          ],
+          sampleCount: input.color.sampleCount,
+        }).unwrap(),
+      };
     }
-    return { pipeline, layout };
+    return state;
   };
   registerScenePipelinePreparation(
     graph,
@@ -171,44 +165,34 @@ export function addAnalyticFogPass(
     encodeDirect: (pass, frame, resources) => {
       const prepared = prepare(frame);
       if (prepared === undefined)
-        throw new RhiError({
-          code: 'rhi-not-available',
-          expected: 'the graph-owned analytic fog pipeline is prepared before encoding',
-          hint: 'complete scene pipeline preparation before submitting this graph',
-        });
-      const depth = resources.textureView(input.depth);
-      const uniform = resources.buffer(view.value);
-      if (!depth.ok) throw depth.error;
-      if (!uniform.ok) throw uniform.error;
-      if (bindings?.depth !== depth.value || bindings.uniform !== uniform.value) {
-        const group = frame.runtime.device
-          .createBindGroup({
-            label: 'analytic-fog.bind-group',
-            layout: prepared.layout,
-            entries: [
-              {
-                binding: 0,
-                resource: {
-                  kind: 'buffer',
-                  value: { buffer: uniform.value, size: VIEW_UNIFORM_BYTES },
-                },
-              },
-              {
-                binding: multisampled ? 2 : 1,
-                resource: { kind: 'textureView', value: depth.value as never },
-              },
-            ],
-          })
-          .unwrap();
-        bindings = { depth: depth.value, uniform: uniform.value, group };
+        throw RhiError.unavailable(
+          'the graph-owned analytic fog pipeline is prepared before encoding',
+          'complete scene pipeline preparation before submitting this graph',
+        );
+      const depth = resources.textureView(input.depth).unwrap();
+      const uniform = resources.buffer(view.value).unwrap();
+      if (bindings?.depth !== depth || bindings.uniform !== uniform) {
+        bindings = {
+          depth,
+          uniform,
+          group: frame.runtime.device
+            .createBindGroup({
+              label: 'analytic-fog.bind-group',
+              layout: prepared.layout,
+              entries: [
+                bgBuf(0, uniform, undefined, VIEW_UNIFORM_BYTES),
+                bgView(multisampled ? 2 : 1, depth),
+              ],
+            })
+            .unwrap(),
+        };
       }
       pass.setPipeline(prepared.pipeline);
       pass.setBindGroup(0, bindings.group);
       pass.draw(3);
     },
   });
-  if (!pass.ok) return pass;
-  return ok(undefined);
+  return pass.ok ? ok(undefined) : pass;
 }
 
 interface StandardFogPassInputs {
@@ -223,32 +207,9 @@ function sceneDepthSample(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   depth: RenderPipelineTarget,
   label: string,
-  multisampled = false,
 ): Result<GraphTextureView, RenderGraphError> {
-  if (depth.sampleCount !== 1 && !(multisampled && depth.sampleCount === 4))
-    return err(analyticFogSampleCountError());
+  if (depth.sampleCount !== 1) return err(analyticFogSampleCountError());
   return graph.view(depth.texture, { label, dimension: '2d', aspect: 'depth-only' });
-}
-
-/** Resolve Reverse-Z depth only for the local volume's one-ray-per-pixel integral. */
-function addFogDepthResolve(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
-  depth: RenderPipelineTarget,
-  topology: RenderPipelineTopology,
-): Result<GraphTextureView, RenderGraphError> {
-  const source = graph.view(depth.texture, {
-    label: 'fog-msaa-depth',
-    dimension: '2d',
-    aspect: 'depth-only',
-  });
-  if (!source.ok) return source;
-  const target = createRenderPipelineTarget(graph, 'fog-resolved-depth', {
-    format: 'depth32float',
-    size: renderInternalCopySize(topology),
-    usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_TEXTURE_BINDING,
-  });
-  if (!target.ok) return target;
-  return addMultisampleDepthResolve(graph, depth, target.value, 'fog-depth-resolve');
 }
 
 export function addMultisampleDepthResolve(
@@ -296,47 +257,34 @@ export function addMultisampleDepthResolve(
           if (result.error.code !== 'rhi-not-available') throw result.error;
           return undefined;
         }
-        const module = result.value;
         const layout = device
-          .createBindGroupLayout({
-            entries: [
-              {
-                binding: 2,
-                visibility: GPU_SHADER_STAGE_FRAGMENT,
-                texture: { sampleType: 'depth', viewDimension: '2d', multisampled: true },
-              },
-            ],
-          })
+          .createBindGroupLayout({ entries: [bglTex(2, STAGE_F, 'depth', '2d', true)] })
           .unwrap();
         state = {
           layout,
-          pipeline: device
-            .createRenderPipeline({
-              label: 'fog-depth-resolve',
-              layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
-              vertex: { module, entryPoint: 'vs_main', buffers: [] },
-              fragment: { module, entryPoint: 'fs_resolve_depth', targets: [] },
-              primitive: { topology: 'triangle-list' },
-              depthStencil: {
-                format: target.format,
-                depthWriteEnabled: true,
-                depthCompare: 'always',
-              },
-            })
-            .unwrap(),
+          pipeline: createFullscreenRenderPipeline(device, {
+            label: 'fog-depth-resolve',
+            layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
+            module: result.value,
+            fragmentEntry: 'fs_resolve_depth',
+            targets: [],
+            depthStencil: {
+              format: target.format,
+              depthWriteEnabled: true,
+              depthCompare: 'always',
+            },
+          }).unwrap(),
         };
       }
       const texture = resources.textureView(source.value).unwrap();
-      if (binding?.depth !== texture)
+      if (binding?.depth !== texture) {
         binding = {
           depth: texture,
           group: device
-            .createBindGroup({
-              layout: state.layout,
-              entries: [{ binding: 2, resource: { kind: 'textureView', value: texture } }],
-            })
+            .createBindGroup({ layout: state.layout, entries: [bgView(2, texture)] })
             .unwrap(),
         };
+      }
       pass.setPipeline(state.pipeline);
       pass.setBindGroup(0, binding.group);
       pass.draw(3);
@@ -345,11 +293,6 @@ export function addMultisampleDepthResolve(
   return resolved.ok ? ok(target.view) : resolved;
 }
 
-/**
- * Composite atmosphere and analytic height fog onto the opaque scene ahead of
- * translucency in either Standard lane. Both are analytic media that every
- * translucent writer re-evaluates at its own depth through the View lanes.
- */
 export function addOpaqueFogPasses(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   input: StandardFogPassInputs,
@@ -385,20 +328,6 @@ export function addOpaqueFogPasses(
   return ok(undefined);
 }
 
-/**
- * Composite the integrated local `VolumetricFog` medium after every
- * translucent writer in either Standard lane.
- *
- * The integrate pass stores one camera-to-opaque-depth integral per pixel. It
- * has no depth slices, so a translucent writer cannot sample "the medium in
- * front of me". Composited before translucency, every blended surface behind
- * the medium (sky cards, cloud decks, distant particles) replaces the medium's
- * in-scatter with its own color and cuts a hard hole of its own shape into the
- * lit haze. Composited after, a surface behind the medium is exact
- * (`T * blend(src, dst) + S` equals fogging each layer) and a surface inside
- * the medium also receives the segment behind it, which is a bounded soft
- * over-fog rather than a missing medium.
- */
 export function addTranslucencyVolumetricFogPasses(
   graph: RenderGraphBuilder<RenderPipelineFrame>,
   input: StandardFogPassInputs & {
@@ -409,10 +338,18 @@ export function addTranslucencyVolumetricFogPasses(
   },
 ): Result<void, RenderGraphError> {
   if (input.topology.volumetricFog?.enabled !== true) return ok(undefined);
-  const depthSample =
-    input.depth.sampleCount === 4
-      ? addFogDepthResolve(graph, input.depth, input.topology)
-      : sceneDepthSample(graph, input.depth, 'local-volume-scene-depth');
+  let depthSample: Result<GraphTextureView, RenderGraphError>;
+  if (input.depth.sampleCount === 4) {
+    const target = createRenderPipelineTarget(graph, 'fog-resolved-depth', {
+      format: 'depth32float',
+      size: renderInternalCopySize(input.topology),
+      usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+    });
+    if (!target.ok) return target;
+    depthSample = addMultisampleDepthResolve(graph, input.depth, target.value, 'fog-depth-resolve');
+  } else {
+    depthSample = sceneDepthSample(graph, input.depth, 'local-volume-scene-depth');
+  }
   if (!depthSample.ok) return depthSample;
   return addAuthoredVolumetricFogPasses(
     graph,

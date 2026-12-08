@@ -2,7 +2,7 @@ import { rhi } from '@forgeax/engine-rhi-null';
 import { compileShader } from '@forgeax/engine-shader-compiler';
 import { expect, it, vi } from 'vitest';
 import { buildFullscreenPostProcessPass } from '../../../fullscreen-post-process-pass';
-import { DISTANCE_OUTLINE_PROGRAMS } from '../distance-shaders';
+import { DISTANCE_OUTLINE_PROGRAMS } from '../shaders';
 
 it.each(
   DISTANCE_OUTLINE_PROGRAMS.filter((program) =>

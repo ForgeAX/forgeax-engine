@@ -13,6 +13,7 @@ import {
   projectDepthOfFieldInspection,
 } from './features/depth-of-field/depth-of-field-inspection';
 import { projectMotionBlurInspection } from './features/motion-blur/motion-blur-runtime';
+import { definedProps } from './gpu-resource';
 import type {
   BarrelDistortionInspection,
   BloomInspection,
@@ -50,20 +51,18 @@ import {
   observeCurrentFrame,
 } from './record/frame';
 import { type CurrentGraphTarget, getTextureIdentity } from './record/frame-snapshot';
-import {
-  getRenderFeatureGraphInspection,
-  inspectRenderGraphGenerationAllocation,
-} from './record/typed-frame-graph';
-import {
-  createRendererProducerRootMatrix,
-  type RendererProducerRoot,
-} from './render-system-producer-roots';
+import { inspectRenderGraphGenerationAllocation } from './record/graph-allocation-owner';
+import { getRenderFeatureGraphInspection } from './record/typed-frame-graph';
+import { createRendererProducerRootMatrix, type RendererProducerRoot } from './render-system';
 import { createMaterialResidencyObserver } from './render-system-residency';
 import { type SsrSpatialAdmission, zeroSsrAdmissionWork } from './ssr/admission';
 import { projectSsrSpatialInspection } from './ssr/inspection';
 import { inspectTemporal, type TemporalInspection } from './temporal/inspection';
 import { inspectWaterFoamDraw } from './water/foam-inspection';
-import { inspectSettledDirectionalShadow } from './world/directional-shadow-inspection';
+import {
+  directionalShadowWriterPasses,
+  inspectSettledDirectionalShadow,
+} from './world/directional-shadow-inspection';
 import {
   inspectSharedFeatureGraphs,
   sharedFeatureGraphInspection,
@@ -276,16 +275,16 @@ export function viewDiffuseGi(owner: ViewSettlementOwner) {
 /** The view's accepted, candidate and retiring temporal state. */
 export function viewTemporal(owner: ViewSettlementOwner): TemporalInspection {
   const { frameState } = owner;
-  return inspectTemporal(frameState.temporalView.accepted, undefined, {
-    ...(frameState.activeTemporalGpuState === undefined
-      ? {}
-      : { active: frameState.activeTemporalGpuState }),
-    ...(frameState.temporalGpuState === undefined
-      ? {}
-      : { candidate: frameState.temporalGpuState }),
-    retiring: [...frameState.retiringTemporalGpuStates],
-    deviceGeneration: recordContext(owner.internals).deviceScope.generation,
-  });
+  return inspectTemporal(
+    frameState.temporalView.accepted,
+    undefined,
+    definedProps({
+      active: frameState.activeTemporalGpuState,
+      candidate: frameState.temporalGpuState,
+      retiring: [...frameState.retiringTemporalGpuStates],
+      deviceGeneration: recordContext(owner.internals).deviceScope.generation,
+    }),
+  );
 }
 
 /** Motion-blur request, validation and execution facts of the view's last attempt. */
@@ -367,7 +366,7 @@ export function viewDirectionalShadow(owner: ViewSettlementOwner): DirectionalSh
   if (settled !== undefined) return inspectSettledDirectionalShadow(owner, settled);
   const { frameState, internals } = owner;
   const lights = viewLightsOf(renderWorldFor(internals), internals.viewEntity);
-  const graph = viewGraphInfo(owner);
+  const cascadeCount = lights?.cascades?.cascadeCount ?? 0;
   const requested = directionalShadowProfileFromQuality(lights?.cascades?.directionalShadowQuality);
   const shadowReady = frameState.frameOutputs.directionalShadowView !== null;
   const directionalShadow = recordHistoryOf(owner)?.directionalShadow;
@@ -381,15 +380,12 @@ export function viewDirectionalShadow(owner: ViewSettlementOwner): DirectionalSh
             frameState.directionalShadowCache.directionalShadowQuality,
           ),
         }),
-    cascadeCount: lights?.cascades?.cascadeCount ?? 0,
+    cascadeCount,
     mapSize: recordContext(internals).getPipelineState()?.perPassResources.shadowMapSize ?? 0,
     shadowMapBytes: shadowReady
       ? (frameState.shadowDepthLayers?.byteSize('directional-shadow-depth') ?? 0)
       : 0,
-    writerPasses:
-      frameState.compiledFrameGraph?.directionalShadowViewCount === 'current'
-        ? Math.max(1, lights?.cascades?.cascadeCount ?? 0)
-        : (graph?.passes.filter((pass) => pass.name.startsWith('shadowCascade')).length ?? 0),
+    writerPasses: directionalShadowWriterPasses(frameState.compiledFrameGraph, cascadeCount),
     shadowAngularRadius: lights?.directionalCsmConfig?.shadowAngularRadius,
     maxPenumbraTexels: lights?.directionalCsmConfig?.maxPenumbraTexels,
     deviceGeneration: recordContext(internals).deviceScope.generation,
@@ -493,24 +489,22 @@ export function viewMeshMaterialBindings(
           graph,
           owner.frameState.graphGeneration,
           {
-            frameId: inspectionFrameId,
-            deviceGeneration,
-            ...(graphGeneration === undefined ? {} : { graphGeneration }),
-            ...(viewIdentity === undefined ? {} : { viewIdentity }),
-            ...(drawKey === undefined ? {} : { drawKey }),
-            ...(ownerWorldIdentity === undefined ? {} : { ownerWorldIdentity }),
-            ...(materialWorld?.identity === undefined
-              ? {}
-              : { materialWorldIdentity: materialWorld.identity }),
-            entityKey: renderable.entityKey,
-            materialSlot,
-            submitted,
             descriptor,
             shared,
-            waterBakedDraws,
-            ...(drawReceipt?.waterBakedUnavailableReason === undefined
-              ? {}
-              : { waterBakedUnavailableReason: drawReceipt.waterBakedUnavailableReason }),
+            ...definedProps({
+              frameId: inspectionFrameId,
+              deviceGeneration,
+              graphGeneration,
+              viewIdentity,
+              drawKey,
+              ownerWorldIdentity,
+              materialWorldIdentity: materialWorld?.identity,
+              entityKey: renderable.entityKey,
+              materialSlot,
+              submitted,
+              waterBakedDraws,
+              waterBakedUnavailableReason: drawReceipt?.waterBakedUnavailableReason,
+            }),
           },
         );
       }),
@@ -660,10 +654,17 @@ export function viewGraphAllocation(owner: ViewSettlementOwner) {
 }
 
 /** The view's accepted and last-known-good barrel distortion mapping. */
-export function viewBarrelDistortion(owner: ViewSettlementOwner): BarrelDistortionInspection {
+export function viewBarrelDistortion(
+  owner: ViewSettlementOwner | undefined,
+  frameId: number,
+  rendererGeneration: number,
+): BarrelDistortionInspection {
   return inspectBarrelDistortionState(
-    owner.frameState,
-    recordContext(owner.internals).deviceScope?.generation ?? 0,
+    owner?.frameState,
+    owner === undefined
+      ? rendererGeneration
+      : (recordContext(owner.internals).deviceScope?.generation ?? 0),
+    frameId,
   );
 }
 

@@ -6,19 +6,30 @@ import {
   type WaterQueryInput,
   type WaterQueryResult,
 } from './contracts.js';
+import {
+  arr,
+  closedRecord,
+  fieldsOf,
+  finite,
+  hasText,
+  intRange,
+  lit,
+  numRange,
+  opt,
+  positive,
+  safeInt,
+  str,
+  vec,
+} from './validation-schema.js';
 
 export type WaterResidualQueryReceiver = Readonly<{ entity: number; generation: number }>;
 
+const nonnegInt = safeInt(0);
+const vec2 = vec(2);
+const receiverSchema = closedRecord({ entity: nonnegInt, generation: nonnegInt });
+
 export function isWaterResidualQueryReceiver(value: unknown): value is WaterResidualQueryReceiver {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const row = value as Record<string, unknown>;
-  return (
-    Object.keys(row).length === 2 &&
-    ['entity', 'generation'].every(
-      (key) =>
-        typeof row[key] === 'number' && Number.isSafeInteger(row[key]) && Number(row[key]) >= 0,
-    )
-  );
+  return receiverSchema(value);
 }
 
 export type WaterResidualQueryBinding = Readonly<{
@@ -135,216 +146,113 @@ export function residualQueryFailure(
   };
 }
 
+const errorSchema = closedRecord({
+  code: lit('query-data-unavailable'),
+  expected: str,
+  hint: str,
+  detail: closedRecord({
+    kind: lit('local-residual'),
+    reason: (v) => typeof v === 'string' && Object.hasOwn(RESIDUAL_QUERY_REASONS, v),
+    ...fieldsOf(opt(finite), 'ageSeconds maximumCellsPerAxis'),
+  }),
+});
+
 export function isWaterResidualQueryError(value: unknown): value is WaterResidualQueryError {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const row = value as Record<string, unknown>,
-    detail = row.detail as Record<string, unknown> | undefined;
-  return (
-    Object.keys(row).every((key) => ['code', 'expected', 'hint', 'detail'].includes(key)) &&
-    row.code === 'query-data-unavailable' &&
-    typeof row.expected === 'string' &&
-    typeof row.hint === 'string' &&
-    !!detail &&
-    typeof detail === 'object' &&
-    !Array.isArray(detail) &&
-    detail.kind === 'local-residual' &&
-    typeof detail.reason === 'string' &&
-    Object.hasOwn(RESIDUAL_QUERY_REASONS, detail.reason) &&
-    Object.keys(detail).every((key) =>
-      ['kind', 'reason', 'ageSeconds', 'maximumCellsPerAxis'].includes(key),
-    ) &&
-    ['ageSeconds', 'maximumCellsPerAxis'].every(
-      (key) =>
-        detail[key] === undefined ||
-        (typeof detail[key] === 'number' && Number.isFinite(detail[key])),
-    )
-  );
+  return errorSchema(value);
 }
 
+const sampleSchema = closedRecord(
+  {
+    ...fieldsOf(hasText, 'worldIdentity bodyGuid recipeGuid recipeVersion'),
+    ...fieldsOf(
+      nonnegInt,
+      'bodyGeneration patchGeneration deviceGeneration sourceSequence sourcePhysicsStep completedFrame queryPhysicsStep',
+    ),
+    ...fieldsOf(
+      finite,
+      'timeSeconds simulationTimeSeconds ageSeconds maximumAgeSeconds queryPhysicsTimeSeconds heightM weight',
+    ),
+    receiver: opt(receiverSchema),
+  },
+  (row) =>
+    (!Object.hasOwn(row, 'receiver') || row.receiver !== undefined) &&
+    row.queryPhysicsStep >= row.sourcePhysicsStep &&
+    row.timeSeconds >= 0 &&
+    row.maximumAgeSeconds > 0 &&
+    row.maximumAgeSeconds <= 0.5 &&
+    row.ageSeconds >= 0 &&
+    row.ageSeconds <= row.maximumAgeSeconds &&
+    row.queryPhysicsTimeSeconds >= row.timeSeconds - 1e-7 &&
+    Math.abs(row.ageSeconds - Math.max(0, row.queryPhysicsTimeSeconds - row.timeSeconds)) < 1e-7 &&
+    row.weight >= 0 &&
+    row.weight <= 1,
+);
+
 export function isWaterResidualQuerySample(value: unknown): value is WaterResidualQuerySample {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const row = value as Record<string, unknown>;
-  const textKeys = ['worldIdentity', 'bodyGuid', 'recipeGuid', 'recipeVersion'];
-  const integerKeys = [
-    'bodyGeneration',
-    'patchGeneration',
-    'deviceGeneration',
-    'sourceSequence',
-    'sourcePhysicsStep',
-    'completedFrame',
-    'queryPhysicsStep',
-  ];
-  const numberKeys = [
-    'timeSeconds',
-    'simulationTimeSeconds',
-    'ageSeconds',
-    'maximumAgeSeconds',
-    'queryPhysicsTimeSeconds',
-    'heightM',
-    'weight',
-  ];
-  return (
-    Object.keys(row).length ===
-      textKeys.length +
-        integerKeys.length +
-        numberKeys.length +
-        Number(row.receiver !== undefined) &&
-    (row.receiver === undefined || isWaterResidualQueryReceiver(row.receiver)) &&
-    textKeys.every((key) => typeof row[key] === 'string' && row[key].length > 0) &&
-    integerKeys.every(
-      (key) =>
-        typeof row[key] === 'number' && Number.isSafeInteger(row[key]) && Number(row[key]) >= 0,
-    ) &&
-    numberKeys.every((key) => typeof row[key] === 'number' && Number.isFinite(row[key])) &&
-    Number(row.queryPhysicsStep) >= Number(row.sourcePhysicsStep) &&
-    Number(row.timeSeconds) >= 0 &&
-    Number(row.maximumAgeSeconds) > 0 &&
-    Number(row.maximumAgeSeconds) <= 0.5 &&
-    Number(row.ageSeconds) >= 0 &&
-    Number(row.ageSeconds) <= Number(row.maximumAgeSeconds) &&
-    Number(row.queryPhysicsTimeSeconds) >= Number(row.timeSeconds) - 1e-7 &&
-    Math.abs(
-      Number(row.ageSeconds) -
-        Math.max(0, Number(row.queryPhysicsTimeSeconds) - Number(row.timeSeconds)),
-    ) < 1e-7 &&
-    Number(row.weight) >= 0 &&
-    Number(row.weight) <= 1
-  );
+  return sampleSchema(value);
 }
+
+const bindingSchema = closedRecord({
+  ...fieldsOf(hasText, 'worldIdentity bodyGuid'),
+  bodyGeneration: nonnegInt,
+  maximumAgeSeconds: numRange(0, 0.5, true, false),
+});
+const domainSchema = closedRecord({
+  resolution: intRange(1, 4096),
+  centerXZ: vec2,
+  domainLengthM: positive,
+  ...fieldsOf(finite, 'baseHeightM yawRadians'),
+});
+const receiversSchema = (value: unknown): boolean =>
+  value === undefined ||
+  (arr(receiverSchema, 0, 32)(value) &&
+    new Set(
+      (value as readonly WaterResidualQueryReceiver[]).map((r) => `${r.entity}:${r.generation}`),
+    ).size === (value as readonly unknown[]).length);
+const completedFieldSchema = closedRecord(
+  {
+    binding: bindingSchema,
+    ...fieldsOf(hasText, 'recipeGuid recipeVersion'),
+    ...fieldsOf(
+      nonnegInt,
+      'patchGeneration deviceGeneration sourceSequence sourcePhysicsStep completedFrame',
+    ),
+    resolution: intRange(1, 4096),
+    domainLengthM: positive,
+    ...fieldsOf(finite, 'timeSeconds simulationTimeSeconds baseHeightM yawRadians'),
+    ...fieldsOf(vec2, 'centerXZ offset size'),
+    receivers: receiversSchema,
+    heightsM: arr(finite),
+  },
+  (field) =>
+    field.offset.every((o: number) => Number.isSafeInteger(o) && o >= 0 && o < field.resolution) &&
+    field.size.every(
+      (s: number) => Number.isSafeInteger(s) && s > 0 && s <= Math.min(128, field.resolution),
+    ) &&
+    field.heightsM.length ===
+      field.size[0] * field.size[1] * (1 + (field.receivers ? field.receivers.length : 0)),
+);
+const sourceSchema = closedRecord(
+  { binding: bindingSchema, domain: domainSchema, field: opt(completedFieldSchema) },
+  (source) => {
+    const field = source.field;
+    if (field === undefined) return true;
+    return (
+      ['worldIdentity', 'bodyGuid', 'bodyGeneration', 'maximumAgeSeconds'].every(
+        (k) => field.binding[k] === source.binding[k],
+      ) &&
+      ['resolution', 'domainLengthM', 'baseHeightM', 'yawRadians'].every(
+        (k) => field[k] === source.domain[k],
+      ) &&
+      field.centerXZ[0] === source.domain.centerXZ[0] &&
+      field.centerXZ[1] === source.domain.centerXZ[1]
+    );
+  },
+);
 
 /** Shared wire admission for the bounded detached Worker source. */
 export function isWaterResidualQuerySource(value: unknown): value is WaterResidualQuerySource {
-  const record = (candidate: unknown): Record<string, unknown> | undefined =>
-    candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)
-      ? (candidate as Record<string, unknown>)
-      : undefined;
-  const finite = (candidate: unknown): candidate is number =>
-    typeof candidate === 'number' && Number.isFinite(candidate);
-  const integer = (candidate: unknown): candidate is number =>
-    finite(candidate) && Number.isSafeInteger(candidate) && candidate >= 0;
-  const pair = (candidate: unknown): candidate is [number, number] =>
-    Array.isArray(candidate) && candidate.length === 2 && candidate.every(finite);
-  const text = (candidate: unknown) => typeof candidate === 'string' && candidate.length > 0;
-  const keys = (candidate: Record<string, unknown>, allowed: readonly string[]) =>
-    Object.keys(candidate).every((key) => allowed.includes(key));
-
-  function validSourceBinding(
-    binding: Record<string, unknown> | undefined,
-  ): binding is Record<string, unknown> & WaterResidualQueryBinding {
-    return !(
-      !binding ||
-      !keys(binding, ['worldIdentity', 'bodyGuid', 'bodyGeneration', 'maximumAgeSeconds']) ||
-      !text(binding.worldIdentity) ||
-      !text(binding.bodyGuid) ||
-      !integer(binding.bodyGeneration) ||
-      !finite(binding.maximumAgeSeconds) ||
-      binding.maximumAgeSeconds <= 0 ||
-      binding.maximumAgeSeconds > 0.5
-    );
-  }
-  function validSourceDomain(
-    domain: Record<string, unknown> | undefined,
-  ): domain is Record<string, unknown> & WaterResidualQueryDomain {
-    return !(
-      !domain ||
-      !keys(domain, ['resolution', 'centerXZ', 'domainLengthM', 'baseHeightM', 'yawRadians']) ||
-      !integer(domain.resolution) ||
-      Number(domain.resolution) < 1 ||
-      Number(domain.resolution) > 4096 ||
-      !pair(domain.centerXZ) ||
-      !finite(domain.domainLengthM) ||
-      domain.domainLengthM <= 0 ||
-      !finite(domain.baseHeightM) ||
-      !finite(domain.yawRadians)
-    );
-  }
-  const source = record(value),
-    binding = source && record(source.binding),
-    domain = source && record(source.domain);
-  if (
-    !source ||
-    !keys(source, ['binding', 'domain', 'field']) ||
-    !validSourceBinding(binding) ||
-    !validSourceDomain(domain)
-  )
-    return false;
-  if (source.field === undefined) return true;
-  const centerXZ = domain.centerXZ;
-
-  function validCompletedFieldData(field: Record<string, unknown>): boolean {
-    return (
-      ['recipeGuid', 'recipeVersion'].every((key) => text(field[key])) &&
-      [
-        'patchGeneration',
-        'deviceGeneration',
-        'sourceSequence',
-        'completedFrame',
-        'resolution',
-      ].every((key) => integer(field[key])) &&
-      Number(field.resolution) > 0 &&
-      Number(field.resolution) <= 4096 &&
-      integer(field.sourcePhysicsStep) &&
-      ['timeSeconds', 'simulationTimeSeconds', 'baseHeightM', 'yawRadians', 'domainLengthM'].every(
-        (key) => finite(field[key]),
-      ) &&
-      Number(field.domainLengthM) > 0 &&
-      pair(field.centerXZ) &&
-      pair(field.offset) &&
-      pair(field.size) &&
-      field.offset.every(
-        (offset) =>
-          Number.isSafeInteger(offset) && offset >= 0 && offset < Number(field.resolution),
-      ) &&
-      field.size.every(
-        (size) =>
-          Number.isSafeInteger(size) && size > 0 && size <= Math.min(128, Number(field.resolution)),
-      ) &&
-      validCompletedFieldReceivers(field) &&
-      Array.isArray(field.heightsM) &&
-      field.heightsM.length ===
-        field.size[0] *
-          field.size[1] *
-          (1 + (Array.isArray(field.receivers) ? field.receivers.length : 0)) &&
-      field.heightsM.every(finite)
-    );
-  }
-  const field = record(source.field),
-    fieldBinding = field && record(field.binding);
-  return (
-    !!field &&
-    keys(field, [
-      'binding',
-      'recipeGuid',
-      'recipeVersion',
-      'patchGeneration',
-      'deviceGeneration',
-      'sourceSequence',
-      'sourcePhysicsStep',
-      'timeSeconds',
-      'simulationTimeSeconds',
-      'completedFrame',
-      'resolution',
-      'centerXZ',
-      'domainLengthM',
-      'baseHeightM',
-      'yawRadians',
-      'offset',
-      'size',
-      'heightsM',
-      'receivers',
-    ]) &&
-    !!fieldBinding &&
-    keys(fieldBinding, ['worldIdentity', 'bodyGuid', 'bodyGeneration', 'maximumAgeSeconds']) &&
-    ['worldIdentity', 'bodyGuid', 'bodyGeneration', 'maximumAgeSeconds'].every(
-      (key) => fieldBinding[key] === binding[key],
-    ) &&
-    ['resolution', 'domainLengthM', 'baseHeightM', 'yawRadians'].every(
-      (key) => field[key] === domain[key],
-    ) &&
-    pair(field.centerXZ) &&
-    field.centerXZ.every((value, index) => value === centerXZ[index]) &&
-    validCompletedFieldData(field)
-  );
+  return sourceSchema(value);
 }
 
 /** Matches shallowSampleCells and shallowComposeNormal, including the original four-cell edge. */
@@ -394,17 +302,6 @@ export function composeWaterQueryResidual(
     plane = index + 1;
   }
   return composeCompletedWaterResidual(result, input, field, uv, plane, c, s, binding, age, native);
-}
-
-function validCompletedFieldReceivers(field: Record<string, unknown>): boolean {
-  return (
-    field.receivers === undefined ||
-    (Array.isArray(field.receivers) &&
-      field.receivers.length <= 32 &&
-      field.receivers.every(isWaterResidualQueryReceiver) &&
-      new Set(field.receivers.map((receiver) => `${receiver.entity}:${receiver.generation}`))
-        .size === field.receivers.length)
-  );
 }
 
 function composeCompletedWaterResidual(

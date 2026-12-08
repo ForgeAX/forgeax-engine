@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { createLexicalLease } from '../src/lease.js';
-import { createToolRuntime, defineTool, defineToolCapability } from '../src/index.js';
+import {
+  createLexicalLease,
+  createToolRuntime,
+  defineTool,
+  defineToolCapability,
+} from '../src/index.js';
 
 describe('lexical lease termination races', () => {
   it.each(['terminal', 'cancel', 'timeout', 'disconnect', 'provider-exit'] as const)(

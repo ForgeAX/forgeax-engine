@@ -131,6 +131,11 @@ it('does not initialize unused gather pipelines for a Screen Probe field', async
     (await view.reflectionKernels(module)).unwrap();
     expect(pipelines.mock.calls.slice(2).map(([d]) => d.compute.entryPoint)).toEqual([
       'generateFieldReflections',
+      'initReflectionIndirectArgs',
+      'gatherRoughReflections',
+      'setupReflectionTraceArgs',
+      'resolveReflectionFallbacks',
+      'copyRoughReflectionTiles',
       'accumulateFieldReflections',
       'filterFieldReflections',
     ]);

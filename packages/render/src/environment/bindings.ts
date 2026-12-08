@@ -10,18 +10,24 @@ import {
   STANDARD_PLANAR_REFLECTION_TEXTURE_BINDING,
   STANDARD_PLANAR_REFLECTION_UNIFORM_BINDING,
 } from '@forgeax/engine-shader';
-import { GPU_SHADER_STAGE_FRAGMENT, GPU_SHADER_STAGE_VERTEX } from '../gpu-stage';
+import {
+  bgBuf,
+  bglBuf,
+  bglSamp,
+  bglTex,
+  bgSamp,
+  bgView,
+  getOrInit,
+  STAGE_F,
+  STAGE_V,
+} from '../assembly/bgl-helpers';
 import { SKY_SH_BYTES } from '../ibl/sky-sh';
 import type { PipelineState } from '../record/render-context';
 import { POINTS_LINES_VIEW_BYTES } from '../record/view-ubo';
 import { shaderBindingVisibility } from '../shader-binding-visibility';
 
 export const POINTS_LINES_VIEW_SLOT = 10;
-const POINTS_LINES_VIEW_LAYOUT_ENTRY: GPUBindGroupLayoutEntry = {
-  binding: POINTS_LINES_VIEW_SLOT,
-  visibility: GPU_SHADER_STAGE_VERTEX,
-  buffer: { type: 'uniform', hasDynamicOffset: true },
-};
+const POINTS_LINES_VIEW_LAYOUT_ENTRY = bglBuf(POINTS_LINES_VIEW_SLOT, STAGE_V, 'uniform', true);
 export const FORWARD_HIZ_VIEW_SLOT = 27;
 export const FORWARD_SCREEN_SURFACE_VIEW_SLOT = 29;
 export const FORWARD_SSR_COLOR_VIEW_SLOT = 28;
@@ -35,43 +41,24 @@ const VIEW_SKY_DIFFUSE = 35;
 export const TRANSMISSION_BACKDROP_VIEW_SLOT = 38;
 const ENVIRONMENT_DFG_VIEW_SLOT = 39;
 export const DIRECT_DFG_VIEW_SLOT = 40;
-const TRANSMISSION_BACKDROP_VIEW_LAYOUT_ENTRY: GPUBindGroupLayoutEntry = {
-  binding: TRANSMISSION_BACKDROP_VIEW_SLOT,
-  visibility: GPU_SHADER_STAGE_FRAGMENT,
-  texture: { sampleType: 'float', viewDimension: '2d' },
-};
+const TRANSMISSION_BACKDROP_VIEW_LAYOUT_ENTRY = bglTex(TRANSMISSION_BACKDROP_VIEW_SLOT, STAGE_F);
 const DFG_VIEW_LAYOUT_ENTRIES: readonly GPUBindGroupLayoutEntry[] = [
-  ENVIRONMENT_DFG_VIEW_SLOT,
-  DIRECT_DFG_VIEW_SLOT,
-].map((binding) => ({
-  binding,
-  visibility: GPU_SHADER_STAGE_FRAGMENT,
-  texture: { sampleType: 'float', viewDimension: '2d' },
-}));
+  bglTex(ENVIRONMENT_DFG_VIEW_SLOT, STAGE_F),
+  bglTex(DIRECT_DFG_VIEW_SLOT, STAGE_F),
+];
 const SKY_VIEW_ENTRIES: readonly GPUBindGroupLayoutEntry[] = [
-  {
-    binding: VIEW_SKY_SH,
-    visibility: GPU_SHADER_STAGE_FRAGMENT,
-    buffer: { type: 'uniform', minBindingSize: SKY_SH_BYTES },
-  },
-  {
-    binding: VIEW_SKY_DIFFUSE,
-    visibility: GPU_SHADER_STAGE_FRAGMENT,
-    buffer: { type: 'uniform' },
-  },
+  bglBuf(VIEW_SKY_SH, STAGE_F, 'uniform', undefined, SKY_SH_BYTES),
+  bglBuf(VIEW_SKY_DIFFUSE, STAGE_F),
 ];
 
 export const PLANAR_REFLECTION_VIEW_LAYOUT_ENTRIES = [
-  {
-    binding: STANDARD_PLANAR_REFLECTION_TEXTURE_BINDING,
-    visibility: GPU_SHADER_STAGE_FRAGMENT,
-    texture: { sampleType: 'float' as const, viewDimension: '2d' as const },
-  },
-  {
-    binding: STANDARD_PLANAR_REFLECTION_UNIFORM_BINDING,
-    visibility: GPU_SHADER_STAGE_FRAGMENT,
-    buffer: { type: 'uniform' as const, hasDynamicOffset: false },
-  },
+  bglTex(STANDARD_PLANAR_REFLECTION_TEXTURE_BINDING, STAGE_F),
+  bglBuf(STANDARD_PLANAR_REFLECTION_UNIFORM_BINDING, STAGE_F, 'uniform', false),
+] as const;
+
+export const FORWARD_SSR_VIEW_LAYOUT_ENTRIES = [
+  bglTex(FORWARD_HIZ_VIEW_SLOT, STAGE_F, 'unfilterable-float'),
+  bglTex(FORWARD_SSR_COLOR_VIEW_SLOT, STAGE_F, 'unfilterable-float'),
 ] as const;
 
 const STANDARD_VIEW_LAYOUT_ENTRIES = [
@@ -87,23 +74,14 @@ type ViewSky = {
 };
 
 export function directDfgViewBinding(view: TextureView): BindGroupEntry {
-  return { binding: DIRECT_DFG_VIEW_SLOT, resource: { kind: 'textureView', value: view } };
+  return bgView(DIRECT_DFG_VIEW_SLOT, view);
 }
 
 export function skyViewBindings(sky: ViewSky): BindGroupEntry[] {
   return [
-    {
-      binding: VIEW_SKY_SH,
-      resource: { kind: 'buffer', value: { buffer: sky.skySh, size: SKY_SH_BYTES } },
-    },
-    {
-      binding: VIEW_SKY_DIFFUSE,
-      resource: { kind: 'buffer', value: { buffer: sky.intensityBuffer } },
-    },
-    {
-      binding: ENVIRONMENT_DFG_VIEW_SLOT,
-      resource: { kind: 'textureView', value: sky.brdfLutView },
-    },
+    bgBuf(VIEW_SKY_SH, sky.skySh, undefined, SKY_SH_BYTES),
+    bgBuf(VIEW_SKY_DIFFUSE, sky.intensityBuffer),
+    bgView(ENVIRONMENT_DFG_VIEW_SLOT, sky.brdfLutView),
   ];
 }
 
@@ -111,20 +89,10 @@ export function clusterViewLayoutEntries(storage: boolean): GPUBindGroupLayoutEn
   return [
     ...(storage
       ? [CLUSTER_LIGHT_VIEW_SLOT, CLUSTER_GRID_VIEW_SLOT, CLUSTER_INDICES_VIEW_SLOT].map(
-          (binding): GPUBindGroupLayoutEntry => ({
-            binding,
-            visibility: 2,
-            buffer: { type: 'read-only-storage' },
-          }),
+          (binding) => bglBuf(binding, STAGE_F, 'read-only-storage'),
         )
-      : [
-          {
-            binding: CLUSTER_LIGHT_VIEW_SLOT,
-            visibility: 2,
-            texture: { sampleType: 'uint' as const, viewDimension: '2d' as const },
-          },
-        ]),
-    { binding: CLUSTER_PARAMS_VIEW_SLOT, visibility: 2, buffer: { type: 'uniform' } },
+      : [bglTex(CLUSTER_LIGHT_VIEW_SLOT, STAGE_F, 'uint')]),
+    bglBuf(CLUSTER_PARAMS_VIEW_SLOT, STAGE_F),
   ];
 }
 
@@ -136,7 +104,9 @@ const ATMOSPHERE_VIEW_TEXTURES = [
   [23, 'distantSkyLight', '2d'],
 ] as const;
 type AtmosphereViewTexture = (typeof ATMOSPHERE_VIEW_TEXTURES)[number];
-export type AtmosphereViews = Partial<Record<AtmosphereViewTexture[1], TextureView>>;
+export type AtmosphereViews = Partial<Record<AtmosphereViewTexture[1], TextureView>> & {
+  readonly distantSkyBuffer?: Buffer | undefined;
+};
 type ViewReads = ReadonlyMap<number, number>;
 
 export function hasStandardViewReads(reads: ViewReads | undefined): boolean {
@@ -204,17 +174,19 @@ export function projectViewLayout(
     const visibility = reads.get(entry.binding);
     return visibility === undefined ? [] : [{ ...entry, visibility }];
   });
+  if (
+    reads.has(FORWARD_HIZ_VIEW_SLOT) &&
+    !entries.some((entry) => entry.binding === FORWARD_HIZ_VIEW_SLOT)
+  ) {
+    entries.push(...FORWARD_SSR_VIEW_LAYOUT_ENTRIES);
+  }
   if (reads.has(POINTS_LINES_VIEW_SLOT)) entries.push(POINTS_LINES_VIEW_LAYOUT_ENTRY);
   for (const entry of [...family.clusterEntries, ...STANDARD_VIEW_LAYOUT_ENTRIES]) {
     const visibility = reads.get(entry.binding);
     if (visibility !== undefined) entries.push({ ...entry, visibility });
   }
   if (reads.has(FORWARD_SCREEN_SURFACE_VIEW_SLOT)) {
-    entries.push({
-      binding: FORWARD_SCREEN_SURFACE_VIEW_SLOT,
-      visibility: 2,
-      texture: { sampleType: 'float', viewDimension: '2d' },
-    });
+    entries.push(bglTex(FORWARD_SCREEN_SURFACE_VIEW_SLOT, STAGE_F));
   }
   const key = entries.map(({ binding, visibility }) => `${binding}:${visibility}`).join(',');
   const existing = family.projections.get(key);
@@ -280,14 +252,29 @@ function viewTexture(
   return view;
 }
 
+const ATMOSPHERE_DISTANT_SKY_BUFFER_SLOT = 25;
+
+function viewDistantSkyBuffer(
+  state: PipelineState,
+  views?: AtmosphereViews,
+  layout?: BindGroupLayout,
+) {
+  if (state.atmosphereAvailable !== true) return undefined;
+  const slots = layout === undefined ? undefined : viewLayoutSlots(layout);
+  if (slots !== undefined && !slots.has(ATMOSPHERE_DISTANT_SKY_BUFFER_SLOT)) return undefined;
+  return views?.distantSkyBuffer ?? state.atmosphereDistantSkyFallback;
+}
+
 /** Bind-group entries and their cache keys use the same slot projection. */
 export function pushAtmosphereBindingResources(
-  out: TextureView[] | object[],
+  out: object[],
   state: PipelineState,
   views?: AtmosphereViews,
   layout?: BindGroupLayout,
 ): void {
   for (const texture of viewTextures(state, layout)) out.push(viewTexture(state, views, texture));
+  const distant = viewDistantSkyBuffer(state, views, layout);
+  if (distant !== undefined) out.push(distant);
 }
 
 export function atmosphereBindings(
@@ -295,31 +282,31 @@ export function atmosphereBindings(
   views?: AtmosphereViews,
   layout?: BindGroupLayout,
 ): BindGroupEntry[] {
-  return viewTextures(state, layout).map((texture) => ({
-    binding: texture[0],
-    resource: { kind: 'textureView', value: viewTexture(state, views, texture) },
-  }));
+  const entries: BindGroupEntry[] = viewTextures(state, layout).map((texture) =>
+    bgView(texture[0], viewTexture(state, views, texture)),
+  );
+  const distant = viewDistantSkyBuffer(state, views, layout);
+  if (distant !== undefined)
+    entries.push(bgBuf(ATMOSPHERE_DISTANT_SKY_BUFFER_SLOT, distant, undefined, 16));
+  return entries;
 }
 
 export function atmosphereViewLayoutEntries(): GPUBindGroupLayoutEntry[] {
-  return ATMOSPHERE_VIEW_TEXTURES.map(([binding, , viewDimension]) => ({
-    binding,
-    visibility: 2,
-    texture: { sampleType: 'float', viewDimension },
-  }));
+  return [
+    ...ATMOSPHERE_VIEW_TEXTURES.map(([binding, , viewDimension]) =>
+      bglTex(binding, STAGE_F, 'float', viewDimension),
+    ),
+    bglBuf(ATMOSPHERE_DISTANT_SKY_BUFFER_SLOT, STAGE_F, 'read-only-storage', undefined, 16),
+  ];
 }
 
 /** Depth-aware material programs also evaluate the shared single-scattering visibility. */
 export function atmosphereMaterialVisibilityLayoutEntries(): GPUBindGroupLayoutEntry[] {
   return [
-    { binding: 3, visibility: 2, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
-    { binding: 4, visibility: 2, sampler: { type: 'comparison' } },
-    {
-      binding: 16,
-      visibility: 2,
-      texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-    },
-    { binding: 17, visibility: 2, sampler: { type: 'filtering' } },
+    bglTex(3, STAGE_F, 'depth', '2d-array'),
+    bglSamp(4, STAGE_F, 'comparison'),
+    bglTex(16, STAGE_F, 'unfilterable-float'),
+    bglSamp(17, STAGE_F),
   ];
 }
 export function atmosphereMaterialVisibilityBindings(
@@ -331,19 +318,10 @@ export function atmosphereMaterialVisibilityBindings(
   const sampler = state.perPassResources.shadowSampler;
   if (sampler === null) throw new Error('admitted atmosphere requires the shadow sampler');
   return [
-    {
-      binding: 3,
-      resource: { kind: 'textureView', value: directional ?? state.shadowArrayFallbackTextureView },
-    },
-    { binding: 4, resource: { kind: 'sampler', value: sampler } },
-    {
-      binding: 16,
-      resource: { kind: 'textureView', value: cloud ?? state.defaultWhiteTextureView },
-    },
-    {
-      binding: 17,
-      resource: { kind: 'sampler', value: state.viewLinearSampler ?? state.defaultSampler },
-    },
+    bgView(3, directional ?? state.shadowArrayFallbackTextureView),
+    bgSamp(4, sampler),
+    bgView(16, cloud ?? state.defaultWhiteTextureView),
+    bgSamp(17, state.viewLinearSampler ?? state.defaultSampler),
   ];
 }
 
@@ -365,17 +343,8 @@ const pointsLinesViewProjections = new WeakMap<
 >();
 
 function pointsLinesViewLayouts(group: BindGroup, buffer: Buffer) {
-  let buffers = pointsLinesViewProjections.get(group);
-  if (buffers === undefined) {
-    buffers = new WeakMap();
-    pointsLinesViewProjections.set(group, buffers);
-  }
-  let layouts = buffers.get(buffer);
-  if (layouts === undefined) {
-    layouts = new WeakMap();
-    buffers.set(buffer, layouts);
-  }
-  return layouts;
+  const buffers = getOrInit(pointsLinesViewProjections, group, () => new WeakMap());
+  return getOrInit(buffers, buffer, () => new WeakMap());
 }
 
 export function retainViewGroup(
@@ -486,13 +455,9 @@ export function viewForPipeline(
   if (existing !== undefined) return existing;
   const entries = family.entries.filter(({ binding }) => slots.has(binding));
   if (usesPointsLines && pointsLinesBuffer !== undefined)
-    entries.push({
-      binding: POINTS_LINES_VIEW_SLOT,
-      resource: {
-        kind: 'buffer',
-        value: { buffer: pointsLinesBuffer, size: POINTS_LINES_VIEW_BYTES },
-      },
-    });
+    entries.push(
+      bgBuf(POINTS_LINES_VIEW_SLOT, pointsLinesBuffer, undefined, POINTS_LINES_VIEW_BYTES),
+    );
   if (slots.has(DIRECT_DFG_VIEW_SLOT)) {
     if (family.loadDirectDfg === undefined) throw new Error('missing View direct DFG owner');
     entries.push(directDfgViewBinding(family.loadDirectDfg()));

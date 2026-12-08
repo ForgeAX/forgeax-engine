@@ -6,10 +6,8 @@ import { describe, expect, it } from 'vitest';
 // at its own depth through the View copy selected by its blend composition.
 const TRANSLUCENT_WRITERS = [
   'default-standard-pbr.wgsl',
-  'default-standard-pbr-skin.wgsl',
   'unlit.wgsl',
   'sprite.wgsl',
-  'sprite-lit.wgsl',
   'msdf-text.wgsl',
   'points-lines.wgsl',
 ] as const;

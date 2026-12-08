@@ -2,9 +2,8 @@ import { createWorldContext, defineSystem, Update, World } from '@forgeax/engine
 import type { Renderer } from '@forgeax/engine-render';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
-import { buildApp } from '../app-assembly';
+import { buildApp, createAppFromAssemble as createApp } from '../app-assembly';
 import { createApp as createBrowserApp } from '../browser';
-import { createApp } from '../create-app';
 import { type ExecutionReport, isExecutionReport } from '../execution';
 import { stageLocalAppLevels } from '../levels/local-app-levels';
 import { testPlatform } from './platform-fixture';
@@ -96,11 +95,12 @@ describe('local App execution fault projection', () => {
       if (first === undefined) throw new Error('App did not dispatch the Update failure');
       expect(first.fault).toMatchObject({
         source: 'world',
-        code: app.world.execution.fault?.code,
+        code: 'system-failed',
         partialWrite: true,
         retryable: false,
         detail: {
-          kernelName: 'system:local-faulting-update',
+          systemName: 'local-faulting-update',
+          schedule: 'Update',
           cause: expect.objectContaining({
             message: cause.message,
             code: cause.code,

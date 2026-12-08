@@ -75,14 +75,13 @@ export function validatePublicationReferenceRoots(
         if (
           (evidence.digest !== undefined && evidence.digest !== output?.digest) ||
           (evidence.generation !== undefined && evidence.generation !== actual?.generation)
-        ) {
+        )
           return err({
             code: 'asset-dependency-failed',
             expected: `reference ${evidence.guid} to retain its recorded version ${evidence.digest ?? evidence.generation}`,
             hint: 'restore the recorded dependency version or rebuild this publication before switching consumers',
             detail: { guid, dependencyGuid: evidence.guid },
           });
-        }
       }
     }
     for (const ref of findOutput(publication.outputs, current)?.refs ?? []) {

@@ -40,6 +40,24 @@ export interface GpuPassTimingObservationStore {
   };
 }
 
+function staleReceiptError(receipt: FrameReceipt, currentGeneration: number) {
+  return err(
+    new FrameReceiptStaleError({
+      frameId: receipt.frameId,
+      receiptGeneration: receipt.deviceGeneration,
+      currentGeneration,
+    }),
+  );
+}
+
+function observationBase(receipt: FrameReceipt, request: FrameObservationRequest) {
+  return {
+    frameId: receipt.frameId,
+    deviceGeneration: receipt.deviceGeneration,
+    include: freeze([...request.include]),
+  } as const;
+}
+
 /**
  * Preserve the receipt observation contract without constructing the timing
  * retention store when GPU timing was not opted in.
@@ -51,22 +69,10 @@ export async function observeGpuPassTimingDisabled(
 ): Promise<RenderResult<FrameReceiptObservation, RenderError>> {
   const completed = await receipt.completed;
   if (!completed.ok) return completed;
-  if (receipt.deviceGeneration !== currentDeviceGeneration()) {
-    return err(
-      new FrameReceiptStaleError({
-        frameId: receipt.frameId,
-        receiptGeneration: receipt.deviceGeneration,
-        currentGeneration: currentDeviceGeneration(),
-      }),
-    );
-  }
-  const base = {
-    frameId: receipt.frameId,
-    deviceGeneration: receipt.deviceGeneration,
-    include: freeze([...request.include]),
-  } as const;
-  if (!request.include.includes('timings')) return ok(freeze(base));
-  return ok(freeze({ ...base, timings: notEnabled }));
+  if (receipt.deviceGeneration !== currentDeviceGeneration())
+    return staleReceiptError(receipt, currentDeviceGeneration());
+  const base = observationBase(receipt, request);
+  return ok(freeze(request.include.includes('timings') ? { ...base, timings: notEnabled } : base));
 }
 
 interface ReceiptRecord {
@@ -150,40 +156,15 @@ export function createGpuPassTimingObservationStore(
     async observe(receipt, request): Promise<RenderResult<FrameReceiptObservation, RenderError>> {
       const record = records.get(receipt);
       if (record === undefined) {
-        if (expired.has(receipt) && request.include.includes('timings')) {
-          return ok(
-            freeze({
-              frameId: receipt.frameId,
-              deviceGeneration: receipt.deviceGeneration,
-              include: freeze([...request.include]),
-              timings: retentionExpired(),
-            }),
-          );
-        }
-        return err(
-          new FrameReceiptStaleError({
-            frameId: receipt.frameId,
-            receiptGeneration: receipt.deviceGeneration,
-            currentGeneration: options.currentDeviceGeneration(),
-          }),
-        );
+        if (expired.has(receipt) && request.include.includes('timings'))
+          return ok(freeze({ ...observationBase(receipt, request), timings: retentionExpired() }));
+        return staleReceiptError(receipt, options.currentDeviceGeneration());
       }
       const completed = await receipt.completed;
       if (!completed.ok) return completed;
-      if (receipt.deviceGeneration !== options.currentDeviceGeneration()) {
-        return err(
-          new FrameReceiptStaleError({
-            frameId: receipt.frameId,
-            receiptGeneration: receipt.deviceGeneration,
-            currentGeneration: options.currentDeviceGeneration(),
-          }),
-        );
-      }
-      const base = {
-        frameId: receipt.frameId,
-        deviceGeneration: receipt.deviceGeneration,
-        include: freeze([...request.include]),
-      } as const;
+      if (receipt.deviceGeneration !== options.currentDeviceGeneration())
+        return staleReceiptError(receipt, options.currentDeviceGeneration());
+      const base = observationBase(receipt, request);
       if (!request.include.includes('timings')) return ok(freeze(base));
       let timings: GpuPassTimingObservation;
       try {

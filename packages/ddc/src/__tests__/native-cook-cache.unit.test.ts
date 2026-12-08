@@ -3,7 +3,7 @@ import { readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { temporaryDirectories } from '../../../../scripts/test/temporary-directories.mjs';
-import { collectNativeCookGarbage, createNativeCookCache } from '../native-cook-cache.js';
+import { collectNativeCookGarbage, createNativeCookCache } from '../build-cache.js';
 
 const scratch = temporaryDirectories();
 afterEach(scratch.clear);

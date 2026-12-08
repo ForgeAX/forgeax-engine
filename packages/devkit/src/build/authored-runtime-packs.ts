@@ -93,9 +93,8 @@ export async function prepareAuthoredRuntimePacks(
         ),
       ),
     });
-    if (!program.ok) {
+    if (!program.ok)
       throw new TypeError(`Runtime Pack ${displayPath}: ${JSON.stringify(program.error)}`);
-    }
     const { plugins: _plugins, ...metadata } = projectScriptablePackMeta(definition, displayPath);
     prepared.push({
       source: {

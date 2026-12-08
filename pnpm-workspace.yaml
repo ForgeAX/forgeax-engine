@@ -38,6 +38,7 @@ linkWorkspacePackages: true
 shellEmulator: true
 minimumReleaseAgeExclude:
   - "@forgeax/*"
+  - minimatch@11.0.10
 patchedDependencies:
   '@actions/glob@0.7.0': patches/@actions__glob@0.7.0.patch
   '@deepseek-ai/cordis@4.0.4': patches/@deepseek-ai__cordis@4.0.4-native-service-read.patch
@@ -49,12 +50,14 @@ overrides:
   "@forgeax/app-vc-ue5>@forgeax-assets/volumetric-clouds": "link:./forgeax-engine-assets/demo-assets/volumetric-clouds"
   "@hono/node-server": "2.1.6"
   body-parser: "^2.4.0"
+  cross-spawn: "^7.1.0"
   fast-uri: "^3.1.9"
   follow-redirects: "^1.16.2"
-  glob: "^14.0.2"
+  glob: "^14.0.6"
   hono: "4.13.18"
   joi: "^18.3.1"
-  minimatch: "^11.0.1"
+  minimatch: "^11.0.10"
   postcss-selector-parser: "6.1.6"
   qs: "^6.16.1"
+  ws: "^8.23.1"
   zod: "^4.6.7"

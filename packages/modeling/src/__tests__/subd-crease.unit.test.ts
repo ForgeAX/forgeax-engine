@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { CREASE_INFINITE, edgeSharpness, flagSharpness, markCrease, withCrease } from '../crease';
+import { CREASE_INFINITE, edgeSharpness, flagSharpness, withCrease } from '../crease';
+import { facesVolume } from '../geom';
 import { EDGE_SHARP, type EditMesh } from '../mesh';
 import { model } from '../model';
-import { sel } from '../selectors';
+import { Selector, sel } from '../selectors';
 import { type LimitSurface, subdivisionLimit } from '../subd-limit';
 import { subdivide } from '../subdivide';
 
@@ -89,14 +90,14 @@ function faceLoop(mesh: EditMesh, f: number): number[] {
 
 describe('byte stability of infinite creases', () => {
   const golden = [
-    'all/edgeAndCorner/ok/5a18ea036f0e4439',
-    'all/edgeOnly/ok/5a18ea036f0e4439',
-    'loop/edgeAndCorner/ok/b17588c1d187234a',
-    'loop/edgeOnly/ok/b17588c1d187234a',
-    'dart/edgeAndCorner/ok/9303e5986ce70efa',
-    'dart/edgeOnly/ok/9303e5986ce70efa',
-    'open/edgeAndCorner/ok/6356583bc11429b2',
-    'open/edgeOnly/ok/6356583bc11429b2',
+    'all/edgeAndCorner/ok/90f3196e570eea12',
+    'all/edgeOnly/ok/90f3196e570eea12',
+    'loop/edgeAndCorner/ok/61eb785f71f76ff1',
+    'loop/edgeOnly/ok/61eb785f71f76ff1',
+    'dart/edgeAndCorner/ok/2a9bd16973c75504',
+    'dart/edgeOnly/ok/2a9bd16973c75504',
+    'open/edgeAndCorner/ok/e04defb87722d741',
+    'open/edgeOnly/ok/e04defb87722d741',
   ];
   it('keeps every pre-subdivide result byte-identical', () => {
     const out: string[] = [];
@@ -146,21 +147,21 @@ describe('authoring API', () => {
   it('quantizes to quarter steps, rejects negatives, clears with 0', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    const e = m.editMesh.edges().slice(0, 2);
-    const diag: never[] = [];
-    expect(markCrease(m.editMesh, e, 1.5, diag).ok).toBe(true);
-    expect(flagSharpness(m.editMesh.eFlags[e[0] as number] as number)).toBe(1.5);
-    expect(edgeSharpness(m.editMesh, e[0] as number)).toBe(1.5);
-    expect(markCrease(m.editMesh, e, -1, diag).ok).toBe(false);
-    expect(markCrease(m.editMesh, e, Number.NaN, diag).ok).toBe(false);
-    expect(markCrease(m.editMesh, e, 0, diag).ok).toBe(true);
-    expect(edgeSharpness(m.editMesh, e[0] as number)).toBe(0);
+    const pair = new Selector('edge', 'the first two edges', (mesh) => mesh.edges().slice(0, 2));
+    expect(m.markCrease(pair, 1.5).roles.edges).toBe(2);
+    const edge = m.editMesh.edges()[0] as number;
+    expect(flagSharpness(m.editMesh.eFlags[edge] as number)).toBe(1.5);
+    expect(edgeSharpness(m.editMesh, edge)).toBe(1.5);
+    expect(m.markCrease(pair, 0).status).toBe('ok');
+    expect(edgeSharpness(m.editMesh, edge)).toBe(0);
     expect(flagSharpness(withCrease(0, CREASE_INFINITE))).toBe(Infinity);
-    const r = m.markCrease(sel.edges.all(), 2);
-    expect(r.status).toBe('ok');
-    const clean = model();
-    clean.box({ size: [1, 1, 1] });
-    expect(clean.markCrease(sel.edges.all(), -2).error?.code).toBe('model-invalid-argument');
+    expect(m.markCrease(sel.edges.all(), 2).status).toBe('ok');
+    for (const invalid of [-1, Number.NaN, -2]) {
+      const clean = model();
+      clean.box({ size: [1, 1, 1] });
+      expect(clean.markCrease(sel.edges.all(), invalid).error?.code).toBe('model-invalid-argument');
+      clean.dispose();
+    }
     expect(m.markSharp(sel.edges.all(), false).status).toBe('ok');
     expect(m.editMesh.edges().map((x) => m.editMesh.eFlags[x])).toEqual(
       m.editMesh.edges().map(() => 0),
@@ -178,20 +179,31 @@ describe('authoring API', () => {
 
 describe('semi-sharp refinement', () => {
   it('sharpens monotonically with s = 1, 2, 3, infinity', () => {
-    const ring = (s: number): number => {
+    const base = cage();
+    const smooth = refine(base, 4);
+    const smoothVolume = facesVolume(smooth, smooth.faces());
+    const creaseCorners = base
+      .faceHalves(base.faces()[5] as number)
+      .map((h) => base.position(base.hVert[h] as number));
+    const measure = (s: number): { volumeDelta: number; cornerGap: number } => {
       const mesh = cage();
       setCrease(mesh, faceLoop(mesh, 5), s);
       const deep = refine(mesh, 4);
-      // distance of the refined surface from the smooth one at the crease: larger deviation = smoother
-      const smooth = refine(cage(), 4);
-      let total = 0;
-      for (const v of smooth.vertices().slice(0, 2000))
-        total += dist(deep.position(v), smooth.position(v));
-      return total;
+      // Compare compaction-invariant geometric properties: preserved volume over the smooth
+      // surface increases monotonically and distance to the original creased cage corners shrinks.
+      let cornerGap = 0;
+      for (const corner of creaseCorners) cornerGap += meshGap(deep, corner);
+      return {
+        volumeDelta: facesVolume(deep, deep.faces()) - smoothVolume,
+        cornerGap,
+      };
     };
-    const d = [1, 2, 3, Infinity].map(ring);
-    expect(d[0] as number).toBeGreaterThan(0);
-    for (let i = 1; i < d.length; i++) expect(d[i] as number).toBeGreaterThan(d[i - 1] as number);
+    const samples = [1, 2, 3, Infinity].map(measure);
+    expect(samples[0]?.volumeDelta).toBeGreaterThan(0);
+    for (let i = 1; i < samples.length; i++) {
+      expect(samples[i]?.volumeDelta).toBeGreaterThan(samples[i - 1]?.volumeDelta as number);
+      expect(samples[i]?.cornerGap).toBeLessThan(samples[i - 1]?.cornerGap as number);
+    }
   });
 
   it('rejects negative creaseSharpness', () => {

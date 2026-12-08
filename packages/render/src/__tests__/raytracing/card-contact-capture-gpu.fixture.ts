@@ -295,7 +295,8 @@ export async function verifyCardContactCapture(device: RhiDevice, compile: Compi
       const light = new Float32Array(32 * 16);
       light.set([...mode.light.position, mode.light.kind]);
       light.set([1, 1, 1, 1], 4);
-      light.set([...mode.light.direction, 4], 8);
+      // Analytic lights publish inverse squared range in directionRange.w.
+      light.set([...mode.light.direction, 1 / (4 * 4)], 8);
       light.set([0.9, 0.5, 0, 0], 12);
       const query = new Uint8Array(8);
       new Uint32Array(query.buffer)[0] = 64;

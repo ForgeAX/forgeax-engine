@@ -82,9 +82,14 @@ const ASSET_LIST_DEFAULT_LIMIT = 100;
 const ASSET_LIST_MAX_LIMIT = 256;
 
 /** Owner failures cross the command boundary as the CommandError fields only (e.g. Pack `actual` stays behind). */
-function ownerFailure({ code, expected, hint, detail }: CommandError): CommandResult<never> {
-  return rejectCommand({ code, expected, hint, detail });
-}
+const ownerFailure = ({ code, expected, hint, detail }: CommandError): CommandResult<never> =>
+  rejectCommand({ code, expected, hint, detail });
+const fail = (
+  code: string,
+  expected: string,
+  hint: string,
+  detail: Record<string, unknown> = {},
+): CommandResult<never> => rejectCommand({ code, expected, hint, detail });
 
 async function sourcesAt(path: string): Promise<string[]> {
   const info = await stat(path);
@@ -113,23 +118,22 @@ async function addSource(
   try {
     existing = JSON.parse(await readFile(metaPath, 'utf8')) as unknown;
   } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
-      return rejectCommand({
-        code: 'asset-meta-unreadable',
-        expected: 'an absent or readable JSON sidecar',
-        hint: 'Repair the existing sidecar before adding the source again.',
-        detail: { source: sourcePath, metaPath },
-      });
-    }
+    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT')
+      return fail(
+        'asset-meta-unreadable',
+        'an absent or readable JSON sidecar',
+        'Repair the existing sidecar before adding the source again.',
+        { source: sourcePath, metaPath },
+      );
   }
   if (existing !== undefined) {
     if (!validateMeta(existing))
-      return rejectCommand({
-        code: 'asset-meta-conflict',
-        expected: 'the existing sidecar to satisfy the Meta schema',
-        hint: 'Repair the reported sidecar fields without replacing authored identity.',
-        detail: { source: sourcePath, metaPath, diagnostics: validateMeta.errors ?? [] },
-      });
+      return fail(
+        'asset-meta-conflict',
+        'the existing sidecar to satisfy the Meta schema',
+        'Repair the reported sidecar fields without replacing authored identity.',
+        { source: sourcePath, metaPath, diagnostics: validateMeta.errors ?? [] },
+      );
     const value = existing as {
       importer?: unknown;
       source?: unknown;
@@ -144,14 +148,13 @@ async function addSource(
       !isValidAssetGuidString(row.guid) ||
       row.sourceIndex !== 0 ||
       row.kind !== format.kind
-    ) {
-      return rejectCommand({
-        code: 'asset-meta-conflict',
-        expected: `the existing sidecar to describe this ${format.importer} source and one ${format.kind} identity`,
-        hint: 'Resolve the sidecar conflict explicitly; DevKit will not replace authored identity.',
-        detail: { source: sourcePath, metaPath },
-      });
-    }
+    )
+      return fail(
+        'asset-meta-conflict',
+        `the existing sidecar to describe this ${format.importer} source and one ${format.kind} identity`,
+        'Resolve the sidecar conflict explicitly; DevKit will not replace authored identity.',
+        { source: sourcePath, metaPath },
+      );
     return { ok: true, value: { source: sourcePath, metaPath, guid: row.guid, reused: true } };
   }
   const guid = AssetGuid.format(AssetGuid.random());
@@ -199,12 +202,12 @@ async function addModel(
     try {
       return rejectCommand(JSON.parse(stderr.at(-1) ?? '') as CommandError);
     } catch {
-      return rejectCommand({
-        code: 'asset-add-failed',
-        expected: `the ${format} producer to create or reuse a valid sidecar`,
-        hint: `Inspect the ${format} source and its external references.`,
-        detail: { source: sourcePath, diagnostic: stderr.join('\n') },
-      });
+      return fail(
+        'asset-add-failed',
+        `the ${format} producer to create or reuse a valid sidecar`,
+        `Inspect the ${format} source and its external references.`,
+        { source: sourcePath, diagnostic: stderr.join('\n') },
+      );
     }
   }
   return { ok: true, value: { source: sourcePath, metaPath: `${sourcePath}.meta.json` } };
@@ -228,21 +231,16 @@ async function addFont(sourcePath: string, dryRun: boolean): Promise<CommandResu
   try {
     await bakeFont(sourcePath, output);
   } catch (cause) {
-    if (cause !== null && typeof cause === 'object' && 'code' in cause) {
-      const candidate = cause as Partial<CommandError>;
-      if (typeof candidate.code === 'string') return rejectCommand(candidate as CommandError);
-    }
-    return rejectCommand({
-      code: 'asset-font-bake-failed',
-      expected: 'the font producer to create an atlas and sidecar',
-      hint: cause instanceof Error ? cause.message : 'Inspect the font source and retry.',
-      detail: { source: sourcePath },
-    });
+    if (isRecord(cause) && typeof cause.code === 'string')
+      return rejectCommand(cause as unknown as CommandError);
+    return fail(
+      'asset-font-bake-failed',
+      'the font producer to create an atlas and sidecar',
+      cause instanceof Error ? cause.message : 'Inspect the font source and retry.',
+      { source: sourcePath },
+    );
   }
-  return {
-    ok: true,
-    value: { source: sourcePath, atlasPath, metaPath },
-  };
+  return { ok: true, value: { source: sourcePath, atlasPath, metaPath } };
 }
 
 export async function assetAddCommand(options: AssetAddOptions): Promise<CommandResult<unknown>> {
@@ -250,29 +248,24 @@ export async function assetAddCommand(options: AssetAddOptions): Promise<Command
   if (!facts.ok) return facts;
   const target = resolve(facts.value.root, options.path);
   try {
-    const sources = await sourcesAt(target);
     const assets: unknown[] = [];
-    for (const source of sources) {
+    for (const source of await sourcesAt(target)) {
       const produced = produceAsset(source, options);
       if (produced === undefined) continue;
       const result = await produced;
-      if (!result.ok)
-        return rejectCommand({
-          code: result.error.code,
-          expected: result.error.expected,
-          hint: result.error.hint,
-          detail: result.error.detail ?? {},
-        });
+      if (!result.ok) {
+        const { code, expected, hint, detail } = result.error;
+        return fail(code, expected, hint, detail ?? {});
+      }
       assets.push(result.value);
     }
-    if (assets.length === 0) {
-      return rejectCommand({
-        code: 'source-package-importer-missing',
-        expected: `a supported source: ${[...sourceFormats.flatMap((format) => format.extensions), ...meshExtensions, ...Object.keys(explicitProducers)].join(', ')}`,
-        hint: 'Use a supported built-in importer or add an explicit producer before adding this source.',
-        detail: { target },
-      });
-    }
+    if (assets.length === 0)
+      return fail(
+        'source-package-importer-missing',
+        `a supported source: ${[...sourceFormats.flatMap((format) => format.extensions), ...meshExtensions, ...Object.keys(explicitProducers)].join(', ')}`,
+        'Use a supported built-in importer or add an explicit producer before adding this source.',
+        { target },
+      );
     return { ok: true, value: { root: facts.value.root, assets, dryRun: options.dryRun === true } };
   } catch (cause) {
     return rejectCommand(commandError(cause, 'asset-add-failed'));
@@ -288,15 +281,14 @@ function packIndexFailure(
   code: 'asset-index-invalid' | 'asset-index-unreadable',
   detail: Record<string, unknown>,
 ): CommandResult<never> {
-  return rejectCommand({
+  return fail(
     code,
-    expected: 'dist/pack-index.json to contain readable published asset rows',
-    hint:
-      code === 'asset-index-unreadable'
-        ? 'Rebuild the project to regenerate dist/pack-index.json, then retry.'
-        : 'Repair the generated Pack index or rebuild the project before querying assets.',
-    detail: { root, ...detail },
-  });
+    'dist/pack-index.json to contain readable published asset rows',
+    code === 'asset-index-unreadable'
+      ? 'Rebuild the project to regenerate dist/pack-index.json, then retry.'
+      : 'Repair the generated Pack index or rebuild the project before querying assets.',
+    { root, ...detail },
+  );
 }
 
 /**
@@ -429,12 +421,12 @@ export async function checkProjectSources(facts: ProjectFacts) {
       scanned.value,
     );
     if (failures.length > 0)
-      return rejectCommand({
-        code: 'project-assets-invalid',
-        expected: 'every authored material and particle-effect to cook offline',
-        hint: 'Fix the listed assets (see detail.failures) and rerun project check; dev start would fail on the same rows.',
-        detail: { checked, failures },
-      });
+      return fail(
+        'project-assets-invalid',
+        'every authored material and particle-effect to cook offline',
+        'Fix the listed assets (see detail.failures) and rerun project check; dev start would fail on the same rows.',
+        { checked, failures },
+      );
     const gateway = await packGateway(facts, async () => ok(scanned.value));
     if (!gateway.ok) return gateway;
     const verified = await gateway.value.execute({
@@ -465,9 +457,7 @@ async function packSourceList(options: ProjectCommandOptions) {
     const result = await scanned;
     if (onSourceFailure) {
       for (const failure of failures) onSourceFailure(...failure);
-    } else if (failures.length > 0) {
-      return scanInventory(roots, scanOptions);
-    }
+    } else if (failures.length > 0) return scanInventory(roots, scanOptions);
     return result;
   };
   const gateway = await packGateway(facts.value, inventory);
@@ -491,14 +481,13 @@ export async function assetListCommand(
     limit > ASSET_LIST_MAX_LIMIT ||
     !Number.isSafeInteger(cursor) ||
     cursor < 0
-  ) {
-    return rejectCommand({
-      code: 'cli-parse-error',
-      expected: '--limit 1..256 and --cursor a non-negative integer',
-      hint: 'Use a bounded limit and pass the returned nextCursor for the next page.',
-      detail: { limit: options.limit ?? null, cursor: options.cursor ?? null },
-    });
-  }
+  )
+    return fail(
+      'cli-parse-error',
+      '--limit 1..256 and --cursor a non-negative integer',
+      'Use a bounded limit and pass the returned nextCursor for the next page.',
+      { limit: options.limit ?? null, cursor: options.cursor ?? null },
+    );
   const source = await packSourceList(options);
   if (!source.ok) return ownerFailure(source.error);
   const listing = source.value.listing;

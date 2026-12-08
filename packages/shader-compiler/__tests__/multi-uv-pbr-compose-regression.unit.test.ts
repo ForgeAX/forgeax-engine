@@ -44,6 +44,7 @@ function loadEngineImports(): Record<string, string> {
     'forgeax_material::surface_sampling': read('surface-sampling.wgsl'),
     'forgeax_material::default_standard_surface': read('default_standard_surface.wgsl'),
     'forgeax_material::standard_physical_inputs': read('material/standard-physical-inputs.wgsl'),
+    'forgeax_material::standard_raster_surface': read('material/standard-raster-surface.wgsl'),
     'forgeax_material::standard_surface_maps': read('material/standard-surface-maps.wgsl'),
     'forgeax_material::slot::surface': read('default_standard_surface.wgsl').replace(
       /^\s*#define_import_path\s+[^\n]+/m,
@@ -69,6 +70,7 @@ function loadEngineImports(): Record<string, string> {
     'forgeax_view::output_encoding': read('output-encoding.wgsl'),
     'forgeax_material::alpha_hash': read('alpha-hash.wgsl'),
     'forgeax_material::oit': read('oit.wgsl'),
+    'forgeax_depth_pyramid::sample': read('depth-pyramid-sample.wgsl'),
     'forgeax_pbr::temporal': read('pbr-temporal.wgsl'),
     'forgeax_pbr::ibl_shared': read('ibl-shared.wgsl'),
     'forgeax_pbr::ibl_sampling': read('ibl-sampling.wgsl'),
@@ -88,11 +90,13 @@ function loadEngineImports(): Record<string, string> {
     'forgeax_pbr::lighting_spot_projector': read('lighting-spot-projector.wgsl'),
     'forgeax_standard::cluster_texture_data': read('cluster-texture-data.wgsl'),
     'forgeax_standard::cluster': read('standard-cluster.wgsl'),
+    'forgeax_standard::cluster_layout': read('standard-cluster-layout.wgsl'),
     'forgeax_pbr::shadow_pcf': read('shadow-pcf.wgsl'),
     'forgeax_skin::task': read('skin-task.wgsl'),
     'forgeax_pbr::clearcoat': read('material/physical/clearcoat.wgsl'),
     'forgeax_pbr::anisotropy': read('material/physical/anisotropy.wgsl'),
     'forgeax_pbr::sheen': read('material/physical/sheen.wgsl'),
+    'forgeax_material::thin_translucent': read('thin-translucent.wgsl'),
     'forgeax_pbr::iridescence': read('material/physical/iridescence.wgsl'),
   };
 }
@@ -100,12 +104,23 @@ function loadEngineImports(): Record<string, string> {
 const engineImports = loadEngineImports();
 
 async function composePbr(file: string, defines: Record<string, boolean> = {}) {
-  const srcPath = join(import.meta.dirname, '..', '..', 'shader', 'src', file);
+  const srcDir = join(import.meta.dirname, '..', '..', 'shader', 'src');
+  const srcPath = join(srcDir, file);
+  const rawSource =
+    file === 'default-standard-pbr-skin.wgsl'
+      ? (
+          await import('../src/stock-shader-families.js')
+        ).stockShaderVariants(
+          'default-standard-pbr.wgsl',
+          readFileSync(join(srcDir, 'default-standard-pbr.wgsl'), 'utf8'),
+        )?.find((variant) => variant.fileName === file)?.source
+      : readFileSync(srcPath, 'utf8');
+  if (rawSource === undefined) throw new Error(`Missing stock shader source for ${file}`);
   // Keep the Surface slot directive so compileShader exercises the same
   // lexical lowering path as the Vite manifest producer. Variant directives
   // are still omitted because this regression covers the canonical base
   // composition only.
-  const source = readFileSync(srcPath, 'utf8').replace(/^\s*#pragma\s+(?!material_slot\b).*$/gm, '');
+  const source = rawSource.replace(/^\s*#pragma\s+(?!material_slot\b).*$/gm, '');
   const effectiveDefines = {
     STORAGE_BUFFER_AVAILABLE: true,
     POINT_SHADOW_AVAILABLE: true,
@@ -251,7 +266,7 @@ describe('built-in standard-PBR single-UV + multi-UV pathway regression (F-3 + F
     const source = readFileSync(srcPath, 'utf8');
     // Each entry samples once before its coverage gate and shared lighting.
     expect(source).toMatch(
-      /fn fs_main[^]*?prepareStandardForwardSurface\(capped, facing, false, array<vec4<f32>, 3>\(\)\);[^]*?standardSurfaceRejected\(prepared.surface\)[^]*?standardForwardRawLitSurface\(capped, facing, false, prepared\);/,
+      /fn fs_main[^]*?prepareStandardForwardSurface\(capped, facing, false, array<vec4<f32>, 3>\(\)\);[^]*?surfaceAlphaRejected\(prepared\.surface\.opacity, prepared\.surface\.alphaClipThreshold\)[^]*?standardForwardRawLitSurface\(capped, facing, false, prepared\);/,
     );
     expect(source).toMatch(
       /fn standardForwardRawLitSurface[^]*?standardForwardLitSurface\(in, frontFacing, prepared, normal, visibility, readStandardForwardAo\(\)\);/,

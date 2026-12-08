@@ -6,6 +6,8 @@ import { compileIKLimits, type IKJointLimit } from './ik-limits';
 import { SkeletonPose, solverFailure } from './skeleton-pose';
 import { AnimationBindingError, type AnimationError } from './solver-errors';
 
+const IDENTITY_QUAT = [0, 0, 0, 1] as const;
+
 function scaledAdd(out: Vec3, a: Vec3Like, b: Vec3Like, factor: number): void {
   for (let i = 0; i < 3; i++) out[i] = (a[i] as number) + factor * (b[i] as number);
 }
@@ -108,7 +110,7 @@ export function createIKSolver(
       if (crossLength > 1e-8) quat.fromAxisAngle(delta, axis, Math.atan2(crossLength, dot));
       else quat.fromUnitVectors(delta, from, to);
       const angle = 2 * Math.acos(Math.min(1, Math.abs(delta[3] as number)));
-      if (angle > maxAngle) quat.slerp(delta, [0, 0, 0, 1], delta, maxAngle / angle);
+      if (angle > maxAngle) quat.slerp(delta, IDENTITY_QUAT, delta, maxAngle / angle);
       quat.multiply(
         pose.rotations[index] as (typeof pose.rotations)[number],
         pose.rotations[index] as (typeof pose.rotations)[number],
@@ -237,13 +239,8 @@ export function createIKSolver(
               constrain?.(joint);
               pose.update(joint);
             }
-            for (; completed < iterations && error(target) > tolerance; completed++) {
-              for (let i = rotating.length - 1; i >= 0; i--)
-                rotateToward(rotating[i] as number, tip, target);
-            }
           }
-          // Analytical seeding respects step caps and limits; CCD finishes the bounded solve.
-          if (controls.pole !== undefined && weight > 0) {
+          if (weight > 0) {
             const tip = indices[indices.length - 1] as number;
             for (; completed < iterations && error(target) > tolerance; completed++)
               for (let i = rotating.length - 1; i >= 0; i--)

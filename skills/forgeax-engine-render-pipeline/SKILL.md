@@ -21,6 +21,10 @@ prior readiness and sample an unwritten target. See the
 
 ## Volumetric clouds
 
+Use this section to mount or tune an existing cloud layer. To match a reference
+sky by making a new four-texture set, use
+[Cloud texture authoring](../forgeax-engine-cloud-authoring/SKILL.md).
+
 Use Standard HDR with a single-sample camera, an `Atmosphere`, a
 `DirectionalLight`, and one `VolumetricCloudLayer` per World. Copy the
 [Render package example](../../packages/render/examples/volumetric-clouds)
@@ -51,6 +55,21 @@ the sky with `Atmosphere.backgroundOnly: true`. Verify a completed frame
 with the HUD notice in the browser.
 
 ## Water
+
+For end-to-end water scene authoring (lakes, rivers, oceans, Single-Layer Water optics, foam, underwater, buoyancy, local fluid, caustics, and GPU/CPU WaterMesh switching), use [ForgeAX Water](../forgeax-engine-water/SKILL.md).
+
+Animated `before-medium` color features can use the optional
+`temporal-reactivity` MRT alias when temporal AA exposes it. Load the existing
+attachment, write alpha only (`writeMask: 8`) and merge with alpha `max`;
+geometry retains velocity/depth RGB. Keep responsiveness bounded to the animated
+receiver domain, including its dark samples. Preserve a single-color entry when
+the alias is absent. See [receiver composition](../../packages/render/README.md#opaque-receiver-composition-before-media).
+
+For shared Gerstner surface reads in a graphics RenderFeature, use
+`waterGerstnerSurfaceBindings` with a Water source identity and the selected
+cooked program contract. The receiving renderer qualifies actual fixed native
+geometry and current buffers; do not copy private slots or wave clocks.
+See [shared fixed Gerstner input](../../packages/render/README.md#shared-fixed-gerstner-input).
 
 For a lake with waves, surface queries or buoyancy, start at the Water package's
 [Lake Starter](../../packages/water/README.md#start-with-a-lake). It ships with
@@ -110,6 +129,11 @@ See [target lifecycle](../../packages/render/README.md#explicit-ordered-target-s
 and [Three initialization](../../packages/three/README.md#ordered-hdr-targets-and-cube-environments).
 
 ## Quick contract
+
+Graphics producers that use only `vertex_index` select `vertexLayout: 'none'`.
+Their material pipeline retains View and Material bindings without inventing a
+mesh input. Declare every sampled graph target, including depth, in the pass's
+`sampledTargets`; a binding declaration alone does not grant a graph read.
 
 Standard Deferred is single-sample. Explicit Deferred with MSAA returns a structured
 admission error; `auto` selects real Forward unless Deferred-only work forbids it.
@@ -282,14 +306,25 @@ Import components from `@forgeax/engine/render` and `Transform` from
   muted grade; presets in the SDK effects/lighting.md). `exposure` is Three's
   `toneMappingExposure` under every curve; Three WebGPU ignores `material.toneMapped`
   (see render README "Three material.toneMapped"). `antialias`
-  (`ANTIALIAS_FXAA`/`_MSAA`/`_TAA`/`_SMAA`, default none) and `bloom: BLOOM_ENABLED`
-  are Camera fields; see [Camera and built-in pipelines](#camera-and-built-in-pipelines).
+  (`ANTIALIAS_FXAA`/`_MSAA`/`_MSAA_FXAA`/`_SMAA`/`_TAA`/`_TSR`, default none) and
+  `bloom: BLOOM_ENABLED` are Camera fields; see [Camera and built-in pipelines](#camera-and-built-in-pipelines).
+  Use `ANTIALIAS_FXAA`/`ANTIALIAS_SMAA` as the portable lightweight default across
+  WebGPU/WebGL2/Deferred; use `ANTIALIAS_MSAA`/`ANTIALIAS_MSAA_FXAA` for crisp Forward
+  geometry edges where HDR MSAA is supported; use `ANTIALIAS_TAA`/`ANTIALIAS_TSR` (plus
+  mipmapped textures rather than sub-pixel vertex-colored micro-quads) when dense
+  distant geometry or Deferred shading causes temporal shimmer.
 - Colours and ambient units: write sRGB hex through
   `color.linearRgb(0xRRGGBB)` from `@forgeax/engine/math` (same as `THREE.Color`; `definePack` parameter defaults must stay literal linear `[r, g, b]`);
   bare tuples are already linear. Skylight is radiance, not irradiance, like Unreal
   `SkyLight`: Three `HemisphereLight`/`AmbientLight` intensity I is `intensity` I/π.
   Under `Atmosphere` the ambient is the sky's radiance, so it follows the sun
   (like Unreal's real-time SkyLight capture); Three's ambient stays fixed.
+  Without `Atmosphere` or an `equirect`, a solid-color `Skylight` radiates a
+  constant `color * intensity` in every direction (default `color` is `[1, 1, 1]`),
+  roughly 5–10× brighter than atmospheric sky radiance at the same `intensity`;
+  when removing `Atmosphere`, lower standalone `Skylight.intensity` (~0.2–0.4 with
+  a sky tint) and `DirectionalLight.intensity` (~2–4) so concrete and metals do
+  not blow out to white.
 - Shadows: set `castShadow: true` on the light, then choose
   `shadowFilter: DirectionalShadowFilterValue.<label>`; opt entities out with
   `ShadowParticipation`. See [Directional shadow entry](#directional-shadow-entry).
@@ -299,7 +334,8 @@ Import components from `@forgeax/engine/render` and `Transform` from
   changes do not choose this default. Recovery reselects on the new device;
   `renderer.inspect().profile.renderPath` reports the concrete choice. Explicit
   `'forward'`/`'deferred'` retain existing admission.
-  Diffuse GI needs Deferred capabilities. `CapsuleShadow` also supports Forward
+  Diffuse GI (`irradiance-field` / `screen-probe`, currently experimental) needs
+  Deferred capabilities. `CapsuleShadow` also supports Forward
   on WebGL2 through its cooked screen-data consumer. Deferred retains
   its later pass for Forward-only opaque materials. Stock Deferred AO uses the
   GBuffer before those writers; full-scene SceneData consumers still require
@@ -448,10 +484,12 @@ the `TRANSMISSION_SHARED_SLOTS` variant; see the material skill for the budget e
 
 `Camera.transparency: TRANSPARENCY_WEIGHTED_BLENDED` replaces the sorted pass for eligible draws
 with `oit-accumulate` (rgba16float accum + r16float weight, shared additive/revealage blend) and
-`oit-composite` over scene color; ineligible draws keep the sorted `transparent` pass after the
-composite. `addStandardTransparentPasses` builds this for forward and deferred alike. MSAA
-accumulates into 4x targets with 1x resolves; TAA, fog, DoF and outline treat the composite as the
-transparent pass; planar/target captures stay sorted; the GPU-driven lane carries no transparents.
+`oit-composite` over scene color. Ineligible draws run in the sorted `transparent` pass before
+OIT, matching three.js r187. `addStandardTransparentPasses` builds this for forward and deferred alike.
+MSAA accumulates into 4x targets with 1x resolves. The composite targets resolved scene color
+when no later scene-stage feature can write the multisampled color. TAA, fog, DoF and outline
+treat the composite as the transparent pass. Planar/target captures stay sorted. The GPU-driven
+lane carries no transparents.
 Read `renderer.inspect().transparency` for requested/resolved mode, draw counts, closed ineligible
 reasons, and the `capability-absent` fallback. Contract:
 [render README](../../packages/render/README.md#order-independent-transparency).
@@ -473,6 +511,7 @@ picking, so cast interaction rays from the mono Camera. Contract:
 |:--|:--|
 | tonemap / bloom / FXAA / MSAA | Camera fields |
 | Image-based lens flare ghosts | `LensFlare` camera companion (HDR, after Bloom) |
+| Sun shafts / god rays through foliage, terrain or cloud edges | `LightShafts` camera companion (HDR, before TAA/TSR) |
 | Skybox | SkyboxBackground |
 | Side-by-side / top-bottom / anaglyph stereo | `StereoCamera` on a perspective Camera |
 | Rough/glossy reflections of off-screen content under ray-traced GI | Deferred `diffuseGi: { gather, reflections: {} defaults 0.4/0.1 }` with `ibl: false`, any gather; `'exact'` traces both lobes, `'irradiance-field'`/`'screen-probe'` read the radiance cache above the trace threshold and trace Global SDF→Card below it, then denoise the traced lobe (hit-distance reprojection, same-reflector rejection, 3x3 variance clamp, 8-frame cap, edge-stopping filter; passes `irradiance-field.reflection-temporal` / `.reflection-denoise`). SSR stays first, world value fills misses. [Lite reflections](../../packages/render/README.md#lite-reflections-world-traced-specular-indirect) |
@@ -638,6 +677,11 @@ adds no second query, buffer, UBO, binding, atlas, pass, RPC, or recovery owner.
 
 ## Selection outline
 
+For the standalone Three renderer, use `setThreeOutline(renderer, camera, options)`
+with original Three objects or group roots. It projects visible descendants into
+the existing regular Outline stage for that display camera. See the
+[Three camera selection contract](../../packages/three/README.md#camera-selection-outline).
+
 Use `Outline` on the active camera for an explicit camera-World entity set,
 linear visible/hidden colors, integer output-pixel width, and
 `OutlineOcclusionValue.visible`, `.hidden` or `.all`. Read the
@@ -764,6 +808,19 @@ ghost is the exact zero-work path. It needs no light entity: occluded sources
 simply are not bright pixels. Invalid fields report
 `lens-flare-invalid-parameter`. Contract:
 [render README](../../packages/render/README.md#camera-lens-flare).
+
+### Built-in light shafts
+
+`LightShafts` is an HDR camera companion for screen-space sun shafts after
+Unreal Engine's light shaft bloom and GPU Gems 3. Unoccluded pixels near the
+projected directional light, above `threshold` and capped at `maxBrightness`
+(scene-linear luminance), are blurred radially toward the sun and added before
+TAA/TSR, Bloom and exposure. The result falls to zero at `falloffRadius`
+screen heights from the sun (default 0.6), so an open sky does not veil the
+whole frame; raise it for longer rays. The sun's view angle and off-screen distance fade
+it; zero intensity, zero cap or zero tint is the exact zero-work path. Invalid
+fields report `light-shafts-invalid-parameter`. Contract:
+[render README](../../packages/render/README.md#camera-light-shafts).
 
 ### Built-in barrel distortion
 
@@ -1227,3 +1284,13 @@ CameraView isolation and successful-submit advancement share one temporal owner.
 Inspect `renderer.inspect().temporal` and each view's temporal projection; a
 Browser test using WebGPU alone does not qualify the WebGL lane. See the
 TSR guide.
+
+For an effect that modifies lit opaque receivers before Water/transparency,
+use the generic `before-medium` placement. Keep source and destination textures
+distinct while sampling scene color, then copy the result to the declared scene
+attachment. Fullscreen reads accept exact SceneData and feature-texture tokens;
+put them in `sampledTargets`, use explicit `uint` reads for packed normal inputs,
+and let prepared bindings retain token authority. Canonical Terrain requires
+its selected Deferred GBuffer writer receipt; never patch derived section
+materials to bypass Terrain's closed material contract. See Render README's
+Opaque receiver composition before media contract.

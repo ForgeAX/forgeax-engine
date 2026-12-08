@@ -2,7 +2,7 @@ import { box3 } from '@forgeax/engine-math';
 import { expect, it } from 'vitest';
 import { receiptRow } from '../../__tests__/gpu-draw-selection-fixture';
 import { MeshFrame } from '../mesh-frame';
-import { ResidualBoundsProof } from '../residual-bounds-proof';
+import { ResidualBoundsProof } from '../persistent-cull';
 
 function planes(center = 0, half = 1): Float32Array {
   return new Float32Array([

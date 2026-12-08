@@ -19,7 +19,10 @@ import {
   worldAccelerationRoster,
 } from '../../raytracing/renderer-world-acceleration';
 import type { SdfMeshInstance } from '../../raytracing/sdf-query';
-import type { WorldAccelerationGeometry } from '../../raytracing/world-acceleration';
+import {
+  createWorldAcceleration,
+  type WorldAccelerationGeometry,
+} from '../../raytracing/world-acceleration';
 import { WORLD_TRAVERSAL_ROSTER } from '../../raytracing/world-traversal';
 
 const LIMITS = {
@@ -614,5 +617,58 @@ describe('incremental world acceleration', () => {
     expect(o.traced(fresh)).toEqual(incremental);
     lane.dispose();
     fresh.dispose();
+  });
+
+  it('enforces maxBlasTrianglesPerFrame, supports dynamic BLAS refit, and applies view culling', async () => {
+    const rhi = await device(true);
+    const accel = createWorldAcceleration(rhi, {
+      maxInstances: 8,
+      maxTriangles: 16,
+      maxBlasBuildsPerFrame: 4,
+      maxBlasTrianglesPerFrame: 2,
+    }).unwrap();
+    const quad = (geometryId: number, dynamic = false): WorldAccelerationGeometry => ({
+      geometryId,
+      dynamic,
+      boundingSphere: [0, 0, 0, 1],
+      positions: new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]),
+      indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+    });
+    accel
+      .set({ instanceId: 1, geometryId: 10, mask: 0xff, transform: at(0) }, quad(10, true))
+      .unwrap();
+    accel
+      .set({ instanceId: 2, geometryId: 11, mask: 0xff, transform: at(50) }, quad(11, false))
+      .unwrap();
+    // Triangle budget = 2 admits exactly 1 two-triangle BLAS on frame 1 and the second on frame 2.
+    const f1 = accel.update(rhi.createCommandEncoder({}).unwrap()).unwrap();
+    accel.track(Promise.resolve());
+    expect(f1.blasBuilt).toBe(1);
+    expect(f1.pending).toBe(1);
+    const f2 = accel.update(rhi.createCommandEncoder({}).unwrap()).unwrap();
+    accel.track(Promise.resolve());
+    expect(f2.blasBuilt).toBe(1);
+    expect(f2.pending).toBe(0);
+
+    // Dynamic BLAS refit updates in place without releasing/rebuilding from scratch.
+    const badStatic = accel.refitGeometry(11, new Float32Array(12));
+    expect(badStatic.ok).toBe(false);
+    const badLen = accel.refitGeometry(10, new Float32Array(9));
+    expect(badLen.ok).toBe(false);
+    accel.refitGeometry(10, new Float32Array([0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 2, 0])).unwrap();
+    const f3 = accel.update(rhi.createCommandEncoder({}).unwrap()).unwrap();
+    accel.track(Promise.resolve());
+    expect(f3.blasBuilt).toBe(1);
+    expect(f3.tlasBuilt).toBe(1);
+    expect(accel.work.blasReleased).toBe(0);
+
+    // View culling drops the distant instance at x=50 and restores it when maxDistance expands.
+    accel.setViewCulling({ origin: [0, 0, 0], maxDistance: 20 });
+    const f4 = accel.update(rhi.createCommandEncoder({}).unwrap()).unwrap();
+    expect(f4.tlasBuilt).toBe(1);
+    accel.setViewCulling({ origin: [0, 0, 0], maxDistance: 100 });
+    const f5 = accel.update(rhi.createCommandEncoder({}).unwrap()).unwrap();
+    expect(f5.tlasBuilt).toBe(1);
+    accel.dispose();
   });
 });

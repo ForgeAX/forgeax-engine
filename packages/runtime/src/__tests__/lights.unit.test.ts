@@ -1275,7 +1275,7 @@ function spawnValidatedLight(
     const EPSILON = 1e-6;
 
     describe('unified Point direct-light layout', () => {
-      it('emits six rows with unchanged position, color and shadow metadata', () => {
+      it('emits seven rows with unchanged position, color and shadow metadata', () => {
         const snap: PointLightSnapshot = {
           kind: 'point',
           position: vec3.create(1.5, -2.25, 0.125),
@@ -1286,8 +1286,8 @@ function spawnValidatedLight(
         };
         const out = packDirectLightSlot(snap);
         expect(out).toBeInstanceOf(Float32Array);
-        expect(out.length).toBe(24);
-        expect(out.byteLength).toBe(96);
+        expect(out.length).toBe(28);
+        expect(out.byteLength).toBe(112);
         // Slot 0..2: position vec3.
         expect(out[0]).toBeCloseTo(1.5, 6);
         expect(out[1]).toBeCloseTo(-2.25, 6);
@@ -1372,8 +1372,8 @@ function spawnValidatedLight(
           shadowAtlasLayer: 2,
         };
         const out = packDirectLightSlot(snap);
-        // Byte length is 96; the metadata row starts at byte offset 64.
-        expect(out.byteLength).toBe(96);
+        // Byte length is 112; the metadata row starts at byte offset 64.
+        expect(out.byteLength).toBe(112);
         // i32 view at byte offset 68 (= metadata shadow word).
         const i32 = new Int32Array(out.buffer, 68, 1);
         expect(i32[0]).toBe(2);
@@ -1419,11 +1419,11 @@ function spawnValidatedLight(
         };
       }
 
-      it('emits 24 floats / 96 bytes; slots 0..11 unchanged from the 48B layout', () => {
+      it('emits 28 floats / 112 bytes; slots 0..11 unchanged from the 48B layout', () => {
         const out = packDirectLightSlot(makeSnap(0));
         expect(out).toBeInstanceOf(Float32Array);
-        expect(out.length).toBe(24);
-        expect(out.byteLength).toBe(96);
+        expect(out.length).toBe(28);
+        expect(out.byteLength).toBe(112);
         // Slot 0..2: position vec3.
         expect(out[0]).toBeCloseTo(3.0, 6);
         expect(out[1]).toBeCloseTo(4.0, 6);
@@ -1567,24 +1567,24 @@ function spawnValidatedLight(
     // ── test: unified direct-light slot byte-size lock ─────
 
     describe('reflected DirectLightSlot byte size', () => {
-      it('is exactly 96 (unified ABI lock)', () => {
-        expect(STANDARD_CLUSTER_TEST_ABI.directLightSlot.byteSize).toBe(96);
+      it('is exactly 112 (unified ABI lock)', () => {
+        expect(STANDARD_CLUSTER_TEST_ABI.directLightSlot.byteSize).toBe(112);
       });
     });
 
     // ── test: DirectLightSlot layout byte-size lock ───────────────────────────────
 
     describe('reflected DirectLightSlot layout byte-size', () => {
-      it('declares byteSize === 96', () => {
-        expect(STANDARD_CLUSTER_TEST_ABI.directLightSlot.byteSize).toBe(96);
+      it('declares byteSize === 112', () => {
+        expect(STANDARD_CLUSTER_TEST_ABI.directLightSlot.byteSize).toBe(112);
       });
 
-      it('declares floatCount === 24 (96 bytes / 4 bytes per f32)', () => {
-        expect(STANDARD_CLUSTER_TEST_ABI.directLightSlot.floatCount).toBe(24);
+      it('declares floatCount === 28 (112 bytes / 4 bytes per f32)', () => {
+        expect(STANDARD_CLUSTER_TEST_ABI.directLightSlot.floatCount).toBe(28);
       });
 
-      it('declares vec4Count === 6 (96 bytes / 16 bytes per vec4)', () => {
-        expect(STANDARD_CLUSTER_TEST_ABI.directLightSlot.vec4Count).toBe(6);
+      it('declares vec4Count === 7 (112 bytes / 16 bytes per vec4)', () => {
+        expect(STANDARD_CLUSTER_TEST_ABI.directLightSlot.vec4Count).toBe(7);
       });
     });
 
@@ -1625,12 +1625,12 @@ function spawnValidatedLight(
       });
     });
 
-    // ── test: Float32Array(24).byteLength === 96 (one DirectLightSlot) ───────────
+    // ── test: Float32Array(28).byteLength === 112 (one DirectLightSlot) ──────────
 
     describe('Float32Array representation of one DirectLightSlot', () => {
-      it('Float32Array(24).byteLength === 96', () => {
-        const buf = new Float32Array(24);
-        expect(buf.byteLength).toBe(96);
+      it('Float32Array(28).byteLength === 112', () => {
+        const buf = new Float32Array(28);
+        expect(buf.byteLength).toBe(112);
       });
     });
 

@@ -5,6 +5,7 @@ import {
   type RenderBundleEncoderDescriptor,
   RhiError,
   type RhiRenderPassEncoder,
+  type TextureFormat,
   type TextureView,
 } from '@forgeax/engine-rhi';
 import type {
@@ -22,6 +23,7 @@ import { RendererContractFailureError } from '../errors/render';
 import type { EnvironmentSource } from '../extract/environment';
 import { renderFeatureViewIdentity } from '../features/view';
 import type { SkylightBindGroupResources } from '../ibl/skylight-bind-group';
+import type { MaterialResource } from '../material-resource';
 import { isCanonicalStandardPbrMaterialShader, materialLayoutSlotKey } from '../pbr-pipeline';
 import { standardTopologyBindGroupReady } from '../pipeline-spec';
 import type { RenderResourceScope } from '../publication/resource-scope';
@@ -32,10 +34,11 @@ import type {
   RenderPipelineGpuDrivenFilter,
   RenderPipelineGpuDrivenProjection,
 } from '../render-pipeline';
-import type { DispatchList, MaterialSnapshot } from '../render-system-extract';
+import type { DispatchList, MaterialSnapshot, RenderableSnapshot } from '../render-system-extract';
 import { markPipelinePreparationPending } from '../render-system-presentation';
 import type { FrameList } from '../scene/frame-list';
-import { materialPasses } from '../scene/material-dispatch';
+import { type MaterialFrame, materialPasses } from '../scene/material-dispatch';
+import type { SsrSceneInputWithheld } from '../ssr/errors';
 import {
   COLOR_PASS_SELECTOR,
   DEFERRED_PASS_SELECTOR,
@@ -53,24 +56,27 @@ import { type WaterMaterialFrameBindings, waterMaterialDrawBinding } from '../wa
 import { recordContext } from '../world/view-record-context';
 import { FirstEntryMap } from './first-entry-map';
 import { materialSlotsByClass } from './fold-buckets';
-import type { DrawRows, ValidatedRenderable } from './frame-snapshot';
-import { getOpaqueResourceIdentity } from './frame-snapshot';
+import { getOpaqueResourceIdentity, type ValidatedRenderable } from './frame-snapshot';
 import {
   type GeometryPipelinePreparationContext,
   geometryPipelineRequestContext,
   prepareGeometryPipelineRequests,
 } from './geometry-pipeline-requests';
 import type { GraphBindingViews } from './graph-binding-views';
+import { unwrapRhi } from './helpers';
 import { IblBindingObservation } from './ibl-binding-observation';
-import { recordGeometryDraws, recordIblPipelineBinding } from './main-pass-geometry';
 import {
-  buildPerSubmeshMaterialBg as buildPerSubmeshMaterialBgImpl,
+  recordGeometryDraws,
+  recordIblPipelineBinding,
+  requestVisibleMeshPipelines,
+} from './main-pass-geometry';
+import {
+  buildPerSubmeshMaterialBg,
   type MainPassMaterialBinding,
   type MainPassMaterialBindingResolver,
+  type MaterialBindingAddress,
   type PerSubmeshMaterialBgDeps,
   prepareMaterialSkylight,
-  type RasterMaterialAddress,
-  resolveMaterialReflection,
 } from './main-pass-material';
 import { recordSpritePass } from './main-pass-sprite-draws';
 import type {
@@ -92,8 +98,12 @@ import type {
   WaterMaterialRecordCacheCandidate,
 } from './render-context';
 import { MATERIAL_UNIFORM_BYTES } from './render-context';
-import { buildMatchedMaterialHandlesByRenderable, filterDispatchBySelector } from './shadow-pass';
-import { SingleMaterialHandleSet } from './single-material-handle-set';
+import {
+  buildMatchedMaterialHandlesByRenderable,
+  filterDispatchBySelector,
+  includeMaterialHandle,
+  type SingleMaterialHandleSet,
+} from './shadow-pass';
 import { selectForwardFragmentEntry } from './standard-opaque-entry';
 
 export type MainPassOptions = {
@@ -128,7 +138,7 @@ export type MainPassOptions = {
     readonly resources: GraphResourceResolver;
     readonly targets: ReadonlyMap<
       string,
-      Readonly<{ view: GraphTextureView; format: import('@forgeax/engine-rhi').TextureFormat }>
+      Readonly<{ view: GraphTextureView; format: TextureFormat }>
     >;
   };
   /** Surface shader fragment entry selected by the typed pass owner. */
@@ -321,6 +331,44 @@ export function prepareMainPassPipelines(
   );
 }
 
+function geometryPipelineOptions(
+  c: Pick<_InternalRenderPipelineContext, 'tonemapActive' | 'viewBindGroupDynamicOffset'>,
+  options: Pick<
+    MainPassOptions,
+    | 'passKind'
+    | 'recordMode'
+    | 'coverageOnly'
+    | 'transparentDepthWrite'
+    | 'seededDepth'
+    | 'opaqueDepthPrimed'
+    | 'fragmentEntryPoint'
+  >,
+  sampleCount: number,
+  colorFormats: readonly GPUTextureFormat[],
+  includeSurfaceAndOit: boolean,
+) {
+  const mode = options.recordMode;
+  const surfacePass = includeSurfaceAndOit ? surfacePassForRecordMode(mode) : undefined;
+  return {
+    passKind: options.passKind ?? 'forward',
+    sampleCount,
+    colorFormats,
+    coverageOnly: options.coverageOnly ?? false,
+    tonemapActive: c.tonemapActive,
+    msaaActive: sampleCount === 4,
+    viewBindGroupDynamicOffset: c.viewBindGroupDynamicOffset ?? 0,
+    transparentDepthWrite: options.transparentDepthWrite ?? false,
+    seededDepth: options.seededDepth === true,
+    depthPrepass: mode === 'opaque-depth',
+    opaqueDepthPrimed: options.opaqueDepthPrimed ?? false,
+    ...(surfacePass === undefined ? {} : { surfacePass }),
+    oit: includeSurfaceAndOit ? oitPhaseForRecordMode(mode) : undefined,
+    ...(options.fragmentEntryPoint === undefined
+      ? {}
+      : { fragmentEntryPoint: options.fragmentEntryPoint }),
+  } as const;
+}
+
 export function prepareMainPassPipelineDemand(
   c: GeometryPipelinePreparationContext &
     Pick<_InternalRenderPipelineContext, 'tonemapActive' | 'viewBindGroupDynamicOffset'>,
@@ -333,7 +381,6 @@ export function prepareMainPassPipelineDemand(
   if (!hasMainPassPipelinePreparation(c, selector, options.recordMode, options.excludeSelector))
     return;
   const mode = options.recordMode;
-  const surfacePass = surfacePassForRecordMode(mode);
   const blended = mode === 'transparent' || mode === 'oit-accumulate' || mode === 'oit-residual';
   prepareGeometryPipelineRequests(
     {
@@ -342,24 +389,7 @@ export function prepareMainPassPipelineDemand(
       translucentFog: blended && (c.viewBindGroupDynamicOffset ?? 0) === 0 && c.viewFog !== false,
       splitLdrSprite: blended ? false : c.splitLdrSprite,
     },
-    {
-      passKind: options.passKind ?? 'forward',
-      sampleCount,
-      colorFormats,
-      coverageOnly: options.coverageOnly ?? false,
-      tonemapActive: c.tonemapActive,
-      msaaActive: sampleCount === 4,
-      viewBindGroupDynamicOffset: c.viewBindGroupDynamicOffset ?? 0,
-      transparentDepthWrite: options.transparentDepthWrite ?? false,
-      seededDepth: options.seededDepth === true,
-      depthPrepass: mode === 'opaque-depth',
-      opaqueDepthPrimed: options.opaqueDepthPrimed ?? false,
-      ...(surfacePass === undefined ? {} : { surfacePass }),
-      oit: oitPhaseForRecordMode(mode),
-      ...(options.fragmentEntryPoint === undefined
-        ? {}
-        : { fragmentEntryPoint: options.fragmentEntryPoint }),
-    },
+    geometryPipelineOptions(c, options, sampleCount, colorFormats, true),
     (pass, material) =>
       matchPass(pass.tags, selector) && (mode === undefined || matchesRecordMode(material, mode)),
     (entry, index) =>
@@ -392,24 +422,28 @@ export interface MainPassMaterialSelectionOwner {
   ): MainPassMaterialSelection;
 }
 
-function stockSelectorIndex(selector: PassSelector | undefined): number {
-  if (selector === undefined) return 0;
-  if (selector === FORWARD_PASS_SELECTOR) return 1;
-  if (selector === DEFERRED_PASS_SELECTOR) return 2;
-  if (selector === COLOR_PASS_SELECTOR) return 3;
-  return -1;
-}
+const STOCK_SELECTORS: readonly (PassSelector | undefined)[] = [
+  undefined,
+  FORWARD_PASS_SELECTOR,
+  DEFERRED_PASS_SELECTOR,
+  COLOR_PASS_SELECTOR,
+];
+
+const RECORD_MODE_INDEX: Readonly<Record<string, number>> = {
+  opaque: 1,
+  transmission: 2,
+  transparent: 3,
+  'oit-accumulate': 3,
+  'oit-residual': 3,
+  translucent: 5,
+  'translucent-before-transmission': 5,
+  'opaque-fogged': 6,
+  'opaque-unfogged': 7,
+  'opaque-depth': 8,
+};
 
 function recordModeIndex(mode: MainPassRecordMode): number {
-  if (mode === undefined) return 0;
-  if (mode === 'opaque') return 1;
-  if (mode === 'opaque-depth') return 8;
-  if (mode === 'transmission') return 2;
-  if (mode === 'transparent' || mode === 'oit-accumulate' || mode === 'oit-residual') return 3;
-  if (mode === 'translucent' || mode === 'translucent-before-transmission') return 5;
-  if (mode === 'opaque-fogged') return 6;
-  if (mode === 'opaque-unfogged') return 7;
-  return 4;
+  return mode === undefined ? 0 : (RECORD_MODE_INDEX[mode] ?? 4);
 }
 
 /** Capture finalized facts only after the record owner has ordered its validation rows. */
@@ -450,7 +484,7 @@ export function createMainPassMaterialSelectionOwner(
     excludeIndex >= 0;
   return {
     selectDispatch(c, selector) {
-      const index = stockSelectorIndex(selector);
+      const index = STOCK_SELECTORS.indexOf(selector);
       if (c.dispatch !== dispatch || c.validatedOrdered !== validatedOrdered || index < 0)
         return filterDispatchBySelector(c.dispatch, selector);
       // The Scene Pass producer already selected every entry with this exact
@@ -460,8 +494,8 @@ export function createMainPassMaterialSelectionOwner(
       return selectedDispatch[index];
     },
     resolve(c, selector, mode, excludeSelector) {
-      const selectorIndex = stockSelectorIndex(selector);
-      const excludeIndex = stockSelectorIndex(excludeSelector);
+      const selectorIndex = STOCK_SELECTORS.indexOf(selector);
+      const excludeIndex = STOCK_SELECTORS.indexOf(excludeSelector);
       if (!ownsSelection(c, selectorIndex, excludeIndex))
         return selectMainPassMaterialsUncached(c, selector, mode, excludeSelector);
       const exactPrepared =
@@ -540,26 +574,6 @@ export function matchedMaterialsForRecordMode(
   return filtered;
 }
 
-/** Repeated singleton lanes share a value; a second distinct handle owns its Set. */
-function includeMaterialHandle(
-  handles: Set<number> | SingleMaterialHandleSet | undefined,
-  handle: number,
-  singletons: FirstEntryMap<number, SingleMaterialHandleSet>,
-): Set<number> | SingleMaterialHandleSet {
-  if (handles === undefined) {
-    let singleton = singletons.get(handle);
-    if (singleton === undefined) {
-      singleton = new SingleMaterialHandleSet(handle);
-      singletons.set(handle, singleton);
-    }
-    return singleton;
-  }
-  if (handles instanceof SingleMaterialHandleSet)
-    return handles.has(handle) ? handles : new Set([handles.onlyHandle, handle]);
-  handles.add(handle);
-  return handles;
-}
-
 /** Native Scene Pass rows include all CPU geometry and hidden pipeline preparation. */
 export function hasMainPassCpuWork(c: _InternalRenderPipelineContext): boolean {
   return (
@@ -575,44 +589,6 @@ export function hasMainPassCpuWork(c: _InternalRenderPipelineContext): boolean {
  * its attachments, load ops and resolves. The geometry + optional LDR
  * sprite-split draws share that pass.
  */
-function prepareMainPassGpuBindings(
-  c: _InternalRenderPipelineContext,
-  options: MainPassOptions | undefined,
-  colorFormats: ReturnType<typeof mainPassColorFormats>,
-  selectedGpuMaterialSlots: ReturnType<typeof selectPassGpuMaterialSlots>,
-  resolveMaterialBinding: ReturnType<typeof createMaterialBindGroupResolver>,
-): void {
-  const gpuDrivenStandardPbrFrameResources = c.gpuDrivenStandardPbrFrameResources;
-  if (gpuDrivenStandardPbrFrameResources !== undefined) {
-    // Direct Surface draws retain producer resources, but only indirect
-    // encoding consumes the pass-local material slot projection.
-    if (options?.gpuDriven !== undefined)
-      publishGpuDrivenMaterialSlots(
-        c,
-        gpuDrivenStandardPbrFrameResources,
-        options,
-        colorFormats,
-        selectedGpuMaterialSlots,
-      );
-    publishMaterialBindingPreparer(
-      c,
-      gpuDrivenStandardPbrFrameResources,
-      selectedGpuMaterialSlots,
-      resolveMaterialBinding,
-    );
-  }
-}
-
-function applyPassSkylight(
-  c: _InternalRenderPipelineContext,
-  prepared: MainPassOptions['preparedSkylight'],
-  sky: ReturnType<typeof prepareMaterialSkylight>['skylightResources'],
-): _InternalRenderPipelineContext {
-  if (prepared !== undefined || c.viewBindGroup === null) return c;
-  const viewBindGroup = viewWithSkylight(c.runtime.device, c.viewBindGroup, sky);
-  return viewBindGroup === c.viewBindGroup ? c : { ...c, viewBindGroup };
-}
-
 export function encodeMainPass(
   c: _InternalRenderPipelineContext,
   pass: RhiRenderPassEncoder,
@@ -630,21 +606,28 @@ export function encodeMainPass(
   assertRecordModeBackdrop(recordMode, options?.transmissionBackdropView);
   const clusteredBindGroupMissing = reportClusteredStandardGroupMissing(c, options);
   const meshGroup2 = c.meshBindGroup;
-  // Geometry submission block: setPipeline + 4 bind groups + per-entity
-  // material uploads + drawIndexed.
   let matchedMaterials = selectMainPassMaterials(c, selector, recordMode, options?.excludeSelector);
-  if (options?.selection !== undefined)
-    matchedMaterials = selectEntityMaterials(c, matchedMaterials, options.selection);
-  const passSelector = mainPassSelector(selector, passKind);
+  if (options?.selection !== undefined) {
+    const entities = new Set(options.selection.entities);
+    matchedMaterials = filterMaterialSelection(c, matchedMaterials, (e) =>
+      entities.has(e.source.entityKey),
+    );
+  }
+  const passSelector =
+    selector ?? (passKind === 'deferred' ? DEFERRED_PASS_SELECTOR : FORWARD_PASS_SELECTOR);
   const selectedDispatch =
     validatedOrdered.length === 0 || dispatch.length === 0
       ? undefined
       : selectMainPassDispatch(c, passSelector);
-  const selectedGpuMaterialSlots = selectPassGpuMaterialSlots(c, selector, options);
-  const hasGpuMaterials = selectsGpuMaterials(c, options, selectedGpuMaterialSlots);
-  const hasCpuDraws = selectsCpuDraws(validatedOrdered, matchedMaterials);
-  const hasDrawWork = hasGpuMaterials || hasCpuDraws;
-  // Shared GPU materials are work even when there are no direct draw rows.
+  const selectedGpuMaterialSlots =
+    options?.gpuDriven === undefined
+      ? undefined
+      : selectGpuMaterialSlots(c.materialSlots, selector, recordMode, options.excludeSelector);
+  const hasGpuMaterials =
+    options?.gpuDriven !== undefined && (selectedGpuMaterialSlots?.size ?? c.materialSlotCount) > 0;
+  const hasDrawWork =
+    hasGpuMaterials ||
+    (validatedOrdered.length > 0 && (matchedMaterials === null || matchedMaterials.size > 0));
   if (
     clusteredBindGroupMissing ||
     !(
@@ -654,38 +637,39 @@ export function encodeMainPass(
   )
     return gpuDrivenStandardPbrFrameResources;
 
-  // Per-entity material bind groups assemble inside the draw loops from the
-  // scene-level Skylight resources resolved once here.
-  const { skylightResources, activeViews } =
-    options?.preparedSkylight ?? prepareMaterialSkylight(c);
-  c = applyPassSkylight(c, options?.preparedSkylight, skylightResources);
-  const { viewBindGroup } = c;
-  publishIblBindingInspection(c, skylightResources, activeViews, hasDrawWork);
-  const resolveMaterialBinding = createMaterialBindGroupResolver(c, options, skylightResources);
-  const colorFormats = mainPassColorFormats(c, options);
-  prepareMainPassGpuBindings(
-    c,
-    options,
-    colorFormats,
-    selectedGpuMaterialSlots,
-    resolveMaterialBinding,
-  );
-
-  // GPU-driven batches carry only opaque queues, so they encode before the
-  // CPU list: a later-queue CPU draw (e.g. depthCompare 'always' x-ray) must
-  // land after the opaque geometry it is meant to overdraw.
-  if (hasGpuMaterials && options?.gpuDriven !== undefined)
-    encodeGpuDrivenBatches(c, pass, options, options.gpuDriven, passKind);
-
-  // Native Scene Pass work already fixed its CPU roster. GPU-only work has
-  // just encoded; no CPU geometry/sprite context or loop is consumed below.
-  // Hidden preparation still enters the existing resolver, and raw helper
-  // callers retain their original recording/profile callback observations.
+  const prepareGpuAndEncode = () => {
+    const { skylightResources, activeViews } =
+      options?.preparedSkylight ?? prepareMaterialSkylight(c);
+    if (options?.preparedSkylight === undefined && c.viewBindGroup !== null) {
+      const viewBindGroup = viewWithSkylight(c.runtime.device, c.viewBindGroup, skylightResources);
+      if (viewBindGroup !== c.viewBindGroup) c = { ...c, viewBindGroup };
+    }
+    publishIblBindingInspection(c, skylightResources, activeViews, hasDrawWork);
+    const resolveMaterialBinding = createMaterialBindGroupResolver(c, options, skylightResources);
+    const colorFormats = mainPassColorFormats(c, options);
+    if (gpuDrivenStandardPbrFrameResources !== undefined) {
+      if (options?.gpuDriven !== undefined)
+        publishGpuDrivenMaterialSlots(
+          c,
+          gpuDrivenStandardPbrFrameResources,
+          options,
+          colorFormats,
+          selectedGpuMaterialSlots,
+        );
+      publishMaterialBindingPreparer(
+        c,
+        gpuDrivenStandardPbrFrameResources,
+        selectedGpuMaterialSlots,
+        resolveMaterialBinding,
+      );
+    }
+    if (hasGpuMaterials && options?.gpuDriven !== undefined)
+      encodeGpuDrivenBatches(c, pass, options, options.gpuDriven, passKind);
+    return { resolveMaterialBinding, colorFormats };
+  };
+  const { resolveMaterialBinding, colorFormats } = prepareGpuAndEncode();
   if (!hasMainPassCpuWork(c)) return gpuDrivenStandardPbrFrameResources;
-
-  // A preparation-only lane (hidden transparent PSOs, no validated rows) has
-  // no frame view group and records no draws; binding null with dynamic
-  // offsets is a GPU validation error that fails the whole frame.
+  const { viewBindGroup } = c;
   if (viewBindGroup !== null) pass.setBindGroup(0, viewBindGroup, [viewBindGroupDynamicOffset]);
 
   const waterAdmission = resolveWaterMaterialFrameBindings(c, options, matchedMaterials).admission;
@@ -727,24 +711,56 @@ export function encodeMainPass(
       options?.gpuDrivenFilter,
     );
   };
-  // The late occlusion pass only adds GPU items the HZB revealed; the CPU
-  // lane already drew its complete set in the early pass.
-  if (options?.gpuDriven?.phase !== 'late') recordCpuGeometry(c, passKind, recordGeometry);
-
-  // LDR sprites record into the same graph pass after the geometry draws,
-  // sharing its depth attachment so sprite-vs-mesh occlusion
-  // (depthCompare=less-equal) is preserved.
-  if (passKind === 'forward' && recordMode === undefined)
-    recordSpritePass(
-      c,
-      pass,
-      spriteMembership(selector, options, matchedMaterials, selectedDispatch),
-      c.materialSlotIndices,
-      c.msaaActive ? 4 : 1,
-      resolveMaterialBinding,
-      selectedDispatch,
-    );
+  const encodeCpuDraws = () => {
+    if (options?.gpuDriven?.phase !== 'late') {
+      if (c.profilePhase === undefined) recordGeometry();
+      else
+        c.profilePhase(
+          `record/graph-execute/${passKind === 'deferred' ? 'g-buffer' : 'forward'}/geometry-loop` as RenderRecordPhase,
+          recordGeometry,
+        );
+    }
+    if (passKind === 'forward' && recordMode === undefined)
+      recordSpritePass(
+        c,
+        pass,
+        spriteMembership(selector, options, matchedMaterials, selectedDispatch),
+        c.materialSlotIndices,
+        c.msaaActive ? 4 : 1,
+        resolveMaterialBinding,
+        selectedDispatch,
+      );
+  };
+  encodeCpuDraws();
   return gpuDrivenStandardPbrFrameResources;
+}
+
+/** Start the stock opaque raster requests while capture or shadows prepare their own programs. */
+export function requestVisibleForwardPipelines(
+  c: _InternalRenderPipelineContext,
+  selector: PassSelector | undefined,
+  options: Pick<
+    MainPassOptions,
+    | 'recordMode'
+    | 'excludeSelector'
+    | 'seededDepth'
+    | 'opaqueDepthPrimed'
+    | 'coverageOnly'
+    | 'fragmentEntryPoint'
+  > & {
+    readonly formats: readonly GPUTextureFormat[];
+    readonly sampleCount: number;
+  },
+): void {
+  if (c.validatedOrdered.length === 0 || c.gpuDrivenSelection !== undefined) return;
+  requestVisibleMeshPipelines(
+    c,
+    selectMainPassMaterials(c, selector, options.recordMode, options.excludeSelector),
+    c.dispatch.length === 0
+      ? undefined
+      : selectMainPassDispatch(c, selector ?? FORWARD_PASS_SELECTOR),
+    geometryPipelineOptions(c, options, options.sampleCount, options.formats, false),
+  );
 }
 
 /** Backdrop-consuming record modes sample the graph-paired color view. */
@@ -762,11 +778,10 @@ function assertRecordModeBackdrop(
       recordMode !== 'water-shadow' &&
       recordMode !== 'water-velocity')
   )
-    throw new RhiError({
-      code: 'webgpu-runtime-error',
-      expected: 'transmissionBackdropView != null for a backdrop-consuming record mode',
-      hint: 'the typed Standard backdrop pass must resolve its graph-paired color view',
-    });
+    throw RhiError.runtimeFailure(
+      'transmissionBackdropView != null for a backdrop-consuming record mode',
+      'the typed Standard backdrop pass must resolve its graph-paired color view',
+    );
 }
 
 /**
@@ -786,55 +801,27 @@ function reportClusteredStandardGroupMissing(
   if (!consumesGroup2 || standardTopologyBindGroupReady(c.standardLighting, c.clusterViewReady))
     return false;
   c.runtime.errorRegistry.fire(
-    new RhiError({
-      code: 'webgpu-runtime-error',
-      expected: 'clustered Standard frame has current View Cluster resources',
-      hint: 'repair the clustered buffer/layout admission before retrying the frame; direct URP fallback is unsafe',
-    }),
+    RhiError.runtimeFailure(
+      'clustered Standard frame has current View Cluster resources',
+      'repair the clustered buffer/layout admission before retrying the frame; direct URP fallback is unsafe',
+    ),
   );
   return true;
 }
 
-/** GPU membership of an indirect pass; absent when the pass has no GPU-driven lane. */
-function selectPassGpuMaterialSlots(
+function filterMaterialSelection(
   c: _InternalRenderPipelineContext,
-  selector: PassSelector | undefined,
-  options: MainPassOptions | undefined,
-): ReadonlySet<number> | undefined {
-  if (options?.gpuDriven === undefined) return undefined;
-  return selectGpuMaterialSlots(
-    c.materialSlots,
-    selector,
-    options.recordMode,
-    options.excludeSelector,
-  );
-}
-
-function selectsGpuMaterials(
-  c: _InternalRenderPipelineContext,
-  options: MainPassOptions | undefined,
-  selectedGpuMaterialSlots: ReadonlySet<number> | undefined,
-): boolean {
-  return (
-    options?.gpuDriven !== undefined && (selectedGpuMaterialSlots?.size ?? c.materialSlotCount) > 0
-  );
-}
-
-/** Restrict material membership to the explicitly selected entities of one World. */
-function selectEntityMaterials(
-  c: _InternalRenderPipelineContext,
-  matchedMaterials: MainPassMaterialSelection,
-  selection: NonNullable<MainPassOptions['selection']>,
+  selected: MainPassMaterialSelection,
+  keep: (entry: ValidatedRenderable) => boolean,
 ): Map<number, MaterialHandles> {
-  const entities = new Set(selection.entities);
-  const selected = new Map<number, MaterialHandles>();
-  let nextIndex = 0;
+  const result = new Map<number, MaterialHandles>();
+  let row = 0;
   for (const entry of c.validatedOrdered) {
-    const index = nextIndex++;
-    if (!entities.has(entry.source.entityKey)) continue;
-    const handles = matchedMaterials?.get(entry.renderableIndex);
-    if (matchedMaterials !== null && handles === undefined) continue;
-    selected.set(
+    const index = row++;
+    if (!keep(entry)) continue;
+    const handles = selected?.get(entry.renderableIndex);
+    if (selected !== null && handles === undefined) continue;
+    result.set(
       entry.renderableIndex,
       handles ??
         new Set(
@@ -844,19 +831,7 @@ function selectEntityMaterials(
         ),
     );
   }
-  return selected;
-}
-
-/** The stock pass selector of a pass kind, unless the graph lane names its own. */
-function mainPassSelector(selector: PassSelector | undefined, passKind: PassKind): PassSelector {
-  return selector ?? (passKind === 'deferred' ? DEFERRED_PASS_SELECTOR : FORWARD_PASS_SELECTOR);
-}
-
-function selectsCpuDraws(
-  validatedOrdered: DrawRows,
-  matchedMaterials: MainPassMaterialSelection,
-): boolean {
-  return validatedOrdered.length > 0 && (matchedMaterials === null || matchedMaterials.size > 0);
+  return result;
 }
 
 /** Pass-owned attachment formats; the default is the graph's scene color target. */
@@ -873,6 +848,65 @@ function mainPassColorFormats(
   );
 }
 
+function staleWaterGeneration(expected: string, actual: string): GpuDrivenPreparationError {
+  return new GpuDrivenPreparationError('stale-generation', {
+    reason: 'generation-stale',
+    owner: 'generation',
+    expected,
+    actual,
+    recovery: 'rebuild-generation',
+  });
+}
+
+type WaterOwnerSnapshot = NonNullable<RenderableSnapshot['waterOwner']>;
+
+function ownerBodyKey(owner: WaterOwnerSnapshot): string {
+  return waterBodyOwnerKey(owner.worldIdentity, owner.guid, owner.generation, owner.zoneGeneration);
+}
+
+function resolveValidatedWaterDrawBinding(
+  bindings: ReadonlyMap<string, WaterMaterialFrameBindings>,
+  bodyKey: string,
+  owner: WaterOwnerSnapshot,
+  drawKey: string | undefined,
+  expected: Readonly<{ viewIdentity: string; deviceGeneration: number; frameGeneration: number }>,
+  missingExpected?: string,
+) {
+  const resolved = waterMaterialDrawBinding(
+    bindings,
+    bodyKey,
+    { ...expected, zoneGeneration: owner.zoneGeneration, bodyGeneration: owner.generation },
+    drawKey,
+  );
+  if (!resolved.ok) {
+    if (resolved.error.code === 'water-material-binding-missing')
+      throw new GpuDrivenPreparationError('resource-not-ready', {
+        reason: 'material-resource-missing',
+        owner: 'material',
+        expected: missingExpected ?? resolved.error.expected,
+        ...(missingExpected === undefined
+          ? { actual: JSON.stringify(resolved.error.detail) ?? 'unknown' }
+          : {}),
+        recovery: 'retry-same-draw',
+      });
+    throw staleWaterGeneration(
+      resolved.error.expected,
+      JSON.stringify(resolved.error.detail) ?? 'unknown',
+    );
+  }
+  const actualFormat = resolved.value.frameBindings.bodyTargetFormats.get(bodyKey);
+  if (
+    actualFormat !== undefined &&
+    owner.targetFormat !== undefined &&
+    actualFormat !== owner.targetFormat
+  )
+    throw staleWaterGeneration(
+      `WaterInfo target format ${owner.targetFormat} for ${bodyKey}`,
+      actualFormat ?? 'missing',
+    );
+  return resolved.value;
+}
+
 /**
  * Blended writers of the display view fog themselves at their own depth;
  * auxiliary captures keep their own unfogged slot.
@@ -884,58 +918,23 @@ function mainPassRecordContext(
 ): _InternalRenderPipelineContext {
   const resolveWaterMaterialDrawBinding = !waterAdmission.hasWaterMeshDraws
     ? c.resolveWaterMaterialDrawBinding
-    : (source: import('../render-system-extract').RenderableSnapshot) => {
+    : (source: RenderableSnapshot) => {
         const owner = source.waterOwner;
         const waterBindings = waterAdmission.bindings;
         if (owner === undefined || waterBindings === undefined) return undefined;
-        const bodyKey = waterBodyOwnerKey(
-          owner.worldIdentity,
-          owner.guid,
-          owner.generation,
-          owner.zoneGeneration,
-        );
-        const resolved = waterMaterialDrawBinding(
+        const bodyKey = ownerBodyKey(owner);
+        return resolveValidatedWaterDrawBinding(
           waterBindings,
           bodyKey,
+          owner,
+          owner.drawKey ?? source.waterMeshTiles?.drawKey,
           {
             viewIdentity: renderFeatureViewIdentity(c.camera),
-            zoneGeneration: owner.zoneGeneration,
             deviceGeneration: c.runtime.deviceGeneration ?? 0,
             frameGeneration: waterAdmission.frameGeneration,
-            bodyGeneration: owner.generation,
           },
-          owner.drawKey ?? source.waterMeshTiles?.drawKey,
+          `submitted generation-qualified WaterInfo/wave closure for ${bodyKey}`,
         );
-        if (!resolved.ok) {
-          if (resolved.error.code === 'water-material-binding-missing')
-            throw new GpuDrivenPreparationError('resource-not-ready', {
-              reason: 'material-resource-missing',
-              owner: 'material',
-              expected: `submitted generation-qualified WaterInfo/wave closure for ${bodyKey}`,
-              recovery: 'retry-same-draw',
-            });
-          throw new GpuDrivenPreparationError('stale-generation', {
-            reason: 'generation-stale',
-            owner: 'generation',
-            expected: resolved.error.expected,
-            actual: JSON.stringify(resolved.error.detail) ?? 'unknown',
-            recovery: 'rebuild-generation',
-          });
-        }
-        const actualFormat = resolved.value.frameBindings.bodyTargetFormats.get(bodyKey);
-        if (
-          actualFormat !== undefined &&
-          owner.targetFormat !== undefined &&
-          actualFormat !== owner.targetFormat
-        )
-          throw new GpuDrivenPreparationError('stale-generation', {
-            reason: 'generation-stale',
-            owner: 'generation',
-            expected: `WaterInfo target format ${owner.targetFormat} for ${bodyKey}`,
-            actual: actualFormat ?? 'missing',
-            recovery: 'rebuild-generation',
-          });
-        return resolved.value;
       };
   if (
     recordMode === undefined &&
@@ -958,12 +957,7 @@ function mainPassRecordContext(
     resolveWaterMaterialDrawBinding === c.resolveWaterMaterialDrawBinding
   )
     return c;
-  return {
-    ...c,
-    resolveWaterMaterialDrawBinding,
-    translucentFog,
-    splitLdrSprite,
-  };
+  return { ...c, resolveWaterMaterialDrawBinding, translucentFog, splitLdrSprite };
 }
 
 /** Shadow and color share one WaterInfo publication and resource admission. */
@@ -1091,75 +1085,34 @@ export function admitWaterMeshDraws(
       excluded.add(draw.renderableIndex);
       continue;
     }
-    const bodyKey = waterBodyOwnerKey(
-      draw.owner.worldIdentity,
-      draw.owner.guid,
-      draw.owner.generation,
-      draw.owner.zoneGeneration,
-    );
-    let published = waterBodyPublicationPresent(bindings, bodyKey, draw.tiles !== undefined);
+    const bodyKey = ownerBodyKey(draw.owner);
     const tiles = draw.tiles;
-    if (published && tiles?.transitionTargets !== undefined) {
-      for (const target of tiles.transitionTargets) {
-        const transitionKey = waterBodyOwnerKey(
-          tiles.worldIdentity,
-          target.bodyGuid,
-          target.bodyGeneration,
-          draw.owner.zoneGeneration,
-        );
-        if (!waterBodyPublicationPresent(bindings, transitionKey, true)) {
-          published = false;
-          break;
-        }
-      }
-    }
+    const published =
+      waterBodyPublicationPresent(bindings, bodyKey, tiles !== undefined) &&
+      (tiles?.transitionTargets?.every((t) =>
+        waterBodyPublicationPresent(
+          bindings,
+          waterBodyOwnerKey(
+            tiles.worldIdentity,
+            t.bodyGuid,
+            t.bodyGeneration,
+            draw.owner.zoneGeneration,
+          ),
+          true,
+        ),
+      ) ??
+        true);
     if (!published) {
       excluded.add(draw.renderableIndex);
       continue;
     }
-    const resolved = waterMaterialDrawBinding(
+    resolveValidatedWaterDrawBinding(
       bindings,
       bodyKey,
-      {
-        viewIdentity: expected.viewIdentity,
-        zoneGeneration: draw.owner.zoneGeneration,
-        deviceGeneration: expected.deviceGeneration,
-        frameGeneration: expected.frameGeneration,
-        bodyGeneration: draw.owner.generation,
-      },
-      draw.owner.drawKey ?? draw.tiles?.drawKey,
+      draw.owner,
+      draw.owner.drawKey ?? tiles?.drawKey,
+      expected,
     );
-    if (!resolved.ok) {
-      if (resolved.error.code === 'water-material-binding-missing') {
-        throw new GpuDrivenPreparationError('resource-not-ready', {
-          reason: 'material-resource-missing',
-          owner: 'material',
-          expected: resolved.error.expected,
-          actual: JSON.stringify(resolved.error.detail) ?? 'unknown',
-          recovery: 'retry-same-draw',
-        });
-      }
-      throw new GpuDrivenPreparationError('stale-generation', {
-        reason: 'generation-stale',
-        owner: 'generation',
-        expected: resolved.error.expected,
-        actual: JSON.stringify(resolved.error.detail) ?? 'unknown',
-        recovery: 'rebuild-generation',
-      });
-    }
-    const actualFormat = resolved.value.frameBindings.bodyTargetFormats.get(bodyKey);
-    if (
-      actualFormat !== undefined &&
-      draw.owner.targetFormat !== undefined &&
-      actualFormat !== draw.owner.targetFormat
-    )
-      throw new GpuDrivenPreparationError('stale-generation', {
-        reason: 'generation-stale',
-        owner: 'generation',
-        expected: `WaterInfo target format ${draw.owner.targetFormat} for ${bodyKey}`,
-        actual: actualFormat ?? 'missing',
-        recovery: 'rebuild-generation',
-      });
   }
   return excluded;
 }
@@ -1183,38 +1136,24 @@ function waterBodyPublicationPresent(
 function assertCurrentWaterMeshDraw(draw: WaterMaterialAdmissionDraw, viewIdentity: string): void {
   const { owner, tiles } = draw;
   if (owner.viewIdentity !== undefined && owner.viewIdentity !== viewIdentity)
-    throw new GpuDrivenPreparationError('stale-generation', {
-      reason: 'generation-stale',
-      owner: 'generation',
-      expected: `WaterMesh owner view ${viewIdentity}`,
-      actual: owner.viewIdentity,
-      recovery: 'rebuild-generation',
-    });
+    throw staleWaterGeneration(`WaterMesh owner view ${viewIdentity}`, owner.viewIdentity);
   if (tiles === undefined) return;
-  const ownerBodyKey = waterBodyOwnerKey(
-    owner.worldIdentity,
-    owner.guid,
-    owner.generation,
-    owner.zoneGeneration,
-  );
-  const tilesBodyKey = waterBodyOwnerKey(
+  const ownerKey = ownerBodyKey(owner);
+  const tilesKey = waterBodyOwnerKey(
     tiles.worldIdentity,
     tiles.bodyGuid,
     tiles.bodyGeneration,
     tiles.zoneGeneration,
   );
   if (
-    ownerBodyKey !== tilesBodyKey ||
+    ownerKey !== tilesKey ||
     tiles.viewIdentity !== owner.viewIdentity ||
     (owner.drawKey !== undefined && owner.drawKey !== tiles.drawKey)
   )
-    throw new GpuDrivenPreparationError('stale-generation', {
-      reason: 'generation-stale',
-      owner: 'generation',
-      expected: `WaterMesh tile closure matching owner ${ownerBodyKey}/${owner.drawKey ?? tiles.drawKey}`,
-      actual: `${tilesBodyKey}/${tiles.drawKey}@${tiles.viewIdentity}`,
-      recovery: 'rebuild-generation',
-    });
+    throw staleWaterGeneration(
+      `WaterMesh tile closure matching owner ${ownerKey}/${owner.drawKey ?? tiles.drawKey}`,
+      `${tilesKey}/${tiles.drawKey}@${tiles.viewIdentity}`,
+    );
 }
 
 export function excludeWaterMeshRowsFromMaterialSelection(
@@ -1222,25 +1161,13 @@ export function excludeWaterMeshRowsFromMaterialSelection(
   selected: MainPassMaterialSelection,
   excludedRenderableIndices: ReadonlySet<number>,
 ): MainPassMaterialSelection {
-  if (excludedRenderableIndices.size === 0) return selected;
-  const admitted = new Map<number, MaterialHandles>();
-  let row = 0;
-  for (const entry of c.validatedOrdered) {
-    const currentRow = row++;
-    if (excludedRenderableIndices.has(entry.renderableIndex)) continue;
-    const selectedHandles = selected?.get(entry.renderableIndex);
-    if (selected !== null && selectedHandles === undefined) continue;
-    admitted.set(
-      entry.renderableIndex,
-      selectedHandles ??
-        new Set(
-          (c.materialSlotIndices.at(currentRow) ?? []).map(
-            (slot) => c.materialSlots[slot]?.materialHandle ?? 0,
-          ),
-        ),
-    );
-  }
-  return admitted;
+  return excludedRenderableIndices.size === 0
+    ? selected
+    : filterMaterialSelection(
+        c,
+        selected,
+        (e) => !excludedRenderableIndices.has(e.renderableIndex),
+      );
 }
 
 /** @internal */
@@ -1362,13 +1289,12 @@ function resolveWaterMaterialFrameBindings(
   } as const;
   const waterFrame = options?.waterFrame;
   const waterInfoTextureViews = new Map<string, TextureView>();
-  if (waterFrame !== undefined) {
-    for (const [targetName, target] of waterFrame.targets) {
-      const view = waterFrame.resources.textureView(target.view);
-      if (!view.ok) throw view.error;
-      waterInfoTextureViews.set(targetName, view.value);
-    }
-  }
+  if (waterFrame !== undefined)
+    for (const [targetName, target] of waterFrame.targets)
+      waterInfoTextureViews.set(
+        targetName,
+        unwrapRhi(waterFrame.resources.textureView(target.view)),
+      );
   const viewOriginM =
     cache?.viewOrigin ??
     ([c.camera.position[0] ?? 0, c.camera.position[1] ?? 0, c.camera.position[2] ?? 0] as const);
@@ -1460,25 +1386,11 @@ function surfacePassForRecordMode(
 function oitPhaseForRecordMode(
   mode: MaterialRecordMode | undefined,
 ): 'accumulate' | 'residual' | undefined {
-  if (mode === 'oit-accumulate') return 'accumulate';
-  return mode === 'oit-residual' ? 'residual' : undefined;
-}
-
-/** Record the CPU geometry loop, inside its profile phase when one is attached. */
-function recordCpuGeometry(
-  c: _InternalRenderPipelineContext,
-  passKind: PassKind,
-  recordGeometry: () => void,
-): void {
-  if (c.profilePhase === undefined) {
-    recordGeometry();
-    return;
-  }
-  const passName = passKind === 'deferred' ? 'g-buffer' : 'forward';
-  c.profilePhase(
-    `record/graph-execute/${passName}/geometry-loop` as RenderRecordPhase,
-    recordGeometry,
-  );
+  return mode === 'oit-accumulate'
+    ? 'accumulate'
+    : mode === 'oit-residual'
+      ? 'residual'
+      : undefined;
 }
 
 /**
@@ -1584,20 +1496,13 @@ function createMaterialBindGroupResolver(
     material: MaterialSnapshot,
     entityKey: number | undefined,
     materialWorld: RenderResourceScope = world,
-    address: RasterMaterialAddress,
+    address: MaterialBindingAddress,
     materialShaderId: string | undefined = material.materialShaderId,
     standardMaterialLayoutIndex = 0,
     selectedLayout,
   ) => {
     const resourceClass = materialBindings[materialSlot]?.resourceClass;
-    const reflection = resolveMaterialReflection(
-      deps,
-      material,
-      materialWorld,
-      entityKey,
-      resourceClass,
-    );
-    const group = buildPerSubmeshMaterialBgImpl(
+    return buildPerSubmeshMaterialBg(
       deps,
       material,
       entityKey,
@@ -1606,12 +1511,10 @@ function createMaterialBindGroupResolver(
       materialSlot,
       resourceClass,
       standardMaterialLayoutIndex,
-      reflection ?? null,
+      undefined,
       address,
       selectedLayout,
     );
-    address.reflection = reflection?.resources ?? skylightResources;
-    return group;
   };
 }
 
@@ -1662,10 +1565,9 @@ export function createPerSubmeshMaterialBgDeps(
     resolveFeatureTextureSource: (name) => {
       const graphFrame = options?.waterFrame;
       const target = graphFrame?.targets.get(name);
-      if (target === undefined || graphFrame === undefined) return undefined;
-      const resolved = graphFrame.resources.textureView(target.view);
-      if (!resolved.ok) throw resolved.error;
-      return resolved.value;
+      return target === undefined || graphFrame === undefined
+        ? undefined
+        : unwrapRhi(graphFrame.resources.textureView(target.view));
     },
     resolveReflectionProbeResources: (_materialWorld, entityKey, resourceClass) => {
       const reflectionProbes = c.reflectionProbes;
@@ -1748,30 +1650,27 @@ function sameEnvironmentBindingSource(
 }
 
 /** The optional backdrop and medium views a pass consumes, omitting absent ones. */
-function surfaceMediumViews(
-  options: MainPassOptions | undefined,
-): Pick<
-  PerSubmeshMaterialBgDeps,
-  | 'transmissionBackdropView'
-  | 'surfaceRawDepthView'
-  | 'surfaceNearestLayerView'
-  | 'surfaceNearestDepthView'
-  | 'surfaceFoamSimulationView'
-  | 'surfaceFluidSimulation'
-> {
-  const transmissionBackdropView = options?.transmissionBackdropView;
-  const surfaceRawDepthView = options?.surfaceRawDepthView;
-  const surfaceNearestLayerView = options?.surfaceNearestLayerView;
-  const surfaceNearestDepthView = options?.surfaceNearestDepthView;
-  const surfaceFoamSimulationView = options?.surfaceFoamSimulationView;
-  const surfaceFluidSimulation = options?.surfaceFluidSimulation;
+function surfaceMediumViews(options: MainPassOptions | undefined) {
+  if (options === undefined) return {};
   return {
-    ...(transmissionBackdropView === undefined ? {} : { transmissionBackdropView }),
-    ...(surfaceRawDepthView === undefined ? {} : { surfaceRawDepthView }),
-    ...(surfaceNearestLayerView === undefined ? {} : { surfaceNearestLayerView }),
-    ...(surfaceNearestDepthView === undefined ? {} : { surfaceNearestDepthView }),
-    ...(surfaceFoamSimulationView === undefined ? {} : { surfaceFoamSimulationView }),
-    ...(surfaceFluidSimulation === undefined ? {} : { surfaceFluidSimulation }),
+    ...(options.transmissionBackdropView === undefined
+      ? {}
+      : { transmissionBackdropView: options.transmissionBackdropView }),
+    ...(options.surfaceRawDepthView === undefined
+      ? {}
+      : { surfaceRawDepthView: options.surfaceRawDepthView }),
+    ...(options.surfaceNearestLayerView === undefined
+      ? {}
+      : { surfaceNearestLayerView: options.surfaceNearestLayerView }),
+    ...(options.surfaceNearestDepthView === undefined
+      ? {}
+      : { surfaceNearestDepthView: options.surfaceNearestDepthView }),
+    ...(options.surfaceFoamSimulationView === undefined
+      ? {}
+      : { surfaceFoamSimulationView: options.surfaceFoamSimulationView }),
+    ...(options.surfaceFluidSimulation === undefined
+      ? {}
+      : { surfaceFluidSimulation: options.surfaceFluidSimulation }),
   };
 }
 
@@ -1805,7 +1704,11 @@ export function publishMaterialBindingPreparer(
 ): void {
   const { world, materialSlots, materialBindings } = c;
   // Only consumers retaining indirect material selections need independently owned results.
-  const address: RasterMaterialAddress = { byteOffset: 0, dynamicOffsetCount: 1 };
+  const address: MaterialBindingAddress = {
+    byteOffset: 0,
+    dynamicOffsetCount: 1,
+    reflection: undefined,
+  };
   let preparedBindings: Map<number, MainPassMaterialBinding> | undefined;
   resources.prepareMaterialBinding = (slot, standardMaterialLayoutIndex, program) => {
     const material = materialSlots[slot];
@@ -1874,18 +1777,16 @@ function encodeGpuDrivenBatches(
   passKind: PassKind,
 ): void {
   if (c.viewBindGroup === null) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'main-pass Standard PBR view bind group for GPU-driven encode',
-      hint: 'publish the current frame view/light/shadow bind group before GPU raster',
-    });
+    throw RhiError.unavailable(
+      'main-pass Standard PBR view bind group for GPU-driven encode',
+      'publish the current frame view/light/shadow bind group before GPU raster',
+    );
   }
   if (c.gpuDrivenStandardPbrFrameResources === undefined) {
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected: 'complete main-pass Standard PBR material bind-group receipt',
-      hint: 'finish frame material producer assembly before GPU-driven encode',
-    });
+    throw RhiError.unavailable(
+      'complete main-pass Standard PBR material bind-group receipt',
+      'finish frame material producer assembly before GPU-driven encode',
+    );
   }
   gpuDriven.projection.encode(
     c.viewBindGroup,
@@ -1947,35 +1848,130 @@ function selectMainPassMaterialsUncached(
 
 /** Qualify the same receiver selection used by the mandatory geometry pass.
  * This is a selection-domain check, not a replacement for cooked output ABI validation. */
-export function hasSsrSceneInputs(
+/**
+ * A forward SSR receiver is a material authored on the Standard surface. A material cooked
+ * in a game Pack has a content-addressed program id, so the authored surface model decides,
+ * not the id; the id is consulted only for snapshots that carry no model. Only the canonical
+ * Standard program also writes the separate trace's fallback attachments, so a cooked
+ * receiver admits the inline trace alone.
+ */
+function standardSsrReceiver(
+  material: Pick<MaterialSnapshot, 'surfaceModel' | 'materialShaderId'>,
+): boolean {
+  return (
+    material.surfaceModel === 'standard' ||
+    (material.surfaceModel === undefined &&
+      isCanonicalStandardPbrMaterialShader(material.materialShaderId))
+  );
+}
+
+/**
+ * What a view's renderables offer SSR. `available`: the admitted trace has a
+ * receiver and every input it reads. `fallbackWriters`: every Forward writer can
+ * also write the reflection fallback attachment, so the pass may carry it.
+ */
+export interface SsrSceneInputs {
+  readonly available: boolean;
+  readonly fallbackWriters: boolean;
+  readonly withheld?: SsrSceneInputWithheld;
+}
+
+const SSR_SCENE_INPUTS_COMPLETE: SsrSceneInputs = { available: true, fallbackWriters: true };
+
+function withheldSceneInputs(
+  reason: SsrSceneInputWithheld['reason'],
+  renderableIndex?: number,
+  source?: Pick<import('../render-system-extract').RenderableSnapshot, 'entityKey'>,
+  material?: Pick<MaterialSnapshot, 'surfaceModel' | 'materialShaderId'>,
+): SsrSceneInputs {
+  return {
+    available: false,
+    fallbackWriters: false,
+    withheld: {
+      reason,
+      ...(renderableIndex === undefined ? {} : { renderableIndex }),
+      ...(source?.entityKey === undefined ? {} : { entityKey: source.entityKey }),
+      ...(material?.materialShaderId === undefined
+        ? {}
+        : { materialShader: material.materialShaderId }),
+      ...(material?.surfaceModel === undefined ? {} : { surfaceModel: material.surfaceModel }),
+    },
+  };
+}
+
+/**
+ * The Forward route of `ssrSceneInputs`. The separate trace is settled by its first
+ * incomplete writer; the inline trace by its first receiver once a writer has ruled the
+ * fallback attachment out. A single-layer medium traces the same pyramid in its own pass.
+ */
+function forwardSsrSceneInputs(
+  renderables: FrameList<import('../render-system-extract').RenderableSnapshot>,
+  read: (resource: import('../material-resource').MaterialResource) => MaterialSnapshot,
+  forwardInline: boolean,
+): SsrSceneInputs {
+  let withheld: SsrSceneInputs | undefined;
+  let receiver = false;
+  let index = 0;
+  for (const source of renderables) {
+    for (const resource of source.materials.length === 0 ? [source.material] : source.materials) {
+      const material = read(resource);
+      const receives =
+        standardSsrReceiver(material) || material.surfaceModel === 'single-layer-medium';
+      receiver ||= receives;
+      // The separate trace reads the fallback attachments the canonical Standard
+      // program writes; a Pack-cooked Standard program has no such outputs.
+      if (!isCanonicalStandardPbrMaterialShader(material.materialShaderId))
+        withheld ??= withheldSceneInputs(
+          'writer-without-reflection-outputs',
+          index,
+          source,
+          material,
+        );
+    }
+    if (withheld !== undefined && (!forwardInline || receiver)) break;
+    index++;
+  }
+  if (withheld === undefined) return SSR_SCENE_INPUTS_COMPLETE;
+  if (!forwardInline) return withheld;
+  return receiver
+    ? { available: true, fallbackWriters: false }
+    : withheldSceneInputs('no-receiver');
+}
+
+/**
+ * Qualify a view's renderables as SSR scene inputs.
+ *
+ * Deferred traces the G-buffer: it needs one opaque G-buffer receiver and no selected
+ * opaque writer outside the G-buffer. Forward has two routes. The separate trace reads
+ * reflection attachments that every Forward writer must fill, so every material must be
+ * a Standard receiver. The inline trace (`forwardInline`) runs inside each receiver's own
+ * shader over the opaque depth pyramid and the accepted scene colour: terrain and custom
+ * materials only contribute depth and colour, so one Standard or single-layer medium
+ * receiver is enough.
+ */
+export function ssrSceneInputs(
   c: {
-    readonly renderables: FrameList<import('../render-system-extract').RenderableSnapshot>;
-    readonly dispatch: import('../render-system-extract').DispatchList;
-    readonly materialFrame: import('../scene/material-dispatch').MaterialFrame;
+    readonly renderables: FrameList<RenderableSnapshot>;
+    readonly dispatch: DispatchList;
+    readonly materialFrame: MaterialFrame;
   },
   renderPath: 'forward' | 'deferred',
-  pairedMsaaSurface = false,
-): boolean {
-  const read = (resource: import('../material-resource').MaterialResource) => {
+  options: { readonly pairedMsaaSurface?: boolean; readonly forwardInline?: boolean } = {},
+): SsrSceneInputs {
+  const read = (resource: MaterialResource) => {
     const material = c.materialFrame?.get(resource)?.snapshot;
     if (material === undefined)
       throw new Error('SSR admission requires the accepted material frame');
     return material;
   };
-  if (renderPath === 'forward' && !pairedMsaaSurface)
-    return (
-      c.renderables.length > 0 &&
-      c.renderables.every((source) =>
-        (source.materials.length === 0 ? [source.material] : source.materials).every((resource) =>
-          isCanonicalStandardPbrMaterialShader(read(resource).materialShaderId),
-        ),
-      )
-    );
+  if (c.renderables.length === 0) return withheldSceneInputs('no-renderable');
+  if (renderPath === 'forward' && options.pairedMsaaSurface !== true)
+    return forwardSsrSceneInputs(c.renderables, read, options.forwardInline === true);
   const selected = buildMatchedMaterialHandlesByRenderable(
     c.dispatch,
-    pairedMsaaSurface ? FORWARD_PASS_SELECTOR : DEFERRED_PASS_SELECTOR,
+    options.pairedMsaaSurface === true ? FORWARD_PASS_SELECTOR : DEFERRED_PASS_SELECTOR,
   );
-  if (selected === null) return false;
+  if (selected === null) return withheldSceneInputs('no-receiver');
   let receivers = 0;
   let nextIndex = 0;
   for (const source of c.renderables) {
@@ -1985,15 +1981,14 @@ export function hasSsrSceneInputs(
     const slots = source.materials;
     for (let slot = 0; slot < Math.max(1, slots.length); slot++) {
       const material = read(
-        slots.length === 0
-          ? source.material
-          : (slots[slot] as import('../material-resource').MaterialResource),
+        slots.length === 0 ? source.material : (slots[slot] as MaterialResource),
       );
       if (!handles.has(material.materialHandle ?? 0) || !matchesRecordMode(material, 'opaque'))
         continue;
-      if (material.deferredPass !== true) return false;
+      if (material.deferredPass !== true)
+        return withheldSceneInputs('writer-not-gbuffer', index, source, material);
       receivers++;
     }
   }
-  return receivers > 0;
+  return receivers > 0 ? SSR_SCENE_INPUTS_COMPLETE : withheldSceneInputs('no-receiver');
 }

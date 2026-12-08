@@ -174,6 +174,40 @@ interface DepthOfFieldFrameValues {
   readonly cocCoefficient: number;
 }
 
+function checkCoreDofBounds(
+  values: {
+    readonly focusDistance: number;
+    readonly fStop: number;
+    readonly sensorHeight: number;
+    readonly maxRadiusPixels: number;
+  },
+  raw: {
+    readonly focusDistance: unknown;
+    readonly fStop: unknown;
+    readonly sensorHeight: unknown;
+    readonly maxRadiusPixels: unknown;
+  },
+): DepthOfFieldValidationError | undefined {
+  if (!Number.isFinite(values.focusDistance) || values.focusDistance <= 0)
+    return invalid('focusDistance', raw.focusDistance, 'a finite positive f32 value');
+  if (!Number.isFinite(values.fStop) || values.fStop < MIN_F_STOP || values.fStop > MAX_F_STOP)
+    return invalid('fStop', raw.fStop, 'a finite f32 value in [0.7, 32]', [MIN_F_STOP, MAX_F_STOP]);
+  if (!Number.isFinite(values.sensorHeight) || values.sensorHeight <= 0)
+    return invalid('sensorHeight', raw.sensorHeight, 'a finite positive f32 value');
+  if (
+    !Number.isFinite(values.maxRadiusPixels) ||
+    values.maxRadiusPixels < 0 ||
+    values.maxRadiusPixels > 32
+  )
+    return invalid(
+      'maxRadiusPixels',
+      raw.maxRadiusPixels,
+      'a finite f32 value in [0, 32]',
+      [0, 32],
+    );
+  return undefined;
+}
+
 function resolveDepthOfFieldFrameValues(
   params: DepthOfFieldParams,
   input: {
@@ -200,30 +234,20 @@ function resolveDepthOfFieldFrameValues(
     ['far', far, input.far],
     ['outputWidth', outputWidth, input.outputWidth],
   ];
-  for (const [field, value, raw] of finitePositiveFields) {
-    if (!Number.isFinite(value) || value <= 0) {
+  for (const [field, value, raw] of finitePositiveFields)
+    if (!Number.isFinite(value) || value <= 0)
       return err(invalid(field, raw, 'a finite positive f32 value'));
-    }
-  }
-  if (!Number.isFinite(fStop) || fStop < MIN_F_STOP || fStop > MAX_F_STOP) {
-    return err(
-      invalid('fStop', params.fStop, 'a finite f32 value in [0.7, 32]', [MIN_F_STOP, MAX_F_STOP]),
-    );
-  }
-  if (!Number.isFinite(maxRadiusPixels) || maxRadiusPixels < 0 || maxRadiusPixels > 32) {
-    return err(
-      invalid('maxRadiusPixels', params.maxRadiusPixels, 'a finite f32 value in [0, 32]', [0, 32]),
-    );
-  }
-  if (!Number.isFinite(outputHeight) || outputHeight <= 0) {
+  const coreError = checkCoreDofBounds(
+    { focusDistance, fStop, sensorHeight, maxRadiusPixels },
+    params,
+  );
+  if (coreError !== undefined) return err(coreError);
+  if (!Number.isFinite(outputHeight) || outputHeight <= 0)
     return err(invalid('outputHeight', input.outputHeight, 'a finite positive f32 value'));
-  }
-  if (far <= near) {
+  if (far <= near)
     return err(invalid('near/far', [input.near, input.far], 'finite f32 near > 0 and far > near'));
-  }
-  if (focusDistance <= focal) {
+  if (focusDistance <= focal)
     return err(invalid('focusDistance', params.focusDistance, 'greater than focalLength in f32'));
-  }
 
   // linearDepth() uses this ratio and denominator order in both WGSL
   // variants. Reject a ratio that disappears at f32 precision, then check the
@@ -350,40 +374,20 @@ export function validateDepthOfFieldParams(
   const blurSideValue = quantizeF32(value.blurSide ?? DepthOfFieldSideValue.both);
   const quality = depthOfFieldQualityFromF32(qualityValue);
   const blurSide = depthOfFieldSideFromF32(blurSideValue);
-  if (!Number.isFinite(focusDistance) || focusDistance <= 0) {
-    return err(
-      invalid('focusDistance', value.focusDistance ?? focusDistance, 'a finite positive f32 value'),
-    );
-  }
-  if (!Number.isFinite(fStop) || fStop < MIN_F_STOP || fStop > MAX_F_STOP) {
-    return err(
-      invalid('fStop', value.fStop ?? fStop, 'a finite f32 value in [0.7, 32]', [
-        MIN_F_STOP,
-        MAX_F_STOP,
-      ]),
-    );
-  }
-  if (!Number.isFinite(sensorHeight) || sensorHeight <= 0) {
-    return err(
-      invalid('sensorHeight', value.sensorHeight ?? sensorHeight, 'a finite positive f32 value'),
-    );
-  }
-  if (!Number.isFinite(maxRadiusPixels) || maxRadiusPixels < 0 || maxRadiusPixels > 32) {
-    return err(
-      invalid(
-        'maxRadiusPixels',
-        value.maxRadiusPixels ?? maxRadiusPixels,
-        'a finite f32 value in [0, 32]',
-        [0, 32],
-      ),
-    );
-  }
-  if (quality === undefined) {
+  const coreError = checkCoreDofBounds(
+    { focusDistance, fStop, sensorHeight, maxRadiusPixels },
+    {
+      focusDistance: value.focusDistance ?? focusDistance,
+      fStop: value.fStop ?? fStop,
+      sensorHeight: value.sensorHeight ?? sensorHeight,
+      maxRadiusPixels: value.maxRadiusPixels ?? maxRadiusPixels,
+    },
+  );
+  if (coreError !== undefined) return err(coreError);
+  if (quality === undefined)
     return err(invalid('quality', qualityValue, 'DepthOfFieldQualityValue.low, medium, or high'));
-  }
-  if (blurSide === undefined) {
+  if (blurSide === undefined)
     return err(invalid('blurSide', blurSideValue, 'DepthOfFieldSideValue.both, near, or far'));
-  }
 
   let focal = DEFAULT_DEPTH_OF_FIELD_PARAMS.focalLength;
   if (camera !== undefined) {
@@ -434,37 +438,22 @@ export function resolveDepthOfFieldParams(
   return validateDepthOfFieldParams(input, camera);
 }
 
+const DOF_TAP_COUNTS: Record<DepthOfFieldQuality, 16 | 32 | 64> = {
+  low: 16,
+  medium: 32,
+  high: 64,
+};
+
 export function depthOfFieldTapCount(quality: DepthOfFieldQuality): 16 | 32 | 64 {
-  switch (quality) {
-    case 'low':
-      return 16;
-    case 'medium':
-      return 32;
-    case 'high':
-      return 64;
-  }
+  return DOF_TAP_COUNTS[quality];
 }
 
 export function depthOfFieldSideCode(side: DepthOfFieldSide): 0 | 1 | 2 {
-  switch (side) {
-    case 'both':
-      return DepthOfFieldSideValue.both;
-    case 'near':
-      return DepthOfFieldSideValue.near;
-    case 'far':
-      return DepthOfFieldSideValue.far;
-  }
+  return DepthOfFieldSideValue[side];
 }
 
 export function depthOfFieldQualityCode(quality: DepthOfFieldQuality): 0 | 1 | 2 {
-  switch (quality) {
-    case 'low':
-      return DepthOfFieldQualityValue.low;
-    case 'medium':
-      return DepthOfFieldQualityValue.medium;
-    case 'high':
-      return DepthOfFieldQualityValue.high;
-  }
+  return DepthOfFieldQualityValue[quality];
 }
 
 /** Signed thin-lens circle-of-confusion radius in final output pixels. */

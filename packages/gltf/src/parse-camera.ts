@@ -1,4 +1,4 @@
-import { err, type GltfError, gltfErr, ok, type Result } from './errors';
+import { type GltfError, gltfFailure, ok, type Result } from './errors';
 export type GltfCameraIr =
   | {
       readonly projection: 0;
@@ -40,7 +40,7 @@ export function parseCamera(
   camera: GltfCameraJson | undefined,
   cameraIndex: number,
 ): Result<GltfCameraIr, GltfError> {
-  const invalid = () => err(gltfErr('gltf-camera-invalid', { cameraIndex }));
+  const invalid = () => gltfFailure('gltf-camera-invalid', { cameraIndex });
   if (camera?.type === 'perspective' && camera.perspective !== undefined) {
     const p = camera.perspective,
       aspect = p.aspectRatio ?? 1,

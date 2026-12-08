@@ -152,27 +152,24 @@ export async function loadMusicScore(
   return ok({ ...score, assets, stems });
 }
 
+const isNonNegInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+const isNonNegNum = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0;
+
 /** Result-report admission uses the same bounded vocabulary as the transport. */
 export function isMusicState(value: unknown): value is MusicState {
   if (!value || typeof value !== 'object') return false;
   const state = value as Record<string, unknown>;
   if (!(MUSIC_PHASES as readonly string[]).includes(String(state.phase))) return false;
-  for (const key of [
-    'epoch',
-    'sampleRate',
-    'pending',
-    'nodes',
-    'pendingHighWater',
-    'nodeHighWater',
-  ])
-    if (!Number.isSafeInteger(state[key]) || (state[key] as number) < 0) return false;
   if (
-    typeof state.bpm !== 'number' ||
-    !Number.isFinite(state.bpm) ||
-    state.bpm < 0 ||
-    typeof state.beat !== 'number' ||
-    !Number.isFinite(state.beat) ||
-    state.beat < 0 ||
+    !['epoch', 'sampleRate', 'pending', 'nodes', 'pendingHighWater', 'nodeHighWater'].every((k) =>
+      isNonNegInt(state[k]),
+    )
+  )
+    return false;
+  if (
+    !isNonNegNum(state.bpm) ||
+    !isNonNegNum(state.beat) ||
     (state.pending as number) > MUSIC_LIMITS.pending ||
     (state.nodes as number) > MUSIC_LIMITS.stems * 2 ||
     !Array.isArray(state.receipts) ||
@@ -183,31 +180,24 @@ export function isMusicState(value: unknown): value is MusicState {
     if (!receipt || typeof receipt !== 'object') return false;
     const row = receipt as Record<string, unknown>;
     if (
-      !Number.isSafeInteger(row.requestId) ||
-      (row.requestId as number) < 0 ||
-      !Number.isSafeInteger(row.epoch) ||
-      (row.epoch as number) < 0 ||
-      !(MUSIC_RECEIPT_STATUSES as readonly unknown[]).includes(row.status)
+      !isNonNegInt(row.requestId) ||
+      !isNonNegInt(row.epoch) ||
+      !(MUSIC_RECEIPT_STATUSES as readonly unknown[]).includes(row.status) ||
+      (row.targetTime !== undefined && !isNonNegNum(row.targetTime)) ||
+      (row.targetBeat !== undefined && !isNonNegNum(row.targetBeat)) ||
+      (row.deferred !== undefined && typeof row.deferred !== 'boolean')
     )
       return false;
-    for (const key of ['targetTime', 'targetBeat'])
-      if (
-        row[key] !== undefined &&
-        (typeof row[key] !== 'number' || !Number.isFinite(row[key]) || row[key] < 0)
-      )
-        return false;
-    if (row.deferred !== undefined && typeof row.deferred !== 'boolean') return false;
     if (row.failure === undefined) return true;
     if (!row.failure || typeof row.failure !== 'object') return false;
-    const failure = row.failure as Record<string, unknown>;
-    if (
-      !(MUSIC_FAILURE_CODES as readonly unknown[]).includes(failure.code) ||
-      typeof failure.expected !== 'string' ||
-      typeof failure.hint !== 'string' ||
-      !failure.detail ||
-      typeof failure.detail !== 'object'
-    )
-      return false;
-    return typeof (failure.detail as Record<string, unknown>).reason === 'string';
+    const f = row.failure as Record<string, unknown>;
+    return (
+      (MUSIC_FAILURE_CODES as readonly unknown[]).includes(f.code) &&
+      typeof f.expected === 'string' &&
+      typeof f.hint === 'string' &&
+      !!f.detail &&
+      typeof f.detail === 'object' &&
+      typeof (f.detail as Record<string, unknown>).reason === 'string'
+    );
   });
 }

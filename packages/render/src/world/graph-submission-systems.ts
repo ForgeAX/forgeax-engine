@@ -1,6 +1,5 @@
-import { defineSystem, type World } from '@forgeax/engine-ecs';
+import type { World } from '@forgeax/engine-ecs';
 import type { CompiledRenderGraph, RenderGraphFrame } from '@forgeax/engine-render-graph';
-
 import type { RendererFrameStage } from '../assembly/renderer-frame-transaction';
 import type { FrameDiffuseGi } from '../record/frame-diffuse-gi';
 import type { RenderFrameState } from '../record/frame-snapshot';
@@ -9,11 +8,10 @@ import type { RenderSystemInternals } from '../record/render-context';
 import { recordFailureError } from '../render-system-record-attempt';
 import { GiSubmissionCommitOrder, RenderGraphSettleOrder } from '../system-order';
 import { requireGiSubmissions } from './gi-systems';
-
 import { ViewRecorder, viewAccepted } from './render-views';
 import { RenderCleanup, RenderCommit, renderSubmission } from './render-world';
-import { requireViewField } from './view-field';
-import { ownerOf } from './view-settlement';
+import { addViewEachSystem } from './view-field';
+import { requireViewOwner } from './view-settlement';
 
 /** RenderCommit: accepted graph work publishes timing, GI and completion observers. */
 export const RENDER_GRAPH_SUBMISSION_COMMIT_SYSTEM = 'render-graph-submission-commit';
@@ -64,57 +62,41 @@ export function abortGraphSubmission(
 
 /** Graph promotion precedes these products; every GI history consumer follows them. */
 export function registerGraphSubmissionSystems(world: World): void {
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  addViewEachSystem(world, RenderCommit, {
     name: RENDER_GRAPH_SUBMISSION_COMMIT_SYSTEM,
     after: [RenderGraphSettleOrder],
     before: [GiSubmissionCommitOrder],
-    queries: [{ read: [ViewRecorder] }],
-    fn: (world, [rows]) => {
-      const { frame } = renderSubmission(world);
-
-      rows.forEach((row) => {
-        const entity = row.entity;
-
-        const { internals, frameState } = ownerOf(
-          world,
-          requireViewField(world, entity, ViewRecorder, 'state'),
-        );
-        const candidate = frameState.graphSubmission;
-        if (candidate?.frame !== frame || !candidate.submitted || !viewAccepted(world, entity))
-          return;
-        try {
-          commitGraphSubmission(internals, candidate);
-        } catch (cause) {
-          internals.errorRegistry.fire(recordFailureError(cause));
-        }
-      });
+    read: [ViewRecorder],
+    each: (w, entity) => {
+      const { internals, frameState } = requireViewOwner(w, entity);
+      const candidate = frameState.graphSubmission;
+      if (
+        candidate?.frame !== renderSubmission(w).frame ||
+        !candidate.submitted ||
+        !viewAccepted(w, entity)
+      )
+        return;
+      try {
+        commitGraphSubmission(internals, candidate);
+      } catch (cause) {
+        internals.errorRegistry.fire(recordFailureError(cause));
+      }
     },
   });
-  world.addSystem(RenderCommit, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    commands: 'none',
+  addViewEachSystem(world, RenderCleanup, {
     name: RENDER_GRAPH_SUBMISSION_ABORT_SYSTEM,
-    queries: [{ read: [ViewRecorder] }],
-    fn: (world, [rows]) => {
-      rows.forEach((row) => {
-        const entity = row.entity;
-
-        const { internals, frameState } = ownerOf(
-          world,
-          requireViewField(world, entity, ViewRecorder, 'state'),
-        );
-        const candidate = frameState.graphSubmission;
-        frameState.featureGraphReceipt = undefined;
-        frameState.graphSubmission = undefined;
-        if (candidate === undefined) return;
-        try {
-          abortGraphSubmission(frameState, candidate);
-        } catch (cause) {
-          internals.errorRegistry.fire(recordFailureError(cause));
-        }
-      });
+    read: [ViewRecorder],
+    each: (w, entity) => {
+      const { internals, frameState } = requireViewOwner(w, entity);
+      const candidate = frameState.graphSubmission;
+      frameState.featureGraphReceipt = undefined;
+      frameState.graphSubmission = undefined;
+      if (candidate === undefined) return;
+      try {
+        abortGraphSubmission(frameState, candidate);
+      } catch (cause) {
+        internals.errorRegistry.fire(recordFailureError(cause));
+      }
     },
   });
-  world.addSystem(RenderCleanup, systemToken2).unwrap();
 }

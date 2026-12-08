@@ -1,10 +1,12 @@
-use crate::device::NativeContext;
+use crate::device::{
+    create_bind_group_entries, create_readback_buffer, map_readback_pod, NativeContext,
+};
 use crate::surface;
 use crate::{analyze_rgba, FrameCapture, NativeCapabilities, NativeError};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::mem;
-use std::sync::mpsc;
+use std::time::Duration;
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 #[derive(Debug, Clone, Copy)]
@@ -57,67 +59,74 @@ impl RayQueryRenderer {
         let compute_shader =
             device.create_shader_module(wgpu::include_wgsl!("shaders/ray_query_triangle.wgsl"));
         let blit_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/blit.wgsl"));
+        let bgl_entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty,
+            count: None,
+        };
+        let pipeline_layout = |label, layout| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            })
+        };
         let compute_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("forgeax Ray Query bind group layout"),
                 entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
+                    bgl_entry(
+                        0,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
                             min_binding_size: None,
                         },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
+                    ),
+                    bgl_entry(
+                        1,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::BindingType::StorageTexture {
                             access: wgpu::StorageTextureAccess::WriteOnly,
                             format: wgpu::TextureFormat::Rgba8Unorm,
                             view_dimension: wgpu::TextureViewDimension::D2,
                         },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::AccelerationStructure {
+                    ),
+                    bgl_entry(
+                        2,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::BindingType::AccelerationStructure {
                             vertex_return: false,
                         },
-                        count: None,
-                    },
+                    ),
                 ],
             });
         let blit_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("forgeax Ray Query blit bind group layout"),
                 entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
+                    bgl_entry(
+                        0,
+                        wgpu::ShaderStages::FRAGMENT,
+                        wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
                             view_dimension: wgpu::TextureViewDimension::D2,
                             multisampled: false,
                         },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                        count: None,
-                    },
+                    ),
+                    bgl_entry(
+                        1,
+                        wgpu::ShaderStages::FRAGMENT,
+                        wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    ),
                 ],
             });
-        let compute_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("forgeax Ray Query pipeline layout"),
-            bind_group_layouts: &[Some(&compute_bind_group_layout)],
-            immediate_size: 0,
-        });
+        let compute_layout = pipeline_layout(
+            "forgeax Ray Query pipeline layout",
+            &compute_bind_group_layout,
+        );
         let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("forgeax Ray Query compute pipeline"),
             layout: Some(&compute_layout),
@@ -126,11 +135,10 @@ impl RayQueryRenderer {
             compilation_options: Default::default(),
             cache: None,
         });
-        let blit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("forgeax Ray Query blit pipeline layout"),
-            bind_group_layouts: &[Some(&blit_bind_group_layout)],
-            immediate_size: 0,
-        });
+        let blit_layout = pipeline_layout(
+            "forgeax Ray Query blit pipeline layout",
+            &blit_bind_group_layout,
+        );
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("forgeax Ray Query blit pipeline"),
             layout: Some(&blit_layout),
@@ -307,44 +315,24 @@ impl RayQueryRenderer {
         let height = self.context.surface_config.height;
         let unpadded_bytes_per_row = width * 4;
         let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(256) * 256;
-        let readback = self.context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("forgeax Ray Query readback"),
-            size: u64::from(padded_bytes_per_row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let readback = create_readback_buffer(
+            &self.context.device,
+            "forgeax Ray Query readback",
+            u64::from(padded_bytes_per_row) * u64::from(height),
+        );
         self.draw(Some((&readback, padded_bytes_per_row)), false)?;
-
-        let (sender, receiver) = mpsc::channel();
-        readback.map_async(wgpu::MapMode::Read, .., move |result| {
-            let _ = sender.send(result);
-        });
-        self.context
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| NativeError::Evidence {
-                detail: format!("failed to poll readback: {error}"),
-            })?;
-        receiver
-            .recv()
-            .map_err(|error| NativeError::Evidence {
-                detail: format!("readback callback was lost: {error}"),
-            })?
-            .map_err(|error| NativeError::Evidence {
-                detail: format!("failed to map readback: {error}"),
-            })?;
-
-        let mapped = readback
-            .get_mapped_range(..)
-            .map_err(|error| NativeError::Evidence {
-                detail: format!("failed to view mapped readback: {error}"),
-            })?;
+        let mapped: Vec<u8> = map_readback_pod(
+            &self.context.device,
+            &readback,
+            "capture",
+            None,
+            Duration::from_secs(30),
+        )
+        .map_err(|detail| NativeError::Evidence { detail })?;
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         for row in mapped.chunks_exact(padded_bytes_per_row as usize) {
             rgba.extend_from_slice(&row[..unpadded_bytes_per_row as usize]);
         }
-        drop(mapped);
-        readback.unmap();
         analyze_rgba(width, height, rgba)
     }
 
@@ -483,38 +471,25 @@ fn create_output(
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let compute_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("forgeax Ray Query compute bindings"),
-        layout: compute_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::AccelerationStructure(tlas),
-            },
+    let compute_bind_group = create_bind_group_entries(
+        device,
+        "forgeax Ray Query compute bindings",
+        compute_layout,
+        &[
+            (0, uniform_buffer.as_entire_binding()),
+            (1, wgpu::BindingResource::TextureView(&view)),
+            (2, wgpu::BindingResource::AccelerationStructure(tlas)),
         ],
-    });
-    let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("forgeax Ray Query blit bindings"),
-        layout: blit_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
+    );
+    let blit_bind_group = create_bind_group_entries(
+        device,
+        "forgeax Ray Query blit bindings",
+        blit_layout,
+        &[
+            (0, wgpu::BindingResource::TextureView(&view)),
+            (1, wgpu::BindingResource::Sampler(sampler)),
         ],
-    });
+    );
     Output {
         texture,
         compute_bind_group,

@@ -1,17 +1,31 @@
 import { box3 } from '@forgeax/engine-math';
 import {
-  ASSET_ERROR_HINTS,
   AssetError,
   err,
   isStripTopology,
   type MeshAsset,
   type MeshMaterialSlot,
   ok,
-  type PrimitiveTopology,
   type Result,
   type Submesh,
   type VertexAttributeMap,
 } from '@forgeax/engine-types';
+import {
+  type AllocatedIndexView,
+  type AllocatedVertexViews,
+  areaWeightedNormals,
+  createKernelMeshBuilder,
+  getModelingKernelWasm,
+  type AttributeKey as KernelAttributeKey,
+  type KernelBackendPolicy,
+  type KernelError,
+  type KernelMeshBuilder,
+  normalizeFrameNormal,
+  PRIMITIVE_TOPOLOGIES,
+  type RawMeshData,
+  type VertexLayoutDeclaration,
+} from '@forgeax/modeling-kernel';
+import { meshAttributeLayout } from './mesh-storage';
 import { computeTangentVec4, writeNormalPlaneTangent } from './tangent';
 import {
   CANONICAL_KEYS,
@@ -26,14 +40,6 @@ type AttributeKey = VertexLayoutProjectionAttribute['key'];
 type AttributeSource = NonNullable<VertexAttributeMap[AttributeKey]>;
 type AttributeView = VertexAttributeArray;
 
-const TOPOLOGIES: readonly PrimitiveTopology[] = [
-  'point-list',
-  'line-list',
-  'line-strip',
-  'triangle-list',
-  'triangle-strip',
-];
-
 /** Input shape for one independently drawn submesh. */
 export type MeshBuilderSubmesh = Partial<Submesh>;
 
@@ -44,6 +50,10 @@ export interface MeshBuilderOptions {
   readonly indices?: ArrayLike<number>;
   readonly submeshes?: readonly MeshBuilderSubmesh[];
   readonly materialSlots?: readonly MeshMaterialSlot[];
+  /** Execution backend policy (`'auto'` uses Rust WASM when initialized, else TS). */
+  readonly backend?: KernelBackendPolicy;
+  /** Emit `'interleaved'` to omit duplicate per-channel arrays on the resulting MeshAsset. */
+  readonly attributeStorage?: 'interleaved';
 }
 
 /** One indexed triangle section, or a reserved draw range with no geometry. */
@@ -59,6 +69,36 @@ export interface MeshBuilderSectionsOptions {
   readonly attributes?: never;
   readonly indices?: never;
   readonly submeshes?: never;
+  /** Execution backend policy (`'auto'` uses Rust WASM when initialized, else TS). */
+  readonly backend?: KernelBackendPolicy;
+  /** Emit `'interleaved'` to omit duplicate per-channel arrays on the resulting MeshAsset. */
+  readonly attributeStorage?: 'interleaved';
+}
+
+export interface StagingMeshBuilderOptions {
+  readonly layout: readonly (KernelAttributeKey | VertexLayoutDeclaration)[];
+  readonly materialSlots?: readonly MeshMaterialSlot[];
+  readonly vertexCapacity?: number;
+  readonly indexCapacity?: number;
+  readonly backend?: KernelBackendPolicy;
+}
+
+export interface StagingMeshBuildOptions {
+  /** Emit `'interleaved'` (default) to avoid retaining duplicate per-channel CPU arrays. */
+  readonly attributeStorage?: 'interleaved' | 'channels';
+  /** Dispose the underlying kernel staging buffer automatically after build (default false). */
+  readonly dispose?: boolean;
+}
+
+/** Zero-copy staging MeshBuilder over `@forgeax/modeling-kernel` returning a ForgeaX MeshAsset. */
+export interface StagingMeshBuilder {
+  readonly backend: 'rust' | 'ts';
+  readonly disposed: boolean;
+  allocateVertices(count: number): Result<AllocatedVertexViews, AssetError>;
+  allocateIndices(count: number): Result<AllocatedIndexView, AssetError>;
+  addSubmesh(submesh: MeshBuilderSubmesh): Result<void, AssetError>;
+  build(options?: StagingMeshBuildOptions): Result<MeshAsset, AssetError>;
+  dispose(): void;
 }
 
 export interface MeshBuilder {
@@ -77,7 +117,6 @@ function failure(field: string, value: unknown, reason: string): Result<never, A
     new AssetError({
       code: 'asset-invalid-value',
       expected: `valid MeshBuilder ${field}: ${reason}`,
-      hint: ASSET_ERROR_HINTS['asset-invalid-value'],
       detail: { field, value, reason },
     }),
   );
@@ -143,23 +182,14 @@ function validateAttributeBatch(
   const projection = deriveVertexLayoutProjection(attributes);
   if (projection.attributes.length === 0)
     return failure(root, [], 'at least one canonical attribute is required');
+  const posBad = (value: unknown, reason: string) => failure(`${root}.position`, value, reason);
   const position = attributes.position;
-  if (position === undefined) return failure(`${root}.position`, undefined, 'position is required');
+  if (position === undefined) return posBad(undefined, 'position is required');
   const positionView = sourceView('position', position);
-  if (positionView === undefined) {
-    return failure(
-      `${root}.position`,
-      typeof position,
-      'position must use Float32Array or ArrayBuffer',
-    );
-  }
-  if (positionView.length === 0 || positionView.length % 3 !== 0) {
-    return failure(
-      `${root}.position`,
-      positionView.length,
-      'position cardinality must be a non-zero multiple of 3',
-    );
-  }
+  if (positionView === undefined)
+    return posBad(typeof position, 'position must use Float32Array or ArrayBuffer');
+  if (positionView.length === 0 || positionView.length % 3 !== 0)
+    return posBad(positionView.length, 'position cardinality must be a non-zero multiple of 3');
   const vertexCount = positionView.length / 3;
   const views: (readonly [AttributeKey, AttributeView])[] = [];
   for (const { key, byteLength, format } of projection.attributes) {
@@ -167,23 +197,19 @@ function validateAttributeBatch(
     const value = attributes[key];
     if (value === undefined) continue;
     const view = key === 'position' ? positionView : sourceView(key, value);
-    if (view === undefined) {
+    if (view === undefined)
       return failure(field, typeof value, 'storage must match the canonical attribute format');
-    }
     views.push([key, view]);
     const expectedLength =
       vertexCount * (byteLength / vertexAttributeArrayType(format).BYTES_PER_ELEMENT);
-    if (view.length !== expectedLength) {
+    if (view.length !== expectedLength)
       return failure(field, view.length, `cardinality must be ${expectedLength}`);
-    }
-    for (let elementIndex = 0; elementIndex < view.length; elementIndex += 1) {
-      const valueAt = view[elementIndex];
-      if (valueAt === undefined || !Number.isFinite(valueAt)) {
-        return failure(field, valueAt, `${key}[${elementIndex}] must be finite`);
-      }
-      if (key === 'skinIndex' && (!Number.isInteger(valueAt) || valueAt < 0 || valueAt > 0xffff)) {
-        return failure(field, valueAt, `${key}[${elementIndex}] must be an integer in [0, 65535]`);
-      }
+    for (let i = 0; i < view.length; i += 1) {
+      const valueAt = view[i];
+      if (valueAt === undefined || !Number.isFinite(valueAt))
+        return failure(field, valueAt, `${key}[${i}] must be finite`);
+      if (key === 'skinIndex' && (!Number.isInteger(valueAt) || valueAt < 0 || valueAt > 0xffff))
+        return failure(field, valueAt, `${key}[${i}] must be an integer in [0, 65535]`);
     }
   }
   return ok({ vertexCount, views });
@@ -225,20 +251,16 @@ function completedSubmeshes(
   const output: Submesh[] = [];
   for (let index = 0; index < source.length; index += 1) {
     const candidate = source[index];
-    if (candidate === undefined)
-      return failure(`submeshes[${index}]`, undefined, 'entry is required');
+    const bad = (suffix: string, value: unknown, reason: string) =>
+      failure(`submeshes[${index}]${suffix}`, value, reason);
+    if (candidate === undefined) return bad('', undefined, 'entry is required');
     const indexOffset = candidate.indexOffset ?? 0;
     const submeshIndexCount = candidate.indexCount ?? (indexCount > 0 ? indexCount : 0);
     const submeshVertexCount = candidate.vertexCount ?? vertexCount;
     const topology = candidate.topology ?? 'triangle-list';
     const materialSlot = candidate.materialSlot ?? index;
-    if (!TOPOLOGIES.includes(topology)) {
-      return failure(
-        `submeshes[${index}].topology`,
-        topology,
-        'must be a WebGPU primitive topology',
-      );
-    }
+    if (!PRIMITIVE_TOPOLOGIES.includes(topology))
+      return bad('.topology', topology, 'must be a WebGPU primitive topology');
     if (
       !Number.isInteger(indexOffset) ||
       indexOffset < 0 ||
@@ -250,34 +272,18 @@ function completedSubmeshes(
       !Number.isInteger(materialSlot) ||
       materialSlot < 0 ||
       materialSlot >= materialSlotCount
-    ) {
-      return failure(
-        `submeshes[${index}]`,
-        JSON.stringify(candidate),
-        'range and material slot are invalid',
-      );
-    }
-    if (indexCount === 0 && (indexOffset !== 0 || submeshIndexCount !== 0)) {
-      return failure(
-        `submeshes[${index}]`,
+    )
+      return bad('', JSON.stringify(candidate), 'range and material slot are invalid');
+    if (indexCount === 0 && (indexOffset !== 0 || submeshIndexCount !== 0))
+      return bad(
+        '',
         JSON.stringify(candidate),
         'non-indexed meshes use indexOffset=0 and indexCount=0',
       );
-    }
-    if (indexCount > 0 && indexOffset + submeshIndexCount > indexCount) {
-      return failure(
-        `submeshes[${index}]`,
-        JSON.stringify(candidate),
-        'index range exceeds the accumulated index buffer',
-      );
-    }
-    if (indexCount === 0 && isStripTopology(topology)) {
-      return failure(
-        `submeshes[${index}].topology`,
-        topology,
-        'strip topology requires an index buffer',
-      );
-    }
+    if (indexCount > 0 && indexOffset + submeshIndexCount > indexCount)
+      return bad('', JSON.stringify(candidate), 'index range exceeds the accumulated index buffer');
+    if (indexCount === 0 && isStripTopology(topology))
+      return bad('.topology', topology, 'strip topology requires an index buffer');
     output.push({
       indexOffset,
       indexCount: submeshIndexCount,
@@ -364,57 +370,36 @@ function surfaceTriangles(
   return corners.length === 0 ? undefined : Uint32Array.from(corners);
 }
 
-/** Area-weighted (smooth across shared indices) unit normals; [0, 0, 1] where none exists. */
-function areaWeightedNormals(
+function unusableNormal(values: Float32Array, offset: number): boolean {
+  const length = Math.hypot(values[offset] ?? 0, values[offset + 1] ?? 0, values[offset + 2] ?? 0);
+  return !(length > 1e-12) || !Number.isFinite(length);
+}
+
+/**
+ * The normals to publish for authored input. A zero-length normal on a vertex that a
+ * triangle with area draws has no meaning to a surface program and shades as a non-finite
+ * colour, so it takes that vertex's face normal (non-finite input is rejected earlier). Every other authored value,
+ * including a zero on an unused vertex, is returned verbatim.
+ */
+function publishedNormals(
+  authored: Float32Array,
   positions: Float32Array,
   triangles: Uint16Array | Uint32Array,
 ): Float32Array {
-  const normals = new Float32Array(positions.length);
-  for (let k = 0; k + 2 < triangles.length; k += 3) {
-    const a = (triangles[k] ?? 0) * 3;
-    const b = (triangles[k + 1] ?? 0) * 3;
-    const c = (triangles[k + 2] ?? 0) * 3;
-    const ax = positions[a] ?? 0;
-    const ay = positions[a + 1] ?? 0;
-    const az = positions[a + 2] ?? 0;
-    const e1x = (positions[b] ?? 0) - ax;
-    const e1y = (positions[b + 1] ?? 0) - ay;
-    const e1z = (positions[b + 2] ?? 0) - az;
-    const e2x = (positions[c] ?? 0) - ax;
-    const e2y = (positions[c + 1] ?? 0) - ay;
-    const e2z = (positions[c + 2] ?? 0) - az;
-    // The unnormalized cross product weights each face by twice its area.
-    const nx = e1y * e2z - e1z * e2y;
-    const ny = e1z * e2x - e1x * e2z;
-    const nz = e1x * e2y - e1y * e2x;
-    addVec3(normals, a, nx, ny, nz);
-    addVec3(normals, b, nx, ny, nz);
-    addVec3(normals, c, nx, ny, nz);
+  let repaired: Float32Array | undefined;
+  let derived: Float32Array | undefined;
+  let surfaced: Uint8Array | undefined;
+  for (let offset = 0; offset < authored.length; offset += 3) {
+    if (!unusableNormal(authored, offset)) continue;
+    if (derived === undefined) {
+      surfaced = new Uint8Array(positions.length / 3);
+      derived = areaWeightedNormals(positions, triangles, surfaced);
+    }
+    if (surfaced?.[offset / 3] !== 1) continue;
+    repaired ??= authored.slice();
+    repaired.set(derived.subarray(offset, offset + 3), offset);
   }
-  for (let offset = 0; offset < normals.length; offset += 3) {
-    if (!normalizeInPlace(normals, offset)) normals.set(Z_AXIS, offset);
-  }
-  return normals;
-}
-
-const Z_AXIS = [0, 0, 1] as const;
-
-function addVec3(values: Float32Array, offset: number, x: number, y: number, z: number): void {
-  values[offset] = (values[offset] ?? 0) + x;
-  values[offset + 1] = (values[offset + 1] ?? 0) + y;
-  values[offset + 2] = (values[offset + 2] ?? 0) + z;
-}
-
-function normalizeInPlace(values: Float32Array, offset: number): boolean {
-  const x = values[offset] ?? 0;
-  const y = values[offset + 1] ?? 0;
-  const z = values[offset + 2] ?? 0;
-  const length = Math.hypot(x, y, z);
-  if (!(length > 1e-12) || !Number.isFinite(length)) return false;
-  values[offset] = x / length;
-  values[offset + 1] = y / length;
-  values[offset + 2] = z / length;
-  return true;
+  return repaired ?? authored;
 }
 
 /**
@@ -431,7 +416,7 @@ function frameNormals(
   const normals = authored.slice();
   let derived: Float32Array | undefined;
   for (let offset = 0; offset < normals.length; offset += 3) {
-    if (normalizeInPlace(normals, offset)) continue;
+    if (normalizeFrameNormal(normals, offset)) continue;
     derived ??= areaWeightedNormals(positions, triangles);
     normals.set(derived.subarray(offset, offset + 3), offset);
   }
@@ -443,8 +428,10 @@ function frameNormals(
  * omitted member would leave their vertex state invalid at draw time. Meshes
  * with triangle submeshes derive the missing members once here: smooth
  * area-weighted normals, zero UVs, then UV tangents with a per-vertex
- * normal-plane frame wherever the UVs define none. Authored values are kept
- * verbatim, and every input yields a unit tangent, so completion never fails.
+ * normal-plane frame wherever the UVs define none. A complete authored stream is
+ * returned untouched. When members are derived, authored values are kept verbatim
+ * except an unusable normal on a drawn vertex (see publishedNormals), and every
+ * input yields a unit tangent, so completion never fails.
  */
 function completeSurfaceStream(
   source: VertexAttributeMap,
@@ -460,13 +447,16 @@ function completeSurfaceStream(
   if (triangles === undefined) return source;
   const authoredNormal = source.normal instanceof Float32Array ? source.normal : undefined;
   const unitNormals = frameNormals(authoredNormal, positions, triangles);
-  const normal = authoredNormal ?? unitNormals;
+  const publishedNormal =
+    authoredNormal === undefined
+      ? unitNormals
+      : publishedNormals(authoredNormal, positions, triangles);
   const uv = source.uv instanceof Float32Array ? source.uv : new Float32Array(vertexCount * 2);
-  if (source.tangent !== undefined) return { ...source, normal, uv };
+  if (source.tangent !== undefined) return { ...source, normal: publishedNormal, uv };
   // Unit normals and validated triangles leave only "no UV basis anywhere" as a
   // kernel failure; that case takes the per-vertex normal-plane frame below.
   const uvTangents = computeTangentVec4(positions, unitNormals, uv, triangles);
-  if (uvTangents.ok) return { ...source, normal, uv, tangent: uvTangents.value };
+  if (uvTangents.ok) return { ...source, normal: publishedNormal, uv, tangent: uvTangents.value };
   const tangent = new Float32Array(vertexCount * 4);
   for (let vertex = 0; vertex < vertexCount; vertex += 1) {
     const n = vertex * 3;
@@ -480,7 +470,93 @@ function completeSurfaceStream(
     );
     tangent[vertex * 4 + 3] = 1;
   }
-  return { ...source, normal, uv, tangent };
+  return { ...source, normal: publishedNormal, uv, tangent };
+}
+
+function kernelFailure(error: KernelError): Result<never, AssetError> {
+  return failure(error.field, error.code, error.reason);
+}
+
+function rawToMeshAsset(
+  raw: RawMeshData,
+  materialSlots: readonly MeshMaterialSlot[],
+  attributeStorage: 'interleaved' | undefined,
+): MeshAsset {
+  const attributes: VertexAttributeMap =
+    attributeStorage === 'interleaved'
+      ? meshAttributeLayout(
+          Object.fromEntries(
+            raw.layout.map((entry) => [entry.key, new (vertexAttributeArrayType(entry.format))(0)]),
+          ),
+        )
+      : ((raw.channels ?? {}) as VertexAttributeMap);
+  return Object.freeze({
+    kind: 'mesh' as const,
+    vertices: raw.interleaved ?? new Float32Array(0),
+    ...(raw.indices === undefined ? {} : { indices: raw.indices }),
+    attributes,
+    ...(attributeStorage === 'interleaved' ? { attributeStorage: 'interleaved' as const } : {}),
+    aabb: raw.aabb,
+    submeshes: Object.freeze(raw.submeshes.map((sub) => Object.freeze({ ...sub }))),
+    materialSlots: Object.freeze(materialSlots.map((slot) => ({ ...slot }))),
+  });
+}
+
+function finishMeshViaKernel(
+  attributes: VertexAttributeMap,
+  positionView: Float32Array,
+  indexArray: Uint16Array | Uint32Array | undefined,
+  submeshes: readonly Submesh[],
+  materialSlots: readonly MeshMaterialSlot[],
+  backend: KernelBackendPolicy,
+  attributeStorage: 'interleaved' | undefined,
+): Result<MeshAsset, AssetError> {
+  const projection = deriveVertexLayoutProjection(attributes);
+  const layout: VertexLayoutDeclaration[] = projection.attributes.map((entry) => ({
+    key: entry.key as KernelAttributeKey,
+    format: entry.format,
+  }));
+  const vertexCount = positionView.length / 3;
+  const builderRes = createKernelMeshBuilder({
+    layout,
+    materialSlotNames: materialSlots.map((slot) => slot.slotName),
+    vertexCapacity: vertexCount,
+    indexCapacity: indexArray?.length ?? 0,
+    backend,
+  });
+  if (!builderRes.ok) return kernelFailure(builderRes.error);
+  const kb = builderRes.value;
+  try {
+    const verts = kb.allocateVertices(vertexCount);
+    if (!verts.ok) return kernelFailure(verts.error);
+    for (const entry of projection.attributes) {
+      const dst = verts.value.channels[entry.key as KernelAttributeKey];
+      const src = attributes[entry.key];
+      if (dst !== undefined && src !== undefined) {
+        const view = sourceView(entry.key, src);
+        if (view !== undefined) {
+          (dst as Float32Array).set(view as Float32Array);
+        }
+      }
+    }
+    if (indexArray !== undefined && indexArray.length > 0) {
+      const idxs = kb.allocateIndices(indexArray.length);
+      if (!idxs.ok) return kernelFailure(idxs.error);
+      idxs.value.indices.set(indexArray);
+    }
+    for (const sub of submeshes) {
+      const added = kb.addSubmesh(sub);
+      if (!added.ok) return kernelFailure(added.error);
+    }
+    const built = kb.build({
+      outputMode: attributeStorage === 'interleaved' ? 'interleaved' : 'interleaved-with-channels',
+      dispose: true,
+    });
+    if (!built.ok) return kernelFailure(built.error);
+    return ok(rawToMeshAsset(built.value, materialSlots, attributeStorage));
+  } finally {
+    kb.dispose();
+  }
 }
 
 function finishMesh(
@@ -489,23 +565,41 @@ function finishMesh(
   indexArray: Uint16Array | Uint32Array | undefined,
   submeshes: readonly Submesh[],
   materialSlots: readonly MeshMaterialSlot[],
+  backend: KernelBackendPolicy = 'auto',
+  attributeStorage?: 'interleaved',
 ): Result<MeshAsset, AssetError> {
+  if (backend === 'rust' || (backend === 'auto' && getModelingKernelWasm() !== undefined)) {
+    return finishMeshViaKernel(
+      attributes,
+      positionView,
+      indexArray,
+      submeshes,
+      materialSlots,
+      backend,
+      attributeStorage,
+    );
+  }
   const vertexCount = positionView.length / 3;
   const source = completeSurfaceStream(attributes, positionView, submeshes, indexArray);
   const packed = packInterleavedVertexAttributes(source, vertexCount);
   if (!packed.ok) return packed;
   const aabb = box3.fromPositions(box3.create(), positionView);
-  const copiedAttributes = copyBuilderAttributes(source);
-  const mesh: MeshAsset = {
-    kind: 'mesh',
-    vertices: packed.value.vertices,
-    ...(indexArray === undefined ? {} : { indices: indexArray }),
-    attributes: copiedAttributes,
-    aabb,
-    submeshes,
-    materialSlots: Object.freeze(materialSlots.map((slot) => ({ ...slot }))),
-  };
-  return ok(Object.freeze(mesh));
+  const finalAttributes =
+    attributeStorage === 'interleaved'
+      ? meshAttributeLayout(source)
+      : copyBuilderAttributes(source);
+  return ok(
+    Object.freeze({
+      kind: 'mesh' as const,
+      vertices: packed.value.vertices,
+      ...(indexArray === undefined ? {} : { indices: indexArray }),
+      attributes: finalAttributes,
+      ...(attributeStorage === 'interleaved' ? { attributeStorage: 'interleaved' as const } : {}),
+      aabb,
+      submeshes,
+      materialSlots: Object.freeze(materialSlots.map((slot) => ({ ...slot }))),
+    }),
+  );
 }
 
 function createSectionBuilder(options: MeshBuilderSectionsOptions): Pick<MeshBuilder, 'build'> {
@@ -514,7 +608,15 @@ function createSectionBuilder(options: MeshBuilderSectionsOptions): Pick<MeshBui
   const { attributes, indices, submeshes, materialSlots } = prepared.value;
   return {
     build: () =>
-      finishMesh(attributes, attributes.position, indices.slice(), submeshes, materialSlots),
+      finishMesh(
+        attributes,
+        attributes.position,
+        indices.slice(),
+        submeshes,
+        materialSlots,
+        options.backend ?? 'auto',
+        options.attributeStorage,
+      ),
   };
 }
 
@@ -824,35 +926,84 @@ export function createMeshBuilder(
       indexArray,
       ranges.value,
       materialSlots,
+      options.backend ?? 'auto',
+      options.attributeStorage,
     );
   };
 
+  const deferredFailure = (constructionError: AssetError): MeshBuilder => ({
+    appendVertices,
+    appendIndices,
+    addSubmesh,
+    build: () => err(constructionError),
+  });
   if (options.attributes !== undefined) {
     const result = appendVertices(options.attributes);
-    if (!result.ok) {
-      // Keep construction side-effect free; the structured error is surfaced
-      // by build() because the builder itself intentionally has no throw path.
-      const constructionError = result.error;
-      return {
-        appendVertices,
-        appendIndices,
-        addSubmesh,
-        build: () => err(constructionError),
-      };
-    }
+    if (!result.ok) return deferredFailure(result.error);
   }
   if (options.indices !== undefined) {
     const result = appendIndices(options.indices);
-    if (!result.ok) {
-      const constructionError = result.error;
-      return {
-        appendVertices,
-        appendIndices,
-        addSubmesh,
-        build: () => err(constructionError),
-      };
-    }
+    if (!result.ok) return deferredFailure(result.error);
   }
   for (const submesh of options.submeshes ?? []) submeshes.push({ ...submesh });
   return { appendVertices, appendIndices, addSubmesh, build };
+}
+
+function mapKernelResult<T>(
+  res:
+    | { readonly ok: true; readonly value: T }
+    | { readonly ok: false; readonly error: Parameters<typeof kernelFailure>[0] },
+): Result<T, AssetError> {
+  return res.ok ? ok(res.value) : kernelFailure(res.error);
+}
+
+/**
+ * Create a zero-copy staging builder backed by `@forgeax/modeling-kernel`.
+ * Callers write directly into pre-allocated linear-memory staging buffers via
+ * `allocateVertices()` / `allocateIndices()` and emit a `MeshAsset` in `build()`.
+ */
+export function createStagingMeshBuilder(
+  options: StagingMeshBuilderOptions,
+): Result<StagingMeshBuilder, AssetError> {
+  const materialSlots = copySlots(options.materialSlots);
+  const slotCheck = validateSlots(materialSlots);
+  if (!slotCheck.ok) return slotCheck;
+
+  const kbRes = createKernelMeshBuilder({
+    layout: options.layout,
+    materialSlotNames: materialSlots.map((slot) => slot.slotName),
+    ...(options.vertexCapacity === undefined ? {} : { vertexCapacity: options.vertexCapacity }),
+    ...(options.indexCapacity === undefined ? {} : { indexCapacity: options.indexCapacity }),
+    ...(options.backend === undefined ? {} : { backend: options.backend }),
+  });
+  if (!kbRes.ok) return kernelFailure(kbRes.error);
+  const kb: KernelMeshBuilder = kbRes.value;
+
+  return ok({
+    get backend() {
+      return kb.backend;
+    },
+    get disposed() {
+      return kb.disposed;
+    },
+    allocateVertices: (count: number) => mapKernelResult(kb.allocateVertices(count)),
+    allocateIndices: (count: number) => mapKernelResult(kb.allocateIndices(count)),
+    addSubmesh: (submesh: MeshBuilderSubmesh) => mapKernelResult(kb.addSubmesh(submesh)),
+    build(buildOptions: StagingMeshBuildOptions = {}) {
+      const storage = buildOptions.attributeStorage ?? 'interleaved';
+      const built = kb.build({
+        outputMode: storage === 'interleaved' ? 'interleaved' : 'interleaved-with-channels',
+        ...(buildOptions.dispose === undefined ? {} : { dispose: buildOptions.dispose }),
+      });
+      if (!built.ok) return kernelFailure(built.error);
+      return ok(
+        rawToMeshAsset(
+          built.value,
+          materialSlots,
+          storage === 'interleaved' ? 'interleaved' : undefined,
+        ),
+      );
+    },
+    dispose: () => kb.dispose(),
+  });
 }

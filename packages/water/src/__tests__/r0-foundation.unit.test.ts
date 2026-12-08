@@ -848,6 +848,10 @@ describe('water R0 meters and Pack lifecycle', () => {
         grid,
       })
       .unwrap();
+    const stagedLineage = system.bakedQueryLineage(guidValue, 'candidate');
+    expect(stagedLineage).toEqual(grid.lineage);
+    expect(Object.isFrozen(stagedLineage)).toBe(true);
+    expect(system.bakedQueryLineage(guidValue, 'accepted')).toBeUndefined();
     const outputGeneration = system.bakedQueryGridCandidateOutputGeneration(
       guidValue,
       mounted.sceneGeneration,
@@ -866,6 +870,8 @@ describe('water R0 meters and Pack lifecycle', () => {
         digest: 'sha256:native-river-bake',
       })
       .unwrap();
+    expect(system.bakedQueryLineage(guidValue, 'accepted')).toEqual(stagedLineage);
+    expect(system.bakedQueryLineage(guidValue, 'candidate')).toBeUndefined();
     const accepted = requireWaterValue(system.snapshot(guidValue));
     const collisionReceipt = accepted.outputReceipts.collision;
     const bakeRevision = system.bakedQueryRevision;

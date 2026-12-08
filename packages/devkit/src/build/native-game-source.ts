@@ -1,5 +1,20 @@
+import { readdir, readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
 import type { DevKitAppOptions } from '../plugin-build.js';
 import type { ProjectFacts } from '../types.js';
+
+/** The bootstrap face and all Unicode subsets share the installed font stylesheet. */
+export async function emitNativeUiFonts(emit: (fileName: string, bytes: Uint8Array) => void) {
+  const root = dirname(
+    createRequire(import.meta.url).resolve('@fontsource-variable/noto-sans-sc/package.json'),
+  );
+  const subsets = (await readdir(resolve(root, 'files')))
+    .filter((file) => file.endsWith('.woff2'))
+    .map((file) => `files/${file}`);
+  for (const file of ['LICENSE', 'index.css', ...subsets])
+    emit(`ui-fonts/${file}`, await readFile(resolve(root, file)));
+}
 
 export function nativeWasmPackages(physics: readonly ('2' | '3')[]) {
   const packageName = '@forgeax/engine-physics-rapier';
@@ -50,55 +65,36 @@ import { runtimeBinding } from 'virtual:forgeax/pack-runtime';
 ${target === 'wechat' ? "import { createWechatWasmHost } from '@forgeax/engine/platform-wechat';" : ''}
 import { initBasisTranscoder } from '@forgeax/engine/codec';
 ${physics.map((dimension) => `import { initializeNativeRapier${dimension}D } from '@forgeax/engine/physics-rapier${dimension}d/native';`).join('\n')}
-export async function activate({ app, graphics, ui, canvas, gameProjection, generation, signal, active, wasm, input, saves, files, audio }) {
+export async function activate({ app, graphics, ui, canvas, gameProjection, generation, signal, active, wasm, input, saves, files, audio, fullscreen, caseCapture }) {
   const wasmHost = ${target === 'wechat' ? "name => createWechatWasmHost({ wx, WXWebAssembly }, 'payload/wasm/' + name + '.wasm.br').unwrap()" : 'wasm'};
   await initBasisTranscoder(wasmHost('basis_transcoder'));
   ${physics.map((dimension) => `const physics${dimension} = await initializeNativeRapier${dimension}D(wasmHost('rapier${dimension}d')); if (physics${dimension}.code) throw physics${dimension};`).join('\n')}
-  const lifetime = new AbortController();
-  const abort = () => lifetime.abort();
-  signal.addEventListener('abort', abort, { once: true });
-  if (signal.aborted) abort();
-  const fibers = [];
-  const channel = new MessageChannel();
-  const assets = graphics.assets;
+  const lifetime = new AbortController(), abort = () => lifetime.abort();
+  signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
+  const fibers = [], channel = new MessageChannel(), assets = graphics.assets;
   let disposed = false;
   const cleanup = async () => {
-    if (disposed) return;
-    disposed = true; lifetime.abort(); signal.removeEventListener('abort', abort);
+    if (disposed) return; disposed = true; lifetime.abort(); signal.removeEventListener('abort', abort);
     const failures = [];
     for (const fiber of fibers.reverse()) { try { await fiber.dispose(); } catch (error) { failures.push(error); } }
     channel.port1.close(); channel.port2.close();
     if (failures.length) throw new AggregateError(failures, ${JSON.stringify(`${target} game cleanup failed`)});
   };
   try {
-  for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), statePlugin(), gameHostPlugin({ app, assets, canvas,
-    drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }),
-    renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection,
-    startupTimeoutMs: ${startupTimeout},
-    ...(saves === undefined ? {} : { saves }),
-    ...(files === undefined ? {} : { files }),
-    ...(audio === undefined ? {} : { audio }),
-    controlMode: ${target === 'desktop' ? 'input.controlMode' : "{ read: () => 'touch', subscribe: () => () => {} }"},
-    setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed),
-  })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
-  if (engineRoot !== null) {
-    const mounted = await activateExecutionRoot(app.pluginContext, { guid: engineRoot }, { signal: lifetime.signal, timeoutMs: ${startupTimeout} });
-    fibers.push(mounted.fiber);
-  }
-  if (frontendRoot !== null && active()) {
-    const frontend = app.pluginContext.isolate('assets').isolate('gameHost').isolate('pluginPrograms');
-    const provider = frontend.plugin({ name: ${JSON.stringify(`${target}-frontend`)}, provide: ['assets', 'gameHost', 'pluginPrograms'], apply(ctx) {
-      const runtime = app.pluginContext.runtimePacks;
-      const reader = new AssetRegistry({ catalog: runtime.catalog, fetcher: runtime.fetcher, scopeId: runtimeBinding.scopeId });
-      ctx.provide('assets', reader); ctx.effect(() => () => reader.dispose());
-      ctx.provide('gameHost', { ...app.pluginContext.gameHost, port: channel.port2 });
-      ctx.provide('pluginPrograms', frontendPrograms(${JSON.stringify(`${target}-`)} + generation, 'frontend', generation));
-    } });
-    fibers.push(provider); await provider.await();
-    const mounted = await activateExecutionRoot(frontend, { guid: frontendRoot }, { signal: lifetime.signal, timeoutMs: ${startupTimeout} });
-    fibers.push(mounted.fiber);
-  }
-  return { dispose: cleanup };
+    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), statePlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'desktop' ? 'input.controlMode' : "{ read: () => 'touch', subscribe: () => () => {} }"}, setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
+    if (engineRoot !== null) fibers.push((await activateExecutionRoot(app.pluginContext, { guid: engineRoot }, { signal: lifetime.signal, timeoutMs: ${startupTimeout} })).fiber);
+    if (frontendRoot !== null && active()) {
+      const frontend = app.pluginContext.isolate('assets').isolate('gameHost').isolate('pluginPrograms');
+      const provider = frontend.plugin({ name: ${JSON.stringify(`${target}-frontend`)}, provide: ['assets', 'gameHost', 'pluginPrograms'], apply(ctx) {
+        const runtime = app.pluginContext.runtimePacks, reader = new AssetRegistry({ catalog: runtime.catalog, fetcher: runtime.fetcher, scopeId: runtimeBinding.scopeId });
+        ctx.provide('assets', reader); ctx.effect(() => () => reader.dispose());
+        ctx.provide('gameHost', { ...app.pluginContext.gameHost, port: channel.port2 });
+        ctx.provide('pluginPrograms', frontendPrograms(${JSON.stringify(`${target}-`)} + generation, 'frontend', generation));
+      } });
+      fibers.push(provider); await provider.await();
+      fibers.push((await activateExecutionRoot(frontend, { guid: frontendRoot }, { signal: lifetime.signal, timeoutMs: ${startupTimeout} })).fiber);
+    }
+    return { dispose: cleanup };
   } catch (error) {
     try { await cleanup(); } catch (cleanupError) { throw new AggregateError([error, cleanupError], ${JSON.stringify(`${target} game activation failed`)}, { cause: error }); }
     throw error;

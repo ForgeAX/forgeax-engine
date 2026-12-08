@@ -224,7 +224,7 @@ try {
         h.app.world.assets.release(markerMaterial).unwrap();
         const root = h.app.assets.read(h.app.world.get(h.subjects.terrain, Terrain).unwrap().asset)
           .unwrap();
-        const material = h.app.world.assets.create(Materials.standard({ baseColor: [0.8, 0.02, 0.01, 1], roughness: 0.25 })).unwrap();
+        const material = h.app.world.assets.create(Materials.decal({ baseColor: [0.8, 0.02, 0.01, 1], roughness: 0.25 })).unwrap();
         const decal = h.app.world
           .spawn(
             {

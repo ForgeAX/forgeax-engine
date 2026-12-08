@@ -1,7 +1,6 @@
 import {
   defineComponent,
   defineResource,
-  defineSystem,
   type EntityHandle,
   type World,
 } from '@forgeax/engine-ecs';
@@ -14,7 +13,7 @@ import type { DispatchList } from '../render-system-extract';
 import { RenderPhaseSortOrder } from '../system-order';
 import { TransparentSortCache, type TransparentSortRows } from '../systems/transparent-dispatch';
 import { RenderQueue } from './render-world';
-import { requireViewField } from './view-field';
+import { addViewEachSystem, attachViewState, requireViewState } from './view-field';
 
 export const RENDER_PHASE_SORT_SYSTEM = 'render-phase-sort';
 
@@ -63,12 +62,9 @@ export const ViewPhases = defineComponent('ViewPhases', { state: 'unique<ViewPha
 /** A view entity's phase queue, created on first use. */
 export function viewPhaseQueue(world: World, entity: EntityHandle): ViewPhaseQueue {
   if (!world.hasComponent(entity, ViewPhases)) {
-    const state = world.allocUniqueRef('ViewPhaseQueue', new ViewPhaseQueue());
-    world.addComponent(entity, { component: ViewPhases, data: { state } }).unwrap();
+    attachViewState(world, entity, ViewPhases, new ViewPhaseQueue(), 'ViewPhaseQueue');
   }
-  return world
-    .resolveUniqueRef<ViewPhaseQueue>(requireViewField(world, entity, ViewPhases, 'state'))
-    .unwrap();
+  return requireViewState<ViewPhaseQueue>(world, entity, ViewPhases);
 }
 
 /** Transparent-sort counters of a view, or undefined before it queued. */
@@ -89,28 +85,20 @@ export function viewPhaseInspection(
 export function registerQueueSystems(world: World): void {
   if (world.hasResource(QueueSystems)) return;
   world.insertResource(QueueSystems, true);
-  const systemToken1 = defineSystem({
-    sets: [RenderPhaseSortOrder],
-    commands: 'none',
+  addViewEachSystem(world, RenderQueue, {
+    set: RenderPhaseSortOrder,
     name: RENDER_PHASE_SORT_SYSTEM,
-    queries: [{ read: [ViewPhases] }],
-    fn: (world, [views]) => {
-      views.forEach((row) => {
-        const entity = row.entity;
-
-        const queue = world
-          .resolveUniqueRef<ViewPhaseQueue>(requireViewField(world, entity, ViewPhases, 'state'))
-          .unwrap();
-        const input = queue.staged;
-        if (input === undefined) return;
-        queue.staged = undefined;
-        queue.ordered = runProfiledRenderPhase(input.profile, 'sort', () =>
-          queue.transparent.sort(input.dispatch, input.scope, input.cameras, input.rows),
-        );
-      });
+    read: [ViewPhases],
+    each: (w, entity) => {
+      const queue = requireViewState<ViewPhaseQueue>(w, entity, ViewPhases);
+      const input = queue.staged;
+      if (input === undefined) return;
+      queue.staged = undefined;
+      queue.ordered = runProfiledRenderPhase(input.profile, 'sort', () =>
+        queue.transparent.sort(input.dispatch, input.scope, input.cameras, input.rows),
+      );
     },
   });
-  world.addSystem(RenderQueue, systemToken1).unwrap();
 }
 
 const QueueSystems = defineResource<boolean>('QueueSystems');

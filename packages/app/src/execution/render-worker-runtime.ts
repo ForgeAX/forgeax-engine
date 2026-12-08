@@ -57,24 +57,28 @@ import {
   type RhiRemoteCaptureCompletion,
 } from '../internal/rhi-capture';
 import { attachWorkerRhiRecorder } from '../internal/worker-rhi-capture';
-import { DEFAULT_LEVEL_WORK_SLICE_MS } from '../levels/work-slice';
+import { DEFAULT_LEVEL_WORK_SLICE_MS } from '../levels/app-level-owner';
 import { type PreparedExecutionBootstrap, prepareBootstrapEntry } from './bootstrap-entry';
-import type { ClosedLevelRowRequest } from './closed-level-row-protocol';
+import type {
+  ClosedLevelFrameSelectionReceipt,
+  ClosedLevelRowRequest,
+} from './closed-level-row-protocol';
 import { emitExecutionDiagnostic, executionDiagnosticSink } from './diagnostic-events';
 import { installCarriedGpuStub } from './gpu-stub';
 import { armLinearHdr, observeLinearHdr } from './hdr-frame-observation';
 import {
+  createWorkerBundlerOptions,
   DEFAULT_RENDER_PIPELINE_CAPACITY,
+  RENDER_HOST_FIELDS,
+  rendererStartupFields,
   renderPipelineCapacityOf,
   type SerializedRenderError,
+  withCompletedFrameEvidence,
+  withFrameReceiptEvidence,
 } from './protocol';
 import { RenderClosedLevelRows } from './render-closed-level-rows';
-import { drainRenderCompletion, joinRenderCompletion } from './render-completion';
-import { RenderDrawTiming } from './render-draw-timing';
 import { RenderLevelDeviceWork } from './render-level-device-work';
-import { RenderLevelFrameSelection } from './render-level-frame-selection';
 import { RenderMeshResidency } from './render-mesh-residency';
-import { RenderWorkerControlBoundary } from './render-worker-control-boundary';
 import { postRenderWorkerMessage, renderPresentation } from './render-worker-presentation';
 import type {
   CompletedMeshConsumption,
@@ -83,6 +87,240 @@ import type {
   SubmittedFeatureReceipt,
 } from './render-worker-protocol';
 import { createRenderWorkerTaskTurns, yieldRenderWorkerTaskTurn } from './render-worker-task-turn';
+
+const discardSettlement = (): undefined => undefined;
+
+/** Credit joins GPU completion and any snapshot boundary only; timing readback travels separately. */
+export function joinRenderCompletion(
+  completion: Promise<undefined>,
+  snapshotBoundary: Promise<unknown> | undefined,
+): Promise<undefined> {
+  return snapshotBoundary === undefined
+    ? completion
+    : Promise.all([completion, snapshotBoundary]).then(discardSettlement);
+}
+
+/** Retirement drains this receipt and its predecessor's retirement and yields its settled value. */
+export async function drainRenderCompletion<T>(
+  completed: Promise<T>,
+  previous: Promise<void>,
+): Promise<T | undefined> {
+  const [, own] = await Promise.allSettled([previous, completed]);
+  return own.status === 'fulfilled' ? own.value : undefined;
+}
+
+export type RenderStallReason = 'render-cpu' | 'credit' | 'simulation' | 'publication' | 'queue';
+
+export function renderStallReason(
+  previousTurnMs: number,
+  awaitMs: number,
+  queuedMs: number,
+  engineCreditWaitMs: number,
+  engineUpdateMs: number,
+): RenderStallReason {
+  const credit = Math.min(awaitMs, Math.max(0, engineCreditWaitMs));
+  const simulation = Math.min(awaitMs - credit, Math.max(0, engineUpdateMs));
+  const publication = awaitMs - credit - simulation;
+  const largest = Math.max(previousTurnMs, credit, simulation, publication, queuedMs);
+  if (previousTurnMs === largest) return 'render-cpu';
+  if (credit === largest) return 'credit';
+  if (simulation === largest) return 'simulation';
+  if (publication === largest) return 'publication';
+  return 'queue';
+}
+
+const roundTimingMs = (value: number) => Math.round(Math.max(0, value) * 100) / 100;
+
+export class RenderDrawTiming {
+  private readonly arrivals = new WeakMap<object, number>();
+  private previousStartedAt: number | undefined;
+  private previousEndedAt: number | undefined;
+  private startedAt = 0;
+  private graphCompilesAtStart = 0;
+  private pipelineCreationsAtStart = 0;
+  private presentationWait = 0;
+  intervalMs: number | undefined;
+  awaitMs = 0;
+  queuedMs = 0;
+  stallReason: RenderStallReason | undefined;
+  cpuMs = 0;
+  graphCompiles = 0;
+  pipelineCreations = 0;
+
+  constructor(
+    private readonly sources: {
+      readonly now: () => number;
+      readonly graphCompiles: () => number;
+      readonly pipelineCreations: () => number;
+    },
+  ) {}
+
+  arrive(message: object): void {
+    this.arrivals.set(message, this.sources.now());
+  }
+
+  begin(
+    message: object & { readonly engineUpdateMs?: number; readonly engineCreditWaitMs?: number },
+  ): void {
+    const startedAt = this.sources.now();
+    const arrivedAt = this.arrivals.get(message) ?? startedAt;
+    const prevStart = this.previousStartedAt;
+    const prevEnd = this.previousEndedAt ?? arrivedAt;
+    this.startedAt = startedAt;
+    this.previousStartedAt = startedAt;
+    this.intervalMs = prevStart === undefined ? undefined : startedAt - prevStart;
+    this.awaitMs = roundTimingMs(arrivedAt - prevEnd);
+    const prevPresWait = this.presentationWait;
+    this.presentationWait = 0;
+    this.queuedMs = roundTimingMs(startedAt - Math.max(arrivedAt, prevEnd) + prevPresWait);
+    this.stallReason =
+      prevStart === undefined
+        ? undefined
+        : renderStallReason(
+            prevEnd - prevStart - prevPresWait,
+            this.awaitMs,
+            this.queuedMs,
+            message.engineCreditWaitMs ?? 0,
+            message.engineUpdateMs ?? 0,
+          );
+    this.graphCompilesAtStart = this.sources.graphCompiles();
+    this.pipelineCreationsAtStart = this.sources.pipelineCreations();
+  }
+
+  resumedPresentation(waitBeganAt: number): void {
+    this.presentationWait = this.sources.now() - waitBeganAt;
+  }
+
+  submit(): void {
+    this.cpuMs = roundTimingMs(this.sources.now() - this.startedAt - this.presentationWait);
+    this.graphCompiles = this.sources.graphCompiles() - this.graphCompilesAtStart;
+    this.pipelineCreations = this.sources.pipelineCreations() - this.pipelineCreationsAtStart;
+  }
+
+  end(): void {
+    this.previousEndedAt = this.sources.now();
+  }
+}
+
+type DrawMessage = Extract<RenderWorkerInput, { kind: 'draw' }>;
+type LevelSelectionChange = Omit<
+  ClosedLevelFrameSelectionReceipt,
+  'kind' | 'frameId' | 'revision' | 'result'
+>;
+type LevelSelectionOutcome = ClosedLevelFrameSelectionReceipt['result'];
+const rejectedSelectionFrame = { ok: false, reason: 'frame' } as const;
+
+export class RenderLevelFrameSelection {
+  private readonly undo: (() => void)[] = [];
+  private readonly changes: readonly LevelSelectionChange[];
+  private rejection: Extract<LevelSelectionOutcome, { ok: false }> | undefined;
+
+  constructor(
+    private readonly message: Pick<DrawMessage, 'frameId' | 'publication' | 'worldIdentity'>,
+    selection: NonNullable<DrawMessage['groupSelection']>,
+    private readonly work: Pick<RenderLevelDeviceWork, 'select'> | undefined,
+    private readonly reply: (receipt: ClosedLevelFrameSelectionReceipt) => void,
+  ) {
+    this.changes = 'changes' in selection ? selection.changes : [selection];
+  }
+
+  readonly apply: NonNullable<PublishedRenderFrameInput['onPublicationAccepted']> = (accepted) => {
+    for (const selection of this.changes) {
+      const { id } = selection;
+      if (
+        this.message.worldIdentity !== id.worldIdentity ||
+        accepted.source !== id.publication.source ||
+        accepted.epoch !== id.publication.epoch ||
+        accepted.revision !== this.message.publication.revision ||
+        this.work === undefined
+      ) {
+        this.refuse({ ok: false, reason: 'identity' });
+        return;
+      }
+      const selected = this.work.select(selection);
+      if (!selected.ok) {
+        this.refuse(selected.error);
+        return;
+      }
+      this.undo.push(selected.value);
+    }
+  };
+
+  private rollback(): void {
+    const failures: unknown[] = [];
+    for (const undo of this.undo.reverse()) {
+      try {
+        undo();
+      } catch (cause) {
+        failures.push(cause);
+      }
+    }
+    this.undo.length = 0;
+    if (failures.length > 0) throw new AggregateError(failures, 'Level selection rollback failed');
+  }
+
+  private refuse(rejection: Extract<LevelSelectionOutcome, { ok: false }>): void {
+    this.rejection = rejection;
+    try {
+      this.rollback();
+    } catch (cause) {
+      this.rejection = { ...rejectedSelectionFrame, detail: serializableDetail(cause) };
+      throw cause;
+    }
+  }
+
+  finish(receipt: FrameReceipt | undefined): void {
+    if (this.rejection !== undefined) {
+      this.report(this.rejection);
+      return;
+    }
+    const applied = this.undo.length > 0;
+    if (applied && receipt?.presentation === 'ready') {
+      this.reportOnCompletion(receipt.completed, { ok: true });
+      return;
+    }
+    try {
+      this.rollback();
+    } catch (cause) {
+      this.report({ ...rejectedSelectionFrame, detail: serializableDetail(cause) });
+      return;
+    }
+    const detail = receipt?.presentationPendingReason;
+    if (!applied || receipt?.preparationCompleted === undefined) {
+      this.report({ ...rejectedSelectionFrame, detail });
+      return;
+    }
+    this.reportOnCompletion(receipt.preparationCompleted, { ok: false, reason: 'pending', detail });
+  }
+
+  private reportOnCompletion(
+    completed: FrameReceipt['completed'],
+    outcome: LevelSelectionOutcome,
+  ): void {
+    void completed.then(
+      (result) =>
+        this.report(
+          result.ok
+            ? outcome
+            : { ...rejectedSelectionFrame, detail: serializableDetail(result.error) },
+        ),
+      (cause: unknown) =>
+        this.report({ ...rejectedSelectionFrame, detail: serializableDetail(cause) }),
+    );
+  }
+
+  private report(result: LevelSelectionOutcome): void {
+    for (const change of this.changes)
+      this.reply({
+        kind: 'closed-level-selection-result',
+        ...change,
+        frameId: this.message.frameId,
+        revision: this.message.publication.revision,
+        result,
+      });
+  }
+}
+
 import {
   readRendererInspection,
   rendererInspectionFailure,
@@ -95,6 +333,44 @@ import type {
   ExecutionHdrObservationResult,
 } from './types';
 import { serializableDetail, workerError } from './worker-error';
+
+class RenderWorkerControlBoundary {
+  private admitted = 0;
+  private recorded = 0;
+  private readonly waiting: { through: number; start(): void }[] = [];
+  get cut(): number {
+    return this.admitted;
+  }
+  admitDraw(): void {
+    this.admitted++;
+  }
+  recordedDraw(): void {
+    this.recorded++;
+    for (let index = 0; index < this.waiting.length; ) {
+      const control = this.waiting[index];
+      if (control === undefined) break;
+      if (control.through > this.recorded) {
+        index++;
+        continue;
+      }
+      this.waiting.splice(index, 1);
+      control.start();
+    }
+  }
+  after(through: number, action: () => Promise<void>): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const start = () => {
+        try {
+          resolve(action());
+        } catch (cause) {
+          reject(cause);
+        }
+      };
+      if (through <= this.recorded) start();
+      else this.waiting.push({ through, start });
+    });
+  }
+}
 
 const nativeScope = globalThis as unknown as { close(): void };
 const scope = {
@@ -176,7 +452,6 @@ const terrainReceipts = new Map<number, FrameReceipt>();
 const captureRequests = new Map<number, WorkerCaptureRequest>();
 let synchronizeFeatures: (features: RenderPublication['features']) => Promise<void> =
   async () => {};
-type DrawMessage = Extract<RenderWorkerInput, { kind: 'draw' }>;
 let geometryRequest:
   | (Extract<RenderWorkerInput, { kind: 'geometry-observe-next' }> & {
       cancelled: boolean;
@@ -532,34 +807,19 @@ async function completeFrame(
         };
       }
     }
-    const completedFrame = () => {
-      const frame = {
+    const frame = withCompletedFrameEvidence(
+      {
         kind: 'frame-complete',
         worldIdentity: message.worldIdentity,
         frameId: message.frameId,
         deviceGeneration: receipt.deviceGeneration,
-        ...(receipt.shadowWorkload === undefined ? {} : { shadowWorkload: receipt.shadowWorkload }),
-        ...(receipt.configurationRevision === undefined
-          ? {}
-          : { configurationRevision: receipt.configurationRevision }),
-        ...(receipt.graphGeneration === undefined
-          ? {}
-          : { graphGeneration: receipt.graphGeneration }),
-        ...(receipt.barrelDistortion === undefined
-          ? {}
-          : { barrelDistortion: receipt.barrelDistortion }),
         presentation: receipt.presentation,
-        ...(receipt.presentation !== 'pending' || receipt.presentationPendingReason === undefined
-          ? {}
-          : { presentationPendingReason: receipt.presentationPendingReason }),
         engineUpdateMs: 0,
         kernelWaitMs: 0,
         renderSubmitToCompleteMs: performance.now() - submittedAt,
-      } as const;
-
-      return frame;
-    };
-    const frame = completedFrame();
+      } as const,
+      receipt,
+    );
     const publishCompletion = () => {
       let transfers = buffers;
       if (featureTextureReadbacks !== undefined || meshConsumption !== undefined) {
@@ -639,60 +899,47 @@ function createInitFailureContext(message: InitMessage): InitFailureContext {
   return { kind: 'init', identity: { ...message.identity } };
 }
 
-function receiveGeometryObserveCancel(requestId: number): void {
-  if (geometryRequest?.requestId === requestId) {
-    geometryRequest.cancelled = true;
-    if (!geometryRequest.started) geometryRequest = undefined;
+type ObserveKind = 'geometry' | 'hdr';
+type ObserveRequest<K extends ObserveKind> = Extract<
+  RenderWorkerInput,
+  { kind: K extends 'geometry' ? 'geometry-observe-next' : 'hdr-observe-next' }
+> & { cancelled: boolean; started: boolean };
+
+function receiveObserveCancel(kind: ObserveKind, requestId: number): void {
+  const current = kind === 'geometry' ? geometryRequest : hdrRequest;
+  if (current?.requestId !== requestId) return;
+  current.cancelled = true;
+  if (!current.started) {
+    if (kind === 'geometry') geometryRequest = undefined;
+    else hdrRequest = undefined;
   }
 }
 
-function receiveGeometryObserveNext(
-  message: Extract<RenderWorkerInput, { kind: 'geometry-observe-next' }>,
+function receiveObserveNext(
+  kind: ObserveKind,
+  message: Extract<RenderWorkerInput, { kind: 'geometry-observe-next' | 'hdr-observe-next' }>,
 ): void {
+  const current = kind === 'geometry' ? geometryRequest : hdrRequest;
   if (
-    geometryRequest !== undefined ||
+    current !== undefined ||
     renderer === undefined ||
-    publicationIdentity?.source !== message.identity.source ||
+    publicationIdentity === undefined ||
+    publicationIdentity.source !== message.identity.source ||
     publicationIdentity.epoch !== message.identity.epoch ||
     inspectionWorldIdentity !== message.worldIdentity
   ) {
     scope.postMessage({
-      kind: 'geometry-observation-result',
+      kind: kind === 'geometry' ? 'geometry-observation-result' : 'hdr-observation-result',
       requestId: message.requestId,
       identity: message.identity,
       worldIdentity: message.worldIdentity,
-      result: rendererInspectionFailure(
-        geometryRequest === undefined ? 'not-ready' : 'request-limit',
-      ),
-    });
-  } else geometryRequest = { ...message, cancelled: false, started: false };
-}
-
-function receiveHdrObserveCancel(requestId: number): void {
-  if (hdrRequest?.requestId === requestId) {
-    hdrRequest.cancelled = true;
-    if (!hdrRequest.started) hdrRequest = undefined;
+      result: rendererInspectionFailure(current === undefined ? 'not-ready' : 'request-limit'),
+    } as RenderWorkerOutput);
+    return;
   }
-}
-
-function receiveHdrObserveNext(
-  message: Extract<RenderWorkerInput, { kind: 'hdr-observe-next' }>,
-): void {
-  if (
-    hdrRequest !== undefined ||
-    renderer === undefined ||
-    publicationIdentity?.source !== message.identity.source ||
-    publicationIdentity.epoch !== message.identity.epoch ||
-    inspectionWorldIdentity !== message.worldIdentity
-  ) {
-    scope.postMessage({
-      kind: 'hdr-observation-result',
-      requestId: message.requestId,
-      identity: message.identity,
-      worldIdentity: message.worldIdentity,
-      result: rendererInspectionFailure(hdrRequest === undefined ? 'not-ready' : 'request-limit'),
-    });
-  } else hdrRequest = { ...message, cancelled: false, started: false };
+  const entry = { ...message, cancelled: false, started: false };
+  if (kind === 'geometry') geometryRequest = entry as ObserveRequest<'geometry'>;
+  else hdrRequest = entry as ObserveRequest<'hdr'>;
 }
 
 /** Teardown milestones from the actual cleanup awaits, with no acceptance projection. */
@@ -860,30 +1107,18 @@ async function receive(message: RenderWorkerInput): Promise<void> {
     return;
   }
   if (message.kind === 'viewport-hit') return receiveViewportHit(message);
-  if (message.kind === 'geometry-observe-cancel') {
-    receiveGeometryObserveCancel(message.requestId);
-    return;
-  }
-  if (message.kind === 'geometry-observe-next') {
-    receiveGeometryObserveNext(message);
-    return;
-  }
-  if (message.kind === 'hdr-observe-cancel') {
-    receiveHdrObserveCancel(message.requestId);
-    return;
-  }
-  if (message.kind === 'hdr-observe-next') {
-    receiveHdrObserveNext(message);
-    return;
-  }
+  if (message.kind === 'geometry-observe-cancel')
+    return receiveObserveCancel('geometry', message.requestId);
+  if (message.kind === 'geometry-observe-next') return receiveObserveNext('geometry', message);
+  if (message.kind === 'hdr-observe-cancel') return receiveObserveCancel('hdr', message.requestId);
+  if (message.kind === 'hdr-observe-next') return receiveObserveNext('hdr', message);
   if (message.kind === 'dispose') return receiveDispose();
   if (
     message.kind === 'mesh-reserve' ||
     message.kind === 'mesh-prepare' ||
     message.kind === 'mesh-release'
-  ) {
+  )
     return receiveMeshControl(message);
-  }
   if (message.kind === 'inspect') {
     sendRendererInspection(scope, message, inspectionResult(message));
     return;
@@ -1087,33 +1322,12 @@ function initRendererOptions(
     publicationSource: message.identity,
     ...(taskClient === undefined ? {} : { tasks: taskClient }),
     maxRenderShortSide: message.startup?.settings.rendering?.view?.maxRenderShortSide ?? 0,
-    ...(message.shadowWorkload === true ? { shadowWorkload: true } : {}),
-    ...(message.gpuPassTiming === undefined ? {} : { gpuPassTiming: message.gpuPassTiming }),
-    ...(message.pipelineLibrary === undefined ? {} : { pipelineLibrary: message.pipelineLibrary }),
-    ...(message.backgroundPipelineLibrary === undefined
-      ? {}
-      : { backgroundPipelineLibrary: message.backgroundPipelineLibrary }),
-    ...(message.viewportHitWarmup === true ? { viewportHitWarmup: true } : {}),
-    ...(message.backgroundPipelineLibraryConcurrency === undefined
-      ? {}
-      : { backgroundPipelineLibraryConcurrency: message.backgroundPipelineLibraryConcurrency }),
-    ...(message.outputColorSpace === undefined
-      ? {}
-      : { outputColorSpace: message.outputColorSpace }),
-    ...(message.renderBackend === undefined ? {} : { renderBackend: message.renderBackend }),
-    ...(message.staticShadowBudgetBytes === undefined
-      ? {}
-      : { staticShadowBudgetBytes: message.staticShadowBudgetBytes }),
-    ...(message.dynamicGeometryMeshBudgetBytes === undefined
-      ? {}
-      : { dynamicGeometryMeshBudgetBytes: message.dynamicGeometryMeshBudgetBytes }),
-    ...(message.assetBudgetBytes === undefined
-      ? {}
-      : { assetBudgetBytes: message.assetBudgetBytes }),
-    ...(message.featureTextureReadbackBudgetBytes === undefined
-      ? {}
-      : { featureTextureReadbackBudgetBytes: message.featureTextureReadbackBudgetBytes }),
-    ...(message.textureMipSkip === undefined ? {} : { textureMipSkip: message.textureMipSkip }),
+    ...rendererStartupFields(message, RENDER_HOST_FIELDS),
+    ...rendererStartupFields(message, [
+      'shadowWorkload',
+      'gpuPassTiming',
+      'featureTextureReadbackBudgetBytes',
+    ]),
     ...(message.startup === undefined
       ? {}
       : {
@@ -1125,12 +1339,7 @@ function initRendererOptions(
 }
 
 function initBundlerOptions(message: InitMessage): BundlerOptions {
-  return {
-    ...(message.shaderManifestUrl === undefined
-      ? {}
-      : { shaderManifestUrl: message.shaderManifestUrl }),
-    ...(message.build === undefined ? {} : { build: message.build }),
-  };
+  return createWorkerBundlerOptions(message) ?? {};
 }
 
 function isDeviceLostLifecycle(error: SerializedRenderError): boolean {
@@ -1301,6 +1510,22 @@ async function receiveInit(message: InitMessage): Promise<void> {
     {
       ...initBundlerOptions(message),
       ...(admittedShaderCatalog === undefined ? {} : { admittedShaderCatalog }),
+      ...(message.startup?.rendering.profile.renderPath !== 'forward'
+        ? {}
+        : {
+            onDeviceAdmitted({ caps, limits }) {
+              if (caps.backendKind !== 'webgpu' || failed || shuttingDown) return;
+              const maxSampledTexturesPerShaderStage = limits.maxSampledTexturesPerShaderStage;
+              scope.postMessage({
+                kind: 'device-admitted',
+                identity: message.identity,
+                capabilities: caps,
+                ...(maxSampledTexturesPerShaderStage === undefined
+                  ? {}
+                  : { maxSampledTexturesPerShaderStage }),
+              });
+            },
+          }),
     },
   );
   if (!constructed.ok) throw constructed.error;
@@ -1437,6 +1662,7 @@ function publishedFrameInput(
   onFeatureSourceCompleted: NonNullable<PublishedRenderFrameInput['onFeatureSourceCompleted']>,
   onPublicationAccepted: PublishedRenderFrameInput['onPublicationAccepted'],
 ): PublishedRenderFrameInput {
+  let sceneIndexDemandSent = false;
   return {
     publication: adoptWorkerPublicationMaterials(message.publication),
     displayFrameId: message.frameId,
@@ -1447,6 +1673,19 @@ function publishedFrameInput(
         }
       : {}),
     ...(geometryLane === undefined ? {} : { geometryLane }),
+    ...(message.sourceSceneIndexDeferred !== true
+      ? {}
+      : {
+          onSourceSceneIndexDemand: () => {
+            if (sceneIndexDemandSent) return;
+            sceneIndexDemandSent = true;
+            scope.postMessage({
+              kind: 'scene-index-demand',
+              identity: { source: message.publication.source, epoch: message.publication.epoch },
+              worldIdentity: message.worldIdentity,
+            } satisfies RenderWorkerOutput);
+          },
+        }),
     onFeatureSourceSubmitted: (identity, feedback, submission) =>
       features.push({ identity, feedback, ...(submission === undefined ? {} : { submission }) }),
     onFeatureSourceCompleted,
@@ -1515,37 +1754,34 @@ function postSubmitted(
       ? undefined
       : subtractRhiCommandCounts(commandCounts, previousCommandCounts);
   previousCommandCounts = commandCounts;
-  const submittedFrame = {
-    kind: 'frame-submitted',
-    worldIdentity: message.worldIdentity,
-    frameId: message.frameId,
-    deviceGeneration: receipt.deviceGeneration,
-    presentation: receipt.presentation,
-    ...(drawIntervalMs === undefined ? {} : { renderDrawIntervalMs: drawIntervalMs }),
-    renderDrawCpuMs: drawTiming.cpuMs,
-    renderAwaitMs: drawTiming.awaitMs,
-    renderQueuedMs: drawTiming.queuedMs,
-    renderGraphCompiles: drawTiming.graphCompiles,
-    renderPipelineCreations: drawTiming.pipelineCreations,
-    ...(message.engineUpdateMs === undefined ? {} : { engineUpdateMs: message.engineUpdateMs }),
-    ...(message.engineCreditWaitMs === undefined
-      ? {}
-      : { engineCreditWaitMs: message.engineCreditWaitMs }),
-    ...(drawTiming.stallReason === undefined ? {} : { renderStallReason: drawTiming.stallReason }),
-    ...(rhiCommands === undefined ? {} : { rhiCommands }),
-    publicationBytes: renderPublicationBytes(message.publication),
-    ...(receipt.editorAssistance === undefined
-      ? {}
-      : { editorAssistance: { ...receipt.editorAssistance, frameId: message.frameId } }),
-    ...(receipt.shadowWorkload === undefined ? {} : { shadowWorkload: receipt.shadowWorkload }),
-    ...(receipt.configurationRevision === undefined
-      ? {}
-      : { configurationRevision: receipt.configurationRevision }),
-    ...(receipt.graphGeneration === undefined ? {} : { graphGeneration: receipt.graphGeneration }),
-    ...(receipt.barrelDistortion === undefined
-      ? {}
-      : { barrelDistortion: receipt.barrelDistortion }),
-  } as const;
+  const submittedFrame = withFrameReceiptEvidence(
+    {
+      kind: 'frame-submitted',
+      worldIdentity: message.worldIdentity,
+      frameId: message.frameId,
+      deviceGeneration: receipt.deviceGeneration,
+      presentation: receipt.presentation,
+      ...(drawIntervalMs === undefined ? {} : { renderDrawIntervalMs: drawIntervalMs }),
+      renderDrawCpuMs: drawTiming.cpuMs,
+      renderAwaitMs: drawTiming.awaitMs,
+      renderQueuedMs: drawTiming.queuedMs,
+      renderGraphCompiles: drawTiming.graphCompiles,
+      renderPipelineCreations: drawTiming.pipelineCreations,
+      ...(message.engineUpdateMs === undefined ? {} : { engineUpdateMs: message.engineUpdateMs }),
+      ...(message.engineCreditWaitMs === undefined
+        ? {}
+        : { engineCreditWaitMs: message.engineCreditWaitMs }),
+      ...(drawTiming.stallReason === undefined
+        ? {}
+        : { renderStallReason: drawTiming.stallReason }),
+      ...(rhiCommands === undefined ? {} : { rhiCommands }),
+      publicationBytes: renderPublicationBytes(message.publication),
+      ...(receipt.editorAssistance === undefined
+        ? {}
+        : { editorAssistance: { ...receipt.editorAssistance, frameId: message.frameId } }),
+    } as const,
+    receipt,
+  );
   scope.postMessage({
     kind: 'submitted',
     identity: {

@@ -61,12 +61,11 @@ function probeWorker(timeoutMs: number | null, webGpuStub: boolean): Promise<Wor
       URL.revokeObjectURL(url);
       resolve(result);
     };
-    if (timeoutMs !== null) {
+    if (timeoutMs !== null)
       timeout = setTimeout(
         () => finish({ workerAnimationFrame: false, workerWebGpu: false, atomicsWait: false }),
         timeoutMs,
       );
-    }
     worker.onmessage = (event: MessageEvent<WorkerProbeResult>) => {
       finish(event.data);
     };

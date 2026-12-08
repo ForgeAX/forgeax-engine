@@ -224,7 +224,7 @@ it.each([
       ...mesh,
       attributes: rootAttributes,
       vertices: packInterleavedVertexAttributes(rootAttributes, color.length / 4).unwrap().vertices,
-      lods: [{ mesh: lowerHandle, screenCoverage: 0.5 }],
+      lods: [{ mesh: lowerHandle, screenSize: 0.5 }],
     };
     const rootHandle = assets.create(root).unwrap();
     const rootOnly = store.prepareMeshResidency(rootHandle, root, 2, scope).unwrap();

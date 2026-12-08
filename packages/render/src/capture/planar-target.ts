@@ -1,8 +1,8 @@
-import { mipmapCacheSize } from '@forgeax/engine-assets-runtime';
+import { canEncodeMipmapLevel } from '@forgeax/engine-assets-runtime';
 import type { RhiDevice } from '@forgeax/engine-rhi';
 import type { RenderTargetHost } from '../assembly/render-target-host';
 import { PlanarReflectionInvalidError } from '../components/planar-reflection';
-import type { CameraSnapshot } from '../render-contract';
+import type { CameraSnapshot, RenderTargetWrite } from '../render-contract';
 import {
   type RenderTarget,
   type RenderTargetDescriptor,
@@ -17,7 +17,7 @@ type PlanarTargetConfig = Pick<
 /** Renderer-owned lifecycle operations for the engine-owned planar mirror target. */
 export type PlanarTargetHost = Pick<
   RenderTargetHost,
-  'createRenderTarget' | 'resizeRenderTarget' | 'destroyRenderTarget'
+  'createRenderTarget' | 'createInternalRenderTarget' | 'resizeRenderTarget' | 'destroyRenderTarget'
 >;
 
 /**
@@ -54,9 +54,21 @@ export function planarReflectionLevelCount(
 const warnedDevices = new WeakSet<RhiDevice>();
 
 /**
- * Mip levels the capture graph fills and receivers sample. Generation reuses
- * the renderer-prewarmed mipmap pipeline; a device without it (a renderer
- * ready without a material manifest) keeps mip 0 and warns once.
+ * The mip demand of one capture face: an explicit target write that asked for
+ * its chain, else the face camera's planar mirror.
+ */
+export function captureFaceMipConfig(face: {
+  readonly write?: Pick<RenderTargetWrite, 'generateMipmaps'>;
+  readonly faceCamera: Pick<CameraSnapshot, 'planarReflection'>;
+}): Pick<PlanarTargetConfig, 'generateMipmaps'> | undefined {
+  return face.write?.generateMipmaps === true
+    ? { generateMipmaps: true }
+    : face.faceCamera.planarReflection;
+}
+
+/**
+ * Mip levels the capture graph fills and receivers sample. A device without
+ * a prepared pipeline or native compiler keeps mip 0 and warns once.
  */
 export function planarReflectionLevels(
   device: RhiDevice,
@@ -64,12 +76,12 @@ export function planarReflectionLevels(
   descriptor: RenderTargetDescriptor,
 ): number {
   const levels = planarReflectionLevelCount(config, descriptor);
-  if (levels <= 1 || mipmapCacheSize(device) > 0) return levels;
+  if (levels <= 1 || canEncodeMipmapLevel(device, descriptor.format)) return levels;
   if (!warnedDevices.has(device)) {
     warnedDevices.add(device);
     console.warn(
-      '[forgeax] PlanarReflection.generateMipmaps: the mipmap pipeline is not prewarmed on ' +
-        'this device; the mirror samples mip 0 only.',
+      '[forgeax] Target mip generation: the mipmap pipeline is not prewarmed on ' +
+        'this device; receivers sample mip 0 only.',
     );
   }
   return 1;
@@ -118,7 +130,10 @@ export class PlanarTargetLease {
     if (this.lease !== undefined && this.lease.host !== host) this.release();
     const descriptor = planarReflectionTargetDescriptor(extent, camera.planarReflection);
     if (this.lease === undefined) {
-      const created = host.createRenderTarget(descriptor);
+      const created =
+        host.createInternalRenderTarget === undefined
+          ? host.createRenderTarget(descriptor)
+          : host.createInternalRenderTarget(descriptor);
       if (!created.ok) throw created.error;
       this.lease = { host, target: created.value, descriptor };
       // Stage the physical now so this frame's capture can write it.

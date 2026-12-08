@@ -26,6 +26,25 @@ fn shadow_clamp_texel_to_tile(
   return min(tileMax, max(tileMin, texel));
 }
 
+// Optical thickness is filtered after evaluating Beer-Lambert for each tap.
+fn filteredSubsurfaceShadow(map : texture_depth_2d_array, uv : vec2f, scale : vec2f,
+    layer : i32, reference : f32, distanceCm : f32, farNdc : f32,
+    perspective : bool, opacity : f32) -> f32 {
+  let dims = vec2f(textureDimensions(map));
+  let texel = uv * scale * dims - 0.5;
+  let density = -0.05 * log(1.0 - min(opacity, 0.99));
+  var taps : array<f32, 4>;
+  for (var i = 0u; i < 4u; i++) {
+    let xy = vec2i(floor(texel)) + vec2i(i32(i & 1u), i32(i >> 1u));
+    let stored = textureLoad(map, clamp(xy, vec2i(0), vec2i(scale * dims) - vec2i(1)), layer, 0);
+    let delta = max(stored - reference, 0.0);
+    let thickness = distanceCm * delta / select(1.0, max(stored - farNdc, 1e-8), perspective);
+    taps[i] = exp(-density * thickness);
+  }
+  let t = fract(texel);
+  return mix(mix(taps[0], taps[1], t.x), mix(taps[2], taps[3], t.x), t.y);
+}
+
 fn shadow_load_raw_depth(
   shadowMap : texture_depth_2d_array,
   texel     : vec2<i32>,

@@ -6,11 +6,13 @@ use crate::acceleration::{
     BuildPreference, RayQueryCaps, TlasBuild, TlasDescriptor, TlasInstance, TriangleGeometry,
     TriangleGeometrySize, UpdateMode,
 };
-use crate::device::{create_native_instance, request_native_device, select_native_adapter};
+use crate::device::{
+    create_bind_group_entries, create_compute_pipeline_wgsl, create_native_instance,
+    create_storage_and_readback, map_readback_pod, request_native_device, select_native_adapter,
+};
 use crate::{NativeCapabilities, NativeError, WGPU_VERSION};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::mpsc;
 use std::time::Duration;
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
@@ -204,49 +206,29 @@ pub async fn run_batch(batch: ReferenceBatch) -> Result<ReferenceResult, NativeE
         usage: wgpu::BufferUsages::STORAGE,
     });
     let byte_size = batch.rays.len() as u64 * 32;
-    let output = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("ray-reference.hits"),
-        size: byte_size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("ray-reference.readback"),
-        size: byte_size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let shader = device.create_shader_module(wgpu::include_wgsl!("reference.wgsl"));
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("ray-reference"),
-        layout: None,
-        module: &shader,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("ray-reference"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: tlas.binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: ray_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: identity_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: output.as_entire_binding(),
-            },
+    let (output, readback) = create_storage_and_readback(
+        &device,
+        "ray-reference.hits",
+        "ray-reference.readback",
+        byte_size,
+    );
+    let pipeline = create_compute_pipeline_wgsl(
+        &device,
+        "ray-reference",
+        include_str!("reference.wgsl"),
+        "main",
+    );
+    let bindings = create_bind_group_entries(
+        &device,
+        "ray-reference",
+        &pipeline.get_bind_group_layout(0),
+        &[
+            (0, tlas.binding()),
+            (1, ray_buffer.as_entire_binding()),
+            (2, identity_buffer.as_entire_binding()),
+            (3, output.as_entire_binding()),
         ],
-    });
+    );
     let builds: Vec<_> = blases
         .iter()
         .zip(&vertices)
@@ -286,22 +268,14 @@ pub async fn run_batch(batch: ReferenceBatch) -> Result<ReferenceResult, NativeE
     if let Some(error) = scope.pop().await {
         return Err(invalid(error.to_string()));
     }
-    let (tx, rx) = mpsc::channel();
-    readback.map_async(wgpu::MapMode::Read, .., move |result| {
-        let _ = tx.send(result);
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| invalid(e.to_string()))?;
-    rx.recv_timeout(Duration::from_secs(30))
-        .map_err(|e| invalid(e.to_string()))?
-        .map_err(|e| invalid(e.to_string()))?;
-    let mapped = readback
-        .get_mapped_range(..)
-        .map_err(|e| invalid(e.to_string()))?;
-    let hits = bytemuck::cast_slice::<u8, [u32; 8]>(&mapped).to_vec();
-    drop(mapped);
-    readback.unmap();
+    let hits: Vec<[u32; 8]> = map_readback_pod(
+        &device,
+        &readback,
+        "ray-reference",
+        None,
+        Duration::from_secs(30),
+    )
+    .map_err(invalid)?;
     Ok(ReferenceResult {
         wgpu_version: WGPU_VERSION,
         capabilities: selected.capabilities,

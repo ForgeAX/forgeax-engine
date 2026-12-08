@@ -1,4 +1,39 @@
 import type { EngineWorkspaceTarget, EngineWorkspaceProject, EngineWorkspaceProjectDocument, EngineWorkspaceProjectStatus, EngineWorkspaceAsset, EngineWorkspaceCameraResult, EngineWorkspaceAssetBinding, EngineWorkspaceTargetTools, EngineWorkspacePreviewDisplay, EngineWorkspacePreviewDisplayOptions } from '@forgeax/engine/app';
+
+export type ViewportOutputMode =
+  | 'lit'
+  | 'base-color'
+  | 'world-normal'
+  | 'geometric-normal'
+  | 'metallic'
+  | 'roughness'
+  | 'material-ao'
+  | 'screen-ao'
+  | 'emissive'
+  | 'depth'
+  | 'lighting-only'
+  | 'overview';
+
+export type ViewportOutputCaveat =
+  | 'forward-only-omitted'
+  | 'msaa-suspended-for-gbuffer'
+  | 'roughness-includes-specular-aa'
+  | 'screen-ao-disabled'
+  | 'geometric-normal-unavailable-in-compact-gbuffer';
+
+export type ViewportOutputUnavailableReason =
+  | 'extension-not-installed'
+  | 'device-lacks-gbuffer'
+  | 'mode-unsupported';
+
+export interface ViewportOutputInspection {
+  readonly enabled: boolean;
+  readonly requestedMode: ViewportOutputMode;
+  readonly effectiveMode: ViewportOutputMode;
+  readonly activePath: 'native' | 'gbuffer-visualizer' | 'unavailable';
+  readonly unavailableReason?: ViewportOutputUnavailableReason | undefined;
+  readonly caveats: readonly ViewportOutputCaveat[];
+}
 import { createWorkspaceId } from './id.ts';
 export type { MaterialPreviewMesh, MaterialPreviewState } from '@forgeax/engine/app';
 export type { WorkspaceCloudMaterialInspection } from '@forgeax/engine/app';
@@ -172,6 +207,10 @@ export const VIEW_WORKSPACE_DOMAIN_OPERATION_EFFECTS = Object.freeze({
   'preview.texture.set': 'command',
   'preview.display.get': 'query',
   'preview.display.set': 'command',
+  'preview.lighting.get': 'query',
+  'preview.lighting.set': 'command',
+  'viewport.output.get': 'query',
+  'viewport.output.set': 'command',
   'camera.get': 'query',
   'camera.begin': 'command',
   'camera.update': 'command',

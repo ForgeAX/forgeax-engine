@@ -29,6 +29,7 @@ import { ClippingPlanes, extractClippingPlanes } from '../components/clipping-pl
 import { DepthOfField } from '../components/depth-of-field';
 import { LensEffects, resolveLensEffects } from '../components/lens-effects';
 import { LensFlare, resolveLensFlare } from '../components/lens-flare';
+import { LightShafts, resolveLightShafts } from '../components/light-shafts';
 import { validateChannelMask } from '../components/lighting-channels';
 import { Outline, resolveOutline } from '../components/outline';
 import {
@@ -44,6 +45,7 @@ import {
   resolveDepthOfFieldParams,
 } from '../features/depth-of-field/depth-of-field-params';
 import { resolveMotionBlurParams } from '../features/motion-blur/motion-blur-params';
+import { definedProps } from '../gpu-resource';
 import type { CameraSnapshot } from '../render-contract';
 import { collectCubeCameraSnapshots, resolveCameraTarget } from '../render-system-extract';
 import { type ActiveCamera, getActiveCamera } from '../systems/active-camera';
@@ -60,6 +62,7 @@ const CAMERA_EFFECT_COMPONENTS = [
   BarrelDistortion,
   LensEffects,
   LensFlare,
+  LightShafts,
   ClippingPlanes,
   Outline,
   PlanarReflection,
@@ -140,11 +143,6 @@ function validatePlanarReflection(
     throw new PlanarReflectionInvalidError('angleFade');
 }
 
-/** Only an explicit 0 is stored on the snapshot; the default stays implicit. */
-function taaFlickeringField(value: number): { taaFlickering?: false } {
-  return value === 0 ? { taaFlickering: false } : {};
-}
-
 /** A local submission reads its World camera columns once for declarations and extraction. */
 export class SubmissionCameras implements EnvironmentCameraReader {
   private world: World | undefined;
@@ -199,17 +197,6 @@ function ablatedBloom<T>(authored: () => T): T | 'off' {
   return renderAblation()?.bloom === false ? 'off' : authored();
 }
 
-function cameraSceneEffects(
-  inputs: CameraEffectInputs,
-): Pick<CameraSnapshot, 'ambientOcclusion' | 'screenSpaceReflection'> {
-  return {
-    ...(inputs.AmbientOcclusion === undefined ? {} : { ambientOcclusion: inputs.AmbientOcclusion }),
-    ...(inputs.ScreenSpaceReflection === undefined
-      ? {}
-      : { screenSpaceReflection: inputs.ScreenSpaceReflection }),
-  };
-}
-
 function readCameraColorLut(world: World, entity: EntityHandle): number {
   return (
     Number(world[worldRead].getFieldValue(entity, Camera, 'generatedColorLut')) ||
@@ -236,6 +223,42 @@ function checkViewDepthOfField(
   };
 }
 
+const CAMERA_SCALAR_FIELDS = [
+  'projection',
+  'fov',
+  'cullMask',
+  'orderOpaqueByLayer',
+  'near',
+  'far',
+  'postProcessing',
+  'exposureMode',
+  'exposure',
+  'temperature',
+  'tint',
+  'colorLutStrength',
+  'antialias',
+  'taaFlickering',
+  'targetLayer',
+  'historyVersion',
+  'aspect',
+  'autoAspect',
+  'left',
+  'right',
+  'bottom',
+  'top',
+  'tonemap',
+  'whitePoint',
+  'transparency',
+  'bloom',
+  'bloomThreshold',
+  'bloomQuality',
+  'bloomIntensity',
+  'bloomSmoothWidth',
+  'bloomRadius',
+  'compensationEv',
+] as const;
+type CameraScalarField = (typeof CAMERA_SCALAR_FIELDS)[number];
+
 function buildCameraSnapshots(world: World, selection: ActiveCamera | undefined): CameraSnapshot[] {
   const cameras: CameraSnapshot[] = [];
   const override = viewpointSelection(world, selection);
@@ -243,38 +266,8 @@ function buildCameraSnapshots(world: World, selection: ActiveCamera | undefined)
   for (const batch of cameraQuery.batches().unwrap()) {
     const entities = batch.entities;
     const effectColumns: CameraEffectColumns = {};
-    const cameraProjectionColumn = batch.read(Camera, 'projection');
-    const cameraFovColumn = batch.read(Camera, 'fov');
-    const cameraCullMaskColumn = batch.read(Camera, 'cullMask');
-    const cameraOpaqueOrderColumn = batch.read(Camera, 'orderOpaqueByLayer');
-    const cameraNearColumn = batch.read(Camera, 'near');
-    const cameraFarColumn = batch.read(Camera, 'far');
-    const cameraPostProcessingColumn = batch.read(Camera, 'postProcessing');
-    const cameraExposureModeColumn = batch.read(Camera, 'exposureMode');
-    const cameraExposureColumn = batch.read(Camera, 'exposure');
-    const cameraTemperatureColumn = batch.read(Camera, 'temperature');
-    const cameraTintColumn = batch.read(Camera, 'tint');
-    const cameraColorLutStrengthColumn = batch.read(Camera, 'colorLutStrength');
-    const cameraAntialiasColumn = batch.read(Camera, 'antialias');
-    const cameraTaaFlickeringColumn = batch.read(Camera, 'taaFlickering');
-    const cameraTargetLayerColumn = batch.read(Camera, 'targetLayer');
-    const cameraHistoryVersionColumn = batch.read(Camera, 'historyVersion');
-    const cameraAspectColumn = batch.read(Camera, 'aspect');
-    const cameraAutoAspectColumn = batch.read(Camera, 'autoAspect');
-    const cameraLeftColumn = batch.read(Camera, 'left');
-    const cameraRightColumn = batch.read(Camera, 'right');
-    const cameraBottomColumn = batch.read(Camera, 'bottom');
-    const cameraTopColumn = batch.read(Camera, 'top');
-    const cameraTonemapColumn = batch.read(Camera, 'tonemap');
-    const cameraWhitePointColumn = batch.read(Camera, 'whitePoint');
-    const cameraTransparencyColumn = batch.read(Camera, 'transparency');
-    const cameraBloomColumn = batch.read(Camera, 'bloom');
-    const cameraBloomThresholdColumn = batch.read(Camera, 'bloomThreshold');
-    const cameraBloomQualityColumn = batch.read(Camera, 'bloomQuality');
-    const cameraBloomIntensityColumn = batch.read(Camera, 'bloomIntensity');
-    const cameraBloomSmoothWidthColumn = batch.read(Camera, 'bloomSmoothWidth');
-    const cameraBloomRadiusColumn = batch.read(Camera, 'bloomRadius');
-    const cameraCompensationEvColumn = batch.read(Camera, 'compensationEv');
+    const cols = {} as Record<CameraScalarField, ArrayLike<number>>;
+    for (const field of CAMERA_SCALAR_FIELDS) cols[field] = batch.read(Camera, field);
 
     const selection = batch.kind === 'indexed' ? batch.rows : undefined;
     const first = batch.kind === 'range' ? batch.start : 0;
@@ -282,8 +275,9 @@ function buildCameraSnapshots(world: World, selection: ActiveCamera | undefined)
     for (let ordinal = 0; ordinal < batch.count; ordinal++) {
       const physicalRow =
         selection === undefined ? first + ordinal : (selection[ordinal] as number);
+      const num = (field: CameraScalarField): number => cols[field][physicalRow] as number;
       const entity = entities[physicalRow] as EntityHandle;
-      const postProcessing = cameraPostProcessingColumn[physicalRow] === 1;
+      const postProcessing = num('postProcessing') === 1;
       const effectInputs =
         override?.entity === entity
           ? readViewSourceEffects(world, override.viewEntity as EntityHandle)
@@ -307,17 +301,16 @@ function buildCameraSnapshots(world: World, selection: ActiveCamera | undefined)
       const planar = effectInputs.PlanarReflection;
       if (planar !== undefined) validatePlanarReflection(planar, camTarget, cameraView);
       const barrelDistortion = effectInputs.BarrelDistortion;
-      const { lensEffects, lensFlare, outline, motionBlurParams } =
+      const { lensEffects, lensFlare, lightShafts, outline, motionBlurParams } =
         resolveCameraLensInputs(effectInputs);
-      const depthOfField = effectInputs.DepthOfField;
       const dynamicResolution = effectInputs.DynamicResolution;
-      const projection = cameraProjectionFromF32(cameraProjectionColumn[physicalRow] as number);
+      const projection = cameraProjectionFromF32(num('projection'));
       const { depthOfFieldResult, depthOfFieldError } = checkViewDepthOfField(
-        depthOfField,
+        effectInputs.DepthOfField,
         projection,
-        cameraFovColumn[physicalRow] as number,
-        cameraNearColumn[physicalRow] as number,
-        cameraFarColumn[physicalRow] as number,
+        num('fov'),
+        num('near'),
+        num('far'),
       );
       const view = readEnvironmentPose(world, entity);
       if (view === undefined) continue;
@@ -325,33 +318,30 @@ function buildCameraSnapshots(world: World, selection: ActiveCamera | undefined)
       const target = resolveCameraTarget(world, camTarget);
       const captureCameraOutput = () => {
         const hasNonDefaultOutput =
-          (cameraExposureModeColumn[physicalRow] as number) !== CAMERA_EXPOSURE_MODE_MANUAL ||
-          (cameraExposureColumn[physicalRow] as number) !== 1 ||
-          (cameraTemperatureColumn[physicalRow] as number) !== 6504 ||
-          (cameraTintColumn[physicalRow] as number) !== 0 ||
+          num('exposureMode') !== CAMERA_EXPOSURE_MODE_MANUAL ||
+          num('exposure') !== 1 ||
+          num('temperature') !== 6504 ||
+          num('tint') !== 0 ||
           camColorLut !== 0 ||
-          (cameraColorLutStrengthColumn[physicalRow] as number) !==
-            Camera.fields.colorLutStrength.default;
-        const output =
-          postProcessing && hasNonDefaultOutput
-            ? {
-                exposure: cameraExposureFromColumns({
-                  exposureMode: cameraExposureModeColumn[physicalRow] as number,
-                  exposure: cameraExposureColumn[physicalRow] as number,
-                  compensationEv: cameraCompensationEvColumn[physicalRow] as number,
-                  rangeEv: readRenderArrayView(world, entity, Camera, 'rangeEv') as Float32Array,
-                  rates: readRenderArrayView(world, entity, Camera, 'rates') as Float32Array,
-                }),
-                temperature: cameraTemperatureColumn[physicalRow] as number,
-                tint: cameraTintColumn[physicalRow] as number,
-                colorLut: camColorLut,
-                colorLutStrength: cameraColorLutStrengthColumn[physicalRow] as number,
-              }
-            : undefined;
-        return output;
+          num('colorLutStrength') !== Camera.fields.colorLutStrength.default;
+        return postProcessing && hasNonDefaultOutput
+          ? {
+              exposure: cameraExposureFromColumns({
+                exposureMode: num('exposureMode'),
+                exposure: num('exposure'),
+                compensationEv: num('compensationEv'),
+                rangeEv: readRenderArrayView(world, entity, Camera, 'rangeEv') as Float32Array,
+                rates: readRenderArrayView(world, entity, Camera, 'rates') as Float32Array,
+              }),
+              temperature: num('temperature'),
+              tint: num('tint'),
+              colorLut: camColorLut,
+              colorLutStrength: num('colorLutStrength'),
+            }
+          : undefined;
       };
       const output = captureCameraOutput();
-      const requestedAntialias = antialiasFromF32(cameraAntialiasColumn[physicalRow] as number);
+      const requestedAntialias = antialiasFromF32(num('antialias'));
       const antialias = ablatedAntialias(
         postProcessing || requestedAntialias === 'msaa' ? requestedAntialias : 'none',
       );
@@ -365,27 +355,29 @@ function buildCameraSnapshots(world: World, selection: ActiveCamera | undefined)
           ? NO_CAMERA_EFFECT
           : validateBarrelDistortionParameters(barrelDistortion);
       if (!barrelDistortionResult.ok) throw barrelDistortionResult.error;
-      const stereoData = effectInputs.StereoCamera;
       const stereo =
-        stereoData === undefined
+        effectInputs.StereoCamera === undefined
           ? undefined
-          : resolveStereoCamera(stereoData, {
+          : resolveStereoCamera(effectInputs.StereoCamera, {
               projection,
-              near: cameraNearColumn[physicalRow] as number,
+              near: num('near'),
               target: target !== undefined,
               planarReflection: planar !== undefined,
             });
       // A stereo camera always composes as a view; without CameraView it covers the screen.
       const composedView = cameraView ?? (stereo === undefined ? undefined : CAMERA_VIEW_DEFAULTS);
-      assertCameraCullMask(cameraCullMaskColumn[physicalRow] as number);
-      const snapshot: CameraSnapshot = {
-        cullMask: cameraCullMaskColumn[physicalRow] as number,
-        ...(cameraOpaqueOrderColumn[physicalRow] === 1 ? { orderOpaqueByLayer: true } : {}),
+      const cullMask = num('cullMask');
+      assertCameraCullMask(cullMask);
+      const clearColor = readRenderArrayView(world, entity, Camera, 'clearColor') as Float32Array;
+      const targetLayer = num('targetLayer');
+      const snapshot: CameraSnapshot = definedProps({
+        cullMask,
+        orderOpaqueByLayer: num('orderOpaqueByLayer') === 1 ? (true as const) : undefined,
         entityKey: entity as number,
-        ...(composedView === undefined
-          ? {}
-          : {
-              view: {
+        view:
+          composedView === undefined
+            ? undefined
+            : {
                 viewport: new Float32Array(composedView.viewport),
                 order: composedView.order,
                 resolutionScale: composedView.resolutionScale,
@@ -393,77 +385,70 @@ function buildCameraSnapshots(world: World, selection: ActiveCamera | undefined)
                 updateInterval: composedView.updateInterval,
                 enabled: composedView.enabled,
               },
-            }),
-        ...(stereo === undefined ? {} : { stereo }),
-        ...(target === undefined ? {} : { target }),
-        ...(target === undefined || (cameraTargetLayerColumn[physicalRow] as number) === 0
-          ? {}
-          : { targetLayer: cameraTargetLayerColumn[physicalRow] as number }),
-        historyVersion: cameraHistoryVersionColumn[physicalRow] as number,
+        stereo,
+        target,
+        targetLayer: target === undefined || targetLayer === 0 ? undefined : targetLayer,
+        historyVersion: num('historyVersion'),
         position: mat4.getTranslation(vec3.create(), worldMat),
         world: worldMat,
-        fov: cameraFovColumn[physicalRow] as number,
-        aspect: cameraAspectColumn[physicalRow] as number,
-        autoAspect: cameraAutoAspectColumn[physicalRow] === 1,
+        fov: num('fov'),
+        aspect: num('aspect'),
+        autoAspect: num('autoAspect') === 1,
         projectionOffset: validateCameraProjectionOffset(camProjectionOffset),
-        near: cameraNearColumn[physicalRow] as number,
-        far: cameraFarColumn[physicalRow] as number,
+        near: num('near'),
+        far: num('far'),
         projection,
-        orthoLeft: cameraLeftColumn[physicalRow] as number,
-        orthoRight: cameraRightColumn[physicalRow] as number,
-        orthoBottom: cameraBottomColumn[physicalRow] as number,
-        orthoTop: cameraTopColumn[physicalRow] as number,
+        orthoLeft: num('left'),
+        orthoRight: num('right'),
+        orthoBottom: num('bottom'),
+        orthoTop: num('top'),
         postProcessing,
-        tonemap: tonemapFromF32(cameraTonemapColumn[physicalRow] as number),
-        exposure: cameraExposureColumn[physicalRow] as number,
-        whitePoint: cameraWhitePointColumn[physicalRow] as number,
-        ...(output === undefined ? {} : { output }),
+        tonemap: tonemapFromF32(num('tonemap')),
+        exposure: num('exposure'),
+        whitePoint: num('whitePoint'),
+        output,
         antialias,
-        ...taaFlickeringField(cameraTaaFlickeringColumn[physicalRow] as number),
-        transparency: transparencyFromF32(cameraTransparencyColumn[physicalRow] as number),
-        ...(!postProcessing || dynamicResolutionResult.value === undefined
-          ? {}
-          : { dynamicResolution: dynamicResolutionResult.value }),
+        taaFlickering: num('taaFlickering') === 0 ? (false as const) : undefined,
+        transparency: transparencyFromF32(num('transparency')),
+        dynamicResolution: postProcessing ? dynamicResolutionResult.value : undefined,
         bloom: !postProcessing
           ? 'off'
           : ablatedBloom(() =>
               validateCameraBloom(
-                cameraBloomColumn[physicalRow] as number,
-                cameraBloomThresholdColumn[physicalRow] as number,
-                cameraBloomIntensityColumn[physicalRow] as number,
-                cameraBloomSmoothWidthColumn[physicalRow] as number,
-                cameraBloomRadiusColumn[physicalRow] as number,
+                num('bloom'),
+                num('bloomThreshold'),
+                num('bloomIntensity'),
+                num('bloomSmoothWidth'),
+                num('bloomRadius'),
               ),
             ),
-        bloomQuality: bloomQualityFromF32(cameraBloomQualityColumn[physicalRow] as number),
-        bloomThreshold: cameraBloomThresholdColumn[physicalRow] as number,
-        bloomIntensity: cameraBloomIntensityColumn[physicalRow] as number,
-        bloomSmoothWidth: cameraBloomSmoothWidthColumn[physicalRow] as number,
-        bloomRadius: cameraBloomRadiusColumn[physicalRow] as number,
+        bloomQuality: bloomQualityFromF32(num('bloomQuality')),
+        bloomThreshold: num('bloomThreshold'),
+        bloomIntensity: num('bloomIntensity'),
+        bloomSmoothWidth: num('bloomSmoothWidth'),
+        bloomRadius: num('bloomRadius'),
         clearColor: [
-          world[worldRead].getArrayElement(entity, Camera, 'clearColor', 0) as number,
-          world[worldRead].getArrayElement(entity, Camera, 'clearColor', 1) as number,
-          world[worldRead].getArrayElement(entity, Camera, 'clearColor', 2) as number,
-          world[worldRead].getArrayElement(entity, Camera, 'clearColor', 3) as number,
-        ],
-        ...(postProcessing && depthOfFieldResult.ok && depthOfFieldResult.value !== undefined
-          ? { depthOfField: depthOfFieldResult.value }
-          : {}),
-        ...(!postProcessing || depthOfFieldError === undefined ? {} : { depthOfFieldError }),
-        ...(!postProcessing || motionBlurParams === undefined
-          ? {}
-          : {
+          clearColor[0] as number,
+          clearColor[1] as number,
+          clearColor[2] as number,
+          clearColor[3] as number,
+        ] as [number, number, number, number],
+        ...(postProcessing
+          ? {
+              depthOfField: depthOfFieldResult.ok ? depthOfFieldResult.value : undefined,
+              depthOfFieldError,
               motionBlur: motionBlurParams,
-            }),
-        ...(clipping === undefined ? {} : { clipping }),
-        ...(outline === undefined || !postProcessing ? {} : { outline: outline }),
-        ...(lensEffects === undefined || !postProcessing ? {} : { lensEffects: lensEffects }),
-        ...(lensFlare === undefined || !postProcessing ? {} : { lensFlare: lensFlare }),
-        ...(!postProcessing || barrelDistortionResult.value === undefined
-          ? {}
-          : { barrelDistortion: barrelDistortionResult.value }),
-        ...cameraSceneEffects(effectInputs),
-      };
+              outline,
+              lensEffects,
+              lensFlare,
+              lightShafts,
+              barrelDistortion: barrelDistortionResult.value,
+            }
+          : {}),
+        clipping,
+        ambientOcclusion: effectInputs.AmbientOcclusion,
+        screenSpaceReflection: effectInputs.ScreenSpaceReflection,
+      });
 
       cameras.push(snapshot);
       if (planar !== undefined) cameras.push(planarCaptureSnapshot(world, snapshot, planar));
@@ -492,21 +477,9 @@ type CameraQuery = ReturnType<ReturnType<typeof collectCameraSnapshotsQuery>['un
 type CameraBatch =
   ReturnType<ReturnType<CameraQuery['batches']>['unwrap']> extends Iterable<infer B> ? B : never;
 
-interface CameraEffectInputs {
-  CameraView?: ShapeOf<SchemaOf<typeof CameraView>>;
-  ClippingPlanes?: ShapeOf<SchemaOf<typeof ClippingPlanes>>;
-  PlanarReflection?: ShapeOf<SchemaOf<typeof PlanarReflection>>;
-  MotionBlur?: ShapeOf<SchemaOf<typeof MotionBlur>>;
-  BarrelDistortion?: ShapeOf<SchemaOf<typeof BarrelDistortion>>;
-  LensEffects?: ShapeOf<SchemaOf<typeof LensEffects>>;
-  LensFlare?: ShapeOf<SchemaOf<typeof LensFlare>>;
-  Outline?: ShapeOf<SchemaOf<typeof Outline>>;
-  DepthOfField?: ShapeOf<SchemaOf<typeof DepthOfField>>;
-  DynamicResolution?: ShapeOf<SchemaOf<typeof DynamicResolution>>;
-  ScreenSpaceReflection?: ShapeOf<SchemaOf<typeof ScreenSpaceReflection>>;
-  AmbientOcclusion?: ShapeOf<SchemaOf<typeof AmbientOcclusion>>;
-  StereoCamera?: ShapeOf<SchemaOf<typeof StereoCamera>>;
-}
+type CameraEffectInputs = {
+  [C in (typeof CAMERA_EFFECT_COMPONENTS)[number] as C['name']]?: ShapeOf<SchemaOf<C>>;
+};
 
 function viewpointSelection(
   world: World,
@@ -536,11 +509,150 @@ function readViewSourceEffects(world: World, entity: EntityHandle): CameraEffect
 }
 
 /** Borrowed columns stay inside one live batch; no cached view escapes a snapshot. */
-type CameraEffectColumns = {
-  [C in keyof CameraEffectInputs]?: Partial<
-    Record<keyof NonNullable<CameraEffectInputs[C]>, ArrayLike<number> | undefined>
-  >;
-};
+type CameraEffectColumns = Record<string, Record<string, ArrayLike<number> | undefined>>;
+
+interface CameraEffectReadSpec {
+  readonly component: import('@forgeax/engine-ecs').Component;
+  readonly nums?: readonly string[];
+  readonly numDefaults?: Readonly<Record<string, number>>;
+  readonly bool1?: readonly string[];
+  readonly boolNonZero?: readonly string[];
+  readonly arrays?: readonly string[];
+  readonly fields?: readonly string[];
+  readonly spreadBase?: boolean;
+}
+
+const CAMERA_EFFECT_SPECS: readonly CameraEffectReadSpec[] = [
+  {
+    component: CameraView,
+    nums: ['order', 'resolutionScale', 'maxRenderShortSide', 'updateInterval'],
+    bool1: ['enabled'],
+    arrays: ['viewport'],
+  },
+  {
+    component: ClippingPlanes,
+    nums: ['count'],
+    bool1: ['intersection', 'clipShadows', 'caps'],
+    arrays: ['planes'],
+  },
+  {
+    component: PlanarReflection,
+    nums: [
+      'distance',
+      'clipBias',
+      'distanceFadeStartM',
+      'distanceFadeEndM',
+      'angleFadeStartDegrees',
+      'angleFadeEndDegrees',
+      'captureCullMask',
+      'captureExtraFovDegrees',
+      'updateIntervalFrames',
+      'requestVersion',
+    ],
+    numDefaults: { distortion: 0, resolutionScale: 1 },
+    bool1: ['generateMipmaps'],
+    arrays: ['normal'],
+    fields: ['target'],
+  },
+  {
+    component: MotionBlur,
+    nums: ['shutterAngle', 'maxRadiusPixels', 'sampleCount', 'targetFps'],
+  },
+  { component: BarrelDistortion, nums: ['strength', 'centerX', 'centerY'] },
+  {
+    component: LensEffects,
+    nums: [
+      'vignetteIntensity',
+      'vignetteRadius',
+      'vignetteSoftness',
+      'chromaticAberration',
+      'chromaticAberrationStartOffset',
+      'grainIntensity',
+      'grainSize',
+    ],
+    arrays: ['vignetteColor'],
+  },
+  {
+    component: LensFlare,
+    nums: ['intensity', 'threshold', 'bokehSize'],
+    arrays: ['tint', 'ghostTints', 'ghostScales'],
+  },
+  {
+    component: LightShafts,
+    nums: [
+      'intensity',
+      'threshold',
+      'maxBrightness',
+      'falloffRadius',
+      'occlusionDepthRange',
+      'samples',
+    ],
+    arrays: ['tint'],
+  },
+  {
+    component: Outline,
+    spreadBase: true,
+    nums: ['width', 'occlusion'],
+    arrays: ['entities', 'visibleColor', 'hiddenColor'],
+  },
+  {
+    component: DepthOfField,
+    nums: ['focusDistance', 'fStop', 'sensorHeight', 'maxRadiusPixels', 'quality', 'blurSide'],
+  },
+  { component: DynamicResolution, nums: ['targetGpuMs', 'minScale', 'maxScale'] },
+  { component: ScreenSpaceReflection, nums: ['maxDistance', 'thickness', 'maxRoughness'] },
+  {
+    component: AmbientOcclusion,
+    nums: ['radius', 'bias', 'intensity', 'power', 'fadeDistance', 'fadeRadius', 'quality'],
+    boolNonZero: ['enabled'],
+  },
+  {
+    component: StereoCamera,
+    nums: ['eyeSeparation', 'convergence', 'layout'],
+    bool1: ['swapEyes'],
+  },
+];
+
+function cacheEffectColumns(
+  batch: CameraBatch,
+  spec: CameraEffectReadSpec,
+): Record<string, ArrayLike<number> | undefined> {
+  const cols: Record<string, ArrayLike<number> | undefined> = {};
+  for (const field of [
+    ...(spec.nums ?? []),
+    ...(spec.bool1 ?? []),
+    ...(spec.boolNonZero ?? []),
+    ...Object.keys(spec.numDefaults ?? {}),
+  ])
+    cols[field] = batch.read(spec.component as never, field as never) as
+      | ArrayLike<number>
+      | undefined;
+  return cols;
+}
+
+function readCameraEffectRow(
+  world: World,
+  numeric: Record<string, ArrayLike<number> | undefined>,
+  spec: CameraEffectReadSpec,
+  entity: EntityHandle,
+  physicalRow: number,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = spec.spreadBase
+    ? { ...(world.get(entity, spec.component).unwrap() as Record<string, unknown>) }
+    : {};
+  for (const field of spec.fields ?? [])
+    out[field] = world[worldRead].getFieldValue(entity, spec.component, field as never);
+  for (const field of spec.arrays ?? [])
+    out[field] = readRenderArrayView(world, entity, spec.component, field as never);
+  for (const field of spec.nums ?? []) out[field] = numeric[field]?.[physicalRow];
+  if (spec.numDefaults !== undefined) {
+    for (const [field, fallback] of Object.entries(spec.numDefaults))
+      out[field] = numeric[field]?.[physicalRow] ?? fallback;
+  }
+  for (const field of spec.bool1 ?? []) out[field] = numeric[field]?.[physicalRow] === 1;
+  for (const field of spec.boolNonZero ?? []) out[field] = numeric[field]?.[physicalRow] !== 0;
+  return out;
+}
 
 function readCameraEffectInputs(
   world: World,
@@ -549,316 +661,18 @@ function readCameraEffectInputs(
   entity: EntityHandle,
   physicalRow: number,
 ): CameraEffectInputs {
-  const inputs: CameraEffectInputs = {};
-  fillCameraCaptureInputs(world, batch, columns, entity, physicalRow, inputs);
-  fillCameraMotionInputs(world, batch, columns, entity, physicalRow, inputs);
-  fillCameraLensInputs(world, batch, columns, entity, physicalRow, inputs);
-  fillCameraOutputInputs(world, batch, columns, entity, physicalRow, inputs);
-  fillCameraLightingInputs(world, batch, columns, entity, physicalRow, inputs);
-  fillCameraCompositionInputs(world, batch, columns, entity, physicalRow, inputs);
-  return inputs;
-}
-
-function fillCameraCaptureInputs(
-  world: World,
-  batch: CameraBatch,
-  columns: CameraEffectColumns,
-  entity: EntityHandle,
-  physicalRow: number,
-  inputs: CameraEffectInputs,
-): void {
-  if (world.hasComponent(entity, CameraView)) {
-    columns.CameraView ??= {
-      order: batch.read(CameraView, 'order'),
-      resolutionScale: batch.read(CameraView, 'resolutionScale'),
-      maxRenderShortSide: batch.read(CameraView, 'maxRenderShortSide'),
-      updateInterval: batch.read(CameraView, 'updateInterval'),
-      enabled: batch.read(CameraView, 'enabled'),
-    };
-    const numeric = columns.CameraView;
-    inputs.CameraView = {
-      viewport: readRenderArrayView(world, entity, CameraView, 'viewport') as Float32Array,
-      order: numeric.order?.[physicalRow] as number,
-      resolutionScale: numeric.resolutionScale?.[physicalRow] as number,
-      maxRenderShortSide: numeric.maxRenderShortSide?.[physicalRow] as number,
-      updateInterval: numeric.updateInterval?.[physicalRow] as number,
-      enabled: numeric.enabled?.[physicalRow] === 1,
-    };
+  const inputs: Record<string, unknown> = {};
+  for (const spec of CAMERA_EFFECT_SPECS) {
+    if (!world.hasComponent(entity, spec.component)) continue;
+    const key = spec.component.name;
+    let numeric = columns[key];
+    if (numeric === undefined) {
+      numeric = cacheEffectColumns(batch, spec);
+      columns[key] = numeric;
+    }
+    inputs[key] = readCameraEffectRow(world, numeric, spec, entity, physicalRow);
   }
-  if (world.hasComponent(entity, ClippingPlanes)) {
-    columns.ClippingPlanes ??= {
-      count: batch.read(ClippingPlanes, 'count'),
-      intersection: batch.read(ClippingPlanes, 'intersection'),
-      clipShadows: batch.read(ClippingPlanes, 'clipShadows'),
-      caps: batch.read(ClippingPlanes, 'caps'),
-    };
-    const numeric = columns.ClippingPlanes;
-    inputs.ClippingPlanes = {
-      planes: readRenderArrayView(world, entity, ClippingPlanes, 'planes') as Float32Array,
-      count: numeric.count?.[physicalRow] as number,
-      intersection: numeric.intersection?.[physicalRow] === 1,
-      clipShadows: numeric.clipShadows?.[physicalRow] === 1,
-      caps: numeric.caps?.[physicalRow] === 1,
-    };
-  }
-  if (world.hasComponent(entity, PlanarReflection)) {
-    columns.PlanarReflection ??= {
-      distance: batch.read(PlanarReflection, 'distance'),
-      clipBias: batch.read(PlanarReflection, 'clipBias'),
-      distortion: batch.read(PlanarReflection, 'distortion'),
-      distanceFadeStartM: batch.read(PlanarReflection, 'distanceFadeStartM'),
-      distanceFadeEndM: batch.read(PlanarReflection, 'distanceFadeEndM'),
-      angleFadeStartDegrees: batch.read(PlanarReflection, 'angleFadeStartDegrees'),
-      angleFadeEndDegrees: batch.read(PlanarReflection, 'angleFadeEndDegrees'),
-      captureCullMask: batch.read(PlanarReflection, 'captureCullMask'),
-      captureExtraFovDegrees: batch.read(PlanarReflection, 'captureExtraFovDegrees'),
-      resolutionScale: batch.read(PlanarReflection, 'resolutionScale'),
-      generateMipmaps: batch.read(PlanarReflection, 'generateMipmaps'),
-      updateIntervalFrames: batch.read(PlanarReflection, 'updateIntervalFrames'),
-      requestVersion: batch.read(PlanarReflection, 'requestVersion'),
-    };
-    const numeric = columns.PlanarReflection;
-    inputs.PlanarReflection = {
-      target: world[worldRead].getFieldValue(entity, PlanarReflection, 'target') as ShapeOf<
-        SchemaOf<typeof PlanarReflection>
-      >['target'],
-      normal: readRenderArrayView(world, entity, PlanarReflection, 'normal') as Float32Array,
-      distance: numeric.distance?.[physicalRow] as number,
-      clipBias: numeric.clipBias?.[physicalRow] as number,
-      distortion: (numeric.distortion?.[physicalRow] as number | undefined) ?? 0,
-      distanceFadeStartM: numeric.distanceFadeStartM?.[physicalRow] as number,
-      distanceFadeEndM: numeric.distanceFadeEndM?.[physicalRow] as number,
-      angleFadeStartDegrees: numeric.angleFadeStartDegrees?.[physicalRow] as number,
-      angleFadeEndDegrees: numeric.angleFadeEndDegrees?.[physicalRow] as number,
-      captureCullMask: numeric.captureCullMask?.[physicalRow] as number,
-      captureExtraFovDegrees: numeric.captureExtraFovDegrees?.[physicalRow] as number,
-      resolutionScale: (numeric.resolutionScale?.[physicalRow] as number | undefined) ?? 1,
-      generateMipmaps: numeric.generateMipmaps?.[physicalRow] === 1,
-      updateIntervalFrames: numeric.updateIntervalFrames?.[physicalRow] as number,
-      requestVersion: numeric.requestVersion?.[physicalRow] as number,
-    };
-  }
-}
-
-function fillCameraMotionInputs(
-  world: World,
-  batch: CameraBatch,
-  columns: CameraEffectColumns,
-  entity: EntityHandle,
-  physicalRow: number,
-  inputs: CameraEffectInputs,
-): void {
-  if (world.hasComponent(entity, MotionBlur)) {
-    columns.MotionBlur ??= {
-      shutterAngle: batch.read(MotionBlur, 'shutterAngle'),
-      maxRadiusPixels: batch.read(MotionBlur, 'maxRadiusPixels'),
-      sampleCount: batch.read(MotionBlur, 'sampleCount'),
-      targetFps: batch.read(MotionBlur, 'targetFps'),
-    };
-    const numeric = columns.MotionBlur;
-    inputs.MotionBlur = {
-      shutterAngle: numeric.shutterAngle?.[physicalRow] as number,
-      maxRadiusPixels: numeric.maxRadiusPixels?.[physicalRow] as number,
-      sampleCount: numeric.sampleCount?.[physicalRow] as number,
-      targetFps: numeric.targetFps?.[physicalRow] as number,
-    };
-  }
-  if (world.hasComponent(entity, BarrelDistortion)) {
-    columns.BarrelDistortion ??= {
-      strength: batch.read(BarrelDistortion, 'strength'),
-      centerX: batch.read(BarrelDistortion, 'centerX'),
-      centerY: batch.read(BarrelDistortion, 'centerY'),
-    };
-    const numeric = columns.BarrelDistortion;
-    inputs.BarrelDistortion = {
-      strength: numeric.strength?.[physicalRow] as number,
-      centerX: numeric.centerX?.[physicalRow] as number,
-      centerY: numeric.centerY?.[physicalRow] as number,
-    };
-  }
-}
-
-function fillCameraLensInputs(
-  world: World,
-  batch: CameraBatch,
-  columns: CameraEffectColumns,
-  entity: EntityHandle,
-  physicalRow: number,
-  inputs: CameraEffectInputs,
-): void {
-  if (world.hasComponent(entity, LensEffects)) {
-    columns.LensEffects ??= {
-      vignetteIntensity: batch.read(LensEffects, 'vignetteIntensity'),
-      vignetteRadius: batch.read(LensEffects, 'vignetteRadius'),
-      vignetteSoftness: batch.read(LensEffects, 'vignetteSoftness'),
-      chromaticAberration: batch.read(LensEffects, 'chromaticAberration'),
-      chromaticAberrationStartOffset: batch.read(LensEffects, 'chromaticAberrationStartOffset'),
-      grainIntensity: batch.read(LensEffects, 'grainIntensity'),
-      grainSize: batch.read(LensEffects, 'grainSize'),
-    };
-    const numeric = columns.LensEffects;
-    inputs.LensEffects = {
-      vignetteIntensity: numeric.vignetteIntensity?.[physicalRow] as number,
-      vignetteRadius: numeric.vignetteRadius?.[physicalRow] as number,
-      vignetteSoftness: numeric.vignetteSoftness?.[physicalRow] as number,
-      vignetteColor: readRenderArrayView(
-        world,
-        entity,
-        LensEffects,
-        'vignetteColor',
-      ) as Float32Array,
-      chromaticAberration: numeric.chromaticAberration?.[physicalRow] as number,
-      chromaticAberrationStartOffset: numeric.chromaticAberrationStartOffset?.[
-        physicalRow
-      ] as number,
-      grainIntensity: numeric.grainIntensity?.[physicalRow] as number,
-      grainSize: numeric.grainSize?.[physicalRow] as number,
-    };
-  }
-  if (world.hasComponent(entity, LensFlare)) {
-    columns.LensFlare ??= {
-      intensity: batch.read(LensFlare, 'intensity'),
-      threshold: batch.read(LensFlare, 'threshold'),
-      bokehSize: batch.read(LensFlare, 'bokehSize'),
-    };
-    const numeric = columns.LensFlare;
-    inputs.LensFlare = {
-      intensity: numeric.intensity?.[physicalRow] as number,
-      threshold: numeric.threshold?.[physicalRow] as number,
-      bokehSize: numeric.bokehSize?.[physicalRow] as number,
-      tint: readRenderArrayView(world, entity, LensFlare, 'tint') as Float32Array,
-      ghostTints: readRenderArrayView(world, entity, LensFlare, 'ghostTints') as Float32Array,
-      ghostScales: readRenderArrayView(world, entity, LensFlare, 'ghostScales') as Float32Array,
-    };
-  }
-}
-
-function fillCameraOutputInputs(
-  world: World,
-  batch: CameraBatch,
-  columns: CameraEffectColumns,
-  entity: EntityHandle,
-  physicalRow: number,
-  inputs: CameraEffectInputs,
-): void {
-  if (world.hasComponent(entity, Outline)) {
-    columns.Outline ??= {
-      width: batch.read(Outline, 'width'),
-      occlusion: batch.read(Outline, 'occlusion'),
-    };
-    const numeric = columns.Outline;
-    inputs.Outline = {
-      ...world.get(entity, Outline).unwrap(),
-      entities: readRenderArrayView(world, entity, Outline, 'entities') as Uint32Array,
-      visibleColor: readRenderArrayView(world, entity, Outline, 'visibleColor') as Float32Array,
-      hiddenColor: readRenderArrayView(world, entity, Outline, 'hiddenColor') as Float32Array,
-      width: numeric.width?.[physicalRow] as number,
-      occlusion: numeric.occlusion?.[physicalRow] as number,
-    };
-  }
-  if (world.hasComponent(entity, DepthOfField)) {
-    columns.DepthOfField ??= {
-      focusDistance: batch.read(DepthOfField, 'focusDistance'),
-      fStop: batch.read(DepthOfField, 'fStop'),
-      sensorHeight: batch.read(DepthOfField, 'sensorHeight'),
-      maxRadiusPixels: batch.read(DepthOfField, 'maxRadiusPixels'),
-      quality: batch.read(DepthOfField, 'quality'),
-      blurSide: batch.read(DepthOfField, 'blurSide'),
-    };
-    const numeric = columns.DepthOfField;
-    inputs.DepthOfField = {
-      focusDistance: numeric.focusDistance?.[physicalRow] as number,
-      fStop: numeric.fStop?.[physicalRow] as number,
-      sensorHeight: numeric.sensorHeight?.[physicalRow] as number,
-      maxRadiusPixels: numeric.maxRadiusPixels?.[physicalRow] as number,
-      quality: numeric.quality?.[physicalRow] as number,
-      blurSide: numeric.blurSide?.[physicalRow] as number,
-    };
-  }
-  if (world.hasComponent(entity, DynamicResolution)) {
-    columns.DynamicResolution ??= {
-      targetGpuMs: batch.read(DynamicResolution, 'targetGpuMs'),
-      minScale: batch.read(DynamicResolution, 'minScale'),
-      maxScale: batch.read(DynamicResolution, 'maxScale'),
-    };
-    const numeric = columns.DynamicResolution;
-    inputs.DynamicResolution = {
-      targetGpuMs: numeric.targetGpuMs?.[physicalRow] as number,
-      minScale: numeric.minScale?.[physicalRow] as number,
-      maxScale: numeric.maxScale?.[physicalRow] as number,
-    };
-  }
-}
-
-function fillCameraLightingInputs(
-  world: World,
-  batch: CameraBatch,
-  columns: CameraEffectColumns,
-  entity: EntityHandle,
-  physicalRow: number,
-  inputs: CameraEffectInputs,
-): void {
-  if (world.hasComponent(entity, ScreenSpaceReflection)) {
-    columns.ScreenSpaceReflection ??= {
-      maxDistance: batch.read(ScreenSpaceReflection, 'maxDistance'),
-      thickness: batch.read(ScreenSpaceReflection, 'thickness'),
-      maxRoughness: batch.read(ScreenSpaceReflection, 'maxRoughness'),
-    };
-    const numeric = columns.ScreenSpaceReflection;
-    inputs.ScreenSpaceReflection = {
-      maxDistance: numeric.maxDistance?.[physicalRow] as number,
-      thickness: numeric.thickness?.[physicalRow] as number,
-      maxRoughness: numeric.maxRoughness?.[physicalRow] as number,
-    };
-  }
-  if (world.hasComponent(entity, AmbientOcclusion)) {
-    columns.AmbientOcclusion ??= {
-      enabled: batch.read(AmbientOcclusion, 'enabled'),
-      radius: batch.read(AmbientOcclusion, 'radius'),
-      bias: batch.read(AmbientOcclusion, 'bias'),
-      intensity: batch.read(AmbientOcclusion, 'intensity'),
-      power: batch.read(AmbientOcclusion, 'power'),
-      fadeDistance: batch.read(AmbientOcclusion, 'fadeDistance'),
-      fadeRadius: batch.read(AmbientOcclusion, 'fadeRadius'),
-      quality: batch.read(AmbientOcclusion, 'quality'),
-    };
-    const numeric = columns.AmbientOcclusion;
-    inputs.AmbientOcclusion = {
-      enabled: numeric.enabled?.[physicalRow] !== 0,
-      radius: numeric.radius?.[physicalRow] as number,
-      bias: numeric.bias?.[physicalRow] as number,
-      intensity: numeric.intensity?.[physicalRow] as number,
-      power: numeric.power?.[physicalRow] as number,
-      fadeDistance: numeric.fadeDistance?.[physicalRow] as number,
-      fadeRadius: numeric.fadeRadius?.[physicalRow] as number,
-      quality: numeric.quality?.[physicalRow] as number,
-    };
-  }
-}
-
-function fillCameraCompositionInputs(
-  world: World,
-  batch: CameraBatch,
-  columns: CameraEffectColumns,
-  entity: EntityHandle,
-  physicalRow: number,
-  inputs: CameraEffectInputs,
-): void {
-  if (world.hasComponent(entity, StereoCamera)) {
-    columns.StereoCamera ??= {
-      eyeSeparation: batch.read(StereoCamera, 'eyeSeparation'),
-      convergence: batch.read(StereoCamera, 'convergence'),
-      layout: batch.read(StereoCamera, 'layout'),
-      swapEyes: batch.read(StereoCamera, 'swapEyes'),
-    };
-    const numeric = columns.StereoCamera;
-    inputs.StereoCamera = {
-      eyeSeparation: numeric.eyeSeparation?.[physicalRow] as number,
-      convergence: numeric.convergence?.[physicalRow] as number,
-      layout: numeric.layout?.[physicalRow] as number,
-      swapEyes: numeric.swapEyes?.[physicalRow] === 1,
-    };
-  }
+  return inputs as CameraEffectInputs;
 }
 
 // No capability escapes this collector through an absent effect.
@@ -875,7 +689,9 @@ function resolveCameraLensInputs(inputs: CameraEffectInputs) {
     inputs.MotionBlur === undefined
       ? undefined
       : resolveMotionBlurParams(inputs.MotionBlur).unwrap();
-  return { lensEffects, lensFlare, outline, motionBlurParams };
+  const lightShafts =
+    inputs.LightShafts === undefined ? undefined : resolveLightShafts(inputs.LightShafts).unwrap();
+  return { lensEffects, lensFlare, lightShafts, outline, motionBlurParams };
 }
 
 function assertCameraCullMask(mask: number): void {

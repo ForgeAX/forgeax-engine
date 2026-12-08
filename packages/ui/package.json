@@ -22,6 +22,10 @@
       "types": "./dist/preview/index.d.ts",
       "import": "./dist/preview/index.mjs"
     },
+    "./native-bundle": {
+      "types": "./dist/native-bundle.d.ts",
+      "import": "./dist/native-bundle.mjs"
+    },
     "./package.json": "./package.json",
     "./localization": {
       "types": "./dist/localization/index.d.ts",

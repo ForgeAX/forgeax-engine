@@ -1,4 +1,11 @@
-import type { DerivedShapeInput } from '@forgeax/engine-physics';
+import type { EntityHandle } from '@forgeax/engine-ecs';
+import { mat4, quat, vec3 } from '@forgeax/engine-math';
+import type {
+  DerivedPhysicsSourceTransform,
+  DerivedShapeInput,
+  PhysicsQuaternion,
+  PhysicsVector,
+} from '@forgeax/engine-physics';
 import type { ColliderDesc, RigidBody, Shape, World } from '../pkg/rapier.mjs';
 import type {
   DerivedBodyRecord,
@@ -6,6 +13,7 @@ import type {
   DerivedShapeRecord,
 } from './derived-candidate-records.js';
 import { derivedShapeHandles } from './derived-candidate-records.js';
+import { rotateVecByQuat, toRapierQuat, toRapierVec3 } from './physics-entity-records.js';
 import { spatialCompoundGroups } from './spatial-compound-groups.js';
 import { voxelRegionDelta } from './voxel-region-delta.js';
 import type { Rapier3DModule } from './wasm-loader.js';
@@ -16,62 +24,78 @@ const boxTriangles = [
 ] as const;
 type CartesianBox = { center: number[]; half: number[] } | { indices: Uint32Array };
 
+function sameArray(x: ArrayLike<number> | undefined, y: ArrayLike<number> | undefined): boolean {
+  if (x === undefined || y === undefined) return x === y;
+  if (x.length !== y.length) return false;
+  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+  return true;
+}
+
+function sameShapeGeometry(a: DerivedShapeInput, b: DerivedShapeInput): boolean {
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case 'cuboid':
+      return sameArray(a.halfExtents, (b as typeof a).halfExtents);
+    case 'sphere':
+      return a.radius === (b as typeof a).radius;
+    case 'capsule':
+    case 'cylinder':
+      return a.radius === (b as typeof a).radius && a.halfHeight === (b as typeof a).halfHeight;
+    case 'voxels':
+      return (
+        sameArray(a.voxelSize, (b as typeof a).voxelSize) &&
+        sameArray(a.regions, (b as typeof a).regions)
+      );
+    case 'heightfield': {
+      const o = b as typeof a;
+      return (
+        a.rows === o.rows &&
+        a.columns === o.columns &&
+        sameArray(a.scale, o.scale) &&
+        sameArray(a.heights, o.heights)
+      );
+    }
+    case 'trimesh': {
+      const o = b as typeof a;
+      return sameArray(a.vertices, o.vertices) && sameArray(a.indices, o.indices);
+    }
+    case 'convex-compound': {
+      const o = b as typeof a;
+      return (
+        a.nativeLayout === o.nativeLayout &&
+        a.pieces.length === o.pieces.length &&
+        a.pieces.every((piece, i) => sameArray(piece, o.pieces[i]))
+      );
+    }
+  }
+}
+
 /** Compare detached normalized inputs before borrowing an existing collider.
  * Producer revisions alone cannot authorize reuse of mutable caller geometry. */
 function sameDerivedCollider(a: DerivedShapeInput, b: DerivedShapeInput): boolean {
-  const same = (x: ArrayLike<number> | undefined, y: ArrayLike<number> | undefined) => {
-    if (x === undefined || y === undefined) return x === y;
-    if (x.length !== y.length) return false;
-    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
-    return true;
-  };
-  if (
-    a.id !== b.id ||
-    a.kind !== b.kind ||
-    !same(a.origin, b.origin) ||
-    !same(a.rotation, b.rotation) ||
-    a.friction !== b.friction ||
-    a.restitution !== b.restitution ||
-    a.density !== b.density ||
-    a.isSensor !== b.isSensor ||
-    a.collisionGroups !== b.collisionGroups ||
-    a.solverGroups !== b.solverGroups
-  )
-    return false;
-  const samePrimitiveGeometry = () => {
-    if (a.kind === 'cuboid' && b.kind === 'cuboid') return same(a.halfExtents, b.halfExtents);
-    if (a.kind === 'sphere' && b.kind === 'sphere') return a.radius === b.radius;
-    if (
-      (a.kind === 'capsule' && b.kind === 'capsule') ||
-      (a.kind === 'cylinder' && b.kind === 'cylinder')
-    )
-      return a.radius === b.radius && a.halfHeight === b.halfHeight;
-    return undefined;
-  };
-  const sameGeometry = () => {
-    if (a.kind === 'voxels' && b.kind === 'voxels')
-      return same(a.voxelSize, b.voxelSize) && same(a.regions, b.regions);
-    if (a.kind === 'heightfield' && b.kind === 'heightfield')
-      return (
-        a.rows === b.rows &&
-        a.columns === b.columns &&
-        same(a.scale, b.scale) &&
-        same(a.heights, b.heights)
-      );
-    if (a.kind === 'trimesh' && b.kind === 'trimesh')
-      return same(a.vertices, b.vertices) && same(a.indices, b.indices);
-    const primitive = samePrimitiveGeometry();
-    if (primitive !== undefined) return primitive;
-    return (
-      a.kind === 'convex-compound' &&
-      b.kind === 'convex-compound' &&
-      a.nativeLayout === b.nativeLayout &&
-      a.pieces.length === b.pieces.length &&
-      a.pieces.every((piece, i) => same(piece, b.pieces[i]))
-    );
-  };
-  return sameGeometry();
+  return (
+    a.id === b.id &&
+    sameArray(a.origin, b.origin) &&
+    sameArray(a.rotation, b.rotation) &&
+    a.friction === b.friction &&
+    a.restitution === b.restitution &&
+    a.density === b.density &&
+    a.isSensor === b.isSensor &&
+    a.collisionGroups === b.collisionGroups &&
+    a.solverGroups === b.solverGroups &&
+    sameShapeGeometry(a, b)
+  );
 }
+
+const makeShapeRecord = (
+  input: DerivedShapeInput,
+  colliderHandle: number,
+  colliderHandles?: readonly number[],
+): DerivedShapeRecord => ({
+  input: input as DerivedShapeRecord['input'],
+  colliderHandle,
+  ...(colliderHandles === undefined ? {} : { colliderHandles }),
+});
 
 /** Borrow equal committed shapes; only new disabled colliders belong to the
  * candidate's cancellation path. No committed native state changes here. */
@@ -92,27 +116,15 @@ export function stageDerivedColliders(
   try {
     for (const input of inputs) {
       const old = previous.get(input.id);
-      if (old && sameDerivedCollider(old.input, input) && derivedShapeHandles(old).every(current)) {
-        shapes.push({
-          input: input as DerivedShapeRecord['input'],
-          colliderHandle: old.colliderHandle,
-          ...(old.colliderHandles === undefined ? {} : { colliderHandles: old.colliderHandles }),
-        });
+      const oldCurrent = old !== undefined && derivedShapeHandles(old).every(current);
+      if (oldCurrent && sameDerivedCollider(old.input, input)) {
+        shapes.push(makeShapeRecord(input, old.colliderHandle, old.colliderHandles));
         shared = true;
       } else {
-        const created = create(
-          input,
-          old && derivedShapeHandles(old).every(current) ? old : undefined,
-        );
+        const created = create(input, oldCurrent ? old : undefined);
         for (const handle of created.colliderHandles ?? [created.handle])
           nativeColliders.push({ handle });
-        shapes.push({
-          input: input as DerivedShapeRecord['input'],
-          colliderHandle: created.handle,
-          ...(created.colliderHandles === undefined
-            ? {}
-            : { colliderHandles: created.colliderHandles }),
-        });
+        shapes.push(makeShapeRecord(input, created.handle, created.colliderHandles));
       }
     }
     return {
@@ -218,6 +230,28 @@ function cartesianBox(vertices: Float32Array): CartesianBox | undefined {
   return { center, half };
 }
 
+function configureDerivedCollider(
+  RAPIER: Rapier3DModule,
+  geometry: ColliderDesc,
+  shape: DerivedShapeInput,
+): ColliderDesc {
+  const desc = geometry
+    .setTranslation(shape.origin?.[0] ?? 0, shape.origin?.[1] ?? 0, shape.origin?.[2] ?? 0)
+    .setRotation(toRapierQuat(shape.rotation ?? [0, 0, 0, 1]))
+    .setFriction(shape.friction ?? 0.5)
+    .setRestitution(shape.restitution ?? 0)
+    // Disabled colliders still contribute native mass. Staging must be
+    // massless; admission assigns density only to its committed shape set.
+    .setDensity(0)
+    .setCollisionGroups(shape.collisionGroups ?? 0xffffffff)
+    .setSolverGroups(shape.solverGroups ?? 0xffffffff)
+    .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS)
+    .setActiveCollisionTypes(RAPIER.ActiveCollisionTypes.ALL)
+    .setEnabled(false);
+  if (shape.isSensor === true) desc.setSensor(true);
+  return desc;
+}
+
 /** Native descriptors consume ordinary geometry; producers own decomposition. */
 export function createDerivedColliderDesc(
   RAPIER: Rapier3DModule,
@@ -233,17 +267,13 @@ export function createDerivedColliderDesc(
   } else if (shape.kind === 'cylinder') {
     geometry = RAPIER.ColliderDesc.cylinder(shape.halfHeight, shape.radius);
   } else if (shape.kind === 'voxels') {
-    geometry = RAPIER.ColliderDesc.voxelRegions(shape.regions, {
-      x: shape.voxelSize[0],
-      y: shape.voxelSize[1],
-      z: shape.voxelSize[2],
-    });
+    geometry = RAPIER.ColliderDesc.voxelRegions(shape.regions, toRapierVec3(shape.voxelSize));
   } else if (shape.kind === 'heightfield') {
     geometry = RAPIER.ColliderDesc.heightfield(
       shape.rows,
       shape.columns,
       new Float32Array(shape.heights),
-      { x: shape.scale[0], y: shape.scale[1], z: shape.scale[2] },
+      toRapierVec3(shape.scale),
     );
   } else if (shape.kind === 'trimesh') {
     const desc = RAPIER.ColliderDesc.trimesh(
@@ -258,15 +288,7 @@ export function createDerivedColliderDesc(
     const parts: Shape[] = shape.pieces.map((vertices) => {
       const box = cartesianBox(vertices);
       const primitive = box !== undefined && 'center' in box ? box : undefined;
-      positions.push(
-        primitive
-          ? {
-              x: primitive.center[0] as number,
-              y: primitive.center[1] as number,
-              z: primitive.center[2] as number,
-            }
-          : { x: 0, y: 0, z: 0 },
-      );
+      positions.push(primitive ? toRapierVec3(primitive.center) : { x: 0, y: 0, z: 0 });
       return primitive
         ? new RAPIER.Cuboid(primitive.half[0], primitive.half[1], primitive.half[2])
         : new RAPIER.ConvexPolyhedron(
@@ -286,29 +308,7 @@ export function createDerivedColliderDesc(
           parts.map(() => ({ x: 0, y: 0, z: 0, w: 1 })),
         );
   }
-  const configureDerivedCollider = (geometry: ColliderDesc, shape: DerivedShapeInput) => {
-    const desc = geometry
-      .setTranslation(shape.origin?.[0] ?? 0, shape.origin?.[1] ?? 0, shape.origin?.[2] ?? 0)
-      .setRotation({
-        x: shape.rotation?.[0] ?? 0,
-        y: shape.rotation?.[1] ?? 0,
-        z: shape.rotation?.[2] ?? 0,
-        w: shape.rotation?.[3] ?? 1,
-      })
-      .setFriction(shape.friction ?? 0.5)
-      .setRestitution(shape.restitution ?? 0)
-      // Disabled colliders still contribute native mass. Staging must be
-      // massless; admission assigns density only to its committed shape set.
-      .setDensity(0)
-      .setCollisionGroups(shape.collisionGroups ?? 0xffffffff)
-      .setSolverGroups(shape.solverGroups ?? 0xffffffff)
-      .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS)
-      .setActiveCollisionTypes(RAPIER.ActiveCollisionTypes.ALL)
-      .setEnabled(false);
-    if (shape.isSensor === true) desc.setSensor(true);
-    return desc;
-  };
-  return configureDerivedCollider(geometry, shape);
+  return configureDerivedCollider(RAPIER, geometry, shape);
 }
 
 /** Build the complete disabled roster before returning it to the transaction owner.
@@ -338,4 +338,107 @@ export function createDerivedColliderGroup(
     for (const collider of colliders) world.removeCollider(collider, false);
     throw error;
   }
+}
+
+export interface SourceOwnedTypeRejection {
+  readonly entity: EntityHandle;
+  readonly candidateId: string;
+  readonly revision: number;
+  readonly requestedType: number;
+}
+
+function sourceGeometryNumber(value: number | undefined): number {
+  if (value === undefined)
+    throw new Error('Validated native source geometry has a missing coordinate');
+  return value;
+}
+
+export function sourceNativePose(transform: DerivedPhysicsSourceTransform): {
+  readonly position: PhysicsVector;
+  readonly rotation: PhysicsQuaternion;
+  readonly scale: PhysicsVector;
+} {
+  const p = vec3.create(),
+    r = quat.create(),
+    s = vec3.create();
+  if (!mat4.decomposeAffine(p, r, s, vec3.create(), transform.sceneMatrix))
+    throw new Error('validated source-owned Scene matrix no longer has an invertible affine pose');
+  return {
+    position: [p[0] as number, p[1] as number, p[2] as number],
+    rotation: [r[0] as number, r[1] as number, r[2] as number, r[3] as number],
+    scale: [s[0] as number, s[1] as number, s[2] as number],
+  };
+}
+
+export function projectSourceOwnedShape(
+  shape: DerivedShapeInput,
+  transform: DerivedPhysicsSourceTransform,
+): DerivedShapeInput {
+  const pose = sourceNativePose(transform);
+  const origin = shape.origin ?? [0, 0, 0];
+  const [rx, ry, rz, rw] = shape.rotation ?? [0, 0, 0, 1];
+  const [px, py, pz] = pose.position;
+  const [ix, iy, iz, iw] = [
+    -pose.rotation[0],
+    -pose.rotation[1],
+    -pose.rotation[2],
+    pose.rotation[3],
+  ];
+  const m = transform.sceneMatrix.map(sourceGeometryNumber);
+  const point: [number, number, number] = [0, 0, 0];
+  const projectVertices = (vertices: Float32Array): Float32Array => {
+    const output = new Float32Array(vertices.length - (vertices.length % 3));
+    for (let offset = 0; offset < output.length; offset += 3) {
+      rotateVecByQuat(
+        point,
+        rx,
+        ry,
+        rz,
+        rw,
+        sourceGeometryNumber(vertices[offset]),
+        sourceGeometryNumber(vertices[offset + 1]),
+        sourceGeometryNumber(vertices[offset + 2]),
+      );
+      const x = origin[0] + point[0],
+        y = origin[1] + point[1],
+        z = origin[2] + point[2];
+      rotateVecByQuat(
+        point,
+        ix,
+        iy,
+        iz,
+        iw,
+        (m[0] as number) * x + (m[4] as number) * y + (m[8] as number) * z + (m[12] as number) - px,
+        (m[1] as number) * x + (m[5] as number) * y + (m[9] as number) * z + (m[13] as number) - py,
+        (m[2] as number) * x +
+          (m[6] as number) * y +
+          (m[10] as number) * z +
+          (m[14] as number) -
+          pz,
+      );
+      output[offset] = point[0];
+      output[offset + 1] = point[1];
+      output[offset + 2] = point[2];
+    }
+    return output;
+  };
+  const resetPose = {
+    origin: [0, 0, 0] as PhysicsVector,
+    rotation: [0, 0, 0, 1] as PhysicsQuaternion,
+  };
+  if (shape.kind === 'convex-compound')
+    return { ...shape, ...resetPose, pieces: shape.pieces.map(projectVertices) };
+  if (shape.kind === 'trimesh') {
+    const indices = new Uint32Array(shape.indices);
+    const [m0 = 0, m1 = 0, m2 = 0, , m4 = 0, m5 = 0, m6 = 0, , m8 = 0, m9 = 0, m10 = 0] = m;
+    const det = m0 * (m5 * m10 - m9 * m6) - m4 * (m1 * m10 - m9 * m2) + m8 * (m1 * m6 - m5 * m2);
+    if (det < 0)
+      for (let i = 0; i < indices.length; i += 3) {
+        const second = indices[i + 1] as number;
+        indices[i + 1] = indices[i + 2] as number;
+        indices[i + 2] = second;
+      }
+    return { ...shape, ...resetPose, vertices: projectVertices(shape.vertices), indices };
+  }
+  throw new Error(`Source-owned affine transform cannot project ${shape.kind} geometry`);
 }

@@ -45,6 +45,23 @@ const until = async predicate => {
   }
   throw new Error('Workspace experience condition timed out');
 };
+const assertBottomRowLayout = async (page) => {
+  const layout = await page.waitForFunction(() => {
+    const row = document.querySelector('.fx-view-shell-bottom')?.getBoundingClientRect();
+    const tabs = document.querySelector('.fx-view-shell-bottom .dv-groupview-edge > .dv-tabs-and-actions-container')
+      ?.getBoundingClientRect();
+    const version = document.querySelector('.fx-view-version')?.getBoundingClientRect();
+    const drawer = document.querySelector('.fx-edge-drawer-portal-host > .dv-groupview-header-bottom')
+      ?.getBoundingClientRect();
+    return row && tabs && version && drawer
+      && tabs.width > 0 && version.width > 0
+      && version.top >= tabs.top && version.bottom <= tabs.bottom
+      && Math.abs(tabs.right - version.left) <= 1
+      && Math.abs(version.right - row.right) <= 1
+      && Math.abs(drawer.width - (row.width - 12)) <= 2;
+  });
+  await layout.dispose();
+};
 try {
   await mkdir(join(root, 'assets'));
   await cp(join(view, 'scripts/fixtures/scene-triangle-picking.pack.ts'), join(root, 'assets/proof.pack.ts'));
@@ -72,7 +89,7 @@ try {
   await client.call('display.bind', { root, runId: independent.runId });
   assert.equal((await client.getState()).project.root, canonicalRoot, 'CLI admits the explicit project');
   browser = await chromium.launch({
-    executablePath: process.env.FORGEAX_BROWSER_EXECUTABLE ?? '/opt/google/chrome-beta/chrome',
+    ...(process.env.FORGEAX_BROWSER_EXECUTABLE ? { executablePath: process.env.FORGEAX_BROWSER_EXECUTABLE } : { channel: process.env.FORGEAX_CHROME_CHANNEL ?? 'chrome' }),
     headless: false,
     args: ['--enable-unsafe-webgpu', '--ignore-gpu-blocklist',
       '--enable-features=Vulkan,UseSkiaRenderer,SharedArrayBuffer', '--use-vulkan=swiftshader',
@@ -116,11 +133,8 @@ try {
   await client.openAsset(scene.guid, { projectId: opened.project.id });
   await waitForRenderedViewport(game);
   await page.locator('.fx-viewport-navigation-hint').waitFor({ state: 'visible' });
-  const canvas = page.frameLocator('iframe[data-forgeax-project-document]').locator('canvas[data-forgeax-view-surface="engine-canvas"], [data-forgeax-view-surface="engine-canvas"] canvas, canvas#app').first();
-  assert.equal(await canvas.evaluate(element => {
-    const rect = element.getBoundingClientRect();
-    return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === element;
-  }), true, 'The View Shell must not obscure the Engine owner canvas or intercept its clicks');
+  const projectFrame = page.locator('iframe[data-forgeax-project-document]');
+  const canvas = projectFrame.contentFrame().locator('canvas[data-forgeax-view-surface="engine-canvas"], [data-forgeax-view-surface="engine-canvas"] canvas, canvas#app').first();
   await canvas.screenshot({ path: join(output, 'scene-before.png') });
   const target = (await client.getState()).preview.target;
   const identity = { targetId: target.targetId, targetGeneration: target.generation };
@@ -144,30 +158,56 @@ try {
     bounds = await canvas.boundingBox();
     await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
   };
-  const firstClickEvidence = await canvas.evaluateHandle(element => {
-    const input = new AbortController();
-    const events = [];
-    for (const type of ['pointerdown', 'pointerup', 'click']) {
-      element.addEventListener(type, event => {
-        if (events.length === 8) return;
-        const { left, top, width, height } = element.getBoundingClientRect();
-        events.push({ type, x: event.clientX - left, y: event.clientY - top, width, height, trusted: event.isTrusted });
-      }, { capture: true, signal: input.signal });
+  const clickSceneCenter = async () => {
+    // A dedicated Chromium target receives coordinates in the project document.
+    // Root-page mouse input can deliver the iframe origin twice on the first press.
+    const session = await page.context().newCDPSession(game).catch(error => {
+      if (error.message.includes('does not have a separate CDP session')) return undefined;
+      throw error;
+    });
+    try {
+      const evidence = await canvas.evaluateHandle(element => {
+        const controller = new AbortController();
+        const events = [];
+        for (const type of ['pointerdown', 'pointerup', 'click']) {
+          element.addEventListener(type, event => {
+            const rect = element.getBoundingClientRect();
+            events.push({ type, trusted: event.isTrusted,
+              dx: event.clientX - rect.left - rect.width / 2, dy: event.clientY - rect.top - rect.height / 2 });
+          }, { capture: true, once: true, signal: controller.signal });
+        }
+        const rect = element.getBoundingClientRect();
+        const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+        return { point, visible: document.elementFromPoint(point.x, point.y) === element, controller, events };
+      });
+      try {
+        const { point, visible } = await evidence.evaluate(value => ({ point: value.point, visible: value.visible }));
+        assert.ok(visible, 'The project document must expose its Scene canvas at the click point');
+        assert.ok(await projectFrame.evaluate((frame, point) => {
+          const rect = frame.getBoundingClientRect();
+          return document.elementFromPoint(rect.left + frame.clientLeft + point.x,
+            rect.top + frame.clientTop + point.y) === frame;
+        }, point), 'The Shell must expose the project iframe at the click point');
+        if (session) {
+          await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+          await session.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', buttons: 1, clickCount: 1 });
+          await session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', buttons: 0, clickCount: 1 });
+        } else {
+          await canvas.click();
+        }
+        const events = await evidence.evaluate(value => value.events);
+        assert.deepEqual(events.map(event => event.type), ['pointerdown', 'pointerup', 'click']);
+        assert.ok(events.every(event => event.trusted && Math.abs(event.dx) <= 1 && Math.abs(event.dy) <= 1),
+          `Expected trusted input at the Scene center: ${JSON.stringify(events)}`);
+      } finally {
+        await evidence.evaluate(value => value.controller.abort()).finally(() => evidence.dispose());
+      }
+    } finally {
+      await session?.detach();
     }
-    return { input, events };
-  });
-  let selected;
-  try {
-    await canvas.click();
-    selected = await until(async () => (await client.getState()).sceneSelection);
-  } catch (error) {
-    const events = await firstClickEvidence.evaluate(receipt => receipt.events).catch(() => null);
-    console.error('First Scene click canvas events', JSON.stringify(events));
-    throw error;
-  } finally {
-    await firstClickEvidence.evaluate(receipt => receipt.input.abort()).catch(() => {});
-    await firstClickEvidence.dispose();
-  }
+  };
+  await clickSceneCenter();
+  const selected = await until(async () => (await client.getState()).sceneSelection);
   assert.ok(selected.primary?.entityId, 'First click must select an actual entity');
   assert.equal(selected.primary.entityId, trianglePick.entityId,
     'The real View Scene click must select the same rear entity found by exact geometry');
@@ -180,7 +220,7 @@ try {
   assert.equal((await client.getState()).sceneSelection, null);
   await client.call('target.pick', { ...identity, ...outputCenter });
   assert.equal((await client.getState()).sceneSelection, null, 'A domain pick query cannot change View selection');
-  await canvas.click();
+  await clickSceneCenter();
   await until(async () => (await client.getState()).sceneSelection?.primary?.entityId === selected.primary.entityId);
   console.error('PASS explicit query is read-only and View click owns selection');
   const camera = () => client.getCamera(identity);
@@ -340,8 +380,7 @@ try {
   await page.screenshot({ path: join(output, 'after-refresh.png') });
   assert.equal(await page.locator('.fx-engine-fatal-banner:not([hidden])').count(), 0,
     'A fresh rendered project must not retain an Engine startup error');
-  bounds = await canvas.boundingBox();
-  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await clickSceneCenter();
   await until(async () => (await client.getState()).sceneSelection?.primary?.entityId);
   await page.locator('.fx-page-tab-btn--new').click();
   const menu = page.getByRole('menu').last();
@@ -364,6 +403,20 @@ try {
     undefined, { timeout: 180_000 });
   assert.equal(await page.locator('.fx-error-notice').count(), 0);
   await page.screenshot({ path: join(output, 'play-before-refresh.png') });
+  await client.call('presentation.panel.reveal', { panelId: 'content-browser' });
+  const playContentBrowser = page.getByTestId('panel-content-browser');
+  await playContentBrowser.waitFor({ state: 'visible' });
+  assert.equal(await playContentBrowser.evaluate(panel => {
+    const play = document.querySelector('iframe[data-forgeax-scene-play]')?.getBoundingClientRect();
+    if (!play) return false;
+    const drawer = panel.getBoundingClientRect();
+    const left = Math.max(play.left, drawer.left);
+    const right = Math.min(play.right, drawer.right);
+    const top = Math.max(play.top, drawer.top);
+    const bottom = Math.min(play.bottom, drawer.bottom);
+    return right > left && bottom > top
+      && panel.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2));
+  }), true, 'Content Browser receives input where it overlaps Play');
   const beforePlayRefresh = await client.getState();
   await page.reload();
   game = await projectDocument(page);
@@ -407,9 +460,17 @@ try {
   assert.equal(await page.locator('.fx-error-notice').count(), 0);
   const contentBrowser = page.getByTestId('panel-content-browser');
   await contentBrowser.waitFor({ state: 'attached' });
+  const bottomTab = page.locator('.fx-view-shell-bottom .dv-tab');
+  const closeBottomTab = bottomTab.locator('.fx-dock-tab-close');
+  await page.mouse.move(2, 2);
+  assert.equal(await closeBottomTab.isVisible(), false, 'A collapsed active edge tab hides its close button');
+  await bottomTab.hover();
+  assert.equal(await closeBottomTab.isVisible(), true, 'Hover reveals the close button');
+  await page.mouse.move(2, 2);
   const revealed = await client.call('presentation.panel.reveal', { panelId: 'content-browser' });
   assert.equal(revealed.panels.find(panel => panel.id === 'content-browser')?.visible, true);
   await contentBrowser.waitFor({ state: 'visible' });
+  assert.equal(await closeBottomTab.isVisible(), true, 'The open active edge tab keeps its close button visible');
   await contentBrowser.locator('.cb-crumb-current').filter({ hasText: /^assets$/ }).waitFor();
   for (const [name, kind] of [['proof-plugins.pack.json', 'Plugin'], ['proof.pack.ts', 'Asset Package']]) {
     const card = contentBrowser.locator('.cb-grid-item').filter({ has: page.getByText(name, { exact: true }) });
@@ -422,6 +483,30 @@ try {
   await pluginOutput.waitFor();
   assert.equal(await pluginOutput.locator('.cb-fe-name').textContent(), 'proof-plugins.pack.json');
   assert.equal(await pluginOutput.locator('.cb-card-meta').textContent(), 'Plugin');
+  await assertBottomRowLayout(page);
+  const drawerResize = await contentBrowser.evaluate(panel => {
+    const row = document.querySelector('.fx-view-shell-bottom');
+    const grip = document.querySelector('.fx-edge-drawer-portal-host > .fx-edge-drawer-grip');
+    const measure = () => [row, panel, grip].map(element => element.getBoundingClientRect().width);
+    const width = row.style.width;
+    const before = measure();
+    let after;
+    try {
+      row.style.width = `${before[0] - 160}px`;
+      after = measure();
+    } finally {
+      row.style.width = width;
+    }
+    return { before, after, restored: measure() };
+  });
+  const changes = drawerResize.before.map((width, index) => width - drawerResize.after[index]);
+  assert.deepEqual(changes, [160, 160, 160], 'The open drawer and resize grip must follow the Shell row immediately');
+  assert.deepEqual(drawerResize.restored, drawerResize.before, 'The open drawer must grow back with the Shell row');
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ ...viewport, width: 480 });
+  await assertBottomRowLayout(page);
+  await page.setViewportSize(viewport);
+  await assertBottomRowLayout(page);
   await page.screenshot({ path: join(output, 'after-play-refresh.png') });
   await writeFile(join(output, 'result.json'), JSON.stringify({ passed: true, scenario, oldTarget,
     newTarget: restored.projectTarget.targetId, finalTarget: (await client.getState()).projectTarget.targetId,

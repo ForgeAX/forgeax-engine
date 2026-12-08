@@ -82,30 +82,29 @@ export function requireStorage(condition: boolean, code: StorageErrorCode = 'inv
   if (!condition) throw new StorageError(code);
 }
 
-function storageOffset(value: number): boolean {
-  return Number.isSafeInteger(value) && value >= 0;
-}
+const storageOffset = (value: number) => Number.isSafeInteger(value) && value >= 0;
+const storageKey = (key: string) => typeof key === 'string' && key.length > 0 && key.length <= 256;
+const storageFileId = (id: string) => typeof id === 'string' && /^[0-9a-f-]{24,80}$/.test(id);
+const checkRef = (ref: FileRef) =>
+  requireStorage(storageFileId(ref.id) && storageOffset(ref.byteLength));
 
-function storageKey(key: string): boolean {
-  return typeof key === 'string' && key.length > 0 && key.length <= 256;
-}
-
-function storageFileId(id: string): boolean {
-  return typeof id === 'string' && /^[0-9a-f-]{24,80}$/.test(id);
-}
+const CAUSE_CODE: Record<string, StorageErrorCode> = {
+  AbortError: 'cancelled',
+  QuotaExceededError: 'quota',
+  ENOSPC: 'quota',
+  EDQUOT: 'quota',
+  NotFoundError: 'missing',
+  ENOENT: 'missing',
+  SecurityError: 'unavailable',
+  NotAllowedError: 'unavailable',
+  EACCES: 'unavailable',
+};
 
 function failure(cause: unknown, signal?: AbortSignal): StorageError {
   if (cause instanceof StorageError) return cause;
   if (signal?.aborted) return new StorageError('cancelled', cause);
-  const name = (cause as { name?: unknown } | null)?.name;
-  const code = (cause as { code?: unknown } | null)?.code;
-  if (name === 'AbortError') return new StorageError('cancelled', cause);
-  if (name === 'QuotaExceededError' || code === 'ENOSPC' || code === 'EDQUOT')
-    return new StorageError('quota', cause);
-  if (name === 'NotFoundError' || code === 'ENOENT') return new StorageError('missing', cause);
-  if (name === 'SecurityError' || name === 'NotAllowedError' || code === 'EACCES')
-    return new StorageError('unavailable', cause);
-  return new StorageError('io', cause);
+  const { name, code } = (cause as { name?: string; code?: string } | null) ?? {};
+  return new StorageError(CAUSE_CODE[name ?? ''] ?? CAUSE_CODE[code ?? ''] ?? 'io', cause);
 }
 
 async function run<T>(
@@ -121,29 +120,22 @@ async function run<T>(
 }
 
 export function createRecordStore(backend: RecordStorageBackend): RecordStore {
+  const checked = <T>(key: string, signal: AbortSignal, op: () => Promise<T>) =>
+    run(signal, () => {
+      requireStorage(storageKey(key));
+      return op();
+    });
   return {
     read: (key, signal) =>
-      run(signal, async () => {
-        requireStorage(storageKey(key));
+      checked(key, signal, async () => {
         const value = await backend.read(key, signal);
         signal.throwIfAborted();
         return value;
       }),
     replace: (key, bytes, signal) =>
-      run(signal, () => {
-        requireStorage(storageKey(key));
-        return backend.replace(key, bytes, signal);
-      }),
-    remove: (key, signal) =>
-      run(signal, () => {
-        requireStorage(storageKey(key));
-        return backend.remove(key, signal);
-      }),
+      checked(key, signal, () => backend.replace(key, bytes, signal)),
+    remove: (key, signal) => checked(key, signal, () => backend.remove(key, signal)),
   };
-}
-
-function checkRef(ref: FileRef): void {
-  requireStorage(storageFileId(ref.id) && storageOffset(ref.byteLength));
 }
 
 function reader(

@@ -499,7 +499,7 @@ describe('engine-pack terminal product and finalizer contract', () => {
             kind: 'mesh',
             payload: {
               kind: 'mesh',
-              lods: [{ mesh: lodGuid, screenCoverage: 0.5 }],
+              lods: [{ mesh: lodGuid, screenSize: 0.5 }],
             },
             refs: [lodGuid],
           },
@@ -537,7 +537,7 @@ describe('engine-pack terminal product and finalizer contract', () => {
     const publishedRoot = result.value.pack.assets.find((asset) => asset.guid === GUID);
     expect(publishedRoot?.refs).toEqual([lodGuid]);
     expect(publishedRoot?.payload).toMatchObject({
-      lods: [{ mesh: lodGuid, screenCoverage: 0.5 }],
+      lods: [{ mesh: lodGuid, screenSize: 0.5 }],
     });
     expect(result.value.pack.assets.map((asset) => asset.guid)).toContain(lodGuid);
   });

@@ -3,6 +3,7 @@
 import { createShaderModule, ensureReady, rhi } from '@forgeax/engine-rhi-wgpu';
 import { expect, it } from 'vitest';
 import { wrap } from '../recorder';
+import { recordedFrame } from './recorded-frame.fixture';
 
 it('seeds a WebGL2 INDEX buffer from recorded uploads when GPU copy returns zeros', async () => {
   const canvas = document.createElement('canvas');
@@ -27,7 +28,7 @@ it('seeds a WebGL2 INDEX buffer from recorded uploads when GPU copy returns zero
     recorder.arm(1).unwrap();
     (await recorder.snapshotAllLiveResources()).unwrap();
     recorder.onFrameEnd();
-    const tape = recorder.getTape();
+    const tape = recordedFrame(recorder);
     if (tape === undefined || 'code' in tape) throw new Error('capture did not produce a tape');
     const create = tape.events.find((event) => event.kind === 'createBuffer');
     if (create?.kind !== 'createBuffer') throw new Error('INDEX buffer has no create event');

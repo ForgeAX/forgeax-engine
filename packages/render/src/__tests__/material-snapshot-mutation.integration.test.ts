@@ -365,28 +365,26 @@ describe('material snapshot mutation', () => {
     const f = fixture(
       Materials.standard({
         baseColor: [1, 0.4, 0.2, 1],
-        subsurfaceRadius: [9, 6, 3],
-        subsurfaceWeight: 1,
+        profileShapeMm: [9, 6, 3],
+        scatterMask: 1,
       }),
     );
     const active = f.extract().material.snapshot;
-    expect(active.paramSnapshot?.subsurfaceRadius).toEqual([9, 6, 3]);
+    expect(active.paramSnapshot?.profileShapeMm).toEqual([9, 6, 3]);
     expect(subsurfaceDemand(subsurfaceSelection([active]).demand)).toBe(true);
-    f.assets.update(f.handle, { values: { subsurfaceRadius: [0, 0, 0] } }).unwrap();
+    f.assets.update(f.handle, { values: { profileShapeMm: [0, 0, 0] } }).unwrap();
     expect(subsurfaceDemand(subsurfaceSelection([f.extract().material.snapshot]).demand)).toBe(
       false,
     );
-    f.assets
-      .update(f.handle, { values: { subsurfaceRadius: [9, 6, 3], subsurfaceWeight: 0 } })
-      .unwrap();
+    f.assets.update(f.handle, { values: { profileShapeMm: [9, 6, 3], scatterMask: 0 } }).unwrap();
     const disabled = f.extract().material.snapshot;
-    expect(disabled.paramSnapshot?.subsurfaceWeight).toBe(0);
+    expect(disabled.paramSnapshot?.scatterMask).toBe(0);
     expect(subsurfaceDemand(subsurfaceSelection([disabled]).demand)).toBe(false);
-    f.assets.update(f.handle, { values: { subsurfaceWeight: 1 } }).unwrap();
+    f.assets.update(f.handle, { values: { scatterMask: 1 } }).unwrap();
     expect(subsurfaceDemand(subsurfaceSelection([f.extract().material.snapshot]).demand)).toBe(
       true,
     );
-    expect(active.paramSnapshot?.subsurfaceWeight).toBe(1);
+    expect(active.paramSnapshot?.scatterMask).toBe(1);
   });
 
   it('keeps pipeline identity stable for a value-only update', () => {

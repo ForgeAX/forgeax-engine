@@ -1,5 +1,11 @@
-import type { BindGroupLayout, PipelineLayout, RhiDevice, TextureView } from '@forgeax/engine-rhi';
-import { RhiError } from '@forgeax/engine-rhi';
+import {
+  type BindGroupLayout,
+  type BindGroupLayoutEntry,
+  type PipelineLayout,
+  type RhiDevice,
+  RhiError,
+  type TextureView,
+} from '@forgeax/engine-rhi';
 import type { ShaderEntryPointReads } from '@forgeax/engine-types';
 import { projectViewLayout, type viewEntryReads } from '../environment/bindings';
 import { createHdrpBindGroupLayoutDescriptor } from '../pbr-pipeline';
@@ -9,9 +15,9 @@ import {
   WATER_BODY_ONLY_BINDING_KEY,
   waterMaterialFrameBindGroupLayoutEntries,
 } from '../water/wave-material';
+import { bglBuf, getOrInit, STAGE_VF } from './bgl-helpers';
 import { resolveMaterialPipelineBindGroups } from './material/pipeline-helpers';
 import type { LayoutKind } from './material-shader-policy';
-import { completeFrameFailure } from './renderer-frame-transaction';
 import type { WebGPURendererInternals } from './webgpu-renderer-contract';
 
 export function runSameWaterMeshDraw(
@@ -71,39 +77,6 @@ export function runWaterMaterialFrameTargetsMatch(
   return true;
 }
 
-export function runDestroyWaterMaterialFrameEntry(
-  internals: import('./webgpu-renderer-contract').WebGPURendererInternals,
-  waterMaterialBuffers: (
-    bindings: import('../water/wave-material').WaterMaterialFrameGpuBuffers,
-  ) => import('@forgeax/engine-rhi').Buffer[],
-  device: RhiDevice,
-  entry: {
-    lifetime: 'active' | 'retiring' | 'destroyed';
-    readonly deviceGeneration: number;
-    readonly bindings: ReadonlyMap<
-      string,
-      import('../water/wave-material').WaterMaterialFrameBindings
-    >;
-    readonly retiredBuffers: readonly (readonly import('@forgeax/engine-rhi').Buffer[])[];
-  },
-): void {
-  if (entry.lifetime === 'destroyed') return;
-  entry.lifetime = 'destroyed';
-  const destroy = (buffer: import('@forgeax/engine-rhi').Buffer): void => {
-    try {
-      const result = device.destroyBuffer(buffer);
-      if (!result.ok) internals.errorRegistry.fire(result.error);
-    } catch (cause) {
-      internals.errorRegistry.fire(completeFrameFailure(undefined, entry.deviceGeneration, cause));
-    }
-  };
-  const buffers = new Set<import('@forgeax/engine-rhi').Buffer>();
-  for (const bindings of entry.bindings.values())
-    for (const buffer of waterMaterialBuffers(bindings)) buffers.add(buffer);
-  for (const retired of entry.retiredBuffers) for (const buffer of retired) buffers.add(buffer);
-  for (const buffer of buffers) destroy(buffer);
-}
-
 /** Device-building state owns its Water layouts for as long as that state is live. */
 export function createWaterFrameLayouts(
   internals: WebGPURendererInternals,
@@ -122,68 +95,18 @@ export function createWaterFrameLayouts(
     >
   >();
 
-  function waterMaterialFrameLayout(
+  const getBgl = (
     state: PipelineState,
-    waterInfoFormat: 'rgba16float' | 'rgba32float' | 'none',
-  ): BindGroupLayout | undefined {
-    let layouts = waterWavesBindGroupLayouts.get(state as object);
-    if (layouts === undefined) {
-      layouts = new Map();
-      waterWavesBindGroupLayouts.set(state as object, layouts);
-    }
-    const cached = layouts.get(`frame:${waterInfoFormat}`);
-    if (cached !== undefined) return cached;
-    const created = currentBuildDevice().createBindGroupLayout({
-      label: `water-material-frame-layout:${waterInfoFormat}`,
-      entries: waterMaterialFrameBindGroupLayoutEntries(
-        waterInfoFormat === 'none' ? undefined : waterInfoFormat,
-        0,
-        undefined,
-        waterInfoFormat !== 'none',
-      ),
-    });
-    if (!created.ok) {
-      internals.errorRegistry.fire(created.error);
-      return undefined;
-    }
-    layouts.set(`frame:${waterInfoFormat}`, created.value);
-    return created.value;
-  }
-
-  // A View can render several WaterInfo targets. The selected target follows
-  // the Body draw offsets, so the Water system entries share its physical group
-  // while the camera's View binding stays usable across every Body in the pass.
-  function waterMaterialGroup2Layout(
-    state: PipelineState,
-    layoutKind: LayoutKind,
-    waterInfoFormat: 'rgba16float' | 'rgba32float' | undefined,
-    entryPoints?: readonly ShaderEntryPointReads[],
-  ): BindGroupLayout | undefined {
-    let layouts = waterWavesBindGroupLayouts.get(state as object);
-    if (layouts === undefined) {
-      layouts = new Map();
-      waterWavesBindGroupLayouts.set(state as object, layouts);
-    }
-    const waterEntries = waterMaterialFrameBindGroupLayoutEntries(waterInfoFormat, 16, entryPoints);
-    const key = `group2:${layoutKind}:${waterInfoFormat}:${waterEntries.map((entry) => `${entry.binding}:${entry.visibility}`).join(',')}`;
+    key: string,
+    label: string,
+    buildEntries: () => readonly BindGroupLayoutEntry[],
+  ): BindGroupLayout | undefined => {
+    const layouts = getOrInit(waterWavesBindGroupLayouts, state as object, () => new Map());
     const cached = layouts.get(key);
     if (cached !== undefined) return cached;
-    const baseEntries: import('@forgeax/engine-rhi').BindGroupLayoutEntry[] =
-      layoutKind === 'hdrp-pbr'
-        ? createHdrpBindGroupLayoutDescriptor(currentBuildDevice().caps.storageBuffer).entries
-        : [
-            {
-              binding: 0,
-              visibility: 3,
-              buffer: {
-                type: currentBuildDevice().caps.storageBuffer ? 'read-only-storage' : 'uniform',
-                hasDynamicOffset: true,
-              },
-            },
-          ];
     const created = currentBuildDevice().createBindGroupLayout({
-      label: `water-waves-${layoutKind}-group2:${waterInfoFormat}`,
-      entries: [...baseEntries, ...waterEntries],
+      label,
+      entries: [...buildEntries()],
     });
     if (!created.ok) {
       internals.errorRegistry.fire(created.error);
@@ -191,6 +114,48 @@ export function createWaterFrameLayouts(
     }
     layouts.set(key, created.value);
     return created.value;
+  };
+
+  function waterMaterialFrameLayout(
+    state: PipelineState,
+    waterInfoFormat: 'rgba16float' | 'rgba32float' | 'none',
+  ): BindGroupLayout | undefined {
+    return getBgl(
+      state,
+      `frame:${waterInfoFormat}`,
+      `water-material-frame-layout:${waterInfoFormat}`,
+      () =>
+        waterMaterialFrameBindGroupLayoutEntries(
+          waterInfoFormat === 'none' ? undefined : waterInfoFormat,
+          0,
+          undefined,
+          waterInfoFormat !== 'none',
+        ),
+    );
+  }
+
+  function waterMaterialGroup2Layout(
+    state: PipelineState,
+    layoutKind: LayoutKind,
+    waterInfoFormat: 'rgba16float' | 'rgba32float' | undefined,
+    entryPoints?: readonly ShaderEntryPointReads[],
+  ): BindGroupLayout | undefined {
+    const waterEntries = waterMaterialFrameBindGroupLayoutEntries(waterInfoFormat, 16, entryPoints);
+    const usesGeometry =
+      entryPoints === undefined ||
+      entryPoints.some((point) =>
+        point.bindings.some((read) => read.group === 2 && read.binding < 16),
+      );
+    const key = `group2:${layoutKind}:${waterInfoFormat}:${usesGeometry}:${waterEntries.map((entry) => `${entry.binding}:${entry.visibility}`).join(',')}`;
+    return getBgl(state, key, `water-waves-${layoutKind}-group2:${waterInfoFormat}`, () => {
+      const storage = currentBuildDevice().caps.storageBuffer;
+      const baseEntries: BindGroupLayoutEntry[] = !usesGeometry
+        ? []
+        : layoutKind === 'hdrp-pbr'
+          ? createHdrpBindGroupLayoutDescriptor(storage).entries
+          : [bglBuf(0, STAGE_VF, storage ? 'read-only-storage' : 'uniform', true)];
+      return [...baseEntries, ...waterEntries];
+    });
   }
 
   function admitsWaterWavesLayout(
@@ -198,21 +163,22 @@ export function createWaterFrameLayouts(
     layoutKind: LayoutKind,
     waterInfoFormat: 'rgba16float' | 'rgba32float' | undefined,
   ): boolean {
-    const limits = currentBuildDevice().limits;
+    const device = currentBuildDevice();
+    const { limits } = device;
     const requiredLimits = {
       maxBindingsPerBindGroup:
-        meshLayoutKind === 'hdrp-pbr' ? (currentBuildDevice().caps.storageBuffer ? 16 : 12) : 10,
+        meshLayoutKind === 'hdrp-pbr' ? (device.caps.storageBuffer ? 16 : 12) : 10,
       maxUniformBuffersPerShaderStage: 7,
       maxSampledTexturesPerShaderStage: 1,
     } as const;
     const exceeded = Object.entries(requiredLimits).find(
       ([name, required]) => Number(limits[name as keyof typeof limits] ?? 0) < required,
     );
-    if (!currentBuildDevice().caps.storageBuffer || exceeded !== undefined) {
+    if (!device.caps.storageBuffer || exceeded !== undefined) {
       const [name, required] = exceeded ?? ['storageBuffer', 1];
       const actual =
         name === 'storageBuffer'
-          ? Number(currentBuildDevice().caps.storageBuffer)
+          ? Number(device.caps.storageBuffer)
           : Number(limits[name as keyof typeof limits] ?? 0);
       internals.errorRegistry.fire(
         new RhiError({
@@ -245,28 +211,33 @@ export function createWaterFrameLayouts(
           : undefined;
     if (meshLayoutKind === undefined) return null;
     if (!admitsWaterWavesLayout(meshLayoutKind, layoutKind, waterInfoFormat)) return null;
-    let layouts = waterWavesPipelineLayouts.get(state as object);
-    if (layouts === undefined) {
-      layouts = new Map();
-      waterWavesPipelineLayouts.set(state as object, layouts);
-    }
-    const view =
-      reads === undefined
+    const layouts = getOrInit(waterWavesPipelineLayouts, state as object, () => new Map());
+    const readsGroup = (group: number) =>
+      entryPoints === undefined ||
+      entryPoints.some((point) => point.bindings.some((read) => read.group === group));
+    const empty = getBgl(state, 'unused-group', 'water-unused-group', () => []);
+    if (empty === undefined) return null;
+    const view = !readsGroup(0)
+      ? empty
+      : reads === undefined
         ? state.viewBindGroupLayout
         : projectViewLayout(currentBuildDevice(), state.viewBindGroupLayout, reads);
     const key = `${shaderIdentity}:${layoutKind}:${probeBlend}:${waterInfoFormat}:${[...(reads ?? [])].map(([slot, stage]) => `${slot}:${stage}`).join(',')}`;
     const cached = layouts.get(key);
     if (cached !== undefined) return cached;
     const group2 = waterMaterialGroup2Layout(state, meshLayoutKind, waterInfoFormat, entryPoints);
-    const group3 = resolveMaterialPipelineBindGroups(
-      layoutKind,
-      state,
-      probeBlend,
-    )?.instancesLayout;
+    const group3 = !readsGroup(3)
+      ? empty
+      : resolveMaterialPipelineBindGroups(layoutKind, state, probeBlend)?.instancesLayout;
     if (group2 === undefined || group3 == null) return null;
     const created = currentBuildDevice().createPipelineLayout({
       label: `water-waves-${layoutKind}-pipeline-layout`,
-      bindGroupLayouts: [view, materialBgl ?? state.materialBindGroupLayout, group2, group3],
+      bindGroupLayouts: [
+        view,
+        !readsGroup(1) ? empty : (materialBgl ?? state.materialBindGroupLayout),
+        group2,
+        group3,
+      ],
     });
     if (!created.ok) {
       internals.errorRegistry.fire(created.error);

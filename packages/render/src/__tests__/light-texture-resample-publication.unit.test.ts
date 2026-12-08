@@ -59,6 +59,25 @@ describe('published light-texture resampling ABI', () => {
     expect(rejected({ ...compute, reflection })).toBe(true);
   });
 
+  it('requires each parameter lane once at a nonnegative reflected offset', () => {
+    const reflection = compute.reflection;
+    const params = reflection?.boundGlobals[0];
+    if (reflection === undefined || params?.members === undefined)
+      throw new Error('missing parameter fixture');
+    for (const replacement of [{ name: 'sourceSize' }, { offset: -8 }]) {
+      const members = params.members.map((m, i) => (i === 4 ? { ...m, ...replacement } : m));
+      expect(
+        rejected({
+          ...compute,
+          reflection: {
+            ...reflection,
+            boundGlobals: [{ ...params, members }, ...reflection.boundGlobals.slice(1)],
+          },
+        }),
+      ).toBe(true);
+    }
+  });
+
   it('rejects incompatible storage access, array stride, and output contract', () => {
     const bindings = JSON.parse(compute.bindings) as Array<{
       entries: Array<{ binding: number; buffer?: { type: string } }>;

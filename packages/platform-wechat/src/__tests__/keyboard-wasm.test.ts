@@ -3,15 +3,13 @@ import type { Platform, PlatformEvent } from '@forgeax/engine-platform';
 import { ok } from '@forgeax/engine-types';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
+  attachWechatKeyboard,
   createWechatInputBackend,
+  type WechatKeyboardEvent,
+  type WechatKeyboardSource,
   type WechatTouchEvent,
   type WechatTouchSource,
 } from '../input.js';
-import {
-  attachWechatKeyboard,
-  type WechatKeyboardEvent,
-  type WechatKeyboardSource,
-} from '../keyboard.js';
 
 const { createBlitzUi } = (await import(
   new URL('../../../ui-blitz/src/index.ts', import.meta.url).href

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
+import { FIELD_VISIBILITY_BOUNDS_WGSL } from '../../../../shader/src/field-visibility-wgsl';
 import { compileShader } from '../../../../shader-compiler/src/index';
 import {
   clearanceQuery,
@@ -18,7 +19,10 @@ it('retains known independent clearance support without publishing pending reloc
   const compiled = (
     await compileShader(clearanceQuery, {
       id: 'field-independent-clearance-qualification',
-      imports: { 'forgeax_ray::irradiance_field_sample': sampler },
+      imports: {
+        'forgeax_ray::field_visibility': FIELD_VISIBILITY_BOUNDS_WGSL,
+        'forgeax_ray::irradiance_field_sample': sampler,
+      },
       defines: { IRRADIANCE_FIELD_VISIBILITY: true },
     })
   ).unwrap();
@@ -172,11 +176,14 @@ it('retains known independent clearance support without publishing pending reloc
       sampler.split(clearanceThirdEdgeBlock).length,
       'Exactly one explicit third-edge control site',
     ).toBe(2);
-    const missingThird = sampler.replace(clearanceThirdEdgeBlock, '');
+    const missingThird = sampler.replace(clearanceThirdEdgeBlock, 'break;');
     const mutant = (
       await compileShader(clearanceQuery, {
         id: 'field-independent-clearance-third-edge-mutant',
-        imports: { 'forgeax_ray::irradiance_field_sample': missingThird },
+        imports: {
+          'forgeax_ray::field_visibility': FIELD_VISIBILITY_BOUNDS_WGSL,
+          'forgeax_ray::irradiance_field_sample': missingThird,
+        },
         defines: { IRRADIANCE_FIELD_VISIBILITY: true },
       })
     ).unwrap();

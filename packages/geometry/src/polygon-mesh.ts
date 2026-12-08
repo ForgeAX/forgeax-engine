@@ -28,12 +28,9 @@ export function polygonMesh(
   const first = rings[0];
   if (!first || first.points.length * rings.length > 262144)
     return err(geometryError('mesh', 'at most 262144 ring vertices'));
-  const vertices: number[] = [],
-    indices: number[] = [];
+  const vertices: number[] = [];
   const vertex = (p: Vec3Point, n: Vec3Point, u: number, v: number) => {
-    const index = vertices.length / 8;
     vertices.push(p[0], p[1], p[2], n[0], n[1], n[2], u, v);
-    return index;
   };
   for (let row = 0; row < rings.length - 1; row++) {
     const lower = rings[row] as PolygonRing,
@@ -63,14 +60,12 @@ export function polygonMesh(
           s = upper.v;
         const normal1 = unit3(n1),
           normal2 = unit3(n2);
-        indices.push(
-          vertex(a, normal1, u, t),
-          vertex(b, normal1, v, t),
-          vertex(c, normal1, v, s),
-          vertex(a, normal2, u, t),
-          vertex(c, normal2, v, s),
-          vertex(d, normal2, u, s),
-        );
+        vertex(a, normal1, u, t);
+        vertex(b, normal1, v, t);
+        vertex(c, normal1, v, s);
+        vertex(a, normal2, u, t);
+        vertex(c, normal2, v, s);
+        vertex(d, normal2, u, s);
         distance += edge;
       }
       base += loop.length;
@@ -97,15 +92,15 @@ export function polygonMesh(
         );
         for (const index of order) {
           const uv = flat[index] as Vec2Point;
-          indices.push(vertex(ring.points[index] as Vec3Point, n, uv.x, uv.y));
+          vertex(ring.points[index] as Vec3Point, n, uv.x, uv.y);
         }
       }
     }
   const packed = new Float32Array(vertices);
-  for (let i = 0; i < indices.length; i += 3) {
-    const a = (indices[i] as number) * 8,
-      b = (indices[i + 1] as number) * 8,
-      c = (indices[i + 2] as number) * 8;
+  // Walls and caps both emit three independent vertices per triangle.
+  for (let a = 0; a < packed.length; a += 24) {
+    const b = a + 8,
+      c = b + 8;
     const abx = (packed[b] as number) - (packed[a] as number),
       aby = (packed[b + 1] as number) - (packed[a + 1] as number),
       abz = (packed[b + 2] as number) - (packed[a + 2] as number);
@@ -126,5 +121,7 @@ export function polygonMesh(
     )
       return err(geometryError('mesh', 'triangle collapses, reverses or overflows in f32'));
   }
-  return meshFromInterleaved(packed, new Uint32Array(indices));
+  const indices = new Uint32Array(packed.length / 8);
+  for (let i = 0; i < indices.length; i++) indices[i] = i;
+  return meshFromInterleaved(packed, indices);
 }

@@ -3,8 +3,8 @@ import { quat } from '@forgeax/engine-math';
 import { RigidBody } from '@forgeax/engine-physics';
 import { ChildOf, GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
+import { PathFollowOrder } from '../follow';
 import { DesiredPathPose, Path, PathFollower, PathMotion, pathPlugin } from '../index';
-import { PathFollowOrder } from '../system-order';
 import { definition } from './fixture';
 
 async function setup() {

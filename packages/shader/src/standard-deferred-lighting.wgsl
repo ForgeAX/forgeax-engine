@@ -1,3 +1,6 @@
+#define PREINTEGRATED_SKIN_SHADING_MODEL
+#import forgeax_pbr::gbuffer::{compactGBufferColoredSubsurface, compactGBufferPreintegratedSkin, STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT, STANDARD_GBUFFER_SUBSURFACE_BIT}
+#import forgeax_pbr::brdf::{subsurfaceMaterial, setSubsurfaceMaterial}
 #import forgeax_shadow::capsule::{capsuleVisibility}
 #import forgeax_pbr::sky_sh_polynomial::{SkyShPolynomial}
 #import forgeax_pbr::contact_shadow::{directionalContactShadow}
@@ -14,12 +17,12 @@
 
 #import forgeax_view::common::{viewDirectionToCamera, view, FullscreenOutput, fullscreen_triangle}
 #import forgeax_scene_temporal::{sceneFragmentViewZ}
-#import forgeax_pbr::gbuffer::{decodeStandardGBufferNormal, standardGBufferValid, decodeStandardReceiverNormal, decodeStandardReflectance, decodeStandardGBufferReflectance, standardSubsurfaceActive, compactGBufferLit, compactGBufferSubsurface, decodeCompactBaseColor, STANDARD_GBUFFER_NO_RECEIVE_BIT, STANDARD_GBUFFER_PROBE_ROW_MASK, STANDARD_GBUFFER_V2_DIRECT_DFG_BIT}
+#import forgeax_pbr::gbuffer::{decodeStandardGBufferNormal, standardGBufferValid, decodeStandardReceiverNormal, decodeStandardReflectance, decodeStandardGBufferReflectance, standardSubsurfaceActive, compactGBufferLit, compactGBufferSubsurfaceProfile, compactGBufferTwoSidedFoliage, decodeCompactBaseColor, decodeStandardDiffuseTransmission, decodeCompactDiffuseTransmission, STANDARD_GBUFFER_NO_RECEIVE_BIT, STANDARD_GBUFFER_PROBE_ROW_MASK, STANDARD_GBUFFER_V2_DIRECT_DFG_BIT}
 #import forgeax_pbr::lighting_directional::{evalDirectionalShadowFactorAtPixel}
 #ifdef DIRECTIONAL_PCSS_AVAILABLE
 #import forgeax_pbr::lighting_directional::{canUseProjectedDirectionalPcf, evalProjectedDirectionalShadow}
 #endif
-#import forgeax_pbr::standard_lighting::{SkylightUniforms, StandardEnvironment, sampleStandardDiffuseIrradiance, evaluateStandardEnvironmentFromRadiance, sampleStandardReflectionRadiance, evaluateStandardDirectSplit}
+#import forgeax_pbr::standard_lighting::{SkylightUniforms, StandardEnvironment, sampleStandardDiffuseIrradiance, evaluateStandardEnvironmentFromRadiance, sampleStandardReflectionRadiance, evaluateStandardDirectSplit, prepareSubsurfaceSolar}
 #ifdef DEFERRED_LIGHT_PROBE_AVAILABLE
 #import forgeax_pbr::lighting_probe::{applyStandardProbeIrradiance}
 #endif
@@ -137,6 +140,8 @@ struct DeferredSurface {
   response : vec4<f32>,
   dielectricSpecular : vec4<f32>,
   direction : vec3<f32>,
+  // Two-Sided Foliage: diffuse-transmission tint RGB and factor A, zero elsewhere.
+  transmission : vec4<f32>,
 };
 
 struct DeferredCoverage {
@@ -152,13 +157,15 @@ fn loadDeferredCoverage(pixel : vec2<i32>, expectedEnvironment : u32, compact : 
     if (!compactGBufferLit(b)) { discard; }
     if (expectedEnvironment <= 255u && compactContext >> 24u != expectedEnvironment) { discard; }
     var customData = 0u;
-    if (standardDeferredSubsurface && compactGBufferSubsurface(b)) {
+    if (compactGBufferColoredSubsurface(b) || compactGBufferTwoSidedFoliage(b) ||
+      (standardDeferredSubsurface && compactGBufferSubsurfaceProfile(b))) {
       customData = textureLoad(lightingContext, pixel, 0).r;
     }
     return DeferredCoverage(packedNormal, vec2<u32>(compactContext, customData), b);
   }
   if (!standardGBufferValid(packedNormal)) { discard; }
-  let context = textureLoad(lightingContext, pixel, 0).rg;
+  let words = textureLoad(lightingContext, pixel, 0).rg;
+  let context = select(words, words.yx, (packedNormal.y & STANDARD_GBUFFER_SUBSURFACE_BIT) != 0u);
   // A precise filter keeps standalone probes from fetching unrelated scene depth.
   if (expectedEnvironment <= 255u && context.x >> 24u != expectedEnvironment) { discard; }
   return DeferredCoverage(packedNormal, context, 0u);
@@ -180,6 +187,7 @@ fn loadDeferredSurface(in : FullscreenOutput, coverage : DeferredCoverage, compa
   var albedo : vec4<f32>;
   var response : vec4<f32>;
   var dielectricSpecular : vec4<f32>;
+  var transmission : vec4<f32>;
   let color = textureLoad(albedoMetallic, pixel, 0).r;
   if (compact) {
     let b = unpack4x8unorm(coverage.compactMaterial);
@@ -190,22 +198,43 @@ fn loadDeferredSurface(in : FullscreenOutput, coverage : DeferredCoverage, compa
     let f0 = mix(dielectricF0, albedo.rgb, b.r);
     dielectricSpecular = vec4<f32>(dielectricF0, clamp(f0.g * 50.0, 0.0, 1.0));
     response = vec4<f32>(f0, c.a);
+    transmission = decodeCompactDiffuseTransmission(coverage.compactMaterial, context.y);
   } else {
     albedo = decodeStandardReflectance(color);
     let specular = textureLoad(dielectricSpecularSource, pixel, 0).r;
     let reflectance = decodeStandardGBufferReflectance(albedo, specular, packedNormal);
     response = reflectance.response;
     dielectricSpecular = reflectance.dielectricSpecular;
+    transmission = decodeStandardDiffuseTransmission(packedNormal.y, context.y);
+  }
+  if (select((packedNormal.y & STANDARD_GBUFFER_SUBSURFACE_BIT) != 0u, compactGBufferColoredSubsurface(coverage.compactMaterial), compact)) {
+    let data = unpack4x8unorm(context.y);
+    setSubsurfaceMaterial(data.rgb * data.rgb, data.a, response.a,
+      select((packedNormal.y & STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT) != 0u, compactGBufferPreintegratedSkin(coverage.compactMaterial), compact));
   }
   let direction = viewDirectionToCamera(position);
   // The fullscreen triangle has a different clip.w from the scene surface.
   let viewZ = sceneFragmentViewZ(vec4<f32>(in.position.xy, depth, homogeneous.w), view.temporalProjection);
   return DeferredSurface(position, ndc, viewZ, packedNormal, context, normal, roughness, albedo,
-    response, dielectricSpecular, direction);
+    response, dielectricSpecular, direction, transmission);
+}
+
+
+// The lobe evaluators do not apply (1 - metallic) to this albedo.
+fn deferredTransmissionAlbedo(surface : DeferredSurface) -> vec3<f32> {
+  return surface.transmission.a * (1.0 - surface.albedo.a) * surface.transmission.rgb;
+}
+
+// A Subsurface Profile diffuses unit albedo. Otherwise the Forward split
+// (KHR_materials_diffuse_transmission) applies: the front diffuse lobe keeps
+// 1 - factor of the albedo; metallic F0 keeps the full base colour.
+fn deferredDiffuseAlbedo(surface : DeferredSurface) -> vec3f {
+  let profile = standardDeferredSubsurface && !subsurfaceMaterial.enabled && standardSubsurfaceActive(surface.context.y);
+  return select(surface.albedo.rgb * (1.0 - surface.transmission.a), vec3f(1.0), profile);
 }
 
 fn deferredEnvironment(surface : DeferredSurface, radiance : vec3<f32>) -> StandardEnvironment {
-  let transmission = vec3f(0.0);
+  let transmission = deferredTransmissionAlbedo(surface);
   let skyIrradiance = sampleStandardDiffuseIrradiance(viewSkylight, surface.normal, transmission, skySh);
 #ifdef DEFERRED_LIGHT_PROBE_AVAILABLE
   var sh : array<vec4<f32>, 9>;
@@ -224,7 +253,7 @@ fn deferredEnvironment(surface : DeferredSurface, radiance : vec3<f32>) -> Stand
   let irradiance = skyIrradiance;
 #endif
   return evaluateStandardEnvironmentFromRadiance(surface.normal, surface.direction,
-    surface.albedo.rgb, vec3<f32>(0.0), surface.albedo.a, surface.roughness, surface.response.rgb,
+    deferredDiffuseAlbedo(surface), transmission, surface.albedo.a, surface.roughness, surface.response.rgb,
     surface.dielectricSpecular, surface.albedo.rgb, viewSkylight.ambientIrradiance.xyz, irradiance, radiance,
 #ifdef ENV_BRDF_LUT
     brdfLut, linearSampler,
@@ -262,34 +291,51 @@ fn shadeDeferredSurface(in : FullscreenOutput, surface : DeferredSurface, enviro
   let nDotV = max(dot(normal, direction), 0.0);
   let specularAo = standardSpecularOcclusion(nDotV, ao, roughness);
   var shadow = 1.0;
-  // Deferred surfaces have no diffuse transmission. A back-facing BRDF has
-  // zero directional radiance, so its CSM/contact/capsule factor is unused.
+  // A back-facing BRDF has zero directional radiance, so its CSM/contact/capsule
+  // factor is unused unless the pixel transmits (Two-Sided Foliage), whose
+  // back-lit lobe is shadowed like the front one, as in Forward, or is
+  // preintegrated skin, which receives light beyond the Lambert terminator.
   let nDotL = dot(normal, normalize(-view.lightDir));
-  if (receiveShadows && nDotL > 0.0) {
-    let directionalLayerBase = receiver.x >> 24u;
-#ifdef DIRECTIONAL_PCSS_AVAILABLE
-    if (standardDeferredProjectedPcf && canUseProjectedDirectionalPcf()) {
-      shadow = evalProjectedDirectionalShadow(position, viewZ, directionalLayerBase, in.position.xy, nDotL);
+  let transmits = surface.transmission.a > 0.0;
+  if (receiveShadows && (nDotL > 0.0 || transmits || subsurfaceMaterial.preintegrated)) {
+#ifdef DEFERRED_DIFFUSE_GI_AVAILABLE
+    if (params.occlusion.w > 0.5) {
+      let shadowIndex = (u32(pixel.y) * textureDimensions(sceneDepth).x + u32(pixel.x)) * 3u;
+      shadow = clamp(bitcast<f32>(diffuseGiBaseline[shadowIndex]), 0.0, 1.0);
     } else
 #endif
     {
-      let receiverNormal = decodeStandardReceiverNormal(receiver.x);
-      shadow = evalDirectionalShadowFactorAtPixel(select(receiverNormal, normal, view.splitPlanes[0].w > 0.5 || (compact && receiver.x == 0u)),
-        position, viewZ, directionalLayerBase, in.position.xy);
-    }
-    if (view.directionalShadowFilter.w > 0.0 && shadow > 0.0) {
-      shadow *= directionalContactShadow(view, sceneDepth, position, normal, pixel, params.lanes.y, normalRoughness, compact);
-    }
+      let directionalLayerBase = receiver.x >> 24u;
+#ifdef DIRECTIONAL_PCSS_AVAILABLE
+      if (standardDeferredProjectedPcf && canUseProjectedDirectionalPcf()) {
+        shadow = evalProjectedDirectionalShadow(position, viewZ, directionalLayerBase, in.position.xy, abs(nDotL));
+      } else
+#endif
+      {
+        var receiverNormal = decodeStandardReceiverNormal(receiver.x);
+        // A back-lit thin surface receives through its opposite face (Forward
+        // and Unreal TwoSidedBxDF flip the shadow receiver normal the same way).
+        receiverNormal = select(receiverNormal, -receiverNormal,
+          transmits && dot(receiverNormal, -view.lightDir) < 0.0);
+        shadow = evalDirectionalShadowFactorAtPixel(select(receiverNormal, normal, view.splitPlanes[0].w > 0.5 || (compact && receiver.x == 0u)),
+          position, viewZ, directionalLayerBase, in.position.xy);
+      }
+      if (view.directionalShadowFilter.w > 0.0 && shadow > 0.0) {
+        shadow *= directionalContactShadow(view, sceneDepth, position, normal, pixel, params.lanes.y, normalRoughness, compact);
+      }
 
 #ifdef DEFERRED_CAPSULE_SHADOW_AVAILABLE
-    if (params.lanes.z > 0.0 && shadow > 0.0 && dot(normal, -view.lightDir) > 0.0) {
-      shadow *= directionalCapsuleShadow(position, pixel);
-    }
+      if (params.lanes.z > 0.0 && shadow > 0.0 && dot(normal, -view.lightDir) > 0.0) {
+        shadow *= directionalCapsuleShadow(position, pixel);
+      }
 #endif
+    }
   }
+  prepareSubsurfaceSolar(position, viewZ, receiver.x >> 24u, receiveShadows);
   let receiverChannels = receiver.y;
-  let diffuseToSubsurface = standardDeferredSubsurface && standardSubsurfaceActive(context.y);
-  let direct = evaluateStandardDirectSplit(position, ndc, viewZ, in.position.xy, normal, direction, albedo.rgb, vec3<f32>(0.0),
+  let diffuseToSubsurface = standardDeferredSubsurface && !subsurfaceMaterial.enabled && standardSubsurfaceActive(context.y);
+  let direct = evaluateStandardDirectSplit(position, ndc, viewZ, in.position.xy, normal, direction,
+    deferredDiffuseAlbedo(surface), deferredTransmissionAlbedo(surface),
     albedo.a, roughness * roughness, response.rgb, shadow, receiveShadows, receiverChannels,
     diffuseToSubsurface,
 #ifdef DIRECTIONAL_PCSS_AVAILABLE
@@ -307,7 +353,7 @@ fn shadeDeferredSurface(in : FullscreenOutput, surface : DeferredSurface, enviro
   // its emissive and opacity without sampling the active color attachment.
 #ifdef DEFERRED_DIFFUSE_GI_AVAILABLE
   // Match the exact occluded diffuse that this pass routes to SceneColor or SSS.
-  let baseline = clamp(environment.lowFrequency * ao, vec3f(0.0), vec3f(65504.0));
+  let baseline = clamp(environment.diffuse * ao, vec3f(0.0), vec3f(65504.0));
   let weight = environment.diffuseWeight * ao;
   let index = (u32(pixel.y) * textureDimensions(sceneDepth).x + u32(pixel.x)) * 3u;
   diffuseGiBaseline[index] = pack2x16float(vec2f(baseline.x, weight.x)) | (u32(diffuseToSubsurface) << 31u);
@@ -319,10 +365,13 @@ fn shadeDeferredSurface(in : FullscreenOutput, surface : DeferredSurface, enviro
   let subsurface = select(vec3<f32>(0.0), diffuse + direct.diffuse, diffuseToSubsurface);
   let specular = environment.specular * specularAo;
   let bakedSpecular = select(specular, vec3f(0.0), standardDeferredComposeReflection);
+  // The separated irradiance already visits each lit pixel. Its FP16 alpha exactly
+  // represents all sixteen compact profile rows; zero denotes an invalid tap.
+  let scatterRow = select(0u, context.y & 255u, compact && diffuseToSubsurface && surface.packedNormal.x != 0u);
   return DeferredOutput(vec4<f32>(sceneDiffuse + bakedSpecular + direct.radiance, 0.0),
     vec4<f32>(specular, 1.0),
-    vec4<f32>(environment.response.rgb * standardSpecularOcclusion(nDotV, response.a, roughness), environment.response.a),
-    vec4<f32>(subsurface, 0.0));
+    vec4<f32>(environment.response.rgb * specularAo, environment.response.a),
+    vec4<f32>(subsurface, f32(scatterRow)));
 }
 
 fn resolveStandardDeferredSurface(in : FullscreenOutput, surface : DeferredSurface,

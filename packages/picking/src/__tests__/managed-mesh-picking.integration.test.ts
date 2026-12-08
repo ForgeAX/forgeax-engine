@@ -4,7 +4,7 @@ import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
-import { pick } from '../pick';
+import { pick } from '../pick-core';
 import { pickTriangle } from '../pick-triangle';
 import { pickVertex } from '../pick-vertex';
 

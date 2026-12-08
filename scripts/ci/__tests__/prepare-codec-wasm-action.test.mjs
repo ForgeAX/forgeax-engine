@@ -4,6 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { nativeActionSteps } from './native-action.fixture.mjs';
 
 const files = [
   'basis_transcoder.mjs',
@@ -11,18 +12,12 @@ const files = [
   'encode/basis_encoder.mjs',
   'encode/basis_encoder.wasm',
 ];
-const actionPath = '.github/actions/prepare-codec-wasm/action.yml';
+const steps = nativeActionSteps('codec-wasm');
 
 function shellStep(name) {
-  const action = readFileSync(actionPath, 'utf8');
-  const step = action.split(`    - name: ${name}\n`)[1]?.split('\n    - name: ')[0];
-  assert.ok(step, name);
-  return step
-    .split('      run: |\n')[1]
-    .split('\n')
-    .filter((line) => !line.trim() || line.startsWith('        '))
-    .map((line) => line.slice(8))
-    .join('\n');
+  const step = steps.find((entry) => entry.name === name);
+  assert.ok(step?.run, name);
+  return step.run;
 }
 
 function fixture(t, omitted) {
@@ -99,7 +94,9 @@ for (const state of ['cache-miss', 'current-cache', 'stale-retained']) {
 }
 
 test('Codec preparation uses the existing locked source recovery after every acceleration miss', () => {
-  const action = readFileSync(actionPath, 'utf8');
+  const action = ['action.yml', 'fallback/action.yml']
+    .map((file) => readFileSync(`.github/actions/prepare-codec-wasm/${file}`, 'utf8'))
+    .join('\n');
   const source = shellStep('Build missing Codec payloads');
   assert.match(source, /node packages\/codec\/scripts\/fetch-basis\.mjs/);
   assert.match(source, /node packages\/codec\/scripts\/build-wasm\.mjs/);

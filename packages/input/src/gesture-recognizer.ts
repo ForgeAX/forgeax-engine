@@ -54,66 +54,22 @@ export interface GestureState {
  * AC-19) so consumers can exhaustively switch on gesture kind AND device
  * type without a default branch.
  */
-export type GestureEvent =
+export type GestureEvent = {
+  readonly pointerType: PointerType;
+  readonly timestamp: number;
+} & (
   | {
-      readonly kind: 'pinch-begin';
+      readonly kind: `${'pinch' | 'rotate'}-${'begin' | 'end' | 'cancel'}`;
       readonly pointerIds: readonly [number, number];
-      readonly pointerType: PointerType;
-      readonly timestamp: number;
     }
+  | { readonly kind: 'swipe'; readonly pointerId: number; readonly direction: SwipeDirection }
   | {
-      readonly kind: 'pinch-end';
-      readonly pointerIds: readonly [number, number];
-      readonly pointerType: PointerType;
-      readonly timestamp: number;
-    }
-  | {
-      readonly kind: 'pinch-cancel';
-      readonly pointerIds: readonly [number, number];
-      readonly pointerType: PointerType;
-      readonly timestamp: number;
-    }
-  | {
-      readonly kind: 'rotate-begin';
-      readonly pointerIds: readonly [number, number];
-      readonly pointerType: PointerType;
-      readonly timestamp: number;
-    }
-  | {
-      readonly kind: 'rotate-end';
-      readonly pointerIds: readonly [number, number];
-      readonly pointerType: PointerType;
-      readonly timestamp: number;
-    }
-  | {
-      readonly kind: 'rotate-cancel';
-      readonly pointerIds: readonly [number, number];
-      readonly pointerType: PointerType;
-      readonly timestamp: number;
-    }
-  | {
-      readonly kind: 'swipe';
-      readonly pointerId: number;
-      readonly direction: SwipeDirection;
-      readonly pointerType: PointerType;
-      readonly timestamp: number;
-    }
-  | {
-      readonly kind: 'long-press';
+      readonly kind: 'long-press' | 'double-tap';
       readonly pointerId: number;
       readonly x: number;
       readonly y: number;
-      readonly pointerType: PointerType;
-      readonly timestamp: number;
     }
-  | {
-      readonly kind: 'double-tap';
-      readonly pointerId: number;
-      readonly x: number;
-      readonly y: number;
-      readonly pointerType: PointerType;
-      readonly timestamp: number;
-    };
+);
 
 /** Live position + device type for a pointer (subset of the backend pointerMap entry). */
 export interface RecognizerPointer {
@@ -195,14 +151,6 @@ export function createRecognizerState(): RecognizerState {
 
 // ─── pure math helpers ───────────────────────────────────────────────
 
-function distance(ax: number, ay: number, bx: number, by: number): number {
-  return Math.hypot(bx - ax, by - ay);
-}
-
-function angleOf(ax: number, ay: number, bx: number, by: number): number {
-  return Math.atan2(by - ay, bx - ax);
-}
-
 /** Wrap an angle to (-PI, PI] so accumulated rotation never jumps a full turn. */
 function normalizeAngle(a: number): number {
   let r = a;
@@ -212,9 +160,13 @@ function normalizeAngle(a: number): number {
 }
 
 function dominantDirection(dx: number, dy: number): SwipeDirection {
-  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? SWIPE_DIRECTIONS[1] : SWIPE_DIRECTIONS[0];
-  // Screen space: +y points down.
-  return dy >= 0 ? SWIPE_DIRECTIONS[3] : SWIPE_DIRECTIONS[2];
+  return Math.abs(dx) >= Math.abs(dy)
+    ? dx >= 0
+      ? SWIPE_DIRECTIONS[1]
+      : SWIPE_DIRECTIONS[0]
+    : dy >= 0
+      ? SWIPE_DIRECTIONS[3]
+      : SWIPE_DIRECTIONS[2];
 }
 
 /**
@@ -275,34 +227,26 @@ function handleDown(ctx: WorkContext, ev: PointerPhaseEvent, now: number): void 
 function handleMove(ctx: WorkContext, ev: PointerPhaseEvent, now: number): void {
   const tracker = ctx.pointers.get(ev.pointerId);
   if (tracker === undefined) return;
-  // Disarm the long-press if the finger strays beyond slop (D-10).
   const lp = tracker.longPress;
-  if (lp.armed && distance(lp.x, lp.y, ev.x, ev.y) > LONG_PRESS_SLOP) {
+  if (lp.armed && Math.hypot(ev.x - lp.x, ev.y - lp.y) > LONG_PRESS_SLOP)
     tracker.longPress = { ...lp, armed: false };
-  }
-  // Append to the swipe velocity window, pruning samples outside it.
   tracker.swipeHistory.push({ t: now, x: ev.x, y: ev.y });
-  pruneSwipeWindow(tracker.swipeHistory, now);
-}
-
-function pruneSwipeWindow(hist: SwipeSample[], now: number): void {
   const cutoff = now - SWIPE_WINDOW_MS;
-  // Keep at least the last sample so an up always has a reference point.
-  while (hist.length > 1 && hist[0] !== undefined && hist[0].t < cutoff) {
-    hist.shift();
-  }
+  while (
+    tracker.swipeHistory.length > 1 &&
+    tracker.swipeHistory[0] !== undefined &&
+    tracker.swipeHistory[0].t < cutoff
+  )
+    tracker.swipeHistory.shift();
 }
 
 function detectSwipe(ctx: WorkContext, ev: PointerPhaseEvent, now: number): void {
   const hist = ctx.pointers.get(ev.pointerId)?.swipeHistory;
-  if (!hist || hist.length === 0) return;
-  const cutoff = now - SWIPE_WINDOW_MS;
-  const oldest = hist.find((s) => s.t >= cutoff) ?? hist[0];
+  const oldest = hist?.find((s) => s.t >= now - SWIPE_WINDOW_MS) ?? hist?.[0];
   if (!oldest) return;
   const dt = now - oldest.t;
-  if (dt <= 0) return;
-  const dist = distance(oldest.x, oldest.y, ev.x, ev.y);
-  if (dist / dt < SWIPE_VELOCITY_THRESHOLD) return;
+  if (dt <= 0 || Math.hypot(ev.x - oldest.x, ev.y - oldest.y) / dt < SWIPE_VELOCITY_THRESHOLD)
+    return;
   ctx.events.push({
     kind: 'swipe',
     pointerId: ev.pointerId,
@@ -314,9 +258,11 @@ function detectSwipe(ctx: WorkContext, ev: PointerPhaseEvent, now: number): void
 
 function detectDoubleTap(ctx: WorkContext, ev: PointerPhaseEvent, now: number): void {
   const prev = ctx.lastTap;
-  const withinTime = prev !== null && now - prev.time <= DOUBLE_TAP_INTERVAL_MS;
-  const withinDist = prev !== null && distance(prev.x, prev.y, ev.x, ev.y) <= DOUBLE_TAP_DISTANCE;
-  if (prev !== null && withinTime && withinDist) {
+  if (
+    prev !== null &&
+    now - prev.time <= DOUBLE_TAP_INTERVAL_MS &&
+    Math.hypot(ev.x - prev.x, ev.y - prev.y) <= DOUBLE_TAP_DISTANCE
+  ) {
     ctx.events.push({
       kind: 'double-tap',
       pointerId: ev.pointerId,
@@ -325,7 +271,7 @@ function detectDoubleTap(ctx: WorkContext, ev: PointerPhaseEvent, now: number): 
       pointerType: narrowGesturePointerType(ev.pointerType),
       timestamp: now,
     });
-    ctx.lastTap = null; // consumed; a 3rd tap starts a fresh pair
+    ctx.lastTap = null;
     return;
   }
   ctx.lastTap = { time: now, x: ev.x, y: ev.y };
@@ -341,22 +287,7 @@ function endPinchIfMember(
   if (!pinch || (pinch.pointerA !== pointerId && pinch.pointerB !== pointerId)) return;
   emitPinchLifecycle(ctx, phase, pinch, now);
   ctx.pinch = null;
-  if (phase === 'cancel') {
-    // Cancel resets to identity (AC-18); end (2->1) freezes the last value (D-11).
-    ctx.gesture = { pinchScale: 1, rotationAngle: 0 };
-  }
-}
-
-function handleUp(ctx: WorkContext, ev: PointerPhaseEvent, now: number): void {
-  detectSwipe(ctx, ev, now);
-  detectDoubleTap(ctx, ev, now);
-  ctx.pointers.delete(ev.pointerId);
-  endPinchIfMember(ctx, ev.pointerId, 'end', now);
-}
-
-function handleCancel(ctx: WorkContext, ev: PointerPhaseEvent, now: number): void {
-  ctx.pointers.delete(ev.pointerId);
-  endPinchIfMember(ctx, ev.pointerId, 'cancel', now);
+  if (phase === 'cancel') ctx.gesture = { pinchScale: 1, rotationAngle: 0 };
 }
 
 function tryLockPair(
@@ -365,11 +296,7 @@ function tryLockPair(
   now: number,
 ): void {
   if (ctx.pinch !== null || pointerMap.size < 2) return;
-  // D-11: lock the earliest two pointers by ascending pointerId; a later
-  // (third+) finger is ignored while the pair holds.
-  const ids = [...pointerMap.keys()].sort((a, b) => a - b);
-  const idA = ids[0];
-  const idB = ids[1];
+  const [idA, idB] = [...pointerMap.keys()].sort((a, b) => a - b);
   if (idA === undefined || idB === undefined) return;
   const a = pointerMap.get(idA);
   const b = pointerMap.get(idB);
@@ -377,8 +304,8 @@ function tryLockPair(
   ctx.pinch = {
     pointerA: idA,
     pointerB: idB,
-    initialDistance: distance(a.x, a.y, b.x, b.y) || 1,
-    lastAngle: angleOf(a.x, a.y, b.x, b.y),
+    initialDistance: Math.hypot(b.x - a.x, b.y - a.y) || 1,
+    lastAngle: Math.atan2(b.y - a.y, b.x - a.x),
     pointerType: a.pointerType,
   };
   ctx.gesture = { pinchScale: 1, rotationAngle: 0 };
@@ -393,13 +320,11 @@ function updatePinchContinuous(
   if (!pinch) return;
   const a = pointerMap.get(pinch.pointerA);
   const b = pointerMap.get(pinch.pointerB);
-  if (!a || !b) return; // a member briefly absent: keep the last value
-  const curDist = distance(a.x, a.y, b.x, b.y);
-  const curAngle = angleOf(a.x, a.y, b.x, b.y);
-  const delta = normalizeAngle(curAngle - pinch.lastAngle);
+  if (!a || !b) return;
+  const curAngle = Math.atan2(b.y - a.y, b.x - a.x);
   ctx.gesture = {
-    pinchScale: curDist / pinch.initialDistance,
-    rotationAngle: ctx.gesture.rotationAngle + delta,
+    pinchScale: Math.hypot(b.x - a.x, b.y - a.y) / pinch.initialDistance,
+    rotationAngle: ctx.gesture.rotationAngle + normalizeAngle(curAngle - pinch.lastAngle),
   };
   ctx.pinch = { ...pinch, lastAngle: curAngle };
 }
@@ -412,12 +337,13 @@ function fireLongPresses(
   const pinch = ctx.pinch;
   for (const [id, tracker] of ctx.pointers) {
     const lp = tracker.longPress;
-    if (!lp.armed) continue;
-    if (now - lp.downTime < LONG_PRESS_DURATION_MS) continue;
-    if (!pointerMap.has(id)) continue; // finger must still be down
-    // A finger locked into an active pinch pair is committed to the dual
-    // gesture and must not also fire a long-press (D-11 dual-finger lock).
-    if (pinch && (pinch.pointerA === id || pinch.pointerB === id)) continue;
+    if (
+      !lp.armed ||
+      now - lp.downTime < LONG_PRESS_DURATION_MS ||
+      !pointerMap.has(id) ||
+      (pinch && (pinch.pointerA === id || pinch.pointerB === id))
+    )
+      continue;
     ctx.events.push({
       kind: 'long-press',
       pointerId: id,
@@ -430,11 +356,6 @@ function fireLongPresses(
   }
 }
 
-/**
- * Process one frame of pointer phase events, advancing all timers off
- * `now`, and return the new state + continuous values + one-frame event
- * list (D-4). Never mutates its inputs.
- */
 export function processGestureFrame(
   phaseQueue: readonly PointerPhaseEvent[],
   pointerMap: ReadonlyMap<number, RecognizerPointer>,
@@ -444,49 +365,37 @@ export function processGestureFrame(
   const ctx: WorkContext = {
     pinch: prevState.pinch,
     gesture: { ...prevState.gesture },
-    pointers: clonePointerTrackers(prevState.pointers),
+    pointers: new Map(
+      [...prevState.pointers].map(([id, t]) => [
+        id,
+        { longPress: t.longPress, swipeHistory: [...t.swipeHistory] },
+      ]),
+    ),
     lastTap: prevState.lastTap,
     events: [],
   };
-
   for (const ev of phaseQueue) {
-    switch (ev.phase) {
-      case 'down':
-        handleDown(ctx, ev, now);
-        break;
-      case 'move':
-        handleMove(ctx, ev, now);
-        break;
-      case 'up':
-        handleUp(ctx, ev, now);
-        break;
-      case 'cancel':
-        handleCancel(ctx, ev, now);
-        break;
+    if (ev.phase === 'down') handleDown(ctx, ev, now);
+    else if (ev.phase === 'move') handleMove(ctx, ev, now);
+    else {
+      if (ev.phase === 'up') {
+        detectSwipe(ctx, ev, now);
+        detectDoubleTap(ctx, ev, now);
+      }
+      ctx.pointers.delete(ev.pointerId);
+      endPinchIfMember(ctx, ev.pointerId, ev.phase === 'up' ? 'end' : 'cancel', now);
     }
   }
-
   tryLockPair(ctx, pointerMap, now);
   updatePinchContinuous(ctx, pointerMap);
   fireLongPresses(ctx, pointerMap, now);
-
-  const gesture: GestureState = Object.freeze({
-    pinchScale: ctx.gesture.pinchScale,
-    rotationAngle: ctx.gesture.rotationAngle,
-  });
-  const newState: RecognizerState = {
-    pinch: ctx.pinch,
-    gesture,
-    pointers: ctx.pointers,
-    lastTap: ctx.lastTap,
+  return {
+    newState: {
+      pinch: ctx.pinch,
+      gesture: Object.freeze({ ...ctx.gesture }),
+      pointers: ctx.pointers,
+      lastTap: ctx.lastTap,
+    },
+    gestureEvents: ctx.events,
   };
-  return { newState, gestureEvents: ctx.events };
-}
-
-function clonePointerTrackers(src: RecognizerState['pointers']): WorkContext['pointers'] {
-  const out: WorkContext['pointers'] = new Map();
-  for (const [id, tracker] of src) {
-    out.set(id, { longPress: tracker.longPress, swipeHistory: [...tracker.swipeHistory] });
-  }
-  return out;
 }

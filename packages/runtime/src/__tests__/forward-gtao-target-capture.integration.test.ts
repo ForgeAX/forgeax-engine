@@ -7,7 +7,7 @@ import { createStandardPbrArtifactReceipt } from '@forgeax/engine-shader';
 import { ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
 import { STANDARD_CLUSTER_TEST_REFLECTION } from '../../../render/src/__tests__/cluster-test-abi';
-import { renderLifecycleManifestUrl } from '../../../render/src/__tests__/shader-manifest-fixture';
+import { renderLifecycleManifestJson } from '../../../render/src/__tests__/shader-manifest-fixture';
 import {
   addTypedOutputTransformPass,
   addTypedScenePass,
@@ -36,8 +36,7 @@ const clusterReflection = {
 };
 
 function clusterReadyManifestUrl(): string {
-  const source = renderLifecycleManifestUrl();
-  const manifest = JSON.parse(decodeURIComponent(source.slice(source.indexOf(',') + 1)));
+  const manifest = JSON.parse(renderLifecycleManifestJson());
   const standard = manifest.materialShaders.find(
     (entry: { readonly identifier: string }) =>
       entry.identifier === 'forgeax::default-standard-pbr',

@@ -249,7 +249,7 @@ it('uses the selected Mesh version and preserves old projections after replaceme
   const guid = parsed.value;
   const source = Object.freeze({ ...f.source, lods: [], lodHysteresis: 0.2 });
   const before = meshDrawSnapshot(source, f.frame);
-  const mesh = { ...f.mesh, lods: [{ mesh: guid, screenCoverage: 0.5 }], lodHysteresis: 0.1 };
+  const mesh = { ...f.mesh, lods: [{ mesh: guid, screenSize: 0.5 }], lodHysteresis: 0.1 };
   const frame = f.frame.with(7, mesh);
   const after = meshDrawSnapshot(source, frame);
   expect(after).not.toBe(before);

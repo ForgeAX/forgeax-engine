@@ -87,6 +87,7 @@ export function sourceInputs(root = packageRoot) {
     }
   };
   walk('node/src', '.rs');
+  walk('node/src', '.rgba');
   walk('src', '.ts');
   const git = (args) => {
     const result = spawnSync('git', args, { cwd: root, encoding: 'utf8', windowsHide: true });

@@ -14,7 +14,7 @@ import { meshAssetOutputProducer, normaliseForPack } from '@forgeax/engine-impor
 import { createRuntimePackPublication } from '@forgeax/engine-pack/runtime';
 import type { PackageRequest } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { WechatCacheFiles } from '../download-cache.js';
+import type { WechatCacheFiles } from '../remote-fetch.js';
 import {
   createWechatRemotePackageFetcher,
   type WechatDownloadSource,

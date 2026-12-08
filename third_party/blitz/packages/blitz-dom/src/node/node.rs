@@ -1372,19 +1372,18 @@ impl Node {
     }
 
     /// [`hit`](Self::hit), also resolving the innermost overlay scrollbar
-    /// thumb under the point into `scrollbar` during the same descent (so
-    /// thumb hit-testing shares the exact coordinate handling — transforms
+    /// track under the point into `scrollbar` during the same descent (so
+    /// scrollbar hit-testing shares the exact coordinate handling — transforms
     /// included — of every other hit test).
     pub(crate) fn hit_inner(
         &self,
         x: f32,
         y: f32,
         scale: f64,
-        scrollbar: &mut Option<crate::node::ScrollbarRef>,
+        scrollbar: &mut Option<crate::node::ScrollbarHit>,
     ) -> Option<HitResult> {
         use style::computed_values::pointer_events::T as PointerEvents;
         use style::computed_values::visibility::T as Visibility;
-        use style::values::computed::Overflow;
 
         // Don't hit on visbility:hidden elements
         if let Some(style) = self.primary_styles() {
@@ -1418,14 +1417,7 @@ impl Node {
         // inside it. Reject clipped descendants before adding the local scroll
         // offset, so content above a scroller cannot steal a sibling's hit.
         // Root overflow belongs to the viewport, not to the root's own box.
-        let clipped = self.containing_block().is_some()
-            && self.primary_styles().is_some_and(|style| {
-                let border = self.final_layout().border;
-                (!matches!(style.get_box().overflow_x, Overflow::Visible)
-                    && (x < border.left || x > size.width - border.right))
-                    || (!matches!(style.get_box().overflow_y, Overflow::Visible)
-                        && (y < border.top || y > size.height - border.bottom))
-            });
+        let clipped = self.containing_block().is_some() && self.overflow_excludes_point(x, y);
         if clipped {
             return (matches_self && !pointer_events_none).then_some(HitResult {
                 node_id: self.id,
@@ -1443,9 +1435,10 @@ impl Node {
         x += self.scroll_offset().x as f32;
         y += self.scroll_offset().y as f32;
 
-        // Descendants overwrite, so the innermost scroll container's thumb
-        // wins. Thumb coords are border-box relative (unscrolled).
+        // Descendants overwrite, so the innermost scrollbar wins.
+        // Scrollbar coordinates are border-box relative (unscrolled).
         if matches_self
+            && !pointer_events_none
             && let Some(sb) = self.scrollbar_at_local(
                 (x - self.scroll_offset().x as f32) as f64,
                 (y - self.scroll_offset().y as f32) as f64,
@@ -1466,13 +1459,14 @@ impl Node {
         // Positive z_index hoisted children
         if let Some(hoisted) = &self.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children().rev() {
+                let child = self.with(hoisted_child.node_id);
+                if child.skipped_overflow_clips(self.id).any(|(clip, origin)| {
+                    clip.overflow_excludes_point(x - origin.x, y - origin.y)
+                }) {
+                    continue;
+                }
                 let pos = hoisted_child.position(self.tree(), self.id);
-                let x = x - pos.x;
-                let y = y - pos.y;
-                if let Some(hit) = self
-                    .with(hoisted_child.node_id)
-                    .hit_inner(x, y, scale, scrollbar)
-                {
+                if let Some(hit) = child.hit_inner(x - pos.x, y - pos.y, scale, scrollbar) {
                     return Some(hit);
                 }
             }
@@ -1491,6 +1485,11 @@ impl Node {
                     child_x += content_box_offset.x;
                     child_y += content_box_offset.y;
                 }
+                if child.skipped_overflow_clips(self.id).any(|(clip, origin)| {
+                    clip.overflow_excludes_point(child_x - origin.x, child_y - origin.y)
+                }) {
+                    continue;
+                }
                 let position = hoisted_child_position(self.tree(), self.id, *child_id);
                 child_x -= position.x;
                 child_y -= position.y;
@@ -1503,13 +1502,14 @@ impl Node {
         // Negative z_index hoisted children
         if let Some(hoisted) = &self.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children().rev() {
+                let child = self.with(hoisted_child.node_id);
+                if child.skipped_overflow_clips(self.id).any(|(clip, origin)| {
+                    clip.overflow_excludes_point(x - origin.x, y - origin.y)
+                }) {
+                    continue;
+                }
                 let pos = hoisted_child.position(self.tree(), self.id);
-                let x = x - pos.x;
-                let y = y - pos.y;
-                if let Some(hit) = self
-                    .with(hoisted_child.node_id)
-                    .hit_inner(x, y, scale, scrollbar)
-                {
+                if let Some(hit) = child.hit_inner(x - pos.x, y - pos.y, scale, scrollbar) {
                     return Some(hit);
                 }
             }
@@ -1624,6 +1624,63 @@ impl Node {
         self.primary_styles().is_some_and(|styles| {
             let display = styles.clone_display();
             display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow
+        })
+    }
+
+    /// Overflow clips skipped when a descendant is painted by a different ancestor.
+    /// An out-of-flow box escapes overflow clips between itself and its containing block.
+    pub fn skipped_overflow_clips(
+        &self,
+        paint_parent: NodeId,
+    ) -> impl Iterator<Item = (&Node, crate::util::Point<f32>)> {
+        let mut layout_ancestor = self.layout_parent.get();
+        let mut containing_block = self.containing_block();
+        std::iter::from_fn(move || {
+            while let Some(id) = layout_ancestor {
+                if id == paint_parent {
+                    break;
+                }
+                let ancestor = self.with(id);
+                layout_ancestor = ancestor.layout_parent.get();
+                if Some(id) != containing_block {
+                    continue;
+                }
+                containing_block = ancestor.containing_block();
+                if containing_block.is_none() || !ancestor.clips_overflow() {
+                    continue;
+                }
+                let origin = ancestor.absolute_position(
+                    ancestor.scroll_offset().x as f32,
+                    ancestor.scroll_offset().y as f32,
+                );
+                let parent_origin = self.with(paint_parent).absolute_position(0.0, 0.0);
+                return Some((ancestor, crate::util::Point {
+                    x: origin.x - parent_origin.x,
+                    y: origin.y - parent_origin.y,
+                }));
+            }
+            None
+        })
+    }
+
+    pub fn clips_overflow(&self) -> bool {
+        use style::values::computed::Overflow;
+        self.primary_styles().is_some_and(|style| {
+            let box_style = style.get_box();
+            box_style.overflow_x != Overflow::Visible || box_style.overflow_y != Overflow::Visible
+        })
+    }
+
+    fn overflow_excludes_point(&self, x: f32, y: f32) -> bool {
+        use style::values::computed::Overflow;
+        self.primary_styles().is_some_and(|style| {
+            let layout = self.final_layout();
+            let border = layout.border;
+            let size = layout.size;
+            (!matches!(style.get_box().overflow_x, Overflow::Visible)
+                && (x < border.left || x > size.width - border.right))
+                || (!matches!(style.get_box().overflow_y, Overflow::Visible)
+                    && (y < border.top || y > size.height - border.bottom))
         })
     }
 

@@ -1,9 +1,16 @@
-import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import type {
-  AssetHandle,
-  LocalEntityId,
-  SceneAsset,
-  SceneEntityAddress,
+import { Entity, type EntityHandle, type World } from '@forgeax/engine-ecs';
+import { StaleEntityError } from '@forgeax/engine-ecs/projection';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
+import {
+  type AssetHandle,
+  err,
+  type LocalEntityId,
+  PACK_ERROR_HINTS,
+  type PackErrorCode,
+  type PackErrorDetail,
+  type Result,
+  type SceneAsset,
+  type SceneEntityAddress,
 } from '@forgeax/engine-types';
 import type { MountOverride } from './runtime-types.js';
 
@@ -92,27 +99,77 @@ export function mountOverrideStateKey(ov: MountOverride): string {
   return ov.field !== undefined ? `${ov.comp}:${ov.field}` : ov.comp;
 }
 
+const PRIMITIVE_SCALAR_TYPES = new Set([
+  'f32',
+  'f64',
+  'u32',
+  'i32',
+  'u8',
+  'i8',
+  'u16',
+  'i16',
+  'bool',
+  'enum',
+  'string',
+]);
+
 export function isPrimitiveScalarFieldType(fieldType: string): boolean {
-  if (
-    fieldType === 'f32' ||
-    fieldType === 'f64' ||
-    fieldType === 'u32' ||
-    fieldType === 'i32' ||
-    fieldType === 'u8' ||
-    fieldType === 'i8' ||
-    fieldType === 'u16' ||
-    fieldType === 'i16' ||
-    fieldType === 'bool' ||
-    fieldType === 'enum' ||
-    fieldType === 'string'
-  ) {
-    return true;
-  }
-  return fieldType.startsWith('enum<');
+  return PRIMITIVE_SCALAR_TYPES.has(fieldType) || fieldType.startsWith('enum<');
 }
 
 export function primitiveJsType(fieldType: string): string {
   if (fieldType === 'bool') return 'boolean';
   if (fieldType === 'string') return 'string';
   return 'number';
+}
+
+export function drainSteps<T>(steps: Generator<void, T, void>): T {
+  let next = steps.next();
+  while (!next.done) next = steps.next();
+  return next.value;
+}
+
+export function packErr(
+  code: PackErrorCode,
+  expected: string,
+  detail: PackErrorDetail,
+): Result<never, never> {
+  return err({
+    code,
+    expected,
+    hint: PACK_ERROR_HINTS[code],
+    detail,
+  }) as unknown as Result<never, never>;
+}
+
+export function recordSceneOverride(
+  overrides: Map<LocalEntityId, Map<string, SceneInstanceOverrideRecord>>,
+  localId: LocalEntityId,
+  key: string,
+  record: SceneInstanceOverrideRecord,
+): void {
+  let fieldMap = overrides.get(localId);
+  if (fieldMap === undefined) {
+    fieldMap = new Map();
+    overrides.set(localId, fieldMap);
+  }
+  fieldMap.set(key, record);
+}
+
+export function staleSceneEntity(
+  entity: EntityHandle,
+  operation: string,
+  component: string,
+): StaleEntityError {
+  const gen = ((entity as number) >>> 24) & 0xff;
+  return new StaleEntityError(entity as unknown as number, (entity as number) & 0x00ffffff, gen, {
+    operation,
+    component,
+    expectedGeneration: gen,
+    actualGeneration: gen,
+  });
+}
+
+export function isLiveEntity(world: World, entity: EntityHandle): boolean {
+  return world[worldRead].getFieldValue(entity, Entity, 'self') !== undefined;
 }

@@ -9,11 +9,11 @@
 
 ## 配置路线
 
-在提供 devkitAppOptions.configuration 的 build configuration plugin 声明项目设置，见 [App configuration](../../packages/app/README.md#engine-configuration) 和 [game-3d plugin](../../templates/game-3d/assets/project-configuration.ts)。bootstrap/native bindings 不放数据定义。configurationHost 提供真实 Host facts/storage，不猜 model name。preset/group 请求用 app.configuration.setQuality，检查 requested/applied plan、constraints、sources、submitted/completed revision。texture-residency 变化在任何 hot field 应用前返回 configuration-recreate-required，保留 pending restart intent。setter ACK 或 UI-only 图不是 ready-scene 证据。不能用 renderer.setProfile 绕过 managed App configuration。在真实 Browser/Worker frame 验证 A-B-A、replacement-realm adoption；native assembly 在构造 domain 前完成解析。
+在提供 devkitAppOptions.configuration 的 build configuration plugin 声明项目设置，见 [App configuration](../../packages/app/README.md#engine-configuration) 和 [game-3d plugin](../../templates/game-3d/assets/project-configuration.ts)。bootstrap/native bindings 不放数据定义。configurationHost 提供真实 Host facts/storage，不猜 model name。preset/group 请求用 app.configuration.setQuality，检查 requested/applied plan、constraints、sources、submitted/completed revision。texture-residency 变化在任何 hot field 应用前返回 configuration-recreate-required，保留 pending restart intent。setter ACK 或 UI-only 图不是 ready-scene 证据。不能用 renderer.setProfile 绕过 managed App configuration；`settings.rendering.renderPath` 属启动期项目配置，托管 App 切换 `renderPath` 须以新配置重建 App。在真实 Browser/Worker frame 验证 A-B-A、replacement-realm adoption；native assembly 在构造 domain 前完成解析。
 
 ## 标准渲染路径
 
-可选 host tools 经 App host adapter 提供。environment/HMR 解释留 DevKit/bundler adapter，App/Renderer/Animation 消费显式 capability/diagnostic subscription。新增 adapter 或边界 gate 失败见 [runtime boundary](../../scripts/ci/README.md#runtime-and-tool-boundary-contracts)。
+可选 host tools 经 App host adapter 提供。environment/HMR 解释留 DevKit/bundler adapter，App/Renderer/Animation 消费显式 capability/diagnostic subscription。新增 adapter 或边界 gate 失败见 [runtime boundary](../../scripts/ci/README.md)。
 
 内置 Water Scene plugin 在 backend sync/simulation 之间安装同步 WaterPontoonSet physics，仅 collision completion 后发布 splash/wake。完整数值证据读 runtime WaterBuoyancy，render tape 不证明力。saved relative/socket anchor、specified-body CPU particle DI 见 Water README。CPU DI 需要在系统位置 tick WaterParticleQueryInstance；particle query pins 独立选择 execution/depth/wave branches。检查导出 system/particle request position，不看 presentation transform。
 

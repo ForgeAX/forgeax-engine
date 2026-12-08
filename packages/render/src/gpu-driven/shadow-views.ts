@@ -12,6 +12,7 @@ import { err, ok, RhiError } from '@forgeax/engine-rhi';
 import { SHADOW_RASTER_GUARD_TEXELS } from '../components/directional-shadow-filter';
 import type { GpuScene } from '../gpu-scene';
 import type { SceneContentCursor } from '../gpu-scene-content-boxes';
+import { type GpuSceneGeometryBindings, sameSceneGeometry } from '../gpu-scene-tables.js';
 import type { ShadowViewIdentity, ShadowViewInvalidationReason } from '../inspection-types';
 import type { PipelineBuilderShaderModuleFactory } from '../pipeline-builder';
 import { FrameSet } from '../scene/frame-set';
@@ -190,12 +191,6 @@ export interface ShadowDirtyRect {
   readonly y1: number;
 }
 
-interface SceneBuffers {
-  readonly primitive: GpuScene['primitiveBuffer'];
-  readonly instance: GpuScene['instanceBuffer'];
-  readonly transform: GpuScene['transformBuffer'];
-}
-
 export interface ShadowPreparationCounters extends ShadowLayerWork {
   cacheHits: number;
   cacheRebuilds: number;
@@ -232,7 +227,7 @@ interface ShadowViewRecord {
   published: boolean;
   resourceGeneration: number;
   visibleBuffer: GpuDrivenView['visibleBuffer'];
-  sceneBuffers: SceneBuffers;
+  sceneBuffers: GpuSceneGeometryBindings;
   minCasterDiameter: number;
   texelCulled: number | undefined;
   /** The retained depth omits camera-hidden casters, so it is valid only for that camera. */
@@ -376,22 +371,6 @@ function samePrefix(left: Float32Array, right: Float32Array, length: number): bo
 function sameMatrix(left: Float32Array | undefined, right: Float32Array | undefined): boolean {
   if (left === undefined || right === undefined) return left === right;
   return left.length === right.length && samePrefix(left, right, left.length);
-}
-
-function sceneBuffers(scene: GpuScene): SceneBuffers {
-  return {
-    primitive: scene.primitiveBuffer,
-    instance: scene.instanceBuffer,
-    transform: scene.transformBuffer,
-  };
-}
-
-function sameSceneBuffers(left: SceneBuffers, right: GpuScene): boolean {
-  return (
-    left.primitive === right.primitiveBuffer &&
-    left.instance === right.instanceBuffer &&
-    left.transform === right.transformBuffer
-  );
 }
 
 function candidateIndices(
@@ -630,7 +609,7 @@ function sameLod(left: GpuDrivenBatch['lod'], right: GpuDrivenBatch['lod']): boo
   return (
     left.hysteresis === right.hysteresis &&
     left.crossfade === right.crossfade &&
-    sameList(left.coverages, right.coverages, Object.is) &&
+    sameList(left.screenSizes, right.screenSizes, Object.is) &&
     sameList(left.ranges, right.ranges, sameShallow)
   );
 }
@@ -1033,7 +1012,7 @@ function partialStaticRects(
     previous.matrix === undefined ||
     input.matrix === undefined ||
     previous.scene !== input.scene ||
-    !sameSceneBuffers(previous.sceneBuffers, input.scene) ||
+    !sameSceneGeometry(previous.sceneBuffers, input.scene.tableBindings.geometry) ||
     previous.resourceGeneration !== previous.submission.view.computeResourceGeneration ||
     previous.targetSize !== input.targetSize ||
     !sameMatrix(previous.matrix, input.matrix) ||
@@ -1064,7 +1043,7 @@ function partialStaticRects(
 function sameViewResources(previous: ShadowViewRecord, scene: GpuScene): boolean {
   return (
     previous.scene === scene &&
-    sameSceneBuffers(previous.sceneBuffers, scene) &&
+    sameSceneGeometry(previous.sceneBuffers, scene.tableBindings.geometry) &&
     previous.visibleBuffer === previous.submission.view.visibleBuffer &&
     previous.resourceGeneration === previous.submission.view.computeResourceGeneration
   );
@@ -1681,7 +1660,7 @@ export class ShadowViewStatePool {
         published: false,
         resourceGeneration: view.computeResourceGeneration,
         visibleBuffer: view.visibleBuffer,
-        sceneBuffers: sceneBuffers(input.scene),
+        sceneBuffers: input.scene.tableBindings.geometry,
         minCasterDiameter,
         texelCulled: undefined,
         cameraCull: cameraCull !== undefined,
@@ -1711,7 +1690,7 @@ export class ShadowViewStatePool {
       record.published = false;
       record.resourceGeneration = view.computeResourceGeneration;
       record.visibleBuffer = view.visibleBuffer;
-      record.sceneBuffers = sceneBuffers(input.scene);
+      record.sceneBuffers = input.scene.tableBindings.geometry;
       record.minCasterDiameter = minCasterDiameter;
       record.cameraCull = cameraCull !== undefined;
       if (cameraCull === undefined) record.cameraCulled = undefined;
@@ -2056,7 +2035,7 @@ export class ShadowViewStatePool {
         record.sourcePlan = input.sourcePlan;
         record.resourceGeneration = record.submission.view.computeResourceGeneration;
         record.visibleBuffer = record.submission.view.visibleBuffer;
-        record.sceneBuffers = sceneBuffers(input.scene);
+        record.sceneBuffers = input.scene.tableBindings.geometry;
         pending.bound = true;
       }
     }

@@ -201,9 +201,22 @@ describe('preview binding facts and display ownership', () => {
           topology: 'line-list' as const,
           materialSlot: 0,
         },
-      ],
+      ] as const,
     };
     expect(workspaceAssetFacts(strip)).toMatchObject({ triangleCount: 3 });
+    const restarted = {
+      ...strip,
+      indices: new Uint32Array([0, 1, 1, 2, 3, 4, 0xffffffff, 5, 6, 7]),
+      submeshes: [{ ...strip.submeshes[0], indexCount: 10 }],
+    };
+    const stripTriangles: number[][] = [];
+    expect(workspaceMeshTriangles(restarted)).toBe(3);
+    workspaceMeshTriangles(restarted, (a, b, c) => stripTriangles.push([a, b, c]));
+    expect(stripTriangles).toEqual([
+      [1, 2, 3],
+      [3, 2, 4],
+      [5, 6, 7],
+    ]);
     const triangles: number[][] = [];
     const { indices: _indices, ...nonIndexed } = box;
     workspaceMeshTriangles(

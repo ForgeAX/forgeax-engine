@@ -18,6 +18,7 @@ import { WebSocket } from 'ws';
 import { serializeBridgeResult } from '../../../app/src/internal/browser-remote-bridge';
 import { backendHeapEnv } from '../child-process.js';
 import { publicPageUrl } from '../live-bridge-url.js';
+import * as startupTiming from '../startup-timing.js';
 import { createDeferred } from '../target-requests.js';
 import type { BrowserCarrierAdapter } from '../tools/display-carrier.js';
 
@@ -1332,12 +1333,26 @@ describe('live readiness waiting', () => {
     await mkdir(join(root, '.forgeax'), { recursive: true });
     fixtures.page.evaluate.mockResolvedValue('2');
     let edited = false;
-    fixtures.readLiveProjectInputs.mockImplementation(async () => {
-      if (!edited) return 'fixture-inputs';
-      // Keep the post-failure input scan observable to status polling.
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      return 'saved-during-compile';
+    fixtures.readLiveProjectInputs.mockImplementation(async () =>
+      edited ? 'saved-during-compile' : 'fixture-inputs',
+    );
+    const observedEdit = createDeferred<void>();
+    vi.spyOn(startupTiming, 'logLiveInputTiming').mockImplementation((record) => {
+      if (
+        record.stage === 'input-reload-requested' &&
+        record.observedVersion === 'saved-during-compile'
+      )
+        observedEdit.resolve();
     });
+    const trace = startupTiming.traceDevStartup;
+    vi.spyOn(startupTiming, 'traceDevStartup').mockImplementation(
+      async <T>(stage: string, operation: () => Promise<T>) => {
+        const value = await trace(stage, operation);
+        // Let the input poll see the edit before the replacement adopts its scan.
+        if (edited && stage === 'input-scan-before-reload') await observedEdit.promise;
+        return value;
+      },
+    );
     fixtures.spawn.mockImplementationOnce((_command: string, args: readonly string[]) => {
       const generation = Number(args[3]);
       queueMicrotask(() => {
@@ -1357,15 +1372,16 @@ describe('live readiness waiting', () => {
     const errors = new Set<string>();
     let polling = true;
     let readyStatus: { phase: string } | undefined;
+    let bridge: ReturnType<typeof reconnectingBridge> | undefined;
     const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
       carrier: {} as BrowserCarrierAdapter,
       onReady: (status) => {
         readyStatus = status;
+        bridge = reconnectingBridge(port, (message) =>
+          message.type === 'status' ? { worldIdentity: 'superseded-world' } : {},
+        );
       },
     });
-    const bridge = reconnectingBridge(port, (message) =>
-      message.type === 'status' ? { worldIdentity: 'superseded-world' } : {},
-    );
     const poll = (async () => {
       while (polling) {
         try {
@@ -1382,9 +1398,8 @@ describe('live readiness waiting', () => {
     })();
     try {
       await vi.waitFor(() => expect(readyStatus).toBeDefined(), { timeout: 10_000 });
-      // The owner page dials its token-bearing bridge after the session opens,
-      // so the first published phase may still be `waiting`; never `failed`.
-      expect(['ready', 'waiting']).toContain(readyStatus?.phase);
+      // The replacement has compiled the edit before its page bridge attaches.
+      expect(readyStatus?.phase).toBe('waiting');
       await vi.waitFor(() => expect(phases.has('ready')).toBe(true), { timeout: 10_000 });
       expect(fixtures.spawn).toHaveBeenCalledTimes(2);
       expect(phases.has('failed')).toBe(false);
@@ -1393,11 +1408,12 @@ describe('live readiness waiting', () => {
         expect.stringMatching(/^live-startup-superseded: plugin-bootstrap-failed/),
       );
     } finally {
+      observedEdit.resolve();
       polling = false;
       await poll;
       fixtures.readLiveProjectInputs.mockImplementation(async () => 'fixture-inputs');
       fixtures.page.evaluate.mockResolvedValue(undefined);
-      bridge.close();
+      bridge?.close();
       await request(port, '/stop', 'POST');
       await daemon;
       await rm(root, { recursive: true, force: true });
@@ -1864,8 +1880,10 @@ it('rejects a second snapshot owner and cleans a snapshot completed after startu
   }
 });
 
-it('recovers cached run observation after its existing App bridge reconnects', async () => {
+it('recovers run observation on reconnect and reloads frozen inputs in a fresh realm', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'forgeax-snapshot-observation-reconnect-'));
+  fixtures.child.exitCode = null;
+  fixtures.child.signalCode = null;
   const previous = process.env.FORGEAX_RUNS_DIR;
   process.env.FORGEAX_RUNS_DIR = join(directory, 'runs');
   const lifetime = new AbortController();
@@ -1956,6 +1974,19 @@ it('recovers cached run observation after its existing App bridge reconnects', a
       { timeout: 8000 },
     );
     expect(fixtures.browser.open).toHaveBeenCalledOnce();
+    const { controlToken, revision } = JSON.parse(await readFile(sessionFile, 'utf8'));
+    const reload = fetch(`http://127.0.0.1:${port}/reload`, {
+      method: 'POST',
+      headers: { connection: 'close', authorization: `Bearer ${controlToken}` },
+    });
+    await vi.waitFor(() => expect(fixtures.browser.open).toHaveBeenCalledTimes(2));
+    await connect();
+    const response = await reload;
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result.value).toMatchObject({ runId: identity, inputVersion: 'sha256:fixture' });
+    expect(result.value.revision).not.toBe(revision);
+    expect(fixtures.spawn).toHaveBeenCalledOnce();
     expect(snapshotFixture.create).toHaveBeenCalledOnce();
   } finally {
     for (const socket of sockets) socket.terminate();

@@ -35,7 +35,7 @@ export default defineFeature({
       const mesh = sceneAssets
         .create({
           ...plane,
-          lods: [{ mesh: lower, screenCoverage: 0.01 }],
+          lods: [{ mesh: lower, screenSize: 0.005 }],
           lodHysteresis: 0,
         })
         .unwrap();

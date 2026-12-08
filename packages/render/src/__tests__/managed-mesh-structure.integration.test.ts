@@ -73,8 +73,22 @@ it.each([
       lease,
     );
   };
+  // Every initial row has a second override before the shared mesh adds its
+  // second slot. Check the diagnostic without printing a stack for each row.
+  const logError = console.error;
+  let overflowCount = 0;
+  console.error = (context, ...details) => {
+    if (
+      context === '[RenderSystem.extract (mesh-renderer-material-override-overflow)]' &&
+      details[0]?.code === 'mesh-renderer-material-override-overflow'
+    )
+      overflowCount++;
+    else logError(context, ...details);
+  };
   try {
     const initial = draw();
+    console.error = logError;
+    expect(overflowCount).toBe(1000);
     const before = scene.shadowCasterProjection();
     const source = before?.renderables.at(0);
     if (source === undefined || before === undefined) throw new Error('missing source');
@@ -126,6 +140,7 @@ it.each([
       new Float32Array([1, 1, 0]),
     );
   } finally {
+    console.error = logError;
     publisher.dispose();
     receiver.dispose();
     scene.dispose();

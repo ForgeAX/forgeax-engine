@@ -1,3 +1,5 @@
+import { isPosInt } from '../_guards.js';
+import type { ErrorFields } from '../domain-error.js';
 import { err, ok, type Result } from '../result.js';
 import type { CustomTextureMipPolicy, TextureMipPolicy, TextureShape } from './asset.js';
 import { isCompressedFormat } from './block.js';
@@ -33,12 +35,7 @@ export type TextureErrorDetail<C extends TextureErrorCode = TextureErrorCode> = 
 } & TextureErrorDetailMap[C];
 
 export type TextureError = {
-  [C in TextureErrorCode]: {
-    readonly code: C;
-    readonly expected: string;
-    readonly hint: string;
-    readonly detail: TextureErrorDetail<C>;
-  };
+  [C in TextureErrorCode]: ErrorFields<C, TextureErrorDetail<C>>;
 }[TextureErrorCode];
 
 export const TEXTURE_ERROR_HINTS: Readonly<Record<TextureErrorCode, string>> = {
@@ -62,8 +59,18 @@ export function textureError<C extends TextureErrorCode>(
   } as TextureError;
 }
 
-function positiveAxis(value: number | undefined): boolean {
-  return value !== undefined && Number.isInteger(value) && value > 0;
+function mipPolicyError(
+  viewDimension: TextureShape['viewDimension'],
+  policy: (TextureMipPolicy | CustomTextureMipPolicy)['kind'],
+  expected: string,
+): Result<never, TextureError> {
+  return err(
+    textureError(
+      'texture-mip-policy-invalid',
+      { code: 'texture-mip-policy-invalid', viewDimension, policy },
+      expected,
+    ),
+  );
 }
 
 /** Validate the sampled shape and source mip policy before layout derivation. */
@@ -73,16 +80,10 @@ export function validateTextureShape(
   format?: GPUTextureFormat,
 ): Result<void, TextureError> {
   if (mips?.kind === 'custom' && !customMipCountFits(shape, mips.levelCount))
-    return err(
-      textureError(
-        'texture-mip-policy-invalid',
-        {
-          code: 'texture-mip-policy-invalid',
-          viewDimension: shape.viewDimension,
-          policy: 'custom',
-        },
-        'custom GPU mip count must fit the 2D extent',
-      ),
+    return mipPolicyError(
+      shape.viewDimension,
+      'custom',
+      'custom GPU mip count must fit the 2D extent',
     );
 
   const extent = shape.extent;
@@ -98,15 +99,15 @@ export function validateTextureShape(
   for (const field in fields) {
     if (!Object.hasOwn(fields, field)) continue;
     const value = fields[field];
-    if (!positiveAxis(value)) invalidField ??= field;
+    if (!isPosInt(value)) invalidField ??= field;
     if (field === 'width') widthRead = true;
     else if (field === 'height') heightRead = true;
     else if (field === slices) slicesRead = true;
   }
   // A descriptor may expose a required dimension as an inherited or non-enumerable property.
-  if (!widthRead && !positiveAxis(fields.width)) invalidField ??= 'width';
-  if (!heightRead && !positiveAxis(fields.height)) invalidField ??= 'height';
-  if (slices !== undefined && !slicesRead && !positiveAxis(fields[slices])) invalidField ??= slices;
+  if (!widthRead && !isPosInt(fields.width)) invalidField ??= 'width';
+  if (!heightRead && !isPosInt(fields.height)) invalidField ??= 'height';
+  if (slices !== undefined && !slicesRead && !isPosInt(fields[slices])) invalidField ??= slices;
   if (invalidField !== undefined) {
     return err(
       textureError(
@@ -122,32 +123,18 @@ export function validateTextureShape(
     );
   }
 
-  if (mips?.kind === 'packed' && (!Number.isInteger(mips.levelCount) || mips.levelCount <= 0)) {
-    return err(
-      textureError(
-        'texture-mip-policy-invalid',
-        {
-          code: 'texture-mip-policy-invalid',
-          viewDimension: shape.viewDimension,
-          policy: mips.kind,
-        },
-        'packed mip policy requires a positive integer levelCount',
-      ),
+  if (mips?.kind === 'packed' && !isPosInt(mips.levelCount))
+    return mipPolicyError(
+      shape.viewDimension,
+      mips.kind,
+      'packed mip policy requires a positive integer levelCount',
     );
-  }
-  if (shape.viewDimension === '3d' && mips?.kind === 'generate') {
-    return err(
-      textureError(
-        'texture-mip-policy-invalid',
-        {
-          code: 'texture-mip-policy-invalid',
-          viewDimension: shape.viewDimension,
-          policy: mips.kind,
-        },
-        '3d textures require none or packed mip policy',
-      ),
+  if (shape.viewDimension === '3d' && mips?.kind === 'generate')
+    return mipPolicyError(
+      shape.viewDimension,
+      mips.kind,
+      '3d textures require none or packed mip policy',
     );
-  }
 
   return validateTextureFormat(dimension, format);
 }
@@ -165,31 +152,20 @@ function validateTextureFormat(
   viewDimension: TextureShape['viewDimension'],
   format: GPUTextureFormat | undefined,
 ): Result<void, TextureError> {
-  if (format !== undefined && (format.startsWith('depth') || format.startsWith('stencil'))) {
-    return err(
-      textureError(
-        'texture-format-dimension-unsupported',
-        {
-          code: 'texture-format-dimension-unsupported',
-          format,
-          viewDimension,
-        },
-        'authored sampled textures cannot use depth or stencil formats',
-      ),
-    );
-  }
-  if (format !== undefined && viewDimension === '3d' && isCompressedFormat(format)) {
-    return err(
-      textureError(
-        'texture-format-dimension-unsupported',
-        {
-          code: 'texture-format-dimension-unsupported',
-          format,
-          viewDimension,
-        },
-        'compressed 3d textures are not supported by this contract',
-      ),
-    );
-  }
-  return ok(undefined);
+  if (format === undefined) return ok(undefined);
+  const expected =
+    format.startsWith('depth') || format.startsWith('stencil')
+      ? 'authored sampled textures cannot use depth or stencil formats'
+      : viewDimension === '3d' && isCompressedFormat(format)
+        ? 'compressed 3d textures are not supported by this contract'
+        : undefined;
+  return expected === undefined
+    ? ok(undefined)
+    : err(
+        textureError(
+          'texture-format-dimension-unsupported',
+          { code: 'texture-format-dimension-unsupported', format, viewDimension },
+          expected,
+        ),
+      );
 }

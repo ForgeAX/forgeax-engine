@@ -28,11 +28,10 @@ export class RhiNullQueue implements RhiQueue {
   /** Device construction binds this queue once to its actual ledger. */
   bind(bookkeeper: Bookkeeper): void {
     if (this.bookkeeper !== undefined)
-      throw new RhiError({
-        code: 'rhi-not-available',
-        expected: 'an unbound Null queue',
-        hint: 'create a new queue for each device; queue ownership cannot be replaced',
-      });
+      throw RhiError.unavailable(
+        'an unbound Null queue',
+        'create a new queue for each device; queue ownership cannot be replaced',
+      );
     this.bookkeeper = bookkeeper;
   }
   writeBuffer(
@@ -66,11 +65,10 @@ export class RhiNullQueue implements RhiQueue {
     const bookkeeper = this.bookkeeper;
     if (bookkeeper === undefined)
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'a queue bound to its Null device',
-          hint: 'request a device through RhiNullAdapter before submitting commands',
-        }),
+        RhiError.unavailable(
+          'a queue bound to its Null device',
+          'request a device through RhiNullAdapter before submitting commands',
+        ),
       );
     const unique = new Set(commandBuffers);
     if (unique.size !== commandBuffers.length)

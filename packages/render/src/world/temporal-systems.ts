@@ -1,12 +1,6 @@
-import {
-  type Component,
-  defineComponent,
-  defineSystem,
-  type EntityHandle,
-  type World,
-} from '@forgeax/engine-ecs';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { markDerivedComponentChanged } from '@forgeax/engine-ecs/projection';
-import { mat4 } from '@forgeax/engine-math';
+import { type Mat4, mat4 } from '@forgeax/engine-math';
 import { RhiError } from '@forgeax/engine-rhi';
 import {
   commitStandardOutputSubmission,
@@ -37,7 +31,6 @@ import {
   commitStagedTemporalGpuState,
   retireActiveTemporalGpuState,
 } from '../temporal/gpu';
-import { ViewGraphSeal, type ViewGraphSealState } from './graph-seal-systems';
 import { viewLightsOf } from './render-lights';
 import { ViewRecorder, ViewSubmission } from './render-views';
 import {
@@ -48,12 +41,25 @@ import {
   renderWorldFor,
 } from './render-world';
 import { viewStandardLightingOf } from './standard-lighting-systems';
-
-import { readViewField, readViewState, requireViewField } from './view-field';
-import { stagedViewInputs, ViewFrame, type ViewFrameState } from './view-frame-systems';
-
+import {
+  addSimpleSystem,
+  defineViewStateComponent,
+  readViewField,
+  requireViewField,
+  requireViewState,
+  upsertViewOutcome,
+  type ViewFrameOutcome,
+  type ViewStateComponent,
+} from './view-field';
+import {
+  currentViewState,
+  stagedViewInputs,
+  ViewFrame,
+  type ViewFrameState,
+} from './view-frame-systems';
+import { ViewRecordAttempt, type ViewRecordAttemptState } from './view-record-attempt';
 import type { ViewSettlementOwner as TemporalOwner } from './view-settlement';
-import { ownerOf, registerViewCommit } from './view-settlement';
+import { registerViewCommit, requireViewOwner } from './view-settlement';
 
 /*
  * Temporal history of a view: TAA/CloudLayer frame transaction, GPU ping-pong
@@ -92,11 +98,10 @@ export const RENDER_TEMPORAL_DISCARD_SYSTEM = 'render-temporal-discard';
 function retireFailure(internals: RenderSystemInternals): (cause: unknown) => void {
   return (cause) =>
     internals.errorRegistry.fire(
-      new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: 'submitted temporal resources remain valid until queue completion',
-        hint: `temporal resource retirement failed: ${String(cause)}`,
-      }),
+      RhiError.runtimeFailure(
+        'submitted temporal resources remain valid until queue completion',
+        `temporal resource retirement failed: ${String(cause)}`,
+      ),
     );
 }
 
@@ -105,12 +110,11 @@ function commitTemporalFrame({ frameState, internals }: TemporalOwner): void {
   const temporal = frameState.temporalFrameTransaction.commit({ accepted: true });
   if (temporal.ok) return;
   internals.errorRegistry.fire(
-    new RhiError({
-      code: 'webgpu-runtime-error',
-      expected: 'the staged temporal frame to commit after queue submission',
-      hint: 'discard the temporal candidate and retry the next frame',
-      detail: { error: temporal.error },
-    }),
+    RhiError.runtimeFailure(
+      'the staged temporal frame to commit after queue submission',
+      'discard the temporal candidate and retry the next frame',
+      { error: temporal.error },
+    ),
   );
 }
 
@@ -205,28 +209,20 @@ export function registerTemporalSystems(world: World): void {
     RenderCloudHistoryCommitOrder,
     'presented',
   );
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderCleanup, {
     name: RENDER_TEMPORAL_DISCARD_SYSTEM,
     queries: [{ read: [ViewRecorder], optional: [ViewSubmission] }],
     fn: (world, [views]) => {
       const frame = renderSubmission(world).frame;
-
-      views.forEach((row) => {
-        const entity = row.entity;
-
+      views.forEach(({ entity }) => {
         const preparationOnly =
           readViewField(world, entity, ViewSubmission, 'accepted') === true &&
           requireViewField(world, entity, ViewSubmission, 'attempt') === frame &&
           !requireViewField(world, entity, ViewSubmission, 'scene');
-        discardTemporal(
-          ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
-          preparationOnly,
-        );
+        discardTemporal(requireViewOwner(world, entity), preparationOnly);
       });
     },
   });
-  world.addSystem(RenderCleanup, systemToken1).unwrap();
 }
 
 /** RenderPrepare: a display view stages this frame's TAA/CloudLayer frame transaction candidate. */
@@ -244,7 +240,7 @@ export type TemporalStageOutcome =
   | {
       readonly kind: 'staged';
       readonly frameId: number;
-      readonly currentViewProjection: Float32Array;
+      readonly currentViewProjection: Mat4;
     }
   | { readonly kind: 'skipped' }
   | { readonly kind: 'failed'; readonly cause: unknown };
@@ -261,30 +257,17 @@ export type StandardOutputStageOutcome =
   | { readonly kind: 'rejected'; readonly error: RhiError }
   | { readonly kind: 'failed'; readonly cause: unknown };
 
-interface ViewStageState<T> {
-  frame: number;
-  outcome: T;
-}
-
 /** A view's frame-stamped temporal stage outcome; written only by `render-temporal-stage`. */
-export const ViewTemporalStage = defineComponent('ViewTemporalStage', {
-  state: 'unique<ViewTemporalStage>',
-});
+export const ViewTemporalStage = defineViewStateComponent('ViewTemporalStage');
 /** A view's frame-stamped Standard output stage outcome; written only by `render-standard-output-stage`. */
-export const ViewStandardOutputStage = defineComponent('ViewStandardOutputStage', {
-  state: 'unique<ViewStandardOutputStage>',
-});
-
-type StageComponent = Component<string, { readonly state: `unique<${string}>` }>;
+export const ViewStandardOutputStage = defineViewStateComponent('ViewStandardOutputStage');
 
 function stageOutcomeOf<T>(
   world: World,
   entity: EntityHandle | undefined,
-  component: StageComponent,
+  component: ViewStateComponent,
 ): T | undefined {
-  const state = readViewState<ViewStageState<T>>(world, entity, component);
-  if (state === undefined) return undefined;
-  return state.frame === renderSubmission(world).frame ? state.outcome : undefined;
+  return currentViewState<ViewFrameOutcome<T>>(world, entity, component)?.outcome;
 }
 
 /** The view's temporal stage written this renderer frame; undefined when the system did not run for it. */
@@ -328,46 +311,18 @@ function stageableViews(
   frame: number,
 ): StageableView[] {
   const views: StageableView[] = [];
-  for (const row of rows) {
-    const entity = row.entity;
-
-    const staged = world
-      .resolveUniqueRef<ViewFrameState>(requireViewField(world, entity, ViewFrame, 'state'))
-      .unwrap();
-    if (staged.frame !== frame || staged.result?.ok !== true) continue;
-    // A view whose lighting was not admitted records nothing this frame.
-    if (viewStandardLightingOf(world, entity)?.kind !== 'prepared') continue;
-    if (viewLightsOf(world, entity) === undefined) continue;
-    views.push({
-      entity: entity,
-      owner: ownerOf(world, requireViewField(world, entity, ViewRecorder, 'state')),
-      staged,
-    });
+  for (const { entity } of rows) {
+    const staged = requireViewState<ViewFrameState>(world, entity, ViewFrame);
+    if (
+      staged.frame !== frame ||
+      staged.result?.ok !== true ||
+      viewStandardLightingOf(world, entity)?.kind !== 'prepared' ||
+      viewLightsOf(world, entity) === undefined
+    )
+      continue;
+    views.push({ entity, owner: requireViewOwner(world, entity), staged });
   }
   return views;
-}
-
-function storeStage<T>(
-  world: World,
-  component: StageComponent,
-  stored: readonly { readonly entity: EntityHandle; readonly outcome: T }[],
-  frame: number,
-): void {
-  for (const { entity, outcome } of stored) {
-    if (world.hasComponent(entity, component)) {
-      const state = world
-        .resolveUniqueRef<ViewStageState<T>>(requireViewField(world, entity, component, 'state'))
-        .unwrap();
-      state.frame = frame;
-      state.outcome = outcome;
-    } else
-      world
-        .addComponent(entity, {
-          component,
-          data: { state: world.allocUniqueRef(component.name, { frame, outcome }) },
-        })
-        .unwrap();
-  }
 }
 
 function stageTemporalFrame(
@@ -390,12 +345,11 @@ function stageTemporalFrame(
     return { kind: 'staged', frameId: frameState.frameNumber, currentViewProjection };
   } catch (cause) {
     internals.errorRegistry.fire(
-      new RhiError({
-        code: 'webgpu-runtime-error',
-        expected: 'the temporal frame to stage before recording',
-        hint: 'the view records without advancing temporal history this frame',
-        detail: { error: { code: 'temporal-stage-failed', message: String(cause) } },
-      }),
+      RhiError.runtimeFailure(
+        'the temporal frame to stage before recording',
+        'the view records without advancing temporal history this frame',
+        { error: { code: 'temporal-stage-failed', message: String(cause) } },
+      ),
     );
     return { kind: 'failed', cause };
   }
@@ -440,23 +394,15 @@ function stageStandardOutput(
 export const RENDER_TEMPORAL_RESOLVE_SYSTEM = 'render-temporal-resolve';
 
 export function registerTemporalStageSystems(world: World): void {
-  const systemToken2 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderQueue, {
     name: RENDER_TEMPORAL_RESOLVE_SYSTEM,
     after: [RenderViewGraphPrepareOrder],
-    queries: [{ write: [ViewGraphSeal] }],
+    queries: [{ write: [ViewRecordAttempt] }],
     fn: (world, [rows]) => {
       const frame = renderSubmission(world).frame;
-
-      rows.forEach((row) => {
-        const entity = row.entity;
-
-        markDerivedComponentChanged(world, entity, ViewGraphSeal).unwrap();
-        const state = world
-          .resolveUniqueRef<ViewGraphSealState>(
-            requireViewField(world, entity, ViewGraphSeal, 'state'),
-          )
-          .unwrap();
+      rows.forEach(({ entity }) => {
+        markDerivedComponentChanged(world, entity, ViewRecordAttempt).unwrap();
+        const state = requireViewState<ViewRecordAttemptState>(world, entity, ViewRecordAttempt);
         if (state.frame !== frame || state.prepared === undefined || state.temporal !== undefined)
           return;
         try {
@@ -467,36 +413,28 @@ export function registerTemporalStageSystems(world: World): void {
       });
     },
   });
-  world.addSystem(RenderQueue, systemToken2).unwrap();
   const query = { read: [ViewRecorder, ViewFrame] as const };
-  const systemToken3 = defineSystem({
-    commands: 'none',
-    name: RENDER_TEMPORAL_STAGE_SYSTEM,
-    after: [RenderStandardLightingOrder],
-    queries: [query],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
-      const stored = stageableViews(world, rows, frame).map(({ entity, owner, staged }) => ({
-        entity,
-        outcome: stageTemporalFrame(owner, staged),
-      }));
-      storeStage(world, ViewTemporalStage, stored, frame);
-    },
-  });
-  world.addSystem(RenderPrepare, systemToken3).unwrap();
-  const systemToken4 = defineSystem({
-    commands: 'none',
-    name: RENDER_STANDARD_OUTPUT_STAGE_SYSTEM,
-    after: [RenderStandardLightingOrder],
-    queries: [query],
-    fn: (world, [rows]) => {
-      const frame = renderSubmission(world).frame;
-      const stored = stageableViews(world, rows, frame).map(({ entity, owner, staged }) => ({
-        entity,
-        outcome: stageStandardOutput(world, owner, staged),
-      }));
-      storeStage(world, ViewStandardOutputStage, stored, frame);
-    },
-  });
-  world.addSystem(RenderPrepare, systemToken4).unwrap();
+  const addStage = <T, const Name extends string>(
+    name: string,
+    component: Parameters<typeof upsertViewOutcome<T, Name>>[2],
+    evaluate: (world: World, view: StageableView) => T,
+  ) =>
+    addSimpleSystem(world, RenderPrepare, {
+      name,
+      after: [RenderStandardLightingOrder],
+      queries: [query],
+      fn: (world, [rows]) => {
+        const frame = renderSubmission(world).frame;
+        for (const view of stageableViews(world, rows, frame))
+          upsertViewOutcome(world, view.entity, component, frame, evaluate(world, view));
+      },
+    });
+  addStage(RENDER_TEMPORAL_STAGE_SYSTEM, ViewTemporalStage, (_world, { owner, staged }) =>
+    stageTemporalFrame(owner, staged),
+  );
+  addStage(
+    RENDER_STANDARD_OUTPUT_STAGE_SYSTEM,
+    ViewStandardOutputStage,
+    (world, { owner, staged }) => stageStandardOutput(world, owner, staged),
+  );
 }

@@ -9,10 +9,10 @@ import {
   classOwner,
   livePhysical,
   RetainedRasterEncodes,
-  type RetainedRasterInputPreparation,
   runFacts,
 } from '../gpu-driven/retained-raster-encode';
 import type { GpuDrivenView } from '../gpu-driven/view-gpu';
+import type { GpuViewInputPreparation } from '../gpu-driven/view-input-bindings.js';
 
 setFlagsFromString('--expose-gc');
 const gc = runInNewContext('gc') as () => void;
@@ -261,7 +261,7 @@ it.each([
   'release',
 ] as const)('closes observation reentry through %s', (operation) => {
   const f = preparedFixture();
-  let task: RetainedRasterInputPreparation | undefined;
+  let task: GpuViewInputPreparation | undefined;
   let reenter = false;
   let nested: boolean | undefined;
   task = f

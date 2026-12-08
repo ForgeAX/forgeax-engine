@@ -35,9 +35,4 @@ export {
   despawnOnEnter,
   despawnOnExit,
 } from './scoped-component';
-export {
-  getPreviousState,
-  getState,
-  setNextState,
-  setNextStateForce,
-} from './set-next-state';
+export * from './set-next-state';

@@ -443,8 +443,8 @@ async function createForgeaxCaptureContext(
     document.body.append(canvas);
   }
   const options = rendererKind === 'webgpu' && isSingleDirectLightReceiver(initialSceneCase)
-    ? { standardProfile: { ...DEFAULT_STANDARD_PROFILE, gpuOcclusion: false } }
-    : {};
+    ? { surfaceAlphaMode: 'premultiplied' as const, standardProfile: { ...DEFAULT_STANDARD_PROFILE, gpuOcclusion: false } }
+    : { surfaceAlphaMode: 'premultiplied' as const };
   const constructed = await constructRuntimeRendererHost(canvas, options, forgeaxBundlerAdapter() as never);
   if (!constructed.ok) {
     const error = constructed.error;

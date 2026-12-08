@@ -46,10 +46,10 @@ function sourceFixture() {
             messages.push(structuredClone(message, { transfer: [...(transfers ?? [])] })),
         },
   );
-  const respond = (kind: MeshResidencyResponse['kind'], deviceGeneration = 7) =>
+  const respond = (kind: MeshResidencyResponse['kind'], deviceGeneration = 7, requestId = 1) =>
     source.receive({
       kind,
-      requestId: 1,
+      requestId,
       identity,
       result: { ok: true, deviceGeneration },
     });
@@ -750,6 +750,73 @@ it.each([
   await released;
   f.source.clear('test complete');
   await Promise.all(pending);
+});
+
+it.each([
+  false,
+  true,
+])('orders a failed release with a batched ready or queued abort=%s', async (abort) => {
+  const f = sourceFixture();
+  const pending = Array.from({ length: 32 }, () => f.source.prepare(f.input).catch(() => {}));
+  f.respond('mesh-ready');
+  const first = await pending[0];
+  if (!first?.ok) throw new Error('expected a prepared lease');
+  const released = first.value.release(true).catch((cause) => cause);
+  const controller = new AbortController();
+  const waiting = f.source.prepare(f.input, { signal: controller.signal, waitForCapacity: true });
+  const outcome = waiting.catch((cause) => cause);
+  if (!abort) f.respond('mesh-ready', 7, 2);
+  f.respond('mesh-released', 8);
+  if (abort) queueMicrotask(() => controller.abort());
+  await new Promise<void>((done) => setTimeout(done, 0));
+  f.source.clear('test complete');
+  expect(f.messages.some((message) => message.requestId === 33)).toBe(false);
+  if (abort) expect(await outcome).toMatchObject({ ok: false });
+  else expect(await outcome).toBe(await released);
+  await Promise.all(pending);
+});
+
+it('keeps each waiter on the fences it saw before or after preparation was cancelled', async () => {
+  const f = sourceFixture();
+  const control = new AbortController();
+  const pending = Array.from({ length: 32 }, (_, i) =>
+    f.source.prepare(f.input, i === 0 ? { signal: control.signal } : undefined).catch(() => {}),
+  );
+  const early = f.source.prepare(f.input, { waitForCapacity: true }).catch((cause) => cause);
+  control.abort();
+  const late = f.source.prepare(f.input, { waitForCapacity: true }).catch((cause) => cause);
+  f.respond('mesh-ready', 7, 2);
+  f.respond('mesh-released', 8);
+  await new Promise<void>((done) => setTimeout(done, 0));
+  try {
+    expect(f.messages.at(-1)?.requestId).toBe(33);
+    f.respond('mesh-ready', 7, 33);
+    expect(await late).toMatchObject({ code: 'dynamic-geometry-gpu-not-ready' });
+    expect((await early).ok).toBe(true);
+  } finally {
+    f.source.clear('test complete');
+    await Promise.all(pending);
+  }
+});
+
+it('detaches cancelled capacity waits before any pending request finishes', async () => {
+  const f = sourceFixture();
+  const pending = Array.from({ length: 32 }, () => f.source.prepare(f.input).catch(() => {}));
+  try {
+    const controller = new AbortController();
+    const removed = vi.spyOn(controller.signal, 'removeEventListener');
+    const waiting = f.source.prepare(f.input, { signal: controller.signal, waitForCapacity: true });
+    controller.abort();
+    expect((await waiting).ok).toBe(false);
+    const cancelled = removed.mock.calls.length;
+    f.respond('mesh-ready');
+    await pending[0];
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(removed.mock.calls).toHaveLength(cancelled);
+  } finally {
+    f.source.clear('test complete');
+    await Promise.all(pending);
+  }
 });
 
 it('refuses a batch member when every credit is a held standalone lease', async () => {

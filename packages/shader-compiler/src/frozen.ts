@@ -2,63 +2,75 @@
 // Object.isFrozen alone does not prove that a caller's descendants are immutable.
 const snapshots = new WeakSet<object>();
 
-function unsupportedPrimitive(value: unknown): boolean {
-  return typeof value === 'function' || typeof value === 'symbol' || typeof value === 'bigint';
+const unsupported = Symbol('unsupported compiler value');
+
+function copyDataProperties(
+  input: object,
+  prototype: object | null,
+  copy: (value: unknown) => unknown,
+) {
+  const output = Array.isArray(input) ? new Array(input.length) : Object.create(prototype);
+  for (const key of Reflect.ownKeys(input)) {
+    const descriptor = Object.getOwnPropertyDescriptor(input, key);
+    if (typeof key !== 'string' || !descriptor || !('value' in descriptor)) return unsupported;
+    if (!descriptor.enumerable) continue;
+    const child = copy(descriptor.value);
+    if (child === unsupported) return unsupported;
+    if (key === '__proto__') Object.defineProperty(output, key, { enumerable: true, value: child });
+    else output[key] = child;
+  }
+  snapshots.add(output);
+  return Object.freeze(output) as object;
 }
 
-/**
- * Detached read-only snapshot of compiler output. Containers are copied once and
- * frozen; strings are immutable and shared. `bytes` charges each distinct string
- * once plus a fixed cost per container, approximating what the snapshot holds.
- * Returns undefined for anything that is not plain JSON-like data.
- */
-export function freezeSnapshot<T>(value: T): { value: T; bytes: number } | undefined {
-  const strings = new Set<string>();
-  let containers = 0;
-  let unsupported = false;
-  const seen = new Set<object>();
+interface SnapshotSize {
+  readonly strings: Set<string>;
+  containers: number;
+}
+
+/** Detach compiler inputs and results without invoking getters or retaining caller-owned objects. */
+export function freezeCompilerValue<T>(value: T, size?: SnapshotSize): T | undefined {
+  // A null entry marks an ancestor. Completed entries preserve shared subtrees.
+  const copies = new Map<object, object | null>();
   const copy = (input: unknown): unknown => {
     if (typeof input === 'string') {
-      strings.add(input);
+      size?.strings.add(input);
       return input;
     }
     if (input === null || typeof input !== 'object') {
-      if (unsupportedPrimitive(input)) unsupported = true;
-      return input;
+      return typeof input === 'function' || typeof input === 'symbol' || typeof input === 'bigint'
+        ? unsupported
+        : input;
     }
+    if (!size && snapshots.has(input)) return input;
     const prototype = Object.getPrototypeOf(input);
     const array = Array.isArray(input);
-    if (seen.has(input) || (!array && prototype !== Object.prototype && prototype !== null)) {
-      unsupported = true;
-      return input;
-    }
-    seen.add(input);
-    containers++;
+    const previous = copies.get(input);
+    if (previous) return previous;
+    if (previous === null || (!array && prototype !== Object.prototype && prototype !== null))
+      return unsupported;
+    copies.set(input, null);
+    if (size) size.containers++;
     const reusable = snapshots.has(input);
     if (reusable) {
       for (const child of Object.values(input)) copy(child);
-      seen.delete(input);
+      copies.set(input, input);
       return input;
     }
-    const output: Record<string, unknown> | unknown[] = array ? new Array(input.length) : {};
-    for (const key of Reflect.ownKeys(input)) {
-      const descriptor = Object.getOwnPropertyDescriptor(input, key);
-      if (typeof key !== 'string' || descriptor === undefined || !('value' in descriptor)) {
-        unsupported = true;
-        return input;
-      }
-      if (array && key === 'length') continue;
-      if (!descriptor.enumerable) continue;
-      (output as Record<string, unknown>)[key] = copy(descriptor.value);
-      if (unsupported) return input;
-    }
-    seen.delete(input);
-    snapshots.add(output);
-    return Object.freeze(output);
+    const output = copyDataProperties(input, prototype, copy);
+    if (output !== unsupported) copies.set(input, output);
+    return output;
   };
-  const snapshot = copy(value) as T;
-  if (unsupported) return undefined;
-  let bytes = containers * 64;
-  for (const text of strings) bytes += text.length * 2;
-  return { value: snapshot, bytes };
+  const snapshot = copy(value);
+  return snapshot === unsupported ? undefined : (snapshot as T);
+}
+
+/** Charge distinct retained strings and containers when admitting a bounded cache entry. */
+export function freezeSnapshot<T>(value: T): { value: T; bytes: number } | undefined {
+  const size: SnapshotSize = { strings: new Set(), containers: 0 };
+  const snapshot = freezeCompilerValue(value, size);
+  if (snapshot === undefined && value !== undefined) return undefined;
+  let bytes = size.containers * 64;
+  for (const text of size.strings) bytes += text.length * 2;
+  return { value: snapshot as T, bytes };
 }

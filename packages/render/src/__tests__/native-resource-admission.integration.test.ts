@@ -1,3 +1,5 @@
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { World } from '@forgeax/engine-ecs';
 import { rhi } from '@forgeax/engine-rhi-null';
 import { err, ok } from '@forgeax/engine-types';
@@ -69,6 +71,7 @@ async function fixture() {
     viewCold = 0,
     submitted = 0,
     aborted = 0;
+  let activeView = 'main';
   const feature: RenderFeature<null> = {
     identity: 'forgeax.vfx-render.gpu-particles',
     extract: () => ok(null),
@@ -77,7 +80,7 @@ async function fixture() {
       if (builder?.resourceAdmission === undefined) throw new Error('Missing admission');
       const api = builder.resourceAdmission;
       const frame = builder.scope('frame'),
-        view = builder.scope({ view: 'main' });
+        view = builder.scope({ view: activeView });
       api.program('frame', 'program', program, wait);
       if (root) {
         if (domain === undefined || !api.retain('frame', domain)) {
@@ -101,9 +104,9 @@ async function fixture() {
           dispatches: [{ kind: 'direct', entryPoint: 'main', workgroups: [value] }],
         });
       }
-      if (viewDomain === undefined || !api.retain({ view: 'main' }, viewDomain)) {
+      if (viewDomain === undefined || !api.retain({ view: activeView }, viewDomain)) {
         viewCold++;
-        viewDomain = api.admit({ view: 'main' }, [
+        viewDomain = api.admit({ view: activeView }, [
           {
             kind: 'compute-bindings',
             name: 'view-bindings',
@@ -112,7 +115,7 @@ async function fixture() {
           },
         ]);
       }
-      api.upload({ view: 'main' }, 'state', 4, new Uint32Array([value + 1]));
+      api.upload({ view: activeView }, 'state', 4, new Uint32Array([value + 1]));
       view.passes.push({
         kind: 'compute',
         name: 'project',
@@ -135,7 +138,7 @@ async function fixture() {
   const frame = (number: number, generation = 0) =>
     prepareFeatureFrame(host, [
       {
-        identity: 'main',
+        identity: activeView,
         render: true,
         world: new World(),
         frameNumber: number,
@@ -149,7 +152,10 @@ async function fixture() {
     host,
     gpuWork,
     frame,
-    state: () => ({ cold, viewCold, submitted, aborted, domain, saved }),
+    state: () => ({ cold, viewCold, submitted, aborted, domain, viewDomain, saved }),
+    setView: (next: string) => {
+      activeView = next;
+    },
     setValue: (next: number) => {
       value = next;
     },
@@ -366,6 +372,36 @@ it('does not call a later source-plan exception native compilation merely becaus
       preparationStage: 'source-plan',
     });
     abortFeatureFrame(f.host);
+  } finally {
+    f.dispose();
+  }
+});
+
+it('releases the domains of removed views while the frame domain remains in use', async () => {
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc') as () => void;
+  const f = await fixture();
+  try {
+    const retired = Array.from({ length: 16 }, (_, frame) => {
+      f.setView(`camera-${frame}`);
+      submit(f.host, f.frame(frame + 1));
+      const domain = f.state().viewDomain;
+      if (domain === undefined) throw new Error('Missing camera domain');
+      return new WeakRef(domain);
+    });
+    f.setView('active-camera');
+    submit(f.host, f.frame(17));
+    submit(f.host, f.frame(18));
+    for (
+      let attempt = 0;
+      attempt < 10 && retired.some((ref) => ref.deref() !== undefined);
+      attempt++
+    ) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      gc();
+    }
+    expect(retired.filter((reference) => reference.deref() !== undefined)).toHaveLength(0);
+    expect(f.state()).toMatchObject({ cold: 1, viewCold: 17, submitted: 18 });
   } finally {
     f.dispose();
   }

@@ -10,10 +10,10 @@ import {
   packLensFlareParams,
 } from '../features/lens-flare';
 import { lensFlareGuardBandSize } from '../features/lens-flare-graph';
-import { createStandardOutputPlan } from '../pipeline/standard-output/graph';
 import { extractCameraSnapshots } from '../render-system-extract';
 import { setActiveCamera } from '../systems/active-camera';
 import { prepareFeatureFrame } from './feature-frame-driver';
+import { createStandardOutputPlan } from './helpers/standard-output-graph';
 
 function fixture() {
   const world = new World();

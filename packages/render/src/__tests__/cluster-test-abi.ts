@@ -19,6 +19,7 @@ const slotFields = [
   ['auxiliary', 'vec4<f32>'],
   ['metadata', 'vec4<u32>'],
   ['channels', 'vec4<u32>'],
+  ['source', 'vec4<f32>'],
 ] as const;
 const uniformFields = [
   ['grid', 'vec4<u32>'],

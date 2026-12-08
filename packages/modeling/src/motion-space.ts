@@ -2,9 +2,9 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { type Affine, applyPoint, IDENTITY, invertRigid } from './affine';
 import { encodeSdf } from './compute/voxel-ts';
 import { hypot3 } from './dmath';
-import { type ModelingError, modelingError } from './errors';
+import { invalidArgument, type ModelingError, modelingFailure } from './errors';
 import { encodeSnapshot } from './fxem';
-import type { Tuple3 } from './geom';
+import { type Tuple3, vertexBounds } from './geom';
 import { EditMesh } from './mesh';
 import { model } from './model';
 import { coverageOf, type Issue } from './report';
@@ -162,13 +162,10 @@ export function overlapOf(shared: ReadonlySet<number>, voxel: number): SweepOver
 
 function sameLattice(a: SweptVolume, b: SweptVolume): Result<void, ModelingError> {
   if (a._voxel !== b._voxel) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'sweeps of one voxel size',
-        { voxels: [a._voxel, b._voxel] },
-        'sweep both with the same voxel',
-      ),
+    return invalidArgument(
+      'sweeps of one voxel size',
+      { voxels: [a._voxel, b._voxel] },
+      'sweep both with the same voxel',
     );
   }
   return ok(undefined);
@@ -254,13 +251,11 @@ export function sweepSamples(
       continue;
     }
     if (out.length >= SWEEP_SAMPLES) {
-      return err(
-        modelingError(
-          'model-work-budget',
-          `a sweep within ${SWEEP_SAMPLES} samples`,
-          { voxelTravel: travel, u: a.u },
-          'raise voxel (samples grow with motion / voxel) or sweep a shorter range or fewer parts',
-        ),
+      return modelingFailure(
+        'model-work-budget',
+        `a sweep within ${SWEEP_SAMPLES} samples`,
+        { voxelTravel: travel, u: a.u },
+        'raise voxel (samples grow with motion / voxel) or sweep a shorter range or fewer parts',
       );
     }
     const mid = at((a.u + b.u) / 2);
@@ -298,13 +293,10 @@ export function occupy(
       for (let i = i0; i <= i1; i++) {
         const key = cellKey(i, j, k);
         if (key === undefined) {
-          return err(
-            modelingError(
-              'model-invalid-argument',
-              `swept cells within ${SPAN} voxels of the origin`,
-              { voxel, cell: [i, j, k], part: source.name },
-              'raise voxel',
-            ),
+          return invalidArgument(
+            `swept cells within ${SPAN} voxels of the origin`,
+            { voxel, cell: [i, j, k], part: source.name },
+            'raise voxel',
           );
         }
         if (cells.has(key)) continue;
@@ -349,20 +341,16 @@ export function rigPhaseClaims(
     const [u0, u1] = phase.u;
     const unknown = (phase.joints ?? []).filter((j) => !r._table.some((t) => t.name === j));
     if (unknown.length > 0) {
-      return err(
-        modelingError('model-invalid-argument', 'phase joints that exist in the rig', {
-          phase: phase.id,
-          unknown,
-        }),
-      );
+      return invalidArgument('phase joints that exist in the rig', {
+        phase: phase.id,
+        unknown,
+      });
     }
     if (!(finite(u0, u1) && u0 >= 0 && u1 <= 1 && u0 < u1)) {
-      return err(
-        modelingError('model-invalid-argument', 'phase windows 0 <= u0 < u1 <= 1', {
-          phase: phase.id,
-          u: phase.u,
-        }),
-      );
+      return invalidArgument('phase windows 0 <= u0 < u1 <= 1', {
+        phase: phase.id,
+        u: phase.u,
+      });
     }
   }
   const designed = new Set((options.contacts ?? []).map((c) => [...c.parts].sort().join('\u0000')));
@@ -591,35 +579,25 @@ export function sweepParts(
   voxel: number,
 ): Result<{ part: ResolvedPart; source: SweepSource }[], ModelingError> {
   if (!finite(voxel) || voxel <= 0) {
-    return err(modelingError('model-invalid-argument', 'a positive voxel in meters', { voxel }));
+    return invalidArgument('a positive voxel in meters', { voxel });
   }
   const out: { part: ResolvedPart; source: SweepSource }[] = [];
   for (const name of names) {
     const part = parts.find((p) => p.name === name);
     if (part === undefined) {
-      return err(
-        modelingError('model-invalid-argument', 'parts bound in the rig', {
-          part: name,
-          parts: parts.map((p) => p.name),
-        }),
-      );
+      return invalidArgument('parts bound in the rig', {
+        part: name,
+        parts: parts.map((p) => p.name),
+      });
     }
     const mesh = r.partMesh(r.source.editMesh, part, IDENTITY);
-    const lo: Tuple3 = [Infinity, Infinity, Infinity];
-    const hi: Tuple3 = [-Infinity, -Infinity, -Infinity];
-    for (const v of mesh.vertices()) {
-      const p = mesh.position(v);
-      for (let d = 0; d < 3; d++) {
-        lo[d] = Math.min(lo[d] as number, p[d] as number);
-        hi[d] = Math.max(hi[d] as number, p[d] as number);
-      }
-    }
+    const { min, max } = vertexBounds(mesh);
     const scratch = model();
     scratch.append(encodeSnapshot(mesh));
     // A band of two voxels covers the reach (about 1.4 voxels).
     const sdf = scratch.voxel.fromMesh(undefined, { voxelSize: voxel / 2, band: 4 });
     if (scratch.poisoned !== undefined) return err(scratch.poisoned);
-    out.push({ part, source: { name: part.name, closed: part.closed, sdf, box: [lo, hi] } });
+    out.push({ part, source: { name: part.name, closed: part.closed, sdf, box: [min, max] } });
   }
   return ok(out);
 }
@@ -634,7 +612,7 @@ export function sweepCells(
   const voxel = options.voxel;
   const [u0, u1] = range;
   if (!(finite(u0, u1) && u0 >= 0 && u1 <= 1 && u0 <= u1)) {
-    return err(modelingError('model-invalid-argument', 'a range 0 <= u0 <= u1 <= 1', { u: range }));
+    return invalidArgument('a range 0 <= u0 <= u1 <= 1', { u: range });
   }
   const parts = picked.map((p) => p.part);
   const samples = sweepSamples(

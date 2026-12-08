@@ -53,7 +53,7 @@ export type PerShaderMaterialLayoutCacheEntry = {
 export type PreparedMaterialPipelineLayoutCacheEntry = {
   readonly source: string;
   readonly bindings: import('@forgeax/engine-types').MaterialProgramBindingContract;
-  readonly sceneInputKind: 'view' | 'depth' | 'view-depth' | 'post-process';
+  readonly sceneInputKind: 'view' | 'depth' | 'view-depth' | 'post-process' | 'post-process-color';
   readonly usesMaterialGroup: boolean;
   readonly waterInfoFormat?: 'rgba16float' | 'rgba32float';
   meshLayout: PipelineLayout | undefined;
@@ -143,13 +143,6 @@ interface RendererRecoveryDependencies {
   readonly getMaterialShaderUvSetCounts: () => Map<string, number>;
   readonly getCandidateBuildState: () => RendererCandidateState | undefined;
   readonly setCandidateBuildState: (state: RendererCandidateState | undefined) => void;
-  readonly getCandidateShaderState: () => RendererShaderState | undefined;
-  readonly setCandidateShaderState: (state: RendererShaderState | undefined) => void;
-  readonly getCandidatePipelineCacheState: () => RendererPipelineCacheState | undefined;
-  readonly setCandidatePipelineCacheState: (state: RendererPipelineCacheState | undefined) => void;
-  readonly getCandidateMaterialShaderUvSetCounts: () => Map<string, number> | undefined;
-  readonly setCandidateMaterialShaderUvSetCounts: (state: Map<string, number> | undefined) => void;
-  readonly setCandidateEmptyPostProcessBgl: (layout: BindGroupLayout | null | undefined) => void;
   readonly getShader: () => ShaderCatalog;
   readonly buildPipeline: (
     scope?: DeviceScope,
@@ -185,27 +178,19 @@ export interface RendererRecovery {
 export function createRendererRecovery(deps: RendererRecoveryDependencies): RendererRecovery {
   const {
     prepareGpuPassTimingState,
-    isDisposed,
+    isDisposed: isRendererDisposed,
     internals,
     getActiveDeviceScope,
     getActiveShaderState,
     getMaterialShaderUvSetCounts,
     getCandidateBuildState,
     setCandidateBuildState,
-    getCandidateShaderState,
-    setCandidateShaderState,
-    getCandidatePipelineCacheState,
-    setCandidatePipelineCacheState,
-    getCandidateMaterialShaderUvSetCounts,
-    setCandidateMaterialShaderUvSetCounts,
-    setCandidateEmptyPostProcessBgl,
     getShader,
     buildPipeline,
     renderSystem,
     createRecoveryFailureLocation,
     publishAndRetireRendererGeneration,
   } = deps;
-  const isRendererDisposed = isDisposed;
   async function recoverOnce(
     deadline: RecoveryDeadline,
     deadlineExpired: (phase: RecoveryPhase) => boolean,
@@ -215,24 +200,8 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
     onRootsCommitted: (count: number) => void,
     onFailure: (failure: RecoveryFailureLocation) => void,
   ): Promise<Result<void, RecoverFailure>> {
-    // feat-20260622-s5 M3 / w17 (A-IN-3 / D-1): single idempotent device
-    // rebuild. One attempt only — no loop, no backoff, no timer, no extra
-    // in-flight health state (A-OOS-1); the host owns the cadence of calling
-    // this again. Fail-Fast entry guards (architecture-principles #5):
-    // isRendererDisposed() renderer or non-device-lost state short-circuits before a
-    // GPU work.
-    if (isRendererDisposed()) {
-      // A-IN-6: isRendererDisposed() latch wins; recover() never rebuilds a dead
-      // renderer. `recover-not-needed` is the sentinel (no degraded state to
-      // recover from on a isRendererDisposed() renderer).
+    if (isRendererDisposed() || internals.healthRegistry.getLastSnapshot().reason !== 'device-lost')
       return err(new RecoverError('recover-not-needed'));
-    }
-    const snapshot = internals.healthRegistry.getLastSnapshot();
-    // A-AC-08: `alive` (including the alive state after a prior successful
-    // recover) is a no-op signal — idempotent second call.
-    if (snapshot.reason !== 'device-lost') {
-      return err(new RecoverError('recover-not-needed'));
-    }
 
     const recordFailure = (
       phase: RecoveryPhase,
@@ -256,7 +225,7 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
         },
         'quiesce',
         deadline,
-        () => Date.now(),
+        Date.now,
         continuation,
       );
       if (resolved.kind !== 'value') {
@@ -276,16 +245,10 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
       canvas = resolved.value;
     }
 
-    // Candidate device-bound state is isolated from the active aggregate. The
-    // old roots remain authoritative until the final synchronous publication.
     const candidateGpuStore = new GpuResidencyCache(internals.options?.tasks, {
       textureMipSkip: internals.options?.textureMipSkip,
     });
     const candidateDynamicTextureStore = new DynamicTextureStore();
-    // Re-acquire through the SAME backend pack (the
-    // idempotent factory primitives tryCreateRendererFromBackend uses). On the
-    // adapter / device failure paths, health stays `device-lost` (A-AC-07):
-    // recover() never fakes the renderer back to `alive`.
     const acquired = await acquireDeviceGeneration(
       internals.pack,
       canvas,
@@ -294,8 +257,8 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
       setRecoveryPhase,
     );
     if (!acquired.ok) {
-      const phase = acquired.error.stage === 'adapter' ? 'acquire-adapter' : 'acquire-device';
-      recordFailure(phase, acquired.error.error, {
+      const adapterFailed = acquired.error.stage === 'adapter';
+      recordFailure(adapterFailed ? 'acquire-adapter' : 'acquire-device', acquired.error.error, {
         retryable: true,
         guidance: 'retry',
         owner: 'backend',
@@ -303,9 +266,7 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
       });
       return err(
         new RecoverError(
-          acquired.error.stage === 'adapter'
-            ? 'recover-adapter-unavailable'
-            : 'recover-device-unavailable',
+          adapterFailed ? 'recover-adapter-unavailable' : 'recover-device-unavailable',
         ),
       );
     }
@@ -318,8 +279,6 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
     }
     if (isRendererDisposed()) return err(new RecoverError('recover-not-needed'));
 
-    // Build the replacement graph under a fresh renderer-owned scope. The old
-    // committed scope remains authoritative until every rebuild step succeeds.
     const recoveryScope = DeviceScope.create(
       getActiveDeviceScope().generation + 1,
       getActiveDeviceScope().owner,
@@ -346,12 +305,6 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
       meshSsboState: undefined,
     };
     setCandidateBuildState(candidateState);
-    setCandidateShaderState(candidateState.shaderState);
-    setCandidatePipelineCacheState(candidateState.pipelineCacheState);
-    setCandidateMaterialShaderUvSetCounts(candidateState.materialShaderUvSetCounts);
-    setCandidateEmptyPostProcessBgl(candidateState.emptyPostProcessBgl);
-    // getShader forks the admitted CPU catalog into the candidate on first
-    // access. Shader modules and all device-bound caches start empty.
     let candidatePostProcessResources: RecoveryPostProcessResources | undefined;
     let recoveryRootBundle: RecoveryRootBundle | undefined;
     let candidateReleased = false;
@@ -372,21 +325,17 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
       candidateState.gpuPassTimingSession?.dispose();
       recoveryScope.abandon();
       if (getCandidateBuildState() === candidateState) setCandidateBuildState(undefined);
-      if (getCandidateShaderState() === candidateState.shaderState)
-        setCandidateShaderState(undefined);
-      if (getCandidatePipelineCacheState() === candidateState.pipelineCacheState) {
-        setCandidatePipelineCacheState(undefined);
-      }
-      if (getCandidateMaterialShaderUvSetCounts() === candidateState.materialShaderUvSetCounts) {
-        setCandidateMaterialShaderUvSetCounts(undefined);
-      }
-      setCandidateEmptyPostProcessBgl(undefined);
+    };
+    const failCandidate = (
+      phase: RecoveryPhase,
+      cause: unknown,
+      overrides?: Partial<Omit<RecoveryFailureLocation, 'phase' | 'cause'>>,
+    ): Result<void, RecoverFailure> => {
+      recordFailure(phase, cause, overrides);
+      releaseCandidate();
+      return err(new RecoverError('recover-device-unavailable'));
     };
     setCandidateCleanup(releaseCandidate);
-    // Re-attach the device.lost fan-out to the new device's lost Promise,
-    // reusing the SAME registries the host already subscribed to (SSOT
-    // helper). When this device is lost again, health() flips to
-    // `device-lost` and the host can call recover() once more.
     let candidatePublished = false;
     let candidateLost = false;
     attachDeviceLostFanout(device, internals.pack, {
@@ -403,80 +352,67 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
       },
     });
 
-    // Step (e): rebuild GPU-bound state against the new device. Every cache,
-    // shader adapter, hook, and store used by this build belongs to
-    // candidateState; the active aggregate remains untouched on every await.
     candidateGpuStore.configureGpuDevice(device, internals.pack.createShaderModule, device.caps);
+    const createShaderModule = internals.pack.createShaderModule;
     candidateGpuStore.configureIblDevice(
       device,
-      internals.pack.createShaderModule === undefined
+      createShaderModule === undefined
         ? undefined
-        : (
-            (createShaderModule) => (device, descriptor) =>
-              createShaderModule(device, descriptor)
-          )(internals.pack.createShaderModule),
+        : (dev, descriptor) => createShaderModule(dev, descriptor),
     );
-    // A device loss invalidates the transient video textures too. Rebind
-    // through the store owner so its cached textures are destroyed before
-    // the first post-recovery upload; unlike CPU asset payloads, these
-    // handles cannot survive a device replacement.
     candidateDynamicTextureStore.configureGpuDevice(adaptDynamicTextureDevice(device));
     const abortDisposedRecovery = (
       phase: RecoveryPhase,
     ): Result<void, RecoverFailure> | undefined => {
       if (!isRendererDisposed() && !candidateLost) return undefined;
+      const disposed = isRendererDisposed();
       const cause = new RecoverError(
-        isRendererDisposed() ? 'recover-not-needed' : 'recover-device-unavailable',
+        disposed ? 'recover-not-needed' : 'recover-device-unavailable',
       );
       recordFailure(phase, cause, {
-        retryable: !isRendererDisposed(),
-        guidance: isRendererDisposed() ? 'rebuild-renderer' : 'retry',
-        owner: isRendererDisposed() ? 'renderer' : 'backend',
+        retryable: !disposed,
+        guidance: disposed ? 'rebuild-renderer' : 'retry',
+        owner: disposed ? 'renderer' : 'backend',
         resourceKind: 'surface',
       });
       releaseCandidate();
       return err(cause);
     };
+    const runValidStep = <T>(phase: RecoveryPhase, subject: string, work: () => Promise<T>) =>
+      runRecoveryStep(
+        async (attemptToken) => {
+          const value = await work();
+          if (attemptToken !== undefined && !attemptToken.isValid(phase, Date.now())) {
+            return err(
+              RhiError.runtimeFailure(
+                `recovery ${subject} preparation belongs to the live attempt`,
+                'discard the late candidate completion',
+                {
+                  error: {
+                    code: 'recovery-attempt-invalid',
+                    message: `late ${subject} completion`,
+                  },
+                },
+              ),
+            );
+          }
+          return ok(value);
+        },
+        phase,
+        deadline,
+        Date.now,
+        continuation,
+      );
     try {
       Object.assign(candidateState, prepareGpuPassTimingState(device));
       setRecoveryPhase('rehydrate');
-      const preparation = await runRecoveryStep(
-        async (attemptToken) => {
-          await prepareMaterialShaders(device, getShader, candidateState.materialShaderUvSetCounts);
-          if (attemptToken !== undefined && !attemptToken.isValid('rehydrate', Date.now())) {
-            return err(
-              new RhiError({
-                code: 'webgpu-runtime-error',
-                expected: 'recovery shader preparation belongs to the live attempt',
-                hint: 'discard the late candidate completion',
-                detail: {
-                  error: { code: 'recovery-attempt-invalid', message: 'late shader completion' },
-                },
-              }),
-            );
-          }
-          return ok(undefined);
-        },
-        'rehydrate',
-        deadline,
-        () => Date.now(),
-        continuation,
+      const preparation = await runValidStep('rehydrate', 'shader', () =>
+        prepareMaterialShaders(device, getShader, candidateState.materialShaderUvSetCounts),
       );
-      if (preparation.kind === 'timeout') {
-        recordFailure('rehydrate', preparation.error);
-        releaseCandidate();
-        return err(new RecoverError('recover-device-unavailable'));
-      }
+      if (preparation.kind === 'timeout') return failCandidate('rehydrate', preparation.error);
       if (preparation.kind === 'error') throw preparation.error;
       const abortedAfterShaders = abortDisposedRecovery('rehydrate');
       if (abortedAfterShaders !== undefined) return abortedAfterShaders;
-      // Rehydrate manifest-selected builtins before carrying over late-
-      // installed user declarations. Builtin material sources are capability
-      // variants: copying the active generation first can retain a shader that
-      // declares cloud bindings 16/17 while the replacement device only
-      // admits the low-limit view layout. The candidate catalog owns fresh CPU
-      // declarations and modules; only identifiers still absent after
-      // preparation cross the generation boundary.
       const activeShaderCatalog = getActiveShaderState().shaderInstance;
       if (activeShaderCatalog !== null) {
         const candidateShaderCatalog = getShader();
@@ -489,33 +425,10 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
         );
       }
       setRecoveryPhase('compile-graph');
-      const pipeline = await runRecoveryStep(
-        async (attemptToken) => {
-          const value = await buildPipeline(recoveryScope, device, candidateGpuStore);
-          if (attemptToken !== undefined && !attemptToken.isValid('compile-graph', Date.now())) {
-            return err(
-              new RhiError({
-                code: 'webgpu-runtime-error',
-                expected: 'recovery pipeline preparation belongs to the live attempt',
-                hint: 'discard the late candidate completion',
-                detail: {
-                  error: { code: 'recovery-attempt-invalid', message: 'late pipeline completion' },
-                },
-              }),
-            );
-          }
-          return ok(value);
-        },
-        'compile-graph',
-        deadline,
-        () => Date.now(),
-        continuation,
+      const pipeline = await runValidStep('compile-graph', 'pipeline', () =>
+        buildPipeline(recoveryScope, device, candidateGpuStore),
       );
-      if (pipeline.kind === 'timeout') {
-        recordFailure('compile-graph', pipeline.error);
-        releaseCandidate();
-        return err(new RecoverError('recover-device-unavailable'));
-      }
+      if (pipeline.kind === 'timeout') return failCandidate('compile-graph', pipeline.error);
       if (pipeline.kind === 'error') throw pipeline.error;
       candidateState.pipelineState = pipeline.value;
       const abortedAfterPipeline = abortDisposedRecovery('compile-graph');
@@ -523,34 +436,20 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
       const postProcessResources = renderSystem.prepareRecoveryPostProcessResources(device);
       if (!postProcessResources.ok) throw postProcessResources.error;
       candidatePostProcessResources = postProcessResources.value;
-      const abortedAfterPostProcessPreparation = abortDisposedRecovery('compile-graph');
-      if (abortedAfterPostProcessPreparation !== undefined) {
-        return abortedAfterPostProcessPreparation;
-      }
+      const abortedAfterPostProcess = abortDisposedRecovery('compile-graph');
+      if (abortedAfterPostProcess !== undefined) return abortedAfterPostProcess;
     } catch (cause) {
-      // Pipeline rebuild failed against the new device. Treat as a device
-      // unavailability (the device was acquired but is not usable); health
-      // stays `device-lost` so the host can retry.
       recordFailure('compile-graph', cause);
       if (cause instanceof RhiError) internals.errorRegistry.fire(cause);
       releaseCandidate();
-      const aborted = abortDisposedRecovery('compile-graph');
-      if (aborted !== undefined) return aborted;
-      return err(new RecoverError('recover-device-unavailable'));
+      return (
+        abortDisposedRecovery('compile-graph') ??
+        err(new RecoverError('recover-device-unavailable'))
+      );
     }
-    // Promote only after the complete replacement build is ready. The old
-    // scope is then retired exactly once; a failed attempt abandons its
-    // candidate in the catch path and can be retried with a new generation.
     const candidatePipelineState = candidateState.pipelineState;
-    if (candidatePipelineState === null || candidatePostProcessResources === undefined) {
-      const cause = new RecoverError('recover-device-unavailable');
-      recordFailure('compile-graph', cause);
-      releaseCandidate();
-      return err(cause);
-    }
-    // Recovery prepares only the device, context and generation roots. The
-    // first frame on the replacement device rebuilds every derived owner
-    // through the ordinary extract/prepare/record path from current sources.
+    if (candidatePipelineState === null || candidatePostProcessResources === undefined)
+      return failCandidate('compile-graph', new RecoverError('recover-device-unavailable'));
     const candidateInternals = Object.create(internals) as WebGPURendererInternals &
       RenderSystemInternals;
     Object.defineProperties(candidateInternals, {
@@ -565,14 +464,11 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
       candidatePipelineState,
       internals.errorRegistry,
     );
-    if (!configured.ok) {
-      recordFailure('compile-graph', configured.error, {
+    if (!configured.ok)
+      return failCandidate('compile-graph', configured.error, {
         owner: 'surface',
         resourceKind: 'surface',
       });
-      releaseCandidate();
-      return err(new RecoverError('recover-device-unavailable'));
-    }
     const abortedAfterPrewarm = abortDisposedRecovery('compile-graph');
     if (abortedAfterPrewarm !== undefined) return abortedAfterPrewarm;
     const preparedRecoveryRoots = renderSystem.prepareRecoveryRoots({ scope: recoveryScope });
@@ -615,70 +511,54 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
         if (attemptToken !== undefined && !attemptToken.isValid('compile-graph', Date.now())) {
           if (value.ok) value.value.scope.abandon();
           return err(
-            new RhiError({
-              code: 'webgpu-runtime-error',
-              expected: 'recovery generation aggregate belongs to the live attempt',
-              hint: 'discard the late generation aggregate',
-            }),
+            RhiError.runtimeFailure(
+              'recovery generation aggregate belongs to the live attempt',
+              'discard the late generation aggregate',
+            ),
           );
         }
         return value.ok
           ? value
           : err(
-              new RhiError({
-                code: 'webgpu-runtime-error',
-                expected: 'recovery generation aggregate commits every candidate root',
-                hint: `discard the candidate after ${value.error.resourceKind} assembly failed`,
-                detail: {
+              RhiError.runtimeFailure(
+                'recovery generation aggregate commits every candidate root',
+                `discard the candidate after ${value.error.resourceKind} assembly failed`,
+                {
                   error: {
                     code: value.error.code,
                     message: `candidate generation failed at ${value.error.resourceKind}`,
                   },
                 },
-              }),
+              ),
             );
       },
       'compile-graph',
       deadline,
-      () => Date.now(),
+      Date.now,
       continuation,
     );
-    if (candidateGeneration.kind !== 'value') {
-      recordFailure(
+    if (candidateGeneration.kind !== 'value')
+      return failCandidate(
         'compile-graph',
         candidateGeneration.error,
         candidateGeneration.kind === 'error' ? { owner: 'renderer', resourceKind: 'pipeline' } : {},
       );
-      releaseCandidate();
-      return err(new RecoverError('recover-device-unavailable'));
-    }
     const abortedAfterGeneration = abortDisposedRecovery('compile-graph');
     if (abortedAfterGeneration !== undefined) return abortedAfterGeneration;
-    // Device creation, resource creation, and queue.submit are not enough to
-    // admit a replacement generation. Prove the exact candidate device can
-    // execute and expose one render attachment immediately before publication;
-    // the probe has no graph, shader, asset, or surface dependency, so a
-    // failure stays owned by backend readiness instead of being misreported as
-    // a renderer draw failure.
     const deviceProbe = await runRecoveryStep(
       () => probeCandidateDeviceExecution(candidateGeneration.value.device),
       'compile-graph',
       deadline,
-      () => Date.now(),
+      Date.now,
       continuation,
     );
-    if (deviceProbe.kind !== 'value') {
-      recordFailure('compile-graph', deviceProbe.error, {
+    if (deviceProbe.kind !== 'value')
+      return failCandidate('compile-graph', deviceProbe.error, {
         retryable: true,
         guidance: 'retry',
         owner: 'backend',
         resourceKind: 'texture',
       });
-      releaseCandidate();
-      return err(new RecoverError('recover-device-unavailable'));
-    }
-    // Candidate readiness is complete. The owner helper performs the only
-    // active swap and retires the previous aggregate synchronously.
     setRecoveryPhase('publish');
     try {
       publishAndRetireRendererGeneration(
@@ -688,12 +568,8 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
         canvas,
       );
     } catch (cause) {
-      recordFailure('publish', cause, {
-        guidance: 'rebuild-renderer',
-      });
       if (cause instanceof RhiError) internals.errorRegistry.fire(cause);
-      releaseCandidate();
-      return err(new RecoverError('recover-device-unavailable'));
+      return failCandidate('publish', cause, { guidance: 'rebuild-renderer' });
     }
     candidatePostProcessResources = undefined;
     recoveryRootBundle = undefined;
@@ -701,13 +577,6 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): Rend
     candidateReleased = true;
     onRootsCommitted(recoveryRootCount);
     setCandidateBuildState(undefined);
-    setCandidateShaderState(undefined);
-    setCandidatePipelineCacheState(undefined);
-    setCandidateMaterialShaderUvSetCounts(undefined);
-    setCandidateEmptyPostProcessBgl(undefined);
-
-    // Step (f): the renderer is alive again. The next frame rebuilds its
-    // graph and residency from current sources on the published device.
     internals.healthRegistry.fire({ reason: 'alive', recoverable: false });
     return ok(undefined);
   }

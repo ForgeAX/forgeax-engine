@@ -1,5 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from '../errors';
 import type { TapeIndex } from '../protocol/tape-index';
 import type { RhiCallEvent, Tape } from '../protocol/types';
 
@@ -92,9 +92,9 @@ function compileLabel(source: string | undefined): Result<RegExp | undefined, Rh
 }
 
 function position(requested: number, available: number): Result<never, RhiDebugError> {
-  return err(createRhiDebugError('replay-position-invalid', { requested, available }));
+  return debugFailure('replay-position-invalid', { requested, available });
 }
 
 function invalid(cause: string): Result<never, RhiDebugError> {
-  return err(createRhiDebugError('replay-capability-mismatch', { stage: 'replay', cause }));
+  return debugFailure('replay-capability-mismatch', { stage: 'replay', cause });
 }

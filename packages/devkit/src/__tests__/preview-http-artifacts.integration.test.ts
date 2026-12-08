@@ -7,7 +7,7 @@ import { gunzipSync } from 'node:zlib';
 import { type PreviewServer, preview } from 'vite';
 import { describe, expect, it } from 'vitest';
 import { type DistManifest, verifyDist } from '../dist.js';
-import { preparePreviewHttpArtifacts } from '../preview-http-artifacts.js';
+import { preparePreviewHttpArtifacts } from '../host.js';
 
 function get(server: PreviewServer, headers: Record<string, string> = {}, method = 'GET') {
   const address = server.httpServer.address();

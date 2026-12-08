@@ -933,24 +933,24 @@ class ExecutableQuery<
     this.candidateCount = count;
   }
 
-  private hasUnchangedInput(): boolean {
+  private hasChangedInputComparison(bound: number, greater: boolean): boolean {
     const epochs = this.world[worldInternal].componentMutationEpochs;
-    // Changed predicates are conjunctive. One unchanged input proves the
-    // entire result empty without consulting any entity or table row.
-    const changedIds = this.compiled.changedIds;
-    for (let index = 0; index < changedIds.length; index++)
-      if ((epochs[changedIds[index] as ComponentId] ?? 0) <= this.lastObservedEpoch) return true;
+    const ids = this.compiled.changedIds;
+    for (let index = 0; index < ids.length; index++) {
+      const epoch = epochs[ids[index] as ComponentId] ?? 0;
+      if (greater ? epoch > bound : epoch <= bound) return true;
+    }
     return false;
+  }
+
+  private hasUnchangedInput(): boolean {
+    return this.hasChangedInputComparison(this.lastObservedEpoch, false);
   }
 
   /** Called after health/derived/structure fences. Added facts are unchanged
    * under that structure fence; unrelated value writes need no revalidation. */
   private hasFutureChangedInput(upper: number): boolean {
-    const ids = this.compiled.changedIds;
-    const epochs = this.world[worldInternal].componentMutationEpochs;
-    for (let index = 0; index < ids.length; index++)
-      if ((epochs[ids[index] as ComponentId] ?? 0) > upper) return true;
-    return false;
+    return this.hasChangedInputComparison(upper, true);
   }
 
   private assertReadableChanges(): void {

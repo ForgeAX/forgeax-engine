@@ -2,7 +2,6 @@ import type {
   MaterialAsset,
   MaterialCookProgramContext,
   MaterialCookRasterContext,
-  MaterialCookRayContext,
   MaterialParameter,
   MaterialPass,
   MaterialProgramAbi,
@@ -20,6 +19,7 @@ import {
   deriveStandardLayerPlan,
   err,
   isMaterialProgramAbi,
+  isMaterialRootDomain,
   isMaterialStaticSwitches,
   isMaterialSurfaceDeclaration,
   isMaterialTextureParameterType,
@@ -30,6 +30,11 @@ import {
   standardMaterialParameterEnabled,
 } from '@forgeax/engine-types';
 import { AssetGuid } from '../guid.js';
+import {
+  compareCanonicalStrings,
+  isRecord,
+  canonicalJsonValue as jsonValue,
+} from '../internal-json.js';
 
 export type {
   MaterialCookProgramContext,
@@ -146,6 +151,7 @@ export interface CookedMaterialRecord {
     readonly passes: readonly MaterialPass[];
     readonly parameters: readonly MaterialParameter[];
     readonly values: Readonly<Record<string, MaterialValue | null>>;
+    readonly domain?: import('@forgeax/engine-types').MaterialRootDomain;
     readonly surface?: MaterialSurfaceDeclaration;
     readonly staticSwitches?: MaterialStaticSwitches;
   };
@@ -193,9 +199,7 @@ export function isStandardMaterialRecord(record: Pick<CookedMaterialRecord, 'res
 export function materialLayerPlanIdentity(
   record: Pick<CookedMaterialRecord, 'resolved'>,
 ): string | undefined {
-  if (!isStandardMaterialRecord(record)) {
-    return undefined;
-  }
+  if (!isStandardMaterialRecord(record)) return undefined;
   return deriveStandardLayerPlan(
     record.resolved.parameters,
     record.resolved.passes,
@@ -223,9 +227,7 @@ function textureValues(
 ): readonly MaterialTextureValue[] {
   return Object.entries(values ?? {}).flatMap(([name, value]) => {
     if (value === null) return [];
-    if (typeof value === 'string') {
-      return textureFields.has(name) ? [{ texture: value }] : [];
-    }
+    if (typeof value === 'string') return textureFields.has(name) ? [{ texture: value }] : [];
     return value !== null &&
       typeof value === 'object' &&
       !Array.isArray(value) &&
@@ -272,25 +274,6 @@ export function createMaterialArtifactDigest(bytes: Uint8Array): string {
   return `sha256:${sha256Bytes(bytes)}`;
 }
 
-// Publication identity crosses runtimes without a shared locale or ICU version.
-function compareCanonicalStrings(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
-
-function jsonValue(value: unknown): unknown {
-  if (value instanceof Uint8Array) return [...value];
-  if (Array.isArray(value)) return value.map(jsonValue);
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([, entry]) => entry !== undefined)
-        .sort(([a], [b]) => compareCanonicalStrings(a, b))
-        .map(([key, entry]) => [key, jsonValue(entry)]),
-    );
-  }
-  return value;
-}
-
 export function createMaterialCookIdentity(input: MaterialCookIdentityInput): MaterialCookIdentity {
   const cookIdentity = createMaterialArtifactDigest(
     new TextEncoder().encode(
@@ -334,11 +317,10 @@ function invalid(field: string, actual?: unknown): Result<never, MaterialCookRec
 }
 
 function normalizeArtifactBytes(value: unknown): Uint8Array | undefined {
-  if (Array.isArray(value)) {
+  if (Array.isArray(value))
     return value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)
       ? Uint8Array.from(value)
       : undefined;
-  }
   if (!ArrayBuffer.isView(value)) return undefined;
   const view = value as ArrayBufferView;
   // Program bytes are immutable once published; the record keeps the owner's view.
@@ -360,34 +342,56 @@ const IDENTITY_FIELDS = [
   'artifactDigest',
 ] as const;
 
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object';
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+}
+
 function isGeneration(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
 }
 
+function checkFields(
+  candidate: Record<string, unknown>,
+  fields: readonly string[],
+  predicate: (value: unknown) => boolean,
+  prefix: string,
+): Result<void, MaterialCookRecordError> {
+  for (const field of fields) {
+    if (!predicate(candidate[field])) return invalid(`${prefix}${field}`, candidate[field]);
+  }
+  return ok(undefined);
+}
+
 function validateIdentity(value: unknown): Result<MaterialCookIdentity, MaterialCookRecordError> {
-  if (value === null || typeof value !== 'object') return invalid('receipt.identity', value);
-  const candidate = value as Record<string, unknown>;
-  for (const field of IDENTITY_FIELDS) {
-    if (typeof candidate[field] !== 'string' || candidate[field].length === 0) {
-      return invalid(`receipt.identity.${field}`, candidate[field]);
-    }
-  }
-  if (candidate.wasm === null || typeof candidate.wasm !== 'object') {
-    return invalid('receipt.identity.wasm', candidate.wasm);
-  }
-  const wasm = candidate.wasm as Record<string, unknown>;
-  for (const field of ['sourceContentKey', 'artifactSha256', 'glueSha256']) {
-    if (typeof wasm[field] !== 'string' || wasm[field].length === 0) {
-      return invalid(`receipt.identity.wasm.${field}`, wasm[field]);
-    }
-  }
-  for (const field of ['valueGeneration', 'dependencyGeneration', 'cookGeneration']) {
-    if (!isGeneration(candidate[field]))
-      return invalid(`receipt.identity.${field}`, candidate[field]);
-  }
+  if (!isObject(value)) return invalid('receipt.identity', value);
+  const strings = checkFields(value, IDENTITY_FIELDS, isNonEmptyString, 'receipt.identity.');
+  if (!strings.ok) return strings;
+  if (!isObject(value.wasm)) return invalid('receipt.identity.wasm', value.wasm);
+  const wasmStrings = checkFields(
+    value.wasm,
+    ['sourceContentKey', 'artifactSha256', 'glueSha256'],
+    isNonEmptyString,
+    'receipt.identity.wasm.',
+  );
+  if (!wasmStrings.ok) return wasmStrings;
+  const generations = checkFields(
+    value,
+    ['valueGeneration', 'dependencyGeneration', 'cookGeneration'],
+    isGeneration,
+    'receipt.identity.',
+  );
+  if (!generations.ok) return generations;
   return ok({
-    ...candidate,
-    wasm: wasm as unknown as MaterialCookWasmProvenance,
+    ...value,
+    wasm: value.wasm as unknown as MaterialCookWasmProvenance,
   } as MaterialCookIdentity);
 }
 
@@ -395,69 +399,54 @@ export function validateMaterialCookReceipt(
   value: unknown,
   expected: MaterialCookIdentityExpectation = {},
 ): Result<MaterialCookReceipt, MaterialCookRecordError> {
-  if (value === null || typeof value !== 'object') return invalid('receipt');
-  const candidate = value as Record<string, unknown>;
-  if (candidate.schemaVersion !== 'material-cook/5')
-    return invalid('receipt.schemaVersion', candidate.schemaVersion);
-  const identityResult = validateIdentity(candidate.identity);
+  if (!isObject(value)) return invalid('receipt');
+  if (value.schemaVersion !== 'material-cook/5')
+    return invalid('receipt.schemaVersion', value.schemaVersion);
+  const identityResult = validateIdentity(value.identity);
   if (!identityResult.ok) return identityResult;
   const identity = identityResult.value;
-  if (candidate.derivedInterface === null || typeof candidate.derivedInterface !== 'object') {
-    return invalid('receipt.derivedInterface', candidate.derivedInterface);
-  }
-  const derivedInterface = candidate.derivedInterface as Record<string, unknown>;
-  if (derivedInterface.layoutIdentity !== identity.layoutIdentity) {
+  if (!isObject(value.derivedInterface))
+    return invalid('receipt.derivedInterface', value.derivedInterface);
+  const derivedInterface = value.derivedInterface;
+  if (derivedInterface.layoutIdentity !== identity.layoutIdentity)
     return invalid('receipt.derivedInterface.layoutIdentity', derivedInterface.layoutIdentity);
-  }
   if (
     derivedInterface.layerPlanIdentity !== undefined &&
-    (typeof derivedInterface.layerPlanIdentity !== 'string' ||
-      derivedInterface.layerPlanIdentity.length === 0)
-  ) {
+    !isNonEmptyString(derivedInterface.layerPlanIdentity)
+  )
     return invalid(
       'receipt.derivedInterface.layerPlanIdentity',
       derivedInterface.layerPlanIdentity,
     );
-  }
-  for (const field of ['sourceClosure', 'profile', 'compilerVersion']) {
-    const fieldValue = candidate[field];
-    if (
-      (field === 'sourceClosure' && !Array.isArray(fieldValue)) ||
-      (field !== 'sourceClosure' && typeof fieldValue !== 'string')
-    ) {
-      return invalid(`receipt.${field}`, fieldValue);
-    }
-  }
-  const sourceClosure = candidate.sourceClosure;
-  if (Array.isArray(sourceClosure) && sourceClosure.some((path) => typeof path !== 'string')) {
-    return invalid('receipt.sourceClosure', sourceClosure);
-  }
-  if (
-    expected.layoutIdentity !== undefined &&
-    identity.layoutIdentity !== expected.layoutIdentity
-  ) {
-    return invalid('receipt.identity.layoutIdentity', identity.layoutIdentity);
-  }
-  if (
-    expected.artifactDigest !== undefined &&
-    identity.artifactDigest !== expected.artifactDigest
-  ) {
-    return invalid('receipt.identity.artifactDigest', identity.artifactDigest);
-  }
-  if (expected.inputDigest !== undefined && identity.cookIdentity !== expected.inputDigest) {
-    return invalid('receipt.identity.cookIdentity', identity.cookIdentity);
-  }
+  if (!Array.isArray(value.sourceClosure))
+    return invalid('receipt.sourceClosure', value.sourceClosure);
+  const metaStrings = checkFields(
+    value,
+    ['profile', 'compilerVersion'],
+    (v) => typeof v === 'string',
+    'receipt.',
+  );
+  if (!metaStrings.ok) return metaStrings;
+  if (!isStringArray(value.sourceClosure))
+    return invalid('receipt.sourceClosure', value.sourceClosure);
+  const expectations: readonly [string | undefined, string, string][] = [
+    [expected.layoutIdentity, identity.layoutIdentity, 'receipt.identity.layoutIdentity'],
+    [expected.artifactDigest, identity.artifactDigest, 'receipt.identity.artifactDigest'],
+    [expected.inputDigest, identity.cookIdentity, 'receipt.identity.cookIdentity'],
+  ];
+  for (const [want, got, field] of expectations)
+    if (want !== undefined && got !== want) return invalid(field, got);
   return ok({
     schemaVersion: 'material-cook/5',
-    sourceClosure: candidate.sourceClosure as string[],
-    profile: candidate.profile as string,
-    compilerVersion: candidate.compilerVersion as string,
+    sourceClosure: value.sourceClosure,
+    profile: value.profile as string,
+    compilerVersion: value.compilerVersion as string,
     identity,
     derivedInterface: {
       layoutIdentity: derivedInterface.layoutIdentity as string,
       ...(derivedInterface.layerPlanIdentity === undefined
         ? {}
-        : { layerPlanIdentity: derivedInterface.layerPlanIdentity as string }),
+        : { layerPlanIdentity: derivedInterface.layerPlanIdentity }),
     },
   });
 }
@@ -470,7 +459,7 @@ function validateRecordHeader(
 ): Result<void, MaterialCookRecordError> {
   if (candidate.schemaVersion !== schemaVersion)
     return invalid('schemaVersion', candidate.schemaVersion);
-  if (typeof candidate.guid !== 'string' || !candidate.guid) return invalid('guid');
+  if (!isNonEmptyString(candidate.guid)) return invalid('guid');
   if (candidate.materialGuid !== undefined && typeof candidate.materialGuid !== 'string')
     return invalid('materialGuid');
   if (
@@ -484,26 +473,13 @@ function validateRecordHeader(
     return invalid('programs', 'legacy single-artifact publication');
   if (candidate.artifactDigest !== undefined && typeof candidate.artifactDigest !== 'string')
     return invalid('artifactDigest');
-  if (
-    candidate.sourceClosure !== undefined &&
-    (!Array.isArray(candidate.sourceClosure) ||
-      candidate.sourceClosure.some((path) => typeof path !== 'string'))
-  )
+  if (candidate.sourceClosure !== undefined && !isStringArray(candidate.sourceClosure))
     return invalid('sourceClosure');
-  return validateParameterContract(candidate.parameterContract);
-}
-
-function validateParameterContract(value: unknown): Result<void, MaterialCookRecordError> {
-  if (value === undefined) return ok(undefined);
-  if (value === null || typeof value !== 'object') return invalid('parameterContract');
-  const parameterContract = value as Record<string, unknown>;
-  if (!Array.isArray(parameterContract.parameters)) return invalid('parameterContract.parameters');
-  if (
-    parameterContract.values === null ||
-    typeof parameterContract.values !== 'object' ||
-    Array.isArray(parameterContract.values)
-  )
-    return invalid('parameterContract.values');
+  const pc = candidate.parameterContract;
+  if (pc === undefined) return ok(undefined);
+  if (!isObject(pc)) return invalid('parameterContract');
+  if (!Array.isArray(pc.parameters)) return invalid('parameterContract.parameters');
+  if (!isRecord(pc.values)) return invalid('parameterContract.values');
   return ok(undefined);
 }
 
@@ -511,19 +487,17 @@ function validateParameterContract(value: unknown): Result<void, MaterialCookRec
 function validateResolvedMaterial(
   resolved: Record<string, unknown>,
 ): Result<Set<string>, MaterialCookRecordError> {
-  if (!Array.isArray(resolved.passes)) return invalid('resolved.passes', resolved.passes);
-  if (!Array.isArray(resolved.parameters))
-    return invalid('resolved.parameters', resolved.parameters);
-  if (
-    resolved.values === null ||
-    typeof resolved.values !== 'object' ||
-    Array.isArray(resolved.values)
-  )
-    return invalid('resolved.values', resolved.values);
-  if (resolved.surface !== undefined && !isMaterialSurfaceDeclaration(resolved.surface))
-    return invalid('resolved.surface', resolved.surface);
-  if (resolved.staticSwitches !== undefined && !isMaterialStaticSwitches(resolved.staticSwitches))
-    return invalid('resolved.staticSwitches', resolved.staticSwitches);
+  const checks: readonly [string, (v: unknown) => boolean][] = [
+    ['passes', Array.isArray],
+    ['parameters', Array.isArray],
+    ['values', isRecord],
+    ['domain', (v) => v === undefined || isMaterialRootDomain(v)],
+    ['surface', (v) => v === undefined || isMaterialSurfaceDeclaration(v)],
+    ['staticSwitches', (v) => v === undefined || isMaterialStaticSwitches(v)],
+  ];
+  for (const [field, predicate] of checks) {
+    if (!predicate(resolved[field])) return invalid(`resolved.${field}`, resolved[field]);
+  }
   if (
     resolved.staticSwitches !== undefined &&
     (resolved.parameters as MaterialParameter[]).some(
@@ -538,22 +512,13 @@ function validateResolvedMaterial(
       'resolved.parameters',
       'inactive static parameters must be removed before publication',
     );
-  return collectResolvedPassNames(resolved.passes as MaterialPass[]);
-}
-
-function collectResolvedPassNames(
-  passes: readonly MaterialPass[],
-): Result<Set<string>, MaterialCookRecordError> {
   const passNames = new Set<string>();
-  for (const [index, pass] of passes.entries()) {
+  for (const [index, pass] of (resolved.passes as MaterialPass[]).entries()) {
     if (
-      pass === null ||
-      typeof pass !== 'object' ||
-      typeof pass.name !== 'string' ||
-      !pass.name ||
+      !isObject(pass) ||
+      !isNonEmptyString(pass.name) ||
       passNames.has(pass.name) ||
-      pass.program === null ||
-      typeof pass.program !== 'object' ||
+      !isObject(pass.program) ||
       typeof pass.program.module !== 'string'
     )
       return invalid(`resolved.passes[${index}]`);
@@ -609,16 +574,14 @@ function validateProgramSet<Artifact extends MaterialCookArtifactIdentity>(
 function validateProgramSetCompleteness(
   scan: ProgramSetScan,
 ): Result<void, MaterialCookRecordError> {
-  if (scan.modernPublication && scan.legacySelectionField !== undefined) {
+  if (scan.modernPublication && scan.legacySelectionField !== undefined)
     return invalid(
       scan.legacySelectionField,
       'modern material publications require address, entry, and ABI facts on every selection',
     );
-  }
   for (const [selectionKey, addresses] of scan.submissionSelections) {
-    if (addresses.size !== 2) {
+    if (addresses.size !== 2)
       return invalid('programs.selections', `incomplete submission address pair: ${selectionKey}`);
-    }
   }
   if ([...scan.passNames].some((pass) => !scan.selectedPasses.has(pass)))
     return invalid('programs.selections', 'unpublished Pass');
@@ -666,44 +629,40 @@ function validateProgramArtifact(
   field: string,
   externalBytes?: (path: string, digest: string) => Uint8Array | undefined,
 ): Result<MaterialCookArtifact, MaterialCookRecordError> {
-  if (value === null || typeof value !== 'object') return invalid(`${field}.artifact`);
-  const artifact = value as Record<string, unknown>;
   if (
-    artifact.mediaType !== 'text/wgsl' ||
-    typeof artifact.path !== 'string' ||
-    !artifact.path ||
-    typeof artifact.digest !== 'string' ||
-    !artifact.digest
+    !isObject(value) ||
+    value.mediaType !== 'text/wgsl' ||
+    !isNonEmptyString(value.path) ||
+    !isNonEmptyString(value.digest)
   )
     return invalid(`${field}.artifact`);
   const bytes =
-    artifact.bytes === undefined
-      ? externalBytes?.(artifact.path, artifact.digest)
-      : normalizeArtifactBytes(artifact.bytes);
+    value.bytes === undefined
+      ? externalBytes?.(value.path, value.digest)
+      : normalizeArtifactBytes(value.bytes);
   if (bytes === undefined) return invalid(`${field}.artifact`);
-  return ok({ mediaType: 'text/wgsl', path: artifact.path, digest: artifact.digest, bytes });
+  return ok({ mediaType: 'text/wgsl', path: value.path, digest: value.digest, bytes });
 }
 
 const readSourceProgramArtifact: ProgramArtifactReader<
   MaterialCookArtifact | MaterialCookRasterSourceArtifact
 > = (value, field) => {
-  if (value === null || typeof value !== 'object') return invalid(`${field}.artifact`);
-  const artifact = value as Record<string, unknown>;
-  if (artifact.backing === undefined) return validateProgramArtifact(value, field);
+  if (!isObject(value)) return invalid(`${field}.artifact`);
+  if (value.backing === undefined) return validateProgramArtifact(value, field);
   if (
-    artifact.backing !== 'raster-source' ||
-    artifact.mediaType !== 'text/wgsl' ||
-    typeof artifact.digest !== 'string' ||
-    !/^sha256:[0-9a-f]{64}$/.test(artifact.digest) ||
-    artifact.path !== `materials/programs/${artifact.digest.slice(7)}.wgsl` ||
-    Object.hasOwn(artifact, 'bytes')
+    value.backing !== 'raster-source' ||
+    value.mediaType !== 'text/wgsl' ||
+    typeof value.digest !== 'string' ||
+    !/^sha256:[0-9a-f]{64}$/.test(value.digest) ||
+    value.path !== `materials/programs/${value.digest.slice(7)}.wgsl` ||
+    Object.hasOwn(value, 'bytes')
   )
     return invalid(`${field}.artifact`);
   return ok({
     backing: 'raster-source',
     mediaType: 'text/wgsl',
-    digest: artifact.digest,
-    path: artifact.path,
+    digest: value.digest,
+    path: value.path,
   });
 };
 
@@ -843,12 +802,11 @@ function validateRecordReceipt(
   if (
     expectedLayerPlanIdentity !== undefined &&
     receiptResult.value.derivedInterface.layerPlanIdentity !== expectedLayerPlanIdentity
-  ) {
+  )
     return invalid(
       'receipt.derivedInterface.layerPlanIdentity',
       receiptResult.value.derivedInterface.layerPlanIdentity,
     );
-  }
   if (
     candidate.artifactDigest !== undefined &&
     candidate.artifactDigest !== receiptResult.value.identity.artifactDigest
@@ -869,25 +827,21 @@ function readMaterialCookRecord<
   version: RecordType['schemaVersion'],
   readArtifact: ProgramArtifactReader<RecordType['programs'][number]['artifact']>,
 ): Result<RecordType, MaterialCookRecordError> {
-  if (value === null || typeof value !== 'object') return invalid('record');
-  const candidate = value as Record<string, unknown>;
-  const header = validateRecordHeader(candidate, version);
+  if (!isObject(value)) return invalid('record');
+  const header = validateRecordHeader(value, version);
   if (!header.ok) return header;
-  if (candidate.resolved === null || typeof candidate.resolved !== 'object')
-    return invalid('resolved');
-  if (candidate.refs === null || typeof candidate.refs !== 'object') return invalid('refs');
-  if (candidate.receipt === null || typeof candidate.receipt !== 'object')
-    return invalid('receipt');
-  const resolved = candidate.resolved as Record<string, unknown>;
+  for (const field of ['resolved', 'refs', 'receipt'] as const)
+    if (!isObject(value[field])) return invalid(field);
+  const resolved = value.resolved as Record<string, unknown>;
   const passNames = validateResolvedMaterial(resolved);
   if (!passNames.ok) return passNames;
-  const programs = validateProgramSet(candidate.programs, passNames.value, readArtifact);
+  const programs = validateProgramSet(value.programs, passNames.value, readArtifact);
   if (!programs.ok) return programs;
   // The program-set digest is computed once by the producer and carried by the receipt.
-  const receipt = validateRecordReceipt(candidate, resolved);
+  const receipt = validateRecordReceipt(value, resolved);
   if (!receipt.ok) return receipt;
   return ok({
-    ...candidate,
+    ...value,
     programs: programs.value,
     receipt: receipt.value,
   } as unknown as RecordType);
@@ -930,8 +884,8 @@ export function validateSourceCookedMaterialRecord(
 }
 
 function validMaterialSourceModules(value: unknown): value is MaterialSourcePublication {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const { schemaVersion, modules } = value as Record<string, unknown>;
+  if (!isRecord(value)) return false;
+  const { schemaVersion, modules } = value;
   if (
     schemaVersion !== 'material-source-modules/1' ||
     !Array.isArray(modules) ||
@@ -940,12 +894,10 @@ function validMaterialSourceModules(value: unknown): value is MaterialSourcePubl
     return false;
   const identifiers = new Set<string>();
   for (const item of modules) {
-    if (item === null || typeof item !== 'object' || Array.isArray(item)) return false;
-    const module = item as Record<string, unknown>;
-    const { kind, module: id, digest, source } = module;
+    if (!isRecord(item)) return false;
+    const { kind, module: id, digest, source } = item;
     if (
-      typeof id !== 'string' ||
-      id.length === 0 ||
+      !isNonEmptyString(id) ||
       identifiers.has(id) ||
       typeof digest !== 'string' ||
       !/^[0-9a-f]{64}$/.test(digest)
@@ -953,7 +905,7 @@ function validMaterialSourceModules(value: unknown): value is MaterialSourcePubl
       return false;
     if (
       kind === 'engine'
-        ? Object.hasOwn(module, 'source')
+        ? Object.hasOwn(item, 'source')
         : kind !== 'project' || typeof source !== 'string'
     )
       return false;
@@ -991,21 +943,14 @@ export function materialRasterSourceSelection(
 export function validMaterialRasterSourceInputs(
   value: unknown,
 ): value is MaterialRasterSourceInputs {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const candidate = value as Record<string, unknown>;
-  const table = candidate.materials;
+  if (!isRecord(value)) return false;
+  const table = value.materials;
   return (
-    validMaterialSourceModules(candidate.modules) &&
-    table !== null &&
-    typeof table === 'object' &&
-    !Array.isArray(table) &&
+    validMaterialSourceModules(value.modules) &&
+    isRecord(table) &&
     Object.entries(table).every(
       ([guid, material]) =>
-        AssetGuid.parse(guid).ok &&
-        material !== null &&
-        typeof material === 'object' &&
-        !Array.isArray(material) &&
-        material.kind === 'material',
+        AssetGuid.parse(guid).ok && isRecord(material) && material.kind === 'material',
     )
   );
 }
@@ -1014,21 +959,18 @@ export function validMaterialRasterSourceSelection(
   value: unknown,
   inputs: MaterialRasterSourceInputs,
 ): value is MaterialRasterSourceSelection {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const selection = value as Record<string, unknown>;
-  const context = validateMaterialCookProgramContext(selection.context);
+  if (!isRecord(value)) return false;
+  const context = validateMaterialCookProgramContext(value.context);
   return (
     context.ok &&
     context.value.pipeline !== 'ray' &&
-    typeof selection.material === 'string' &&
-    Object.hasOwn(inputs.materials, selection.material) &&
-    typeof selection.pass === 'string' &&
-    selection.pass.length > 0 &&
-    (selection.address === 'direct' || selection.address === 'scene-index') &&
-    typeof selection.artifactDigest === 'string' &&
-    /^sha256:[a-f0-9]{64}$/.test(selection.artifactDigest) &&
-    (selection.vertexColorAvailable === undefined ||
-      typeof selection.vertexColorAvailable === 'boolean')
+    typeof value.material === 'string' &&
+    Object.hasOwn(inputs.materials, value.material) &&
+    isNonEmptyString(value.pass) &&
+    (value.address === 'direct' || value.address === 'scene-index') &&
+    typeof value.artifactDigest === 'string' &&
+    /^sha256:[a-f0-9]{64}$/.test(value.artifactDigest) &&
+    (value.vertexColorAvailable === undefined || typeof value.vertexColorAvailable === 'boolean')
   );
 }
 
@@ -1037,18 +979,15 @@ export function validateMaterialRasterSourcePublication(
   value: unknown,
   record: CookedMaterialRecord | SourceCookedMaterialRecord,
 ): Result<MaterialRasterSourcePublication, MaterialCookRecordError> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value))
-    return invalid('rasterSources');
-  const candidate = value as Record<string, unknown>;
+  if (!isRecord(value)) return invalid('rasterSources');
   if (
-    candidate.schemaVersion !== MATERIAL_RASTER_SOURCES_SCHEMA ||
-    candidate.programSetDigest !== record.receipt.identity.artifactDigest
+    value.schemaVersion !== MATERIAL_RASTER_SOURCES_SCHEMA ||
+    value.programSetDigest !== record.receipt.identity.artifactDigest
   )
-    return invalid('rasterSources.programSetDigest', candidate.programSetDigest);
-  if (!validMaterialSourceModules(candidate.modules)) return invalid('rasterSources.modules');
-  const overrides = candidate.vertexColorOverrides;
-  if (overrides === null || typeof overrides !== 'object' || Array.isArray(overrides))
-    return invalid('rasterSources.vertexColorOverrides');
+    return invalid('rasterSources.programSetDigest', value.programSetDigest);
+  if (!validMaterialSourceModules(value.modules)) return invalid('rasterSources.modules');
+  const overrides = value.vertexColorOverrides;
+  if (!isRecord(overrides)) return invalid('rasterSources.vertexColorOverrides');
   const colorOverrideRows = Object.entries(overrides);
   if (colorOverrideRows.length !== 0) {
     const rasterKeys = new Set(
@@ -1062,7 +1001,7 @@ export function validateMaterialRasterSourcePublication(
       if (typeof enabled !== 'boolean' || !rasterKeys.has(key))
         return invalid('rasterSources.vertexColorOverrides', key);
   }
-  return ok(value as MaterialRasterSourcePublication);
+  return ok(value as unknown as MaterialRasterSourcePublication);
 }
 
 /**
@@ -1136,67 +1075,73 @@ export function materialProgramContextForPass(
     : /depth/i.test(lightMode)
       ? 'depth'
       : 'forward';
-  const { visibleSurface, ...base } = context;
+  const { visibleSurface, inlineReflection, ...base } = context;
+  const pipeline = /deferred|gbuffer/i.test(lightMode) ? 'deferred' : context.pipeline;
+  const visible = pass === 'forward' && visibleSurface === true;
   return {
     ...base,
-    pipeline: /deferred|gbuffer/i.test(lightMode) ? 'deferred' : context.pipeline,
+    pipeline,
     pass,
-    ...(pass === 'forward' && visibleSurface === true ? { visibleSurface: true } : {}),
+    ...(visible ? { visibleSurface: true } : {}),
+    // Inline reflections belong to the forward colour program alone. The visible-surface
+    // ABI has its own outputs and no room for them.
+    ...(inlineReflection === true && pass === 'forward' && pipeline === 'forward' && !visible
+      ? { inlineReflection: true }
+      : {}),
   };
 }
+
+const RASTER_CONTEXT_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  backend: ['webgpu', 'webgl2', 'wgpu-native'],
+  capability: [
+    'storage-buffer-minimum',
+    'storage-buffer-projector',
+    'storage-buffer',
+    'storage-buffer-atmosphere',
+    'uniform-fallback',
+  ],
+  pipeline: ['forward', 'deferred'],
+  geometry: ['mesh', 'skinned', 'sprite', 'sprite-instances', 'terrain'],
+  pass: ['forward', 'shadow', 'depth'],
+  profile: ['forgeax-material-wgsl-v1'],
+  toolchain: ['naga-oil'],
+  instrumentation: ['none', 'validation'],
+};
+const RASTER_CONTEXT_FLAGS = new Set([
+  'visibleSurface',
+  'viewClipping',
+  'lodCoverage',
+  'inlineReflection',
+]);
 
 export function validateMaterialCookProgramContext(
   value: unknown,
 ): Result<MaterialCookProgramContext, MaterialCookRecordError> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value))
-    return invalid('context', value);
-  const context = value as Record<string, unknown>;
-  if (context.pipeline === 'ray') {
-    const fields = {
-      backend: ['webgpu', 'wgpu-native'],
-      capability: ['storage-buffer'],
-      pipeline: ['ray'],
-      geometry: ['mesh'],
-      pass: ['ray-hit', 'card-capture'],
-      profile: [
-        context.pass === 'card-capture' ? 'forgeax-material-card-v4' : 'forgeax-material-ray-v1',
-      ],
-      toolchain: ['naga-oil'],
-      instrumentation: ['none'],
-    };
-    for (const field of Object.keys(context))
-      if (!(field in fields)) return invalid(`context.${field}`, context[field]);
-    for (const [field, allowed] of Object.entries(fields))
-      if (!allowed.includes(context[field] as string))
-        return invalid(`context.${field}`, context[field]);
-    return ok({ ...context } as unknown as MaterialCookRayContext);
-  }
-  const fields = {
-    backend: ['webgpu', 'webgl2', 'wgpu-native'],
-    capability: [
-      'storage-buffer-minimum',
-      'storage-buffer-projector',
-      'storage-buffer',
-      'storage-buffer-atmosphere',
-      'uniform-fallback',
-    ],
-    pipeline: ['forward', 'deferred'],
-    geometry: ['mesh', 'skinned', 'sprite', 'sprite-instances', 'terrain'],
-    pass: ['forward', 'shadow', 'depth'],
-    profile: ['forgeax-material-wgsl-v1'],
-    toolchain: ['naga-oil'],
-    instrumentation: ['none', 'validation'],
-  };
-  for (const field of Object.keys(context)) {
-    if (field === 'visibleSurface' || field === 'viewClipping' || field === 'lodCoverage') {
-      if (context[field] !== true) return invalid(`context.${field}`, context[field]);
-    } else if (!(field in fields)) return invalid(`context.${field}`, context[field]);
+  if (!isRecord(value)) return invalid('context', value);
+  const ray = value.pipeline === 'ray';
+  const fields: Readonly<Record<string, readonly string[]>> = ray
+    ? {
+        backend: ['webgpu', 'wgpu-native'],
+        capability: ['storage-buffer'],
+        pipeline: ['ray'],
+        geometry: ['mesh'],
+        pass: ['ray-hit', 'card-capture'],
+        profile: [
+          value.pass === 'card-capture' ? 'forgeax-material-card-v4' : 'forgeax-material-ray-v1',
+        ],
+        toolchain: ['naga-oil'],
+        instrumentation: ['none'],
+      }
+    : RASTER_CONTEXT_FIELDS;
+  for (const field of Object.keys(value)) {
+    if (!ray && RASTER_CONTEXT_FLAGS.has(field)) {
+      if (value[field] !== true) return invalid(`context.${field}`, value[field]);
+    } else if (!(field in fields)) return invalid(`context.${field}`, value[field]);
   }
   for (const [field, allowed] of Object.entries(fields)) {
-    if (!allowed.includes(context[field] as string))
-      return invalid(`context.${field}`, context[field]);
+    if (!allowed.includes(value[field] as string)) return invalid(`context.${field}`, value[field]);
   }
-  return ok({ ...context } as unknown as MaterialCookProgramContext);
+  return ok({ ...value } as unknown as MaterialCookProgramContext);
 }
 
 function materialProgramSetManifest(

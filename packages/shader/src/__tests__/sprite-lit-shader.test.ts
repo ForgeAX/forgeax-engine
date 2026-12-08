@@ -14,6 +14,7 @@
 //   - research.md F-4 (LDR clamp / HDR pass-through)
 
 import { describe, expect, it } from 'vitest';
+import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals.js';
 import { createBuiltinMaterialAsset } from '../index.js';
 
 // Dynamic node:fs / node:module import via string ids — keeps the
@@ -61,25 +62,35 @@ async function resolveSrcDir(): Promise<string> {
 async function readSpriteLitSource(): Promise<string> {
   const fs = await loadFs();
   const srcDir = await resolveSrcDir();
-  return fs.readFileSync(`${srcDir}/sprite-lit.wgsl`, 'utf8');
+  const raw = fs.readFileSync(`${srcDir}/sprite.wgsl`, 'utf8');
+  return projectShaderConditionals(
+    raw,
+    {
+      SPRITE_LIT: true,
+      CLUSTER_FORWARD_AVAILABLE: true,
+      STORAGE_BUFFER_AVAILABLE: true,
+      ATMOSPHERE_AVAILABLE: false,
+      PER_INSTANCE_REGION: false,
+    },
+    ['SPRITE_LIT'],
+  );
 }
 
 async function spriteLitWgslExists(): Promise<boolean> {
   const fs = await loadFs();
   const srcDir = await resolveSrcDir();
-  return fs.existsSync(`${srcDir}/sprite-lit.wgsl`);
+  return fs.existsSync(`${srcDir}/sprite.wgsl`);
 }
 
 describe('sprite-lit shader (flat 2D lighting, tweak-20260701 M1)', () => {
-  describe('sprite-lit.wgsl source artefact', () => {
+  describe('sprite.wgsl SPRITE_LIT source artefact', () => {
     it('file exists', async () => {
       expect(await spriteLitWgslExists()).toBe(true);
     });
 
-    it('first line is `#pragma variant_axis STORAGE_BUFFER_AVAILABLE`', async () => {
+    it('declares `#pragma variant_axis STORAGE_BUFFER_AVAILABLE`', async () => {
       const src = await readSpriteLitSource();
-      const firstLine = src.split('\n')[0];
-      expect(firstLine).toBe('#pragma variant_axis STORAGE_BUFFER_AVAILABLE');
+      expect(src).toContain('#pragma variant_axis STORAGE_BUFFER_AVAILABLE');
     });
 
     it('declares vs_main + fs_main + fs_main_hdr three entry points', async () => {

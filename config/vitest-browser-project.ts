@@ -29,7 +29,7 @@ import {
   createMaterialPackCooker,
   createTextureGeneratorPackCooker,
 } from '../packages/shader-compiler/src/index';
-import { threeNodeInputCommands } from '../packages/three/src/__tests__/node-inputs.commands';
+import { originalStartupDocument } from '../packages/ui-blitz/src/__tests__/startup-document.commands';
 import { fixedFieldCommands } from '../packages/vfx-render/src/__tests__/force-fields-fixed-ticks.server';
 import { nativeBindingCommands } from '../packages/wgpu-wasm/scripts/__tests__/native-binding.commands.mjs';
 import { productionCspCommands } from '../packages/wgpu-wasm/scripts/__tests__/production-csp.commands.mjs';
@@ -171,9 +171,6 @@ export function createBrowserProject() {
     // This real-device contract runs on both Browser and native Dawn.
     'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts',
   ];
-  const prepareNodeInputs = include.includes(
-    'packages/three/src/__tests__/node-inputs.browser.test.ts',
-  );
   const parityComparison = include.some(
     (file) => file.includes('*') || file.startsWith('apps/parity/color-lighting/'),
   );
@@ -326,8 +323,12 @@ export function createBrowserProject() {
           : []),
         // The complete guide loads its ordinary controller through a runtime URL.
         // Discover its dependencies before that import can reload a running test.
+        // The startup overlay tests import DevKit's startup source the same way.
         ...(include.some((file) => file.includes('*') || file.startsWith('packages/ui-blitz/'))
-          ? ['packages/ui/test-fixtures/game-guide/guide-controller.ts']
+          ? [
+              'packages/ui/test-fixtures/game-guide/guide-controller.ts',
+              'packages/devkit/src/host/startup-source.ts',
+            ]
           : []),
       ],
     },
@@ -339,24 +340,7 @@ export function createBrowserProject() {
     plugins:
       process.argv.includes('list') && process.argv.includes('--filesOnly')
         ? []
-        : [
-            ...browserStartupDiagnostics('browser'),
-            ...(prepareNodeInputs
-              ? [
-                  {
-                    name: 'forgeax-three-node-input-materials',
-                    async configureServer() {
-                      const start = performance.now();
-                      await threeNodeInputCommands.prepareThreeNodeInputMaterials();
-                      process.stderr.write(
-                        `[three-node-input-materials] prepared before browser startup in ${Math.round(performance.now() - start)} ms\n`,
-                      );
-                    },
-                  },
-                ]
-              : []),
-            ...plugins,
-          ],
+        : [...browserStartupDiagnostics('browser'), ...plugins],
     server: {
       // Loop state is not a browser source; test discovery exclusions do not filter Vite watches.
       watch: { ignored: ['**/.forgeax-harness/**'] },
@@ -419,8 +403,8 @@ export function createBrowserProject() {
         // the test iframe to fit Vitest's preview panel.
         ui: false,
         commands: {
+          originalStartupDocument,
           ...nativeBindingCommands,
-          ...threeNodeInputCommands,
           ...textureGeneratorCommands,
           ...materialTemplateWorkerCommands,
           ...productionCspCommands,

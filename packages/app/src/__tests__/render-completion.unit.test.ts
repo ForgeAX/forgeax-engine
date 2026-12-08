@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { drainRenderCompletion, joinRenderCompletion } from '../execution/render-completion';
+import { drainRenderCompletion, joinRenderCompletion } from '../execution/render-worker-runtime';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

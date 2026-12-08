@@ -1,6 +1,3 @@
-/** Managed ABI: 256-byte grid header followed by canonical 16-byte global voxels.
- * The composition writer binds the voxel range at offset 256; the consumer
- * binds the complete buffer. No second voxel representation or texture copy. */
 export const SCENE_SDF_RUNTIME_WGSL = `
 struct VfxSdfVoxel { distance: f32, coverage: f32, status: u32, nearest: u32 }
 struct VfxSceneSdf {
@@ -11,8 +8,6 @@ struct VfxSceneSdf {
   voxels: array<VfxSdfVoxel>,
 }
 @group(0) @binding(15) var<storage, read> forgeax_vfx_scene_sdf: VfxSceneSdf;
-// status: 0 clear, 1 contact, 2 outside coverage, 3 bounded work exhausted,
-// 4 unknown field/normal, 5 invalid parameters. Coverage 0 means unsigned.
 struct VfxSdfSample { distance: f32, coverage: f32, status: u32, gradient: vec3f, advance_time: f32 }
 struct VfxSdfCollision {
   position: vec3f, status: u32,
@@ -29,9 +24,6 @@ fn vfx_sdf_cell_gradient(c: array<f32, 8>, f: vec3f) -> vec3f {
     mix(mix(c[2]-c[0],c[3]-c[1],f.x),mix(c[6]-c[4],c[7]-c[5],f.x),f.z),
     mix(mix(c[4]-c[0],c[5]-c[1],f.x),mix(c[6]-c[2],c[7]-c[3],f.x),f.y));
 }
-// A ray through a trilinear cell is cubic. Bernstein controls enclose its
-// distance; sixteen bounded subdivisions certify a clear prefix without more
-// field reads, changing the surface radius or raising the query budget.
 fn vfx_sdf_curve_value(c: vec4f, t: f32) -> f32 {
   return ((c.x*t+c.y)*t+c.z)*t+c.w;
 }
@@ -62,8 +54,8 @@ fn vfx_sdf_sample(world_position: vec3f, velocity: vec3f, remaining: f32, surfac
       }
     }
   }
-  let gradient = vfx_sdf_cell_gradient(corners,f)/forgeax_vfx_scene_sdf.origin_spacing.w;
   let spacing = forgeax_vfx_scene_sdf.origin_spacing.w;
+  let gradient = vfx_sdf_cell_gradient(corners,f)/spacing;
   let epsilon = max(spacing*0.001,1e-6);
   var advance_time = 0.0;
   let clearance = distance-surface_radius;
@@ -81,7 +73,6 @@ fn vfx_sdf_sample(world_position: vec3f, velocity: vec3f, remaining: f32, surfac
       let middle_rate = 3.0*(end_distance-distance)/span-first_rate-last_rate;
       var scale = abs(surface_radius);
       for (var i = 0u; i < 8u; i++) { scale=max(scale,abs(corners[i])); }
-      // Bound distance/rate roundoff before dividing the endpoint difference.
       let roundoff = 32.0*1.1920929e-7*scale;
       let closing_rate = max(0.0,-min(first_rate,min(middle_rate,last_rate)))+roundoff/span;
       advance_time = min(clearance*0.8/max(closing_rate,1e-20),span);
@@ -114,13 +105,6 @@ fn vfx_sdf_normal(p: vec3f) -> vec3f {
   if (sample.status != 0u) { return vec3f(0); }
   return sample.gradient/max(length(sample.gradient),1e-20);
 }
-// Swept sphere: at most 64 field samples and four contacts per fixed tick.
-// The normal is the exact derivative of the same eight-corner sample; no
-// additional finite-difference queries or second distance representation.
-// On work exhaustion it stops at the last checked position; callers observe
-// status rather than silently completing an unchecked high-speed segment.
-// Radius and distance are world units. Restitution is normal speed ratio [0,1];
-// friction removes a fraction [0,1] of tangential velocity at each contact.
 fn forgeax_vfx_sdf_sweep(position: vec3f, velocity: vec3f, delta: f32,
                    response: vec3f) -> VfxSdfCollision {
   let radius=response.x; let restitution=response.y; let friction=response.z;
@@ -143,26 +127,18 @@ fn forgeax_vfx_sdf_sweep(position: vec3f, velocity: vec3f, delta: f32,
       let magnitude = length(sample.gradient);
       let n = sample.gradient / max(magnitude, 1e-20);
       if (dot(n,n) < 0.5) { out.status = 4u; return out; }
-      // Four resolved contacts are permitted; stop before a fifth response.
       if (out.contacts == 4u) { out.status = 3u; return out; }
       out.normal = n; out.contacts++; out.status = 1u;
-      // Distance changes in gradient units. Clear the contact threshold with
-      // a bounded numerical margin rather than asymptotically re-hitting it.
       out.position += n * max(0.0, (2.0*epsilon-clearance)/max(magnitude,1e-20));
       let vn = dot(out.velocity,n);
       if (vn < 0.0) {
         out.velocity = (out.velocity-n*vn)*(1.0-friction)-n*vn*restitution;
       }
-
     }
     let speed = length(out.velocity);
     if (remaining <= 0.0 || speed <= 1e-12) { return out; }
     if (step == 63u) { out.status = 3u; return out; }
-    // Conservative distance marching also resolves thin unsigned sheets;
-    // never jump by a minimum voxel step across a possible surface.
     let travel = max(clearance, epsilon) * 0.8;
-    // Retain the global conservative step at cell boundaries. The same eight
-    // corners certify a clear ray prefix inside the current trilinear cell.
     var time_step = travel / speed;
     if (clearance > epsilon) { time_step = max(time_step,sample.advance_time); }
     let dt = min(remaining,time_step);
@@ -170,9 +146,6 @@ fn forgeax_vfx_sdf_sweep(position: vec3f, velocity: vec3f, delta: f32,
   }
   out.status = 3u; return out;
 }
-
-// Preserve independent response values in mixed literal/runtime calls.
-// The vector kernel boundary avoids reproduced loop-derived radius corruption.
 fn vfx_sdf_collide(position:vec3f, velocity:vec3f, delta:f32,
                    radius:f32, restitution:f32, friction:f32) -> VfxSdfCollision {
   return forgeax_vfx_sdf_sweep(position,velocity,delta,vec3f(radius,restitution,friction));

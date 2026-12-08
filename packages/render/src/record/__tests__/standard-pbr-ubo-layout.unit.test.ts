@@ -42,8 +42,8 @@ describe('Standard PBR UBO layout', () => {
     );
 
     expect(derived.totalBytes).toBe(1472);
-    expect(numeric.get('subsurfaceRadius')).toBe(32);
-    expect(numeric.get('subsurfaceWeight')).toBe(44);
+    expect(numeric.get('profileShapeMm')).toBe(32);
+    expect(numeric.get('scatterMask')).toBe(44);
     expect(numeric.get('normalScale')).toBe(128);
     expect(numeric.get('transmission')).toBe(140);
     expect(numeric.get('ior')).toBe(144);
@@ -107,7 +107,7 @@ describe('Standard PBR UBO layout', () => {
       metallic: 0,
       roughness: 0.5,
       materialParamSchema: DEFAULT_STANDARD_PBR_PARAM_SCHEMA,
-      paramSnapshot: { subsurfaceRadius: [9, 6, 3], subsurfaceWeight: 0.5 },
+      paramSnapshot: { profileShapeMm: [9, 6, 3], scatterMask: 0.5 },
     } satisfies MaterialSnapshot;
     const f32 = new Float32Array(buildPbrMaterialUboPayload(material).buffer);
     expect(f32.slice(8, 12)).toEqual(new Float32Array([9, 6, 3, 0.5]));

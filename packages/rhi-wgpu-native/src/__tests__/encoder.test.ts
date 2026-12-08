@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { NativeCommandEncoder, NativeRenderBundleEncoder } from '../encoder';
+import {
+  NativeCommandEncoder,
+  NativeRenderBundleEncoder,
+  TLAS_BINARY_INSTANCE_BYTES,
+} from '../encoder';
 import type { NativeGPUDevice } from '../gpu';
+import type { NativeAccelerationStructure } from '../objects';
 
 function recording() {
   const native = {
@@ -76,5 +81,42 @@ describe('native encoder commands', () => {
     });
     encoder.pushDebugGroup('too late');
     expect(native.reportValidationError).toHaveBeenCalledOnce();
+  });
+
+  it('packs TLAS instances into binary when finishEncoderWithTlas is available', () => {
+    const native = {
+      finishEncoder: vi.fn<(commands: string) => number>(() => 1),
+      finishEncoderWithTlas: vi.fn<(commands: string, tlasData: Uint8Array) => number>(() => 9),
+      finishBundle: vi.fn<(descriptor: string, commands: string) => number>(() => 2),
+      reportValidationError: vi.fn(),
+    };
+    const device = { native, touch: vi.fn(), releaseId: vi.fn() } as unknown as NativeGPUDevice;
+    const encoder = new NativeCommandEncoder(device, 'tlas');
+    const tlas = { nativeId: 11 } as unknown as NativeAccelerationStructure;
+    const blas = { nativeId: 42 } as unknown as NativeAccelerationStructure;
+    const transform = new Float32Array([1, 0, 0, 3.5, 0, 1, 0, -2.25, 0, 0, 1, 9]);
+    encoder.buildAccelerationStructures(
+      [],
+      [{ tlas, instances: [{ blas, transform, customIndex: 7, mask: 0x3f }] }],
+    );
+    const result = encoder.finish();
+    expect(result.nativeId).toBe(9);
+    expect(native.finishEncoder).not.toHaveBeenCalled();
+    expect(native.finishEncoderWithTlas).toHaveBeenCalledOnce();
+    const [json, payload] = native.finishEncoderWithTlas.mock.calls[0] as [string, Uint8Array];
+    expect(JSON.parse(json).commands).toEqual([
+      {
+        op: 'buildAccelerationStructures',
+        blas: [],
+        tlas: [{ tlas: 11, binaryOffset: 0, binaryCount: 1 }],
+      },
+    ]);
+    expect(payload.byteLength).toBe(TLAS_BINARY_INSTANCE_BYTES);
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    expect(view.getUint32(0, true)).toBe(42);
+    expect(view.getFloat32(4 + 3 * 4, true)).toBeCloseTo(3.5);
+    expect(view.getFloat32(4 + 7 * 4, true)).toBeCloseTo(-2.25);
+    expect(view.getUint32(52, true)).toBe(7);
+    expect(view.getUint32(56, true)).toBe(0x3f);
   });
 });

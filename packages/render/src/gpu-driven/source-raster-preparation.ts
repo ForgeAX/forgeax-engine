@@ -1,3 +1,4 @@
+import type { BoundRenderGraphResources } from '@forgeax/engine-render-graph';
 import { type Buffer, err, ok, type Result, type RhiDevice, RhiError } from '@forgeax/engine-rhi';
 import type { GpuDrivenPreparationError } from '../errors/gpu-driven';
 import type { InstalledFrameGraph } from '../record/frame-snapshot';
@@ -72,7 +73,10 @@ export interface NativeMainGraphPreparation {
   readonly materialBindings: readonly GpuDrivenMaterialBinding[];
   readonly materialBuffer: Buffer;
   isCurrent(): boolean;
-  attachGraph(graph: InstalledFrameGraph): Generator<void, Result<void, RhiError>>;
+  attachPassResources(
+    resources: BoundRenderGraphResources,
+    prepare: InstalledFrameGraph['prepareGpuDrivenSource'],
+  ): Generator<void, Result<void, RhiError>>;
   pipelineRequests(): Result<Iterable<() => boolean>, RhiError>;
   prepareBundles(input: SourceRasterPassBindings): Generator<void, Result<void, RhiError>>;
   shadowRows(): Generator<void, readonly SourceShadowRow[]>;
@@ -149,11 +153,10 @@ export class SourceRasterPreparations {
   retain(projection: GpuDrivenGraphProjection): () => void {
     const demand = this.issued.get(projection);
     if (demand === undefined || !demand.current() || !demand.receipts.every((receipt) => receipt()))
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'current completed native Source command owners',
-        hint: 'finish actual Pass preparation before retaining it',
-      });
+      throw RhiError.invalidDescriptor(
+        'current completed native Source command owners',
+        'finish actual Pass preparation before retaining it',
+      );
     const { frame } = demand;
     const retained = { frame, current: demand.heldCurrent };
     this.retained.set(projection, retained);
@@ -214,11 +217,10 @@ export class SourceRasterPreparations {
       !row.isCurrent() ||
       !receipt()
     )
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'current native shadow command receipt',
-        hint: 'prepare its actual View and resources before retaining',
-      });
+      throw RhiError.invalidDescriptor(
+        'current native shadow command receipt',
+        'prepare its actual View and resources before retaining',
+      );
     let rows = demand.shadows.get(visible);
     if (rows === undefined) {
       rows = new Map();
@@ -255,11 +257,10 @@ export class SourceRasterPreparations {
     const demand = this.issued.get(projection);
     const invalid = () =>
       err(
-        new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'the actual graph and a current prospective frame from its Production',
-          hint: 'prepare the exact original Pass demand before adopting the Source',
-        }),
+        RhiError.invalidDescriptor(
+          'the actual graph and a current prospective frame from its Production',
+          'prepare the exact original Pass demand before adopting the Source',
+        ),
       );
     if (
       demand === undefined ||
@@ -331,11 +332,10 @@ export function prepareNativeMainGraph(
 ): Result<NativeMainGraphPreparation, RhiError | GpuDrivenPreparationError> {
   const invalid = () =>
     err(
-      new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'the original prepared View and prospective main raster demand',
-        hint: 'reprepare the current Source without recording it',
-      }),
+      RhiError.invalidDescriptor(
+        'the original prepared View and prospective main raster demand',
+        'reprepare the current Source without recording it',
+      ),
     );
   const owned = () => host.owns(view);
   const live = () => owned() && current() && owned();
@@ -389,13 +389,16 @@ export function prepareNativeMainGraph(
           materialBindings: frame.filtered.materialBindings,
           materialBuffer: scene.scene.materialBuffer,
           isCurrent: () => physicalCurrent() && preparations.isCurrent(projection),
-          *attachGraph(graph: InstalledFrameGraph) {
-            if (!isCurrent() || graph.graph.isRetired()) return invalid();
-            const work = graph.prepareGpuDrivenSource?.(projection, () => !graph.graph.isRetired());
+          *attachPassResources(
+            resources: BoundRenderGraphResources,
+            prepare: InstalledFrameGraph['prepareGpuDrivenSource'],
+          ) {
+            if (!isCurrent() || resources.isRetired()) return invalid();
+            const work = prepare?.(projection, () => !resources.isRetired());
             if (work === undefined) return invalid();
             const result = yield* work;
             if (!result.ok) return result;
-            if (!isCurrent() || graph.graph.isRetired() || !result.value.isCurrent())
+            if (!isCurrent() || resources.isRetired() || !result.value.isCurrent())
               return invalid();
             attached = result.value;
             return ok(undefined);
@@ -436,11 +439,10 @@ function* prepareSourceShadowRows(
   for (const scope of frame.shadowViewPool.sourceViews(frame.scene.scene)) {
     const visible = scope.view.visibleBuffer;
     if (visible === undefined)
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'native shadow View storage',
-        hint: 'prepare its real capacity first',
-      });
+      throw RhiError.invalidDescriptor(
+        'native shadow View storage',
+        'prepare its real capacity first',
+      );
     const live = () => current() && scope.isCurrent() && scope.view.visibleBuffer === visible;
     const layer = frame.shadowViewPool.sourceLayerPlan(
       scope.identity,
@@ -448,22 +450,20 @@ function* prepareSourceShadowRows(
       frame.scene.scene,
     );
     if (layer === undefined)
-      throw new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'the prepared Source shadow layer and filtered topology',
-        hint: 'reprepare the original per-view shadow layer',
-      });
+      throw RhiError.invalidDescriptor(
+        'the prepared Source shadow layer and filtered topology',
+        'reprepare the original per-view shadow layer',
+      );
     const skinTask = scope.view.skinTaskBinding();
     const skinMeshBinding =
       skinTask === undefined ? undefined : frame.skinRaster?.primitiveBindGroup(skinTask).unwrap();
     for (const batch of layer.batches) {
       if (batch.visibleCapacity === 0) continue;
       if (!live())
-        throw new RhiError({
-          code: 'rhi-descriptor-invalid',
-          expected: 'unchanged prospective shadow rows',
-          hint: 'retry the original Source',
-        });
+        throw RhiError.invalidDescriptor(
+          'unchanged prospective shadow rows',
+          'retry the original Source',
+        );
       const facts = captureShadowBatchFacts(
         pass,
         batch,

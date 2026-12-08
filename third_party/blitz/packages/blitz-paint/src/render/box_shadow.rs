@@ -39,6 +39,7 @@ impl ElementCx<'_, '_> {
             scene,
             needs_clip,
             1.0,
+            Fill::NonZero,
             self.transform,
             &self.frame.shadow_clip(max_shadow_rect),
             None,

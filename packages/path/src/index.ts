@@ -1,21 +1,13 @@
-export {
-  DesiredPathPose,
-  Path,
-  PathAxis,
-  type PathDefinition,
-  PathFollower,
-  PathMotion,
-  PathParameterization,
-} from './components';
-export type { PathError, PathErrorCode } from './errors';
-export { pathPlugin } from './follow';
-export { createPathSample, type PathSample } from './frame';
+export * from './components';
+export { PathFollowOrder, pathPlugin } from './follow';
 export {
   advancePathDistance,
+  createPathSample,
   PATH_MAX_POINTS,
   PATH_MAX_SUBDIVISIONS,
+  type PathError,
+  type PathErrorCode,
+  type PathSample,
   PreparedPath,
   preparePath,
 } from './prepared';
-
-export { PathFollowOrder } from './system-order';

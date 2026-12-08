@@ -6,10 +6,9 @@ import type {
 } from '@forgeax/engine-render-graph';
 import type { RhiRenderPassEncoder } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import type { PlanarCapture } from '../capture/planar-state';
-import { planarReflectionLevels } from '../capture/planar-target';
+import { captureFaceMipConfig, planarReflectionLevels } from '../capture/planar-target';
 import { addAtmosphereBackground } from '../environment/background';
-import { atmosphereTextures, atmosphereVolumeViews } from '../environment/luts';
+import { atmosphereAccesses, atmosphereVolumeViews } from '../environment/luts';
 import { atmosphereStorage } from '../environment/storage';
 import { RenderTargetDescriptorInvalidError } from '../errors/render';
 import { addGraphColorMipPasses } from '../graph-color-mips';
@@ -24,6 +23,7 @@ import {
   renderTargetLayerCount,
   renderTargetMipCount,
 } from '../targets/contracts';
+import { encodeTargetDepthResolve, RESOLVED_DEPTH_FORMAT } from '../targets/depth-resolve';
 import { resolveRenderTargetMaterialSource } from '../targets/material-source';
 import { type RenderTargetPhysical, renderTargetMipPhysical } from '../targets/physical';
 import { isCanvasTextureSource } from '../textures/canvas-texture';
@@ -32,6 +32,7 @@ import type { TransmissionBackdropMipEncoder } from '../transmission/backdrop';
 import type { TypedShadowTargets } from '../typed-shadow-passes';
 import { addCaptureFaceFeaturePasses } from './capture-face-features';
 import { buildPerFrameBindGroups } from './frame-lighting';
+import { unwrapRhi } from './helpers';
 import { encodeMainPass, type MainPassOptions } from './main-pass';
 import type { _InternalRenderPipelineContext, RenderSystemInternals } from './render-context';
 import { type CaptureScenePasses, registerScenePass, scenePassContext } from './scene-pass-work';
@@ -172,6 +173,11 @@ export function encodeCaptureScenePass(
   environmentIbl?: _InternalRenderPipelineContext['environmentIbl'],
   capturedAtmosphere?: _InternalRenderPipelineContext['capturedAtmosphere'],
 ): void {
+  // A target write may draw into part of the level and clip its draws.
+  const { viewport, scissor } = face.write ?? {};
+  if (viewport !== undefined) pass.setViewport(...viewport, 0, 1);
+  const clip = scissor ?? viewport;
+  if (clip !== undefined) pass.setScissorRect(...clip);
   const dispatch = captureDispatch(internal, face.target, face.write);
   // The main pass reads an empty dispatch as "no roster" and draws
   // every row. When the exclusion removed all of them, no CPU row
@@ -199,9 +205,13 @@ export function encodeCaptureScenePass(
     transparentColorFormat: face.physical.descriptor.format as GPUTextureFormat,
     msaaActive: face.physical.descriptor.sampleCount === 4,
     viewBindGroupDynamicOffset: 0,
+    // The display route's height fog is not this view's: a capture fogs inline or not at all.
+    vertexHeightFog: false,
+    captureInlineFog: face.sceneInput !== true,
     splitLdrSprite: false,
   };
   delete captureContext.planarReflectionView;
+  delete captureContext.planarReflectionPhysical;
   delete captureContext.gpuDrivenSelection;
   if (!keepGpuMaterials) delete captureContext.gpuDrivenStandardPbrFrameResources;
   encodeMainPass(captureContext, pass, FORWARD_PASS_SELECTOR, options);
@@ -215,7 +225,22 @@ function captureShadowReads(shadows: TypedShadowTargets | undefined): GraphAcces
   );
 }
 
-function importCaptureColor(
+function importTexAndView(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  name: string,
+  texDesc: Parameters<RenderGraphBuilder<RenderPipelineFrame>['importTexture']>[1],
+  getTex: Parameters<RenderGraphBuilder<RenderPipelineFrame>['importTexture']>[2],
+  viewDesc: Parameters<RenderGraphBuilder<RenderPipelineFrame>['importView']>[1],
+  getView: Parameters<RenderGraphBuilder<RenderPipelineFrame>['importView']>[2],
+) {
+  const texture = builder.importTexture(name, texDesc, getTex);
+  if (!texture.ok) return texture;
+  const view = builder.importView(texture.value, viewDesc, getView);
+  if (!view.ok) return view;
+  return ok({ texture: texture.value, view: view.value });
+}
+
+function importCaptureAttachments(
   builder: RenderGraphBuilder<RenderPipelineFrame>,
   initial: CubeCaptureGraphWork,
   current: () => CubeCaptureGraphWork,
@@ -229,25 +254,23 @@ function importCaptureColor(
   const volume = descriptor.shape === '3d';
   const msaa = descriptor.sampleCount === 4;
   const layers = renderTargetLayerCount(descriptor);
-  const texture = builder.importTexture(
+  const fullDesc = initial.physical.descriptor;
+  const color = importTexAndView(
+    builder,
     `${label}.${slot}.texture`,
     {
       format: descriptor.format,
       size: {
-        width: msaa ? descriptor.width : initial.physical.descriptor.width,
-        height: msaa ? descriptor.height : initial.physical.descriptor.height,
+        width: msaa ? descriptor.width : fullDesc.width,
+        height: msaa ? descriptor.height : fullDesc.height,
         depthOrArrayLayers: msaa ? 1 : layers,
       },
-      mipLevelCount: msaa ? 1 : renderTargetMipCount(initial.physical.descriptor),
+      mipLevelCount: msaa ? 1 : renderTargetMipCount(fullDesc),
       sampleCount: descriptor.sampleCount,
       dimension: volume ? '3d' : '2d',
       usage: 0x10 | 0x04 | 0x01 | (msaa ? 0 : mipUsage),
     },
     () => attachment.colorTextures[current().layer] ?? initial.physical.texture,
-  );
-  if (!texture.ok) return texture;
-  const color = builder.importView(
-    texture.value,
     {
       label: `${label}.${slot}.color`,
       dimension: volume ? '3d' : '2d',
@@ -262,33 +285,30 @@ function importCaptureColor(
       initial.physical.view,
   );
   if (!color.ok) return color;
-  return ok({ texture, color });
-}
-
-function importCaptureResolve(
-  builder: RenderGraphBuilder<RenderPipelineFrame>,
-  initial: CubeCaptureGraphWork,
-  current: () => CubeCaptureGraphWork,
-  attachment: RenderTargetPhysical,
-  label: string,
-  slot: number,
-  mipUsage: number,
-) {
-  const descriptor = attachment.descriptor;
-  const mip = initial.mipLevel ?? 0;
-  const msaa = descriptor.sampleCount === 4;
-  const layers = renderTargetLayerCount(descriptor);
-  const resolveTexture = msaa
-    ? builder.importTexture(
+  const depth = importTexAndView(
+    builder,
+    `${label}.${slot}.depth-texture`,
+    {
+      format: 'depth32float-stencil8',
+      size: { width: descriptor.width, height: descriptor.height, depthOrArrayLayers: 1 },
+      mipLevelCount: 1,
+      sampleCount: descriptor.sampleCount,
+      dimension: '2d',
+      usage: 0x10 | (initial.physical.sampledDepth ? 0x04 : 0),
+    },
+    () => attachment.depthTexture,
+    { label: `${label}.${slot}.depth`, dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1 },
+    () => attachment.depthView,
+  );
+  if (!depth.ok) return depth;
+  const resolve = msaa
+    ? importTexAndView(
+        builder,
         `${label}.${slot}.resolve-texture`,
         {
           format: descriptor.format,
-          size: {
-            width: initial.physical.descriptor.width,
-            height: initial.physical.descriptor.height,
-            depthOrArrayLayers: layers,
-          },
-          mipLevelCount: renderTargetMipCount(initial.physical.descriptor),
+          size: { width: fullDesc.width, height: fullDesc.height, depthOrArrayLayers: layers },
+          mipLevelCount: renderTargetMipCount(fullDesc),
           sampleCount: 1,
           dimension: '2d',
           usage: 0x10 | 0x04 | 0x01 | mipUsage,
@@ -297,29 +317,29 @@ function importCaptureResolve(
           current().physical.resolveTexture ??
           initial.physical.resolveTexture ??
           initial.physical.texture,
+        {
+          label: `${label}.${slot}.resolve`,
+          dimension: '2d',
+          baseMipLevel: mip,
+          mipLevelCount: 1,
+          baseArrayLayer: initial.layer,
+          arrayLayerCount: 1,
+        },
+        () =>
+          attachment.resolveLayerViews[current().layer] ??
+          attachment.resolveLayerViews[initial.layer] ??
+          initial.physical.resolveView,
       )
     : undefined;
-  if (resolveTexture !== undefined && !resolveTexture.ok) return resolveTexture;
-  const resolve =
-    resolveTexture === undefined
-      ? undefined
-      : builder.importView(
-          resolveTexture.value,
-          {
-            label: `${label}.${slot}.resolve`,
-            dimension: '2d',
-            baseMipLevel: mip,
-            mipLevelCount: 1,
-            baseArrayLayer: initial.layer,
-            arrayLayerCount: 1,
-          },
-          () =>
-            attachment.resolveLayerViews[current().layer] ??
-            attachment.resolveLayerViews[initial.layer] ??
-            initial.physical.resolveView,
-        );
   if (resolve !== undefined && !resolve.ok) return resolve;
-  return ok({ texture: resolveTexture?.value, view: resolve?.value });
+  return ok({
+    texture: color.value.texture,
+    color: color.value.view,
+    depthTexture: depth.value.texture,
+    depth: depth.value.view,
+    resolveTexture: resolve?.value.texture,
+    resolve: resolve?.value.view,
+  });
 }
 
 /**
@@ -364,7 +384,7 @@ export function addTargetCaptureGraphPasses(
     const colorFormats = [descriptor.format];
     const volume = descriptor.shape === '3d';
     const { levels: mipLevels, usage: mipUsage } = planarMipPlan(encodeMip, initial, descriptor);
-    const colorAttachment = importCaptureColor(
+    const attachments = importCaptureAttachments(
       builder,
       initial,
       current,
@@ -373,51 +393,16 @@ export function addTargetCaptureGraphPasses(
       slot,
       mipUsage,
     );
-    if (!colorAttachment.ok) return colorAttachment;
-    const { texture, color } = colorAttachment.value;
-    const depthTexture = builder.importTexture(
-      `${label}.${slot}.depth-texture`,
-      {
-        format: 'depth32float-stencil8',
-        size: { width: descriptor.width, height: descriptor.height, depthOrArrayLayers: 1 },
-        mipLevelCount: 1,
-        sampleCount: descriptor.sampleCount,
-        dimension: '2d',
-        usage: 0x10 | (initial.physical.sampledDepth ? 0x04 : 0),
-      },
-      () => attachment.depthTexture,
-    );
-    if (!depthTexture.ok) return depthTexture;
-    const depth = builder.importView(
-      depthTexture.value,
-      {
-        label: `${label}.${slot}.depth`,
-        dimension: '2d',
-        baseArrayLayer: 0,
-        arrayLayerCount: 1,
-      },
-      () => attachment.depthView,
-    );
-    if (!depth.ok) return depth;
-    const resolveAttachment = importCaptureResolve(
-      builder,
-      initial,
-      current,
-      attachment,
-      label,
-      slot,
-      mipUsage,
-    );
-    if (!resolveAttachment.ok) return resolveAttachment;
-    const { texture: resolveTexture, view: resolve } = resolveAttachment.value;
-    if (initial.faceCamera.planarReflection !== undefined) planarView = resolve ?? color.value;
+    if (!attachments.ok) return attachments;
+    const { texture, color, depthTexture, depth, resolveTexture, resolve } = attachments.value;
+    if (initial.faceCamera.planarReflection !== undefined) planarView = resolve ?? color;
     const environment =
       state.atmosphere === true && initial.sceneInput !== true
         ? addAtmosphereBackground(
             builder,
             {
-              texture: texture.value,
-              view: color.value,
+              texture,
+              view: color,
               format: initial.physical.descriptor.format,
               sampleCount: initial.physical.descriptor.sampleCount,
             },
@@ -460,12 +445,7 @@ export function addTargetCaptureGraphPasses(
     const added = builder.addRasterPass(`${label}-face.${slot}`, {
       accesses: [
         ...(lighting?.accesses ?? []),
-        ...(atmosphere === undefined
-          ? []
-          : atmosphereTextures(atmosphere).map((resource) => ({
-              resource,
-              usage: 'sampled-read' as const,
-            }))),
+        ...(atmosphere === undefined ? [] : atmosphereAccesses(atmosphere)),
         ...(environment === undefined
           ? []
           : [
@@ -474,15 +454,15 @@ export function addTargetCaptureGraphPasses(
             ]),
         ...captureShadowReads(lighting?.shadows),
         ...(gpuDriven?.accesses ?? []),
-        { resource: color.value, usage: 'color-attachment' },
-        { resource: depth.value, usage: 'depth-stencil-write' },
+        { resource: color, usage: 'color-attachment' },
+        { resource: depth, usage: 'depth-stencil-write' },
         ...(resolve === undefined
           ? []
           : [{ resource: resolve, usage: 'color-attachment' as const }]),
       ],
       colorAttachments: [
         {
-          view: color.value,
+          view: color,
           ...(resolve === undefined ? {} : { resolveTarget: resolve }),
           ...(volume ? { depthSlice: initial.layer } : {}),
           loadOp:
@@ -502,7 +482,7 @@ export function addTargetCaptureGraphPasses(
         },
       ],
       depthStencilAttachment: {
-        view: depth.value,
+        view: depth,
         depthClearValue: 0,
         depthLoadOp: initial.write !== undefined && !initial.write.clearDepth ? 'load' : 'clear',
         depthStoreOp: 'store',
@@ -512,34 +492,16 @@ export function addTargetCaptureGraphPasses(
         stencilStoreOp: 'store',
       },
       encodeDirect: (pass, frame, resources) => {
-        const captureFaceOptions = (request: (typeof requests)[number]): MainPassOptions => {
-          const gpu = gpuDriven !== undefined && request.gpu;
-          return {
-            colorFormats,
-            passKind: 'forward',
-            ...(request.recordMode === undefined ? {} : { recordMode: request.recordMode }),
-            ...(gpu && gpuDriven !== undefined
-              ? {
-                  gpuDriven: { projection: gpuDriven, resources },
-                  gpuDrivenFilter: 'opaque' as const,
-                }
-              : {}),
-          };
-        };
+        const resolveShadow = (
+          target: import('../render-pipeline').RenderPipelineTarget | undefined,
+        ) => (target === undefined ? undefined : unwrapRhi(resources.textureView(target.view)));
         for (const request of requests) {
           const internal = scenePassContext(frame as _InternalRenderPipelineContext, request);
           const face = current();
-          const resolveShadow = (
-            target: import('../render-pipeline').RenderPipelineTarget | undefined,
-          ) => {
-            if (target === undefined) return undefined;
-            const view = resources.textureView(target.view);
-            if (!view.ok) throw view.error;
-            return view.value;
-          };
+          const directional =
+            lighting === undefined ? undefined : resolveShadow(lighting.shadows.directional);
+          const spot = lighting === undefined ? undefined : resolveShadow(lighting.shadows.spot);
           if (view !== undefined && lighting !== undefined) {
-            const directional = resolveShadow(lighting.shadows.directional);
-            const spot = resolveShadow(lighting.shadows.spot);
             if (directional !== undefined)
               internal.frameState.frameOutputs.directionalShadowView = directional;
             if (spot !== undefined) internal.frameState.frameOutputs.spotShadowView = spot;
@@ -555,25 +517,36 @@ export function addTargetCaptureGraphPasses(
                   internal.bindGroupCounts,
                   {
                     atmosphere: atmosphereVolumeViews(resources, atmosphere),
-                    directionalShadow: resolveShadow(lighting.shadows.directional),
-                    spotShadow: resolveShadow(lighting.shadows.spot),
+                    directionalShadow: directional,
+                    spotShadow: spot,
                   },
                   true,
                   internal.standardLighting,
                 );
+          const gpu = gpuDriven !== undefined && request.gpu;
           encodeCaptureScenePass(
             pass,
             internal,
             face,
             descriptor,
-            captureFaceOptions(request),
+            {
+              colorFormats,
+              passKind: 'forward',
+              ...(request.recordMode === undefined ? {} : { recordMode: request.recordMode }),
+              ...(gpu
+                ? {
+                    gpuDriven: { projection: gpuDriven, resources },
+                    gpuDrivenFilter: 'opaque' as const,
+                  }
+                : {}),
+            },
             gpuDriven !== undefined,
             groups,
             environment === undefined
               ? undefined
               : {
-                  skySh: resources.buffer(environment.value.skySh).unwrap(),
-                  prefilter: resources.textureView(environment.value.prefilter).unwrap(),
+                  skySh: unwrapRhi(resources.buffer(environment.value.skySh)),
+                  prefilter: unwrapRhi(resources.textureView(environment.value.prefilter)),
                 },
             view === undefined || atmosphere === undefined ? undefined : atmosphereStorage(frame),
           );
@@ -582,17 +555,19 @@ export function addTargetCaptureGraphPasses(
     });
     const featured = addCaptureFaceFeaturePasses(builder, added, {
       work: initial,
-      color: color.value,
-      colorTexture: texture.value,
-      depth: depth.value,
-      depthTexture: depthTexture.value,
+      color,
+      colorTexture: texture,
+      depth,
+      depthTexture,
       lighting,
     });
     if (!featured.ok) return featured;
+    const resolved = addTargetDepthResolvePass(builder, initial, current, depth, label, slot);
+    if (!resolved.ok) return resolved;
     const mipped = addGraphColorMipPasses(
       builder,
       `${label}.${slot}`,
-      resolveTexture ?? texture.value,
+      resolveTexture ?? texture,
       descriptor,
       mipLevels,
       encodeMip,
@@ -600,45 +575,99 @@ export function addTargetCaptureGraphPasses(
       initial.physical.device.caps.backendKind,
     );
     if (!mipped.ok) return mipped;
-    planarView = mipped.value;
+    if (initial.faceCamera.planarReflection !== undefined) planarView = mipped.value;
   }
   const retained = state.planar?.current();
-  if (planarView === undefined && retained !== undefined) {
-    const imported = importRetainedPlanarView(builder, state, retained);
-    if (!imported.ok) return imported;
-    planarView = imported.value;
-  }
-  return ok(planarView);
+  if (planarView !== undefined || retained === undefined) return ok(planarView);
+  return importPlanarCaptureView(
+    builder,
+    retained.physical.descriptor,
+    () => (state.planar?.current() ?? retained).physical,
+  );
 }
 
-/** Import the previous planar mirror when this frame's update interval skipped the capture. */
-function importRetainedPlanarView(
+export function importPlanarCaptureView(
   builder: RenderGraphBuilder<RenderPipelineFrame>,
-  state: CubeCaptureGraphState,
-  retained: PlanarCapture,
+  descriptor: RenderTargetPhysical['descriptor'],
+  current: (frame: RenderPipelineFrame) => RenderTargetPhysical,
 ): Result<GraphTextureView, RenderGraphError> {
-  const latest = () => state.planar?.current() ?? retained;
-  const texture = builder.importTexture(
+  const imported = importTexAndView(
+    builder,
     'planar-reflection.retained',
     {
-      format: retained.physical.descriptor.format,
-      size: {
-        width: retained.physical.descriptor.width,
-        height: retained.physical.descriptor.height,
-      },
-      mipLevelCount: renderTargetMipCount(retained.physical.descriptor),
+      format: descriptor.format,
+      size: { width: descriptor.width, height: descriptor.height },
+      mipLevelCount: renderTargetMipCount(descriptor),
       sampleCount: 1,
       dimension: '2d',
       usage: 0x10 | 0x04 | 0x01,
     },
-    () => latest().physical.resolveTexture ?? latest().physical.texture,
-  );
-  if (!texture.ok) return texture;
-  return builder.importView(
-    texture.value,
+    (frame) => {
+      const physical = current(frame);
+      return physical.resolveTexture ?? physical.texture;
+    },
     { dimension: '2d' },
-    () => latest().physical.resolveView,
+    (frame) => current(frame).resolveView,
   );
+  return imported.ok ? ok(imported.value.view) : imported;
+}
+
+/** A multisampled target whose depth a receiver samples resolves it after its level-0 write. */
+function addTargetDepthResolvePass(
+  builder: RenderGraphBuilder<RenderPipelineFrame>,
+  initial: CubeCaptureGraphWork,
+  current: () => CubeCaptureGraphWork,
+  depth: GraphTextureView,
+  label: string,
+  slot: number,
+): Result<void, RenderGraphError> {
+  const physical = initial.physical;
+  if (physical.depthResolve === undefined || (initial.mipLevel ?? 0) !== 0) return ok(undefined);
+  const resolveOf = () => {
+    const resolve = current().physical.depthResolve;
+    if (resolve === undefined) throw new Error('missing resolved depth');
+    return resolve;
+  };
+  const imported = importTexAndView(
+    builder,
+    `${label}.${slot}.depth-resolve`,
+    {
+      format: RESOLVED_DEPTH_FORMAT,
+      size: {
+        width: physical.descriptor.width,
+        height: physical.descriptor.height,
+        depthOrArrayLayers: 1,
+      },
+      mipLevelCount: 1,
+      sampleCount: 1,
+      dimension: '2d',
+      usage: 0x10 | 0x04,
+    },
+    () => resolveOf().texture,
+    { label: `${label}.${slot}.depth-resolve.view`, dimension: '2d' },
+    () => resolveOf().attachment,
+  );
+  if (!imported.ok) return imported;
+  const added = builder.addRasterPass(`${label}.${slot}-depth-resolve`, {
+    accesses: [
+      { resource: depth, usage: 'sampled-read' },
+      { resource: imported.value.view, usage: 'depth-stencil-write' },
+    ],
+    colorAttachments: [],
+    depthStencilAttachment: {
+      view: imported.value.view,
+      depthClearValue: 0,
+      depthLoadOp: 'clear',
+      depthStoreOp: 'store',
+    },
+    encodeDirect: (pass, frame) =>
+      encodeTargetDepthResolve(
+        pass,
+        (frame as _InternalRenderPipelineContext).runtime as RenderSystemInternals,
+        current().physical,
+      ),
+  });
+  return added.ok ? ok(undefined) : added;
 }
 
 export function captureLabel(work: CubeCaptureGraphWork): string {
@@ -655,7 +684,7 @@ function planarMipPlan(
   const levels =
     encodeMip === undefined
       ? 1
-      : planarReflectionLevels(work.physical.device, work.faceCamera.planarReflection, descriptor);
+      : planarReflectionLevels(work.physical.device, captureFaceMipConfig(work), descriptor);
   // WebGPU writes disjoint mip attachments; WebGL2 copies back from scratch.
   return {
     levels,

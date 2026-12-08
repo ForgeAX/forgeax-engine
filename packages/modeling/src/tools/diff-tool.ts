@@ -1,13 +1,5 @@
 import { diffMeshes, type MeshDiff } from '@forgeax/engine-modeling';
-import {
-  defineCommand,
-  type JsonValue,
-  operationCommandPath,
-  type ToolContribution,
-  type ToolJsonSchema,
-  toolJsonSchema,
-} from '@forgeax/engine-tool-runtime';
-import { environmentOf, type ToolEnvironment } from './environment';
+import type { JsonValue, ToolContribution } from '@forgeax/engine-tool-runtime';
 import {
   CAPTURE_HEAP_ARG,
   CAPTURE_TIMEOUT_ARG,
@@ -16,6 +8,15 @@ import {
   type CaptureRequest,
   type CaptureResponse,
 } from './protocol';
+import {
+  CAPTURE_SIDE_PROPS,
+  captureSnapshotSide,
+  defineModelingCommand,
+  environmentOf,
+  objSchema,
+  type ToolEnvironment,
+  toolFail,
+} from './report';
 
 /** Version tag of the `model.diff` report. */
 export const MODEL_DIFF_REPORT = 'forgeax.model.diff/1';
@@ -53,55 +54,24 @@ export interface ModelDiffReport {
   };
 }
 
-const side = {
-  source: {
-    type: 'string',
-    description: 'Project-relative .pack.ts path whose build() uses model()',
+const argsSchema = objSchema(['source', 'against'], {
+  ...CAPTURE_SIDE_PROPS,
+  timeoutMs: CAPTURE_TIMEOUT_ARG,
+  heapMb: CAPTURE_HEAP_ARG,
+  against: {
+    ...objSchema([], CAPTURE_SIDE_PROPS),
+    description:
+      'Side B as overrides of side A: other values (two parameter sets), another checkpoint, session or .pack.ts revision',
   },
-  values: {
-    type: 'object',
-    description: 'Parameter overrides; defaults come from the Pack declaration',
-  },
-  session: {
+  limit: {
     type: 'integer',
-    minimum: 0,
-    description: 'Captured model() session index; default is the session that produced the output',
+    minimum: 1,
+    maximum: 500,
+    description: 'Differences listed (default 64); differencesTotal counts all',
   },
-  checkpoint: {
-    type: 'string',
-    description: 'Name passed to m.checkpoint(); default is the final mesh',
-  },
-} as const;
-
-const argsSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['source', 'against'],
-  properties: {
-    ...side,
-    timeoutMs: CAPTURE_TIMEOUT_ARG,
-    heapMb: CAPTURE_HEAP_ARG,
-    against: {
-      type: 'object',
-      additionalProperties: false,
-      properties: side,
-      description:
-        'Side B as overrides of side A: other values (two parameter sets), another checkpoint, session or .pack.ts revision',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 500,
-      description: 'Differences listed (default 64); differencesTotal counts all',
-    },
-  },
-} as const;
+});
 
 type Execute = (request: CaptureRequest) => Promise<CaptureResponse>;
-
-function fail(error: CaptureFailure) {
-  return { ok: false, error: { ...error, detail: (error.detail ?? null) as JsonValue } } as never;
-}
 
 /**
  * `model.diff`: capture two states (two parameter sets of a Pack, two checkpoints
@@ -115,48 +85,37 @@ export function modelDiffTool(
   capture: Execute,
   relative: <T>(value: T) => T,
 ): ToolContribution {
-  return defineCommand(
+  return defineModelingCommand(
     {
       id: 'model.diff',
-      path: operationCommandPath('model.diff'),
       title: 'Modeling diff',
       summary:
         'Re-runs a modeling Pack build for two states (--against overrides of values, checkpoint, session or source) and returns the forgeax.model.diff/1 report: count, volume, area and bounds deltas, faces unchanged/moved/added/removed per label and role, tag and material counts, Hausdorff distance, and the shared --frame for a V-diff model.render pair.',
-      realm: 'build',
-      argsSchema: toolJsonSchema(argsSchema as unknown as ToolJsonSchema),
-      resultSchema: toolJsonSchema({ type: 'object' } as ToolJsonSchema),
-      evidence: [],
-      capabilities: [],
+      argsSchema,
       errors: [
         'tool-invalid-args',
         'model-selection-empty',
         'model-work-budget',
         'model-capture-failed',
       ],
-      inputSchema: argsSchema as unknown as JsonValue,
     },
-    async (raw) => {
-      const args = raw as Record<string, unknown>;
+    async (args) => {
       const against = (args.against ?? {}) as Record<string, unknown>;
       const { against: _against, limit: _limit, ...sideA } = args;
       const sideB = { ...sideA, ...against };
-      const sides = [sideA, sideB].map((s) => ({ args: s, request: request(s) }));
       const reports: { report: CaptureReport; side: DiffSide; snapshot: Uint8Array }[] = [];
-      for (const { args: s, request: built } of sides) {
-        if ('ok' in built) return built as never;
-        const response = await capture({ ...built, snapshot: true });
-        if (!response.ok) return fail(response.error);
-        const state = response.value.state;
-        if (state === undefined) {
-          return fail({
-            code: 'model-capture-failed',
-            expected: 'the capture returns the target state',
-            hint: 'inspect the capture',
-          });
-        }
-        const output = response.value.sessions[state.session]?.output;
+      for (const s of [sideA, sideB]) {
+        const cap = await captureSnapshotSide(
+          request,
+          capture,
+          s,
+          'the capture returns the target state',
+        );
+        if (!cap.ok) return toolFail(cap.error);
+        const { state, report: capReport } = cap;
+        const output = capReport.sessions[state.session]?.output;
         reports.push({
-          report: response.value,
+          report: capReport,
           snapshot: state.snapshot,
           side: {
             source: String(s.source),
@@ -164,7 +123,7 @@ export function modelDiffTool(
             session: state.session,
             ...(state.checkpoint === undefined ? {} : { checkpoint: state.checkpoint }),
             ...(output === undefined ? {} : { output }),
-            build: response.value.build,
+            build: capReport.build,
           },
         });
       }
@@ -173,7 +132,7 @@ export function modelDiffTool(
         ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
       });
       if (!diff.ok) {
-        return fail({
+        return toolFail({
           code: diff.error.code,
           expected: diff.error.expected,
           hint: diff.error.hint,
@@ -195,7 +154,7 @@ export function modelDiffTool(
         diff: diff.value,
         render: { frame, a: renderArgs(a.side), b: renderArgs(b.side) },
       };
-      return { ok: true, value: relative(report) as unknown as JsonValue } as never;
+      return { ok: true, value: relative(report) as unknown as JsonValue };
     },
-  ) as ToolContribution;
+  );
 }

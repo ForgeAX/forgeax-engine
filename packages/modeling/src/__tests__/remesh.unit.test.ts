@@ -1,12 +1,37 @@
+import { rustSoupSurfaceDeviation } from '@forgeax/modeling-kernel';
 import { describe, expect, it } from 'vitest';
+import { TriangleBvh } from '../compute/bvh';
 import { runComputeJob } from '../compute/job';
-import { PrimitiveGrid } from '../compute/mesh-query';
+import { segmentDistance2 } from '../compute/mesh-query';
 import { tsProcessBackend } from '../compute/process-backend';
 import { faceNormal, meshVolume, type Tuple3 } from '../geom';
 import { EDGE_SHARP, type EditMesh } from '../mesh';
 import { type Model, model, type OpReport } from '../model';
 import { isClosed } from '../ops';
 import { sel } from '../selectors';
+
+it('projects onto a collapsed triangle edge when two distinct corners coincide', () => {
+  const res = rustSoupSurfaceDeviation(
+    { pos: new Float64Array([0, 0, 0, 0, 0, 0, 0, 2, 0]), tris: new Int32Array([0, 1, 2]) },
+    { pos: new Float64Array([1, 1, 0, 1, 1, 0, 1, 1, 0]), tris: new Int32Array([0, 1, 2]) },
+  );
+  expect(res.ok).toBe(true);
+  if (res.ok) expect(res.value.distance.max).toBeCloseTo(Math.SQRT2, 12);
+  const out = new Float64Array(6);
+  expect(segmentDistance2(1, 1, 0, 0, 0, 0, 0, 2, 0, out)).toBe(1);
+  expect([out[0], out[1], out[2]]).toEqual([0, 1, 0]);
+  expect([out[3], out[4], out[5]]).toEqual([0.5, 0.5, 0]);
+});
+
+it('projects a distant point onto a collapsed triangle using its original coordinates', () => {
+  const bvh = new TriangleBvh(new Float64Array([0, 0, 0]), new Int32Array([0, 0, 0]));
+  expect(bvh.nearest([1, 0, 0])).toEqual({
+    distanceSquared: 1,
+    triangle: 0,
+    u: 0,
+    v: 0,
+  });
+});
 
 function metrics(report: OpReport): Record<string, number> {
   const info = report.diagnostics?.find((d) => d.severity === 'info');
@@ -61,11 +86,29 @@ function cappedSphere(): Model {
 
 function borderDeviation(before: Model, after: Model): number {
   const original = labelBorder(before.editMesh);
-  const grid = new PrimitiveGrid(original.points, original.corners);
+  const pts = original.points;
+  const segs = original.corners;
   let worst = 0;
   for (const v of labelBorder(after.editMesh).vertices) {
-    const hit = grid.closest(after.editMesh.position(v));
-    worst = Math.max(worst, Math.sqrt(hit?.distance2 ?? Infinity));
+    const p = after.editMesh.position(v);
+    let bestD2 = Infinity;
+    for (let i = 0; i < segs.length; i += 3) {
+      const a = (segs[i] as number) * 3;
+      const b = (segs[i + 1] as number) * 3;
+      const d2 = segmentDistance2(
+        p[0],
+        p[1],
+        p[2],
+        pts[a] as number,
+        pts[a + 1] as number,
+        pts[a + 2] as number,
+        pts[b] as number,
+        pts[b + 1] as number,
+        pts[b + 2] as number,
+      );
+      if (d2 < bestD2) bestD2 = d2;
+    }
+    worst = Math.max(worst, Math.sqrt(bestD2));
   }
   return worst;
 }

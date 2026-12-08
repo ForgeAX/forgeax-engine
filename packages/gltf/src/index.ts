@@ -58,12 +58,7 @@ export type { ExtensionsCheckResult, GltfExtensionsJson } from './check-extensio
 // KHR extensions gate (w14).
 export { checkExtensions, EXTENSION_ALLOWLIST } from './check-extensions.js';
 export { createDracoDecoder } from './draco-adapter.js';
-export type {
-  DracoAttributeArray,
-  DracoCompressionJson,
-  GltfDracoDecodeCapability,
-} from './draco-decode.js';
-export { projectDracoPrimitives } from './draco-decode.js';
+export * from './draco-decode.js';
 export type {
   GltfAccessorTypeMismatchDetail,
   GltfAnimationCubicsplineUnsupportedDetail,
@@ -133,31 +128,8 @@ export { parseGlb, parseGltf, toAssetPack } from './parse-gltf.js';
 //
 //     import { parseGltfFromFile } from '@forgeax/engine-gltf/node';
 export type { GltfHeaderJson } from './parse-gltf-header.js';
-export type {
-  GltfDocItem,
-  GltfMetaJson,
-  ReimportReuseResult,
-  ReimportReuseValue,
-  SubAssetKey,
-} from './reimport-reuse-meta.js';
 // Sub-asset key + reimport-reuse algorithm (w13).
-export {
-  reimportReuseMeta,
-  subAssetKey,
-} from './reimport-reuse-meta.js';
-export type {
-  GltfSourceKeyConflictEntry,
-  GltfSourceKeyError,
-  GltfSourceKeyErrorCode,
-  GltfSourceKeyResult,
-} from './source-key.js';
-export { deriveGltfSourceKeys, sourceKeyForGltfOutput } from './source-key.js';
-export type {
-  DecomposedTransform,
-  NodeTransformJson,
-  TransformDiagnostics,
-  Vec3Tuple,
-  Vec4Tuple,
-} from './transform.js';
+export * from './reimport-reuse-meta.js';
+export * from './source-key.js';
 // Node transform decomposer (w11).
-export { decomposeNodeTransform } from './transform.js';
+export * from './transform.js';

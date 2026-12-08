@@ -1,6 +1,6 @@
 import type { BindGroupLayout, RenderPipeline } from '@forgeax/engine-rhi';
 import { err, ok, RhiError } from '@forgeax/engine-rhi';
-import type { Result } from '@forgeax/engine-types';
+import { isPostProcessBinding, type Result } from '@forgeax/engine-types';
 import type { PostProcessShaderEntry } from '../fullscreen-post-process-pass';
 import { buildFullscreenPostProcessPass } from '../fullscreen-post-process-pass';
 import type { SkylightBindGroupResources } from '../ibl/skylight-bind-group';
@@ -15,23 +15,24 @@ import {
   preparedMaterialBindings,
 } from '../record/prepared-material-bindings';
 import type { RenderSystemInternals } from '../record/render-context';
+import { waterGerstnerSurfacePublicationMatches } from '../water/surface-source';
 import { waterMaterialEntryPointsUseWaterInfo } from '../water/wave-material';
 import { recordContext } from '../world/view-record-context';
 import type { RenderFeaturePreparedGraphicsResolverInput } from './host';
 import type { RenderFeatureMaterialShaderContract } from './plan';
 import type { RenderFeatureGpuWorkOwner } from './prepared-gpu-work';
 import type {
+  RenderFeatureBindingsDescriptor,
   RenderFeaturePreparedRef,
   RenderFeatureWaterMaterialInput,
 } from './prepared-graphics';
 import type { PreparedGraphicsNormalizedDescriptor } from './prepared-graphics-store';
 
 function makePreparedPipelinePendingError(): RhiError {
-  return new RhiError({
-    code: 'rhi-not-available',
-    expected: 'prepared pipeline shader module warm-up to finish asynchronously',
-    hint: 'retry the prepared graphics pass on the next frame',
-  });
+  return RhiError.unavailable(
+    'prepared pipeline shader module warm-up to finish asynchronously',
+    'retry the prepared graphics pass on the next frame',
+  );
 }
 
 function preparedWaterInfoFormat(
@@ -39,6 +40,7 @@ function preparedWaterInfoFormat(
   input: RenderFeaturePreparedGraphicsResolverInput,
   pipeline: RenderFeaturePreparedRef<'pipeline'>,
   contract: RenderFeatureMaterialShaderContract | undefined,
+  surfaceBodyKeys?: () => ReadonlySet<string>,
 ): Result<'rgba16float' | 'rgba32float' | undefined, RhiError> {
   if (contract?.systemInputs?.water !== 'water-frame/3') return ok(undefined);
   const unavailable = preparedWaterFrameUnavailable;
@@ -70,6 +72,8 @@ function preparedWaterInfoFormat(
     contract.entryPoints === undefined
   )
     return unavailable();
+  if (selected.surfaceSource !== undefined && surfaceBodyKeys?.().has(selected.bodyKey) !== true)
+    return pendingWaterSurfaceFrame();
   return resolvePreparedWaterPublication(
     runtime,
     selected,
@@ -86,7 +90,8 @@ function resolvePreparedWaterPublication(
   deviceGeneration: number,
   entryPoints: NonNullable<RenderFeatureMaterialShaderContract['entryPoints']>,
 ): Result<'rgba16float' | 'rgba32float' | undefined, RhiError> {
-  const unavailable = preparedWaterFrameUnavailable;
+  const unavailable =
+    selected.surfaceSource === undefined ? preparedWaterFrameUnavailable : pendingWaterSurfaceFrame;
   const publication = runtime.getWaterMaterialFramePublication?.(
     selected.viewIdentity,
     frameGeneration,
@@ -106,17 +111,17 @@ function resolvePreparedWaterPublication(
     publication.waveUploadPlan.bodyZoneGenerations.get(selected.bodyKey) !== selected.zoneGeneration
   )
     return unavailable();
+  if (!waterGerstnerSurfacePublicationMatches(publication, selected)) return unavailable();
   const row = publication.rows.get(selected.bodyKey);
   if (row === undefined) {
     if (!waterMaterialEntryPointsUseWaterInfo(entryPoints)) return ok(undefined);
     const availability = publication.waterInfoAvailability.get(selected.bodyKey);
     if (availability?.kind === 'pending')
       return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: `WaterInfo dependency ${availability.guid} for the accepted Body generation finishes loading`,
-          hint: 'retry after the WaterInfo producer publishes the real same-generation descriptor and target',
-        }),
+        RhiError.unavailable(
+          `WaterInfo dependency ${availability.guid} for the accepted Body generation finishes loading`,
+          'retry after the WaterInfo producer publishes the real same-generation descriptor and target',
+        ),
       );
     return unavailable();
   }
@@ -133,14 +138,21 @@ function resolvePreparedWaterPublication(
   return ok(row.targetFormat);
 }
 
+function pendingWaterSurfaceFrame() {
+  return err(
+    RhiError.unavailable(
+      'the selected native surface branch and its exact receiving Water frame are admitted',
+      'retry after the current Body geometry and same-generation frame inputs are published',
+    ),
+  );
+}
+
 function preparedWaterFrameUnavailable() {
   return err(
-    new RhiError({
-      code: 'rhi-descriptor-invalid',
-      expected:
-        'the selected Water program has a same-view generation-qualified prepared Water frame',
-      hint: 'prepare the accepted Body and WaterInfo publication before requesting its pipeline',
-    }),
+    RhiError.invalidDescriptor(
+      'the selected Water program has a same-view generation-qualified prepared Water frame',
+      'prepare the accepted Body and WaterInfo publication before requesting its pipeline',
+    ),
   );
 }
 
@@ -153,6 +165,7 @@ export interface PreparedResolverDeps {
   readonly skylightResources: () => SkylightBindGroupResources | undefined;
   /** Receiver-owned fact of this View's accepted native lighting projection. */
   readonly leanLighting?: boolean;
+  readonly waterSurfaceBodyKeys?: () => ReadonlySet<string>;
 }
 
 export function createPreparedResolver(
@@ -184,38 +197,27 @@ export function createPreparedResolver(
       if (postProcessEntry !== undefined) {
         return resolveInlinePipeline(deps, descriptor, postProcessEntry);
       }
-      const clusteredParticleMesh =
-        runtime.device.caps.storageBuffer &&
-        (descriptor.shader === 'forgeax::vfx-render.particles.mesh' ||
-          descriptor.shader === 'forgeax::vfx-render.particles.mesh-inputs');
-      const requestedVariantSet = clusteredParticleMesh
-        ? `CLUSTER_FORWARD_AVAILABLE=true+LEAN_LIGHTING=${deps.leanLighting === true}`
-        : undefined;
+      const requestedVariantSet = particleMeshVariant(deps, descriptor.shader);
       // A colorless prepared program is a depth-only pass. Vertex-only
       // shadow programs must use the depth policy; resolving them as
       // forward asks Dawn for a non-existent `fs_main` entry point.
       const preparedPassKind = descriptor.colorFormats.length === 0 ? 'shadow-caster' : 'forward';
       const materialContract = runtime.getMaterialShaderBindingContract?.(descriptor.shader);
-      const storageBindings = Array.from(input.graphicsBindings?.values() ?? []).some(
-        (bindingRef) => {
-          const binding = input.lookup(bindingRef)?.descriptor;
-          return (
-            binding?.kind === 'bindings' &&
-            binding.pipeline === reference &&
-            binding.values.bufferBindings !== undefined
-          );
-        },
+      const storageBindings = hasPipelineStorageBindings(input, reference);
+      const waterInfoFormat = preparedWaterInfoFormat(
+        runtime,
+        input,
+        reference,
+        materialContract,
+        deps.waterSurfaceBodyKeys,
       );
-      const waterInfoFormat = preparedWaterInfoFormat(runtime, input, reference, materialContract);
       if (!waterInfoFormat.ok) return waterInfoFormat;
-      const resolvePreparedPipelineEntry = (
-        waterInfoFormat: Extract<ReturnType<typeof preparedWaterInfoFormat>, { ok: true }>,
-      ) => {
-        const preparedPipelineEntry = (
-          descriptor.preparePipelines
-            ? (runtime.prepareMaterialShaderPipelineEntry ?? runtime.getMaterialShaderPipelineEntry)
-            : runtime.getMaterialShaderPipelineEntry
-        )?.(
+      const resolve = <T>(
+        lookup:
+          | ((...args: Parameters<NonNullable<typeof runtime.getMaterialShaderPipeline>>) => T)
+          | undefined,
+      ) =>
+        lookup?.(
           descriptor.shader,
           descriptor.colorFormats[0] === 'rgba16float',
           descriptor.renderState,
@@ -247,147 +249,61 @@ export function createPreparedResolver(
           waterInfoFormat.value,
           storageBindings,
         );
-        return preparedPipelineEntry;
-      };
-      const preparedPipelineEntry = resolvePreparedPipelineEntry(waterInfoFormat);
-      const resolvePreparedPipeline = (
-        waterInfoFormat: Extract<ReturnType<typeof preparedWaterInfoFormat>, { ok: true }>,
-      ) => {
-        const preparedPipeline =
-          preparedPipelineEntry === undefined
-            ? ((descriptor.preparePipelines
+      const preparedPipelineEntry = resolve(
+        descriptor.preparePipelines
+          ? (runtime.prepareMaterialShaderPipelineEntry ?? runtime.getMaterialShaderPipelineEntry)
+          : runtime.getMaterialShaderPipelineEntry,
+      );
+      // An entry (including a pending entry) is authoritative. Only an absent entry uses the handle lookup.
+      const preparedPipeline =
+        preparedPipelineEntry === undefined
+          ? resolve(
+              descriptor.preparePipelines
                 ? (runtime.prepareMaterialShaderPipeline ?? runtime.getMaterialShaderPipeline)
-                : runtime.getMaterialShaderPipeline)?.(
-                descriptor.shader,
-                descriptor.colorFormats[0] === 'rgba16float',
-                descriptor.renderState,
-                descriptor.topology,
-                descriptor.indexFormat,
-                requestedVariantSet,
-                preparedPassKind,
-                undefined,
-                descriptor.sampleCount ?? 1,
-                (descriptor.colorFormats[0] ?? null) as GPUTextureFormat | null,
-                undefined,
-                descriptor.depthFormat === undefined
-                  ? null
-                  : (descriptor.depthFormat as GPUTextureFormat),
-                descriptor.vertexLayout,
-                undefined,
-                input.shaderModuleMode,
-                undefined,
-                undefined,
-                descriptor.colorFormats.slice(1) as readonly GPUTextureFormat[],
-                undefined,
-                undefined,
-                descriptor.particleInputLanes,
-                undefined,
-                waterInfoFormat.value,
-                storageBindings,
-              ) ?? null)
-            : (preparedPipelineEntry?.pipeline ?? null);
-        return preparedPipeline;
-      };
-      const preparedPipeline = resolvePreparedPipeline(waterInfoFormat);
-      // A requested material shader is an exact pipeline contract. During
-      // async shader warmup, substituting the generic unlit pipeline can
-      // mismatch vertex layouts and HDR attachment formats, turning a
-      // retryable next-frame prepare into an invalid GPU command buffer.
+                : runtime.getMaterialShaderPipeline,
+            )
+          : preparedPipelineEntry?.pipeline;
       const pipeline = preparedPipeline ?? null;
-      const rememberPipelineContract = (): void => {
-        if (pipeline !== null) {
-          preparedMaterialPipelineShaders.set(pipeline as object, descriptor.shader);
-          const bindingContract = materialContract?.bindings;
-          if (bindingContract === 'group-0') {
-            preparedGroup0Pipelines.add(pipeline as object);
-          } else if (bindingContract === 'view-only') {
-            preparedViewOnlyPipelines.add(pipeline as object);
-          } else {
-            preparedRenderMaterialPipelines.add(pipeline as object);
-          }
-        }
-      };
-      rememberPipelineContract();
+      if (pipeline === null) return err(makePreparedPipelinePendingError());
+      preparedMaterialPipelineShaders.set(pipeline as object, descriptor.shader);
+      const bindingContract = materialContract?.bindings;
+      if (bindingContract === 'group-0') preparedGroup0Pipelines.add(pipeline as object);
+      else if (bindingContract === 'view-only') preparedViewOnlyPipelines.add(pipeline as object);
+      else preparedRenderMaterialPipelines.add(pipeline as object);
       const forwardFog = preparedPipelineEntry?.program?.forwardFog ?? materialContract?.forwardFog;
-      return pipeline === null
-        ? err(makePreparedPipelinePendingError())
-        : ok({
-            handle: pipeline,
-            ...(forwardFog === undefined ? {} : { forwardFog }),
-            ...(materialContract === undefined
-              ? {}
-              : { bindingContract: materialContract.bindings }),
-            standardLighting:
-              preparedPipelineEntry?.group2Contract === 'cluster' &&
-              materialContract?.bindings !== 'post-process',
-          });
+      return ok({
+        handle: pipeline,
+        ...(forwardFog === undefined ? {} : { forwardFog }),
+        ...(materialContract === undefined ? {} : { bindingContract: materialContract.bindings }),
+        standardLighting:
+          preparedPipelineEntry?.group2Contract === 'cluster' &&
+          !isPostProcessBinding(materialContract?.bindings),
+      });
     },
     resolveBindings: (descriptor, pipeline) => {
       if (descriptor.values.bufferBindings !== undefined) return ok(undefined);
       const materialShaderId = preparedMaterialPipelineShaders.get(pipeline as object);
-      const bindingContract =
-        materialShaderId === undefined
-          ? undefined
-          : runtime.getMaterialShaderBindingContract?.(materialShaderId).bindings;
-      const resolveGraphOwnedBindings = () => {
-        if (bindingContract === 'group-0-resource') {
-          return descriptor.values.sceneDepth === undefined
-            ? err(new Error('prepared group-0 resource pipeline requires a scene target'))
-            : ok(undefined);
-        }
-        if (bindingContract === 'view-and-scene-depth') {
-          return ok(undefined);
-        }
-        if (bindingContract === 'post-process' && descriptor.values.group === 0) {
-          return descriptor.values.sceneColor !== undefined &&
-            descriptor.values.sceneDepth !== undefined &&
-            typeof descriptor.values.passInputBuffer === 'string'
-            ? ok(undefined)
-            : err(
-                new Error(
-                  'post-process bindings require current scene color, depth and pass inputs',
-                ),
-              );
-        }
-        if (
-          bindingContract === 'post-process' &&
-          descriptor.values.group === 2 &&
-          descriptor.values.waterMaterial !== undefined
-        )
-          return ok(undefined);
-        if (
-          preparedRenderMaterialPipelines.has(pipeline as object) &&
-          descriptor.values.group === 0 &&
-          descriptor.values.sceneDepth === undefined &&
-          descriptor.values.sceneDepthBinding !== undefined
-        ) {
-          return err(new Error('prepared scene-depth pipeline requires a scene target'));
-        }
-        // The typed graph composes fullscreen feature bindings from its
-        // current graph views and post-process parameter snapshot at encode
-        // time. Do not manufacture a fallback bind group here: during
-        // registration/recovery its params buffer can still be absent, and
-        // a two-entry fallback cannot satisfy a params-aware layout.
-        if (
-          preparedPipelineIds.has(pipeline as object) &&
-          (descriptor.values.fullscreen === true || descriptor.values.view === true)
-        ) {
-          return ok(undefined);
-        }
-        return undefined;
-      };
-      const graphOwned = resolveGraphOwnedBindings();
-      if (graphOwned !== undefined) return graphOwned;
+      const graphBindings = resolveGraphBindings(
+        runtime,
+        preparedRenderMaterialPipelines,
+        descriptor,
+        materialShaderId,
+        pipeline,
+      );
+      if (graphBindings !== undefined) return graphBindings;
+      // The typed graph composes fullscreen feature bindings from its
+      // current graph views and post-process parameter snapshot at encode
+      // time. Do not manufacture a fallback bind group here: during
+      // registration/recovery its params buffer can still be absent, and
+      // a two-entry fallback cannot satisfy a params-aware layout.
+      if (
+        preparedPipelineIds.has(pipeline as object) &&
+        (descriptor.values.fullscreen === true || descriptor.values.view === true)
+      ) {
+        return ok(undefined);
+      }
       if (preparedGroup0Pipelines.has(pipeline as object)) {
-        const layout =
-          (materialShaderId === undefined
-            ? undefined
-            : runtime.getMaterialBindGroupLayout?.(materialShaderId)) ??
-          (
-            pipeline as RenderPipeline & {
-              getBindGroupLayout?: (index: number) => BindGroupLayout;
-            }
-          ).getBindGroupLayout?.(0);
+        const layout = preparedBindingLayout(runtime, materialShaderId, pipeline, 0, false);
         return layout === undefined
           ? err(new Error('prepared group-0 pipeline bind group layout is unavailable'))
           : runtime.device.createBindGroup({ layout, entries: [] });
@@ -401,18 +317,7 @@ export function createPreparedResolver(
         return ok(undefined);
       }
       const group = descriptor.values.group;
-      const layout =
-        (materialShaderId !== undefined
-          ? (runtime.getMaterialBindGroupLayout?.(materialShaderId) ??
-            (group === 0
-              ? recordContext(runtime).getPipelineState()?.materialBindGroupLayout
-              : undefined))
-          : undefined) ??
-        (
-          pipeline as RenderPipeline & {
-            getBindGroupLayout?: (index: number) => BindGroupLayout;
-          }
-        ).getBindGroupLayout?.(group === 1 ? 1 : 0);
+      const layout = preparedBindingLayout(runtime, materialShaderId, pipeline, group, true);
       const material = descriptor.values.material;
       if (
         group === 1 &&
@@ -488,6 +393,102 @@ export function createPreparedResolver(
   });
 }
 
+function particleMeshVariant(deps: PreparedResolverDeps, shader: string): string | undefined {
+  const clusteredParticleMesh =
+    deps.runtime.device.caps.storageBuffer &&
+    (shader === 'forgeax::vfx-render.particles.mesh' ||
+      shader === 'forgeax::vfx-render.particles.mesh-inputs');
+  return clusteredParticleMesh
+    ? `CLUSTER_FORWARD_AVAILABLE=true+LEAN_LIGHTING=${deps.leanLighting === true}`
+    : undefined;
+}
+
+function hasPipelineStorageBindings(
+  input: RenderFeaturePreparedGraphicsResolverInput,
+  reference: RenderFeaturePreparedRef<'pipeline'>,
+): boolean {
+  if (input.graphicsBindings) {
+    for (const bindingRef of input.graphicsBindings.values()) {
+      const binding = input.lookup(bindingRef)?.descriptor;
+      if (
+        binding?.kind === 'bindings' &&
+        binding.pipeline === reference &&
+        binding.values.bufferBindings !== undefined
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function preparedBindingLayout(
+  runtime: RenderSystemInternals,
+  shader: string | undefined,
+  pipeline: RenderPipeline,
+  group: unknown,
+  useMaterialFallback: boolean,
+): BindGroupLayout | undefined {
+  const material =
+    shader === undefined
+      ? undefined
+      : (runtime.getMaterialBindGroupLayout?.(shader) ??
+        (useMaterialFallback && group === 0
+          ? recordContext(runtime).getPipelineState()?.materialBindGroupLayout
+          : undefined));
+  return (
+    material ??
+    (
+      pipeline as RenderPipeline & { getBindGroupLayout?: (index: number) => BindGroupLayout }
+    ).getBindGroupLayout?.(group === 1 ? 1 : 0)
+  );
+}
+
+function resolveGraphBindings(
+  runtime: RenderSystemInternals,
+  preparedRenderMaterialPipelines: WeakSet<object>,
+  descriptor: RenderFeatureBindingsDescriptor,
+  materialShaderId: string | undefined,
+  pipeline: RenderPipeline,
+): Result<undefined, Error> | undefined {
+  const bindingContract =
+    materialShaderId === undefined
+      ? undefined
+      : runtime.getMaterialShaderBindingContract?.(materialShaderId).bindings;
+  if (bindingContract === 'group-0-resource') {
+    return descriptor.values.sceneDepth === undefined
+      ? err(new Error('prepared group-0 resource pipeline requires a scene target'))
+      : ok(undefined);
+  }
+  if (bindingContract === 'view-and-scene-depth') {
+    return ok(undefined);
+  }
+  if (isPostProcessBinding(bindingContract) && descriptor.values.group === 0) {
+    return descriptor.values.sceneColor !== undefined &&
+      (bindingContract === 'post-process') === (descriptor.values.sceneDepth !== undefined) &&
+      typeof descriptor.values.passInputBuffer === 'string'
+      ? ok(undefined)
+      : err(new Error('post-process bindings require current scene color, depth and pass inputs'));
+  }
+  if (
+    descriptor.values.group === 2 &&
+    descriptor.values.waterMaterial !== undefined &&
+    materialShaderId !== undefined &&
+    runtime.getMaterialShaderBindingContract?.(materialShaderId)?.systemInputs?.water ===
+      'water-frame/3'
+  )
+    return ok(undefined);
+  if (
+    preparedRenderMaterialPipelines.has(pipeline as object) &&
+    descriptor.values.group === 0 &&
+    descriptor.values.sceneDepth === undefined &&
+    descriptor.values.sceneDepthBinding !== undefined
+  ) {
+    return err(new Error('prepared scene-depth pipeline requires a scene target'));
+  }
+  return undefined;
+}
+
 function resolveInlinePipeline(
   deps: PreparedResolverDeps,
   descriptor: PreparedGraphicsNormalizedDescriptor & { readonly kind: 'pipeline' },
@@ -511,6 +512,8 @@ function resolveInlinePipeline(
     fullscreen.bindGroupLayout,
     descriptor.colorFormats as readonly GPUTextureFormat[],
     postProcessEntry,
+    undefined,
+    descriptor.renderState,
   );
   if (pipeline !== null && pipeline !== undefined) {
     preparedPipelineIds.set(pipeline as object, descriptor.shader);

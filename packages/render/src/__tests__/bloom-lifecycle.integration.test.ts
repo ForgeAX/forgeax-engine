@@ -1,14 +1,17 @@
 import { mat4, vec3 } from '@forgeax/engine-math';
 import { RenderGraphBuilder } from '@forgeax/engine-render-graph';
-import type { RhiDevice } from '@forgeax/engine-rhi';
+import { type RhiDevice, RhiError } from '@forgeax/engine-rhi';
 import { rhi } from '@forgeax/engine-rhi-null';
-import { ok } from '@forgeax/engine-types';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { err, ok } from '@forgeax/engine-types';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { createViewPipelineState } from '../assembly/view-pipeline-state';
 import { DeviceScope, LifecycleTransaction } from '../device/device-scope';
+import { RhiErrorListenerRegistry } from '../lifecycle';
 import { prepareStandardLighting } from '../pipeline/standard-lighting/prepare';
 import { deriveStandardTopologyInput } from '../pipeline/standard-lighting/topology';
 import { standardPipeline } from '../pipeline/standard-pipeline';
 import { DEFAULT_STANDARD_PROFILE, STANDARD_PIPELINE_ID } from '../pipeline/standard-profile';
+import type { PipelineState, RenderSystemInternals } from '../record/render-context';
 import type { RenderPipelineFrame, RenderPipelineTopology } from '../render-pipeline';
 import { selectTestStandardClusterTransport as selectStandardClusterTransport } from './cluster-test-abi';
 
@@ -183,4 +186,43 @@ describe('Standard Bloom lifecycle contract', () => {
     expect(injected).not.toEqual({ passes: [], resources: [] });
     expect(off).toEqual({ passes: [], resources: [] });
   });
+});
+
+it('reclaims partially allocated view Bloom buffers before retrying a generation', () => {
+  const scope = DeviceScope.create(1, 'view-bloom');
+  const base = {
+    perPassResources: { getBloomResources: () => ({ scope }) },
+  } as PipelineState;
+  const internals = {
+    device,
+    errorRegistry: new RhiErrorListenerRegistry(),
+  } as RenderSystemInternals;
+  const owner = createViewPipelineState(base, internals, scope).state.perPassResources;
+  const create = device.createBuffer.bind(device);
+  const failure = RhiError.unavailable('view Bloom vertical buffer', 'retry the generation');
+  const alloc = vi
+    .spyOn(device, 'createBuffer')
+    .mockImplementation((descriptor) =>
+      descriptor.label === 'bloom-vertical' ? err(failure) : create(descriptor),
+    );
+  const destroy = vi.spyOn(device, 'destroyBuffer');
+  try {
+    expect(() => owner.ensureBloomResources?.()).toThrow(failure);
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(owner.getBloomResources?.()).toBeNull();
+    alloc.mockImplementation(create);
+    owner.ensureBloomResources?.();
+    const candidate = owner.getBloomResources?.();
+    expect(candidate?.scope.resourceDelta()).toBe(3);
+    owner.ensureBloomResources?.();
+    expect(owner.getBloomResources?.()).toBe(candidate);
+    owner.commitBloomResources?.();
+    expect(owner.inspectBloomResources?.().state).toBe('active');
+    owner.drainBloomResources?.();
+    expect(destroy).toHaveBeenCalledTimes(4);
+  } finally {
+    alloc.mockRestore();
+    destroy.mockRestore();
+    scope.retire();
+  }
 });

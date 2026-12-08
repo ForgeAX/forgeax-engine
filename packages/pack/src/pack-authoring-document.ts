@@ -10,10 +10,12 @@ import {
 } from './pack-authoring.js';
 import type { PackDraftDocument, PackDraftField } from './pack-authoring-draft.js';
 import {
+  type PackAuthoringDeclaration,
   type PackAuthoringLiteral,
   packAuthoringLiteral,
   packSourceFailure,
   packSourceRevision,
+  parseSourceAst,
   patchPackLiterals,
   patchPackLiteralValues,
   readPackAuthoringDeclaration,
@@ -55,10 +57,11 @@ function valueType(value: unknown): PackParameterDefinition['type'] | undefined 
   if (typeof value === 'string') return 'string';
   if (
     Array.isArray(value) &&
+    value.length >= 2 &&
+    value.length <= 4 &&
     value.every((part) => typeof part === 'number' && Number.isFinite(part))
-  ) {
+  )
     return ({ 2: 'vec2', 3: 'vec3', 4: 'vec4' } as const)[value.length as 2 | 3 | 4];
-  }
   return undefined;
 }
 
@@ -67,13 +70,18 @@ function key(path: readonly string[]): string {
 }
 
 /** Canonical code identity excludes parameter defaults; effective generation values form the other input. */
-function codeIdentity(source: string): string {
-  const declaration = readPackAuthoringDeclaration('generation.pack.ts', source).unwrap();
+function codeIdentity(authored: PackAuthoringDeclaration): string {
+  const source = authored.generationSource;
+  // Removing live descriptors moves literal offsets. Ordinary declarations already own the correct offsets.
+  const declaration =
+    source === authored.source
+      ? authored
+      : readPackAuthoringDeclaration('generation.pack.ts', source).unwrap();
   const projected = patchPackLiterals(
     source,
     [...declaration.defaults.values()].map(({ start, end }) => ({ start, end, text: 'null' })),
   );
-  const file = ts.createSourceFile('generation.pack.ts', projected, ts.ScriptTarget.Latest, true);
+  const file = parseSourceAst('generation.pack.ts', projected);
   return packSourceRevision(ts.createPrinter({ removeComments: true }).printFile(file));
 }
 
@@ -101,7 +109,7 @@ export function readPackDraftSource(
         packageId: declaration.packageId,
         format: 'pack.ts',
         fields,
-        generationIdentity: codeIdentity(declaration.generationSource),
+        generationIdentity: codeIdentity(declaration),
       },
       write(changes) {
         const updated = patchPackLiteralValues(
@@ -117,29 +125,30 @@ export function readPackDraftSource(
   }
   if (!sourcePath.endsWith('.pack.json'))
     throw packSourceFailure(sourcePath, 'expected .pack.ts or .pack.json');
-  const parsed = parsePackSourceJson(JSON.parse(source)).unwrap();
+  const identity = JSON.parse(source);
+  const parsed = parsePackSourceJson(identity).unwrap();
   const file = ts.parseJsonText(sourcePath, source);
   const statement = file.statements[0];
   if (!statement || !ts.isExpressionStatement(statement))
     throw packSourceFailure(sourcePath, 'invalid JSON document');
   const literals = new Map<string, PackAuthoringLiteral>();
-  const visit = (node: ts.Node, path: string[]) => {
+  const visit = (node: ts.Node, path: string[], value: unknown) => {
     if (path.length > 32) throw packSourceFailure(sourcePath, 'author field exceeds maximum depth');
-    const value = readPackLiteral(node);
     if (valueType(value)) literals.set(key(path), packAuthoringLiteral(file, node, path, value));
     else if (ts.isObjectLiteralExpression(node))
       for (const property of node.properties) {
         if (!ts.isPropertyAssignment(property) || !ts.isStringLiteral(property.name))
           throw packSourceFailure(sourcePath, 'JSON properties must have literal names');
-        visit(property.initializer, [...path, property.name.text]);
+        const name = property.name.text;
+        visit(property.initializer, [...path, name], (value as Record<string, unknown>)[name]);
       }
     else if (ts.isArrayLiteralExpression(node) && path.at(-1) === 'overrides')
       node.elements.forEach((element, index) => {
-        visit(element, [...path, String(index)]);
+        visit(element, [...path, String(index)], (value as unknown[])[index]);
       });
     // Large data arrays belong to generation and are not expanded into thousands of controls.
   };
-  visit(statement.expression, []);
+  visit(statement.expression, [], readPackLiteral(statement.expression));
   const fields: PackDraftField[] = [];
   if (parsed.format === 'instance') {
     if (!options.inherited)
@@ -174,7 +183,6 @@ export function readPackDraftSource(
       });
     }
   }
-  const identity = JSON.parse(source);
   if (parsed.format === 'instance') delete identity.values;
   else
     for (const field of fields) {

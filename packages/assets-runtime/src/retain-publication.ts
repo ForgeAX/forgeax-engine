@@ -12,7 +12,7 @@ import type {
 } from '@forgeax/engine-types';
 import type { AssetRegistry } from './asset-registry.js';
 import { captureAssetPublication } from './capture-publication.js';
-import { type CatalogSource, createCatalogSource } from './catalog-source.js';
+import type { CatalogSource } from './catalog-source.js';
 import { runtimeAssetDecoders } from './internal/runtime-assets';
 import { artifactUrl } from './registry/artifact-io.js';
 import { preparePublicationPayloads } from './validate-publication.js';
@@ -31,6 +31,59 @@ interface RetainedAsset {
   };
 }
 
+function retainedFetcher(packageUrl: string, blobs: FixedPackPublication['blobs']): PackageFetcher {
+  const paths = new Map<string, string>();
+  for (const path of Object.keys(blobs)) paths.set(artifactUrl(packageUrl, path), path);
+  return async (input) => {
+    const path = paths.get(String(input));
+    if (!path) return createPackageResponse(new Uint8Array(), { status: 404 });
+    const bytes = blobs[path];
+    if (!(bytes instanceof Uint8Array))
+      throw new TypeError('retained transport bytes are not resident');
+    return createPackageResponse(bytes);
+  };
+}
+
+function retainedPayload(
+  outputRow: CatalogEntry,
+  fixed: FixedPackPublication,
+  dependencies: ReadonlyMap<string, RetainedAsset>,
+  registry: AssetRegistry,
+  retainedRow: (guid: string) => CatalogEntry | undefined,
+  bound: PackageFetcher,
+): () => Promise<Asset> {
+  let pending: Promise<Asset> | undefined;
+  // Public Ready payloads may have been edited; fixed bytes alone identify this version.
+  return () => {
+    if (!pending)
+      pending = (async () => {
+        const result = await preparePublicationPayloads(
+          [outputRow],
+          bound,
+          undefined,
+          { pack: fixed.pack, dependencies },
+          runtimeAssetDecoders(registry),
+          retainedRow,
+        );
+        const asset = result.unwrap().get(outputRow.guid);
+        if (!asset) throw new TypeError(`missing retained payload ${outputRow.guid}`);
+        return asset;
+      })().then(
+        (asset) => {
+          // A fixed Mesh retains its verified artifact bytes. Concurrent
+          // consumers share preparation, then own the decoded result.
+          if (asset.kind === 'mesh') pending = undefined;
+          return asset;
+        },
+        (error: unknown) => {
+          pending = undefined;
+          throw error;
+        },
+      );
+    return pending;
+  };
+}
+
 /** Retain fixed bytes once; domain data is prepared only when a generator actually reads it. */
 export async function retainAssetPublications(
   registry: AssetRegistry,
@@ -41,9 +94,13 @@ export async function retainAssetPublications(
   options: Omit<NonNullable<Parameters<typeof captureAssetPublication>[4]>, 'registry'> = {},
 ): Promise<ReadonlyMap<string, RetainedAsset>> {
   (await registry.enumerateCatalog()).unwrap();
-  const rows = new Map(entries.map((row) => [row.guid.toLowerCase(), row]));
+  const rows = new Map<string, CatalogEntry>();
+  for (const row of entries) rows.set(row.guid.toLowerCase(), row);
   const pins = new Map<string, RetainedAsset>();
-  const retain = async (guid: string, ancestors = new Set<string>()): Promise<RetainedAsset> => {
+  const ancestors = new Set<string>();
+  // All sibling and transitive rows are admitted before the first generator can read a pin.
+  const retainedRow = rows.get.bind(rows);
+  const retain = async (guid: string): Promise<RetainedAsset> => {
     const prior = pins.get(guid);
     if (prior) return prior;
     options.signal?.throwIfAborted();
@@ -55,26 +112,17 @@ export async function retainAssetPublications(
       await captureAssetPublication(row, entries, source, fetcher, { ...options, registry })
     ).unwrap();
     const dependencies = new Map<string, RetainedAsset>();
-    const nextAncestors = new Set([...ancestors, row.packageUrl]);
+    ancestors.add(row.packageUrl);
     for (const [ref, evidence] of fixedPublicationDependencies(publication)) {
-      const pin = await retain(ref, nextAncestors);
+      const pin = await retain(ref);
       if (!matchesFixedDependency(evidence, pin))
         throw new TypeError(`dependency version changed ${ref}`);
       dependencies.set(ref, pin);
     }
+    ancestors.delete(row.packageUrl);
     const assets = new Map<string, RetainedData>();
     const recipe = { fixed, dependencies, assets, outputs: publication.outputs };
-    const paths = new Map(
-      Object.keys(fixed.blobs).map((path) => [artifactUrl(row.packageUrl, path), path]),
-    );
-    const bound: PackageFetcher = async (input) => {
-      const path = paths.get(String(input));
-      if (!path) return createPackageResponse(new Uint8Array(), { status: 404 });
-      const bytes = fixed.blobs[path];
-      if (!(bytes instanceof Uint8Array))
-        throw new TypeError('retained transport bytes are not resident');
-      return createPackageResponse(bytes);
-    };
+    const bound = retainedFetcher(row.packageUrl, fixed.blobs);
     for (const output of publication.outputs) {
       const outputRow = rows.get(output.guid);
       if (!outputRow) throw new TypeError(`missing dependency sibling ${output.guid}`);
@@ -85,35 +133,7 @@ export async function retainAssetPublications(
         current.outputSetDigest !== publication.outputSetDigest
       )
         throw new TypeError(`dependency changed during retention ${output.guid}`);
-      let pending: Promise<Asset> | undefined;
-      // Public Ready payloads may have been edited; fixed bytes alone identify this version.
-      const data: RetainedData = () => {
-        if (!pending)
-          pending = (async () => {
-            const result = await preparePublicationPayloads(
-              [outputRow],
-              bound,
-              { catalog: createCatalogSource({ entries }), fetcher: bound },
-              { pack: fixed.pack, dependencies },
-              runtimeAssetDecoders(registry),
-            );
-            const asset = result.unwrap().get(output.guid);
-            if (!asset) throw new TypeError(`missing retained payload ${output.guid}`);
-            return asset;
-          })().then(
-            (asset) => {
-              // A fixed Mesh retains its verified artifact bytes. Concurrent
-              // consumers share preparation, then own the decoded result.
-              if (asset.kind === 'mesh') pending = undefined;
-              return asset;
-            },
-            (error: unknown) => {
-              pending = undefined;
-              throw error;
-            },
-          );
-        return pending;
-      };
+      const data = retainedPayload(outputRow, fixed, dependencies, registry, retainedRow, bound);
       assets.set(output.guid, data);
       pins.set(output.guid, {
         asset: data,
@@ -131,5 +151,8 @@ export async function retainAssetPublications(
     const pin = await retain(guid);
     if (pin.digest !== digest) throw new TypeError(`dependency version differs ${guid}`);
   }
-  return new Map([...pins].filter(([guid]) => requested.has(guid)));
+  for (const guid of rows.keys()) if (!pins.has(guid)) rows.delete(guid);
+  const selected = new Map<string, RetainedAsset>();
+  for (const [guid, pin] of pins) if (requested.has(guid)) selected.set(guid, pin);
+  return selected;
 }

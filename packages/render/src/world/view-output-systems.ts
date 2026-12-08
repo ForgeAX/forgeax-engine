@@ -1,5 +1,5 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { defineResource, defineSystem } from '@forgeax/engine-ecs';
+import { defineResource } from '@forgeax/engine-ecs';
 import { type RhiDevice, RhiError, type Texture } from '@forgeax/engine-rhi';
 import type {
   CompositeChannels,
@@ -37,7 +37,7 @@ import {
 import { RenderCommit, RenderExtract, RenderPrepare, renderSubmission } from './render-world';
 import { retireAfterSubmission } from './submission-systems';
 import { adoptViewDraws } from './view-draw-receipt';
-import { requireViewField } from './view-field';
+import { addSimpleSystem, attachViewState, requireViewState } from './view-field';
 import { RENDER_VIEW_RECORDERS_SYSTEM, stageViewFrame, viewFrameOf } from './view-frame-systems';
 import { adoptViewPointsLines } from './view-points-lines';
 import { recordContext } from './view-record-context';
@@ -186,9 +186,7 @@ type OutputHost = Pick<
 
 function recorderOf(world: World, entity: EntityHandle): ViewRecorderState | undefined {
   return world.hasComponent(entity, ViewRecorder)
-    ? world
-        .resolveUniqueRef<ViewRecorderState>(requireViewField(world, entity, ViewRecorder, 'state'))
-        .unwrap()
+    ? requireViewState<ViewRecorderState>(world, entity, ViewRecorder)
     : undefined;
 }
 
@@ -246,6 +244,12 @@ function directDisplayView(
   views: RenderViews,
 ): EntityHandle | undefined {
   if (host.context == null) return undefined;
+  // A display composition keeps the display between frames: only the compositor can.
+  if (
+    world.hasResource(RenderViewInput) &&
+    world.getResource(RenderViewInput).opts.displayComposition !== undefined
+  )
+    return undefined;
   let selected: EntityHandle | undefined;
   for (const entity of views.ordered) {
     const facts = world.get(entity, RenderView).unwrap();
@@ -379,11 +383,9 @@ export function registerViewOutputSystems(
     identity: undefined,
   };
   world.insertResource<ViewOutputOwner>(ViewOutputOwnerKey, owner);
-  const systemToken1 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderExtract, {
     name: RENDER_VIEW_OWNER_SYSTEM,
     before: [RenderViewsOrder],
-    queries: [],
     fn: (_world) => {
       if (!_world.hasResource(RenderViewInput)) return;
       const source = _world.getResource(RenderViewInput);
@@ -402,37 +404,31 @@ export function registerViewOutputSystems(
       }
     },
   });
-  world.addSystem(RenderExtract, systemToken1).unwrap();
-  const systemToken2 = defineSystem({
-    sets: [RenderViewOutputsOrder],
-    commands: 'none',
+  addSimpleSystem(world, RenderPrepare, {
+    set: RenderViewOutputsOrder,
     name: RENDER_VIEW_OUTPUTS_SYSTEM,
     after: [RenderViewFrameOrder],
-    queries: [],
-    fn: (world) => {
+    fn: (w) => {
       // An earlier frame that failed before its Commit left replacements staged.
-      settleViewOutputs(world, host, false);
+      settleViewOutputs(w, host, false);
       composition.recorded.length = 0;
       composition.pictures.length = 0;
       composition.blocked = false;
       composition.directDisplay = undefined;
       if (!composition.active && views.captureCount === 0) return;
       try {
-        resolveRecordingViews(world, host, views, composition);
+        resolveRecordingViews(w, host, views, composition);
       } catch (cause) {
-        recordViewFailure(world, cause);
+        recordViewFailure(w, cause);
         composition.blocked = true;
       }
     },
   });
-  world.addSystem(RenderPrepare, systemToken2).unwrap();
-  const systemToken3 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderCommit, {
     name: RENDER_VIEW_OUTPUT_SETTLE_SYSTEM,
-    queries: [],
-    fn: (world) => {
-      const submitted = renderSubmission(world).accepted;
-      settleViewOutputs(world, host, submitted);
+    fn: (w) => {
+      const submitted = renderSubmission(w).accepted;
+      settleViewOutputs(w, host, submitted);
       composition.captureRecorded = composition.active && composition.captureDemand && submitted;
       if (!submitted) return;
       for (const view of composition.recorded) {
@@ -442,7 +438,6 @@ export function registerViewOutputSystems(
       }
     },
   });
-  world.addSystem(RenderCommit, systemToken3).unwrap();
   return owner;
 }
 
@@ -503,12 +498,10 @@ function assertProbePlacementViews(source: RenderViewFrameSource, enabledViews: 
         (hasCubeCamera(world) || selectCameraRoles(world).auxiliary.length > 0)
       : publication.frame.cubeCameras.length > 0 || publication.frame.auxiliaryCameras.length > 0;
   if (captures || enabledViews > 1)
-    throw new RhiError({
-      code: 'rhi-not-available',
-      expected:
-        'one active perspective display view without auxiliary, Cube or reflection views for probe placement',
-      hint: 'disable placement or remove the additional views',
-    });
+    throw RhiError.unavailable(
+      'one active perspective display view without auxiliary, Cube or reflection views for probe placement',
+      'disable placement or remove the additional views',
+    );
 }
 
 /** The primary recorder records the primary view entity: the display or the shared capture view. */
@@ -523,8 +516,7 @@ function adoptPrimaryView(world: World, views: RenderViews, host: ViewRecorderHo
   if (world.hasComponent(entity, ViewRecorder)) return;
   const owner = host.internals.viewOwner;
   if (owner === undefined) return;
-  const state = world.allocUniqueRef('ViewRecorder', { owner });
-  world.addComponent(entity, { component: ViewRecorder, data: { state } }).unwrap();
+  attachViewState(world, entity, ViewRecorder, { owner });
 }
 
 /**
@@ -639,25 +631,23 @@ export function registerViewRecorderSystem(
   views: RenderViews,
   host: ViewRecorderHost,
 ): void {
-  const systemToken4 = defineSystem({
-    commands: 'none',
+  addSimpleSystem(world, RenderExtract, {
     name: RENDER_VIEW_RECORDERS_SYSTEM,
     after: [RenderViewCamerasOrder],
     // Views are adopted in composition order (`views.ordered`), not query order.
     queries: [{ read: [RenderView, ViewCamera] }],
-    fn: (world) => {
-      if (!world.hasResource(RenderViewInput)) return;
+    fn: (w) => {
+      if (!w.hasResource(RenderViewInput)) return;
       try {
-        stageRecordingViews(world, views, host);
+        stageRecordingViews(w, views, host);
         if (
           host.createRecorder !== undefined &&
           host.internals.standardProfile?.probePlacement !== undefined
         )
-          assertProbePlacementViews(world.getResource(RenderViewInput), views.enabledCount);
+          assertProbePlacementViews(w.getResource(RenderViewInput), views.enabledCount);
       } catch (cause) {
-        recordViewFailure(world, cause);
+        recordViewFailure(w, cause);
       }
     },
   });
-  world.addSystem(RenderExtract, systemToken4).unwrap();
 }

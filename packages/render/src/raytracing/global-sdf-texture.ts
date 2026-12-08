@@ -1,6 +1,6 @@
 import type { RhiDevice, ShaderModule } from '@forgeax/engine-rhi';
 import type { GlobalSdfCompositionInputs, GlobalSdfGrid } from './global-sdf';
-import { prepareComputePipeline } from './prepare-pipeline';
+import { prepareRayKernel } from './prepare-pipeline';
 
 /** Derived sampling projection of the region's authoritative voxel buffer.
  * A texture keeps live-field consumers within WebGPU's eight storage-buffer limit.
@@ -49,11 +49,13 @@ export async function createGlobalSdfTexture(
       })
       .unwrap();
     const pipeline = (
-      await prepareComputePipeline(device, {
-        label: 'irradiance-field.visibility',
-        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
-        compute: { module, entryPoint: 'projectGlobalSdf' },
-      })
+      await prepareRayKernel(
+        device,
+        module,
+        layout,
+        'irradiance-field.visibility',
+        'projectGlobalSdf',
+      )
     ).unwrap();
     const group = device
       .createBindGroup({

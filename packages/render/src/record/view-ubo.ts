@@ -23,17 +23,19 @@ import { sunSourceRadiusOf } from '../components/sun-source-radius';
 import { groundSolarTransmittance } from '../environment/ground-solar';
 import { writeAtmosphereUniform } from '../environment/uniform';
 import { type AtmosphereParameters, type FogFrame, fogIsActive } from '../extract/environment';
+import { type DirectOutputViewControl, packDirectOutputFlags } from '../pipeline/direct-output';
 import type { StandardProfile } from '../pipeline/standard-profile';
 import type { PointsLinesStyle } from '../points-lines/snapshot';
 import type { CameraSnapshot } from '../render-contract';
 import type { DirectionalLightSnapshot, SpotLightSnapshot } from '../render-system-extract';
+import { CapturedSceneTransform, type ScenePose } from '../scene/captured-transform';
 import { SHADOW_ATLAS_DEFAULT_LAYERS } from '../shadow-atlas';
 import type { TemporalView as LegacyTemporalView } from '../temporal/temporal-view';
 import type { TemporalView } from '../temporal/view';
 import type { ViewLights } from '../world/render-lights';
-import { computeProjectionMatrix, computeViewMatrix } from './helpers';
+import { computeProjectionMatrix, computeViewMatrix, unwrapRhi } from './helpers';
 
-export const VIEW_UNIFORM_BYTES = 1392;
+export const VIEW_UNIFORM_BYTES = 1408;
 /** Four Point/Spot lanes each for depth, filtering, viewport and frozen origins. */
 export const SHADOW_PARAMS_BYTES = 16 * 16;
 export const POINTS_LINES_VIEW_BYTES = 176;
@@ -54,6 +56,7 @@ const TRANSLUCENT_FOG_COMPOSITIONS: readonly TranslucentFogComposition[] = [
   'premultiplied',
   'additive',
 ];
+const ATMOSPHERE_FAST_AP_FLAG = 1 << 4;
 /**
  * Display View copies whose `fogHeightOpacity.z` names one composition
  * (1 + its index). Blended draws bind the copy matching their blend state, so
@@ -86,11 +89,12 @@ export function translucentViewOffset(composition: TranslucentFogComposition): n
 /** One View-slot policy for ordinary geometry and prepared material features. */
 export function materialFogViewOffset(
   base: number,
-  vertexHeight: boolean,
+  /** The base slot fogs opaque surfaces inline, so opting out needs the identity copy. */
+  inlineFog: boolean,
   fog: boolean | undefined,
   composition: TranslucentFogComposition | undefined,
 ): number {
-  if (fog === false) return vertexHeight && base === 0 ? UNFOGGED_VIEW_UNIFORM_OFFSET : base;
+  if (fog === false) return inlineFog && base === 0 ? UNFOGGED_VIEW_UNIFORM_OFFSET : base;
   return composition === undefined ? base : translucentViewOffset(composition);
 }
 
@@ -113,22 +117,31 @@ export function pointShadowViewOffset(layer: number, face: number): number {
 }
 
 /** Project the accepted Directional quality union into the frozen View ABI. */
-function directionalShadowFilterCarrier(
+function writeDirectionalShadowFilterLanes(
+  payload: Float32Array,
   quality: DirectionalShadowQuality | undefined,
-): readonly [number, number, number] {
-  if (quality === undefined) return [0, 0, 0];
-  if (quality.kind === 'pcf-soft') return [DirectionalShadowFilterValue.pcfSoft, 0, 0];
-  if (quality.kind === 'pcf-vogel') return [DirectionalShadowFilterValue.pcfVogel, 0, 0];
-  if (quality.kind === 'pcss') {
-    return [
-      quality.preset === 'medium'
-        ? DirectionalShadowFilterValue.pcssMedium
-        : DirectionalShadowFilterValue.pcssHigh,
-      quality.angularRadiusRadians,
-      quality.maxPenumbraTexels,
-    ];
+): void {
+  switch (quality?.kind) {
+    case undefined:
+      break;
+    case 'pcf-soft':
+      payload[128] = DirectionalShadowFilterValue.pcfSoft;
+      break;
+    case 'pcf-vogel':
+      payload[128] = DirectionalShadowFilterValue.pcfVogel;
+      break;
+    case 'pcss':
+      payload[128] =
+        quality.preset === 'medium'
+          ? DirectionalShadowFilterValue.pcssMedium
+          : DirectionalShadowFilterValue.pcssHigh;
+      payload[129] = quality.angularRadiusRadians;
+      payload[130] = quality.maxPenumbraTexels;
+      break;
+    case 'pcf':
+      payload[128] = DirectionalShadowFilterValue[`pcf${quality.kernel}`];
+      break;
   }
-  return [DirectionalShadowFilterValue[`pcf${quality.kernel}`], 0, 0];
 }
 
 export function writePointsLinesViewUbo(
@@ -137,7 +150,7 @@ export function writePointsLinesViewUbo(
   camera: CameraSnapshot,
   width: number,
   height: number,
-  model?: ArrayLike<number>,
+  model?: ArrayLike<number> | ScenePose,
   style?: PointsLinesStyle,
   byteOffset = 0,
 ): void {
@@ -178,7 +191,7 @@ function writePointsLinesPayload(
   camera: CameraSnapshot,
   width: number,
   height: number,
-  model: ArrayLike<number> | undefined,
+  model: ArrayLike<number> | ScenePose | undefined,
   style: PointsLinesStyle | undefined,
   byteOffset: number,
   scratch: ReturnType<typeof createPointsLinesScratch>,
@@ -196,9 +209,7 @@ function writePointsLinesPayload(
     payload[26] = 1;
     payload[31] = 1;
   } else {
-    for (let index = 0; index < 16; index += 1) {
-      payload[16 + index] = model[index] ?? 0;
-    }
+    CapturedSceneTransform.writeStorage(payload, 16, model);
   }
   payload[32] = width;
   payload[33] = height;
@@ -221,13 +232,13 @@ function writePointsLinesPayload(
   } else {
     payload[36] = 1;
   }
-  const uploaded = queue.writeBuffer(buffer, byteOffset, payload);
-  if (!uploaded.ok) throw uploaded.error;
+  unwrapRhi(queue.writeBuffer(buffer, byteOffset, payload));
 }
 
 /** Cloud shadow plane the View tail carries at floats [240..255]. */
 interface ViewCloudShadowProjection {
   readonly beerMap?: boolean;
+  readonly ue5ReferenceFarDepthMeters?: number;
   readonly surfaceStrength?: number;
   readonly atmosphereStrength?: number;
   readonly origin: readonly [number, number, number];
@@ -262,19 +273,49 @@ class ViewUniformFamily {
 function createViewUboScratch() {
   const VIEW_PAYLOAD_FLOATS = VIEW_UNIFORM_BYTES / 4;
   const payload = new Float32Array(VIEW_PAYLOAD_FLOATS);
+  const auxiliary = new Float32Array(VIEW_PAYLOAD_FLOATS);
   return {
     payload,
-    mainProjection: mat4.view(payload),
+    mainViewProjection: mat4.view(payload),
+    mainInverseViewProjection: mat4.view(payload.subarray(44, 60)),
+    unjitteredViewProjection: mat4.view(payload.subarray(196, 212)),
     words: new Uint32Array(payload.buffer),
     projection: mat4.create(),
     view: mat4.create(),
-    inverse: mat4.create(),
-    auxiliary: new Float32Array(VIEW_PAYLOAD_FLOATS),
+    auxiliary,
+    auxiliaryInverseViewProjection: mat4.view(auxiliary.subarray(44, 60)),
     family: new ViewUniformFamily(),
   };
 }
 let viewUboScratch: ReturnType<typeof createViewUboScratch> | undefined;
 let writingViewUbo = false;
+
+/** A queued frame supplies its already-staged unjittered matrix. Raw captures
+ * derive it from their own camera. Both routes write into the fixed View ABI. */
+function writeViewProjectionLanes(
+  scratch: ReturnType<typeof createViewUboScratch>,
+  camera: CameraSnapshot,
+  jitter: readonly [number, number] | undefined,
+  preparedViewProjection: Mat4 | undefined,
+): void {
+  const { mainViewProjection, mainInverseViewProjection, unjitteredViewProjection } = scratch;
+  if (preparedViewProjection === undefined || jitter !== undefined) {
+    computeProjectionMatrix(camera, scratch.projection);
+    computeViewMatrix(camera, scratch.view);
+  }
+  if (preparedViewProjection === undefined) {
+    mat4.multiply(unjitteredViewProjection, scratch.projection, scratch.view);
+  } else {
+    unjitteredViewProjection.set(preparedViewProjection);
+  }
+  if (jitter === undefined) {
+    mainViewProjection.set(unjitteredViewProjection);
+  } else {
+    jitterCameraProjection(scratch.projection, scratch.projection, jitter);
+    mat4.multiply(mainViewProjection, scratch.projection, scratch.view);
+  }
+  mat4.invert(mainInverseViewProjection, mainViewProjection);
+}
 
 function writeViewAtmosphere(
   viewPayload: Float32Array,
@@ -283,10 +324,18 @@ function writeViewAtmosphere(
   near: number,
   sceneCapture: boolean,
   light: DirectionalLightSnapshot | undefined,
+  ue5Atmosphere: boolean,
 ): void {
   if (atmosphere !== undefined) {
-    writeAtmosphereUniform(viewPayload, 292, atmosphere, sceneCapture ? 64 : 0);
+    writeAtmosphereUniform(
+      viewPayload,
+      292,
+      atmosphere,
+      sceneCapture ? 64 : 0,
+      ue5Atmosphere ? near : undefined,
+    );
     if (
+      !ue5Atmosphere &&
       atmosphereProfile?.aerialPerspectiveQuality === 'fast' &&
       !sceneCapture &&
       !atmosphere.backgroundOnly
@@ -304,10 +353,10 @@ function writeViewAtmosphere(
       viewPayload[318] = (atmosphereProfile.aerialPerspectiveRangeM ?? 96_000) * 0.001;
       viewPayload[319] =
         (viewPayload[319] ?? 0) +
-        4 +
+        ATMOSPHERE_FAST_AP_FLAG +
         (atmosphereProfile.skyAtmosphereAffectsHeightFog === false ? 8 : 0);
     }
-    // The low bit selects aerial perspective; the second describes the captured sun lane.
+    // atmosphereControl.w uses bits 0..4 for AP, captured sun, UE5, fog influence, and fast AP.
     if (light !== undefined) {
       viewPayload[319] = (viewPayload[319] ?? 0) + 2;
       const ground = groundSolarTransmittance(atmosphere, light.direction, true);
@@ -354,7 +403,9 @@ function writeViewAtmosphere(
  *   [292..315] atmosphere medium, [316..319] atmosphereControl,
  *   [320..323] fogSky (skyOpacity, vertex route, camera height density, Deferred channel proof),
  *   [324..327] SSR work budgets, [328..343] subsurface profiles,
- *   [344..347] CPU ground solar RGB and surface lighting mode.
+ *   [344..347] CPU ground solar RGB and surface lighting mode,
+ *   [348..351] surfaceMipBias (automatic surface texture mip bias, hashed-alpha
+ *   frame rotation and temporal flag, display view only; planar-capture fog origin flag).
  *
  * @internal
  */
@@ -365,6 +416,27 @@ export function indirectSpecularMode(
   if (profile?.ibl !== false) return 0;
   const gi = profile.diffuseGi;
   return screenReflections || (gi?.gather !== 'baked' && gi?.reflections !== undefined) ? 1 : 3;
+}
+
+/** Copies the display view's last uploaded jittered `inverseViewProj`, `-lightDir` (to-light), and optional `viewProj`. */
+export function copyLastDisplayViewShadowBasis(
+  invViewProjOut: Float32Array,
+  toLightOut: [number, number, number],
+  viewProjOut?: Float32Array,
+): boolean {
+  const payload = viewUboScratch?.payload;
+  if (payload === undefined) return false;
+  invViewProjOut.set(payload.subarray(44, 60), 0);
+  if (viewProjOut !== undefined) viewProjOut.set(payload.subarray(0, 16), 0);
+  const lx = -(payload[16] ?? 0);
+  const ly = -(payload[17] ?? -1);
+  const lz = -(payload[18] ?? 0);
+  const len = Math.hypot(lx, ly, lz);
+  if (!(len > 1e-6)) return false;
+  toLightOut[0] = lx / len;
+  toLightOut[1] = ly / len;
+  toLightOut[2] = lz / len;
+  return true;
 }
 
 export function writeViewUbo(
@@ -396,6 +468,9 @@ export function writeViewUbo(
   forwardProjectedSun = false,
   inlineSsr = false,
   ssrPreviousColorValid = false,
+  ue5Atmosphere = false,
+  preparedViewProjection?: Mat4,
+  directOutput?: DirectOutputViewControl,
 ): void {
   // Borrow ordinary staging once; raw getter/queue callback reentry owns an
   // independent invocation and cannot overwrite the caller's pending upload.
@@ -411,25 +486,28 @@ export function writeViewUbo(
     const resolvedTemporal = typeof temporalOrOffset === 'number' ? undefined : temporalOrOffset;
     const viewPayload = scratch.payload;
     viewPayload.fill(0);
-    const ssrPhase =
-      isTemporalAntialias(camera.antialias) && !sceneCapture
-        ? ((resolvedTemporal?.temporalFrameIndex ?? 0) % 1024) + 1
-        : 0;
-    writeSsrQualityLanes(viewPayload, ssrQuality, ssrPhase, inlineSsr);
+    // A scene capture has no temporal filter to integrate stochastic samples.
+    const temporalFilter = isTemporalAntialias(camera.antialias) && !sceneCapture;
+    const ssrPhase = temporalFilter ? ((resolvedTemporal?.temporalFrameIndex ?? 0) % 1024) + 1 : 0;
+    writeSsrQualityLanes(
+      viewPayload,
+      ssrQuality,
+      ssrPhase,
+      inlineSsr,
+      camera.screenSpaceReflection,
+      ssrPreviousColorValid,
+    );
     // Packed 20-bit integer, exactly representable in a regular f32 lane.
     // The low 20 bits belong to Deferred channel projection. Keep the combined word exact in f32.
     viewPayload[323] = deferredChannelProjection | (indirectSpecular << 20);
     if (subsurfaceProfiles !== undefined) scratch.words.set(subsurfaceProfiles, 328);
-    const projMatrix = computeProjectionMatrix(camera, scratch.projection);
-    const viewMatrix = computeViewMatrix(camera, scratch.view);
-    // The payload owns its matrix storage. Publish unjittered temporal lanes
-    // before reusing the main matrix window for the jittered picture.
-    const mainProjection = scratch.mainProjection;
-    mat4.multiply(mainProjection, projMatrix, viewMatrix);
-    writeTemporalLanes(viewPayload, mainProjection, camera, resolvedTemporal);
+    const jitter = resolvedTemporal?.currentJitterUv;
+    writeViewProjectionLanes(scratch, camera, jitter, preparedViewProjection);
+    writeTemporalLanes(viewPayload, camera, resolvedTemporal);
+    writeSurfaceSampleLanes(viewPayload, resolvedTemporal, temporalFilter);
+    // A planar capture fogs from the mirror, its oblique near plane (fog.wgsl).
+    if (camera.planarReflection !== undefined) viewPayload[351] = 1;
     viewPayload[231] = Number(forwardProjectedSun);
-    jitterCameraProjection(projMatrix, projMatrix, resolvedTemporal?.currentJitterUv);
-    mat4.multiply(mainProjection, projMatrix, viewMatrix);
 
     if (camera.clipping !== undefined) writeClippingLanes(viewPayload, camera.clipping);
     writeFogAndClockLanes(viewPayload, fog, frameTimeSeconds);
@@ -440,16 +518,11 @@ export function writeViewUbo(
       camera.near,
       sceneCapture,
       lights.directional === undefined ? undefined : light,
+      ue5Atmosphere,
     );
-    writeCameraAndSunLanes(viewPayload, mainProjection, camera, light, viewport, scratch.words);
-    writeCascadeProjectionLanes(viewPayload, lights, mainProjection, scratch.inverse);
-    if (camera.screenSpaceReflection !== undefined)
-      writeScreenSpaceReflectionLanes(
-        viewPayload,
-        camera.screenSpaceReflection,
-        inlineSsr,
-        ssrPreviousColorValid,
-      );
+    writeCameraAndSunLanes(viewPayload, camera, light, viewport, scratch.words);
+    writeCascadeProjectionLanes(viewPayload, lights);
+    writeDirectOutputLanes(viewPayload, directOutput, sceneCapture, byteOffset);
     if (cloudShadowProjection !== undefined)
       writeCloudShadowLanes(viewPayload, cloudShadowProjection);
     writeDirectionalShadowLanes(viewPayload, lights, light);
@@ -463,15 +536,14 @@ export function writeViewUbo(
       viewPayload[317] = 0;
     }
     writeForwardHeightFogLanes(viewPayload, camera, fog, atmosphere, sceneCapture, byteOffset);
-    const viewUploadResult = queue.writeBuffer(viewUniformBuffer, byteOffset, viewPayload);
-    if (!viewUploadResult.ok) throw viewUploadResult.error;
+    unwrapRhi(queue.writeBuffer(viewUniformBuffer, byteOffset, viewPayload));
 
     // Auxiliary captures must not overwrite the display shadow view slots.
     if (byteOffset !== 0) return;
-    uploadFogViews(queue, viewUniformBuffer, viewPayload, scratch.family);
+    uploadFogViews(queue, viewUniformBuffer, viewPayload, scratch.family, sceneCapture);
     uploadPointShadowFaceViews(queue, viewUniformBuffer, viewPayload, lights, scratch.family);
     if (resolvedTemporal !== undefined)
-      uploadPostProcessView(queue, viewUniformBuffer, scratch, viewport);
+      uploadPostProcessView(queue, viewUniformBuffer, scratch, viewport, jitter !== undefined);
   } finally {
     writingViewUbo = previousWriting;
   }
@@ -483,16 +555,30 @@ function uploadPostProcessView(
   buffer: Buffer,
   scratch: ReturnType<typeof createViewUboScratch>,
   viewport: { readonly outputWidth?: number; readonly outputHeight?: number } | undefined,
+  jittered: boolean,
 ): void {
-  const { payload, auxiliary, inverse } = scratch;
+  const { payload, auxiliary, unjitteredViewProjection, auxiliaryInverseViewProjection } = scratch;
   auxiliary.set(payload);
-  auxiliary.set(payload.subarray(196, 212), 0);
+  if (jittered) {
+    auxiliary.set(unjitteredViewProjection, 0);
+    mat4.invert(auxiliaryInverseViewProjection, unjitteredViewProjection);
+  }
   if (viewport?.outputWidth !== undefined) auxiliary[23] = viewport.outputWidth;
   if (viewport?.outputHeight !== undefined) auxiliary[27] = viewport.outputHeight;
-  mat4.invert(inverse, mat4.view(auxiliary));
-  auxiliary.set(inverse, 44);
-  const uploaded = queue.writeBuffer(buffer, POST_PROCESS_VIEW_UNIFORM_OFFSET, auxiliary);
-  if (!uploaded.ok) throw uploaded.error;
+  unwrapRhi(queue.writeBuffer(buffer, POST_PROCESS_VIEW_UNIFORM_OFFSET, auxiliary));
+}
+
+function writeDirectOutputLanes(
+  viewPayload: Float32Array,
+  directOutput: DirectOutputViewControl | undefined,
+  sceneCapture: boolean,
+  byteOffset: number,
+): void {
+  if (directOutput === undefined || sceneCapture || byteOffset !== 0) return;
+  viewPayload[236] = directOutput.exposure;
+  viewPayload[237] = directOutput.whitePoint;
+  viewPayload[238] = 0;
+  viewPayload[239] = -packDirectOutputFlags(directOutput);
 }
 
 function writeForwardHeightFogLanes(
@@ -520,17 +606,28 @@ function writeForwardHeightFogLanes(
   }
 }
 
-/** Shared SSR ray budget and accepted temporal phase at [324..327]. */
+/** Shared SSR ray budget and accepted temporal phase at [324..327], plus camera SSR at [236..239]. */
 export function writeSsrQualityLanes(
   viewPayload: Float32Array,
   quality?: import('../quality').RenderQualityBudgets['ssr'],
   phase = 0,
-  forward = false,
+  inlineSsr = false,
+  ssr?: CameraSnapshot['screenSpaceReflection'],
+  previousColorValid = false,
 ): void {
   const tier = quality?.quality ?? 'high';
-  const multiRay = !forward && phase > 0 && tier === 'high';
+  const multiRay = !inlineSsr && phase > 0 && tier === 'high';
   const steps = tier === 'low' || multiRay ? 8 : 16;
-  viewPayload.set([quality?.resolutionScale ?? 1, steps, multiRay ? 4 : 1, phase], 324);
+  viewPayload[324] = quality?.resolutionScale ?? 1;
+  viewPayload[325] = steps;
+  viewPayload[326] = multiRay ? 4 : 1;
+  viewPayload[327] = phase;
+  if (ssr !== undefined) {
+    viewPayload[236] = ssr.maxDistance;
+    viewPayload[237] = ssr.thickness;
+    viewPayload[238] = ssr.maxRoughness;
+    viewPayload[239] = inlineSsr ? (previousColorValid ? 3 : 2) : previousColorValid ? 4 : 1;
+  }
 }
 
 /** clippingPlanes at [256..279] and clippingControl at [280..283]. */
@@ -587,11 +684,12 @@ function writeFogAndClockLanes(
   if (fog !== undefined && fogIsActive(fog)) {
     const linear = fog.mode === 'linear';
     const law = linear ? fog.far : fog.mode === 'exp2' ? -fog.density : fog.density;
-    viewPayload.set([fog.color[0], fog.color[1], fog.color[2], law], 284);
-    viewPayload.set(
-      [linear ? fog.near : fog.heightFalloff, linear ? -fog.maxOpacity : fog.maxOpacity, 0, 0],
-      288,
-    );
+    viewPayload[284] = fog.color[0];
+    viewPayload[285] = fog.color[1];
+    viewPayload[286] = fog.color[2];
+    viewPayload[287] = law;
+    viewPayload[288] = linear ? fog.near : fog.heightFalloff;
+    viewPayload[289] = linear ? -fog.maxOpacity : fog.maxOpacity;
     viewPayload[320] = fog.skyOpacity;
     viewPayload[321] = fog.sunScatter ?? 0;
   }
@@ -600,16 +698,14 @@ function writeFogAndClockLanes(
   viewPayload[291] = Number.isFinite(frameTime) ? frameTime : 0;
 }
 
-/** worldViewProj [0..15], sun direction/channels/color [16..22], camera and viewport [23..27]. */
+/** Sun direction/channels/color [16..22], camera and viewport [23..27]. */
 function writeCameraAndSunLanes(
   viewPayload: Float32Array,
-  mainProjection: ArrayLike<number>,
   camera: CameraSnapshot,
   light: DirectionalLightSnapshot,
   viewport: { readonly width: number; readonly height: number } | undefined,
   words: Uint32Array,
 ): void {
-  for (let i = 0; i < 16; i++) viewPayload[i] = mainProjection[i] ?? 0;
   viewPayload[16] = light.direction[0] ?? 0;
   viewPayload[17] = light.direction[1] ?? -1;
   viewPayload[18] = light.direction[2] ?? 0;
@@ -624,53 +720,59 @@ function writeCameraAndSunLanes(
   viewPayload[27] = viewport?.height ?? 1;
 }
 
-/** lightViewProj[0] at [28..43], inverseViewProj at [44..59], lightViewProj[1..3] at [60..107]. */
-function writeCascadeProjectionLanes(
-  viewPayload: Float32Array,
-  lights: ViewLights,
-  mainProjection: Mat4,
-  inverseViewProj: Mat4,
-): void {
-  // lightViewProj[0] at [28..43] (replaces lightSpaceMatrix).
-  if (
-    lights.cascades?.lightViewProj !== undefined &&
-    lights.cascades?.lightViewProj[0] !== undefined
-  ) {
-    for (let i = 0; i < 16; i++) viewPayload[28 + i] = lights.cascades?.lightViewProj[0][i] ?? 0;
-  }
-  // inverseViewProj at [44..59] — unchanged position.
-  // Host pre-computes mat4.invert so the skybox fragment shader avoids
-  // per-pixel matrix inversion (charter P4 consistent abstraction).
-  mat4.invert(inverseViewProj, mainProjection);
-  for (let i = 0; i < 16; i++) viewPayload[44 + i] = inverseViewProj[i] ?? 0;
-  if (lights.cascades?.lightViewProj === undefined) return;
-  for (let c = 1; c <= 3; c++) {
-    const base = 60 + (c - 1) * 16;
-    const lvp = lights.cascades?.lightViewProj[c];
+/** Cascades occupy [28..43] and [60..107], around the view inverse. */
+function writeCascadeProjectionLanes(viewPayload: Float32Array, lights: ViewLights): void {
+  const projections = lights.cascades?.lightViewProj;
+  if (projections === undefined) return;
+  for (let c = 0; c < 4; c++) {
+    const base = c === 0 ? 28 : 44 + c * 16;
+    const lvp = projections[c];
     if (lvp !== undefined) {
       for (let i = 0; i < 16; i++) viewPayload[base + i] = lvp[i] ?? 0;
     }
   }
 }
 
+/** Golden-ratio step: every window of consecutive frames stays well stratified. */
+const STOCHASTIC_COVERAGE_STEP = (Math.sqrt(5) - 1) / 2;
+
+/**
+ * Per-frame golden-ratio rotation of hashed alpha thresholds for a view whose
+ * temporal filter integrates them. The product is reduced in f64, so the f32
+ * lane keeps distinct per-frame values where an f32 product would not.
+ */
+function stochasticCoverageRotation(temporalFrameIndex: number): number {
+  const rotation = (Math.max(0, Math.trunc(temporalFrameIndex)) * STOCHASTIC_COVERAGE_STEP) % 1;
+  return Math.fround(rotation) < 1 ? rotation : 0;
+}
+
+/**
+ * Surface sampling lanes [348..350]: UE View.MaterialTextureMipBias (only the
+ * display view carries the temporal bias), then the hashed-alpha frame
+ * rotation and the flag selecting temporal hashing. A view without a temporal
+ * filter keeps the fixed object-space hash: both temporal lanes stay zero.
+ */
+function writeSurfaceSampleLanes(
+  viewPayload: Float32Array,
+  resolvedTemporal: TemporalView | LegacyTemporalView | undefined,
+  temporalFilter: boolean,
+): void {
+  if (resolvedTemporal !== undefined && 'materialTextureMipBias' in resolvedTemporal) {
+    viewPayload[348] = resolvedTemporal.materialTextureMipBias;
+  }
+  if (temporalFilter && resolvedTemporal !== undefined) {
+    viewPayload[349] = stochasticCoverageRotation(resolvedTemporal.temporalFrameIndex);
+    viewPayload[350] = 1;
+  }
+}
 /** Temporal ABI tail [196..235]: unjittered projections, camera range and previous position. */
 function writeTemporalLanes(
   viewPayload: Float32Array,
-  unjitteredViewProjection: ArrayLike<number>,
   camera: CameraSnapshot,
   resolvedTemporal: TemporalView | LegacyTemporalView | undefined,
 ): void {
-  // Current and last-successful unjittered projections stay separate from
-  // the jittered main projection and never advance on a failed submission.
-  // The fixed 240-float payload already reserves these 36 slots at byte
-  // offsets 784..920.
   const previous = resolvedTemporal?.previousUnjitteredViewProjection;
-  for (let i = 0; i < 16; i += 1) {
-    viewPayload[196 + i] = unjitteredViewProjection[i] ?? 0;
-    // No previous successful frame exists on first frame/reset. Keep this
-    // lane zeroed instead of copying current state into a history slot.
-    viewPayload[212 + i] = previous?.[i] ?? 0;
-  }
+  for (let i = 0; i < 16; i += 1) viewPayload[212 + i] = previous?.[i] ?? 0;
   viewPayload[228] = camera.near;
   viewPayload[229] = camera.far;
   viewPayload[230] = camera.projection === 'orthographic' ? 1 : 0;
@@ -686,23 +788,6 @@ function writeTemporalLanes(
   }
 }
 
-/**
- * SSR uses the fixed View tail [236..239] as its single per-camera parameter
- * carrier. Admission has already validated these values; the enabled lane
- * remains zero when the component is absent so disabled frames carry no demand.
- */
-function writeScreenSpaceReflectionLanes(
-  viewPayload: Float32Array,
-  ssr: NonNullable<CameraSnapshot['screenSpaceReflection']>,
-  inlineSsr: boolean,
-  previousColorValid: boolean,
-): void {
-  viewPayload[236] = ssr.maxDistance;
-  viewPayload[237] = ssr.thickness;
-  viewPayload[238] = ssr.maxRoughness;
-  viewPayload[239] = inlineSsr ? (previousColorValid ? 3 : 2) : previousColorValid ? 4 : 1;
-}
-
 /** Cloud shadow projection at [240..255]. */
 function writeCloudShadowLanes(
   viewPayload: Float32Array,
@@ -711,7 +796,7 @@ function writeCloudShadowLanes(
   viewPayload[240] = projection.origin[0] ?? 0;
   viewPayload[241] = projection.origin[1] ?? 0;
   viewPayload[242] = projection.origin[2] ?? 0;
-  viewPayload[243] = projection.baseHeight ?? 0;
+  viewPayload[243] = projection.ue5ReferenceFarDepthMeters ?? projection.baseHeight ?? 0;
   viewPayload[244] = projection.right[0] ?? 0;
   viewPayload[245] = projection.right[1] ?? 0;
   viewPayload[246] = projection.right[2] ?? 0;
@@ -728,7 +813,8 @@ function writeCloudShadowLanes(
       ? 0
       : 1;
   viewPayload[254] = projection.lowSun ? 1 : 0;
-  viewPayload[255] = projection.beerMap ? 1 : 0;
+  viewPayload[255] =
+    projection.ue5ReferenceFarDepthMeters !== undefined ? 2 : Number(!!projection.beerMap);
 }
 
 /** splitPlanes [108..123], cascade count/blend [124..125], bias [126..127], filter [128..131]. */
@@ -759,10 +845,7 @@ function writeDirectionalShadowLanes(
   // enter this Directional View projection.
   viewPayload[126] = lights.depthBias ?? (DirectionalLight.fields.depthBias.default as number);
   viewPayload[127] = lights.normalBias ?? (DirectionalLight.fields.normalBias.default as number);
-  const filterCarrier = directionalShadowFilterCarrier(lights.cascades?.directionalShadowQuality);
-  viewPayload[128] = filterCarrier[0] ?? 0;
-  viewPayload[129] = filterCarrier[1] ?? 0;
-  viewPayload[130] = filterCarrier[2] ?? 0;
+  writeDirectionalShadowFilterLanes(viewPayload, lights.cascades?.directionalShadowQuality);
   viewPayload[131] = light.contactShadowLength;
 }
 
@@ -803,14 +886,19 @@ function writeSpotProjectionLanes(
   }
 }
 
-/** One display View copy per translucent fog composition, tagged in lane 290. */
+/**
+ * One View copy per translucent fog composition, tagged in lane 290. A view
+ * whose base slot fogs opaque surfaces inline (Forward height fog, or a raw
+ * scene capture) also keeps the identity-medium copy for `fog: false` draws.
+ */
 function uploadFogViews(
   queue: RhiQueue,
   buffer: Buffer,
   view: Float32Array,
   family: ViewUniformFamily,
+  sceneCapture: boolean,
 ): void {
-  const disabled = view[321] === 1;
+  const disabled = sceneCapture || view[321] === 1;
   const span = disabled ? family.fogWithDisabled : family.fog;
   for (let index = 0; index < TRANSLUCENT_FOG_COMPOSITIONS.length; index++) {
     const offset = family.writeSlot(index, view);
@@ -822,8 +910,7 @@ function uploadFogViews(
     span[offset + 290] = 0;
     span[offset + 321] = 0;
   }
-  const uploaded = queue.writeBuffer(buffer, translucentViewOffset('straight'), span);
-  if (!uploaded.ok) throw uploaded.error;
+  unwrapRhi(queue.writeBuffer(buffer, translucentViewOffset('straight'), span));
 }
 
 /** One display View copy per point-shadow atlas face, with that face matrix in lane 28. */
@@ -838,17 +925,22 @@ function uploadPointShadowFaceViews(
     if (snapshot.shadowAtlasLayer < 0 || snapshot.shadowAtlasLayer >= SHADOW_ATLAS_DEFAULT_LAYERS)
       continue;
     for (let face = 0; face < 6; face += 1) {
-      const offset = family.writeSlot(face, viewPayload) + 28;
+      const slot = family.writeSlot(face, viewPayload);
+      // UE shadow depth views use no direct display encoding, material texture bias or temporal sample.
+      family.faces.fill(0, slot + 236, slot + 240);
+      family.faces.fill(0, slot + 348, slot + 352);
+      const offset = slot + 28;
       const matrices = snapshot.shadowMatrices;
       const base = face * 16;
       const count = Math.min(16, matrices.length - base);
       for (let i = 0; i < count; i++) family.faces[offset + i] = matrices[base + i] as number;
     }
-    const uploaded = queue.writeBuffer(
-      viewUniformBuffer,
-      pointShadowViewOffset(snapshot.shadowAtlasLayer, 0),
-      family.faces,
+    unwrapRhi(
+      queue.writeBuffer(
+        viewUniformBuffer,
+        pointShadowViewOffset(snapshot.shadowAtlasLayer, 0),
+        family.faces,
+      ),
     );
-    if (!uploaded.ok) throw uploaded.error;
   }
 }

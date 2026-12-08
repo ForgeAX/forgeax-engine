@@ -4,6 +4,8 @@ import { assert, describe, expect, it } from 'vitest';
 import {
   createRenderFeatureGraphTextureTargets,
   graphTextureTargetResolver,
+  scopedGraphTextureTarget,
+  viewGraphTextureAliases,
 } from '../graph-texture-targets';
 import {
   canonicalSharedGraphTextures,
@@ -48,10 +50,25 @@ describe('recording-owned shared texture imports', () => {
       sampleCount: 1 as const,
     };
     const resolve = graphTextureTargetResolver(state, () => undefined);
+    expect(scopedGraphTextureTarget(state, 'info', 'camera:265')?.[1]).toBe(resolved);
+    expect(viewGraphTextureAliases(state, 'camera:265', 'info').captureTarget).toBe(view);
     expect(resolve(reference)).toBe(resolved);
     expect(resolve({ ...reference, viewIdentity: 'camera:other' })).toBeUndefined();
     const other = builder.createTexture('other', descriptor).unwrap();
     state.targets.set(alias(), { ...resolved, texture: other, view: builder.view(other).unwrap() });
+    expect(scopedGraphTextureTarget(state, 'info', 'camera:265')).toBeUndefined();
+    const distinct = {
+      ...resolved,
+      label: 'other',
+      texture: other,
+      view: builder.view(other).unwrap(),
+    };
+    state.targets.set(alias(), { ...distinct, scope: 'view:elsewhere' });
+    expect(viewGraphTextureAliases(state, 'camera:265', 'info').captureTarget).toBeDefined();
+    state.targets.set(alias(), distinct);
+    const { aliases, captureTarget } = viewGraphTextureAliases(state, 'camera:265', 'info');
+    expect(captureTarget).toBeUndefined();
+    expect(aliases.get('info')).toBe('other');
     expect(resolve(reference)).toBeUndefined();
   });
   it('resolves each recording physical allocation and rejects missing or incompatible exports', async () => {

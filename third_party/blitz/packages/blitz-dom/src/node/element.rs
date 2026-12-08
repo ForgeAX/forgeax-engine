@@ -127,6 +127,7 @@ pub struct ElementData {
 #[derive(Debug, Clone)]
 pub struct LayoutData {
     pub cache: Cache,
+    pub(crate) retained_layout_invalidated: bool,
     pub unrounded_layout: Layout,
     pub final_layout: Layout,
     pub scroll_offset: crate::Point<f64>,
@@ -141,6 +142,7 @@ impl LayoutData {
     pub const fn new() -> Self {
         Self {
             cache: Cache::new(),
+            retained_layout_invalidated: false,
             unrounded_layout: Layout::new(),
             final_layout: Layout::new(),
             scroll_offset: crate::Point::ZERO,
@@ -957,6 +959,7 @@ impl ImageResourceData {
 #[derive(Debug, Clone)]
 pub struct CanvasData {
     pub custom_paint_source_id: u64,
+    pub texture_size: Option<[u32; 2]>,
 }
 
 impl std::fmt::Debug for SpecialElementData {

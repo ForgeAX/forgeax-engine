@@ -7,19 +7,21 @@ import {
   type RenderGraphPassInstrumentation,
 } from '@forgeax/engine-render-graph';
 import type { RhiRenderPassEncoder, TextureView } from '@forgeax/engine-rhi';
-import { planarReflectionLevels } from '../capture/planar-target';
+import { captureFaceMipConfig, planarReflectionLevels } from '../capture/planar-target';
 import { encodeStandardClusterMembership } from '../pipeline/standard-lighting/graph';
 import type { StandardTopologyInputValue } from '../pipeline/standard-lighting/topology';
 import { recordProbeBackground } from '../reflection/background';
 import type { CameraSnapshot } from '../render-contract';
 import type { RenderPipelineFrame, RenderPipelineTopology } from '../render-pipeline';
+import { encodeTargetDepthResolve } from '../targets/depth-resolve';
 import { type RenderTargetPhysical, renderTargetMipPhysical } from '../targets/physical';
 import type { SharedShadowSource, TypedShadowTargets } from '../typed-shadow-passes';
 import type { ReflectionProbeGraphWork } from './frame-graph-history';
+import { encodeProbeFaceDraws } from './frame-graph-history';
 import type { ViewBindGroupTargets } from './frame-lighting';
 import type { RenderFrameState } from './frame-snapshot';
-import { encodeProbeFaceDraws } from './reflection-probe-face';
-import type { _InternalRenderPipelineContext } from './render-context';
+import { unwrapRhi } from './helpers';
+import type { _InternalRenderPipelineContext, RenderSystemInternals } from './render-context';
 import {
   type CaptureScenePasses,
   type ScenePassRequest,
@@ -213,6 +215,19 @@ export class NativeTargetCapture extends NativeCaptureRecording {
       index++,
       instrumentation,
     );
+    const next = this.encodeMipChain(frame, index, instrumentation);
+    if (this.resolvesDepth()) this.encodeDepthResolve(frame, next, instrumentation);
+  }
+
+  /** Filter each written level into the next one; returns the next pass index. */
+  private encodeMipChain(
+    frame: _InternalRenderPipelineContext,
+    first: number,
+    instrumentation: Instrumentation,
+  ): number {
+    const face = this.face;
+    const target = this.target;
+    let index = first;
     for (let mip = 1; mip < this.levels; mip++) {
       const source = face.physical.mipViews[mip - 1];
       const destination = face.physical.mipViews[mip];
@@ -237,19 +252,59 @@ export class NativeTargetCapture extends NativeCaptureRecording {
             ],
           },
           encode: (pass) => {
-            const encoded = encodeMipmapLevel(
-              target.device,
-              pass,
-              source,
-              target.descriptor.format,
-            );
-            if (!encoded.ok) throw encoded.error;
+            unwrapRhi(encodeMipmapLevel(target.device, pass, source, target.descriptor.format));
           },
         },
         index++,
         instrumentation,
       );
     }
+    return index;
+  }
+
+  /** Resolve the written multisampled depth into the single-sample depth a receiver samples. */
+  private encodeDepthResolve(
+    frame: _InternalRenderPipelineContext,
+    index: number,
+    instrumentation: Instrumentation,
+  ): void {
+    const face = this.face;
+    const resolve = face.physical.depthResolve;
+    if (resolve === undefined) throw new Error('missing resolved depth');
+    const name = `${captureLabel(face)}-depth-resolve`;
+    encodeNativeRenderPass(
+      frame,
+      {
+        kind: 'raster',
+        name,
+        descriptor: {
+          label: name,
+          colorAttachments: [],
+          depthStencilAttachment: {
+            view: resolve.attachment,
+            depthClearValue: 0,
+            depthLoadOp: 'clear',
+            depthStoreOp: 'store',
+          },
+        },
+        encode: (pass) =>
+          encodeTargetDepthResolve(pass, frame.runtime as RenderSystemInternals, face.physical),
+      },
+      index,
+      instrumentation,
+    );
+  }
+
+  /** A multisampled target whose depth a receiver samples resolves it after its level-0 write. */
+  private resolvesDepth(): boolean {
+    return this.face.physical.depthResolve !== undefined && (this.face.mipLevel ?? 0) === 0;
+  }
+
+  override declarations() {
+    const passes = super.declarations();
+    return this.resolvesDepth()
+      ? [...passes, { name: `${captureLabel(this.face)}-depth-resolve`, kind: 'raster' as const }]
+      : passes;
   }
 }
 
@@ -269,17 +324,16 @@ export function nativeTargetCapture(
     (shadow.directional !== 'disabled' || shadow.pointCount > 0 || shadow.spotCount > 0)
   )
     return undefined;
-  const target = renderTargetMipPhysical(face.physical, face.mipLevel ?? 0);
-  if (!target.ok) throw target.error;
+  const target = unwrapRhi(renderTargetMipPhysical(face.physical, face.mipLevel ?? 0));
   const levels = planarReflectionLevels(
     face.physical.device,
-    face.faceCamera.planarReflection,
-    target.value.descriptor,
+    captureFaceMipConfig(face),
+    target.descriptor,
   );
   if (levels > 1 && face.physical.device.caps.backendKind === 'wgpu-webgl2') return undefined;
   return new NativeTargetCapture(
     face,
-    target.value,
+    target,
     levels,
     clusterGrid(lighting),
     shadow,

@@ -4,9 +4,17 @@ import { Instances } from '@forgeax/engine-render';
 import type { AssetHandle, MeshAsset } from '@forgeax/engine-types';
 import { isTriangleTopology, ok } from '@forgeax/engine-types';
 import { currentMeshPositions, type PoseUnavailableReason } from './current-positions';
-import { transformMeshVertex, visitSubmeshTriangles } from './mesh-triangles';
-import { computeScreenRay, meshBoundsEntry, rayHitsMeshBounds, type ScreenRay } from './pick-core';
-import { meshQueryEntities, queryMesh, queryMeshMatrix } from './query-mesh';
+import {
+  computeScreenRay,
+  meshBoundsEntry,
+  meshQueryEntities,
+  queryMesh,
+  queryMeshMatrix,
+  rayHitsMeshBounds,
+  type ScreenRay,
+  transformMeshVertex,
+  visitSubmeshTriangles,
+} from './pick-core';
 
 // pick-triangle.ts — precise screen ray / triangle query.
 //
@@ -50,61 +58,61 @@ export type TrianglePickResult =
 
 type MeshInstances = readonly [transforms: Float32Array | undefined, count: number];
 
-function pointOnRay(screenRay: ray.Ray, point: Vec3Like): number {
-  const dx = (point[0] as number) - (screenRay[0] as number);
-  const dy = (point[1] as number) - (screenRay[1] as number);
-  const dz = (point[2] as number) - (screenRay[2] as number);
-  return (
-    dx * (screenRay[3] as number) + dy * (screenRay[4] as number) + dz * (screenRay[5] as number)
-  );
-}
+const _triA = vec3.create();
+const _triB = vec3.create();
+const _triC = vec3.create();
+const _triPoint = vec3.create();
+const _drawMat = mat4.create();
+const _idMat = mat4.identity(mat4.create());
+
+const pointOnRay = (r: ray.Ray, p: Vec3Like): number =>
+  ((p[0] as number) - (r[0] as number)) * (r[3] as number) +
+  ((p[1] as number) - (r[1] as number)) * (r[4] as number) +
+  ((p[2] as number) - (r[2] as number)) * (r[5] as number);
 
 function queryInstances(world: World, entity: EntityHandle): MeshInstances | undefined {
   const result = world.get(entity, Instances);
   if (!result.ok) return [undefined, 1];
-  const transforms = result.value.transforms;
-  if (transforms.length % 16 !== 0 || !transforms.every(Number.isFinite)) return undefined;
-  return [transforms, transforms.length / 16];
+  const { transforms } = result.value;
+  return transforms.length % 16 === 0 && transforms.every(Number.isFinite)
+    ? [transforms, transforms.length / 16]
+    : undefined;
 }
 
-function drawWorldMatrix(
+const drawWorldMatrix = (
   entityWorldMatrix: mat4.Mat4Like,
   transforms: Float32Array | undefined,
   instanceIndex: number,
   worldSpace = false,
-): mat4.Mat4Like {
-  if (worldSpace) return mat4.identity(mat4.create());
-  if (transforms === undefined) return entityWorldMatrix;
-  return mat4.multiply(
-    mat4.create(),
-    entityWorldMatrix,
-    transforms.subarray(instanceIndex * 16, instanceIndex * 16 + 16),
-  );
-}
+): mat4.Mat4Like =>
+  worldSpace
+    ? _idMat
+    : transforms === undefined
+      ? entityWorldMatrix
+      : mat4.multiply(
+          _drawMat,
+          entityWorldMatrix,
+          transforms.subarray(instanceIndex * 16, instanceIndex * 16 + 16),
+        );
 
 function cpuUnavailableBoundsEntry(
   origin: ray.Ray,
   bounds: MeshAsset['aabb'],
   entityWorldMatrix: mat4.Mat4Like,
-  instances: MeshInstances,
+  [transforms, count]: MeshInstances,
 ): number {
-  const [transforms, count] = instances;
   let first = Number.POSITIVE_INFINITY;
-  for (let instanceIndex = 0; instanceIndex < count; instanceIndex += 1) {
-    const drawWorld = drawWorldMatrix(entityWorldMatrix, transforms, instanceIndex);
-    const distance = meshBoundsEntry(origin, bounds, drawWorld);
+  for (let i = 0; i < count; i++) {
+    const distance = meshBoundsEntry(
+      origin,
+      bounds,
+      drawWorldMatrix(entityWorldMatrix, transforms, i),
+    );
     if (distance !== undefined) first = Math.min(first, distance);
   }
   return first;
 }
 
-/**
- * Return the nearest exact triangle hit for a viewport ray.
- *
- * Current Skin joints are sampled after transform propagation; posed world
- * bounds replace rest bounds. Missing or invalid pose data is unavailable,
- * never a fabricated rest-pose hit or a miss based on stale bounds.
- */
 export function pickTriangle(
   world: World,
   cameraEntity: EntityHandle,
@@ -121,9 +129,9 @@ export function pickTriangle(
     viewportWidth,
     viewportHeight,
   );
-  if (screen === undefined) return { status: 'miss', precision: 'triangle' };
-
-  return pickTriangleWithScreenRay(world, screen);
+  return screen === undefined
+    ? { status: 'miss', precision: 'triangle' }
+    : pickTriangleWithScreenRay(world, screen);
 }
 
 /** Query exact triangles against a ray derived from the accepted display frame. */
@@ -188,29 +196,21 @@ export function pickTriangleWithScreenRay(world: World, screen: ScreenRay): Tria
         worldSpace,
       );
       if (!rayHitsMeshBounds(origin, bounds, drawWorld)) continue;
-
-      const worldA = vec3.create();
-      const worldB = vec3.create();
-      const worldC = vec3.create();
-      const worldPoint = vec3.create();
       let triangleIndex = 0;
       let submeshIndex = 0;
-      const indices = mesh.indices;
       const maxVertex = count - 1;
       const test = (i0: number, i1: number, i2: number, index: number): void => {
         if (i0 < 0 || i1 < 0 || i2 < 0 || i0 > maxVertex || i1 > maxVertex || i2 > maxVertex)
           return;
-        transformMeshVertex(worldA, positions, i0, drawWorld, offset, stride);
-        transformMeshVertex(worldB, positions, i1, drawWorld, offset, stride);
-        transformMeshVertex(worldC, positions, i2, drawWorld, offset, stride);
-        const hit = ray.rayTriangleIntersects(origin, worldA, worldB, worldC);
+        transformMeshVertex(_triA, positions, i0, drawWorld, offset, stride);
+        transformMeshVertex(_triB, positions, i1, drawWorld, offset, stride);
+        transformMeshVertex(_triC, positions, i2, drawWorld, offset, stride);
+        const hit = ray.rayTriangleIntersects(origin, _triA, _triB, _triC);
         if (!hit.hit) return;
-        // The local ray origin is stored in the first three slots; construct the
-        // point explicitly to avoid relying on a mutable Ray alias.
-        worldPoint[0] = (origin[0] as number) + (origin[3] as number) * hit.t;
-        worldPoint[1] = (origin[1] as number) + (origin[4] as number) * hit.t;
-        worldPoint[2] = (origin[2] as number) + (origin[5] as number) * hit.t;
-        const distance = pointOnRay(origin, worldPoint);
+        _triPoint[0] = (origin[0] as number) + (origin[3] as number) * hit.t;
+        _triPoint[1] = (origin[1] as number) + (origin[4] as number) * hit.t;
+        _triPoint[2] = (origin[2] as number) + (origin[5] as number) * hit.t;
+        const distance = pointOnRay(origin, _triPoint);
         if (
           !Number.isFinite(distance) ||
           distance < 0 ||
@@ -222,18 +222,17 @@ export function pickTriangleWithScreenRay(world: World, screen: ScreenRay): Tria
           ...(assetHandle === undefined ? {} : { assetHandle }),
           triangleIndex: index,
           submeshIndex,
-          point: [worldPoint[0], worldPoint[1], worldPoint[2]] as unknown as Vec3Like,
+          point: [_triPoint[0], _triPoint[1], _triPoint[2]] as unknown as Vec3Like,
           distance,
           barycentric: [1 - hit.u - hit.v, hit.u, hit.v],
           ...(instanceTransforms === undefined ? {} : { instanceIndex }),
           precision: 'triangle',
         };
       };
-
       for (const [index, submesh] of mesh.submeshes.entries()) {
         if (!isTriangleTopology(submesh.topology)) continue;
         submeshIndex = index;
-        triangleIndex = visitSubmeshTriangles(submesh, indices, triangleIndex, test);
+        triangleIndex = visitSubmeshTriangles(submesh, mesh.indices, triangleIndex, test);
       }
     }
   }

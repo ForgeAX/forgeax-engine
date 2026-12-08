@@ -42,6 +42,53 @@ export class RecorderBootstrap {
     }
   }
 
+  /** Emits the reachable recipes in stable dependency order, or the first missing handle. */
+  framePrefix(events: readonly RhiCallEvent[]): RhiCallEvent[] | HandleId {
+    const declared = new Set<HandleId>();
+    const reachable = new Set<HandleId>();
+    for (const event of events) {
+      for (const id of createdHandles(event)) declared.add(id);
+      for (const id of handleAccess(event).read) reachable.add(id);
+    }
+    for (const id of declared) reachable.delete(id);
+
+    const remaining = new Map<HandleId, number>();
+    const dependents = new Map<HandleId, HandleId[]>();
+    const ready: HandleId[] = [];
+    // Set iteration visits newly discovered recipes in their original discovery order.
+    for (const id of reachable) {
+      const recipe = this.#handles.get(id);
+      if (recipe?.event === undefined && !declared.has(id)) return id;
+      const dependencies = recipe?.dependencies;
+      if (dependencies === undefined || dependencies.length === 0) {
+        ready.push(id);
+        continue;
+      }
+      remaining.set(id, dependencies.length);
+      for (const dependency of dependencies) {
+        reachable.add(dependency);
+        const readers = dependents.get(dependency);
+        if (readers === undefined) dependents.set(dependency, [id]);
+        else readers.push(id);
+      }
+    }
+
+    const prefix: RhiCallEvent[] = [];
+    for (const id of ready) {
+      const event = this.get(id);
+      if (event !== undefined && !('handleId' in event && declared.has(event.handleId)))
+        prefix.push(event);
+      const readers = dependents.get(id);
+      if (readers === undefined) continue;
+      for (const reader of readers) {
+        const count = (remaining.get(reader) ?? 1) - 1;
+        if (count === 0) ready.push(reader);
+        remaining.set(reader, count);
+      }
+    }
+    return prefix;
+  }
+
   set(handleId: HandleId, event: RhiCallEvent): void {
     const entry = this.#entry(handleId);
     const previous = entry.dependencies;

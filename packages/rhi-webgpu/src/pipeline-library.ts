@@ -31,13 +31,48 @@ import {
   ShaderSource,
   sha256,
   shaderSourceForDescriptor,
+  textureFormatBlock,
 } from '@forgeax/engine-types';
 import { translateErrorEventToRhiError } from './internal/error-translation';
-import { type CompilationRecord, PipelineCompilationRecords } from './pipeline-compilation-records';
-import { compatiblePipelineRenderTargets } from './pipeline-library-render-targets';
-import { PipelineResourceIndex, pipelineResource } from './pipeline-resource-index';
+
+const EXPANDED_TARGET_FORMATS = new Set<GPUTextureFormat>([
+  'rgba8unorm',
+  'rgba8unorm-srgb',
+  'rgba8snorm',
+  'bgra8unorm',
+  'bgra8unorm-srgb',
+  'rgb10a2uint',
+  'rgb10a2unorm',
+  'rg11b10ufloat',
+]);
+
+function compatiblePipelineRenderTargets(
+  recipe: PipelineLibraryRender,
+  limits: Pick<GPUSupportedLimits, 'maxColorAttachments' | 'maxColorAttachmentBytesPerSample'>,
+): boolean {
+  const targets = recipe.fragment?.targets ?? [];
+  if (targets.length > (limits.maxColorAttachments ?? 8)) return false;
+  let bytes = 0;
+  for (const target of targets) {
+    if (target === null) continue;
+    const block = textureFormatBlock(target.format);
+    const componentBits = /^(?:r|rg|rgba)(8|16|32)/.exec(target.format)?.[1];
+    const alignment = target.format.startsWith('bgra8')
+      ? 1
+      : target.format.startsWith('rgb10a2') || target.format === 'rg11b10ufloat'
+        ? 4
+        : Number(componentBits ?? 0) / 8;
+    if (block.blockWidth !== 1 || block.blockHeight !== 1 || alignment === 0) return true;
+    const cost = EXPANDED_TARGET_FORMATS.has(target.format) ? 8 : block.bytesPerBlock;
+    bytes = Math.ceil(bytes / alignment) * alignment + cost;
+  }
+  return bytes <= (limits.maxColorAttachmentBytesPerSample ?? 32);
+}
 
 type Recipe = PipelineLibraryRender | PipelineLibraryCompute;
+type PendingPipelineInspection = NonNullable<
+  PipelineLibraryInspection['pending']
+>['pipelines'][number];
 interface ShaderRecord {
   descriptor: GPUShaderModuleDescriptor;
   source: ShaderSource;
@@ -47,6 +82,8 @@ interface ShaderRecord {
 }
 /** Shader index group: candidates for cross-domain text equality share a length. */
 const shaderTextGroup = (source: ShaderSource): string => `text:${source.length}`;
+type RenderStages = Parameters<NonNullable<PipelineLibrary['selectRender']>>[1];
+type ComputeStages = Parameters<NonNullable<PipelineLibrary['selectCompute']>>[1];
 type NativePipeline = GPURenderPipeline | GPUComputePipeline;
 interface Program {
   readonly dependencies: readonly object[];
@@ -148,11 +185,10 @@ function interleaveManifestOrder<T>(render: readonly T[], compute: readonly T[])
 function failure(cause: unknown): RhiError {
   return cause instanceof RhiError
     ? cause
-    : new RhiError({
-        code: 'rhi-descriptor-invalid',
-        expected: 'a complete current WebGPU pipeline library',
-        hint: cause instanceof Error ? cause.message : String(cause),
-      });
+    : RhiError.invalidDescriptor(
+        'a complete current WebGPU pipeline library',
+        cause instanceof Error ? cause.message : String(cause),
+      );
 }
 
 let realmPipelineCreations = 0;
@@ -464,7 +500,10 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
       return undefined;
     }
     const state = pipelineDescriptorState(kind, recipe as unknown as Record<string, unknown>);
-    const stages = this.stageKey(state.kind, layout as number | 'auto', recipe);
+    const stages =
+      'vertex' in recipe
+        ? this.stageKey('render', recipe.layout, recipe.vertex.module, recipe.fragment?.module)
+        : this.stageKey('compute', recipe.layout, undefined, undefined, recipe.compute.module);
     const key = `${stages}:${state.key}`;
     let program = this.programs.find(key);
     if (program === undefined) {
@@ -482,56 +521,34 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
     return program;
   }
   findRenderState(
-    dependencies: {
-      layout: PipelineLayout | 'auto';
-      vertex: ShaderModule;
-      fragment?: ShaderModule;
-    },
+    dependencies: RenderStages,
     matches: (state: PipelineRecipeState) => boolean,
   ): PipelineRecipeState | undefined {
     this.active();
     const layout =
       dependencies.layout === 'auto' ? 'auto' : this.layoutIds.get(dependencies.layout);
     const vertex = this.shaderIds.get(dependencies.vertex);
-    const fragment =
-      dependencies.fragment === undefined ? undefined : this.shaderIds.get(dependencies.fragment);
-    if (
-      layout === undefined ||
-      vertex === undefined ||
-      (dependencies.fragment !== undefined && fragment === undefined)
-    )
-      return undefined;
+    const fragment = this.stageId(dependencies.fragment);
+    if (layout === undefined || vertex === undefined || fragment === -1) return undefined;
     // Stage dependencies form the program key prefix: visit only that group.
-    const group = this.stageKey('render', layout, {
-      vertex: { module: vertex },
-      ...(fragment === undefined ? {} : { fragment: { module: fragment } }),
-    });
+    const group = this.stageKey('render', layout, vertex, fragment);
     for (const program of this.programs.grouped(group))
       if ('vertex' in program.recipe && matches(program.state)) return program.state;
     return undefined;
   }
-  private programKey(
-    state: PipelineRecipeState,
-    layout: number | 'auto',
-    stages: {
-      vertex?: { module: number };
-      fragment?: { module: number };
-      compute?: { module: number };
-    },
-  ): string {
-    return `${this.stageKey(state.kind, layout, stages)}:${state.key}`;
-  }
-  /** Kind, layout and stage modules: the dependency prefix of a program key. */
+  /** Kind, layout and shader module ids form the dependency prefix of a program key. */
   private stageKey(
     kind: PipelineRecipeState['kind'],
     layout: number | 'auto',
-    stages: {
-      vertex?: { module: number };
-      fragment?: { module: number };
-      compute?: { module: number };
-    },
+    vertex: number | undefined,
+    fragment?: number,
+    compute?: number,
   ): string {
-    return `${kind}:${layout}:${stages.vertex?.module ?? '-'}:${stages.fragment?.module ?? '-'}:${stages.compute?.module ?? '-'}`;
+    return `${kind}:${layout}:${vertex ?? '-'}:${fragment ?? '-'}:${compute ?? '-'}`;
+  }
+  /** Resource ids start at zero. An unknown handle cannot match an omitted stage. */
+  private stageId(handle: ShaderModule | undefined): number | undefined {
+    return handle === undefined ? undefined : (this.shaderIds.get(handle) ?? -1);
   }
   private select(
     state: PipelineRecipeState,
@@ -543,24 +560,18 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
     if (!PipelineRecipeState.is(state)) throw new Error('Unadmitted pipeline state');
     const layoutId = layout === 'auto' ? 'auto' : this.layoutIds.get(layout);
     if (layoutId === undefined) return undefined;
-    const ids: {
-      vertex?: { module: number };
-      fragment?: { module: number };
-      compute?: { module: number };
-    } = {};
-    for (const stage of ['vertex', 'fragment', 'compute'] as const) {
-      const handle = stages[stage];
-      if (handle === undefined) continue;
-      let id = this.shaderIds.get(handle);
-      if (id === undefined) return undefined;
-      if (stage === 'compute') {
-        const entryPoint = (state.value.compute as { entryPoint?: string } | undefined)?.entryPoint;
-        if (entryPoint !== undefined)
-          id = pipelineResource(this.shaders, id).projections?.get(entryPoint)?.id ?? id;
-      }
-      ids[stage] = { module: id };
+    const vertex = this.stageId(stages.vertex);
+    const fragment = this.stageId(stages.fragment);
+    let compute = this.stageId(stages.compute);
+    if (vertex === -1 || fragment === -1 || compute === -1) return undefined;
+    if (compute !== undefined) {
+      const entryPoint = (state.value.compute as { entryPoint?: string } | undefined)?.entryPoint;
+      if (entryPoint !== undefined)
+        compute =
+          pipelineResource(this.shaders, compute).projections?.get(entryPoint)?.id ?? compute;
     }
-    const program = this.programs.find(this.programKey(state, layoutId, ids));
+    const group = this.stageKey(state.kind, layoutId, vertex, fragment, compute);
+    const program = this.programs.find(`${group}:${state.key}`);
     if (program === undefined) return undefined;
     if ((!completed || program.ready) && program.handle !== undefined) {
       program.requested = true;
@@ -581,48 +592,28 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
     }
     return undefined;
   }
-  // forgeax-async-whitelist: dom-native - shares the existing record's native completion.
-  selectRender(
-    state: PipelineRecipeState,
-    dependencies: {
-      layout: PipelineLayout | 'auto';
-      vertex: ShaderModule;
-      fragment?: ShaderModule;
-    },
-    completed: boolean,
-  ):
-    | Result<RenderPipeline | undefined, RhiError>
-    | Promise<Result<RenderPipeline | undefined, RhiError>> {
-    try {
-      if (state.kind !== 'render') throw new Error('Expected render state');
-      const result = this.select(state, dependencies.layout, dependencies, completed);
-      return result instanceof Promise
-        ? result.then(
-            (value) => ok(value as unknown as RenderPipeline),
-            async (cause) => err(await this.settledFailure(cause)),
-          )
-        : ok(result as unknown as RenderPipeline | undefined);
-    } catch (cause) {
-      return err(this.failure(cause));
-    }
+  selectRender(state: PipelineRecipeState, stages: RenderStages, completed: boolean) {
+    return this.selectPipeline<RenderPipeline>('render', state, stages, completed);
+  }
+  selectCompute(state: PipelineRecipeState, stages: ComputeStages, completed: boolean) {
+    return this.selectPipeline<ComputePipeline>('compute', state, stages, completed);
   }
   // forgeax-async-whitelist: dom-native - shares the existing record's native completion.
-  selectCompute(
+  private selectPipeline<H extends RenderPipeline | ComputePipeline>(
+    kind: PipelineRecipeState['kind'],
     state: PipelineRecipeState,
-    dependencies: { layout: PipelineLayout | 'auto'; compute: ShaderModule },
+    stages: RenderStages | ComputeStages,
     completed: boolean,
-  ):
-    | Result<ComputePipeline | undefined, RhiError>
-    | Promise<Result<ComputePipeline | undefined, RhiError>> {
+  ): Result<H | undefined, RhiError> | Promise<Result<H | undefined, RhiError>> {
     try {
-      if (state.kind !== 'compute') throw new Error('Expected compute state');
-      const result = this.select(state, dependencies.layout, dependencies, completed);
+      if (state.kind !== kind) throw new Error(`Expected ${kind} state`);
+      const result = this.select(state, stages.layout, stages, completed);
       return result instanceof Promise
         ? result.then(
-            (value) => ok(value as unknown as ComputePipeline),
+            (value) => ok(value as unknown as H),
             async (cause) => err(await this.settledFailure(cause)),
           )
-        : ok(result as unknown as ComputePipeline | undefined);
+        : ok(result as unknown as H | undefined);
     } catch (cause) {
       return err(this.failure(cause));
     }
@@ -823,30 +814,35 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
     );
   }
   inspect(options?: { readonly runtimeRequests?: boolean }): PipelineLibraryInspection {
+    let shaders = 0;
+    let sourceBytes = 0;
+    for (const row of this.shaders.values()) {
+      shaders++;
+      sourceBytes += row.source.length * 2;
+    }
+    let renderPipelines = 0;
+    let computePipelines = 0;
+    for (const program of this.programs.values()) {
+      if (program.kind === 'render') renderPipelines++;
+      else computePipelines++;
+    }
     return {
       state: this.closed ? 'disposed' : 'active',
-      shaders: this.shaders.length,
-      renderPipelines: [...this.programs.values()].filter((p) => p.kind === 'render').length,
-      computePipelines: [...this.programs.values()].filter((p) => p.kind === 'compute').length,
+      shaders,
+      renderPipelines,
+      computePipelines,
       ...this.counts,
       ...(this.skippedRenderTargetRecipes === 0
         ? {}
         : { skippedRenderTargetRecipes: this.skippedRenderTargetRecipes }),
-      sourceBytes: [...this.shaders.values()].reduce((sum, row) => sum + row.source.length * 2, 0),
+      sourceBytes,
       ...(options?.runtimeRequests === true
         ? {
             runtimeRequests: this.compilationRecords.inspect((program) =>
               this.inspectRuntimeRecipe(program),
             ),
           }
-        : {
-            pending: {
-              unidentified: this.unidentifiedPending,
-              pipelines: [...this.programs.values()]
-                .filter((program) => program.pending !== undefined)
-                .map((program) => this.inspectCompilation(program)),
-            },
-          }),
+        : { pending: this.inspectPending() }),
       warmup: { ...this.warmup },
       backgroundWarmup: { ...this.backgroundWarmup },
     };
@@ -862,43 +858,50 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
     return undefined;
   }
 
-  private inspectRuntimeRecipe(
+  private preloadStatus(
     program: Program,
-  ): NonNullable<PipelineLibraryInspection['runtimeRequests']>['requests'][number]['pipeline'] {
-    const recipe = program.recipe;
+  ): 'both' | 'startup' | 'background' | 'indexing' | 'absent' {
+    if (program.preload === 3) return 'both';
+    if (program.preload === 1) return 'startup';
+    if (program.preload === 2) return 'background';
+    return this.indexingLibraries > 0 ? 'indexing' : 'absent';
+  }
+
+  private shaderDigest(module: number, compute: boolean): string | null {
+    const source = pipelineResource(this.shaders, module);
+    if (compute) source.sourceDigest ??= `sha256:${source.source.identity}`;
+    return source.sourceDigest ?? null;
+  }
+
+  private recipeInspectionData(recipe: Recipe, computeDigest: boolean) {
     const modules =
       'vertex' in recipe
         ? [recipe.vertex.module, ...(recipe.fragment === undefined ? [] : [recipe.fragment.module])]
         : [recipe.compute.module];
-    const shaders = [...new Set(modules)].map((module) => {
-      const source = pipelineResource(this.shaders, module);
-      return {
-        module,
-        label: source.descriptor.label ?? null,
-        sourceDigest: source.sourceDigest ?? null,
-      };
-    });
+    const shaders = [...new Set(modules)].map((module) => ({
+      module,
+      label: pipelineResource(this.shaders, module).descriptor.label ?? null,
+      sourceDigest: this.shaderDigest(module, computeDigest),
+    }));
     const bindGroupLayouts =
       recipe.layout === 'auto'
-        ? 'auto'
+        ? ('auto' as const)
         : pipelineResource(this.layouts, recipe.layout).groups.map(
             (id) => pipelineResource(this.groups, id).descriptor,
           );
+    return { shaders, bindGroupLayouts };
+  }
+
+  private inspectRuntimeRecipe(
+    program: Program,
+  ): NonNullable<PipelineLibraryInspection['runtimeRequests']>['requests'][number]['pipeline'] {
+    const { shaders, bindGroupLayouts } = this.recipeInspectionData(program.recipe, false);
     return {
       localIdentity: program.localIdentity,
       identity: program.semanticIdentity ?? null,
       kind: program.kind,
-      preload:
-        program.preload === 3
-          ? 'both'
-          : program.preload === 1
-            ? 'startup'
-            : program.preload === 2
-              ? 'background'
-              : this.indexingLibraries > 0
-                ? 'indexing'
-                : 'absent',
-      recipe: pod(recipe) as Recipe,
+      preload: this.preloadStatus(program),
+      recipe: pod(program.recipe) as Recipe,
       shaders,
       bindGroupLayouts: pod(bindGroupLayouts) as typeof bindGroupLayouts,
     };
@@ -916,49 +919,24 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
       mode,
       label: descriptor.label ?? null,
       origin: mode === 'sync' ? 'runtime' : (program?.origin ?? 'runtime'),
-      preloadAtDemand:
-        program === undefined
-          ? 'unavailable'
-          : program.preload === 3
-            ? 'both'
-            : program?.preload === 1
-              ? 'startup'
-              : program?.preload === 2
-                ? 'background'
-                : this.indexingLibraries > 0
-                  ? 'indexing'
-                  : 'absent',
+      preloadAtDemand: program === undefined ? 'unavailable' : this.preloadStatus(program),
       requestedAtMs: mode === 'sync' ? now : (program?.pendingSince ?? now),
       startedAtMs: mode === 'sync' ? now : (program?.startedAt ?? null),
     });
   }
-  private inspectCompilation(
-    program: Program,
-  ): NonNullable<PipelineLibraryInspection['pending']>['pipelines'][number] {
+  private inspectPending(): NonNullable<PipelineLibraryInspection['pending']> {
+    const pipelines: PendingPipelineInspection[] = [];
+    for (const program of this.programs.values()) {
+      if (program.pending !== undefined) pipelines.push(this.inspectCompilation(program));
+    }
+    return { unidentified: this.unidentifiedPending, pipelines };
+  }
+  private inspectCompilation(program: Program): PendingPipelineInspection {
     const recipe = program.recipe;
-    const modules =
-      'vertex' in recipe
-        ? [recipe.vertex.module, ...(recipe.fragment === undefined ? [] : [recipe.fragment.module])]
-        : [recipe.compute.module];
-    const digest = (module: number): string => {
-      const source = pipelineResource(this.shaders, module);
-      source.sourceDigest ??= `sha256:${source.source.identity}`;
-      return source.sourceDigest;
-    };
-    const shaders = [...new Set(modules)].map((module) => ({
-      module,
-      label: pipelineResource(this.shaders, module).descriptor.label ?? null,
-      sourceDigest: digest(module),
-    }));
-    const bindGroupLayouts =
-      recipe.layout === 'auto'
-        ? ('auto' as const)
-        : pipelineResource(this.layouts, recipe.layout).groups.map(
-            (id) => pipelineResource(this.groups, id).descriptor,
-          );
+    const { shaders, bindGroupLayouts } = this.recipeInspectionData(recipe, true);
     const stage = <T extends { module: number }>(value: T) => ({
       ...value,
-      module: digest(value.module),
+      module: this.shaderDigest(value.module, true) as string,
     });
     const layout =
       bindGroupLayouts === 'auto'
@@ -978,20 +956,11 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
       identity: program.semanticIdentity,
       kind: program.kind,
       origin: program.origin ?? 'runtime',
-      preload:
-        program.preload === 3
-          ? 'both'
-          : program.preload === 1
-            ? 'startup'
-            : program.preload === 2
-              ? 'background'
-              : this.indexingLibraries > 0
-                ? 'indexing'
-                : 'absent',
+      preload: this.preloadStatus(program),
       stage: program.startedAt === undefined ? 'queued' : 'compiling',
       elapsedMs: Math.max(0, nowMs() - (program.pendingSince ?? nowMs())),
       recipe: pod(recipe) as Recipe,
-      shaders,
+      shaders: shaders as PendingPipelineInspection['shaders'],
       bindGroupLayouts: pod(bindGroupLayouts) as typeof bindGroupLayouts,
     };
   }
@@ -1285,31 +1254,41 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
     return shaders;
   }
 
-  private async backgroundShaders(
-    descriptors: readonly GPUShaderModuleDescriptor[],
+  private async runPool(
+    total: number,
     concurrency: number,
-  ): Promise<GPUShaderModule[]> {
-    const shaders = new Array<GPUShaderModule>(descriptors.length);
+    background: boolean,
+    worker: (index: number) => Promise<void>,
+  ): Promise<{ readonly cursor: number; readonly firstError: unknown }> {
     let cursor = 0,
       firstError: unknown;
-    // Validation shares the pipeline lane's bound. Retain manifest order even
-    // when native modules finish out of order, and settle every started request.
     await Promise.all(
-      Array.from({ length: Math.min(concurrency, descriptors.length) }, async () => {
-        while (cursor < descriptors.length && !this.closed) {
-          await backgroundTurn();
-          if (this.closed || cursor >= descriptors.length) break;
+      Array.from({ length: Math.min(concurrency, total) }, async () => {
+        while (cursor < total && !this.closed) {
+          if (background) await backgroundTurn();
+          if (this.closed || cursor >= total) break;
           const index = cursor++;
           try {
-            const module = this.createShaderModule(entry(descriptors, index));
-            shaders[index] = module;
-            await this.getCompilationInfo(module);
+            await worker(index);
           } catch (cause) {
             firstError ??= cause;
           }
         }
       }),
     );
+    return { cursor, firstError };
+  }
+
+  private async backgroundShaders(
+    descriptors: readonly GPUShaderModuleDescriptor[],
+    concurrency: number,
+  ): Promise<GPUShaderModule[]> {
+    const shaders = new Array<GPUShaderModule>(descriptors.length);
+    const { firstError } = await this.runPool(descriptors.length, concurrency, true, async (i) => {
+      const module = this.createShaderModule(entry(descriptors, i));
+      shaders[i] = module;
+      await this.getCompilationInfo(module);
+    });
     this.active();
     if (firstError !== undefined) throw firstError;
     return shaders;
@@ -1321,27 +1300,22 @@ export class WebGpuPipelineLibrary implements PipelineLibrary {
     background: boolean,
     lane: { completed: number; failed: number },
   ): Promise<void> {
-    let cursor = 0,
-      firstError: unknown;
-    // Every started request settles; each completed program is immediately a hit.
-    await Promise.all(
-      Array.from({ length: Math.min(concurrency, requests.length) }, async () => {
-        while (cursor < requests.length && !this.closed) {
-          // Cache hits also yield. Native work already submitted cannot be reprioritized.
-          if (background) await backgroundTurn();
-          if (this.closed || cursor >= requests.length) break;
-          const index = cursor++;
-          const request = entry(requests, index);
-          try {
-            await request.run();
-            lane.completed++;
-          } catch (cause) {
-            lane.failed++;
-            firstError ??= cause;
-          }
+    const { cursor, firstError } = await this.runPool(
+      requests.length,
+      concurrency,
+      background,
+      async (i) => {
+        const request = entry(requests, i);
+        try {
+          await request.run();
+          lane.completed++;
+        } catch (cause) {
+          lane.failed++;
+          throw cause;
+        } finally {
           addLoadWork('pipelines', { done: 1, item: request.label });
         }
-      }),
+      },
     );
     if (cursor < requests.length) addLoadWork('pipelines', { done: requests.length - cursor });
     if (firstError !== undefined) throw firstError;
@@ -1440,4 +1414,170 @@ function validateManifest(
     }
   }
   return m;
+}
+
+type History = NonNullable<PipelineLibraryInspection['runtimeRequests']>;
+type PublicRequest = History['requests'][number];
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+type CompilationRecord<P extends object> = Mutable<Omit<PublicRequest, 'pipeline'>> & {
+  readonly program: WeakRef<P> | undefined;
+};
+let nextLibraryId = 0;
+
+/** Runtime misses/demands only. Cache hits do not allocate; weak references never retain GPU resources. */
+export class PipelineCompilationRecords<P extends object> {
+  private readonly libraryId = ++nextLibraryId;
+  private readonly rows: CompilationRecord<P>[] = [];
+  private sequence = 0;
+  private readonly capacity = 32;
+
+  begin(
+    input: Omit<
+      CompilationRecord<P>,
+      'program' | 'sequence' | 'demandedAtMs' | 'completedAtMs' | 'outcome'
+    > & { readonly program: P | undefined },
+  ): CompilationRecord<P> {
+    const row: CompilationRecord<P> = {
+      ...input,
+      program: input.program === undefined ? undefined : new WeakRef(input.program),
+      sequence: ++this.sequence,
+      demandedAtMs: nowMs(),
+      completedAtMs: null,
+      outcome: 'pending',
+    };
+    this.rows[(row.sequence - 1) % this.capacity] = row;
+    return row;
+  }
+
+  finish(row: CompilationRecord<P> | undefined, outcome: PublicRequest['outcome']): void {
+    if (row === undefined) return;
+    row.outcome = outcome;
+    row.completedAtMs = nowMs();
+  }
+
+  inspect(pipeline: (program: P, row: CompilationRecord<P>) => PublicRequest['pipeline']): History {
+    const requests: PublicRequest[] = [];
+    const first = Math.max(1, this.sequence - this.capacity + 1);
+    for (let sequence = first; sequence <= this.sequence; sequence++) {
+      const row = this.rows[(sequence - 1) % this.capacity];
+      if (row === undefined) continue;
+      const { program: reference, ...metadata } = row;
+      const program = reference?.deref();
+      requests.push({
+        ...metadata,
+        pipeline: program === undefined ? null : pipeline(program, row),
+      });
+    }
+    return {
+      libraryId: this.libraryId,
+      capacity: this.capacity,
+      overwritten: Math.max(0, this.sequence - this.capacity),
+      latestSequence: this.sequence,
+      observedAtMs: nowMs(),
+      requests,
+    };
+  }
+
+  clear(): void {
+    this.rows.length = 0;
+    this.sequence = 0;
+  }
+}
+
+/** Weak content index; actual handles and active owners retain each record. */
+export class PipelineResourceIndex<T extends object> {
+  private next = 0;
+  private readonly rows = new Map<number, WeakRef<T>>();
+  private readonly keys = new Map<string, { id: number; ref: WeakRef<T> }>();
+  private readonly groups = new Map<string, Map<number, WeakRef<T>>>();
+  private owners = new WeakMap<object, T>();
+  private readonly finalizer = new FinalizationRegistry<{
+    id: number;
+    key: string;
+    group: string | undefined;
+  }>(({ id, key, group }) => {
+    this.rows.delete(id);
+    if (this.keys.get(key)?.id === id) this.keys.delete(key);
+    if (group !== undefined) this.leave(group, id);
+  });
+
+  get length(): number {
+    return [...this.values()].length;
+  }
+  get size(): number {
+    return this.length;
+  }
+  get(id: number): T | undefined {
+    return this.rows.get(id)?.deref();
+  }
+  find(key: string): T | undefined {
+    const item = this.keys.get(key);
+    const value = item?.ref.deref();
+    if (item !== undefined && value === undefined) {
+      this.keys.delete(key);
+      this.rows.delete(item.id);
+    }
+    return value;
+  }
+  add(key: string, value: T, group?: string): number {
+    const id = this.next++;
+    const ref = new WeakRef(value);
+    this.rows.set(id, ref);
+    this.keys.set(key, { id, ref });
+    if (group !== undefined) {
+      let rows = this.groups.get(group);
+      if (rows === undefined) {
+        rows = new Map();
+        this.groups.set(group, rows);
+      }
+      rows.set(id, ref);
+    }
+    this.finalizer.register(value, { id, key, group });
+    return id;
+  }
+  alias(key: string, id: number): void {
+    const ref = this.rows.get(id);
+    const value = ref?.deref();
+    if (ref === undefined || value === undefined) return;
+    this.keys.set(key, { id, ref });
+    this.finalizer.register(value, { id, key, group: undefined });
+  }
+  *grouped(group: string): IterableIterator<T> {
+    const rows = this.groups.get(group);
+    if (rows === undefined) return;
+    for (const [id, ref] of rows) {
+      const value = ref.deref();
+      if (value === undefined) this.leave(group, id);
+      else yield value;
+    }
+  }
+  private leave(group: string, id: number): void {
+    const rows = this.groups.get(group);
+    if (rows === undefined) return;
+    rows.delete(id);
+    if (rows.size === 0) this.groups.delete(group);
+  }
+  own(handle: object, value: T): void {
+    this.owners.set(handle, value);
+  }
+  *values(): IterableIterator<T> {
+    for (const [id, ref] of this.rows) {
+      const value = ref.deref();
+      if (value === undefined) this.rows.delete(id);
+      else yield value;
+    }
+    for (const [key, item] of this.keys) if (item.ref.deref() === undefined) this.keys.delete(key);
+  }
+  clear(): void {
+    this.rows.clear();
+    this.keys.clear();
+    this.groups.clear();
+    this.owners = new WeakMap();
+  }
+}
+
+function pipelineResource<T extends object>(rows: PipelineResourceIndex<T>, id: number): T {
+  const value = rows.get(id);
+  if (value === undefined) throw new Error('Pipeline dependency is no longer retained');
+  return value;
 }

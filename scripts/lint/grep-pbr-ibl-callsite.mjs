@@ -20,6 +20,10 @@ const failures = [];
 const src = readFileSync(PBR_PATH, 'utf8');
 const shaderRoot = dirname(PBR_PATH);
 const lighting = readFileSync(resolve(shaderRoot, 'standard-lighting.wgsl'), 'utf8');
+const rasterSurface = readFileSync(
+  resolve(shaderRoot, 'material', 'standard-raster-surface.wgsl'),
+  'utf8',
+);
 
 function countCallSites(source, fnName) {
   let n = 0;
@@ -62,11 +66,7 @@ if (countCallSites(lighting, 'evaluateStandardEnvironmentFromRadiance') !== 2) {
     'standard-lighting.wgsl must define and call the shared environment scattering owner',
   );
 }
-for (const entry of [
-  'default-standard-pbr.wgsl',
-  'default-standard-pbr-skin.wgsl',
-  'standard-deferred-lighting.wgsl',
-]) {
+for (const entry of ['default-standard-pbr.wgsl', 'standard-deferred-lighting.wgsl']) {
   const source = readFileSync(resolve(shaderRoot, entry), 'utf8');
   // Deferred selects standalone or array-layer radiance before shared
   // scattering and requests diffuse separately for subsurface diffusion.
@@ -94,8 +94,24 @@ for (const entry of [
     if (countCallSites(source, helper) !== 0)
       failures.push(`${entry} duplicates base lighting through ${helper}`);
   }
-  if (!deferred && countCallSites(source, 'encodeStandardGBuffer') !== 1)
-    failures.push(`${entry} must use the shared Standard G-buffer encoder exactly once`);
+  if (
+    !deferred &&
+    (!source.includes('#import forgeax_material::standard_raster_surface::') ||
+      countCallSites(source, 'encodeStandardDeferredSurface') !== 1 ||
+      /\bfn\s+encodeStandardDeferredSurface\b/.test(source))
+  ) {
+    failures.push(`${entry} must use the shared Standard deferred surface encoder exactly once`);
+  }
+}
+
+if (
+  !rasterSurface.includes('#import forgeax_pbr::gbuffer_output::') ||
+  countCallSites(rasterSurface, 'encodeStandardGBuffer') !== 1 ||
+  !/\bfn\s+encodeStandardDeferredSurface\b/.test(rasterSurface)
+) {
+  failures.push(
+    'material/standard-raster-surface.wgsl must define encodeStandardDeferredSurface and call encodeStandardGBuffer exactly once',
+  );
 }
 
 if (/M3 placeholder/.test(src)) {

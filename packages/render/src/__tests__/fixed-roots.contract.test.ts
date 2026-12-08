@@ -31,7 +31,7 @@ it('captures raw query facts and observes same-identity authored edits on the ne
     ...draw,
     key: { ...draw.key },
     binding: { ...draw.binding },
-    lod: { coverages: [1, 0.25], ranges: [{ first: 9, count: 3, baseVertex: 0 }] },
+    lod: { screenSizes: [1, 0.25], ranges: [{ first: 9, count: 3, baseVertex: 0 }] },
   }));
   const raw = {
     ...member,
@@ -42,14 +42,14 @@ it('captures raw query facts and observes same-identity authored edits on the ne
   const projection = new MeshBatchProjection();
   const held = projection.query(plan, undefined).active;
   required(draws[0]).key.count = 12;
-  required(draws[0]).lod.coverages[1] = 0.5;
+  required(draws[0]).lod.screenSizes[1] = 0.5;
   required(required(draws[0]).lod.ranges[0]).count = 6;
   const latest = projection.query(plan, undefined).active;
   expect(held.batches.at(0)?.key.count).toBe(3);
-  expect(held.batches.at(0)?.lod?.coverages[1]).toBe(0.25);
+  expect(held.batches.at(0)?.lod?.screenSizes[1]).toBe(0.25);
   expect(held.batches.at(0)?.lod?.ranges?.[0]?.count).toBe(3);
   expect(latest.batches.at(0)?.key.count).toBe(12);
-  expect(latest.batches.at(0)?.lod?.coverages[1]).toBe(0.5);
+  expect(latest.batches.at(0)?.lod?.screenSizes[1]).toBe(0.5);
   expect(latest.batches.at(0)?.lod?.ranges?.[0]?.count).toBe(6);
 });
 it('prevents numeric candidate and member alias edits from changing held facts', () => {

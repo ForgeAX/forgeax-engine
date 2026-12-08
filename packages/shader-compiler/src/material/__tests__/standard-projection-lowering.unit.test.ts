@@ -4,6 +4,7 @@ import {
   STANDARD_PARALLAX_HEIGHT_DEFINE,
   STANDARD_PARALLAX_HEIGHT_PAIR,
   STANDARD_TRIPLANAR_PROJECTION_BIT,
+  standardProjectionMask,
   standardSharedTransmissionDefines,
 } from '@forgeax/engine-shader';
 import type { ParamSchemaEntry } from '@forgeax/engine-types';
@@ -52,19 +53,54 @@ describe('Standard projection lowering', () => {
     expect(mask).toBeLessThan(STANDARD_PARALLAX_DISPLACEMENT_BIT);
   });
 
+  it("selects the projection a cooked root's values choose, not what its schema declares", () => {
+    // A game Pack cooks its own root: there is no pipeline override to read, and
+    // without this the authored triplanar option sampled by mesh UV.
+    const selected = lowerStandardPhysicalBindings(
+      '',
+      STANDARD_MATERIAL_PARAM_SCHEMA,
+      false,
+      {},
+      standardProjectionMask((name) => ({ triplanarSpace: 2, normalMapSpace: 1 })[name]),
+    );
+    expect(selected).toContain('fn standardUsesTriplanarProjection() -> bool { return true; }');
+    expect(selected).toContain('fn standardUsesObjectSpaceNormal() -> bool { return true; }');
+    // The full schema declares both parameters; left at their defaults they select nothing.
+    // Treating the declaration as the choice tiled a UV atlas across every surface.
+    const defaults = lowerStandardPhysicalBindings(
+      '',
+      STANDARD_MATERIAL_PARAM_SCHEMA,
+      false,
+      {},
+      standardProjectionMask(() => undefined),
+    );
+    expect(defaults).toContain('fn standardUsesTriplanarProjection() -> bool { return false; }');
+    expect(defaults).toContain('fn standardUsesObjectSpaceNormal() -> bool { return false; }');
+  });
+
   it('keeps the UV/tangent path for an unspecialized entry', () => {
     const lowered = lowerStandardPhysicalBindings('', STANDARD_MATERIAL_PARAM_SCHEMA, false);
     expect(lowered).toContain('fn standardUsesTriplanarProjection() -> bool { return false; }');
     expect(lowered).toContain('fn standardUsesObjectSpaceNormal() -> bool { return false; }');
     expect(lowered).not.toContain('override standardTextureMask');
-    // A sparse cooked root has no override: its declared closed u32 selects parallax.
-    expect(lowered).toContain(
-      'fn standardUsesParallaxDisplacement() -> bool { return material.displacementMode == 1u; }',
+    // A sparse cooked root has no override: its cooked projection bit selects parallax uniformly.
+    expect(lowered).toContain('fn standardUsesParallaxDisplacement() -> bool { return false; }');
+    const parallaxSelected = lowerStandardPhysicalBindings(
+      '',
+      STANDARD_MATERIAL_PARAM_SCHEMA,
+      false,
+      {},
+      standardProjectionMask((name) => ({ displacementMode: 1 })[name]),
+    );
+    expect(parallaxSelected).toContain(
+      'fn standardUsesParallaxDisplacement() -> bool { return true; }',
     );
     const modeless = lowerStandardPhysicalBindings(
       '',
       STANDARD_MATERIAL_PARAM_SCHEMA.filter((entry) => entry.name !== 'displacementMode'),
       false,
+      {},
+      standardProjectionMask((name) => ({ displacementMode: 1 })[name]),
     );
     expect(modeless).toContain('fn standardUsesParallaxDisplacement() -> bool { return false; }');
     const heightless = lowerStandardPhysicalBindings(
@@ -81,16 +117,22 @@ describe('Standard projection lowering', () => {
     expect(canonical).toContain(
       `march(${STANDARD_PARALLAX_HEIGHT_PAIR.host}, ${STANDARD_PARALLAX_HEIGHT_PAIR.host}_sampler);`,
     );
-    // A sparse cooked root uses the same derived projection: no fragment
-    // visibility on the height's own pair, and its metallic sample yields by value.
-    const cooked = lowerStandardPhysicalBindings(call, STANDARD_MATERIAL_PARAM_SCHEMA, false);
-    expect(cooked).toContain(
+    // A sparse cooked parallax root keeps metallic texture selection compile-time uniform
+    // so fragment textureSampleBias remains in uniform control flow on GPU-driven lanes.
+    const cookedParallax = lowerStandardPhysicalBindings(
+      call,
+      STANDARD_MATERIAL_PARAM_SCHEMA,
+      false,
+      {},
+      standardProjectionMask((name) => ({ displacementMode: 1 })[name]),
+    );
+    expect(cookedParallax).toContain(
       `march(${STANDARD_PARALLAX_HEIGHT_PAIR.host}, ${STANDARD_PARALLAX_HEIGHT_PAIR.host}_sampler);`,
     );
-    expect(cooked).not.toContain('march(displacementTexture');
-    expect(cooked).toContain(
-      'fn standardUsesMetallicTexture() -> bool { return material.displacementMode != 1u; }',
-    );
+    expect(cookedParallax).not.toContain('march(displacementTexture');
+    expect(cookedParallax).toContain('fn standardUsesMetallicTexture() -> bool { return false; }');
+    const cookedVertex = lowerStandardPhysicalBindings(call, STANDARD_MATERIAL_PARAM_SCHEMA, false);
+    expect(cookedVertex).toContain('fn standardUsesMetallicTexture() -> bool { return true; }');
     expect(standardMaterialDefines(STANDARD_MATERIAL_PARAM_SCHEMA)).toMatchObject({
       [STANDARD_PARALLAX_HEIGHT_DEFINE]: true,
     });

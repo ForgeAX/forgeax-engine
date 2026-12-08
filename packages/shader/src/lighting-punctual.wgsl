@@ -1,4 +1,13 @@
 #define_import_path forgeax_pbr::lighting_punctual
+#ifdef EYE_SHADING_MODEL
+#import forgeax_pbr::brdf::{eyeDirectLobes}
+#endif
+#ifdef HAIR_SHADING_MODEL
+#import forgeax_pbr::brdf::{hairDirectLobes}
+#endif
+#ifdef SHEEN_AVAILABLE
+#import forgeax_pbr::sheen::{evaluateDirectSheen}
+#endif
 
 // @forgeax/engine-shader - lighting-punctual.wgsl
 // (feat-20260523-shader-template-instance-split M5 / T02).
@@ -27,11 +36,13 @@
 // material shader owns the @group(0) light buffer namespace).
 //
 // Exports:
-//   - evalPointLobes(lightPos, colorTimesIntensity, invRangeSquared, decay, ...) -> DirectLobes
+//   - evalPointLobes(lightPos, colorTimesIntensity, invRangeSquared, decay, source, ...) -> DirectLobes
 //   - evalSpotLobes(lightPos, lightDir, colorTimesIntensity, cosInner, cosOuter,
-//              invRangeSquared, decay, ...) -> DirectLobes
+//              invRangeSquared, decay, source, ...) -> DirectLobes
+// source = (tube half axis xyz, sphere radius) in world metres; zero is a point
+// source (see punctualSpecularSource).
 
-#import forgeax_pbr::brdf::{DirectLobes, directLobesRadiance, scaleDirectLobes, standardOpaqueSpecularFromView, DirectMultiScatterView, halfVectorTerms, directLightingAlpha}
+#import forgeax_pbr::brdf::{subsurfaceMaterial, subsurfaceTransmission, DirectLobes, thinSurfaceTransmission, directLobesRadiance, scaleDirectLobes, standardOpaqueSpecularFromView, DirectSpecularView, halfVectorTerms, directLightingAlpha}
 #import forgeax_pbr::lighting_spot_modifiers::{spotModifierProduct}
 
 // extendedLighting is one closed resource topology for IES, Cookie, and
@@ -42,7 +53,7 @@
 // and the always-on `spotShadowMap` (binding 8) + `shadowSampler` (binding 4).
 // `shadowSampler` is imported UNCONDITIONALLY here (spot is always-on, D-5):
 // the point-shadow #ifdef block below must NOT re-import it (double import).
-#import forgeax_pbr::shadow_pcf::{sample_shadow_2d_nearest, sample_shadow_2d_punctual, sample_shadow_2d_soft}
+#import forgeax_pbr::shadow_pcf::{filteredSubsurfaceShadow, sample_shadow_2d_nearest, sample_shadow_2d_punctual, sample_shadow_2d_soft}
 #import forgeax_view::common::{spotShadowMap, shadowSampler}
 #ifdef POINT_SHADOW_AVAILABLE
 #import forgeax_pbr::shadow_pcf::{sample_shadow_cube_vogel}
@@ -124,6 +135,20 @@ fn spotDefaultShadowParams(metadata : u32) -> vec4<f32> {
   return vec4<f32>(f32(max(metadata >> 8u, 1u)), 0.0, 6.0, 1.0);
 }
 
+// Shared surface parameters for punctual direct-lighting evaluators.
+// Value struct scalarizes identically across WGSL/GLSL backends.
+struct DirectSurface {
+  normal          : vec3<f32>,
+  viewDir         : vec3<f32>,
+  baseColor       : vec3<f32>,
+  metallic        : f32,
+  alphaSq         : f32,
+  fresnelBase     : vec3<f32>,
+  transmission    : vec3<f32>,
+  ms              : DirectSpecularView,
+  useDirectDfgLut : bool,
+};
+
 // Shared punctual BRDF body returning brdf *
 // colorTimesIntensity * nDotL * attenuation. Each caller prepares its incident
 // direction and attenuation. Spot uses the same direction for its cone factor. `transmission` is the diffuse-transmission albedo
@@ -133,50 +158,107 @@ fn spotDefaultShadowParams(metadata : u32) -> vec4<f32> {
 // extra light iteration; opaque callers pass zero.
 fn evalPunctualBodyLobes(
   l                   : vec3<f32>,
+  source              : PunctualSpecularSource,
   colorTimesIntensity : vec3<f32>,
   attenuation         : f32,
-  normal              : vec3<f32>,
-  viewDir             : vec3<f32>,
-  baseColor           : vec3<f32>,
-  metallic            : f32,
-  alphaSq             : f32,
-  F0                  : vec3<f32>,
-  transmission        : vec3<f32>,
-  ms                  : DirectMultiScatterView,
-  useDirectDfgLut: bool,
+  surface             : DirectSurface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
 ) -> DirectLobes {
-  let signedNDotL = dot(normal, l);
+#ifdef HAIR_SHADING_MODEL
+  return hairDirectLobes(surface.viewDir, l, colorTimesIntensity * attenuation);
+#else
+  let signedNDotL = dot(surface.normal, l);
   let nDotL = max(signedNDotL, 0.0);
-  let signedNDotV = dot(normal, viewDir);
+  let signedNDotV = dot(surface.normal, surface.viewDir);
   // nDotV and the view-dependent multi-scatter terms are per pixel: the caller
-  // prepares them once (prepareDirectMultiScatterView, with the direct-lighting
+  // prepares them once (prepareDirectSpecularView, with the direct-lighting
   // roughness floor) outside the light loop.
+  // The specular lobe sees the representative point of an extended source
+  // (source.l, equal to l for a point source); diffuse keeps the centre.
+  let specularNDotL = max(dot(surface.normal, source.l), 0.0);
   // Unreal BRDF.ush:24-31: N.H / V.H from dot products, no normalised half vector.
-  let halfTerms = halfVectorTerms(signedNDotL, signedNDotV, dot(viewDir, l));
+  let viewDotLight = dot(surface.viewDir, l);
+  let specularViewDotLight = dot(surface.viewDir, source.l);
+  let halfTerms = halfVectorTerms(dot(surface.normal, source.l), signedNDotV, specularViewDotLight);
   let nDotH = halfTerms.x;
   let vDotH = halfTerms.y;
   // Unreal's View.MinRoughness: direct lighting only (SceneView.cpp:2921).
-  let directAlpha = directLightingAlpha(alphaSq);
-  let diffuse = (1.0 - metallic) * baseColor / 3.14159265;
-  let specular = standardOpaqueSpecularFromView(directAlpha, F0, ms, nDotL, nDotH, vDotH,
-    useDirectDfgLut,
+  let directAlpha = directLightingAlpha(surface.alphaSq);
+  var diffuse = (1.0 - surface.metallic) * surface.baseColor / 3.14159265;
+  var specular = standardOpaqueSpecularFromView(directAlpha, surface.fresnelBase, surface.ms, specularNDotL, nDotH, vDotH,
+    surface.useDirectDfgLut,
+#ifdef ANISOTROPY_AVAILABLE
+    source.l, specularViewDotLight,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
   );
+#ifdef SHEEN_AVAILABLE
+  let layered = evaluateDirectSheen(diffuse, specular, surface.ms.sheen, surface.ms.nDotV, nDotL, nDotH, vDotH);
+  diffuse = layered.diffuse;
+  specular = layered.specular;
+#endif
+#ifdef EYE_SHADING_MODEL
+  return eyeDirectLobes(l, nDotL, diffuse, specular, colorTimesIntensity * attenuation, surface.fresnelBase, vDotH);
+#else
+  var scatter = vec3f(0.0);
+  if (subsurfaceMaterial.enabled) {
+    scatter = subsurfaceTransmission(signedNDotL, viewDotLight, 1.0) * colorTimesIntensity * attenuation;
+  }
+  let diffuseLit = diffuse * colorTimesIntensity * nDotL * attenuation;
+  let specularLit = specular * (source.energy * specularNDotL) * colorTimesIntensity * attenuation;
 #ifdef DIFFUSE_TRANSMISSION_AVAILABLE
-  let transmitted = transmission * (max(-signedNDotL, 0.0) / 3.14159265);
-  return DirectLobes((diffuse + specular) * colorTimesIntensity * nDotL * attenuation
-    + transmitted * colorTimesIntensity * attenuation, diffuse * colorTimesIntensity * nDotL * attenuation,
-    specular * colorTimesIntensity * nDotL * attenuation + transmitted * colorTimesIntensity * attenuation);
+  let transmitted = surface.transmission * thinSurfaceTransmission(signedNDotL, viewDotLight) * colorTimesIntensity * attenuation;
+  return DirectLobes(scatter + diffuseLit + specularLit + transmitted, diffuseLit, specularLit + transmitted);
 #else
   // Without the transmission contract every caller passes zero.
-  return DirectLobes((diffuse + specular) * colorTimesIntensity * nDotL * attenuation,
-    diffuse * colorTimesIntensity * nDotL * attenuation, specular * colorTimesIntensity * nDotL * attenuation);
+  return DirectLobes(scatter + diffuseLit + specularLit, diffuseLit, specularLit);
 #endif
+#endif
+#endif
+}
+
+// Specular incidence of a sphere or tube light (UE SourceRadius / SourceLength).
+// l is the direction of the representative point and energy its
+// normalization; a point source is (l to the centre, 1).
+struct PunctualSpecularSource { l: vec3<f32>, energy: f32, }
+
+// Karis 2013, "Real Shading in Unreal Engine 4", representative point: the
+// specular lobe is evaluated toward the point of the source closest to the
+// mirror ray R, first on the tube segment (centre +- source.xyz), then within
+// source.w of it. The widened lobe is renormalized by (alpha / alpha')^2 for
+// the sphere and alpha / alpha' for the tube's one dimension, with
+// alpha' = saturate(alpha + extent / (2 * distance)) (the tube's extent is its
+// half length). Distance attenuation, the cone and diffuse keep the centre.
+fn punctualSpecularSource(l : vec3<f32>, toLight : vec3<f32>, source : vec4<f32>,
+  normal : vec3<f32>, viewDir : vec3<f32>, alphaSq : f32) -> PunctualSpecularSource {
+  if (all(source == vec4<f32>(0.0))) { return PunctualSpecularSource(l, 1.0); }
+  let r = reflect(-viewDir, normal);
+  var closest = toLight;
+  let alpha = directLightingAlpha(alphaSq);
+  var energy = 1.0;
+  let halfLength = length(source.xyz);
+  if (halfLength > 0.0) {
+    let start = toLight - source.xyz;
+    let segment = 2.0 * source.xyz;
+    let rDotSegment = dot(r, segment);
+    let denominator = max(dot(segment, segment) - rDotSegment * rDotSegment, 1e-8);
+    let t = saturate((dot(r, start) * rDotSegment - dot(start, segment)) / denominator);
+    closest = start + segment * t;
+    let lineAlpha = saturate(alpha + halfLength * 0.5 * inverseSqrt(max(dot(closest, closest), 1e-8)));
+    energy = alpha / max(lineAlpha, 1e-8);
+  }
+  if (source.w > 0.0) {
+    let toRay = dot(closest, r) * r - closest;
+    closest = closest + toRay * saturate(source.w * inverseSqrt(max(dot(toRay, toRay), 1e-12)));
+    let sphereAlpha = saturate(alpha + source.w * 0.5 * inverseSqrt(max(dot(closest, closest), 1e-8)));
+    let ratio = alpha / max(sphereAlpha, 1e-8);
+    energy = energy * ratio * ratio;
+  }
+  return PunctualSpecularSource(closest * inverseSqrt(max(dot(closest, closest), 1e-8)), energy);
 }
 
 // Unshadowed directional light carried as a Cluster slot (every
@@ -187,47 +269,17 @@ fn evalPunctualBodyLobes(
 fn evalDirectionalSlotLobes(
   lightDir            : vec3<f32>,
   colorTimesIntensity : vec3<f32>,
-  normal              : vec3<f32>,
-  viewDir             : vec3<f32>,
-  baseColor           : vec3<f32>,
-  metallic            : f32,
-  alphaSq             : f32,
-  F0                  : vec3<f32>,
-  transmission        : vec3<f32>,
-  ms                  : DirectMultiScatterView,
-  useDirectDfgLut: bool,
+  surface             : DirectSurface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
 ) -> DirectLobes {
   let l = normalize(-lightDir);
-  let signedNDotL = dot(normal, l);
-  let nDotL = max(signedNDotL, 0.0);
-  let signedNDotV = dot(normal, viewDir);
-  // nDotV and the view-dependent multi-scatter terms are per pixel: the caller
-  // prepares them once (prepareDirectMultiScatterView, with the direct-lighting
-  // roughness floor) outside the light loop.
-  // Unreal BRDF.ush:24-31: N.H / V.H from dot products, no normalised half vector.
-  let halfTerms = halfVectorTerms(signedNDotL, signedNDotV, dot(viewDir, l));
-  let nDotH = halfTerms.x;
-  let vDotH = halfTerms.y;
-  // Unreal's View.MinRoughness: direct lighting only (SceneView.cpp:2921).
-  let directAlpha = directLightingAlpha(alphaSq);
-  let diffuse = (1.0 - metallic) * baseColor / 3.14159265;
-  let specular = standardOpaqueSpecularFromView(directAlpha, F0, ms, nDotL, nDotH, vDotH,
-    useDirectDfgLut,
+  return evalPunctualBodyLobes(l, PunctualSpecularSource(l, 1.0), colorTimesIntensity, 1.0, surface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
   );
-#ifdef DIFFUSE_TRANSMISSION_AVAILABLE
-  let transmitted = transmission * (max(-signedNDotL, 0.0) / 3.14159265);
-  return DirectLobes((diffuse + specular) * colorTimesIntensity * nDotL + transmitted * colorTimesIntensity,
-    diffuse * colorTimesIntensity * nDotL, specular * colorTimesIntensity * nDotL + transmitted * colorTimesIntensity);
-#else
-  return DirectLobes((diffuse + specular) * colorTimesIntensity * nDotL,
-    diffuse * colorTimesIntensity * nDotL, specular * colorTimesIntensity * nDotL);
-#endif
 }
 
 // Omnidirectional point light: no cone factor.
@@ -236,16 +288,9 @@ fn evalPointLobes(
   colorTimesIntensity : vec3<f32>,
   invRangeSquared     : f32,
   decay               : f32,
+  source              : vec4<f32>,
   worldPos            : vec3<f32>,
-  normal              : vec3<f32>,
-  viewDir             : vec3<f32>,
-  baseColor           : vec3<f32>,
-  metallic            : f32,
-  alphaSq             : f32,
-  F0                  : vec3<f32>,
-  transmission        : vec3<f32>,
-  ms                  : DirectMultiScatterView,
-  useDirectDfgLut: bool,
+  surface             : DirectSurface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
@@ -255,9 +300,8 @@ fn evalPointLobes(
   let l = toLight / sqrt(dSquared);
   let attenuation = evalDistanceAttenuation(dSquared, invRangeSquared, decay, 1e-4);
   return evalPunctualBodyLobes(
-    l, colorTimesIntensity, attenuation,
-    normal, viewDir, baseColor, metallic, alphaSq, F0, transmission,
-    ms, useDirectDfgLut,
+    l, punctualSpecularSource(l, toLight, source, surface.normal, surface.viewDir, surface.alphaSq),
+    colorTimesIntensity, attenuation, surface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
@@ -327,14 +371,9 @@ fn evalPointShadowedLobes(
   colorTimesIntensity : vec3<f32>,
   invRangeSquared     : f32,
   decay               : f32,
+  source              : vec4<f32>,
   worldPos            : vec3<f32>,
-  normal              : vec3<f32>,
-  viewDir             : vec3<f32>,
-  baseColor           : vec3<f32>,
-  metallic            : f32,
-  alphaSq             : f32,
-  F0                  : vec3<f32>,
-  transmission        : vec3<f32>,
+  surface             : DirectSurface,
   shadowAtlasLayer    : i32,
   near                : f32,
   far                 : f32,
@@ -343,16 +382,12 @@ fn evalPointShadowedLobes(
   shadowControls      : vec4<f32>,
   shadowPosition      : vec3<f32>,
   pixel               : vec2<f32>,
-  ms                  : DirectMultiScatterView,
-  useDirectDfgLut: bool,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
 ) -> DirectLobes {
   let lit = evalPointLobes(
-    lightPos, colorTimesIntensity, invRangeSquared, decay,
-    worldPos, normal, viewDir, baseColor, metallic, alphaSq, F0, transmission,
-    ms, useDirectDfgLut,
+    lightPos, colorTimesIntensity, invRangeSquared, decay, source, worldPos, surface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
@@ -360,8 +395,14 @@ fn evalPointShadowedLobes(
   // Unlit (out of range, back-facing without transmission): the shadow
   // factor in [0, 1] can only scale zero, so skip the cube taps.
   if (all(directLobesRadiance(lit) == vec3<f32>(0.0))) { return lit; }
-  return scaleDirectLobes(lit, vec3<f32>(pointShadowVisibility(lightPos, worldPos, normal,
-    shadowAtlasLayer, near, far, depthBias, normalBias, shadowControls, shadowPosition, pixel)));
+  let visibility = pointShadowVisibility(lightPos, worldPos, surface.normal,
+    shadowAtlasLayer, near, far, depthBias, normalBias, shadowControls, shadowPosition, pixel);
+  var result = scaleDirectLobes(lit, vec3f(visibility));
+  if (subsurfaceMaterial.enabled && !subsurfaceMaterial.preintegrated && visibility > 0.0 && visibility < 1.0) {
+    result.radiance += punctualTransmissionCorrection(lightPos - worldPos, surface.normal, surface.viewDir,
+      colorTimesIntensity, invRangeSquared, decay, visibility, visibility, visibility);
+  }
+  return result;
 }
 
 fn pointShadowVisibility(
@@ -420,16 +461,9 @@ fn evalSpotLobes(
   cosOuter            : f32,
   invRangeSquared     : f32,
   decay               : f32,
+  source              : vec4<f32>,
   worldPos            : vec3<f32>,
-  normal              : vec3<f32>,
-  viewDir             : vec3<f32>,
-  baseColor           : vec3<f32>,
-  metallic            : f32,
-  alphaSq             : f32,
-  F0                  : vec3<f32>,
-  transmission        : vec3<f32>,
-  ms                  : DirectMultiScatterView,
-  useDirectDfgLut: bool,
+  surface             : DirectSurface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
@@ -439,9 +473,8 @@ fn evalSpotLobes(
   let l = toLight / sqrt(dSquared);
   let attenuation = evalDistanceAttenuation(dSquared, invRangeSquared, decay, 1e-4);
   let body = evalPunctualBodyLobes(
-    l, colorTimesIntensity, attenuation,
-    normal, viewDir, baseColor, metallic, alphaSq, F0, transmission,
-    ms, useDirectDfgLut,
+    l, punctualSpecularSource(l, toLight, source, surface.normal, surface.viewDir, surface.alphaSq),
+    colorTimesIntensity, attenuation, surface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
@@ -475,6 +508,18 @@ fn evalSpotLobes(
 // degenerate `lightViewProj` (near-zero spot direction) yields NaN UVs; the
 // `>= 0 && <= 1` form is false for NaN, so the fragment returns fully lit
 // (shadowFactor = 1.0) instead of a hard-black artifact.
+fn punctualTransmissionCorrection(toLight : vec3f, normal : vec3f, viewDir : vec3f,
+    radiance : vec3f, invRangeSquared : f32, decay : f32, surfaceVisibility : f32,
+    transmissionVisibility : f32, optical : f32) -> vec3f {
+  let distanceSquared = max(dot(toLight, toLight), 1e-4);
+  let l = toLight * inverseSqrt(distanceSquared);
+  let nl = dot(normal, l);
+  let vl = dot(viewDir, l);
+  let attenuation = evalDistanceAttenuation(distanceSquared, invRangeSquared, decay, 1e-4);
+  return (subsurfaceTransmission(nl, vl, optical) * transmissionVisibility -
+    subsurfaceTransmission(nl, vl, 1.0) * surfaceVisibility) * radiance * attenuation;
+}
+
 fn evalSpotShadowedLobes(
   lightPos            : vec3<f32>,
   lightDir            : vec3<f32>,
@@ -483,14 +528,9 @@ fn evalSpotShadowedLobes(
   cosOuter            : f32,
   invRangeSquared     : f32,
   decay               : f32,
+  source              : vec4<f32>,
   worldPos            : vec3<f32>,
-  normal              : vec3<f32>,
-  viewDir             : vec3<f32>,
-  baseColor           : vec3<f32>,
-  metallic            : f32,
-  alphaSq             : f32,
-  F0                  : vec3<f32>,
-  transmission        : vec3<f32>,
+  surface             : DirectSurface,
   lightViewProj       : mat4x4<f32>,
   shadowAtlasTile     : i32,
   depthBias           : f32,
@@ -498,16 +538,13 @@ fn evalSpotShadowedLobes(
   shadowControls      : vec4<f32>,
   shadowIntensity     : f32,
   pixel               : vec2<f32>,
-  ms                  : DirectMultiScatterView,
-  useDirectDfgLut: bool,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
 ) -> DirectLobes {
   let body = evalSpotLobes(
-    lightPos, lightDir, colorTimesIntensity, cosInner, cosOuter, invRangeSquared, decay,
-    worldPos, normal, viewDir, baseColor, metallic, alphaSq, F0, transmission,
-    ms, useDirectDfgLut,
+    lightPos, lightDir, colorTimesIntensity, cosInner, cosOuter, invRangeSquared, decay, source,
+    worldPos, surface,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
@@ -517,8 +554,29 @@ fn evalSpotShadowedLobes(
   // transmission) stays zero under any shadow factor; skip the PCF taps.
   if (all(directLobesRadiance(body) == vec3<f32>(0.0))) { return body; }
 
-  return scaleDirectLobes(body, vec3<f32>(spotShadowVisibility(lightPos, worldPos, normal,
-    lightViewProj, shadowAtlasTile, depthBias, normalBias, shadowControls, shadowIntensity, pixel)));
+  let surfaceVisibility = spotShadowVisibility(lightPos, worldPos, surface.normal,
+    lightViewProj, shadowAtlasTile, depthBias, normalBias, shadowControls, shadowIntensity, pixel);
+  var result = scaleDirectLobes(body, vec3f(surfaceVisibility));
+  if (subsurfaceMaterial.enabled && !subsurfaceMaterial.preintegrated) {
+    let clip = lightViewProj * vec4f(worldPos, 1.0);
+    let coord = clip.xyz / clip.w;
+    if (clip.w > 0.0 && all(abs(coord.xy) <= vec2f(1.0)) && coord.z >= 0.0 && coord.z <= 1.0) {
+      let wRow = vec3f(lightViewProj[0].w, lightViewProj[1].w, lightViewProj[2].w);
+      let zRow = vec3f(lightViewProj[0].z, lightViewProj[1].z, lightViewProj[2].z);
+      // Perspective reverse Z = farNdc + B / clip.w, even with a translated light.
+      let farNdc = dot(zRow, wRow) / max(dot(wRow, wRow), 1e-8);
+      let aspect = max(shadowControls.w, 1e-6);
+      let toLight = lightPos - worldPos;
+      let optical = filteredSubsurfaceShadow(spotShadowMap, coord.xy * vec2f(0.5, -0.5) + 0.5,
+        min(vec2f(1.0), vec2f(aspect, 1.0/aspect)), shadowAtlasTile, coord.z,
+        length(toLight) * 100.0, farNdc, true, subsurfaceMaterial.opacity);
+      let visibility = mix(1.0, optical, saturate(shadowIntensity));
+      let cone = evalSpotCone(cosInner, cosOuter, dot(normalize(toLight), -lightDir));
+      result.radiance += punctualTransmissionCorrection(toLight, surface.normal, surface.viewDir, colorTimesIntensity * cone,
+        invRangeSquared, decay, surfaceVisibility, visibility, optical);
+    }
+  }
+  return result;
 }
 
 fn spotShadowVisibility(
@@ -570,159 +628,4 @@ fn spotShadowVisibilityAtClip(
   // multiplier on the light's candela radiance. A value of 1 keeps the
   // sampled visibility fully opaque; 0 leaves the unshadowed body intact.
   return mix(1.0, shadowFactor, clamp(shadowIntensity, 0.0, 1.0));
-}
-
-
-fn evalDirectionalSlot(
-  lightDir            : vec3<f32>,
-  colorTimesIntensity : vec3<f32>,
-  normal              : vec3<f32>,
-  viewDir             : vec3<f32>,
-  baseColor           : vec3<f32>,
-  metallic            : f32,
-  alphaSq             : f32,
-  F0                  : vec3<f32>,
-  transmission        : vec3<f32>,
-  ms                  : DirectMultiScatterView,
-  useDirectDfgLut: bool,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-  directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
-#endif
-) -> vec3<f32> {
-  return directLobesRadiance(evalDirectionalSlotLobes(lightDir, colorTimesIntensity, normal, viewDir, baseColor, metallic, alphaSq, F0, transmission, ms, useDirectDfgLut,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
-#endif
-));
-}
-
-
-fn evalPoint(
-  lightPos            : vec3<f32>,
-  colorTimesIntensity : vec3<f32>,
-  invRangeSquared     : f32,
-  decay               : f32,
-  worldPos            : vec3<f32>,
-  normal              : vec3<f32>,
-  viewDir             : vec3<f32>,
-  baseColor           : vec3<f32>,
-  metallic            : f32,
-  alphaSq             : f32,
-  F0                  : vec3<f32>,
-  transmission        : vec3<f32>,
-  ms                  : DirectMultiScatterView,
-  useDirectDfgLut: bool,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-  directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
-#endif
-) -> vec3<f32> {
-  return directLobesRadiance(evalPointLobes(lightPos, colorTimesIntensity, invRangeSquared, decay, worldPos, normal, viewDir, baseColor, metallic, alphaSq, F0, transmission, ms, useDirectDfgLut,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
-#endif
-));
-}
-
-#ifdef POINT_SHADOW_AVAILABLE
-
-fn evalPointShadowed(
-  lightPos            : vec3<f32>,
-  colorTimesIntensity : vec3<f32>,
-  invRangeSquared     : f32,
-  decay               : f32,
-  worldPos            : vec3<f32>,
-  normal              : vec3<f32>,
-  viewDir             : vec3<f32>,
-  baseColor           : vec3<f32>,
-  metallic            : f32,
-  alphaSq             : f32,
-  F0                  : vec3<f32>,
-  transmission        : vec3<f32>,
-  shadowAtlasLayer    : i32,
-  near                : f32,
-  far                 : f32,
-  depthBias           : f32,
-  normalBias          : f32,
-  shadowControls      : vec4<f32>,
-  shadowPosition      : vec3<f32>,
-  pixel               : vec2<f32>,
-  ms                  : DirectMultiScatterView,
-  useDirectDfgLut: bool,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-  directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
-#endif
-) -> vec3<f32> {
-  return directLobesRadiance(evalPointShadowedLobes(lightPos, colorTimesIntensity, invRangeSquared, decay, worldPos, normal, viewDir, baseColor, metallic, alphaSq, F0, transmission, shadowAtlasLayer, near, far, depthBias, normalBias, shadowControls, shadowPosition, pixel, ms, useDirectDfgLut,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
-#endif
-));
-}
-#endif
-
-
-fn evalSpot(
-  lightPos            : vec3<f32>,
-  lightDir            : vec3<f32>,
-  colorTimesIntensity : vec3<f32>,
-  cosInner            : f32,
-  cosOuter            : f32,
-  invRangeSquared     : f32,
-  decay               : f32,
-  worldPos            : vec3<f32>,
-  normal              : vec3<f32>,
-  viewDir             : vec3<f32>,
-  baseColor           : vec3<f32>,
-  metallic            : f32,
-  alphaSq             : f32,
-  F0                  : vec3<f32>,
-  transmission        : vec3<f32>,
-  ms                  : DirectMultiScatterView,
-  useDirectDfgLut: bool,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-  directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
-#endif
-) -> vec3<f32> {
-  return directLobesRadiance(evalSpotLobes(lightPos, lightDir, colorTimesIntensity, cosInner, cosOuter, invRangeSquared, decay, worldPos, normal, viewDir, baseColor, metallic, alphaSq, F0, transmission, ms, useDirectDfgLut,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
-#endif
-));
-}
-
-
-fn evalSpotShadowed(
-  lightPos            : vec3<f32>,
-  lightDir            : vec3<f32>,
-  colorTimesIntensity : vec3<f32>,
-  cosInner            : f32,
-  cosOuter            : f32,
-  invRangeSquared     : f32,
-  decay               : f32,
-  worldPos            : vec3<f32>,
-  normal              : vec3<f32>,
-  viewDir             : vec3<f32>,
-  baseColor           : vec3<f32>,
-  metallic            : f32,
-  alphaSq             : f32,
-  F0                  : vec3<f32>,
-  transmission        : vec3<f32>,
-  lightViewProj       : mat4x4<f32>,
-  shadowAtlasTile     : i32,
-  depthBias           : f32,
-  normalBias          : f32,
-  shadowControls      : vec4<f32>,
-  shadowIntensity     : f32,
-  pixel               : vec2<f32>,
-  ms                  : DirectMultiScatterView,
-  useDirectDfgLut: bool,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-  directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
-#endif
-) -> vec3<f32> {
-  return directLobesRadiance(evalSpotShadowedLobes(lightPos, lightDir, colorTimesIntensity, cosInner, cosOuter, invRangeSquared, decay, worldPos, normal, viewDir, baseColor, metallic, alphaSq, F0, transmission, lightViewProj, shadowAtlasTile, depthBias, normalBias, shadowControls, shadowIntensity, pixel, ms, useDirectDfgLut,
-#ifdef DIRECT_DFG_LUT_AVAILABLE
-    directDfgLut, directDfgSampler,
-#endif
-));
 }

@@ -278,7 +278,7 @@ export async function verifyPostProcessDepth(
       meshWithLod = assets
         .create({
           ...geometry,
-          lods: [{ mesh: lower, screenCoverage: 0.02 }],
+          lods: [{ mesh: lower, screenSize: 0.02 }],
         })
         .unwrap();
     }

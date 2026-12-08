@@ -10,6 +10,7 @@ import {
   partDistance,
   partGeometry,
 } from './interference';
+import { SparseGroups } from './mesh-topology';
 import { type Model, model } from './model';
 import type { JointKind, LimitMode, Pose, Range } from './rig';
 
@@ -217,6 +218,18 @@ export interface UnroutableMount {
   readonly parts: readonly string[];
 }
 
+function pointBounds(g: PartGeometry): number[] {
+  const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < g.points.length; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      const v = g.points[i + k] as number;
+      if (v < (b[k] as number)) b[k] = v;
+      if (v > (b[k + 3] as number)) b[k + 3] = v;
+    }
+  }
+  return b;
+}
+
 /**
  * @internal Plan rigid hardware that connects every bound part to the roots at rest. Each
  * joint that needs one gets an element on its locus (a hinge anywhere on its axis, a slide
@@ -250,34 +263,25 @@ export function planHardware(
   const lo = joints.map(() => [Infinity, Infinity, Infinity]);
   const hi = joints.map(() => [-Infinity, -Infinity, -Infinity]);
   const carried = joints.map(() => false);
-  for (const p of parts) {
-    const pts = p.geometry.points;
+  const boxes = geometry.map(pointBounds);
+  const own = joints.map((): number[] => []);
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i] as (typeof parts)[number];
+    const box = boxes[i] as number[];
+    (own[p.joint] as number[]).push(i);
     for (let j = p.joint; j >= 0; j = (joints[j] as HardwareJoint).parent) {
       carried[j] = true;
-      for (let i = 0; i < pts.length; i += 3) {
-        for (let k = 0; k < 3; k++) {
-          const v = pts[i + k] as number;
-          if (v < (lo[j]?.[k] as number)) (lo[j] as number[])[k] = v;
-          if (v > (hi[j]?.[k] as number)) (hi[j] as number[])[k] = v;
-        }
+      const low = lo[j] as number[];
+      const high = hi[j] as number[];
+      for (let k = 0; k < 3; k++) {
+        if ((box[k] as number) < (low[k] as number)) low[k] = box[k] as number;
+        if ((box[k + 3] as number) > (high[k] as number)) high[k] = box[k + 3] as number;
       }
     }
   }
   const radius = joints.map((_, j) => {
     const d = carried[j] ? length(sub(hi[j] as unknown as Tuple3, lo[j] as unknown as Tuple3)) : 0;
     return Math.min(maxSize, Math.max(minSize, fraction * d));
-  });
-  const own = joints.map((_, j) => parts.flatMap((p, i) => (p.joint === j ? [i] : [])));
-  const boxes = geometry.map((g) => {
-    const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-    for (let i = 0; i < g.points.length; i += 3) {
-      for (let k = 0; k < 3; k++) {
-        const v = g.points[i + k] as number;
-        if (v < (b[k] as number)) b[k] = v;
-        if (v > (b[k + 3] as number)) b[k + 3] = v;
-      }
-    }
-    return b;
   });
   const boxDistance = (i: number, c: Tuple3) => {
     const b = boxes[i] as number[];
@@ -788,14 +792,7 @@ export function planHardware(
   for (const piece of pieces) {
     const g = pieceGeometry(piece);
     if (g === undefined) continue;
-    const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-    for (let i = 0; i < g.points.length; i += 3) {
-      for (let k = 0; k < 3; k++) {
-        const v = g.points[i + k] as number;
-        if (v < (b[k] as number)) b[k] = v;
-        if (v > (b[k + 3] as number)) b[k + 3] = v;
-      }
-    }
+    const b = pointBounds(g);
     solids.push({
       owner: piece.joint,
       element: piece.element ?? -1,
@@ -878,19 +875,14 @@ export function planHardware(
 
   /** Posts over a minimum spanning tree of the touch groups among one joint's parts. */
   function joinGroups(j: number, mine: readonly number[]): { count: number; reach: number } {
-    const up = new Map(mine.map((i) => [i, i]));
-    const find = (i: number): number => {
-      let x = i;
-      while (up.get(x) !== x) x = up.get(x) as number;
-      return x;
-    };
+    const groups = new SparseGroups();
     const edges: { a: number; b: number; d: number }[] = [];
     for (let x = 0; x < mine.length; x++) {
       for (let y = x + 1; y < mine.length; y++) {
         const a = mine[x] as number;
         const b = mine[y] as number;
         const d = partDistance(geometry, a, b, placement, postReach, gap);
-        if (d <= gap) up.set(find(a), find(b));
+        if (d <= gap) groups.union(a, b);
         else if (d < Infinity) edges.push({ a, b, d });
       }
     }
@@ -899,7 +891,7 @@ export function planHardware(
     let reach = 0;
     const r = 0.4 * (sizes[j] as number);
     for (const { a, b } of edges) {
-      if (find(a) === find(b)) continue;
+      if (groups.find(a) === groups.find(b)) continue;
       // The closest pair of points first, then posts from other vertices of the nearer
       // part to their closest points on the other, nearest first.
       const A = geometry[a] as PartGeometry;
@@ -939,7 +931,7 @@ export function planHardware(
       // A post sunk into both faces closes the clearance.
       const from = add(pair.onA, scale(axis, -seat));
       const to = add(pair.onB, scale(axis, seat));
-      up.set(find(a), find(b));
+      groups.union(a, b);
       addRod(j, from, to, r);
       addSeat(j, a, r);
       addSeat(j, b, r);
@@ -948,7 +940,12 @@ export function planHardware(
     }
     // Groups other than the largest stayed apart (no clear post within `reach`).
     const members = new Map<number, number[]>();
-    for (const i of mine) members.set(find(i), [...(members.get(find(i)) ?? []), i]);
+    for (const i of mine) {
+      const root = groups.find(i);
+      const group = members.get(root);
+      if (group === undefined) members.set(root, [i]);
+      else group.push(i);
+    }
     const sorted = [...members.values()].sort(
       (x, y) => y.length - x.length || (x[0] as number) - (y[0] as number),
     );

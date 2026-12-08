@@ -38,10 +38,21 @@ const packed = new Uint32Array([
   0x05d43b1d, 0x06d53aa0, 0x075a3a08, 0x075e395d, 0x06f738aa, 0x064837f4, 0x057636ac, 0x049f3586,
 ]);
 
-/** Independent upload bytes; explicit endianness preserves the packed RG16F contract. */
-export function directDfgLutBytes(): Uint8Array {
-  const bytes = new Uint8Array(packed.byteLength);
+/** Serialize the RG16F table little-endian, optionally into a padded GPU row or NdotV-first view. */
+export function directDfgLutBytes(
+  bytesPerRow = DIRECT_DFG_LUT_SIZE * Uint32Array.BYTES_PER_ELEMENT,
+  xAxis: 'roughness' | 'NdotV' = 'roughness',
+): Uint8Array {
+  if (!Number.isSafeInteger(bytesPerRow) || bytesPerRow < DIRECT_DFG_LUT_SIZE * 4)
+    throw new RangeError('A DFG row must fit all RG16F texels');
+  const bytes = new Uint8Array(bytesPerRow * DIRECT_DFG_LUT_SIZE);
   const view = new DataView(bytes.buffer);
-  for (const [index, word] of packed.entries()) view.setUint32(index * 4, word, true);
+  const xStep = xAxis === 'roughness' ? 1 : DIRECT_DFG_LUT_SIZE;
+  const yStep = xAxis === 'roughness' ? DIRECT_DFG_LUT_SIZE : 1;
+  for (let y = 0; y < DIRECT_DFG_LUT_SIZE; y++) {
+    for (let x = 0; x < DIRECT_DFG_LUT_SIZE; x++) {
+      view.setUint32(y * bytesPerRow + x * 4, packed[x * xStep + y * yStep] as number, true);
+    }
+  }
   return bytes;
 }

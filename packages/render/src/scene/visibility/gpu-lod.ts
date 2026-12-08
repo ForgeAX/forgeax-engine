@@ -1,6 +1,11 @@
 import { GPU_SCENE_LAYOUTS, gpuSceneFieldOffset } from '../../gpu-scene-schema';
 import { type LodSelection, selectLod } from './lod-selector';
 export const GPU_LOD_ROW_LAYOUT = GPU_SCENE_LAYOUTS.lod;
+/**
+ * Row zero's screen size: the largest finite f32. Selection never reads it;
+ * it only keeps the chain strictly decreasing when a lower level is above 1.
+ */
+export const GPU_LOD_ROOT_SCREEN_SIZE = 3.4028234663852886e38;
 
 interface LodDrawRange {
   readonly firstIndex: number;
@@ -12,63 +17,61 @@ interface GpuLodRowsInput {
   readonly generation: number;
   readonly hysteresis: number;
   readonly ranges: readonly LodDrawRange[];
-  /** Absolute projected-height thresholds, including root at index zero. */
-  readonly coverages: readonly number[];
+  /**
+   * Screen sizes (sphere diameter over view height) that introduce each level,
+   * root first: positive, finite and strictly decreasing. Lower levels may
+   * exceed 1; producers give the root {@link GPU_LOD_ROOT_SCREEN_SIZE}.
+   */
+  readonly screenSizes: readonly number[];
   readonly ready: readonly boolean[];
 }
 
 export interface GpuLodRow extends LodDrawRange {
   readonly generation: number;
   readonly level: number;
-  readonly screenCoverage: number;
+  readonly screenSize: number;
   readonly hysteresis: number;
   readonly ready: boolean;
 }
 
 function finiteInteger(value: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < 0) {
+  if (!Number.isSafeInteger(value) || value < 0)
     throw new RangeError(`${label} must be a non-negative safe integer`);
-  }
   return value;
 }
 
-function finiteFraction(value: number, label: string): number {
-  if (!Number.isFinite(value) || value < 0 || value > 1) {
-    throw new RangeError(`${label} must be in [0, 1]`);
-  }
+function positiveFinite(value: number, label: string): number {
+  if (!Number.isFinite(value) || value <= 0)
+    throw new RangeError(`${label} must be finite and positive`);
   return value;
 }
 
 /** Projects one stable row per draw range; it never contains a per-view choice. */
 export function buildGpuLodRows(input: GpuLodRowsInput): readonly GpuLodRow[] {
-  if (!Number.isSafeInteger(input.generation) || input.generation < 0) {
-    throw new RangeError('generation must be a non-negative safe integer');
-  }
-  if (input.ranges.length === 0 || input.ranges.length !== input.coverages.length) {
-    throw new RangeError('ranges and coverages must have the same non-zero length');
-  }
-  if (input.ready.length !== input.ranges.length) {
+  const generation = finiteInteger(input.generation, 'generation');
+  if (input.ranges.length === 0 || input.ranges.length !== input.screenSizes.length)
+    throw new RangeError('ranges and screenSizes must have the same non-zero length');
+  if (input.ready.length !== input.ranges.length)
     throw new RangeError('ready must have one value for every LOD range');
-  }
-  if (!Number.isFinite(input.hysteresis) || input.hysteresis < 0 || input.hysteresis >= 1) {
+  if (!Number.isFinite(input.hysteresis) || input.hysteresis < 0 || input.hysteresis >= 1)
     throw new RangeError('hysteresis must be in [0, 1)');
-  }
-  let previousCoverage = 1;
+  let previousSize = Number.POSITIVE_INFINITY;
   return Object.freeze(
     input.ranges.map((range, level) => {
-      const coverage = finiteFraction(input.coverages[level] ?? Number.NaN, `coverage[${level}]`);
-      if (level === 0 && coverage !== 1) throw new RangeError('root coverage must be 1');
-      if (level > 0 && coverage >= previousCoverage) {
-        throw new RangeError('LOD coverages must be strictly decreasing');
-      }
-      previousCoverage = coverage;
+      const screenSize = positiveFinite(
+        input.screenSizes[level] ?? Number.NaN,
+        `screenSizes[${level}]`,
+      );
+      if (screenSize >= previousSize)
+        throw new RangeError('LOD screenSizes must be strictly decreasing');
+      previousSize = screenSize;
       return Object.freeze({
-        generation: input.generation,
+        generation,
         level,
         firstIndex: finiteInteger(range.firstIndex, `ranges[${level}].firstIndex`),
         indexCount: finiteInteger(range.indexCount, `ranges[${level}].indexCount`),
         baseVertex: Number.isSafeInteger(range.baseVertex) ? range.baseVertex : 0,
-        screenCoverage: coverage,
+        screenSize,
         hysteresis: input.hysteresis,
         ready: input.ready[level] === true,
       });
@@ -82,7 +85,7 @@ const LEVEL = LOD_FIELD('level');
 const FIRST_INDEX = LOD_FIELD('firstIndex');
 const INDEX_COUNT = LOD_FIELD('indexCount');
 const BASE_VERTEX = LOD_FIELD('baseVertex');
-const SCREEN_COVERAGE = LOD_FIELD('screenCoverage');
+const SCREEN_SIZE = LOD_FIELD('screenSize');
 const HYSTERESIS = LOD_FIELD('hysteresis');
 const READY = LOD_FIELD('ready');
 
@@ -93,7 +96,7 @@ export function writeGpuLodRow(view: DataView, offset: number, row: GpuLodRow): 
   view.setUint32(offset + FIRST_INDEX, row.firstIndex, true);
   view.setUint32(offset + INDEX_COUNT, row.indexCount, true);
   view.setInt32(offset + BASE_VERTEX, row.baseVertex, true);
-  view.setFloat32(offset + SCREEN_COVERAGE, row.screenCoverage, true);
+  view.setFloat32(offset + SCREEN_SIZE, row.screenSize, true);
   view.setFloat32(offset + HYSTERESIS, row.hysteresis, true);
   view.setUint32(offset + READY, row.ready ? 1 : 0, true);
 }

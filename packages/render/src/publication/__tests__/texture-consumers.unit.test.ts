@@ -4,7 +4,7 @@ import { preparedSnapshot } from '../../__tests__/gpu-driven-production-fixture'
 import { MaterialResource } from '../../material-resource';
 import type { MaterialSnapshot } from '../../render-system-extract';
 import { CanvasTexture } from '../../textures/canvas-texture';
-import { projectTextureConsumers, TextureConsumerEdits } from '../texture-consumers';
+import { projectTextureConsumers, TextureConsumerEdits } from '../publisher';
 
 it('keeps candidate texture consumer changes separate from the accepted roster', () => {
   const row = preparedSnapshot(5, 1);

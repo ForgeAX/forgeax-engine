@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Vec3, WaterBodyAsset } from '../contracts.js';
 import {
+  nearestLiveWaterSplineKey,
   nearestPreparedWaterSplineKey,
   prepareWaterQuerySpline,
   type WaterQuerySplinePreparation,
@@ -62,6 +63,27 @@ function originalLinearNearestKey(
 }
 
 describe('admitted spline nearest-key preparation', () => {
+  it('preserves the borrowed closing key when a closed seam has two addresses', () => {
+    const corners: Vec3[] = [
+      [0, 0, 0],
+      [3, 1, 2],
+      [7, 1, 4],
+      [9, 0, 5],
+    ];
+    const points = corners.map((p, i) => ({
+      ...point(i, p, 'curve-custom-tangent'),
+      arriveTangentM: [1, 1, -1] as const,
+      leaveTangentM: [1, 2, 1] as const,
+    }));
+    expect(nearestLiveWaterSplineKey(points, true, [-0.8, 0, -0.8])).toBe(4);
+    expect(
+      nearestPreparedWaterSplineKey(
+        prepareWaterQuerySpline({ points, closed: true }),
+        [-0.8, 0, -0.8],
+      ),
+    ).toBe(0);
+  });
+
   it.each([
     [0, 0, 0],
     [1e9, -2e9, 3e9],

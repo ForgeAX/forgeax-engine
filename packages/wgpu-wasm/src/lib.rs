@@ -9,8 +9,7 @@
 //   - naga.rs  — naga 30 three-phase shader pipeline (parse / validate /
 //                emit_reflection) with opaque ParsedModule / ValidatedModule
 //                handles. Consumed by @forgeax/engine-naga thin shell.
-//   - errors.rs — shared helpers for wasm-bindgen <-> JS error marshalling
-//                across both surfaces.
+//   - kernel.rs — scene planning, frame recording, and device execution.
 //
 // Form invariants (plan-strategy D-P1 / D-P2 + research F-1 / F-2 / F-3):
 //
@@ -27,11 +26,12 @@
 use wasm_bindgen::prelude::*;
 
 mod compose;
-mod errors;
+mod kernel;
 mod naga;
 mod rhi;
 
 pub use crate::compose::*;
+pub use crate::kernel::*;
 pub use crate::naga::*;
 pub use crate::rhi::*;
 

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   API_FILE_MAX_BYTES,
@@ -10,14 +10,24 @@ import {
   apiDomain,
   checkApiIndex,
   renderApiIndex,
-  renderApiReference,
   writeApiReference,
 } from '../sdk-api-index.mjs';
 
 const root = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
 
+// Each check reads the same source-generated publication. Regenerate only when
+// exercising the independent verifier against the contents of a directory.
+const output = mkdtempSync(resolve(tmpdir(), 'forgeax-api-index-'));
+let files;
+before(() => {
+  files = Object.fromEntries(
+    writeApiReference(output).map(([path]) => [path, readFileSync(resolve(output, path), 'utf8')]),
+  );
+});
+after(() => rmSync(output, { recursive: true, force: true }));
+
 test('generated API index validates Engine source signatures', () => {
-  assert.deepEqual(checkApiIndex(), []);
+  assert.deepEqual(checkApiIndex(output), []);
 });
 
 test('renders source signatures, component fields and gotcha references', () => {
@@ -36,7 +46,7 @@ test('renders source signatures, component fields and gotcha references', () => 
 });
 
 test('lists Camera exposure and every Atmosphere field', () => {
-  const index = renderApiIndex();
+  const index = Object.values(files).join('\n');
   assert.match(
     index,
     /`Camera \{[^`]*exposureMode: f32; compensationEv: f32 = 0; rangeEv: array<f32, 2> = \[-8, 8\]; rates: array<f32, 2> = \[3, 1\];/,
@@ -50,7 +60,7 @@ test('lists Camera exposure and every Atmosphere field', () => {
 });
 
 test('lists enum codes beside their names', () => {
-  const index = renderApiIndex();
+  const index = Object.values(files).join('\n');
   assert.match(index, /`CAMERA_EXPOSURE_MODE_AUTO = 1`, `CAMERA_EXPOSURE_MODE_MANUAL = 0`/);
   assert.match(index, /`FogModeValue = \{ exp: 0, exp2: 1, linear: 2 \}`/);
   assert.match(index, /mode: enum FogModeValue = FogModeValue\.exp;/);
@@ -77,7 +87,6 @@ test('game onboarding links the API index', () => {
 });
 
 test('splits the reference into a directory and small domain files it links', () => {
-  const files = renderApiReference();
   const index = files[API_INDEX_FILE];
   const linked = [...index.matchAll(/\]\((api\/[a-z0-9-]+\.md)\)/g)].map((match) => match[1]);
   assert.deepEqual(
@@ -114,11 +123,13 @@ test('splits the reference into a directory and small domain files it links', ()
 test('explicitly selected documents must exist and match source generation', () => {
   const directory = mkdtempSync(resolve(tmpdir(), 'forgeax-api-index-'));
   try {
-    assert.match(checkApiIndex(directory).join('\n'), /missing or stale/);
-    writeApiReference(directory);
-    assert.deepEqual(checkApiIndex(directory), []);
+    cpSync(output, directory, { recursive: true });
+    rmSync(resolve(directory, 'api/play.md'));
     writeFileSync(resolve(directory, 'api/render.md'), '# Stale index');
-    assert.match(checkApiIndex(directory).join('\n'), /api[\\/]render\.md: missing or stale/);
+    const failures = checkApiIndex(directory);
+    assert.equal(failures.length, 2);
+    assert.ok(failures.some((failure) => /api[\\/]play\.md: missing or stale/.test(failure)));
+    assert.ok(failures.some((failure) => /api[\\/]render\.md: missing or stale/.test(failure)));
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

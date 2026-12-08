@@ -4,6 +4,7 @@ import { extname, resolve } from 'node:path';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import ts from 'typescript';
 import type { AnyScriptablePackDefinition, PackAuthoringError } from './pack-authoring.js';
+import { typeOnlyModuleSpecifiers } from './pack-authoring-literals.js';
 import type { ScriptablePackSourceClosureEntry } from './scriptable-pack.js';
 import { relativeScriptableImportCandidates } from './scriptable-pack-relative-import.js';
 
@@ -412,14 +413,8 @@ function sourceSyntax(bytes: Uint8Array, digest: string): SourceSyntax {
   // keeps unrelated runtime modules (and their edits) out of the source closure
   // and its product DDC key. Mixed or inline `type` specifiers stay conservative.
   if (/\b(?:import|export)\s+type\b/.test(text))
-    for (const statement of ts.createSourceFile('pack-source.ts', text, ts.ScriptTarget.Latest)
-      .statements) {
-      const typeOnly =
-        (ts.isImportDeclaration(statement) && statement.importClause?.isTypeOnly === true) ||
-        (ts.isExportDeclaration(statement) && statement.isTypeOnly);
-      if (!typeOnly || statement.moduleSpecifier === undefined) continue;
-      if (!ts.isStringLiteral(statement.moduleSpecifier)) continue;
-      const index = imports.indexOf(statement.moduleSpecifier.text);
+    for (const specifier of typeOnlyModuleSpecifiers(text)) {
+      const index = imports.indexOf(specifier);
       if (index >= 0) imports.splice(index, 1);
     }
   // Detach scanner substrings and freeze public arrays before sharing the fact.

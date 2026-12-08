@@ -71,6 +71,16 @@ pub(crate) struct Context<'a> {
 
     pub symbol_table: crate::front::SymbolTable<String, VariableReference>,
     pub samplers: FastHashMap<Handle<Expression>, Handle<Expression>>,
+    /// Pointers to WebGL `bool` uniforms, which load as `uint`.
+    pub webgl_bools: crate::FastHashSet<Handle<Expression>>,
+    /// WebGL 2D sampler parameters and the hidden `bool` argument that says
+    /// whether the caller's image has a flipped origin.
+    pub webgl_flips: FastHashMap<Handle<Expression>, Handle<Expression>>,
+    /// Parsing the WebGL dialect, whose sampler parameters are combined samplers.
+    pub webgl: bool,
+    /// Pointers to WebGL uniform arrays stored in `vec4` slots, with the
+    /// component count of the element the source declared.
+    pub webgl_padded: FastHashMap<Handle<Expression>, u8>,
 
     pub const_typifier: Typifier,
     pub typifier: Typifier,
@@ -103,6 +113,10 @@ impl<'a> Context<'a> {
 
             symbol_table: crate::front::SymbolTable::default(),
             samplers: FastHashMap::default(),
+            webgl_bools: Default::default(),
+            webgl_flips: FastHashMap::default(),
+            webgl: frontend.webgl.is_some(),
+            webgl_padded: FastHashMap::default(),
 
             const_typifier: Typifier::new(),
             typifier: Typifier::new(),
@@ -164,13 +178,22 @@ impl<'a> Context<'a> {
             kind,
             entry_arg,
             mutable,
+            sampler,
+            as_bool,
+            padded,
         }: GlobalLookup,
     ) -> Result<()> {
         let (expr, load, constant) = match kind {
             GlobalLookupKind::Variable(v) => {
                 let span = self.module.global_variables.get_span(v);
+                let expr = self.add_expression(Expression::GlobalVariable(v), span)?;
+                if let Some(sampler) = sampler {
+                    // A combined sampler samples through its own sampler wherever it is named.
+                    let sampler = self.add_expression(Expression::GlobalVariable(sampler), span)?;
+                    self.samplers.insert(expr, sampler);
+                }
                 (
-                    self.add_expression(Expression::GlobalVariable(v), span)?,
+                    expr,
                     self.module.global_variables[v].space != AddressSpace::Handle,
                     None,
                 )
@@ -220,6 +243,13 @@ impl<'a> Context<'a> {
                 )
             }
         };
+
+        if as_bool {
+            self.webgl_bools.insert(expr);
+        }
+        if let Some(components) = padded {
+            self.webgl_padded.insert(expr, components);
+        }
 
         let var = VariableReference {
             expr,
@@ -348,6 +378,52 @@ impl<'a> Context<'a> {
 
         self.arguments.push(arg);
 
+        // A WebGL sampler parameter is a texture and the sampler it is read
+        // through: one parameter in the source, two arguments in the IR.
+        let combined = match self.module.types[ty].inner {
+            TypeInner::Image { class, .. } if self.webgl => Some(class),
+            _ => None,
+        };
+        if let Some(class) = combined {
+            let span = self.module.types.get_span(ty);
+            let sampler = self.module.types.insert(
+                Type {
+                    name: None,
+                    inner: TypeInner::Sampler {
+                        comparison: matches!(class, crate::ImageClass::Depth { .. }),
+                    },
+                },
+                span,
+            );
+            self.arguments.push(FunctionArgument {
+                name: name_meta
+                    .as_ref()
+                    .map(|&(ref name, _)| alloc::format!("{name}_sampler")),
+                ty: sampler,
+                binding: None,
+            });
+        }
+        // A 2D sampler parameter also takes whether its caller's image is
+        // flipped, so the callee reads the texels its caller's lookup would.
+        let flippable = self.webgl && webgl_flippable(&self.module.types[ty].inner);
+        if flippable {
+            let span = self.module.types.get_span(ty);
+            let flag = self.module.types.insert(
+                Type {
+                    name: None,
+                    inner: TypeInner::Scalar(Scalar::BOOL),
+                },
+                span,
+            );
+            self.arguments.push(FunctionArgument {
+                name: name_meta
+                    .as_ref()
+                    .map(|&(ref name, _)| alloc::format!("{name}_flipped")),
+                ty: flag,
+                binding: None,
+            });
+        }
+
         self.parameters_info.push(ParameterInfo {
             qualifier,
             depth: false,
@@ -355,6 +431,16 @@ impl<'a> Context<'a> {
 
         if let Some((name, meta)) = name_meta {
             let expr = self.add_expression(Expression::FunctionArgument(index as u32), meta)?;
+            if combined.is_some() {
+                let sampler =
+                    self.add_expression(Expression::FunctionArgument(index as u32 + 1), meta)?;
+                self.samplers.insert(expr, sampler);
+            }
+            if flippable {
+                let flag =
+                    self.add_expression(Expression::FunctionArgument(index as u32 + 2), meta)?;
+                self.webgl_flips.insert(expr, flag);
+            }
             let mutable = qualifier != ParameterQualifier::Const && !opaque;
             let load = qualifier.is_lhs();
 
@@ -580,6 +666,45 @@ impl<'a> Context<'a> {
                     .unwrap_or_else(|| {
                         self.add_expression(Expression::Access { base, index }, meta)
                     })?;
+
+                // An element of a padded WebGL uniform array is the leading
+                // components of its `vec4` slot.
+                let pointer = match self.webgl_padded.get(&base).copied() {
+                    Some(1) => self.add_expression(
+                        Expression::AccessIndex {
+                            base: pointer,
+                            index: 0,
+                        },
+                        meta,
+                    )?,
+                    Some(_) if ExprPos::Rhs == pos => {
+                        let slot = self.add_expression(Expression::Load { pointer }, meta)?;
+                        let pair = self.add_expression(
+                            Expression::Swizzle {
+                                size: VectorSize::Bi,
+                                vector: slot,
+                                pattern: [
+                                    crate::SwizzleComponent::X,
+                                    crate::SwizzleComponent::Y,
+                                    crate::SwizzleComponent::X,
+                                    crate::SwizzleComponent::X,
+                                ],
+                            },
+                            meta,
+                        )?;
+                        return Ok((Some(pair), meta));
+                    }
+                    Some(_) => {
+                        frontend.errors.push(Error {
+                            kind: ErrorKind::SemanticError(
+                                "a vec2 uniform array element must be read whole".into(),
+                            ),
+                            meta,
+                        });
+                        pointer
+                    }
+                    None => pointer,
+                };
 
                 if ExprPos::Rhs == pos {
                     let resolved = self.resolve_type(pointer, meta)?;
@@ -1060,7 +1185,20 @@ impl<'a> Context<'a> {
                     }
                 }
                 _ if var.load => {
-                    self.add_expression(Expression::Load { pointer: var.expr }, meta)?
+                    let value =
+                        self.add_expression(Expression::Load { pointer: var.expr }, meta)?;
+                    if self.webgl_bools.contains(&var.expr) {
+                        self.add_expression(
+                            Expression::As {
+                                expr: value,
+                                kind: crate::ScalarKind::Bool,
+                                convert: Some(crate::BOOL_WIDTH),
+                            },
+                            meta,
+                        )?
+                    } else {
+                        value
+                    }
                 }
                 ExprPos::Rhs => {
                     if let Some((constant, _)) = self.is_const.then_some(var.constant).flatten() {
@@ -1547,4 +1685,17 @@ impl StmtContext {
             hir_exprs: Arena::new(),
         }
     }
+}
+
+/// Whether a WebGL sampler of this type can name a flipped image: only a
+/// plain 2D color sampler is ever declared over one.
+pub(super) const fn webgl_flippable(inner: &TypeInner) -> bool {
+    matches!(
+        *inner,
+        TypeInner::Image {
+            dim: crate::ImageDimension::D2,
+            arrayed: false,
+            class: crate::ImageClass::Sampled { .. },
+        }
+    )
 }

@@ -212,11 +212,10 @@ export class RhiNullRenderPassEncoder implements RhiRenderPassEncoder {
       const bundle = bundles.get(handle);
       if (bundle === undefined)
         return err(
-          new RhiError({
-            code: 'rhi-not-available',
-            expected: 'a render bundle from this device',
-            hint: 'use createRenderBundleEncoder().finish()',
-          }),
+          RhiError.unavailable(
+            'a render bundle from this device',
+            'use createRenderBundleEncoder().finish()',
+          ),
         );
       drawCount += bundle.draws;
       bindGroupCount += bundle.bindGroups;

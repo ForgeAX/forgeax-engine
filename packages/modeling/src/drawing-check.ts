@@ -1,8 +1,15 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
+import {
+  type RustDrawingErrorPayload,
+  type RustEditMesh,
+  rustDrawingMaskIoU,
+  rustDrawingPerspectiveIoU,
+  rustDrawingSilhouetteIoU,
+} from '@forgeax/modeling-kernel';
 import { maxOf, minOf } from './arrays';
 import { compareLines, outlineDeviation, spanDeviation } from './contour';
 import { planeCut } from './cut';
-import { atan2, hypot2, hypot3 } from './dmath';
+import { atan2, hypot2 } from './dmath';
 import {
   type BaseView,
   chain,
@@ -15,10 +22,20 @@ import {
   sectionSegments,
 } from './drawing';
 import { LINE_COVERAGE } from './edge-flow';
-import { type ModelingError, modelingError } from './errors';
-import { decodeSnapshot } from './fxem';
+import {
+  invalidArgument,
+  type ModelingError,
+  type ModelingErrorCode,
+  modelingError,
+} from './errors';
 import type { Tuple3 } from './geom';
 import type { EditMesh } from './mesh';
+import {
+  decodeFxemToRustStore,
+  kernelErrorToModelingError,
+  type RustEditMeshStore,
+  syncTsToRust,
+} from './mesh-store-rust';
 import type { Model } from './model';
 import { curvePoint } from './nurbs';
 import type { Point2 } from './primitives';
@@ -26,6 +43,7 @@ import { SurfaceQuery } from './shrinkwrap';
 import type { FeatureLine } from './surface-quality';
 import {
   fromView,
+  ORTHO_VIEWS,
   type OrthoView,
   type PerspectiveView,
   perspectiveFrame,
@@ -86,76 +104,57 @@ export interface MaskIoU {
   readonly onlyB: number;
 }
 
-/** Intersection over union of two boolean masks of equal size; two empty masks score 1. */
-export function maskIoU(a: Uint8Array, b: Uint8Array): Result<MaskIoU, ModelingError> {
-  if (a.length !== b.length) {
-    return err(
-      modelingError('model-invalid-argument', 'masks of equal size', { a: a.length, b: b.length }),
-    );
-  }
-  let both = 0;
-  let onlyA = 0;
-  let onlyB = 0;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i] !== 0;
-    const y = b[i] !== 0;
-    if (x && y) both++;
-    else if (x) onlyA++;
-    else if (y) onlyB++;
-  }
-  const union = both + onlyA + onlyB;
-  return ok({ iou: union === 0 ? 1 : both / union, onlyA, onlyB });
-}
-
-interface Grid {
-  readonly u0: number;
-  readonly v0: number;
-  readonly w: number;
-  readonly h: number;
-  readonly cell: number;
-}
-
-/** Even-odd fill of a polygon into a mask by cell centres (OR into existing cells). */
-function fill(mask: Uint8Array, g: Grid, poly: readonly Point2[]): void {
-  if (poly.length < 3) return;
-  const vs = poly.map((p) => p[1]);
-  const j0 = Math.max(0, Math.floor((minOf(vs) - g.v0) / g.cell));
-  const j1 = Math.min(g.h - 1, Math.ceil((maxOf(vs) - g.v0) / g.cell));
-  for (let j = j0; j <= j1; j++) {
-    const y = g.v0 + (j + 0.5) * g.cell;
-    const xs: number[] = [];
-    for (let k = 0; k < poly.length; k++) {
-      const a = poly[k] as Point2;
-      const b = poly[(k + 1) % poly.length] as Point2;
-      if (a[1] > y === b[1] > y) continue;
-      xs.push(a[0] + ((y - a[1]) * (b[0] - a[0])) / (b[1] - a[1]));
-    }
-    xs.sort((p, q) => p - q);
-    for (let k = 0; k + 1 < xs.length; k += 2) {
-      const i0 = Math.max(0, Math.ceil(((xs[k] as number) - g.u0) / g.cell - 0.5));
-      const i1 = Math.min(g.w - 1, Math.floor(((xs[k + 1] as number) - g.u0) / g.cell - 0.5));
-      for (let i = i0; i <= i1; i++) mask[j * g.w + i] = 1;
-    }
-  }
-}
-
-/** Projected face loops of a mesh in an ortho view. */
-function projectedFaces(mesh: EditMesh, view: OrthoView | ViewFrame): Point2[][] {
-  return mesh.faces().map((f) =>
-    mesh.faceVertices(f).map((v) => {
-      const q = toView(view, mesh.position(v));
-      return [q[0], q[1]] as Point2;
-    }),
+function drawingErrorToModelingError(error: RustDrawingErrorPayload): ModelingError {
+  return modelingError(
+    error.code as ModelingErrorCode,
+    error.expected,
+    error.detail,
+    error.hint ?? undefined,
   );
 }
 
-/** A session or an FXEM snapshot as its mesh. */
-function meshOf(subject: Model | Uint8Array): Result<EditMesh, ModelingError> {
-  return subject instanceof Uint8Array ? decodeSnapshot(subject) : ok(subject.editMesh);
+/** Intersection over union of two boolean masks of equal size; two empty masks score 1. */
+export function maskIoU(a: Uint8Array, b: Uint8Array): Result<MaskIoU, ModelingError> {
+  const res = rustDrawingMaskIoU(a, b);
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (!res.value.ok) return err(drawingErrorToModelingError(res.value.error));
+  return ok(res.value.value);
 }
 
-/** Nearest image depth of a perspective view (fraction of the eye-target distance). */
-const NEAR = 1e-3;
+interface BorrowedRustMesh {
+  readonly mesh: RustEditMesh;
+  readonly owned?: RustEditMeshStore;
+}
+
+/** Borrow a live Rust mesh from a session, or decode/sync one that the caller disposes. */
+function borrowRustMesh(subject: Model | Uint8Array): Result<BorrowedRustMesh, ModelingError> {
+  if (subject instanceof Uint8Array) {
+    const decoded = decodeFxemToRustStore(subject);
+    return decoded.ok ? ok({ mesh: decoded.value.rustMesh, owned: decoded.value }) : decoded;
+  }
+  const live = subject._liveRustStore();
+  if (live !== undefined) return ok({ mesh: live.rustMesh });
+  const synced = syncTsToRust(subject.editMesh);
+  return synced.ok ? ok({ mesh: synced.value.rustMesh, owned: synced.value }) : synced;
+}
+
+function resolveViewFrame(view: OrthoView | ViewFrame): ViewFrame {
+  return typeof view === 'string' ? ORTHO_VIEWS[view] : view;
+}
+
+function rustSilhouetteIoU(
+  mesh: RustEditMesh,
+  view: OrthoView | ViewFrame,
+  outlines: readonly (readonly Point2[])[],
+  cell: number,
+  otherMesh?: RustEditMesh,
+): Result<MaskIoU, ModelingError> {
+  if (!(cell > 0) || !Number.isFinite(cell)) return invalidArgument('cell > 0', { cell });
+  const res = rustDrawingSilhouetteIoU(mesh, resolveViewFrame(view), outlines, cell, otherMesh);
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (!res.value.ok) return err(drawingErrorToModelingError(res.value.error));
+  return ok(res.value.value);
+}
 
 /**
  * Silhouette overlap of a session (or FXEM snapshot) with a reference: an outline drawn in
@@ -170,74 +169,56 @@ export function silhouetteIoU(
   reference: readonly Point2[] | Model | Uint8Array,
   cell = 0.005,
 ): Result<MaskIoU, ModelingError> {
-  const mesh = meshOf(subject);
-  if (!mesh.ok) return mesh;
-  const other = Array.isArray(reference) ? undefined : meshOf(reference as Model | Uint8Array);
-  if (other !== undefined && !other.ok) return other;
-  if (typeof view !== 'string') {
-    if (other === undefined) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
+  const a = borrowRustMesh(subject);
+  if (!a.ok) return a;
+  try {
+    if (typeof view !== 'string') {
+      if (Array.isArray(reference)) {
+        return invalidArgument(
           'a perspective silhouette compares against a session or snapshot',
           {},
           'pass the reference model; drawn outlines belong to ortho views',
-        ),
-      );
+        );
+      }
+      const b = borrowRustMesh(reference as Model | Uint8Array);
+      if (!b.ok) return b;
+      try {
+        return perspectiveIoU(a.value.mesh, b.value.mesh, view);
+      } finally {
+        b.value.owned?.dispose();
+      }
     }
-    return perspectiveIoU(mesh.value, other.value, view);
+    if (Array.isArray(reference)) {
+      return rustSilhouetteIoU(a.value.mesh, view, [reference as readonly Point2[]], cell);
+    }
+    const b = borrowRustMesh(reference as Model | Uint8Array);
+    if (!b.ok) return b;
+    try {
+      return rustSilhouetteIoU(a.value.mesh, view, [], cell, b.value.mesh);
+    } finally {
+      b.value.owned?.dispose();
+    }
+  } finally {
+    a.value.owned?.dispose();
   }
-  const outlines =
-    other === undefined ? [reference as readonly Point2[]] : projectedFaces(other.value, view);
-  return meshSilhouetteIoU(mesh.value, view, outlines, cell);
 }
 
 /** Both meshes' faces filled into one perspective image. */
 function perspectiveIoU(
-  a: EditMesh,
-  b: EditMesh,
+  a: RustEditMesh,
+  b: RustEditMesh,
   view: PerspectiveView,
 ): Result<MaskIoU, ModelingError> {
-  const camera = perspectiveFrame(view);
-  if (camera === undefined) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'a perspective view has eye != target, an up not along the view, fovY in (0, 170) and integer pixels in [8, 4096]',
-        { view },
-      ),
+  if (perspectiveFrame(view) === undefined) {
+    return invalidArgument(
+      'a perspective view has eye != target, an up not along the view, fovY in (0, 170) and integer pixels in [8, 4096]',
+      { view },
     );
   }
-  const { frame, eye, half, pixels } = camera;
-  const dist = hypot3(view.target[0] - eye[0], view.target[1] - eye[1], view.target[2] - eye[2]);
-  const g: Grid = { u0: -half, v0: -half, w: pixels, h: pixels, cell: (2 * half) / pixels };
-  const masks: Uint8Array[] = [];
-  for (const mesh of [b, a]) {
-    const mask = new Uint8Array(pixels * pixels);
-    for (const f of mesh.faces()) {
-      const loop: Point2[] = [];
-      for (const v of mesh.faceVertices(f)) {
-        const p = mesh.position(v);
-        const d: Tuple3 = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
-        const q = toView(frame, d);
-        const z = -q[2];
-        if (!(z > NEAR * dist)) {
-          return err(
-            modelingError(
-              'model-precondition',
-              'every vertex lies in front of the perspective eye',
-              { vertex: p, eye },
-              'move the eye back or aim it at the subject',
-            ),
-          );
-        }
-        loop.push([q[0] / z, q[1] / z]);
-      }
-      fill(mask, g, loop);
-    }
-    masks.push(mask);
-  }
-  return maskIoU(masks[0] as Uint8Array, masks[1] as Uint8Array);
+  const res = rustDrawingPerspectiveIoU(a, b, view);
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (!res.value.ok) return err(drawingErrorToModelingError(res.value.error));
+  return ok(res.value.value);
 }
 
 /** `silhouetteIoU` of a mesh against drawn outlines (the validate path, which holds the session's mesh). */
@@ -247,36 +228,15 @@ function meshSilhouetteIoU(
   outlines: readonly (readonly Point2[])[],
   cell: number,
 ): Result<MaskIoU, ModelingError> {
-  if (!(cell > 0)) return err(modelingError('model-invalid-argument', 'cell > 0', { cell }));
-  const faces = projectedFaces(mesh, view);
-  const pts = [...faces.flat(), ...outlines.flat()];
-  if (pts.length === 0) return ok({ iou: 1, onlyA: 0, onlyB: 0 });
-  let [uMin, vMin, uMax, vMax] = [Infinity, Infinity, -Infinity, -Infinity];
-  for (const p of pts) {
-    uMin = Math.min(uMin, p[0]);
-    vMin = Math.min(vMin, p[1]);
-    uMax = Math.max(uMax, p[0]);
-    vMax = Math.max(vMax, p[1]);
+  if (!(cell > 0) || !Number.isFinite(cell)) return invalidArgument('cell > 0', { cell });
+  const synced = syncTsToRust(mesh);
+  if (!synced.ok) return synced;
+  const store = synced.value;
+  try {
+    return rustSilhouetteIoU(store.rustMesh, view, outlines, cell);
+  } finally {
+    store.dispose();
   }
-  const u0 = uMin - 2 * cell;
-  const v0 = vMin - 2 * cell;
-  const w = Math.ceil((uMax - u0) / cell) + 2;
-  const h = Math.ceil((vMax - v0) / cell) + 2;
-  if (w * h > 16_000_000) {
-    return err(
-      modelingError('model-work-budget', 'a silhouette raster has at most 16M cells', {
-        w,
-        h,
-        cell,
-      }),
-    );
-  }
-  const g: Grid = { u0, v0, w, h, cell };
-  const drawn = new Uint8Array(w * h);
-  const solid = new Uint8Array(w * h);
-  for (const outline of outlines) fill(drawn, g, outline);
-  for (const f of faces) fill(solid, g, f);
-  return maskIoU(drawn, solid);
 }
 
 /** The plane frame of a section view in its own view coordinates (u, v as the drawing reads them). */
@@ -319,7 +279,7 @@ function compare(
   const near = drawn.map((p) => minOf(measured.map((m) => outlineDeviation([p], m, false))));
   const back = spanDeviation(measured.flat(), drawn, reach);
   return {
-    max: Math.max(0, ...near),
+    max: Math.max(0, maxOf(near)),
     back,
     outside: near.filter((d) => d > tolerance).length / Math.max(1, near.length),
   };

@@ -52,17 +52,20 @@ import {
 } from './advanced-collisions';
 import { advancedFftShader } from './advanced-fft-shader';
 import {
+  ADVANCED_GRID_VERTEX_STRIDE,
   buffer,
   compute,
   initializedBuffer,
+  neutralClearPass,
   program,
   read,
+  readbackPass,
   storage,
   texture,
+  textureWithView,
   view,
   write,
 } from './advanced-graph';
-import { ADVANCED_GRID_VERTEX_STRIDE } from './advanced-grid-mesh';
 import { advancedShallowShader } from './advanced-shallow-shader';
 import {
   appendDispersiveOcean,
@@ -235,6 +238,18 @@ type InitializedOcean = Readonly<{
   }>;
 }>;
 
+function sameReceiver(
+  left: Pick<WaterResidualQueryReceiver, 'entity' | 'generation'> | undefined,
+  right: Pick<WaterResidualQueryReceiver, 'entity' | 'generation'> | undefined,
+): boolean {
+  return (
+    left !== undefined &&
+    right !== undefined &&
+    left.entity === right.entity &&
+    left.generation === right.generation
+  );
+}
+
 function receiverSourceStates(
   row: OceanRow,
   previous: readonly ReceiverSourceState[] = [],
@@ -243,11 +258,7 @@ function receiverSourceStates(
   const collisions = row.collisions.value;
   return (row.frame?.queryReceivers ?? []).map((receiver) => {
     const source = dispersiveExternalSources(collisions, receiver);
-    const prior = previous.find(
-      (value) =>
-        value.receiver.entity === receiver.entity &&
-        value.receiver.generation === receiver.generation,
-    );
+    const prior = previous.find((value) => sameReceiver(value.receiver, receiver));
     return {
       receiver,
       sourceIdentity: dispersiveSourceIdentity(source),
@@ -255,9 +266,7 @@ function receiverSourceStates(
         source.roster.length > 0 ||
         prior?.hasHistory === true ||
         (row.frame?.waveImpulses?.some(
-          (impulse) =>
-            impulse.sourceReceiver?.entity !== receiver.entity ||
-            impulse.sourceReceiver?.generation !== receiver.generation,
+          (impulse) => !sameReceiver(impulse.sourceReceiver, receiver),
         ) ??
           false),
     };
@@ -272,11 +281,7 @@ function acceptedQueryReceiversMatch(
     submitted !== undefined &&
     submitted.length === current.length &&
     submitted.length <= 32 &&
-    submitted.every(
-      (row, index) =>
-        row.receiver.entity === current[index]?.entity &&
-        row.receiver.generation === current[index]?.generation,
-    )
+    submitted.every((row, index) => sameReceiver(row.receiver, current[index]))
   );
 }
 
@@ -328,6 +333,44 @@ interface OutputHistory {
   readonly format: 'rgba16float' | 'rgba32float';
   readonly width: number;
   readonly height: number;
+}
+const binds = (...entries: readonly (readonly [number, string])[]) =>
+  entries.map(([binding, resource]) => ({ binding, resource }));
+const shallowOutputNames = (names: ReturnType<typeof waterAdvancedOutputNames>) => [
+  names.grid,
+  names.normal,
+  names.materialGrid,
+  names.materialNormal,
+  names.foam,
+  names.mapping,
+  names.previousGrid,
+  names.previousNormal,
+  names.previousMapping,
+];
+const shallowStagePassName = (
+  prefix: string,
+  task: Pick<WaterAdvancedFrame['stages'][number], 'ordinal' | 'stage'>,
+) => `${prefix}-shallow-${task.ordinal}-${task.stage.toLowerCase().replaceAll(' ', '-')}`;
+function meshBufferPair(
+  verticesName: string,
+  vertexCount: number,
+  trianglesName: string,
+  cellCount: number,
+): RenderFeatureResourceDeclaration[] {
+  return [
+    {
+      kind: 'buffer',
+      name: verticesName,
+      size: vertexCount * ADVANCED_GRID_VERTEX_STRIDE,
+      usage: ['storage', 'vertex', 'copy-src'],
+    },
+    {
+      kind: 'buffer',
+      name: trianglesName,
+      size: cellCount * 6 * 4,
+      usage: ['storage', 'index', 'copy-src'],
+    },
+  ];
 }
 function copyOutputHistory(
   resources: RenderFeatureResourceDeclaration[],
@@ -555,6 +598,7 @@ function shallowOutputs(
   const config = row.recipe.asset.shallowStageConfig;
   const [width, height] = config.gridResolution;
   const names = waterAdvancedOutputNames(row.recipe.guid, row.body.guid, row.worldIdentity);
+  const key = (name: string) => `${name}-b${row.body.generation}-g${generation}`;
   return [
     ...(
       [
@@ -566,61 +610,49 @@ function shallowOutputs(
         [names.materialGrid, 'rgba32float'],
         [names.materialNormal, config.normalRtFormat],
       ] as const
-    ).flatMap(([name, format]) => [
-      texture(
+    ).flatMap(([name, format]) =>
+      textureWithView(
         name,
         width,
         height * (name === names.materialGrid || name === names.materialNormal ? 2 : 1),
         format,
-        `${name}-b${row.body.generation}-g${generation}`,
+        key(name),
         true,
         true,
       ),
-      view(`${name}-view`, name),
-    ]),
-    texture(
-      names.mapping,
-      2,
-      2,
-      'rgba32float',
-      `${names.mapping}-b${row.body.generation}-g${generation}`,
-      true,
-      true,
     ),
-    view(`${names.mapping}-view`, names.mapping),
-    texture(
+    ...textureWithView(names.mapping, 2, 2, 'rgba32float', key(names.mapping), true, true),
+    ...textureWithView(
       names.previousMapping,
       2,
       1,
       'rgba32float',
-      `${names.previousMapping}-b${row.body.generation}-g${generation}`,
+      key(names.previousMapping),
       true,
     ),
-    view(`${names.previousMapping}-view`, names.previousMapping),
   ];
 }
 function shallowStateResources(
   row: PendingShallow,
   generation: number,
-  sides: readonly ('a' | 'b' | 'state')[] = ['a', 'b', 'state'],
+  paused = false,
 ): RenderFeatureResourceDeclaration[] {
   const config = row.recipe.asset.shallowStageConfig;
   const [width, height] = config.gridResolution;
   const prefix = waterAdvancedOutputNames(row.recipe.guid, row.body.guid, row.worldIdentity).prefix;
+  const sides = paused ? ['state'] : ['a', 'b', 'state'];
   return (['grid', 'field', 'foam', 'normals'] as const).flatMap((kind) =>
     sides.flatMap((side) => {
       const name = `${prefix}-${kind}-${side}`;
-      return [
-        texture(
-          name,
-          width,
-          height,
-          kind === 'normals' ? config.normalRtFormat : 'rgba32float',
-          `${name}-b${row.body.generation}-g${generation}`,
-          side === 'state',
-        ),
-        view(`${name}-view`, name),
-      ];
+      const resource = texture(
+        name,
+        width,
+        height,
+        kind === 'normals' ? config.normalRtFormat : 'rgba32float',
+        `${name}-b${row.body.generation}-g${generation}`,
+        paused ? 'retain' : side === 'state',
+      );
+      return paused ? [resource] : [resource, view(`${name}-view`, name)];
     }),
   );
 }
@@ -732,17 +764,7 @@ function pendingShallowWork(
   generation: number | undefined,
 ): RenderFeatureWork {
   const names = waterAdvancedOutputNames(row.recipe.guid, row.body.guid, row.worldIdentity);
-  const outputs = [
-    names.grid,
-    names.normal,
-    names.materialGrid,
-    names.materialNormal,
-    names.foam,
-    names.mapping,
-    names.previousGrid,
-    names.previousNormal,
-    names.previousMapping,
-  ];
+  const outputs = shallowOutputNames(names);
   const resources =
     generation === undefined
       ? outputs.map((name) =>
@@ -750,47 +772,12 @@ function pendingShallowWork(
         )
       : [
           ...shallowOutputs(row, generation),
-          ...shallowStateResources(row, generation, ['state']),
+          ...shallowStateResources(row, generation, true),
           ...shallowMeshResources(row, generation),
         ];
   const passes: RenderFeaturePassDeclaration[] =
-    generation === undefined
-      ? outputs.map((target) => ({
-          kind: 'raster',
-          name: `${target}-neutral`,
-          colorAttachments: [{ target, loadOp: 'clear', storeOp: 'store' }],
-          draws: [],
-        }))
-      : [];
+    generation === undefined ? outputs.map(neutralClearPass) : [];
   if (generation !== undefined) {
-    const retained = ['grid', 'field', 'foam', 'normals'].map(
-      (kind) => `${names.prefix}-${kind}-state`,
-    );
-    const retain = `${names.prefix}-retain-state`;
-    resources.push(
-      program(
-        `${retain}-program`,
-        `${retained.map((_state, index) => `@group(0) @binding(${index}) var state${index}:texture_2d<f32>;`).join('\n')}
-@compute @workgroup_size(1) fn retainState(){}`,
-        'retainState',
-        retained.map((_state, binding) => read(binding)),
-      ),
-      {
-        kind: 'compute-bindings',
-        name: `${retain}-bindings`,
-        program: `${retain}-program`,
-        entries: retained.map((state, binding) => ({ binding, resource: `${state}-view` })),
-      },
-    );
-    // The held graph retains initialized solver state without dispatching a step.
-    passes.push({
-      kind: 'compute',
-      name: retain,
-      enabled: false,
-      program: `${retain}-program`,
-      bindings: `${retain}-bindings`,
-      dispatches: [{ kind: 'direct', entryPoint: 'retainState', workgroups: [1, 1, 1] }],
-    });
     copyOutputHistory(resources, passes, names.prefix, shallowOutputHistory(row));
     const name = `${names.prefix}-hold-outputs`;
     const history = shallowOutputHistory(row).filter((output) => output.current === names.mapping);
@@ -825,10 +812,9 @@ ${history
       name,
       `${name}-program`,
       'holdOutputs',
-      history.flatMap((output, index) => [
-        { binding: index * 2, resource: `${output.previous}-view` },
-        { binding: index * 2 + 1, resource: `${output.current}-view` },
-      ]),
+      history.flatMap((output, index) =>
+        binds([index * 2, `${output.previous}-view`], [index * 2 + 1, `${output.current}-view`]),
+      ),
       Math.max(...history.map((output) => output.width)),
       Math.max(...history.map((output) => output.height)),
     );
@@ -842,21 +828,78 @@ function shallowMeshResources(
 ): RenderFeatureResourceDeclaration[] {
   const [width, height] = row.recipe.asset.shallowStageConfig.gridResolution;
   const prefix = waterAdvancedOutputNames(row.recipe.guid, row.body.guid, row.worldIdentity).prefix;
-  return [
-    {
-      kind: 'buffer',
-      name: `${prefix}-mesh-b${row.body.generation}-g${generation}-vertices`,
-      size: (width + 1) * (height + 1) * ADVANCED_GRID_VERTEX_STRIDE,
-      usage: ['storage', 'vertex', 'copy-src'],
-    },
-    {
-      kind: 'buffer',
-      name: `${prefix}-mesh-b${row.body.generation}-g${generation}-triangles`,
-      size: width * height * 6 * 4,
-      usage: ['storage', 'index', 'copy-src'],
-    },
-  ];
+  return meshBufferPair(
+    `${prefix}-mesh-b${row.body.generation}-g${generation}-vertices`,
+    (width + 1) * (height + 1),
+    `${prefix}-mesh-b${row.body.generation}-g${generation}-triangles`,
+    width * height,
+  );
 }
+function oceanNormalOutputs(
+  names: ReturnType<typeof waterOceanPatchOutputNames>,
+  size: number,
+  generation: number,
+  format: 'rgba16float' | 'rgba32float',
+): RenderFeatureResourceDeclaration[] {
+  return [names.normal, names.previousNormal, names.materialNormal].flatMap((name) =>
+    textureWithView(
+      name,
+      size,
+      size * (name === names.materialNormal ? 2 : 1),
+      format,
+      `${name}-g${generation}-s${size}`,
+      true,
+      true,
+    ),
+  );
+}
+
+function oceanHistories(
+  names: ReturnType<typeof waterOceanPatchOutputNames>,
+  size: number,
+  config: OceanRow['recipe']['asset']['oceanPatchConfig'],
+): OutputHistory[] {
+  const normal: OutputHistory = {
+    current: names.normal,
+    previous: names.previousNormal,
+    format: config.normalRtFormat,
+    width: size,
+    height: size,
+  };
+  return config.algorithm === 'mode-projected-gravity/1'
+    ? [
+        normal,
+        {
+          current: names.grid,
+          previous: names.previousGrid,
+          format: 'rgba32float',
+          width: size,
+          height: size,
+        },
+      ]
+    : [normal];
+}
+
+function publishOceanMaterialHistory(
+  resources: RenderFeatureResourceDeclaration[],
+  passes: RenderFeaturePassDeclaration[],
+  prefix: string,
+  names: ReturnType<typeof waterOceanPatchOutputNames>,
+  histories: readonly OutputHistory[],
+  reset: boolean,
+): void {
+  publishOutputHistory(
+    resources,
+    passes,
+    prefix,
+    histories.map((item) => ({
+      ...item,
+      target: item.current === names.normal ? names.materialNormal : names.materialGrid,
+    })),
+    reset,
+  );
+}
+
 function pendingOceanWork(
   row: OceanRow,
   previous: InitializedOcean | undefined,
@@ -877,169 +920,66 @@ function pendingOceanWork(
     (config.algorithm === 'mode-projected-gravity/1' && 'visualNormalDetailFft' in config)
   )
     outputs.push(names.visualNormal);
-  const normalOutputs = new Set<string>([names.normal, names.previousNormal, names.materialNormal]);
   const passes: RenderFeaturePassDeclaration[] =
+    previous === undefined ? outputs.map(neutralClearPass) : [];
+  const resources: RenderFeatureResourceDeclaration[] =
     previous === undefined
-      ? outputs.map((name) => ({
-          kind: 'raster',
-          name: `${name}-neutral`,
-          colorAttachments: [{ target: name, loadOp: 'clear', storeOp: 'store' }],
-          draws: [],
-        }))
-      : [];
-  const resources: RenderFeatureResourceDeclaration[] = outputs
-    .filter(
-      (name) => previous === undefined || normalOutputs.has(name) || name === names.visualNormal,
-    )
-    .flatMap((name) => {
-      if (previous === undefined)
-        return [
-          texture(name, 1, 1, 'rgba8unorm', `${name}-neutral`, true, true),
-          view(`${name}-view`, name),
-        ];
-      if (name === names.visualNormal) {
-        if (
-          config.algorithm !== 'mode-projected-gravity/1' ||
-          !('visualNormalDetailFft' in config) ||
-          previous.visualOutput === undefined
+      ? outputs.flatMap((name) =>
+          textureWithView(name, 1, 1, 'rgba8unorm', `${name}-neutral`, true, true),
         )
-          return [
-            texture(name, 1, 1, 'rgba8unorm', `${name}-neutral`, true, true),
-            view(`${name}-view`, name),
-          ];
-        const output = previous.visualOutput;
-        return [
-          texture(
-            name,
-            output.size,
-            output.size,
-            config.visualNormalDetailFft.normalRtFormat,
-            `${name}-g${output.generation}-r${output.revision}-s${output.size}`,
-            true,
-            true,
-          ),
-          view(`${name}-view`, name),
+      : [
+          ...oceanNormalOutputs(names, previous.size, previous.generation, config.normalRtFormat),
+          ...(outputs.includes(names.visualNormal)
+            ? config.algorithm === 'mode-projected-gravity/1' &&
+              'visualNormalDetailFft' in config &&
+              previous.visualOutput !== undefined
+              ? textureWithView(
+                  names.visualNormal,
+                  previous.visualOutput.size,
+                  previous.visualOutput.size,
+                  config.visualNormalDetailFft.normalRtFormat,
+                  `${names.visualNormal}-g${previous.visualOutput.generation}-r${previous.visualOutput.revision}-s${previous.visualOutput.size}`,
+                  true,
+                  true,
+                )
+              : textureWithView(
+                  names.visualNormal,
+                  1,
+                  1,
+                  'rgba8unorm',
+                  `${names.visualNormal}-neutral`,
+                  true,
+                  true,
+                )
+            : []),
+          ...oceanMeshResources(row),
         ];
-      }
-      return [
-        texture(
-          name,
-          previous.size,
-          previous.size * (name === names.materialNormal ? 2 : 1),
-          config.normalRtFormat,
-          `${name}-g${previous.generation}-s${previous.size}`,
-          true,
-          true,
-        ),
-        view(`${name}-view`, name),
-      ];
-    });
-  resources.push(...(previous ? oceanMeshResources(row) : []));
   if (config.algorithm === 'mode-projected-gravity/1' && previous) {
     resources.push(
       ...dispersiveOutputResources(row, previous.size),
-      ...dispersiveStateResources(`${names.prefix}-dispersive`, previous.size, previous.generation),
+      ...dispersiveStateResources(
+        `${names.prefix}-dispersive`,
+        previous.size,
+        previous.generation,
+        true,
+      ),
     );
     for (const source of previous.querySources ?? []) {
       if (!source.hasHistory) continue;
-      const prefix = dispersiveQueryPrefix(names.prefix, source.receiver);
       resources.push(
-        ...dispersiveStateResources(prefix, previous.size, previous.generation),
-        program(
-          `${prefix}-hold-program`,
-          `@group(0) @binding(0) var wave:texture_2d<f32>;
-@group(0) @binding(1) var source:texture_2d<f32>;
-@compute @workgroup_size(1) fn hold(){}`,
-          'hold',
-          [read(0), read(1)],
+        ...dispersiveStateResources(
+          dispersiveQueryPrefix(names.prefix, source.receiver),
+          previous.size,
+          previous.generation,
+          true,
         ),
-        {
-          kind: 'compute-bindings',
-          name: `${prefix}-hold-bindings`,
-          program: `${prefix}-hold-program`,
-          entries: [
-            { binding: 0, resource: `${prefix}-state-view` },
-            { binding: 1, resource: `${prefix}-source-state-view` },
-          ],
-        },
       );
-      passes.push({
-        kind: 'compute',
-        name: `${prefix}-hold`,
-        enabled: false,
-        program: `${prefix}-hold-program`,
-        bindings: `${prefix}-hold-bindings`,
-        dispatches: [{ kind: 'direct', entryPoint: 'hold', workgroups: [1, 1, 1] }],
-      });
     }
   }
   if (previous) {
-    const history = {
-      current: names.normal,
-      previous: names.previousNormal,
-      format: config.normalRtFormat,
-      width: previous.size,
-      height: previous.size,
-    };
-    const histories =
-      config.algorithm === 'mode-projected-gravity/1'
-        ? [
-            history,
-            {
-              current: names.grid,
-              previous: names.previousGrid,
-              format: 'rgba32float' as const,
-              width: previous.size,
-              height: previous.size,
-            },
-          ]
-        : [history];
+    const histories = oceanHistories(names, previous.size, config);
     copyOutputHistory(resources, passes, `${names.prefix}-fft`, histories);
-    publishOutputHistory(
-      resources,
-      passes,
-      `${names.prefix}-fft`,
-      histories.map((item) => ({
-        ...item,
-        target: item.current === names.normal ? names.materialNormal : names.materialGrid,
-      })),
-      false,
-    );
-    if (config.algorithm === 'mode-projected-gravity/1') {
-      const prefix = `${names.prefix}-dispersive`,
-        hold = `${prefix}-hold-state`;
-      resources.push(
-        program(
-          `${hold}-program`,
-          `@group(0) @binding(0) var wave:texture_2d<f32>;
-@group(0) @binding(1) var source:texture_2d<f32>;
-@group(0) @binding(2) var foam:texture_2d<f32>;
-@group(0) @binding(3) var mapping:texture_2d<f32>;
-@compute @workgroup_size(1) fn hold(){}`,
-          'hold',
-          [read(0), read(1), read(2), read(3)],
-        ),
-        {
-          kind: 'compute-bindings',
-          name: `${hold}-bindings`,
-          program: `${hold}-program`,
-          entries: [
-            { binding: 0, resource: `${prefix}-state-view` },
-            { binding: 1, resource: `${prefix}-source-state-view` },
-            { binding: 2, resource: `${names.foam}-view` },
-            { binding: 3, resource: `${names.mapping}-view` },
-          ],
-        },
-      );
-      passes.push({
-        kind: 'compute',
-        name: hold,
-        enabled: false,
-        program: `${hold}-program`,
-        bindings: `${hold}-bindings`,
-        dispatches: [{ kind: 'direct', entryPoint: 'hold', workgroups: [1, 1, 1] }],
-      });
-    }
+    publishOceanMaterialHistory(resources, passes, `${names.prefix}-fft`, names, histories, false);
   }
   return { scope: { view: row.viewIdentity }, resources, passes };
 }
@@ -1049,8 +989,8 @@ function dispersiveOutputResources(
 ): RenderFeatureResourceDeclaration[] {
   const names = waterOceanPatchOutputNames(row.recipe.guid, row.worldIdentity);
   return [names.grid, names.previousGrid, names.materialGrid, names.foam, names.mapping].flatMap(
-    (name) => [
-      texture(
+    (name) =>
+      textureWithView(
         name,
         name === names.mapping ? 2 : size,
         name === names.mapping ? 2 : size * (name === names.materialGrid ? 2 : 1),
@@ -1059,9 +999,167 @@ function dispersiveOutputResources(
         true,
         true,
       ),
-      view(`${name}-view`, name),
-    ],
   );
+}
+
+function appendDispersiveQuerySources(
+  row: OceanRow & { readonly frame: WaterOceanPatchFrame },
+  collisions: AdvancedCollisionSnapshot,
+  names: ReturnType<typeof waterOceanPatchOutputNames>,
+  baseDispersive: Omit<
+    Parameters<typeof appendDispersiveOcean>[0],
+    'prefix' | 'frame' | 'collisions' | 'reset' | 'reseedSource' | 'queryOnly'
+  >,
+  reset: boolean,
+  previous: Extract<SubmittedSequence, { kind: 'ocean' }> | undefined,
+  querySources: ReturnType<typeof receiverSourceStates>,
+  resources: RenderFeatureResourceDeclaration[],
+  passes: RenderFeaturePassDeclaration[],
+): void {
+  for (const source of querySources) {
+    if (!source.hasHistory) continue;
+    const priorSource = previous?.querySources?.find((item) =>
+      sameReceiver(item.receiver, source.receiver),
+    );
+    appendDispersiveOcean(
+      {
+        ...baseDispersive,
+        prefix: dispersiveQueryPrefix(names.prefix, source.receiver),
+        frame: {
+          ...row.frame,
+          captureStages: false,
+          waveImpulses: (row.frame.waveImpulses ?? []).filter(
+            (impulse) => !sameReceiver(impulse.sourceReceiver, source.receiver),
+          ),
+        },
+        collisions: dispersiveExternalSources(collisions, source.receiver),
+        queryOnly: true,
+        reset: reset || !priorSource?.hasHistory,
+        reseedSource:
+          reset ||
+          row.frame.reseedSource ||
+          priorSource === undefined ||
+          dispersiveSourceRequiresReseed(priorSource.sourceIdentity, source.sourceIdentity),
+      },
+      resources,
+      passes,
+    );
+  }
+}
+
+function appendDispersiveQueryFeedback(
+  row: OceanRow & { readonly frame: WaterOceanPatchFrame },
+  query: NonNullable<WaterOceanPatchFrame['queryFeedback']>,
+  names: ReturnType<typeof waterOceanPatchOutputNames>,
+  querySources: ReturnType<typeof receiverSourceStates>,
+  resources: RenderFeatureResourceDeclaration[],
+  passes: RenderFeaturePassDeclaration[],
+): void {
+  const queryPassNames = waterOceanPatchQueryPassNames(row.recipe.guid, row.worldIdentity);
+  const queryPrefix = queryPassNames.prefix;
+  const receiverCount = query.receivers?.length ?? 0;
+  resources.push(
+    ...textureWithView(
+      names.queryHeight,
+      query.size[0],
+      query.size[1] * (1 + receiverCount),
+      'r32float',
+      `${names.queryHeight}-g${row.generation}-s${query.size[0]}-${query.size[1]}-p${1 + receiverCount}`,
+      false,
+    ),
+    buffer(
+      `${queryPrefix}-params`,
+      new Float32Array([...query.offset, row.size, 0, ...query.size, 0, 0]),
+    ),
+    program(`${queryPrefix}-program`, DISPERSIVE_QUERY_SHADER, 'sampleQuery', [
+      read(0),
+      write(1, 'r32float'),
+      storage(2),
+    ]),
+    program(`${queryPrefix}-clear-program`, DISPERSIVE_QUERY_SHADER, 'clearQuery', [
+      write(1, 'r32float'),
+      storage(2),
+    ]),
+  );
+  for (const [index, receiver] of (query.receivers ?? []).entries()) {
+    const hasHistory =
+      querySources.find((item) => sameReceiver(item.receiver, receiver))?.hasHistory === true;
+    const params = `${queryPrefix}-receiver-${index}-params`;
+    resources.push(
+      buffer(
+        params,
+        new Float32Array([
+          ...query.offset,
+          row.size,
+          (index + 1) * query.size[1],
+          ...query.size,
+          0,
+          0,
+        ]),
+      ),
+    );
+    compute(
+      resources,
+      passes,
+      queryPassNames.receiver(index),
+      hasHistory ? `${queryPrefix}-program` : `${queryPrefix}-clear-program`,
+      hasHistory ? 'sampleQuery' : 'clearQuery',
+      [
+        ...(hasHistory
+          ? [
+              {
+                binding: 0,
+                resource: `${dispersiveQueryPrefix(names.prefix, receiver)}-state-view`,
+              },
+            ]
+          : []),
+        { binding: 1, resource: `${names.queryHeight}-view` },
+        { binding: 2, resource: params },
+      ],
+      query.size[0],
+      query.size[1],
+    );
+  }
+  compute(
+    resources,
+    passes,
+    queryPassNames.sample,
+    `${queryPrefix}-program`,
+    'sampleQuery',
+    [
+      { binding: 0, resource: `${names.prefix}-dispersive-state-view` },
+      { binding: 1, resource: `${names.queryHeight}-view` },
+      { binding: 2, resource: `${queryPrefix}-params` },
+    ],
+    query.size[0],
+    query.size[1],
+  );
+  passes.push(
+    readbackPass(queryPassNames.readback, [{ name: names.queryHeight, target: names.queryHeight }]),
+  );
+}
+
+function dispersiveStepTiming(
+  row: OceanRow & { readonly frame: WaterOceanPatchFrame },
+  collisions: AdvancedCollisionSnapshot,
+  prior: SubmittedSequence | undefined,
+  reset: boolean,
+) {
+  const previous =
+    prior?.kind === 'ocean' && prior.generation === row.generation ? prior : undefined;
+  const deltaSeconds =
+    reset || row.frame.reseedSource || previous === undefined
+      ? 0
+      : row.frame.timeSeconds - previous.timeSeconds;
+  const reseedMain =
+    reset ||
+    row.frame.reseedSource ||
+    (previous?.sourceIdentity !== undefined &&
+      dispersiveSourceRequiresReseed(
+        previous.sourceIdentity,
+        dispersiveSourceIdentity(collisions),
+      ));
+  return { previous, deltaSeconds, reseedMain };
 }
 
 function dispersiveOceanWork(
@@ -1074,66 +1172,36 @@ function dispersiveOceanWork(
   if (config.algorithm !== 'mode-projected-gravity/1' || row.collisions?.kind !== 'ready')
     throw new Error('Dispersive work requires its admitted configuration and accepted source');
   const names = waterOceanPatchOutputNames(row.recipe.guid, row.worldIdentity);
-  const resources: RenderFeatureResourceDeclaration[] = dispersiveOutputResources(row);
-  const passes: RenderFeaturePassDeclaration[] = [];
-  for (const name of [names.normal, names.previousNormal, names.materialNormal])
-    resources.push(
-      texture(
-        name,
-        row.size,
-        row.size * (name === names.materialNormal ? 2 : 1),
-        config.normalRtFormat,
-        `${name}-g${row.generation}-s${row.size}`,
-        true,
-        true,
-      ),
-      view(`${name}-view`, name),
-    );
-  const reset = row.allocation || row.frame.reset;
-  const history = [
-    {
-      current: names.normal,
-      previous: names.previousNormal,
-      format: config.normalRtFormat,
-      width: row.size,
-      height: row.size,
-    },
-    {
-      current: names.grid,
-      previous: names.previousGrid,
-      format: 'rgba32float' as const,
-      width: row.size,
-      height: row.size,
-    },
+  const resources: RenderFeatureResourceDeclaration[] = [
+    ...dispersiveOutputResources(row),
+    ...oceanNormalOutputs(names, row.size, row.generation, config.normalRtFormat),
   ];
+  const passes: RenderFeaturePassDeclaration[] = [];
+  const reset = row.allocation || row.frame.reset;
+  const history = oceanHistories(names, row.size, config);
   if (!reset) copyOutputHistory(resources, passes, `${names.prefix}-fft`, history);
-  const previousOceanSequence = () => {
-    return prior?.kind === 'ocean' && prior.generation === row.generation ? prior : undefined;
+  const { previous, deltaSeconds, reseedMain } = dispersiveStepTiming(
+    row,
+    row.collisions.value,
+    prior,
+    reset,
+  );
+  const baseDispersive = {
+    size: row.size,
+    generation: row.generation,
+    config,
+    ...(fieldInitialization === undefined ? {} : { fieldInitialization }),
+    outputs: names,
+    deltaSeconds,
   };
-  const previous = previousOceanSequence();
   appendDispersiveOcean(
     {
+      ...baseDispersive,
       prefix: `${names.prefix}-dispersive`,
-      size: row.size,
-      generation: row.generation,
       frame: row.frame,
-      config,
       collisions: row.collisions.value,
-      ...(fieldInitialization === undefined ? {} : { fieldInitialization }),
-      outputs: names,
       reset,
-      deltaSeconds:
-        reset || row.frame.reseedSource || previous === undefined
-          ? 0
-          : row.frame.timeSeconds - previous.timeSeconds,
-      reseedSource:
-        reset ||
-        row.frame.reseedSource ||
-        (previous?.sourceIdentity !== undefined &&
-          dispersiveSourceRequiresReseed(
-            previous.sourceIdentity,
-            dispersiveSourceIdentity(row.collisions.value),
-          )),
+      reseedSource: reseedMain,
     },
     resources,
     passes,
@@ -1150,187 +1218,42 @@ function dispersiveOceanWork(
       passes,
     );
   const querySources = receiverSourceStates(row, previous?.querySources);
-  const appendReceiverQuerySources = (
-    row: OceanRow & {
-      readonly frame: WaterOceanPatchFrame;
-      readonly collisions: Extract<NonNullable<OceanRow['collisions']>, { kind: 'ready' }>;
-    },
-    receiverConfig: Extract<typeof config, { algorithm: 'mode-projected-gravity/1' }>,
-  ) => {
-    for (const source of querySources) {
-      if (!source.hasHistory) continue;
-      const prior = previous?.querySources?.find(
-        (item) =>
-          item.receiver.entity === source.receiver.entity &&
-          item.receiver.generation === source.receiver.generation,
-      );
-      appendDispersiveOcean(
-        {
-          prefix: dispersiveQueryPrefix(names.prefix, source.receiver),
-          size: row.size,
-          generation: row.generation,
-          frame: {
-            ...row.frame,
-            captureStages: false,
-            waveImpulses: (row.frame.waveImpulses ?? []).filter(
-              (impulse) =>
-                impulse.sourceReceiver?.entity !== source.receiver.entity ||
-                impulse.sourceReceiver?.generation !== source.receiver.generation,
-            ),
-          },
-          config: receiverConfig,
-          collisions: dispersiveExternalSources(row.collisions.value, source.receiver),
-          ...(fieldInitialization === undefined ? {} : { fieldInitialization }),
-          outputs: names,
-          queryOnly: true,
-          reset: reset || !prior?.hasHistory,
-          deltaSeconds:
-            reset || row.frame.reseedSource || previous === undefined
-              ? 0
-              : row.frame.timeSeconds - previous.timeSeconds,
-          reseedSource:
-            reset ||
-            row.frame.reseedSource ||
-            prior === undefined ||
-            dispersiveSourceRequiresReseed(prior.sourceIdentity, source.sourceIdentity),
-        },
-        resources,
-        passes,
-      );
-    }
-  };
-  appendReceiverQuerySources(
-    row as OceanRow & {
-      readonly frame: WaterOceanPatchFrame;
-      readonly collisions: Extract<NonNullable<OceanRow['collisions']>, { kind: 'ready' }>;
-    },
-    config,
+  appendDispersiveQuerySources(
+    row,
+    row.collisions.value,
+    names,
+    baseDispersive,
+    reset,
+    previous,
+    querySources,
+    resources,
+    passes,
   );
   if (reset) copyOutputHistory(resources, passes, `${names.prefix}-fft`, history);
-  const publishDispersiveOutputHistory = () => {
-    publishOutputHistory(
+  publishOceanMaterialHistory(resources, passes, `${names.prefix}-fft`, names, history, reset);
+  if (row.frame.queryFeedback && row.size === config.fftResolution)
+    appendDispersiveQueryFeedback(
+      row,
+      row.frame.queryFeedback,
+      names,
+      querySources,
       resources,
       passes,
-      `${names.prefix}-fft`,
-      history.map((item) => ({
-        ...item,
-        target: item.current === names.normal ? names.materialNormal : names.materialGrid,
-      })),
-      reset,
     );
-  };
-  publishDispersiveOutputHistory();
-  const appendDispersiveQueryFeedback = (
-    row: OceanRow & { readonly frame: WaterOceanPatchFrame },
-    receiverConfig: Extract<typeof config, { algorithm: 'mode-projected-gravity/1' }>,
-  ) => {
-    if (row.frame.queryFeedback && row.size === receiverConfig.fftResolution) {
-      const query = row.frame.queryFeedback;
-      const queryPassNames = waterOceanPatchQueryPassNames(row.recipe.guid, row.worldIdentity);
-      const queryPrefix = queryPassNames.prefix;
-      resources.push(
-        texture(
-          names.queryHeight,
-          query.size[0],
-          query.size[1] * (1 + (query.receivers?.length ?? 0)),
-          'r32float',
-          `${names.queryHeight}-g${row.generation}-s${query.size[0]}-${query.size[1]}-p${1 + (query.receivers?.length ?? 0)}`,
-          false,
-        ),
-        view(`${names.queryHeight}-view`, names.queryHeight),
-        buffer(
-          `${queryPrefix}-params`,
-          new Float32Array([...query.offset, row.size, 0, ...query.size, 0, 0]),
-        ),
-        program(`${queryPrefix}-program`, DISPERSIVE_QUERY_SHADER, 'sampleQuery', [
-          read(0),
-          write(1, 'r32float'),
-          storage(2),
-        ]),
-        program(`${queryPrefix}-clear-program`, DISPERSIVE_QUERY_SHADER, 'clearQuery', [
-          write(1, 'r32float'),
-          storage(2),
-        ]),
-      );
-      for (const [index, receiver] of (query.receivers ?? []).entries()) {
-        const source = querySources.find(
-          (item) =>
-            item.receiver.entity === receiver.entity &&
-            item.receiver.generation === receiver.generation,
-        );
-        const params = `${queryPrefix}-receiver-${index}-params`;
-        resources.push(
-          buffer(
-            params,
-            new Float32Array([
-              ...query.offset,
-              row.size,
-              (index + 1) * query.size[1],
-              ...query.size,
-              0,
-              0,
-            ]),
-          ),
-        );
-        compute(
-          resources,
-          passes,
-          queryPassNames.receiver(index),
-          source?.hasHistory ? `${queryPrefix}-program` : `${queryPrefix}-clear-program`,
-          source?.hasHistory ? 'sampleQuery' : 'clearQuery',
-          [
-            ...(source?.hasHistory
-              ? [
-                  {
-                    binding: 0,
-                    resource: `${dispersiveQueryPrefix(names.prefix, receiver)}-state-view`,
-                  },
-                ]
-              : []),
-            { binding: 1, resource: `${names.queryHeight}-view` },
-            { binding: 2, resource: params },
-          ],
-          query.size[0],
-          query.size[1],
-        );
-      }
-      compute(
-        resources,
-        passes,
-        queryPassNames.sample,
-        `${queryPrefix}-program`,
-        'sampleQuery',
-        [
-          { binding: 0, resource: `${names.prefix}-dispersive-state-view` },
-          { binding: 1, resource: `${names.queryHeight}-view` },
-          { binding: 2, resource: `${queryPrefix}-params` },
-        ],
-        query.size[0],
-        query.size[1],
-      );
-      passes.push({
-        kind: 'copy',
-        name: queryPassNames.readback,
-        copies: [],
-        textureReadbacks: [{ name: names.queryHeight, target: names.queryHeight }],
-      });
-    }
-  };
-  appendDispersiveQueryFeedback(row as OceanRow & { readonly frame: WaterOceanPatchFrame }, config);
   if (row.frame.captureStages)
-    passes.push({
-      kind: 'copy',
-      name: `${names.prefix}-dispersive-output-capture`,
-      copies: [],
-      textureReadbacks: [
-        names.normal,
-        names.grid,
-        names.materialNormal,
-        names.materialGrid,
-        names.mapping,
-        names.foam,
-      ].map((name) => ({ name, target: name })),
-    });
+    passes.push(
+      readbackPass(
+        `${names.prefix}-dispersive-output-capture`,
+        [
+          names.normal,
+          names.grid,
+          names.materialNormal,
+          names.materialGrid,
+          names.mapping,
+          names.foam,
+        ].map((name) => ({ name, target: name })),
+      ),
+    );
   return { scope: { view: row.viewIdentity }, resources, passes };
 }
 
@@ -1349,38 +1272,20 @@ function appendVisualNormalDetailFft(
     shader = advancedFftShader(config.normalRtFormat),
     initialParams = `${revisionPrefix}-initial-params`,
     noiseName = `${revisionPrefix}-noise`;
-  const params = new Float32Array([
-    size,
-    config.domainLengthM,
-    row.frame.timeSeconds,
-    0,
-    config.windAngleDegrees,
-    config.windSpeedMPerSec,
-    config.gravityMPerSec2,
-    config.windAlignment,
-    config.phillipsAmplitude,
-    config.timeScale,
-    config.slosh,
-    config.normalDomainSizeM,
-    noise.asset.shape.extent.width,
-    noise.asset.shape.extent.height,
-    0,
-    0,
-  ]);
-  // V2 clamps the authored continuous wind exponent directly; v1 keeps its existing integer path.
-  params[15] = 1;
-  const noisePixels = new Float32Array(noise.asset.data.length);
-  for (const [index, value] of noise.asset.data.entries()) noisePixels[index] = value / 255;
-  resources.push(buffer(noiseName, noisePixels), buffer(initialParams, params));
-  for (const side of ['a', 'b'] as const) {
-    const target = `${revisionPrefix}-${side}`;
-    resources.push(
-      texture(target, size, size, 'rgba32float', `${target}-target`),
-      view(`${target}-view`, target),
-    );
-  }
+  const params = fftParameters(config, size, row.frame.timeSeconds, noise, true);
   resources.push(
-    texture(
+    fftNoiseBuffer(noiseName, config.noiseTextureGuid, noise),
+    buffer(initialParams, params),
+    ...(['a', 'b'] as const).flatMap((side) =>
+      textureWithView(
+        `${revisionPrefix}-${side}`,
+        size,
+        size,
+        'rgba32float',
+        `${revisionPrefix}-${side}-target`,
+      ),
+    ),
+    ...textureWithView(
       names.visualNormal,
       size,
       size,
@@ -1389,9 +1294,6 @@ function appendVisualNormalDetailFft(
       true,
       true,
     ),
-    view(`${names.visualNormal}-view`, names.visualNormal),
-  );
-  resources.push(
     program(`${revisionPrefix}-spectrum-program`, shader, 'spectrum', [
       write(1, 'rgba32float'),
       storage(2),
@@ -1408,81 +1310,16 @@ function appendVisualNormalDetailFft(
       write(7, config.normalRtFormat),
     ]),
   );
-  compute(
+  appendFftPasses(
     resources,
     passes,
-    `${revisionPrefix}-spectrum`,
-    `${revisionPrefix}-spectrum-program`,
-    'spectrum',
-    [
-      { binding: 1, resource: `${revisionPrefix}-a-view` },
-      { binding: 2, resource: initialParams },
-      { binding: 3, resource: noiseName },
-    ],
+    revisionPrefix,
     size,
-    size,
+    params,
+    row.frame.captureStages,
+    'visual-normal',
+    names.visualNormal,
   );
-  if (row.frame.captureStages)
-    passes.push({
-      kind: 'copy',
-      name: `${revisionPrefix}-spectrum-capture`,
-      copies: [],
-      textureReadbacks: [{ name: `${revisionPrefix}-spectrum`, target: `${revisionPrefix}-a` }],
-    });
-  let previous: 'a' | 'b' = 'a';
-  for (const axis of [0, 1] as const)
-    for (let span = 1; span < size; span *= 2) {
-      const next: 'a' | 'b' = previous === 'a' ? 'b' : 'a';
-      const passName = `${revisionPrefix}-${axis === 0 ? 'x' : 'z'}-radix-${span}`;
-      const stageParams = params.slice();
-      stageParams[14] = axis;
-      stageParams[15] = span;
-      const stageParamsName = `${passName}-params`;
-      resources.push(buffer(stageParamsName, stageParams));
-      compute(
-        resources,
-        passes,
-        passName,
-        `${revisionPrefix}-butterfly-program`,
-        'butterfly',
-        [
-          { binding: 0, resource: `${revisionPrefix}-${previous}-view` },
-          { binding: 1, resource: `${revisionPrefix}-${next}-view` },
-          { binding: 2, resource: stageParamsName },
-        ],
-        size,
-        size,
-      );
-      if (row.frame.captureStages)
-        passes.push({
-          kind: 'copy',
-          name: `${passName}-capture`,
-          copies: [],
-          textureReadbacks: [{ name: `${passName}-complex`, target: `${revisionPrefix}-${next}` }],
-        });
-      previous = next;
-    }
-  compute(
-    resources,
-    passes,
-    `${revisionPrefix}-publish`,
-    `${revisionPrefix}-publish-program`,
-    'publishVisualNormalDetail',
-    [
-      { binding: 0, resource: `${revisionPrefix}-${previous}-view` },
-      { binding: 2, resource: initialParams },
-      { binding: 7, resource: `${names.visualNormal}-view` },
-    ],
-    size,
-    size,
-  );
-  if (row.frame.captureStages)
-    passes.push({
-      kind: 'copy',
-      name: `${revisionPrefix}-publish-capture`,
-      copies: [],
-      textureReadbacks: [{ name: names.visualNormal, target: names.visualNormal }],
-    });
 }
 
 function oceanMeshResources(row: OceanRow): RenderFeatureResourceDeclaration[] {
@@ -1490,20 +1327,12 @@ function oceanMeshResources(row: OceanRow): RenderFeatureResourceDeclaration[] {
   if (config.gridMesh === null) return [];
   const names = waterOceanPatchOutputNames(row.recipe.guid, row.worldIdentity),
     size = config.fftResolution;
-  return [
-    {
-      kind: 'buffer',
-      name: `${names.gridMeshVertices}-g${row.generation}`,
-      size: (size + 1) ** 2 * ADVANCED_GRID_VERTEX_STRIDE,
-      usage: ['storage', 'vertex', 'copy-src'],
-    },
-    {
-      kind: 'buffer',
-      name: `${names.gridMeshTriangles}-g${row.generation}`,
-      size: size ** 2 * 6 * 4,
-      usage: ['storage', 'index', 'copy-src'],
-    },
-  ];
+  return meshBufferPair(
+    `${names.gridMeshVertices}-g${row.generation}`,
+    (size + 1) ** 2,
+    `${names.gridMeshTriangles}-g${row.generation}`,
+    size ** 2,
+  );
 }
 
 function appendShallowStageOutputs(
@@ -1517,8 +1346,12 @@ function appendShallowStageOutputs(
   const config = frame.recipe.asset.shallowStageConfig,
     [width, height] = config.gridResolution;
   const prefix = names.prefix,
-    passName = `${prefix}-shallow-${task.ordinal}-${task.stage.toLowerCase().replaceAll(' ', '-')}`;
+    passName = shallowStagePassName(prefix, task);
   const params = `${passName}-params`;
+  const gridNext = `${prefix}-grid-${next}-view`,
+    fieldNext = `${prefix}-field-${next}-view`,
+    normalsNext = `${prefix}-normals-${next}-view`,
+    gridOut = `${names.grid}-view`;
   if (task.stage === 'Post Sim')
     compute(
       resources,
@@ -1526,13 +1359,13 @@ function appendShallowStageOutputs(
       `${passName}-output`,
       `${prefix}-post-sim-program`,
       'postSim',
-      [
-        { binding: 0, resource: `${prefix}-grid-${next}-view` },
-        { binding: 1, resource: `${prefix}-field-${next}-view` },
-        { binding: 2, resource: `${prefix}-foam-${next}-view` },
-        { binding: 6, resource: params },
-        { binding: 12, resource: `${names.grid}-view` },
-      ],
+      binds(
+        [0, gridNext],
+        [1, fieldNext],
+        [2, `${prefix}-foam-${next}-view`],
+        [6, params],
+        [12, gridOut],
+      ),
       width,
       height,
     );
@@ -1543,16 +1376,14 @@ function appendShallowStageOutputs(
       `${passName}-output`,
       `${prefix}-debug-output-program`,
       'debugOutput',
-      [
-        { binding: 0, resource: `${prefix}-grid-${next}-view` },
-        { binding: 1, resource: `${prefix}-field-${next}-view` },
-        { binding: 6, resource: params },
-        ...(frame.waterInfo.status === 'ready'
-          ? [{ binding: 10, resource: `${prefix}-water-info` }]
-          : []),
-        { binding: 12, resource: `${names.grid}-view` },
-        { binding: 15, resource: `${prefix}-normals-${next}-view` },
-      ],
+      binds(
+        [0, gridNext],
+        [1, fieldNext],
+        [6, params],
+        ...(frame.waterInfo.status === 'ready' ? ([[10, `${prefix}-water-info`]] as const) : []),
+        [12, gridOut],
+        [15, normalsNext],
+      ),
       width,
       height,
     );
@@ -1563,21 +1394,13 @@ function appendShallowStageOutputs(
       `${passName}-debug-output`,
       `${prefix}-foam-debug-output-program`,
       'foamDebugOutput',
-      [
-        { binding: 0, resource: `${prefix}-grid-${next}-view` },
-        { binding: 6, resource: params },
-        { binding: 12, resource: `${names.grid}-view` },
-        { binding: 15, resource: `${prefix}-normals-${next}-view` },
-      ],
+      binds([0, gridNext], [6, params], [12, gridOut], [15, normalsNext]),
       width,
       height,
     );
   if (frame.captureStages)
-    passes.push({
-      kind: 'copy',
-      name: `${passName}-capture`,
-      copies: [],
-      textureReadbacks: [
+    passes.push(
+      readbackPass(`${passName}-capture`, [
         ...['grid', 'field', 'foam'].map((kind) => ({
           name: `${passName}-${kind}`,
           target: `${prefix}-${kind}-${next}`,
@@ -1587,8 +1410,8 @@ function appendShallowStageOutputs(
         (!frame.reset || (task.stage === 'Foam' && config.debug.foamEmission))
           ? [{ name: `${passName}-render-grid`, target: names.grid }]
           : []),
-      ],
-    });
+      ]),
+    );
 }
 
 function shallowWork(
@@ -1734,10 +1557,34 @@ function shallowWork(
       height,
     );
   }
+  const stageBindings = (fromSide: string, toSide: string, paramsName: string) => [
+    ...(['grid', 'field', 'foam'] as const).map((kind, binding) => ({
+      binding,
+      resource: `${prefix}-${kind}-${fromSide}-view`,
+    })),
+    ...(['grid', 'field', 'foam'] as const).map((kind, index) => ({
+      binding: index + 3,
+      resource: `${prefix}-${kind}-${toSide}-view`,
+    })),
+    { binding: 6, resource: paramsName },
+    { binding: 7, resource: impulses },
+    { binding: 8, resource: vertices },
+    { binding: 9, resource: triangles },
+    ...(hasInfo ? [{ binding: 10, resource: infoName }] : []),
+    { binding: 11, resource: `${prefix}-normals-${toSide}-view` },
+    { binding: 15, resource: `${prefix}-normals-${fromSide}-view` },
+    ...(hasRigid
+      ? [
+          { binding: 17, resource: `${prefix}-rigid-primitives` },
+          { binding: 18, resource: `${prefix}-rigid-sdf-instances` },
+          { binding: 19, resource: `${prefix}-rigid-sdf-fields` },
+        ]
+      : []),
+  ];
   let previous = 'state';
   for (const task of frame.stages) {
     const next = task.ordinal % 2 === 0 ? 'a' : 'b';
-    const passName = `${prefix}-shallow-${task.ordinal}-${task.stage.toLowerCase().replaceAll(' ', '-')}`;
+    const passName = shallowStagePassName(prefix, task);
     const params = `${passName}-params`;
     resources.push(
       buffer(
@@ -1758,30 +1605,7 @@ function shallowWork(
       passName,
       stageProgram,
       'stage',
-      [
-        ...(['grid', 'field', 'foam'] as const).map((kind, binding) => ({
-          binding,
-          resource: `${prefix}-${kind}-${previous}-view`,
-        })),
-        ...(['grid', 'field', 'foam'] as const).map((kind, index) => ({
-          binding: index + 3,
-          resource: `${prefix}-${kind}-${next}-view`,
-        })),
-        { binding: 6, resource: params },
-        { binding: 7, resource: impulses },
-        { binding: 8, resource: vertices },
-        { binding: 9, resource: triangles },
-        ...(hasInfo ? [{ binding: 10, resource: infoName }] : []),
-        { binding: 11, resource: `${prefix}-normals-${next}-view` },
-        { binding: 15, resource: `${prefix}-normals-${previous}-view` },
-        ...(hasRigid
-          ? [
-              { binding: 17, resource: `${prefix}-rigid-primitives` },
-              { binding: 18, resource: `${prefix}-rigid-sdf-instances` },
-              { binding: 19, resource: `${prefix}-rigid-sdf-fields` },
-            ]
-          : []),
-      ],
+      stageBindings(previous, next, params),
       width + Number(task.stage === 'Create Vertices'),
       height + Number(task.stage === 'Create Vertices'),
     );
@@ -1796,17 +1620,17 @@ function shallowWork(
     `${prefix}-publish-shallow`,
     publishProgram,
     'publish',
-    [
-      { binding: 0, resource: `${prefix}-grid-${previous}-view` },
-      { binding: 2, resource: `${prefix}-foam-${previous}-view` },
-      { binding: 6, resource: publishParams },
-      { binding: 11, resource: `${names.normal}-view` },
-      { binding: 12, resource: `${names.grid}-view` },
-      { binding: 13, resource: `${names.foam}-view` },
-      { binding: 14, resource: `${names.mapping}-view` },
-      { binding: 15, resource: `${prefix}-normals-${previous}-view` },
-      ...(!frame.reset ? [{ binding: 16, resource: `${names.previousMapping}-view` }] : []),
-    ],
+    binds(
+      [0, `${prefix}-grid-${previous}-view`],
+      [2, `${prefix}-foam-${previous}-view`],
+      [6, publishParams],
+      [11, `${names.normal}-view`],
+      [12, `${names.grid}-view`],
+      [13, `${names.foam}-view`],
+      [14, `${names.mapping}-view`],
+      [15, `${prefix}-normals-${previous}-view`],
+      ...(!frame.reset ? ([[16, `${names.previousMapping}-view`]] as const) : []),
+    ),
     width,
     height,
   );
@@ -1816,30 +1640,7 @@ function shallowWork(
     `${prefix}-commit-shallow-step`,
     stageProgram,
     'stage',
-    [
-      ...(['grid', 'field', 'foam'] as const).map((kind, binding) => ({
-        binding,
-        resource: `${prefix}-${kind}-${previous}-view`,
-      })),
-      ...(['grid', 'field', 'foam'] as const).map((kind, index) => ({
-        binding: index + 3,
-        resource: `${prefix}-${kind}-state-view`,
-      })),
-      { binding: 6, resource: publishParams },
-      { binding: 7, resource: impulses },
-      { binding: 8, resource: vertices },
-      { binding: 9, resource: triangles },
-      ...(hasInfo ? [{ binding: 10, resource: infoName }] : []),
-      { binding: 11, resource: `${prefix}-normals-state-view` },
-      { binding: 15, resource: `${prefix}-normals-${previous}-view` },
-      ...(hasRigid
-        ? [
-            { binding: 17, resource: `${prefix}-rigid-primitives` },
-            { binding: 18, resource: `${prefix}-rigid-sdf-instances` },
-            { binding: 19, resource: `${prefix}-rigid-sdf-fields` },
-          ]
-        : []),
-    ],
+    stageBindings(previous, 'state', publishParams),
     width,
     height,
   );
@@ -1849,14 +1650,13 @@ function shallowWork(
     const bakeProgram = `${prefix}-bake-program`;
     resources.push(
       program(bakeProgram, source, 'bake', [read(0), write(12, 'rgba16float')]),
-      texture(
+      ...textureWithView(
         names.bake,
         width,
         height,
         'rgba16float',
         `${names.bake}-request-${frame.bakeRequest}`,
       ),
-      view(`${names.bake}-view`, names.bake),
     );
     compute(
       resources,
@@ -1864,60 +1664,86 @@ function shallowWork(
       `${prefix}-river-bake`,
       bakeProgram,
       'bake',
-      [
-        { binding: 0, resource: `${names.grid}-view` },
-        { binding: 12, resource: `${names.bake}-view` },
-      ],
+      binds([0, `${names.grid}-view`], [12, `${names.bake}-view`]),
       width,
       height,
     );
-    passes.push({
-      kind: 'copy',
-      name: `${prefix}-river-bake-readback`,
-      copies: [],
-      textureReadbacks: [
+    passes.push(
+      readbackPass(`${prefix}-river-bake-readback`, [
         { name: names.bake, target: names.bake },
         { name: `${prefix}-river-bake-normal`, target: names.normal },
-      ],
-    });
+      ]),
+    );
   }
   if (frame.captureStages)
-    passes.push({
-      kind: 'copy',
-      name: `${prefix}-output-capture`,
-      copies: [],
-      textureReadbacks: [
-        names.grid,
-        names.normal,
-        names.materialGrid,
-        names.materialNormal,
-        names.foam,
-        names.mapping,
-        names.previousGrid,
-        names.previousNormal,
-        names.previousMapping,
-      ].map((name) => ({
-        name,
-        target: name,
-      })),
-    });
+    passes.push(
+      readbackPass(
+        `${prefix}-output-capture`,
+        shallowOutputNames(names).map((name) => ({ name, target: name })),
+      ),
+    );
   return { scope: { view: row.viewIdentity }, resources, passes };
 }
 
-function appendOceanWaves(
-  row: OceanRow & { readonly frame: WaterOceanPatchFrame },
-  names: ReturnType<typeof waterOceanPatchOutputNames>,
-  baseParams: Float32Array,
+function fftParameters(
+  config: WaterVisualNormalDetailFftConfig,
+  size: number,
+  timeSeconds: number,
+  noise: NonNullable<OceanRow['noise']>,
+  visualNormal: boolean,
+): Float32Array {
+  // Visual detail uses the continuous wind exponent. Ocean spectrum retains its integer path.
+  return new Float32Array([
+    size,
+    config.domainLengthM,
+    timeSeconds,
+    0,
+    config.windAngleDegrees,
+    config.windSpeedMPerSec,
+    config.gravityMPerSec2,
+    config.windAlignment,
+    config.phillipsAmplitude,
+    config.timeScale,
+    config.slosh,
+    config.normalDomainSizeM,
+    noise.asset.shape.extent.width,
+    noise.asset.shape.extent.height,
+    0,
+    Number(visualNormal),
+  ]);
+}
+
+function fftNoiseBuffer(name: string, guid: string, noise: NonNullable<OceanRow['noise']>) {
+  const source = noise.asset.data;
+  const byteLength = source.length * Float32Array.BYTES_PER_ELEMENT;
+  return initializedBuffer(name, {
+    version: `${name}:${guid}@${noise.revision}`,
+    byteLength,
+    copyInto(target) {
+      if (target.byteLength !== byteLength) return false;
+      const pixels = new Float32Array(target.buffer, target.byteOffset, source.length);
+      for (let i = 0; i < source.length; i++) pixels[i] = (source[i] as number) / 255;
+      return true;
+    },
+  });
+}
+
+function appendFftPasses(
   resources: RenderFeatureResourceDeclaration[],
   passes: RenderFeaturePassDeclaration[],
+  prefix: string,
+  size: number,
+  baseParams: Float32Array,
+  captureStages: boolean,
+  output: 'ocean' | 'visual-normal',
+  target: string,
 ): void {
-  const { frame, size } = row,
-    prefix = `${names.prefix}-fft`,
-    initialParams = `${prefix}-initial-params`;
+  const visualNormal = output === 'visual-normal';
+  const initialParams = `${prefix}-initial-params`;
   compute(
     resources,
     passes,
-    `${prefix}-waves-pt1-spectrum`,
+    visualNormal ? `${prefix}-spectrum` : `${prefix}-waves-pt1-spectrum`,
     `${prefix}-spectrum-program`,
     'spectrum',
     [
@@ -1928,18 +1754,23 @@ function appendOceanWaves(
     size,
     size,
   );
-  if (frame.captureStages)
-    passes.push({
-      kind: 'copy',
-      name: `${prefix}-spectrum-capture`,
-      copies: [],
-      textureReadbacks: [{ name: `${prefix}-frequency-complex`, target: `${prefix}-a` }],
-    });
+  if (captureStages)
+    passes.push(
+      readbackPass(`${prefix}-spectrum-capture`, [
+        {
+          name: visualNormal ? `${prefix}-spectrum` : `${prefix}-frequency-complex`,
+          target: `${prefix}-a`,
+        },
+      ]),
+    );
   let previous = 'a';
-  for (const axis of [0, 1] as const)
+  for (let axis = 0; axis < 2; axis++) {
+    const axisPrefix = visualNormal
+      ? `${prefix}-${axis === 0 ? 'x' : 'z'}`
+      : `${prefix}-waves-pt${axis + 1}-${axis === 0 ? 'x' : 'y'}`;
     for (let span = 1; span < size; span *= 2) {
       const next = previous === 'a' ? 'b' : 'a',
-        name = `${prefix}-waves-pt${axis + 1}-${axis === 0 ? 'x' : 'y'}-radix-${span}`;
+        name = `${axisPrefix}-radix-${span}`;
       const params = baseParams.slice();
       params[14] = axis;
       params[15] = span;
@@ -1958,29 +1789,31 @@ function appendOceanWaves(
         size,
         size,
       );
-      if (frame.captureStages)
-        passes.push({
-          kind: 'copy',
-          name: `${name}-capture`,
-          copies: [],
-          textureReadbacks: [{ name: `${name}-complex`, target: `${prefix}-${next}` }],
-        });
+      if (captureStages)
+        passes.push(
+          readbackPass(`${name}-capture`, [
+            { name: `${name}-complex`, target: `${prefix}-${next}` },
+          ]),
+        );
       previous = next;
     }
+  }
   compute(
     resources,
     passes,
-    `${prefix}-set-render-target`,
+    visualNormal ? `${prefix}-publish` : `${prefix}-set-render-target`,
     `${prefix}-publish-program`,
-    'publish',
+    visualNormal ? 'publishVisualNormalDetail' : 'publish',
     [
       { binding: 0, resource: `${prefix}-${previous}-view` },
       { binding: 2, resource: initialParams },
-      { binding: 4, resource: `${names.normal}-view` },
+      { binding: visualNormal ? 7 : 4, resource: `${target}-view` },
     ],
     size,
     size,
   );
+  if (visualNormal && captureStages)
+    passes.push(readbackPass(`${prefix}-publish-capture`, [{ name: target, target }]));
 }
 
 function oceanWork(
@@ -1999,57 +1832,22 @@ function oceanWork(
   const resources: RenderFeatureResourceDeclaration[] = [],
     passes: RenderFeaturePassDeclaration[] = [];
   const normalName = names.normal;
-  const baseParams = new Float32Array([
-    size,
-    config.domainLengthM,
-    frame.timeSeconds,
-    0,
-    config.windAngleDegrees,
-    config.windSpeedMPerSec,
-    config.gravityMPerSec2,
-    config.windAlignment,
-    config.phillipsAmplitude,
-    config.timeScale,
-    config.slosh,
-    config.normalDomainSizeM,
-    noise.asset.shape.extent.width,
-    noise.asset.shape.extent.height,
-    0,
-    0,
-  ]);
-  const noisePixels = new Float32Array(noise.asset.data.length);
-  for (const [index, value] of noise.asset.data.entries()) noisePixels[index] = value / 255;
-  resources.push(buffer(`${prefix}-noise`, noisePixels));
-  resources.push(...oceanMeshResources(row));
-  for (const side of ['a', 'b'] as const) {
-    const name = `${prefix}-${side}`;
-    resources.push(
-      texture(name, size, size, 'rgba32float', `${name}-g${frame.generation}-s${size}`),
-      view(`${name}-view`, name),
-    );
-  }
-  for (const name of [normalName, names.previousNormal, names.materialNormal])
-    resources.push(
-      texture(
-        name,
+  const baseParams = fftParameters(config, size, frame.timeSeconds, noise, false);
+  resources.push(
+    fftNoiseBuffer(`${prefix}-noise`, config.noiseTextureGuid, noise),
+    ...oceanMeshResources(row),
+    ...(['a', 'b'] as const).flatMap((side) =>
+      textureWithView(
+        `${prefix}-${side}`,
         size,
-        size * (name === names.materialNormal ? 2 : 1),
-        config.normalRtFormat,
-        `${name}-g${frame.generation}-s${size}`,
-        true,
-        true,
+        size,
+        'rgba32float',
+        `${prefix}-${side}-g${frame.generation}-s${size}`,
       ),
-      view(`${name}-view`, name),
-    );
-  const history = [
-    {
-      current: normalName,
-      previous: names.previousNormal,
-      format: config.normalRtFormat,
-      width: size,
-      height: size,
-    },
-  ] as const;
+    ),
+    ...oceanNormalOutputs(names, size, frame.generation, config.normalRtFormat),
+  );
+  const history = oceanHistories(names, size, config);
   if (!row.allocation && !frame.reset) copyOutputHistory(resources, passes, prefix, history);
   for (const [entry, entries] of [
     ['init', [write(1, 'rgba32float'), storage(2), write(4, config.normalRtFormat)]],
@@ -2119,25 +1917,36 @@ function oceanWork(
       1,
       1,
     );
-  else appendOceanWaves(row, names, baseParams, resources, passes);
+  else
+    appendFftPasses(
+      resources,
+      passes,
+      prefix,
+      size,
+      baseParams,
+      frame.captureStages,
+      'ocean',
+      names.normal,
+    );
   if (row.allocation || frame.reset) copyOutputHistory(resources, passes, prefix, history);
-  publishOutputHistory(
+  publishOceanMaterialHistory(
     resources,
     passes,
     prefix,
-    [{ ...history[0], target: names.materialNormal }],
+    names,
+    history,
     row.allocation || frame.reset,
   );
   if (frame.captureStages)
-    passes.push({
-      kind: 'copy',
-      name: `${prefix}-normal-capture`,
-      copies: [],
-      textureReadbacks: [normalName, names.previousNormal, names.materialNormal].map((name) => ({
-        name,
-        target: name,
-      })),
-    });
+    passes.push(
+      readbackPass(
+        `${prefix}-normal-capture`,
+        [normalName, names.previousNormal, names.materialNormal].map((name) => ({
+          name,
+          target: name,
+        })),
+      ),
+    );
   return { scope: { view: row.viewIdentity }, resources, passes };
 }
 
@@ -2171,15 +1980,13 @@ function hasCompute(submission: RenderFeatureSubmission | undefined, name: strin
     ) === true
   );
 }
+function hasPass(submission: RenderFeatureSubmission | undefined, name: string): boolean {
+  return submission?.works.some((work) => work.passes.some((pass) => pass.name === name)) === true;
+}
 function shallowSubmitted(row: Row, submission: RenderFeatureSubmission | undefined): boolean {
   const prefix = waterAdvancedOutputNames(row.recipe.guid, row.body.guid, row.worldIdentity).prefix;
   return (
-    row.frame.stages.every((task) =>
-      hasCompute(
-        submission,
-        `${prefix}-shallow-${task.ordinal}-${task.stage.toLowerCase().replaceAll(' ', '-')}`,
-      ),
-    ) &&
+    row.frame.stages.every((task) => hasCompute(submission, shallowStagePassName(prefix, task))) &&
     row.frame.stages.every(
       (task) =>
         (task.stage !== 'Post Sim' ||
@@ -2213,9 +2020,7 @@ function oceanSubmitted(
       requiredPasses.every((pass) =>
         pass.kind === 'compute'
           ? hasCompute(submission, pass.name)
-          : submission?.works.some((work) =>
-              work.passes.some((actual) => actual.name === pass.name),
-            ) === true,
+          : hasPass(submission, pass.name),
       )
     );
   }
@@ -2621,26 +2426,23 @@ function planOceanRow(
       };
       const visualError = validateOceanVisualOutput();
       const retainDispersiveOceanFrame = () => {
-        const held =
-          (frame.paused &&
-            !frame.captureStages &&
-            !frame.queryFeedback &&
-            !frame.waveImpulses?.length &&
-            !frame.reset &&
-            !frame.visualNormalDetailFft?.reset) ||
-          (previous !== undefined &&
-            delta === 0 &&
-            !frame.captureStages &&
-            !frame.queryFeedback &&
-            !frame.waveImpulses?.length &&
-            !frame.reset &&
-            !row.allocation &&
-            row.collisions?.kind === 'ready' &&
-            previous.sourceIdentity === dispersiveSourceIdentity(row.collisions.value) &&
-            !frame.reseedSource &&
-            !frame.visualNormalDetailFft?.reset &&
-            !visualError);
-        return held;
+        const noPendingWork =
+          !frame.captureStages &&
+          !frame.queryFeedback &&
+          !frame.waveImpulses?.length &&
+          !frame.reset &&
+          !frame.visualNormalDetailFft?.reset;
+        return (
+          noPendingWork &&
+          (frame.paused ||
+            (previous !== undefined &&
+              delta === 0 &&
+              !row.allocation &&
+              row.collisions?.kind === 'ready' &&
+              previous.sourceIdentity === dispersiveSourceIdentity(row.collisions.value) &&
+              !frame.reseedSource &&
+              !visualError))
+        );
       };
       const held = retainDispersiveOceanFrame();
       return {
@@ -2699,6 +2501,87 @@ function planOceanRow(
   };
 }
 
+const PIXEL_READBACK_FORMATS = new Set(['rgba16float', 'rgba32float', 'rgba8unorm']);
+
+function collectPixelObservations<
+  T extends Readonly<{
+    name?: string;
+    domain?: string;
+    bytes: Uint8Array;
+    metadata: Readonly<{ format: string; width: number; height: number; bytesPerRow: number }>;
+  }>,
+>(
+  observations: readonly T[] | undefined,
+  prefix: string,
+  completion: Readonly<{ frameId: number; deviceGeneration: number; graphGeneration: number }>,
+  requireFeatureTextureDomain: boolean,
+) {
+  return (observations ?? []).flatMap((observation) =>
+    (!requireFeatureTextureDomain || observation.domain === 'feature-texture') &&
+    typeof observation.name === 'string' &&
+    observation.name.startsWith(prefix) &&
+    PIXEL_READBACK_FORMATS.has(observation.metadata.format)
+      ? [
+          {
+            ...observation.metadata,
+            name: observation.name,
+            format: observation.metadata.format as 'rgba16float' | 'rgba32float' | 'rgba8unorm',
+            bytes: observation.bytes,
+            completion,
+          },
+        ]
+      : [],
+  );
+}
+
+function acceptOceanQueryFromObservations<
+  T extends Readonly<{
+    name?: string;
+    domain?: string;
+    bytes: Uint8Array;
+    metadata: Readonly<{ format: string; width: number; height: number; bytesPerRow: number }>;
+  }>,
+>(
+  owner: WaterOceanPatch,
+  row: OceanRow,
+  frame: WaterOceanPatchFrame,
+  observations: readonly T[] | undefined,
+  completion: Readonly<{ frameId: number; deviceGeneration: number; graphGeneration: number }>,
+  requireFeatureTextureDomain: boolean,
+): void {
+  const queryName = waterOceanPatchOutputNames(row.recipe.guid, row.worldIdentity).queryHeight;
+  const query = observations?.find(
+    (observation) =>
+      (!requireFeatureTextureDomain || observation.domain === 'feature-texture') &&
+      observation.name === queryName &&
+      observation.metadata.format === 'r32float',
+  );
+  owner.acceptQueryReadback(
+    frame,
+    query ? { ...query.metadata, bytes: query.bytes, completion } : undefined,
+  );
+}
+
+function advanceSubmittedDevice(
+  owner: WaterAdvancedSimulation | WaterOceanPatch,
+  deviceGeneration: number,
+  devices: WeakMap<WaterAdvancedSimulation | WaterOceanPatch, number>,
+): boolean {
+  const previousDevice = devices.get(owner);
+  devices.set(owner, deviceGeneration);
+  if (previousDevice !== undefined && previousDevice !== deviceGeneration) {
+    owner.deviceLost();
+    return false;
+  }
+  return true;
+}
+
+const PUBLISHED_READBACK_UNAVAILABLE = Object.freeze({
+  path: 'published-feature',
+  reason:
+    'the publication source acknowledgment carries submission facts, not completed observation bytes',
+});
+
 function submitShallowSources(
   data: AdvancedFrame,
   source: SourceFrame,
@@ -2720,23 +2603,13 @@ function submitShallowSources(
       continue;
     }
     if (!shallowSubmitted(row, submission)) continue;
-    const previousDevice = devices.get(owner);
-    if (previousDevice !== undefined && previousDevice !== feedback.deviceGeneration) {
-      owner.deviceLost();
-      devices.set(owner, feedback.deviceGeneration);
-      continue;
-    }
-    devices.set(owner, feedback.deviceGeneration);
+    if (!advanceSubmittedDevice(owner, feedback.deviceGeneration, devices)) continue;
     if (
       owner.submitted(row.frame, row.frame.stages.length).ok &&
       !feedback.localReadbacks &&
       (row.frame.captureStages || row.frame.bakeRequest !== null)
     )
-      owner.unavailableReadbacks(row.frame, {
-        path: 'published-feature',
-        reason:
-          'the publication source acknowledgment carries submission facts, not completed observation bytes',
-      });
+      owner.unavailableReadbacks(row.frame, PUBLISHED_READBACK_UNAVAILABLE);
   }
 }
 
@@ -2763,24 +2636,14 @@ function submitOceanSources(
     }
     if (!oceanSubmitted(row, submission, receipt.requiredPasses)) continue;
     if (receipt.visualError) owner.unavailableVisualNormalDetailFft(receipt.visualError);
-    const previousDevice = devices.get(owner);
-    if (previousDevice !== undefined && previousDevice !== feedback.deviceGeneration) {
-      owner.deviceLost();
-      devices.set(owner, feedback.deviceGeneration);
-      continue;
-    }
-    devices.set(owner, feedback.deviceGeneration);
+    if (!advanceSubmittedDevice(owner, feedback.deviceGeneration, devices)) continue;
     if (!owner.submitted(frame, receipt).ok) continue;
     const visualFft = submittedVisualNormalDetailFft(row, submission);
     if (visualFft && !receipt.visualError)
       owner.visualNormalDetailFftSubmitted(frame, visualFft.size, feedback.deviceGeneration);
     if (receipt.allocation) owner.allocated(receipt.size, feedback.deviceGeneration);
     if (!feedback.localReadbacks && receipt.captureStages)
-      owner.unavailableReadbacks(frame, {
-        path: 'published-feature',
-        reason:
-          'the publication source acknowledgment carries submission facts, not completed observation bytes',
-      });
+      owner.unavailableReadbacks(frame, PUBLISHED_READBACK_UNAVAILABLE);
   }
 }
 
@@ -2808,6 +2671,12 @@ export function createWaterAdvancedFeature(waterInfoFeature: object): RenderFeat
         oceans: readonly OceanRow[];
       }>
     | undefined;
+  const discardOceanFrames = (data: AdvancedFrame) => {
+    const source = sourceFrames.get(data);
+    for (const row of data.oceans)
+      if (row.frame) source?.oceans.get(row.key)?.owner.discarded(row.frame);
+    sourceFrames.delete(data);
+  };
   return {
     identity: WATER_ADVANCED_FEATURE_IDENTITY,
     placement: 'scene',
@@ -2921,6 +2790,19 @@ export function createWaterAdvancedFeature(waterInfoFeature: object): RenderFeat
           if (previous !== undefined && previous !== deviceGeneration) owner.deviceLost();
           devices.set(owner, deviceGeneration);
         };
+        const rememberFieldInit = <
+          T extends Parameters<AdvancedCollisionMeshOwner['fieldInitializationFor']>[0],
+        >(
+          collisions:
+            | Readonly<{ kind: 'ready'; value: T }>
+            | Readonly<{ kind: string }>
+            | undefined,
+        ) => {
+          if (collisions?.kind !== 'ready' || !('value' in collisions)) return;
+          const initialization = collisionMeshes.fieldInitializationFor(collisions.value);
+          if (initialization !== undefined)
+            source.sdfFieldInitializations.set(collisions.value, initialization);
+        };
         for (const [worldIndex, world] of [context.world].entries()) {
           if (!world.hasResource(WATER_SYSTEM_RESOURCE)) continue;
           const system = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
@@ -2975,11 +2857,7 @@ export function createWaterAdvancedFeature(waterInfoFeature: object): RenderFeat
                 frame,
                 collisionMeshes,
               );
-              if (collisions.kind === 'ready') {
-                const initialization = collisionMeshes.fieldInitializationFor(collisions.value);
-                if (initialization !== undefined)
-                  source.sdfFieldInitializations.set(collisions.value, initialization);
-              }
+              rememberFieldInit(collisions);
               rows.push({
                 ...common,
                 frame,
@@ -2998,13 +2876,7 @@ export function createWaterAdvancedFeature(waterInfoFeature: object): RenderFeat
             selected.identity,
             collisionMeshes,
           );
-          if (oceanRow.collisions?.kind === 'ready') {
-            const initialization = collisionMeshes.fieldInitializationFor(
-              oceanRow.collisions.value,
-            );
-            if (initialization !== undefined)
-              source.sdfFieldInitializations.set(oceanRow.collisions.value, initialization);
-          }
+          rememberFieldInit(oceanRow.collisions);
           oceans.push(oceanRow);
           oceanOwners.set(oceanRow.key, Object.freeze({ owner: ocean, world }));
         }
@@ -3265,25 +3137,7 @@ export function createWaterAdvancedFeature(waterInfoFeature: object): RenderFeat
         readbacks?.ok === false
           ? readbacks.error
           : { reason: 'source-frame feature-texture observations were not returned' };
-      const pixels = (prefix: string) =>
-        (observations ?? []).flatMap((observation) =>
-          observation.name.startsWith(prefix) &&
-          ['rgba16float', 'rgba32float', 'rgba8unorm'].includes(observation.metadata.format)
-            ? [
-                {
-                  ...observation.metadata,
-                  name: observation.name,
-                  format: observation.metadata.format as
-                    | 'rgba16float'
-                    | 'rgba32float'
-                    | 'rgba8unorm',
-                  bytes: observation.bytes,
-                  completion: receipt,
-                },
-              ]
-            : [],
-        );
-      const completeShallowSourceRows = () => {
+      const completeShallow = () => {
         for (const row of data.rows) {
           const owner = source.shallow.get(row.key);
           if (
@@ -3308,16 +3162,18 @@ export function createWaterAdvancedFeature(waterInfoFeature: object): RenderFeat
             else
               owner.acceptReadbacks(
                 row.frame,
-                pixels(
+                collectPixelObservations(
+                  observations,
                   waterAdvancedOutputNames(row.recipe.guid, row.body.guid, row.worldIdentity)
                     .prefix,
+                  receipt,
+                  false,
                 ),
               );
           }
         }
       };
-      completeShallowSourceRows();
-      const completeOceanSourceRows = () => {
+      const completeOceans = () => {
         for (const row of data.oceans) {
           const owner = source.oceans.get(row.key)?.owner,
             frame = row.frame;
@@ -3344,43 +3200,29 @@ export function createWaterAdvancedFeature(waterInfoFeature: object): RenderFeat
           const completed =
             acceptedReceipt &&
             owner.completed(frame, receipt, acceptedReceipt.size, acceptedReceipt.allocation).ok;
-          if (frame.queryFeedback) {
-            const queryName = waterOceanPatchOutputNames(
-              row.recipe.guid,
-              row.worldIdentity,
-            ).queryHeight;
-            const query = observations?.find(
-              (observation) =>
-                observation.name === queryName && observation.metadata.format === 'r32float',
-            );
-            owner.acceptQueryReadback(
-              frame,
-              query ? { ...query.metadata, bytes: query.bytes, completion: receipt } : undefined,
-            );
-          }
+          if (frame.queryFeedback)
+            acceptOceanQueryFromObservations(owner, row, frame, observations, receipt, false);
           if (completed && acceptedReceipt?.captureStages) {
             if (observations === undefined) owner.unavailableReadbacks(frame, readbackError);
             else
               owner.acceptReadbacks(
                 frame,
-                pixels(waterOceanPatchOutputNames(row.recipe.guid, row.worldIdentity).prefix),
+                collectPixelObservations(
+                  observations,
+                  waterOceanPatchOutputNames(row.recipe.guid, row.worldIdentity).prefix,
+                  receipt,
+                  false,
+                ),
               );
           }
         }
       };
-      completeOceanSourceRows();
+      completeShallow();
+      completeOceans();
     },
-    onSourceFrameDiscarded(data) {
-      const source = sourceFrames.get(data);
-      for (const row of data.oceans)
-        if (row.frame) source?.oceans.get(row.key)?.owner.discarded(row.frame);
-      sourceFrames.delete(data);
-    },
+    onSourceFrameDiscarded: discardOceanFrames,
     onFrameAborted(data) {
-      const source = sourceFrames.get(data);
-      for (const row of data.oceans)
-        if (row.frame) source?.oceans.get(row.key)?.owner.discarded(row.frame);
-      sourceFrames.delete(data);
+      discardOceanFrames(data);
       plannedOceanPasses.delete(data);
       if (submitted?.data === data) submitted = undefined;
     },
@@ -3395,27 +3237,7 @@ export function createWaterAdvancedFeature(waterInfoFeature: object): RenderFeat
             deviceGeneration: receipt.deviceGeneration,
             graphGeneration: receipt.graphGeneration ?? 0,
           };
-          const pixels = (prefix: string) =>
-            result.ok
-              ? result.value.flatMap((observation) =>
-                  observation.domain === 'feature-texture' &&
-                  observation.name.startsWith(prefix) &&
-                  ['rgba16float', 'rgba32float', 'rgba8unorm'].includes(observation.metadata.format)
-                    ? [
-                        {
-                          ...observation.metadata,
-                          name: observation.name,
-                          format: observation.metadata.format as
-                            | 'rgba16float'
-                            | 'rgba32float'
-                            | 'rgba8unorm',
-                          bytes: observation.bytes,
-                          completion,
-                        },
-                      ]
-                    : [],
-                )
-              : [];
+          const okObservations = result.ok ? result.value : undefined;
           for (const row of frame.shallow) {
             const owner = frame.source.shallow.get(row.key);
             if (!owner) continue;
@@ -3426,9 +3248,12 @@ export function createWaterAdvancedFeature(waterInfoFeature: object): RenderFeat
             if (owner.completed(row.frame, completion).ok)
               owner.acceptReadbacks(
                 row.frame,
-                pixels(
+                collectPixelObservations(
+                  okObservations,
                   waterAdvancedOutputNames(row.recipe.guid, row.body.guid, row.worldIdentity)
                     .prefix,
+                  completion,
+                  true,
                 ),
               );
           }
@@ -3441,25 +3266,23 @@ export function createWaterAdvancedFeature(waterInfoFeature: object): RenderFeat
               continue;
             }
             if (owner.completed(row.frame, completion, row.size, row.allocation).ok) {
-              if (row.frame.queryFeedback) {
-                const queryName = waterOceanPatchOutputNames(
-                  row.recipe.guid,
-                  row.worldIdentity,
-                ).queryHeight;
-                const query = result.value.find(
-                  (observation) =>
-                    observation.domain === 'feature-texture' &&
-                    observation.name === queryName &&
-                    observation.metadata.format === 'r32float',
-                );
-                owner.acceptQueryReadback(
+              if (row.frame.queryFeedback)
+                acceptOceanQueryFromObservations(
+                  owner,
+                  row,
                   row.frame,
-                  query ? { ...query.metadata, bytes: query.bytes, completion } : undefined,
+                  okObservations,
+                  completion,
+                  true,
                 );
-              }
               owner.acceptReadbacks(
                 row.frame,
-                pixels(waterOceanPatchOutputNames(row.recipe.guid, row.worldIdentity).prefix),
+                collectPixelObservations(
+                  okObservations,
+                  waterOceanPatchOutputNames(row.recipe.guid, row.worldIdentity).prefix,
+                  completion,
+                  true,
+                ),
               );
             } else if (row.frame.queryFeedback) owner.acceptQueryReadback(row.frame, undefined);
           }

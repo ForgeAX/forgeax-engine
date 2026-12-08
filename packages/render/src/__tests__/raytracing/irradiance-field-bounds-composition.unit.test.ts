@@ -16,7 +16,7 @@ const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 
 it('retains the exact nearest module and real consumer strings at the same math version', () => {
   expect(sha(SDF_SURFACE_TRACE_WGSL)).toBe(
-    'b16e1ae23467776679ba812051f13add917492f6045c0629ecd101033c18bd0f',
+    'd06671af6978c31206be6d3ec8dde371a10ebf7a0bc917d8e1ddce9523029f26',
   );
   const snapshot = {
     trace: SDF_SURFACE_TRACE_WGSL,

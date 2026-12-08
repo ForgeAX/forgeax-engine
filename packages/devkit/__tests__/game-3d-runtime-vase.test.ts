@@ -89,13 +89,13 @@ it.for([true])('game-3d vase and mobile controls with Engine Worker=%s', { timeo
       backend: process.platform === 'darwin' ? 'hardware' : 'software',
       ...(process.env.FORGEAX_BROWSER_EXECUTABLE ? { browser: process.env.FORGEAX_BROWSER_EXECUTABLE } : {}),
       headless: false,
-      width: 1200,
-      height: 800,
+      ...testQuality.viewport,
     });
     const page = browser.page;
-    // The UI keeps its full layout while the real renderer uses the shared
-    // software-GPU budget throughout startup and every vase update.
+    // Navigation starts inside the software-GPU budget. Bind the canvas size
+    // before expanding the UI for the original full-size interaction checks.
     await page.evaluate(applyTestCanvasBudget, testQuality.viewport);
+    await page.setViewportSize({ width: 1200, height: 800 });
     await page.evaluate(() => {
       globalThis.__forgeaxVaseReadiness = { observedAtMs: performance.now(), readyCount: 0 };
       window.addEventListener('forgeax:frame-completed', event => {

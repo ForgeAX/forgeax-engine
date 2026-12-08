@@ -10,7 +10,7 @@ import {
 } from '../../render-pipeline';
 import { COLOR_PASS_SELECTOR } from '../../systems/pass-selector';
 import { addTypedFullscreenPass, addTypedScenePass } from '../../typed-render-graph-primitives';
-import { distanceOutlineFloodEntryPoint } from './distance-shaders';
+import { distanceOutlineFloodEntryPoint } from './shaders';
 
 const selection = (frame: RenderPipelineFrame) => {
   const outline =

@@ -33,11 +33,7 @@ export function deriveAssetName(
   _assetCount: number,
   storedName?: string,
 ): string {
-  if (storedName !== undefined) {
-    return storedName;
-  }
-  if (packagePath === null) {
-    return '';
-  }
+  if (storedName !== undefined) return storedName;
+  if (packagePath === null) return '';
   return baseName(packagePath);
 }

@@ -1,8 +1,18 @@
-import { mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import {
+  createDesktopCaseCapture,
   createDesktopGameSaves,
   createDesktopInput,
   createDesktopPackageFetcher,
@@ -165,6 +175,48 @@ test('retries missed native redraws and releases cancelled frames', () => {
   }
 });
 
+test('toggles native borderless fullscreen on F11 and Alt+Enter without leaking shortcuts to game input', () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] });
+  let fullscreen = false;
+  const setFullscreen = vi.fn((next: boolean) => {
+    fullscreen = next;
+    return { unwrap: () => fullscreen };
+  });
+  const onInput = vi.fn();
+  const queue: Array<Record<string, unknown>> = [];
+  const platform = createDesktopPlatform(
+    {
+      facts: () => ({
+        unwrap: () => ({ width: 1280, height: 720, scaleFactor: 1, visible: true, fullscreen }),
+      }),
+      pollEvents: () => ({
+        unwrap: () => queue.splice(0, queue.length) as never,
+      }),
+      requestRedraw: () => ({ unwrap: () => {} }),
+      setFullscreen,
+    },
+    vi.fn(),
+    vi.fn(),
+    onInput,
+  );
+  try {
+    queue.push(
+      { kind: 'key-down', code: 'F11', key: 'F11', repeat: false },
+      { kind: 'key-down', code: 'F11', key: 'F11', repeat: true },
+      { kind: 'key-down', code: 'Enter', key: 'Enter', repeat: false, altKey: false },
+      { kind: 'key-down', code: 'Enter', key: 'Enter', repeat: false, altKey: true },
+    );
+    vi.advanceTimersByTime(4);
+    expect(setFullscreen.mock.calls).toEqual([[true], [false]]);
+    expect(fullscreen).toBe(false);
+    // Plain Enter is passed through; F11 (including key repeat) and Alt+Enter are consumed.
+    expect(onInput.mock.calls.map(([ev]) => ev.code)).toEqual(['Enter']);
+  } finally {
+    platform.dispose();
+    vi.useRealTimers();
+  }
+});
+
 test('preserves captured physical key edges and keeps UI clicks out of gameplay', () => {
   const pointer = vi.fn(() => true);
   const input = createDesktopInput({ pointer, cancel: vi.fn() });
@@ -308,6 +360,73 @@ test('bounds the Pack namespace and sweeps abandoned temporary files independent
     expect(files).not.toContain(oldest);
     expect(files).not.toContain(abandoned);
     expect(files).toContain('quality.json');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('requests redraw and schedules an immediate pump when a visible frame resumes asynchronously', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] });
+  const close = vi.fn();
+  const error = vi.fn();
+  const draw = vi.fn();
+  let redrawRequested = false;
+  const requestRedraw = vi.fn(() => {
+    redrawRequested = true;
+  });
+  const platform = createDesktopPlatform(
+    {
+      facts: () => ({
+        unwrap: () => ({ width: 1920, height: 1080, scaleFactor: 1, visible: true }),
+      }),
+      pollEvents: () => ({
+        unwrap: () => {
+          if (!redrawRequested) return [];
+          redrawRequested = false;
+          return [{ kind: 'redraw' }];
+        },
+      }),
+      requestRedraw: () => ({ unwrap: requestRedraw }),
+    },
+    close,
+    error,
+    vi.fn(),
+  );
+  try {
+    platform.requestFrame(draw).unwrap();
+    // Without advancing the 4ms/15.6ms interval timer, an asynchronous credit wake
+    // requests a redraw immediately and dispatches on the next setImmediate turn.
+    expect(requestRedraw).toHaveBeenCalledTimes(1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(draw).toHaveBeenCalledTimes(1);
+    expect(error).not.toHaveBeenCalled();
+  } finally {
+    platform.dispose();
+    vi.useRealTimers();
+  }
+});
+
+test('createDesktopCaseCapture persists case.json and latest.json in the cases directory', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'forgeax-desktop-cases-'));
+  try {
+    const capture = createDesktopCaseCapture({ casesDirectory: root, platform: 'linux' });
+    const result = await capture.capture({
+      caseId: '20261203-180000',
+      summaryLine: 'ForgeaX Case test | pos=(1,2,3)',
+      data: { trigger: 'F9', camera: { origin: [1, 2, 3] } },
+    });
+    expect(result.ok).toBe(true);
+    expect(result.caseId).toBe('20261203-180000');
+    const caseJson = JSON.parse(
+      await readFile(join(root, '20261203-180000', 'case.json'), 'utf8'),
+    ) as { caseId: string; trigger: string; summaryLine: string };
+    expect(caseJson.caseId).toBe('20261203-180000');
+    expect(caseJson.trigger).toBe('F9');
+    expect(caseJson.summaryLine).toContain('ForgeaX Case test');
+    const latest = JSON.parse(await readFile(join(root, 'latest.json'), 'utf8')) as {
+      caseId: string;
+    };
+    expect(latest.caseId).toBe('20261203-180000');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -163,6 +163,39 @@ export function describeTextureView(asset: SampledTextureAsset | EquirectAsset):
   };
 }
 
+const finiteIn = (n: unknown, min: number, max: number) =>
+  typeof n === 'number' && Number.isFinite(n) && n >= min && n <= max;
+const intIn = (n: unknown, min: number, max: number) =>
+  finiteIn(n, min, max) && Number.isInteger(n);
+const pairIn = (v: unknown, min: number, max: number) =>
+  Array.isArray(v) && v.length === 2 && v.every((n) => finiteIn(n, min, max));
+
+function validTextureViewValues(info: TextureViewInfo, value: TextureViewOptions): boolean {
+  const layers = info.dimension === '3d' ? Math.max(1, info.depth >> value.mip) : info.depth;
+  const projections =
+    info.kind === 'equirect'
+      ? ['flat', 'environment', 'cross', 'face']
+      : info.dimension === '3d'
+        ? ['flat', 'atlas', 'volume']
+        : ['flat'];
+  return (
+    Array.isArray(value.channels) &&
+    value.channels.length === 4 &&
+    value.channels.every((v) => typeof v === 'boolean') &&
+    intIn(value.mip, 0, info.mipCount - 1) &&
+    intIn(value.layer, 0, layers - 1) &&
+    projections.includes(value.projection) &&
+    intIn(value.face, 0, 5) &&
+    finiteIn(value.exposure, -16, 16) &&
+    ['nearest', 'linear'].includes(value.filter) &&
+    ['checker', 'black', 'white', 'transparent'].includes(value.background) &&
+    typeof value.desaturate === 'boolean' &&
+    (value.zoom === 'fit' || finiteIn(value.zoom, 0.03125, 1024)) &&
+    pairIn(value.pan, -1000000, 1000000) &&
+    pairIn(value.rotation, -36000, 36000)
+  );
+}
+
 export function validateTextureViewOptions(
   info: TextureViewInfo,
   input: unknown,
@@ -174,44 +207,11 @@ export function validateTextureViewOptions(
     if (!Object.hasOwn(info.options, key))
       throw new TypeError(`Unknown texture view option: ${key}`);
   const value = { ...info.options, ...patch } as TextureViewOptions;
-  validateOutputSelection(info, value);
-  const finite = (n: unknown, min: number, max: number) =>
-    typeof n === 'number' && Number.isFinite(n) && n >= min && n <= max;
-  const integer = (n: unknown, min: number, max: number) =>
-    finite(n, min, max) && Number.isInteger(n);
-  const pair = (v: unknown, min: number, max: number) =>
-    Array.isArray(v) && v.length === 2 && v.every((n) => finite(n, min, max));
-  const layers = info.dimension === '3d' ? Math.max(1, info.depth >> value.mip) : info.depth;
-  if (
-    !Array.isArray(value.channels) ||
-    value.channels.length !== 4 ||
-    !value.channels.every((v) => typeof v === 'boolean') ||
-    !integer(value.mip, 0, info.mipCount - 1) ||
-    !integer(value.layer, 0, layers - 1) ||
-    !(
-      info.kind === 'equirect'
-        ? ['flat', 'environment', 'cross', 'face']
-        : info.dimension === '3d'
-          ? ['flat', 'atlas', 'volume']
-          : ['flat']
-    ).includes(value.projection) ||
-    !integer(value.face, 0, 5) ||
-    !finite(value.exposure, -16, 16) ||
-    !['nearest', 'linear'].includes(value.filter) ||
-    !['checker', 'black', 'white', 'transparent'].includes(value.background) ||
-    typeof value.desaturate !== 'boolean' ||
-    (value.zoom !== 'fit' && !finite(value.zoom, 0.03125, 1024)) ||
-    !pair(value.pan, -1000000, 1000000) ||
-    !pair(value.rotation, -36000, 36000)
-  ) {
+  if (value.output !== undefined && !info.generator?.outputs.includes(value.output))
+    throw new TypeError('Texture output must be declared by the selected generator');
+  if (!validTextureViewValues(info, value))
     throw new TypeError(
       'Texture view options exceed the bound texture dimensions or supported display modes',
     );
-  }
   return structuredClone(value);
-}
-
-function validateOutputSelection(info: TextureViewInfo, value: TextureViewOptions): void {
-  if (value.output !== undefined && !info.generator?.outputs.includes(value.output))
-    throw new TypeError('Texture output must be declared by the selected generator');
 }

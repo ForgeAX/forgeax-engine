@@ -251,8 +251,8 @@ export function canonicalDdcDigest(value: unknown): string {
 }
 
 /** Only reader-owned JSON/bytes: source callbacks must stay on the synchronous path. */
-export async function canonicalDdcReadbackDigest(value: unknown): Promise<string> {
-  return readbackDigest(value);
+export function canonicalDdcReadbackDigest(value: unknown): Promise<string> {
+  return digestChunks(canonicalDdcChunks(value, true));
 }
 
 /** Reuse only file text proven equal to the private payload's canonical bytes. */
@@ -260,7 +260,7 @@ export async function canonicalDdcReadbackDigests(
   values: { readonly payload: unknown; readonly output: unknown; readonly entry: unknown },
   payloadJson: Uint8Array,
 ): Promise<{ readonly payload: string; readonly output: string; readonly entry: string }> {
-  const payload = await readbackDigest(values.payload);
+  const payload = await canonicalDdcReadbackDigest(values.payload);
   const verified =
     values.payload !== null &&
     typeof values.payload === 'object' &&
@@ -269,27 +269,26 @@ export async function canonicalDdcReadbackDigests(
       : undefined;
   return {
     payload,
-    output: await readbackDigest(values.output, verified),
-    entry: await readbackDigest(values.entry, verified),
+    output: await digestChunks(canonicalDdcChunks(values.output, true, verified)),
+    entry: await digestChunks(canonicalDdcChunks(values.entry, true, verified)),
   };
 }
 
 /** Only JSON captured by this store's canonical serializer, never caller/file text. */
-export async function canonicalDdcCapturedDigest(
+export function canonicalDdcCapturedDigest(
   value: unknown,
   payload: unknown,
   payloadJson: Uint8Array,
 ): Promise<string> {
-  return readbackDigest(
-    value,
-    payload !== null && typeof payload === 'object'
-      ? { value: payload, json: payloadJson }
-      : undefined,
+  return digestChunks(
+    canonicalDdcChunks(
+      value,
+      true,
+      payload !== null && typeof payload === 'object'
+        ? { value: payload, json: payloadJson }
+        : undefined,
+    ),
   );
-}
-
-async function readbackDigest(value: unknown, verified?: VerifiedReadbackJson): Promise<string> {
-  return digestChunks(canonicalDdcChunks(value, true, verified));
 }
 
 async function digestChunks(chunks: Iterable<string>): Promise<string> {

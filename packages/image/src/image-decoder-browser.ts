@@ -1,7 +1,6 @@
-import type { DecodedImage, ImageColorSpace, ImageError } from '@forgeax/engine-types';
+import type { DecodedImage, ImageColorSpace, ImageError, Result } from '@forgeax/engine-types';
+import { err, ok } from '@forgeax/engine-types';
 import { imageError } from './errors.js';
-import type { Result } from './result.js';
-import { err, ok } from './result.js';
 
 /**
  * Browser image decoder (plan-strategy section 3.3 + section 2.4 D Open Q-3).

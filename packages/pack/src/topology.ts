@@ -128,7 +128,7 @@ export function diffTopology(
         added.push(newOutput);
       }
     }
-  } else if (unkeyedPrevious.length > 0 || unkeyedNext.length > 0) {
+  } else if (unkeyedPrevious.length > 0 || unkeyedNext.length > 0)
     ambiguous.push({
       reason:
         unkeyedPrevious.length > 1 || unkeyedNext.length > 1
@@ -137,7 +137,6 @@ export function diffTopology(
       previous: unkeyedPrevious,
       next: unkeyedNext,
     });
-  }
 
   return { preserved, added, removed, changedKind, ambiguous };
 }

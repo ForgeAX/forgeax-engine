@@ -1,8 +1,24 @@
-import type { PresentationSpan } from '@forgeax/engine-scene/internal';
-import { copyScenePose, ScenePoseWriter } from './captured-transform';
-import { type FrameList, FrameListBase, type SparseRowKind } from './frame-list';
+import { shouldShrinkCapacity } from '../dynamic-capacity';
+import { FrameKeyRoster } from '../frame-key-roster';
+import {
+  CapturedSceneTransform,
+  COMPACT_SCENE_POSE_ROWS,
+  copyScenePose,
+  type RecordingScenePose,
+  ScenePoseWriter,
+} from './captured-transform';
+import {
+  EMPTY_FRAME_ROWS,
+  type FrameList,
+  FrameListBase,
+  growTypedArray,
+  hasNativeMember,
+  normalizeIndex,
+  ReusableIterator,
+  type SparseRowKind,
+} from './frame-list';
 import { FrameSet, popcount } from './frame-set';
-import { type Node, nodes, put, remove } from './frame-tree';
+import { findNode, type Node, nodes, put, remove, replaceOrdered } from './frame-tree';
 import { IdentityMap, IdentityMapEditor } from './identity-map';
 import { SceneDrawSlot, SceneMeshDrawShapes } from './mesh-draw';
 import type { MeshFrame } from './mesh-frame';
@@ -10,6 +26,7 @@ import { hasRasterDemand } from './raster-demand';
 import type { RenderSceneSlot } from './render-scene-types';
 import { type RowChange, RowChangeLog } from './row-change-log';
 import type { RowContent } from './row-contents';
+import type { WorldTransformSpan } from './scene-rows';
 
 const emptySourceCounts = () => ({ terrain: 0, glyph: 0, tilemap: 0, waterMeshSource: 0 });
 export type SceneGeneratedSource = keyof ReturnType<typeof emptySourceCounts>;
@@ -18,10 +35,13 @@ const PAGE_SHIFT = 6;
 const PAGE_SIZE = 1 << PAGE_SHIFT;
 const PAGE_MASK = PAGE_SIZE - 1;
 const POSE = 16;
-/** One held public matrix can pin at most eight issued poses. */
-const POSE_ROWS = 8;
+const TRANSLATION = 12;
 const validSlot = (slot: number) =>
   Number.isSafeInteger(slot) && slot >= 0 && slot < Number.MAX_SAFE_INTEGER;
+let unpackedColumn: Float32Array = new Float32Array(0);
+let unpackedOffset = 0;
+let unpackedGeneration = 0;
+let unpackedVersion = 0;
 
 export function reflectedPose(pose: ArrayLike<number>, offset: number): boolean {
   const a = pose[offset] ?? 0,
@@ -37,12 +57,11 @@ export function reflectedPose(pose: ArrayLike<number>, offset: number): boolean 
 }
 
 function compareRowPose(
-  row: SceneDrawSlot,
+  poses: Float32Array,
+  base: number,
   source: ArrayLike<number>,
   offset: number,
 ): 'unchanged' | 'pose' | 'parity' {
-  const poses = row.poseColumn;
-  const base = row.poseOffset;
   for (let index = 0; index < POSE; index++) {
     if (poses[base + index] === (source[offset + index] ?? 0)) continue;
     // The 3x3 linear part ends at lane 10. Translation cannot reverse winding.
@@ -53,17 +72,62 @@ function compareRowPose(
   return 'unchanged';
 }
 
-/** Captured pages retain the exact rows issued by the writer. The current page drops
- * replaced rows immediately; held frames continue to own their original addresses. */
-interface Page {
-  readonly rows: readonly (SceneDrawSlot | undefined)[];
-  readonly contents: readonly (RowContent | undefined)[];
-  readonly entities: Float64Array;
-  readonly lowMask: number;
-  readonly highMask: number;
-  readonly count: number;
-  read(slot: number): SceneDrawSlot | undefined;
+/** Matrix coordinates identify one immutable row revision, even across copied slot pages. */
+class PoseVersions {
+  private readonly facts: number[] = [];
+  private views: (SceneDrawSlot | undefined)[] | undefined;
+
+  constructor(readonly column: Float32Array) {}
+
+  write(offset: number, generation: number, version: number): void {
+    const start = (offset / POSE) * 2;
+    this.facts[start] = generation;
+    this.facts[start + 1] = version;
+  }
+
+  generation(offset: number): number {
+    return this.facts[(offset / POSE) * 2] as number;
+  }
+
+  version(offset: number): number {
+    return this.facts[(offset / POSE) * 2 + 1] as number;
+  }
+
+  read(
+    slot: number,
+    offset: number,
+    entity: number,
+    content: RowContent,
+    shapes: SceneMeshDrawShapes,
+  ): SceneDrawSlot {
+    const index = offset / POSE;
+    this.views ??= [];
+    const views = this.views;
+    views[index] ??= new SceneDrawSlot(
+      slot,
+      this.generation(offset),
+      this.version(offset),
+      entity,
+      content,
+      this.column,
+      offset,
+      shapes,
+    );
+    return views[index] as SceneDrawSlot;
+  }
 }
+
+type Page = SceneSlotPage;
+type PoseVisitor = (
+  slot: number,
+  version: number,
+  content: RowContent,
+  column: Float32Array,
+  offset: number,
+  ordinal: number,
+  entity: number,
+  generation: number,
+) => void;
 
 function findWordContent<T>(
   page: Page,
@@ -85,8 +149,12 @@ function findWordContent<T>(
   return undefined;
 }
 
-export class SceneSlotPage implements Page {
-  readonly rows: (SceneDrawSlot | undefined)[];
+/** Captured pages keep their exact pose coordinates when a live slot is replaced. */
+export class SceneSlotPage {
+  readonly replacesCaptured: boolean;
+  /** First bank holds row views or pose groups. The next bank holds group offsets. */
+  private readonly rows: (SceneDrawSlot | PoseVersions | number | undefined)[];
+  private packed: number;
   contents: (RowContent | undefined)[];
   entities: Float64Array;
   private ownsContent: boolean;
@@ -96,8 +164,14 @@ export class SceneSlotPage implements Page {
   highMask: number;
   count: number;
 
-  constructor(before?: Page) {
+  constructor(
+    private readonly shapes: SceneMeshDrawShapes,
+    private readonly firstSlot: number,
+    before?: SceneSlotPage,
+  ) {
+    this.replacesCaptured = before !== undefined;
     this.rows = before?.rows.slice() ?? new Array(PAGE_SIZE);
+    this.packed = before?.packed ?? 0;
     this.ownsContent = before === undefined;
     this.contents =
       before === undefined ? new Array(PAGE_SIZE) : (before.contents as (RowContent | undefined)[]);
@@ -107,18 +181,18 @@ export class SceneSlotPage implements Page {
     this.count = before?.count ?? 0;
   }
 
-  /** The editor publishes each touched address once, in first-write order. */
-  noteWrite(slot: number, addresses: number[]): void {
+  /** First writes define the adjacent publication's order in the journal. */
+  noteWrite(slot: number): boolean {
     const lane = slot & PAGE_MASK;
     const bit = 1 << (lane & 31);
     if (lane < 32) {
-      if ((this.touchedLow & bit) !== 0) return;
+      if ((this.touchedLow & bit) !== 0) return false;
       this.touchedLow |= bit;
     } else {
-      if ((this.touchedHigh & bit) !== 0) return;
+      if ((this.touchedHigh & bit) !== 0) return false;
       this.touchedHigh |= bit;
     }
-    addresses.push(slot);
+    return true;
   }
 
   /** Material and feature scans read adjacent content and entity columns. Poses
@@ -137,10 +211,132 @@ export class SceneSlotPage implements Page {
     return copiedBytes;
   }
 
+  private unpack(lane: number): boolean {
+    const row = this.rows[lane] as SceneDrawSlot | PoseVersions | undefined;
+    if (row === undefined) return false;
+    if (row instanceof PoseVersions) {
+      const offset = this.rows[PAGE_SIZE + lane] as number;
+      unpackedColumn = row.column;
+      unpackedOffset = offset;
+      unpackedGeneration = row.generation(offset);
+      unpackedVersion = row.version(offset);
+    } else {
+      unpackedColumn = row.poseColumn;
+      unpackedOffset = row.poseOffset;
+      unpackedGeneration = row.generation;
+      unpackedVersion = row.version;
+    }
+    return true;
+  }
+
   read(slot: number): SceneDrawSlot | undefined {
-    return this.rows[slot & PAGE_MASK];
+    const lane = slot & PAGE_MASK;
+    const row = this.rows[lane] as SceneDrawSlot | PoseVersions | undefined;
+    if (!(row instanceof PoseVersions)) return row;
+    const observed = row.read(
+      this.firstSlot + lane,
+      this.rows[PAGE_SIZE + lane] as number,
+      this.entities[lane] as number,
+      this.contents[lane] as RowContent,
+      this.shapes,
+    );
+    this.setRow(lane, observed);
+    return observed;
+  }
+
+  versionAt(lane: number): number {
+    return this.unpack(lane) ? unpackedVersion : 0;
+  }
+
+  visitPose(slot: number, ordinal: number, visit: PoseVisitor): void {
+    const lane = slot & PAGE_MASK;
+    if (this.unpack(lane))
+      visit(
+        slot,
+        unpackedVersion,
+        this.contents[lane] as RowContent,
+        unpackedColumn,
+        unpackedOffset,
+        ordinal,
+        this.entities[lane] as number,
+        unpackedGeneration,
+      );
+  }
+
+  borrowReplacementPose(before: SceneDrawSlot, into: RecordingScenePose): boolean {
+    const lane = before.slot & PAGE_MASK;
+    if (
+      this.rows[lane] === before ||
+      this.shapes.uploadOwner !== before.uploadOwner ||
+      this.contents[lane] !== before.content ||
+      this.entities[lane] !== before.entityKey ||
+      !this.unpack(lane) ||
+      unpackedGeneration !== before.generation ||
+      unpackedVersion === before.version
+    )
+      return false;
+    into.borrow(unpackedColumn, unpackedOffset, before.uploadOwner, unpackedVersion);
+    return true;
+  }
+
+  writeTranslation(
+    lane: number,
+    into: Float32Array | Float64Array,
+    at: number,
+    entity?: number,
+  ): number | undefined {
+    if ((entity !== undefined && this.entities[lane] !== entity) || !this.unpack(lane))
+      return undefined;
+    for (let axis = 0; axis < 3; axis++)
+      into[at + axis] = unpackedColumn[unpackedOffset + TRANSLATION + axis] as number;
+    return unpackedGeneration;
+  }
+
+  generationAt(lane: number): number | undefined {
+    return this.unpack(lane) ? unpackedGeneration : undefined;
+  }
+
+  hasPose(lane: number, column: Float32Array, offset: number): boolean {
+    return this.unpack(lane) && unpackedColumn === column && unpackedOffset === offset;
+  }
+
+  comparePose(
+    lane: number,
+    source: ArrayLike<number>,
+    offset: number,
+  ): 'absent' | 'unchanged' | 'pose' | 'parity' {
+    return this.unpack(lane)
+      ? compareRowPose(unpackedColumn, unpackedOffset, source, offset)
+      : 'absent';
+  }
+
+  setRow(lane: number, row: SceneDrawSlot | undefined): void {
+    if (this.rows[lane] instanceof PoseVersions && --this.packed === 0)
+      this.rows.length = PAGE_SIZE;
+    this.rows[lane] = row;
+  }
+
+  setPose(lane: number, group: PoseVersions, offset: number): void {
+    if (!(this.rows[lane] instanceof PoseVersions)) this.packed++;
+    this.rows[lane] = group;
+    this.rows[PAGE_SIZE + lane] = offset;
   }
 }
+
+function visitRowPose(row: SceneDrawSlot, ordinal: number, visit: PoseVisitor): void {
+  visit(
+    row.slot,
+    row.version,
+    row.content,
+    row.poseColumn,
+    row.poseOffset,
+    ordinal,
+    row.entityKey,
+    row.generation,
+  );
+}
+
+const rowPageWeight = (page: Page): number => page.count;
 
 function laneAtRank(page: Page, rank: number): number {
   if (page.count === PAGE_SIZE) return rank;
@@ -184,8 +380,10 @@ export class SceneSlotFrame extends FrameListBase<RenderSceneSlot> {
     /** Captured from live membership; ownerless frames have no default-layer proof. */
     readonly allDefaultRenderLayers = false,
     private readonly previousPosition?: number,
-    /** First-write addresses followed by their final row versions, including zero for removal. */
-    private readonly rowVersions?: readonly number[],
+    /** First row event of this publication, excluding earlier GPU evidence. */
+    private readonly publicationStart = position,
+    /** Exact version sequence when each logged row was written once. */
+    private readonly linearVersionBase?: number,
   ) {
     super();
     this.length = root?.count ?? 0;
@@ -209,55 +407,115 @@ export class SceneSlotFrame extends FrameListBase<RenderSceneSlot> {
   pageAt(page: number): Page | undefined {
     // Both hits and misses belong to this captured, immutable root.
     if (page === this.cachedPageIndex) return this.cachedPage;
-    let node = this.root;
-    while (node !== undefined) {
-      if (page === node.key) break;
-      node = page < node.key ? node.left : node.right;
-    }
     this.cachedPageIndex = page;
-    this.cachedPage = node?.value;
+    this.cachedPage = findNode(this.root, page)?.value;
     return this.cachedPage;
   }
 
-  readonly slotAt = (slot: number): RenderSceneSlot | undefined => {
-    if (!validSlot(slot)) return undefined;
-    const page = this.pageAt(Math.floor(slot / PAGE_SIZE));
-    return page?.read(slot);
-  };
+  private slotPage(slot: number): Page | undefined {
+    return validSlot(slot) ? this.pageAt(Math.floor(slot / PAGE_SIZE)) : undefined;
+  }
+
+  readonly slotAt = (slot: number): RenderSceneSlot | undefined => this.slotPage(slot)?.read(slot);
 
   /** The row's version in this frame (0 when absent), without materializing it. */
   versionAt(slot: number): number {
-    return validSlot(slot)
-      ? (this.pageAt(Math.floor(slot / PAGE_SIZE))?.rows[slot & PAGE_MASK]?.version ?? 0)
-      : 0;
+    return this.slotPage(slot)?.versionAt(slot & PAGE_MASK) ?? 0;
+  }
+
+  contentAt(slot: number): RowContent | undefined {
+    return this.slotPage(slot)?.contents[slot & PAGE_MASK];
+  }
+
+  entityAt(slot: number): number | undefined {
+    const page = this.slotPage(slot),
+      lane = slot & PAGE_MASK;
+    return page?.contents[lane] === undefined ? undefined : page.entities[lane];
+  }
+
+  generationAt(slot: number): number | undefined {
+    return this.slotPage(slot)?.generationAt(slot & PAGE_MASK);
+  }
+
+  visitPose(slot: number, ordinal: number, visit: PoseVisitor): void {
+    this.pageAt(Math.floor(slot / PAGE_SIZE))?.visitPose(slot, ordinal, visit);
+  }
+
+  /** A stable placed draw may borrow its current pose without issuing a row view. */
+  borrowReplacementPose(before: SceneDrawSlot, into: RecordingScenePose): boolean {
+    return (
+      this.pageAt(Math.floor(before.slot / PAGE_SIZE))?.borrowReplacementPose(before, into) === true
+    );
+  }
+
+  /** Copy into synchronous caller storage; an optional identity guards a reused address. */
+  writeTranslation(
+    slot: number,
+    into: Float32Array | Float64Array,
+    at = 0,
+    entity?: number,
+  ): number | undefined {
+    return this.slotPage(slot)?.writeTranslation(slot & PAGE_MASK, into, at, entity);
+  }
+
+  /** Synchronous traversal in captured rank order. No row view or matrix slice is opened. */
+  visitPoses(visit: PoseVisitor): void {
+    let ordinal = 0;
+    for (const node of nodes(this.root)) {
+      const page = node.value;
+      const first = node.key * PAGE_SIZE;
+      if (page.count === PAGE_SIZE) {
+        for (let lane = 0; lane < PAGE_SIZE; lane++) page.visitPose(first + lane, ordinal++, visit);
+      } else {
+        for (let half = 0; half < PAGE_SIZE; half += 32) {
+          for (let bits = half === 0 ? page.lowMask : page.highMask; bits !== 0; bits &= bits - 1) {
+            const lane = half + 31 - Math.clz32(bits & -bits);
+            page.visitPose(first + lane, ordinal++, visit);
+          }
+        }
+      }
+    }
+  }
+
+  private locateRank(index: number): number {
+    const i = normalizeIndex(index, this.length);
+    if (i < 0) return -1;
+    let node = this.rankNode,
+      start = this.rankStart,
+      target: number;
+    if (node !== undefined && i >= start && i < start + node.weight) target = i - start;
+    else {
+      node = this.root;
+      let rest = i,
+        left = 0;
+      while (node !== undefined) {
+        left = node.left?.count ?? 0;
+        if (rest < left) node = node.left;
+        else if (rest >= left + node.weight) {
+          rest -= left + node.weight;
+          node = node.right;
+        } else break;
+      }
+      if (node === undefined) return -1;
+      target = rest - left;
+      start = i - target;
+      this.rankNode = node;
+      this.rankStart = start;
+    }
+    return laneAtRank(node.value, target);
   }
 
   at(index: number): RenderSceneSlot | undefined {
-    index = Math.trunc(index) || 0;
-    if (index < 0) index += this.length;
-    if (!Number.isInteger(index) || index < 0 || index >= this.length) return undefined;
-    let node = this.root;
-    while (node !== undefined) {
-      const left = node.left?.count ?? 0;
-      if (index < left) node = node.left;
-      else if (index >= left + node.weight) {
-        index -= left + node.weight;
-        node = node.right;
-      } else {
-        return node.value.read(laneAtRank(node.value, index - left));
-      }
-    }
-    return undefined;
+    const lane = this.locateRank(index);
+    return lane < 0 ? undefined : this.rankNode?.value.read(lane);
   }
 
   /** A native captured root with no overridden indexed reader; never invokes an at getter. */
   static hasNativeAt(frame: FrameList<RenderSceneSlot>): frame is SceneSlotFrame {
     return (
       #nativeLength in frame &&
-      Object.getPrototypeOf(frame) === SceneSlotFrame.prototype &&
-      Object.getOwnPropertyDescriptor(frame, 'at') === undefined &&
-      Object.getOwnPropertyDescriptor(frame, 'length')?.value === frame.#nativeLength &&
-      Object.getOwnPropertyDescriptor(SceneSlotFrame.prototype, 'at')?.value === sceneSlotFrameAt
+      hasNativeMember(frame, SceneSlotFrame.prototype, 'at', sceneSlotFrameAt) &&
+      Object.getOwnPropertyDescriptor(frame, 'length')?.value === frame.#nativeLength
     );
   }
 
@@ -266,10 +524,7 @@ export class SceneSlotFrame extends FrameListBase<RenderSceneSlot> {
   static directRankLimit(frame: SceneSlotFrame): number | undefined {
     if (
       !(#nativeLength in frame) ||
-      Object.getPrototypeOf(frame) !== SceneSlotFrame.prototype ||
-      Object.hasOwn(frame, 'indexOfSlot') ||
-      Object.getOwnPropertyDescriptor(SceneSlotFrame.prototype, 'indexOfSlot')?.value !==
-        sceneSlotFrameRank
+      !hasNativeMember(frame, SceneSlotFrame.prototype, 'indexOfSlot', sceneSlotFrameRank)
     )
       return undefined;
     return Object.getOwnPropertyDescriptor(frame, 'capacity')?.value === frame.#nativeLength
@@ -286,19 +541,8 @@ export class SceneSlotFrame extends FrameListBase<RenderSceneSlot> {
     if (members !== undefined)
       return members.findWord((word, bits) => this.findContentWord(word, bits, visit));
     for (const node of nodes(this.root)) {
-      const page = node.value;
-      const first = node.key * PAGE_SIZE;
-      if (page.count === PAGE_SIZE) {
-        for (let lane = 0; lane < PAGE_SIZE; lane++) {
-          const result = visit(
-            page.contents[lane] as RowContent,
-            page.entities[lane] as number,
-            first + lane,
-          );
-          if (result !== undefined) return result;
-        }
-        continue;
-      }
+      const page = node.value,
+        first = node.key * PAGE_SIZE;
       for (let half = 0; half < PAGE_SIZE; half += 32) {
         const result = findWordContent(
           page,
@@ -410,12 +654,7 @@ export class SceneSlotFrame extends FrameListBase<RenderSceneSlot> {
   }
 
   static hasNativeIteration(frame: SceneSlotFrame): boolean {
-    return (
-      Object.getPrototypeOf(frame) === SceneSlotFrame.prototype &&
-      Object.getOwnPropertyDescriptor(frame, Symbol.iterator) === undefined &&
-      Object.getOwnPropertyDescriptor(SceneSlotFrame.prototype, Symbol.iterator)?.value ===
-        sceneSlotIterator
-    );
+    return hasNativeMember(frame, SceneSlotFrame.prototype, Symbol.iterator, sceneSlotIterator);
   }
 
   /** Read shared row content by physical slot without deriving a rank or draw snapshot. */
@@ -423,10 +662,9 @@ export class SceneSlotFrame extends FrameListBase<RenderSceneSlot> {
     slot: number,
     read: (content: RowContent, entityKey: number, slot: number) => T,
   ): T | undefined {
-    if (!validSlot(slot)) return undefined;
-    const page = this.pageAt(Math.floor(slot / PAGE_SIZE));
-    const lane = slot & PAGE_MASK;
-    const content = page?.contents[lane];
+    const page = this.slotPage(slot),
+      lane = slot & PAGE_MASK,
+      content = page?.contents[lane];
     return page === undefined || content === undefined
       ? undefined
       : read(content, page.entities[lane] as number, slot);
@@ -437,34 +675,9 @@ export class SceneSlotFrame extends FrameListBase<RenderSceneSlot> {
     index: number,
     read: (content: RowContent, entityKey: number, slot: number) => T,
   ): T | undefined {
-    index = Math.trunc(index) || 0;
-    if (index < 0) index += this.length;
-    if (!Number.isInteger(index) || index < 0 || index >= this.length) return undefined;
-    // The current page and its base rank belong to this immutable frame.
-    let node = this.rankNode;
-    let start = this.rankStart;
-    let target: number;
-    if (node !== undefined && index >= start && index < start + node.weight) {
-      target = index - start;
-    } else {
-      node = this.root;
-      let rest = index;
-      let left = 0;
-      while (node !== undefined) {
-        left = node.left?.count ?? 0;
-        if (rest < left) node = node.left;
-        else if (rest >= left + node.weight) {
-          rest -= left + node.weight;
-          node = node.right;
-        } else break;
-      }
-      if (node === undefined) return undefined;
-      target = rest - left;
-      start = index - target;
-    }
-    this.rankNode = node;
-    this.rankStart = start;
-    const lane = laneAtRank(node.value, target);
+    const lane = this.locateRank(index);
+    if (lane < 0) return undefined;
+    const node = this.rankNode as Node<Page>;
     return read(
       node.value.contents[lane] as RowContent,
       node.value.entities[lane] as number,
@@ -494,12 +707,16 @@ export class SceneSlotFrame extends FrameListBase<RenderSceneSlot> {
   visitChangedVersions(previous: SceneSlotFrame, visit: (slot: number, version: number) => void) {
     if (this.log === undefined || this.log !== previous.log) return false;
     if (previous === this) return true;
-    const values = this.rowVersions;
-    if (values === undefined || previous.position !== this.previousPosition)
+    if (previous.position !== this.previousPosition)
       return this.changesSince(previous, (slot) => visit(slot, this.versionAt(slot)));
-    const count = values.length / 2;
-    for (let i = 0; i < count; i++) visit(values[i] as number, values[count + i] as number);
-    return true;
+    const base = this.linearVersionBase;
+    return this.log.visitPublication(
+      this.publicationStart,
+      this.position,
+      base ?? 0,
+      visit,
+      base === undefined ? (slot) => this.versionAt(slot) : undefined,
+    );
   }
 
   /** Resolve only one known slot when assembling its actual dispatch entry. */
@@ -539,18 +756,15 @@ export class SceneSlotFrame extends FrameListBase<RenderSceneSlot> {
 }
 
 /** Each walk pins its own immutable pages and visits occupied lanes with one result cell. */
-class SceneSlotIterator implements IterableIterator<RenderSceneSlot> {
+class SceneSlotIterator extends ReusableIterator<RenderSceneSlot> {
   private pages: IterableIterator<Node<Page>> | undefined;
   private page: Page | undefined;
   private base = 0;
   private word = 0;
   private high = 0;
-  private readonly result: { value: RenderSceneSlot | undefined; done: boolean } = {
-    value: undefined,
-    done: false,
-  };
 
   constructor(root: Node<Page> | undefined) {
+    super();
     this.pages = nodes(root);
   }
 
@@ -571,21 +785,13 @@ class SceneSlotIterator implements IterableIterator<RenderSceneSlot> {
     }
     const lane = 31 - Math.clz32(this.word & -this.word);
     this.word &= this.word - 1;
-    this.result.value = (this.page as Page).read(this.base + lane);
-    return this.result as IteratorResult<RenderSceneSlot>;
+    return this.yieldValue((this.page as Page).read(this.base + lane) as RenderSceneSlot);
   }
 
-  return(): IteratorResult<RenderSceneSlot> {
-    this.pages = undefined;
-    this.page = undefined;
+  override return(): IteratorResult<RenderSceneSlot> {
+    this.pages = this.page = undefined;
     this.word = this.high = 0;
-    this.result.value = undefined;
-    this.result.done = true;
-    return this.result as IteratorResult<RenderSceneSlot>;
-  }
-
-  [Symbol.iterator](): IterableIterator<RenderSceneSlot> {
-    return this;
+    return this.finish();
   }
 }
 
@@ -617,6 +823,18 @@ class LodCandidates {
         : 0;
   }
 
+  private editBucket(key: number, apply: (bucket: LodBucket) => void): void {
+    let bucket = this.buckets.get(key);
+    if (bucket === undefined) {
+      bucket = { instances: 0, withSourceLods: 0, mesh: 'absent' };
+      this.buckets.set(key, bucket);
+    }
+    const before = LodCandidates.contribution(bucket);
+    apply(bucket);
+    this.total += LodCandidates.contribution(bucket) - before;
+    if (bucket.instances === 0 && bucket.mesh === 'absent') this.buckets.delete(key);
+  }
+
   slot(snapshot: RowContent, sign: 1 | -1): void {
     const hasLods = (snapshot.lods?.length ?? 0) > 0 ? 1 : 0;
     if (
@@ -627,32 +845,18 @@ class LodCandidates {
       this.total += sign * hasLods;
       return;
     }
-    const key = snapshot.assetHandle;
-    let bucket = this.buckets.get(key);
-    if (bucket === undefined) {
-      bucket = { instances: 0, withSourceLods: 0, mesh: 'absent' };
-      this.buckets.set(key, bucket);
-    }
-    const before = LodCandidates.contribution(bucket);
-    bucket.instances += sign;
-    bucket.withSourceLods += sign * hasLods;
-    this.total += LodCandidates.contribution(bucket) - before;
-    if (bucket.instances === 0 && bucket.mesh === 'absent') this.buckets.delete(key);
+    this.editBucket(snapshot.assetHandle, (bucket) => {
+      bucket.instances += sign;
+      bucket.withSourceLods += sign * hasLods;
+    });
   }
 
   mesh(handle: number, lods: boolean | undefined): void {
-    const key = handle;
     const state: MeshLodState = lods === undefined ? 'absent' : lods ? 'lods' : 'plain';
-    let bucket = this.buckets.get(key);
-    if (bucket === undefined) {
-      if (state === 'absent') return;
-      bucket = { instances: 0, withSourceLods: 0, mesh: 'absent' };
-      this.buckets.set(key, bucket);
-    }
-    const before = LodCandidates.contribution(bucket);
-    bucket.mesh = state;
-    this.total += LodCandidates.contribution(bucket) - before;
-    if (bucket.instances === 0 && state === 'absent') this.buckets.delete(key);
+    if (state === 'absent' && !this.buckets.has(handle)) return;
+    this.editBucket(handle, (bucket) => {
+      bucket.mesh = state;
+    });
   }
 
   clearMeshes(): void {
@@ -684,12 +888,14 @@ class SlotIndex {
   }
 }
 
-/** One row write: identity, shared content and a pose read from `pose` at `offset`. */
+export type SceneRowPose = ArrayLike<number> | CapturedSceneTransform;
+
+/** A borrowed pose is copied, while a captured pose retains its existing numeric backing. */
 export interface SceneRowWrite {
   readonly entityKey: number;
   readonly generation: number;
   readonly content: RowContent;
-  readonly pose: ArrayLike<number>;
+  readonly pose: SceneRowPose;
   readonly poseOffset?: number;
 }
 
@@ -702,29 +908,116 @@ export interface SceneSlotReservation {
   release(): void;
 }
 
+/** A pose delta owns its captured root and addresses it through the existing journal.
+ * Delayed readers can recover exact write order from the immutable versions if the ring laps. */
+export class PublishedPoseRows extends FrameListBase<RenderSceneSlot> {
+  readonly length: number;
+  private recovered: readonly RenderSceneSlot[] | undefined;
+
+  constructor(
+    private frame: SceneSlotFrame | undefined,
+    private journal: RowChangeLog | undefined,
+    private readonly first: number,
+    private readonly baseVersion: number,
+    private readonly poseCount: number,
+    private readonly prefix: readonly RenderSceneSlot[],
+  ) {
+    super();
+    this.length = prefix.length + poseCount;
+  }
+
+  at(index: number): RenderSceneSlot | undefined {
+    const i = normalizeIndex(index, this.length);
+    return i < 0 ? undefined : this.writtenAt(i);
+  }
+
+  override forEach(consume: (value: RenderSceneSlot, index: number) => void): void {
+    for (let index = 0; index < this.length; index++) consume(this.writtenAt(index), index);
+  }
+
+  /** Structural writes lead in the same order. Synchronous pose readers need no row views. */
+  visitWrites(
+    visitRow: (row: RenderSceneSlot, index: number) => void,
+    visitPose: PoseVisitor,
+  ): void {
+    this.prefix.forEach(visitRow);
+    const start = this.prefix.length;
+    for (let index = 0; index < this.poseCount; index++) {
+      const slot = this.journal?.updateSlotAt(this.first + index);
+      const ordinal = start + index;
+      if (this.frame !== undefined && slot !== undefined)
+        this.frame.visitPose(slot, ordinal, visitPose);
+      else visitRowPose(this.writtenAt(ordinal) as SceneDrawSlot, ordinal, visitPose);
+    }
+  }
+
+  *[Symbol.iterator](): IterableIterator<RenderSceneSlot> {
+    for (let index = 0; index < this.length; index++) yield this.writtenAt(index);
+  }
+
+  private writtenAt(index: number): RenderSceneSlot {
+    if (index < this.prefix.length) return this.prefix[index] as RenderSceneSlot;
+    index -= this.prefix.length;
+    const recovered = this.recovered;
+    if (recovered !== undefined) return recovered[index] as RenderSceneSlot;
+    const frame = this.frame as SceneSlotFrame;
+    const slot = this.journal?.updateSlotAt(this.first + index);
+    if (slot === undefined) return this.recover(frame)[index] as RenderSceneSlot;
+    return frame.slotAt(slot) as RenderSceneSlot;
+  }
+
+  private recover(frame: SceneSlotFrame): readonly RenderSceneSlot[] {
+    // A held delta can outlive the live journal, including after a full reload.
+    const rows = new Array<RenderSceneSlot>(this.poseCount);
+    let found = 0;
+    for (const row of frame) {
+      const index = row.version - this.baseVersion - 1;
+      if (index < 0 || index >= rows.length) continue;
+      rows[index] = row;
+      found++;
+    }
+    if (found !== rows.length)
+      throw new Error('A captured pose delta must own all its row versions');
+    this.recovered = rows;
+    this.frame = undefined;
+    this.journal = undefined;
+    return rows;
+  }
+}
+
+const GENERATED_SOURCES = ['terrain', 'glyph', 'tilemap', 'waterMeshSource'] as const;
+const SPARSE_KINDS: readonly SparseRowKind[] = [
+  'terrain',
+  'viewSource',
+  'capsule',
+  'pointsLines',
+  'skin',
+  'raster',
+];
+const createSlotIndices = (): Record<SparseRowKind, SlotIndex> =>
+  Object.fromEntries(SPARSE_KINDS.map((kind) => [kind, new SlotIndex()])) as Record<
+    SparseRowKind,
+    SlotIndex
+  >;
+
 /** One mutable owner; known writes coalesce per page before a frame is captured. */
 export class SceneSlots {
   private readonly shapes = new SceneMeshDrawShapes();
-  private readonly poses = new ScenePoseWriter(POSE_ROWS);
   private readonly log = new RowChangeLog();
   /** The one row journal of this owner, shared by row and GPU content consumers. */
   get journal(): RowChangeLog {
     return this.log;
   }
   private contentEpoch: object | undefined = Object.freeze({});
-  private frame = new SceneSlotFrame(
-    undefined,
-    0,
-    IdentityMap.EMPTY,
-    this.shapes,
-    this.log,
-    0,
-    undefined,
-    this.contentEpoch,
-    false,
-  );
-  private readonly pending = new Map<number, SceneSlotPage>();
-  private changedSlots: number[] = [];
+  private frame = this.emptyFrame();
+  private readonly pending = new FrameKeyRoster<number, SceneSlotPage>((key) => key);
+  private replacementKeys = new Float64Array(0);
+  private replacementKeyAllocations = 0;
+  private publicationStart: number | undefined;
+  private publishedVersion = 0;
+  private publicationVersions = 0;
+  private poseVersions: PoseVersions | undefined;
+  private repeatedWrites = false;
   private identities = new IdentityMapEditor();
   private highWater = 0;
   private live = 0;
@@ -736,17 +1029,28 @@ export class SceneSlots {
   private authoredWaterOwners = 0;
   private nonDefaultRenderLayers = 0;
   private lods = new LodCandidates();
-  private terrainSlots = new SlotIndex();
-  private viewSourceSlots = new SlotIndex();
-  private capsuleSlots = new SlotIndex();
-  private pointsLinesSlots = new SlotIndex();
-  private skinSlots = new SlotIndex();
-  private rasterSlots = new SlotIndex();
+  private indices = createSlotIndices();
   /** Released addresses, reused last-in first-out; generations survive reuse. */
   private readonly freeSlots: number[] = [];
   private generations = new Uint32Array(64);
   private nextAddress = 0;
   private readonly reservations = new Map<number, SceneSlotReservation>();
+
+  constructor(private readonly poses = new ScenePoseWriter(COMPACT_SCENE_POSE_ROWS)) {}
+
+  private emptyFrame(): SceneSlotFrame {
+    return new SceneSlotFrame(
+      undefined,
+      0,
+      IdentityMap.EMPTY,
+      this.shapes,
+      this.log,
+      this.log.position,
+      undefined,
+      this.contentEpoch,
+      false,
+    );
+  }
 
   /**
    * The GPU row address for a new row: the most recently released slot with
@@ -800,20 +1104,7 @@ export class SceneSlots {
 
   /** Ascending addresses of rows carrying Terrain, a requested capsule shadow, a Skin Binding, or Points/Lines. */
   indexedSlots(kind: SparseRowKind): FrameSet {
-    switch (kind) {
-      case 'terrain':
-        return this.terrainSlots.slots();
-      case 'viewSource':
-        return this.viewSourceSlots.slots();
-      case 'capsule':
-        return this.capsuleSlots.slots();
-      case 'skin':
-        return this.skinSlots.slots();
-      case 'raster':
-        return this.rasterSlots.slots();
-      case 'pointsLines':
-        return this.pointsLinesSlots.slots();
-    }
+    return this.indices[kind].slots();
   }
 
   /** Rows whose draw projection has LOD levels, given the Meshes reported by `setMeshLods`. */
@@ -863,7 +1154,7 @@ export class SceneSlots {
 
   /** The current row's version (0 when absent): a write always changes it. */
   version(slot: number): number {
-    return validSlot(slot) ? (this.page(slot)?.rows[slot & PAGE_MASK]?.version ?? 0) : 0;
+    return validSlot(slot) ? (this.page(slot)?.versionAt(slot & PAGE_MASK) ?? 0) : 0;
   }
 
   /** Compare a synchronous source window without creating a row, snapshot or matrix view. */
@@ -872,8 +1163,8 @@ export class SceneSlots {
     source: ArrayLike<number>,
     offset = 0,
   ): 'absent' | 'unchanged' | 'pose' | 'parity' {
-    const row = validSlot(slot) ? this.page(slot)?.rows[slot & PAGE_MASK] : undefined;
-    return row === undefined ? 'absent' : compareRowPose(row, source, offset);
+    const page = validSlot(slot) ? this.page(slot) : undefined;
+    return page?.comparePose(slot & PAGE_MASK, source, offset) ?? 'absent';
   }
 
   /** The current row's shared content, without materializing a read view. */
@@ -886,16 +1177,29 @@ export class SceneSlots {
     let page = this.pending.get(key);
     if (page === undefined) {
       const before = this.frame.pageAt(key);
-      page = new SceneSlotPage(before);
-      this.pending.set(key, page);
+      page = new SceneSlotPage(this.shapes, key * PAGE_SIZE, before);
+      this.pending.add(key, page);
       if (before === undefined) this.newPages++;
       else {
         this.copiedPages++;
         this.copiedBytes += PAGE_SIZE * 8;
       }
     }
-    page.noteWrite(slot, this.changedSlots);
     return page;
+  }
+
+  private copyPose(
+    slot: number,
+    generation: number,
+    entity: number,
+    content: RowContent,
+    pose: ArrayLike<number>,
+    offset: number,
+    groupRows?: number,
+  ): SceneDrawSlot {
+    const { column, offset: start } = this.poses.reserve(groupRows);
+    copyScenePose(column, start, pose, offset);
+    return this.issue(slot, generation, entity, content, column, start);
   }
 
   private issue(
@@ -903,11 +1207,9 @@ export class SceneSlots {
     generation: number,
     entity: number,
     content: RowContent,
-    pose: ArrayLike<number>,
+    column: Float32Array,
     offset: number,
   ): SceneDrawSlot {
-    const { column, offset: start } = this.poses.reserve();
-    copyScenePose(column, start, pose, offset);
     return new SceneDrawSlot(
       slot,
       generation,
@@ -915,7 +1217,7 @@ export class SceneSlots {
       entity,
       content,
       column,
-      start,
+      offset,
       this.shapes,
     );
   }
@@ -924,69 +1226,71 @@ export class SceneSlots {
    * History covers about two full-scene rewrites before old cursors lapse;
    * GPU content entries (up to three per changed row) share the ring.
    */
-  private logChange(slot: number, kind: RowChange, generation: number): void {
-    this.log.append(slot, kind, generation, 8 * this.live);
+  private logChange(page: SceneSlotPage, slot: number, kind: RowChange, generation: number): void {
+    this.publicationStart ??= this.log.position;
+    const followup = !page.noteWrite(slot);
+    if (followup) this.repeatedWrites = true;
+    if (kind !== 'leave') this.publicationVersions++;
+    this.log.append(slot, kind, generation, 8 * this.live, followup);
   }
 
   private nextVersion(): number {
-    this.versions++;
-    return this.versions;
+    return ++this.versions;
   }
 
   private account(slot: number, content: RowContent | undefined, sign: 1 | -1): void {
     if (content === undefined) return;
-    if (content.terrain !== undefined) this.sourceCounts.terrain += sign;
-    if (content.glyph !== undefined) this.sourceCounts.glyph += sign;
-    if (content.tilemap !== undefined) this.sourceCounts.tilemap += sign;
-    if (content.waterMeshSource !== undefined) this.sourceCounts.waterMeshSource += sign;
+    for (const kind of GENERATED_SOURCES)
+      if (content[kind] !== undefined) this.sourceCounts[kind] += sign;
     if (content.waterOwner !== undefined) this.authoredWaterOwners += sign;
     if ((content.renderLayers ?? 1) !== 1) this.nonDefaultRenderLayers += sign;
     this.lods.slot(content, sign);
     if (sign === 1) {
-      this.terrainSlots.set(slot, content.terrain !== undefined);
-      this.viewSourceSlots.set(
+      this.indices.terrain.set(slot, content.terrain !== undefined);
+      this.indices.viewSource.set(
         slot,
-        content.glyph !== undefined ||
-          content.tilemap !== undefined ||
-          content.terrain !== undefined ||
-          content.terrainSection !== undefined ||
-          content.generatedMesh !== undefined,
+        (content.glyph ??
+          content.tilemap ??
+          content.terrain ??
+          content.terrainSection ??
+          content.generatedMesh) !== undefined,
       );
-      this.capsuleSlots.set(slot, content.capsuleShadowRequested === true);
-      this.pointsLinesSlots.set(slot, content.pointsLines !== undefined);
-      this.skinSlots.set(slot, content.skinBinding !== undefined);
-      this.rasterSlots.set(slot, hasRasterDemand(content));
+      this.indices.capsule.set(slot, content.capsuleShadowRequested === true);
+      this.indices.pointsLines.set(slot, content.pointsLines !== undefined);
+      this.indices.skin.set(slot, content.skinBinding !== undefined);
+      this.indices.raster.set(slot, hasRasterDemand(content));
     }
   }
 
   /** Write one complete row; returns its new read view. */
-  write(slot: number, row: SceneRowWrite): RenderSceneSlot {
+  write(slot: number, row: SceneRowWrite, groupRows?: number): RenderSceneSlot {
     if (this.reservations.has(slot))
       throw new Error('An unpublished Scene slot belongs to its reservation');
-    return this.writeRow(slot, row);
+    return this.writeRow(slot, row, groupRows);
   }
 
-  private writeRow(slot: number, row: SceneRowWrite): RenderSceneSlot {
+  private writeRow(slot: number, row: SceneRowWrite, groupRows?: number): RenderSceneSlot {
     if (!validSlot(slot)) throw new RangeError('Scene write requires a non-negative slot address');
-    const issued = this.issue(
-      slot,
-      row.generation,
-      row.entityKey,
-      row.content,
-      row.pose,
-      row.poseOffset ?? 0,
-    );
-    const page = this.writable(slot);
+    const { pose, entityKey, generation, content } = row;
+    const column = CapturedSceneTransform.column(pose);
+    const offset = CapturedSceneTransform.offset(pose) + (row.poseOffset ?? 0);
     const lane = slot & PAGE_MASK;
-    const previous = page.rows[lane];
+    const issued =
+      column instanceof Float32Array &&
+      (pose instanceof CapturedSceneTransform || this.page(slot)?.hasPose(lane, column, offset))
+        ? this.issue(slot, generation, entityKey, content, column, offset)
+        : this.copyPose(slot, generation, entityKey, content, column, offset, groupRows);
+    const page = this.writable(slot);
+    const previous = page.contents[lane];
+    const previousGeneration = page.generationAt(lane);
     let change: RowChange = 'enter';
-    if (previous !== undefined) {
-      const entityKey = previous.entityKey;
-      this.account(slot, previous.content, -1);
+    if (previous !== undefined && previousGeneration !== undefined) {
+      const entityKey = page.entities[lane] as number;
+      this.account(slot, previous, -1);
       if (entityKey !== row.entityKey) {
         if (this.identities.get(entityKey) === slot) this.identities.delete(entityKey);
         this.identities.set(row.entityKey, slot);
-        this.logChange(slot, 'leave', previous.generation);
+        this.logChange(page, slot, 'leave', previousGeneration);
       } else change = 'update';
     } else {
       if (lane < 32) page.lowMask |= 1 << lane;
@@ -995,14 +1299,10 @@ export class SceneSlots {
       this.live++;
       this.identities.set(row.entityKey, slot);
     }
-    this.logChange(slot, change, row.generation);
-    if (
-      change !== 'update' ||
-      previous?.content !== row.content ||
-      previous.generation !== row.generation
-    )
+    this.logChange(page, slot, change, row.generation);
+    if (change !== 'update' || previous !== row.content || previousGeneration !== row.generation)
       this.contentEpoch = undefined;
-    page.rows[lane] = issued;
+    page.setRow(lane, issued);
     this.copiedBytes += page.setContent(lane, row.content, row.entityKey);
     this.account(slot, row.content, 1);
     this.highWater = Math.max(this.highWater, slot + 1);
@@ -1013,68 +1313,80 @@ export class SceneSlots {
   }
 
   private ensureGeneration(slot: number): void {
-    if (slot >= this.generations.length) {
-      let capacity = this.generations.length;
-      while (capacity <= slot) capacity *= 2;
-      const grown = new Uint32Array(capacity);
-      grown.set(this.generations);
-      this.generations = grown;
-    }
+    if (slot >= this.generations.length)
+      this.generations = growTypedArray(this.generations, slot + 1);
   }
 
   /** Replace only the live row's pose; returns its new read view. */
-  writePose(slot: number, pose: ArrayLike<number>, offset = 0): RenderSceneSlot {
+  writePose(slot: number, pose: SceneRowPose, offset = 0, groupRows?: number): RenderSceneSlot {
+    const page = validSlot(slot) ? this.page(slot) : undefined;
     const lane = slot & PAGE_MASK;
-    const previous = validSlot(slot) ? this.page(slot)?.rows[lane] : undefined;
-    if (previous === undefined) throw new RangeError('A pose write requires a live Scene row');
-    return this.replacePose(previous, pose, offset);
+    const content = page?.contents[lane];
+    const generation = page?.generationAt(lane);
+    if (page === undefined || content === undefined || generation === undefined)
+      throw new RangeError('A pose write requires a live Scene row');
+    const entity = page.entities[lane] as number;
+    const issued =
+      pose instanceof CapturedSceneTransform
+        ? this.issue(slot, generation, entity, content, pose.poseColumn, pose.poseOffset + offset)
+        : this.copyPose(slot, generation, entity, content, pose, offset, groupRows);
+    const pending = this.writable(slot);
+    pending.setRow(lane, issued);
+    this.logChange(pending, slot, 'update', generation);
+    return issued;
   }
 
-  /** A single ECS query supplies disjoint physical rows with plain numeric columns. */
-  writePresentationSpans(
-    spans: readonly PresentationSpan[],
-    initial: RenderSceneSlot[],
-    updated: RenderSceneSlot[],
-    content: RenderSceneSlot[],
-  ): number {
+  /** Native numeric publication stages a version without constructing its read view. */
+  writePreparedPose(
+    slot: number,
+    pose: Readonly<Float32Array>,
+    offset: number,
+    groupRows: number,
+  ): void {
+    const page = this.writable(slot);
+    const lane = slot & PAGE_MASK;
+    const generation = page.generationAt(lane);
+    if (generation === undefined) throw new RangeError('A pose write requires a live Scene row');
+    const { column, offset: start } = this.poses.reserve(groupRows);
+    copyScenePose(column, start, pose, offset);
+    let group = this.poseVersions;
+    if (group?.column !== column) group = this.poseVersions = new PoseVersions(column);
+    group.write(start, generation, this.nextVersion());
+    page.setPose(lane, group, start);
+    this.logChange(page, slot, 'update', generation);
+  }
+
+  /** The journal suffix contains uniquely written poses after any named structural rows. */
+  capturePoseChanges(
+    from: number,
+    prefix: readonly RenderSceneSlot[] = EMPTY_FRAME_ROWS,
+  ): FrameList<RenderSceneSlot> {
+    const count = this.log.position - from;
+    return count === 0
+      ? prefix
+      : new PublishedPoseRows(this.capture(), this.log, from, this.versions - count, count, prefix);
+  }
+
+  /** ECS presentation and validated publications supply disjoint numeric rows. */
+  writeDistinctPoseSpans(spans: readonly WorldTransformSpan[], content: RenderSceneSlot[]): number {
     let ignored = 0;
-    for (const { entities, worlds } of spans) {
-      for (let index = 0; index < entities.length; index++) {
+    for (const { entities, worlds, rows } of spans) {
+      const count = rows?.length ?? entities.length;
+      for (let cursor = 0; cursor < count; cursor++) {
+        const index = rows?.[cursor] ?? cursor;
         const slot = this.identities.get(entities[index] as number);
-        const before = slot === undefined ? undefined : this.page(slot)?.read(slot);
-        if (before === undefined) {
+        const offset = index * POSE;
+        const change = slot === undefined ? 'absent' : this.comparePose(slot, worlds, offset);
+        if (slot === undefined || change === 'absent') {
           ignored++;
           continue;
         }
-        const offset = index * POSE;
-        const change = compareRowPose(before, worlds, offset);
         if (change === 'unchanged') continue;
-        const after = this.replacePose(before, worlds, offset);
-        initial.push(before);
-        updated.push(after);
-        if (change === 'parity') content.push(after);
+        if (change === 'parity') content.push(this.writePose(slot, worlds, offset, count - cursor));
+        else this.writePreparedPose(slot, worlds, offset, count - cursor);
       }
     }
     return ignored;
-  }
-
-  private replacePose(
-    previous: SceneDrawSlot,
-    pose: ArrayLike<number>,
-    offset: number,
-  ): SceneDrawSlot {
-    const slot = previous.slot;
-    const issued = this.issue(
-      slot,
-      previous.generation,
-      previous.entityKey,
-      previous.content,
-      pose,
-      offset,
-    );
-    this.writable(slot).rows[slot & PAGE_MASK] = issued;
-    this.logChange(slot, 'update', previous.generation);
-    return issued;
   }
 
   /** Remove the live row and release its address for reuse. */
@@ -1082,22 +1394,19 @@ export class SceneSlots {
     if (!validSlot(slot))
       throw new RangeError('Scene removal requires a non-negative slot address');
     const lane = slot & PAGE_MASK;
-    const row = this.page(slot)?.rows[lane];
-    if (row === undefined) return;
+    const before = this.page(slot);
+    const content = before?.contents[lane];
+    const generation = before?.generationAt(lane);
+    if (before === undefined || content === undefined || generation === undefined) return;
     this.freeSlots.push(slot);
     const page = this.writable(slot);
-    const entityKey = row.entityKey;
-    this.account(slot, row.content, -1);
-    this.terrainSlots.set(slot, false);
-    this.viewSourceSlots.set(slot, false);
-    this.capsuleSlots.set(slot, false);
-    this.pointsLinesSlots.set(slot, false);
-    this.skinSlots.set(slot, false);
-    this.rasterSlots.set(slot, false);
+    const entityKey = before.entities[lane] as number;
+    this.account(slot, content, -1);
+    for (const kind of SPARSE_KINDS) this.indices[kind].set(slot, false);
     if (this.identities.get(entityKey) === slot) this.identities.delete(entityKey);
-    this.logChange(slot, 'leave', row.generation);
+    this.logChange(page, slot, 'leave', generation);
     this.contentEpoch = undefined;
-    page.rows[lane] = undefined;
+    page.setRow(lane, undefined);
     this.copiedBytes += page.setContent(lane, undefined, 0);
     if (lane < 32) page.lowMask &= ~(1 << lane);
     else page.highMask &= ~(1 << (lane - 32));
@@ -1108,19 +1417,25 @@ export class SceneSlots {
   capture(): SceneSlotFrame {
     const identities = this.identities.capture();
     if (this.pending.size === 0 && identities === this.frame.identities) return this.frame;
-    let root = this.frame.root;
-    for (const [key, page] of this.pending)
-      root = page.count === 0 ? remove(root, 0, key) : put(root, page, 0, key, page.count);
-    const versions = this.changedSlots;
-    const count = versions.length;
-    for (let i = 0; i < count; i++) {
-      const slot = versions[i] as number;
-      const page = this.pending.get(Math.floor(slot / PAGE_SIZE)) as SceneSlotPage;
-      versions.push(page.rows[slot & PAGE_MASK]?.version ?? 0);
+    const root = this.commitPages();
+    const fewerRows = this.live < this.frame.length;
+    const pageCount = root?.size ?? 0;
+    if (fewerRows) {
+      this.log.trim(8 * this.live);
+      if (pageCount === 0 || shouldShrinkCapacity(pageCount, this.replacementKeys.length))
+        this.replacementKeys = new Float64Array(0);
     }
-    this.changedSlots = [];
-    this.pending.clear();
+    if (this.live === 0) this.clearPoses();
+    const linearVersionBase =
+      !this.repeatedWrites && this.versions - this.publishedVersion === this.publicationVersions
+        ? this.publishedVersion
+        : undefined;
+    if (fewerRows && (pageCount === 0 || shouldShrinkCapacity(pageCount, this.pending.capacity)))
+      this.pending.reset();
+    else this.pending.clear();
     this.contentEpoch ??= Object.freeze({});
+    const sparse = {} as Record<SparseRowKind, FrameSet>;
+    for (const kind of SPARSE_KINDS) sparse[kind] = this.indexedSlots(kind);
     this.frame = new SceneSlotFrame(
       root,
       this.highWater,
@@ -1128,78 +1443,104 @@ export class SceneSlots {
       this.shapes,
       this.log,
       this.log.position,
-      {
-        terrain: this.indexedSlots('terrain'),
-        viewSource: this.indexedSlots('viewSource'),
-        capsule: this.indexedSlots('capsule'),
-        skin: this.indexedSlots('skin'),
-        raster: this.indexedSlots('raster'),
-        pointsLines: this.indexedSlots('pointsLines'),
-      },
+      sparse,
       this.contentEpoch,
       this.authoredWaterOwners > 0 || this.hasSource('waterMeshSource'),
       this.nonDefaultRenderLayers === 0,
       this.frame.position,
-      versions,
+      this.publicationStart,
+      linearVersionBase,
     );
+    this.resetPublication();
     return this.frame;
   }
 
-  clear(): void {
-    this.pending.clear();
-    this.changedSlots = [];
-    this.identities.clear();
+  private commitPages(): Node<Page> | undefined {
+    let root = this.frame.root;
+    if (this.pending.size < 2) {
+      if (this.pending.size === 1) {
+        const key = this.pending.keyAt(0);
+        const page = this.pending.versionAt(0);
+        root = page.count === 0 ? remove(root, 0, key) : put(root, page, 0, key, page.count);
+      }
+      return root;
+    }
+    let keys = this.replacementKeys;
+    let count = 0;
+    let ordered = true;
+    for (let index = 0; index < this.pending.size; index++) {
+      const key = this.pending.keyAt(index);
+      const page = this.pending.versionAt(index);
+      if (page.count === 0) root = remove(root, 0, key);
+      else if (!page.replacesCaptured) root = put(root, page, 0, key, page.count);
+      else {
+        if (count === keys.length) {
+          const grown = new Float64Array(Math.max(8, this.pending.size, keys.length * 2));
+          grown.set(keys);
+          keys = this.replacementKeys = grown;
+          this.replacementKeyAllocations++;
+        }
+        if (count > 0 && key < (keys[count - 1] as number)) ordered = false;
+        keys[count++] = key;
+      }
+    }
+    if (!ordered) keys.subarray(0, count).sort();
+    return replaceOrdered(root, keys, 0, count, this.pending, rowPageWeight);
+  }
+
+  private clearPoses(): void {
     this.poses.clear();
+    this.poseVersions = undefined;
+  }
+
+  clear(): void {
+    this.pending.reset();
+    this.resetPublication();
+    this.replacementKeys = new Float64Array(0);
+    this.identities.clear();
+    this.clearPoses();
     this.log.reset();
     this.contentEpoch = Object.freeze({});
-    this.frame = new SceneSlotFrame(
-      undefined,
-      0,
-      IdentityMap.EMPTY,
-      this.shapes,
-      this.log,
-      this.log.position,
-      undefined,
-      this.contentEpoch,
-      false,
-    );
-    this.highWater = 0;
-    this.nextAddress = 0;
+    this.frame = this.emptyFrame();
+    this.highWater =
+      this.nextAddress =
+      this.live =
+      this.authoredWaterOwners =
+      this.nonDefaultRenderLayers =
+        0;
     this.reservations.clear();
-    this.live = 0;
     this.freeSlots.length = 0;
     this.generations = new Uint32Array(64);
     this.sourceCounts = emptySourceCounts();
-    this.authoredWaterOwners = 0;
-    this.nonDefaultRenderLayers = 0;
     this.lods = new LodCandidates();
-    this.terrainSlots = new SlotIndex();
-    this.viewSourceSlots = new SlotIndex();
-    this.capsuleSlots = new SlotIndex();
-    this.pointsLinesSlots = new SlotIndex();
-    this.skinSlots = new SlotIndex();
-    this.rasterSlots = new SlotIndex();
+    this.indices = createSlotIndices();
   }
 
-  inspect(): {
-    newPages: number;
-    copiedPages: number;
-    estimatedCopiedPagePointerBytes: number;
-    live: number;
-    capacity: number;
-  } {
+  private resetPublication(): void {
+    this.publicationStart = undefined;
+    this.publishedVersion = this.versions;
+    this.publicationVersions = 0;
+    this.repeatedWrites = false;
+  }
+
+  inspect() {
     return {
       newPages: this.newPages,
       copiedPages: this.copiedPages,
       estimatedCopiedPagePointerBytes: this.copiedBytes,
+      changeJournalBackingBytes: this.log.backingBytes,
+      posePageAllocations: this.poses.pageAllocations,
+      posePageAllocatedBytes: this.poses.pageAllocatedBytes,
+      replacementKeyAllocations: this.replacementKeyAllocations,
+      replacementKeyBackingBytes: this.replacementKeys.byteLength,
+      pendingPageCapacity: this.pending.capacity,
+      pendingPageGrowths: this.pending.bucketGrowths,
       live: this.live,
       capacity: this.highWater,
     };
   }
 }
-function entityOf(_content: RowContent, entity: number): number {
-  return entity;
-}
+const entityOf = (_content: RowContent, entity: number): number => entity;
 
 /** The identities admitted by this view's fixed Scene rows. Physical membership,
  * source iteration order and entity lookup all refer to the same captured frame. */
@@ -1219,8 +1560,8 @@ export class SlotIdentityKeys implements ReadonlySet<number> {
    * covers reuse at one address. The view bitmap covers motion across its frustum. */
   changesSince(previous: SlotIdentityKeys, visit: (slot: number) => void): boolean {
     if (!this.usesSlotsOf(previous.roster)) return false;
-    const before = previous.members;
-    const after = this.members;
+    const before = previous.members,
+      after = this.members;
     if (
       this.roster.identities !== previous.roster.identities &&
       !this.roster.changesSince(previous.roster, (slot, kind) => {
@@ -1230,13 +1571,11 @@ export class SlotIdentityKeys implements ReadonlySet<number> {
     )
       return false;
     if (before === after) return true;
-    if (before !== undefined && after !== undefined) {
-      after.changesSince(before, visit);
-    } else {
+    if (before !== undefined && after !== undefined) after.changesSince(before, visit);
+    else {
       // Only a full/subset transition needs to enumerate the full frame's addresses.
       const partial = after ?? before;
-      const full = after === undefined ? this.roster : previous.roster;
-      full.findContent((_content, _entity, slot) => {
+      (after === undefined ? this.roster : previous.roster).findContent((_c, _e, slot) => {
         if (!partial?.has(slot)) visit(slot);
         return undefined;
       });
@@ -1250,7 +1589,7 @@ export class SlotIdentityKeys implements ReadonlySet<number> {
   *values(): SetIterator<number> {
     if (this.members !== undefined) {
       for (const slot of this.members.borrowKeys()) {
-        const entity = this.roster.readContentSlot(slot, entityOf);
+        const entity = this.roster.entityAt(slot);
         if (entity !== undefined) yield entity;
       }
     } else if (this.sourceOrder) {
@@ -1258,9 +1597,7 @@ export class SlotIdentityKeys implements ReadonlySet<number> {
         const entity = this.roster.readContentAt(rank, entityOf);
         if (entity !== undefined) yield entity;
       }
-    } else {
-      for (const [entity] of this.roster.identities.entries()) yield entity;
-    }
+    } else for (const [entity] of this.roster.identities.entries()) yield entity;
   }
   keys(): SetIterator<number> {
     return this.values();

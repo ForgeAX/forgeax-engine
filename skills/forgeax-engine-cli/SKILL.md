@@ -392,6 +392,8 @@ temporary game and a private sandboxed browser, waits for the first ready frame 
 then applies the `dev verify` gate to the final frame (no fatal, no console/page errors,
 non-uniform canvas, healthy execution; `--require-ui` adds a `#game-ui` child). No
 `dev start`, `--revision`, polling or hand-written readiness waits are needed.
+Each strict capture gets 15 seconds by default. A longer numeric
+`package.json#forgeax.frameTimeoutMs` can extend it up to 120 seconds.
 Startup is a fixed cost per play: `timings.openMs` is the play's own Vite runtime (Pack
 cooking for Packs the project added or changed, often 10–30 s, else a few seconds; the
 browser launches meanwhile), `timings.readyMs` the Engine's startup until input opens.

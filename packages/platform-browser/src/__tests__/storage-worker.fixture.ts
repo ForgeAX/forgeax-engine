@@ -1,6 +1,5 @@
 import type { FileRef } from '@forgeax/engine-platform';
-import { createBrowserFileStore } from '../file-storage';
-import { createBrowserSaveRecords } from '../record-storage';
+import { createBrowserFileStore, createBrowserSaveRecords } from '../record-storage';
 
 self.onmessage = async ({ data }: MessageEvent<{ project: string; ref: FileRef }>) => {
   try {

@@ -1,14 +1,7 @@
 // Optional authoring features intentionally live outside the base render vocabulary.
 // Systems, asset resolution, and registry details remain owner-local.
 
-export {
-  type CloudCookOptions,
-  cloudMaterialDecoder,
-  cloudMaterialInstanceDecoder,
-  cloudMaterialInstanceKind,
-  cloudMaterialKind,
-  createCloudCookers,
-} from './cloud/authoring/assets';
+export * from './cloud/authoring/assets';
 export { resolveCloudParameters } from './cloud/authoring/material';
 export type {
   CloudMaterialSource,

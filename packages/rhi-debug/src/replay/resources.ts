@@ -19,8 +19,9 @@ import type {
   TextureView,
   Tlas,
 } from '@forgeax/engine-rhi';
-import { err, ok, type Result } from '@forgeax/engine-types';
-import { createRhiDebugError, type RhiDebugError } from '../errors';
+import { ok, type Result } from '@forgeax/engine-types';
+import { debugFailure, type RhiDebugError } from '../errors';
+import type { EventKind } from '../protocol/types';
 
 /** Each physical replay tag determines exactly one native value type. */
 export interface ReplayResourceValues {
@@ -106,18 +107,34 @@ export class ResourceTable {
     return this.entries.get(resourceId);
   }
 
+  require<K extends ReplayResource['kind']>(
+    id: string,
+    kind: K,
+    eventIndex: number,
+    eventKind: EventKind,
+  ): Result<ReplayResourceValues[K], RhiDebugError> {
+    const resource = this.entries.get(id)?.resource;
+    if (resource?.kind !== kind) {
+      return debugFailure('replay-event-failed', {
+        eventIndex,
+        kind: eventKind,
+        stage: 'lookup',
+        cause: `resource ${id} is not a ${kind}`,
+      });
+    }
+    return ok(resource.value as ReplayResourceValues[K]);
+  }
+
   set(
     resourceId: string,
     resource: ReplayResource,
     descriptor?: Record<string, unknown> | undefined,
   ): Result<void, RhiDebugError> {
     if (this.disposed) {
-      return err(
-        createRhiDebugError('replay-position-invalid', {
-          requested: this.generation,
-          available: -1,
-        }),
-      );
+      return debugFailure('replay-position-invalid', {
+        requested: this.generation,
+        available: -1,
+      });
     }
     this.entries.set(resourceId, {
       resourceId,
@@ -168,12 +185,10 @@ export class ResourceTable {
 }
 
 function resourceDisposeFailure(resourceId: string, cause: string): Result<never, RhiDebugError> {
-  return err(
-    createRhiDebugError('replay-event-failed', {
-      eventIndex: -1,
-      kind: `dispose:${resourceId}`,
-      stage: 'create',
-      cause,
-    }),
-  );
+  return debugFailure('replay-event-failed', {
+    eventIndex: -1,
+    kind: `dispose:${resourceId}`,
+    stage: 'create',
+    cause,
+  });
 }

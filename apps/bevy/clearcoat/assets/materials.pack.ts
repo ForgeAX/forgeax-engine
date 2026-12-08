@@ -8,8 +8,8 @@ export default definePack({
   packageId: CLEARCOAT_PACKAGE_ID,
   name: 'Bevy Clearcoat',
   build: () => ok({
-    'material/clearcoat': Materials.standard({
-      staticSwitches: { clearcoat: true },
+    'material/clearcoat': Materials.surface({
+      shadingModel: 'clear-coat',
       baseColor: [0.62, 0.045, 0.018, 1],
       metallic: 0.15,
       roughness: 0.4,

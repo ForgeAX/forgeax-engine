@@ -1,14 +1,16 @@
 import type { AssetChange } from '@forgeax/engine-assets-runtime/internal';
 import type { RenderReadLease } from '@forgeax/engine-ecs/projection';
-import {
-  type BindGroup,
-  type Buffer,
-  type RhiCommandEncoder,
+import type {
+  BindGroup,
+  Buffer,
+  RhiCommandEncoder,
+  RhiComputePassEncoder,
   RhiError,
-  type RhiRenderPassEncoder,
-  type ShaderModule,
+  RhiRenderPassEncoder,
+  ShaderModule,
+  TextureView,
 } from '@forgeax/engine-rhi';
-import { ok, type Result } from '@forgeax/engine-types';
+import { err, ok, type Result } from '@forgeax/engine-types';
 import type { RendererGenerationFence } from '../assembly/renderer-frame-transaction';
 import { ResidencyLifetime } from '../device/residency-lifetime';
 import type { SceneContentCursor } from '../gpu-scene-content-boxes';
@@ -44,6 +46,12 @@ import {
 import { globalSdfEditBox, packGlobalSdfEditBox } from './global-sdf';
 import { createGlobalSdfTexture, GLOBAL_SDF_TEXTURE_WGSL } from './global-sdf-texture';
 import {
+  createHwrtDirectionalShadow,
+  HWRT_DIRECTIONAL_SHADOW_WGSL,
+  type HwrtDirectionalShadowOptions,
+  type HwrtDirectionalShadowOwner,
+} from './hwrt-shadow';
+import {
   createIrradianceFieldKernel,
   createIrradianceFieldViewKernels,
   IRRADIANCE_FIELD_FAR_RADIANCE,
@@ -52,6 +60,7 @@ import {
   IRRADIANCE_FIELD_ORIGIN_BYTES,
   IRRADIANCE_FIELD_OUTSIDE_EMPTY,
   IRRADIANCE_FIELD_RAY_BYTES,
+  IRRADIANCE_FIELD_REFLECTION_ARGS_BYTES,
   IRRADIANCE_FIELD_REFLECTION_HISTORY_BYTES,
   IRRADIANCE_FIELD_REFLECTION_RAY_BYTES,
   IRRADIANCE_FIELD_SURFACE_BYTES,
@@ -59,6 +68,8 @@ import {
   type IrradianceFieldKernelStage,
   irradianceFieldDepthClamp,
   irradianceFieldKernelWgsl,
+  irradianceFieldReflectionListBytes,
+  irradianceFieldReflectionRoughSize,
   packIrradianceFieldFrame,
   packIrradianceFieldUniform,
 } from './irradiance-field';
@@ -76,6 +87,7 @@ import {
   planIrradianceField,
 } from './irradiance-field-plan';
 import { onlyPrimaryDirectionalColorChanged, packLights } from './path-input';
+import { createOwnedBuffers, inspectRhiError, rayPreparationError } from './prepare-pipeline';
 import {
   type ProbeClipmapInspection,
   ProbeClipmapScheduler,
@@ -102,6 +114,10 @@ import {
   SDF_SCENE_TEXTURE_PROJECT_WGSL,
 } from './sdf-scene-texture';
 import type { VisibleSurfaceProjection } from './visible-surface';
+import {
+  createLazyWorldSkinnedTracker,
+  type WorldSkinnedAccelerationTracker,
+} from './world-acceleration-skin';
 import type { WorldTraversal } from './world-traversal';
 
 type Kernel = Extract<
@@ -126,7 +142,8 @@ interface FieldReflectionBundle {
   >['value'];
 }
 type FieldReflectionPreparation =
-  | { readonly state: 'unrequested' | 'preparing' }
+  | { readonly state: 'unrequested' }
+  | { readonly state: 'preparing'; readonly completion: Promise<Result<void, RhiError>> }
   | { readonly state: 'ready'; readonly value: FieldReflectionBundle }
   | { readonly state: 'failed'; readonly cause: RhiError };
 
@@ -134,22 +151,24 @@ type FieldGatherPreparation =
   | { readonly state: 'unrequested' | 'preparing' | 'ready' }
   | { readonly state: 'failed'; readonly cause: RhiError };
 
+async function maybeCreateHwrtShadowOwner(
+  device: RenderSystemInternals['device'],
+  compileShader: (label: string, code: string) => Promise<ShaderModule>,
+  enabled: boolean | HwrtDirectionalShadowOptions | undefined,
+): Promise<HwrtDirectionalShadowOwner | undefined> {
+  if (enabled === undefined || enabled === false) return undefined;
+  const shadowModule = await compileShader('hwrt-shadow', HWRT_DIRECTIONAL_SHADOW_WGSL);
+  return createHwrtDirectionalShadow(device, shadowModule).unwrap();
+}
+
 function fieldPreparationError(cause: unknown): RhiError {
-  return cause instanceof RhiError
-    ? cause
-    : new RhiError({
-        code: 'rhi-not-available',
-        expected:
-          'a complete current Global SDF region, cooked Card layouts and admitted analytic lights for irradiance-field GI',
-        hint: 'inspect the irradiance-field preparation cause and repair its producer before retrying the changed scene',
-        detail: {
-          error: {
-            code: 'irradiance-field-preparation',
-            message: cause instanceof Error ? cause.message : JSON.stringify(cause),
-            ...(typeof cause === 'object' && cause !== null ? { detail: cause } : {}),
-          },
-        },
-      });
+  return rayPreparationError(
+    'a complete current Global SDF region, cooked Card layouts and admitted analytic lights for irradiance-field GI',
+    'inspect the irradiance-field preparation cause and repair its producer before retrying the changed scene',
+    'irradiance-field-preparation',
+    cause,
+    true,
+  );
 }
 
 async function prepareFieldKernels(
@@ -208,6 +227,17 @@ async function buildFieldReflections(
     'fs_ray_reflection_field',
     'standard-gbuffer/2',
   );
+  // Under hardware ray-query traversal, probe depth/variance moments come from
+  // exact triangles and glossy rays trace the TLAS; use the Chebyshev-visibility
+  // reflection generator to avoid per-pixel software interval-BVH walks.
+  const chebyshevGenerateSource =
+    traversal === 'ray-query'
+      ? entries.find(
+          (entry) =>
+            entry.programContract?.gbuffer === 'standard-gbuffer/2' &&
+            entry.wgsl.includes('fn generateReflectionsChebyshev('),
+        )?.wgsl
+      : undefined;
   const device = runtime.device;
   const modules = await Promise.all([
     compile(device, { label: 'irradiance-field.traceReflections', code: source }).then((r) =>
@@ -222,14 +252,20 @@ async function buildFieldReflections(
       label: 'irradiance-field.reflection-composite',
       code: compositeSource,
     }).then((r) => r.unwrap()),
+    chebyshevGenerateSource === undefined
+      ? Promise.resolve(undefined)
+      : compile(device, {
+          label: 'irradiance-field.reflection-generate-chebyshev',
+          code: chebyshevGenerateSource,
+        }).then((r) => r.unwrap()),
   ]);
   if (!current()) return undefined;
-  const [traceModule, viewModule, compositeModule] = modules;
+  const [traceModule, viewModule, compositeModule, chebyshevGenerateModule] = modules;
   const trace = (
     await createIrradianceFieldKernel(device, 'traceReflections', traceModule, traversal)
   ).unwrap();
   if (!current()) return undefined;
-  const view = (await base.factory.reflectionKernels(viewModule)).unwrap();
+  const view = (await base.factory.reflectionKernels(viewModule, chebyshevGenerateModule)).unwrap();
   if (!current()) return undefined;
   const composite = (await createRayReflectionComposite(device, compositeModule, 'field')).unwrap();
   return current() ? { trace, view, composite } : undefined;
@@ -351,8 +387,13 @@ export interface IrradianceFieldExtent extends FieldGatherExtent {
         readonly rays: Buffer;
         readonly signal: Buffer;
         readonly denoised: Buffer;
+        readonly rough: Buffer;
+        readonly args: Buffer;
+        readonly lists: Buffer;
         /** `previous` is the last committed frame; a commit swaps the pair. */
         readonly history: () => { readonly previous: Buffer; readonly current: Buffer };
+        /** Temporal luminance second moment E[L^2] ping-pong (UE SpecularSecondMoment). */
+        readonly moments: () => { readonly previous: Buffer; readonly current: Buffer };
       }
     | undefined;
   readonly lifetime: ResidencyLifetime;
@@ -383,6 +424,7 @@ export interface PreparedIrradianceField {
   readonly clipmap: ProbeClipmapScheduler;
   readonly tileCount: number;
   readonly half: boolean;
+  readonly indirect: boolean;
   readonly traversal: WorldTraversal;
   readonly traversalFallback: WorldTraversalFallback | undefined;
   /** Present exactly when `traversal === 'ray-query'`. */
@@ -493,6 +535,25 @@ export interface PreparedIrradianceField {
   extent(): IrradianceFieldExtent;
   /** Upload this attempt's schedule/lights. Failed submits do not advance offsets. */
   writeFrame(): void;
+  /** Synchronize animated skinned meshes into dynamic BLAS entries (no-op when empty). */
+  syncSkinned(scene: PersistentGpuDrivenState, sourceScope: RenderResourceScope): void;
+  /** Record opt-in HWRT directional direct shadow stage on a RenderGraph compute pass. */
+  recordDirectionalShadowPass(
+    pass: RhiComputePassEncoder,
+    stage: 'trace' | 'temporal' | 'denoise',
+    passIndex: number,
+    totalPasses: number,
+    input: {
+      readonly width: number;
+      readonly height: number;
+      readonly invViewProj: Float32Array;
+      readonly viewProj?: Float32Array;
+      readonly toLight: readonly [number, number, number];
+      readonly sceneDepth?: TextureView;
+      readonly normalRoughness: TextureView;
+      readonly diffuseGiBaseline?: Buffer;
+    },
+  ): boolean;
   markEncoded(stage: 'compose' | 'canonical'): void;
   track(completed: Promise<unknown>): void;
   commit(): void;
@@ -504,11 +565,54 @@ const storage = 128 | 12;
 /** Renderer-owned Irradiance Field (Lumen-Lite diffuse GI). Generation changes
  * on scene/material/profile identity and resets all probe history; lights and
  * extent are per-frame inputs that never discard the field. */
+/**
+ * Admit scene lights into the 32-light probe/Card ray reference table.
+ * Excludes unsupported rect-area lights, strips IES/cookie/projector modifiers
+ * so core light emission still contributes, and keeps the 32 highest-priority
+ * lights (directional first, then highest peak radiance) instead of failing GI.
+ */
+export function admitIrradianceFieldLights(lights: readonly LightSnapshot[]): {
+  readonly admitted: LightSnapshot[];
+  readonly excludedAreaLights: number;
+} {
+  const filtered = lights.filter((light) => light.kind !== 'rect-area');
+  const sanitized = filtered.map((light) => {
+    if (light.kind === 'directional') return light;
+    if (light.kind === 'point') {
+      if (light.iesProfileHandle === undefined) return light;
+      const { iesProfileHandle: _ies, ...rest } = light;
+      return rest;
+    }
+    if (
+      light.iesProfileHandle === undefined &&
+      light.cookieHandle === undefined &&
+      light.projectorSlice === undefined
+    )
+      return light;
+    const { iesProfileHandle: _ies, cookieHandle: _cookie, projectorSlice: _proj, ...rest } = light;
+    return rest;
+  });
+  const admitted =
+    sanitized.length <= 32
+      ? sanitized
+      : [...sanitized]
+          .sort((a, b) => {
+            const aDir = a.kind === 'directional' ? 1 : 0;
+            const bDir = b.kind === 'directional' ? 1 : 0;
+            if (aDir !== bDir) return bDir - aDir;
+            const aPeak = Math.max(a.color[0] ?? 0, a.color[1] ?? 0, a.color[2] ?? 0);
+            const bPeak = Math.max(b.color[0] ?? 0, b.color[1] ?? 0, b.color[2] ?? 0);
+            return bPeak - aPeak;
+          })
+          .slice(0, 32);
+  return { admitted, excludedAreaLights: lights.length - filtered.length };
+}
+
 export class RendererIrradianceField {
   #input: IrradianceFieldFrameInput | undefined;
   #key = '';
   #generation = 0;
-  #pending = false;
+  #pending: Promise<Result<void, RhiError>> | undefined;
   #ready: PreparedIrradianceField | undefined;
   #error:
     | {
@@ -549,6 +653,15 @@ export class RendererIrradianceField {
     const ready = this.#current();
     if (this.#input?.gatherView && ready?.view.gatherField === undefined) return undefined;
     return ready;
+  }
+
+  /** A receipt can wait through the whole native build, including work scheduled
+   * after its first shader or pipeline promise settles. */
+  pendingCompletion(): Promise<Result<void, RhiError>> | undefined {
+    if (this.#input === undefined) return undefined;
+    if (this.#pending !== undefined) return this.#pending;
+    const reflection = this.#input.profile.reflections && this.#ready?.reflection();
+    return reflection?.state === 'preparing' ? reflection.completion : undefined;
   }
 
   /** Pipeline demand only: this is not a ready resource or receiver credential.
@@ -684,16 +797,7 @@ export class RendererIrradianceField {
             share: { views: this.#input?.runtime.giBudget?.views ?? 1, ...ready.share() },
           }),
       ...(this.#excludedAreaLights === 0 ? {} : { excludedAreaLights: this.#excludedAreaLights }),
-      ...(error === undefined
-        ? {}
-        : {
-            error: {
-              code: error.code,
-              expected: error.expected,
-              hint: error.hint,
-              detail: error.detail,
-            },
-          }),
+      ...(error === undefined ? {} : { error: inspectRhiError(error) }),
     };
   }
 
@@ -746,16 +850,14 @@ export class RendererIrradianceField {
     let key: string;
     try {
       key = this.#signature();
-      // The probe/Card ray reference has no area-light sampling; area lights stay
-      // direct-only instead of failing the whole field.
-      const admitted = input.lights.filter((light) => light.kind !== 'rect-area');
+      const { admitted, excludedAreaLights } = admitIrradianceFieldLights(input.lights);
       const lights = packLights(admitted).unwrap();
       this.#lights = new Uint8Array(IRRADIANCE_FIELD_LIGHTS_BYTES);
       this.#lights.set(lights.subarray(0, Math.min(lights.byteLength, this.#lights.byteLength)));
       this.#lightCount = admitted.length;
       const directional = admitted.find((light) => light.kind === 'directional');
       this.#directionalLightPeak = directional === undefined ? 0 : Math.max(...directional.color);
-      this.#excludedAreaLights = input.lights.length - admitted.length;
+      this.#excludedAreaLights = excludedAreaLights;
     } catch (cause) {
       this.#fail(input, cause);
       return;
@@ -788,6 +890,7 @@ export class RendererIrradianceField {
       try {
         current.prepareGather(input.gatherView);
         current.prepareReflections(input.profile.reflections !== undefined);
+        current.syncSkinned(input.scene, input.sourceScope);
         current.allocate(
           (total) => budget?.share(this, total) ?? total,
           budget?.focuses() ?? [input.focus],
@@ -798,7 +901,6 @@ export class RendererIrradianceField {
       }
     }
     if (this.#pending || this.#ready || this.#error) return;
-    this.#pending = true;
     this.#pendingScope = input.sourceScope;
     const generation = this.#generation;
     let cards: ProbeCardCapture | undefined;
@@ -822,7 +924,7 @@ export class RendererIrradianceField {
         }
       },
     };
-    void this.#build(
+    this.#pending = this.#build(
       input,
       fence,
       (value) => {
@@ -845,6 +947,7 @@ export class RendererIrradianceField {
               this.#sync(candidate, current)
             ) {
               candidate.prepareGather(current.gatherView);
+              candidate.prepareReflections(current.profile.reflections !== undefined);
               this.#ready = candidate;
             } else candidate.retire();
           } catch (cause) {
@@ -860,8 +963,12 @@ export class RendererIrradianceField {
           if (sourceCurrent()) this.#fail(input, cause);
         },
       )
+      .then(() => {
+        const error = this.#generation === generation ? this.#error : undefined;
+        return error === undefined ? ok(undefined) : err(error.cause);
+      })
       .finally(() => {
-        this.#pending = false;
+        this.#pending = undefined;
         this.#pendingScope = undefined;
         this.#pendingAssets.clear();
       });
@@ -956,37 +1063,33 @@ export class RendererIrradianceField {
       input.focus,
       this.#fieldRows,
     );
-    const owned: Buffer[] = [];
+    const ownedBuffers = createOwnedBuffers(device, 'irradiance-field', storage);
     let extent: IrradianceFieldExtent | undefined;
     let acceleration: PreparedWorldAcceleration | undefined;
+    let skinnedTracker: WorldSkinnedAccelerationTracker | undefined;
+    let hwrtShadow: HwrtDirectionalShadowOwner | undefined;
     let visibility: Awaited<ReturnType<typeof createGlobalSdfTexture>> | undefined;
     let canonical: Awaited<ReturnType<typeof createSdfSceneTextureProjection>> | undefined;
     const destroy = () => {
-      for (const buffer of owned) device.destroyBuffer(buffer);
+      ownedBuffers.destroy();
       if (visibility !== undefined) device.destroyTexture(visibility.texture);
       canonical?.dispose();
+      hwrtShadow?.dispose();
+      skinnedTracker?.dispose();
       acceleration?.dispose();
       region.lifetime.retire();
     };
+    const compileShader = async (label: string, code: string) =>
+      (await compile(device, { label: `irradiance-field.${label}`, code })).unwrap();
     try {
       visibility = await createGlobalSdfTexture(
         device,
-        (
-          await compile(device, {
-            code: GLOBAL_SDF_TEXTURE_WGSL,
-            label: 'irradiance-field.visibility',
-          })
-        ).unwrap(),
+        await compileShader('visibility', GLOBAL_SDF_TEXTURE_WGSL),
         region,
       );
       canonical = await createSdfSceneTextureProjection(
         device,
-        (
-          await compile(device, {
-            code: SDF_SCENE_TEXTURE_PROJECT_WGSL,
-            label: 'irradiance-field.canonical-projection',
-          })
-        ).unwrap(),
+        await compileShader('canonical-projection', SDF_SCENE_TEXTURE_PROJECT_WGSL),
         region.input,
         region.placement.current.instances.length,
         sceneFieldSourceEpoch(region.fieldRevision).unwrap(),
@@ -1002,15 +1105,10 @@ export class RendererIrradianceField {
       // Allocated atlas high-water mark (`tiles`); adds may raise it up to `capture.capacity`.
       const captureSchedule = cards.schedule;
       const atlasTexels = capture.width * capture.height;
-      const allocate = (label: string, size: number, usage = storage) => {
-        const buffer = device
-          .createBuffer({ label: `irradiance-field.${label}`, size, usage })
-          .unwrap();
-        owned.push(buffer);
-        // Zero history: unwritten probes report meta.x == 0 and are skipped.
-        if ((usage & 64) === 0) device.queue.writeBuffer(buffer, 0, new Uint8Array(size)).unwrap();
-        return { buffer, size };
-      };
+      const allocate = (label: string, size: number, usage = storage) => ({
+        buffer: ownedBuffers.make(label, size, usage),
+        size,
+      });
       const rays = plan.probeBudget * plan.raysPerProbe;
       const limit = device.limits.maxStorageBufferBindingSize;
       const buffers = {
@@ -1077,7 +1175,7 @@ export class RendererIrradianceField {
       );
       const traversal = selection.traversal;
       publishSelection(traversal);
-      if (traversal === 'ray-query')
+      if (traversal === 'ray-query') {
         acceleration = prepareWorldAcceleration(
           device,
           roster,
@@ -1089,25 +1187,21 @@ export class RendererIrradianceField {
                 triangles: WORLD_ACCELERATION_TRIANGLE_HEADROOM,
               },
         ).unwrap();
+        skinnedTracker = createLazyWorldSkinnedTracker(device, acceleration, compileShader);
+        hwrtShadow = await maybeCreateHwrtShadowOwner(
+          device,
+          compileShader,
+          input.profile.field.hardwareRayTracedShadows,
+        );
+      }
       const sources = irradianceFieldKernelWgsl(traversal);
       const stages = (Object.keys(sources) as IrradianceFieldKernelStage[]).filter(
         (stage): stage is FieldKernelStage => stage !== 'traceReflections',
       );
       const modules = await Promise.all([
-        ...stages.map(async (stage) =>
-          (
-            await compile(device, {
-              label: `irradiance-field.${stage}`,
-              code: sources[stage],
-            })
-          ).unwrap(),
-        ),
-        (async () =>
-          (await compile(device, { label: 'irradiance-field.view', code: viewSource })).unwrap())(),
-        (async () =>
-          (
-            await compile(device, { label: 'irradiance-field.composite', code: compositeSource })
-          ).unwrap())(),
+        ...stages.map((stage) => compileShader(stage, sources[stage])),
+        compileShader('view', viewSource),
+        compileShader('composite', compositeSource),
       ]);
       const viewModule = modules[stages.length];
       const compositeModule = modules[stages.length + 1];
@@ -1204,8 +1298,7 @@ export class RendererIrradianceField {
           return;
         }
         if (reflection.state !== 'unrequested' || !reflectionCurrent()) return;
-        reflection = { state: 'preparing' };
-        void buildFieldReflections(
+        const completion = buildFieldReflections(
           (this.#input ?? input).runtime,
           traversal,
           sources.traceReflections,
@@ -1214,16 +1307,19 @@ export class RendererIrradianceField {
         ).then(
           (value) => {
             if (value !== undefined && reflectionCurrent()) reflection = { state: 'ready', value };
+            return ok(undefined);
           },
           (cause) => {
-            if (!reflectionCurrent()) return;
+            if (!reflectionCurrent()) return ok(undefined);
             const error = fieldPreparationError(cause);
             reflection = reflectionRequested
               ? { state: 'failed', cause: error }
               : { state: 'unrequested' };
             if (reflectionRequested) (this.#input ?? input).runtime.errorRegistry.fire(error);
+            return reflectionRequested ? err(error) : ok(undefined);
           },
         );
+        reflection = { state: 'preparing', completion };
       };
       const lifetime = new ResidencyLifetime(() => {
         extent?.lifetime.retire();
@@ -1296,6 +1392,7 @@ export class RendererIrradianceField {
             composed: boolean;
             canonicalEpoch: number | undefined;
             radiosity: CardRadiosityUpdate | undefined;
+            radiosityLinksRun: boolean;
           }
         | undefined;
       const pendingBounds: Parameters<typeof globalSdfEditBox>[1][number][] = [];
@@ -1348,6 +1445,51 @@ export class RendererIrradianceField {
             ? Math.ceil(tileCount / radiosityPeriod)
             : tileCount,
         );
+      const prepareCardRadiosityFrame = (directWork: boolean): CardRadiosityUpdate | undefined => {
+        if (cardRadiosity === undefined) return undefined;
+        // Minor changes to the same directional light can relight the direct
+        // term while the budget refreshes indirect pages. Geometry, materials,
+        // other light edits and global lighting changes still retire old SH.
+        const directSourceChanged =
+          directWork &&
+          (litLights === undefined ||
+            spatialRelightPending ||
+            globalLightChanged() ||
+            !onlyPrimaryDirectionalColorChanged(litLights, this.#lights));
+        if (
+          directSourceChanged ||
+          radiosityInvalidation !== cardRadiosity.schedule.invalidation ||
+          radiosityCaptureRevision !== cards.capture.revision
+        ) {
+          // Do not wrap into an epoch still present in retained GPU history.
+          if (radiosityEpoch === 0xffffffff)
+            throw new Error('Card radiosity epoch exhausted; rebuild the field allocation');
+          radiosityEpoch++;
+          radiosityInvalidation = cardRadiosity.schedule.invalidation;
+          radiosityCaptureRevision = cards.capture.revision;
+        }
+        radiosityUpdate = cardRadiosity.schedule.select(radiosityEpoch, captureSchedule.tiles);
+        const upload = cardRadiosity.buffers;
+        device.queue
+          .writeBuffer(
+            upload.frame.buffer,
+            0,
+            packCardRadiosityFrame(
+              cardRadiosity.plan,
+              radiosityUpdate,
+              frameIndex,
+              captureSchedule.tiles,
+              capture.width,
+              traversal,
+            ),
+          )
+          .unwrap();
+        if (radiosityUpdate.tiles.length > 0)
+          device.queue
+            .writeBuffer(upload.pages.buffer, 0, Uint32Array.from(radiosityUpdate.tiles))
+            .unwrap();
+        return radiosityUpdate;
+      };
       // A capturing frame surfaces and lights exactly its fresh slice; the first
       // frame after the last slice relights every tile with the current lights.
       const schedule = () => {
@@ -1387,23 +1529,18 @@ export class RendererIrradianceField {
           limit
         )
           throw new Error('irradiance field view buffers exceed the storage binding limit');
-        const created: Buffer[] = [];
-        const make = (label: string, size: number) => {
-          const buffer = device
-            .createBuffer({ label: `irradiance-field.${label}`, size, usage: storage })
-            .unwrap();
-          created.push(buffer);
-          return buffer;
-        };
+        const extentBuffers = createOwnedBuffers(device, 'irradiance-field', storage);
+        const make = (label: string, size: number, extraUsage = 0) =>
+          extentBuffers.make(label, size, storage | extraUsage);
         extent?.lifetime.retire();
-        const history = reflections
-          ? ([0, 1] as const).map((index) =>
-              make(
-                `reflection-history-${index}`,
-                width * height * IRRADIANCE_FIELD_REFLECTION_HISTORY_BYTES,
-              ),
-            )
-          : [];
+        const pingPong = (name: string, bytes: number) => {
+          const buffers = [make(`${name}-0`, bytes), make(`${name}-1`, bytes)] as const;
+          return () => ({
+            previous: buffers[historyIndex] as Buffer,
+            current: buffers[1 - historyIndex] as Buffer,
+          });
+        };
+        const roughSize = irradianceFieldReflectionRoughSize(width, height);
         extent = {
           width,
           height,
@@ -1419,18 +1556,21 @@ export class RendererIrradianceField {
                 ),
                 signal: make('reflection-signal', width * height * 16),
                 denoised: make('reflection-denoised', width * height * 16),
-                history: () => {
-                  const previous = history[historyIndex];
-                  const current = history[1 - historyIndex];
-                  if (previous === undefined || current === undefined)
-                    throw new Error('irradiance field lost its reflection history');
-                  return { previous, current };
-                },
+                rough: make('reflection-rough', roughSize.width * roughSize.height * 16),
+                args: make(
+                  'reflection-args',
+                  IRRADIANCE_FIELD_REFLECTION_ARGS_BYTES,
+                  device.caps.indirectDrawing ? 0x100 : 0,
+                ),
+                lists: make('reflection-lists', irradianceFieldReflectionListBytes(width, height)),
+                history: pingPong(
+                  'reflection-history',
+                  width * height * IRRADIANCE_FIELD_REFLECTION_HISTORY_BYTES,
+                ),
+                moments: pingPong('reflection-moments', width * height * 4),
               }
             : undefined,
-          lifetime: new ResidencyLifetime(() => {
-            for (const buffer of created) device.destroyBuffer(buffer);
-          }),
+          lifetime: new ResidencyLifetime(extentBuffers.destroy),
         };
         return extent;
       };
@@ -1454,6 +1594,7 @@ export class RendererIrradianceField {
           return captureSchedule.tiles;
         },
         half,
+        indirect: device.caps.indirectDrawing,
         traversal,
         traversalFallback: selection.traversal === 'global-sdf' ? selection.fallback : undefined,
         acceleration,
@@ -1478,7 +1619,8 @@ export class RendererIrradianceField {
           if (slice.clear || phase === 'identity')
             cards.capture.clearTiles(pass, slice, phase).unwrap();
           cards.capture.recordPass(pass, slice, phase).unwrap();
-          if (phase === 'identity') encodedCapture = slice;
+          if (phase === (traversal === 'global-sdf' ? 'identity' : 'material'))
+            encodedCapture = slice;
         },
         recordReceiverFacts: (encoder) => {
           const work = schedule();
@@ -1680,51 +1822,10 @@ export class RendererIrradianceField {
             probes,
             composed: composeEncoded,
             canonicalEpoch: canonicalEncoded,
-            radiosity: undefined,
+            radiosity: prepareCardRadiosityFrame(work.direct),
+            radiosityLinksRun:
+              captureSchedule.slice() === undefined && !captureSchedule.pendingWork,
           };
-          if (cardRadiosity !== undefined) {
-            // Minor changes to the same directional light can relight the direct
-            // term while the budget refreshes indirect pages. Geometry, materials,
-            // other light edits and global lighting changes still retire old SH.
-            const directSourceChanged =
-              work.direct &&
-              (litLights === undefined ||
-                spatialRelightPending ||
-                globalLightChanged() ||
-                !onlyPrimaryDirectionalColorChanged(litLights, this.#lights));
-            if (
-              directSourceChanged ||
-              radiosityInvalidation !== cardRadiosity.schedule.invalidation ||
-              radiosityCaptureRevision !== cards.capture.revision
-            ) {
-              // Do not wrap into an epoch still present in retained GPU history.
-              if (radiosityEpoch === 0xffffffff)
-                throw new Error('Card radiosity epoch exhausted; rebuild the field allocation');
-              radiosityEpoch++;
-              radiosityInvalidation = cardRadiosity.schedule.invalidation;
-              radiosityCaptureRevision = cards.capture.revision;
-            }
-            radiosityUpdate = cardRadiosity.schedule.select(radiosityEpoch, captureSchedule.tiles);
-            attempt.radiosity = radiosityUpdate;
-            const upload = cardRadiosity.buffers;
-            device.queue
-              .writeBuffer(
-                upload.frame.buffer,
-                0,
-                packCardRadiosityFrame(
-                  cardRadiosity.plan,
-                  radiosityUpdate,
-                  frameIndex,
-                  captureSchedule.tiles,
-                  capture.width,
-                ),
-              )
-              .unwrap();
-            if (radiosityUpdate.tiles.length > 0)
-              device.queue
-                .writeBuffer(upload.pages.buffer, 0, Uint32Array.from(radiosityUpdate.tiles))
-                .unwrap();
-          }
           encodedCapture = undefined;
           composeEncoded = false;
           canonicalEncoded = undefined;
@@ -1787,6 +1888,38 @@ export class RendererIrradianceField {
             )
             .unwrap();
         },
+        syncSkinned: (scene, sourceScope) => {
+          skinnedTracker?.sync({
+            deforming: this.#fieldRows.deformingSources(),
+            slotAt: scene.slotAt,
+            skin: scene.skin,
+            sourceScope,
+          });
+        },
+        recordDirectionalShadowPass: (pass, stage, passIndex, totalPasses, shadowInput) => {
+          if (
+            hwrtShadow === undefined ||
+            acceleration === undefined ||
+            !acceleration.hasBuiltTlas()
+          )
+            return false;
+          const cfg = (this.#input ?? input).profile.field.hardwareRayTracedShadows;
+          if (cfg === undefined || cfg === false) return false;
+          const options: HwrtDirectionalShadowOptions | undefined = cfg === true ? undefined : cfg;
+          const payload = {
+            ...shadowInput,
+            frameIndex,
+            acceleration: acceleration.current(),
+            ...(options === undefined ? {} : { options }),
+          };
+          const recorded =
+            stage === 'trace'
+              ? hwrtShadow.recordTracePass(pass, payload)
+              : stage === 'temporal'
+                ? hwrtShadow.recordTemporalPass(pass, payload)
+                : hwrtShadow.recordDenoisePass(pass, passIndex, totalPasses, payload);
+          return recorded.ok;
+        },
         // Compose encodes before `writeFrame` opens this frame's attempt.
         markEncoded: (stage) => {
           if (stage === 'compose') composeEncoded = true;
@@ -1818,7 +1951,8 @@ export class RendererIrradianceField {
               ? 0
               : probesSinceDirect + settled.probes.count;
           clipmap.commit(settled.probes);
-          if (settled.radiosity !== undefined) cardRadiosity?.schedule.commit(settled.radiosity);
+          if (settled.radiosity !== undefined && settled.radiosityLinksRun)
+            cardRadiosity?.schedule.commit(settled.radiosity);
           acceleration?.commit();
           const slice = settled.slice;
           if (slice !== undefined) {

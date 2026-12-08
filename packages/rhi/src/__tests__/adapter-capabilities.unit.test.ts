@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { projectAdapterCapabilities } from '../adapter-capabilities';
+import { projectAdapterCapabilities, projectAdapterInfo } from '../webgpu-dictionaries';
 
 it('snapshots feature membership and own or inherited numeric limits', () => {
   const features = new Set<GPUFeatureName>(['timestamp-query']);
@@ -18,4 +18,33 @@ it('preserves absent facts and numeric values without adding admission policy', 
   expect(
     projectAdapterCapabilities(null, { unknown: NaN, infinite: Infinity, text: '12' }).limits,
   ).toEqual({ unknown: NaN, infinite: Infinity });
+});
+
+it('snapshots WebGPU adapter identity metadata without retaining live adapter handles', () => {
+  expect(projectAdapterInfo(undefined)).toBeUndefined();
+  expect(projectAdapterInfo({})).toBeUndefined();
+  const projected = projectAdapterInfo({
+    info: {
+      vendor: 'apple',
+      architecture: 'metal-3',
+      device: '',
+      description: 'Apple M4 Pro',
+    },
+    isFallbackAdapter: false,
+  });
+  expect(projected).toEqual({
+    vendor: 'apple',
+    architecture: 'metal-3',
+    device: '',
+    description: 'Apple M4 Pro',
+    isFallbackAdapter: false,
+  });
+  expect(Object.isFrozen(projected)).toBe(true);
+  expect(projectAdapterInfo({ isFallbackAdapter: true })).toEqual({
+    vendor: '',
+    architecture: '',
+    device: '',
+    description: '',
+    isFallbackAdapter: true,
+  });
 });

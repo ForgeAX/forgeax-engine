@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { decodeSnapshot, encodeSnapshot } from '../fxem';
+import { describe, expect, it, vi } from 'vitest';
+import { decodeSnapshot, encodeSnapshot, encodeSnapshotWithMaps } from '../fxem';
 import type { Tuple3 } from '../geom';
 import { EDGE_SHARP, type EditMesh, FACE_EDGE_ROUND, FACE_MIRRORED } from '../mesh';
 import { model } from '../model';
@@ -17,6 +17,29 @@ function sample() {
 }
 
 describe('FXEM snapshot', () => {
+  it('publishes canonical bytes and matching provenance maps with one compaction', () => {
+    const mesh = sample().editMesh;
+    const bytes = encodeSnapshot(mesh);
+    const expected = mesh.compact();
+    const compact = vi.spyOn(mesh, 'compact');
+    const encoded = encodeSnapshotWithMaps(mesh);
+    expect(compact).toHaveBeenCalledTimes(1);
+    expect(encoded.bytes).toEqual(bytes);
+    expect(encoded.vertexMap).toEqual(expected.vertexMap);
+    expect(encoded.faceMap).toEqual(expected.faceMap);
+  });
+
+  it.each([0, 3])('owns decoded data from a Node Buffer at offset %i', (offset) => {
+    const expected = sample().snapshot();
+    const backing = Buffer.alloc(expected.length + 16);
+    const bytes = backing.subarray(offset, offset + expected.length);
+    bytes.set(expected);
+    const decoded = decodeSnapshot(bytes);
+    if (!decoded.ok) throw decoded.error;
+    backing.fill(0);
+    expect(encodeSnapshot(decoded.value)).toEqual(expected);
+  });
+
   it('round-trips byte for byte', () => {
     const bytes = sample().snapshot();
     const decoded = decodeSnapshot(bytes);

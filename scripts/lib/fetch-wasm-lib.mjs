@@ -1,8 +1,9 @@
 // fetch-wasm-lib.mjs — Shared GitHub Release fetch helpers for the three
 // per-package fetch-wasm.mjs scripts (wgpu-wasm, codec, fbx).
 //
-// SSOT for: FetchError, parseGitOrigin, getGitOrigin, authHeaders (with
-// `gh auth token` fallback), getReleaseByTag, downloadAsset, extractTarball.
+// SSOT for: FetchError, parseGitOrigin, getGitOrigin, authHeaders (explicit
+// env token only — never extracts raw credentials via `gh auth token`),
+// getReleaseByTag, downloadAsset, extractTarball.
 // Network transport is ordered Node fetch -> gh CLI -> curl/curl.exe so a
 // platform-native TLS stack can recover from enterprise interception.
 //
@@ -10,7 +11,7 @@
 // fetch-wasm.mjs provides its own content-key computation + main() orchestration;
 // this module provides the GitHub API surface that is identical across all three.
 
-import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createWriteStream, existsSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { basename, dirname, resolve as resolvePath, sep } from 'node:path';
@@ -101,7 +102,10 @@ function assertGitHub(host, path) {
 export function getGitOrigin() {
   let url;
   try {
-    url = execSync('git remote get-url origin', { encoding: 'utf-8' }).trim();
+    url = execFileSync('git', ['remote', 'get-url', 'origin'], {
+      encoding: 'utf-8',
+      windowsHide: true,
+    }).trim();
   } catch {
     throw new FetchError(
       'E3_NO_ORIGIN',
@@ -116,27 +120,19 @@ export function getGitOrigin() {
 // GitHub authentication
 // ---------------------------------------------------------------------------
 
-/**
- * Build the Authorization header for GitHub API requests.
- * Prefers GITHUB_TOKEN, then GH_TOKEN (the name the official `gh` CLI and many
- * CI systems set), then falls back to `gh auth token` CLI.
- */
-export function authHeaders(env = process.env) {
-  const token = env.GITHUB_TOKEN || env.GH_TOKEN || resolveGhCliToken();
-  return token ? { Authorization: `Bearer ${token}` } : {};
+function isInstallLifecycle(env = process.env) {
+  const event = env.npm_lifecycle_event;
+  return event === 'preinstall' || event === 'install' || event === 'postinstall';
 }
 
-/** Fallback to `gh auth token` when GITHUB_TOKEN env var is not set. */
-function resolveGhCliToken() {
-  try {
-    const out = execFileSync('gh', ['auth', 'token'], {
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    return out || undefined;
-  } catch {
-    return undefined;
-  }
+/**
+ * Build the Authorization header for GitHub API requests from explicit
+ * environment variables (`GITHUB_TOKEN` or `GH_TOKEN`). Never invokes
+ * `gh auth token` to extract raw CLI credentials into Node.js memory.
+ */
+export function authHeaders(env = process.env) {
+  const token = env.GITHUB_TOKEN || env.GH_TOKEN;
+  return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 // ---------------------------------------------------------------------------
@@ -294,11 +290,13 @@ function runCurlApi(owner, repo, tag, env, commandRunner, platform) {
 
 function nativeReleaseFallback(owner, repo, tag, { env, commandRunner, platform }) {
   const attempts = [];
-  const gh = runGhApi(owner, repo, tag, commandRunner);
-  attempts.push({ label: 'gh api', result: commandResultLabel(gh.result) });
-  if (gh.kind === 'success')
-    return { kind: 'success', release: gh.release, transport: 'gh api', attempts };
-  if (gh.status === 404) return { kind: 'http', status: 404, attempts };
+  if (!isInstallLifecycle(env)) {
+    const gh = runGhApi(owner, repo, tag, commandRunner);
+    attempts.push({ label: 'gh api', result: commandResultLabel(gh.result) });
+    if (gh.kind === 'success')
+      return { kind: 'success', release: gh.release, transport: 'gh api', attempts };
+    if (gh.status === 404) return { kind: 'http', status: 404, attempts };
+  }
 
   const curl = runCurlApi(owner, repo, tag, env, commandRunner, platform);
   attempts.push({
@@ -364,10 +362,12 @@ async function nativeAssetFallback(
   const assetName = asset?.name;
   const assetId = asset?.id;
   if (owner && repo && tag && assetName && Number.isInteger(assetId)) {
-    const gh = runGhReleaseDownload(owner, repo, tag, assetName, destPath, commandRunner);
-    attempts.push({ label: 'gh release download', result: commandResultLabel(gh.result) });
-    if (gh.kind === 'success')
-      return { kind: 'success', transport: 'gh release download', attempts };
+    if (!isInstallLifecycle(env)) {
+      const gh = runGhReleaseDownload(owner, repo, tag, assetName, destPath, commandRunner);
+      attempts.push({ label: 'gh release download', result: commandResultLabel(gh.result) });
+      if (gh.kind === 'success')
+        return { kind: 'success', transport: 'gh release download', attempts };
+    }
 
     const curl = await runCurlAsset(owner, repo, assetId, destPath, env, commandRunner, platform);
     attempts.push({
@@ -410,9 +410,10 @@ export async function getReleaseByTag(owner, repo, tag, opts) {
     log = console.warn,
   } = opts;
   const url = `https://api.github.com/repos/${owner}/${repo}/releases/tags/${tag}`;
+  const headers = authHeaders(env);
   let resp;
   try {
-    resp = await fetchImpl(url, { headers: authHeaders(env) });
+    resp = await fetchImpl(url, { headers });
   } catch (e) {
     const fallback = nativeReleaseFallback(owner, repo, tag, { env, commandRunner, platform });
     if (fallback.kind === 'success') {
@@ -436,6 +437,14 @@ export async function getReleaseByTag(owner, repo, tag, opts) {
       buildHint,
       attempts: fallback.attempts,
     });
+  }
+  if (
+    !headers.Authorization &&
+    !isInstallLifecycle(env) &&
+    (resp.status === 401 || resp.status === 403 || resp.status === 404)
+  ) {
+    const gh = runGhApi(owner, repo, tag, commandRunner);
+    if (gh.kind === 'success') return gh.release;
   }
   if (resp.status === 404) {
     throw responseError({
@@ -529,10 +538,11 @@ export async function downloadAsset(asset, destPath, opts = {}) {
     platform = process.platform,
     log = console.warn,
   } = opts;
+  const headers = authHeaders(env);
   let resp;
   try {
     resp = await fetchImpl(asset.url, {
-      headers: { ...authHeaders(env), Accept: 'application/octet-stream' },
+      headers: { ...headers, Accept: 'application/octet-stream' },
       redirect: 'follow',
     });
   } catch (e) {
@@ -566,6 +576,19 @@ export async function downloadAsset(asset, destPath, opts = {}) {
       buildHint,
       attempts: fallback.attempts,
     });
+  }
+  if (
+    !headers.Authorization &&
+    !isInstallLifecycle(env) &&
+    owner &&
+    repo &&
+    tag &&
+    asset?.name &&
+    (resp.status === 401 || resp.status === 403 || resp.status === 404)
+  ) {
+    await mkdir(dirname(destPath), { recursive: true });
+    const gh = runGhReleaseDownload(owner, repo, tag, asset.name, destPath, commandRunner);
+    if (gh.kind === 'success') return;
   }
   if (!resp.ok) {
     throw responseError({

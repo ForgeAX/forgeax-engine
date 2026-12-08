@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { RenderResourceScope } from '../../publication/resource-scope';
 import type { ViewLights } from '../../world/render-lights';
-import { createShadowUpdatePolicy, shadowUpdatePolicy } from '../shadow-update-policy';
+import { createShadowUpdatePolicy, shadowUpdatePolicy } from '../frame';
 
 describe('recording-owned shadow policies', () => {
   it('shares directional policies across cascades and layers, and observes the next recording', () => {

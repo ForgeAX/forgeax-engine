@@ -199,7 +199,12 @@ export function observeStagePlan(
   generation: number,
   lastKnownGoodStage: VfxValidatedStagePlan | undefined,
 ): VfxStagePlanObservation {
+  const lkg =
+    lastKnownGoodStage === undefined
+      ? undefined
+      : { fingerprint: lastKnownGoodStage.fingerprint, generation: lastKnownGoodStage.generation };
   if (candidate.ok) {
+    const empty = candidate.value.stages.length === 0;
     return {
       validatedStagePlan: candidate.value,
       stageReadiness: candidate.value.stages.map((stage) => ({
@@ -209,40 +214,23 @@ export function observeStagePlan(
         lastKnownGoodGeneration: generation,
         retryable: false,
       })),
-      stageOutput: candidate.value.stages.length === 0 ? 'empty' : 'active',
-      lastKnownGoodStage:
-        candidate.value.stages.length === 0
-          ? lastKnownGoodStage === undefined
-            ? undefined
-            : {
-                fingerprint: lastKnownGoodStage.fingerprint,
-                generation: lastKnownGoodStage.generation,
-              }
-          : { fingerprint: candidate.value.fingerprint, generation },
+      stageOutput: empty ? 'empty' : 'active',
+      lastKnownGoodStage: empty ? lkg : { fingerprint: candidate.value.fingerprint, generation },
     };
   }
-  const retained = lastKnownGoodStage ?? { stages: [], fingerprint: '', generation };
   return {
-    validatedStagePlan: retained,
+    validatedStagePlan: lastKnownGoodStage ?? { stages: [], fingerprint: '', generation },
     stageReadiness: [
       {
         id: candidate.error.stageId,
         state: 'candidate-rejected',
         generation,
-        ...(lastKnownGoodStage === undefined
-          ? {}
-          : { lastKnownGoodGeneration: lastKnownGoodStage.generation }),
+        ...(lkg === undefined ? {} : { lastKnownGoodGeneration: lkg.generation }),
         retryable: true,
         error: candidate.error.code,
       },
     ],
-    stageOutput: lastKnownGoodStage === undefined ? 'empty' : 'last-known-good',
-    lastKnownGoodStage:
-      lastKnownGoodStage === undefined
-        ? undefined
-        : {
-            fingerprint: lastKnownGoodStage.fingerprint,
-            generation: lastKnownGoodStage.generation,
-          },
+    stageOutput: lkg === undefined ? 'empty' : 'last-known-good',
+    lastKnownGoodStage: lkg,
   };
 }

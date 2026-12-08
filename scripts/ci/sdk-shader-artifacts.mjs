@@ -5,7 +5,9 @@ import { pathToFileURL } from 'node:url';
 import { requestGitHub, runJobs } from './ci-repair-qualification.mjs';
 import { coreShaderArtifact, producerArtifact } from './core-shader-artifact.mjs';
 
-/** Select both existing producers from the independently admitted Main run. */
+const directPublication = 'Verify and publish shared input provenance';
+
+/** Select both shader publications from the independently admitted Main run. */
 export async function sdkShaderArtifacts(input, api, options = {}) {
   const { now = Date.now, wait = delay, waitMs = 65 * 60_000, pollMs = 15_000 } = options;
   const deadline = now() + waitMs;
@@ -16,7 +18,12 @@ export async function sdkShaderArtifacts(input, api, options = {}) {
       throw new Error('SDK point producer run identity changed');
     if (run.conclusion === 'cancelled') throw new Error('SDK point producer run cancelled');
     const jobs = await runJobs(api, input.repository, run);
-    const producers = jobs?.filter((job) => job.name === 'shared-app-inputs') ?? [];
+    const producers =
+      jobs?.filter(
+        (job) =>
+          job.name === 'shared-app-inputs' ||
+          (job.name === 'ci-core' && job.steps?.some((step) => step.name === directPublication)),
+      ) ?? [];
     if (producers.length > 1) throw new Error('ambiguous SDK point producer');
     const job = producers[0];
     if (job?.status === 'completed') {
@@ -31,6 +38,12 @@ export async function sdkShaderArtifacts(input, api, options = {}) {
 async function completedSdkShaderArtifacts(input, api, core, run, job) {
   if (job.run_id !== run.id || job.conclusion !== 'success')
     throw new Error('SDK point producer did not succeed');
+  const direct = job.name === 'ci-core';
+  if (
+    direct &&
+    !job.steps?.some((step) => step.name === directPublication && step.conclusion === 'success')
+  )
+    throw new Error('shared input publication did not succeed');
   const projection = job.steps?.find((step) => step.name === 'Project shared inputs from ci-core');
   let owner = job;
   if (projection) {
@@ -48,7 +61,7 @@ async function completedSdkShaderArtifacts(input, api, core, run, job) {
   }
   const { artifact, sourceJob } = await producerArtifact(input, api, run, owner, 'point');
   if (
-    projection &&
+    (direct || projection) &&
     (sourceJob.id !== core.sourceJobId ||
       !sourceJob.steps?.some(
         (step) =>

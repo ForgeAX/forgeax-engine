@@ -70,14 +70,24 @@ export function rewriteModuleSpecifiers(source: string, filename: string, resolv
   return applyEdits(source, moduleSpecifierEdits(source, filename, resolve));
 }
 
-export function literalMarkerSpans(code: string, filename: string, marker: string) {
+export function visitModuleSyntax(
+  code: string,
+  filename: string,
+  inspect: (node: ts.Node, file: ts.SourceFile) => void,
+): void {
   const file = ts.createSourceFile(filename, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  function visit(node: ts.Node) {
+    inspect(node, file);
+    ts.forEachChild(node, visit);
+  }
+  visit(file);
+}
+
+export function literalMarkerSpans(code: string, filename: string, marker: string) {
   const spans: { start: number; end: number }[] = [];
-  const visit = (node: ts.Node) => {
+  visitModuleSyntax(code, filename, (node, file) => {
     if (ts.isStringLiteralLike(node) && node.text === marker)
       spans.push({ start: node.getStart(file), end: node.end });
-    ts.forEachChild(node, visit);
-  };
-  visit(file);
+  });
   return spans;
 }

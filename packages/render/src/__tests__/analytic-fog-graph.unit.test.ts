@@ -70,6 +70,7 @@ function topology(
       storageBuffer: true,
       multisample: true,
       maxColorAttachments: 8,
+      maxColorAttachmentBytesPerSample: 64,
     },
     featureTopologySignature: 'none',
     gpuDrivenTopologySignature: '',
@@ -142,6 +143,7 @@ function inspect(
     readonly depthOfField?: boolean;
     readonly extent?: RenderExtent;
     readonly unfoggedOpaque?: true;
+    readonly volumeLane?: 'forward' | 'deferred';
   } = {},
 ) {
   const graph = new RenderGraphBuilder<RenderPipelineFrame>();
@@ -160,11 +162,38 @@ function inspect(
           }
         : {}),
       projectGpuDriven: () => ok(undefined),
-      contributeFeatures: () => ok(undefined),
+      contributeFeatures: (request) => {
+        if (
+          options.volumeLane === undefined ||
+          request.placement !== 'scene' ||
+          request.passNames?.length !== 0
+        )
+          return ok(undefined);
+        const color = request.targets.find(
+          (target) => target.kind === 'scene-color' && target.name === 'linear-hdr',
+        );
+        if (color === undefined) return ok(undefined);
+        return graph.addComputePass('observe-fogged-scene', {
+          accesses: [{ resource: color.view, usage: 'sampled-read' }],
+          encode: () => {},
+        });
+      },
     },
     {
       ...topology('on', options),
       analyticFog: fog,
+      ...(options.volumeLane === undefined
+        ? {}
+        : {
+            standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: options.volumeLane },
+            opaque: { lane: options.volumeLane, lateOcclusion: true },
+            transmissionDemand: { activeCount: 1, needsRoughMips: false },
+            volumetricFog: {
+              enabled: true,
+              format: 'rgba16float' as const,
+              extent: { width: 12, height: 8, depth: 8 },
+            },
+          }),
       ...(options.unfoggedOpaque === undefined ? {} : { unfoggedOpaque: true }),
     },
   );
@@ -330,6 +359,23 @@ describe('analytic distance and height fog graph', () => {
     expect(info.passes.some((p) => p.name === 'analytic-fog')).toBe(false);
     expect(info.resources.filter((r) => r.label.startsWith('analytic-fog'))).toHaveLength(0);
   });
+  it.each([
+    'forward',
+    'deferred',
+  ] as const)('orders opaque fog, translucent surfaces and the integrated volume in %s', (volumeLane) => {
+    const names = inspect(true, { volumeLane }).passes.map((pass) => pass.name);
+    const stages = [
+      volumeLane === 'forward' ? 'main' : 'analytic-fog',
+      'transparent-before-transmission',
+      'transmission-backdrop-copy',
+      'transmission-forward',
+      'volume-integrate',
+      'volume-composite',
+      'observe-fogged-scene',
+    ];
+    expect(names.filter((name) => stages.includes(name))).toEqual(stages);
+  });
+
   it('adds no depth reconstruction or volume history for native surface height fog', () => {
     const info = inspect(true);
     const names = info.passes.map((pass) => pass.name);

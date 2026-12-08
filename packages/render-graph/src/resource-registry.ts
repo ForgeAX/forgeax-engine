@@ -12,7 +12,6 @@ import {
   type CapMissingDetail,
   type DanglingReadDetail,
   type DuplicateResourceDetail,
-  err,
   ok,
   RenderGraphError,
   type Result,
@@ -103,14 +102,12 @@ export class ResourceRegistry {
     if (this.resources.has(name)) return this.duplicateResource(name);
     const sourceMeta = this.resources.get(source)?.colorTarget;
     if (sourceMeta === undefined) {
-      return err(
-        new RenderGraphError({
-          code: 'alias-source-missing',
-          expected: `alias '${name}' source '${source}' must be a registered color target`,
-          hint: `call addColorTarget('${source}', ...) before retrying alias '${name}'`,
-          detail: { aliasKey: name, sourceKey: source } satisfies AliasSourceDetail,
-        }),
-      );
+      return RenderGraphError.failure({
+        code: 'alias-source-missing',
+        expected: `alias '${name}' source '${source}' must be a registered color target`,
+        hint: `call addColorTarget('${source}', ...) before retrying alias '${name}'`,
+        detail: { aliasKey: name, sourceKey: source } satisfies AliasSourceDetail,
+      });
     }
     const entry: ResourceEntry = {
       key: name,
@@ -122,14 +119,12 @@ export class ResourceRegistry {
   }
 
   private duplicateResource(key: string): Result<ResourceEntry, RenderGraphError> {
-    return err(
-      new RenderGraphError({
-        code: 'duplicate-resource',
-        expected: `resource key '${key}' registered exactly once`,
-        hint: `remove the duplicate resource declaration for '${key}' or use a different key`,
-        detail: { resourceKey: key } satisfies DuplicateResourceDetail,
-      }),
-    );
+    return RenderGraphError.failure({
+      code: 'duplicate-resource',
+      expected: `resource key '${key}' registered exactly once`,
+      hint: `remove the duplicate resource declaration for '${key}' or use a different key`,
+      detail: { resourceKey: key } satisfies DuplicateResourceDetail,
+    });
   }
 
   private register(entry: ResourceEntry): Result<ResourceEntry, RenderGraphError> {

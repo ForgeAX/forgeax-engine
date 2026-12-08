@@ -1,10 +1,10 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x109ca7a77bd3d621
+// ABI_HASH: 0x715a2ef0f2885d66
 
 export const FORGEAX_NATIVE_ABI_VERSION = 2 as const;
-export const FORGEAX_NATIVE_ABI_HASH = 1197015938752566817n as const;
-export const FORGEAX_NATIVE_ABI_HASH_HEX = '0x109ca7a77bd3d621' as const;
+export const FORGEAX_NATIVE_ABI_HASH = 8167892486585867622n as const;
+export const FORGEAX_NATIVE_ABI_HASH_HEX = '0x715a2ef0f2885d66' as const;
 
 export const HANDLE_TAG = {
   Kernel: 1,
@@ -142,4 +142,6 @@ export const EVENT_FIELDS = [
   ['dy', 'f64'],
   ['button', 'str'],
   ['generation', 'u32'],
+  ['wheelLines', 'bool'],
+  ['magnification', 'f64'],
 ] as const;

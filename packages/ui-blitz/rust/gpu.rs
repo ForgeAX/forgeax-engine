@@ -486,6 +486,7 @@ pub struct DirectGpuPainter<'a> {
     emitted_ids: std::collections::HashSet<u32>,
     canvas_textures: Vec<u32>,
     backdrop_blur_rects: Vec<DirectGpuBackdropBlurRect>,
+    painted_rects: Vec<Rect>,
     layers: Vec<LayerKind>,
     clip_stack: Vec<Option<Rect>>,
     viewport_rect: Rect,
@@ -515,6 +516,7 @@ impl<'a> DirectGpuPainter<'a> {
             emitted_ids: std::collections::HashSet::new(),
             canvas_textures: Vec::new(),
             backdrop_blur_rects: Vec::new(),
+            painted_rects: Vec::new(),
             layers: Vec::new(),
             clip_stack: Vec::new(),
             viewport_rect: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
@@ -946,6 +948,39 @@ fn extract_axis_aligned_clip_rect(transform: Affine, clip: &impl Shape) -> Optio
 }
 
 #[cfg(feature = "gpu-wgpu")]
+fn paint_ref_is_visible(paint: &PaintRef<'_>) -> bool {
+    match paint {
+        PaintRef::Solid(color) => color.components[3] > 0.0,
+        _ => true,
+    }
+}
+
+#[cfg(feature = "gpu-wgpu")]
+fn transform_bbox(transform: Affine, bbox: Rect) -> Rect {
+    let corners = [
+        transform * vello_common::kurbo::Point::new(bbox.x0, bbox.y0),
+        transform * vello_common::kurbo::Point::new(bbox.x1, bbox.y0),
+        transform * vello_common::kurbo::Point::new(bbox.x0, bbox.y1),
+        transform * vello_common::kurbo::Point::new(bbox.x1, bbox.y1),
+    ];
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for pt in corners {
+        x0 = x0.min(pt.x);
+        y0 = y0.min(pt.y);
+        x1 = x1.max(pt.x);
+        y1 = y1.max(pt.y);
+    }
+    if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+        Rect::new(x0, y0, x1, y1)
+    } else {
+        Rect::ZERO
+    }
+}
+
+#[cfg(feature = "gpu-wgpu")]
 impl DirectGpuPainter<'_> {
     fn current_ancestor_clip(&self) -> Option<Rect> {
         let mut clip = self.viewport_rect;
@@ -954,6 +989,25 @@ impl DirectGpuPainter<'_> {
             clip = clip.intersect(rect);
         }
         Some(clip)
+    }
+
+    fn record_painted_bounds(&mut self, transform: Affine, local_bbox: Rect) {
+        if local_bbox.width() <= 0.0 && local_bbox.height() <= 0.0 {
+            return;
+        }
+        let screen = transform_bbox(transform, local_bbox);
+        let clip = self.current_ancestor_clip().unwrap_or(self.viewport_rect);
+        let visible = screen.intersect(clip);
+        if visible.width() > 0.5 && visible.height() > 0.5 {
+            self.painted_rects.push(visible);
+        }
+    }
+
+    fn has_overlapping_prior_ui(&self, region: Rect) -> bool {
+        self.painted_rects.iter().any(|prior| {
+            let inter = prior.intersect(region);
+            inter.width() > 0.5 && inter.height() > 0.5
+        })
     }
 
     fn try_decouple_backdrop_blur(
@@ -987,6 +1041,13 @@ impl DirectGpuPainter<'_> {
             // Completely outside viewport or ancestor clip: safely decoupled with zero draw work.
             return true;
         }
+        // Per CSS Filter Effects Level 2, `backdrop-filter` must sample the composite of both
+        // the underlying 3D surface and any earlier-painted DOM elements in the same backdrop root.
+        // Decoupling to the pre-UI 3D blur pass is only sound when no earlier UI primitives
+        // overlap this backdrop region; otherwise retain Vello's native in-scene backdrop filter.
+        if self.has_overlapping_prior_ui(visible) {
+            return false;
+        }
         let max_r = (0.5 * screen_rect.width().min(screen_rect.height())) as f32;
         let radii = [
             (local_radii[0] * scale).clamp(0.0, max_r),
@@ -1019,6 +1080,7 @@ impl PaintScene for DirectGpuPainter<'_> {
         self.layers.clear();
         self.clip_stack.clear();
         self.backdrop_blur_rects.clear();
+        self.painted_rects.clear();
     }
 
     fn push_layer(
@@ -1117,7 +1179,12 @@ impl PaintScene for DirectGpuPainter<'_> {
         if let Some(bt) = brush_transform {
             fp_affine(&mut self.fingerprint, bt);
         }
-        fp_rect(&mut self.fingerprint, shape.bounding_box());
+        let shape_bbox = shape.bounding_box();
+        fp_rect(&mut self.fingerprint, shape_bbox);
+        if paint_ref_is_visible(&p) && style.width > 0.0 {
+            let pad = 0.5 * style.width;
+            self.record_painted_bounds(transform, shape_bbox.inflate(pad, pad));
+        }
         let paint = self.paint_ref(p);
         self.scene.set_transform(transform);
         self.scene.set_stroke(style.clone());
@@ -1142,7 +1209,11 @@ impl PaintScene for DirectGpuPainter<'_> {
         if let Some(bt) = brush_transform {
             fp_affine(&mut self.fingerprint, bt);
         }
-        fp_rect(&mut self.fingerprint, shape.bounding_box());
+        let shape_bbox = shape.bounding_box();
+        fp_rect(&mut self.fingerprint, shape_bbox);
+        if paint_ref_is_visible(&p) {
+            self.record_painted_bounds(transform, shape_bbox);
+        }
         let paint = self.paint_ref(p);
         self.scene.set_transform(transform);
         self.scene.set_fill_rule(fill);
@@ -1176,9 +1247,22 @@ impl PaintScene for DirectGpuPainter<'_> {
         if let Some(gt) = glyph_transform {
             fp_affine(&mut self.fingerprint, gt);
         }
+        let mut gx0 = f64::INFINITY;
+        let mut gy0 = f64::INFINITY;
+        let mut gx1 = f64::NEG_INFINITY;
+        let mut gy1 = f64::NEG_INFINITY;
         for g in glyphs.clone() {
             fp_mix(&mut self.fingerprint, u64::from(g.id));
             fp_mix(&mut self.fingerprint, (u64::from(g.x.to_bits()) << 32) | u64::from(g.y.to_bits()));
+            let gx = f64::from(g.x);
+            let gy = f64::from(g.y);
+            gx0 = gx0.min(gx);
+            gy0 = gy0.min(gy - f64::from(font_size));
+            gx1 = gx1.max(gx + f64::from(font_size));
+            gy1 = gy1.max(gy + f64::from(font_size) * 0.35);
+        }
+        if brush_alpha > 0.0 && paint_ref_is_visible(&p) && gx0.is_finite() {
+            self.record_painted_bounds(transform, Rect::new(gx0, gy0, gx1, gy1));
         }
         let paint = self.paint_ref(p);
         self.scene.set_paint(paint);
@@ -1240,6 +1324,10 @@ impl PaintScene for DirectGpuPainter<'_> {
         }
         fp_mix(&mut self.fingerprint, radius.to_bits());
         fp_mix(&mut self.fingerprint, std_dev.to_bits());
+        if color.components[3] > 0.0 {
+            let pad = (std_dev * 3.0).max(0.0);
+            self.record_painted_bounds(transform, rect.inflate(pad, pad));
+        }
         self.scene.set_transform(transform);
         self.scene.set_paint(PaintType::Solid(color));
         self.scene.reset_paint_transform();
@@ -1516,5 +1604,37 @@ mod tests {
             "rotated backdrop-filter must retain Vello backdrop fallback"
         );
         assert!(exotic_images.backdrop_blur_rects.is_empty());
+
+        // Overlapping DOM panel with backdrop-filter must retain Vello's native backdrop path so
+        // earlier-painted DOM siblings underneath are properly blurred per CSS Filter Effects L2.
+        let layered_html = r#"<style>
+            body { margin: 0; overflow: hidden; }
+            .underlay {
+                position: absolute;
+                inset: 0;
+                background: #cf0032;
+            }
+            .overlay {
+                position: absolute;
+                inset: 0;
+                background: rgba(16, 16, 20, 0.35);
+                backdrop-filter: blur(12px);
+            }
+        </style><div class="underlay"></div><div class="overlay"></div>"#;
+        let mut layered_doc = UiDocument::new(layered_html, 320, 120, 1.0, vec![]).unwrap();
+        let mut layered_scene = Scene::new(320, 120);
+        let mut layered_prep = Preparation::new(4096).unwrap();
+        let layered_images = layered_doc
+            .paint_vello_gpu(&mut layered_scene, &mut layered_prep.resources, true)
+            .unwrap()
+            .expect("layered paint should produce DirectGpuImages");
+        assert!(
+            layered_scene.has_backdrop_filter(),
+            "backdrop-filter overlapping earlier UI elements must stay on Vello's native backdrop path"
+        );
+        assert!(
+            layered_images.backdrop_blur_rects.is_empty(),
+            "overlapping DOM backdrop-filter must not be decoupled to 3D-only blur pass"
+        );
     }
 }

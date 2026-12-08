@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x109ca7a77bd3d621
+// ABI_HASH: 0x715a2ef0f2885d66
 
 export interface ForgeaxNativeCAbiHost {
   readonly abiVersion: number;
@@ -182,6 +182,7 @@ export interface ForgeaxNativeCAbiHost {
   ) => bigint;
   readonly uiDispose?: (doc: bigint) => void;
   readonly uiAddFont?: (doc: bigint, fontBytes: Uint8Array, familyName: string) => void;
+  readonly uiResourceResponse?: (doc: bigint, id: number, bytes: Uint8Array) => void;
   readonly uiApplyMutations?: (doc: bigint, mutationBytes: Uint8Array) => number;
   readonly uiQueryJson?: (doc: bigint, op: string, argsJson: string) => string;
   readonly uiPaintRgba?: (doc: bigint) => Uint8Array;
@@ -208,6 +209,13 @@ export interface ForgeaxNativeCAbiHost {
   readonly codecDecodeDracoSync: (bytes: Uint8Array, configJson: string) => Uint8Array;
   readonly videoOpen?: (path: string, looping: boolean) => bigint;
   readonly videoPoll?: (video: bigint, timeMs: number) => Uint8Array;
+  readonly videoPollIntoTexture?: (
+    video: bigint,
+    timeMs: number,
+    kernel: bigint,
+    texId: number,
+    revision: number,
+  ) => Uint8Array;
   readonly videoClose?: (video: bigint) => void;
   readonly ioMountAssetRoot?: (path: string) => void;
   readonly ioMountDataRoot?: (path: string) => void;

@@ -125,13 +125,14 @@ enum ThreadCmd {
         id: u32,
         reply: mpsc::Sender<Result<(), NativeKernelError>>,
     },
-    RegisterShaderProgram {
+    InstallShaderProgram {
+        id: u32,
         desc: NativeShaderProgramDesc,
-        reply: mpsc::Sender<Result<u32, NativeKernelError>>,
+        module: wgpu::ShaderModule,
+        fragment_module: Option<wgpu::ShaderModule>,
     },
     DestroyShaderProgram {
         id: u32,
-        reply: mpsc::Sender<Result<(), NativeKernelError>>,
     },
     CreateMaterial {
         id: u32,
@@ -252,6 +253,7 @@ struct ResourceHandlePools {
     meshes: Mutex<HandlePool>,
     textures: Mutex<HandlePool>,
     buffers: Mutex<HandlePool>,
+    shaders: Mutex<HandlePool>,
     materials: Mutex<HandlePool>,
 }
 
@@ -281,6 +283,9 @@ impl ResourceHandlePools {
             g.reset();
         }
         if let Ok(mut g) = self.buffers.lock() {
+            g.reset();
+        }
+        if let Ok(mut g) = self.shaders.lock() {
             g.reset();
         }
         if let Ok(mut g) = self.materials.lock() {
@@ -480,6 +485,7 @@ pub struct DedicatedNativeRenderThread {
     in_flight_gate: Arc<(Mutex<usize>, Condvar)>,
     telemetry: Arc<SharedTelemetry>,
     handles: Arc<ResourceHandlePools>,
+    shader_compiler: Arc<crate::executor::SharedShaderCompiler>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -515,6 +521,7 @@ impl DedicatedNativeRenderThread {
             executor.ray_query_caps(),
         );
         let handles = ResourceHandlePools::new();
+        let shader_compiler = executor.shader_compiler();
         let mut primary = RenderContext {
             core: RenderKernelCore::new(),
             executor,
@@ -895,27 +902,35 @@ impl DedicatedNativeRenderThread {
                                 .map(|_| executor.destroy_sampler(id));
                             let _ = reply.send(res);
                         }
-                        ThreadCmd::RegisterShaderProgram { desc, reply } => {
+                        ThreadCmd::InstallShaderProgram {
+                            id,
+                            desc,
+                            module,
+                            fragment_module,
+                        } => {
                             let res = core
-                                .register_shader(desc.layout_family_id)
+                                .register_shader_with_id(id, desc.layout_family_id)
                                 .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))
-                                .and_then(|id| {
-                                    match executor.register_shader_program(id, desc) {
-                                        Ok(()) => Ok(id),
-                                        Err(err) => {
-                                            let _ = core.destroy_shader(id);
-                                            Err(err)
-                                        }
-                                    }
+                                .map(|()| {
+                                    executor.install_compiled_shader_program(
+                                        id,
+                                        desc,
+                                        module,
+                                        fragment_module,
+                                    );
                                 });
-                            let _ = reply.send(res);
+                            if let Err(err) = res {
+                                ResourceHandlePools::release(&handles.shaders, id);
+                                if let Ok(mut slot) = tel.last_async_error.lock() {
+                                    *slot = Some(err.to_string());
+                                }
+                            }
                         }
-                        ThreadCmd::DestroyShaderProgram { id, reply } => {
-                            let res = core
-                                .destroy_shader(id)
-                                .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))
-                                .map(|_| executor.destroy_shader_program(id));
-                            let _ = reply.send(res);
+                        ThreadCmd::DestroyShaderProgram { id } => {
+                            if core.destroy_shader_reserved(id).is_ok() {
+                                executor.destroy_shader_program(id);
+                            }
+                            ResourceHandlePools::release(&handles.shaders, id);
                         }
                         ThreadCmd::CreateMaterial {
                             id,
@@ -1465,6 +1480,7 @@ impl DedicatedNativeRenderThread {
             in_flight_gate,
             telemetry,
             handles,
+            shader_compiler,
             join: Some(join),
         }
     }
@@ -1503,6 +1519,7 @@ impl DedicatedNativeRenderThread {
             in_flight_gate: gate,
             telemetry,
             handles,
+            shader_compiler: Arc::clone(&self.shader_compiler),
             join: None,
         })
     }
@@ -1826,11 +1843,45 @@ impl DedicatedNativeRenderThread {
         &self,
         desc: NativeShaderProgramDesc,
     ) -> Result<u32, NativeKernelError> {
-        self.call(|reply| ThreadCmd::RegisterShaderProgram { desc, reply })
+        let id = ResourceHandlePools::alloc(&self.handles.shaders)?;
+        let raw_label = desc
+            .label
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("kernel.shader.{id}"));
+        WgpuKernelExecutor::harvest_wgsl_if_enabled(&raw_label, &desc);
+        let module_label = crate::shader_label::sanitize_shader_module_label(&raw_label);
+        let (module, fragment_module) = match self.shader_compiler.compile_shader_modules(
+            &raw_label,
+            module_label.as_ref(),
+            &desc,
+            true,
+        ) {
+            Ok(compiled) => compiled,
+            Err(err) => {
+                ResourceHandlePools::release(&self.handles.shaders, id);
+                return Err(err);
+            }
+        };
+        if self
+            .send(ThreadCmd::InstallShaderProgram {
+                id,
+                desc,
+                module,
+                fragment_module,
+            })
+            .is_err()
+        {
+            ResourceHandlePools::release(&self.handles.shaders, id);
+            return Err(NativeKernelError::ChannelClosed);
+        }
+        Ok(id)
     }
 
     pub fn destroy_shader_program(&self, id: u32) -> Result<(), NativeKernelError> {
-        self.call(|reply| ThreadCmd::DestroyShaderProgram { id, reply })
+        self.send(ThreadCmd::DestroyShaderProgram { id })
+            .map_err(|_| NativeKernelError::ChannelClosed)
     }
 
     pub fn create_material(
@@ -2372,5 +2423,51 @@ mod opt7_tests {
             !stats.backend_name.is_empty(),
             "render thread must still respond to stats after shader rejection"
         );
+    }
+
+    #[test]
+    fn off_thread_shader_register_and_destroy_reuse_handles_cleanly() {
+        let rt = DedicatedNativeRenderThread::spawn_headless(2)
+            .expect("spawn headless render thread");
+        let wgsl = r#"
+@vertex fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(0.0f, 0.0f, 0.0f, 1.0f);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+  return vec4<f32>(0.25f, 0.5f, 0.75f, 1.0f);
+}
+"#;
+        let mk_desc = |label: &str| NativeShaderProgramDesc {
+            code: wgsl.to_string(),
+            vertex_entry_point: Some("vs_main".to_string()),
+            fragment_entry_point: Some("fs_main".to_string()),
+            compute_entry_point: None,
+            layout_family_id: 0,
+            color_formats: vec!["rgba8unorm".to_string()],
+            sample_count: 1,
+            label: Some(label.to_string()),
+            ..Default::default()
+        };
+
+        let mut ids = Vec::new();
+        for i in 0..8 {
+            let id = rt
+                .register_shader_program(mk_desc(&format!("off-thread-{i}")))
+                .expect("off-thread shader compile must succeed");
+            ids.push(id);
+        }
+        for &id in &ids {
+            rt.destroy_shader_program(id)
+                .expect("fire-and-forget shader destroy must enqueue cleanly");
+        }
+        rt.flush()
+            .expect("render thread flush after off-thread shader install/destroy must succeed");
+
+        let reused_id = rt
+            .register_shader_program(mk_desc("off-thread-reused"))
+            .expect("shader slot reuse after destroy must succeed");
+        assert_ne!(reused_id, 0);
+        rt.destroy_shader_program(reused_id).unwrap();
+        rt.flush().unwrap();
     }
 }

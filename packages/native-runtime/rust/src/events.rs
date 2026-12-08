@@ -33,6 +33,8 @@ pub struct JsWindowEvent {
     pub dy: Option<f64>,
     pub button: Option<String>,
     pub generation: Option<u32>,
+    pub wheel_lines: Option<bool>,
+    pub magnification: Option<f64>,
 }
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
@@ -109,6 +111,8 @@ pub fn encode_window_events(events: &[JsWindowEvent]) -> Vec<u8> {
         fields.f64(EVENT_FIELD_DY, event.dy);
         fields.str(EVENT_FIELD_BUTTON, event.button.as_deref());
         fields.u32(EVENT_FIELD_GENERATION, event.generation);
+        fields.bool(EVENT_FIELD_WHEEL_LINES, event.wheel_lines);
+        fields.f64(EVENT_FIELD_MAGNIFICATION, event.magnification);
         fields.finish();
     }
     out

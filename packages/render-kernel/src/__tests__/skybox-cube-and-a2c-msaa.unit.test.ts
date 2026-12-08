@@ -60,7 +60,7 @@ describe('3D cubemap background skybox & non-MSAA alphaToCoverage gating', () =>
     expect(out[28]).toBe(1);
     expect(out[29]).toBe(0);
 
-    // Explicit rotation + PMREM blur (mipCount=6 -> maxSpecMip=4; blur=0.5 -> 0.5*(1.7-0.35)*4 = 2.7)
+    // Explicit rotation + PMREM blur (mipCount=6 -> maxSpecMip=4; UE curve 0.5*(1.7-0.7*0.5)*4 = 2.7)
     packBackgroundCubeUniform(out, invVp, {
       backgroundRotationRows: [0, 0, -1, 0, 1, 0, 1, 0, 0],
       backgroundIntensity: 1.5,

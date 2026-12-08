@@ -274,11 +274,48 @@ function getReflectorBase(node: unknown): DirectReflectorBaseLike | undefined {
   return undefined;
 }
 
+interface SurfaceRootFields {
+  readonly colorNode?: unknown;
+  readonly opacityNode?: unknown;
+  readonly alphaTestNode?: unknown;
+  readonly maskNode?: unknown;
+  readonly normalNode?: unknown;
+  readonly roughnessNode?: unknown;
+  readonly metalnessNode?: unknown;
+  readonly emissiveNode?: unknown;
+  readonly aoNode?: unknown;
+  readonly clearcoatNode?: unknown;
+  readonly clearcoatRoughnessNode?: unknown;
+  readonly lightsNode?: unknown;
+  readonly positionNode?: unknown;
+  readonly castShadowNode?: unknown;
+  readonly mrtNode?: unknown;
+  readonly fragmentNode?: unknown;
+  readonly outputNode?: unknown;
+}
+
 export function hasAuthoredSurfaceNodes(material: Material): boolean {
-  const rec = material as unknown as Record<string, unknown>;
-  for (let i = 0; i < DIRECT_SURFACE_ROOTS.length; i++) {
-    const val = rec[DIRECT_SURFACE_ROOTS[i] as string];
-    if (val !== null && val !== undefined) return true;
+  const m = material as unknown as SurfaceRootFields;
+  if (
+    m.colorNode != null ||
+    m.opacityNode != null ||
+    m.alphaTestNode != null ||
+    m.maskNode != null ||
+    m.normalNode != null ||
+    m.roughnessNode != null ||
+    m.metalnessNode != null ||
+    m.emissiveNode != null ||
+    m.aoNode != null ||
+    m.clearcoatNode != null ||
+    m.clearcoatRoughnessNode != null ||
+    m.lightsNode != null ||
+    m.positionNode != null ||
+    m.castShadowNode != null ||
+    m.mrtNode != null ||
+    m.fragmentNode != null ||
+    m.outputNode != null
+  ) {
+    return true;
   }
   const hooks = detectCustomMaterialHooks(material);
   return hooks.hasCustomSpecular || hooks.hasCustomVariants || hooks.hasCustomLightingModel;
@@ -288,11 +325,26 @@ export function surfaceRootsMatchSnapshot(
   material: Material,
   snapshot: readonly unknown[],
 ): boolean {
-  const rec = material as unknown as Record<string, unknown>;
-  for (let i = 0; i < DIRECT_SURFACE_ROOTS.length; i++) {
-    if (rec[DIRECT_SURFACE_ROOTS[i] as string] !== snapshot[i]) return false;
-  }
-  return true;
+  const m = material as unknown as SurfaceRootFields;
+  return (
+    m.colorNode === snapshot[0] &&
+    m.opacityNode === snapshot[1] &&
+    m.alphaTestNode === snapshot[2] &&
+    m.maskNode === snapshot[3] &&
+    m.normalNode === snapshot[4] &&
+    m.roughnessNode === snapshot[5] &&
+    m.metalnessNode === snapshot[6] &&
+    m.emissiveNode === snapshot[7] &&
+    m.aoNode === snapshot[8] &&
+    m.clearcoatNode === snapshot[9] &&
+    m.clearcoatRoughnessNode === snapshot[10] &&
+    m.lightsNode === snapshot[11] &&
+    m.positionNode === snapshot[12] &&
+    m.castShadowNode === snapshot[13] &&
+    m.mrtNode === snapshot[14] &&
+    m.fragmentNode === snapshot[15] &&
+    m.outputNode === snapshot[16]
+  );
 }
 
 function hashString(text: string): string {
@@ -1961,8 +2013,8 @@ function buildFragmentEvalFunction(
       if (mapped !== undefined) {
         callArgs.push(mapped);
       } else {
-        if (extraVaryings.length >= 8) {
-          throw new Error(`exceeded 8 custom vertex varyings (${pName})`);
+        if (extraVaryings.length >= 16) {
+          throw new Error(`exceeded 16 custom vertex varyings (${pName})`);
         }
         const needsFlat =
           interpRaw !== undefined ||
@@ -2210,6 +2262,7 @@ ${initNormal}${deformStmts}
 
 interface CompiledCustomLightingModel {
   readonly helperWgsl: string;
+  readonly fsDirectLightingPreLoopWgsl?: string | undefined;
   readonly fsDirectLightingDeltaWgsl?: string | undefined;
   readonly fsIndirectLightingWgsl?: string | undefined;
   readonly fsFinishLightingWgsl?: string | undefined;
@@ -2371,7 +2424,7 @@ function compileLightingModelStage(params: {
       const existing = params.mainExtraVaryings[i] as Kernel4BglCustomVarying;
       if (existing.name === name) return existing.type === type ? `in.${name}` : undefined;
     }
-    if (params.mainExtraVaryings.length >= 8) return undefined;
+    if (params.mainExtraVaryings.length >= 16) return undefined;
     const needsFlat =
       interpRaw !== undefined ||
       type === 'u32' ||
@@ -2947,6 +3000,92 @@ function resolveCustomLightingModelInstance(
   return { lm, lmName, physProto, hasCustomDirect, hasCustomIndirect, hasCustomFinish };
 }
 
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Hoists `dpdx` / `dpdy` / `fwidth` calls on the loop-invariant view-space normal out of
+ * `forgeax_tsl_lm_direct` (which runs inside `for (i < light_count)`), preserving WebGPU
+ * derivative uniformity and preventing FXC X3570/X3511 unroll failures on DX12 fallback.
+ */
+function hoistDirectLightingNormalDerivatives(
+  helperWgsl: string,
+  callExpr: string,
+  fnName: string,
+): {
+  readonly helperWgsl: string;
+  readonly callExpr: string;
+  readonly preLoopWgsl?: string | undefined;
+} {
+  const nViewExprs = new Set<string>(['_p_n_view']);
+  const fieldAssignRe = /\b(\w+\.\w+)\s*=\s*_p_n_view\s*;/g;
+  for (const m of helperWgsl.matchAll(fieldAssignRe)) {
+    const field = m[1];
+    if (field !== undefined) nViewExprs.add(field);
+  }
+  // Follow single-hop local or var<private> aliases such as `_fxlmd_normalView = _fxlmd_object.nodeUniform5;`.
+  const aliasSeeds = Array.from(nViewExprs);
+  for (let i = 0; i < aliasSeeds.length; i++) {
+    const seed = escapeRegExpLiteral(aliasSeeds[i] as string);
+    const aliasRe = new RegExp(
+      `(?:^|[;\\n])\\s*(?:(?:let|var)\\s+)?(\\w+)(?:\\s*:[^=]+)?\\s*=\\s*${seed}\\s*;`,
+      'g',
+    );
+    for (const m of helperWgsl.matchAll(aliasRe)) {
+      const alias = m[1];
+      if (alias !== undefined) nViewExprs.add(alias);
+    }
+  }
+  const alts = Array.from(nViewExprs)
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExpLiteral)
+    .join('|');
+  const dpdxRe = new RegExp(`\\bdpdx(?:Coarse|Fine)?\\s*\\(\\s*(?:${alts})\\s*\\)`, 'g');
+  const dpdyRe = new RegExp(`\\bdpdy(?:Coarse|Fine)?\\s*\\(\\s*(?:${alts})\\s*\\)`, 'g');
+  const fwidthRe = new RegExp(`\\bfwidth(?:Coarse|Fine)?\\s*\\(\\s*(?:${alts})\\s*\\)`, 'g');
+
+  let replaced = false;
+  let nextHelper = helperWgsl.replace(dpdxRe, () => {
+    replaced = true;
+    return '_p_dnx_view';
+  });
+  nextHelper = nextHelper.replace(dpdyRe, () => {
+    replaced = true;
+    return '_p_dny_view';
+  });
+  nextHelper = nextHelper.replace(fwidthRe, () => {
+    replaced = true;
+    return '(abs(_p_dnx_view) + abs(_p_dny_view))';
+  });
+  if (!replaced) {
+    return { helperWgsl, callExpr };
+  }
+
+  nextHelper = nextHelper.replace(
+    new RegExp(`fn ${escapeRegExpLiteral(fnName)}\\(([^)]*)\\)`),
+    (_m, existing: string) => {
+      const trimmed = existing.trim();
+      const extra = '_p_dnx_view: vec3<f32>, _p_dny_view: vec3<f32>';
+      return `fn ${fnName}(${trimmed.length > 0 ? `${trimmed}, ${extra}` : extra})`;
+    },
+  );
+  const nViewArg = 'normalize((u_view.view_mat * vec4<f32>(n, 0.0)).xyz)';
+  const rewrittenCall = callExpr
+    .replace(nViewArg, '_lm_n_view')
+    .replace(/\)$/, ', _lm_dnx_view, _lm_dny_view)');
+  const preLoopWgsl = [
+    `  let _lm_n_view = ${nViewArg};`,
+    '  let _lm_dnx_view = dpdx(_lm_n_view);',
+    '  let _lm_dny_view = dpdy(_lm_n_view);',
+  ].join('\n');
+  return {
+    helperWgsl: nextHelper,
+    callExpr: rewrittenCall,
+    preLoopWgsl,
+  };
+}
+
 function compileCustomLightingModel(
   params: CustomLightingCompileContext,
 ): CompiledCustomLightingModel | undefined {
@@ -2965,6 +3104,7 @@ function compileCustomLightingModel(
   let needsDerivTb = false;
   let needsViewDir = false;
   let hasDerivativeDiag = false;
+  let fsDirectLightingPreLoopWgsl: string | undefined;
   let fsDirectLightingDeltaWgsl: string | undefined;
   let fsIndirectLightingWgsl: string | undefined;
   let fsFinishLightingWgsl: string | undefined;
@@ -2986,8 +3126,14 @@ function compileCustomLightingModel(
   try {
     if (hasCustomDirect) {
       const compiledDir = compileCustomDirectLightingStage(lm, physProto, params, cursorVec4);
-      mergeStage(compiledDir);
-      fsDirectLightingDeltaWgsl = `      direct = direct + ${compiledDir.callExpr}.m0.rgb;`;
+      const hoisted = hoistDirectLightingNormalDerivatives(
+        compiledDir.helperWgsl,
+        compiledDir.callExpr,
+        'forgeax_tsl_lm_direct',
+      );
+      mergeStage({ ...compiledDir, helperWgsl: hoisted.helperWgsl, callExpr: hoisted.callExpr });
+      fsDirectLightingPreLoopWgsl = hoisted.preLoopWgsl;
+      fsDirectLightingDeltaWgsl = `      direct = direct + ${hoisted.callExpr}.m0.rgb;`;
     }
     if (hasCustomIndirect) {
       const compiledInd = compileCustomIndirectLightingStage(lm, physProto, params, cursorVec4);
@@ -3021,6 +3167,7 @@ function compileCustomLightingModel(
 
   return {
     helperWgsl: helperParts.join('\n'),
+    ...(fsDirectLightingPreLoopWgsl === undefined ? {} : { fsDirectLightingPreLoopWgsl }),
     ...(fsDirectLightingDeltaWgsl === undefined ? {} : { fsDirectLightingDeltaWgsl }),
     ...(fsIndirectLightingWgsl === undefined ? {} : { fsIndirectLightingWgsl }),
     ...(fsFinishLightingWgsl === undefined ? {} : { fsFinishLightingWgsl }),
@@ -3134,12 +3281,16 @@ function buildCustomSurfaceVsHooks(
 }
 
 function buildCustomLightingSurfaceHooks(customLighting: CompiledCustomLightingModel | undefined): {
+  readonly fsDirectLightingPreLoopWgsl?: string;
   readonly fsDirectLightingDeltaWgsl?: string;
   readonly fsIndirectLightingWgsl?: string;
   readonly fsFinishLightingWgsl?: string;
 } {
   if (customLighting === undefined) return {};
   return {
+    ...(customLighting.fsDirectLightingPreLoopWgsl === undefined
+      ? {}
+      : { fsDirectLightingPreLoopWgsl: customLighting.fsDirectLightingPreLoopWgsl }),
     ...(customLighting.fsDirectLightingDeltaWgsl === undefined
       ? {}
       : { fsDirectLightingDeltaWgsl: customLighting.fsDirectLightingDeltaWgsl }),
@@ -3303,6 +3454,7 @@ function finalizeDirectNodeSurfacePlan(params: {
     resMapped.textureUniformSources,
     bridgeMat,
     uniforms.extraVec4Count,
+    material,
   );
   const frame = new NodeFrame();
   frame.renderer = host.renderer as never;

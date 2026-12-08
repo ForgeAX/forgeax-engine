@@ -56,7 +56,18 @@ export class BuiltinResources {
       layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
       vertexBufferLayouts: layout,
       colorFormats: format === undefined ? [] : [format],
-      depthFormat: 'depth32float',
+      ...(format === undefined
+        ? {
+            depthStencil: {
+              format: 'depth32float',
+              depthWriteEnabled: true,
+              depthCompare: 'less',
+              depthBias: 0,
+              depthBiasSlopeScale: 0,
+              depthBiasClamp: 0,
+            },
+          }
+        : { depthFormat: 'depth32float' }),
       ...(topology === undefined ? {} : { primitiveTopology: topology }),
       label,
     });

@@ -243,8 +243,21 @@ impl RenderKernelCore {
         Ok(self.scene.shaders.insert(layout_family_id)?)
     }
 
+    pub fn register_shader_with_id(
+        &mut self,
+        id: u32,
+        layout_family_id: u32,
+    ) -> Result<(), KernelCoreError> {
+        Ok(self.scene.shaders.insert_at(id, layout_family_id)?)
+    }
+
     pub fn destroy_shader(&mut self, id: u32) -> Result<(), KernelCoreError> {
         self.scene.shaders.remove(id)?;
+        Ok(())
+    }
+
+    pub fn destroy_shader_reserved(&mut self, id: u32) -> Result<(), KernelCoreError> {
+        self.scene.shaders.remove_reserved(id)?;
         Ok(())
     }
 

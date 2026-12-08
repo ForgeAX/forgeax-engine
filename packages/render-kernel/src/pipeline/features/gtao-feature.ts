@@ -1,7 +1,8 @@
-// Horizon-Based Ground-Truth Ambient Occlusion (GTAO, Jimenez 2016) KernelRenderFeature:
-//   Pass 1: Multi-slice cosine-weighted horizon integration from scene depth (+ optional G-Buffer normal)
-//   Pass 2: Depth-aware bilateral spatial filter + optional TemporalHistoryPool neighborhood-clamped accumulation
-//   Pass 3: Scene color modulation (in `createGtaoKernelFeature`)
+// Horizon-Based Ground-Truth Ambient Occlusion (GTAO, Jimenez 2016 / UE 5.8.1) KernelRenderFeature:
+//   Pass 1: Multi-slice cosine-weighted horizon integration with 4x4 spatial-temporal noise & smooth thickness attenuation
+//   Pass 2a: Horizontal 5-tap plane-aware bilateral spatial filter (rg16float AO + view_z)
+//   Pass 2b: Vertical 5-tap plane-aware bilateral spatial filter + optional TemporalHistoryPool neighborhood-clamped accumulation
+//   Pass 3: Plane-aware 2x2 bilateral upsample + UE 5.x MultiBounceAO scene color modulation (in `createGtaoKernelFeature`)
 // Single authority consumed by both `KernelStandardSceneRenderer` and Three.js Direct `GTAONode`.
 
 import type { KernelAssetApi } from '../../contract.js';
@@ -87,26 +88,75 @@ fn reconstruct_view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
   return vec3<f32>(xy, z_v);
 }
 
-fn reconstruct_view_normal(coord: vec2<i32>, dims: vec2<i32>, p0: vec3<f32>) -> vec3<f32> {
+fn reconstruct_view_normal(coord: vec2<i32>, dims: vec2<i32>, p0: vec3<f32>, d0: f32) -> vec3<f32> {
   let inv_dims = vec2<f32>(1.0) / max(vec2<f32>(dims), vec2<f32>(1.0));
+  let d_l = load_depth_px(coord + vec2<i32>(-1, 0), dims);
+  let d_r = load_depth_px(coord + vec2<i32>( 1, 0), dims);
+  let d_u = load_depth_px(coord + vec2<i32>(0, -1), dims);
+  let d_d = load_depth_px(coord + vec2<i32>(0,  1), dims);
+  let d_l2 = load_depth_px(coord + vec2<i32>(-2, 0), dims);
+  let d_r2 = load_depth_px(coord + vec2<i32>( 2, 0), dims);
+  let d_u2 = load_depth_px(coord + vec2<i32>(0, -2), dims);
+  let d_d2 = load_depth_px(coord + vec2<i32>(0,  2), dims);
+  // 2nd-order collinearity criterion in NDC depth (affine on any tilted plane):
+  // selects the continuous side cleanly across sloping ground and depth silhouettes.
+  let err_l = select(abs(2.0 * d_l - d_l2 - d0), 1e6, coord.x < 2);
+  let err_r = select(abs(2.0 * d_r - d_r2 - d0), 1e6, coord.x >= dims.x - 2);
+  let err_u = select(abs(2.0 * d_u - d_u2 - d0), 1e6, coord.y < 2);
+  let err_d = select(abs(2.0 * d_d - d_d2 - d0), 1e6, coord.y >= dims.y - 2);
   let uv_l = (vec2<f32>(coord + vec2<i32>(-1, 0)) + 0.5) * inv_dims;
   let uv_r = (vec2<f32>(coord + vec2<i32>( 1, 0)) + 0.5) * inv_dims;
   let uv_u = (vec2<f32>(coord + vec2<i32>(0, -1)) + 0.5) * inv_dims;
   let uv_d = (vec2<f32>(coord + vec2<i32>(0,  1)) + 0.5) * inv_dims;
-  let pl = reconstruct_view_pos(uv_l, load_depth_px(coord + vec2<i32>(-1, 0), dims));
-  let pr = reconstruct_view_pos(uv_r, load_depth_px(coord + vec2<i32>( 1, 0), dims));
-  let pu = reconstruct_view_pos(uv_u, load_depth_px(coord + vec2<i32>(0, -1), dims));
-  let pd = reconstruct_view_pos(uv_d, load_depth_px(coord + vec2<i32>(0,  1), dims));
-  let dx = select(p0 - pl, pr - p0, abs(pr.z - p0.z) < abs(pl.z - p0.z));
-  let dy = select(p0 - pu, pd - p0, abs(pd.z - p0.z) < abs(pu.z - p0.z));
+  let pl = reconstruct_view_pos(uv_l, d_l);
+  let pr = reconstruct_view_pos(uv_r, d_r);
+  let pu = reconstruct_view_pos(uv_u, d_u);
+  let pd = reconstruct_view_pos(uv_d, d_d);
+  let dx = select(p0 - pl, pr - p0, err_r < err_l);
+  let dy = select(p0 - pu, pd - p0, err_d < err_u);
   let n = cross(dy, dx);
   let len = length(n);
   return select(vec3<f32>(0.0, 0.0, 1.0), n / len, len > 1e-6);
 }
 
-fn ign(pixel: vec2<f32>, frame_idx: f32) -> f32 {
-  let p = pixel + vec2<f32>(frame_idx * 5.588238, frame_idx * 3.141593);
-  return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+// Jimenez 2016 / UE 5.8.1 4x4 complementary spatial direction & step offset pattern:
+// Every 4x4 tile visits all 16 rotation offsets uniformly so a 5-tap separable [0.5, 1, 1, 1, 0.5]
+// spatial filter cancels single-frame pattern variance cleanly even when temporalBlend == 0.
+fn gtao_spatial_direction(px: u32, py: u32) -> f32 {
+  return (1.0 / 16.0) * f32((((px + py) & 3u) << 2u) + (px & 3u));
+}
+
+fn gtao_spatial_offset(px: u32, py: u32) -> f32 {
+  return 0.25 * f32((py - px) & 3u);
+}
+
+fn gtao_temporal_rotation(frame_idx: u32) -> f32 {
+  let idx = frame_idx % 6u;
+  if (idx == 1u) { return 60.0 / 360.0; }
+  if (idx == 2u) { return 300.0 / 360.0; }
+  if (idx == 3u) { return 180.0 / 360.0; }
+  if (idx == 4u) { return 240.0 / 360.0; }
+  if (idx == 5u) { return 120.0 / 360.0; }
+  return 0.0;
+}
+
+fn gtao_temporal_offset(frame_idx: u32) -> f32 {
+  let idx = frame_idx & 3u;
+  if (idx == 1u) { return 0.5; }
+  if (idx == 2u) { return 0.25; }
+  if (idx == 3u) { return 0.75; }
+  return 0.0;
+}
+
+// Smooth UE 5.8.1 radial + thickness attenuation: preserves tight contact AO (abs(v.z) <= 0.50 * thickness),
+// fades C1-smoothly across curved geometry (no binary ring cliff), and strictly rejects foreground occluders
+// beyond thickness (zero background halo bleed).
+fn gtao_sample_weight(v: vec3<f32>, len: f32, radius: f32, thickness: f32) -> f32 {
+  let dist_ratio = min(len / radius, 1.0);
+  let radial_w = 1.0 - dist_ratio * dist_ratio;
+  let thick_ratio = min(abs(v.z) / thickness, 1.0);
+  let thick_w = 1.0 - smoothstep(0.50, 1.0, thick_ratio);
+  return radial_w * thick_w;
 }
 
 fn gtao_integrate_arc(h1: f32, h2: f32, n: f32) -> f32 {
@@ -118,6 +168,7 @@ fn gtao_integrate_arc(h1: f32, h2: f32, n: f32) -> f32 {
 }
 
 fn sample_horizon_cos(
+  max_c: f32,
   coord: vec2<i32>,
   sample_uv_raw: vec2<f32>,
   dims: vec2<i32>,
@@ -129,26 +180,28 @@ fn sample_horizon_cos(
   thickness: f32,
 ) -> f32 {
   if (any(sample_uv_raw < vec2<f32>(0.0)) || any(sample_uv_raw >= vec2<f32>(1.0))) {
-    return -1.0;
+    return max_c;
   }
   let sample_coord = clamp(vec2<i32>(sample_uv_raw * dims_f), vec2<i32>(0), dims - vec2<i32>(1));
   if (all(sample_coord == coord)) {
-    return -1.0;
+    return max_c;
   }
   let d = load_depth_px(sample_coord, dims);
   if (d >= 0.9999) {
-    return -1.0;
+    return max_c;
   }
   let uv_c = (vec2<f32>(sample_coord) + 0.5) * inv_dims;
   let v = reconstruct_view_pos(uv_c, d) - p0;
   let len = length(v);
-  if (len <= 1e-4 || abs(v.z) >= thickness) {
-    return -1.0;
+  if (len <= 1e-4) {
+    return max_c;
+  }
+  let w = gtao_sample_weight(v, len, radius, thickness);
+  if (w <= 1e-5) {
+    return max_c;
   }
   let h_cos = dot(v / len, view_dir);
-  let dist_ratio = min(len / radius, 1.0);
-  let falloff = 1.0 - dist_ratio * dist_ratio;
-  return mix(-1.0, h_cos, falloff);
+  return mix(max_c, max(max_c, h_cos), w);
 }
 
 @fragment
@@ -179,10 +232,10 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
   if (raw_screen_radius < 1.0) {
     return vec4<f32>(1.0, view_z, 0.0, 1.0);
   }
-  let screen_radius = min(raw_screen_radius, 48.0);
+  let screen_radius = min(raw_screen_radius, 128.0);
   let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(-p0), is_persp);
 
-  var normal_v = reconstruct_view_normal(coord, dims, p0);
+  var normal_v = reconstruct_view_normal(coord, dims, p0, depth0);
   if (u_gtao.flags.x > 0.5) {
     let n_dims = vec2<i32>(textureDimensions(gtao_normal, 0));
     let n_coord = clamp(vec2<i32>(in.uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
@@ -210,39 +263,68 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
     normal_v = -normal_v;
   }
 
-  let noise_rot = ign(in.pos.xy, u_gtao.params.w);
-  let noise_step = ign(in.pos.xy + vec2<f32>(17.0, 31.0), u_gtao.params.w);
+  let px = u32(max(in.pos.x, 0.0));
+  let py = u32(max(in.pos.y, 0.0));
+  let frame_idx = u32(max(u_gtao.params.w, 0.0) + 0.5);
+  let noise_rot = fract(gtao_spatial_direction(px, py) + gtao_temporal_rotation(frame_idx));
+  let noise_step = fract(gtao_spatial_offset(px, py) + gtao_temporal_offset(frame_idx));
   let slice_count = clamp(u32(u_gtao.flags.y + 0.5), 2u, 4u);
   let steps = clamp(u32(u_gtao.flags.z + 0.5), 2u, 6u);
+  let inv_slice_count = 1.0 / f32(slice_count);
+  let inv_steps = 1.0 / f32(steps);
   let pi = 3.14159265;
   let half_pi = 1.57079633;
 
   var visibility = 0.0;
   for (var s = 0u; s < slice_count; s = s + 1u) {
-    let phi = (f32(s) + noise_rot) * (pi / f32(slice_count));
+    let phi = (f32(s) + noise_rot) * (pi * inv_slice_count);
     let omega = vec2<f32>(cos(phi), sin(phi));
     let dir_v = vec3<f32>(omega.x, -omega.y, 0.0);
-    let ortho_dir = dir_v - dot(dir_v, view_dir) * view_dir;
+    let ortho_raw = dir_v - dot(dir_v, view_dir) * view_dir;
+    let ortho_len2 = dot(ortho_raw, ortho_raw);
+    let ortho_dir = select(vec3<f32>(1.0, 0.0, 0.0), ortho_raw * inverseSqrt(ortho_len2), ortho_len2 > 1e-8);
     let axis_v = normalize(cross(ortho_dir, view_dir));
     let proj_n = normal_v - axis_v * dot(normal_v, axis_v);
     let proj_n_len = max(length(proj_n), 1e-5);
-    let cos_n = clamp(dot(proj_n, view_dir) / proj_n_len, -1.0, 1.0);
-    let sign_n = select(-1.0, 1.0, dot(ortho_dir, proj_n) >= 0.0);
+    let proj_n_unit = proj_n / proj_n_len;
+    let cos_n = clamp(dot(proj_n_unit, view_dir), -1.0, 1.0);
+    let sin_n_slice = clamp(dot(ortho_dir, proj_n_unit), -1.0, 1.0);
+    let sign_n = select(-1.0, 1.0, sin_n_slice >= 0.0);
     let n_angle = sign_n * acos(cos_n);
 
-    var max_c1 = -1.0;
-    var max_c2 = -1.0;
+    // Jimenez 2016 / UE 5.8.1 GTAOCommon.ush:
+    // initialize horizon cosines to the slice tangent plane, march gap-free stratified quadratic steps
+    // with per-slice phase offset, and attenuate distant/detached samples smoothly.
+    var max_c1 = -sin_n_slice;
+    var max_c2 = sin_n_slice;
+    let slice_step_jitter = fract(noise_step + f32(s) * inv_slice_count);
     for (var st = 1u; st <= steps; st = st + 1u) {
-      let frac = (f32(st) - 0.5 + 0.4 * noise_step) / f32(steps);
+      let frac = (f32(st) - 1.0 + slice_step_jitter + 0.125) * inv_steps;
       let step_px = 1.0 + (screen_radius - 1.0) * (frac * frac);
       let step_uv = omega * step_px * inv_dims;
-      max_c1 = max(
+      max_c1 = sample_horizon_cos(
         max_c1,
-        sample_horizon_cos(coord, uv0 + step_uv, dims, dims_f, inv_dims, p0, view_dir, radius, thickness),
+        coord,
+        uv0 + step_uv,
+        dims,
+        dims_f,
+        inv_dims,
+        p0,
+        view_dir,
+        radius,
+        thickness,
       );
-      max_c2 = max(
+      max_c2 = sample_horizon_cos(
         max_c2,
-        sample_horizon_cos(coord, uv0 - step_uv, dims, dims_f, inv_dims, p0, view_dir, radius, thickness),
+        coord,
+        uv0 - step_uv,
+        dims,
+        dims_f,
+        inv_dims,
+        p0,
+        view_dir,
+        radius,
+        thickness,
       );
     }
 
@@ -263,82 +345,239 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
 `;
 }
 
-const GTAO_DENOISE_WGSL = /* wgsl */ `
-${GTAO_FULLSCREEN_VS}
-struct GtaoDenoiseUniforms {
-  // x: temporalBlend (0 when history invalid), y: depthSensitivity, z: 0, w: 0
-  params: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> u_denoise: GtaoDenoiseUniforms;
-@group(0) @binding(1) var gtao_raw: texture_2d<f32>;
-@group(0) @binding(2) var gtao_history: texture_2d<f32>;
-
-@fragment
-fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
-  let dims = vec2<i32>(textureDimensions(gtao_raw, 0));
-  let center = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
-  let c_sample = textureLoad(gtao_raw, center, 0);
-  let c_ao = c_sample.x;
-  let c_z = max(c_sample.y, 0.01);
-  if (c_z > 5000.0) {
-    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
-  }
-
-  var sum = c_ao;
-  var wsum = 1.0;
-  var min_ao = c_ao;
-  var max_ao = c_ao;
-  let z_inv = u_denoise.params.y / c_z;
-
-  for (var dy = -1; dy <= 1; dy = dy + 1) {
-    for (var dx = -1; dx <= 1; dx = dx + 1) {
-      if (dx == 0 && dy == 0) { continue; }
-      let p = clamp(center + vec2<i32>(dx, dy), vec2<i32>(0), dims - vec2<i32>(1));
-      let s = textureLoad(gtao_raw, p, 0);
-      let dz = abs(s.y - c_z) * z_inv;
-      let spatial_w = select(0.5, 0.75, dx == 0 || dy == 0);
-      let w = spatial_w * exp(-dz * dz * 8.0);
-      sum = sum + s.x * w;
-      wsum = wsum + w;
-      min_ao = min(min_ao, s.x);
-      max_ao = max(max_ao, s.x);
-    }
-  }
-
-  var filtered = sum / max(wsum, 1e-4);
-  let blend = clamp(u_denoise.params.x, 0.0, 0.95);
+/**
+ * Builds the UE 5.8.1 / Jimenez 2016 separable 5-tap plane-aware bilateral spatial filter shader.
+ * - `horizontal`: filters `gtao_raw` (`rg16float`) along X and preserves `view_z` in `.y` for the vertical pass.
+ * - `vertical`: filters the horizontal intermediate along Y and applies optional edge-clamped temporal blend.
+ */
+export function buildGtaoDenoiseWgsl(axis: 'horizontal' | 'vertical'): string {
+  const isHorizontal = axis === 'horizontal';
+  const stepExpr = isHorizontal ? 'vec2<i32>(1, 0)' : 'vec2<i32>(0, 1)';
+  const bgReturn = isHorizontal
+    ? 'return vec4<f32>(1.0, 1e4, 0.0, 1.0);'
+    : 'return vec4<f32>(1.0, 1.0, 1.0, 1.0);';
+  const finalReturn = isHorizontal
+    ? 'return vec4<f32>(filtered, c_z, 0.0, 1.0);'
+    : `let blend = clamp(u_denoise.params.x, 0.0, 0.95);
   if (blend > 0.001) {
     let h_dims = vec2<i32>(textureDimensions(gtao_history, 0));
     let h_p = clamp(center, vec2<i32>(0), h_dims - vec2<i32>(1));
     let prev = clamp(textureLoad(gtao_history, h_p, 0).r, min_ao, max_ao);
     filtered = mix(filtered, prev, blend);
   }
-  return vec4<f32>(filtered, filtered, filtered, 1.0);
+  return vec4<f32>(filtered, filtered, filtered, 1.0);`;
+
+  const historyBindingDecl = isHorizontal
+    ? ''
+    : '@group(0) @binding(2) var gtao_history: texture_2d<f32>;';
+
+  return /* wgsl */ `
+${GTAO_FULLSCREEN_VS}
+struct GtaoDenoiseUniforms {
+  // x: temporalBlend (0 on horizontal pass or when history invalid), y: depthSensitivity, z: 0, w: 0
+  params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u_denoise: GtaoDenoiseUniforms;
+@group(0) @binding(1) var gtao_raw: texture_2d<f32>;
+${historyBindingDecl}
+
+@fragment
+fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
+  let dims = vec2<i32>(textureDimensions(gtao_raw, 0));
+  let max_coord = dims - vec2<i32>(1);
+  let center = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), max_coord);
+  let c_sample = textureLoad(gtao_raw, center, 0);
+  let c_ao = c_sample.x;
+  let c_z = max(c_sample.y, 0.01);
+  if (c_z > 5000.0) {
+    ${bgReturn}
+  }
+
+  let step_dir = ${stepExpr};
+  let s_m2 = textureLoad(gtao_raw, clamp(center - step_dir * 2, vec2<i32>(0), max_coord), 0);
+  let s_m1 = textureLoad(gtao_raw, clamp(center - step_dir, vec2<i32>(0), max_coord), 0);
+  let s_p1 = textureLoad(gtao_raw, clamp(center + step_dir, vec2<i32>(0), max_coord), 0);
+  let s_p2 = textureLoad(gtao_raw, clamp(center + step_dir * 2, vec2<i32>(0), max_coord), 0);
+
+  // Plane-aware 1D depth slope via min-diff (never bridges across silhouettes; preserves weight ~1.0
+  // on sloped grazing floors and smooth curved spheres).
+  let dz_l = c_z - s_m1.y;
+  let dz_r = s_p1.y - c_z;
+  let min_dz = select(dz_l, dz_r, abs(dz_r) < abs(dz_l));
+  let max_slope = c_z * 0.08;
+  let slope = select(0.0, min_dz, abs(min_dz) <= max_slope);
+
+  // Symmetric 5-tap kernel [0.5, 1.0, 1.0, 1.0, 0.5] has exact spectral zeros at f=1/4 and f=1/2,
+  // cancelling the 4x4 spatial direction/step pattern with zero phase shift.
+  var sum = c_ao;
+  var wsum = 1.0;
+  var min_ao = c_ao;
+  var max_ao = c_ao;
+  let z_inv = max(u_denoise.params.y, 1.0) / c_z;
+  let max_raw_dz = c_z * 0.25;
+
+  let taps = array<vec2<f32>, 4>(s_m2.xy, s_m1.xy, s_p1.xy, s_p2.xy);
+  let offsets = array<f32, 4>(-2.0, -1.0, 1.0, 2.0);
+  let spatial_ws = array<f32, 4>(0.5, 1.0, 1.0, 0.5);
+
+  for (var i = 0u; i < 4u; i = i + 1u) {
+    let s = taps[i];
+    if (s.y > 5000.0) { continue; }
+    let raw_dz = abs(s.y - c_z);
+    if (raw_dz > max_raw_dz) { continue; }
+    let expected_z = c_z + offsets[i] * slope;
+    let plane_dz = abs(s.y - expected_z) * z_inv;
+    let edge_w = exp(-plane_dz * plane_dz * 8.0);
+    let w = spatial_ws[i] * edge_w;
+    sum = sum + s.x * w;
+    wsum = wsum + w;
+    if (edge_w > 0.15) {
+      min_ao = min(min_ao, s.x);
+      max_ao = max(max_ao, s.x);
+    }
+  }
+
+  var filtered = sum / max(wsum, 1e-4);
+  ${finalReturn}
 }
 `;
+}
 
-const GTAO_APPLY_WGSL = /* wgsl */ `
+const GTAO_DENOISE_H_WGSL = buildGtaoDenoiseWgsl('horizontal');
+const GTAO_DENOISE_V_WGSL = buildGtaoDenoiseWgsl('vertical');
+
+export function buildGtaoApplyWgsl(msaaDepth: boolean): string {
+  const depthType = msaaDepth ? 'texture_depth_multisampled_2d' : 'texture_depth_2d';
+  const depthDims = msaaDepth
+    ? 'vec2<i32>(textureDimensions(scene_depth))'
+    : 'vec2<i32>(textureDimensions(scene_depth, 0))';
+  return /* wgsl */ `
 ${GTAO_FULLSCREEN_VS}
 struct GtaoApplyUniforms {
-  // x: strength [0..1]
+  inv_proj: mat4x4<f32>,
+  // x: strength [0..1], y: depthSensitivity, z: useMultiBounce (0|1), w: hasGbufDiffuse (0|1)
   params: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u_apply: GtaoApplyUniforms;
 @group(0) @binding(1) var scene_color: texture_2d<f32>;
 @group(0) @binding(2) var ao_tex: texture_2d<f32>;
+@group(0) @binding(3) var gtao_raw: texture_2d<f32>;
+@group(0) @binding(4) var scene_depth: ${depthType};
+@group(0) @binding(5) var gbuf_diffuse: texture_2d<f32>;
+
+// UE 5.x GTAOCommon.ush / Jimenez (2016) MultiBounceAO cubic fit:
+// exact boundary conservation ao=0 -> 0 and ao=1 -> 1, lifting crevices with colored albedo bounce.
+fn gtao_multi_bounce(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
+  let a = 2.0404 * albedo - vec3<f32>(0.3324);
+  let b = -4.7951 * albedo + vec3<f32>(0.6417);
+  let c = 2.7552 * albedo + vec3<f32>(0.6903);
+  let x = clamp(ao, 0.0, 1.0);
+  let mb = ((x * a + b) * x + c) * x;
+  return clamp(max(vec3<f32>(x), mb), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn apply_view_z(uv: vec2<f32>, depth: f32) -> f32 {
+  let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
+  let view_h = u_apply.inv_proj * ndc;
+  let vz = view_h.z / max(abs(view_h.w), 1e-6) * select(-1.0, 1.0, view_h.w >= 0.0);
+  return max(-vz, 0.01);
+}
 
 @fragment
 fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
   let c_dims = vec2<i32>(textureDimensions(scene_color, 0));
   let a_dims = vec2<i32>(textureDimensions(ao_tex, 0));
+  let d_dims = ${depthDims};
   let cp = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
-  let ap = clamp(vec2<i32>(in.uv * vec2<f32>(a_dims)), vec2<i32>(0), a_dims - vec2<i32>(1));
   let color = textureLoad(scene_color, cp, 0);
-  let ao = textureLoad(ao_tex, ap, 0).r;
-  let factor = mix(1.0, ao, clamp(u_apply.params.x, 0.0, 1.0));
+  let strength = clamp(u_apply.params.x, 0.0, 1.0);
+  if (strength <= 0.001) {
+    return color;
+  }
+  let dp = clamp(vec2<i32>(in.uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
+  let depth0 = textureLoad(scene_depth, dp, 0);
+  if (depth0 >= 0.9999) {
+    return color;
+  }
+
+  // Plane-aware 2x2 bilateral upsample from half-res AO to full-res color:
+  // reconstructs full-res min-diff depth slope (dz_dx, dz_dy) so sloped floors and curved
+  // spheres upsample smoothly without 2x2 stair-stepping while sharp silhouettes stay halo-free.
+  let a_max = a_dims - vec2<i32>(1);
+  let d_max = d_dims - vec2<i32>(1);
+  let d_dims_f = max(vec2<f32>(d_dims), vec2<f32>(1.0));
+  let a_dims_f = max(vec2<f32>(a_dims), vec2<f32>(1.0));
+  let inv_d_dims = vec2<f32>(1.0) / d_dims_f;
+  let dp_uv = (vec2<f32>(dp) + 0.5) * inv_d_dims;
+  let center_z = apply_view_z(dp_uv, depth0);
+
+  let dp_l = clamp(dp + vec2<i32>(-1, 0), vec2<i32>(0), d_max);
+  let dp_r = clamp(dp + vec2<i32>( 1, 0), vec2<i32>(0), d_max);
+  let dp_u = clamp(dp + vec2<i32>(0, -1), vec2<i32>(0), d_max);
+  let dp_d = clamp(dp + vec2<i32>(0,  1), vec2<i32>(0), d_max);
+  let z_l = apply_view_z((vec2<f32>(dp_l) + 0.5) * inv_d_dims, textureLoad(scene_depth, dp_l, 0));
+  let z_r = apply_view_z((vec2<f32>(dp_r) + 0.5) * inv_d_dims, textureLoad(scene_depth, dp_r, 0));
+  let z_u = apply_view_z((vec2<f32>(dp_u) + 0.5) * inv_d_dims, textureLoad(scene_depth, dp_u, 0));
+  let z_d = apply_view_z((vec2<f32>(dp_d) + 0.5) * inv_d_dims, textureLoad(scene_depth, dp_d, 0));
+  let dx_l = center_z - z_l;
+  let dx_r = z_r - center_z;
+  let dy_u = center_z - z_u;
+  let dy_d = z_d - center_z;
+  let max_slope = center_z * 0.08;
+  let min_dx = select(dx_l, dx_r, abs(dx_r) < abs(dx_l));
+  let min_dy = select(dy_u, dy_d, abs(dy_d) < abs(dy_u));
+  let slope_x = select(0.0, min_dx, abs(min_dx) <= max_slope);
+  let slope_y = select(0.0, min_dy, abs(min_dy) <= max_slope);
+
+  let hf = in.uv * a_dims_f - vec2<f32>(0.5);
+  let p00 = vec2<i32>(floor(hf));
+  let frac = clamp(hf - vec2<f32>(p00), vec2<f32>(0.0), vec2<f32>(1.0));
+  let z_inv = max(u_apply.params.y, 1.0) / center_z;
+  let max_raw_dz = center_z * 0.25;
+
+  var ao_sum = 0.0;
+  var w_sum = 0.0;
+  var best_dz = 1e9;
+  var best_ao = 1.0;
+  for (var dy = 0; dy <= 1; dy = dy + 1) {
+    let wy = select(1.0 - frac.y, frac.y, dy == 1);
+    for (var dx = 0; dx <= 1; dx = dx + 1) {
+      let wx = select(1.0 - frac.x, frac.x, dx == 1);
+      let q = clamp(p00 + vec2<i32>(dx, dy), vec2<i32>(0), a_max);
+      let s_ao = textureLoad(ao_tex, q, 0).r;
+      let s_z = max(textureLoad(gtao_raw, q, 0).y, 0.01);
+      let raw_dz = abs(s_z - center_z);
+      let q_uv = (vec2<f32>(q) + 0.5) / a_dims_f;
+      let delta_px = (q_uv - dp_uv) * d_dims_f;
+      let expected_z = center_z + delta_px.x * slope_x + delta_px.y * slope_y;
+      let dz = abs(s_z - expected_z) * z_inv;
+      if (dz < best_dz) {
+        best_dz = dz;
+        best_ao = s_ao;
+      }
+      let edge_w = select(exp(-dz * dz * 8.0), 0.0, raw_dz > max_raw_dz || s_z > 5000.0);
+      let w = wx * wy * edge_w;
+      ao_sum = ao_sum + s_ao * w;
+      w_sum = w_sum + w;
+    }
+  }
+  let ao = select(best_ao, ao_sum / w_sum, w_sum > 1e-5);
+  var ao_rgb = vec3<f32>(ao);
+  if (u_apply.params.z > 0.5) {
+    var albedo = max(color.rgb, vec3<f32>(0.0));
+    albedo = albedo / (albedo + vec3<f32>(1.0));
+    if (u_apply.params.w > 0.5) {
+      let g_dims = vec2<i32>(textureDimensions(gbuf_diffuse, 0));
+      let gp = clamp(vec2<i32>(in.uv * vec2<f32>(g_dims)), vec2<i32>(0), g_dims - vec2<i32>(1));
+      albedo = clamp(textureLoad(gbuf_diffuse, gp, 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    ao_rgb = gtao_multi_bounce(ao, albedo);
+  }
+  let factor = mix(vec3<f32>(1.0), ao_rgb, strength);
   return vec4<f32>(color.rgb * factor, color.a);
 }
 `;
+}
 
 /** Computes inverse of a column-major 4x4 projection matrix (standard perspective or ortho). */
 export function invertProjectionMat4(proj: Float32Array | undefined, out: Float32Array): void {
@@ -381,8 +620,10 @@ export function invertProjectionMat4(proj: Float32Array | undefined, out: Float3
 export interface GtaoGpuResources {
   readonly horizonShader: ShaderProgramId;
   readonly horizonMsaaShader: ShaderProgramId;
+  readonly denoiseHShader: ShaderProgramId;
   readonly denoiseShader: ShaderProgramId;
   readonly applyShader: ShaderProgramId;
+  readonly applyMsaaShader: ShaderProgramId;
   readonly outputFormat: GPUTextureFormat;
   readonly applyFormat: GPUTextureFormat;
   dispose(): void;
@@ -413,18 +654,28 @@ export function createGtaoGpuResources(
   });
   if (!horizonMsaaRes.ok) return horizonMsaaRes;
 
+  const denoiseHRes = assets.registerShaderProgram({
+    code: GTAO_DENOISE_H_WGSL,
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: 'fs_main',
+    layoutFamilyId: 0,
+    colorFormats: ['rg16float'],
+    label: 'kernel.gtao.denoise-h',
+  });
+  if (!denoiseHRes.ok) return denoiseHRes;
+
   const denoiseRes = assets.registerShaderProgram({
-    code: GTAO_DENOISE_WGSL,
+    code: GTAO_DENOISE_V_WGSL,
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
     colorFormats: [outputFormat],
-    label: 'kernel.gtao.denoise',
+    label: 'kernel.gtao.denoise-v',
   });
   if (!denoiseRes.ok) return denoiseRes;
 
   const applyRes = assets.registerShaderProgram({
-    code: GTAO_APPLY_WGSL,
+    code: buildGtaoApplyWgsl(false),
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
@@ -433,11 +684,23 @@ export function createGtaoGpuResources(
   });
   if (!applyRes.ok) return applyRes;
 
+  const applyMsaaRes = assets.registerShaderProgram({
+    code: buildGtaoApplyWgsl(true),
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: 'fs_main',
+    layoutFamilyId: 0,
+    colorFormats: [applyFormat],
+    label: 'kernel.gtao.apply.msaa',
+  });
+  if (!applyMsaaRes.ok) return applyMsaaRes;
+
   return ok({
     horizonShader: horizonRes.value,
     horizonMsaaShader: horizonMsaaRes.value,
+    denoiseHShader: denoiseHRes.value,
     denoiseShader: denoiseRes.value,
     applyShader: applyRes.value,
+    applyMsaaShader: applyMsaaRes.value,
     outputFormat,
     applyFormat,
     dispose() {
@@ -528,6 +791,8 @@ export interface InstallGtaoPassesOptions<TFrame> {
   readonly isMsaaDepth?: (frame: TFrame) => boolean;
   readonly historyPool?: TemporalHistoryPool | undefined;
   readonly historyKey?: string | undefined;
+  /** Optional callback receiving the half-res `rg16float` raw AO + view_z handle for bilateral upsampling. */
+  readonly onRawAo?: (handle: KernelGraphTextureHandle) => void;
 }
 
 function installGtaoTemporalDenoise<TFrame>(
@@ -538,6 +803,39 @@ function installGtaoTemporalDenoise<TFrame>(
 ): Result<void, KernelError> {
   const { prefix, destination, resources, config, getScreenSize, historyPool, historyKey } =
     options;
+  const scaleOpt = scale !== 1 ? { scale } : {};
+  const denoiseHRes = builder.createTexture(`${prefix}.denoise-h`, {
+    format: 'rg16float',
+    ...scaleOpt,
+  });
+  if (!denoiseHRes.ok) return denoiseHRes;
+  const tempAo = denoiseHRes.value;
+
+  const denoiseHUboF32 = new Float32Array(4);
+  const denoiseHUboBytes = new Uint8Array(denoiseHUboF32.buffer);
+  let denoiseHBg = 0;
+  const denoiseHPass = builder.addRasterPass(`${prefix}.denoise-h`, {
+    reads: [rawAo],
+    colorAttachments: [
+      { target: tempAo, loadOp: 'clear', storeOp: 'store', clearColor: [1, 10000, 0, 1] },
+    ],
+    prepare: (_frame, res) => {
+      denoiseHUboF32[0] = 0;
+      denoiseHUboF32[1] = config?.depthSensitivity ?? 12.0;
+      denoiseHUboF32[2] = 0;
+      denoiseHUboF32[3] = 0;
+      const uboSlice = res.writeUniform(denoiseHUboBytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, uboSlice.offset, uboSlice.length);
+      res.bindTexture(b, 1, rawAo);
+      denoiseHBg = b.finish();
+    },
+    encode: (pass) => {
+      pass.drawFullscreen(resources.denoiseHShader, denoiseHBg as BindingSetId);
+    },
+  });
+  if (!denoiseHPass.ok) return denoiseHPass;
+
   const denoiseUboF32 = new Float32Array(4);
   const denoiseUboBytes = new Uint8Array(denoiseUboF32.buffer);
 
@@ -573,7 +871,7 @@ function installGtaoTemporalDenoise<TFrame>(
 
     let denoiseBg = 0;
     const denoisePass = builder.addRasterPass(`${prefix}.denoise`, {
-      reads: [rawAo, historyReadHandle],
+      reads: [tempAo, historyReadHandle],
       colorAttachments: [
         { target: historyWriteHandle, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
       ],
@@ -586,7 +884,7 @@ function installGtaoTemporalDenoise<TFrame>(
         const uboSlice = res.writeUniform(denoiseUboBytes);
         const b = res.beginBindingSet();
         b.bindUniformSlice(0, uboSlice.offset, uboSlice.length);
-        res.bindTexture(b, 1, rawAo);
+        res.bindTexture(b, 1, tempAo);
         res.bindTexture(b, 2, historyReadHandle);
         denoiseBg = b.finish();
       },
@@ -604,7 +902,7 @@ function installGtaoTemporalDenoise<TFrame>(
 
   let denoiseBg = 0;
   return builder.addRasterPass(`${prefix}.denoise`, {
-    reads: [rawAo],
+    reads: [tempAo],
     colorAttachments: [
       { target: destination, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
     ],
@@ -616,8 +914,8 @@ function installGtaoTemporalDenoise<TFrame>(
       const uboSlice = res.writeUniform(denoiseUboBytes);
       const b = res.beginBindingSet();
       b.bindUniformSlice(0, uboSlice.offset, uboSlice.length);
-      res.bindTexture(b, 1, rawAo);
-      res.bindTexture(b, 2, rawAo);
+      res.bindTexture(b, 1, tempAo);
+      res.bindTexture(b, 2, tempAo);
       denoiseBg = b.finish();
     },
     encode: (pass) => {
@@ -655,6 +953,7 @@ export function installGtaoPasses<TFrame>(
   });
   if (!rawAoRes.ok) return rawAoRes;
   const rawAo = rawAoRes.value;
+  options.onRawAo?.(rawAo);
 
   const horizonUboF32 = new Float32Array(GTAO_HORIZON_UNIFORM_FLOATS);
   const horizonUboBytes = new Uint8Array(horizonUboF32.buffer);
@@ -693,7 +992,7 @@ export function installGtaoPasses<TFrame>(
         },
         horizonUboF32,
       );
-      if (options.historyPool !== undefined) frameCounter = (frameCounter + 1) & 3;
+      if (options.historyPool !== undefined) frameCounter = (frameCounter + 1) % 6;
 
       const uboSlice = res.writeUniform(horizonUboBytes);
       const b = res.beginBindingSet();
@@ -718,6 +1017,8 @@ export interface GtaoKernelFeatureOptions extends GtaoPassConfig {
   readonly stage?: KernelRenderFeatureStage | undefined;
   readonly hdrFormat?: GPUTextureFormat | undefined;
   readonly strength?: number | undefined;
+  /** Enable UE 5.x / Jimenez 2016 MultiBounceAO colored crevice lift (default: true). */
+  readonly multiBounce?: boolean | undefined;
   readonly historyPool?: TemporalHistoryPool | undefined;
   readonly enabled?: boolean | undefined;
 }
@@ -740,7 +1041,7 @@ export function createGtaoKernelFeature(
   if (!gpuRes.ok) return gpuRes;
   const resources = gpuRes.value;
   const prefix = options.name ?? 'kernel.gtao';
-  const applyUboF32 = new Float32Array(4);
+  const applyUboF32 = new Float32Array(20); // inv_proj(16) + params(4) = 80 bytes
   const applyUboBytes = new Uint8Array(applyUboF32.buffer);
 
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
@@ -757,6 +1058,7 @@ export function createGtaoKernelFeature(
       if (!aoOutRes.ok) return aoOutRes;
 
       const colorIn = targets.currentColor ?? targets.sceneColor;
+      let rawAoHandle: KernelGraphTextureHandle | undefined;
       const gtaoRes = installGtaoPasses<KernelStandardPipelineFrame>(builder, {
         prefix,
         depthView,
@@ -771,15 +1073,30 @@ export function createGtaoKernelFeature(
         isMsaaDepth: (frame) => frame.sampleCount === 4,
         historyPool: options.historyPool,
         historyKey: `${prefix}.history`,
+        onRawAo: (h) => {
+          rawAoHandle = h;
+        },
       });
       if (!gtaoRes.ok) return gtaoRes;
+      const rawAoForApply = rawAoHandle ?? aoOutRes.value;
 
       const colorOutRes = builder.createTexture(`${prefix}.lit`, { format: hdrFormat });
       if (!colorOutRes.ok) return colorOutRes;
 
+      const gbufDiffuse = targets.extras?.gbufDiffuse;
+      const diffuseForApply = gbufDiffuse ?? colorIn;
+      const applyReads: KernelGraphTextureRef[] = [
+        colorIn,
+        aoOutRes.value,
+        rawAoForApply,
+        depthView,
+      ];
+      if (gbufDiffuse !== undefined) applyReads.push(gbufDiffuse);
+      const useMultiBounce = options.multiBounce !== false;
+
       let applyBg = 0;
       const applyPass = builder.addRasterPass(`${prefix}.apply`, {
-        reads: [colorIn, aoOutRes.value],
+        reads: applyReads,
         colorAttachments: [
           {
             target: colorOutRes.value,
@@ -789,20 +1106,26 @@ export function createGtaoKernelFeature(
           },
         ],
         prepare: (frame, res) => {
-          applyUboF32[0] =
+          invertProjectionMat4(frame.camera.proj, applyUboF32);
+          applyUboF32[16] =
             frame.camera.skipAmbientOcclusion === true ? 0 : (options.strength ?? 1.0);
-          applyUboF32[1] = 0;
-          applyUboF32[2] = 0;
-          applyUboF32[3] = 0;
+          applyUboF32[17] = options.depthSensitivity ?? 12.0;
+          applyUboF32[18] = useMultiBounce ? 1 : 0;
+          applyUboF32[19] = gbufDiffuse !== undefined ? 1 : 0;
           const uboSlice = res.writeUniform(applyUboBytes);
           const b = res.beginBindingSet();
           b.bindUniformSlice(0, uboSlice.offset, uboSlice.length);
           res.bindTexture(b, 1, colorIn);
           res.bindTexture(b, 2, aoOutRes.value);
+          res.bindTexture(b, 3, rawAoForApply);
+          res.bindTexture(b, 4, depthView);
+          res.bindTexture(b, 5, diffuseForApply);
           applyBg = b.finish();
         },
-        encode: (pass) => {
-          pass.drawFullscreen(resources.applyShader, applyBg as BindingSetId);
+        encode: (pass, frame) => {
+          const shader =
+            frame.sampleCount === 4 ? resources.applyMsaaShader : resources.applyShader;
+          pass.drawFullscreen(shader, applyBg as BindingSetId);
         },
       });
       if (!applyPass.ok) return applyPass;

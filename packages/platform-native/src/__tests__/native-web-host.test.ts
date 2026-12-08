@@ -58,6 +58,7 @@ import {
   routeNativeBridgeEvent,
   sanitizeCssForBlitz,
 } from '../web-compat.js';
+import { createNativeWindowLoop } from '../web-host/create-native-web-host.js';
 
 describe('FastChunkedTextDecoder & Response text/json patch', () => {
   it('decodes multi-byte UTF-8 including surrogate pairs and >16KB chunked payloads', () => {
@@ -625,12 +626,18 @@ describe('Window shim, bridge routing, capture controller, and ordered exit', ()
 
   it('routes forgeax.input touch, forgeax.display safeArea, and forgeax.lifecycle memoryPressure', () => {
     const pointerSpy = vi.fn();
+    const resizeSpy = vi.fn();
     const safeAreaSpy = vi.fn();
     const trimSpy = vi.fn();
-    const win = new EventTarget();
+    const vv = new EventTarget();
+    const win = Object.assign(new EventTarget(), { visualViewport: vv });
     let resized = false;
+    let vvResized = false;
     win.addEventListener('resize', () => {
       resized = true;
+    });
+    vv.addEventListener('resize', () => {
+      vvResized = true;
     });
     const viewport = {
       pixelWidth: 1170,
@@ -640,7 +647,11 @@ describe('Window shim, bridge routing, capture controller, and ordered exit', ()
       pixelRatio: 3,
     };
     const ctx = {
-      blitzUi: { input: { pointer: pointerSpy } as never, setSafeAreaInsets: safeAreaSpy },
+      blitzUi: {
+        input: { pointer: pointerSpy } as never,
+        resize: resizeSpy,
+        setSafeAreaInsets: safeAreaSpy,
+      },
       kernel: { trimPoolTextures: trimSpy },
       window: win,
       viewport,
@@ -689,8 +700,10 @@ describe('Window shim, bridge routing, capture controller, and ordered exit', ()
       ctx,
     );
     expect(viewport.logicalWidth).toBe(844);
+    expect(resizeSpy).toHaveBeenCalledWith(1688, 780, 2);
     expect(safeAreaSpy).toHaveBeenCalledWith({ top: 0, right: 47, bottom: 21, left: 47 });
     expect(resized).toBe(true);
+    expect(vvResized).toBe(true);
 
     const g = globalThis as Record<string, unknown>;
     const prevLowMem = g.__forgeaxLowMemoryNotification;
@@ -1540,5 +1553,218 @@ describe('@forgeax/engine-platform-native/vite plugins', () => {
     await expect(read('https://app.local/maps/missing.png')).rejects.toThrow(
       'not in native-ui bundle',
     );
+  });
+
+  it('never clears active 3D swapchain via presentUiOnly on 400ms+ stutters and stamps last3dPresentMs post-drainRaf', () => {
+    let fakeNowMs = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNowMs);
+    try {
+      let keepaliveCb: (() => void) | undefined;
+      const clearedIntervals: unknown[] = [];
+      let presentedFrames = 0;
+      const presentUiOnly = vi.fn(() => true);
+      const pollWindowEvents = vi.fn(() => ok([]));
+      let render3dOnDrain = false;
+      let drainDurationMs = 0;
+
+      const loop = createNativeWindowLoop({
+        cfg: {
+          headless: false,
+          enableUi: true,
+          mobile: false,
+          requestedWidth: 1280,
+          requestedHeight: 720,
+        } as never,
+        options: {},
+        kernel: {
+          pollWindowEvents,
+          getWindowFacts: () =>
+            ok({ width: 1280, height: 720, scaleFactor: 1, fullscreen: false, visible: true }),
+        } as never,
+        blitzUi: {
+          resize: vi.fn(),
+          setSafeAreaInsets: vi.fn(),
+          input: {
+            focusedText: () => null,
+            key: vi.fn(),
+            pointer: vi.fn(),
+            wheel: vi.fn(),
+            text: vi.fn(),
+            focus: vi.fn(),
+          },
+        } as never,
+        overlay: {
+          get presentedFrames() {
+            return presentedFrames;
+          },
+          beginTick: vi.fn(),
+          tick: vi.fn(),
+          resize: vi.fn(),
+          presentUiOnly,
+        } as never,
+        winShim: {
+          window: new EventTarget() as never,
+          drainRaf: () => {
+            fakeNowMs += drainDurationMs;
+            if (render3dOnDrain) presentedFrames++;
+            return 1;
+          },
+        } as never,
+        docProxy: new EventTarget() as never,
+        viewport: {
+          pixelWidth: 1280,
+          pixelHeight: 720,
+          logicalWidth: 1280,
+          logicalHeight: 720,
+          pixelRatio: 1,
+        },
+        safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+        controls: {
+          pointerLock: null,
+          rootEl: null as never,
+          setMainCanvasSize: vi.fn(),
+          isFullscreenEnabled: () => false,
+          isFullscreen: () => false,
+          exitFullscreen: () => Promise.resolve(),
+          syncFullscreen: () => {},
+        },
+        bootCloseRequested: false,
+        setDocHidden: vi.fn(),
+        isDocHidden: () => false,
+        hostSetInterval: ((cb: () => void) => {
+          keepaliveCb = cb;
+          return 77 as unknown as ReturnType<typeof setInterval>;
+        }) as unknown as typeof globalThis.setInterval,
+        hostClearInterval: ((id: unknown) => {
+          clearedIntervals.push(id);
+        }) as unknown as typeof globalThis.clearInterval,
+      });
+
+      // 1. Before any 3D frame presents (`presentedFrames === 0`), boot/menu UI-only presents work.
+      loop.tickFrame(fakeNowMs);
+      expect(presentUiOnly).toHaveBeenCalledTimes(1);
+      fakeNowMs += 60;
+      keepaliveCb?.();
+      expect(presentUiOnly).toHaveBeenCalledTimes(2);
+
+      // 2. First 3D frame takes 400ms inside drainRaf -> last3dPresentMs MUST reflect post-drainRaf time.
+      presentUiOnly.mockClear();
+      pollWindowEvents.mockClear();
+      render3dOnDrain = true;
+      drainDurationMs = 400;
+      const frameStartMs = fakeNowMs;
+      loop.tickFrame(frameStartMs);
+      expect(presentedFrames).toBe(1);
+      expect(loop.last3dPresentMs).toBe(frameStartMs + 400);
+      expect(presentUiOnly).toHaveBeenCalledTimes(0);
+
+      // 3. Even if keepalive fires 450ms later AND subsequent ticks skip 3D for 1000ms+,
+      // active 3D gameplay MUST NEVER clear the swapchain to black via presentUiOnly (0 calls),
+      // while OS window events keep pumping cleanly.
+      render3dOnDrain = false;
+      drainDurationMs = 0;
+      fakeNowMs += 450;
+      keepaliveCb?.();
+      expect(pollWindowEvents).toHaveBeenCalled();
+      expect(presentUiOnly).toHaveBeenCalledTimes(0);
+
+      fakeNowMs += 600;
+      loop.tickFrame(fakeNowMs);
+      fakeNowMs += 500;
+      keepaliveCb?.();
+      expect(presentUiOnly).toHaveBeenCalledTimes(0);
+
+      // 4. Explicit `setUiOnlyMode(true)` allows intentional pure-UI screens after 3D,
+      // and automatically clears back to `false` as soon as a 3D frame resumes.
+      loop.setUiOnlyMode(true);
+      expect(loop.uiOnlyMode).toBe(true);
+      fakeNowMs += 60;
+      loop.tickFrame(fakeNowMs);
+      expect(presentUiOnly).toHaveBeenCalledTimes(1);
+
+      render3dOnDrain = true;
+      fakeNowMs += 16;
+      loop.tickFrame(fakeNowMs);
+      expect(loop.uiOnlyMode).toBe(false);
+      expect(presentUiOnly).toHaveBeenCalledTimes(1);
+
+      loop.stop();
+      expect(clearedIntervals).toEqual([77]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('delegates document.elementFromPoint and activeElement to Blitz UI, forwards dblclick, and evaluates responsive matchMedia', () => {
+    const fakeHit = { tagName: 'BUTTON', id: 'slot-1' } as unknown as Element;
+    const fakeFocused = { tagName: 'INPUT', id: 'chat-input' } as unknown as Element;
+    const elementFromPoint = vi.fn((x: number, y: number) =>
+      x === 12 && y === 34 ? fakeHit : null,
+    );
+    const blitzDoc = Object.assign(new EventTarget(), {
+      activeElement: fakeFocused,
+      createElement: () => ({}),
+      createElementNS: () => ({}),
+    });
+
+    const docProxy = createNativeDocumentProxy({
+      blitzUi: {
+        document: blitzDoc as unknown as Document,
+        loadResources: async () => {},
+        elementFromPoint,
+      },
+      origin: 'https://app.local/',
+      gpuCapsProbe: {},
+      getImageCtor: () => null,
+    });
+
+    expect(docProxy.elementFromPoint(12, 34)).toBe(fakeHit);
+    expect(docProxy.elementFromPoint(0, 0)).toBeNull();
+    expect(elementFromPoint).toHaveBeenCalledWith(12, 34);
+    expect(docProxy.activeElement).toBe(fakeFocused);
+    expect(DOM_WINDOW_FORWARDED_EVENTS.has('dblclick')).toBe(true);
+
+    const target: Record<string, unknown> = {};
+    const viewport = {
+      pixelWidth: 2400,
+      pixelHeight: 1080,
+      logicalWidth: 873,
+      logicalHeight: 393,
+      pixelRatio: 2.75,
+    };
+    const shim = createNativeWindowShim({
+      target,
+      spi: { platform: 'android', arch: 'arm64' },
+      documentProxy: docProxy,
+      blitzDocument: blitzDoc,
+      getComputedStyle: () => ({ getPropertyValue: () => '' }),
+      viewport,
+      initialUrl: 'https://app.local/index.html',
+      mobile: true,
+      localStorage: {},
+      fetchFn: () => Promise.resolve(new Response()),
+      createImageBitmapFn: () => Promise.resolve(null),
+      imageBitmapCtor: NativeImageBitmap,
+      imageCtor: class {},
+    });
+
+    const mm = shim.window.matchMedia as (q: string) => { matches: boolean };
+    expect(mm('(pointer: coarse)').matches).toBe(true);
+    expect(mm('(any-pointer: coarse)').matches).toBe(true);
+    expect(mm('(hover: none)').matches).toBe(true);
+    expect(mm('(pointer: fine)').matches).toBe(false);
+    expect(mm('(max-height: 460px)').matches).toBe(true);
+    expect(mm('(min-height: 500px)').matches).toBe(false);
+    expect(mm('(orientation: landscape)').matches).toBe(true);
+    expect(mm('(orientation: portrait)').matches).toBe(false);
+    expect(mm('screen and (min-width: 800px) and (max-height: 460px)').matches).toBe(true);
+    expect(mm('(prefers-reduced-motion: no-preference)').matches).toBe(true);
+
+    let dblReceived = false;
+    shim.window.addEventListener('dblclick', () => {
+      dblReceived = true;
+    });
+    blitzDoc.dispatchEvent(new Event('dblclick'));
+    expect(dblReceived).toBe(true);
   });
 });

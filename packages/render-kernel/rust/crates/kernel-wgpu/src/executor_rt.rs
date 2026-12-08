@@ -10,16 +10,32 @@ use crate::types::{NativeKernelError, NativeMeshDesc};
 use forgeax_render_kernel_core::scene::RetainedRenderScene;
 
 impl WgpuKernelExecutor {
-    /// Configures DX12 backend options on Windows, probing adjacent and Windows SDK `dxcompiler.dll`
-    /// so Ray Query (SM 6.5+) activates automatically when DXC is installed while honoring env overrides.
+    /// Configures DX12 backend options on Windows, probing adjacent, Windows SDK, and `PATH`
+    /// `dxcompiler.dll` so DXC / Ray Query (SM 6.5+) activate automatically while honoring env
+    /// overrides and warning loudly if legacy FXC fallback is forced.
     #[cfg(target_os = "windows")]
     pub fn configure_windows_dx12_options(dx12: &mut wgpu::Dx12BackendOptions) {
-        if std::env::var_os("WGPU_DX12_COMPILER").is_none() {
+        static WARNED_FXC_FALLBACK: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let env_compiler = std::env::var_os("WGPU_DX12_COMPILER");
+        if env_compiler.is_none() {
             if let Some(dxc_path) = Self::find_windows_dxc_dll() {
                 dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc { dxc_path };
             }
         }
         *dx12 = dx12.clone().with_env();
+        if matches!(dx12.shader_compiler, wgpu::Dx12Compiler::Fxc)
+            && !env_compiler
+                .as_ref()
+                .is_some_and(|v| v.to_string_lossy().eq_ignore_ascii_case("fxc"))
+            && !WARNED_FXC_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            eprintln!(
+                "[forgeax-wgpu] WARNING: DX12 dxcompiler.dll not found; falling back to legacy FXC \
+                 (slow shader compilation and SM 5.x loop/gradient limits). Ship dxcompiler.dll + \
+                 dxil.dll next to the executable or install Windows 10/11 SDK."
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -33,19 +49,26 @@ impl WgpuKernelExecutor {
             }
         }
         let kits_root = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let Ok(entries) = std::fs::read_dir(kits_root) else {
-            return None;
-        };
-        let mut versions: Vec<std::path::PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        versions.sort();
-        for dir in versions.into_iter().rev() {
-            let candidate = dir.join("x64").join("dxcompiler.dll");
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().into_owned());
+        if let Ok(entries) = std::fs::read_dir(kits_root) {
+            let mut versions: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            for dir in versions.into_iter().rev() {
+                let candidate = dir.join("x64").join("dxcompiler.dll");
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("dxcompiler.dll");
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
             }
         }
         None
@@ -229,15 +252,21 @@ impl WgpuKernelExecutor {
         }
         let aligned = align4_bytes(vertex_bytes);
         let needed = aligned.len() as u64;
+        let mut replaced_vb_bytes = 0u64;
         if needed > mesh.vb.size() {
-            let vb = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kernel.mesh.vb.resized"),
-                size: needed,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | rt_usage,
-                mapped_at_creation: false,
-            });
-            self.queue.write_buffer(&vb, 0, &aligned);
-            mesh.vb = vb;
+            let old_vb = std::mem::replace(
+                &mut mesh.vb,
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("kernel.mesh.vb.resized"),
+                    size: needed,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | rt_usage,
+                    mapped_at_creation: false,
+                }),
+            );
+            replaced_vb_bytes = old_vb.size();
+            old_vb.destroy();
+            drop(old_vb);
+            self.queue.write_buffer(&mesh.vb, 0, &aligned);
             if mesh.vertex_stride > 0 {
                 mesh.vertex_count = (vertex_bytes.len() as u64 / mesh.vertex_stride) as u32;
             }
@@ -255,6 +284,10 @@ impl WgpuKernelExecutor {
             );
         }
         mesh.version = mesh.version.wrapping_add(1);
+        if replaced_vb_bytes > 0 {
+            self.note_destroyed_gpu_bytes(replaced_vb_bytes);
+        }
+        self.note_staging_write(needed);
         Ok(())
     }
 
@@ -283,11 +316,13 @@ impl WgpuKernelExecutor {
             )));
         }
         let aligned = align4_bytes(index_bytes);
-        let end = byte_offset.saturating_add(aligned.len() as u64);
+        let write_len = aligned.len() as u64;
+        let end = byte_offset.saturating_add(write_len);
         if let Some(ref ib) = mesh.ib {
             if end <= ib.size() {
                 self.queue.write_buffer(ib, byte_offset, &aligned);
                 mesh.version = mesh.version.wrapping_add(1);
+                self.note_staging_write(write_len);
                 return Ok(());
             }
         }
@@ -303,10 +338,20 @@ impl WgpuKernelExecutor {
             mapped_at_creation: false,
         });
         self.queue.write_buffer(&ib, 0, &aligned);
-        mesh.ib = Some(ib);
+        let replaced_ib_bytes = if let Some(old_ib) = mesh.ib.replace(ib) {
+            let sz = old_ib.size();
+            old_ib.destroy();
+            sz
+        } else {
+            0
+        };
         let idx_bytes: u64 = if mesh.is_uint32_index { 4 } else { 2 };
         mesh.index_count = (index_bytes.len() as u64 / idx_bytes) as u32;
         mesh.version = mesh.version.wrapping_add(1);
+        if replaced_ib_bytes > 0 {
+            self.note_destroyed_gpu_bytes(replaced_ib_bytes);
+        }
+        self.note_staging_write(write_len);
         Ok(())
     }
 

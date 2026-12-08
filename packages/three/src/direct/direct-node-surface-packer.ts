@@ -125,6 +125,7 @@ function bindFlatReferenceNode(
   r: FlatReferenceNodeLike,
   ctorType: string | undefined,
   bridgeMat: Material,
+  sourceMaterial: Material | undefined,
   refSources: Map<object, FlatUniformSource>,
 ): boolean {
   if (r.count != null || typeof r.property !== 'string') return false;
@@ -133,7 +134,10 @@ function bindFlatReferenceNode(
   const prop0 = props[0] as string;
   if (r.isMaterialReferenceNode === true) {
     if (r.node != null && typeof r.node === 'object') {
-      const explicit = r.material != null && r.material !== bridgeMat ? r.material : undefined;
+      const explicit =
+        r.material != null && r.material !== bridgeMat && r.material !== sourceMaterial
+          ? r.material
+          : undefined;
       refSources.set(r.node, {
         kind: 'material-ref',
         prop0,
@@ -172,6 +176,7 @@ function matchCameraMatrixUniformProp(n: object): FlatCameraMatrixProp | undefin
 function classifyFlatUpdateNode(
   n: object,
   bridgeMat: Material,
+  sourceMaterial: Material | undefined,
   extraUsedNodes: ReadonlySet<object>,
   textureUniformSources: ReadonlyMap<object, FlatUniformSource>,
   frameTimeNodes: Set<object>,
@@ -188,11 +193,34 @@ function classifyFlatUpdateNode(
     cameraMatrixNodes.set(n, camProp);
     return true;
   }
-  if (Object.hasOwn(n, 'update')) return false;
+  if (Object.hasOwn(n, 'update')) {
+    const u = n as {
+      readonly isUniformNode?: boolean;
+      readonly isReferenceNode?: boolean;
+      readonly isMaterialReferenceNode?: boolean;
+    };
+    // Built-in or authored UniformNodes with `onObjectUpdate` (e.g. `modelNormalMatrix`,
+    // `modelWorldMatrixInverse`) that were replaced by kernel built-ins are dead in `extraUsedNodes`.
+    if (
+      u.isUniformNode === true &&
+      u.isReferenceNode !== true &&
+      u.isMaterialReferenceNode !== true &&
+      !extraUsedNodes.has(n)
+    ) {
+      return true;
+    }
+    return false;
+  }
   const proto = Object.getPrototypeOf(n) as { constructor?: { readonly type?: string } } | null;
   const ctorType = proto?.constructor?.type;
   if (isNoOpFlatUpdateNode(n, ctorType, extraUsedNodes)) return true;
-  return bindFlatReferenceNode(n as FlatReferenceNodeLike, ctorType, bridgeMat, refSources);
+  return bindFlatReferenceNode(
+    n as FlatReferenceNodeLike,
+    ctorType,
+    bridgeMat,
+    sourceMaterial,
+    refSources,
+  );
 }
 
 function resolveFlatItemSource(
@@ -223,6 +251,7 @@ export function compileFlatUniformPlan(
   textureUniformSources: ReadonlyMap<object, FlatUniformSource>,
   bridgeMat: Material,
   extraVec4Count: number,
+  sourceMaterial?: Material,
 ): FlatUniformPlan | undefined {
   const frameTimeNodes = new Set<object>();
   const cameraMatrixNodes = new Map<object, FlatCameraMatrixProp>();
@@ -235,6 +264,7 @@ export function compileFlatUniformPlan(
       !classifyFlatUpdateNode(
         n,
         bridgeMat,
+        sourceMaterial,
         extraUsedNodes,
         textureUniformSources,
         frameTimeNodes,
@@ -296,6 +326,32 @@ function readTextureFlipY(tex: Texture | undefined): number {
   return 0;
 }
 
+function hasNonDefaultTextureTransform(tex: Texture): boolean {
+  return (
+    tex.offset.x !== 0 ||
+    tex.offset.y !== 0 ||
+    tex.repeat.x !== 1 ||
+    tex.repeat.y !== 1 ||
+    tex.rotation !== 0 ||
+    tex.center.x !== 0 ||
+    tex.center.y !== 0
+  );
+}
+
+function isNonIdentityMat3Elements(e: ArrayLike<number>): boolean {
+  return (
+    e[0] !== 1 ||
+    e[4] !== 1 ||
+    e[8] !== 1 ||
+    e[1] !== 0 ||
+    e[2] !== 0 ||
+    e[3] !== 0 ||
+    e[5] !== 0 ||
+    e[6] !== 0 ||
+    e[7] !== 0
+  );
+}
+
 function readFlatSourceValue(
   material: Material,
   source: FlatUniformSource,
@@ -310,7 +366,12 @@ function readFlatSourceValue(
   if (source.kind === 'texture-matrix') {
     const tex = resolveDirectNodeSurfaceBindingTexture(source.binding, material);
     if (tex === undefined) return undefined;
-    if (tex.matrixAutoUpdate === true) tex.updateMatrix();
+    if (
+      tex.matrixAutoUpdate === true &&
+      (hasNonDefaultTextureTransform(tex) || isNonIdentityMat3Elements(tex.matrix.elements))
+    ) {
+      tex.updateMatrix();
+    }
     return tex.matrix;
   }
   if (source.kind === 'texture-flipy') {
@@ -322,13 +383,6 @@ function readFlatSourceValue(
     return (root as unknown as Record<string, unknown>)[source.prop0];
   }
   return readMaterialRefValue(root as Material, source.properties);
-}
-
-function writeF32Slot(out: Float32Array, idx: number, value: number): boolean {
-  const f = Math.fround(value);
-  if (out[idx] === f) return false;
-  out[idx] = f;
-  return true;
 }
 
 function writeI32Slot(out: Float32Array, idx: number, value: number): boolean {
@@ -348,24 +402,24 @@ function writeU32Slot(out: Float32Array, idx: number, value: number): boolean {
 }
 
 function writeFlatVec2(
-  kind: 'vec2' | 'ivec2' | 'uvec2',
+  kind: 'ivec2' | 'uvec2',
   v: { readonly x: number; readonly y: number },
   out: Float32Array,
   dst: number,
 ): boolean {
-  const writer = kind === 'vec2' ? writeF32Slot : kind === 'ivec2' ? writeI32Slot : writeU32Slot;
+  const writer = kind === 'ivec2' ? writeI32Slot : writeU32Slot;
   const c0 = writer(out, dst, v.x);
   const c1 = writer(out, dst + 1, v.y);
   return c0 || c1;
 }
 
 function writeFlatVec3(
-  kind: 'vec3' | 'ivec3' | 'uvec3',
+  kind: 'ivec3' | 'uvec3',
   v: { readonly x: number; readonly y: number; readonly z: number },
   out: Float32Array,
   dst: number,
 ): boolean {
-  const writer = kind === 'vec3' ? writeF32Slot : kind === 'ivec3' ? writeI32Slot : writeU32Slot;
+  const writer = kind === 'ivec3' ? writeI32Slot : writeU32Slot;
   const c0 = writer(out, dst, v.x);
   const c1 = writer(out, dst + 1, v.y);
   const c2 = writer(out, dst + 2, v.z);
@@ -373,12 +427,12 @@ function writeFlatVec3(
 }
 
 function writeFlatVec4(
-  kind: 'vec4' | 'ivec4' | 'uvec4',
+  kind: 'ivec4' | 'uvec4',
   v: { readonly x: number; readonly y: number; readonly z: number; readonly w: number },
   out: Float32Array,
   dst: number,
 ): boolean {
-  const writer = kind === 'vec4' ? writeF32Slot : kind === 'ivec4' ? writeI32Slot : writeU32Slot;
+  const writer = kind === 'ivec4' ? writeI32Slot : writeU32Slot;
   const c0 = writer(out, dst, v.x);
   const c1 = writer(out, dst + 1, v.y);
   const c2 = writer(out, dst + 2, v.z);
@@ -394,24 +448,114 @@ function writeFlatMatrix(
 ): boolean {
   const e = v.elements;
   if (e === undefined) return false;
+  let changed = false;
   if (kind === 'mat3') {
-    let changed = false;
-    if (writeF32Slot(out, dst, e[0] as number)) changed = true;
-    if (writeF32Slot(out, dst + 1, e[1] as number)) changed = true;
-    if (writeF32Slot(out, dst + 2, e[2] as number)) changed = true;
-    if (writeF32Slot(out, dst + 4, e[3] as number)) changed = true;
-    if (writeF32Slot(out, dst + 5, e[4] as number)) changed = true;
-    if (writeF32Slot(out, dst + 6, e[5] as number)) changed = true;
-    if (writeF32Slot(out, dst + 8, e[6] as number)) changed = true;
-    if (writeF32Slot(out, dst + 9, e[7] as number)) changed = true;
-    if (writeF32Slot(out, dst + 10, e[8] as number)) changed = true;
+    let f = Math.fround(e[0] as number);
+    if (out[dst] !== f) {
+      out[dst] = f;
+      changed = true;
+    }
+    f = Math.fround(e[1] as number);
+    if (out[dst + 1] !== f) {
+      out[dst + 1] = f;
+      changed = true;
+    }
+    f = Math.fround(e[2] as number);
+    if (out[dst + 2] !== f) {
+      out[dst + 2] = f;
+      changed = true;
+    }
+    f = Math.fround(e[3] as number);
+    if (out[dst + 4] !== f) {
+      out[dst + 4] = f;
+      changed = true;
+    }
+    f = Math.fround(e[4] as number);
+    if (out[dst + 5] !== f) {
+      out[dst + 5] = f;
+      changed = true;
+    }
+    f = Math.fround(e[5] as number);
+    if (out[dst + 6] !== f) {
+      out[dst + 6] = f;
+      changed = true;
+    }
+    f = Math.fround(e[6] as number);
+    if (out[dst + 8] !== f) {
+      out[dst + 8] = f;
+      changed = true;
+    }
+    f = Math.fround(e[7] as number);
+    if (out[dst + 9] !== f) {
+      out[dst + 9] = f;
+      changed = true;
+    }
+    f = Math.fround(e[8] as number);
+    if (out[dst + 10] !== f) {
+      out[dst + 10] = f;
+      changed = true;
+    }
     return changed;
   }
-  let changed = false;
   for (let k = 0; k < 16; k++) {
-    if (writeF32Slot(out, dst + k, e[k] as number)) changed = true;
+    const f = Math.fround(e[k] as number);
+    if (out[dst + k] !== f) {
+      out[dst + k] = f;
+      changed = true;
+    }
   }
   return changed;
+}
+
+function writeF32Slot(out: Float32Array, idx: number, value: number): boolean {
+  const f = Math.fround(value);
+  if (out[idx] === f) return false;
+  out[idx] = f;
+  return true;
+}
+
+function writeFlatF32Color(
+  c: { readonly r: number; readonly g: number; readonly b: number },
+  out: Float32Array,
+  dst: number,
+): boolean {
+  const c0 = writeF32Slot(out, dst, c.r);
+  const c1 = writeF32Slot(out, dst + 1, c.g);
+  const c2 = writeF32Slot(out, dst + 2, c.b);
+  return c0 || c1 || c2;
+}
+
+function writeFlatF32Vec2(
+  v: { readonly x: number; readonly y: number },
+  out: Float32Array,
+  dst: number,
+): boolean {
+  const c0 = writeF32Slot(out, dst, v.x);
+  const c1 = writeF32Slot(out, dst + 1, v.y);
+  return c0 || c1;
+}
+
+function writeFlatF32Vec3(
+  v: { readonly x: number; readonly y: number; readonly z: number },
+  out: Float32Array,
+  dst: number,
+): boolean {
+  const c0 = writeF32Slot(out, dst, v.x);
+  const c1 = writeF32Slot(out, dst + 1, v.y);
+  const c2 = writeF32Slot(out, dst + 2, v.z);
+  return c0 || c1 || c2;
+}
+
+function writeFlatF32Vec4(
+  v: { readonly x: number; readonly y: number; readonly z: number; readonly w: number },
+  out: Float32Array,
+  dst: number,
+): boolean {
+  const c0 = writeF32Slot(out, dst, v.x);
+  const c1 = writeF32Slot(out, dst + 1, v.y);
+  const c2 = writeF32Slot(out, dst + 2, v.z);
+  const c3 = writeF32Slot(out, dst + 3, v.w);
+  return c0 || c1 || c2 || c3;
 }
 
 function writeFlatReaderValue(
@@ -425,16 +569,33 @@ function writeFlatReaderValue(
   if (kind === 'uint') return writeU32Slot(out, dst, val as number);
   if (val === null || val === undefined || typeof val !== 'object') return false;
   if (kind === 'color') {
-    const c = val as { readonly r: number; readonly g: number; readonly b: number };
-    const c0 = writeF32Slot(out, dst, c.r);
-    const c1 = writeF32Slot(out, dst + 1, c.g);
-    const c2 = writeF32Slot(out, dst + 2, c.b);
-    return c0 || c1 || c2;
+    return writeFlatF32Color(
+      val as { readonly r: number; readonly g: number; readonly b: number },
+      out,
+      dst,
+    );
   }
-  if (kind === 'vec2' || kind === 'ivec2' || kind === 'uvec2') {
+  if (kind === 'vec2') {
+    return writeFlatF32Vec2(val as { readonly x: number; readonly y: number }, out, dst);
+  }
+  if (kind === 'vec3') {
+    return writeFlatF32Vec3(
+      val as { readonly x: number; readonly y: number; readonly z: number },
+      out,
+      dst,
+    );
+  }
+  if (kind === 'vec4') {
+    return writeFlatF32Vec4(
+      val as { readonly x: number; readonly y: number; readonly z: number; readonly w: number },
+      out,
+      dst,
+    );
+  }
+  if (kind === 'ivec2' || kind === 'uvec2') {
     return writeFlatVec2(kind, val as { readonly x: number; readonly y: number }, out, dst);
   }
-  if (kind === 'vec3' || kind === 'ivec3' || kind === 'uvec3') {
+  if (kind === 'ivec3' || kind === 'uvec3') {
     return writeFlatVec3(
       kind,
       val as { readonly x: number; readonly y: number; readonly z: number },
@@ -442,7 +603,7 @@ function writeFlatReaderValue(
       dst,
     );
   }
-  if (kind === 'vec4' || kind === 'ivec4' || kind === 'uvec4') {
+  if (kind === 'ivec4' || kind === 'uvec4') {
     return writeFlatVec4(
       kind,
       val as { readonly x: number; readonly y: number; readonly z: number; readonly w: number },

@@ -548,14 +548,13 @@ export class WebGPURenderer {
     },
     programs: [] as unknown[],
     reset(): void {
-      this.calls = 0;
-      this.render.calls = 0;
+      // Per Three.js WebGPURenderer Info.js, reset() clears per-frame counters only;
+      // monotonic lifetime counters (`calls`, `render.calls`, `compute.calls`) persist.
       this.render.frameCalls = 0;
       this.render.drawCalls = 0;
       this.render.triangles = 0;
       this.render.points = 0;
       this.render.lines = 0;
-      this.compute.calls = 0;
       this.compute.frameCalls = 0;
     },
   };
@@ -567,6 +566,11 @@ export class WebGPURenderer {
     this.info.render.frame += 1;
     this.info.render.calls += 1;
     this.info.render.frameCalls += 1;
+    const counts = this.directRenderCounts();
+    if (counts !== undefined) {
+      this.info.render.drawCalls += counts.calls;
+      this.info.render.triangles += counts.triangles;
+    }
   }
 
   private validateConstructorParameters(parameters: WebGPURendererParameters): void {
@@ -1274,6 +1278,7 @@ export class WebGPURenderer {
       ao: post.ao && {
         enabled: true,
         radius: post.ao.radius,
+        ...(post.ao.thickness === undefined ? {} : { thickness: post.ao.thickness }),
         intensity: post.ao.intensity,
         samples: post.ao.samples,
       },
@@ -1317,6 +1322,7 @@ export class WebGPURenderer {
       toneMappingExposure: post?.toneMappingExposure ?? this.toneMappingExposure,
       shadowMapEnabled: this.shadowMap.enabled,
       shadowMapAutoUpdate: this.shadowMap.autoUpdate || this.shadowMap.needsUpdate,
+      shadowMapType: this.shadowMap.type,
       updateMatrices: true,
       renderTarget: this.renderTarget,
       activeCubeFace: this.activeCubeFace,

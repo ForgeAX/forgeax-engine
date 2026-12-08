@@ -67,6 +67,8 @@ export interface DirectMaterialEntry extends ExtractedMaterialProps {
   clearcoatMap?: Texture | null | undefined;
   clearcoatMapVer?: number | undefined;
   lastCheckedEpoch: number;
+  lastValidatedGeometryRef?: WeakRef<BufferGeometry> | undefined;
+  lastValidatedGeoEpoch?: number | undefined;
 }
 
 export interface ExtractedMaterialProps {
@@ -519,27 +521,44 @@ function existingMaterialTexturesMatch(
   );
 }
 
-function materialBlendStructureMatches(
+function existingMaterialRasterStateMatches(
   existing: DirectMaterialEntry,
   m: ThreeMaterialLike,
+  skinned: boolean,
+  mirrored: boolean,
+  cullOverride: 'back' | 'front' | undefined,
+): boolean {
+  if (
+    existing.skinned !== skinned ||
+    existing.depthWrite !== m.depthWrite ||
+    existing.depthTest !== m.depthTest ||
+    existing.alphaToCoverage !== (m.alphaToCoverage === true) ||
+    existing.colorWrite !== (m.colorWrite !== false) ||
+    existing.mirroredFrontFace !== mirrored
+  ) {
+    return false;
+  }
+  const doubleSided =
+    cullOverride === undefined &&
+    (m.side === DoubleSide ||
+      m.isSpriteMaterial === true ||
+      m.isLineBasicMaterial === true ||
+      m.isLineDashedMaterial === true ||
+      m.isPointsMaterial === true);
+  return (
+    existing.doubleSided === doubleSided &&
+    existing.cullMode === resolveMaterialCullMode(m, doubleSided, mirrored, cullOverride) &&
+    existing.shadowCullMode === resolveMaterialShadowCullMode(m, mirrored)
+  );
+}
+
+function existingMaterialBlendFlagsMatch(
+  existing: DirectMaterialEntry,
+  m: ThreeMaterialLike,
+  usesBlending: boolean,
+  blendKey: string,
 ): boolean {
   const blending = m.blending;
-  let usesBlending: boolean;
-  let blendKey: string;
-  if (blending === NoBlending || (blending === NormalBlending && m.transparent !== true)) {
-    usesBlending = false;
-    blendKey = 'none';
-  } else if (blending === NormalBlending && m.premultipliedAlpha !== true) {
-    usesBlending = true;
-    blendKey = 'normal';
-  } else if (blending === AdditiveBlending && m.premultipliedAlpha !== true) {
-    usesBlending = true;
-    blendKey = 'additive';
-  } else {
-    const resolved = resolveThreeMaterialBlend(m);
-    usesBlending = resolved.usesBlending;
-    blendKey = resolved.blendKey;
-  }
   const transmission = m.transmission ?? 0;
   const transparent = m.transparent === true || usesBlending || transmission > 0;
   const masked = !transparent && m.alphaTest > 0;
@@ -554,7 +573,25 @@ function materialBlendStructureMatches(
   );
 }
 
-function materialStencilStructureMatches(
+function existingMaterialBlendStateMatches(
+  existing: DirectMaterialEntry,
+  m: ThreeMaterialLike,
+): boolean {
+  const blending = m.blending;
+  if (blending === NoBlending || (blending === NormalBlending && m.transparent !== true)) {
+    return existingMaterialBlendFlagsMatch(existing, m, false, 'none');
+  }
+  if (blending === NormalBlending && m.premultipliedAlpha !== true) {
+    return existingMaterialBlendFlagsMatch(existing, m, true, 'normal');
+  }
+  if (blending === AdditiveBlending && m.premultipliedAlpha !== true) {
+    return existingMaterialBlendFlagsMatch(existing, m, true, 'additive');
+  }
+  const resolved = resolveThreeMaterialBlend(m);
+  return existingMaterialBlendFlagsMatch(existing, m, resolved.usesBlending, resolved.blendKey);
+}
+
+function existingMaterialStencilStateMatches(
   existing: DirectMaterialEntry,
   m: ThreeMaterialLike,
 ): boolean {
@@ -571,40 +608,6 @@ function materialStencilStructureMatches(
   );
 }
 
-function isMaterialDoubleSided(m: ThreeMaterialLike, cullOverride?: 'back' | 'front'): boolean {
-  return (
-    cullOverride === undefined &&
-    (m.side === DoubleSide ||
-      m.isSpriteMaterial === true ||
-      m.isLineBasicMaterial === true ||
-      m.isLineDashedMaterial === true ||
-      m.isPointsMaterial === true)
-  );
-}
-
-function materialRenderStateMatches(
-  existing: DirectMaterialEntry,
-  m: ThreeMaterialLike,
-  mirrored: boolean,
-  cullOverride?: 'back' | 'front',
-): boolean {
-  if (
-    existing.depthWrite !== m.depthWrite ||
-    existing.depthTest !== m.depthTest ||
-    existing.alphaToCoverage !== (m.alphaToCoverage === true) ||
-    existing.colorWrite !== (m.colorWrite !== false)
-  ) {
-    return false;
-  }
-  const doubleSided = isMaterialDoubleSided(m, cullOverride);
-  return (
-    existing.doubleSided === doubleSided &&
-    existing.mirroredFrontFace === mirrored &&
-    existing.cullMode === resolveMaterialCullMode(m, doubleSided, mirrored, cullOverride) &&
-    existing.shadowCullMode === resolveMaterialShadowCullMode(m, mirrored)
-  );
-}
-
 export function existingMaterialStructureMatches(
   existing: DirectMaterialEntry,
   m: ThreeMaterialLike,
@@ -613,8 +616,9 @@ export function existingMaterialStructureMatches(
   mirrored = false,
   cullOverride?: 'back' | 'front',
 ): boolean {
-  if (existing.skinned !== skinned) return false;
-  if (!materialRenderStateMatches(existing, m, mirrored, cullOverride)) return false;
+  if (!existingMaterialRasterStateMatches(existing, m, skinned, mirrored, cullOverride)) {
+    return false;
+  }
   const isNormalMaterial = m.isMeshNormalMaterial === true || m.isMeshNormalNodeMaterial === true;
   if (
     existing.isNormalMaterial !== isNormalMaterial ||
@@ -622,28 +626,66 @@ export function existingMaterialStructureMatches(
   ) {
     return false;
   }
-  if (!materialBlendStructureMatches(existing, m)) return false;
-  if (!materialStencilStructureMatches(existing, m)) return false;
+  if (!existingMaterialBlendStateMatches(existing, m)) return false;
+  if (!existingMaterialStencilStateMatches(existing, m)) return false;
+  if (existing.tslPlan !== undefined && textures === undefined) return true;
   return existingMaterialTexturesMatch(existing, m, textures);
 }
 
-function existingMaterialColorMatches(
+function materialTextureRefClean(
+  source: Texture | null | undefined,
+  bound: MaterialTexture,
+): boolean {
+  if (source == null) return bound === undefined;
+  return (
+    bound !== undefined &&
+    source === bound.source &&
+    (bound.external === true || source.version === bound.version)
+  );
+}
+
+export function materialTextureRefsClean(
+  existing: DirectMaterialEntry,
+  m: ThreeMaterialLike,
+  externalTexVersion: number,
+): boolean {
+  if (
+    externalTexVersion !== existing.lastExternalTexVer ||
+    (m.map?.flipY === true) !== (existing.flipYMap === true)
+  ) {
+    return false;
+  }
+  const bound = existing.textures;
+  return (
+    materialTextureRefClean(m.map, bound.mapTex) &&
+    materialTextureRefClean(m.normalMap, bound.normTex) &&
+    materialTextureRefClean(m.roughnessMap ?? m.metalnessMap, bound.mrTex) &&
+    materialTextureRefClean(m.emissiveMap, bound.emTex) &&
+    materialTextureRefClean(m.aoMap, bound.aoTex)
+  );
+}
+
+function rgbTripleMatches(
+  arr: readonly number[],
+  color: { readonly r: number; readonly g: number; readonly b: number } | undefined,
+  fallback: number,
+): boolean {
+  if (color !== undefined) {
+    return arr[0] === color.r && arr[1] === color.g && arr[2] === color.b;
+  }
+  return arr[0] === fallback && arr[1] === fallback && arr[2] === fallback;
+}
+
+function existingMaterialColorScalarsMatch(
   existing: DirectMaterialEntry,
   m: ThreeMaterialLike,
 ): boolean {
-  const c = m.color;
-  const bc = existing.baseColor;
-  if (c !== undefined) {
-    if (bc[0] !== c.r || bc[1] !== c.g || bc[2] !== c.b) return false;
-  } else if (bc[0] !== 1 || bc[1] !== 1 || bc[2] !== 1) {
-    return false;
-  }
+  if (!rgbTripleMatches(existing.baseColor, m.color, 1)) return false;
   const rawOp = m.opacity;
-  if (rawOp !== bc[3]) {
+  if (rawOp !== existing.baseColor[3]) {
     const op = Number.isFinite(rawOp) ? Math.max(0, Math.min(1, rawOp)) : 1;
-    if (bc[3] !== op) return false;
+    if (existing.baseColor[3] !== op) return false;
   }
-
   const em = m.emissive;
   const ec = existing.emissive;
   if (em === undefined) {
@@ -653,63 +695,23 @@ function existingMaterialColorMatches(
   return ec[0] === em.r * emI && ec[1] === em.g * emI && ec[2] === em.b * emI;
 }
 
-function bindingMatches(source: Texture | null | undefined, bound: MaterialTexture): boolean {
-  if (source == null) return bound === undefined;
-  return source === bound?.source && (bound.external === true || source.version === bound.version);
-}
-
-export function materialTextureRefsClean(
-  existing: DirectMaterialEntry,
-  m: ThreeMaterialLike,
-  externalTexVersion: number,
-): boolean {
-  const bound = existing.textures;
-  return (
-    externalTexVersion === existing.lastExternalTexVer &&
-    (m.map?.flipY === true) === (existing.flipYMap === true) &&
-    bindingMatches(m.map, bound.mapTex) &&
-    bindingMatches(m.normalMap, bound.normTex) &&
-    bindingMatches(m.roughnessMap ?? m.metalnessMap, bound.mrTex) &&
-    bindingMatches(m.emissiveMap, bound.emTex) &&
-    bindingMatches(m.aoMap, bound.aoTex)
-  );
-}
-
-function existingMaterialSheenAndCoatMatch(
-  existing: DirectMaterialEntry,
-  m: ThreeMaterialLike,
-): boolean {
-  const sc = m.sheenColor;
-  const esc = existing.sheenColor;
-  const sheenColOk =
-    sc !== undefined
-      ? esc[0] === sc.r && esc[1] === sc.g && esc[2] === sc.b
-      : esc[0] === 0 && esc[1] === 0 && esc[2] === 0;
-  return (
-    sheenColOk &&
-    existing.clearcoat === (m.clearcoat ?? 0.0) &&
-    existing.clearcoatRoughness === (m.clearcoatRoughness ?? 0.0) &&
-    existing.sheen === (m.sheen ?? 0.0) &&
-    existing.sheenRoughness === (m.sheenRoughness ?? 1.0)
-  );
-}
-
-function existingMaterialPhysicalMatches(
+function existingMaterialCoreScalarsMatch(
   existing: DirectMaterialEntry,
   m: ThreeMaterialLike,
   isLambert: boolean,
 ): boolean {
   return (
-    existingMaterialSheenAndCoatMatch(existing, m) &&
-    existing.ior === (m.ior ?? 1.5) &&
-    existing.transmission === (m.transmission ?? 0.0) &&
-    existing.anisotropy === (m.anisotropy ?? 0.0) &&
-    existing.anisotropyRotation === (m.anisotropyRotation ?? 0.0) &&
-    existing.specularIntensity === (isLambert ? 0.0 : (m.specularIntensity ?? 1.0))
+    existing.roughness === (isLambert ? 1.0 : (m.roughness ?? 0.5)) &&
+    existing.metallic === (isLambert ? 0.0 : (m.metalness ?? 0.0)) &&
+    existing.alphaCutoff === (m.alphaTest > 0 ? m.alphaTest : 0) &&
+    existing.occlusionStrength === (m.aoMapIntensity ?? 1.0)
   );
 }
 
-function existingMaterialFlagsMatch(existing: DirectMaterialEntry, m: ThreeMaterialLike): boolean {
+function existingMaterialFlagScalarsMatch(
+  existing: DirectMaterialEntry,
+  m: ThreeMaterialLike,
+): boolean {
   return (
     existing.fog === (m.fog !== false) &&
     existing.vertexColors === (m.vertexColors === true) &&
@@ -720,24 +722,48 @@ function existingMaterialFlagsMatch(existing: DirectMaterialEntry, m: ThreeMater
   );
 }
 
+function existingMaterialCoatSheenScalarsMatch(
+  existing: DirectMaterialEntry,
+  m: ThreeMaterialLike,
+): boolean {
+  if (!rgbTripleMatches(existing.sheenColor, m.sheenColor, 0)) return false;
+  return (
+    existing.clearcoat === (m.clearcoat ?? 0.0) &&
+    existing.clearcoatRoughness === (m.clearcoatRoughness ?? 0.0) &&
+    existing.sheen === (m.sheen ?? 0.0) &&
+    existing.sheenRoughness === (m.sheenRoughness ?? 1.0) &&
+    existing.ior === (m.ior ?? 1.5) &&
+    existing.transmission === (m.transmission ?? 0.0)
+  );
+}
+
+function existingMaterialSpecularAndNormalScalarsMatch(
+  existing: DirectMaterialEntry,
+  m: ThreeMaterialLike,
+  isLambert: boolean,
+): boolean {
+  if (
+    existing.anisotropy !== (m.anisotropy ?? 0.0) ||
+    existing.anisotropyRotation !== (m.anisotropyRotation ?? 0.0) ||
+    existing.specularIntensity !== (isLambert ? 0.0 : (m.specularIntensity ?? 1.0))
+  ) {
+    return false;
+  }
+  const nsX = m.normalScale?.x ?? 1.0;
+  const nsY = m.normalScale?.y ?? nsX;
+  if (existing.normalScale !== nsX || existing.normalScaleY !== nsY) return false;
+  return existing.envMapIntensity === resolveEffectiveEnvMapIntensity(m);
+}
+
 export function existingMaterialScalarsMatch(
   existing: DirectMaterialEntry,
   m: ThreeMaterialLike,
 ): boolean {
-  const isLambert = isLambertMaterial(m);
-  if (!existingMaterialColorMatches(existing, m)) return false;
-  if (!existingMaterialPhysicalMatches(existing, m, isLambert)) return false;
-  if (!existingMaterialFlagsMatch(existing, m)) return false;
-  const nsX = m.normalScale?.x ?? 1.0;
-  const nsY = m.normalScale?.y ?? nsX;
-  return (
-    existing.roughness === (isLambert ? 1.0 : (m.roughness ?? 0.5)) &&
-    existing.metallic === (isLambert ? 0.0 : (m.metalness ?? 0.0)) &&
-    existing.alphaCutoff === (m.alphaTest > 0 ? m.alphaTest : 0) &&
-    existing.normalScale === nsX &&
-    existing.normalScaleY === nsY &&
-    existing.occlusionStrength === (m.aoMapIntensity ?? 1.0) &&
-    existing.envMapIntensity === resolveEffectiveEnvMapIntensity(m) &&
-    materialUvTransformMatches(existing.uvTransform, m)
-  );
+  if (!existingMaterialColorScalarsMatch(existing, m)) return false;
+  const isLambert = m.isMeshLambertMaterial === true || m.isMeshLambertNodeMaterial === true;
+  if (!existingMaterialCoreScalarsMatch(existing, m, isLambert)) return false;
+  if (!existingMaterialFlagScalarsMatch(existing, m)) return false;
+  if (!existingMaterialCoatSheenScalarsMatch(existing, m)) return false;
+  if (!existingMaterialSpecularAndNormalScalarsMatch(existing, m, isLambert)) return false;
+  return materialUvTransformMatches(existing.uvTransform, m);
 }

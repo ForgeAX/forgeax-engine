@@ -804,6 +804,16 @@ impl Scene4BglState {
         self.shadow_bg_by_handle.clear();
     }
 
+    pub fn trim_transient_caches(&mut self) {
+        self.invalidate_shadow_bgs();
+        self.staging_objects.clear();
+        self.staging_objects.shrink_to_fit();
+        self.dirty_scratch.clear();
+        self.dirty_scratch.shrink_to_fit();
+        self.last_instance_rows.clear();
+        self.last_instance_rows.shrink_to_fit();
+    }
+
     fn make_instances_bg(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,

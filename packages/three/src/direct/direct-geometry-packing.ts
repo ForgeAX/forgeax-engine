@@ -89,9 +89,30 @@ interface TypedAttrView {
   readonly itemSize: number;
   readonly denom: number;
   readonly signedClamp: boolean;
+  readonly isFloat16: boolean;
 }
 
 const PACK_CHUNK_VERTICES = 1024;
+let f16ToF32Lut: Float32Array | undefined;
+
+function getF16ToF32Lut(): Float32Array {
+  if (f16ToF32Lut !== undefined) return f16ToF32Lut;
+  const lut = new Float32Array(65536);
+  for (let h = 0; h < 65536; h++) {
+    const sign = (h & 0x8000) !== 0 ? -1 : 1;
+    const exp = (h >>> 10) & 0x1f;
+    const mant = h & 0x3ff;
+    if (exp === 0) {
+      lut[h] = sign * mant * 2 ** -24;
+    } else if (exp === 31) {
+      lut[h] = mant === 0 ? sign * Number.POSITIVE_INFINITY : Number.NaN;
+    } else {
+      lut[h] = sign * (1 + mant / 1024) * 2 ** (exp - 15);
+    }
+  }
+  f16ToF32Lut = lut;
+  return lut;
+}
 
 function resolveNormScale(
   arr: DenseTypedArray,
@@ -126,28 +147,103 @@ function resolveTypedAttr(
   minCount: number,
 ): TypedAttrView | undefined {
   if (attr === undefined || attr.count < minCount) return undefined;
-  if ((attr as { readonly isFloat16BufferAttribute?: boolean }).isFloat16BufferAttribute === true) {
-    return undefined;
-  }
+  const isFloat16 =
+    (attr as { readonly isFloat16BufferAttribute?: boolean }).isFloat16BufferAttribute === true;
   const isInterleaved = (attr as InterleavedBufferAttribute).isInterleavedBufferAttribute === true;
   const rawArr = isInterleaved
     ? (attr as InterleavedBufferAttribute).data.array
     : (attr as BufferAttribute).array;
-  if (!isSupportedDenseArray(rawArr)) return undefined;
+  if (isFloat16) {
+    if (!(rawArr instanceof Uint16Array)) return undefined;
+  } else if (!isSupportedDenseArray(rawArr)) {
+    return undefined;
+  }
   const stride = isInterleaved ? (attr as InterleavedBufferAttribute).data.stride : attr.itemSize;
   const offset = isInterleaved ? (attr as InterleavedBufferAttribute).offset : 0;
   const itemSize = attr.itemSize;
   if (minCount > 0 && (minCount - 1) * stride + offset + itemSize > rawArr.length) {
     return undefined;
   }
+  if (isFloat16) {
+    return { arr: rawArr, stride, offset, itemSize, denom: 1, signedClamp: false, isFloat16: true };
+  }
   const { denom, signedClamp } = resolveNormScale(rawArr, attr.normalized === true);
-  return { arr: rawArr, stride, offset, itemSize, denom, signedClamp };
+  return { arr: rawArr, stride, offset, itemSize, denom, signedClamp, isFloat16: false };
 }
 
-function decodeScalar(v: number, denom: number, signedClamp: boolean): number {
-  if (denom === 1) return v;
-  const scaled = v / denom;
-  return signedClamp && scaled < -1 ? -1 : scaled;
+function packCustomAttrSlotF16(
+  data: Float32Array,
+  dstStep: number,
+  dstStart: number,
+  count: number,
+  view: TypedAttrView,
+): void {
+  const { arr, stride: srcStride, offset: srcOff, itemSize } = view;
+  const lut = getF16ToF32Lut();
+  for (let i = 0, dst = dstStart, src = srcOff; i < count; i++, dst += dstStep, src += srcStride) {
+    data[dst] = itemSize >= 1 ? (lut[arr[src] as number] as number) : 0;
+    data[dst + 1] = itemSize >= 2 ? (lut[arr[src + 1] as number] as number) : 0;
+    data[dst + 2] = itemSize >= 3 ? (lut[arr[src + 2] as number] as number) : 0;
+    data[dst + 3] = itemSize >= 4 ? (lut[arr[src + 3] as number] as number) : 0;
+  }
+}
+
+function packCustomAttrSlotUnscaled(
+  data: Float32Array,
+  dstStep: number,
+  dstStart: number,
+  count: number,
+  view: TypedAttrView,
+): void {
+  const { arr, stride: srcStride, offset: srcOff, itemSize } = view;
+  for (let i = 0, dst = dstStart, src = srcOff; i < count; i++, dst += dstStep, src += srcStride) {
+    data[dst] = itemSize >= 1 ? (arr[src] as number) : 0;
+    data[dst + 1] = itemSize >= 2 ? (arr[src + 1] as number) : 0;
+    data[dst + 2] = itemSize >= 3 ? (arr[src + 2] as number) : 0;
+    data[dst + 3] = itemSize >= 4 ? (arr[src + 3] as number) : 0;
+  }
+}
+
+function packCustomAttrSlotSignedNorm(
+  data: Float32Array,
+  dstStep: number,
+  dstStart: number,
+  count: number,
+  view: TypedAttrView,
+  invDenom: number,
+): void {
+  const { arr, stride: srcStride, offset: srcOff, itemSize } = view;
+  for (let i = 0, dst = dstStart, src = srcOff; i < count; i++, dst += dstStep, src += srcStride) {
+    let v0 = itemSize >= 1 ? (arr[src] as number) * invDenom : 0;
+    let v1 = itemSize >= 2 ? (arr[src + 1] as number) * invDenom : 0;
+    let v2 = itemSize >= 3 ? (arr[src + 2] as number) * invDenom : 0;
+    let v3 = itemSize >= 4 ? (arr[src + 3] as number) * invDenom : 0;
+    if (v0 < -1) v0 = -1;
+    if (v1 < -1) v1 = -1;
+    if (v2 < -1) v2 = -1;
+    if (v3 < -1) v3 = -1;
+    data[dst] = v0;
+    data[dst + 1] = v1;
+    data[dst + 2] = v2;
+    data[dst + 3] = v3;
+  }
+}
+
+function packCustomAttrSlotUnsignedNorm(
+  data: Float32Array,
+  dstStep: number,
+  dstStart: number,
+  count: number,
+  view: TypedAttrView,
+  invDenom: number,
+): void {
+  const { arr, stride: srcStride, offset: srcOff, itemSize } = view;
+  for (let i = 0, dst = dstStart, src = srcOff; i < count; i++, dst += dstStep, src += srcStride) {
+    data[dst] = itemSize >= 1 ? (arr[src] as number) * invDenom : 0;
+    data[dst + 1] = itemSize >= 2 ? (arr[src + 1] as number) * invDenom : 0;
+    data[dst + 2] = itemSize >= 3 ? (arr[src + 2] as number) * invDenom : 0;
+    data[dst + 3] = itemSize >= 4 ? (arr[src + 3] as number) * invDenom : 0;
+  }
 }
 
 function packCustomAttrSlotTyped(
@@ -157,31 +253,22 @@ function packCustomAttrSlotTyped(
   count: number,
   view: TypedAttrView,
 ): void {
-  const { arr, stride: srcStride, offset: srcOff, itemSize, denom, signedClamp } = view;
   const dstStep = stride * 4;
-  if (arr instanceof Float32Array && denom === 1) {
-    for (
-      let i = 0, dst = slotIdx * 4, src = srcOff;
-      i < count;
-      i++, dst += dstStep, src += srcStride
-    ) {
-      data[dst] = itemSize >= 1 ? (arr[src] as number) : 0;
-      data[dst + 1] = itemSize >= 2 ? (arr[src + 1] as number) : 0;
-      data[dst + 2] = itemSize >= 3 ? (arr[src + 2] as number) : 0;
-      data[dst + 3] = itemSize >= 4 ? (arr[src + 3] as number) : 0;
-    }
+  const dstStart = slotIdx * 4;
+  if (view.isFloat16) {
+    packCustomAttrSlotF16(data, dstStep, dstStart, count, view);
     return;
   }
-  for (
-    let i = 0, dst = slotIdx * 4, src = srcOff;
-    i < count;
-    i++, dst += dstStep, src += srcStride
-  ) {
-    data[dst] = itemSize >= 1 ? decodeScalar(arr[src] as number, denom, signedClamp) : 0;
-    data[dst + 1] = itemSize >= 2 ? decodeScalar(arr[src + 1] as number, denom, signedClamp) : 0;
-    data[dst + 2] = itemSize >= 3 ? decodeScalar(arr[src + 2] as number, denom, signedClamp) : 0;
-    data[dst + 3] = itemSize >= 4 ? decodeScalar(arr[src + 3] as number, denom, signedClamp) : 0;
+  if (view.denom === 1) {
+    packCustomAttrSlotUnscaled(data, dstStep, dstStart, count, view);
+    return;
   }
+  const invDenom = 1 / view.denom;
+  if (view.signedClamp) {
+    packCustomAttrSlotSignedNorm(data, dstStep, dstStart, count, view, invDenom);
+    return;
+  }
+  packCustomAttrSlotUnsignedNorm(data, dstStep, dstStart, count, view, invDenom);
 }
 
 /** Pack getter-based attributes as vec4 slots, with zero padding for short items. */
@@ -329,28 +416,168 @@ function denseFloat32(
   return ba.array.length >= minCount * expectedItemSize ? ba.array : undefined;
 }
 
-function packDenseStaticVertices(
-  out: Float32Array,
-  count: number,
-  posF32: Float32Array,
-  normF32: Float32Array | undefined,
-  uvF32: Float32Array | undefined,
-  triColF32: Float32Array | undefined,
-): {
+interface PackedStaticVerticesResult {
   readonly vertices: Float32Array;
   readonly vertexCount: number;
   readonly boundsMin: [number, number, number];
   readonly boundsMax: [number, number, number];
-} {
+}
+
+function packDenseStaticPosNormUv(
+  out: Float32Array,
+  count: number,
+  posF32: Float32Array,
+  normF32: Float32Array,
+  uvF32: Float32Array,
+): PackedStaticVerticesResult {
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
   let minZ = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
   let maxZ = Number.NEGATIVE_INFINITY;
-  for (let i = 0; i < count; i++) {
-    const base = i * 12;
-    const i3 = i * 3;
+  for (let i = 0, base = 0, i3 = 0, i2 = 0; i < count; i++, base += 12, i3 += 3, i2 += 2) {
+    const px = posF32[i3] as number;
+    const py = posF32[i3 + 1] as number;
+    const pz = posF32[i3 + 2] as number;
+    out[base] = px;
+    out[base + 1] = py;
+    out[base + 2] = pz;
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (pz < minZ) minZ = pz;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+    if (pz > maxZ) maxZ = pz;
+    out[base + 3] = normF32[i3] as number;
+    out[base + 4] = normF32[i3 + 1] as number;
+    out[base + 5] = normF32[i3 + 2] as number;
+    out[base + 6] = uvF32[i2] as number;
+    out[base + 7] = uvF32[i2 + 1] as number;
+    out[base + 8] = 0;
+    out[base + 9] = 0;
+    out[base + 10] = 0;
+    out[base + 11] = 0;
+  }
+  return {
+    vertices: out,
+    vertexCount: count,
+    boundsMin: [minX, minY, minZ],
+    boundsMax: [maxX, maxY, maxZ],
+  };
+}
+
+function packDenseStaticPosNormUvTan4(
+  out: Float32Array,
+  count: number,
+  posF32: Float32Array,
+  normF32: Float32Array,
+  uvF32: Float32Array,
+  tanF32: Float32Array,
+): PackedStaticVerticesResult {
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+  for (
+    let i = 0, base = 0, i3 = 0, i2 = 0, i4 = 0;
+    i < count;
+    i++, base += 12, i3 += 3, i2 += 2, i4 += 4
+  ) {
+    const px = posF32[i3] as number;
+    const py = posF32[i3 + 1] as number;
+    const pz = posF32[i3 + 2] as number;
+    out[base] = px;
+    out[base + 1] = py;
+    out[base + 2] = pz;
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (pz < minZ) minZ = pz;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+    if (pz > maxZ) maxZ = pz;
+    out[base + 3] = normF32[i3] as number;
+    out[base + 4] = normF32[i3 + 1] as number;
+    out[base + 5] = normF32[i3 + 2] as number;
+    out[base + 6] = uvF32[i2] as number;
+    out[base + 7] = uvF32[i2 + 1] as number;
+    out[base + 8] = tanF32[i4] as number;
+    out[base + 9] = tanF32[i4 + 1] as number;
+    out[base + 10] = tanF32[i4 + 2] as number;
+    out[base + 11] = tanF32[i4 + 3] as number;
+  }
+  return {
+    vertices: out,
+    vertexCount: count,
+    boundsMin: [minX, minY, minZ],
+    boundsMax: [maxX, maxY, maxZ],
+  };
+}
+
+function packDenseStaticPosNormUvTriCol(
+  out: Float32Array,
+  count: number,
+  posF32: Float32Array,
+  normF32: Float32Array,
+  uvF32: Float32Array,
+  triColF32: Float32Array,
+): PackedStaticVerticesResult {
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+  for (let i = 0, base = 0, i3 = 0, i2 = 0; i < count; i++, base += 12, i3 += 3, i2 += 2) {
+    const px = posF32[i3] as number;
+    const py = posF32[i3 + 1] as number;
+    const pz = posF32[i3 + 2] as number;
+    out[base] = px;
+    out[base + 1] = py;
+    out[base + 2] = pz;
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (pz < minZ) minZ = pz;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+    if (pz > maxZ) maxZ = pz;
+    out[base + 3] = normF32[i3] as number;
+    out[base + 4] = normF32[i3 + 1] as number;
+    out[base + 5] = normF32[i3 + 2] as number;
+    out[base + 6] = uvF32[i2] as number;
+    out[base + 7] = uvF32[i2 + 1] as number;
+    out[base + 8] = triColF32[i3] as number;
+    out[base + 9] = triColF32[i3 + 1] as number;
+    out[base + 10] = triColF32[i3 + 2] as number;
+    out[base + 11] = 2;
+  }
+  return {
+    vertices: out,
+    vertexCount: count,
+    boundsMin: [minX, minY, minZ],
+    boundsMax: [maxX, maxY, maxZ],
+  };
+}
+
+function packDenseStaticGeneral(
+  out: Float32Array,
+  count: number,
+  posF32: Float32Array,
+  normF32: Float32Array | undefined,
+  uvF32: Float32Array | undefined,
+  triColF32: Float32Array | undefined,
+  tanF32: Float32Array | undefined,
+  tanItemSize: number,
+): PackedStaticVerticesResult {
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+  for (let i = 0, base = 0, i3 = 0, i2 = 0; i < count; i++, base += 12, i3 += 3, i2 += 2) {
     const px = posF32[i3] as number;
     const py = posF32[i3 + 1] as number;
     const pz = posF32[i3 + 2] as number;
@@ -375,7 +602,6 @@ function packDenseStaticVertices(
     }
 
     if (uvF32 !== undefined) {
-      const i2 = i * 2;
       out[base + 6] = uvF32[i2] as number;
       out[base + 7] = uvF32[i2 + 1] as number;
     } else {
@@ -388,6 +614,12 @@ function packDenseStaticVertices(
       out[base + 9] = triColF32[i3 + 1] as number;
       out[base + 10] = triColF32[i3 + 2] as number;
       out[base + 11] = 2;
+    } else if (tanF32 !== undefined) {
+      const it = i * tanItemSize;
+      out[base + 8] = tanF32[it] as number;
+      out[base + 9] = tanF32[it + 1] as number;
+      out[base + 10] = tanF32[it + 2] as number;
+      out[base + 11] = tanItemSize >= 4 ? (tanF32[it + 3] as number) : 1;
     } else {
       out[base + 8] = 0;
       out[base + 9] = 0;
@@ -401,6 +633,30 @@ function packDenseStaticVertices(
     boundsMin: [minX, minY, minZ],
     boundsMax: [maxX, maxY, maxZ],
   };
+}
+
+function packDenseStaticVertices(
+  out: Float32Array,
+  count: number,
+  posF32: Float32Array,
+  normF32: Float32Array | undefined,
+  uvF32: Float32Array | undefined,
+  triColF32: Float32Array | undefined,
+  tanF32: Float32Array | undefined,
+  tanItemSize: number,
+): PackedStaticVerticesResult {
+  if (normF32 !== undefined && uvF32 !== undefined) {
+    if (triColF32 === undefined && tanF32 === undefined) {
+      return packDenseStaticPosNormUv(out, count, posF32, normF32, uvF32);
+    }
+    if (triColF32 === undefined && tanF32 !== undefined && tanItemSize === 4) {
+      return packDenseStaticPosNormUvTan4(out, count, posF32, normF32, uvF32, tanF32);
+    }
+    if (triColF32 !== undefined) {
+      return packDenseStaticPosNormUvTriCol(out, count, posF32, normF32, uvF32, triColF32);
+    }
+  }
+  return packDenseStaticGeneral(out, count, posF32, normF32, uvF32, triColF32, tanF32, tanItemSize);
 }
 
 function tryPackDenseStaticVertices(
@@ -421,7 +677,7 @@ function tryPackDenseStaticVertices(
       readonly boundsMax: [number, number, number];
     }
   | undefined {
-  if (skinned || col !== undefined || (tan !== undefined && triCol === undefined)) return undefined;
+  if (skinned || col !== undefined) return undefined;
   const posF32 = denseFloat32(pos, 3, count);
   if (posF32 === undefined) return undefined;
   const normF32 = denseFloat32(norm, 3, count);
@@ -430,10 +686,27 @@ function tryPackDenseStaticVertices(
   if (uv !== undefined && uvF32 === undefined) return undefined;
   const triColF32 = denseFloat32(triCol, 3, count);
   if (triCol !== undefined && triColF32 === undefined) return undefined;
-  return packDenseStaticVertices(out, count, posF32, normF32, uvF32, triColF32);
+  let tanF32: Float32Array | undefined;
+  let tanItemSize = 0;
+  if (triCol === undefined && tan !== undefined) {
+    tanItemSize = tan.itemSize;
+    if (tanItemSize !== 4 && tanItemSize !== 3) return undefined;
+    tanF32 = denseFloat32(tan, tanItemSize, count);
+    if (tanF32 === undefined) return undefined;
+  }
+  return packDenseStaticVertices(
+    out,
+    count,
+    posF32,
+    normF32,
+    uvF32,
+    triColF32,
+    tanF32,
+    tanItemSize,
+  );
 }
 
-function packPosChunk(
+function packPosChunkF16(
   out: Float32Array,
   stride: number,
   start: number,
@@ -448,45 +721,25 @@ function packPosChunk(
   let maxX = bMax[0];
   let maxY = bMax[1];
   let maxZ = bMax[2];
-  const { arr, stride: sStride, offset: sOff, denom, signedClamp } = pos;
-  if (arr instanceof Float32Array && denom === 1) {
-    for (
-      let i = start, base = start * stride, src = start * sStride + sOff;
-      i < end;
-      i++, base += stride, src += sStride
-    ) {
-      const px = arr[src] as number;
-      const py = arr[src + 1] as number;
-      const pz = arr[src + 2] as number;
-      out[base] = px;
-      out[base + 1] = py;
-      out[base + 2] = pz;
-      if (px < minX) minX = px;
-      if (py < minY) minY = py;
-      if (pz < minZ) minZ = pz;
-      if (px > maxX) maxX = px;
-      if (py > maxY) maxY = py;
-      if (pz > maxZ) maxZ = pz;
-    }
-  } else {
-    for (
-      let i = start, base = start * stride, src = start * sStride + sOff;
-      i < end;
-      i++, base += stride, src += sStride
-    ) {
-      const px = decodeScalar(arr[src] as number, denom, signedClamp);
-      const py = decodeScalar(arr[src + 1] as number, denom, signedClamp);
-      const pz = decodeScalar(arr[src + 2] as number, denom, signedClamp);
-      out[base] = px;
-      out[base + 1] = py;
-      out[base + 2] = pz;
-      if (px < minX) minX = px;
-      if (py < minY) minY = py;
-      if (pz < minZ) minZ = pz;
-      if (px > maxX) maxX = px;
-      if (py > maxY) maxY = py;
-      if (pz > maxZ) maxZ = pz;
-    }
+  const { arr, stride: sStride, offset: sOff } = pos;
+  const lut = getF16ToF32Lut();
+  for (
+    let i = start, base = start * stride, src = start * sStride + sOff;
+    i < end;
+    i++, base += stride, src += sStride
+  ) {
+    const px = lut[arr[src] as number] as number;
+    const py = lut[arr[src + 1] as number] as number;
+    const pz = lut[arr[src + 2] as number] as number;
+    out[base] = px;
+    out[base + 1] = py;
+    out[base + 2] = pz;
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (pz < minZ) minZ = pz;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+    if (pz > maxZ) maxZ = pz;
   }
   bMin[0] = minX;
   bMin[1] = minY;
@@ -494,6 +747,162 @@ function packPosChunk(
   bMax[0] = maxX;
   bMax[1] = maxY;
   bMax[2] = maxZ;
+}
+
+function packPosChunkUnscaled(
+  out: Float32Array,
+  stride: number,
+  start: number,
+  end: number,
+  pos: TypedAttrView,
+  bMin: [number, number, number],
+  bMax: [number, number, number],
+): void {
+  let minX = bMin[0];
+  let minY = bMin[1];
+  let minZ = bMin[2];
+  let maxX = bMax[0];
+  let maxY = bMax[1];
+  let maxZ = bMax[2];
+  const { arr, stride: sStride, offset: sOff } = pos;
+  for (
+    let i = start, base = start * stride, src = start * sStride + sOff;
+    i < end;
+    i++, base += stride, src += sStride
+  ) {
+    const px = arr[src] as number;
+    const py = arr[src + 1] as number;
+    const pz = arr[src + 2] as number;
+    out[base] = px;
+    out[base + 1] = py;
+    out[base + 2] = pz;
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (pz < minZ) minZ = pz;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+    if (pz > maxZ) maxZ = pz;
+  }
+  bMin[0] = minX;
+  bMin[1] = minY;
+  bMin[2] = minZ;
+  bMax[0] = maxX;
+  bMax[1] = maxY;
+  bMax[2] = maxZ;
+}
+
+function packPosChunkSignedNorm(
+  out: Float32Array,
+  stride: number,
+  start: number,
+  end: number,
+  pos: TypedAttrView,
+  invDenom: number,
+  bMin: [number, number, number],
+  bMax: [number, number, number],
+): void {
+  let minX = bMin[0];
+  let minY = bMin[1];
+  let minZ = bMin[2];
+  let maxX = bMax[0];
+  let maxY = bMax[1];
+  let maxZ = bMax[2];
+  const { arr, stride: sStride, offset: sOff } = pos;
+  for (
+    let i = start, base = start * stride, src = start * sStride + sOff;
+    i < end;
+    i++, base += stride, src += sStride
+  ) {
+    let px = (arr[src] as number) * invDenom;
+    let py = (arr[src + 1] as number) * invDenom;
+    let pz = (arr[src + 2] as number) * invDenom;
+    if (px < -1) px = -1;
+    if (py < -1) py = -1;
+    if (pz < -1) pz = -1;
+    out[base] = px;
+    out[base + 1] = py;
+    out[base + 2] = pz;
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (pz < minZ) minZ = pz;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+    if (pz > maxZ) maxZ = pz;
+  }
+  bMin[0] = minX;
+  bMin[1] = minY;
+  bMin[2] = minZ;
+  bMax[0] = maxX;
+  bMax[1] = maxY;
+  bMax[2] = maxZ;
+}
+
+function packPosChunkUnsignedNorm(
+  out: Float32Array,
+  stride: number,
+  start: number,
+  end: number,
+  pos: TypedAttrView,
+  invDenom: number,
+  bMin: [number, number, number],
+  bMax: [number, number, number],
+): void {
+  let minX = bMin[0];
+  let minY = bMin[1];
+  let minZ = bMin[2];
+  let maxX = bMax[0];
+  let maxY = bMax[1];
+  let maxZ = bMax[2];
+  const { arr, stride: sStride, offset: sOff } = pos;
+  for (
+    let i = start, base = start * stride, src = start * sStride + sOff;
+    i < end;
+    i++, base += stride, src += sStride
+  ) {
+    const px = (arr[src] as number) * invDenom;
+    const py = (arr[src + 1] as number) * invDenom;
+    const pz = (arr[src + 2] as number) * invDenom;
+    out[base] = px;
+    out[base + 1] = py;
+    out[base + 2] = pz;
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (pz < minZ) minZ = pz;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+    if (pz > maxZ) maxZ = pz;
+  }
+  bMin[0] = minX;
+  bMin[1] = minY;
+  bMin[2] = minZ;
+  bMax[0] = maxX;
+  bMax[1] = maxY;
+  bMax[2] = maxZ;
+}
+
+function packPosChunk(
+  out: Float32Array,
+  stride: number,
+  start: number,
+  end: number,
+  pos: TypedAttrView,
+  bMin: [number, number, number],
+  bMax: [number, number, number],
+): void {
+  if (pos.isFloat16) {
+    packPosChunkF16(out, stride, start, end, pos, bMin, bMax);
+    return;
+  }
+  if (pos.denom === 1) {
+    packPosChunkUnscaled(out, stride, start, end, pos, bMin, bMax);
+    return;
+  }
+  const invDenom = 1 / pos.denom;
+  if (pos.signedClamp) {
+    packPosChunkSignedNorm(out, stride, start, end, pos, invDenom, bMin, bMax);
+    return;
+  }
+  packPosChunkUnsignedNorm(out, stride, start, end, pos, invDenom, bMin, bMax);
 }
 
 function packVec3Chunk(
@@ -515,8 +924,21 @@ function packVec3Chunk(
     }
     return;
   }
-  const { arr, stride: sStride, offset: sOff, denom, signedClamp } = view;
-  if (arr instanceof Float32Array && denom === 1) {
+  const { arr, stride: sStride, offset: sOff, denom, signedClamp, isFloat16 } = view;
+  if (isFloat16) {
+    const lut = getF16ToF32Lut();
+    for (
+      let i = start, base = start * stride + dstOff, src = start * sStride + sOff;
+      i < end;
+      i++, base += stride, src += sStride
+    ) {
+      out[base] = lut[arr[src] as number] as number;
+      out[base + 1] = lut[arr[src + 1] as number] as number;
+      out[base + 2] = lut[arr[src + 2] as number] as number;
+    }
+    return;
+  }
+  if (denom === 1) {
     for (
       let i = start, base = start * stride + dstOff, src = start * sStride + sOff;
       i < end;
@@ -528,15 +950,22 @@ function packVec3Chunk(
     }
     return;
   }
-  if (denom === 255 && !signedClamp) {
+  const invDenom = 1 / denom;
+  if (signedClamp) {
     for (
       let i = start, base = start * stride + dstOff, src = start * sStride + sOff;
       i < end;
       i++, base += stride, src += sStride
     ) {
-      out[base] = (arr[src] as number) / 255;
-      out[base + 1] = (arr[src + 1] as number) / 255;
-      out[base + 2] = (arr[src + 2] as number) / 255;
+      let v0 = (arr[src] as number) * invDenom;
+      let v1 = (arr[src + 1] as number) * invDenom;
+      let v2 = (arr[src + 2] as number) * invDenom;
+      if (v0 < -1) v0 = -1;
+      if (v1 < -1) v1 = -1;
+      if (v2 < -1) v2 = -1;
+      out[base] = v0;
+      out[base + 1] = v1;
+      out[base + 2] = v2;
     }
     return;
   }
@@ -545,9 +974,9 @@ function packVec3Chunk(
     i < end;
     i++, base += stride, src += sStride
   ) {
-    out[base] = decodeScalar(arr[src] as number, denom, signedClamp);
-    out[base + 1] = decodeScalar(arr[src + 1] as number, denom, signedClamp);
-    out[base + 2] = decodeScalar(arr[src + 2] as number, denom, signedClamp);
+    out[base] = (arr[src] as number) * invDenom;
+    out[base + 1] = (arr[src + 1] as number) * invDenom;
+    out[base + 2] = (arr[src + 2] as number) * invDenom;
   }
 }
 
@@ -566,8 +995,20 @@ function packVec2Chunk(
     }
     return;
   }
-  const { arr, stride: sStride, offset: sOff, denom, signedClamp } = view;
-  if (arr instanceof Float32Array && denom === 1) {
+  const { arr, stride: sStride, offset: sOff, denom, signedClamp, isFloat16 } = view;
+  if (isFloat16) {
+    const lut = getF16ToF32Lut();
+    for (
+      let i = start, base = start * stride + dstOff, src = start * sStride + sOff;
+      i < end;
+      i++, base += stride, src += sStride
+    ) {
+      out[base] = lut[arr[src] as number] as number;
+      out[base + 1] = lut[arr[src + 1] as number] as number;
+    }
+    return;
+  }
+  if (denom === 1) {
     for (
       let i = start, base = start * stride + dstOff, src = start * sStride + sOff;
       i < end;
@@ -578,13 +1019,29 @@ function packVec2Chunk(
     }
     return;
   }
+  const invDenom = 1 / denom;
+  if (signedClamp) {
+    for (
+      let i = start, base = start * stride + dstOff, src = start * sStride + sOff;
+      i < end;
+      i++, base += stride, src += sStride
+    ) {
+      let v0 = (arr[src] as number) * invDenom;
+      let v1 = (arr[src + 1] as number) * invDenom;
+      if (v0 < -1) v0 = -1;
+      if (v1 < -1) v1 = -1;
+      out[base] = v0;
+      out[base + 1] = v1;
+    }
+    return;
+  }
   for (
     let i = start, base = start * stride + dstOff, src = start * sStride + sOff;
     i < end;
     i++, base += stride, src += sStride
   ) {
-    out[base] = decodeScalar(arr[src] as number, denom, signedClamp);
-    out[base + 1] = decodeScalar(arr[src + 1] as number, denom, signedClamp);
+    out[base] = (arr[src] as number) * invDenom;
+    out[base + 1] = (arr[src + 1] as number) * invDenom;
   }
 }
 
@@ -606,8 +1063,22 @@ function packVec4Chunk(
     }
     return;
   }
-  const { arr, stride: sStride, offset: sOff, itemSize, denom, signedClamp } = view;
+  const { arr, stride: sStride, offset: sOff, itemSize, denom, signedClamp, isFloat16 } = view;
   const hasW = itemSize >= 4;
+  if (isFloat16) {
+    const lut = getF16ToF32Lut();
+    for (
+      let i = start, base = start * stride + dstOff, src = start * sStride + sOff;
+      i < end;
+      i++, base += stride, src += sStride
+    ) {
+      out[base] = lut[arr[src] as number] as number;
+      out[base + 1] = lut[arr[src + 1] as number] as number;
+      out[base + 2] = lut[arr[src + 2] as number] as number;
+      out[base + 3] = hasW ? (lut[arr[src + 3] as number] as number) : defW;
+    }
+    return;
+  }
   if (denom === 1) {
     for (
       let i = start, base = start * stride + dstOff, src = start * sStride + sOff;
@@ -621,15 +1092,37 @@ function packVec4Chunk(
     }
     return;
   }
+  const invDenom = 1 / denom;
+  if (signedClamp) {
+    for (
+      let i = start, base = start * stride + dstOff, src = start * sStride + sOff;
+      i < end;
+      i++, base += stride, src += sStride
+    ) {
+      let v0 = (arr[src] as number) * invDenom;
+      let v1 = (arr[src + 1] as number) * invDenom;
+      let v2 = (arr[src + 2] as number) * invDenom;
+      let v3 = hasW ? (arr[src + 3] as number) * invDenom : defW;
+      if (v0 < -1) v0 = -1;
+      if (v1 < -1) v1 = -1;
+      if (v2 < -1) v2 = -1;
+      if (hasW && v3 < -1) v3 = -1;
+      out[base] = v0;
+      out[base + 1] = v1;
+      out[base + 2] = v2;
+      out[base + 3] = v3;
+    }
+    return;
+  }
   for (
     let i = start, base = start * stride + dstOff, src = start * sStride + sOff;
     i < end;
     i++, base += stride, src += sStride
   ) {
-    out[base] = decodeScalar(arr[src] as number, denom, signedClamp);
-    out[base + 1] = decodeScalar(arr[src + 1] as number, denom, signedClamp);
-    out[base + 2] = decodeScalar(arr[src + 2] as number, denom, signedClamp);
-    out[base + 3] = hasW ? decodeScalar(arr[src + 3] as number, denom, signedClamp) : defW;
+    out[base] = (arr[src] as number) * invDenom;
+    out[base + 1] = (arr[src + 1] as number) * invDenom;
+    out[base + 2] = (arr[src + 2] as number) * invDenom;
+    out[base + 3] = hasW ? (arr[src + 3] as number) * invDenom : defW;
   }
 }
 
@@ -640,10 +1133,22 @@ function packLineColorAlphaChunk(
   end: number,
   colView: TypedAttrView,
 ): void {
-  const { arr, stride: sStride, offset: sOff, itemSize, denom, signedClamp } = colView;
+  const { arr, stride: sStride, offset: sOff, itemSize, denom, signedClamp, isFloat16 } = colView;
   if (itemSize < 4) {
     for (let i = start, base = start * stride + 8; i < end; i++, base += stride) {
       out[base] = 1;
+      out[base + 3] = -1;
+    }
+    return;
+  }
+  if (isFloat16) {
+    const lut = getF16ToF32Lut();
+    for (
+      let i = start, base = start * stride + 8, src = start * sStride + sOff + 3;
+      i < end;
+      i++, base += stride, src += sStride
+    ) {
+      out[base] = lut[arr[src] as number] as number;
       out[base + 3] = -1;
     }
     return;
@@ -659,12 +1164,26 @@ function packLineColorAlphaChunk(
     }
     return;
   }
+  const invDenom = 1 / denom;
+  if (signedClamp) {
+    for (
+      let i = start, base = start * stride + 8, src = start * sStride + sOff + 3;
+      i < end;
+      i++, base += stride, src += sStride
+    ) {
+      let v = (arr[src] as number) * invDenom;
+      if (v < -1) v = -1;
+      out[base] = v;
+      out[base + 3] = -1;
+    }
+    return;
+  }
   for (
     let i = start, base = start * stride + 8, src = start * sStride + sOff + 3;
     i < end;
     i++, base += stride, src += sStride
   ) {
-    out[base] = decodeScalar(arr[src] as number, denom, signedClamp);
+    out[base] = (arr[src] as number) * invDenom;
     out[base + 3] = -1;
   }
 }

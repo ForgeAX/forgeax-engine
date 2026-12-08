@@ -336,4 +336,125 @@ describe('Direct-kernel scene-switch memory & VRAM reclamation', () => {
       kernel.dispose();
     }
   });
+
+  it('clears retained DirectSceneSink rows and scene root on trimPoolTextures without an intervening lobby frame', async () => {
+    if (!isNativeRenderKernelAvailable()) return;
+    const width = 96;
+    const height = 96;
+    const kernel = createNativeRenderKernel({ width, height }).unwrap();
+    const renderer = new WebGPURenderer({
+      forgeax: { mode: 'direct-kernel', kernel, headless: true },
+    });
+    await renderer.init();
+    renderer.setSize(width, height, false);
+
+    try {
+      const cam = new PerspectiveCamera(50, 1, 0.1, 100);
+      cam.position.set(0, 0, 5);
+
+      const sceneA = new Scene();
+      const geoA = new BoxGeometry(1, 1, 1);
+      const matA = new MeshStandardMaterial({ color: 0xaa5522 });
+      sceneA.add(new Mesh(geoA, matA));
+      sceneA.add(new DirectionalLight(0xffffff, 1.5));
+
+      renderer.render(sceneA, cam);
+      await renderer.waitForGPU();
+      const kernelRenderer = renderer.getKernelSceneRenderer();
+      expect(kernelRenderer?.stats().objectCount).toBeGreaterThan(0);
+
+      // Simulate mobile locLeave -> trimPoolTextures() without rendering a lobby scene first.
+      kernelRenderer?.trimPoolTextures();
+      await renderer.waitForGPU();
+      expect(kernelRenderer?.stats().objectCount).toBe(0);
+
+      // Subsequent render of a new scene (or the same scene) transparently re-upserts live objects.
+      const sceneB = new Scene();
+      const geoB = new SphereGeometry(0.8, 12, 10);
+      const matB = new MeshStandardMaterial({ color: 0x2288cc });
+      sceneB.add(new Mesh(geoB, matB));
+      renderer.render(sceneB, cam);
+      await renderer.waitForGPU();
+      expect(kernelRenderer?.stats().objectCount).toBeGreaterThan(0);
+
+      geoA.dispose();
+      matA.dispose();
+      geoB.dispose();
+      matB.dispose();
+    } finally {
+      renderer.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('invokes full KernelStandardSceneRenderer and DirectRendererHost trim when OS memoryPressure calls raw kernel.trimPoolTextures()', async () => {
+    if (!isNativeRenderKernelAvailable()) return;
+    const width = 96;
+    const height = 96;
+    const kernel = createNativeRenderKernel({ width, height }).unwrap();
+    const renderer = new WebGPURenderer({
+      forgeax: { mode: 'direct-kernel', kernel, headless: true },
+    });
+    await renderer.init();
+    renderer.setSize(width, height, false);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = PCFShadowMap;
+
+    try {
+      const cam = new PerspectiveCamera(50, 1, 0.1, 100);
+      cam.position.set(0, 2, 5);
+      cam.lookAt(0, 0, 0);
+
+      const scene = new Scene();
+      const geo = new BoxGeometry(1, 1, 1);
+      const mat = new MeshStandardMaterial({ color: 0x33aa66 });
+      const mesh = new Mesh(geo, mat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      scene.add(mesh);
+      const sun = new DirectionalLight(0xffffff, 2.0);
+      sun.position.set(3, 6, 4);
+      sun.castShadow = true;
+      scene.add(sun);
+
+      renderer.render(scene, cam);
+      await renderer.waitForGPU();
+      const kernelRenderer = renderer.getKernelSceneRenderer();
+      expect(kernelRenderer?.stats().objectCount).toBeGreaterThan(0);
+
+      // Spy on listener invocation count to ensure zero re-entrancy loops.
+      let listenerCalls = 0;
+      const unregisterProbe = kernel.registerTrimListener(() => {
+        listenerCalls += 1;
+      });
+
+      // Simulate native OS memoryPressure calling raw `ctx.kernel.trimPoolTextures()` directly
+      // without going through `KernelStandardSceneRenderer.trimPoolTextures()`.
+      const trimRes = kernel.trimPoolTextures();
+      expect(trimRes.ok).toBe(true);
+      await renderer.waitForGPU();
+      expect(listenerCalls).toBe(1);
+      expect(kernelRenderer?.stats().objectCount).toBe(0);
+
+      // Re-rendering after OS memoryPressure trim must cleanly restore all scene objects.
+      renderer.render(scene, cam);
+      await renderer.waitForGPU();
+      expect(kernelRenderer?.stats().objectCount).toBeGreaterThan(0);
+
+      // Calling renderer.trimPoolTextures() must also invoke the kernel trim once without loops.
+      const rendererTrimRes = kernelRenderer?.trimPoolTextures();
+      expect(rendererTrimRes?.ok).toBe(true);
+      expect(listenerCalls).toBe(2);
+      expect(kernelRenderer?.stats().objectCount).toBe(0);
+
+      unregisterProbe();
+      geo.dispose();
+      mat.dispose();
+    } finally {
+      renderer.dispose();
+      // Calling kernel.trimPoolTextures() after renderer.dispose() must not touch disposed renderer.
+      expect(kernel.trimPoolTextures().ok).toBe(true);
+      kernel.dispose();
+    }
+  });
 });

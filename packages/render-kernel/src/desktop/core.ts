@@ -747,6 +747,8 @@ export class NativeRenderKernel {
   private readonly deltaWriter = new SceneDeltaWriter();
   private readonly recorder = new FrameRecorder();
   private readonly camScratch = new Float32Array(3);
+  private readonly trimListeners = new Set<() => void>();
+  private trimmingPool = false;
   private pendingFrameId = 0;
   private pendingWidth = 1;
   private pendingHeight = 1;
@@ -1098,7 +1100,24 @@ export class NativeRenderKernel {
     return this.wrap('flush', () => this.handle.flush());
   }
 
+  registerTrimListener(listener: () => void): () => void {
+    this.trimListeners.add(listener);
+    return () => {
+      this.trimListeners.delete(listener);
+    };
+  }
+
   trimPoolTextures(): Result<number, KernelError> {
+    if (!this.trimmingPool && this.trimListeners.size > 0) {
+      this.trimmingPool = true;
+      try {
+        for (const listener of Array.from(this.trimListeners)) {
+          listener();
+        }
+      } finally {
+        this.trimmingPool = false;
+      }
+    }
     return this.wrap('trimPoolTextures', () => this.handle.trimPoolTextures());
   }
 
@@ -1164,6 +1183,7 @@ export class NativeRenderKernel {
   }
 
   dispose(): void {
+    this.trimListeners.clear();
     this.handle.dispose();
   }
 }

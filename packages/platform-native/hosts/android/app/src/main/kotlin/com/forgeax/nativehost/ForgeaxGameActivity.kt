@@ -113,22 +113,55 @@ open class ForgeaxGameActivity : Activity(), SurfaceHolder.Callback, Choreograph
         super.onDestroy()
     }
 
-    private fun dispatchTouchEventToNative(ev: MotionEvent) {
-        val action = when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> "down"
-            MotionEvent.ACTION_MOVE -> "move"
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> "up"
-            MotionEvent.ACTION_CANCEL -> "cancel"
-            else -> return
-        }
-        val idx = ev.actionIndex
+    private fun emitTouchPointer(action: String, pointerId: Int, px: Double, py: Double, density: Double) {
+        val scale = if (density > 0.0) density else 1.0
         val payload = JSONObject().apply {
             put("action", action)
-            put("pointerId", ev.getPointerId(idx))
-            put("x", ev.getX(idx).toDouble())
-            put("y", ev.getY(idx).toDouble())
+            put("pointerId", pointerId)
+            put("x", px)
+            put("y", py)
+            put("logicalX", px / scale)
+            put("logicalY", py / scale)
         }
         ForgeaxNativeBridge.emitToJs("forgeax.input", "touch", payload.toString())
+    }
+
+    private fun dispatchTouchEventToNative(ev: MotionEvent) {
+        val density = resources.displayMetrics.density.toDouble()
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_CANCEL -> {
+                val action = if (ev.actionMasked == MotionEvent.ACTION_MOVE) "move" else "cancel"
+                for (i in 0 until ev.pointerCount) {
+                    emitTouchPointer(
+                        action,
+                        ev.getPointerId(i) + 1,
+                        ev.getX(i).toDouble(),
+                        ev.getY(i).toDouble(),
+                        density,
+                    )
+                }
+            }
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val idx = ev.actionIndex
+                emitTouchPointer(
+                    "down",
+                    ev.getPointerId(idx) + 1,
+                    ev.getX(idx).toDouble(),
+                    ev.getY(idx).toDouble(),
+                    density,
+                )
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                val idx = ev.actionIndex
+                emitTouchPointer(
+                    "up",
+                    ev.getPointerId(idx) + 1,
+                    ev.getX(idx).toDouble(),
+                    ev.getY(idx).toDouble(),
+                    density,
+                )
+            }
+        }
     }
 
     private external fun nativeRegisterAssetManager(assetManager: AssetManager)

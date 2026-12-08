@@ -162,17 +162,39 @@ function attachIframeStub(
 }
 
 export interface CreateNativeDocumentProxyOptions {
-  readonly blitzUi: Pick<BlitzUi, 'document' | 'loadResources'>;
+  readonly blitzUi: Pick<BlitzUi, 'document' | 'loadResources'> &
+    Partial<Pick<BlitzUi, 'elementFromPoint'>>;
   readonly origin: string;
   readonly gpuCapsProbe: Record<string, unknown>;
   readonly getImageCtor: () => (new (width?: number, height?: number) => unknown) | null;
   readonly onIframeSrc?: NativeIframeSrcHandler;
+  readonly onVideoElement?: (el: Record<string, unknown>) => void;
   readonly getPointerLockElement?: () => Element | null;
   readonly exitPointerLock?: () => void;
   readonly getFullscreenElement?: () => Element | null;
   readonly fullscreenEnabled?: boolean;
   readonly exitFullscreen?: () => Promise<void>;
   readonly getHidden?: () => boolean;
+}
+
+const UNHANDLED_DOCUMENT_PROP = Symbol('unhandledDocumentProp');
+
+function readNativeDocumentStateProp(
+  prop: string | symbol,
+  target: Record<string, unknown>,
+  options: CreateNativeDocumentProxyOptions,
+): unknown {
+  if (prop === 'defaultView') {
+    return (globalThis as unknown as { window?: unknown }).window ?? null;
+  }
+  if (prop === 'hidden') return options.getHidden?.() ?? false;
+  if (prop === 'visibilityState') return options.getHidden?.() ? 'hidden' : 'visible';
+  if (prop === 'pointerLockElement') return options.getPointerLockElement?.() ?? null;
+  if (prop === 'fullscreenElement') return options.getFullscreenElement?.() ?? null;
+  if (prop === 'activeElement') {
+    return 'activeElement' in target ? (target.activeElement ?? null) : null;
+  }
+  return UNHANDLED_DOCUMENT_PROP;
 }
 
 export function createNativeDocumentProxy(options: CreateNativeDocumentProxyOptions): Document {
@@ -198,26 +220,23 @@ export function createNativeDocumentProxy(options: CreateNativeDocumentProxyOpti
 
   const staticProps: Record<string, unknown> = {
     hasFocus: () => !(options.getHidden?.() ?? false),
-    activeElement: null,
     baseURI: baseUri,
     referrer: '',
     fullscreenEnabled: options.fullscreenEnabled ?? false,
     exitPointerLock: options.exitPointerLock ?? (() => {}),
     exitFullscreen: options.exitFullscreen ?? (async () => {}),
     execCommand: () => false,
-    elementFromPoint: () => null,
     fonts: docFonts,
   };
 
   return new Proxy(blitzDoc as unknown as Record<string, unknown>, {
     get(target, prop, receiver) {
-      if (prop === 'defaultView') {
-        return (globalThis as unknown as { window?: unknown }).window ?? null;
+      const stateProp = readNativeDocumentStateProp(prop, target, options);
+      if (stateProp !== UNHANDLED_DOCUMENT_PROP) return stateProp;
+      if (prop === 'elementFromPoint') {
+        return (x: number, y: number) =>
+          typeof blitzUi.elementFromPoint === 'function' ? blitzUi.elementFromPoint(x, y) : null;
       }
-      if (prop === 'hidden') return options.getHidden?.() ?? false;
-      if (prop === 'visibilityState') return options.getHidden?.() ? 'hidden' : 'visible';
-      if (prop === 'pointerLockElement') return options.getPointerLockElement?.() ?? null;
-      if (prop === 'fullscreenElement') return options.getFullscreenElement?.() ?? null;
       if (prop === 'createElement') {
         return (tag: string, ...rest: unknown[]) => {
           const el = (origCreateElement as (t: string, ...a: unknown[]) => Record<string, unknown>)(
@@ -227,7 +246,10 @@ export function createNativeDocumentProxy(options: CreateNativeDocumentProxyOpti
           const lower = typeof tag === 'string' ? tag.toLowerCase() : '';
           if (lower === 'canvas') attachGpuCapsProbe(el, gpuCapsProbe);
           else if (lower === 'iframe') attachIframeStub(el, originHref, onIframeSrc);
-          else if (lower === 'video' || lower === 'audio') attachMediaElementStub(el);
+          else if (lower === 'video') {
+            if (options.onVideoElement) options.onVideoElement(el);
+            else attachMediaElementStub(el);
+          } else if (lower === 'audio') attachMediaElementStub(el);
           return el;
         };
       }
@@ -274,6 +296,7 @@ export const DOM_WINDOW_FORWARDED_EVENTS = new Set<string>([
   'mousemove',
   'mouseup',
   'click',
+  'dblclick',
   'wheel',
 ]);
 
@@ -325,15 +348,113 @@ function createMemorySessionStorage(): Storage {
   };
 }
 
-function createNativeMatchMedia(mobile: boolean) {
+function evaluateInteractionMediaFeature(
+  name: string,
+  value: string,
+  mobile: boolean,
+): boolean | null | undefined {
+  if (name === 'pointer' || name === 'any-pointer') {
+    if (value === 'coarse') return mobile;
+    if (value === 'fine') return !mobile;
+    if (value === 'none') return false;
+    return null;
+  }
+  if (name === 'hover' || name === 'any-hover') {
+    if (value === 'none') return mobile;
+    if (value === 'hover') return !mobile;
+    return null;
+  }
+  return undefined;
+}
+
+function evaluateViewportMediaFeature(
+  name: string,
+  value: string,
+  viewport: NativeViewportState,
+): boolean | null {
+  if (name === 'orientation') {
+    const landscape = viewport.logicalWidth >= viewport.logicalHeight;
+    if (value === 'landscape') return landscape;
+    if (value === 'portrait') return !landscape;
+    return null;
+  }
+  const pxMatch = /^(-?(?:\d+\.?\d*|\.\d+))\s*px$/i.exec(value);
+  if (pxMatch) {
+    const px = Number(pxMatch[1]);
+    if (name === 'min-width') return viewport.logicalWidth >= px;
+    if (name === 'max-width') return viewport.logicalWidth <= px;
+    if (name === 'min-height') return viewport.logicalHeight >= px;
+    if (name === 'max-height') return viewport.logicalHeight <= px;
+  }
+  return null;
+}
+
+function evaluateMediaFeature(
+  rawFeature: string,
+  mobile: boolean,
+  viewport: NativeViewportState,
+): boolean | null {
+  const m = /^\s*([a-z-]+)\s*(?::\s*([^)]+))?\s*$/i.exec(rawFeature);
+  const rawName = m?.[1];
+  if (!m || rawName === undefined) return null;
+  const name = rawName.toLowerCase();
+  const value = (m[2] ?? '').trim().toLowerCase();
+  const interaction = evaluateInteractionMediaFeature(name, value, mobile);
+  if (interaction !== undefined) return interaction;
+  if (name === 'prefers-reduced-motion') {
+    if (value === 'no-preference') return true;
+    if (value === 'reduce') return false;
+    return null;
+  }
+  return evaluateViewportMediaFeature(name, value, viewport);
+}
+
+function evaluateMediaQueryList(
+  query: string,
+  mobile: boolean,
+  viewport: NativeViewportState,
+): boolean {
+  const branches = query
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (branches.length === 0) return false;
+  for (const branch of branches) {
+    const negated = /^not\s+/i.test(branch);
+    const body = branch.replace(/^(?:not|only)\s+/i, '').trim();
+    const parts = body.split(/\s+and\s+/i).map((p) => p.trim());
+    let branchMatched = true;
+    for (const part of parts) {
+      if (!part || /^all$/i.test(part) || /^screen$/i.test(part)) continue;
+      if (/^print$/i.test(part)) {
+        branchMatched = false;
+        break;
+      }
+      const paren = /^\((.+)\)$/.exec(part);
+      const inner = paren?.[1];
+      if (inner === undefined) {
+        branchMatched = false;
+        break;
+      }
+      const res = evaluateMediaFeature(inner, mobile, viewport);
+      if (res !== true) {
+        branchMatched = false;
+        break;
+      }
+    }
+    if (negated ? !branchMatched : branchMatched) return true;
+  }
+  return false;
+}
+
+function createNativeMatchMedia(mobile: boolean, viewport: NativeViewportState) {
   return (query: string) => {
     const q = String(query);
-    const coarse = /\bpointer\s*:\s*coarse\b|\bhover\s*:\s*none\b/i.test(q);
-    const fine = /\bpointer\s*:\s*fine\b|\bhover\s*:\s*hover\b/i.test(q);
-    const matches = mobile ? coarse && !fine : fine && !coarse;
     return {
       media: q,
-      matches,
+      get matches() {
+        return evaluateMediaQueryList(q, mobile, viewport);
+      },
       onchange: null,
       addEventListener() {},
       removeEventListener() {},
@@ -350,7 +471,7 @@ export function createNativeWindowShim(
   const rafQueue = new Map<number, (time: number) => void>();
   let nextRafId = 1;
   const sessionStorage = createMemorySessionStorage();
-  const matchMedia = createNativeMatchMedia(mobile);
+  const matchMedia = createNativeMatchMedia(mobile, viewport);
   const domEvents = installNativeDomEventConstructors(target);
   const cssNamespace = target.CSS ?? NativeCSS;
   const visualViewport = Object.defineProperties(new EventTarget(), {

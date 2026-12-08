@@ -2577,7 +2577,25 @@ bool V8Host::RunClassicScript(const std::string& source_code,
 void V8Host::PostTask(std::function<void(V8Host&)> task) {
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
-    pending_tasks_.push_back(std::move(task));
+    pending_tasks_.push_back(PendingTask{std::move(task), -1});
+  }
+  queue_cv_.notify_one();
+}
+
+void V8Host::PostCoalescedTouchMove(int64_t pointer_id, std::function<void(V8Host&)> task) {
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    for (auto it = pending_tasks_.rbegin(); it != pending_tasks_.rend(); ++it) {
+      if (it->coalesced_touch_move_pointer_id < 0) {
+        // Non-move tasks (down/up/cancel/lifecycle/etc.) act as ordering barriers.
+        break;
+      }
+      if (it->coalesced_touch_move_pointer_id == pointer_id) {
+        it->fn = std::move(task);
+        return;
+      }
+    }
+    pending_tasks_.push_back(PendingTask{std::move(task), pointer_id});
   }
   queue_cv_.notify_one();
 }
@@ -2736,10 +2754,51 @@ void V8Host::ResolveBridgeCall(uint64_t call_id, BridgeCallResult result) {
   });
 }
 
+namespace {
+
+int64_t ExtractCoalescableTouchMovePointerId(const std::string& plugin,
+                                             const std::string& event_name,
+                                             const std::string& payload_json) {
+  if (plugin != "forgeax.input" || event_name != "touch" || payload_json.empty()) {
+    return -1;
+  }
+  const size_t action_key = payload_json.find("\"action\"");
+  if (action_key == std::string::npos) return -1;
+  size_t pos = payload_json.find(':', action_key + 8);
+  if (pos == std::string::npos) return -1;
+  ++pos;
+  while (pos < payload_json.size() &&
+         (payload_json[pos] == ' ' || payload_json[pos] == '\t')) {
+    ++pos;
+  }
+  if (payload_json.compare(pos, 6, "\"move\"") != 0) return -1;
+
+  const size_t pid_key = payload_json.find("\"pointerId\"");
+  if (pid_key == std::string::npos) return -1;
+  pos = payload_json.find(':', pid_key + 11);
+  if (pos == std::string::npos) return -1;
+  ++pos;
+  while (pos < payload_json.size() &&
+         (payload_json[pos] == ' ' || payload_json[pos] == '\t')) {
+    ++pos;
+  }
+  if (pos >= payload_json.size() || payload_json[pos] < '0' || payload_json[pos] > '9') {
+    return -1;
+  }
+  char* end = nullptr;
+  const long long parsed = std::strtoll(payload_json.c_str() + pos, &end, 10);
+  if (end == payload_json.c_str() + pos || parsed < 0) return -1;
+  return static_cast<int64_t>(parsed);
+}
+
+}  // namespace
+
 void V8Host::EmitBridgeEvent(const std::string& plugin,
                              const std::string& event_name,
                              const std::string& payload_json) {
-  PostTask([plugin, event_name, payload_json](V8Host& host) {
+  const int64_t touch_move_pid =
+      ExtractCoalescableTouchMovePointerId(plugin, event_name, payload_json);
+  auto task = [plugin, event_name, payload_json](V8Host& host) {
     if (host.bridge_subscribers_.empty()) return;
     v8::Isolate* iso = host.isolate_;
     v8::HandleScope hs(iso);
@@ -2794,7 +2853,12 @@ void V8Host::EmitBridgeEvent(const std::string& plugin,
         tc.Reset();
       }
     }
-  });
+  };
+  if (touch_move_pid >= 0) {
+    PostCoalescedTouchMove(touch_move_pid, std::move(task));
+  } else {
+    PostTask(std::move(task));
+  }
 }
 
 void V8Host::OnPromiseReject(v8::PromiseRejectMessage message) {
@@ -2877,7 +2941,7 @@ void V8Host::OnGcEpilogue(v8::Isolate* isolate, v8::GCType type, v8::GCCallbackF
 }
 
 void V8Host::DrainCrossThreadTasks(PumpTraceSample* trace) {
-  std::deque<std::function<void(V8Host&)>> batch;
+  std::deque<PendingTask> batch;
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     batch.swap(pending_tasks_);
@@ -2885,15 +2949,15 @@ void V8Host::DrainCrossThreadTasks(PumpTraceSample* trace) {
   if (trace) {
     trace->xthread_n = static_cast<uint32_t>(batch.size());
   }
-  for (auto& fn : batch) {
+  for (auto& item : batch) {
     if (IsStopping()) break;
     if (trace) {
       const double t0 = MonotonicNowMs();
-      fn(*this);
+      item.fn(*this);
       const double dt = MonotonicNowMs() - t0;
       if (dt > trace->xthread_max_ms) trace->xthread_max_ms = dt;
     } else {
-      fn(*this);
+      item.fn(*this);
     }
   }
 }

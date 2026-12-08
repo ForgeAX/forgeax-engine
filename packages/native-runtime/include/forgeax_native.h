@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x109ca7a77bd3d621
+// ABI_HASH: 0x715a2ef0f2885d66
 
 #ifndef FORGEAX_NATIVE_H
 #define FORGEAX_NATIVE_H
@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 #define FORGEAX_NATIVE_ABI_VERSION 2u
-#define FORGEAX_NATIVE_ABI_HASH UINT64_C(0x109ca7a77bd3d621)
+#define FORGEAX_NATIVE_ABI_HASH UINT64_C(0x715a2ef0f2885d66)
 
 typedef struct ForgeaxByteSlice {
   const uint8_t* ptr;
@@ -93,6 +93,7 @@ int32_t forgeax_canvas2d_upload_to_kernel(uint64_t canvas, uint64_t kernel, uint
 int32_t forgeax_ui_create(ForgeaxByteSlice html, uint32_t width, uint32_t height, double scale, ForgeaxByteSlice font_bytes, ForgeaxByteSlice font_family, ForgeaxByteSlice base_url, uint64_t* out_value);
 int32_t forgeax_ui_dispose(uint64_t doc);
 int32_t forgeax_ui_add_font(uint64_t doc, ForgeaxByteSlice font_bytes, ForgeaxByteSlice family_name);
+int32_t forgeax_ui_resource_response(uint64_t doc, uint32_t id, ForgeaxByteSlice bytes);
 int32_t forgeax_ui_apply_mutations(uint64_t doc, ForgeaxByteSlice mutation_bytes, uint32_t* out_value);
 int32_t forgeax_ui_query_json(uint64_t doc, ForgeaxByteSlice op, ForgeaxByteSlice args_json, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_ui_paint_rgba(uint64_t doc, ForgeaxOwnedBytes* out_value);
@@ -107,6 +108,7 @@ int32_t forgeax_codec_decode_meshopt_sync(uint32_t count, uint32_t stride, Forge
 int32_t forgeax_codec_decode_draco_sync(ForgeaxByteSlice bytes, ForgeaxByteSlice config_json, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_video_open(ForgeaxByteSlice path, uint8_t looping, uint64_t* out_value);
 int32_t forgeax_video_poll(uint64_t video, double time_ms, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_video_poll_into_texture(uint64_t video, double time_ms, uint64_t kernel, uint32_t tex_id, uint32_t revision, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_video_close(uint64_t video);
 int32_t forgeax_io_mount_asset_root(ForgeaxByteSlice path);
 int32_t forgeax_io_mount_data_root(ForgeaxByteSlice path);

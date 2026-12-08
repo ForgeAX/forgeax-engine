@@ -1,6 +1,21 @@
 import { MeshStandardNodeMaterial } from 'three/src/materials/nodes/NodeMaterials.js';
-import { Color } from 'three/src/Three.Core.js';
-import { color, Fn, float, mix, uniform, uv, vec3 } from 'three/src/Three.TSL.js';
+import { modelNormalMatrix } from 'three/src/nodes/accessors/ModelNode.js';
+import { screenSize, viewport } from 'three/src/nodes/display/ScreenNode.js';
+import PhysicalLightingModel from 'three/src/nodes/functions/PhysicalLightingModel.js';
+import { Color, DataArrayTexture, DataTexture, Vector3 } from 'three/src/Three.Core.js';
+import {
+  color,
+  dFdx,
+  dFdy,
+  Fn,
+  float,
+  materialReference,
+  mix,
+  normalView,
+  uniform,
+  uv,
+  vec3,
+} from 'three/src/Three.TSL.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   clearDirectNodeSurfaceTemplateCache,
@@ -299,5 +314,231 @@ describe('DirectNodeSurface persistent TSL->WGSL template disk cache', () => {
     expect(stats.aotSeedHits).toBe(0);
     expect(stats.aotSeedEntries).toBe(0);
     expect(stats.misses).toBe(1);
+  });
+
+  it('caches shared MaterialReferenceNode across materials while distinguishing texture kinds', () => {
+    const backing = createMemoryBacking();
+    setDirectTslTemplateStore(backing.store);
+    clearDirectNodeSurfaceTemplateCache();
+
+    const sharedTintRef = materialReference('userData.tint', 'vec3');
+    const sharedTexRef = materialReference('userData.albedo', 'texture');
+
+    const make2dTex = () => new DataTexture(new Uint8Array(4), 1, 1);
+    const makeArrTex = () => new DataArrayTexture(new Uint8Array(8), 1, 1, 2);
+
+    const matA = new MeshStandardNodeMaterial();
+    matA.userData = { tint: new Vector3(1, 0, 0), albedo: make2dTex() };
+    matA.colorNode = (sharedTexRef as unknown as { rgb: { mul(v: unknown): unknown } }).rgb.mul(
+      sharedTintRef,
+    ) as never;
+
+    const matB = new MeshStandardNodeMaterial();
+    matB.userData = { tint: new Vector3(0, 1, 0), albedo: make2dTex() };
+    matB.colorNode = (sharedTexRef as unknown as { rgb: { mul(v: unknown): unknown } }).rgb.mul(
+      sharedTintRef,
+    ) as never;
+
+    const matArr = new MeshStandardNodeMaterial();
+    matArr.userData = { tint: new Vector3(0, 0, 1), albedo: makeArrTex() };
+    matArr.colorNode = (sharedTexRef as unknown as { rgb: { mul(v: unknown): unknown } }).rgb.mul(
+      sharedTintRef,
+    ) as never;
+
+    const planA = prepareDirectNodeSurface(matA, false);
+    expect(planA).toBeDefined();
+    // After compiling matA, sharedTexRef.reference points to matA; matB must still hit template cache.
+    const planB = prepareDirectNodeSurface(matB, false);
+    expect(planB).toBeDefined();
+    expect(planB?.shaderKey).toBe(planA?.shaderKey);
+    expect(getDirectNodeSurfaceTemplateCacheStats().hits).toBe(1);
+
+    // Different texture kind (DataArrayTexture vs 2D) must produce a distinct walk key, never collide.
+    const planArr = prepareDirectNodeSurface(matArr, false);
+    expect(planArr).toBeDefined();
+    expect(getDirectNodeSurfaceTemplateCacheStats().hits).toBe(1);
+    expect(getDirectNodeSurfaceTemplateCacheStats().misses).toBe(2);
+  });
+
+  it('walks deep TSL chains (>64 hops) without bailing out of template caching', () => {
+    setDirectTslTemplateStore(null);
+    clearDirectNodeSurfaceTemplateCache();
+
+    const buildDeepChain = (uGain: ReturnType<typeof uniform>) => {
+      let node = float(0.1).add(uGain);
+      for (let i = 0; i < 80; i++) {
+        node = node.mul(0.99).add(0.01);
+      }
+      return vec3(node, node, node);
+    };
+
+    const mat1 = new MeshStandardNodeMaterial();
+    mat1.colorNode = buildDeepChain(uniform(0.2));
+    const mat2 = new MeshStandardNodeMaterial();
+    mat2.colorNode = buildDeepChain(uniform(0.7));
+
+    const p1 = prepareDirectNodeSurface(mat1, false);
+    const p2 = prepareDirectNodeSurface(mat2, false);
+    expect(p1).toBeDefined();
+    expect(p2).toBeDefined();
+    expect(p2?.shaderKey).toBe(p1?.shaderKey);
+    expect(getDirectNodeSurfaceTemplateCacheStats().hits).toBe(1);
+  });
+
+  it('hoists dFdx/dFdy(normalView) out of custom direct lighting loops and caches isomorphic custom LightingModel materials', () => {
+    setDirectTslTemplateStore(null);
+    clearDirectNodeSurfaceTemplateCache();
+
+    class TestFoliageLightingModel extends PhysicalLightingModel {
+      override direct(
+        input: {
+          lightDirection: unknown;
+          lightColor: { mul(v: unknown): unknown };
+          reflectedLight: { directSpecular: { addAssign(v: unknown): void } };
+        },
+        builder: { material: { foliageGainNode?: unknown } },
+      ) {
+        const dnx = dFdx(normalView);
+        const dny = dFdy(normalView);
+        const nVar = dnx.dot(dnx).add(dny.dot(dny));
+        const gain = (builder.material.foliageGainNode ?? float(0.5)) as ReturnType<typeof float>;
+        const specAA = float(1.0).div(float(1.0).add(nVar.mul(3.4)));
+        input.reflectedLight.directSpecular.addAssign(input.lightColor.mul(gain.mul(specAA)));
+      }
+    }
+
+    class TestFoliageNodeMaterial extends MeshStandardNodeMaterial {
+      foliageGainNode: ReturnType<typeof uniform>;
+      constructor(gain: number) {
+        super();
+        this.foliageGainNode = uniform(gain);
+      }
+      override setupLightingModel() {
+        return new TestFoliageLightingModel();
+      }
+    }
+
+    const f1 = new TestFoliageNodeMaterial(0.25);
+    f1.colorNode = color(0x33aa44);
+    const f2 = new TestFoliageNodeMaterial(0.85);
+    f2.colorNode = color(0x33aa44);
+
+    const p1 = prepareDirectNodeSurface(f1, false);
+    expect(p1).toBeDefined();
+    const wgsl = p1?.wgsl ?? '';
+    // Derivative calls must be hoisted before the dynamic light loop and absent from forgeax_tsl_lm_direct.
+    expect(wgsl).toContain('let _lm_dnx_view = dpdx(_lm_n_view);');
+    expect(wgsl).toContain('let _lm_dny_view = dpdy(_lm_n_view);');
+    const fnStart = wgsl.indexOf('fn forgeax_tsl_lm_direct(');
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnEnd = wgsl.indexOf('\n}\n', fnStart);
+    const lmFnBody = wgsl.slice(fnStart, fnEnd > fnStart ? fnEnd : fnStart + 2000);
+    expect(lmFnBody).not.toMatch(/\bdpdx(?:Coarse|Fine)?\s*\(/);
+    expect(lmFnBody).not.toMatch(/\bdpdy(?:Coarse|Fine)?\s*\(/);
+
+    // Second isomorphic custom LightingModel material must hit template cache with live uniform rebinding.
+    const p2 = prepareDirectNodeSurface(f2, false);
+    expect(p2).toBeDefined();
+    expect(p2?.shaderKey).toBe(p1?.shaderKey);
+    expect(getDirectNodeSurfaceTemplateCacheStats().hits).toBe(1);
+
+    const buf1 = new Float32Array(Math.max(4, (p1?.extraVec4Count ?? 1) * 4));
+    const buf2 = new Float32Array(Math.max(4, (p2?.extraVec4Count ?? 1) * 4));
+    if (p1 && p2) {
+      packDirectNodeSurfaceExtraParams(f1, p1, 0, buf1);
+      packDirectNodeSurfaceExtraParams(f2, p2, 0, buf2);
+    }
+    expect(Array.from(buf1).some((v) => Math.abs(v - 0.25) < 1e-5)).toBe(true);
+    expect(Array.from(buf2).some((v) => Math.abs(v - 0.85) < 1e-5)).toBe(true);
+  });
+
+  it('persists and rebinds ScreenNode, modelNormalMatrix, and self-materialReference templates across restarts', () => {
+    const backing = createMemoryBacking();
+    setDirectTslTemplateStore(backing.store);
+    clearDirectNodeSurfaceTemplateCache();
+
+    const makeMat = (gain: number) => {
+      const m = new MeshStandardNodeMaterial();
+      m.userData = { gain };
+      const selfGain = materialReference('userData.gain', 'float', m);
+      const scr = (screenSize as unknown as { x: { add(v: unknown): unknown } }).x.add(
+        (viewport as unknown as { z: unknown }).z,
+      );
+      const mn = (modelNormalMatrix as unknown as { mul(v: unknown): { x: unknown } }).mul(
+        vec3(0, 1, 0),
+      ).x;
+      m.colorNode = vec3(
+        selfGain,
+        (scr as { mul(v: unknown): unknown }).mul(float(0.0001)),
+        mn,
+      ) as never;
+      return m;
+    };
+
+    const m1 = makeMat(0.25);
+    const p1 = prepareDirectNodeSurface(m1, false);
+    expect(p1).toBeDefined();
+    flushDirectTslTemplateDiskCache();
+    expect(backing.saves).toBe(1);
+
+    // Simulate process restart with empty memory cache and persisted disk cache.
+    const warmBacking = createMemoryBacking(backing.blob);
+    setDirectTslTemplateStore(warmBacking.store);
+    clearDirectNodeSurfaceTemplateCache();
+
+    const m2 = makeMat(0.75);
+    const p2 = prepareDirectNodeSurface(m2, false);
+    expect(p2).toBeDefined();
+    expect(p2?.shaderKey).toBe(p1?.shaderKey);
+    const stats = getDirectNodeSurfaceTemplateCacheStats();
+    expect(stats.diskHits).toBe(1);
+    expect(stats.hits).toBe(1);
+    expect(stats.misses).toBe(0);
+
+    const buf = new Float32Array(Math.max(4, (p2?.extraVec4Count ?? 1) * 4));
+    if (p2) packDirectNodeSurfaceExtraParams(m2, p2, 0, buf);
+    expect(Array.from(buf).some((v) => Math.abs(v - 0.75) < 1e-5)).toBe(true);
+  });
+
+  it('streaming 128-bit TSL walk distinguishes constants, -0 vs +0, and extra dynamic node keys', () => {
+    setDirectTslTemplateStore(null);
+    clearDirectNodeSurfaceTemplateCache();
+
+    const mPlus0 = new MeshStandardNodeMaterial();
+    mPlus0.colorNode = vec3(float(0.0), float(0.5), float(1.0));
+    const mMinus0 = new MeshStandardNodeMaterial();
+    const negZeroConst = float(0.0);
+    (negZeroConst as unknown as { value: number }).value = -0.0;
+    mMinus0.colorNode = vec3(negZeroConst, float(0.5), float(1.0));
+    const mDiffConst = new MeshStandardNodeMaterial();
+    mDiffConst.colorNode = vec3(float(0.25), float(0.5), float(1.0));
+    const mExtraProp = new MeshStandardNodeMaterial();
+    const extraNode = vec3(float(0.0), float(0.5), float(1.0));
+    (extraNode as unknown as Record<string, unknown>).customVariantFlag = 'alt';
+    mExtraProp.colorNode = extraNode;
+
+    const pPlus0 = prepareDirectNodeSurface(mPlus0, false);
+    const pMinus0 = prepareDirectNodeSurface(mMinus0, false);
+    const pDiffConst = prepareDirectNodeSurface(mDiffConst, false);
+    const pExtraProp = prepareDirectNodeSurface(mExtraProp, false);
+
+    expect(pPlus0).toBeDefined();
+    expect(pMinus0).toBeDefined();
+    expect(pDiffConst).toBeDefined();
+    expect(pExtraProp).toBeDefined();
+    // All four must miss the template cache (zero false collisions across -0/+0, constants, or dynamic keys).
+    const stats = getDirectNodeSurfaceTemplateCacheStats();
+    expect(stats.hits).toBe(0);
+    expect(stats.misses).toBe(4);
+    expect(pDiffConst?.shaderKey).not.toBe(pPlus0?.shaderKey);
+
+    // An identical copy of mExtraProp with the same extra dynamic key must hit cleanly.
+    const mExtraProp2 = new MeshStandardNodeMaterial();
+    const extraNode2 = vec3(float(0.0), float(0.5), float(1.0));
+    (extraNode2 as unknown as Record<string, unknown>).customVariantFlag = 'alt';
+    mExtraProp2.colorNode = extraNode2;
+    const pExtraProp2 = prepareDirectNodeSurface(mExtraProp2, false);
+    expect(pExtraProp2?.shaderKey).toBe(pExtraProp?.shaderKey);
+    expect(getDirectNodeSurfaceTemplateCacheStats().hits).toBe(1);
   });
 });

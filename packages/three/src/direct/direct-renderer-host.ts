@@ -357,6 +357,7 @@ export class ThreeDirectKernelHost {
   /** Releases regenerable host-owned transient GPU/CPU caches during `trimPoolTextures()`. */
   trimTransientResources(): void {
     if (this.disposed) return;
+    this.sceneSink?.clearRetainedScene();
     const assets = this.kernel?.assets as KernelAssetApi | undefined;
     if (assets !== undefined && this.rotatedEnvCube !== undefined) {
       assets.destroyTexture(this.rotatedEnvCube.textureId);
@@ -1133,6 +1134,10 @@ export class ThreeDirectKernelHost {
     const previous = this.canvasFrame;
     if (previous?.width === width && previous.height === height) return previous;
     const assets = this.getAssets();
+    if (previous !== undefined) {
+      this.canvasFrame = undefined;
+      assets.destroyTexture(previous.id);
+    }
     const created = assets.createTexture({
       width,
       height,
@@ -1142,7 +1147,6 @@ export class ThreeDirectKernelHost {
     });
     if (!created.ok) throw created.error;
     this.canvasFrame = { id: created.value, width, height };
-    if (previous !== undefined) assets.destroyTexture(previous.id);
     return this.canvasFrame;
   }
 
@@ -1673,6 +1677,7 @@ export class ThreeDirectKernelHost {
     const syncRes = sink.syncScene(scene, {
       shadowMapEnabled: passCtx.shadowEnabled,
       shadowMapAutoUpdate: passCtx.shadowAutoUpdate,
+      shadowMapType: passCtx.shadowMapType,
       updateMatrices: options.updateMatrices,
       cameraMatrixWorld: camera.matrixWorld.elements,
       cameraProjectionMatrix: camera.projectionMatrix.elements,

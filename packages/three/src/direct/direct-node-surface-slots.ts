@@ -35,47 +35,88 @@ export interface CustomMaterialHookFlags {
   readonly hasCustomLightingModel: boolean;
 }
 
+const NO_CUSTOM_MATERIAL_HOOKS: CustomMaterialHookFlags = {
+  hasCustomSpecular: false,
+  hasCustomVariants: false,
+  hasCustomLightingModel: false,
+};
+
+const STD_SETUP_SPECULAR = (
+  MeshStandardNodeMaterial.prototype as unknown as Record<string, unknown>
+).setupSpecular;
+const PHYS_SETUP_SPECULAR = (
+  MeshPhysicalNodeMaterial.prototype as unknown as Record<string, unknown>
+).setupSpecular;
+const NODE_SETUP_SPECULAR = (NodeMaterial.prototype as unknown as Record<string, unknown>)
+  .setupSpecular;
+
+const STD_SETUP_VARIANTS = (
+  MeshStandardNodeMaterial.prototype as unknown as Record<string, unknown>
+).setupVariants;
+const PHYS_SETUP_VARIANTS = (
+  MeshPhysicalNodeMaterial.prototype as unknown as Record<string, unknown>
+).setupVariants;
+const LAMB_SETUP_VARIANTS = (
+  MeshLambertNodeMaterial.prototype as unknown as Record<string, unknown>
+).setupVariants;
+const PHONG_SETUP_VARIANTS = (MeshPhongNodeMaterial.prototype as unknown as Record<string, unknown>)
+  .setupVariants;
+const BASIC_SETUP_VARIANTS = (MeshBasicNodeMaterial.prototype as unknown as Record<string, unknown>)
+  .setupVariants;
+const NODE_SETUP_VARIANTS = (NodeMaterial.prototype as unknown as Record<string, unknown>)
+  .setupVariants;
+
+const STD_SETUP_LIGHTING_MODEL = (
+  MeshStandardNodeMaterial.prototype as unknown as Record<string, unknown>
+).setupLightingModel;
+const PHYS_SETUP_LIGHTING_MODEL = (
+  MeshPhysicalNodeMaterial.prototype as unknown as Record<string, unknown>
+).setupLightingModel;
+const LAMB_SETUP_LIGHTING_MODEL = (
+  MeshLambertNodeMaterial.prototype as unknown as Record<string, unknown>
+).setupLightingModel;
+const PHONG_SETUP_LIGHTING_MODEL = (
+  MeshPhongNodeMaterial.prototype as unknown as Record<string, unknown>
+).setupLightingModel;
+const BASIC_SETUP_LIGHTING_MODEL = (
+  MeshBasicNodeMaterial.prototype as unknown as Record<string, unknown>
+).setupLightingModel;
+const NODE_SETUP_LIGHTING_MODEL = (NodeMaterial.prototype as unknown as Record<string, unknown>)
+  .setupLightingModel;
+
 export function detectCustomMaterialHooks(material: Material): CustomMaterialHookFlags {
-  const rec = material as unknown as Record<string, unknown>;
+  const rec = material as unknown as {
+    readonly setupSpecular?: unknown;
+    readonly setupVariants?: unknown;
+    readonly setupLightingModel?: unknown;
+  };
+  const spec = rec.setupSpecular;
+  const variants = rec.setupVariants;
+  const lm = rec.setupLightingModel;
   const hasCustomSpecular =
-    typeof rec.setupSpecular === 'function' &&
-    rec.setupSpecular !==
-      (MeshStandardNodeMaterial.prototype as unknown as Record<string, unknown>).setupSpecular &&
-    rec.setupSpecular !==
-      (MeshPhysicalNodeMaterial.prototype as unknown as Record<string, unknown>).setupSpecular &&
-    rec.setupSpecular !==
-      (NodeMaterial.prototype as unknown as Record<string, unknown>).setupSpecular;
+    typeof spec === 'function' &&
+    spec !== STD_SETUP_SPECULAR &&
+    spec !== PHYS_SETUP_SPECULAR &&
+    spec !== NODE_SETUP_SPECULAR;
   const hasCustomVariants =
-    typeof rec.setupVariants === 'function' &&
-    rec.setupVariants !==
-      (MeshStandardNodeMaterial.prototype as unknown as Record<string, unknown>).setupVariants &&
-    rec.setupVariants !==
-      (MeshPhysicalNodeMaterial.prototype as unknown as Record<string, unknown>).setupVariants &&
-    rec.setupVariants !==
-      (MeshLambertNodeMaterial.prototype as unknown as Record<string, unknown>).setupVariants &&
-    rec.setupVariants !==
-      (MeshPhongNodeMaterial.prototype as unknown as Record<string, unknown>).setupVariants &&
-    rec.setupVariants !==
-      (MeshBasicNodeMaterial.prototype as unknown as Record<string, unknown>).setupVariants &&
-    rec.setupVariants !==
-      (NodeMaterial.prototype as unknown as Record<string, unknown>).setupVariants;
+    typeof variants === 'function' &&
+    variants !== STD_SETUP_VARIANTS &&
+    variants !== PHYS_SETUP_VARIANTS &&
+    variants !== LAMB_SETUP_VARIANTS &&
+    variants !== PHONG_SETUP_VARIANTS &&
+    variants !== BASIC_SETUP_VARIANTS &&
+    variants !== NODE_SETUP_VARIANTS;
   const hasCustomLightingModel =
-    typeof rec.setupLightingModel === 'function' &&
-    rec.setupLightingModel !==
-      (MeshStandardNodeMaterial.prototype as unknown as Record<string, unknown>)
-        .setupLightingModel &&
-    rec.setupLightingModel !==
-      (MeshPhysicalNodeMaterial.prototype as unknown as Record<string, unknown>)
-        .setupLightingModel &&
-    rec.setupLightingModel !==
-      (MeshLambertNodeMaterial.prototype as unknown as Record<string, unknown>)
-        .setupLightingModel &&
-    rec.setupLightingModel !==
-      (MeshPhongNodeMaterial.prototype as unknown as Record<string, unknown>).setupLightingModel &&
-    rec.setupLightingModel !==
-      (MeshBasicNodeMaterial.prototype as unknown as Record<string, unknown>).setupLightingModel &&
-    rec.setupLightingModel !==
-      (NodeMaterial.prototype as unknown as Record<string, unknown>).setupLightingModel;
+    typeof lm === 'function' &&
+    lm !== STD_SETUP_LIGHTING_MODEL &&
+    lm !== PHYS_SETUP_LIGHTING_MODEL &&
+    lm !== LAMB_SETUP_LIGHTING_MODEL &&
+    lm !== PHONG_SETUP_LIGHTING_MODEL &&
+    lm !== BASIC_SETUP_LIGHTING_MODEL &&
+    lm !== NODE_SETUP_LIGHTING_MODEL;
+  if (!hasCustomSpecular && !hasCustomVariants && !hasCustomLightingModel) {
+    return NO_CUSTOM_MATERIAL_HOOKS;
+  }
   return { hasCustomSpecular, hasCustomVariants, hasCustomLightingModel };
 }
 
